@@ -35,6 +35,9 @@ func main() {
 	if os.Args[1] == "peer" {
 		os.Exit(runPeerCLI(os.Args[2:]))
 	}
+	if os.Args[1] == "role" {
+		os.Exit(runRoleCLI(os.Args[2:]))
+	}
 	guardDecision := evaluateStartupGuard(os.Args)
 	maybeApplyStagedUpdateAndReexec(os.Args)
 	switch os.Args[1] {
@@ -95,6 +98,7 @@ func printUsage() {
   iflyterm relay status|login|hosts|unbind|transfer|refresh|config        管理官方中转通行证、主机名额或自建中转配置
   iflyterm hook install|uninstall|notify [--port 7681]                    安装、移除或触发 CLI 生命周期 Hook
   iflyterm peer list|send|status [...]                                    查询同机活跃 Agent 会话并执行跨会话协同通信
+  iflyterm role list|show|set|clear [...]                                 查询或设置当前/指定会话的角色与写保护策略
   iflyterm askpass [提示文案]                                             作为 SSH_ASKPASS/GIT_ASKPASS 桥接手机安全密码输入
   iflyterm upgrade [--check] [--stage-only] [--force] [--no-restart]      检查并升级服务端到最新正式版本
   iflyterm rollback [--no-restart] [--no-freeze]                          回退到升级前自动备份的上一个稳定版本

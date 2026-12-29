@@ -217,6 +217,108 @@ export function renderTeamPillHtml(team) {
     + escapeHtml(first || ('×' + team.member_count)) + escapeHtml(extra) + '</span>';
 }
 
+export const ROLE_COLORS = ['amber', 'indigo', 'emerald', 'sky', 'slate'];
+const ROLE_COLOR_SET = new Set(ROLE_COLORS);
+
+export function normalizeRoleColor(color) {
+  const c = String(color || '').trim().toLowerCase();
+  return ROLE_COLOR_SET.has(c) ? c : 'slate';
+}
+
+export function roleBadgeText(role) {
+  if (!role || typeof role !== 'object') return '';
+  return String(role.badge || role.name || role.role_id || '').trim();
+}
+
+export function roleFilterKey(role) {
+  const badge = roleBadgeText(role);
+  if (!badge) return '';
+  const rid = String(role.role_id || '').trim().toLowerCase();
+  return rid + '|' + badge.toLowerCase();
+}
+
+export function buildRoleTooltip(role, { interactive = true } = {}) {
+  const badge = roleBadgeText(role);
+  if (!badge) return interactive ? '点击设置会话角色' : '';
+  const name = String(role.name || '').trim();
+  const label = (name && name !== badge) ? (badge + '（' + name + '）') : badge;
+  const parts = ['角色：' + label];
+  if (role.enforcement === 'guard_write') parts.push('已开启写代码硬拦截');
+  if (role.has_extra_constraints) parts.push('含临时附加约束');
+  if (interactive) parts.push('点击修改');
+  return parts.join(' · ');
+}
+
+export function renderRolePillInnerHtml(role) {
+  const text = roleBadgeText(role);
+  if (!text) return '';
+  const hasLock = role.enforcement === 'guard_write';
+  const hasExtra = !!role.has_extra_constraints;
+  return '<span class="role-pill-text">' + escapeHtml(text) + '</span>'
+    + (hasLock ? '<span class="role-pill-lock" aria-hidden="true" title="写代码硬拦截">🔒</span>' : '')
+    + (hasExtra ? '<span class="role-pill-extra" aria-hidden="true" title="含临时附加约束"></span>' : '');
+}
+
+export function renderRolePillHtml(role, { clickable = true, extraClass = '' } = {}) {
+  const text = roleBadgeText(role);
+  if (!text) return '';
+  const color = normalizeRoleColor(role.color);
+  const tip = buildRoleTooltip(role, { interactive: clickable });
+  const cls = 'role-pill role-color-' + color + (extraClass ? (' ' + escapeHtml(extraClass)) : '');
+  const inner = renderRolePillInnerHtml(role);
+  if (clickable) {
+    return '<button type="button" class="' + cls + '" data-card-act="role" title="' + escapeHtml(tip) + '">'
+      + inner + '</button>';
+  }
+  return '<span class="' + cls + '" title="' + escapeHtml(tip) + '">' + inner + '</span>';
+}
+
+export function renderRoleFilterBarHtml(store) {
+  const entries = new Map();
+  const seenConv = new Set();
+  const collect = item => {
+    if (!item || !item.role) return;
+    const key = roleFilterKey(item.role);
+    if (!key) return;
+    const cid = item.conversation_id || '';
+    if (cid) {
+      if (seenConv.has(cid)) return;
+      seenConv.add(cid);
+    }
+    const cur = entries.get(key);
+    if (cur) {
+      cur.count++;
+    } else {
+      entries.set(key, {
+        key,
+        badge: roleBadgeText(item.role),
+        color: normalizeRoleColor(item.role.color),
+        count: 1
+      });
+    }
+  };
+  for (const t of (store.tabs || [])) collect(t);
+  for (const c of (store.conversations || [])) {
+    if (c.bound_pid > 0) continue;
+    if (store.hiddenHistory && store.hiddenHistory.has(c.conversation_id)) continue;
+    collect(c);
+  }
+  if (entries.size === 0) return '';
+  const activeKey = entries.has(store.roleFilter) ? store.roleFilter : '';
+  let html = '<div class="role-filter-inner">';
+  html += '<button type="button" class="role-filter-chip' + (!activeKey ? ' active' : '') + '" data-role-filter="">全部</button>';
+  for (const ent of entries.values()) {
+    const isAct = activeKey === ent.key;
+    html += '<button type="button" class="role-filter-chip role-color-' + ent.color + (isAct ? ' active' : '') + '" data-role-filter="' + escapeHtml(ent.key) + '">'
+      + '<span class="role-filter-dot" aria-hidden="true"></span>'
+      + '<span class="role-filter-label">' + escapeHtml(ent.badge) + '</span>'
+      + '<span class="role-filter-cnt">' + ent.count + '</span>'
+      + '</button>';
+  }
+  html += '</div>';
+  return html;
+}
+
 function matchFieldLabel(field) {
   if (field === 'tool') return '工具';
   if (field === 'thinking') return '思考';
@@ -224,9 +326,10 @@ function matchFieldLabel(field) {
   return '正文';
 }
 
-function matchesLocalFilter(item, q) {
+export function matchesLocalFilter(item, q) {
   if (!q) return true;
   const low = q.toLowerCase();
+  const role = item && item.role;
   const hay = [
     item.title,
     item.preview,
@@ -234,7 +337,10 @@ function matchesLocalFilter(item, q) {
     item.cwd,
     item.conversation_id,
     shortConvId(item.conversation_id),
-    item.wt_pid ? String(item.wt_pid) : ''
+    item.wt_pid ? String(item.wt_pid) : '',
+    role && role.badge,
+    role && role.name,
+    role && role.role_id
   ].filter(Boolean).join(' ').toLowerCase();
   return hay.includes(low);
 }
@@ -250,6 +356,13 @@ export function renderSidebarHtml(store) {
   const otherTabs = sortedTabs.filter(t => !t.has_agy);
   const allHistory = store.stabilizer.sortHistory(store.conversations, dyn);
 
+  let activeRoleFilter = store.roleFilter || '';
+  if (activeRoleFilter) {
+    const hasMatchInAll = sortedTabs.some(t => t.role && roleFilterKey(t.role) === activeRoleFilter)
+      || allHistory.some(c => (!store.hiddenHistory || !store.hiddenHistory.has(c.conversation_id)) && c.role && roleFilterKey(c.role) === activeRoleFilter);
+    if (!hasMatchInAll) activeRoleFilter = '';
+  }
+
   const hitByConv = new Map();
   if (q && store.globalSearch.hits.length) {
     for (const h of store.globalSearch.hits) {
@@ -257,7 +370,8 @@ export function renderSidebarHtml(store) {
     }
   }
 
-  const filterItem = it => !q || matchesLocalFilter(it, q) || (it.conversation_id && hitByConv.has(it.conversation_id));
+  const matchesRole = it => !activeRoleFilter || (it && it.role && roleFilterKey(it.role) === activeRoleFilter);
+  const filterItem = it => matchesRole(it) && (!q || matchesLocalFilter(it, q) || (it.conversation_id && hitByConv.has(it.conversation_id)));
   const visAgyTabs = agyTabs.filter(filterItem);
   const visOtherTabs = otherTabs.filter(filterItem);
 
@@ -265,25 +379,28 @@ export function renderSidebarHtml(store) {
   let totalHiddenCount = 0;
   let showExpandBtn = false;
   let showCollapseBtn = false;
-  if (q) {
+  if (q || activeRoleFilter) {
     // Combine local history + server search hits not already in tabs
     const tabCids = new Set(sortedTabs.map(t => t.conversation_id).filter(Boolean));
     const histMap = new Map();
     for (const c of allHistory) {
+      if (!q && store.hiddenHistory && store.hiddenHistory.has(c.conversation_id)) continue;
       if (filterItem(c)) histMap.set(c.conversation_id, c);
     }
-    for (const h of store.globalSearch.hits) {
-      if (!tabCids.has(h.conversation_id) && !histMap.has(h.conversation_id)) {
-        histMap.set(h.conversation_id, {
-          conversation_id: h.conversation_id,
-          provider: h.provider || '',
-          title: h.title || shortConvId(h.conversation_id) || '历史对话',
-          preview: h.snippet || '',
-          updated_at: h.updated_at || '',
-          last_active_at: h.last_active_at || 0,
-          message_count: 0,
-          bound_pid: h.bound_pid || 0
-        });
+    if (q && !activeRoleFilter) {
+      for (const h of store.globalSearch.hits) {
+        if (!tabCids.has(h.conversation_id) && !histMap.has(h.conversation_id)) {
+          histMap.set(h.conversation_id, {
+            conversation_id: h.conversation_id,
+            provider: h.provider || '',
+            title: h.title || shortConvId(h.conversation_id) || '历史对话',
+            preview: h.snippet || '',
+            updated_at: h.updated_at || '',
+            last_active_at: h.last_active_at || 0,
+            message_count: 0,
+            bound_pid: h.bound_pid || 0
+          });
+        }
       }
     }
     visHistory = Array.from(histMap.values());
@@ -316,6 +433,7 @@ export function renderSidebarHtml(store) {
     const pinPrefix = item.pinned ? '📌 ' : '';
     const rawTitle = cleanDisplayTitle(item.title) || (isTermOnly ? ('终端 #' + pid) : (shortConvId(cid) || '新对话'));
 
+    const roleHtml = !isTermOnly ? renderRolePillHtml(item.role, { clickable: true }) : '';
     const teamHtml = renderTeamPillHtml(item.team);
     const taskHtml = !isHistory ? renderTaskPillHtml(item.active_tasks) : '';
     const timerHtml = !isHistory ? renderTimerPillHtml(item.active_timers) : '';
@@ -381,7 +499,7 @@ export function renderSidebarHtml(store) {
       + '</div>'
       + stateBarHtml
       + '<div class="conv-preview">' + previewHtml + '</div>'
-      + '<div class="conv-meta">' + metaTaskHtml + metaTimerHtml + teamHtml + '<span class="conv-meta-text">' + escapeHtml(metaParts.join(' · ')) + '</span>'
+      + '<div class="conv-meta">' + roleHtml + metaTaskHtml + metaTimerHtml + teamHtml + '<span class="conv-meta-text">' + escapeHtml(metaParts.join(' · ')) + '</span>'
       + '<button type="button" class="conv-menu-btn" data-card-act="menu" title="更多操作（也可右键卡片）" aria-label="更多操作">⋯</button>'
       + '</div>'
       + '</div>';
@@ -402,7 +520,7 @@ export function renderSidebarHtml(store) {
     html += visOtherTabs.map(t => renderCard(t, 'other')).join('');
   }
   if (visHistory.length > 0 || showExpandBtn || showCollapseBtn) {
-    html += '<div class="section-header"><span>历史对话 (' + (q ? visHistory.length : allHistory.length) + ')</span></div>';
+    html += '<div class="section-header"><span>历史对话 (' + ((q || activeRoleFilter) ? visHistory.length : allHistory.length) + ')</span></div>';
     html += visHistory.map(c => renderCard(c, 'history')).join('');
     if (showExpandBtn) {
       html += '<button type="button" class="history-toggle-btn" data-act="expand-history">更多历史对话（还有 ' + totalHiddenCount + ' 条） ▾</button>';
@@ -412,7 +530,7 @@ export function renderSidebarHtml(store) {
   }
 
   if (!html) {
-    html = '<div class="empty-hint">' + (q ? '未找到匹配的对话或消息' : '暂无活跃会话，点击左上角 + 新建对话') + '</div>';
+    html = '<div class="empty-hint">' + ((q || activeRoleFilter) ? '未找到匹配的对话或消息' : '暂无活跃会话，点击左上角 + 新建对话') + '</div>';
   }
   return html;
 }

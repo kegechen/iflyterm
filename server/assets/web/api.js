@@ -65,10 +65,29 @@ export function submitAnswer({ pid = 0, conversationId = '', answers = [] }) {
   return requestJson('/api/agy/answer', { method: 'POST', body: JSON.stringify(body) });
 }
 
-export function createNewChat({ cwd = '', command = '', args = '' }) {
+export function createNewChat({
+  cwd = '',
+  command = '',
+  args = '',
+  roleId = '',
+  badge = '',
+  name = '',
+  color = '',
+  prompt = '',
+  extraConstraints = '',
+  enforcement = ''
+} = {}) {
+  const body = { cwd, command, args };
+  if (roleId) body.role_id = roleId;
+  if (badge) body.badge = badge;
+  if (name) body.name = name;
+  if (color) body.color = color;
+  if (prompt) body.prompt = prompt;
+  if (extraConstraints) body.extra_constraints = extraConstraints;
+  if (enforcement) body.enforcement = enforcement;
   return requestJson('/api/agy/new', {
     method: 'POST',
-    body: JSON.stringify({ cwd, command, args })
+    body: JSON.stringify(body)
   });
 }
 
@@ -103,6 +122,47 @@ export function updateTitle({ conversationId, title = '', mode = '' }) {
   if (title) body.title = title;
   if (mode) body.mode = mode;
   return requestJson('/api/agy/title', { method: 'POST', body: JSON.stringify(body) });
+}
+
+// Session Role API
+export function fetchRolePresets() {
+  return requestJson('/api/agy/roles/presets');
+}
+
+export function fetchSessionRole({ conversationId = '', pid = 0 } = {}) {
+  const sp = new URLSearchParams();
+  if (conversationId) sp.set('conversation_id', conversationId);
+  if (pid > 0) sp.set('pid', String(pid));
+  return requestJson('/api/agy/role?' + sp.toString());
+}
+
+export function saveSessionRole({
+  conversationId = '',
+  pid = 0,
+  roleId = '',
+  name = '',
+  badge = '',
+  color = '',
+  prompt = '',
+  extraConstraints = '',
+  enforcement = '',
+  clear = false
+} = {}) {
+  const body = {};
+  if (conversationId) body.conversation_id = conversationId;
+  if (pid > 0) body.pid = Number(pid);
+  if (clear) {
+    body.clear = true;
+  } else {
+    if (roleId) body.role_id = roleId;
+    if (name) body.name = name;
+    if (badge) body.badge = badge;
+    if (color) body.color = color;
+    body.prompt = prompt || '';
+    body.extra_constraints = extraConstraints || '';
+    if (enforcement) body.enforcement = enforcement;
+  }
+  return requestJson('/api/agy/role', { method: 'POST', body: JSON.stringify(body) });
 }
 
 export function fetchAutoRetryConfig() {
