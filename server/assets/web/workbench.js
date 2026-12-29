@@ -1,7 +1,7 @@
 // Desktop Right Workbench (3-Tab Monitor + Safe In-App File/Log Previewer) & Ctrl+K Command Palette (M2).
 
 import { fetchMonitor, headFile, fileDownloadUrl, fetchFileBlob } from './api.js';
-import { runStateBadge } from './components.js';
+import { runStateBadge, cleanDisplayTitle } from './components.js';
 import { escapeHtml, renderMarkdown, formatFileSize, shortConvId, isImageFilePath, isBinaryFilePath } from './markdown.js';
 
 const MAX_PREVIEW_BYTES = 1024 * 1024; // 1 MiB strict cap to prevent large-log OOM
@@ -304,7 +304,7 @@ export class MonitorPanelController {
       }
     }
     if (forceLoading && !this.data) {
-      this.mountEl.innerHTML = '<div class="empty-hint">正在加载「' + escapeHtml(t.title || shortConvId(t.conversationId) || ('PID ' + t.boundPid)) + '」监控数据...</div>';
+      this.mountEl.innerHTML = '<div class="empty-hint">正在加载「' + escapeHtml(cleanDisplayTitle(t.title) || shortConvId(t.conversationId) || ('PID ' + t.boundPid)) + '」监控数据...</div>';
     }
     if (includeRbuild) {
       this.loadingBuilds = true;
@@ -352,7 +352,7 @@ export class MonitorPanelController {
       sessions = [{
         conversation_id: activeCid,
         kind: 'main',
-        title: ctx.active_title || (t && t.title) || '当前主会话',
+        title: cleanDisplayTitle(ctx.active_title || (t && t.title)) || '当前主会话',
         status: 'idle',
         model: ctx.model || '',
         step_count: ctx.total_steps || 0
@@ -361,7 +361,7 @@ export class MonitorPanelController {
     const tasks = Array.isArray(d.tasks) ? d.tasks : [];
     const localBuilds = Array.isArray(d.local_builds) ? d.local_builds : [];
     const runningTasksCount = tasks.filter(x => x.status === 'running').length + localBuilds.length;
-    const scopeTitle = ctx.active_title || (t && t.title) || shortConvId(activeCid) || (t && t.boundPid ? ('终端 #' + t.boundPid) : '当前会话');
+    const scopeTitle = cleanDisplayTitle(ctx.active_title || (t && t.title)) || shortConvId(activeCid) || (t && t.boundPid ? ('终端 #' + t.boundPid) : '当前会话');
     const scopeShort = shortConvId(activeCid);
     const rawPct = Number(ctx.context_percent || 0);
     const pctNum = Number.isFinite(rawPct) ? Math.min(100, Math.max(0, rawPct)) : 0;
@@ -399,9 +399,9 @@ export class MonitorPanelController {
           const isCur = activeCid && s.conversation_id === activeCid;
           const stCls = s.status === 'running' ? 'running' : (s.status === 'error' ? 'error' : (s.status === 'waiting' ? 'waiting' : (s.status === 'needs_review' ? 'needs_review' : 'idle')));
           return '<button type="button" class="mon-card' + (isCur ? ' current' : '') + '" data-sub-cid="' + escapeHtml(s.conversation_id)
-            + '" data-sub-kind="' + escapeHtml(s.kind) + '" data-sub-title="' + escapeHtml(s.title || s.role || s.kind) + '">'
+            + '" data-sub-kind="' + escapeHtml(s.kind) + '" data-sub-title="' + escapeHtml(cleanDisplayTitle(s.title) || s.role || s.kind) + '">'
             + '<div class="mon-card-top"><span>' + (s.kind === 'main' ? '🏠 主会话 · ' : (s.kind === 'btw' ? '💬 /btw · ' : '🤖 '))
-            + escapeHtml(s.title || s.role || shortConvId(s.conversation_id)) + '</span>'
+            + escapeHtml(cleanDisplayTitle(s.title) || s.role || shortConvId(s.conversation_id)) + '</span>'
             + '<span class="status-badge ' + stCls + '">'
             + '<span class="badge-dot" aria-hidden="true"></span>'
             + '<span>' + (isCur ? '当前 · ' : '') + escapeHtml(s.status || 'done') + '</span></span></div>'
@@ -535,7 +535,7 @@ export function openCommandPalette({ rootEl, store, actions }) {
       const fullBadge = b.isFiveState && t.state_reason ? (b.label + ' · ' + t.state_reason) : b.label;
       list.push({
         kind: t.has_agy ? 'tab' : 'term',
-        label: (t.pinned ? '📌 ' : '') + (t.title || ('终端 #' + t.wt_pid)),
+        label: (t.pinned ? '📌 ' : '') + (cleanDisplayTitle(t.title) || ('终端 #' + t.wt_pid)),
         desc: [sc, t.provider, t.cwd].filter(Boolean).join(' · '),
         badge: fullBadge,
         badgeCls: b.isFiveState ? b.cls : '',
@@ -546,7 +546,7 @@ export function openCommandPalette({ rootEl, store, actions }) {
       const sc = shortConvId(c.conversation_id);
       list.push({
         kind: 'hist',
-        label: (c.pinned ? '📌 ' : '') + (c.title || sc || '历史对话'),
+        label: (c.pinned ? '📌 ' : '') + (cleanDisplayTitle(c.title) || sc || '历史对话'),
         desc: [sc, c.provider, c.preview].filter(Boolean).join(' · '),
         badge: '历史',
         run: () => actions.openHistory(c)

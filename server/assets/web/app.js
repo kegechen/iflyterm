@@ -46,6 +46,7 @@ import {
 import {
   renderSidebarHtml,
   renderAttentionBarHtml,
+  cleanDisplayTitle,
   runStateBadge,
   isHardBlockStateReason,
   buildDisplayEntries,
@@ -337,20 +338,20 @@ function updateDocumentTitle(customTitle = '') {
   const hasSession = !!(a.conversationId || a.boundPid > 0);
   const prefix = buildTabTitlePrefix(hasSession ? a.runState : '');
   if (customTitle) {
-    document.title = prefix + customTitle + ' - iFlyTerm';
+    document.title = prefix + cleanDisplayTitle(customTitle) + ' - iFlyTerm';
     return;
   }
   if (!hasSession) {
     document.title = prefix + 'iFlyTerm 对话';
     return;
   }
-  document.title = prefix + (a.title || 'iFlyTerm') + ' - iFlyTerm';
+  document.title = prefix + (cleanDisplayTitle(a.title) || 'iFlyTerm') + ' - iFlyTerm';
 }
 
 function syncPureTerminalHeader(tab, { confirmedGone = false } = {}) {
   if (!pureTermMode) return;
   const pid = store.active.boundPid || 0;
-  const title = (tab && tab.title) || store.active.title || ('终端 #' + pid);
+  const title = cleanDisplayTitle((tab && tab.title) || store.active.title) || ('终端 #' + pid);
   if (tab) {
     store.active.runState = tab.run_state || 'idle';
     store.active.stateReason = tab.state_reason || '';
@@ -771,7 +772,7 @@ function renderChatHeader() {
     return;
   }
 
-  chatTitleEl.textContent = a.title || shortConvId(a.conversationId) || '新对话';
+  chatTitleEl.textContent = cleanDisplayTitle(a.title) || shortConvId(a.conversationId) || '新对话';
   const subHtmlParts = [];
   if (a.wsStatus === 'closed' || a.wsStatus === 'error') {
     subHtmlParts.push(escapeHtml('连接重连中...'));
@@ -1382,15 +1383,18 @@ function renderAttachStrip() {
   }
   attachStrip.classList.remove('hidden');
   const imgHtml = imgs.map(img =>
-    '<div class="attach-thumb">'
-    + '<img src="' + escapeHtml(img.objectUrl) + '" alt="待上传图片">'
+    '<div class="attach-thumb" data-preview-img="' + escapeHtml(img.id) + '" role="button" tabindex="0" title="点击预览图片">'
+    + '<img src="' + escapeHtml(img.objectUrl) + '" alt="' + escapeHtml((img.file && img.file.name) || '待上传图片') + '">'
     + '<button type="button" class="attach-remove" data-remove-img="' + escapeHtml(img.id) + '" title="移除">×</button>'
     + '</div>'
   ).join('');
   const pathHtml = localPaths.map(lp => {
-    const icon = lp.is_dir ? '📁' : '📄';
+    const isImg = !lp.is_dir && isImageFilePath(lp.path);
+    const icon = lp.is_dir ? '📁' : (isImg ? '🖼' : '📄');
     const sub = lp.is_dir ? '本机目录' : (lp.size > 0 ? formatFileSize(lp.size) : '本机文件');
-    return '<div class="attach-local-chip" title="' + escapeHtml(lp.path) + '">'
+    return '<div class="attach-local-chip' + (isImg ? ' clickable' : '') + '"'
+      + (isImg ? (' data-preview-local-img="' + escapeHtml(lp.path) + '" role="button" tabindex="0"') : '')
+      + ' title="' + escapeHtml((isImg ? '点击预览图片 · ' : '') + lp.path) + '">'
       + '<span class="attach-local-chip-icon" aria-hidden="true">' + icon + '</span>'
       + '<span class="attach-local-chip-meta">'
       + '<span class="attach-local-chip-name">' + escapeHtml(lp.name || lp.path) + '</span>'
@@ -2014,6 +2018,9 @@ function scheduleNextPoll() {
 
 // Sending & Queue & Steer & Images & Local Paths
 function clearPendingImages() {
+  if (lightboxState.open && lightboxState.items.some(x => !!x.objectUrl)) {
+    closeLightbox();
+  }
   for (const img of store.ui.pendingImages) {
     try { URL.revokeObjectURL(img.objectUrl); } catch {}
   }
@@ -2834,6 +2841,7 @@ function collectConversationImages(clickedPath) {
 function renderLightboxShell() {
   const multi = lightboxState.items.length > 1;
   const isLocal = isLocalHostClient();
+  const hasServerPath = lightboxState.items.some(x => !!x.path);
   lightboxRoot.innerHTML = ''
     + '<button type="button" class="lb-close-top" id="lbCloseTop" title="关闭 (Esc)">×</button>'
     + (multi ? '<button type="button" class="lb-nav lb-prev" id="lbPrev" title="上一张 (←)">‹</button>' : '')
@@ -2855,9 +2863,11 @@ function renderLightboxShell() {
     + '<button type="button" class="lb-btn" id="lbZoomActual" title="1:1 原尺寸 / 适应屏幕">1:1</button>'
     + '</div>'
     + '<div class="lb-actions">'
-    + (isLocal
-      ? '<button type="button" class="lb-btn" id="lbCopyPath" title="复制本地文件路径">复制路径</button>'
-      : '<a class="lb-btn" id="lbDownload" style="text-decoration:none" href="#" download>下载原图</a>')
+    + (hasServerPath
+      ? (isLocal
+        ? '<button type="button" class="lb-btn" id="lbCopyPath" title="复制本地文件路径">复制路径</button>'
+        : '<a class="lb-btn" id="lbDownload" style="text-decoration:none" href="#" download>下载原图</a>')
+      : '')
     + '<button type="button" class="lb-btn primary" id="btnCloseLightbox">关闭</button>'
     + '</div>'
     + '</div>';
@@ -2974,17 +2984,48 @@ async function loadLightboxIndex(idx) {
 
   if (nameEl) {
     nameEl.textContent = item.name;
-    nameEl.title = item.path;
+    nameEl.title = item.path || item.name;
   }
   if (dimEl) dimEl.textContent = '';
   if (counterEl) counterEl.textContent = (idx + 1) + ' / ' + lightboxState.items.length;
   if (prevBtn) prevBtn.disabled = idx <= 0;
   if (nextBtn) nextBtn.disabled = idx >= lightboxState.items.length - 1;
-  if (dlLink) dlLink.href = fileDownloadUrl(item.path);
+  if (dlLink) dlLink.href = item.path ? fileDownloadUrl(item.path) : '#';
   if (imgEl) {
     imgEl.classList.add('hidden');
     imgEl.removeAttribute('src');
   }
+
+  // Pending composer attachment: render its live in-memory objectUrl directly without
+  // assigning lightboxState.blobUrl (so closing/stepping never revokes the thumbnail's URL).
+  if (item.objectUrl) {
+    const borrowedUrl = item.objectUrl;
+    const itemSize = Number(item.size || 0);
+    if (imgEl) {
+      imgEl.onload = () => {
+        if (!lightboxState.open || lightboxState.index !== idx || imgEl.src !== borrowedUrl) return;
+        lightboxState.natW = imgEl.naturalWidth || 0;
+        lightboxState.natH = imgEl.naturalHeight || 0;
+        if (dimEl && lightboxState.natW && lightboxState.natH) {
+          dimEl.textContent = lightboxState.natW + '×' + lightboxState.natH
+            + (itemSize > 0 ? (' · ' + formatFileSize(itemSize)) : '');
+        }
+      };
+      imgEl.onerror = () => {
+        if (!lightboxState.open || lightboxState.index !== idx) return;
+        imgEl.classList.add('hidden');
+        if (statusEl) {
+          statusEl.classList.remove('hidden');
+          statusEl.textContent = '待发送图片无法预览，请重新粘贴或选择图片。';
+        }
+      };
+      imgEl.src = borrowedUrl;
+      imgEl.classList.remove('hidden');
+    }
+    if (statusEl) statusEl.classList.add('hidden');
+    return;
+  }
+
   if (statusEl) {
     statusEl.classList.remove('hidden');
     statusEl.textContent = '正在加载图片...';
@@ -3053,6 +3094,26 @@ function openImageLightbox(filePath, explicitList = null) {
   renderLightboxShell();
   lightboxRoot.classList.remove('hidden');
   loadLightboxIndex(gallery.index);
+}
+
+function openPendingImageLightbox(imgId) {
+  const imgs = store.ui.pendingImages;
+  if (!imgs.length) return;
+  closeLightbox();
+  const items = imgs.map((img, i) => ({
+    id: img.id,
+    objectUrl: img.objectUrl,
+    path: '',
+    name: (img.file && img.file.name) || ('待发送图片 ' + (i + 1)),
+    size: (img.file && img.file.size) || 0
+  }));
+  const idx = Math.max(0, items.findIndex(x => x.id === imgId));
+  lightboxState.open = true;
+  lightboxState.items = items;
+  lightboxState.index = idx;
+  renderLightboxShell();
+  lightboxRoot.classList.remove('hidden');
+  loadLightboxIndex(idx);
 }
 
 // New Chat / Custom Resume Modal with /api/fs/complete?mode=dir
@@ -5091,6 +5152,9 @@ attachStrip.onclick = e => {
   if (rmImg) {
     const idx = store.ui.pendingImages.findIndex(x => x.id === rmImg.dataset.removeImg);
     if (idx >= 0) {
+      if (lightboxState.open && lightboxState.items.some(x => x.id === rmImg.dataset.removeImg)) {
+        closeLightbox();
+      }
       try { URL.revokeObjectURL(store.ui.pendingImages[idx].objectUrl); } catch {}
       store.ui.pendingImages.splice(idx, 1);
       renderAttachStrip();
@@ -5106,6 +5170,40 @@ attachStrip.onclick = e => {
       renderAttachStrip();
       updateComposerButtons();
     }
+    return;
+  }
+  const prevImg = e.target.closest('[data-preview-img]');
+  if (prevImg) {
+    openPendingImageLightbox(prevImg.dataset.previewImg);
+    return;
+  }
+  const prevLocal = e.target.closest('[data-preview-local-img]');
+  if (prevLocal) {
+    const p = prevLocal.dataset.previewLocalImg;
+    const localImgs = store.ui.pendingLocalPaths
+      .filter(lp => !lp.is_dir && isImageFilePath(lp.path))
+      .map(lp => lp.path);
+    openImageLightbox(p, localImgs.length ? localImgs : [p]);
+  }
+};
+
+attachStrip.onkeydown = e => {
+  if (e.key !== 'Enter' && e.key !== ' ') return;
+  if (e.target.closest('button')) return;
+  const prevImg = e.target.closest('[data-preview-img]');
+  if (prevImg) {
+    e.preventDefault();
+    openPendingImageLightbox(prevImg.dataset.previewImg);
+    return;
+  }
+  const prevLocal = e.target.closest('[data-preview-local-img]');
+  if (prevLocal) {
+    e.preventDefault();
+    const p = prevLocal.dataset.previewLocalImg;
+    const localImgs = store.ui.pendingLocalPaths
+      .filter(lp => !lp.is_dir && isImageFilePath(lp.path))
+      .map(lp => lp.path);
+    openImageLightbox(p, localImgs.length ? localImgs : [p]);
   }
 };
 

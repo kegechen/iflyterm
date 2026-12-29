@@ -44,7 +44,18 @@ export function teamColor(index) {
   return TEAM_PALETTE[Math.abs(Number(index || 0)) % TEAM_PALETTE.length];
 }
 
-export function providerBadgeHtml(provider) {
+export const LEADING_CLI_SPINNER_RE = /^[⟳↻⏳🔄⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⠁⠂⠐⠈⠠⠄◐◓◑◒✶✻✽✢]+\s*/u;
+
+// Strip static CLI terminal-title spinner prefixes (e.g. "⟳ Review PR...") so cards
+// and headers don't display a frozen loading glyph next to our real status indicators.
+export function cleanDisplayTitle(title) {
+  const s = String(title || '').trim();
+  if (!s) return '';
+  const cleaned = s.replace(LEADING_CLI_SPINNER_RE, '').trim();
+  return cleaned || s;
+}
+
+function providerBadgeHtml(provider) {
   const p = String(provider || '').toLowerCase();
   if (p === 'claude') return '<span class="prov-tag prov-claude">[Claude]</span>';
   if (p === 'codex') return '<span class="prov-tag prov-codex">[Codex]</span>';
@@ -207,7 +218,7 @@ export function renderSidebarHtml(store) {
     const canDismiss = !isHistory && item.run_state === 'needs_review' && !isHardBlockStateReason(stateReason);
     const hit = cid ? hitByConv.get(cid) : null;
     const pinPrefix = item.pinned ? '📌 ' : '';
-    const rawTitle = item.title || (isTermOnly ? ('终端 #' + pid) : (shortConvId(cid) || '新对话'));
+    const rawTitle = cleanDisplayTitle(item.title) || (isTermOnly ? ('终端 #' + pid) : (shortConvId(cid) || '新对话'));
 
     let stateBarHtml = '';
     if (!isHistory && (badge.cls === 'needs_review' || badge.cls === 'error' || badge.cls === 'waiting') && (stateReason || canDismiss)) {
