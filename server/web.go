@@ -1614,7 +1614,7 @@ func runWebServer(args []string) (exitCode int) {
 	var adminSrv *RelayAdminServer
 	if relayMgr != nil {
 		relayHTTP = &http.Server{
-			Handler:           securedHandler,
+			Handler:           wrapRelayP2PSignalHandler(relayMgr, securedHandler),
 			BaseContext:       baseCtxFn,
 			ConnContext:       InjectRelayConnContext,
 			ReadHeaderTimeout: 10 * time.Second,
