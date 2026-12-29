@@ -531,6 +531,46 @@ object DownloadTaskStore {
     }
 
     /**
+     * Checks whether a completed local download task is stale relative to the remote file referenced
+     * by a chat message (same host + same remote path, e.g. rebuilt APK overwriting the same path).
+     *
+     * Priority:
+     * 1. Content/metadata comparison when remote HEAD metadata is available (size / ETag / Last-Modified).
+     *    Any mismatch immediately marks the local copy stale.
+     * 2. Fallback to timestamp comparison when content metadata is unavailable: if local download
+     *    completed BEFORE the chat message was sent, treat the local copy as stale.
+     */
+    fun isCompletedTaskStale(
+        task: DownloadTask,
+        remoteMeta: AgyApiClient.RemoteFileMeta?,
+        messageCreatedAtMs: Long?
+    ): Boolean {
+        if (task.status != DownloadTask.STATUS_COMPLETED) return false
+        var comparedAnyContent = false
+        if (remoteMeta != null && remoteMeta.hasContentIdentity()) {
+            if (remoteMeta.bytes >= 0L && task.totalBytes > 0L) {
+                comparedAnyContent = true
+                if (remoteMeta.bytes != task.totalBytes) return true
+            }
+            if (remoteMeta.etag.isNotBlank() && task.etag.isNotBlank()) {
+                comparedAnyContent = true
+                if (remoteMeta.etag != task.etag) return true
+            }
+            if (remoteMeta.lastModified.isNotBlank() && task.lastModified.isNotBlank()) {
+                comparedAnyContent = true
+                if (remoteMeta.lastModified != task.lastModified) return true
+            }
+            if (comparedAnyContent) {
+                return false
+            }
+        }
+        val msgMs = messageCreatedAtMs ?: return false
+        if (msgMs <= 0L) return false
+        val taskDoneMs = if (task.completedAt > 0L) task.completedAt else task.createdAt
+        return taskDoneMs in 1L until msgMs
+    }
+
+    /**
      * Lock-free, zero-I/O memory lookup safe for RecyclerView onBindViewHolder on the main thread.
      */
     fun peekLatestHostFileTask(hostId: String, remotePath: String): DownloadTask? {
@@ -1346,10 +1386,25 @@ object DownloadTaskStore {
             }
         }
         cancelNotification(appCtx, taskId)
-        doneSnap?.let {
-            showCompletedNotification(appCtx, it)
-            showInAppDownloadTip(it, success = true)
-            SoundEffectManager.onDownloadEvent(appCtx, it.hostId, it.id, success = true)
+        doneSnap?.let { done ->
+            if (done.sourceType == DownloadTask.SOURCE_HOST_FILE &&
+                done.hostId.isNotBlank() &&
+                done.remotePath.isNotBlank()
+            ) {
+                val meta = AgyApiClient.RemoteFileMeta(
+                    bytes = done.totalBytes,
+                    etag = done.etag,
+                    lastModified = done.lastModified
+                )
+                if (meta.hasContentIdentity()) {
+                    AgyChatApp.instance.api.updateCachedFileMeta(done.hostId, done.remotePath, meta)
+                } else {
+                    AgyChatApp.instance.api.invalidateCachedFileMeta(done.hostId, done.remotePath)
+                }
+            }
+            showCompletedNotification(appCtx, done)
+            showInAppDownloadTip(done, success = true)
+            SoundEffectManager.onDownloadEvent(appCtx, done.hostId, done.id, success = true)
         }
         notifyListeners()
     }

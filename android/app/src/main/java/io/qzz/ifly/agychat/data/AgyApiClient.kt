@@ -136,33 +136,92 @@ class AgyApiClient(
             .build()
     }
 
-    private data class CachedSizeEntry(val bytes: Long, val expiresAtMs: Long)
-    private val fileSizeCache = java.util.concurrent.ConcurrentHashMap<String, CachedSizeEntry>()
-    private val inFlightFileSizes = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<Long>>()
+    data class RemoteFileMeta(
+        val bytes: Long = -1L,
+        val etag: String = "",
+        val lastModified: String = ""
+    ) {
+        fun hasContentIdentity(): Boolean = bytes >= 0L || etag.isNotBlank() || lastModified.isNotBlank()
+    }
 
-    fun getCachedFileSize(hostId: String, remotePath: String): Long? {
+    private data class CachedMetaEntry(
+        val meta: RemoteFileMeta,
+        val fetchedAtMs: Long,
+        val validatedFreshAtMs: Long,
+        val expiresAtMs: Long
+    )
+
+    private data class InFlightMeta(
+        val startedAtMs: Long,
+        val validatedFreshAtMs: Long,
+        val future: java.util.concurrent.CompletableFuture<RemoteFileMeta>
+    )
+
+    private val fileSizeCache = java.util.concurrent.ConcurrentHashMap<String, CachedMetaEntry>()
+    private val inFlightFileSizes = java.util.concurrent.ConcurrentHashMap<String, InFlightMeta>()
+
+    fun getCachedFileMeta(hostId: String, remotePath: String, minFreshAtMs: Long = 0L): RemoteFileMeta? {
         if (hostId.isBlank() || remotePath.isBlank()) return null
         val entry = fileSizeCache["$hostId|$remotePath"] ?: return null
         if (System.currentTimeMillis() > entry.expiresAtMs) {
             return null
         }
-        return entry.bytes
+        if (minFreshAtMs > 0L && entry.validatedFreshAtMs < minFreshAtMs) {
+            return null
+        }
+        return entry.meta
     }
 
-    fun fetchFileSize(remotePath: String, hostTag: HostTag): Long {
-        if (remotePath.isBlank() || hostTag.hostId.isBlank()) return -1L
-        getCachedFileSize(hostTag.hostId, remotePath)?.let { return it }
+    fun updateCachedFileMeta(hostId: String, remotePath: String, meta: RemoteFileMeta) {
+        if (hostId.isBlank() || remotePath.isBlank() || !meta.hasContentIdentity()) return
+        val now = System.currentTimeMillis()
+        val key = "$hostId|$remotePath"
+        fileSizeCache.compute(key) { _, prev ->
+            CachedMetaEntry(
+                meta = meta,
+                fetchedAtMs = maxOf(now, prev?.fetchedAtMs ?: 0L),
+                validatedFreshAtMs = maxOf(now, prev?.validatedFreshAtMs ?: 0L),
+                expiresAtMs = now + 60_000L
+            )
+        }
+    }
 
+    fun invalidateCachedFileMeta(hostId: String, remotePath: String) {
+        if (hostId.isBlank() || remotePath.isBlank()) return
+        fileSizeCache.remove("$hostId|$remotePath")
+    }
+
+    fun getCachedFileSize(hostId: String, remotePath: String): Long? {
+        return getCachedFileMeta(hostId, remotePath)?.bytes
+    }
+
+    fun fetchFileMeta(remotePath: String, hostTag: HostTag, minFreshAtMs: Long = 0L): RemoteFileMeta? {
+        if (remotePath.isBlank() || hostTag.hostId.isBlank()) return null
+        getCachedFileMeta(hostTag.hostId, remotePath, minFreshAtMs)?.let { return it }
+
+        val startedAtMs = System.currentTimeMillis()
+        val reqValidatedFreshAtMs = maxOf(startedAtMs, minFreshAtMs)
         val inFlightKey = "${hostTag.hostId}|${hostTag.epoch}|$remotePath"
-        val myFuture = java.util.concurrent.CompletableFuture<Long>()
-        val existing = inFlightFileSizes.putIfAbsent(inFlightKey, myFuture)
-        if (existing != null) {
-            return runCatching { existing.get(7, TimeUnit.SECONDS) }.getOrDefault(-1L)
+        val myEntry = InFlightMeta(
+            startedAtMs = startedAtMs,
+            validatedFreshAtMs = reqValidatedFreshAtMs,
+            future = java.util.concurrent.CompletableFuture()
+        )
+        while (true) {
+            val existing = inFlightFileSizes.putIfAbsent(inFlightKey, myEntry)
+            if (existing == null) break
+            if (minFreshAtMs <= 0L || existing.validatedFreshAtMs >= minFreshAtMs) {
+                return runCatching { existing.future.get(7, TimeUnit.SECONDS) }.getOrNull()
+            }
+            // Existing in-flight HEAD started before minFreshAtMs; supersede it for newer callers.
+            if (inFlightFileSizes.replace(inFlightKey, existing, myEntry)) {
+                break
+            }
         }
 
-        var resultSize = -1L
+        var resultMeta = RemoteFileMeta()
         try {
-            val base = runCatching { requireBaseUrl() }.getOrNull() ?: return -1L
+            val base = runCatching { requireBaseUrl() }.getOrNull() ?: return null
             val encoded = URLEncoder.encode(remotePath, "UTF-8")
             val req = newReq("$base/api/agy/file?path=$encoded", hostTag)
                 .head()
@@ -175,24 +234,26 @@ class AgyApiClient(
                     when {
                         resp.isSuccessful -> {
                             val parsed = resp.header("Content-Length")?.trim()?.toLongOrNull() ?: -1L
-                            if (parsed >= 0L) {
-                                resultSize = parsed
+                            val etag = resp.header("ETag").orEmpty().trim()
+                            val lastMod = resp.header("Last-Modified").orEmpty().trim()
+                            if (parsed >= 0L || etag.isNotBlank() || lastMod.isNotBlank()) {
+                                resultMeta = RemoteFileMeta(bytes = parsed, etag = etag, lastModified = lastMod)
                                 cacheTtlMs = 60_000L
                             }
                         }
                         resp.code == 403 || resp.code == 404 || resp.code == 400 -> {
-                            resultSize = -1L
+                            resultMeta = RemoteFileMeta(bytes = -1L)
                             cacheTtlMs = 15_000L
                         }
                         else -> {
                             // Transient 5xx or proxy error: do not poison cache
-                            resultSize = -1L
+                            resultMeta = RemoteFileMeta(bytes = -1L)
                         }
                     }
                 }
             } catch (_: Throwable) {
                 // Transient network/cancel error: never poison cache
-                resultSize = -1L
+                resultMeta = RemoteFileMeta(bytes = -1L)
                 cacheTtlMs = 0L
             }
 
@@ -209,17 +270,35 @@ class AgyApiClient(
                         fileSizeCache.clear()
                     }
                 }
-                fileSizeCache["${hostTag.hostId}|$remotePath"] = CachedSizeEntry(resultSize, now + cacheTtlMs)
+                val cacheKey = "${hostTag.hostId}|$remotePath"
+                fileSizeCache.compute(cacheKey) { _, prev ->
+                    if (prev != null && startedAtMs < prev.fetchedAtMs) {
+                        // A newer HEAD or completed download already updated this entry; keep it.
+                        prev
+                    } else {
+                        CachedMetaEntry(
+                            meta = resultMeta,
+                            fetchedAtMs = startedAtMs,
+                            validatedFreshAtMs = maxOf(reqValidatedFreshAtMs, prev?.validatedFreshAtMs ?: 0L),
+                            expiresAtMs = now + cacheTtlMs
+                        )
+                    }
+                }
             }
-            return resultSize
+            return resultMeta
         } finally {
-            inFlightFileSizes.remove(inFlightKey, myFuture)
-            myFuture.complete(resultSize)
+            inFlightFileSizes.remove(inFlightKey, myEntry)
+            myEntry.future.complete(resultMeta)
         }
+    }
+
+    fun fetchFileSize(remotePath: String, hostTag: HostTag): Long {
+        return fetchFileMeta(remotePath, hostTag)?.bytes ?: -1L
     }
 
     fun onHostSwitched() {
         fileSizeCache.clear()
+        inFlightFileSizes.clear()
         headClient.dispatcher.cancelAll()
         client.dispatcher.cancelAll()
         downloadClient.dispatcher.cancelAll()

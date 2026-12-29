@@ -392,7 +392,7 @@ class ChatActivity : AppCompatActivity() {
             expandedThinkingIds = warmSession.expandedThinkingIds,
             inlineAudioPlayer = inlineAudioPlayer,
             onSaveAudioFile = { remotePath, fileName -> showAudioDownloadSheet(remotePath, fileName) },
-            onDownloadFile = { remotePath -> confirmAndDownloadFile(remotePath) },
+            onDownloadFile = { remotePath, msgCreatedAtMs -> confirmAndDownloadFile(remotePath, msgCreatedAtMs) },
             onPreviewImage = { remotePath, galleryPaths ->
                 val name = formatDisplayPath(remotePath).substringAfterLast('\\').substringAfterLast('/').ifBlank { "image.png" }
                 openInAppPreviewRemote(remotePath, name, galleryRemotePaths = galleryPaths)
@@ -2931,7 +2931,7 @@ class ChatActivity : AppCompatActivity() {
         )
     }
 
-    private fun confirmAndDownloadFile(remotePath: String) {
+    private fun confirmAndDownloadFile(remotePath: String, messageCreatedAtMs: Long? = null) {
         val displayPath = formatDisplayPath(remotePath)
         val fileName = displayPath.substringAfterLast('\\').substringAfterLast('/').ifBlank { displayPath }
         val app = AgyChatApp.instance
@@ -2944,14 +2944,21 @@ class ChatActivity : AppCompatActivity() {
         }
 
         val existingTask = DownloadTaskStore.findLatestHostFileTask(this, effectiveHostId, remotePath)
+        val minFresh = messageCreatedAtMs ?: 0L
+        val cachedMeta = app.api.getCachedFileMeta(effectiveHostId, remotePath, minFreshAtMs = minFresh)
+        val completedStale = existingTask != null &&
+            existingTask.status == DownloadTask.STATUS_COMPLETED &&
+            DownloadTaskStore.isCompletedTaskStale(existingTask, cachedMeta, messageCreatedAtMs)
 
         val canPreview = CodeHighlighter.isInAppPreviewable(fileName)
         if (canPreview) {
-            // If already downloaded locally, open local URI directly (zero network re-download);
-            // otherwise stream remote preview in FilePreviewActivity.
-            val localUri = existingTask
-                ?.takeIf { it.status == DownloadTask.STATUS_COMPLETED }
-                ?.let { DownloadTaskStore.resolveOpenUri(this, it) }
+            // Only reuse local cached URI when remote freshness is verified and matches;
+            // otherwise stream the latest remote file in FilePreviewActivity.
+            val localUri = if (cachedMeta != null && !completedStale) {
+                existingTask
+                    ?.takeIf { it.status == DownloadTask.STATUS_COMPLETED }
+                    ?.let { DownloadTaskStore.resolveOpenUri(this, it) }
+            } else null
             if (localUri != null) {
                 startActivity(Intent(this, FilePreviewActivity::class.java).apply {
                     putExtra(FilePreviewActivity.EXTRA_HOST_ID, effectiveHostId)
@@ -2966,7 +2973,7 @@ class ChatActivity : AppCompatActivity() {
             return
         }
 
-        val cachedSize = app.api.getCachedFileSize(effectiveHostId, remotePath)?.takeIf { it > 0L } ?: -1L
+        val cachedSize = cachedMeta?.bytes?.takeIf { it > 0L } ?: -1L
 
         if (existingTask != null && existingTask.status == DownloadTask.STATUS_DOWNLOADING) {
             val pct = if (existingTask.totalBytes > 0L) {
@@ -2993,38 +3000,36 @@ class ChatActivity : AppCompatActivity() {
         }
 
         if (existingTask != null && existingTask.status == DownloadTask.STATUS_COMPLETED) {
-            val isApk = fileName.endsWith(".apk", ignoreCase = true)
-            val sizeLabel = when {
-                existingTask.totalBytes > 0L -> DownloadTaskStore.formatBytes(existingTask.totalBytes)
-                cachedSize > 0L -> DownloadTaskStore.formatBytes(cachedSize)
-                else -> ""
+            if (completedStale) {
+                Toast.makeText(this, "检测到文件已更新，正在重新下载...", Toast.LENGTH_SHORT).show()
+                startDownloadFile(remotePath, fileName, cachedSize)
+                return
             }
-            ThemeHelper.showConfirmSheet(
-                context = this,
-                title = if (isApk) "安装包已下载" else "文件已下载",
-                subtitle = if (sizeLabel.isNotEmpty()) "$fileName · $sizeLabel" else fileName,
-                message = "该文件已保存在手机 Download/iFlyTerm/ 目录，可直接${if (isApk) "安装" else "打开"}；如果电脑端已重新生成新文件，也可选择重新下载。",
-                positiveText = if (isApk) "立即安装" else "直接打开",
-                neutralText = "重新下载",
-                onPositive = {
-                    when (DownloadTaskStore.openDownloadedHostTask(this, existingTask)) {
-                        DownloadTaskStore.OpenTaskResult.OPENED -> Unit
-                        DownloadTaskStore.OpenTaskResult.NEED_INSTALL_PERMISSION -> {
-                            Toast.makeText(this, "请授予「安装未知应用」权限后再次点击安装", Toast.LENGTH_LONG).show()
-                        }
-                        DownloadTaskStore.OpenTaskResult.FILE_MISSING -> {
-                            Toast.makeText(this, "本地文件已被移除，正在重新下载...", Toast.LENGTH_SHORT).show()
-                            startDownloadFile(remotePath, fileName, cachedSize)
-                        }
-                        DownloadTaskStore.OpenTaskResult.FAILED -> {
-                            Toast.makeText(this, "无法直接打开该文件，请到下载管理中查看", Toast.LENGTH_LONG).show()
-                        }
+            // When remote metadata wasn't cached yet, verify freshness before offering install/open
+            // so a rebuilt same-path APK is never mistaken for the old local copy.
+            if (cachedMeta == null && effectiveHostId.isNotBlank()) {
+                val reqTag = HostTag(effectiveHostId, boundEpoch)
+                scope.launch {
+                    val freshMeta = withContext(Dispatchers.IO) {
+                        app.api.fetchFileMeta(remotePath, reqTag, minFreshAtMs = minFresh)
                     }
-                },
-                onNeutral = {
-                    startDownloadFile(remotePath, fileName, cachedSize)
+                    if (isFinishing || isDestroyed || app.currentHostEpoch() != reqTag.epoch) return@launch
+                    if (DownloadTaskStore.isCompletedTaskStale(existingTask, freshMeta, messageCreatedAtMs)) {
+                        adapter.notifyDataSetChanged()
+                        Toast.makeText(this@ChatActivity, "检测到文件已更新，正在重新下载...", Toast.LENGTH_SHORT).show()
+                        startDownloadFile(remotePath, fileName, freshMeta?.bytes?.takeIf { it > 0L } ?: cachedSize)
+                    } else {
+                        showCompletedDownloadedFileSheet(
+                            existingTask,
+                            remotePath,
+                            fileName,
+                            freshMeta?.bytes?.takeIf { it > 0L } ?: cachedSize
+                        )
+                    }
                 }
-            )
+                return
+            }
+            showCompletedDownloadedFileSheet(existingTask, remotePath, fileName, cachedSize)
             return
         }
 
@@ -3044,6 +3049,46 @@ class ChatActivity : AppCompatActivity() {
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("path", displayPath))
                 Toast.makeText(this, "已复制路径", Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+
+    private fun showCompletedDownloadedFileSheet(
+        existingTask: DownloadTask,
+        remotePath: String,
+        fileName: String,
+        cachedSize: Long
+    ) {
+        val isApk = fileName.endsWith(".apk", ignoreCase = true)
+        val sizeLabel = when {
+            existingTask.totalBytes > 0L -> DownloadTaskStore.formatBytes(existingTask.totalBytes)
+            cachedSize > 0L -> DownloadTaskStore.formatBytes(cachedSize)
+            else -> ""
+        }
+        ThemeHelper.showConfirmSheet(
+            context = this,
+            title = if (isApk) "安装包已下载" else "文件已下载",
+            subtitle = if (sizeLabel.isNotEmpty()) "$fileName · $sizeLabel" else fileName,
+            message = "该文件已保存在手机 Download/iFlyTerm/ 目录，可直接${if (isApk) "安装" else "打开"}；如果电脑端已重新生成新文件，也可选择重新下载。",
+            positiveText = if (isApk) "立即安装" else "直接打开",
+            neutralText = "重新下载",
+            onPositive = {
+                when (DownloadTaskStore.openDownloadedHostTask(this, existingTask)) {
+                    DownloadTaskStore.OpenTaskResult.OPENED -> Unit
+                    DownloadTaskStore.OpenTaskResult.NEED_INSTALL_PERMISSION -> {
+                        Toast.makeText(this, "请授予「安装未知应用」权限后再次点击安装", Toast.LENGTH_LONG).show()
+                    }
+                    DownloadTaskStore.OpenTaskResult.FILE_MISSING -> {
+                        Toast.makeText(this, "本地文件已被移除，正在重新下载...", Toast.LENGTH_SHORT).show()
+                        startDownloadFile(remotePath, fileName, cachedSize)
+                    }
+                    DownloadTaskStore.OpenTaskResult.FAILED -> {
+                        Toast.makeText(this, "无法直接打开该文件，请到下载管理中查看", Toast.LENGTH_LONG).show()
+                    }
+                }
+            },
+            onNeutral = {
+                startDownloadFile(remotePath, fileName, cachedSize)
             }
         )
     }
@@ -5755,7 +5800,7 @@ class ChatMessageAdapter(
     private var expandedThinkingIds: MutableSet<String>,
     private val inlineAudioPlayer: ChatInlineAudioPlayer,
     private val onSaveAudioFile: (String, String) -> Unit,
-    private val onDownloadFile: (String) -> Unit,
+    private val onDownloadFile: (String, Long?) -> Unit,
     private val onPreviewImage: (String, List<String>) -> Unit,
     private val onOpenUrl: (String) -> Unit,
     private val onCopyText: (String) -> Unit,
@@ -6612,7 +6657,7 @@ class ChatMessageAdapter(
             hostTag: HostTag,
             expandedSet: MutableSet<String>,
             canQuote: Boolean,
-            onDownloadFile: (String) -> Unit,
+            onDownloadFile: (String, Long?) -> Unit,
             onPreviewImage: (String, List<String>) -> Unit,
             onOpenUrl: (String) -> Unit,
             onCopyText: (String) -> Unit,
@@ -6806,6 +6851,7 @@ class ChatMessageAdapter(
                 }
             }
 
+            val itemCreatedAtMs = UiFormatHelper.parseIsoUtcMillis(item.createdAt)
             val cardRefs = fileRefs.filter { it.tier == 0 }
             val chipRefs = fileRefs.filter { it.tier > 0 }
             val onRefClick: (ChatFileExtractor.FileRef) -> Unit = { ref ->
@@ -6814,7 +6860,7 @@ class ChatMessageAdapter(
                 ) {
                     onPreviewImage(ref.remotePath, messageImagePaths)
                 } else {
-                    onDownloadFile(ref.remotePath)
+                    onDownloadFile(ref.remotePath, itemCreatedAtMs)
                 }
             }
 
@@ -6956,20 +7002,29 @@ class ChatMessageAdapter(
                     val isApk = ref.label.endsWith(".apk", ignoreCase = true)
                     val existingTask = DownloadTaskStore.peekLatestHostFileTask(hostTag.hostId, ref.remotePath)
                     val isDownloading = existingTask?.status == DownloadTask.STATUS_DOWNLOADING
-                    val isDownloaded = existingTask?.status == DownloadTask.STATUS_COMPLETED
-                    val actionHint = when {
+                    val isCompletedTask = existingTask?.status == DownloadTask.STATUS_COMPLETED
+                    val minFreshAt = itemCreatedAtMs ?: 0L
+                    val cachedMeta = app.api.getCachedFileMeta(hostTag.hostId, ref.remotePath, minFreshAtMs = minFreshAt)
+                    val cachedSize = cachedMeta?.bytes
+                    var isStaleUpdate = isCompletedTask && existingTask != null &&
+                        DownloadTaskStore.isCompletedTaskStale(existingTask, cachedMeta, itemCreatedAtMs)
+                    var isDownloaded = isCompletedTask && !isStaleUpdate
+
+                    fun buildActionHint(downloaded: Boolean, stale: Boolean): String = when {
                         isDownloading -> {
                             val pct = if ((existingTask?.totalBytes ?: -1L) > 0L) {
                                 (((existingTask?.downloadedBytes ?: 0L) * 100L) / existingTask!!.totalBytes).toInt().coerceIn(0, 100)
                             } else -1
                             if (pct >= 0) "下载中 $pct%" else "后台下载中..."
                         }
-                        isDownloaded && isApk -> "已下载 · 点击安装"
-                        isDownloaded -> "已下载 · 点击打开"
+                        stale -> "文件已更新，点击下载"
+                        downloaded && isApk -> "已下载 · 点击安装"
+                        downloaded -> "已下载 · 点击打开"
                         isAudioOrVideo -> "点击播放或下载"
                         canPreview -> "点击预览或下载"
                         else -> "点击下载"
                     }
+                    val actionHint = buildActionHint(isDownloaded, isStaleUpdate)
 
                     val card = LinearLayout(ctx).apply {
                         orientation = LinearLayout.HORIZONTAL
@@ -7018,7 +7073,6 @@ class ChatMessageAdapter(
                         maxLines = 1
                         ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
                     }
-                    val cachedSize = app.api.getCachedFileSize(hostTag.hostId, ref.remotePath)
                     val tvSub = TextView(ctx).apply {
                         text = when {
                             isDownloading -> actionHint
@@ -7032,7 +7086,11 @@ class ChatMessageAdapter(
                         setTextColor(
                             ContextCompat.getColor(
                                 ctx,
-                                if (isDownloaded) R.color.status_green else R.color.text_muted
+                                when {
+                                    isStaleUpdate -> R.color.status_amber
+                                    isDownloaded -> R.color.status_green
+                                    else -> R.color.text_muted
+                                }
                             )
                         )
                         maxLines = 1
@@ -7054,7 +7112,7 @@ class ChatMessageAdapter(
 
                     var apkInspected = false
                     fun applyApkInspectToCard(info: ApkInspectResult) {
-                        if (!info.valid) return
+                        if (!info.valid || isStaleUpdate) return
                         apkInspected = true
                         info.iconBitmap?.let { bmp ->
                             if (!bmp.isRecycled) {
@@ -7089,27 +7147,63 @@ class ChatMessageAdapter(
                         }
                     }
 
-                    if (isDownloaded && isApk && existingTask != null && ApkInspector.isInspectableApkTask(existingTask)) {
-                        val inspectKey = ApkInspector.memoryCacheKey(existingTask)
-                        val cachedApk = ApkInspector.getCached(inspectKey)
-                        if (cachedApk != null) {
-                            applyApkInspectToCard(cachedApk)
-                        } else {
-                            val expectedTag = "${hostTag.hostId}|${ref.remotePath}"
-                            val expectedKey = contentKey
-                            scope.launch {
-                                val inspected = ApkInspector.inspect(ctx, existingTask)
-                                if (boundContentKey == expectedKey &&
-                                    tvSub.tag == expectedTag &&
-                                    app.currentHostEpoch() == hostTag.epoch
-                                ) {
-                                    applyApkInspectToCard(inspected)
+                    val triggerApkInspectIfNeeded: () -> Unit = {
+                        if (isDownloaded && isApk && existingTask != null && ApkInspector.isInspectableApkTask(existingTask)) {
+                            val inspectKey = ApkInspector.memoryCacheKey(existingTask)
+                            val cachedApk = ApkInspector.getCached(inspectKey)
+                            if (cachedApk != null) {
+                                applyApkInspectToCard(cachedApk)
+                            } else {
+                                val expectedTag = "${hostTag.hostId}|${ref.remotePath}"
+                                val expectedKey = contentKey
+                                scope.launch {
+                                    val inspected = ApkInspector.inspect(ctx, existingTask)
+                                    if (boundContentKey == expectedKey &&
+                                        tvSub.tag == expectedTag &&
+                                        app.currentHostEpoch() == hostTag.epoch &&
+                                        isDownloaded && !isStaleUpdate
+                                    ) {
+                                        applyApkInspectToCard(inspected)
+                                    }
                                 }
                             }
                         }
                     }
 
-                    if (isDownloaded || isDownloading || canPreview) {
+                    val bindDownloadedDirectOpen: (TextView) -> Unit = { btn ->
+                        btn.setOnClickListener {
+                            if (isStaleUpdate || existingTask == null) {
+                                onRefClick(ref)
+                                return@setOnClickListener
+                            }
+                            // Guard against stale same-path APK before launching installer directly.
+                            val latestMeta = app.api.getCachedFileMeta(hostTag.hostId, ref.remotePath, minFreshAtMs = minFreshAt)
+                            if (latestMeta == null ||
+                                DownloadTaskStore.isCompletedTaskStale(existingTask, latestMeta, itemCreatedAtMs)
+                            ) {
+                                onRefClick(ref)
+                                return@setOnClickListener
+                            }
+                            when (DownloadTaskStore.openDownloadedHostTask(ctx, existingTask)) {
+                                DownloadTaskStore.OpenTaskResult.OPENED -> Unit
+                                DownloadTaskStore.OpenTaskResult.NEED_INSTALL_PERMISSION -> {
+                                    Toast.makeText(ctx, "请授予「安装未知应用」权限后再次点击安装", Toast.LENGTH_LONG).show()
+                                }
+                                DownloadTaskStore.OpenTaskResult.FILE_MISSING -> {
+                                    Toast.makeText(ctx, "本地文件已被移除，请重新下载", Toast.LENGTH_SHORT).show()
+                                    onRefClick(ref)
+                                }
+                                DownloadTaskStore.OpenTaskResult.FAILED -> {
+                                    Toast.makeText(ctx, "无法直接打开该文件", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        }
+                    }
+
+                    triggerApkInspectIfNeeded()
+
+                    var actionPillView: TextView? = null
+                    if (isDownloaded || isStaleUpdate || isDownloading || canPreview) {
                         val pillLabel = when {
                             isDownloading -> {
                                 val pct = if ((existingTask?.totalBytes ?: -1L) > 0L) {
@@ -7117,15 +7211,17 @@ class ChatMessageAdapter(
                                 } else -1
                                 if (pct >= 0) "$pct%" else "下载中"
                             }
+                            isStaleUpdate && canPreview -> if (isAudioOrVideo) "播放" else "预览"
+                            isStaleUpdate -> "下载"
                             isDownloaded && isApk -> "安装"
                             isDownloaded -> "打开"
                             isAudioOrVideo -> "播放"
                             else -> "预览"
                         }
-                        val pillColor = if (isDownloaded) {
-                            ContextCompat.getColor(ctx, R.color.status_green)
-                        } else {
-                            ContextCompat.getColor(ctx, R.color.accent_blue)
+                        val pillColor = when {
+                            isStaleUpdate -> ContextCompat.getColor(ctx, R.color.status_amber)
+                            isDownloaded -> ContextCompat.getColor(ctx, R.color.status_green)
+                            else -> ContextCompat.getColor(ctx, R.color.accent_blue)
                         }
                         val tvAction = TextView(ctx).apply {
                             text = pillLabel
@@ -7134,28 +7230,17 @@ class ChatMessageAdapter(
                             setTextColor(pillColor)
                             setBackgroundResource(R.drawable.bg_pill)
                             setPadding((10 * dp).toInt(), (5 * dp).toInt(), (10 * dp).toInt(), (5 * dp).toInt())
-                            if (isDownloaded && existingTask != null && !canPreview) {
-                                setOnClickListener {
-                                    when (DownloadTaskStore.openDownloadedHostTask(ctx, existingTask)) {
-                                        DownloadTaskStore.OpenTaskResult.OPENED -> Unit
-                                        DownloadTaskStore.OpenTaskResult.NEED_INSTALL_PERMISSION -> {
-                                            Toast.makeText(ctx, "请授予「安装未知应用」权限后再次点击安装", Toast.LENGTH_LONG).show()
-                                        }
-                                        DownloadTaskStore.OpenTaskResult.FILE_MISSING -> {
-                                            Toast.makeText(ctx, "本地文件已被移除，请重新下载", Toast.LENGTH_SHORT).show()
-                                            onRefClick(ref)
-                                        }
-                                        DownloadTaskStore.OpenTaskResult.FAILED -> {
-                                            Toast.makeText(ctx, "无法直接打开该文件", Toast.LENGTH_LONG).show()
-                                        }
+                            when {
+                                isStaleUpdate -> setOnClickListener { onRefClick(ref) }
+                                isDownloaded && existingTask != null && !canPreview -> bindDownloadedDirectOpen(this)
+                                isDownloading -> {
+                                    setOnClickListener {
+                                        ctx.startActivity(Intent(ctx, DownloadManagerActivity::class.java))
                                     }
-                                }
-                            } else if (isDownloading) {
-                                setOnClickListener {
-                                    ctx.startActivity(Intent(ctx, DownloadManagerActivity::class.java))
                                 }
                             }
                         }
+                        actionPillView = tvAction
                         card.addView(
                             tvAction,
                             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -7184,24 +7269,71 @@ class ChatMessageAdapter(
                         }
                     )
 
-                    val skipHeadSizeProbe = isDownloaded &&
-                        (isApk || (existingTask?.totalBytes ?: -1L) > 0L)
-                    if (cachedSize == null && !skipHeadSizeProbe && hostTag.hostId.isNotBlank()) {
+                    if (cachedMeta == null && hostTag.hostId.isNotBlank()) {
                         val expectedTag = "${hostTag.hostId}|${ref.remotePath}"
                         val expectedKey = contentKey
                         scope.launch {
-                            val bytes = withContext(Dispatchers.IO) {
-                                app.api.fetchFileSize(ref.remotePath, hostTag)
+                            val freshMeta = withContext(Dispatchers.IO) {
+                                app.api.fetchFileMeta(ref.remotePath, hostTag, minFreshAtMs = minFreshAt)
                             }
-                            if (!apkInspected &&
-                                boundContentKey == expectedKey &&
+                            if (boundContentKey == expectedKey &&
                                 tvSub.tag == expectedTag &&
                                 app.currentHostEpoch() == hostTag.epoch
                             ) {
-                                tvSub.text = if (bytes > 0L) {
-                                    "${DownloadTaskStore.formatBytes(bytes)} · $actionHint"
-                                } else {
-                                    actionHint
+                                val bytes = freshMeta?.bytes ?: -1L
+                                if (isCompletedTask && existingTask != null &&
+                                    DownloadTaskStore.isCompletedTaskStale(existingTask, freshMeta, itemCreatedAtMs)
+                                ) {
+                                    isStaleUpdate = true
+                                    isDownloaded = false
+                                    apkInspected = false
+                                    ivApkIcon.visibility = View.GONE
+                                    tvExt.visibility = View.VISIBLE
+                                    tvName.text = ref.label
+                                    tvApkPkg.visibility = View.GONE
+                                    val updatedHint = buildActionHint(downloaded = false, stale = true)
+                                    tvSub.text = if (bytes > 0L) {
+                                        "${DownloadTaskStore.formatBytes(bytes)} · $updatedHint"
+                                    } else {
+                                        updatedHint
+                                    }
+                                    tvSub.setTextColor(ContextCompat.getColor(ctx, R.color.status_amber))
+                                    actionPillView?.apply {
+                                        text = if (canPreview) {
+                                            if (isAudioOrVideo) "播放" else "预览"
+                                        } else "下载"
+                                        setTextColor(ContextCompat.getColor(ctx, R.color.status_amber))
+                                        setOnClickListener { onRefClick(ref) }
+                                    }
+                                } else if (isCompletedTask && existingTask != null && isStaleUpdate) {
+                                    // HEAD confirmed remote content matches local copy; revert timestamp-fallback stale state.
+                                    isStaleUpdate = false
+                                    isDownloaded = true
+                                    val freshHint = buildActionHint(downloaded = true, stale = false)
+                                    val displayBytes = if (bytes > 0L) bytes else existingTask.totalBytes
+                                    tvSub.text = if (displayBytes > 0L) {
+                                        "${DownloadTaskStore.formatBytes(displayBytes)} · $freshHint"
+                                    } else {
+                                        freshHint
+                                    }
+                                    tvSub.setTextColor(ContextCompat.getColor(ctx, R.color.status_green))
+                                    actionPillView?.apply {
+                                        text = if (isApk) "安装" else "打开"
+                                        setTextColor(ContextCompat.getColor(ctx, R.color.status_green))
+                                        if (!canPreview) {
+                                            bindDownloadedDirectOpen(this)
+                                        } else {
+                                            setOnClickListener { onRefClick(ref) }
+                                        }
+                                    }
+                                    triggerApkInspectIfNeeded()
+                                } else if (!apkInspected) {
+                                    val hintNow = buildActionHint(isDownloaded, isStaleUpdate)
+                                    tvSub.text = if (bytes > 0L) {
+                                        "${DownloadTaskStore.formatBytes(bytes)} · $hintNow"
+                                    } else {
+                                        hintNow
+                                    }
                                 }
                             }
                         }
