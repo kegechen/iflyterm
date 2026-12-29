@@ -69,6 +69,7 @@ import io.qzz.ifly.agychat.data.DownloadTaskStore
 import io.qzz.ifly.agychat.data.OptimisticPrompt
 import io.qzz.ifly.agychat.data.PendingAuthPrompt
 import io.qzz.ifly.agychat.data.SessionNotifier
+import io.qzz.ifly.agychat.data.SessionStateHelper
 import io.qzz.ifly.agychat.data.SessionTeamInfo
 import io.qzz.ifly.agychat.databinding.ActivityChatBinding
 import io.qzz.ifly.agychat.databinding.ItemChatAssistantBinding
@@ -124,6 +125,9 @@ class ChatActivity : AppCompatActivity() {
     private var activeSideTitle: String = ""
     private var cwd: String = ""
     private var runState: String = "idle"
+    private var stateReason: String = ""
+    private var stateSeq: Long = 0L
+    private val dismissingStateKeys = mutableSetOf<String>()
     private var userScrolledUp = false
     private var firstLoadDone = false
     private var isSending = false
@@ -298,6 +302,21 @@ class ChatActivity : AppCompatActivity() {
         rootTitle = initTitle
         binding.tvChatTitle.text = initTitle
         warmSession = ChatSessionStore.getOrCreate(conversationId, boundPid, initTitle, hostId = boundHostId)
+        if (!warmSession.initialized) {
+            val cachedTab = ChatSessionStore.getCachedConversations(boundHostId)?.tabs?.firstOrNull { t ->
+                (conversationId.isNotBlank() && t.conversationId == conversationId) ||
+                    (boundPid > 0L && t.wtPid == boundPid)
+            }
+            if (cachedTab != null) {
+                runState = cachedTab.runState.ifBlank { SessionStateHelper.STATE_IDLE }
+                stateReason = cachedTab.stateReason
+                stateSeq = cachedTab.stateSeq
+            }
+        } else {
+            runState = warmSession.runState
+            stateReason = warmSession.stateReason
+            stateSeq = warmSession.stateSeq
+        }
         app.addHostSwitchListener(hostSwitchListener)
 
         markwon = Markwon.builder(this)
@@ -448,6 +467,7 @@ class ChatActivity : AppCompatActivity() {
             true
         }
         binding.llChatHeader.setOnClickListener { openMonitorSheet() }
+        binding.btnChatDismissState.setOnClickListener { dismissCurrentSessionState() }
         binding.tvChatTeamBadge.setOnClickListener { showTeamSquadSheet() }
         binding.btnChatTerminal.setOnClickListener { openEmbeddedTerminal() }
         binding.btnChatMonitor.setOnClickListener { openMonitorSheet() }
@@ -2095,6 +2115,8 @@ class ChatActivity : AppCompatActivity() {
         isLoadingMore = false
         cancelPendingJump()
         runState = nextSession.runState
+        stateReason = nextSession.stateReason
+        stateSeq = nextSession.stateSeq
         hasMoreHistory = nextSession.hasMore
         hideScrollBottomFab()
         lastQueueRenderKey = ""
@@ -2566,6 +2588,8 @@ class ChatActivity : AppCompatActivity() {
             }
         }
         runState = warmSession.runState
+        stateReason = warmSession.stateReason
+        stateSeq = warmSession.stateSeq
         hasMoreHistory = warmSession.hasMore
 
         val shouldAutoScroll = pendingJumpSeq <= 0 && (!firstLoadDone || !userScrolledUp)
@@ -2592,10 +2616,10 @@ class ChatActivity : AppCompatActivity() {
                 scrollToBottom()
             }
         }
-        updateModeBars()
-        renderQueuePanel()
         updatePendingQuestionUi(warmSession.pendingQuestion)
         updatePendingAuthPromptUi(warmSession.pendingAuthPrompt)
+        updateModeBars()
+        renderQueuePanel()
         refreshActiveSearchIfOpen()
     }
 
@@ -3040,6 +3064,7 @@ class ChatActivity : AppCompatActivity() {
         }
         currentAuthPrompt = prompt
         binding.cardPendingAuthPrompt.visibility = View.VISIBLE
+        binding.btnChatDismissState.visibility = View.GONE
         if (prompt.kind == "tui_confirm") {
             val trustOpt = prompt.options.firstOrNull { it.key == "trust" }
             val exitOpt = prompt.options.firstOrNull { it.key == "exit" }
@@ -3411,6 +3436,8 @@ class ChatActivity : AppCompatActivity() {
         isLoadingMore = false
         cancelPendingJump()
         runState = nextSession.runState
+        stateReason = nextSession.stateReason
+        stateSeq = nextSession.stateSeq
         hasMoreHistory = nextSession.hasMore
         hideScrollBottomFab()
         lastQueueRenderKey = ""
@@ -3497,53 +3524,83 @@ class ChatActivity : AppCompatActivity() {
         val hasRunningSubagents = !isSide && warmSession.runningSubagentsCount > 0
         val hasRunningTasks = !isSide && warmSession.runningTasksCount > 0
         val hasActiveBackground = hasRunningSubagents || hasRunningTasks
+        val hasActiveAuth = currentAuthPrompt != null || warmSession.pendingAuthPrompt != null
+        val canDismissState = !wsDisconnected && !isSide && online &&
+            SessionStateHelper.canDismiss(runState, stateReason, hasPendingAuthPrompt = hasActiveAuth)
+        val dismissKey = currentDismissStateLockKey()
+        val dismissBusy = dismissKey.isNotEmpty() && dismissKey in dismissingStateKeys
+        binding.btnChatDismissState.visibility = if (canDismissState) View.VISIBLE else View.GONE
+        if (canDismissState) {
+            binding.btnChatDismissState.isEnabled = !dismissBusy
+            binding.btnChatDismissState.alpha = if (dismissBusy) 0.55f else 1f
+            binding.btnChatDismissState.text = if (dismissBusy) "处理中" else "标为空闲"
+        }
+
+        val isAttentionState = !isSide &&
+            (runState == SessionStateHelper.STATE_NEEDS_REVIEW || runState == SessionStateHelper.STATE_ERROR)
+        val isWaitingState = !isSide && online && runState == SessionStateHelper.STATE_WAITING && !hasActiveBackground
+        val isHeaderRunning = !wsDisconnected && !isAttentionState &&
+            (online || isSide || hasActiveBackground) &&
+            (runState == SessionStateHelper.STATE_RUNNING || hasActiveBackground)
+        val isHeaderIdleOnline = !wsDisconnected && !isSide && online && !isAttentionState && !isWaitingState && !isHeaderRunning
+
         val baseStatus = when {
             wsDisconnected -> "⚠ ${warmSession.lastConnStatusText}"
             isSide && activeSessionKind == "btw" -> "/btw 旁路"
-            isSide && runState == "running" -> "● 子 Agent 运行中"
+            isSide && runState == SessionStateHelper.STATE_RUNNING -> "子 Agent 运行中"
             isSide -> "子 Agent"
-            runState == "needs_review" -> "✋ 等待确认"
-            runState == "error" -> "⚠ 执行出错"
-            !online && hasRunningSubagents && hasRunningTasks -> "● 子 Agent · 任务运行中"
-            !online && hasRunningSubagents -> "● 子 Agent 运行中"
-            !online && hasRunningTasks -> "● 后台任务运行中"
+            runState == SessionStateHelper.STATE_NEEDS_REVIEW -> SessionStateHelper.labelWithReason(runState, stateReason)
+            runState == SessionStateHelper.STATE_ERROR -> SessionStateHelper.labelWithReason(runState, stateReason)
+            !online && hasRunningSubagents && hasRunningTasks -> "子 Agent · 任务运行中"
+            !online && hasRunningSubagents -> "子 Agent 运行中"
+            !online && hasRunningTasks -> "后台任务运行中"
             !online -> "历史对话"
-            runState == "running" && hasRunningSubagents && hasRunningTasks -> "● 运行中（子 Agent · 任务）"
-            runState == "running" && hasRunningSubagents -> "● 运行中（子 Agent）"
-            runState == "running" && hasRunningTasks -> "● 运行中（后台任务）"
-            runState == "running" -> "● 思考/执行中"
-            else -> "在线"
+            runState == SessionStateHelper.STATE_RUNNING && hasRunningSubagents && hasRunningTasks -> "运行中（子 Agent · 任务）"
+            runState == SessionStateHelper.STATE_RUNNING && hasRunningSubagents -> "运行中（子 Agent）"
+            runState == SessionStateHelper.STATE_RUNNING && hasRunningTasks -> "运行中（后台任务）"
+            runState == SessionStateHelper.STATE_RUNNING -> "运行中"
+            isWaitingState -> SessionStateHelper.labelWithReason(runState, stateReason)
+            else -> SessionStateHelper.label(SessionStateHelper.STATE_IDLE)
         }
-        val isAttentionState = !isSide && (runState == "needs_review" || runState == "error")
-        val isHeaderRunning = !wsDisconnected && !isAttentionState &&
-            (online || isSide || hasActiveBackground) &&
-            (runState == "running" || hasActiveBackground)
-        val rawSubtitle = if (wsDisconnected) {
+        val displaySubtitle = if (wsDisconnected) {
             baseStatus
         } else if (telemetry.isNotBlank()) {
             "$baseStatus · $telemetry"
         } else {
             when {
                 isSide && activeSessionKind == "btw" -> "/btw 旁路对话 · 点击标题切换会话"
-                isSide && runState == "running" -> "● 子 Agent 思考/执行中..."
+                isSide && runState == SessionStateHelper.STATE_RUNNING -> "子 Agent 运行中..."
                 isSide -> "子 Agent 会话（只读）· 点击标题切换会话"
-                !online && hasRunningSubagents -> "● 子 Agent 仍在后台运行中..."
-                !online && hasRunningTasks -> "● 后台任务运行中..."
+                isAttentionState -> baseStatus
+                isWaitingState -> baseStatus
+                !online && hasRunningSubagents -> "子 Agent 仍在后台运行中..."
+                !online && hasRunningTasks -> "后台任务运行中..."
                 !online -> "历史对话（只读）· 点击下方可恢复到终端"
-                runState == "running" && hasRunningSubagents -> "● 子 Agent 思考/执行中..."
-                runState == "running" && hasRunningTasks -> "● 后台任务运行中..."
-                runState == "running" -> "● 思考/执行中..."
-                else -> "在线 · 实时双向同步"
+                runState == SessionStateHelper.STATE_RUNNING && hasRunningSubagents -> "子 Agent 运行中..."
+                runState == SessionStateHelper.STATE_RUNNING && hasRunningTasks -> "后台任务运行中..."
+                runState == SessionStateHelper.STATE_RUNNING -> "运行中..."
+                else -> "空闲 · 实时双向同步"
             }
         }
-        val accentBlue = ContextCompat.getColor(this, R.color.accent_blue)
-        val displaySubtitle = if (isHeaderRunning) {
-            binding.viewChatRunDot.visibility = View.VISIBLE
-            binding.viewChatRunDot.setStatusDot(color = accentBlue, pulsing = true)
-            rawSubtitle.removePrefix("● ")
-        } else {
-            hideChatRunDot()
-            rawSubtitle
+        when {
+            wsDisconnected -> hideChatRunDot()
+            isAttentionState -> {
+                binding.viewChatRunDot.visibility = View.VISIBLE
+                binding.viewChatRunDot.setSessionState(runState)
+            }
+            isHeaderRunning -> {
+                binding.viewChatRunDot.visibility = View.VISIBLE
+                binding.viewChatRunDot.setSessionState(SessionStateHelper.STATE_RUNNING)
+            }
+            isWaitingState -> {
+                binding.viewChatRunDot.visibility = View.VISIBLE
+                binding.viewChatRunDot.setSessionState(SessionStateHelper.STATE_WAITING)
+            }
+            isHeaderIdleOnline -> {
+                binding.viewChatRunDot.visibility = View.VISIBLE
+                binding.viewChatRunDot.setSessionState(SessionStateHelper.STATE_IDLE)
+            }
+            else -> hideChatRunDot()
         }
         binding.tvChatSubtitle.text = MonitorSheetHelper.buildStyledSubtitle(
             this,
@@ -3555,6 +3612,9 @@ class ChatActivity : AppCompatActivity() {
                 this,
                 when {
                     wsDisconnected -> R.color.status_amber
+                    !isSide && runState == SessionStateHelper.STATE_NEEDS_REVIEW -> R.color.status_amber
+                    !isSide && runState == SessionStateHelper.STATE_ERROR -> R.color.status_red
+                    isWaitingState -> R.color.status_indigo
                     isHeaderRunning -> R.color.accent_blue
                     else -> R.color.text_secondary
                 }
@@ -3565,13 +3625,97 @@ class ChatActivity : AppCompatActivity() {
         updateActionButton()
     }
 
+    private fun currentDismissStateLockKey(): String {
+        val cid = conversationId.trim()
+        return when {
+            cid.isNotEmpty() -> "$boundHostId::cid:$cid"
+            boundPid > 0L -> "$boundHostId::pid:$boundPid"
+            else -> ""
+        }
+    }
+
+    private fun dismissCurrentSessionState() {
+        if (isFinishing || isDestroyed || activeSessionKind != "main" || boundPid <= 0L) return
+        val hasActiveAuth = currentAuthPrompt != null || warmSession.pendingAuthPrompt != null
+        if (!SessionStateHelper.canDismiss(runState, stateReason, hasPendingAuthPrompt = hasActiveAuth)) return
+        val app = AgyChatApp.instance
+        if (app.getActiveHostId() != boundHostId || app.currentHostEpoch() != boundEpoch) return
+
+        val targetSession = warmSession
+        val targetConv = conversationId.trim()
+        val targetPid = boundPid
+        val lockKey = currentDismissStateLockKey()
+        if (lockKey.isEmpty() || !dismissingStateKeys.add(lockKey)) return
+
+        val effectiveSeq = stateSeq.takeIf { it > 0L } ?: (targetSession.items.lastOrNull()?.seq?.toLong() ?: 0L)
+        val reqTag = HostTag(boundHostId, boundEpoch)
+        updateModeBars()
+        scope.launch {
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    app.api.dismissSessionState(
+                        conversationId = targetConv,
+                        wtPid = targetPid,
+                        seq = effectiveSeq,
+                        hostTag = reqTag
+                    )
+                }
+                if (isFinishing || isDestroyed ||
+                    app.getActiveHostId() != boundHostId ||
+                    app.currentHostEpoch() != boundEpoch
+                ) {
+                    return@launch
+                }
+                val nextState = res.runState.ifBlank { SessionStateHelper.STATE_IDLE }
+                val nextReason = res.stateReason
+                val nextSeq = if (res.stateSeq > 0L) res.stateSeq else effectiveSeq
+                ChatSessionStore.syncSessionStateAcrossCaches(
+                    hostId = boundHostId,
+                    conversationId = targetConv,
+                    wtPid = targetPid,
+                    runState = nextState,
+                    stateReason = nextReason,
+                    stateSeq = nextSeq
+                )
+                SessionNotifier.syncStateFromWs(boundHostId, targetPid, targetConv, nextState)
+                if (warmSession === targetSession) {
+                    targetSession.runState = nextState
+                    targetSession.stateReason = nextReason
+                    if (nextSeq > 0L) targetSession.stateSeq = nextSeq
+                    runState = nextState
+                    stateReason = nextReason
+                    if (nextSeq > 0L) stateSeq = nextSeq
+                }
+                val toastMsg = if (nextState == SessionStateHelper.STATE_NEEDS_REVIEW && nextReason.isNotBlank()) {
+                    "当前存在待处理的「$nextReason」，请先完成确认"
+                } else {
+                    "已标记为空闲"
+                }
+                Toast.makeText(this@ChatActivity, toastMsg, Toast.LENGTH_SHORT).show()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                if (t is HostSwitchingException) return@launch
+                if (!isFinishing && !isDestroyed &&
+                    app.getActiveHostId() == boundHostId &&
+                    app.currentHostEpoch() == boundEpoch
+                ) {
+                    Toast.makeText(this@ChatActivity, "标为空闲失败：${t.message ?: "网络异常"}", Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                dismissingStateKeys.remove(lockKey)
+                if (!isFinishing && !isDestroyed) {
+                    updateModeBars()
+                }
+            }
+        }
+    }
+
     private fun hideChatRunDot() {
         if (!::binding.isInitialized) return
-        binding.viewChatRunDot.setStatusDot(
-            color = ContextCompat.getColor(this, R.color.accent_blue),
-            pulsing = false
-        )
+        binding.viewChatRunDot.stopAnimation()
         binding.viewChatRunDot.visibility = View.GONE
+        binding.btnChatDismissState.visibility = View.GONE
     }
 
     private fun updateTeamBadgeUi() {
@@ -4537,6 +4681,21 @@ class ChatActivity : AppCompatActivity() {
 
         // 1. 当前会话
         val sessionItems = mutableListOf<GlobalMoreSheetHelper.MenuItem>()
+        val canDismissInMenu = activeSessionKind == "main" && boundPid > 0L &&
+            SessionStateHelper.canDismiss(
+                runState,
+                stateReason,
+                hasPendingAuthPrompt = (currentAuthPrompt != null || warmSession.pendingAuthPrompt != null)
+            )
+        if (canDismissInMenu) {
+            sessionItems.add(
+                GlobalMoreSheetHelper.MenuItem.Action(
+                    title = "标为空闲",
+                    value = SessionStateHelper.labelWithReason(runState, stateReason),
+                    subtitle = "已确认或无需处理，将当前会话标记为空闲"
+                ) { dismissCurrentSessionState() }
+            )
+        }
         val shortCode = UiFormatHelper.shortSessionCode(conversationId)
         if (shortCode.isNotEmpty()) {
             sessionItems.add(

@@ -3,6 +3,58 @@ package io.qzz.ifly.agychat.data
 import org.json.JSONArray
 import org.json.JSONObject
 
+object SessionStateHelper {
+    const val STATE_NEEDS_REVIEW = "needs_review"
+    const val STATE_ERROR = "error"
+    const val STATE_RUNNING = "running"
+    const val STATE_WAITING = "waiting"
+    const val STATE_IDLE = "idle"
+
+    private val HARD_BLOCK_REASONS = setOf("目录信任", "凭据验证", "OAuth 授权", "认证确认")
+
+    fun isHardBlockReason(reason: String): Boolean = reason.trim() in HARD_BLOCK_REASONS
+
+    fun canDismiss(runState: String, stateReason: String, hasPendingAuthPrompt: Boolean = false): Boolean {
+        return runState == STATE_NEEDS_REVIEW && !hasPendingAuthPrompt && !isHardBlockReason(stateReason)
+    }
+
+    fun label(runState: String): String = when (runState) {
+        STATE_NEEDS_REVIEW -> "待确认"
+        STATE_ERROR -> "出错"
+        STATE_RUNNING -> "运行中"
+        STATE_WAITING -> "等待中"
+        else -> "空闲"
+    }
+
+    fun labelWithReason(runState: String, stateReason: String): String {
+        val base = label(runState)
+        val r = stateReason.trim()
+        return if (r.isNotEmpty()) "$base · $r" else base
+    }
+
+    fun urgencyRank(runState: String): Int = when (runState) {
+        STATE_NEEDS_REVIEW -> 0
+        STATE_ERROR -> 1
+        STATE_RUNNING -> 2
+        STATE_WAITING -> 3
+        else -> 4
+    }
+
+    fun isFiveStateTab(hasAgy: Boolean, runState: String): Boolean {
+        return hasAgy || runState == STATE_NEEDS_REVIEW || runState == STATE_ERROR
+    }
+}
+
+data class DismissSessionStateResult(
+    val ok: Boolean = true,
+    val conversationId: String = "",
+    val wtPid: Long = 0L,
+    val dismissedSeq: Long = 0L,
+    val runState: String = SessionStateHelper.STATE_IDLE,
+    val stateReason: String = "",
+    val stateSeq: Long = 0L
+)
+
 data class SessionTeamInfo(
     val teamId: String,
     val colorIndex: Int,
@@ -22,6 +74,8 @@ data class AgyTabSummary(
     val conversationId: String,
     val bindSource: String,
     val runState: String,
+    val stateReason: String = "",
+    val stateSeq: Long = 0L,
     val preview: String,
     val updatedAt: String,
     val startedAt: Long = 0L,
@@ -46,6 +100,8 @@ data class AgyConversationSummary(
     val messageCount: Int,
     val boundPid: Long,
     val runState: String,
+    val stateReason: String = "",
+    val stateSeq: Long = 0L,
     val draftText: String = "",
     val draftUpdatedAt: Long = 0L
 )
@@ -365,6 +421,8 @@ data class ChatSnapshot(
     val title: String,
     val boundPid: Long,
     val runState: String,
+    val stateReason: String = "",
+    val stateSeq: Long = 0L,
     val lastSeq: Int,
     val totalCount: Int,
     val hasMore: Boolean,
@@ -400,6 +458,8 @@ object AgyJsonParser {
                     conversationId = o.optString("conversation_id", ""),
                     bindSource = o.optString("bind_source", ""),
                     runState = o.optString("run_state", "idle"),
+                    stateReason = o.optString("state_reason", ""),
+                    stateSeq = o.optLong("state_seq", 0L),
                     preview = o.optString("preview", ""),
                     updatedAt = o.optString("updated_at", ""),
                     startedAt = o.optLong("started_at", 0L),
@@ -430,6 +490,8 @@ object AgyJsonParser {
                     messageCount = o.optInt("message_count", 0),
                     boundPid = o.optLong("bound_pid", 0),
                     runState = o.optString("run_state", "idle"),
+                    stateReason = o.optString("state_reason", ""),
+                    stateSeq = o.optLong("state_seq", 0L),
                     draftText = o.optString("draft_text", ""),
                     draftUpdatedAt = o.optLong("draft_updated_at", 0L)
                 )
@@ -670,6 +732,9 @@ object AgyJsonParser {
         val serverDraftText = if (hasServerDraft) root.optString("draft_text", "") else ""
         val serverDraftUpdatedAt = if (hasServerDraft) root.optLong("draft_updated_at", 0L) else 0L
 
+        val parsedLastSeq = root.optInt("last_seq", 0)
+        val parsedStateSeq = root.optLong("state_seq", 0L).let { if (it > 0L) it else parsedLastSeq.toLong() }
+
         return ChatSnapshot(
             type = root.optString("type", "snapshot"),
             conversationId = root.optString("conversation_id", ""),
@@ -677,7 +742,9 @@ object AgyJsonParser {
             title = root.optString("title", ""),
             boundPid = root.optLong("bound_pid", 0),
             runState = root.optString("run_state", "idle"),
-            lastSeq = root.optInt("last_seq", 0),
+            stateReason = root.optString("state_reason", ""),
+            stateSeq = parsedStateSeq,
+            lastSeq = parsedLastSeq,
             totalCount = root.optInt("total_count", items.size),
             hasMore = root.optBoolean("has_more", false),
             items = items,

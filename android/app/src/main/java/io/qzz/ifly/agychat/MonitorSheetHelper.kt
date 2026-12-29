@@ -549,7 +549,10 @@ object MonitorSheetHelper {
                 topRow.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
 
                 val (statusLabel, statusColor) = when (entry.status) {
-                    "running" -> "● 运行中" to ContextCompat.getColor(context, R.color.status_amber)
+                    "needs_review" -> "● 待确认" to ContextCompat.getColor(context, R.color.status_amber)
+                    "error" -> "● 出错" to ContextCompat.getColor(context, R.color.status_red)
+                    "running" -> "● 运行中" to ContextCompat.getColor(context, R.color.status_blue)
+                    "waiting" -> "● 等待中" to ContextCompat.getColor(context, R.color.status_indigo)
                     "idle" -> "● 空闲" to ContextCompat.getColor(context, R.color.status_green)
                     "killed" -> "○ 已结束" to ContextCompat.getColor(context, R.color.text_muted)
                     else -> "✓ 已完成" to ContextCompat.getColor(context, R.color.status_green)

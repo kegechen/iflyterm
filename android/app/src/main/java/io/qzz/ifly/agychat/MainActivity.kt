@@ -53,6 +53,7 @@ import io.qzz.ifly.agychat.data.RelayAccountStore
 import io.qzz.ifly.agychat.data.ServerHealthInfo
 import io.qzz.ifly.agychat.data.ServerUpgradeManager
 import io.qzz.ifly.agychat.data.SessionNotifier
+import io.qzz.ifly.agychat.data.SessionStateHelper
 import io.qzz.ifly.agychat.databinding.ActivityMainBinding
 import io.qzz.ifly.agychat.databinding.ItemConversationBinding
 import io.qzz.ifly.agychat.tsnet.TsnetStatus
@@ -119,6 +120,9 @@ class MainActivity : AppCompatActivity() {
     private var pinOpSeq: Long = 0L
     private val latestPinOpSeqByKey = mutableMapOf<String, Long>()
     private val pendingPinOverrides = mutableMapOf<String, PendingPinOp>()
+    private val dismissingStateKeys = mutableSetOf<String>()
+    private var attentionReviewCycleIdx: Int = -1
+    private var attentionErrorCycleIdx: Int = -1
     private val orderStabilizer = ConversationOrderStabilizer()
 
     private val hostSwitchListener = object : HostSwitchListener {
@@ -136,7 +140,11 @@ class MainActivity : AppCompatActivity() {
             expandedHistoryIds.clear()
             latestPinOpSeqByKey.clear()
             pendingPinOverrides.clear()
+            dismissingStateKeys.clear()
+            attentionReviewCycleIdx = -1
+            attentionErrorCycleIdx = -1
             orderStabilizer.reset()
+            binding.barAttentionSummary.visibility = View.GONE
             clearServerSearchState(resetSupported = true)
             adapter.closeOpenSwipe(animate = false)
             binding.swipeRefresh.isEnabled = true
@@ -261,6 +269,9 @@ class MainActivity : AppCompatActivity() {
         },
         onSwipeDraggingChanged = { dragging ->
             binding.swipeRefresh.isEnabled = !dragging
+        },
+        onDismissState = { tab ->
+            dismissTabState(tab)
         }
     )
 
@@ -357,6 +368,8 @@ class MainActivity : AppCompatActivity() {
         binding.btnOpenAuthUrl.setOnClickListener { openAuthInBrowser() }
         binding.btnAddMenu.setOnClickListener { showAddPopoverMenu(it) }
         binding.btnMainMore.setOnClickListener { showMainMoreMenu() }
+        binding.btnAttnReview.setOnClickListener { jumpToNextAttentionSession(SessionStateHelper.STATE_NEEDS_REVIEW) }
+        binding.btnAttnError.setOnClickListener { jumpToNextAttentionSession(SessionStateHelper.STATE_ERROR) }
 
         binding.btnSearchClear.setOnClickListener {
             binding.etSearch.setText("")
@@ -765,6 +778,16 @@ class MainActivity : AppCompatActivity() {
         val code = UiFormatHelper.shortSessionCode(tab.conversationId)
         val displayTitle = tab.title.ifBlank { "PID ${tab.wtPid}" }
         val options = buildList {
+            if (SessionStateHelper.canDismiss(tab.runState, tab.stateReason)) {
+                add(
+                    ThemeHelper.SheetAction(
+                        title = "✓ 标为空闲",
+                        subtitle = "已确认或无需处理（当前：${SessionStateHelper.labelWithReason(tab.runState, tab.stateReason)}）"
+                    ) {
+                        dismissTabState(tab)
+                    }
+                )
+            }
             add(
                 ThemeHelper.SheetAction(
                     title = if (tab.pinned) "取消置顶" else "📌 置顶会话",
@@ -1095,8 +1118,10 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         binding.swipeRefresh.isEnabled = true
         updateHostHeaderUi()
-        AgyChatApp.instance.pokeNetworkAsync()
-        latestPayload?.let { renderPayload(it) }
+        val app = AgyChatApp.instance
+        app.pokeNetworkAsync()
+        val latest = ChatSessionStore.getCachedConversations(app.getActiveHostId()) ?: latestPayload
+        latest?.let { renderPayload(it) }
         startPolling()
     }
 
@@ -2252,6 +2277,7 @@ class MainActivity : AppCompatActivity() {
                 t.preview.lowercase(Locale.ROOT).contains(q) ||
                 t.provider.lowercase(Locale.ROOT).contains(q) ||
                 t.cwd.lowercase(Locale.ROOT).contains(q) ||
+                t.stateReason.lowercase(Locale.ROOT).contains(q) ||
                 (t.team != null && (q == "协同" || q == "协作" || q == "team" || t.team.peers.any { it.lowercase(Locale.ROOT).contains(q) })) ||
                 (code.isNotEmpty() && (code.contains(q) || (qBare.isNotEmpty() && code.removePrefix("#").contains(qBare)))))
         }.sortedWith(tabComparator)
@@ -2269,17 +2295,22 @@ class MainActivity : AppCompatActivity() {
                 val hit = if (hasServerHits) {
                     serverSearchHitsByConvId[t.conversationId] ?: serverSearchHitsByPid[t.wtPid]
                 } else null
-                rows.add(ListRow.TabRow(t, draft, hit, if (hit != null) searchQuery else ""))
+                val dismissing = dismissStateLockKey(hostId, t.conversationId, t.wtPid) in dismissingStateKeys
+                rows.add(ListRow.TabRow(t, draft, hit, if (hit != null) searchQuery else "", isDismissingState = dismissing))
             }
         }
         val otherTabs = payload.tabs.filter { t ->
             !t.hasAgy && (q.isEmpty() ||
                 t.title.lowercase(Locale.ROOT).contains(q) ||
-                t.cwd.lowercase(Locale.ROOT).contains(q))
+                t.cwd.lowercase(Locale.ROOT).contains(q) ||
+                t.stateReason.lowercase(Locale.ROOT).contains(q))
         }.sortedWith(tabComparator)
         if (otherTabs.isNotEmpty()) {
             rows.add(ListRow.Header("other_tabs", "其他活跃终端（右滑置顶 · 长按更多）"))
-            otherTabs.forEach { t -> rows.add(ListRow.TabRow(t, "")) }
+            otherTabs.forEach { t ->
+                val dismissing = dismissStateLockKey(hostId, t.conversationId, t.wtPid) in dismissingStateKeys
+                rows.add(ListRow.TabRow(t, "", isDismissingState = dismissing))
+            }
         }
         val allUnboundHistory = sortedUnboundHistory(payload)
         val unboundById = allUnboundHistory.associateBy { it.conversationId }
@@ -2400,10 +2431,181 @@ class MainActivity : AppCompatActivity() {
             expandedHistoryIds.clear()
         }
 
+        updateAttentionSummaryBar(payload)
         adapter.submit(rows)
         binding.tvEmptyHint.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
         if (rows.isEmpty()) {
             binding.tvEmptyHint.text = if (q.isNotEmpty()) "未找到包含「$searchQuery」的会话" else "暂无终端会话，点击右上角 + 新建开始"
+        }
+    }
+
+    private fun dismissStateLockKey(hostId: String, conversationId: String, wtPid: Long): String {
+        val cid = conversationId.trim()
+        return when {
+            cid.isNotEmpty() -> "$hostId::cid:$cid"
+            wtPid > 0L -> "$hostId::pid:$wtPid"
+            else -> ""
+        }
+    }
+
+    private fun updateAttentionSummaryBar(payload: ConversationsPayload) {
+        var reviewCount = 0
+        var errorCount = 0
+        for (t in payload.tabs) {
+            if (!SessionStateHelper.isFiveStateTab(t.hasAgy, t.runState)) continue
+            when (t.runState) {
+                SessionStateHelper.STATE_NEEDS_REVIEW -> reviewCount++
+                SessionStateHelper.STATE_ERROR -> errorCount++
+            }
+        }
+        if (reviewCount == 0 && errorCount == 0) {
+            binding.barAttentionSummary.visibility = View.GONE
+            binding.btnAttnReview.visibility = View.GONE
+            binding.btnAttnError.visibility = View.GONE
+            attentionReviewCycleIdx = -1
+            attentionErrorCycleIdx = -1
+            return
+        }
+        binding.barAttentionSummary.visibility = View.VISIBLE
+        if (reviewCount > 0) {
+            binding.btnAttnReview.visibility = View.VISIBLE
+            binding.btnAttnReview.setSessionState(
+                runState = SessionStateHelper.STATE_NEEDS_REVIEW,
+                label = "待确认 $reviewCount"
+            )
+        } else {
+            binding.btnAttnReview.visibility = View.GONE
+            attentionReviewCycleIdx = -1
+        }
+        if (errorCount > 0) {
+            binding.btnAttnError.visibility = View.VISIBLE
+            binding.btnAttnError.setSessionState(
+                runState = SessionStateHelper.STATE_ERROR,
+                label = "出错 $errorCount"
+            )
+        } else {
+            binding.btnAttnError.visibility = View.GONE
+            attentionErrorCycleIdx = -1
+        }
+    }
+
+    private fun jumpToNextAttentionSession(targetState: String) {
+        if (targetState != SessionStateHelper.STATE_NEEDS_REVIEW && targetState != SessionStateHelper.STATE_ERROR) return
+        adapter.closeOpenSwipe(animate = false)
+        // Clear active search filter so the target card is guaranteed to be visible in static order.
+        if (searchQuery.isNotEmpty()) {
+            binding.etSearch.setText("")
+        }
+        val currentRows = adapter.currentRows()
+        val matching = currentRows.filterIsInstance<ListRow.TabRow>().filter { row ->
+            SessionStateHelper.isFiveStateTab(row.tab.hasAgy, row.tab.runState) &&
+                row.tab.runState == targetState
+        }
+        if (matching.isEmpty()) return
+
+        val nextIdx = if (targetState == SessionStateHelper.STATE_NEEDS_REVIEW) {
+            attentionReviewCycleIdx = (attentionReviewCycleIdx + 1) % matching.size
+            attentionReviewCycleIdx
+        } else {
+            attentionErrorCycleIdx = (attentionErrorCycleIdx + 1) % matching.size
+            attentionErrorCycleIdx
+        }
+        val targetRow = matching[nextIdx]
+        val targetPos = adapter.findPositionByStableKey(targetRow.stableKey)
+        if (targetPos < 0) return
+
+        val lm = binding.rvConversations.layoutManager as? LinearLayoutManager ?: return
+        val topOffset = (16 * resources.displayMetrics.density).toInt()
+        lm.scrollToPositionWithOffset(targetPos, topOffset)
+        binding.rvConversations.post {
+            if (isFinishing || isDestroyed) return@post
+            val vh = binding.rvConversations.findViewHolderForAdapterPosition(targetPos) as? ConversationListAdapter.ItemVH
+                ?: return@post
+            vh.flashAttentionHighlight(targetState)
+        }
+    }
+
+    private fun dismissTabState(tab: AgyTabSummary) {
+        val app = AgyChatApp.instance
+        val reqHostId = app.getActiveHostId()
+        val reqEpoch = app.currentHostEpoch()
+        if (reqHostId.isBlank()) return
+        val cid = tab.conversationId.trim()
+        val wtPid = tab.wtPid
+        val lockKey = dismissStateLockKey(reqHostId, cid, wtPid)
+        if (lockKey.isEmpty() || !dismissingStateKeys.add(lockKey)) return
+
+        adapter.closeOpenSwipe(animate = false)
+        latestPayload?.let { renderPayload(it) }
+
+        val reqTag = HostTag(reqHostId, reqEpoch)
+        scope.launch {
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    app.api.dismissSessionState(
+                        conversationId = cid,
+                        wtPid = wtPid,
+                        seq = tab.stateSeq,
+                        hostTag = reqTag
+                    )
+                }
+                if (isFinishing || isDestroyed ||
+                    app.getActiveHostId() != reqHostId ||
+                    app.currentHostEpoch() != reqEpoch
+                ) {
+                    return@launch
+                }
+                val nextState = res.runState.ifBlank { SessionStateHelper.STATE_IDLE }
+                val nextReason = res.stateReason
+                val nextSeq = if (res.stateSeq > 0L) res.stateSeq else tab.stateSeq
+                ChatSessionStore.syncSessionStateAcrossCaches(
+                    hostId = reqHostId,
+                    conversationId = cid,
+                    wtPid = wtPid,
+                    runState = nextState,
+                    stateReason = nextReason,
+                    stateSeq = nextSeq
+                )
+                SessionNotifier.syncStateFromWs(reqHostId, wtPid, cid, nextState)
+                latestPayload?.let { cur ->
+                    val updated = cur.copy(
+                        tabs = cur.tabs.map { t ->
+                            val match = (cid.isNotEmpty() && t.conversationId == cid) || (wtPid > 0L && t.wtPid == wtPid)
+                            if (match) {
+                                t.copy(runState = nextState, stateReason = nextReason, stateSeq = nextSeq)
+                            } else t
+                        }
+                    )
+                    ChatSessionStore.putCachedConversations(reqHostId, updated)
+                    renderPayload(updated)
+                }
+                val toastMsg = if (nextState == SessionStateHelper.STATE_NEEDS_REVIEW && nextReason.isNotBlank()) {
+                    "当前存在待处理的「$nextReason」，请先完成确认"
+                } else {
+                    "已标记为空闲"
+                }
+                Toast.makeText(this@MainActivity, toastMsg, Toast.LENGTH_SHORT).show()
+                loadConversations(showErrors = false, force = true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                if (t is HostSwitchingException) return@launch
+                if (isFinishing || isDestroyed ||
+                    app.getActiveHostId() != reqHostId ||
+                    app.currentHostEpoch() != reqEpoch
+                ) {
+                    return@launch
+                }
+                Toast.makeText(this@MainActivity, "标为空闲失败：${t.message ?: "网络异常"}", Toast.LENGTH_LONG).show()
+            } finally {
+                dismissingStateKeys.remove(lockKey)
+                if (!isFinishing && !isDestroyed &&
+                    app.getActiveHostId() == reqHostId &&
+                    app.currentHostEpoch() == reqEpoch
+                ) {
+                    latestPayload?.let { renderPayload(it) }
+                }
+            }
         }
     }
 
@@ -3605,7 +3807,8 @@ sealed class ListRow {
         val tab: AgyTabSummary,
         val draftPreview: String,
         val searchHit: AgySearchHit? = null,
-        val searchHighlightQuery: String = ""
+        val searchHighlightQuery: String = "",
+        val isDismissingState: Boolean = false
     ) : ListRow() {
         override val stableKey: String get() = "tab:${tab.wtPid}"
     }
@@ -3631,12 +3834,17 @@ class ConversationListAdapter(
     private val onClick: (ListRow) -> Unit,
     private val onLongClick: (ListRow) -> Unit,
     private val onSwipeAction: (ListRow) -> Unit,
-    private val onSwipeDraggingChanged: (Boolean) -> Unit
+    private val onSwipeDraggingChanged: (Boolean) -> Unit,
+    private val onDismissState: (AgyTabSummary) -> Unit
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
     private var rows: List<ListRow> = emptyList()
     private var openedSwipeKey: String? = null
     private var attachedRv: RecyclerView? = null
+
+    fun currentRows(): List<ListRow> = rows
+
+    fun findPositionByStableKey(stableKey: String): Int = rows.indexOfFirst { it.stableKey == stableKey }
 
     override fun onAttachedToRecyclerView(recyclerView: RecyclerView) {
         super.onAttachedToRecyclerView(recyclerView)
@@ -3754,6 +3962,7 @@ class ConversationListAdapter(
                     }
                 },
                 onSwipeAction = { onSwipeAction(row) },
+                onDismissState = { onDismissState(row.tab) },
                 click = {
                     if (openedSwipeKey != null) {
                         closeOpenSwipe(animate = true)
@@ -3837,6 +4046,33 @@ class ConversationListAdapter(
         fun stopAnimations() {
             b.tvBadge.stopAnimation()
             b.viewDot.stopAnimation()
+            b.cardContent.animate().cancel()
+            b.cardContent.alpha = 1f
+            b.cardContent.scaleX = 1f
+            b.cardContent.scaleY = 1f
+            b.llStateReasonBar.animate().cancel()
+            b.llStateReasonBar.alpha = 1f
+        }
+
+        fun flashAttentionHighlight(targetState: String) {
+            if (!areSystemAnimatorsEnabled(b.root.context)) return
+            b.cardContent.animate().cancel()
+            b.cardContent.alpha = 0.52f
+            b.cardContent.scaleX = 0.985f
+            b.cardContent.scaleY = 0.985f
+            b.cardContent.animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(420L)
+                .start()
+            if (b.llStateReasonBar.visibility == View.VISIBLE &&
+                (targetState == SessionStateHelper.STATE_NEEDS_REVIEW || targetState == SessionStateHelper.STATE_ERROR)
+            ) {
+                b.llStateReasonBar.animate().cancel()
+                b.llStateReasonBar.alpha = 0.35f
+                b.llStateReasonBar.animate().alpha(1f).setDuration(480L).start()
+            }
         }
 
         private fun formatTitleWithProvider(provider: String, rawTitle: String, pinned: Boolean = false): CharSequence {
@@ -3899,6 +4135,7 @@ class ConversationListAdapter(
             onDraggingStateChanged: (Boolean) -> Unit,
             onOpenStateChanged: (Boolean) -> Unit,
             onSwipeAction: () -> Unit,
+            onDismissState: () -> Unit,
             click: () -> Unit,
             longClick: () -> Unit
         ) {
@@ -3954,20 +4191,53 @@ class ConversationListAdapter(
                 if (rel.isNotBlank()) append("$rel · ")
                 append(tab.cwd.ifBlank { "PID ${tab.wtPid}" })
             }
-            val isRunning = tab.hasAgy && tab.runState == "running"
-            val (badgeText, colorRes, bold) = when {
-                !tab.hasAgy -> Triple(">_ 终端", R.color.text_secondary, false)
-                tab.runState == "needs_review" -> Triple("✋ 待审核", R.color.status_amber, true)
-                tab.runState == "error" -> Triple("⚠ 出错", R.color.status_red, true)
-                isRunning -> Triple("运行中", R.color.accent_blue, true)
-                else -> Triple("✓ 空闲", R.color.status_green, false)
+            val ctx = b.root.context
+            val isFiveState = SessionStateHelper.isFiveStateTab(tab.hasAgy, tab.runState)
+            b.tvBadge.setSessionState(
+                runState = tab.runState,
+                hasAgy = tab.hasAgy,
+                isHistory = false
+            )
+            b.viewDot.setSessionState(
+                runState = tab.runState,
+                hasAgy = tab.hasAgy,
+                isHistory = false
+            )
+
+            val reason = tab.stateReason.trim()
+            val canDismiss = SessionStateHelper.canDismiss(tab.runState, reason)
+            val showReasonBar = isFiveState &&
+                (tab.runState == SessionStateHelper.STATE_NEEDS_REVIEW ||
+                    tab.runState == SessionStateHelper.STATE_ERROR ||
+                    tab.runState == SessionStateHelper.STATE_WAITING) &&
+                (reason.isNotEmpty() || canDismiss)
+            if (showReasonBar) {
+                b.llStateReasonBar.visibility = View.VISIBLE
+                val (barBgRes, reasonColorRes) = when (tab.runState) {
+                    SessionStateHelper.STATE_NEEDS_REVIEW -> R.drawable.bg_state_bar_review to R.color.status_amber
+                    SessionStateHelper.STATE_ERROR -> R.drawable.bg_state_bar_error to R.color.status_red
+                    else -> R.drawable.bg_state_bar_waiting to R.color.status_indigo
+                }
+                b.llStateReasonBar.setBackgroundResource(barBgRes)
+                b.tvStateReason.text = SessionStateHelper.labelWithReason(tab.runState, reason)
+                b.tvStateReason.setTextColor(ContextCompat.getColor(ctx, reasonColorRes))
+                if (canDismiss) {
+                    b.btnCardDismissState.visibility = View.VISIBLE
+                    b.btnCardDismissState.isEnabled = !row.isDismissingState
+                    b.btnCardDismissState.alpha = if (row.isDismissingState) 0.55f else 1f
+                    b.btnCardDismissState.text = if (row.isDismissingState) "处理中" else "标为空闲"
+                    b.btnCardDismissState.setOnClickListener {
+                        if (!row.isDismissingState) onDismissState()
+                    }
+                } else {
+                    b.btnCardDismissState.visibility = View.GONE
+                    b.btnCardDismissState.setOnClickListener(null)
+                }
+            } else {
+                b.llStateReasonBar.visibility = View.GONE
+                b.btnCardDismissState.visibility = View.GONE
+                b.btnCardDismissState.setOnClickListener(null)
             }
-            b.tvBadge.text = badgeText
-            b.tvBadge.setTypeface(null, if (bold) Typeface.BOLD else Typeface.NORMAL)
-            val color = ContextCompat.getColor(b.root.context, colorRes)
-            b.tvBadge.setTextColor(color)
-            b.tvBadge.setRunningOrbit(enabled = isRunning, color = color)
-            b.viewDot.setStatusDot(color = color, pulsing = isRunning)
             b.cardContent.setOnClickListener { click() }
             b.cardContent.setOnLongClickListener {
                 longClick()
@@ -4016,12 +4286,20 @@ class ConversationListAdapter(
             val shortCode = UiFormatHelper.shortSessionCode(conv.conversationId)
             val codePrefix = if (shortCode.isNotEmpty()) "$shortCode · " else ""
             b.tvMeta.text = "${codePrefix}${conv.messageCount} 条记录 · ${rel.ifBlank { conv.updatedAt.take(16).replace('T', ' ') }}"
-            b.tvBadge.text = "历史"
-            b.tvBadge.setTypeface(null, Typeface.NORMAL)
-            val color = ContextCompat.getColor(b.root.context, R.color.text_muted)
-            b.tvBadge.setTextColor(color)
-            b.tvBadge.setRunningOrbit(enabled = false)
-            b.viewDot.setStatusDot(color = color, pulsing = false)
+            b.llStateReasonBar.visibility = View.GONE
+            b.btnCardDismissState.visibility = View.GONE
+            b.btnCardDismissState.setOnClickListener(null)
+            b.tvBadge.setSessionState(
+                runState = SessionStateHelper.STATE_IDLE,
+                label = "历史",
+                hasAgy = false,
+                isHistory = true
+            )
+            b.viewDot.setSessionState(
+                runState = SessionStateHelper.STATE_IDLE,
+                hasAgy = false,
+                isHistory = true
+            )
             b.cardContent.setOnClickListener { click() }
             b.cardContent.setOnLongClickListener {
                 longClick()

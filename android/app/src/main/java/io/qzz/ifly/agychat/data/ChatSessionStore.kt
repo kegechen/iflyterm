@@ -363,6 +363,51 @@ object ChatSessionStore {
         cachedConversationsByHost[hostId] = payload
     }
 
+    /**
+     * Synchronizes a live 5-state update (from Chat WS or dismiss) into the host's cached
+     * ConversationsPayload and any matching WarmSession so returning to Home shows instant state.
+     */
+    fun syncSessionStateAcrossCaches(
+        hostId: String,
+        conversationId: String,
+        wtPid: Long,
+        runState: String,
+        stateReason: String,
+        stateSeq: Long
+    ) {
+        if (hostId.isBlank()) return
+        val cid = conversationId.trim()
+        val cached = cachedConversationsByHost[hostId]
+        if (cached != null) {
+            var changed = false
+            val updatedTabs = cached.tabs.map { t ->
+                val match = (cid.isNotEmpty() && t.conversationId == cid) || (wtPid > 0L && t.wtPid == wtPid)
+                if (match && (t.runState != runState || t.stateReason != stateReason || (stateSeq > 0L && t.stateSeq != stateSeq))) {
+                    changed = true
+                    t.copy(
+                        runState = runState,
+                        stateReason = stateReason,
+                        stateSeq = if (stateSeq > 0L) stateSeq else t.stateSeq
+                    )
+                } else {
+                    t
+                }
+            }
+            if (changed) {
+                cachedConversationsByHost[hostId] = cached.copy(tabs = updatedTabs)
+            }
+        }
+        synchronized(sessionsLock) {
+            val target = (if (cid.isNotEmpty()) sessions["$hostId::conv:$cid"] else null)
+                ?: (if (wtPid > 0L) sessions["$hostId::pid:$wtPid"] else null)
+            if (target != null) {
+                target.runState = runState
+                target.stateReason = stateReason
+                if (stateSeq > 0L) target.stateSeq = stateSeq
+            }
+        }
+    }
+
     fun clearHostCache(hostId: String) {
         if (hostId.isBlank()) return
         cachedConversationsByHost.remove(hostId)
@@ -414,6 +459,8 @@ object ChatSessionStore {
         var title: String = ""
         var boundPid: Long = 0L
         var runState: String = "idle"
+        var stateReason: String = ""
+        var stateSeq: Long = 0L
         var hasMore: Boolean = false
         var initialized: Boolean = false
         var pendingQuestion: AgyPendingQuestion? = null
@@ -973,6 +1020,7 @@ object ChatSessionStore {
         cancelOptimisticReconcile(session)
         if (session.runState == "running") {
             session.runState = "idle"
+            session.stateReason = ""
         }
         closeWsInternal(session)
     }
@@ -1161,6 +1209,7 @@ object ChatSessionStore {
             session.optimisticRunning = true
         }
         session.runState = "running"
+        session.stateReason = ""
         session.listener?.onSessionUpdated(session, isIncremental = true)
 
         val pid = session.boundPid
@@ -1357,6 +1406,7 @@ object ChatSessionStore {
             session.optimisticRunning = true
         }
         session.runState = "running"
+        session.stateReason = ""
         if (wasIdle && !text.trim().startsWith("/")) {
             val sKey = baseSessionKey(session.conversationId, session.boundPid)
             SoundEffectManager.onSessionEvent(app, session.hostId, sKey, SoundEffectManager.CAT_ACKNOWLEDGE)
@@ -1806,6 +1856,8 @@ object ChatSessionStore {
         ) {
             session.boundPid = 0L
             session.runState = "idle"
+            session.stateReason = ""
+            session.stateSeq = 0L
             session.pendingQuestion = null
             session.pendingAuthPrompt = null
             session.optimisticRunning = false
@@ -1839,6 +1891,8 @@ object ChatSessionStore {
             session.optimisticRunning = false
             cancelOptimisticReconcile(session)
             session.runState = "idle"
+            session.stateReason = ""
+            session.stateSeq = 0L
             session.pendingQuestion = null
             session.pendingAuthPrompt = null
             closeWsInternal(session)
@@ -1970,6 +2024,12 @@ object ChatSessionStore {
         val prevPendingQuestion = session.pendingQuestion
         val prevPendingAuth = session.pendingAuthPrompt
         session.runState = snap.runState
+        session.stateReason = if (snapCleared) "" else snap.stateReason
+        if (snapCleared) {
+            session.stateSeq = 0L
+        } else if (snap.stateSeq > 0L) {
+            session.stateSeq = snap.stateSeq
+        }
         session.optimisticRunning = false
         session.pendingQuestion = snap.pendingQuestion
         session.pendingAuthPrompt = snap.pendingAuthPrompt
@@ -1978,23 +2038,38 @@ object ChatSessionStore {
             session.needsStateResync = false
         }
         SessionNotifier.syncStateFromWs(session.hostId, session.boundPid, session.conversationId, snap.runState)
+        if (!snapCleared && (session.conversationId.isNotBlank() || session.boundPid > 0L)) {
+            syncSessionStateAcrossCaches(
+                hostId = session.hostId,
+                conversationId = session.conversationId,
+                wtPid = session.boundPid,
+                runState = session.runState,
+                stateReason = session.stateReason,
+                stateSeq = session.stateSeq
+            )
+        }
         if (wasInitialized && !wasResyncing && !snapCleared && !promotedFromBlank) {
             val sKey = baseSessionKey(session.conversationId, session.boundPid)
             val app = AgyChatApp.instance
-            when {
-                (prevRunState != "needs_review" && snap.runState == "needs_review") ||
-                    (prevPendingQuestion == null && snap.pendingQuestion != null) ||
-                    (prevPendingAuth == null && snap.pendingAuthPrompt != null) -> {
-                    SoundEffectManager.onSessionEvent(app, session.hostId, sKey, SoundEffectManager.CAT_INPUT_REQUIRED)
-                }
-                prevRunState != "error" && snap.runState == "error" -> {
-                    SoundEffectManager.onSessionEvent(app, session.hostId, sKey, SoundEffectManager.CAT_ERROR)
-                }
-                prevRunState == "running" && !wasOptimisticOnlyRunning && snap.runState == "idle" -> {
-                    SoundEffectManager.onSessionEvent(app, session.hostId, sKey, SoundEffectManager.CAT_COMPLETE)
-                }
-                prevRunState != "running" && snap.runState == "running" -> {
-                    SoundEffectManager.onSessionEvent(app, session.hostId, sKey, SoundEffectManager.CAT_ACKNOWLEDGE)
+            val enteringOrExitingWaiting = snap.runState == SessionStateHelper.STATE_WAITING ||
+                (prevRunState == SessionStateHelper.STATE_WAITING &&
+                    (snap.runState == SessionStateHelper.STATE_IDLE || snap.runState == SessionStateHelper.STATE_RUNNING))
+            if (!enteringOrExitingWaiting) {
+                when {
+                    (prevRunState != "needs_review" && snap.runState == "needs_review") ||
+                        (prevPendingQuestion == null && snap.pendingQuestion != null) ||
+                        (prevPendingAuth == null && snap.pendingAuthPrompt != null) -> {
+                        SoundEffectManager.onSessionEvent(app, session.hostId, sKey, SoundEffectManager.CAT_INPUT_REQUIRED)
+                    }
+                    prevRunState != "error" && snap.runState == "error" -> {
+                        SoundEffectManager.onSessionEvent(app, session.hostId, sKey, SoundEffectManager.CAT_ERROR)
+                    }
+                    prevRunState == "running" && !wasOptimisticOnlyRunning && snap.runState == "idle" -> {
+                        SoundEffectManager.onSessionEvent(app, session.hostId, sKey, SoundEffectManager.CAT_COMPLETE)
+                    }
+                    prevRunState != "running" && snap.runState == "running" -> {
+                        SoundEffectManager.onSessionEvent(app, session.hostId, sKey, SoundEffectManager.CAT_ACKNOWLEDGE)
+                    }
                 }
             }
         }

@@ -417,6 +417,55 @@ class AgyApiClient(
         return obj.optBoolean("pinned", pinned) to obj.optLong("pinned_at", 0L)
     }
 
+    fun dismissSessionState(
+        conversationId: String,
+        wtPid: Long,
+        seq: Long,
+        hostTag: HostTag
+    ): DismissSessionStateResult {
+        val base = requireBaseUrl()
+        val dismissClient = client.newBuilder()
+            .callTimeout(10, TimeUnit.SECONDS)
+            .build()
+        val payload = JSONObject().apply {
+            val cid = conversationId.trim()
+            if (cid.isNotEmpty()) put("conversation_id", cid)
+            if (wtPid > 0L) put("wt_pid", wtPid)
+            if (seq > 0L) put("seq", seq)
+        }
+        val req = newReq("$base/api/agy/state/dismiss", hostTag)
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        dismissClient.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (resp.code == 404 || resp.code == 405) {
+                throw IOException("当前电脑端版本暂不支持标为空闲，请先升级服务端")
+            }
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}: ${raw.take(160)}")
+            }
+            val obj = runCatching { JSONObject(raw) }.getOrNull()
+                ?: return DismissSessionStateResult(
+                    ok = true,
+                    conversationId = conversationId.trim(),
+                    wtPid = wtPid,
+                    dismissedSeq = seq,
+                    runState = SessionStateHelper.STATE_IDLE,
+                    stateReason = "",
+                    stateSeq = seq
+                )
+            return DismissSessionStateResult(
+                ok = obj.optBoolean("ok", true),
+                conversationId = obj.optString("conversation_id", conversationId.trim()),
+                wtPid = obj.optLong("wt_pid", wtPid),
+                dismissedSeq = obj.optLong("dismissed_seq", seq),
+                runState = obj.optString("run_state", SessionStateHelper.STATE_IDLE).ifBlank { SessionStateHelper.STATE_IDLE },
+                stateReason = obj.optString("state_reason", ""),
+                stateSeq = obj.optLong("state_seq", seq)
+            )
+        }
+    }
+
     fun enqueueServerPrompt(
         wtPid: Long,
         conversationId: String,

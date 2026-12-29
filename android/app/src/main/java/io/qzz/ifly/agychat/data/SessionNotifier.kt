@@ -109,7 +109,7 @@ object SessionNotifier {
             if (hostId != currentPollHostId || epoch != currentPollEpoch) return
             val liveKeys = HashSet<String>(tabs.size)
             for (t in tabs) {
-                if (!t.hasAgy) continue
+                if (!SessionStateHelper.isFiveStateTab(t.hasAgy, t.runState)) continue
                 val key = "$hostId:${t.wtPid}"
                 liveKeys.add(key)
                 val cur = t.runState.ifBlank { "idle" }
@@ -119,20 +119,27 @@ object SessionNotifier {
                 // If the same terminal tab switched to a different conversation (/clear or /resume), update baseline only.
                 if (prev.convId.isNotBlank() && conv.isNotBlank() && prev.convId != conv) continue
                 if (prev.runState == cur) continue
+                // Strictly silence "waiting" transitions (entering or exiting waiting must never disturb).
+                if (cur == SessionStateHelper.STATE_WAITING) continue
+                if (prev.runState == SessionStateHelper.STATE_WAITING &&
+                    (cur == SessionStateHelper.STATE_IDLE || cur == SessionStateHelper.STATE_RUNNING)
+                ) {
+                    continue
+                }
                 val ev = when {
-                    cur == "needs_review" -> "needs_review"
-                    cur == "error" -> "error"
-                    prev.runState == "running" && cur == "idle" -> "completed"
+                    cur == SessionStateHelper.STATE_NEEDS_REVIEW -> "needs_review"
+                    cur == SessionStateHelper.STATE_ERROR -> "error"
+                    prev.runState == SessionStateHelper.STATE_RUNNING && cur == SessionStateHelper.STATE_IDLE -> "completed"
                     else -> ""
                 }
                 if (ev.isNotEmpty()) {
                     toNotify.add(ev to t)
                 }
                 val soundCat = when {
-                    cur == "needs_review" -> SoundEffectManager.CAT_INPUT_REQUIRED
-                    cur == "error" -> SoundEffectManager.CAT_ERROR
-                    prev.runState == "running" && cur == "idle" -> SoundEffectManager.CAT_COMPLETE
-                    prev.runState != "running" && cur == "running" -> SoundEffectManager.CAT_ACKNOWLEDGE
+                    cur == SessionStateHelper.STATE_NEEDS_REVIEW -> SoundEffectManager.CAT_INPUT_REQUIRED
+                    cur == SessionStateHelper.STATE_ERROR -> SoundEffectManager.CAT_ERROR
+                    prev.runState == SessionStateHelper.STATE_RUNNING && cur == SessionStateHelper.STATE_IDLE -> SoundEffectManager.CAT_COMPLETE
+                    prev.runState != SessionStateHelper.STATE_RUNNING && cur == SessionStateHelper.STATE_RUNNING -> SoundEffectManager.CAT_ACKNOWLEDGE
                     else -> ""
                 }
                 if (soundCat.isNotEmpty()) {
@@ -157,7 +164,8 @@ object SessionNotifier {
                 conversationId = t.conversationId,
                 title = t.title,
                 preview = t.preview,
-                cwd = t.cwd
+                cwd = t.cwd,
+                stateReason = t.stateReason
             )
         }
     }
@@ -171,8 +179,10 @@ object SessionNotifier {
         conversationId: String,
         title: String,
         preview: String,
-        cwd: String
+        cwd: String,
+        stateReason: String = ""
     ) {
+        if (event == SessionStateHelper.STATE_WAITING) return
         val appCtx = context.applicationContext
         val resolvedHostId = hostId.ifBlank { AgyChatApp.instance.getActiveHostId() }
         val resolvedHostName = hostName.ifBlank { HostStore.getHost(resolvedHostId)?.name.orEmpty() }
@@ -219,10 +229,27 @@ object SessionNotifier {
         ensureChannel(appCtx)
 
         val cleanTitle = title.trim().ifBlank { "终端会话 #$wtPid" }
+        val cleanReason = stateReason.trim()
         val hostPrefix = if (resolvedHostName.isNotBlank()) "[$resolvedHostName] " else ""
         val (notifTitle, fallbackBody) = when (event) {
-            "needs_review" -> "${hostPrefix}✋ 需要审核 · $cleanTitle" to "会话正在等待你的确认或选择，点击前往处理"
-            "error" -> "${hostPrefix}⚠ 执行出错 · $cleanTitle" to "会话执行遇到错误，点击查看详情"
+            "needs_review" -> {
+                val head = if (cleanReason.isNotEmpty()) "✋ 待确认 · $cleanReason" else "✋ 待确认"
+                val fb = if (cleanReason.isNotEmpty()) {
+                    "「$cleanTitle」正在等待处理（$cleanReason），点击前往"
+                } else {
+                    "会话正在等待你的确认或选择，点击前往处理"
+                }
+                "${hostPrefix}$head · $cleanTitle" to fb
+            }
+            "error" -> {
+                val head = if (cleanReason.isNotEmpty()) "⚠ 出错 · $cleanReason" else "⚠ 出错"
+                val fb = if (cleanReason.isNotEmpty()) {
+                    "「$cleanTitle」遇到异常（$cleanReason），点击查看详情"
+                } else {
+                    "会话执行遇到错误，点击查看详情"
+                }
+                "${hostPrefix}$head · $cleanTitle" to fb
+            }
             "completed" -> "${hostPrefix}✅ 任务完成 · $cleanTitle" to "AI 已完成本轮处理，点击查看结果"
             else -> return
         }

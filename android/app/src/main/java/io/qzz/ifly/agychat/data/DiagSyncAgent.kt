@@ -246,7 +246,8 @@ object DiagSyncAgent {
                         conversationId = obj.optString("conversation_id", ""),
                         title = obj.optString("title", ""),
                         preview = obj.optString("preview", ""),
-                        cwd = obj.optString("cwd", "")
+                        cwd = obj.optString("cwd", ""),
+                        stateReason = obj.optString("state_reason", "")
                     )
                     return@runCatching
                 }

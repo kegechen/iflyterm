@@ -17,6 +17,7 @@ import androidx.lifecycle.LifecycleOwner
 import io.qzz.ifly.agychat.data.AgySlashArgOption
 import io.qzz.ifly.agychat.data.AgySlashCommand
 import io.qzz.ifly.agychat.data.AgyTabSummary
+import io.qzz.ifly.agychat.data.SessionStateHelper
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
@@ -256,18 +257,11 @@ object SlashCompletionHelper {
         }
     }
 
-    fun sessionStateLabel(runState: String): String {
-        return when (runState) {
-            "needs_review" -> "待审核"
-            "error" -> "出错"
-            "running" -> "运行中"
-            else -> "活跃"
-        }
-    }
+    fun sessionStateLabel(runState: String): String = SessionStateHelper.label(runState)
 
     /**
      * Returns all other active AI Agent tabs (AGY / Claude / Codex / Pi) eligible for "@" mention,
-     * sorted by urgency (needs_review -> error -> running -> idle) and PID.
+     * sorted by urgency (needs_review -> error -> running -> waiting -> idle) and PID.
      */
     fun eligibleMentionTabs(
         currentConvId: String,
@@ -283,14 +277,7 @@ object SlashCompletionHelper {
             code to tab
         }.sortedWith(
             compareBy<Pair<String, AgyTabSummary>>(
-                { (_, t) ->
-                    when (t.runState) {
-                        "needs_review" -> 0
-                        "error" -> 1
-                        "running" -> 2
-                        else -> 3
-                    }
-                },
+                { (_, t) -> SessionStateHelper.urgencyRank(t.runState) },
                 { (_, t) -> t.wtPid }
             )
         )
@@ -325,12 +312,7 @@ object SlashCompletionHelper {
                 cwdLower.contains(q) -> 3
                 else -> return@mapNotNull null
             }
-            val stateTier = when (tab.runState) {
-                "needs_review" -> 0
-                "error" -> 1
-                "running" -> 2
-                else -> 3
-            }
+            val stateTier = SessionStateHelper.urgencyRank(tab.runState)
             Triple(matchTier * 10 + stateTier, code, tab)
         }.sortedWith(
             compareBy<Triple<Int, String, AgyTabSummary>>({ it.first }, { it.third.wtPid })
@@ -342,8 +324,11 @@ object SlashCompletionHelper {
             val agentLabel = providerDisplayLabel(effectiveProvider(tab))
             val fallbackTitle = tab.cwd.substringAfterLast('\\').substringAfterLast('/').ifBlank { "PID ${tab.wtPid}" }
             val title = tab.title.ifBlank { fallbackTitle }
+            val reason = tab.stateReason.trim()
             val desc = buildString {
-                append("$agentLabel · PID ${tab.wtPid}")
+                append(agentLabel)
+                if (reason.isNotEmpty()) append(" · $reason")
+                append(" · PID ${tab.wtPid}")
                 if (tab.cwd.isNotBlank()) append(" · ${tab.cwd}")
             }
             SuggestionRow(
