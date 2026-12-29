@@ -438,12 +438,17 @@ object DownloadTaskStore {
             }
         }
         cancelNotification(appCtx, taskId)
-        if (deleteFile && removed != null) {
+        if (removed != null) {
             val r = removed!!
-            if (r.partPath.isNotBlank()) runCatching { File(r.partPath).delete() }
-            if (r.localPath.isNotBlank()) runCatching { File(r.localPath).delete() }
-            if (r.publicUri.isNotBlank()) {
-                runCatching { appCtx.contentResolver.delete(Uri.parse(r.publicUri), null, null) }
+            if (r.localPath.isNotBlank()) {
+                ApkInspector.invalidateByPath(r.localPath)
+            }
+            if (deleteFile) {
+                if (r.partPath.isNotBlank()) runCatching { File(r.partPath).delete() }
+                if (r.localPath.isNotBlank()) runCatching { File(r.localPath).delete() }
+                if (r.publicUri.isNotBlank()) {
+                    runCatching { appCtx.contentResolver.delete(Uri.parse(r.publicUri), null, null) }
+                }
             }
         }
         activeRunTokens.remove(taskId)
@@ -1161,6 +1166,7 @@ object DownloadTaskStore {
             partFile.copyTo(finalFile, overwrite = true)
             partFile.delete()
         }
+        ApkInspector.invalidateByPath(finalFile.absolutePath)
 
         // Export host-downloaded files into public Download/iFlyTerm/ via MediaStore on Android 10+.
         // Keep app self-update APKs strictly inside app-private cacheDir/updates to prevent TOCTOU tampering.
