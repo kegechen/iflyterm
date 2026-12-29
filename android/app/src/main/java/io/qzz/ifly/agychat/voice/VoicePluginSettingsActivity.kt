@@ -353,7 +353,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         group.addView(packsContainer)
         group.addView(insetDivider())
 
-        val (mirrorRow, mirrorVal) = buildSettingRow("下载镜像", "直连") { showMirrorSheet() }
+        val (mirrorRow, mirrorVal) = buildSettingRow("镜像源", "gh-proxy 主站") { showMirrorSheet() }
         valMirrorHost = mirrorVal
         group.addView(mirrorRow)
 
@@ -481,8 +481,11 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
             installing -> "正在下载并校验离线模型..."
             pcStatusLoading -> "正在检查电脑端连接..."
             pc != null && pc.enabled -> {
-                val modeTag = if (pc.routeMode == "external") "自定义模型" else "自动轻量模型"
-                "$modeTag · ${shortModelLabel(pc.model)}"
+                if (pc.routeMode == "external") {
+                    "自定义外部模型 · ${shortModelLabel(pc.model)}"
+                } else {
+                    "按会话自动分配轻量前厅 · 默认 ${shortModelLabel(pc.model)}"
+                }
             }
             pc != null -> "电脑端未配置模型，点下方「模型来源」选择"
             pcStatusError.isNotBlank() -> "未连接电脑 · 仍可管理离线模型"
@@ -509,19 +512,16 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         valVoiceName.text = voiceOpt.shortLabel
         valEouSilence.text = String.format(Locale.US, "%.1f 秒", silenceSec)
 
-        val mirror = VoiceModelPluginStore.getMirrorPrefix(this).trim()
-        valMirrorHost.text = if (mirror.isEmpty()) {
-            "直连 GitHub"
-        } else {
-            mirror.removePrefix("https://").removePrefix("http://").trimEnd('/').take(24)
-        }
+        valMirrorHost.text = VoiceModelPluginStore.getMirrorDisplayLabel(this)
 
         valPcRoute.text = when {
             pcStatusLoading -> "检测中"
             pc != null && pc.enabled -> {
-                val prefix = if (pc.routeMode == "external") "外部" else "自动"
-                val src = pc.routeSource.removePrefix("agent:").ifBlank { pc.provider }
-                if (src.isNotBlank()) "$prefix · $src" else "$prefix · ${shortModelLabel(pc.model)}"
+                if (pc.routeMode == "external") {
+                    "外部 · ${shortModelLabel(pc.model)}"
+                } else {
+                    "自动 · 按会话分配"
+                }
             }
             pc != null -> "未配置"
             else -> "未连接"
@@ -802,29 +802,134 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
 
     private fun showMirrorSheet() {
         val cur = VoiceModelPluginStore.getMirrorPrefix(this)
+        val options = VoiceModelPluginStore.allMirrorOptions(this)
+        val customOptions = options.filter { it.isCustom }
+
+        val actions = ArrayList<ThemeHelper.SheetAction>(options.size + 2)
+        for (opt in options) {
+            val selected = opt.url == cur
+            actions.add(
+                ThemeHelper.SheetAction(
+                    title = if (selected) "✓ ${opt.name}" else opt.name,
+                    subtitle = opt.subtitle,
+                    onClick = {
+                        runCatching {
+                            VoiceModelPluginStore.setMirrorPrefix(this, opt.url)
+                            refreshUi()
+                            Toast.makeText(this, "已切换镜像源：${opt.shortName}", Toast.LENGTH_SHORT).show()
+                        }.onFailure {
+                            Toast.makeText(this, it.message ?: "切换失败", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                )
+            )
+        }
+
+        actions.add(
+            ThemeHelper.SheetAction(
+                title = "＋ 添加自定义镜像源",
+                subtitle = "支持输入自己的 HTTPS GitHub 加速前缀",
+                onClick = { showAddOrEditCustomMirrorSheet(editOldUrl = null) }
+            )
+        )
+
+        if (customOptions.isNotEmpty()) {
+            actions.add(
+                ThemeHelper.SheetAction(
+                    title = "管理自定义镜像源",
+                    subtitle = "修改或删除已添加的 ${customOptions.size} 个自定义源",
+                    onClick = { showManageCustomMirrorsSheet(customOptions) }
+                )
+            )
+        }
+
+        showTrackedSheet {
+            ThemeHelper.showActionSheet(
+                context = this,
+                title = "选择下载镜像源",
+                subtitle = "用于加速离线语音包下载，下载后均校验 SHA-256 完整性",
+                options = actions
+            )
+        }
+    }
+
+    private fun showAddOrEditCustomMirrorSheet(editOldUrl: String?) {
+        val isEdit = !editOldUrl.isNullOrBlank()
         showTrackedSheet {
             ThemeHelper.showInputSheet(
                 context = this,
-                title = "模型下载加速镜像",
-                subtitle = "留空则直连 GitHub；下载后自动校验文件完整性",
+                title = if (isEdit) "修改自定义镜像源" else "添加自定义镜像源",
+                subtitle = "请输入 https:// 开头的 GitHub 文件加速前缀（保存后自动启用）",
                 fields = listOf(
                     ThemeHelper.SheetInputField(
-                        label = "HTTPS 镜像前缀",
-                        hint = "https://gh-proxy.org/",
-                        initialValue = cur,
+                        label = "HTTPS 镜像源地址",
+                        hint = "https://your-mirror.example.com/",
+                        initialValue = editOldUrl.orEmpty(),
                         singleLine = true
                     )
                 ),
-                positiveText = "保存",
+                positiveText = if (isEdit) "保存修改" else "添加并启用",
                 onSubmit = { vals ->
                     runCatching {
-                        VoiceModelPluginStore.setMirrorPrefix(this, vals.firstOrNull().orEmpty())
+                        val saved = VoiceModelPluginStore.addOrUpdateCustomMirror(
+                            context = this,
+                            newRaw = vals.firstOrNull().orEmpty(),
+                            replaceOldUrl = editOldUrl
+                        )
                         refreshUi()
-                        Toast.makeText(this, "已保存镜像设置", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(
+                            this,
+                            "已启用镜像源：${saved.removePrefix("https://").trimEnd('/')}",
+                            Toast.LENGTH_SHORT
+                        ).show()
                     }.onFailure {
-                        Toast.makeText(this, it.message ?: "地址无效", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, it.message ?: "镜像源地址无效", Toast.LENGTH_SHORT).show()
                     }
                 }
+            )
+        }
+    }
+
+    private fun showManageCustomMirrorsSheet(customOptions: List<VoiceModelPluginStore.MirrorSourceOption>) {
+        showTrackedSheet {
+            ThemeHelper.showActionSheet(
+                context = this,
+                title = "管理自定义镜像源",
+                subtitle = "点击条目可修改地址或删除",
+                options = customOptions.map { opt ->
+                    ThemeHelper.SheetAction(
+                        title = opt.shortName,
+                        subtitle = opt.url,
+                        onClick = { showSingleCustomMirrorActionSheet(opt) }
+                    )
+                }
+            )
+        }
+    }
+
+    private fun showSingleCustomMirrorActionSheet(opt: VoiceModelPluginStore.MirrorSourceOption) {
+        showTrackedSheet {
+            ThemeHelper.showActionSheet(
+                context = this,
+                title = opt.shortName,
+                subtitle = opt.url,
+                options = listOf(
+                    ThemeHelper.SheetAction(
+                        title = "修改镜像源地址",
+                        subtitle = "编辑后自动保存并启用",
+                        onClick = { showAddOrEditCustomMirrorSheet(editOldUrl = opt.url) }
+                    ),
+                    ThemeHelper.SheetAction(
+                        title = "删除该镜像源",
+                        subtitle = "若当前正在使用将回退到默认推荐源",
+                        isDangerous = true,
+                        onClick = {
+                            VoiceModelPluginStore.removeCustomMirror(this, opt.url)
+                            refreshUi()
+                            Toast.makeText(this, "已删除自定义镜像源", Toast.LENGTH_SHORT).show()
+                        }
+                    )
+                )
             )
         }
     }
@@ -832,7 +937,17 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     private fun showPcRouteSheet() {
         val st = cachedPcStatus
         val sub = when {
-            st != null && st.enabled -> "当前：${shortModelLabel(st.model)}（${if (st.routeMode == "external") "自定义扩展" else "自动轻量路由"}）"
+            st != null && st.enabled && st.routeMode == "external" ->
+                "当前已锁定外部模型：${shortModelLabel(st.model)}（所有会话共用）"
+            st != null && st.enabled -> {
+                val fallbackSrc = st.routeSource.removePrefix("agent:").ifBlank { st.provider }
+                val fallbackDesc = if (fallbackSrc.isNotBlank()) {
+                    "$fallbackSrc · ${shortModelLabel(st.model)}"
+                } else {
+                    shortModelLabel(st.model)
+                }
+                "通话时按当前会话自动分配轻量前厅（默认兜底：$fallbackDesc）。Claude / Pi / Codex 优先用各自轻量模型，agy 自动复用本机最快轻源。"
+            }
             else -> "通话时自动复用电脑端轻量模型，无需单独配置"
         }
         showTrackedSheet {
@@ -842,7 +957,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                 subtitle = sub,
                 options = listOf(
                     ThemeHelper.SheetAction(
-                        title = "切换电脑端 Agent 模型源",
+                        title = "指定默认模型源",
                         subtitle = "扫描本机 pi / Claude / Codex 轻量配置",
                         onClick = { scanAndPickAgentProfile() }
                     ),

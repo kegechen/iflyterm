@@ -2,6 +2,7 @@ package io.qzz.ifly.agychat.voice
 
 import android.content.Context
 import android.util.Base64
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
@@ -47,6 +48,7 @@ object VoiceModelPluginStore {
     private const val KEY_PRIVACY_ACCEPTED = "privacy_accepted"
     private const val KEY_ACTIVE_PACK_ID = "active_pack_id"
     private const val KEY_MIRROR_PREFIX = "mirror_prefix"
+    private const val KEY_CUSTOM_MIRRORS = "custom_mirror_prefixes"
     private const val KEY_EOU_SILENCE_MS = "eou_silence_ms"
     private const val KEY_DEFAULT_MODE = "default_mode"
     private const val KEY_CUSTOM_MANIFEST_URL = "custom_manifest_url"
@@ -55,6 +57,55 @@ object VoiceModelPluginStore {
 
     const val DEFAULT_ASSISTANT_NAME = "9527"
     const val DEFAULT_TTS_VOICE = "zh-CN-XiaoxiaoNeural"
+    const val DEFAULT_MIRROR_PREFIX = "https://gh-proxy.org/"
+    private const val MAX_CUSTOM_MIRRORS = 10
+
+    data class MirrorSourceOption(
+        val name: String,
+        val shortName: String,
+        val url: String,
+        val subtitle: String,
+        val isCustom: Boolean = false
+    )
+
+    val BUILTIN_MIRRORS: List<MirrorSourceOption> = listOf(
+        MirrorSourceOption(
+            name = "gh-proxy 主站（推荐）",
+            shortName = "gh-proxy 主站",
+            url = "https://gh-proxy.org/",
+            subtitle = "国内稳定高速 · https://gh-proxy.org/"
+        ),
+        MirrorSourceOption(
+            name = "EdgeOne 加速",
+            shortName = "EdgeOne 加速",
+            url = "https://edgeone.gh-proxy.com/",
+            subtitle = "国内 CDN 加速 · https://edgeone.gh-proxy.com/"
+        ),
+        MirrorSourceOption(
+            name = "gh-proxy CDN",
+            shortName = "gh-proxy CDN",
+            url = "https://cdn.gh-proxy.com/",
+            subtitle = "国内 CDN 备用 · https://cdn.gh-proxy.com/"
+        ),
+        MirrorSourceOption(
+            name = "gh-proxy 备用",
+            shortName = "gh-proxy 备用",
+            url = "https://gh-proxy.com/",
+            subtitle = "公共加速备用 · https://gh-proxy.com/"
+        ),
+        MirrorSourceOption(
+            name = "ghfast 加速",
+            shortName = "ghfast 加速",
+            url = "https://ghfast.top/",
+            subtitle = "国内公共加速 · https://ghfast.top/"
+        ),
+        MirrorSourceOption(
+            name = "直连 GitHub",
+            shortName = "直连 GitHub",
+            url = "",
+            subtitle = "不使用镜像源，直接从官方下载"
+        )
+    )
 
     data class TtsVoiceOption(
         val id: String,
@@ -273,15 +324,131 @@ object VoiceModelPluginStore {
         prefs(context).edit().putBoolean(KEY_PRIVACY_ACCEPTED, accepted).apply()
     }
 
-    fun getMirrorPrefix(context: Context): String =
-        prefs(context).getString(KEY_MIRROR_PREFIX, "https://gh-proxy.org/")?.trim().orEmpty()
+    fun normalizeMirrorUrl(raw: String): String {
+        val clean = raw.trim()
+        if (clean.isEmpty()) return ""
+        if (!clean.startsWith("https://", ignoreCase = true)) {
+            throw IllegalArgumentException("镜像源地址必须使用 https://")
+        }
+        val parsed = clean.toHttpUrlOrNull()
+            ?: throw IllegalArgumentException("镜像源地址格式无效，请检查后重试")
+        if (parsed.scheme != "https" || parsed.host.isBlank() ||
+            parsed.username.isNotEmpty() || parsed.password.isNotEmpty() ||
+            parsed.query != null || parsed.fragment != null
+        ) {
+            throw IllegalArgumentException("镜像源仅支持标准 https:// 地址（不含查询参数）")
+        }
+        val base = parsed.toString()
+        return if (base.endsWith("/")) base else "$base/"
+    }
+
+    fun getMirrorPrefix(context: Context): String {
+        val raw = prefs(context).getString(KEY_MIRROR_PREFIX, DEFAULT_MIRROR_PREFIX)?.trim().orEmpty()
+        if (raw.isEmpty()) return ""
+        return runCatching { normalizeMirrorUrl(raw) }.getOrDefault(DEFAULT_MIRROR_PREFIX)
+    }
 
     fun setMirrorPrefix(context: Context, prefix: String) {
-        val clean = prefix.trim()
-        if (clean.isNotEmpty() && !clean.startsWith("https://", ignoreCase = true)) {
-            throw IllegalArgumentException("镜像加速地址必须使用 https://")
+        val norm = normalizeMirrorUrl(prefix)
+        prefs(context).edit().putString(KEY_MIRROR_PREFIX, norm).apply()
+    }
+
+    fun getCustomMirrors(context: Context): List<String> {
+        val raw = prefs(context).getString(KEY_CUSTOM_MIRRORS, null)?.trim().orEmpty()
+        if (raw.isEmpty()) return emptyList()
+        val builtinUrls = BUILTIN_MIRRORS.mapTo(HashSet()) { it.url }
+        val out = ArrayList<String>()
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val item = runCatching { normalizeMirrorUrl(arr.optString(i, "")) }.getOrDefault("")
+                if (item.isNotEmpty() && item !in builtinUrls && item !in out) {
+                    out.add(item)
+                    if (out.size >= MAX_CUSTOM_MIRRORS) break
+                }
+            }
         }
-        prefs(context).edit().putString(KEY_MIRROR_PREFIX, clean).apply()
+        return out
+    }
+
+    private fun saveCustomMirrors(context: Context, list: List<String>) {
+        val arr = JSONArray()
+        for (u in list.take(MAX_CUSTOM_MIRRORS)) {
+            arr.put(u)
+        }
+        prefs(context).edit().putString(KEY_CUSTOM_MIRRORS, arr.toString()).apply()
+    }
+
+    fun addOrUpdateCustomMirror(context: Context, newRaw: String, replaceOldUrl: String? = null): String {
+        val norm = normalizeMirrorUrl(newRaw)
+        if (norm.isEmpty()) {
+            throw IllegalArgumentException("请输入 https:// 开头的镜像源地址")
+        }
+        val builtinUrls = BUILTIN_MIRRORS.mapTo(HashSet()) { it.url }
+        val list = getCustomMirrors(context).toMutableList()
+        val oldNorm = replaceOldUrl?.let { runCatching { normalizeMirrorUrl(it) }.getOrDefault("") }.orEmpty()
+        if (oldNorm.isNotEmpty()) {
+            list.remove(oldNorm)
+        }
+        if (norm !in builtinUrls) {
+            list.remove(norm)
+            list.add(0, norm)
+        }
+        saveCustomMirrors(context, list)
+        prefs(context).edit().putString(KEY_MIRROR_PREFIX, norm).apply()
+        return norm
+    }
+
+    fun removeCustomMirror(context: Context, url: String) {
+        val norm = runCatching { normalizeMirrorUrl(url) }.getOrDefault(url.trim())
+        val list = getCustomMirrors(context).toMutableList()
+        if (list.remove(norm)) {
+            saveCustomMirrors(context, list)
+        }
+        if (getMirrorPrefix(context) == norm) {
+            prefs(context).edit().putString(KEY_MIRROR_PREFIX, DEFAULT_MIRROR_PREFIX).apply()
+        }
+    }
+
+    fun allMirrorOptions(context: Context): List<MirrorSourceOption> {
+        val list = ArrayList<MirrorSourceOption>(BUILTIN_MIRRORS.size + 4)
+        list.addAll(BUILTIN_MIRRORS)
+        for (u in getCustomMirrors(context)) {
+            val host = u.toHttpUrlOrNull()?.host ?: u.removePrefix("https://").trimEnd('/')
+            list.add(
+                MirrorSourceOption(
+                    name = "$host（自定义）",
+                    shortName = host.take(24),
+                    url = u,
+                    subtitle = "自定义镜像源 · $u",
+                    isCustom = true
+                )
+            )
+        }
+        // Also surface an ad-hoc saved prefix (from earlier builds) if not yet in builtin/custom.
+        val cur = getMirrorPrefix(context)
+        if (cur.isNotEmpty() && list.none { it.url == cur }) {
+            val host = cur.toHttpUrlOrNull()?.host ?: cur.removePrefix("https://").trimEnd('/')
+            list.add(
+                MirrorSourceOption(
+                    name = "$host（自定义）",
+                    shortName = host.take(24),
+                    url = cur,
+                    subtitle = "当前自定义镜像源 · $cur",
+                    isCustom = true
+                )
+            )
+        }
+        return list
+    }
+
+    fun getMirrorDisplayLabel(context: Context): String {
+        val cur = getMirrorPrefix(context)
+        val matched = allMirrorOptions(context).firstOrNull { it.url == cur }
+        if (matched != null) return matched.shortName
+        if (cur.isEmpty()) return "直连 GitHub"
+        return cur.toHttpUrlOrNull()?.host?.take(24)
+            ?: cur.removePrefix("https://").removePrefix("http://").trimEnd('/').take(24)
     }
 
     fun getAssistantName(context: Context): String {
@@ -589,11 +756,17 @@ object VoiceModelPluginStore {
         if (mirrorPrefix.startsWith("https://", ignoreCase = true)) {
             val normPrefix = if (mirrorPrefix.endsWith("/")) mirrorPrefix else "$mirrorPrefix/"
             candidates.add(normPrefix + artifact.officialUrl)
+            for (m in artifact.mirrorUrls) {
+                if (m !in candidates) candidates.add(m)
+            }
+            if (artifact.officialUrl !in candidates) candidates.add(artifact.officialUrl)
+        } else {
+            // User explicitly selected direct GitHub download: try official URL first, then mirrors as fallback.
+            candidates.add(artifact.officialUrl)
+            for (m in artifact.mirrorUrls) {
+                if (m !in candidates) candidates.add(m)
+            }
         }
-        for (m in artifact.mirrorUrls) {
-            if (m !in candidates) candidates.add(m)
-        }
-        if (artifact.officialUrl !in candidates) candidates.add(artifact.officialUrl)
 
         var lastErr: Exception? = null
         for (url in candidates) {
