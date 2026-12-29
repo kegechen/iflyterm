@@ -62,10 +62,13 @@ object VoiceModelPluginStore {
     private const val KEY_CUSTOM_MANIFEST_URL = "custom_manifest_url"
     private const val KEY_ASSISTANT_NAME = "assistant_name"
     private const val KEY_TTS_VOICE = "tts_voice"
+    private const val KEY_ENGINE_MODE = "voice_engine_mode"
 
     const val DEFAULT_ASSISTANT_NAME = "9527"
     const val DEFAULT_TTS_VOICE = "zh-CN-XiaoxiaoNeural"
     const val DEFAULT_MIRROR_PREFIX = "https://gh-proxy.org/"
+    const val ENGINE_LIGHT_HTTP = "light_http"
+    const val ENGINE_AGY_SUBAGENT = "agy_subagent"
     private const val MAX_CUSTOM_MIRRORS = 10
 
     data class MirrorSourceOption(
@@ -737,6 +740,24 @@ object VoiceModelPluginStore {
     fun setDefaultMode(context: Context, mode: String) {
         val norm = if (mode == "handsfree") "handsfree" else "brainstorm"
         prefs(context).edit().putString(KEY_DEFAULT_MODE, norm).apply()
+    }
+
+    fun getEngineMode(context: Context): String {
+        val raw = prefs(context).getString(KEY_ENGINE_MODE, ENGINE_LIGHT_HTTP)?.trim().orEmpty()
+        return if (raw.equals(ENGINE_AGY_SUBAGENT, ignoreCase = true)) ENGINE_AGY_SUBAGENT else ENGINE_LIGHT_HTTP
+    }
+
+    fun setEngineMode(context: Context, mode: String) {
+        val norm = if (mode.equals(ENGINE_AGY_SUBAGENT, ignoreCase = true)) ENGINE_AGY_SUBAGENT else ENGINE_LIGHT_HTTP
+        prefs(context).edit().putString(KEY_ENGINE_MODE, norm).apply()
+    }
+
+    fun getEngineModeShortLabel(context: Context): String {
+        return if (getEngineMode(context) == ENGINE_AGY_SUBAGENT) {
+            "方案 B · agy 子代理"
+        } else {
+            "方案 A · 轻量前厅"
+        }
     }
 
     fun getActivePackId(context: Context): String =

@@ -426,9 +426,17 @@ class VoiceSessionService : Service() {
                     )
                 }
                 val startTag = io.qzz.ifly.agychat.HostTag(boundHostId, boundHostEpoch)
+                val engineMode = VoiceModelPluginStore.getEngineMode(this@VoiceSessionService)
                 serviceScope.launch {
                     runCatching {
-                        app.api.startVoiceSession(voiceSessionId, focusWtPid, currentMode, assistantName, startTag)
+                        app.api.startVoiceSession(
+                            voiceSessionId = voiceSessionId,
+                            focusWtPid = focusWtPid,
+                            mode = currentMode,
+                            assistantName = assistantName,
+                            engineMode = engineMode,
+                            hostTag = startTag
+                        )
                     }
                 }
             } else {
@@ -490,19 +498,22 @@ class VoiceSessionService : Service() {
                 engine = eng
 
                 val startTag = io.qzz.ifly.agychat.HostTag(boundHostId, boundHostEpoch)
+                val engineMode = VoiceModelPluginStore.getEngineMode(this@VoiceSessionService)
                 val statusHint = runCatching {
                     val resp = app.api.startVoiceSession(
                         voiceSessionId = voiceSessionId,
                         focusWtPid = focusWtPid,
                         mode = currentMode,
                         assistantName = assistantName,
+                        engineMode = engineMode,
                         hostTag = startTag
                     )
+                    val bootstrapped = resp.optBoolean("subagent_bootstrapped", false)
                     val assignedModel = resp.optString("model", "").trim()
-                    if (assignedModel.isNotEmpty()) {
-                        "$assistantName 已就绪 ($assignedModel)，请直接说话"
-                    } else {
-                        "$assistantName 已就绪，请直接说话"
+                    when {
+                        bootstrapped -> "$assistantName 已就绪（已唤醒 agy 子代理，请直接说话）"
+                        assignedModel.isNotEmpty() -> "$assistantName 已就绪 ($assignedModel)，请直接说话"
+                        else -> "$assistantName 已就绪，请直接说话"
                     }
                 }.getOrElse {
                     runCatching {
@@ -979,6 +990,7 @@ class VoiceSessionService : Service() {
         }
         DiagLogStore.log("Voice", "sendTurn id=$turnId pid=$focusWtPid chars=${text.length} headset=${hasPrivateHeadsetConnected()}")
 
+        val engineMode = VoiceModelPluginStore.getEngineMode(this)
         activeSseCall = AgyChatApp.instance.api.streamVoiceChat(
             voiceSessionId = voiceSessionId,
             turnId = turnId,
@@ -986,7 +998,21 @@ class VoiceSessionService : Service() {
             focusWtPid = focusWtPid,
             mode = currentMode,
             assistantName = assistantName,
+            engineMode = engineMode,
             listener = object : VoiceChatStreamListener {
+                override fun onEngineInfo(engineMode: String, model: String, routeSource: String) {
+                    if (turnGen != ttsGeneration.get() || stopping.get()) return
+                    DiagLogStore.log("Voice", "engine=$engineMode model=$model src=$routeSource")
+                    val tag = when (engineMode) {
+                        VoiceModelPluginStore.ENGINE_AGY_SUBAGENT -> "agy 子代理"
+                        "agy_subagent_fallback_http" -> "轻量前厅兜底"
+                        else -> ""
+                    }
+                    if (tag.isNotEmpty() && _state.value.phase == Phase.THINKING) {
+                        updateState { it.copy(statusHint = "$assistantName ($tag) 思考中...") }
+                    }
+                }
+
                 override fun onToolStatus(tool: String, message: String) {
                     if (turnGen != ttsGeneration.get() || stopping.get()) return
                     DiagLogStore.log("Voice", "tool=$tool msg=$message")

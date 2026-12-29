@@ -84,6 +84,7 @@ data class VoiceConfirmResult(
 
 interface VoiceChatStreamListener {
     fun onMeta(voiceSessionId: String, turnId: String, replayed: Boolean) {}
+    fun onEngineInfo(engineMode: String, model: String, routeSource: String) {}
     fun onToolStatus(tool: String, message: String) {}
     fun onDelta(text: String) {}
     fun onPendingDispatch(draft: VoicePendingDispatch) {}
@@ -1421,6 +1422,7 @@ class AgyApiClient(
         focusWtPid: Long = 0L,
         mode: String = "brainstorm",
         assistantName: String = "9527",
+        engineMode: String = "light_http",
         hostTag: HostTag = hostTagProvider()
     ): JSONObject {
         val base = requireBaseUrl()
@@ -1429,6 +1431,7 @@ class AgyApiClient(
             if (focusWtPid > 0L) put("focus_wt_pid", focusWtPid)
             put("mode", mode)
             if (assistantName.isNotBlank()) put("assistant_name", assistantName)
+            if (engineMode.isNotBlank()) put("engine_mode", engineMode)
         }
         val req = newReq("$base/api/voice/session/start", hostTag)
             .post(body.toString().toRequestBody(jsonMedia))
@@ -1465,6 +1468,7 @@ class AgyApiClient(
         focusWtPid: Long = 0L,
         mode: String = "brainstorm",
         assistantName: String = "9527",
+        engineMode: String = "light_http",
         listener: VoiceChatStreamListener
     ): Call {
         val tag = hostTagProvider()
@@ -1476,6 +1480,7 @@ class AgyApiClient(
             if (focusWtPid > 0L) put("focus_wt_pid", focusWtPid)
             put("mode", mode)
             if (assistantName.isNotBlank()) put("assistant_name", assistantName)
+            if (engineMode.isNotBlank()) put("engine_mode", engineMode)
         }
         val req = newReq("$base/api/voice/chat", tag)
             .header("Accept", "text/event-stream")
@@ -1524,11 +1529,19 @@ class AgyApiClient(
                                 val data = line.removePrefix("data:").trim()
                                 val obj = runCatching { JSONObject(data) }.getOrNull() ?: continue
                                 when (currentEvent) {
-                                    "meta" -> listener.onMeta(
-                                        obj.optString("voice_session_id", voiceSessionId),
-                                        obj.optString("turn_id", turnId),
-                                        obj.optBoolean("replayed", false)
-                                    )
+                                    "meta" -> {
+                                        listener.onMeta(
+                                            obj.optString("voice_session_id", voiceSessionId),
+                                            obj.optString("turn_id", turnId),
+                                            obj.optBoolean("replayed", false)
+                                        )
+                                        val eng = obj.optString("engine_mode", "")
+                                        val mod = obj.optString("model", "")
+                                        val src = obj.optString("route_source", "")
+                                        if (eng.isNotEmpty() || mod.isNotEmpty()) {
+                                            listener.onEngineInfo(eng, mod, src)
+                                        }
+                                    }
                                     "tool_status" -> listener.onToolStatus(
                                         obj.optString("tool", ""),
                                         obj.optString("message", "")

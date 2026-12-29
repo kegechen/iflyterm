@@ -35,6 +35,9 @@ func main() {
 	if os.Args[1] == "peer" {
 		os.Exit(runPeerCLI(os.Args[2:]))
 	}
+	if os.Args[1] == "voice-bridge" {
+		os.Exit(runVoiceBridgeCLI(os.Args[2:]))
+	}
 	guardDecision := evaluateStartupGuard(os.Args)
 	maybeApplyStagedUpdateAndReexec(os.Args)
 	switch os.Args[1] {

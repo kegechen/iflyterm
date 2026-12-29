@@ -67,6 +67,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     private lateinit var btnPreviewPill: TextView
     private lateinit var valEouSilence: TextView
     private lateinit var valMirrorHost: TextView
+    private lateinit var valEngineMode: TextView
     private lateinit var valPcRoute: TextView
     private lateinit var packsContainer: LinearLayout
     private lateinit var uninstallCard: LinearLayout
@@ -366,6 +367,10 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
 
     private fun buildPcRouteGroup(): LinearLayout {
         val group = settingsGroupContainer()
+        val (engineRow, engineVal) = buildSettingRow("前厅引擎", "方案 A · 轻量前厅") { showEngineModeSheet() }
+        valEngineMode = engineVal
+        group.addView(engineRow)
+        group.addView(insetDivider())
         val (routeRow, routeVal) = buildSettingRow("模型来源", "检测中") { showPcRouteSheet() }
         valPcRoute = routeVal
         group.addView(routeRow)
@@ -517,6 +522,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         valEouSilence.text = String.format(Locale.US, "%.1f 秒", silenceSec)
 
         valMirrorHost.text = VoiceModelPluginStore.getMirrorListSummary(this)
+        valEngineMode.text = VoiceModelPluginStore.getEngineModeShortLabel(this)
 
         valPcRoute.text = when {
             pcStatusLoading -> "检测中"
@@ -948,6 +954,39 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                             VoiceModelPluginStore.removeCustomMirror(this, opt.url)
                             refreshUi()
                             Toast.makeText(this, "已删除自定义镜像源", Toast.LENGTH_SHORT).show()
+                        }
+                    )
+                )
+            )
+        }
+    }
+
+    private fun showEngineModeSheet() {
+        val cur = VoiceModelPluginStore.getEngineMode(this)
+        val isA = cur == VoiceModelPluginStore.ENGINE_LIGHT_HTTP
+        val isB = cur == VoiceModelPluginStore.ENGINE_AGY_SUBAGENT
+        showTrackedSheet {
+            ThemeHelper.showActionSheet(
+                context = this,
+                title = "选择语音前厅引擎",
+                subtitle = "可随时切换亲自对比体验（方案 B 未就绪或非 agy 会话时自动由方案 A 兜底）",
+                options = listOf(
+                    ThemeHelper.SheetAction(
+                        title = if (isA) "✓ 方案 A · 增强轻量前厅（推荐）" else "方案 A · 增强轻量前厅（推荐）",
+                        subtitle = "自动注入主会话上下文与队列，1~2 秒真流式回复，物理只读，全 Agent 通用",
+                        onClick = {
+                            VoiceModelPluginStore.setEngineMode(this, VoiceModelPluginStore.ENGINE_LIGHT_HTTP)
+                            refreshUi()
+                            Toast.makeText(this, "已切换为方案 A · 增强轻量前厅", Toast.LENGTH_SHORT).show()
+                        }
+                    ),
+                    ThemeHelper.SheetAction(
+                        title = if (isB) "✓ 方案 B · agy 原生子代理（体验版）" else "方案 B · agy 原生子代理（体验版）",
+                        subtitle = "通话时由 agy 主会话派生原生语音子代理，且通话期新任务优先派工作子代理；未就绪自动降级方案 A",
+                        onClick = {
+                            VoiceModelPluginStore.setEngineMode(this, VoiceModelPluginStore.ENGINE_AGY_SUBAGENT)
+                            refreshUi()
+                            Toast.makeText(this, "已切换为方案 B · agy 原生子代理（下次通话生效）", Toast.LENGTH_SHORT).show()
                         }
                     )
                 )

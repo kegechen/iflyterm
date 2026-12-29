@@ -1546,6 +1546,8 @@ func runWebServer(args []string) (exitCode int) {
 	agyMgr = registerAgyChatRoutes(rootCtx, mux, checkAuth, getCachedTitle)
 	voiceMgr := newVoiceConciergeManager(voiceCfg, agyMgr, getCachedTitle)
 	voiceMgr.EnableAutoAgentRouting()
+	voiceMgr.SetLocalLoopbackURL(fmt.Sprintf("http://127.0.0.1:%d", port))
+	defer voiceMgr.CloseAllSubagentBridges()
 	voiceMgr.registerRoutes(mux, checkAuth)
 	startAutoUpdateLoop(rootCtx)
 
