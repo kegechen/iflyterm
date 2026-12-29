@@ -39,6 +39,7 @@ data class OptimisticPrompt(
 internal object OptimisticPromptReconciler {
     const val CLOCK_SKEW_MS = 15_000L
     private const val TRUNCATION_MIN_PREFIX_CHARS = 64
+    private const val SYMBOL_TOLERANT_MIN_CHARS = 8
     private const val UNINITIALIZED_TAIL_WINDOW = 40
     private val COLLAPSE_WS_RE = Regex("\\s+")
     private val PEER_INJECTION_PREFIX_RE = Regex("^\\[(?:REQ|ACK|DONE|PING)\\b")
@@ -77,6 +78,16 @@ internal object OptimisticPromptReconciler {
         return s
     }
 
+    private fun stripSymbolsForMatch(text: String): String {
+        val sb = StringBuilder(text.length)
+        for (ch in text) {
+            if (Character.isLetterOrDigit(ch)) {
+                sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
     fun promptsMatch(optText: String, realContent: String): Boolean {
         val normOpt = normalizePromptForMatch(optText)
         val normReal = normalizePromptForMatch(realContent)
@@ -92,6 +103,17 @@ internal object OptimisticPromptReconciler {
             (trimOpt.startsWith(trimReal) || trimReal.startsWith(trimOpt))
         ) {
             return true
+        }
+        val symOpt = stripSymbolsForMatch(normOpt)
+        val symReal = stripSymbolsForMatch(normReal)
+        val minSymLen = minOf(symOpt.length, symReal.length)
+        if (minSymLen >= SYMBOL_TOLERANT_MIN_CHARS) {
+            if (symOpt == symReal) return true
+            if (minSymLen >= TRUNCATION_MIN_PREFIX_CHARS &&
+                (symOpt.startsWith(symReal) || symReal.startsWith(symOpt))
+            ) {
+                return true
+            }
         }
         return false
     }
