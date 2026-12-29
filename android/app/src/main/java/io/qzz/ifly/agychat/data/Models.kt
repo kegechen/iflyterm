@@ -55,6 +55,60 @@ data class DismissSessionStateResult(
     val stateSeq: Long = 0L
 )
 
+data class SessionRoleSummary(
+    val roleId: String,
+    val name: String,
+    val badge: String,
+    val color: String,
+    val enforcement: String = "prompt_only",
+    val hasExtraConstraints: Boolean = false,
+    val rev: Long = 0L
+)
+
+data class SessionRoleDetail(
+    val roleId: String,
+    val name: String,
+    val badge: String,
+    val color: String,
+    val prompt: String = "",
+    val extraConstraints: String = "",
+    val enforcement: String = "prompt_only",
+    val rev: Long = 0L,
+    val updatedAt: String = ""
+) {
+    fun toSummary(): SessionRoleSummary = SessionRoleSummary(
+        roleId = roleId,
+        name = name,
+        badge = badge,
+        color = color,
+        enforcement = enforcement,
+        hasExtraConstraints = extraConstraints.isNotBlank(),
+        rev = rev
+    )
+}
+
+data class SessionRolePreset(
+    val roleId: String,
+    val name: String,
+    val badge: String,
+    val color: String,
+    val prompt: String = "",
+    val supportsGuardWrite: Boolean = false,
+    val defaultEnforcement: String = "prompt_only"
+)
+
+data class SessionRolePresetsPayload(
+    val presets: List<SessionRolePreset> = emptyList(),
+    val colors: List<String> = emptyList(),
+    val cliSupport: Map<String, String> = emptyMap()
+)
+
+data class SessionRoleSaveResult(
+    val ok: Boolean = true,
+    val role: SessionRoleDetail? = null,
+    val summary: SessionRoleSummary? = null
+)
+
 data class SessionTeamInfo(
     val teamId: String,
     val colorIndex: Int,
@@ -108,7 +162,8 @@ data class AgyTabSummary(
     val activeTimers: List<AgyTimerSummary> = emptyList(),
     val activeTasks: List<AgyTaskSummary> = emptyList(),
     val draftText: String = "",
-    val draftUpdatedAt: Long = 0L
+    val draftUpdatedAt: Long = 0L,
+    val role: SessionRoleSummary? = null
 )
 
 data class AgyConversationSummary(
@@ -127,7 +182,8 @@ data class AgyConversationSummary(
     val stateReason: String = "",
     val stateSeq: Long = 0L,
     val draftText: String = "",
-    val draftUpdatedAt: Long = 0L
+    val draftUpdatedAt: Long = 0L,
+    val role: SessionRoleSummary? = null
 )
 
 data class ResumeConversationResult(
@@ -473,7 +529,9 @@ data class ChatSnapshot(
     val queuedPrompts: List<QueuedPrompt>? = null,
     val hasServerDraft: Boolean = false,
     val draftText: String = "",
-    val draftUpdatedAt: Long = 0L
+    val draftUpdatedAt: Long = 0L,
+    val hasRoleField: Boolean = false,
+    val role: SessionRoleSummary? = null
 )
 
 object AgyJsonParser {
@@ -508,7 +566,8 @@ object AgyJsonParser {
                     activeTimers = parseActiveTimers(o.optJSONArray("active_timers")),
                     activeTasks = parseActiveTasks(o.optJSONArray("active_tasks")),
                     draftText = o.optString("draft_text", ""),
-                    draftUpdatedAt = o.optLong("draft_updated_at", 0L)
+                    draftUpdatedAt = o.optLong("draft_updated_at", 0L),
+                    role = parseSessionRoleSummary(o.optJSONObject("role"))
                 )
             )
         }
@@ -533,7 +592,8 @@ object AgyJsonParser {
                     stateReason = o.optString("state_reason", ""),
                     stateSeq = o.optLong("state_seq", 0L),
                     draftText = o.optString("draft_text", ""),
-                    draftUpdatedAt = o.optLong("draft_updated_at", 0L)
+                    draftUpdatedAt = o.optLong("draft_updated_at", 0L),
+                    role = parseSessionRoleSummary(o.optJSONObject("role"))
                 )
             )
         }
@@ -604,6 +664,123 @@ object AgyJsonParser {
             scanned = root.optInt("scanned", 0),
             hits = hits,
             supported = true
+        )
+    }
+
+    fun parseSessionRoleSummary(o: JSONObject?): SessionRoleSummary? {
+        if (o == null) return null
+        val roleId = o.optString("role_id", "").trim()
+        val name = o.optString("name", "").trim()
+        val badge = o.optString("badge", "").trim()
+        if (roleId.isEmpty() && name.isEmpty() && badge.isEmpty()) return null
+        val color = o.optString("color", "slate").trim().ifEmpty { "slate" }
+        val enforcement = o.optString("enforcement", "prompt_only").trim().ifEmpty { "prompt_only" }
+        val hasExtra = if (o.has("has_extra_constraints")) {
+            o.optBoolean("has_extra_constraints", false)
+        } else {
+            o.optString("extra_constraints", "").trim().isNotEmpty()
+        }
+        return SessionRoleSummary(
+            roleId = roleId.ifEmpty { "custom" },
+            name = name.ifEmpty { badge.ifEmpty { roleId } },
+            badge = badge.ifEmpty { name.ifEmpty { roleId } },
+            color = color,
+            enforcement = enforcement,
+            hasExtraConstraints = hasExtra,
+            rev = o.optLong("rev", 0L)
+        )
+    }
+
+    fun parseSessionRoleDetail(o: JSONObject?): SessionRoleDetail? {
+        if (o == null) return null
+        val roleId = o.optString("role_id", "").trim()
+        val name = o.optString("name", "").trim()
+        val badge = o.optString("badge", "").trim()
+        if (roleId.isEmpty() && name.isEmpty() && badge.isEmpty()) return null
+        val color = o.optString("color", "slate").trim().ifEmpty { "slate" }
+        val enforcement = o.optString("enforcement", "prompt_only").trim().ifEmpty { "prompt_only" }
+        return SessionRoleDetail(
+            roleId = roleId.ifEmpty { "custom" },
+            name = name.ifEmpty { badge.ifEmpty { roleId } },
+            badge = badge.ifEmpty { name.ifEmpty { roleId } },
+            color = color,
+            prompt = o.optString("prompt", ""),
+            extraConstraints = o.optString("extra_constraints", ""),
+            enforcement = enforcement,
+            rev = o.optLong("rev", 0L),
+            updatedAt = o.optString("updated_at", "")
+        )
+    }
+
+    fun parseRolePresetsPayload(raw: String): SessionRolePresetsPayload {
+        val root = JSONObject(raw)
+        val presetsArr = root.optJSONArray("presets") ?: JSONArray()
+        val presets = ArrayList<SessionRolePreset>(presetsArr.length())
+        for (i in 0 until presetsArr.length()) {
+            val o = presetsArr.optJSONObject(i) ?: continue
+            val roleId = o.optString("role_id", "").trim()
+            if (roleId.isEmpty()) continue
+            val name = o.optString("name", "").trim().ifEmpty { roleId }
+            val badge = o.optString("badge", "").trim().ifEmpty { name }
+            presets.add(
+                SessionRolePreset(
+                    roleId = roleId,
+                    name = name,
+                    badge = badge,
+                    color = o.optString("color", "slate").trim().ifEmpty { "slate" },
+                    prompt = o.optString("prompt", ""),
+                    supportsGuardWrite = o.optBoolean("supports_guard_write", false),
+                    defaultEnforcement = o.optString("default_enforcement", "prompt_only").trim().ifEmpty { "prompt_only" }
+                )
+            )
+        }
+        val colorsArr = root.optJSONArray("colors")
+        val colors = mutableListOf<String>()
+        if (colorsArr != null) {
+            for (i in 0 until colorsArr.length()) {
+                val c = colorsArr.optString(i, "").trim()
+                if (c.isNotEmpty()) colors.add(c)
+            }
+        }
+        val cliObj = root.optJSONObject("cli_support")
+        val cliSupport = LinkedHashMap<String, String>()
+        if (cliObj != null) {
+            val keys = cliObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next().trim()
+                val v = cliObj.optString(k, "").trim()
+                if (k.isNotEmpty() && v.isNotEmpty()) {
+                    cliSupport[k] = v
+                }
+            }
+        }
+        return SessionRolePresetsPayload(
+            presets = presets,
+            colors = colors,
+            cliSupport = cliSupport
+        )
+    }
+
+    fun parseSessionRoleGetResponse(raw: String): SessionRoleDetail? {
+        val root = JSONObject(raw)
+        if (!root.has("role") || root.isNull("role")) return null
+        return parseSessionRoleDetail(root.optJSONObject("role"))
+    }
+
+    fun parseSessionRoleSaveResponse(raw: String): SessionRoleSaveResult {
+        val root = JSONObject(raw)
+        val detail = if (root.has("role") && !root.isNull("role")) {
+            parseSessionRoleDetail(root.optJSONObject("role"))
+        } else null
+        val summary = if (root.has("summary") && !root.isNull("summary")) {
+            parseSessionRoleSummary(root.optJSONObject("summary"))
+        } else {
+            detail?.toSummary()
+        }
+        return SessionRoleSaveResult(
+            ok = root.optBoolean("ok", true),
+            role = detail,
+            summary = summary
         )
     }
 
@@ -827,6 +1004,8 @@ object AgyJsonParser {
         val activeTimers = if (hasActiveTimers && !root.isNull("active_timers")) parseActiveTimers(root.optJSONArray("active_timers")) else emptyList()
         val hasActiveTasks = root.has("active_tasks")
         val activeTasks = if (hasActiveTasks && !root.isNull("active_tasks")) parseActiveTasks(root.optJSONArray("active_tasks")) else emptyList()
+        val hasRoleField = root.has("role")
+        val parsedRole = if (hasRoleField && !root.isNull("role")) parseSessionRoleSummary(root.optJSONObject("role")) else null
 
         return ChatSnapshot(
             type = root.optString("type", "snapshot"),
@@ -853,7 +1032,9 @@ object AgyJsonParser {
             queuedPrompts = queuedPrompts,
             hasServerDraft = hasServerDraft,
             draftText = serverDraftText,
-            draftUpdatedAt = serverDraftUpdatedAt
+            draftUpdatedAt = serverDraftUpdatedAt,
+            hasRoleField = hasRoleField,
+            role = parsedRole
         )
     }
 

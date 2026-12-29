@@ -54,6 +54,7 @@ import io.qzz.ifly.agychat.data.RelayAccountStore
 import io.qzz.ifly.agychat.data.ServerHealthInfo
 import io.qzz.ifly.agychat.data.ServerUpgradeManager
 import io.qzz.ifly.agychat.data.SessionNotifier
+import io.qzz.ifly.agychat.data.SessionRoleSummary
 import io.qzz.ifly.agychat.data.SessionStateHelper
 import io.qzz.ifly.agychat.data.SkeletonBlueprint
 import io.qzz.ifly.agychat.data.SkeletonRowSpec
@@ -124,6 +125,7 @@ class MainActivity : AppCompatActivity() {
     private var networkStatusSheet: com.google.android.material.bottomsheet.BottomSheetDialog? = null
     private var hostManagerSheet: com.google.android.material.bottomsheet.BottomSheetDialog? = null
     private var hostEditorSheet: com.google.android.material.bottomsheet.BottomSheetDialog? = null
+    private var activeRoleSheet: com.google.android.material.bottomsheet.BottomSheetDialog? = null
     private var isQrScanInFlight: Boolean = false
     private var currentContentMode: HomeContentMode = HomeContentMode.SKELETON_LOADING
     private var skeletonFadeSeq: Long = 0L
@@ -214,6 +216,8 @@ class MainActivity : AppCompatActivity() {
             hostManagerSheet = null
             hostEditorSheet?.dismiss()
             hostEditorSheet = null
+            activeRoleSheet?.dismiss()
+            activeRoleSheet = null
             resetConnectionTracking(clearFetchError = true)
             binding.swipeRefresh.isEnabled = true
             binding.swipeRefresh.isRefreshing = false
@@ -378,6 +382,13 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
             )
+        },
+        onRoleClick = { row ->
+            when (row) {
+                is ListRow.TabRow -> openSessionRoleSheetForTab(row.tab)
+                is ListRow.HistoryRow -> openSessionRoleSheetForHistory(row.conv)
+                else -> Unit
+            }
         }
     )
 
@@ -907,6 +918,21 @@ class MainActivity : AppCompatActivity() {
                     toggleSessionPin(tab.conversationId, tab.wtPid, !tab.pinned, displayTitle)
                 }
             )
+            if (tab.hasAgy) {
+                val curRole = tab.role
+                add(
+                    ThemeHelper.SheetAction(
+                        title = if (curRole != null) "🎭 设置角色（当前：${curRole.badge}）" else "🎭 设置会话角色",
+                        subtitle = if (curRole != null) {
+                            "切换预设、调整徽标、附加约束或写代码拦截"
+                        } else {
+                            "指定话事人 / 架构师 / 评审官 / 研发或自定义职责"
+                        }
+                    ) {
+                        openSessionRoleSheetForTab(tab)
+                    }
+                )
+            }
             val activeTasks = tab.activeTasks
             if (activeTasks.isNotEmpty()) {
                 add(
@@ -1362,6 +1388,8 @@ class MainActivity : AppCompatActivity() {
         hostManagerSheet = null
         hostEditorSheet?.dismiss()
         hostEditorSheet = null
+        activeRoleSheet?.dismiss()
+        activeRoleSheet = null
         AgyChatApp.instance.removeHostSwitchListener(hostSwitchListener)
         super.onDestroy()
         scope.cancel()
@@ -1867,7 +1895,8 @@ class MainActivity : AppCompatActivity() {
         val hasFocus = window?.decorView?.hasWindowFocus() == true
         val anySheetShowing = networkStatusSheet?.isShowing == true ||
             hostManagerSheet?.isShowing == true ||
-            hostEditorSheet?.isShowing == true
+            hostEditorSheet?.isShowing == true ||
+            activeRoleSheet?.isShowing == true
         if (!hasFocus || isQrScanInFlight || anySheetShowing) {
             pendingAutoErrorDedupKey = dedupKey
             return
@@ -2984,6 +3013,19 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
             )
+            val curRole = conv.role
+            add(
+                ThemeHelper.SheetAction(
+                    title = if (curRole != null) "🎭 设置角色（当前：${curRole.badge}）" else "🎭 设置会话角色",
+                    subtitle = if (curRole != null) {
+                        "修改或清除该对话的角色与附加约束"
+                    } else {
+                        "为该对话绑定预设或自定义角色，恢复后继续生效"
+                    }
+                ) {
+                    openSessionRoleSheetForHistory(conv)
+                }
+            )
             if (code.isNotEmpty()) {
                 add(
                     ThemeHelper.SheetAction(
@@ -3184,6 +3226,7 @@ class MainActivity : AppCompatActivity() {
                 t.provider.lowercase(Locale.ROOT).contains(q) ||
                 t.cwd.lowercase(Locale.ROOT).contains(q) ||
                 t.stateReason.lowercase(Locale.ROOT).contains(q) ||
+                matchesRoleQuery(t.role, q) ||
                 (t.team != null && (q == "协同" || q == "协作" || q == "team" || t.team.peers.any { it.lowercase(Locale.ROOT).contains(q) })) ||
                 (code.isNotEmpty() && (code.contains(q) || (qBare.isNotEmpty() && code.removePrefix("#").contains(qBare)))))
         }.sortedWith(tabComparator)
@@ -3209,7 +3252,8 @@ class MainActivity : AppCompatActivity() {
             !t.hasAgy && (q.isEmpty() ||
                 t.title.lowercase(Locale.ROOT).contains(q) ||
                 t.cwd.lowercase(Locale.ROOT).contains(q) ||
-                t.stateReason.lowercase(Locale.ROOT).contains(q))
+                t.stateReason.lowercase(Locale.ROOT).contains(q) ||
+                matchesRoleQuery(t.role, q))
         }.sortedWith(tabComparator)
         if (otherTabs.isNotEmpty()) {
             rows.add(ListRow.Header("other_tabs", "其他活跃终端（右滑置顶 · 长按更多）"))
@@ -3230,6 +3274,7 @@ class MainActivity : AppCompatActivity() {
                     c.title.lowercase(Locale.ROOT).contains(q) ||
                     c.provider.lowercase(Locale.ROOT).contains(q) ||
                     c.preview.lowercase(Locale.ROOT).contains(q) ||
+                    matchesRoleQuery(c.role, q) ||
                     (code.isNotEmpty() && (code.contains(q) || (qBare.isNotEmpty() && code.removePrefix("#").contains(qBare))))
             }
             if (!hasServerHits || serverSearchHitsOrdered.isEmpty()) {
@@ -3381,6 +3426,85 @@ class MainActivity : AppCompatActivity() {
                 onPrimary = { showNewChatDialog() }
             )
         }
+    }
+
+    private fun matchesRoleQuery(role: SessionRoleSummary?, lowerQuery: String): Boolean {
+        if (role == null || lowerQuery.isEmpty()) return false
+        return role.badge.lowercase(Locale.ROOT).contains(lowerQuery) ||
+            role.name.lowercase(Locale.ROOT).contains(lowerQuery) ||
+            role.roleId.lowercase(Locale.ROOT).contains(lowerQuery)
+    }
+
+    private fun openSessionRoleSheetForTab(tab: AgyTabSummary) {
+        val provider = SlashCompletionHelper.effectiveProvider(tab)
+        openSessionRoleSheet(
+            conversationId = tab.conversationId,
+            wtPid = tab.wtPid,
+            sessionTitle = tab.title.ifBlank { "PID ${tab.wtPid}" },
+            cliProvider = provider,
+            currentRole = tab.role
+        )
+    }
+
+    private fun openSessionRoleSheetForHistory(conv: AgyConversationSummary) {
+        val provider = conv.provider.ifBlank {
+            if (conv.conversationId.contains(':')) conv.conversationId.substringBefore(':').trim() else ""
+        }
+        openSessionRoleSheet(
+            conversationId = conv.conversationId,
+            wtPid = conv.boundPid,
+            sessionTitle = conv.title.ifBlank { conv.conversationId.substringAfter(':').take(8) },
+            cliProvider = provider,
+            currentRole = conv.role
+        )
+    }
+
+    private fun openSessionRoleSheet(
+        conversationId: String,
+        wtPid: Long,
+        sessionTitle: String,
+        cliProvider: String,
+        currentRole: SessionRoleSummary?
+    ) {
+        if (isFinishing || isDestroyed) return
+        val app = AgyChatApp.instance
+        val reqHostId = app.getActiveHostId()
+        val reqEpoch = app.currentHostEpoch()
+        if (reqHostId.isBlank()) return
+        adapter.closeOpenSwipe(animate = false)
+        activeRoleSheet?.dismiss()
+        activeRoleSheet = SessionRoleSheetHelper.show(
+            activity = this,
+            scope = scope,
+            conversationId = conversationId,
+            wtPid = wtPid,
+            sessionTitle = sessionTitle,
+            cliProvider = cliProvider,
+            currentRole = currentRole,
+            onRoleSaved = { newRole ->
+                if (isFinishing || isDestroyed ||
+                    app.getActiveHostId() != reqHostId ||
+                    app.currentHostEpoch() != reqEpoch
+                ) {
+                    return@show
+                }
+                val cid = conversationId.trim()
+                latestPayload?.let { cur ->
+                    val updated = cur.copy(
+                        tabs = cur.tabs.map { t ->
+                            val match = (cid.isNotEmpty() && t.conversationId == cid) || (wtPid > 0L && t.wtPid == wtPid)
+                            if (match) t.copy(role = newRole) else t
+                        },
+                        conversations = cur.conversations.map { c ->
+                            if (cid.isNotEmpty() && c.conversationId == cid) c.copy(role = newRole) else c
+                        }
+                    )
+                    ChatSessionStore.putCachedConversations(reqHostId, updated)
+                    renderPayload(updated)
+                }
+                loadConversations(showErrors = false, force = true)
+            }
+        )
     }
 
     private fun dismissStateLockKey(hostId: String, conversationId: String, wtPid: Long): String {
@@ -4807,7 +4931,8 @@ class ConversationListAdapter(
     private val onSwipeDraggingChanged: (Boolean) -> Unit,
     private val onDismissState: (AgyTabSummary) -> Unit,
     private val onOpenTasks: (AgyTabSummary) -> Unit,
-    private val onOpenTimers: (AgyTabSummary) -> Unit
+    private val onOpenTimers: (AgyTabSummary) -> Unit,
+    private val onRoleClick: (ListRow) -> Unit
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
     private var rows: List<ListRow> = emptyList()
@@ -4957,6 +5082,10 @@ class ConversationListAdapter(
                     closeOpenSwipe(animate = true)
                     onOpenTimers(row.tab)
                 },
+                onRoleClick = {
+                    closeOpenSwipe(animate = true)
+                    onRoleClick(row)
+                },
                 click = {
                     if (openedSwipeKey != null) {
                         closeOpenSwipe(animate = true)
@@ -4982,6 +5111,10 @@ class ConversationListAdapter(
                     }
                 },
                 onSwipeAction = { onSwipeAction(row) },
+                onRoleClick = {
+                    closeOpenSwipe(animate = true)
+                    onRoleClick(row)
+                },
                 click = {
                     if (openedSwipeKey != null) {
                         closeOpenSwipe(animate = true)
@@ -5090,7 +5223,7 @@ class ConversationListAdapter(
             val hasStateBar = !isHistory && b.llStateReasonBar.visibility == View.VISIBLE
             val previewLines = b.tvPreview.lineCount.coerceIn(1, 2)
             val hasChipRow = !isHistory && b.llCardChips.visibility == View.VISIBLE
-            val hasTeam = !isHistory && b.tvTeamBadge.visibility == View.VISIBLE
+            val hasTeam = !isHistory && (b.tvTeamBadge.visibility == View.VISIBLE || b.tvRoleBadge.visibility == View.VISIBLE)
             val titleAvail = b.tvTitle.width
             val rawTitleFrac = if (titleAvail > 0) {
                 b.tvTitle.paint.measureText(b.tvTitle.text?.toString().orEmpty()) / titleAvail.toFloat()
@@ -5169,6 +5302,8 @@ class ConversationListAdapter(
             b.cardContent.scaleY = 1f
             b.llStateReasonBar.animate().cancel()
             b.llStateReasonBar.alpha = 1f
+            b.tvRoleBadge.visibility = View.GONE
+            b.tvRoleBadge.setOnClickListener(null)
         }
 
         fun flashAttentionHighlight(targetState: String) {
@@ -5256,6 +5391,7 @@ class ConversationListAdapter(
             onDismissState: () -> Unit,
             onOpenTasks: () -> Unit,
             onOpenTimers: () -> Unit,
+            onRoleClick: () -> Unit,
             click: () -> Unit,
             longClick: () -> Unit
         ) {
@@ -5303,6 +5439,15 @@ class ConversationListAdapter(
             val activeTimers = tab.activeTimers
             boundActiveTasks = activeTasks
             boundActiveTimers = activeTimers
+            val role = tab.role
+            if (role != null) {
+                b.tvRoleBadge.visibility = View.VISIBLE
+                UiFormatHelper.applyRoleBadge(b.tvRoleBadge, role)
+                b.tvRoleBadge.setOnClickListener { onRoleClick() }
+            } else {
+                b.tvRoleBadge.visibility = View.GONE
+                b.tvRoleBadge.setOnClickListener(null)
+            }
             val team = tab.team
             if (team != null && team.memberCount >= 2) {
                 b.tvTeamBadge.visibility = View.VISIBLE
@@ -5421,6 +5566,7 @@ class ConversationListAdapter(
             onDraggingStateChanged: (Boolean) -> Unit,
             onOpenStateChanged: (Boolean) -> Unit,
             onSwipeAction: () -> Unit,
+            onRoleClick: () -> Unit,
             click: () -> Unit,
             longClick: () -> Unit
         ) {
@@ -5451,6 +5597,15 @@ class ConversationListAdapter(
             b.tvStateTimerBadge.setOnClickListener(null)
             b.tvStateTaskBadge.visibility = View.GONE
             b.tvStateTaskBadge.setOnClickListener(null)
+            val role = conv.role
+            if (role != null) {
+                b.tvRoleBadge.visibility = View.VISIBLE
+                UiFormatHelper.applyRoleBadge(b.tvRoleBadge, role)
+                b.tvRoleBadge.setOnClickListener { onRoleClick() }
+            } else {
+                b.tvRoleBadge.visibility = View.GONE
+                b.tvRoleBadge.setOnClickListener(null)
+            }
             b.tvTeamBadge.visibility = View.GONE
             if (row.searchHit != null && row.searchHit.snippet.isNotBlank()) {
                 b.tvPreview.text = buildHighlightedSnippet(row.searchHit, row.searchHighlightQuery)
