@@ -5,7 +5,7 @@ package io.qzz.ifly.agychat
  *
  * Cross-platform wire protocol (aligned 100% with Web `markdown.js`):
  * ```
- * [引用消息 #<seq> · <角色>]
+ * [引用消息 #<seq> | <角色>]
  * > 摘要第一行
  * > 第二行…
  * [/引用消息]
@@ -62,12 +62,13 @@ object ChatQuoteHelper {
     private const val MAX_EXCERPT_LINES = 10
     private const val MAX_UNFOLDED_CODE_LINES = 6
 
-    // Matches "[引用消息 #12 · AI 助手]", "[引用消息 #0 · 你]", "[引用消息 · AI 助手]", "[引用消息]".
+    // Matches new ASCII separator "[引用消息 #12 | AI 助手]", legacy "[引用消息 #12 · AI 助手]",
+    // ConPTY-mutated whitespace-only "[引用消息 #12  AI 助手]", "[引用消息  AI 助手]", and "[引用消息]".
     private val QUOTE_HEADER_RE = Regex(
-        """^\[引用消息(?:\s+#(\d+))?(?:\s*[·•|\-]\s*(.+?))?\]\s*$"""
+        """^\[引用消息(?:[ \t]*#(\d+))?(?:(?:[ \t]*[·•|\-][ \t]*|[ \t]+)([^\s·•|\-\]][^\]]*?))?(?:[ \t]*[·•|\-])?[ \t]*\]$"""
     )
     private val QUOTE_FOOTER_RE = Regex("""^\[/引用消息\]\s*$""")
-    private val QUOTE_LINE_PREFIX_RE = Regex("""^> ?""")
+    private val QUOTE_LINE_PREFIX_RE = Regex("""^\s*>\s?""")
 
     private val ATTACHED_IMAGE_LINE_RE = Regex("""^\[附图路径:\s*(.+?)\]\s*$""")
     private val LOCAL_FILE_LINE_RE = Regex("""^\[本地路径:\s*(.+?)\]\s*$""")
@@ -163,8 +164,9 @@ object ChatQuoteHelper {
     }
 
     /**
-     * Wraps [body] with the cross-platform `[引用消息 #seq · 角色]` prefix block when [quote] is non-null.
-     * Every line inside the quote block is prefixed with `> ` to prevent marker escape.
+     * Wraps [body] with the cross-platform `[引用消息 #seq | 角色]` prefix block when [quote] is non-null.
+     * Uses pure ASCII `|` separator so Windows ConPTY / CLI paste layers preserve it verbatim.
+     * Every line inside the quote block is prefixed with `> ` (or bare `>` for blank lines) to prevent marker escape.
      * Ordering: `[引用消息]...[/引用消息]` -> `[附图路径: ...]` -> `[本地路径/目录: ...]` -> blank line -> user body.
      */
     fun buildQuotedPrompt(quote: PendingQuote?, body: String): String {
@@ -175,9 +177,9 @@ object ChatQuoteHelper {
 
         val label = roleLabel(quote.role)
         val header = if (quote.seq > 0L) {
-            "[引用消息 #${quote.seq} · $label]"
+            "[引用消息 #${quote.seq} | $label]"
         } else {
-            "[引用消息 · $label]"
+            "[引用消息 | $label]"
         }
         val quotedBody = cleanExcerpt.replace("\r\n", "\n").replace("\r", "\n")
             .split('\n')
