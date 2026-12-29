@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"os/exec"
@@ -63,8 +64,11 @@ type ExternalBuildStatus struct {
 // AgyBgTask describes a background shell/workflow task launched inside an agy conversation.
 type AgyBgTask struct {
 	TaskID          string `json:"task_id"`
+	Kind            string `json:"kind,omitempty"`  // "winbuild" | "rbuild" | "build_tea" | "ibuild" | "devops" | "workflow" | "shell"
+	Label           string `json:"label,omitempty"` // short tool badge label
 	Description     string `json:"description"`
-	Status          string `json:"status"` // "running" | "done" | "failed"
+	Stage           string `json:"stage,omitempty"` // concise live stage inferred from log tail (sanitized)
+	Status          string `json:"status"`          // "running" | "done" | "failed"
 	IsDaemon        bool   `json:"is_daemon,omitempty"`
 	IsTimer         bool   `json:"is_timer,omitempty"`
 	DurationSeconds int    `json:"duration_seconds,omitempty"`
@@ -77,6 +81,19 @@ type AgyBgTask struct {
 	LogBytes        int64  `json:"log_bytes,omitempty"`
 	StartedAt       string `json:"started_at,omitempty"`
 	UpdatedAt       string `json:"updated_at,omitempty"`
+}
+
+// AgyTaskSummary is a lightweight, path-free summary of an active background
+// build/workflow/shell task exposed on conversation lists, chat snapshots, and WS frames.
+type AgyTaskSummary struct {
+	TaskID      string `json:"task_id"`
+	Kind        string `json:"kind,omitempty"`
+	Label       string `json:"label,omitempty"`
+	Description string `json:"description"`
+	Stage       string `json:"stage,omitempty"`
+	IsDaemon    bool   `json:"is_daemon,omitempty"`
+	StartedAt   string `json:"started_at,omitempty"`
+	LogBytes    int64  `json:"log_bytes,omitempty"`
 }
 
 // AgyTimerSummary is a lightweight, path-free summary of an active schedule/cron timer
@@ -234,7 +251,291 @@ var (
 	subagentCreatedRe    = regexp.MustCompile(`Created the following subagent:\s*\{[\s\S]*?"conversationId"\s*:\s*"([0-9a-fA-F-]{36})"`)
 	subagentSenderRe     = regexp.MustCompile(`sender=([0-9a-fA-F-]{36})(?:\s|$)`)
 	manageSubagentsArrRe = regexp.MustCompile(`You have \d+ active subagent\(s\):\s*(\[[^\r\n]+\])`)
+
+	taskKindWinbuildCmdRe = regexp.MustCompile(`(?im)(?:^|[;&|(]\s*)(?:(?:["']?(?:[A-Za-z]:)?[^\s"'&|;()]*[/\\])?winbuild(?:\.exe)?["']?)(?:\s|$)`)
+	taskKindWinbuildSumRe = regexp.MustCompile(`(?i)\bwinbuild\b`)
+	taskKindRbuildCmdRe   = regexp.MustCompile(`(?im)(?:^|[;&|(]\s*)(?:(?:["']?(?:[A-Za-z]:)?[^\s"'&|;()]*[/\\])?rbuild(?:\.ps1|\.sh)?["']?)(?:\s|$)`)
+	taskKindRbuildSumRe   = regexp.MustCompile(`(?i)\brbuild\b`)
+	taskKindBuildTeaRe    = regexp.MustCompile(`(?i)(?:tea_build\.py|\bbuild_tea\b)`)
+	taskKindDevopsCmdRe   = regexp.MustCompile(`(?im)(?:^|[;&|(]\s*)(?:(?:["']?(?:[A-Za-z]:)?[^\s"'&|;()]*[/\\])?devops-build(?:\.ps1|\.exe)?["']?(?:\s|$)|devops\s+(?:pipeline|build|run)\b)`)
+	taskKindIbuildCmdRe   = regexp.MustCompile(`(?im)(?:^|[;&|(]\s*)(?:(?:["']?(?:[A-Za-z]:)?[^\s"'&|;()]*[/\\])?ibuild(?:\.py|\.ps1|\.exe)?["']?)(?:\s|$)`)
+	winbuildQueuedPosRe   = regexp.MustCompile(`\bpos=(\d+)`)
+	ansiEscapeStripRe     = regexp.MustCompile(`\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))`)
+	taskStageIPv4Re       = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b`)
+	taskStageWinPathRe    = regexp.MustCompile(`[A-Za-z]:[\\/][^\s"'<>|]+`)
+	taskStageUNCPathRe    = regexp.MustCompile(`\\\\[^\s\\/"'<>|]+\\[^\s"'<>|]+`)
+	taskStageUnixPathRe   = regexp.MustCompile(`(?:/Users/|/home/|/root/)[^\s"'<>|]+`)
+	taskStageURLCredRe    = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s@]+@`)
+	taskStageExtraKVRe    = regexp.MustCompile(`(?i)\b(clientKey|artifact_auth)(\s*[=:]\s*)[^\s&",;}\]]+`)
 )
+
+type cachedTaskLogStage struct {
+	size    int64
+	modNano int64
+	curKind string
+	kind    string
+	stage   string
+}
+
+var (
+	taskLogStageMu    sync.Mutex
+	taskLogStageCache = make(map[string]cachedTaskLogStage)
+)
+
+func classifyBgTaskKind(toolName, commandLine, summary string) (string, string) {
+	if strings.EqualFold(strings.TrimSpace(toolName), "run_workflow") {
+		return "workflow", "workflow"
+	}
+	cmd := strings.TrimSpace(commandLine)
+	sum := strings.TrimSpace(summary)
+	if cmd != "" {
+		switch {
+		case taskKindWinbuildCmdRe.MatchString(cmd):
+			return "winbuild", "winbuild"
+		case taskKindRbuildCmdRe.MatchString(cmd):
+			return "rbuild", "rbuild"
+		case taskKindBuildTeaRe.MatchString(cmd):
+			return "build_tea", "build_tea"
+		case taskKindDevopsCmdRe.MatchString(cmd):
+			return "devops", "devops"
+		case taskKindIbuildCmdRe.MatchString(cmd):
+			return "ibuild", "ibuild"
+		default:
+			return "shell", ""
+		}
+	}
+	switch {
+	case taskKindWinbuildSumRe.MatchString(sum):
+		return "winbuild", "winbuild"
+	case taskKindRbuildSumRe.MatchString(sum):
+		return "rbuild", "rbuild"
+	case taskKindBuildTeaRe.MatchString(sum):
+		return "build_tea", "build_tea"
+	default:
+		return "shell", ""
+	}
+}
+
+func labelForBgTaskKind(kind string) string {
+	switch kind {
+	case "winbuild", "rbuild", "build_tea", "ibuild", "devops", "workflow":
+		return kind
+	default:
+		return ""
+	}
+}
+
+func readTaskLogTail(logPath string, maxBytes int64) string {
+	if logPath == "" || maxBytes <= 0 {
+		return ""
+	}
+	f, err := os.Open(logPath)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.IsDir() || fi.Size() <= 0 {
+		return ""
+	}
+	size := fi.Size()
+	start := int64(0)
+	if size > maxBytes {
+		start = size - maxBytes
+	}
+	if start > 0 {
+		if _, err := f.Seek(start, io.SeekStart); err != nil {
+			return ""
+		}
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes))
+	if err != nil || len(raw) == 0 {
+		return ""
+	}
+	if start > 0 {
+		if idx := bytes.IndexByte(raw, '\n'); idx >= 0 && idx+1 < len(raw) {
+			raw = raw[idx+1:]
+		}
+	}
+	return strings.ToValidUTF8(string(raw), "")
+}
+
+func sanitizeTaskStageLine(raw string) string {
+	s := ansiEscapeStripRe.ReplaceAllString(raw, "")
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 && r != '\t' {
+			return ' '
+		}
+		return r
+	}, s)
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	low := strings.ToLower(s)
+	if strings.HasPrefix(low, "profile loaded in ") ||
+		strings.HasPrefix(low, "ps ") ||
+		strings.HasPrefix(s, "===") ||
+		strings.HasPrefix(s, "---") {
+		return ""
+	}
+	s = taskStageURLCredRe.ReplaceAllString(s, "${1}***@")
+	s = taskStageExtraKVRe.ReplaceAllString(s, "${1}${2}***")
+	s = redactSearchSnippet(s)
+	s = taskStageUNCPathRe.ReplaceAllString(s, "[path]")
+	s = taskStageWinPathRe.ReplaceAllString(s, "[path]")
+	s = taskStageUnixPathRe.ReplaceAllString(s, "[path]")
+	s = taskStageIPv4Re.ReplaceAllString(s, "[host]")
+	s = collapseSnippetWhitespace(s)
+	s = strings.TrimSpace(s)
+	if s == "" || s == "[path]" || s == "[host]" {
+		return ""
+	}
+	return truncateRunes(s, 44)
+}
+
+func inferBgTaskKindAndStage(curKind, logTail string) (string, string) {
+	kind := curKind
+	if logTail == "" {
+		if kind == "workflow" {
+			return kind, "执行工作流中"
+		}
+		return kind, ""
+	}
+	if kind == "" || kind == "shell" {
+		lowTail := strings.ToLower(logTail)
+		switch {
+		case strings.Contains(logTail, "WINBUILD_EVENT:") || strings.Contains(lowTail, "[winbuild]") || strings.Contains(lowTail, "[winbuild-agent]"):
+			kind = "winbuild"
+		case strings.Contains(logTail, "RBUILD_EVENT:") || strings.Contains(lowTail, "[rbuild]"):
+			kind = "rbuild"
+		case strings.Contains(lowTail, "tea_build.py") || strings.Contains(lowTail, "[build_tea]"):
+			kind = "build_tea"
+		case strings.Contains(lowTail, "[devops-build]") || strings.Contains(lowTail, "devops_event:"):
+			kind = "devops"
+		case strings.Contains(lowTail, "[ibuild]") || strings.Contains(lowTail, "ibuild_event:"):
+			kind = "ibuild"
+		}
+	}
+
+	normalized := strings.ReplaceAll(logTail, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	lines := strings.Split(normalized, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		ln := strings.TrimSpace(ansiEscapeStripRe.ReplaceAllString(lines[i], ""))
+		if ln == "" {
+			continue
+		}
+		low := strings.ToLower(ln)
+		switch kind {
+		case "winbuild":
+			isWinbuildLine := strings.HasPrefix(ln, "WINBUILD_EVENT:") ||
+				strings.HasPrefix(low, "[winbuild]") ||
+				strings.HasPrefix(low, "[winbuild-agent]")
+			if !isWinbuildLine {
+				continue
+			}
+			switch {
+			case strings.Contains(ln, "WINBUILD_EVENT:DONE"):
+				return kind, "清理收尾中"
+			case strings.Contains(low, "post-build cleanup") || strings.Contains(ln, "远端清理"):
+				return kind, "清理远端缓存"
+			case strings.Contains(ln, "WINBUILD_EVENT:STARTED") || strings.Contains(low, "[winbuild-agent] running"):
+				return kind, "远端编译中"
+			case strings.Contains(ln, "WINBUILD_EVENT:QUEUED"):
+				if pm := winbuildQueuedPosRe.FindStringSubmatch(ln); len(pm) >= 2 && pm[1] != "0" {
+					return kind, "排队中 #" + pm[1]
+				}
+				return kind, "排队等待中"
+			case strings.Contains(ln, "WINBUILD_EVENT:SYNCED") || strings.Contains(ln, "同步完成"):
+				return kind, "源码已同步"
+			case strings.Contains(ln, "WINBUILD_EVENT:SYNCING") || strings.Contains(ln, "同步源码"):
+				return kind, "同步源码中"
+			case strings.Contains(ln, "降级") || strings.Contains(low, "fallback"):
+				return kind, "本机降级编译"
+			case strings.Contains(ln, "已连接远端构建机") || strings.Contains(ln, "连接远端"):
+				return kind, "已连远端构建机"
+			}
+		case "rbuild":
+			switch {
+			case strings.HasPrefix(ln, "RBUILD_EVENT:DONE"):
+				return kind, "清理收尾中"
+			case strings.HasPrefix(ln, "RBUILD_EVENT:FETCHING") || strings.HasPrefix(ln, "RBUILD_EVENT:FETCHED"):
+				return kind, "拉取产物中"
+			case strings.HasPrefix(ln, "RBUILD_EVENT:STARTED"):
+				return kind, "远端编译中"
+			case strings.HasPrefix(ln, "RBUILD_EVENT:QUEUED"):
+				return kind, "排队等待构建机"
+			case strings.HasPrefix(ln, "RBUILD_EVENT:SYNCING") || strings.HasPrefix(ln, "RBUILD_EVENT:SYNCED"):
+				return kind, "同步源码中"
+			case strings.HasPrefix(low, "[rbuild]") && (strings.Contains(ln, "清理") || strings.Contains(low, "cleanup")):
+				return kind, "清理远端缓存"
+			case strings.HasPrefix(low, "[rbuild]") && (strings.Contains(ln, "下载") || strings.Contains(ln, "拉取")):
+				return kind, "拉取产物中"
+			case strings.HasPrefix(low, "[rbuild]") && (strings.Contains(ln, "排队") || strings.Contains(low, "queue")):
+				return kind, "排队等待构建机"
+			case strings.HasPrefix(low, "[rbuild]") && strings.Contains(ln, "同步"):
+				return kind, "同步源码中"
+			}
+		case "build_tea", "ibuild", "devops":
+			switch {
+			case strings.Contains(ln, "下载") || strings.Contains(ln, "拉取") || strings.Contains(low, "download"):
+				return kind, "下载产物中"
+			case strings.Contains(ln, "构建中") || strings.Contains(ln, "打包") || strings.Contains(low, "building") || strings.Contains(low, "running") || strings.Contains(low, "in_progress"):
+				return kind, "云端构建中"
+			case strings.Contains(ln, "排队") || strings.Contains(low, "queued") || strings.Contains(low, "pending") || strings.Contains(low, "waiting"):
+				return kind, "云端排队中"
+			case strings.Contains(ln, "触发") || strings.Contains(ln, "已提交") || strings.Contains(low, "trigger"):
+				return kind, "已触发云端构建"
+			}
+		}
+	}
+
+	if kind == "workflow" {
+		return kind, "执行工作流中"
+	}
+	if kind == "winbuild" || kind == "rbuild" {
+		return kind, "远端任务执行中"
+	}
+	if kind == "build_tea" || kind == "ibuild" || kind == "devops" {
+		return kind, "云端构建执行中"
+	}
+	for i := len(lines) - 1; i >= 0; i-- {
+		if clean := sanitizeTaskStageLine(lines[i]); clean != "" {
+			return kind, clean
+		}
+	}
+	return kind, ""
+}
+
+func resolveCachedTaskLogStage(logPath string, size, modNano int64, curKind string) (string, string) {
+	if logPath == "" || size <= 0 {
+		return inferBgTaskKindAndStage(curKind, "")
+	}
+	taskLogStageMu.Lock()
+	if c, ok := taskLogStageCache[logPath]; ok && c.size == size && c.modNano == modNano && c.curKind == curKind {
+		taskLogStageMu.Unlock()
+		return c.kind, c.stage
+	}
+	taskLogStageMu.Unlock()
+
+	tail := readTaskLogTail(logPath, 4096)
+	newKind, stage := inferBgTaskKindAndStage(curKind, tail)
+
+	taskLogStageMu.Lock()
+	if len(taskLogStageCache) > 128 {
+		taskLogStageCache = make(map[string]cachedTaskLogStage)
+	}
+	taskLogStageCache[logPath] = cachedTaskLogStage{
+		size:    size,
+		modNano: modNano,
+		curKind: curKind,
+		kind:    newKind,
+		stage:   stage,
+	}
+	taskLogStageMu.Unlock()
+	return newKind, stage
+}
 
 // extractInterAgentMessage strips the <SYSTEM_MESSAGE> [Message] envelope and returns the inner content payload.
 func extractInterAgentMessage(raw string) string {
@@ -549,6 +850,8 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 	var taskOrder []string
 	type pendingRunCall struct {
 		summary         string
+		kind            string
+		label           string
 		isDaemon        bool
 		isTimer         bool
 		durationSeconds int
@@ -627,17 +930,28 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 			for _, tc := range st.ToolCalls {
 				switch tc.Name {
 				case "run_command":
-					summary := ""
-					if v, ok := tc.Args["toolSummary"]; ok {
-						summary = cleanArgString(v)
-					}
+					summary := cleanOptionalArgString(tc.Args, "toolSummary")
+					cmdLine := cleanOptionalArgString(tc.Args, "CommandLine")
+					kind, label := classifyBgTaskKind("run_command", cmdLine, summary)
 					isDaemon := false
 					if d, ok := tc.Args["IsDaemon"].(bool); ok {
 						isDaemon = d
 					}
 					pendingRunCalls = append(pendingRunCalls, pendingRunCall{
 						summary:  summary,
+						kind:     kind,
+						label:    label,
 						isDaemon: isDaemon,
+					})
+				case "run_workflow":
+					summary := cleanOptionalArgString(tc.Args, "Description")
+					if summary == "" {
+						summary = "工作流任务"
+					}
+					pendingRunCalls = append(pendingRunCalls, pendingRunCall{
+						summary: summary,
+						kind:    "workflow",
+						label:   "workflow",
 					})
 				case "schedule":
 					summary := cleanOptionalArgString(tc.Args, "Prompt")
@@ -699,6 +1013,8 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 					continue
 				}
 				fallbackSum := ""
+				kind := ""
+				label := ""
 				isDaemon := false
 				isTimer := false
 				durationSec := 0
@@ -741,6 +1057,8 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 					}
 					picked := pendingRunCalls[matchIdx]
 					fallbackSum = picked.summary
+					kind = picked.kind
+					label = picked.label
 					isDaemon = picked.isDaemon
 					isTimer = picked.isTimer
 					durationSec = picked.durationSeconds
@@ -752,6 +1070,8 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 					isTimer = true
 				}
 				if isTimer {
+					kind = ""
+					label = ""
 					if cronExpr == "" {
 						cronExpr = parseTimerDescCron(st.Content)
 					}
@@ -764,6 +1084,9 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 					fireAt = computeTimerFireAt(st.CreatedAt, durationSec)
 				}
 				desc := extractTaskDescription(st.Content, fallbackSum, tid)
+				if !isTimer && kind == "" {
+					kind, label = classifyBgTaskKind("run_command", "", desc)
+				}
 				logPath := filepath.Join(agyBrainDir(), convID, ".system_generated", "tasks", tid+".log")
 				if lm := bgTaskLogRe.FindStringSubmatch(st.Content); len(lm) >= 2 {
 					rawLog := lm[1]
@@ -777,6 +1100,8 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 				}
 				tasksByID[tid] = &AgyBgTask{
 					TaskID:          tid,
+					Kind:            kind,
+					Label:           label,
 					Description:     desc,
 					Status:          "running",
 					IsDaemon:        isDaemon,
@@ -1379,9 +1704,11 @@ func refreshTaskLogStats(tasks []AgyBgTask, transcriptMod time.Time) {
 				lastTouch = ts
 			}
 		}
+		var logModNano int64
 		if tasks[i].LogPath != "" && (tasks[i].Status == "running" || tasks[i].LogBytes == 0) {
 			if fi, err := os.Stat(tasks[i].LogPath); err == nil {
 				tasks[i].LogBytes = fi.Size()
+				logModNano = fi.ModTime().UnixNano()
 				tasks[i].UpdatedAt = fi.ModTime().UTC().Format(time.RFC3339)
 				if fi.ModTime().After(lastTouch) {
 					lastTouch = fi.ModTime()
@@ -1419,6 +1746,17 @@ func refreshTaskLogStats(tasks []AgyBgTask, transcriptMod time.Time) {
 			if now.Sub(lastTouch) > cutoff {
 				tasks[i].Status = "done"
 			}
+		}
+		// Infer live tool kind fallback and concise sanitized stage for active background tasks.
+		if tasks[i].Status == "running" && !tasks[i].IsTimer {
+			newKind, stage := resolveCachedTaskLogStage(tasks[i].LogPath, tasks[i].LogBytes, logModNano, tasks[i].Kind)
+			if newKind != "" {
+				tasks[i].Kind = newKind
+				tasks[i].Label = labelForBgTaskKind(newKind)
+			}
+			tasks[i].Stage = stage
+		} else {
+			tasks[i].Stage = ""
 		}
 	}
 	// Keep genuinely running tasks at top after stale-status cleanup.
@@ -1483,6 +1821,62 @@ func activeTimersSig(timers []AgyTimerSummary) string {
 		if t.CronExpression != "" {
 			b.WriteByte('#')
 			b.WriteString(t.CronExpression)
+		}
+	}
+	return b.String()
+}
+
+func extractActiveTasks(tasks []AgyBgTask) []AgyTaskSummary {
+	var out []AgyTaskSummary
+	for _, t := range tasks {
+		if t.Status != "running" || t.IsTimer || t.IsDaemon {
+			continue
+		}
+		out = append(out, AgyTaskSummary{
+			TaskID:      t.TaskID,
+			Kind:        t.Kind,
+			Label:       t.Label,
+			Description: t.Description,
+			Stage:       t.Stage,
+			IsDaemon:    t.IsDaemon,
+			StartedAt:   t.StartedAt,
+			LogBytes:    t.LogBytes,
+		})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		bi := out[i].Label != ""
+		bj := out[j].Label != ""
+		if bi != bj {
+			return bi
+		}
+		return out[i].StartedAt > out[j].StartedAt
+	})
+	if len(out) > 6 {
+		out = out[:6]
+	}
+	return out
+}
+
+func activeTasksSig(tasks []AgyTaskSummary) string {
+	if len(tasks) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for i, t := range tasks {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(t.TaskID)
+		b.WriteByte('|')
+		b.WriteString(t.Kind)
+		// Only include discrete build/workflow stage transitions in WS signature so
+		// noisy generic shell stdout does not trigger 500ms WS pushes.
+		if t.Kind != "" && t.Kind != "shell" {
+			b.WriteByte('|')
+			b.WriteString(t.Stage)
 		}
 	}
 	return b.String()
@@ -1565,15 +1959,21 @@ func (ts *telemetryStore) getActivityCountsWithTimers(convID string) (int, int, 
 
 // getActivityCountsAndActiveTimers returns active counts plus path-free active timer summaries.
 func (ts *telemetryStore) getActivityCountsAndActiveTimers(convID string) (int, int, int, []AgyTimerSummary) {
+	rt, rs, wt, timers, _ := ts.getActivityCountsAndActiveItems(convID)
+	return rt, rs, wt, timers
+}
+
+// getActivityCountsAndActiveItems returns active counts plus path-free active timer and task summaries.
+func (ts *telemetryStore) getActivityCountsAndActiveItems(convID string) (int, int, int, []AgyTimerSummary, []AgyTaskSummary) {
 	if ts == nil || !isValidConvID(convID) {
-		return 0, 0, 0, nil
+		return 0, 0, 0, nil, nil
 	}
 	prov, rawRootID := splitConvID(convID)
 	if prov != providerAgy || rawRootID == "" {
-		return 0, 0, 0, nil
+		return 0, 0, 0, nil, nil
 	}
 	_, bgTasks, rootMeta := ts.getFullForConversation(convID)
-	return countRunningTasks(bgTasks), ts.countRunningSubagentsFromMeta(rawRootID, rootMeta), countWaitingTimers(bgTasks), extractActiveTimers(bgTasks)
+	return countRunningTasks(bgTasks), ts.countRunningSubagentsFromMeta(rawRootID, rootMeta), countWaitingTimers(bgTasks), extractActiveTimers(bgTasks), extractActiveTasks(bgTasks)
 }
 
 func promoteRunStateForActivity(runState string, runningTasks, runningSubagents int) string {

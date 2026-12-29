@@ -1079,3 +1079,133 @@ func TestGhostTimerAutoCancelledByConditionAndOneShotExpiry(t *testing.T) {
 		}
 	})
 }
+
+func TestActiveBuildTasksRecognitionAndStageExtraction(t *testing.T) {
+	setupIsolatedBrainEnv(t)
+	ts := newTelemetryStore()
+
+	t.Run("winbuild_kind_and_live_stage_transitions_without_ip_leak", func(t *testing.T) {
+		convID := "bbbbbbbb-1111-2222-3333-111111111111"
+		nowISO := time.Now().UTC().Format(time.RFC3339)
+		taskLogDir := filepath.Join(agyBrainDir(), convID, ".system_generated", "tasks")
+		if err := os.MkdirAll(taskLogDir, 0o755); err != nil {
+			t.Fatalf("mkdir tasks dir: %v", err)
+		}
+		logFile := filepath.Join(taskLogDir, "task-20.log")
+		if err := os.WriteFile(logFile, []byte("[winbuild] 已连接远端构建机 (http://10.20.30.40:7890)\nWINBUILD_EVENT:QUEUED id=job_1 slot=main pos=2\n"), 0o644); err != nil {
+			t.Fatalf("write log: %v", err)
+		}
+		writeTestAgyTranscript(t, convID, []string{
+			`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + nowISO + `","tool_calls":[{"name":"run_command","args":{"CommandLine":"winbuild go --src /repo -- test ./...","toolSummary":"Run server tests"}}]}`,
+			`{"step_index":2,"type":"GENERIC","source":"MODEL","status":"RUNNING","created_at":"` + nowISO + `","content":"Tool is running as a background task with task id: ` + convID + `/task-20\nTask Description: Run server tests"}`,
+		}, time.Now())
+
+		rt, _, wt, _, tasks := ts.getActivityCountsAndActiveItems(convID)
+		if rt != 1 || wt != 0 || len(tasks) != 1 {
+			t.Fatalf("expected 1 active winbuild task, got rt=%d wt=%d tasks=%+v", rt, wt, tasks)
+		}
+		if tasks[0].Kind != "winbuild" || tasks[0].Label != "winbuild" || tasks[0].Stage != "排队中 #2" {
+			t.Fatalf("unexpected winbuild metadata: %+v", tasks[0])
+		}
+		if strings.Contains(tasks[0].Stage, "10.20.30.40") {
+			t.Fatalf("stage must never leak IP address: %q", tasks[0].Stage)
+		}
+
+		// Transition log to STARTED -> 远端编译中
+		if err := os.WriteFile(logFile, []byte("WINBUILD_EVENT:QUEUED id=job_1 pos=2\nWINBUILD_EVENT:STARTED id=job_1\n[winbuild-agent] running in E:\\work: go test ./...\n"), 0o644); err != nil {
+			t.Fatalf("update log: %v", err)
+		}
+		_, _, _, _, tasks2 := ts.getActivityCountsAndActiveItems(convID)
+		if len(tasks2) != 1 || tasks2[0].Stage != "远端编译中" {
+			t.Fatalf("expected stage 远端编译中 after STARTED, got %+v", tasks2)
+		}
+	})
+
+	t.Run("rbuild_build_tea_workflow_classification_and_daemon_exclusion", func(t *testing.T) {
+		convID := "bbbbbbbb-1111-2222-3333-222222222222"
+		nowISO := time.Now().UTC().Format(time.RFC3339)
+		writeTestAgyTranscript(t, convID, []string{
+			`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + nowISO + `","tool_calls":[` +
+				`{"name":"run_command","args":{"CommandLine":"rbuild apk --host kylin","toolSummary":"Build Android APK"}},` +
+				`{"name":"run_command","args":{"CommandLine":"python tea_build.py --only release","toolSummary":"Cloud build tea"}},` +
+				`{"name":"run_workflow","args":{"Description":"Fan out module review"}},` +
+				`{"name":"run_command","args":{"CommandLine":"npm run dev","toolSummary":"Dev server","IsDaemon":true}}` +
+				`]}`,
+			`{"step_index":2,"type":"GENERIC","source":"MODEL","status":"RUNNING","created_at":"` + nowISO + `","content":"Tool is running as a background task with task id: ` + convID + `/task-21\nTask Description: Build Android APK"}`,
+			`{"step_index":3,"type":"GENERIC","source":"MODEL","status":"RUNNING","created_at":"` + nowISO + `","content":"Tool is running as a background task with task id: ` + convID + `/task-22\nTask Description: Cloud build tea"}`,
+			`{"step_index":4,"type":"GENERIC","source":"MODEL","status":"RUNNING","created_at":"` + nowISO + `","content":"Tool is running as a background task with task id: ` + convID + `/task-23\nTask Description: Fan out module review"}`,
+			`{"step_index":5,"type":"GENERIC","source":"MODEL","status":"RUNNING","created_at":"` + nowISO + `","content":"Tool is running as a background task with task id: ` + convID + `/task-24\nTask Description: Dev server"}`,
+		}, time.Now())
+
+		rt, _, _, _, tasks := ts.getActivityCountsAndActiveItems(convID)
+		if rt != 3 || len(tasks) != 3 {
+			t.Fatalf("expected 3 non-daemon active tasks, got rt=%d tasks=%+v", rt, tasks)
+		}
+		byID := map[string]AgyTaskSummary{}
+		for _, tk := range tasks {
+			byID[tk.TaskID] = tk
+		}
+		if byID["task-21"].Kind != "rbuild" || byID["task-21"].Label != "rbuild" {
+			t.Fatalf("expected task-21 rbuild, got %+v", byID["task-21"])
+		}
+		if byID["task-22"].Kind != "build_tea" || byID["task-22"].Label != "build_tea" {
+			t.Fatalf("expected task-22 build_tea, got %+v", byID["task-22"])
+		}
+		if byID["task-23"].Kind != "workflow" || byID["task-23"].Label != "workflow" {
+			t.Fatalf("expected task-23 workflow, got %+v", byID["task-23"])
+		}
+		if _, hasDaemon := byID["task-24"]; hasDaemon {
+			t.Fatalf("daemon task-24 must be excluded from active_tasks")
+		}
+	})
+
+	t.Run("shell_stage_redacts_secrets_paths_and_ips", func(t *testing.T) {
+		got := sanitizeTaskStageLine("\x1b]0;title\x07curl -H \"Authorization: Bearer sk-abc1234567890123\" https://alice:topsecret@example.com/repo?clientKey=abc123 http://10.0.0.5:8080 C:/Users/demo/secret.txt \\\\filesrv\\share\\secret.txt")
+		for _, bad := range []string{"sk-abc1234567890123", "topsecret", "abc123", "10.0.0.5", "C:/Users/demo", "filesrv"} {
+			if strings.Contains(got, bad) {
+				t.Fatalf("sanitizeTaskStageLine leaked %q in %q", bad, got)
+			}
+		}
+	})
+
+	t.Run("negative_cases_and_large_cr_progress_log", func(t *testing.T) {
+		// Directory/argument names mentioning build tools must not misclassify ordinary shell commands.
+		if k, _ := classifyBgTaskKind("run_command", `git -C D:\src\winbuild status`, "Check repo"); k != "shell" {
+			t.Fatalf("expected shell for git -C winbuild path, got %q", k)
+		}
+		if k, _ := classifyBgTaskKind("run_command", `cd /opt/rbuild && ls`, "List dir"); k != "shell" {
+			t.Fatalf("expected shell for cd /opt/rbuild, got %q", k)
+		}
+		// Generic shell log containing "multibuild" must not flip to ibuild.
+		if k, _ := inferBgTaskKindAndStage("shell", "running multibuild check\nok"); k != "shell" {
+			t.Fatalf("expected shell for multibuild log, got %q", k)
+		}
+		// Winbuild test stdout containing "TestFallback" must not override WINBUILD_EVENT:STARTED.
+		if _, st := inferBgTaskKindAndStage("winbuild", "WINBUILD_EVENT:STARTED id=job_1\n=== RUN TestFallback\n--- PASS: TestFallback"); st != "远端编译中" {
+			t.Fatalf("expected 远端编译中 despite TestFallback stdout, got %q", st)
+		}
+		// Bare \r progress bar picks the latest segment; activeTasksSig ignores noisy shell stage.
+		if _, st := inferBgTaskKindAndStage("shell", "0% downloading...\r50% downloading...\r100% done"); st != "100% done" {
+			t.Fatalf("expected latest CR progress segment '100%% done', got %q", st)
+		}
+		s1 := activeTasksSig([]AgyTaskSummary{{TaskID: "task-1", Kind: "shell", Stage: "line 1"}})
+		s2 := activeTasksSig([]AgyTaskSummary{{TaskID: "task-1", Kind: "shell", Stage: "line 2"}})
+		if s1 != s2 {
+			t.Fatalf("activeTasksSig must not churn on generic shell stage changes: %q vs %q", s1, s2)
+		}
+		// >4KB log tail drops leading partial line cleanly and stays valid UTF-8.
+		tmpLog := filepath.Join(t.TempDir(), "big.log")
+		var sb strings.Builder
+		for i := 0; i < 300; i++ {
+			sb.WriteString("中文历史日志行内容填充用于超过4KB边界\n")
+		}
+		sb.WriteString("RBUILD_EVENT:STARTED pid=99 slot=demo\n")
+		if err := os.WriteFile(tmpLog, []byte(sb.String()), 0o644); err != nil {
+			t.Fatalf("write big log: %v", err)
+		}
+		tail := readTaskLogTail(tmpLog, 4096)
+		if k, st := inferBgTaskKindAndStage("shell", tail); k != "rbuild" || st != "远端编译中" {
+			t.Fatalf("expected rbuild/远端编译中 from >4KB tail, got (%q, %q)", k, st)
+		}
+	})
+}

@@ -88,6 +88,7 @@ type AgyTabSummary struct {
 	PinnedAt       int64            `json:"pinned_at,omitempty"`
 	Team           *SessionTeamInfo  `json:"team,omitempty"`
 	ActiveTimers   []AgyTimerSummary `json:"active_timers,omitempty"`
+	ActiveTasks    []AgyTaskSummary  `json:"active_tasks,omitempty"`
 	DraftText      string            `json:"draft_text,omitempty"`
 	DraftUpdatedAt int64             `json:"draft_updated_at,omitempty"`
 }
@@ -109,6 +110,7 @@ type AgyConversationSummary struct {
 	StateReason    string `json:"state_reason,omitempty"`
 	StateSeq       int               `json:"state_seq,omitempty"`
 	ActiveTimers   []AgyTimerSummary `json:"active_timers,omitempty"`
+	ActiveTasks    []AgyTaskSummary  `json:"active_tasks,omitempty"`
 	DraftText      string            `json:"draft_text,omitempty"`
 	DraftUpdatedAt int64             `json:"draft_updated_at,omitempty"`
 }
@@ -3909,8 +3911,9 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 				c.BoundPID = tabs[i].WTPID
 				rt, rs, wt := 0, 0, 0
 				var activeTimers []AgyTimerSummary
+				var activeTasks []AgyTaskSummary
 				if m.telemetry != nil {
-					rt, rs, wt, activeTimers = m.telemetry.getActivityCountsAndActiveTimers(cid)
+					rt, rs, wt, activeTimers, activeTasks = m.telemetry.getActivityCountsAndActiveItems(cid)
 				}
 				var convFileSize int64
 				if fi := convInfoByID[cid]; fi != nil {
@@ -3932,10 +3935,12 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 				tabs[i].StateReason = sv.Reason
 				tabs[i].StateSeq = sv.Seq
 				tabs[i].ActiveTimers = activeTimers
+				tabs[i].ActiveTasks = activeTasks
 				c.RunState = sv.State
 				c.StateReason = sv.Reason
 				c.StateSeq = sv.Seq
 				c.ActiveTimers = activeTimers
+				c.ActiveTasks = activeTasks
 				tabs[i].Preview = c.Preview
 				tabs[i].UpdatedAt = c.UpdatedAt
 				convMs = c.LastActiveAt
@@ -6127,6 +6132,7 @@ func registerAgyChatRoutes(
 				"total_count":         0,
 				"has_more":            false,
 				"active_timers":       []AgyTimerSummary{},
+				"active_tasks":        []AgyTaskSummary{},
 			}
 			if sv.Reason != "" {
 				resp["state_reason"] = sv.Reason
@@ -6163,6 +6169,7 @@ func registerAgyChatRoutes(
 					"has_more":            false,
 					"running_tasks_count": 0,
 					"active_timers":       []AgyTimerSummary{},
+					"active_tasks":        []AgyTaskSummary{},
 				}
 				if sv.Reason != "" {
 					resp["state_reason"] = sv.Reason
@@ -6178,6 +6185,10 @@ func registerAgyChatRoutes(
 		activeTimers := extractActiveTimers(bgTasks)
 		if activeTimers == nil {
 			activeTimers = []AgyTimerSummary{}
+		}
+		activeTasks := extractActiveTasks(bgTasks)
+		if activeTasks == nil {
+			activeTasks = []AgyTaskSummary{}
 		}
 		sv := mgr.resolveUnifiedSessionStateWithSize(convID, boundPID, parsed.runState, parsed.stateReason, parsed.stateSeq, parsed.size, hookRunState, hookStateReason, liveTitle, runningTasks, runningSubagents, waitingTimers)
 		pageItems, hasMore := sliceChatItemsWithIncludeSeq(parsed.items, beforeSeq, includeSeq, limit)
@@ -6216,6 +6227,7 @@ func registerAgyChatRoutes(
 			"running_tasks_count":     runningTasks,
 			"running_subagents_count": runningSubagents,
 			"active_timers":           activeTimers,
+			"active_tasks":            activeTasks,
 		}
 		if sv.Reason != "" {
 			resp["state_reason"] = sv.Reason
@@ -6893,6 +6905,7 @@ func registerAgyChatRoutes(
 				"total_count":         0,
 				"running_tasks_count": 0,
 				"active_timers":       []AgyTimerSummary{},
+				"active_tasks":        []AgyTaskSummary{},
 			}
 			if sv.Reason != "" {
 				frame["state_reason"] = sv.Reason
@@ -6961,8 +6974,13 @@ func registerAgyChatRoutes(
 			if activeTimers == nil {
 				activeTimers = []AgyTimerSummary{}
 			}
+			activeTasks := extractActiveTasks(bgTasks)
+			if activeTasks == nil {
+				activeTasks = []AgyTaskSummary{}
+			}
 			timerSig := activeTimersSig(activeTimers)
-			sig := fmt.Sprintf("%s:%d:%d:%d:%s:%s:%d:%d:%d:%d:%d:%d:%d:%s:%t:%s:%s:%s", cid, fi.Size(), fi.ModTime().UnixNano(), fullSigSize, titleHint, customTitle, qRev, dRev, curDraft.UpdatedAt, len(curDraft.Text), runningTasks, runningSubagents, waitingTimers, timerSig, retryEx, authSig, hookRun, hookReason)
+			taskSig := activeTasksSig(activeTasks)
+			sig := fmt.Sprintf("%s:%d:%d:%d:%s:%s:%d:%d:%d:%d:%d:%d:%d:%s:%s:%t:%s:%s:%s", cid, fi.Size(), fi.ModTime().UnixNano(), fullSigSize, titleHint, customTitle, qRev, dRev, curDraft.UpdatedAt, len(curDraft.Text), runningTasks, runningSubagents, waitingTimers, timerSig, taskSig, retryEx, authSig, hookRun, hookReason)
 			mayHaveTimedOut := (lastSentRun == stateRunning && time.Since(fi.ModTime()) > runningThinkingIdleCutoff) ||
 				((lastSentRun == stateNeedsReview || lastSentRun == stateError || lastSentRun == stateWaiting) && time.Since(fi.ModTime()) > richStateStaleCutoff)
 			if !force && !convSwitched && !mayHaveTimedOut && sig == lastSig && bpid == lastSentBound && (hookRun == "" || hookRun == lastSentRun) {
@@ -7007,7 +7025,7 @@ func registerAgyChatRoutes(
 			_, _ = h.Write(rawQueue)
 			_, _ = h.Write(rawDraft)
 			sum := h.Sum(nil)
-			curHash := fmt.Sprintf("%s|%d|%s|%s|%d|%d|%s|%d|%d|%d|%s|%s|%x", cid, bpid, runState, sv.Reason, sv.Seq, len(parsed.items), chatTitle, runningTasks, runningSubagents, waitingTimers, timerSig, authSig, sum)
+			curHash := fmt.Sprintf("%s|%d|%s|%s|%d|%d|%s|%d|%d|%d|%s|%s|%s|%x", cid, bpid, runState, sv.Reason, sv.Seq, len(parsed.items), chatTitle, runningTasks, runningSubagents, waitingTimers, timerSig, taskSig, authSig, sum)
 			if !force && !convSwitched && sentInitial && curHash == lastTailHash && runState == lastSentRun && sv.Reason == lastSentReason && bpid == lastSentBound {
 				lastSig = sig
 				lastQueueRev = qRev
@@ -7053,6 +7071,7 @@ func registerAgyChatRoutes(
 				"running_tasks_count":     runningTasks,
 				"running_subagents_count": runningSubagents,
 				"active_timers":           activeTimers,
+				"active_tasks":            activeTasks,
 			}
 			if sv.Reason != "" {
 				frame["state_reason"] = sv.Reason
