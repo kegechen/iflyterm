@@ -1065,13 +1065,16 @@ function renderMessages({ preserveScroll = false, scrollToSeq = 0, skipSearchMar
 
   if (!skipSearchMarkUpdate && store.ui.inChatSearchOpen && activeSearchTerms.length > 0) {
     applyChatSearchMarks(activeSearchTerms);
+    store.ui.inChatSearchMatches = activeSearchMarks;
     if (activeSearchMarks.length > 0) {
       const clamped = activeSearchMarkIdx >= 0
         ? Math.min(activeSearchMarkIdx, activeSearchMarks.length - 1)
         : activeSearchMarks.length - 1;
       markActiveSearchOccurrence(clamped, { scroll: false });
+      store.ui.inChatSearchIdx = activeSearchMarkIdx;
     } else {
       activeSearchMarkIdx = -1;
+      store.ui.inChatSearchIdx = -1;
       chatSearchCount.textContent = '0/0';
     }
   }
@@ -1338,6 +1341,8 @@ function refillComposerFromSerializedMessage(serializedText) {
       is_dir: !!lp.isDir,
       size: 0
     })));
+  } else {
+    clearPendingLocalPaths();
   }
   const imgPrefixLines = meta.images.map(p => '[附图路径: ' + p + ']');
   const textParts = [...imgPrefixLines];
@@ -2612,10 +2617,12 @@ async function handlePrimaryAction(forceMode = '') {
       } catch (e) {
         if (!isActiveComposerSession(reqOpenSeq)) return;
         showToast('入队失败：' + e.message);
-        const restoredRich = !!(pendingQuote || savedLocalPaths.length > 0);
+        refillComposerFromSerializedMessage(finalText);
         if (pendingQuote) setActivePendingQuote(pendingQuote);
-        if (savedLocalPaths.length) addLocalPathEntries(savedLocalPaths);
-        composerInput.value = restoredRich ? rawText : (rawText || finalText);
+        if (savedLocalPaths.length) {
+          clearPendingLocalPaths();
+          addLocalPathEntries(savedLocalPaths);
+        }
         autoGrowComposer();
         updateComposerButtons();
         scheduleDraftSync();
