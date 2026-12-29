@@ -128,6 +128,15 @@ object DownloadTaskStore {
     @Volatile
     private var initialized = false
 
+    @Volatile
+    private var hostTaskSnapshot: List<DownloadTask> = emptyList()
+
+    private fun refreshHostTaskSnapshotLocked() {
+        hostTaskSnapshot = tasks
+            .filter { it.sourceType == DownloadTask.SOURCE_HOST_FILE }
+            .map { it.copy() }
+    }
+
     fun init(context: Context) {
         if (initialized) return
         synchronized(lock) {
@@ -156,6 +165,7 @@ object DownloadTaskStore {
                 }
             }
             if (changed) saveToPrefsLocked(context.applicationContext)
+            refreshHostTaskSnapshotLocked()
             initialized = true
         }
     }
@@ -201,6 +211,7 @@ object DownloadTaskStore {
     }
 
     private fun notifyListeners() {
+        synchronized(lock) { refreshHostTaskSnapshotLocked() }
         mainHandler.post {
             for (cb in listeners) {
                 runCatching { cb() }
@@ -480,6 +491,129 @@ object DownloadTaskStore {
             return Uri.parse(task.publicUri)
         }
         return null
+    }
+
+    fun isLocalFileAvailable(context: Context, task: DownloadTask): Boolean {
+        if (task.status != DownloadTask.STATUS_COMPLETED) return false
+        if (task.localPath.isNotBlank()) {
+            val f = File(task.localPath)
+            if (f.isFile && f.length() > 0L) return true
+        }
+        if (task.sourceType != DownloadTask.SOURCE_APP_UPDATE && task.publicUri.isNotBlank()) {
+            val exists = runCatching {
+                context.contentResolver.openFileDescriptor(Uri.parse(task.publicUri), "r")?.use { true } ?: false
+            }.getOrDefault(false)
+            if (exists) return true
+        }
+        return false
+    }
+
+    private fun normalizeRemoteMatchPath(raw: String): String {
+        var s = raw.trim().substringBefore('#')
+        if (s.startsWith("file:///", ignoreCase = true)) {
+            s = s.removePrefix("file:///")
+        } else if (s.startsWith("file://", ignoreCase = true)) {
+            s = s.removePrefix("file://")
+        }
+        s = runCatching { URLDecoder.decode(s, "UTF-8") }.getOrDefault(s)
+        s = s.replace('\\', '/')
+        if (s.length >= 3 && s[0] == '/' && s[2] == ':') {
+            s = s.substring(1)
+        }
+        return s.lowercase(Locale.ROOT)
+    }
+
+    enum class OpenTaskResult {
+        OPENED,
+        NEED_INSTALL_PERMISSION,
+        FILE_MISSING,
+        FAILED
+    }
+
+    /**
+     * Lock-free, zero-I/O memory lookup safe for RecyclerView onBindViewHolder on the main thread.
+     */
+    fun peekLatestHostFileTask(hostId: String, remotePath: String): DownloadTask? {
+        val normTarget = normalizeRemoteMatchPath(remotePath)
+        if (normTarget.isEmpty()) return null
+        val snapshot = hostTaskSnapshot
+        if (snapshot.isEmpty()) return null
+        val matched = snapshot.filter { t ->
+            (hostId.isBlank() || t.hostId.isBlank() || t.hostId == hostId) &&
+                normalizeRemoteMatchPath(t.remotePath) == normTarget
+        }
+        matched.firstOrNull { it.status == DownloadTask.STATUS_DOWNLOADING }?.let { return it }
+        return matched
+            .filter { it.status == DownloadTask.STATUS_COMPLETED && (it.localPath.isNotBlank() || it.publicUri.isNotBlank()) }
+            .maxByOrNull { if (it.completedAt > 0L) it.completedAt else it.createdAt }
+    }
+
+    /**
+     * Finds the most relevant host-file download task for [remotePath] on [hostId] with live local file check
+     * (use on explicit user click rather than RecyclerView bind).
+     */
+    fun findLatestHostFileTask(context: Context, hostId: String, remotePath: String): DownloadTask? {
+        init(context)
+        val normTarget = normalizeRemoteMatchPath(remotePath)
+        if (normTarget.isEmpty()) return null
+        val snapshot = synchronized(lock) { tasks.map { it.copy() } }
+        val matched = snapshot.filter { t ->
+            t.sourceType == DownloadTask.SOURCE_HOST_FILE &&
+                (hostId.isBlank() || t.hostId.isBlank() || t.hostId == hostId) &&
+                normalizeRemoteMatchPath(t.remotePath) == normTarget
+        }
+        matched.firstOrNull { it.status == DownloadTask.STATUS_DOWNLOADING }?.let { return it }
+        return matched
+            .filter { it.status == DownloadTask.STATUS_COMPLETED }
+            .sortedByDescending { if (it.completedAt > 0L) it.completedAt else it.createdAt }
+            .firstOrNull { isLocalFileAvailable(context, it) }
+    }
+
+    /**
+     * Launches the system installer (for APK, with unknown-sources permission check) or external viewer
+     * for a completed host-file download task.
+     */
+    fun openDownloadedHostTask(context: Context, task: DownloadTask): OpenTaskResult {
+        if (!isLocalFileAvailable(context, task)) return OpenTaskResult.FILE_MISSING
+        val uri = resolveOpenUri(context, task) ?: return OpenTaskResult.FILE_MISSING
+        val isApk = task.fileName.endsWith(".apk", ignoreCase = true)
+        if (isApk && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !context.packageManager.canRequestPackageInstalls()
+        ) {
+            runCatching {
+                context.startActivity(
+                    Intent(
+                        android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:${context.packageName}")
+                    ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                )
+            }
+            return OpenTaskResult.NEED_INSTALL_PERMISSION
+        }
+        val resolvedMime = when {
+            isApk -> "application/vnd.android.package-archive"
+            task.mimeType.isNotBlank() && task.mimeType != "application/octet-stream" -> task.mimeType
+            else -> "*/*"
+        }
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, resolvedMime)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            context.startActivity(intent)
+            OpenTaskResult.OPENED
+        }.getOrElse {
+            runCatching {
+                val fallback = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, "*/*")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(Intent.createChooser(fallback, "选择打开方式").apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
+                OpenTaskResult.OPENED
+            }.getOrDefault(OpenTaskResult.FAILED)
+        }
     }
 
     private fun startWorker(appCtx: Context, taskId: String) {

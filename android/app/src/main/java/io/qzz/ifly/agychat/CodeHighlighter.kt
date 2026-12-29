@@ -57,6 +57,9 @@ object CodeHighlighter {
     )
 
     private val imageExts = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "heic", "heif", "avif")
+    private val audioExts = setOf("mp3", "wav", "m4a", "aac", "ogg", "opus", "flac")
+    private val videoExts = setOf("mp4", "mov", "webm", "mkv", "3gp", "m4v")
+    private val pdfExts = setOf("pdf")
 
     fun isPreviewableText(fileName: String): Boolean {
         val ext = extOf(fileName)
@@ -71,6 +74,15 @@ object CodeHighlighter {
     }
 
     fun isImage(fileName: String): Boolean = extOf(fileName) in imageExts
+
+    fun isAudio(fileName: String): Boolean = extOf(fileName) in audioExts
+
+    fun isVideo(fileName: String): Boolean = extOf(fileName) in videoExts
+
+    fun isPdf(fileName: String): Boolean = extOf(fileName) in pdfExts
+
+    fun isInAppPreviewable(fileName: String): Boolean =
+        isPreviewableText(fileName) || isImage(fileName) || isAudio(fileName) || isVideo(fileName) || isPdf(fileName)
 
     fun extOf(fileName: String): String {
         val clean = fileName.substringBefore('#').trim()

@@ -67,6 +67,7 @@ import io.qzz.ifly.agychat.data.AgySlashCommand
 import io.qzz.ifly.agychat.data.AgyTabSummary
 import io.qzz.ifly.agychat.data.ChatSessionStore
 import io.qzz.ifly.agychat.data.ChatSnapshot
+import io.qzz.ifly.agychat.data.DownloadTask
 import io.qzz.ifly.agychat.data.DownloadTaskStore
 import io.qzz.ifly.agychat.data.OptimisticPrompt
 import io.qzz.ifly.agychat.data.PendingAuthPrompt
@@ -2154,6 +2155,22 @@ class ChatActivity : AppCompatActivity() {
         ViewCompat.requestApplyInsets(binding.rootChat)
     }
 
+    private var downloadCardRefreshPending = false
+    private val downloadCardRefreshRunnable = Runnable {
+        downloadCardRefreshPending = false
+        if (isActivityStarted && !isFinishing && !isDestroyed && ::adapter.isInitialized && adapter.hasAnyBoundFileCards()) {
+            adapter.notifyDataSetChanged()
+        }
+    }
+    private val downloadStoreListener: () -> Unit = {
+        if (!downloadCardRefreshPending && isActivityStarted && !isFinishing && !isDestroyed &&
+            ::adapter.isInitialized && adapter.hasAnyBoundFileCards()
+        ) {
+            downloadCardRefreshPending = true
+            binding.rootChat.postDelayed(downloadCardRefreshRunnable, 450L)
+        }
+    }
+
     override fun onStart() {
         super.onStart()
         val app = AgyChatApp.instance
@@ -2162,6 +2179,8 @@ class ChatActivity : AppCompatActivity() {
             return
         }
         isActivityStarted = true
+        DownloadTaskStore.init(this)
+        DownloadTaskStore.addListener(downloadStoreListener)
         SessionNotifier.setActiveChat(boundHostId, conversationId, boundPid)
         app.pokeNetworkAsync()
         ensureSlashCatalogLoaded(forceRefresh = false)
@@ -2453,6 +2472,11 @@ class ChatActivity : AppCompatActivity() {
 
     override fun onStop() {
         isActivityStarted = false
+        DownloadTaskStore.removeListener(downloadStoreListener)
+        downloadCardRefreshPending = false
+        if (::binding.isInitialized) {
+            binding.rootChat.removeCallbacks(downloadCardRefreshRunnable)
+        }
         teamRefreshJob?.cancel()
         teamRefreshJob = null
         headerBadgeTickerJob?.cancel()
@@ -2581,17 +2605,93 @@ class ChatActivity : AppCompatActivity() {
     private fun confirmAndDownloadFile(remotePath: String) {
         val displayPath = formatDisplayPath(remotePath)
         val fileName = displayPath.substringAfterLast('\\').substringAfterLast('/').ifBlank { displayPath }
-        val canPreview = CodeHighlighter.isPreviewableText(fileName) || CodeHighlighter.isImage(fileName)
+        val app = AgyChatApp.instance
+        val effectiveHostId = boundHostId.ifBlank { app.getActiveHostId() }
+        val existingTask = DownloadTaskStore.findLatestHostFileTask(this, effectiveHostId, remotePath)
+
+        val canPreview = CodeHighlighter.isInAppPreviewable(fileName)
         if (canPreview) {
-            // Open previewable images and text/code/Markdown files directly in one tap;
-            // download, share, copy path, and quote actions live right inside FilePreviewActivity.
+            // If already downloaded locally, open local URI directly (zero network re-download);
+            // otherwise stream remote preview in FilePreviewActivity.
+            val localUri = existingTask
+                ?.takeIf { it.status == DownloadTask.STATUS_COMPLETED }
+                ?.let { DownloadTaskStore.resolveOpenUri(this, it) }
+            if (localUri != null) {
+                startActivity(Intent(this, FilePreviewActivity::class.java).apply {
+                    putExtra(FilePreviewActivity.EXTRA_HOST_ID, effectiveHostId)
+                    putExtra(FilePreviewActivity.EXTRA_REMOTE_PATH, remotePath)
+                    putExtra(FilePreviewActivity.EXTRA_LOCAL_URI, localUri.toString())
+                    putExtra(FilePreviewActivity.EXTRA_FILE_NAME, fileName)
+                    putExtra(FilePreviewActivity.EXTRA_ALLOW_QUOTE, true)
+                })
+                return
+            }
             openInAppPreviewRemote(remotePath, fileName)
             return
         }
 
-        val app = AgyChatApp.instance
-        val effectiveHostId = boundHostId.ifBlank { app.getActiveHostId() }
         val cachedSize = app.api.getCachedFileSize(effectiveHostId, remotePath)?.takeIf { it > 0L } ?: -1L
+
+        if (existingTask != null && existingTask.status == DownloadTask.STATUS_DOWNLOADING) {
+            val pct = if (existingTask.totalBytes > 0L) {
+                ((existingTask.downloadedBytes * 100L) / existingTask.totalBytes).toInt().coerceIn(0, 100)
+            } else -1
+            val progText = if (pct >= 0) "$pct%" else DownloadTaskStore.formatBytes(existingTask.downloadedBytes)
+            ThemeHelper.showConfirmSheet(
+                context = this,
+                title = "正在下载文件",
+                subtitle = "$fileName · $progText",
+                message = "该文件正在后台下载中，可前往下载管理查看进度或暂停。",
+                positiveText = "查看下载管理",
+                neutralText = "复制路径",
+                onPositive = {
+                    startActivity(Intent(this, DownloadManagerActivity::class.java))
+                },
+                onNeutral = {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("path", displayPath))
+                    Toast.makeText(this, "已复制路径", Toast.LENGTH_SHORT).show()
+                }
+            )
+            return
+        }
+
+        if (existingTask != null && existingTask.status == DownloadTask.STATUS_COMPLETED) {
+            val isApk = fileName.endsWith(".apk", ignoreCase = true)
+            val sizeLabel = when {
+                existingTask.totalBytes > 0L -> DownloadTaskStore.formatBytes(existingTask.totalBytes)
+                cachedSize > 0L -> DownloadTaskStore.formatBytes(cachedSize)
+                else -> ""
+            }
+            ThemeHelper.showConfirmSheet(
+                context = this,
+                title = if (isApk) "安装包已下载" else "文件已下载",
+                subtitle = if (sizeLabel.isNotEmpty()) "$fileName · $sizeLabel" else fileName,
+                message = "该文件已保存在手机 Download/iFlyTerm/ 目录，可直接${if (isApk) "安装" else "打开"}；如果电脑端已重新生成新文件，也可选择重新下载。",
+                positiveText = if (isApk) "立即安装" else "直接打开",
+                neutralText = "重新下载",
+                onPositive = {
+                    when (DownloadTaskStore.openDownloadedHostTask(this, existingTask)) {
+                        DownloadTaskStore.OpenTaskResult.OPENED -> Unit
+                        DownloadTaskStore.OpenTaskResult.NEED_INSTALL_PERMISSION -> {
+                            Toast.makeText(this, "请授予「安装未知应用」权限后再次点击安装", Toast.LENGTH_LONG).show()
+                        }
+                        DownloadTaskStore.OpenTaskResult.FILE_MISSING -> {
+                            Toast.makeText(this, "本地文件已被移除，正在重新下载...", Toast.LENGTH_SHORT).show()
+                            startDownloadFile(remotePath, fileName, cachedSize)
+                        }
+                        DownloadTaskStore.OpenTaskResult.FAILED -> {
+                            Toast.makeText(this, "无法直接打开该文件，请到下载管理中查看", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                },
+                onNeutral = {
+                    startDownloadFile(remotePath, fileName, cachedSize)
+                }
+            )
+            return
+        }
+
         val sizeLine = if (cachedSize > 0L) "文件大小：${DownloadTaskStore.formatBytes(cachedSize)}\n" else ""
 
         ThemeHelper.showConfirmSheet(
@@ -5721,6 +5821,9 @@ class ChatMessageAdapter(
         }
     }
 
+    private var boundFileCardSeen = false
+    fun hasAnyBoundFileCards(): Boolean = boundFileCardSeen
+
     override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
         var p = position
         if (showHeader) {
@@ -5768,7 +5871,8 @@ class ChatMessageAdapter(
                             onCopyText = onCopyText,
                             onFreeSelectText = onFreeSelectText,
                             onQuoteItem = onQuoteItem,
-                            onShareReply = onShareReply
+                            onShareReply = onShareReply,
+                            onFileCardBound = { boundFileCardSeen = true }
                         )
                         is ToolVH -> holder.bind(item, expandedToolIds, onCopyText) { t, txt ->
                             onFreeSelectText(t, txt, 0L, "", false)
@@ -6110,7 +6214,8 @@ class ChatMessageAdapter(
             onCopyText: (String) -> Unit,
             onFreeSelectText: (String, String, Long, String, Boolean) -> Unit,
             onQuoteItem: (AgyChatItem) -> Unit,
-            onShareReply: (AgyChatItem) -> Unit
+            onShareReply: (AgyChatItem) -> Unit,
+            onFileCardBound: () -> Unit = {}
         ) {
             bindThinking(item, expandedSet, onCopyText)
             b.tvAssistantTime.text = UiFormatHelper.parseIsoUtcMillis(item.createdAt)
@@ -6311,12 +6416,30 @@ class ChatMessageAdapter(
             if (cardRefs.isEmpty()) {
                 b.llFileCards.visibility = View.GONE
             } else {
+                onFileCardBound()
                 b.llFileCards.visibility = View.VISIBLE
                 val app = AgyChatApp.instance
                 for ((cardIdx, ref) in cardRefs.withIndex()) {
                     val badgeStyle = UiFormatHelper.fileBadgeStyle(ref.label)
-                    val canPreview = CodeHighlighter.isPreviewableText(ref.label) || CodeHighlighter.isImage(ref.label)
-                    val actionHint = if (canPreview) "点击预览或下载" else "点击下载"
+                    val isAudioOrVideo = CodeHighlighter.isAudio(ref.label) || CodeHighlighter.isVideo(ref.label)
+                    val canPreview = CodeHighlighter.isInAppPreviewable(ref.label)
+                    val isApk = ref.label.endsWith(".apk", ignoreCase = true)
+                    val existingTask = DownloadTaskStore.peekLatestHostFileTask(hostTag.hostId, ref.remotePath)
+                    val isDownloading = existingTask?.status == DownloadTask.STATUS_DOWNLOADING
+                    val isDownloaded = existingTask?.status == DownloadTask.STATUS_COMPLETED
+                    val actionHint = when {
+                        isDownloading -> {
+                            val pct = if ((existingTask?.totalBytes ?: -1L) > 0L) {
+                                (((existingTask?.downloadedBytes ?: 0L) * 100L) / existingTask!!.totalBytes).toInt().coerceIn(0, 100)
+                            } else -1
+                            if (pct >= 0) "下载中 $pct%" else "后台下载中..."
+                        }
+                        isDownloaded && isApk -> "已下载 · 点击安装"
+                        isDownloaded -> "已下载 · 点击打开"
+                        isAudioOrVideo -> "点击播放或下载"
+                        canPreview -> "点击预览或下载"
+                        else -> "点击下载"
+                    }
 
                     val card = LinearLayout(ctx).apply {
                         orientation = LinearLayout.HORIZONTAL
@@ -6361,12 +6484,20 @@ class ChatMessageAdapter(
                     val cachedSize = app.api.getCachedFileSize(hostTag.hostId, ref.remotePath)
                     val tvSub = TextView(ctx).apply {
                         text = when {
+                            isDownloading -> actionHint
                             cachedSize != null && cachedSize > 0L -> "${DownloadTaskStore.formatBytes(cachedSize)} · $actionHint"
+                            isDownloaded && (existingTask?.totalBytes ?: -1L) > 0L ->
+                                "${DownloadTaskStore.formatBytes(existingTask!!.totalBytes)} · $actionHint"
                             cachedSize != null || hostTag.hostId.isBlank() -> actionHint
                             else -> "获取大小中... · $actionHint"
                         }
                         textSize = 11.5f
-                        setTextColor(ContextCompat.getColor(ctx, R.color.text_muted))
+                        setTextColor(
+                            ContextCompat.getColor(
+                                ctx,
+                                if (isDownloaded) R.color.status_green else R.color.text_muted
+                            )
+                        )
                         maxLines = 1
                         ellipsize = android.text.TextUtils.TruncateAt.END
                         setPadding(0, (2 * dp).toInt(), 0, 0)
@@ -6376,18 +6507,73 @@ class ChatMessageAdapter(
                     infoCol.addView(tvSub)
                     card.addView(infoCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
-                    val ivAction = ImageView(ctx).apply {
-                        setImageResource(R.drawable.ic_download)
-                        setColorFilter(ContextCompat.getColor(ctx, R.color.accent_blue))
-                        setBackgroundResource(R.drawable.bg_pill)
-                        setPadding((7 * dp).toInt(), (7 * dp).toInt(), (7 * dp).toInt(), (7 * dp).toInt())
-                    }
-                    card.addView(
-                        ivAction,
-                        LinearLayout.LayoutParams((32 * dp).toInt(), (32 * dp).toInt()).apply {
-                            marginStart = (8 * dp).toInt()
+                    if (isDownloaded || isDownloading || canPreview) {
+                        val pillLabel = when {
+                            isDownloading -> {
+                                val pct = if ((existingTask?.totalBytes ?: -1L) > 0L) {
+                                    (((existingTask?.downloadedBytes ?: 0L) * 100L) / existingTask!!.totalBytes).toInt().coerceIn(0, 100)
+                                } else -1
+                                if (pct >= 0) "$pct%" else "下载中"
+                            }
+                            isDownloaded && isApk -> "安装"
+                            isDownloaded -> "打开"
+                            isAudioOrVideo -> "播放"
+                            else -> "预览"
                         }
-                    )
+                        val pillColor = if (isDownloaded) {
+                            ContextCompat.getColor(ctx, R.color.status_green)
+                        } else {
+                            ContextCompat.getColor(ctx, R.color.accent_blue)
+                        }
+                        val tvAction = TextView(ctx).apply {
+                            text = pillLabel
+                            textSize = 11.5f
+                            setTypeface(typeface, android.graphics.Typeface.BOLD)
+                            setTextColor(pillColor)
+                            setBackgroundResource(R.drawable.bg_pill)
+                            setPadding((10 * dp).toInt(), (5 * dp).toInt(), (10 * dp).toInt(), (5 * dp).toInt())
+                            if (isDownloaded && existingTask != null && !canPreview) {
+                                setOnClickListener {
+                                    when (DownloadTaskStore.openDownloadedHostTask(ctx, existingTask)) {
+                                        DownloadTaskStore.OpenTaskResult.OPENED -> Unit
+                                        DownloadTaskStore.OpenTaskResult.NEED_INSTALL_PERMISSION -> {
+                                            Toast.makeText(ctx, "请授予「安装未知应用」权限后再次点击安装", Toast.LENGTH_LONG).show()
+                                        }
+                                        DownloadTaskStore.OpenTaskResult.FILE_MISSING -> {
+                                            Toast.makeText(ctx, "本地文件已被移除，请重新下载", Toast.LENGTH_SHORT).show()
+                                            onRefClick(ref)
+                                        }
+                                        DownloadTaskStore.OpenTaskResult.FAILED -> {
+                                            Toast.makeText(ctx, "无法直接打开该文件", Toast.LENGTH_LONG).show()
+                                        }
+                                    }
+                                }
+                            } else if (isDownloading) {
+                                setOnClickListener {
+                                    ctx.startActivity(Intent(ctx, DownloadManagerActivity::class.java))
+                                }
+                            }
+                        }
+                        card.addView(
+                            tvAction,
+                            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                marginStart = (8 * dp).toInt()
+                            }
+                        )
+                    } else {
+                        val ivAction = ImageView(ctx).apply {
+                            setImageResource(R.drawable.ic_download)
+                            setColorFilter(ContextCompat.getColor(ctx, R.color.accent_blue))
+                            setBackgroundResource(R.drawable.bg_pill)
+                            setPadding((7 * dp).toInt(), (7 * dp).toInt(), (7 * dp).toInt(), (7 * dp).toInt())
+                        }
+                        card.addView(
+                            ivAction,
+                            LinearLayout.LayoutParams((32 * dp).toInt(), (32 * dp).toInt()).apply {
+                                marginStart = (8 * dp).toInt()
+                            }
+                        )
+                    }
 
                     b.llFileCards.addView(
                         card,

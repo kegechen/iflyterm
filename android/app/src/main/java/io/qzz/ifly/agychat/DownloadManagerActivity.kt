@@ -907,7 +907,7 @@ class DownloadManagerActivity : AppCompatActivity() {
             Toast.makeText(this, "本地文件不存在，可能已被移动或删除", Toast.LENGTH_LONG).show()
             return
         }
-        val canPreview = CodeHighlighter.isPreviewableText(task.fileName) || CodeHighlighter.isImage(task.fileName)
+        val canPreview = CodeHighlighter.isInAppPreviewable(task.fileName)
         if (canPreview) {
             startActivity(Intent(this, FilePreviewActivity::class.java).apply {
                 putExtra(FilePreviewActivity.EXTRA_LOCAL_URI, uri.toString())
@@ -1280,7 +1280,7 @@ class DownloadTaskAdapter(
 
                 DownloadTask.STATUS_COMPLETED -> {
                     b.pbDlProgress.visibility = View.GONE
-                    val canPreview = CodeHighlighter.isPreviewableText(task.fileName) || CodeHighlighter.isImage(task.fileName)
+                    val canPreview = CodeHighlighter.isInAppPreviewable(task.fileName)
                     if (validApk) {
                         val validInfo = apkInfo!!
                         when (validInfo.comparison) {
