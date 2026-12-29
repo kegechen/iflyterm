@@ -711,7 +711,7 @@ input[type="search"]::-webkit-search-decoration {
 .conv-state-bar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-start;
   gap: 6px;
   margin-top: 5px;
   padding: 3px 7px;
@@ -752,7 +752,16 @@ input[type="search"]::-webkit-search-decoration {
   text-overflow: ellipsis;
   white-space: nowrap;
   min-width: 0;
-  flex: 1;
+  flex: 0 1 auto;
+}
+.conv-state-bar .timer-pill,
+.conv-state-bar .task-pill {
+  height: 17px;
+  font-size: 10px;
+  padding: 0 6px;
+}
+.state-dismiss-btn {
+  margin-left: auto;
 }
 .state-dismiss-btn,
 .header-dismiss-btn {

@@ -1258,6 +1258,18 @@ class AgyChatApp : Application() {
                 lastError = "本地缺少官方账号（${active.relaySub}）的中转通行证，请点击下方按钮重新登录或兑换邀请码恢复连接"
             )
         }
+        if (!TsnetBridge.loaded) {
+            return TsnetStatus(
+                epoch = curEpoch,
+                mode = modePref,
+                state = "error",
+                relayUrl = if (active.mode == ConnectionMode.RELAY) active.relayUrl else "",
+                nodeId = if (active.mode == ConnectionMode.RELAY) active.relayNodeId else "",
+                transportPath = "",
+                p2pRttMs = 0L,
+                lastError = TsnetBridge.loadError.ifBlank { "内置加密隧道组件 libtsnetbridge.so 加载失败" }
+            )
+        }
         val st = TsnetBridge.getStatus()
         if (st.epoch != curEpoch || !st.mode.equals(modePref, ignoreCase = true)) {
             return TsnetStatus(

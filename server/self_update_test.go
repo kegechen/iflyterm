@@ -1373,3 +1373,232 @@ func TestReleaseDiscoveryChannelCAndRateLimitSummary(t *testing.T) {
 		t.Fatalf("unexpected Channel C result: hits=%d rel=%+v", fallbackAPIHits.Load(), relC)
 	}
 }
+
+func TestDownloadArchiveLowSpeedStallAndHeaderFailover(t *testing.T) {
+	origHeaderFallback := downloadHeaderTimeoutFallback
+	origHeaderFinal := downloadHeaderTimeoutFinal
+	origLowSpeedWin := downloadLowSpeedWindow
+	origCheckInterval := downloadCheckInterval
+	origMinSpeed := downloadMinSpeedBps
+	origStallFallback := downloadStallTimeoutFallback
+	origStallFinal := downloadStallTimeoutFinal
+	origMaxTier := downloadMaxTierDuration
+	origMaxFinal := downloadMaxFinalTierDuration
+	t.Cleanup(func() {
+		downloadHeaderTimeoutFallback = origHeaderFallback
+		downloadHeaderTimeoutFinal = origHeaderFinal
+		downloadLowSpeedWindow = origLowSpeedWin
+		downloadCheckInterval = origCheckInterval
+		downloadMinSpeedBps = origMinSpeed
+		downloadStallTimeoutFallback = origStallFallback
+		downloadStallTimeoutFinal = origStallFinal
+		downloadMaxTierDuration = origMaxTier
+		downloadMaxFinalTierDuration = origMaxFinal
+	})
+
+	downloadHeaderTimeoutFallback = 180 * time.Millisecond
+	downloadHeaderTimeoutFinal = 500 * time.Millisecond
+	downloadLowSpeedWindow = 280 * time.Millisecond
+	downloadCheckInterval = 25 * time.Millisecond
+	downloadMinSpeedBps = 24 * 1024
+	downloadStallTimeoutFallback = 180 * time.Millisecond
+	downloadStallTimeoutFinal = 500 * time.Millisecond
+	downloadMaxTierDuration = 5 * time.Second
+	downloadMaxFinalTierDuration = 5 * time.Second
+
+	goodPayload := []byte(strings.Repeat("IFLYTERM-GOOD-ARCHIVE-PAYLOAD-0123456789", 64))
+	goodSum := sha256.Sum256(goodPayload)
+	goodHex := hex.EncodeToString(goodSum[:])
+	rel := &releaseAssetInfo{
+		VersionTag:     "v0.9.0",
+		AssetName:      "iFlyTerm-server-v0.9.0-windows-amd64.zip",
+		AssetRawURL:    "https://github.com/kegechen/iflyterm/releases/download/v0.9.0/iFlyTerm-server-v0.9.0-windows-amd64.zip",
+		ExpectedSHA256: goodHex,
+	}
+
+	var fastHits atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, _ := w.(http.Flusher)
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/slow/"):
+			// Trickle 64 bytes every 40ms (~1.6 KB/s, well below 24 KB/s) without stalling.
+			w.WriteHeader(http.StatusOK)
+			chunk := make([]byte, 64)
+			for i := 0; i < 60; i++ {
+				select {
+				case <-r.Context().Done():
+					return
+				default:
+				}
+				if _, err := w.Write(chunk); err != nil {
+					return
+				}
+				if flusher != nil {
+					flusher.Flush()
+				}
+				select {
+				case <-r.Context().Done():
+					return
+				case <-time.After(40 * time.Millisecond):
+				}
+			}
+		case strings.HasPrefix(r.URL.Path, "/stall/"):
+			// Write an initial 8 KiB burst (above the low-speed window threshold) then stall indefinitely.
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(make([]byte, 8*1024))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+		case strings.HasPrefix(r.URL.Path, "/hang-header/"):
+			// Block before writing any response headers until canceled.
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+		case strings.HasPrefix(r.URL.Path, "/slow-final/"):
+			// Slowly send the full valid payload (~300ms total, <24 KB/s) without hitting stall limit.
+			w.WriteHeader(http.StatusOK)
+			step := len(goodPayload) / 6
+			if step < 1 {
+				step = 1
+			}
+			for off := 0; off < len(goodPayload); off += step {
+				end := off + step
+				if end > len(goodPayload) {
+					end = len(goodPayload)
+				}
+				if _, err := w.Write(goodPayload[off:end]); err != nil {
+					return
+				}
+				if flusher != nil {
+					flusher.Flush()
+				}
+				if end < len(goodPayload) {
+					select {
+					case <-r.Context().Done():
+						return
+					case <-time.After(55 * time.Millisecond):
+					}
+				}
+			}
+		case strings.HasPrefix(r.URL.Path, "/fast/"):
+			fastHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(goodPayload)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	makeClient := func() *http.Client {
+		c := newUpdateDownloadHTTPClient()
+		c.Transport = srv.Client().Transport
+		return c
+	}
+
+	t.Run("low_speed_trickle_fails_over_to_fast_tier", func(t *testing.T) {
+		var msgs []string
+		dest := filepath.Join(t.TempDir(), "lowspeed.zip")
+		tiers := []updateProxyTier{
+			{Prefix: srv.URL + "/slow/", Label: "slow-cf"},
+			{Prefix: srv.URL + "/fast/", Label: "fast-proxy"},
+		}
+		start := time.Now()
+		via, err := downloadAndVerifyArchiveWithClient(context.Background(), makeClient(), rel, tiers, dest, func(m string) {
+			msgs = append(msgs, m)
+		})
+		if err != nil {
+			t.Fatalf("expected failover to fast-proxy, got err=%v", err)
+		}
+		if via != "fast-proxy" {
+			t.Fatalf("expected via=fast-proxy, got %q", via)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("low-speed failover took too long: %v", elapsed)
+		}
+		joined := strings.Join(msgs, "\n")
+		if !strings.Contains(joined, "下载速度过慢") {
+			t.Fatalf("expected progress message to mention low speed, got:\n%s", joined)
+		}
+	})
+
+	t.Run("zero_progress_stall_fails_over_to_fast_tier", func(t *testing.T) {
+		var msgs []string
+		dest := filepath.Join(t.TempDir(), "stall.zip")
+		tiers := []updateProxyTier{
+			{Prefix: srv.URL + "/stall/", Label: "stall-cf"},
+			{Prefix: srv.URL + "/fast/", Label: "fast-proxy"},
+		}
+		via, err := downloadAndVerifyArchiveWithClient(context.Background(), makeClient(), rel, tiers, dest, func(m string) {
+			msgs = append(msgs, m)
+		})
+		if err != nil {
+			t.Fatalf("expected stall failover to succeed, got err=%v", err)
+		}
+		if via != "fast-proxy" {
+			t.Fatalf("expected via=fast-proxy, got %q", via)
+		}
+		joined := strings.Join(msgs, "\n")
+		if !strings.Contains(joined, "下载停滞") {
+			t.Fatalf("expected progress message to mention stall, got:\n%s", joined)
+		}
+	})
+
+	t.Run("header_timeout_fails_over_to_fast_tier", func(t *testing.T) {
+		var msgs []string
+		dest := filepath.Join(t.TempDir(), "header.zip")
+		tiers := []updateProxyTier{
+			{Prefix: srv.URL + "/hang-header/", Label: "hang-cf"},
+			{Prefix: srv.URL + "/fast/", Label: "fast-proxy"},
+		}
+		via, err := downloadAndVerifyArchiveWithClient(context.Background(), makeClient(), rel, tiers, dest, func(m string) {
+			msgs = append(msgs, m)
+		})
+		if err != nil {
+			t.Fatalf("expected header-timeout failover to succeed, got err=%v", err)
+		}
+		if via != "fast-proxy" {
+			t.Fatalf("expected via=fast-proxy, got %q", via)
+		}
+		joined := strings.Join(msgs, "\n")
+		if !strings.Contains(joined, "响应头超时") {
+			t.Fatalf("expected progress message to mention header timeout, got:\n%s", joined)
+		}
+	})
+
+	t.Run("final_tier_slow_but_progressing_completes", func(t *testing.T) {
+		dest := filepath.Join(t.TempDir(), "slow-final.zip")
+		tiers := []updateProxyTier{
+			{Prefix: srv.URL + "/slow-final/", Label: "only-tier"},
+		}
+		via, err := downloadAndVerifyArchiveWithClient(context.Background(), makeClient(), rel, tiers, dest, nil)
+		if err != nil {
+			t.Fatalf("expected final slow-but-progressing tier to succeed, got err=%v", err)
+		}
+		if via != "only-tier" {
+			t.Fatalf("expected via=only-tier, got %q", via)
+		}
+	})
+
+	t.Run("canceled_outer_context_stops_remaining_tiers", func(t *testing.T) {
+		beforeHits := fastHits.Load()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		dest := filepath.Join(t.TempDir(), "canceled.zip")
+		tiers := []updateProxyTier{
+			{Prefix: srv.URL + "/fast/", Label: "fast-1"},
+			{Prefix: srv.URL + "/fast/", Label: "fast-2"},
+		}
+		if _, err := downloadAndVerifyArchiveWithClient(ctx, makeClient(), rel, tiers, dest, nil); err == nil {
+			t.Fatalf("expected error on canceled context")
+		}
+		if fastHits.Load() != beforeHits {
+			t.Fatalf("expected 0 tier requests on pre-canceled context, got %d", fastHits.Load()-beforeHits)
+		}
+	})
+}
