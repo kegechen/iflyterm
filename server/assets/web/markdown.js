@@ -203,40 +203,58 @@ export function sanitizeQuoteExcerpt(raw, isSelection = false) {
   return res;
 }
 
+function normalizeQuoteRoleLabel(rawRole) {
+  const s = String(rawRole == null ? '' : rawRole).trim();
+  if (!s) return 'AI 助手';
+  const low = s.toLowerCase();
+  if (low === 'user' || s === '你') return '你';
+  if (low === 'assistant' || low === 'ai' || s === 'AI 助手') return 'AI 助手';
+  return s;
+}
+
 // Build cross-platform plain-text quoted prompt compatible with Web & Android & all CLIs.
+// Uses pure ASCII `|` separator in the header so Windows ConPTY / CLI paste layers never strip it.
 export function buildQuotedPrompt(quote, bodyText) {
   const body = String(bodyText == null ? '' : bodyText).trim();
   if (!quote) return body;
   const seqNum = Number(quote.seq || 0);
-  const rawRole = String(quote.role || '').trim();
-  const roleLabel = (rawRole === 'user' || rawRole === '你') ? '你' : 'AI 助手';
+  const roleLabel = normalizeQuoteRoleLabel(quote.role);
   const excerpt = sanitizeQuoteExcerpt(quote.text || '', !!quote.isSelection) || '（空消息）';
-  const quotedLines = excerpt.split('\n').map(l => '> ' + l).join('\n');
+  const quotedLines = excerpt.split('\n').map(l => (l ? '> ' + l : '>')).join('\n');
   const header = seqNum > 0
-    ? ('[引用消息 #' + seqNum + ' · ' + roleLabel + ']')
-    : ('[引用消息 · ' + roleLabel + ']');
+    ? ('[引用消息 #' + seqNum + ' | ' + roleLabel + ']')
+    : ('[引用消息 | ' + roleLabel + ']');
   const block = header + '\n' + quotedLines + '\n[/引用消息]';
-  return body ? (block + '\n\n' + body) : block;
+  if (!body) return block;
+  const startsWithMetaHeader = body.startsWith('[附图路径:')
+    || body.startsWith('[本地路径:')
+    || body.startsWith('[本地目录:');
+  return block + (startsWithMetaHeader ? '\n' : '\n\n') + body;
 }
 
 // Unified parser for user messages (aligned 100% with Android ChatQuoteHelper):
 // extracts optional leading quote block, then leading contiguous [附图路径: ...],
 // [本地路径: ...], [本地目录: ...] header lines, preserving all remaining lines verbatim as cleanText.
+// Accepts new ASCII `|` separator, legacy `·`/`•`/`-` separators, and whitespace-only headers
+// (produced when Windows ConPTY / CLI paste layers drop `·` U+00B7).
 export function parseUserMessageMeta(content) {
   let raw = String(content == null ? '' : content).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   let quote = null;
 
-  const quoteRe = /^\s*\[引用消息(?:\s*#(\d+))?(?:\s*[·•|\-]\s*([^\]]+?))?\s*\][ \t]*\n([\s\S]*?)\n\[\/引用消息\][ \t]*(?:\n)*/;
+  const quoteRe = /^\s*\[引用消息(?:[ \t]*#(\d+))?(?:(?:[ \t]*[·•|\-][ \t]*|[ \t]+)([^\s·•|\-\]][^\r\n\]]*?))?(?:[ \t]*[·•|\-])?[ \t]*\][ \t]*\n([\s\S]*?)\n[ \t]*\[\/引用消息\][ \t]*(?:\n)*/;
   const qm = quoteRe.exec(raw);
   if (qm) {
     const seq = Number(qm[1] || 0);
-    const role = (qm[2] || '').trim() || 'AI 助手';
+    const role = normalizeQuoteRoleLabel(qm[2]);
     const bodyLines = (qm[3] || '').split('\n').map(ln => ln.replace(/^\s*>\s?/, ''));
-    quote = {
-      seq: Number.isFinite(seq) && seq > 0 ? seq : 0,
-      role,
-      text: bodyLines.join('\n').trim()
-    };
+    const excerptText = bodyLines.join('\n').trim();
+    if (excerptText) {
+      quote = {
+        seq: Number.isSafeInteger(seq) && seq > 0 && seq <= 2147483647 ? seq : 0,
+        role,
+        text: excerptText
+      };
+    }
     raw = raw.slice(qm[0].length);
   }
 
