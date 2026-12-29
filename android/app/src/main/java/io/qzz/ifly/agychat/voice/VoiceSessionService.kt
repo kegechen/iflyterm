@@ -164,6 +164,8 @@ class VoiceSessionService : Service() {
         const val EXTRA_FOCUS_TITLE = "focus_title"
         const val EXTRA_ENQUEUE_IF_BUSY = "enqueue_if_busy"
         private const val PLAYBACK_ENVELOPE_BUCKET_MS = 33
+        private const val BARGE_IN_PREROLL_FRAMES = 10 // 10 * 40ms = 400ms pre-roll
+        private const val SPEAKER_AEC_CONVERGENCE_MS = 400L
 
         private val _state = MutableStateFlow(UiState())
         val state: StateFlow<UiState> = _state
@@ -267,12 +269,25 @@ class VoiceSessionService : Service() {
     // Natural neural TTS pipeline + system TTS fallback
     private val ttsLock = Any()
     private val playerLock = Any()
+    private val bargeInLock = Any()
     private val ttsPrefetchSemaphore = Semaphore(2)
     private var ttsChannel = Channel<TtsQueueItem>(Channel.UNLIMITED)
     private val inFlightTtsItems = ConcurrentHashMap.newKeySet<TtsQueueItem>()
     private var activePlayer: MediaPlayer? = null
     private var activePlayerDone: CompletableDeferred<Boolean>? = null
     private val ttsSeq = AtomicLong(0L)
+    @Volatile
+    private var playbackStartedAtMs: Long = 0L
+    @Volatile
+    private var currentAssistantEntryId: String = ""
+    @Volatile
+    private var currentAssistantTurnId: String = ""
+    @Volatile
+    private var currentAssistantPlayedText: String = ""
+    @Volatile
+    private var pendingInterruptedSpokenText: String = ""
+    @Volatile
+    private var pendingInterruptedTurnId: String = ""
 
     private var tts: TextToSpeech? = null
     private val ttsReady = AtomicBoolean(false)
@@ -325,12 +340,22 @@ class VoiceSessionService : Service() {
             val st = intent.getIntExtra(AudioManager.EXTRA_SCO_AUDIO_STATE, -1)
             val connected = st == AudioManager.SCO_AUDIO_STATE_CONNECTED
             if (st == AudioManager.SCO_AUDIO_STATE_DISCONNECTED) {
-                audioManager?.let { am ->
-                    runCatching {
-                        am.isBluetoothScoOn = false
-                        am.mode = AudioManager.MODE_NORMAL
+                val am = audioManager
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && am != null) {
+                    val commType = runCatching { am.communicationDevice?.type }.getOrNull()
+                    if (commType == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || commType == AudioDeviceInfo.TYPE_BLE_HEADSET) {
+                        // Modern API 31+ communication device owns the Bluetooth route; ignore stale/sticky SCO disconnect.
+                        return
                     }
                 }
+                updateState { it.copy(bluetoothScoActive = false) }
+                if (_state.value.running && !stopping.get()) {
+                    am?.let { runCatching { it.isBluetoothScoOn = false } }
+                    // Stay in MODE_IN_COMMUNICATION and re-apply headset/speaker/earpiece route so sticky
+                    // SCO_DISCONNECTED broadcasts never reset am.mode to MODE_NORMAL and break hardware AEC.
+                    applyAudioOutputRoute()
+                }
+                return
             }
             updateState { it.copy(bluetoothScoActive = connected) }
         }
@@ -447,6 +472,7 @@ class VoiceSessionService : Service() {
             if (switchedSession) {
                 interruptPlaybackAndUpstream()
                 cancelRevokeCountdown()
+                resetAssistantTurnTracking(clearPendingInterrupted = true)
                 updateState {
                     it.copy(
                         assistantName = assistantName,
@@ -488,6 +514,7 @@ class VoiceSessionService : Service() {
             return
         }
         stopping.set(false)
+        resetAssistantTurnTracking(clearPendingInterrupted = true)
 
         app.setVoiceSessionActive(true)
         SoundEffectManager.setVoiceCallSuppressed(true)
@@ -649,26 +676,96 @@ class VoiceSessionService : Service() {
         if (_state.value.bluetoothScoActive) return
         val speaker = _state.value.speakerOn
         runCatching {
-            if (speaker) {
-                am.mode = AudioManager.MODE_NORMAL
-                @Suppress("DEPRECATION")
-                am.isSpeakerphoneOn = true
+            // Always stay in MODE_IN_COMMUNICATION during a voice call so Android HAL hardware
+            // AcousticEchoCanceler receives the USAGE_VOICE_COMMUNICATION far-end reference on
+            // loudspeaker as well as earpiece (enabling full-duplex speakerphone barge-in).
+            am.mode = AudioManager.MODE_IN_COMMUNICATION
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val curCommType = am.communicationDevice?.type
+                if (curCommType == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || curCommType == AudioDeviceInfo.TYPE_BLE_HEADSET) {
+                    return
+                }
+                val avail = am.availableCommunicationDevices
+                val wiredDev = avail.firstOrNull {
+                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                        it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                        it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                }
+                if (wiredDev != null) {
+                    am.setCommunicationDevice(wiredDev)
+                    @Suppress("DEPRECATION")
+                    am.isSpeakerphoneOn = false
+                } else if (speaker) {
+                    val speakerDev = avail.firstOrNull {
+                        it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                    }
+                    if (speakerDev != null) {
+                        am.setCommunicationDevice(speakerDev)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        am.isSpeakerphoneOn = true
+                    }
+                } else {
+                    val earpieceDev = avail.firstOrNull {
+                        it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                    }
+                    if (earpieceDev != null) {
+                        am.setCommunicationDevice(earpieceDev)
+                    } else {
+                        am.clearCommunicationDevice()
+                    }
+                    @Suppress("DEPRECATION")
+                    am.isSpeakerphoneOn = false
+                }
             } else {
-                am.mode = AudioManager.MODE_IN_COMMUNICATION
+                val useSpeaker = speaker && !hasWiredHeadsetConnected(am)
                 @Suppress("DEPRECATION")
-                am.isSpeakerphoneOn = false
+                am.isSpeakerphoneOn = useSpeaker
             }
         }
+    }
+
+    private fun hasWiredHeadsetConnected(am: AudioManager): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val devices = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull() ?: return false
+            return devices.any { dev ->
+                dev.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                    dev.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                    dev.type == AudioDeviceInfo.TYPE_USB_HEADSET
+            }
+        }
+        return false
+    }
+
+    private fun resetAssistantTurnTracking(clearPendingInterrupted: Boolean) {
+        synchronized(bargeInLock) {
+            currentAssistantEntryId = ""
+            currentAssistantTurnId = ""
+            currentAssistantPlayedText = ""
+            playbackStartedAtMs = 0L
+            if (clearPendingInterrupted) {
+                pendingInterruptedSpokenText = ""
+                pendingInterruptedTurnId = ""
+            }
+        }
+    }
+
+    private fun isHardwareAecActive(): Boolean {
+        val a = aec ?: return false
+        return runCatching { a.enabled }.getOrDefault(false)
     }
 
     private fun handleManualSendNow() {
         if (hangingUp.get() || stopping.get()) return
         val cur = _state.value.phase
         if (cur == Phase.SPEAKING || cur == Phase.THINKING) {
-            interruptPlaybackAndUpstream()
-            engine?.resetUtterance()
-            updateState {
-                it.copy(phase = Phase.LISTENING, livePartialText = "", statusHint = "已打断，请说")
+            serviceScope.launch(Dispatchers.IO) {
+                performBargeIn(
+                    source = "manual",
+                    preRoll = emptyList(),
+                    eng = engine,
+                    resetHint = "已打断，请说"
+                )
             }
             return
         }
@@ -678,6 +775,94 @@ class VoiceSessionService : Service() {
         }
         if (latestPartial.isNotBlank()) {
             forceSendRequested = true
+        }
+    }
+
+    private fun performBargeIn(
+        source: String,
+        preRoll: List<FloatArray>,
+        eng: VoicePluginEngine?,
+        resetHint: String = "已打断，继续听你说..."
+    ) {
+        synchronized(bargeInLock) {
+            if (hangingUp.get() || stopping.get()) return
+            val prevPhase = _state.value.phase
+            if (prevPhase != Phase.SPEAKING && prevPhase != Phase.THINKING) return
+            DiagLogStore.log(
+                "Voice",
+                "bargeIn source=$source prevPhase=$prevPhase preRollFrames=${preRoll.size} aec=${isHardwareAecActive()}"
+            )
+            interruptPlaybackAndUpstream()
+
+            // Annotate the interrupted assistant reply in local transcript & queue server annotation for next turn.
+            // Quick system receipts (currentAssistantTurnId == "") never corrupt prior completed assistant turns.
+            val interruptedEntryId = currentAssistantEntryId
+            val interruptedTurnId = currentAssistantTurnId
+            val playedSoFar = currentAssistantPlayedText.trim()
+            currentAssistantEntryId = ""
+            currentAssistantTurnId = ""
+            currentAssistantPlayedText = ""
+            if (interruptedEntryId.isNotBlank()) {
+                markAssistantEntryInterrupted(interruptedEntryId, playedSoFar)
+            }
+            if (interruptedTurnId.isNotBlank()) {
+                pendingInterruptedTurnId = interruptedTurnId
+                pendingInterruptedSpokenText = when {
+                    playedSoFar.isNotEmpty() -> playedSoFar.take(180)
+                    prevPhase == Phase.THINKING -> "[思考阶段被打断]"
+                    else -> "[播报初期被打断]"
+                }
+            }
+
+            eng?.resetUtterance()
+            latestPartial = ""
+            bufferStartedAtMs = 0L
+            // Zero echo guard on deliberate user barge-in so opening words are captured immediately.
+            echoGuardUntilMs = 0L
+            lastSpeechAtMs = System.currentTimeMillis()
+
+            // Replay short clean pre-roll frames (headset or hardware-AEC active) so opening syllables aren't clipped.
+            var recoveredPartial = ""
+            if (eng != null && preRoll.isNotEmpty()) {
+                for (frame in preRoll) {
+                    val res = eng.feedAudio(frame, 16000)
+                    if (res.partialText.isNotBlank()) {
+                        recoveredPartial = res.partialText
+                    }
+                }
+            }
+            if (recoveredPartial.isNotBlank()) {
+                latestPartial = recoveredPartial
+            }
+
+            updateState {
+                it.copy(
+                    phase = Phase.LISTENING,
+                    livePartialText = recoveredPartial,
+                    commitBufferProgress = 0f,
+                    statusHint = resetHint
+                )
+            }
+            val assistantName = VoiceModelPluginStore.getAssistantName(this)
+            updateNotification("与 $assistantName 通话中")
+        }
+    }
+
+    private fun markAssistantEntryInterrupted(entryId: String, playedSoFar: String) {
+        updateState { st ->
+            val idx = st.entries.indexOfLast { it.id == entryId }
+            if (idx < 0) return@updateState st
+            val old = st.entries[idx]
+            if (old.text.endsWith("[已打断]")) return@updateState st
+            val displayBase = if (playedSoFar.isNotBlank() && playedSoFar.length < old.text.length) {
+                playedSoFar
+            } else {
+                old.text.trimEnd()
+            }
+            val annotated = if (displayBase.isBlank()) "[已打断]" else "$displayBase [已打断]"
+            val list = st.entries.toMutableList()
+            list[idx] = old.copy(text = annotated)
+            st.copy(entries = list)
         }
     }
 
@@ -723,6 +908,7 @@ class VoiceSessionService : Service() {
         val t = Thread({
             val shortBuf = ShortArray(640) // 40ms @ 16kHz (~25Hz low-latency local level & ASR feed)
             val floatBuf = FloatArray(640)
+            val preRollBuf = ArrayDeque<FloatArray>(BARGE_IN_PREROLL_FRAMES + 2)
             try {
                 while (recording.get()) {
                     val read = try {
@@ -745,6 +931,8 @@ class VoiceSessionService : Service() {
                         phase == Phase.INITIALIZING ||
                         phase == Phase.IDLE
                     ) {
+                        bargeInSpeechFrames = 0
+                        preRollBuf.clear()
                         publishLiveMicLevel(0f)
                         continue
                     }
@@ -770,39 +958,73 @@ class VoiceSessionService : Service() {
 
                     if (phase == Phase.SPEAKING) {
                         publishLiveMicLevel(0f)
-                        // Only allow automatic VAD barge-in when wearing headphones/Bluetooth headset.
-                        // On phone loudspeaker, USAGE_MEDIA audio is NOT cancelled by hardware AEC, so
-                        // auto-VAD would hear the assistant's own voice after ~0.4s and kill playback mid-sentence!
-                        if (hasPrivateHeadsetConnected()) {
-                            val speech = eng.detectSpeechOnly(samples)
-                            if (speech) {
-                                bargeInSpeechFrames++
-                                if (bargeInSpeechFrames >= 12) {
-                                    bargeInSpeechFrames = 0
-                                    DiagLogStore.log("Voice", "headset barge-in triggered")
-                                    interruptPlaybackAndUpstream()
-                                    eng.resetUtterance()
-                                    latestPartial = ""
-                                    bufferStartedAtMs = 0L
-                                    lastSpeechAtMs = System.currentTimeMillis()
-                                    updateState {
-                                        it.copy(
-                                            phase = Phase.LISTENING,
-                                            livePartialText = "",
-                                            commitBufferProgress = 0f,
-                                            statusHint = "已打断，继续听你说..."
-                                        )
-                                    }
+                        val nowMs = System.currentTimeMillis()
+                        val privateRoute = hasPrivateHeadsetConnected() || !_state.value.speakerOn
+                        val aecActive = isHardwareAecActive()
+                        val playbackLevel = peekLivePlaybackLevel()
+
+                        // Tiered anti-self-trigger barge-in gate:
+                        // - Tier 1 (Headset / BT / Earpiece): no acoustic speaker loop -> fast ~200ms trigger.
+                        // - Tier 2 (Loudspeaker + Hardware AEC): 400ms AEC convergence grace + playback-relative double-talk threshold (~280ms).
+                        // - Tier 3 (Loudspeaker without Hardware AEC): degraded high double-talk threshold (~400ms) + manual button fallback.
+                        val inConvergenceGrace = !privateRoute &&
+                            playbackStartedAtMs > 0L &&
+                            (nowMs - playbackStartedAtMs) < SPEAKER_AEC_CONVERGENCE_MS
+                        if (inConvergenceGrace) {
+                            bargeInSpeechFrames = 0
+                            preRollBuf.clear()
+                            continue
+                        }
+
+                        val (minMicLevel, requiredFrames, allowPreRoll) = when {
+                            privateRoute -> Triple(0.12f, 5, true)
+                            aecActive -> {
+                                val thresh = if (playbackLevel < 0.08f) {
+                                    0.18f
+                                } else {
+                                    maxOf(0.28f, playbackLevel * 0.48f)
                                 }
-                            } else {
+                                Triple(thresh, if (playbackLevel < 0.08f) 6 else 7, true)
+                            }
+                            else -> {
+                                val thresh = maxOf(0.50f, playbackLevel * 0.85f)
+                                Triple(thresh, 10, false)
+                            }
+                        }
+
+                        val energyQualified = normLevel >= minMicLevel
+                        val speechDetected = energyQualified && eng.detectSpeechOnly(samples)
+                        if (speechDetected) {
+                            if (allowPreRoll) {
+                                if (preRollBuf.size >= BARGE_IN_PREROLL_FRAMES) {
+                                    preRollBuf.removeFirst()
+                                }
+                                preRollBuf.addLast(samples.copyOf())
+                            }
+                            bargeInSpeechFrames++
+                            if (bargeInSpeechFrames >= requiredFrames) {
+                                val replay = if (allowPreRoll) preRollBuf.toList() else emptyList()
+                                val tier = when {
+                                    privateRoute -> "auto_headset_earpiece"
+                                    aecActive -> "auto_speaker_aec"
+                                    else -> "auto_speaker_no_aec"
+                                }
                                 bargeInSpeechFrames = 0
+                                preRollBuf.clear()
+                                performBargeIn(source = tier, preRoll = replay, eng = eng)
                             }
                         } else {
-                            bargeInSpeechFrames = 0
+                            if (bargeInSpeechFrames > 0) {
+                                bargeInSpeechFrames = (bargeInSpeechFrames - 1).coerceAtLeast(0)
+                            }
+                            if (bargeInSpeechFrames == 0) {
+                                preRollBuf.clear()
+                            }
                         }
                         continue
                     }
                     bargeInSpeechFrames = 0
+                    preRollBuf.clear()
 
                     if (phase == Phase.THINKING) {
                         publishLiveMicLevel(0f)
@@ -1012,17 +1234,30 @@ class VoiceSessionService : Service() {
         updateNotification("$assistantName 思考中...")
 
         val assistantEntryId = "a_$turnId"
+        val (interruptedPrev, interruptedPrevTurn) = synchronized(bargeInLock) {
+            currentAssistantEntryId = assistantEntryId
+            currentAssistantTurnId = turnId
+            currentAssistantPlayedText = ""
+            val prevText = pendingInterruptedSpokenText
+            val prevTid = pendingInterruptedTurnId
+            pendingInterruptedSpokenText = ""
+            pendingInterruptedTurnId = ""
+            Pair(prevText, prevTid)
+        }
         val accumulated = StringBuilder()
         // Only pure short send imperatives ("发吧" / "发送" / "直接发" / "好的发吧") may auto-confirm
         // when no pending draft existed yet, preserving P0-1 review for brand-new multi-word requests.
         val explicitSendByUser = VoiceTurnController.matchesPureVoiceSendCommand(text)
         val autoConfirmedThisTurn = AtomicBoolean(false)
-        val speakingHint = if (hasPrivateHeadsetConnected()) {
-            "$assistantName 播报中（开口可随时打断）"
+        val speakingHint = if (hasPrivateHeadsetConnected() || !_state.value.speakerOn || isHardwareAecActive()) {
+            "$assistantName 播报中（开口可直接打断）"
         } else {
-            "$assistantName 播报中（点打断可插话）"
+            "$assistantName 播报中（开口或点打断可插话）"
         }
-        DiagLogStore.log("Voice", "sendTurn id=$turnId pid=$focusWtPid chars=${text.length} explicitSend=$explicitSendByUser headset=${hasPrivateHeadsetConnected()}")
+        DiagLogStore.log(
+            "Voice",
+            "sendTurn id=$turnId pid=$focusWtPid chars=${text.length} explicitSend=$explicitSendByUser interruptedPrev=${interruptedPrev.isNotEmpty()} headset=${hasPrivateHeadsetConnected()} aec=${isHardwareAecActive()}"
+        )
 
         val engineMode = VoiceModelPluginStore.getEngineMode(this)
         activeSseCall = AgyChatApp.instance.api.streamVoiceChat(
@@ -1033,6 +1268,8 @@ class VoiceSessionService : Service() {
             mode = currentMode,
             assistantName = assistantName,
             engineMode = engineMode,
+            interruptedPrevSpokenText = interruptedPrev,
+            interruptedPrevTurnId = interruptedPrevTurn,
             listener = object : VoiceChatStreamListener {
                 override fun onEngineInfo(engineMode: String, model: String, routeSource: String) {
                     if (turnGen != ttsGeneration.get() || stopping.get() || autoConfirmedThisTurn.get()) return
@@ -1300,6 +1537,13 @@ class VoiceSessionService : Service() {
                         continue
                     }
                     requestTransientDuckAudioFocus()
+                    // Track sentences that actually started playing so barge-in can annotate the exact cutoff.
+                    synchronized(bargeInLock) {
+                        if (item.gen == ttsGeneration.get() && currentAssistantEntryId.isNotBlank()) {
+                            val prev = currentAssistantPlayedText
+                            currentAssistantPlayedText = if (prev.isBlank()) item.text else "$prev ${item.text}"
+                        }
+                    }
                     val playedNeural = if (mp3Bytes != null && mp3Bytes.isNotEmpty()) {
                         DiagLogStore.log("Voice", "playMP3 bytes=${mp3Bytes.size} chars=${item.text.length}")
                         playMp3BytesSuspending(mp3Bytes, item.gen)
@@ -1352,18 +1596,14 @@ class VoiceSessionService : Service() {
             if (gen != ttsGeneration.get() || stopping.get()) {
                 return true
             }
-            val useVoiceComm = _state.value.bluetoothScoActive || !_state.value.speakerOn
-            val usage = if (useVoiceComm) {
-                AudioAttributes.USAGE_VOICE_COMMUNICATION
-            } else {
-                AudioAttributes.USAGE_MEDIA
-            }
+            // Always use USAGE_VOICE_COMMUNICATION during voice calls so Android HAL hardware AEC
+            // cancels playback echo from the microphone even on phone loudspeaker.
             val mp = MediaPlayer()
             localPlayer = mp
             mp.apply {
                 setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(usage)
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )
@@ -1383,6 +1623,7 @@ class VoiceSessionService : Service() {
                     activePlayer = mp
                     activePlayerDone = done
                     published = true
+                    playbackStartedAtMs = System.currentTimeMillis()
                     mp.start()
                     true
                 }
@@ -1459,13 +1700,9 @@ class VoiceSessionService : Service() {
             if (gen != ttsGeneration.get() || stopping.get()) return
             vis = attachVisualizerLevelSampler(0)
             val params = Bundle().apply {
-                val stream = if (_state.value.bluetoothScoActive || !_state.value.speakerOn) {
-                    AudioManager.STREAM_VOICE_CALL
-                } else {
-                    AudioManager.STREAM_MUSIC
-                }
-                putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, stream)
+                putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_VOICE_CALL)
             }
+            playbackStartedAtMs = System.currentTimeMillis()
             val rc = engineTts.speak(text, TextToSpeech.QUEUE_FLUSH, params, id)
             if (rc == TextToSpeech.SUCCESS) {
                 withTimeoutOrNull(25_000L) { waiter.await() }
@@ -1673,6 +1910,7 @@ class VoiceSessionService : Service() {
         engine?.resetUtterance()
         latestPartial = ""
         bufferStartedAtMs = 0L
+        resetAssistantTurnTracking(clearPendingInterrupted = false)
         echoGuardUntilMs = System.currentTimeMillis() + 450L
         val assistantName = VoiceModelPluginStore.getAssistantName(this)
         DiagLogStore.log("Voice", "enterListeningAfterTurn")
@@ -1759,6 +1997,7 @@ class VoiceSessionService : Service() {
     private fun speakQuickPrompt(text: String) {
         val clean = text.trim()
         if (clean.isEmpty() || stopping.get()) return
+        resetAssistantTurnTracking(clearPendingInterrupted = false)
         stopPlaybackOnly()
         val gen = synchronized(ttsLock) {
             sseTurnDone.set(true)
@@ -1805,6 +2044,7 @@ class VoiceSessionService : Service() {
             w.complete(Unit)
         }
         runCatching { tts?.stop() }
+        playbackStartedAtMs = 0L
         publishLivePlaybackLevel(0f)
         releaseAudioFocus()
     }
@@ -1855,12 +2095,29 @@ class VoiceSessionService : Service() {
         }
         val canConnectBt = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
             ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
-        if (!canConnectBt) return
-        // Only engage SCO + MODE_IN_COMMUNICATION when a Bluetooth headset is ACTUALLY connected;
-        // never force MODE_IN_COMMUNICATION on phone speakers (which routes audio to the quiet earpiece).
-        if (am.isBluetoothScoAvailableOffCall && hasConnectedBluetoothScoHeadset(am)) {
+        if (canConnectBt && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val btDev = runCatching {
+                am.availableCommunicationDevices.firstOrNull {
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                }
+            }.getOrNull()
+            if (btDev != null) {
+                val routed = runCatching {
+                    am.mode = AudioManager.MODE_IN_COMMUNICATION
+                    am.setCommunicationDevice(btDev)
+                }.getOrDefault(false)
+                if (routed) {
+                    updateState { it.copy(bluetoothScoActive = true) }
+                    return
+                }
+            }
+        }
+        if (canConnectBt && am.isBluetoothScoAvailableOffCall && hasConnectedBluetoothScoHeadset(am)) {
             runCatching {
                 am.mode = AudioManager.MODE_IN_COMMUNICATION
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    am.clearCommunicationDevice()
+                }
                 am.startBluetoothSco()
                 am.isBluetoothScoOn = true
             }
@@ -1870,11 +2127,15 @@ class VoiceSessionService : Service() {
                     runCatching {
                         am.isBluetoothScoOn = false
                         am.stopBluetoothSco()
-                        am.mode = AudioManager.MODE_NORMAL
                     }
+                    applyAudioOutputRoute()
                 }
             }
+            return
         }
+        // No Bluetooth communication headset active: apply communication mode + wired/speaker/earpiece route
+        // so Android HAL hardware AEC stays active.
+        applyAudioOutputRoute()
     }
 
     private fun teardownBluetoothAudio() {
@@ -1882,6 +2143,9 @@ class VoiceSessionService : Service() {
         runCatching {
             am.isBluetoothScoOn = false
             am.stopBluetoothSco()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                am.clearCommunicationDevice()
+            }
             @Suppress("DEPRECATION")
             am.isSpeakerphoneOn = false
             am.mode = AudioManager.MODE_NORMAL
@@ -1899,7 +2163,7 @@ class VoiceSessionService : Service() {
                 focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
                     .setAudioAttributes(
                         AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                             .build()
                     )
@@ -1927,6 +2191,7 @@ class VoiceSessionService : Service() {
         publishLiveMicLevel(0f)
         cancelRevokeCountdown()
         interruptPlaybackAndUpstream()
+        resetAssistantTurnTracking(clearPendingInterrupted = true)
 
         // Snapshot unsent draft BEFORE clearing UiState (Reminder #1 & P0-5):
         // Priority 1: unconfirmed pendingDispatch.prompt; Priority 2: half-spoken livePartialText (excluding hangup phrase).

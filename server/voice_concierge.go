@@ -556,15 +556,16 @@ type voiceHangupEvent struct {
 }
 
 type voiceSession struct {
-	ID             string
-	TargetWTPID    uint32
-	TargetProvider string
-	EngineMode     string // "light_http" | "agy_subagent"
-	Candidates     []voiceRouteCandidate
-	ActiveCandIdx  int
-	Messages       []voiceMessage
-	subagentBridge *voiceSubagentBridge
-	UpdatedAt      time.Time
+	ID                  string
+	TargetWTPID         uint32
+	TargetProvider      string
+	EngineMode          string // "light_http" | "agy_subagent"
+	Candidates          []voiceRouteCandidate
+	ActiveCandIdx       int
+	Messages            []voiceMessage
+	LastAssistantTurnID string
+	subagentBridge      *voiceSubagentBridge
+	UpdatedAt           time.Time
 }
 
 type voicePendingDispatch struct {
@@ -1249,13 +1250,15 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, voiceMaxRequestBody)
 	var req struct {
-		VoiceSessionID string `json:"voice_session_id"`
-		TurnID         string `json:"turn_id"`
-		Text           string `json:"text"`
-		FocusWTPID     uint32 `json:"focus_wt_pid"`
-		Mode           string `json:"mode"` // "brainstorm" | "handsfree"
-		AssistantName  string `json:"assistant_name"`
-		EngineMode     string `json:"engine_mode"` // "light_http" | "agy_subagent"
+		VoiceSessionID        string `json:"voice_session_id"`
+		TurnID                string `json:"turn_id"`
+		Text                  string `json:"text"`
+		FocusWTPID            uint32 `json:"focus_wt_pid"`
+		Mode                  string `json:"mode"` // "brainstorm" | "handsfree"
+		AssistantName         string `json:"assistant_name"`
+		EngineMode            string `json:"engine_mode"`              // "light_http" | "agy_subagent"
+		InterruptedPrevSpoken string `json:"interrupted_prev_spoken"`  // optional actual spoken prefix when user barged in
+		InterruptedPrevTurnID string `json:"interrupted_prev_turn_id"` // optional turn_id of the interrupted assistant turn
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
@@ -1392,6 +1395,10 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 		pingWG.Wait()
 	}()
 
+	if strings.TrimSpace(req.InterruptedPrevSpoken) != "" {
+		vc.markLastAssistantTurnInterrupted(req.VoiceSessionID, req.InterruptedPrevTurnID, req.InterruptedPrevSpoken)
+	}
+
 	// Plan B: route turn to the connected native agy subagent bridge if ready; seamlessly
 	// fall back to Plan A enhanced light HTTP if the bridge times out before emitting output.
 	if bridgeReady {
@@ -1454,7 +1461,7 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 				}
 			}
 			finalText := strings.TrimSpace(spokenBuf.String())
-			vc.appendSessionTurn(req.VoiceSessionID, req.Text, finalText)
+			vc.appendSessionTurnWithID(req.VoiceSessionID, turnIDForBridge, req.Text, finalText)
 			if req.TurnID != "" {
 				vc.putTurnCache(req.VoiceSessionID, req.TurnID, finalText, pendingDraft, pendingHangup)
 			}
@@ -1469,6 +1476,7 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 			return
 		}
 		if errors.Is(berr, context.Canceled) || r.Context().Err() != nil {
+			vc.recordInterruptedTurnWithID(req.VoiceSessionID, turnIDForBridge, req.Text, spokenBuf.String())
 			return
 		}
 		if emittedProgress || len(cands) == 0 {
@@ -1513,6 +1521,10 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 
 	for step := 0; step <= voiceMaxToolCallsPerTrn; step++ {
 		if turnCtx.Err() != nil {
+			if r.Context().Err() != nil {
+				vc.recordInterruptedTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, finalSpoken.String())
+				return
+			}
 			sw.writeEvent("error", map[string]any{"message": "请求已取消或超时"})
 			return
 		}
@@ -1557,6 +1569,7 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 				break
 			}
 			if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+				vc.recordInterruptedTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, finalSpoken.String())
 				return
 			}
 			if stepEmitted || attempt == maxFallbacks || !shouldFailoverVoiceUpstreamErr(err) {
@@ -1564,7 +1577,8 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 			}
 		}
 		if err != nil {
-			if errors.Is(err, context.Canceled) {
+			if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+				vc.recordInterruptedTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, finalSpoken.String())
 				return
 			}
 			sw.writeEvent("error", map[string]any{"message": sanitizeUpstreamError(err)})
@@ -1582,7 +1596,7 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 					sw.writeEvent("delta", map[string]any{"text": spoken})
 				}
 			}
-			vc.appendSessionTurn(req.VoiceSessionID, req.Text, spoken)
+			vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
 			if req.TurnID != "" {
 				vc.putTurnCache(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, pendingHangup)
 			}
@@ -1653,7 +1667,7 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 		}
 		sw.writeEvent("delta", map[string]any{"text": fallback})
 	}
-	vc.appendSessionTurn(req.VoiceSessionID, req.Text, fallback)
+	vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, fallback)
 	if req.TurnID != "" {
 		vc.putTurnCache(req.VoiceSessionID, req.TurnID, fallback, pendingDraft, pendingHangup)
 	}
@@ -2843,6 +2857,10 @@ func (vc *voiceConciergeManager) snapshotSessionMessages(sid string) []voiceMess
 }
 
 func (vc *voiceConciergeManager) appendSessionTurn(sid, userText, assistantText string) {
+	vc.appendSessionTurnWithID(sid, "", userText, assistantText)
+}
+
+func (vc *voiceConciergeManager) appendSessionTurnWithID(sid, turnID, userText, assistantText string) {
 	vc.mu.Lock()
 	defer vc.mu.Unlock()
 	vc.pruneIdleSessionsLocked()
@@ -2858,11 +2876,60 @@ func (vc *voiceConciergeManager) appendSessionTurn(sid, userText, assistantText 
 		voiceMessage{Role: "user", Content: userText},
 		voiceMessage{Role: "assistant", Content: assistantText},
 	)
+	s.LastAssistantTurnID = strings.TrimSpace(turnID)
 	maxMsgs := voiceMaxHistoryTurns * 2
 	if len(s.Messages) > maxMsgs {
 		s.Messages = append([]voiceMessage(nil), s.Messages[len(s.Messages)-maxMsgs:]...)
 	}
 	s.UpdatedAt = vc.now()
+}
+
+// recordInterruptedTurn persists an interrupted turn into voice session history annotated with [已打断]
+// so the next turn has accurate awareness of what was spoken before the user barged in.
+func (vc *voiceConciergeManager) recordInterruptedTurn(sid, userText, partialSpoken string) {
+	vc.recordInterruptedTurnWithID(sid, "", userText, partialSpoken)
+}
+
+func (vc *voiceConciergeManager) recordInterruptedTurnWithID(sid, turnID, userText, partialSpoken string) {
+	spoken := strings.TrimSpace(scrubSensitiveTokens(cleanSpokenText(partialSpoken)))
+	annotated := "[回复前已打断]"
+	if spoken != "" {
+		annotated = truncateRunes(spoken, 240) + " [已打断]"
+	}
+	vc.appendSessionTurnWithID(sid, turnID, userText, annotated)
+}
+
+// markLastAssistantTurnInterrupted annotates the most recent assistant message in history when
+// the SSE stream had already finished before the user barged in mid-TTS playback on mobile.
+// When expectedTurnID is provided, it only annotates if LastAssistantTurnID matches, preventing
+// a racing next turn from corrupting an earlier completed turn.
+func (vc *voiceConciergeManager) markLastAssistantTurnInterrupted(sid, expectedTurnID, spokenPrefix string) {
+	prefix := truncateRunes(strings.TrimSpace(scrubSensitiveTokens(cleanSpokenText(spokenPrefix))), 200)
+	expTurn := strings.TrimSpace(expectedTurnID)
+	vc.mu.Lock()
+	defer vc.mu.Unlock()
+	s, ok := vc.sessions[sid]
+	if !ok || len(s.Messages) == 0 {
+		return
+	}
+	if expTurn != "" && s.LastAssistantTurnID != expTurn {
+		return
+	}
+	for i := len(s.Messages) - 1; i >= 0; i-- {
+		if s.Messages[i].Role != "assistant" {
+			continue
+		}
+		if strings.Contains(s.Messages[i].Content, "[已打断]") || strings.Contains(s.Messages[i].Content, "已打断]") {
+			return
+		}
+		if prefix != "" && !strings.HasPrefix(prefix, "[") {
+			s.Messages[i].Content = prefix + " [已打断]"
+		} else {
+			s.Messages[i].Content = strings.TrimSpace(s.Messages[i].Content) + " [已打断]"
+		}
+		s.UpdatedAt = vc.now()
+		return
+	}
 }
 
 func (vc *voiceConciergeManager) pruneIdleSessionsLocked() {

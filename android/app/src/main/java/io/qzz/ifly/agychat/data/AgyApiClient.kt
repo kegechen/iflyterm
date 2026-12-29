@@ -1469,6 +1469,8 @@ class AgyApiClient(
         mode: String = "brainstorm",
         assistantName: String = "9527",
         engineMode: String = "light_http",
+        interruptedPrevSpokenText: String = "",
+        interruptedPrevTurnId: String = "",
         listener: VoiceChatStreamListener
     ): Call {
         val tag = hostTagProvider()
@@ -1481,6 +1483,12 @@ class AgyApiClient(
             put("mode", mode)
             if (assistantName.isNotBlank()) put("assistant_name", assistantName)
             if (engineMode.isNotBlank()) put("engine_mode", engineMode)
+            if (interruptedPrevSpokenText.isNotBlank()) {
+                put("interrupted_prev_spoken", interruptedPrevSpokenText)
+            }
+            if (interruptedPrevTurnId.isNotBlank()) {
+                put("interrupted_prev_turn_id", interruptedPrevTurnId)
+            }
         }
         val req = newReq("$base/api/voice/chat", tag)
             .header("Accept", "text/event-stream")

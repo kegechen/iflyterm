@@ -344,3 +344,40 @@ func TestPlanAEnhancedContextInjectionAndToolFiller(t *testing.T) {
 		t.Fatalf("expected final answer in SSE, got:\n%s", sse)
 	}
 }
+
+func TestVoiceBargeInInterruptedTurnPersistence(t *testing.T) {
+	vc := newVoiceConciergeManager(VoiceConfig{Enabled: true}, nil, nil)
+	vc.appendSessionTurnWithID("vs-barge-1", "t-0", "讲一下架构方案", "第一部分是端侧识别，第二部分是云端前厅，第三部分是派单。")
+
+	// Mismatched turn_id (e.g. Turn 2 racing Turn 1's cancellation) must NOT corrupt completed Turn 0.
+	vc.markLastAssistantTurnInterrupted("vs-barge-1", "t-1-missing", "不应误伤上一轮")
+	msgs0 := vc.snapshotSessionMessages("vs-barge-1")
+	if len(msgs0) != 2 || strings.Contains(msgs0[1].Content, "[已打断]") {
+		t.Fatalf("mismatched turn_id must not mutate completed turn: %+v", msgs0)
+	}
+
+	// Matching turn_id post-SSE mid-TTS barge-in annotates with scrubbed spoken prefix + [已打断].
+	vc.markLastAssistantTurnInterrupted("vs-barge-1", "t-0", "第一部分密钥是 sk-1234567890abcdef")
+	msgs := vc.snapshotSessionMessages("vs-barge-1")
+	if len(msgs) != 2 {
+		t.Fatalf("expected 2 messages, got %d", len(msgs))
+	}
+	if msgs[1].Content != "第一部分密钥是 [REDACTED_KEY] [已打断]" {
+		t.Fatalf("unexpected annotated assistant turn: %q", msgs[1].Content)
+	}
+
+	// Empty mid-SSE cancellation records [回复前已打断] and is idempotent against subsequent marker.
+	vc.recordInterruptedTurnWithID("vs-barge-1", "t-1", "先查下文件", "")
+	vc.markLastAssistantTurnInterrupted("vs-barge-1", "t-1", "[思考阶段被打断]")
+	msgsEmpty := vc.snapshotSessionMessages("vs-barge-1")
+	if len(msgsEmpty) != 4 || msgsEmpty[3].Content != "[回复前已打断]" {
+		t.Fatalf("expected idempotent empty interruption marker without duplicate [已打断], got: %+v", msgsEmpty)
+	}
+
+	// Non-empty mid-SSE cancellation records scrubbed partial spoken text + [已打断].
+	vc.recordInterruptedTurnWithID("vs-barge-1", "t-2", "那第二部分怎么改", "第二部分 Bearer secretToken123456 先加缓存")
+	msgs2 := vc.snapshotSessionMessages("vs-barge-1")
+	if len(msgs2) != 6 || msgs2[5].Content != "第二部分 Bearer [REDACTED] 先加缓存 [已打断]" {
+		t.Fatalf("unexpected mid-SSE interrupted turn: %+v", msgs2)
+	}
+}
