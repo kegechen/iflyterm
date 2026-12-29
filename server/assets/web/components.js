@@ -316,11 +316,25 @@ export function renderSidebarHtml(store) {
     const pinPrefix = item.pinned ? '📌 ' : '';
     const rawTitle = cleanDisplayTitle(item.title) || (isTermOnly ? ('终端 #' + pid) : (shortConvId(cid) || '新对话'));
 
+    const teamHtml = renderTeamPillHtml(item.team);
+    const taskHtml = !isHistory ? renderTaskPillHtml(item.active_tasks) : '';
+    const timerHtml = !isHistory ? renderTimerPillHtml(item.active_timers) : '';
+
+    const showStateBar = !isHistory
+      && (badge.cls === 'needs_review' || badge.cls === 'error' || badge.cls === 'waiting')
+      && (stateReason || canDismiss);
+    const inlineTimerInStateBar = showStateBar && !canDismiss && Boolean(timerHtml);
+    const inlineTaskInStateBar = showStateBar && !canDismiss && Boolean(taskHtml) && !inlineTimerInStateBar;
+    const metaTaskHtml = inlineTaskInStateBar ? '' : taskHtml;
+    const metaTimerHtml = inlineTimerInStateBar ? '' : timerHtml;
+
     let stateBarHtml = '';
-    if (!isHistory && (badge.cls === 'needs_review' || badge.cls === 'error' || badge.cls === 'waiting') && (stateReason || canDismiss)) {
+    if (showStateBar) {
       const subText = stateReason ? (badge.label + ' · ' + stateReason) : badge.label;
       stateBarHtml = '<div class="conv-state-bar ' + badge.cls + '">'
         + '<span class="conv-state-reason" title="' + escapeHtml(subText) + '">' + escapeHtml(subText) + '</span>'
+        + (inlineTimerInStateBar ? timerHtml : '')
+        + (inlineTaskInStateBar ? taskHtml : '')
         + (canDismiss
           ? '<button type="button" class="state-dismiss-btn" data-card-act="dismiss-state" title="已确认或无需处理，标记为空闲">标为空闲</button>'
           : '')
@@ -348,9 +362,6 @@ export function renderSidebarHtml(store) {
     if (!isHistory) metaParts.push(item.cwd || ('PID ' + pid));
 
     const hitSeqAttr = hit && hit.best_seq ? ' data-include-seq="' + Number(hit.best_seq) + '"' : '';
-    const teamHtml = renderTeamPillHtml(item.team);
-    const taskHtml = !isHistory ? renderTaskPillHtml(item.active_tasks) : '';
-    const timerHtml = !isHistory ? renderTimerPillHtml(item.active_timers) : '';
 
     const badgeTitle = stateReason ? (badge.label + ' · ' + stateReason) : badge.label;
     return '<div class="conv-card' + (isSelected ? ' selected' : '') + (badge.isFiveState ? (' state-' + badge.cls) : '') + '"'
@@ -370,7 +381,7 @@ export function renderSidebarHtml(store) {
       + '</div>'
       + stateBarHtml
       + '<div class="conv-preview">' + previewHtml + '</div>'
-      + '<div class="conv-meta">' + taskHtml + timerHtml + teamHtml + '<span class="conv-meta-text">' + escapeHtml(metaParts.join(' · ')) + '</span>'
+      + '<div class="conv-meta">' + metaTaskHtml + metaTimerHtml + teamHtml + '<span class="conv-meta-text">' + escapeHtml(metaParts.join(' · ')) + '</span>'
       + '<button type="button" class="conv-menu-btn" data-card-act="menu" title="更多操作（也可右键卡片）" aria-label="更多操作">⋯</button>'
       + '</div>'
       + '</div>';
