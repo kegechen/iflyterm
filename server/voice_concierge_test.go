@@ -17,6 +17,15 @@ import (
 	"time"
 )
 
+func TestVoiceBetaVersionGuardPreventsAutoUpdateOverwrite(t *testing.T) {
+	if !isDevVersion("v0.9.0+voicebeta") || !isDevVersion("v0.9.0-voicebeta") {
+		t.Fatalf("expected voicebeta builds to skip background auto-update")
+	}
+	if isNewerSemver("v0.9.0", "v0.9.0+voicebeta") {
+		t.Fatalf("expected v0.9.0 NOT to be newer than v0.9.0+voicebeta")
+	}
+}
+
 func TestVoiceConfigRejectsPlaintextCLIKey(t *testing.T) {
 	if err := validateNoPlaintextVoiceKeyArg([]string{"--port", "7691", "--voice-api-key", "sk-secret"}); err == nil {
 		t.Fatalf("expected error for --voice-api-key")
