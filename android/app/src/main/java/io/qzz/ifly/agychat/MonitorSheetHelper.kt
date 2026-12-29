@@ -103,7 +103,7 @@ object MonitorSheetHelper {
         return parts.joinToString(" · ")
     }
 
-    private fun showLifecycleBoundSheet(
+    internal fun showLifecycleBoundSheet(
         context: Context,
         dialog: com.google.android.material.bottomsheet.BottomSheetDialog,
         root: View

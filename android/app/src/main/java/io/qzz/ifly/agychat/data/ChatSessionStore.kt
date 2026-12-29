@@ -1893,6 +1893,11 @@ object ChatSessionStore {
             session.pendingQuestion = null
             session.pendingAuthPrompt = null
             session.optimisticRunning = false
+            session.runningTasksCount = 0
+            session.activeTimers = emptyList()
+            session.activeTimersLoaded = false
+            session.activeTasks = emptyList()
+            session.activeTasksLoaded = false
             cancelOptimisticReconcile(session)
             for (opt in session.optimisticPrompts) {
                 if (opt.status == "sent") {
@@ -1928,6 +1933,11 @@ object ChatSessionStore {
             session.pendingQuestion = null
             session.pendingAuthPrompt = null
             session.pendingQuote = null
+            session.runningTasksCount = 0
+            session.activeTimers = emptyList()
+            session.activeTimersLoaded = false
+            session.activeTasks = emptyList()
+            session.activeTasksLoaded = false
             closeWsInternal(session)
             if (listener != null) {
                 session.pendingReplacement = null

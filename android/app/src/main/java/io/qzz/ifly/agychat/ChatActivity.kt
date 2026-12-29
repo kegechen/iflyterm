@@ -741,8 +741,7 @@ class ChatActivity : AppCompatActivity() {
             }
         )
         root.addView(btnRow)
-        sheet.setContentView(root)
-        sheet.show()
+        MonitorSheetHelper.showLifecycleBoundSheet(this, sheet, root)
     }
 
     private fun canQuoteCurrentSession(): Boolean = activeSessionKind == "main" && boundPid > 0L
@@ -1816,8 +1815,7 @@ class ChatActivity : AppCompatActivity() {
         btnRow.addView(btnCancel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (6 * dp).toInt() })
         btnRow.addView(btnSave, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = (6 * dp).toInt() })
         root.addView(btnRow)
-        sheet.setContentView(root)
-        sheet.show()
+        MonitorSheetHelper.showLifecycleBoundSheet(this, sheet, root)
     }
 
     private fun setupInputImagePaste() {
@@ -5840,6 +5838,7 @@ class ChatMessageAdapter(
 
             if (localPaths.isNotEmpty()) {
                 b.scrollUserLocalPaths.visibility = View.VISIBLE
+                b.scrollUserLocalPaths.scrollTo(0, 0)
                 val lpScroll = b.scrollUserLocalPaths.layoutParams as? ViewGroup.MarginLayoutParams
                 if (lpScroll != null) {
                     val wantTop = if (quote != null) (6 * dp).toInt() else 0

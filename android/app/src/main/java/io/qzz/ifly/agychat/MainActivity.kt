@@ -149,6 +149,8 @@ class MainActivity : AppCompatActivity() {
             binding.barAttentionSummary.visibility = View.GONE
             clearServerSearchState(resetSupported = true)
             adapter.closeOpenSwipe(animate = false)
+            networkStatusSheet?.dismiss()
+            networkStatusSheet = null
             binding.swipeRefresh.isEnabled = true
             binding.swipeRefresh.isRefreshing = false
             updateTransportBoostBadge(null, null)
@@ -161,6 +163,7 @@ class MainActivity : AppCompatActivity() {
                 renderPayload(cached)
             } else {
                 adapter.submit(emptyList())
+                syncListBadgeTicker()
                 binding.tvEmptyHint.visibility = View.GONE
             }
             val ready = refreshStatusUi()
@@ -2765,7 +2768,9 @@ class MainActivity : AppCompatActivity() {
                 }
                 Toast.makeText(this@MainActivity, "标为空闲失败：${t.message ?: "网络异常"}", Toast.LENGTH_LONG).show()
             } finally {
-                dismissingStateKeys.remove(lockKey)
+                if (app.currentHostEpoch() == reqEpoch) {
+                    dismissingStateKeys.remove(lockKey)
+                }
                 if (!isFinishing && !isDestroyed &&
                     app.getActiveHostId() == reqHostId &&
                     app.currentHostEpoch() == reqEpoch
