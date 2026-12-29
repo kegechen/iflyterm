@@ -125,6 +125,15 @@ func (m *RelayManager) P2PProbingCount() int {
 	return n
 }
 
+func configuredP2PModeFromEnv() p2p.Mode {
+	if env := strings.TrimSpace(os.Getenv("IFLYTERM_P2P_MODE")); env != "" {
+		if mode, ok := p2p.ParseMode(env); ok {
+			return mode
+		}
+	}
+	return p2p.ModeAuto
+}
+
 func (m *RelayManager) effectiveP2PMode() p2p.Mode {
 	m.authMu.Lock()
 	ov := m.p2pModeOverride
@@ -132,12 +141,7 @@ func (m *RelayManager) effectiveP2PMode() p2p.Mode {
 	if ov.Valid() {
 		return ov
 	}
-	if env := strings.TrimSpace(os.Getenv("IFLYTERM_P2P_MODE")); env != "" {
-		if mode, ok := p2p.ParseMode(env); ok {
-			return mode
-		}
-	}
-	return p2p.ModeAuto
+	return configuredP2PModeFromEnv()
 }
 
 func resolveAttemptP2PMode(serverMode, clientMode p2p.Mode) p2p.Mode {
@@ -628,8 +632,16 @@ func (m *RelayManager) handleP2PNegotiate(reqCtx context.Context, deviceFP, devi
 		if stunErr == nil && stunRes != nil {
 			if stunRes.NATType != "" {
 				localNATType = stunRes.NATType
+			}
+			stunSrv := strings.TrimSpace(stunRes.Server)
+			if stunRes.NATType != "" || stunSrv != "" {
 				m.authMu.Lock()
-				m.p2pLastNATType = localNATType
+				if stunRes.NATType != "" {
+					m.p2pLastNATType = stunRes.NATType
+				}
+				if stunSrv != "" {
+					m.p2pLastSTUNServer = stunSrv
+				}
 				m.authMu.Unlock()
 			}
 			if srflxCand, ok := stunRes.Candidate(defaultServerSrflxPrio); ok {

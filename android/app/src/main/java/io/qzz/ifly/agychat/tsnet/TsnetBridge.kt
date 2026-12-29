@@ -10,6 +10,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.util.Locale
 
 // SECURITY: local_proxy_token is intentionally NEVER stored in TsnetStatus.
 data class TsnetStatus(
@@ -32,6 +33,9 @@ data class TsnetStatus(
     val rttMs: Int = 0,
     val transportPath: String = "", // "" | "relay" | "lan_p2p" | "wan_p2p"
     val p2pRttMs: Long = 0L,
+    val p2pNatType: String = "", // "" | "cone" | "symmetric" | "unknown"
+    val p2pStunServer: String = "",
+    val p2pMode: String = "", // "" | "auto" | "lan_only" | "off"
     val lastError: String = "",
     val lastLog: String = ""
 ) {
@@ -39,6 +43,20 @@ data class TsnetStatus(
         const val TRANSPORT_RELAY = "relay"
         const val TRANSPORT_LAN_P2P = "lan_p2p"
         const val TRANSPORT_WAN_P2P = "wan_p2p"
+
+        const val P2P_MODE_AUTO = "auto"
+        const val P2P_MODE_LAN_ONLY = "lan_only"
+        const val P2P_MODE_OFF = "off"
+
+        const val NAT_CONE = "cone"
+        const val NAT_SYMMETRIC = "symmetric"
+        const val NAT_UNKNOWN = "unknown"
+
+        fun normalizeP2PMode(raw: String?): String = when (raw?.trim()?.lowercase(Locale.US)) {
+            P2P_MODE_LAN_ONLY -> P2P_MODE_LAN_ONLY
+            P2P_MODE_OFF -> P2P_MODE_OFF
+            else -> P2P_MODE_AUTO
+        }
     }
 }
 
@@ -186,6 +204,23 @@ object TsnetBridge {
     external fun nativeUpdateInterfaces(ifacesJson: String)
     external fun nativeNotifyNetworkChange()
     external fun nativeNotifyNetworkChangeEx(reason: String)
+    external fun nativeSetP2PMode(mode: String): Int
+    external fun nativeSetForeground(foreground: Boolean)
+
+    fun setP2PMode(mode: String): Boolean {
+        if (!loaded) return false
+        val normalized = TsnetStatus.normalizeP2PMode(mode)
+        return runCatching {
+            nativeSetP2PMode(normalized) == 0
+        }.getOrDefault(false)
+    }
+
+    fun setForeground(foreground: Boolean) {
+        if (!loaded) return
+        runCatching {
+            nativeSetForeground(foreground)
+        }
+    }
 
     fun pairRelay(
         stateDir: String,
@@ -449,6 +484,9 @@ object TsnetBridge {
                 rttMs = json.optInt("rtt_ms", 0),
                 transportPath = if (json.isNull("transport_path")) "" else json.optString("transport_path", "").trim(),
                 p2pRttMs = if (json.isNull("p2p_rtt_ms")) 0L else json.optLong("p2p_rtt_ms", 0L).coerceAtLeast(0L),
+                p2pNatType = if (json.isNull("p2p_nat_type")) "" else json.optString("p2p_nat_type", "").trim(),
+                p2pStunServer = if (json.isNull("p2p_stun_server")) "" else json.optString("p2p_stun_server", "").trim(),
+                p2pMode = if (json.isNull("p2p_mode")) "" else json.optString("p2p_mode", "").trim(),
                 lastError = json.optString("last_error", ""),
                 lastLog = json.optString("last_log", "")
             )

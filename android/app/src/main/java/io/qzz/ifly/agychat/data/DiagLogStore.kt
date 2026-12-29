@@ -97,7 +97,7 @@ object DiagLogStore {
         val net = describeActiveNetwork(context)
         log(
             "OfflineSnap",
-            "reason=$reason | mode=$mode target=$target | tunnel=${st.state}(ip=${st.tailscaleIp},port=${st.proxyPort},rtt=${st.rttMs}ms,path=${st.transportPath.ifBlank { "-" }},p2pRtt=${st.p2pRttMs}ms,err=${redact(st.lastError).take(100)}) | net=$net"
+            "reason=$reason | mode=$mode target=$target | tunnel=${st.state}(ip=${st.tailscaleIp},port=${st.proxyPort},rtt=${st.rttMs}ms,path=${st.transportPath.ifBlank { "-" }},p2pRtt=${st.p2pRttMs}ms,p2pMode=${st.p2pMode.ifBlank { app.getP2PMode() }},nat=${st.p2pNatType.ifBlank { "-" }},stun=${st.p2pStunServer.ifBlank { "-" }},err=${redact(st.lastError).take(100)}) | net=$net"
         )
         flushNativeLogsToDisk("offline_snap")
     }
@@ -230,6 +230,7 @@ object DiagLogStore {
         sb.appendLine("已托管主机数: ${app.listHosts().size}")
         sb.appendLine("当前主机: ${app.getActiveHostName()} (id=${app.getActiveHostId().take(8)}, os=${app.getActiveHost()?.osHint.orEmpty().ifBlank { "unknown" }}, epoch=${app.currentHostEpoch()})")
         sb.appendLine("连接模式: ${app.getConnectionMode().displayName}")
+        sb.appendLine("p2pMode(pref): ${app.getP2PMode()}")
         sb.appendLine("relayUrl: ${app.getRelayUrl().ifBlank { "(未配置)" }}")
         sb.appendLine("relayNodeId: ${app.getRelayNodeId().ifBlank { "(未配置)" }}")
         sb.appendLine("relayDeviceId: ${app.getRelayDeviceId().ifBlank { "(未配对)" }}")
@@ -251,6 +252,9 @@ object DiagLogStore {
         sb.appendLine("deviceFp: ${st.deviceFp.take(12).ifBlank { "(无)" }}")
         sb.appendLine("rttMs: ${st.rttMs}")
         sb.appendLine("transportPath: ${st.transportPath.ifBlank { "(无)" }} (p2pRttMs=${st.p2pRttMs})")
+        sb.appendLine("p2pMode: ${st.p2pMode.ifBlank { "(未上报)" }}")
+        sb.appendLine("p2pNatType: ${st.p2pNatType.ifBlank { "(无)" }}")
+        sb.appendLine("p2pStunServer: ${st.p2pStunServer.ifBlank { "(无)" }}")
         sb.appendLine("proxyPort: ${st.proxyPort}")
         sb.appendLine("scheme/dialAddr: ${st.scheme.ifBlank { "?" }}://${st.dialAddr.ifBlank { "?" }} (host=${st.targetHost.ifBlank { "?" }})")
         sb.appendLine("lastError: ${st.lastError.ifBlank { "(无)" }}")

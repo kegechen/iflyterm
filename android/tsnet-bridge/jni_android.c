@@ -22,6 +22,8 @@ extern void tsnet_clear_logs(void);
 extern void tsnet_update_interfaces(const char* ifacesJson);
 extern void tsnet_notify_network_change(void);
 extern void tsnet_notify_network_change_ex(const char* reason);
+extern int tsnet_set_p2p_mode(const char* mode);
+extern void tsnet_set_foreground(int fg);
 
 static const char kEmptyStr[] = "";
 
@@ -299,4 +301,25 @@ Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeLogsTextBytes(JNIEnv* env, jobj
 JNIEXPORT void JNICALL
 Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeClearLogs(JNIEnv* env, jobject thiz) {
     tsnet_clear_logs();
+}
+
+JNIEXPORT jint JNICALL
+Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeSetP2PMode(JNIEnv* env, jobject thiz, jstring jMode) {
+    if (jMode == NULL || (*env)->ExceptionCheck(env)) {
+        return (jint)-1;
+    }
+    const char* mode = getStr(env, jMode);
+    int rc = -1;
+    if (!(*env)->ExceptionCheck(env)) {
+        rc = tsnet_set_p2p_mode(mode);
+    }
+    relStr(env, jMode, mode);
+    return (jint)rc;
+}
+
+JNIEXPORT void JNICALL
+Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeSetForeground(JNIEnv* env, jobject thiz, jboolean jFg) {
+    if (!(*env)->ExceptionCheck(env)) {
+        tsnet_set_foreground(jFg ? 1 : 0);
+    }
 }

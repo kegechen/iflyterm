@@ -35,7 +35,9 @@ func TestP2PModuleCompat(t *testing.T) {
 func newTestP2PRelayManager(t *testing.T) (*RelayManager, *relayproto.Identity) {
 	t.Helper()
 	stateDir := t.TempDir()
-	t.Setenv("WT_MIRROR_DIR", stateDir)
+	t.Setenv("IFLYTERM_STATE_DIR", stateDir)
+	t.Setenv("WT_MIRROR_STATE_DIR", stateDir)
+	t.Setenv("LOCALAPPDATA", stateDir)
 	t.Setenv("IFLYTERM_P2P_MODE", "")
 	t.Setenv("IFLYTERM_STUN_SERVERS", "")
 

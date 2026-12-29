@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kegechen/iflyterm/p2p"
 	"wt-mirror/internal/relaydir"
 	"wt-mirror/internal/relayproto"
 )
@@ -758,6 +759,69 @@ func applyRelayConfigUpdate(cfg RelayConfig, rebind bool) int {
 	return 0
 }
 
+func formatP2PModeLabel(mode string) string {
+	switch p2p.Mode(strings.ToLower(strings.TrimSpace(mode))) {
+	case p2p.ModeAuto:
+		return "自动直连 (auto)"
+	case p2p.ModeLANOnly:
+		return "仅局域网 (lan_only)"
+	case p2p.ModeOff:
+		return "已关闭 (off)"
+	default:
+		return mode
+	}
+}
+
+func formatP2PNATLabel(nat string) string {
+	switch strings.ToLower(strings.TrimSpace(nat)) {
+	case p2p.NATCone:
+		return "圆锥 NAT (cone)"
+	case p2p.NATSymmetric:
+		return "对称 NAT (symmetric)"
+	case p2p.NATUnknown:
+		return "未知 (unknown)"
+	default:
+		return nat
+	}
+}
+
+func writeRelayStatusOutput(out io.Writer, st RelayStatusSnapshot, asJSON bool) {
+	if out == nil {
+		return
+	}
+	if asJSON {
+		b, _ := json.MarshalIndent(st, "", "  ")
+		fmt.Fprintln(out, string(b))
+		return
+	}
+	fmt.Fprintf(out, "中转启用   : %v\n", st.Enabled)
+	fmt.Fprintf(out, "在线状态   : %v\n", st.Connected)
+	fmt.Fprintf(out, "中转地址   : %s\n", st.RelayURL)
+	fmt.Fprintf(out, "电脑节点ID : %s\n", st.NodeID)
+	fmt.Fprintf(out, "电脑指纹   : %s\n", st.PCFP)
+	if st.PassportSub != "" {
+		expStr := time.Unix(st.PassportExp, 0).Local().Format("2006-01-02 15:04")
+		fmt.Fprintf(out, "官方账号   : %s (%s, 有效期至 %s)\n", st.PassportSub, st.PassportTier, expStr)
+	}
+	fmt.Fprintf(out, "活跃会话数 : %d\n", st.ActiveSessions)
+	if st.P2PMode != "" {
+		fmt.Fprintf(out, "直连加速   : %s\n", formatP2PModeLabel(st.P2PMode))
+	}
+	if st.ActiveP2PSessions > 0 || (st.Connected && st.P2PMode != "" && st.P2PMode != string(p2p.ModeOff)) {
+		fmt.Fprintf(out, "活跃直连   : %d 台设备\n", st.ActiveP2PSessions)
+	}
+	if st.P2PNATType != "" {
+		fmt.Fprintf(out, "NAT 类型   : %s\n", formatP2PNATLabel(st.P2PNATType))
+	}
+	if st.P2PSTUNServer != "" {
+		fmt.Fprintf(out, "STUN 节点  : %s\n", st.P2PSTUNServer)
+	}
+	fmt.Fprintf(out, "已登记设备 : %d\n", st.DevicesCount)
+	if st.LastError != "" {
+		fmt.Fprintf(out, "最近错误   : %s\n", st.LastError)
+	}
+}
+
 func runRelayCLI(args []string) int {
 	if len(args) == 0 {
 		fmt.Println("用法:")
@@ -787,6 +851,7 @@ func runRelayCLI(args []string) int {
 				Enabled:      cfg.Enabled,
 				Connected:    false,
 				RelayURL:     cfg.RelayURL,
+				P2PMode:      string(configuredP2PModeFromEnv()),
 				DevicesCount: len(devs),
 				LastError:    "iflyterm web daemon not running",
 			}
@@ -802,25 +867,7 @@ func runRelayCLI(args []string) int {
 				}
 			}
 		}
-		if asJSON {
-			b, _ := json.MarshalIndent(st, "", "  ")
-			fmt.Println(string(b))
-			return 0
-		}
-		fmt.Printf("中转启用   : %v\n", st.Enabled)
-		fmt.Printf("在线状态   : %v\n", st.Connected)
-		fmt.Printf("中转地址   : %s\n", st.RelayURL)
-		fmt.Printf("电脑节点ID : %s\n", st.NodeID)
-		fmt.Printf("电脑指纹   : %s\n", st.PCFP)
-		if st.PassportSub != "" {
-			expStr := time.Unix(st.PassportExp, 0).Local().Format("2006-01-02 15:04")
-			fmt.Printf("官方账号   : %s (%s, 有效期至 %s)\n", st.PassportSub, st.PassportTier, expStr)
-		}
-		fmt.Printf("活跃会话数 : %d\n", st.ActiveSessions)
-		fmt.Printf("已登记设备 : %d\n", st.DevicesCount)
-		if st.LastError != "" {
-			fmt.Printf("最近错误   : %s\n", st.LastError)
-		}
+		writeRelayStatusOutput(os.Stdout, st, asJSON)
 		return 0
 
 	case "login":

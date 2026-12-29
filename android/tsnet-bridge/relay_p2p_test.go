@@ -431,9 +431,13 @@ func (s *mockP2PServer) handleRelayHTTP(w http.ResponseWriter, r *http.Request) 
 		}
 
 		pcPort := int(s.nextPort.Add(1))
-		listenIP := s.pcIP
+		s.mu.Lock()
+		pcIP := s.pcIP
+		pcSrflx := s.pcSrflx
+		s.mu.Unlock()
+		listenIP := pcIP
 		if listenIP == "" {
-			listenIP = s.pcSrflx
+			listenIP = pcSrflx
 		}
 		rawPC := s.hub.listen(listenIP, pcPort)
 		demux := p2p.NewDemuxPacketConn(rawPC)
@@ -500,18 +504,18 @@ func (s *mockP2PServer) handleRelayHTTP(w http.ResponseWriter, r *http.Request) 
 		}()
 
 		var respCands []p2p.Candidate
-		if s.pcIP != "" {
+		if pcIP != "" {
 			respCands = append(respCands, p2p.Candidate{
 				Type: p2p.CandidateLAN,
-				IP:   s.pcIP,
+				IP:   pcIP,
 				Port: pcPort,
 				Prio: 190,
 			})
 		}
-		if s.pcSrflx != "" {
+		if pcSrflx != "" {
 			respCands = append(respCands, p2p.Candidate{
 				Type: p2p.CandidateSrflx,
-				IP:   s.pcSrflx,
+				IP:   pcSrflx,
 				Port: pcPort,
 				Prio: 50,
 			})
@@ -2400,6 +2404,386 @@ func TestUpgradeFailureAnchorsFingerprintPreservingBackoff(t *testing.T) {
 	}
 	if got := srv.negotiateCount.Load(); got != 1 {
 		t.Fatalf("expected no premature negotiate retry during backoff, got %d", got)
+	}
+}
+
+func TestP2PBackgroundPowerSavingGraceAndForegroundResume(t *testing.T) {
+	t.Run("within_grace_period_upgrade_still_allowed", func(t *testing.T) {
+		t.Cleanup(func() {
+			resetCachedLANInterfaces()
+			resetDefaultP2PPolicyForTest()
+		})
+
+		hub := newMemUDPHub()
+		mobileID := newTestEd25519Identity(t, "test-mobile-bggrace")
+		pcID := newTestEd25519Identity(t, "test-pc-bggrace")
+		srv := newMockP2PServer(t, hub, pcID, mobileID.SPKIFP, "192.168.50.100")
+
+		setCachedNetworkState([]p2p.InterfaceAddr{{Name: "wlan0", IP: "192.168.50.101"}}, "def=wlan0|wlan0=192.168.50.101")
+
+		mgr := newRelayTunnelManager(relayClientConfig{
+			PCFP:    pcID.SPKIFP,
+			P2PMode: p2p.ModeLANOnly,
+		}, mobileID, nil, 1, nil)
+		tm := fastTestTimings()
+		tm.UpgradeDelay = 40 * time.Millisecond
+		tm.BackgroundGracePeriod = 500 * time.Millisecond
+		mgr.p2pTiming = tm
+		defer mgr.Close()
+
+		var clientPort atomic.Int32
+		clientPort.Store(44000)
+		mgr.p2pListenUDPFn = func() (net.PacketConn, error) {
+			return hub.listen("192.168.50.101", int(clientPort.Add(1))), nil
+		}
+		mgr.dialFn = func() (*yamux.Session, *tls.Conn, *websocket.Conn, context.CancelFunc, string, error) {
+			cliSess, srvSess := newP2PTestYamuxPair(t)
+			srv.attachYamux(srvSess)
+			return cliSess, nil, nil, nil, "", nil
+		}
+
+		// Brief switch to background (< BackgroundGracePeriod) must NOT block P2P upgrade.
+		mgr.SetForeground(false)
+		mgr.Start()
+
+		waitUntil(t, 3*time.Second, "upgrade succeeds within background grace period", func() bool {
+			return mgr.hasActiveP2P()
+		})
+	})
+
+	t.Run("deep_background_pauses_probing_and_foreground_resumes", func(t *testing.T) {
+		t.Cleanup(func() {
+			resetCachedLANInterfaces()
+			resetDefaultP2PPolicyForTest()
+		})
+
+		hub := newMemUDPHub()
+		stun := startMockSTUNServer(t, hub, "198.51.100.70", 3478, nil)
+		startMockSTUNServer(t, hub, "198.51.100.71", 3478, nil)
+		mobileID := newTestEd25519Identity(t, "test-mobile-deepbg")
+		pcID := newTestEd25519Identity(t, "test-pc-deepbg")
+		srv := newMockP2PServer(t, hub, pcID, mobileID.SPKIFP, "")
+		srv.pcSrflx = "203.0.113.91"
+		// Initially decline with busy so manager sleeps in retry backoff when entering deep background.
+		srv.declineCode.Store("busy")
+
+		setCachedNetworkState(nil, "def=rmnet0|rmnet0=100.64.70.1")
+
+		var statusMu sync.Mutex
+		var snap statusSnapshot
+		mgr := newRelayTunnelManager(relayClientConfig{
+			PCFP:        pcID.SPKIFP,
+			P2PMode:     p2p.ModeAuto,
+			STUNServers: []string{"198.51.100.70:3478", "198.51.100.71:3478"},
+		}, mobileID, nil, 1, func(_ uint64, fn func(*statusSnapshot)) {
+			statusMu.Lock()
+			fn(&snap)
+			statusMu.Unlock()
+		})
+		tm := fastTestTimings()
+		tm.BackgroundGracePeriod = 70 * time.Millisecond
+		tm.RetryBaseBackoff = 5 * time.Second
+		tm.RetryMaxBackoff = 10 * time.Second
+		mgr.p2pTiming = tm
+		mgr.p2pSTUNOpts = fastTestSTUNOpts()
+		defer mgr.Close()
+
+		var clientPort atomic.Int32
+		clientPort.Store(44100)
+		mgr.p2pListenUDPFn = func() (net.PacketConn, error) {
+			return hub.listen("203.0.113.61", int(clientPort.Add(1))), nil
+		}
+		mgr.dialFn = func() (*yamux.Session, *tls.Conn, *websocket.Conn, context.CancelFunc, string, error) {
+			cliSess, srvSess := newP2PTestYamuxPair(t)
+			srv.attachYamux(srvSess)
+			return cliSess, nil, nil, nil, "", nil
+		}
+
+		mgr.Start()
+
+		// Wait for initial negotiate failure to arm backoff.
+		waitUntil(t, 3*time.Second, "initial negotiate failure before entering background", func() bool {
+			return srv.negotiateCount.Load() >= 1
+		})
+
+		// Enter background and wait past BackgroundGracePeriod (70ms) -> enters deep background.
+		mgr.SetForeground(false)
+		waitUntil(t, 2*time.Second, "enter deep background after grace period", func() bool {
+			mgr.mu.Lock()
+			defer mgr.mu.Unlock()
+			return mgr.p2pInDeepBackground && !mgr.p2pUpgradeActive
+		})
+
+		// Allow PC to accept P2P and change network fingerprint while in deep background:
+		// deep background MUST suppress all new STUN/negotiate wakeups!
+		srv.declineCode.Store("")
+		negBefore := srv.negotiateCount.Load()
+		stunBefore := stun.hits.Load()
+
+		setCachedNetworkState(nil, "def=rmnet0|rmnet0=100.64.70.2")
+		mgr.PokeNetwork("link_props")
+		time.Sleep(180 * time.Millisecond)
+
+		if srv.negotiateCount.Load() != negBefore || stun.hits.Load() != stunBefore {
+			t.Fatalf("deep background must suppress STUN & negotiate probes: neg %d->%d stun %d->%d",
+				negBefore, srv.negotiateCount.Load(), stunBefore, stun.hits.Load())
+		}
+
+		// Return to foreground -> MUST immediately resume P2P upgrade to wan_p2p!
+		mgr.SetForeground(true)
+		waitUntil(t, 5*time.Second, "foreground resume triggers immediate wan_p2p upgrade", func() bool {
+			statusMu.Lock()
+			st := snap
+			statusMu.Unlock()
+			return st.TransportPath == string(p2p.TransportWANP2P) && st.P2PRTTMs > 0
+		})
+
+		// Entering deep background while P2P is already active MUST NOT force-kill the active QUIC link.
+		mgr.SetForeground(false)
+		waitUntil(t, 2*time.Second, "enter deep background with active wan_p2p", func() bool {
+			mgr.mu.Lock()
+			defer mgr.mu.Unlock()
+			return mgr.p2pInDeepBackground
+		})
+		if !mgr.hasActiveP2P() {
+			t.Fatal("entering deep background must not force-kill an already established active P2P connection")
+		}
+
+		// If the active P2P link drops while in deep background, fallback to Relay must NOT re-probe P2P
+		// until returning to foreground!
+		negWhileBG := srv.negotiateCount.Load()
+		srv.dropActiveQUIC()
+		waitUntil(t, 3*time.Second, "deep background fallback stays on relay", func() bool {
+			statusMu.Lock()
+			st := snap
+			statusMu.Unlock()
+			return !mgr.hasActiveP2P() && st.State == "running" && st.TransportPath == string(p2p.TransportRelay)
+		})
+		time.Sleep(160 * time.Millisecond)
+		if got := srv.negotiateCount.Load(); got != negWhileBG {
+			t.Fatalf("deep background must not re-probe P2P after fallback: neg %d->%d", negWhileBG, got)
+		}
+
+		// Returning to foreground again (clear short-lived backoff via network switch or force) resumes upgrade.
+		mgr.mu.Lock()
+		mgr.p2pBackoffUntil = time.Time{}
+		mgr.mu.Unlock()
+		mgr.SetForeground(true)
+		waitUntil(t, 5*time.Second, "second foreground resume re-upgrades to wan_p2p", func() bool {
+			return mgr.hasActiveP2P()
+		})
+	})
+
+	t.Run("stale_bg_timer_generation_ignored_on_quick_toggle", func(t *testing.T) {
+		t.Cleanup(func() {
+			resetCachedLANInterfaces()
+			resetDefaultP2PPolicyForTest()
+		})
+
+		mgr := newRelayTunnelManager(relayClientConfig{P2PMode: p2p.ModeAuto}, nil, nil, 1, nil)
+		tm := fastTestTimings()
+		tm.BackgroundGracePeriod = 140 * time.Millisecond
+		mgr.p2pTiming = tm
+		defer mgr.Close()
+
+		// Arm gen-1 background timer (would fire around T+140ms).
+		mgr.SetForeground(false)
+		time.Sleep(60 * time.Millisecond)
+
+		// Quickly return to foreground (invalidating gen-1), then go back to background
+		// (arming gen-3, which must not fire until ~T+210ms).
+		mgr.SetForeground(true)
+		time.Sleep(15 * time.Millisecond)
+		mgr.SetForeground(false)
+
+		// At ~T+160ms (past gen-1's deadline, well before gen-3's deadline), deep background MUST still be false.
+		time.Sleep(85 * time.Millisecond)
+		mgr.mu.Lock()
+		deepBeforeNewGrace := mgr.p2pInDeepBackground
+		mgr.mu.Unlock()
+		if deepBeforeNewGrace {
+			t.Fatal("stale background timer generation prematurely triggered deep background")
+		}
+
+		// Once gen-3 expires, deep background MUST become true.
+		waitUntil(t, 500*time.Millisecond, "new background timer generation enters deep background", func() bool {
+			mgr.mu.Lock()
+			defer mgr.mu.Unlock()
+			return mgr.p2pInDeepBackground
+		})
+	})
+
+	t.Run("sync_global_policy_closes_startup_race_window", func(t *testing.T) {
+		t.Cleanup(func() {
+			resetCachedLANInterfaces()
+			resetDefaultP2PPolicyForTest()
+		})
+
+		var statusMu sync.Mutex
+		var snap statusSnapshot
+		mgr := newRelayTunnelManager(relayClientConfig{}, nil, nil, 1, func(_ uint64, fn func(*statusSnapshot)) {
+			statusMu.Lock()
+			fn(&snap)
+			statusMu.Unlock()
+		})
+		tm := fastTestTimings()
+		tm.BackgroundGracePeriod = 60 * time.Millisecond
+		mgr.p2pTiming = tm
+		defer mgr.Close()
+
+		// Simulate tsnet_set_p2p_mode + tsnet_set_foreground firing between manager creation and publication.
+		setDefaultP2PPolicy(p2p.ModeLANOnly, nil)
+		setDefaultForeground(false)
+		mgr.SyncGlobalPolicy()
+
+		if got := mgr.P2PMode(); got != p2p.ModeLANOnly {
+			t.Fatalf("SyncGlobalPolicy failed to sync p2pMode: got %q want lan_only", got)
+		}
+		statusMu.Lock()
+		gotSnapMode := snap.P2PMode
+		statusMu.Unlock()
+		if gotSnapMode != string(p2p.ModeLANOnly) {
+			t.Fatalf("SyncGlobalPolicy failed to publish statusSnapshot.P2PMode: got %q", gotSnapMode)
+		}
+		waitUntil(t, 500*time.Millisecond, "SyncGlobalPolicy armed background grace timer", func() bool {
+			mgr.mu.Lock()
+			defer mgr.mu.Unlock()
+			return mgr.p2pInDeepBackground
+		})
+	})
+}
+
+func TestP2PModeLiveSwitchAndStatusSnapshot(t *testing.T) {
+	t.Cleanup(func() {
+		resetCachedLANInterfaces()
+		resetDefaultP2PPolicyForTest()
+	})
+
+	// 1. Validate applyP2PModeString rejects empty/invalid strings and accepts case-insensitive modes.
+	if _, ok := applyP2PModeString(""); ok {
+		t.Fatal("empty p2p mode must be rejected")
+	}
+	if _, ok := applyP2PModeString("invalid_mode"); ok {
+		t.Fatal("invalid p2p mode must be rejected")
+	}
+	if parsed, ok := applyP2PModeString("  LAN_ONLY "); !ok || parsed != p2p.ModeLANOnly {
+		t.Fatalf("expected ModeLANOnly, got %q ok=%v", parsed, ok)
+	}
+	resetDefaultP2PPolicyForTest()
+
+	hub := newMemUDPHub()
+	stun := startMockSTUNServer(t, hub, "198.51.100.80", 3478, nil)
+	startMockSTUNServer(t, hub, "198.51.100.81", 3478, nil)
+
+	mobileID := newTestEd25519Identity(t, "test-mobile-live")
+	pcID := newTestEd25519Identity(t, "test-pc-live")
+	srv := newMockP2PServer(t, hub, pcID, mobileID.SPKIFP, "")
+	srv.pcSrflx = "203.0.113.92"
+
+	// Start on cellular (0 LAN) in auto mode -> upgrades to wan_p2p with p2p_mode == "auto".
+	setCachedNetworkState(nil, "def=rmnet0|rmnet0=100.64.80.1")
+
+	var statusMu sync.Mutex
+	var snap statusSnapshot
+	mgr := newRelayTunnelManager(relayClientConfig{
+		PCFP:        pcID.SPKIFP,
+		P2PMode:     p2p.ModeAuto,
+		STUNServers: []string{"198.51.100.80:3478", "198.51.100.81:3478"},
+	}, mobileID, nil, 1, func(_ uint64, fn func(*statusSnapshot)) {
+		statusMu.Lock()
+		fn(&snap)
+		statusMu.Unlock()
+	})
+	mgr.p2pTiming = fastTestTimings()
+	mgr.p2pSTUNOpts = fastTestSTUNOpts()
+	defer mgr.Close()
+
+	var clientPort atomic.Int32
+	clientPort.Store(44200)
+	var clientIP atomic.Value
+	clientIP.Store("203.0.113.62")
+	mgr.p2pListenUDPFn = func() (net.PacketConn, error) {
+		return hub.listen(clientIP.Load().(string), int(clientPort.Add(1))), nil
+	}
+	mgr.dialFn = func() (*yamux.Session, *tls.Conn, *websocket.Conn, context.CancelFunc, string, error) {
+		cliSess, srvSess := newP2PTestYamuxPair(t)
+		srv.attachYamux(srvSess)
+		return cliSess, nil, nil, nil, "", nil
+	}
+
+	mgr.Start()
+
+	waitUntil(t, 5*time.Second, "auto mode upgrades to wan_p2p with p2p_mode=auto", func() bool {
+		statusMu.Lock()
+		st := snap
+		statusMu.Unlock()
+		return st.TransportPath == string(p2p.TransportWANP2P) &&
+			st.P2PMode == string(p2p.ModeAuto) &&
+			st.P2PRTTMs > 0
+	})
+
+	// 2. Live switch auto -> off: immediately drops active P2P back to relay and publishes p2p_mode == "off".
+	mgr.SetP2PMode(p2p.ModeOff)
+	waitUntil(t, 3*time.Second, "switch to off drops P2P and updates p2p_mode=off", func() bool {
+		statusMu.Lock()
+		st := snap
+		statusMu.Unlock()
+		return !mgr.hasActiveP2P() &&
+			st.State == "running" &&
+			st.TransportPath == string(p2p.TransportRelay) &&
+			st.P2PMode == string(p2p.ModeOff) &&
+			st.P2PRTTMs == 0
+	})
+
+	// Invalid mode passed to SetP2PMode must be ignored.
+	mgr.SetP2PMode(p2p.Mode("bogus"))
+	if got := mgr.P2PMode(); got != p2p.ModeOff {
+		t.Fatalf("invalid SetP2PMode must be ignored, got %q", got)
+	}
+
+	// 3. Join Wi-Fi LAN and live switch off -> lan_only: upgrades to lan_p2p with 0 new STUN packets & p2p_mode == "lan_only".
+	srv.mu.Lock()
+	srv.pcIP = "192.168.50.110"
+	srv.mu.Unlock()
+	clientIP.Store("192.168.50.111")
+	setCachedNetworkState([]p2p.InterfaceAddr{{Name: "wlan0", IP: "192.168.50.111"}}, "def=wlan0|wlan0=192.168.50.111")
+	stunBefore := stun.hits.Load()
+
+	mgr.SetP2PMode(p2p.ModeLANOnly)
+	waitUntil(t, 5*time.Second, "switch to lan_only upgrades to lan_p2p with p2p_mode=lan_only", func() bool {
+		statusMu.Lock()
+		st := snap
+		statusMu.Unlock()
+		return st.TransportPath == string(p2p.TransportLANP2P) &&
+			st.P2PMode == string(p2p.ModeLANOnly) &&
+			st.P2PRTTMs > 0
+	})
+	if got := stun.hits.Load(); got != stunBefore {
+		t.Fatalf("lan_only switch must send 0 new STUN packets, got %d -> %d", stunBefore, got)
+	}
+
+	// 4. Live switch lan_only -> auto: preserves active lan_p2p and updates p2p_mode == "auto".
+	mgr.SetP2PMode(p2p.ModeAuto)
+	waitUntil(t, 2*time.Second, "switch to auto publishes p2p_mode=auto", func() bool {
+		statusMu.Lock()
+		st := snap
+		statusMu.Unlock()
+		return st.P2PMode == string(p2p.ModeAuto) && st.TransportPath == string(p2p.TransportLANP2P)
+	})
+
+	// Verify JSON serialization exposes exact "p2p_mode" key.
+	statusMu.Lock()
+	rawJSON, err := json.Marshal(snap)
+	statusMu.Unlock()
+	if err != nil {
+		t.Fatalf("marshal statusSnapshot: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(rawJSON, &decoded); err != nil {
+		t.Fatalf("unmarshal statusSnapshot: %v", err)
+	}
+	if decoded["p2p_mode"] != "auto" || decoded["transport_path"] != "lan_p2p" {
+		t.Fatalf("unexpected serialized status JSON: %s", string(rawJSON))
 	}
 }
 

@@ -1255,7 +1255,6 @@ class MainActivity : AppCompatActivity() {
             showHostManagerSheet()
             return
         }
-        val st = app.getActiveTunnelStatus()
         val dp = resources.displayMetrics.density
         val (sheet, root) = ThemeHelper.createStyledSheet(this)
         networkStatusSheet = sheet
@@ -1263,70 +1262,102 @@ class MainActivity : AppCompatActivity() {
             if (networkStatusSheet === sheet) networkStatusSheet = null
         }
 
-        val isRelayP2pActive = active.mode == ConnectionMode.RELAY &&
-            st.state == "running" &&
-            (st.transportPath == TsnetStatus.TRANSPORT_LAN_P2P ||
-                st.transportPath == TsnetStatus.TRANSPORT_WAN_P2P)
-        val effectiveRtt = when {
-            isRelayP2pActive && st.p2pRttMs > 0L -> st.p2pRttMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-            active.mode == ConnectionMode.RELAY && st.rttMs > 0 -> st.rttMs
-            active.mode == ConnectionMode.TSNET && st.rttMs > 0 -> st.rttMs
-            lastFetchRttMs > 0 -> lastFetchRttMs
-            else -> 0
-        }
-        val qualityLabel = when {
-            effectiveRtt <= 0 -> ""
-            effectiveRtt < 120 -> " · 信号优 (${effectiveRtt}ms)"
-            effectiveRtt < 350 -> " · 信号中 (${effectiveRtt}ms)"
-            else -> " · 信号弱 (${effectiveRtt}ms)"
-        }
-        val modeTag = when (active.mode) {
-            ConnectionMode.RELAY -> formatRelayTransportSubtitle(st)
-            ConnectionMode.TSNET -> "内置 Tailscale (TS)"
-            ConnectionMode.DIRECT -> "局域网直连 (LAN)"
-        }
-        val stateIncludesFetchError = (active.mode == ConnectionMode.DIRECT && lastFetchError.isNotBlank()) ||
-            (active.mode != ConnectionMode.DIRECT && st.state == "running" && lastFetchError.isNotBlank())
-        val stateDesc = when {
-            app.isPairingInProgress && !app.hasServerConfigured() -> "正在完成设备配对..."
-            active.mode == ConnectionMode.DIRECT -> when {
-                lastFetchError.isNotBlank() -> "网络异常：$lastFetchError"
-                lastLoadedOk -> "直连在线$qualityLabel"
-                else -> "正在连接直连地址..."
+        val headerView = ThemeHelper.createSheetHeader(
+            this,
+            "连接状态 · ${active.name}",
+            when (active.mode) {
+                ConnectionMode.RELAY -> formatRelayTransportSubtitle(app.getActiveTunnelStatus())
+                ConnectionMode.TSNET -> "内置 Tailscale (TS)"
+                ConnectionMode.DIRECT -> "局域网直连 (LAN)"
             }
-            st.state == "running" && lastFetchError.isNotBlank() -> "隧道已连，但接口请求失败：$lastFetchError"
-            st.state == "running" -> "在线$qualityLabel"
-            st.state == "pc_offline" -> "主机离线（等待电脑上线）"
-            st.state == "needs_login" -> "需要完成 Tailscale 授权登录"
-            st.state == "revoked" -> "当前设备证书已被电脑吊销"
-            st.state == "token_expired" -> "官方中转通行证已过期（点击名额管理一键续期）"
-            st.state == "not_bound" || st.state == "unbound" -> "主机未绑定到当前中转账号，请在电脑重新配对"
-            st.state == "error" -> "网络波动，正在自动重连..."
-            else -> "正在建立加密通道..."
-        }
-
-        root.addView(
-            ThemeHelper.createSheetHeader(
-                this,
-                "连接状态 · ${active.name}",
-                modeTag
-            )
         )
+        val headerSubtitleView = headerView.getChildAt(1) as? TextView
+        root.addView(headerView)
+
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
 
         val webTarget = AgyChatApp.resolveWebBrowserTarget(active)
         val infoCard = TextView(this).apply {
-            text = buildString {
+            textSize = 12.5f
+            setLineSpacing(0f, 1.32f)
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
+            setBackgroundResource(R.drawable.bg_tool_card)
+            setPadding((14 * dp).toInt(), (12 * dp).toInt(), (14 * dp).toInt(), (12 * dp).toInt())
+        }
+
+        fun renderStatusSnapshot() {
+            val st = app.getActiveTunnelStatus()
+            val isRelayP2pActive = active.mode == ConnectionMode.RELAY &&
+                st.state == "running" &&
+                (st.transportPath == TsnetStatus.TRANSPORT_LAN_P2P ||
+                    st.transportPath == TsnetStatus.TRANSPORT_WAN_P2P)
+            val effectiveRtt = when {
+                isRelayP2pActive && st.p2pRttMs > 0L -> st.p2pRttMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                active.mode == ConnectionMode.RELAY && st.rttMs > 0 -> st.rttMs
+                active.mode == ConnectionMode.TSNET && st.rttMs > 0 -> st.rttMs
+                lastFetchRttMs > 0 -> lastFetchRttMs
+                else -> 0
+            }
+            val qualityLabel = when {
+                effectiveRtt <= 0 -> ""
+                effectiveRtt < 120 -> " · 信号优 (${effectiveRtt}ms)"
+                effectiveRtt < 350 -> " · 信号中 (${effectiveRtt}ms)"
+                else -> " · 信号弱 (${effectiveRtt}ms)"
+            }
+            val modeTag = when (active.mode) {
+                ConnectionMode.RELAY -> formatRelayTransportSubtitle(st)
+                ConnectionMode.TSNET -> "内置 Tailscale (TS)"
+                ConnectionMode.DIRECT -> "局域网直连 (LAN)"
+            }
+            headerSubtitleView?.text = modeTag
+            val stateIncludesFetchError = (active.mode == ConnectionMode.DIRECT && lastFetchError.isNotBlank()) ||
+                (active.mode != ConnectionMode.DIRECT && st.state == "running" && lastFetchError.isNotBlank())
+            val stateDesc = when {
+                app.isPairingInProgress && !app.hasServerConfigured() -> "正在完成设备配对..."
+                active.mode == ConnectionMode.DIRECT -> when {
+                    lastFetchError.isNotBlank() -> "网络异常：$lastFetchError"
+                    lastLoadedOk -> "直连在线$qualityLabel"
+                    else -> "正在连接直连地址..."
+                }
+                st.state == "running" && lastFetchError.isNotBlank() -> "隧道已连，但接口请求失败：$lastFetchError"
+                st.state == "running" -> "在线$qualityLabel"
+                st.state == "pc_offline" -> "主机离线（等待电脑上线）"
+                st.state == "needs_login" -> "需要完成 Tailscale 授权登录"
+                st.state == "revoked" -> "当前设备证书已被电脑吊销"
+                st.state == "token_expired" -> "官方中转通行证已过期（点击名额管理一键续期）"
+                st.state == "not_bound" || st.state == "unbound" -> "主机未绑定到当前中转账号，请在电脑重新配对"
+                st.state == "error" -> "网络波动，正在自动重连..."
+                else -> "正在建立加密通道..."
+            }
+
+            infoCard.text = buildString {
                 append("状态：$stateDesc\n")
                 when (active.mode) {
                     ConnectionMode.RELAY -> {
                         if (isRelayP2pActive) {
                             val accelDesc = if (st.transportPath == TsnetStatus.TRANSPORT_LAN_P2P) {
-                                "局域网直连加速 (QUIC E2EE，断线自动回退公网中转)"
+                                "局域网直连加速 (QUIC E2EE)"
                             } else {
-                                "P2P 直连加速 (QUIC E2EE，断线自动回退公网中转)"
+                                "P2P 直连加速 (QUIC E2EE)"
                             }
                             append("加速路径：$accelDesc\n")
+                            if (st.p2pRttMs > 0L) {
+                                append("实时延迟：${st.p2pRttMs} ms\n")
+                            }
                         }
+                        if (st.state == "running") {
+                            val showNatType = st.p2pNatType.isNotBlank() &&
+                                !(st.p2pNatType == TsnetStatus.NAT_UNKNOWN && st.p2pStunServer.isBlank())
+                            if (showNatType) {
+                                append("NAT 类型：${GlobalMoreSheetHelper.formatNatTypeLabel(st.p2pNatType)}\n")
+                            }
+                            if (st.p2pStunServer.isNotBlank()) {
+                                append("探测节点：${st.p2pStunServer}\n")
+                            }
+                        }
+                        append("直连策略：${GlobalMoreSheetHelper.p2pModeDisplayName(app.getP2PMode())}\n")
                         if (active.relayDeviceId.isNotBlank()) append("设备 ID：${active.relayDeviceId}\n")
                         if (st.deviceFp.length >= 16) append("手机指纹：${st.deviceFp.take(10)}...${st.deviceFp.takeLast(6)}\n")
                         append("网页对话：电脑终端运行 iflyterm url 获取浏览器地址\n")
@@ -1344,18 +1375,37 @@ class MainActivity : AppCompatActivity() {
                     append("最近错误：$err")
                 }
             }.trim()
-            textSize = 12.5f
-            setLineSpacing(0f, 1.32f)
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
-            setBackgroundResource(R.drawable.bg_tool_card)
-            setPadding((14 * dp).toInt(), (12 * dp).toInt(), (14 * dp).toInt(), (12 * dp).toInt())
         }
-        root.addView(
+
+        renderStatusSnapshot()
+        body.addView(
             infoCard,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = (if (webTarget != null) 6 else 12).let { (it * dp).toInt() }
+                bottomMargin = (if (webTarget != null) 6 else 10).let { (it * dp).toInt() }
             }
         )
+        if (active.mode == ConnectionMode.RELAY) {
+            val p2pSelector = GlobalMoreSheetHelper.buildP2PModeSelectorView(
+                context = this,
+                showSectionTitle = true,
+                onModeSelected = {
+                    renderStatusSnapshot()
+                    refreshStatusUi()
+                    binding.root.postDelayed({
+                        if (!isFinishing && !isDestroyed && sheet.isShowing && app.getActiveHostId() == active.id) {
+                            renderStatusSnapshot()
+                            refreshStatusUi()
+                        }
+                    }, 350L)
+                }
+            )
+            body.addView(
+                p2pSelector,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = (10 * dp).toInt()
+                }
+            )
+        }
         if (webTarget != null) {
             val webChatUrl = AgyChatApp.buildWebSessionUrl(webTarget.baseUrl)
             if (webChatUrl != null) {
@@ -1390,7 +1440,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     webRow.addView(tvOpenWeb)
                 }
-                root.addView(webRow)
+                body.addView(webRow)
             }
         }
 
@@ -1421,7 +1471,7 @@ class MainActivity : AppCompatActivity() {
         }
         primaryRow.addView(btnReconnect, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f).apply { marginEnd = (8 * dp).toInt() })
         primaryRow.addView(btnEditHost, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        root.addView(primaryRow)
+        body.addView(primaryRow)
 
         val secondaryRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1449,7 +1499,17 @@ class MainActivity : AppCompatActivity() {
         }
         secondaryRow.addView(btnSwitch, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (8 * dp).toInt() })
         secondaryRow.addView(btnDiag, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        root.addView(secondaryRow)
+        body.addView(secondaryRow)
+
+        val maxH = (resources.displayMetrics.heightPixels * 0.78f).toInt()
+        val scroll = MaxHeightScrollView(this, maxH).apply {
+            isVerticalScrollBarEnabled = false
+            addView(body)
+        }
+        root.addView(
+            scroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
 
         sheet.setContentView(root)
         sheet.show()

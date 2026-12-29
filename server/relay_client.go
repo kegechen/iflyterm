@@ -219,6 +219,7 @@ type RelayStatusSnapshot struct {
 	ActiveP2PSessions int       `json:"active_p2p_sessions,omitempty"`
 	P2PMode           string    `json:"p2p_mode,omitempty"`
 	P2PNATType        string    `json:"p2p_nat_type,omitempty"`
+	P2PSTUNServer     string    `json:"p2p_stun_server,omitempty"`
 	DevicesCount      int       `json:"devices_count"`
 	PairingActive   bool      `json:"pairing_active"`
 	PassportSub     string    `json:"passport_sub,omitempty"`
@@ -288,6 +289,7 @@ type RelayManager struct {
 	p2pLastNegotiate  map[string]time.Time           // keyed by DeviceFP
 	p2pModeOverride   p2p.Mode
 	p2pLastNATType    string
+	p2pLastSTUNServer string
 	pairSession       *activePairing
 	pairActive        int
 	pairActiveFPs     map[string]bool
@@ -607,6 +609,8 @@ func (m *RelayManager) closeAllActiveSessions() {
 		p2pAttempts = append(p2pAttempts, att)
 		delete(m.inFlightP2P, id)
 	}
+	m.p2pLastNATType = ""
+	m.p2pLastSTUNServer = ""
 	m.authMu.Unlock()
 
 	for _, s := range toClose {
@@ -648,7 +652,10 @@ func (m *RelayManager) Status() RelayStatusSnapshot {
 	m.authMu.Lock()
 	snap.ActiveSessions = m.activeTotal
 	snap.ActiveP2PSessions = len(m.activeP2PSessions)
-	snap.P2PNATType = m.p2pLastNATType
+	if snap.P2PMode != string(p2p.ModeOff) {
+		snap.P2PNATType = m.p2pLastNATType
+		snap.P2PSTUNServer = m.p2pLastSTUNServer
+	}
 	snap.DevicesCount = len(m.devices)
 	if m.pairSession != nil && !m.pairSession.consumed && !m.pairSession.locked && time.Now().Before(m.pairSession.expiresAt) {
 		snap.PairingActive = true

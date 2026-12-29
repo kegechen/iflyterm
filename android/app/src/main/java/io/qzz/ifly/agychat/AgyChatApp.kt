@@ -128,6 +128,8 @@ class AgyChatApp : Application() {
 
     private val startedActivities = AtomicInteger(0)
     @Volatile
+    private var lastReportedForeground: Boolean? = null
+    @Volatile
     private var currentResumedActivityRef: WeakReference<Activity>? = null
     private val appHandler = Handler(Looper.getMainLooper())
 
@@ -204,6 +206,7 @@ class AgyChatApp : Application() {
         DownloadTaskStore.init(this)
         SoundEffectManager.init(this)
         TsnetBridge.registerNetworkWatcher(this)
+        TsnetBridge.setP2PMode(getP2PMode())
         registerForegroundWatcher()
 
         api = AgyApiClient(
@@ -499,12 +502,38 @@ class AgyChatApp : Application() {
 
     fun isAppInForeground(): Boolean = startedActivities.get() > 0
 
+    fun getP2PMode(): String =
+        TsnetStatus.normalizeP2PMode(prefs.getString(KEY_P2P_MODE, TsnetStatus.P2P_MODE_AUTO))
+
+    fun setP2PMode(mode: String): String {
+        val normalized = TsnetStatus.normalizeP2PMode(mode)
+        prefs.edit().putString(KEY_P2P_MODE, normalized).apply()
+        DiagLogStore.log("P2P", "p2p_mode updated=$normalized")
+        if (TsnetBridge.loaded) {
+            tunnelExecutor.execute {
+                TsnetBridge.setP2PMode(normalized)
+            }
+        }
+        return normalized
+    }
+
+    private fun notifyBridgeForeground(foreground: Boolean) {
+        if (lastReportedForeground == foreground) return
+        lastReportedForeground = foreground
+        DiagLogStore.log("Lifecycle", "app foreground=$foreground")
+        if (!TsnetBridge.loaded) return
+        tunnelExecutor.execute {
+            TsnetBridge.setForeground(foreground)
+        }
+    }
+
     private fun registerForegroundWatcher() {
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             override fun onActivityStarted(activity: Activity) {
                 val prev = startedActivities.getAndIncrement()
                 appHandler.removeCallbacks(bgPauseRunnable)
                 if (prev == 0) {
+                    notifyBridgeForeground(true)
                     DiagSyncAgent.setBackgroundPaused(false)
                     syncRelayDirectoryAsync(force = false)
                     triggerRelayAutoRenew()
@@ -513,6 +542,9 @@ class AgyChatApp : Application() {
             override fun onActivityStopped(activity: Activity) {
                 if (startedActivities.decrementAndGet() <= 0) {
                     startedActivities.set(0)
+                    if (!activity.isChangingConfigurations) {
+                        notifyBridgeForeground(false)
+                    }
                     appHandler.removeCallbacks(bgPauseRunnable)
                     appHandler.postDelayed(bgPauseRunnable, 60_000L)
                 }
@@ -1042,6 +1074,7 @@ class AgyChatApp : Application() {
                     if (missingPassportEpoch == epoch) {
                         missingPassportEpoch = 0L
                     }
+                    TsnetBridge.setP2PMode(getP2PMode())
                     TsnetBridge.pushAndroidInterfaces()
                     val port = TsnetBridge.nativeStartRelay(
                         stateDir,
@@ -1209,7 +1242,14 @@ class AgyChatApp : Application() {
         }
         val snap = proxyAuth
         if (st.state == "running" && (snap.epoch != curEpoch || snap.port <= 0 || snap.hostId != active.id)) {
-            return st.copy(state = "starting", proxyPort = 0, transportPath = "", p2pRttMs = 0L)
+            return st.copy(
+                state = "starting",
+                proxyPort = 0,
+                transportPath = "",
+                p2pRttMs = 0L,
+                p2pNatType = "",
+                p2pStunServer = ""
+            )
         }
         if (active.mode == ConnectionMode.RELAY &&
             st.nodeId.isNotBlank() &&
@@ -1220,7 +1260,9 @@ class AgyChatApp : Application() {
                 mode = "relay",
                 state = "starting",
                 transportPath = "",
-                p2pRttMs = 0L
+                p2pRttMs = 0L,
+                p2pNatType = "",
+                p2pStunServer = ""
             )
         }
         val normalizedPath = st.transportPath.trim().lowercase(Locale.US)
@@ -1235,17 +1277,35 @@ class AgyChatApp : Application() {
                 TsnetStatus.TRANSPORT_RELAY
             else -> ""
         }
-        val safeP2pRtt = if (isRelayRunning &&
+        val isP2pActive = isRelayRunning &&
             (safePath == TsnetStatus.TRANSPORT_LAN_P2P || safePath == TsnetStatus.TRANSPORT_WAN_P2P)
-        ) {
+        val safeP2pRtt = if (isP2pActive) {
             st.p2pRttMs.coerceAtLeast(0L)
         } else {
             0L
         }
-        return if (safePath == st.transportPath && safeP2pRtt == st.p2pRttMs) {
+        val safeNatType = if (isRelayRunning) st.p2pNatType.trim().lowercase(Locale.US) else ""
+        val safeStunServer = if (isRelayRunning) st.p2pStunServer.trim() else ""
+        val safeP2pMode = if (active.mode == ConnectionMode.RELAY) {
+            st.p2pMode.trim().lowercase(Locale.US).ifEmpty { getP2PMode() }
+        } else {
+            ""
+        }
+        return if (safePath == st.transportPath &&
+            safeP2pRtt == st.p2pRttMs &&
+            safeNatType == st.p2pNatType &&
+            safeStunServer == st.p2pStunServer &&
+            safeP2pMode == st.p2pMode
+        ) {
             st
         } else {
-            st.copy(transportPath = safePath, p2pRttMs = safeP2pRtt)
+            st.copy(
+                transportPath = safePath,
+                p2pRttMs = safeP2pRtt,
+                p2pNatType = safeNatType,
+                p2pStunServer = safeStunServer,
+                p2pMode = safeP2pMode
+            )
         }
     }
 
@@ -1501,6 +1561,7 @@ class AgyChatApp : Application() {
         const val KEY_LAUNCH_CWD = "launch_cwd"
         const val KEY_DYNAMIC_SORT_CONVERSATIONS = "dynamic_sort_conversations"
         const val KEY_STATIC_TAB_ORDER_PREFIX = "static_tab_order_"
+        const val KEY_P2P_MODE = "p2p_mode"
 
         const val DEFAULT_TARGET_ADDR = ""
         const val DEFAULT_TARGET_HOST = ""

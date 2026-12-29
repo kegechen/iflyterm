@@ -28,6 +28,7 @@ import io.qzz.ifly.agychat.data.AppUpdateManager
 import io.qzz.ifly.agychat.data.AutoRetryConfig
 import io.qzz.ifly.agychat.data.ServerUpgradeManager
 import io.qzz.ifly.agychat.data.SoundEffectManager
+import io.qzz.ifly.agychat.tsnet.TsnetStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -126,6 +127,15 @@ object GlobalMoreSheetHelper {
         val sysItems = mutableListOf<MenuItem>()
         val app = AgyChatApp.instance
         val activeHostId = app.getActiveHostId()
+        sysItems.add(
+            MenuItem.Action(
+                title = "直连加速策略",
+                value = p2pModeShortLabel(app.getP2PMode()),
+                subtitle = "控制局域网/跨网 P2P 直连与公共 STUN 探测"
+            ) {
+                showP2PModeSheet(context)
+            }
+        )
         if (activeHostId.isNotBlank()) {
             sysItems.add(
                 MenuItem.Action(
@@ -226,6 +236,224 @@ object GlobalMoreSheetHelper {
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
 
+        attachLifecycleAndShow(context, sheet, root)
+    }
+
+    fun p2pModeDisplayName(mode: String): String = when (TsnetStatus.normalizeP2PMode(mode)) {
+        TsnetStatus.P2P_MODE_LAN_ONLY -> "仅局域网直连"
+        TsnetStatus.P2P_MODE_OFF -> "关闭直连"
+        else -> "自动直连（推荐）"
+    }
+
+    fun p2pModeShortLabel(mode: String): String = when (TsnetStatus.normalizeP2PMode(mode)) {
+        TsnetStatus.P2P_MODE_LAN_ONLY -> "仅局域网"
+        TsnetStatus.P2P_MODE_OFF -> "已关闭"
+        else -> "自动直连"
+    }
+
+    fun formatNatTypeLabel(natType: String): String = when (natType.trim().lowercase(java.util.Locale.US)) {
+        TsnetStatus.NAT_CONE -> "圆锥 NAT"
+        TsnetStatus.NAT_SYMMETRIC -> "对称 NAT"
+        TsnetStatus.NAT_UNKNOWN -> "未知"
+        else -> natType.trim()
+    }
+
+    private data class P2PModeOption(
+        val value: String,
+        val title: String,
+        val description: String
+    )
+
+    private val P2P_MODE_OPTIONS = listOf(
+        P2PModeOption(
+            value = TsnetStatus.P2P_MODE_AUTO,
+            title = "自动直连（推荐）",
+            description = "同局域网优先直连，跨网借助公共 STUN 穿透，显著降低中转延迟与流量"
+        ),
+        P2PModeOption(
+            value = TsnetStatus.P2P_MODE_LAN_ONLY,
+            title = "仅局域网直连",
+            description = "仅同局域网直连，绝不访问任何公共 STUN 服务器（适合企业内网或强隐私需求）"
+        ),
+        P2PModeOption(
+            value = TsnetStatus.P2P_MODE_OFF,
+            title = "关闭直连",
+            description = "始终走端到端加密公网中转"
+        )
+    )
+
+    private const val STUN_PRIVACY_NOTE =
+        "隐私说明：开启自动直连时，跨网穿透会向公共 STUN 服务器查询本机出口 IP（仅用于建立 P2P 通道，不传输任何对话内容）；如介意可切至「仅局域网直连」。"
+
+    /**
+     * Reusable 3-option P2P direct acceleration policy selector + STUN privacy notice.
+     * Mounted inline in MainActivity's network status sheet and standalone in showP2PModeSheet().
+     */
+    fun buildP2PModeSelectorView(
+        context: Context,
+        showSectionTitle: Boolean = true,
+        onModeSelected: ((String) -> Unit)? = null
+    ): LinearLayout {
+        val app = AgyChatApp.instance
+        val dp = context.resources.displayMetrics.density
+        val container = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        if (showSectionTitle) {
+            container.addView(TextView(context).apply {
+                text = "直连加速策略"
+                textSize = 12f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(ContextCompat.getColor(context, R.color.text_muted))
+                setPadding((2 * dp).toInt(), (2 * dp).toInt(), (2 * dp).toInt(), (6 * dp).toInt())
+            })
+        }
+
+        data class OptionViews(
+            val value: String,
+            val card: LinearLayout,
+            val tvTitle: TextView,
+            val tvCheck: TextView,
+            val tvDesc: TextView
+        )
+
+        val rows = mutableListOf<OptionViews>()
+
+        fun applySelection(activeMode: String) {
+            val accentColor = ContextCompat.getColor(context, R.color.accent_blue)
+            val primaryColor = ContextCompat.getColor(context, R.color.text_primary)
+            val secondaryColor = ContextCompat.getColor(context, R.color.text_secondary)
+            val mutedColor = ContextCompat.getColor(context, R.color.text_muted)
+            for (r in rows) {
+                val selected = r.value == activeMode
+                r.card.setBackgroundResource(if (selected) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
+                r.tvTitle.setTextColor(if (selected) accentColor else primaryColor)
+                r.tvTitle.setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
+                r.tvCheck.visibility = if (selected) View.VISIBLE else View.GONE
+                r.tvDesc.setTextColor(if (selected) secondaryColor else mutedColor)
+            }
+        }
+
+        P2P_MODE_OPTIONS.forEachIndexed { idx, opt ->
+            val card = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding((12 * dp).toInt(), (9 * dp).toInt(), (12 * dp).toInt(), (9 * dp).toInt())
+                isClickable = true
+                isFocusable = true
+            }
+            val titleRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val tvTitle = TextView(context).apply {
+                text = opt.title
+                textSize = 13f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            val tvCheck = TextView(context).apply {
+                text = "✓"
+                textSize = 13.5f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(ContextCompat.getColor(context, R.color.accent_blue))
+                setPadding((8 * dp).toInt(), 0, 0, 0)
+            }
+            titleRow.addView(tvTitle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            titleRow.addView(tvCheck)
+            card.addView(titleRow)
+
+            val tvDesc = TextView(context).apply {
+                text = opt.description
+                textSize = 11.5f
+                setLineSpacing(0f, 1.22f)
+                setPadding(0, (3 * dp).toInt(), 0, 0)
+            }
+            card.addView(tvDesc)
+
+            rows.add(OptionViews(opt.value, card, tvTitle, tvCheck, tvDesc))
+            card.setOnClickListener {
+                val applied = app.setP2PMode(opt.value)
+                applySelection(applied)
+                Toast.makeText(
+                    context,
+                    "直连加速策略：${p2pModeDisplayName(applied)}（立即生效）",
+                    Toast.LENGTH_SHORT
+                ).show()
+                onModeSelected?.invoke(applied)
+            }
+
+            container.addView(
+                card,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    if (idx > 0) topMargin = (6 * dp).toInt()
+                }
+            )
+        }
+
+        applySelection(app.getP2PMode())
+
+        container.addView(TextView(context).apply {
+            text = STUN_PRIVACY_NOTE
+            textSize = 11f
+            setLineSpacing(0f, 1.28f)
+            setTextColor(ContextCompat.getColor(context, R.color.text_muted))
+            setPadding((2 * dp).toInt(), (8 * dp).toInt(), (2 * dp).toInt(), (2 * dp).toInt())
+        })
+
+        return container
+    }
+
+    fun showP2PModeSheet(
+        context: Activity,
+        onModeChanged: ((String) -> Unit)? = null
+    ) {
+        if (context.isFinishing || context.isDestroyed) return
+        val dp = context.resources.displayMetrics.density
+        val (sheet, root) = createSettingsSheet(context)
+        root.addView(
+            ThemeHelper.createSheetHeader(
+                context,
+                "直连加速策略",
+                "对公网加密中转 (E2EE) 主机生效，切换后实时热生效"
+            )
+        )
+
+        val body = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, (4 * dp).toInt(), 0, (4 * dp).toInt())
+        }
+        body.addView(
+            buildP2PModeSelectorView(
+                context = context,
+                showSectionTitle = false,
+                onModeSelected = { mode ->
+                    onModeChanged?.invoke(mode)
+                }
+            )
+        )
+        val btnClose = MaterialButton(
+            context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = "完成"
+            textSize = 13.5f
+            setOnClickListener { sheet.dismiss() }
+        }
+        body.addView(
+            btnClose,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (10 * dp).toInt()
+            }
+        )
+
+        val maxH = (context.resources.displayMetrics.heightPixels * 0.74f).toInt()
+        val scroll = MaxHeightScrollView(context, maxH).apply {
+            isVerticalScrollBarEnabled = false
+            addView(body)
+        }
+        root.addView(
+            scroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
         attachLifecycleAndShow(context, sheet, root)
     }
 

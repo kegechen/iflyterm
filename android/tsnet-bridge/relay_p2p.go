@@ -669,6 +669,7 @@ type p2pTimings struct {
 	ShortLivedBackoffs     []time.Duration
 	RetryBaseBackoff       time.Duration
 	RetryMaxBackoff        time.Duration
+	BackgroundGracePeriod  time.Duration
 }
 
 func defaultP2PTimings() p2pTimings {
@@ -692,8 +693,9 @@ func defaultP2PTimings() p2pTimings {
 			60 * time.Second,
 			120 * time.Second,
 		},
-		RetryBaseBackoff: 30 * time.Second,
-		RetryMaxBackoff:  120 * time.Second,
+		RetryBaseBackoff:      30 * time.Second,
+		RetryMaxBackoff:       120 * time.Second,
+		BackgroundGracePeriod: 60 * time.Second,
 	}
 }
 
@@ -701,10 +703,12 @@ var (
 	p2pPolicyMu          sync.RWMutex
 	defaultP2PPolicyMode p2p.Mode
 	defaultP2PSTUNList   []string
+	defaultAppForeground = true
+	defaultAppBGSince    time.Time
 )
 
 // setDefaultP2PPolicy updates the process-wide default P2P mode and optional STUN server
-// override used by newly started relay managers (reserved for Phase 3 UI settings wiring).
+// override used by newly started relay managers.
 func setDefaultP2PPolicy(mode p2p.Mode, stunServers []string) {
 	p2pPolicyMu.Lock()
 	if mode.Valid() {
@@ -715,6 +719,46 @@ func setDefaultP2PPolicy(mode p2p.Mode, stunServers []string) {
 	} else if stunServers != nil {
 		defaultP2PSTUNList = nil
 	}
+	p2pPolicyMu.Unlock()
+}
+
+// applyP2PModeString validates a case-insensitive P2P mode string ("auto"/"lan_only"/"off")
+// and persists it as the process-wide default policy.
+func applyP2PModeString(raw string) (p2p.Mode, bool) {
+	parsed, ok := p2p.ParseMode(raw)
+	if !ok {
+		return "", false
+	}
+	setDefaultP2PPolicy(parsed, nil)
+	return parsed, true
+}
+
+func setDefaultForeground(fg bool) {
+	p2pPolicyMu.Lock()
+	if fg {
+		defaultAppForeground = true
+		defaultAppBGSince = time.Time{}
+	} else if defaultAppForeground {
+		defaultAppForeground = false
+		defaultAppBGSince = time.Now()
+	}
+	p2pPolicyMu.Unlock()
+}
+
+func getDefaultForeground() (bool, time.Time) {
+	p2pPolicyMu.RLock()
+	fg := defaultAppForeground
+	bgSince := defaultAppBGSince
+	p2pPolicyMu.RUnlock()
+	return fg, bgSince
+}
+
+func resetDefaultP2PPolicyForTest() {
+	p2pPolicyMu.Lock()
+	defaultP2PPolicyMode = ""
+	defaultP2PSTUNList = nil
+	defaultAppForeground = true
+	defaultAppBGSince = time.Time{}
 	p2pPolicyMu.Unlock()
 }
 
@@ -757,8 +801,16 @@ func resolveSTUNServers(cfgServers []string) []string {
 	return append([]string(nil), p2p.DefaultSTUNServers...)
 }
 
-// SetP2PMode updates the P2P policy on a running relayTunnelManager (pure Go entry point
-// ready for Phase 3 UI toggle integration).
+// P2PMode returns the currently configured P2P mode of the manager.
+func (m *relayTunnelManager) P2PMode() p2p.Mode {
+	m.mu.Lock()
+	mode := m.p2pMode
+	m.mu.Unlock()
+	return mode
+}
+
+// SetP2PMode updates the P2P policy on a running relayTunnelManager, updates
+// statusSnapshot.p2p_mode, and immediately drops incompatible P2P links.
 func (m *relayTunnelManager) SetP2PMode(mode p2p.Mode) {
 	if !mode.Valid() {
 		return
@@ -774,6 +826,9 @@ func (m *relayTunnelManager) SetP2PMode(mode p2p.Mode) {
 		m.cancelP2PUpgradeLocked()
 		qConn := m.p2pConn
 		m.mu.Unlock()
+		m.notifyStatus(func(s *statusSnapshot) {
+			s.P2PMode = string(mode)
+		})
 		if qConn != nil {
 			m.handleP2PDisconnected(qConn, "p2p_disabled", false)
 		}
@@ -793,11 +848,121 @@ func (m *relayTunnelManager) SetP2PMode(mode p2p.Mode) {
 	hasP2P := m.hasActiveP2PLocked() && dropWANConn == nil
 	m.mu.Unlock()
 
+	m.notifyStatus(func(s *statusSnapshot) {
+		s.P2PMode = string(mode)
+	})
 	if dropWANConn != nil {
 		m.handleP2PDisconnected(dropWANConn, "p2p_mode_lan_only", false)
 	}
 	if hasSess && !hasP2P {
 		m.scheduleP2PUpgrade(sess, tracker, epoch)
+	}
+}
+
+// SetForeground notifies the manager of Android foreground/background transitions.
+// Entering background arms a BackgroundGracePeriod timer (default 60s); once expired
+// (deep background), active P2P probing and backoff wakeups pause to save battery
+// while already-established P2P connections remain untouched until natural idle timeout.
+// Returning to foreground immediately cancels the timer and resumes P2P upgrade if eligible.
+func (m *relayTunnelManager) SetForeground(fg bool) {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	if fg {
+		wasDeepBG := m.p2pInDeepBackground
+		m.p2pForeground = true
+		m.p2pBGSince = time.Time{}
+		m.p2pInDeepBackground = false
+		m.p2pBGTimerGen++
+		if m.p2pBGTimer != nil {
+			m.p2pBGTimer.Stop()
+			m.p2pBGTimer = nil
+		}
+		sess := m.sess
+		tracker := m.relayStreamTracker
+		epoch := m.sessionEpoch
+		canResume := sess != nil && !sess.IsClosed() &&
+			!m.hasActiveP2PLocked() &&
+			m.p2pMode != p2p.ModeOff &&
+			!m.p2pPCUnsupported
+		m.mu.Unlock()
+
+		if canResume {
+			if wasDeepBG {
+				appendDiagLog("p2p", "resumed foreground from deep background; triggering P2P upgrade")
+			}
+			m.scheduleP2PUpgrade(sess, tracker, epoch)
+		}
+		return
+	}
+
+	// Entering background: idempotent if already in background so grace timer is not reset.
+	if !m.p2pForeground {
+		m.mu.Unlock()
+		return
+	}
+	m.p2pForeground = false
+	m.p2pBGSince = time.Now()
+	grace := m.p2pTiming.BackgroundGracePeriod
+	if grace <= 0 {
+		m.enterDeepBackgroundLocked()
+		m.mu.Unlock()
+		appendDiagLog("p2p", "entered deep background immediately; paused active P2P probing")
+		return
+	}
+	m.p2pBGTimerGen++
+	gen := m.p2pBGTimerGen
+	if m.p2pBGTimer != nil {
+		m.p2pBGTimer.Stop()
+	}
+	m.p2pBGTimer = time.AfterFunc(grace, func() {
+		m.onBackgroundGraceExpired(gen)
+	})
+	m.mu.Unlock()
+}
+
+func (m *relayTunnelManager) onBackgroundGraceExpired(gen uint64) {
+	m.mu.Lock()
+	if m.closed || m.p2pForeground || m.p2pBGTimerGen != gen {
+		m.mu.Unlock()
+		return
+	}
+	m.p2pBGTimer = nil
+	m.enterDeepBackgroundLocked()
+	m.mu.Unlock()
+	appendDiagLog("p2p", "background grace expired (deep background); paused active P2P probing")
+}
+
+func (m *relayTunnelManager) enterDeepBackgroundLocked() {
+	m.p2pInDeepBackground = true
+	// Cancel any sleeping backoff timer or in-flight STUN/punch probe;
+	// keep already-established active p2pConn untouched for natural idle timeout.
+	m.cancelP2PUpgradeLocked()
+}
+
+// SyncGlobalPolicy re-reads process-wide default P2P mode and foreground state after
+// publishing bridgeRelay and before Start(), closing any race window where tsnet_set_p2p_mode
+// or tsnet_set_foreground ran while relay_start was constructing the manager.
+func (m *relayTunnelManager) SyncGlobalPolicy() {
+	latestMode := resolveP2PMode("")
+	latestFG, _ := getDefaultForeground()
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	curMode := m.p2pMode
+	curFG := m.p2pForeground
+	m.mu.Unlock()
+
+	if latestMode.Valid() && latestMode != curMode {
+		m.SetP2PMode(latestMode)
+	}
+	if latestFG != curFG {
+		m.SetForeground(latestFG)
 	}
 }
 
@@ -1097,10 +1262,10 @@ func (m *relayTunnelManager) drainP2PDroppedLocked() {
 	}
 }
 
-// scheduleP2PUpgrade asynchronously kicks off a background LAN P2P upgrade for the active Relay session.
+// scheduleP2PUpgrade asynchronously kicks off a background LAN/WAN P2P upgrade for the active Relay session.
 func (m *relayTunnelManager) scheduleP2PUpgrade(sess *yamux.Session, tracker *relayStreamTracker, epoch uint64) {
 	m.mu.Lock()
-	if m.closed || m.p2pMode == p2p.ModeOff {
+	if m.closed || m.p2pMode == p2p.ModeOff || m.p2pInDeepBackground {
 		m.mu.Unlock()
 		return
 	}
@@ -1176,7 +1341,7 @@ func (m *relayTunnelManager) recordP2PUpgradeFailureLocked(netFP string) {
 
 func (m *relayTunnelManager) runP2PUpgradeAttempt(ctx context.Context, sess *yamux.Session, tracker *relayStreamTracker, epoch uint64) {
 	m.mu.Lock()
-	if m.closed || m.p2pMode == p2p.ModeOff || m.sess != sess || m.sessionEpoch != epoch || m.p2pPCUnsupported || m.hasActiveP2PLocked() {
+	if m.closed || m.p2pMode == p2p.ModeOff || m.p2pInDeepBackground || m.sess != sess || m.sessionEpoch != epoch || m.p2pPCUnsupported || m.hasActiveP2PLocked() {
 		m.mu.Unlock()
 		return
 	}

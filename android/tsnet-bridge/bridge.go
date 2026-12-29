@@ -327,6 +327,7 @@ func detachEngineLocked() engineHandles {
 	bridgeStatus.P2PRTTMs = 0
 	bridgeStatus.P2PNATType = ""
 	bridgeStatus.P2PSTUNServer = ""
+	bridgeStatus.P2PMode = ""
 	return h
 }
 
@@ -389,6 +390,41 @@ func tsnet_notify_network_change_ex(cReason *C.char) {
 		reason = "available"
 	}
 	pokeNetworkInternal(1500*time.Millisecond, reason)
+}
+
+//export tsnet_set_p2p_mode
+func tsnet_set_p2p_mode(mode *C.char) C.int {
+	if mode == nil {
+		return -1
+	}
+	parsed, ok := applyP2PModeString(C.GoString(mode))
+	if !ok {
+		return -1
+	}
+	bridgeMu.Lock()
+	rel := bridgeRelay
+	if bridgeStatus.Mode == "relay" {
+		bridgeStatus.P2PMode = string(parsed)
+	}
+	bridgeMu.Unlock()
+	if rel != nil {
+		rel.SetP2PMode(parsed)
+	}
+	appendDiagLog("p2p", fmt.Sprintf("tsnet_set_p2p_mode(%s)", parsed))
+	return 0
+}
+
+//export tsnet_set_foreground
+func tsnet_set_foreground(fg C.int) {
+	isFG := fg != 0
+	setDefaultForeground(isFG)
+	bridgeMu.Lock()
+	rel := bridgeRelay
+	bridgeMu.Unlock()
+	if rel != nil {
+		rel.SetForeground(isFG)
+	}
+	appendDiagLog("p2p", fmt.Sprintf("tsnet_set_foreground(%v)", isFG))
 }
 
 //export relay_cancel_pair
@@ -721,6 +757,7 @@ func relay_start(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cDeviceID *C
 		Scheme:        "relay-e2ee",
 		DialAddr:      nodeID,
 		TransportPath: string(p2p.TransportRelay),
+		P2PMode:       string(mgr.P2PMode()),
 	}
 	bridgeMu.Unlock()
 
@@ -728,6 +765,9 @@ func relay_start(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cDeviceID *C
 	go func() {
 		_ = httpSrv.Serve(ln)
 	}()
+	// Re-sync process-wide P2P mode & foreground state in case tsnet_set_p2p_mode or
+	// tsnet_set_foreground fired between manager construction and bridgeRelay publication.
+	mgr.SyncGlobalPolicy()
 	mgr.Start()
 	return C.int(proxyPort)
 }

@@ -2,10 +2,16 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/kegechen/iflyterm/p2p"
 )
 
 func TestReadSingleLineFromReaderTTYReturnsOnNewlineWithoutEOF(t *testing.T) {
@@ -459,5 +465,200 @@ func TestParseRelayPairArgsRedactsSecrets(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestWriteRelayStatusOutputP2P(t *testing.T) {
+	t.Run("human_auto_with_active_p2p_nat_and_stun", func(t *testing.T) {
+		var buf bytes.Buffer
+		writeRelayStatusOutput(&buf, RelayStatusSnapshot{
+			Enabled:           true,
+			Connected:         true,
+			RelayURL:          "wss://relay.example.test/v1",
+			NodeID:            "node-test-01",
+			PCFP:              strings.Repeat("a", 64),
+			ActiveSessions:    1,
+			ActiveP2PSessions: 2,
+			P2PMode:           string(p2p.ModeAuto),
+			P2PNATType:        p2p.NATCone,
+			P2PSTUNServer:     "stun.cloudflare.com:3478",
+			DevicesCount:      3,
+		}, false)
+		out := buf.String()
+		for _, want := range []string{
+			"直连加速   : 自动直连 (auto)",
+			"活跃直连   : 2 台设备",
+			"NAT 类型   : 圆锥 NAT (cone)",
+			"STUN 节点  : stun.cloudflare.com:3478",
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("expected human status output to contain %q, got:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("human_lan_only_and_symmetric_nat", func(t *testing.T) {
+		var buf bytes.Buffer
+		writeRelayStatusOutput(&buf, RelayStatusSnapshot{
+			Enabled:           true,
+			Connected:         true,
+			ActiveP2PSessions: 1,
+			P2PMode:           string(p2p.ModeLANOnly),
+			P2PNATType:        p2p.NATSymmetric,
+		}, false)
+		out := buf.String()
+		for _, want := range []string{
+			"直连加速   : 仅局域网 (lan_only)",
+			"活跃直连   : 1 台设备",
+			"NAT 类型   : 对称 NAT (symmetric)",
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("expected human status output to contain %q, got:\n%s", want, out)
+			}
+		}
+		if strings.Contains(out, "STUN 节点") {
+			t.Fatalf("did not expect STUN node line when P2PSTUNServer is empty:\n%s", out)
+		}
+	})
+
+	t.Run("human_off_omits_p2p_runtime_lines", func(t *testing.T) {
+		var buf bytes.Buffer
+		writeRelayStatusOutput(&buf, RelayStatusSnapshot{
+			Enabled:   true,
+			Connected: true,
+			P2PMode:   string(p2p.ModeOff),
+		}, false)
+		out := buf.String()
+		if !strings.Contains(out, "直连加速   : 已关闭 (off)") {
+			t.Fatalf("expected off label, got:\n%s", out)
+		}
+		for _, unwanted := range []string{"活跃直连", "NAT 类型", "STUN 节点"} {
+			if strings.Contains(out, unwanted) {
+				t.Fatalf("did not expect %q when P2P is off and idle:\n%s", unwanted, out)
+			}
+		}
+	})
+
+	t.Run("json_output_and_omitempty_compatibility", func(t *testing.T) {
+		var buf bytes.Buffer
+		writeRelayStatusOutput(&buf, RelayStatusSnapshot{
+			Enabled:           true,
+			Connected:         true,
+			RelayURL:          "wss://relay.example.test/v1",
+			ActiveSessions:    1,
+			ActiveP2PSessions: 2,
+			P2PMode:           string(p2p.ModeAuto),
+			P2PNATType:        p2p.NATCone,
+			P2PSTUNServer:     "stun.chat.bilibili.com:3478",
+			DevicesCount:      2,
+		}, true)
+		var decoded map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &decoded); err != nil {
+			t.Fatalf("unmarshal status JSON: %v\n%s", err, buf.String())
+		}
+		if decoded["p2p_mode"] != "auto" || decoded["p2p_nat_type"] != "cone" ||
+			decoded["p2p_stun_server"] != "stun.chat.bilibili.com:3478" || decoded["active_p2p_sessions"] != float64(2) {
+			t.Fatalf("unexpected JSON P2P fields: %+v", decoded)
+		}
+
+		// Empty optional fields must be omitted for backwards compatibility.
+		buf.Reset()
+		writeRelayStatusOutput(&buf, RelayStatusSnapshot{
+			Enabled:   false,
+			Connected: false,
+			P2PMode:   string(p2p.ModeOff),
+		}, true)
+		var minDecoded map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &minDecoded); err != nil {
+			t.Fatalf("unmarshal minimal JSON: %v", err)
+		}
+		for _, key := range []string{"active_p2p_sessions", "p2p_nat_type", "p2p_stun_server"} {
+			if _, exists := minDecoded[key]; exists {
+				t.Fatalf("expected optional key %q to be omitted when empty, got %+v", key, minDecoded)
+			}
+		}
+	})
+
+	t.Run("env_p2p_mode_fallback", func(t *testing.T) {
+		t.Setenv("IFLYTERM_P2P_MODE", "")
+		if got := configuredP2PModeFromEnv(); got != p2p.ModeAuto {
+			t.Fatalf("empty env expected auto, got %q", got)
+		}
+		t.Setenv("IFLYTERM_P2P_MODE", "lan_only")
+		if got := configuredP2PModeFromEnv(); got != p2p.ModeLANOnly {
+			t.Fatalf("lan_only env expected lan_only, got %q", got)
+		}
+		t.Setenv("IFLYTERM_P2P_MODE", "OFF")
+		if got := configuredP2PModeFromEnv(); got != p2p.ModeOff {
+			t.Fatalf("OFF env expected off, got %q", got)
+		}
+		t.Setenv("IFLYTERM_P2P_MODE", "invalid")
+		if got := configuredP2PModeFromEnv(); got != p2p.ModeAuto {
+			t.Fatalf("invalid env expected auto fallback, got %q", got)
+		}
+	})
+}
+
+func TestRelayManagerStatusRecordsSTUNServerAndNATType(t *testing.T) {
+	mgr, _ := newTestP2PRelayManager(t)
+	_, dev := addTestAuthorizedDevice(t, mgr, "status_stun_dev")
+	_, relayHandler, _ := newTestRelayHTTPStack(t, mgr)
+	mgr.p2pCooldown = 0
+	mgr.p2pPunchTimeout = 400 * time.Millisecond
+	mgr.p2pBindIP = "127.0.0.1"
+	mgr.p2pLocalCandsFn = func(port int) []p2p.Candidate {
+		return []p2p.Candidate{{Type: p2p.CandidateLAN, IP: "192.168.70.10", Port: port, Prio: 190}}
+	}
+
+	stun1 := startMockSTUNServer(t, func(from *net.UDPAddr) *net.UDPAddr {
+		return &net.UDPAddr{IP: net.ParseIP("203.0.113.20").To4(), Port: from.Port}
+	})
+	stun2 := startMockSTUNServer(t, func(from *net.UDPAddr) *net.UDPAddr {
+		return &net.UDPAddr{IP: net.ParseIP("203.0.113.20").To4(), Port: from.Port}
+	})
+	mgr.p2pSTUNServersOverride = []string{stun1.addr, stun2.addr}
+	mgr.p2pSTUNOpts = &p2p.STUNRaceOptions{
+		Deadline:          1500 * time.Millisecond,
+		Grace:             150 * time.Millisecond,
+		AllowLocalForTest: true,
+	}
+
+	negReq := makeTestNegotiateReq(t, "192.168.70.20", 54000)
+	negReq.Mode = p2p.ModeAuto
+	body, _ := json.Marshal(negReq)
+	req := httptest.NewRequest(http.MethodPost, "http://"+p2p.SignalHost+p2p.SignalPath, bytes.NewReader(body))
+	req.Host = p2p.SignalHost
+	req = withRelayCtx(req, RelayAuthContext{
+		DeviceID:  dev.DeviceID,
+		DeviceFP:  dev.DeviceFP,
+		Transport: RelayTransportRelay,
+	})
+	rec := httptest.NewRecorder()
+	relayHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("negotiate failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	snap := mgr.Status()
+	if snap.P2PMode != string(p2p.ModeAuto) || snap.P2PNATType != p2p.NATCone {
+		t.Fatalf("unexpected P2P status snapshot: %+v", snap)
+	}
+	if snap.P2PSTUNServer != stun1.addr && snap.P2PSTUNServer != stun2.addr {
+		t.Fatalf("expected P2PSTUNServer to be one of mock STUN servers (%s or %s), got %q", stun1.addr, stun2.addr, snap.P2PSTUNServer)
+	}
+
+	// When P2PMode is off, Status() must suppress cached NATType and STUNServer.
+	t.Setenv("IFLYTERM_P2P_MODE", "off")
+	offSnap := mgr.Status()
+	if offSnap.P2PMode != string(p2p.ModeOff) || offSnap.P2PNATType != "" || offSnap.P2PSTUNServer != "" {
+		t.Fatalf("expected empty P2PNATType/P2PSTUNServer when mode=off, got %+v", offSnap)
+	}
+	t.Setenv("IFLYTERM_P2P_MODE", "auto")
+
+	// closeAllActiveSessions() must clear cached NATType and STUNServer under authMu.
+	mgr.closeAllActiveSessions()
+	clearedSnap := mgr.Status()
+	if clearedSnap.P2PNATType != "" || clearedSnap.P2PSTUNServer != "" {
+		t.Fatalf("expected closeAllActiveSessions to clear P2PNATType/P2PSTUNServer, got %+v", clearedSnap)
 	}
 }

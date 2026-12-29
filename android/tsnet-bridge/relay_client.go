@@ -43,6 +43,7 @@ type statusSnapshot struct {
 	P2PRTTMs      int64  `json:"p2p_rtt_ms"`                // P2P 1-RTT probe RTT in ms when active, else 0
 	P2PNATType    string `json:"p2p_nat_type,omitempty"`    // "" | "cone" | "symmetric" | "unknown"
 	P2PSTUNServer string `json:"p2p_stun_server,omitempty"` // winning STUN server host:port when discovered
+	P2PMode       string `json:"p2p_mode,omitempty"`        // "" | "auto" | "lan_only" | "off"
 	LastError     string `json:"last_error"`
 	LastLog       string `json:"last_log"`
 }
@@ -111,9 +112,14 @@ type relayTunnelManager struct {
 	p2pBackoffUntil    time.Time
 	p2pShortLivedCount int
 	p2pFailureCount    int
-	p2pNetFingerprint  string
-	p2pDroppedCh       chan struct{}
-	relayStreamTracker *relayStreamTracker
+	p2pNetFingerprint   string
+	p2pDroppedCh        chan struct{}
+	p2pForeground       bool
+	p2pBGSince          time.Time
+	p2pInDeepBackground bool
+	p2pBGTimer          *time.Timer
+	p2pBGTimerGen       uint64
+	relayStreamTracker  *relayStreamTracker
 	relayHTTPTr        *http.Transport
 	p2pHTTPTr          *http.Transport
 
@@ -125,7 +131,9 @@ type relayTunnelManager struct {
 
 func newRelayTunnelManager(cfg relayClientConfig, id *relayIdentity, tr *http.Transport, gen uint64, onStatus func(uint64, func(*statusSnapshot))) *relayTunnelManager {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &relayTunnelManager{
+	timing := defaultP2PTimings()
+	fg, bgSince := getDefaultForeground()
+	m := &relayTunnelManager{
 		cfg:            cfg,
 		id:             id,
 		transport:      tr,
@@ -138,10 +146,26 @@ func newRelayTunnelManager(cfg relayClientConfig, id *relayIdentity, tr *http.Tr
 		pokeCh:         make(chan struct{}, 1),
 		p2pMode:        resolveP2PMode(cfg.P2PMode),
 		p2pSTUNServers: resolveSTUNServers(cfg.STUNServers),
-		p2pTiming:      defaultP2PTimings(),
+		p2pTiming:      timing,
 		p2pPath:        p2p.TransportRelay,
 		p2pDroppedCh:   make(chan struct{}, 1),
+		p2pForeground:  fg,
+		p2pBGSince:     bgSince,
 	}
+	if !fg {
+		elapsed := time.Since(bgSince)
+		if timing.BackgroundGracePeriod <= 0 || elapsed >= timing.BackgroundGracePeriod {
+			m.p2pInDeepBackground = true
+		} else {
+			rem := timing.BackgroundGracePeriod - elapsed
+			m.p2pBGTimerGen++
+			tGen := m.p2pBGTimerGen
+			m.p2pBGTimer = time.AfterFunc(rem, func() {
+				m.onBackgroundGraceExpired(tGen)
+			})
+		}
+	}
+	return m
 }
 
 func (m *relayTunnelManager) Start() {
@@ -209,6 +233,11 @@ func (m *relayTunnelManager) Close() {
 	m.p2pRTTMs = 0
 	m.p2pNATType = ""
 	m.p2pSTUNServer = ""
+	m.p2pBGTimerGen++
+	if m.p2pBGTimer != nil {
+		m.p2pBGTimer.Stop()
+		m.p2pBGTimer = nil
+	}
 	m.broadcastStateLocked()
 	m.mu.Unlock()
 
@@ -701,9 +730,11 @@ func (m *relayTunnelManager) maintainLoop() {
 			return
 		}
 		p2pActive := m.hasActiveP2P()
+		curP2PMode := string(m.P2PMode())
 		m.notifyStatus(func(s *statusSnapshot) {
 			s.State = "running"
 			s.LastError = ""
+			s.P2PMode = curP2PMode
 			if !p2pActive && s.TransportPath != string(p2p.TransportLANP2P) && s.TransportPath != string(p2p.TransportWANP2P) {
 				s.RTTMs = rttMs
 				s.TransportPath = string(p2p.TransportRelay)
