@@ -1,14 +1,23 @@
 package io.qzz.ifly.agychat.voice
 
 import android.Manifest
+import android.animation.ObjectAnimator
+import android.animation.PropertyValuesHolder
+import android.animation.ValueAnimator
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
+import android.view.animation.AccelerateDecelerateInterpolator
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -18,7 +27,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
-import com.google.android.material.button.MaterialButton
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import io.qzz.ifly.agychat.R
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -26,10 +39,18 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 /**
- * Hands-free, walking & direct-call voice screen (default codename: 9527, user-customizable).
+ * WeChat / Doubao inspired full-screen dark immersive voice call screen.
+ *
+ * Layout:
+ * - Minimal top bar: minimize button, assistant codename + live call timer + status dot,
+ *   voice selector pill & settings icon.
+ * - Centerpiece: animated breathing voice orb + clean real-time transcript stream + floating live caption.
+ * - Bottom classic 3-button call dock: Microphone (Mute/Unmute) · Hang Up (Red) · Speaker/Earpiece.
  */
 class VoiceCallActivity : AppCompatActivity() {
 
@@ -40,32 +61,54 @@ class VoiceCallActivity : AppCompatActivity() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
+    private lateinit var rootLayout: LinearLayout
+    private lateinit var topBar: LinearLayout
+    private lateinit var bottomDock: LinearLayout
+
     private lateinit var headerTitleText: TextView
+    private lateinit var callTimerText: TextView
     private lateinit var focusSessionBadge: TextView
-    private lateinit var voicePickerBtn: MaterialButton
-    private lateinit var modeBrainstormBtn: MaterialButton
-    private lateinit var modeHandsfreeBtn: MaterialButton
-    private lateinit var statusBadgeText: TextView
-    private lateinit var liveCaptionText: TextView
-    private lateinit var commitBufferBar: ProgressBar
+    private lateinit var voicePickerPill: TextView
+
+    private lateinit var orbOuterGlow: View
+    private lateinit var orbInnerCircle: FrameLayout
+    private lateinit var orbCenterText: TextView
+    private lateinit var statusLineText: TextView
+    private var orbAnimator: ObjectAnimator? = null
+    private var lastOrbPhase: VoiceSessionService.Phase? = null
+
     private lateinit var transcriptScroll: ScrollView
     private lateinit var transcriptContainer: LinearLayout
+    private lateinit var liveCaptionCard: LinearLayout
+    private lateinit var liveCaptionText: TextView
+    private lateinit var commitBufferBar: ProgressBar
 
     private lateinit var dispatchCard: LinearLayout
     private lateinit var dispatchTitle: TextView
     private lateinit var dispatchBody: TextView
     private lateinit var dispatchCountdownText: TextView
-    private lateinit var dispatchConfirmBtn: MaterialButton
-    private lateinit var dispatchQueueBtn: MaterialButton
-    private lateinit var dispatchCancelBtn: MaterialButton
+    private lateinit var dispatchConfirmBtn: TextView
+    private lateinit var dispatchQueueBtn: TextView
+    private lateinit var dispatchCancelBtn: TextView
 
-    private lateinit var retryFailedBtn: MaterialButton
-    private lateinit var primaryActionBtn: MaterialButton
-    private lateinit var pauseBtn: MaterialButton
-    private lateinit var hangupBtn: MaterialButton
+    private lateinit var retryFailedPill: TextView
+    private lateinit var quickInterruptPill: TextView
+    private lateinit var modeBrainstormPill: TextView
+    private lateinit var modeHandsfreePill: TextView
+    private lateinit var newTopicPill: TextView
+
+    private lateinit var micBtnCircle: FrameLayout
+    private lateinit var micBtnIcon: ImageView
+    private lateinit var micBtnLabel: TextView
+    private lateinit var hangupBtnCircle: FrameLayout
+    private lateinit var hangupBtnLabel: TextView
+    private lateinit var speakerBtnCircle: FrameLayout
+    private lateinit var speakerBtnIcon: ImageView
+    private lateinit var speakerBtnLabel: TextView
 
     private var lastMediaKeyDownAtMs: Long = 0L
     private var pendingSingleTapJob: Job? = null
+    private var timerTickerJob: Job? = null
     private var lastRenderedEntries: List<VoiceSessionService.TranscriptEntry> = emptyList()
     private var lastRenderedAssistantName: String = ""
     private var pendingFocusWtPid: Long = 0L
@@ -85,14 +128,20 @@ class VoiceCallActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+
         pendingFocusWtPid = intent.getLongExtra(EXTRA_FOCUS_WT_PID, 0L)
         pendingFocusTitle = intent.getStringExtra(EXTRA_FOCUS_TITLE).orEmpty().trim()
-        val assistantName = VoiceModelPluginStore.getAssistantName(this)
-        title = "$assistantName 语音通话"
-        supportActionBar?.setDisplayHomeAsUpEnabled(true)
 
-        buildUi()
+        buildImmersiveCallUi()
         observeServiceState()
+        startCallTimerTicker()
 
         if (!VoiceModelPluginStore.hasAnyInstalledPack(this)) {
             Toast.makeText(this, "请先下载端侧开源语音模型包", Toast.LENGTH_SHORT).show()
@@ -104,7 +153,6 @@ class VoiceCallActivity : AppCompatActivity() {
         if (!VoiceSessionService.isRunning()) {
             requestPermissionsAndStart()
         } else if (pendingFocusWtPid > 0L) {
-            // Already running: smoothly update bound focus conversation
             startVoiceServiceIfReady()
         }
     }
@@ -113,8 +161,9 @@ class VoiceCallActivity : AppCompatActivity() {
         super.onResume()
         val name = VoiceModelPluginStore.getAssistantName(this)
         val voiceOpt = VoiceModelPluginStore.getTtsVoiceOption(this)
-        headerTitleText.text = "$name 语音通话"
-        voicePickerBtn.text = voiceOpt.shortLabel
+        headerTitleText.text = name
+        orbCenterText.text = name.take(4)
+        voicePickerPill.text = "${voiceOpt.shortLabel} ▾"
         if (VoiceSessionService.isRunning()) {
             VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
         }
@@ -134,12 +183,10 @@ class VoiceCallActivity : AppCompatActivity() {
         }
     }
 
-    override fun onSupportNavigateUp(): Boolean {
-        finish()
-        return true
-    }
-
     override fun onDestroy() {
+        orbAnimator?.cancel()
+        orbAnimator = null
+        timerTickerJob?.cancel()
         scope.cancel()
         super.onDestroy()
     }
@@ -200,216 +247,126 @@ class VoiceCallActivity : AppCompatActivity() {
         val curId = VoiceModelPluginStore.getTtsVoice(this)
         val checked = options.indexOfFirst { it.id == curId }.coerceAtLeast(0)
         AlertDialog.Builder(this)
-            .setTitle("切换语音播报音色")
+            .setTitle("切换语音音色")
             .setSingleChoiceItems(labels, checked) { dlg, which ->
                 val chosen = options[which]
                 VoiceModelPluginStore.setTtsVoice(this, chosen.id)
-                voicePickerBtn.text = chosen.shortLabel
+                voicePickerPill.text = "${chosen.shortLabel} ▾"
                 if (VoiceSessionService.isRunning()) {
                     VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
                 }
-                Toast.makeText(this, "已切换音色：${chosen.shortLabel}", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "已切换：${chosen.shortLabel}", Toast.LENGTH_SHORT).show()
                 dlg.dismiss()
             }
             .setNegativeButton("取消", null)
             .show()
     }
 
-    private fun buildUi() {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            fitsSystemWindows = true
-            setPadding(dp(14), dp(10), dp(14), dp(16))
-        }
-
+    private fun buildImmersiveCallUi() {
         val assistantName = VoiceModelPluginStore.getAssistantName(this)
         val voiceOpt = VoiceModelPluginStore.getTtsVoiceOption(this)
 
-        // Top bar (Theme.AgyChat is NoActionBar)
-        val topBar = LinearLayout(this).apply {
+        rootLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(0xFF0A1120.toInt(), 0xFF101C33.toInt(), 0xFF080D18.toInt())
+            )
+        }
+
+        // --- 1. Minimal Top Bar ---
+        topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(6))
+            setPadding(dp(16), dp(12), dp(16), dp(8))
         }
-        topBar.addView(MaterialButton(this).apply {
-            text = "←"
+        val minimizeBtn = TextView(this).apply {
+            text = "⌄"
+            textSize = 22f
+            setTextColor(0xFFE2E8F0.toInt())
+            gravity = Gravity.CENTER
+            background = pillBg(0x1FFFFFFF, dp(20).toFloat())
+            contentDescription = "收起后台继续通话"
             setOnClickListener { finish() }
-        })
-        headerTitleText = TextView(this).apply {
-            text = "$assistantName 语音通话"
-            textSize = 17f
-            setTypeface(typeface, Typeface.BOLD)
-            setPadding(dp(8), 0, dp(4), 0)
         }
-        topBar.addView(headerTitleText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        voicePickerBtn = MaterialButton(this).apply {
-            text = voiceOpt.shortLabel
+        topBar.addView(minimizeBtn, LinearLayout.LayoutParams(dp(40), dp(40)))
+
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(8), 0, dp(8), 0)
+        }
+        headerTitleText = TextView(this).apply {
+            text = assistantName
+            textSize = 18f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.CENTER
+        }
+        callTimerText = TextView(this).apply {
+            text = "连接中..."
+            textSize = 12f
+            setTextColor(0xFF94A3B8.toInt())
+            gravity = Gravity.CENTER
+        }
+        titleCol.addView(headerTitleText)
+        titleCol.addView(callTimerText)
+        topBar.addView(titleCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+        voicePickerPill = TextView(this).apply {
+            text = "${voiceOpt.shortLabel} ▾"
+            textSize = 11.5f
+            setTextColor(0xFFE2E8F0.toInt())
+            background = pillBg(0x1FFFFFFF, dp(16).toFloat())
+            setPadding(dp(10), dp(6), dp(10), dp(6))
             setOnClickListener { showQuickVoicePicker() }
         }
-        topBar.addView(voicePickerBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-            marginEnd = dp(4)
-        })
-        topBar.addView(MaterialButton(this).apply {
-            text = "设置"
+        val settingsBtn = TextView(this).apply {
+            text = "⚙"
+            textSize = 17f
+            setTextColor(0xFFE2E8F0.toInt())
+            gravity = Gravity.CENTER
+            background = pillBg(0x1FFFFFFF, dp(18).toFloat())
+            contentDescription = "语音设置"
             setOnClickListener {
                 startActivity(Intent(this@VoiceCallActivity, VoicePluginSettingsActivity::class.java))
             }
+        }
+        topBar.addView(voicePickerPill, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            marginEnd = dp(6)
         })
-        root.addView(topBar)
+        topBar.addView(settingsBtn, LinearLayout.LayoutParams(dp(36), dp(36)))
+        rootLayout.addView(topBar)
 
-        // Optional focused session badge
+        // Optional bound conversation pill
         focusSessionBadge = TextView(this).apply {
-            textSize = 12f
+            textSize = 11.5f
+            setTextColor(0xFF6EE7B7.toInt())
+            background = pillBg(0x2210B981, dp(14).toFloat(), strokeColor = 0x4410B981)
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             visibility = View.GONE
-            setPadding(dp(10), dp(4), dp(10), dp(4))
-            setBackgroundColor(0x1410B981)
         }
-        root.addView(focusSessionBadge, lp(bottom = 6))
-
-        // Top mode toggle + utilities row
-        val modeRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        modeBrainstormBtn = MaterialButton(this).apply {
-            text = "散步聊架构"
-            setOnClickListener {
-                VoiceSessionService.sendCommand(this@VoiceCallActivity, VoiceSessionService.ACTION_SET_MODE) {
-                    putExtra(VoiceSessionService.EXTRA_MODE, "brainstorm")
-                }
+        rootLayout.addView(
+            focusSessionBadge,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = dp(6)
             }
-        }
-        modeHandsfreeBtn = MaterialButton(this).apply {
-            text = "开车免手"
-            setOnClickListener {
-                VoiceSessionService.sendCommand(this@VoiceCallActivity, VoiceSessionService.ACTION_SET_MODE) {
-                    putExtra(VoiceSessionService.EXTRA_MODE, "handsfree")
-                }
-            }
-        }
-        val resetBtn = MaterialButton(this).apply {
-            text = "新话题"
-            setOnClickListener {
-                VoiceSessionService.sendCommand(this@VoiceCallActivity, VoiceSessionService.ACTION_RESET_SESSION)
-            }
-        }
-        modeRow.addView(modeBrainstormBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
-        modeRow.addView(modeHandsfreeBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
-        modeRow.addView(resetBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-        root.addView(modeRow)
+        )
 
-        // Status banner
-        statusBadgeText = TextView(this).apply {
-            textSize = 13.5f
-            setTypeface(typeface, Typeface.BOLD)
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-            setBackgroundColor(0x142563EB)
-        }
-        root.addView(statusBadgeText, lp(top = 6))
-
-        // Pending dispatch confirmation card (hidden unless a draft exists)
-        dispatchCard = LinearLayout(this).apply {
+        // --- 2. Compact Animated Voice Orb + Status Line (Doubao-style) ---
+        val orbContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            setBackgroundColor(0x22F59E0B)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(4), 0, dp(8))
         }
-        dispatchTitle = TextView(this).apply {
-            textSize = 14f
-            setTypeface(typeface, Typeface.BOLD)
-        }
-        dispatchBody = TextView(this).apply {
-            textSize = 12.5f
-            setPadding(0, dp(4), 0, dp(6))
-        }
-        dispatchCountdownText = TextView(this).apply {
-            textSize = 13f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(0xFFB45309.toInt())
-            visibility = View.GONE
-        }
-        val dispatchBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        dispatchConfirmBtn = MaterialButton(this).apply {
-            text = "确认派发"
-            setOnClickListener {
-                VoiceSessionService.sendCommand(this@VoiceCallActivity, VoiceSessionService.ACTION_CONFIRM_DISPATCH) {
-                    putExtra(VoiceSessionService.EXTRA_ENQUEUE_IF_BUSY, false)
-                }
-            }
-        }
-        dispatchQueueBtn = MaterialButton(this).apply {
-            text = "忙碌时排队"
-            setOnClickListener {
-                VoiceSessionService.sendCommand(this@VoiceCallActivity, VoiceSessionService.ACTION_CONFIRM_DISPATCH) {
-                    putExtra(VoiceSessionService.EXTRA_ENQUEUE_IF_BUSY, true)
-                }
-            }
-        }
-        dispatchCancelBtn = MaterialButton(this).apply {
-            text = "取消"
-            setOnClickListener {
-                VoiceSessionService.sendCommand(this@VoiceCallActivity, VoiceSessionService.ACTION_CANCEL_DISPATCH)
-            }
-        }
-        dispatchBtnRow.addView(dispatchConfirmBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
-        dispatchBtnRow.addView(dispatchQueueBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
-        dispatchBtnRow.addView(dispatchCancelBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-        dispatchCard.addView(dispatchTitle)
-        dispatchCard.addView(dispatchBody)
-        dispatchCard.addView(dispatchCountdownText)
-        dispatchCard.addView(dispatchBtnRow, lp(top = 4))
-        root.addView(dispatchCard, lp(top = 8))
-
-        // Transcript area
-        transcriptContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(6), 0, dp(6))
-        }
-        transcriptScroll = ScrollView(this).apply {
-            addView(transcriptContainer)
-        }
-        root.addView(transcriptScroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply {
-            topMargin = dp(8)
-            bottomMargin = dp(8)
-        })
-
-        // Live streaming ASR caption + anti-early-send commit buffer bar
-        liveCaptionText = TextView(this).apply {
-            textSize = 15f
-            hint = "请直接开口说话，停顿思考不会误发..."
-            setPadding(dp(12), dp(10), dp(12), dp(8))
-            setBackgroundColor(0x1210B981)
-        }
-        commitBufferBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
-            progress = 0
-        }
-        root.addView(liveCaptionText)
-        root.addView(commitBufferBar, lp(top = 3, bottom = 6))
-
-        retryFailedBtn = MaterialButton(this).apply {
-            text = "重试刚才因网络波动中断的那一轮"
-            visibility = View.GONE
-            setOnClickListener {
-                VoiceSessionService.sendCommand(this@VoiceCallActivity, VoiceSessionService.ACTION_RETRY_FAILED_TURN)
-            }
-        }
-        root.addView(retryFailedBtn, lp(bottom = 6))
-
-        // Bottom blind-friendly giant controls
-        val bottomRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        pauseBtn = MaterialButton(this).apply {
-            text = "暂停"
-            setOnClickListener {
-                VoiceSessionService.sendCommand(this@VoiceCallActivity, VoiceSessionService.ACTION_TOGGLE_PAUSE)
-            }
-        }
-        primaryActionBtn = MaterialButton(this).apply {
-            text = "立即发送 / 打断"
-            minimumHeight = dp(56)
+        val orbStack = FrameLayout(this).apply {
+            isClickable = true
+            isFocusable = true
             setOnClickListener {
                 if (!VoiceSessionService.isRunning()) {
                     requestPermissionsAndStart()
@@ -418,73 +375,426 @@ class VoiceCallActivity : AppCompatActivity() {
                 }
             }
         }
-        hangupBtn = MaterialButton(this).apply {
-            text = "挂断"
-            setOnClickListener {
-                VoiceSessionService.sendCommand(this@VoiceCallActivity, VoiceSessionService.ACTION_STOP)
-                finish()
+        orbOuterGlow = View(this).apply {
+            background = circleGradient(0x4438BDF8, 0x0538BDF8)
+        }
+        orbInnerCircle = FrameLayout(this).apply {
+            background = circleGradient(0xFF2563EB.toInt(), 0xFF0EA5E9.toInt())
+        }
+        orbCenterText = TextView(this).apply {
+            text = assistantName.take(4)
+            textSize = 16f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+        }
+        orbInnerCircle.addView(orbCenterText, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        orbStack.addView(orbOuterGlow, FrameLayout.LayoutParams(dp(92), dp(92), Gravity.CENTER))
+        orbStack.addView(orbInnerCircle, FrameLayout.LayoutParams(dp(64), dp(64), Gravity.CENTER))
+        orbContainer.addView(orbStack, LinearLayout.LayoutParams(dp(96), dp(96)))
+
+        statusLineText = TextView(this).apply {
+            text = "正在连接..."
+            textSize = 13f
+            setTextColor(0xFFCBD5E1.toInt())
+            gravity = Gravity.CENTER
+            setPadding(dp(20), dp(4), dp(20), 0)
+        }
+        orbContainer.addView(statusLineText)
+        rootLayout.addView(orbContainer)
+
+        // --- 3. Pending Dispatch Confirmation Card (hidden unless a draft exists) ---
+        dispatchCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            background = pillBg(0x28F59E0B, dp(16).toFloat(), strokeColor = 0x66FBBF24)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        dispatchTitle = TextView(this).apply {
+            textSize = 13.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(0xFFFDE68A.toInt())
+        }
+        dispatchBody = TextView(this).apply {
+            textSize = 12.5f
+            setTextColor(0xFFF8FAFC.toInt())
+            setLineSpacing(0f, 1.25f)
+            setPadding(0, dp(4), 0, dp(8))
+        }
+        dispatchCountdownText = TextView(this).apply {
+            textSize = 12.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(0xFFFBBF24.toInt())
+            visibility = View.GONE
+            setPadding(0, 0, 0, dp(6))
+        }
+        val dispatchBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        dispatchConfirmBtn = createActionChip("确认派发", 0xFF10B981.toInt(), Color.WHITE) {
+            VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_CONFIRM_DISPATCH) {
+                putExtra(VoiceSessionService.EXTRA_ENQUEUE_IF_BUSY, false)
             }
         }
-        bottomRow.addView(pauseBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(52)).apply { marginEnd = dp(6) })
-        bottomRow.addView(primaryActionBtn, LinearLayout.LayoutParams(0, dp(56), 1f).apply { marginEnd = dp(6) })
-        bottomRow.addView(hangupBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(52)))
-        root.addView(bottomRow)
+        dispatchQueueBtn = createActionChip("忙碌排队", 0x33FFFFFF, Color.WHITE) {
+            VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_CONFIRM_DISPATCH) {
+                putExtra(VoiceSessionService.EXTRA_ENQUEUE_IF_BUSY, true)
+            }
+        }
+        dispatchCancelBtn = createActionChip("取消", 0x26EF4444, 0xFFFCA5A5.toInt()) {
+            VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_CANCEL_DISPATCH)
+        }
+        dispatchBtnRow.addView(dispatchConfirmBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        dispatchBtnRow.addView(dispatchQueueBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        dispatchBtnRow.addView(dispatchCancelBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        dispatchCard.addView(dispatchTitle)
+        dispatchCard.addView(dispatchBody)
+        dispatchCard.addView(dispatchCountdownText)
+        dispatchCard.addView(dispatchBtnRow)
+        rootLayout.addView(
+            dispatchCard,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(dp(16), 0, dp(16), dp(8))
+            }
+        )
 
-        setContentView(root)
+        // --- 4. Clean Main Transcript Area ---
+        transcriptContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(6), dp(18), dp(12))
+        }
+        transcriptScroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(transcriptContainer)
+        }
+        rootLayout.addView(transcriptScroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        // Floating Live ASR Caption + subtle buffer bar
+        liveCaptionCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = pillBg(0x18FFFFFF, dp(14).toFloat(), strokeColor = 0x24FFFFFF)
+            setPadding(dp(14), dp(10), dp(14), dp(8))
+        }
+        liveCaptionText = TextView(this).apply {
+            textSize = 14.5f
+            setTextColor(0xFFF1F5F9.toInt())
+            setHintTextColor(0xFF64748B.toInt())
+            hint = "直接开口说话，停顿思考不会打断..."
+        }
+        commitBufferBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            progressDrawable.setTint(0xFF34D399.toInt())
+        }
+        liveCaptionCard.addView(liveCaptionText)
+        liveCaptionCard.addView(commitBufferBar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(3)).apply {
+            topMargin = dp(6)
+        })
+        rootLayout.addView(
+            liveCaptionCard,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(dp(16), dp(4), dp(16), dp(8))
+            }
+        )
+
+        // Retry or quick interrupt contextual pills
+        val ctxRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(dp(16), 0, dp(16), dp(6))
+        }
+        retryFailedPill = createActionChip("↻ 重试刚才中断的对话", 0x33F59E0B, 0xFFFDE68A.toInt()) {
+            VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_RETRY_FAILED_TURN)
+        }.apply { visibility = View.GONE }
+        quickInterruptPill = createActionChip("立即发送", 0x2E38BDF8, 0xFFBAE6FD.toInt()) {
+            VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_SEND_NOW)
+        }.apply { visibility = View.GONE }
+        ctxRow.addView(retryFailedPill, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            marginEnd = dp(8)
+        })
+        ctxRow.addView(quickInterruptPill)
+        rootLayout.addView(ctxRow)
+
+        // Subtle Mode Switch Row (above bottom dock)
+        val modeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(dp(16), 0, dp(16), dp(14))
+        }
+        modeBrainstormPill = createModePill("散步聊架构") {
+            VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_SET_MODE) {
+                putExtra(VoiceSessionService.EXTRA_MODE, "brainstorm")
+            }
+        }
+        modeHandsfreePill = createModePill("开车免手") {
+            VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_SET_MODE) {
+                putExtra(VoiceSessionService.EXTRA_MODE, "handsfree")
+            }
+        }
+        newTopicPill = createModePill("新话题") {
+            VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_RESET_SESSION)
+        }
+        modeRow.addView(modeBrainstormPill, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(8) })
+        modeRow.addView(modeHandsfreePill, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(8) })
+        modeRow.addView(newTopicPill)
+        rootLayout.addView(modeRow)
+
+        // --- 5. Bottom WeChat / Doubao 3-Button Call Dock ---
+        bottomDock = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(dp(24), dp(4), dp(24), dp(26))
+        }
+
+        // Left: Mic Mute / Unmute
+        val micCol = createDockColumn()
+        micBtnCircle = FrameLayout(this).apply {
+            background = circleBg(0x29FFFFFF)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                VoiceSessionService.sendCommand(this@VoiceCallActivity, VoiceSessionService.ACTION_TOGGLE_PAUSE)
+            }
+        }
+        micBtnIcon = ImageView(this).apply {
+            setImageResource(R.drawable.ic_call_mic_on)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+        }
+        micBtnCircle.addView(micBtnIcon, FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER))
+        micBtnLabel = createDockLabel("麦克风已开")
+        micCol.addView(micBtnCircle, LinearLayout.LayoutParams(dp(62), dp(62)))
+        micCol.addView(micBtnLabel, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) })
+
+        // Center: Red Hang Up (or Re-dial when idle)
+        val hangupCol = createDockColumn()
+        hangupBtnCircle = FrameLayout(this).apply {
+            background = circleBg(0xFFEF4444.toInt())
+            elevation = dp(6).toFloat()
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                if (!VoiceSessionService.isRunning()) {
+                    requestPermissionsAndStart()
+                } else {
+                    VoiceSessionService.sendCommand(this@VoiceCallActivity, VoiceSessionService.ACTION_STOP)
+                    finish()
+                }
+            }
+        }
+        val hangupIcon = ImageView(this).apply {
+            setImageResource(R.drawable.ic_call_hangup)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+        }
+        hangupBtnCircle.addView(hangupIcon, FrameLayout.LayoutParams(dp(32), dp(32), Gravity.CENTER))
+        hangupBtnLabel = createDockLabel("挂断")
+        hangupCol.addView(hangupBtnCircle, LinearLayout.LayoutParams(dp(72), dp(72)))
+        hangupCol.addView(hangupBtnLabel, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) })
+
+        // Right: Speaker / Earpiece Toggle
+        val speakerCol = createDockColumn()
+        speakerBtnCircle = FrameLayout(this).apply {
+            background = circleBg(Color.WHITE)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                VoiceSessionService.sendCommand(this@VoiceCallActivity, VoiceSessionService.ACTION_TOGGLE_SPEAKER)
+            }
+        }
+        speakerBtnIcon = ImageView(this).apply {
+            setImageResource(R.drawable.ic_call_speaker_on)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+        }
+        speakerBtnCircle.addView(speakerBtnIcon, FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER))
+        speakerBtnLabel = createDockLabel("扬声器已开")
+        speakerCol.addView(speakerBtnCircle, LinearLayout.LayoutParams(dp(62), dp(62)))
+        speakerCol.addView(speakerBtnLabel, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) })
+
+        bottomDock.addView(micCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        bottomDock.addView(hangupCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        bottomDock.addView(speakerCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        rootLayout.addView(bottomDock)
+
+        // Apply edge-to-edge insets cleanly
+        val baseTopPad = topBar.paddingTop
+        val baseBottomPad = bottomDock.paddingBottom
+        ViewCompat.setOnApplyWindowInsetsListener(rootLayout) { _, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            topBar.setPadding(topBar.paddingLeft, baseTopPad + bars.top, topBar.paddingRight, topBar.paddingBottom)
+            bottomDock.setPadding(bottomDock.paddingLeft, bottomDock.paddingTop, bottomDock.paddingRight, baseBottomPad + bars.bottom)
+            WindowInsetsCompat.CONSUMED
+        }
+
+        setContentView(rootLayout)
+        ViewCompat.requestApplyInsets(rootLayout)
     }
+
+    private fun startCallTimerTicker() {
+        timerTickerJob?.cancel()
+        timerTickerJob = scope.launch {
+            while (isActive) {
+                val st = VoiceSessionService.state.value
+                if (st.running && st.startedAtMs > 0L) {
+                    val elapsedSec = ((System.currentTimeMillis() - st.startedAtMs) / 1000L).coerceAtLeast(0L)
+                    val mm = elapsedSec / 60L
+                    val ss = elapsedSec % 60L
+                    val phaseTag = when (st.phase) {
+                        VoiceSessionService.Phase.INITIALIZING -> "连接中"
+                        VoiceSessionService.Phase.LISTENING -> "聆听中"
+                        VoiceSessionService.Phase.BUFFERING_SEND -> "即将发送"
+                        VoiceSessionService.Phase.THINKING -> "思考中"
+                        VoiceSessionService.Phase.SPEAKING -> "讲话中"
+                        VoiceSessionService.Phase.PAUSED -> "已静音"
+                        VoiceSessionService.Phase.ERROR -> "异常"
+                        VoiceSessionService.Phase.IDLE -> "已挂断"
+                    }
+                    callTimerText.text = String.format(Locale.US, "%s · %02d:%02d", phaseTag, mm, ss)
+                } else {
+                    callTimerText.text = if (st.phase == VoiceSessionService.Phase.ERROR) "连接异常" else "未在通话"
+                }
+                delay(1000L)
+            }
+        }
+    }
+
+    private fun updateOrbAnimation(phase: VoiceSessionService.Phase) {
+        if (lastOrbPhase == phase) return
+        lastOrbPhase = phase
+        orbAnimator?.cancel()
+        orbAnimator = null
+        orbOuterGlow.scaleX = 1f
+        orbOuterGlow.scaleY = 1f
+        orbOuterGlow.alpha = 1f
+
+        val (innerTop, innerBottom, glowStart, durationMs, scaleTo) = when (phase) {
+            VoiceSessionService.Phase.LISTENING, VoiceSessionService.Phase.BUFFERING_SEND ->
+                OrbStyle(0xFF10B981.toInt(), 0xFF059669.toInt(), 0x5510B981, 1600L, 1.18f)
+            VoiceSessionService.Phase.THINKING ->
+                OrbStyle(0xFF6366F1.toInt(), 0xFF4F46E5.toInt(), 0x55818CF8, 900L, 1.24f)
+            VoiceSessionService.Phase.SPEAKING ->
+                OrbStyle(0xFF0EA5E9.toInt(), 0xFF2563EB.toInt(), 0x6638BDF8, 650L, 1.28f)
+            VoiceSessionService.Phase.PAUSED, VoiceSessionService.Phase.IDLE ->
+                OrbStyle(0xFF475569.toInt(), 0xFF334155.toInt(), 0x22475569, 0L, 1.0f)
+            VoiceSessionService.Phase.ERROR ->
+                OrbStyle(0xFFDC2626.toInt(), 0xFF991B1B.toInt(), 0x44EF4444, 0L, 1.0f)
+            VoiceSessionService.Phase.INITIALIZING ->
+                OrbStyle(0xFF3B82F6.toInt(), 0xFF1D4ED8.toInt(), 0x443B82F6, 1200L, 1.15f)
+        }
+        orbInnerCircle.background = circleGradient(innerTop, innerBottom)
+        orbOuterGlow.background = circleGradient(glowStart, 0x00000000)
+        if (durationMs > 0L) {
+            orbAnimator = ObjectAnimator.ofPropertyValuesHolder(
+                orbOuterGlow,
+                PropertyValuesHolder.ofFloat(View.SCALE_X, 0.94f, scaleTo),
+                PropertyValuesHolder.ofFloat(View.SCALE_Y, 0.94f, scaleTo),
+                PropertyValuesHolder.ofFloat(View.ALPHA, 0.45f, 0.95f)
+            ).apply {
+                duration = durationMs
+                repeatCount = ValueAnimator.INFINITE
+                repeatMode = ValueAnimator.REVERSE
+                interpolator = AccelerateDecelerateInterpolator()
+                start()
+            }
+        }
+    }
+
+    private data class OrbStyle(
+        val innerTop: Int,
+        val innerBottom: Int,
+        val glowStart: Int,
+        val durationMs: Long,
+        val scaleTo: Float
+    )
 
     private fun observeServiceState() {
         scope.launch {
             VoiceSessionService.state.collectLatest { st ->
                 val activeName = st.assistantName.ifBlank { VoiceModelPluginStore.getAssistantName(this@VoiceCallActivity) }
-                headerTitleText.text = "$activeName 语音通话"
+                headerTitleText.text = activeName
+                orbCenterText.text = activeName.take(4)
                 if (st.ttsVoiceLabel.isNotBlank()) {
-                    voicePickerBtn.text = st.ttsVoiceLabel
+                    voicePickerPill.text = "${st.ttsVoiceLabel} ▾"
                 }
 
                 if (st.focusWtPid > 0L) {
                     focusSessionBadge.visibility = View.VISIBLE
                     val label = st.focusTitle.ifBlank { "会话 #${st.focusWtPid}" }
-                    focusSessionBadge.text = "当前关联会话：$label (PID ${st.focusWtPid})"
+                    focusSessionBadge.text = "关联会话：$label"
                 } else {
                     focusSessionBadge.visibility = View.GONE
                 }
 
-                val btBadge = if (st.bluetoothScoActive) " · 🎧 蓝牙麦" else ""
-                statusBadgeText.text = "[${st.phase.name}]$btBadge  ${st.statusHint}"
+                updateOrbAnimation(st.phase)
+                statusLineText.text = st.statusHint
 
-                modeBrainstormBtn.alpha = if (st.mode == "brainstorm") 1.0f else 0.55f
-                modeHandsfreeBtn.alpha = if (st.mode == "handsfree") 1.0f else 0.55f
+                // Mode pill highlighting
+                styleModePill(modeBrainstormPill, st.mode == "brainstorm")
+                styleModePill(modeHandsfreePill, st.mode == "handsfree")
+                styleModePill(newTopicPill, false)
 
+                // Live caption + anti-early-send bar
                 liveCaptionText.text = st.livePartialText
                 commitBufferBar.progress = (st.commitBufferProgress * 100f).toInt().coerceIn(0, 100)
-                retryFailedBtn.visibility = if (st.lastFailedTurnText.isNotBlank()) View.VISIBLE else View.GONE
+                retryFailedPill.visibility = if (st.lastFailedTurnText.isNotBlank()) View.VISIBLE else View.GONE
 
-                pauseBtn.text = if (st.phase == VoiceSessionService.Phase.PAUSED) "继续" else "暂停"
-                primaryActionBtn.text = when (st.phase) {
-                    VoiceSessionService.Phase.SPEAKING, VoiceSessionService.Phase.THINKING -> "打断并插话"
-                    VoiceSessionService.Phase.PAUSED -> "恢复收音"
-                    VoiceSessionService.Phase.IDLE -> "重新开始通话"
-                    else -> if (st.livePartialText.isNotBlank()) "立即发送" else "聆听中…"
+                when {
+                    st.phase == VoiceSessionService.Phase.SPEAKING || st.phase == VoiceSessionService.Phase.THINKING -> {
+                        quickInterruptPill.visibility = View.VISIBLE
+                        quickInterruptPill.text = "点击打断"
+                    }
+                    st.livePartialText.isNotBlank() && st.phase != VoiceSessionService.Phase.PAUSED -> {
+                        quickInterruptPill.visibility = View.VISIBLE
+                        quickInterruptPill.text = "立即发送"
+                    }
+                    else -> {
+                        quickInterruptPill.visibility = View.GONE
+                    }
                 }
 
-                // Render pending dispatch confirmation card
+                // Bottom 3-button visual states (WeChat / Doubao style)
+                val muted = st.phase == VoiceSessionService.Phase.PAUSED
+                micBtnCircle.background = circleBg(if (muted) Color.WHITE else 0x29FFFFFF)
+                micBtnIcon.setImageResource(if (muted) R.drawable.ic_call_mic_off else R.drawable.ic_call_mic_on)
+                micBtnLabel.text = if (muted) "已静音" else "麦克风已开"
+
+                if (!st.running) {
+                    hangupBtnCircle.background = circleBg(0xFF10B981.toInt())
+                    hangupBtnLabel.text = "重拨"
+                } else {
+                    hangupBtnCircle.background = circleBg(0xFFEF4444.toInt())
+                    hangupBtnLabel.text = "挂断"
+                }
+
+                when {
+                    st.bluetoothScoActive -> {
+                        speakerBtnCircle.background = circleBg(0xFF38BDF8.toInt())
+                        speakerBtnIcon.setImageResource(R.drawable.ic_call_speaker_on)
+                        speakerBtnLabel.text = "蓝牙耳麦"
+                    }
+                    st.speakerOn -> {
+                        speakerBtnCircle.background = circleBg(Color.WHITE)
+                        speakerBtnIcon.setImageResource(R.drawable.ic_call_speaker_on)
+                        speakerBtnLabel.text = "扬声器已开"
+                    }
+                    else -> {
+                        speakerBtnCircle.background = circleBg(0x29FFFFFF)
+                        speakerBtnIcon.setImageResource(R.drawable.ic_call_earpiece)
+                        speakerBtnLabel.text = "听筒"
+                    }
+                }
+
+                // Pending dispatch confirmation card
                 val d = st.pendingDispatch
                 if (d != null) {
                     dispatchCard.visibility = View.VISIBLE
                     val busyNote = if (d.targetState == "running" || d.targetState == "needs_review") {
-                        "（⚠ 当前状态：${d.targetState} ${d.targetStateReason}）"
-                    } else {
-                        "（状态：${d.targetState}）"
-                    }
-                    dispatchTitle.text = "待确认派发 → #${d.targetShortCode} ${d.targetTitle} $busyNote"
-                    val hfTip = if (st.mode == "handsfree") {
-                        "\n免手口令：请说「确认派发给 ${d.targetShortCode}」或双击耳机键（3 秒可撤销）"
+                        " · 忙碌中(${d.targetState})"
                     } else ""
-                    dispatchBody.text = "${d.summary.ifBlank { d.prompt.take(120) }}\n\n完整需求：${d.prompt.take(260)}$hfTip"
+                    dispatchTitle.text = "待确认派发 → #${d.targetShortCode} ${d.targetTitle}$busyNote"
+                    val hfTip = if (st.mode == "handsfree") {
+                        "\n口令：说「确认派发给 ${d.targetShortCode}」或双击耳机键"
+                    } else ""
+                    dispatchBody.text = "${d.summary.ifBlank { d.prompt.take(120) }}$hfTip"
                     if (st.revokeCountdownMs > 0L) {
                         dispatchCountdownText.visibility = View.VISIBLE
-                        dispatchCountdownText.text = "⏳ ${(st.revokeCountdownMs + 999) / 1000} 秒后执行派发，点击取消或说「取消」中止！"
+                        dispatchCountdownText.text = "⏳ ${(st.revokeCountdownMs + 999) / 1000} 秒后执行派发，点取消或说「取消」中止"
                     } else {
                         dispatchCountdownText.visibility = View.GONE
                     }
@@ -492,30 +802,62 @@ class VoiceCallActivity : AppCompatActivity() {
                     dispatchCard.visibility = View.GONE
                 }
 
-                // Render transcript entries ONLY when entries or assistant name changed
+                // Clean transcript bubbles (only re-render on actual changes)
                 if (st.entries != lastRenderedEntries || activeName != lastRenderedAssistantName) {
                     lastRenderedEntries = st.entries
                     lastRenderedAssistantName = activeName
                     transcriptContainer.removeAllViews()
-                    for (entry in st.entries) {
-                        val tv = TextView(this@VoiceCallActivity).apply {
-                            val prefix = when (entry.role) {
-                                "user" -> "你："
-                                "assistant" -> "$activeName："
-                                else -> "· "
-                            }
-                            text = "$prefix${entry.text}"
-                            textSize = if (entry.role == "system") 12.5f else 14.5f
-                            setPadding(dp(10), dp(7), dp(10), dp(7))
-                            setBackgroundColor(
-                                when (entry.role) {
-                                    "user" -> 0x162563EB
-                                    "assistant" -> 0x1410B981
-                                    else -> 0x1064748B
+                    if (st.entries.isEmpty()) {
+                        transcriptContainer.addView(TextView(this@VoiceCallActivity).apply {
+                            text = "你可以直接聊想法、问电脑上的会话进度，\n或者聊完让 $activeName 总结好发给电脑执行。"
+                            textSize = 14f
+                            setLineSpacing(0f, 1.4f)
+                            setTextColor(0xFF64748B.toInt())
+                            gravity = Gravity.CENTER
+                            setPadding(dp(12), dp(28), dp(12), dp(12))
+                        })
+                    } else {
+                        for (entry in st.entries) {
+                            val row = LinearLayout(this@VoiceCallActivity).apply {
+                                orientation = LinearLayout.HORIZONTAL
+                                gravity = when (entry.role) {
+                                    "user" -> Gravity.END
+                                    "assistant" -> Gravity.START
+                                    else -> Gravity.CENTER_HORIZONTAL
                                 }
+                            }
+                            val bubble = TextView(this@VoiceCallActivity).apply {
+                                text = when (entry.role) {
+                                    "user" -> entry.text
+                                    "assistant" -> entry.text
+                                    else -> entry.text
+                                }
+                                textSize = if (entry.role == "system") 12f else 15f
+                                setLineSpacing(0f, 1.32f)
+                                setTextColor(
+                                    when (entry.role) {
+                                        "user" -> Color.WHITE
+                                        "assistant" -> 0xFFF1F5F9.toInt()
+                                        else -> 0xFF94A3B8.toInt()
+                                    }
+                                )
+                                background = when (entry.role) {
+                                    "user" -> pillBg(0xCC2563EB.toInt(), dp(16).toFloat())
+                                    "assistant" -> pillBg(0x1EFFFFFF, dp(16).toFloat(), strokeColor = 0x1FFFFFFF)
+                                    else -> pillBg(0x1464748B, dp(12).toFloat())
+                                }
+                                setPadding(dp(14), dp(9), dp(14), dp(9))
+                                maxWidth = (resources.displayMetrics.widthPixels * 0.78f).toInt()
+                            }
+                            row.addView(bubble)
+                            transcriptContainer.addView(
+                                row,
+                                LinearLayout.LayoutParams(
+                                    LinearLayout.LayoutParams.MATCH_PARENT,
+                                    LinearLayout.LayoutParams.WRAP_CONTENT
+                                ).apply { bottomMargin = dp(10) }
                             )
                         }
-                        transcriptContainer.addView(tv, lp(bottom = 6))
                     }
                     transcriptScroll.post { transcriptScroll.fullScroll(View.FOCUS_DOWN) }
                 }
@@ -523,10 +865,64 @@ class VoiceCallActivity : AppCompatActivity() {
         }
     }
 
-    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
-    private fun lp(top: Int = 0, bottom: Int = 0) =
-        LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-            topMargin = dp(top)
-            bottomMargin = dp(bottom)
+    private fun createDockColumn(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER
+    }
+
+    private fun createDockLabel(text: String): TextView = TextView(this).apply {
+        this.text = text
+        textSize = 11.5f
+        setTextColor(0xFFCBD5E1.toInt())
+        gravity = Gravity.CENTER
+    }
+
+    private fun createModePill(text: String, onClick: () -> Unit): TextView = TextView(this).apply {
+        this.text = text
+        textSize = 12f
+        setPadding(dp(12), dp(6), dp(12), dp(6))
+        setOnClickListener { onClick() }
+    }
+
+    private fun styleModePill(tv: TextView, active: Boolean) {
+        if (active) {
+            tv.setTextColor(Color.WHITE)
+            tv.background = pillBg(0x3838BDF8, dp(16).toFloat(), strokeColor = 0x8838BDF8.toInt())
+        } else {
+            tv.setTextColor(0xFF94A3B8.toInt())
+            tv.background = pillBg(0x16FFFFFF, dp(16).toFloat())
         }
+    }
+
+    private fun createActionChip(text: String, bgColor: Int, textColor: Int, onClick: () -> Unit): TextView =
+        TextView(this).apply {
+            this.text = text
+            textSize = 12.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(textColor)
+            gravity = Gravity.CENTER
+            background = pillBg(bgColor, dp(16).toFloat())
+            setPadding(dp(14), dp(7), dp(14), dp(7))
+            setOnClickListener { onClick() }
+        }
+
+    private fun pillBg(fillColor: Int, radiusPx: Float, strokeColor: Int = 0): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radiusPx
+            setColor(fillColor)
+            if (strokeColor != 0) setStroke(dp(1), strokeColor)
+        }
+
+    private fun circleBg(fillColor: Int): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setColor(fillColor)
+    }
+
+    private fun circleGradient(startColor: Int, endColor: Int): GradientDrawable =
+        GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(startColor, endColor)).apply {
+            shape = GradientDrawable.OVAL
+        }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 }

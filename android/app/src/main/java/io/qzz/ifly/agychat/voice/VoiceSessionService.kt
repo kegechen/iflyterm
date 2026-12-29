@@ -106,6 +106,8 @@ class VoiceSessionService : Service() {
         val focusWtPid: Long = 0L,
         val focusTitle: String = "",
         val voiceSessionId: String = "",
+        val startedAtMs: Long = 0L,
+        val speakerOn: Boolean = true,
         val livePartialText: String = "",
         val statusHint: String = "未启动",
         val commitBufferProgress: Float = 0f, // 0..1 during 1.8s anti-early-send countdown
@@ -132,6 +134,7 @@ class VoiceSessionService : Service() {
         const val ACTION_START = "io.qzz.ifly.agychat.voice.START"
         const val ACTION_STOP = "io.qzz.ifly.agychat.voice.STOP"
         const val ACTION_TOGGLE_PAUSE = "io.qzz.ifly.agychat.voice.TOGGLE_PAUSE"
+        const val ACTION_TOGGLE_SPEAKER = "io.qzz.ifly.agychat.voice.TOGGLE_SPEAKER"
         const val ACTION_SEND_NOW = "io.qzz.ifly.agychat.voice.SEND_NOW"
         const val ACTION_SET_MODE = "io.qzz.ifly.agychat.voice.SET_MODE"
         const val ACTION_REFRESH_PREFS = "io.qzz.ifly.agychat.voice.REFRESH_PREFS"
@@ -272,6 +275,7 @@ class VoiceSessionService : Service() {
             )
             ACTION_STOP -> stopSessionAndSelf()
             ACTION_TOGGLE_PAUSE -> handleTogglePause()
+            ACTION_TOGGLE_SPEAKER -> handleToggleSpeaker()
             ACTION_SEND_NOW -> handleManualSendNow()
             ACTION_SET_MODE -> {
                 val m = intent.getStringExtra(EXTRA_MODE) ?: "brainstorm"
@@ -366,6 +370,8 @@ class VoiceSessionService : Service() {
                 focusWtPid = focusWtPid,
                 focusTitle = focusTitle,
                 voiceSessionId = voiceSessionId,
+                startedAtMs = System.currentTimeMillis(),
+                speakerOn = true,
                 statusHint = "正在唤醒 $assistantName..."
             )
         }
@@ -460,6 +466,38 @@ class VoiceSessionService : Service() {
                 )
             }
             updateNotification("已暂停收音")
+        }
+    }
+
+    private fun handleToggleSpeaker() {
+        if (_state.value.bluetoothScoActive) {
+            updateState { it.copy(statusHint = "当前正在使用蓝牙耳麦") }
+            return
+        }
+        val nextSpeaker = !_state.value.speakerOn
+        updateState {
+            it.copy(
+                speakerOn = nextSpeaker,
+                statusHint = if (nextSpeaker) "已切换为扬声器免提" else "已切换为听筒模式"
+            )
+        }
+        applyAudioOutputRoute()
+    }
+
+    private fun applyAudioOutputRoute() {
+        val am = audioManager ?: return
+        if (_state.value.bluetoothScoActive) return
+        val speaker = _state.value.speakerOn
+        runCatching {
+            if (speaker) {
+                am.mode = AudioManager.MODE_NORMAL
+                @Suppress("DEPRECATION")
+                am.isSpeakerphoneOn = true
+            } else {
+                am.mode = AudioManager.MODE_IN_COMMUNICATION
+                @Suppress("DEPRECATION")
+                am.isSpeakerphoneOn = false
+            }
         }
     }
 
@@ -951,7 +989,8 @@ class VoiceSessionService : Service() {
             if (gen != ttsGeneration.get() || stopping.get()) {
                 return true
             }
-            val usage = if (_state.value.bluetoothScoActive) {
+            val useVoiceComm = _state.value.bluetoothScoActive || !_state.value.speakerOn
+            val usage = if (useVoiceComm) {
                 AudioAttributes.USAGE_VOICE_COMMUNICATION
             } else {
                 AudioAttributes.USAGE_MEDIA
@@ -1024,7 +1063,7 @@ class VoiceSessionService : Service() {
         try {
             if (gen != ttsGeneration.get() || stopping.get()) return
             val params = Bundle().apply {
-                val stream = if (_state.value.bluetoothScoActive) {
+                val stream = if (_state.value.bluetoothScoActive || !_state.value.speakerOn) {
                     AudioManager.STREAM_VOICE_CALL
                 } else {
                     AudioManager.STREAM_MUSIC
@@ -1220,6 +1259,8 @@ class VoiceSessionService : Service() {
         runCatching {
             am.isBluetoothScoOn = false
             am.stopBluetoothSco()
+            @Suppress("DEPRECATION")
+            am.isSpeakerphoneOn = false
             am.mode = AudioManager.MODE_NORMAL
         }
         if (scoReceiverRegistered) {
