@@ -86,6 +86,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.lang.ref.Reference
@@ -156,6 +157,7 @@ class ChatActivity : AppCompatActivity() {
     private var slashCatalogJob: Job? = null
     private var mentionTabsFetchJob: Job? = null
     private var teamRefreshJob: Job? = null
+    private var headerBadgeTickerJob: Job? = null
     private var lastMentionTabsFetchMs: Long = 0L
     private var pendingOpenMentionSheet: Boolean = false
     private var slashDismissedText: String = ""
@@ -482,6 +484,8 @@ class ChatActivity : AppCompatActivity() {
         }
         binding.llChatHeader.setOnClickListener { openMonitorSheet() }
         binding.btnChatDismissState.setOnClickListener { dismissCurrentSessionState() }
+        binding.tvChatTaskBadge.setOnClickListener { showActiveTasksSheet() }
+        binding.tvChatTimerBadge.setOnClickListener { showActiveTimersSheet() }
         binding.tvChatTeamBadge.setOnClickListener { showTeamSquadSheet() }
         binding.btnChatTerminal.setOnClickListener { openEmbeddedTerminal() }
         binding.btnChatMonitor.setOnClickListener { openMonitorSheet() }
@@ -2419,6 +2423,8 @@ class ChatActivity : AppCompatActivity() {
         isActivityStarted = false
         teamRefreshJob?.cancel()
         teamRefreshJob = null
+        headerBadgeTickerJob?.cancel()
+        headerBadgeTickerJob = null
         stopMonitorPulse()
         SessionNotifier.clearActiveChat(boundHostId, conversationId, boundPid)
         if (::warmSession.isInitialized && ::binding.isInitialized) {
@@ -3650,7 +3656,6 @@ class ChatActivity : AppCompatActivity() {
             boundPid = effectiveMainPid
             rootBoundPid = effectiveMainPid
             nextSession = ChatSessionStore.getOrCreate(conversationId, effectiveMainPid, displayTitle, hostId = boundHostId)
-            updateTeamBadgeUi()
             if (effectiveMainPid > 0L && conversationId.isNotBlank()) {
                 ensureMentionTabsFresh(force = false)
             }
@@ -3666,6 +3671,7 @@ class ChatActivity : AppCompatActivity() {
         }
 
         warmSession = nextSession
+        updateTeamBadgeUi()
         binding.tvChatTitle.text = displayTitle
         SessionNotifier.setActiveChat(boundHostId, conversationId, boundPid)
 
@@ -3963,15 +3969,83 @@ class ChatActivity : AppCompatActivity() {
         binding.btnChatDismissState.visibility = View.GONE
     }
 
-    private fun updateTeamBadgeUi() {
-        if (!::binding.isInitialized) return
-        if (activeSessionKind != "main" || boundPid <= 0L || rootConversationId.isBlank()) {
-            currentTeamInfo = null
-            binding.tvChatTeamBadge.visibility = View.GONE
+    private fun resolveActiveTasksForHeader(): List<io.qzz.ifly.agychat.data.AgyTaskSummary> {
+        if (activeSessionKind != "main") return emptyList()
+        if (warmSession.activeTasksLoaded) return warmSession.activeTasks
+        val tabs = ChatSessionStore.getCachedConversations(boundHostId)?.tabs.orEmpty()
+        val tab = tabs.firstOrNull {
+            (rootConversationId.isNotBlank() && it.conversationId == rootConversationId) ||
+                (boundPid > 0L && it.wtPid == boundPid)
+        }
+        return tab?.activeTasks.orEmpty()
+    }
+
+    private fun resolveActiveTimersForHeader(): List<io.qzz.ifly.agychat.data.AgyTimerSummary> {
+        if (activeSessionKind != "main") return emptyList()
+        if (warmSession.activeTimersLoaded) return warmSession.activeTimers
+        val tabs = ChatSessionStore.getCachedConversations(boundHostId)?.tabs.orEmpty()
+        val tab = tabs.firstOrNull {
+            (rootConversationId.isNotBlank() && it.conversationId == rootConversationId) ||
+                (boundPid > 0L && it.wtPid == boundPid)
+        }
+        return tab?.activeTimers.orEmpty()
+    }
+
+    private fun showActiveTasksSheet() {
+        val tasks = resolveActiveTasksForHeader()
+        if (tasks.isEmpty()) {
+            updateTeamBadgeUi()
             return
         }
+        MonitorSheetHelper.showActiveTasksSheet(
+            context = this,
+            tasks = tasks,
+            onOpenMonitorTasks = { openMonitorSheet(MonitorSheetHelper.TAB_TASKS) }
+        )
+    }
+
+    private fun showActiveTimersSheet() {
+        val timers = resolveActiveTimersForHeader()
+        if (timers.isEmpty()) {
+            updateTeamBadgeUi()
+            return
+        }
+        MonitorSheetHelper.showActiveTimersSheet(
+            context = this,
+            timers = timers,
+            onOpenMonitorTasks = { openMonitorSheet(MonitorSheetHelper.TAB_TASKS) }
+        )
+    }
+
+    private fun updateTeamBadgeUi() {
+        if (!::binding.isInitialized) return
+        if (activeSessionKind != "main") {
+            currentTeamInfo = null
+            binding.tvChatTaskBadge.visibility = View.GONE
+            binding.tvChatTimerBadge.visibility = View.GONE
+            binding.tvChatTeamBadge.visibility = View.GONE
+            binding.hsvChatChips.visibility = View.GONE
+            syncHeaderBadgeTicker(false)
+            return
+        }
+        val activeTasks = resolveActiveTasksForHeader()
+        if (activeTasks.isNotEmpty()) {
+            binding.tvChatTaskBadge.visibility = View.VISIBLE
+            UiFormatHelper.applyTaskBadge(binding.tvChatTaskBadge, activeTasks, verbose = true)
+        } else {
+            binding.tvChatTaskBadge.visibility = View.GONE
+        }
+        val activeTimers = resolveActiveTimersForHeader()
+        if (activeTimers.isNotEmpty()) {
+            binding.tvChatTimerBadge.visibility = View.VISIBLE
+            UiFormatHelper.applyTimerBadge(binding.tvChatTimerBadge, activeTimers, verbose = true)
+        } else {
+            binding.tvChatTimerBadge.visibility = View.GONE
+        }
         val tabs = ChatSessionStore.getCachedConversations(boundHostId)?.tabs.orEmpty()
-        val activeTab = tabs.firstOrNull { tab -> tab.conversationId == rootConversationId }
+        val activeTab = if (boundPid > 0L && rootConversationId.isNotBlank()) {
+            tabs.firstOrNull { tab -> tab.conversationId == rootConversationId }
+        } else null
         val team = activeTab?.team
         if (team != null && team.memberCount >= 2) {
             currentTeamInfo = team
@@ -3980,6 +4054,51 @@ class ChatActivity : AppCompatActivity() {
         } else {
             currentTeamInfo = null
             binding.tvChatTeamBadge.visibility = View.GONE
+        }
+        val anyChipVisible = binding.tvChatTaskBadge.visibility == View.VISIBLE ||
+            binding.tvChatTimerBadge.visibility == View.VISIBLE ||
+            binding.tvChatTeamBadge.visibility == View.VISIBLE
+        binding.hsvChatChips.visibility = if (anyChipVisible) View.VISIBLE else View.GONE
+        syncHeaderBadgeTicker(activeTasks.isNotEmpty() || activeTimers.isNotEmpty())
+    }
+
+    private fun syncHeaderBadgeTicker(hasDynamic: Boolean) {
+        if (isActivityStarted && activeSessionKind == "main" && hasDynamic) {
+            if (headerBadgeTickerJob?.isActive == true) return
+            headerBadgeTickerJob = scope.launch {
+                while (isActive) {
+                    delay(1000L)
+                    if (!isActivityStarted || activeSessionKind != "main" || !::binding.isInitialized) break
+                    val tasks = resolveActiveTasksForHeader()
+                    val timers = resolveActiveTimersForHeader()
+                    if (tasks.isEmpty() && timers.isEmpty()) break
+                    val nowMs = System.currentTimeMillis()
+                    if (tasks.isNotEmpty() && binding.tvChatTaskBadge.visibility == View.VISIBLE) {
+                        val primary = tasks[0]
+                        val (icon, label) = UiFormatHelper.taskKindIconAndLabel(primary.kind, primary.label)
+                        val elapsed = UiFormatHelper.formatTaskElapsed(primary.startedAt, nowMs)
+                        val cntSuffix = if (tasks.size > 1) " ×${tasks.size}" else ""
+                        val next = buildString {
+                            append("$icon $label")
+                            if (primary.stage.isNotBlank()) append(" · ${primary.stage}")
+                            if (elapsed.isNotBlank()) append(" · $elapsed")
+                            append(cntSuffix)
+                            append(" ▾")
+                        }
+                        if (binding.tvChatTaskBadge.text.toString() != next) binding.tvChatTaskBadge.text = next
+                    }
+                    if (timers.isNotEmpty() && binding.tvChatTimerBadge.visibility == View.VISIBLE) {
+                        val primary = timers[0]
+                        val cd = UiFormatHelper.formatTimerCountdown(primary, nowMs)
+                        val cntSuffix = if (timers.size > 1) " ×${timers.size}" else ""
+                        val next = "⏰ $cd$cntSuffix ▾"
+                        if (binding.tvChatTimerBadge.text.toString() != next) binding.tvChatTimerBadge.text = next
+                    }
+                }
+            }
+        } else {
+            headerBadgeTickerJob?.cancel()
+            headerBadgeTickerJob = null
         }
     }
 

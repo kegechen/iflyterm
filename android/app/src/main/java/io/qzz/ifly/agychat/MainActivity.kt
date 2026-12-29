@@ -83,6 +83,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var pollJob: Job? = null
+    private var badgeTickerJob: Job? = null
+    private var isActivityResumed: Boolean = false
     private var fetchJob: Job? = null
     private var currentAuthUrl: String = ""
     private var lastLoadedOk = false
@@ -272,6 +274,38 @@ class MainActivity : AppCompatActivity() {
         },
         onDismissState = { tab ->
             dismissTabState(tab)
+        },
+        onOpenTasks = { tab ->
+            MonitorSheetHelper.showActiveTasksSheet(
+                context = this,
+                tasks = tab.activeTasks,
+                onOpenMonitorTasks = {
+                    MonitorSheetHelper.show(
+                        context = this,
+                        scope = scope,
+                        conversationId = tab.conversationId,
+                        rootConversationId = tab.conversationId,
+                        wtPid = tab.wtPid,
+                        initialTab = MonitorSheetHelper.TAB_TASKS
+                    )
+                }
+            )
+        },
+        onOpenTimers = { tab ->
+            MonitorSheetHelper.showActiveTimersSheet(
+                context = this,
+                timers = tab.activeTimers,
+                onOpenMonitorTasks = {
+                    MonitorSheetHelper.show(
+                        context = this,
+                        scope = scope,
+                        conversationId = tab.conversationId,
+                        rootConversationId = tab.conversationId,
+                        wtPid = tab.wtPid,
+                        initialTab = MonitorSheetHelper.TAB_TASKS
+                    )
+                }
+            )
         }
     )
 
@@ -796,6 +830,56 @@ class MainActivity : AppCompatActivity() {
                     toggleSessionPin(tab.conversationId, tab.wtPid, !tab.pinned, displayTitle)
                 }
             )
+            val activeTasks = tab.activeTasks
+            if (activeTasks.isNotEmpty()) {
+                add(
+                    ThemeHelper.SheetAction(
+                        title = "🔨 查看活跃后台任务（${activeTasks.size}）",
+                        subtitle = activeTasks.first().let {
+                            listOf(it.label.ifBlank { "后台任务" }, it.stage, it.description).filter { s -> s.isNotBlank() }.joinToString(" · ")
+                        }
+                    ) {
+                        MonitorSheetHelper.showActiveTasksSheet(
+                            context = this@MainActivity,
+                            tasks = activeTasks,
+                            onOpenMonitorTasks = {
+                                MonitorSheetHelper.show(
+                                    context = this@MainActivity,
+                                    scope = scope,
+                                    conversationId = tab.conversationId,
+                                    rootConversationId = tab.conversationId,
+                                    wtPid = tab.wtPid,
+                                    initialTab = MonitorSheetHelper.TAB_TASKS
+                                )
+                            }
+                        )
+                    }
+                )
+            }
+            val activeTimers = tab.activeTimers
+            if (activeTimers.isNotEmpty()) {
+                add(
+                    ThemeHelper.SheetAction(
+                        title = "⏰ 查看活跃定时任务（${activeTimers.size}）",
+                        subtitle = activeTimers.first().description
+                    ) {
+                        MonitorSheetHelper.showActiveTimersSheet(
+                            context = this@MainActivity,
+                            timers = activeTimers,
+                            onOpenMonitorTasks = {
+                                MonitorSheetHelper.show(
+                                    context = this@MainActivity,
+                                    scope = scope,
+                                    conversationId = tab.conversationId,
+                                    rootConversationId = tab.conversationId,
+                                    wtPid = tab.wtPid,
+                                    initialTab = MonitorSheetHelper.TAB_TASKS
+                                )
+                            }
+                        )
+                    }
+                )
+            }
             val team = tab.team
             if (team != null && team.memberCount >= 2) {
                 add(
@@ -1116,6 +1200,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        isActivityResumed = true
         binding.swipeRefresh.isEnabled = true
         updateHostHeaderUi()
         val app = AgyChatApp.instance
@@ -1123,13 +1208,34 @@ class MainActivity : AppCompatActivity() {
         val latest = ChatSessionStore.getCachedConversations(app.getActiveHostId()) ?: latestPayload
         latest?.let { renderPayload(it) }
         startPolling()
+        syncListBadgeTicker()
     }
 
     override fun onPause() {
         super.onPause()
+        isActivityResumed = false
         addMenuPopup?.dismiss()
         addMenuPopup = null
         pollJob?.cancel()
+        badgeTickerJob?.cancel()
+        badgeTickerJob = null
+    }
+
+    private fun syncListBadgeTicker() {
+        val hasDynamic = isActivityResumed && adapter.hasActiveDynamicBadges()
+        if (hasDynamic) {
+            if (badgeTickerJob?.isActive == true) return
+            badgeTickerJob = scope.launch {
+                while (isActive) {
+                    delay(1000L)
+                    if (!isActivityResumed) break
+                    adapter.refreshVisibleBadgeTimers()
+                }
+            }
+        } else {
+            badgeTickerJob?.cancel()
+            badgeTickerJob = null
+        }
     }
 
     override fun onDestroy() {
@@ -2493,6 +2599,7 @@ class MainActivity : AppCompatActivity() {
 
         updateAttentionSummaryBar(payload)
         adapter.submit(rows)
+        syncListBadgeTicker()
         binding.tvEmptyHint.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
         if (rows.isEmpty()) {
             binding.tvEmptyHint.text = if (q.isNotEmpty()) "未找到包含「$searchQuery」的会话" else "暂无终端会话，点击右上角 + 新建开始"
@@ -3895,7 +4002,9 @@ class ConversationListAdapter(
     private val onLongClick: (ListRow) -> Unit,
     private val onSwipeAction: (ListRow) -> Unit,
     private val onSwipeDraggingChanged: (Boolean) -> Unit,
-    private val onDismissState: (AgyTabSummary) -> Unit
+    private val onDismissState: (AgyTabSummary) -> Unit,
+    private val onOpenTasks: (AgyTabSummary) -> Unit,
+    private val onOpenTimers: (AgyTabSummary) -> Unit
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
     private var rows: List<ListRow> = emptyList()
@@ -3905,6 +4014,20 @@ class ConversationListAdapter(
     fun currentRows(): List<ListRow> = rows
 
     fun findPositionByStableKey(stableKey: String): Int = rows.indexOfFirst { it.stableKey == stableKey }
+
+    fun hasActiveDynamicBadges(): Boolean = rows.any { row ->
+        row is ListRow.TabRow && (row.tab.activeTasks.isNotEmpty() || row.tab.activeTimers.isNotEmpty())
+    }
+
+    fun refreshVisibleBadgeTimers() {
+        val rv = attachedRv ?: return
+        val nowMs = System.currentTimeMillis()
+        for (i in 0 until rv.childCount) {
+            val child = rv.getChildAt(i) ?: continue
+            val vh = rv.getChildViewHolder(child) as? ItemVH ?: continue
+            vh.refreshDynamicBadges(nowMs)
+        }
+    }
 
     override fun onAttachedToRecyclerView(recyclerView: RecyclerView) {
         super.onAttachedToRecyclerView(recyclerView)
@@ -4023,6 +4146,14 @@ class ConversationListAdapter(
                 },
                 onSwipeAction = { onSwipeAction(row) },
                 onDismissState = { onDismissState(row.tab) },
+                onOpenTasks = {
+                    closeOpenSwipe(animate = true)
+                    onOpenTasks(row.tab)
+                },
+                onOpenTimers = {
+                    closeOpenSwipe(animate = true)
+                    onOpenTimers(row.tab)
+                },
                 click = {
                     if (openedSwipeKey != null) {
                         closeOpenSwipe(animate = true)
@@ -4094,6 +4225,30 @@ class ConversationListAdapter(
     class ItemVH(private val b: ItemConversationBinding) : RecyclerView.ViewHolder(b.root) {
         var boundRowKey: String = ""
             private set
+        private var boundActiveTasks: List<io.qzz.ifly.agychat.data.AgyTaskSummary> = emptyList()
+        private var boundActiveTimers: List<io.qzz.ifly.agychat.data.AgyTimerSummary> = emptyList()
+
+        fun refreshDynamicBadges(nowMs: Long = System.currentTimeMillis()) {
+            if (boundActiveTasks.isNotEmpty() && b.tvTaskBadge.visibility == View.VISIBLE) {
+                val primary = boundActiveTasks[0]
+                val (icon, label) = UiFormatHelper.taskKindIconAndLabel(primary.kind, primary.label)
+                val elapsed = UiFormatHelper.formatTaskElapsed(primary.startedAt, nowMs)
+                val cntSuffix = if (boundActiveTasks.size > 1) " ×${boundActiveTasks.size}" else ""
+                val next = buildString {
+                    append("$icon $label")
+                    if (elapsed.isNotBlank()) append(" $elapsed")
+                    append(cntSuffix)
+                }
+                if (b.tvTaskBadge.text.toString() != next) b.tvTaskBadge.text = next
+            }
+            if (boundActiveTimers.isNotEmpty() && b.tvTimerBadge.visibility == View.VISIBLE) {
+                val primary = boundActiveTimers[0]
+                val cd = UiFormatHelper.formatTimerCountdown(primary, nowMs)
+                val cntSuffix = if (boundActiveTimers.size > 1) " ×${boundActiveTimers.size}" else ""
+                val next = "⏰ $cd$cntSuffix"
+                if (b.tvTimerBadge.text.toString() != next) b.tvTimerBadge.text = next
+            }
+        }
 
         fun closeSwipe(animate: Boolean) {
             b.swipeRow.close(animate)
@@ -4196,6 +4351,8 @@ class ConversationListAdapter(
             onOpenStateChanged: (Boolean) -> Unit,
             onSwipeAction: () -> Unit,
             onDismissState: () -> Unit,
+            onOpenTasks: () -> Unit,
+            onOpenTimers: () -> Unit,
             click: () -> Unit,
             longClick: () -> Unit
         ) {
@@ -4239,6 +4396,27 @@ class ConversationListAdapter(
             }
             val rel = if (tab.lastActiveAt > 0L) formatRelativeTimeMs(tab.lastActiveAt) else formatRelativeTime(tab.updatedAt)
             val shortCode = UiFormatHelper.shortSessionCode(tab.conversationId)
+            val activeTasks = tab.activeTasks
+            val activeTimers = tab.activeTimers
+            boundActiveTasks = activeTasks
+            boundActiveTimers = activeTimers
+            if (activeTasks.isNotEmpty()) {
+                b.tvTaskBadge.visibility = View.VISIBLE
+                UiFormatHelper.applyTaskBadge(b.tvTaskBadge, activeTasks, verbose = false)
+                b.tvTaskBadge.setOnClickListener { onOpenTasks() }
+            } else {
+                b.tvTaskBadge.visibility = View.GONE
+                b.tvTaskBadge.setOnClickListener(null)
+            }
+            if (activeTimers.isNotEmpty()) {
+                b.tvTimerBadge.visibility = View.VISIBLE
+                UiFormatHelper.applyTimerBadge(b.tvTimerBadge, activeTimers, verbose = false)
+                b.tvTimerBadge.setOnClickListener { onOpenTimers() }
+            } else {
+                b.tvTimerBadge.visibility = View.GONE
+                b.tvTimerBadge.setOnClickListener(null)
+            }
+            b.llCardChips.visibility = if (activeTasks.isNotEmpty() || activeTimers.isNotEmpty()) View.VISIBLE else View.GONE
             val team = tab.team
             if (team != null && team.memberCount >= 2) {
                 b.tvTeamBadge.visibility = View.VISIBLE
@@ -4331,6 +4509,13 @@ class ConversationListAdapter(
 
             val baseTitle = conv.title.ifBlank { conv.conversationId.substringAfter(':').take(8) }
             b.tvTitle.text = formatTitleWithProvider(conv.provider, baseTitle, pinned = conv.pinned)
+            boundActiveTasks = emptyList()
+            boundActiveTimers = emptyList()
+            b.llCardChips.visibility = View.GONE
+            b.tvTaskBadge.visibility = View.GONE
+            b.tvTaskBadge.setOnClickListener(null)
+            b.tvTimerBadge.visibility = View.GONE
+            b.tvTimerBadge.setOnClickListener(null)
             b.tvTeamBadge.visibility = View.GONE
             if (row.searchHit != null && row.searchHit.snippet.isNotBlank()) {
                 b.tvPreview.text = buildHighlightedSnippet(row.searchHit, row.searchHighlightQuery)

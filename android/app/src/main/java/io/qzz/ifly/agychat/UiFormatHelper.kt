@@ -8,6 +8,8 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.widget.TextView
 import android.widget.Toast
+import io.qzz.ifly.agychat.data.AgyTaskSummary
+import io.qzz.ifly.agychat.data.AgyTimerSummary
 import io.qzz.ifly.agychat.data.SessionTeamInfo
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -249,5 +251,120 @@ object UiFormatHelper {
         tv.setTextColor(accent)
         tv.setTypeface(null, Typeface.BOLD)
         tv.text = formatTeamCompactLabel(team, verbose = verbose)
+    }
+
+    fun formatTimerCountdown(timer: AgyTimerSummary, nowMs: Long = System.currentTimeMillis()): String {
+        if (timer.cronExpression.isBlank() && timer.fireAt.isNotBlank()) {
+            val targetMs = parseIsoUtcMillis(timer.fireAt)
+            if (targetMs != null) {
+                val remSec = ((targetMs - nowMs + 999L) / 1000L)
+                if (remSec <= 0L) return "即将触发"
+                val hrs = remSec / 3600L
+                val mins = (remSec % 3600L) / 60L
+                val secs = remSec % 60L
+                return if (hrs > 0L) {
+                    String.format(Locale.US, "%d:%02d:%02d", hrs, mins, secs)
+                } else {
+                    String.format(Locale.US, "%02d:%02d", mins, secs)
+                }
+            }
+        }
+        if (timer.cronExpression.isNotBlank()) return timer.cronExpression
+        if (timer.durationSeconds > 0) {
+            return if (timer.durationSeconds >= 60) "${(timer.durationSeconds + 30) / 60}m" else "${timer.durationSeconds}s"
+        }
+        return "定时"
+    }
+
+    fun formatTimerConditionLabel(cond: String): String {
+        val c = cond.trim()
+        if (c.isEmpty() || c.equals("never", ignoreCase = true)) return ""
+        if (c.equals("any", ignoreCase = true)) return "收到新消息自动取消"
+        val code = shortSessionCode(c).ifEmpty { c.take(8) }
+        return "收到 $code 回复自动取消"
+    }
+
+    fun formatTaskElapsed(startedAt: String, nowMs: Long = System.currentTimeMillis()): String {
+        if (startedAt.isBlank()) return ""
+        val startMs = parseIsoUtcMillis(startedAt) ?: return ""
+        val sec = ((nowMs - startMs) / 1000L).coerceAtLeast(0L)
+        val hrs = sec / 3600L
+        val mins = (sec % 3600L) / 60L
+        val rem = sec % 60L
+        return if (hrs > 0L) {
+            String.format(Locale.US, "%d:%02d:%02d", hrs, mins, rem)
+        } else {
+            String.format(Locale.US, "%02d:%02d", mins, rem)
+        }
+    }
+
+    fun taskKindIconAndLabel(kind: String, label: String): Pair<String, String> {
+        val cleanLabel = label.trim()
+        return when (kind.trim().lowercase(Locale.ROOT)) {
+            "winbuild" -> "🔨" to cleanLabel.ifEmpty { "winbuild" }
+            "rbuild" -> "🔨" to cleanLabel.ifEmpty { "rbuild" }
+            "build_tea" -> "☁" to cleanLabel.ifEmpty { "build_tea" }
+            "ibuild" -> "☁" to cleanLabel.ifEmpty { "ibuild" }
+            "devops" -> "☁" to cleanLabel.ifEmpty { "devops" }
+            "workflow" -> "⚡" to cleanLabel.ifEmpty { "workflow" }
+            else -> "⚙" to cleanLabel.ifEmpty { "后台任务" }
+        }
+    }
+
+    fun applyTaskBadge(tv: TextView, tasks: List<AgyTaskSummary>, verbose: Boolean = false) {
+        val primary = tasks.firstOrNull() ?: return
+        val ctx = tv.context
+        val dp = ctx.resources.displayMetrics.density
+        val night = ThemeHelper.isNightMode(ctx)
+        val accent = Color.parseColor(if (night) "#60A5FA" else "#2563EB")
+        val fillColor = Color.argb(if (night) 46 else 28, Color.red(accent), Color.green(accent), Color.blue(accent))
+        val strokeColor = Color.argb(if (night) 128 else 102, Color.red(accent), Color.green(accent), Color.blue(accent))
+        tv.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 999f * dp
+            setColor(fillColor)
+            setStroke((1f * dp).toInt().coerceAtLeast(1), strokeColor)
+        }
+        tv.setTextColor(accent)
+        tv.setTypeface(null, Typeface.BOLD)
+        val (icon, label) = taskKindIconAndLabel(primary.kind, primary.label)
+        val elapsed = formatTaskElapsed(primary.startedAt)
+        val cntSuffix = if (tasks.size > 1) " ×${tasks.size}" else ""
+        tv.text = if (verbose) {
+            buildString {
+                append("$icon $label")
+                if (primary.stage.isNotBlank()) append(" · ${primary.stage}")
+                if (elapsed.isNotBlank()) append(" · $elapsed")
+                append(cntSuffix)
+                append(" ▾")
+            }
+        } else {
+            buildString {
+                append("$icon $label")
+                if (elapsed.isNotBlank()) append(" $elapsed")
+                append(cntSuffix)
+            }
+        }
+    }
+
+    fun applyTimerBadge(tv: TextView, timers: List<AgyTimerSummary>, verbose: Boolean = false) {
+        val primary = timers.firstOrNull() ?: return
+        val ctx = tv.context
+        val dp = ctx.resources.displayMetrics.density
+        val night = ThemeHelper.isNightMode(ctx)
+        val accent = Color.parseColor(if (night) "#818CF8" else "#4F46E5")
+        val fillColor = Color.argb(if (night) 46 else 28, Color.red(accent), Color.green(accent), Color.blue(accent))
+        val strokeColor = Color.argb(if (night) 128 else 102, Color.red(accent), Color.green(accent), Color.blue(accent))
+        tv.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 999f * dp
+            setColor(fillColor)
+            setStroke((1f * dp).toInt().coerceAtLeast(1), strokeColor)
+        }
+        tv.setTextColor(accent)
+        tv.setTypeface(null, Typeface.BOLD)
+        val cd = formatTimerCountdown(primary)
+        val cntSuffix = if (timers.size > 1) " ×${timers.size}" else ""
+        tv.text = if (verbose) "⏰ $cd$cntSuffix ▾" else "⏰ $cd$cntSuffix"
     }
 }

@@ -1,5 +1,6 @@
 package io.qzz.ifly.agychat
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -27,6 +28,8 @@ import com.google.android.material.button.MaterialButton
 import io.qzz.ifly.agychat.data.AgyBgTask
 import io.qzz.ifly.agychat.data.AgyContextStats
 import io.qzz.ifly.agychat.data.AgySessionEntry
+import io.qzz.ifly.agychat.data.AgyTaskSummary
+import io.qzz.ifly.agychat.data.AgyTimerSummary
 import io.qzz.ifly.agychat.data.ExternalBuildStatus
 import io.qzz.ifly.agychat.data.MonitorPayload
 import kotlinx.coroutines.CancellationException
@@ -98,6 +101,247 @@ object MonitorSheetHelper {
             parts.add("${runningTasks}个后台任务")
         }
         return parts.joinToString(" · ")
+    }
+
+    private fun showLifecycleBoundSheet(
+        context: Context,
+        dialog: com.google.android.material.bottomsheet.BottomSheetDialog,
+        root: View
+    ) {
+        val act = context as? Activity
+        if (act != null && (act.isFinishing || act.isDestroyed)) return
+        val app = AgyChatApp.instance
+        dialog.setContentView(root)
+        dialog.behavior.state = BottomSheetBehavior.STATE_EXPANDED
+        dialog.behavior.skipCollapsed = true
+        val switchListener = object : HostSwitchListener {
+            override fun onHostSwitched(newHostId: String, newEpoch: Long) {
+                if (dialog.isShowing) runCatching { dialog.dismiss() }
+            }
+        }
+        app.addHostSwitchListener(switchListener)
+        val owner = context as? LifecycleOwner
+        if (owner != null) {
+            val observer = object : DefaultLifecycleObserver {
+                override fun onDestroy(owner: LifecycleOwner) {
+                    if (dialog.isShowing) runCatching { dialog.dismiss() }
+                }
+            }
+            owner.lifecycle.addObserver(observer)
+            dialog.setOnDismissListener {
+                app.removeHostSwitchListener(switchListener)
+                owner.lifecycle.removeObserver(observer)
+            }
+        } else {
+            dialog.setOnDismissListener {
+                app.removeHostSwitchListener(switchListener)
+            }
+        }
+        dialog.show()
+    }
+
+    private fun formatTimerLeadText(isCron: Boolean, countdown: String): String {
+        if (isCron) return "周期 $countdown"
+        return if (countdown == "即将触发" || countdown == "定时") countdown else "剩余 $countdown"
+    }
+
+    fun showActiveTasksSheet(
+        context: Context,
+        tasks: List<AgyTaskSummary>,
+        onOpenMonitorTasks: (() -> Unit)? = null
+    ) {
+        if (tasks.isEmpty()) return
+        val dp = context.resources.displayMetrics.density
+        val (dialog, root) = ThemeHelper.createStyledSheet(context)
+        val nowMs = System.currentTimeMillis()
+
+        root.addView(TextView(context).apply {
+            text = "🔨 活跃后台任务 (${tasks.size})"
+            textSize = 16f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+            setPadding(0, 0, 0, (10 * dp).toInt())
+        })
+
+        val listBody = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        for (tk in tasks) {
+            val (icon, label) = UiFormatHelper.taskKindIconAndLabel(tk.kind, tk.label)
+            val elapsed = UiFormatHelper.formatTaskElapsed(tk.startedAt, nowMs)
+            val item = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundResource(R.drawable.bg_option_normal)
+                setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+            }
+            val head = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            head.addView(TextView(context).apply {
+                text = "$icon $label"
+                textSize = 12.5f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(ContextCompat.getColor(context, R.color.accent_blue))
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            if (elapsed.isNotBlank()) {
+                head.addView(TextView(context).apply {
+                    text = "已运行 $elapsed"
+                    textSize = 12f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(ContextCompat.getColor(context, R.color.accent_blue))
+                })
+            }
+            item.addView(head)
+
+            if (tk.stage.isNotBlank()) {
+                item.addView(TextView(context).apply {
+                    text = tk.stage
+                    textSize = 12f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                    setPadding(0, (4 * dp).toInt(), 0, 0)
+                })
+            }
+            item.addView(TextView(context).apply {
+                text = tk.description.ifBlank { tk.taskId }
+                textSize = 13f
+                setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+                setPadding(0, (3 * dp).toInt(), 0, 0)
+            })
+            val metaParts = mutableListOf<String>()
+            if (tk.taskId.isNotBlank()) metaParts.add(tk.taskId)
+            val startedMs = UiFormatHelper.parseIsoUtcMillis(tk.startedAt)
+            if (startedMs != null) metaParts.add("启动于 ${UiFormatHelper.formatBubbleTime(startedMs, nowMs)}")
+            if (tk.logBytes > 0L) metaParts.add("日志 ${formatBytes(tk.logBytes)}")
+            if (metaParts.isNotEmpty()) {
+                item.addView(TextView(context).apply {
+                    text = metaParts.joinToString(" · ")
+                    textSize = 11.5f
+                    setTextColor(ContextCompat.getColor(context, R.color.text_muted))
+                    setPadding(0, (4 * dp).toInt(), 0, 0)
+                })
+            }
+            listBody.addView(
+                item,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = (8 * dp).toInt()
+                }
+            )
+        }
+        val maxH = (context.resources.displayMetrics.heightPixels * 0.52f).toInt()
+        root.addView(MaxHeightScrollView(context, maxH).apply {
+            addView(listBody, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        })
+
+        if (onOpenMonitorTasks != null) {
+            root.addView(MaterialButton(context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+                text = "📊 在监控面板查看任务与日志"
+                textSize = 13f
+                setOnClickListener {
+                    dialog.dismiss()
+                    onOpenMonitorTasks()
+                }
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (6 * dp).toInt()
+            })
+        }
+
+        showLifecycleBoundSheet(context, dialog, root)
+    }
+
+    fun showActiveTimersSheet(
+        context: Context,
+        timers: List<AgyTimerSummary>,
+        onOpenMonitorTasks: (() -> Unit)? = null
+    ) {
+        if (timers.isEmpty()) return
+        val dp = context.resources.displayMetrics.density
+        val (dialog, root) = ThemeHelper.createStyledSheet(context)
+        val nowMs = System.currentTimeMillis()
+
+        root.addView(TextView(context).apply {
+            text = "⏰ 活跃定时任务 (${timers.size})"
+            textSize = 16f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+            setPadding(0, 0, 0, (10 * dp).toInt())
+        })
+
+        val listBody = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        for (tm in timers) {
+            val isCron = tm.cronExpression.isNotBlank()
+            val cd = UiFormatHelper.formatTimerCountdown(tm, nowMs)
+            val tag = when {
+                tm.isDaemon -> "常驻"
+                isCron -> "循环"
+                else -> "一次性"
+            }
+            val item = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundResource(R.drawable.bg_option_normal)
+                setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+            }
+            val head = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            head.addView(TextView(context).apply {
+                text = formatTimerLeadText(isCron, cd)
+                textSize = 12.5f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(ContextCompat.getColor(context, R.color.status_indigo))
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            head.addView(TextView(context).apply {
+                text = tag
+                textSize = 11f
+                setTextColor(ContextCompat.getColor(context, R.color.text_muted))
+            })
+            item.addView(head)
+
+            item.addView(TextView(context).apply {
+                text = tm.description.ifBlank { tm.taskId }
+                textSize = 13f
+                setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+                setPadding(0, (4 * dp).toInt(), 0, 0)
+            })
+            val metaParts = mutableListOf<String>()
+            val startedMs = UiFormatHelper.parseIsoUtcMillis(tm.startedAt)
+            if (startedMs != null) metaParts.add("创建于 ${UiFormatHelper.formatBubbleTime(startedMs, nowMs)}")
+            val condLabel = UiFormatHelper.formatTimerConditionLabel(tm.timerCondition)
+            if (condLabel.isNotBlank()) metaParts.add(condLabel)
+            if (metaParts.isNotEmpty()) {
+                item.addView(TextView(context).apply {
+                    text = metaParts.joinToString(" · ")
+                    textSize = 11.5f
+                    setTextColor(ContextCompat.getColor(context, R.color.text_muted))
+                    setPadding(0, (4 * dp).toInt(), 0, 0)
+                })
+            }
+            listBody.addView(
+                item,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = (8 * dp).toInt()
+                }
+            )
+        }
+        val maxH = (context.resources.displayMetrics.heightPixels * 0.52f).toInt()
+        root.addView(MaxHeightScrollView(context, maxH).apply {
+            addView(listBody, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        })
+
+        if (onOpenMonitorTasks != null) {
+            root.addView(MaterialButton(context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+                text = "📊 在监控面板查看任务详情"
+                textSize = 13f
+                setOnClickListener {
+                    dialog.dismiss()
+                    onOpenMonitorTasks()
+                }
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (6 * dp).toInt()
+            })
+        }
+
+        showLifecycleBoundSheet(context, dialog, root)
     }
 
     fun show(
@@ -849,20 +1093,34 @@ object MonitorSheetHelper {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                 }
-                val (badgeText, badgeColor) = when (t.status) {
-                    "running" -> "⏳ 运行中" to ContextCompat.getColor(context, R.color.status_amber)
-                    "failed" -> "✗ 失败(${t.exitCode ?: -1})" to ContextCompat.getColor(context, R.color.status_red)
+                val (badgeText, badgeColor) = when {
+                    t.status == "running" && t.isTimer -> {
+                        val tLabel = if (t.cronExpression.isNotBlank()) "⏰ 循环定时" else "⏰ 定时等待"
+                        tLabel to ContextCompat.getColor(context, R.color.status_indigo)
+                    }
+                    t.status == "running" -> {
+                        val stageLabel = if (t.stage.isNotBlank()) "⏳ ${t.stage}" else "⏳ 运行中"
+                        stageLabel to ContextCompat.getColor(context, R.color.accent_blue)
+                    }
+                    t.status == "failed" -> "✗ 失败(${t.exitCode ?: -1})" to ContextCompat.getColor(context, R.color.status_red)
                     else -> "✓ 完成" to ContextCompat.getColor(context, R.color.status_green)
                 }
                 val tvBadge = TextView(context).apply {
                     text = badgeText
                     textSize = 11.5f
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    maxWidth = (124 * dp).toInt()
                     setTypeface(typeface, Typeface.BOLD)
                     setTextColor(badgeColor)
                     setPadding(0, 0, (8 * dp).toInt(), 0)
                 }
+                val descPrefix = if (!t.isTimer && t.label.isNotBlank()) {
+                    val (icon, lbl) = UiFormatHelper.taskKindIconAndLabel(t.kind, t.label)
+                    "$icon [$lbl] "
+                } else ""
                 val tvDesc = TextView(context).apply {
-                    text = t.description.ifBlank { t.taskId }
+                    text = descPrefix + t.description.ifBlank { t.taskId }
                     textSize = 13f
                     maxLines = 2
                     ellipsize = TextUtils.TruncateAt.END
@@ -874,6 +1132,25 @@ object MonitorSheetHelper {
 
                 val metaParts = mutableListOf<String>()
                 metaParts.add(t.taskId)
+                if (t.status == "running" && t.isTimer) {
+                    val tmSummary = AgyTimerSummary(
+                        taskId = t.taskId,
+                        description = t.description,
+                        durationSeconds = t.durationSeconds,
+                        cronExpression = t.cronExpression,
+                        timerCondition = t.timerCondition,
+                        isDaemon = t.isDaemon,
+                        startedAt = t.startedAt,
+                        fireAt = t.fireAt
+                    )
+                    val cd = UiFormatHelper.formatTimerCountdown(tmSummary)
+                    metaParts.add(formatTimerLeadText(t.cronExpression.isNotBlank(), cd))
+                    val cond = UiFormatHelper.formatTimerConditionLabel(t.timerCondition)
+                    if (cond.isNotBlank()) metaParts.add(cond)
+                } else if (t.status == "running") {
+                    val elapsed = UiFormatHelper.formatTaskElapsed(t.startedAt)
+                    if (elapsed.isNotBlank()) metaParts.add("已运行 $elapsed")
+                }
                 if (t.duration.isNotBlank()) metaParts.add("耗时 ${t.duration}")
                 if (t.logBytes > 0L) metaParts.add("日志 ${formatBytes(t.logBytes)}")
                 metaParts.add("点击查看日志 ›")

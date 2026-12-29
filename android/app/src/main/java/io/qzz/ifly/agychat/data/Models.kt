@@ -64,6 +64,28 @@ data class SessionTeamInfo(
     val lastActiveAt: Long = 0L
 )
 
+data class AgyTimerSummary(
+    val taskId: String,
+    val description: String,
+    val durationSeconds: Int = 0,
+    val cronExpression: String = "",
+    val timerCondition: String = "",
+    val isDaemon: Boolean = false,
+    val startedAt: String = "",
+    val fireAt: String = ""
+)
+
+data class AgyTaskSummary(
+    val taskId: String,
+    val kind: String = "",
+    val label: String = "",
+    val description: String,
+    val stage: String = "",
+    val isDaemon: Boolean = false,
+    val startedAt: String = "",
+    val logBytes: Long = 0L
+)
+
 data class AgyTabSummary(
     val wtPid: Long,
     val agyPid: Long,
@@ -83,6 +105,8 @@ data class AgyTabSummary(
     val pinned: Boolean = false,
     val pinnedAt: Long = 0L,
     val team: SessionTeamInfo? = null,
+    val activeTimers: List<AgyTimerSummary> = emptyList(),
+    val activeTasks: List<AgyTaskSummary> = emptyList(),
     val draftText: String = "",
     val draftUpdatedAt: Long = 0L
 )
@@ -347,8 +371,17 @@ data class ExternalBuildStatus(
 
 data class AgyBgTask(
     val taskId: String,
+    val kind: String = "",
+    val label: String = "",
     val description: String,
+    val stage: String = "",
     val status: String, // running | done | failed
+    val isDaemon: Boolean = false,
+    val isTimer: Boolean = false,
+    val durationSeconds: Int = 0,
+    val cronExpression: String = "",
+    val timerCondition: String = "",
+    val fireAt: String = "",
     val exitCode: Int?,
     val duration: String,
     val logPath: String,
@@ -432,6 +465,10 @@ data class ChatSnapshot(
     val context: AgyContextStats? = null,
     val runningTasksCount: Int = 0,
     val runningSubagentsCount: Int = 0,
+    val hasActiveTimers: Boolean = false,
+    val activeTimers: List<AgyTimerSummary> = emptyList(),
+    val hasActiveTasks: Boolean = false,
+    val activeTasks: List<AgyTaskSummary> = emptyList(),
     val queuedPrompts: List<QueuedPrompt>? = null,
     val hasServerDraft: Boolean = false,
     val draftText: String = "",
@@ -467,6 +504,8 @@ object AgyJsonParser {
                     pinned = o.optBoolean("pinned", false),
                     pinnedAt = o.optLong("pinned_at", 0L),
                     team = teamInfo,
+                    activeTimers = parseActiveTimers(o.optJSONArray("active_timers")),
+                    activeTasks = parseActiveTasks(o.optJSONArray("active_tasks")),
                     draftText = o.optString("draft_text", ""),
                     draftUpdatedAt = o.optLong("draft_updated_at", 0L)
                 )
@@ -588,6 +627,54 @@ object AgyJsonParser {
             peers = readStrings(o.optJSONArray("peers")),
             lastActiveAt = o.optLong("last_active_at", 0L)
         )
+    }
+
+    fun parseActiveTimers(arr: JSONArray?): List<AgyTimerSummary> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val out = ArrayList<AgyTimerSummary>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val tid = o.optString("task_id", "").trim()
+            val desc = o.optString("description", "").trim()
+            if (tid.isEmpty() && desc.isEmpty()) continue
+            out.add(
+                AgyTimerSummary(
+                    taskId = tid,
+                    description = desc.ifBlank { tid },
+                    durationSeconds = o.optInt("duration_seconds", 0),
+                    cronExpression = o.optString("cron_expression", "").trim(),
+                    timerCondition = o.optString("timer_condition", "").trim(),
+                    isDaemon = o.optBoolean("is_daemon", false),
+                    startedAt = o.optString("started_at", "").trim(),
+                    fireAt = o.optString("fire_at", "").trim()
+                )
+            )
+        }
+        return out
+    }
+
+    fun parseActiveTasks(arr: JSONArray?): List<AgyTaskSummary> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val out = ArrayList<AgyTaskSummary>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val tid = o.optString("task_id", "").trim()
+            val desc = o.optString("description", "").trim()
+            if (tid.isEmpty() && desc.isEmpty()) continue
+            out.add(
+                AgyTaskSummary(
+                    taskId = tid,
+                    kind = o.optString("kind", "").trim(),
+                    label = o.optString("label", "").trim(),
+                    description = desc.ifBlank { tid },
+                    stage = o.optString("stage", "").trim(),
+                    isDaemon = o.optBoolean("is_daemon", false),
+                    startedAt = o.optString("started_at", "").trim(),
+                    logBytes = o.optLong("log_bytes", 0L)
+                )
+            )
+        }
+        return out
     }
 
     fun parseQueuedPrompts(arr: JSONArray?): List<QueuedPrompt> {
@@ -735,6 +822,11 @@ object AgyJsonParser {
         val parsedLastSeq = root.optInt("last_seq", 0)
         val parsedStateSeq = root.optLong("state_seq", 0L).let { if (it > 0L) it else parsedLastSeq.toLong() }
 
+        val hasActiveTimers = root.has("active_timers")
+        val activeTimers = if (hasActiveTimers && !root.isNull("active_timers")) parseActiveTimers(root.optJSONArray("active_timers")) else emptyList()
+        val hasActiveTasks = root.has("active_tasks")
+        val activeTasks = if (hasActiveTasks && !root.isNull("active_tasks")) parseActiveTasks(root.optJSONArray("active_tasks")) else emptyList()
+
         return ChatSnapshot(
             type = root.optString("type", "snapshot"),
             conversationId = root.optString("conversation_id", ""),
@@ -753,6 +845,10 @@ object AgyJsonParser {
             context = contextStats,
             runningTasksCount = root.optInt("running_tasks_count", 0),
             runningSubagentsCount = root.optInt("running_subagents_count", 0),
+            hasActiveTimers = hasActiveTimers,
+            activeTimers = activeTimers,
+            hasActiveTasks = hasActiveTasks,
+            activeTasks = activeTasks,
             queuedPrompts = queuedPrompts,
             hasServerDraft = hasServerDraft,
             draftText = serverDraftText,
@@ -874,8 +970,17 @@ object AgyJsonParser {
             tasks.add(
                 AgyBgTask(
                     taskId = o.optString("task_id", ""),
+                    kind = o.optString("kind", ""),
+                    label = o.optString("label", ""),
                     description = o.optString("description", ""),
+                    stage = o.optString("stage", ""),
                     status = o.optString("status", "done"),
+                    isDaemon = o.optBoolean("is_daemon", false),
+                    isTimer = o.optBoolean("is_timer", false),
+                    durationSeconds = o.optInt("duration_seconds", 0),
+                    cronExpression = o.optString("cron_expression", ""),
+                    timerCondition = o.optString("timer_condition", ""),
+                    fireAt = o.optString("fire_at", ""),
                     exitCode = if (o.has("exit_code") && !o.isNull("exit_code")) o.optInt("exit_code") else null,
                     duration = o.optString("duration", ""),
                     logPath = o.optString("log_path", ""),

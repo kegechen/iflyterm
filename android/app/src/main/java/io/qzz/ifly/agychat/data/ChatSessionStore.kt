@@ -491,6 +491,10 @@ object ChatSessionStore {
         var contextStats: AgyContextStats? = null
         var runningTasksCount: Int = 0
         var runningSubagentsCount: Int = 0
+        var activeTimers: List<AgyTimerSummary> = emptyList()
+        var activeTimersLoaded: Boolean = false
+        var activeTasks: List<AgyTaskSummary> = emptyList()
+        var activeTasksLoaded: Boolean = false
         var needsStateResync: Boolean = false
         val items = mutableListOf<AgyChatItem>()
         val expandedToolIds = mutableSetOf<String>()
@@ -1041,6 +1045,10 @@ object ChatSessionStore {
         session.optimisticPrompts.clear()
         session.reconciledUserSeqs.clear()
         session.optimisticRunning = false
+        session.activeTimers = emptyList()
+        session.activeTimersLoaded = false
+        session.activeTasks = emptyList()
+        session.activeTasksLoaded = false
         cancelOptimisticReconcile(session)
         if (session.runState == "running") {
             session.runState = "idle"
@@ -2114,6 +2122,20 @@ object ChatSessionStore {
             session.contextStats = snap.context
         }
         session.runningTasksCount = snap.runningTasksCount
+        if (snap.hasActiveTimers) {
+            session.activeTimers = snap.activeTimers
+            session.activeTimersLoaded = true
+        } else if (snapCleared) {
+            session.activeTimers = emptyList()
+            session.activeTimersLoaded = false
+        }
+        if (snap.hasActiveTasks) {
+            session.activeTasks = snap.activeTasks
+            session.activeTasksLoaded = true
+        } else if (snapCleared) {
+            session.activeTasks = emptyList()
+            session.activeTasksLoaded = false
+        }
 
         val incremental: Boolean
         val canMergeReconnectSnapshot = session.initialized &&
