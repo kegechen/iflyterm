@@ -169,6 +169,23 @@
                 android:textSize="11sp" />
 
             <TextView
+                android:id="@+id/btnQuoteReply"
+                android:layout_width="wrap_content"
+                android:layout_height="28dp"
+                android:layout_marginEnd="2dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center_vertical"
+                android:maxLines="1"
+                android:paddingStart="6dp"
+                android:paddingEnd="6dp"
+                android:text="引用"
+                android:textColor="@color/text_muted"
+                android:textSize="11.5sp"
+                android:visibility="gone" />
+
+            <TextView
                 android:id="@+id/btnSelectReply"
                 android:layout_width="wrap_content"
                 android:layout_height="28dp"

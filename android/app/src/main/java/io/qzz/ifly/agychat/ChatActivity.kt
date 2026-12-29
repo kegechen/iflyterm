@@ -11,10 +11,12 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Rect
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.text.Editable
+import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -357,8 +359,13 @@ class ChatActivity : AppCompatActivity() {
             },
             onOpenUrl = { url -> handleMarkdownLink(this, url) },
             onCopyText = { text -> copyToClipboard(text) },
-            onFreeSelectText = { title, text -> showFreeSelectDialog(title, text) },
+            onFreeSelectText = { title, text, quoteSeq, quoteRole, isCodeSnippet ->
+                showFreeSelectDialog(title, text, quoteSeq, quoteRole, isCodeSnippet)
+            },
             onShareReply = { item -> openShareSheetForReply(item) },
+            onQuoteItem = { item -> quoteChatItem(item) },
+            onJumpToQuoteSeq = { seq -> jumpToMessageSeq(seq.toInt()) },
+            onCopyLocalPath = { ref -> copyLocalPathRef(ref) },
             onUserLongPress = { item -> showUserMessageMenu(item) },
             onOptimisticClick = { opt -> handleOptimisticTap(opt) },
             onLoadMoreClick = { loadOlderMessages() }
@@ -408,6 +415,13 @@ class ChatActivity : AppCompatActivity() {
 
         binding.btnBack.setOnClickListener { finish() }
         binding.btnScrollBottom.setOnClickListener { scrollToBottom() }
+        binding.btnQuotePreviewClear.setOnClickListener { clearPendingQuote() }
+        binding.barQuotePreview.setOnClickListener {
+            val seq = warmSession.pendingQuote?.seq ?: 0L
+            if (seq > 0L) {
+                jumpToMessageSeq(seq.toInt())
+            }
+        }
         binding.btnAttachImage.setOnClickListener { openImagePicker() }
         binding.btnSlashCommands.setOnClickListener { showSlashCommandsSheet() }
         binding.btnMentionSession.setOnClickListener { showMentionSessionSheet() }
@@ -601,15 +615,224 @@ class ChatActivity : AppCompatActivity() {
         Toast.makeText(this, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
     }
 
-    private fun showFreeSelectDialog(title: String, text: String) {
-        ThemeHelper.showTextViewerSheet(
-            context = this,
-            title = title,
-            text = text,
-            monospace = true,
-            primaryActionText = "复制全部",
-            onPrimaryAction = { copyToClipboard(text) }
+    private fun showFreeSelectDialog(
+        title: String,
+        text: String,
+        quoteSeq: Long = 0L,
+        quoteRole: String = "",
+        isCodeSnippet: Boolean = false
+    ) {
+        if (quoteRole.isBlank() || !canQuoteCurrentSession()) {
+            ThemeHelper.showTextViewerSheet(
+                context = this,
+                title = title,
+                text = text,
+                monospace = true,
+                primaryActionText = "复制全部",
+                onPrimaryAction = { copyToClipboard(text) }
+            )
+            return
+        }
+        val dp = resources.displayMetrics.density
+        val (sheet, root) = ThemeHelper.createStyledSheet(this)
+        root.addView(
+            ThemeHelper.createSheetHeader(
+                this,
+                title,
+                "长按自由划选复制，或划选后点「引用」局部引用"
+            )
         )
+        val tv = TextView(this).apply {
+            this.text = text
+            textSize = 13f
+            typeface = Typeface.MONOSPACE
+            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_primary))
+            highlightColor = ContextCompat.getColor(this@ChatActivity, R.color.text_highlight)
+            setLineSpacing(0f, 1.32f)
+            setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+            setTextIsSelectable(true)
+        }
+        val maxH = (resources.displayMetrics.heightPixels * 0.56f).toInt()
+        val scroll = MaxHeightScrollView(this, maxH).apply {
+            setBackgroundResource(R.drawable.bg_code_card)
+            isVerticalScrollBarEnabled = true
+            addView(tv)
+        }
+        root.addView(
+            scroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, (10 * dp).toInt(), 0, 0)
+        }
+        val btnHPad = (8 * dp).toInt()
+        val btnClose = MaterialButton(
+            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            this.text = "关闭"
+            textSize = 13f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(btnHPad, paddingTop, btnHPad, paddingBottom)
+            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_secondary))
+            setOnClickListener { sheet.dismiss() }
+        }
+        val btnQuote = MaterialButton(
+            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            this.text = "引用"
+            textSize = 13f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(btnHPad, paddingTop, btnHPad, paddingBottom)
+            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.accent_blue))
+            setOnClickListener {
+                val rawStart = tv.selectionStart
+                val rawEnd = tv.selectionEnd
+                val selStart = minOf(rawStart, rawEnd)
+                val selEnd = maxOf(rawStart, rawEnd)
+                val selected = if (selStart >= 0 && selEnd > selStart && selEnd <= tv.text.length) {
+                    tv.text.subSequence(selStart, selEnd).toString().trim()
+                } else {
+                    ""
+                }
+                sheet.dismiss()
+                if (selected.isNotEmpty()) {
+                    setPendingQuote(quoteSeq, quoteRole, selected, isSelection = true)
+                } else {
+                    setPendingQuote(quoteSeq, quoteRole, text, isSelection = isCodeSnippet)
+                }
+            }
+        }
+        val btnCopy = MaterialButton(this).apply {
+            this.text = "复制全部"
+            textSize = 13f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(btnHPad, paddingTop, btnHPad, paddingBottom)
+            setOnClickListener {
+                sheet.dismiss()
+                copyToClipboard(text)
+            }
+        }
+        btnRow.addView(btnClose, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f))
+        btnRow.addView(
+            btnQuote,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = (8 * dp).toInt()
+            }
+        )
+        btnRow.addView(
+            btnCopy,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f).apply {
+                marginStart = (8 * dp).toInt()
+            }
+        )
+        root.addView(btnRow)
+        sheet.setContentView(root)
+        sheet.show()
+    }
+
+    private fun canQuoteCurrentSession(): Boolean = activeSessionKind == "main" && boundPid > 0L
+
+    private fun quoteChatItem(item: AgyChatItem) {
+        setPendingQuote(
+            seq = item.seq.toLong(),
+            role = item.role,
+            rawText = item.content,
+            isSelection = false
+        )
+    }
+
+    private fun setPendingQuote(seq: Long, role: String, rawText: String, isSelection: Boolean) {
+        if (isSending) return
+        if (!canQuoteCurrentSession()) {
+            Toast.makeText(this, "当前会话为只读模式，无法引用回复", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val excerpt = ChatQuoteHelper.sanitizeQuoteExcerpt(rawText, isSelection = isSelection)
+        if (excerpt.isBlank()) {
+            Toast.makeText(this, "该消息暂无可引用的文本内容", Toast.LENGTH_SHORT).show()
+            return
+        }
+        warmSession.pendingQuote = PendingQuote(
+            seq = seq.takeIf { it in 1L..Int.MAX_VALUE.toLong() } ?: 0L,
+            role = ChatQuoteHelper.normalizeRole(role),
+            excerpt = excerpt,
+            isSelection = isSelection
+        )
+        binding.rootChat.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+        renderQuotePreview()
+        updateActionButton()
+        showKeyboard()
+    }
+
+    private fun clearPendingQuote() {
+        if (isSending || warmSession.pendingQuote == null) return
+        warmSession.pendingQuote = null
+        renderQuotePreview()
+        updateActionButton()
+    }
+
+    private fun renderQuotePreview() {
+        if (!::binding.isInitialized) return
+        val q = warmSession.pendingQuote
+        if (!canQuoteCurrentSession() || q == null) {
+            binding.barQuotePreview.visibility = View.GONE
+            return
+        }
+        val label = ChatQuoteHelper.roleLabel(q.role)
+        binding.tvQuotePreviewTitle.text = if (q.isSelection) "引用 $label · 节选" else "引用 $label"
+        binding.tvQuotePreviewExcerpt.text = ChatQuoteHelper.formatPreviewSnippet(q.excerpt).ifBlank { q.excerpt }
+        binding.barQuotePreview.visibility = View.VISIBLE
+    }
+
+    private fun jumpToMessageSeq(targetSeq: Int) {
+        if (targetSeq <= 0) {
+            Toast.makeText(this, "该引用未包含原消息定位编号", Toast.LENGTH_SHORT).show()
+            return
+        }
+        cancelPendingJump()
+        pendingJumpSeq = targetSeq
+        if (!tryExecutePendingJump()) {
+            if (conversationId.isBlank()) {
+                pendingJumpSeq = -1
+                Toast.makeText(this, "未找到原消息", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "正在定位原消息…", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun copyLocalPathRef(ref: LocalPathRef) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("local_path", ref.path))
+        binding.rootChat.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+        val kindLabel = if (ref.isDir) "目录路径" else "文件路径"
+        Toast.makeText(this, "已复制$kindLabel：${ChatQuoteHelper.displayPathBaseName(ref.path)}", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun restoreMessageToInput(rawContent: String) {
+        if (isSending) return
+        val (restoredQuote, editableText) = ChatQuoteHelper.extractLeadingQuoteForEdit(rawContent)
+        if (restoredQuote != null && canQuoteCurrentSession()) {
+            warmSession.pendingQuote = restoredQuote
+            renderQuotePreview()
+        }
+        if (editableText.isNotEmpty()) {
+            putTextIntoInput(editableText)
+        } else {
+            binding.etMessage.requestFocus()
+        }
+        updateActionButton()
     }
 
     private fun openShareSheetForReply(item: AgyChatItem) {
@@ -644,11 +867,14 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun showUserMessageMenu(item: AgyChatItem) {
+        val parsed = ChatQuoteHelper.extractAll(item.content)
+        val copyText = parsed.bodyText.ifBlank { item.content }
         val opts = mutableListOf(
-            ThemeHelper.SheetAction("复制内容") { copyToClipboard(item.content) }
+            ThemeHelper.SheetAction("复制内容") { copyToClipboard(copyText) }
         )
         if (activeSessionKind == "main" && boundPid > 0L) {
-            opts.add(ThemeHelper.SheetAction("放回输入框重新编辑") { putTextIntoInput(item.content) })
+            opts.add(ThemeHelper.SheetAction("引用回复") { quoteChatItem(item) })
+            opts.add(ThemeHelper.SheetAction("放回输入框重新编辑") { restoreMessageToInput(item.content) })
         }
         ThemeHelper.showActionSheet(
             context = this,
@@ -692,7 +918,7 @@ class ChatActivity : AppCompatActivity() {
             },
             onNeutral = {
                 ChatSessionStore.removeOptimistic(warmSession, opt.id)
-                putTextIntoInput(opt.text)
+                restoreMessageToInput(opt.text)
             },
             onNegative = {
                 ChatSessionStore.removeOptimistic(warmSession, opt.id)
@@ -1192,7 +1418,11 @@ class ChatActivity : AppCompatActivity() {
             return
         }
         val catalog = slashCatalog.ifEmpty { SlashCompletionHelper.defaultLocalCatalog(activeProviderName()) }
-        var result = SlashCompletionHelper.resolveSuggestions(raw, catalog)
+        var result = if (warmSession.pendingQuote == null) {
+            SlashCompletionHelper.resolveSuggestions(raw, catalog)
+        } else {
+            null
+        }
         if (result == null) {
             val cursor = binding.etMessage.selectionStart.takeIf { it >= 0 } ?: raw.length
             if (SlashCompletionHelper.extractMentionToken(raw, cursor) != null) {
@@ -2697,7 +2927,20 @@ class ChatActivity : AppCompatActivity() {
 
             val tvText = TextView(this).apply {
                 val prefix = if (!q.syncedToServer && warmSession.serverQueueSupported) "[待同步] " else ""
-                text = prefix + q.text.replace('\n', ' ')
+                val parsed = ChatQuoteHelper.extractAll(q.text)
+                val summaryText = buildString {
+                    if (parsed.quote != null) {
+                        append("[引用 ").append(ChatQuoteHelper.roleLabel(parsed.quote.role)).append("] ")
+                    }
+                    if (parsed.imagePaths.isNotEmpty()) {
+                        append("[图×").append(parsed.imagePaths.size).append("] ")
+                    }
+                    if (parsed.localPaths.isNotEmpty()) {
+                        append("[路径×").append(parsed.localPaths.size).append("] ")
+                    }
+                    append(parsed.bodyText.ifBlank { q.text }.replace('\n', ' '))
+                }
+                text = prefix + summaryText
                 maxLines = 2
                 ellipsize = android.text.TextUtils.TruncateAt.END
                 textSize = 13f
@@ -2735,7 +2978,7 @@ class ChatActivity : AppCompatActivity() {
                 setOnClickListener {
                     val removed = ChatSessionStore.removeQueuedPrompt(warmSession, q.id)
                     if (removed != null) {
-                        putTextIntoInput(removed.text)
+                        restoreMessageToInput(removed.text)
                     }
                 }
             }
@@ -3509,6 +3752,8 @@ class ChatActivity : AppCompatActivity() {
             }
         }
         binding.barInput.visibility = if (online) View.VISIBLE else View.GONE
+        adapter.setCanQuote(online)
+        renderQuotePreview()
         renderPendingImagesPanel()
         binding.barResume.visibility = if (!isSide && !online && conversationId.isNotBlank()) View.VISIBLE else View.GONE
         if (binding.barResume.visibility == View.VISIBLE) {
@@ -3859,6 +4104,8 @@ class ChatActivity : AppCompatActivity() {
         binding.btnSlashCommands.alpha = if (binding.btnSlashCommands.isEnabled) 1f else 0.45f
         binding.btnMentionSession.isEnabled = !isSending && boundPid > 0L
         binding.btnMentionSession.alpha = if (binding.btnMentionSession.isEnabled) 1f else 0.45f
+        binding.btnQuotePreviewClear.isEnabled = !isSending
+        binding.btnQuotePreviewClear.alpha = if (isSending) 0.45f else 1f
         binding.etMessage.isEnabled = !isSending
         renderPendingImagesPanel()
 
@@ -3869,6 +4116,7 @@ class ChatActivity : AppCompatActivity() {
             isSending -> "发送中…"
             isImportingImages -> "正在读取图片…"
             hasImages -> "添加图片说明…"
+            warmSession.pendingQuote != null -> "回复引用内容…"
             isRunning -> "追加消息…"
             else -> "输入消息…"
         }
@@ -3938,13 +4186,14 @@ class ChatActivity : AppCompatActivity() {
         if (isTuiConfirmBlocking()) return
         binding.btnSend.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
         if (!warmSession.wsConnected && !hasImages) {
-            enqueueText(text)
+            val finalPrompt = ChatQuoteHelper.buildQuotedPrompt(warmSession.pendingQuote, text)
+            enqueueText(finalPrompt)
             Toast.makeText(this, "当前网络暂未连接，已保存到本地队列，联网后自动同步电脑发送", Toast.LENGTH_SHORT).show()
             return
         }
         if (runState == "running") {
             sendWithOptionalImages(text, steer = false, enqueue = true)
-        } else if (!hasImages && findInteractiveTuiCommand(text) != null) {
+        } else if (!hasImages && warmSession.pendingQuote == null && findInteractiveTuiCommand(text) != null) {
             dispatchInteractiveTuiCommand(text, clearInput = true)
         } else {
             sendWithOptionalImages(text, steer = false, enqueue = false)
@@ -3968,11 +4217,13 @@ class ChatActivity : AppCompatActivity() {
         if (isTuiConfirmBlocking()) return
         if (pendingImageUris.isEmpty()) {
             if (text.isEmpty()) return
-            if (enqueue) enqueueText(text) else dispatchTextNow(text, steer = steer)
+            val finalPrompt = ChatQuoteHelper.buildQuotedPrompt(warmSession.pendingQuote, text)
+            if (enqueue) enqueueText(finalPrompt) else dispatchTextNow(finalPrompt, steer = steer)
             return
         }
         val uris = pendingImageUris.toList()
         val targetSession = warmSession
+        val capturedQuote = targetSession.pendingQuote
         val reqTag = HostTag(boundHostId, boundEpoch)
         isSending = true
         updateActionButton()
@@ -4005,7 +4256,8 @@ class ChatActivity : AppCompatActivity() {
                     isSending = false
                     return@launch
                 }
-                val finalPrompt = ChatImageHelper.buildPromptWithImages(uploadedPaths, text)
+                val imagePrompt = ChatImageHelper.buildPromptWithImages(uploadedPaths, text)
+                val finalPrompt = ChatQuoteHelper.buildQuotedPrompt(capturedQuote, imagePrompt)
                 pendingImageUris.removeAll(uris.toSet())
                 renderPendingImagesPanel()
                 isSending = false
@@ -4018,6 +4270,9 @@ class ChatActivity : AppCompatActivity() {
                 } else {
                     // User switched to a side session during upload: route safely to the original main session.
                     ChatSessionStore.saveDraft(targetSession, "", immediateSync = true)
+                    if (targetSession.pendingQuote == capturedQuote) {
+                        targetSession.pendingQuote = null
+                    }
                     if (enqueue) {
                         ChatSessionStore.enqueuePrompt(targetSession, finalPrompt)
                     } else {
@@ -4050,6 +4305,8 @@ class ChatActivity : AppCompatActivity() {
         suppressDraftSave = true
         binding.etMessage.setText("")
         suppressDraftSave = false
+        warmSession.pendingQuote = null
+        renderQuotePreview()
         ChatSessionStore.saveDraft(warmSession, "", immediateSync = true)
         updateActionButton()
     }
@@ -4886,12 +5143,24 @@ class ChatMessageAdapter(
     private val onPreviewImage: (String, List<String>) -> Unit,
     private val onOpenUrl: (String) -> Unit,
     private val onCopyText: (String) -> Unit,
-    private val onFreeSelectText: (String, String) -> Unit,
+    private val onFreeSelectText: (String, String, Long, String, Boolean) -> Unit,
     private val onShareReply: (AgyChatItem) -> Unit,
+    private val onQuoteItem: (AgyChatItem) -> Unit,
+    private val onJumpToQuoteSeq: (Long) -> Unit,
+    private val onCopyLocalPath: (LocalPathRef) -> Unit,
     private val onUserLongPress: (AgyChatItem) -> Unit,
     private val onOptimisticClick: (OptimisticPrompt) -> Unit,
     private val onLoadMoreClick: () -> Unit
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+
+    private var canQuote: Boolean = false
+
+    fun setCanQuote(enabled: Boolean) {
+        if (canQuote != enabled) {
+            canQuote = enabled
+            notifyDataSetChanged()
+        }
+    }
 
     fun rebindSessionSets(
         toolIds: MutableSet<String>,
@@ -4935,7 +5204,8 @@ class ChatMessageAdapter(
         for (i in (idx - 1) downTo 0) {
             val candidate = items[i]
             if (candidate.role == "user") {
-                return candidate.content.trim()
+                val parsed = ChatQuoteHelper.extractAll(candidate.content)
+                return parsed.bodyText.ifBlank { candidate.content.trim() }
             }
         }
         return ""
@@ -5291,14 +5561,41 @@ class ChatMessageAdapter(
                     (holder as TimeDividerVH).tv.text = UiFormatHelper.formatDividerTime(row.tsMs)
                 }
                 is DisplayRow.ToolGroup -> {
-                    (holder as ToolVH).bindGroup(row.groupKey, row.items, expandedToolIds, onCopyText, onFreeSelectText)
+                    (holder as ToolVH).bindGroup(row.groupKey, row.items, expandedToolIds, onCopyText) { t, txt ->
+                        onFreeSelectText(t, txt, 0L, "", false)
+                    }
                 }
                 is DisplayRow.Single -> {
                     val item = row.item
                     when (holder) {
-                        is UserVH -> holder.bindReal(item, scope, hostTagProvider(), onPreviewImage, onOpenUrl, onUserLongPress)
-                        is AssistantVH -> holder.bind(item, markwon, scope, hostTagProvider(), expandedThinkingIds, onDownloadFile, onPreviewImage, onOpenUrl, onCopyText, onFreeSelectText, onShareReply)
-                        is ToolVH -> holder.bind(item, expandedToolIds, onCopyText, onFreeSelectText)
+                        is UserVH -> holder.bindReal(
+                            item = item,
+                            scope = scope,
+                            hostTag = hostTagProvider(),
+                            onPreviewImage = onPreviewImage,
+                            onOpenUrl = onOpenUrl,
+                            onJumpToQuoteSeq = onJumpToQuoteSeq,
+                            onCopyLocalPath = onCopyLocalPath,
+                            onUserLongPress = onUserLongPress
+                        )
+                        is AssistantVH -> holder.bind(
+                            item = item,
+                            markwon = markwon,
+                            scope = scope,
+                            hostTag = hostTagProvider(),
+                            expandedSet = expandedThinkingIds,
+                            canQuote = canQuote,
+                            onDownloadFile = onDownloadFile,
+                            onPreviewImage = onPreviewImage,
+                            onOpenUrl = onOpenUrl,
+                            onCopyText = onCopyText,
+                            onFreeSelectText = onFreeSelectText,
+                            onQuoteItem = onQuoteItem,
+                            onShareReply = onShareReply
+                        )
+                        is ToolVH -> holder.bind(item, expandedToolIds, onCopyText) { t, txt ->
+                            onFreeSelectText(t, txt, 0L, "", false)
+                        }
                     }
                 }
             }
@@ -5306,7 +5603,15 @@ class ChatMessageAdapter(
         }
         p -= displayRows.size
         if (p < optimistic.size) {
-            (holder as UserVH).bindOptimistic(optimistic[p], scope, hostTagProvider(), onPreviewImage, onOptimisticClick)
+            (holder as UserVH).bindOptimistic(
+                opt = optimistic[p],
+                scope = scope,
+                hostTag = hostTagProvider(),
+                onPreviewImage = onPreviewImage,
+                onJumpToQuoteSeq = onJumpToQuoteSeq,
+                onCopyLocalPath = onCopyLocalPath,
+                onOptimisticClick = onOptimisticClick
+            )
         }
     }
 
@@ -5389,16 +5694,105 @@ class ChatMessageAdapter(
             allImagesLoaded = (missingCount == 0)
         }
 
+        private fun bindQuoteAndLocalPaths(
+            quote: PendingQuote?,
+            localPaths: List<LocalPathRef>,
+            hasBodyText: Boolean,
+            onJumpToQuoteSeq: (Long) -> Unit,
+            onCopyLocalPath: (LocalPathRef) -> Unit
+        ) {
+            val ctx = b.root.context
+            val dp = ctx.resources.displayMetrics.density
+
+            if (quote != null) {
+                b.boxUserQuote.visibility = View.VISIBLE
+                val arrow = if (quote.seq > 0L) " ↗" else ""
+                b.tvUserQuoteHeader.text = "回复 ${ChatQuoteHelper.roleLabel(quote.role)}$arrow"
+                b.tvUserQuoteBody.text = quote.excerpt
+                b.boxUserQuote.isClickable = quote.seq > 0L
+                b.boxUserQuote.isFocusable = quote.seq > 0L
+                b.boxUserQuote.setOnClickListener(
+                    if (quote.seq > 0L) View.OnClickListener { onJumpToQuoteSeq(quote.seq) } else null
+                )
+            } else {
+                b.boxUserQuote.visibility = View.GONE
+                b.boxUserQuote.setOnClickListener(null)
+            }
+
+            if (localPaths.isNotEmpty()) {
+                b.scrollUserLocalPaths.visibility = View.VISIBLE
+                val lpScroll = b.scrollUserLocalPaths.layoutParams as? ViewGroup.MarginLayoutParams
+                if (lpScroll != null) {
+                    val wantTop = if (quote != null) (6 * dp).toInt() else 0
+                    if (lpScroll.topMargin != wantTop) {
+                        lpScroll.topMargin = wantTop
+                        b.scrollUserLocalPaths.layoutParams = lpScroll
+                    }
+                }
+                b.llUserLocalPaths.removeAllViews()
+                val maxChipW = (220 * dp).toInt()
+                localPaths.forEachIndexed { idx, ref ->
+                    val icon = if (ref.isDir) "📁 " else "📄 "
+                    val label = icon + ChatQuoteHelper.displayPathBaseName(ref.path)
+                    val chip = TextView(ctx).apply {
+                        text = label
+                        textSize = 11.5f
+                        maxLines = 1
+                        maxWidth = maxChipW
+                        ellipsize = TextUtils.TruncateAt.MIDDLE
+                        setTextColor(ContextCompat.getColor(ctx, R.color.text_user_bubble))
+                        setBackgroundResource(R.drawable.bg_user_path_pill)
+                        setPadding((8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
+                        isClickable = true
+                        isFocusable = true
+                        setOnClickListener { onCopyLocalPath(ref) }
+                    }
+                    val chipLp = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        if (idx > 0) marginStart = (6 * dp).toInt()
+                    }
+                    b.llUserLocalPaths.addView(chip, chipLp)
+                }
+            } else {
+                b.scrollUserLocalPaths.visibility = View.GONE
+                b.llUserLocalPaths.removeAllViews()
+            }
+
+            val hasAbove = quote != null || localPaths.isNotEmpty()
+            val lpBody = b.tvUserContent.layoutParams as? ViewGroup.MarginLayoutParams
+            if (lpBody != null) {
+                val wantTop = if (hasAbove && hasBodyText) (6 * dp).toInt() else 0
+                if (lpBody.topMargin != wantTop) {
+                    lpBody.topMargin = wantTop
+                    b.tvUserContent.layoutParams = lpBody
+                }
+            }
+            b.boxUserBubble.visibility = if (hasAbove || hasBodyText) View.VISIBLE else View.GONE
+        }
+
         fun bindReal(
             item: AgyChatItem,
             scope: CoroutineScope,
             hostTag: HostTag,
             onPreviewImage: (String, List<String>) -> Unit,
             onOpenUrl: (String) -> Unit,
+            onJumpToQuoteSeq: (Long) -> Unit,
+            onCopyLocalPath: (LocalPathRef) -> Unit,
             onUserLongPress: (AgyChatItem) -> Unit
         ) {
-            val (imagePaths, cleanText) = ChatImageHelper.extractUserImageRefs(item.content)
-            bindImageStrip(imagePaths, scope, hostTag, onPreviewImage)
+            val parsed = ChatQuoteHelper.extractAll(item.content)
+            bindImageStrip(parsed.imagePaths, scope, hostTag, onPreviewImage)
+            val cleanText = parsed.bodyText
+            bindQuoteAndLocalPaths(
+                quote = parsed.quote,
+                localPaths = parsed.localPaths,
+                hasBodyText = cleanText.isNotEmpty(),
+                onJumpToQuoteSeq = onJumpToQuoteSeq,
+                onCopyLocalPath = onCopyLocalPath
+            )
+            b.boxUserBubble.alpha = 1f
             b.tvUserContent.alpha = 1f
             if (cleanText.isNotEmpty()) {
                 b.tvUserContent.visibility = View.VISIBLE
@@ -5417,10 +5811,15 @@ class ChatMessageAdapter(
             } else {
                 b.tvUserStatus.visibility = View.GONE
             }
-            b.tvUserContent.setOnLongClickListener {
+            val longClick = View.OnLongClickListener {
                 onUserLongPress(item)
                 true
             }
+            b.boxUserBubble.setOnLongClickListener(longClick)
+            b.boxUserBubble.setOnClickListener(null)
+            b.boxUserQuote.setOnLongClickListener(longClick)
+            b.tvUserContent.setOnLongClickListener(longClick)
+            b.tvUserContent.setOnClickListener(null)
             b.tvUserStatus.setOnClickListener(null)
         }
 
@@ -5429,15 +5828,26 @@ class ChatMessageAdapter(
             scope: CoroutineScope,
             hostTag: HostTag,
             onPreviewImage: (String, List<String>) -> Unit,
+            onJumpToQuoteSeq: (Long) -> Unit,
+            onCopyLocalPath: (LocalPathRef) -> Unit,
             onOptimisticClick: (OptimisticPrompt) -> Unit
         ) {
-            val (imagePaths, cleanText) = ChatImageHelper.extractUserImageRefs(opt.text)
-            bindImageStrip(imagePaths, scope, hostTag, onPreviewImage)
-            b.tvUserContent.alpha = when (opt.status) {
+            val parsed = ChatQuoteHelper.extractAll(opt.text)
+            bindImageStrip(parsed.imagePaths, scope, hostTag, onPreviewImage)
+            val cleanText = parsed.bodyText
+            bindQuoteAndLocalPaths(
+                quote = parsed.quote,
+                localPaths = parsed.localPaths,
+                hasBodyText = cleanText.isNotEmpty(),
+                onJumpToQuoteSeq = onJumpToQuoteSeq,
+                onCopyLocalPath = onCopyLocalPath
+            )
+            b.boxUserBubble.alpha = when (opt.status) {
                 "failed" -> 0.65f
                 "unconfirmed" -> 0.72f
                 else -> 0.85f
             }
+            b.tvUserContent.alpha = 1f
             if (cleanText.isNotEmpty()) {
                 b.tvUserContent.visibility = View.VISIBLE
                 b.tvUserContent.text = cleanText
@@ -5466,11 +5876,15 @@ class ChatMessageAdapter(
                     b.tvUserStatus.setTextColor(ContextCompat.getColor(b.root.context, R.color.status_red))
                 }
             }
+            b.boxUserBubble.setOnLongClickListener(null)
+            b.boxUserQuote.setOnLongClickListener(null)
             b.tvUserContent.setOnLongClickListener(null)
             b.tvUserStatus.setOnClickListener { onOptimisticClick(opt) }
-            b.tvUserContent.setOnClickListener {
+            val bubbleTap = View.OnClickListener {
                 if (opt.status == "failed" || opt.status == "unconfirmed") onOptimisticClick(opt)
             }
+            b.boxUserBubble.setOnClickListener(bubbleTap)
+            b.tvUserContent.setOnClickListener(bubbleTap)
         }
     }
 
@@ -5511,19 +5925,25 @@ class ChatMessageAdapter(
             scope: CoroutineScope,
             hostTag: HostTag,
             expandedSet: MutableSet<String>,
+            canQuote: Boolean,
             onDownloadFile: (String) -> Unit,
             onPreviewImage: (String, List<String>) -> Unit,
             onOpenUrl: (String) -> Unit,
             onCopyText: (String) -> Unit,
-            onFreeSelectText: (String, String) -> Unit,
+            onFreeSelectText: (String, String, Long, String, Boolean) -> Unit,
+            onQuoteItem: (AgyChatItem) -> Unit,
             onShareReply: (AgyChatItem) -> Unit
         ) {
             bindThinking(item, expandedSet, onCopyText)
             b.tvAssistantTime.text = UiFormatHelper.parseIsoUtcMillis(item.createdAt)
                 ?.let { UiFormatHelper.formatBubbleTime(it) }
                 ?: formatRelativeTime(item.createdAt)
+            b.btnQuoteReply.visibility = if (canQuote && item.content.isNotBlank()) View.VISIBLE else View.GONE
+            b.btnQuoteReply.setOnClickListener { onQuoteItem(item) }
             b.btnCopyReply.setOnClickListener { onCopyText(item.content) }
-            b.btnSelectReply.setOnClickListener { onFreeSelectText("自由选择复制", item.content) }
+            b.btnSelectReply.setOnClickListener {
+                onFreeSelectText("自由选择复制", item.content, item.seq.toLong(), ChatQuoteHelper.ROLE_ASSISTANT, false)
+            }
             b.btnShareReply.visibility = if (item.content.isNotBlank()) View.VISIBLE else View.GONE
             b.btnShareReply.setOnClickListener { onShareReply(item) }
 
@@ -5675,7 +6095,9 @@ class ChatMessageAdapter(
                                 setPadding((8 * dp).toInt(), (3 * dp).toInt(), (4 * dp).toInt(), (3 * dp).toInt())
                                 isClickable = true
                                 isFocusable = true
-                                setOnClickListener { onFreeSelectText("$langText 代码", seg.code) }
+                                setOnClickListener {
+                                    onFreeSelectText("$langText 代码", seg.code, item.seq.toLong(), ChatQuoteHelper.ROLE_ASSISTANT, true)
+                                }
                             }
                             footer.addView(btnCopyCode)
                             footer.addView(View(ctx), LinearLayout.LayoutParams(0, 1, 1f))

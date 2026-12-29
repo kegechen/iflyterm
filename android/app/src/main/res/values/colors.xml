@@ -52,4 +52,12 @@
     <color name="border_transport_boost">#6610B981</color>
     <color name="text_transport_boost">#047857</color>
     <color name="ripple_transport_boost">#2910B981</color>
+
+    <!-- Chat Quote & Local Path Pill Palette -->
+    <color name="bg_quote_preview">#E4ECF7</color>
+    <color name="border_quote_preview">#CCD9EC</color>
+    <color name="bg_user_quote_block">#A8FFFFFF</color>
+    <color name="border_user_quote_block">#BDD3F5</color>
+    <color name="bg_user_path_pill">#CCFFFFFF</color>
+    <color name="border_user_path_pill">#B5CEF2</color>
 </resources>

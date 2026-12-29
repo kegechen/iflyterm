@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import io.qzz.ifly.agychat.AgyChatApp
 import io.qzz.ifly.agychat.HostTag
+import io.qzz.ifly.agychat.PendingQuote
 import io.qzz.ifly.agychat.UiFormatHelper
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -482,6 +483,7 @@ object ChatSessionStore {
         var pendingDraftSyncRunnable: Runnable? = null
         @Volatile
         var flushingDraft: Boolean = false
+        var pendingQuote: PendingQuote? = null
         val queuedPrompts = mutableListOf<QueuedPrompt>()
         var queueExpanded: Boolean = true
         var serverQueueSupported: Boolean = false
@@ -1895,6 +1897,7 @@ object ChatSessionStore {
             session.stateSeq = 0L
             session.pendingQuestion = null
             session.pendingAuthPrompt = null
+            session.pendingQuote = null
             closeWsInternal(session)
             if (listener != null) {
                 session.pendingReplacement = null
@@ -1952,6 +1955,10 @@ object ChatSessionStore {
                     persistQueue(session)
                 }
                 cancelPendingDraftSync(session)
+                if (target.pendingQuote == null && session.pendingQuote != null) {
+                    target.pendingQuote = session.pendingQuote
+                    session.pendingQuote = null
+                }
                 if (target.draftText.isEmpty() && session.draftText.isNotEmpty()) {
                     val carried = session.draftText
                     session.draftText = ""
