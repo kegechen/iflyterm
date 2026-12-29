@@ -691,7 +691,7 @@ class VoiceCallActivity : AppCompatActivity() {
                 if (st.focusWtPid > 0L) {
                     focusSessionBadge.visibility = View.VISIBLE
                     val label = st.focusTitle.ifBlank { "会话 #${st.focusWtPid}" }
-                    focusSessionBadge.text = "关联会话：$label"
+                    focusSessionBadge.text = "当前通话会话：$label"
                 } else {
                     focusSessionBadge.visibility = View.GONE
                 }
@@ -751,21 +751,18 @@ class VoiceCallActivity : AppCompatActivity() {
                     }
                 }
 
-                // Pending dispatch confirmation card
+                // Pending dispatch confirmation card (voice-first: say "确认发送 / 发过去吧" or "取消")
                 val d = st.pendingDispatch
                 if (d != null) {
                     dispatchCard.visibility = View.VISIBLE
                     val busyNote = if (d.targetState == "running" || d.targetState == "needs_review") {
-                        " · 忙碌中(${d.targetState})"
+                        " · 电脑忙碌将自动排队"
                     } else ""
-                    dispatchTitle.text = "待确认派发 → #${d.targetShortCode} ${d.targetTitle}$busyNote"
-                    val hfTip = if (st.mode == "handsfree") {
-                        "\n口令：说「确认派发给 ${d.targetShortCode}」或双击耳机键"
-                    } else ""
-                    dispatchBody.text = "${d.summary.ifBlank { d.prompt.take(120) }}$hfTip"
+                    dispatchTitle.text = "待派发方案$busyNote"
+                    dispatchBody.text = "${d.summary.ifBlank { d.prompt.take(120) }}\n直接说「确认发送 / 发过去吧」即可语音派发，说「取消」中止"
                     if (st.revokeCountdownMs > 0L) {
                         dispatchCountdownText.visibility = View.VISIBLE
-                        dispatchCountdownText.text = "⏳ ${(st.revokeCountdownMs + 999) / 1000} 秒后执行派发，点取消或说「取消」中止"
+                        dispatchCountdownText.text = "⏳ ${(st.revokeCountdownMs + 999) / 1000} 秒后自动发给电脑，说「取消」可撤回"
                     } else {
                         dispatchCountdownText.visibility = View.GONE
                     }

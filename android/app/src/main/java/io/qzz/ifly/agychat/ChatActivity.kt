@@ -192,6 +192,22 @@ class ChatActivity : AppCompatActivity() {
         }
     }
 
+    private val voicePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val micOk = grants[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (micOk) {
+            startInlineVoiceCallForCurrentSession()
+        } else {
+            Toast.makeText(this, "需要麦克风权限才能发起语音通话", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private var voiceWaveAnimJob: Job? = null
+    private var lastInlineMicMuted: Boolean? = null
+    private var lastInlineSpeakerRoute: Int = -1 // 0=earpiece, 1=speaker, 2=bt
+
     private val pickImagesLauncher = registerForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(4)
     ) { uris ->
@@ -450,6 +466,7 @@ class ChatActivity : AppCompatActivity() {
         binding.btnSlashCommands.setOnClickListener { showSlashCommandsSheet() }
         binding.btnMentionSession.setOnClickListener { showMentionSessionSheet() }
         binding.btnVoiceCall.setOnClickListener { openDirectVoiceCall() }
+        setupInlineVoiceCallDock()
         updateVoiceCallButtonVisibility()
         binding.btnAuthPromptAction.setOnClickListener {
             currentAuthPrompt?.let { prompt ->
@@ -2202,6 +2219,9 @@ class ChatActivity : AppCompatActivity() {
         isActivityStarted = true
         DownloadTaskStore.init(this)
         DownloadTaskStore.addListener(downloadStoreListener)
+        if (BuildConfig.IS_VOICE_BETA && ::binding.isInitialized) {
+            renderInlineVoiceCallState(io.qzz.ifly.agychat.voice.VoiceSessionService.state.value)
+        }
         SessionNotifier.setActiveChat(boundHostId, conversationId, boundPid)
         app.pokeNetworkAsync()
         ensureSlashCatalogLoaded(forceRefresh = false)
@@ -2284,8 +2304,207 @@ class ChatActivity : AppCompatActivity() {
         }
     }
 
+    private fun setupInlineVoiceCallDock() {
+        if (!BuildConfig.IS_VOICE_BETA) return
+
+        fun ovalBg(color: Int) = android.graphics.drawable.GradientDrawable().apply {
+            shape = android.graphics.drawable.GradientDrawable.OVAL
+            setColor(color)
+        }
+        binding.circleVoiceInlineHangup.background = ovalBg(0xFFEF4444.toInt())
+        binding.circleVoiceInlineMic.background = ovalBg(0xFF334155.toInt())
+        binding.circleVoiceInlineSpeaker.background = ovalBg(0xFF2563EB.toInt())
+
+        binding.btnVoiceInlineMic.setOnClickListener {
+            io.qzz.ifly.agychat.voice.VoiceSessionService.sendCommand(
+                this,
+                io.qzz.ifly.agychat.voice.VoiceSessionService.ACTION_TOGGLE_PAUSE
+            )
+        }
+        binding.btnVoiceInlineHangup.setOnClickListener {
+            io.qzz.ifly.agychat.voice.VoiceSessionService.sendCommand(
+                this,
+                io.qzz.ifly.agychat.voice.VoiceSessionService.ACTION_STOP
+            )
+        }
+        binding.btnVoiceInlineSpeaker.setOnClickListener {
+            io.qzz.ifly.agychat.voice.VoiceSessionService.sendCommand(
+                this,
+                io.qzz.ifly.agychat.voice.VoiceSessionService.ACTION_TOGGLE_SPEAKER
+            )
+        }
+        binding.btnVoiceInlineQuickAction.setOnClickListener {
+            io.qzz.ifly.agychat.voice.VoiceSessionService.sendCommand(
+                this,
+                io.qzz.ifly.agychat.voice.VoiceSessionService.ACTION_SEND_NOW
+            )
+        }
+        binding.btnVoiceDispatchConfirm.setOnClickListener {
+            io.qzz.ifly.agychat.voice.VoiceSessionService.sendCommand(
+                this,
+                io.qzz.ifly.agychat.voice.VoiceSessionService.ACTION_CONFIRM_DISPATCH
+            ) {
+                putExtra(io.qzz.ifly.agychat.voice.VoiceSessionService.EXTRA_ENQUEUE_IF_BUSY, true)
+            }
+        }
+        binding.btnVoiceDispatchCancel.setOnClickListener {
+            io.qzz.ifly.agychat.voice.VoiceSessionService.sendCommand(
+                this,
+                io.qzz.ifly.agychat.voice.VoiceSessionService.ACTION_CANCEL_DISPATCH
+            )
+        }
+
+        scope.launch {
+            io.qzz.ifly.agychat.voice.VoiceSessionService.state.collect { st ->
+                if (isFinishing || isDestroyed) return@collect
+                renderInlineVoiceCallState(st)
+            }
+        }
+    }
+
+    private fun renderInlineVoiceCallState(st: io.qzz.ifly.agychat.voice.VoiceSessionService.UiState) {
+        if (!isActivityStarted || isFinishing || isDestroyed) return
+        val activeForThisChat = st.running && boundPid > 0L && st.focusWtPid == boundPid
+        if (!activeForThisChat) {
+            if (binding.cardInlineVoiceCall.visibility != View.GONE) {
+                binding.cardInlineVoiceCall.visibility = View.GONE
+                binding.cardComposer.visibility = View.VISIBLE
+            }
+            voiceWaveAnimJob?.cancel()
+            voiceWaveAnimJob = null
+            return
+        }
+
+        if (binding.cardComposer.visibility != View.GONE) {
+            binding.cardComposer.visibility = View.GONE
+            binding.cardInlineVoiceCall.visibility = View.VISIBLE
+        }
+
+        val name = st.assistantName.ifBlank { io.qzz.ifly.agychat.voice.VoiceModelPluginStore.getAssistantName(this) }
+        val phaseLabel = when (st.phase) {
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.INITIALIZING -> "正在连接..."
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.LISTENING -> "聆听中"
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.BUFFERING_SEND -> "即将发送..."
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.THINKING -> "思考中..."
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.SPEAKING -> "讲话中"
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.PAUSED -> "已静音"
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.ERROR -> "异常"
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.IDLE -> "已挂断"
+        }
+        binding.tvVoiceInlineStatus.text = "$name · $phaseLabel"
+
+        val latestEntry = st.entries.lastOrNull()
+        binding.tvVoiceInlineCaption.text = when {
+            st.livePartialText.isNotBlank() -> "你：${st.livePartialText}"
+            latestEntry != null && latestEntry.role == "assistant" -> "$name：${latestEntry.text}"
+            latestEntry != null && latestEntry.role == "user" -> "你：${latestEntry.text}"
+            else -> st.statusHint
+        }
+
+        val quickText = when {
+            st.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.SPEAKING ||
+                st.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.THINKING -> "打断"
+            st.livePartialText.isNotBlank() &&
+                st.phase != io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.PAUSED -> "发送"
+            else -> ""
+        }
+        binding.btnVoiceInlineQuickAction.visibility = if (quickText.isNotEmpty()) View.VISIBLE else View.GONE
+        if (quickText.isNotEmpty()) binding.btnVoiceInlineQuickAction.text = quickText
+
+        fun ovalBg(color: Int) = android.graphics.drawable.GradientDrawable().apply {
+            shape = android.graphics.drawable.GradientDrawable.OVAL
+            setColor(color)
+        }
+        val muted = st.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.PAUSED
+        if (lastInlineMicMuted != muted) {
+            lastInlineMicMuted = muted
+            binding.circleVoiceInlineMic.background = ovalBg(if (muted) 0xFFE2E8F0.toInt() else 0xFF334155.toInt())
+            binding.ivVoiceInlineMic.setImageResource(if (muted) R.drawable.ic_call_mic_off else R.drawable.ic_call_mic_on)
+            binding.tvVoiceInlineMic.text = if (muted) "已静音" else "麦克风"
+        }
+
+        val routeCode = when {
+            st.bluetoothScoActive -> 2
+            st.speakerOn -> 1
+            else -> 0
+        }
+        if (lastInlineSpeakerRoute != routeCode) {
+            lastInlineSpeakerRoute = routeCode
+            when (routeCode) {
+                2 -> {
+                    binding.circleVoiceInlineSpeaker.background = ovalBg(0xFF0EA5E9.toInt())
+                    binding.ivVoiceInlineSpeaker.setImageResource(R.drawable.ic_call_speaker_on)
+                    binding.tvVoiceInlineSpeaker.text = "蓝牙耳麦"
+                }
+                1 -> {
+                    binding.circleVoiceInlineSpeaker.background = ovalBg(0xFFE2E8F0.toInt())
+                    binding.ivVoiceInlineSpeaker.setImageResource(R.drawable.ic_call_speaker_on)
+                    binding.tvVoiceInlineSpeaker.text = "扬声器"
+                }
+                else -> {
+                    binding.circleVoiceInlineSpeaker.background = ovalBg(0xFF334155.toInt())
+                    binding.ivVoiceInlineSpeaker.setImageResource(R.drawable.ic_call_earpiece)
+                    binding.tvVoiceInlineSpeaker.text = "听筒"
+                }
+            }
+        }
+
+        // Only show pending dispatch card right before dispatching a proposal to this session
+        val d = st.pendingDispatch
+        if (d != null) {
+            binding.cardVoicePendingDispatch.visibility = View.VISIBLE
+            val busyTag = if (d.targetState == "running" || d.targetState == "needs_review") "（忙碌将排队）" else ""
+            binding.tvVoiceDispatchTitle.text = "即将发给当前会话$busyTag"
+            binding.tvVoiceDispatchBody.text = d.summary.ifBlank { d.prompt.take(120) }
+            binding.tvVoiceDispatchHint.text = if (st.revokeCountdownMs > 0L) {
+                "⏳ ${(st.revokeCountdownMs + 999) / 1000} 秒后自动发给电脑，说「取消」撤回"
+            } else {
+                "说「确认发送 / 发过去吧」即派发，说「取消」中止"
+            }
+        } else {
+            binding.cardVoicePendingDispatch.visibility = View.GONE
+        }
+
+        val waveMode = when (st.phase) {
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.PAUSED,
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.IDLE,
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.ERROR -> io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.MUTED
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.THINKING,
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.INITIALIZING -> io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.THINKING
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.SPEAKING -> io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.SPEAKING
+            else -> io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.LISTENING
+        }
+        binding.voiceWaveView.updateAudio(st.micLevel, waveMode)
+
+        val needTicker = waveMode == io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.THINKING ||
+            waveMode == io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.SPEAKING
+        if (needTicker) {
+            if (voiceWaveAnimJob == null || voiceWaveAnimJob?.isActive != true) {
+                voiceWaveAnimJob = scope.launch {
+                    while (isActive && isActivityStarted) {
+                        val cur = io.qzz.ifly.agychat.voice.VoiceSessionService.state.value
+                        if (!cur.running) break
+                        val m = when (cur.phase) {
+                            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.THINKING,
+                            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.INITIALIZING -> io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.THINKING
+                            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.SPEAKING -> io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.SPEAKING
+                            else -> break
+                        }
+                        binding.voiceWaveView.updateAudio(cur.micLevel, m)
+                        delay(110L)
+                    }
+                }
+            }
+        } else {
+            voiceWaveAnimJob?.cancel()
+            voiceWaveAnimJob = null
+        }
+    }
+
     private fun updateVoiceCallButtonVisibility() {
         val visible = BuildConfig.IS_VOICE_BETA &&
+            activeSessionKind == "main" &&
+            boundPid > 0L &&
             io.qzz.ifly.agychat.voice.VoiceModelPluginStore.hasAnyInstalledPack(this)
         binding.btnVoiceCall.visibility = if (visible) View.VISIBLE else View.GONE
         if (visible) {
@@ -2296,21 +2515,37 @@ class ChatActivity : AppCompatActivity() {
 
     private fun openDirectVoiceCall() {
         if (!BuildConfig.IS_VOICE_BETA ||
+            boundPid <= 0L ||
             !io.qzz.ifly.agychat.voice.VoiceModelPluginStore.hasAnyInstalledPack(this)
         ) {
             return
         }
-        val intent = Intent(this, io.qzz.ifly.agychat.voice.VoiceCallActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            if (boundPid > 0L) {
-                putExtra(io.qzz.ifly.agychat.voice.VoiceCallActivity.EXTRA_FOCUS_WT_PID, boundPid)
-                putExtra(
-                    io.qzz.ifly.agychat.voice.VoiceCallActivity.EXTRA_FOCUS_TITLE,
-                    binding.tvChatTitle.text?.toString().orEmpty()
-                )
-            }
+        hideKeyboard()
+        val needed = ArrayList<String>()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.RECORD_AUDIO)
         }
-        startActivity(intent)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed.add(Manifest.permission.BLUETOOTH_CONNECT)
+        }
+        if (needed.isEmpty()) {
+            startInlineVoiceCallForCurrentSession()
+        } else {
+            voicePermissionLauncher.launch(needed.toTypedArray())
+        }
+    }
+
+    private fun startInlineVoiceCallForCurrentSession() {
+        val title = binding.tvChatTitle.text?.toString().orEmpty()
+        io.qzz.ifly.agychat.voice.VoiceSessionService.sendCommand(
+            this,
+            io.qzz.ifly.agychat.voice.VoiceSessionService.ACTION_START
+        ) {
+            putExtra(io.qzz.ifly.agychat.voice.VoiceSessionService.EXTRA_FOCUS_WT_PID, boundPid)
+            putExtra(io.qzz.ifly.agychat.voice.VoiceSessionService.EXTRA_FOCUS_TITLE, title)
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -2505,6 +2740,8 @@ class ChatActivity : AppCompatActivity() {
 
     override fun onStop() {
         isActivityStarted = false
+        voiceWaveAnimJob?.cancel()
+        voiceWaveAnimJob = null
         DownloadTaskStore.removeListener(downloadStoreListener)
         downloadCardRefreshPending = false
         if (::binding.isInitialized) {
@@ -2535,6 +2772,8 @@ class ChatActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        voiceWaveAnimJob?.cancel()
+        voiceWaveAnimJob = null
         if (::inlineAudioPlayer.isInitialized) {
             inlineAudioPlayer.release()
         }
@@ -3976,6 +4215,7 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun updateModeBars() {
+        updateVoiceCallButtonVisibility()
         val isSide = activeSessionKind != "main"
         val online = !isSide && boundPid > 0L
         binding.barSideSession.visibility = if (isSide) View.VISIBLE else View.GONE

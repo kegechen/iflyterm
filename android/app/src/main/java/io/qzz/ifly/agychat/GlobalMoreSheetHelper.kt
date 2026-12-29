@@ -126,28 +126,15 @@ object GlobalMoreSheetHelper {
 
         if (BuildConfig.IS_VOICE_BETA) {
             val installed = io.qzz.ifly.agychat.voice.VoiceModelPluginStore.hasAnyInstalledPack(context)
-            val assistantName = io.qzz.ifly.agychat.voice.VoiceModelPluginStore.getAssistantName(context)
-            val voiceItems = mutableListOf<MenuItem>()
-            if (installed) {
-                voiceItems.add(
-                    MenuItem.Action(
-                        title = "📞 呼叫 $assistantName（语音通话）",
-                        value = if (io.qzz.ifly.agychat.voice.VoiceSessionService.isRunning()) "通话中" else "已就绪",
-                        subtitle = "随时语音沟通想法、查看电脑会话进度与确认派单"
-                    ) {
-                        context.startActivity(
-                            Intent(context, io.qzz.ifly.agychat.voice.VoiceCallActivity::class.java).apply {
-                                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                            }
-                        )
-                    }
-                )
-            }
-            voiceItems.add(
+            val voiceItems = listOf(
                 MenuItem.Action(
                     title = "语音插件设置（Beta）",
                     value = if (installed) "已安装" else "未安装",
-                    subtitle = if (installed) "自定义助手名称、切换女声/男声、管理模型与卸载" else "按需下载开源流式语音模型包（默认 0 MB 占用）"
+                    subtitle = if (installed) {
+                        "自定义助手名字、切换女声/男声与模型管理（进入任意会话点电话图标通话）"
+                    } else {
+                        "按需下载开源流式语音模型包（默认 0 MB 占用）"
+                    }
                 ) {
                     context.startActivity(
                         Intent(context, io.qzz.ifly.agychat.voice.VoicePluginSettingsActivity::class.java).apply {

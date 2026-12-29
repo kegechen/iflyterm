@@ -86,12 +86,12 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
 
         // Header card
         root.addView(TextView(this).apply {
-            text = "端侧开源听写 + 自然神经语音播报 + PC 端可插拔大脑"
+            text = "端侧开源听写 + 自然神经语音播报 + 单会话直连"
             textSize = 15f
             setTypeface(typeface, Typeface.BOLD)
         })
         root.addView(TextView(this).apply {
-            text = "默认零模型占用、零界面图标干扰；安装端侧模型后，聊天输入框与首页顶栏会自动出现一键拨号通话按钮。覆盖更新版本不会删除已下载的模型包。"
+            text = "默认零模型占用、零界面干扰；安装端侧模型后，进入任意电脑会话页面，输入框右侧会自动出现电话按钮，直接针对该会话语音沟通并纯语音确认派发。覆盖更新不会删除已下载的模型包。"
             textSize = 12.5f
             alpha = 0.78f
             setPadding(0, dp(4), 0, dp(12))
@@ -189,13 +189,11 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         progressContainer.addView(progressBar, lp(top = 4))
         root.addView(progressContainer, lp(top = 4, bottom = 8))
 
-        // Launch button
+        // Usage hint (calls are always launched inside a specific conversation)
         launchCallBtn = MaterialButton(this).apply {
-            text = "📞 立即发起语音通话"
+            text = "返回会话列表，在具体会话内点电话图标通话"
             isEnabled = false
-            setOnClickListener {
-                startActivity(Intent(this@VoicePluginSettingsActivity, VoiceCallActivity::class.java))
-            }
+            setOnClickListener { finish() }
         }
         root.addView(launchCallBtn, lp(top = 6, bottom = 10))
 
@@ -537,7 +535,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
             "插件状态：未安装（0 MB 占用 · 输入框隐藏通话按钮，下载后自动显示）"
         }
         val installing = VoiceModelPluginStore.installState.value.active
-        launchCallBtn.text = "📞 立即呼叫 $assistantName"
+        launchCallBtn.text = if (hasInstalled) "✓ 已就绪：返回具体会话点电话图标呼叫 $assistantName" else "下载模型后，在具体会话输入框旁点电话图标通话"
         launchCallBtn.isEnabled = hasInstalled && !installing
         uninstallAllBtn.visibility = if (hasInstalled || diskMB > 0.1) View.VISIBLE else View.GONE
 
@@ -633,8 +631,8 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     }
 
     private fun showEouSilenceDialog() {
-        val options = arrayOf("2.0 秒（节奏紧凑）", "2.8 秒（散步思考推荐）", "3.5 秒（深度思考 / 开车）", "4.5 秒（超长思考不打断）")
-        val values = longArrayOf(2000L, 2800L, 3500L, 4500L)
+        val options = arrayOf("0.9 秒（极速秒回）", "1.3 秒（流畅对话推荐）", "2.0 秒（边想边说）", "3.0 秒（深度思考不打断）")
+        val values = longArrayOf(900L, 1300L, 2000L, 3000L)
         val cur = VoiceModelPluginStore.getEouSilenceMs(this)
         val checked = values.indices.minByOrNull { kotlin.math.abs(values[it] - cur) } ?: 1
         if (!isActivityAlive()) return

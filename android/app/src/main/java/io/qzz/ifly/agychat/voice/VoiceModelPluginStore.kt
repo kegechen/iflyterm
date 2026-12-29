@@ -313,10 +313,10 @@ object VoiceModelPluginStore {
     }
 
     fun getEouSilenceMs(context: Context): Long =
-        prefs(context).getLong(KEY_EOU_SILENCE_MS, 2800L).coerceIn(1500L, 5000L)
+        prefs(context).getLong(KEY_EOU_SILENCE_MS, 1300L).coerceIn(800L, 4500L)
 
     fun setEouSilenceMs(context: Context, ms: Long) {
-        prefs(context).edit().putLong(KEY_EOU_SILENCE_MS, ms.coerceIn(1500L, 5000L)).apply()
+        prefs(context).edit().putLong(KEY_EOU_SILENCE_MS, ms.coerceIn(800L, 4500L)).apply()
     }
 
     fun getDefaultMode(context: Context): String =

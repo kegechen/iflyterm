@@ -33,6 +33,7 @@ import androidx.core.content.ContextCompat
 import io.qzz.ifly.agychat.AgyChatApp
 import io.qzz.ifly.agychat.BuildConfig
 import io.qzz.ifly.agychat.R
+import io.qzz.ifly.agychat.data.DiagLogStore
 import io.qzz.ifly.agychat.data.SoundEffectManager
 import io.qzz.ifly.agychat.data.VoiceChatStreamListener
 import io.qzz.ifly.agychat.data.VoicePendingDispatch
@@ -108,6 +109,7 @@ class VoiceSessionService : Service() {
         val voiceSessionId: String = "",
         val startedAtMs: Long = 0L,
         val speakerOn: Boolean = true,
+        val micLevel: Float = 0f,
         val livePartialText: String = "",
         val statusHint: String = "未启动",
         val commitBufferProgress: Float = 0f, // 0..1 during 1.8s anti-early-send countdown
@@ -230,6 +232,8 @@ class VoiceSessionService : Service() {
     @Volatile
     private var bufferStartedAtMs: Long = 0L
     @Volatile
+    private var echoGuardUntilMs: Long = 0L
+    @Volatile
     private var latestPartial: String = ""
     @Volatile
     private var forceSendRequested: Boolean = false
@@ -317,9 +321,13 @@ class VoiceSessionService : Service() {
         if (requestedMode != null) {
             currentMode = if (requestedMode == "handsfree") "handsfree" else "brainstorm"
         }
+        val switchedSession = requestedFocusPid > 0L && requestedFocusPid != focusWtPid
         if (requestedFocusPid > 0L) {
             focusWtPid = requestedFocusPid
             focusTitle = requestedFocusTitle.trim()
+        }
+        if (switchedSession) {
+            voiceSessionId = "v_" + UUID.randomUUID().toString().replace("-", "").take(12)
         }
         val assistantName = VoiceModelPluginStore.getAssistantName(this)
         val voiceOpt = VoiceModelPluginStore.getTtsVoiceOption(this)
@@ -332,13 +340,32 @@ class VoiceSessionService : Service() {
         }
 
         if (_state.value.running) {
-            updateState {
-                it.copy(
-                    assistantName = assistantName,
-                    ttsVoiceLabel = voiceOpt.shortLabel,
-                    focusWtPid = focusWtPid,
-                    focusTitle = focusTitle
-                )
+            if (switchedSession) {
+                interruptPlaybackAndUpstream()
+                cancelRevokeCountdown()
+                updateState {
+                    it.copy(
+                        assistantName = assistantName,
+                        ttsVoiceLabel = voiceOpt.shortLabel,
+                        focusWtPid = focusWtPid,
+                        focusTitle = focusTitle,
+                        voiceSessionId = voiceSessionId,
+                        entries = emptyList(),
+                        pendingDispatch = null,
+                        revokeCountdownMs = 0L,
+                        phase = Phase.LISTENING,
+                        statusHint = "已切换到会话：${focusTitle.ifBlank { "#$focusWtPid" }}"
+                    )
+                }
+            } else {
+                updateState {
+                    it.copy(
+                        assistantName = assistantName,
+                        ttsVoiceLabel = voiceOpt.shortLabel,
+                        focusWtPid = focusWtPid,
+                        focusTitle = focusTitle
+                    )
+                }
             }
             return
         }
@@ -552,34 +579,53 @@ class VoiceSessionService : Service() {
                 if (read <= 0) continue
                 val phase = _state.value.phase
                 if (phase == Phase.PAUSED || phase == Phase.ERROR || phase == Phase.INITIALIZING) {
+                    if (_state.value.micLevel != 0f) {
+                        updateState { it.copy(micLevel = 0f) }
+                    }
                     continue
                 }
+                var sumSq = 0.0
                 for (i in 0 until read) {
-                    floatBuf[i] = shortBuf[i] / 32768.0f
+                    val v = shortBuf[i] / 32768.0f
+                    floatBuf[i] = v
+                    sumSq += (v * v).toDouble()
                 }
+                val rms = kotlin.math.sqrt(sumSq / read.coerceAtLeast(1)).toFloat()
+                // Map typical speech RMS (0.008..0.22) smoothly to 0..1 for the inline waveform UI.
+                val normLevel = ((rms - 0.006f) / 0.14f).coerceIn(0f, 1f)
                 val samples = if (read == floatBuf.size) floatBuf else floatBuf.copyOf(read)
                 val eng = engine ?: continue
 
                 if (phase == Phase.SPEAKING) {
-                    // Barge-in detection while speaking (require 4 consecutive speech frames to resist speaker echo)
-                    val speech = eng.detectSpeechOnly(samples)
-                    if (speech) {
-                        bargeInSpeechFrames++
-                        if (bargeInSpeechFrames >= 4) {
-                            bargeInSpeechFrames = 0
-                            interruptPlaybackAndUpstream()
-                            eng.resetUtterance()
-                            latestPartial = ""
-                            bufferStartedAtMs = 0L
-                            lastSpeechAtMs = System.currentTimeMillis()
-                            updateState {
-                                it.copy(
-                                    phase = Phase.LISTENING,
-                                    livePartialText = "",
-                                    commitBufferProgress = 0f,
-                                    statusHint = "已打断，继续听你说..."
-                                )
+                    if (_state.value.micLevel != 0f) {
+                        updateState { it.copy(micLevel = 0f) }
+                    }
+                    // Only allow automatic VAD barge-in when wearing headphones/Bluetooth headset.
+                    // On phone loudspeaker, USAGE_MEDIA audio is NOT cancelled by hardware AEC, so
+                    // auto-VAD would hear the assistant's own voice after ~0.4s and kill playback mid-sentence!
+                    if (hasPrivateHeadsetConnected()) {
+                        val speech = eng.detectSpeechOnly(samples)
+                        if (speech) {
+                            bargeInSpeechFrames++
+                            if (bargeInSpeechFrames >= 5) {
+                                bargeInSpeechFrames = 0
+                                DiagLogStore.log("Voice", "headset barge-in triggered")
+                                interruptPlaybackAndUpstream()
+                                eng.resetUtterance()
+                                latestPartial = ""
+                                bufferStartedAtMs = 0L
+                                lastSpeechAtMs = System.currentTimeMillis()
+                                updateState {
+                                    it.copy(
+                                        phase = Phase.LISTENING,
+                                        livePartialText = "",
+                                        commitBufferProgress = 0f,
+                                        statusHint = "已打断，继续听你说..."
+                                    )
+                                }
                             }
+                        } else {
+                            bargeInSpeechFrames = 0
                         }
                     } else {
                         bargeInSpeechFrames = 0
@@ -589,8 +635,21 @@ class VoiceSessionService : Service() {
                 bargeInSpeechFrames = 0
 
                 if (phase == Phase.THINKING) {
+                    if (_state.value.micLevel != 0f) {
+                        updateState { it.copy(micLevel = 0f) }
+                    }
                     continue
                 }
+
+                // Ignore trailing loudspeaker reverberation right after playback stops.
+                if (System.currentTimeMillis() < echoGuardUntilMs) {
+                    if (_state.value.micLevel != 0f) {
+                        updateState { it.copy(micLevel = 0f) }
+                    }
+                    continue
+                }
+
+                updateState { it.copy(micLevel = normLevel) }
 
                 val feed = eng.feedAudio(samples, sampleRate)
                 val now = System.currentTimeMillis()
@@ -669,15 +728,17 @@ class VoiceSessionService : Service() {
             return
         }
 
-        // Check hands-free dispatch voice confirmation guard BEFORE sending to LLM (P0-1c)
+        // Pure voice dispatch confirmation/cancel whenever a pending draft exists
+        // (no screen tap or short-code memorization required during a voice call!).
         val pending = _state.value.pendingDispatch
-        if (pending != null && currentMode == "handsfree") {
+        if (pending != null) {
             if (VoiceTurnController.matchesCancelCommand(finalText)) {
+                appendEntry("user", finalText)
                 cancelPendingDispatch("已语音取消派发")
-                speakQuickPrompt("好的，已取消派发。")
+                speakQuickPrompt("好的，已经取消了。")
                 return
             }
-            if (VoiceTurnController.matchesHandsfreeDispatchConfirm(finalText, pending.targetShortCode)) {
+            if (VoiceTurnController.matchesNaturalVoiceDispatchConfirm(finalText)) {
                 appendEntry("user", finalText)
                 startHandsfreeRevokeCountdown(pending)
                 return
@@ -708,6 +769,12 @@ class VoiceSessionService : Service() {
 
         val assistantEntryId = "a_$turnId"
         val accumulated = StringBuilder()
+        val speakingHint = if (hasPrivateHeadsetConnected()) {
+            "$assistantName 播报中（开口可随时打断）"
+        } else {
+            "$assistantName 播报中（点打断可插话）"
+        }
+        DiagLogStore.log("Voice", "sendTurn id=$turnId pid=$focusWtPid chars=${text.length} headset=${hasPrivateHeadsetConnected()}")
 
         activeSseCall = AgyChatApp.instance.api.streamVoiceChat(
             voiceSessionId = voiceSessionId,
@@ -719,6 +786,7 @@ class VoiceSessionService : Service() {
             listener = object : VoiceChatStreamListener {
                 override fun onToolStatus(tool: String, message: String) {
                     if (turnGen != ttsGeneration.get() || stopping.get()) return
+                    DiagLogStore.log("Voice", "tool=$tool msg=$message")
                     updateState { it.copy(statusHint = message.ifBlank { "正在查询电脑状态..." }) }
                 }
 
@@ -733,7 +801,7 @@ class VoiceSessionService : Service() {
                             if (enqueueTtsSentence(s, turnGen)) enqueuedAny = true
                         }
                         if (enqueuedAny && turnGen == ttsGeneration.get() && !stopping.get()) {
-                            updateState { it.copy(phase = Phase.SPEAKING, statusHint = "$assistantName 播报中（开口可随时打断）") }
+                            updateState { it.copy(phase = Phase.SPEAKING, statusHint = speakingHint) }
                             updateNotification("$assistantName 播报中...")
                         }
                     }
@@ -741,6 +809,7 @@ class VoiceSessionService : Service() {
 
                 override fun onPendingDispatch(draft: VoicePendingDispatch) {
                     if (turnGen != ttsGeneration.get() || stopping.get()) return
+                    DiagLogStore.log("Voice", "pending_dispatch id=${draft.dispatchId} pid=${draft.targetWtPid}")
                     updateState { it.copy(pendingDispatch = draft) }
                 }
 
@@ -749,12 +818,13 @@ class VoiceSessionService : Service() {
                     val tail = sentenceChunker.flush()
                     if (tail.isNotEmpty()) {
                         if (enqueueTtsSentence(tail, turnGen) && turnGen == ttsGeneration.get() && !stopping.get()) {
-                            updateState { it.copy(phase = Phase.SPEAKING, statusHint = "$assistantName 播报中（开口可随时打断）") }
+                            updateState { it.copy(phase = Phase.SPEAKING, statusHint = speakingHint) }
                         }
                     }
                     if (fullText.isNotBlank()) {
                         upsertAssistantEntry(assistantEntryId, fullText)
                     }
+                    DiagLogStore.log("Voice", "onDone chars=${fullText.length} pendingTts=${ttsPendingUtterances.get()}")
                     val shouldReturnListening = synchronized(ttsLock) {
                         if (turnGen != ttsGeneration.get() || stopping.get()) {
                             false
@@ -770,9 +840,9 @@ class VoiceSessionService : Service() {
 
                 override fun onError(message: String) {
                     if (turnGen != ttsGeneration.get() || stopping.get()) return
+                    DiagLogStore.log("Voice", "sse onError: $message")
                     sseTurnDone.set(true)
                     val shouldRetry = allowAutoRetry &&
-                        currentMode == "handsfree" &&
                         accumulated.isEmpty() &&
                         (message.contains("中断") || message.contains("波动"))
                     if (shouldRetry) {
@@ -810,19 +880,21 @@ class VoiceSessionService : Service() {
     private fun startHandsfreeRevokeCountdown(draft: VoicePendingDispatch) {
         cancelRevokeCountdown()
         revokeListeningArmed = false
-        speakQuickPrompt("即将派发给 ${draft.targetShortCode}，三秒倒计时开始。")
+        // Avoid speaking any cancel keyword in TTS AND wait 450ms tail guard before arming mic cancel.
+        speakQuickPrompt("好的，三秒后发给电脑执行。")
         revokeCountdownJob = serviceScope.launch {
             var waited = 0L
-            while (ttsPendingUtterances.get() > 0 && waited < 4000L) {
+            while (ttsPendingUtterances.get() > 0 && waited < 4500L) {
                 delay(100)
                 waited += 100
             }
+            delay(450L)
             engine?.resetUtterance()
             latestPartial = ""
             revokeListeningArmed = true
             var left = VoiceTurnController.DISPATCH_REVOKE_COUNTDOWN_MS
             while (left > 0L) {
-                updateState { it.copy(revokeCountdownMs = left, statusHint = "派发倒计时 ${((left + 999) / 1000)} 秒，说取消或按键可中止") }
+                updateState { it.copy(revokeCountdownMs = left, statusHint = "派发倒计时 ${((left + 999) / 1000)} 秒，说「取消」可撤回") }
                 delay(200)
                 left -= 200
             }
@@ -915,8 +987,10 @@ class VoiceSessionService : Service() {
                     }
                     requestTransientDuckAudioFocus()
                     val playedNeural = if (mp3Bytes != null && mp3Bytes.isNotEmpty()) {
+                        DiagLogStore.log("Voice", "playMP3 bytes=${mp3Bytes.size} chars=${item.text.length}")
                         playMp3BytesSuspending(mp3Bytes, item.gen)
                     } else {
+                        DiagLogStore.log("Voice", "TTS empty/failed, falling back to system TTS chars=${item.text.length}")
                         false
                     }
                     if (!playedNeural && item.gen == ttsGeneration.get() && !stopping.get()) {
@@ -1072,7 +1146,9 @@ class VoiceSessionService : Service() {
         engine?.resetUtterance()
         latestPartial = ""
         bufferStartedAtMs = 0L
+        echoGuardUntilMs = System.currentTimeMillis() + 450L
         val assistantName = VoiceModelPluginStore.getAssistantName(this)
+        DiagLogStore.log("Voice", "enterListeningAfterTurn")
         updateState {
             it.copy(
                 phase = Phase.LISTENING,
@@ -1081,7 +1157,7 @@ class VoiceSessionService : Service() {
                 statusHint = "聆听中..."
             )
         }
-        updateNotification("与 $assistantName 通话中 · 聆听中")
+        updateNotification("与 $assistantName 通话中")
     }
 
     private fun enqueueTtsSentence(sentence: String, expectedGen: Long): Boolean {
@@ -1094,19 +1170,33 @@ class VoiceSessionService : Service() {
             val deferred = serviceScope.async(Dispatchers.IO) {
                 ttsPrefetchSemaphore.withPermit {
                     if (expectedGen != ttsGeneration.get() || stopping.get()) return@withPermit null
-                    runCatching {
-                        AgyChatApp.instance.api.synthesizeVoiceTts(
-                            text = clean,
-                            voice = voiceId,
-                            rate = "+5%",
-                            onCallCreated = { c ->
-                                callRef.set(c)
-                                if (expectedGen != ttsGeneration.get() || stopping.get()) {
-                                    runCatching { c.cancel() }
+                    var lastErr: Throwable? = null
+                    for (attempt in 1..2) {
+                        if (expectedGen != ttsGeneration.get() || stopping.get()) return@withPermit null
+                        val t0 = System.currentTimeMillis()
+                        val res = runCatching {
+                            AgyChatApp.instance.api.synthesizeVoiceTts(
+                                text = clean,
+                                voice = voiceId,
+                                rate = "+5%",
+                                onCallCreated = { c ->
+                                    callRef.set(c)
+                                    if (expectedGen != ttsGeneration.get() || stopping.get()) {
+                                        runCatching { c.cancel() }
+                                    }
                                 }
-                            }
-                        )
-                    }.getOrNull()
+                            )
+                        }
+                        if (res.isSuccess) {
+                            val bytes = res.getOrNull()
+                            DiagLogStore.log("Voice", "TTS ok try=$attempt ${bytes?.size ?: 0}B in ${System.currentTimeMillis() - t0}ms")
+                            return@withPermit bytes
+                        }
+                        lastErr = res.exceptionOrNull()
+                        DiagLogStore.log("Voice", "TTS err try=$attempt: ${lastErr?.message?.take(100)}")
+                        if (attempt < 2) delay(300L)
+                    }
+                    null
                 }
             }
             val item = TtsQueueItem(expectedGen, clean, voiceId, deferred, callRef)
@@ -1175,6 +1265,23 @@ class VoiceSessionService : Service() {
         sseTurnDone.set(true)
         sentenceChunker.clear()
         stopPlaybackOnly()
+    }
+
+    private fun hasPrivateHeadsetConnected(): Boolean {
+        val am = audioManager ?: return false
+        if (_state.value.bluetoothScoActive) return true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val devices = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull() ?: return false
+            return devices.any { dev ->
+                dev.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                    dev.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                    dev.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                    dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                    dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+            }
+        }
+        return false
     }
 
     private fun hasConnectedBluetoothScoHeadset(am: AudioManager): Boolean {
