@@ -316,7 +316,7 @@ func (ts *telemetryStore) getFullForConversation(convID string) (AgyContextStats
 	var ctxStats AgyContextStats
 	var tasks []AgyBgTask
 	var meta agyTranscriptMeta
-	if prov == providerAgy {
+	if isAgyFamilyProvider(prov) {
 		ctxStats, tasks, meta = parseFullAgyTelemetry(convID, tp)
 	} else {
 		ctxStats, tasks = parseTelemetryByConvID(convID)
@@ -404,6 +404,7 @@ func parseKillSubagentIDs(raw any) []string {
 }
 
 func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, agyTranscriptMeta) {
+	prov, rawConvID := splitConvID(convID)
 	var stats AgyContextStats
 	stats.ContextLimit = 1_000_000
 	meta := agyTranscriptMeta{
@@ -609,7 +610,7 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 					isTimer = true
 				}
 				desc := extractTaskDescription(st.Content, fallbackSum, tid)
-				logPath := filepath.Join(agyBrainDir(), convID, ".system_generated", "tasks", tid+".log")
+				logPath := filepath.Join(agyBrainDirForProvider(prov), rawConvID, ".system_generated", "tasks", tid+".log")
 				if lm := bgTaskLogRe.FindStringSubmatch(st.Content); len(lm) >= 2 {
 					rawLog := lm[1]
 					if runtime.GOOS != "windows" && !strings.HasPrefix(rawLog, "/") {
@@ -681,7 +682,7 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 				if !ok {
 					t = &AgyBgTask{
 						TaskID:  tid,
-						LogPath: filepath.Join(agyBrainDir(), convID, ".system_generated", "tasks", tid+".log"),
+						LogPath: filepath.Join(agyBrainDirForProvider(prov), rawConvID, ".system_generated", "tasks", tid+".log"),
 					}
 					tasksByID[tid] = t
 					taskOrder = append(taskOrder, tid)
@@ -707,7 +708,7 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 				}
 			} else if ssm := subagentSenderRe.FindStringSubmatch(st.Content); len(ssm) >= 2 {
 				subID := ssm[1]
-				if subID != convID {
+				if subID != rawConvID {
 					ref := ensureSubRef(subID)
 					if body := extractInterAgentMessage(st.Content); body != "" {
 						ref.LastReply = truncateRunes(strings.ReplaceAll(body, "\n", " "), 96)
@@ -752,10 +753,10 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 // resolveParentConversationID inspects a subagent's leading SYSTEM_MESSAGE to recover its parent conversation UUID.
 func resolveParentConversationID(convID string) string {
 	prov, rawID := splitConvID(convID)
-	if prov != providerAgy || rawID == "" {
+	if !isAgyFamilyProvider(prov) || rawID == "" {
 		return ""
 	}
-	tp := agyTranscriptPath(rawID)
+	tp := agyTranscriptPathForProvider(prov, rawID)
 	f, err := os.Open(tp)
 	if err != nil {
 		return ""
@@ -776,19 +777,21 @@ func resolveParentConversationID(convID string) string {
 			return ""
 		}
 		if m := subagentSenderRe.FindStringSubmatch(st.Content); len(m) >= 2 && m[1] != rawID {
-			return m[1]
+			return formatConvID(prov, m[1])
 		}
 		return ""
 	}
 	return ""
 }
 
-func (ts *telemetryStore) inspectSideThreadMeta(rawID string, fi os.FileInfo) cachedSideThreadMeta {
+func (ts *telemetryStore) inspectSideThreadMeta(convID string, fi os.FileInfo) cachedSideThreadMeta {
+	prov, rawID := splitConvID(convID)
 	size := fi.Size()
 	modNano := fi.ModTime().UnixNano()
+	cacheKey := formatConvID(prov, rawID)
 
 	ts.mu.RLock()
-	if c, ok := ts.sideByConv[rawID]; ok && c.size == size && c.modNano == modNano {
+	if c, ok := ts.sideByConv[cacheKey]; ok && c.size == size && c.modNano == modNano {
 		ts.mu.RUnlock()
 		if c.runState == "running" && time.Since(fi.ModTime()) > 3*time.Minute {
 			c.runState = "idle"
@@ -805,7 +808,7 @@ func (ts *telemetryStore) inspectSideThreadMeta(rawID string, fi os.FileInfo) ca
 		updatedAt: fi.ModTime().UTC().Format(time.RFC3339),
 	}
 
-	tp := agyTranscriptPath(rawID)
+	tp := agyTranscriptPathForProvider(prov, rawID)
 	f, err := os.Open(tp)
 	if err != nil {
 		return meta
@@ -895,7 +898,7 @@ saveCache:
 	if len(ts.sideByConv) > 512 {
 		ts.sideByConv = make(map[string]cachedSideThreadMeta)
 	}
-	ts.sideByConv[rawID] = meta
+	ts.sideByConv[cacheKey] = meta
 	ts.mu.Unlock()
 	return meta
 }
@@ -1006,12 +1009,12 @@ func (ts *telemetryStore) discoverSessionFamily(
 		UpdatedAt:      mainUpdated,
 	}
 
-	if prov != providerAgy || rawRootID == "" {
+	if !isAgyFamilyProvider(prov) || rawRootID == "" {
 		return []AgySessionEntry{mainEntry}, 0, 0
 	}
 
 	// Scan recent brain directories to locate direct child subagents & /btw side threads.
-	brainRoot := agyBrainDir()
+	brainRoot := agyBrainDirForProvider(prov)
 	type dirCand struct {
 		id string
 		fi os.FileInfo
@@ -1026,7 +1029,7 @@ func (ts *telemetryStore) discoverSessionFamily(
 			if id == rawRootID || !validConvIDRe.MatchString(id) {
 				continue
 			}
-			fi, err := os.Stat(agyTranscriptPath(id))
+			fi, err := os.Stat(agyTranscriptPathForProvider(prov, id))
 			if err != nil || fi.IsDir() {
 				continue
 			}
@@ -1050,8 +1053,8 @@ func (ts *telemetryStore) discoverSessionFamily(
 		}
 		var side cachedSideThreadMeta
 		hasFile := false
-		if fi, err := os.Stat(agyTranscriptPath(subID)); err == nil && !fi.IsDir() {
-			side = ts.inspectSideThreadMeta(subID, fi)
+		if fi, err := os.Stat(agyTranscriptPathForProvider(prov, subID)); err == nil && !fi.IsDir() {
+			side = ts.inspectSideThreadMeta(formatConvID(prov, subID), fi)
 			hasFile = true
 		}
 		title := ref.Role
@@ -1083,7 +1086,7 @@ func (ts *telemetryStore) discoverSessionFamily(
 			updated = ref.UpdatedAt
 		}
 		sideEntriesByID[subID] = AgySessionEntry{
-			ConversationID: subID,
+			ConversationID: formatConvID(prov, subID),
 			Kind:           "subagent",
 			Title:          title,
 			Role:           ref.Role,
@@ -1101,7 +1104,7 @@ func (ts *telemetryStore) discoverSessionFamily(
 		if _, exists := sideEntriesByID[c.id]; exists {
 			continue
 		}
-		side := ts.inspectSideThreadMeta(c.id, c.fi)
+		side := ts.inspectSideThreadMeta(formatConvID(prov, c.id), c.fi)
 		switch side.kind {
 		case "subagent":
 			if side.parentConvID != rawRootID {
@@ -1116,7 +1119,7 @@ func (ts *telemetryStore) discoverSessionFamily(
 				status = "running"
 			}
 			sideEntriesByID[c.id] = AgySessionEntry{
-				ConversationID: c.id,
+				ConversationID: formatConvID(prov, c.id),
 				Kind:           "subagent",
 				Title:          title,
 				Status:         status,
@@ -1138,7 +1141,7 @@ func (ts *telemetryStore) discoverSessionFamily(
 				status = "running"
 			}
 			sideEntriesByID[c.id] = AgySessionEntry{
-				ConversationID: c.id,
+				ConversationID: formatConvID(prov, c.id),
 				Kind:           "btw",
 				Title:          title,
 				Status:         status,
@@ -1239,7 +1242,7 @@ func countWaitingTimers(tasks []AgyBgTask) int {
 	return n
 }
 
-func (ts *telemetryStore) countRunningSubagentsFromMeta(rawRootID string, rootMeta agyTranscriptMeta) int {
+func (ts *telemetryStore) countRunningSubagentsFromMeta(prov, rawRootID string, rootMeta agyTranscriptMeta) int {
 	if rawRootID == "" || len(rootMeta.subOrder) == 0 {
 		return 0
 	}
@@ -1249,11 +1252,11 @@ func (ts *telemetryStore) countRunningSubagentsFromMeta(rawRootID string, rootMe
 		if ref == nil || ref.Killed || subID == rawRootID {
 			continue
 		}
-		fi, err := os.Stat(agyTranscriptPath(subID))
+		fi, err := os.Stat(agyTranscriptPathForProvider(prov, subID))
 		if err != nil || fi.IsDir() {
 			continue
 		}
-		side := ts.inspectSideThreadMeta(subID, fi)
+		side := ts.inspectSideThreadMeta(formatConvID(prov, subID), fi)
 		if side.runState == "running" {
 			running++
 		}
@@ -1275,8 +1278,8 @@ func (ts *telemetryStore) getActivitySummaryWithTimers(convID string) (AgyContex
 	waitingTimers := countWaitingTimers(bgTasks)
 	prov, rawRootID := splitConvID(convID)
 	runningSubagents := 0
-	if prov == providerAgy {
-		runningSubagents = ts.countRunningSubagentsFromMeta(rawRootID, rootMeta)
+	if isAgyFamilyProvider(prov) {
+		runningSubagents = ts.countRunningSubagentsFromMeta(prov, rawRootID, rootMeta)
 	}
 	return ctxStats, bgTasks, runningTasks, runningSubagents, waitingTimers
 }
@@ -1294,11 +1297,11 @@ func (ts *telemetryStore) getActivityCountsWithTimers(convID string) (int, int, 
 		return 0, 0, 0
 	}
 	prov, rawRootID := splitConvID(convID)
-	if prov != providerAgy || rawRootID == "" {
+	if !isAgyFamilyProvider(prov) || rawRootID == "" {
 		return 0, 0, 0
 	}
 	_, bgTasks, rootMeta := ts.getFullForConversation(convID)
-	return countRunningTasks(bgTasks), ts.countRunningSubagentsFromMeta(rawRootID, rootMeta), countWaitingTimers(bgTasks)
+	return countRunningTasks(bgTasks), ts.countRunningSubagentsFromMeta(prov, rawRootID, rootMeta), countWaitingTimers(bgTasks)
 }
 
 func promoteRunStateForActivity(runState string, runningTasks, runningSubagents int) string {

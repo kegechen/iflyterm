@@ -52,6 +52,7 @@ data class AgyConversationSummary(
 
 data class ResumeConversationResult(
     val wtPid: Long,
+    val conversationId: String = "",
     val cwd: String = "",
     val cwdFallback: Boolean = false,
     val origCwd: String = "",

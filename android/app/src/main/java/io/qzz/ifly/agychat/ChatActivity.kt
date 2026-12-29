@@ -600,6 +600,7 @@ class ChatActivity : AppCompatActivity() {
             rawTitle
         }
         val provider = when {
+            conversationId.startsWith("agy-desktop:") -> "agy-desktop"
             conversationId.startsWith("claude:") -> "claude"
             conversationId.startsWith("codex:") -> "codex"
             conversationId.startsWith("pi:") -> "pi"
@@ -1045,6 +1046,7 @@ class ChatActivity : AppCompatActivity() {
     private fun activeProviderName(): String {
         val cid = if (activeSessionKind == "main") conversationId else rootConversationId
         return when {
+            cid.startsWith("agy-desktop:") -> "agy-desktop"
             cid.startsWith("claude:") -> "claude"
             cid.startsWith("codex:") -> "codex"
             cid.startsWith("pi:") -> "pi"
@@ -4327,6 +4329,7 @@ class ChatActivity : AppCompatActivity() {
     private fun rawConversationIdForResume(convId: String): String {
         val clean = convId.trim()
         return when {
+            clean.startsWith("agy-desktop:") -> clean.removePrefix("agy-desktop:")
             clean.startsWith("claude:") -> clean.removePrefix("claude:")
             clean.startsWith("codex:") -> clean.removePrefix("codex:")
             clean.startsWith("pi:") -> clean.removePrefix("pi:")
@@ -4484,25 +4487,48 @@ class ChatActivity : AppCompatActivity() {
                 }
                 if (isFinishing || isDestroyed || AgyChatApp.instance.currentHostEpoch() != boundEpoch) return@launch
                 val pid = res.wtPid
+                val resolvedConvId = res.conversationId.trim().ifBlank { targetConv }
                 if (res.cwd.isNotBlank()) {
                     cwd = res.cwd
                 } else if (targetCwd.isNotBlank()) {
                     cwd = targetCwd
                 }
-                targetSession.boundPid = pid
-                if (activeSessionKind == "main" && conversationId == targetConv) {
-                    boundPid = pid
-                    rootBoundPid = pid
-                    if (isActivityStarted) {
-                        SessionNotifier.setActiveChat(boundHostId, conversationId, boundPid)
+                val switchedConv = resolvedConvId != targetConv
+                var shouldForceReconnect = !switchedConv
+                if (switchedConv) {
+                    if (activeSessionKind == "main" && conversationId == targetConv) {
+                        if (isActivityStarted) {
+                            boundPid = pid
+                            rootBoundPid = pid
+                            switchToConversation(resolvedConvId, rootTitle)
+                        } else {
+                            // Activity backgrounded mid-flight: let WS reconnect receive the new
+                            // conversation_id and hand off via ChatSessionStore.pendingReplacement.
+                            targetSession.boundPid = pid
+                            boundPid = pid
+                            rootBoundPid = pid
+                            shouldForceReconnect = true
+                        }
+                    } else if (rootConversationId == targetConv) {
+                        rootConversationId = resolvedConvId
+                        rootBoundPid = pid
                     }
-                    updateModeBars()
-                    renderQueuePanel()
-                    ensureSlashCatalogLoaded(forceRefresh = false)
-                    updateTeamBadgeUi()
-                    ensureMentionTabsFresh(force = true)
-                } else if (rootConversationId == targetConv) {
-                    rootBoundPid = pid
+                } else {
+                    targetSession.boundPid = pid
+                    if (activeSessionKind == "main" && conversationId == targetConv) {
+                        boundPid = pid
+                        rootBoundPid = pid
+                        if (isActivityStarted) {
+                            SessionNotifier.setActiveChat(boundHostId, conversationId, boundPid)
+                        }
+                        updateModeBars()
+                        renderQueuePanel()
+                        ensureSlashCatalogLoaded(forceRefresh = false)
+                        updateTeamBadgeUi()
+                        ensureMentionTabsFresh(force = true)
+                    } else if (rootConversationId == targetConv) {
+                        rootBoundPid = pid
+                    }
                 }
                 if (res.cwdFallback) {
                     Toast.makeText(
@@ -4513,7 +4539,9 @@ class ChatActivity : AppCompatActivity() {
                 } else {
                     Toast.makeText(this@ChatActivity, "已在电脑终端恢复 (PID $pid)", Toast.LENGTH_SHORT).show()
                 }
-                ChatSessionStore.forceReconnect(targetSession, pageSize)
+                if (shouldForceReconnect) {
+                    ChatSessionStore.forceReconnect(targetSession, pageSize)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {

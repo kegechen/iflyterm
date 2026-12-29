@@ -699,6 +699,7 @@ class AgyApiClient(
         val obj = JSONObject(resp)
         return ResumeConversationResult(
             wtPid = obj.optLong("wt_pid", 0),
+            conversationId = obj.optString("conversation_id", ""),
             cwd = obj.optString("cwd", ""),
             cwdFallback = obj.optBoolean("cwd_fallback", false),
             origCwd = obj.optString("orig_cwd", ""),

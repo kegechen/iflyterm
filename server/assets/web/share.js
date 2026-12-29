@@ -585,6 +585,7 @@ function providerLabel(provider) {
   if (p === 'claude') return 'Claude';
   if (p === 'codex') return 'Codex';
   if (p === 'pi') return 'pi';
+  if (p === 'agy-desktop') return 'Antigravity Desktop';
   if (p === 'agy') return 'Antigravity';
   return p ? p.toUpperCase() : 'AI';
 }

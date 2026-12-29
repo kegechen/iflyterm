@@ -2601,7 +2601,8 @@ function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '
   const presets = isWin
     ? ['agy', 'claude', 'codex', 'pi', 'pwsh']
     : ['agy', 'claude', 'codex', 'pi', 'zsh', 'bash'];
-  const initCmd = isResume ? (store.active.provider || 'agy') : 'agy';
+  const activeProv = store.active.provider === 'agy-desktop' ? 'agy' : (store.active.provider || 'agy');
+  const initCmd = isResume ? activeProv : 'agy';
   const initCwd = defaultCwd || store.active.cwd || '';
 
   const bodyHtml = '<div class="field-group"><label class="field-label">快捷启动预设</label>'
@@ -2718,7 +2719,8 @@ function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '
             closeModal();
             showToast(resp.reused ? '已切换到已打开的会话' : '正在恢复对话...');
             await refreshConversationsList(false);
-            await openConversation({ conversationId, pid: resp.wt_pid || 0 });
+            const nextCid = (resp && resp.conversation_id) || conversationId;
+            await openConversation({ conversationId: nextCid, pid: resp.wt_pid || 0 });
           } else {
             recordRecentLaunch(store, command, args);
             const resp = await createNewChat({ cwd, command, args });
@@ -3573,7 +3575,8 @@ function resolveShareMeta() {
   const cleanTitle = (rawTitle === '新对话' || rawTitle === '加载中...') ? '' : rawTitle;
   let provider = a.provider || '';
   if (!provider && a.conversationId) {
-    if (a.conversationId.startsWith('claude:')) provider = 'claude';
+    if (a.conversationId.startsWith('agy-desktop:')) provider = 'agy-desktop';
+    else if (a.conversationId.startsWith('claude:')) provider = 'claude';
     else if (a.conversationId.startsWith('codex:')) provider = 'codex';
     else if (a.conversationId.startsWith('pi:')) provider = 'pi';
     else provider = 'agy';
@@ -4326,7 +4329,8 @@ btnResumeNow.onclick = async () => {
     const resp = await resumeChat({ conversationId: cid });
     showToast(resp.reused ? '已切换到活跃会话' : '正在恢复对话...');
     await refreshConversationsList(false);
-    await openConversation({ conversationId: cid, pid: resp.wt_pid || 0 });
+    const nextCid = (resp && resp.conversation_id) || cid;
+    await openConversation({ conversationId: nextCid, pid: resp.wt_pid || 0 });
   } catch (e) {
     showToast('恢复失败：' + e.message);
   } finally {

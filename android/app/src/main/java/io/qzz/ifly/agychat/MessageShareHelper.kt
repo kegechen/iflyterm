@@ -1714,6 +1714,11 @@ object MessageShareHelper {
             } else {
                 ProviderBadgeMeta("pi", Color.parseColor("#F3E8FF"), Color.parseColor("#7E22CE"))
             }
+            "agy-desktop" -> if (isDark) {
+                ProviderBadgeMeta("Agy Desktop", Color.argb(42, 14, 165, 233), Color.parseColor("#38BDF8"), Color.argb(72, 56, 189, 248))
+            } else {
+                ProviderBadgeMeta("Agy Desktop", Color.parseColor("#E0F2FE"), Color.parseColor("#0369A1"))
+            }
             "agy" -> if (isDark) {
                 ProviderBadgeMeta("Agy", Color.argb(42, 14, 165, 233), Color.parseColor("#38BDF8"), Color.argb(72, 56, 189, 248))
             } else {

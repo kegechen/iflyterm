@@ -248,6 +248,7 @@ object SlashCompletionHelper {
     fun providerDisplayLabel(provider: String): String {
         return when (provider.trim().lowercase(Locale.ROOT)) {
             "agy", "antigravity" -> "AGY"
+            "agy-desktop" -> "AGY Desktop"
             "claude" -> "Claude"
             "codex" -> "Codex"
             "pi" -> "Pi"

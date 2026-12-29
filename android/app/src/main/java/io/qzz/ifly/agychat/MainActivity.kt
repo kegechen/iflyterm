@@ -3773,6 +3773,7 @@ class ConversationListAdapter(
                 "claude" -> "[Claude] " to "#D97706"
                 "codex" -> "[Codex] " to "#16A34A"
                 "pi" -> "[pi] " to "#7C3AED"
+                "agy-desktop" -> "[Agy Desktop] " to "#0369A1"
                 "agy" -> "[Agy] " to "#0284C7"
                 else -> {
                     sb.append(rawTitle)
