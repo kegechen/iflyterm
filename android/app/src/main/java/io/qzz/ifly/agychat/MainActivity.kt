@@ -4891,24 +4891,38 @@ class ConversationListAdapter(
         private var boundActiveTimers: List<io.qzz.ifly.agychat.data.AgyTimerSummary> = emptyList()
 
         fun refreshDynamicBadges(nowMs: Long = System.currentTimeMillis()) {
-            if (boundActiveTasks.isNotEmpty() && b.tvTaskBadge.visibility == View.VISIBLE) {
-                val primary = boundActiveTasks[0]
-                val (icon, label) = UiFormatHelper.taskKindIconAndLabel(primary.kind, primary.label)
-                val elapsed = UiFormatHelper.formatTaskElapsed(primary.startedAt, nowMs)
-                val cntSuffix = if (boundActiveTasks.size > 1) " ×${boundActiveTasks.size}" else ""
-                val next = buildString {
-                    append("$icon $label")
-                    if (elapsed.isNotBlank()) append(" $elapsed")
-                    append(cntSuffix)
+            if (boundActiveTasks.isNotEmpty()) {
+                val targetTaskView = when {
+                    b.tvStateTaskBadge.visibility == View.VISIBLE -> b.tvStateTaskBadge
+                    b.tvTaskBadge.visibility == View.VISIBLE -> b.tvTaskBadge
+                    else -> null
                 }
-                if (b.tvTaskBadge.text.toString() != next) b.tvTaskBadge.text = next
+                if (targetTaskView != null) {
+                    val primary = boundActiveTasks[0]
+                    val (icon, label) = UiFormatHelper.taskKindIconAndLabel(primary.kind, primary.label)
+                    val elapsed = UiFormatHelper.formatTaskElapsed(primary.startedAt, nowMs)
+                    val cntSuffix = if (boundActiveTasks.size > 1) " ×${boundActiveTasks.size}" else ""
+                    val next = buildString {
+                        append("$icon $label")
+                        if (elapsed.isNotBlank()) append(" $elapsed")
+                        append(cntSuffix)
+                    }
+                    if (targetTaskView.text.toString() != next) targetTaskView.text = next
+                }
             }
-            if (boundActiveTimers.isNotEmpty() && b.tvTimerBadge.visibility == View.VISIBLE) {
-                val primary = boundActiveTimers[0]
-                val cd = UiFormatHelper.formatTimerCountdown(primary, nowMs)
-                val cntSuffix = if (boundActiveTimers.size > 1) " ×${boundActiveTimers.size}" else ""
-                val next = "⏰ $cd$cntSuffix"
-                if (b.tvTimerBadge.text.toString() != next) b.tvTimerBadge.text = next
+            if (boundActiveTimers.isNotEmpty()) {
+                val targetTimerView = when {
+                    b.tvStateTimerBadge.visibility == View.VISIBLE -> b.tvStateTimerBadge
+                    b.tvTimerBadge.visibility == View.VISIBLE -> b.tvTimerBadge
+                    else -> null
+                }
+                if (targetTimerView != null) {
+                    val primary = boundActiveTimers[0]
+                    val cd = UiFormatHelper.formatTimerCountdown(primary, nowMs)
+                    val cntSuffix = if (boundActiveTimers.size > 1) " ×${boundActiveTimers.size}" else ""
+                    val next = "⏰ $cd$cntSuffix"
+                    if (targetTimerView.text.toString() != next) targetTimerView.text = next
+                }
             }
         }
 
@@ -5063,23 +5077,6 @@ class ConversationListAdapter(
             val activeTimers = tab.activeTimers
             boundActiveTasks = activeTasks
             boundActiveTimers = activeTimers
-            if (activeTasks.isNotEmpty()) {
-                b.tvTaskBadge.visibility = View.VISIBLE
-                UiFormatHelper.applyTaskBadge(b.tvTaskBadge, activeTasks, verbose = false)
-                b.tvTaskBadge.setOnClickListener { onOpenTasks() }
-            } else {
-                b.tvTaskBadge.visibility = View.GONE
-                b.tvTaskBadge.setOnClickListener(null)
-            }
-            if (activeTimers.isNotEmpty()) {
-                b.tvTimerBadge.visibility = View.VISIBLE
-                UiFormatHelper.applyTimerBadge(b.tvTimerBadge, activeTimers, verbose = false)
-                b.tvTimerBadge.setOnClickListener { onOpenTimers() }
-            } else {
-                b.tvTimerBadge.visibility = View.GONE
-                b.tvTimerBadge.setOnClickListener(null)
-            }
-            b.llCardChips.visibility = if (activeTasks.isNotEmpty() || activeTimers.isNotEmpty()) View.VISIBLE else View.GONE
             val team = tab.team
             if (team != null && team.memberCount >= 2) {
                 b.tvTeamBadge.visibility = View.VISIBLE
@@ -5112,6 +5109,31 @@ class ConversationListAdapter(
                     tab.runState == SessionStateHelper.STATE_ERROR ||
                     tab.runState == SessionStateHelper.STATE_WAITING) &&
                 (reason.isNotEmpty() || canDismiss)
+            // Place at most one inline badge right after the state reason (e.g. "等待中 · 定时等待 [⏰ 02:06]")
+            // when the state bar has no dismiss button, eliminating the redundant extra chip row.
+            val inlineTimerInStateBar = showReasonBar && !canDismiss && activeTimers.isNotEmpty()
+            val inlineTaskInStateBar = showReasonBar && !canDismiss && activeTasks.isNotEmpty() && !inlineTimerInStateBar
+            val showTaskInChipRow = activeTasks.isNotEmpty() && !inlineTaskInStateBar
+            val showTimerInChipRow = activeTimers.isNotEmpty() && !inlineTimerInStateBar
+
+            if (showTaskInChipRow) {
+                b.tvTaskBadge.visibility = View.VISIBLE
+                UiFormatHelper.applyTaskBadge(b.tvTaskBadge, activeTasks, verbose = false)
+                b.tvTaskBadge.setOnClickListener { onOpenTasks() }
+            } else {
+                b.tvTaskBadge.visibility = View.GONE
+                b.tvTaskBadge.setOnClickListener(null)
+            }
+            if (showTimerInChipRow) {
+                b.tvTimerBadge.visibility = View.VISIBLE
+                UiFormatHelper.applyTimerBadge(b.tvTimerBadge, activeTimers, verbose = false)
+                b.tvTimerBadge.setOnClickListener { onOpenTimers() }
+            } else {
+                b.tvTimerBadge.visibility = View.GONE
+                b.tvTimerBadge.setOnClickListener(null)
+            }
+            b.llCardChips.visibility = if (showTaskInChipRow || showTimerInChipRow) View.VISIBLE else View.GONE
+
             if (showReasonBar) {
                 b.llStateReasonBar.visibility = View.VISIBLE
                 val (barBgRes, reasonColorRes) = when (tab.runState) {
@@ -5122,6 +5144,22 @@ class ConversationListAdapter(
                 b.llStateReasonBar.setBackgroundResource(barBgRes)
                 b.tvStateReason.text = SessionStateHelper.labelWithReason(tab.runState, reason)
                 b.tvStateReason.setTextColor(ContextCompat.getColor(ctx, reasonColorRes))
+                if (inlineTimerInStateBar) {
+                    b.tvStateTimerBadge.visibility = View.VISIBLE
+                    UiFormatHelper.applyTimerBadge(b.tvStateTimerBadge, activeTimers, verbose = false)
+                    b.tvStateTimerBadge.setOnClickListener { onOpenTimers() }
+                } else {
+                    b.tvStateTimerBadge.visibility = View.GONE
+                    b.tvStateTimerBadge.setOnClickListener(null)
+                }
+                if (inlineTaskInStateBar) {
+                    b.tvStateTaskBadge.visibility = View.VISIBLE
+                    UiFormatHelper.applyTaskBadge(b.tvStateTaskBadge, activeTasks, verbose = false)
+                    b.tvStateTaskBadge.setOnClickListener { onOpenTasks() }
+                } else {
+                    b.tvStateTaskBadge.visibility = View.GONE
+                    b.tvStateTaskBadge.setOnClickListener(null)
+                }
                 if (canDismiss) {
                     b.btnCardDismissState.visibility = View.VISIBLE
                     b.btnCardDismissState.isEnabled = !row.isDismissingState
@@ -5136,6 +5174,10 @@ class ConversationListAdapter(
                 }
             } else {
                 b.llStateReasonBar.visibility = View.GONE
+                b.tvStateTimerBadge.visibility = View.GONE
+                b.tvStateTimerBadge.setOnClickListener(null)
+                b.tvStateTaskBadge.visibility = View.GONE
+                b.tvStateTaskBadge.setOnClickListener(null)
                 b.btnCardDismissState.visibility = View.GONE
                 b.btnCardDismissState.setOnClickListener(null)
             }
@@ -5179,6 +5221,10 @@ class ConversationListAdapter(
             b.tvTaskBadge.setOnClickListener(null)
             b.tvTimerBadge.visibility = View.GONE
             b.tvTimerBadge.setOnClickListener(null)
+            b.tvStateTimerBadge.visibility = View.GONE
+            b.tvStateTimerBadge.setOnClickListener(null)
+            b.tvStateTaskBadge.visibility = View.GONE
+            b.tvStateTaskBadge.setOnClickListener(null)
             b.tvTeamBadge.visibility = View.GONE
             if (row.searchHit != null && row.searchHit.snippet.isNotBlank()) {
                 b.tvPreview.text = buildHighlightedSnippet(row.searchHit, row.searchHighlightQuery)

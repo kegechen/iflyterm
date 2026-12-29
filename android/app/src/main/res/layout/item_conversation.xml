@@ -87,7 +87,7 @@
                 android:textSize="11sp" />
         </LinearLayout>
 
-        <LinearLayout
+        <io.qzz.ifly.agychat.StateBarRowLayout
             android:id="@+id/llStateReasonBar"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -103,15 +103,55 @@
 
             <TextView
                 android:id="@+id/tvStateReason"
-                android:layout_width="0dp"
+                android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_weight="1"
                 android:ellipsize="end"
                 android:includeFontPadding="false"
                 android:maxLines="1"
                 android:textColor="@color/status_amber"
                 android:textSize="11.5sp"
                 android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tvStateTimerBadge"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:clickable="true"
+                android:ellipsize="end"
+                android:focusable="true"
+                android:includeFontPadding="false"
+                android:maxLines="1"
+                android:maxWidth="120dp"
+                android:paddingStart="6dp"
+                android:paddingTop="1.5dp"
+                android:paddingEnd="6dp"
+                android:paddingBottom="1.5dp"
+                android:textSize="10.5sp"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/tvStateTaskBadge"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:clickable="true"
+                android:ellipsize="end"
+                android:focusable="true"
+                android:includeFontPadding="false"
+                android:maxLines="1"
+                android:maxWidth="145dp"
+                android:paddingStart="6dp"
+                android:paddingTop="1.5dp"
+                android:paddingEnd="6dp"
+                android:paddingBottom="1.5dp"
+                android:textSize="10.5sp"
+                android:visibility="gone" />
+
+            <View
+                android:layout_width="0dp"
+                android:layout_height="0dp"
+                android:layout_weight="1" />
 
             <TextView
                 android:id="@+id/btnCardDismissState"
@@ -132,7 +172,7 @@
                 android:textSize="11sp"
                 android:textStyle="bold"
                 android:visibility="gone" />
-        </LinearLayout>
+        </io.qzz.ifly.agychat.StateBarRowLayout>
 
         <TextView
             android:id="@+id/tvPreview"
