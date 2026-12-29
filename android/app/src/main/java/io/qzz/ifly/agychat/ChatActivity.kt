@@ -65,6 +65,9 @@ import io.qzz.ifly.agychat.data.AgyPendingQuestion
 import io.qzz.ifly.agychat.data.AgySessionEntry
 import io.qzz.ifly.agychat.data.AgySlashCommand
 import io.qzz.ifly.agychat.data.AgyTabSummary
+import io.qzz.ifly.agychat.data.ApkInspectResult
+import io.qzz.ifly.agychat.data.ApkInstallComparison
+import io.qzz.ifly.agychat.data.ApkInspector
 import io.qzz.ifly.agychat.data.ChatSessionStore
 import io.qzz.ifly.agychat.data.ChatSnapshot
 import io.qzz.ifly.agychat.data.DownloadTask
@@ -114,6 +117,7 @@ class ChatActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityChatBinding
     private lateinit var markwon: Markwon
+    private lateinit var inlineAudioPlayer: ChatInlineAudioPlayer
     private lateinit var adapter: ChatMessageAdapter
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
@@ -349,12 +353,29 @@ class ChatActivity : AppCompatActivity() {
             })
             .build()
 
+        inlineAudioPlayer = ChatInlineAudioPlayer(this) { HostTag(boundHostId, boundEpoch) }
+        scope.launch {
+            var lastErrorShown = ""
+            inlineAudioPlayer.state.collect { st ->
+                if (isFinishing || isDestroyed) return@collect
+                updateVisibleInlineAudioCards(st)
+                if (st.errorMessage.isNotBlank() && st.errorMessage != lastErrorShown) {
+                    lastErrorShown = st.errorMessage
+                    Toast.makeText(this@ChatActivity, st.errorMessage, Toast.LENGTH_SHORT).show()
+                } else if (st.errorMessage.isBlank()) {
+                    lastErrorShown = ""
+                }
+            }
+        }
+
         adapter = ChatMessageAdapter(
             markwon = markwon,
             scope = scope,
             hostTagProvider = { HostTag(boundHostId, boundEpoch) },
             expandedToolIds = warmSession.expandedToolIds,
             expandedThinkingIds = warmSession.expandedThinkingIds,
+            inlineAudioPlayer = inlineAudioPlayer,
+            onSaveAudioFile = { remotePath, fileName -> showAudioDownloadSheet(remotePath, fileName) },
             onDownloadFile = { remotePath -> confirmAndDownloadFile(remotePath) },
             onPreviewImage = { remotePath, galleryPaths ->
                 val name = formatDisplayPath(remotePath).substringAfterLast('\\').substringAfterLast('/').ifBlank { "image.png" }
@@ -2237,6 +2258,9 @@ class ChatActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        if (::inlineAudioPlayer.isInitialized) {
+            inlineAudioPlayer.pauseIfPlaying()
+        }
         if (awaitingOAuthReturn) {
             awaitingOAuthPaused = true
         }
@@ -2246,6 +2270,15 @@ class ChatActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         updateVoiceCallButtonVisibility()
+        if (::adapter.isInitialized && adapter.hasAnyBoundFileCards()) {
+            scope.launch {
+                val changed = runCatching { ApkInspector.refreshCachedStates(this@ChatActivity) }
+                    .getOrDefault(false)
+                if (changed && !isFinishing && !isDestroyed && ::adapter.isInitialized) {
+                    adapter.notifyDataSetChanged()
+                }
+            }
+        }
         if (hasWindowFocus()) {
             consumePendingOAuthReturnIfFocused()
         }
@@ -2502,6 +2535,9 @@ class ChatActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        if (::inlineAudioPlayer.isInitialized) {
+            inlineAudioPlayer.release()
+        }
         stopMonitorPulse()
         dismissActiveAuthSheet()
         runCatching { activeCustomResumeSheet?.dismiss() }
@@ -2602,11 +2638,72 @@ class ChatActivity : AppCompatActivity() {
         })
     }
 
+    private fun updateVisibleInlineAudioCards(st: ChatInlineAudioPlayer.PlaybackState) {
+        if (!::binding.isInitialized) return
+        val rv = binding.rvMessages
+        for (i in 0 until rv.childCount) {
+            val child = rv.getChildAt(i)
+            val container = child.findViewById<LinearLayout>(R.id.llFileCards) ?: continue
+            for (j in 0 until container.childCount) {
+                val card = container.getChildAt(j)
+                val refs = card.tag as? ChatMessageAdapter.InlineAudioCardRefs ?: continue
+                ChatMessageAdapter.applyInlineAudioCardState(refs, st, this)
+            }
+        }
+    }
+
+    private fun showAudioDownloadSheet(remotePath: String, fileName: String) {
+        val displayPath = formatDisplayPath(remotePath)
+        val app = AgyChatApp.instance
+        val effectiveHostId = boundHostId.ifBlank { app.getActiveHostId() }
+        val cachedSize = app.api.getCachedFileSize(effectiveHostId, remotePath)?.takeIf { it > 0L } ?: -1L
+        val existingTask = DownloadTaskStore.findLatestHostFileTask(this, effectiveHostId, remotePath)
+        if (existingTask != null && existingTask.status == DownloadTask.STATUS_COMPLETED) {
+            ThemeHelper.showConfirmSheet(
+                context = this,
+                title = "音频已保存",
+                subtitle = fileName,
+                message = "该音频已保存在手机 Download/iFlyTerm/ 目录，点击卡片可直接原地播放，也可调外部应用打开或重新下载。",
+                positiveText = "外部应用打开",
+                neutralText = "重新下载",
+                onPositive = {
+                    if (DownloadTaskStore.openDownloadedHostTask(this, existingTask) != DownloadTaskStore.OpenTaskResult.OPENED) {
+                        Toast.makeText(this, "无法外部打开该音频", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                onNeutral = { startDownloadFile(remotePath, fileName, cachedSize) }
+            )
+            return
+        }
+        val sizeLine = if (cachedSize > 0L) "文件大小：${DownloadTaskStore.formatBytes(cachedSize)}\n" else ""
+        ThemeHelper.showConfirmSheet(
+            context = this,
+            title = "保存音频到本地",
+            subtitle = if (cachedSize > 0L) "$fileName · ${DownloadTaskStore.formatBytes(cachedSize)}" else fileName,
+            message = "${sizeLine}电脑路径：$displayPath\n\n将保存到手机 Download/iFlyTerm/ 目录。",
+            positiveText = "保存下载",
+            neutralText = "复制路径",
+            onPositive = { startDownloadFile(remotePath, fileName, cachedSize) },
+            onNeutral = {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("path", displayPath))
+                Toast.makeText(this, "已复制路径", Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+
     private fun confirmAndDownloadFile(remotePath: String) {
         val displayPath = formatDisplayPath(remotePath)
         val fileName = displayPath.substringAfterLast('\\').substringAfterLast('/').ifBlank { displayPath }
         val app = AgyChatApp.instance
         val effectiveHostId = boundHostId.ifBlank { app.getActiveHostId() }
+
+        // Audio files play directly inline in the chat view without opening a separate screen.
+        if (CodeHighlighter.isAudio(fileName)) {
+            inlineAudioPlayer.toggle(remotePath, fileName)
+            return
+        }
+
         val existingTask = DownloadTaskStore.findLatestHostFileTask(this, effectiveHostId, remotePath)
 
         val canPreview = CodeHighlighter.isInAppPreviewable(fileName)
@@ -5416,6 +5513,8 @@ class ChatMessageAdapter(
     private val hostTagProvider: () -> HostTag,
     private var expandedToolIds: MutableSet<String>,
     private var expandedThinkingIds: MutableSet<String>,
+    private val inlineAudioPlayer: ChatInlineAudioPlayer,
+    private val onSaveAudioFile: (String, String) -> Unit,
     private val onDownloadFile: (String) -> Unit,
     private val onPreviewImage: (String, List<String>) -> Unit,
     private val onOpenUrl: (String) -> Unit,
@@ -5431,6 +5530,69 @@ class ChatMessageAdapter(
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
     private var canQuote: Boolean = false
+
+    data class InlineAudioCardRefs(
+        val key: String,
+        val btnPlay: TextView,
+        val tvStatus: TextView,
+        val progress: ProgressBar,
+        var defaultSubText: String
+    )
+
+    companion object {
+        fun applyInlineAudioCardState(
+            refs: InlineAudioCardRefs,
+            st: ChatInlineAudioPlayer.PlaybackState,
+            ctx: Context
+        ) {
+            val isMine = st.activeKey == refs.key && st.phase != ChatInlineAudioPlayer.Phase.IDLE
+            if (!isMine) {
+                refs.btnPlay.text = "▶"
+                (refs.btnPlay.background as? android.graphics.drawable.GradientDrawable)
+                    ?.setColor(ContextCompat.getColor(ctx, R.color.accent_blue))
+                refs.progress.visibility = View.GONE
+                refs.progress.isIndeterminate = false
+                refs.progress.progress = 0
+                refs.tvStatus.text = refs.defaultSubText
+                refs.tvStatus.setTextColor(ContextCompat.getColor(ctx, R.color.text_muted))
+                return
+            }
+            when (st.phase) {
+                ChatInlineAudioPlayer.Phase.LOADING -> {
+                    refs.btnPlay.text = "…"
+                    (refs.btnPlay.background as? android.graphics.drawable.GradientDrawable)
+                        ?.setColor(ContextCompat.getColor(ctx, R.color.accent_blue))
+                    refs.progress.visibility = View.VISIBLE
+                    refs.progress.isIndeterminate = true
+                    refs.tvStatus.text = "正在加载音频..."
+                    refs.tvStatus.setTextColor(ContextCompat.getColor(ctx, R.color.accent_blue))
+                }
+                ChatInlineAudioPlayer.Phase.PLAYING -> {
+                    refs.btnPlay.text = "❚❚"
+                    (refs.btnPlay.background as? android.graphics.drawable.GradientDrawable)
+                        ?.setColor(ContextCompat.getColor(ctx, R.color.status_green))
+                    refs.progress.visibility = View.VISIBLE
+                    refs.progress.isIndeterminate = false
+                    refs.progress.max = st.durationMs.coerceAtLeast(1)
+                    refs.progress.progress = st.positionMs.coerceIn(0, refs.progress.max)
+                    refs.tvStatus.text = "${ChatInlineAudioPlayer.formatTime(st.positionMs)} / ${ChatInlineAudioPlayer.formatTime(st.durationMs)} · 播放中"
+                    refs.tvStatus.setTextColor(ContextCompat.getColor(ctx, R.color.status_green))
+                }
+                ChatInlineAudioPlayer.Phase.PAUSED -> {
+                    refs.btnPlay.text = "▶"
+                    (refs.btnPlay.background as? android.graphics.drawable.GradientDrawable)
+                        ?.setColor(ContextCompat.getColor(ctx, R.color.accent_blue))
+                    refs.progress.visibility = View.VISIBLE
+                    refs.progress.isIndeterminate = false
+                    refs.progress.max = st.durationMs.coerceAtLeast(1)
+                    refs.progress.progress = st.positionMs.coerceIn(0, refs.progress.max)
+                    refs.tvStatus.text = "${ChatInlineAudioPlayer.formatTime(st.positionMs)} / ${ChatInlineAudioPlayer.formatTime(st.durationMs)} · 点击继续"
+                    refs.tvStatus.setTextColor(ContextCompat.getColor(ctx, R.color.accent_blue))
+                }
+                ChatInlineAudioPlayer.Phase.IDLE -> Unit
+            }
+        }
+    }
 
     fun setCanQuote(enabled: Boolean) {
         if (canQuote != enabled) {
@@ -5872,6 +6034,8 @@ class ChatMessageAdapter(
                             onFreeSelectText = onFreeSelectText,
                             onQuoteItem = onQuoteItem,
                             onShareReply = onShareReply,
+                            inlineAudioPlayer = inlineAudioPlayer,
+                            onSaveAudioFile = onSaveAudioFile,
                             onFileCardBound = { boundFileCardSeen = true }
                         )
                         is ToolVH -> holder.bind(item, expandedToolIds, onCopyText) { t, txt ->
@@ -6215,6 +6379,8 @@ class ChatMessageAdapter(
             onFreeSelectText: (String, String, Long, String, Boolean) -> Unit,
             onQuoteItem: (AgyChatItem) -> Unit,
             onShareReply: (AgyChatItem) -> Unit,
+            inlineAudioPlayer: ChatInlineAudioPlayer,
+            onSaveAudioFile: (String, String) -> Unit,
             onFileCardBound: () -> Unit = {}
         ) {
             bindThinking(item, expandedSet, onCopyText)
@@ -6420,6 +6586,130 @@ class ChatMessageAdapter(
                 b.llFileCards.visibility = View.VISIBLE
                 val app = AgyChatApp.instance
                 for ((cardIdx, ref) in cardRefs.withIndex()) {
+                    val isAudioFile = CodeHighlighter.isAudio(ref.label)
+                    if (isAudioFile) {
+                        val audioKey = ChatInlineAudioPlayer.buildKey(hostTag.hostId, ref.remotePath)
+                        val cachedSize = app.api.getCachedFileSize(hostTag.hostId, ref.remotePath)
+                        val defaultSub = when {
+                            cachedSize != null && cachedSize > 0L -> "${DownloadTaskStore.formatBytes(cachedSize)} · 点击原地播放"
+                            cachedSize != null || hostTag.hostId.isBlank() -> "点击原地播放"
+                            else -> "获取大小中... · 点击原地播放"
+                        }
+
+                        val card = LinearLayout(ctx).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = android.view.Gravity.CENTER_VERTICAL
+                            setBackgroundResource(R.drawable.bg_tool_card)
+                            setPadding((10 * dp).toInt(), (9 * dp).toInt(), (10 * dp).toInt(), (9 * dp).toInt())
+                            isClickable = true
+                            isFocusable = true
+                            setOnClickListener { inlineAudioPlayer.toggle(ref.remotePath, ref.label) }
+                        }
+
+                        val btnPlay = TextView(ctx).apply {
+                            text = "▶"
+                            textSize = 13f
+                            setTypeface(typeface, android.graphics.Typeface.BOLD)
+                            setTextColor(android.graphics.Color.WHITE)
+                            gravity = android.view.Gravity.CENTER
+                            background = android.graphics.drawable.GradientDrawable().apply {
+                                shape = android.graphics.drawable.GradientDrawable.OVAL
+                                setColor(ContextCompat.getColor(ctx, R.color.accent_blue))
+                            }
+                        }
+                        card.addView(
+                            btnPlay,
+                            LinearLayout.LayoutParams((36 * dp).toInt(), (36 * dp).toInt()).apply {
+                                marginEnd = (10 * dp).toInt()
+                            }
+                        )
+
+                        val infoCol = LinearLayout(ctx).apply {
+                            orientation = LinearLayout.VERTICAL
+                        }
+                        val tvName = TextView(ctx).apply {
+                            text = ref.label
+                            textSize = 13.5f
+                            setTypeface(typeface, android.graphics.Typeface.BOLD)
+                            setTextColor(ContextCompat.getColor(ctx, R.color.text_primary))
+                            maxLines = 1
+                            ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+                        }
+                        val pbAudio = ProgressBar(ctx, null, android.R.attr.progressBarStyleHorizontal).apply {
+                            max = 100
+                            progress = 0
+                            visibility = View.GONE
+                            progressDrawable.setTint(ContextCompat.getColor(ctx, R.color.status_green))
+                        }
+                        val tvSub = TextView(ctx).apply {
+                            text = defaultSub
+                            textSize = 11.5f
+                            setTextColor(ContextCompat.getColor(ctx, R.color.text_muted))
+                            maxLines = 1
+                            ellipsize = android.text.TextUtils.TruncateAt.END
+                            setPadding(0, (2 * dp).toInt(), 0, 0)
+                            tag = "${hostTag.hostId}|${ref.remotePath}"
+                        }
+                        infoCol.addView(tvName)
+                        infoCol.addView(
+                            pbAudio,
+                            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (3 * dp).toInt()).apply {
+                                topMargin = (5 * dp).toInt()
+                                bottomMargin = (2 * dp).toInt()
+                            }
+                        )
+                        infoCol.addView(tvSub)
+                        card.addView(infoCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+                        val ivSave = ImageView(ctx).apply {
+                            setImageResource(R.drawable.ic_download)
+                            setColorFilter(ContextCompat.getColor(ctx, R.color.text_secondary))
+                            setBackgroundResource(R.drawable.bg_pill)
+                            setPadding((7 * dp).toInt(), (7 * dp).toInt(), (7 * dp).toInt(), (7 * dp).toInt())
+                            contentDescription = "保存音频"
+                            setOnClickListener { onSaveAudioFile(ref.remotePath, ref.label) }
+                        }
+                        card.addView(
+                            ivSave,
+                            LinearLayout.LayoutParams((32 * dp).toInt(), (32 * dp).toInt()).apply {
+                                marginStart = (8 * dp).toInt()
+                            }
+                        )
+
+                        val audioRefs = InlineAudioCardRefs(audioKey, btnPlay, tvSub, pbAudio, defaultSub)
+                        card.tag = audioRefs
+                        applyInlineAudioCardState(audioRefs, inlineAudioPlayer.state.value, ctx)
+
+                        b.llFileCards.addView(
+                            card,
+                            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                if (cardIdx > 0) topMargin = (6 * dp).toInt()
+                            }
+                        )
+
+                        if (cachedSize == null && hostTag.hostId.isNotBlank()) {
+                            val expectedTag = "${hostTag.hostId}|${ref.remotePath}"
+                            val expectedKey = contentKey
+                            scope.launch {
+                                val bytes = withContext(Dispatchers.IO) {
+                                    app.api.fetchFileSize(ref.remotePath, hostTag)
+                                }
+                                if (boundContentKey == expectedKey &&
+                                    tvSub.tag == expectedTag &&
+                                    app.currentHostEpoch() == hostTag.epoch
+                                ) {
+                                    audioRefs.defaultSubText = if (bytes > 0L) {
+                                        "${DownloadTaskStore.formatBytes(bytes)} · 点击原地播放"
+                                    } else {
+                                        "点击原地播放"
+                                    }
+                                    applyInlineAudioCardState(audioRefs, inlineAudioPlayer.state.value, ctx)
+                                }
+                            }
+                        }
+                        continue
+                    }
+
                     val badgeStyle = UiFormatHelper.fileBadgeStyle(ref.label)
                     val isAudioOrVideo = CodeHighlighter.isAudio(ref.label) || CodeHighlighter.isVideo(ref.label)
                     val canPreview = CodeHighlighter.isInAppPreviewable(ref.label)
@@ -6451,6 +6741,7 @@ class ChatMessageAdapter(
                         setOnClickListener { onRefClick(ref) }
                     }
 
+                    val iconBox = FrameLayout(ctx)
                     val tvExt = TextView(ctx).apply {
                         text = badgeStyle.label
                         textSize = 10f
@@ -6463,8 +6754,14 @@ class ChatMessageAdapter(
                             setColor(badgeStyle.bgColor)
                         }
                     }
+                    val ivApkIcon = ImageView(ctx).apply {
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                        visibility = View.GONE
+                    }
+                    iconBox.addView(tvExt, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+                    iconBox.addView(ivApkIcon, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
                     card.addView(
-                        tvExt,
+                        iconBox,
                         LinearLayout.LayoutParams((36 * dp).toInt(), (36 * dp).toInt()).apply {
                             marginEnd = (10 * dp).toInt()
                         }
@@ -6503,9 +6800,74 @@ class ChatMessageAdapter(
                         setPadding(0, (2 * dp).toInt(), 0, 0)
                         tag = "${hostTag.hostId}|${ref.remotePath}"
                     }
+                    val tvApkPkg = TextView(ctx).apply {
+                        textSize = 10.5f
+                        setTextColor(ContextCompat.getColor(ctx, R.color.text_muted))
+                        maxLines = 1
+                        ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+                        visibility = View.GONE
+                    }
                     infoCol.addView(tvName)
                     infoCol.addView(tvSub)
+                    infoCol.addView(tvApkPkg)
                     card.addView(infoCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+                    var apkInspected = false
+                    fun applyApkInspectToCard(info: ApkInspectResult) {
+                        if (!info.valid) return
+                        apkInspected = true
+                        info.iconBitmap?.let { bmp ->
+                            if (!bmp.isRecycled) {
+                                ivApkIcon.setImageBitmap(bmp)
+                                ivApkIcon.visibility = View.VISIBLE
+                                tvExt.visibility = View.GONE
+                            }
+                        }
+                        val label = info.appLabel.ifBlank { ref.label }
+                        tvName.text = "$label · ${info.versionDisplay()}"
+                        val cmpLabel = when (info.comparison) {
+                            ApkInstallComparison.UPGRADE -> "可覆盖升级"
+                            ApkInstallComparison.SAME_VERSION -> "同版本重装"
+                            ApkInstallComparison.DOWNGRADE -> "版本降级"
+                            ApkInstallComparison.SIGNATURE_MISMATCH -> "⚠ 签名不一致"
+                            ApkInstallComparison.NOT_INSTALLED -> "未安装"
+                        }
+                        val sz = if (info.fileSize > 0L) DownloadTaskStore.formatBytes(info.fileSize) else ""
+                        tvSub.text = listOfNotNull(
+                            sz.takeIf { it.isNotEmpty() },
+                            cmpLabel
+                        ).joinToString(" · ")
+                        tvSub.setTextColor(
+                            ContextCompat.getColor(
+                                ctx,
+                                if (info.comparison == ApkInstallComparison.SIGNATURE_MISMATCH) R.color.status_amber else R.color.status_green
+                            )
+                        )
+                        if (info.packageName.isNotBlank()) {
+                            tvApkPkg.text = info.packageName
+                            tvApkPkg.visibility = View.VISIBLE
+                        }
+                    }
+
+                    if (isDownloaded && isApk && existingTask != null && ApkInspector.isInspectableApkTask(existingTask)) {
+                        val inspectKey = ApkInspector.memoryCacheKey(existingTask)
+                        val cachedApk = ApkInspector.getCached(inspectKey)
+                        if (cachedApk != null) {
+                            applyApkInspectToCard(cachedApk)
+                        } else {
+                            val expectedTag = "${hostTag.hostId}|${ref.remotePath}"
+                            val expectedKey = contentKey
+                            scope.launch {
+                                val inspected = ApkInspector.inspect(ctx, existingTask)
+                                if (boundContentKey == expectedKey &&
+                                    tvSub.tag == expectedTag &&
+                                    app.currentHostEpoch() == hostTag.epoch
+                                ) {
+                                    applyApkInspectToCard(inspected)
+                                }
+                            }
+                        }
+                    }
 
                     if (isDownloaded || isDownloading || canPreview) {
                         val pillLabel = when {
@@ -6582,14 +6944,17 @@ class ChatMessageAdapter(
                         }
                     )
 
-                    if (cachedSize == null && hostTag.hostId.isNotBlank()) {
+                    val skipHeadSizeProbe = isDownloaded &&
+                        (isApk || (existingTask?.totalBytes ?: -1L) > 0L)
+                    if (cachedSize == null && !skipHeadSizeProbe && hostTag.hostId.isNotBlank()) {
                         val expectedTag = "${hostTag.hostId}|${ref.remotePath}"
                         val expectedKey = contentKey
                         scope.launch {
                             val bytes = withContext(Dispatchers.IO) {
                                 app.api.fetchFileSize(ref.remotePath, hostTag)
                             }
-                            if (boundContentKey == expectedKey &&
+                            if (!apkInspected &&
+                                boundContentKey == expectedKey &&
                                 tvSub.tag == expectedTag &&
                                 app.currentHostEpoch() == hostTag.epoch
                             ) {
