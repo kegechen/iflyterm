@@ -78,13 +78,16 @@ type VoiceCLIFlags struct {
 	APIKeyFile string
 	ConfigPath string
 	NoKey      bool
+	FromPi     bool
+	PiProvider string
 }
 
 type voiceFileConfig struct {
-	APIBase string `json:"api_base,omitempty"`
-	Model   string `json:"model,omitempty"`
-	APIKey  string `json:"api_key,omitempty"`
-	NoKey   bool   `json:"no_key,omitempty"`
+	APIBase  string `json:"api_base,omitempty"`
+	Model    string `json:"model,omitempty"`
+	APIKey   string `json:"api_key,omitempty"`
+	NoKey    bool   `json:"no_key,omitempty"`
+	Provider string `json:"provider,omitempty"`
 }
 
 // VoiceConfig is the resolved, validated runtime configuration for voice concierge.
@@ -93,6 +96,7 @@ type VoiceConfig struct {
 	APIBase     string
 	APIBaseHost string
 	Model       string
+	Provider    string
 	APIKey      string
 	NoKey       bool
 }
@@ -118,7 +122,13 @@ func loadVoiceConfig(flags VoiceCLIFlags, getenv func(string) string) (VoiceConf
 	if cfgPath == "" {
 		cfgPath = filepath.Join(stateRootDir(), "voice.json")
 	}
-	if raw, err := os.ReadFile(cfgPath); err == nil && len(bytes.TrimSpace(raw)) > 0 {
+	if flags.FromPi {
+		piCfg, perr := readVoiceConfigFromPi("", flags.PiProvider, flags.Model)
+		if perr != nil {
+			return VoiceConfig{}, perr
+		}
+		fileCfg = piCfg
+	} else if raw, err := os.ReadFile(cfgPath); err == nil && len(bytes.TrimSpace(raw)) > 0 {
 		if err := json.Unmarshal(raw, &fileCfg); err != nil {
 			return VoiceConfig{}, fmt.Errorf("解析语音配置文件 %s 失败: %w", cfgPath, err)
 		}
@@ -189,11 +199,208 @@ func loadVoiceConfig(flags VoiceCLIFlags, getenv func(string) string) (VoiceConf
 	return VoiceConfig{
 		Enabled:     true,
 		APIBase:     apiBase,
-		APIBaseHost: parsedURL.Host,
+		APIBaseHost: redactVoiceHostLabel(parsedURL),
 		Model:       model,
+		Provider:    fileCfg.Provider,
 		APIKey:      apiKey,
 		NoKey:       noKey,
 	}, nil
+}
+
+// redactVoiceHostLabel returns a non-sensitive display label (never leaks private gateway ports or raw IPs).
+func redactVoiceHostLabel(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	host := strings.Trim(strings.TrimSpace(u.Hostname()), "[]")
+	if isLocalhostNameOrLoopback(host) {
+		return "local-gateway"
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return "ip-gateway"
+	}
+	return host
+}
+
+func piModelsJSONPath() string {
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".pi", "agent", "models.json")
+}
+
+// readVoiceConfigFromPi reads DeepSeek (or preferred openai-completions) provider credentials
+// directly from ~/.pi/agent/models.json without printing or exposing any URL or key.
+func readVoiceConfigFromPi(customPath, preferredProvider, preferredModel string) (voiceFileConfig, error) {
+	p := strings.TrimSpace(customPath)
+	if p == "" {
+		p = piModelsJSONPath()
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return voiceFileConfig{}, errors.New("未找到 ~/.pi/agent/models.json，请先完成 pi 配置")
+		}
+		return voiceFileConfig{}, errors.New("无法读取 ~/.pi/agent/models.json")
+	}
+	var doc struct {
+		Providers map[string]struct {
+			BaseURL string `json:"baseUrl"`
+			APIKey  string `json:"apiKey"`
+			API     string `json:"api"`
+			Models  []struct {
+				ID string `json:"id"`
+			} `json:"models"`
+		} `json:"providers"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return voiceFileConfig{}, fmt.Errorf("解析 pi 模型配置失败: %w", err)
+	}
+	if len(doc.Providers) == 0 {
+		return voiceFileConfig{}, errors.New("pi 模型配置中未找到 providers")
+	}
+
+	// Deterministic provider order
+	provNames := make([]string, 0, len(doc.Providers))
+	for k := range doc.Providers {
+		provNames = append(provNames, k)
+	}
+	sort.Strings(provNames)
+
+	pickModel := func(models []struct{ ID string `json:"id"` }, pref string) string {
+		if pref != "" {
+			for _, m := range models {
+				if strings.EqualFold(strings.TrimSpace(m.ID), pref) {
+					return strings.TrimSpace(m.ID)
+				}
+			}
+			for _, m := range models {
+				if strings.Contains(strings.ToLower(m.ID), strings.ToLower(pref)) {
+					return strings.TrimSpace(m.ID)
+				}
+			}
+		}
+		// Prefer a DeepSeek model by default (avoid wildcard entries containing '*').
+		for _, m := range models {
+			id := strings.TrimSpace(m.ID)
+			if id != "" && !strings.Contains(id, "*") && strings.Contains(strings.ToLower(id), "deepseek") {
+				return id
+			}
+		}
+		for _, m := range models {
+			id := strings.TrimSpace(m.ID)
+			if id != "" && !strings.Contains(id, "*") {
+				return id
+			}
+		}
+		return ""
+	}
+
+	var chosenProv string
+	var chosenBase string
+	var chosenKey string
+	var chosenModel string
+
+	for _, name := range provNames {
+		if preferredProvider != "" && !strings.EqualFold(name, preferredProvider) {
+			continue
+		}
+		pr := doc.Providers[name]
+		if strings.TrimSpace(pr.BaseURL) == "" {
+			continue
+		}
+		apiType := strings.ToLower(strings.TrimSpace(pr.API))
+		if apiType != "" && apiType != "openai-completions" && apiType != "openai" {
+			continue
+		}
+		m := pickModel(pr.Models, strings.TrimSpace(preferredModel))
+		if m == "" {
+			continue
+		}
+		chosenProv = name
+		chosenBase = strings.TrimRight(strings.TrimSpace(pr.BaseURL), "/")
+		chosenKey = strings.TrimSpace(pr.APIKey)
+		chosenModel = m
+		if strings.Contains(strings.ToLower(m), "deepseek") {
+			break
+		}
+	}
+	if chosenBase == "" || chosenModel == "" {
+		return voiceFileConfig{}, errors.New("pi 模型配置中未找到可用的 openai-completions DeepSeek 模型")
+	}
+	if _, err := validateVoiceBaseURL(chosenBase, chosenKey == ""); err != nil {
+		return voiceFileConfig{}, err
+	}
+	return voiceFileConfig{
+		APIBase:  chosenBase,
+		Model:    chosenModel,
+		APIKey:   chosenKey,
+		NoKey:    chosenKey == "",
+		Provider: "pi:" + chosenProv,
+	}, nil
+}
+
+func saveVoiceConfigFile(cfgPath string, fc voiceFileConfig) error {
+	p := strings.TrimSpace(cfgPath)
+	if p == "" {
+		p = filepath.Join(stateRootDir(), "voice.json")
+	}
+	b, err := json.MarshalIndent(fc, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicWriteFile(p, b)
+}
+
+func runVoiceCLI(args []string) int {
+	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
+		fmt.Println("用法:")
+		fmt.Println("  iflyterm voice import-pi [--provider <名>] [--model <模型ID>]  从 ~/.pi/agent/models.json 一键导入 DeepSeek 配置到 voice.json（不回显 URL 与 Key）")
+		fmt.Println("  iflyterm voice status                                          查看当前语音前厅脱敏配置状态")
+		return 0
+	}
+	switch args[0] {
+	case "import-pi":
+		var prov, model string
+		for i := 1; i < len(args); i++ {
+			switch args[i] {
+			case "--provider":
+				if i+1 < len(args) {
+					prov = args[i+1]
+					i++
+				}
+			case "--model":
+				if i+1 < len(args) {
+					model = args[i+1]
+					i++
+				}
+			}
+		}
+		fc, err := readVoiceConfigFromPi("", prov, model)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[voice] 导入失败: %v\n", err)
+			return 1
+		}
+		if err := saveVoiceConfigFile("", fc); err != nil {
+			fmt.Fprintf(os.Stderr, "[voice] 写入 voice.json 失败: %v\n", err)
+			return 1
+		}
+		fmt.Printf("[voice] 已从 pi 配置成功导入语音前厅（来源=%s，模型=%s；URL 与 Key 已安全写入受保护的 voice.json）\n", fc.Provider, fc.Model)
+		return 0
+	case "status":
+		cfg, err := loadVoiceConfig(VoiceCLIFlags{}, os.Getenv)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[voice] 配置异常: %v\n", err)
+			return 1
+		}
+		if !cfg.Enabled {
+			fmt.Println("[voice] 语音前厅未配置（可运行 `iflyterm voice import-pi` 一键导入 pi 的 DeepSeek 配置）")
+			return 0
+		}
+		fmt.Printf("[voice] 已就绪：model=%s provider=%s target=%s\n", cfg.Model, cfg.Provider, cfg.APIBaseHost)
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "未知 voice 子命令: %s\n", args[0])
+		return 2
+	}
 }
 
 func validateVoiceBaseURL(raw string, allowLocalHTTP bool) (*url.URL, error) {
@@ -213,11 +420,10 @@ func validateVoiceBaseURL(raw string, allowLocalHTTP bool) (*url.URL, error) {
 	case "https":
 		return u, nil
 	case "http":
-		if !allowLocalHTTP {
-			return nil, errors.New("外网 --voice-api-base 必须使用 https://（本地 Ollama 请显式启用 --voice-no-key）")
-		}
+		// Allow local loopback HTTP gateways (e.g. Ollama or local OpenAI-compatible proxy) with explicit port;
+		// remote non-loopback endpoints strictly require HTTPS.
 		if !isLocalhostNameOrLoopback(host) {
-			return nil, errors.New("--voice-no-key 仅允许连接本机 loopback (127.0.0.1 / ::1 / localhost)")
+			return nil, errors.New("外网 --voice-api-base 必须使用 https://（仅本机 loopback 网关允许 http://）")
 		}
 		if u.Port() == "" {
 			return nil, errors.New("本机 --voice-api-base 必须显式指定端口号")
@@ -451,9 +657,11 @@ func (vc *voiceConciergeManager) buildUpstreamClient() *http.Client {
 			if err != nil || len(ips) == 0 {
 				return nil, fmt.Errorf("voice upstream resolve failed: %w", err)
 			}
+			cfgNow := vc.currentConfig()
+			isLocalHTTP := strings.HasPrefix(strings.ToLower(cfgNow.APIBase), "http://")
 			allowedIPs := make([]net.IP, 0, len(ips))
 			for _, ip := range ips {
-				if vc.cfg.NoKey && strings.HasPrefix(strings.ToLower(vc.cfg.APIBase), "http://") {
+				if isLocalHTTP {
 					if !isLoopbackVoiceIP(ip) {
 						return nil, fmt.Errorf("voice loopback mode rejected non-loopback IP %s", ip.String())
 					}
@@ -490,6 +698,18 @@ func (vc *voiceConciergeManager) buildUpstreamClient() *http.Client {
 	}
 }
 
+func (vc *voiceConciergeManager) currentConfig() VoiceConfig {
+	vc.mu.Lock()
+	defer vc.mu.Unlock()
+	return vc.cfg
+}
+
+func (vc *voiceConciergeManager) updateConfig(cfg VoiceConfig) {
+	vc.mu.Lock()
+	vc.cfg = cfg
+	vc.mu.Unlock()
+}
+
 func (vc *voiceConciergeManager) registerRoutes(
 	mux *http.ServeMux,
 	checkAuth func(http.ResponseWriter, *http.Request) bool,
@@ -503,16 +723,73 @@ func (vc *voiceConciergeManager) registerRoutes(
 			return
 		}
 		vc.mu.Lock()
+		cfg := vc.cfg
 		activeCount := len(vc.sessions)
 		vc.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"enabled":               vc.cfg.Enabled,
-			"api_base_host":         vc.cfg.APIBaseHost,
-			"model":                 vc.cfg.Model,
-			"no_key":                vc.cfg.NoKey,
+			"enabled":               cfg.Enabled,
+			"api_base_host":         cfg.APIBaseHost,
+			"model":                 cfg.Model,
+			"provider":              cfg.Provider,
+			"no_key":                cfg.NoKey,
 			"active_voice_sessions": activeCount,
+		})
+	})
+
+	// One-click import of DeepSeek credentials from local ~/.pi/agent/models.json into stateDir/voice.json.
+	// Never returns URL or API key to client.
+	mux.HandleFunc("/api/voice/import-pi", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST only", http.StatusMethodNotAllowed)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 4096)
+		var req struct {
+			Provider string `json:"provider"`
+			Model    string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		fc, err := readVoiceConfigFromPi("", req.Provider, req.Model)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		parsedURL, err := validateVoiceBaseURL(fc.APIBase, fc.NoKey)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if strings.EqualFold(parsedURL.Scheme, "http") {
+			if pNum, perr := strconv.Atoi(parsedURL.Port()); perr != nil || vc.isBlockedLoopbackPort(uint16(pNum)) {
+				http.Error(w, "拒绝导入指向 iFlyTerm 内部端口的地址", http.StatusBadRequest)
+				return
+			}
+		}
+		if err := saveVoiceConfigFile("", fc); err != nil {
+			http.Error(w, "保存 voice.json 失败", http.StatusInternalServerError)
+			return
+		}
+		vc.updateConfig(VoiceConfig{
+			Enabled:     true,
+			APIBase:     fc.APIBase,
+			APIBaseHost: redactVoiceHostLabel(parsedURL),
+			Model:       fc.Model,
+			Provider:    fc.Provider,
+			APIKey:      fc.APIKey,
+			NoKey:       fc.NoKey,
+		})
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":            true,
+			"model":         fc.Model,
+			"provider":      fc.Provider,
+			"api_base_host": redactVoiceHostLabel(parsedURL),
 		})
 	})
 
@@ -581,7 +858,8 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
 		return
 	}
-	if !vc.cfg.Enabled {
+	cfgNow := vc.currentConfig()
+	if !cfgNow.Enabled {
 		http.Error(w, "voice concierge not configured on server", http.StatusServiceUnavailable)
 		return
 	}
@@ -654,7 +932,7 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 	sw.writeEvent("meta", map[string]any{
 		"voice_session_id": req.VoiceSessionID,
 		"turn_id":          req.TurnID,
-		"model":            vc.cfg.Model,
+		"model":            cfgNow.Model,
 	})
 
 	turnCtx, cancel := context.WithTimeout(r.Context(), voiceTurnTotalTimeout)
@@ -1254,8 +1532,9 @@ func (vc *voiceConciergeManager) callUpstreamStream(
 	messages []voiceMessage,
 	onDelta func(string),
 ) ([]voiceToolCall, error) {
+	cfgNow := vc.currentConfig()
 	payload := map[string]any{
-		"model":       vc.cfg.Model,
+		"model":       cfgNow.Model,
 		"messages":    messages,
 		"stream":      true,
 		"max_tokens":  voiceMaxTokens,
@@ -1267,15 +1546,15 @@ func (vc *voiceConciergeManager) callUpstreamStream(
 	if err != nil {
 		return nil, err
 	}
-	endpoint := vc.cfg.APIBase + "/chat/completions"
+	endpoint := cfgNow.APIBase + "/chat/completions"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
-	if !vc.cfg.NoKey && vc.cfg.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+vc.cfg.APIKey)
+	if !cfgNow.NoKey && cfgNow.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+cfgNow.APIKey)
 	}
 
 	resp, err := vc.httpClient.Do(req)

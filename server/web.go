@@ -950,6 +950,13 @@ func runWebServer(args []string) (exitCode int) {
 			}
 		case "--voice-no-key":
 			voiceFlags.NoKey = true
+		case "--voice-from-pi":
+			voiceFlags.FromPi = true
+		case "--voice-pi-provider":
+			if i+1 < len(args) {
+				voiceFlags.PiProvider = strings.TrimSpace(args[i+1])
+				i++
+			}
 		}
 	}
 

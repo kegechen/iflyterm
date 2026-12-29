@@ -17,6 +17,47 @@ import (
 	"time"
 )
 
+func TestVoiceImportFromPiModelsRedactsAndPrefersDeepSeek(t *testing.T) {
+	tmp := t.TempDir()
+	piPath := filepath.Join(tmp, "models.json")
+	raw := `{
+		"providers": {
+			"local-proxy": {
+				"baseUrl": "http://127.0.0.1:19999/v1",
+				"apiKey": "sk-pi-test-placeholder-999999999",
+				"api": "openai-completions",
+				"models": [
+					{"id": "demo/general-model"},
+					{"id": "demo/wildcard-*"},
+					{"id": "demo/deepseek-chat"}
+				]
+			}
+		}
+	}`
+	if err := os.WriteFile(piPath, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fc, err := readVoiceConfigFromPi(piPath, "", "")
+	if err != nil {
+		t.Fatalf("readVoiceConfigFromPi failed: %v", err)
+	}
+	if fc.Model != "demo/deepseek-chat" || fc.APIKey != "sk-pi-test-placeholder-999999999" || fc.Provider != "pi:local-proxy" {
+		t.Fatalf("unexpected imported config: model=%s provider=%s", fc.Model, fc.Provider)
+	}
+	// Verify local HTTP gateway with API key passes validation and host label is redacted.
+	u, err := validateVoiceBaseURL(fc.APIBase, false)
+	if err != nil {
+		t.Fatalf("expected local loopback gateway with key to pass: %v", err)
+	}
+	if lbl := redactVoiceHostLabel(u); lbl != "local-gateway" {
+		t.Fatalf("expected redacted host label 'local-gateway', got %q", lbl)
+	}
+	rawIPUrl, _ := validateVoiceBaseURL("https://203.0.113.10/v1", false)
+	if lbl := redactVoiceHostLabel(rawIPUrl); lbl != "ip-gateway" {
+		t.Fatalf("expected raw IP redacted to 'ip-gateway', got %q", lbl)
+	}
+}
+
 func TestVoiceBetaVersionGuardPreventsAutoUpdateOverwrite(t *testing.T) {
 	if !isDevVersion("v0.9.0+voicebeta") || !isDevVersion("v0.9.0-voicebeta") {
 		t.Fatalf("expected voicebeta builds to skip background auto-update")

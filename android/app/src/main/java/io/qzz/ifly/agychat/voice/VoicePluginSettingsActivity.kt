@@ -96,15 +96,25 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         }
         root.addView(pcStatusText)
 
+        val importPiRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        importPiRow.addView(MaterialButton(this).apply {
+            text = "⚡ 一键导入电脑 pi DeepSeek 配置"
+            setOnClickListener { triggerImportFromPi() }
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        root.addView(importPiRow, lp(top = 8))
+
         root.addView(MaterialButton(this).apply {
-            text = "复制 PC 端 DeepSeek 启动示例命令"
+            text = "复制 PC 端启动命令（自动读 pi 配置）"
             setOnClickListener {
-                val cmd = "\$env:IFLYTERM_VOICE_API_KEY=\"sk-你的DeepSeekKey\"; iflyterm web --port 7691 --voice-api-base https://api.deepseek.com/v1 --voice-model deepseek-chat"
+                val cmd = "iflyterm web --port 7691 --allow-lan --voice-from-pi"
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("iflyterm-voice-cmd", cmd))
-                Toast.makeText(this@VoicePluginSettingsActivity, "已复制启动命令（通过环境变量传 Key）", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@VoicePluginSettingsActivity, "已复制命令（无明文 Key）", Toast.LENGTH_SHORT).show()
             }
-        }, lp(top = 8))
+        }, lp(top = 6))
 
         // Plugin state summary
         pluginStateText = TextView(this).apply {
@@ -200,15 +210,33 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    private fun triggerImportFromPi() {
+        pcStatusText.text = "正在从电脑 ~/.pi/agent/models.json 导入 DeepSeek 配置..."
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { AgyChatApp.instance.api.importVoiceConfigFromPi() }
+            }
+            result.onSuccess { st ->
+                val prov = if (st.provider.isNotBlank()) " (${st.provider})" else ""
+                pcStatusText.text = "✅ 已一键导入电脑 pi 配置并热加载生效\n模型：${st.model}$prov · 目标：${st.apiBaseHost}"
+                Toast.makeText(this@VoicePluginSettingsActivity, "已一键导入 pi DeepSeek 配置", Toast.LENGTH_SHORT).show()
+            }.onFailure { e ->
+                pcStatusText.text = "⚠ 一键导入失败：${e.message ?: "请先连接 POC 服务端"}"
+                Toast.makeText(this@VoicePluginSettingsActivity, "导入失败：${e.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     private fun refreshPcStatus() {
         scope.launch {
             val txt = withContext(Dispatchers.IO) {
                 runCatching {
                     val st = AgyChatApp.instance.api.fetchVoiceStatus()
                     if (st.enabled) {
-                        "✅ PC 端语音前厅已就绪\n服务商：${st.apiBaseHost} · 模型：${st.model}"
+                        val prov = if (st.provider.isNotBlank()) " · 来源：${st.provider}" else ""
+                        "✅ PC 端语音前厅已就绪\n模型：${st.model}$prov · 目标：${st.apiBaseHost}"
                     } else {
-                        "⚠ PC 端尚未启用语音前厅\n请配置环境变量 IFLYTERM_VOICE_API_KEY（或 --voice-api-key-file / --voice-no-key）后重启 POC 服务端。"
+                        "⚠ PC 端尚未启用语音前厅\n可点击上方「⚡ 一键导入电脑 pi DeepSeek 配置」直接同步 pi 配置。"
                     }
                 }.getOrElse { e ->
                     "⚠ 暂未连接到 PC 端（${e.message ?: "请先配对并连接主机"}）\n端侧开源模型仍可提前下载安装。"

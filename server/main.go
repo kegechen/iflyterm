@@ -58,6 +58,8 @@ func main() {
 		os.Exit(runRelayCLI(os.Args[2:]))
 	case "hook":
 		os.Exit(runHookCLI(os.Args[2:]))
+	case "voice":
+		os.Exit(runVoiceCLI(os.Args[2:]))
 	case "upgrade", "update":
 		os.Exit(runUpgradeCLI(os.Args[2:]))
 	case "rollback":

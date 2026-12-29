@@ -40,6 +40,7 @@ data class VoiceConciergeStatus(
     val enabled: Boolean,
     val apiBaseHost: String,
     val model: String,
+    val provider: String = "",
     val noKey: Boolean,
     val activeSessions: Int
 )
@@ -1188,8 +1189,28 @@ class AgyApiClient(
             enabled = obj.optBoolean("enabled", false),
             apiBaseHost = obj.optString("api_base_host", ""),
             model = obj.optString("model", ""),
+            provider = obj.optString("provider", ""),
             noKey = obj.optBoolean("no_key", false),
             activeSessions = obj.optInt("active_voice_sessions", 0)
+        )
+    }
+
+    fun importVoiceConfigFromPi(provider: String = "", model: String = ""): VoiceConciergeStatus {
+        val tag = hostTagProvider()
+        val base = requireBaseUrl()
+        val body = JSONObject().apply {
+            if (provider.isNotBlank()) put("provider", provider)
+            if (model.isNotBlank()) put("model", model)
+        }
+        val raw = postJson("$base/api/voice/import-pi", body, tag)
+        val obj = JSONObject(raw)
+        return VoiceConciergeStatus(
+            enabled = obj.optBoolean("ok", false),
+            apiBaseHost = obj.optString("api_base_host", ""),
+            model = obj.optString("model", ""),
+            provider = obj.optString("provider", ""),
+            noKey = false,
+            activeSessions = 0
         )
     }
 
