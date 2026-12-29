@@ -230,7 +230,8 @@ object SessionNotifier {
 
         val cleanTitle = title.trim().ifBlank { "终端会话 #$wtPid" }
         val cleanReason = stateReason.trim()
-        val hostPrefix = if (resolvedHostName.isNotBlank()) "[$resolvedHostName] " else ""
+        val betaPrefix = if (io.qzz.ifly.agychat.BuildConfig.IS_VOICE_BETA) "[Beta] " else ""
+        val hostPrefix = betaPrefix + if (resolvedHostName.isNotBlank()) "[$resolvedHostName] " else ""
         val (notifTitle, fallbackBody) = when (event) {
             "needs_review" -> {
                 val head = if (cleanReason.isNotEmpty()) "✋ 待确认 · $cleanReason" else "✋ 待确认"

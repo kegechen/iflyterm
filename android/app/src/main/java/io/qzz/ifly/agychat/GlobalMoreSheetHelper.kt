@@ -124,6 +124,40 @@ object GlobalMoreSheetHelper {
             )
         )
 
+        if (BuildConfig.IS_VOICE_BETA) {
+            val installed = io.qzz.ifly.agychat.voice.VoiceModelPluginStore.hasAnyInstalledPack(context)
+            val voiceItems = mutableListOf<MenuItem>()
+            if (installed) {
+                voiceItems.add(
+                    MenuItem.Action(
+                        title = "🎙 语音前厅（简版贾维斯）",
+                        value = if (io.qzz.ifly.agychat.voice.VoiceSessionService.isRunning()) "通话中" else "已就绪",
+                        subtitle = "戴耳机散步聊架构、开车免手查进度与确认派单"
+                    ) {
+                        context.startActivity(
+                            Intent(context, io.qzz.ifly.agychat.voice.VoiceCallActivity::class.java).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                            }
+                        )
+                    }
+                )
+            }
+            voiceItems.add(
+                MenuItem.Action(
+                    title = "语音前厅插件（Beta）",
+                    value = if (installed) "已安装" else "未安装",
+                    subtitle = if (installed) "管理端侧开源语音模型、停顿时长与卸载" else "按需下载开源流式语音模型包（默认 0 MB 占用）"
+                ) {
+                    context.startActivity(
+                        Intent(context, io.qzz.ifly.agychat.voice.VoicePluginSettingsActivity::class.java).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        }
+                    )
+                }
+            )
+            allGroups.add(MenuGroup(title = "语音前厅插件 (Beta)", items = voiceItems))
+        }
+
         val sysItems = mutableListOf<MenuItem>()
         val app = AgyChatApp.instance
         val activeHostId = app.getActiveHostId()
@@ -160,7 +194,7 @@ object GlobalMoreSheetHelper {
                 }
             )
         }
-        if (includeUpdateShortcut) {
+        if (includeUpdateShortcut && !BuildConfig.IS_VOICE_BETA) {
             sysItems.add(
                 MenuItem.Action(
                     title = "检查应用更新",
@@ -951,33 +985,43 @@ object GlobalMoreSheetHelper {
                 sheet = sheet,
                 group = MenuGroup(
                     title = "项目与版本",
-                    items = listOf(
-                        MenuItem.Action(
-                            title = "检查新版本",
-                            value = "v${BuildConfig.VERSION_NAME}"
-                        ) {
-                            AppUpdateManager.checkAndPromptIfNeeded(context, scope, manual = true)
-                        },
-                        MenuItem.Action(
-                            title = "官方网站",
-                            value = "term.ifly.qzz.io"
-                        ) {
-                            openExternalUrl(context, OFFICIAL_WEBSITE_URL)
-                        },
-                        MenuItem.Action(
-                            title = "GitHub 源码仓库",
-                            value = AppUpdateManager.REPO_SLUG
-                        ) {
-                            openExternalUrl(context, GITHUB_REPO_URL)
-                        },
-                        MenuItem.Action(
-                            title = "许可协议",
-                            value = "MITNC-1.1",
-                            showChevron = false,
-                            dismissOnClick = false,
-                            onClick = null
+                    items = buildList {
+                        if (!BuildConfig.IS_VOICE_BETA) {
+                            add(
+                                MenuItem.Action(
+                                    title = "检查新版本",
+                                    value = "v${BuildConfig.VERSION_NAME}"
+                                ) {
+                                    AppUpdateManager.checkAndPromptIfNeeded(context, scope, manual = true)
+                                }
+                            )
+                        }
+                        add(
+                            MenuItem.Action(
+                                title = "官方网站",
+                                value = "term.ifly.qzz.io"
+                            ) {
+                                openExternalUrl(context, OFFICIAL_WEBSITE_URL)
+                            }
                         )
-                    )
+                        add(
+                            MenuItem.Action(
+                                title = "GitHub 源码仓库",
+                                value = AppUpdateManager.REPO_SLUG
+                            ) {
+                                openExternalUrl(context, GITHUB_REPO_URL)
+                            }
+                        )
+                        add(
+                            MenuItem.Action(
+                                title = "许可协议",
+                                value = "MITNC-1.1",
+                                showChevron = false,
+                                dismissOnClick = false,
+                                onClick = null
+                            )
+                        )
+                    }
                 ),
                 isFirst = serverHealth == null || (serverHealth.serverVersion.isBlank() &&
                     !serverHealth.versionMissing &&

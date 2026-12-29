@@ -29,3 +29,8 @@
 -keep class com.journeyapps.barcodescanner.** { *; }
 -keep class io.qzz.ifly.agychat.QrScanActivity { *; }
 -dontwarn com.google.zxing.**
+
+# Sherpa-ONNX JNI classes (voiceBeta flavor only)
+-keep class com.k2fsa.sherpa.onnx.** { *; }
+-dontwarn com.k2fsa.sherpa.onnx.**
+-dontwarn org.apache.commons.compress.**

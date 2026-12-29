@@ -13,9 +13,27 @@ android {
         targetSdk = 35
         versionCode = 41
         versionName = "0.9.0"
+        manifestPlaceholders["appLabel"] = "iFlyTerm"
+        buildConfigField("boolean", "IS_VOICE_BETA", "false")
 
         ndk {
             abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    flavorDimensions += "tier"
+    productFlavors {
+        create("standard") {
+            dimension = "tier"
+            manifestPlaceholders["appLabel"] = "iFlyTerm"
+            buildConfigField("boolean", "IS_VOICE_BETA", "false")
+        }
+        create("voiceBeta") {
+            dimension = "tier"
+            applicationIdSuffix = ".voicebeta"
+            versionNameSuffix = "-voicebeta"
+            manifestPlaceholders["appLabel"] = "iFlyTerm Beta"
+            buildConfigField("boolean", "IS_VOICE_BETA", "true")
         }
     }
 
@@ -94,4 +112,6 @@ dependencies {
     implementation("io.noties.markwon:ext-strikethrough:4.6.2")
     implementation("io.noties.markwon:ext-tables:4.6.2")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+    implementation("org.apache.commons:commons-compress:1.26.2")
+    add("voiceBetaImplementation", files("libs/sherpa-onnx-static-link-onnxruntime-1.13.8.aar"))
 }

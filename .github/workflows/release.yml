@@ -426,40 +426,49 @@ jobs:
           rm -f ../app/src/main/jniLibs/arm64-v8a/libtsnetbridge.h
           ls -lh ../app/src/main/jniLibs/arm64-v8a/libtsnetbridge.so
 
-      - name: Verify libtsnetbridge.so 16KB ELF page alignment
+      - name: Verify all arm64-v8a native .so 16KB ELF page alignment
         run: |
           set -euo pipefail
-          SO_PATH="android/app/src/main/jniLibs/arm64-v8a/libtsnetbridge.so"
-          if [ ! -f "$SO_PATH" ]; then
-            echo "ERROR: $SO_PATH not found" >&2
+          SO_DIR="android/app/src/main/jniLibs/arm64-v8a"
+          if [ ! -f "$SO_DIR/libtsnetbridge.so" ]; then
+            echo "ERROR: $SO_DIR/libtsnetbridge.so not found" >&2
             exit 1
           fi
-          READELF_OUT=$(readelf -lW "$SO_PATH")
-          LOAD_ALIGNS=$(printf '%s\n' "$READELF_OUT" | awk '$1 == "LOAD" { print $NF }')
-          if [ -z "$LOAD_ALIGNS" ]; then
-            echo "ERROR: no PT_LOAD segments found in $SO_PATH" >&2
-            exit 1
-          fi
-          printf '%s\n' "$READELF_OUT" | awk '$1 == "LOAD"'
-          COUNT=0
-          while IFS= read -r align; do
-            [ -z "$align" ] && continue
-            if [[ ! "$align" =~ ^(0x[0-9a-fA-F]+|[0-9]+)$ ]]; then
-              echo "ERROR: unparseable PT_LOAD Align value: $align" >&2
+          CHECKED_FILES=0
+          while IFS= read -r SO_PATH; do
+            [ -z "$SO_PATH" ] && continue
+            READELF_OUT=$(readelf -lW "$SO_PATH")
+            LOAD_ALIGNS=$(printf '%s\n' "$READELF_OUT" | awk '$1 == "LOAD" { print $NF }')
+            if [ -z "$LOAD_ALIGNS" ]; then
+              echo "ERROR: no PT_LOAD segments found in $SO_PATH" >&2
               exit 1
             fi
-            VAL=$((align))
-            if (( VAL < 16384 )); then
-              echo "ERROR: PT_LOAD segment Align=$align ($VAL) < 0x4000 (16384)" >&2
+            COUNT=0
+            while IFS= read -r align; do
+              [ -z "$align" ] && continue
+              if [[ ! "$align" =~ ^(0x[0-9a-fA-F]+|[0-9]+)$ ]]; then
+                echo "ERROR: unparseable PT_LOAD Align value in $SO_PATH: $align" >&2
+                exit 1
+              fi
+              VAL=$((align))
+              if (( VAL < 16384 )); then
+                echo "ERROR: $SO_PATH PT_LOAD segment Align=$align ($VAL) < 0x4000 (16384)" >&2
+                exit 1
+              fi
+              COUNT=$((COUNT + 1))
+            done <<< "$LOAD_ALIGNS"
+            if (( COUNT == 0 )); then
+              echo "ERROR: zero PT_LOAD segments checked in $SO_PATH" >&2
               exit 1
             fi
-            COUNT=$((COUNT + 1))
-          done <<< "$LOAD_ALIGNS"
-          if (( COUNT == 0 )); then
-            echo "ERROR: zero PT_LOAD segments checked in $SO_PATH" >&2
+            echo "Verified $COUNT PT_LOAD segments in $SO_PATH all have Align >= 0x4000 (16384)."
+            CHECKED_FILES=$((CHECKED_FILES + 1))
+          done < <(find android/app/src -path "*/jniLibs/arm64-v8a/*.so" -type f | sort)
+          if (( CHECKED_FILES == 0 )); then
+            echo "ERROR: zero arm64-v8a .so files verified" >&2
             exit 1
           fi
-          echo "Verified $COUNT PT_LOAD segments in $SO_PATH all have Align >= 0x4000 (16384)."
+          echo "Total verified 16KB-aligned arm64-v8a .so files: $CHECKED_FILES"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -500,15 +509,15 @@ jobs:
             VER="dev-${GIT_SHA::7}"
           fi
           if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
-            gradle assembleRelease --no-daemon --stacktrace
-            APK_SRC="app/build/outputs/apk/release/app-release.apk"
+            gradle assembleStandardRelease --no-daemon --stacktrace
+            APK_SRC="app/build/outputs/apk/standard/release/app-standard-release.apk"
             APK_OUT="dist/iFlyTerm-${VER}-arm64-release.apk"
             cp "$APK_SRC" "$APK_OUT"
             "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$APK_OUT"
           else
-            gradle assembleRelease assembleDebug --no-daemon --stacktrace
-            cp app/build/outputs/apk/release/app-release-unsigned.apk "dist/iFlyTerm-${VER}-arm64-release-unsigned.apk"
-            cp app/build/outputs/apk/debug/app-debug.apk "dist/iFlyTerm-${VER}-arm64-debug.apk"
+            gradle assembleStandardRelease assembleStandardDebug --no-daemon --stacktrace
+            cp app/build/outputs/apk/standard/release/app-standard-release-unsigned.apk "dist/iFlyTerm-${VER}-arm64-release-unsigned.apk"
+            cp app/build/outputs/apk/standard/debug/app-standard-debug.apk "dist/iFlyTerm-${VER}-arm64-debug.apk"
           fi
           ls -lh dist/
 

@@ -71,6 +71,16 @@ object SoundEffectManager {
     @Volatile
     private var appCtx: Context? = null
 
+    @Volatile
+    private var voiceCallSuppressed: Boolean = false
+
+    fun setVoiceCallSuppressed(suppressed: Boolean) {
+        voiceCallSuppressed = suppressed
+        if (suppressed) {
+            stopPlaybackAsync()
+        }
+    }
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "iflyterm-sound-io").apply { isDaemon = true }
@@ -217,6 +227,7 @@ object SoundEffectManager {
         category: String
     ) {
         if (appCtx == null) appCtx = context.applicationContext
+        if (voiceCallSuppressed) return
         if (!isEnabled()) return
         if (!isCategoryEnabled(category)) return
         if (getVolume() <= 0.01f) return
@@ -263,6 +274,7 @@ object SoundEffectManager {
         success: Boolean
     ) {
         if (appCtx == null) appCtx = context.applicationContext
+        if (voiceCallSuppressed) return
         if (!isEnabled()) return
         if (!isDownloadEventEnabled()) return
         if (getVolume() <= 0.01f) return

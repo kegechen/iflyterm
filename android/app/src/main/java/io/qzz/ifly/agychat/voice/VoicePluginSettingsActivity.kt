@@ -1,0 +1,385 @@
+package io.qzz.ifly.agychat.voice
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.graphics.Typeface
+import android.os.Bundle
+import android.view.Gravity
+import android.view.View
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import com.google.android.material.button.MaterialButton
+import io.qzz.ifly.agychat.AgyChatApp
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * Dynamic on-demand voice plugin manager.
+ * Lets users inspect PC concierge API status, accept the on-device privacy disclosure,
+ * download/verify (SHA-256) or uninstall open-source streaming VAD+ASR models, and launch VoiceCallActivity.
+ */
+class VoicePluginSettingsActivity : AppCompatActivity() {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var installJob: Job? = null
+
+    private lateinit var pcStatusText: TextView
+    private lateinit var pluginStateText: TextView
+    private lateinit var progressContainer: LinearLayout
+    private lateinit var progressLabel: TextView
+    private lateinit var progressBar: ProgressBar
+    private lateinit var packsContainer: LinearLayout
+    private lateinit var launchCallBtn: MaterialButton
+    private lateinit var uninstallAllBtn: MaterialButton
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        title = "语音前厅插件 (Beta)"
+        supportActionBar?.setDisplayHomeAsUpEnabled(true)
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            fitsSystemWindows = true
+            setPadding(dp(16), dp(14), dp(16), dp(28))
+        }
+
+        // Top bar (Theme.AgyChat is NoActionBar)
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(10))
+        }
+        topBar.addView(MaterialButton(this).apply {
+            text = "← 返回"
+            setOnClickListener { finish() }
+        })
+        topBar.addView(TextView(this).apply {
+            text = "语音前厅插件 (Beta)"
+            textSize = 18f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dp(10), 0, 0, 0)
+        })
+        root.addView(topBar)
+
+        // Header card
+        root.addView(TextView(this).apply {
+            text = "端侧开源听说 + PC 端可插拔前厅 (DeepSeek / Ollama)"
+            textSize = 15f
+            setTypeface(typeface, Typeface.BOLD)
+        })
+        root.addView(TextView(this).apply {
+            text = "默认零模型占用、零后台常驻；按需下载 SHA-256 校验通过的开源流式模型后即可戴耳机散步聊架构、开车免手查进度。"
+            textSize = 12.5f
+            alpha = 0.78f
+            setPadding(0, dp(4), 0, dp(12))
+        })
+
+        // PC status box
+        pcStatusText = TextView(this).apply {
+            text = "正在检测 PC 端语音前厅状态..."
+            textSize = 13f
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setBackgroundColor(0x142563EB)
+        }
+        root.addView(pcStatusText)
+
+        root.addView(MaterialButton(this).apply {
+            text = "复制 PC 端 DeepSeek 启动示例命令"
+            setOnClickListener {
+                val cmd = "\$env:IFLYTERM_VOICE_API_KEY=\"sk-你的DeepSeekKey\"; iflyterm web --port 7691 --voice-api-base https://api.deepseek.com/v1 --voice-model deepseek-chat"
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("iflyterm-voice-cmd", cmd))
+                Toast.makeText(this@VoicePluginSettingsActivity, "已复制启动命令（通过环境变量传 Key）", Toast.LENGTH_SHORT).show()
+            }
+        }, lp(top = 8))
+
+        // Plugin state summary
+        pluginStateText = TextView(this).apply {
+            textSize = 13f
+            setPadding(0, dp(14), 0, dp(6))
+        }
+        root.addView(pluginStateText)
+
+        // Download progress bar
+        progressContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            setBackgroundColor(0x1410B981)
+        }
+        progressLabel = TextView(this).apply { textSize = 12.5f }
+        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+        }
+        progressContainer.addView(progressLabel)
+        progressContainer.addView(progressBar, lp(top = 4))
+        root.addView(progressContainer, lp(top = 4, bottom = 8))
+
+        // Launch button
+        launchCallBtn = MaterialButton(this).apply {
+            text = "🎙 打开语音前厅对话（简版贾维斯）"
+            isEnabled = false
+            setOnClickListener {
+                startActivity(Intent(this@VoicePluginSettingsActivity, VoiceCallActivity::class.java))
+            }
+        }
+        root.addView(launchCallBtn, lp(top = 6, bottom = 10))
+
+        // Model packs list
+        root.addView(TextView(this).apply {
+            text = "可选开源流式语音模型包（官方 SHA-256 强校验）"
+            textSize = 14f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, dp(6), 0, dp(6))
+        })
+        packsContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(packsContainer)
+
+        // Mirror + EOU tuning buttons
+        val toolsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        toolsRow.addView(MaterialButton(this).apply {
+            text = "下载镜像源"
+            setOnClickListener { showMirrorDialog() }
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        toolsRow.addView(MaterialButton(this).apply {
+            text = "停顿时长"
+            setOnClickListener { showEouSilenceDialog() }
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(6) })
+        root.addView(toolsRow, lp(top = 12))
+
+        uninstallAllBtn = MaterialButton(this).apply {
+            text = "卸载全部语音模型并释放空间"
+            setOnClickListener {
+                AlertDialog.Builder(this@VoicePluginSettingsActivity)
+                    .setTitle("卸载语音插件模型")
+                    .setMessage("将停止语音服务并删除手机端所有已下载的开源模型文件，随时可重新下载。")
+                    .setPositiveButton("卸载") { _, _ ->
+                        VoiceSessionService.sendCommand(this@VoicePluginSettingsActivity, VoiceSessionService.ACTION_STOP)
+                        VoiceModelPluginStore.uninstallAll(this@VoicePluginSettingsActivity)
+                        refreshUi()
+                        Toast.makeText(this@VoicePluginSettingsActivity, "已清理全部语音模型", Toast.LENGTH_SHORT).show()
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
+        }
+        root.addView(uninstallAllBtn, lp(top = 8))
+
+        val scroll = ScrollView(this).apply { addView(root) }
+        setContentView(scroll)
+
+        refreshUi()
+        refreshPcStatus()
+    }
+
+    override fun onSupportNavigateUp(): Boolean {
+        finish()
+        return true
+    }
+
+    override fun onDestroy() {
+        installJob?.cancel()
+        VoiceModelPluginStore.cancelActiveDownload()
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    private fun refreshPcStatus() {
+        scope.launch {
+            val txt = withContext(Dispatchers.IO) {
+                runCatching {
+                    val st = AgyChatApp.instance.api.fetchVoiceStatus()
+                    if (st.enabled) {
+                        "✅ PC 端语音前厅已就绪\n服务商：${st.apiBaseHost} · 模型：${st.model}"
+                    } else {
+                        "⚠ PC 端尚未启用语音前厅\n请配置环境变量 IFLYTERM_VOICE_API_KEY（或 --voice-api-key-file / --voice-no-key）后重启 POC 服务端。"
+                    }
+                }.getOrElse { e ->
+                    "⚠ 暂未连接到 PC 端（${e.message ?: "请先配对并连接主机"}）\n端侧开源模型仍可提前下载安装。"
+                }
+            }
+            pcStatusText.text = txt
+        }
+    }
+
+    private fun refreshUi() {
+        val activeId = VoiceModelPluginStore.getActivePackId(this)
+        val installedIds = VoiceModelPluginStore.installedPackIds(this)
+        val hasInstalled = VoiceModelPluginStore.hasAnyInstalledPack(this)
+        val diskMB = VoiceModelPluginStore.totalDiskUsageBytes(this) / (1024.0 * 1024.0)
+        val silenceSec = VoiceModelPluginStore.getEouSilenceMs(this) / 1000.0
+
+        pluginStateText.text = if (hasInstalled) {
+            String.format("插件状态：已安装（占用 %.1f MB · 思考停顿 %.1fs）", diskMB, silenceSec)
+        } else {
+            "插件状态：未安装（0 MB 占用，尚未启用麦克风）"
+        }
+        launchCallBtn.isEnabled = hasInstalled && installJob?.isActive != true
+        uninstallAllBtn.visibility = if (hasInstalled || diskMB > 0.1) View.VISIBLE else View.GONE
+
+        packsContainer.removeAllViews()
+        for (pack in VoiceModelPluginStore.BUILTIN_PACKS) {
+            val isInst = pack.id in installedIds
+            val isAct = pack.id == activeId && isInst
+
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                setBackgroundColor(if (isAct) 0x1A10B981 else 0x1064748B)
+            }
+            card.addView(TextView(this).apply {
+                text = pack.displayName + if (isAct) " [当前激活]" else if (isInst) " [已下载]" else ""
+                textSize = 14f
+                setTypeface(typeface, Typeface.BOLD)
+            })
+            card.addView(TextView(this).apply {
+                text = "${pack.subtitle}\n下载体积：约 ${pack.totalSizeMB} MB · SHA-256: ${pack.asrArtifact.sha256.take(12)}…"
+                textSize = 12f
+                alpha = 0.82f
+                setPadding(0, dp(3), 0, dp(8))
+            })
+
+            val btn = MaterialButton(this).apply {
+                text = when {
+                    isAct -> "已激活（点击校验重装）"
+                    isInst -> "设为当前模型"
+                    else -> "下载并安装 (~${pack.totalSizeMB} MB)"
+                }
+                isEnabled = installJob?.isActive != true
+                setOnClickListener {
+                    if (isInst && !isAct) {
+                        VoiceModelPluginStore.setActivePackId(this@VoicePluginSettingsActivity, pack.id)
+                        refreshUi()
+                        Toast.makeText(this@VoicePluginSettingsActivity, "已切换为 ${pack.displayName}", Toast.LENGTH_SHORT).show()
+                    } else {
+                        ensurePrivacyConsentThenInstall(pack)
+                    }
+                }
+            }
+            card.addView(btn)
+            packsContainer.addView(card, lp(bottom = 10))
+        }
+    }
+
+    private fun ensurePrivacyConsentThenInstall(pack: VoiceModelPluginStore.VoiceModelPack) {
+        if (VoiceModelPluginStore.isPrivacyAccepted(this)) {
+            startInstallPack(pack)
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("语音前厅隐私与数据说明")
+            .setMessage(
+                "您的语音录音全程在手机端侧离线识别，原始音频不会上传至任何服务器；\n\n" +
+                    "仅转写后的文字与受控工作区摘要会经由您的 iFlyTerm 加密通道发往您在 PC 端自行配置的 LLM 服务商（如 DeepSeek 或本机 Ollama）。\n\n" +
+                    "模型包将通过 HTTPS 下载并强制通过 SHA-256 完整性校验。"
+            )
+            .setPositiveButton("已知晓，开始下载") { _, _ ->
+                VoiceModelPluginStore.setPrivacyAccepted(this, true)
+                startInstallPack(pack)
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun startInstallPack(pack: VoiceModelPluginStore.VoiceModelPack) {
+        installJob?.cancel()
+        progressContainer.visibility = View.VISIBLE
+        progressBar.isIndeterminate = false
+        progressBar.progress = 0
+        progressLabel.text = "准备下载 ${pack.displayName}..."
+        refreshUi()
+
+        installJob = scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    VoiceModelPluginStore.installPack(this@VoicePluginSettingsActivity, pack) { p ->
+                        runOnUiThread {
+                            if (p.bytesTotal > 0L) {
+                                progressBar.isIndeterminate = false
+                                val pct = ((p.bytesDone * 100L) / p.bytesTotal).toInt().coerceIn(0, 100)
+                                progressBar.progress = pct
+                                val doneMB = p.bytesDone / (1024.0 * 1024.0)
+                                val totMB = p.bytesTotal / (1024.0 * 1024.0)
+                                progressLabel.text = String.format("%s · %d%% (%.1f / %.1f MB)", p.stage, pct, doneMB, totMB)
+                            } else {
+                                progressBar.isIndeterminate = true
+                                progressLabel.text = p.stage
+                            }
+                        }
+                    }
+                }
+                progressContainer.visibility = View.GONE
+                Toast.makeText(this@VoicePluginSettingsActivity, "✅ 模型校验并安装完成", Toast.LENGTH_LONG).show()
+            } catch (t: Throwable) {
+                progressContainer.visibility = View.GONE
+                AlertDialog.Builder(this@VoicePluginSettingsActivity)
+                    .setTitle("模型安装失败")
+                    .setMessage(t.message ?: "请检查网络后重试，或点击「下载镜像源」调整加速地址。")
+                    .setPositiveButton("知道了", null)
+                    .show()
+            } finally {
+                refreshUi()
+            }
+        }
+    }
+
+    private fun showMirrorDialog() {
+        val input = EditText(this).apply {
+            setText(VoiceModelPluginStore.getMirrorPrefix(this@VoicePluginSettingsActivity))
+            hint = "https://gh-proxy.com/ （留空直连 GitHub）"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("模型下载 HTTPS 镜像加速前缀")
+            .setMessage("无论经由哪条镜像下载，所有模型文件均强制通过内置官方 SHA-256 校验，拒绝任何篡改。")
+            .setView(input)
+            .setPositiveButton("保存") { _, _ ->
+                runCatching {
+                    VoiceModelPluginStore.setMirrorPrefix(this, input.text.toString())
+                    Toast.makeText(this, "已保存镜像源设置", Toast.LENGTH_SHORT).show()
+                }.onFailure {
+                    Toast.makeText(this, it.message ?: "地址无效", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun showEouSilenceDialog() {
+        val options = arrayOf("2.0 秒（节奏紧凑）", "2.8 秒（散步思考推荐）", "3.5 秒（深度思考 / 开车）", "4.5 秒（超长思考不打断）")
+        val values = longArrayOf(2000L, 2800L, 3500L, 4500L)
+        val cur = VoiceModelPluginStore.getEouSilenceMs(this)
+        val checked = values.indices.minByOrNull { kotlin.math.abs(values[it] - cur) } ?: 1
+        AlertDialog.Builder(this)
+            .setTitle("思考停顿容忍时长（防早发）")
+            .setSingleChoiceItems(options, checked) { dlg, which ->
+                VoiceModelPluginStore.setEouSilenceMs(this, values[which])
+                refreshUi()
+                dlg.dismiss()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+    private fun lp(top: Int = 0, bottom: Int = 0) =
+        LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(top)
+            bottomMargin = dp(bottom)
+        }
+}

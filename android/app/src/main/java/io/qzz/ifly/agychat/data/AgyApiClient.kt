@@ -36,6 +36,46 @@ data class UploadedImageResult(
     val mime: String
 )
 
+data class VoiceConciergeStatus(
+    val enabled: Boolean,
+    val apiBaseHost: String,
+    val model: String,
+    val noKey: Boolean,
+    val activeSessions: Int
+)
+
+data class VoicePendingDispatch(
+    val dispatchId: String,
+    val voiceSessionId: String,
+    val targetWtPid: Long,
+    val targetShortCode: String,
+    val targetConvId: String,
+    val targetTitle: String,
+    val targetCwd: String,
+    val targetState: String,
+    val targetStateReason: String,
+    val prompt: String,
+    val summary: String,
+    val expectedHash: String,
+    val expiresAtMs: Long
+)
+
+data class VoiceConfirmResult(
+    val ok: Boolean,
+    val deliveryMode: String,
+    val targetWtPid: Long,
+    val targetState: String
+)
+
+interface VoiceChatStreamListener {
+    fun onMeta(voiceSessionId: String, turnId: String, replayed: Boolean) {}
+    fun onToolStatus(tool: String, message: String) {}
+    fun onDelta(text: String) {}
+    fun onPendingDispatch(draft: VoicePendingDispatch) {}
+    fun onDone(fullText: String) {}
+    fun onError(message: String) {}
+}
+
 class AgyApiClient(
     private val baseUrlProvider: () -> String,
     private val hostTagProvider: () -> HostTag,
@@ -70,6 +110,16 @@ class AgyApiClient(
     private val searchClient: OkHttpClient by lazy {
         client.newBuilder()
             .callTimeout(8, TimeUnit.SECONDS)
+            .build()
+    }
+
+    // Dedicated long-read SSE client for /api/voice/chat so 45s turns never hit default 30s readTimeout,
+    // while still sharing localAuthInterceptor & dispatcher for HostTag/epoch isolation.
+    private val voiceSseClient: OkHttpClient by lazy {
+        client.newBuilder()
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .callTimeout(0, TimeUnit.MILLISECONDS)
             .build()
     }
 
@@ -1120,6 +1170,188 @@ class AgyApiClient(
             parts.add("include_seq=$includeSeq")
         }
         return parts.joinToString("&")
+    }
+
+    fun fetchVoiceStatus(): VoiceConciergeStatus {
+        val tag = hostTagProvider()
+        val base = requireBaseUrl()
+        val req = newReq("$base/api/voice/status", tag).get().build()
+        val raw = client.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}: ${body.take(200)}")
+            }
+            body
+        }
+        val obj = JSONObject(raw)
+        return VoiceConciergeStatus(
+            enabled = obj.optBoolean("enabled", false),
+            apiBaseHost = obj.optString("api_base_host", ""),
+            model = obj.optString("model", ""),
+            noKey = obj.optBoolean("no_key", false),
+            activeSessions = obj.optInt("active_voice_sessions", 0)
+        )
+    }
+
+    fun resetVoiceSession(voiceSessionId: String) {
+        val tag = hostTagProvider()
+        val base = requireBaseUrl()
+        val enc = URLEncoder.encode(voiceSessionId, "UTF-8")
+        val req = newReq("$base/api/voice/session?id=$enc", tag).delete().build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}")
+            }
+        }
+    }
+
+    fun confirmVoiceDispatch(
+        voiceSessionId: String,
+        dispatchId: String,
+        expectedHash: String,
+        enqueueIfBusy: Boolean = false
+    ): VoiceConfirmResult {
+        val tag = hostTagProvider()
+        val base = requireBaseUrl()
+        val body = JSONObject().apply {
+            put("voice_session_id", voiceSessionId)
+            put("dispatch_id", dispatchId)
+            put("expected_hash", expectedHash)
+            put("enqueue_if_busy", enqueueIfBusy)
+        }
+        val raw = postJson("$base/api/voice/dispatch/confirm", body, tag)
+        val obj = JSONObject(raw)
+        return VoiceConfirmResult(
+            ok = obj.optBoolean("ok", false),
+            deliveryMode = obj.optString("delivery_mode", "direct"),
+            targetWtPid = obj.optLong("target_wt_pid", 0L),
+            targetState = obj.optString("target_state", "")
+        )
+    }
+
+    /**
+     * Streams one turn against POST /api/voice/chat over SSE.
+     * Caller receives the OkHttp Call handle so Barge-in / hang-up can cancel upstream immediately.
+     */
+    fun streamVoiceChat(
+        voiceSessionId: String,
+        turnId: String,
+        text: String,
+        focusWtPid: Long = 0L,
+        mode: String = "brainstorm",
+        listener: VoiceChatStreamListener
+    ): Call {
+        val tag = hostTagProvider()
+        val base = requireBaseUrl()
+        val body = JSONObject().apply {
+            put("voice_session_id", voiceSessionId)
+            put("turn_id", turnId)
+            put("text", text)
+            if (focusWtPid > 0L) put("focus_wt_pid", focusWtPid)
+            put("mode", mode)
+        }
+        val req = newReq("$base/api/voice/chat", tag)
+            .header("Accept", "text/event-stream")
+            .header("Accept-Encoding", "identity")
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        val call = voiceSseClient.newCall(req)
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (!call.isCanceled()) {
+                    listener.onError(e.message ?: "网络连接中断")
+                }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    if (!resp.isSuccessful) {
+                        val errBody = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
+                        listener.onError("HTTP ${resp.code}: ${errBody.take(160)}")
+                        return
+                    }
+                    val source = resp.body?.source()
+                    if (source == null) {
+                        listener.onError("空响应流")
+                        return
+                    }
+                    var currentEvent = ""
+                    var sawDone = false
+                    var sawError = false
+                    try {
+                        while (!call.isCanceled() && !source.exhausted()) {
+                            val line = source.readUtf8Line() ?: break
+                            if (line.isEmpty()) {
+                                currentEvent = ""
+                                continue
+                            }
+                            if (line.startsWith(":")) {
+                                // SSE heartbeat (: ping)
+                                continue
+                            }
+                            if (line.startsWith("event:")) {
+                                currentEvent = line.removePrefix("event:").trim()
+                                continue
+                            }
+                            if (line.startsWith("data:")) {
+                                val data = line.removePrefix("data:").trim()
+                                val obj = runCatching { JSONObject(data) }.getOrNull() ?: continue
+                                when (currentEvent) {
+                                    "meta" -> listener.onMeta(
+                                        obj.optString("voice_session_id", voiceSessionId),
+                                        obj.optString("turn_id", turnId),
+                                        obj.optBoolean("replayed", false)
+                                    )
+                                    "tool_status" -> listener.onToolStatus(
+                                        obj.optString("tool", ""),
+                                        obj.optString("message", "")
+                                    )
+                                    "delta" -> {
+                                        val delta = obj.optString("text", "")
+                                        if (delta.isNotEmpty()) listener.onDelta(delta)
+                                    }
+                                    "pending_dispatch" -> {
+                                        listener.onPendingDispatch(
+                                            VoicePendingDispatch(
+                                                dispatchId = obj.optString("dispatch_id", ""),
+                                                voiceSessionId = obj.optString("voice_session_id", voiceSessionId),
+                                                targetWtPid = obj.optLong("target_wt_pid", 0L),
+                                                targetShortCode = obj.optString("target_short_code", ""),
+                                                targetConvId = obj.optString("target_conv_id", ""),
+                                                targetTitle = obj.optString("target_title", ""),
+                                                targetCwd = obj.optString("target_cwd", ""),
+                                                targetState = obj.optString("target_state", ""),
+                                                targetStateReason = obj.optString("target_state_reason", ""),
+                                                prompt = obj.optString("prompt", ""),
+                                                summary = obj.optString("summary", ""),
+                                                expectedHash = obj.optString("expected_hash", ""),
+                                                expiresAtMs = obj.optLong("expires_at_ms", 0L)
+                                            )
+                                        )
+                                    }
+                                    "done" -> {
+                                        sawDone = true
+                                        listener.onDone(obj.optString("full_text", ""))
+                                    }
+                                    "error" -> {
+                                        sawError = true
+                                        listener.onError(obj.optString("message", "前厅返回错误"))
+                                    }
+                                }
+                            }
+                        }
+                        if (!call.isCanceled() && !sawDone && !sawError) {
+                            listener.onError("SSE 流意外中断（可能发生网络切换），可重试当前轮")
+                        }
+                    } catch (e: IOException) {
+                        if (!call.isCanceled() && !sawDone && !sawError) {
+                            listener.onError("SSE 连接中断: ${e.message ?: "网络波动"}")
+                        }
+                    }
+                }
+            }
+        })
+        return call
     }
 
     private fun requireBaseUrl(): String {

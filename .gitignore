@@ -32,6 +32,7 @@ android/build/
 android/app/build/
 android/local.properties
 android/app/src/main/jniLibs/
+android/app/libs/*.aar
 
 # Signing keys & secrets (NEVER commit!)
 *.jks

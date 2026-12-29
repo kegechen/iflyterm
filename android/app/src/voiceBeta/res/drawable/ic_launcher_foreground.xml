@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Back layer shadow: Terminal window card -->
+    <path
+        android:fillColor="#2A1E1B4B"
+        android:pathData="M35,30H59A6,6 0 0,1 65,36V53A6,6 0 0,1 59,59H35A6,6 0 0,1 29,53V36A6,6 0 0,1 35,30Z" />
+
+    <!-- Back layer: Frosted indigo glass terminal card -->
+    <path
+        android:fillColor="#661E1B4B"
+        android:pathData="M33.5,28H57.5A6,6 0 0,1 63.5,34V51A6,6 0 0,1 57.5,57H33.5A6,6 0 0,1 27.5,51V34A6,6 0 0,1 33.5,28Z"
+        android:strokeColor="#BBD8FEFF"
+        android:strokeWidth="2.0" />
+
+    <!-- Terminal prompt ">" chevron -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M33,34.5L37.7,38.8L33,43.1"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="2.5" />
+
+    <!-- Terminal prompt "_" cursor -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M40.5,43.1L45.2,43.1"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.5" />
+
+    <!-- Front layer: Luminous chat speech bubble with sound wave bars -->
+    <path android:pathData="M59,40C70.2,40 79,46.4 79,54.4C79,62.4 70.2,68.8 59,68.8C55.6,68.8 52.4,68.2 49.6,67.0C47.4,69.3 44.9,71.6 43.7,72.6C43.0,73.1 42.3,72.6 42.6,71.8C43.3,69.6 44.4,67.0 44.7,64.8C41.3,62.2 39.2,58.5 39.2,54.4C39.2,46.4 48.0,40 59,40Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="77"
+                android:endY="70"
+                android:startX="42"
+                android:startY="40"
+                android:type="linear">
+                <item android:color="#FFFFFF" android:offset="0.0" />
+                <item android:color="#E0F2FE" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Voice waveform bars inside chat bubble -->
+    <path
+        android:fillColor="#2563EB"
+        android:pathData="M50.5,51.2h2.8v6.4h-2.8z M55.8,47.8h2.8v13.2h-2.8z M61.1,50.0h2.8v8.8h-2.8z M66.4,52.0h2.8v4.8h-2.8z" />
+
+    <!-- High-contrast Amber BETA pill strictly inside adaptive safe zone -->
+    <path
+        android:fillColor="#F59E0B"
+        android:pathData="M48,66.5H78.5A4.5,4.5 0 0,1 83,71V77A4.5,4.5 0 0,1 78.5,81.5H48A4.5,4.5 0 0,1 43.5,77V71A4.5,4.5 0 0,1 48,66.5Z"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.5" />
+
+    <!-- Crisp white vector "BETA" letters inside pill (y: 70.5..77.5) -->
+    <!-- B -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M48.5,70.6V77.4 M48.5,70.6H51.6C52.6,70.6 53.1,71.2 53.1,72.1C53.1,73.0 52.5,73.8 51.5,73.8H48.5 M48.5,73.8H51.9C53.0,73.8 53.6,74.5 53.6,75.6C53.6,76.7 52.9,77.4 51.8,77.4H48.5"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="1.55" />
+    <!-- E -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M61.0,70.6H56.8V77.4H61.0 M56.8,74.0H60.2"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="1.55" />
+    <!-- T -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M63.6,70.6H69.0 M66.3,70.6V77.4"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="1.55" />
+    <!-- A -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M71.5,77.4L74.3,70.6L77.1,77.4 M72.5,75.3H76.1"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="1.55" />
+</vector>

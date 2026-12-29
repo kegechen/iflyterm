@@ -231,6 +231,12 @@ object AppUpdateManager {
         scope: CoroutineScope,
         manual: Boolean
     ) {
+        if (BuildConfig.IS_VOICE_BETA) {
+            if (manual) {
+                Toast.makeText(activity, "当前为 Voice Beta 测试版，已禁用正式版自动更新", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
         val appCtx = activity.applicationContext
         val p = prefs(appCtx)
         val now = System.currentTimeMillis()
