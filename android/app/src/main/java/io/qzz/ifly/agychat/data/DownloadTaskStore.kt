@@ -454,6 +454,9 @@ object DownloadTaskStore {
             if (r.localPath.isNotBlank()) {
                 ApkInspector.invalidateByPath(r.localPath)
             }
+            if (r.publicUri.isNotBlank()) {
+                ApkInspector.invalidateByPublicUri(r.publicUri)
+            }
             if (deleteFile) {
                 if (r.partPath.isNotBlank()) runCatching { File(r.partPath).delete() }
                 if (r.localPath.isNotBlank()) runCatching { File(r.localPath).delete() }
@@ -476,10 +479,23 @@ object DownloadTaskStore {
         notifyListeners()
     }
 
+    internal fun isPublicUriReadable(context: Context, uriStr: String): Boolean {
+        val trimmed = uriStr.trim()
+        if (trimmed.isEmpty()) return false
+        return runCatching {
+            val uri = Uri.parse(trimmed)
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                // statSize is -1 for unknown-length streams and >= 0 for regular MediaStore files;
+                // reject explicitly 0-byte truncated entries.
+                pfd.statSize != 0L
+            } ?: false
+        }.getOrDefault(false)
+    }
+
     fun resolveOpenUri(context: Context, task: DownloadTask): Uri? {
         if (task.localPath.isNotBlank()) {
             val f = File(task.localPath)
-            if (f.exists()) {
+            if (f.isFile && f.length() > 0L) {
                 return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f)
             }
         }
@@ -487,7 +503,7 @@ object DownloadTaskStore {
         if (task.sourceType == DownloadTask.SOURCE_APP_UPDATE) {
             return null
         }
-        if (task.publicUri.isNotBlank()) {
+        if (task.publicUri.isNotBlank() && isPublicUriReadable(context, task.publicUri)) {
             return Uri.parse(task.publicUri)
         }
         return null
@@ -500,10 +516,7 @@ object DownloadTaskStore {
             if (f.isFile && f.length() > 0L) return true
         }
         if (task.sourceType != DownloadTask.SOURCE_APP_UPDATE && task.publicUri.isNotBlank()) {
-            val exists = runCatching {
-                context.contentResolver.openFileDescriptor(Uri.parse(task.publicUri), "r")?.use { true } ?: false
-            }.getOrDefault(false)
-            if (exists) return true
+            if (isPublicUriReadable(context, task.publicUri)) return true
         }
         return false
     }
@@ -1367,6 +1380,7 @@ object DownloadTaskStore {
                         null
                     )
                     publicUriStr = uri.toString()
+                    ApkInspector.invalidateByPublicUri(publicUriStr)
                 }
             }
         }
