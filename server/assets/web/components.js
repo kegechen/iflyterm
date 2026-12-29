@@ -60,6 +60,7 @@ function providerBadgeHtml(provider) {
   if (p === 'claude') return '<span class="prov-tag prov-claude">[Claude]</span>';
   if (p === 'codex') return '<span class="prov-tag prov-codex">[Codex]</span>';
   if (p === 'pi') return '<span class="prov-tag prov-pi">[pi]</span>';
+  if (p === 'agy-desktop') return '<span class="prov-tag prov-agy">[Agy Desktop]</span>';
   if (p === 'agy') return '<span class="prov-tag prov-agy">[Agy]</span>';
   return '';
 }

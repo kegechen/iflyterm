@@ -509,9 +509,9 @@ func (m *agyManager) getCachedTranscriptReadOnly(convID, prov, tp string, fi os.
 	size := fi.Size()
 	modNano := fi.ModTime().UnixNano()
 	var fullSize, fullModNano int64
-	if prov == providerAgy {
+	if isAgyFamilyProvider(prov) {
 		_, rawID := splitConvID(convID)
-		if ffi, ferr := os.Stat(agyFullTranscriptPath(rawID)); ferr == nil {
+		if ffi, ferr := os.Stat(agyFullTranscriptPathForProvider(prov, rawID)); ferr == nil {
 			fullSize = ffi.Size()
 			fullModNano = ffi.ModTime().UnixNano()
 		}
@@ -531,11 +531,13 @@ func discoverSearchCandidates(liveTabs []AgyTabSummary, maxTotal int) []discover
 	}
 	var all []discoveredSession
 	all = append(all, discoverProviderSessions(providerAgy, 80)...)
+	all = append(all, discoverProviderSessions(providerAgyDesktop, 80)...)
 	all = append(all, discoverProviderSessions(providerClaude, 60)...)
 	all = append(all, discoverProviderSessions(providerCodex, 30)...)
 	all = append(all, discoverProviderSessions(providerPi, 30)...)
 
 	seen := make(map[string]struct{}, len(all)+len(liveTabs))
+	seenAgyRaw := make(map[string]struct{}, len(all)+len(liveTabs))
 	ordered := make([]discoveredSession, 0, len(all)+len(liveTabs))
 
 	// Always include live bound tabs first so active conversations are never crowded out.
@@ -556,6 +558,11 @@ func discoverSearchCandidates(liveTabs []AgyTabSummary, maxTotal int) []discover
 			continue
 		}
 		seen[cid] = struct{}{}
+		if isAgyFamilyProvider(prov) {
+			if _, rawID := splitConvID(cid); rawID != "" {
+				seenAgyRaw[rawID] = struct{}{}
+			}
+		}
 		ordered = append(ordered, discoveredSession{
 			ConvID:   cid,
 			Provider: prov,
@@ -565,12 +572,21 @@ func discoverSearchCandidates(liveTabs []AgyTabSummary, maxTotal int) []discover
 		})
 	}
 
+	all = dedupeAgyFamilySessions(all)
 	sort.Slice(all, func(i, j int) bool {
 		return all[i].Info.ModTime().After(all[j].Info.ModTime())
 	})
 	for _, d := range all {
 		if _, dup := seen[d.ConvID]; dup {
 			continue
+		}
+		if isAgyFamilyProvider(d.Provider) {
+			if _, rawID := splitConvID(d.ConvID); rawID != "" {
+				if _, dupRaw := seenAgyRaw[rawID]; dupRaw {
+					continue
+				}
+				seenAgyRaw[rawID] = struct{}{}
+			}
 		}
 		seen[d.ConvID] = struct{}{}
 		ordered = append(ordered, d)
@@ -648,9 +664,9 @@ func (m *agyManager) searchConversations(ctx context.Context, rawQuery string, l
 			oversized := cand.Info.Size() > agySearchMaxFileBytes
 			var fullPath string
 			var fullSize int64
-			if cand.Provider == providerAgy {
+			if isAgyFamilyProvider(cand.Provider) {
 				_, rawID := splitConvID(cand.ConvID)
-				fullPath = agyFullTranscriptPath(rawID)
+				fullPath = agyFullTranscriptPathForProvider(cand.Provider, rawID)
 				if ffi, ferr := os.Stat(fullPath); ferr == nil {
 					fullSize = ffi.Size()
 					if fullSize > agySearchMaxFileBytes {
@@ -662,7 +678,7 @@ func (m *agyManager) searchConversations(ctx context.Context, rawQuery string, l
 			mayMatch := false
 			if !oversized {
 				mayMatch = fileMayContainAllTokens(searchCtx, cand.Path, tokenVariants, maxVarBytes, agySearchMaxFileBytes)
-				if !mayMatch && cand.Provider == providerAgy && fullSize > 0 && fullSize <= agySearchMaxFileBytes {
+				if !mayMatch && isAgyFamilyProvider(cand.Provider) && fullSize > 0 && fullSize <= agySearchMaxFileBytes {
 					mayMatch = fileMayContainAllTokens(searchCtx, fullPath, tokenVariants, maxVarBytes, agySearchMaxFileBytes)
 				}
 			}
