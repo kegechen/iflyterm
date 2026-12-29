@@ -346,10 +346,14 @@ func pickLocalPathsNative(_ context.Context, mode, initialDir string) ([]string,
 			ch <- result{err: err}
 			return
 		}
-		limit := int(count)
-		if limit > localPathsMaxCount {
-			limit = localPathsMaxCount
+		if count == 0 || count == 0xFFFFFFFF {
+			ch <- result{paths: nil}
+			return
 		}
+		if count > uint32(localPathsMaxCount) {
+			count = uint32(localPathsMaxCount)
+		}
+		limit := int(count)
 		paths := make([]string, 0, limit)
 		for i := 0; i < limit; i++ {
 			item, err := arr.GetItemAt(uint32(i))
@@ -402,14 +406,14 @@ func readClipboardPathsNative(_ context.Context) ([]string, error) {
 		}
 		countRaw, _, _ := procDragQueryFileW.Call(hDrop, 0xFFFFFFFF, 0, 0)
 		count := uint32(countRaw)
-		if count == 0 {
+		if count == 0 || count == 0xFFFFFFFF {
 			ch <- nil
 			return
 		}
-		limit := int(count)
-		if limit > localPathsMaxCount {
-			limit = localPathsMaxCount
+		if count > uint32(localPathsMaxCount) {
+			count = uint32(localPathsMaxCount)
 		}
+		limit := int(count)
 		paths := make([]string, 0, limit)
 		for i := 0; i < limit; i++ {
 			nRaw, _, _ := procDragQueryFileW.Call(hDrop, uintptr(i), 0, 0)

@@ -886,7 +886,13 @@ func (s *dismissedStateStore) IsDismissedWithSize(convID string, wtPID uint32, c
 		if !ok {
 			return false
 		}
-		if curSeq > e.seq || (curSeq == 0 && e.fileSize > 0 && curFileSize > e.fileSize) {
+		invalidated := false
+		if e.seq == 0 && e.fileSize > 0 {
+			invalidated = curFileSize > e.fileSize
+		} else {
+			invalidated = curSeq > e.seq || (curSeq == 0 && e.fileSize > 0 && curFileSize > e.fileSize)
+		}
+		if invalidated {
 			delete(s.byKey, key)
 			s.rev++
 			return false

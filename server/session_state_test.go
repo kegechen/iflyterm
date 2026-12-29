@@ -1204,8 +1204,64 @@ func TestActiveBuildTasksRecognitionAndStageExtraction(t *testing.T) {
 			t.Fatalf("write big log: %v", err)
 		}
 		tail := readTaskLogTail(tmpLog, 4096)
-		if k, st := inferBgTaskKindAndStage("shell", tail); k != "rbuild" || st != "远端编译中" {
-			t.Fatalf("expected rbuild/远端编译中 from >4KB tail, got (%q, %q)", k, st)
+		if tail != "" {
+			t.Fatalf("readTaskLogTail must reject log paths outside agyBrainDir, got %q", tail)
+		}
+		brainLogDir := filepath.Join(agyBrainDir(), "bbbbbbbb-1111-2222-3333-333333333333", ".system_generated", "tasks")
+		if err := os.MkdirAll(brainLogDir, 0o755); err != nil {
+			t.Fatalf("mkdir brain log dir: %v", err)
+		}
+		inBrainLog := filepath.Join(brainLogDir, "big.log")
+		if err := os.WriteFile(inBrainLog, []byte(sb.String()), 0o644); err != nil {
+			t.Fatalf("write in-brain big log: %v", err)
+		}
+		tail2 := readTaskLogTail(inBrainLog, 4096)
+		if k, st := inferBgTaskKindAndStage("shell", tail2); k != "rbuild" || st != "远端编译中" {
+			t.Fatalf("expected rbuild/远端编译中 from >4KB tail inside brain dir, got (%q, %q)", k, st)
+		}
+	})
+
+	t.Run("task_description_redacts_secrets_and_rejects_unc_log_paths", func(t *testing.T) {
+		convID := "bbbbbbbb-1111-2222-3333-444444444444"
+		nowISO := time.Now().UTC().Format(time.RFC3339)
+		writeTestAgyTranscript(t, convID, []string{
+			`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + nowISO + `","tool_calls":[{"name":"run_command","args":{"CommandLine":"curl https://user:mysecretpass@example.com/api?clientKey=secret999"}}]}`,
+			`{"step_index":2,"type":"GENERIC","source":"MODEL","status":"RUNNING","created_at":"` + nowISO + `","content":"Tool is running as a background task with task id: ` + convID + `/task-30\nTask Description: curl https://user:mysecretpass@example.com/api?clientKey=secret999 C:\\Users\\demo\\a.txt\nLog: file://///evilhost/share/evil.log"}`,
+		}, time.Now())
+
+		_, bgTasks, _, _, _ := ts.getActivitySummaryWithTimers(convID)
+		active := extractActiveTasks(bgTasks)
+		if len(active) != 1 {
+			t.Fatalf("expected 1 active task, got %+v", active)
+		}
+		for _, bad := range []string{"mysecretpass", "secret999", `C:\Users\demo`} {
+			if strings.Contains(active[0].Description, bad) {
+				t.Fatalf("AgyTaskSummary.Description leaked %q: %q", bad, active[0].Description)
+			}
+		}
+		if len(bgTasks) != 1 || !isPathInsideDir(bgTasks[0].LogPath, agyBrainDir()) {
+			t.Fatalf("UNC log path must be rejected and fall back inside agyBrainDir, got %+v", bgTasks)
+		}
+	})
+
+	t.Run("dismissed_with_filesize_survives_full_parse_seq_upgrade", func(t *testing.T) {
+		ds := newDismissedStateStore(16)
+		convID := "bbbbbbbb-1111-2222-3333-555555555555"
+		ds.DismissWithSize(convID, 0, 0, 600000)
+		if !ds.IsDismissedWithSize(convID, 0, 42, 600000) {
+			t.Fatalf("dismissed entry with seq=0,fileSize=600000 must stay dismissed when full parse yields seq=42 with unchanged fileSize")
+		}
+		if ds.IsDismissedWithSize(convID, 0, 43, 600500) {
+			t.Fatalf("dismissed entry must invalidate when fileSize grows")
+		}
+		// Reverse case: dismissed from full parse (seq=42, fileSize=600000) must also invalidate
+		// on quick-scan list refresh (curSeq=0) when fileSize grows.
+		ds.DismissWithSize(convID, 0, 42, 600000)
+		if !ds.IsDismissedWithSize(convID, 0, 0, 600000) {
+			t.Fatalf("dismissed entry with seq=42,fileSize=600000 must stay dismissed on quick-scan with same fileSize")
+		}
+		if ds.IsDismissedWithSize(convID, 0, 0, 600500) {
+			t.Fatalf("dismissed entry with seq=42,fileSize=600000 must invalidate on quick-scan when fileSize grows")
 		}
 	})
 }

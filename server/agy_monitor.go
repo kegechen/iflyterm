@@ -325,8 +325,75 @@ func labelForBgTaskKind(kind string) string {
 	}
 }
 
+func isPathInsideDir(targetPath, baseDir string) bool {
+	if targetPath == "" || baseDir == "" {
+		return false
+	}
+	cleanBase := filepath.Clean(baseDir)
+	cleanTarget := filepath.Clean(targetPath)
+	if absBase, err := filepath.Abs(cleanBase); err == nil {
+		cleanBase = absBase
+	}
+	if absTarget, err := filepath.Abs(cleanTarget); err == nil {
+		cleanTarget = absTarget
+	}
+	if evalBase, err := filepath.EvalSymlinks(cleanBase); err == nil {
+		cleanBase = evalBase
+	}
+	if evalTarget, err := filepath.EvalSymlinks(cleanTarget); err == nil {
+		cleanTarget = evalTarget
+	}
+	rel, err := filepath.Rel(cleanBase, cleanTarget)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	return !filepath.IsAbs(rel)
+}
+
+func resolveSafeTaskLogPath(rawLog, defaultLogPath string) string {
+	s := strings.TrimSpace(rawLog)
+	if s == "" {
+		return defaultLogPath
+	}
+	if runtime.GOOS != "windows" && !strings.HasPrefix(s, "/") {
+		s = "/" + s
+	}
+	candidate := filepath.FromSlash(s)
+	// Reject UNC paths and control characters before touching the filesystem.
+	if strings.HasPrefix(candidate, `\\`) || strings.HasPrefix(s, "//") {
+		return defaultLogPath
+	}
+	cleanCand, ok := sanitizeLocalPath(candidate)
+	if !ok {
+		return defaultLogPath
+	}
+	if !isPathInsideDir(cleanCand, agyBrainDir()) {
+		return defaultLogPath
+	}
+	return cleanCand
+}
+
+func sanitizeTaskDescription(raw string, redactPaths bool) string {
+	s := ansiEscapeStripRe.ReplaceAllString(raw, "")
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	s = taskStageURLCredRe.ReplaceAllString(s, "${1}***@")
+	s = taskStageExtraKVRe.ReplaceAllString(s, "${1}${2}***")
+	s = redactSearchSnippet(s)
+	if redactPaths {
+		s = taskStageUNCPathRe.ReplaceAllString(s, "[path]")
+		s = taskStageWinPathRe.ReplaceAllString(s, "[path]")
+		s = taskStageUnixPathRe.ReplaceAllString(s, "[path]")
+		s = taskStageIPv4Re.ReplaceAllString(s, "[host]")
+	}
+	s = collapseSnippetWhitespace(s)
+	return strings.TrimSpace(s)
+}
+
 func readTaskLogTail(logPath string, maxBytes int64) string {
-	if logPath == "" || maxBytes <= 0 {
+	if logPath == "" || maxBytes <= 0 || !isPathInsideDir(logPath, agyBrainDir()) {
 		return ""
 	}
 	f, err := os.Open(logPath)
@@ -687,7 +754,7 @@ func timerConditionMatchedBySender(cond, sender string) bool {
 
 func extractTaskDescription(content, fallbackSummary, tid string) string {
 	if fallbackSummary != "" {
-		return truncateRunes(fallbackSummary, 140)
+		return truncateRunes(sanitizeTaskDescription(fallbackSummary, false), 140)
 	}
 	idx := strings.Index(content, "Task Description:")
 	if idx >= 0 {
@@ -702,11 +769,15 @@ func extractTaskDescription(content, fallbackSummary, tid string) string {
 				strings.HasPrefix(line, "Created At:") {
 				continue
 			}
-			return truncateRunes(line, 110)
+			if cleaned := sanitizeTaskDescription(line, true); cleaned != "" {
+				return truncateRunes(cleaned, 110)
+			}
 		}
 	}
 	if dm := bgTaskDescRe.FindStringSubmatch(content); len(dm) >= 2 {
-		return truncateRunes(strings.TrimSpace(dm[1]), 110)
+		if cleaned := sanitizeTaskDescription(strings.TrimSpace(dm[1]), true); cleaned != "" {
+			return truncateRunes(cleaned, 110)
+		}
 	}
 	return tid
 }
@@ -1087,13 +1158,10 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 				if !isTimer && kind == "" {
 					kind, label = classifyBgTaskKind("run_command", "", desc)
 				}
-				logPath := filepath.Join(agyBrainDir(), convID, ".system_generated", "tasks", tid+".log")
+				defaultLogPath := filepath.Join(agyBrainDir(), convID, ".system_generated", "tasks", tid+".log")
+				logPath := defaultLogPath
 				if lm := bgTaskLogRe.FindStringSubmatch(st.Content); len(lm) >= 2 {
-					rawLog := lm[1]
-					if runtime.GOOS != "windows" && !strings.HasPrefix(rawLog, "/") {
-						rawLog = "/" + rawLog
-					}
-					logPath = filepath.FromSlash(rawLog)
+					logPath = resolveSafeTaskLogPath(lm[1], defaultLogPath)
 				}
 				if _, exists := tasksByID[tid]; !exists {
 					taskOrder = append(taskOrder, tid)
@@ -1836,7 +1904,7 @@ func extractActiveTasks(tasks []AgyBgTask) []AgyTaskSummary {
 			TaskID:      t.TaskID,
 			Kind:        t.Kind,
 			Label:       t.Label,
-			Description: t.Description,
+			Description: sanitizeTaskDescription(t.Description, false),
 			Stage:       t.Stage,
 			IsDaemon:    t.IsDaemon,
 			StartedAt:   t.StartedAt,
