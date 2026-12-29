@@ -85,6 +85,7 @@ interface VoiceChatStreamListener {
     fun onToolStatus(tool: String, message: String) {}
     fun onDelta(text: String) {}
     fun onPendingDispatch(draft: VoicePendingDispatch) {}
+    fun onHangup(reason: String, farewell: String) {}
     fun onDone(fullText: String) {}
     fun onError(message: String) {}
 }
@@ -1409,6 +1410,47 @@ class AgyApiClient(
     }
 
     /**
+     * Pre-allocates a dedicated lightweight voice sub-agent session on the PC daemon when a call starts.
+     */
+    fun startVoiceSession(
+        voiceSessionId: String,
+        focusWtPid: Long = 0L,
+        mode: String = "brainstorm",
+        assistantName: String = "9527",
+        hostTag: HostTag = hostTagProvider()
+    ): JSONObject {
+        val base = requireBaseUrl()
+        val body = JSONObject().apply {
+            put("voice_session_id", voiceSessionId)
+            if (focusWtPid > 0L) put("focus_wt_pid", focusWtPid)
+            put("mode", mode)
+            if (assistantName.isNotBlank()) put("assistant_name", assistantName)
+        }
+        val req = newReq("$base/api/voice/session/start", hostTag)
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}: ${raw.take(160)}")
+            }
+            return runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
+        }
+    }
+
+    /**
+     * Releases the server-side voice sub-agent session and purges unconsumed dispatches / turn cache.
+     */
+    fun deleteVoiceSession(voiceSessionId: String, hostTag: HostTag) {
+        val base = requireBaseUrl()
+        val encoded = URLEncoder.encode(voiceSessionId, "UTF-8")
+        val req = newReq("$base/api/voice/session?id=$encoded", hostTag)
+            .delete()
+            .build()
+        client.newCall(req).execute().use { /* best-effort cleanup */ }
+    }
+
+    /**
      * Streams one turn against POST /api/voice/chat over SSE.
      * Caller receives the OkHttp Call handle so Barge-in / hang-up can cancel upstream immediately.
      */
@@ -1508,6 +1550,12 @@ class AgyApiClient(
                                                 expectedHash = obj.optString("expected_hash", ""),
                                                 expiresAtMs = obj.optLong("expires_at_ms", 0L)
                                             )
+                                        )
+                                    }
+                                    "hangup" -> {
+                                        listener.onHangup(
+                                            obj.optString("reason", "user_requested"),
+                                            obj.optString("farewell", "")
                                         )
                                     }
                                     "done" -> {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -525,7 +526,7 @@ func TestVoiceEndToEndSSEHeartbeatToolIsolationAndDispatchConfirm(t *testing.T) 
 	liveConvID = "da02-conv-1"
 	draft3.TargetConvID = liveConvID
 	draft3.ExpectedHash = computeVoiceDispatchHash("s2", 2404, liveConvID, draft3.TargetCwd, draft3.Prompt)
-	vc.putTurnCache("s2", "turn-race", "ok", draft3)
+	vc.putTurnCache("s2", "turn-race", "ok", draft3, nil)
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
@@ -623,17 +624,17 @@ func TestVoiceProposeInvalidArgsDoesNotBurnQuota(t *testing.T) {
 	}
 	proposesUsed := 0
 	// First call missing wt_pid must fail WITHOUT consuming the propose quota.
-	out1, draft1 := vc.executeTool("s1", "propose_dispatch_to_agent", `{"structured_prompt":"test"}`, &proposesUsed)
+	out1, draft1, _ := vc.executeTool("s1", "propose_dispatch_to_agent", `{"structured_prompt":"test"}`, &proposesUsed)
 	if draft1 != nil || !strings.Contains(out1, "wt_pid") || proposesUsed != 0 {
 		t.Fatalf("invalid propose should not burn quota: out=%s used=%d", out1, proposesUsed)
 	}
 	// Second call with valid wt_pid must succeed and increment quota to 1.
-	_, draft2 := vc.executeTool("s1", "propose_dispatch_to_agent", `{"wt_pid":2404,"structured_prompt":"优化接口","summary":"优化接口"}`, &proposesUsed)
+	_, draft2, _ := vc.executeTool("s1", "propose_dispatch_to_agent", `{"wt_pid":2404,"structured_prompt":"优化接口","summary":"优化接口"}`, &proposesUsed)
 	if draft2 == nil || proposesUsed != 1 {
 		t.Fatalf("valid propose after failed attempt should succeed: draft=%v used=%d", draft2, proposesUsed)
 	}
 	// Third call must be rejected by per-turn limit.
-	out3, draft3 := vc.executeTool("s1", "propose_dispatch_to_agent", `{"wt_pid":2404,"structured_prompt":"再发一个","summary":"再发一个"}`, &proposesUsed)
+	out3, draft3, _ := vc.executeTool("s1", "propose_dispatch_to_agent", `{"wt_pid":2404,"structured_prompt":"再发一个","summary":"再发一个"}`, &proposesUsed)
 	if draft3 != nil || !strings.Contains(out3, "limit") {
 		t.Fatalf("second valid propose in same turn should hit limit: out=%s", out3)
 	}
@@ -653,5 +654,223 @@ func TestVoiceSystemPromptPersona9527AndHomophones(t *testing.T) {
 	pCustom := buildVoiceSystemPrompt("brainstorm", 0, "  小可<script>  ")
 	if !strings.Contains(pCustom, "「小可script」") {
 		t.Fatalf("expected sanitized custom assistant name in prompt, got: %s", pCustom)
+	}
+}
+
+func TestVoiceConfirmedDispatch_ConsecutiveQueuedPromptsNotSwallowed(t *testing.T) {
+	dir := t.TempDir()
+	queues := newAgyQueueStore(filepath.Join(dir, "queues.json"))
+	mgr := &agyManager{
+		queues: queues,
+	}
+	vc := newVoiceConciergeManager(VoiceConfig{Enabled: true}, mgr, nil)
+
+	const convID = "agy:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	const pid uint32 = 9001
+
+	d1 := voicePendingDispatch{
+		DispatchID:     "disp-1",
+		VoiceSessionID: "vs-same-call",
+		TargetWTPID:    pid,
+		TargetConvID:   convID,
+		Prompt:         "第一条语音派发需求",
+	}
+	d2 := voicePendingDispatch{
+		DispatchID:     "disp-2",
+		VoiceSessionID: "vs-same-call",
+		TargetWTPID:    pid,
+		TargetConvID:   convID,
+		Prompt:         "第二条语音派发需求",
+	}
+
+	mode1, err := vc.executeConfirmedDispatch(context.Background(), d1, stateRunning, true)
+	if err != nil || mode1 != "queued" {
+		t.Fatalf("first dispatch failed: mode=%s err=%v", mode1, err)
+	}
+	mode2, err := vc.executeConfirmedDispatch(context.Background(), d2, stateRunning, true)
+	if err != nil || mode2 != "queued" {
+		t.Fatalf("second dispatch failed: mode=%s err=%v", mode2, err)
+	}
+	items := queues.List(convID, pid)
+	if len(items) != 2 {
+		t.Fatalf("expected 2 distinct queued prompts in same voice call (P0-1), got %d: %+v", len(items), items)
+	}
+	if items[0].ID != "voice:disp-1" || items[1].ID != "voice:disp-2" {
+		t.Fatalf("unexpected queued client IDs: %+v", items)
+	}
+}
+
+func TestVoiceAutoRoute_LightModelScoringAndHistoryCompat(t *testing.T) {
+	if scoreFastLightModel("gemini-flash-lite") <= scoreFastLightModel("claude-opus-5.5") {
+		t.Fatalf("expected flash-lite to outrank opus")
+	}
+	if scoreFastLightModel("deepseek-v4.1-flash") <= scoreFastLightModel("deepseek-r1-reasoner") {
+		t.Fatalf("expected deepseek flash to outrank reasoner")
+	}
+	if got := pickFastestLightModel([]string{"claude-opus-4", "claude-3-5-sonnet", "deepseek-v4.1-flash"}, ""); got != "deepseek-v4.1-flash" {
+		t.Fatalf("expected deepseek-v4.1-flash, got %q", got)
+	}
+
+	// Historical voice.json produced by `iflyterm voice import` (no mode, provider="pi:magpie") must default to auto.
+	tmp := t.TempDir()
+	histPath := filepath.Join(tmp, "voice_hist.json")
+	if err := os.WriteFile(histPath, []byte(`{"api_base":"https://example.com/v1","model":"deepseek-chat","api_key":"sk-test1234567890","provider":"pi:magpie"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	histCfg, err := loadVoiceConfig(VoiceCLIFlags{ConfigPath: histPath}, func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("loadVoiceConfig historical failed: %v", err)
+	}
+	if histCfg.ExternalOverride || histCfg.Mode != "auto" {
+		t.Fatalf("expected historical imported voice.json to stay auto (not locked external), got %+v", histCfg)
+	}
+
+	// Explicit mode=external locks external override.
+	extPath := filepath.Join(tmp, "voice_ext.json")
+	if err := os.WriteFile(extPath, []byte(`{"mode":"external","api_base":"https://example.com/v1","model":"custom-fast","api_key":"sk-test1234567890"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	extCfg, err := loadVoiceConfig(VoiceCLIFlags{ConfigPath: extPath}, func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("loadVoiceConfig external failed: %v", err)
+	}
+	if !extCfg.ExternalOverride || extCfg.Mode != "external" {
+		t.Fatalf("expected mode=external to set ExternalOverride=true, got %+v", extCfg)
+	}
+
+	// Codex wire_api=responses must be skipped cleanly (P1-2).
+	codexCfg := filepath.Join(tmp, "config.toml")
+	codexAuth := filepath.Join(tmp, "auth.json")
+	_ = os.WriteFile(codexCfg, []byte("model_provider = \"custom\"\nmodel = \"gpt-6.1-sol\"\n[model_providers.custom]\nbase_url = \"https://api.example.com/v1\"\nwire_api = \"responses\"\n"), 0o600)
+	_ = os.WriteFile(codexAuth, []byte(`{"OPENAI_API_KEY":"sk-codex-test-123456"}`), 0o600)
+	if _, err := readVoiceConfigFromCodex(codexCfg, codexAuth, ""); err == nil || !strings.Contains(err.Error(), "wire_api=responses") {
+		t.Fatalf("expected responses wire_api to be rejected, got err=%v", err)
+	}
+}
+
+func TestVoiceAutoRoute_FailoverBeforeFirstToken(t *testing.T) {
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "upstream overloaded", http.StatusServiceUnavailable)
+	}))
+	defer badSrv.Close()
+
+	goodSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"降级成功，我在听。\"}}]}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer goodSrv.Close()
+
+	vc := newVoiceConciergeManager(VoiceConfig{Enabled: false, AutoRoute: true}, nil, nil)
+	vc.skipIPCheckForTest = true
+	vc.autoCandidatesFn = func(targetProvider string, fallback VoiceConfig) []voiceRouteCandidate {
+		return []voiceRouteCandidate{
+			{Source: "agent:primary", Config: VoiceConfig{Enabled: true, APIBase: badSrv.URL, Model: "fast-1", APIFormat: "openai", NoKey: true}},
+			{Source: "agent:backup", Config: VoiceConfig{Enabled: true, APIBase: goodSrv.URL, Model: "fast-2", APIFormat: "openai", NoKey: true}},
+		}
+	}
+
+	mux := http.NewServeMux()
+	vc.registerRoutes(mux, func(http.ResponseWriter, *http.Request) bool { return true })
+
+	req := httptest.NewRequest(http.MethodPost, "/api/voice/chat", strings.NewReader(`{"voice_session_id":"vs-failover","turn_id":"t1","text":"你好"}`))
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 after failover, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if !strings.Contains(rr.Body.String(), "降级成功，我在听。") {
+		t.Fatalf("expected failover response delta, got: %s", rr.Body.String())
+	}
+}
+
+func TestVoiceTools_QueueStatusScrubAndTruncate_AndEndVoiceCall(t *testing.T) {
+	dir := t.TempDir()
+	queues := newAgyQueueStore(filepath.Join(dir, "queues.json"))
+	mgr := &agyManager{queues: queues}
+	const convID = "agy:12345678-1234-1234-1234-1234567890ab"
+	const pid uint32 = 7788
+
+	queues.RecordActivePrompt(convID, pid, "act-sec", "排查密钥 sk-secret1234567890abcd 登录失败", time.Now().UnixMilli()-2000, "queue")
+	for i := 1; i <= 12; i++ {
+		_, _, err := queues.Enqueue(convID, pid, fmt.Sprintf("待发任务 #%d 携带 sk-leak9876543210wxyz", i), fmt.Sprintf("q-%d", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Mock upstream that triggers end_voice_call tool then emits farewell text.
+	step := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		step++
+		w.Header().Set("Content-Type", "text/event-stream")
+		if step == 1 {
+			_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_end","type":"function","function":{"name":"end_voice_call","arguments":"{\"reason\":\"user_requested\",\"farewell_text\":\"好的，开车注意安全，一路顺风。\"}"}}]}}]}`+"\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			return
+		}
+		_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"content":"好的，开车注意安全，一路顺风。"}}]}`+"\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	vc := newVoiceConciergeManager(VoiceConfig{Enabled: true, APIBase: upstream.URL, Model: "fast-test", APIFormat: "openai", NoKey: true}, mgr, nil)
+	vc.skipIPCheckForTest = true
+	vc.listTabsFn = func() []AgyTabSummary {
+		return []AgyTabSummary{{
+			WTPID:          pid,
+			Provider:       "agy",
+			ConversationID: convID,
+			Title:          "主开发会话",
+			RunState:       stateRunning,
+			StateReason:    "tool_running",
+		}}
+	}
+
+	// 1) Verify get_session_queue_status caps at 10 entries and scrubs secrets (P1-1).
+	qJSON := vc.toolGetSessionQueueStatus(pid)
+	if strings.Contains(qJSON, "sk-secret") || strings.Contains(qJSON, "sk-leak") {
+		t.Fatalf("expected secrets scrubbed from queue status JSON: %s", qJSON)
+	}
+	var qParsed struct {
+		TotalPendingCount int               `json:"total_pending_count"`
+		Truncated         bool              `json:"truncated"`
+		PendingItems      []QueueStatusItem `json:"pending_items"`
+		InProgress        *QueueStatusItem  `json:"in_progress"`
+	}
+	if err := json.Unmarshal([]byte(qJSON), &qParsed); err != nil {
+		t.Fatalf("unmarshal queue status failed: %v", err)
+	}
+	if qParsed.TotalPendingCount != 12 || !qParsed.Truncated || len(qParsed.PendingItems) != 10 {
+		t.Fatalf("expected 10 truncated items out of 12, got %+v", qParsed)
+	}
+	if qParsed.InProgress == nil || !strings.Contains(qParsed.InProgress.Summary, "[REDACTED_KEY]") {
+		t.Fatalf("expected scrubbed InProgress summary, got %+v", qParsed.InProgress)
+	}
+
+	// 2) Verify end_voice_call emits SSE `event: hangup` and DELETE /api/voice/session purges turnCache.
+	mux := http.NewServeMux()
+	vc.registerRoutes(mux, func(http.ResponseWriter, *http.Request) bool { return true })
+
+	chatReq := httptest.NewRequest(http.MethodPost, "/api/voice/chat", strings.NewReader(`{"voice_session_id":"vs-hang","turn_id":"t-hang","text":"先挂了吧","focus_wt_pid":7788}`))
+	chatRR := httptest.NewRecorder()
+	mux.ServeHTTP(chatRR, chatReq)
+	body := chatRR.Body.String()
+	if !strings.Contains(body, "event: hangup") || !strings.Contains(body, "一路顺风") {
+		t.Fatalf("expected SSE hangup event with warm farewell, got: %s", body)
+	}
+	if vc.getTurnCache("vs-hang", "t-hang") == nil {
+		t.Fatalf("expected turn cache populated before DELETE /api/voice/session")
+	}
+
+	delReq := httptest.NewRequest(http.MethodDelete, "/api/voice/session?id=vs-hang", nil)
+	delRR := httptest.NewRecorder()
+	mux.ServeHTTP(delRR, delReq)
+	if delRR.Code != http.StatusOK {
+		t.Fatalf("DELETE /api/voice/session failed: %d", delRR.Code)
+	}
+	if vc.getTurnCache("vs-hang", "t-hang") != nil {
+		t.Fatalf("expected turnCache purged on DELETE /api/voice/session")
 	}
 }

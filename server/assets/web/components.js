@@ -1112,21 +1112,53 @@ function summarizeQueuedPromptText(rawText) {
   return parts.join(' ') || String(rawText || '').replace(/\s+/g, ' ').trim();
 }
 
+function formatQueueTimeHM(ms) {
+  const n = Number(ms || 0);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  const d = new Date(n);
+  if (Number.isNaN(d.getTime())) return '';
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return hh + ':' + mm;
+}
+
 export function renderQueueTrayHtml(store) {
   const q = store.active.queuedPrompts || [];
-  if (q.length === 0) return '';
+  const runState = store.active.runState || 'idle';
+  const qs = store.active.queueStatus || null;
+  const inProg = (qs && qs.in_progress && (runState === 'running' || runState === 'needs_review' || runState === 'waiting'))
+    ? qs.in_progress
+    : null;
+  if (q.length === 0 && !inProg) return '';
   const collapsed = store.ui.queueCollapsed;
+  const headText = inProg && q.length > 0
+    ? '待发送队列 (' + q.length + ' · 处理中 1 · 电脑托管)'
+    : (inProg
+      ? '处理中 (1) · 待发 0'
+      : '待发送队列 (' + q.length + ' · 电脑托管 · 离线可续发)');
   let html = '<div class="queue-head">'
-    + '<span>待发送队列 (' + q.length + ' · 电脑托管 · 离线可续发)</span>'
+    + '<span>' + escapeHtml(headText) + '</span>'
     + '<div class="queue-head-btns">'
-    + '<button type="button" class="mini-btn" data-qtray-act="clear">清空</button>'
+    + (q.length > 0 ? '<button type="button" class="mini-btn" data-qtray-act="clear">清空</button>' : '')
     + '<button type="button" class="mini-btn" data-qtray-act="toggle">' + (collapsed ? '展开 ▸' : '收起 ▾') + '</button>'
     + '</div></div>';
   if (!collapsed) {
-    html += '<div class="queue-items">' + q.map(item => {
+    html += '<div class="queue-items">';
+    if (inProg) {
+      const activeSummary = inProg.summary || '';
+      const activeTime = formatQueueTimeHM(inProg.submitted_at || inProg.dispatched_at);
+      html += '<div class="queue-item queue-item-active">'
+        + '<span class="queue-badge-active">处理中</span>'
+        + '<span class="queue-item-text" title="' + escapeHtml(activeSummary) + '">' + escapeHtml(activeSummary) + '</span>'
+        + (activeTime ? '<span class="queue-item-time">' + escapeHtml(activeTime) + '</span>' : '')
+        + '</div>';
+    }
+    html += q.map(item => {
       const summary = summarizeQueuedPromptText(item.text);
+      const tStr = formatQueueTimeHM(item.created_at);
       return '<div class="queue-item" data-qid="' + escapeHtml(item.id) + '">'
         + '<span class="queue-item-text" title="' + escapeHtml(summary) + '">' + escapeHtml(summary) + '</span>'
+        + (tStr ? '<span class="queue-item-time">' + escapeHtml(tStr) + '</span>' : '')
         + '<button type="button" class="mini-btn" data-qtray-act="steer" data-qid="' + escapeHtml(item.id) + '" title="立即引导发送 (Alt+M)">⚡ 引导</button>'
         + '<button type="button" class="mini-btn" data-qtray-act="edit" data-qid="' + escapeHtml(item.id) + '" title="编辑回填">编辑</button>'
         + '<button type="button" class="mini-btn" data-qtray-act="del" data-qid="' + escapeHtml(item.id) + '" title="删除">删除</button>'

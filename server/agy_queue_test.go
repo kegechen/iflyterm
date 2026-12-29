@@ -272,3 +272,62 @@ func TestAgyQueueBlockedByPendingLaunchAndAuthPrompt(t *testing.T) {
 		t.Fatalf("unexpected dispatched prompts: %+v", sent)
 	}
 }
+
+func TestQueueBuildStatus_IdleNullAndActivePriority(t *testing.T) {
+	dir := t.TempDir()
+	store := newAgyQueueStore(filepath.Join(dir, "queues.json"))
+	convID := "agy:11111111-2222-3333-4444-555555555555"
+	const pid uint32 = 4242
+
+	if _, _, err := store.Enqueue(convID, pid, "第二条：补齐队列状态查询单测", "q-1"); err != nil {
+		t.Fatalf("enqueue failed: %v", err)
+	}
+	rev0 := store.Revision()
+	nowMs := time.Now().UnixMilli()
+	store.RecordActivePrompt(convID, pid, "act-1", "第一条：正在修音频波形问题", nowMs-5000, "queue")
+	if store.Revision() <= rev0 {
+		t.Fatalf("expected RecordActivePrompt to bump revision")
+	}
+
+	// Running state: returns tracked active item + pending item with position and timestamps.
+	stRun := store.BuildStatus(convID, pid, stateRunning, "tool_running", []AgyChatItem{
+		{Seq: 1, Role: "user", Content: "更早的一条旧输入", CreatedAt: time.UnixMilli(nowMs - 60_000).Format(time.RFC3339)},
+		{Seq: 2, Role: "assistant", Content: "最近任务摘要：绝不能拿这条来充数"},
+	})
+	if stRun.RunState != stateRunning || stRun.PendingCount != 1 || len(stRun.PendingItems) != 1 {
+		t.Fatalf("unexpected running queue status: %+v", stRun)
+	}
+	if stRun.InProgress == nil || stRun.InProgress.ID != "act-1" || stRun.InProgress.Source != "queue" {
+		t.Fatalf("expected tracked active item act-1, got %+v", stRun.InProgress)
+	}
+	if stRun.PendingItems[0].Position != 1 || stRun.PendingItems[0].SubmittedAt <= 0 {
+		t.Fatalf("expected pending item position=1 and submitted_at>0, got %+v", stRun.PendingItems[0])
+	}
+
+	// Newer local terminal user turn (>=2s after tracked dispatch) overrides tracked active.
+	stNewer := store.BuildStatus(convID, pid, stateRunning, "", []AgyChatItem{
+		{Seq: 3, Role: "user", Content: "终端里刚手敲的新需求", CreatedAt: time.UnixMilli(nowMs + 5000).Format(time.RFC3339)},
+	})
+	if stNewer.InProgress == nil || stNewer.InProgress.Source != "transcript" || stNewer.InProgress.Summary != "终端里刚手敲的新需求" {
+		t.Fatalf("expected newer transcript user turn to override active, got %+v", stNewer.InProgress)
+	}
+
+	// Idle state MUST strictly return InProgress == nil (never infer from assistant summary).
+	stIdle := store.BuildStatus(convID, pid, stateIdle, "", []AgyChatItem{
+		{Seq: 4, Role: "assistant", Content: "已完成全部改动"},
+	})
+	if stIdle.InProgress != nil {
+		t.Fatalf("expected InProgress == nil when idle, got %+v", stIdle.InProgress)
+	}
+
+	// ClearActiveByPID bumps revision and clears active even after conv migration.
+	rev1 := store.Revision()
+	store.ClearActiveByPID(pid)
+	if store.Revision() <= rev1 {
+		t.Fatalf("expected ClearActiveByPID to bump revision")
+	}
+	stAfterClear := store.BuildStatus(convID, pid, stateRunning, "", nil)
+	if stAfterClear.InProgress != nil {
+		t.Fatalf("expected InProgress == nil after ClearActiveByPID, got %+v", stAfterClear.InProgress)
+	}
+}

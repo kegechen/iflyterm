@@ -23,6 +23,15 @@ object VoiceTurnController {
 
     private val CANCEL_KEYWORDS = listOf("取消", "算了", "别发", "停止", "不要发", "中止", "等等", "先不发", "不用发")
 
+    // Strictly whole-utterance anchored hangup regex (P1-3): prevents false triggers like
+    // "服务挂了" / "编译挂了" / "不要挂断" / "查下挂断日志". Ambiguous phrases go to LLM end_voice_call.
+    private val STRICT_HANGUP_REGEX = Regex(
+        "^(?:挂断(?:吧|电话)?|挂了吧|先挂了(?:吧)?|结束通话|挂电话(?:吧)?|拜拜(?:了|啦)?|再见(?:吧|了)?)$"
+    )
+
+    private val DRIVING_HINTS = listOf("开车", "驾驶", "高速", "路上", "红绿灯", "堵车", "车载", "导航", "停车")
+    private val WALKING_HINTS = listOf("散步", "走路", "遛弯", "跑步", "外边", "出去走", "走一走")
+
     private val NATURAL_CONFIRM_PHRASES = listOf(
         "确认派发", "确认发送", "确认执行", "发过去", "发给电脑", "交给电脑",
         "直接发", "可以发", "就这样发", "开始执行", "派发吧", "发送吧", "执行吧", "帮我发"
@@ -92,6 +101,51 @@ object VoiceTurnController {
     fun matchesCancelCommand(spoken: String): Boolean {
         val norm = normalizeForMatch(spoken)
         return CANCEL_KEYWORDS.any { norm.contains(it) }
+    }
+
+    /**
+     * Strictly anchored local fast-path hangup matcher (P1-3).
+     * Strips leading/trailing punctuation and optional assistant codename prefix (e.g. "9527，挂了吧"),
+     * and only matches unambiguous full-utterance hangup commands.
+     */
+    fun matchesHangupCommand(spoken: String, assistantName: String = "9527"): Boolean {
+        var norm = normalizeForMatch(spoken)
+        if (norm.isEmpty() || norm.length > 14) return false
+        val normName = normalizeForMatch(assistantName)
+        if (normName.isNotEmpty() && norm.startsWith(normName) && norm.length > normName.length) {
+            norm = norm.removePrefix(normName)
+        }
+        // Strip common polite lead-ins ("好的挂了吧" / "行挂了吧" / "那挂了吧")
+        for (lead in listOf("好的", "好吧", "行了", "行吧", "那先", "那就", "嗯", "行", "好", "那")) {
+            if (norm.startsWith(lead) && norm.length > lead.length) {
+                val stripped = norm.removePrefix(lead)
+                if (STRICT_HANGUP_REGEX.matches(stripped)) return true
+            }
+        }
+        return STRICT_HANGUP_REGEX.matches(norm)
+    }
+
+    /**
+     * Builds a warm contextual closing farewell starting with "好的" followed by a
+     * context-aware wish (driving / walking / late night / generic fallback).
+     */
+    fun buildWarmFarewell(
+        mode: String,
+        bluetoothScoActive: Boolean,
+        recentTexts: List<String>,
+        hourOfDay: Int
+    ): String {
+        val joined = recentTexts.takeLast(6).joinToString(" ")
+        return when {
+            mode == "handsfree" || bluetoothScoActive || DRIVING_HINTS.any { joined.contains(it) } ->
+                "好的，开车注意安全，一路顺风。"
+            WALKING_HINTS.any { joined.contains(it) } ->
+                "好的，散步愉快，注意看路。"
+            hourOfDay >= 22 || hourOfDay < 5 ->
+                "好的，夜深了注意休息，下次见。"
+            else ->
+                "好的，有事随时叫我，下次见。"
+        }
     }
 
     private fun normalizeForMatch(s: String): String {

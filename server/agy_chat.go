@@ -5556,6 +5556,7 @@ func registerAgyChatRoutes(
 	mgr.setOnTabCleared(func(wtPID uint32) {
 		drafts.ClearByPID(wtPID)
 		pins.ClearByPID(wtPID)
+		queues.ClearActiveByPID(wtPID)
 		if mgr.authPrompts != nil {
 			mgr.authPrompts.Cancel("", wtPID, false, nil)
 		}
@@ -6333,6 +6334,7 @@ func registerAgyChatRoutes(
 				"state_seq":           sv.Seq,
 				"items":               []AgyChatItem{},
 				"queued_prompts":      queues.List("", boundPID),
+				"queue_status":        queues.BuildStatus("", boundPID, sv.State, sv.Reason, nil),
 				"draft_text":          curDraft.Text,
 				"draft_updated_at":    curDraft.UpdatedAt,
 				"pending_auth_prompt": mgr.authPrompts.GetForWT(boundPID),
@@ -6369,6 +6371,7 @@ func registerAgyChatRoutes(
 					"state_seq":           sv.Seq,
 					"items":               []AgyChatItem{},
 					"queued_prompts":      queues.List(convID, boundPID),
+					"queue_status":        queues.BuildStatus(convID, boundPID, sv.State, sv.Reason, nil),
 					"draft_text":          curDraft.Text,
 					"draft_updated_at":    curDraft.UpdatedAt,
 					"pending_auth_prompt": mgr.authPrompts.GetForWT(boundPID),
@@ -6424,6 +6427,7 @@ func registerAgyChatRoutes(
 			"state_seq":               sv.Seq,
 			"items":                   pageItems,
 			"queued_prompts":          queues.List(convID, boundPID),
+			"queue_status":            queues.BuildStatus(convID, boundPID, sv.State, sv.Reason, parsed.items),
 			"draft_text":              curDraft.Text,
 			"draft_updated_at":        curDraft.UpdatedAt,
 			"last_seq":                parsed.lastSeq,
@@ -7002,8 +7006,12 @@ func registerAgyChatRoutes(
 							deliveredOrUncertain = serr == nil || errors.Is(serr, ErrBrokerAckTimeout)
 							if serr == nil && isResetConversationCommand(req.text) {
 								mgr.markTabCleared(bpid)
-							} else if serr == nil && mgr.teams != nil && isValidConvID(targetCID) {
-								mgr.teams.IngestPromptSignals(targetCID, "", req.text, mgr.activeTabsSnapshotForTeam(), time.Now())
+								queues.ClearActivePrompt(targetCID, bpid)
+							} else if serr == nil {
+								if mgr.teams != nil && isValidConvID(targetCID) {
+									mgr.teams.IngestPromptSignals(targetCID, "", req.text, mgr.activeTabsSnapshotForTeam(), time.Now())
+								}
+								queues.RecordActivePrompt(targetCID, bpid, "", req.text, time.Now().UnixMilli(), "direct")
 							}
 							if serr == nil {
 								mgr.dismissed.Clear(targetCID, bpid)
@@ -7095,6 +7103,7 @@ func registerAgyChatRoutes(
 				"state_seq":           sv.Seq,
 				"items":               []AgyChatItem{},
 				"queued_prompts":      queues.List(cid, bpid),
+				"queue_status":        queues.BuildStatus(cid, bpid, sv.State, sv.Reason, nil),
 				"draft_text":          curDraft.Text,
 				"draft_updated_at":    curDraft.UpdatedAt,
 				"pending_auth_prompt": pendingAuth,
@@ -7214,12 +7223,15 @@ func registerAgyChatRoutes(
 			}
 
 			curQueue := queues.List(cid, bpid)
+			curQueueStatus := queues.BuildStatus(cid, bpid, runState, sv.Reason, parsed.items)
 			rawItems, _ := json.Marshal(outItems)
 			rawQueue, _ := json.Marshal(curQueue)
+			rawQueueStatus, _ := json.Marshal(curQueueStatus)
 			rawDraft, _ := json.Marshal(curDraft)
 			h := sha256.New()
 			_, _ = h.Write(rawItems)
 			_, _ = h.Write(rawQueue)
+			_, _ = h.Write(rawQueueStatus)
 			_, _ = h.Write(rawDraft)
 			sum := h.Sum(nil)
 			curHash := fmt.Sprintf("%s|%d|%s|%s|%d|%d|%s|%d|%d|%d|%s|%s|%s|%x", cid, bpid, runState, sv.Reason, sv.Seq, len(parsed.items), chatTitle, runningTasks, runningSubagents, waitingTimers, timerSig, taskSig, authSig, sum)
@@ -7260,6 +7272,7 @@ func registerAgyChatRoutes(
 				"has_more":                hasMore,
 				"items":                   outItems,
 				"queued_prompts":          curQueue,
+				"queue_status":            curQueueStatus,
 				"draft_text":              curDraft.Text,
 				"draft_updated_at":        curDraft.UpdatedAt,
 				"pending_question":        findPendingQuestion(parsed.items),
@@ -7384,6 +7397,11 @@ func (m *agyManager) dispatchDirectPrompt(
 		}
 		if serr == nil && isResetConversationCommand(text) {
 			m.markTabCleared(targetPID)
+			if m.queues != nil {
+				m.queues.ClearActivePrompt(targetCID, targetPID)
+			}
+		} else if deliveredOrUncertain && m.queues != nil && strings.TrimSpace(text) != "" {
+			m.queues.RecordActivePrompt(targetCID, targetPID, "", text, time.Now().UnixMilli(), "direct")
 		}
 		return serr
 	}()

@@ -205,6 +205,7 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private var voiceWaveAnimJob: Job? = null
+    private var lastConsumedVoiceDraftSeq: Long = 0L
     private var lastInlineMicMuted: Boolean? = null
     private var lastInlineSpeakerRoute: Int = -1 // 0=earpiece, 1=speaker, 2=bt
 
@@ -606,6 +607,9 @@ class ChatActivity : AppCompatActivity() {
         })
 
         // Restore per-session unsent draft text before attaching TextWatcher.
+        // Baseline lastConsumedVoiceDraftSeq to current sticky StateFlow seq so opening a fresh
+        // ChatActivity never resurrects a previously cleared/sent voice draft (P1-1).
+        lastConsumedVoiceDraftSeq = io.qzz.ifly.agychat.voice.VoiceSessionService.state.value.handoffDraftSeq
         if (warmSession.draftText.isNotEmpty()) {
             suppressDraftSave = true
             binding.etMessage.setText(warmSession.draftText)
@@ -2364,6 +2368,29 @@ class ChatActivity : AppCompatActivity() {
 
     private fun renderInlineVoiceCallState(st: io.qzz.ifly.agychat.voice.VoiceSessionService.UiState) {
         if (!isActivityStarted || isFinishing || isDestroyed) return
+
+        // Consume mid-call hangup draft handoff BEFORE !activeForThisChat returns (P0-5 & Reminder #2).
+        // VoiceSessionService already persisted & merged the draft via ChatSessionStore; here we only
+        // refresh the foreground EditText without re-appending or re-triggering TextWatcher sync.
+        if (st.handoffDraftSeq > lastConsumedVoiceDraftSeq && st.handoffDraftText.isNotEmpty()) {
+            val hostMatches = st.handoffDraftHostId.isNotBlank() &&
+                st.handoffDraftHostId == boundHostId &&
+                st.handoffDraftHostEpoch == boundEpoch
+            val sessionMatches = (st.handoffDraftConvId.isNotBlank() && st.handoffDraftConvId == conversationId) ||
+                (st.handoffDraftPid > 0L && st.handoffDraftPid == boundPid)
+            if (hostMatches && sessionMatches && activeSessionKind == "main") {
+                lastConsumedVoiceDraftSeq = st.handoffDraftSeq
+                val merged = st.handoffDraftText
+                if (binding.etMessage.text?.toString() != merged) {
+                    suppressDraftSave = true
+                    binding.etMessage.setText(merged)
+                    binding.etMessage.setSelection(merged.length)
+                    suppressDraftSave = false
+                }
+                Toast.makeText(this, "已将未发出的语音草稿保存到输入框", Toast.LENGTH_SHORT).show()
+            }
+        }
+
         val activeForThisChat = st.running && boundPid > 0L && st.focusWtPid == boundPid
         if (!activeForThisChat) {
             if (binding.cardInlineVoiceCall.visibility != View.GONE) {
@@ -2386,6 +2413,7 @@ class ChatActivity : AppCompatActivity() {
             io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.BUFFERING_SEND -> "即将发送..."
             io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.THINKING -> "思考中..."
             io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.SPEAKING -> "讲话中"
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.HANGING_UP -> "正在挂断..."
             io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.PAUSED -> "已静音"
             io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.ERROR -> "异常"
             io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.IDLE -> "已挂断"
@@ -2569,10 +2597,15 @@ class ChatActivity : AppCompatActivity() {
 
     private fun startInlineVoiceCallForCurrentSession() {
         val title = binding.tvChatTitle.text?.toString().orEmpty()
+        val hostId = boundHostId.ifBlank { AgyChatApp.instance.getActiveHostId() }
+        val epoch = if (boundHostId.isNotBlank()) boundEpoch else AgyChatApp.instance.currentHostEpoch()
         io.qzz.ifly.agychat.voice.VoiceSessionService.sendCommand(
             this,
             io.qzz.ifly.agychat.voice.VoiceSessionService.ACTION_START
         ) {
+            putExtra(io.qzz.ifly.agychat.voice.VoiceSessionService.EXTRA_HOST_ID, hostId)
+            putExtra(io.qzz.ifly.agychat.voice.VoiceSessionService.EXTRA_HOST_EPOCH, epoch)
+            putExtra(io.qzz.ifly.agychat.voice.VoiceSessionService.EXTRA_FOCUS_CONV_ID, conversationId)
             putExtra(io.qzz.ifly.agychat.voice.VoiceSessionService.EXTRA_FOCUS_WT_PID, boundPid)
             putExtra(io.qzz.ifly.agychat.voice.VoiceSessionService.EXTRA_FOCUS_TITLE, title)
         }
@@ -3400,9 +3433,22 @@ class ChatActivity : AppCompatActivity() {
         refreshActiveSearchIfOpen()
     }
 
+    private fun formatQueueTimeHm(ms: Long): String {
+        if (ms <= 0L) return ""
+        return try {
+            java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(ms))
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
     private fun renderQueuePanel(scrollToNewest: Boolean = false) {
         val queued = warmSession.queuedPrompts
-        if (queued.isEmpty() || activeSessionKind != "main") {
+        val activeRun = warmSession.runState == "running" ||
+            warmSession.runState == "needs_review" ||
+            warmSession.runState == "waiting"
+        val inProg = if (activeRun) warmSession.inProgressPrompt else null
+        if ((queued.isEmpty() && inProg == null) || activeSessionKind != "main") {
             binding.panelQueue.visibility = View.GONE
             lastQueueRenderKey = ""
             return
@@ -3413,24 +3459,34 @@ class ChatActivity : AppCompatActivity() {
         val unsyncedCount = queued.count { !it.syncedToServer }
         val allSynced = unsyncedCount == 0 && warmSession.serverQueueSupported
         binding.tvQueueHeader.text = when {
+            inProg != null && queued.isNotEmpty() && online && unsyncedCount > 0 && warmSession.serverQueueSupported ->
+                "待发送队列 (${queued.size} · 处理中 1 · 待同步 $unsyncedCount)"
+            inProg != null && queued.isNotEmpty() && online ->
+                "待发送队列 (${queued.size} · 处理中 1 · 电脑托管)"
+            inProg != null && queued.isEmpty() ->
+                "处理中 (1) · 待发 0"
             allSynced && online -> "待发送队列 (${queued.size} · 电脑托管 · 离线可续发)"
             online && unsyncedCount > 0 && warmSession.serverQueueSupported -> "待发送队列 (${queued.size} · 待同步 $unsyncedCount)"
             online -> "待发送队列 (${queued.size} · 本地已持久保存)"
             else -> "待发送队列 (${queued.size} · 本地离线暂存)"
         }
+        binding.tvQueueClear.visibility = if (queued.isNotEmpty()) View.VISIBLE else View.GONE
         binding.tvQueueToggle.text = if (expanded) "收起 ▾" else "展开 ▸"
 
+        val inProgSig = if (inProg != null) "${inProg.id}:${inProg.summary.hashCode()}:${inProg.submittedAt}" else ""
         if (!expanded) {
             binding.scrollQueueItems.visibility = View.GONE
-            lastQueueRenderKey = "collapsed:${queued.size}:$online:$unsyncedCount:${warmSession.serverQueueSupported}"
+            lastQueueRenderKey = "collapsed:${queued.size}:$inProgSig:$online:$unsyncedCount:${warmSession.serverQueueSupported}"
             return
         }
 
         binding.scrollQueueItems.visibility = View.VISIBLE
         val renderKey = buildString {
-            append("expanded:").append(online).append(':').append(warmSession.serverQueueSupported).append(':')
+            append("expanded:").append(online).append(':').append(warmSession.serverQueueSupported)
+                .append(':').append(inProgSig).append(':')
             for (q in queued) {
-                append(q.id).append(':').append(q.syncedToServer).append(':').append(q.text.hashCode()).append('|')
+                append(q.id).append(':').append(q.syncedToServer).append(':').append(q.createdAt)
+                    .append(':').append(q.text.hashCode()).append('|')
             }
         }
         if (renderKey == lastQueueRenderKey) {
@@ -3447,10 +3503,11 @@ class ChatActivity : AppCompatActivity() {
         container.removeAllViews()
         val dp = resources.displayMetrics.density
 
-        // Cap visible height to 3 rows when >3 items are queued so the list scrolls cleanly inside the tray.
+        // Count both the pinned in-progress row and pending rows for visible tray height (P2-2).
+        val totalRows = queued.size + if (inProg != null) 1 else 0
         val maxVisibleRows = 3
         val scrollLp = binding.scrollQueueItems.layoutParams
-        val targetH = if (queued.size > maxVisibleRows) {
+        val targetH = if (totalRows > maxVisibleRows) {
             (maxVisibleRows * 52 * dp).toInt()
         } else {
             ViewGroup.LayoutParams.WRAP_CONTENT
@@ -3458,6 +3515,57 @@ class ChatActivity : AppCompatActivity() {
         if (scrollLp.height != targetH) {
             scrollLp.height = targetH
             binding.scrollQueueItems.layoutParams = scrollLp
+        }
+
+        if (inProg != null) {
+            val activeRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                setBackgroundResource(R.drawable.bg_option_normal)
+                setPadding((10 * dp).toInt(), (6 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt())
+            }
+            val badge = TextView(this).apply {
+                text = "处理中"
+                textSize = 11f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.accent_blue))
+                setBackgroundResource(R.drawable.bg_pill)
+                setPadding((7 * dp).toInt(), (2 * dp).toInt(), (7 * dp).toInt(), (2 * dp).toInt())
+            }
+            val tvActive = TextView(this).apply {
+                text = inProg.summary
+                maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                textSize = 13f
+                setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_primary))
+            }
+            activeRow.addView(
+                badge,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = (7 * dp).toInt()
+                }
+            )
+            activeRow.addView(tvActive, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            val tStr = formatQueueTimeHm(if (inProg.submittedAt > 0L) inProg.submittedAt else inProg.dispatchedAt)
+            if (tStr.isNotEmpty()) {
+                val tvTime = TextView(this).apply {
+                    text = tStr
+                    textSize = 11f
+                    setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_muted))
+                }
+                activeRow.addView(
+                    tvTime,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        marginStart = (6 * dp).toInt()
+                    }
+                )
+            }
+            container.addView(
+                activeRow,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = (5 * dp).toInt()
+                }
+            )
         }
 
         for (q in queued) {
@@ -3487,7 +3595,8 @@ class ChatActivity : AppCompatActivity() {
                     }
                     append(parsed.bodyText.ifBlank { q.text }.replace('\n', ' '))
                 }
-                text = prefix + summaryText
+                val timeSuffix = formatQueueTimeHm(q.createdAt).let { if (it.isNotEmpty()) " · $it" else "" }
+                text = prefix + summaryText + timeSuffix
                 maxLines = 2
                 ellipsize = android.text.TextUtils.TruncateAt.END
                 textSize = 13f

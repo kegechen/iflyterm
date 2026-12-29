@@ -5,10 +5,218 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 )
+
+// voiceRouteCandidate represents one validated, SSRF-checked lightweight HTTP model route.
+type voiceRouteCandidate struct {
+	Source string // "external" | "agent:pi" | "agent:claude" | "agent:codex" | "voice_file"
+	Config VoiceConfig
+	Score  int
+}
+
+// scoreFastLightModel ranks model IDs for fast, lightweight voice concierge workloads
+// (spoken-text cleanup, homophone correction, queue lookup, dispatch drafting).
+// Higher score = faster & lighter; heavy flagship/reasoning models are down-ranked.
+func scoreFastLightModel(rawID string) int {
+	id := strings.TrimSpace(rawID)
+	if id == "" || strings.Contains(id, "*") {
+		return -1000
+	}
+	low := strings.ToLower(id)
+	score := 10
+	switch {
+	case strings.Contains(low, "flash-lite") || strings.Contains(low, "flash_lite"):
+		score += 120
+	case strings.Contains(low, "flash"):
+		score += 110
+	case strings.Contains(low, "haiku"):
+		score += 105
+	case strings.Contains(low, "mini") || strings.Contains(low, "nano") || strings.Contains(low, "lite"):
+		score += 100
+	case strings.Contains(low, "carbon"):
+		score += 95
+	case strings.Contains(low, "deepseek") && !strings.Contains(low, "r1") && !strings.Contains(low, "reasoner"):
+		score += 90
+	case strings.Contains(low, "sonnet"):
+		score += 80
+	case strings.Contains(low, "helium"):
+		score += 75
+	case strings.Contains(low, "smart-split"):
+		score += 55
+	}
+	if strings.Contains(low, "opus") || strings.Contains(low, "o1") || strings.Contains(low, "o3") ||
+		strings.Contains(low, "reasoner") || strings.Contains(low, "deepseek-r1") {
+		score -= 60
+	}
+	if strings.Contains(low, "xhigh") || strings.Contains(low, "high") {
+		score -= 15
+	}
+	if strings.Contains(low, "low") {
+		score += 15
+	}
+	return score
+}
+
+func pickFastestLightModel(candidates []string, preferred string) string {
+	pref := strings.TrimSpace(preferred)
+	if pref != "" {
+		for _, c := range candidates {
+			id := strings.TrimSpace(c)
+			if id != "" && !strings.Contains(id, "*") && strings.EqualFold(id, pref) {
+				return id
+			}
+		}
+		for _, c := range candidates {
+			id := strings.TrimSpace(c)
+			if id != "" && !strings.Contains(id, "*") && strings.Contains(strings.ToLower(id), strings.ToLower(pref)) {
+				return id
+			}
+		}
+	}
+	bestID := ""
+	bestScore := -999
+	for _, c := range candidates {
+		id := strings.TrimSpace(c)
+		sc := scoreFastLightModel(id)
+		if sc > bestScore {
+			bestScore = sc
+			bestID = id
+		}
+	}
+	return bestID
+}
+
+// parseClaudeCapabilityModels extracts concrete model IDs from CLAUDE_CODE_MODEL_CAPABILITIES.
+func parseClaudeCapabilityModels(raw string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, part := range strings.Split(raw, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if eq := strings.IndexByte(part, '='); eq > 0 {
+			part = strings.TrimSpace(part[:eq])
+		}
+		if part == "" || strings.Contains(part, "*") || seen[part] {
+			continue
+		}
+		seen[part] = true
+		out = append(out, part)
+	}
+	return out
+}
+
+func isLoopbackVoiceURLBlocked(u *url.URL, isBlockedPort func(uint16) bool) bool {
+	if u == nil || !strings.EqualFold(u.Scheme, "http") {
+		return false
+	}
+	pNum, err := strconv.Atoi(u.Port())
+	if err != nil || pNum <= 0 || pNum > 65535 {
+		return true
+	}
+	if isBlockedPort != nil && isBlockedPort(uint16(pNum)) {
+		return true
+	}
+	return false
+}
+
+// resolveAutoLightVoiceCandidates discovers all valid, SSRF-checked lightweight HTTP model
+// routes across local agent configs (pi / claude / codex) sorted by lightness + target affinity.
+// Note: agy CLI subprocess fallback is intentionally excluded (P0-2: read-only sandbox & latency).
+func resolveAutoLightVoiceCandidates(
+	targetProvider string,
+	fallbackCfg VoiceConfig,
+	isBlockedPort func(uint16) bool,
+) []voiceRouteCandidate {
+	norm := strings.ToLower(strings.TrimSpace(targetProvider))
+	order := []string{"pi", "claude", "codex"}
+	switch norm {
+	case "claude", "claude-code":
+		order = []string{"claude", "pi", "codex"}
+	case "pi":
+		order = []string{"pi", "claude", "codex"}
+	case "codex":
+		order = []string{"codex", "pi", "claude"}
+	}
+
+	var cands []voiceRouteCandidate
+	seen := make(map[string]bool)
+	addCandidate := func(src string, cfg VoiceConfig, bonus int) {
+		if !cfg.Enabled || strings.TrimSpace(cfg.APIBase) == "" || strings.TrimSpace(cfg.Model) == "" {
+			return
+		}
+		u, err := validateVoiceBaseURL(cfg.APIBase, cfg.NoKey)
+		if err != nil {
+			return
+		}
+		if isLoopbackVoiceURLBlocked(u, isBlockedPort) {
+			return
+		}
+		apiFmt := strings.ToLower(strings.TrimSpace(cfg.APIFormat))
+		if apiFmt != "anthropic" {
+			apiFmt = "openai"
+		}
+		cfg.APIFormat = apiFmt
+		cfg.APIBaseHost = redactVoiceHostLabel(u)
+		dedupKey := apiFmt + "|" + strings.TrimRight(cfg.APIBase, "/") + "|" + cfg.Model
+		if seen[dedupKey] {
+			return
+		}
+		seen[dedupKey] = true
+		cands = append(cands, voiceRouteCandidate{
+			Source: src,
+			Config: cfg,
+			Score:  scoreFastLightModel(cfg.Model) + bonus,
+		})
+	}
+
+	for idx, src := range order {
+		var fc voiceFileConfig
+		var err error
+		switch src {
+		case "pi":
+			fc, err = readVoiceConfigFromPi("", "", "")
+		case "claude":
+			fc, err = readVoiceConfigFromClaude("", "")
+		case "codex":
+			fc, err = readVoiceConfigFromCodex("", "", "")
+		}
+		if err != nil {
+			continue
+		}
+		bonus := 0
+		if idx == 0 && norm != "" && norm != "agy" && norm != "antigravity" {
+			bonus = 25
+		}
+		addCandidate("agent:"+src, VoiceConfig{
+			Enabled:   true,
+			APIBase:   fc.APIBase,
+			Model:     fc.Model,
+			APIFormat: fc.APIFormat,
+			Provider:  fc.Provider,
+			APIKey:    fc.APIKey,
+			NoKey:     fc.NoKey,
+			Mode:      "auto",
+			AutoRoute: true,
+		}, bonus)
+	}
+
+	if fallbackCfg.Enabled {
+		addCandidate("voice_file", fallbackCfg, -5)
+	}
+
+	sort.SliceStable(cands, func(i, j int) bool {
+		return cands[i].Score > cands[j].Score
+	})
+	return cands
+}
 
 // VoiceAgentProfile is the redacted discovery metadata returned to clients/CLI.
 // It intentionally omits base URLs and API keys so secrets can never leak via discovery APIs.
@@ -189,20 +397,22 @@ func readVoiceConfigFromClaude(customPath, preferredModel string) (voiceFileConf
 
 	model := strings.TrimSpace(preferredModel)
 	if model == "" {
-		// Prefer fast low-latency model for voice concierge if configured.
+		// Gather all configured Claude/fast/sonnet/capability models and pick the lightest/fastest one.
+		var cands []string
 		for _, k := range []string{
 			"ANTHROPIC_SMALL_FAST_MODEL",
 			"ANTHROPIC_DEFAULT_HAIKU_MODEL",
 			"ANTHROPIC_DEFAULT_SONNET_MODEL",
 		} {
 			if v := strings.TrimSpace(doc.Env[k]); v != "" {
-				model = v
-				break
+				cands = append(cands, v)
 			}
 		}
-	}
-	if model == "" {
-		model = strings.TrimSpace(doc.Model)
+		cands = append(cands, parseClaudeCapabilityModels(doc.Env["CLAUDE_CODE_MODEL_CAPABILITIES"])...)
+		if v := strings.TrimSpace(doc.Model); v != "" {
+			cands = append(cands, v)
+		}
+		model = pickFastestLightModel(cands, "")
 	}
 	if model == "" {
 		model = "claude-3-5-haiku-latest"
@@ -287,17 +497,25 @@ func readVoiceConfigFromCodex(customConfigPath, customAuthPath, preferredModel s
 	}
 
 	apiBase := "https://api.openai.com/v1"
+	wireAPI := ""
 	if topProvider != "" {
-		if pr, ok := providers[topProvider]; ok && strings.TrimSpace(pr.BaseURL) != "" {
-			apiBase = strings.TrimRight(strings.TrimSpace(pr.BaseURL), "/")
+		if pr, ok := providers[topProvider]; ok {
+			if strings.TrimSpace(pr.BaseURL) != "" {
+				apiBase = strings.TrimRight(strings.TrimSpace(pr.BaseURL), "/")
+			}
+			wireAPI = strings.ToLower(strings.TrimSpace(pr.WireAPI))
 		}
 	} else {
 		for _, pr := range providers {
 			if strings.TrimSpace(pr.BaseURL) != "" {
 				apiBase = strings.TrimRight(strings.TrimSpace(pr.BaseURL), "/")
+				wireAPI = strings.ToLower(strings.TrimSpace(pr.WireAPI))
 				break
 			}
 		}
+	}
+	if wireAPI != "" && wireAPI != "chat" && wireAPI != "chat_completions" && wireAPI != "openai" && wireAPI != "openai-completions" {
+		return voiceFileConfig{}, fmt.Errorf("~/.codex/config.toml 使用非 Chat Completions 协议 (wire_api=%s)，已自动跳过", wireAPI)
 	}
 
 	apiKey := ""

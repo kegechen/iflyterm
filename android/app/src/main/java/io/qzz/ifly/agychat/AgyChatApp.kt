@@ -538,6 +538,26 @@ class AgyChatApp : Application() {
 
     fun isVoiceSessionActive(): Boolean = voiceSessionActive
 
+    /**
+     * Releases a server-side voice sub-agent session and clears any unconsumed pending dispatches
+     * on the application-scoped IO coroutine scope so VoiceSessionService.onDestroy() cannot
+     * cancel the cleanup HTTP request in flight (P0-4c).
+     */
+    fun deleteVoiceSessionAsync(voiceSessionId: String, hostTag: HostTag) {
+        val sid = voiceSessionId.trim()
+        if (sid.isEmpty() || hostTag.hostId.isBlank()) return
+        appIoScope.launch {
+            if (getActiveHostId() != hostTag.hostId || currentHostEpoch() != hostTag.epoch) {
+                return@launch
+            }
+            runCatching {
+                api.deleteVoiceSession(sid, hostTag)
+            }.onFailure { err ->
+                DiagLogStore.log("Voice", "deleteVoiceSession($sid) ignored: ${err.message}")
+            }
+        }
+    }
+
     private fun notifyBridgeForeground(foreground: Boolean) {
         if (lastReportedForeground == foreground) return
         lastReportedForeground = foreground

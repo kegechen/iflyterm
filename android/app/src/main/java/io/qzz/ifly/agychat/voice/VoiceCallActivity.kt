@@ -55,6 +55,7 @@ import java.util.Locale
 class VoiceCallActivity : AppCompatActivity() {
 
     companion object {
+        const val EXTRA_FOCUS_CONV_ID = "focus_conv_id"
         const val EXTRA_FOCUS_WT_PID = "focus_wt_pid"
         const val EXTRA_FOCUS_TITLE = "focus_title"
     }
@@ -109,6 +110,7 @@ class VoiceCallActivity : AppCompatActivity() {
     private var timerTickerJob: Job? = null
     private var lastRenderedEntries: List<VoiceSessionService.TranscriptEntry> = emptyList()
     private var lastRenderedAssistantName: String = ""
+    private var pendingFocusConvId: String = ""
     private var pendingFocusWtPid: Long = 0L
     private var pendingFocusTitle: String = ""
 
@@ -134,6 +136,7 @@ class VoiceCallActivity : AppCompatActivity() {
             isAppearanceLightNavigationBars = false
         }
 
+        pendingFocusConvId = intent.getStringExtra(EXTRA_FOCUS_CONV_ID).orEmpty().trim()
         pendingFocusWtPid = intent.getLongExtra(EXTRA_FOCUS_WT_PID, 0L)
         pendingFocusTitle = intent.getStringExtra(EXTRA_FOCUS_TITLE).orEmpty().trim()
 
@@ -230,8 +233,14 @@ class VoiceCallActivity : AppCompatActivity() {
 
     private fun startVoiceServiceIfReady() {
         val mode = VoiceModelPluginStore.getDefaultMode(this)
+        val app = io.qzz.ifly.agychat.AgyChatApp.instance
         VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_START) {
             putExtra(VoiceSessionService.EXTRA_MODE, mode)
+            putExtra(VoiceSessionService.EXTRA_HOST_ID, app.getActiveHostId())
+            putExtra(VoiceSessionService.EXTRA_HOST_EPOCH, app.currentHostEpoch())
+            if (pendingFocusConvId.isNotBlank()) {
+                putExtra(VoiceSessionService.EXTRA_FOCUS_CONV_ID, pendingFocusConvId)
+            }
             if (pendingFocusWtPid > 0L) {
                 putExtra(VoiceSessionService.EXTRA_FOCUS_WT_PID, pendingFocusWtPid)
                 putExtra(VoiceSessionService.EXTRA_FOCUS_TITLE, pendingFocusTitle)
@@ -617,6 +626,7 @@ class VoiceCallActivity : AppCompatActivity() {
                         VoiceSessionService.Phase.THINKING -> "思考中"
                         VoiceSessionService.Phase.SPEAKING -> "讲话中"
                         VoiceSessionService.Phase.PAUSED -> "已静音"
+                        VoiceSessionService.Phase.HANGING_UP -> "正在挂断"
                         VoiceSessionService.Phase.ERROR -> "异常"
                         VoiceSessionService.Phase.IDLE -> "已挂断"
                     }
@@ -647,6 +657,8 @@ class VoiceCallActivity : AppCompatActivity() {
                 OrbStyle(0xFF0EA5E9.toInt(), 0xFF2563EB.toInt(), 0x6638BDF8, 650L, 1.28f)
             VoiceSessionService.Phase.PAUSED, VoiceSessionService.Phase.IDLE ->
                 OrbStyle(0xFF475569.toInt(), 0xFF334155.toInt(), 0x22475569, 0L, 1.0f)
+            VoiceSessionService.Phase.HANGING_UP ->
+                OrbStyle(0xFF64748B.toInt(), 0xFF334155.toInt(), 0x3364748B, 0L, 1.0f)
             VoiceSessionService.Phase.ERROR ->
                 OrbStyle(0xFFDC2626.toInt(), 0xFF991B1B.toInt(), 0x44EF4444, 0L, 1.0f)
             VoiceSessionService.Phase.INITIALIZING ->

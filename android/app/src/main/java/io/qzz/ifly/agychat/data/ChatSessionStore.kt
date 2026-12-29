@@ -511,6 +511,7 @@ object ChatSessionStore {
         var flushingDraft: Boolean = false
         var pendingQuote: PendingQuote? = null
         val queuedPrompts = mutableListOf<QueuedPrompt>()
+        var inProgressPrompt: QueueStatusItem? = null
         var queueExpanded: Boolean = true
         var serverQueueSupported: Boolean = false
         val pendingDeleteQueueIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
@@ -841,6 +842,84 @@ object ChatSessionStore {
             persistDraftLocalOnly(target, text, dirty = true)
             scheduleDraftServerSync(target, immediate = true)
         }
+    }
+
+    /**
+     * Persists unsent voice call draft directly into the target session's local & server draft
+     * (appending with newline if existing draft is non-empty, never overwriting user text).
+     * Safe to invoke from VoiceSessionService even when screen is locked or ChatActivity is stopped (P0-5).
+     */
+    fun appendAndSaveVoiceDraft(
+        hostId: String,
+        hostEpoch: Long,
+        conversationId: String,
+        wtPid: Long,
+        voiceText: String
+    ): String? {
+        val trimmedVoice = voiceText.trim()
+        if (trimmedVoice.isEmpty() || hostId.isBlank()) return null
+        if (conversationId.isBlank() && wtPid <= 0L) return null
+        val app = AgyChatApp.instance
+        if (app.getActiveHostId() != hostId || app.currentHostEpoch() != hostEpoch) {
+            return null
+        }
+
+        val cached = synchronized(sessionsLock) {
+            val byConv = if (conversationId.isNotBlank()) sessions["$hostId::conv:$conversationId"] else null
+            val byPid = if (wtPid > 0L) sessions["$hostId::pid:$wtPid"] else null
+            val byBoundPid = if (wtPid > 0L) {
+                sessions.values.firstOrNull { it.hostId == hostId && it.boundPid == wtPid }
+            } else null
+            val raw = byConv ?: byPid ?: byBoundPid
+            raw?.let { resolveActiveSession(it) }
+        }
+
+        fun mergeDraft(existing: String, incoming: String): String {
+            val cur = existing.trimEnd()
+            if (cur.isEmpty()) return incoming
+            if (cur == incoming || cur.endsWith(incoming)) return cur
+            return "$cur\n$incoming"
+        }
+
+        if (cached != null) {
+            val merged = mergeDraft(cached.draftText, trimmedVoice)
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                saveDraft(cached, merged, immediateSync = true)
+            } else {
+                // Persist locally immediately so sudden process death never drops the draft,
+                // then sync in-memory WarmSession + server draft on main thread.
+                persistDraftLocalOnly(cached, merged, dirty = true)
+                mainHandler.post {
+                    if (app.getActiveHostId() == hostId && app.currentHostEpoch() == hostEpoch) {
+                        saveDraft(cached, merged, immediateSync = true)
+                    }
+                }
+            }
+            return merged
+        }
+
+        // Session not yet cached in memory (e.g. cold lock-screen hangup): merge directly into SharedPreferences & push to PC.
+        val existingLocal = getDraftFor(conversationId, wtPid, hostId)
+        val merged = mergeDraft(existingLocal, trimmedVoice)
+        val primaryKey = sessionKey(hostId, conversationId, wtPid)
+        draftPrefs.edit()
+            .putString(primaryKey, merged)
+            .putBoolean(draftDirtyKey(primaryKey), true)
+            .apply()
+        val tag = HostTag(hostId, hostEpoch)
+        draftSyncExecutor.execute {
+            runCatching {
+                if (app.getActiveHostId() == hostId && app.currentHostEpoch() == hostEpoch) {
+                    app.api.saveServerDraft(
+                        wtPid = wtPid,
+                        conversationId = conversationId,
+                        text = merged,
+                        hostTag = tag
+                    )
+                }
+            }
+        }
+        return merged
     }
 
     private fun queueKey(hostId: String, conversationId: String, wtPid: Long): String {
@@ -2259,6 +2338,15 @@ object ChatSessionStore {
         }
 
         reconcileOptimisticLocked(session, snap.runState, System.currentTimeMillis())
+
+        if (snap.queueStatus != null) {
+            val activeRun = snap.runState == "running" ||
+                snap.runState == "needs_review" ||
+                snap.runState == "waiting"
+            session.inProgressPrompt = if (activeRun) snap.queueStatus.inProgress else null
+        } else if (snap.runState == "idle" || snap.runState == "error") {
+            session.inProgressPrompt = null
+        }
 
         if (snap.queuedPrompts != null) {
             session.serverQueueSupported = true
