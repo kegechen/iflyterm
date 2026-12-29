@@ -549,3 +549,109 @@ func TestVoiceEndToEndSSEHeartbeatToolIsolationAndDispatchConfirm(t *testing.T) 
 	}()
 	wg.Wait()
 }
+
+func TestEdgeTTSGECv2GoldenVectors(t *testing.T) {
+	cases := []struct {
+		ts   float64
+		want string
+	}{
+		{1700000000.0, "2CD23A2CA0B2595A-F3C846C370E05F9CC83ACC5F995C5F5D87A4D0F14CE8936A0F902E64099E38A2"},
+		{1770000123.5, "00DDB33FD01602D8-87C1FE6B212DC02BD1C09F05EE72850D2069A3CC92C5F462FDD6DDE2B15E8B08"},
+	}
+	for _, tc := range cases {
+		got := generateEdgeSecMSGECv2(tc.ts)
+		if got != tc.want {
+			t.Fatalf("ts=%.1f got %s, want %s", tc.ts, got, tc.want)
+		}
+	}
+}
+
+func TestVoiceTTSEndpointAndValidation(t *testing.T) {
+	vc := newVoiceConciergeManager(VoiceConfig{Enabled: false}, nil, nil)
+	var gotVoice, gotRate, gotText string
+	vc.tts.synthesizeFn = func(ctx context.Context, text, voice, rate, pitch string) ([]byte, error) {
+		gotText = text
+		gotVoice = voice
+		gotRate = rate
+		return []byte("ID3mockmp3data"), nil
+	}
+	mux := http.NewServeMux()
+	vc.registerRoutes(mux, func(http.ResponseWriter, *http.Request) bool { return true })
+
+	// Default voice must be female (zh-CN-XiaoxiaoNeural), and injected voice/rate values must fall back safely.
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/voice/tts", bytes.NewBufferString(
+		`{"text":"你好，我是9527。","voice":"<evil/>","rate":"bad"}`,
+	)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "audio/mpeg" {
+		t.Fatalf("expected audio/mpeg, got %s", ct)
+	}
+	if gotVoice != "zh-CN-XiaoxiaoNeural" || gotRate != "+5%" || gotText != "你好，我是9527。" {
+		t.Fatalf("unexpected normalized params: voice=%q rate=%q text=%q", gotVoice, gotRate, gotText)
+	}
+
+	// Explicit male voice must be accepted.
+	rec2 := httptest.NewRecorder()
+	mux.ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/api/voice/tts", bytes.NewBufferString(
+		`{"text":"切换男声测试","voice":"zh-CN-YunxiNeural","rate":"+10%"}`,
+	)))
+	if rec2.Code != http.StatusOK || gotVoice != "zh-CN-YunxiNeural" || gotRate != "+10%" {
+		t.Fatalf("expected male voice zh-CN-YunxiNeural, got code=%d voice=%q rate=%q", rec2.Code, gotVoice, gotRate)
+	}
+
+	// Empty text rejected with 400.
+	rec3 := httptest.NewRecorder()
+	mux.ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "/api/voice/tts", bytes.NewBufferString(`{"text":"   "}`)))
+	if rec3.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty text, got %d", rec3.Code)
+	}
+}
+
+func TestVoiceProposeInvalidArgsDoesNotBurnQuota(t *testing.T) {
+	vc := newVoiceConciergeManager(VoiceConfig{Enabled: true}, nil, nil)
+	vc.listTabsFn = func() []AgyTabSummary {
+		return []AgyTabSummary{{
+			WTPID:          2404,
+			ConversationID: "da02-conv-1",
+			Title:          "voice work",
+			Cwd:            t.TempDir(),
+			RunState:       stateIdle,
+		}}
+	}
+	proposesUsed := 0
+	// First call missing wt_pid must fail WITHOUT consuming the propose quota.
+	out1, draft1 := vc.executeTool("s1", "propose_dispatch_to_agent", `{"structured_prompt":"test"}`, &proposesUsed)
+	if draft1 != nil || !strings.Contains(out1, "wt_pid") || proposesUsed != 0 {
+		t.Fatalf("invalid propose should not burn quota: out=%s used=%d", out1, proposesUsed)
+	}
+	// Second call with valid wt_pid must succeed and increment quota to 1.
+	_, draft2 := vc.executeTool("s1", "propose_dispatch_to_agent", `{"wt_pid":2404,"structured_prompt":"优化接口","summary":"优化接口"}`, &proposesUsed)
+	if draft2 == nil || proposesUsed != 1 {
+		t.Fatalf("valid propose after failed attempt should succeed: draft=%v used=%d", draft2, proposesUsed)
+	}
+	// Third call must be rejected by per-turn limit.
+	out3, draft3 := vc.executeTool("s1", "propose_dispatch_to_agent", `{"wt_pid":2404,"structured_prompt":"再发一个","summary":"再发一个"}`, &proposesUsed)
+	if draft3 != nil || !strings.Contains(out3, "limit") {
+		t.Fatalf("second valid propose in same turn should hit limit: out=%s", out3)
+	}
+}
+
+func TestVoiceSystemPromptPersona9527AndHomophones(t *testing.T) {
+	p := buildVoiceSystemPrompt("brainstorm", 2404, "")
+	if strings.Contains(p, "贾维斯") {
+		t.Fatalf("system prompt must not contain 贾维斯: %s", p)
+	}
+	if !strings.Contains(p, "9527") || !strings.Contains(p, "绘画") || !strings.Contains(p, "wt_pid=2404") {
+		t.Fatalf("system prompt missing 9527/homophones/focus_wt_pid: %s", p)
+	}
+	if got := sanitizeAssistantName("  小可<script>  "); got != "小可script" {
+		t.Fatalf("expected sanitized custom assistant name 小可script, got: %q", got)
+	}
+	pCustom := buildVoiceSystemPrompt("brainstorm", 0, "  小可<script>  ")
+	if !strings.Contains(pCustom, "「小可script」") {
+		t.Fatalf("expected sanitized custom assistant name in prompt, got: %s", pCustom)
+	}
+}
