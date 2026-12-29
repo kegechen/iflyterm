@@ -43,7 +43,9 @@ data class VoiceConciergeStatus(
     val apiFormat: String = "openai",
     val provider: String = "",
     val noKey: Boolean,
-    val activeSessions: Int
+    val activeSessions: Int,
+    val routeMode: String = "",
+    val routeSource: String = ""
 )
 
 data class VoiceAgentProfileInfo(
@@ -1284,7 +1286,9 @@ class AgyApiClient(
             apiFormat = obj.optString("api_format", "openai"),
             provider = obj.optString("provider", ""),
             noKey = obj.optBoolean("no_key", false),
-            activeSessions = obj.optInt("active_voice_sessions", 0)
+            activeSessions = obj.optInt("active_voice_sessions", 0),
+            routeMode = obj.optString("route_mode", ""),
+            routeSource = obj.optString("route_source", "")
         )
     }
 

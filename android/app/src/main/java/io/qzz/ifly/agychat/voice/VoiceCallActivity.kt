@@ -24,14 +24,15 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.google.android.material.bottomsheet.BottomSheetDialog
 import io.qzz.ifly.agychat.R
+import io.qzz.ifly.agychat.ThemeHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -113,6 +114,7 @@ class VoiceCallActivity : AppCompatActivity() {
     private var pendingFocusConvId: String = ""
     private var pendingFocusWtPid: Long = 0L
     private var pendingFocusTitle: String = ""
+    private var activeSheet: BottomSheetDialog? = null
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -185,6 +187,8 @@ class VoiceCallActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        runCatching { activeSheet?.dismiss() }
+        activeSheet = null
         orbAnimator?.cancel()
         orbAnimator = null
         timerTickerJob?.cancel()
@@ -249,24 +253,29 @@ class VoiceCallActivity : AppCompatActivity() {
     }
 
     private fun showQuickVoicePicker() {
+        if (isFinishing || isDestroyed) return
+        runCatching { activeSheet?.dismiss() }
         val options = VoiceModelPluginStore.TTS_VOICE_OPTIONS
-        val labels = options.map { it.label }.toTypedArray()
         val curId = VoiceModelPluginStore.getTtsVoice(this)
-        val checked = options.indexOfFirst { it.id == curId }.coerceAtLeast(0)
-        AlertDialog.Builder(this)
-            .setTitle("切换语音音色")
-            .setSingleChoiceItems(labels, checked) { dlg, which ->
-                val chosen = options[which]
-                VoiceModelPluginStore.setTtsVoice(this, chosen.id)
-                voicePickerPill.text = "${chosen.shortLabel} ▾"
-                if (VoiceSessionService.isRunning()) {
-                    VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
-                }
-                Toast.makeText(this, "已切换：${chosen.shortLabel}", Toast.LENGTH_SHORT).show()
-                dlg.dismiss()
+        activeSheet = ThemeHelper.showActionSheet(
+            context = this,
+            title = "选择播报音色",
+            subtitle = "默认自然女声，随时可切换男声",
+            options = options.map { opt ->
+                val selected = opt.id == curId
+                ThemeHelper.SheetAction(
+                    title = if (selected) "✓ ${opt.label}" else opt.label,
+                    onClick = {
+                        VoiceModelPluginStore.setTtsVoice(this, opt.id)
+                        voicePickerPill.text = "${opt.shortLabel} ▾"
+                        if (VoiceSessionService.isRunning()) {
+                            VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
+                        }
+                        Toast.makeText(this, "已切换：${opt.shortLabel}", Toast.LENGTH_SHORT).show()
+                    }
+                )
             }
-            .setNegativeButton("取消", null)
-            .show()
+        )
     }
 
     private fun buildImmersiveCallUi() {
