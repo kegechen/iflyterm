@@ -60,4 +60,10 @@
     <color name="border_user_quote_block">#3A547A</color>
     <color name="bg_user_path_pill">#1A2A42</color>
     <color name="border_user_path_pill">#3A547A</color>
+
+    <!-- Signal Icon & Cold-Start Skeleton / Empty State Palette -->
+    <color name="signal_bar_inactive">#5C64748B</color>
+    <color name="skeleton_base">#253042</color>
+    <color name="skeleton_highlight">#314056</color>
+    <color name="bg_empty_icon">#1E293B</color>
 </resources>

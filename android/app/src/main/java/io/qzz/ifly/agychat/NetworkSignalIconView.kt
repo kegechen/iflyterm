@@ -3,21 +3,27 @@ package io.qzz.ifly.agychat
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.util.AttributeSet
 import android.view.View
 import android.view.animation.LinearInterpolator
+import androidx.annotation.ColorInt
 import androidx.core.content.ContextCompat
 
 enum class NetworkSignalState {
     ONLINE_STRONG,
     ONLINE_MEDIUM,
     ONLINE_WEAK,
+    CONNECTING,
     RECONNECTING,
     OFFLINE,
-    ERROR
+    ERROR;
+
+    val isAnimated: Boolean
+        get() = this == CONNECTING || this == RECONNECTING
 }
 
 /**
@@ -26,8 +32,12 @@ enum class NetworkSignalState {
  * - TSNET: "TS" badge
  * - DIRECT: "LAN" badge
  *
- * Visually encodes signal strength (4/2/1 active bars), reconnecting wave animation,
- * offline slash, and red error exclamation.
+ * Visually encodes:
+ * - ONLINE_STRONG / MEDIUM / WEAK: static 4/2/1 active bars
+ * - CONNECTING (initial cold start / host switch): blue step-fill climb animation (bar 1 -> 2 -> 3 -> 4)
+ * - RECONNECTING (transient drop after loaded): amber step-fill climb animation
+ * - OFFLINE: muted bars with diagonal slash
+ * - ERROR: red bars with outlined red "!" badge
  */
 class NetworkSignalIconView @JvmOverloads constructor(
     context: Context,
@@ -37,11 +47,25 @@ class NetworkSignalIconView @JvmOverloads constructor(
 
     companion object {
         private val HEIGHT_FRACTIONS = floatArrayOf(0.32f, 0.54f, 0.76f, 1.0f)
+        private const val CLIMB_PERIOD_MS = 1280L
+        private const val BAR_STEP_SPAN = 0.17f
+        private const val HOLD_END = 0.84f
     }
 
-    private var signalState: NetworkSignalState = NetworkSignalState.RECONNECTING
+    private val greenColor = ContextCompat.getColor(context, R.color.status_green)
+    private val blueColor = ContextCompat.getColor(context, R.color.accent_blue)
+    private val amberColor = ContextCompat.getColor(context, R.color.status_amber)
+    private val redColor = ContextCompat.getColor(context, R.color.status_red)
+    private val mutedColor = ContextCompat.getColor(context, R.color.text_muted)
+    private val inactiveColor = ContextCompat.getColor(context, R.color.signal_bar_inactive)
+    private val inactiveAlpha = Color.alpha(inactiveColor).coerceIn(64, 160)
+    private val surfaceBgColor = ContextCompat.getColor(context, R.color.bg_surface)
+
+    private var signalState: NetworkSignalState = NetworkSignalState.CONNECTING
     private var channelBadge: String = ""
-    private var wavePhase: Float = 0f
+    private var climbPhase: Float = 0f
+    private var aggregatedVisible: Boolean = false
+    private var animatorsEnabled: Boolean = true
 
     private var pulseAnimator: ValueAnimator? = null
 
@@ -56,15 +80,27 @@ class NetworkSignalIconView @JvmOverloads constructor(
         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
         textAlign = Paint.Align.LEFT
     }
+    private val errCutoutPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = surfaceBgColor
+    }
     private val errCirclePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
+        color = redColor
     }
     private val errTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = android.graphics.Color.WHITE
+        color = Color.WHITE
         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
         textAlign = Paint.Align.CENTER
     }
     private val barRect = RectF()
+
+    fun setCutoutColor(@ColorInt color: Int) {
+        if (errCutoutPaint.color != color) {
+            errCutoutPaint.color = color
+            invalidate()
+        }
+    }
 
     fun setNetworkState(state: NetworkSignalState, badge: String, accessibilityLabel: String) {
         val normBadge = badge.trim()
@@ -82,53 +118,89 @@ class NetworkSignalIconView @JvmOverloads constructor(
     }
 
     private fun updateAnimator() {
-        val shouldAnimate = signalState == NetworkSignalState.RECONNECTING &&
+        val shouldAnimate = signalState.isAnimated &&
             isAttachedToWindow &&
-            isShown &&
-            windowVisibility == VISIBLE
+            aggregatedVisible &&
+            animatorsEnabled
         if (shouldAnimate) {
+            // Keep existing running animator phase when switching between CONNECTING and RECONNECTING.
             if (pulseAnimator == null) {
-                pulseAnimator = ValueAnimator.ofFloat(0f, 4f).apply {
-                    duration = 1200L
+                pulseAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                    duration = CLIMB_PERIOD_MS
                     repeatCount = ValueAnimator.INFINITE
                     repeatMode = ValueAnimator.RESTART
                     interpolator = LinearInterpolator()
                     addUpdateListener { anim ->
-                        wavePhase = anim.animatedValue as Float
+                        climbPhase = anim.animatedValue as Float
                         invalidate()
                     }
                     start()
                 }
             }
         } else {
+            val wasAnimating = pulseAnimator != null || climbPhase != 0f
             pulseAnimator?.removeAllUpdateListeners()
             pulseAnimator?.cancel()
             pulseAnimator = null
-            wavePhase = 0f
+            climbPhase = 0f
+            if (wasAnimating) {
+                invalidate()
+            }
         }
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        aggregatedVisible = isShown && windowVisibility == VISIBLE
+        animatorsEnabled = areSystemAnimatorsEnabled(context)
         updateAnimator()
     }
 
     override fun onDetachedFromWindow() {
+        aggregatedVisible = false
         pulseAnimator?.removeAllUpdateListeners()
         pulseAnimator?.cancel()
         pulseAnimator = null
-        wavePhase = 0f
+        climbPhase = 0f
         super.onDetachedFromWindow()
     }
 
-    override fun onVisibilityChanged(changedView: View, visibility: Int) {
-        super.onVisibilityChanged(changedView, visibility)
+    override fun onVisibilityAggregated(isVisible: Boolean) {
+        super.onVisibilityAggregated(isVisible)
+        aggregatedVisible = isVisible
+        if (isVisible) {
+            animatorsEnabled = areSystemAnimatorsEnabled(context)
+        }
         updateAnimator()
     }
 
-    override fun onWindowVisibilityChanged(visibility: Int) {
-        super.onWindowVisibilityChanged(visibility)
-        updateAnimator()
+    private fun smoothStep(t: Float): Float {
+        val x = t.coerceIn(0f, 1f)
+        return x * x * (3f - 2f * x)
+    }
+
+    private fun animatedBarColor(baseColor: Int, barIdx: Int): Int {
+        if (!animatorsEnabled) {
+            // Static accessibility fallback when system animations are disabled: highlight first 2 bars.
+            return if (barIdx < 2) baseColor else inactiveColor
+        }
+        val intensity = when {
+            climbPhase < HOLD_END -> {
+                val start = barIdx * BAR_STEP_SPAN
+                if (climbPhase <= start) {
+                    0f
+                } else {
+                    smoothStep((climbPhase - start) / BAR_STEP_SPAN)
+                }
+            }
+            else -> {
+                val fadeOutT = ((climbPhase - HOLD_END) / (1f - HOLD_END)).coerceIn(0f, 1f)
+                1f - smoothStep(fadeOutT)
+            }
+        }
+        if (intensity <= 0.005f) return inactiveColor
+        val alpha = (inactiveAlpha + (255 - inactiveAlpha) * intensity).toInt().coerceIn(inactiveAlpha, 255)
+        return withAlpha(baseColor, alpha)
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -141,12 +213,6 @@ class NetworkSignalIconView @JvmOverloads constructor(
         val contentTop = paddingTop.toFloat()
         val contentBottom = contentTop + availH
         val contentRight = contentLeft + availW
-
-        val greenColor = ContextCompat.getColor(context, R.color.status_green)
-        val amberColor = ContextCompat.getColor(context, R.color.status_amber)
-        val redColor = ContextCompat.getColor(context, R.color.status_red)
-        val mutedColor = ContextCompat.getColor(context, R.color.text_muted)
-        val inactiveColor = withAlpha(mutedColor, 68)
 
         val barCount = 4
         val gap = (2.2f * dp).coerceAtLeast(1.5f)
@@ -172,6 +238,10 @@ class NetworkSignalIconView @JvmOverloads constructor(
                 activeBars = 1
                 activeColor = amberColor
             }
+            NetworkSignalState.CONNECTING -> {
+                activeBars = 0
+                activeColor = blueColor
+            }
             NetworkSignalState.RECONNECTING -> {
                 activeBars = 0
                 activeColor = amberColor
@@ -182,7 +252,7 @@ class NetworkSignalIconView @JvmOverloads constructor(
             }
             NetworkSignalState.ERROR -> {
                 activeBars = 4
-                activeColor = withAlpha(redColor, 195)
+                activeColor = withAlpha(redColor, 190)
             }
         }
 
@@ -191,12 +261,7 @@ class NetworkSignalIconView @JvmOverloads constructor(
             val left = barStartX + i * (barWidth + gap)
             barRect.set(left, baseY - h, left + barWidth, baseY)
             barPaint.color = when {
-                signalState == NetworkSignalState.RECONNECTING -> {
-                    val dist = kotlin.math.abs(((wavePhase - i + 4f) % 4f).let { if (it > 2f) 4f - it else it })
-                    val intensity = (1f - dist / 1.8f).coerceIn(0f, 1f)
-                    val alpha = (68 + (intensity * 187f)).toInt().coerceIn(68, 255)
-                    withAlpha(amberColor, alpha)
-                }
+                signalState.isAnimated -> animatedBarColor(activeColor, i)
                 i < activeBars -> activeColor
                 else -> inactiveColor
             }
@@ -208,6 +273,7 @@ class NetworkSignalIconView @JvmOverloads constructor(
             badgeTextPaint.textSize = (7.2f * dp)
             badgeTextPaint.color = when (signalState) {
                 NetworkSignalState.ONLINE_STRONG -> greenColor
+                NetworkSignalState.CONNECTING -> blueColor
                 NetworkSignalState.ONLINE_MEDIUM, NetworkSignalState.ONLINE_WEAK, NetworkSignalState.RECONNECTING -> amberColor
                 NetworkSignalState.ERROR -> redColor
                 NetworkSignalState.OFFLINE -> mutedColor
@@ -228,12 +294,13 @@ class NetworkSignalIconView @JvmOverloads constructor(
             canvas.drawLine(x1, y1, x2, y2, slashPaint)
         }
 
-        // Error red exclamation badge on bottom-right / top-right
+        // Error red exclamation badge with cutout halo to separate cleanly from bar 4
         if (signalState == NetworkSignalState.ERROR) {
             val r = (4.8f * dp)
+            val cutoutR = r + (1.2f * dp)
             val cx = (contentRight - r - 0.5f * dp).coerceAtLeast(contentLeft + r)
             val cy = (contentTop + r + 0.5f * dp).coerceAtMost(contentBottom - r)
-            errCirclePaint.color = redColor
+            canvas.drawCircle(cx, cy, cutoutR, errCutoutPaint)
             canvas.drawCircle(cx, cy, r, errCirclePaint)
             errTextPaint.textSize = (7.2f * dp)
             val fm = errTextPaint.fontMetrics
