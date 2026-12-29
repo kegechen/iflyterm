@@ -20,16 +20,24 @@ import java.security.MessageDigest
 import java.security.Signature
 import java.security.spec.X509EncodedKeySpec
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.Call
 
 /**
@@ -67,6 +75,29 @@ object VoiceModelPluginStore {
         val subtitle: String,
         val isCustom: Boolean = false
     )
+
+    data class MirrorRaceResult(
+        val option: MirrorSourceOption,
+        val latencyMs: Long,
+        val ok: Boolean,
+        val error: String = ""
+    )
+
+    private data class RaceCacheSnapshot(
+        val results: List<MirrorRaceResult>,
+        val atMs: Long
+    )
+
+    private const val RACE_SAMPLE_BYTES = 65_536
+    private const val RACE_SAMPLE_RANGE = "bytes=0-65535"
+    private const val RACE_TOTAL_TIMEOUT_MS = 4500L
+    private const val RACE_EARLY_GRACE_MS = 1200L
+    private const val RACE_CACHE_TTL_MS = 60_000L
+
+    private val raceCache = AtomicReference(RaceCacheSnapshot(emptyList(), 0L))
+    private val raceCacheEpoch = AtomicLong(0L)
+
+    private val activeRaceCalls = CopyOnWriteArrayList<Call>()
 
     val BUILTIN_MIRRORS: List<MirrorSourceOption> = listOf(
         MirrorSourceOption(
@@ -188,7 +219,11 @@ object VoiceModelPluginStore {
         )
         bgInstallJob = bgScope.launch {
             try {
-                installPack(appCtx, pack) { p ->
+                installPack(
+                    context = appCtx,
+                    pack = pack,
+                    isCancelled = { installRunSeq.get() != runId || !isActive }
+                ) { p ->
                     if (installRunSeq.get() == runId) {
                         _installState.value = BackgroundInstallState(
                             active = true,
@@ -208,7 +243,7 @@ object VoiceModelPluginStore {
                         completedPackId = pack.id
                     )
                 }
-            } catch (ce: kotlinx.coroutines.CancellationException) {
+            } catch (ce: CancellationException) {
                 if (installRunSeq.get() == runId) {
                     _installState.value = BackgroundInstallState(active = false)
                 }
@@ -219,7 +254,7 @@ object VoiceModelPluginStore {
                         active = false,
                         packId = pack.id,
                         packName = pack.displayName,
-                        errorMessage = t.message ?: "下载失败，请检查网络或切换镜像源"
+                        errorMessage = t.message ?: "下载失败，请检查网络或检查镜像源列表"
                     )
                 }
             }
@@ -311,6 +346,16 @@ object VoiceModelPluginStore {
             .build()
     }
 
+    private val probeHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .callTimeout(5, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(false) // Never allow HTTPS -> HTTP downgrade
+            .build()
+    }
+
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
@@ -389,13 +434,16 @@ object VoiceModelPluginStore {
         val oldNorm = replaceOldUrl?.let { runCatching { normalizeMirrorUrl(it) }.getOrDefault("") }.orEmpty()
         if (oldNorm.isNotEmpty()) {
             list.remove(oldNorm)
+            if (getMirrorPrefix(context) == oldNorm) {
+                prefs(context).edit().putString(KEY_MIRROR_PREFIX, DEFAULT_MIRROR_PREFIX).apply()
+            }
         }
         if (norm !in builtinUrls) {
             list.remove(norm)
             list.add(0, norm)
         }
         saveCustomMirrors(context, list)
-        prefs(context).edit().putString(KEY_MIRROR_PREFIX, norm).apply()
+        invalidateRaceCache()
         return norm
     }
 
@@ -408,6 +456,212 @@ object VoiceModelPluginStore {
         if (getMirrorPrefix(context) == norm) {
             prefs(context).edit().putString(KEY_MIRROR_PREFIX, DEFAULT_MIRROR_PREFIX).apply()
         }
+        invalidateRaceCache()
+    }
+
+    fun invalidateRaceCache() {
+        raceCacheEpoch.incrementAndGet()
+        raceCache.set(RaceCacheSnapshot(emptyList(), 0L))
+    }
+
+    fun getLastRaceResultMap(): Map<String, MirrorRaceResult> {
+        val snap = raceCache.get().results
+        if (snap.isEmpty()) return emptyMap()
+        return snap.associateBy { it.option.url }
+    }
+
+    fun getMirrorListSummary(context: Context): String {
+        val all = allMirrorOptions(context)
+        val validUrls = all.mapTo(HashSet()) { it.url }
+        val customCount = all.count { it.isCustom }
+        val winner = raceCache.get().results.firstOrNull { it.ok && it.option.url in validUrls }
+        return when {
+            winner != null -> "最快 ${winner.option.shortName} (${winner.latencyMs}ms)"
+            customCount > 0 -> "共 ${all.size} 个（含 $customCount 自定义）· 自动竞速"
+            else -> "共 ${all.size} 个 · 下载前自动竞速"
+        }
+    }
+
+    suspend fun raceMirrors(
+        context: Context,
+        sampleOfficialUrl: String = vadArtifact.officialUrl,
+        forceFresh: Boolean = true
+    ): List<MirrorRaceResult> = withContext(Dispatchers.IO) {
+        val localCancelled = AtomicBoolean(false)
+        val jobHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) localCancelled.set(true)
+        }
+        try {
+            raceMirrorsBlocking(
+                context = context.applicationContext,
+                sampleOfficialUrl = sampleOfficialUrl,
+                forceFresh = forceFresh,
+                isCancelled = { localCancelled.get() }
+            )
+        } finally {
+            jobHandle?.dispose()
+        }
+    }
+
+    /**
+     * Concurrently probes every mirror in [allMirrorOptions] (including user-added custom mirrors
+     * and direct GitHub) with a 64 KB HTTPS Range GET and ranks reachable mirrors fastest-first.
+     */
+    fun raceMirrorsBlocking(
+        context: Context,
+        sampleOfficialUrl: String = vadArtifact.officialUrl,
+        forceFresh: Boolean = false,
+        isCancelled: () -> Boolean = { false }
+    ): List<MirrorRaceResult> {
+        if (isCancelled()) throw CancellationException("测速已取消")
+        val options = allMirrorOptions(context)
+        if (options.isEmpty()) return emptyList()
+
+        val startEpoch = raceCacheEpoch.get()
+        val now = System.currentTimeMillis()
+        val cachedSnap = raceCache.get()
+        if (!forceFresh && cachedSnap.results.isNotEmpty() && (now - cachedSnap.atMs) < RACE_CACHE_TTL_MS) {
+            val cachedUrls = cachedSnap.results.map { it.option.url }.toSet()
+            val curUrls = options.map { it.url }.toSet()
+            if (cachedUrls == curUrls) {
+                return cachedSnap.results
+            }
+        }
+
+        val resultsByUrl = ConcurrentHashMap<String, MirrorRaceResult>()
+        val allDone = CountDownLatch(options.size)
+        val okCount = AtomicInteger(0)
+        val firstOkAt = AtomicLong(0L)
+        val raceEnded = AtomicBoolean(false)
+        val probeCalls = CopyOnWriteArrayList<Call>()
+
+        for (opt in options) {
+            val targetUrl = buildArtifactUrlForMirror(opt.url, sampleOfficialUrl)
+            if (!targetUrl.startsWith("https://", ignoreCase = true)) {
+                resultsByUrl[opt.url] = MirrorRaceResult(opt, Long.MAX_VALUE, false, "非 HTTPS")
+                allDone.countDown()
+                continue
+            }
+            val t = Thread({
+                val startNs = System.nanoTime()
+                var call: Call? = null
+                try {
+                    if (raceEnded.get() || isCancelled()) {
+                        return@Thread
+                    }
+                    val req = Request.Builder()
+                        .url(targetUrl)
+                        .header("Range", RACE_SAMPLE_RANGE)
+                        .get()
+                        .build()
+                    call = probeHttpClient.newCall(req)
+                    probeCalls.add(call)
+                    activeRaceCalls.add(call)
+                    if (raceEnded.get() || isCancelled()) {
+                        call.cancel()
+                        return@Thread
+                    }
+                    call.execute().use { resp ->
+                        val code = resp.code
+                        if (code != 200 && code != 206) {
+                            resultsByUrl[opt.url] = MirrorRaceResult(opt, Long.MAX_VALUE, false, "HTTP $code")
+                            return@use
+                        }
+                        val ct = resp.header("Content-Type")?.lowercase(Locale.US).orEmpty()
+                        if (ct.startsWith("text/html") ||
+                            ct.startsWith("text/plain") ||
+                            ct.startsWith("application/json") ||
+                            ct.startsWith("application/xml")
+                        ) {
+                            resultsByUrl[opt.url] = MirrorRaceResult(opt, Long.MAX_VALUE, false, "错误页")
+                            return@use
+                        }
+                        val body = resp.body
+                        if (body == null) {
+                            resultsByUrl[opt.url] = MirrorRaceResult(opt, Long.MAX_VALUE, false, "空响应")
+                            return@use
+                        }
+                        // Read full 64 KB sample to measure real throughput and filter truncated error pages.
+                        val buf = ByteArray(16 * 1024)
+                        var readTotal = 0
+                        body.byteStream().use { input ->
+                            while (readTotal < RACE_SAMPLE_BYTES) {
+                                if (raceEnded.get() || isCancelled() || Thread.currentThread().isInterrupted || call.isCanceled()) {
+                                    throw IOException("已取消")
+                                }
+                                val n = input.read(buf)
+                                if (n <= 0) break
+                                readTotal += n
+                            }
+                        }
+                        if (readTotal < RACE_SAMPLE_BYTES) {
+                            resultsByUrl[opt.url] = MirrorRaceResult(opt, Long.MAX_VALUE, false, "数据不完整")
+                            return@use
+                        }
+                        val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+                        resultsByUrl[opt.url] = MirrorRaceResult(opt, elapsedMs, true)
+                        firstOkAt.compareAndSet(0L, System.currentTimeMillis())
+                        okCount.incrementAndGet()
+                    }
+                } catch (e: Throwable) {
+                    val msg = if (call?.isCanceled() == true || raceEnded.get() || isCancelled()) "超时" else e.javaClass.simpleName
+                    resultsByUrl.putIfAbsent(opt.url, MirrorRaceResult(opt, Long.MAX_VALUE, false, msg))
+                } finally {
+                    call?.let {
+                        probeCalls.remove(it)
+                        activeRaceCalls.remove(it)
+                    }
+                    allDone.countDown()
+                }
+            }, "voice-mirror-race-${opt.shortName.take(12)}")
+            t.isDaemon = true
+            t.start()
+        }
+
+        val deadline = System.currentTimeMillis() + RACE_TOTAL_TIMEOUT_MS
+        while (System.currentTimeMillis() < deadline) {
+            if (isCancelled()) {
+                raceEnded.set(true)
+                for (c in probeCalls) {
+                    runCatching { c.cancel() }
+                    activeRaceCalls.remove(c)
+                }
+                throw CancellationException("测速已取消")
+            }
+            if (allDone.await(80L, TimeUnit.MILLISECONDS)) break
+            val firstTs = firstOkAt.get()
+            if (okCount.get() >= 2 && firstTs > 0L && (System.currentTimeMillis() - firstTs) >= RACE_EARLY_GRACE_MS) {
+                break
+            }
+        }
+
+        // Flip raceEnded BEFORE cancelling probes so late-starting worker threads cannot escape.
+        raceEnded.set(true)
+        for (c in probeCalls) {
+            runCatching { c.cancel() }
+            activeRaceCalls.remove(c)
+        }
+        if (isCancelled()) {
+            throw CancellationException("测速已取消")
+        }
+
+        val sorted = options.map { opt ->
+            resultsByUrl[opt.url] ?: MirrorRaceResult(opt, Long.MAX_VALUE, false, "超时")
+        }.sortedWith(
+            compareBy<MirrorRaceResult>({ !it.ok }, { it.latencyMs })
+        )
+
+        if (!isCancelled() && raceCacheEpoch.get() == startEpoch) {
+            raceCache.set(RaceCacheSnapshot(sorted, System.currentTimeMillis()))
+        }
+        return sorted
+    }
+
+    private fun buildArtifactUrlForMirror(mirrorUrl: String, officialUrl: String): String {
+        val clean = mirrorUrl.trim()
+        if (clean.isEmpty()) return officialUrl
+        val normPrefix = if (clean.endsWith("/")) clean else "$clean/"
+        return normPrefix + officialUrl
     }
 
     fun allMirrorOptions(context: Context): List<MirrorSourceOption> {
@@ -440,15 +694,6 @@ object VoiceModelPluginStore {
             )
         }
         return list
-    }
-
-    fun getMirrorDisplayLabel(context: Context): String {
-        val cur = getMirrorPrefix(context)
-        val matched = allMirrorOptions(context).firstOrNull { it.url == cur }
-        if (matched != null) return matched.shortName
-        if (cur.isEmpty()) return "直连 GitHub"
-        return cur.toHttpUrlOrNull()?.host?.take(24)
-            ?: cur.removePrefix("https://").removePrefix("http://").trimEnd('/').take(24)
     }
 
     fun getAssistantName(context: Context): String {
@@ -580,6 +825,7 @@ object VoiceModelPluginStore {
     fun installPack(
         context: Context,
         pack: VoiceModelPack,
+        isCancelled: () -> Boolean = { false },
         onProgress: (DownloadProgress) -> Unit
     ): VoicePluginEngine.InstalledModelFiles {
         if (!isSafePackId(pack.id)) throw IllegalArgumentException("非法模型包 ID")
@@ -592,17 +838,36 @@ object VoiceModelPluginStore {
         val cacheDir = File(root, ".dl_cache").apply { mkdirs() }
 
         try {
+            if (isCancelled()) throw CancellationException("下载已取消")
             tmpDir.mkdirs()
-            val mirrorPrefix = getMirrorPrefix(context)
+
+            // 0. Race all configured mirrors (reusing a fresh <60s manual speed test if available).
+            val allCount = allMirrorOptions(context).size
+            onProgress(DownloadProgress("正在竞速测速 $allCount 个镜像源...", 0L, 0L))
+            val raced = raceMirrorsBlocking(
+                context = context,
+                sampleOfficialUrl = pack.asrArtifact.officialUrl,
+                forceFresh = false,
+                isCancelled = isCancelled
+            )
+            if (isCancelled()) throw CancellationException("下载已取消")
+            val winner = raced.firstOrNull { it.ok }
+            val winnerTag = if (winner != null) "（${winner.option.shortName} · ${winner.latencyMs}ms）" else ""
+            if (winner != null) {
+                onProgress(DownloadProgress("已选最快源 ${winner.option.shortName} (${winner.latencyMs}ms)", 0L, 0L))
+            }
+            val orderedMirrors = raced.map { it.option.url }
 
             // 1. Download + SHA-256 verify Silero VAD
             val vadCacheFile = File(cacheDir, "${pack.id}_vad.onnx.part")
             downloadWithResumeAndVerify(
                 artifact = pack.vadArtifact,
                 destFile = vadCacheFile,
-                mirrorPrefix = mirrorPrefix,
-                stageLabel = "下载 Silero VAD (0.6 MB)"
-            ) { done, total -> onProgress(DownloadProgress("下载 Silero VAD", done, total)) }
+                orderedMirrorUrls = orderedMirrors,
+                stageLabel = "下载 Silero VAD (0.6 MB)",
+                isCancelled = isCancelled
+            ) { done, total -> onProgress(DownloadProgress("下载 Silero VAD$winnerTag", done, total)) }
+            if (isCancelled()) throw CancellationException("下载已取消")
             vadCacheFile.copyTo(File(tmpDir, "silero_vad.onnx"), overwrite = true)
 
             // 2. Download + SHA-256 verify streaming ASR tar.bz2
@@ -610,9 +875,11 @@ object VoiceModelPluginStore {
             downloadWithResumeAndVerify(
                 artifact = pack.asrArtifact,
                 destFile = asrCacheFile,
-                mirrorPrefix = mirrorPrefix,
-                stageLabel = "下载语音模型 (${pack.totalSizeMB} MB)"
-            ) { done, total -> onProgress(DownloadProgress("下载语音模型 (${pack.totalSizeMB} MB)", done, total)) }
+                orderedMirrorUrls = orderedMirrors,
+                stageLabel = "下载语音模型 (${pack.totalSizeMB} MB)",
+                isCancelled = isCancelled
+            ) { done, total -> onProgress(DownloadProgress("下载语音模型$winnerTag", done, total)) }
+            if (isCancelled()) throw CancellationException("下载已取消")
 
             // 3. Extract safely with TarSlip canonical containment check
             onProgress(DownloadProgress("校验并解压模型文件...", 0L, 0L))
@@ -740,10 +1007,12 @@ object VoiceModelPluginStore {
     private fun downloadWithResumeAndVerify(
         artifact: ModelArtifact,
         destFile: File,
-        mirrorPrefix: String,
+        orderedMirrorUrls: List<String>,
         stageLabel: String,
+        isCancelled: () -> Boolean = { false },
         onProgress: (Long, Long) -> Unit
     ) {
+        if (isCancelled()) throw CancellationException("下载已取消")
         // Fast path: already cached and SHA-256 matches
         if (destFile.isFile && destFile.length() > 0L) {
             if (computeFileSha256(destFile).equals(artifact.sha256, ignoreCase = true)) {
@@ -753,51 +1022,58 @@ object VoiceModelPluginStore {
         }
 
         val candidates = ArrayList<String>()
-        if (mirrorPrefix.startsWith("https://", ignoreCase = true)) {
-            val normPrefix = if (mirrorPrefix.endsWith("/")) mirrorPrefix else "$mirrorPrefix/"
-            candidates.add(normPrefix + artifact.officialUrl)
-            for (m in artifact.mirrorUrls) {
-                if (m !in candidates) candidates.add(m)
-            }
-            if (artifact.officialUrl !in candidates) candidates.add(artifact.officialUrl)
-        } else {
-            // User explicitly selected direct GitHub download: try official URL first, then mirrors as fallback.
-            candidates.add(artifact.officialUrl)
-            for (m in artifact.mirrorUrls) {
-                if (m !in candidates) candidates.add(m)
+        for (mirrorUrl in orderedMirrorUrls) {
+            val target = buildArtifactUrlForMirror(mirrorUrl, artifact.officialUrl)
+            if (target.startsWith("https://", ignoreCase = true) && target !in candidates) {
+                candidates.add(target)
             }
         }
+        for (m in artifact.mirrorUrls) {
+            if (m.startsWith("https://", ignoreCase = true) && m !in candidates) candidates.add(m)
+        }
+        if (artifact.officialUrl !in candidates) candidates.add(artifact.officialUrl)
 
         var lastErr: Exception? = null
         for (url in candidates) {
+            if (isCancelled()) throw CancellationException("下载已取消")
             if (!url.startsWith("https://", ignoreCase = true)) continue
             try {
-                downloadSingleUrlWithResume(url, destFile, artifact.sizeBytes, onProgress)
+                downloadSingleUrlWithResume(url, destFile, artifact.sizeBytes, isCancelled, onProgress)
+                if (isCancelled()) throw CancellationException("下载已取消")
                 val actualSha = computeFileSha256(destFile)
                 if (!actualSha.equals(artifact.sha256, ignoreCase = true)) {
                     destFile.delete()
                     throw IOException("$stageLabel SHA-256 校验失败（已自动删除损坏文件）")
                 }
                 return
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
+                if (isCancelled()) throw CancellationException("下载已取消")
                 lastErr = e
             }
         }
-        throw IOException("下载失败（$stageLabel）: ${lastErr?.message ?: "请检查网络或切换镜像源"}", lastErr)
+        throw IOException("下载失败（$stageLabel）: ${lastErr?.message ?: "请检查网络或检查镜像源列表"}", lastErr)
     }
 
     private val activeDownloadCall = AtomicReference<Call?>(null)
 
     fun cancelActiveDownload() {
         runCatching { activeDownloadCall.getAndSet(null)?.cancel() }
+        for (c in activeRaceCalls) {
+            runCatching { c.cancel() }
+        }
+        activeRaceCalls.clear()
     }
 
     private fun downloadSingleUrlWithResume(
         url: String,
         destFile: File,
         expectedBytes: Long,
+        isCancelled: () -> Boolean,
         onProgress: (Long, Long) -> Unit
     ) {
+        if (isCancelled()) throw CancellationException("下载已取消")
         val existingLen = if (destFile.isFile) destFile.length() else 0L
         val reqBuilder = Request.Builder().url(url).get()
         if (existingLen > 0L && (expectedBytes <= 0L || existingLen < expectedBytes)) {
@@ -805,6 +1081,11 @@ object VoiceModelPluginStore {
         }
         val call = httpClient.newCall(reqBuilder.build())
         activeDownloadCall.set(call)
+        if (isCancelled()) {
+            call.cancel()
+            activeDownloadCall.compareAndSet(call, null)
+            throw CancellationException("下载已取消")
+        }
         try {
             call.execute().use { resp ->
                 if (!resp.isSuccessful) {
@@ -828,8 +1109,8 @@ object VoiceModelPluginStore {
                         val buf = ByteArray(64 * 1024)
                         var lastEmit = 0L
                         while (true) {
-                            if (Thread.currentThread().isInterrupted || call.isCanceled()) {
-                                throw IOException("下载已取消")
+                            if (isCancelled() || Thread.currentThread().isInterrupted || call.isCanceled()) {
+                                throw CancellationException("下载已取消")
                             }
                             val n = input.read(buf)
                             if (n <= 0) break

@@ -32,6 +32,7 @@ import io.qzz.ifly.agychat.data.VoiceConciergeStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
@@ -79,6 +80,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     private var previewTempFile: File? = null
     private var previewBusy: Boolean = false
     private var activeSheet: BottomSheetDialog? = null
+    private var mirrorRaceJob: Job? = null
     private var lastObservedInstalling: Boolean? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -129,6 +131,8 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        mirrorRaceJob?.cancel()
+        mirrorRaceJob = null
         dismissActiveSheet()
         releasePreviewPlayer()
         scope.cancel()
@@ -353,7 +357,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         group.addView(packsContainer)
         group.addView(insetDivider())
 
-        val (mirrorRow, mirrorVal) = buildSettingRow("镜像源", "gh-proxy 主站") { showMirrorSheet() }
+        val (mirrorRow, mirrorVal) = buildSettingRow("镜像源列表", "自动竞速") { showMirrorSheet() }
         valMirrorHost = mirrorVal
         group.addView(mirrorRow)
 
@@ -512,7 +516,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         valVoiceName.text = voiceOpt.shortLabel
         valEouSilence.text = String.format(Locale.US, "%.1f 秒", silenceSec)
 
-        valMirrorHost.text = VoiceModelPluginStore.getMirrorDisplayLabel(this)
+        valMirrorHost.text = VoiceModelPluginStore.getMirrorListSummary(this)
 
         valPcRoute.text = when {
             pcStatusLoading -> "检测中"
@@ -801,24 +805,28 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     }
 
     private fun showMirrorSheet() {
-        val cur = VoiceModelPluginStore.getMirrorPrefix(this)
         val options = VoiceModelPluginStore.allMirrorOptions(this)
-        val customOptions = options.filter { it.isCustom }
+        val raceMap = VoiceModelPluginStore.getLastRaceResultMap()
+        val fastestUrl = raceMap.values.filter { it.ok }.minByOrNull { it.latencyMs }?.option?.url
 
         val actions = ArrayList<ThemeHelper.SheetAction>(options.size + 2)
         for (opt in options) {
-            val selected = opt.url == cur
+            val race = raceMap[opt.url]
+            val speedTag = when {
+                race == null -> ""
+                race.ok && opt.url == fastestUrl -> " · ⚡ 最快 ${race.latencyMs}ms"
+                race.ok -> " · ${race.latencyMs}ms"
+                else -> " · ${race.error.ifBlank { "不可用" }}"
+            }
             actions.add(
                 ThemeHelper.SheetAction(
-                    title = if (selected) "✓ ${opt.name}" else opt.name,
-                    subtitle = opt.subtitle,
+                    title = opt.name + speedTag,
+                    subtitle = if (opt.isCustom) "${opt.url}（点击修改或删除）" else opt.subtitle,
                     onClick = {
-                        runCatching {
-                            VoiceModelPluginStore.setMirrorPrefix(this, opt.url)
-                            refreshUi()
-                            Toast.makeText(this, "已切换镜像源：${opt.shortName}", Toast.LENGTH_SHORT).show()
-                        }.onFailure {
-                            Toast.makeText(this, it.message ?: "切换失败", Toast.LENGTH_SHORT).show()
+                        if (opt.isCustom) {
+                            showSingleCustomMirrorActionSheet(opt)
+                        } else {
+                            Toast.makeText(this, "内置镜像源，下载模型前自动参与竞速", Toast.LENGTH_SHORT).show()
                         }
                     }
                 )
@@ -827,29 +835,59 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
 
         actions.add(
             ThemeHelper.SheetAction(
+                title = "⚡ 立即竞速测速",
+                subtitle = "并发测试以上全部 ${options.size} 个镜像源的实际下载速度",
+                onClick = { runMirrorSpeedTest() }
+            )
+        )
+
+        actions.add(
+            ThemeHelper.SheetAction(
                 title = "＋ 添加自定义镜像源",
-                subtitle = "支持输入自己的 HTTPS GitHub 加速前缀",
+                subtitle = "加入竞速测试列表，下载前自动比速",
                 onClick = { showAddOrEditCustomMirrorSheet(editOldUrl = null) }
             )
         )
 
-        if (customOptions.isNotEmpty()) {
-            actions.add(
-                ThemeHelper.SheetAction(
-                    title = "管理自定义镜像源",
-                    subtitle = "修改或删除已添加的 ${customOptions.size} 个自定义源",
-                    onClick = { showManageCustomMirrorsSheet(customOptions) }
-                )
-            )
-        }
-
         showTrackedSheet {
             ThemeHelper.showActionSheet(
                 context = this,
-                title = "选择下载镜像源",
-                subtitle = "用于加速离线语音包下载，下载后均校验 SHA-256 完整性",
+                title = "镜像源列表",
+                subtitle = "下载离线模型前自动竞速，优先从最快节点下载并校验 SHA-256",
                 options = actions
             )
+        }
+    }
+
+    private fun runMirrorSpeedTest() {
+        if (mirrorRaceJob?.isActive == true) {
+            Toast.makeText(this, "正在测速中，请稍候...", Toast.LENGTH_SHORT).show()
+            return
+        }
+        Toast.makeText(this, "正在并发测速，请稍候...", Toast.LENGTH_SHORT).show()
+        mirrorRaceJob = scope.launch {
+            val results = try {
+                VoiceModelPluginStore.raceMirrors(this@VoicePluginSettingsActivity, forceFresh = true)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            if (!isActivityAlive()) return@launch
+            refreshUi()
+            val winner = results.firstOrNull { it.ok }
+            if (winner != null) {
+                Toast.makeText(
+                    this@VoicePluginSettingsActivity,
+                    "测速完成：最快 ${winner.option.shortName} (${winner.latencyMs}ms)",
+                    Toast.LENGTH_SHORT
+                ).show()
+            } else {
+                Toast.makeText(this@VoicePluginSettingsActivity, "测速未检测到可用节点，请检查网络", Toast.LENGTH_LONG).show()
+            }
+            if (activeSheet?.isShowing != true) {
+                showMirrorSheet()
+            }
         }
     }
 
@@ -859,7 +897,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
             ThemeHelper.showInputSheet(
                 context = this,
                 title = if (isEdit) "修改自定义镜像源" else "添加自定义镜像源",
-                subtitle = "请输入 https:// 开头的 GitHub 文件加速前缀（保存后自动启用）",
+                subtitle = "请输入 https:// 开头的 GitHub 文件加速前缀，将自动加入下载竞速列表",
                 fields = listOf(
                     ThemeHelper.SheetInputField(
                         label = "HTTPS 镜像源地址",
@@ -868,7 +906,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                         singleLine = true
                     )
                 ),
-                positiveText = if (isEdit) "保存修改" else "添加并启用",
+                positiveText = if (isEdit) "保存修改" else "加入列表",
                 onSubmit = { vals ->
                     runCatching {
                         val saved = VoiceModelPluginStore.addOrUpdateCustomMirror(
@@ -879,29 +917,12 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                         refreshUi()
                         Toast.makeText(
                             this,
-                            "已启用镜像源：${saved.removePrefix("https://").trimEnd('/')}",
+                            "已加入竞速列表：${saved.removePrefix("https://").trimEnd('/')}",
                             Toast.LENGTH_SHORT
                         ).show()
                     }.onFailure {
                         Toast.makeText(this, it.message ?: "镜像源地址无效", Toast.LENGTH_SHORT).show()
                     }
-                }
-            )
-        }
-    }
-
-    private fun showManageCustomMirrorsSheet(customOptions: List<VoiceModelPluginStore.MirrorSourceOption>) {
-        showTrackedSheet {
-            ThemeHelper.showActionSheet(
-                context = this,
-                title = "管理自定义镜像源",
-                subtitle = "点击条目可修改地址或删除",
-                options = customOptions.map { opt ->
-                    ThemeHelper.SheetAction(
-                        title = opt.shortName,
-                        subtitle = opt.url,
-                        onClick = { showSingleCustomMirrorActionSheet(opt) }
-                    )
                 }
             )
         }
@@ -916,12 +937,12 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                 options = listOf(
                     ThemeHelper.SheetAction(
                         title = "修改镜像源地址",
-                        subtitle = "编辑后自动保存并启用",
+                        subtitle = "编辑后自动参与下载竞速",
                         onClick = { showAddOrEditCustomMirrorSheet(editOldUrl = opt.url) }
                     ),
                     ThemeHelper.SheetAction(
-                        title = "删除该镜像源",
-                        subtitle = "若当前正在使用将回退到默认推荐源",
+                        title = "从列表删除",
+                        subtitle = "移除该自定义镜像源",
                         isDangerous = true,
                         onClick = {
                             VoiceModelPluginStore.removeCustomMirror(this, opt.url)
@@ -948,7 +969,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                 }
                 "通话时按当前会话自动分配轻量前厅（默认兜底：$fallbackDesc）。Claude / Pi / Codex 优先用各自轻量模型，agy 自动复用本机最快轻源。"
             }
-            else -> "通话时自动复用电脑端轻量模型，无需单独配置"
+            else -> "通话时按当前会话自动分配前厅，无需单独配置"
         }
         showTrackedSheet {
             ThemeHelper.showActionSheet(
