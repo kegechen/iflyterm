@@ -1817,3 +1817,166 @@ func TestHookNotifyExtractsConvAndPostsLoopback(t *testing.T) {
 		t.Fatalf("expected third-party hook preserved after uninstall, got:\n%s", sAfterUninstall)
 	}
 }
+
+func TestPersistClearedTombstoneAcrossRestartAndHistoryClear(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", tmp)
+	t.Setenv("LOCALAPPDATA", tmp)
+	t.Setenv("XDG_STATE_HOME", tmp)
+	t.Setenv("IFLYTERM_STATE_DIR", filepath.Join(tmp, "state"))
+
+	oldConv := "23a4291a-6971-4f9b-a0f0-63ce3fb85fea"
+	newConv := "69d1293d-6052-4579-a02e-e03e2cd656c8"
+	sessionStart := time.Now().Add(-20 * time.Minute).Truncate(time.Second)
+
+	// 1. Persisting a cleared tombstone survives a full agyManager restart (loadBindings),
+	//    while normal non-cleared bindings still omit cleared_at.
+	mgr := newAgyManager()
+	mgr.setBinding(agyBinding{
+		WTPID:            39400,
+		AgentPID:         32376,
+		SessionStartedAt: sessionStart,
+		Provider:         providerAgy,
+		ConversationID:   oldConv,
+		Source:           "hook",
+		UpdatedAt:        sessionStart.Add(2 * time.Minute),
+	})
+	rawActive, err := os.ReadFile(mgr.bindingsFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawActive), "cleared_at") {
+		t.Fatalf("non-cleared persisted binding must omit cleared_at, got: %s", string(rawActive))
+	}
+
+	mgr.markTabCleared(39400)
+	mgrReloaded := newAgyManager()
+	mgrReloaded.mu.RLock()
+	reloaded, ok := mgrReloaded.bindingsByWT[39400]
+	mgrReloaded.mu.RUnlock()
+	if !ok || !reloaded.Cleared || reloaded.ConversationID != "" || reloaded.PrevConvID != oldConv || reloaded.ClearedAt.IsZero() {
+		t.Fatalf("cleared tombstone did not survive restart: ok=%v got=%+v", ok, reloaded)
+	}
+
+	// 2. history.jsonl /clear detection parses both ms/sec timestamps, skips non-reset lines,
+	//    and honors resume-and-continue when transcript ModTime is after clearAt + 2s.
+	clearTime := time.Now().Add(-5 * time.Minute).Truncate(time.Second)
+	oldTranscriptDir := filepath.Join(tmp, "brain", oldConv, ".system_generated", "logs")
+	if err := os.MkdirAll(oldTranscriptDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	oldTranscriptPath := filepath.Join(oldTranscriptDir, "transcript.jsonl")
+	if err := os.WriteFile(oldTranscriptPath, []byte("{\"step_index\":0,\"type\":\"user\",\"text\":\"hi\"}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	oldMod := clearTime.Add(-2 * time.Minute)
+	if err := os.Chtimes(oldTranscriptPath, oldMod, oldMod); err != nil {
+		t.Fatal(err)
+	}
+
+	histPath := filepath.Join(tmp, "history.jsonl")
+	histContent := strings.Join([]string{
+		`{"display":"hello world","timestamp":` + fmt.Sprintf("%d", oldMod.UnixMilli()) + `,"conversationId":"` + oldConv + `"}`,
+		`{"display":"/clear","timestamp":` + fmt.Sprintf("%d", clearTime.UnixMilli()) + `,"conversationId":"` + oldConv + `","type":"slash_command"}`,
+		`{"display":"/new","timestamp":` + fmt.Sprintf("%d", clearTime.Add(-time.Minute).Unix()) + `,"conversation_id":"` + newConv + `","type":"slash_command"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(histPath, []byte(histContent), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	clears := loadAgyHistoryClears()
+	if gotAt, ok := isAgyConvClearedByHistory(oldConv, oldMod, clears); !ok || !gotAt.Equal(clearTime) {
+		t.Fatalf("expected oldConv cleared at %v, got ok=%v at=%v", clearTime, ok, gotAt)
+	}
+	// If transcript was later modified strictly after clearTime + 2s (resumed & continued), not cleared.
+	if _, ok := isAgyConvClearedByHistory(oldConv, clearTime.Add(10*time.Second), clears); ok {
+		t.Fatalf("resumed conversation with newer transcript activity must not be reported as cleared")
+	}
+	// Non-agy providers must never match agy history.jsonl.
+	if _, ok := isAgyConvClearedByHistory("claude:"+oldConv, oldMod, clears); ok {
+		t.Fatalf("non-agy provider must not match agy history.jsonl")
+	}
+
+	// 3. markTabClearedFromHistory performs CAS on expectedConvID + expectedUpdatedAt and persists tombstone.
+	autoUpdated := clearTime.Add(3 * time.Minute)
+	mgr2 := newAgyManager()
+	mgr2.setBinding(agyBinding{
+		WTPID:            39401,
+		AgentPID:         32377,
+		SessionStartedAt: sessionStart,
+		Provider:         providerAgy,
+		ConversationID:   oldConv,
+		Source:           "auto",
+		UpdatedAt:        autoUpdated,
+	})
+	if _, ok := mgr2.markTabClearedFromHistory(39401, oldConv, autoUpdated.Add(-time.Second), clearTime); ok {
+		t.Fatalf("markTabClearedFromHistory must reject mismatched UpdatedAt")
+	}
+	cb, ok := mgr2.markTabClearedFromHistory(39401, oldConv, autoUpdated, clearTime)
+	if !ok || !cb.Cleared || cb.ConversationID != "" || cb.PrevConvID != oldConv || !cb.ClearedAt.Equal(clearTime) {
+		t.Fatalf("markTabClearedFromHistory unexpected result: ok=%v cb=%+v", ok, cb)
+	}
+	// Reloading after history-triggered clear keeps the tombstone at clearTime.
+	mgr3 := newAgyManager()
+	mgr3.mu.RLock()
+	reloaded2, ok := mgr3.bindingsByWT[39401]
+	mgr3.mu.RUnlock()
+	if !ok || !reloaded2.Cleared || reloaded2.PrevConvID != oldConv || !reloaded2.ClearedAt.Equal(clearTime) {
+		t.Fatalf("history-cleared tombstone not persisted: ok=%v got=%+v", ok, reloaded2)
+	}
+
+	// 4. shouldClearBindingByHistory protects newly started agy --resume inside an older tab,
+	//    and protects explicit manual/cmdline resume within 2s after /clear.
+	tabOldStart := clearTime.Add(-10 * time.Minute)
+	newAgentStart := clearTime.Add(5 * time.Minute)
+	resumedAutoBinding := agyBinding{
+		Source:         "auto",
+		UpdatedAt:      newAgentStart.Add(3 * time.Second),
+		AgentStartedAt: newAgentStart,
+	}
+	if shouldClearBindingByHistory(resumedAutoBinding, tabOldStart, newAgentStart, clearTime) {
+		t.Fatalf("newly started agy --resume in older tab must NOT be cleared by older /clear")
+	}
+	manualResumeSoon := agyBinding{
+		Source:    "manual",
+		UpdatedAt: clearTime.Add(500 * time.Millisecond),
+	}
+	if shouldClearBindingByHistory(manualResumeSoon, tabOldStart, tabOldStart, clearTime) {
+		t.Fatalf("explicit manual resume right after /clear must NOT be detached")
+	}
+	staleAutoAfterRestart := agyBinding{
+		Source:         "auto",
+		UpdatedAt:      clearTime.Add(7 * time.Minute),
+		AgentStartedAt: tabOldStart,
+	}
+	if !shouldClearBindingByHistory(staleAutoAfterRestart, tabOldStart, tabOldStart, clearTime) {
+		t.Fatalf("stale auto binding grafted onto already-cleared conv after restart MUST be cleared")
+	}
+
+	// 5. Tail-read (>256 KiB), oversized single trailing line, and file deletion cache invalidation.
+	paddingLine := `{"display":"` + strings.Repeat("x", 1024) + `","timestamp":1700000000000}` + "\n"
+	tailClearTime := time.Now().Add(-30 * time.Second).Truncate(time.Second)
+	tailLine := `{"display":"/clear","timestamp":` + fmt.Sprintf("%d", tailClearTime.UnixMilli()) + `,"conversationId":"` + newConv + `","type":"slash_command"}` + "\n"
+	bigHist := strings.Repeat(paddingLine, 300) + tailLine
+	if err := os.WriteFile(histPath, []byte(bigHist), 0600); err != nil {
+		t.Fatal(err)
+	}
+	bigClears := loadAgyHistoryClears()
+	if gotAt, ok := isAgyConvClearedByHistory(newConv, tailClearTime.Add(-time.Minute), bigClears); !ok || !gotAt.Equal(tailClearTime) {
+		t.Fatalf("expected >256KiB tail-read to find trailing /clear, got ok=%v at=%v", ok, gotAt)
+	}
+	// Oversized single trailing line (>256 KiB without newline) must return nil and cache cleanly.
+	if err := os.WriteFile(histPath, []byte(strings.Repeat("a", agyHistoryClearTailBytes+1024)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadAgyHistoryClears(); got != nil {
+		t.Fatalf("expected nil clears on oversized single line, got %+v", got)
+	}
+	// Deleting history.jsonl invalidates cache and returns nil.
+	if err := os.Remove(histPath); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadAgyHistoryClears(); got != nil {
+		t.Fatalf("expected nil clears after history.jsonl removal, got %+v", got)
+	}
+}

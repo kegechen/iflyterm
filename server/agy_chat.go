@@ -893,37 +893,125 @@ func summarizeLatestTopicTitle(items []AgyChatItem) string {
 	return ""
 }
 
+type persistedAgyBinding struct {
+	WTPID            uint32     `json:"wt_pid"`
+	AgyPID           uint32     `json:"agy_pid,omitempty"`
+	AgentPID         uint32     `json:"agent_pid,omitempty"`
+	AgentStartedAt   *time.Time `json:"agent_started_at,omitempty"`
+	SessionStartedAt *time.Time `json:"session_started_at,omitempty"`
+	Provider         string     `json:"provider,omitempty"`
+	ConversationID   string     `json:"conversation_id,omitempty"`
+	Source           string     `json:"source"`
+	RunState         string     `json:"run_state,omitempty"`
+	StateReason      string     `json:"state_reason,omitempty"`
+	UpdatedAt        time.Time  `json:"updated_at"`
+	Cleared          bool       `json:"cleared,omitempty"`
+	PrevConvID       string     `json:"prev_conv_id,omitempty"`
+	ClearedAt        *time.Time `json:"cleared_at,omitempty"`
+}
+
 func (m *agyManager) loadBindings() {
 	raw, err := os.ReadFile(m.bindingsFile())
 	if err != nil {
 		return
 	}
-	var list []agyBinding
+	var list []persistedAgyBinding
 	if json.Unmarshal(raw, &list) != nil {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, b := range list {
-		if b.WTPID != 0 && isValidConvID(b.ConversationID) {
+	for _, pb := range list {
+		if pb.WTPID == 0 {
+			continue
+		}
+		b := agyBinding{
+			WTPID:          pb.WTPID,
+			AgyPID:         pb.AgyPID,
+			AgentPID:       pb.AgentPID,
+			Provider:       pb.Provider,
+			ConversationID: pb.ConversationID,
+			Source:         pb.Source,
+			RunState:       pb.RunState,
+			StateReason:    pb.StateReason,
+			UpdatedAt:      pb.UpdatedAt,
+			Cleared:        pb.Cleared,
+			PrevConvID:     pb.PrevConvID,
+		}
+		if pb.AgentStartedAt != nil {
+			b.AgentStartedAt = *pb.AgentStartedAt
+		}
+		if pb.SessionStartedAt != nil {
+			b.SessionStartedAt = *pb.SessionStartedAt
+		}
+		if pb.ClearedAt != nil {
+			b.ClearedAt = *pb.ClearedAt
+		}
+		if b.Cleared {
+			if !b.ClearedAt.IsZero() && time.Since(b.ClearedAt) <= 7*24*time.Hour {
+				b.ConversationID = ""
+				if b.PrevConvID != "" && !isValidConvID(b.PrevConvID) {
+					b.PrevConvID = ""
+				}
+				if b.Source == "" {
+					b.Source = "clear"
+				}
+				m.bindingsByWT[b.WTPID] = b
+			}
+			continue
+		}
+		if isValidConvID(b.ConversationID) {
 			m.bindingsByWT[b.WTPID] = b
 		}
 	}
 }
 
-// persistBindings serializes the latest non-cleared bindings atomically outside m.mu.
+// persistBindings serializes active bindings and cleared tombstones atomically outside m.mu.
 // Lock hierarchy is strictly persistMu -> mu.RLock to prevent out-of-order writes and lock-held disk I/O.
 func (m *agyManager) persistBindings() {
 	m.persistMu.Lock()
 	defer m.persistMu.Unlock()
 
 	m.mu.RLock()
-	list := make([]agyBinding, 0, len(m.bindingsByWT))
+	list := make([]persistedAgyBinding, 0, len(m.bindingsByWT))
 	for _, b := range m.bindingsByWT {
-		if b.Cleared || !isValidConvID(b.ConversationID) {
+		if b.WTPID == 0 {
 			continue
 		}
-		list = append(list, b)
+		if b.Cleared {
+			if b.ClearedAt.IsZero() {
+				continue
+			}
+		} else if !isValidConvID(b.ConversationID) {
+			continue
+		}
+		pb := persistedAgyBinding{
+			WTPID:          b.WTPID,
+			AgyPID:         b.AgyPID,
+			AgentPID:       b.AgentPID,
+			Provider:       b.Provider,
+			ConversationID: b.ConversationID,
+			Source:         b.Source,
+			RunState:       b.RunState,
+			StateReason:    b.StateReason,
+			UpdatedAt:      b.UpdatedAt,
+		}
+		if !b.AgentStartedAt.IsZero() {
+			ts := b.AgentStartedAt
+			pb.AgentStartedAt = &ts
+		}
+		if !b.SessionStartedAt.IsZero() {
+			ts := b.SessionStartedAt
+			pb.SessionStartedAt = &ts
+		}
+		if b.Cleared {
+			pb.ConversationID = ""
+			pb.Cleared = true
+			pb.PrevConvID = b.PrevConvID
+			ts := b.ClearedAt
+			pb.ClearedAt = &ts
+		}
+		list = append(list, pb)
 	}
 	m.mu.RUnlock()
 
@@ -1489,6 +1577,7 @@ func (m *agyManager) backfillClearedAgent(wtPID uint32, expectedClearedAt time.T
 	agentStart := queryProcessStartTime(agentPID)
 	now := time.Now()
 	m.mu.Lock()
+	updated := false
 	cur, ok := m.bindingsByWT[wtPID]
 	if ok && cur.Cleared && cur.ClearedAt.Equal(expectedClearedAt) && cur.AgentPID == 0 {
 		cur.AgentPID = agentPID
@@ -1500,8 +1589,12 @@ func (m *agyManager) backfillClearedAgent(wtPID uint32, expectedClearedAt time.T
 			cur.Provider = provider
 		}
 		m.bindingsByWT[wtPID] = cur
+		updated = true
 	}
 	m.mu.Unlock()
+	if updated {
+		m.persistBindings()
+	}
 }
 
 func (m *agyManager) deleteBindingIfStale(
@@ -1743,6 +1836,263 @@ func (m *agyManager) markTabCleared(wtPID uint32) {
 	m.persistBindings()
 	invalidateDiscoverCache()
 	m.notify()
+}
+
+// markTabClearedFromHistory atomically transitions an active binding into a cleared tombstone
+// when agy's history.jsonl records a /clear (/new, /reset) on the bound conversation.
+// Uses expectedConvID + expectedUpdatedAt CAS so concurrent newer hooks/clears are never clobbered.
+func (m *agyManager) markTabClearedFromHistory(wtPID uint32, expectedConvID string, expectedUpdatedAt time.Time, clearAt time.Time) (agyBinding, bool) {
+	if wtPID == 0 || expectedConvID == "" || clearAt.IsZero() {
+		return agyBinding{}, false
+	}
+	now := time.Now()
+	if clearAt.After(now) {
+		clearAt = now
+	}
+	liveStart := lookupLiveSessionStart(wtPID)
+	m.mu.Lock()
+	prev, ok := m.bindingsByWT[wtPID]
+	if !ok || prev.Cleared || prev.ConversationID != expectedConvID || !prev.UpdatedAt.Equal(expectedUpdatedAt) || !sameSessionStart(prev.SessionStartedAt, liveStart) {
+		m.mu.Unlock()
+		return agyBinding{}, false
+	}
+	sessionStart := liveStart
+	if sessionStart.IsZero() {
+		sessionStart = prev.SessionStartedAt
+	}
+	prov := prev.Provider
+	if prov == "" {
+		prov, _ = splitConvID(expectedConvID)
+	}
+	cleared := agyBinding{
+		WTPID:            wtPID,
+		AgyPID:           prev.AgyPID,
+		AgentPID:         prev.AgentPID,
+		AgentStartedAt:   prev.AgentStartedAt,
+		SessionStartedAt: sessionStart,
+		Provider:         prov,
+		ConversationID:   "",
+		Source:           "clear",
+		RunState:         "idle",
+		UpdatedAt:        now,
+		Cleared:          true,
+		PrevConvID:       expectedConvID,
+		ClearedAt:        clearAt,
+	}
+	m.bindingsByWT[wtPID] = cleared
+	delete(m.lastFreshScanAt, wtPID)
+	delete(m.lastInputAt, wtPID)
+	delete(m.retryExhaustedByWT, wtPID)
+	delete(m.retrySyncAtByWT, wtPID)
+	onClear := m.onTabCleared
+	m.mu.Unlock()
+	if m.dismissed != nil {
+		m.dismissed.Clear(expectedConvID, wtPID)
+	}
+	if onClear != nil {
+		onClear(wtPID)
+	}
+	m.persistBindings()
+	invalidateDiscoverCache()
+	m.notify()
+	return cleared, true
+}
+
+const agyHistoryClearTailBytes = 256 * 1024
+
+var (
+	agyHistoryClearMu    sync.Mutex
+	agyHistoryClearCache struct {
+		path    string
+		size    int64
+		modNano int64
+		clears  map[string]time.Time
+	}
+)
+
+// loadAgyHistoryClears reads the tail of ~/.gemini/antigravity-cli/history.jsonl (cached by stat)
+// and returns the latest /clear (/new, /reset) timestamp recorded per Agy conversation ID.
+func loadAgyHistoryClears() map[string]time.Time {
+	appDir := strings.TrimSpace(agyAppDataDir())
+	if appDir == "" {
+		return nil
+	}
+	path := filepath.Join(appDir, "history.jsonl")
+	fi, err := os.Stat(path)
+	if err != nil || fi.IsDir() || fi.Size() <= 0 {
+		agyHistoryClearMu.Lock()
+		if agyHistoryClearCache.path == path {
+			agyHistoryClearCache.path = ""
+			agyHistoryClearCache.size = 0
+			agyHistoryClearCache.modNano = 0
+			agyHistoryClearCache.clears = nil
+		}
+		agyHistoryClearMu.Unlock()
+		return nil
+	}
+	size := fi.Size()
+	modNano := fi.ModTime().UnixNano()
+
+	agyHistoryClearMu.Lock()
+	if agyHistoryClearCache.path == path &&
+		agyHistoryClearCache.size == size &&
+		agyHistoryClearCache.modNano == modNano {
+		cached := agyHistoryClearCache.clears
+		agyHistoryClearMu.Unlock()
+		return cached
+	}
+	agyHistoryClearMu.Unlock()
+
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+
+	offset := int64(0)
+	if size > agyHistoryClearTailBytes {
+		offset = size - agyHistoryClearTailBytes
+		if _, serr := f.Seek(offset, io.SeekStart); serr != nil {
+			return nil
+		}
+	}
+	buf, err := io.ReadAll(io.LimitReader(f, agyHistoryClearTailBytes+1))
+	if err != nil {
+		return nil
+	}
+	if offset > 0 {
+		if nl := bytes.IndexByte(buf, '\n'); nl >= 0 {
+			buf = buf[nl+1:]
+		} else {
+			// Single oversized trailing line (>256 KiB without newline): cache nil to avoid re-reading every poll.
+			if int64(len(buf)) >= agyHistoryClearTailBytes {
+				agyHistoryClearMu.Lock()
+				agyHistoryClearCache.path = path
+				agyHistoryClearCache.size = size
+				agyHistoryClearCache.modNano = modNano
+				agyHistoryClearCache.clears = nil
+				agyHistoryClearMu.Unlock()
+			}
+			return nil
+		}
+	}
+
+	var clears map[string]time.Time
+	for len(buf) > 0 {
+		var line []byte
+		if nl := bytes.IndexByte(buf, '\n'); nl >= 0 {
+			line = buf[:nl]
+			buf = buf[nl+1:]
+		} else {
+			line = buf
+			buf = nil
+		}
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		// Fast path: skip ordinary chat history lines that cannot be a reset slash command.
+		if !bytes.Contains(line, []byte("/")) {
+			continue
+		}
+		var rec struct {
+			Display        string `json:"display"`
+			Timestamp      int64  `json:"timestamp"`
+			ConversationID string `json:"conversationId"`
+			ConvIDSnake    string `json:"conversation_id"`
+			Type           string `json:"type"`
+		}
+		if json.Unmarshal(line, &rec) != nil {
+			continue
+		}
+		if rec.Type != "" && rec.Type != "slash_command" {
+			continue
+		}
+		if !isResetConversationCommand(rec.Display) || rec.Timestamp <= 0 {
+			continue
+		}
+		cid := strings.TrimSpace(rec.ConversationID)
+		if cid == "" {
+			cid = strings.TrimSpace(rec.ConvIDSnake)
+		}
+		if !isValidConvID(cid) {
+			continue
+		}
+		var ts time.Time
+		if rec.Timestamp < 1e11 {
+			ts = time.Unix(rec.Timestamp, 0)
+		} else {
+			ts = time.UnixMilli(rec.Timestamp)
+		}
+		if clears == nil {
+			clears = make(map[string]time.Time)
+		}
+		if prev, ok := clears[cid]; !ok || ts.After(prev) {
+			clears[cid] = ts
+		}
+	}
+
+	agyHistoryClearMu.Lock()
+	agyHistoryClearCache.path = path
+	agyHistoryClearCache.size = size
+	agyHistoryClearCache.modNano = modNano
+	agyHistoryClearCache.clears = clears
+	agyHistoryClearMu.Unlock()
+	return clears
+}
+
+// isAgyConvClearedByHistory reports whether agy's history.jsonl records a reset command
+// (/clear, /new, /reset) on convID after its last transcript write (2s flush tolerance).
+func isAgyConvClearedByHistory(convID string, convMod time.Time, historyClears map[string]time.Time) (time.Time, bool) {
+	if len(historyClears) == 0 || convID == "" {
+		return time.Time{}, false
+	}
+	if prov, _ := splitConvID(convID); prov != providerAgy {
+		return time.Time{}, false
+	}
+	clearAt, ok := historyClears[convID]
+	if !ok || clearAt.IsZero() {
+		return time.Time{}, false
+	}
+	if convMod.IsZero() {
+		if fi, err := os.Stat(agyTranscriptPath(convID)); err == nil {
+			convMod = fi.ModTime()
+		}
+	}
+	if !convMod.IsZero() && convMod.After(clearAt.Add(2*time.Second)) {
+		return time.Time{}, false
+	}
+	return clearAt, true
+}
+
+// shouldClearBindingByHistory reports whether an existing active binding should be detached
+// because agy's history.jsonl recorded a /clear on that conversation at clearAt.
+func shouldClearBindingByHistory(b agyBinding, tabStart, agentStart, clearAt time.Time) bool {
+	if clearAt.IsZero() {
+		return false
+	}
+	// Explicit manual/cmdline binds only clear on strictly newer /clear events so an immediate
+	// /resume right after /clear is never mistakenly detached.
+	if b.Source == "manual" || b.Source == "cmdline" {
+		return clearAt.After(b.UpdatedAt)
+	}
+	if clearAt.After(b.UpdatedAt.Add(-2 * time.Second)) {
+		return true
+	}
+	if b.Source == "auto" {
+		effectiveStart := tabStart
+		effAgentStart := agentStart
+		if effAgentStart.IsZero() {
+			effAgentStart = b.AgentStartedAt
+		}
+		if !effAgentStart.IsZero() && effAgentStart.After(effectiveStart) {
+			effectiveStart = effAgentStart
+		}
+		if effectiveStart.IsZero() || !clearAt.Before(effectiveStart.Add(-5*time.Second)) {
+			return true
+		}
+	}
+	return false
 }
 
 var (
@@ -3227,11 +3577,15 @@ func (m *agyManager) tryBindFreshAfterClear(wtPID uint32, b agyBinding) (string,
 	}
 	invalidateDiscoverCache()
 	discovered := discoverAllSessions(40)
+	historyClears := loadAgyHistoryClears()
 	for _, d := range discovered {
 		if d.ConvID == b.PrevConvID || usedConvs[d.ConvID] || isSubagentTranscript(d.ConvID) {
 			continue
 		}
 		if !d.Info.ModTime().After(b.ClearedAt) {
+			continue
+		}
+		if clearAt, clearedByHist := isAgyConvClearedByHistory(d.ConvID, d.Info.ModTime(), historyClears); clearedByHist && clearAt.After(b.ClearedAt) {
 			continue
 		}
 		if !isConversationCreatedSince(d.ConvID, d.Path, d.Info, b.ClearedAt) {
@@ -3519,7 +3873,7 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 				prunedPIDs = append(prunedPIDs, pid)
 				pruned = true
 			}
-		} else if b.Cleared || deadPIDs[pid] || time.Since(b.UpdatedAt) > 24*time.Hour {
+		} else if deadPIDs[pid] || (b.Cleared && time.Since(b.ClearedAt) > 24*time.Hour) || (!b.Cleared && time.Since(b.UpdatedAt) > 24*time.Hour) {
 			delete(m.bindingsByWT, pid)
 			delete(m.lastFreshScanAt, pid)
 			delete(m.lastInputAt, pid)
@@ -3559,6 +3913,7 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 		cmdLine          string
 	}
 	var clearedTabs []clearedPending
+	historyClears := loadAgyHistoryClears()
 
 	// Pass 1: apply deterministic bindings (cmdline / hook / manual) and populate usedConvs first,
 	// so cleared tabs in Pass 2 can never hijack an active conversation bound to a later tab.
@@ -3675,6 +4030,18 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 				// Cleared/restarted CLI has exited back to plain shell (or launch timed out).
 				m.deleteBindingIfStale(info.PID, true, "", b.AgentPID, b.ClearedAt)
 				sameClearedProc = false
+			}
+		}
+
+		if savedValid {
+			if clearAt, clearedByHist := isAgyConvClearedByHistory(b.ConversationID, convModByID[b.ConversationID], historyClears); clearedByHist {
+				if shouldClearBindingByHistory(b, info.StartedAt, agentStart, clearAt) {
+					if cb, ok := m.markTabClearedFromHistory(info.PID, b.ConversationID, b.UpdatedAt, clearAt); ok {
+						b = cb
+						savedValid = false
+						sameClearedProc = true
+					}
+				}
 			}
 		}
 
@@ -3884,6 +4251,9 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 			}
 			if mt, ok := convModByID[c.ConversationID]; ok && mt.After(b.ClearedAt) &&
 				(allowResumedHistory || isConversationCreatedSince(c.ConversationID, convPathByID[c.ConversationID], convInfoByID[c.ConversationID], b.ClearedAt)) {
+				if clearAt, clearedByHist := isAgyConvClearedByHistory(c.ConversationID, mt, historyClears); clearedByHist && clearAt.After(b.ClearedAt) {
+					continue
+				}
 				if m.bindIfStillCleared(tab.WTPID, b.ClearedAt, agyBinding{
 					WTPID:            tab.WTPID,
 					AgyPID:           b.AgyPID,
@@ -3944,6 +4314,9 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 			}
 			mt, ok := convModByID[c.ConversationID]
 			if !ok || !mt.After(minModTime) {
+				continue
+			}
+			if clearAt, clearedByHist := isAgyConvClearedByHistory(c.ConversationID, mt, historyClears); clearedByHist && clearAt.After(minModTime) {
 				continue
 			}
 			// minModTime already includes a 5s tolerance; compare directly without double-subtracting.
