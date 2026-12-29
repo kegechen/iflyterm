@@ -40,9 +40,21 @@ data class VoiceConciergeStatus(
     val enabled: Boolean,
     val apiBaseHost: String,
     val model: String,
+    val apiFormat: String = "openai",
     val provider: String = "",
     val noKey: Boolean,
     val activeSessions: Int
+)
+
+data class VoiceAgentProfileInfo(
+    val source: String,
+    val label: String,
+    val apiFormat: String,
+    val model: String,
+    val provider: String,
+    val hostLabel: String,
+    val available: Boolean,
+    val reason: String
 )
 
 data class VoicePendingDispatch(
@@ -1189,25 +1201,59 @@ class AgyApiClient(
             enabled = obj.optBoolean("enabled", false),
             apiBaseHost = obj.optString("api_base_host", ""),
             model = obj.optString("model", ""),
+            apiFormat = obj.optString("api_format", "openai"),
             provider = obj.optString("provider", ""),
             noKey = obj.optBoolean("no_key", false),
             activeSessions = obj.optInt("active_voice_sessions", 0)
         )
     }
 
-    fun importVoiceConfigFromPi(provider: String = "", model: String = ""): VoiceConciergeStatus {
+    fun fetchVoiceAgentProfiles(): List<VoiceAgentProfileInfo> {
+        val tag = hostTagProvider()
+        val base = requireBaseUrl()
+        val req = newReq("$base/api/voice/agent-profiles", tag).get().build()
+        val raw = client.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}: ${body.take(200)}")
+            }
+            body
+        }
+        val arr = JSONObject(raw).optJSONArray("profiles") ?: JSONArray()
+        val out = ArrayList<VoiceAgentProfileInfo>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            out.add(
+                VoiceAgentProfileInfo(
+                    source = o.optString("source", ""),
+                    label = o.optString("label", ""),
+                    apiFormat = o.optString("api_format", ""),
+                    model = o.optString("model", ""),
+                    provider = o.optString("provider", ""),
+                    hostLabel = o.optString("host_label", ""),
+                    available = o.optBoolean("available", false),
+                    reason = o.optString("reason", "")
+                )
+            )
+        }
+        return out
+    }
+
+    fun importVoiceConfigFromAgent(source: String = "auto", provider: String = "", model: String = ""): VoiceConciergeStatus {
         val tag = hostTagProvider()
         val base = requireBaseUrl()
         val body = JSONObject().apply {
+            if (source.isNotBlank()) put("source", source)
             if (provider.isNotBlank()) put("provider", provider)
             if (model.isNotBlank()) put("model", model)
         }
-        val raw = postJson("$base/api/voice/import-pi", body, tag)
+        val raw = postJson("$base/api/voice/import-agent", body, tag)
         val obj = JSONObject(raw)
         return VoiceConciergeStatus(
             enabled = obj.optBoolean("ok", false),
             apiBaseHost = obj.optString("api_base_host", ""),
             model = obj.optString("model", ""),
+            apiFormat = obj.optString("api_format", "openai"),
             provider = obj.optString("provider", ""),
             noKey = false,
             activeSessions = 0

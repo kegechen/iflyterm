@@ -101,15 +101,15 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         importPiRow.addView(MaterialButton(this).apply {
-            text = "⚡ 一键导入电脑 pi DeepSeek 配置"
-            setOnClickListener { triggerImportFromPi() }
+            text = "⚡ 一键导入电脑 Agent 配置 (pi / Claude / Codex)"
+            setOnClickListener { showImportAgentPicker() }
         }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         root.addView(importPiRow, lp(top = 8))
 
         root.addView(MaterialButton(this).apply {
-            text = "复制 PC 端启动命令（自动读 pi 配置）"
+            text = "复制 PC 端启动命令（自动读本机 Agent 配置）"
             setOnClickListener {
-                val cmd = "iflyterm web --port 7691 --allow-lan --voice-from-pi"
+                val cmd = "iflyterm web --port 7691 --allow-lan --voice-from-agent auto"
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("iflyterm-voice-cmd", cmd))
                 Toast.makeText(this@VoicePluginSettingsActivity, "已复制命令（无明文 Key）", Toast.LENGTH_SHORT).show()
@@ -210,16 +210,51 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    private fun triggerImportFromPi() {
-        pcStatusText.text = "正在从电脑 ~/.pi/agent/models.json 导入 DeepSeek 配置..."
+    private fun showImportAgentPicker() {
+        pcStatusText.text = "正在扫描电脑上可用的 Agent 配置源（pi / Claude / Codex）..."
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching { AgyChatApp.instance.api.fetchVoiceAgentProfiles() }
+            }
+            res.onFailure { e ->
+                pcStatusText.text = "⚠ 扫描配置源失败：${e.message ?: "请先连接 POC 服务端"}"
+                Toast.makeText(this@VoicePluginSettingsActivity, "扫描失败：${e.message}", Toast.LENGTH_LONG).show()
+            }.onSuccess { profiles ->
+                val available = profiles.filter { it.available }
+                if (available.isEmpty()) {
+                    val reasons = profiles.joinToString("\n") { "• ${it.label}：${it.reason}" }
+                    AlertDialog.Builder(this@VoicePluginSettingsActivity)
+                        .setTitle("未检测到可直接导入的 Agent 配置")
+                        .setMessage(reasons.ifBlank { "未发现可用的 pi / Claude / Codex 配置文件。" })
+                        .setPositiveButton("知道了", null)
+                        .show()
+                    refreshPcStatus()
+                    return@onSuccess
+                }
+                val labels = available.map { p ->
+                    "${p.label}\n模型：${p.model} · 目标：${p.hostLabel}"
+                }.toTypedArray()
+                AlertDialog.Builder(this@VoicePluginSettingsActivity)
+                    .setTitle("选择要一键导入的电脑端 Agent 配置")
+                    .setItems(labels) { _, which ->
+                        triggerImportFromAgent(available[which].source)
+                    }
+                    .setNegativeButton("取消") { _, _ -> refreshPcStatus() }
+                    .show()
+            }
+        }
+    }
+
+    private fun triggerImportFromAgent(source: String) {
+        pcStatusText.text = "正在导入电脑端 $source 配置（全程脱敏，不回传 URL/Key）..."
         scope.launch {
             val result = withContext(Dispatchers.IO) {
-                runCatching { AgyChatApp.instance.api.importVoiceConfigFromPi() }
+                runCatching { AgyChatApp.instance.api.importVoiceConfigFromAgent(source = source) }
             }
             result.onSuccess { st ->
                 val prov = if (st.provider.isNotBlank()) " (${st.provider})" else ""
-                pcStatusText.text = "✅ 已一键导入电脑 pi 配置并热加载生效\n模型：${st.model}$prov · 目标：${st.apiBaseHost}"
-                Toast.makeText(this@VoicePluginSettingsActivity, "已一键导入 pi DeepSeek 配置", Toast.LENGTH_SHORT).show()
+                pcStatusText.text = "✅ 已一键导入电脑端配置并热加载生效\n模型：${st.model}$prov · 协议：${st.apiFormat} · 目标：${st.apiBaseHost}"
+                Toast.makeText(this@VoicePluginSettingsActivity, "已一键导入 $source 配置", Toast.LENGTH_SHORT).show()
             }.onFailure { e ->
                 pcStatusText.text = "⚠ 一键导入失败：${e.message ?: "请先连接 POC 服务端"}"
                 Toast.makeText(this@VoicePluginSettingsActivity, "导入失败：${e.message}", Toast.LENGTH_LONG).show()
@@ -234,9 +269,9 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                     val st = AgyChatApp.instance.api.fetchVoiceStatus()
                     if (st.enabled) {
                         val prov = if (st.provider.isNotBlank()) " · 来源：${st.provider}" else ""
-                        "✅ PC 端语音前厅已就绪\n模型：${st.model}$prov · 目标：${st.apiBaseHost}"
+                        "✅ PC 端语音前厅已就绪\n模型：${st.model}$prov · 协议：${st.apiFormat} · 目标：${st.apiBaseHost}"
                     } else {
-                        "⚠ PC 端尚未启用语音前厅\n可点击上方「⚡ 一键导入电脑 pi DeepSeek 配置」直接同步 pi 配置。"
+                        "⚠ PC 端尚未启用语音前厅\n可点击上方「⚡ 一键导入电脑 Agent 配置」直接同步 pi / Claude / Codex 配置。"
                     }
                 }.getOrElse { e ->
                     "⚠ 暂未连接到 PC 端（${e.message ?: "请先配对并连接主机"}）\n端侧开源模型仍可提前下载安装。"

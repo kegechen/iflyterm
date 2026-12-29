@@ -79,15 +79,17 @@ type VoiceCLIFlags struct {
 	ConfigPath string
 	NoKey      bool
 	FromPi     bool
+	FromAgent  string // "" | "auto" | "pi" | "claude" | "codex"
 	PiProvider string
 }
 
 type voiceFileConfig struct {
-	APIBase  string `json:"api_base,omitempty"`
-	Model    string `json:"model,omitempty"`
-	APIKey   string `json:"api_key,omitempty"`
-	NoKey    bool   `json:"no_key,omitempty"`
-	Provider string `json:"provider,omitempty"`
+	APIBase   string `json:"api_base,omitempty"`
+	Model     string `json:"model,omitempty"`
+	APIKey    string `json:"api_key,omitempty"`
+	APIFormat string `json:"api_format,omitempty"` // "openai" | "anthropic"
+	NoKey     bool   `json:"no_key,omitempty"`
+	Provider  string `json:"provider,omitempty"`
 }
 
 // VoiceConfig is the resolved, validated runtime configuration for voice concierge.
@@ -96,6 +98,7 @@ type VoiceConfig struct {
 	APIBase     string
 	APIBaseHost string
 	Model       string
+	APIFormat   string // "openai" | "anthropic"
 	Provider    string
 	APIKey      string
 	NoKey       bool
@@ -122,12 +125,16 @@ func loadVoiceConfig(flags VoiceCLIFlags, getenv func(string) string) (VoiceConf
 	if cfgPath == "" {
 		cfgPath = filepath.Join(stateRootDir(), "voice.json")
 	}
-	if flags.FromPi {
-		piCfg, perr := readVoiceConfigFromPi("", flags.PiProvider, flags.Model)
-		if perr != nil {
-			return VoiceConfig{}, perr
+	agentSource := strings.TrimSpace(flags.FromAgent)
+	if agentSource == "" && flags.FromPi {
+		agentSource = "pi"
+	}
+	if agentSource != "" {
+		agCfg, aerr := readVoiceConfigFromAgent(agentSource, flags.PiProvider, flags.Model)
+		if aerr != nil {
+			return VoiceConfig{}, aerr
 		}
-		fileCfg = piCfg
+		fileCfg = agCfg
 	} else if raw, err := os.ReadFile(cfgPath); err == nil && len(bytes.TrimSpace(raw)) > 0 {
 		if err := json.Unmarshal(raw, &fileCfg); err != nil {
 			return VoiceConfig{}, fmt.Errorf("解析语音配置文件 %s 失败: %w", cfgPath, err)
@@ -196,11 +203,17 @@ func loadVoiceConfig(flags VoiceCLIFlags, getenv func(string) string) (VoiceConf
 		return VoiceConfig{}, err
 	}
 
+	apiFormat := strings.ToLower(strings.TrimSpace(fileCfg.APIFormat))
+	if apiFormat != "anthropic" {
+		apiFormat = "openai"
+	}
+
 	return VoiceConfig{
 		Enabled:     true,
 		APIBase:     apiBase,
 		APIBaseHost: redactVoiceHostLabel(parsedURL),
 		Model:       model,
+		APIFormat:   apiFormat,
 		Provider:    fileCfg.Provider,
 		APIKey:      apiKey,
 		NoKey:       noKey,
@@ -330,11 +343,12 @@ func readVoiceConfigFromPi(customPath, preferredProvider, preferredModel string)
 		return voiceFileConfig{}, err
 	}
 	return voiceFileConfig{
-		APIBase:  chosenBase,
-		Model:    chosenModel,
-		APIKey:   chosenKey,
-		NoKey:    chosenKey == "",
-		Provider: "pi:" + chosenProv,
+		APIBase:   chosenBase,
+		Model:     chosenModel,
+		APIKey:    chosenKey,
+		APIFormat: "openai",
+		NoKey:     chosenKey == "",
+		Provider:  "pi:" + chosenProv,
 	}, nil
 }
 
@@ -353,12 +367,28 @@ func saveVoiceConfigFile(cfgPath string, fc voiceFileConfig) error {
 func runVoiceCLI(args []string) int {
 	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
 		fmt.Println("用法:")
-		fmt.Println("  iflyterm voice import-pi [--provider <名>] [--model <模型ID>]  从 ~/.pi/agent/models.json 一键导入 DeepSeek 配置到 voice.json（不回显 URL 与 Key）")
-		fmt.Println("  iflyterm voice status                                          查看当前语音前厅脱敏配置状态")
+		fmt.Println("  iflyterm voice sources                                                  扫描本机可用 Agent 配置源（pi/claude/codex，全程脱敏）")
+		fmt.Println("  iflyterm voice import [auto|pi|claude|codex] [--model <模型ID>]         一键从本机 Agent 配置导入到 voice.json（不回显 URL 与 Key）")
+		fmt.Println("  iflyterm voice import-pi [--provider <名>] [--model <模型ID>]           import pi 的兼容别名")
+		fmt.Println("  iflyterm voice status                                                   查看当前语音前厅脱敏配置状态")
 		return 0
 	}
 	switch args[0] {
-	case "import-pi":
+	case "sources":
+		profiles := discoverVoiceAgentProfiles()
+		for _, p := range profiles {
+			if p.Available {
+				fmt.Printf("  [可用] %-7s model=%s format=%s target=%s\n", p.Source, p.Model, p.APIFormat, p.HostLabel)
+			} else {
+				fmt.Printf("  [跳过] %-7s (%s)\n", p.Source, p.Reason)
+			}
+		}
+		return 0
+	case "import", "import-pi":
+		source := "auto"
+		if args[0] == "import-pi" {
+			source = "pi"
+		}
 		var prov, model string
 		for i := 1; i < len(args); i++ {
 			switch args[i] {
@@ -372,9 +402,13 @@ func runVoiceCLI(args []string) int {
 					model = args[i+1]
 					i++
 				}
+			default:
+				if !strings.HasPrefix(args[i], "-") && args[0] == "import" && source == "auto" {
+					source = args[i]
+				}
 			}
 		}
-		fc, err := readVoiceConfigFromPi("", prov, model)
+		fc, err := readVoiceConfigFromAgent(source, prov, model)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[voice] 导入失败: %v\n", err)
 			return 1
@@ -383,7 +417,7 @@ func runVoiceCLI(args []string) int {
 			fmt.Fprintf(os.Stderr, "[voice] 写入 voice.json 失败: %v\n", err)
 			return 1
 		}
-		fmt.Printf("[voice] 已从 pi 配置成功导入语音前厅（来源=%s，模型=%s；URL 与 Key 已安全写入受保护的 voice.json）\n", fc.Provider, fc.Model)
+		fmt.Printf("[voice] 已从本机 Agent 配置成功导入语音前厅（来源=%s，协议=%s，模型=%s；URL 与 Key 已安全写入受保护的 voice.json）\n", fc.Provider, fc.APIFormat, fc.Model)
 		return 0
 	case "status":
 		cfg, err := loadVoiceConfig(VoiceCLIFlags{}, os.Getenv)
@@ -392,10 +426,10 @@ func runVoiceCLI(args []string) int {
 			return 1
 		}
 		if !cfg.Enabled {
-			fmt.Println("[voice] 语音前厅未配置（可运行 `iflyterm voice import-pi` 一键导入 pi 的 DeepSeek 配置）")
+			fmt.Println("[voice] 语音前厅未配置（可运行 `iflyterm voice import` 一键从 pi / claude / codex 导入）")
 			return 0
 		}
-		fmt.Printf("[voice] 已就绪：model=%s provider=%s target=%s\n", cfg.Model, cfg.Provider, cfg.APIBaseHost)
+		fmt.Printf("[voice] 已就绪：model=%s format=%s provider=%s target=%s\n", cfg.Model, cfg.APIFormat, cfg.Provider, cfg.APIBaseHost)
 		return 0
 	default:
 		fmt.Fprintf(os.Stderr, "未知 voice 子命令: %s\n", args[0])
@@ -732,66 +766,97 @@ func (vc *voiceConciergeManager) registerRoutes(
 			"enabled":               cfg.Enabled,
 			"api_base_host":         cfg.APIBaseHost,
 			"model":                 cfg.Model,
+			"api_format":            cfg.APIFormat,
 			"provider":              cfg.Provider,
 			"no_key":                cfg.NoKey,
 			"active_voice_sessions": activeCount,
 		})
 	})
 
-	// One-click import of DeepSeek credentials from local ~/.pi/agent/models.json into stateDir/voice.json.
-	// Never returns URL or API key to client.
-	mux.HandleFunc("/api/voice/import-pi", func(w http.ResponseWriter, r *http.Request) {
+	// List redacted locally discoverable agent CLI config profiles (pi / claude / codex / agy).
+	mux.HandleFunc("/api/voice/agent-profiles", func(w http.ResponseWriter, r *http.Request) {
 		if !checkAuth(w, r) {
 			return
 		}
-		if r.Method != http.MethodPost {
-			http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		if r.Method != http.MethodGet {
+			http.Error(w, "GET only", http.StatusMethodNotAllowed)
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, 4096)
-		var req struct {
-			Provider string `json:"provider"`
-			Model    string `json:"model"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		fc, err := readVoiceConfigFromPi("", req.Provider, req.Model)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		parsedURL, err := validateVoiceBaseURL(fc.APIBase, fc.NoKey)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		if strings.EqualFold(parsedURL.Scheme, "http") {
-			if pNum, perr := strconv.Atoi(parsedURL.Port()); perr != nil || vc.isBlockedLoopbackPort(uint16(pNum)) {
-				http.Error(w, "拒绝导入指向 iFlyTerm 内部端口的地址", http.StatusBadRequest)
-				return
-			}
-		}
-		if err := saveVoiceConfigFile("", fc); err != nil {
-			http.Error(w, "保存 voice.json 失败", http.StatusInternalServerError)
-			return
-		}
-		vc.updateConfig(VoiceConfig{
-			Enabled:     true,
-			APIBase:     fc.APIBase,
-			APIBaseHost: redactVoiceHostLabel(parsedURL),
-			Model:       fc.Model,
-			Provider:    fc.Provider,
-			APIKey:      fc.APIKey,
-			NoKey:       fc.NoKey,
-		})
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"ok":            true,
-			"model":         fc.Model,
-			"provider":      fc.Provider,
-			"api_base_host": redactVoiceHostLabel(parsedURL),
+			"profiles": discoverVoiceAgentProfiles(),
 		})
 	})
+
+	handleImportAgent := func(defaultSource string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if !checkAuth(w, r) {
+				return
+			}
+			if r.Method != http.MethodPost {
+				http.Error(w, "POST only", http.StatusMethodNotAllowed)
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, 4096)
+			var req struct {
+				Source   string `json:"source"`
+				Provider string `json:"provider"`
+				Model    string `json:"model"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			src := strings.TrimSpace(req.Source)
+			if src == "" {
+				src = defaultSource
+			}
+			fc, err := readVoiceConfigFromAgent(src, req.Provider, req.Model)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			parsedURL, err := validateVoiceBaseURL(fc.APIBase, fc.NoKey)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if strings.EqualFold(parsedURL.Scheme, "http") {
+				if pNum, perr := strconv.Atoi(parsedURL.Port()); perr != nil || vc.isBlockedLoopbackPort(uint16(pNum)) {
+					http.Error(w, "拒绝导入指向 iFlyTerm 内部端口的地址", http.StatusBadRequest)
+					return
+				}
+			}
+			if err := saveVoiceConfigFile("", fc); err != nil {
+				http.Error(w, "保存 voice.json 失败", http.StatusInternalServerError)
+				return
+			}
+			apiFmt := fc.APIFormat
+			if apiFmt != "anthropic" {
+				apiFmt = "openai"
+			}
+			vc.updateConfig(VoiceConfig{
+				Enabled:     true,
+				APIBase:     fc.APIBase,
+				APIBaseHost: redactVoiceHostLabel(parsedURL),
+				Model:       fc.Model,
+				APIFormat:   apiFmt,
+				Provider:    fc.Provider,
+				APIKey:      fc.APIKey,
+				NoKey:       fc.NoKey,
+			})
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":            true,
+				"model":         fc.Model,
+				"api_format":    apiFmt,
+				"provider":      fc.Provider,
+				"api_base_host": redactVoiceHostLabel(parsedURL),
+			})
+		}
+	}
+
+	mux.HandleFunc("/api/voice/import-agent", handleImportAgent("auto"))
+	mux.HandleFunc("/api/voice/import-pi", handleImportAgent("pi"))
 
 	mux.HandleFunc("/api/voice/session", func(w http.ResponseWriter, r *http.Request) {
 		if !checkAuth(w, r) {
@@ -1533,6 +1598,9 @@ func (vc *voiceConciergeManager) callUpstreamStream(
 	onDelta func(string),
 ) ([]voiceToolCall, error) {
 	cfgNow := vc.currentConfig()
+	if strings.EqualFold(cfgNow.APIFormat, "anthropic") {
+		return vc.callUpstreamAnthropicStream(ctx, cfgNow, messages, onDelta)
+	}
 	payload := map[string]any{
 		"model":       cfgNow.Model,
 		"messages":    messages,
@@ -1663,6 +1731,214 @@ func (vc *voiceConciergeManager) callUpstreamStream(
 		}
 		tc.Function.Name = acc.name
 		tc.Function.Arguments = acc.args.String()
+		outCalls = append(outCalls, tc)
+	}
+	return outCalls, nil
+}
+
+// callUpstreamAnthropicStream streams Anthropic /v1/messages SSE (for Claude Code imported configs)
+// supporting both text_delta streaming and tool_use invocation over the same SSRF-hardened httpClient.
+func (vc *voiceConciergeManager) callUpstreamAnthropicStream(
+	ctx context.Context,
+	cfgNow VoiceConfig,
+	messages []voiceMessage,
+	onDelta func(string),
+) ([]voiceToolCall, error) {
+	var sysPrompt string
+	var anthMsgs []map[string]any
+	for _, m := range messages {
+		switch m.Role {
+		case "system":
+			if sysPrompt != "" {
+				sysPrompt += "\n"
+			}
+			sysPrompt += m.Content
+		case "user":
+			anthMsgs = append(anthMsgs, map[string]any{
+				"role":    "user",
+				"content": m.Content,
+			})
+		case "assistant":
+			if len(m.ToolCalls) == 0 {
+				anthMsgs = append(anthMsgs, map[string]any{
+					"role":    "assistant",
+					"content": m.Content,
+				})
+			} else {
+				var blocks []map[string]any
+				if strings.TrimSpace(m.Content) != "" {
+					blocks = append(blocks, map[string]any{"type": "text", "text": m.Content})
+				}
+				for _, tc := range m.ToolCalls {
+					var inputObj any = map[string]any{}
+					if strings.TrimSpace(tc.Function.Arguments) != "" {
+						_ = json.Unmarshal([]byte(tc.Function.Arguments), &inputObj)
+					}
+					blocks = append(blocks, map[string]any{
+						"type":  "tool_use",
+						"id":    tc.ID,
+						"name":  tc.Function.Name,
+						"input": inputObj,
+					})
+				}
+				anthMsgs = append(anthMsgs, map[string]any{
+					"role":    "assistant",
+					"content": blocks,
+				})
+			}
+		case "tool":
+			// Merge consecutive tool_result blocks into one user message per Anthropic API contract.
+			block := map[string]any{
+				"type":        "tool_result",
+				"tool_use_id": m.ToolCallID,
+				"content":     m.Content,
+			}
+			if len(anthMsgs) > 0 && anthMsgs[len(anthMsgs)-1]["role"] == "user" {
+				if prevBlocks, ok := anthMsgs[len(anthMsgs)-1]["content"].([]map[string]any); ok {
+					anthMsgs[len(anthMsgs)-1]["content"] = append(prevBlocks, block)
+					continue
+				}
+			}
+			anthMsgs = append(anthMsgs, map[string]any{
+				"role":    "user",
+				"content": []map[string]any{block},
+			})
+		}
+	}
+
+	var anthTools []map[string]any
+	for _, td := range voiceConciergeToolDefs() {
+		fn, _ := td["function"].(map[string]any)
+		if fn == nil {
+			continue
+		}
+		anthTools = append(anthTools, map[string]any{
+			"name":         fn["name"],
+			"description":  fn["description"],
+			"input_schema": fn["parameters"],
+		})
+	}
+
+	payload := map[string]any{
+		"model":      cfgNow.Model,
+		"max_tokens": voiceMaxTokens,
+		"system":     sysPrompt,
+		"messages":   anthMsgs,
+		"tools":      anthTools,
+		"stream":     true,
+	}
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	base := strings.TrimRight(cfgNow.APIBase, "/")
+	endpoint := base + "/v1/messages"
+	if strings.HasSuffix(base, "/v1") {
+		endpoint = base + "/messages"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("anthropic-version", "2023-06-01")
+	if !cfgNow.NoKey && cfgNow.APIKey != "" {
+		req.Header.Set("x-api-key", cfgNow.APIKey)
+		req.Header.Set("Authorization", "Bearer "+cfgNow.APIKey)
+	}
+
+	resp, err := vc.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return nil, fmt.Errorf("上游拒绝重定向 (HTTP %d)", resp.StatusCode)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return nil, fmt.Errorf("上游模型返回 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errSnippet)))
+	}
+
+	type anthTC struct {
+		id   string
+		name string
+		args strings.Builder
+	}
+	tcByIdx := make(map[int]*anthTC)
+	var tcOrder []int
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 16*1024), 512*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "" || data == "[DONE]" {
+			continue
+		}
+		var ev struct {
+			Type         string `json:"type"`
+			Index        int    `json:"index"`
+			ContentBlock struct {
+				Type string `json:"type"`
+				ID   string `json:"id"`
+				Name string `json:"name"`
+			} `json:"content_block"`
+			Delta struct {
+				Type        string `json:"type"`
+				Text        string `json:"text"`
+				PartialJSON string `json:"partial_json"`
+			} `json:"delta"`
+		}
+		if err := json.Unmarshal([]byte(data), &ev); err != nil {
+			continue
+		}
+		switch ev.Type {
+		case "content_block_start":
+			if ev.ContentBlock.Type == "tool_use" {
+				tcByIdx[ev.Index] = &anthTC{
+					id:   ev.ContentBlock.ID,
+					name: ev.ContentBlock.Name,
+				}
+				tcOrder = append(tcOrder, ev.Index)
+			}
+		case "content_block_delta":
+			if ev.Delta.Type == "text_delta" && ev.Delta.Text != "" && onDelta != nil {
+				onDelta(ev.Delta.Text)
+			} else if ev.Delta.Type == "input_json_delta" {
+				if acc, ok := tcByIdx[ev.Index]; ok {
+					acc.args.WriteString(ev.Delta.PartialJSON)
+				}
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+
+	sort.Ints(tcOrder)
+	outCalls := make([]voiceToolCall, 0, len(tcOrder))
+	for _, idx := range tcOrder {
+		acc := tcByIdx[idx]
+		if acc.name == "" {
+			continue
+		}
+		var tc voiceToolCall
+		tc.ID = acc.id
+		if tc.ID == "" {
+			tc.ID = fmt.Sprintf("toolu_%d_%s", idx, randomHex16()[:8])
+		}
+		tc.Type = "function"
+		tc.Function.Name = acc.name
+		tc.Function.Arguments = strings.TrimSpace(acc.args.String())
+		if tc.Function.Arguments == "" {
+			tc.Function.Arguments = "{}"
+		}
 		outCalls = append(outCalls, tc)
 	}
 	return outCalls, nil

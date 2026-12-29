@@ -58,6 +58,84 @@ func TestVoiceImportFromPiModelsRedactsAndPrefersDeepSeek(t *testing.T) {
 	}
 }
 
+func TestVoiceImportFromClaudeAndCodexConfigs(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. Claude settings.json
+	claudePath := filepath.Join(tmp, "claude_settings.json")
+	claudeJSON := `{
+		"model": "claude-sonnet-demo",
+		"env": {
+			"ANTHROPIC_BASE_URL": "http://127.0.0.1:19998",
+			"ANTHROPIC_AUTH_TOKEN": "sk-ant-placeholder-12345",
+			"ANTHROPIC_SMALL_FAST_MODEL": "claude-haiku-demo"
+		}
+	}`
+	if err := os.WriteFile(claudePath, []byte(claudeJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfc, err := readVoiceConfigFromClaude(claudePath, "")
+	if err != nil {
+		t.Fatalf("readVoiceConfigFromClaude failed: %v", err)
+	}
+	if cfc.APIFormat != "anthropic" || cfc.Model != "claude-haiku-demo" || cfc.Provider != "claude" {
+		t.Fatalf("unexpected claude cfg: %+v", cfc)
+	}
+
+	// 2. Codex config.toml + auth.json
+	codexCfgPath := filepath.Join(tmp, "config.toml")
+	codexAuthPath := filepath.Join(tmp, "auth.json")
+	tomlRaw := "model_provider = \"custom\"\nmodel = \"gpt-demo-mini\"\n\n[model_providers.custom]\nbase_url = \"http://127.0.0.1:19997/v1\"\nwire_api = \"chat\"\n"
+	if err := os.WriteFile(codexCfgPath, []byte(tomlRaw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(codexAuthPath, []byte(`{"OPENAI_API_KEY":"sk-codex-placeholder-12345"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	xfc, err := readVoiceConfigFromCodex(codexCfgPath, codexAuthPath, "")
+	if err != nil {
+		t.Fatalf("readVoiceConfigFromCodex failed: %v", err)
+	}
+	if xfc.APIFormat != "openai" || xfc.Model != "gpt-demo-mini" || xfc.Provider != "codex:custom" {
+		t.Fatalf("unexpected codex cfg: %+v", xfc)
+	}
+
+	// 3. Anthropic streaming SSE + tool_use parsing
+	mockAnth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/messages" {
+			http.Error(w, "bad path "+r.URL.Path, http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
+		fmt.Fprint(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"我帮你看下状态。\"}}\n\n")
+		fmt.Fprint(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"list_active_sessions\"}}\n\n")
+		fmt.Fprint(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n")
+		fmt.Fprint(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+	}))
+	defer mockAnth.Close()
+
+	vc := newVoiceConciergeManager(VoiceConfig{
+		Enabled:   true,
+		APIBase:   mockAnth.URL,
+		Model:     "claude-haiku-demo",
+		APIFormat: "anthropic",
+		APIKey:    "sk-ant-placeholder-12345",
+	}, nil, nil)
+	vc.skipIPCheckForTest = true
+	var gotText strings.Builder
+	calls, err := vc.callUpstreamStream(context.Background(), []voiceMessage{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: "查进度"},
+	}, func(d string) { gotText.WriteString(d) })
+	if err != nil {
+		t.Fatalf("anthropic stream failed: %v", err)
+	}
+	if gotText.String() != "我帮你看下状态。" || len(calls) != 1 || calls[0].Function.Name != "list_active_sessions" {
+		t.Fatalf("unexpected anthropic result: text=%q calls=%+v", gotText.String(), calls)
+	}
+}
+
 func TestVoiceBetaVersionGuardPreventsAutoUpdateOverwrite(t *testing.T) {
 	if !isDevVersion("v0.9.0+voicebeta") || !isDevVersion("v0.9.0-voicebeta") {
 		t.Fatalf("expected voicebeta builds to skip background auto-update")
