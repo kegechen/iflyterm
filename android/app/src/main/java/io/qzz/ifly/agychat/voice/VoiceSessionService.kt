@@ -136,9 +136,7 @@ class VoiceSessionService : Service() {
         const val ACTION_TOGGLE_PAUSE = "io.qzz.ifly.agychat.voice.TOGGLE_PAUSE"
         const val ACTION_TOGGLE_SPEAKER = "io.qzz.ifly.agychat.voice.TOGGLE_SPEAKER"
         const val ACTION_SEND_NOW = "io.qzz.ifly.agychat.voice.SEND_NOW"
-        const val ACTION_SET_MODE = "io.qzz.ifly.agychat.voice.SET_MODE"
         const val ACTION_REFRESH_PREFS = "io.qzz.ifly.agychat.voice.REFRESH_PREFS"
-        const val ACTION_RESET_SESSION = "io.qzz.ifly.agychat.voice.RESET_SESSION"
         const val ACTION_CONFIRM_DISPATCH = "io.qzz.ifly.agychat.voice.CONFIRM_DISPATCH"
         const val ACTION_CANCEL_DISPATCH = "io.qzz.ifly.agychat.voice.CANCEL_DISPATCH"
         const val ACTION_RETRY_FAILED_TURN = "io.qzz.ifly.agychat.voice.RETRY_FAILED"
@@ -277,17 +275,6 @@ class VoiceSessionService : Service() {
             ACTION_TOGGLE_PAUSE -> handleTogglePause()
             ACTION_TOGGLE_SPEAKER -> handleToggleSpeaker()
             ACTION_SEND_NOW -> handleManualSendNow()
-            ACTION_SET_MODE -> {
-                val m = intent.getStringExtra(EXTRA_MODE) ?: "brainstorm"
-                currentMode = if (m == "handsfree") "handsfree" else "brainstorm"
-                VoiceModelPluginStore.setDefaultMode(this, currentMode)
-                updateState {
-                    it.copy(
-                        mode = currentMode,
-                        statusHint = if (currentMode == "handsfree") "已切换：开车免手模式" else "已切换：散步聊架构模式"
-                    )
-                }
-            }
             ACTION_REFRESH_PREFS -> {
                 val name = VoiceModelPluginStore.getAssistantName(this)
                 val voiceOpt = VoiceModelPluginStore.getTtsVoiceOption(this)
@@ -304,7 +291,6 @@ class VoiceSessionService : Service() {
                     updateNotification("与 $name 通话中")
                 }
             }
-            ACTION_RESET_SESSION -> handleResetSession()
             ACTION_CONFIRM_DISPATCH -> {
                 val enqueue = intent.getBooleanExtra(EXTRA_ENQUEUE_IF_BUSY, false)
                 confirmPendingDispatchNow(enqueue)
@@ -417,7 +403,7 @@ class VoiceSessionService : Service() {
                         statusHint = statusHint
                     )
                 }
-                updateNotification("与 $assistantName 通话中 · ${if (currentMode == "handsfree") "开车免手" else "散步聊架构"}")
+                updateNotification("与 $assistantName 通话中")
             } catch (t: Throwable) {
                 if (!isActive || stopping.get()) {
                     runCatching { created?.release() }
@@ -517,26 +503,6 @@ class VoiceSessionService : Service() {
         }
         if (latestPartial.isNotBlank()) {
             forceSendRequested = true
-        }
-    }
-
-    private fun handleResetSession() {
-        val oldId = voiceSessionId
-        voiceSessionId = "v_" + UUID.randomUUID().toString().replace("-", "").take(12)
-        interruptPlaybackAndUpstream()
-        cancelRevokeCountdown()
-        serviceScope.launch {
-            runCatching { AgyChatApp.instance.api.resetVoiceSession(oldId) }
-        }
-        updateState {
-            it.copy(
-                voiceSessionId = voiceSessionId,
-                entries = emptyList(),
-                pendingDispatch = null,
-                revokeCountdownMs = 0L,
-                livePartialText = "",
-                statusHint = "已开启全新话题"
-            )
         }
     }
 

@@ -91,11 +91,9 @@ class VoiceCallActivity : AppCompatActivity() {
     private lateinit var dispatchQueueBtn: TextView
     private lateinit var dispatchCancelBtn: TextView
 
+    private lateinit var ctxRow: LinearLayout
     private lateinit var retryFailedPill: TextView
     private lateinit var quickInterruptPill: TextView
-    private lateinit var modeBrainstormPill: TextView
-    private lateinit var modeHandsfreePill: TextView
-    private lateinit var newTopicPill: TextView
 
     private lateinit var micBtnCircle: FrameLayout
     private lateinit var micBtnIcon: ImageView
@@ -491,15 +489,16 @@ class VoiceCallActivity : AppCompatActivity() {
         rootLayout.addView(
             liveCaptionCard,
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                setMargins(dp(16), dp(4), dp(16), dp(8))
+                setMargins(dp(16), dp(4), dp(16), dp(12))
             }
         )
 
-        // Retry or quick interrupt contextual pills
-        val ctxRow = LinearLayout(this).apply {
+        // Retry or quick interrupt contextual pills (collapsed completely when neither is visible)
+        ctxRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setPadding(dp(16), 0, dp(16), dp(6))
+            visibility = View.GONE
+            setPadding(dp(16), 0, dp(16), dp(10))
         }
         retryFailedPill = createActionChip("↻ 重试刚才中断的对话", 0x33F59E0B, 0xFFFDE68A.toInt()) {
             VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_RETRY_FAILED_TURN)
@@ -512,30 +511,6 @@ class VoiceCallActivity : AppCompatActivity() {
         })
         ctxRow.addView(quickInterruptPill)
         rootLayout.addView(ctxRow)
-
-        // Subtle Mode Switch Row (above bottom dock)
-        val modeRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(dp(16), 0, dp(16), dp(14))
-        }
-        modeBrainstormPill = createModePill("散步聊架构") {
-            VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_SET_MODE) {
-                putExtra(VoiceSessionService.EXTRA_MODE, "brainstorm")
-            }
-        }
-        modeHandsfreePill = createModePill("开车免手") {
-            VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_SET_MODE) {
-                putExtra(VoiceSessionService.EXTRA_MODE, "handsfree")
-            }
-        }
-        newTopicPill = createModePill("新话题") {
-            VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_RESET_SESSION)
-        }
-        modeRow.addView(modeBrainstormPill, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(8) })
-        modeRow.addView(modeHandsfreePill, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(8) })
-        modeRow.addView(newTopicPill)
-        rootLayout.addView(modeRow)
 
         // --- 5. Bottom WeChat / Doubao 3-Button Call Dock ---
         bottomDock = LinearLayout(this).apply {
@@ -724,29 +699,25 @@ class VoiceCallActivity : AppCompatActivity() {
                 updateOrbAnimation(st.phase)
                 statusLineText.text = st.statusHint
 
-                // Mode pill highlighting
-                styleModePill(modeBrainstormPill, st.mode == "brainstorm")
-                styleModePill(modeHandsfreePill, st.mode == "handsfree")
-                styleModePill(newTopicPill, false)
-
                 // Live caption + anti-early-send bar
                 liveCaptionText.text = st.livePartialText
                 commitBufferBar.progress = (st.commitBufferProgress * 100f).toInt().coerceIn(0, 100)
-                retryFailedPill.visibility = if (st.lastFailedTurnText.isNotBlank()) View.VISIBLE else View.GONE
+                val showRetry = st.lastFailedTurnText.isNotBlank()
+                retryFailedPill.visibility = if (showRetry) View.VISIBLE else View.GONE
 
-                when {
+                val showInterrupt = when {
                     st.phase == VoiceSessionService.Phase.SPEAKING || st.phase == VoiceSessionService.Phase.THINKING -> {
-                        quickInterruptPill.visibility = View.VISIBLE
                         quickInterruptPill.text = "点击打断"
+                        true
                     }
                     st.livePartialText.isNotBlank() && st.phase != VoiceSessionService.Phase.PAUSED -> {
-                        quickInterruptPill.visibility = View.VISIBLE
                         quickInterruptPill.text = "立即发送"
+                        true
                     }
-                    else -> {
-                        quickInterruptPill.visibility = View.GONE
-                    }
+                    else -> false
                 }
+                quickInterruptPill.visibility = if (showInterrupt) View.VISIBLE else View.GONE
+                ctxRow.visibility = if (showRetry || showInterrupt) View.VISIBLE else View.GONE
 
                 // Bottom 3-button visual states (WeChat / Doubao style)
                 val muted = st.phase == VoiceSessionService.Phase.PAUSED
@@ -875,23 +846,6 @@ class VoiceCallActivity : AppCompatActivity() {
         textSize = 11.5f
         setTextColor(0xFFCBD5E1.toInt())
         gravity = Gravity.CENTER
-    }
-
-    private fun createModePill(text: String, onClick: () -> Unit): TextView = TextView(this).apply {
-        this.text = text
-        textSize = 12f
-        setPadding(dp(12), dp(6), dp(12), dp(6))
-        setOnClickListener { onClick() }
-    }
-
-    private fun styleModePill(tv: TextView, active: Boolean) {
-        if (active) {
-            tv.setTextColor(Color.WHITE)
-            tv.background = pillBg(0x3838BDF8, dp(16).toFloat(), strokeColor = 0x8838BDF8.toInt())
-        } else {
-            tv.setTextColor(0xFF94A3B8.toInt())
-            tv.background = pillBg(0x16FFFFFF, dp(16).toFloat())
-        }
     }
 
     private fun createActionChip(text: String, bgColor: Int, textColor: Int, onClick: () -> Unit): TextView =

@@ -133,7 +133,7 @@ object GlobalMoreSheetHelper {
                     MenuItem.Action(
                         title = "📞 呼叫 $assistantName（语音通话）",
                         value = if (io.qzz.ifly.agychat.voice.VoiceSessionService.isRunning()) "通话中" else "已就绪",
-                        subtitle = "戴耳机散步聊架构、开车免手查进度与确认派单"
+                        subtitle = "随时语音沟通想法、查看电脑会话进度与确认派单"
                     ) {
                         context.startActivity(
                             Intent(context, io.qzz.ifly.agychat.voice.VoiceCallActivity::class.java).apply {
