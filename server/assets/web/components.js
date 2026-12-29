@@ -111,6 +111,49 @@ export function renderAttentionBarHtml(store) {
   return html;
 }
 
+export function formatTimerCountdown(timer, nowMs = Date.now()) {
+  if (!timer) return '定时';
+  if (timer.fire_at) {
+    const targetMs = Date.parse(timer.fire_at);
+    if (Number.isFinite(targetMs)) {
+      const remSec = Math.ceil((targetMs - nowMs) / 1000);
+      if (remSec <= 0) return '即将触发';
+      const hrs = Math.floor(remSec / 3600);
+      const mins = Math.floor((remSec % 3600) / 60);
+      const secs = remSec % 60;
+      const pad = n => String(n).padStart(2, '0');
+      if (hrs > 0) return hrs + ':' + pad(mins) + ':' + pad(secs);
+      return pad(mins) + ':' + pad(secs);
+    }
+  }
+  if (timer.cron_expression) return timer.cron_expression;
+  if (timer.duration_seconds > 0) {
+    const s = Number(timer.duration_seconds);
+    return s >= 60 ? (Math.round(s / 60) + 'm') : (s + 's');
+  }
+  return '定时';
+}
+
+export function formatTimerConditionLabel(cond) {
+  const c = String(cond || '').trim();
+  if (!c || c.toLowerCase() === 'never') return '';
+  if (c.toLowerCase() === 'any') return '收到新消息自动取消';
+  return '收到 ' + shortConvId(c) + ' 回复自动取消';
+}
+
+function renderTimerPillHtml(timers) {
+  if (!Array.isArray(timers) || timers.length === 0) return '';
+  const primary = timers[0];
+  const label = formatTimerCountdown(primary);
+  const fireAttr = (!primary.cron_expression && primary.fire_at) ? (' data-timer-fire-at="' + escapeHtml(primary.fire_at) + '"') : '';
+  const cntHtml = timers.length > 1 ? ('<span class="timer-pill-cnt">×' + timers.length + '</span>') : '';
+  return '<button type="button" class="timer-pill" data-card-act="timers" title="点击查看定时任务与倒计时">'
+    + '<span aria-hidden="true">⏰</span>'
+    + '<span class="timer-pill-cd"' + fireAttr + '>' + escapeHtml(label) + '</span>'
+    + cntHtml
+    + '</button>';
+}
+
 export function renderTeamPillHtml(team) {
   if (!team || (team.member_count || 0) < 2) return '';
   const peers = team.direct_peers && team.direct_peers.length ? team.direct_peers : (team.peers || []);
@@ -253,6 +296,7 @@ export function renderSidebarHtml(store) {
 
     const hitSeqAttr = hit && hit.best_seq ? ' data-include-seq="' + Number(hit.best_seq) + '"' : '';
     const teamHtml = renderTeamPillHtml(item.team);
+    const timerHtml = !isHistory ? renderTimerPillHtml(item.active_timers) : '';
 
     const badgeTitle = stateReason ? (badge.label + ' · ' + stateReason) : badge.label;
     return '<div class="conv-card' + (isSelected ? ' selected' : '') + (badge.isFiveState ? (' state-' + badge.cls) : '') + '"'
@@ -272,7 +316,7 @@ export function renderSidebarHtml(store) {
       + '</div>'
       + stateBarHtml
       + '<div class="conv-preview">' + previewHtml + '</div>'
-      + '<div class="conv-meta">' + teamHtml + '<span class="conv-meta-text">' + escapeHtml(metaParts.join(' · ')) + '</span>'
+      + '<div class="conv-meta">' + timerHtml + teamHtml + '<span class="conv-meta-text">' + escapeHtml(metaParts.join(' · ')) + '</span>'
       + '<button type="button" class="conv-menu-btn" data-card-act="menu" title="更多操作（也可右键卡片）" aria-label="更多操作">⋯</button>'
       + '</div>'
       + '</div>';

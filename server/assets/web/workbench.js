@@ -1,7 +1,7 @@
 // Desktop Right Workbench (3-Tab Monitor + Safe In-App File/Log Previewer) & Ctrl+K Command Palette (M2).
 
 import { fetchMonitor, headFile, fileDownloadUrl, fetchFileBlob } from './api.js';
-import { runStateBadge, cleanDisplayTitle } from './components.js';
+import { runStateBadge, cleanDisplayTitle, formatTimerCountdown, formatTimerConditionLabel } from './components.js';
 import { escapeHtml, renderMarkdown, formatFileSize, shortConvId, isImageFilePath, isBinaryFilePath } from './markdown.js';
 
 const MAX_PREVIEW_BYTES = 1024 * 1024; // 1 MiB strict cap to prevent large-log OOM
@@ -214,11 +214,12 @@ export class FilePreviewController {
 }
 
 export class MonitorPanelController {
-  constructor({ mountEl, onOpenSubSession, onPreviewFile, onCopy }) {
+  constructor({ mountEl, onOpenSubSession, onPreviewFile, onCopy, onRender }) {
     this.mountEl = mountEl;
     this.onOpenSubSession = onOpenSubSession;
     this.onPreviewFile = onPreviewFile;
     this.onCopy = onCopy;
+    this.onRender = onRender;
     this.subTab = 'sessions'; // sessions | tasks | context
     this.data = null;
     this.lastScopeKey = '';
@@ -417,13 +418,28 @@ export class MonitorPanelController {
       } else {
         html += tasks.map(tk => {
           const tkCls = tk.status === 'failed' ? 'error' : (tk.status === 'running' ? (tk.is_timer ? 'waiting' : 'running') : 'idle');
+          const titlePrefix = tk.is_timer ? '⏰ ' : '';
+          let statusText = tk.status || '';
+          let timerBadgeHtml = '';
+          if (tk.is_timer && tk.status === 'running') {
+            statusText = tk.cron_expression ? '循环定时' : '定时等待';
+            const isCron = !!tk.cron_expression;
+            const cdPrefix = isCron ? '周期 ' : '剩余 ';
+            const fireAttr = (!isCron && tk.fire_at)
+              ? (' data-timer-fire-at="' + escapeHtml(tk.fire_at) + '" data-timer-prefix="' + escapeHtml(cdPrefix) + '"')
+              : '';
+            timerBadgeHtml = '<span class="timer-pop-cd"' + fireAttr + '>' + escapeHtml(cdPrefix + formatTimerCountdown(tk)) + '</span>';
+          }
+          const condHint = tk.is_timer ? formatTimerConditionLabel(tk.timer_condition) : '';
+          const metaParts = [tk.duration, condHint, tk.log_bytes ? formatFileSize(tk.log_bytes) : ''].filter(Boolean);
           return '<div class="mon-card" style="cursor:default">'
-            + '<div class="mon-card-top"><span>' + escapeHtml(tk.description || tk.task_id) + '</span>'
+            + '<div class="mon-card-top"><span>' + titlePrefix + escapeHtml(tk.description || tk.task_id) + '</span>'
             + '<span class="status-badge ' + tkCls + '">'
             + '<span class="badge-dot" aria-hidden="true"></span>'
-            + '<span>' + escapeHtml(tk.status || '') + '</span></span></div>'
+            + '<span>' + escapeHtml(statusText) + '</span></span></div>'
             + '<div class="mon-card-meta">'
-            + '<span>' + escapeHtml([tk.duration, tk.log_bytes ? formatFileSize(tk.log_bytes) : ''].filter(Boolean).join(' · ')) + '</span>'
+            + (timerBadgeHtml ? (timerBadgeHtml + (metaParts.length ? ' · ' : '')) : '')
+            + '<span>' + escapeHtml(metaParts.join(' · ')) + '</span>'
             + (tk.log_path ? ' <button type="button" class="mini-btn" data-log-path="' + escapeHtml(tk.log_path) + '">查看日志</button>' : '')
             + '</div></div>';
         }).join('');
@@ -507,6 +523,7 @@ export class MonitorPanelController {
     this.mountEl.querySelectorAll('[data-copy-val]').forEach(el => {
       el.onclick = () => this.onCopy && this.onCopy(el.dataset.copyVal, '已复制');
     });
+    if (this.onRender) this.onRender();
   }
 }
 

@@ -49,6 +49,8 @@ import {
   cleanDisplayTitle,
   runStateBadge,
   isHardBlockStateReason,
+  formatTimerCountdown,
+  formatTimerConditionLabel,
   buildDisplayEntries,
   buildMessageNodeSpecs,
   renderPendingQuestionHtml,
@@ -134,6 +136,7 @@ const chatTitleWrap = $('chatTitleWrap');
 const chatTitleEl = $('chatTitle');
 const chatSubtitleEl = $('chatSubtitle');
 const btnChatTeamBadge = $('btnChatTeamBadge');
+const btnChatTimerBadge = $('btnChatTimerBadge');
 const btnChatTerminal = $('btnChatTerminal');
 const btnChatMonitor = $('btnChatMonitor');
 const monitorBadge = $('monitorBadge');
@@ -287,6 +290,7 @@ const filePreview = new FilePreviewController({
 const monitorPanel = new MonitorPanelController({
   mountEl: wbMonitorMount,
   onCopy: copyText,
+  onRender: () => syncTimerCountdownTicker(),
   onOpenSubSession({ conversationId, isMain, title }) {
     const mainPid = store.active.rootBoundPid || store.active.boundPid;
     const rootCid = store.active.rootConversationId || store.active.conversationId;
@@ -421,6 +425,8 @@ function leavePureTerminalToWelcome() {
   a.team = null;
   a.runningTasksCount = 0;
   a.runningSubagentsCount = 0;
+  a.activeTimers = [];
+  a.activeTimersLoaded = false;
   a.optimistic = [];
   a.highlightSeq = 0;
   a.wsStatus = 'idle';
@@ -475,6 +481,8 @@ function openPureTerminal(pid, tabHint = null) {
   a.team = null;
   a.runningTasksCount = 0;
   a.runningSubagentsCount = 0;
+  a.activeTimers = [];
+  a.activeTimersLoaded = false;
   a.optimistic = [];
   a.highlightSeq = 0;
   a.wsStatus = 'idle';
@@ -537,6 +545,7 @@ function openWorkbench(tab, opts = {}) {
       }
     }
   }
+  syncTimerCountdownTicker();
 }
 
 function closeWorkbench() {
@@ -547,6 +556,7 @@ function closeWorkbench() {
   filePreview.clearBlob();
   workbenchEl.classList.add('hidden');
   resizerRight.classList.add('hidden');
+  syncTimerCountdownTicker();
 }
 
 function toggleSidebarCollapsed() {
@@ -756,6 +766,7 @@ function renderSidebar() {
     lastSidebarHtml = html;
     sidebarList.innerHTML = html;
   }
+  syncTimerCountdownTicker();
   if (!pureTermMode) updateDocumentTitle();
 }
 
@@ -766,8 +777,10 @@ function renderChatHeader() {
     chatTitleEl.textContent = '选择一个会话开始对话';
     chatSubtitleEl.textContent = '默认静态排序 · 支持跨端草稿与实时同步';
     chatSubtitleEl.className = 'chat-subtitle';
+    btnChatTimerBadge.classList.add('hidden');
     btnChatTeamBadge.classList.add('hidden');
     btnChatMonitor.classList.add('hidden');
+    syncTimerCountdownTicker();
     updateDocumentTitle();
     return;
   }
@@ -814,8 +827,28 @@ function renderChatHeader() {
           : (a.runState === 'waiting' ? ' waiting'
             : (a.runState === 'running' ? ' running' : '')))));
 
-  // Team chip
+  // Team & active timer chips
   const tab = store.tabs.find(t => (a.conversationId && t.conversation_id === a.conversationId) || (a.boundPid > 0 && t.wt_pid === a.boundPid));
+  const activeTimers = a.activeTimersLoaded
+    ? (Array.isArray(a.activeTimers) ? a.activeTimers : [])
+    : (tab && Array.isArray(tab.active_timers) ? tab.active_timers : []);
+  if (activeTimers.length > 0) {
+    const primary = activeTimers[0];
+    const cdText = formatTimerCountdown(primary);
+    const fireAttr = (!primary.cron_expression && primary.fire_at) ? (' data-timer-fire-at="' + escapeHtml(primary.fire_at) + '"') : '';
+    const cntSuffix = activeTimers.length > 1 ? (' ×' + activeTimers.length) : '';
+    btnChatTimerBadge.innerHTML = '<span aria-hidden="true">⏰</span>'
+      + '<span' + fireAttr + '>' + escapeHtml(cdText) + '</span>'
+      + (cntSuffix ? '<span>' + escapeHtml(cntSuffix) + '</span>' : '')
+      + '<span aria-hidden="true">▾</span>';
+    btnChatTimerBadge.classList.remove('hidden');
+  } else {
+    btnChatTimerBadge.classList.add('hidden');
+    btnChatTimerBadge.innerHTML = '';
+    maybeCloseStaleTimerPopover(a.conversationId, a.boundPid, []);
+  }
+  syncTimerCountdownTicker();
+
   a.team = tab ? tab.team : null;
   if (a.team && a.team.member_count >= 2) {
     const peers = a.team.direct_peers && a.team.direct_peers.length ? a.team.direct_peers : (a.team.peers || []);
@@ -1584,25 +1617,37 @@ const chatSocket = new ChatSocket({
     const res = mergeChatFrame(store.active, frame);
     const isSide = !!store.active.rootConversationId;
 
-    // Sync active main session's real-time 5-state back into store.tabs so sidebar badges,
+    // Sync active main session's real-time 5-state & active timers back into store.tabs so sidebar badges,
     // top attention bar, and browser tab title update immediately without waiting for poll.
-    if (!isSide && frame.run_state !== undefined) {
+    if (!isSide && (frame.run_state !== undefined || Array.isArray(frame.active_timers))) {
       const targetCid = store.active.conversationId || '';
       const targetPid = Number(store.active.boundPid || 0);
       let tabUpdated = false;
       for (const t of store.tabs) {
         if ((targetCid && t.conversation_id === targetCid) || (targetPid > 0 && Number(t.wt_pid || 0) === targetPid)) {
-          const nextSt = store.active.runState || 'idle';
-          const nextRs = store.active.stateReason || '';
-          const nextSq = Number(store.active.stateSeq || 0);
-          if (t.run_state !== nextSt || (t.state_reason || '') !== nextRs || Number(t.state_seq || 0) !== nextSq) {
-            t.run_state = nextSt;
-            t.state_reason = nextRs;
-            t.state_seq = nextSq;
-            tabUpdated = true;
+          if (frame.run_state !== undefined) {
+            const nextSt = store.active.runState || 'idle';
+            const nextRs = store.active.stateReason || '';
+            const nextSq = Number(store.active.stateSeq || 0);
+            if (t.run_state !== nextSt || (t.state_reason || '') !== nextRs || Number(t.state_seq || 0) !== nextSq) {
+              t.run_state = nextSt;
+              t.state_reason = nextRs;
+              t.state_seq = nextSq;
+              tabUpdated = true;
+            }
+          }
+          if (Array.isArray(frame.active_timers)) {
+            const nextTimers = store.active.activeTimers || [];
+            if (timersSignature(t.active_timers) !== timersSignature(nextTimers)) {
+              t.active_timers = nextTimers;
+              tabUpdated = true;
+            }
           }
           break;
         }
+      }
+      if (Array.isArray(frame.active_timers)) {
+        maybeCloseStaleTimerPopover(targetCid, targetPid, store.active.activeTimers || []);
       }
       if (tabUpdated) {
         renderSidebar();
@@ -1740,6 +1785,8 @@ async function openConversation({
   a.context = null;
   a.runningTasksCount = 0;
   a.runningSubagentsCount = 0;
+  a.activeTimers = [];
+  a.activeTimersLoaded = false;
   a.optimistic = [];
   a.highlightSeq = Number(includeSeq || 0);
   a.pendingSearchQuery = (searchQuery && Number(includeSeq || 0) > 0) ? String(searchQuery).trim() : '';
@@ -1885,7 +1932,7 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
     syncLocalDesktopUi();
     const incomingTabs = Array.isArray(data.tabs) ? data.tabs : [];
     if (tabsOnly && store.tabs.length > 0) {
-      // /api/agy/conversations?tabs_only=1 omits pinned/pinned_at/team/preview/updated_at/draft fields.
+      // /api/agy/conversations?tabs_only=1 omits pinned/pinned_at/team/preview/updated_at/draft/active_timers fields.
       // Preserve only those fields onto fresh `nt` when the tab still represents the same session,
       // avoiding stale omitempty resurrection on /clear or cross-session leakage on the same PID.
       const prevByPid = new Map(store.tabs.filter(t => Number(t.wt_pid || 0) > 0).map(t => [Number(t.wt_pid), t]));
@@ -1910,6 +1957,7 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
           pinned: nt.pinned !== undefined ? nt.pinned : prev.pinned,
           pinned_at: nt.pinned_at !== undefined ? nt.pinned_at : prev.pinned_at,
           team: nt.team !== undefined ? nt.team : prev.team,
+          active_timers: nt.active_timers !== undefined ? nt.active_timers : prev.active_timers,
           preview: nt.preview || prev.preview || '',
           updated_at: nt.updated_at || prev.updated_at || '',
           draft_text: nt.draft_text !== undefined ? nt.draft_text : prev.draft_text,
@@ -1955,6 +2003,15 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
     renderHostHeader();
     renderSidebar();
     if (!pureTermMode) renderChatHeader();
+    if (activeTimerPopoverKey) {
+      const popTab = store.tabs.find(t =>
+        (activeTimerPopoverKey.cid && t.conversation_id === activeTimerPopoverKey.cid) ||
+        (activeTimerPopoverKey.pid > 0 && Number(t.wt_pid || 0) === activeTimerPopoverKey.pid)
+      );
+      if (!popTab || !Array.isArray(popTab.active_timers) || popTab.active_timers.length === 0) {
+        closePopover();
+      }
+    }
 
     if (tabsOnly && tabsChanged) {
       refreshConversationsList(false, { tabsOnly: false });
@@ -2599,16 +2656,21 @@ function applySuggestItem(idx) {
 
 // Popover & Modals
 let activeCardMenuTarget = null;
+let activeTimerPopoverKey = null;
 
 function closePopover() {
   activeCardMenuTarget = null;
+  activeTimerPopoverKey = null;
   popoverRoot.classList.add('hidden');
   popoverRoot.innerHTML = '';
+  syncTimerCountdownTicker();
 }
 
 function openPopover(anchorEl, html, opts = {}) {
   activeCardMenuTarget = null;
-  popoverRoot.innerHTML = '<div class="popover-menu" id="activePopoverMenu">' + html + '</div>';
+  activeTimerPopoverKey = null;
+  const menuCls = opts.menuClass ? ('popover-menu ' + escapeHtml(opts.menuClass)) : 'popover-menu';
+  popoverRoot.innerHTML = '<div class="' + menuCls + '" id="activePopoverMenu">' + html + '</div>';
   popoverRoot.classList.remove('hidden');
   const menu = $('activePopoverMenu');
   const mw = menu.offsetWidth || 220;
@@ -3999,6 +4061,7 @@ async function handleDismissState({ conversationId = '', wtPid = 0, seq = 0, tri
 }
 
 chatTitleWrap.onclick = e => {
+  if (e.target && e.target.closest && e.target.closest('#btnChatTimerBadge, #btnChatTeamBadge')) return;
   const dismissBtn = e.target && e.target.closest && e.target.closest('[data-act="dismiss-active-state"]');
   if (dismissBtn) {
     e.stopPropagation();
@@ -4207,7 +4270,8 @@ btnChatMore.onclick = () => {
   openPopover(btnChatMore, html);
 };
 
-btnChatTeamBadge.onclick = () => {
+btnChatTeamBadge.onclick = e => {
+  e.stopPropagation();
   const team = store.active.team;
   if (!team) return;
   const peers = (team.peers && team.peers.length ? team.peers : (team.direct_peers || []))
@@ -4224,6 +4288,117 @@ btnChatTeamBadge.onclick = () => {
   openPopover(btnChatTeamBadge, html);
 };
 
+let timerCountdownTicker = null;
+
+function timersSignature(list) {
+  if (!Array.isArray(list) || list.length === 0) return '';
+  return list.map(t => (t.task_id || '') + '|' + (t.fire_at || '') + '|' + (t.cron_expression || '') + '|' + (t.timer_condition || '')).join(';');
+}
+
+function maybeCloseStaleTimerPopover(cid, pid, timers) {
+  if (!activeTimerPopoverKey) return;
+  if (Array.isArray(timers) && timers.length > 0) return;
+  const normPid = Number(pid || 0);
+  const matches = (activeTimerPopoverKey.cid && cid && activeTimerPopoverKey.cid === cid)
+    || (activeTimerPopoverKey.pid > 0 && normPid > 0 && activeTimerPopoverKey.pid === normPid);
+  if (matches) {
+    closePopover();
+  }
+}
+
+function getVisibleCountdownNodes() {
+  const all = document.querySelectorAll('[data-timer-fire-at]');
+  const visible = [];
+  for (const el of all) {
+    if (!el.closest('.hidden')) visible.push(el);
+  }
+  return visible;
+}
+
+function updateLiveTimerCountdowns() {
+  if (document.hidden) return;
+  const nodes = getVisibleCountdownNodes();
+  if (nodes.length === 0) {
+    if (timerCountdownTicker) {
+      clearInterval(timerCountdownTicker);
+      timerCountdownTicker = null;
+    }
+    return;
+  }
+  const nowMs = Date.now();
+  for (const el of nodes) {
+    const fireAt = el.getAttribute('data-timer-fire-at');
+    if (!fireAt) continue;
+    const prefix = el.getAttribute('data-timer-prefix') || '';
+    const nextText = prefix + formatTimerCountdown({ fire_at: fireAt }, nowMs);
+    if (el.textContent !== nextText) {
+      el.textContent = nextText;
+    }
+  }
+}
+
+function syncTimerCountdownTicker() {
+  if (document.hidden) {
+    if (timerCountdownTicker) {
+      clearInterval(timerCountdownTicker);
+      timerCountdownTicker = null;
+    }
+    return;
+  }
+  const hasAny = getVisibleCountdownNodes().length > 0;
+  if (hasAny && !timerCountdownTicker) {
+    timerCountdownTicker = setInterval(updateLiveTimerCountdowns, 1000);
+  } else if (!hasAny && timerCountdownTicker) {
+    clearInterval(timerCountdownTicker);
+    timerCountdownTicker = null;
+  }
+}
+
+function openTimersPopover(anchorEl, timers, { cid = '', pid = 0 } = {}) {
+  if (!anchorEl || !Array.isArray(timers) || timers.length === 0) return;
+  const nowMs = Date.now();
+  let html = '<div class="popover-label">⏰ 活跃定时任务 (' + timers.length + ')</div>'
+    + '<div class="timer-pop-list">';
+  for (const t of timers) {
+    const isCron = !!t.cron_expression;
+    const cdVal = formatTimerCountdown(t, nowMs);
+    const cdPrefix = isCron ? '周期 ' : '剩余 ';
+    const fireAttr = (!isCron && t.fire_at)
+      ? (' data-timer-fire-at="' + escapeHtml(t.fire_at) + '" data-timer-prefix="' + escapeHtml(cdPrefix) + '"')
+      : '';
+    const tagText = t.is_daemon ? '常驻' : (isCron ? '循环' : '一次性');
+    const startedClock = t.started_at ? formatShortClock(t.started_at) : '';
+    const condLabel = formatTimerConditionLabel(t.timer_condition);
+    const metaText = [startedClock ? ('创建于 ' + startedClock) : '', condLabel].filter(Boolean).join(' · ');
+    html += '<div class="timer-pop-item">'
+      + '<div class="timer-pop-head">'
+      + '<span class="timer-pop-cd"' + fireAttr + '>' + escapeHtml(cdPrefix + cdVal) + '</span>'
+      + '<span class="timer-pop-tag">' + escapeHtml(tagText) + '</span>'
+      + '</div>'
+      + '<div class="timer-pop-desc">' + escapeHtml(t.description || t.task_id || '定时任务') + '</div>'
+      + (metaText ? '<div class="timer-pop-meta">' + escapeHtml(metaText) + '</div>' : '')
+      + '</div>';
+  }
+  html += '</div>';
+  if (cid || pid > 0) {
+    html += '<div class="popover-sep"></div>'
+      + '<button type="button" class="popover-item" data-timer-monitor-cid="' + escapeHtml(cid) + '" data-timer-monitor-pid="' + Number(pid || 0) + '">📊 在监控面板查看任务详情</button>';
+  }
+  openPopover(anchorEl, html, { menuClass: 'timer-popover-menu', align: 'left' });
+  activeTimerPopoverKey = { cid: cid || '', pid: Number(pid || 0) };
+  syncTimerCountdownTicker();
+}
+
+btnChatTimerBadge.onclick = e => {
+  e.stopPropagation();
+  const a = store.active;
+  const tab = store.tabs.find(t => (a.conversationId && t.conversation_id === a.conversationId) || (a.boundPid > 0 && t.wt_pid === a.boundPid));
+  const timers = a.activeTimersLoaded
+    ? (Array.isArray(a.activeTimers) ? a.activeTimers : [])
+    : (tab && Array.isArray(tab.active_timers) ? tab.active_timers : []);
+  openTimersPopover(btnChatTimerBadge, timers, { cid: a.conversationId, pid: a.boundPid });
+};
+
 popoverRoot.onclick = async e => {
   if (e.target === popoverRoot) { closePopover(); return; }
   const btn = e.target.closest('button');
@@ -4234,7 +4409,30 @@ popoverRoot.onclick = async e => {
   const ctrl = btn.dataset.ctrl;
   const teamOpen = btn.dataset.teamOpen;
   const teamMention = btn.dataset.teamMention;
+  const timerMonitorCid = btn.dataset.timerMonitorCid;
+  const timerMonitorPid = Number(btn.dataset.timerMonitorPid || '0');
   closePopover();
+
+  if (timerMonitorCid || timerMonitorPid > 0) {
+    const sameOpen = !store.active.rootConversationId && (
+      (timerMonitorCid && store.active.conversationId === timerMonitorCid)
+      || (!timerMonitorCid && timerMonitorPid > 0 && store.active.boundPid === timerMonitorPid)
+    );
+    if (!sameOpen) {
+      await openConversation({ conversationId: timerMonitorCid || '', pid: timerMonitorPid, includeSeq: 0 });
+    }
+    const alreadyMonitor = workbenchOpen && workbenchTab === 'monitor';
+    monitorPanel.subTab = 'tasks';
+    if (!alreadyMonitor) {
+      openWorkbench('monitor');
+    } else {
+      monitorPanel.render();
+      if (!monitorPanel.lastRbuildLoaded && !monitorPanel.loadingBuilds) {
+        monitorPanel.refresh(true, false);
+      }
+    }
+    return;
+  }
 
   if (cardPop && cardCtx) {
     await runConvCardAction(cardPop, cardCtx);
@@ -4420,6 +4618,10 @@ sidebarList.onclick = async e => {
     if (act === 'dismiss-state') {
       const seq = Number(card.dataset.stateSeq || '0');
       await handleDismissState({ conversationId: cid, wtPid: pid, seq, triggerBtn: actBtn });
+    } else if (act === 'timers') {
+      const tab = store.tabs.find(t => (cid && t.conversation_id === cid) || (pid > 0 && t.wt_pid === pid));
+      const timers = (tab && Array.isArray(tab.active_timers)) ? tab.active_timers : [];
+      openTimersPopover(actBtn, timers, { cid, pid });
     } else if (act === 'menu') {
       openConvCardMenu(card, actBtn);
     }
@@ -5318,7 +5520,14 @@ if (window.matchMedia) {
 }
 
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) {
+  if (document.hidden) {
+    if (timerCountdownTicker) {
+      clearInterval(timerCountdownTicker);
+      timerCountdownTicker = null;
+    }
+  } else {
+    updateLiveTimerCountdowns();
+    syncTimerCountdownTicker();
     refreshConversationsList(false);
     scheduleNextPoll();
   }

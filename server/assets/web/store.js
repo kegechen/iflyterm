@@ -185,6 +185,8 @@ export function createInitialStore() {
       context: null,
       runningTasksCount: 0,
       runningSubagentsCount: 0,
+      activeTimers: [],
+      activeTimersLoaded: false,
       wsStatus: 'idle', // idle | connecting | open | closed | error
       optimistic: [], // { localId, text, norm, mode, status: 'sending'|'sent'|'unconfirmed'|'failed', createdAt, error }
       highlightSeq: 0,
@@ -296,6 +298,13 @@ export function mergeChatFrame(active, frame) {
   if (frame.context !== undefined) active.context = frame.context || null;
   if (frame.running_tasks_count !== undefined) active.runningTasksCount = Number(frame.running_tasks_count || 0);
   if (frame.running_subagents_count !== undefined) active.runningSubagentsCount = Number(frame.running_subagents_count || 0);
+  if (Array.isArray(frame.active_timers)) {
+    active.activeTimers = frame.active_timers;
+    active.activeTimersLoaded = true;
+  } else if (cleared) {
+    active.activeTimers = [];
+    active.activeTimersLoaded = false;
+  }
 
   const incoming = Array.isArray(frame.items) ? frame.items : [];
   const convSwitched = prevCid && nextCid && prevCid !== nextCid;
