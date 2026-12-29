@@ -163,6 +163,7 @@ type agyManager struct {
 	peerState          *peerCollabStore
 	titleGen           *titleSummarizer
 	dismissed          *dismissedStateStore
+	queues             *agyQueueStore
 	retryExhaustedByWT map[uint32]bool
 	retrySyncAtByWT    map[uint32]time.Time
 	bindingsByWT       map[uint32]agyBinding // wt_pid -> binding
@@ -5549,6 +5550,7 @@ func registerAgyChatRoutes(
 	soundPacks := newSoundPackStore()
 	diag := newDiagHub()
 	queues := newAgyQueueStore("")
+	mgr.queues = queues
 	drafts := newAgyDraftStore("")
 	pins := newAgyPinStore("")
 	mgr.setOnTabCleared(func(wtPID uint32) {
@@ -6545,74 +6547,47 @@ func registerAgyChatRoutes(
 			return
 		}
 
-		var peerResv *peerReservation
-		var peerDec PeerGateDecision
-		peerCommitted := false
-		if req.Control == "" && normEnv != nil && mgr.peerState != nil {
-			peerResv, peerDec = mgr.peerState.EvaluateAndReserve(normEnv, targetCID, targetPID, explicitSrc)
-			if !peerDec.Allow {
-				w.Header().Set("Content-Type", "application/json; charset=utf-8")
-				w.Header().Set("Cache-Control", "no-store")
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"ok":              true,
-					"delivered":       false,
-					"dropped":         true,
-					"drop_reason":     peerDec.DropReason,
-					"req_id":          peerDec.ReqID,
-					"state":           peerDec.State,
-					"seq":             peerDec.Seq,
-					"pid":             targetPID,
-					"conversation_id": targetCID,
-				})
-				return
-			}
-			defer func() {
-				if !peerCommitted && peerResv != nil {
-					mgr.peerState.Rollback(peerResv)
-				}
-			}()
-		}
-
-		var err error
 		if req.Control != "" {
 			mgr.recordTabInput(targetPID)
-			err = sendAgyControl(targetPID, req.Control)
-		} else {
-			totalItems := 0
-			if isValidConvID(targetCID) {
-				if parsed, perr := mgr.getParsedTranscript(targetCID); perr == nil {
-					totalItems = len(parsed.items)
-				}
+			if err := sendAgyControl(targetPID, req.Control); err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
 			}
-			err = func() error {
-				handle := queues.BeginDirectSend(targetCID, targetPID)
-				deliveredOrUncertain := false
-				defer func() {
-					queues.EndDirectSend(handle, totalItems, deliveredOrUncertain)
-				}()
-				mgr.recordTabInput(targetPID)
-				steer := strings.EqualFold(strings.TrimSpace(req.Mode), "steer")
-				serr := sendAgyPrompt(targetPID, req.Text, steer)
-				deliveredOrUncertain = serr == nil || errors.Is(serr, ErrBrokerAckTimeout)
-				if deliveredOrUncertain && peerResv != nil {
-					mgr.peerState.Commit(peerResv)
-					peerCommitted = true
-				}
-				if serr == nil && isResetConversationCommand(req.Text) {
-					mgr.markTabCleared(targetPID)
-				}
-				return serr
-			}()
+			mgr.dismissed.Clear(targetCID, targetPID)
+			mgr.notify()
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":              true,
+				"delivered":       true,
+				"dropped":         false,
+				"pid":             targetPID,
+				"conversation_id": targetCID,
+			})
+			return
 		}
+
+		res, err := mgr.dispatchDirectPrompt(r.Context(), targetCID, targetPID, req.Text, req.Mode, explicitSrc, normEnv)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
-		if req.Control == "" && req.Text != "" && mgr.teams != nil && isValidConvID(targetCID) {
-			mgr.teams.IngestPromptSignals(targetCID, explicitSrc, req.Text, mgr.activeTabsSnapshotForTeam(), time.Now())
+		if res.Dropped {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":              true,
+				"delivered":       false,
+				"dropped":         true,
+				"drop_reason":     res.DropReason,
+				"req_id":          res.PeerDec.ReqID,
+				"state":           res.PeerDec.State,
+				"seq":             res.PeerDec.Seq,
+				"pid":             targetPID,
+				"conversation_id": targetCID,
+			})
+			return
 		}
-		mgr.dismissed.Clear(targetCID, targetPID)
-		mgr.notify()
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		resp := map[string]any{
@@ -6622,10 +6597,10 @@ func registerAgyChatRoutes(
 			"pid":             targetPID,
 			"conversation_id": targetCID,
 		}
-		if peerDec.ReqID != "" {
-			resp["req_id"] = peerDec.ReqID
-			resp["state"] = peerDec.State
-			resp["seq"] = peerDec.Seq
+		if res.PeerDec.ReqID != "" {
+			resp["req_id"] = res.PeerDec.ReqID
+			resp["state"] = res.PeerDec.State
+			resp["seq"] = res.PeerDec.Seq
 		}
 		_ = json.NewEncoder(w).Encode(resp)
 	})
@@ -7331,4 +7306,101 @@ func registerAgyChatRoutes(
 		}
 	})
 	return mgr
+}
+
+var sendAgyPromptFn = sendAgyPrompt
+
+type dispatchPromptResult struct {
+	Delivered  bool
+	Dropped    bool
+	DropReason string
+	PeerDec    PeerGateDecision
+}
+
+// dispatchDirectPrompt is the shared internal prompt delivery pipeline used by
+// both /api/agy/send and /api/voice/dispatch/confirm so queue synchronization,
+// input tracking, team signal ingestion, dismissal clearing, and notifications
+// remain strictly consistent.
+func (m *agyManager) dispatchDirectPrompt(
+	ctx context.Context,
+	targetCID string,
+	targetPID uint32,
+	text string,
+	mode string,
+	explicitSrc string,
+	normEnv *PeerEnvelope,
+) (dispatchPromptResult, error) {
+	if err := m.waitPendingLaunch(ctx, targetPID); err != nil {
+		return dispatchPromptResult{}, err
+	}
+
+	var peerResv *peerReservation
+	var peerDec PeerGateDecision
+	peerCommitted := false
+	if normEnv != nil && m.peerState != nil {
+		peerResv, peerDec = m.peerState.EvaluateAndReserve(normEnv, targetCID, targetPID, explicitSrc)
+		if !peerDec.Allow {
+			return dispatchPromptResult{
+				Delivered:  false,
+				Dropped:    true,
+				DropReason: peerDec.DropReason,
+				PeerDec:    peerDec,
+			}, nil
+		}
+		defer func() {
+			if !peerCommitted && peerResv != nil {
+				m.peerState.Rollback(peerResv)
+			}
+		}()
+	}
+
+	totalItems := 0
+	if isValidConvID(targetCID) {
+		if parsed, perr := m.getParsedTranscript(targetCID); perr == nil {
+			totalItems = len(parsed.items)
+		}
+	}
+
+	err := func() error {
+		var handle directSendHandle
+		hasHandle := false
+		if m.queues != nil {
+			handle = m.queues.BeginDirectSend(targetCID, targetPID)
+			hasHandle = true
+		}
+		deliveredOrUncertain := false
+		defer func() {
+			if m.queues != nil && hasHandle {
+				m.queues.EndDirectSend(handle, totalItems, deliveredOrUncertain)
+			}
+		}()
+		m.recordTabInput(targetPID)
+		steer := strings.EqualFold(strings.TrimSpace(mode), "steer")
+		serr := sendAgyPromptFn(targetPID, text, steer)
+		deliveredOrUncertain = serr == nil || errors.Is(serr, ErrBrokerAckTimeout)
+		if deliveredOrUncertain && peerResv != nil {
+			m.peerState.Commit(peerResv)
+			peerCommitted = true
+		}
+		if serr == nil && isResetConversationCommand(text) {
+			m.markTabCleared(targetPID)
+		}
+		return serr
+	}()
+	if err != nil {
+		return dispatchPromptResult{}, err
+	}
+
+	if text != "" && m.teams != nil && isValidConvID(targetCID) {
+		m.teams.IngestPromptSignals(targetCID, explicitSrc, text, m.activeTabsSnapshotForTeam(), time.Now())
+	}
+	if m.dismissed != nil {
+		m.dismissed.Clear(targetCID, targetPID)
+	}
+	m.notify()
+	return dispatchPromptResult{
+		Delivered: true,
+		Dropped:   false,
+		PeerDec:   peerDec,
+	}, nil
 }

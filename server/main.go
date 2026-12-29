@@ -427,6 +427,10 @@ func runWebDaemon(args []string) int {
 		return 0
 
 	case "start":
+		if err := validateNoPlaintextVoiceKeyArg(args[1:]); err != nil {
+			fmt.Fprintf(os.Stderr, "[voice] %v\n", err)
+			return 2
+		}
 		if pid, port, addrs, token, noAuth, allowLAN, ver, alive := readWebInfo(); alive {
 			if ver == "" {
 				ver = currentVersion()
