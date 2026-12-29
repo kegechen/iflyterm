@@ -127,6 +127,7 @@ class MainActivity : AppCompatActivity() {
     private var isQrScanInFlight: Boolean = false
     private var currentContentMode: HomeContentMode = HomeContentMode.SKELETON_LOADING
     private var skeletonFadeSeq: Long = 0L
+    private var isSkeletonFadingOut: Boolean = false
     private var pendingSkeletonFadeRunnable: Runnable? = null
     private var pendingSkeletonCaptureRunnable: Runnable? = null
     private val skeletonBlueprintCache = mutableMapOf<String, SkeletonBlueprint?>()
@@ -185,6 +186,7 @@ class MainActivity : AppCompatActivity() {
             pendingSkeletonCaptureRunnable = null
             pendingSkeletonFadeRunnable?.let { binding.rvConversations.removeCallbacks(it) }
             pendingSkeletonFadeRunnable = null
+            isSkeletonFadingOut = false
             skeletonFadeSeq++
             binding.layoutColdStartSkeleton.animate().cancel()
             binding.layoutColdStartSkeleton.visibility = View.GONE
@@ -1346,6 +1348,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         skeletonFadeSeq++
+        isSkeletonFadingOut = false
         pendingSkeletonCaptureRunnable?.let { binding.rvConversations.removeCallbacks(it) }
         pendingSkeletonCaptureRunnable = null
         pendingSkeletonFadeRunnable?.let { binding.rvConversations.removeCallbacks(it) }
@@ -1955,6 +1958,7 @@ class MainActivity : AppCompatActivity() {
                     areSystemAnimatorsEnabled(this)
                 if (shouldCrossFade) {
                     val seq = ++skeletonFadeSeq
+                    isSkeletonFadingOut = true
                     pendingSkeletonFadeRunnable?.let { binding.rvConversations.removeCallbacks(it) }
                     binding.layoutColdStartSkeleton.animate().cancel()
                     // Wait one frame so RecyclerView lays out real items directly beneath the skeleton.
@@ -1968,6 +1972,7 @@ class MainActivity : AppCompatActivity() {
                             .setDuration(160L)
                             .withEndAction {
                                 if (!isFinishing && !isDestroyed && seq == skeletonFadeSeq && currentContentMode == HomeContentMode.LIST) {
+                                    isSkeletonFadingOut = false
                                     binding.layoutColdStartSkeleton.visibility = View.GONE
                                     binding.layoutColdStartSkeleton.alpha = 1f
                                 }
@@ -1976,8 +1981,13 @@ class MainActivity : AppCompatActivity() {
                     }
                     pendingSkeletonFadeRunnable = fadeRunnable
                     binding.rvConversations.post(fadeRunnable)
+                } else if (prevMode == HomeContentMode.LIST && isSkeletonFadingOut &&
+                    binding.layoutColdStartSkeleton.visibility == View.VISIBLE
+                ) {
+                    // Let the active 160ms cross-fade finish instead of snapping it off on a follow-up renderPayload.
                 } else {
                     skeletonFadeSeq++
+                    isSkeletonFadingOut = false
                     pendingSkeletonFadeRunnable?.let { binding.rvConversations.removeCallbacks(it) }
                     pendingSkeletonFadeRunnable = null
                     binding.layoutColdStartSkeleton.animate().cancel()
@@ -1987,6 +1997,7 @@ class MainActivity : AppCompatActivity() {
             }
             HomeContentMode.SKELETON_LOADING -> {
                 skeletonFadeSeq++
+                isSkeletonFadingOut = false
                 pendingSkeletonFadeRunnable?.let { binding.rvConversations.removeCallbacks(it) }
                 pendingSkeletonFadeRunnable = null
                 binding.layoutColdStartSkeleton.animate().cancel()
@@ -2006,6 +2017,7 @@ class MainActivity : AppCompatActivity() {
             }
             else -> {
                 skeletonFadeSeq++
+                isSkeletonFadingOut = false
                 pendingSkeletonFadeRunnable?.let { binding.rvConversations.removeCallbacks(it) }
                 pendingSkeletonFadeRunnable = null
                 binding.layoutColdStartSkeleton.animate().cancel()
