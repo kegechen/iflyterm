@@ -166,6 +166,7 @@ type agyManager struct {
 	titleGen           *titleSummarizer
 	dismissed          *dismissedStateStore
 	roles              *agyRoleStore
+	astudio            *astudioManager
 	retryExhaustedByWT map[uint32]bool
 	retrySyncAtByWT    map[uint32]time.Time
 	bindingsByWT       map[uint32]agyBinding // wt_pid -> binding
@@ -3348,6 +3349,10 @@ func deriveTitleAndPreview(convID string, items []AgyChatItem) (string, string) 
 }
 
 func (m *agyManager) getParsedTranscript(convID string) (cachedTranscript, error) {
+	if prov, rawID := splitConvID(convID); prov == providerAStudio && m.astudio != nil {
+		ct, _, _, err := m.astudio.GetTranscript(rawID)
+		return ct, err
+	}
 	prov, tp := resolveSessionPath(convID)
 	if tp == "" {
 		return cachedTranscript{}, os.ErrNotExist
@@ -3739,6 +3744,25 @@ func (m *agyManager) tryBindFreshAfterClear(wtPID uint32, b agyBinding) (string,
 // resolveBindingFast resolves (conversation_id, bound_wt_pid) using in-memory bindings and live session files
 // without scanning all 40 transcript files or spawning PowerShell CIM queries.
 func (m *agyManager) resolveBindingFast(convID string, pidNum int, getCachedTitle func(uint32) string) (string, uint32, string) {
+	if m.astudio != nil {
+		if pidNum > 0 && isAStudioVirtualPID(uint32(pidNum)) {
+			if rawID := m.astudio.SessionIDForVirtualPID(uint32(pidNum)); rawID != "" {
+				cid := formatConvID(providerAStudio, rawID)
+				_, _, vpid, _ := m.astudio.GetTranscript(rawID)
+				return cid, vpid, ""
+			}
+		}
+		if prov, rawID := splitConvID(convID); prov == providerAStudio && rawID != "" {
+			_, _, vpid, err := m.astudio.GetTranscript(rawID)
+			if err == nil {
+				return convID, vpid, ""
+			}
+			if _, online := m.astudio.activeWS(); online {
+				return convID, m.astudio.VirtualPIDForSession(rawID), ""
+			}
+			return convID, 0, ""
+		}
+	}
 	liveStartByPID := make(map[uint32]time.Time)
 	for _, sf := range loadLiveSessionFiles() {
 		liveStartByPID[sf.PID] = sf.StartedAt
@@ -4716,6 +4740,26 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 		tabs[i].LastActiveAt = bestMs
 	}
 
+	if m.astudio != nil {
+		atabs, aconvs := m.astudio.ListTabsAndConversations()
+		for i := range atabs {
+			if ct := titleOverrides[atabs[i].ConversationID]; ct != "" {
+				atabs[i].Title = ct
+			}
+		}
+		for i := range aconvs {
+			if ct := titleOverrides[aconvs[i].ConversationID]; ct != "" {
+				aconvs[i].Title = ct
+			}
+		}
+		if len(atabs) > 0 {
+			tabs = append(tabs, atabs...)
+		}
+		if len(aconvs) > 0 {
+			convs = append(convs, aconvs...)
+		}
+	}
+
 	return tabs, convs
 }
 
@@ -4799,6 +4843,17 @@ func (m *agyManager) listLiveTabsOnly(getCachedTitle func(uint32) string) []AgyT
 			StartedAt:      startedMs,
 			LastActiveAt:   ls.Info.LastActivity.UnixMilli(),
 		})
+	}
+	if m.astudio != nil {
+		atabs, _ := m.astudio.ListTabsAndConversations()
+		for i := range atabs {
+			if ct := customTitles[atabs[i].ConversationID]; ct != "" {
+				atabs[i].Title = ct
+			}
+		}
+		if len(atabs) > 0 {
+			tabs = append(tabs, atabs...)
+		}
 	}
 	return tabs
 }
@@ -6093,6 +6148,9 @@ func registerAgyChatRoutes(
 	registerAgyDraftRoutes(mux, mgr, drafts, checkAuth, getCachedTitle)
 	registerFSCompleteRoutes(mux, checkAuth)
 	registerLocalPathRoutes(mux, checkAuth)
+	mgr.astudio = newAStudioManager(newAStudioAuthStore(""), mgr.notify)
+	mgr.astudio.Start(rootCtx)
+	registerAStudioRoutes(mux, checkAuth, mgr.astudio, roles)
 	queues.StartDrainLoop(rootCtx, mgr, getCachedTitle)
 
 	// Slash command & local skill catalog for real-time "/" autocomplete.
@@ -6889,6 +6947,9 @@ func registerAgyChatRoutes(
 			return
 		}
 
+		if prov, rawID := splitConvID(convID); prov == providerAStudio && mgr.astudio != nil {
+			_ = mgr.astudio.EnsureSessionLoaded(r.Context(), rawID)
+		}
 		parsed, err := mgr.getParsedTranscript(convID)
 		if err != nil {
 			// A freshly created or /clear'd live session may not have written transcript.jsonl yet.
@@ -6946,7 +7007,15 @@ func registerAgyChatRoutes(
 			respType = "page"
 		}
 		pendingQ := findPendingQuestion(parsed.items)
-		prov, _ := splitConvID(convID)
+		prov, rawChatID := splitConvID(convID)
+		if prov == providerAStudio && mgr.astudio != nil {
+			if _, apq, avpid, aerr := mgr.astudio.GetTranscript(rawChatID); aerr == nil {
+				pendingQ = apq
+				if avpid > 0 {
+					boundPID = avpid
+				}
+			}
+		}
 		curDraft := drafts.Get(convID, boundPID)
 
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -7007,6 +7076,17 @@ func registerAgyChatRoutes(
 		cid, bpid, werr := mgr.resolveWriteTarget(req.ConversationID, req.PID, getCachedTitle)
 		if werr != nil {
 			http.Error(w, werr.Error(), http.StatusConflict)
+			return
+		}
+		if prov, rawID := splitConvID(cid); prov == providerAStudio && mgr.astudio != nil {
+			if err := mgr.astudio.AnswerWaiting(r.Context(), rawID, req.Answers); err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			mgr.dismissed.Clear(cid, bpid)
+			mgr.notify()
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "pid": bpid})
 			return
 		}
 		var questions []AgyQuestion
@@ -7118,7 +7198,38 @@ func registerAgyChatRoutes(
 		}
 
 		var err error
-		if req.Control != "" {
+		if targetProv, targetRawID := splitConvID(targetCID); targetProv == providerAStudio && mgr.astudio != nil {
+			if req.Control != "" {
+				err = mgr.astudio.SendControl(r.Context(), targetRawID, req.Control)
+			} else {
+				totalItems := 0
+				if isValidConvID(targetCID) {
+					if parsed, perr := mgr.getParsedTranscript(targetCID); perr == nil {
+						totalItems = len(parsed.items)
+					}
+				}
+				err = func() error {
+					handle := queues.BeginDirectSend(targetCID, targetPID)
+					delivered := false
+					defer func() {
+						queues.EndDirectSend(handle, totalItems, delivered)
+					}()
+					sendText, roleCompatRev := maybePrependSendCompatRole(roles, providerAStudio, targetCID, targetPID, req.Text)
+					_, serr := mgr.astudio.SendMessage(r.Context(), targetRawID, "", sendText)
+					delivered = serr == nil
+					if delivered {
+						if roleCompatRev > 0 {
+							roles.MarkSendCompatInjected(targetCID, targetPID, roleCompatRev)
+						}
+						if peerResv != nil {
+							mgr.peerState.Commit(peerResv)
+							peerCommitted = true
+						}
+					}
+					return serr
+				}()
+			}
+		} else if req.Control != "" {
 			mgr.recordTabInput(targetPID)
 			err = sendAgyControl(targetPID, req.Control)
 		} else {
@@ -7458,6 +7569,21 @@ func registerAgyChatRoutes(
 			http.Error(w, "invalid conversation_id", http.StatusBadRequest)
 			return
 		}
+		if prov, rawID := splitConvID(req.ConversationID); prov == providerAStudio && mgr.astudio != nil {
+			if err := mgr.astudio.EnsureSessionLoaded(r.Context(), rawID); err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			vpid := mgr.astudio.VirtualPIDForSession(rawID)
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":              true,
+				"wt_pid":          vpid,
+				"conversation_id": req.ConversationID,
+				"reused":          true,
+			})
+			return
+		}
 		launchCmd, lerr := buildAgyLaunchCommand(req.Command, req.Args, req.ConversationID)
 		if lerr != nil {
 			http.Error(w, lerr.Error(), http.StatusBadRequest)
@@ -7600,6 +7726,38 @@ func registerAgyChatRoutes(
 					}
 					if !mgr.waitPendingLaunchStop(done, rootCtx, bpid) {
 						return
+					}
+					if targetProv, targetRawID := splitConvID(targetCID); targetProv == providerAStudio && mgr.astudio != nil {
+						if req.control != "" {
+							_ = mgr.astudio.SendControl(rootCtx, targetRawID, req.control)
+						} else if req.text != "" {
+							totalItems := 0
+							if isValidConvID(targetCID) {
+								if parsed, perr := mgr.getParsedTranscript(targetCID); perr == nil {
+									totalItems = len(parsed.items)
+								}
+							}
+							func() {
+								handle := queues.BeginDirectSend(targetCID, bpid)
+								delivered := false
+								defer func() {
+									queues.EndDirectSend(handle, totalItems, delivered)
+								}()
+								sendText, roleCompatRev := maybePrependSendCompatRole(roles, providerAStudio, targetCID, bpid, req.text)
+								if _, serr := mgr.astudio.SendMessage(rootCtx, targetRawID, "", sendText); serr == nil {
+									delivered = true
+									if roleCompatRev > 0 {
+										roles.MarkSendCompatInjected(targetCID, bpid, roleCompatRev)
+									}
+									if mgr.teams != nil && isValidConvID(targetCID) {
+										mgr.teams.IngestPromptSignals(targetCID, "", req.text, mgr.activeTabsSnapshotForTeam(), time.Now())
+									}
+									mgr.dismissed.Clear(targetCID, bpid)
+								}
+							}()
+						}
+						mgr.notify()
+						continue
 					}
 					if req.control != "" {
 						mgr.recordTabInput(bpid)
@@ -7762,6 +7920,89 @@ func registerAgyChatRoutes(
 					return sendEmptySnapshot("", "", bpid, curDraft, pendingAuth, curRole, sv)
 				}
 				return true
+			}
+			if prov, rawID := splitConvID(cid); prov == providerAStudio && mgr.astudio != nil {
+				customTitle := mgr.getCustomTitle(cid)
+				convSwitched := sentInitial && (cid != lastSentConvID || lastSentEmpty)
+				if !sentInitial || convSwitched {
+					loadCtx, loadCancel := context.WithTimeout(rootCtx, 12*time.Second)
+					_ = mgr.astudio.EnsureSessionLoaded(loadCtx, rawID)
+					loadCancel()
+				}
+				parsed, apq, avpid, aerr := mgr.astudio.GetTranscript(rawID)
+				if aerr != nil {
+					return true
+				}
+				if avpid > 0 {
+					bpid = avpid
+				}
+				aRev := mgr.astudio.SessionRevision(rawID)
+				sig := fmt.Sprintf("astudio:%s:%d:%d:%s:%d:%d:%d:%d:%s", cid, aRev, bpid, customTitle, qRev, dRev, curDraft.UpdatedAt, len(curDraft.Text), roleSig)
+				if !force && !convSwitched && sig == lastSig && bpid == lastSentBound {
+					return true
+				}
+				chatTitle := customTitle
+				if chatTitle == "" {
+					chatTitle = parsed.title
+				}
+				var outItems []AgyChatItem
+				var hasMore bool
+				msgType := "snapshot"
+				if !sentInitial || force || convSwitched {
+					outItems, hasMore = sliceChatItems(parsed.items, 0, initLimit)
+					msgType = "snapshot"
+				} else {
+					deltaCount := len(parsed.items) - lastTotalCount + 4
+					if deltaCount < 4 {
+						deltaCount = 4
+					}
+					if deltaCount > initLimit {
+						deltaCount = initLimit
+					}
+					outItems, hasMore = sliceChatItems(parsed.items, 0, deltaCount)
+					msgType = "tail"
+				}
+				lastSig = sig
+				lastSentConvID = cid
+				lastSentEmpty = false
+				lastSentBound = bpid
+				lastSentRun = parsed.runState
+				lastSentReason = parsed.stateReason
+				lastQueueRev = qRev
+				lastDismissRev = dRev
+				lastDraftAt = curDraft.UpdatedAt
+				lastDraftLen = len(curDraft.Text)
+				lastRoleSig = roleSig
+				lastTotalCount = len(parsed.items)
+				sentInitial = true
+				frame := map[string]any{
+					"type":                    msgType,
+					"conversation_id":         cid,
+					"provider":                providerAStudio,
+					"title":                   chatTitle,
+					"bound_pid":               bpid,
+					"run_state":               parsed.runState,
+					"state_seq":               parsed.stateSeq,
+					"role":                    curRole,
+					"last_seq":                parsed.lastSeq,
+					"total_count":             len(parsed.items),
+					"has_more":                hasMore,
+					"items":                   outItems,
+					"queued_prompts":          queues.List(cid, bpid),
+					"draft_text":              curDraft.Text,
+					"draft_updated_at":        curDraft.UpdatedAt,
+					"pending_question":        apq,
+					"pending_auth_prompt":     nil,
+					"running_tasks_count":     0,
+					"running_subagents_count": 0,
+					"active_timers":           []AgyTimerSummary{},
+					"active_tasks":            []AgyTaskSummary{},
+				}
+				if parsed.stateReason != "" {
+					frame["state_reason"] = parsed.stateReason
+				}
+				payload, _ := json.Marshal(frame)
+				return ws.WriteFrame(wsOpText, payload) == nil
 			}
 			prov, tp := resolveSessionPath(cid)
 			if tp == "" {

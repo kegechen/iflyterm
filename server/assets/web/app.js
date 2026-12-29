@@ -34,6 +34,14 @@ import {
   authSubmit,
   authCancel,
   authOAuthCallback,
+  fetchAStudioStatus,
+  createAStudioWechatQR,
+  pollAStudioWechatQR,
+  selectAStudioDevice,
+  fetchAStudioModels,
+  updateAStudioSettings,
+  createAStudioSession,
+  logoutAStudio,
   ChatSocket
 } from './api.js';
 import {
@@ -154,7 +162,7 @@ const FALLBACK_ROLE_PRESETS = {
     }
   ],
   colors: ROLE_COLORS.slice(),
-  cli_support: { agy: 'hook', claude: 'hook', codex: 'send_compat', pi: 'send_compat' }
+  cli_support: { agy: 'hook', claude: 'hook', codex: 'send_compat', pi: 'send_compat', astudio: 'send_compat' }
 };
 
 const ROLE_COLOR_LABELS = {
@@ -215,11 +223,12 @@ function roleSummarySig(r) {
 function inferCliKey(provider, conversationId = '') {
   const p = String(provider || '').trim().toLowerCase();
   if (p === 'agy-desktop' || p === 'agy') return 'agy';
-  if (p === 'claude' || p === 'codex' || p === 'pi') return p;
+  if (p === 'claude' || p === 'codex' || p === 'pi' || p === 'astudio') return p;
   const cid = String(conversationId || '').trim().toLowerCase();
   if (cid.startsWith('claude:')) return 'claude';
   if (cid.startsWith('codex:')) return 'codex';
   if (cid.startsWith('pi:')) return 'pi';
+  if (cid.startsWith('astudio:')) return 'astudio';
   if (cid.startsWith('agy-desktop:') || cid) return 'agy';
   return '';
 }
@@ -4337,6 +4346,371 @@ function openTitleModal() {
 }
 
 // Download Host File Modal (/api/fs/complete?mode=all)
+function openAStudioModal() {
+  let pollTimer = null;
+  let pollSeq = 0;
+  let renderSeq = 0;
+  let closed = false;
+  const stopPoll = () => {
+    pollSeq++;
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+  };
+  openModal({
+    title: 'AStudio 远程控制接入',
+    bodyHtml: '<div id="astudioModalBody"><div class="empty-hint" style="padding:12px">正在读取 AStudio 状态...</div></div>',
+    footHtml: '<button type="button" class="btn-secondary" id="btnCloseAStudio">关闭</button>',
+    onMount() {
+      const wrap = $('astudioModalBody');
+      const closeBtn = $('btnCloseAStudio');
+      const prevClose = modalRoot._shareClose;
+      const cleanup = () => {
+        closed = true;
+        stopPoll();
+        if (typeof prevClose === 'function') prevClose();
+      };
+      modalRoot._shareClose = cleanup;
+      closeBtn.onclick = () => closeModal();
+
+      const renderStatus = async (refresh = false) => {
+        stopPoll();
+        const myRenderSeq = ++renderSeq;
+        try {
+          const st = await fetchAStudioStatus(refresh);
+          if (closed || myRenderSeq !== renderSeq) return;
+          const badge = st.connected && st.desktop_online
+            ? '<span class="status-badge running">已连接 · 桌面在线</span>'
+            : (st.signed_in
+              ? '<span class="status-badge waiting">已登录 · 等待桌面在线</span>'
+              : '<span class="status-badge idle">未登录</span>');
+          const devicesHtml = Array.isArray(st.devices) && st.devices.length
+            ? '<div class="field-group"><label class="field-label">可用 AStudio 桌面设备</label><div class="fs-list">'
+              + st.devices.map(d => {
+                const active = d.device_id === st.target_device_id;
+                const tag = (d.online ? '在线' : '离线') + (d.remote_enabled ? ' · 远控已开' : ' · 远控未开');
+                return '<button type="button" class="fs-row" data-astudio-dev="' + escapeHtml(d.device_id) + '" data-astudio-name="' + escapeHtml(d.name || '') + '">'
+                  + '<span>' + (active ? '✓ ' : '') + escapeHtml(d.name || d.device_id) + '</span>'
+                  + '<span style="margin-left:auto;opacity:.7;font-size:12px">' + escapeHtml(tag) + '</span></button>';
+              }).join('') + '</div></div>'
+            : '';
+          wrap.innerHTML = ''
+            + '<div style="display:flex;align-items:center;gap:8px;margin-bottom:12px">' + badge
+            + (st.signed_in ? '<span style="font-size:12px;opacity:.8">' + escapeHtml(st.display_name || st.uid || '') + ' · 会话 ' + Number(st.session_count || 0) + '</span>' : '')
+            + '</div>'
+            + (st.last_error ? '<div style="color:#dc2626;font-size:12px;margin-bottom:10px">' + escapeHtml(st.last_error) + '</div>' : '')
+            + '<div class="field-group"><label class="field-label">AStudio 远程控制链接或设备 ID</label>'
+            + '<div style="display:flex;gap:8px">'
+            + '<input class="field-input" id="astudioTargetInput" value="' + escapeHtml(st.target_device_id || '') + '" placeholder="粘贴 https://astudio.xf-yun.com/r/device-.../ 或 device-...">'
+            + '<button type="button" class="btn-secondary" id="btnAStudioSaveTarget">绑定</button>'
+            + '</div></div>'
+            + devicesHtml
+            + '<div id="astudioQrBox" style="margin:12px 0"></div>'
+            + (st.connected && st.desktop_online
+              ? '<div class="field-group"><label class="field-label">新建 AStudio 角色对话（可指定模型与项目）</label>'
+                + '<div id="astudioNewFormMeta" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px">'
+                + '<select class="field-input" id="astudioNewRole">'
+                + '<option value="">角色：默认（不设角色）</option>'
+                + '<option value="reviewer">独立评审官（评审代码/方案）</option>'
+                + '<option value="engineer">研发工程师（编码/测试）</option>'
+                + '<option value="architect">架构师（方案/接口设计）</option>'
+                + '<option value="coordinator">话事人（调度/把关）</option>'
+                + '</select>'
+                + '<select class="field-input" id="astudioNewModel"><option value="">模型：加载中...</option></select>'
+                + '<select class="field-input" id="astudioNewProject"><option value="">项目：默认日常会话</option></select>'
+                + '<select class="field-input" id="astudioNewPerm">'
+                + '<option value="">权限：沿用默认</option>'
+                + '<option value="approval-required">操作前确认</option>'
+                + '<option value="auto">自动</option>'
+                + '<option value="full-access">完全访问</option>'
+                + '</select>'
+                + '</div>'
+                + '<div style="display:flex;gap:8px">'
+                + '<input class="field-input" id="astudioNewPrompt" placeholder="输入首条任务/评审指令，直接发起 AStudio 角色会话...">'
+                + '<button type="button" class="btn-primary" id="btnAStudioNew">创建并发送</button>'
+                + '</div></div>'
+              : '')
+            + '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">'
+            + '<button type="button" class="btn-primary" id="btnAStudioQr">' + (st.signed_in ? '重新微信扫码登录' : '微信扫码登录 Astron') + '</button>'
+            + (st.signed_in ? '<button type="button" class="btn-secondary" id="btnAStudioRefresh">刷新设备</button>' : '')
+            + (st.signed_in ? '<button type="button" class="btn-secondary" id="btnAStudioLogout">退出账号</button>' : '')
+            + '</div>';
+
+          const saveBtn = $('btnAStudioSaveTarget');
+          if (saveBtn) {
+            saveBtn.onclick = async () => {
+              const raw = ($('astudioTargetInput')?.value || '').trim();
+              if (!raw) { showToast('请输入远控链接或设备 ID'); return; }
+              try {
+                await selectAStudioDevice({ remoteUrl: raw });
+                showToast('已更新目标 AStudio 设备');
+                await renderStatus(true);
+                await refreshConversationsList(false);
+              } catch (err) {
+                showToast('绑定失败：' + err.message);
+              }
+            };
+          }
+
+          wrap.querySelectorAll('[data-astudio-dev]').forEach(btn => {
+            btn.onclick = async () => {
+              try {
+                await selectAStudioDevice({ deviceId: btn.dataset.astudioDev, name: btn.dataset.astudioName });
+                showToast('已切换 AStudio 设备');
+                await renderStatus(false);
+                await refreshConversationsList(false);
+              } catch (err) {
+                showToast('切换失败：' + err.message);
+              }
+            };
+          });
+
+          const newBtn = $('btnAStudioNew');
+          if (newBtn) {
+            // Load live desktop models and projects into selectors asynchronously.
+            fetchAStudioModels('').then(meta => {
+              if (closed || myRenderSeq !== renderSeq) return;
+              const selModel = $('astudioNewModel');
+              if (selModel && Array.isArray(meta.models)) {
+                const curId = (meta.settings && meta.settings.model_id) || '';
+                selModel.innerHTML = '<option value="">模型：沿用当前默认</option>'
+                  + meta.models.filter(m => !m.disabled).map(m => {
+                    const grp = m.group && m.group !== 'builtin' ? ' [' + m.group + ']' : '';
+                    const isCur = m.model_id === curId ? ' (默认)' : '';
+                    return '<option value="' + escapeHtml(m.model_id) + '">' + escapeHtml((m.name || m.model_id) + grp + isCur) + '</option>';
+                  }).join('');
+              }
+              const selProj = $('astudioNewProject');
+              if (selProj && Array.isArray(meta.projects)) {
+                selProj.innerHTML = '<option value="">项目：默认日常会话</option>'
+                  + meta.projects.map(p => '<option value="' + escapeHtml(p.id) + '">' + escapeHtml(p.title || p.workspace_root || p.id) + '</option>').join('');
+              }
+            }).catch(() => {
+              const selModel = $('astudioNewModel');
+              if (selModel && !closed) selModel.innerHTML = '<option value="">模型：沿用当前默认</option>';
+            });
+
+            newBtn.onclick = async () => {
+              const txt = ($('astudioNewPrompt')?.value || '').trim();
+              if (!txt) { showToast('请输入首条消息'); return; }
+              const roleId = ($('astudioNewRole')?.value || '').trim();
+              const modelId = ($('astudioNewModel')?.value || '').trim();
+              const projectId = ($('astudioNewProject')?.value || '').trim();
+              const permissionMode = ($('astudioNewPerm')?.value || '').trim();
+              newBtn.disabled = true;
+              try {
+                const res = await createAStudioSession({ text: txt, roleId, modelId, projectId, permissionMode });
+                closeModal();
+                await refreshConversationsList(false);
+                if (res && res.conversation_id) {
+                  openConversation({ conversationId: res.conversation_id, pid: Number(res.wt_pid || 0) });
+                }
+              } catch (err) {
+                if (!closed) newBtn.disabled = false;
+                showToast('创建失败：' + err.message);
+              }
+            };
+          }
+
+          const refBtn = $('btnAStudioRefresh');
+          if (refBtn) refBtn.onclick = () => renderStatus(true);
+
+          const outBtn = $('btnAStudioLogout');
+          if (outBtn) {
+            outBtn.onclick = async () => {
+              try {
+                await logoutAStudio();
+                showToast('已退出 AStudio 账号');
+                await renderStatus(false);
+                await refreshConversationsList(false);
+              } catch (err) {
+                showToast('退出失败：' + err.message);
+              }
+            };
+          }
+
+          const qrBtn = $('btnAStudioQr');
+          if (qrBtn) {
+            qrBtn.onclick = async () => {
+              stopPoll();
+              const seq = pollSeq;
+              const qrBox = $('astudioQrBox');
+              if (!qrBox) return;
+              qrBox.innerHTML = '<div class="empty-hint" style="padding:8px">正在生成微信登录二维码...</div>';
+              try {
+                const qr = await createAStudioWechatQR();
+                if (closed || seq !== pollSeq) return;
+                const imgHtml = qr.image_data_url
+                  ? '<img src="' + escapeHtml(qr.image_data_url) + '" alt="微信扫码登录" style="width:180px;height:180px;border-radius:8px;background:#fff;padding:6px">'
+                  : '<a href="' + escapeHtml(qr.image_url) + '" target="_blank" rel="noopener">点击打开微信扫码二维码</a>';
+                qrBox.innerHTML = '<div style="text-align:center">' + imgHtml
+                  + '<div id="astudioQrHint" style="font-size:12px;opacity:.8;margin-top:6px">请使用微信扫码确认登录（60秒内有效）</div>'
+                  + '<div id="astudioAccChoices" style="margin-top:8px"></div></div>';
+
+                const deadline = Date.now() + Number(qr.expires_in_ms || 60000);
+                const doPoll = async (accountId = '') => {
+                  if (closed || seq !== pollSeq) return;
+                  if (!accountId && Date.now() > deadline) {
+                    const h = $('astudioQrHint');
+                    if (h) h.textContent = '二维码已过期，请重新点击获取';
+                    return;
+                  }
+                  try {
+                    const pr = await pollAStudioWechatQR(qr.fd, accountId);
+                    if (closed || seq !== pollSeq) return;
+                    if (pr.status === 'pending') {
+                      pollTimer = setTimeout(() => doPoll(''), 2000);
+                    } else if (pr.status === 'unbound') {
+                      const h = $('astudioQrHint');
+                      if (h) h.textContent = '该微信尚未绑定 Astron 账号，请先在 AStudio 中绑定。';
+                    } else if (pr.status === 'select_account' && Array.isArray(pr.accounts)) {
+                      const h = $('astudioQrHint');
+                      if (h) h.textContent = '扫码成功，请选择要登录的 Astron 账号：';
+                      const box = $('astudioAccChoices');
+                      if (box) {
+                        box.innerHTML = pr.accounts.map(a => '<button type="button" class="btn-secondary" style="margin:4px" data-astudio-acc="' + escapeHtml(a.account_id) + '">'
+                          + escapeHtml(a.username || a.account_id) + '</button>').join('');
+                        box.querySelectorAll('[data-astudio-acc]').forEach(ab => {
+                          ab.onclick = () => {
+                            box.querySelectorAll('[data-astudio-acc]').forEach(b => { b.disabled = true; });
+                            doPoll(ab.dataset.astudioAcc);
+                          };
+                        });
+                      }
+                    } else if (pr.status === 'authenticated') {
+                      showToast('AStudio 微信扫码登录成功');
+                      await renderStatus(true);
+                      await refreshConversationsList(false);
+                    }
+                  } catch (perr) {
+                    if (closed || seq !== pollSeq) return;
+                    const h = $('astudioQrHint');
+                    if (h) h.textContent = '登录轮询失败：' + perr.message;
+                  }
+                };
+                pollTimer = setTimeout(() => doPoll(''), 2000);
+              } catch (err) {
+                if (closed || seq !== pollSeq) return;
+                qrBox.innerHTML = '<div style="color:#dc2626;font-size:12px">获取二维码失败：' + escapeHtml(err.message) + '</div>';
+              }
+            };
+          }
+        } catch (err) {
+          if (closed || myRenderSeq !== renderSeq) return;
+          wrap.innerHTML = '<div style="color:#dc2626;font-size:12px">读取状态失败：' + escapeHtml(err.message) + '</div>';
+        }
+      };
+
+      renderStatus(false);
+    }
+  });
+}
+
+function openAStudioModelModal(conversationId) {
+  let closed = false;
+  openModal({
+    title: '切换 AStudio 模型与权限',
+    bodyHtml: '<div id="astudioModelModalBody"><div class="empty-hint" style="padding:12px">正在拉取桌面端可用模型...</div></div>',
+    footHtml: '<button type="button" class="btn-secondary" id="btnCancelAStudioModel">取消</button>'
+      + '<button type="button" class="btn-primary" id="btnSaveAStudioModel" disabled>应用设置</button>',
+    onMount() {
+      const wrap = $('astudioModelModalBody');
+      const cancelBtn = $('btnCancelAStudioModel');
+      const saveBtn = $('btnSaveAStudioModel');
+      const prevClose = modalRoot._shareClose;
+      modalRoot._shareClose = () => {
+        closed = true;
+        if (typeof prevClose === 'function') prevClose();
+      };
+      cancelBtn.onclick = () => closeModal();
+
+      fetchAStudioModels(conversationId).then(meta => {
+        if (closed) return;
+        const models = Array.isArray(meta.models) ? meta.models : [];
+        const cur = meta.settings || {};
+        const perms = Array.isArray(meta.permission_modes) && meta.permission_modes.length
+          ? meta.permission_modes
+          : [
+            { value: 'approval-required', label: '操作前确认' },
+            { value: 'auto', label: '自动' },
+            { value: 'full-access', label: '完全访问' }
+          ];
+        wrap.innerHTML = ''
+          + '<div class="field-group"><label class="field-label">当前会话模型</label>'
+          + '<select class="field-input" id="astudioEditModel">'
+          + models.map(m => {
+            const grp = m.group && m.group !== 'builtin' ? ' [' + m.group + ']' : '';
+            const dis = m.disabled ? ' disabled' : '';
+            const sel = m.model_id === cur.model_id ? ' selected' : '';
+            return '<option value="' + escapeHtml(m.model_id) + '"' + sel + dis + '>'
+              + escapeHtml((m.name || m.model_id) + grp + (m.disabled ? '（不可用）' : '')) + '</option>';
+          }).join('')
+          + '</select></div>'
+          + '<div class="field-group" id="astudioEffortGroup"><label class="field-label">推理强度</label>'
+          + '<select class="field-input" id="astudioEditEffort"></select></div>'
+          + '<div class="field-group"><label class="field-label">权限模式</label>'
+          + '<select class="field-input" id="astudioEditPerm">'
+          + perms.map(p => '<option value="' + escapeHtml(p.value) + '"' + (p.value === cur.permission_mode ? ' selected' : '') + '>'
+            + escapeHtml(p.label || p.value) + '</option>').join('')
+          + '</select></div>';
+
+        const selModel = $('astudioEditModel');
+        const selEffort = $('astudioEditEffort');
+        const effortGroup = $('astudioEffortGroup');
+        const syncEffortOptions = () => {
+          const picked = models.find(m => m.model_id === selModel.value);
+          const list = picked && Array.isArray(picked.reasoning_efforts) ? picked.reasoning_efforts : [];
+          if (!list.length) {
+            effortGroup.classList.add('hidden');
+            selEffort.innerHTML = '';
+            return;
+          }
+          effortGroup.classList.remove('hidden');
+          const defVal = (picked.model_id === cur.model_id && cur.reasoning_effort) || picked.default_reasoning_effort || list[0];
+          selEffort.innerHTML = list.map(ev => '<option value="' + escapeHtml(ev) + '"' + (ev === defVal ? ' selected' : '') + '>'
+            + escapeHtml(ev) + '</option>').join('');
+        };
+        selModel.onchange = syncEffortOptions;
+        syncEffortOptions();
+        saveBtn.disabled = false;
+
+        saveBtn.onclick = async () => {
+          const nextModel = selModel.value || '';
+          const nextEffort = effortGroup.classList.contains('hidden') ? '' : (selEffort.value || '');
+          const nextPerm = ($('astudioEditPerm')?.value || '');
+          const modelChanged = nextModel !== cur.model_id;
+          const sendModel = modelChanged ? nextModel : '';
+          const sendEffort = nextEffort && (modelChanged || nextEffort !== cur.reasoning_effort) ? nextEffort : '';
+          const sendPerm = nextPerm && nextPerm !== cur.permission_mode ? nextPerm : '';
+          if (!sendModel && !sendEffort && !sendPerm) {
+            showToast('未修改设置');
+            closeModal();
+            return;
+          }
+          saveBtn.disabled = true;
+          try {
+            await updateAStudioSettings({
+              conversationId,
+              modelId: sendModel,
+              reasoningEffort: sendEffort,
+              permissionMode: sendPerm
+            });
+            showToast('已更新 AStudio 会话模型与权限');
+            closeModal();
+          } catch (err) {
+            if (!closed) saveBtn.disabled = false;
+            showToast('更新失败：' + err.message);
+          }
+        };
+      }).catch(err => {
+        if (closed) return;
+        wrap.innerHTML = '<div style="color:#dc2626;font-size:12px">读取模型列表失败：' + escapeHtml(err.message) + '</div>';
+      });
+    }
+  });
+}
+
 function openDownloadFileModal() {
   const initQ = store.active.cwd || '';
   openModal({
@@ -5102,6 +5476,7 @@ btnReturnMainSession.onclick = () => {
 btnGlobalMore.onclick = () => {
   openPopover(btnGlobalMore, ''
     + '<button type="button" class="popover-item" data-pop="settings">偏好设置（主题 / 排序 / 快捷键）</button>'
+    + '<button type="button" class="popover-item" data-pop="astudio">AStudio 远程控制（扫码登录 / 设备）</button>'
     + '<button type="button" class="popover-item" data-pop="download-file">下载电脑文件</button>'
     + '<button type="button" class="popover-item" data-pop="refresh">刷新会话列表</button>'
     + '<div class="popover-sep"></div>'
@@ -5118,6 +5493,7 @@ function resolveShareMeta() {
     else if (a.conversationId.startsWith('claude:')) provider = 'claude';
     else if (a.conversationId.startsWith('codex:')) provider = 'codex';
     else if (a.conversationId.startsWith('pi:')) provider = 'pi';
+    else if (a.conversationId.startsWith('astudio:')) provider = 'astudio';
     else provider = 'agy';
   }
   return { sessionTitle: cleanTitle, provider };
@@ -5207,6 +5583,9 @@ btnChatMore.onclick = () => {
     html += '<div class="popover-label">' + (a.rootConversationId ? '当前子会话' : '当前会话') + '</div>';
     if (!a.rootConversationId) {
       html += '<button type="button" class="popover-item" data-pop="role">🎭 设置会话角色</button>';
+      if (a.provider === 'astudio' || (a.conversationId && a.conversationId.startsWith('astudio:'))) {
+        html += '<button type="button" class="popover-item" data-pop="astudio-model">🤖 切换 AStudio 模型 / 权限</button>';
+      }
     }
     if (hasConv) {
       html += '<button type="button" class="popover-item" data-pop="share-session">分享 / 导出当前会话</button>'
@@ -5507,11 +5886,13 @@ popoverRoot.onclick = async e => {
     return;
   }
   if (pop === 'settings') openSettingsModal();
+  else if (pop === 'astudio') openAStudioModal();
   else if (pop === 'download-file') openDownloadFileModal();
   else if (pop === 'refresh') { await refreshConversationsList(false); showToast('已刷新'); }
   else if (pop === 'open-term') openTerminalUrl(activeTerminalPid());
   else if (pop === 'copy-short') copyText(shortConvId(store.active.conversationId), '已复制会话编号');
   else if (pop === 'role') openRoleModalForTarget({ conversationId: store.active.conversationId, pid: store.active.boundPid });
+  else if (pop === 'astudio-model') openAStudioModelModal(store.active.conversationId);
   else if (pop === 'share-session') openShareForSession();
   else if (pop === 'rename') openTitleModal();
   else if (pop === 'chat-search') openInChatSearch();

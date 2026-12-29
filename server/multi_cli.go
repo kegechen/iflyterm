@@ -139,7 +139,7 @@ func trimSessionCwdCacheLocked(maxEntries int) {
 
 func splitConvID(convID string) (provider, rawID string) {
 	s := strings.TrimSpace(convID)
-	for _, p := range []string{providerAgyDesktop, providerClaude, providerCodex, providerPi} {
+	for _, p := range []string{providerAgyDesktop, providerClaude, providerCodex, providerPi, providerAStudio} {
 		prefix := p + ":"
 		if strings.HasPrefix(s, prefix) {
 			return p, strings.TrimPrefix(s, prefix)

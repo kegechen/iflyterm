@@ -335,6 +335,65 @@ export function authOAuthCallback({ promptId, wtPid, callbackUrl }) {
   });
 }
 
+export function fetchAStudioStatus(refresh = false) {
+  return requestJson('/api/astudio/status' + (refresh ? '?refresh=1' : ''));
+}
+
+export function createAStudioWechatQR() {
+  return requestJson('/api/astudio/qr-code', { method: 'POST' });
+}
+
+export function pollAStudioWechatQR(fd, accountId = '') {
+  return requestJson('/api/astudio/qr-poll', {
+    method: 'POST',
+    body: JSON.stringify({ fd, account_id: accountId || '' })
+  });
+}
+
+export function selectAStudioDevice({ deviceId = '', remoteUrl = '', name = '' }) {
+  return requestJson('/api/astudio/select-device', {
+    method: 'POST',
+    body: JSON.stringify({ device_id: deviceId, remote_url: remoteUrl, name })
+  });
+}
+
+export function fetchAStudioModels(conversationId = '') {
+  const qs = conversationId ? '?conversation_id=' + encodeURIComponent(conversationId) : '';
+  return requestJson('/api/astudio/models' + qs);
+}
+
+export function updateAStudioSettings({ conversationId = '', modelId = '', reasoningEffort = '', permissionMode = '' }) {
+  return requestJson('/api/astudio/settings', {
+    method: 'POST',
+    body: JSON.stringify({
+      conversation_id: conversationId,
+      model_id: modelId,
+      reasoning_effort: reasoningEffort,
+      permission_mode: permissionMode
+    })
+  });
+}
+
+export function createAStudioSession({ text, projectId = '', cwd = '', modelId = '', reasoningEffort = '', permissionMode = '', roleId = '', extraConstraints = '' }) {
+  return requestJson('/api/astudio/new', {
+    method: 'POST',
+    body: JSON.stringify({
+      text,
+      project_id: projectId,
+      cwd,
+      model_id: modelId,
+      reasoning_effort: reasoningEffort,
+      permission_mode: permissionMode,
+      role_id: roleId,
+      extra_constraints: extraConstraints
+    })
+  });
+}
+
+export function logoutAStudio() {
+  return requestJson('/api/astudio/logout', { method: 'POST' });
+}
+
 export function fetchMonitor({ conversationId = '', rootConversationId = '', pid = 0, includeRbuild = false } = {}) {
   const sp = new URLSearchParams();
   if (conversationId) sp.set('conversation_id', conversationId);

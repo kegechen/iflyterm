@@ -85,10 +85,11 @@ var (
 		"slate":   true,
 	}
 	roleCLISupport = map[string]string{
-		"agy":    "hook",
-		"claude": "hook",
-		"codex":  "send_compat",
-		"pi":     "send_compat",
+		"agy":     "hook",
+		"claude":  "hook",
+		"codex":   "send_compat",
+		"pi":      "send_compat",
+		"astudio": "send_compat",
 	}
 	ansiCSIRe = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
 	ansiOSCRe = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
@@ -759,7 +760,7 @@ func maybePrependSendCompatRole(roles *agyRoleStore, provider, convID string, wt
 	if roles == nil {
 		return text, 0
 	}
-	if provider != providerPi && provider != providerCodex {
+	if provider != providerPi && provider != providerCodex && provider != providerAStudio {
 		return text, 0
 	}
 	trimmed := strings.TrimSpace(text)

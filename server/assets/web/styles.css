@@ -708,6 +708,7 @@ input[type="search"]::-webkit-search-decoration {
 .prov-claude { color: #D97706; }
 .prov-codex { color: #16A34A; }
 .prov-pi { color: #7C3AED; }
+.prov-astudio { color: #0284C7; }
 
 /* Unified 5-state capsule skeleton: shared pill geometry + left 6px dot + 1.5px border semantics */
 .status-badge {

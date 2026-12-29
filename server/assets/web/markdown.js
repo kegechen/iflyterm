@@ -44,8 +44,10 @@ export function normalizeFileLinkPath(raw) {
 export function shortConvId(convId) {
   if (!convId) return '';
   let raw = String(convId);
+  const isAStudio = raw.startsWith('astudio:');
   const colon = raw.indexOf(':');
   if (colon >= 0) raw = raw.slice(colon + 1);
+  if (isAStudio && raw.toLowerCase().startsWith('thread-')) raw = raw.slice(7);
   const alnum = raw.replace(/[^a-zA-Z0-9]/g, '');
   return alnum ? '#' + alnum.slice(0, 4).toLowerCase() : '';
 }

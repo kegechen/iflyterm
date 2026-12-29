@@ -98,8 +98,11 @@ func normalizeWorktreePath(p string) string {
 
 // peerShortCode returns the 4-char lowercase short identifier after stripping any provider prefix.
 func peerShortCode(convID string) string {
-	_, raw := splitConvID(strings.TrimSpace(convID))
+	prov, raw := splitConvID(strings.TrimSpace(convID))
 	raw = strings.ToLower(strings.TrimSpace(raw))
+	if prov == providerAStudio {
+		raw = strings.TrimPrefix(raw, "thread-")
+	}
 	if len(raw) >= 4 {
 		return raw[:4]
 	}
@@ -415,15 +418,20 @@ func matchPeerTarget(tabs []AgyTabSummary, selector string) (*AgyTabSummary, []A
 		return nil, nil, errors.New("无效的目标会话标识")
 	}
 
-	// 2. Exact full conversation_id or exact raw UUID (provider-stripped) match.
+	// 2. Exact full conversation_id or exact raw UUID (provider-stripped, plus AStudio "thread-" stripped) match.
 	var exact []AgyTabSummary
 	for _, t := range tabs {
 		cid := strings.ToLower(strings.TrimSpace(t.ConversationID))
 		if cid == "" {
 			continue
 		}
-		_, raw := splitConvID(cid)
-		if cid == norm || strings.ToLower(raw) == norm {
+		prov, raw := splitConvID(cid)
+		rawLow := strings.ToLower(raw)
+		trimmedAStudio := rawLow
+		if prov == providerAStudio {
+			trimmedAStudio = strings.TrimPrefix(rawLow, "thread-")
+		}
+		if cid == norm || rawLow == norm || trimmedAStudio == norm {
 			exact = append(exact, t)
 		}
 	}
@@ -445,8 +453,9 @@ func matchPeerTarget(tabs []AgyTabSummary, selector string) (*AgyTabSummary, []A
 		if cid == "" {
 			continue
 		}
-		_, raw := splitConvID(cid)
-		if strings.HasPrefix(strings.ToLower(raw), norm) {
+		prov, raw := splitConvID(cid)
+		rawLow := strings.ToLower(raw)
+		if strings.HasPrefix(rawLow, norm) || (prov == providerAStudio && strings.HasPrefix(strings.TrimPrefix(rawLow, "thread-"), norm)) {
 			prefixed = append(prefixed, t)
 		}
 	}
