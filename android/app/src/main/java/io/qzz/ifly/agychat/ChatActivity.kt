@@ -3444,11 +3444,7 @@ class ChatActivity : AppCompatActivity() {
 
     private fun renderQueuePanel(scrollToNewest: Boolean = false) {
         val queued = warmSession.queuedPrompts
-        val activeRun = warmSession.runState == "running" ||
-            warmSession.runState == "needs_review" ||
-            warmSession.runState == "waiting"
-        val inProg = if (activeRun) warmSession.inProgressPrompt else null
-        if ((queued.isEmpty() && inProg == null) || activeSessionKind != "main") {
+        if (queued.isEmpty() || activeSessionKind != "main") {
             binding.panelQueue.visibility = View.GONE
             lastQueueRenderKey = ""
             return
@@ -3459,31 +3455,23 @@ class ChatActivity : AppCompatActivity() {
         val unsyncedCount = queued.count { !it.syncedToServer }
         val allSynced = unsyncedCount == 0 && warmSession.serverQueueSupported
         binding.tvQueueHeader.text = when {
-            inProg != null && queued.isNotEmpty() && online && unsyncedCount > 0 && warmSession.serverQueueSupported ->
-                "待发送队列 (${queued.size} · 处理中 1 · 待同步 $unsyncedCount)"
-            inProg != null && queued.isNotEmpty() && online ->
-                "待发送队列 (${queued.size} · 处理中 1 · 电脑托管)"
-            inProg != null && queued.isEmpty() ->
-                "处理中 (1) · 待发 0"
             allSynced && online -> "待发送队列 (${queued.size} · 电脑托管 · 离线可续发)"
             online && unsyncedCount > 0 && warmSession.serverQueueSupported -> "待发送队列 (${queued.size} · 待同步 $unsyncedCount)"
             online -> "待发送队列 (${queued.size} · 本地已持久保存)"
             else -> "待发送队列 (${queued.size} · 本地离线暂存)"
         }
-        binding.tvQueueClear.visibility = if (queued.isNotEmpty()) View.VISIBLE else View.GONE
+        binding.tvQueueClear.visibility = View.VISIBLE
         binding.tvQueueToggle.text = if (expanded) "收起 ▾" else "展开 ▸"
 
-        val inProgSig = if (inProg != null) "${inProg.id}:${inProg.summary.hashCode()}:${inProg.submittedAt}" else ""
         if (!expanded) {
             binding.scrollQueueItems.visibility = View.GONE
-            lastQueueRenderKey = "collapsed:${queued.size}:$inProgSig:$online:$unsyncedCount:${warmSession.serverQueueSupported}"
+            lastQueueRenderKey = "collapsed:${queued.size}:$online:$unsyncedCount:${warmSession.serverQueueSupported}"
             return
         }
 
         binding.scrollQueueItems.visibility = View.VISIBLE
         val renderKey = buildString {
-            append("expanded:").append(online).append(':').append(warmSession.serverQueueSupported)
-                .append(':').append(inProgSig).append(':')
+            append("expanded:").append(online).append(':').append(warmSession.serverQueueSupported).append(':')
             for (q in queued) {
                 append(q.id).append(':').append(q.syncedToServer).append(':').append(q.createdAt)
                     .append(':').append(q.text.hashCode()).append('|')
@@ -3503,11 +3491,9 @@ class ChatActivity : AppCompatActivity() {
         container.removeAllViews()
         val dp = resources.displayMetrics.density
 
-        // Count both the pinned in-progress row and pending rows for visible tray height (P2-2).
-        val totalRows = queued.size + if (inProg != null) 1 else 0
         val maxVisibleRows = 3
         val scrollLp = binding.scrollQueueItems.layoutParams
-        val targetH = if (totalRows > maxVisibleRows) {
+        val targetH = if (queued.size > maxVisibleRows) {
             (maxVisibleRows * 52 * dp).toInt()
         } else {
             ViewGroup.LayoutParams.WRAP_CONTENT
@@ -3515,57 +3501,6 @@ class ChatActivity : AppCompatActivity() {
         if (scrollLp.height != targetH) {
             scrollLp.height = targetH
             binding.scrollQueueItems.layoutParams = scrollLp
-        }
-
-        if (inProg != null) {
-            val activeRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = android.view.Gravity.CENTER_VERTICAL
-                setBackgroundResource(R.drawable.bg_option_normal)
-                setPadding((10 * dp).toInt(), (6 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt())
-            }
-            val badge = TextView(this).apply {
-                text = "处理中"
-                textSize = 11f
-                setTypeface(typeface, android.graphics.Typeface.BOLD)
-                setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.accent_blue))
-                setBackgroundResource(R.drawable.bg_pill)
-                setPadding((7 * dp).toInt(), (2 * dp).toInt(), (7 * dp).toInt(), (2 * dp).toInt())
-            }
-            val tvActive = TextView(this).apply {
-                text = inProg.summary
-                maxLines = 2
-                ellipsize = android.text.TextUtils.TruncateAt.END
-                textSize = 13f
-                setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_primary))
-            }
-            activeRow.addView(
-                badge,
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    marginEnd = (7 * dp).toInt()
-                }
-            )
-            activeRow.addView(tvActive, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            val tStr = formatQueueTimeHm(if (inProg.submittedAt > 0L) inProg.submittedAt else inProg.dispatchedAt)
-            if (tStr.isNotEmpty()) {
-                val tvTime = TextView(this).apply {
-                    text = tStr
-                    textSize = 11f
-                    setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_muted))
-                }
-                activeRow.addView(
-                    tvTime,
-                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                        marginStart = (6 * dp).toInt()
-                    }
-                )
-            }
-            container.addView(
-                activeRow,
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = (5 * dp).toInt()
-                }
-            )
         }
 
         for (q in queued) {

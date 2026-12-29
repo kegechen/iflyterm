@@ -1124,36 +1124,16 @@ function formatQueueTimeHM(ms) {
 
 export function renderQueueTrayHtml(store) {
   const q = store.active.queuedPrompts || [];
-  const runState = store.active.runState || 'idle';
-  const qs = store.active.queueStatus || null;
-  const inProg = (qs && qs.in_progress && (runState === 'running' || runState === 'needs_review' || runState === 'waiting'))
-    ? qs.in_progress
-    : null;
-  if (q.length === 0 && !inProg) return '';
+  if (q.length === 0) return '';
   const collapsed = store.ui.queueCollapsed;
-  const headText = inProg && q.length > 0
-    ? '待发送队列 (' + q.length + ' · 处理中 1 · 电脑托管)'
-    : (inProg
-      ? '处理中 (1) · 待发 0'
-      : '待发送队列 (' + q.length + ' · 电脑托管 · 离线可续发)');
   let html = '<div class="queue-head">'
-    + '<span>' + escapeHtml(headText) + '</span>'
+    + '<span>待发送队列 (' + q.length + ' · 电脑托管 · 离线可续发)</span>'
     + '<div class="queue-head-btns">'
-    + (q.length > 0 ? '<button type="button" class="mini-btn" data-qtray-act="clear">清空</button>' : '')
+    + '<button type="button" class="mini-btn" data-qtray-act="clear">清空</button>'
     + '<button type="button" class="mini-btn" data-qtray-act="toggle">' + (collapsed ? '展开 ▸' : '收起 ▾') + '</button>'
     + '</div></div>';
   if (!collapsed) {
-    html += '<div class="queue-items">';
-    if (inProg) {
-      const activeSummary = inProg.summary || '';
-      const activeTime = formatQueueTimeHM(inProg.submitted_at || inProg.dispatched_at);
-      html += '<div class="queue-item queue-item-active">'
-        + '<span class="queue-badge-active">处理中</span>'
-        + '<span class="queue-item-text" title="' + escapeHtml(activeSummary) + '">' + escapeHtml(activeSummary) + '</span>'
-        + (activeTime ? '<span class="queue-item-time">' + escapeHtml(activeTime) + '</span>' : '')
-        + '</div>';
-    }
-    html += q.map(item => {
+    html += '<div class="queue-items">' + q.map(item => {
       const summary = summarizeQueuedPromptText(item.text);
       const tStr = formatQueueTimeHM(item.created_at);
       return '<div class="queue-item" data-qid="' + escapeHtml(item.id) + '">'
