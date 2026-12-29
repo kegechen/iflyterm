@@ -41,6 +41,10 @@ import {
   applyTheme,
   mergeChatFrame,
   normalizePromptText,
+  createOptimisticPrompt,
+  reconcileOptimisticPrompts,
+  OPTIMISTIC_RECONCILE_DELAY_MS,
+  OPTIMISTIC_RUNNING_GRACE_MS,
   setBoundedMap
 } from './store.js';
 import {
@@ -261,6 +265,10 @@ let frameRenderRaf = 0;
 let lastFrameRenderAt = 0;
 let pendingFrameRender = null;
 let authExpireTimer = null;
+let optimisticReconcileTimer = null;
+let reconcilingOptimistic = false;
+let primaryActionInFlight = false;
+const retryingOptIds = new Set();
 
 const inlineTerm = new InlineTerminalController({
   mountEl: wbTermMount,
@@ -427,7 +435,11 @@ function leavePureTerminalToWelcome() {
   a.runningSubagentsCount = 0;
   a.activeTimers = [];
   a.activeTimersLoaded = false;
+  cancelOptimisticReconcile();
+  retryingOptIds.clear();
+  a.initialized = false;
   a.optimistic = [];
+  if (a.reconciledUserSeqs instanceof Set) a.reconciledUserSeqs.clear();
   a.highlightSeq = 0;
   a.wsStatus = 'idle';
   hideSelectionQuoteFab();
@@ -483,7 +495,11 @@ function openPureTerminal(pid, tabHint = null) {
   a.runningSubagentsCount = 0;
   a.activeTimers = [];
   a.activeTimersLoaded = false;
+  cancelOptimisticReconcile();
+  retryingOptIds.clear();
+  a.initialized = false;
   a.optimistic = [];
+  if (a.reconciledUserSeqs instanceof Set) a.reconciledUserSeqs.clear();
   a.highlightSeq = 0;
   a.wsStatus = 'idle';
 
@@ -1723,6 +1739,14 @@ const chatSocket = new ChatSocket({
     }
 
     const immediate = frame.type === 'snapshot' || res.promoted || res.cleared || res.convSwitched;
+    if (res.cleared || res.convSwitched) {
+      cancelOptimisticReconcile();
+      retryingOptIds.clear();
+    } else if (store.active.optimistic.some(x => x.status === 'sent')) {
+      scheduleOptimisticReconcile(gen);
+    } else {
+      cancelOptimisticReconcile();
+    }
     scheduleFrameRender(gen, { scrollToSeq: store.ui.inChatSearchOpen ? 0 : store.active.highlightSeq, immediate });
 
     // Gap backfill protection if WS tail skipped seqs
@@ -1787,7 +1811,11 @@ async function openConversation({
   a.runningSubagentsCount = 0;
   a.activeTimers = [];
   a.activeTimersLoaded = false;
+  cancelOptimisticReconcile();
+  retryingOptIds.clear();
+  a.initialized = false;
   a.optimistic = [];
+  if (a.reconciledUserSeqs instanceof Set) a.reconciledUserSeqs.clear();
   a.highlightSeq = Number(includeSeq || 0);
   a.pendingSearchQuery = (searchQuery && Number(includeSeq || 0) > 0) ? String(searchQuery).trim() : '';
   a.wsStatus = 'connecting';
@@ -2285,19 +2313,92 @@ async function buildFinalPromptWithUploads(rawText, pendingQuote = null) {
   return innerBody;
 }
 
+function cancelOptimisticReconcile() {
+  if (optimisticReconcileTimer) {
+    clearTimeout(optimisticReconcileTimer);
+    optimisticReconcileTimer = null;
+  }
+  reconcilingOptimistic = false;
+}
+
+function scheduleOptimisticReconcile(gen) {
+  if (optimisticReconcileTimer) {
+    clearTimeout(optimisticReconcileTimer);
+    optimisticReconcileTimer = null;
+  }
+  if (gen !== activeSocketGen) return;
+  const sentOpts = store.active.optimistic.filter(x => x.status === 'sent');
+  if (sentOpts.length === 0) return;
+  const timeoutMs = store.active.runState === 'running'
+    ? OPTIMISTIC_RUNNING_GRACE_MS
+    : OPTIMISTIC_RECONCILE_DELAY_MS;
+  const now = Date.now();
+  let earliest = Infinity;
+  for (const op of sentOpts) {
+    const base = op.sentAt > 0 ? op.sentAt : op.createdAt;
+    const target = base + timeoutMs;
+    if (target < earliest) earliest = target;
+  }
+  const delayMs = Math.max(500, earliest - now);
+  optimisticReconcileTimer = setTimeout(() => {
+    optimisticReconcileTimer = null;
+    reconcileOptimisticNow(gen);
+  }, delayMs);
+}
+
+async function reconcileOptimisticNow(gen) {
+  if (gen !== activeSocketGen) return;
+  const a = store.active;
+  if (!a.optimistic.some(x => x.status === 'sent')) return;
+  if (reconcilingOptimistic) return;
+  const isSide = !!a.rootConversationId;
+  const targetCid = a.conversationId || '';
+  const targetPid = isSide ? 0 : Number(a.boundPid || 0);
+  if (!targetCid && targetPid <= 0) {
+    reconcileOptimisticPrompts(a, { runState: a.runState, nowMs: Date.now(), allowTimeout: true });
+    renderMessages({ preserveScroll: !followBottom });
+    if (a.optimistic.some(x => x.status === 'sent')) scheduleOptimisticReconcile(gen);
+    return;
+  }
+
+  reconcilingOptimistic = true;
+  try {
+    const snap = await fetchChat({
+      conversationId: targetCid,
+      pid: targetPid,
+      limit: 25
+    });
+    if (gen !== activeSocketGen) return;
+    if (snap) {
+      mergeChatFrame(store.active, { ...snap, type: 'snapshot' });
+    } else {
+      reconcileOptimisticPrompts(store.active, { runState: store.active.runState, nowMs: Date.now(), allowTimeout: true });
+    }
+    renderMessages({ preserveScroll: !followBottom });
+  } catch {
+    if (gen !== activeSocketGen) return;
+    reconcileOptimisticPrompts(store.active, { runState: store.active.runState, nowMs: Date.now(), allowTimeout: true });
+    renderMessages({ preserveScroll: !followBottom });
+  } finally {
+    if (gen === activeSocketGen) {
+      reconcilingOptimistic = false;
+      if (store.active.optimistic.some(x => x.status === 'sent')) {
+        scheduleOptimisticReconcile(gen);
+      }
+    }
+  }
+}
+
 async function sendPromptNow(finalText, mode = '') {
   const a = store.active;
   const gen = activeSocketGen;
-  const localId = 'opt_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
-  const opt = {
-    localId,
-    text: finalText,
-    norm: normalizePromptText(finalText),
-    mode,
-    status: 'sending',
-    createdAt: Date.now(),
-    error: ''
-  };
+  const now = Date.now();
+  const norm = normalizePromptText(finalText);
+  // Prevent accidental double-send while an identical prompt is still in flight.
+  if (norm && a.optimistic.some(op => op.status === 'sending' && op.norm === norm && (now - op.createdAt) < 2000)) {
+    return;
+  }
+  const opt = createOptimisticPrompt(a, finalText, mode, now);
   a.optimistic.push(opt);
   followBottom = true;
   renderMessages();
@@ -2310,25 +2411,37 @@ async function sendPromptNow(finalText, mode = '') {
       mode
     });
     if (gen !== activeSocketGen) return;
-    opt.status = 'sent';
+    const still = store.active.optimistic.find(x => x.localId === opt.localId);
+    if (!still) {
+      // Already reconciled by a fast WS frame before HTTP send response returned.
+      renderMessages({ preserveScroll: !followBottom });
+      return;
+    }
     if (resp && resp.dropped) {
-      opt.status = 'failed';
-      opt.error = resp.drop_reason || '终端未能投递';
+      still.status = 'failed';
+      still.error = resp.drop_reason || '终端未能投递';
     } else {
-      setTimeout(() => {
-        if (gen !== activeSocketGen) return;
-        const still = store.active.optimistic.find(x => x.localId === localId);
-        if (still && still.status === 'sent') {
-          still.status = 'unconfirmed';
-          renderMessages({ preserveScroll: !followBottom });
-        }
-      }, 25000);
+      still.status = 'sent';
+      still.sentAt = Date.now();
+      reconcileOptimisticPrompts(store.active, {
+        runState: store.active.runState,
+        nowMs: still.sentAt,
+        allowTimeout: false
+      });
+      if (store.active.optimistic.some(x => x.status === 'sent')) {
+        scheduleOptimisticReconcile(gen);
+      } else {
+        cancelOptimisticReconcile();
+      }
     }
     renderMessages();
   } catch (e) {
     if (gen !== activeSocketGen) return;
-    opt.status = 'failed';
-    opt.error = e.message || '发送失败';
+    const still = store.active.optimistic.find(x => x.localId === opt.localId);
+    if (still) {
+      still.status = 'failed';
+      still.error = e.message || '发送失败';
+    }
     renderMessages();
     showToast('发送失败：' + e.message);
   }
@@ -2336,7 +2449,7 @@ async function sendPromptNow(finalText, mode = '') {
 
 async function handlePrimaryAction(forceMode = '') {
   const a = store.active;
-  if (a.boundPid <= 0 || a.rootConversationId || store.ui.uploadingImages) return;
+  if (primaryActionInFlight || a.boundPid <= 0 || a.rootConversationId || store.ui.uploadingImages) return;
 
   const rawText = composerInput.value.trim();
   const hasImgs = store.ui.pendingImages.length > 0;
@@ -2364,11 +2477,14 @@ async function handlePrimaryAction(forceMode = '') {
 
   // Running + empty -> Stop (Ctrl+C)
   if (!forceMode && isRunning && !hasSendable) {
+    primaryActionInFlight = true;
     try {
       await sendChat({ pid: a.boundPid, conversationId: a.conversationId, control: 'ctrl_c' });
       showToast('已发送中断信号 (Ctrl+C)');
     } catch (e) {
       showToast('中断失败：' + e.message);
+    } finally {
+      primaryActionInFlight = false;
     }
     return;
   }
@@ -2379,12 +2495,17 @@ async function handlePrimaryAction(forceMode = '') {
   if (!hasRichMeta && /^\/rename\b/i.test(rawText)) {
     const arg = rawText.replace(/^\/rename\s*/i, '').trim();
     if (arg && a.conversationId) {
+      primaryActionInFlight = true;
       try {
         await updateTitle({ conversationId: a.conversationId, title: arg });
         clearDraftLocallyAndRemote(rawText);
         showToast('已更新标题');
         refreshConversationsList(false, { tabsOnly: false });
-      } catch (e) { showToast('修改失败：' + e.message); }
+      } catch (e) {
+        showToast('修改失败：' + e.message);
+      } finally {
+        primaryActionInFlight = false;
+      }
       return;
     }
     openTitleModal();
@@ -2397,59 +2518,71 @@ async function handlePrimaryAction(forceMode = '') {
   }
 
   const isBareInteractive = !hasRichMeta && /^\/(model|resume|config)\s*$/i.test(rawText);
-
-  let finalText;
-  try {
-    finalText = await buildFinalPromptWithUploads(rawText, pendingQuote);
-  } catch (e) {
-    showToast('图片上传失败：' + e.message);
-    return;
-  }
-
   const reqOpenSeq = openSessionSeq;
   const savedLocalPaths = store.ui.pendingLocalPaths.slice();
-  clearDraftLocallyAndRemote(rawText);
-  clearPendingImages();
-  clearPendingLocalPaths();
-  clearActivePendingQuote();
-  closeSuggest();
 
-  if (forceMode === 'steer') {
-    await sendPromptNow(finalText, 'steer');
-    return;
-  }
-  if (isRunning && forceMode !== 'direct') {
+  // Hold re-entrancy lock across async upload/build until composer is cleared and dispatch starts,
+  // preventing rapid double-click / Enter bursts from submitting the same prompt twice.
+  primaryActionInFlight = true;
+  let finalText;
+  try {
     try {
-      const resp = await queueAdd({ pid: a.boundPid, conversationId: a.conversationId, text: finalText });
-      if (!isActiveComposerSession(reqOpenSeq)) return;
-      if (resp && Array.isArray(resp.queued_prompts)) {
-        a.queuedPrompts = resp.queued_prompts;
-        renderQueueTray();
-      }
-      showToast('已加入待发送队列');
+      finalText = await buildFinalPromptWithUploads(rawText, pendingQuote);
     } catch (e) {
-      if (!isActiveComposerSession(reqOpenSeq)) return;
-      showToast('入队失败：' + e.message);
-      const restoredRich = !!(pendingQuote || savedLocalPaths.length > 0);
-      if (pendingQuote) setActivePendingQuote(pendingQuote);
-      if (savedLocalPaths.length) addLocalPathEntries(savedLocalPaths);
-      composerInput.value = restoredRich ? rawText : (rawText || finalText);
-      autoGrowComposer();
-      updateComposerButtons();
-      scheduleDraftSync();
+      showToast('图片上传失败：' + e.message);
+      return;
     }
-    return;
-  }
+    if (!isActiveComposerSession(reqOpenSeq)) return;
 
-  await sendPromptNow(finalText, '');
-  if (isBareInteractive && a.boundPid > 0) {
-    if (window.innerWidth >= 768) {
-      showToast('已发送交互命令，已在右侧打开实时终端');
-      openWorkbench('term');
-    } else {
-      showToast('已发送交互命令，正在切至终端界面...');
-      setTimeout(() => openTerminalUrl(a.boundPid), 350);
+    clearDraftLocallyAndRemote(rawText);
+    clearPendingImages();
+    clearPendingLocalPaths();
+    clearActivePendingQuote();
+    closeSuggest();
+
+    if (forceMode === 'steer') {
+      const steerPromise = sendPromptNow(finalText, 'steer');
+      primaryActionInFlight = false;
+      await steerPromise;
+      return;
     }
+    if (isRunning && forceMode !== 'direct') {
+      try {
+        const resp = await queueAdd({ pid: a.boundPid, conversationId: a.conversationId, text: finalText });
+        if (!isActiveComposerSession(reqOpenSeq)) return;
+        if (resp && Array.isArray(resp.queued_prompts)) {
+          a.queuedPrompts = resp.queued_prompts;
+          renderQueueTray();
+        }
+        showToast('已加入待发送队列');
+      } catch (e) {
+        if (!isActiveComposerSession(reqOpenSeq)) return;
+        showToast('入队失败：' + e.message);
+        const restoredRich = !!(pendingQuote || savedLocalPaths.length > 0);
+        if (pendingQuote) setActivePendingQuote(pendingQuote);
+        if (savedLocalPaths.length) addLocalPathEntries(savedLocalPaths);
+        composerInput.value = restoredRich ? rawText : (rawText || finalText);
+        autoGrowComposer();
+        updateComposerButtons();
+        scheduleDraftSync();
+      }
+      return;
+    }
+
+    const sendPromise = sendPromptNow(finalText, '');
+    primaryActionInFlight = false;
+    await sendPromise;
+    if (isBareInteractive && isActiveComposerSession(reqOpenSeq) && a.boundPid > 0) {
+      if (window.innerWidth >= 768) {
+        showToast('已发送交互命令，已在右侧打开实时终端');
+        openWorkbench('term');
+      } else {
+        showToast('已发送交互命令，正在切至终端界面...');
+        setTimeout(() => openTerminalUrl(a.boundPid), 350);
+      }
+    }
+  } finally {
+    primaryActionInFlight = false;
   }
 }
 
@@ -4783,7 +4916,70 @@ chatMessages.onclick = async e => {
     const idx = store.active.optimistic.findIndex(x => x.localId === id);
     if (idx < 0) return;
     const op = store.active.optimistic[idx];
+    if (act === 'retry-opt' && op.status === 'unconfirmed') {
+      if (retryingOptIds.has(id)) return;
+      if (store.active.boundPid <= 0 || store.active.rootConversationId) {
+        showToast('当前会话不可发送消息');
+        return;
+      }
+      const gen = activeSocketGen;
+      const targetCid = store.active.conversationId || '';
+      const targetPid = Number(store.active.boundPid || 0);
+      retryingOptIds.add(id);
+      op.verifying = true;
+      renderMessages({ preserveScroll: !followBottom });
+      (async () => {
+        let verifyFailed = false;
+        let sessionReset = false;
+        try {
+          if (targetCid || targetPid > 0) {
+            const snap = await fetchChat({ conversationId: targetCid, pid: targetPid, limit: 25 });
+            if (gen !== activeSocketGen) return;
+            if (snap) {
+              const mres = mergeChatFrame(store.active, { ...snap, type: 'snapshot' });
+              sessionReset = !!(mres.cleared || mres.convSwitched);
+            }
+          }
+        } catch {
+          verifyFailed = true;
+        } finally {
+          retryingOptIds.delete(id);
+        }
+        if (gen !== activeSocketGen) return;
+        const stillIdx = store.active.optimistic.findIndex(x => x.localId === id);
+        if (verifyFailed) {
+          if (stillIdx >= 0) store.active.optimistic[stillIdx].verifying = false;
+          renderMessages({ preserveScroll: !followBottom });
+          showToast('核验终端状态失败，请检查网络后重试');
+          return;
+        }
+        if (stillIdx < 0) {
+          renderMessages({ preserveScroll: !followBottom });
+          showToast(sessionReset ? '会话已重置，未重复发送' : '检测到终端已收到该消息，已同步（未重复发送）');
+          return;
+        }
+        const curOp = store.active.optimistic[stillIdx];
+        curOp.verifying = false;
+        if (store.active.boundPid <= 0 || store.active.rootConversationId) {
+          renderMessages({ preserveScroll: !followBottom });
+          showToast('终端已断开，无法重发');
+          return;
+        }
+        store.active.optimistic.splice(stillIdx, 1);
+        renderMessages();
+        sendPromptNow(curOp.text, curOp.mode);
+      })();
+      return;
+    }
+    if (act === 'retry-opt' && (store.active.boundPid <= 0 || store.active.rootConversationId)) {
+      showToast('当前会话不可发送消息');
+      return;
+    }
     store.active.optimistic.splice(idx, 1);
+    if (store.active.optimistic.length === 0) {
+      if (store.active.reconciledUserSeqs instanceof Set) store.active.reconciledUserSeqs.clear();
+      cancelOptimisticReconcile();
+    }
     renderMessages();
     if (act === 'retry-opt') {
       sendPromptNow(op.text, op.mode);

@@ -809,7 +809,7 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
 
   // Optimistic user prompts (4 states)
   for (const op of active.optimistic) {
-    const sig = 'op|' + op.status + '|' + (op.mode || '') + '|' + (op.error || '') + '|' + fastTextSig(op.text);
+    const sig = 'op|' + op.status + '|' + (op.verifying ? '1' : '0') + '|' + (op.mode || '') + '|' + (op.error || '') + '|' + fastTextSig(op.text);
     nodes.push({
       key: op.localId,
       sig,
@@ -821,9 +821,12 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
         } else if (op.status === 'sent') {
           stHtml = '<div class="opt-status">已发出 · 等待终端响应</div>';
         } else if (op.status === 'unconfirmed') {
-          stHtml = '<div class="opt-status unconfirmed">终端未确认 '
-            + '<button type="button" data-act="retry-opt" data-opt-id="' + escapeHtml(op.localId) + '">重发</button>'
-            + '<button type="button" data-act="edit-opt" data-opt-id="' + escapeHtml(op.localId) + '">编辑</button></div>';
+          stHtml = op.verifying
+            ? '<div class="opt-status sending">正在核验终端状态...</div>'
+            : '<div class="opt-status unconfirmed">终端未确认 '
+              + '<button type="button" data-act="retry-opt" data-opt-id="' + escapeHtml(op.localId) + '">重发</button>'
+              + '<button type="button" data-act="edit-opt" data-opt-id="' + escapeHtml(op.localId) + '">编辑</button>'
+              + '<button type="button" data-act="drop-opt" data-opt-id="' + escapeHtml(op.localId) + '">移除</button></div>';
         } else if (op.status === 'failed') {
           stHtml = '<div class="opt-status failed">发送失败' + (op.error ? '：' + escapeHtml(op.error) : '') + ' '
             + '<button type="button" data-act="retry-opt" data-opt-id="' + escapeHtml(op.localId) + '">重试</button>'

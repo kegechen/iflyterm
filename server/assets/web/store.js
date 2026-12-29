@@ -28,8 +28,275 @@ function readJsonLS(key, fallback) {
   }
 }
 
+export const OPTIMISTIC_CLOCK_SKEW_MS = 15000;
+export const OPTIMISTIC_RECONCILE_DELAY_MS = 12000;
+export const OPTIMISTIC_RUNNING_GRACE_MS = 22000;
+const TRUNCATION_MIN_PREFIX_CHARS = 64;
+const SYMBOL_TOLERANT_MIN_CHARS = 8;
+const UNINITIALIZED_TAIL_WINDOW = 40;
+const PEER_INJECTION_PREFIX_RE = /^\[(?:REQ|ACK|DONE|PING)\b/;
+
+export function normalizePromptForMatch(text) {
+  const unified = String(text || '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .replace(/\x1b\[200~/g, '')
+    .replace(/\x1b\[201~/g, '');
+  let out = '';
+  for (let i = 0; i < unified.length; i++) {
+    const ch = unified[i];
+    const code = unified.charCodeAt(i);
+    if (code === 0x200B || code === 0x200C || code === 0x200D || code === 0xFEFF) continue;
+    if (ch === '\n' || ch === '\t') {
+      out += ch;
+    } else if (code < 0x20 || code === 0x7F || (code >= 0x80 && code <= 0x9F)) {
+      continue;
+    } else {
+      out += ch;
+    }
+  }
+  return out.trim();
+}
+
 export function normalizePromptText(text) {
-  return String(text || '').replace(/\r\n/g, '\n').replace(/\s+/g, ' ').trim();
+  return normalizePromptForMatch(text).replace(/\s+/g, ' ').trim();
+}
+
+function stripTrailingEllipsis(text) {
+  let s = String(text || '').trimEnd();
+  while (s.endsWith('...') || s.endsWith('…')) {
+    s = s.endsWith('...') ? s.slice(0, -3).trimEnd() : s.slice(0, -1).trimEnd();
+  }
+  return s;
+}
+
+function stripSymbolsForMatch(text) {
+  return String(text || '').replace(/[^\p{L}\p{N}]+/gu, '');
+}
+
+export function promptsMatch(optText, realContent) {
+  const normOpt = normalizePromptForMatch(optText);
+  const normReal = normalizePromptForMatch(realContent);
+  if (!normOpt || !normReal) return false;
+  if (normOpt === normReal) return true;
+  const colOpt = normOpt.replace(/\s+/g, ' ').trim();
+  const colReal = normReal.replace(/\s+/g, ' ').trim();
+  if (colOpt && colOpt === colReal) return true;
+  const trimOpt = stripTrailingEllipsis(colOpt);
+  const trimReal = stripTrailingEllipsis(colReal);
+  const minLen = Math.min(trimOpt.length, trimReal.length);
+  if (minLen >= TRUNCATION_MIN_PREFIX_CHARS && (trimOpt.startsWith(trimReal) || trimReal.startsWith(trimOpt))) {
+    return true;
+  }
+  // ConPTY / CLI paste layers occasionally drop non-ASCII punctuation such as em-dash (U+2014).
+  // Compare letter+digit cores so missing punctuation reconciles immediately without false flashes.
+  const symOpt = stripSymbolsForMatch(normOpt);
+  const symReal = stripSymbolsForMatch(normReal);
+  const minSymLen = Math.min(symOpt.length, symReal.length);
+  if (minSymLen >= SYMBOL_TOLERANT_MIN_CHARS) {
+    if (symOpt === symReal) return true;
+    if (minSymLen >= TRUNCATION_MIN_PREFIX_CHARS && (symOpt.startsWith(symReal) || symReal.startsWith(symOpt))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function parseItemTimestampMs(createdAt) {
+  if (!createdAt) return null;
+  if (typeof createdAt === 'number' && Number.isFinite(createdAt) && createdAt > 0) {
+    return createdAt < 1e12 ? createdAt * 1000 : createdAt;
+  }
+  const ms = Date.parse(String(createdAt));
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export function calibrateBaselineSeq(opt, items) {
+  let baseline = -1;
+  const list = Array.isArray(items) ? items : [];
+  for (const item of list) {
+    const ts = parseItemTimestampMs(item.created_at);
+    if (ts !== null) {
+      if (ts >= opt.createdAt - OPTIMISTIC_CLOCK_SKEW_MS) {
+        break;
+      }
+    } else if (item.role === 'user' && promptsMatch(opt.text, item.content)) {
+      break;
+    }
+    const seq = Number(item.seq);
+    if (Number.isFinite(seq) && seq > baseline) {
+      baseline = seq;
+    }
+  }
+  return baseline;
+}
+
+function isCrossSessionInjectionMismatch(optText, realContent) {
+  const normReal = normalizePromptForMatch(realContent);
+  if (!PEER_INJECTION_PREFIX_RE.test(normReal)) return false;
+  const normOpt = normalizePromptForMatch(optText);
+  return !PEER_INJECTION_PREFIX_RE.test(normOpt);
+}
+
+function hasActivityAfterIndex(items, userIdx) {
+  for (let i = userIdx + 1; i < items.length; i++) {
+    const r = items[i] && items[i].role;
+    if (r === 'assistant' || r === 'tool' || r === 'thinking') return true;
+  }
+  return false;
+}
+
+function findTextMatchSeq(opt, items, consumedSeqs) {
+  if (opt.baselineKnown) {
+    for (const item of items) {
+      if (item.role !== 'user') continue;
+      if (item.seq <= opt.baselineLastSeq) continue;
+      if (consumedSeqs.has(item.seq)) continue;
+      if (promptsMatch(opt.text, item.content)) return item.seq;
+    }
+    return null;
+  }
+  const startIdx = Math.max(0, items.length - UNINITIALIZED_TAIL_WINDOW);
+  for (let i = startIdx; i < items.length; i++) {
+    const item = items[i];
+    if (item.role !== 'user') continue;
+    if (consumedSeqs.has(item.seq)) continue;
+    const ts = parseItemTimestampMs(item.created_at);
+    if (ts !== null && ts < opt.createdAt - OPTIMISTIC_CLOCK_SKEW_MS) continue;
+    if (promptsMatch(opt.text, item.content)) return item.seq;
+  }
+  return null;
+}
+
+export function createOptimisticPrompt(active, text, mode = '', nowMs = Date.now()) {
+  const initialized = !!(active && active.initialized);
+  let baselineLastSeq = -1;
+  if (initialized && Array.isArray(active.items) && active.items.length > 0) {
+    for (const it of active.items) {
+      const s = Number(it.seq);
+      if (Number.isFinite(s) && s > baselineLastSeq) baselineLastSeq = s;
+    }
+  }
+  return {
+    localId: 'opt_' + nowMs + '_' + Math.random().toString(36).slice(2, 6),
+    text,
+    norm: normalizePromptText(text),
+    mode: mode || '',
+    status: 'sending',
+    createdAt: nowMs,
+    sentAt: 0,
+    error: '',
+    baselineLastSeq,
+    baselineKnown: initialized,
+    verifying: false
+  };
+}
+
+export function reconcileOptimisticPrompts(active, {
+  runState = active.runState || 'idle',
+  nowMs = Date.now(),
+  reconcileDelayMs = OPTIMISTIC_RECONCILE_DELAY_MS,
+  runningGraceMs = OPTIMISTIC_RUNNING_GRACE_MS,
+  allowTimeout = true
+} = {}) {
+  if (!active || !Array.isArray(active.optimistic) || active.optimistic.length === 0) {
+    if (active && active.reconciledUserSeqs instanceof Set) {
+      active.reconciledUserSeqs.clear();
+    }
+    return false;
+  }
+  if (!(active.reconciledUserSeqs instanceof Set)) {
+    active.reconciledUserSeqs = new Set();
+  }
+  const items = Array.isArray(active.items) ? active.items : [];
+  const consumed = active.reconciledUserSeqs;
+
+  if (active.initialized && (active.conversationId || items.length > 0)) {
+    for (const opt of active.optimistic) {
+      if (!opt.baselineKnown) {
+        opt.baselineLastSeq = calibrateBaselineSeq(opt, items);
+        opt.baselineKnown = true;
+      }
+    }
+  }
+
+  const removedIds = new Set();
+
+  // Pass 1a: prioritize active (sending/sent) prompts for 1-to-1 text match.
+  for (const opt of active.optimistic) {
+    if (opt.status !== 'sending' && opt.status !== 'sent') continue;
+    const matchedSeq = findTextMatchSeq(opt, items, consumed);
+    if (matchedSeq !== null) {
+      consumed.add(matchedSeq);
+      removedIds.add(opt.localId);
+    }
+  }
+
+  // Pass 1b: allow remaining unconsumed user items to self-heal stale unconfirmed prompts.
+  for (const opt of active.optimistic) {
+    if (opt.status !== 'unconfirmed' || removedIds.has(opt.localId)) continue;
+    const matchedSeq = findTextMatchSeq(opt, items, consumed);
+    if (matchedSeq !== null) {
+      consumed.add(matchedSeq);
+      removedIds.add(opt.localId);
+    }
+  }
+
+  // Pass 2: sequence + subsequent assistant/tool activity fallback for sent prompts whose
+  // CLI-expanded or terminal-mutated text diverged (e.g. /slash or @file expansion).
+  // Deliberately scoped to status === 'sent' (matching Android) so a genuinely dropped
+  // unconfirmed prompt is never falsely cleared by an unrelated later message typed in terminal.
+  for (const opt of active.optimistic) {
+    if (opt.status !== 'sent' || removedIds.has(opt.localId) || !opt.baselineKnown) continue;
+    let fallbackSeq = null;
+    for (let idx = 0; idx < items.length; idx++) {
+      const item = items[idx];
+      if (item.role !== 'user') continue;
+      if (item.seq <= opt.baselineLastSeq) continue;
+      if (consumed.has(item.seq)) continue;
+      if (isCrossSessionInjectionMismatch(opt.text, item.content)) continue;
+      if (hasActivityAfterIndex(items, idx)) {
+        fallbackSeq = item.seq;
+        break;
+      }
+    }
+    if (fallbackSeq !== null) {
+      consumed.add(fallbackSeq);
+      removedIds.add(opt.localId);
+    }
+  }
+
+  // Pass 3: remove matched prompts and apply timeout / unconfirmed transitions to survivors.
+  let changed = removedIds.size > 0;
+  const nextOptimistic = [];
+  for (const opt of active.optimistic) {
+    if (removedIds.has(opt.localId)) continue;
+    if (allowTimeout && opt.status === 'sent') {
+      const sentBase = opt.sentAt > 0 ? opt.sentAt : opt.createdAt;
+      const elapsed = nowMs - sentBase;
+      const normOpt = normalizePromptForMatch(opt.text);
+      if (runState === 'running') {
+        if (elapsed >= runningGraceMs) {
+          changed = true;
+          continue;
+        }
+      } else if (elapsed >= reconcileDelayMs) {
+        if (normOpt.startsWith('/')) {
+          changed = true;
+          continue;
+        }
+        opt.status = 'unconfirmed';
+        opt.error = '终端未确认收到该消息，请检查终端状态或点击重发';
+        changed = true;
+      }
+    }
+    nextOptimistic.push(opt);
+  }
+  active.optimistic = nextOptimistic;
+  if (active.optimistic.length === 0) {
+    consumed.clear();
+  }
+  return changed;
 }
 
 export function setBoundedMap(map, key, val, limit = 200) {
@@ -188,7 +455,9 @@ export function createInitialStore() {
       activeTimers: [],
       activeTimersLoaded: false,
       wsStatus: 'idle', // idle | connecting | open | closed | error
-      optimistic: [], // { localId, text, norm, mode, status: 'sending'|'sent'|'unconfirmed'|'failed', createdAt, error }
+      initialized: false,
+      optimistic: [], // { localId, text, norm, mode, status: 'sending'|'sent'|'unconfirmed'|'failed', createdAt, sentAt, error, baselineLastSeq, baselineKnown, verifying }
+      reconciledUserSeqs: new Set(),
       highlightSeq: 0,
       pendingSearchQuery: ''
     },
@@ -313,7 +582,11 @@ export function mergeChatFrame(active, frame) {
     active.items = incoming.slice();
     active.hasMore = !!frame.has_more;
     active.loadedOlder = false;
-    if (convSwitched) active.optimistic = [];
+    active.initialized = true;
+    if (active.reconciledUserSeqs instanceof Set) {
+      active.reconciledUserSeqs.clear();
+    }
+    if (convSwitched || cleared) active.optimistic = [];
   } else if (frame.type === 'page') {
     // Prepended older history page
     const bySeq = new Map();
@@ -322,6 +595,7 @@ export function mergeChatFrame(active, frame) {
     active.items = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
     active.hasMore = !!frame.has_more;
     active.loadedOlder = true;
+    active.initialized = true;
   } else if (frame.type === 'snapshot') {
     if (!active.loadedOlder || active.items.length === 0) {
       active.items = incoming.slice();
@@ -335,6 +609,7 @@ export function mergeChatFrame(active, frame) {
       for (const it of incoming) bySeq.set(it.seq, it);
       active.items = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
     }
+    active.initialized = true;
   } else if (frame.type === 'tail') {
     if (active.items.length === 0) {
       active.items = incoming.slice();
@@ -350,25 +625,18 @@ export function mergeChatFrame(active, frame) {
       for (const it of incoming) bySeq.set(it.seq, it);
       active.items = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
     }
+    active.initialized = true;
   }
 
-  // Reconcile optimistic user bubbles against confirmed server user items
+  // Reconcile optimistic user bubbles against confirmed server user items.
   if (active.optimistic.length > 0) {
-    const recentUserNorms = new Set();
-    const tailUsers = active.items.slice(-20);
-    for (const it of tailUsers) {
-      if (it.role === 'user') {
-        recentUserNorms.add(normalizePromptText(it.content));
-      }
-    }
-    const now = Date.now();
-    active.optimistic = active.optimistic.filter(op => {
-      if (recentUserNorms.has(op.norm)) return false;
-      if (op.status === 'sent' && now - op.createdAt > 25000) {
-        op.status = 'unconfirmed';
-      }
-      return true;
+    reconcileOptimisticPrompts(active, {
+      runState: active.runState || 'idle',
+      nowMs: Date.now(),
+      allowTimeout: frame.type !== 'page'
     });
+  } else if (active.reconciledUserSeqs instanceof Set && active.reconciledUserSeqs.size > 0) {
+    active.reconciledUserSeqs.clear();
   }
 
   return {
