@@ -20,7 +20,15 @@ import java.security.Signature
 import java.security.spec.X509EncodedKeySpec
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import okhttp3.Call
 
 /**
@@ -78,6 +86,89 @@ object VoiceModelPluginStore {
         val bytesDone: Long,
         val bytesTotal: Long
     )
+
+    data class BackgroundInstallState(
+        val active: Boolean = false,
+        val packId: String = "",
+        val packName: String = "",
+        val stage: String = "",
+        val bytesDone: Long = 0L,
+        val bytesTotal: Long = 0L,
+        val completedPackId: String = "",
+        val errorMessage: String = ""
+    )
+
+    private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var bgInstallJob: Job? = null
+    private val installRunSeq = AtomicLong(0L)
+    private val _installState = MutableStateFlow(BackgroundInstallState())
+    val installState: StateFlow<BackgroundInstallState> = _installState
+
+    fun startBackgroundInstall(context: Context, pack: VoiceModelPack) {
+        val appCtx = context.applicationContext
+        val runId = installRunSeq.incrementAndGet()
+        bgInstallJob?.cancel()
+        cancelActiveDownload()
+        _installState.value = BackgroundInstallState(
+            active = true,
+            packId = pack.id,
+            packName = pack.displayName,
+            stage = "准备下载 ${pack.displayName}..."
+        )
+        bgInstallJob = bgScope.launch {
+            try {
+                installPack(appCtx, pack) { p ->
+                    if (installRunSeq.get() == runId) {
+                        _installState.value = BackgroundInstallState(
+                            active = true,
+                            packId = pack.id,
+                            packName = pack.displayName,
+                            stage = p.stage,
+                            bytesDone = p.bytesDone,
+                            bytesTotal = p.bytesTotal
+                        )
+                    }
+                }
+                if (installRunSeq.get() == runId) {
+                    _installState.value = BackgroundInstallState(
+                        active = false,
+                        packId = pack.id,
+                        packName = pack.displayName,
+                        completedPackId = pack.id
+                    )
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                if (installRunSeq.get() == runId) {
+                    _installState.value = BackgroundInstallState(active = false)
+                }
+                throw ce
+            } catch (t: Throwable) {
+                if (installRunSeq.get() == runId) {
+                    _installState.value = BackgroundInstallState(
+                        active = false,
+                        packId = pack.id,
+                        packName = pack.displayName,
+                        errorMessage = t.message ?: "下载失败，请检查网络或切换镜像源"
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelBackgroundInstall() {
+        installRunSeq.incrementAndGet()
+        bgInstallJob?.cancel()
+        bgInstallJob = null
+        cancelActiveDownload()
+        _installState.value = BackgroundInstallState(active = false)
+    }
+
+    fun clearInstallFeedback() {
+        val cur = _installState.value
+        if (!cur.active && (cur.completedPackId.isNotEmpty() || cur.errorMessage.isNotEmpty())) {
+            _installState.value = BackgroundInstallState(active = false)
+        }
+    }
 
     private val vadArtifact = ModelArtifact(
         fileName = "silero_vad.onnx",

@@ -20,9 +20,9 @@ import com.google.android.material.button.MaterialButton
 import io.qzz.ifly.agychat.AgyChatApp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -34,7 +34,6 @@ import kotlinx.coroutines.withContext
 class VoicePluginSettingsActivity : AppCompatActivity() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private var installJob: Job? = null
 
     private lateinit var pcStatusText: TextView
     private lateinit var pluginStateText: TextView
@@ -181,6 +180,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                     .setMessage("将停止语音服务并删除手机端所有已下载的开源模型文件，随时可重新下载。")
                     .setPositiveButton("卸载") { _, _ ->
                         VoiceSessionService.sendCommand(this@VoicePluginSettingsActivity, VoiceSessionService.ACTION_STOP)
+                        VoiceModelPluginStore.cancelBackgroundInstall()
                         VoiceModelPluginStore.uninstallAll(this@VoicePluginSettingsActivity)
                         refreshUi()
                         Toast.makeText(this@VoicePluginSettingsActivity, "已清理全部语音模型", Toast.LENGTH_SHORT).show()
@@ -196,6 +196,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
 
         refreshUi()
         refreshPcStatus()
+        observeInstallState()
     }
 
     override fun onSupportNavigateUp(): Boolean {
@@ -204,10 +205,57 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        installJob?.cancel()
-        VoiceModelPluginStore.cancelActiveDownload()
+        // Keep VoiceModelPluginStore background download running even if user navigates away!
         scope.cancel()
         super.onDestroy()
+    }
+
+    private fun isActivityAlive(): Boolean = !isFinishing && !isDestroyed
+
+    private var lastObservedInstalling: Boolean? = null
+
+    private fun observeInstallState() {
+        scope.launch {
+            VoiceModelPluginStore.installState.collectLatest { st ->
+                if (!isActivityAlive()) return@collectLatest
+                val stateTransition = lastObservedInstalling != st.active
+                lastObservedInstalling = st.active
+                if (st.active) {
+                    progressContainer.visibility = View.VISIBLE
+                    if (st.bytesTotal > 0L) {
+                        progressBar.isIndeterminate = false
+                        val pct = ((st.bytesDone * 100L) / st.bytesTotal).toInt().coerceIn(0, 100)
+                        progressBar.progress = pct
+                        val doneMB = st.bytesDone / (1024.0 * 1024.0)
+                        val totMB = st.bytesTotal / (1024.0 * 1024.0)
+                        progressLabel.text = String.format("%s · %d%% (%.1f / %.1f MB)", st.stage, pct, doneMB, totMB)
+                    } else {
+                        progressBar.isIndeterminate = true
+                        progressLabel.text = st.stage
+                    }
+                    if (stateTransition) refreshUi()
+                } else {
+                    progressContainer.visibility = View.GONE
+                    if (st.completedPackId.isNotEmpty()) {
+                        VoiceModelPluginStore.clearInstallFeedback()
+                        Toast.makeText(this@VoicePluginSettingsActivity, "✅ 模型校验并安装完成", Toast.LENGTH_LONG).show()
+                    } else if (st.errorMessage.isNotEmpty()) {
+                        val errMsg = st.errorMessage
+                        VoiceModelPluginStore.clearInstallFeedback()
+                        if (isActivityAlive()) {
+                            AlertDialog.Builder(this@VoicePluginSettingsActivity)
+                                .setTitle("模型安装失败")
+                                .setMessage(errMsg)
+                                .setPositiveButton("知道了", null)
+                                .show()
+                        }
+                    }
+                    if (stateTransition || st.completedPackId.isNotEmpty() || st.errorMessage.isNotEmpty()) {
+                        refreshUi()
+                    }
+                }
+            }
+        }
     }
 
     private fun showImportAgentPicker() {
@@ -220,6 +268,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                 pcStatusText.text = "⚠ 扫描配置源失败：${e.message ?: "请先连接 POC 服务端"}"
                 Toast.makeText(this@VoicePluginSettingsActivity, "扫描失败：${e.message}", Toast.LENGTH_LONG).show()
             }.onSuccess { profiles ->
+                if (!isActivityAlive()) return@onSuccess
                 val available = profiles.filter { it.available }
                 if (available.isEmpty()) {
                     val reasons = profiles.joinToString("\n") { "• ${it.label}：${it.reason}" }
@@ -251,6 +300,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
             val result = withContext(Dispatchers.IO) {
                 runCatching { AgyChatApp.instance.api.importVoiceConfigFromAgent(source = source) }
             }
+            if (!isActivityAlive()) return@launch
             result.onSuccess { st ->
                 val prov = if (st.provider.isNotBlank()) " (${st.provider})" else ""
                 pcStatusText.text = "✅ 已一键导入电脑端配置并热加载生效\n模型：${st.model}$prov · 协议：${st.apiFormat} · 目标：${st.apiBaseHost}"
@@ -277,6 +327,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                     "⚠ 暂未连接到 PC 端（${e.message ?: "请先配对并连接主机"}）\n端侧开源模型仍可提前下载安装。"
                 }
             }
+            if (!isActivityAlive()) return@launch
             pcStatusText.text = txt
         }
     }
@@ -293,7 +344,8 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         } else {
             "插件状态：未安装（0 MB 占用，尚未启用麦克风）"
         }
-        launchCallBtn.isEnabled = hasInstalled && installJob?.isActive != true
+        val installing = VoiceModelPluginStore.installState.value.active
+        launchCallBtn.isEnabled = hasInstalled && !installing
         uninstallAllBtn.visibility = if (hasInstalled || diskMB > 0.1) View.VISIBLE else View.GONE
 
         packsContainer.removeAllViews()
@@ -324,7 +376,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                     isInst -> "设为当前模型"
                     else -> "下载并安装 (~${pack.totalSizeMB} MB)"
                 }
-                isEnabled = installJob?.isActive != true
+                isEnabled = !installing
                 setOnClickListener {
                     if (isInst && !isAct) {
                         VoiceModelPluginStore.setActivePackId(this@VoicePluginSettingsActivity, pack.id)
@@ -345,6 +397,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
             startInstallPack(pack)
             return
         }
+        if (!isActivityAlive()) return
         AlertDialog.Builder(this)
             .setTitle("语音前厅隐私与数据说明")
             .setMessage(
@@ -361,45 +414,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     }
 
     private fun startInstallPack(pack: VoiceModelPluginStore.VoiceModelPack) {
-        installJob?.cancel()
-        progressContainer.visibility = View.VISIBLE
-        progressBar.isIndeterminate = false
-        progressBar.progress = 0
-        progressLabel.text = "准备下载 ${pack.displayName}..."
-        refreshUi()
-
-        installJob = scope.launch {
-            try {
-                withContext(Dispatchers.IO) {
-                    VoiceModelPluginStore.installPack(this@VoicePluginSettingsActivity, pack) { p ->
-                        runOnUiThread {
-                            if (p.bytesTotal > 0L) {
-                                progressBar.isIndeterminate = false
-                                val pct = ((p.bytesDone * 100L) / p.bytesTotal).toInt().coerceIn(0, 100)
-                                progressBar.progress = pct
-                                val doneMB = p.bytesDone / (1024.0 * 1024.0)
-                                val totMB = p.bytesTotal / (1024.0 * 1024.0)
-                                progressLabel.text = String.format("%s · %d%% (%.1f / %.1f MB)", p.stage, pct, doneMB, totMB)
-                            } else {
-                                progressBar.isIndeterminate = true
-                                progressLabel.text = p.stage
-                            }
-                        }
-                    }
-                }
-                progressContainer.visibility = View.GONE
-                Toast.makeText(this@VoicePluginSettingsActivity, "✅ 模型校验并安装完成", Toast.LENGTH_LONG).show()
-            } catch (t: Throwable) {
-                progressContainer.visibility = View.GONE
-                AlertDialog.Builder(this@VoicePluginSettingsActivity)
-                    .setTitle("模型安装失败")
-                    .setMessage(t.message ?: "请检查网络后重试，或点击「下载镜像源」调整加速地址。")
-                    .setPositiveButton("知道了", null)
-                    .show()
-            } finally {
-                refreshUi()
-            }
-        }
+        VoiceModelPluginStore.startBackgroundInstall(this, pack)
     }
 
     private fun showMirrorDialog() {
@@ -407,6 +422,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
             setText(VoiceModelPluginStore.getMirrorPrefix(this@VoicePluginSettingsActivity))
             hint = "https://gh-proxy.com/ （留空直连 GitHub）"
         }
+        if (!isActivityAlive()) return
         AlertDialog.Builder(this)
             .setTitle("模型下载 HTTPS 镜像加速前缀")
             .setMessage("无论经由哪条镜像下载，所有模型文件均强制通过内置官方 SHA-256 校验，拒绝任何篡改。")
@@ -428,6 +444,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         val values = longArrayOf(2000L, 2800L, 3500L, 4500L)
         val cur = VoiceModelPluginStore.getEouSilenceMs(this)
         val checked = values.indices.minByOrNull { kotlin.math.abs(values[it] - cur) } ?: 1
+        if (!isActivityAlive()) return
         AlertDialog.Builder(this)
             .setTitle("思考停顿容忍时长（防早发）")
             .setSingleChoiceItems(options, checked) { dlg, which ->
