@@ -30,9 +30,17 @@ data class TsnetStatus(
     val deviceFp: String = "",
     val pcFp: String = "",
     val rttMs: Int = 0,
+    val transportPath: String = "", // "" | "relay" | "lan_p2p" | "wan_p2p"
+    val p2pRttMs: Long = 0L,
     val lastError: String = "",
     val lastLog: String = ""
-)
+) {
+    companion object {
+        const val TRANSPORT_RELAY = "relay"
+        const val TRANSPORT_LAN_P2P = "lan_p2p"
+        const val TRANSPORT_WAN_P2P = "wan_p2p"
+    }
+}
 
 data class RelayPairResult(
     val ok: Boolean,
@@ -439,6 +447,8 @@ object TsnetBridge {
                 deviceFp = json.optString("device_fp", ""),
                 pcFp = json.optString("pc_fp", ""),
                 rttMs = json.optInt("rtt_ms", 0),
+                transportPath = if (json.isNull("transport_path")) "" else json.optString("transport_path", "").trim(),
+                p2pRttMs = if (json.isNull("p2p_rtt_ms")) 0L else json.optLong("p2p_rtt_ms", 0L).coerceAtLeast(0L),
                 lastError = json.optString("last_error", ""),
                 lastLog = json.optString("last_log", "")
             )

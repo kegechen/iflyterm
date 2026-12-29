@@ -38,4 +38,8 @@
     <color name="status_green">#16A34A</color>
     <color name="status_amber">#D97706</color>
     <color name="status_red">#DC2626</color>
+    <color name="bg_transport_boost">#1410B981</color>
+    <color name="border_transport_boost">#6610B981</color>
+    <color name="text_transport_boost">#047857</color>
+    <color name="ripple_transport_boost">#2910B981</color>
 </resources>

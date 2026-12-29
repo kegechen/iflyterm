@@ -97,7 +97,7 @@ object DiagLogStore {
         val net = describeActiveNetwork(context)
         log(
             "OfflineSnap",
-            "reason=$reason | mode=$mode target=$target | tunnel=${st.state}(ip=${st.tailscaleIp},port=${st.proxyPort},rtt=${st.rttMs}ms,err=${redact(st.lastError).take(100)}) | net=$net"
+            "reason=$reason | mode=$mode target=$target | tunnel=${st.state}(ip=${st.tailscaleIp},port=${st.proxyPort},rtt=${st.rttMs}ms,path=${st.transportPath.ifBlank { "-" }},p2pRtt=${st.p2pRttMs}ms,err=${redact(st.lastError).take(100)}) | net=$net"
         )
         flushNativeLogsToDisk("offline_snap")
     }
@@ -250,6 +250,7 @@ object DiagLogStore {
         sb.appendLine("tailscaleIp: ${st.tailscaleIp.ifBlank { "(无)" }}")
         sb.appendLine("deviceFp: ${st.deviceFp.take(12).ifBlank { "(无)" }}")
         sb.appendLine("rttMs: ${st.rttMs}")
+        sb.appendLine("transportPath: ${st.transportPath.ifBlank { "(无)" }} (p2pRttMs=${st.p2pRttMs})")
         sb.appendLine("proxyPort: ${st.proxyPort}")
         sb.appendLine("scheme/dialAddr: ${st.scheme.ifBlank { "?" }}://${st.dialAddr.ifBlank { "?" }} (host=${st.targetHost.ifBlank { "?" }})")
         sb.appendLine("lastError: ${st.lastError.ifBlank { "(无)" }}")

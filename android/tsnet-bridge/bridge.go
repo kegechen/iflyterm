@@ -1,3 +1,5 @@
+//go:build android
+
 package main
 
 /*
@@ -21,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kegechen/iflyterm/p2p"
 	_ "golang.org/x/crypto/x509roots/fallback"
 	"tailscale.com/ipn"
 	"tailscale.com/net/netmon"
@@ -35,30 +38,6 @@ type androidIfaceDTO struct {
 	Loop   bool     `json:"loop"`
 	Active bool     `json:"active"`
 	Addrs  []string `json:"addrs"`
-}
-
-// statusSnapshot is serialized to Kotlin TsnetStatus.
-// SECURITY: local_proxy_token is intentionally NEVER included here.
-type statusSnapshot struct {
-	Epoch       int64  `json:"epoch"`        // active host switch epoch from Android
-	Mode        string `json:"mode"`         // tsnet | relay | ""
-	State       string `json:"state"`        // stopped | starting | pairing | needs_login | running | pc_offline | revoked | error
-	AuthURL     string `json:"auth_url"`     // non-empty when interactive TS login is required
-	TailscaleIP string `json:"tailscale_ip"` // 100.x.y.z when TS running
-	Hostname    string `json:"hostname"`
-	ProxyPort   int    `json:"proxy_port"`
-	TargetAddr  string `json:"target_addr"`
-	TargetHost  string `json:"target_host"`
-	Scheme      string `json:"scheme"`
-	DialAddr    string `json:"dial_addr"`
-	RelayURL    string `json:"relay_url"`
-	NodeID      string `json:"node_id"`
-	DeviceID    string `json:"device_id"`
-	DeviceFP    string `json:"device_fp"`
-	PCFP        string `json:"pc_fp"`
-	RTTMs       int    `json:"rtt_ms"`
-	LastError   string `json:"last_error"`
-	LastLog     string `json:"last_log"`
 }
 
 const maxDiagLogs = 250
@@ -81,7 +60,7 @@ var (
 	bridgeTsCancel   context.CancelFunc // cancels tsnet WatchIPNBus goroutine only when srv is closed
 	bridgeRelay      *relayTunnelManager
 	bridgeProxy      *http.Server
-	bridgeTransport  *http.Transport
+	bridgeTransport  idleConnCloser
 	bridgeCancel     context.CancelFunc // cancels per-proxy dial contexts
 	bridgeLocalToken string
 	bridgeLastPoke   time.Time
@@ -211,6 +190,7 @@ func tsnet_update_interfaces(cJson *C.char) {
 		return
 	}
 	out := make([]netmon.Interface, 0, len(dtos))
+	lanAddrs := make([]p2p.InterfaceAddr, 0, len(dtos))
 	var keptNames, skippedNames []string
 	defaultIf := ""
 	fallbackIf := ""
@@ -245,6 +225,11 @@ func tsnet_update_interfaces(cJson *C.char) {
 				addrs = append(addrs, ipNet)
 				if !ip.IsLoopback() && !ip.IsLinkLocalUnicast() {
 					hasRoutable = true
+					if d.Up && !d.Loop {
+						if v4 := ip.To4(); v4 != nil {
+							lanAddrs = append(lanAddrs, p2p.InterfaceAddr{Name: d.Name, IP: v4.String()})
+						}
+					}
 				}
 			} else if ip := net.ParseIP(a); ip != nil {
 				if isTailscaleCGNAT(ip) {
@@ -257,6 +242,11 @@ func tsnet_update_interfaces(cJson *C.char) {
 				addrs = append(addrs, &net.IPNet{IP: ip, Mask: mask})
 				if !ip.IsLoopback() && !ip.IsLinkLocalUnicast() {
 					hasRoutable = true
+					if d.Up && !d.Loop {
+						if v4 := ip.To4(); v4 != nil {
+							lanAddrs = append(lanAddrs, p2p.InterfaceAddr{Name: d.Name, IP: v4.String()})
+						}
+					}
 				}
 			}
 		}
@@ -292,12 +282,13 @@ func tsnet_update_interfaces(cJson *C.char) {
 	ifaceMu.Lock()
 	ifaceCache = out
 	ifaceMu.Unlock()
+	_ = setCachedLANInterfaces(lanAddrs)
 }
 
 type engineHandles struct {
 	cancel    context.CancelFunc
 	tsCancel  context.CancelFunc
-	transport *http.Transport
+	transport idleConnCloser
 	proxy     *http.Server
 	server    *tsnet.Server
 	relay     *relayTunnelManager
@@ -352,6 +343,8 @@ func detachEngineLocked() engineHandles {
 	bridgeLocalToken = ""
 	bridgeStatus.State = "stopped"
 	bridgeStatus.ProxyPort = 0
+	bridgeStatus.TransportPath = ""
+	bridgeStatus.P2PRTTMs = 0
 	return h
 }
 
@@ -687,60 +680,34 @@ func relay_start(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cDeviceID *C
 	bridgeMu.Unlock()
 	old.closeAll()
 
-	var mgr *relayTunnelManager
-	transport := &http.Transport{
-		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			return mgr.OpenStream(ctx)
-		},
-		ForceAttemptHTTP2:     false,
-		MaxIdleConns:          16,
-		IdleConnTimeout:       60 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
-	}
-
-	mgr = newRelayTunnelManager(relayClientConfig{
+	mgr := newRelayTunnelManager(relayClientConfig{
 		StateDir:   stateDir,
 		RelayURL:   relayURL,
 		NodeID:     nodeID,
 		PCFP:       pcFP,
 		RelayToken: relayToken,
 		DeviceID:   deviceID,
-	}, id, transport, gen, updateStatusForGen)
+	}, id, nil, gen, updateStatusForGen)
+	transport := newRelayP2PTransport(mgr)
 
-	targetURL := &url.URL{
-		Scheme: "http",
-		Host:   "tailterm.relay.local",
-	}
-	rp := &httputil.ReverseProxy{
-		Rewrite: func(r *httputil.ProxyRequest) {
-			r.SetURL(targetURL)
-			r.Out.Host = "tailterm.relay.local"
-			// Only stripped AFTER localAuthMiddleware verified Origin & local_proxy_token.
-			r.Out.Header.Del("Origin")
-			r.Out.Header.Del(localProxyTokenHeader)
-			stripLocalTokenCookie(r.Out.Header)
-		},
-		Transport:     transport,
-		FlushInterval: -1,
-		ErrorHandler: func(w http.ResponseWriter, r *http.Request, e error) {
-			if errors.Is(e, context.Canceled) {
-				return
-			}
-			safeErr := redactTsnetText(e.Error())
-			appendDiagLog("proxy", fmt.Sprintf("RELAY ERROR %s %s: %s", r.Method, r.URL.Path, safeErr))
-			if isCurrentGen(gen) {
-				updateStatusForGen(gen, func(s *statusSnapshot) {
-					switch s.State {
-					case "revoked", "pc_offline", "token_expired", "not_bound", "unbound":
-					default:
-						s.LastError = safeErr
-					}
-				})
-				go mgr.PokeNetwork("proxy_error")
-			}
-			http.Error(w, "relay proxy error: "+safeErr, http.StatusBadGateway)
-		},
-	}
+	rp := newRelayReverseProxy(relayProxyUpstreamHost, transport, func(w http.ResponseWriter, r *http.Request, e error) {
+		if errors.Is(e, context.Canceled) {
+			return
+		}
+		safeErr := redactTsnetText(e.Error())
+		appendDiagLog("proxy", fmt.Sprintf("RELAY ERROR %s %s: %s", r.Method, r.URL.Path, safeErr))
+		if isCurrentGen(gen) {
+			updateStatusForGen(gen, func(s *statusSnapshot) {
+				switch s.State {
+				case "revoked", "pc_offline", "token_expired", "not_bound", "unbound":
+				default:
+					s.LastError = safeErr
+				}
+			})
+			go mgr.PokeNetwork("proxy_error")
+		}
+		http.Error(w, "relay proxy error: "+safeErr, http.StatusBadGateway)
+	})
 
 	httpSrv := &http.Server{
 		Handler:           newLocalAuthMiddleware(proxyPort, localTok, rp),
@@ -760,17 +727,18 @@ func relay_start(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cDeviceID *C
 	bridgeTransport = transport
 	bridgeLocalToken = localTok
 	bridgeStatus = statusSnapshot{
-		Epoch:     epoch,
-		Mode:      "relay",
-		State:     "starting",
-		ProxyPort: proxyPort,
-		RelayURL:  relayURL,
-		NodeID:    nodeID,
-		DeviceID:  deviceID,
-		DeviceFP:  id.SPKIFP,
-		PCFP:      pcFP,
-		Scheme:    "relay-e2ee",
-		DialAddr:  nodeID,
+		Epoch:         epoch,
+		Mode:          "relay",
+		State:         "starting",
+		ProxyPort:     proxyPort,
+		RelayURL:      relayURL,
+		NodeID:        nodeID,
+		DeviceID:      deviceID,
+		DeviceFP:      id.SPKIFP,
+		PCFP:          pcFP,
+		Scheme:        "relay-e2ee",
+		DialAddr:      nodeID,
+		TransportPath: string(p2p.TransportRelay),
 	}
 	bridgeMu.Unlock()
 
@@ -977,6 +945,7 @@ func tsnet_start(cStateDir, cHostname, cTargetAddr, cTargetHost, cAuthKey *C.cha
 			r.SetURL(targetURL)
 			r.Out.Host = targetURLHost
 			r.Out.Header.Del("Origin")
+			r.Out.Header.Del("X-Forwarded-Host")
 			r.Out.Header.Del(localProxyTokenHeader)
 			stripLocalTokenCookie(r.Out.Header)
 		},
@@ -999,7 +968,7 @@ func tsnet_start(cStateDir, cHostname, cTargetAddr, cTargetHost, cAuthKey *C.cha
 	}
 
 	httpSrv := &http.Server{
-		Handler:           newLocalAuthMiddleware(proxyPort, localTok, rp),
+		Handler:           newLocalAuthMiddleware(proxyPort, localTok, newInternalPathGuardMiddleware(rp)),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

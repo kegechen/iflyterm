@@ -1,5 +1,3 @@
-//go:build !cgo
-
 package main
 
 import (
@@ -14,16 +12,6 @@ import (
 	"github.com/coder/websocket"
 	"github.com/hashicorp/yamux"
 )
-
-// Stubs for bridge.go symbols so relay_client.go can be unit-tested with CGO_ENABLED=0.
-type statusSnapshot struct {
-	State     string
-	LastError string
-	LastLog   string
-	RTTMs     int
-}
-
-func appendDiagLog(cat, msg string) {}
 
 func newTestYamuxPair(t *testing.T) (*yamux.Session, *yamux.Session) {
 	t.Helper()

@@ -1042,6 +1042,7 @@ class AgyChatApp : Application() {
                     if (missingPassportEpoch == epoch) {
                         missingPassportEpoch = 0L
                     }
+                    TsnetBridge.pushAndroidInterfaces()
                     val port = TsnetBridge.nativeStartRelay(
                         stateDir,
                         host.relayUrl,
@@ -1160,11 +1161,9 @@ class AgyChatApp : Application() {
         if (System.currentTimeMillis() - lastHostSwitchAtMs < 2_000L) return
         if (proxyAuth.epoch != epoch || proxyAuth.port <= 0) return
         tunnelExecutor.execute {
-            if (activeHostEpoch.get() != epoch) return@execute
+            if (activeHostEpoch.get() != epoch || !usesLocalTunnel()) return@execute
             DiagLogStore.log("Net", "pokeNetworkAsync mode=${getConnectionMode().prefValue} epoch=$epoch")
-            if (isEmbeddedTsnetEnabled()) {
-                TsnetBridge.pushAndroidInterfaces()
-            }
+            TsnetBridge.pushAndroidInterfaces()
             TsnetBridge.nativeNotifyNetworkChangeEx("available")
         }
     }
@@ -1175,30 +1174,79 @@ class AgyChatApp : Application() {
      */
     fun getActiveTunnelStatus(): TsnetStatus {
         val curEpoch = activeHostEpoch.get()
-        val modePref = getConnectionMode().prefValue
-        if (!usesLocalTunnel()) {
-            return TsnetStatus(epoch = curEpoch, mode = modePref, state = "stopped")
-        }
         val active = getActiveHost()
-        if (active != null && active.mode == ConnectionMode.RELAY && missingPassportEpoch == curEpoch) {
+        val modePref = (active?.mode ?: ConnectionMode.RELAY).prefValue
+        if (active == null || active.mode == ConnectionMode.DIRECT) {
+            return TsnetStatus(
+                epoch = curEpoch,
+                mode = modePref,
+                state = "stopped",
+                transportPath = "",
+                p2pRttMs = 0L
+            )
+        }
+        if (active.mode == ConnectionMode.RELAY && missingPassportEpoch == curEpoch) {
             return TsnetStatus(
                 epoch = curEpoch,
                 mode = "relay",
                 state = "token_expired",
                 relayUrl = active.relayUrl,
                 nodeId = active.relayNodeId,
+                transportPath = "",
+                p2pRttMs = 0L,
                 lastError = "本地缺少官方账号（${active.relaySub}）的中转通行证，请点击下方按钮重新登录或兑换邀请码恢复连接"
             )
         }
         val st = TsnetBridge.getStatus()
-        if (st.epoch != curEpoch) {
-            return TsnetStatus(epoch = curEpoch, mode = modePref, state = "starting")
+        if (st.epoch != curEpoch || !st.mode.equals(modePref, ignoreCase = true)) {
+            return TsnetStatus(
+                epoch = curEpoch,
+                mode = modePref,
+                state = "starting",
+                transportPath = "",
+                p2pRttMs = 0L
+            )
         }
         val snap = proxyAuth
-        if (st.state == "running" && (snap.epoch != curEpoch || snap.port <= 0 || snap.hostId != getActiveHostId())) {
-            return st.copy(state = "starting", proxyPort = 0)
+        if (st.state == "running" && (snap.epoch != curEpoch || snap.port <= 0 || snap.hostId != active.id)) {
+            return st.copy(state = "starting", proxyPort = 0, transportPath = "", p2pRttMs = 0L)
         }
-        return st
+        if (active.mode == ConnectionMode.RELAY &&
+            st.nodeId.isNotBlank() &&
+            !st.nodeId.equals(active.relayNodeId, ignoreCase = true)
+        ) {
+            return TsnetStatus(
+                epoch = curEpoch,
+                mode = "relay",
+                state = "starting",
+                transportPath = "",
+                p2pRttMs = 0L
+            )
+        }
+        val normalizedPath = st.transportPath.trim().lowercase(Locale.US)
+        val isRelayRunning = active.mode == ConnectionMode.RELAY && st.state == "running"
+        val safePath = when {
+            isRelayRunning && (
+                normalizedPath == TsnetStatus.TRANSPORT_LAN_P2P ||
+                    normalizedPath == TsnetStatus.TRANSPORT_WAN_P2P ||
+                    normalizedPath == TsnetStatus.TRANSPORT_RELAY
+                ) -> normalizedPath
+            active.mode == ConnectionMode.RELAY && normalizedPath == TsnetStatus.TRANSPORT_RELAY ->
+                TsnetStatus.TRANSPORT_RELAY
+            else -> ""
+        }
+        val safeP2pRtt = if (isRelayRunning &&
+            (safePath == TsnetStatus.TRANSPORT_LAN_P2P || safePath == TsnetStatus.TRANSPORT_WAN_P2P)
+        ) {
+            st.p2pRttMs.coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        return if (safePath == st.transportPath && safeP2pRtt == st.p2pRttMs) {
+            st
+        } else {
+            st.copy(transportPath = safePath, p2pRttMs = safeP2pRtt)
+        }
     }
 
     fun getTsnetStatus(): TsnetStatus = getActiveTunnelStatus()

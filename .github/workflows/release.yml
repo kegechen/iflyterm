@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       build_android:
-        description: 'Android build mode (auto: version-gated on tags / android diff on CI; always: force build; skip: skip on non-tag runs)'
+        description: 'Android build mode (auto: version-gated on tags / android & p2p diff on CI; always: force build; skip: skip on non-tag runs)'
         required: false
         default: 'auto'
         type: choice
@@ -149,7 +149,7 @@ jobs:
             exit 0
           fi
 
-          # Non-tag CI (push main / pull_request / workflow_dispatch auto): build Android only if android/ changed.
+          # Non-tag CI (push main / pull_request / workflow_dispatch auto): build Android only if android/ or p2p/ changed.
           BASE_COMMIT=""
           if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_REF" ]; then
             git fetch --no-tags origin "$BASE_REF" >/dev/null 2>&1 || true
@@ -160,12 +160,12 @@ jobs:
             fi
           fi
 
-          if [ -n "$BASE_COMMIT" ] && git diff --quiet "$BASE_COMMIT" "$GITHUB_SHA" -- android/; then
+          if [ -n "$BASE_COMMIT" ] && git diff --quiet "$BASE_COMMIT" "$GITHUB_SHA" -- android/ p2p/; then
             emit_outputs "false" "" "" ""
-            echo "No android/ changes in $BASE_COMMIT..$GITHUB_SHA -> skipping Android CI build."
+            echo "No android/ or p2p/ changes in $BASE_COMMIT..$GITHUB_SHA -> skipping Android CI build."
           else
             emit_outputs "true" "" "" ""
-            echo "android/ changed (or base unavailable) -> running Android CI build."
+            echo "android/ or p2p/ changed (or base unavailable) -> running Android CI build."
           fi
 
   server-windows:
@@ -179,7 +179,14 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: server/go.mod
-          cache-dependency-path: server/go.sum
+          cache-dependency-path: |
+            server/go.sum
+            p2p/go.sum
+
+      - name: Run p2p Go unit tests (Windows)
+        working-directory: p2p
+        shell: pwsh
+        run: go test -count=1 -v ./...
 
       - name: Run Go unit tests (Windows)
         working-directory: server
@@ -234,7 +241,13 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: server/go.mod
-          cache-dependency-path: server/go.sum
+          cache-dependency-path: |
+            server/go.sum
+            p2p/go.sum
+
+      - name: Run p2p Go unit tests with -race (Linux)
+        working-directory: p2p
+        run: go test -race -count=1 -v ./...
 
       - name: Run Go unit tests with -race (Linux)
         working-directory: server
@@ -287,21 +300,29 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: server/go.mod
-          cache-dependency-path: server/go.sum
+          cache-dependency-path: |
+            server/go.sum
+            p2p/go.sum
 
       - name: Verify macOS build & tests compile (arm64 + amd64)
         working-directory: server
         run: |
+          (cd ../p2p && CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go vet ./...)
+          (cd ../p2p && CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go vet ./...)
+          (cd ../p2p && CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go test -c -o /dev/null ./...)
+          (cd ../p2p && CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go test -c -o /dev/null ./...)
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go vet ./...
           CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go vet ./...
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go test -c -o /dev/null .
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go test -c -o /dev/null ./internal/relayproto
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go test -c -o /dev/null ./internal/relaydir
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go test -c -o /dev/null ./cmd/tailterm-relay
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go test -c -o /dev/null ./cmd/sign-release
           CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go test -c -o /dev/null .
           CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go test -c -o /dev/null ./internal/relayproto
           CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go test -c -o /dev/null ./internal/relaydir
           CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go test -c -o /dev/null ./cmd/tailterm-relay
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go test -c -o /dev/null ./cmd/sign-release
 
       - name: Build macOS server bundles (arm64 + amd64)
         working-directory: server
@@ -350,11 +371,17 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: android/tsnet-bridge/go.mod
-          cache-dependency-path: android/tsnet-bridge/go.sum
+          cache-dependency-path: |
+            android/tsnet-bridge/go.sum
+            p2p/go.sum
+
+      - name: Run p2p Go unit tests
+        working-directory: p2p
+        run: CGO_ENABLED=0 go test -count=1 -v ./...
 
       - name: Run tsnet-bridge Go unit tests
         working-directory: android/tsnet-bridge
-        run: CGO_ENABLED=0 go test -count=1 -v relay_proto.go relay_passport.go relay_client.go relay_test.go relay_client_test.go relay_passport_test.go
+        run: CGO_ENABLED=0 go test -count=1 -v ./...
 
       - name: Setup JDK 17
         uses: actions/setup-java@v4
@@ -398,6 +425,41 @@ jobs:
             -o ../app/src/main/jniLibs/arm64-v8a/libtsnetbridge.so .
           rm -f ../app/src/main/jniLibs/arm64-v8a/libtsnetbridge.h
           ls -lh ../app/src/main/jniLibs/arm64-v8a/libtsnetbridge.so
+
+      - name: Verify libtsnetbridge.so 16KB ELF page alignment
+        run: |
+          set -euo pipefail
+          SO_PATH="android/app/src/main/jniLibs/arm64-v8a/libtsnetbridge.so"
+          if [ ! -f "$SO_PATH" ]; then
+            echo "ERROR: $SO_PATH not found" >&2
+            exit 1
+          fi
+          READELF_OUT=$(readelf -lW "$SO_PATH")
+          LOAD_ALIGNS=$(printf '%s\n' "$READELF_OUT" | awk '$1 == "LOAD" { print $NF }')
+          if [ -z "$LOAD_ALIGNS" ]; then
+            echo "ERROR: no PT_LOAD segments found in $SO_PATH" >&2
+            exit 1
+          fi
+          printf '%s\n' "$READELF_OUT" | awk '$1 == "LOAD"'
+          COUNT=0
+          while IFS= read -r align; do
+            [ -z "$align" ] && continue
+            if [[ ! "$align" =~ ^(0x[0-9a-fA-F]+|[0-9]+)$ ]]; then
+              echo "ERROR: unparseable PT_LOAD Align value: $align" >&2
+              exit 1
+            fi
+            VAL=$((align))
+            if (( VAL < 16384 )); then
+              echo "ERROR: PT_LOAD segment Align=$align ($VAL) < 0x4000 (16384)" >&2
+              exit 1
+            fi
+            COUNT=$((COUNT + 1))
+          done <<< "$LOAD_ALIGNS"
+          if (( COUNT == 0 )); then
+            echo "ERROR: zero PT_LOAD segments checked in $SO_PATH" >&2
+            exit 1
+          fi
+          echo "Verified $COUNT PT_LOAD segments in $SO_PATH all have Align >= 0x4000 (16384)."
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -482,7 +544,9 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: server/go.mod
-          cache-dependency-path: server/go.sum
+          cache-dependency-path: |
+            server/go.sum
+            p2p/go.sum
 
       - name: Download all artifacts
         uses: actions/download-artifact@v4

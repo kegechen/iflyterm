@@ -55,6 +55,7 @@ import io.qzz.ifly.agychat.data.ServerUpgradeManager
 import io.qzz.ifly.agychat.data.SessionNotifier
 import io.qzz.ifly.agychat.databinding.ActivityMainBinding
 import io.qzz.ifly.agychat.databinding.ItemConversationBinding
+import io.qzz.ifly.agychat.tsnet.TsnetStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -140,6 +141,7 @@ class MainActivity : AppCompatActivity() {
             adapter.closeOpenSwipe(animate = false)
             binding.swipeRefresh.isEnabled = true
             binding.swipeRefresh.isRefreshing = false
+            updateTransportBoostBadge(null, null)
 
             updateHostHeaderUi()
             val cached = ChatSessionStore.getCachedConversations(newHostId)
@@ -332,6 +334,7 @@ class MainActivity : AppCompatActivity() {
             loadConversations(showErrors = true)
         }
         binding.btnHostSwitcher.setOnClickListener { showHostManagerSheet() }
+        binding.btnTransportBoost.setOnClickListener { showNetworkStatusSheet() }
         binding.btnNetworkSignal.setOnClickListener { showNetworkStatusSheet() }
         binding.btnAuthSettings.setOnClickListener {
             val active = app.getActiveHost()
@@ -1235,7 +1238,12 @@ class MainActivity : AppCompatActivity() {
             if (networkStatusSheet === sheet) networkStatusSheet = null
         }
 
+        val isRelayP2pActive = active.mode == ConnectionMode.RELAY &&
+            st.state == "running" &&
+            (st.transportPath == TsnetStatus.TRANSPORT_LAN_P2P ||
+                st.transportPath == TsnetStatus.TRANSPORT_WAN_P2P)
         val effectiveRtt = when {
+            isRelayP2pActive && st.p2pRttMs > 0L -> st.p2pRttMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
             active.mode == ConnectionMode.RELAY && st.rttMs > 0 -> st.rttMs
             active.mode == ConnectionMode.TSNET && st.rttMs > 0 -> st.rttMs
             lastFetchRttMs > 0 -> lastFetchRttMs
@@ -1248,7 +1256,7 @@ class MainActivity : AppCompatActivity() {
             else -> " · 信号弱 (${effectiveRtt}ms)"
         }
         val modeTag = when (active.mode) {
-            ConnectionMode.RELAY -> "公网加密中转 (E2EE)"
+            ConnectionMode.RELAY -> formatRelayTransportSubtitle(st)
             ConnectionMode.TSNET -> "内置 Tailscale (TS)"
             ConnectionMode.DIRECT -> "局域网直连 (LAN)"
         }
@@ -1286,6 +1294,14 @@ class MainActivity : AppCompatActivity() {
                 append("状态：$stateDesc\n")
                 when (active.mode) {
                     ConnectionMode.RELAY -> {
+                        if (isRelayP2pActive) {
+                            val accelDesc = if (st.transportPath == TsnetStatus.TRANSPORT_LAN_P2P) {
+                                "局域网直连加速 (QUIC E2EE，断线自动回退公网中转)"
+                            } else {
+                                "P2P 直连加速 (QUIC E2EE，断线自动回退公网中转)"
+                            }
+                            append("加速路径：$accelDesc\n")
+                        }
                         if (active.relayDeviceId.isNotBlank()) append("设备 ID：${active.relayDeviceId}\n")
                         if (st.deviceFp.length >= 16) append("手机指纹：${st.deviceFp.take(10)}...${st.deviceFp.takeLast(6)}\n")
                         append("网页对话：电脑终端运行 iflyterm url 获取浏览器地址\n")
@@ -1432,6 +1448,7 @@ class MainActivity : AppCompatActivity() {
     private fun refreshStatusUi(): Boolean {
         val app = AgyChatApp.instance
         if (app.isPairingInProgress && !app.hasServerConfigured()) {
+            updateTransportBoostBadge(null, null)
             setNetworkSignal(NetworkSignalState.RECONNECTING, "", "配对中")
             binding.cardAuthBanner.visibility = View.GONE
             updateConnectingCard(
@@ -1447,6 +1464,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (!app.hasServerConfigured()) {
+            updateTransportBoostBadge(null, null)
             setNetworkSignal(NetworkSignalState.OFFLINE, "", "未添加主机")
             binding.cardAuthBanner.visibility = View.GONE
             updateConnectingCard(
@@ -1463,6 +1481,7 @@ class MainActivity : AppCompatActivity() {
 
         when (app.getConnectionMode()) {
             ConnectionMode.DIRECT -> {
+                updateTransportBoostBadge(ConnectionMode.DIRECT, null)
                 val directSignal = when {
                     lastFetchError.isNotBlank() -> NetworkSignalState.ERROR
                     !lastLoadedOk -> NetworkSignalState.RECONNECTING
@@ -1485,11 +1504,24 @@ class MainActivity : AppCompatActivity() {
             ConnectionMode.RELAY -> {
                 val st = app.getActiveTunnelStatus()
                 val pcLabel = app.getActiveHostName()
-                val rtt = if (st.rttMs > 0) st.rttMs else lastFetchRttMs
+                updateTransportBoostBadge(ConnectionMode.RELAY, st)
+                val isP2pActive = st.state == "running" &&
+                    (st.transportPath == TsnetStatus.TRANSPORT_LAN_P2P ||
+                        st.transportPath == TsnetStatus.TRANSPORT_WAN_P2P)
+                val rtt = when {
+                    isP2pActive && st.p2pRttMs > 0L -> st.p2pRttMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                    st.rttMs > 0 -> st.rttMs
+                    else -> lastFetchRttMs
+                }
                 return when (st.state) {
                     "running" -> {
                         val sig = if (lastFetchError.isNotBlank()) NetworkSignalState.ERROR else signalStateForRtt(rtt)
-                        setNetworkSignal(sig, "", "公网中转 · ${signalDesc(sig, rtt)}")
+                        val pathPrefix = when (st.transportPath) {
+                            TsnetStatus.TRANSPORT_LAN_P2P -> "局域网加速"
+                            TsnetStatus.TRANSPORT_WAN_P2P -> "P2P 加速"
+                            else -> "公网中转"
+                        }
+                        setNetworkSignal(sig, "", "$pathPrefix · ${signalDesc(sig, rtt)}")
                         binding.cardAuthBanner.visibility = View.GONE
                         val detailMsg = listOf(lastFetchError, st.lastError)
                             .firstOrNull { it.isNotBlank() }
@@ -1602,6 +1634,7 @@ class MainActivity : AppCompatActivity() {
             ConnectionMode.TSNET -> {
                 val st = app.getActiveTunnelStatus()
                 val pcLabel = app.getActiveHostName()
+                updateTransportBoostBadge(ConnectionMode.TSNET, st)
                 val rtt = if (st.rttMs > 0) st.rttMs else lastFetchRttMs
                 currentAuthUrl = st.authUrl
                 return when (st.state) {
@@ -1731,6 +1764,42 @@ class MainActivity : AppCompatActivity() {
 
     private fun setNetworkSignal(state: NetworkSignalState, badge: String, label: String) {
         binding.btnNetworkSignal.setNetworkState(state, badge, "网络状态：$label")
+    }
+
+    private fun updateTransportBoostBadge(mode: ConnectionMode?, status: TsnetStatus?) {
+        val st = status?.takeIf { mode == ConnectionMode.RELAY && it.state == "running" }
+        val label = when (st?.transportPath) {
+            TsnetStatus.TRANSPORT_LAN_P2P -> "局域网加速"
+            TsnetStatus.TRANSPORT_WAN_P2P -> "P2P 加速"
+            else -> ""
+        }
+        if (label.isEmpty() || st == null) {
+            if (binding.btnTransportBoost.visibility != View.GONE) {
+                binding.btnTransportBoost.visibility = View.GONE
+            }
+            return
+        }
+        if (binding.tvTransportBoost.text?.toString() != label) {
+            binding.tvTransportBoost.text = label
+        }
+        binding.btnTransportBoost.contentDescription = if (st.p2pRttMs > 0L) {
+            "$label (${st.p2pRttMs}ms)，点击查看连接状态"
+        } else {
+            "$label，点击查看连接状态"
+        }
+        if (binding.btnTransportBoost.visibility != View.VISIBLE) {
+            binding.btnTransportBoost.visibility = View.VISIBLE
+        }
+    }
+
+    private fun formatRelayTransportSubtitle(st: TsnetStatus): String {
+        if (st.state != "running") return "公网加密中转 (E2EE)"
+        val rttSuffix = if (st.p2pRttMs > 0L) " (${st.p2pRttMs}ms)" else ""
+        return when (st.transportPath) {
+            TsnetStatus.TRANSPORT_LAN_P2P -> "中转建链 · 局域网直连加速$rttSuffix"
+            TsnetStatus.TRANSPORT_WAN_P2P -> "中转建链 · P2P 直连加速$rttSuffix"
+            else -> "公网加密中转 (E2EE)"
+        }
     }
 
     private fun openAuthInBrowser() {
@@ -3218,6 +3287,12 @@ class MainActivity : AppCompatActivity() {
                     if (st.rttMs > 0) append(" (${st.rttMs}ms)")
                     append("\n")
                     if (editingHost.mode == ConnectionMode.RELAY) {
+                        if (st.state == "running" &&
+                            (st.transportPath == TsnetStatus.TRANSPORT_LAN_P2P ||
+                                st.transportPath == TsnetStatus.TRANSPORT_WAN_P2P)
+                        ) {
+                            append("通道：${formatRelayTransportSubtitle(st)}\n")
+                        }
                         if (editingHost.relayDeviceId.isNotBlank()) append("授权设备 ID：${editingHost.relayDeviceId}\n")
                         if (st.deviceFp.length >= 16) append("手机指纹：${st.deviceFp.take(10)}...${st.deviceFp.takeLast(6)}\n")
                     } else if (st.tailscaleIp.isNotBlank()) {

@@ -15,7 +15,35 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/hashicorp/yamux"
+	"github.com/kegechen/iflyterm/p2p"
+	"github.com/quic-go/quic-go"
 )
+
+// statusSnapshot is serialized to Kotlin TsnetStatus.
+// SECURITY: local_proxy_token is intentionally NEVER included here.
+type statusSnapshot struct {
+	Epoch         int64  `json:"epoch"`          // active host switch epoch from Android
+	Mode          string `json:"mode"`           // tsnet | relay | ""
+	State         string `json:"state"`          // stopped | starting | pairing | needs_login | running | pc_offline | revoked | error
+	AuthURL       string `json:"auth_url"`       // non-empty when interactive TS login is required
+	TailscaleIP   string `json:"tailscale_ip"`   // 100.x.y.z when TS running
+	Hostname      string `json:"hostname"`
+	ProxyPort     int    `json:"proxy_port"`
+	TargetAddr    string `json:"target_addr"`
+	TargetHost    string `json:"target_host"`
+	Scheme        string `json:"scheme"`
+	DialAddr      string `json:"dial_addr"`
+	RelayURL      string `json:"relay_url"`
+	NodeID        string `json:"node_id"`
+	DeviceID      string `json:"device_id"`
+	DeviceFP      string `json:"device_fp"`
+	PCFP          string `json:"pc_fp"`
+	RTTMs         int    `json:"rtt_ms"`
+	TransportPath string `json:"transport_path"` // "" | "relay" | "lan_p2p" | "wan_p2p"
+	P2PRTTMs      int64  `json:"p2p_rtt_ms"`     // P2P 1-RTT probe RTT in ms when active, else 0
+	LastError     string `json:"last_error"`
+	LastLog       string `json:"last_log"`
+}
 
 type relayClientConfig struct {
 	StateDir   string
@@ -24,6 +52,7 @@ type relayClientConfig struct {
 	PCFP       string
 	RelayToken string
 	DeviceID   string
+	P2PMode    p2p.Mode    // optional; defaults to ModeLANOnly (or IFLYTERM_P2P_MODE)
 	OuterTLS   *tls.Config // optional for tests
 }
 
@@ -58,8 +87,33 @@ type relayTunnelManager struct {
 	lastProxyPokeAt     time.Time
 	closed              bool
 
-	// Optional dial override for unit tests; defaults to m.dialMuxSession.
-	dialFn func() (*yamux.Session, *tls.Conn, *websocket.Conn, context.CancelFunc, string, error)
+	// Background LAN P2P upgrade, drain, and fallback state (protected by mu).
+	p2pMode            p2p.Mode
+	p2pTiming          p2pTimings
+	p2pConn            *quic.Conn
+	p2pTransport       *quic.Transport
+	p2pDemux           *p2p.DemuxPacketConn
+	p2pPath            p2p.TransportPath
+	p2pRTTMs           int64
+	p2pConnectedAt     time.Time
+	p2pUpgradeActive   bool
+	p2pUpgradeSeq      uint64
+	p2pUpgradeCancel   context.CancelFunc
+	p2pDrainCancel     context.CancelFunc
+	p2pPCUnsupported   bool
+	p2pBackoffUntil    time.Time
+	p2pShortLivedCount int
+	p2pFailureCount    int
+	p2pNetFingerprint  string
+	p2pDroppedCh       chan struct{}
+	relayStreamTracker *relayStreamTracker
+	relayHTTPTr        *http.Transport
+	p2pHTTPTr          *http.Transport
+
+	// Optional dial & P2P overrides for unit tests.
+	dialFn                 func() (*yamux.Session, *tls.Conn, *websocket.Conn, context.CancelFunc, string, error)
+	p2pCollectCandidatesFn func(port int) []p2p.Candidate
+	p2pListenUDPFn         func() (net.PacketConn, error)
 }
 
 func newRelayTunnelManager(cfg relayClientConfig, id *relayIdentity, tr *http.Transport, gen uint64, onStatus func(uint64, func(*statusSnapshot))) *relayTunnelManager {
@@ -75,6 +129,10 @@ func newRelayTunnelManager(cfg relayClientConfig, id *relayIdentity, tr *http.Tr
 		lastState:    "starting",
 		stateChanged: make(chan struct{}),
 		pokeCh:       make(chan struct{}, 1),
+		p2pMode:      resolveP2PMode(cfg.P2PMode),
+		p2pTiming:    defaultP2PTimings(),
+		p2pPath:      p2p.TransportRelay,
+		p2pDroppedCh: make(chan struct{}, 1),
 	}
 }
 
@@ -124,13 +182,41 @@ func (m *relayTunnelManager) Close() {
 	tlsConn := m.tlsConn
 	outerWS := m.outerWS
 	cCancel := m.connCancel
+	p2pConn := m.p2pConn
+	p2pTr := m.p2pTransport
+	p2pDemux := m.p2pDemux
+	upCancel := m.p2pUpgradeCancel
+	drainCancel := m.p2pDrainCancel
 	m.sess = nil
 	m.tlsConn = nil
 	m.outerWS = nil
 	m.connCancel = nil
+	m.relayStreamTracker = nil
+	m.p2pConn = nil
+	m.p2pTransport = nil
+	m.p2pDemux = nil
+	m.p2pUpgradeCancel = nil
+	m.p2pDrainCancel = nil
+	m.p2pPath = p2p.TransportRelay
+	m.p2pRTTMs = 0
 	m.broadcastStateLocked()
 	m.mu.Unlock()
 
+	if upCancel != nil {
+		upCancel()
+	}
+	if drainCancel != nil {
+		drainCancel()
+	}
+	if p2pConn != nil {
+		_ = p2pConn.CloseWithError(0, "relay manager closed")
+	}
+	if p2pTr != nil {
+		_ = p2pTr.Close()
+	}
+	if p2pDemux != nil {
+		_ = p2pDemux.Close()
+	}
 	if cCancel != nil {
 		cCancel()
 	}
@@ -143,6 +229,7 @@ func (m *relayTunnelManager) Close() {
 	if outerWS != nil {
 		_ = outerWS.CloseNow()
 	}
+	m.closeAllIdleConnections()
 }
 
 func (m *relayTunnelManager) broadcastStateLocked() {
@@ -199,10 +286,17 @@ func pingSessionWithTimeout(ctx context.Context, sess *yamux.Session, timeout ti
 	}
 }
 
-// PokeNetwork asynchronously probes the current yamux session (2s timeout) and triggers fast reconnect if stale.
+// PokeNetwork asynchronously probes the active P2P QUIC or Relay yamux session and triggers fast recovery if stale.
 // Never blocks callers (e.g. Android ConnectivityManager callbacks or tunnelExecutor).
 func (m *relayTunnelManager) PokeNetwork(reason string) {
 	isExplicit := reason != "proxy_error"
+	var curFP string
+	if isExplicit {
+		// Compute interface fingerprint outside m.mu so fingerprint changes (e.g. DHCP IP arrival via
+		// onLinkPropertiesChanged shortly after onAvailable) bypass the 1.5s debounce window.
+		curFP = currentLANInterfaceFingerprint()
+	}
+
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -210,12 +304,26 @@ func (m *relayTunnelManager) PokeNetwork(reason string) {
 	}
 	now := time.Now()
 	sess := m.sess
-	tr := m.transport
+	tracker := m.relayStreamTracker
+	epoch := m.sessionEpoch
+	qConn := m.p2pConn
+	hasActiveP2P := qConn != nil && qConn.Context().Err() == nil
 	hasActiveSess := sess != nil && !sess.IsClosed()
+	hasAnyActive := hasActiveP2P || hasActiveSess
+
+	fpChanged := false
+	if isExplicit {
+		if hasActiveP2P {
+			fpChanged = m.p2pNetFingerprint != "" && curFP != m.p2pNetFingerprint
+		} else {
+			fpChanged = curFP != m.p2pNetFingerprint
+		}
+	}
+
 	if !isExplicit {
 		// When no session is active, proxy_error must NOT consume the explicit network poke window
 		// or wake maintainLoop (avoiding reconnect storms and preserving immediate onAvailable recovery).
-		if !hasActiveSess {
+		if !hasAnyActive {
 			m.mu.Unlock()
 			return
 		}
@@ -225,13 +333,26 @@ func (m *relayTunnelManager) PokeNetwork(reason string) {
 		}
 		m.lastProxyPokeAt = now
 	} else {
-		// Trailing/available dedup: throttle non-force explicit pokes within 1.5s BEFORE closing idle HTTP connections.
-		if reason != "force" && now.Sub(m.lastPokeAt) < 1500*time.Millisecond {
+		// Trailing/available dedup: throttle non-force explicit pokes within 1.5s ONLY when
+		// the local interface fingerprint has not changed.
+		if reason != "force" && !fpChanged && now.Sub(m.lastPokeAt) < 1500*time.Millisecond {
 			m.mu.Unlock()
 			return
 		}
 		m.lastPokeAt = now
+		if reason == "force" || fpChanged {
+			m.resetP2PBackoffOnNetworkChangeLocked()
+			m.p2pNetFingerprint = curFP
+		}
 	}
+
+	if hasActiveP2P {
+		m.mu.Unlock()
+		m.closeAllIdleConnections()
+		m.probeOrFallbackP2P(qConn, reason, isExplicit, fpChanged)
+		return
+	}
+
 	shouldProbe := hasActiveSess && !m.probing
 	if shouldProbe {
 		m.probing = true
@@ -241,9 +362,7 @@ func (m *relayTunnelManager) PokeNetwork(reason string) {
 	}
 	m.mu.Unlock()
 
-	if tr != nil {
-		tr.CloseIdleConnections()
-	}
+	m.closeAllIdleConnections()
 
 	if shouldProbe {
 		go func() {
@@ -257,10 +376,17 @@ func (m *relayTunnelManager) PokeNetwork(reason string) {
 				return
 			}
 			if err == nil {
+				p2pActive := m.hasActiveP2P()
 				m.notifyStatus(func(s *statusSnapshot) {
-					s.RTTMs = int(rtt.Milliseconds())
+					if !p2pActive && (s.TransportPath == "" || s.TransportPath == string(p2p.TransportRelay)) {
+						s.RTTMs = int(rtt.Milliseconds())
+					}
 				})
 				appendDiagLog("relay", fmt.Sprintf("pokeNetwork(%s): tunnel healthy rtt=%dms", reason, rtt.Milliseconds()))
+				if isExplicit {
+					// Device may have just joined the same Wi-Fi while Relay stayed connected: retry LAN upgrade.
+					m.scheduleP2PUpgrade(sess, tracker, epoch)
+				}
 				return
 			}
 			appendDiagLog("relay", fmt.Sprintf("pokeNetwork(%s): ping failed (%v), forcing fast reconnect", reason, err))
@@ -271,6 +397,9 @@ func (m *relayTunnelManager) PokeNetwork(reason string) {
 			}
 			m.mu.Unlock()
 		}()
+	} else if hasActiveSess && isExplicit && (fpChanged || reason == "force") {
+		// Another probe was already in flight when DHCP IP arrived: still trigger LAN upgrade immediately.
+		m.scheduleP2PUpgrade(sess, tracker, epoch)
 	}
 }
 
@@ -287,6 +416,7 @@ func (m *relayTunnelManager) dropSession(target *yamux.Session) {
 	m.tlsConn = nil
 	m.outerWS = nil
 	m.connCancel = nil
+	m.relayStreamTracker = nil
 	m.mu.Unlock()
 
 	if cCancel != nil {
@@ -299,10 +429,12 @@ func (m *relayTunnelManager) dropSession(target *yamux.Session) {
 	if outerWS != nil {
 		_ = outerWS.CloseNow()
 	}
+	m.closeAllIdleConnections()
 }
 
-// OpenStream returns a multiplexed stream over the active mTLS+yamux session, using single-flight
-// waiting (up to min(ctx deadline, 6s)) with instant wakeup on deterministic failures (revoked / pc_offline / error).
+// OpenStream returns a multiplexed stream over the active P2P QUIC session (preferred)
+// or mTLS+yamux Relay session, using single-flight waiting (up to min(ctx deadline, 6s))
+// with instant wakeup on deterministic failures (revoked / pc_offline / error).
 func (m *relayTunnelManager) OpenStream(ctx context.Context) (net.Conn, error) {
 	waitDeadline := time.Now().Add(6 * time.Second)
 	if dl, ok := ctx.Deadline(); ok && dl.Before(waitDeadline) {
@@ -318,12 +450,34 @@ func (m *relayTunnelManager) OpenStream(ctx context.Context) (net.Conn, error) {
 			m.mu.Unlock()
 			return nil, errors.New("relay tunnel stopped")
 		}
+		if m.p2pConn != nil && m.p2pConn.Context().Err() == nil {
+			qConn := m.p2pConn
+			m.mu.Unlock()
+
+			openCtx, openCancel := context.WithDeadline(ctx, waitDeadline)
+			stream, err := qConn.OpenStreamSync(openCtx)
+			openCancel()
+			if err == nil {
+				return p2p.NewQUICStreamConn(qConn, stream), nil
+			}
+			// Caller canceled its own request: preserve healthy QUIC connection.
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			// QUIC stream open failed: drop P2P and immediately fall back to Relay.
+			m.handleP2PDisconnected(qConn, "open_stream_error", true)
+			if time.Now().After(waitDeadline) {
+				return nil, err
+			}
+			continue
+		}
 		if m.sess != nil && !m.sess.IsClosed() {
 			s := m.sess
+			tracker := m.relayStreamTracker
 			m.mu.Unlock()
 			stream, err := s.OpenStream()
 			if err == nil {
-				return stream, nil
+				return tracker.Wrap(stream), nil
 			}
 			// Session broke mid-open: drop it and wait at most ONE reconnect cycle if time permits.
 			m.dropSession(s)
@@ -500,10 +654,9 @@ func (m *relayTunnelManager) maintainLoop() {
 			continue
 		}
 
-		// Connected! Clear stale HTTP keep-alive conns & broadcast session ready.
-		if m.transport != nil {
-			m.transport.CloseIdleConnections()
-		}
+		// Connected! Clear stale Relay HTTP keep-alive conns & broadcast session ready.
+		m.closeRelayIdleConnections()
+		tracker := newRelayStreamTracker()
 		m.mu.Lock()
 		m.connecting = false
 		m.attemptSeq++
@@ -512,10 +665,17 @@ func (m *relayTunnelManager) maintainLoop() {
 		m.tlsConn = tlsConn
 		m.outerWS = outerWS
 		m.connCancel = connCancel
+		m.relayStreamTracker = tracker
 		m.sessionEpoch++
+		epoch := m.sessionEpoch
 		m.lastState = "running"
 		m.terminalErr = ""
 		m.lastErr = ""
+		m.p2pPCUnsupported = false
+		if !m.hasActiveP2PLocked() {
+			m.p2pPath = p2p.TransportRelay
+			m.p2pRTTMs = 0
+		}
 		m.drainPokeLocked()
 		m.broadcastStateLocked()
 		m.mu.Unlock()
@@ -528,14 +688,22 @@ func (m *relayTunnelManager) maintainLoop() {
 			m.dropSession(sess)
 			return
 		}
+		p2pActive := m.hasActiveP2P()
 		m.notifyStatus(func(s *statusSnapshot) {
 			s.State = "running"
 			s.LastError = ""
-			s.RTTMs = rttMs
-			s.LastLog = fmt.Sprintf("E2EE 加密隧道已就绪 (RTT %dms)", rttMs)
+			if !p2pActive && s.TransportPath != string(p2p.TransportLANP2P) && s.TransportPath != string(p2p.TransportWANP2P) {
+				s.RTTMs = rttMs
+				s.TransportPath = string(p2p.TransportRelay)
+				s.P2PRTTMs = 0
+				s.LastLog = fmt.Sprintf("E2EE 加密隧道已就绪 (RTT %dms)", rttMs)
+			}
 		})
 		appendDiagLog("relay", fmt.Sprintf("mTLS+yamux session established (rtt=%dms)", rttMs))
 		backoff = 1 * time.Second
+
+		// Trigger background DERP-style LAN P2P upgrade without blocking first-screen traffic.
+		m.scheduleP2PUpgrade(sess, tracker, epoch)
 
 		// Wait until session closes or manager stops.
 		select {
@@ -544,16 +712,31 @@ func (m *relayTunnelManager) maintainLoop() {
 			return
 		case <-sess.CloseChan():
 			m.dropSession(sess)
-			m.mu.Lock()
-			m.drainPokeLocked()
-			m.mu.Unlock()
-			if m.transport != nil {
-				m.transport.CloseIdleConnections()
-			}
 			if m.ctx.Err() != nil {
 				return
 			}
+			// P2P_ONLY guard: when Relay was drained & closed after promoting QUIC P2P,
+			// block on P2P lifecycle and NEVER reconnect Relay until P2P actually drops.
+			if m.hasActiveP2P() {
+				m.waitP2POnly()
+				if m.ctx.Err() != nil {
+					return
+				}
+				m.mu.Lock()
+				m.drainPokeLocked()
+				m.mu.Unlock()
+				backoff = 1 * time.Second
+				appendDiagLog("relay", "P2P_ONLY ended; reconnecting relay immediately")
+				continue
+			}
+
+			m.mu.Lock()
+			m.drainPokeLocked()
+			m.mu.Unlock()
+			m.closeRelayIdleConnections()
 			m.notifyStatus(func(s *statusSnapshot) {
+				s.TransportPath = string(p2p.TransportRelay)
+				s.P2PRTTMs = 0
 				if s.State == "running" {
 					s.State = "starting"
 					s.LastLog = "中转隧道断开，正在自动重连..."
