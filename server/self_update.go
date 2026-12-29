@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -25,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -75,7 +77,17 @@ var (
 		"https://gh-proxy.com/",
 		"https://ghfast.top/",
 	}
-	safeReleaseTagRe = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+$`)
+	// Download failover & low-speed circuit-breaker thresholds (overridable in unit tests).
+	downloadHeaderTimeoutFallback = 15 * time.Second
+	downloadHeaderTimeoutFinal    = 30 * time.Second
+	downloadLowSpeedWindow        = 15 * time.Second
+	downloadCheckInterval         = 1 * time.Second
+	downloadMinSpeedBps           = int64(24 * 1024) // 24 KiB/s; slower tiers cannot finish within budget
+	downloadStallTimeoutFallback  = 12 * time.Second
+	downloadStallTimeoutFinal     = 30 * time.Second
+	downloadMaxTierDuration       = 90 * time.Second
+	downloadMaxFinalTierDuration  = 3 * time.Minute
+	safeReleaseTagRe              = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+$`)
 
 	stagedAPICacheMu sync.Mutex
 	stagedAPICache   struct {
@@ -361,6 +373,24 @@ func checkHTTPSOnlyRedirect(req *http.Request, via []*http.Request) error {
 func newUpdateHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout:       timeout,
+		CheckRedirect: checkHTTPSOnlyRedirect,
+	}
+}
+
+func newUpdateDownloadHTTPClient() *http.Client {
+	var tr http.RoundTripper
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		cloned := base.Clone()
+		cloned.DialContext = (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext
+		cloned.TLSHandshakeTimeout = 10 * time.Second
+		cloned.ResponseHeaderTimeout = 0
+		tr = cloned
+	}
+	return &http.Client{
+		Transport:     tr,
 		CheckRedirect: checkHTTPSOnlyRedirect,
 	}
 }
@@ -1469,10 +1499,44 @@ func fetchLatestServerReleaseWithClient(
 	return nil, fmt.Errorf("无法获取经 Ed25519 验签通过的 SHA256SUMS.txt [%s]", strings.Join(shaErrs, "; "))
 }
 
+type atomicCountingWriter struct {
+	w                io.Writer
+	n                *atomic.Int64
+	start            time.Time
+	lastProgOffsetNs *atomic.Int64
+}
+
+func (cw *atomicCountingWriter) Write(p []byte) (int, error) {
+	n, err := cw.w.Write(p)
+	if n > 0 {
+		cw.n.Add(int64(n))
+		if cw.lastProgOffsetNs != nil {
+			cw.lastProgOffsetNs.Store(int64(time.Since(cw.start)))
+		}
+	}
+	return n, err
+}
+
+type localErrorTrackingWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (lw *localErrorTrackingWriter) Write(p []byte) (int, error) {
+	n, err := lw.w.Write(p)
+	if err != nil && lw.err == nil {
+		lw.err = err
+	}
+	return n, err
+}
+
 // downloadAndVerifyArchive downloads the release archive across all tiers (primary -> public -> direct)
-// and verifies its SHA-256 against rel.ExpectedSHA256 Fail-Closed.
+// with per-tier header timeout, zero-progress stall detection, and low-speed failover, and verifies
+// its SHA-256 against rel.ExpectedSHA256 Fail-Closed.
 func downloadAndVerifyArchive(ctx context.Context, rel *releaseAssetInfo, tiers []updateProxyTier, destPath string, progress func(string)) (string, error) {
-	return downloadAndVerifyArchiveWithClient(ctx, newUpdateHTTPClient(3*time.Minute), rel, tiers, destPath, progress)
+	client := newUpdateDownloadHTTPClient()
+	defer client.CloseIdleConnections()
+	return downloadAndVerifyArchiveWithClient(ctx, client, rel, tiers, destPath, progress)
 }
 
 func downloadAndVerifyArchiveWithClient(
@@ -1489,65 +1553,252 @@ func downloadAndVerifyArchiveWithClient(
 	if !isValidHexSHA256(rel.ExpectedSHA256) {
 		return "", errors.New("缺少合法的预期 SHA-256 摘要")
 	}
+	if client == nil {
+		client = newUpdateDownloadHTTPClient()
+		defer client.CloseIdleConnections()
+	}
+	dlClient := *client
+	if dlClient.CheckRedirect == nil {
+		dlClient.CheckRedirect = checkHTTPSOnlyRedirect
+	}
 	ua := "iFlyTerm-Server/" + currentVersion()
 
-	var lastErr error
-	for _, tier := range tiers {
+	var tierErrs []string
+	for idx, tier := range tiers {
+		if ctx.Err() != nil {
+			tierErrs = append(tierErrs, ctx.Err().Error())
+			break
+		}
+		hasFallback := idx < len(tiers)-1
 		if progress != nil {
 			progress(fmt.Sprintf("正在通过 %s 下载 %s ...", tier.Label, rel.AssetName))
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, buildUpdateTierURL(tier.Prefix, rel.AssetRawURL), nil)
-		if err != nil {
-			lastErr = err
-			continue
+		tierErr, fatal := downloadSingleTierArchive(ctx, &dlClient, rel, tier, hasFallback, destPath, ua)
+		if tierErr == nil {
+			return tier.Label, nil
 		}
-		req.Header.Set("User-Agent", ua)
-		resp, err := client.Do(req)
-		if err != nil {
-			lastErr = err
-			continue
+		if fatal {
+			return "", tierErr
 		}
-		if resp.StatusCode != http.StatusOK {
-			_ = resp.Body.Close()
-			lastErr = fmt.Errorf("%s 返回 HTTP %d", tier.Label, resp.StatusCode)
-			continue
+		tierErrs = append(tierErrs, fmt.Sprintf("%s: %v", tier.Label, tierErr))
+		if ctx.Err() != nil {
+			break
 		}
-		_ = os.Remove(destPath)
-		out, cerr := os.OpenFile(destPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
-		if cerr != nil {
-			_ = resp.Body.Close()
-			return "", cerr
+		if progress != nil && hasFallback {
+			progress(fmt.Sprintf("%s 失败（%v），切换备用通道...", tier.Label, tierErr))
 		}
-		h := sha256.New()
-		n, copyErr := io.Copy(io.MultiWriter(out, h), io.LimitReader(resp.Body, maxArchiveDownloadSize+1))
-		_ = resp.Body.Close()
-		closeErr := out.Close()
-		if copyErr != nil || closeErr != nil {
-			_ = os.Remove(destPath)
-			if copyErr != nil {
-				lastErr = copyErr
-			} else {
-				lastErr = closeErr
+	}
+	if len(tierErrs) == 0 {
+		return "", errors.New("所有下载通道均失败")
+	}
+	return "", fmt.Errorf("所有下载通道均失败 [%s]", strings.Join(tierErrs, "; "))
+}
+
+func downloadSingleTierArchive(
+	ctx context.Context,
+	client *http.Client,
+	rel *releaseAssetInfo,
+	tier updateProxyTier,
+	hasFallback bool,
+	destPath string,
+	ua string,
+) (err error, fatal bool) {
+	tierCtx, tierCancel := context.WithCancel(ctx)
+	defer tierCancel()
+
+	var abortMu sync.Mutex
+	var abortReason string
+	var headerDone bool
+	setAbort := func(reason string) {
+		abortMu.Lock()
+		if abortReason == "" {
+			abortReason = reason
+		}
+		abortMu.Unlock()
+	}
+	getAbort := func() string {
+		abortMu.Lock()
+		defer abortMu.Unlock()
+		return abortReason
+	}
+
+	headerTimeout := downloadHeaderTimeoutFinal
+	if hasFallback {
+		headerTimeout = downloadHeaderTimeoutFallback
+	}
+	var headerTimer *time.Timer
+	if headerTimeout > 0 {
+		headerTimer = time.AfterFunc(headerTimeout, func() {
+			abortMu.Lock()
+			if headerDone {
+				abortMu.Unlock()
+				return
 			}
-			continue
-		}
-		if n > maxArchiveDownloadSize {
-			_ = os.Remove(destPath)
-			lastErr = errors.New("安装包超过最大体积限制")
-			continue
-		}
-		got := hex.EncodeToString(h.Sum(nil))
-		if subtle.ConstantTimeCompare([]byte(strings.ToLower(got)), []byte(strings.ToLower(rel.ExpectedSHA256))) != 1 {
-			_ = os.Remove(destPath)
-			lastErr = fmt.Errorf("%s 下载包 SHA-256 校验失败（期望 %s，实际 %s）", tier.Label, rel.ExpectedSHA256[:12], got[:12])
-			continue
-		}
-		return tier.Label, nil
+			if abortReason == "" {
+				abortReason = fmt.Sprintf("响应头超时 (%v)", headerTimeout)
+			}
+			abortMu.Unlock()
+			tierCancel()
+		})
 	}
-	if lastErr == nil {
-		lastErr = errors.New("所有下载通道均失败")
+	stopHeaderTimer := func() {
+		abortMu.Lock()
+		headerDone = true
+		abortMu.Unlock()
+		if headerTimer != nil {
+			headerTimer.Stop()
+		}
 	}
-	return "", lastErr
+
+	req, err := http.NewRequestWithContext(tierCtx, http.MethodGet, buildUpdateTierURL(tier.Prefix, rel.AssetRawURL), nil)
+	if err != nil {
+		stopHeaderTimer()
+		return err, false
+	}
+	req.Header.Set("User-Agent", ua)
+	resp, err := client.Do(req)
+	stopHeaderTimer()
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err(), false
+		}
+		if reason := getAbort(); reason != "" {
+			return errors.New(reason), false
+		}
+		return err, false
+	}
+	if reason := getAbort(); reason != "" {
+		_ = resp.Body.Close()
+		if ctx.Err() != nil {
+			return ctx.Err(), false
+		}
+		return errors.New(reason), false
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		return fmt.Errorf("返回 HTTP %d", resp.StatusCode), false
+	}
+
+	_ = os.Remove(destPath)
+	out, cerr := os.OpenFile(destPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	if cerr != nil {
+		_ = resp.Body.Close()
+		return cerr, true
+	}
+
+	start := time.Now()
+	var downloaded atomic.Int64
+	var lastProgOffsetNs atomic.Int64
+	copyDone := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		checkInterval := downloadCheckInterval
+		if checkInterval <= 0 {
+			checkInterval = time.Second
+		}
+		lowSpeedWin := downloadLowSpeedWindow
+		if lowSpeedWin <= 0 {
+			lowSpeedWin = 15 * time.Second
+		}
+		stallLimit := downloadStallTimeoutFinal
+		maxDur := downloadMaxFinalTierDuration
+		if hasFallback {
+			stallLimit = downloadStallTimeoutFallback
+			maxDur = downloadMaxTierDuration
+		}
+		type speedSample struct {
+			t time.Time
+			b int64
+		}
+		samples := make([]speedSample, 0, 32)
+		samples = append(samples, speedSample{t: start, b: 0})
+		ticker := time.NewTicker(checkInterval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-copyDone:
+				return
+			case <-tierCtx.Done():
+				return
+			case now := <-ticker.C:
+				cur := downloaded.Load()
+				elapsed := now.Sub(start)
+				idle := elapsed - time.Duration(lastProgOffsetNs.Load())
+				samples = append(samples, speedSample{t: now, b: cur})
+				for len(samples) > 2 && now.Sub(samples[1].t) >= lowSpeedWin {
+					samples = samples[1:]
+				}
+				if maxDur > 0 && elapsed >= maxDur {
+					setAbort(fmt.Sprintf("单通道下载耗时超过 %v", maxDur))
+					tierCancel()
+					return
+				}
+				if stallLimit > 0 && idle >= stallLimit {
+					setAbort(fmt.Sprintf("下载停滞超过 %v", stallLimit))
+					tierCancel()
+					return
+				}
+				if hasFallback && downloadMinSpeedBps > 0 && elapsed >= lowSpeedWin {
+					anchor := samples[0]
+					dt := now.Sub(anchor.t).Seconds()
+					if dt > 0 {
+						bps := float64(cur-anchor.b) / dt
+						if bps < float64(downloadMinSpeedBps) {
+							setAbort(fmt.Sprintf("下载速度过慢 (%.1f KB/s < %.0f KB/s)", bps/1024.0, float64(downloadMinSpeedBps)/1024.0))
+							tierCancel()
+							return
+						}
+					}
+				}
+			}
+		}
+	}()
+
+	localOut := &localErrorTrackingWriter{w: out}
+	h := sha256.New()
+	n, copyErr := io.Copy(&atomicCountingWriter{w: io.MultiWriter(localOut, h), n: &downloaded, start: start, lastProgOffsetNs: &lastProgOffsetNs}, io.LimitReader(resp.Body, maxArchiveDownloadSize+1))
+	close(copyDone)
+	wg.Wait()
+	_ = resp.Body.Close()
+	closeErr := out.Close()
+	if copyErr != nil || closeErr != nil {
+		_ = os.Remove(destPath)
+		if localOut.err != nil {
+			return localOut.err, true
+		}
+		if copyErr == nil && closeErr != nil {
+			return closeErr, true
+		}
+		if ctx.Err() != nil {
+			return ctx.Err(), false
+		}
+		if reason := getAbort(); reason != "" {
+			return errors.New(reason), false
+		}
+		if copyErr != nil {
+			return copyErr, false
+		}
+		return closeErr, false
+	}
+	if n > maxArchiveDownloadSize {
+		_ = os.Remove(destPath)
+		return errors.New("安装包超过最大体积限制"), false
+	}
+	got := hex.EncodeToString(h.Sum(nil))
+	if subtle.ConstantTimeCompare([]byte(strings.ToLower(got)), []byte(strings.ToLower(rel.ExpectedSHA256))) != 1 {
+		_ = os.Remove(destPath)
+		if ctx.Err() != nil {
+			return ctx.Err(), false
+		}
+		if reason := getAbort(); reason != "" {
+			return errors.New(reason), false
+		}
+		return fmt.Errorf("下载包 SHA-256 校验失败（期望 %s，实际 %s）", rel.ExpectedSHA256[:12], got[:12]), false
+	}
+	return nil, false
 }
 
 func isRootBinaryEntry(entryName, wantBinary string) bool {
@@ -2060,7 +2311,7 @@ func startAutoUpdateLoop(ctx context.Context) {
 		if err != nil {
 			return
 		}
-		checkCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+		checkCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		defer cancel()
 
 		rel, err := fetchLatestServerRelease(checkCtx, tiers)
@@ -2322,7 +2573,7 @@ func runUpgradeCLI(args []string) int {
 	fmt.Printf("当前版本: %s (%s/%s)\n", curVer, runtime.GOOS, runtime.GOARCH)
 	fmt.Println("正在检查最新正式版本...")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
 	rel, err := fetchLatestServerRelease(ctx, tiers)
