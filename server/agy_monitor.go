@@ -62,17 +62,34 @@ type ExternalBuildStatus struct {
 
 // AgyBgTask describes a background shell/workflow task launched inside an agy conversation.
 type AgyBgTask struct {
-	TaskID      string `json:"task_id"`
-	Description string `json:"description"`
-	Status      string `json:"status"` // "running" | "done" | "failed"
-	IsDaemon    bool   `json:"is_daemon,omitempty"`
-	IsTimer     bool   `json:"is_timer,omitempty"`
-	ExitCode    *int   `json:"exit_code,omitempty"`
-	Duration    string `json:"duration,omitempty"`
-	LogPath     string `json:"log_path,omitempty"`
-	LogBytes    int64  `json:"log_bytes,omitempty"`
-	StartedAt   string `json:"started_at,omitempty"`
-	UpdatedAt   string `json:"updated_at,omitempty"`
+	TaskID          string `json:"task_id"`
+	Description     string `json:"description"`
+	Status          string `json:"status"` // "running" | "done" | "failed"
+	IsDaemon        bool   `json:"is_daemon,omitempty"`
+	IsTimer         bool   `json:"is_timer,omitempty"`
+	DurationSeconds int    `json:"duration_seconds,omitempty"`
+	CronExpression  string `json:"cron_expression,omitempty"`
+	TimerCondition  string `json:"timer_condition,omitempty"`
+	FireAt          string `json:"fire_at,omitempty"`
+	ExitCode        *int   `json:"exit_code,omitempty"`
+	Duration        string `json:"duration,omitempty"`
+	LogPath         string `json:"log_path,omitempty"`
+	LogBytes        int64  `json:"log_bytes,omitempty"`
+	StartedAt       string `json:"started_at,omitempty"`
+	UpdatedAt       string `json:"updated_at,omitempty"`
+}
+
+// AgyTimerSummary is a lightweight, path-free summary of an active schedule/cron timer
+// exposed on conversation lists, chat snapshots, and WS frames for UI countdown popovers.
+type AgyTimerSummary struct {
+	TaskID          string `json:"task_id"`
+	Description     string `json:"description"`
+	DurationSeconds int    `json:"duration_seconds,omitempty"`
+	CronExpression  string `json:"cron_expression,omitempty"`
+	TimerCondition  string `json:"timer_condition,omitempty"`
+	IsDaemon        bool   `json:"is_daemon,omitempty"`
+	StartedAt       string `json:"started_at,omitempty"`
+	FireAt          string `json:"fire_at,omitempty"`
 }
 
 // LocalBuildProc represents an active local build tool process on the workstation.
@@ -209,6 +226,9 @@ var (
 	bgTaskLogRe          = regexp.MustCompile(`file:///([^\s\r\n]+?\.log)`)
 	bgTaskDoneRe         = regexp.MustCompile(`Task id "[^"]*/(task-\d+)" finished with result:`)
 	bgTaskSenderRe       = regexp.MustCompile(`sender=[^\s/]+/(task-\d+)`)
+	msgAnySenderRe       = regexp.MustCompile(`sender=([^\s\]>]+)`)
+	timerDescDurationRe  = regexp.MustCompile(`(?i)\bTimer:\s*([0-9]+(?:\.[0-9]+)?[a-zA-Z]+(?:[0-9]+[a-zA-Z]+)*)`)
+	timerDescCronRe      = regexp.MustCompile(`(?i)\bCron:\s*([^,\r\n]+)`)
 	bgTaskDurRe          = regexp.MustCompile(`(?m)^Duration:\s*([^\r\n]+)`)
 	bgTaskExitRe         = regexp.MustCompile(`Command exited with code\s+(-?\d+)`)
 	subagentCreatedRe    = regexp.MustCompile(`Created the following subagent:\s*\{[\s\S]*?"conversationId"\s*:\s*"([0-9a-fA-F-]{36})"`)
@@ -255,9 +275,118 @@ type rawTelemetryStep struct {
 	ToolCalls       []rawAgyToolReq `json:"tool_calls"`
 }
 
+func cleanOptionalArgString(args map[string]any, key string) string {
+	if len(args) == 0 {
+		return ""
+	}
+	v, ok := args[key]
+	if !ok || v == nil {
+		return ""
+	}
+	s := cleanArgString(v)
+	if strings.EqualFold(s, "null") {
+		return ""
+	}
+	return s
+}
+
+const maxTimerDurationSeconds = 365 * 24 * 3600
+
+func cleanArgInt(raw any) int {
+	if raw == nil {
+		return 0
+	}
+	var val int64
+	switch v := raw.(type) {
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+			return 0
+		}
+		if v > float64(maxTimerDurationSeconds) {
+			return maxTimerDurationSeconds
+		}
+		val = int64(v)
+	case int:
+		val = int64(v)
+	case int64:
+		val = v
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			val = n
+		}
+	case string:
+		s := strings.TrimSpace(v)
+		if unq, err := strconv.Unquote(s); err == nil {
+			s = strings.TrimSpace(unq)
+		}
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+			val = n
+		}
+	}
+	if val <= 0 {
+		return 0
+	}
+	if val > maxTimerDurationSeconds {
+		return maxTimerDurationSeconds
+	}
+	return int(val)
+}
+
+func parseTimerDescDurationSeconds(content string) int {
+	m := timerDescDurationRe.FindStringSubmatch(content)
+	if len(m) < 2 {
+		return 0
+	}
+	d, err := time.ParseDuration(strings.TrimSpace(m[1]))
+	if err != nil || d <= 0 {
+		return 0
+	}
+	sec := int64(d / time.Second)
+	if sec <= 0 {
+		sec = 1
+	}
+	if sec > maxTimerDurationSeconds {
+		sec = maxTimerDurationSeconds
+	}
+	return int(sec)
+}
+
+func parseTimerDescCron(content string) string {
+	m := timerDescCronRe.FindStringSubmatch(content)
+	if len(m) < 2 {
+		return ""
+	}
+	return truncateRunes(strings.TrimSpace(m[1]), 64)
+}
+
+func computeTimerFireAt(startedAt string, durationSeconds int) string {
+	if startedAt == "" || durationSeconds <= 0 || durationSeconds > maxTimerDurationSeconds {
+		return ""
+	}
+	ts, err := time.Parse(time.RFC3339Nano, startedAt)
+	if err != nil {
+		ts, err = time.Parse(time.RFC3339, startedAt)
+		if err != nil {
+			return ""
+		}
+	}
+	return ts.Add(time.Duration(durationSeconds) * time.Second).UTC().Format(time.RFC3339)
+}
+
+func timerConditionMatchedBySender(cond, sender string) bool {
+	c := strings.TrimSpace(cond)
+	if c == "" || strings.EqualFold(c, "never") || sender == "" {
+		return false
+	}
+	if strings.EqualFold(c, "any") {
+		return true
+	}
+	return sender == c || strings.HasSuffix(sender, "/"+c) || strings.HasPrefix(sender, c+"/")
+}
+
 func extractTaskDescription(content, fallbackSummary, tid string) string {
 	if fallbackSummary != "" {
-		return truncateRunes(fallbackSummary, 90)
+		return truncateRunes(fallbackSummary, 140)
 	}
 	idx := strings.Index(content, "Task Description:")
 	if idx >= 0 {
@@ -419,9 +548,12 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 	tasksByID := make(map[string]*AgyBgTask)
 	var taskOrder []string
 	type pendingRunCall struct {
-		summary  string
-		isDaemon bool
-		isTimer  bool
+		summary         string
+		isDaemon        bool
+		isTimer         bool
+		durationSeconds int
+		cronExpression  string
+		timerCondition  string
 	}
 	var pendingRunCalls []pendingRunCall
 	var pendingSubCalls []pendingSubagentCall
@@ -508,7 +640,7 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 						isDaemon: isDaemon,
 					})
 				case "schedule":
-					summary := cleanArgString(tc.Args["Prompt"])
+					summary := cleanOptionalArgString(tc.Args, "Prompt")
 					if summary == "" {
 						summary = "定时任务"
 					}
@@ -517,9 +649,12 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 						isDaemon = d
 					}
 					pendingRunCalls = append(pendingRunCalls, pendingRunCall{
-						summary:  summary,
-						isDaemon: isDaemon,
-						isTimer:  true,
+						summary:         summary,
+						isDaemon:        isDaemon,
+						isTimer:         true,
+						durationSeconds: cleanArgInt(tc.Args["DurationSeconds"]),
+						cronExpression:  truncateRunes(cleanOptionalArgString(tc.Args, "CronExpression"), 64),
+						timerCondition:  truncateRunes(cleanOptionalArgString(tc.Args, "TimerCondition"), 64),
 					})
 				case "manage_task":
 					action := strings.ToLower(cleanArgString(tc.Args["Action"]))
@@ -566,9 +701,14 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 				fallbackSum := ""
 				isDaemon := false
 				isTimer := false
+				durationSec := 0
+				cronExpr := ""
+				timerCond := ""
 				lowContent := strings.ToLower(st.Content)
 				contentLooksTimer := strings.Contains(lowContent, "timer (") ||
+					strings.Contains(lowContent, "timer:") ||
 					strings.Contains(lowContent, "cron (") ||
+					strings.Contains(lowContent, "cron:") ||
 					strings.Contains(lowContent, "scheduled timer") ||
 					strings.Contains(lowContent, "schedule tool") ||
 					strings.Contains(lowContent, "one-shot timer")
@@ -603,10 +743,25 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 					fallbackSum = picked.summary
 					isDaemon = picked.isDaemon
 					isTimer = picked.isTimer
+					durationSec = picked.durationSeconds
+					cronExpr = picked.cronExpression
+					timerCond = picked.timerCondition
 					pendingRunCalls = append(pendingRunCalls[:matchIdx], pendingRunCalls[matchIdx+1:]...)
 				}
 				if !isTimer && contentLooksTimer {
 					isTimer = true
+				}
+				if isTimer {
+					if cronExpr == "" {
+						cronExpr = parseTimerDescCron(st.Content)
+					}
+					if cronExpr == "" && durationSec == 0 {
+						durationSec = parseTimerDescDurationSeconds(st.Content)
+					}
+				}
+				fireAt := ""
+				if isTimer && cronExpr == "" && durationSec > 0 {
+					fireAt = computeTimerFireAt(st.CreatedAt, durationSec)
 				}
 				desc := extractTaskDescription(st.Content, fallbackSum, tid)
 				logPath := filepath.Join(agyBrainDir(), convID, ".system_generated", "tasks", tid+".log")
@@ -621,14 +776,18 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 					taskOrder = append(taskOrder, tid)
 				}
 				tasksByID[tid] = &AgyBgTask{
-					TaskID:      tid,
-					Description: desc,
-					Status:      "running",
-					IsDaemon:    isDaemon,
-					IsTimer:     isTimer,
-					LogPath:     logPath,
-					StartedAt:   st.CreatedAt,
-					UpdatedAt:   st.CreatedAt,
+					TaskID:          tid,
+					Description:     desc,
+					Status:          "running",
+					IsDaemon:        isDaemon,
+					IsTimer:         isTimer,
+					DurationSeconds: durationSec,
+					CronExpression:  cronExpr,
+					TimerCondition:  timerCond,
+					FireAt:          fireAt,
+					LogPath:         logPath,
+					StartedAt:       st.CreatedAt,
+					UpdatedAt:       st.CreatedAt,
 				}
 			} else if sm := subagentCreatedRe.FindStringSubmatch(st.Content); len(sm) >= 2 {
 				subID := sm[1]
@@ -675,8 +834,15 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 				}
 			}
 		case st.Type == "SYSTEM_MESSAGE":
+			msgSender := ""
+			if sm := msgAnySenderRe.FindStringSubmatch(st.Content); len(sm) >= 2 {
+				msgSender = strings.TrimSpace(sm[1])
+			}
 			if m := bgTaskDoneRe.FindStringSubmatch(st.Content); len(m) >= 2 {
 				tid := m[1]
+				if msgSender == "" {
+					msgSender = convID + "/" + tid
+				}
 				t, ok := tasksByID[tid]
 				if !ok {
 					t = &AgyBgTask{
@@ -701,7 +867,7 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 				t.Status = status
 				t.UpdatedAt = st.CreatedAt
 			} else if sm := bgTaskSenderRe.FindStringSubmatch(st.Content); len(sm) >= 2 {
-				if t, ok := tasksByID[sm[1]]; ok && t.Status == "running" {
+				if t, ok := tasksByID[sm[1]]; ok && t.Status == "running" && t.CronExpression == "" {
 					t.Status = "done"
 					t.UpdatedAt = st.CreatedAt
 				}
@@ -714,6 +880,25 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 					}
 					if st.CreatedAt != "" {
 						ref.UpdatedAt = st.CreatedAt
+					}
+				}
+			}
+			// A one-shot timer with TimerCondition ("any" or matching sender) is silently
+			// cancelled by the runtime when a matching message arrives, without emitting a
+			// separate finished event for the timer task itself.
+			if msgSender != "" {
+				for _, t := range tasksByID {
+					if t == nil || t.Status != "running" || !t.IsTimer || t.CronExpression != "" {
+						continue
+					}
+					if strings.HasSuffix(msgSender, "/"+t.TaskID) {
+						continue
+					}
+					if timerConditionMatchedBySender(t.TimerCondition, msgSender) {
+						t.Status = "done"
+						if st.CreatedAt != "" {
+							t.UpdatedAt = st.CreatedAt
+						}
 					}
 				}
 			}
@@ -1178,13 +1363,19 @@ func (ts *telemetryStore) discoverSessionFamily(
 }
 
 const staleBgTaskCutoff = 10 * time.Minute
+const oneShotTimerExpiryGrace = 15 * time.Second
 
 func refreshTaskLogStats(tasks []AgyBgTask, transcriptMod time.Time) {
 	now := time.Now()
 	for i := range tasks {
+		var startedAt time.Time
 		var lastTouch time.Time
 		if tasks[i].StartedAt != "" {
-			if ts, err := time.Parse(time.RFC3339, tasks[i].StartedAt); err == nil {
+			if ts, err := time.Parse(time.RFC3339Nano, tasks[i].StartedAt); err == nil {
+				startedAt = ts
+				lastTouch = ts
+			} else if ts, err := time.Parse(time.RFC3339, tasks[i].StartedAt); err == nil {
+				startedAt = ts
 				lastTouch = ts
 			}
 		}
@@ -1199,6 +1390,25 @@ func refreshTaskLogStats(tasks []AgyBgTask, transcriptMod time.Time) {
 		}
 		if lastTouch.IsZero() && !transcriptMod.IsZero() {
 			lastTouch = transcriptMod
+		}
+		// One-shot timers with a known duration cannot remain running past fireAt + grace
+		// (e.g. when silently auto-cancelled or missed notification).
+		if tasks[i].Status == "running" && tasks[i].IsTimer && tasks[i].CronExpression == "" && tasks[i].DurationSeconds > 0 {
+			var fireAt time.Time
+			if tasks[i].FireAt != "" {
+				if ft, err := time.Parse(time.RFC3339Nano, tasks[i].FireAt); err == nil {
+					fireAt = ft
+				} else if ft, err := time.Parse(time.RFC3339, tasks[i].FireAt); err == nil {
+					fireAt = ft
+				}
+			}
+			if fireAt.IsZero() && !startedAt.IsZero() {
+				fireAt = startedAt.Add(time.Duration(tasks[i].DurationSeconds) * time.Second)
+				tasks[i].FireAt = fireAt.UTC().Format(time.RFC3339)
+			}
+			if !fireAt.IsZero() && now.After(fireAt.Add(oneShotTimerExpiryGrace)) {
+				tasks[i].Status = "done"
+			}
 		}
 		// Prevent historical stale/killed tasks (including missing timestamps) from staying stuck in "running".
 		if tasks[i].Status == "running" && !tasks[i].IsDaemon && !lastTouch.IsZero() {
@@ -1217,6 +1427,65 @@ func refreshTaskLogStats(tasks []AgyBgTask, transcriptMod time.Time) {
 		rj := tasks[j].Status == "running"
 		return ri && !rj
 	})
+}
+
+func extractActiveTimers(tasks []AgyBgTask) []AgyTimerSummary {
+	var out []AgyTimerSummary
+	for _, t := range tasks {
+		if t.Status != "running" || !t.IsTimer {
+			continue
+		}
+		out = append(out, AgyTimerSummary{
+			TaskID:          t.TaskID,
+			Description:     t.Description,
+			DurationSeconds: t.DurationSeconds,
+			CronExpression:  t.CronExpression,
+			TimerCondition:  t.TimerCondition,
+			IsDaemon:        t.IsDaemon,
+			StartedAt:       t.StartedAt,
+			FireAt:          t.FireAt,
+		})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		fi, fj := out[i].FireAt, out[j].FireAt
+		if fi != "" && fj != "" && fi != fj {
+			return fi < fj
+		}
+		if fi != "" && fj == "" {
+			return true
+		}
+		if fi == "" && fj != "" {
+			return false
+		}
+		return out[i].StartedAt > out[j].StartedAt
+	})
+	if len(out) > 8 {
+		out = out[:8]
+	}
+	return out
+}
+
+func activeTimersSig(timers []AgyTimerSummary) string {
+	if len(timers) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for i, t := range timers {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(t.TaskID)
+		b.WriteByte('@')
+		b.WriteString(t.FireAt)
+		if t.CronExpression != "" {
+			b.WriteByte('#')
+			b.WriteString(t.CronExpression)
+		}
+	}
+	return b.String()
 }
 
 func countRunningTasks(tasks []AgyBgTask) int {
@@ -1290,15 +1559,21 @@ func (ts *telemetryStore) getActivityCounts(convID string) (int, int) {
 // getActivityCountsWithTimers returns active non-daemon/non-timer running tasks, running subagents,
 // and active waiting schedule timers with zero work for non-agy providers.
 func (ts *telemetryStore) getActivityCountsWithTimers(convID string) (int, int, int) {
+	rt, rs, wt, _ := ts.getActivityCountsAndActiveTimers(convID)
+	return rt, rs, wt
+}
+
+// getActivityCountsAndActiveTimers returns active counts plus path-free active timer summaries.
+func (ts *telemetryStore) getActivityCountsAndActiveTimers(convID string) (int, int, int, []AgyTimerSummary) {
 	if ts == nil || !isValidConvID(convID) {
-		return 0, 0, 0
+		return 0, 0, 0, nil
 	}
 	prov, rawRootID := splitConvID(convID)
 	if prov != providerAgy || rawRootID == "" {
-		return 0, 0, 0
+		return 0, 0, 0, nil
 	}
 	_, bgTasks, rootMeta := ts.getFullForConversation(convID)
-	return countRunningTasks(bgTasks), ts.countRunningSubagentsFromMeta(rawRootID, rootMeta), countWaitingTimers(bgTasks)
+	return countRunningTasks(bgTasks), ts.countRunningSubagentsFromMeta(rawRootID, rootMeta), countWaitingTimers(bgTasks), extractActiveTimers(bgTasks)
 }
 
 func promoteRunStateForActivity(runState string, runningTasks, runningSubagents int) string {

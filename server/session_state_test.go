@@ -956,3 +956,126 @@ func TestQuickExtractTailAgyGenericErrorDoesNotFlipWholeSessionError(t *testing.
 		t.Fatalf("GENERIC tool step with status=ERROR should keep session running (model will inspect output), not flip to error")
 	}
 }
+
+func TestGhostTimerAutoCancelledByConditionAndOneShotExpiry(t *testing.T) {
+	setupIsolatedBrainEnv(t)
+	ts := newTelemetryStore()
+	mgr := newAgyManager()
+	mgr.telemetry = ts
+
+	t.Run("timer_condition_any_cancelled_by_message", func(t *testing.T) {
+		convID := "aaaaaaaa-1111-2222-3333-444444444444"
+		subID := "bbbbbbbb-1111-2222-3333-444444444444"
+		nowISO := time.Now().UTC().Format(time.RFC3339)
+		writeTestAgyTranscript(t, convID, []string{
+			`{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"` + nowISO + `","content":"等待回复"}`,
+			`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + nowISO + `","tool_calls":[{"name":"schedule","args":{"DurationSeconds":600,"Prompt":"[HEARTBEAT] 检查进展","TimerCondition":"any"}}]}`,
+			`{"step_index":3,"type":"GENERIC","source":"MODEL","status":"RUNNING","created_at":"` + nowISO + `","content":"Tool is running as a background task with task id: ` + convID + `/task-10\nTask Description: Timer: 10m, Prompt: [HEARTBEAT] 检查进展"}`,
+			`{"step_index":4,"type":"SYSTEM_MESSAGE","source":"USER","created_at":"` + nowISO + `","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=` + nowISO + ` sender=` + subID + ` priority=HIGH content=子代理已完成\n</SYSTEM_MESSAGE>"}`,
+			`{"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + nowISO + `","content":"全部完成。"}`,
+		}, time.Now())
+
+		rt, rs, wt, timers := ts.getActivityCountsAndActiveTimers(convID)
+		if rt != 0 || rs != 0 || wt != 0 || len(timers) != 0 {
+			t.Fatalf("TimerCondition=any must be cancelled when subagent message arrives, got rt=%d rs=%d wt=%d timers=%+v", rt, rs, wt, timers)
+		}
+		parsed, err := mgr.getParsedTranscript(convID)
+		if err != nil {
+			t.Fatalf("getParsedTranscript: %v", err)
+		}
+		sv := mgr.resolveUnifiedSessionState(convID, 0, parsed.runState, parsed.stateReason, parsed.stateSeq, "", "", "", rt, rs, wt)
+		if sv.State != stateIdle {
+			t.Fatalf("expected idle after early-cancelled timer, got (%q, %q)", sv.State, sv.Reason)
+		}
+	})
+
+	t.Run("timer_condition_specific_sender_only_cancels_matching", func(t *testing.T) {
+		convID := "aaaaaaaa-1111-2222-3333-555555555555"
+		otherSub := "cccccccc-1111-2222-3333-555555555555"
+		targetSub := "dddddddd-1111-2222-3333-555555555555"
+		nowISO := time.Now().UTC().Format(time.RFC3339)
+		writeTestAgyTranscript(t, convID, []string{
+			`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + nowISO + `","tool_calls":[{"name":"schedule","args":{"DurationSeconds":300,"Prompt":"等目标子代理","TimerCondition":"` + targetSub + `"}}]}`,
+			`{"step_index":2,"type":"GENERIC","source":"MODEL","status":"RUNNING","created_at":"` + nowISO + `","content":"Tool is running as a background task with task id: ` + convID + `/task-11\nTask Description: Timer: 5m, Prompt: 等目标子代理"}`,
+			`{"step_index":3,"type":"SYSTEM_MESSAGE","source":"USER","created_at":"` + nowISO + `","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=` + nowISO + ` sender=` + otherSub + ` content=无关消息\n</SYSTEM_MESSAGE>"}`,
+		}, time.Now())
+
+		_, _, wt1, timers1 := ts.getActivityCountsAndActiveTimers(convID)
+		if wt1 != 1 || len(timers1) != 1 || timers1[0].DurationSeconds != 300 || timers1[0].FireAt == "" {
+			t.Fatalf("unrelated sender must not cancel specific-sender timer, got wt=%d timers=%+v", wt1, timers1)
+		}
+
+		writeTestAgyTranscript(t, convID, []string{
+			`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + nowISO + `","tool_calls":[{"name":"schedule","args":{"DurationSeconds":300,"Prompt":"等目标子代理","TimerCondition":"` + targetSub + `"}}]}`,
+			`{"step_index":2,"type":"GENERIC","source":"MODEL","status":"RUNNING","created_at":"` + nowISO + `","content":"Tool is running as a background task with task id: ` + convID + `/task-11\nTask Description: Timer: 5m, Prompt: 等目标子代理"}`,
+			`{"step_index":3,"type":"SYSTEM_MESSAGE","source":"USER","created_at":"` + nowISO + `","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=` + nowISO + ` sender=` + otherSub + ` content=无关消息\n</SYSTEM_MESSAGE>"}`,
+			`{"step_index":4,"type":"SYSTEM_MESSAGE","source":"USER","created_at":"` + nowISO + `","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=` + nowISO + ` sender=` + targetSub + ` content=目标完成\n</SYSTEM_MESSAGE>"}`,
+		}, time.Now().Add(time.Second))
+
+		_, _, wt2, timers2 := ts.getActivityCountsAndActiveTimers(convID)
+		if wt2 != 0 || len(timers2) != 0 {
+			t.Fatalf("matching sender must cancel specific-sender timer, got wt=%d timers=%+v", wt2, timers2)
+		}
+	})
+
+	t.Run("expired_one_shot_timer_marked_done_even_without_finish_event", func(t *testing.T) {
+		convID := "aaaaaaaa-1111-2222-3333-666666666666"
+		oldStart := time.Now().Add(-10 * time.Minute).UTC().Format(time.RFC3339)
+		writeTestAgyTranscript(t, convID, []string{
+			`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + oldStart + `","tool_calls":[{"name":"schedule","args":{"DurationSeconds":180,"Prompt":"3分钟巡检"}}]}`,
+			`{"step_index":2,"type":"GENERIC","source":"MODEL","status":"RUNNING","created_at":"` + oldStart + `","content":"Tool is running as a background task with task id: ` + convID + `/task-12\nTask Description: Timer: 3m, Prompt: 3分钟巡检"}`,
+			`{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + oldStart + `","content":"已挂起定时器。"}`,
+		}, time.Now().Add(-10*time.Minute))
+
+		_, _, wt, timers := ts.getActivityCountsAndActiveTimers(convID)
+		if wt != 0 || len(timers) != 0 {
+			t.Fatalf("3m one-shot timer started 10m ago must be expired/done, got wt=%d timers=%+v", wt, timers)
+		}
+	})
+
+	t.Run("recurring_cron_timer_stays_active_with_cron_metadata", func(t *testing.T) {
+		convID := "aaaaaaaa-1111-2222-3333-777777777777"
+		oldStart := time.Now().Add(-10 * time.Minute).UTC().Format(time.RFC3339)
+		writeTestAgyTranscript(t, convID, []string{
+			`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + oldStart + `","tool_calls":[{"name":"schedule","args":{"CronExpression":"*/5 * * * *","Prompt":"每5分钟巡检服务状态"}}]}`,
+			`{"step_index":2,"type":"GENERIC","source":"MODEL","status":"RUNNING","created_at":"` + oldStart + `","content":"Tool is running as a background task with task id: ` + convID + `/task-13\nTask Description: Cron: */5 * * * *, Prompt: 每5分钟巡检服务状态"}`,
+		}, time.Now().Add(-10*time.Minute))
+
+		_, _, wt, timers := ts.getActivityCountsAndActiveTimers(convID)
+		if wt != 1 || len(timers) != 1 || timers[0].CronExpression != "*/5 * * * *" || timers[0].FireAt != "" {
+			t.Fatalf("recurring cron timer must remain active with cron_expression, got wt=%d timers=%+v", wt, timers)
+		}
+	})
+
+	t.Run("recurring_cron_stays_running_after_first_firing", func(t *testing.T) {
+		convID := "aaaaaaaa-1111-2222-3333-888888888888"
+		nowISO := time.Now().UTC().Format(time.RFC3339)
+		writeTestAgyTranscript(t, convID, []string{
+			`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + nowISO + `","tool_calls":[{"name":"schedule","args":{"CronExpression":"*/5 * * * *","Prompt":"每5分钟巡检一次"}}]}`,
+			`{"step_index":2,"type":"GENERIC","source":"MODEL","status":"RUNNING","created_at":"` + nowISO + `","content":"Tool is running as a background task with task id: ` + convID + `/task-14\nTask Description: Cron: */5 * * * *, Prompt: 每5分钟巡检一次"}`,
+			`{"step_index":3,"type":"SYSTEM_MESSAGE","source":"USER","created_at":"` + nowISO + `","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=` + nowISO + ` sender=` + convID + `/task-14 priority=HIGH content=每5分钟巡检一次\n</SYSTEM_MESSAGE>"}`,
+			`{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + nowISO + `","content":"首次巡检完成。"}`,
+		}, time.Now())
+
+		_, _, wt, timers := ts.getActivityCountsAndActiveTimers(convID)
+		if wt != 1 || len(timers) != 1 || timers[0].TaskID != "task-14" || timers[0].CronExpression != "*/5 * * * *" {
+			t.Fatalf("recurring cron must remain running after first firing notification, got wt=%d timers=%+v", wt, timers)
+		}
+	})
+
+	t.Run("bg_task_done_without_sender_cancels_timer_condition_any", func(t *testing.T) {
+		convID := "aaaaaaaa-1111-2222-3333-999999999999"
+		nowISO := time.Now().UTC().Format(time.RFC3339)
+		writeTestAgyTranscript(t, convID, []string{
+			`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + nowISO + `","tool_calls":[{"name":"run_command","args":{"toolSummary":"Run build"}},{"name":"schedule","args":{"DurationSeconds":300,"Prompt":"构建超时巡检","TimerCondition":"any"}}]}`,
+			`{"step_index":2,"type":"GENERIC","source":"MODEL","status":"RUNNING","created_at":"` + nowISO + `","content":"Tool is running as a background task with task id: ` + convID + `/task-3\nTask Description: Run build"}`,
+			`{"step_index":3,"type":"GENERIC","source":"MODEL","status":"RUNNING","created_at":"` + nowISO + `","content":"Tool is running as a background task with task id: ` + convID + `/task-4\nTask Description: Timer: 5m, Prompt: 构建超时巡检"}`,
+			`{"step_index":4,"type":"SYSTEM_MESSAGE","source":"USER","created_at":"` + nowISO + `","content":"Task id \"` + convID + `/task-3\" finished with result:\nCommand exited with code 0."}`,
+		}, time.Now())
+
+		rt, rs, wt, timers := ts.getActivityCountsAndActiveTimers(convID)
+		if rt != 0 || rs != 0 || wt != 0 || len(timers) != 0 {
+			t.Fatalf("bgTaskDone without sender= must still cancel TimerCondition=any timer, got rt=%d rs=%d wt=%d timers=%+v", rt, rs, wt, timers)
+		}
+	})
+}
