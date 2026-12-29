@@ -55,6 +55,8 @@ import {
   isHardBlockStateReason,
   formatTimerCountdown,
   formatTimerConditionLabel,
+  formatTaskElapsed,
+  taskKindBadgeMeta,
   buildDisplayEntries,
   buildMessageNodeSpecs,
   renderPendingQuestionHtml,
@@ -140,6 +142,7 @@ const chatTitleWrap = $('chatTitleWrap');
 const chatTitleEl = $('chatTitle');
 const chatSubtitleEl = $('chatSubtitle');
 const btnChatTeamBadge = $('btnChatTeamBadge');
+const btnChatTaskBadge = $('btnChatTaskBadge');
 const btnChatTimerBadge = $('btnChatTimerBadge');
 const btnChatTerminal = $('btnChatTerminal');
 const btnChatMonitor = $('btnChatMonitor');
@@ -435,6 +438,8 @@ function leavePureTerminalToWelcome() {
   a.runningSubagentsCount = 0;
   a.activeTimers = [];
   a.activeTimersLoaded = false;
+  a.activeTasks = [];
+  a.activeTasksLoaded = false;
   cancelOptimisticReconcile();
   retryingOptIds.clear();
   a.initialized = false;
@@ -495,6 +500,8 @@ function openPureTerminal(pid, tabHint = null) {
   a.runningSubagentsCount = 0;
   a.activeTimers = [];
   a.activeTimersLoaded = false;
+  a.activeTasks = [];
+  a.activeTasksLoaded = false;
   cancelOptimisticReconcile();
   retryingOptIds.clear();
   a.initialized = false;
@@ -793,7 +800,10 @@ function renderChatHeader() {
     chatTitleEl.textContent = '选择一个会话开始对话';
     chatSubtitleEl.textContent = '默认静态排序 · 支持跨端草稿与实时同步';
     chatSubtitleEl.className = 'chat-subtitle';
+    btnChatTaskBadge.classList.add('hidden');
+    btnChatTaskBadge.innerHTML = '';
     btnChatTimerBadge.classList.add('hidden');
+    btnChatTimerBadge.innerHTML = '';
     btnChatTeamBadge.classList.add('hidden');
     btnChatMonitor.classList.add('hidden');
     syncTimerCountdownTicker();
@@ -843,8 +853,30 @@ function renderChatHeader() {
           : (a.runState === 'waiting' ? ' waiting'
             : (a.runState === 'running' ? ' running' : '')))));
 
-  // Team & active timer chips
+  // Team, active task & active timer chips
   const tab = store.tabs.find(t => (a.conversationId && t.conversation_id === a.conversationId) || (a.boundPid > 0 && t.wt_pid === a.boundPid));
+  const activeTasks = a.activeTasksLoaded
+    ? (Array.isArray(a.activeTasks) ? a.activeTasks : [])
+    : (tab && Array.isArray(tab.active_tasks) ? tab.active_tasks : []);
+  if (activeTasks.length > 0) {
+    const primaryTask = activeTasks[0];
+    const tMeta = taskKindBadgeMeta(primaryTask);
+    const elapsedText = formatTaskElapsed(primaryTask.started_at);
+    const elapsedAttr = primaryTask.started_at ? (' data-task-started-at="' + escapeHtml(primaryTask.started_at) + '"') : '';
+    const stageText = primaryTask.stage ? (' · ' + primaryTask.stage) : '';
+    const cntSuffix = activeTasks.length > 1 ? (' ×' + activeTasks.length) : '';
+    btnChatTaskBadge.innerHTML = '<span aria-hidden="true">' + tMeta.icon + '</span>'
+      + '<span>' + escapeHtml(tMeta.label) + '</span>'
+      + (stageText ? '<span class="task-chip-stage">' + escapeHtml(stageText) + '</span>' : '')
+      + (elapsedText ? ('<span class="task-chip-cd"' + elapsedAttr + '>' + escapeHtml(elapsedText) + '</span>') : '')
+      + (cntSuffix ? '<span>' + escapeHtml(cntSuffix) + '</span>' : '')
+      + '<span aria-hidden="true">▾</span>';
+    btnChatTaskBadge.classList.remove('hidden');
+  } else {
+    btnChatTaskBadge.classList.add('hidden');
+    btnChatTaskBadge.innerHTML = '';
+    maybeCloseStaleTaskPopover(a.conversationId, a.boundPid, []);
+  }
   const activeTimers = a.activeTimersLoaded
     ? (Array.isArray(a.activeTimers) ? a.activeTimers : [])
     : (tab && Array.isArray(tab.active_timers) ? tab.active_timers : []);
@@ -1633,9 +1665,9 @@ const chatSocket = new ChatSocket({
     const res = mergeChatFrame(store.active, frame);
     const isSide = !!store.active.rootConversationId;
 
-    // Sync active main session's real-time 5-state & active timers back into store.tabs so sidebar badges,
-    // top attention bar, and browser tab title update immediately without waiting for poll.
-    if (!isSide && (frame.run_state !== undefined || Array.isArray(frame.active_timers))) {
+    // Sync active main session's real-time 5-state, active timers & active tasks back into store.tabs
+    // so sidebar badges, top attention bar, and browser tab title update immediately without waiting for poll.
+    if (!isSide && (frame.run_state !== undefined || Array.isArray(frame.active_timers) || Array.isArray(frame.active_tasks))) {
       const targetCid = store.active.conversationId || '';
       const targetPid = Number(store.active.boundPid || 0);
       let tabUpdated = false;
@@ -1659,11 +1691,21 @@ const chatSocket = new ChatSocket({
               tabUpdated = true;
             }
           }
+          if (Array.isArray(frame.active_tasks)) {
+            const nextTasks = store.active.activeTasks || [];
+            if (tasksSignature(t.active_tasks) !== tasksSignature(nextTasks)) {
+              t.active_tasks = nextTasks;
+              tabUpdated = true;
+            }
+          }
           break;
         }
       }
       if (Array.isArray(frame.active_timers)) {
         maybeCloseStaleTimerPopover(targetCid, targetPid, store.active.activeTimers || []);
+      }
+      if (Array.isArray(frame.active_tasks)) {
+        maybeCloseStaleTaskPopover(targetCid, targetPid, store.active.activeTasks || []);
       }
       if (tabUpdated) {
         renderSidebar();
@@ -1811,6 +1853,8 @@ async function openConversation({
   a.runningSubagentsCount = 0;
   a.activeTimers = [];
   a.activeTimersLoaded = false;
+  a.activeTasks = [];
+  a.activeTasksLoaded = false;
   cancelOptimisticReconcile();
   retryingOptIds.clear();
   a.initialized = false;
@@ -1960,7 +2004,7 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
     syncLocalDesktopUi();
     const incomingTabs = Array.isArray(data.tabs) ? data.tabs : [];
     if (tabsOnly && store.tabs.length > 0) {
-      // /api/agy/conversations?tabs_only=1 omits pinned/pinned_at/team/preview/updated_at/draft/active_timers fields.
+      // /api/agy/conversations?tabs_only=1 omits pinned/pinned_at/team/preview/updated_at/draft/active_timers/active_tasks fields.
       // Preserve only those fields onto fresh `nt` when the tab still represents the same session,
       // avoiding stale omitempty resurrection on /clear or cross-session leakage on the same PID.
       const prevByPid = new Map(store.tabs.filter(t => Number(t.wt_pid || 0) > 0).map(t => [Number(t.wt_pid), t]));
@@ -1986,6 +2030,7 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
           pinned_at: nt.pinned_at !== undefined ? nt.pinned_at : prev.pinned_at,
           team: nt.team !== undefined ? nt.team : prev.team,
           active_timers: nt.active_timers !== undefined ? nt.active_timers : prev.active_timers,
+          active_tasks: nt.active_tasks !== undefined ? nt.active_tasks : prev.active_tasks,
           preview: nt.preview || prev.preview || '',
           updated_at: nt.updated_at || prev.updated_at || '',
           draft_text: nt.draft_text !== undefined ? nt.draft_text : prev.draft_text,
@@ -2037,6 +2082,15 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
         (activeTimerPopoverKey.pid > 0 && Number(t.wt_pid || 0) === activeTimerPopoverKey.pid)
       );
       if (!popTab || !Array.isArray(popTab.active_timers) || popTab.active_timers.length === 0) {
+        closePopover();
+      }
+    }
+    if (activeTaskPopoverKey) {
+      const popTab = store.tabs.find(t =>
+        (activeTaskPopoverKey.cid && t.conversation_id === activeTaskPopoverKey.cid) ||
+        (activeTaskPopoverKey.pid > 0 && Number(t.wt_pid || 0) === activeTaskPopoverKey.pid)
+      );
+      if (!popTab || !Array.isArray(popTab.active_tasks) || popTab.active_tasks.length === 0) {
         closePopover();
       }
     }
@@ -2790,10 +2844,12 @@ function applySuggestItem(idx) {
 // Popover & Modals
 let activeCardMenuTarget = null;
 let activeTimerPopoverKey = null;
+let activeTaskPopoverKey = null;
 
 function closePopover() {
   activeCardMenuTarget = null;
   activeTimerPopoverKey = null;
+  activeTaskPopoverKey = null;
   popoverRoot.classList.add('hidden');
   popoverRoot.innerHTML = '';
   syncTimerCountdownTicker();
@@ -2802,6 +2858,7 @@ function closePopover() {
 function openPopover(anchorEl, html, opts = {}) {
   activeCardMenuTarget = null;
   activeTimerPopoverKey = null;
+  activeTaskPopoverKey = null;
   const menuCls = opts.menuClass ? ('popover-menu ' + escapeHtml(opts.menuClass)) : 'popover-menu';
   popoverRoot.innerHTML = '<div class="' + menuCls + '" id="activePopoverMenu">' + html + '</div>';
   popoverRoot.classList.remove('hidden');
@@ -4194,7 +4251,7 @@ async function handleDismissState({ conversationId = '', wtPid = 0, seq = 0, tri
 }
 
 chatTitleWrap.onclick = e => {
-  if (e.target && e.target.closest && e.target.closest('#btnChatTimerBadge, #btnChatTeamBadge')) return;
+  if (e.target && e.target.closest && e.target.closest('#btnChatTaskBadge, #btnChatTimerBadge, #btnChatTeamBadge')) return;
   const dismissBtn = e.target && e.target.closest && e.target.closest('[data-act="dismiss-active-state"]');
   if (dismissBtn) {
     e.stopPropagation();
@@ -4428,6 +4485,11 @@ function timersSignature(list) {
   return list.map(t => (t.task_id || '') + '|' + (t.fire_at || '') + '|' + (t.cron_expression || '') + '|' + (t.timer_condition || '')).join(';');
 }
 
+function tasksSignature(list) {
+  if (!Array.isArray(list) || list.length === 0) return '';
+  return list.map(t => (t.task_id || '') + '|' + (t.kind || '') + '|' + (t.stage || '') + '|' + (t.started_at || '')).join(';');
+}
+
 function maybeCloseStaleTimerPopover(cid, pid, timers) {
   if (!activeTimerPopoverKey) return;
   if (Array.isArray(timers) && timers.length > 0) return;
@@ -4439,8 +4501,19 @@ function maybeCloseStaleTimerPopover(cid, pid, timers) {
   }
 }
 
+function maybeCloseStaleTaskPopover(cid, pid, tasks) {
+  if (!activeTaskPopoverKey) return;
+  if (Array.isArray(tasks) && tasks.length > 0) return;
+  const normPid = Number(pid || 0);
+  const matches = (activeTaskPopoverKey.cid && cid && activeTaskPopoverKey.cid === cid)
+    || (activeTaskPopoverKey.pid > 0 && normPid > 0 && activeTaskPopoverKey.pid === normPid);
+  if (matches) {
+    closePopover();
+  }
+}
+
 function getVisibleCountdownNodes() {
-  const all = document.querySelectorAll('[data-timer-fire-at]');
+  const all = document.querySelectorAll('[data-timer-fire-at], [data-task-started-at]');
   const visible = [];
   for (const el of all) {
     if (!el.closest('.hidden')) visible.push(el);
@@ -4461,11 +4534,24 @@ function updateLiveTimerCountdowns() {
   const nowMs = Date.now();
   for (const el of nodes) {
     const fireAt = el.getAttribute('data-timer-fire-at');
-    if (!fireAt) continue;
-    const prefix = el.getAttribute('data-timer-prefix') || '';
-    const nextText = prefix + formatTimerCountdown({ fire_at: fireAt }, nowMs);
-    if (el.textContent !== nextText) {
-      el.textContent = nextText;
+    if (fireAt) {
+      const prefix = el.getAttribute('data-timer-prefix') || '';
+      const nextText = prefix + formatTimerCountdown({ fire_at: fireAt }, nowMs);
+      if (el.textContent !== nextText) {
+        el.textContent = nextText;
+      }
+      continue;
+    }
+    const startedAt = el.getAttribute('data-task-started-at');
+    if (startedAt) {
+      const prefix = el.getAttribute('data-task-prefix') || '';
+      const elapsed = formatTaskElapsed(startedAt, nowMs);
+      if (elapsed) {
+        const nextText = prefix + elapsed;
+        if (el.textContent !== nextText) {
+          el.textContent = nextText;
+        }
+      }
     }
   }
 }
@@ -4521,6 +4607,53 @@ function openTimersPopover(anchorEl, timers, { cid = '', pid = 0 } = {}) {
   activeTimerPopoverKey = { cid: cid || '', pid: Number(pid || 0) };
   syncTimerCountdownTicker();
 }
+
+function openTasksPopover(anchorEl, tasks, { cid = '', pid = 0 } = {}) {
+  if (!anchorEl || !Array.isArray(tasks) || tasks.length === 0) return;
+  const nowMs = Date.now();
+  let html = '<div class="popover-label">🔨 活跃后台任务 (' + tasks.length + ')</div>'
+    + '<div class="timer-pop-list">';
+  for (const t of tasks) {
+    const meta = taskKindBadgeMeta(t);
+    const elapsed = formatTaskElapsed(t.started_at, nowMs);
+    const elapsedAttr = t.started_at
+      ? (' data-task-started-at="' + escapeHtml(t.started_at) + '" data-task-prefix="已运行 "')
+      : '';
+    const startedClock = t.started_at ? formatShortClock(t.started_at) : '';
+    const metaParts = [
+      t.task_id || '',
+      startedClock ? ('启动于 ' + startedClock) : '',
+      t.log_bytes > 0 ? ('日志 ' + formatFileSize(t.log_bytes)) : ''
+    ].filter(Boolean);
+    html += '<div class="timer-pop-item">'
+      + '<div class="timer-pop-head">'
+      + '<span class="task-pop-badge">' + meta.icon + ' ' + escapeHtml(meta.label) + '</span>'
+      + (elapsed ? ('<span class="task-pop-cd"' + elapsedAttr + '>' + escapeHtml('已运行 ' + elapsed) + '</span>') : '')
+      + '</div>'
+      + (t.stage ? '<div class="task-pop-stage">' + escapeHtml(t.stage) + '</div>' : '')
+      + '<div class="timer-pop-desc">' + escapeHtml(t.description || t.task_id || '后台任务') + '</div>'
+      + (metaParts.length ? '<div class="timer-pop-meta">' + escapeHtml(metaParts.join(' · ')) + '</div>' : '')
+      + '</div>';
+  }
+  html += '</div>';
+  if (cid || pid > 0) {
+    html += '<div class="popover-sep"></div>'
+      + '<button type="button" class="popover-item" data-timer-monitor-cid="' + escapeHtml(cid) + '" data-timer-monitor-pid="' + Number(pid || 0) + '">📊 在监控面板查看任务详情</button>';
+  }
+  openPopover(anchorEl, html, { menuClass: 'timer-popover-menu', align: 'left' });
+  activeTaskPopoverKey = { cid: cid || '', pid: Number(pid || 0) };
+  syncTimerCountdownTicker();
+}
+
+btnChatTaskBadge.onclick = e => {
+  e.stopPropagation();
+  const a = store.active;
+  const tab = store.tabs.find(t => (a.conversationId && t.conversation_id === a.conversationId) || (a.boundPid > 0 && t.wt_pid === a.boundPid));
+  const tasks = a.activeTasksLoaded
+    ? (Array.isArray(a.activeTasks) ? a.activeTasks : [])
+    : (tab && Array.isArray(tab.active_tasks) ? tab.active_tasks : []);
+  openTasksPopover(btnChatTaskBadge, tasks, { cid: a.conversationId, pid: a.boundPid });
+};
 
 btnChatTimerBadge.onclick = e => {
   e.stopPropagation();
@@ -4751,6 +4884,10 @@ sidebarList.onclick = async e => {
     if (act === 'dismiss-state') {
       const seq = Number(card.dataset.stateSeq || '0');
       await handleDismissState({ conversationId: cid, wtPid: pid, seq, triggerBtn: actBtn });
+    } else if (act === 'tasks') {
+      const tab = store.tabs.find(t => (cid && t.conversation_id === cid) || (pid > 0 && t.wt_pid === pid));
+      const tasks = (tab && Array.isArray(tab.active_tasks)) ? tab.active_tasks : [];
+      openTasksPopover(actBtn, tasks, { cid, pid });
     } else if (act === 'timers') {
       const tab = store.tabs.find(t => (cid && t.conversation_id === cid) || (pid > 0 && t.wt_pid === pid));
       const timers = (tab && Array.isArray(tab.active_timers)) ? tab.active_timers : [];

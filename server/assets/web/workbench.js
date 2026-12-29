@@ -1,7 +1,7 @@
 // Desktop Right Workbench (3-Tab Monitor + Safe In-App File/Log Previewer) & Ctrl+K Command Palette (M2).
 
 import { fetchMonitor, headFile, fileDownloadUrl, fetchFileBlob } from './api.js';
-import { runStateBadge, cleanDisplayTitle, formatTimerCountdown, formatTimerConditionLabel } from './components.js';
+import { runStateBadge, cleanDisplayTitle, formatTimerCountdown, formatTimerConditionLabel, formatTaskElapsed, taskKindBadgeMeta } from './components.js';
 import { escapeHtml, renderMarkdown, formatFileSize, shortConvId, isImageFilePath, isBinaryFilePath } from './markdown.js';
 
 const MAX_PREVIEW_BYTES = 1024 * 1024; // 1 MiB strict cap to prevent large-log OOM
@@ -418,7 +418,11 @@ export class MonitorPanelController {
       } else {
         html += tasks.map(tk => {
           const tkCls = tk.status === 'failed' ? 'error' : (tk.status === 'running' ? (tk.is_timer ? 'waiting' : 'running') : 'idle');
-          const titlePrefix = tk.is_timer ? '⏰ ' : '';
+          const tMeta = !tk.is_timer ? taskKindBadgeMeta(tk) : null;
+          const titlePrefix = tk.is_timer ? '⏰ ' : (tMeta ? (tMeta.icon + ' ') : '');
+          const kindPillHtml = (!tk.is_timer && tk.label)
+            ? '<span class="task-kind-tag">' + escapeHtml(tk.label) + '</span> '
+            : '';
           let statusText = tk.status || '';
           let timerBadgeHtml = '';
           if (tk.is_timer && tk.status === 'running') {
@@ -429,11 +433,20 @@ export class MonitorPanelController {
               ? (' data-timer-fire-at="' + escapeHtml(tk.fire_at) + '" data-timer-prefix="' + escapeHtml(cdPrefix) + '"')
               : '';
             timerBadgeHtml = '<span class="timer-pop-cd"' + fireAttr + '>' + escapeHtml(cdPrefix + formatTimerCountdown(tk)) + '</span>';
+          } else if (!tk.is_timer && tk.status === 'running') {
+            statusText = tk.stage || '运行中';
+            const elapsed = formatTaskElapsed(tk.started_at);
+            if (elapsed) {
+              const elapsedAttr = tk.started_at
+                ? (' data-task-started-at="' + escapeHtml(tk.started_at) + '" data-task-prefix="已运行 "')
+                : '';
+              timerBadgeHtml = '<span class="task-pop-cd"' + elapsedAttr + '>' + escapeHtml('已运行 ' + elapsed) + '</span>';
+            }
           }
           const condHint = tk.is_timer ? formatTimerConditionLabel(tk.timer_condition) : '';
           const metaParts = [tk.duration, condHint, tk.log_bytes ? formatFileSize(tk.log_bytes) : ''].filter(Boolean);
           return '<div class="mon-card" style="cursor:default">'
-            + '<div class="mon-card-top"><span>' + titlePrefix + escapeHtml(tk.description || tk.task_id) + '</span>'
+            + '<div class="mon-card-top"><span>' + titlePrefix + kindPillHtml + escapeHtml(tk.description || tk.task_id) + '</span>'
             + '<span class="status-badge ' + tkCls + '">'
             + '<span class="badge-dot" aria-hidden="true"></span>'
             + '<span>' + escapeHtml(statusText) + '</span></span></div>'

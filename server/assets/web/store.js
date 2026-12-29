@@ -454,6 +454,8 @@ export function createInitialStore() {
       runningSubagentsCount: 0,
       activeTimers: [],
       activeTimersLoaded: false,
+      activeTasks: [],
+      activeTasksLoaded: false,
       wsStatus: 'idle', // idle | connecting | open | closed | error
       initialized: false,
       optimistic: [], // { localId, text, norm, mode, status: 'sending'|'sent'|'unconfirmed'|'failed', createdAt, sentAt, error, baselineLastSeq, baselineKnown, verifying }
@@ -573,6 +575,13 @@ export function mergeChatFrame(active, frame) {
   } else if (cleared) {
     active.activeTimers = [];
     active.activeTimersLoaded = false;
+  }
+  if (Array.isArray(frame.active_tasks)) {
+    active.activeTasks = frame.active_tasks;
+    active.activeTasksLoaded = true;
+  } else if (cleared) {
+    active.activeTasks = [];
+    active.activeTasksLoaded = false;
   }
 
   const incoming = Array.isArray(frame.items) ? frame.items : [];

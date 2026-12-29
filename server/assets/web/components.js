@@ -141,6 +141,58 @@ export function formatTimerConditionLabel(cond) {
   return '收到 ' + shortConvId(c) + ' 回复自动取消';
 }
 
+export function formatTaskElapsed(startedAt, nowMs = Date.now()) {
+  if (!startedAt) return '';
+  const startMs = Date.parse(startedAt);
+  if (!Number.isFinite(startMs)) return '';
+  const sec = Math.max(0, Math.floor((nowMs - startMs) / 1000));
+  const hrs = Math.floor(sec / 3600);
+  const mins = Math.floor((sec % 3600) / 60);
+  const rem = sec % 60;
+  const pad = n => String(n).padStart(2, '0');
+  if (hrs > 0) return hrs + ':' + pad(mins) + ':' + pad(rem);
+  return pad(mins) + ':' + pad(rem);
+}
+
+export function taskKindBadgeMeta(task) {
+  const kind = String((task && task.kind) || '').toLowerCase();
+  const label = String((task && task.label) || '').trim();
+  switch (kind) {
+    case 'winbuild':
+      return { icon: '🔨', label: label || 'winbuild' };
+    case 'rbuild':
+      return { icon: '🔨', label: label || 'rbuild' };
+    case 'build_tea':
+      return { icon: '☁', label: label || 'build_tea' };
+    case 'ibuild':
+      return { icon: '☁', label: label || 'ibuild' };
+    case 'devops':
+      return { icon: '☁', label: label || 'devops' };
+    case 'workflow':
+      return { icon: '⚡', label: label || 'workflow' };
+    default:
+      return { icon: '⚙', label: label || '后台任务' };
+  }
+}
+
+function renderTaskPillHtml(tasks) {
+  if (!Array.isArray(tasks) || tasks.length === 0) return '';
+  const primary = tasks[0];
+  const meta = taskKindBadgeMeta(primary);
+  const elapsed = formatTaskElapsed(primary.started_at);
+  const elapsedAttr = primary.started_at
+    ? (' data-task-started-at="' + escapeHtml(primary.started_at) + '"')
+    : '';
+  const cntHtml = tasks.length > 1 ? ('<span class="timer-pill-cnt">×' + tasks.length + '</span>') : '';
+  const tipParts = [meta.label, primary.stage, primary.description].filter(Boolean);
+  return '<button type="button" class="task-pill" data-card-act="tasks" title="' + escapeHtml(tipParts.join(' · ') || '点击查看活跃后台任务') + '">'
+    + '<span aria-hidden="true">' + meta.icon + '</span>'
+    + '<span>' + escapeHtml(meta.label) + '</span>'
+    + (elapsed ? ('<span class="task-pill-cd"' + elapsedAttr + '>' + escapeHtml(elapsed) + '</span>') : '')
+    + cntHtml
+    + '</button>';
+}
+
 function renderTimerPillHtml(timers) {
   if (!Array.isArray(timers) || timers.length === 0) return '';
   const primary = timers[0];
@@ -296,6 +348,7 @@ export function renderSidebarHtml(store) {
 
     const hitSeqAttr = hit && hit.best_seq ? ' data-include-seq="' + Number(hit.best_seq) + '"' : '';
     const teamHtml = renderTeamPillHtml(item.team);
+    const taskHtml = !isHistory ? renderTaskPillHtml(item.active_tasks) : '';
     const timerHtml = !isHistory ? renderTimerPillHtml(item.active_timers) : '';
 
     const badgeTitle = stateReason ? (badge.label + ' · ' + stateReason) : badge.label;
@@ -316,7 +369,7 @@ export function renderSidebarHtml(store) {
       + '</div>'
       + stateBarHtml
       + '<div class="conv-preview">' + previewHtml + '</div>'
-      + '<div class="conv-meta">' + timerHtml + teamHtml + '<span class="conv-meta-text">' + escapeHtml(metaParts.join(' · ')) + '</span>'
+      + '<div class="conv-meta">' + taskHtml + timerHtml + teamHtml + '<span class="conv-meta-text">' + escapeHtml(metaParts.join(' · ')) + '</span>'
       + '<button type="button" class="conv-menu-btn" data-card-act="menu" title="更多操作（也可右键卡片）" aria-label="更多操作">⋯</button>'
       + '</div>'
       + '</div>';

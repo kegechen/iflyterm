@@ -837,6 +837,28 @@ input[type="search"]::-webkit-search-decoration {
   border: 1px solid currentColor;
   flex-shrink: 0;
 }
+.task-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 6px;
+  height: 18px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid rgba(59, 130, 246, 0.45);
+  background: rgba(59, 130, 246, 0.12);
+  color: var(--accent-blue);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s, border-color 0.12s;
+}
+.task-pill:hover {
+  background: rgba(59, 130, 246, 0.22);
+  border-color: var(--accent-blue);
+}
+.task-pill-cd { opacity: 0.9; }
 .timer-pill {
   display: inline-flex;
   align-items: center;
@@ -954,6 +976,65 @@ input[type="search"]::-webkit-search-decoration {
   background: transparent;
   cursor: pointer;
   flex-shrink: 0;
+}
+.task-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(59, 130, 246, 0.45);
+  background: rgba(59, 130, 246, 0.12);
+  color: var(--accent-blue);
+  cursor: pointer;
+  flex-shrink: 0;
+  max-width: 240px;
+  transition: background 0.12s, border-color 0.12s;
+}
+.task-chip:hover {
+  background: rgba(59, 130, 246, 0.22);
+  border-color: var(--accent-blue);
+}
+.task-chip-stage {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 110px;
+  opacity: 0.9;
+}
+.task-chip-cd { opacity: 0.92; }
+.task-pop-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--accent-blue);
+}
+.task-pop-cd {
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent-blue);
+}
+.task-pop-stage {
+  margin-top: 3px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.task-kind-tag {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(59, 130, 246, 0.14);
+  color: var(--accent-blue);
+  vertical-align: middle;
 }
 .timer-chip {
   display: inline-flex;
@@ -3384,6 +3465,9 @@ mark.search-mark.current {
   .pending-cards { padding: 0 10px; }
   .composer-hint { display: none; }
   .conv-menu-btn { width: 30px; height: 26px; font-size: 16px; opacity: 0.9; }
-  .timer-chip { padding: 1px 6px; font-size: 10.5px; }
+  .chat-title { min-width: 64px; }
+  .timer-chip, .task-chip { padding: 1px 6px; font-size: 10.5px; }
+  .task-chip { max-width: 150px; }
+  .task-chip-stage { display: none; }
   .user-local-path-strip { max-width: 100%; }
 }
