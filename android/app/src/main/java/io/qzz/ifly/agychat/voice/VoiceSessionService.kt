@@ -19,10 +19,14 @@ import android.media.AudioFormat
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
+import android.media.audiofx.Visualizer
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
@@ -54,9 +58,11 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import java.io.File
+import java.nio.ByteOrder
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -157,6 +163,7 @@ class VoiceSessionService : Service() {
         const val EXTRA_FOCUS_WT_PID = "focus_wt_pid"
         const val EXTRA_FOCUS_TITLE = "focus_title"
         const val EXTRA_ENQUEUE_IF_BUSY = "enqueue_if_busy"
+        private const val PLAYBACK_ENVELOPE_BUCKET_MS = 33
 
         private val _state = MutableStateFlow(UiState())
         val state: StateFlow<UiState> = _state
@@ -165,6 +172,10 @@ class VoiceSessionService : Service() {
         // High-frequency local microphone level channel (0f..1f) strictly decoupled from PC turns.
         private val liveMicLevelBits = AtomicInteger(0)
         private val liveMicLevelAtMs = AtomicLong(0L)
+
+        // High-frequency TTS playback output level channel (0f..1f) driven by real playback audio.
+        private val livePlaybackLevelBits = AtomicInteger(0)
+        private val livePlaybackLevelAtMs = AtomicLong(0L)
 
         fun peekLiveMicLevel(): Float {
             val ts = liveMicLevelAtMs.get()
@@ -177,6 +188,30 @@ class VoiceSessionService : Service() {
             val clamped = if (level.isFinite()) level.coerceIn(0f, 1f) else 0f
             liveMicLevelBits.set(java.lang.Float.floatToRawIntBits(clamped))
             liveMicLevelAtMs.set(if (clamped > 0f) System.currentTimeMillis() else 0L)
+        }
+
+        fun peekLivePlaybackLevel(): Float {
+            val ts = livePlaybackLevelAtMs.get()
+            if (ts <= 0L || System.currentTimeMillis() - ts > 350L) return 0f
+            val v = java.lang.Float.intBitsToFloat(livePlaybackLevelBits.get())
+            return if (v.isFinite()) v.coerceIn(0f, 1f) else 0f
+        }
+
+        private fun publishLivePlaybackLevel(level: Float) {
+            val clamped = if (level.isFinite()) level.coerceIn(0f, 1f) else 0f
+            livePlaybackLevelBits.set(java.lang.Float.floatToRawIntBits(clamped))
+            livePlaybackLevelAtMs.set(if (clamped > 0f) System.currentTimeMillis() else 0L)
+        }
+
+        private fun normalizeAudioRmsPeak(rms: Float, peak: Float): Float {
+            val effective = maxOf(rms, peak * 0.45f)
+            val db = (20.0 * kotlin.math.log10(effective.coerceAtLeast(1e-5f).toDouble())).toFloat()
+            val linearDb = ((db + 50f) / 36f).coerceIn(0f, 1f)
+            return if (linearDb <= 0.04f) {
+                0f
+            } else {
+                Math.pow(linearDb.toDouble(), 1.15).toFloat().coerceIn(0f, 1f)
+            }
         }
 
         fun isRunning(): Boolean = _state.value.running
@@ -245,6 +280,7 @@ class VoiceSessionService : Service() {
 
     private val ttsPendingUtterances = AtomicInteger(0)
     private val ttsGeneration = AtomicLong(0L)
+    private val confirmingDispatchId = AtomicReference<String?>(null)
     private val sseTurnDone = AtomicBoolean(true)
     private val sentenceChunker = SpokenSentenceChunker()
 
@@ -724,14 +760,7 @@ class VoiceSessionService : Service() {
                     val rms = kotlin.math.sqrt(sumSq / read.coerceAtLeast(1)).toFloat()
                     // Blend RMS and transient peak on a logarithmic dBFS scale (-50..-14 dBFS -> 0..1)
                     // so normal speech under VoIP AEC/NS visibly drives the waveform while quiet room noise settles to 0.
-                    val effective = maxOf(rms, peak * 0.45f)
-                    val db = (20.0 * kotlin.math.log10(effective.coerceAtLeast(1e-5f).toDouble())).toFloat()
-                    val linearDb = ((db + 50f) / 36f).coerceIn(0f, 1f)
-                    val normLevel = if (linearDb <= 0.04f) {
-                        0f
-                    } else {
-                        Math.pow(linearDb.toDouble(), 1.15).toFloat().coerceIn(0f, 1f)
-                    }
+                    val normLevel = normalizeAudioRmsPeak(rms, peak)
                     val samples = if (read == floatBuf.size) floatBuf else floatBuf.copyOf(read)
                     val eng = engine
                     if (eng == null) {
@@ -903,7 +932,8 @@ class VoiceSessionService : Service() {
             }
             if (VoiceTurnController.matchesNaturalVoiceDispatchConfirm(finalText)) {
                 appendEntry("user", finalText)
-                startHandsfreeRevokeCountdown(pending)
+                // User already reviewed the draft and gave an explicit send command: dispatch immediately without extra nagging.
+                confirmPendingDispatchNow(enqueueIfBusy = true)
                 return
             }
         }
@@ -983,12 +1013,16 @@ class VoiceSessionService : Service() {
 
         val assistantEntryId = "a_$turnId"
         val accumulated = StringBuilder()
+        // Only pure short send imperatives ("发吧" / "发送" / "直接发" / "好的发吧") may auto-confirm
+        // when no pending draft existed yet, preserving P0-1 review for brand-new multi-word requests.
+        val explicitSendByUser = VoiceTurnController.matchesPureVoiceSendCommand(text)
+        val autoConfirmedThisTurn = AtomicBoolean(false)
         val speakingHint = if (hasPrivateHeadsetConnected()) {
             "$assistantName 播报中（开口可随时打断）"
         } else {
             "$assistantName 播报中（点打断可插话）"
         }
-        DiagLogStore.log("Voice", "sendTurn id=$turnId pid=$focusWtPid chars=${text.length} headset=${hasPrivateHeadsetConnected()}")
+        DiagLogStore.log("Voice", "sendTurn id=$turnId pid=$focusWtPid chars=${text.length} explicitSend=$explicitSendByUser headset=${hasPrivateHeadsetConnected()}")
 
         val engineMode = VoiceModelPluginStore.getEngineMode(this)
         activeSseCall = AgyChatApp.instance.api.streamVoiceChat(
@@ -1001,7 +1035,7 @@ class VoiceSessionService : Service() {
             engineMode = engineMode,
             listener = object : VoiceChatStreamListener {
                 override fun onEngineInfo(engineMode: String, model: String, routeSource: String) {
-                    if (turnGen != ttsGeneration.get() || stopping.get()) return
+                    if (turnGen != ttsGeneration.get() || stopping.get() || autoConfirmedThisTurn.get()) return
                     DiagLogStore.log("Voice", "engine=$engineMode model=$model src=$routeSource")
                     val tag = when (engineMode) {
                         VoiceModelPluginStore.ENGINE_AGY_SUBAGENT -> "agy 子代理"
@@ -1014,13 +1048,13 @@ class VoiceSessionService : Service() {
                 }
 
                 override fun onToolStatus(tool: String, message: String) {
-                    if (turnGen != ttsGeneration.get() || stopping.get()) return
+                    if (turnGen != ttsGeneration.get() || stopping.get() || autoConfirmedThisTurn.get()) return
                     DiagLogStore.log("Voice", "tool=$tool msg=$message")
                     updateState { it.copy(statusHint = message.ifBlank { "正在查询电脑状态..." }) }
                 }
 
                 override fun onDelta(delta: String) {
-                    if (turnGen != ttsGeneration.get() || stopping.get()) return
+                    if (turnGen != ttsGeneration.get() || stopping.get() || autoConfirmedThisTurn.get()) return
                     val isHangingUp = hangingUp.get() || hangupRequestedByServer
                     accumulated.append(delta)
                     upsertAssistantEntry(assistantEntryId, accumulated.toString())
@@ -1040,12 +1074,16 @@ class VoiceSessionService : Service() {
 
                 override fun onPendingDispatch(draft: VoicePendingDispatch) {
                     if (turnGen != ttsGeneration.get() || stopping.get() || hangingUp.get()) return
-                    DiagLogStore.log("Voice", "pending_dispatch id=${draft.dispatchId} pid=${draft.targetWtPid}")
+                    DiagLogStore.log("Voice", "pending_dispatch id=${draft.dispatchId} pid=${draft.targetWtPid} autoConfirm=$explicitSendByUser")
                     updateState { it.copy(pendingDispatch = draft) }
+                    if (explicitSendByUser && autoConfirmedThisTurn.compareAndSet(false, true)) {
+                        interruptPlaybackAndUpstream()
+                        confirmPendingDispatchNow(enqueueIfBusy = true)
+                    }
                 }
 
                 override fun onHangup(reason: String, farewell: String) {
-                    if (turnGen != ttsGeneration.get() || stopping.get()) return
+                    if (turnGen != ttsGeneration.get() || stopping.get() || autoConfirmedThisTurn.get()) return
                     DiagLogStore.log("Voice", "server hangup reason=$reason")
                     cancelRevokeCountdown()
                     publishLiveMicLevel(0f)
@@ -1064,7 +1102,7 @@ class VoiceSessionService : Service() {
                 }
 
                 override fun onDone(fullText: String) {
-                    if (turnGen != ttsGeneration.get() || stopping.get()) return
+                    if (turnGen != ttsGeneration.get() || stopping.get() || autoConfirmedThisTurn.get()) return
                     val isHangingUp = hangingUp.get() || hangupRequestedByServer
                     val tail = sentenceChunker.flush()
                     if (tail.isNotEmpty()) {
@@ -1101,7 +1139,7 @@ class VoiceSessionService : Service() {
                 }
 
                 override fun onError(message: String) {
-                    if (turnGen != ttsGeneration.get() || stopping.get()) return
+                    if (turnGen != ttsGeneration.get() || stopping.get() || autoConfirmedThisTurn.get()) return
                     if (hangingUp.get()) {
                         stopSessionAndSelf()
                         return
@@ -1178,6 +1216,7 @@ class VoiceSessionService : Service() {
         if (hangingUp.get() || stopping.get()) return
         cancelRevokeCountdown()
         val draft = _state.value.pendingDispatch ?: return
+        if (!confirmingDispatchId.compareAndSet(null, draft.dispatchId)) return
         updateState { it.copy(statusHint = "正在确认派发到 #${draft.targetShortCode}...") }
         serviceScope.launch {
             try {
@@ -1188,20 +1227,25 @@ class VoiceSessionService : Service() {
                     enqueueIfBusy = enqueueIfBusy
                 )
                 val msg = if (res.deliveryMode == "queued") {
-                    "已加入 #${draft.targetShortCode} 的等待队列"
+                    "已加入 #${draft.targetShortCode} 的待发队列"
                 } else {
-                    "已派发给 #${draft.targetShortCode} 执行"
+                    "已发送给 #${draft.targetShortCode} 执行"
+                }
+                val spokenReceipt = if (res.deliveryMode == "queued") {
+                    "好的，已加入待发队列。"
+                } else {
+                    "好的，已经发过去了。"
                 }
                 appendEntry("system", "✅ $msg")
                 updateState {
                     it.copy(
                         pendingDispatch = null,
                         revokeCountdownMs = 0L,
-                        phase = Phase.LISTENING,
+                        phase = Phase.SPEAKING,
                         statusHint = msg
                     )
                 }
-                speakQuickPrompt("$msg。")
+                speakQuickPrompt(spokenReceipt)
             } catch (t: Throwable) {
                 val err = t.message ?: "派发失败"
                 appendEntry("system", "⚠ 派发未完成：$err")
@@ -1209,11 +1253,13 @@ class VoiceSessionService : Service() {
                     it.copy(
                         pendingDispatch = null,
                         revokeCountdownMs = 0L,
-                        phase = Phase.LISTENING,
+                        phase = Phase.SPEAKING,
                         statusHint = "派发失败：$err"
                     )
                 }
                 speakQuickPrompt("派发失败，请稍后查看。")
+            } finally {
+                confirmingDispatchId.compareAndSet(draft.dispatchId, null)
             }
         }
     }
@@ -1296,8 +1342,13 @@ class VoiceSessionService : Service() {
         val done = CompletableDeferred<Boolean>()
         var localPlayer: MediaPlayer? = null
         var published = false
+        var samplerJob: Job? = null
+        var fallbackVisualizer: Visualizer? = null
         return try {
-            tmpFile.writeBytes(mp3Bytes)
+            val envelope = withContext(Dispatchers.IO) {
+                tmpFile.writeBytes(mp3Bytes)
+                extractMp3AmplitudeEnvelope(tmpFile)
+            }
             if (gen != ttsGeneration.get() || stopping.get()) {
                 return true
             }
@@ -1324,6 +1375,7 @@ class VoiceSessionService : Service() {
                 }
                 prepare()
             }
+            val audioSessionId = runCatching { mp.audioSessionId }.getOrDefault(0)
             val started = synchronized(playerLock) {
                 if (gen != ttsGeneration.get() || stopping.get()) {
                     false
@@ -1338,11 +1390,41 @@ class VoiceSessionService : Service() {
             if (!started) {
                 return true
             }
+            if (envelope != null && envelope.isNotEmpty()) {
+                samplerJob = serviceScope.launch {
+                    try {
+                        while (isActive && !done.isCompleted && gen == ttsGeneration.get() && !stopping.get()) {
+                            val posMs = synchronized(playerLock) {
+                                if (activePlayer === mp) {
+                                    runCatching { if (mp.isPlaying) mp.currentPosition else -1 }.getOrDefault(-1)
+                                } else {
+                                    -1
+                                }
+                            }
+                            if (posMs < 0) {
+                                publishLivePlaybackLevel(0f)
+                                if (synchronized(playerLock) { activePlayer !== mp }) break
+                            } else {
+                                val idx = (posMs / PLAYBACK_ENVELOPE_BUCKET_MS).coerceIn(0, envelope.lastIndex)
+                                publishLivePlaybackLevel(envelope[idx])
+                            }
+                            delay(PLAYBACK_ENVELOPE_BUCKET_MS.toLong())
+                        }
+                    } finally {
+                        publishLivePlaybackLevel(0f)
+                    }
+                }
+            } else if (audioSessionId > 0) {
+                fallbackVisualizer = attachVisualizerLevelSampler(audioSessionId)
+            }
             val result = withTimeoutOrNull(35_000L) { done.await() }
             result ?: false
         } catch (_: Throwable) {
             false
         } finally {
+            samplerJob?.cancel()
+            releaseVisualizerSafely(fallbackVisualizer)
+            publishLivePlaybackLevel(0f)
             val toRelease = synchronized(playerLock) {
                 val lp = localPlayer
                 when {
@@ -1372,8 +1454,10 @@ class VoiceSessionService : Service() {
         val id = "$gen:fb_${ttsSeq.incrementAndGet()}"
         val waiter = CompletableDeferred<Unit>()
         fallbackUtteranceWaiters[id] = waiter
+        var vis: Visualizer? = null
         try {
             if (gen != ttsGeneration.get() || stopping.get()) return
+            vis = attachVisualizerLevelSampler(0)
             val params = Bundle().apply {
                 val stream = if (_state.value.bluetoothScoActive || !_state.value.speakerOn) {
                     AudioManager.STREAM_VOICE_CALL
@@ -1388,7 +1472,174 @@ class VoiceSessionService : Service() {
             }
         } finally {
             fallbackUtteranceWaiters.remove(id)
+            releaseVisualizerSafely(vis)
+            publishLivePlaybackLevel(0f)
         }
+    }
+
+    /**
+     * Decodes a short TTS MP3 file into 33ms-bucket normalized PCM output amplitudes (0..1)
+     * so the speaking waveform accurately follows real TTS audio energy across all ROMs & audio routes.
+     */
+    private fun extractMp3AmplitudeEnvelope(file: File): FloatArray? {
+        var extractor: MediaExtractor? = null
+        var codec: MediaCodec? = null
+        return runCatching {
+            val ex = MediaExtractor()
+            extractor = ex
+            ex.setDataSource(file.absolutePath)
+            var trackIndex = -1
+            var format: MediaFormat? = null
+            for (i in 0 until ex.trackCount) {
+                val fmt = ex.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("audio/")) {
+                    trackIndex = i
+                    format = fmt
+                    break
+                }
+            }
+            if (trackIndex < 0 || format == null) return@runCatching null
+            ex.selectTrack(trackIndex)
+            val mime = format.getString(MediaFormat.KEY_MIME) ?: return@runCatching null
+            var sampleRate = runCatching { format.getInteger(MediaFormat.KEY_SAMPLE_RATE) }.getOrDefault(24000).coerceAtLeast(8000)
+            var channels = runCatching { format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) }.getOrDefault(1).coerceIn(1, 2)
+
+            val mc = MediaCodec.createDecoderByType(mime)
+            codec = mc
+            mc.configure(format, null, null, 0)
+            mc.start()
+
+            var bucketSampleTarget = ((sampleRate * channels * PLAYBACK_ENVELOPE_BUCKET_MS) / 1000).coerceAtLeast(128)
+            val buckets = ArrayList<Float>(128)
+            val bufInfo = MediaCodec.BufferInfo()
+            var sawInputEos = false
+            var sawOutputEos = false
+            var sumSq = 0.0
+            var peak = 0f
+            var count = 0
+            val deadlineMs = System.currentTimeMillis() + 350L
+
+            while (!sawOutputEos && buckets.size < 1500 && System.currentTimeMillis() < deadlineMs) {
+                if (!sawInputEos) {
+                    val inIdx = mc.dequeueInputBuffer(5_000L)
+                    if (inIdx >= 0) {
+                        val inBuf = mc.getInputBuffer(inIdx)
+                        if (inBuf != null) {
+                            val sampleSize = ex.readSampleData(inBuf, 0)
+                            if (sampleSize < 0) {
+                                mc.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                sawInputEos = true
+                            } else {
+                                mc.queueInputBuffer(inIdx, 0, sampleSize, ex.sampleTime, 0)
+                                ex.advance()
+                            }
+                        }
+                    }
+                }
+                val outIdx = mc.dequeueOutputBuffer(bufInfo, 5_000L)
+                if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    val outFmt = mc.outputFormat
+                    sampleRate = runCatching { outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) }.getOrDefault(sampleRate).coerceAtLeast(8000)
+                    channels = runCatching { outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) }.getOrDefault(channels).coerceIn(1, 2)
+                    bucketSampleTarget = ((sampleRate * channels * PLAYBACK_ENVELOPE_BUCKET_MS) / 1000).coerceAtLeast(128)
+                } else if (outIdx >= 0) {
+                    val outBuf = mc.getOutputBuffer(outIdx)
+                    if (outBuf != null && bufInfo.size > 0 && bufInfo.offset >= 0 &&
+                        bufInfo.offset + bufInfo.size <= outBuf.capacity()
+                    ) {
+                        val slice = outBuf.duplicate().apply {
+                            clear()
+                            limit(bufInfo.offset + bufInfo.size)
+                            position(bufInfo.offset)
+                            order(ByteOrder.LITTLE_ENDIAN)
+                        }
+                        val shortView = slice.asShortBuffer()
+                        val remaining = shortView.remaining()
+                        for (i in 0 until remaining) {
+                            val v = shortView.get() / 32768.0f
+                            val av = kotlin.math.abs(v)
+                            if (av > peak) peak = av
+                            sumSq += (v * v).toDouble()
+                            count++
+                            if (count >= bucketSampleTarget) {
+                                val rms = kotlin.math.sqrt(sumSq / count).toFloat()
+                                buckets.add(normalizeAudioRmsPeak(rms, peak))
+                                sumSq = 0.0
+                                peak = 0f
+                                count = 0
+                                if (buckets.size >= 1500) break
+                            }
+                        }
+                    }
+                    mc.releaseOutputBuffer(outIdx, false)
+                    if ((bufInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                        sawOutputEos = true
+                    }
+                }
+            }
+            if (!sawOutputEos && buckets.size < 1500) {
+                // Timed out before full decode: return null to fall back cleanly to live Visualizer.
+                return@runCatching null
+            }
+            if (count > 0 && buckets.size < 1500) {
+                val rms = kotlin.math.sqrt(sumSq / count).toFloat()
+                buckets.add(normalizeAudioRmsPeak(rms, peak))
+            }
+            if (buckets.isEmpty()) null else buckets.toFloatArray()
+        }.getOrNull().also {
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+            runCatching { extractor?.release() }
+        }
+    }
+
+    private fun attachVisualizerLevelSampler(audioSessionId: Int): Visualizer? {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            return null
+        }
+        var vis: Visualizer? = null
+        return try {
+            val created = Visualizer(audioSessionId)
+            vis = created
+            val range = Visualizer.getCaptureSizeRange()
+            val targetSize = 256.coerceIn(range[0], range[1])
+            created.captureSize = targetSize
+            val rate = Visualizer.getMaxCaptureRate().coerceAtMost(20_000)
+            created.setDataCaptureListener(
+                object : Visualizer.OnDataCaptureListener {
+                    override fun onWaveFormDataCapture(visualizer: Visualizer?, waveform: ByteArray?, samplingRate: Int) {
+                        if (waveform == null || waveform.isEmpty()) return
+                        var sumSq = 0.0
+                        var peak = 0f
+                        for (b in waveform) {
+                            val centered = ((b.toInt() and 0xFF) - 128) / 128.0f
+                            val av = kotlin.math.abs(centered)
+                            if (av > peak) peak = av
+                            sumSq += (centered * centered).toDouble()
+                        }
+                        val rms = kotlin.math.sqrt(sumSq / waveform.size).toFloat()
+                        publishLivePlaybackLevel(normalizeAudioRmsPeak(rms, peak))
+                    }
+
+                    override fun onFftDataCapture(visualizer: Visualizer?, fft: ByteArray?, samplingRate: Int) = Unit
+                },
+                rate,
+                true,
+                false
+            )
+            created.enabled = true
+            created
+        } catch (_: Throwable) {
+            releaseVisualizerSafely(vis)
+            null
+        }
+    }
+
+    private fun releaseVisualizerSafely(vis: Visualizer?) {
+        if (vis == null) return
+        runCatching { vis.enabled = false }
+        runCatching { vis.release() }
     }
 
     private fun initSystemTtsFallback() {
@@ -1418,6 +1669,7 @@ class VoiceSessionService : Service() {
         if (hangingUp.get() || stopping.get() || _state.value.phase == Phase.HANGING_UP) {
             return
         }
+        publishLivePlaybackLevel(0f)
         engine?.resetUtterance()
         latestPartial = ""
         bufferStartedAtMs = 0L
@@ -1553,6 +1805,7 @@ class VoiceSessionService : Service() {
             w.complete(Unit)
         }
         runCatching { tts?.stop() }
+        publishLivePlaybackLevel(0f)
         releaseAudioFocus()
     }
 

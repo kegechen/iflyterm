@@ -32,9 +32,16 @@ object VoiceTurnController {
     private val DRIVING_HINTS = listOf("开车", "驾驶", "高速", "路上", "红绿灯", "堵车", "车载", "导航", "停车")
     private val WALKING_HINTS = listOf("散步", "走路", "遛弯", "跑步", "外边", "出去走", "走一走")
 
+    // Explicit short send commands (matched after stripping optional polite lead-ins like "好的/行/嗯/那就").
+    // Deliberately excludes bare filler words ("嗯/好/好的/行") to prevent accidental triggers.
+    private val STRICT_SHORT_CONFIRM_REGEX = Regex(
+        "^(?:发吧|发送(?:吧)?|发了|发出去(?:吧)?|发过去(?:吧)?|派发(?:吧)?|执行(?:吧)?|发吧发吧|确认发送|确认派发|确认执行|直接发(?:吧)?|帮我发(?:吧)?|发给电脑(?:吧)?|发给他(?:吧)?|发给它(?:吧)?)$"
+    )
+
     private val NATURAL_CONFIRM_PHRASES = listOf(
-        "确认派发", "确认发送", "确认执行", "发过去", "发给电脑", "交给电脑",
-        "直接发", "可以发", "就这样发", "开始执行", "派发吧", "发送吧", "执行吧", "帮我发"
+        "确认派发", "确认发送", "确认执行", "发过去", "发出去", "发给电脑", "交给电脑",
+        "发给主会话", "发给他", "发给它", "直接发", "马上发", "立刻发", "现在发",
+        "可以发", "就这样发", "就这么发", "开始执行", "派发吧", "发送吧", "执行吧", "帮我发"
     )
 
     private val MANUAL_SEND_TAILS = listOf("发吧", "就这样发", "发送吧", "你觉得呢", "你说呢")
@@ -46,6 +53,10 @@ object VoiceTurnController {
     fun looksIncomplete(rawText: String): Boolean {
         val text = rawText.trim()
         if (text.isEmpty()) return true
+        // Complete short voice commands ("发吧" / "发送" / "取消" / "挂了吧") must not incur the +1.5s incomplete penalty.
+        if (matchesNaturalVoiceDispatchConfirm(text) || matchesCancelCommand(text) || matchesHangupCommand(text)) {
+            return false
+        }
         val effectiveLen = text.count { !it.isWhitespace() && it !in "，。！？、,.!?;；" }
         if (effectiveLen < 3) return true
         val lower = text.lowercase(Locale.US)
@@ -70,17 +81,51 @@ object VoiceTurnController {
         return if (looksIncomplete(partialText)) clamped + INCOMPLETE_EXTENSION_MS else clamped
     }
 
-    private val NEGATION_GUARDS = listOf("不发", "不想", "不要", "别", "暂不", "先不", "还没", "不是")
+    private val NEGATION_GUARDS = listOf(
+        "不发", "不想", "不要", "别", "暂不", "先不", "还没", "不是",
+        "不了", "不出", "不动", "不行", "不好", "不对", "不用", "没",
+        "等会", "稍等", "再发", "改一下", "改一改", "修改", "补充", "加上", "换成"
+    )
+
+    private val QUESTION_GUARDS = listOf("吗", "么", "呢", "?", "？")
 
     /**
-     * Natural hands-free voice confirmation for a single-session bound call:
-     * Still forbids single-char fillers ("嗯/好/行") and negative phrases against accidental trigger,
-     * while letting users confirm naturally by voice without touching the screen or memorizing short-codes.
+     * Strict pure send command matcher (only short unambiguous send imperatives with optional
+     * polite lead-ins, e.g. "发吧", "好的发吧", "发送", "直接发", "发过去吧").
+     * Safe to use as an explicit user send intent even when no pending draft was pre-created.
+     */
+    fun matchesPureVoiceSendCommand(spoken: String): Boolean {
+        val raw = spoken.trim()
+        if (raw.isEmpty()) return false
+        if (QUESTION_GUARDS.any { raw.contains(it) }) return false
+        val normSpoken = normalizeForMatch(raw)
+        if (normSpoken.length < 2 || normSpoken.length > 12) return false
+        if (matchesCancelCommand(raw)) return false
+        if (NEGATION_GUARDS.any { normSpoken.contains(it) }) return false
+
+        if (STRICT_SHORT_CONFIRM_REGEX.matches(normSpoken)) return true
+        for (lead in listOf("好的", "好吧", "行了", "行吧", "可以", "那先", "那就", "嗯", "行", "好", "那")) {
+            if (normSpoken.startsWith(lead) && normSpoken.length > lead.length) {
+                val stripped = normSpoken.removePrefix(lead)
+                if (STRICT_SHORT_CONFIRM_REGEX.matches(stripped)) return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Natural hands-free voice confirmation when a pending dispatch draft is ALREADY displayed/announced:
+     * Supports both pure short send commands and short confirmation phrases while rejecting bare
+     * fillers ("嗯/好/好的/行"), questions ("现在发吗"), and negative/revision phrases.
      */
     fun matchesNaturalVoiceDispatchConfirm(spoken: String): Boolean {
-        val normSpoken = normalizeForMatch(spoken)
-        if (normSpoken.length < 3) return false
-        if (matchesCancelCommand(spoken)) return false
+        val raw = spoken.trim()
+        if (raw.isEmpty()) return false
+        if (QUESTION_GUARDS.any { raw.contains(it) }) return false
+        if (matchesPureVoiceSendCommand(raw)) return true
+        val normSpoken = normalizeForMatch(raw)
+        if (normSpoken.length < 2 || normSpoken.length > 18) return false
+        if (matchesCancelCommand(raw)) return false
         if (NEGATION_GUARDS.any { normSpoken.contains(it) }) return false
         return NATURAL_CONFIRM_PHRASES.any { normSpoken.contains(it) }
     }

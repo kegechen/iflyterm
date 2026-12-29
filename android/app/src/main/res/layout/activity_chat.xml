@@ -1103,74 +1103,83 @@
                 </LinearLayout>
             </LinearLayout>
 
-            <!-- Real-time Status + Inline Waveform + Live Caption Row -->
+            <!-- Real-time Status + Centered Waveform + Live Caption -->
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:gravity="center_vertical"
-                android:orientation="horizontal"
+                android:orientation="vertical"
                 android:paddingBottom="10dp">
 
+                <!-- Equal-weight left/right slots guarantee true horizontal centering of the waveform,
+                     fully decoupled from status text width and quick-action button visibility. -->
                 <LinearLayout
-                    android:layout_width="0dp"
+                    android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:orientation="vertical">
+                    android:gravity="center_vertical"
+                    android:minHeight="36dp"
+                    android:orientation="horizontal">
 
-                    <LinearLayout
-                        android:layout_width="match_parent"
+                    <FrameLayout
+                        android:layout_width="0dp"
                         android:layout_height="wrap_content"
-                        android:gravity="center_vertical"
-                        android:orientation="horizontal">
+                        android:layout_weight="1"
+                        android:paddingEnd="8dp">
 
                         <TextView
                             android:id="@+id/tvVoiceInlineStatus"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
+                            android:layout_gravity="start|center_vertical"
                             android:ellipsize="end"
                             android:maxLines="1"
-                            android:maxWidth="160dp"
                             android:text="9527 · 聆听中"
                             android:textColor="@color/text_secondary"
                             android:textSize="12sp"
                             android:textStyle="bold" />
+                    </FrameLayout>
 
-                        <io.qzz.ifly.agychat.voice.VoiceLevelWaveView
-                            android:id="@+id/voiceWaveView"
-                            android:layout_width="64dp"
-                            android:layout_height="34dp"
-                            android:layout_marginStart="8dp" />
-                    </LinearLayout>
+                    <io.qzz.ifly.agychat.voice.VoiceLevelWaveView
+                        android:id="@+id/voiceWaveView"
+                        android:layout_width="76dp"
+                        android:layout_height="34dp"
+                        android:layout_gravity="center_vertical" />
 
-                    <TextView
-                        android:id="@+id/tvVoiceInlineCaption"
-                        android:layout_width="match_parent"
+                    <FrameLayout
+                        android:layout_width="0dp"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="2dp"
-                        android:ellipsize="end"
-                        android:maxLines="2"
-                        android:text="请直接说话..."
-                        android:textColor="@color/text_primary"
-                        android:textSize="13.5sp" />
+                        android:layout_weight="1"
+                        android:paddingStart="8dp">
+
+                        <TextView
+                            android:id="@+id/btnVoiceInlineQuickAction"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_gravity="end|center_vertical"
+                            android:background="@drawable/bg_pill"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:paddingStart="10dp"
+                            android:paddingTop="5dp"
+                            android:paddingEnd="10dp"
+                            android:paddingBottom="5dp"
+                            android:text="打断"
+                            android:textColor="@color/accent_blue"
+                            android:textSize="11.5sp"
+                            android:textStyle="bold"
+                            android:visibility="gone" />
+                    </FrameLayout>
                 </LinearLayout>
 
                 <TextView
-                    android:id="@+id/btnVoiceInlineQuickAction"
-                    android:layout_width="wrap_content"
+                    android:id="@+id/tvVoiceInlineCaption"
+                    android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginStart="8dp"
-                    android:background="@drawable/bg_pill"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:paddingStart="10dp"
-                    android:paddingTop="5dp"
-                    android:paddingEnd="10dp"
-                    android:paddingBottom="5dp"
-                    android:text="打断"
-                    android:textColor="@color/accent_blue"
-                    android:textSize="11.5sp"
-                    android:textStyle="bold"
-                    android:visibility="gone" />
+                    android:layout_marginTop="4dp"
+                    android:ellipsize="end"
+                    android:maxLines="2"
+                    android:text="请直接说话..."
+                    android:textColor="@color/text_primary"
+                    android:textSize="13.5sp" />
             </LinearLayout>
 
             <!-- Minimal 3-Button Call Controls: Mic · Hang Up · Speaker/Earpiece -->

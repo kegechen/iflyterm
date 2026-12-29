@@ -2486,44 +2486,54 @@ class ChatActivity : AppCompatActivity() {
             binding.tvVoiceDispatchHint.text = if (st.revokeCountdownMs > 0L) {
                 "⏳ ${(st.revokeCountdownMs + 999) / 1000} 秒后自动发给电脑，说「取消」撤回"
             } else {
-                "说「确认发送 / 发过去吧」即派发，说「取消」中止"
+                "说「发吧 / 发送」立即派发，说「取消」中止"
             }
         } else {
             binding.cardVoicePendingDispatch.visibility = View.GONE
         }
 
-        // Drive the waveform strictly from local microphone amplitude while listening;
-        // stop and flatten it immediately on any non-listening state (decoupled from PC turns).
-        val isListeningPhase = st.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.LISTENING ||
-            st.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.BUFFERING_SEND
+        // Drive the centered waveform across 4 well-defined states:
+        // 1. LISTENING / BUFFERING_SEND (with mic perm): live mic amplitude.
+        // 2. SPEAKING (and HANGING_UP while farewell audio plays): same lively wave driven by real TTS output amplitude.
+        // 3. THINKING: calm, low-amplitude slow breathing pulse.
+        // 4. All other / silent / muted states: completely still flat baseline with no active loop.
         val hasMicPerm = ContextCompat.checkSelfPermission(
             this,
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
+        val initialWaveMode = resolveVoiceWaveMode(st.phase, hasMicPerm)
 
-        if (isListeningPhase && hasMicPerm) {
+        if (initialWaveMode != null) {
             binding.voiceWaveView.visibility = View.VISIBLE
-            binding.voiceWaveView.updateAudio(
-                io.qzz.ifly.agychat.voice.VoiceSessionService.peekLiveMicLevel(),
-                io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.LISTENING
-            )
+            val initialLevel = when (initialWaveMode) {
+                io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.LISTENING ->
+                    io.qzz.ifly.agychat.voice.VoiceSessionService.peekLiveMicLevel()
+                io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.SPEAKING ->
+                    io.qzz.ifly.agychat.voice.VoiceSessionService.peekLivePlaybackLevel()
+                else -> 0f
+            }
+            binding.voiceWaveView.updateAudio(initialLevel, initialWaveMode)
             if (voiceWaveAnimJob == null || voiceWaveAnimJob?.isActive != true) {
                 var launchedJob: Job? = null
                 launchedJob = scope.launch {
                     try {
                         while (isActive && isActivityStarted && !isFinishing && !isDestroyed) {
                             val cur = io.qzz.ifly.agychat.voice.VoiceSessionService.state.value
-                            val stillListening = cur.running &&
-                                boundPid > 0L &&
-                                cur.focusWtPid == boundPid &&
-                                (cur.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.LISTENING ||
-                                    cur.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.BUFFERING_SEND)
-                            if (!stillListening) break
-                            val level = io.qzz.ifly.agychat.voice.VoiceSessionService.peekLiveMicLevel()
-                            binding.voiceWaveView.updateAudio(
-                                level,
-                                io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.LISTENING
-                            )
+                            val curActive = cur.running && boundPid > 0L && cur.focusWtPid == boundPid
+                            if (!curActive) break
+                            val curPerm = ContextCompat.checkSelfPermission(
+                                this@ChatActivity,
+                                Manifest.permission.RECORD_AUDIO
+                            ) == PackageManager.PERMISSION_GRANTED
+                            val curMode = resolveVoiceWaveMode(cur.phase, curPerm) ?: break
+                            val curLevel = when (curMode) {
+                                io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.LISTENING ->
+                                    io.qzz.ifly.agychat.voice.VoiceSessionService.peekLiveMicLevel()
+                                io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.SPEAKING ->
+                                    io.qzz.ifly.agychat.voice.VoiceSessionService.peekLivePlaybackLevel()
+                                else -> 0f
+                            }
+                            binding.voiceWaveView.updateAudio(curLevel, curMode)
                             delay(33L)
                         }
                     } finally {
@@ -2547,6 +2557,23 @@ class ChatActivity : AppCompatActivity() {
                 st.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.ERROR ||
                 st.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.IDLE
             stopVoiceWaveAnimation(muted = isMutedOrError)
+        }
+    }
+
+    private fun resolveVoiceWaveMode(
+        phase: io.qzz.ifly.agychat.voice.VoiceSessionService.Phase,
+        hasMicPerm: Boolean
+    ): io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode? {
+        return when (phase) {
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.LISTENING,
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.BUFFERING_SEND ->
+                if (hasMicPerm) io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.LISTENING else null
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.SPEAKING,
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.HANGING_UP ->
+                io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.SPEAKING
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.THINKING ->
+                io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.THINKING
+            else -> null
         }
     }
 
