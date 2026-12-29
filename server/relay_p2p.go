@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path"
 	"strings"
@@ -25,6 +26,8 @@ const (
 	defaultP2PCooldown       = 5 * time.Second
 	defaultP2PPunchTimeout   = time.Duration(p2p.DefaultPunchWindowMS) * time.Millisecond
 	defaultP2PLANCandLimit   = 4
+	boundPhysicalLANPrio     = 250
+	defaultServerSrflxPrio   = 50
 	p2pSignalNamespacePrefix = "/_iflyterm/"
 )
 
@@ -70,6 +73,7 @@ type inFlightP2PAttempt struct {
 	ctx           context.Context
 	cancel        context.CancelFunc
 	done          chan struct{}
+	probing       bool
 	aborted       bool
 	createdAt     time.Time
 }
@@ -101,11 +105,24 @@ func (a *inFlightP2PAttempt) closeResources() {
 	}
 }
 
-// P2PStats returns the current count of active P2P QUIC sessions and in-flight punch attempts.
+// P2PStats returns the current count of active P2P QUIC sessions and in-flight punch/probe attempts.
 func (m *RelayManager) P2PStats() (active int, inFlight int) {
 	m.authMu.Lock()
 	defer m.authMu.Unlock()
 	return len(m.activeP2PSessions), len(m.inFlightP2P)
+}
+
+// P2PProbingCount returns the current number of negotiate requests actively probing (pre-punch/STUN).
+func (m *RelayManager) P2PProbingCount() int {
+	m.authMu.Lock()
+	defer m.authMu.Unlock()
+	n := 0
+	for _, att := range m.inFlightP2P {
+		if att.probing {
+			n++
+		}
+	}
+	return n
 }
 
 func (m *RelayManager) effectiveP2PMode() p2p.Mode {
@@ -123,24 +140,149 @@ func (m *RelayManager) effectiveP2PMode() p2p.Mode {
 	return p2p.ModeAuto
 }
 
-func (m *RelayManager) collectLocalP2PCandidates(localPort int) []p2p.Candidate {
-	if m.p2pLocalCandsFn != nil {
-		return m.p2pLocalCandsFn(localPort)
+func resolveAttemptP2PMode(serverMode, clientMode p2p.Mode) p2p.Mode {
+	if serverMode == p2p.ModeOff {
+		return p2p.ModeOff
 	}
-	return p2p.CollectLocalLANCandidates(localPort, defaultP2PLANCandLimit)
+	if serverMode == p2p.ModeLANOnly || clientMode == p2p.ModeLANOnly {
+		return p2p.ModeLANOnly
+	}
+	return p2p.ModeAuto
 }
 
-func (m *RelayManager) filterClientP2PTargets(cands []p2p.Candidate) []p2p.PunchTarget {
-	if m.p2pFilterTgtFn != nil {
-		return m.p2pFilterTgtFn(cands)
+func (m *RelayManager) effectiveSTUNServers() []string {
+	if len(m.p2pSTUNServersOverride) > 0 {
+		return append([]string(nil), m.p2pSTUNServersOverride...)
 	}
-	var lanOnly []p2p.Candidate
-	for _, c := range cands {
-		if strings.EqualFold(strings.TrimSpace(c.Type), p2p.CandidateLAN) {
-			lanOnly = append(lanOnly, c)
+	if env := strings.TrimSpace(os.Getenv("IFLYTERM_STUN_SERVERS")); env != "" {
+		if parsed := p2p.ParseSTUNServers(env); len(parsed) > 0 {
+			return parsed
 		}
 	}
-	return p2p.TargetsFromCandidates(lanOnly)
+	return append([]string(nil), p2p.DefaultSTUNServers...)
+}
+
+func (m *RelayManager) effectiveSTUNRaceOptions() p2p.STUNRaceOptions {
+	if m.p2pSTUNOpts != nil {
+		opts := *m.p2pSTUNOpts
+		if opts.Deadline <= 0 || opts.Deadline > p2p.DefaultSTUNDeadline {
+			opts.Deadline = p2p.DefaultSTUNDeadline
+		}
+		return opts
+	}
+	return p2p.STUNRaceOptions{
+		Deadline:       p2p.DefaultSTUNDeadline,
+		Grace:          p2p.DefaultSTUNGrace,
+		ResolveTimeout: p2p.DefaultSTUNResolveTimeout,
+	}
+}
+
+func (m *RelayManager) listenP2PUDP4() (*net.UDPConn, netip.Addr, error) {
+	if m.p2pListenUDPFn != nil {
+		return m.p2pListenUDPFn()
+	}
+	if m.p2pBindIP != "" {
+		ip := net.ParseIP(m.p2pBindIP)
+		if ip != nil {
+			conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: ip, Port: 0})
+			if err != nil {
+				return nil, netip.Addr{}, err
+			}
+			p2p.TuneUDPConn(conn)
+			if parsed, ok := netip.AddrFromSlice(ip.To4()); ok && !parsed.IsUnspecified() && !parsed.IsLoopback() {
+				return conn, parsed, nil
+			}
+			return conn, netip.Addr{}, nil
+		}
+	}
+	return p2p.ListenBestUDP4()
+}
+
+func (m *RelayManager) collectLocalP2PCandidates(localPort int, boundIP netip.Addr) []p2p.Candidate {
+	if m.p2pLocalCandsFn != nil {
+		base := m.p2pLocalCandsFn(localPort)
+		if boundIP.IsValid() && boundIP.Is4() {
+			bc := p2p.Candidate{
+				Type: p2p.CandidateLAN,
+				IP:   boundIP.String(),
+				Port: localPort,
+				Prio: boundPhysicalLANPrio,
+			}
+			if norm, err := p2p.ValidateCandidate(bc); err == nil {
+				merged := make([]p2p.Candidate, 0, len(base)+1)
+				merged = append(merged, norm)
+				for _, c := range base {
+					if c.IP == norm.IP && c.Port == norm.Port {
+						continue
+					}
+					merged = append(merged, c)
+				}
+				return merged
+			}
+		}
+		return base
+	}
+
+	raw := p2p.CollectLocalLANCandidates(localPort, defaultP2PLANCandLimit)
+	if boundIP.IsValid() && boundIP.Is4() {
+		bc := p2p.Candidate{
+			Type: p2p.CandidateLAN,
+			IP:   boundIP.String(),
+			Port: localPort,
+			Prio: boundPhysicalLANPrio,
+		}
+		if norm, err := p2p.ValidateCandidate(bc); err == nil {
+			merged := make([]p2p.Candidate, 0, len(raw)+1)
+			merged = append(merged, norm)
+			merged = append(merged, raw...)
+			return p2p.FilterCandidates(merged, defaultP2PLANCandLimit)
+		}
+	}
+	return raw
+}
+
+func (m *RelayManager) filterClientP2PTargets(cands []p2p.Candidate, mode p2p.Mode) (targets []p2p.PunchTarget, peerSrflx []p2p.Candidate, hasPeerLAN bool) {
+	if m.p2pFilterTgtFn != nil {
+		filtered := cands
+		if mode == p2p.ModeLANOnly {
+			var lanOnly []p2p.Candidate
+			for _, c := range cands {
+				if strings.EqualFold(strings.TrimSpace(c.Type), p2p.CandidateLAN) {
+					lanOnly = append(lanOnly, c)
+				}
+			}
+			filtered = lanOnly
+		}
+		targets = m.p2pFilterTgtFn(filtered)
+		for _, t := range targets {
+			if t.IsLAN {
+				hasPeerLAN = true
+			}
+		}
+		if mode == p2p.ModeAuto {
+			for _, c := range p2p.ValidateCandidates(cands, p2p.MaxCandidates) {
+				if c.Type == p2p.CandidateSrflx {
+					peerSrflx = append(peerSrflx, c)
+				}
+			}
+		}
+		return targets, peerSrflx, hasPeerLAN
+	}
+
+	validated := p2p.ValidateCandidates(cands, p2p.MaxCandidates)
+	var allowed []p2p.Candidate
+	for _, c := range validated {
+		if mode == p2p.ModeLANOnly && c.Type != p2p.CandidateLAN {
+			continue
+		}
+		allowed = append(allowed, c)
+		if c.Type == p2p.CandidateLAN {
+			hasPeerLAN = true
+		} else if c.Type == p2p.CandidateSrflx {
+			peerSrflx = append(peerSrflx, c)
+		}
+	}
+	return p2p.TargetsFromCandidates(allowed), peerSrflx, hasPeerLAN
 }
 
 // wrapRelayP2PSignalHandler wraps relayHTTP.Handler (and NEVER the shared local/Tailscale/LAN srv)
@@ -257,6 +399,7 @@ func handleRelayP2PNegotiate(relayMgr *RelayManager, w http.ResponseWriter, r *h
 			OK:        false,
 			ProtoVer:  p2p.ProtoVersion,
 			ALPN:      p2p.ALPN,
+			Mode:      p2p.ModeOff,
 			ErrorCode: "disabled",
 			Message:   "p2p disabled on server",
 		})
@@ -322,20 +465,28 @@ func handleRelayP2PNegotiate(relayMgr *RelayManager, w http.ResponseWriter, r *h
 		return
 	}
 
-	status, resp := relayMgr.handleP2PNegotiate(auth.DeviceFP, auth.DeviceID, &req)
+	status, resp := relayMgr.handleP2PNegotiate(r.Context(), auth.DeviceFP, auth.DeviceID, &req)
 	writeP2PJSON(w, status, resp)
 }
 
-func (m *RelayManager) handleP2PNegotiate(deviceFP, deviceID string, req *p2p.NegotiateRequest) (int, p2p.NegotiateResponse) {
+func (m *RelayManager) handleP2PNegotiate(reqCtx context.Context, deviceFP, deviceID string, req *p2p.NegotiateRequest) (int, p2p.NegotiateResponse) {
+	serverMode := m.effectiveP2PMode()
+	effectiveMode := resolveAttemptP2PMode(serverMode, req.Mode)
+
 	failResp := func(status int, code, msg string) (int, p2p.NegotiateResponse) {
 		return status, p2p.NegotiateResponse{
 			OK:        false,
 			ProtoVer:  p2p.ProtoVersion,
 			AttemptID: req.AttemptID,
 			ALPN:      p2p.ALPN,
+			Mode:      effectiveMode,
 			ErrorCode: code,
 			Message:   msg,
 		}
+	}
+
+	if effectiveMode == p2p.ModeOff {
+		return failResp(http.StatusOK, "disabled", "p2p disabled on server")
 	}
 
 	attemptIDRaw, err := p2p.DecodeAttemptID(req.AttemptID)
@@ -347,53 +498,99 @@ func (m *RelayManager) handleP2PNegotiate(deviceFP, deviceID string, req *p2p.Ne
 		return failResp(http.StatusBadRequest, "bad_request", err.Error())
 	}
 
-	targets := m.filterClientP2PTargets(req.Candidates)
+	targets, peerSrflx, hasPeerLAN := m.filterClientP2PTargets(req.Candidates, effectiveMode)
 	if len(targets) == 0 {
-		return failResp(http.StatusOK, "no_candidates", "no valid LAN IPv4 candidates from client")
-	}
-
-	// Fast pre-check under authMu before allocating any OS UDP socket.
-	now := m.now()
-	m.authMu.Lock()
-	if m.stopped {
-		m.authMu.Unlock()
-		return failResp(http.StatusOK, "disabled", "relay manager stopped")
-	}
-	if m.isAuthorizedLocked(deviceFP) == nil {
-		m.authMu.Unlock()
-		return failResp(http.StatusForbidden, "unauthorized", "device not authorized or revoked")
-	}
-	if m.p2pCooldown > 0 {
-		if last := m.p2pLastNegotiate[deviceFP]; !last.IsZero() && now.Sub(last) < m.p2pCooldown {
-			m.authMu.Unlock()
-			return failResp(http.StatusTooManyRequests, "rate_limited", "negotiate cooldown active")
+		if effectiveMode == p2p.ModeLANOnly {
+			return failResp(http.StatusOK, "no_candidates", "no valid LAN IPv4 candidates from client")
 		}
+		return failResp(http.StatusOK, "no_candidates", "no valid IPv4 candidates from client")
 	}
-	if _, dup := m.inFlightP2P[req.AttemptID]; dup {
-		m.authMu.Unlock()
-		return failResp(http.StatusBadRequest, "duplicate_attempt", "attempt_id already in flight")
-	}
-	if len(m.inFlightP2P) >= m.p2pMaxInFlight {
-		m.authMu.Unlock()
-		return failResp(http.StatusOK, "busy", "too many concurrent p2p punch attempts")
-	}
-	if _, hasExisting := m.activeP2PSessions[deviceFP]; !hasExisting && len(m.activeP2PSessions) >= m.p2pMaxTotal {
-		m.authMu.Unlock()
-		return failResp(http.StatusOK, "busy", "p2p session capacity reached")
-	}
-	m.authMu.Unlock()
 
 	if m.id == nil {
 		return failResp(http.StatusInternalServerError, "tls_error", "pc identity unavailable")
 	}
 
-	bindAddr := &net.UDPAddr{IP: net.IPv4zero, Port: 0}
-	if m.p2pBindIP != "" {
-		if ip := net.ParseIP(m.p2pBindIP); ip != nil {
-			bindAddr.IP = ip
+	// Atomically pre-check and reserve an in-flight probing slot under authMu BEFORE allocating
+	// any OS UDP socket or starting RaceSTUN (prevents concurrent STUN/socket amplification and
+	// cooldown bypass during slow STUN probes).
+	now := m.now()
+	probeBaseCtx := reqCtx
+	if probeBaseCtx == nil {
+		probeBaseCtx = context.Background()
+	}
+	probeCtx, probeCancel := context.WithCancel(probeBaseCtx)
+
+	m.authMu.Lock()
+	if m.stopped {
+		m.authMu.Unlock()
+		probeCancel()
+		return failResp(http.StatusOK, "disabled", "relay manager stopped")
+	}
+	dev := m.isAuthorizedLocked(deviceFP)
+	if dev == nil {
+		m.authMu.Unlock()
+		probeCancel()
+		return failResp(http.StatusForbidden, "unauthorized", "device not authorized or revoked")
+	}
+	if m.p2pCooldown > 0 {
+		if last := m.p2pLastNegotiate[deviceFP]; !last.IsZero() && now.Sub(last) < m.p2pCooldown {
+			m.authMu.Unlock()
+			probeCancel()
+			return failResp(http.StatusTooManyRequests, "rate_limited", "negotiate cooldown active")
 		}
 	}
-	udpConn, err := net.ListenUDP("udp4", bindAddr)
+	if _, dup := m.inFlightP2P[req.AttemptID]; dup {
+		m.authMu.Unlock()
+		probeCancel()
+		return failResp(http.StatusBadRequest, "duplicate_attempt", "attempt_id already in flight")
+	}
+	for _, att := range m.inFlightP2P {
+		if att.probing && att.deviceFP == deviceFP {
+			m.authMu.Unlock()
+			probeCancel()
+			return failResp(http.StatusOK, "busy", "device already has a p2p probe in progress")
+		}
+	}
+	if len(m.inFlightP2P) >= m.p2pMaxInFlight {
+		m.authMu.Unlock()
+		probeCancel()
+		return failResp(http.StatusOK, "busy", "too many concurrent p2p punch attempts")
+	}
+	if _, hasExisting := m.activeP2PSessions[deviceFP]; !hasExisting && len(m.activeP2PSessions) >= m.p2pMaxTotal {
+		m.authMu.Unlock()
+		probeCancel()
+		return failResp(http.StatusOK, "busy", "p2p session capacity reached")
+	}
+
+	probeAttempt := &inFlightP2PAttempt{
+		attemptID:     req.AttemptID,
+		deviceFP:      deviceFP,
+		deviceID:      dev.DeviceID,
+		expectedEpoch: m.sessionEpoch,
+		ctx:           probeCtx,
+		cancel:        probeCancel,
+		done:          make(chan struct{}),
+		probing:       true,
+		createdAt:     now,
+	}
+	m.inFlightP2P[req.AttemptID] = probeAttempt
+	m.p2pLastNegotiate[deviceFP] = now
+	m.authMu.Unlock()
+
+	ownsProbeSlot := true
+	defer func() {
+		if ownsProbeSlot {
+			m.authMu.Lock()
+			if cur := m.inFlightP2P[req.AttemptID]; cur == probeAttempt {
+				delete(m.inFlightP2P, req.AttemptID)
+			}
+			m.authMu.Unlock()
+			probeCancel()
+			close(probeAttempt.done)
+		}
+	}()
+
+	udpConn, boundIP, err := m.listenP2PUDP4()
 	if err != nil {
 		return failResp(http.StatusOK, "socket_error", "failed to bind temporary UDP socket")
 	}
@@ -405,9 +602,70 @@ func (m *RelayManager) handleP2PNegotiate(deviceFP, deviceID string, req *p2p.Ne
 	}()
 
 	localPort := udpConn.LocalAddr().(*net.UDPAddr).Port
-	localCands := m.collectLocalP2PCandidates(localPort)
+	localLANCands := m.collectLocalP2PCandidates(localPort, boundIP)
+	hasLocalLAN := len(localLANCands) > 0
+
+	ownsUDP = false
+	demux := p2p.NewDemuxPacketConn(udpConn)
+	ownsDemux := true
+	defer func() {
+		if ownsDemux {
+			_ = demux.Close()
+		}
+	}()
+
+	// In auto mode, perform same-socket concurrent STUN discovery over demux.
+	// In lan_only mode, zero STUN packets are emitted.
+	// If STUN times out or fails (e.g. corporate intranet blocking UDP 3478), fail open to LAN candidates.
+	localNATType := p2p.NATUnknown
+	var localSrflx []p2p.Candidate
+	if effectiveMode == p2p.ModeAuto {
+		stunServers := m.effectiveSTUNServers()
+		stunOpts := m.effectiveSTUNRaceOptions()
+		stunCtx, stunCancel := context.WithTimeout(probeCtx, stunOpts.Deadline)
+		stunRes, stunErr := p2p.RaceSTUN(stunCtx, demux, stunServers, stunOpts)
+		stunCancel()
+		if stunErr == nil && stunRes != nil {
+			if stunRes.NATType != "" {
+				localNATType = stunRes.NATType
+				m.authMu.Lock()
+				m.p2pLastNATType = localNATType
+				m.authMu.Unlock()
+			}
+			if srflxCand, ok := stunRes.Candidate(defaultServerSrflxPrio); ok {
+				localSrflx = append(localSrflx, srflxCand)
+			}
+		}
+	}
+
+	localCands := make([]p2p.Candidate, 0, len(localLANCands)+len(localSrflx))
+	localCands = append(localCands, localLANCands...)
+	localCands = append(localCands, localSrflx...)
+	if m.p2pLocalCandsFn == nil {
+		localCands = p2p.FilterCandidates(localCands, p2p.MaxCandidates)
+	}
 	if len(localCands) == 0 {
-		return failResp(http.StatusOK, "no_candidates", "no usable local LAN IPv4 candidates on server")
+		return failResp(http.StatusOK, "no_candidates", "no usable local IPv4 candidates on server")
+	}
+
+	sameEgress := p2p.DetectSameEgress(localSrflx, peerSrflx)
+
+	// Fast-fail symmetric-vs-symmetric WAN attempts when no common LAN path exists
+	// to avoid wasting the 5s hole-punching window and UDP socket slot.
+	peerNAT := strings.ToLower(strings.TrimSpace(req.NATType))
+	hasUsableLAN := hasPeerLAN && hasLocalLAN
+	if !sameEgress && localNATType == p2p.NATSymmetric && peerNAT == p2p.NATSymmetric && !hasUsableLAN {
+		return http.StatusOK, p2p.NegotiateResponse{
+			OK:         false,
+			ProtoVer:   p2p.ProtoVersion,
+			AttemptID:  req.AttemptID,
+			ALPN:       p2p.ALPN,
+			Mode:       effectiveMode,
+			NATType:    localNATType,
+			SameEgress: false,
+			ErrorCode:  "symmetric_nat",
+			Message:    "both peers behind symmetric NAT without usable LAN path",
+		}
 	}
 
 	verifyPeer := func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
@@ -424,15 +682,13 @@ func (m *RelayManager) handleP2PNegotiate(deviceFP, deviceID string, req *p2p.Ne
 		return failResp(http.StatusInternalServerError, "tls_error", "failed to build p2p server TLS config")
 	}
 
-	ownsUDP = false
-	demux := p2p.NewDemuxPacketConn(udpConn)
 	tr := &quic.Transport{Conn: demux}
 	qListener, err := tr.Listen(tlsCfg, p2p.NewQUICConfig())
 	if err != nil {
 		_ = tr.Close()
-		_ = demux.Close()
 		return failResp(http.StatusOK, "listen_error", "failed to start p2p QUIC listener")
 	}
+	ownsDemux = false
 
 	punchTimeout := m.p2pPunchTimeout
 	if punchTimeout <= 0 || punchTimeout > time.Duration(p2p.MaxPunchWindowMS)*time.Millisecond {
@@ -456,36 +712,24 @@ func (m *RelayManager) handleP2PNegotiate(deviceFP, deviceID string, req *p2p.Ne
 		createdAt:    now,
 	}
 
-	// Atomic admission & registration under authMu (prevents TOCTOU with RevokeDevice / Stop).
+	// Atomically transfer ownership from probeAttempt -> active punching attempt under authMu
+	// (prevents TOCTOU with RevokeDevice / Stop without dropping the reserved slot).
 	m.authMu.Lock()
-	nowCommit := m.now()
-	if m.stopped {
+	if m.stopped || probeAttempt.aborted || m.sessionEpoch != probeAttempt.expectedEpoch {
 		m.authMu.Unlock()
 		attempt.closeResources()
 		return failResp(http.StatusOK, "disabled", "relay manager stopped")
 	}
-	dev := m.isAuthorizedLocked(deviceFP)
+	dev = m.isAuthorizedLocked(deviceFP)
 	if dev == nil {
 		m.authMu.Unlock()
 		attempt.closeResources()
 		return failResp(http.StatusForbidden, "unauthorized", "device not authorized or revoked")
 	}
-	if m.p2pCooldown > 0 {
-		if last := m.p2pLastNegotiate[deviceFP]; !last.IsZero() && nowCommit.Sub(last) < m.p2pCooldown {
-			m.authMu.Unlock()
-			attempt.closeResources()
-			return failResp(http.StatusTooManyRequests, "rate_limited", "negotiate cooldown active")
-		}
-	}
-	if _, dup := m.inFlightP2P[req.AttemptID]; dup {
+	if m.inFlightP2P[req.AttemptID] != probeAttempt {
 		m.authMu.Unlock()
 		attempt.closeResources()
-		return failResp(http.StatusBadRequest, "duplicate_attempt", "attempt_id already in flight")
-	}
-	if len(m.inFlightP2P) >= m.p2pMaxInFlight {
-		m.authMu.Unlock()
-		attempt.closeResources()
-		return failResp(http.StatusOK, "busy", "too many concurrent p2p punch attempts")
+		return failResp(http.StatusOK, "busy", "p2p probe reservation lost")
 	}
 	if _, hasExisting := m.activeP2PSessions[deviceFP]; !hasExisting && len(m.activeP2PSessions) >= m.p2pMaxTotal {
 		m.authMu.Unlock()
@@ -494,11 +738,14 @@ func (m *RelayManager) handleP2PNegotiate(deviceFP, deviceID string, req *p2p.Ne
 	}
 
 	attempt.deviceID = dev.DeviceID
-	attempt.expectedEpoch = m.sessionEpoch
+	attempt.expectedEpoch = probeAttempt.expectedEpoch
 	m.inFlightP2P[req.AttemptID] = attempt
-	m.p2pLastNegotiate[deviceFP] = nowCommit
 	m.stopWg.Add(1)
+	ownsProbeSlot = false
 	m.authMu.Unlock()
+
+	probeCancel()
+	close(probeAttempt.done)
 
 	go m.runP2PAttempt(attempt)
 
@@ -507,8 +754,9 @@ func (m *RelayManager) handleP2PNegotiate(deviceFP, deviceID string, req *p2p.Ne
 		ProtoVer:      p2p.ProtoVersion,
 		AttemptID:     req.AttemptID,
 		ALPN:          p2p.ALPN,
-		NATType:       p2p.NATUnknown,
-		SameEgress:    false,
+		Mode:          effectiveMode,
+		NATType:       localNATType,
+		SameEgress:    sameEgress,
 		PunchWindowMS: int(punchTimeout.Milliseconds()),
 		Candidates:    localCands,
 	}
@@ -536,6 +784,7 @@ func (m *RelayManager) runP2PAttempt(attempt *inFlightP2PAttempt) {
 			Secret:                    attempt.punchSecret,
 			AttemptID:                 attempt.attemptIDRaw,
 			IsClient:                  false,
+			LANPreferWindow:           p2p.DefaultLANPreferWindow,
 			KeepRespondingUntilCancel: true,
 		})
 		if err != nil {

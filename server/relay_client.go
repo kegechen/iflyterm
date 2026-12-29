@@ -12,6 +12,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"sort"
@@ -216,6 +217,8 @@ type RelayStatusSnapshot struct {
 	PCFP            string    `json:"pc_fp"`
 	ActiveSessions    int       `json:"active_sessions"`
 	ActiveP2PSessions int       `json:"active_p2p_sessions,omitempty"`
+	P2PMode           string    `json:"p2p_mode,omitempty"`
+	P2PNATType        string    `json:"p2p_nat_type,omitempty"`
 	DevicesCount      int       `json:"devices_count"`
 	PairingActive   bool      `json:"pairing_active"`
 	PassportSub     string    `json:"passport_sub,omitempty"`
@@ -262,13 +265,16 @@ type RelayManager struct {
 	maxTotal        int
 	maxPerDev       int
 	maxPairCon      int
-	p2pMaxTotal     int
-	p2pMaxInFlight  int
-	p2pCooldown     time.Duration
-	p2pPunchTimeout time.Duration
-	p2pBindIP       string
-	p2pLocalCandsFn func(port int) []p2p.Candidate
-	p2pFilterTgtFn  func(cands []p2p.Candidate) []p2p.PunchTarget
+	p2pMaxTotal            int
+	p2pMaxInFlight         int
+	p2pCooldown            time.Duration
+	p2pPunchTimeout        time.Duration
+	p2pBindIP              string
+	p2pListenUDPFn         func() (*net.UDPConn, netip.Addr, error)
+	p2pLocalCandsFn        func(port int) []p2p.Candidate
+	p2pFilterTgtFn         func(cands []p2p.Candidate) []p2p.PunchTarget
+	p2pSTUNServersOverride []string
+	p2pSTUNOpts            *p2p.STUNRaceOptions
 
 	// authMu guards device whitelist, activeSessions, P2P sessions/attempts, pairing, and stopped state (prevents revoke/stop TOCTOU).
 	authMu            sync.Mutex
@@ -281,6 +287,7 @@ type RelayManager struct {
 	inFlightP2P       map[string]*inFlightP2PAttempt // keyed by attemptID
 	p2pLastNegotiate  map[string]time.Time           // keyed by DeviceFP
 	p2pModeOverride   p2p.Mode
+	p2pLastNATType    string
 	pairSession       *activePairing
 	pairActive        int
 	pairActiveFPs     map[string]bool
@@ -636,9 +643,12 @@ func (m *RelayManager) Status() RelayStatusSnapshot {
 		}
 	}
 
+	snap.P2PMode = string(m.effectiveP2PMode())
+
 	m.authMu.Lock()
 	snap.ActiveSessions = m.activeTotal
 	snap.ActiveP2PSessions = len(m.activeP2PSessions)
+	snap.P2PNATType = m.p2pLastNATType
 	snap.DevicesCount = len(m.devices)
 	if m.pairSession != nil && !m.pairSession.consumed && !m.pairSession.locked && time.Now().Before(m.pairSession.expiresAt) {
 		snap.PairingActive = true

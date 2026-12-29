@@ -738,6 +738,14 @@ func TestNegotiateRequestValidationAndMode(t *testing.T) {
 	if err := ValidateNegotiateRequest(req); err != nil {
 		t.Fatalf("valid NegotiateRequest rejected: %v", err)
 	}
+	reqEmptyMode := *req
+	reqEmptyMode.Mode = ""
+	if err := ValidateNegotiateRequest(&reqEmptyMode); err != nil {
+		t.Fatalf("empty Mode should normalize to ModeAuto, got err=%v", err)
+	}
+	if reqEmptyMode.Mode != ModeAuto {
+		t.Fatalf("expected empty Mode to normalize to %q, got %q", ModeAuto, reqEmptyMode.Mode)
+	}
 	reqBad := *req
 	reqBad.Mode = ModeOff
 	if err := ValidateNegotiateRequest(&reqBad); err == nil {

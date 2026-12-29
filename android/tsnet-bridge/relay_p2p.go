@@ -424,6 +424,119 @@ func newRelayReverseProxy(targetHost string, transport http.RoundTripper, errHan
 
 // --- Android-safe Interface Snapshot Cache (avoids net.Interfaces() SELinux restriction on Android 11+) ---
 
+type androidIfaceDTO struct {
+	Name   string   `json:"name"`
+	Index  int      `json:"index"`
+	MTU    int      `json:"mtu"`
+	Up     bool     `json:"up"`
+	Loop   bool     `json:"loop"`
+	Active bool     `json:"active"`
+	Addrs  []string `json:"addrs"`
+}
+
+func isCellularWWANInterface(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	for _, pfx := range []string{"rmnet", "ccmni", "pdp", "wwan", "ril", "seth_lte", "clat", "v4-rmnet"} {
+		if strings.HasPrefix(low, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func isFingerprintExcludedVirtualIface(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	for _, pfx := range []string{"tun", "tailscale", "utun", "wg", "ppp", "dummy", "ipsec"} {
+		if strings.HasPrefix(low, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCarrierCGNATIPv4(ip net.IP) bool {
+	v4 := ip.To4()
+	if v4 == nil {
+		return false
+	}
+	return v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127
+}
+
+func parseDTOAddrIP(raw string) net.IP {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	if ip, _, err := net.ParseCIDR(s); err == nil {
+		return ip
+	}
+	return net.ParseIP(s)
+}
+
+// extractAndroidNetworkState separates physical LAN IPv4 addresses (strictly excluding
+// virtual tunnels and cellular WWAN adapters such as rmnet/ccmni/pdp/wwan/ril/seth_lte/clat/v4-rmnet)
+// from the broader network topology fingerprint (which includes defaultIf, physical/cellular IPv4
+// including carrier CGNAT 100.64/10, and global unicast IPv6 so 4G A <-> 4G B switches are detected).
+func extractAndroidNetworkState(dtos []androidIfaceDTO, defaultIf string) ([]p2p.InterfaceAddr, string) {
+	lanAddrs := make([]p2p.InterfaceAddr, 0, len(dtos))
+	fpEntries := make([]string, 0, len(dtos)*2)
+	fpSeen := make(map[string]struct{}, len(dtos)*2)
+
+	resolvedDefault := strings.TrimSpace(defaultIf)
+	fallbackDefault := ""
+	for _, d := range dtos {
+		if !d.Up || d.Loop || isFingerprintExcludedVirtualIface(d.Name) {
+			continue
+		}
+		isWWAN := isCellularWWANInterface(d.Name)
+		lowName := strings.ToLower(strings.TrimSpace(d.Name))
+		hasValidIP := false
+		for _, a := range d.Addrs {
+			ip := parseDTOAddrIP(a)
+			if ip == nil || ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+				continue
+			}
+			if v4 := ip.To4(); v4 != nil {
+				ipStr := v4.String()
+				hasValidIP = true
+				entry := lowName + "=" + ipStr
+				if _, dup := fpSeen[entry]; !dup {
+					fpSeen[entry] = struct{}{}
+					fpEntries = append(fpEntries, entry)
+				}
+				// LAN candidates strictly exclude carrier CGNAT and cellular WWAN adapters
+				// (even if the carrier assigns RFC1918 10.x.x.x on rmnet0).
+				if !isWWAN && !isCarrierCGNATIPv4(v4) && !p2p.IsVirtualOrNonLANInterfaceName(d.Name) {
+					lanAddrs = append(lanAddrs, p2p.InterfaceAddr{Name: d.Name, IP: ipStr})
+				}
+			} else if ip.IsGlobalUnicast() {
+				hasValidIP = true
+				entry := lowName + "=" + ip.String()
+				if _, dup := fpSeen[entry]; !dup {
+					fpSeen[entry] = struct{}{}
+					fpEntries = append(fpEntries, entry)
+				}
+			}
+		}
+		if hasValidIP {
+			if d.Active && resolvedDefault == "" {
+				resolvedDefault = d.Name
+			}
+			if fallbackDefault == "" {
+				fallbackDefault = d.Name
+			}
+		}
+	}
+	if resolvedDefault == "" {
+		resolvedDefault = fallbackDefault
+	}
+	if len(fpEntries) == 0 && resolvedDefault == "" {
+		return lanAddrs, ""
+	}
+	sort.Strings(fpEntries)
+	return lanAddrs, "def=" + strings.ToLower(resolvedDefault) + "|" + strings.Join(fpEntries, ",")
+}
+
 var (
 	lanIfaceMu          sync.RWMutex
 	lanIfaceInitialized bool
@@ -447,20 +560,40 @@ func computeInterfaceFingerprint(addrs []p2p.InterfaceAddr) string {
 	return strings.Join(parts, ",")
 }
 
-// setCachedLANInterfaces updates the Android-injected physical interface IPv4 snapshot.
-// Returns true if the interface fingerprint changed compared to the previous snapshot.
-func setCachedLANInterfaces(addrs []p2p.InterfaceAddr) bool {
-	cp := make([]p2p.InterfaceAddr, len(addrs))
-	copy(cp, addrs)
-	fp := computeInterfaceFingerprint(cp)
+func filterNonCellularLANAddrs(addrs []p2p.InterfaceAddr) []p2p.InterfaceAddr {
+	if len(addrs) == 0 {
+		return nil
+	}
+	out := make([]p2p.InterfaceAddr, 0, len(addrs))
+	for _, a := range addrs {
+		if isCellularWWANInterface(a.Name) || isFingerprintExcludedVirtualIface(a.Name) {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+// setCachedNetworkState updates both the physical LAN IPv4 candidate snapshot and the
+// decoupled network topology fingerprint (supporting 4G A <-> 4G B change detection).
+// Returns true if the network fingerprint changed compared to the previous snapshot.
+func setCachedNetworkState(lanAddrs []p2p.InterfaceAddr, netFP string) bool {
+	filteredLAN := filterNonCellularLANAddrs(lanAddrs)
+	fp := strings.TrimSpace(netFP)
 
 	lanIfaceMu.Lock()
 	changed := !lanIfaceInitialized || lanIfaceFingerprint != fp
 	lanIfaceInitialized = true
-	lanIfaceSnapshot = cp
+	lanIfaceSnapshot = filteredLAN
 	lanIfaceFingerprint = fp
 	lanIfaceMu.Unlock()
 	return changed
+}
+
+// setCachedLANInterfaces updates the Android-injected physical interface IPv4 snapshot
+// and derives the fingerprint from the supplied addresses (kept for backward compatibility).
+func setCachedLANInterfaces(addrs []p2p.InterfaceAddr) bool {
+	return setCachedNetworkState(addrs, computeInterfaceFingerprint(addrs))
 }
 
 // resetCachedLANInterfaces resets the Android interface cache to uninitialized state (tests only).
@@ -541,7 +674,7 @@ type p2pTimings struct {
 func defaultP2PTimings() p2pTimings {
 	return p2pTimings{
 		UpgradeDelay:           50 * time.Millisecond,
-		NegotiateTimeout:       4 * time.Second,
+		NegotiateTimeout:       8 * time.Second,
 		PunchTimeout:           5 * time.Second,
 		QUICDialTimeout:        5 * time.Second,
 		PingTimeout:            3 * time.Second,
@@ -564,17 +697,122 @@ func defaultP2PTimings() p2pTimings {
 	}
 }
 
+var (
+	p2pPolicyMu          sync.RWMutex
+	defaultP2PPolicyMode p2p.Mode
+	defaultP2PSTUNList   []string
+)
+
+// setDefaultP2PPolicy updates the process-wide default P2P mode and optional STUN server
+// override used by newly started relay managers (reserved for Phase 3 UI settings wiring).
+func setDefaultP2PPolicy(mode p2p.Mode, stunServers []string) {
+	p2pPolicyMu.Lock()
+	if mode.Valid() {
+		defaultP2PPolicyMode = mode
+	}
+	if len(stunServers) > 0 {
+		defaultP2PSTUNList = p2p.MergeSTUNServers(stunServers)
+	} else if stunServers != nil {
+		defaultP2PSTUNList = nil
+	}
+	p2pPolicyMu.Unlock()
+}
+
 func resolveP2PMode(cfgMode p2p.Mode) p2p.Mode {
 	if cfgMode.Valid() {
 		return cfgMode
+	}
+	p2pPolicyMu.RLock()
+	policyMode := defaultP2PPolicyMode
+	p2pPolicyMu.RUnlock()
+	if policyMode.Valid() {
+		return policyMode
 	}
 	if envMode := strings.TrimSpace(os.Getenv("IFLYTERM_P2P_MODE")); envMode != "" {
 		if parsed, ok := p2p.ParseMode(envMode); ok {
 			return parsed
 		}
 	}
-	// Phase 1 default: LAN IPv4 direct priority without public STUN probes.
-	return p2p.ModeLANOnly
+	// Phase 2 default: auto (LAN priority + public STUN WAN P2P).
+	return p2p.ModeAuto
+}
+
+func resolveSTUNServers(cfgServers []string) []string {
+	if len(cfgServers) > 0 {
+		if filtered := p2p.MergeSTUNServers(cfgServers); len(filtered) > 0 {
+			return filtered
+		}
+	}
+	p2pPolicyMu.RLock()
+	policyServers := append([]string(nil), defaultP2PSTUNList...)
+	p2pPolicyMu.RUnlock()
+	if len(policyServers) > 0 {
+		return policyServers
+	}
+	if envRaw := strings.TrimSpace(os.Getenv("IFLYTERM_P2P_STUN_SERVERS")); envRaw != "" {
+		if parsed := p2p.ParseSTUNServers(envRaw); len(parsed) > 0 {
+			return parsed
+		}
+	}
+	return append([]string(nil), p2p.DefaultSTUNServers...)
+}
+
+// SetP2PMode updates the P2P policy on a running relayTunnelManager (pure Go entry point
+// ready for Phase 3 UI toggle integration).
+func (m *relayTunnelManager) SetP2PMode(mode p2p.Mode) {
+	if !mode.Valid() {
+		return
+	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	prev := m.p2pMode
+	m.p2pMode = mode
+	if mode == p2p.ModeOff {
+		m.cancelP2PUpgradeLocked()
+		qConn := m.p2pConn
+		m.mu.Unlock()
+		if qConn != nil {
+			m.handleP2PDisconnected(qConn, "p2p_disabled", false)
+		}
+		return
+	}
+	if prev != mode {
+		m.resetP2PBackoffOnNetworkChangeLocked()
+	}
+	var dropWANConn *quic.Conn
+	if mode == p2p.ModeLANOnly && m.hasActiveP2PLocked() && m.p2pPath != p2p.TransportLANP2P {
+		dropWANConn = m.p2pConn
+	}
+	sess := m.sess
+	tracker := m.relayStreamTracker
+	epoch := m.sessionEpoch
+	hasSess := sess != nil && !sess.IsClosed()
+	hasP2P := m.hasActiveP2PLocked() && dropWANConn == nil
+	m.mu.Unlock()
+
+	if dropWANConn != nil {
+		m.handleP2PDisconnected(dropWANConn, "p2p_mode_lan_only", false)
+	}
+	if hasSess && !hasP2P {
+		m.scheduleP2PUpgrade(sess, tracker, epoch)
+	}
+}
+
+// SetSTUNServers replaces the manager's STUN server list after validation via MergeSTUNServers.
+// Passing an empty slice restores DefaultSTUNServers.
+func (m *relayTunnelManager) SetSTUNServers(servers []string) {
+	filtered := p2p.MergeSTUNServers(servers)
+	if len(filtered) == 0 {
+		filtered = append([]string(nil), p2p.DefaultSTUNServers...)
+	}
+	m.mu.Lock()
+	if !m.closed {
+		m.p2pSTUNServers = filtered
+	}
+	m.mu.Unlock()
 }
 
 // --- Relay Active Stream Tracker (for Dual-Active Drain & Long-Stream Protection) ---
@@ -919,7 +1157,7 @@ func (m *relayTunnelManager) scheduleP2PUpgrade(sess *yamux.Session, tracker *re
 	}()
 }
 
-func (m *relayTunnelManager) recordP2PUpgradeFailureLocked() {
+func (m *relayTunnelManager) recordP2PUpgradeFailureLocked(netFP string) {
 	m.p2pFailureCount++
 	delay := m.p2pTiming.RetryBaseBackoff
 	for i := 1; i < m.p2pFailureCount; i++ {
@@ -933,11 +1171,12 @@ func (m *relayTunnelManager) recordP2PUpgradeFailureLocked() {
 		delay = m.p2pTiming.RetryMaxBackoff
 	}
 	m.p2pBackoffUntil = time.Now().Add(delay)
+	m.p2pNetFingerprint = netFP
 }
 
 func (m *relayTunnelManager) runP2PUpgradeAttempt(ctx context.Context, sess *yamux.Session, tracker *relayStreamTracker, epoch uint64) {
 	m.mu.Lock()
-	if m.closed || m.sess != sess || m.sessionEpoch != epoch || m.p2pPCUnsupported || m.hasActiveP2PLocked() {
+	if m.closed || m.p2pMode == p2p.ModeOff || m.sess != sess || m.sessionEpoch != epoch || m.p2pPCUnsupported || m.hasActiveP2PLocked() {
 		m.mu.Unlock()
 		return
 	}
@@ -945,18 +1184,23 @@ func (m *relayTunnelManager) runP2PUpgradeAttempt(ctx context.Context, sess *yam
 	id := m.id
 	mode := m.p2pMode
 	timing := m.p2pTiming
+	stunServers := append([]string(nil), m.p2pSTUNServers...)
+	stunOpts := m.p2pSTUNOpts
 	m.mu.Unlock()
 
 	if id == nil || !p2p.IsLowerHex(pcFP, 64) {
 		return
 	}
 
-	// Pre-check local IPv4 LAN candidates before opening a UDP socket so cellular-only
-	// sessions incur zero wasted socket allocations.
-	peekCands, _ := m.collectLANCandidates(1)
-	if len(peekCands) == 0 {
-		appendDiagLog("p2p", "no local IPv4 LAN candidates; staying on relay")
-		return
+	// In lan_only mode, pre-check local IPv4 LAN candidates before opening a UDP socket
+	// so cellular-only sessions incur zero socket allocation and zero STUN packets.
+	// In auto mode, cellular-only sessions still open UDP4 to discover reflexive STUN candidates.
+	if mode == p2p.ModeLANOnly {
+		peekCands, _ := m.collectLANCandidates(1)
+		if len(peekCands) == 0 {
+			appendDiagLog("p2p", "lan_only mode has no local IPv4 LAN candidates; staying on relay")
+			return
+		}
 	}
 
 	rawPC, err := m.listenUDP4()
@@ -978,9 +1222,55 @@ func (m *relayTunnelManager) runP2PUpgradeAttempt(ctx context.Context, sess *yam
 		return
 	}
 
-	localCands, netFP := m.collectLANCandidates(localUDP.Port)
-	if len(localCands) == 0 {
-		appendDiagLog("p2p", "no local IPv4 LAN candidates; staying on relay")
+	localLANCands, netFP := m.collectLANCandidates(localUDP.Port)
+	allLocalCands := make([]p2p.Candidate, 0, len(localLANCands)+1)
+	allLocalCands = append(allLocalCands, localLANCands...)
+
+	natType := p2p.NATUnknown
+	stunServer := ""
+	var localSrflx []p2p.Candidate
+
+	if mode == p2p.ModeAuto {
+		if stunOpts.Deadline <= 0 {
+			stunOpts.Deadline = p2p.DefaultSTUNDeadline
+		}
+		if stunOpts.Grace <= 0 {
+			stunOpts.Grace = p2p.DefaultSTUNGrace
+		}
+		if len(stunServers) == 0 {
+			stunServers = append([]string(nil), p2p.DefaultSTUNServers...)
+		}
+		stunRes, stunErr := p2p.RaceSTUN(ctx, demux, stunServers, stunOpts)
+		if ctx.Err() != nil {
+			return
+		}
+		if stunErr == nil && stunRes != nil {
+			if stunRes.NATType != "" {
+				natType = stunRes.NATType
+			}
+			stunServer = stunRes.Server
+			if srflxCand, ok := stunRes.Candidate(50); ok {
+				allLocalCands = append(allLocalCands, srflxCand)
+				localSrflx = append(localSrflx, srflxCand)
+			}
+			appendDiagLog("p2p", fmt.Sprintf("STUN race ok nat=%s server=%s elapsed=%dms", natType, stunServer, stunRes.Elapsed.Milliseconds()))
+		} else {
+			// Fail-open: if STUN fails/times out (e.g. corporate firewall blocks UDP 3478),
+			// still proceed with LAN candidates if available.
+			appendDiagLog("p2p", fmt.Sprintf("STUN race unavailable (%v); fail-open with %d LAN candidates", stunErr, len(localLANCands)))
+		}
+	}
+
+	allLocalCands = p2p.FilterCandidates(allLocalCands, p2p.MaxCandidates)
+	if len(allLocalCands) == 0 {
+		if ctx.Err() == nil {
+			appendDiagLog("p2p", "no local LAN or STUN candidates; staying on relay")
+			m.mu.Lock()
+			if m.sessionEpoch == epoch {
+				m.recordP2PUpgradeFailureLocked(netFP)
+			}
+			m.mu.Unlock()
+		}
 		return
 	}
 
@@ -1001,10 +1291,9 @@ func (m *relayTunnelManager) runP2PUpgradeAttempt(ctx context.Context, sess *yam
 		return
 	}
 
-	// Phase 1 sends LAN IPv4 candidates only (no public STUN).
 	reqMode := mode
-	if reqMode == p2p.ModeAuto || !reqMode.Valid() {
-		reqMode = p2p.ModeLANOnly
+	if !reqMode.Valid() || reqMode == p2p.ModeOff {
+		reqMode = p2p.ModeAuto
 	}
 	negReq := &p2p.NegotiateRequest{
 		ProtoVer:    p2p.ProtoVersion,
@@ -1012,8 +1301,8 @@ func (m *relayTunnelManager) runP2PUpgradeAttempt(ctx context.Context, sess *yam
 		PunchSecret: secretStr,
 		ALPN:        p2p.ALPN,
 		Mode:        reqMode,
-		NATType:     p2p.NATUnknown,
-		Candidates:  localCands,
+		NATType:     natType,
+		Candidates:  allLocalCands,
 	}
 
 	statusCode, negResp, err := sendP2PNegotiateOverRelay(ctx, sess, negReq, timing.NegotiateTimeout)
@@ -1022,7 +1311,7 @@ func (m *relayTunnelManager) runP2PUpgradeAttempt(ctx context.Context, sess *yam
 			appendDiagLog("p2p", fmt.Sprintf("negotiate failed: %v", err))
 			m.mu.Lock()
 			if m.sessionEpoch == epoch {
-				m.recordP2PUpgradeFailureLocked()
+				m.recordP2PUpgradeFailureLocked(netFP)
 			}
 			m.mu.Unlock()
 		}
@@ -1032,6 +1321,7 @@ func (m *relayTunnelManager) runP2PUpgradeAttempt(ctx context.Context, sess *yam
 		m.mu.Lock()
 		if m.sessionEpoch == epoch {
 			m.p2pPCUnsupported = true
+			m.p2pNetFingerprint = netFP
 		}
 		m.mu.Unlock()
 		appendDiagLog("p2p", "peer returned 404 on negotiate (legacy PC); staying on relay")
@@ -1045,10 +1335,12 @@ func (m *relayTunnelManager) runP2PUpgradeAttempt(ctx context.Context, sess *yam
 		m.mu.Lock()
 		if m.sessionEpoch == epoch {
 			if errCode == "busy" || errCode == "rate_limited" {
-				m.recordP2PUpgradeFailureLocked()
+				m.recordP2PUpgradeFailureLocked(netFP)
 			} else {
-				// Peer explicitly declined P2P for this session: do not retry until reconnect/network change.
+				// Peer declined P2P (e.g. disabled / symmetric_nat): suppress retries
+				// under the current network fingerprint until reconnect or network change.
 				m.p2pPCUnsupported = true
+				m.p2pNetFingerprint = netFP
 			}
 		}
 		m.mu.Unlock()
@@ -1059,21 +1351,56 @@ func (m *relayTunnelManager) runP2PUpgradeAttempt(ctx context.Context, sess *yam
 		appendDiagLog("p2p", "negotiate response metadata mismatch; staying on relay")
 		m.mu.Lock()
 		if m.sessionEpoch == epoch {
-			m.recordP2PUpgradeFailureLocked()
+			m.recordP2PUpgradeFailureLocked(netFP)
 		}
 		m.mu.Unlock()
 		return
 	}
 
-	targets := p2p.TargetsFromCandidates(negResp.Candidates)
+	peerCands := negResp.Candidates
+	if reqMode == p2p.ModeLANOnly {
+		lanOnly := make([]p2p.Candidate, 0, len(peerCands))
+		for _, c := range peerCands {
+			if strings.EqualFold(strings.TrimSpace(c.Type), p2p.CandidateLAN) {
+				lanOnly = append(lanOnly, c)
+			}
+		}
+		peerCands = lanOnly
+	}
+	targets := p2p.TargetsFromCandidates(peerCands)
 	if len(targets) == 0 {
-		appendDiagLog("p2p", "peer returned no valid LAN candidates; staying on relay")
+		appendDiagLog("p2p", "peer returned no valid candidates; staying on relay")
 		m.mu.Lock()
 		if m.sessionEpoch == epoch {
-			m.recordP2PUpgradeFailureLocked()
+			m.recordP2PUpgradeFailureLocked(netFP)
 		}
 		m.mu.Unlock()
 		return
+	}
+
+	hasLANTarget := false
+	for _, t := range targets {
+		if t.IsLAN {
+			hasLANTarget = true
+			break
+		}
+	}
+	// Short-circuit symmetric <-> symmetric NAT when no LAN candidates exist to avoid
+	// wasting battery and 5s punching on an unpunchable cross-NAT path.
+	if natType == p2p.NATSymmetric && strings.EqualFold(strings.TrimSpace(negResp.NATType), p2p.NATSymmetric) && !hasLANTarget {
+		m.mu.Lock()
+		if m.sessionEpoch == epoch {
+			m.p2pPCUnsupported = true
+			m.p2pNetFingerprint = netFP
+		}
+		m.mu.Unlock()
+		appendDiagLog("p2p", "both peers behind symmetric NAT without LAN targets; short-circuiting to relay until network change")
+		return
+	}
+
+	sameEgress := negResp.SameEgress || p2p.DetectSameEgress(localSrflx, peerCands)
+	if sameEgress {
+		appendDiagLog("p2p", fmt.Sprintf("same_egress detected (%d peer targets, preferring LAN via 120ms window)", len(targets)))
 	}
 
 	punchWindow := timing.PunchTimeout
@@ -1089,11 +1416,12 @@ func (m *relayTunnelManager) runP2PUpgradeAttempt(ctx context.Context, sess *yam
 	}
 
 	punchSess, err := p2p.NewPunchSession(p2p.PunchConfig{
-		Demux:     demux,
-		Targets:   targets,
-		Secret:    secret,
-		AttemptID: attemptID,
-		IsClient:  true,
+		Demux:           demux,
+		Targets:         targets,
+		Secret:          secret,
+		AttemptID:       attemptID,
+		IsClient:        true,
+		LANPreferWindow: p2p.DefaultLANPreferWindow,
 	})
 	if err != nil {
 		appendDiagLog("p2p", fmt.Sprintf("init punch session failed: %v", err))
@@ -1105,10 +1433,10 @@ func (m *relayTunnelManager) runP2PUpgradeAttempt(ctx context.Context, sess *yam
 	punchCancel()
 	if err != nil || punchRes == nil || punchRes.RemoteAddr == nil {
 		if ctx.Err() == nil {
-			appendDiagLog("p2p", fmt.Sprintf("LAN punch timeout/failed (%d targets): %v", len(targets), err))
+			appendDiagLog("p2p", fmt.Sprintf("punch timeout/failed (%d targets, mode=%s): %v", len(targets), reqMode, err))
 			m.mu.Lock()
 			if m.sessionEpoch == epoch {
-				m.recordP2PUpgradeFailureLocked()
+				m.recordP2PUpgradeFailureLocked(netFP)
 			}
 			m.mu.Unlock()
 		}
@@ -1137,7 +1465,7 @@ func (m *relayTunnelManager) runP2PUpgradeAttempt(ctx context.Context, sess *yam
 			appendDiagLog("p2p", fmt.Sprintf("QUIC mTLS dial failed: %v", err))
 			m.mu.Lock()
 			if m.sessionEpoch == epoch {
-				m.recordP2PUpgradeFailureLocked()
+				m.recordP2PUpgradeFailureLocked(netFP)
 			}
 			m.mu.Unlock()
 		}
@@ -1157,7 +1485,7 @@ func (m *relayTunnelManager) runP2PUpgradeAttempt(ctx context.Context, sess *yam
 			appendDiagLog("p2p", fmt.Sprintf("QUIC 1-RTT ping failed: %v", err))
 			m.mu.Lock()
 			if m.sessionEpoch == epoch {
-				m.recordP2PUpgradeFailureLocked()
+				m.recordP2PUpgradeFailureLocked(netFP)
 			}
 			m.mu.Unlock()
 		}
@@ -1172,7 +1500,11 @@ func (m *relayTunnelManager) runP2PUpgradeAttempt(ctx context.Context, sess *yam
 	// Atomically promote P2P as the active transport path.
 	drainCtx, drainCancel := context.WithCancel(m.ctx)
 	m.mu.Lock()
-	if m.closed || m.sessionEpoch != epoch || m.hasActiveP2PLocked() {
+	if m.closed ||
+		m.p2pMode == p2p.ModeOff ||
+		(m.p2pMode == p2p.ModeLANOnly && activePath != p2p.TransportLANP2P) ||
+		m.sessionEpoch != epoch ||
+		m.hasActiveP2PLocked() {
 		m.mu.Unlock()
 		drainCancel()
 		return
@@ -1182,6 +1514,8 @@ func (m *relayTunnelManager) runP2PUpgradeAttempt(ctx context.Context, sess *yam
 	m.p2pDemux = demux
 	m.p2pPath = activePath
 	m.p2pRTTMs = rttMs
+	m.p2pNATType = natType
+	m.p2pSTUNServer = stunServer
 	m.p2pConnectedAt = time.Now()
 	m.p2pNetFingerprint = netFP
 	m.p2pFailureCount = 0
@@ -1202,13 +1536,15 @@ func (m *relayTunnelManager) runP2PUpgradeAttempt(ctx context.Context, sess *yam
 		s.TransportPath = string(activePath)
 		s.P2PRTTMs = rttMs
 		s.RTTMs = int(rttMs)
+		s.P2PNATType = natType
+		s.P2PSTUNServer = stunServer
 		if activePath == p2p.TransportLANP2P {
 			s.LastLog = fmt.Sprintf("局域网加速直连已启用 (RTT %dms)", rttMs)
 		} else {
-			s.LastLog = fmt.Sprintf("P2P 直连已启用 (RTT %dms)", rttMs)
+			s.LastLog = fmt.Sprintf("P2P 加速直连已启用 (RTT %dms)", rttMs)
 		}
 	})
-	appendDiagLog("p2p", fmt.Sprintf("upgraded to %s (rtt=%dms)", activePath, rttMs))
+	appendDiagLog("p2p", fmt.Sprintf("upgraded to %s (rtt=%dms nat=%s stun=%s)", activePath, rttMs, natType, stunServer))
 
 	go m.monitorP2PConn(qConn)
 	if sess != nil && !sess.IsClosed() {
@@ -1387,6 +1723,8 @@ func (m *relayTunnelManager) handleP2PDisconnected(target *quic.Conn, reason str
 	m.p2pDrainCancel = nil
 	m.p2pPath = p2p.TransportRelay
 	m.p2pRTTMs = 0
+	m.p2pNATType = ""
+	m.p2pSTUNServer = ""
 	m.p2pConnectedAt = time.Time{}
 
 	hasLiveRelay := m.sess != nil && !m.sess.IsClosed()
@@ -1426,6 +1764,8 @@ func (m *relayTunnelManager) handleP2PDisconnected(target *quic.Conn, reason str
 		m.notifyStatus(func(s *statusSnapshot) {
 			s.TransportPath = string(p2p.TransportRelay)
 			s.P2PRTTMs = 0
+			s.P2PNATType = ""
+			s.P2PSTUNServer = ""
 			if !hasLiveRelay && s.State == "running" {
 				s.State = "starting"
 				s.LastLog = "直连断开，正在快速回退公网中转..."

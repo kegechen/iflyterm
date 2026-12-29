@@ -79,8 +79,10 @@ const (
 )
 
 const (
-	CandidateLAN   = "lan"
-	CandidateSrflx = "srflx"
+	CandidateLAN       = "lan"
+	CandidateSrflx     = "srflx"
+	CandidateTypeLAN   = CandidateLAN
+	CandidateTypeSrflx = CandidateSrflx
 
 	NATUnknown   = "unknown"
 	NATCone      = "cone"
@@ -111,7 +113,7 @@ type NegotiateRequest struct {
 	AttemptID   string      `json:"attempt_id"`
 	PunchSecret string      `json:"punch_secret"`
 	ALPN        string      `json:"alpn"`
-	Mode        Mode        `json:"mode"`
+	Mode        Mode        `json:"mode,omitempty"`
 	NATType     string      `json:"nat_type,omitempty"`
 	Candidates  []Candidate `json:"candidates"`
 }
@@ -122,6 +124,7 @@ type NegotiateResponse struct {
 	ProtoVer      int         `json:"proto_ver"`
 	AttemptID     string      `json:"attempt_id"`
 	ALPN          string      `json:"alpn"`
+	Mode          Mode        `json:"mode,omitempty"`
 	NATType       string      `json:"nat_type,omitempty"`
 	SameEgress    bool        `json:"same_egress,omitempty"`
 	PunchWindowMS int         `json:"punch_window_ms"`
@@ -220,6 +223,9 @@ func ValidateCandidate(c Candidate) (Candidate, error) {
 	if typ == CandidateLAN && !isPrivateIPv4Bytes(b) {
 		return Candidate{}, fmt.Errorf("%w: lan candidate must be RFC1918 private: %s", ErrInvalidCandidateIP, addr.String())
 	}
+	if typ == CandidateSrflx && isPrivateIPv4Bytes(b) {
+		return Candidate{}, fmt.Errorf("%w: srflx candidate must be public IPv4: %s", ErrInvalidCandidateIP, addr.String())
+	}
 
 	return Candidate{
 		Type: typ,
@@ -227,6 +233,41 @@ func ValidateCandidate(c Candidate) (Candidate, error) {
 		Port: c.Port,
 		Prio: c.Prio,
 	}, nil
+}
+
+// ValidateCandidates validates, deduplicates, sorts, and caps candidates.
+// It is an alias of FilterCandidates for callers preferring validation terminology.
+func ValidateCandidates(raw []Candidate, maxCount int) []Candidate {
+	return FilterCandidates(raw, maxCount)
+}
+
+// DetectSameEgress reports whether localSrflx and peerSrflx share at least one
+// validated public IPv4 srflx address (indicating both peers sit behind the same NAT egress).
+func DetectSameEgress(localSrflx, peerSrflx []Candidate) bool {
+	if len(localSrflx) == 0 || len(peerSrflx) == 0 {
+		return false
+	}
+	localIPs := make(map[string]struct{}, len(localSrflx))
+	for _, c := range localSrflx {
+		norm, err := ValidateCandidate(c)
+		if err != nil || norm.Type != CandidateSrflx {
+			continue
+		}
+		localIPs[norm.IP] = struct{}{}
+	}
+	if len(localIPs) == 0 {
+		return false
+	}
+	for _, c := range peerSrflx {
+		norm, err := ValidateCandidate(c)
+		if err != nil || norm.Type != CandidateSrflx {
+			continue
+		}
+		if _, ok := localIPs[norm.IP]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // FilterCandidates validates, deduplicates, sorts by descending priority (preferring LAN),
@@ -358,6 +399,9 @@ func ValidateNegotiateRequest(req *NegotiateRequest) error {
 	}
 	if req.ALPN != ALPN {
 		return fmt.Errorf("p2p: unsupported alpn %q", req.ALPN)
+	}
+	if req.Mode == "" {
+		req.Mode = ModeAuto
 	}
 	if !req.Mode.Valid() || req.Mode == ModeOff {
 		return fmt.Errorf("p2p: invalid mode %q", req.Mode)

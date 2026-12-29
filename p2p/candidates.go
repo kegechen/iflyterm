@@ -14,8 +14,29 @@ type InterfaceAddr struct {
 	IP   string
 }
 
-// IsVirtualOrNonLANInterfaceName filters out known VPN, TUN, container, VM, and bridge adapters.
+// IsCellularInterfaceName reports whether name matches common carrier cellular WWAN
+// interface prefixes (whose carrier-assigned 10.x.x.x RFC1918 addresses must not be
+// treated as local LAN candidates).
+func IsCellularInterfaceName(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	if low == "" {
+		return false
+	}
+	for _, pfx := range []string{
+		"rmnet", "ccmni", "pdp", "wwan", "ril", "seth_lte", "clat", "v4-rmnet",
+	} {
+		if strings.HasPrefix(low, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsVirtualOrNonLANInterfaceName filters out known VPN, TUN, cellular WWAN, container, VM, and bridge adapters.
 func IsVirtualOrNonLANInterfaceName(name string) bool {
+	if IsCellularInterfaceName(name) {
+		return true
+	}
 	low := strings.ToLower(strings.TrimSpace(name))
 	if low == "" {
 		return false

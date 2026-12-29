@@ -30,16 +30,6 @@ import (
 	"tailscale.com/tsnet"
 )
 
-type androidIfaceDTO struct {
-	Name   string   `json:"name"`
-	Index  int      `json:"index"`
-	MTU    int      `json:"mtu"`
-	Up     bool     `json:"up"`
-	Loop   bool     `json:"loop"`
-	Active bool     `json:"active"`
-	Addrs  []string `json:"addrs"`
-}
-
 const maxDiagLogs = 250
 
 var (
@@ -190,7 +180,6 @@ func tsnet_update_interfaces(cJson *C.char) {
 		return
 	}
 	out := make([]netmon.Interface, 0, len(dtos))
-	lanAddrs := make([]p2p.InterfaceAddr, 0, len(dtos))
 	var keptNames, skippedNames []string
 	defaultIf := ""
 	fallbackIf := ""
@@ -225,11 +214,6 @@ func tsnet_update_interfaces(cJson *C.char) {
 				addrs = append(addrs, ipNet)
 				if !ip.IsLoopback() && !ip.IsLinkLocalUnicast() {
 					hasRoutable = true
-					if d.Up && !d.Loop {
-						if v4 := ip.To4(); v4 != nil {
-							lanAddrs = append(lanAddrs, p2p.InterfaceAddr{Name: d.Name, IP: v4.String()})
-						}
-					}
 				}
 			} else if ip := net.ParseIP(a); ip != nil {
 				if isTailscaleCGNAT(ip) {
@@ -242,11 +226,6 @@ func tsnet_update_interfaces(cJson *C.char) {
 				addrs = append(addrs, &net.IPNet{IP: ip, Mask: mask})
 				if !ip.IsLoopback() && !ip.IsLinkLocalUnicast() {
 					hasRoutable = true
-					if d.Up && !d.Loop {
-						if v4 := ip.To4(); v4 != nil {
-							lanAddrs = append(lanAddrs, p2p.InterfaceAddr{Name: d.Name, IP: v4.String()})
-						}
-					}
 				}
 			}
 		}
@@ -282,7 +261,8 @@ func tsnet_update_interfaces(cJson *C.char) {
 	ifaceMu.Lock()
 	ifaceCache = out
 	ifaceMu.Unlock()
-	_ = setCachedLANInterfaces(lanAddrs)
+	lanAddrs, netFP := extractAndroidNetworkState(dtos, defaultIf)
+	_ = setCachedNetworkState(lanAddrs, netFP)
 }
 
 type engineHandles struct {
@@ -345,6 +325,8 @@ func detachEngineLocked() engineHandles {
 	bridgeStatus.ProxyPort = 0
 	bridgeStatus.TransportPath = ""
 	bridgeStatus.P2PRTTMs = 0
+	bridgeStatus.P2PNATType = ""
+	bridgeStatus.P2PSTUNServer = ""
 	return h
 }
 

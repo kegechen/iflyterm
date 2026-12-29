@@ -39,21 +39,24 @@ type statusSnapshot struct {
 	DeviceFP      string `json:"device_fp"`
 	PCFP          string `json:"pc_fp"`
 	RTTMs         int    `json:"rtt_ms"`
-	TransportPath string `json:"transport_path"` // "" | "relay" | "lan_p2p" | "wan_p2p"
-	P2PRTTMs      int64  `json:"p2p_rtt_ms"`     // P2P 1-RTT probe RTT in ms when active, else 0
+	TransportPath string `json:"transport_path"`            // "" | "relay" | "lan_p2p" | "wan_p2p"
+	P2PRTTMs      int64  `json:"p2p_rtt_ms"`                // P2P 1-RTT probe RTT in ms when active, else 0
+	P2PNATType    string `json:"p2p_nat_type,omitempty"`    // "" | "cone" | "symmetric" | "unknown"
+	P2PSTUNServer string `json:"p2p_stun_server,omitempty"` // winning STUN server host:port when discovered
 	LastError     string `json:"last_error"`
 	LastLog       string `json:"last_log"`
 }
 
 type relayClientConfig struct {
-	StateDir   string
-	RelayURL   string
-	NodeID     string
-	PCFP       string
-	RelayToken string
-	DeviceID   string
-	P2PMode    p2p.Mode    // optional; defaults to ModeLANOnly (or IFLYTERM_P2P_MODE)
-	OuterTLS   *tls.Config // optional for tests
+	StateDir    string
+	RelayURL    string
+	NodeID      string
+	PCFP        string
+	RelayToken  string
+	DeviceID    string
+	P2PMode     p2p.Mode    // optional; defaults to ModeAuto (or IFLYTERM_P2P_MODE)
+	STUNServers []string    // optional; defaults to IFLYTERM_P2P_STUN_SERVERS / p2p.DefaultSTUNServers
+	OuterTLS    *tls.Config // optional for tests
 }
 
 // relayTunnelManager maintains a single-flight mTLS+yamux session to PC via Relay.
@@ -87,14 +90,18 @@ type relayTunnelManager struct {
 	lastProxyPokeAt     time.Time
 	closed              bool
 
-	// Background LAN P2P upgrade, drain, and fallback state (protected by mu).
+	// Background LAN/WAN P2P upgrade, drain, and fallback state (protected by mu).
 	p2pMode            p2p.Mode
+	p2pSTUNServers     []string
+	p2pSTUNOpts        p2p.STUNRaceOptions
 	p2pTiming          p2pTimings
 	p2pConn            *quic.Conn
 	p2pTransport       *quic.Transport
 	p2pDemux           *p2p.DemuxPacketConn
 	p2pPath            p2p.TransportPath
 	p2pRTTMs           int64
+	p2pNATType         string
+	p2pSTUNServer      string
 	p2pConnectedAt     time.Time
 	p2pUpgradeActive   bool
 	p2pUpgradeSeq      uint64
@@ -119,20 +126,21 @@ type relayTunnelManager struct {
 func newRelayTunnelManager(cfg relayClientConfig, id *relayIdentity, tr *http.Transport, gen uint64, onStatus func(uint64, func(*statusSnapshot))) *relayTunnelManager {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &relayTunnelManager{
-		cfg:          cfg,
-		id:           id,
-		transport:    tr,
-		gen:          gen,
-		onStatus:     onStatus,
-		ctx:          ctx,
-		cancel:       cancel,
-		lastState:    "starting",
-		stateChanged: make(chan struct{}),
-		pokeCh:       make(chan struct{}, 1),
-		p2pMode:      resolveP2PMode(cfg.P2PMode),
-		p2pTiming:    defaultP2PTimings(),
-		p2pPath:      p2p.TransportRelay,
-		p2pDroppedCh: make(chan struct{}, 1),
+		cfg:            cfg,
+		id:             id,
+		transport:      tr,
+		gen:            gen,
+		onStatus:       onStatus,
+		ctx:            ctx,
+		cancel:         cancel,
+		lastState:      "starting",
+		stateChanged:   make(chan struct{}),
+		pokeCh:         make(chan struct{}, 1),
+		p2pMode:        resolveP2PMode(cfg.P2PMode),
+		p2pSTUNServers: resolveSTUNServers(cfg.STUNServers),
+		p2pTiming:      defaultP2PTimings(),
+		p2pPath:        p2p.TransportRelay,
+		p2pDroppedCh:   make(chan struct{}, 1),
 	}
 }
 
@@ -199,6 +207,8 @@ func (m *relayTunnelManager) Close() {
 	m.p2pDrainCancel = nil
 	m.p2pPath = p2p.TransportRelay
 	m.p2pRTTMs = 0
+	m.p2pNATType = ""
+	m.p2pSTUNServer = ""
 	m.broadcastStateLocked()
 	m.mu.Unlock()
 
@@ -314,7 +324,7 @@ func (m *relayTunnelManager) PokeNetwork(reason string) {
 	fpChanged := false
 	if isExplicit {
 		if hasActiveP2P {
-			fpChanged = m.p2pNetFingerprint != "" && curFP != m.p2pNetFingerprint
+			fpChanged = (m.p2pNetFingerprint != "" || curFP != "") && curFP != m.p2pNetFingerprint
 		} else {
 			fpChanged = curFP != m.p2pNetFingerprint
 		}
@@ -675,6 +685,8 @@ func (m *relayTunnelManager) maintainLoop() {
 		if !m.hasActiveP2PLocked() {
 			m.p2pPath = p2p.TransportRelay
 			m.p2pRTTMs = 0
+			m.p2pNATType = ""
+			m.p2pSTUNServer = ""
 		}
 		m.drainPokeLocked()
 		m.broadcastStateLocked()
@@ -696,6 +708,8 @@ func (m *relayTunnelManager) maintainLoop() {
 				s.RTTMs = rttMs
 				s.TransportPath = string(p2p.TransportRelay)
 				s.P2PRTTMs = 0
+				s.P2PNATType = ""
+				s.P2PSTUNServer = ""
 				s.LastLog = fmt.Sprintf("E2EE 加密隧道已就绪 (RTT %dms)", rttMs)
 			}
 		})
@@ -737,6 +751,8 @@ func (m *relayTunnelManager) maintainLoop() {
 			m.notifyStatus(func(s *statusSnapshot) {
 				s.TransportPath = string(p2p.TransportRelay)
 				s.P2PRTTMs = 0
+				s.P2PNATType = ""
+				s.P2PSTUNServer = ""
 				if s.State == "running" {
 					s.State = "starting"
 					s.LastLog = "中转隧道断开，正在自动重连..."

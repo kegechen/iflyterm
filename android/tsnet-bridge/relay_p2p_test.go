@@ -298,6 +298,7 @@ type mockP2PServer struct {
 	pcID     *relayIdentity
 	mobileFP string
 	pcIP     string
+	pcSrflx  string // optional public IPv4 srflx IP for WAN / dual-candidate tests
 	nextPort atomic.Int32
 
 	relayLn *chanListener
@@ -309,6 +310,8 @@ type mockP2PServer struct {
 	pingCount      atomic.Int32
 	legacy404      atomic.Bool
 	declineCode    atomic.Value // string
+	respNATType    atomic.Value // string; defaults to p2p.NATCone
+	onPingHook     func()       // optional hook executed inside /_iflyterm/p2p/ping before 200 OK
 
 	mu          sync.Mutex
 	activeQ     *quic.Conn
@@ -428,7 +431,11 @@ func (s *mockP2PServer) handleRelayHTTP(w http.ResponseWriter, r *http.Request) 
 		}
 
 		pcPort := int(s.nextPort.Add(1))
-		rawPC := s.hub.listen(s.pcIP, pcPort)
+		listenIP := s.pcIP
+		if listenIP == "" {
+			listenIP = s.pcSrflx
+		}
+		rawPC := s.hub.listen(listenIP, pcPort)
 		demux := p2p.NewDemuxPacketConn(rawPC)
 		tlsCfg, err := p2p.BuildServerTLSConfig(s.pcID.Cert, p2p.VerifyPeerSPKI(s.mobileFP))
 		if err != nil {
@@ -492,16 +499,36 @@ func (s *mockP2PServer) handleRelayHTTP(w http.ResponseWriter, r *http.Request) 
 			}
 		}()
 
+		var respCands []p2p.Candidate
+		if s.pcIP != "" {
+			respCands = append(respCands, p2p.Candidate{
+				Type: p2p.CandidateLAN,
+				IP:   s.pcIP,
+				Port: pcPort,
+				Prio: 190,
+			})
+		}
+		if s.pcSrflx != "" {
+			respCands = append(respCands, p2p.Candidate{
+				Type: p2p.CandidateSrflx,
+				IP:   s.pcSrflx,
+				Port: pcPort,
+				Prio: 50,
+			})
+		}
+		pcNAT := p2p.NATCone
+		if v := s.respNATType.Load(); v != nil && v.(string) != "" {
+			pcNAT = v.(string)
+		}
 		resp := p2p.NegotiateResponse{
 			OK:            true,
 			ProtoVer:      p2p.ProtoVersion,
 			AttemptID:     req.AttemptID,
 			ALPN:          p2p.ALPN,
-			NATType:       p2p.NATCone,
+			NATType:       pcNAT,
+			SameEgress:    p2p.DetectSameEgress(req.Candidates, respCands),
 			PunchWindowMS: 4000,
-			Candidates: []p2p.Candidate{
-				{Type: p2p.CandidateLAN, IP: s.pcIP, Port: pcPort, Prio: 190},
-			},
+			Candidates:    respCands,
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(resp)
@@ -551,6 +578,9 @@ func (s *mockP2PServer) handleP2PHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.pingCount.Add(1)
+		if s.onPingHook != nil {
+			s.onPingHook()
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))
 		return
@@ -1548,5 +1578,828 @@ func TestRelayP2PRoundTripperPreservesPostBodyOnFailover(t *testing.T) {
 			t.Fatalf("expected original body closed exactly once after release, got %d", c)
 		}
 	})
+}
+
+// --- Phase 2: Hermetic Mock STUN Server & Cross-Network WAN P2P Tests ---
+
+type mockSTUNServer struct {
+	conn *memUDPConn
+	hits atomic.Int32
+}
+
+func startMockSTUNServer(t *testing.T, hub *memUDPHub, ip string, port int, mappedOverride *net.UDPAddr) *mockSTUNServer {
+	t.Helper()
+	conn := hub.listen(ip, port)
+	ms := &mockSTUNServer{conn: conn}
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := conn.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if !p2p.IsSTUNPacket(buf[:n]) {
+				continue
+			}
+			ms.hits.Add(1)
+			var tid [12]byte
+			copy(tid[:], buf[8:20])
+			mapped, ok := addr.(*net.UDPAddr)
+			if !ok {
+				continue
+			}
+			if mappedOverride != nil {
+				mapped = mappedOverride
+			}
+			resp, err := p2p.EncodeSTUNBindingResponse(tid, mapped, true)
+			if err != nil {
+				continue
+			}
+			_, _ = conn.WriteTo(resp, addr)
+		}
+	}()
+	t.Cleanup(func() { _ = conn.Close() })
+	return ms
+}
+
+func fastTestSTUNOpts() p2p.STUNRaceOptions {
+	return p2p.STUNRaceOptions{
+		Deadline:          600 * time.Millisecond,
+		Grace:             80 * time.Millisecond,
+		ResolveTimeout:    200 * time.Millisecond,
+		Retransmit:        []time.Duration{150 * time.Millisecond},
+		AllowLocalForTest: true,
+	}
+}
+
+func TestP2PWANUpgradeViaSTUNOnCellular(t *testing.T) {
+	t.Cleanup(resetCachedLANInterfaces)
+
+	hub := newMemUDPHub()
+	stun1 := startMockSTUNServer(t, hub, "198.51.100.10", 3478, nil)
+	stun2 := startMockSTUNServer(t, hub, "198.51.100.11", 3478, nil)
+
+	mobileID := newTestEd25519Identity(t, "test-mobile-wan")
+	pcID := newTestEd25519Identity(t, "test-pc-wan")
+	// PC only advertises public srflx (cross-network scenario, no reachable LAN).
+	srv := newMockP2PServer(t, hub, pcID, mobileID.SPKIFP, "")
+	srv.pcSrflx = "203.0.113.80"
+
+	// Simulate cellular 4G/5G: 0 local LAN candidates!
+	setCachedLANInterfaces(nil)
+
+	var statusMu sync.Mutex
+	var snap statusSnapshot
+	mgr := newRelayTunnelManager(relayClientConfig{
+		PCFP:        pcID.SPKIFP,
+		P2PMode:     p2p.ModeAuto,
+		STUNServers: []string{"127.0.0.1:3478", "198.51.100.10:3478", "198.51.100.11:3478"},
+	}, mobileID, nil, 1, func(_ uint64, fn func(*statusSnapshot)) {
+		statusMu.Lock()
+		fn(&snap)
+		statusMu.Unlock()
+	})
+	mgr.p2pTiming = fastTestTimings()
+	mgr.p2pSTUNOpts = fastTestSTUNOpts()
+	defer mgr.Close()
+
+	// Verify invalid loopback STUN server was sanitized out of config.
+	for _, s := range mgr.p2pSTUNServers {
+		if strings.HasPrefix(s, "127.0.0.1") {
+			t.Fatalf("loopback STUN server must be filtered out, got %v", mgr.p2pSTUNServers)
+		}
+	}
+
+	var clientPort atomic.Int32
+	clientPort.Store(43000)
+	mgr.p2pListenUDPFn = func() (net.PacketConn, error) {
+		return hub.listen("203.0.113.50", int(clientPort.Add(1))), nil
+	}
+
+	var dialCount atomic.Int32
+	var firstRelay atomic.Pointer[yamux.Session]
+	mgr.dialFn = func() (*yamux.Session, *tls.Conn, *websocket.Conn, context.CancelFunc, string, error) {
+		n := dialCount.Add(1)
+		cliSess, srvSess := newP2PTestYamuxPair(t)
+		srv.attachYamux(srvSess)
+		if n == 1 {
+			firstRelay.Store(cliSess)
+		}
+		return cliSess, nil, nil, nil, "", nil
+	}
+
+	mgr.Start()
+
+	// 1. Expect automatic upgrade to wan_p2p with Cone NAT classification, STUN server, and RTT > 0.
+	waitUntil(t, 5*time.Second, "cellular STUN upgrade to wan_p2p", func() bool {
+		statusMu.Lock()
+		st := snap
+		statusMu.Unlock()
+		return st.State == "running" &&
+			st.TransportPath == string(p2p.TransportWANP2P) &&
+			st.P2PNATType == p2p.NATCone &&
+			st.P2PSTUNServer != "" &&
+			st.P2PRTTMs > 0
+	})
+
+	if stun1.hits.Load() == 0 && stun2.hits.Load() == 0 {
+		t.Fatal("expected mock STUN servers to receive probes")
+	}
+
+	// 2. Verify data plane uses QUIC P2P and old Relay drains cleanly into P2P_ONLY.
+	code, body := doStreamGET(t, mgr, "/api/whoami")
+	if code != http.StatusOK || body != `{"via":"p2p"}` {
+		t.Fatalf("expected wan_p2p business traffic over QUIC, got code=%d body=%q", code, body)
+	}
+	waitUntil(t, 3*time.Second, "old Relay drained into P2P_ONLY under wan_p2p", func() bool {
+		rs := firstRelay.Load()
+		return rs != nil && rs.IsClosed()
+	})
+	time.Sleep(250 * time.Millisecond)
+	if got := dialCount.Load(); got != 1 {
+		t.Fatalf("maintainLoop spuriously reconnected Relay in wan_p2p P2P_ONLY: dialCount=%d", got)
+	}
+
+	// 3. Dropping QUIC must clear P2PNATType & P2PSTUNServer back to empty on relay fallback.
+	srv.dropActiveQUIC()
+	waitUntil(t, 3*time.Second, "fallback to relay clears P2P telemetry", func() bool {
+		statusMu.Lock()
+		st := snap
+		statusMu.Unlock()
+		return dialCount.Load() >= 2 &&
+			st.State == "running" &&
+			st.TransportPath == string(p2p.TransportRelay) &&
+			st.P2PRTTMs == 0 &&
+			st.P2PNATType == "" &&
+			st.P2PSTUNServer == ""
+	})
+}
+
+func TestP2PModesLANOnlyAndOff(t *testing.T) {
+	t.Run("lan_only_zero_stun_and_zero_udp_on_cellular", func(t *testing.T) {
+		t.Cleanup(resetCachedLANInterfaces)
+
+		hub := newMemUDPHub()
+		stun := startMockSTUNServer(t, hub, "198.51.100.12", 3478, nil)
+		mobileID := newTestEd25519Identity(t, "test-mobile-lanonly")
+		pcID := newTestEd25519Identity(t, "test-pc-lanonly")
+		srv := newMockP2PServer(t, hub, pcID, mobileID.SPKIFP, "192.168.50.60")
+		srv.pcSrflx = "203.0.113.81"
+
+		// Cellular (0 LAN): lan_only must not open UDP socket or send STUN.
+		setCachedLANInterfaces(nil)
+		var listenCalls atomic.Int32
+		mgr := newRelayTunnelManager(relayClientConfig{
+			PCFP:        pcID.SPKIFP,
+			P2PMode:     p2p.ModeLANOnly,
+			STUNServers: []string{"198.51.100.12:3478"},
+		}, mobileID, nil, 1, nil)
+		mgr.p2pTiming = fastTestTimings()
+		mgr.p2pSTUNOpts = fastTestSTUNOpts()
+		defer mgr.Close()
+
+		var clientPort atomic.Int32
+		clientPort.Store(43100)
+		mgr.p2pListenUDPFn = func() (net.PacketConn, error) {
+			listenCalls.Add(1)
+			return hub.listen("192.168.50.61", int(clientPort.Add(1))), nil
+		}
+		mgr.dialFn = func() (*yamux.Session, *tls.Conn, *websocket.Conn, context.CancelFunc, string, error) {
+			cliSess, srvSess := newP2PTestYamuxPair(t)
+			srv.attachYamux(srvSess)
+			return cliSess, nil, nil, nil, "", nil
+		}
+
+		mgr.Start()
+		time.Sleep(150 * time.Millisecond)
+		if listenCalls.Load() != 0 || stun.hits.Load() != 0 || srv.negotiateCount.Load() != 0 {
+			t.Fatalf("lan_only on cellular must have 0 UDP/STUN/negotiate, got listen=%d stun=%d neg=%d",
+				listenCalls.Load(), stun.hits.Load(), srv.negotiateCount.Load())
+		}
+
+		// Now join LAN Wi-Fi: lan_only upgrades to lan_p2p while STILL sending 0 STUN packets!
+		setCachedLANInterfaces([]p2p.InterfaceAddr{{Name: "wlan0", IP: "192.168.50.61"}})
+		mgr.PokeNetwork("available")
+		waitUntil(t, 5*time.Second, "lan_only upgrade to lan_p2p", func() bool {
+			return mgr.hasActiveP2P()
+		})
+		if stun.hits.Load() != 0 {
+			t.Fatalf("lan_only must send 0 STUN packets even on Wi-Fi, got %d", stun.hits.Load())
+		}
+	})
+
+	t.Run("off_mode_zero_negotiate_udp_stun", func(t *testing.T) {
+		t.Cleanup(resetCachedLANInterfaces)
+
+		hub := newMemUDPHub()
+		stun := startMockSTUNServer(t, hub, "198.51.100.13", 3478, nil)
+		mobileID := newTestEd25519Identity(t, "test-mobile-off")
+		pcID := newTestEd25519Identity(t, "test-pc-off")
+		srv := newMockP2PServer(t, hub, pcID, mobileID.SPKIFP, "192.168.50.62")
+
+		setCachedLANInterfaces([]p2p.InterfaceAddr{{Name: "wlan0", IP: "192.168.50.63"}})
+		var listenCalls atomic.Int32
+		mgr := newRelayTunnelManager(relayClientConfig{
+			PCFP:        pcID.SPKIFP,
+			P2PMode:     p2p.ModeOff,
+			STUNServers: []string{"198.51.100.13:3478"},
+		}, mobileID, nil, 1, nil)
+		mgr.p2pTiming = fastTestTimings()
+		mgr.p2pSTUNOpts = fastTestSTUNOpts()
+		defer mgr.Close()
+
+		mgr.p2pListenUDPFn = func() (net.PacketConn, error) {
+			listenCalls.Add(1)
+			return hub.listen("192.168.50.63", 43200), nil
+		}
+		mgr.dialFn = func() (*yamux.Session, *tls.Conn, *websocket.Conn, context.CancelFunc, string, error) {
+			cliSess, srvSess := newP2PTestYamuxPair(t)
+			srv.attachYamux(srvSess)
+			return cliSess, nil, nil, nil, "", nil
+		}
+
+		mgr.Start()
+		time.Sleep(180 * time.Millisecond)
+
+		if srv.negotiateCount.Load() != 0 || listenCalls.Load() != 0 || stun.hits.Load() != 0 {
+			t.Fatalf("off mode must have 0 negotiate/UDP/STUN, got neg=%d listen=%d stun=%d",
+				srv.negotiateCount.Load(), listenCalls.Load(), stun.hits.Load())
+		}
+		code, body := doStreamGET(t, mgr, "/api/whoami")
+		if code != http.StatusOK || body != `{"via":"relay"}` {
+			t.Fatalf("off mode must keep Relay working, got code=%d body=%q", code, body)
+		}
+	})
+}
+
+func TestP2PSTUNTimeoutFailOpenToLAN(t *testing.T) {
+	t.Cleanup(resetCachedLANInterfaces)
+
+	hub := newMemUDPHub()
+	mobileID := newTestEd25519Identity(t, "test-mobile-failopen")
+	pcID := newTestEd25519Identity(t, "test-pc-failopen")
+	srv := newMockP2PServer(t, hub, pcID, mobileID.SPKIFP, "192.168.50.70")
+
+	setCachedLANInterfaces([]p2p.InterfaceAddr{{Name: "wlan0", IP: "192.168.50.71"}})
+
+	var statusMu sync.Mutex
+	var snap statusSnapshot
+	// Unreachable STUN server (no listener in memUDPHub -> guaranteed timeout).
+	mgr := newRelayTunnelManager(relayClientConfig{
+		PCFP:        pcID.SPKIFP,
+		P2PMode:     p2p.ModeAuto,
+		STUNServers: []string{"198.51.100.99:3478"},
+	}, mobileID, nil, 1, func(_ uint64, fn func(*statusSnapshot)) {
+		statusMu.Lock()
+		fn(&snap)
+		statusMu.Unlock()
+	})
+	mgr.p2pTiming = fastTestTimings()
+	stunOpts := fastTestSTUNOpts()
+	stunOpts.Deadline = 120 * time.Millisecond
+	stunOpts.Retransmit = []time.Duration{50 * time.Millisecond}
+	mgr.p2pSTUNOpts = stunOpts
+	defer mgr.Close()
+
+	var clientPort atomic.Int32
+	clientPort.Store(43300)
+	mgr.p2pListenUDPFn = func() (net.PacketConn, error) {
+		return hub.listen("192.168.50.71", int(clientPort.Add(1))), nil
+	}
+	mgr.dialFn = func() (*yamux.Session, *tls.Conn, *websocket.Conn, context.CancelFunc, string, error) {
+		cliSess, srvSess := newP2PTestYamuxPair(t)
+		srv.attachYamux(srvSess)
+		return cliSess, nil, nil, nil, "", nil
+	}
+
+	mgr.Start()
+
+	// Even though STUN timed out, auto mode MUST fail-open and upgrade to lan_p2p via LAN candidates!
+	waitUntil(t, 5*time.Second, "STUN timeout fail-open to lan_p2p", func() bool {
+		statusMu.Lock()
+		st := snap
+		statusMu.Unlock()
+		return st.State == "running" && st.TransportPath == string(p2p.TransportLANP2P) && st.P2PRTTMs > 0
+	})
+}
+
+func TestP2PSymmetricNATSuppressesUntilNetworkChange(t *testing.T) {
+	t.Cleanup(resetCachedLANInterfaces)
+
+	hub := newMemUDPHub()
+	startMockSTUNServer(t, hub, "198.51.100.20", 3478, nil)
+	mobileID := newTestEd25519Identity(t, "test-mobile-sym")
+	pcID := newTestEd25519Identity(t, "test-pc-sym")
+	srv := newMockP2PServer(t, hub, pcID, mobileID.SPKIFP, "192.168.50.80")
+	srv.declineCode.Store("symmetric_nat")
+
+	// Start on cellular (0 LAN candidates) where PC declines with symmetric_nat.
+	setCachedLANInterfaces(nil)
+
+	var statusMu sync.Mutex
+	var snap statusSnapshot
+	mgr := newRelayTunnelManager(relayClientConfig{
+		PCFP:        pcID.SPKIFP,
+		P2PMode:     p2p.ModeAuto,
+		STUNServers: []string{"198.51.100.20:3478"},
+	}, mobileID, nil, 1, func(_ uint64, fn func(*statusSnapshot)) {
+		statusMu.Lock()
+		fn(&snap)
+		statusMu.Unlock()
+	})
+	mgr.p2pTiming = fastTestTimings()
+	mgr.p2pSTUNOpts = fastTestSTUNOpts()
+	defer mgr.Close()
+
+	var clientPort atomic.Int32
+	clientPort.Store(43400)
+	var clientIP atomic.Value
+	clientIP.Store("203.0.113.55")
+	mgr.p2pListenUDPFn = func() (net.PacketConn, error) {
+		return hub.listen(clientIP.Load().(string), int(clientPort.Add(1))), nil
+	}
+	mgr.dialFn = func() (*yamux.Session, *tls.Conn, *websocket.Conn, context.CancelFunc, string, error) {
+		cliSess, srvSess := newP2PTestYamuxPair(t)
+		srv.attachYamux(srvSess)
+		return cliSess, nil, nil, nil, "", nil
+	}
+
+	mgr.Start()
+
+	waitUntil(t, 4*time.Second, "symmetric_nat suppression recorded", func() bool {
+		mgr.mu.Lock()
+		suppressed := mgr.p2pPCUnsupported
+		mgr.mu.Unlock()
+		return srv.negotiateCount.Load() == 1 && suppressed
+	})
+
+	// Same network fingerprint poke must NOT retry negotiate while suppressed.
+	mgr.PokeNetwork("available")
+	time.Sleep(180 * time.Millisecond)
+	if got := srv.negotiateCount.Load(); got != 1 {
+		t.Fatalf("expected no retry under same fingerprint after symmetric_nat, got negotiateCount=%d", got)
+	}
+
+	// Switch network (join Wi-Fi with LAN IP -> fingerprint changes) and clear PC decline:
+	// suppression MUST reset and upgrade to lan_p2p!
+	srv.declineCode.Store("")
+	clientIP.Store("192.168.50.81")
+	setCachedLANInterfaces([]p2p.InterfaceAddr{{Name: "wlan0", IP: "192.168.50.81"}})
+	mgr.PokeNetwork("available")
+
+	waitUntil(t, 5*time.Second, "upgrade to lan_p2p after network change clears symmetric_nat suppression", func() bool {
+		statusMu.Lock()
+		st := snap
+		statusMu.Unlock()
+		return st.TransportPath == string(p2p.TransportLANP2P) && st.P2PRTTMs > 0
+	})
+}
+
+func TestP2PLanPreferredOverWANWhenBothAvailable(t *testing.T) {
+	t.Cleanup(resetCachedLANInterfaces)
+
+	hub := newMemUDPHub()
+	// Both peers share the same public egress (same_egress) and can also reach each other via LAN.
+	startMockSTUNServer(t, hub, "198.51.100.30", 3478, &net.UDPAddr{IP: net.ParseIP("203.0.113.90").To4(), Port: 54001})
+	startMockSTUNServer(t, hub, "198.51.100.31", 3478, &net.UDPAddr{IP: net.ParseIP("203.0.113.90").To4(), Port: 54001})
+
+	mobileID := newTestEd25519Identity(t, "test-mobile-both")
+	pcID := newTestEd25519Identity(t, "test-pc-both")
+	srv := newMockP2PServer(t, hub, pcID, mobileID.SPKIFP, "192.168.50.90")
+	srv.pcSrflx = "203.0.113.90"
+
+	setCachedLANInterfaces([]p2p.InterfaceAddr{{Name: "wlan0", IP: "192.168.50.91"}})
+
+	var statusMu sync.Mutex
+	var snap statusSnapshot
+	mgr := newRelayTunnelManager(relayClientConfig{
+		PCFP:        pcID.SPKIFP,
+		P2PMode:     p2p.ModeAuto,
+		STUNServers: []string{"198.51.100.30:3478", "198.51.100.31:3478"},
+	}, mobileID, nil, 1, func(_ uint64, fn func(*statusSnapshot)) {
+		statusMu.Lock()
+		fn(&snap)
+		statusMu.Unlock()
+	})
+	mgr.p2pTiming = fastTestTimings()
+	mgr.p2pSTUNOpts = fastTestSTUNOpts()
+	defer mgr.Close()
+
+	var clientPort atomic.Int32
+	clientPort.Store(43500)
+	mgr.p2pListenUDPFn = func() (net.PacketConn, error) {
+		return hub.listen("192.168.50.91", int(clientPort.Add(1))), nil
+	}
+	mgr.dialFn = func() (*yamux.Session, *tls.Conn, *websocket.Conn, context.CancelFunc, string, error) {
+		cliSess, srvSess := newP2PTestYamuxPair(t)
+		srv.attachYamux(srvSess)
+		return cliSess, nil, nil, nil, "", nil
+	}
+
+	mgr.Start()
+
+	waitUntil(t, 5*time.Second, "LAN preferred over WAN when both LAN and srflx exist", func() bool {
+		statusMu.Lock()
+		st := snap
+		statusMu.Unlock()
+		return st.State == "running" &&
+			st.TransportPath == string(p2p.TransportLANP2P) &&
+			st.P2PNATType == p2p.NATCone &&
+			st.P2PRTTMs > 0
+	})
+}
+
+func TestCellular4GTo4GFingerprintChangeAndWWANFiltering(t *testing.T) {
+	t.Cleanup(resetCachedLANInterfaces)
+
+	// 1. Unit-verify extractAndroidNetworkState:
+	//    - Excludes cellular WWAN prefixes (rmnet/ccmni/pdp/wwan/ril/seth_lte/clat/v4-rmnet) from lanAddrs
+	//      even when carrier assigns RFC1918 10.x.x.x.
+	//    - Includes defaultIf + carrier CGNAT 100.64/10 + global IPv6 in netFingerprint while excluding tun/tailscale.
+	dtos4GA := []androidIfaceDTO{
+		{Name: "tun0", Up: true, Addrs: []string{"10.0.0.1/24"}},
+		{Name: "tailscale0", Up: true, Addrs: []string{"100.64.0.99/32"}},
+		{Name: "rmnet0", Up: true, Active: true, Addrs: []string{"100.64.10.1/32", "10.88.1.2/24", "2001:db8:1::10/64", "fe80::1/64"}},
+		{Name: "v4-rmnet0", Up: true, Addrs: []string{"192.0.0.4/32"}},
+	}
+	lanA, fpA := extractAndroidNetworkState(dtos4GA, "rmnet0")
+	if len(lanA) != 0 {
+		t.Fatalf("cellular WWAN 10.x must NEVER enter lanAddrs, got %+v", lanA)
+	}
+	if fpA == "" || !strings.Contains(fpA, "rmnet0=100.64.10.1") || strings.Contains(fpA, "tun0") || strings.Contains(fpA, "tailscale0") {
+		t.Fatalf("unexpected 4G-A fingerprint: %q", fpA)
+	}
+
+	dtos4GB := []androidIfaceDTO{
+		{Name: "ccmni0", Up: true, Active: true, Addrs: []string{"100.64.20.2/32", "10.99.2.3/24"}},
+	}
+	lanB, fpB := extractAndroidNetworkState(dtos4GB, "ccmni0")
+	if len(lanB) != 0 {
+		t.Fatalf("cellular ccmni0 10.x must NEVER enter lanAddrs, got %+v", lanB)
+	}
+	if fpB == "" || fpA == fpB {
+		t.Fatalf("4G-A and 4G-B must produce distinct non-empty fingerprints: A=%q B=%q", fpA, fpB)
+	}
+
+	// Verify lan_only on 4G-A (despite rmnet0 having 10.88.1.2) allocates 0 UDP sockets.
+	setCachedNetworkState(lanA, fpA)
+	if cands, fp := collectAndroidAwareLANCandidates(54321, 4); len(cands) != 0 || fp != fpA {
+		t.Fatalf("expected 0 LAN candidates and preserved fpA, got cands=%+v fp=%q", cands, fp)
+	}
+
+	// 2. End-to-end 4G-A -> 4G-B test:
+	//    (a) In wan_p2p P2P_ONLY on 4G-A, switching to 4G-B inside the 1.5s debounce window
+	//        bypasses debounce and triggers zero-timeout fallback to Relay.
+	//    (b) symmetric_nat suppression on 4G-B clears immediately upon switching back to 4G-A.
+	hub := newMemUDPHub()
+	startMockSTUNServer(t, hub, "198.51.100.40", 3478, nil)
+	startMockSTUNServer(t, hub, "198.51.100.41", 3478, nil)
+
+	mobileID := newTestEd25519Identity(t, "test-mobile-4g4g")
+	pcID := newTestEd25519Identity(t, "test-pc-4g4g")
+	srv := newMockP2PServer(t, hub, pcID, mobileID.SPKIFP, "")
+	srv.pcSrflx = "203.0.113.85"
+
+	var statusMu sync.Mutex
+	var snap statusSnapshot
+	mgr := newRelayTunnelManager(relayClientConfig{
+		PCFP:        pcID.SPKIFP,
+		P2PMode:     p2p.ModeAuto,
+		STUNServers: []string{"198.51.100.40:3478", "198.51.100.41:3478"},
+	}, mobileID, nil, 1, func(_ uint64, fn func(*statusSnapshot)) {
+		statusMu.Lock()
+		fn(&snap)
+		statusMu.Unlock()
+	})
+	mgr.p2pTiming = fastTestTimings()
+	mgr.p2pSTUNOpts = fastTestSTUNOpts()
+	defer mgr.Close()
+
+	var clientPort atomic.Int32
+	clientPort.Store(43600)
+	mgr.p2pListenUDPFn = func() (net.PacketConn, error) {
+		return hub.listen("203.0.113.56", int(clientPort.Add(1))), nil
+	}
+
+	var dialCount atomic.Int32
+	var firstRelay atomic.Pointer[yamux.Session]
+	mgr.dialFn = func() (*yamux.Session, *tls.Conn, *websocket.Conn, context.CancelFunc, string, error) {
+		n := dialCount.Add(1)
+		cliSess, srvSess := newP2PTestYamuxPair(t)
+		srv.attachYamux(srvSess)
+		if n == 1 {
+			firstRelay.Store(cliSess)
+		}
+		return cliSess, nil, nil, nil, "", nil
+	}
+
+	mgr.Start()
+
+	// Reach wan_p2p P2P_ONLY on 4G-A.
+	waitUntil(t, 5*time.Second, "wan_p2p P2P_ONLY on 4G-A", func() bool {
+		rs := firstRelay.Load()
+		statusMu.Lock()
+		st := snap
+		statusMu.Unlock()
+		return st.TransportPath == string(p2p.TransportWANP2P) && rs != nil && rs.IsClosed()
+	})
+
+	// Arm 1.5s debounce window, configure PC to decline next attempt with symmetric_nat on 4G-B,
+	// then switch 4G-A -> 4G-B within 1.5s.
+	srv.declineCode.Store("symmetric_nat")
+	mgr.mu.Lock()
+	mgr.lastPokeAt = time.Now()
+	mgr.mu.Unlock()
+
+	setCachedNetworkState(lanB, fpB)
+	fbStart := time.Now()
+	mgr.PokeNetwork("link_props")
+
+	waitUntil(t, 2*time.Second, "zero-timeout fallback on 4G-A -> 4G-B switch inside 1.5s debounce", func() bool {
+		statusMu.Lock()
+		st := snap
+		statusMu.Unlock()
+		return dialCount.Load() >= 2 &&
+			st.State == "running" &&
+			st.TransportPath == string(p2p.TransportRelay)
+	})
+	if elapsed := time.Since(fbStart); elapsed > 1200*time.Millisecond {
+		t.Fatalf("4G-A -> 4G-B fallback took too long: %v", elapsed)
+	}
+
+	// Wait for 4G-B negotiate attempt to hit symmetric_nat suppression.
+	waitUntil(t, 3*time.Second, "symmetric_nat suppression on 4G-B", func() bool {
+		mgr.mu.Lock()
+		suppressed := mgr.p2pPCUnsupported
+		fp := mgr.p2pNetFingerprint
+		mgr.mu.Unlock()
+		return suppressed && fp == fpB
+	})
+
+	// Switching 4G-B -> 4G-A (another cellular network fingerprint) clears symmetric_nat suppression and re-upgrades!
+	srv.declineCode.Store("")
+	setCachedNetworkState(lanA, fpA)
+	mgr.PokeNetwork("link_props")
+
+	waitUntil(t, 5*time.Second, "wan_p2p re-upgrade after 4G-B -> 4G-A clears symmetric_nat", func() bool {
+		statusMu.Lock()
+		st := snap
+		statusMu.Unlock()
+		return st.TransportPath == string(p2p.TransportWANP2P) && st.P2PRTTMs > 0
+	})
+}
+
+func TestSetP2PModeLANOnlyDropsActiveWANAndRejectsWANPromotion(t *testing.T) {
+	t.Run("drops_active_wan_p2p_immediately", func(t *testing.T) {
+		t.Cleanup(resetCachedLANInterfaces)
+
+		hub := newMemUDPHub()
+		startMockSTUNServer(t, hub, "198.51.100.50", 3478, nil)
+		startMockSTUNServer(t, hub, "198.51.100.51", 3478, nil)
+		mobileID := newTestEd25519Identity(t, "test-mobile-dropwan")
+		pcID := newTestEd25519Identity(t, "test-pc-dropwan")
+		srv := newMockP2PServer(t, hub, pcID, mobileID.SPKIFP, "")
+		srv.pcSrflx = "203.0.113.86"
+
+		setCachedNetworkState(nil, "def=rmnet0|rmnet0=100.64.50.1")
+
+		var statusMu sync.Mutex
+		var snap statusSnapshot
+		mgr := newRelayTunnelManager(relayClientConfig{
+			PCFP:        pcID.SPKIFP,
+			P2PMode:     p2p.ModeAuto,
+			STUNServers: []string{"198.51.100.50:3478", "198.51.100.51:3478"},
+		}, mobileID, nil, 1, func(_ uint64, fn func(*statusSnapshot)) {
+			statusMu.Lock()
+			fn(&snap)
+			statusMu.Unlock()
+		})
+		mgr.p2pTiming = fastTestTimings()
+		mgr.p2pSTUNOpts = fastTestSTUNOpts()
+		defer mgr.Close()
+
+		var clientPort atomic.Int32
+		clientPort.Store(43700)
+		mgr.p2pListenUDPFn = func() (net.PacketConn, error) {
+			return hub.listen("203.0.113.57", int(clientPort.Add(1))), nil
+		}
+		var dialCount atomic.Int32
+		var firstRelay atomic.Pointer[yamux.Session]
+		mgr.dialFn = func() (*yamux.Session, *tls.Conn, *websocket.Conn, context.CancelFunc, string, error) {
+			n := dialCount.Add(1)
+			cliSess, srvSess := newP2PTestYamuxPair(t)
+			srv.attachYamux(srvSess)
+			if n == 1 {
+				firstRelay.Store(cliSess)
+			}
+			return cliSess, nil, nil, nil, "", nil
+		}
+
+		mgr.Start()
+		waitUntil(t, 5*time.Second, "wan_p2p P2P_ONLY active", func() bool {
+			rs := firstRelay.Load()
+			return mgr.hasActiveP2P() && rs != nil && rs.IsClosed()
+		})
+
+		// Switch runtime mode to lan_only -> MUST drop active wan_p2p and fall back to Relay!
+		mgr.SetP2PMode(p2p.ModeLANOnly)
+
+		waitUntil(t, 3*time.Second, "active wan_p2p dropped and Relay reconnected on SetP2PMode(lan_only)", func() bool {
+			statusMu.Lock()
+			st := snap
+			statusMu.Unlock()
+			return !mgr.hasActiveP2P() &&
+				dialCount.Load() >= 2 &&
+				st.State == "running" &&
+				st.TransportPath == string(p2p.TransportRelay) &&
+				st.P2PRTTMs == 0 &&
+				st.P2PNATType == "" &&
+				st.P2PSTUNServer == ""
+		})
+	})
+
+	t.Run("rejects_wan_promotion_when_switched_to_lan_only_mid_upgrade", func(t *testing.T) {
+		t.Cleanup(resetCachedLANInterfaces)
+
+		hub := newMemUDPHub()
+		startMockSTUNServer(t, hub, "198.51.100.52", 3478, nil)
+		mobileID := newTestEd25519Identity(t, "test-mobile-midswitch")
+		pcID := newTestEd25519Identity(t, "test-pc-midswitch")
+		srv := newMockP2PServer(t, hub, pcID, mobileID.SPKIFP, "")
+		srv.pcSrflx = "203.0.113.87"
+
+		setCachedNetworkState(nil, "def=rmnet0|rmnet0=100.64.52.1")
+
+		var statusMu sync.Mutex
+		var snap statusSnapshot
+		mgr := newRelayTunnelManager(relayClientConfig{
+			PCFP:        pcID.SPKIFP,
+			P2PMode:     p2p.ModeAuto,
+			STUNServers: []string{"198.51.100.52:3478"},
+		}, mobileID, nil, 1, func(_ uint64, fn func(*statusSnapshot)) {
+			statusMu.Lock()
+			fn(&snap)
+			statusMu.Unlock()
+		})
+		mgr.p2pTiming = fastTestTimings()
+		mgr.p2pSTUNOpts = fastTestSTUNOpts()
+		defer mgr.Close()
+
+		// Flip mode to lan_only right inside /_iflyterm/p2p/ping just before promotion critical section!
+		var flipped atomic.Bool
+		srv.onPingHook = func() {
+			if flipped.CompareAndSwap(false, true) {
+				mgr.mu.Lock()
+				mgr.p2pMode = p2p.ModeLANOnly
+				mgr.mu.Unlock()
+			}
+		}
+
+		var clientPort atomic.Int32
+		clientPort.Store(43750)
+		mgr.p2pListenUDPFn = func() (net.PacketConn, error) {
+			return hub.listen("203.0.113.58", int(clientPort.Add(1))), nil
+		}
+		mgr.dialFn = func() (*yamux.Session, *tls.Conn, *websocket.Conn, context.CancelFunc, string, error) {
+			cliSess, srvSess := newP2PTestYamuxPair(t)
+			srv.attachYamux(srvSess)
+			return cliSess, nil, nil, nil, "", nil
+		}
+
+		mgr.Start()
+		waitUntil(t, 5*time.Second, "ping hook fired mid-upgrade", func() bool {
+			return flipped.Load()
+		})
+		time.Sleep(150 * time.Millisecond)
+
+		if mgr.hasActiveP2P() {
+			t.Fatal("wan_p2p promotion MUST be rejected in critical section when p2pMode switched to lan_only")
+		}
+		statusMu.Lock()
+		st := snap
+		statusMu.Unlock()
+		if st.TransportPath != string(p2p.TransportRelay) {
+			t.Fatalf("expected transport_path to remain relay, got %q", st.TransportPath)
+		}
+	})
+}
+
+func TestBothSymmetricNATShortCircuitsWithoutPunching(t *testing.T) {
+	t.Cleanup(resetCachedLANInterfaces)
+
+	hub := newMemUDPHub()
+	// Two STUN servers report the same public IPv4 with DIFFERENT ports -> NATSymmetric.
+	startMockSTUNServer(t, hub, "198.51.100.60", 3478, &net.UDPAddr{IP: net.ParseIP("203.0.113.60").To4(), Port: 51001})
+	startMockSTUNServer(t, hub, "198.51.100.61", 3478, &net.UDPAddr{IP: net.ParseIP("203.0.113.60").To4(), Port: 51002})
+
+	mobileID := newTestEd25519Identity(t, "test-mobile-bothsym")
+	pcID := newTestEd25519Identity(t, "test-pc-bothsym")
+	// PC reports NATSymmetric and only public srflx (no LAN candidate).
+	srv := newMockP2PServer(t, hub, pcID, mobileID.SPKIFP, "")
+	srv.pcSrflx = "203.0.113.88"
+	srv.respNATType.Store(p2p.NATSymmetric)
+
+	setCachedNetworkState(nil, "def=rmnet0|rmnet0=100.64.60.1")
+
+	mgr := newRelayTunnelManager(relayClientConfig{
+		PCFP:        pcID.SPKIFP,
+		P2PMode:     p2p.ModeAuto,
+		STUNServers: []string{"198.51.100.60:3478", "198.51.100.61:3478"},
+	}, mobileID, nil, 1, nil)
+	tm := fastTestTimings()
+	// Keep PunchTimeout intentionally long (4s) to prove client short-circuits immediately without punching!
+	tm.PunchTimeout = 4 * time.Second
+	mgr.p2pTiming = tm
+	mgr.p2pSTUNOpts = fastTestSTUNOpts()
+	defer mgr.Close()
+
+	var clientPort atomic.Int32
+	clientPort.Store(43800)
+	mgr.p2pListenUDPFn = func() (net.PacketConn, error) {
+		return hub.listen("203.0.113.60", int(clientPort.Add(1))), nil
+	}
+	mgr.dialFn = func() (*yamux.Session, *tls.Conn, *websocket.Conn, context.CancelFunc, string, error) {
+		cliSess, srvSess := newP2PTestYamuxPair(t)
+		srv.attachYamux(srvSess)
+		return cliSess, nil, nil, nil, "", nil
+	}
+
+	start := time.Now()
+	mgr.Start()
+
+	waitUntil(t, 1500*time.Millisecond, "both-symmetric NAT short-circuit suppression", func() bool {
+		mgr.mu.Lock()
+		suppressed := mgr.p2pPCUnsupported
+		active := mgr.p2pUpgradeActive
+		fp := mgr.p2pNetFingerprint
+		mgr.mu.Unlock()
+		return suppressed && !active && fp == "def=rmnet0|rmnet0=100.64.60.1"
+	})
+	if elapsed := time.Since(start); elapsed > 1200*time.Millisecond {
+		t.Fatalf("both-symmetric NAT should short-circuit without 4s punch window, took %v", elapsed)
+	}
+	if mgr.hasActiveP2P() {
+		t.Fatal("must stay on relay when both sides are symmetric NAT with no LAN targets")
+	}
+}
+
+func TestUpgradeFailureAnchorsFingerprintPreservingBackoff(t *testing.T) {
+	t.Cleanup(resetCachedLANInterfaces)
+
+	hub := newMemUDPHub()
+	mobileID := newTestEd25519Identity(t, "test-mobile-anchor")
+	pcID := newTestEd25519Identity(t, "test-pc-anchor")
+	srv := newMockP2PServer(t, hub, pcID, mobileID.SPKIFP, "192.168.50.95")
+	srv.declineCode.Store("busy") // Triggers recordP2PUpgradeFailureLocked(netFP).
+
+	lanAddrs := []p2p.InterfaceAddr{{Name: "wlan0", IP: "192.168.50.96"}}
+	wantFP := "def=wlan0|wlan0=192.168.50.96"
+	setCachedNetworkState(lanAddrs, wantFP)
+
+	mgr := newRelayTunnelManager(relayClientConfig{
+		PCFP:    pcID.SPKIFP,
+		P2PMode: p2p.ModeLANOnly,
+	}, mobileID, nil, 1, nil)
+	tm := fastTestTimings()
+	tm.RetryBaseBackoff = 10 * time.Second
+	tm.RetryMaxBackoff = 20 * time.Second
+	mgr.p2pTiming = tm
+	defer mgr.Close()
+
+	var clientPort atomic.Int32
+	clientPort.Store(43900)
+	mgr.p2pListenUDPFn = func() (net.PacketConn, error) {
+		return hub.listen("192.168.50.96", int(clientPort.Add(1))), nil
+	}
+	mgr.dialFn = func() (*yamux.Session, *tls.Conn, *websocket.Conn, context.CancelFunc, string, error) {
+		cliSess, srvSess := newP2PTestYamuxPair(t)
+		srv.attachYamux(srvSess)
+		return cliSess, nil, nil, nil, "", nil
+	}
+
+	mgr.Start()
+
+	waitUntil(t, 3*time.Second, "first upgrade failure anchored fingerprint and armed backoff", func() bool {
+		mgr.mu.Lock()
+		defer mgr.mu.Unlock()
+		return mgr.p2pFailureCount == 1 &&
+			mgr.p2pNetFingerprint == wantFP &&
+			mgr.p2pBackoffUntil.After(time.Now().Add(5*time.Second))
+	})
+
+	// Routine explicit PokeNetwork on the SAME Wi-Fi fingerprint must NOT falsely reset backoff!
+	mgr.PokeNetwork("available")
+	time.Sleep(150 * time.Millisecond)
+
+	mgr.mu.Lock()
+	failCount := mgr.p2pFailureCount
+	backoffUntil := mgr.p2pBackoffUntil
+	mgr.mu.Unlock()
+	if failCount != 1 || !backoffUntil.After(time.Now().Add(5*time.Second)) {
+		t.Fatalf("routine same-network PokeNetwork cleared failure backoff: failCount=%d remaining=%v", failCount, time.Until(backoffUntil))
+	}
+	if got := srv.negotiateCount.Load(); got != 1 {
+		t.Fatalf("expected no premature negotiate retry during backoff, got %d", got)
+	}
 }
 
