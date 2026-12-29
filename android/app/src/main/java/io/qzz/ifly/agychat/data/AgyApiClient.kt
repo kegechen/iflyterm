@@ -1297,6 +1297,39 @@ class AgyApiClient(
     }
 
     /**
+     * Synthesizes natural neural speech (MP3 audio bytes) via PC server's POST /api/voice/tts.
+     */
+    fun synthesizeVoiceTts(
+        text: String,
+        voice: String = "zh-CN-XiaoxiaoNeural",
+        rate: String = "+5%",
+        onCallCreated: ((Call) -> Unit)? = null
+    ): ByteArray {
+        val tag = hostTagProvider()
+        val base = requireBaseUrl()
+        val body = JSONObject().apply {
+            put("text", text)
+            put("voice", voice)
+            put("rate", rate)
+        }
+        val req = newReq("$base/api/voice/tts", tag)
+            .header("Accept", "audio/mpeg")
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        val call = client.newCall(req)
+        onCallCreated?.invoke(call)
+        call.execute().use { resp ->
+            if (!resp.isSuccessful) {
+                val err = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
+                throw IOException("TTS HTTP ${resp.code}: ${err.take(120)}")
+            }
+            val bytes = resp.body?.bytes() ?: throw IOException("空音频响应")
+            if (bytes.isEmpty()) throw IOException("空音频响应")
+            return bytes
+        }
+    }
+
+    /**
      * Streams one turn against POST /api/voice/chat over SSE.
      * Caller receives the OkHttp Call handle so Barge-in / hang-up can cancel upstream immediately.
      */
@@ -1306,6 +1339,7 @@ class AgyApiClient(
         text: String,
         focusWtPid: Long = 0L,
         mode: String = "brainstorm",
+        assistantName: String = "9527",
         listener: VoiceChatStreamListener
     ): Call {
         val tag = hostTagProvider()
@@ -1316,6 +1350,7 @@ class AgyApiClient(
             put("text", text)
             if (focusWtPid > 0L) put("focus_wt_pid", focusWtPid)
             put("mode", mode)
+            if (assistantName.isNotBlank()) put("assistant_name", assistantName)
         }
         val req = newReq("$base/api/voice/chat", tag)
             .header("Accept", "text/event-stream")

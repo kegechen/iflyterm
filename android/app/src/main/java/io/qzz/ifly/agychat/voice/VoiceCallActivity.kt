@@ -15,6 +15,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.google.android.material.button.MaterialButton
@@ -28,19 +29,20 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 /**
- * Hands-free & walking voice concierge call screen ("Mini Jarvis").
- *
- * Features:
- * - Large high-contrast controls for walking/in-car glances.
- * - Live streaming partial ASR caption + 1.8s anti-early-send commit buffer bar.
- * - Explicit two-phase pending dispatch confirmation card (UI button in normal mode;
- *   multi-char voice command or media-key double-tap + 3s revoke countdown in hands-free mode).
- * - Hardware headset/steering-wheel media key single-tap (send/barge-in) & double-tap (confirm/revoke).
+ * Hands-free, walking & direct-call voice screen (default codename: 9527, user-customizable).
  */
 class VoiceCallActivity : AppCompatActivity() {
 
+    companion object {
+        const val EXTRA_FOCUS_WT_PID = "focus_wt_pid"
+        const val EXTRA_FOCUS_TITLE = "focus_title"
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
+    private lateinit var headerTitleText: TextView
+    private lateinit var focusSessionBadge: TextView
+    private lateinit var voicePickerBtn: MaterialButton
     private lateinit var modeBrainstormBtn: MaterialButton
     private lateinit var modeHandsfreeBtn: MaterialButton
     private lateinit var statusBadgeText: TextView
@@ -65,6 +67,9 @@ class VoiceCallActivity : AppCompatActivity() {
     private var lastMediaKeyDownAtMs: Long = 0L
     private var pendingSingleTapJob: Job? = null
     private var lastRenderedEntries: List<VoiceSessionService.TranscriptEntry> = emptyList()
+    private var lastRenderedAssistantName: String = ""
+    private var pendingFocusWtPid: Long = 0L
+    private var pendingFocusTitle: String = ""
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -74,13 +79,16 @@ class VoiceCallActivity : AppCompatActivity() {
         if (micOk) {
             startVoiceServiceIfReady()
         } else {
-            Toast.makeText(this, "需要麦克风权限才能启动语音前厅", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "需要麦克风权限才能发起语音通话", Toast.LENGTH_LONG).show()
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        title = "iFlyTerm 语音前厅 (Beta)"
+        pendingFocusWtPid = intent.getLongExtra(EXTRA_FOCUS_WT_PID, 0L)
+        pendingFocusTitle = intent.getStringExtra(EXTRA_FOCUS_TITLE).orEmpty().trim()
+        val assistantName = VoiceModelPluginStore.getAssistantName(this)
+        title = "$assistantName 语音通话"
         supportActionBar?.setDisplayHomeAsUpEnabled(true)
 
         buildUi()
@@ -95,6 +103,34 @@ class VoiceCallActivity : AppCompatActivity() {
 
         if (!VoiceSessionService.isRunning()) {
             requestPermissionsAndStart()
+        } else if (pendingFocusWtPid > 0L) {
+            // Already running: smoothly update bound focus conversation
+            startVoiceServiceIfReady()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val name = VoiceModelPluginStore.getAssistantName(this)
+        val voiceOpt = VoiceModelPluginStore.getTtsVoiceOption(this)
+        headerTitleText.text = "$name 语音通话"
+        voicePickerBtn.text = voiceOpt.shortLabel
+        if (VoiceSessionService.isRunning()) {
+            VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val pid = intent.getLongExtra(EXTRA_FOCUS_WT_PID, 0L)
+        val ttl = intent.getStringExtra(EXTRA_FOCUS_TITLE).orEmpty().trim()
+        if (pid > 0L) {
+            pendingFocusWtPid = pid
+            pendingFocusTitle = ttl
+            if (VoiceSessionService.isRunning()) {
+                startVoiceServiceIfReady()
+            }
         }
     }
 
@@ -151,7 +187,32 @@ class VoiceCallActivity : AppCompatActivity() {
         val mode = VoiceModelPluginStore.getDefaultMode(this)
         VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_START) {
             putExtra(VoiceSessionService.EXTRA_MODE, mode)
+            if (pendingFocusWtPid > 0L) {
+                putExtra(VoiceSessionService.EXTRA_FOCUS_WT_PID, pendingFocusWtPid)
+                putExtra(VoiceSessionService.EXTRA_FOCUS_TITLE, pendingFocusTitle)
+            }
         }
+    }
+
+    private fun showQuickVoicePicker() {
+        val options = VoiceModelPluginStore.TTS_VOICE_OPTIONS
+        val labels = options.map { it.label }.toTypedArray()
+        val curId = VoiceModelPluginStore.getTtsVoice(this)
+        val checked = options.indexOfFirst { it.id == curId }.coerceAtLeast(0)
+        AlertDialog.Builder(this)
+            .setTitle("切换语音播报音色")
+            .setSingleChoiceItems(labels, checked) { dlg, which ->
+                val chosen = options[which]
+                VoiceModelPluginStore.setTtsVoice(this, chosen.id)
+                voicePickerBtn.text = chosen.shortLabel
+                if (VoiceSessionService.isRunning()) {
+                    VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
+                }
+                Toast.makeText(this, "已切换音色：${chosen.shortLabel}", Toast.LENGTH_SHORT).show()
+                dlg.dismiss()
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     private fun buildUi() {
@@ -161,29 +222,49 @@ class VoiceCallActivity : AppCompatActivity() {
             setPadding(dp(14), dp(10), dp(14), dp(16))
         }
 
+        val assistantName = VoiceModelPluginStore.getAssistantName(this)
+        val voiceOpt = VoiceModelPluginStore.getTtsVoiceOption(this)
+
         // Top bar (Theme.AgyChat is NoActionBar)
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(8))
+            setPadding(0, 0, 0, dp(6))
         }
         topBar.addView(MaterialButton(this).apply {
             text = "←"
             setOnClickListener { finish() }
         })
-        topBar.addView(TextView(this).apply {
-            text = "iFlyTerm 语音前厅 (Beta)"
+        headerTitleText = TextView(this).apply {
+            text = "$assistantName 语音通话"
             textSize = 17f
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(dp(8), 0, 0, 0)
-        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            setPadding(dp(8), 0, dp(4), 0)
+        }
+        topBar.addView(headerTitleText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        voicePickerBtn = MaterialButton(this).apply {
+            text = voiceOpt.shortLabel
+            setOnClickListener { showQuickVoicePicker() }
+        }
+        topBar.addView(voicePickerBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            marginEnd = dp(4)
+        })
         topBar.addView(MaterialButton(this).apply {
-            text = "插件设置"
+            text = "设置"
             setOnClickListener {
                 startActivity(Intent(this@VoiceCallActivity, VoicePluginSettingsActivity::class.java))
             }
         })
         root.addView(topBar)
+
+        // Optional focused session badge
+        focusSessionBadge = TextView(this).apply {
+            textSize = 12f
+            visibility = View.GONE
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setBackgroundColor(0x1410B981)
+        }
+        root.addView(focusSessionBadge, lp(bottom = 6))
 
         // Top mode toggle + utilities row
         val modeRow = LinearLayout(this).apply {
@@ -355,6 +436,20 @@ class VoiceCallActivity : AppCompatActivity() {
     private fun observeServiceState() {
         scope.launch {
             VoiceSessionService.state.collectLatest { st ->
+                val activeName = st.assistantName.ifBlank { VoiceModelPluginStore.getAssistantName(this@VoiceCallActivity) }
+                headerTitleText.text = "$activeName 语音通话"
+                if (st.ttsVoiceLabel.isNotBlank()) {
+                    voicePickerBtn.text = st.ttsVoiceLabel
+                }
+
+                if (st.focusWtPid > 0L) {
+                    focusSessionBadge.visibility = View.VISIBLE
+                    val label = st.focusTitle.ifBlank { "会话 #${st.focusWtPid}" }
+                    focusSessionBadge.text = "当前关联会话：$label (PID ${st.focusWtPid})"
+                } else {
+                    focusSessionBadge.visibility = View.GONE
+                }
+
                 val btBadge = if (st.bluetoothScoActive) " · 🎧 蓝牙麦" else ""
                 statusBadgeText.text = "[${st.phase.name}]$btBadge  ${st.statusHint}"
 
@@ -397,15 +492,16 @@ class VoiceCallActivity : AppCompatActivity() {
                     dispatchCard.visibility = View.GONE
                 }
 
-                // Render transcript entries ONLY when entries actually changed (avoids 100ms flicker & scroll hijack).
-                if (st.entries != lastRenderedEntries) {
+                // Render transcript entries ONLY when entries or assistant name changed
+                if (st.entries != lastRenderedEntries || activeName != lastRenderedAssistantName) {
                     lastRenderedEntries = st.entries
+                    lastRenderedAssistantName = activeName
                     transcriptContainer.removeAllViews()
                     for (entry in st.entries) {
                         val tv = TextView(this@VoiceCallActivity).apply {
                             val prefix = when (entry.role) {
                                 "user" -> "你："
-                                "assistant" -> "贾维斯："
+                                "assistant" -> "$activeName："
                                 else -> "· "
                             }
                             text = "$prefix${entry.text}"

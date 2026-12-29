@@ -403,6 +403,8 @@ class MainActivity : AppCompatActivity() {
             loadConversations(showErrors = true)
         }
         binding.btnOpenAuthUrl.setOnClickListener { openAuthInBrowser() }
+        binding.btnVoiceCallMain.setOnClickListener { openMainDirectVoiceCall() }
+        updateVoiceCallMainVisibility()
         binding.btnAddMenu.setOnClickListener { showAddPopoverMenu(it) }
         binding.btnMainMore.setOnClickListener { showMainMoreMenu() }
         binding.btnAttnReview.setOnClickListener { jumpToNextAttentionSession(SessionStateHelper.STATE_NEEDS_REVIEW) }
@@ -1206,6 +1208,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         isActivityResumed = true
+        updateVoiceCallMainVisibility()
         binding.swipeRefresh.isEnabled = true
         updateHostHeaderUi()
         val app = AgyChatApp.instance
@@ -1224,6 +1227,29 @@ class MainActivity : AppCompatActivity() {
         pollJob?.cancel()
         badgeTickerJob?.cancel()
         badgeTickerJob = null
+    }
+
+    private fun updateVoiceCallMainVisibility() {
+        val visible = BuildConfig.IS_VOICE_BETA &&
+            io.qzz.ifly.agychat.voice.VoiceModelPluginStore.hasAnyInstalledPack(this)
+        binding.btnVoiceCallMain.visibility = if (visible) View.VISIBLE else View.GONE
+        if (visible) {
+            val name = io.qzz.ifly.agychat.voice.VoiceModelPluginStore.getAssistantName(this)
+            binding.btnVoiceCallMain.contentDescription = "呼叫 $name"
+        }
+    }
+
+    private fun openMainDirectVoiceCall() {
+        if (!BuildConfig.IS_VOICE_BETA ||
+            !io.qzz.ifly.agychat.voice.VoiceModelPluginStore.hasAnyInstalledPack(this)
+        ) {
+            return
+        }
+        startActivity(
+            Intent(this, io.qzz.ifly.agychat.voice.VoiceCallActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }
+        )
     }
 
     private fun syncListBadgeTicker() {

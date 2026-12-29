@@ -427,6 +427,8 @@ class ChatActivity : AppCompatActivity() {
         binding.btnAttachImage.setOnClickListener { openImagePicker() }
         binding.btnSlashCommands.setOnClickListener { showSlashCommandsSheet() }
         binding.btnMentionSession.setOnClickListener { showMentionSessionSheet() }
+        binding.btnVoiceCall.setOnClickListener { openDirectVoiceCall() }
+        updateVoiceCallButtonVisibility()
         binding.btnAuthPromptAction.setOnClickListener {
             currentAuthPrompt?.let { prompt ->
                 if (prompt.kind == "tui_confirm") {
@@ -2224,9 +2226,39 @@ class ChatActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        updateVoiceCallButtonVisibility()
         if (hasWindowFocus()) {
             consumePendingOAuthReturnIfFocused()
         }
+    }
+
+    private fun updateVoiceCallButtonVisibility() {
+        val visible = BuildConfig.IS_VOICE_BETA &&
+            io.qzz.ifly.agychat.voice.VoiceModelPluginStore.hasAnyInstalledPack(this)
+        binding.btnVoiceCall.visibility = if (visible) View.VISIBLE else View.GONE
+        if (visible) {
+            val name = io.qzz.ifly.agychat.voice.VoiceModelPluginStore.getAssistantName(this)
+            binding.btnVoiceCall.contentDescription = "呼叫 $name"
+        }
+    }
+
+    private fun openDirectVoiceCall() {
+        if (!BuildConfig.IS_VOICE_BETA ||
+            !io.qzz.ifly.agychat.voice.VoiceModelPluginStore.hasAnyInstalledPack(this)
+        ) {
+            return
+        }
+        val intent = Intent(this, io.qzz.ifly.agychat.voice.VoiceCallActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            if (boundPid > 0L) {
+                putExtra(io.qzz.ifly.agychat.voice.VoiceCallActivity.EXTRA_FOCUS_WT_PID, boundPid)
+                putExtra(
+                    io.qzz.ifly.agychat.voice.VoiceCallActivity.EXTRA_FOCUS_TITLE,
+                    binding.tvChatTitle.text?.toString().orEmpty()
+                )
+            }
+        }
+        startActivity(intent)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {

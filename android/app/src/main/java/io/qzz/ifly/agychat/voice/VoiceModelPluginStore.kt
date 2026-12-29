@@ -50,6 +50,26 @@ object VoiceModelPluginStore {
     private const val KEY_EOU_SILENCE_MS = "eou_silence_ms"
     private const val KEY_DEFAULT_MODE = "default_mode"
     private const val KEY_CUSTOM_MANIFEST_URL = "custom_manifest_url"
+    private const val KEY_ASSISTANT_NAME = "assistant_name"
+    private const val KEY_TTS_VOICE = "tts_voice"
+
+    const val DEFAULT_ASSISTANT_NAME = "9527"
+    const val DEFAULT_TTS_VOICE = "zh-CN-XiaoxiaoNeural"
+
+    data class TtsVoiceOption(
+        val id: String,
+        val label: String,
+        val shortLabel: String,
+        val gender: String // "female" | "male"
+    )
+
+    val TTS_VOICE_OPTIONS: List<TtsVoiceOption> = listOf(
+        TtsVoiceOption("zh-CN-XiaoxiaoNeural", "晓晓 · 自然女声（默认）", "女声·晓晓", "female"),
+        TtsVoiceOption("zh-CN-XiaoyiNeural", "晓伊 · 灵动女声", "女声·晓伊", "female"),
+        TtsVoiceOption("zh-CN-YunxiNeural", "云希 · 自然男声", "男声·云希", "male"),
+        TtsVoiceOption("zh-CN-YunjianNeural", "云健 · 沉稳男声", "男声·云健", "male"),
+        TtsVoiceOption("zh-CN-YunyangNeural", "云扬 · 播音男声", "男声·云扬", "male")
+    )
 
     private const val MAX_TAR_EXTRACT_BYTES = 512L * 1024L * 1024L
     private const val MAX_TAR_ENTRIES = 256
@@ -174,6 +194,9 @@ object VoiceModelPluginStore {
         fileName = "silero_vad.onnx",
         officialUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
         mirrorUrls = listOf(
+            "https://gh-proxy.org/https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
+            "https://edgeone.gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
+            "https://cdn.gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
             "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
         ),
         sha256 = "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
@@ -193,6 +216,9 @@ object VoiceModelPluginStore {
                 fileName = "sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2",
                 officialUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2",
                 mirrorUrls = listOf(
+                    "https://gh-proxy.org/https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2",
+                    "https://edgeone.gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2",
+                    "https://cdn.gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2",
                     "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2"
                 ),
                 sha256 = "fa5f63d618e5a01526e275a358bb7772e403f84808a4769fba52cffd8160bf74",
@@ -211,6 +237,9 @@ object VoiceModelPluginStore {
                 fileName = "sherpa-onnx-streaming-zipformer-multi-zh-hans-int8-2023-12-13.tar.bz2",
                 officialUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-multi-zh-hans-int8-2023-12-13.tar.bz2",
                 mirrorUrls = listOf(
+                    "https://gh-proxy.org/https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-multi-zh-hans-int8-2023-12-13.tar.bz2",
+                    "https://edgeone.gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-multi-zh-hans-int8-2023-12-13.tar.bz2",
+                    "https://cdn.gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-multi-zh-hans-int8-2023-12-13.tar.bz2",
                     "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-multi-zh-hans-int8-2023-12-13.tar.bz2"
                 ),
                 sha256 = "1a6a02447bc3e7904ff285e40446ca8f368a951f0c64ae435d389a3592faaea1",
@@ -223,8 +252,8 @@ object VoiceModelPluginStore {
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
             .callTimeout(15, TimeUnit.MINUTES)
             .followRedirects(true)
             .followSslRedirects(false) // Never allow HTTPS -> HTTP downgrade
@@ -245,7 +274,7 @@ object VoiceModelPluginStore {
     }
 
     fun getMirrorPrefix(context: Context): String =
-        prefs(context).getString(KEY_MIRROR_PREFIX, "https://gh-proxy.com/")?.trim().orEmpty()
+        prefs(context).getString(KEY_MIRROR_PREFIX, "https://gh-proxy.org/")?.trim().orEmpty()
 
     fun setMirrorPrefix(context: Context, prefix: String) {
         val clean = prefix.trim()
@@ -253,6 +282,34 @@ object VoiceModelPluginStore {
             throw IllegalArgumentException("镜像加速地址必须使用 https://")
         }
         prefs(context).edit().putString(KEY_MIRROR_PREFIX, clean).apply()
+    }
+
+    fun getAssistantName(context: Context): String {
+        val raw = prefs(context).getString(KEY_ASSISTANT_NAME, DEFAULT_ASSISTANT_NAME)?.trim().orEmpty()
+        return raw.ifEmpty { DEFAULT_ASSISTANT_NAME }
+    }
+
+    fun setAssistantName(context: Context, name: String) {
+        val clean = name.trim()
+            .filter { it >= ' ' && it != '<' && it != '>' && it != '\u007f' }
+            .take(16)
+            .trim()
+        prefs(context).edit().putString(KEY_ASSISTANT_NAME, clean.ifEmpty { DEFAULT_ASSISTANT_NAME }).apply()
+    }
+
+    fun getTtsVoice(context: Context): String {
+        val saved = prefs(context).getString(KEY_TTS_VOICE, DEFAULT_TTS_VOICE)?.trim().orEmpty()
+        return if (TTS_VOICE_OPTIONS.any { it.id == saved }) saved else DEFAULT_TTS_VOICE
+    }
+
+    fun setTtsVoice(context: Context, voiceId: String) {
+        val valid = if (TTS_VOICE_OPTIONS.any { it.id == voiceId }) voiceId else DEFAULT_TTS_VOICE
+        prefs(context).edit().putString(KEY_TTS_VOICE, valid).apply()
+    }
+
+    fun getTtsVoiceOption(context: Context): TtsVoiceOption {
+        val id = getTtsVoice(context)
+        return TTS_VOICE_OPTIONS.firstOrNull { it.id == id } ?: TTS_VOICE_OPTIONS.first()
     }
 
     fun getEouSilenceMs(context: Context): Long =

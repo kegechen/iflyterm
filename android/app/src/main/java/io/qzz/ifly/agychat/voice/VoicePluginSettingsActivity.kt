@@ -5,6 +5,8 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Typeface
+import android.media.AudioAttributes
+import android.media.MediaPlayer
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
@@ -25,10 +27,12 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 /**
  * Dynamic on-demand voice plugin manager.
- * Lets users inspect PC concierge API status, accept the on-device privacy disclosure,
+ * Lets users inspect PC concierge API status, customize assistant codename (default 9527),
+ * switch natural neural TTS voice (default female, switchable to male) & preview audio,
  * download/verify (SHA-256) or uninstall open-source streaming VAD+ASR models, and launch VoiceCallActivity.
  */
 class VoicePluginSettingsActivity : AppCompatActivity() {
@@ -36,6 +40,10 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private lateinit var pcStatusText: TextView
+    private lateinit var personaSummaryText: TextView
+    private lateinit var renameBtn: MaterialButton
+    private lateinit var voiceSelectBtn: MaterialButton
+    private lateinit var previewVoiceBtn: MaterialButton
     private lateinit var pluginStateText: TextView
     private lateinit var progressContainer: LinearLayout
     private lateinit var progressLabel: TextView
@@ -44,9 +52,12 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     private lateinit var launchCallBtn: MaterialButton
     private lateinit var uninstallAllBtn: MaterialButton
 
+    private var previewPlayer: MediaPlayer? = null
+    private var previewTempFile: File? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        title = "语音前厅插件 (Beta)"
+        title = "语音插件设置 (Beta)"
         supportActionBar?.setDisplayHomeAsUpEnabled(true)
 
         val root = LinearLayout(this).apply {
@@ -66,7 +77,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
             setOnClickListener { finish() }
         })
         topBar.addView(TextView(this).apply {
-            text = "语音前厅插件 (Beta)"
+            text = "语音插件设置 (Beta)"
             textSize = 18f
             setTypeface(typeface, Typeface.BOLD)
             setPadding(dp(10), 0, 0, 0)
@@ -75,12 +86,12 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
 
         // Header card
         root.addView(TextView(this).apply {
-            text = "端侧开源听说 + PC 端可插拔前厅 (DeepSeek / Ollama)"
+            text = "端侧开源听写 + 自然神经语音播报 + PC 端可插拔大脑"
             textSize = 15f
             setTypeface(typeface, Typeface.BOLD)
         })
         root.addView(TextView(this).apply {
-            text = "默认零模型占用、零后台常驻；按需下载 SHA-256 校验通过的开源流式模型后即可戴耳机散步聊架构、开车免手查进度。"
+            text = "默认零模型占用、零界面图标干扰；安装端侧模型后，聊天输入框与首页顶栏会自动出现一键拨号通话按钮。覆盖更新版本不会删除已下载的模型包。"
             textSize = 12.5f
             alpha = 0.78f
             setPadding(0, dp(4), 0, dp(12))
@@ -88,7 +99,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
 
         // PC status box
         pcStatusText = TextView(this).apply {
-            text = "正在检测 PC 端语音前厅状态..."
+            text = "正在检测 PC 端语音接口状态..."
             textSize = 13f
             setPadding(dp(12), dp(10), dp(12), dp(10))
             setBackgroundColor(0x142563EB)
@@ -108,12 +119,53 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         root.addView(MaterialButton(this).apply {
             text = "复制 PC 端启动命令（自动读本机 Agent 配置）"
             setOnClickListener {
-                val cmd = "iflyterm web --port 7691 --allow-lan --voice-from-agent auto"
+                val cmd = "iflyterm web --voice-from-agent auto"
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("iflyterm-voice-cmd", cmd))
                 Toast.makeText(this@VoicePluginSettingsActivity, "已复制命令（无明文 Key）", Toast.LENGTH_SHORT).show()
             }
         }, lp(top = 6))
+
+        // Assistant Name & Natural Neural TTS Voice Card
+        root.addView(TextView(this).apply {
+            text = "助手代号与播报音色（Edge 神经语音）"
+            textSize = 14f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, dp(14), 0, dp(6))
+        })
+        val personaCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setBackgroundColor(0x1064748B)
+        }
+        personaSummaryText = TextView(this).apply {
+            textSize = 13f
+            setPadding(0, 0, 0, dp(8))
+        }
+        personaCard.addView(personaSummaryText)
+
+        val personaBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        renameBtn = MaterialButton(this).apply {
+            text = "修改助手名字"
+            setOnClickListener { showRenameDialog() }
+        }
+        voiceSelectBtn = MaterialButton(this).apply {
+            text = "切换女声/男声"
+            setOnClickListener { showVoiceSelectDialog() }
+        }
+        personaBtnRow.addView(renameBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
+        personaBtnRow.addView(voiceSelectBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(4) })
+        personaCard.addView(personaBtnRow)
+
+        previewVoiceBtn = MaterialButton(this).apply {
+            text = "🔊 试听当前自然人声"
+            setOnClickListener { previewSelectedVoice() }
+        }
+        personaCard.addView(previewVoiceBtn, lp(top = 6))
+        root.addView(personaCard)
 
         // Plugin state summary
         pluginStateText = TextView(this).apply {
@@ -139,7 +191,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
 
         // Launch button
         launchCallBtn = MaterialButton(this).apply {
-            text = "🎙 打开语音前厅对话（简版贾维斯）"
+            text = "📞 立即发起语音通话"
             isEnabled = false
             setOnClickListener {
                 startActivity(Intent(this@VoicePluginSettingsActivity, VoiceCallActivity::class.java))
@@ -177,7 +229,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
             setOnClickListener {
                 AlertDialog.Builder(this@VoicePluginSettingsActivity)
                     .setTitle("卸载语音插件模型")
-                    .setMessage("将停止语音服务并删除手机端所有已下载的开源模型文件，随时可重新下载。")
+                    .setMessage("将停止语音服务并删除手机端所有已下载的开源模型文件，同时隐藏输入框的通话按钮；随时可重新下载。")
                     .setPositiveButton("卸载") { _, _ ->
                         VoiceSessionService.sendCommand(this@VoicePluginSettingsActivity, VoiceSessionService.ACTION_STOP)
                         VoiceModelPluginStore.cancelBackgroundInstall()
@@ -205,9 +257,21 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        // Keep VoiceModelPluginStore background download running even if user navigates away!
+        releasePreviewPlayer()
         scope.cancel()
         super.onDestroy()
+    }
+
+    private fun releasePreviewPlayer() {
+        runCatching {
+            previewPlayer?.let {
+                if (it.isPlaying) it.stop()
+                it.release()
+            }
+        }
+        previewPlayer = null
+        runCatching { previewTempFile?.delete() }
+        previewTempFile = null
     }
 
     private fun isActivityAlive(): Boolean = !isFinishing && !isDestroyed
@@ -238,7 +302,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                     progressContainer.visibility = View.GONE
                     if (st.completedPackId.isNotEmpty()) {
                         VoiceModelPluginStore.clearInstallFeedback()
-                        Toast.makeText(this@VoicePluginSettingsActivity, "✅ 模型校验并安装完成", Toast.LENGTH_LONG).show()
+                        Toast.makeText(this@VoicePluginSettingsActivity, "✅ 模型校验并安装完成，输入框通话按钮已解锁", Toast.LENGTH_LONG).show()
                     } else if (st.errorMessage.isNotEmpty()) {
                         val errMsg = st.errorMessage
                         VoiceModelPluginStore.clearInstallFeedback()
@@ -253,6 +317,130 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                     if (stateTransition || st.completedPackId.isNotEmpty() || st.errorMessage.isNotEmpty()) {
                         refreshUi()
                     }
+                }
+            }
+        }
+    }
+
+    private fun showRenameDialog() {
+        val current = VoiceModelPluginStore.getAssistantName(this)
+        val input = EditText(this).apply {
+            setText(current)
+            hint = "默认 9527（最多 16 字，留空恢复默认）"
+            setSelection(text.length)
+        }
+        if (!isActivityAlive()) return
+        AlertDialog.Builder(this)
+            .setTitle("自定义语音助手代号/名字")
+            .setMessage("对话界面、通知栏与语音自我介绍都会使用这个名字。")
+            .setView(input)
+            .setPositiveButton("保存") { _, _ ->
+                VoiceModelPluginStore.setAssistantName(this, input.text.toString())
+                if (VoiceSessionService.isRunning()) {
+                    VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
+                }
+                refreshUi()
+                Toast.makeText(this, "已设为：${VoiceModelPluginStore.getAssistantName(this)}", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("恢复 9527") { _, _ ->
+                VoiceModelPluginStore.setAssistantName(this, VoiceModelPluginStore.DEFAULT_ASSISTANT_NAME)
+                if (VoiceSessionService.isRunning()) {
+                    VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
+                }
+                refreshUi()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun showVoiceSelectDialog() {
+        val options = VoiceModelPluginStore.TTS_VOICE_OPTIONS
+        val labels = options.map { it.label }.toTypedArray()
+        val curId = VoiceModelPluginStore.getTtsVoice(this)
+        val checked = options.indexOfFirst { it.id == curId }.coerceAtLeast(0)
+        if (!isActivityAlive()) return
+        AlertDialog.Builder(this)
+            .setTitle("选择播报音色（默认女声）")
+            .setSingleChoiceItems(labels, checked) { dlg, which ->
+                val chosen = options[which]
+                VoiceModelPluginStore.setTtsVoice(this, chosen.id)
+                if (VoiceSessionService.isRunning()) {
+                    VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
+                }
+                refreshUi()
+                Toast.makeText(this, "已切换为 ${chosen.shortLabel}", Toast.LENGTH_SHORT).show()
+                dlg.dismiss()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun previewSelectedVoice() {
+        val name = VoiceModelPluginStore.getAssistantName(this)
+        val voiceOpt = VoiceModelPluginStore.getTtsVoiceOption(this)
+        previewVoiceBtn.isEnabled = false
+        previewVoiceBtn.text = "正在合成试听语音..."
+        scope.launch {
+            val bytes = withContext(Dispatchers.IO) {
+                runCatching {
+                    AgyChatApp.instance.api.synthesizeVoiceTts(
+                        text = "你好，我是$name，现在可以直接自然对话了，有什么想法随时说。",
+                        voice = voiceOpt.id,
+                        rate = "+5%"
+                    )
+                }
+            }
+            if (!isActivityAlive()) return@launch
+            previewVoiceBtn.isEnabled = true
+            previewVoiceBtn.text = "🔊 试听当前自然人声"
+            bytes.onFailure { e ->
+                Toast.makeText(this@VoicePluginSettingsActivity, "试听失败：${e.message ?: "请检查电脑端连接"}", Toast.LENGTH_LONG).show()
+            }.onSuccess { mp3 ->
+                releasePreviewPlayer()
+                val prepared = withContext(Dispatchers.IO) {
+                    var localMp: MediaPlayer? = null
+                    var tmpFile: File? = null
+                    try {
+                        val f = File(cacheDir, "voice_preview_${System.currentTimeMillis()}.mp3")
+                        f.writeBytes(mp3)
+                        tmpFile = f
+                        val mp = MediaPlayer()
+                        localMp = mp
+                        mp.apply {
+                            setAudioAttributes(
+                                AudioAttributes.Builder()
+                                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                    .build()
+                            )
+                            setDataSource(f.absolutePath)
+                            prepare()
+                        }
+                        Result.success(Pair(mp, f))
+                    } catch (e: Throwable) {
+                        runCatching { localMp?.release() }
+                        runCatching { tmpFile?.delete() }
+                        Result.failure(e)
+                    }
+                }
+                if (!isActivityAlive()) {
+                    prepared.onSuccess { (mp, f) ->
+                        runCatching { mp.release() }
+                        runCatching { f.delete() }
+                    }
+                    return@launch
+                }
+                prepared.onFailure { e ->
+                    Toast.makeText(this@VoicePluginSettingsActivity, "播放试听失败：${e.message}", Toast.LENGTH_SHORT).show()
+                }.onSuccess { (mp, f) ->
+                    previewTempFile = f
+                    previewPlayer = mp
+                    mp.setOnCompletionListener { releasePreviewPlayer() }
+                    mp.setOnErrorListener { _, _, _ ->
+                        releasePreviewPlayer()
+                        true
+                    }
+                    mp.start()
                 }
             }
         }
@@ -319,9 +507,9 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                     val st = AgyChatApp.instance.api.fetchVoiceStatus()
                     if (st.enabled) {
                         val prov = if (st.provider.isNotBlank()) " · 来源：${st.provider}" else ""
-                        "✅ PC 端语音前厅已就绪\n模型：${st.model}$prov · 协议：${st.apiFormat} · 目标：${st.apiBaseHost}"
+                        "✅ PC 端语音大脑已就绪\n模型：${st.model}$prov · 协议：${st.apiFormat} · 目标：${st.apiBaseHost}"
                     } else {
-                        "⚠ PC 端尚未启用语音前厅\n可点击上方「⚡ 一键导入电脑 Agent 配置」直接同步 pi / Claude / Codex 配置。"
+                        "⚠ PC 端尚未配置语音模型\n可点击上方「⚡ 一键导入电脑 Agent 配置」直接同步 pi / Claude / Codex 配置。"
                     }
                 }.getOrElse { e ->
                     "⚠ 暂未连接到 PC 端（${e.message ?: "请先配对并连接主机"}）\n端侧开源模型仍可提前下载安装。"
@@ -333,6 +521,10 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     }
 
     private fun refreshUi() {
+        val assistantName = VoiceModelPluginStore.getAssistantName(this)
+        val voiceOpt = VoiceModelPluginStore.getTtsVoiceOption(this)
+        personaSummaryText.text = "当前助手名字：$assistantName\n当前播报音色：${voiceOpt.label}"
+
         val activeId = VoiceModelPluginStore.getActivePackId(this)
         val installedIds = VoiceModelPluginStore.installedPackIds(this)
         val hasInstalled = VoiceModelPluginStore.hasAnyInstalledPack(this)
@@ -340,11 +532,12 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         val silenceSec = VoiceModelPluginStore.getEouSilenceMs(this) / 1000.0
 
         pluginStateText.text = if (hasInstalled) {
-            String.format("插件状态：已安装（占用 %.1f MB · 思考停顿 %.1fs）", diskMB, silenceSec)
+            String.format("插件状态：已安装（占用 %.1f MB · 思考停顿 %.1fs · 聊天输入框已显示通话按钮）", diskMB, silenceSec)
         } else {
-            "插件状态：未安装（0 MB 占用，尚未启用麦克风）"
+            "插件状态：未安装（0 MB 占用 · 输入框隐藏通话按钮，下载后自动显示）"
         }
         val installing = VoiceModelPluginStore.installState.value.active
+        launchCallBtn.text = "📞 立即呼叫 $assistantName"
         launchCallBtn.isEnabled = hasInstalled && !installing
         uninstallAllBtn.visibility = if (hasInstalled || diskMB > 0.1) View.VISIBLE else View.GONE
 
@@ -399,10 +592,10 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         }
         if (!isActivityAlive()) return
         AlertDialog.Builder(this)
-            .setTitle("语音前厅隐私与数据说明")
+            .setTitle("语音插件隐私与数据说明")
             .setMessage(
                 "您的语音录音全程在手机端侧离线识别，原始音频不会上传至任何服务器；\n\n" +
-                    "仅转写后的文字与受控工作区摘要会经由您的 iFlyTerm 加密通道发往您在 PC 端自行配置的 LLM 服务商（如 DeepSeek 或本机 Ollama）。\n\n" +
+                    "仅转写后的文字与受控工作区摘要会经由您的 iFlyTerm 加密通道发往您在 PC 端自行配置的 LLM 服务商（如 DeepSeek 或本机 Ollama），自然播报语音经由电脑端合成后加密回传。\n\n" +
                     "模型包将通过 HTTPS 下载并强制通过 SHA-256 完整性校验。"
             )
             .setPositiveButton("已知晓，开始下载") { _, _ ->
@@ -420,7 +613,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     private fun showMirrorDialog() {
         val input = EditText(this).apply {
             setText(VoiceModelPluginStore.getMirrorPrefix(this@VoicePluginSettingsActivity))
-            hint = "https://gh-proxy.com/ （留空直连 GitHub）"
+            hint = "https://gh-proxy.org/ （留空直连 GitHub）"
         }
         if (!isActivityAlive()) return
         AlertDialog.Builder(this)

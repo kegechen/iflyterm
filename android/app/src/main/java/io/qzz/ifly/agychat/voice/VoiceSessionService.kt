@@ -14,10 +14,12 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
@@ -34,32 +36,44 @@ import io.qzz.ifly.agychat.R
 import io.qzz.ifly.agychat.data.SoundEffectManager
 import io.qzz.ifly.agychat.data.VoiceChatStreamListener
 import io.qzz.ifly.agychat.data.VoicePendingDispatch
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
+import java.io.File
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Foreground microphone service powering hands-free / walking voice concierge sessions.
+ * Foreground microphone service powering hands-free / walking / direct-call voice sessions.
  *
- * Key invariants (aligned with v2 design):
+ * Key invariants:
  * - Started ONLY from foreground UI after RECORD_AUDIO permission is granted (Android 15 compliant).
  * - Keeps AgyChatApp bridge alive during screen-off via setVoiceSessionActive(true).
  * - Suppresses SoundEffectManager during active calls to prevent AudioFocus collisions.
  * - Uses 3-layer anti-early-send EOU + Barge-in interruption + 4s-pinged SSE + turn_id retry.
+ * - Natural speech playback powered by Microsoft Edge Neural TTS via PC server (/api/voice/tts)
+ *   with pipelined sentence pre-fetching, instant Barge-in stop, and Android TTS fallback.
  * - Never auto-confirms dispatches; hands-free voice confirmation enforces multi-char short-code
  *   matching + 3s revocable countdown.
  */
@@ -87,6 +101,10 @@ class VoiceSessionService : Service() {
         val running: Boolean = false,
         val phase: Phase = Phase.IDLE,
         val mode: String = "brainstorm", // "brainstorm" | "handsfree"
+        val assistantName: String = VoiceModelPluginStore.DEFAULT_ASSISTANT_NAME,
+        val ttsVoiceLabel: String = "女声·晓晓",
+        val focusWtPid: Long = 0L,
+        val focusTitle: String = "",
         val voiceSessionId: String = "",
         val livePartialText: String = "",
         val statusHint: String = "未启动",
@@ -99,6 +117,14 @@ class VoiceSessionService : Service() {
         val lastFailedTurnId: String = ""
     )
 
+    private data class TtsQueueItem(
+        val gen: Long,
+        val text: String,
+        val voiceId: String,
+        val audioDeferred: Deferred<ByteArray?>,
+        val activeCall: AtomicReference<Call?>
+    )
+
     companion object {
         private const val CHANNEL_ID = "iflyterm_voice_session"
         private const val NOTIF_ID = 4901
@@ -108,12 +134,15 @@ class VoiceSessionService : Service() {
         const val ACTION_TOGGLE_PAUSE = "io.qzz.ifly.agychat.voice.TOGGLE_PAUSE"
         const val ACTION_SEND_NOW = "io.qzz.ifly.agychat.voice.SEND_NOW"
         const val ACTION_SET_MODE = "io.qzz.ifly.agychat.voice.SET_MODE"
+        const val ACTION_REFRESH_PREFS = "io.qzz.ifly.agychat.voice.REFRESH_PREFS"
         const val ACTION_RESET_SESSION = "io.qzz.ifly.agychat.voice.RESET_SESSION"
         const val ACTION_CONFIRM_DISPATCH = "io.qzz.ifly.agychat.voice.CONFIRM_DISPATCH"
         const val ACTION_CANCEL_DISPATCH = "io.qzz.ifly.agychat.voice.CANCEL_DISPATCH"
         const val ACTION_RETRY_FAILED_TURN = "io.qzz.ifly.agychat.voice.RETRY_FAILED"
         const val ACTION_HARDWARE_DOUBLE_TAP = "io.qzz.ifly.agychat.voice.HW_DOUBLE_TAP"
         const val EXTRA_MODE = "mode"
+        const val EXTRA_FOCUS_WT_PID = "focus_wt_pid"
+        const val EXTRA_FOCUS_TITLE = "focus_title"
         const val EXTRA_ENQUEUE_IF_BUSY = "enqueue_if_busy"
 
         private val _state = MutableStateFlow(UiState())
@@ -132,7 +161,7 @@ class VoiceSessionService : Service() {
                         it.copy(
                             running = false,
                             phase = Phase.ERROR,
-                            statusHint = "缺少麦克风权限，无法启动语音前厅"
+                            statusHint = "缺少麦克风权限，无法启动语音通话"
                         )
                     }
                     return
@@ -152,6 +181,7 @@ class VoiceSessionService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var initJob: Job? = null
+    private var ttsWorkerJob: Job? = null
     private var engine: VoicePluginEngine? = null
     private var audioRecord: AudioRecord? = null
     private var aec: AcousticEchoCanceler? = null
@@ -160,10 +190,23 @@ class VoiceSessionService : Service() {
     private val recording = AtomicBoolean(false)
     private val stopping = AtomicBoolean(false)
 
+    // Natural neural TTS pipeline + system TTS fallback
+    private val ttsLock = Any()
+    private val playerLock = Any()
+    private val ttsPrefetchSemaphore = Semaphore(2)
+    private var ttsChannel = Channel<TtsQueueItem>(Channel.UNLIMITED)
+    private val inFlightTtsItems = ConcurrentHashMap.newKeySet<TtsQueueItem>()
+    private var activePlayer: MediaPlayer? = null
+    private var activePlayerDone: CompletableDeferred<Boolean>? = null
+    private val ttsSeq = AtomicLong(0L)
+
     private var tts: TextToSpeech? = null
     private val ttsReady = AtomicBoolean(false)
+    private val fallbackUtteranceWaiters = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
+
     private val ttsPendingUtterances = AtomicInteger(0)
     private val ttsGeneration = AtomicLong(0L)
+    private val sseTurnDone = AtomicBoolean(true)
     private val sentenceChunker = SpokenSentenceChunker()
 
     private var audioManager: AudioManager? = null
@@ -175,6 +218,10 @@ class VoiceSessionService : Service() {
     private var revokeCountdownJob: Job? = null
     private var voiceSessionId: String = "v_" + UUID.randomUUID().toString().replace("-", "").take(12)
     private var currentMode: String = "brainstorm"
+    @Volatile
+    private var focusWtPid: Long = 0L
+    @Volatile
+    private var focusTitle: String = ""
 
     // EOU tracking accessed on audio thread
     @Volatile
@@ -194,6 +241,14 @@ class VoiceSessionService : Service() {
             if (intent?.action != AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED) return
             val st = intent.getIntExtra(AudioManager.EXTRA_SCO_AUDIO_STATE, -1)
             val connected = st == AudioManager.SCO_AUDIO_STATE_CONNECTED
+            if (st == AudioManager.SCO_AUDIO_STATE_DISCONNECTED) {
+                audioManager?.let { am ->
+                    runCatching {
+                        am.isBluetoothScoOn = false
+                        am.mode = AudioManager.MODE_NORMAL
+                    }
+                }
+            }
             updateState { it.copy(bluetoothScoActive = connected) }
         }
     }
@@ -204,12 +259,17 @@ class VoiceSessionService : Service() {
         super.onCreate()
         audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         currentMode = VoiceModelPluginStore.getDefaultMode(this)
-        initTts()
+        initSystemTtsFallback()
+        startTtsPlaybackWorker()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_START -> handleStart(intent.getStringExtra(EXTRA_MODE))
+            ACTION_START -> handleStart(
+                requestedMode = intent.getStringExtra(EXTRA_MODE),
+                requestedFocusPid = intent.getLongExtra(EXTRA_FOCUS_WT_PID, 0L),
+                requestedFocusTitle = intent.getStringExtra(EXTRA_FOCUS_TITLE).orEmpty()
+            )
             ACTION_STOP -> stopSessionAndSelf()
             ACTION_TOGGLE_PAUSE -> handleTogglePause()
             ACTION_SEND_NOW -> handleManualSendNow()
@@ -224,6 +284,22 @@ class VoiceSessionService : Service() {
                     )
                 }
             }
+            ACTION_REFRESH_PREFS -> {
+                val name = VoiceModelPluginStore.getAssistantName(this)
+                val voiceOpt = VoiceModelPluginStore.getTtsVoiceOption(this)
+                val cur = _state.value
+                val changed = cur.assistantName != name || cur.ttsVoiceLabel != voiceOpt.shortLabel
+                if (changed) {
+                    updateState {
+                        it.copy(
+                            assistantName = name,
+                            ttsVoiceLabel = voiceOpt.shortLabel,
+                            statusHint = "已更新设置：$name · ${voiceOpt.shortLabel}"
+                        )
+                    }
+                    updateNotification("与 $name 通话中")
+                }
+            }
             ACTION_RESET_SESSION -> handleResetSession()
             ACTION_CONFIRM_DISPATCH -> {
                 val enqueue = intent.getBooleanExtra(EXTRA_ENQUEUE_IF_BUSY, false)
@@ -236,15 +312,13 @@ class VoiceSessionService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun handleStart(requestedMode: String?) {
+    private fun handleStart(requestedMode: String?, requestedFocusPid: Long, requestedFocusTitle: String) {
         if (!hasRecordAudioPermission()) {
-            // Android 8+/15 requires startForeground() when launched via startForegroundService;
-            // sendCommand already guards this, and if still invoked defensively we fail cleanly without FGS crash.
             updateState {
                 it.copy(
                     running = false,
                     phase = Phase.ERROR,
-                    statusHint = "缺少麦克风权限，无法启动语音前厅"
+                    statusHint = "缺少麦克风权限，无法启动语音通话"
                 )
             }
             stopSelf()
@@ -253,15 +327,31 @@ class VoiceSessionService : Service() {
         if (requestedMode != null) {
             currentMode = if (requestedMode == "handsfree") "handsfree" else "brainstorm"
         }
+        if (requestedFocusPid > 0L) {
+            focusWtPid = requestedFocusPid
+            focusTitle = requestedFocusTitle.trim()
+        }
+        val assistantName = VoiceModelPluginStore.getAssistantName(this)
+        val voiceOpt = VoiceModelPluginStore.getTtsVoiceOption(this)
 
-        val notif = buildNotification("正在加载端侧开源语音引擎...")
+        val notif = buildNotification("正在连接 $assistantName...")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
         } else {
             startForeground(NOTIF_ID, notif)
         }
 
-        if (_state.value.running) return
+        if (_state.value.running) {
+            updateState {
+                it.copy(
+                    assistantName = assistantName,
+                    ttsVoiceLabel = voiceOpt.shortLabel,
+                    focusWtPid = focusWtPid,
+                    focusTitle = focusTitle
+                )
+            }
+            return
+        }
         stopping.set(false)
 
         AgyChatApp.instance.setVoiceSessionActive(true)
@@ -271,8 +361,12 @@ class VoiceSessionService : Service() {
                 running = true,
                 phase = Phase.INITIALIZING,
                 mode = currentMode,
+                assistantName = assistantName,
+                ttsVoiceLabel = voiceOpt.shortLabel,
+                focusWtPid = focusWtPid,
+                focusTitle = focusTitle,
                 voiceSessionId = voiceSessionId,
-                statusHint = "正在初始化端侧流式语音引擎..."
+                statusHint = "正在唤醒 $assistantName..."
             )
         }
 
@@ -285,7 +379,7 @@ class VoiceSessionService : Service() {
                 }
                 val packId = VoiceModelPluginStore.getActivePackId(this@VoiceSessionService)
                 val files = VoiceModelPluginStore.resolveInstalledFiles(this@VoiceSessionService, packId)
-                    ?: throw IllegalStateException("尚未安装端侧语音模型包，请先在插件管理页下载")
+                    ?: throw IllegalStateException("尚未安装端侧语音模型包，请先在插件设置中下载")
 
                 val eng = VoicePluginProvider.createEngine()
                 eng.initialize(files, 16000)
@@ -296,21 +390,20 @@ class VoiceSessionService : Service() {
                 }
                 engine = eng
 
-                // Check PC concierge status early (non-fatal warning if temporarily unreachable)
                 val statusHint = runCatching {
                     val st = AgyChatApp.instance.api.fetchVoiceStatus()
                     if (!st.enabled) {
-                        "PC 端未配置语音 API，请在电脑端配置 IFLYTERM_VOICE_API_KEY 或 --voice-api-base"
+                        "PC 端未配置语音 API，请在插件设置一键导入 Agent 配置"
                     } else {
-                        "已连接前厅 (${st.model})，请直接说话"
+                        "$assistantName 已就绪 (${st.model})，请直接说话"
                     }
-                }.getOrElse { "聆听中（等待连接电脑端前厅）" }
+                }.getOrElse { "聆听中（等待连接电脑端）" }
 
                 if (!isActive || !_state.value.running || stopping.get()) {
                     return@launch
                 }
 
-                setupBluetoothAudioIfAvailable()
+                setupBluetoothAudioIfConnected()
                 startAudioCaptureLoop()
                 updateState {
                     it.copy(
@@ -318,7 +411,7 @@ class VoiceSessionService : Service() {
                         statusHint = statusHint
                     )
                 }
-                updateNotification("聆听中 · ${if (currentMode == "handsfree") "开车免手" else "散步聊架构"}")
+                updateNotification("与 $assistantName 通话中 · ${if (currentMode == "handsfree") "开车免手" else "散步聊架构"}")
             } catch (t: Throwable) {
                 if (!isActive || stopping.get()) {
                     runCatching { created?.release() }
@@ -373,7 +466,6 @@ class VoiceSessionService : Service() {
     private fun handleManualSendNow() {
         val cur = _state.value.phase
         if (cur == Phase.SPEAKING || cur == Phase.THINKING) {
-            // Tap while speaking/thinking acts as instant Barge-in
             interruptPlaybackAndUpstream()
             engine?.resetUtterance()
             updateState {
@@ -405,7 +497,7 @@ class VoiceSessionService : Service() {
                 pendingDispatch = null,
                 revokeCountdownMs = 0L,
                 livePartialText = "",
-                statusHint = "已开启全新前厅话题"
+                statusHint = "已开启全新话题"
             )
         }
     }
@@ -465,11 +557,11 @@ class VoiceSessionService : Service() {
                 val eng = engine ?: continue
 
                 if (phase == Phase.SPEAKING) {
-                    // Barge-in detection while TTS is speaking
+                    // Barge-in detection while speaking (require 4 consecutive speech frames to resist speaker echo)
                     val speech = eng.detectSpeechOnly(samples)
                     if (speech) {
                         bargeInSpeechFrames++
-                        if (bargeInSpeechFrames >= 3) {
+                        if (bargeInSpeechFrames >= 4) {
                             bargeInSpeechFrames = 0
                             interruptPlaybackAndUpstream()
                             eng.resetUtterance()
@@ -512,7 +604,6 @@ class VoiceSessionService : Service() {
                 if (feed.speechDetected || textChanged) {
                     lastSpeechAtMs = now
                     if (bufferStartedAtMs != 0L) {
-                        // Seamless continuation: speaker resumed during 1.8s buffer!
                         bufferStartedAtMs = 0L
                         updateState {
                             it.copy(
@@ -528,7 +619,6 @@ class VoiceSessionService : Service() {
                     updateState { it.copy(livePartialText = feed.partialText) }
                 }
 
-                // Manual instant send or explicit voice tail trigger
                 val manualTail = currentMode == "brainstorm" && VoiceTurnController.hasManualSendTail(latestPartial)
                 if ((forceSendRequested || manualTail) && latestPartial.isNotBlank()) {
                     forceSendRequested = false
@@ -598,15 +688,19 @@ class VoiceSessionService : Service() {
     private fun sendTurnToConcierge(text: String, turnId: String, allowAutoRetry: Boolean) {
         interruptPlaybackAndUpstream()
         sentenceChunker.clear()
+        val turnGen = ttsGeneration.get()
+        sseTurnDone.set(false)
+        val assistantName = VoiceModelPluginStore.getAssistantName(this)
         updateState {
             it.copy(
                 phase = Phase.THINKING,
-                statusHint = "前厅思考中...",
+                assistantName = assistantName,
+                statusHint = "$assistantName 思考中...",
                 lastFailedTurnText = "",
                 lastFailedTurnId = ""
             )
         }
-        updateNotification("思考中...")
+        updateNotification("$assistantName 思考中...")
 
         val assistantEntryId = "a_$turnId"
         val accumulated = StringBuilder()
@@ -615,42 +709,64 @@ class VoiceSessionService : Service() {
             voiceSessionId = voiceSessionId,
             turnId = turnId,
             text = text,
+            focusWtPid = focusWtPid,
             mode = currentMode,
+            assistantName = assistantName,
             listener = object : VoiceChatStreamListener {
                 override fun onToolStatus(tool: String, message: String) {
+                    if (turnGen != ttsGeneration.get() || stopping.get()) return
                     updateState { it.copy(statusHint = message.ifBlank { "正在查询电脑状态..." }) }
                 }
 
                 override fun onDelta(delta: String) {
+                    if (turnGen != ttsGeneration.get() || stopping.get()) return
                     accumulated.append(delta)
                     upsertAssistantEntry(assistantEntryId, accumulated.toString())
                     val sentences = sentenceChunker.push(delta)
                     if (sentences.isNotEmpty()) {
-                        updateState { it.copy(phase = Phase.SPEAKING, statusHint = "播报中（开口可随时打断）") }
-                        updateNotification("播报中...")
-                        for (s in sentences) enqueueTtsSentence(s)
+                        var enqueuedAny = false
+                        for (s in sentences) {
+                            if (enqueueTtsSentence(s, turnGen)) enqueuedAny = true
+                        }
+                        if (enqueuedAny && turnGen == ttsGeneration.get() && !stopping.get()) {
+                            updateState { it.copy(phase = Phase.SPEAKING, statusHint = "$assistantName 播报中（开口可随时打断）") }
+                            updateNotification("$assistantName 播报中...")
+                        }
                     }
                 }
 
                 override fun onPendingDispatch(draft: VoicePendingDispatch) {
+                    if (turnGen != ttsGeneration.get() || stopping.get()) return
                     updateState { it.copy(pendingDispatch = draft) }
                 }
 
                 override fun onDone(fullText: String) {
+                    if (turnGen != ttsGeneration.get() || stopping.get()) return
                     val tail = sentenceChunker.flush()
                     if (tail.isNotEmpty()) {
-                        updateState { it.copy(phase = Phase.SPEAKING, statusHint = "播报中（开口可随时打断）") }
-                        enqueueTtsSentence(tail)
+                        if (enqueueTtsSentence(tail, turnGen) && turnGen == ttsGeneration.get() && !stopping.get()) {
+                            updateState { it.copy(phase = Phase.SPEAKING, statusHint = "$assistantName 播报中（开口可随时打断）") }
+                        }
                     }
                     if (fullText.isNotBlank()) {
                         upsertAssistantEntry(assistantEntryId, fullText)
                     }
-                    if (ttsPendingUtterances.get() <= 0) {
+                    val shouldReturnListening = synchronized(ttsLock) {
+                        if (turnGen != ttsGeneration.get() || stopping.get()) {
+                            false
+                        } else {
+                            sseTurnDone.set(true)
+                            ttsPendingUtterances.get() <= 0
+                        }
+                    }
+                    if (shouldReturnListening) {
                         enterListeningAfterTurn()
                     }
                 }
 
                 override fun onError(message: String) {
+                    if (turnGen != ttsGeneration.get() || stopping.get()) return
+                    sseTurnDone.set(true)
                     val shouldRetry = allowAutoRetry &&
                         currentMode == "handsfree" &&
                         accumulated.isEmpty() &&
@@ -658,13 +774,13 @@ class VoiceSessionService : Service() {
                     if (shouldRetry) {
                         serviceScope.launch {
                             delay(600)
-                            if (_state.value.running) {
+                            if (_state.value.running && turnGen == ttsGeneration.get()) {
                                 sendTurnToConcierge(text, turnId, allowAutoRetry = false)
                             }
                         }
                         return
                     }
-                    appendEntry("system", "前厅请求失败：$message")
+                    appendEntry("system", "请求失败：$message")
                     updateState {
                         it.copy(
                             phase = Phase.LISTENING,
@@ -690,13 +806,10 @@ class VoiceSessionService : Service() {
     private fun startHandsfreeRevokeCountdown(draft: VoicePendingDispatch) {
         cancelRevokeCountdown()
         revokeListeningArmed = false
-        // Avoid saying any cancel keyword in TTS prompt AND wait until announcement finishes
-        // before arming voice-cancel listening so speaker echo never self-cancels dispatch.
         speakQuickPrompt("即将派发给 ${draft.targetShortCode}，三秒倒计时开始。")
         revokeCountdownJob = serviceScope.launch {
-            // Wait up to 2.4s for the short TTS prompt to finish before arming mic cancel detection.
             var waited = 0L
-            while (ttsPendingUtterances.get() > 0 && waited < 2400L) {
+            while (ttsPendingUtterances.get() > 0 && waited < 4000L) {
                 delay(100)
                 waited += 100
             }
@@ -780,47 +893,172 @@ class VoiceSessionService : Service() {
         revokeCountdownJob = null
     }
 
-    private fun initTts() {
-        tts = TextToSpeech(this) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                tts?.language = Locale.SIMPLIFIED_CHINESE
-                tts?.setSpeechRate(1.12f)
-                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(utteranceId: String?) = Unit
-                    override fun onDone(utteranceId: String?) {
-                        onOneTtsFinished(utteranceId)
+    // --- Natural Neural TTS Playback Pipeline (Edge Neural TTS primary + System TTS fallback) ---
+
+    private fun startTtsPlaybackWorker() {
+        ttsWorkerJob?.cancel()
+        ttsWorkerJob = serviceScope.launch(Dispatchers.IO) {
+            for (item in ttsChannel) {
+                try {
+                    if (item.gen != ttsGeneration.get() || stopping.get()) {
+                        item.audioDeferred.cancel()
+                        runCatching { item.activeCall.get()?.cancel() }
+                        continue
                     }
-                    override fun onStop(utteranceId: String?, interrupted: Boolean) {
-                        onOneTtsFinished(utteranceId)
+                    val mp3Bytes = runCatching { item.audioDeferred.await() }.getOrNull()
+                    if (item.gen != ttsGeneration.get() || stopping.get()) {
+                        continue
                     }
-                    @Deprecated("Deprecated in Java")
-                    override fun onError(utteranceId: String?) {
-                        onOneTtsFinished(utteranceId)
+                    requestTransientDuckAudioFocus()
+                    val playedNeural = if (mp3Bytes != null && mp3Bytes.isNotEmpty()) {
+                        playMp3BytesSuspending(mp3Bytes, item.gen)
+                    } else {
+                        false
                     }
-                })
-                ttsReady.set(true)
+                    if (!playedNeural && item.gen == ttsGeneration.get() && !stopping.get()) {
+                        playSystemTtsFallbackSuspending(item.text, item.gen)
+                    }
+                } catch (_: Throwable) {
+                    // Best-effort single sentence playback; keep worker loop alive.
+                } finally {
+                    inFlightTtsItems.remove(item)
+                    val finishedAll = synchronized(ttsLock) {
+                        if (item.gen == ttsGeneration.get()) {
+                            val left = ttsPendingUtterances.decrementAndGet().coerceAtLeast(0)
+                            left == 0
+                        } else {
+                            false
+                        }
+                    }
+                    if (finishedAll) {
+                        releaseAudioFocus()
+                        if (sseTurnDone.get() && _state.value.phase == Phase.SPEAKING) {
+                            enterListeningAfterTurn()
+                        }
+                    }
+                }
             }
         }
     }
 
-    private fun parseUtteranceGen(utteranceId: String?): Long {
-        if (utteranceId.isNullOrBlank()) return -1L
-        val idx = utteranceId.indexOf(':')
-        if (idx <= 0) return -1L
-        return utteranceId.substring(0, idx).toLongOrNull() ?: -1L
+    private suspend fun playMp3BytesSuspending(mp3Bytes: ByteArray, gen: Long): Boolean {
+        val tmpFile = File(cacheDir, "voice_tts_${gen}_${ttsSeq.incrementAndGet()}.mp3")
+        val done = CompletableDeferred<Boolean>()
+        var localPlayer: MediaPlayer? = null
+        var published = false
+        return try {
+            tmpFile.writeBytes(mp3Bytes)
+            if (gen != ttsGeneration.get() || stopping.get()) {
+                return true
+            }
+            val usage = if (_state.value.bluetoothScoActive) {
+                AudioAttributes.USAGE_VOICE_COMMUNICATION
+            } else {
+                AudioAttributes.USAGE_MEDIA
+            }
+            val mp = MediaPlayer()
+            localPlayer = mp
+            mp.apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(usage)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                setDataSource(tmpFile.absolutePath)
+                setOnCompletionListener { done.complete(true) }
+                setOnErrorListener { _, _, _ ->
+                    done.complete(false)
+                    true
+                }
+                prepare()
+            }
+            val started = synchronized(playerLock) {
+                if (gen != ttsGeneration.get() || stopping.get()) {
+                    false
+                } else {
+                    activePlayer = mp
+                    activePlayerDone = done
+                    published = true
+                    mp.start()
+                    true
+                }
+            }
+            if (!started) {
+                return true
+            }
+            val result = withTimeoutOrNull(35_000L) { done.await() }
+            result ?: false
+        } catch (_: Throwable) {
+            false
+        } finally {
+            val toRelease = synchronized(playerLock) {
+                val lp = localPlayer
+                when {
+                    lp == null -> null
+                    !published -> lp
+                    activePlayer === lp -> {
+                        activePlayer = null
+                        activePlayerDone = null
+                        lp
+                    }
+                    else -> null
+                }
+            }
+            toRelease?.let { mp ->
+                runCatching {
+                    if (mp.isPlaying) mp.stop()
+                }
+                runCatching { mp.release() }
+            }
+            runCatching { tmpFile.delete() }
+        }
     }
 
-    private fun onOneTtsFinished(utteranceId: String?) {
-        val gen = parseUtteranceGen(utteranceId)
-        if (gen != ttsGeneration.get()) {
-            // Ignore stale callbacks from previous/flushed generations so counter never desyncs.
-            return
+    private suspend fun playSystemTtsFallbackSuspending(text: String, gen: Long) {
+        val engineTts = tts ?: return
+        if (!ttsReady.get() || text.isBlank() || gen != ttsGeneration.get() || stopping.get()) return
+        val id = "$gen:fb_${ttsSeq.incrementAndGet()}"
+        val waiter = CompletableDeferred<Unit>()
+        fallbackUtteranceWaiters[id] = waiter
+        try {
+            if (gen != ttsGeneration.get() || stopping.get()) return
+            val params = Bundle().apply {
+                val stream = if (_state.value.bluetoothScoActive) {
+                    AudioManager.STREAM_VOICE_CALL
+                } else {
+                    AudioManager.STREAM_MUSIC
+                }
+                putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, stream)
+            }
+            val rc = engineTts.speak(text, TextToSpeech.QUEUE_FLUSH, params, id)
+            if (rc == TextToSpeech.SUCCESS) {
+                withTimeoutOrNull(25_000L) { waiter.await() }
+            }
+        } finally {
+            fallbackUtteranceWaiters.remove(id)
         }
-        val left = ttsPendingUtterances.decrementAndGet().coerceAtLeast(0)
-        if (left == 0) {
-            releaseAudioFocus()
-            if (_state.value.phase == Phase.SPEAKING) {
-                enterListeningAfterTurn()
+    }
+
+    private fun initSystemTtsFallback() {
+        tts = TextToSpeech(this) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                tts?.language = Locale.SIMPLIFIED_CHINESE
+                tts?.setSpeechRate(1.08f)
+                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) = Unit
+                    override fun onDone(utteranceId: String?) {
+                        utteranceId?.let { fallbackUtteranceWaiters.remove(it)?.complete(Unit) }
+                    }
+                    override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                        utteranceId?.let { fallbackUtteranceWaiters.remove(it)?.complete(Unit) }
+                    }
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        utteranceId?.let { fallbackUtteranceWaiters.remove(it)?.complete(Unit) }
+                    }
+                })
+                ttsReady.set(true)
             }
         }
     }
@@ -829,6 +1067,7 @@ class VoiceSessionService : Service() {
         engine?.resetUtterance()
         latestPartial = ""
         bufferStartedAtMs = 0L
+        val assistantName = VoiceModelPluginStore.getAssistantName(this)
         updateState {
             it.copy(
                 phase = Phase.LISTENING,
@@ -837,42 +1076,114 @@ class VoiceSessionService : Service() {
                 statusHint = "聆听中..."
             )
         }
-        updateNotification("聆听中")
+        updateNotification("与 $assistantName 通话中 · 聆听中")
     }
 
-    private fun enqueueTtsSentence(sentence: String) {
-        val engineTts = tts ?: return
-        if (!ttsReady.get() || sentence.isBlank()) return
-        requestTransientDuckAudioFocus()
-        val gen = ttsGeneration.get()
-        ttsPendingUtterances.incrementAndGet()
-        val id = "$gen:u_${System.nanoTime()}"
-        val params = Bundle().apply {
-            putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_VOICE_CALL)
+    private fun enqueueTtsSentence(sentence: String, expectedGen: Long): Boolean {
+        val clean = sentence.trim()
+        if (clean.isEmpty() || stopping.get()) return false
+        val voiceId = VoiceModelPluginStore.getTtsVoice(this)
+        val callRef = AtomicReference<Call?>(null)
+        synchronized(ttsLock) {
+            if (expectedGen != ttsGeneration.get() || stopping.get()) return false
+            val deferred = serviceScope.async(Dispatchers.IO) {
+                ttsPrefetchSemaphore.withPermit {
+                    if (expectedGen != ttsGeneration.get() || stopping.get()) return@withPermit null
+                    runCatching {
+                        AgyChatApp.instance.api.synthesizeVoiceTts(
+                            text = clean,
+                            voice = voiceId,
+                            rate = "+5%",
+                            onCallCreated = { c ->
+                                callRef.set(c)
+                                if (expectedGen != ttsGeneration.get() || stopping.get()) {
+                                    runCatching { c.cancel() }
+                                }
+                            }
+                        )
+                    }.getOrNull()
+                }
+            }
+            val item = TtsQueueItem(expectedGen, clean, voiceId, deferred, callRef)
+            inFlightTtsItems.add(item)
+            ttsPendingUtterances.incrementAndGet()
+            ttsChannel.trySend(item)
+            return true
         }
-        engineTts.speak(sentence, TextToSpeech.QUEUE_ADD, params, id)
     }
 
     private fun speakQuickPrompt(text: String) {
-        val engineTts = tts ?: return
-        if (!ttsReady.get() || text.isBlank()) return
-        requestTransientDuckAudioFocus()
-        val gen = ttsGeneration.incrementAndGet()
-        ttsPendingUtterances.set(1)
-        engineTts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "$gen:q_${System.nanoTime()}")
+        val clean = text.trim()
+        if (clean.isEmpty() || stopping.get()) return
+        stopPlaybackOnly()
+        val gen = synchronized(ttsLock) {
+            sseTurnDone.set(true)
+            ttsGeneration.get()
+        }
+        enqueueTtsSentence(clean, gen)
+    }
+
+    private fun stopPlaybackOnly() {
+        val staleItems = ArrayList<TtsQueueItem>()
+        synchronized(ttsLock) {
+            ttsGeneration.incrementAndGet()
+            ttsPendingUtterances.set(0)
+            while (true) {
+                val stale = ttsChannel.tryReceive().getOrNull() ?: break
+                staleItems.add(stale)
+                inFlightTtsItems.remove(stale)
+            }
+            for (item in inFlightTtsItems.toList()) {
+                staleItems.add(item)
+                inFlightTtsItems.remove(item)
+            }
+        }
+        for (stale in staleItems) {
+            stale.audioDeferred.cancel()
+            runCatching { stale.activeCall.get()?.cancel() }
+        }
+        val (ownedPlayer, ownedDone) = synchronized(playerLock) {
+            val mp = activePlayer
+            val done = activePlayerDone
+            activePlayer = null
+            activePlayerDone = null
+            Pair(mp, done)
+        }
+        ownedPlayer?.let { mp ->
+            runCatching {
+                if (mp.isPlaying) mp.stop()
+            }
+            runCatching { mp.release() }
+        }
+        ownedDone?.complete(true)
+        for ((k, w) in fallbackUtteranceWaiters.entries.toList()) {
+            fallbackUtteranceWaiters.remove(k)
+            w.complete(Unit)
+        }
+        runCatching { tts?.stop() }
+        releaseAudioFocus()
     }
 
     private fun interruptPlaybackAndUpstream() {
         runCatching { activeSseCall?.cancel() }
         activeSseCall = null
+        sseTurnDone.set(true)
         sentenceChunker.clear()
-        ttsGeneration.incrementAndGet()
-        ttsPendingUtterances.set(0)
-        runCatching { tts?.stop() }
-        releaseAudioFocus()
+        stopPlaybackOnly()
     }
 
-    private fun setupBluetoothAudioIfAvailable() {
+    private fun hasConnectedBluetoothScoHeadset(am: AudioManager): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val devices = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull() ?: return false
+            return devices.any { dev ->
+                dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+            }
+        }
+        return false
+    }
+
+    private fun setupBluetoothAudioIfConnected() {
         val am = audioManager ?: return
         if (!scoReceiverRegistered) {
             runCatching {
@@ -883,19 +1194,21 @@ class VoiceSessionService : Service() {
         val canConnectBt = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
             ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
         if (!canConnectBt) return
-        if (am.isBluetoothScoAvailableOffCall) {
+        // Only engage SCO + MODE_IN_COMMUNICATION when a Bluetooth headset is ACTUALLY connected;
+        // never force MODE_IN_COMMUNICATION on phone speakers (which routes audio to the quiet earpiece).
+        if (am.isBluetoothScoAvailableOffCall && hasConnectedBluetoothScoHeadset(am)) {
             runCatching {
                 am.mode = AudioManager.MODE_IN_COMMUNICATION
                 am.startBluetoothSco()
                 am.isBluetoothScoOn = true
             }
-            // Fallback after 3s if SCO fails to connect
             serviceScope.launch {
                 delay(3000)
                 if (!_state.value.bluetoothScoActive && _state.value.running) {
                     runCatching {
                         am.isBluetoothScoOn = false
                         am.stopBluetoothSco()
+                        am.mode = AudioManager.MODE_NORMAL
                     }
                 }
             }
@@ -922,7 +1235,7 @@ class VoiceSessionService : Service() {
                 focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
                     .setAudioAttributes(
                         AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
                             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                             .build()
                     )
@@ -946,8 +1259,6 @@ class VoiceSessionService : Service() {
         recording.set(false)
         cancelRevokeCountdown()
         interruptPlaybackAndUpstream()
-        // Stop AudioRecord FIRST to unblock rec.read() immediately before joining the audio thread,
-        // preventing native use-after-free when releasing Sherpa-ONNX engine afterwards.
         val rec = audioRecord
         audioRecord = null
         runCatching { rec?.stop() }
@@ -982,6 +1293,8 @@ class VoiceSessionService : Service() {
 
     override fun onDestroy() {
         stopSessionAndSelf()
+        ttsWorkerJob?.cancel()
+        ttsChannel.close()
         runCatching { tts?.shutdown() }
         tts = null
         serviceScope.cancel()
@@ -1021,7 +1334,7 @@ class VoiceSessionService : Service() {
             nm.createNotificationChannel(
                 NotificationChannel(
                     CHANNEL_ID,
-                    "语音前厅通话",
+                    "语音通话",
                     NotificationManager.IMPORTANCE_LOW
                 )
             )
@@ -1045,9 +1358,10 @@ class VoiceSessionService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val titlePrefix = if (BuildConfig.IS_VOICE_BETA) "[Beta] " else ""
+        val assistantName = VoiceModelPluginStore.getAssistantName(this)
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_terminal)
-            .setContentTitle("${titlePrefix}iFlyTerm 语音前厅")
+            .setContentTitle("${titlePrefix}$assistantName 语音通话")
             .setContentText(subtitle)
             .setOngoing(true)
             .setContentIntent(openPi)
