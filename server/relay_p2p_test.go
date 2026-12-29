@@ -903,7 +903,14 @@ func TestRelayP2PRevokeAndStopTerminateInFlightAndActive(t *testing.T) {
 			t.Fatalf("dev2 negotiate failed: %d", rec.Code)
 		}
 
+		// Under -race, server-side runP2PAttempt may need a few ms after client QUIC Dial
+		// returns to promote dev1 from inFlight -> active.
+		deadline := time.Now().Add(2 * time.Second)
 		active, inFlight := mgr.P2PStats()
+		for (active != 1 || inFlight != 1) && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+			active, inFlight = mgr.P2PStats()
+		}
 		if active != 1 || inFlight != 1 {
 			t.Fatalf("expected P2PStats=(1,1) before Stop, got (%d,%d)", active, inFlight)
 		}

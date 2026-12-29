@@ -325,23 +325,45 @@ func labelForBgTaskKind(kind string) string {
 	}
 }
 
+func resolveCanonicalPathWithAncestor(p string) string {
+	clean := filepath.Clean(p)
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = abs
+	}
+	if eval, err := filepath.EvalSymlinks(clean); err == nil {
+		return eval
+	}
+	// If leaf does not exist yet (e.g. task log not created, Windows 8.3 RUNNER~1 short path,
+	// or macOS /var -> /private/var), resolve symlinks on the nearest existing ancestor.
+	var suffix []string
+	cur := clean
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+		if eval, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, 1+len(suffix))
+			parts = append(parts, eval)
+			for i := len(suffix) - 1; i >= 0; i-- {
+				parts = append(parts, suffix[i])
+			}
+			return filepath.Join(parts...)
+		}
+	}
+}
+
 func isPathInsideDir(targetPath, baseDir string) bool {
 	if targetPath == "" || baseDir == "" {
 		return false
 	}
-	cleanBase := filepath.Clean(baseDir)
-	cleanTarget := filepath.Clean(targetPath)
-	if absBase, err := filepath.Abs(cleanBase); err == nil {
-		cleanBase = absBase
-	}
-	if absTarget, err := filepath.Abs(cleanTarget); err == nil {
-		cleanTarget = absTarget
-	}
-	if evalBase, err := filepath.EvalSymlinks(cleanBase); err == nil {
-		cleanBase = evalBase
-	}
-	if evalTarget, err := filepath.EvalSymlinks(cleanTarget); err == nil {
-		cleanTarget = evalTarget
+	cleanBase := resolveCanonicalPathWithAncestor(baseDir)
+	cleanTarget := resolveCanonicalPathWithAncestor(targetPath)
+	if runtime.GOOS == "windows" {
+		cleanBase = strings.ToLower(cleanBase)
+		cleanTarget = strings.ToLower(cleanTarget)
 	}
 	rel, err := filepath.Rel(cleanBase, cleanTarget)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
