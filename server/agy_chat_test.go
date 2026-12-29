@@ -1980,3 +1980,236 @@ func TestPersistClearedTombstoneAcrossRestartAndHistoryClear(t *testing.T) {
 		t.Fatalf("expected nil clears after history.jsonl removal, got %+v", got)
 	}
 }
+
+func TestNestedCLIHookCannotHijackLiveParentTab(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", tmp)
+	t.Setenv("LOCALAPPDATA", tmp)
+	t.Setenv("XDG_STATE_HOME", tmp)
+	t.Setenv("IFLYTERM_STATE_DIR", filepath.Join(tmp, "state"))
+
+	origResolve := resolveHookAncestorsFn
+	origNonInteractive := isHookAgentNonInteractiveFn
+	origVerifyAlive := verifyHookOwnerAgentAliveFn
+	t.Cleanup(func() {
+		resolveHookAncestorsFn = origResolve
+		isHookAgentNonInteractiveFn = origNonInteractive
+		verifyHookOwnerAgentAliveFn = origVerifyAlive
+	})
+
+	parentConv := "da027006-558a-4215-9380-abc6037f8e67"
+	nestedConv := "f04744d7-8d87-44de-b3e6-1882b54ef352"
+	restartedConv := "c9659705-5dfc-4045-91ee-14da79165a52"
+
+	// Create confirmed main transcripts (step_index 0 USER_INPUT) for all three so
+	// isConfirmedMainAgyTranscript returns true just like real `agy -p` invocations.
+	for _, cid := range []string{parentConv, nestedConv, restartedConv} {
+		dir := filepath.Join(tmp, "brain", cid, ".system_generated", "logs")
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		line := `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"hi"}` + "\n"
+		if err := os.WriteFile(filepath.Join(dir, "transcript.jsonl"), []byte(line), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const (
+		wtPID        uint32 = 2404
+		claudeWTPID  uint32 = 2406
+		nestedAgent  uint32 = 55101
+		restartedPID uint32 = 55102
+	)
+	// Use the current test process PID as parentAgent so queryProcessStartTime returns a real
+	// non-zero start time on Windows/Linux/macOS, letting us verify the steady-state fast-path too.
+	parentAgent := uint32(os.Getpid())
+	parentStart := queryProcessStartTime(parentAgent)
+
+	mgr := newAgyManager()
+	mgr.setBinding(agyBinding{
+		WTPID:          wtPID,
+		AgentPID:       parentAgent,
+		AgentStartedAt: parentStart,
+		Provider:       providerAgy,
+		ConversationID: parentConv,
+		Source:         "hook",
+		RunState:       "idle",
+		UpdatedAt:      time.Now(),
+	})
+
+	// 1. Nested child CLI (different agentPID) while parentAgent is STILL alive must NOT hijack wtPID,
+	//    must NOT perturb RunState, and must NOT clear parent tab's manual dismissed state.
+	mgr.dismissed.Dismiss(parentConv, wtPID, 0)
+	resolveHookAncestorsFn = func(startPID uint32) (uint32, uint32) {
+		return wtPID, startPID
+	}
+	nonInteractiveCalls := 0
+	isHookAgentNonInteractiveFn = func(prov string, pid uint32) bool {
+		nonInteractiveCalls++
+		return false
+	}
+	verifyHookOwnerAgentAliveFn = func(pid uint32, prov string, start, updated time.Time) bool {
+		return pid == parentAgent
+	}
+
+	mgr.updateHookStateWithMeta(wtPID, nestedAgent, nestedConv, "SessionStart", "")
+	mgr.updateHookStateWithMeta(wtPID, nestedAgent, nestedConv, "PreToolUse", "")
+	mgr.mu.RLock()
+	got := mgr.bindingsByWT[wtPID]
+	mgr.mu.RUnlock()
+	if got.ConversationID != parentConv || got.AgentPID != parentAgent || got.RunState != "idle" {
+		t.Fatalf("nested child CLI hijacked or perturbed live parent tab: got=%+v", got)
+	}
+	if !mgr.dismissed.IsDismissed(parentConv, wtPID, 0) {
+		t.Fatalf("rejected nested child hook must not clear parent tab dismissed state")
+	}
+
+	// 1b. Nested child CLI reporting the SAME convID (e.g. inherited env var) must NOT overwrite
+	//     prev.AgentPID / AgentStartedAt while parentAgent is still alive.
+	mgr.updateHookStateWithMeta(wtPID, nestedAgent, parentConv, "PreToolUse", "")
+	mgr.mu.RLock()
+	got = mgr.bindingsByWT[wtPID]
+	mgr.mu.RUnlock()
+	if got.ConversationID != parentConv || got.AgentPID != parentAgent {
+		t.Fatalf("same-conv nested child overwrote live parent AgentPID: got=%+v", got)
+	}
+
+	// 1c. Steady-state hook from the already-bound interactive parentAgent skips redundant
+	//     isHookAgentNonInteractiveFn probing when AgentStartedAt matches (avoids macOS ps exec).
+	if !parentStart.IsZero() {
+		beforeCalls := nonInteractiveCalls
+		mgr.updateHookStateWithMeta(wtPID, parentAgent, parentConv, "PreToolUse", "")
+		if nonInteractiveCalls != beforeCalls {
+			t.Fatalf("expected steady-state hook from bound parentAgent to skip cmdline probe, calls %d -> %d", beforeCalls, nonInteractiveCalls)
+		}
+	}
+
+	// 2. Non-interactive headless CLI (`agy -p` / `claude -p`) must be ignored even on an unbound tab,
+	//    and must not clear dismissed state on an existing conversation.
+	mgr.dismissed.Dismiss(nestedConv, wtPID+10, 0)
+	isHookAgentNonInteractiveFn = func(prov string, pid uint32) bool { return pid == nestedAgent }
+	mgr.updateHookStateWithMeta(wtPID+10, nestedAgent, nestedConv, "PreToolUse", "")
+	mgr.mu.RLock()
+	_, boundHeadless := mgr.bindingsByWT[wtPID+10]
+	mgr.mu.RUnlock()
+	if boundHeadless {
+		t.Fatalf("non-interactive headless CLI hook must not bind a tab")
+	}
+	if !mgr.dismissed.IsDismissed(nestedConv, wtPID+10, 0) {
+		t.Fatalf("rejected non-interactive hook must not clear dismissed state")
+	}
+
+	// 3. After /clear (Cleared == true, parentAgent still alive), nested child CLI must still be
+	//    blocked, while the same parentAgent binding a new conversation succeeds cleanly.
+	isHookAgentNonInteractiveFn = func(prov string, pid uint32) bool { return false }
+	mgr.markTabCleared(wtPID)
+	mgr.updateHookStateWithMeta(wtPID, nestedAgent, nestedConv, "SessionStart", "")
+	mgr.mu.RLock()
+	got = mgr.bindingsByWT[wtPID]
+	mgr.mu.RUnlock()
+	if !got.Cleared || got.ConversationID != "" {
+		t.Fatalf("nested child CLI hijacked cleared tab while parentAgent alive: got=%+v", got)
+	}
+	mgr.updateHookStateWithMeta(wtPID, parentAgent, restartedConv, "SessionStart", "")
+	mgr.mu.RLock()
+	got = mgr.bindingsByWT[wtPID]
+	mgr.mu.RUnlock()
+	if got.Cleared || got.ConversationID != restartedConv || got.AgentPID != parentAgent {
+		t.Fatalf("same-agent bind after /clear should succeed, got=%+v", got)
+	}
+
+	// 4. Legitimate CLI restart (parentAgent exited -> verifyHookOwnerAgentAliveFn returns false)
+	//    with a new agentPID MUST bind cleanly.
+	verifyHookOwnerAgentAliveFn = func(pid uint32, prov string, start, updated time.Time) bool { return false }
+	mgr.updateHookStateWithMeta(wtPID, restartedPID, parentConv, "SessionStart", "")
+	mgr.mu.RLock()
+	got = mgr.bindingsByWT[wtPID]
+	mgr.mu.RUnlock()
+	if got.ConversationID != parentConv || got.AgentPID != restartedPID {
+		t.Fatalf("new CLI after old parent exited should bind cleanly, got=%+v", got)
+	}
+
+	// 5. wtPID == 0 resolved via resolveHookAncestorsFn + non-agy provider (claude) guard.
+	claudeParentConv := providerClaude + ":11111111-1111-4111-8111-111111111111"
+	claudeNestedConv := providerClaude + ":22222222-2222-4222-8222-222222222222"
+	mgr.setBinding(agyBinding{
+		WTPID:          claudeWTPID,
+		AgentPID:       parentAgent,
+		Provider:       providerClaude,
+		ConversationID: claudeParentConv,
+		Source:         "hook",
+		RunState:       "idle",
+		UpdatedAt:      time.Now(),
+	})
+	resolveHookAncestorsFn = func(startPID uint32) (uint32, uint32) {
+		return claudeWTPID, startPID
+	}
+	verifyHookOwnerAgentAliveFn = func(pid uint32, prov string, start, updated time.Time) bool {
+		return pid == parentAgent && prov == providerClaude
+	}
+	mgr.updateHookStateWithMeta(0, nestedAgent, claudeNestedConv, "SessionStart", "")
+	mgr.mu.RLock()
+	got = mgr.bindingsByWT[claudeWTPID]
+	mgr.mu.RUnlock()
+	if got.ConversationID != claudeParentConv || got.AgentPID != parentAgent {
+		t.Fatalf("nested claude CLI hijacked live parent tab via wtPID=0 resolution: got=%+v", got)
+	}
+
+	// 6. Peer-forwarded PermissionRequest/PreToolUse (otherStillOwns) MUST clear peer tab's dismissed state.
+	liveSelfPID := uint32(os.Getpid())
+	liveParentPID := uint32(os.Getppid())
+	if liveParentPID == 0 || liveParentPID == liveSelfPID || !isProcessAlive(liveParentPID) {
+		t.Fatalf("expected live parent PID distinct from selfPID (self=%d parent=%d)", liveSelfPID, liveParentPID)
+	}
+	nowSess := time.Now().Truncate(time.Second)
+	spSender, err := writeSessionFile(SessionFile{PID: liveSelfPID, Addr: "127.0.0.1:1", Token: "s", Title: "sender", StartedAt: nowSess})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(spSender) })
+	spPeer, err := writeSessionFile(SessionFile{PID: liveParentPID, Addr: "127.0.0.1:2", Token: "p", Title: "peer", StartedAt: nowSess})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(spPeer) })
+	mgr.setBinding(agyBinding{
+		WTPID:            liveSelfPID,
+		AgentPID:         restartedPID,
+		SessionStartedAt: nowSess,
+		Provider:         providerAgy,
+		ConversationID:   parentConv,
+		Source:           "hook",
+		RunState:         "idle",
+		UpdatedAt:        time.Now(),
+	})
+	mgr.setBinding(agyBinding{
+		WTPID:            liveParentPID,
+		AgentPID:         0,
+		SessionStartedAt: nowSess,
+		Provider:         providerAgy,
+		ConversationID:   nestedConv,
+		Source:           "hook",
+		RunState:         "idle",
+		UpdatedAt:        time.Now(),
+	})
+	mgr.dismissed.Dismiss(nestedConv, liveParentPID, 0)
+	resolveHookAncestorsFn = func(startPID uint32) (uint32, uint32) {
+		return liveSelfPID, restartedPID
+	}
+	// Trigger PermissionRequest for peer's conv under liveSelfPID (same agentPID as liveSelfPID so Defense B
+	// does not block, hitting the otherStillOwns peer-forwarding branch).
+	mgr.updateHookStateWithMeta(liveSelfPID, restartedPID, nestedConv, "PermissionRequest", "")
+	mgr.mu.RLock()
+	peerGot := mgr.bindingsByWT[liveParentPID]
+	parentGot := mgr.bindingsByWT[liveSelfPID]
+	mgr.mu.RUnlock()
+	if parentGot.ConversationID != parentConv {
+		t.Fatalf("peer-forwarded hook hijacked sender tab: got=%+v", parentGot)
+	}
+	if peerGot.RunState != stateNeedsReview {
+		t.Fatalf("expected peer tab RunState=%q, got=%+v", stateNeedsReview, peerGot)
+	}
+	if mgr.dismissed.IsDismissed(nestedConv, liveParentPID, 0) {
+		t.Fatalf("peer-forwarded PermissionRequest must clear peer tab dismissed state")
+	}
+}

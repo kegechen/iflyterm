@@ -2281,10 +2281,25 @@ func classifyHookEventState(event, notificationType string) (runState, stateReas
 	return "", ""
 }
 
+var (
+	resolveHookAncestorsFn      = findAncestorWTAndAgentPID
+	isHookAgentNonInteractiveFn = func(prov string, agentPID uint32) bool {
+		if agentPID == 0 {
+			return false
+		}
+		args, lossless := queryProcessCommandArgsNative(agentPID)
+		return isNonInteractiveAgentCmdArgs(prov, args, lossless)
+	}
+	verifyHookOwnerAgentAliveFn = func(pid uint32, expectedProvider string, expectedAgentStart, recordedAt time.Time) bool {
+		_, _, _, alive := verifyLiveAgentProcess(pid, expectedProvider, expectedAgentStart, recordedAt)
+		return alive
+	}
+)
+
 func (m *agyManager) updateHookStateWithMeta(wtPID, agyPID uint32, convID, event, notificationType string) {
 	var agentPID uint32
 	if agyPID != 0 {
-		foundWT, foundAgent := findAncestorWTAndAgentPID(agyPID)
+		foundWT, foundAgent := resolveHookAncestorsFn(agyPID)
 		if wtPID == 0 {
 			wtPID = foundWT
 		}
@@ -2294,15 +2309,12 @@ func (m *agyManager) updateHookStateWithMeta(wtPID, agyPID uint32, convID, event
 	isSessionStart := evLower == "sessionstart" || evLower == "session_start"
 	isStopEvent := evLower == "stop" || evLower == "idle"
 	runState, stateReason := classifyHookEventState(event, notificationType)
-	// A fresh permission/review or active running hook invalidates any prior manual dismiss.
-	if m.dismissed != nil && (runState == stateNeedsReview || runState == stateRunning) {
-		m.dismissed.Clear(convID, wtPID)
-	}
 	// Never let a background subagent or /btw side branch overwrite the parent terminal tab's main binding.
 	if isSubagentTranscript(convID) {
 		return
 	}
 	if wtPID != 0 && isValidConvID(convID) {
+		prov, _ := splitConvID(convID)
 		now := time.Now()
 		liveStartByPID := make(map[uint32]time.Time)
 		for _, sf := range loadLiveSessionFiles() {
@@ -2313,8 +2325,46 @@ func (m *agyManager) updateHookStateWithMeta(wtPID, agyPID uint32, convID, event
 		if agentPID != 0 {
 			agentStart = queryProcessStartTime(agentPID)
 		}
-		prov, _ := splitConvID(convID)
+
+		// Snapshot the tab's current binding once under RLock (outside any OS probing):
+		// 1) Fast-path skip per-hook non-interactive cmdline probing when agentPID + start time
+		//    already match the live tab's confirmed interactive owner (avoids repeated `ps` exec on macOS).
+		// 2) Decide whether to verify the existing bound AgentPID outside m.mu.Lock so a nested child
+		//    CLI process (different agentPID) under the same wtPID cannot hijack or overwrite the parent tab.
+		sameBoundInteractiveOwner := false
+		var prevAgentToVerify uint32
+		var prevAgentProv string
+		var prevAgentStart time.Time
+		var prevAgentUpdated time.Time
+		if agentPID != 0 {
+			m.mu.RLock()
+			if prevSnap, ok := m.bindingsByWT[wtPID]; ok &&
+				sameSessionStart(prevSnap.SessionStartedAt, liveStart) &&
+				prevSnap.AgentPID != 0 {
+				if prevSnap.AgentPID == agentPID &&
+					!prevSnap.AgentStartedAt.IsZero() &&
+					!agentStart.IsZero() &&
+					sameSessionStart(prevSnap.AgentStartedAt, agentStart) {
+					sameBoundInteractiveOwner = true
+				} else if prevSnap.AgentPID != agentPID && (prevSnap.Cleared || isValidConvID(prevSnap.ConversationID)) {
+					prevAgentToVerify = prevSnap.AgentPID
+					prevAgentProv = prevSnap.Provider
+					prevAgentStart = prevSnap.AgentStartedAt
+					prevAgentUpdated = prevSnap.UpdatedAt
+				}
+			}
+			m.mu.RUnlock()
+		}
+		// Never let a nested non-interactive CLI invocation (e.g. `agy -p`, `claude -p`, `codex exec`)
+		// running inside a tool command hijack or perturb its parent terminal tab's interactive binding.
+		if agentPID != 0 && !sameBoundInteractiveOwner && isHookAgentNonInteractiveFn(prov, agentPID) {
+			return
+		}
 		confirmedMain := isConfirmedMainAgyTranscript(convID)
+		prevOwnerAlive := false
+		if prevAgentToVerify != 0 {
+			prevOwnerAlive = verifyHookOwnerAgentAliveFn(prevAgentToVerify, prevAgentProv, prevAgentStart, prevAgentUpdated)
+		}
 
 		// Detect whether another currently-live terminal tab already owns convID (outside m.mu.Lock
 		// so process liveness and start-time checks never hold the manager lock).
@@ -2359,6 +2409,16 @@ func (m *agyManager) updateHookStateWithMeta(wtPID, agyPID uint32, convID, event
 		m.mu.Lock()
 		prev, hasPrev := m.bindingsByWT[wtPID]
 		sameSession := hasPrev && sameSessionStart(prev.SessionStartedAt, liveStart)
+		// Guard against nested child CLI processes (e.g. a tool command running a nested `agy` / `claude`)
+		// hijacking the parent tab while the parent interactive AgentPID is still alive — including right
+		// after /clear (prev.Cleared == true) while the same parent interactive CLI is still running.
+		nestedUnderLiveOwner := prevOwnerAlive && sameSession &&
+			prev.AgentPID != 0 && prev.AgentPID == prevAgentToVerify &&
+			agentPID != 0 && agentPID != prev.AgentPID
+		if nestedUnderLiveOwner && (prev.Cleared || (isValidConvID(prev.ConversationID) && prev.ConversationID != convID)) {
+			m.mu.Unlock()
+			return
+		}
 		// Guard the 0ms race where a freshly spawned subagent or /btw fires hooks before its
 		// transcript.jsonl is flushed: never overwrite an active non-cleared main conversation
 		// with an unconfirmed Agy convID on the same live terminal session.
@@ -2383,7 +2443,7 @@ func (m *agyManager) updateHookStateWithMeta(wtPID, agyPID uint32, convID, event
 				}
 			}
 			if isStopEvent || otherStillOwns {
-				updatedPeer := false
+				var updatedPeerPIDs []uint32
 				if runState != "" {
 					for pid, existing := range m.bindingsByWT {
 						if pid != wtPID && !existing.Cleared && existing.ConversationID == convID {
@@ -2392,7 +2452,7 @@ func (m *agyManager) updateHookStateWithMeta(wtPID, agyPID uint32, convID, event
 								existing.StateReason = stateReason
 								existing.UpdatedAt = now
 								m.bindingsByWT[pid] = existing
-								updatedPeer = true
+								updatedPeerPIDs = append(updatedPeerPIDs, pid)
 							}
 						}
 					}
@@ -2402,7 +2462,12 @@ func (m *agyManager) updateHookStateWithMeta(wtPID, agyPID uint32, convID, event
 				if otherStillOwns && m.teams != nil && isValidConvID(senderCID) && isValidConvID(convID) && senderCID != convID {
 					m.teams.RecordStrongEdge(senderCID, convID, now)
 				}
-				if updatedPeer {
+				if len(updatedPeerPIDs) > 0 {
+					if m.dismissed != nil && (runState == stateNeedsReview || runState == stateRunning) {
+						for _, peerPID := range updatedPeerPIDs {
+							m.dismissed.Clear(convID, peerPID)
+						}
+					}
 					m.notify()
 				}
 				return
@@ -2433,16 +2498,24 @@ func (m *agyManager) updateHookStateWithMeta(wtPID, agyPID uint32, convID, event
 			UpdatedAt:        now,
 		}
 		if sameSession && prev.ConversationID == convID {
-			if nb.AgyPID == 0 {
+			if nestedUnderLiveOwner {
+				// Keep the live parent interactive CLI as owner so a nested child reporting
+				// the same convID cannot overwrite AgentPID and trigger a false restart reset on exit.
 				nb.AgyPID = prev.AgyPID
-			}
-			if nb.AgentPID == 0 {
 				nb.AgentPID = prev.AgentPID
-				if nb.AgentStartedAt.IsZero() {
+				nb.AgentStartedAt = prev.AgentStartedAt
+			} else {
+				if nb.AgyPID == 0 {
+					nb.AgyPID = prev.AgyPID
+				}
+				if nb.AgentPID == 0 {
+					nb.AgentPID = prev.AgentPID
+					if nb.AgentStartedAt.IsZero() {
+						nb.AgentStartedAt = prev.AgentStartedAt
+					}
+				} else if nb.AgentPID == prev.AgentPID && nb.AgentStartedAt.IsZero() {
 					nb.AgentStartedAt = prev.AgentStartedAt
 				}
-			} else if nb.AgentPID == prev.AgentPID && nb.AgentStartedAt.IsZero() {
-				nb.AgentStartedAt = prev.AgentStartedAt
 			}
 			if nb.RunState == "" {
 				nb.RunState = prev.RunState
@@ -2452,12 +2525,17 @@ func (m *agyManager) updateHookStateWithMeta(wtPID, agyPID uint32, convID, event
 		m.bindingsByWT[wtPID] = nb
 		delete(m.lastFreshScanAt, wtPID)
 		m.mu.Unlock()
+		// A fresh permission/review or active running hook invalidates any prior manual dismiss.
+		if m.dismissed != nil && (runState == stateNeedsReview || runState == stateRunning) {
+			m.dismissed.Clear(convID, wtPID)
+		}
 		m.persistBindings()
 		m.notify()
 		return
 	}
 	// Even if wtPID couldn't be resolved, update runState for any matching binding.
 	if isValidConvID(convID) && runState != "" {
+		var matchedPIDs []uint32
 		m.mu.Lock()
 		for pid, b := range m.bindingsByWT {
 			if b.ConversationID == convID {
@@ -2465,9 +2543,19 @@ func (m *agyManager) updateHookStateWithMeta(wtPID, agyPID uint32, convID, event
 				b.StateReason = stateReason
 				b.UpdatedAt = time.Now()
 				m.bindingsByWT[pid] = b
+				matchedPIDs = append(matchedPIDs, pid)
 			}
 		}
 		m.mu.Unlock()
+		if m.dismissed != nil && (runState == stateNeedsReview || runState == stateRunning) {
+			if len(matchedPIDs) == 0 {
+				m.dismissed.Clear(convID, 0)
+			} else {
+				for _, pid := range matchedPIDs {
+					m.dismissed.Clear(convID, pid)
+				}
+			}
+		}
 		m.notify()
 	}
 }
