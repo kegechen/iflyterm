@@ -151,6 +151,23 @@ class VoiceSessionService : Service() {
         private val _state = MutableStateFlow(UiState())
         val state: StateFlow<UiState> = _state
 
+        // High-frequency local microphone level channel (0f..1f) strictly decoupled from PC turns.
+        private val liveMicLevelBits = AtomicInteger(0)
+        private val liveMicLevelAtMs = AtomicLong(0L)
+
+        fun peekLiveMicLevel(): Float {
+            val ts = liveMicLevelAtMs.get()
+            if (ts <= 0L || System.currentTimeMillis() - ts > 320L) return 0f
+            val v = java.lang.Float.intBitsToFloat(liveMicLevelBits.get())
+            return if (v.isFinite()) v.coerceIn(0f, 1f) else 0f
+        }
+
+        private fun publishLiveMicLevel(level: Float) {
+            val clamped = if (level.isFinite()) level.coerceIn(0f, 1f) else 0f
+            liveMicLevelBits.set(java.lang.Float.floatToRawIntBits(clamped))
+            liveMicLevelAtMs.set(if (clamped > 0f) System.currentTimeMillis() else 0L)
+        }
+
         fun isRunning(): Boolean = _state.value.running
 
         fun sendCommand(context: Context, action: String, extras: (Intent.() -> Unit)? = null) {
@@ -160,10 +177,12 @@ class VoiceSessionService : Service() {
                     Manifest.permission.RECORD_AUDIO
                 ) == PackageManager.PERMISSION_GRANTED
                 if (!micGranted) {
+                    publishLiveMicLevel(0f)
                     _state.update {
                         it.copy(
                             running = false,
                             phase = Phase.ERROR,
+                            micLevel = 0f,
                             statusHint = "缺少麦克风权限，无法启动语音通话"
                         )
                     }
@@ -467,12 +486,14 @@ class VoiceSessionService : Service() {
             updateNotification("聆听中")
         } else {
             interruptPlaybackAndUpstream()
+            publishLiveMicLevel(0f)
             engine?.resetUtterance()
             latestPartial = ""
             bufferStartedAtMs = 0L
             updateState {
                 it.copy(
                     phase = Phase.PAUSED,
+                    micLevel = 0f,
                     livePartialText = "",
                     commitBufferProgress = 0f,
                     statusHint = "已暂停收音"
@@ -572,145 +593,166 @@ class VoiceSessionService : Service() {
         rec.startRecording()
 
         val t = Thread({
-            val shortBuf = ShortArray(1600) // 100ms @ 16kHz
-            val floatBuf = FloatArray(1600)
-            while (recording.get()) {
-                val read = rec.read(shortBuf, 0, shortBuf.size)
-                if (read <= 0) continue
-                val phase = _state.value.phase
-                if (phase == Phase.PAUSED || phase == Phase.ERROR || phase == Phase.INITIALIZING) {
-                    if (_state.value.micLevel != 0f) {
-                        updateState { it.copy(micLevel = 0f) }
+            val shortBuf = ShortArray(640) // 40ms @ 16kHz (~25Hz low-latency local level & ASR feed)
+            val floatBuf = FloatArray(640)
+            try {
+                while (recording.get()) {
+                    val read = try {
+                        rec.read(shortBuf, 0, shortBuf.size)
+                    } catch (_: Throwable) {
+                        -1
                     }
-                    continue
-                }
-                var sumSq = 0.0
-                for (i in 0 until read) {
-                    val v = shortBuf[i] / 32768.0f
-                    floatBuf[i] = v
-                    sumSq += (v * v).toDouble()
-                }
-                val rms = kotlin.math.sqrt(sumSq / read.coerceAtLeast(1)).toFloat()
-                // Map typical speech RMS (0.008..0.22) smoothly to 0..1 for the inline waveform UI.
-                val normLevel = ((rms - 0.006f) / 0.14f).coerceIn(0f, 1f)
-                val samples = if (read == floatBuf.size) floatBuf else floatBuf.copyOf(read)
-                val eng = engine ?: continue
+                    if (read <= 0) {
+                        publishLiveMicLevel(0f)
+                        if (read < 0) {
+                            runCatching { Thread.sleep(20L) }
+                        }
+                        continue
+                    }
+                    val phase = _state.value.phase
+                    if (phase == Phase.PAUSED || phase == Phase.ERROR || phase == Phase.INITIALIZING || phase == Phase.IDLE) {
+                        publishLiveMicLevel(0f)
+                        continue
+                    }
+                    var sumSq = 0.0
+                    var peak = 0f
+                    for (i in 0 until read) {
+                        val v = shortBuf[i] / 32768.0f
+                        floatBuf[i] = v
+                        val av = kotlin.math.abs(v)
+                        if (av > peak) peak = av
+                        sumSq += (v * v).toDouble()
+                    }
+                    val rms = kotlin.math.sqrt(sumSq / read.coerceAtLeast(1)).toFloat()
+                    // Blend RMS and transient peak on a logarithmic dBFS scale (-50..-14 dBFS -> 0..1)
+                    // so normal speech under VoIP AEC/NS visibly drives the waveform while quiet room noise settles to 0.
+                    val effective = maxOf(rms, peak * 0.45f)
+                    val db = (20.0 * kotlin.math.log10(effective.coerceAtLeast(1e-5f).toDouble())).toFloat()
+                    val linearDb = ((db + 50f) / 36f).coerceIn(0f, 1f)
+                    val normLevel = if (linearDb <= 0.04f) {
+                        0f
+                    } else {
+                        Math.pow(linearDb.toDouble(), 1.15).toFloat().coerceIn(0f, 1f)
+                    }
+                    val samples = if (read == floatBuf.size) floatBuf else floatBuf.copyOf(read)
+                    val eng = engine
+                    if (eng == null) {
+                        publishLiveMicLevel(0f)
+                        continue
+                    }
 
-                if (phase == Phase.SPEAKING) {
-                    if (_state.value.micLevel != 0f) {
-                        updateState { it.copy(micLevel = 0f) }
-                    }
-                    // Only allow automatic VAD barge-in when wearing headphones/Bluetooth headset.
-                    // On phone loudspeaker, USAGE_MEDIA audio is NOT cancelled by hardware AEC, so
-                    // auto-VAD would hear the assistant's own voice after ~0.4s and kill playback mid-sentence!
-                    if (hasPrivateHeadsetConnected()) {
-                        val speech = eng.detectSpeechOnly(samples)
-                        if (speech) {
-                            bargeInSpeechFrames++
-                            if (bargeInSpeechFrames >= 5) {
-                                bargeInSpeechFrames = 0
-                                DiagLogStore.log("Voice", "headset barge-in triggered")
-                                interruptPlaybackAndUpstream()
-                                eng.resetUtterance()
-                                latestPartial = ""
-                                bufferStartedAtMs = 0L
-                                lastSpeechAtMs = System.currentTimeMillis()
-                                updateState {
-                                    it.copy(
-                                        phase = Phase.LISTENING,
-                                        livePartialText = "",
-                                        commitBufferProgress = 0f,
-                                        statusHint = "已打断，继续听你说..."
-                                    )
+                    if (phase == Phase.SPEAKING) {
+                        publishLiveMicLevel(0f)
+                        // Only allow automatic VAD barge-in when wearing headphones/Bluetooth headset.
+                        // On phone loudspeaker, USAGE_MEDIA audio is NOT cancelled by hardware AEC, so
+                        // auto-VAD would hear the assistant's own voice after ~0.4s and kill playback mid-sentence!
+                        if (hasPrivateHeadsetConnected()) {
+                            val speech = eng.detectSpeechOnly(samples)
+                            if (speech) {
+                                bargeInSpeechFrames++
+                                if (bargeInSpeechFrames >= 12) {
+                                    bargeInSpeechFrames = 0
+                                    DiagLogStore.log("Voice", "headset barge-in triggered")
+                                    interruptPlaybackAndUpstream()
+                                    eng.resetUtterance()
+                                    latestPartial = ""
+                                    bufferStartedAtMs = 0L
+                                    lastSpeechAtMs = System.currentTimeMillis()
+                                    updateState {
+                                        it.copy(
+                                            phase = Phase.LISTENING,
+                                            livePartialText = "",
+                                            commitBufferProgress = 0f,
+                                            statusHint = "已打断，继续听你说..."
+                                        )
+                                    }
                                 }
+                            } else {
+                                bargeInSpeechFrames = 0
                             }
                         } else {
                             bargeInSpeechFrames = 0
                         }
-                    } else {
-                        bargeInSpeechFrames = 0
+                        continue
                     }
-                    continue
-                }
-                bargeInSpeechFrames = 0
+                    bargeInSpeechFrames = 0
 
-                if (phase == Phase.THINKING) {
-                    if (_state.value.micLevel != 0f) {
-                        updateState { it.copy(micLevel = 0f) }
+                    if (phase == Phase.THINKING) {
+                        publishLiveMicLevel(0f)
+                        continue
                     }
-                    continue
-                }
 
-                // Ignore trailing loudspeaker reverberation right after playback stops.
-                if (System.currentTimeMillis() < echoGuardUntilMs) {
-                    if (_state.value.micLevel != 0f) {
-                        updateState { it.copy(micLevel = 0f) }
+                    // Ignore trailing loudspeaker reverberation right after playback stops.
+                    if (System.currentTimeMillis() < echoGuardUntilMs) {
+                        publishLiveMicLevel(0f)
+                        continue
                     }
-                    continue
-                }
 
-                updateState { it.copy(micLevel = normLevel) }
+                    publishLiveMicLevel(normLevel)
 
-                val feed = eng.feedAudio(samples, sampleRate)
-                val now = System.currentTimeMillis()
+                    val feed = eng.feedAudio(samples, sampleRate)
+                    val now = System.currentTimeMillis()
 
-                // During 3s dispatch revoke countdown (ONLY after prompt TTS finishes so echo cannot self-cancel).
-                if (revokeListeningArmed && _state.value.revokeCountdownMs > 0L && VoiceTurnController.matchesCancelCommand(feed.partialText)) {
-                    eng.resetUtterance()
-                    latestPartial = ""
-                    cancelPendingDispatch("已语音中止派发")
-                    speakQuickPrompt("已中止派发。")
-                    continue
-                }
+                    // During 3s dispatch revoke countdown (ONLY after prompt TTS finishes so echo cannot self-cancel).
+                    if (revokeListeningArmed && _state.value.revokeCountdownMs > 0L && VoiceTurnController.matchesCancelCommand(feed.partialText)) {
+                        eng.resetUtterance()
+                        latestPartial = ""
+                        cancelPendingDispatch("已语音中止派发")
+                        speakQuickPrompt("已中止派发。")
+                        continue
+                    }
 
-                val textChanged = feed.partialText != latestPartial && feed.partialText.isNotEmpty()
-                if (feed.speechDetected || textChanged) {
-                    lastSpeechAtMs = now
-                    if (bufferStartedAtMs != 0L) {
-                        bufferStartedAtMs = 0L
-                        updateState {
-                            it.copy(
-                                phase = Phase.LISTENING,
-                                commitBufferProgress = 0f,
-                                statusHint = "继续聆听中..."
-                            )
+                    val textChanged = feed.partialText != latestPartial && feed.partialText.isNotEmpty()
+                    if (feed.speechDetected || textChanged) {
+                        lastSpeechAtMs = now
+                        if (bufferStartedAtMs != 0L) {
+                            bufferStartedAtMs = 0L
+                            updateState {
+                                it.copy(
+                                    phase = Phase.LISTENING,
+                                    commitBufferProgress = 0f,
+                                    statusHint = "继续聆听中..."
+                                )
+                            }
+                        }
+                    }
+                    if (feed.partialText.isNotEmpty()) {
+                        latestPartial = feed.partialText
+                        updateState { it.copy(livePartialText = feed.partialText) }
+                    }
+
+                    val manualTail = currentMode == "brainstorm" && VoiceTurnController.hasManualSendTail(latestPartial)
+                    if ((forceSendRequested || manualTail) && latestPartial.isNotBlank()) {
+                        forceSendRequested = false
+                        commitCurrentUtterance(eng)
+                        continue
+                    }
+
+                    if (latestPartial.isNotBlank() && lastSpeechAtMs > 0L) {
+                        val baseSilence = VoiceModelPluginStore.getEouSilenceMs(this@VoiceSessionService)
+                        val needSilence = VoiceTurnController.requiredSilenceBeforeBufferMs(baseSilence, latestPartial)
+                        val silentFor = now - lastSpeechAtMs
+                        if (silentFor >= needSilence) {
+                            if (bufferStartedAtMs == 0L) {
+                                bufferStartedAtMs = now
+                            }
+                            val elapsedBuf = now - bufferStartedAtMs
+                            val progress = (elapsedBuf.toFloat() / VoiceTurnController.COMMIT_BUFFER_MS).coerceIn(0f, 1f)
+                            updateState {
+                                it.copy(
+                                    phase = Phase.BUFFERING_SEND,
+                                    commitBufferProgress = progress,
+                                    statusHint = "即将发送（继续说话可接上）..."
+                                )
+                            }
+                            if (elapsedBuf >= VoiceTurnController.COMMIT_BUFFER_MS) {
+                                commitCurrentUtterance(eng)
+                            }
                         }
                     }
                 }
-                if (feed.partialText.isNotEmpty()) {
-                    latestPartial = feed.partialText
-                    updateState { it.copy(livePartialText = feed.partialText) }
-                }
-
-                val manualTail = currentMode == "brainstorm" && VoiceTurnController.hasManualSendTail(latestPartial)
-                if ((forceSendRequested || manualTail) && latestPartial.isNotBlank()) {
-                    forceSendRequested = false
-                    commitCurrentUtterance(eng)
-                    continue
-                }
-
-                if (latestPartial.isNotBlank() && lastSpeechAtMs > 0L) {
-                    val baseSilence = VoiceModelPluginStore.getEouSilenceMs(this@VoiceSessionService)
-                    val needSilence = VoiceTurnController.requiredSilenceBeforeBufferMs(baseSilence, latestPartial)
-                    val silentFor = now - lastSpeechAtMs
-                    if (silentFor >= needSilence) {
-                        if (bufferStartedAtMs == 0L) {
-                            bufferStartedAtMs = now
-                        }
-                        val elapsedBuf = now - bufferStartedAtMs
-                        val progress = (elapsedBuf.toFloat() / VoiceTurnController.COMMIT_BUFFER_MS).coerceIn(0f, 1f)
-                        updateState {
-                            it.copy(
-                                phase = Phase.BUFFERING_SEND,
-                                commitBufferProgress = progress,
-                                statusHint = "即将发送（继续说话可接上）..."
-                            )
-                        }
-                        if (elapsedBuf >= VoiceTurnController.COMMIT_BUFFER_MS) {
-                            commitCurrentUtterance(eng)
-                        }
-                    }
-                }
+            } finally {
+                publishLiveMicLevel(0f)
             }
         }, "iflyterm-voice-audio")
         t.start()
@@ -718,6 +760,7 @@ class VoiceSessionService : Service() {
     }
 
     private fun commitCurrentUtterance(eng: VoicePluginEngine) {
+        publishLiveMicLevel(0f)
         val finalText = eng.finishAndResetUtterance().ifBlank { latestPartial }.trim()
         latestPartial = ""
         bufferStartedAtMs = 0L
@@ -751,6 +794,7 @@ class VoiceSessionService : Service() {
     }
 
     private fun sendTurnToConcierge(text: String, turnId: String, allowAutoRetry: Boolean) {
+        publishLiveMicLevel(0f)
         interruptPlaybackAndUpstream()
         sentenceChunker.clear()
         val turnGen = ttsGeneration.get()
@@ -1371,6 +1415,7 @@ class VoiceSessionService : Service() {
         initJob?.cancel()
         initJob = null
         recording.set(false)
+        publishLiveMicLevel(0f)
         cancelRevokeCountdown()
         interruptPlaybackAndUpstream()
         val rec = audioRecord
@@ -1394,6 +1439,7 @@ class VoiceSessionService : Service() {
             it.copy(
                 running = false,
                 phase = Phase.IDLE,
+                micLevel = 0f,
                 livePartialText = "",
                 commitBufferProgress = 0f,
                 bluetoothScoActive = false,

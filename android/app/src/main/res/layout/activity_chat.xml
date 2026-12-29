@@ -1103,7 +1103,7 @@
                 </LinearLayout>
             </LinearLayout>
 
-            <!-- Real-time Waveform + Live Caption Row -->
+            <!-- Real-time Status + Inline Waveform + Live Caption Row -->
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -1111,28 +1111,36 @@
                 android:orientation="horizontal"
                 android:paddingBottom="10dp">
 
-                <io.qzz.ifly.agychat.voice.VoiceLevelWaveView
-                    android:id="@+id/voiceWaveView"
-                    android:layout_width="40dp"
-                    android:layout_height="24dp"
-                    android:layout_marginEnd="10dp" />
-
                 <LinearLayout
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
                     android:orientation="vertical">
 
-                    <TextView
-                        android:id="@+id/tvVoiceInlineStatus"
+                    <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:ellipsize="end"
-                        android:maxLines="1"
-                        android:text="9527 · 聆听中..."
-                        android:textColor="@color/text_secondary"
-                        android:textSize="11.5sp"
-                        android:textStyle="bold" />
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:id="@+id/tvVoiceInlineStatus"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:ellipsize="end"
+                            android:maxLines="1"
+                            android:maxWidth="160dp"
+                            android:text="9527 · 聆听中"
+                            android:textColor="@color/text_secondary"
+                            android:textSize="12sp"
+                            android:textStyle="bold" />
+
+                        <io.qzz.ifly.agychat.voice.VoiceLevelWaveView
+                            android:id="@+id/voiceWaveView"
+                            android:layout_width="64dp"
+                            android:layout_height="34dp"
+                            android:layout_marginStart="8dp" />
+                    </LinearLayout>
 
                     <TextView
                         android:id="@+id/tvVoiceInlineCaption"

@@ -2370,8 +2370,7 @@ class ChatActivity : AppCompatActivity() {
                 binding.cardInlineVoiceCall.visibility = View.GONE
                 binding.cardComposer.visibility = View.VISIBLE
             }
-            voiceWaveAnimJob?.cancel()
-            voiceWaveAnimJob = null
+            stopVoiceWaveAnimation(muted = false)
             return
         }
 
@@ -2465,39 +2464,70 @@ class ChatActivity : AppCompatActivity() {
             binding.cardVoicePendingDispatch.visibility = View.GONE
         }
 
-        val waveMode = when (st.phase) {
-            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.PAUSED,
-            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.IDLE,
-            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.ERROR -> io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.MUTED
-            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.THINKING,
-            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.INITIALIZING -> io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.THINKING
-            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.SPEAKING -> io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.SPEAKING
-            else -> io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.LISTENING
-        }
-        binding.voiceWaveView.updateAudio(st.micLevel, waveMode)
+        // Drive the waveform strictly from local microphone amplitude while listening;
+        // stop and flatten it immediately on any non-listening state (decoupled from PC turns).
+        val isListeningPhase = st.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.LISTENING ||
+            st.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.BUFFERING_SEND
+        val hasMicPerm = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
 
-        val needTicker = waveMode == io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.THINKING ||
-            waveMode == io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.SPEAKING
-        if (needTicker) {
+        if (isListeningPhase && hasMicPerm) {
+            binding.voiceWaveView.visibility = View.VISIBLE
+            binding.voiceWaveView.updateAudio(
+                io.qzz.ifly.agychat.voice.VoiceSessionService.peekLiveMicLevel(),
+                io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.LISTENING
+            )
             if (voiceWaveAnimJob == null || voiceWaveAnimJob?.isActive != true) {
-                voiceWaveAnimJob = scope.launch {
-                    while (isActive && isActivityStarted) {
-                        val cur = io.qzz.ifly.agychat.voice.VoiceSessionService.state.value
-                        if (!cur.running) break
-                        val m = when (cur.phase) {
-                            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.THINKING,
-                            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.INITIALIZING -> io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.THINKING
-                            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.SPEAKING -> io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.SPEAKING
-                            else -> break
+                var launchedJob: Job? = null
+                launchedJob = scope.launch {
+                    try {
+                        while (isActive && isActivityStarted && !isFinishing && !isDestroyed) {
+                            val cur = io.qzz.ifly.agychat.voice.VoiceSessionService.state.value
+                            val stillListening = cur.running &&
+                                boundPid > 0L &&
+                                cur.focusWtPid == boundPid &&
+                                (cur.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.LISTENING ||
+                                    cur.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.BUFFERING_SEND)
+                            if (!stillListening) break
+                            val level = io.qzz.ifly.agychat.voice.VoiceSessionService.peekLiveMicLevel()
+                            binding.voiceWaveView.updateAudio(
+                                level,
+                                io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.LISTENING
+                            )
+                            delay(33L)
                         }
-                        binding.voiceWaveView.updateAudio(cur.micLevel, m)
-                        delay(110L)
+                    } finally {
+                        if (voiceWaveAnimJob === launchedJob) {
+                            voiceWaveAnimJob = null
+                            if (!isDestroyed && ::binding.isInitialized) {
+                                val cur = io.qzz.ifly.agychat.voice.VoiceSessionService.state.value
+                                val curMuted = cur.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.PAUSED ||
+                                    cur.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.ERROR ||
+                                    cur.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.IDLE
+                                binding.voiceWaveView.resetToIdle(muted = curMuted)
+                            }
+                        }
                     }
                 }
+                voiceWaveAnimJob = launchedJob
             }
         } else {
-            voiceWaveAnimJob?.cancel()
-            voiceWaveAnimJob = null
+            val isMutedOrError = !hasMicPerm ||
+                st.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.PAUSED ||
+                st.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.ERROR ||
+                st.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.IDLE
+            stopVoiceWaveAnimation(muted = isMutedOrError)
+        }
+    }
+
+    private fun stopVoiceWaveAnimation(muted: Boolean) {
+        val prev = voiceWaveAnimJob
+        voiceWaveAnimJob = null
+        prev?.cancel()
+        if (::binding.isInitialized) {
+            binding.voiceWaveView.resetToIdle(muted = muted)
         }
     }
 
@@ -2740,8 +2770,7 @@ class ChatActivity : AppCompatActivity() {
 
     override fun onStop() {
         isActivityStarted = false
-        voiceWaveAnimJob?.cancel()
-        voiceWaveAnimJob = null
+        stopVoiceWaveAnimation(muted = false)
         DownloadTaskStore.removeListener(downloadStoreListener)
         downloadCardRefreshPending = false
         if (::binding.isInitialized) {
@@ -2772,8 +2801,7 @@ class ChatActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        voiceWaveAnimJob?.cancel()
-        voiceWaveAnimJob = null
+        stopVoiceWaveAnimation(muted = false)
         if (::inlineAudioPlayer.isInitialized) {
             inlineAudioPlayer.release()
         }
