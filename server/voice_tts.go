@@ -215,13 +215,34 @@ func (s *edgeTTSService) adjustClockSkewFromResp(resp *http.Response) bool {
 }
 
 func (s *edgeTTSService) synthesize(ctx context.Context, text, voice, rate, pitch string) ([]byte, error) {
-	audio, resp, err := s.synthesizeOnce(ctx, text, voice, rate, pitch)
-	if err != nil && resp != nil && resp.StatusCode == http.StatusForbidden {
-		if s.adjustClockSkewFromResp(resp) {
-			audio, _, err = s.synthesizeOnce(ctx, text, voice, rate, pitch)
+	const maxAttempts = 3
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		audio, resp, err := s.synthesizeOnce(ctx, text, voice, rate, pitch)
+		if err == nil {
+			return audio, nil
+		}
+		lastErr = err
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		if resp != nil && resp.StatusCode == http.StatusForbidden {
+			s.adjustClockSkewFromResp(resp)
+		}
+		if attempt+1 < maxAttempts {
+			timer := time.NewTimer(250 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
 		}
 	}
-	return audio, err
+	return nil, lastErr
 }
 
 func (s *edgeTTSService) synthesizeOnce(ctx context.Context, text, voice, rate, pitch string) ([]byte, *http.Response, error) {
@@ -275,7 +296,7 @@ func (s *edgeTTSService) synthesizeOnce(ctx context.Context, text, voice, rate, 
 	reqID := edgeRandomHex(16)
 	escapedText := html.EscapeString(text)
 	ssml := fmt.Sprintf(
-		"<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='zh-CN'>"+
+		"<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>"+
 			"<voice name='%s'><prosody pitch='%s' rate='%s' volume='+0%%'>%s</prosody></voice></speak>",
 		voice, pitch, rate, escapedText,
 	)
