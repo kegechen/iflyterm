@@ -43,6 +43,7 @@ import io.qzz.ifly.agychat.data.AgySearchHit
 import io.qzz.ifly.agychat.data.AgyTabSummary
 import io.qzz.ifly.agychat.data.AppUpdateManager
 import io.qzz.ifly.agychat.data.ChatSessionStore
+import io.qzz.ifly.agychat.data.ColdStartSkeletonStore
 import io.qzz.ifly.agychat.data.ConversationsPayload
 import io.qzz.ifly.agychat.data.DiagLogStore
 import io.qzz.ifly.agychat.data.DiagSyncAgent
@@ -54,6 +55,8 @@ import io.qzz.ifly.agychat.data.ServerHealthInfo
 import io.qzz.ifly.agychat.data.ServerUpgradeManager
 import io.qzz.ifly.agychat.data.SessionNotifier
 import io.qzz.ifly.agychat.data.SessionStateHelper
+import io.qzz.ifly.agychat.data.SkeletonBlueprint
+import io.qzz.ifly.agychat.data.SkeletonRowSpec
 import io.qzz.ifly.agychat.databinding.ActivityMainBinding
 import io.qzz.ifly.agychat.databinding.ItemConversationBinding
 import io.qzz.ifly.agychat.tsnet.TsnetBridge
@@ -69,6 +72,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity() {
     companion object {
@@ -122,6 +126,10 @@ class MainActivity : AppCompatActivity() {
     private var hostEditorSheet: com.google.android.material.bottomsheet.BottomSheetDialog? = null
     private var isQrScanInFlight: Boolean = false
     private var currentContentMode: HomeContentMode = HomeContentMode.SKELETON_LOADING
+    private var skeletonFadeSeq: Long = 0L
+    private var pendingSkeletonFadeRunnable: Runnable? = null
+    private var pendingSkeletonCaptureRunnable: Runnable? = null
+    private val skeletonBlueprintCache = mutableMapOf<String, SkeletonBlueprint?>()
     private var connectAttemptStartedAtMs: Long = 0L
     private var reconnectingSinceMs: Long = 0L
     private var runningSinceMs: Long = 0L
@@ -173,6 +181,14 @@ class MainActivity : AppCompatActivity() {
             if (isFinishing || isDestroyed) return
             fetchJob?.cancel()
             fetchJob = null
+            pendingSkeletonCaptureRunnable?.let { binding.rvConversations.removeCallbacks(it) }
+            pendingSkeletonCaptureRunnable = null
+            pendingSkeletonFadeRunnable?.let { binding.rvConversations.removeCallbacks(it) }
+            pendingSkeletonFadeRunnable = null
+            skeletonFadeSeq++
+            binding.layoutColdStartSkeleton.animate().cancel()
+            binding.layoutColdStartSkeleton.visibility = View.GONE
+            binding.layoutColdStartSkeleton.alpha = 1f
             isFetchingConversations = false
             lastLoadedOk = false
             hasLiveLoaded = false
@@ -1288,6 +1304,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        captureSkeletonBlueprintNow(AgyChatApp.instance.getActiveHostId())
         super.onPause()
         isActivityResumed = false
         pausedAtElapsedMs = android.os.SystemClock.elapsedRealtime()
@@ -1328,6 +1345,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        skeletonFadeSeq++
+        pendingSkeletonCaptureRunnable?.let { binding.rvConversations.removeCallbacks(it) }
+        pendingSkeletonCaptureRunnable = null
+        pendingSkeletonFadeRunnable?.let { binding.rvConversations.removeCallbacks(it) }
+        pendingSkeletonFadeRunnable = null
+        binding.layoutColdStartSkeleton.animate().cancel()
         addMenuPopup?.dismiss()
         addMenuPopup = null
         networkStatusSheet?.dismiss()
@@ -1851,6 +1874,53 @@ class MainActivity : AppCompatActivity() {
         showNetworkStatusSheet(fromError = true)
     }
 
+    private fun getOrLoadSkeletonBlueprint(hostId: String): SkeletonBlueprint? {
+        val cleanId = hostId.trim()
+        if (cleanId.isEmpty()) return null
+        if (skeletonBlueprintCache.containsKey(cleanId)) {
+            return skeletonBlueprintCache[cleanId]
+        }
+        val loaded = ColdStartSkeletonStore.load(this, cleanId)
+        skeletonBlueprintCache[cleanId] = loaded
+        return loaded
+    }
+
+    private fun clearSkeletonBlueprint(hostId: String) {
+        val cleanId = hostId.trim()
+        if (cleanId.isEmpty()) return
+        skeletonBlueprintCache[cleanId] = null
+        ColdStartSkeletonStore.clear(this, cleanId)
+        if (AgyChatApp.instance.getActiveHostId() == cleanId) {
+            binding.viewColdStartSkeleton.setBlueprint(null)
+        }
+    }
+
+    private fun scheduleSkeletonBlueprintCapture(hostId: String) {
+        val cleanId = hostId.trim()
+        if (cleanId.isEmpty()) return
+        pendingSkeletonCaptureRunnable?.let { binding.rvConversations.removeCallbacks(it) }
+        val r = Runnable {
+            pendingSkeletonCaptureRunnable = null
+            if (!isFinishing && !isDestroyed) {
+                captureSkeletonBlueprintNow(cleanId)
+            }
+        }
+        pendingSkeletonCaptureRunnable = r
+        binding.rvConversations.post(r)
+    }
+
+    private fun captureSkeletonBlueprintNow(hostId: String) {
+        val cleanId = hostId.trim()
+        if (cleanId.isEmpty()) return
+        if (cleanId != AgyChatApp.instance.getActiveHostId()) return
+        if (currentContentMode != HomeContentMode.LIST || !hasLiveLoaded || searchQuery.isNotBlank()) return
+        val bp = adapter.captureTopSkeletonBlueprint(binding.rvConversations) ?: return
+        val existing = getOrLoadSkeletonBlueprint(cleanId)
+        if (existing == bp) return
+        skeletonBlueprintCache[cleanId] = bp
+        ColdStartSkeletonStore.save(this, cleanId, bp)
+    }
+
     private fun renderHomeContentMode(
         mode: HomeContentMode,
         title: String = "",
@@ -1868,6 +1938,7 @@ class MainActivity : AppCompatActivity() {
         onTertiary: (() -> Unit)? = null,
         skeletonHint: String = ""
     ) {
+        val prevMode = currentContentMode
         currentContentMode = mode
         val showSearch = mode != HomeContentMode.WELCOME_SETUP && mode != HomeContentMode.PAIRING
         binding.barSearch.visibility = if (showSearch) View.VISIBLE else View.GONE
@@ -1877,17 +1948,68 @@ class MainActivity : AppCompatActivity() {
 
         when (mode) {
             HomeContentMode.LIST -> {
-                binding.rvConversations.visibility = View.VISIBLE
-                binding.layoutColdStartSkeleton.visibility = View.GONE
                 binding.scrollEmptyState.visibility = View.GONE
+                binding.rvConversations.visibility = View.VISIBLE
+                val shouldCrossFade = prevMode == HomeContentMode.SKELETON_LOADING &&
+                    binding.layoutColdStartSkeleton.visibility == View.VISIBLE &&
+                    areSystemAnimatorsEnabled(this)
+                if (shouldCrossFade) {
+                    val seq = ++skeletonFadeSeq
+                    pendingSkeletonFadeRunnable?.let { binding.rvConversations.removeCallbacks(it) }
+                    binding.layoutColdStartSkeleton.animate().cancel()
+                    // Wait one frame so RecyclerView lays out real items directly beneath the skeleton.
+                    val fadeRunnable = Runnable {
+                        pendingSkeletonFadeRunnable = null
+                        if (isFinishing || isDestroyed || seq != skeletonFadeSeq || currentContentMode != HomeContentMode.LIST) {
+                            return@Runnable
+                        }
+                        binding.layoutColdStartSkeleton.animate()
+                            .alpha(0f)
+                            .setDuration(160L)
+                            .withEndAction {
+                                if (!isFinishing && !isDestroyed && seq == skeletonFadeSeq && currentContentMode == HomeContentMode.LIST) {
+                                    binding.layoutColdStartSkeleton.visibility = View.GONE
+                                    binding.layoutColdStartSkeleton.alpha = 1f
+                                }
+                            }
+                            .start()
+                    }
+                    pendingSkeletonFadeRunnable = fadeRunnable
+                    binding.rvConversations.post(fadeRunnable)
+                } else {
+                    skeletonFadeSeq++
+                    pendingSkeletonFadeRunnable?.let { binding.rvConversations.removeCallbacks(it) }
+                    pendingSkeletonFadeRunnable = null
+                    binding.layoutColdStartSkeleton.animate().cancel()
+                    binding.layoutColdStartSkeleton.visibility = View.GONE
+                    binding.layoutColdStartSkeleton.alpha = 1f
+                }
             }
             HomeContentMode.SKELETON_LOADING -> {
+                skeletonFadeSeq++
+                pendingSkeletonFadeRunnable?.let { binding.rvConversations.removeCallbacks(it) }
+                pendingSkeletonFadeRunnable = null
+                binding.layoutColdStartSkeleton.animate().cancel()
+                binding.layoutColdStartSkeleton.alpha = 1f
                 binding.rvConversations.visibility = View.GONE
-                binding.layoutColdStartSkeleton.visibility = View.VISIBLE
                 binding.scrollEmptyState.visibility = View.GONE
-                binding.tvSkeletonHint.text = skeletonHint.ifBlank { "正在连接电脑…" }
+                val bp = getOrLoadSkeletonBlueprint(AgyChatApp.instance.getActiveHostId())
+                binding.viewColdStartSkeleton.setBlueprint(bp)
+                if (bp != null) {
+                    // Blueprint aligns directly with rvConversations top (4dp); omit top hint bar so cards never jump.
+                    binding.tvSkeletonHint.visibility = View.GONE
+                } else {
+                    binding.tvSkeletonHint.visibility = View.VISIBLE
+                    binding.tvSkeletonHint.text = skeletonHint.ifBlank { "正在连接电脑…" }
+                }
+                binding.layoutColdStartSkeleton.visibility = View.VISIBLE
             }
             else -> {
+                skeletonFadeSeq++
+                pendingSkeletonFadeRunnable?.let { binding.rvConversations.removeCallbacks(it) }
+                pendingSkeletonFadeRunnable = null
+                binding.layoutColdStartSkeleton.animate().cancel()
+                binding.layoutColdStartSkeleton.alpha = 1f
                 binding.rvConversations.visibility = View.GONE
                 binding.layoutColdStartSkeleton.visibility = View.GONE
                 binding.scrollEmptyState.visibility = View.VISIBLE
@@ -3208,6 +3330,9 @@ class MainActivity : AppCompatActivity() {
         syncListBadgeTicker()
         if (rows.isNotEmpty()) {
             renderHomeContentMode(HomeContentMode.LIST)
+            if (fromLiveFetch && q.isEmpty()) {
+                scheduleSkeletonBlueprintCapture(hostId)
+            }
         } else if (q.isNotEmpty() && isServerSearching) {
             renderHomeContentMode(
                 mode = HomeContentMode.SEARCHING_REMOTE,
@@ -3230,6 +3355,9 @@ class MainActivity : AppCompatActivity() {
                 }
             )
         } else {
+            if (fromLiveFetch) {
+                clearSkeletonBlueprint(hostId)
+            }
             renderHomeContentMode(
                 mode = HomeContentMode.EMPTY_CONVERSATIONS,
                 title = "暂无终端会话",
@@ -3596,6 +3724,7 @@ class MainActivity : AppCompatActivity() {
                     isFocusable = true
                     setOnClickListener {
                         RelayAccountHelper.confirmDeleteHostWithUnbind(this@MainActivity, h) {
+                            clearSkeletonBlueprint(h.id)
                             sheet.dismiss()
                             updateHostHeaderUi()
                             refreshStatusUi()
@@ -4881,6 +5010,58 @@ class ConversationListAdapter(
         }
     }
 
+    fun captureTopSkeletonBlueprint(rv: RecyclerView): SkeletonBlueprint? {
+        if (rows.isEmpty() || rv.height <= 0 || rv.computeVerticalScrollOffset() > 0) return null
+        val dp = rv.resources.displayMetrics.density
+        if (!dp.isFinite() || dp <= 0f) return null
+        val maxY = rv.height + (40f * dp)
+        val out = ArrayList<SkeletonRowSpec>(rows.size.coerceAtMost(ColdStartSkeletonStore.MAX_ROWS))
+        var accY = rv.paddingTop.toFloat()
+        val limit = rows.size.coerceAtMost(ColdStartSkeletonStore.MAX_ROWS)
+        for (i in 0 until limit) {
+            if (accY > maxY) break
+            val vh = rv.findViewHolderForAdapterPosition(i) ?: break
+            val itemH = vh.itemView.height
+            if (itemH <= 0) break
+            val lp = vh.itemView.layoutParams as? ViewGroup.MarginLayoutParams
+            val topM = lp?.topMargin ?: 0
+            val botM = lp?.bottomMargin ?: 0
+            when (val row = rows[i]) {
+                is ListRow.Header -> {
+                    val hvh = vh as? HeaderVH ?: break
+                    val rawTextW = hvh.tv.paint.measureText(hvh.tv.text?.toString().orEmpty()) / dp
+                    val safeHeaderW = (if (rawTextW.isFinite()) rawTextW else 68f).coerceIn(44f, 180f).roundToInt().toFloat()
+                    out.add(
+                        SkeletonRowSpec(
+                            type = SkeletonRowSpec.TYPE_HEADER,
+                            heightDp = (itemH / dp).coerceIn(22f, 56f).roundToInt().toFloat(),
+                            headerWidthDp = safeHeaderW
+                        )
+                    )
+                }
+                is ListRow.TabRow -> {
+                    val ivh = vh as? ItemVH ?: break
+                    out.add(ivh.captureSkeletonRowSpec(dp, isHistory = false))
+                }
+                is ListRow.HistoryRow -> {
+                    val ivh = vh as? ItemVH ?: break
+                    out.add(ivh.captureSkeletonRowSpec(dp, isHistory = true))
+                }
+                is ListRow.LoadMoreHistory -> {
+                    out.add(
+                        SkeletonRowSpec(
+                            type = SkeletonRowSpec.TYPE_LOAD_MORE,
+                            heightDp = (itemH / dp).coerceIn(36f, 80f).roundToInt().toFloat()
+                        )
+                    )
+                }
+            }
+            accY += itemH + topM + botM
+        }
+        if (out.none { it.type == SkeletonRowSpec.TYPE_CARD }) return null
+        return SkeletonBlueprint(out)
+    }
+
     class HeaderVH(val tv: TextView) : RecyclerView.ViewHolder(tv)
     class LoadMoreVH(view: View, val btn: TextView) : RecyclerView.ViewHolder(view)
 
@@ -4889,6 +5070,39 @@ class ConversationListAdapter(
             private set
         private var boundActiveTasks: List<io.qzz.ifly.agychat.data.AgyTaskSummary> = emptyList()
         private var boundActiveTimers: List<io.qzz.ifly.agychat.data.AgyTimerSummary> = emptyList()
+
+        fun captureSkeletonRowSpec(dp: Float, isHistory: Boolean): SkeletonRowSpec {
+            val cardPx = b.cardContent.height.takeIf { it > 0 } ?: itemView.height
+            val rawHeightDp = cardPx / dp
+            val heightDp = (if (rawHeightDp.isFinite()) rawHeightDp else 96f).coerceIn(56f, 220f).roundToInt().toFloat()
+            val hasStateBar = !isHistory && b.llStateReasonBar.visibility == View.VISIBLE
+            val previewLines = b.tvPreview.lineCount.coerceIn(1, 2)
+            val hasChipRow = !isHistory && b.llCardChips.visibility == View.VISIBLE
+            val hasTeam = !isHistory && b.tvTeamBadge.visibility == View.VISIBLE
+            val titleAvail = b.tvTitle.width
+            val rawTitleFrac = if (titleAvail > 0) {
+                b.tvTitle.paint.measureText(b.tvTitle.text?.toString().orEmpty()) / titleAvail.toFloat()
+            } else 0.50f
+            val safeTitle = if (rawTitleFrac.isFinite()) rawTitleFrac.coerceIn(0.25f, 0.85f) else 0.50f
+            val titleFrac = ((safeTitle * 20f).roundToInt() / 20f).coerceIn(0.25f, 0.85f)
+            val metaAvail = b.tvMeta.width
+            val rawMetaFrac = if (metaAvail > 0) {
+                b.tvMeta.paint.measureText(b.tvMeta.text?.toString().orEmpty()) / metaAvail.toFloat()
+            } else 0.40f
+            val safeMeta = if (rawMetaFrac.isFinite()) rawMetaFrac.coerceIn(0.25f, 0.80f) else 0.40f
+            val metaFrac = ((safeMeta * 20f).roundToInt() / 20f).coerceIn(0.25f, 0.80f)
+            return SkeletonRowSpec(
+                type = SkeletonRowSpec.TYPE_CARD,
+                heightDp = heightDp,
+                isHistory = isHistory,
+                hasStateBar = hasStateBar,
+                previewLines = previewLines,
+                hasChipRow = hasChipRow,
+                hasTeam = hasTeam,
+                titleFrac = titleFrac,
+                metaFrac = metaFrac
+            )
+        }
 
         fun refreshDynamicBadges(nowMs: Long = System.currentTimeMillis()) {
             if (boundActiveTasks.isNotEmpty()) {

@@ -13,6 +13,8 @@ import android.util.AttributeSet
 import android.view.View
 import android.view.animation.LinearInterpolator
 import androidx.core.content.ContextCompat
+import io.qzz.ifly.agychat.data.SkeletonBlueprint
+import io.qzz.ifly.agychat.data.SkeletonRowSpec
 
 /**
  * Zero-allocation single-Canvas skeleton placeholder matching item_conversation.xml geometry
@@ -70,6 +72,15 @@ class ColdStartSkeletonView @JvmOverloads constructor(
     private var aggregatedVisible: Boolean = false
     private var animatorsEnabled: Boolean = true
     private var shimmerAnimator: ValueAnimator? = null
+    private var blueprint: SkeletonBlueprint? = null
+
+    fun setBlueprint(bp: SkeletonBlueprint?) {
+        if (blueprint == bp) return
+        blueprint = bp
+        invalidate()
+    }
+
+    fun hasBlueprint(): Boolean = blueprint?.rows?.isNotEmpty() == true
 
     private fun updateAnimator() {
         val shouldAnimate = isAttachedToWindow && aggregatedVisible && animatorsEnabled && width > 0
@@ -163,6 +174,19 @@ class ColdStartSkeletonView @JvmOverloads constructor(
             shimmerPaint.shader = null
         }
 
+        val bp = blueprint
+        if (bp != null && bp.rows.isNotEmpty()) {
+            drawBlueprint(canvas, w, h, bp)
+        } else {
+            drawDefaultSkeleton(canvas, w, h)
+        }
+
+        cardFillPaint.alpha = 255
+        cardStrokePaint.alpha = 255
+        shimmerPaint.alpha = 255
+    }
+
+    private fun drawDefaultSkeleton(canvas: Canvas, w: Float, h: Float) {
         val sideMargin = 12f * dp
         val cardLeft = sideMargin
         val cardRight = (w - sideMargin).coerceAtLeast(cardLeft + 1f)
@@ -207,10 +231,187 @@ class ColdStartSkeletonView @JvmOverloads constructor(
             )
             y += cardH + cardGap
         }
+    }
 
-        cardFillPaint.alpha = 255
-        cardStrokePaint.alpha = 255
-        shimmerPaint.alpha = 255
+    /**
+     * Draws a layout-matched skeleton from the host's last observed list geometry.
+     * Coordinates align directly with rvConversations (paddingTop=4dp, item_section_header,
+     * and item_conversation 12dp/4dp margins) so real cards fade in cleanly on top of the slots.
+     */
+    private fun drawBlueprint(canvas: Canvas, w: Float, h: Float, bp: SkeletonBlueprint) {
+        val sideMargin = 12f * dp
+        val cardLeft = sideMargin
+        val cardRight = (w - sideMargin).coerceAtLeast(cardLeft + 1f)
+        val cardPad = 12f * dp
+        val innerLeft = cardLeft + cardPad
+        val innerRight = (cardRight - cardPad).coerceAtLeast(innerLeft + 1f)
+        val innerW = (innerRight - innerLeft).coerceAtLeast(1f)
+        val cardVertMargin = 4f * dp
+
+        // Match rvConversations android:paddingTop="4dp"
+        var y = 4f * dp
+        var cardIndex = 0
+
+        for (i in 0 until bp.rows.size) {
+            val spec = bp.rows[i]
+            if (y > h) break
+            // Subtle vertical attenuation (1.0 -> 0.62) so cards feel anchored and ready to fill
+            val progressY = (y / h.coerceAtLeast(1f)).coerceIn(0f, 1f)
+            val alphaFactor = 1.0f - progressY * 0.36f
+            when (spec.type) {
+                SkeletonRowSpec.TYPE_HEADER -> {
+                    val rowH = spec.heightDp * dp
+                    // item_section_header has paddingTop=14dp, paddingBottom=6dp, 12sp text
+                    val barH = 10f * dp
+                    val barTop = y + (14f * dp + ((rowH - 20f * dp - barH) / 2f).coerceAtLeast(0f))
+                    val barW = (spec.headerWidthDp * dp).coerceAtMost(innerW)
+                    drawSectionHeader(canvas, 16f * dp, barTop, barW, alphaFactor)
+                    y += rowH
+                }
+                SkeletonRowSpec.TYPE_CARD -> {
+                    val cardTop = y + cardVertMargin
+                    val cardH = spec.heightDp * dp
+                    if (cardTop > h) break
+                    drawBlueprintCard(
+                        canvas = canvas,
+                        cardLeft = cardLeft,
+                        top = cardTop,
+                        cardRight = cardRight,
+                        cardH = cardH,
+                        innerLeft = innerLeft,
+                        innerRight = innerRight,
+                        innerW = innerW,
+                        alphaFactor = alphaFactor,
+                        spec = spec,
+                        cardIndex = cardIndex
+                    )
+                    cardIndex++
+                    y = cardTop + cardH + cardVertMargin
+                }
+                SkeletonRowSpec.TYPE_LOAD_MORE -> {
+                    val rowH = spec.heightDp * dp
+                    val pillW = (116f * dp).coerceAtMost(innerW * 0.55f)
+                    val pillH = 26f * dp
+                    val left = (w - pillW) / 2f
+                    val top = y + ((rowH - pillH) / 2f).coerceAtLeast(0f)
+                    shimmerPaint.alpha = (255f * alphaFactor * 0.85f).toInt().coerceIn(0, 255)
+                    barRect.set(left, top, left + pillW, top + pillH)
+                    canvas.drawRoundRect(barRect, pillH / 2f, pillH / 2f, shimmerPaint)
+                    y += rowH
+                }
+            }
+        }
+    }
+
+    private fun drawBlueprintCard(
+        canvas: Canvas,
+        cardLeft: Float,
+        top: Float,
+        cardRight: Float,
+        cardH: Float,
+        innerLeft: Float,
+        innerRight: Float,
+        innerW: Float,
+        alphaFactor: Float,
+        spec: SkeletonRowSpec,
+        cardIndex: Int
+    ) {
+        val a = (255f * alphaFactor).toInt().coerceIn(0, 255)
+        cardFillPaint.alpha = a
+        cardStrokePaint.alpha = a
+        shimmerPaint.alpha = a
+
+        val cardBottom = top + cardH
+        cardRect.set(cardLeft, top, cardRight, cardBottom)
+        cardPath.rewind()
+        cardPath.addRoundRect(cardRect, cardRadii, Path.Direction.CW)
+        canvas.drawPath(cardPath, cardFillPaint)
+        canvas.drawPath(cardPath, cardStrokePaint)
+
+        // Row 1: status dot + title + right status badge (both active & history cards have these)
+        val pad = 12f * dp
+        val row1Y = top + pad + 2f * dp
+        val titleH = 13.5f * dp
+        val dotR = 5.5f * dp
+        canvas.drawCircle(innerLeft + dotR, row1Y + titleH / 2f, dotR, shimmerPaint)
+        val titleLeft = innerLeft + dotR * 2f + 7f * dp
+
+        val pillW = (if (spec.isHistory) 34f else 44f) * dp
+        val pillH = 16f * dp
+        val pillTop = row1Y - 1.2f * dp
+        barRect.set(innerRight - pillW, pillTop, innerRight, pillTop + pillH)
+        canvas.drawRoundRect(barRect, pillH / 2f, pillH / 2f, shimmerPaint)
+
+        val maxTitleW = (innerRight - titleLeft - pillW - 10f * dp).coerceAtLeast(0f)
+        if (maxTitleW > 1f) {
+            val minTitleW = (36f * dp).coerceAtMost(maxTitleW)
+            val titleW = (maxTitleW * spec.titleFrac).coerceIn(minTitleW, maxTitleW)
+            barRect.set(titleLeft, row1Y, titleLeft + titleW, row1Y + titleH)
+            canvas.drawRoundRect(barRect, 6f * dp, 6f * dp, shimmerPaint)
+        }
+
+        // Anchor bottom meta row to bottom padding so middle content can never overflow
+        val metaH = 9.5f * dp
+        val metaY = (cardBottom - pad - metaH).coerceAtLeast(row1Y + titleH + 8f * dp)
+        val middleLimitY = metaY - 5f * dp
+
+        var curY = row1Y + titleH + 6f * dp
+
+        // Optional state reason bar (e.g. "等待中 · 定时等待 [⏰ 02:06]")
+        if (spec.hasStateBar) {
+            val barH = 22f * dp
+            if (curY + barH <= middleLimitY) {
+                shimmerPaint.alpha = (a * 0.72f).toInt().coerceIn(0, 255)
+                barRect.set(innerLeft, curY, innerRight, curY + barH)
+                canvas.drawRoundRect(barRect, 7f * dp, 7f * dp, shimmerPaint)
+                shimmerPaint.alpha = a
+                curY += barH + 6f * dp
+            }
+        }
+
+        // Preview line 1 (and optional line 2)
+        val previewH = 10.5f * dp
+        val p1Frac = PREVIEW_FRACTIONS[cardIndex % PREVIEW_FRACTIONS.size]
+        if (curY + previewH <= middleLimitY) {
+            val line1W = if (spec.previewLines >= 2) innerW * (0.86f + (cardIndex % 3) * 0.04f).coerceAtMost(0.96f) else innerW * p1Frac
+            barRect.set(innerLeft, curY, innerLeft + line1W, curY + previewH)
+            canvas.drawRoundRect(barRect, 5f * dp, 5f * dp, shimmerPaint)
+            curY += previewH + 5f * dp
+        }
+        if (spec.previewLines >= 2 && curY + previewH <= middleLimitY) {
+            val line2W = innerW * (0.48f + ((cardIndex + 1) % 3) * 0.14f).coerceAtMost(0.80f)
+            barRect.set(innerLeft, curY, innerLeft + line2W, curY + previewH)
+            canvas.drawRoundRect(barRect, 5f * dp, 5f * dp, shimmerPaint)
+            curY += previewH + 5f * dp
+        }
+
+        // Optional fallback chip row (e.g. running rbuild / background timer)
+        if (spec.hasChipRow) {
+            val chipH = 15f * dp
+            if (curY + chipH <= middleLimitY) {
+                val chipW = (74f * dp).coerceAtMost(innerW * 0.45f)
+                barRect.set(innerLeft, curY, innerLeft + chipW, curY + chipH)
+                canvas.drawRoundRect(barRect, chipH / 2f, chipH / 2f, shimmerPaint)
+            }
+        }
+
+        // Bottom meta row (optional Team pill + meta text)
+        var metaLeft = innerLeft
+        if (spec.hasTeam) {
+            val teamW = 46f * dp
+            val teamH = 14f * dp
+            val teamTop = metaY - (teamH - metaH) / 2f
+            barRect.set(metaLeft, teamTop, metaLeft + teamW, teamTop + teamH)
+            canvas.drawRoundRect(barRect, teamH / 2f, teamH / 2f, shimmerPaint)
+            metaLeft += teamW + 6f * dp
+        }
+        val availMetaW = (innerRight - metaLeft).coerceAtLeast(0f)
+        if (availMetaW > 1f) {
+            val minMetaW = (28f * dp).coerceAtMost(availMetaW)
+            val metaW = (availMetaW * spec.metaFrac).coerceIn(minMetaW, availMetaW)
+            barRect.set(metaLeft, metaY, metaLeft + metaW, metaY + metaH)
+            canvas.drawRoundRect(barRect, 4.5f * dp, 4.5f * dp, shimmerPaint)
+        }
     }
 
     private fun drawSectionHeader(canvas: Canvas, left: Float, top: Float, widthPx: Float, alphaFactor: Float) {
