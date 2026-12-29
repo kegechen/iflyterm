@@ -140,6 +140,27 @@ export function uploadImage(file) {
   return requestJson('/api/agy/upload', { method: 'POST', body: fd });
 }
 
+export function pickLocalPaths(mode = 'files', initialDir = '') {
+  return requestJson('/api/local/pick-paths', {
+    method: 'POST',
+    body: JSON.stringify({ mode, initial_dir: initialDir || '' })
+  });
+}
+
+export function readClipboardLocalPaths() {
+  return requestJson('/api/local/clipboard-paths', {
+    method: 'POST',
+    body: JSON.stringify({})
+  });
+}
+
+export function statLocalPaths(paths = []) {
+  return requestJson('/api/local/stat-paths', {
+    method: 'POST',
+    body: JSON.stringify({ paths: Array.isArray(paths) ? paths : [] })
+  });
+}
+
 export function fileDownloadUrl(filePath) {
   return '/api/agy/file?path=' + encodeURIComponent(filePath);
 }

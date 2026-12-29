@@ -3,7 +3,7 @@
 import {
   escapeHtml,
   renderMarkdown,
-  extractUserImages,
+  parseUserMessageMeta,
   extractAssistantFiles,
   isImageFilePath,
   isPreviewableFilePath,
@@ -511,6 +511,53 @@ function renderToolGroupHtml(group, expandedTools, expandedFullOut, highlightSeq
     + '</div></div>';
 }
 
+function shortParentDirHint(fullPath) {
+  const s = String(fullPath || '').replace(/[/\\]+$/, '');
+  const idx = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+  if (idx <= 0) return '';
+  const dir = s.slice(0, idx);
+  return dir.length > 42 ? ('…' + dir.slice(-40)) : dir;
+}
+
+function renderUserQuoteBlockHtml(quote) {
+  if (!quote) return '';
+  const roleLabel = escapeHtml(quote.role || 'AI 助手');
+  const seqTag = quote.seq > 0 ? (' #' + Number(quote.seq)) : '';
+  const head = '引用 ' + roleLabel + seqTag;
+  const textHtml = escapeHtml(quote.text || '');
+  if (quote.seq > 0) {
+    return '<button type="button" class="msg-quote-block clickable" data-act="jump-quote" data-quote-seq="' + Number(quote.seq) + '" title="点击定位原消息 #' + Number(quote.seq) + '">'
+      + '<span class="msg-quote-head">' + head + '</span>'
+      + '<span class="msg-quote-text">' + textHtml + '</span>'
+      + '</button>';
+  }
+  return '<div class="msg-quote-block">'
+    + '<span class="msg-quote-head">' + head + '</span>'
+    + '<span class="msg-quote-text">' + textHtml + '</span>'
+    + '</div>';
+}
+
+function renderUserLocalPathsHtml(localPaths) {
+  if (!Array.isArray(localPaths) || localPaths.length === 0) return '';
+  return '<div class="user-local-path-strip">'
+    + localPaths.map(lp => {
+      const icon = lp.isDir ? '📁' : '📄';
+      const dirHint = shortParentDirHint(lp.path);
+      const canPreview = !lp.isDir && isPreviewableFilePath(lp.path);
+      return '<div class="user-local-path-pill">'
+        + '<button type="button" class="user-local-path-main" data-act="copy-local-path" data-local-path="' + escapeHtml(lp.path) + '" title="点击复制完整路径：' + escapeHtml(lp.path) + '">'
+        + '<span class="user-local-path-icon" aria-hidden="true">' + icon + '</span>'
+        + '<span class="user-local-path-name">' + escapeHtml(lp.name || lp.path) + '</span>'
+        + (dirHint ? '<span class="user-local-path-dir">' + escapeHtml(dirHint) + '</span>' : '')
+        + '</button>'
+        + (canPreview
+          ? '<button type="button" class="user-local-path-preview" data-file-path="' + escapeHtml(lp.path) + '" title="预览该文件">预览</button>'
+          : '')
+        + '</div>';
+    }).join('')
+    + '</div>';
+}
+
 export function buildMessageNodeSpecs(store, fileSizeCache) {
   const active = store.active;
   const hasSession = !!(active.conversationId || active.boundPid > 0);
@@ -575,7 +622,7 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
         key: 'seq_' + it.seq,
         sig,
         renderHtml: () => {
-          const { images, cleanText } = extractUserImages(it.content);
+          const { quote, images, localPaths, cleanText } = parseUserMessageMeta(it.content);
           let imgHtml = '';
           if (images.length > 0) {
             imgHtml = '<div class="user-img-strip">'
@@ -583,11 +630,21 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
                 + '" data-act="open-image" data-file-path="' + escapeHtml(p) + '" alt="附图" loading="lazy">').join('')
               + '</div>';
           }
+          const localPathsHtml = renderUserLocalPathsHtml(localPaths);
+          const quoteHtml = renderUserQuoteBlockHtml(quote);
+          const hasBubble = !!(quoteHtml || cleanText);
           return '<div class="msg-row user' + (isHit ? ' highlight-hit' : '') + '" data-seq="' + it.seq + '">'
             + imgHtml
-            + (cleanText ? '<div class="msg-bubble">' + escapeHtml(cleanText) + '</div>' : '')
+            + localPathsHtml
+            + (hasBubble
+              ? '<div class="msg-bubble">'
+                + quoteHtml
+                + (cleanText ? '<div class="msg-user-text">' + escapeHtml(cleanText) + '</div>' : '')
+                + '</div>'
+              : '')
             + '<div class="msg-footer-bar">'
             + (clock ? '<span>' + escapeHtml(clock) + '</span>' : '')
+            + '<button type="button" class="msg-act-link" data-act="quote-msg" data-seq="' + it.seq + '">引用</button>'
             + '<button type="button" class="msg-act-link" data-act="copy-msg" data-seq="' + it.seq + '">复制</button>'
             + '<button type="button" class="msg-act-link" data-act="refill-msg" data-seq="' + it.seq + '">重新填入</button>'
             + '</div></div>';
@@ -683,6 +740,9 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
           + '<div class="msg-footer-bar">'
           + (clock ? '<span>' + escapeHtml(clock) + '</span>' : '')
           + (it.model ? '<span>' + escapeHtml(it.model) + '</span>' : '')
+          + (it.role !== 'system'
+            ? '<button type="button" class="msg-act-link" data-act="quote-msg" data-seq="' + it.seq + '">引用</button>'
+            : '')
           + '<button type="button" class="msg-act-link" data-act="copy-msg" data-seq="' + it.seq + '">复制</button>'
           + (it.role !== 'system' && (it.content || '').trim()
             ? '<button type="button" class="msg-act-link" data-act="share-msg" data-seq="' + it.seq + '">分享卡片</button>'
@@ -699,7 +759,7 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
       key: op.localId,
       sig,
       renderHtml: () => {
-        const { images, cleanText } = extractUserImages(op.text);
+        const { quote, images, localPaths, cleanText } = parseUserMessageMeta(op.text);
         let stHtml = '';
         if (op.status === 'sending') {
           stHtml = '<div class="opt-status sending">' + (op.mode === 'steer' ? '⚡ 正在引导发送...' : '发送中...') + '</div>';
@@ -715,9 +775,19 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
             + '<button type="button" data-act="edit-opt" data-opt-id="' + escapeHtml(op.localId) + '">编辑</button>'
             + '<button type="button" data-act="drop-opt" data-opt-id="' + escapeHtml(op.localId) + '">放弃</button></div>';
         }
+        const localPathsHtml = renderUserLocalPathsHtml(localPaths);
+        const quoteHtml = renderUserQuoteBlockHtml(quote);
+        const bodyText = cleanText || (!images.length && !localPaths.length && !quote ? op.text : '');
+        const hasBubble = !!(quoteHtml || bodyText);
         return '<div class="msg-row user">'
           + (images.length ? '<div class="user-img-strip">' + images.map(p => '<img class="user-img-thumb" src="' + escapeHtml(fileDownloadUrl(p)) + '" alt="附图">').join('') + '</div>' : '')
-          + '<div class="msg-bubble">' + escapeHtml(cleanText || op.text) + '</div>'
+          + localPathsHtml
+          + (hasBubble
+            ? '<div class="msg-bubble">'
+              + quoteHtml
+              + (bodyText ? '<div class="msg-user-text">' + escapeHtml(bodyText) + '</div>' : '')
+              + '</div>'
+            : '')
           + stHtml
           + '</div>';
       }
@@ -898,6 +968,27 @@ export function renderPendingAuthHtml(store) {
     + '</div></div>';
 }
 
+function summarizeQueuedPromptText(rawText) {
+  const meta = parseUserMessageMeta(rawText || '');
+  const parts = [];
+  if (meta.quote) {
+    parts.push(meta.quote.seq > 0 ? ('[引用 #' + meta.quote.seq + ']') : '[引用]');
+  }
+  if (meta.images.length > 0) {
+    parts.push(meta.images.length === 1 ? '[图片]' : ('[图片×' + meta.images.length + ']'));
+  }
+  if (meta.localPaths.length > 0) {
+    if (meta.localPaths.length === 1) {
+      parts.push((meta.localPaths[0].isDir ? '[目录] ' : '[路径] ') + meta.localPaths[0].name);
+    } else {
+      parts.push('[本地路径×' + meta.localPaths.length + ']');
+    }
+  }
+  const clean = (meta.cleanText || '').replace(/\s+/g, ' ').trim();
+  if (clean) parts.push(clean);
+  return parts.join(' ') || String(rawText || '').replace(/\s+/g, ' ').trim();
+}
+
 export function renderQueueTrayHtml(store) {
   const q = store.active.queuedPrompts || [];
   if (q.length === 0) return '';
@@ -909,14 +1000,15 @@ export function renderQueueTrayHtml(store) {
     + '<button type="button" class="mini-btn" data-qtray-act="toggle">' + (collapsed ? '展开 ▸' : '收起 ▾') + '</button>'
     + '</div></div>';
   if (!collapsed) {
-    html += '<div class="queue-items">' + q.map(item =>
-      '<div class="queue-item" data-qid="' + escapeHtml(item.id) + '">'
-      + '<span class="queue-item-text" title="' + escapeHtml(item.text) + '">' + escapeHtml(item.text) + '</span>'
-      + '<button type="button" class="mini-btn" data-qtray-act="steer" data-qid="' + escapeHtml(item.id) + '" title="立即引导发送 (Alt+M)">⚡ 引导</button>'
-      + '<button type="button" class="mini-btn" data-qtray-act="edit" data-qid="' + escapeHtml(item.id) + '" title="编辑回填">编辑</button>'
-      + '<button type="button" class="mini-btn" data-qtray-act="del" data-qid="' + escapeHtml(item.id) + '" title="删除">删除</button>'
-      + '</div>'
-    ).join('') + '</div>';
+    html += '<div class="queue-items">' + q.map(item => {
+      const summary = summarizeQueuedPromptText(item.text);
+      return '<div class="queue-item" data-qid="' + escapeHtml(item.id) + '">'
+        + '<span class="queue-item-text" title="' + escapeHtml(summary) + '">' + escapeHtml(summary) + '</span>'
+        + '<button type="button" class="mini-btn" data-qtray-act="steer" data-qid="' + escapeHtml(item.id) + '" title="立即引导发送 (Alt+M)">⚡ 引导</button>'
+        + '<button type="button" class="mini-btn" data-qtray-act="edit" data-qid="' + escapeHtml(item.id) + '" title="编辑回填">编辑</button>'
+        + '<button type="button" class="mini-btn" data-qtray-act="del" data-qid="' + escapeHtml(item.id) + '" title="删除">删除</button>'
+        + '</div>';
+    }).join('') + '</div>';
   }
   return html;
 }

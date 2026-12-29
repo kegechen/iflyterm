@@ -108,6 +108,7 @@
       <button type="button" class="scroll-bottom-fab" id="btnScrollBottom" title="回到底部" aria-label="回到底部">
         <svg viewBox="0 0 24 24"><path d="M20 12l-1.41-1.41L13 16.17V4h-2v12.17l-5.58-5.59L4 12l8 8 8-8z"/></svg>
       </button>
+      <button type="button" class="selection-quote-fab hidden" id="btnSelectionQuote" title="引用选中内容">❝ 引用选中</button>
     </div>
 
     <!-- 交互卡片区：认证提示 & ask_question -->
@@ -141,11 +142,15 @@
         <div class="suggest-tray hidden" id="suggestTray"></div>
 
         <div class="composer-card" id="composerCard">
+          <div class="quote-preview-bar hidden" id="quotePreviewBar"></div>
           <div class="attach-strip hidden" id="attachStrip"></div>
           <textarea id="composerInput" rows="1" placeholder="输入消息...（/ 命令，@ 提及会话或路径，支持粘贴/拖拽图片）"></textarea>
           <div class="composer-toolbar">
             <div class="composer-left">
               <input type="file" id="imageFileInput" accept="image/png,image/jpeg,image/webp,image/gif" multiple class="hidden">
+              <button type="button" class="tool-icon-btn local-add-btn hidden" id="btnLocalAdd" title="选择本机文件/目录（零上传直引路径）或上传图片">
+                <svg viewBox="0 0 24 24"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg>
+              </button>
               <button type="button" class="tool-icon-btn" id="btnPickImage" title="添加图片（或直接粘贴/拖拽）">
                 <svg viewBox="0 0 24 24"><path d="M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z"/></svg>
               </button>

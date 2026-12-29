@@ -5348,6 +5348,7 @@ func registerAgyChatRoutes(
 	registerAgyQueueRoutes(mux, mgr, queues, checkAuth, getCachedTitle)
 	registerAgyDraftRoutes(mux, mgr, drafts, checkAuth, getCachedTitle)
 	registerFSCompleteRoutes(mux, checkAuth)
+	registerLocalPathRoutes(mux, checkAuth)
 	queues.StartDrainLoop(rootCtx, mgr, getCachedTitle)
 
 	// Slash command & local skill catalog for real-time "/" autocomplete.
@@ -5980,6 +5981,7 @@ func registerAgyChatRoutes(
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"tabs":          tabs,
 				"conversations": []AgyConversationSummary{},
+				"local_desktop": isDirectLoopbackDesktopRequest(r),
 			})
 			return
 		}
@@ -6043,6 +6045,7 @@ func registerAgyChatRoutes(
 			"host_name":      sanitizedHostName(),
 			"server_version": currentVersion(),
 			"server_time":    time.Now().UTC().Format(time.RFC3339),
+			"local_desktop":  isDirectLoopbackDesktopRequest(r),
 		}
 		if stagedVer := stagedUpdateVersionForAPI(); stagedVer != "" {
 			resp["staged_update_version"] = stagedVer

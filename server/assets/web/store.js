@@ -141,7 +141,8 @@ export function createInitialStore() {
       os: '',
       name: 'iFlyTerm',
       version: '',
-      connected: true
+      connected: true,
+      localDesktop: false
     },
     stabilizer: new ConversationOrderStabilizer(),
     tabs: [],
@@ -198,6 +199,8 @@ export function createInitialStore() {
       queueCollapsed: false,
       questionDrafts: new Map(), // questionId -> [{ selectedIndices: Set, useOther, otherText }]
       pendingImages: [], // { id, file, objectUrl }
+      pendingLocalPaths: [], // { id, path, name, is_dir, size }
+      pendingQuotes: new Map(), // sessionKey -> { seq, role, text, isSelection }
       uploadingImages: false,
       inChatSearchOpen: false,
       inChatSearchQuery: '',

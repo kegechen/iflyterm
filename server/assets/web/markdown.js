@@ -93,23 +93,205 @@ export function formatShortClock(iso) {
   return pad(d.getHours()) + ':' + pad(d.getMinutes());
 }
 
-// Extract "[附图路径: <path>]" lines from user messages (aligned with Android ChatImageHelper).
-export function extractUserImages(text) {
-  const raw = String(text || '');
-  const images = [];
-  const kept = [];
-  const lineRe = /^\s*\[附图路径:\s*(.+?)\]\s*$/;
-  for (const line of raw.split(/\r?\n/)) {
-    const m = lineRe.exec(line);
-    if (m && m[1]) {
-      images.push(m[1].trim());
+const QUOTE_MAX_CHARS = 600;
+const QUOTE_MAX_LINES = 10;
+const QUOTE_CODE_FOLD_LINES = 6;
+
+function localPathBaseName(rawPath) {
+  const s = String(rawPath || '').replace(/[/\\]+$/, '');
+  if (!s) return String(rawPath || '');
+  const idx = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+  return idx >= 0 ? (s.slice(idx + 1) || s) : s;
+}
+
+function collapseLongFencedCodeBlocks(text) {
+  const lines = text.split('\n');
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    const m = /^\s*(```+|~~~+)\s*([^\s`~]*)\s*$/.exec(lines[i]);
+    if (!m) {
+      out.push(lines[i]);
+      i++;
+      continue;
+    }
+    const fence = m[1];
+    const fenceChar = fence[0];
+    const fenceLen = fence.length;
+    const lang = m[2] || '';
+    const closeRe = new RegExp('^\\s*' + fenceChar + '{' + fenceLen + ',}\\s*$');
+    const codeLines = [];
+    let closed = false;
+    i++;
+    while (i < lines.length) {
+      if (closeRe.test(lines[i])) {
+        closed = true;
+        i++;
+        break;
+      }
+      codeLines.push(lines[i]);
+      i++;
+    }
+    if (codeLines.length > QUOTE_CODE_FOLD_LINES) {
+      out.push(fence + lang);
+      out.push('...（代码已省略）');
+      out.push(fence);
     } else {
-      kept.push(line);
+      out.push(fence + lang);
+      for (const cl of codeLines) out.push(cl);
+      if (closed) out.push(fence);
     }
   }
+  return out.join('\n');
+}
+
+// Sanitize a message or user selection into a clean, bounded quote excerpt
+// (anti-nesting, base64 cleanup, long fenced code folding, max 10 lines / 600 chars).
+export function sanitizeQuoteExcerpt(raw, isSelection = false) {
+  let s = String(raw == null ? '' : raw).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+
+  // Strip nested quote blocks to prevent quote-inside-quote loops.
+  const nestedQuoteRe = /\[引用消息[^\]]*\][\s\S]*?\[\/引用消息\]\s*/g;
+  let prev = '';
+  while (s !== prev) {
+    prev = s;
+    s = s.replace(nestedQuoteRe, '');
+  }
+
+  // Strip attachment / local path header lines.
+  const keptLines = [];
+  for (const line of s.split('\n')) {
+    if (/^\s*\[(附图路径|本地路径|本地目录):\s*.+?\]\s*$/.test(line)) {
+      continue;
+    }
+    keptLines.push(line);
+  }
+  s = keptLines.join('\n');
+
+  // Replace Markdown inline base64 images first, then bare base64 data-URI images.
+  s = s.replace(/!\[[^\]]*\]\(data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=_-]+\)/gi, '[图片]');
+  s = s.replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=_-]+/gi, '[图片]');
+
+  // Fold long fenced code blocks (> 6 lines) when quoting an entire message.
+  if (!isSelection) {
+    s = collapseLongFencedCodeBlocks(s);
+  }
+
+  // Normalize excessive blank lines and trim outer whitespace.
+  s = s.replace(/\n{3,}/g, '\n\n').trim();
+  if (!s) return '';
+
+  let lines = s.split('\n');
+  let truncated = false;
+  if (lines.length > QUOTE_MAX_LINES) {
+    lines = lines.slice(0, QUOTE_MAX_LINES);
+    truncated = true;
+  }
+  let res = lines.join('\n').trimEnd();
+  if (res.length > QUOTE_MAX_CHARS) {
+    res = res.slice(0, QUOTE_MAX_CHARS - 1).trimEnd();
+    truncated = true;
+  }
+  if (truncated) {
+    if (!res.endsWith('…')) {
+      if (res.length >= QUOTE_MAX_CHARS) {
+        res = res.slice(0, QUOTE_MAX_CHARS - 1).trimEnd();
+      }
+      res += '…';
+    }
+  }
+  return res;
+}
+
+// Build cross-platform plain-text quoted prompt compatible with Web & Android & all CLIs.
+export function buildQuotedPrompt(quote, bodyText) {
+  const body = String(bodyText == null ? '' : bodyText).trim();
+  if (!quote) return body;
+  const seqNum = Number(quote.seq || 0);
+  const rawRole = String(quote.role || '').trim();
+  const roleLabel = (rawRole === 'user' || rawRole === '你') ? '你' : 'AI 助手';
+  const excerpt = sanitizeQuoteExcerpt(quote.text || '', !!quote.isSelection) || '（空消息）';
+  const quotedLines = excerpt.split('\n').map(l => '> ' + l).join('\n');
+  const header = seqNum > 0
+    ? ('[引用消息 #' + seqNum + ' · ' + roleLabel + ']')
+    : ('[引用消息 · ' + roleLabel + ']');
+  const block = header + '\n' + quotedLines + '\n[/引用消息]';
+  return body ? (block + '\n\n' + body) : block;
+}
+
+// Unified parser for user messages (aligned 100% with Android ChatQuoteHelper):
+// extracts optional leading quote block, then leading contiguous [附图路径: ...],
+// [本地路径: ...], [本地目录: ...] header lines, preserving all remaining lines verbatim as cleanText.
+export function parseUserMessageMeta(content) {
+  let raw = String(content == null ? '' : content).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  let quote = null;
+
+  const quoteRe = /^\s*\[引用消息(?:\s*#(\d+))?(?:\s*[·•|\-]\s*([^\]]+?))?\s*\][ \t]*\n([\s\S]*?)\n\[\/引用消息\][ \t]*(?:\n)*/;
+  const qm = quoteRe.exec(raw);
+  if (qm) {
+    const seq = Number(qm[1] || 0);
+    const role = (qm[2] || '').trim() || 'AI 助手';
+    const bodyLines = (qm[3] || '').split('\n').map(ln => ln.replace(/^\s*>\s?/, ''));
+    quote = {
+      seq: Number.isFinite(seq) && seq > 0 ? seq : 0,
+      role,
+      text: bodyLines.join('\n').trim()
+    };
+    raw = raw.slice(qm[0].length);
+  }
+
+  const images = [];
+  const localPaths = [];
+  const imgLineRe = /^\s*\[附图路径:\s*(.+?)\]\s*$/;
+  const localFileRe = /^\s*\[本地路径:\s*(.+?)\]\s*$/;
+  const localDirRe = /^\s*\[本地目录:\s*(.+?)\]\s*$/;
+
+  const lines = raw.split('\n');
+  let bodyStart = lines.length;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.trim() === '') {
+      continue;
+    }
+    let m = imgLineRe.exec(line);
+    if (m && m[1]) {
+      images.push(m[1].trim());
+      continue;
+    }
+    m = localFileRe.exec(line);
+    if (m && m[1]) {
+      const p = m[1].trim();
+      localPaths.push({ path: p, isDir: false, name: localPathBaseName(p) });
+      continue;
+    }
+    m = localDirRe.exec(line);
+    if (m && m[1]) {
+      const p = m[1].trim();
+      localPaths.push({ path: p, isDir: true, name: localPathBaseName(p) });
+      continue;
+    }
+    bodyStart = i;
+    break;
+  }
+
+  const cleanText = bodyStart < lines.length
+    ? lines.slice(bodyStart).join('\n').replace(/^\n+/, '').replace(/\n+$/, '')
+    : '';
+
   return {
+    quote,
     images,
-    cleanText: kept.join('\n').replace(/^\n+/, '').replace(/\n+$/, '')
+    localPaths,
+    cleanText
+  };
+}
+
+// Extract "[附图路径: <path>]" lines from user messages (aligned with Android ChatImageHelper).
+export function extractUserImages(text) {
+  const meta = parseUserMessageMeta(text);
+  return {
+    images: meta.images,
+    cleanText: meta.cleanText
   };
 }
 
