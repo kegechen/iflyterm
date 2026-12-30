@@ -1,4 +1,4 @@
-import { common } from '@kit.AbilityKit';
+import { bundleManager, common } from '@kit.AbilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { http } from '@kit.NetworkKit';
 import { webview } from '@kit.ArkWeb';
@@ -19,6 +19,7 @@ import {
   GITHUB_RELEASES_PAGE,
   HostProfile,
   isLowerHex,
+  isNewerSemver,
   isPrivateCleartextHost,
   isValidHttpOrHttpsUrl,
   normalizeP2PMode,
@@ -67,6 +68,7 @@ class AppControllerImpl {
   private incomingUriListeners: Set<IncomingUriListener> = new Set<IncomingUriListener>();
   private pendingIncomingUri: string = '';
   private downloads: DownloadRecord[] = [];
+  private appVersionName: string = APP_VERSION_NAME;
 
   init(ctx: common.UIAbilityContext): void {
     this.ctx = ctx;
@@ -74,6 +76,13 @@ class AppControllerImpl {
       return;
     }
     this.initialized = true;
+    try {
+      const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+      if (info && info.versionName && info.versionName.trim().length > 0) {
+        this.appVersionName = info.versionName.trim();
+      }
+    } catch (_) {
+    }
     HostStore.init(ctx);
     RelayAccountStore.init(ctx.filesDir);
     TsnetBridge.registerNetworkWatcher();
@@ -163,11 +172,17 @@ class AppControllerImpl {
     this.stopStatusPolling();
   }
 
+  getAppVersionName(): string {
+    return this.appVersionName;
+  }
+
   destroy(): void {
     this.stopStatusPolling();
+    TsnetBridge.setForeground(false);
     TsnetBridge.unregisterNetworkWatcher();
     this.stateListeners.clear();
     this.incomingUriListeners.clear();
+    TsnetBridge.stop().catch((_: Object) => {});
   }
 
   getCurrentEpoch(): number {
@@ -251,6 +266,9 @@ class AppControllerImpl {
   private syncRelayDirectoryAsync(): void {
     const dir = HostStore.getRelayStateDir();
     TsnetBridge.syncRelayDirectory(dir, '').then((res) => {
+      if (res.ok) {
+        RelayAccountStore.clearOfficialUrlCache();
+      }
       DiagLogStore.log('RelayDir', `sync ok=${res.ok} serial=${res.serial} nodes=${res.nodeCount} err=${res.error}`);
     }).catch((e: Object) => {
       DiagLogStore.log('RelayDir', `sync err=${String(e)}`);
@@ -513,7 +531,7 @@ class AppControllerImpl {
         parsed.pairCode,
         devName,
         devModel,
-        APP_VERSION_NAME,
+        this.appVersionName,
         needPassport
       );
 
@@ -612,6 +630,29 @@ class AppControllerImpl {
     return '';
   }
 
+  prepareWebCookieForCurrentTunnel(): boolean {
+    const h = HostStore.getActiveHost();
+    if (!h || h.mode === 'direct') {
+      return true;
+    }
+    const base = this.resolveBaseUrl();
+    const tok = this.proxyAuth.token;
+    if (base.length === 0 || tok.length === 0) {
+      return false;
+    }
+    try {
+      webview.WebCookieManager.configCookieSync(
+        base,
+        `tt_local_token=${tok}; Path=/; HttpOnly; SameSite=Strict`
+      );
+      webview.WebCookieManager.saveCookieAsync().catch((_: Object) => {});
+      return true;
+    } catch (e) {
+      DiagLogStore.log('WebCookie', `configCookieSync failed: ${String(e)}`);
+      return false;
+    }
+  }
+
   resolveWebEntryUrl(terminalMode: boolean): string {
     const h = HostStore.getActiveHost();
     const base = this.resolveBaseUrl();
@@ -625,14 +666,11 @@ class AppControllerImpl {
       }
       return terminalMode ? `${base}/terminal` : `${base}/`;
     }
-    const tok = this.proxyAuth.token;
-    if (tok.length === 0) {
+    if (this.proxyAuth.token.length === 0) {
       return '';
     }
-    if (terminalMode) {
-      return `${base}/?local_token=${encodeURIComponent(tok)}&mode=terminal`;
-    }
-    return `${base}/?local_token=${encodeURIComponent(tok)}`;
+    // SECURITY: Never place local_token in URL query string; auth is carried via HttpOnly Cookie.
+    return terminalMode ? `${base}/?mode=terminal` : `${base}/`;
   }
 
   async fetchServerHealth(): Promise<ServerHealthInfo> {
@@ -729,7 +767,7 @@ class AppControllerImpl {
     const client = http.createHttp();
     const headers: Record<string, string> = {
       'Accept': 'application/vnd.github+json',
-      'User-Agent': `iFlyTerm-Harmony/${APP_VERSION_NAME}`
+      'User-Agent': `iFlyTerm-Harmony/${this.appVersionName}`
     };
     try {
       const resp = await client.request(GITHUB_RELEASES_API, {
@@ -749,8 +787,7 @@ class AppControllerImpl {
       out.latestTag = tag;
       out.releaseUrl = getStr(rec, 'html_url', GITHUB_RELEASES_PAGE);
       out.notes = getStr(rec, 'body', '').slice(0, 600);
-      const cleanLatest = tag.replace(/^v/i, '');
-      out.hasUpdate = cleanLatest.length > 0 && cleanLatest !== APP_VERSION_NAME;
+      out.hasUpdate = isNewerSemver(tag, this.appVersionName);
       if (rec) {
         const assetsVal: Object | undefined = rec['assets'];
         if (Array.isArray(assetsVal)) {

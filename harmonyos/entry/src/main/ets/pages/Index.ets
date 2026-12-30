@@ -71,6 +71,7 @@ struct Index {
   private webController: webview.WebviewController = new webview.WebviewController();
   private downloadDelegate: webview.WebDownloadDelegate = new webview.WebDownloadDelegate();
   private downloadCallbacksInitialized: boolean = false;
+  private downloadIdByPath: Map<string, string> = new Map<string, string>();
   private stateListener: () => void = () => {
     this.syncFromController();
   };
@@ -138,6 +139,10 @@ struct Index {
     if (!forceReload && this.currentLoadedKey === key) {
       return;
     }
+    if (AppController.usesLocalTunnel() && !AppController.prepareWebCookieForCurrentTunnel()) {
+      this.webErrorText = '本地代理安全 Cookie 初始化失败，请点击刷新重试';
+      return;
+    }
     this.currentLoadedKey = key;
     this.currentLoadedUrl = targetUrl;
     this.webErrorText = '';
@@ -148,28 +153,68 @@ struct Index {
     }
   }
 
+  private sanitizeDownloadFileName(raw: string): string {
+    let name = raw.replace(/[\x00-\x1f\x7f]/g, '').replace(/[\\/:*?"<>|]/g, '_').trim();
+    while (name.startsWith('.')) {
+      name = name.slice(1).trim();
+    }
+    name = name.replace(/\.\.+/g, '.');
+    if (name.length === 0) {
+      name = `download_${Date.now()}`;
+    }
+    if (name.length > 120) {
+      const dotIdx = name.lastIndexOf('.');
+      if (dotIdx > 0 && name.length - dotIdx <= 16) {
+        const ext = name.slice(dotIdx);
+        name = `${name.slice(0, 120 - ext.length)}${ext}`;
+      } else {
+        name = name.slice(0, 120);
+      }
+    }
+    return name;
+  }
+
+  private findDownloadRecord(item: webview.WebDownloadItem): DownloadRecord | undefined {
+    const guid = item.getGuid();
+    if (guid && guid.length > 0) {
+      const byGuid = this.downloads.find((d: DownloadRecord) => d.id === guid);
+      if (byGuid) {
+        return byGuid;
+      }
+    }
+    const fullPath = item.getFullPath();
+    if (fullPath && fullPath.length > 0) {
+      const mappedId = this.downloadIdByPath.get(fullPath);
+      if (mappedId) {
+        return this.downloads.find((d: DownloadRecord) => d.id === mappedId);
+      }
+    }
+    return undefined;
+  }
+
   private bindDownloadDelegateIfNeeded(): void {
     try {
       if (!this.downloadCallbacksInitialized) {
         this.downloadCallbacksInitialized = true;
         this.downloadDelegate.onBeforeDownload((item: webview.WebDownloadItem) => {
           const rawName = item.getSuggestedFileName() || `download_${Date.now()}`;
-          const safeName = rawName.replace(/[\\/:*?"<>|]/g, '_');
+          const safeName = this.sanitizeDownloadFileName(rawName);
           const savePath = `${HostStore.getDownloadsDir()}/${Date.now()}_${safeName}`;
           const rec = new DownloadRecord();
-          rec.id = item.getGuid() || AppController.createDownloadId();
+          const guid = item.getGuid();
+          rec.id = guid && guid.length > 0 ? guid : AppController.createDownloadId();
           rec.fileName = safeName;
           rec.url = item.getUrl();
           rec.localPath = savePath;
           rec.state = 'running';
           rec.createdAt = Date.now();
+          this.downloadIdByPath.set(savePath, rec.id);
           AppController.addOrUpdateDownload(rec);
           item.start(savePath);
           this.showToast(`开始下载：${safeName}`);
         });
         this.downloadDelegate.onDownloadUpdated((item: webview.WebDownloadItem) => {
-          const id = item.getGuid();
-          const existing = this.downloads.find((d: DownloadRecord) => d.id === id);
+          const existing = this.findDownloadRecord(item);
           if (existing) {
             const updated = new DownloadRecord();
             updated.id = existing.id;
@@ -185,8 +230,7 @@ struct Index {
           }
         });
         this.downloadDelegate.onDownloadFinish((item: webview.WebDownloadItem) => {
-          const id = item.getGuid();
-          const existing = this.downloads.find((d: DownloadRecord) => d.id === id);
+          const existing = this.findDownloadRecord(item);
           if (existing) {
             const updated = new DownloadRecord();
             updated.id = existing.id;
@@ -203,8 +247,7 @@ struct Index {
           }
         });
         this.downloadDelegate.onDownloadFailed((item: webview.WebDownloadItem) => {
-          const id = item.getGuid();
-          const existing = this.downloads.find((d: DownloadRecord) => d.id === id);
+          const existing = this.findDownloadRecord(item);
           if (existing) {
             const updated = new DownloadRecord();
             updated.id = existing.id;
@@ -243,8 +286,12 @@ struct Index {
         this.showToast(`登录取消或失败：${errParam}`);
         return;
       }
+      if (exchange.length === 0 || nonce.length === 0) {
+        this.showToast('登录回调参数不完整');
+        return;
+      }
       const verifier = RelayAccountStore.consumePendingPkceForNonce(nonce);
-      if (!verifier || exchange.length === 0) {
+      if (!verifier) {
         this.showToast('登录回调已过期或无效，请重新发起登录');
         return;
       }
@@ -867,6 +914,10 @@ struct Index {
         .mixedMode(MixedMode.None)
         .onControllerAttached(() => {
           this.bindDownloadDelegateIfNeeded();
+          const cookieReady = AppController.prepareWebCookieForCurrentTunnel();
+          if (cookieReady && (this.currentLoadedUrl.length === 0 || this.webErrorText.length > 0)) {
+            this.maybeLoadWebEntry(true);
+          }
         })
         .onProgressChange((event) => {
           if (event) {
@@ -880,6 +931,26 @@ struct Index {
             TsnetBridge.notifyNetworkChangeEx('web_error');
           }
         })
+        .onHttpErrorReceive((event) => {
+          if (event && event.request && event.request.isMainFrame()) {
+            const code = event.response ? event.response.getResponseCode() : 0;
+            if (code >= 400) {
+              this.webErrorText = `服务端返回 HTTP ${code}，请点击刷新或检查电脑端状态`;
+            }
+          }
+        })
+        .onPermissionRequest((event) => {
+          if (!event || !event.request) {
+            return;
+          }
+          const origin = (event.request.getOrigin() || '').toLowerCase().replace(/\/+$/, '');
+          const base = AppController.resolveBaseUrl().toLowerCase().replace(/\/+$/, '');
+          if (base.length > 0 && origin === base) {
+            event.request.grant(event.request.getAccessibleResource());
+          } else {
+            event.request.deny();
+          }
+        })
         .onLoadIntercept((event) => {
           if (!event || !event.data) {
             return false;
@@ -889,6 +960,9 @@ struct Index {
             return false;
           }
           const lower = reqUrl.toLowerCase();
+          if (lower.startsWith('blob:') || lower.startsWith('data:') || lower === 'about:blank') {
+            return false;
+          }
           if (!lower.startsWith('http://') && !lower.startsWith('https://')) {
             if (lower.startsWith('iflyterm://') || lower.startsWith('tailterm://') || lower.startsWith('agychat://')) {
               this.handleIncomingUri(reqUrl);
@@ -1165,6 +1239,19 @@ struct Index {
     .width('100%')
   }
 
+  private getNonOfficialRelayWarning(): string {
+    const parsed = AppController.parsePairUri(this.pairInputText);
+    if (!parsed || parsed.mode !== 'relay' || parsed.relayUrl.length === 0) {
+      return '';
+    }
+    const isOfficial = RelayAccountStore.isOfficialRelayUrl(HostStore.getRelayStateDir(), parsed.relayUrl);
+    if (isOfficial) {
+      return '';
+    }
+    const host = extractHostFromUrl(parsed.relayUrl) || parsed.relayUrl;
+    return `注意：该配对链接指向非官方自建中转 (${host})，请确认该服务器由您本人信任并部署。`;
+  }
+
   @Builder
   private PairInputSheetBody() {
     Column() {
@@ -1173,6 +1260,17 @@ struct Index {
         .fontSize(12)
         .width('100%')
         .margin({ bottom: 8 })
+
+      if (this.getNonOfficialRelayWarning().length > 0) {
+        Text(this.getNonOfficialRelayWarning())
+          .fontColor('#FDE68A')
+          .fontSize(12)
+          .width('100%')
+          .padding(10)
+          .backgroundColor('#451A03')
+          .borderRadius(8)
+          .margin({ bottom: 8 })
+      }
 
       TextArea({ placeholder: 'iflyterm://pair?mode=relay&...', text: this.pairInputText })
         .height(92)
@@ -1491,7 +1589,7 @@ struct Index {
             this.diagText = AppController.getCombinedDiagLogs();
             this.activeModal = 'diag';
           })
-        Button(`检查新版 (v${APP_VERSION_NAME})`)
+        Button(`检查新版 (v${AppController.getAppVersionName()})`)
           .height(38)
           .layoutWeight(1)
           .fontSize(12)
@@ -1791,7 +1889,7 @@ struct Index {
   @Builder
   private UpdateSheetBody() {
     Column() {
-      Text(`当前安装版本：v${APP_VERSION_NAME}`)
+      Text(`当前安装版本：v${AppController.getAppVersionName()}`)
         .fontColor('#E2E8F0')
         .fontSize(13)
         .width('100%')

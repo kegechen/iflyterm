@@ -1,0 +1,11 @@
+{
+  "allowToBackupRestore": false,
+  "includes": [],
+  "excludes": [
+    "/data/storage/el2/base/files/hosts/",
+    "/data/storage/el2/base/files/relay-account/",
+    "/data/storage/el2/base/files/relay-state/",
+    "/data/storage/el2/base/files/tsnet-state/"
+  ],
+  "fullBackupOnly": false
+}

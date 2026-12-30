@@ -3,6 +3,7 @@ import { http } from '@kit.NetworkKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { util } from '@kit.ArkTS';
 import { DiagLogStore } from './DiagLogStore';
+import { SecureAssetStore } from './SecureAssetStore';
 import {
   AUTH_BASE_URL,
   AuthOpResult,
@@ -23,7 +24,6 @@ interface PendingPkceSession {
 }
 
 interface StoredAccountItem {
-  passport: string;
   tier: string;
   max_hosts: number;
   iat: number;
@@ -44,6 +44,11 @@ class RelayAccountStoreImpl {
   private primarySub: string = '';
   private accounts: Map<string, RelayAccountEntry> = new Map<string, RelayAccountEntry>();
   private pendingPkce: PendingPkceSession | null = null;
+  private officialUrlCache: Map<string, boolean> = new Map<string, boolean>();
+
+  private passportAlias(sub: string): string {
+    return `iflyterm_acct_pp_${sub}`;
+  }
 
   init(filesDir: string): void {
     this.filesDir = filesDir;
@@ -79,6 +84,7 @@ class RelayAccountStoreImpl {
         return;
       }
       this.primarySub = getStr(root, 'primary_sub', '').trim();
+      let migratedLegacyPlaintext = false;
       const accVal: Object | undefined = root['accounts'];
       if (accVal && typeof accVal === 'object' && !Array.isArray(accVal)) {
         const accRec = accVal as Record<string, Object>;
@@ -88,7 +94,18 @@ class RelayAccountStoreImpl {
           const itemObj: Object | undefined = accRec[sub];
           if (itemObj && typeof itemObj === 'object' && !Array.isArray(itemObj)) {
             const itemRec = itemObj as Record<string, Object>;
-            const passport = getStr(itemRec, 'passport', '').trim();
+            let passport = SecureAssetStore.getSecret(this.passportAlias(sub));
+            const legacyPassport = getStr(itemRec, 'passport', '').trim();
+            if (legacyPassport.startsWith('ift1.')) {
+              if (passport.length === 0) {
+                passport = legacyPassport;
+                if (SecureAssetStore.putSecret(this.passportAlias(sub), passport)) {
+                  migratedLegacyPlaintext = true;
+                }
+              } else {
+                migratedLegacyPlaintext = true;
+              }
+            }
             if (sub.length > 0 && passport.startsWith('ift1.')) {
               const entry = new RelayAccountEntry();
               entry.sub = sub;
@@ -107,6 +124,9 @@ class RelayAccountStoreImpl {
         const first = this.accounts.keys().next();
         this.primarySub = first.done ? '' : first.value;
       }
+      if (migratedLegacyPlaintext) {
+        this.persist();
+      }
     } catch (e) {
       DiagLogStore.log('RelayAccount', `load failed: ${String(e)}`);
     }
@@ -119,8 +139,8 @@ class RelayAccountStoreImpl {
     try {
       const accObj: Record<string, StoredAccountItem> = {};
       this.accounts.forEach((entry: RelayAccountEntry, sub: string) => {
+        SecureAssetStore.putSecret(this.passportAlias(sub), entry.passport);
         accObj[sub] = {
-          passport: entry.passport,
           tier: entry.tier,
           max_hosts: entry.maxHosts,
           iat: entry.iat,
@@ -160,11 +180,23 @@ class RelayAccountStoreImpl {
     if (trimmed.length === 0) {
       return false;
     }
-    try {
-      return TsnetBridge.parsePassport('', stateDir, trimmed, '').isOfficial;
-    } catch (_) {
-      return trimmed.toLowerCase() === DEFAULT_OFFICIAL_RELAY_URL;
+    const cacheKey = `${stateDir}|${trimmed.toLowerCase()}`;
+    const cached = this.officialUrlCache.get(cacheKey);
+    if (cached !== undefined) {
+      return cached;
     }
+    let result = false;
+    try {
+      result = TsnetBridge.parsePassport('', stateDir, trimmed, '').isOfficial;
+    } catch (_) {
+      result = trimmed.toLowerCase() === DEFAULT_OFFICIAL_RELAY_URL;
+    }
+    this.officialUrlCache.set(cacheKey, result);
+    return result;
+  }
+
+  clearOfficialUrlCache(): void {
+    this.officialUrlCache.clear();
   }
 
   getAccount(sub: string): RelayAccountEntry | null {
@@ -201,6 +233,7 @@ class RelayAccountStoreImpl {
   }
 
   removeAccount(sub: string): void {
+    SecureAssetStore.removeSecret(this.passportAlias(sub));
     this.accounts.delete(sub);
     if (this.primarySub === sub) {
       const first = this.accounts.keys().next();

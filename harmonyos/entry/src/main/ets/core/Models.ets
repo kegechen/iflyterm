@@ -461,6 +461,55 @@ export function generateSimpleId(prefix: string = 'h'): string {
   return `${prefix}_${ts}_${rand}${rand2}`.slice(0, 32);
 }
 
+export function isNewerSemver(latestTag: string, currentVersion: string): boolean {
+  const parseCore = (raw: string): number[] | null => {
+    let s = raw.trim();
+    if (s.startsWith('v') || s.startsWith('V')) {
+      s = s.slice(1);
+    }
+    const plusIdx = s.indexOf('+');
+    if (plusIdx >= 0) {
+      s = s.slice(0, plusIdx);
+    }
+    const dashIdx = s.indexOf('-');
+    if (dashIdx >= 0) {
+      s = s.slice(0, dashIdx);
+    }
+    const parts = s.split('.');
+    if (parts.length !== 3) {
+      return null;
+    }
+    const nums: number[] = [];
+    for (let i = 0; i < 3; i++) {
+      if (!/^\d+$/.test(parts[i])) {
+        return null;
+      }
+      nums.push(Number.parseInt(parts[i], 10));
+    }
+    return nums;
+  };
+
+  const latestClean = latestTag.trim();
+  const hasPrerelease = latestClean.indexOf('-') >= 0;
+  if (hasPrerelease) {
+    return false;
+  }
+  const latestNums = parseCore(latestClean);
+  const curNums = parseCore(currentVersion);
+  if (!latestNums || !curNums) {
+    return false;
+  }
+  for (let i = 0; i < 3; i++) {
+    if (latestNums[i] > curNums[i]) {
+      return true;
+    }
+    if (latestNums[i] < curNums[i]) {
+      return false;
+    }
+  }
+  return false;
+}
+
 export function parseQueryParams(rawUri: string): Map<string, string> {
   const out = new Map<string, string>();
   const qIdx = rawUri.indexOf('?');

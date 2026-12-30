@@ -1,5 +1,6 @@
 import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
+import { webview } from '@kit.ArkWeb';
 import { AppController } from '../core/AppController';
 import { DiagLogStore } from '../core/DiagLogStore';
 
@@ -15,6 +16,11 @@ export default class EntryAbility extends UIAbility {
   }
 
   onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
+    try {
+      webview.WebviewController.initializeWebEngine();
+    } catch (e) {
+      DiagLogStore.log('Web', `initializeWebEngine err: ${String(e)}`);
+    }
     AppController.init(this.context);
     this.handleWantUri(want);
   }

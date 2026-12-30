@@ -25,6 +25,7 @@ interface IfaceDto {
   loop: boolean;
   active: boolean;
   addrs: string[];
+  dns: string[];
 }
 
 class TsnetBridgeImpl {
@@ -87,6 +88,7 @@ class TsnetBridgeImpl {
       if (defaultNet && defaultNet.netId > 0) {
         const props = connection.getConnectionPropertiesSync(defaultNet);
         const addrs: string[] = [];
+        const dnsList: string[] = [];
         if (props.linkAddresses) {
           for (let i = 0; i < props.linkAddresses.length; i++) {
             const la = props.linkAddresses[i];
@@ -96,16 +98,25 @@ class TsnetBridgeImpl {
             }
           }
         }
-        const name = props.interfaceName && props.interfaceName.length > 0 ? props.interfaceName : 'wlan0';
+        if (props.dnses) {
+          for (let i = 0; i < props.dnses.length; i++) {
+            const dnsEntry = props.dnses[i];
+            if (dnsEntry && dnsEntry.address && dnsEntry.address.trim().length > 0) {
+              dnsList.push(dnsEntry.address.trim());
+            }
+          }
+        }
+        const name = props.interfaceName ? props.interfaceName.trim() : '';
         const mtu = props.mtu > 0 ? props.mtu : 1500;
         dtos.push({
           name: name,
-          index: 2,
+          index: defaultNet.netId,
           mtu: mtu,
           up: true,
           loop: false,
           active: true,
-          addrs: addrs
+          addrs: addrs,
+          dns: dnsList
         });
       }
       dtos.push({
@@ -115,7 +126,8 @@ class TsnetBridgeImpl {
         up: true,
         loop: true,
         active: false,
-        addrs: ['127.0.0.1/8']
+        addrs: ['127.0.0.1/8'],
+        dns: []
       });
       tsnetNapi.tsnetUpdateInterfaces(JSON.stringify(dtos));
     } catch (e) {

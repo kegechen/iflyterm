@@ -2,6 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { DiagLogStore } from './DiagLogStore';
+import { SecureAssetStore } from './SecureAssetStore';
 import {
   DEFAULT_HOSTNAME,
   DEFAULT_LAUNCH_CMD,
@@ -38,10 +39,6 @@ interface HostJsonItem {
   launchArgs: string;
   launchCwd: string;
   lastUsedAt: number;
-}
-
-interface HostSecretJson {
-  relay_token: string;
 }
 
 class HostStoreImpl {
@@ -260,40 +257,18 @@ class HostStoreImpl {
     return this.activeId;
   }
 
-  // SECURITY: relay_token is stored exclusively in app sandbox secret.json, never in Preferences.
-  private hostSecretPath(hostId: string): string {
-    const dir = `${this.filesDir}/hosts/${hostId}`;
-    this.ensureDir(dir);
-    return `${dir}/secret.json`;
+  // SECURITY: relay_token is stored exclusively in TEE-backed Asset Store Kit (AES-256-GCM),
+  // never in Preferences or plaintext sandbox files. Legacy secret.json is migrated and purged.
+  private hostTokenAlias(hostId: string): string {
+    return `iflyterm_host_rt_${hostId}`;
   }
 
   saveRelayToken(hostId: string, token: string): void {
-    const trimmed = token.trim();
-    const dst = this.hostSecretPath(hostId);
-    const tmp = `${dst}.tmp.${Date.now()}`;
-    let fd: fs.File | null = null;
-    try {
-      const payload: HostSecretJson = { relay_token: trimmed };
-      fd = fs.openSync(tmp, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
-      fs.writeSync(fd.fd, JSON.stringify(payload));
-      fs.fsyncSync(fd.fd);
-      fs.closeSync(fd.fd);
-      fd = null;
-      fs.renameSync(tmp, dst);
-    } catch (e) {
-      DiagLogStore.log('HostStore', `saveRelayToken failed: ${String(e)}`);
-      if (fd !== null) {
-        try {
-          fs.closeSync(fd.fd);
-        } catch (_) {
-        }
-      }
-      try {
-        if (fs.accessSync(tmp)) {
-          fs.unlinkSync(tmp);
-        }
-      } catch (_) {
-      }
+    if (hostId.trim().length === 0) {
+      return;
+    }
+    if (SecureAssetStore.putSecret(this.hostTokenAlias(hostId), token)) {
+      this.deleteLegacySecretFile(hostId);
     }
   }
 
@@ -301,20 +276,35 @@ class HostStoreImpl {
     if (hostId.trim().length === 0) {
       return '';
     }
-    const path = `${this.filesDir}/hosts/${hostId}/secret.json`;
-    try {
-      if (!fs.accessSync(path)) {
-        return '';
-      }
-      const txt = fs.readTextSync(path);
-      const rec = parseJsonRecord(txt);
-      return getStr(rec, 'relay_token', '').trim();
-    } catch (_) {
-      return '';
+    const fromTee = SecureAssetStore.getSecret(this.hostTokenAlias(hostId));
+    if (fromTee.length > 0) {
+      return fromTee;
     }
+    // Migrate legacy plaintext secret.json into Asset Store Kit if present, then purge only on success.
+    const legacyPath = `${this.filesDir}/hosts/${hostId}/secret.json`;
+    try {
+      if (fs.accessSync(legacyPath)) {
+        const txt = fs.readTextSync(legacyPath);
+        const rec = parseJsonRecord(txt);
+        const tok = getStr(rec, 'relay_token', '').trim();
+        if (tok.length === 0) {
+          this.deleteLegacySecretFile(hostId);
+        } else if (SecureAssetStore.putSecret(this.hostTokenAlias(hostId), tok)) {
+          this.deleteLegacySecretFile(hostId);
+        }
+        return tok;
+      }
+    } catch (_) {
+    }
+    return '';
   }
 
   private deleteHostSecret(hostId: string): void {
+    SecureAssetStore.removeSecret(this.hostTokenAlias(hostId));
+    this.deleteLegacySecretFile(hostId);
+  }
+
+  private deleteLegacySecretFile(hostId: string): void {
     const dir = `${this.filesDir}/hosts/${hostId}`;
     try {
       if (!fs.accessSync(dir)) {
@@ -330,7 +320,7 @@ class HostStoreImpl {
       }
       fs.rmdirSync(dir);
     } catch (e) {
-      DiagLogStore.log('HostStore', `deleteHostSecret failed: ${String(e)}`);
+      DiagLogStore.log('HostStore', `deleteLegacySecretFile failed: ${String(e)}`);
     }
   }
 

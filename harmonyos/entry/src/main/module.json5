@@ -61,6 +61,20 @@
         ]
       }
     ],
+    "extensionAbilities": [
+      {
+        "name": "BackupExtensionAbility",
+        "type": "backup",
+        "exported": false,
+        "srcEntry": "./ets/backup/BackupExtension.ets",
+        "metadata": [
+          {
+            "name": "ohos.extension.backup",
+            "resource": "$profile:backup_config"
+          }
+        ]
+      }
+    ],
     "requestPermissions": [
       {
         "name": "ohos.permission.INTERNET"
