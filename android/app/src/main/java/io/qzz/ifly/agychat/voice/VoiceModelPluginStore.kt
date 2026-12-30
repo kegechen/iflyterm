@@ -63,13 +63,27 @@ object VoiceModelPluginStore {
     private const val KEY_ASSISTANT_NAME = "assistant_name"
     private const val KEY_TTS_VOICE = "tts_voice"
     private const val KEY_ENGINE_MODE = "voice_engine_mode"
+    private const val KEY_AUTO_BARGE_IN_ENABLED = "auto_barge_in_enabled"
+    private const val KEY_BARGE_IN_SENSITIVITY = "barge_in_sensitivity"
+    private const val KEY_NAV_FILTER_MODE = "nav_filter_mode"
 
     const val DEFAULT_ASSISTANT_NAME = "9527"
     const val DEFAULT_TTS_VOICE = "zh-CN-XiaoxiaoNeural"
     const val DEFAULT_MIRROR_PREFIX = "https://gh-proxy.org/"
     const val ENGINE_LIGHT_HTTP = "light_http"
     const val ENGINE_AGY_SUBAGENT = "agy_subagent"
+    const val BARGE_IN_SENS_SENSITIVE = "sensitive"
+    const val BARGE_IN_SENS_BALANCED = "balanced"
+    const val BARGE_IN_SENS_CONSERVATIVE = "conservative"
+    const val NAV_FILTER_SMART = "smart"
+    const val NAV_FILTER_WAKE_WORD = "wake_word"
+    const val NAV_FILTER_OFF = "off"
     private const val MAX_CUSTOM_MIRRORS = 10
+
+    data class BargeInTuning(
+        val levelScale: Float,
+        val frameDelta: Int
+    )
 
     data class MirrorSourceOption(
         val name: String,
@@ -732,6 +746,66 @@ object VoiceModelPluginStore {
 
     fun setEouSilenceMs(context: Context, ms: Long) {
         prefs(context).edit().putLong(KEY_EOU_SILENCE_MS, ms.coerceIn(800L, 4500L)).apply()
+    }
+
+    fun isAutoBargeInEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_AUTO_BARGE_IN_ENABLED, true)
+
+    fun setAutoBargeInEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_AUTO_BARGE_IN_ENABLED, enabled).apply()
+    }
+
+    fun getBargeInSensitivity(context: Context): String {
+        val raw = prefs(context).getString(KEY_BARGE_IN_SENSITIVITY, BARGE_IN_SENS_BALANCED)?.trim().orEmpty()
+        return when (raw) {
+            BARGE_IN_SENS_SENSITIVE, BARGE_IN_SENS_CONSERVATIVE -> raw
+            else -> BARGE_IN_SENS_BALANCED
+        }
+    }
+
+    fun setBargeInSensitivity(context: Context, sensitivity: String) {
+        val norm = when (sensitivity.trim()) {
+            BARGE_IN_SENS_SENSITIVE, BARGE_IN_SENS_CONSERVATIVE -> sensitivity.trim()
+            else -> BARGE_IN_SENS_BALANCED
+        }
+        prefs(context).edit().putString(KEY_BARGE_IN_SENSITIVITY, norm).apply()
+    }
+
+    fun getBargeInSummary(context: Context): String {
+        if (!isAutoBargeInEnabled(context)) return "已关闭（仅手动打断）"
+        return when (getBargeInSensitivity(context)) {
+            BARGE_IN_SENS_SENSITIVE -> "开启 · 灵敏"
+            BARGE_IN_SENS_CONSERVATIVE -> "开启 · 防误触"
+            else -> "开启 · 均衡"
+        }
+    }
+
+    fun getBargeInThresholdTuning(sensitivity: String): BargeInTuning = when (sensitivity) {
+        BARGE_IN_SENS_SENSITIVE -> BargeInTuning(levelScale = 0.80f, frameDelta = -1)
+        BARGE_IN_SENS_CONSERVATIVE -> BargeInTuning(levelScale = 1.25f, frameDelta = 2)
+        else -> BargeInTuning(levelScale = 1.00f, frameDelta = 0)
+    }
+
+    fun getNavFilterMode(context: Context): String {
+        val raw = prefs(context).getString(KEY_NAV_FILTER_MODE, NAV_FILTER_SMART)?.trim().orEmpty()
+        return when (raw) {
+            NAV_FILTER_WAKE_WORD, NAV_FILTER_OFF -> raw
+            else -> NAV_FILTER_SMART
+        }
+    }
+
+    fun setNavFilterMode(context: Context, mode: String) {
+        val norm = when (mode.trim()) {
+            NAV_FILTER_WAKE_WORD, NAV_FILTER_OFF -> mode.trim()
+            else -> NAV_FILTER_SMART
+        }
+        prefs(context).edit().putString(KEY_NAV_FILTER_MODE, norm).apply()
+    }
+
+    fun getNavFilterSummary(context: Context): String = when (getNavFilterMode(context)) {
+        NAV_FILTER_WAKE_WORD -> "驾驶严控 · 需带称呼"
+        NAV_FILTER_OFF -> "已关闭"
+        else -> "智能过滤导航（推荐）"
     }
 
     fun getDefaultMode(context: Context): String =

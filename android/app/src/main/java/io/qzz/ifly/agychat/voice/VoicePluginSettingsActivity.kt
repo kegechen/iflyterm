@@ -66,6 +66,8 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     private lateinit var valVoiceName: TextView
     private lateinit var btnPreviewPill: TextView
     private lateinit var valEouSilence: TextView
+    private lateinit var valBargeIn: TextView
+    private lateinit var valNavFilter: TextView
     private lateinit var valMirrorHost: TextView
     private lateinit var valEngineMode: TextView
     private lateinit var valPcRoute: TextView
@@ -345,6 +347,18 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         val (eouRow, eouVal) = buildSettingRow("说话停顿", "1.3 秒") { showEouSilenceSheet() }
         valEouSilence = eouVal
         group.addView(eouRow)
+        group.addView(insetDivider())
+
+        // Row 4: Full-duplex auto barge-in sensitivity & manual fallback switch
+        val (bargeRow, bargeVal) = buildSettingRow("说话自动打断", "开启 · 均衡") { showBargeInSettingsSheet() }
+        valBargeIn = bargeVal
+        group.addView(bargeRow)
+        group.addView(insetDivider())
+
+        // Row 5: Driving navigation broadcast interference filter
+        val (navRow, navVal) = buildSettingRow("驾驶防干扰", "智能过滤导航（推荐）") { showNavFilterSheet() }
+        valNavFilter = navVal
+        group.addView(navRow)
 
         return group
     }
@@ -520,6 +534,8 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         valAssistantName.text = assistantName
         valVoiceName.text = voiceOpt.shortLabel
         valEouSilence.text = String.format(Locale.US, "%.1f 秒", silenceSec)
+        valBargeIn.text = VoiceModelPluginStore.getBargeInSummary(this)
+        valNavFilter.text = VoiceModelPluginStore.getNavFilterSummary(this)
 
         valMirrorHost.text = VoiceModelPluginStore.getMirrorListSummary(this)
         valEngineMode.text = VoiceModelPluginStore.getEngineModeShortLabel(this)
@@ -803,6 +819,114 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                         onClick = {
                             VoiceModelPluginStore.setEouSilenceMs(this, ms)
                             refreshUi()
+                        }
+                    )
+                }
+            )
+        }
+    }
+
+    private fun showBargeInSettingsSheet() {
+        val enabled = VoiceModelPluginStore.isAutoBargeInEnabled(this)
+        val curSens = VoiceModelPluginStore.getBargeInSensitivity(this)
+        data class BargeChoice(val enable: Boolean, val sens: String, val title: String, val sub: String)
+        val choices = listOf(
+            BargeChoice(
+                true,
+                VoiceModelPluginStore.BARGE_IN_SENS_SENSITIVE,
+                "开启 · 灵敏",
+                "响应约 160–240ms，轻声开口即可打断，适合耳机或安静环境"
+            ),
+            BargeChoice(
+                true,
+                VoiceModelPluginStore.BARGE_IN_SENS_BALANCED,
+                "开启 · 均衡（推荐）",
+                "响应约 200–280ms，兼顾打断速度与外放硬件回声防自激"
+            ),
+            BargeChoice(
+                true,
+                VoiceModelPluginStore.BARGE_IN_SENS_CONSERVATIVE,
+                "开启 · 防误触",
+                "响应约 280–400ms，抬高双讲门限，适合车载或嘈杂外放"
+            ),
+            BargeChoice(
+                false,
+                curSens,
+                "关闭（退回手动打断）",
+                "降级模式：播报期间不自动检测插话，需点击「打断」按钮"
+            )
+        )
+        showTrackedSheet {
+            ThemeHelper.showActionSheet(
+                context = this,
+                title = "说话自动打断",
+                subtitle = "助手播报时检测到你开口自动停止播报；可按环境调节灵敏度或降级为手动打断",
+                options = choices.map { ch ->
+                    val selected = if (ch.enable) (enabled && curSens == ch.sens) else !enabled
+                    ThemeHelper.SheetAction(
+                        title = if (selected) "✓ ${ch.title}" else ch.title,
+                        subtitle = ch.sub,
+                        onClick = {
+                            VoiceModelPluginStore.setAutoBargeInEnabled(this, ch.enable)
+                            if (ch.enable) {
+                                VoiceModelPluginStore.setBargeInSensitivity(this, ch.sens)
+                            }
+                            if (VoiceSessionService.isRunning()) {
+                                VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
+                            }
+                            refreshUi()
+                            Toast.makeText(
+                                this,
+                                "说话自动打断：${VoiceModelPluginStore.getBargeInSummary(this)}",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    )
+                }
+            )
+        }
+    }
+
+    private fun showNavFilterSheet() {
+        val cur = VoiceModelPluginStore.getNavFilterMode(this)
+        val assistantName = VoiceModelPluginStore.getAssistantName(this)
+        val options = listOf(
+            Triple(
+                VoiceModelPluginStore.NAV_FILTER_SMART,
+                "智能过滤导航播报（推荐）",
+                "自动拦截「前方多少米左转/限速/测速/拥堵」等车机与手机导航播报，正常聊天直说无需喊名字"
+            ),
+            Triple(
+                VoiceModelPluginStore.NAV_FILTER_WAKE_WORD,
+                "驾驶严控（仅响应含「$assistantName」或控制词）",
+                "除导航外同时屏蔽副驾闲聊与电台；需带称呼开口，发吧/取消/挂了吧仍可直接响应"
+            ),
+            Triple(
+                VoiceModelPluginStore.NAV_FILTER_OFF,
+                "关闭过滤",
+                "所有识别文本直接发送给语音助手"
+            )
+        )
+        showTrackedSheet {
+            ThemeHelper.showActionSheet(
+                context = this,
+                title = "驾驶导航语音过滤",
+                subtitle = "不影响端侧实时识别；仅在提交闸门拦截车机或手机导航干扰",
+                options = options.map { (mode, title, sub) ->
+                    ThemeHelper.SheetAction(
+                        title = if (mode == cur) "✓ $title" else title,
+                        subtitle = sub,
+                        onClick = {
+                            VoiceModelPluginStore.setNavFilterMode(this, mode)
+                            if (VoiceSessionService.isRunning()) {
+                                VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
+                            }
+                            refreshUi()
+                            Toast.makeText(
+                                this,
+                                "驾驶防干扰：${VoiceModelPluginStore.getNavFilterSummary(this)}",
+                                Toast.LENGTH_SHORT
+                            ).show()
                         }
                     )
                 }

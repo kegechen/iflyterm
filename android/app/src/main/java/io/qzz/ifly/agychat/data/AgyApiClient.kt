@@ -88,6 +88,7 @@ interface VoiceChatStreamListener {
     fun onToolStatus(tool: String, message: String) {}
     fun onDelta(text: String) {}
     fun onPendingDispatch(draft: VoicePendingDispatch) {}
+    fun onAutoDispatched(deliveryMode: String, summary: String) {}
     fun onHangup(reason: String, farewell: String) {}
     fun onDone(fullText: String) {}
     fun onError(message: String) {}
@@ -1361,9 +1362,9 @@ class AgyApiClient(
         voiceSessionId: String,
         dispatchId: String,
         expectedHash: String,
-        enqueueIfBusy: Boolean = false
+        enqueueIfBusy: Boolean = false,
+        hostTag: HostTag = hostTagProvider()
     ): VoiceConfirmResult {
-        val tag = hostTagProvider()
         val base = requireBaseUrl()
         val body = JSONObject().apply {
             put("voice_session_id", voiceSessionId)
@@ -1371,7 +1372,7 @@ class AgyApiClient(
             put("expected_hash", expectedHash)
             put("enqueue_if_busy", enqueueIfBusy)
         }
-        val raw = postJson("$base/api/voice/dispatch/confirm", body, tag)
+        val raw = postJson("$base/api/voice/dispatch/confirm", body, hostTag)
         val obj = JSONObject(raw)
         return VoiceConfirmResult(
             ok = obj.optBoolean("ok", false),
@@ -1422,6 +1423,8 @@ class AgyApiClient(
         focusWtPid: Long = 0L,
         mode: String = "brainstorm",
         assistantName: String = "9527",
+        ttsVoice: String = "",
+        ttsVoiceLabel: String = "",
         engineMode: String = "light_http",
         hostTag: HostTag = hostTagProvider()
     ): JSONObject {
@@ -1431,6 +1434,8 @@ class AgyApiClient(
             if (focusWtPid > 0L) put("focus_wt_pid", focusWtPid)
             put("mode", mode)
             if (assistantName.isNotBlank()) put("assistant_name", assistantName)
+            if (ttsVoice.isNotBlank()) put("tts_voice", ttsVoice)
+            if (ttsVoiceLabel.isNotBlank()) put("tts_voice_label", ttsVoiceLabel)
             if (engineMode.isNotBlank()) put("engine_mode", engineMode)
         }
         val req = newReq("$base/api/voice/session/start", hostTag)
@@ -1443,6 +1448,30 @@ class AgyApiClient(
             }
             return runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
         }
+    }
+
+    /**
+     * Reports live assistant name / TTS voice changes mid-call so the concierge updates its
+     * runtime self-identity context immediately.
+     */
+    fun updateVoiceSessionIdentity(
+        voiceSessionId: String,
+        assistantName: String,
+        ttsVoice: String,
+        ttsVoiceLabel: String,
+        hostTag: HostTag = hostTagProvider()
+    ) {
+        val base = requireBaseUrl()
+        val body = JSONObject().apply {
+            put("voice_session_id", voiceSessionId)
+            if (assistantName.isNotBlank()) put("assistant_name", assistantName)
+            if (ttsVoice.isNotBlank()) put("tts_voice", ttsVoice)
+            if (ttsVoiceLabel.isNotBlank()) put("tts_voice_label", ttsVoiceLabel)
+        }
+        val req = newReq("$base/api/voice/session/identity", hostTag)
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().use { /* best-effort live identity sync */ }
     }
 
     /**
@@ -1468,12 +1497,14 @@ class AgyApiClient(
         focusWtPid: Long = 0L,
         mode: String = "brainstorm",
         assistantName: String = "9527",
+        ttsVoice: String = "",
+        ttsVoiceLabel: String = "",
         engineMode: String = "light_http",
         interruptedPrevSpokenText: String = "",
         interruptedPrevTurnId: String = "",
+        hostTag: HostTag = hostTagProvider(),
         listener: VoiceChatStreamListener
     ): Call {
-        val tag = hostTagProvider()
         val base = requireBaseUrl()
         val body = JSONObject().apply {
             put("voice_session_id", voiceSessionId)
@@ -1482,6 +1513,8 @@ class AgyApiClient(
             if (focusWtPid > 0L) put("focus_wt_pid", focusWtPid)
             put("mode", mode)
             if (assistantName.isNotBlank()) put("assistant_name", assistantName)
+            if (ttsVoice.isNotBlank()) put("tts_voice", ttsVoice)
+            if (ttsVoiceLabel.isNotBlank()) put("tts_voice_label", ttsVoiceLabel)
             if (engineMode.isNotBlank()) put("engine_mode", engineMode)
             if (interruptedPrevSpokenText.isNotBlank()) {
                 put("interrupted_prev_spoken", interruptedPrevSpokenText)
@@ -1490,7 +1523,7 @@ class AgyApiClient(
                 put("interrupted_prev_turn_id", interruptedPrevTurnId)
             }
         }
-        val req = newReq("$base/api/voice/chat", tag)
+        val req = newReq("$base/api/voice/chat", hostTag)
             .header("Accept", "text/event-stream")
             .header("Accept-Encoding", "identity")
             .post(body.toString().toRequestBody(jsonMedia))
@@ -1575,6 +1608,12 @@ class AgyApiClient(
                                                 expectedHash = obj.optString("expected_hash", ""),
                                                 expiresAtMs = obj.optLong("expires_at_ms", 0L)
                                             )
+                                        )
+                                    }
+                                    "auto_dispatched" -> {
+                                        listener.onAutoDispatched(
+                                            obj.optString("delivery_mode", "direct"),
+                                            obj.optString("summary", "")
                                         )
                                     }
                                     "hangup" -> {

@@ -126,6 +126,14 @@ class ChatActivity : AppCompatActivity() {
     private var boundEpoch: Long = 0L
     private var conversationId: String = ""
     private var boundPid: Long = 0L
+
+    internal fun isVoiceCallTargetChat(hostId: String, wtPid: Long, convId: String): Boolean {
+        if (activeSessionKind != "main") return false
+        if (hostId.isNotBlank() && boundHostId.isNotBlank() && hostId != boundHostId) return false
+        if (wtPid > 0L && boundPid > 0L) return wtPid == boundPid
+        if (convId.isNotBlank() && conversationId.isNotBlank()) return convId == conversationId
+        return false
+    }
     private var rootConversationId: String = ""
     private var rootBoundPid: Long = 0L
     private var rootTitle: String = ""
@@ -2391,7 +2399,7 @@ class ChatActivity : AppCompatActivity() {
             }
         }
 
-        val activeForThisChat = st.running && boundPid > 0L && st.focusWtPid == boundPid
+        val activeForThisChat = st.running && isVoiceCallTargetChat(st.boundHostId, st.focusWtPid, st.focusConvId)
         if (!activeForThisChat) {
             if (binding.cardInlineVoiceCall.visibility != View.GONE) {
                 binding.cardInlineVoiceCall.visibility = View.GONE
@@ -2407,14 +2415,15 @@ class ChatActivity : AppCompatActivity() {
         }
 
         val name = st.assistantName.ifBlank { io.qzz.ifly.agychat.voice.VoiceModelPluginStore.getAssistantName(this) }
+        val muted = st.micMuted || st.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.PAUSED
         val phaseLabel = when (st.phase) {
             io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.INITIALIZING -> "正在连接..."
-            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.LISTENING -> "聆听中"
-            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.BUFFERING_SEND -> "即将发送..."
-            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.THINKING -> "思考中..."
-            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.SPEAKING -> "讲话中"
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.LISTENING -> if (muted) "麦已静音（播报正常）" else "聆听中"
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.BUFFERING_SEND -> if (muted) "麦已静音" else "即将发送..."
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.THINKING -> if (muted) "思考中（麦已静音）" else "思考中..."
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.SPEAKING -> if (muted) "讲话中（麦已静音）" else "讲话中"
             io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.HANGING_UP -> "正在挂断..."
-            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.PAUSED -> "已静音"
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.PAUSED -> "麦已静音（播报正常）"
             io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.ERROR -> "异常"
             io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.IDLE -> "已挂断"
         }
@@ -2430,9 +2439,9 @@ class ChatActivity : AppCompatActivity() {
 
         val quickText = when {
             st.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.SPEAKING ||
-                st.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.THINKING -> "打断"
-            st.livePartialText.isNotBlank() &&
-                st.phase != io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.PAUSED -> "发送"
+                st.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.THINKING ->
+                if (muted) "停播" else "打断"
+            st.livePartialText.isNotBlank() && !muted -> "发送"
             else -> ""
         }
         binding.btnVoiceInlineQuickAction.visibility = if (quickText.isNotEmpty()) View.VISIBLE else View.GONE
@@ -2442,12 +2451,11 @@ class ChatActivity : AppCompatActivity() {
             shape = android.graphics.drawable.GradientDrawable.OVAL
             setColor(color)
         }
-        val muted = st.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.PAUSED
         if (lastInlineMicMuted != muted) {
             lastInlineMicMuted = muted
             binding.circleVoiceInlineMic.background = ovalBg(if (muted) 0xFFE2E8F0.toInt() else 0xFF334155.toInt())
             binding.ivVoiceInlineMic.setImageResource(if (muted) R.drawable.ic_call_mic_off else R.drawable.ic_call_mic_on)
-            binding.tvVoiceInlineMic.text = if (muted) "已静音" else "麦克风"
+            binding.tvVoiceInlineMic.text = if (muted) "麦已静音" else "麦克风"
         }
 
         val routeCode = when {
@@ -2501,7 +2509,7 @@ class ChatActivity : AppCompatActivity() {
             this,
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
-        val initialWaveMode = resolveVoiceWaveMode(st.phase, hasMicPerm)
+        val initialWaveMode = resolveVoiceWaveMode(st.phase, hasMicPerm, muted)
 
         if (initialWaveMode != null) {
             binding.voiceWaveView.visibility = View.VISIBLE
@@ -2519,13 +2527,14 @@ class ChatActivity : AppCompatActivity() {
                     try {
                         while (isActive && isActivityStarted && !isFinishing && !isDestroyed) {
                             val cur = io.qzz.ifly.agychat.voice.VoiceSessionService.state.value
-                            val curActive = cur.running && boundPid > 0L && cur.focusWtPid == boundPid
+                            val curActive = cur.running && isVoiceCallTargetChat(cur.boundHostId, cur.focusWtPid, cur.focusConvId)
                             if (!curActive) break
                             val curPerm = ContextCompat.checkSelfPermission(
                                 this@ChatActivity,
                                 Manifest.permission.RECORD_AUDIO
                             ) == PackageManager.PERMISSION_GRANTED
-                            val curMode = resolveVoiceWaveMode(cur.phase, curPerm) ?: break
+                            val curMuted = cur.micMuted || cur.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.PAUSED
+                            val curMode = resolveVoiceWaveMode(cur.phase, curPerm, curMuted) ?: break
                             val curLevel = when (curMode) {
                                 io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.LISTENING ->
                                     io.qzz.ifly.agychat.voice.VoiceSessionService.peekLiveMicLevel()
@@ -2541,7 +2550,8 @@ class ChatActivity : AppCompatActivity() {
                             voiceWaveAnimJob = null
                             if (!isDestroyed && ::binding.isInitialized) {
                                 val cur = io.qzz.ifly.agychat.voice.VoiceSessionService.state.value
-                                val curMuted = cur.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.PAUSED ||
+                                val curMuted = cur.micMuted ||
+                                    cur.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.PAUSED ||
                                     cur.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.ERROR ||
                                     cur.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.IDLE
                                 binding.voiceWaveView.resetToIdle(muted = curMuted)
@@ -2553,7 +2563,7 @@ class ChatActivity : AppCompatActivity() {
             }
         } else {
             val isMutedOrError = !hasMicPerm ||
-                st.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.PAUSED ||
+                muted ||
                 st.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.ERROR ||
                 st.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.IDLE
             stopVoiceWaveAnimation(muted = isMutedOrError)
@@ -2562,12 +2572,13 @@ class ChatActivity : AppCompatActivity() {
 
     private fun resolveVoiceWaveMode(
         phase: io.qzz.ifly.agychat.voice.VoiceSessionService.Phase,
-        hasMicPerm: Boolean
+        hasMicPerm: Boolean,
+        micMuted: Boolean
     ): io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode? {
         return when (phase) {
             io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.LISTENING,
             io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.BUFFERING_SEND ->
-                if (hasMicPerm) io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.LISTENING else null
+                if (hasMicPerm && !micMuted) io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.LISTENING else null
             io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.SPEAKING,
             io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.HANGING_UP ->
                 io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.SPEAKING
@@ -2595,6 +2606,9 @@ class ChatActivity : AppCompatActivity() {
         if (visible) {
             val name = io.qzz.ifly.agychat.voice.VoiceModelPluginStore.getAssistantName(this)
             binding.btnVoiceCall.contentDescription = "呼叫 $name"
+        }
+        if (BuildConfig.IS_VOICE_BETA) {
+            io.qzz.ifly.agychat.voice.GlobalVoiceCallBanner.refreshFor(this)
         }
     }
 

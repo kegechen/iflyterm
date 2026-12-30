@@ -12,8 +12,10 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import io.qzz.ifly.agychat.AgyChatApp
+import io.qzz.ifly.agychat.BuildConfig
 import io.qzz.ifly.agychat.MainActivity
 import io.qzz.ifly.agychat.R
+import io.qzz.ifly.agychat.voice.VoiceSessionService
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -198,6 +200,19 @@ object SessionNotifier {
         if (pushedSoundCat.isNotEmpty()) {
             val sKey = if (conversationId.isNotBlank()) "conv:$conversationId" else "pid:$wtPid"
             SoundEffectManager.onSessionEvent(appCtx, resolvedHostId, sKey, pushedSoundCat)
+        }
+
+        // Proactively announce bound session milestones over downlink TTS even when uplink mic is muted.
+        if (BuildConfig.IS_VOICE_BETA && VoiceSessionService.isRunning()) {
+            VoiceSessionService.announceBoundSessionEvent(
+                context = appCtx,
+                hostId = resolvedHostId,
+                wtPid = wtPid,
+                conversationId = conversationId,
+                event = event,
+                title = title,
+                stateReason = stateReason
+            )
         }
 
         // Suppress notification ONLY if user is actively viewing this exact (hostId, session).

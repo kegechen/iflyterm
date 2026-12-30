@@ -628,13 +628,14 @@ class VoiceCallActivity : AppCompatActivity() {
                     val elapsedSec = ((System.currentTimeMillis() - st.startedAtMs) / 1000L).coerceAtLeast(0L)
                     val mm = elapsedSec / 60L
                     val ss = elapsedSec % 60L
+                    val muted = st.micMuted || st.phase == VoiceSessionService.Phase.PAUSED
                     val phaseTag = when (st.phase) {
                         VoiceSessionService.Phase.INITIALIZING -> "连接中"
-                        VoiceSessionService.Phase.LISTENING -> "聆听中"
-                        VoiceSessionService.Phase.BUFFERING_SEND -> "即将发送"
-                        VoiceSessionService.Phase.THINKING -> "思考中"
-                        VoiceSessionService.Phase.SPEAKING -> "讲话中"
-                        VoiceSessionService.Phase.PAUSED -> "已静音"
+                        VoiceSessionService.Phase.LISTENING -> if (muted) "麦已静音" else "聆听中"
+                        VoiceSessionService.Phase.BUFFERING_SEND -> if (muted) "麦已静音" else "即将发送"
+                        VoiceSessionService.Phase.THINKING -> if (muted) "思考中·麦静音" else "思考中"
+                        VoiceSessionService.Phase.SPEAKING -> if (muted) "讲话中·麦静音" else "讲话中"
+                        VoiceSessionService.Phase.PAUSED -> "麦已静音"
                         VoiceSessionService.Phase.HANGING_UP -> "正在挂断"
                         VoiceSessionService.Phase.ERROR -> "异常"
                         VoiceSessionService.Phase.IDLE -> "已挂断"
@@ -717,7 +718,13 @@ class VoiceCallActivity : AppCompatActivity() {
                     focusSessionBadge.visibility = View.GONE
                 }
 
-                updateOrbAnimation(st.phase)
+                val muted = st.micMuted || st.phase == VoiceSessionService.Phase.PAUSED
+                val orbPhase = if (muted && (st.phase == VoiceSessionService.Phase.LISTENING || st.phase == VoiceSessionService.Phase.BUFFERING_SEND)) {
+                    VoiceSessionService.Phase.PAUSED
+                } else {
+                    st.phase
+                }
+                updateOrbAnimation(orbPhase)
                 statusLineText.text = st.statusHint
 
                 // Live caption + anti-early-send bar
@@ -728,10 +735,10 @@ class VoiceCallActivity : AppCompatActivity() {
 
                 val showInterrupt = when {
                     st.phase == VoiceSessionService.Phase.SPEAKING || st.phase == VoiceSessionService.Phase.THINKING -> {
-                        quickInterruptPill.text = "点击打断"
+                        quickInterruptPill.text = if (muted) "停止播报" else "点击打断"
                         true
                     }
-                    st.livePartialText.isNotBlank() && st.phase != VoiceSessionService.Phase.PAUSED -> {
+                    st.livePartialText.isNotBlank() && !muted -> {
                         quickInterruptPill.text = "立即发送"
                         true
                     }
@@ -741,10 +748,9 @@ class VoiceCallActivity : AppCompatActivity() {
                 ctxRow.visibility = if (showRetry || showInterrupt) View.VISIBLE else View.GONE
 
                 // Bottom 3-button visual states (WeChat / Doubao style)
-                val muted = st.phase == VoiceSessionService.Phase.PAUSED
                 micBtnCircle.background = circleBg(if (muted) Color.WHITE else 0x29FFFFFF)
                 micBtnIcon.setImageResource(if (muted) R.drawable.ic_call_mic_off else R.drawable.ic_call_mic_on)
-                micBtnLabel.text = if (muted) "已静音" else "麦克风已开"
+                micBtnLabel.text = if (muted) "麦已静音" else "麦克风已开"
 
                 if (!st.running) {
                     hangupBtnCircle.background = circleBg(0xFF10B981.toInt())

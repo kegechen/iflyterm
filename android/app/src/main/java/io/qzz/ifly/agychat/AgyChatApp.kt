@@ -208,6 +208,9 @@ class AgyChatApp : Application() {
         TsnetBridge.registerNetworkWatcher(this)
         TsnetBridge.setP2PMode(getP2PMode())
         registerForegroundWatcher()
+        if (BuildConfig.IS_VOICE_BETA) {
+            io.qzz.ifly.agychat.voice.GlobalVoiceCallBanner.install(this)
+        }
 
         api = AgyApiClient(
             baseUrlProvider = { resolveBaseUrl() },

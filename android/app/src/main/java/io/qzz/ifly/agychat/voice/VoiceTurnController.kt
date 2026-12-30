@@ -32,6 +32,21 @@ object VoiceTurnController {
     private val DRIVING_HINTS = listOf("开车", "驾驶", "高速", "路上", "红绿灯", "堵车", "车载", "导航", "停车")
     private val WALKING_HINTS = listOf("散步", "走路", "遛弯", "跑步", "外边", "出去走", "走一走")
 
+    // Dev / assistant intent guards: never drop legitimate coding/assistant requests even if they mention "导航" or numbers.
+    private val ASSISTANT_INTENT_GUARDS = listOf(
+        "代码", "会话", "绘画", "队列", "代发", "待发", "方案", "派单", "提交", "打包",
+        "分支", "仓库", "报错", "接口", "日志", "测试", "编译", "构建", "改一下", "帮我",
+        "查一下", "看看", "总结", "音色", "声音", "模型", "你是谁", "叫什么"
+    )
+
+    // High-confidence Chinese map/car-headunit navigation broadcast templates (Amap/Baidu/Tencent/CarPlay).
+    private val NAV_DISTANCE_MANEUVER_REGEX = Regex(
+        "(?:前方|距离|大约|约)?(?:\\d+|[一二两三四五六七八九十百千万]+)\\s*(?:米|公里|千米).{0,10}(?:左转|右转|掉头|直行|靠左|靠右|进入|驶入|驶出|下高架|上高架|上匝道|下匝道|环岛|红绿灯|违章|拍照|测速|限速|拥堵|缓行|施工|变道|出口|服务区|收费站|目的地)"
+    )
+    private val NAV_DIRECT_ALERT_REGEX = Regex(
+        "(?:当前道路限速|您已超速|已超速请减速|区间测速|前方有?(?:测速|违章拍照|闯红灯拍照|压线拍照|电子眼|监控|礼让行人|拥堵|缓行|事故|施工)|已为您重新规划路线|您已偏航|全程约?\\d+|到达目的地附近|本次导航结束|导航已结束|请沿当前道路继续行驶|准备(?:左转|右转|掉头|靠右|靠左)|保持(?:直行|靠左|靠右)行驶|通过(?:红绿灯|路口|环岛)|驶入(?:主路|辅路|隧道|高速|高架|匝道))"
+    )
+
     // Explicit short send commands (matched after stripping optional polite lead-ins like "好的/行/嗯/那就").
     // Deliberately excludes bare filler words ("嗯/好/好的/行") to prevent accidental triggers.
     private val STRICT_SHORT_CONFIRM_REGEX = Regex(
@@ -191,6 +206,49 @@ object VoiceTurnController {
             else ->
                 "好的，有事随时叫我，下次见。"
         }
+    }
+
+    /**
+     * High-precision semantic filter for in-car / mobile navigation TTS prompts
+     * (e.g. "前方300米右转", "当前道路限速80", "前方有测速拍照", "已为您重新规划路线").
+     * Never blocks utterances that address the assistant or contain coding/task intent.
+     */
+    fun isLikelyNavigationPrompt(rawText: String, assistantName: String = "9527"): Boolean {
+        val text = rawText.trim()
+        if (text.length < 4) return false
+        if (mentionsAssistantName(text, assistantName)) return false
+        if (ASSISTANT_INTENT_GUARDS.any { text.contains(it) }) return false
+        return NAV_DISTANCE_MANEUVER_REGEX.containsMatchIn(text) ||
+            NAV_DIRECT_ALERT_REGEX.containsMatchIn(text)
+    }
+
+    /**
+     * Strict driving wake-word gate: when enabled, only utterances containing the assistant's
+     * name/codename (or explicit short call/dispatch control commands) are forwarded.
+     */
+    fun passesDrivingWakeWordGate(
+        rawText: String,
+        assistantName: String = "9527",
+        hasPendingDispatch: Boolean = false
+    ): Boolean {
+        val text = rawText.trim()
+        if (text.isEmpty()) return false
+        if (mentionsAssistantName(text, assistantName)) return true
+        if (matchesHangupCommand(text, assistantName)) return true
+        if (matchesCancelCommand(text)) return true
+        if (matchesPureVoiceSendCommand(text)) return true
+        if (hasPendingDispatch && matchesNaturalVoiceDispatchConfirm(text)) return true
+        return false
+    }
+
+    private fun mentionsAssistantName(rawText: String, assistantName: String): Boolean {
+        val normText = normalizeForMatch(rawText)
+        val normName = normalizeForMatch(assistantName)
+        if (normName.isNotEmpty() && normText.contains(normName)) return true
+        if (normName == "9527" && normText.contains("九五二七")) {
+            return true
+        }
+        return false
     }
 
     private fun normalizeForMatch(s: String): String {
