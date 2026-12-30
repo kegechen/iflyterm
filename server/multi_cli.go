@@ -451,7 +451,7 @@ func codexSessionsDir() string {
 	if d := strings.TrimSpace(os.Getenv("CODEX_SESSIONS_DIR")); d != "" {
 		return d
 	}
-	return filepath.Join(homeDirSafe(), ".codex", "sessions")
+	return filepath.Join(codexHomeDir(), "sessions")
 }
 
 func piSessionsDir() string {

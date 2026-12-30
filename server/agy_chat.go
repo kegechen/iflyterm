@@ -99,6 +99,7 @@ type AgyTabSummary struct {
 type AgyConversationSummary struct {
 	ConversationID string              `json:"conversation_id"`
 	Provider       string              `json:"provider,omitempty"` // "agy" | "claude" | "codex" | "pi"
+	DesktopQueue   bool                `json:"desktop_queue,omitempty"`
 	Title          string              `json:"title"`
 	Cwd            string              `json:"cwd,omitempty"`
 	Preview        string              `json:"preview,omitempty"`
@@ -3992,9 +3993,11 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 	convModByID := make(map[string]time.Time, len(discovered))
 	convPathByID := make(map[string]string, len(discovered))
 	convInfoByID := make(map[string]os.FileInfo, len(discovered))
+	codexDesktopQueueEnabled := codexDesktopQueueBinary() != ""
 	for _, d := range discovered {
 		c := m.summarizeConversationMetaCached(d.ConvID, d.Info)
 		c.Provider = d.Provider
+		c.DesktopQueue = codexDesktopQueueEnabled && isCodexDesktopSession(d.ConvID, d.Path)
 		if d.Cwd != "" {
 			c.Cwd = d.Cwd
 		} else if knownCwd := lookupSessionCwd(d.ConvID); knownCwd != "" {

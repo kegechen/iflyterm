@@ -4,6 +4,7 @@ import {
   fetchConversations,
   fetchChat,
   sendChat,
+  enqueueCodexDesktopPrompt,
   submitAnswer,
   createNewChat,
   resumeChat,
@@ -462,6 +463,8 @@ const questionSlot = $('questionSlot');
 const barResume = $('barResume');
 const btnResumeNow = $('btnResumeNow');
 const btnResumeCustom = $('btnResumeCustom');
+const resumeModeLabel = $('resumeModeLabel');
+const btnCodexDesktopQueue = $('btnCodexDesktopQueue');
 const barSideSession = $('barSideSession');
 const sideSessionLabel = $('sideSessionLabel');
 const btnReturnMainSession = $('btnReturnMainSession');
@@ -1648,6 +1651,12 @@ function renderFooterMode() {
   }
   barSideSession.classList.add('hidden');
   if (a.boundPid <= 0) {
+    const desktopQueue = store.conversations.some(c => c.conversation_id === a.conversationId && c.desktop_queue);
+    resumeModeLabel.textContent = desktopQueue
+      ? '打开 Codex Desktop 中的原对话，即可处理排队的消息。'
+      : '当前为历史对话（未绑定活跃终端），可恢复后继续对话';
+    btnResumeNow.classList.toggle('hidden', desktopQueue);
+    btnCodexDesktopQueue.classList.toggle('hidden', !desktopQueue);
     composerWrap.classList.add('hidden');
     barResume.classList.remove('hidden');
   } else {
@@ -2537,6 +2546,7 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
     reconcilePendingAttachmentPidKeys(prevTabsByPid, store.tabs);
     if (!tabsOnly) {
       store.conversations = Array.isArray(data.conversations) ? data.conversations : [];
+      if (store.active.conversationId && store.active.boundPid <= 0) renderFooterMode();
     }
 
     const nextTabSig = store.tabs
@@ -8477,6 +8487,49 @@ btnResumeCustom.onclick = () => {
   if (store.active.conversationId) {
     openLaunchModal({ isResume: true, conversationId: store.active.conversationId });
   }
+};
+
+btnCodexDesktopQueue.onclick = () => {
+  const cid = store.active.conversationId;
+  const conversation = store.conversations.find(c => c.conversation_id === cid && c.desktop_queue);
+  if (!conversation || store.active.boundPid > 0 || store.active.rootConversationId) return;
+  openModal({
+    title: conversation.title || '发到 Codex Desktop',
+    bodyHtml: '<label for="codexDesktopPrompt">要加入原对话队列的消息</label>'
+      + '<textarea id="codexDesktopPrompt" class="field-textarea" rows="4"></textarea>'
+      + '<p id="codexDesktopQueueError" role="alert"></p>',
+    footHtml: '<button type="button" class="btn-primary" id="btnSubmitCodexDesktopQueue">加入队列</button>',
+    onMount: () => {
+      const input = $('codexDesktopPrompt');
+      const submit = $('btnSubmitCodexDesktopQueue');
+      const error = $('codexDesktopQueueError');
+      submit.onclick = async () => {
+        if (!input.value.trim()) {
+          error.textContent = '请输入消息';
+          return;
+        }
+        if (new TextEncoder().encode(input.value).length > 12000) {
+          error.textContent = '消息超过 12000 字节，请缩短后再发送';
+          return;
+        }
+        submit.disabled = true;
+        input.readOnly = true;
+        error.textContent = '';
+        try {
+          const response = await enqueueCodexDesktopPrompt(cid, input.value);
+          if (!response?.queued) throw new Error('未收到队列确认');
+          if (input.isConnected) closeModal();
+          showToast('已加入 Codex Desktop 队列');
+        } catch (err) {
+          error.textContent = err.message;
+        } finally {
+          submit.disabled = false;
+          input.readOnly = false;
+        }
+      };
+      input.focus();
+    }
+  });
 };
 
 // Composer events

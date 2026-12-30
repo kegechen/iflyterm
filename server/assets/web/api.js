@@ -62,6 +62,13 @@ export function sendChat({ pid = 0, conversationId = '', text = '', control = ''
   return requestJson('/api/agy/send', { method: 'POST', body: JSON.stringify(body) });
 }
 
+export function enqueueCodexDesktopPrompt(conversationId, text) {
+  return requestJson('/api/agy/codex-desktop/queue', {
+    method: 'POST',
+    body: JSON.stringify({ conversation_id: conversationId, text })
+  });
+}
+
 export function submitAnswer({ pid = 0, conversationId = '', answers = [] }) {
   const body = { answers };
   if (pid > 0) body.pid = Number(pid);

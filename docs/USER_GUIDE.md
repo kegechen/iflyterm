@@ -101,6 +101,13 @@ iflyterm pair --relay --relay-url wss://<你的中转域名>/v1 --relay-token-fi
 
 ## 二、核心功能介绍
 
+### 从手机浏览器继续 Codex Desktop 对话
+
+1. 确认电脑上的 Codex CLI 支持 `codex queue --help`。让 iFlyTerm 服务和 Codex Desktop 以同一系统用户运行，并使用同一个 Codex 数据目录（默认 `~/.codex`）。
+2. 在服务进程环境中设置 `IFLYTERM_CODEX_DESKTOP_QUEUE_BIN`，值为 Codex CLI 可执行文件的绝对路径。Windows 上请指定原生 `codex.exe`，例如 npm 安装目录中的 `vendor` 子目录下的二进制文件。设置后重新启动 iFlyTerm 服务。
+3. 通过启用令牌认证的连接或已配对的中转连接，打开 iFlyTerm 网页聊天。在历史列表中打开 Codex Desktop 会话，点「发到 Codex Desktop」，输入文字并选择「加入队列」。
+4. 保持 Codex Desktop 打开，并在电脑上打开原对话。网页显示「已加入队列」后，Codex Desktop 会按原对话状态处理消息。对话未加载或暂停时，消息可能继续等待。执行、权限确认和审批由 Codex Desktop 处理。
+
 ### 1. 多 CLI 统一对话体验与快捷补全
 - **多 CLI 聚合**：自动识别 **Antigravity (`agy`)、Claude Code (`claude`)、Codex (`codex`)、pi (`pi`)** 的活跃会话与历史记录，按来源标注彩色标签；
 - **实时 `/` 斜杠与参数补全**：在输入框键入 `/` 或点击底部 `/` 按钮，自动拉取当前 Agent 支持的命令、技能（Skills）与子参数推荐（如 MCP 操作等），并完整支持 `/resume` 等交互式 TUI 命令接管；

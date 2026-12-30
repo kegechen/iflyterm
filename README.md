@@ -26,6 +26,7 @@ It lets you seamlessly continue **Antigravity (`agy`) / Claude Code (`claude`) /
   - HTTP `Range` + `If-Range` resumable background downloads in Download Manager with timestamps, completion tips, and optional voice cues.
 - **Built-in Web Chat Mode (`/` & `/chat`, No App Required)**:
   - Opening the server root `/` (or `/chat`) launches a responsive Web Chat UI directly in desktop or mobile browsers — with multi-CLI session switching, Markdown/code/file preview, synced drafts/queues, and a split-pane terminal workbench.
+  - Enable [Codex Desktop follow-ups](docs/USER_GUIDE.md#从手机浏览器继续-codex-desktop-对话) to queue text for an existing Desktop conversation from the browser.
   - Switch to the raw xterm.js terminal anytime via the top-right toggle or by opening `/terminal` (or `/?mode=terminal`).
   - Use `iflyterm url` / `iflyterm url --open` from the CLI to inspect or launch your authenticated browser URL without exposing plaintext tokens in daemon startup logs.
 - **Built-in Raw Terminal View**:
