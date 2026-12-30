@@ -3703,6 +3703,34 @@ func stripLeadingVoiceDirective(raw string) (string, bool) {
 	return raw, false
 }
 
+// sanitizeVoiceDirectiveItems returns a copy-on-write slice where any leading hidden
+// `[语音模式指令]...[/语音模式指令]` (or legacy voice header) on user items is replaced by a
+// clean `🎙️ ` prefix. This keeps raw agent transcripts untouched on disk while ensuring
+// every client (including existing/older APKs and Web views) immediately hides the directive.
+func sanitizeVoiceDirectiveItems(items []AgyChatItem) []AgyChatItem {
+	var out []AgyChatItem
+	for i := range items {
+		if items[i].Role != "user" || items[i].Content == "" {
+			continue
+		}
+		if clean, ok := stripLeadingVoiceDirective(items[i].Content); ok {
+			if out == nil {
+				out = make([]AgyChatItem, len(items))
+				copy(out, items)
+			}
+			if clean != "" && !strings.HasPrefix(clean, "🎙️") {
+				out[i].Content = "🎙️ " + clean
+			} else {
+				out[i].Content = clean
+			}
+		}
+	}
+	if out != nil {
+		return out
+	}
+	return items
+}
+
 func buildDirectMainVoicePrompt(
 	userText string,
 	assistantName string,

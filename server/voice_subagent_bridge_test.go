@@ -1176,6 +1176,22 @@ func TestVoiceDirectMainModeRefinementAndFastBroadcast(t *testing.T) {
 	if gotCompact := compactMessageForTitleSummary(dispatched[0], 80); gotCompact != "我想给登录页加个验证码，先帮我理下方案" {
 		t.Fatalf("compactMessageForTitleSummary leaked directive: %q", gotCompact)
 	}
+	// Server-side transcript sanitization hides directive blocks even for older APKs without mutating input slice.
+	rawItems := []AgyChatItem{
+		{Seq: 1, Role: "user", Content: dispatched[0]},
+		{Seq: 2, Role: "user", Content: dispatched[1]},
+		{Seq: 3, Role: "assistant", Content: "好的"},
+	}
+	sanItems := sanitizeVoiceDirectiveItems(rawItems)
+	if !strings.Contains(rawItems[0].Content, "[语音模式指令]") {
+		t.Fatalf("sanitizeVoiceDirectiveItems mutated input slice in place")
+	}
+	if sanItems[0].Content != "🎙️ 我想给登录页加个验证码，先帮我理下方案" || sanItems[1].Content != "🎙️ 好的，就用短信验证码，派子代理开整吧" {
+		t.Fatalf("unexpected sanitized items: %+v", sanItems)
+	}
+	if sanTitle, sanPrev := deriveTitleAndPreview("conv-voice-2", sanItems[:2]); sanTitle != "我想给登录页加个验证码，先帮我理下方案" || sanPrev != "我: 🎙️ 好的，就用短信验证码，派子代理开整吧" {
+		t.Fatalf("sanitized deriveTitleAndPreview mismatch: title=%q preview=%q", sanTitle, sanPrev)
+	}
 	// Legacy unbracketed header also strips cleanly for old chat history.
 	legacyPrompt := "[语音通话需求整理模式 | 称呼:九五二七 | 当前音色:女声晓晓]\n用户正在手机端语音对话\n\n用户语音：看一下待发队列"
 	if cleanLeg, okLeg := stripLeadingVoiceDirective(legacyPrompt); !okLeg || cleanLeg != "看一下待发队列" {

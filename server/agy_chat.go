@@ -857,6 +857,7 @@ func summarizeLatestTopicTitle(items []AgyChatItem) string {
 		if stripped, ok := stripLeadingVoiceDirective(raw); ok {
 			raw = stripped
 		}
+		raw = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), "🎙️"))
 		var lines []string
 		for _, ln := range strings.Split(raw, "\n") {
 			t := strings.TrimSpace(ln)
@@ -3330,7 +3331,7 @@ func deriveTitleAndPreview(convID string, items []AgyChatItem) (string, string) 
 	for _, it := range items {
 		if it.Role == "user" && it.Content != "" {
 			clean, _ := stripLeadingVoiceDirective(it.Content)
-			clean = strings.TrimSpace(strings.ReplaceAll(clean, "\n", " "))
+			clean = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(strings.ReplaceAll(clean, "\n", " ")), "🎙️"))
 			if clean != "" {
 				title = truncateRunes(clean, 44)
 				break
@@ -3352,6 +3353,9 @@ func deriveTitleAndPreview(convID string, items []AgyChatItem) (string, string) 
 				}
 			}
 			body = strings.TrimSpace(strings.ReplaceAll(body, "\n", " "))
+			if prefix == "我: 🎙️ " && strings.HasPrefix(body, "🎙️") {
+				body = strings.TrimSpace(strings.TrimPrefix(body, "🎙️"))
+			}
 			if body == "" {
 				continue
 			}
@@ -3369,6 +3373,9 @@ func deriveTitleAndPreview(convID string, items []AgyChatItem) (string, string) 
 func (m *agyManager) getParsedTranscript(convID string) (cachedTranscript, error) {
 	if prov, rawID := splitConvID(convID); prov == providerAStudio && m.astudio != nil {
 		ct, _, _, err := m.astudio.GetTranscript(rawID)
+		if err == nil && len(ct.items) > 0 {
+			ct.items = sanitizeVoiceDirectiveItems(ct.items)
+		}
 		return ct, err
 	}
 	prov, tp := resolveSessionPath(convID)
@@ -3931,7 +3938,7 @@ func summarizeConversationMeta(convID string, modTime time.Time) AgyConversation
 	for _, it := range items {
 		if it.Role == "user" && it.Content != "" {
 			clean, _ := stripLeadingVoiceDirective(it.Content)
-			clean = strings.TrimSpace(strings.ReplaceAll(clean, "\n", " "))
+			clean = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(strings.ReplaceAll(clean, "\n", " ")), "🎙️"))
 			if clean != "" {
 				s.Title = truncateRunes(clean, 44)
 				break
@@ -3952,6 +3959,9 @@ func summarizeConversationMeta(convID string, modTime time.Time) AgyConversation
 				}
 			}
 			body = strings.TrimSpace(strings.ReplaceAll(body, "\n", " "))
+			if prefix == "我: 🎙️ " && strings.HasPrefix(body, "🎙️") {
+				body = strings.TrimSpace(strings.TrimPrefix(body, "🎙️"))
+			}
 			if body == "" {
 				continue
 			}
@@ -7927,6 +7937,9 @@ func registerAgyChatRoutes(
 				parsed, apq, avpid, aerr := mgr.astudio.GetTranscript(rawID)
 				if aerr != nil {
 					return true
+				}
+				if len(parsed.items) > 0 {
+					parsed.items = sanitizeVoiceDirectiveItems(parsed.items)
 				}
 				if avpid > 0 {
 					bpid = avpid

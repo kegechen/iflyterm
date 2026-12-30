@@ -345,6 +345,7 @@ func compactMessageForTitleSummary(raw string, maxRunes int) string {
 	if stripped, ok := stripLeadingVoiceDirective(raw); ok {
 		raw = stripped
 	}
+	raw = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), "🎙️"))
 	if strings.TrimSpace(raw) == "" {
 		return ""
 	}
