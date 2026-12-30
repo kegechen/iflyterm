@@ -366,7 +366,7 @@ object DownloadTaskStore {
             updateReleasePageUrl = info.releasePageUrl,
             updateVersionTag = info.versionTag,
             updateAssetReleaseTag = info.effectiveAssetTag(),
-            activeTierLabel = "准备校验 SHA-256"
+            activeTierLabel = "准备下载"
         )
         synchronized(lock) {
             val existing = tasks.find {
@@ -813,7 +813,7 @@ object DownloadTaskStore {
             var expectedSha = initialSnap.updateExpectedSha256.trim().lowercase(Locale.ROOT)
             if (expectedSha.length != 64) {
                 synchronized(lock) {
-                    tasks.find { it.id == taskId }?.activeTierLabel = "正在获取权威 SHA-256"
+                    tasks.find { it.id == taskId }?.activeTierLabel = "正在获取更新信息"
                 }
                 notifyListeners()
                 val metaInfo = ReleaseUpdateInfo(
@@ -883,9 +883,10 @@ object DownloadTaskStore {
                 if (activeRunTokens[taskId] != runToken || pausedFlags[taskId] == true || deletedFlags[taskId] == true) {
                     return
                 }
+                DiagLogStore.log("Update", "Downloading ${initialSnap.fileName} via ${tier.label}")
                 synchronized(lock) {
                     tasks.find { it.id == taskId }?.let { t ->
-                        t.activeTierLabel = tier.label
+                        t.activeTierLabel = ""
                         t.speedBps = 0L
                     }
                 }
@@ -1067,7 +1068,7 @@ object DownloadTaskStore {
                             throw IOException("安装包体积异常 (${written}B)")
                         }
                         synchronized(lock) {
-                            tasks.find { it.id == taskId }?.activeTierLabel = "正在校验 SHA-256"
+                            tasks.find { it.id == taskId }?.activeTierLabel = "正在校验安装包"
                         }
                         notifyListeners()
                         val actualSha = AppUpdateManager.sha256File(partFile)
@@ -1079,9 +1080,18 @@ object DownloadTaskStore {
                                 retriedRange = true
                                 existingBytes = 0L
                                 DiagLogStore.log("Update", "SHA mismatch after resume on ${tier.label}; retrying from byte 0")
+                                synchronized(lock) {
+                                    tasks.find { it.id == taskId }?.let { t ->
+                                        t.activeTierLabel = ""
+                                        t.speedBps = 0L
+                                        t.downloadedBytes = 0L
+                                    }
+                                }
+                                notifyListeners()
                                 continue
                             }
-                            throw IOException("SHA-256 校验不匹配，切换下一通道")
+                            DiagLogStore.log("Update", "SHA-256 mismatch on ${tier.label}; switching tier")
+                            throw IOException("安装包校验未通过")
                         }
                         DiagLogStore.log(
                             "Update",

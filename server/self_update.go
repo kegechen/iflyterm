@@ -1570,8 +1570,8 @@ func downloadAndVerifyArchiveWithClient(
 			break
 		}
 		hasFallback := idx < len(tiers)-1
-		if progress != nil {
-			progress(fmt.Sprintf("正在通过 %s 下载 %s ...", tier.Label, rel.AssetName))
+		if progress != nil && idx == 0 {
+			progress(fmt.Sprintf("正在下载 %s ...", rel.AssetName))
 		}
 		tierErr, fatal := downloadSingleTierArchive(ctx, &dlClient, rel, tier, hasFallback, destPath, ua)
 		if tierErr == nil {
@@ -1585,7 +1585,12 @@ func downloadAndVerifyArchiveWithClient(
 			break
 		}
 		if progress != nil && hasFallback {
-			progress(fmt.Sprintf("%s 失败（%v），切换备用通道...", tier.Label, tierErr))
+			reason := tierErr.Error()
+			var ue *url.Error
+			if errors.As(tierErr, &ue) && ue.Err != nil {
+				reason = ue.Err.Error()
+			}
+			progress(fmt.Sprintf("当前线路下载异常（%s），正在切换备用线路重试...", reason))
 		}
 	}
 	if len(tierErrs) == 0 {
@@ -2592,12 +2597,12 @@ func runUpgradeCLI(args []string) int {
 	needsUpgrade := force || isDevVersion(curVer) || isNewerSemver(rel.VersionTag, curVer)
 	if !needsUpgrade {
 		recordRemoteState("up_to_date", rel.VersionTag, "")
-		fmt.Printf("当前已是最新版本 (%s，检查来源: %s)。\n", rel.VersionTag, rel.CheckedVia)
+		fmt.Printf("当前已是最新版本 (%s)。\n", rel.VersionTag)
 		return 0
 	}
 	recordRemoteState("running", rel.VersionTag, "")
 
-	fmt.Printf("发现新版本: %s -> %s（检查来源: %s，安装包: %s）\n", curVer, rel.VersionTag, rel.CheckedVia, rel.AssetName)
+	fmt.Printf("发现新版本: %s -> %s（安装包: %s）\n", curVer, rel.VersionTag, rel.AssetName)
 	if info, frozen := isVersionFrozen(rel.VersionTag); frozen && !force {
 		recordRemoteState("failed", rel.VersionTag, fmt.Sprintf("版本 %s 因先前异常已冻结（%s）", rel.VersionTag, info.Reason))
 		fmt.Fprintf(os.Stderr, "版本 %s 因先前异常已被主动冻结（原因: %s）。\n", rel.VersionTag, info.Reason)
@@ -2620,7 +2625,7 @@ func runUpgradeCLI(args []string) int {
 		return 1
 	}
 
-	meta, via, err := downloadAndStageRelease(ctx, rel, tiers, func(msg string) {
+	meta, _, err := downloadAndStageRelease(ctx, rel, tiers, func(msg string) {
 		fmt.Println(" ", msg)
 	})
 	dlUnlock()
@@ -2629,7 +2634,7 @@ func runUpgradeCLI(args []string) int {
 		fmt.Fprintf(os.Stderr, "下载或校验失败: %v\n", err)
 		return 1
 	}
-	fmt.Printf("已准备版本 %s（下载来源: %s，启动自检已通过）。\n", meta.Version, via)
+	fmt.Printf("已准备版本 %s（启动自检已通过）。\n", meta.Version)
 
 	if stageOnly {
 		fmt.Println("已暂存更新包，下次启动终端或 web 服务时将自动切换到新版本。")
