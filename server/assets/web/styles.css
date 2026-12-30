@@ -1161,6 +1161,115 @@ input[type="search"]::-webkit-search-decoration {
 }
 .history-toggle-btn:hover { background: var(--bg-card-hover); color: var(--text-primary); }
 
+/* AStudio collapsible second-level folder in sidebar */
+.astudio-folder {
+  margin: 6px 0 8px;
+}
+.astudio-folder-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px 4px 4px;
+  border-radius: 11px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  transition: background 0.12s, border-color 0.12s;
+}
+.astudio-folder-header:hover {
+  background: var(--bg-card-hover);
+  border-color: rgba(2, 132, 199, 0.4);
+}
+.astudio-folder.open .astudio-folder-header {
+  border-color: rgba(2, 132, 199, 0.35);
+}
+.astudio-folder-toggle {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  user-select: none;
+}
+.astudio-folder-toggle:focus-visible,
+.astudio-folder-new-btn:focus-visible {
+  outline: 2px solid #0284C7;
+  outline-offset: 1px;
+}
+.astudio-folder-icon {
+  flex-shrink: 0;
+  font-size: 13.5px;
+  line-height: 1;
+}
+.astudio-folder-title {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.astudio-folder-count {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(2, 132, 199, 0.12);
+  color: #0284C7;
+}
+.astudio-folder-pill {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.astudio-folder-pill.running {
+  background: rgba(37, 99, 235, 0.12);
+  color: #2563EB;
+}
+.astudio-folder-pill.attention {
+  background: rgba(217, 119, 6, 0.14);
+  color: #D97706;
+}
+.astudio-folder-new-btn {
+  flex-shrink: 0;
+  padding: 3px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: #0284C7;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.astudio-folder-new-btn:hover {
+  background: rgba(2, 132, 199, 0.12);
+  border-color: rgba(2, 132, 199, 0.35);
+}
+.astudio-folder-chevron {
+  flex-shrink: 0;
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.astudio-folder-body {
+  margin-top: 6px;
+  margin-left: 8px;
+  padding-left: 8px;
+  border-left: 2px solid rgba(2, 132, 199, 0.22);
+}
+
 .empty-hint {
   text-align: center;
   color: var(--text-muted);

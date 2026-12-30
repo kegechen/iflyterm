@@ -308,6 +308,12 @@ func astudioRandomUUIDv4() string {
 	)
 }
 
+func astudioRandomHex16() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
 func astudioRandomWechatFD() string {
 	var b [8]byte
 	_, _ = rand.Read(b[:])

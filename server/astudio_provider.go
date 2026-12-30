@@ -1844,19 +1844,19 @@ func (m *astudioManager) SendMessage(ctx context.Context, rawID, projectID, text
 		return "", errors.New("AStudio 桌面端当前未在线，无法发送消息")
 	}
 
-	reqID := astudioRandomUUIDv4()
-	msgID := astudioRandomUUIDv4()
+	reqID := astudioRandomHex16()
+	msgID := astudioRandomHex16()
 	params := map[string]any{
 		"request_id": reqID,
 		"message": map[string]any{
-			"message_id": msgID,
-			"text":       text,
+			"message_id":  msgID,
+			"text":        text,
+			"attachments": []any{},
 		},
 	}
 	if strings.TrimSpace(rawID) != "" {
 		params["session_id"] = strings.TrimSpace(rawID)
-	}
-	if strings.TrimSpace(projectID) != "" {
+	} else if strings.TrimSpace(projectID) != "" {
 		params["project_id"] = strings.TrimSpace(projectID)
 	}
 
@@ -1934,7 +1934,7 @@ func (m *astudioManager) SendControl(ctx context.Context, rawID, control string)
 	}
 
 	params := map[string]any{
-		"request_id": astudioRandomUUIDv4(),
+		"request_id": astudioRandomHex16(),
 		"session_id": rawID,
 		"turn_id":    turnID,
 	}
@@ -2019,10 +2019,11 @@ func (m *astudioManager) AnswerWaiting(ctx context.Context, rawID string, answer
 			return m.SendControl(ctx, rawID, "interrupt")
 		}
 		params := map[string]any{
-			"request_id":      astudioRandomUUIDv4(),
+			"request_id":      astudioRandomHex16(),
 			"session_id":      rawID,
 			"waiting_item_id": target.WaitingItemID,
 			"decision":        chosen.Decision,
+			"client_kind":     "web",
 		}
 		if target.TurnID != "" {
 			params["turn_id"] = target.TurnID
@@ -2066,10 +2067,11 @@ func (m *astudioManager) AnswerWaiting(ctx context.Context, rawID string, answer
 			}
 		}
 		params := map[string]any{
-			"request_id":      astudioRandomUUIDv4(),
+			"request_id":      astudioRandomHex16(),
 			"session_id":      rawID,
 			"waiting_item_id": target.WaitingItemID,
 			"answers":         ansMap,
+			"client_kind":     "web",
 		}
 		if target.TurnID != "" {
 			params["turn_id"] = target.TurnID
@@ -2250,7 +2252,7 @@ func resolveAStudioModelOption(models []AStudioModelOption, query string) (AStud
 
 func (m *astudioManager) updateSingleSettingField(ctx context.Context, ws *astudioWSClient, rawSessionID string, expectedVer int, field, value string) (AStudioSessionSettings, error) {
 	params := map[string]any{
-		"request_id":                astudioRandomUUIDv4(),
+		"request_id":                astudioRandomHex16(),
 		"expected_settings_version": expectedVer,
 		"field":                     field,
 		"value":                     value,
@@ -2270,7 +2272,7 @@ func (m *astudioManager) updateSingleSettingField(ctx context.Context, ws *astud
 			if gerr != nil {
 				return AStudioSessionSettings{}, err
 			}
-			params["request_id"] = astudioRandomUUIDv4()
+			params["request_id"] = astudioRandomHex16()
 			params["expected_settings_version"] = cur.Settings.Version
 			if rerr := ws.Call(ctx, "session.settings.update", params, &resp); rerr != nil {
 				return AStudioSessionSettings{}, rerr
@@ -2467,11 +2469,11 @@ func (m *astudioManager) CreateSessionWithOptions(ctx context.Context, opts astu
 		}
 	}
 
-	msgID := astudioRandomUUIDv4()
-	reqID := astudioRandomUUIDv4()
+	msgID := astudioRandomHex16()
+	reqID := astudioRandomHex16()
 	if accountModelID != "" {
 		// Account custom/local/hybrid models use AStudio's two-step prepare-mode handshake.
-		reqID = "mode-" + astudioRandomUUIDv4()
+		reqID = "mode-" + astudioRandomHex16()
 		prepParams := map[string]any{
 			"request_id":    reqID,
 			"message_id":    msgID,
@@ -2489,8 +2491,9 @@ func (m *astudioManager) CreateSessionWithOptions(ctx context.Context, opts astu
 	sendParams := map[string]any{
 		"request_id": reqID,
 		"message": map[string]any{
-			"message_id": msgID,
-			"text":       text,
+			"message_id":  msgID,
+			"text":        text,
+			"attachments": []any{},
 		},
 	}
 	if projectID != "" {

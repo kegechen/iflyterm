@@ -48,6 +48,9 @@ import {
   createInitialStore,
   persistPrefs,
   persistHiddenHistory,
+  persistAStudioPromoted,
+  persistAStudioFolderOpen,
+  isAStudioItem,
   recordRecentLaunch,
   applyTheme,
   mergeChatFrame,
@@ -2368,10 +2371,12 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
         }
       }
       if (window.innerWidth >= 768) {
-        // On desktop, auto-select the top active agy conversation (or first history, or first pure terminal)
+        // On desktop, auto-select the top active non-folded agy conversation (falling back to folded AStudio, history, or pure terminal)
         const sortedAgy = store.stabilizer.sortTabs(store.tabs, store.prefs.dynamicSort).filter(t => t.has_agy);
-        if (sortedAgy.length > 0) {
-          await openConversation({ conversationId: sortedAgy[0].conversation_id, pid: sortedAgy[0].wt_pid });
+        const primaryAgy = sortedAgy.filter(t => !isAStudioItem(t) || store.astudioPromoted.has(t.conversation_id));
+        const pickAgy = primaryAgy.length > 0 ? primaryAgy[0] : sortedAgy[0];
+        if (pickAgy) {
+          await openConversation({ conversationId: pickAgy.conversation_id, pid: pickAgy.wt_pid });
         } else {
           const sortedHist = store.stabilizer.sortHistory(store.conversations, store.prefs.dynamicSort);
           if (sortedHist.length > 0) {
@@ -3143,15 +3148,24 @@ function openConvCardMenu(card, anchorOrPoint) {
   const pinned = card.dataset.pinned === '1';
   const isHistory = kind === 'history';
   const isTermOnly = kind === 'other';
+  const isAStudio = String(cid).toLowerCase().startsWith('astudio:');
+  const isPromotedAStudio = isAStudio && store.astudioPromoted.has(cid);
 
   let html = '<button type="button" class="popover-item" data-card-pop="pin">'
     + '<span>' + (pinned ? '📍 取消置顶' : '📌 置顶对话') + '</span></button>';
+  if (isAStudio) {
+    html += '<button type="button" class="popover-item" data-card-pop="' + (isPromotedAStudio ? 'astudio-demote' : 'astudio-promote') + '">'
+      + '<span>' + (isPromotedAStudio ? '📁 移回 AStudio 文件夹' : '↗ 移出 AStudio 文件夹') + '</span></button>';
+  }
   if (!isTermOnly) {
-    html += '<button type="button" class="popover-item" data-card-pop="role"><span>🎭 设置角色</span></button>'
-      + '<button type="button" class="popover-item" data-card-pop="monitor"><span>📊 查看该会话监控</span></button>'
+    html += '<button type="button" class="popover-item" data-card-pop="role"><span>🎭 设置角色</span></button>';
+    if (isAStudio) {
+      html += '<button type="button" class="popover-item" data-card-pop="astudio-model"><span>🤖 切换 AStudio 模型 / 权限</span></button>';
+    }
+    html += '<button type="button" class="popover-item" data-card-pop="monitor"><span>📊 查看该会话监控</span></button>'
       + '<button type="button" class="popover-item" data-card-pop="new-tab"><span>↗ 在新标签页打开</span></button>';
   }
-  if (!isHistory && pid > 0) {
+  if (!isHistory && pid > 0 && !isAStudio) {
     html += '<div class="popover-sep"></div>'
       + '<button type="button" class="popover-item danger" data-card-pop="close-tab"><span>× 关闭电脑终端标签</span></button>';
   } else if (isHistory && cid) {
@@ -3172,6 +3186,18 @@ async function runConvCardAction(act, ctx) {
       await refreshConversationsList(false);
       showToast(nextPin ? '已置顶' : '已取消置顶');
     } catch (err) { showToast('置顶失败：' + err.message); }
+  } else if (act === 'astudio-promote' && cid) {
+    store.astudioPromoted.add(cid);
+    persistAStudioPromoted(store);
+    renderSidebar();
+    showToast('已移出 AStudio 文件夹');
+  } else if (act === 'astudio-demote' && cid) {
+    store.astudioPromoted.delete(cid);
+    persistAStudioPromoted(store);
+    renderSidebar();
+    showToast('已移回 AStudio 文件夹');
+  } else if (act === 'astudio-model' && cid) {
+    openAStudioModelModal(cid);
   } else if (act === 'role') {
     openRoleModalForTarget({ conversationId: cid, pid });
   } else if (act === 'monitor') {
@@ -6029,6 +6055,7 @@ lightboxRoot.onclick = e => { if (e.target === lightboxRoot) closeLightbox(); };
 globalSearchInput.oninput = () => {
   const q = globalSearchInput.value.trim();
   store.globalSearch.query = q;
+  store.astudioFolderFilterCollapsed = false;
   btnClearGlobalSearch.classList.toggle('hidden', !q);
   renderSidebar();
 
@@ -6060,6 +6087,7 @@ globalSearchInput.oninput = () => {
 btnClearGlobalSearch.onclick = () => {
   globalSearchInput.value = '';
   store.globalSearch.query = '';
+  store.astudioFolderFilterCollapsed = false;
   store.globalSearch.hits = [];
   store.globalSearch.loading = false;
   btnClearGlobalSearch.classList.add('hidden');
@@ -6072,6 +6100,7 @@ if (roleFilterBar) {
     if (!chip) return;
     const nextKey = chip.dataset.roleFilter || '';
     store.roleFilter = (nextKey && store.roleFilter === nextKey) ? '' : nextKey;
+    store.astudioFolderFilterCollapsed = false;
     renderSidebar();
   };
 }
@@ -6103,16 +6132,24 @@ if (attentionBar) {
     const target = matching[nextIdx];
     if (!target) return;
 
-    // Clear search & role filters if active so the target card is visible in sidebar.
+    // Clear search & role filters if active, and expand collapsed AStudio folder if target is folded.
+    let needSidebarRender = false;
     if (store.globalSearch.query || store.roleFilter) {
       globalSearchInput.value = '';
       store.globalSearch.query = '';
       store.globalSearch.hits = [];
       store.globalSearch.loading = false;
       store.roleFilter = '';
+      store.astudioFolderFilterCollapsed = false;
       btnClearGlobalSearch.classList.add('hidden');
-      renderSidebar();
+      needSidebarRender = true;
     }
+    if (isAStudioItem(target) && !store.astudioPromoted.has(target.conversation_id) && !store.astudioFolderOpen) {
+      store.astudioFolderOpen = true;
+      persistAStudioFolderOpen(store);
+      needSidebarRender = true;
+    }
+    if (needSidebarRender) renderSidebar();
 
     const isSameOpenMain = !pureTermMode && !store.active.rootConversationId && target.has_agy && (
       (target.conversation_id && store.active.conversationId && target.conversation_id === store.active.conversationId) ||
@@ -6149,6 +6186,22 @@ sidebarList.onclick = async e => {
   const toggleBtn = e.target.closest('[data-act]');
   if (toggleBtn) {
     const act = toggleBtn.dataset.act;
+    if (act === 'open-astudio-modal') {
+      e.stopPropagation();
+      openAStudioModal();
+      return;
+    }
+    if (act === 'toggle-astudio-folder') {
+      const isFiltered = Boolean((store.globalSearch.query || '').trim() || store.roleFilter);
+      if (isFiltered) {
+        store.astudioFolderFilterCollapsed = !store.astudioFolderFilterCollapsed;
+      } else {
+        store.astudioFolderOpen = !store.astudioFolderOpen;
+        persistAStudioFolderOpen(store);
+      }
+      renderSidebar();
+      return;
+    }
     if (act === 'expand-history') store.historyVisibleLimit += 12;
     else if (act === 'collapse-history') store.historyVisibleLimit = 8;
     renderSidebar();
