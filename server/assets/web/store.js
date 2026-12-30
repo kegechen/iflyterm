@@ -449,6 +449,7 @@ export function createInitialStore() {
       boundPid: 0,
       provider: '',
       title: '',
+      alias: '',
       cwd: '',
       team: null,
       role: null,
@@ -594,6 +595,8 @@ export function mergeChatFrame(active, frame) {
   if (frame.context !== undefined) active.context = frame.context || null;
   if (frame.role !== undefined) active.role = frame.role || null;
   else if (cleared) active.role = null;
+  if (frame.alias !== undefined) active.alias = String(frame.alias || '').trim();
+  else if (prevCid && nextCid && prevCid !== nextCid) active.alias = '';
   if (frame.running_tasks_count !== undefined) active.runningTasksCount = Number(frame.running_tasks_count || 0);
   if (frame.running_subagents_count !== undefined) active.runningSubagentsCount = Number(frame.running_subagents_count || 0);
   if (Array.isArray(frame.active_timers)) {

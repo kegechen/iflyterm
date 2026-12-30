@@ -493,6 +493,9 @@ func buildWorkspacePeerNotice(peers []AgyTabSummary) string {
 		} else {
 			code = fmt.Sprintf("pid:%d", p.WTPID)
 		}
+		if al := strings.TrimSpace(p.Alias); al != "" {
+			code = fmt.Sprintf("@%s(%s)", al, code)
+		}
 		if p.Role != nil && strings.TrimSpace(p.Role.Badge) != "" {
 			code = fmt.Sprintf("%s [%s]", code, strings.TrimSpace(p.Role.Badge))
 		}
@@ -522,6 +525,9 @@ func buildPeerSetSignature(peers []AgyTabSummary) string {
 	parts := make([]string, 0, len(peers))
 	for _, p := range peers {
 		entry := fmt.Sprintf("%d:%s", p.WTPID, strings.TrimSpace(p.ConversationID))
+		if al := strings.TrimSpace(p.Alias); al != "" {
+			entry += ":@" + al
+		}
 		if p.Role != nil && strings.TrimSpace(p.Role.Badge) != "" {
 			entry += ":" + strings.TrimSpace(p.Role.RoleID) + ":" + strings.TrimSpace(p.Role.Badge)
 		}

@@ -4,6 +4,7 @@ import {
   escapeHtml,
   renderMarkdown,
   parseUserMessageMeta,
+  highlightAliasMentionsHtml,
   extractAssistantFiles,
   isImageFilePath,
   isPreviewableFilePath,
@@ -221,10 +222,57 @@ function renderTimerPillHtml(timers) {
     + '</button>';
 }
 
-export function renderTeamPillHtml(team) {
+function findTeamMember(peerRef, team) {
+  if (peerRef && typeof peerRef === 'object') return peerRef;
+  const ref = String(peerRef || '').trim();
+  if (!ref || !team || !Array.isArray(team.members)) return null;
+  return team.members.find(m => m && (m.conversation_id === ref || m.short_id === ref)) || null;
+}
+
+export function resolvePeerAlias(peerRef, aliasByConvId = null, team = null) {
+  const isObj = peerRef && typeof peerRef === 'object';
+  const refStr = isObj ? '' : String(peerRef || '').trim();
+  const member = findTeamMember(peerRef, team);
+  const cid = String((member && (member.conversation_id || member.id)) || (isObj ? (peerRef.conversation_id || peerRef.id || '') : (!refStr.startsWith('#') ? refStr : '')) || '').trim();
+  const shortId = String((member && member.short_id) || (isObj && peerRef.short_id) || (refStr.startsWith('#') ? refStr : (cid ? shortConvId(cid) : '')) || '').trim();
+
+  if (aliasByConvId && typeof aliasByConvId.has === 'function') {
+    if (cid && aliasByConvId.has(cid)) {
+      return String(aliasByConvId.get(cid) || '').trim();
+    }
+    if (shortId && aliasByConvId.has(shortId)) {
+      return String(aliasByConvId.get(shortId) || '').trim();
+    }
+  }
+  if (member && member.alias) return String(member.alias).trim();
+  if (isObj && peerRef.alias) return String(peerRef.alias).trim();
+  if (team && team.peer_aliases && typeof team.peer_aliases === 'object') {
+    if (shortId && team.peer_aliases[shortId]) return String(team.peer_aliases[shortId]).trim();
+    if (cid && team.peer_aliases[cid]) return String(team.peer_aliases[cid]).trim();
+    if (refStr && team.peer_aliases[refStr]) return String(team.peer_aliases[refStr]).trim();
+  }
+  return '';
+}
+
+export function resolvePeerLabel(peerRef, aliasByConvId = null, team = null) {
+  const isObj = peerRef && typeof peerRef === 'object';
+  const refStr = isObj ? '' : String(peerRef || '').trim();
+  const member = findTeamMember(peerRef, team);
+  const alias = resolvePeerAlias(peerRef, aliasByConvId, team);
+  if (alias) return '@' + alias;
+  if (member && member.short_id) return String(member.short_id);
+  if (isObj && peerRef.short_id) return String(peerRef.short_id);
+  if (refStr.startsWith('#')) return refStr;
+  const cid = String((member && member.conversation_id) || (isObj ? (peerRef.conversation_id || peerRef.id || '') : refStr) || '').trim();
+  return shortConvId(cid);
+}
+
+export function renderTeamPillHtml(team, aliasByConvId = null) {
   if (!team || (team.member_count || 0) < 2) return '';
-  const peers = team.direct_peers && team.direct_peers.length ? team.direct_peers : (team.peers || []);
-  const first = peers.length ? shortConvId(peers[0]) : '';
+  const peers = team.direct_peers && team.direct_peers.length
+    ? team.direct_peers
+    : (team.peers && team.peers.length ? team.peers : (Array.isArray(team.members) ? team.members : []));
+  const first = peers.length ? resolvePeerLabel(peers[0], aliasByConvId, team) : '';
   const extra = peers.length > 1 ? ' +' + (peers.length - 1) : '';
   const col = teamColor(team.color_index);
   return '<span class="team-pill" style="color:' + col + ';background:' + col + '1a">⚡ '
@@ -287,6 +335,19 @@ export function renderRolePillHtml(role, { clickable = true, extraClass = '' } =
   return '<span class="' + cls + '" title="' + escapeHtml(tip) + '">' + inner + '</span>';
 }
 
+export function renderAliasPillHtml(alias, { clickable = true, extraClass = '' } = {}) {
+  const clean = String(alias || '').trim();
+  if (!clean) return '';
+  const cls = 'alias-pill' + (extraClass ? (' ' + escapeHtml(extraClass)) : '');
+  const label = '@' + clean;
+  if (clickable) {
+    return '<button type="button" class="' + cls + '" data-card-act="alias" title="' + escapeHtml('会话别名 ' + label + ' · 点击修改名称与别名') + '">'
+      + '<span class="alias-pill-text">' + escapeHtml(label) + '</span></button>';
+  }
+  return '<span class="' + cls + '" title="' + escapeHtml('会话别名 ' + label) + '">'
+    + '<span class="alias-pill-text">' + escapeHtml(label) + '</span></span>';
+}
+
 export function renderRoleFilterBarHtml(store) {
   const entries = new Map();
   const seenConv = new Set();
@@ -344,8 +405,11 @@ export function matchesLocalFilter(item, q) {
   if (!q) return true;
   const low = q.toLowerCase();
   const role = item && item.role;
+  const alias = String((item && item.alias) || '').trim();
   const hay = [
     item.title,
+    alias,
+    alias ? ('@' + alias) : '',
     item.preview,
     item.provider,
     item.cwd,
@@ -369,6 +433,21 @@ export function renderSidebarHtml(store) {
   const agyTabs = sortedTabs.filter(t => t.has_agy);
   const otherTabs = sortedTabs.filter(t => !t.has_agy);
   const allHistory = store.stabilizer.sortHistory(store.conversations, dyn);
+
+  const aliasByConvId = new Map();
+  const putAlias = (cid, alias) => {
+    if (!cid) return;
+    const clean = String(alias || '').trim();
+    aliasByConvId.set(cid, clean);
+    const sc = shortConvId(cid);
+    if (sc) aliasByConvId.set(sc, clean);
+  };
+  for (const c of (store.conversations || [])) {
+    if (c && c.conversation_id) putAlias(c.conversation_id, c.alias);
+  }
+  for (const t of (store.tabs || [])) {
+    if (t && t.conversation_id) putAlias(t.conversation_id, t.alias);
+  }
 
   let activeRoleFilter = store.roleFilter || '';
   if (activeRoleFilter) {
@@ -487,8 +566,10 @@ export function renderSidebarHtml(store) {
     const pinPrefix = item.pinned ? '📌 ' : '';
     const rawTitle = cleanDisplayTitle(item.title) || (isTermOnly ? ('终端 #' + pid) : (shortConvId(cid) || '新对话'));
 
+    const aliasText = !isTermOnly ? String(item.alias || '').trim() : '';
+    const aliasHtml = aliasText ? renderAliasPillHtml(aliasText, { clickable: true }) : '';
     const roleHtml = !isTermOnly ? renderRolePillHtml(item.role, { clickable: true }) : '';
-    const teamHtml = renderTeamPillHtml(item.team);
+    const teamHtml = renderTeamPillHtml(item.team, aliasByConvId);
     const taskHtml = !isHistory ? renderTaskPillHtml(item.active_tasks) : '';
     const timerHtml = !isHistory ? renderTimerPillHtml(item.active_timers) : '';
 
@@ -544,9 +625,12 @@ export function renderSidebarHtml(store) {
     }
 
     const short = shortConvId(cid);
+    const shortCodeHtml = (aliasHtml && short)
+      ? '<span class="conv-short-code">' + escapeHtml(short) + '</span>'
+      : '';
     const relTime = formatRelativeTime(item.last_active_at || item.updated_at);
     const metaParts = [];
-    if (short) metaParts.push(short);
+    if (short && !aliasHtml) metaParts.push(short);
     if (isHistory && item.message_count > 0) metaParts.push(item.message_count + ' 条');
     if (relTime) metaParts.push(relTime);
     if (!isHistory) metaParts.push(item.cwd || ('PID ' + pid));
@@ -571,7 +655,7 @@ export function renderSidebarHtml(store) {
       + '</div>'
       + stateBarHtml
       + '<div class="conv-preview">' + previewHtml + '</div>'
-      + '<div class="conv-meta">' + roleHtml + metaTaskHtml + metaTimerHtml + teamHtml + '<span class="conv-meta-text">' + escapeHtml(metaParts.join(' · ')) + '</span>'
+      + '<div class="conv-meta">' + aliasHtml + shortCodeHtml + roleHtml + metaTaskHtml + metaTimerHtml + teamHtml + '<span class="conv-meta-text">' + escapeHtml(metaParts.join(' · ')) + '</span>'
       + '<button type="button" class="conv-menu-btn" data-card-act="menu" title="更多操作（也可右键卡片）" aria-label="更多操作">⋯</button>'
       + '</div>'
       + '</div>';
@@ -980,7 +1064,7 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
             + (hasBubble
               ? '<div class="msg-bubble">'
                 + quoteHtml
-                + (cleanText ? '<div class="msg-user-text">' + escapeHtml(cleanText) + '</div>' : '')
+                + (cleanText ? '<div class="msg-user-text">' + highlightAliasMentionsHtml(escapeHtml(cleanText)) + '</div>' : '')
                 + '</div>'
               : '')
             + '<div class="msg-footer-bar">'
@@ -1129,7 +1213,7 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
           + (hasBubble
             ? '<div class="msg-bubble">'
               + quoteHtml
-              + (bodyText ? '<div class="msg-user-text">' + escapeHtml(bodyText) + '</div>' : '')
+              + (bodyText ? '<div class="msg-user-text">' + highlightAliasMentionsHtml(escapeHtml(bodyText)) + '</div>' : '')
               + '</div>'
             : '')
           + stHtml
@@ -1372,13 +1456,30 @@ export function renderSuggestTrayHtml(suggestState) {
   if (!items || items.length === 0) {
     return head + '<div class="empty-hint" style="padding:12px">' + escapeHtml(suggestState.emptyText || '无匹配项') + '</div>';
   }
-  const list = '<div class="suggest-list">' + items.map((it, idx) =>
-    '<button type="button" class="suggest-item' + (idx === activeIndex ? ' active' : '') + '" data-sug-idx="' + idx + '">'
-    + '<div class="suggest-main"><div class="suggest-name">' + escapeHtml(it.label) + '</div>'
-    + (it.desc ? '<div class="suggest-desc">' + escapeHtml(it.desc) + '</div>' : '')
-    + '</div>'
-    + (it.badge ? '<span class="suggest-cat">' + escapeHtml(it.badge) + '</span>' : '')
-    + '</button>'
-  ).join('') + '</div>';
+  const list = '<div class="suggest-list">' + items.map((it, idx) => {
+    if (it.kind === 'session') {
+      const aliasHtml = it.alias ? renderAliasPillHtml(it.alias, { clickable: false, extraClass: 'suggest-alias-pill' }) : '';
+      const shortHtml = it.shortId ? '<span class="suggest-short-code">' + escapeHtml(it.shortId) + '</span>' : '';
+      const roleHtml = it.role ? renderRolePillHtml(it.role, { clickable: false, extraClass: 'suggest-role-pill' }) : '';
+      const dotCls = runStateBadge(it.runState || 'idle', true, false).cls;
+      return '<button type="button" class="suggest-item suggest-session-item' + (idx === activeIndex ? ' active' : '') + '" data-sug-idx="' + idx + '">'
+        + '<span class="status-dot ' + dotCls + '" aria-hidden="true"></span>'
+        + '<div class="suggest-session-main">'
+        + '<div class="suggest-session-top">'
+        + aliasHtml + shortHtml
+        + '<span class="suggest-session-title">' + escapeHtml(it.title || it.label || '会话') + '</span>'
+        + '</div>'
+        + (it.desc ? '<div class="suggest-desc">' + escapeHtml(it.desc) + '</div>' : '')
+        + '</div>'
+        + roleHtml
+        + '</button>';
+    }
+    return '<button type="button" class="suggest-item' + (idx === activeIndex ? ' active' : '') + '" data-sug-idx="' + idx + '">'
+      + '<div class="suggest-main"><div class="suggest-name">' + escapeHtml(it.label) + '</div>'
+      + (it.desc ? '<div class="suggest-desc">' + escapeHtml(it.desc) + '</div>' : '')
+      + '</div>'
+      + (it.badge ? '<span class="suggest-cat">' + escapeHtml(it.badge) + '</span>' : '')
+      + '</button>';
+  }).join('') + '</div>';
   return head + list;
 }

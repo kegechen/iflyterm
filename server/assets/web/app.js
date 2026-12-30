@@ -11,6 +11,7 @@ import {
   setPin,
   dismissSessionState,
   updateTitle,
+  setSessionAlias,
   fetchRolePresets,
   fetchSessionRole,
   saveSessionRole,
@@ -87,7 +88,9 @@ import {
   renderQueueTrayHtml,
   renderSuggestTrayHtml,
   isAuthPromptExpired,
-  teamColor
+  teamColor,
+  resolvePeerAlias,
+  resolvePeerLabel
 } from './components.js';
 import {
   escapeHtml,
@@ -286,6 +289,88 @@ function syncSessionRoleState({ conversationId = '', pid = 0, summary = null } =
   if (!pureTermMode) renderChatHeader();
 }
 
+function buildAliasByConvIdMap() {
+  const m = new Map();
+  const put = (cid, alias) => {
+    if (!cid) return;
+    const clean = String(alias || '').trim();
+    m.set(cid, clean);
+    const sc = shortConvId(cid);
+    if (sc) m.set(sc, clean);
+  };
+  for (const c of (store.conversations || [])) {
+    if (c && c.conversation_id) put(c.conversation_id, c.alias);
+  }
+  for (const t of (store.tabs || [])) {
+    if (t && t.conversation_id) put(t.conversation_id, t.alias);
+  }
+  return m;
+}
+
+function syncSessionAliasState({
+  conversationId = '',
+  pid = 0,
+  alias = '',
+  clearOwnerCid = '',
+  clearOwnerPid = 0
+} = {}) {
+  const normPid = Number(pid || 0);
+  const nextAlias = String(alias || '').trim();
+  const normOwnerPid = Number(clearOwnerPid || 0);
+
+  if (clearOwnerCid || normOwnerPid > 0) {
+    for (const t of store.tabs) {
+      if ((clearOwnerCid && t.conversation_id === clearOwnerCid) || (normOwnerPid > 0 && Number(t.wt_pid || 0) === normOwnerPid)) {
+        t.alias = '';
+      }
+    }
+    for (const c of store.conversations) {
+      if (clearOwnerCid && c.conversation_id === clearOwnerCid) {
+        c.alias = '';
+      }
+    }
+  }
+  if (nextAlias) {
+    const lowNext = nextAlias.toLowerCase();
+    for (const t of store.tabs) {
+      const sameTarget = (conversationId && t.conversation_id === conversationId)
+        || (normPid > 0 && Number(t.wt_pid || 0) === normPid);
+      if (!sameTarget && String(t.alias || '').trim().toLowerCase() === lowNext) {
+        t.alias = '';
+      }
+    }
+    for (const c of store.conversations) {
+      const sameTarget = conversationId && c.conversation_id === conversationId;
+      if (!sameTarget && String(c.alias || '').trim().toLowerCase() === lowNext) {
+        c.alias = '';
+      }
+    }
+  }
+
+  for (const t of store.tabs) {
+    if ((conversationId && t.conversation_id === conversationId) || (normPid > 0 && Number(t.wt_pid || 0) === normPid)) {
+      t.alias = nextAlias;
+    }
+  }
+  for (const c of store.conversations) {
+    if (conversationId && c.conversation_id === conversationId) {
+      c.alias = nextAlias;
+    }
+  }
+  const a = store.active;
+  if (!a.rootConversationId) {
+    const matchActive = (conversationId && a.conversationId === conversationId)
+      || (normPid > 0 && Number(a.boundPid || 0) === normPid);
+    if (matchActive) {
+      a.alias = nextAlias;
+    } else if ((clearOwnerCid && a.conversationId === clearOwnerCid) || (normOwnerPid > 0 && Number(a.boundPid || 0) === normOwnerPid)) {
+      a.alias = '';
+    }
+  }
+  renderSidebar();
+  if (!pureTermMode) renderChatHeader();
+}
+
 // DOM refs
 const $ = id => document.getElementById(id);
 const hostOsBadge = $('hostOsBadge');
@@ -334,6 +419,24 @@ const chatProviderIconEl = $('chatProviderIcon');
 const chatTitleEl = $('chatTitle');
 const chatSubtitleEl = $('chatSubtitle');
 const btnChatRoleBadge = $('btnChatRoleBadge');
+let btnChatAliasBadge = $('btnChatAliasBadge');
+let chatHeaderShortCode = $('chatHeaderShortCode');
+if (!btnChatAliasBadge && chatTitleEl && chatTitleEl.parentElement) {
+  btnChatAliasBadge = document.createElement('button');
+  btnChatAliasBadge.type = 'button';
+  btnChatAliasBadge.id = 'btnChatAliasBadge';
+  btnChatAliasBadge.className = 'alias-header-btn hidden';
+  btnChatAliasBadge.title = '设置会话名称与别名';
+  chatHeaderShortCode = document.createElement('span');
+  chatHeaderShortCode.id = 'chatHeaderShortCode';
+  chatHeaderShortCode.className = 'header-short-code hidden';
+  const insertAnchor = btnChatRoleBadge || chatTitleEl.nextSibling;
+  chatTitleEl.parentElement.insertBefore(btnChatAliasBadge, insertAnchor);
+  chatTitleEl.parentElement.insertBefore(chatHeaderShortCode, insertAnchor);
+}
+if (globalSearchInput) {
+  globalSearchInput.placeholder = '搜索标题、别名或 #短码…';
+}
 const btnChatTeamBadge = $('btnChatTeamBadge');
 const btnChatTaskBadge = $('btnChatTaskBadge');
 const btnChatTimerBadge = $('btnChatTimerBadge');
@@ -625,6 +728,7 @@ function leavePureTerminalToWelcome() {
   a.sideLabel = '';
   a.boundPid = 0;
   a.title = '';
+  a.alias = '';
   a.provider = '';
   a.cwd = '';
   a.runState = 'idle';
@@ -688,6 +792,7 @@ function openPureTerminal(pid, tabHint = null) {
   a.sideLabel = '';
   a.boundPid = numPid;
   a.title = (tab && tab.title) || ('终端 #' + numPid);
+  a.alias = '';
   a.provider = '';
   a.cwd = (tab && tab.cwd) || '';
   a.runState = (tab && tab.run_state) || 'idle';
@@ -1024,6 +1129,14 @@ function renderChatHeader() {
     chatTitleEl.textContent = '选择一个会话开始对话';
     chatSubtitleEl.textContent = '默认静态排序 · 支持跨端草稿与实时同步';
     chatSubtitleEl.className = 'chat-subtitle';
+    if (btnChatAliasBadge) {
+      btnChatAliasBadge.className = 'alias-header-btn hidden';
+      btnChatAliasBadge.textContent = '';
+    }
+    if (chatHeaderShortCode) {
+      chatHeaderShortCode.classList.add('hidden');
+      chatHeaderShortCode.textContent = '';
+    }
     if (btnChatRoleBadge) {
       btnChatRoleBadge.className = 'role-header-btn hidden';
       btnChatRoleBadge.innerHTML = '';
@@ -1094,7 +1207,42 @@ function renderChatHeader() {
           : (a.runState === 'waiting' ? ' waiting'
             : (a.runState === 'running' ? ' running' : '')))));
 
-  // Role, Team, active task & active timer chips
+  // Alias, Role, Team, active task & active timer chips
+  if (btnChatAliasBadge) {
+    if (a.rootConversationId) {
+      btnChatAliasBadge.className = 'alias-header-btn hidden';
+      btnChatAliasBadge.textContent = '';
+      if (chatHeaderShortCode) {
+        chatHeaderShortCode.classList.add('hidden');
+        chatHeaderShortCode.textContent = '';
+      }
+    } else {
+      const curAlias = String(a.alias || (tab && tab.alias) || (hist && hist.alias) || '').trim();
+      const short = shortConvId(a.conversationId);
+      if (curAlias) {
+        btnChatAliasBadge.className = 'alias-header-btn alias-pill';
+        btnChatAliasBadge.innerHTML = '<span class="alias-pill-text">' + escapeHtml('@' + curAlias) + '</span>';
+        btnChatAliasBadge.title = '会话别名 @' + curAlias + ' · 点击修改名称与别名';
+        if (chatHeaderShortCode) {
+          if (short) {
+            chatHeaderShortCode.textContent = short;
+            chatHeaderShortCode.classList.remove('hidden');
+          } else {
+            chatHeaderShortCode.textContent = '';
+            chatHeaderShortCode.classList.add('hidden');
+          }
+        }
+      } else {
+        btnChatAliasBadge.className = 'alias-header-btn empty';
+        btnChatAliasBadge.textContent = '+ 别名';
+        btnChatAliasBadge.title = '为当前会话设置 @别名 与名称';
+        if (chatHeaderShortCode) {
+          chatHeaderShortCode.textContent = '';
+          chatHeaderShortCode.classList.add('hidden');
+        }
+      }
+    }
+  }
   if (btnChatRoleBadge) {
     if (a.rootConversationId) {
       btnChatRoleBadge.className = 'role-header-btn hidden';
@@ -1158,10 +1306,22 @@ function renderChatHeader() {
 
   a.team = tab ? tab.team : null;
   if (a.team && a.team.member_count >= 2) {
-    const peers = a.team.direct_peers && a.team.direct_peers.length ? a.team.direct_peers : (a.team.peers || []);
-    const first = peers.length ? shortConvId(peers[0]) : ('×' + a.team.member_count);
+    const aliasMap = buildAliasByConvIdMap();
+    const selfCid = a.conversationId || '';
+    const selfShort = selfCid ? shortConvId(selfCid) : '';
+    let peers = [];
+    if (Array.isArray(a.team.members) && a.team.members.length > 0) {
+      const others = a.team.members.filter(m => m && m.conversation_id !== selfCid && (!selfShort || m.short_id !== selfShort));
+      const directOthers = others.filter(m => m.direct);
+      peers = directOthers.length > 0 ? directOthers : others;
+    } else {
+      peers = a.team.direct_peers && a.team.direct_peers.length ? a.team.direct_peers : (a.team.peers || []);
+    }
+    const first = peers.length ? resolvePeerLabel(peers[0], aliasMap, a.team) : ('×' + a.team.member_count);
     const col = teamColor(a.team.color_index);
-    btnChatTeamBadge.textContent = '⚡ 与 ' + first + ' 协同 ▾';
+    btnChatTeamBadge.textContent = peers.length > 1
+      ? ('⚡ 与 ' + first + ' 等 ' + peers.length + ' 个协同 ▾')
+      : ('⚡ 与 ' + first + ' 协同 ▾');
     btnChatTeamBadge.style.color = col;
     btnChatTeamBadge.style.background = col + '1a';
     btnChatTeamBadge.classList.remove('hidden');
@@ -1931,9 +2091,9 @@ const chatSocket = new ChatSocket({
     const res = mergeChatFrame(store.active, frame);
     const isSide = !!store.active.rootConversationId;
 
-    // Sync active main session's real-time 5-state, active timers, active tasks & role back into store.tabs
+    // Sync active main session's real-time 5-state, active timers, active tasks, role & alias back into store.tabs
     // so sidebar badges, top attention bar, and browser tab title update immediately without waiting for poll.
-    if (!isSide && (frame.run_state !== undefined || frame.role !== undefined || Array.isArray(frame.active_timers) || Array.isArray(frame.active_tasks))) {
+    if (!isSide && (frame.run_state !== undefined || frame.role !== undefined || frame.alias !== undefined || Array.isArray(frame.active_timers) || Array.isArray(frame.active_tasks))) {
       const targetCid = store.active.conversationId || '';
       const targetPid = Number(store.active.boundPid || 0);
       let tabUpdated = false;
@@ -1957,6 +2117,13 @@ const chatSocket = new ChatSocket({
               tabUpdated = true;
             }
           }
+          if (frame.alias !== undefined) {
+            const nextAlias = String(store.active.alias || '').trim();
+            if (String(t.alias || '').trim() !== nextAlias) {
+              t.alias = nextAlias;
+              tabUpdated = true;
+            }
+          }
           if (Array.isArray(frame.active_timers)) {
             const nextTimers = store.active.activeTimers || [];
             if (timersSignature(t.active_timers) !== timersSignature(nextTimers)) {
@@ -1974,11 +2141,20 @@ const chatSocket = new ChatSocket({
           break;
         }
       }
-      if (frame.role !== undefined && targetCid) {
+      if ((frame.role !== undefined || frame.alias !== undefined) && targetCid) {
         for (const c of store.conversations) {
-          if (c.conversation_id === targetCid && roleSummarySig(c.role) !== roleSummarySig(store.active.role)) {
-            c.role = store.active.role || null;
-            tabUpdated = true;
+          if (c.conversation_id === targetCid) {
+            if (frame.role !== undefined && roleSummarySig(c.role) !== roleSummarySig(store.active.role)) {
+              c.role = store.active.role || null;
+              tabUpdated = true;
+            }
+            if (frame.alias !== undefined) {
+              const nextAlias = String(store.active.alias || '').trim();
+              if (String(c.alias || '').trim() !== nextAlias) {
+                c.alias = nextAlias;
+                tabUpdated = true;
+              }
+            }
             break;
           }
         }
@@ -2187,6 +2363,7 @@ async function openConversation({
     a.stateReason = '';
     a.stateSeq = 0;
     a.role = null;
+    a.alias = '';
   } else {
     tab = store.tabs.find(t => (conversationId && t.conversation_id === conversationId) || (pid > 0 && t.wt_pid === pid));
     hist = store.conversations.find(c => conversationId && c.conversation_id === conversationId);
@@ -2198,6 +2375,7 @@ async function openConversation({
       a.stateReason = tab.state_reason || '';
       a.stateSeq = Number(tab.state_seq || 0);
       a.role = tab.role || (hist && hist.role) || null;
+      a.alias = String(tab.alias || (hist && hist.alias) || '').trim();
       if (!a.conversationId && tab.conversation_id) a.conversationId = tab.conversation_id;
       if (!a.boundPid && tab.wt_pid) a.boundPid = tab.wt_pid;
     } else if (hist) {
@@ -2208,6 +2386,7 @@ async function openConversation({
       a.stateReason = hist.state_reason || '';
       a.stateSeq = Number(hist.state_seq || 0);
       a.role = hist.role || null;
+      a.alias = String(hist.alias || '').trim();
       if (!a.boundPid && hist.bound_pid) a.boundPid = hist.bound_pid;
     } else {
       a.title = shortConvId(conversationId) || '新对话';
@@ -2217,6 +2396,7 @@ async function openConversation({
       a.stateReason = '';
       a.stateSeq = 0;
       a.role = null;
+      a.alias = '';
     }
   }
 
@@ -2342,6 +2522,7 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
           pinned_at: nt.pinned_at !== undefined ? nt.pinned_at : prev.pinned_at,
           team: nt.team !== undefined ? nt.team : prev.team,
           role: nt.role !== undefined ? nt.role : prev.role,
+          alias: nt.alias || '',
           active_timers: nt.active_timers !== undefined ? nt.active_timers : prev.active_timers,
           active_tasks: nt.active_tasks !== undefined ? nt.active_tasks : prev.active_tasks,
           preview: nt.preview || prev.preview || '',
@@ -2387,10 +2568,14 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
           if (!store.active.rootConversationId && (!tabsOnly || t.role !== undefined)) {
             store.active.role = t.role || null;
           }
+          if (!store.active.rootConversationId) {
+            store.active.alias = String(t.alias || '').trim();
+          }
         } else if (!store.active.rootConversationId && lookupCid && !tabsOnly) {
           const hist = store.conversations.find(c => c.conversation_id === lookupCid);
           if (hist) {
             store.active.role = hist.role || null;
+            store.active.alias = String(hist.alias || '').trim();
           }
         }
       }
@@ -3318,24 +3503,54 @@ async function populateAtSuggest(query) {
     return;
   }
 
-  // Active agent sessions sorted by urgency (needs_review > error > running > waiting > idle)
+  // Active agent sessions prioritized by alias match > shortId match > title match, then urgency
   const rank = { needs_review: 0, error: 1, running: 2, waiting: 3, idle: 4 };
-  const lowQ = query.toLowerCase();
+  const rawQ = String(query || '').trim().toLowerCase();
+  const cleanQ = rawQ.replace(/^[@#]+/, '');
+
+  const matchScore = t => {
+    const aliasLow = String(t.alias || '').trim().toLowerCase();
+    const sc = shortConvId(t.conversation_id).toLowerCase();
+    const scBare = sc.replace(/^#/, '');
+    const titleLow = String(t.title || '').toLowerCase();
+    if (!cleanQ) {
+      return aliasLow ? 0 : 1;
+    }
+    if (aliasLow && (aliasLow === cleanQ || aliasLow.startsWith(cleanQ))) return 0;
+    if (aliasLow && aliasLow.includes(cleanQ)) return 1;
+    if (sc.includes(rawQ) || scBare.includes(cleanQ)) return 2;
+    if (titleLow.includes(cleanQ)) return 3;
+    return -1;
+  };
+
   const candidates = store.tabs
     .filter(t => t.has_agy && t.conversation_id && t.conversation_id !== store.active.conversationId)
-    .filter(t => !lowQ || (t.title || '').toLowerCase().includes(lowQ) || shortConvId(t.conversation_id).includes(lowQ))
-    .sort((a, b) => (rank[a.run_state] ?? 9) - (rank[b.run_state] ?? 9));
+    .map(t => ({ tab: t, score: matchScore(t) }))
+    .filter(x => x.score >= 0)
+    .sort((a, b) => {
+      if (a.score !== b.score) return a.score - b.score;
+      return (rank[a.tab.run_state] ?? 9) - (rank[b.tab.run_state] ?? 9);
+    })
+    .map(x => x.tab);
 
-  suggestState.title = '提及活跃会话（协同引用 @#xxxx）';
+  suggestState.title = '提及活跃会话（匹配 @别名 / #短码 / 标题）';
   suggestState.emptyText = '当前无其他活跃 Agent 会话';
   suggestState.activeIndex = 0;
   suggestState.items = candidates.map(t => {
     const sc = shortConvId(t.conversation_id);
+    const alias = String(t.alias || '').trim();
+    const title = cleanDisplayTitle(t.title) || '会话';
     return {
-      label: sc + ' · ' + (t.title || '会话'),
+      kind: 'session',
+      alias,
+      shortId: sc,
+      title,
+      role: t.role || null,
+      runState: t.run_state || 'idle',
+      label: (alias ? ('@' + alias + ' · ') : '') + sc + ' · ' + title,
       desc: t.cwd || ('PID ' + t.wt_pid),
       badge: t.run_state || 'idle',
-      insert: '@' + sc + ' '
+      insert: alias ? ('@' + alias + ' ') : ('@' + sc + ' ')
     };
   });
   renderSuggest();
@@ -3928,6 +4143,7 @@ function openConvCardMenu(card, anchorOrPoint) {
       + '<span>' + (isPromotedAStudio ? '📁 收回到 AStudio 历史' : '↗ 移出到主列表') + '</span></button>';
   }
   if (!isTermOnly) {
+    html += '<button type="button" class="popover-item" data-card-pop="alias"><span>🏷 名称与别名</span></button>';
     html += '<button type="button" class="popover-item" data-card-pop="role"><span>🎭 设置角色</span></button>';
     if (isAStudio) {
       html += '<button type="button" class="popover-item" data-card-pop="astudio-model"><span>🤖 切换 AStudio 模型 / 权限</span></button>';
@@ -3968,6 +4184,8 @@ async function runConvCardAction(act, ctx) {
     showToast('已收回到 AStudio 历史');
   } else if (act === 'astudio-model' && cid) {
     openAStudioModelModal(cid);
+  } else if (act === 'alias') {
+    openTitleModalForTarget({ conversationId: cid, pid, focusField: 'alias' });
   } else if (act === 'role') {
     openRoleModalForTarget({ conversationId: cid, pid });
   } else if (act === 'monitor') {
@@ -5428,47 +5646,304 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
   });
 }
 
-// Rename / Auto-title Modal
-function openTitleModal() {
+// Two-in-one Name & Alias Modal (upgraded from Rename / Auto-title Modal)
+const ALIAS_MAX_RUNES = 16;
+const ALIAS_VALID_RE = /^[\p{L}\p{N}_-]{1,16}$/u;
+let titleModalOpenSeq = 0;
+
+function openTitleModalForTarget({ conversationId = '', pid = 0, focusField = 'alias' } = {}) {
+  const normPid = Number(pid || 0);
+  const tab = store.tabs.find(t =>
+    (conversationId && t.conversation_id === conversationId) ||
+    (normPid > 0 && Number(t.wt_pid || 0) === normPid)
+  );
+  const hist = !tab && conversationId
+    ? store.conversations.find(c => c.conversation_id === conversationId)
+    : null;
+  const resolvedCid = conversationId || (tab && tab.conversation_id) || '';
+  const resolvedPid = normPid || (tab && Number(tab.wt_pid || 0)) || (hist && Number(hist.bound_pid || 0)) || 0;
+  const isCurrentActive = !store.active.rootConversationId && (
+    (resolvedCid && store.active.conversationId === resolvedCid) ||
+    (resolvedPid > 0 && Number(store.active.boundPid || 0) === resolvedPid)
+  );
+  const curTitle = cleanDisplayTitle(
+    (isCurrentActive ? store.active.title : '') || (tab && tab.title) || (hist && hist.title) || ''
+  );
+  const curAlias = String(
+    (isCurrentActive ? store.active.alias : '') || (tab && tab.alias) || (hist && hist.alias) || ''
+  ).trim();
+  openTitleModal({
+    conversationId: resolvedCid,
+    pid: resolvedPid,
+    initialTitle: curTitle,
+    initialAlias: curAlias,
+    focusField
+  });
+}
+
+function openTitleModal(opts = {}) {
   const a = store.active;
-  if (!a.conversationId) {
-    showToast('等待首条消息写入后才能设置标题');
+  const conversationId = opts.conversationId !== undefined ? String(opts.conversationId || '') : (a.conversationId || '');
+  const pid = opts.pid !== undefined ? Number(opts.pid || 0) : Number(a.boundPid || 0);
+  const hasConv = !!conversationId;
+  if (!hasConv && pid <= 0) {
+    showToast('请先选择一个会话');
     return;
   }
+  const initialAlias = opts.initialAlias !== undefined ? String(opts.initialAlias || '').trim() : String(a.alias || '').trim();
+  const initialTitle = opts.initialTitle !== undefined ? String(opts.initialTitle || '') : cleanDisplayTitle(a.title || '');
+  const focusField = opts.focusField || 'alias';
+  const short = shortConvId(conversationId) || (pid > 0 ? ('PID ' + pid) : '#xxxx');
+  const openSeq = ++titleModalOpenSeq;
+
+  const bodyHtml = ''
+    + '<div class="field-group">'
+    + '<div class="role-field-head">'
+    + '<label class="field-label" for="sessionAliasInput">会话别名（短代号，用于 @ 提及）</label>'
+    + '<span class="role-field-meta" id="sessionAliasCount">0/16</span>'
+    + '</div>'
+    + '<div class="alias-input-row">'
+    + '<input class="field-input" id="sessionAliasInput" maxlength="16" placeholder="如：话事人、安卓端、服务端" autocomplete="off" spellcheck="false">'
+    + '<span class="alias-preview-slot" id="sessionAliasPreview"></span>'
+    + '<button type="button" class="btn-secondary" id="btnClearAliasInput" style="height:36px;padding:0 11px">清空</button>'
+    + '</div>'
+    + '<div class="alias-help-text">1～16 字，支持中英文/数字/<code>_</code>/<code>-</code>，全局唯一，保留原 <code>' + escapeHtml(short) + '</code> 短码，<code>/clear</code> 自动延续</div>'
+    + '<div class="alias-conflict-box hidden" id="aliasConflictBox">'
+    + '<span class="alias-conflict-text" id="aliasConflictText"></span>'
+    + '<button type="button" class="alias-takeover-btn" id="btnForceTransferAlias">迁移到当前会话</button>'
+    + '</div>'
+    + '</div>'
+    + '<div class="alias-modal-sep"></div>'
+    + '<div class="field-group">'
+    + '<label class="field-label" for="renameTitleInput">会话标题（任务描述）</label>'
+    + '<input class="field-input" id="renameTitleInput" value="' + escapeHtml(initialTitle) + '" placeholder="输入会话任务标题..."' + (hasConv ? '' : ' disabled') + '>'
+    + (hasConv
+      ? '<div class="title-action-chips">'
+        + '<button type="button" class="btn-secondary" id="btnResetTitle" style="height:30px;padding:0 11px;font-size:12px">恢复默认</button>'
+        + '<button type="button" class="btn-secondary" id="btnAutoTitle" style="height:30px;padding:0 11px;font-size:12px">✨ AI 总结</button>'
+        + '</div>'
+      : '<div class="alias-title-disabled-hint">首条消息写入后可修改会话标题，会话别名现即可提前设置。</div>')
+    + '</div>';
+
+  const footHtml = '<button type="button" class="btn-secondary" id="btnCancelTitleModal">取消</button>'
+    + '<button type="button" class="btn-primary" id="btnSaveTitle">保存生效</button>';
+
   openModal({
-    title: '修改对话标题',
-    bodyHtml: '<div class="field-group"><label class="field-label">自定义标题</label>'
-      + '<input class="field-input" id="renameTitleInput" value="' + escapeHtml(a.title || '') + '" placeholder="输入新标题..."></div>',
-    footHtml: '<button type="button" class="btn-secondary" id="btnResetTitle">恢复默认</button>'
-      + '<button type="button" class="btn-secondary" id="btnAutoTitle">✨ AI 自动总结</button>'
-      + '<button type="button" class="btn-primary" id="btnSaveTitle">保存</button>',
+    title: '名称与别名',
+    bodyHtml,
+    footHtml,
     onMount() {
-      const inp = $('renameTitleInput');
-      inp.focus();
-      inp.select();
-      const apply = async payload => {
-        try {
-          const resp = await updateTitle({ conversationId: a.conversationId, ...payload });
-          if (resp && resp.title) a.title = resp.title;
-          closeModal();
-          renderChatHeader();
-          refreshConversationsList();
-          showToast('标题已更新');
-        } catch (e) {
-          showToast('更新标题失败：' + e.message);
+      const aliasInput = $('sessionAliasInput');
+      const aliasCount = $('sessionAliasCount');
+      const aliasPreview = $('sessionAliasPreview');
+      const btnClearAlias = $('btnClearAliasInput');
+      const conflictBox = $('aliasConflictBox');
+      const conflictText = $('aliasConflictText');
+      const btnTakeover = $('btnForceTransferAlias');
+      const titleInput = $('renameTitleInput');
+      const btnResetTitle = $('btnResetTitle');
+      const btnAutoTitle = $('btnAutoTitle');
+      const btnCancel = $('btnCancelTitleModal');
+      const btnSave = $('btnSaveTitle');
+
+      let baselineAlias = initialAlias;
+      let baselineTitle = initialTitle;
+      const state = {
+        alias: initialAlias,
+        title: initialTitle,
+        saving: false,
+        conflict: null
+      };
+      let composingEl = null;
+      const isSameOpen = () => openSeq === titleModalOpenSeq && !modalRoot.classList.contains('hidden');
+
+      const syncUi = () => {
+        if (composingEl !== aliasInput && aliasInput.value !== state.alias) {
+          aliasInput.value = state.alias;
+        }
+        const trimmedAlias = state.alias.trim();
+        aliasCount.textContent = runeCount(state.alias) + '/' + ALIAS_MAX_RUNES;
+        if (trimmedAlias) {
+          aliasPreview.innerHTML = '<span class="alias-pill"><span class="alias-pill-text">' + escapeHtml('@' + trimmedAlias) + '</span></span>';
+        } else {
+          aliasPreview.innerHTML = '<span class="alias-preview-empty">未设别名</span>';
+        }
+        btnClearAlias.disabled = state.saving || !state.alias;
+        btnSave.disabled = state.saving;
+        btnCancel.disabled = state.saving;
+        if (btnResetTitle) btnResetTitle.disabled = state.saving;
+        if (btnAutoTitle) btnAutoTitle.disabled = state.saving;
+        if (btnTakeover) btnTakeover.disabled = state.saving;
+
+        if (state.conflict) {
+          const c = state.conflict;
+          const ownerTag = c.owner_short_id || (c.owner_pid > 0 ? ('PID ' + c.owner_pid) : '另一会话');
+          const ownerKind = c.owner_active ? '活跃会话' : '历史会话';
+          const ownerTitlePart = c.owner_title ? ('（' + c.owner_title + '）') : '';
+          conflictText.textContent = '⚠️ 别名「' + (c.alias || trimmedAlias) + '」正被' + ownerKind + ' ' + ownerTag + ownerTitlePart + ' 占用';
+          conflictBox.classList.remove('hidden');
+        } else {
+          conflictBox.classList.add('hidden');
         }
       };
-      $('btnSaveTitle').onclick = () => {
-        const t = inp.value.trim();
-        if (!t) return showToast('标题不能为空');
-        apply({ title: t });
+
+      const applyAliasInput = () => {
+        const cleaned = truncateRunes(aliasInput.value.replace(/^@+/, ''), ALIAS_MAX_RUNES);
+        state.alias = cleaned;
+        state.conflict = null;
+        syncUi();
       };
-      $('btnAutoTitle').onclick = () => apply({ mode: 'auto' });
-      $('btnResetTitle').onclick = () => apply({ mode: 'reset' });
-      inp.onkeydown = e => {
+      aliasInput.addEventListener('compositionstart', () => { composingEl = aliasInput; });
+      aliasInput.addEventListener('compositionend', () => {
+        if (composingEl === aliasInput) composingEl = null;
+        applyAliasInput();
+      });
+      aliasInput.oninput = e => {
+        if (e && e.isComposing) return;
+        applyAliasInput();
+      };
+
+      btnClearAlias.onclick = () => {
+        state.alias = '';
+        state.conflict = null;
+        syncUi();
+        aliasInput.focus();
+      };
+
+      const saveAll = async ({ forceTransfer = false } = {}) => {
+        if (state.saving) return;
+        const nextAlias = state.alias.trim();
+        const nextTitle = hasConv ? titleInput.value.trim() : baselineTitle;
+        const aliasChanged = nextAlias !== baselineAlias;
+        const titleChanged = hasConv && nextTitle !== baselineTitle;
+
+        if (aliasChanged && nextAlias && !ALIAS_VALID_RE.test(nextAlias)) {
+          showToast('别名仅支持 1～16 位中英文、数字、下划线或连字符');
+          aliasInput.focus();
+          return;
+        }
+        if (titleChanged && !nextTitle) {
+          showToast('会话标题不能为空');
+          titleInput.focus();
+          return;
+        }
+        if (!aliasChanged && !titleChanged) {
+          closeModal();
+          return;
+        }
+
+        state.saving = true;
+        btnSave.textContent = '保存中...';
+        syncUi();
+        try {
+          if (aliasChanged) {
+            const resp = await setSessionAlias({
+              conversationId,
+              pid,
+              alias: nextAlias,
+              clear: !nextAlias,
+              forceTransfer
+            });
+            const savedAlias = (resp && resp.alias !== undefined) ? String(resp.alias || '').trim() : nextAlias;
+            const tf = (resp && resp.transferred_from && typeof resp.transferred_from === 'object') ? resp.transferred_from : null;
+            baselineAlias = savedAlias;
+            syncSessionAliasState({
+              conversationId,
+              pid,
+              alias: savedAlias,
+              clearOwnerCid: (tf && (tf.conversation_id || tf.conv_id)) || (state.conflict && state.conflict.owner_conversation_id) || '',
+              clearOwnerPid: Number((tf && (tf.wt_pid || tf.pid)) || (state.conflict && state.conflict.owner_pid) || 0)
+            });
+            state.conflict = null;
+          }
+          if (titleChanged) {
+            const resp = await updateTitle({ conversationId, title: nextTitle });
+            const finalTitle = (resp && resp.title) || nextTitle;
+            baselineTitle = finalTitle;
+            if (!store.active.rootConversationId && store.active.conversationId === conversationId) {
+              store.active.title = finalTitle;
+            }
+          }
+          if (isSameOpen()) closeModal();
+          renderChatHeader();
+          refreshConversationsList(false);
+          if (aliasChanged && titleChanged) showToast('名称与别名已保存');
+          else if (aliasChanged) showToast(nextAlias ? ('别名已设为 @' + nextAlias) : '已清除会话别名');
+          else showToast('标题已更新');
+        } catch (err) {
+          if (isSameOpen()) {
+            state.saving = false;
+            btnSave.textContent = '保存生效';
+            if (err && (err.status === 409 || err.code === 'alias_conflict')) {
+              const d = (err.data && typeof err.data === 'object') ? err.data : {};
+              state.conflict = {
+                alias: nextAlias,
+                owner_short_id: d.owner_short_id || '',
+                owner_title: d.owner_title || '',
+                owner_pid: Number(d.owner_pid || 0),
+                owner_active: !!d.owner_active,
+                owner_conversation_id: d.owner_conv_id || d.owner_conversation_id || ''
+              };
+              syncUi();
+              return;
+            }
+            syncUi();
+          }
+          showToast('保存失败：' + err.message);
+        }
+      };
+
+      const applyTitleAction = async mode => {
+        if (state.saving || !hasConv) return;
+        state.saving = true;
+        syncUi();
+        try {
+          const resp = await updateTitle({ conversationId, mode });
+          if (resp && resp.title) {
+            if (!store.active.rootConversationId && store.active.conversationId === conversationId) {
+              store.active.title = resp.title;
+            }
+            if (isSameOpen()) {
+              titleInput.value = resp.title;
+            }
+          }
+          if (isSameOpen()) closeModal();
+          renderChatHeader();
+          refreshConversationsList(false);
+          showToast(mode === 'auto' ? '已自动更新标题' : '已恢复默认标题');
+        } catch (err) {
+          if (isSameOpen()) {
+            state.saving = false;
+            syncUi();
+          }
+          showToast('更新标题失败：' + err.message);
+        }
+      };
+
+      btnSave.onclick = () => saveAll({ forceTransfer: false });
+      btnCancel.onclick = closeModal;
+      if (btnTakeover) btnTakeover.onclick = () => saveAll({ forceTransfer: true });
+      if (btnAutoTitle) btnAutoTitle.onclick = () => applyTitleAction('auto');
+      if (btnResetTitle) btnResetTitle.onclick = () => applyTitleAction('reset');
+
+      const onEnterSave = e => {
         if (e.isComposing || e.keyCode === 229) return;
-        if (e.key === 'Enter') $('btnSaveTitle').click();
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          saveAll({ forceTransfer: false });
+        }
       };
+      aliasInput.onkeydown = onEnterSave;
+      titleInput.onkeydown = onEnterSave;
+
+      syncUi();
+      if (focusField === 'title' && hasConv) {
+        titleInput.focus();
+        titleInput.select();
+      } else {
+        aliasInput.focus();
+        aliasInput.select();
+      }
     }
   });
 }
@@ -6613,7 +7088,7 @@ async function handleDismissState({ conversationId = '', wtPid = 0, seq = 0, tri
 }
 
 chatTitleWrap.onclick = e => {
-  if (e.target && e.target.closest && e.target.closest('#btnChatRoleBadge, #btnChatTaskBadge, #btnChatTimerBadge, #btnChatTeamBadge')) return;
+  if (e.target && e.target.closest && e.target.closest('#btnChatAliasBadge, #btnChatRoleBadge, #btnChatTaskBadge, #btnChatTimerBadge, #btnChatTeamBadge')) return;
   const dismissBtn = e.target && e.target.closest && e.target.closest('[data-act="dismiss-active-state"]');
   if (dismissBtn) {
     e.stopPropagation();
@@ -6804,15 +7279,18 @@ btnChatMore.onclick = () => {
     html += '<div class="popover-label">' + (a.rootConversationId ? '当前子会话' : '当前会话') + '</div>';
     if (!a.rootConversationId) {
       html += '<button type="button" class="popover-item" data-pop="btw">💬 旁路提问 (/btw)</button>';
+      html += '<button type="button" class="popover-item" data-pop="rename">🏷 名称与别名</button>';
       html += '<button type="button" class="popover-item" data-pop="role">🎭 设置会话角色</button>';
       if (a.provider === 'astudio' || (a.conversationId && a.conversationId.startsWith('astudio:'))) {
         html += '<button type="button" class="popover-item" data-pop="astudio-model">🤖 切换 AStudio 模型 / 权限</button>';
       }
     }
+    if (a.alias && !a.rootConversationId) {
+      html += '<button type="button" class="popover-item" data-pop="copy-alias">复制会话别名 ' + escapeHtml('@' + a.alias) + '</button>';
+    }
     if (hasConv) {
       html += '<button type="button" class="popover-item" data-pop="share-session">分享 / 导出当前会话</button>'
         + '<button type="button" class="popover-item" data-pop="copy-short">复制会话编号 ' + escapeHtml(shortConvId(a.conversationId)) + '</button>'
-        + (!a.rootConversationId ? '<button type="button" class="popover-item" data-pop="rename">修改 / 自动更新标题</button>' : '')
         + '<button type="button" class="popover-item" data-pop="chat-search">搜索本会话消息</button>'
         + '<button type="button" class="popover-item" data-pop="monitor">会话与任务监控</button>';
     }
@@ -6834,6 +7312,15 @@ btnChatMore.onclick = () => {
   openPopover(btnChatMore, html);
 };
 
+if (btnChatAliasBadge) {
+  btnChatAliasBadge.onclick = e => {
+    e.stopPropagation();
+    const a = store.active;
+    if (a.rootConversationId) return;
+    openTitleModalForTarget({ conversationId: a.conversationId, pid: a.boundPid, focusField: 'alias' });
+  };
+}
+
 if (btnChatRoleBadge) {
   btnChatRoleBadge.onclick = e => {
     e.stopPropagation();
@@ -6847,16 +7334,67 @@ btnChatTeamBadge.onclick = e => {
   e.stopPropagation();
   const team = store.active.team;
   if (!team) return;
-  const peers = (team.peers && team.peers.length ? team.peers : (team.direct_peers || []))
-    .filter(id => id !== store.active.conversationId);
-  let html = '<div class="popover-label">协同会话成员 (' + (team.member_count || peers.length + 1) + ')</div>';
-  for (const cid of peers) {
-    const t = store.tabs.find(x => x.conversation_id === cid);
-    const sc = shortConvId(cid);
-    html += '<button type="button" class="popover-item" data-team-open="' + escapeHtml(cid) + '" data-team-pid="' + (t ? t.wt_pid : 0) + '">'
-      + '<span>' + escapeHtml(sc + ' · ' + (t ? t.title : '会话')) + '</span>'
-      + '<span style="color:var(--text-muted);font-size:11px">切换</span></button>'
-      + '<button type="button" class="popover-item" data-team-mention="' + escapeHtml(sc) + '">在输入框插入 @' + escapeHtml(sc) + '</button>';
+  const selfCid = store.active.conversationId || '';
+  const selfShort = selfCid ? shortConvId(selfCid) : '';
+  const aliasMap = buildAliasByConvIdMap();
+
+  const items = [];
+  if (Array.isArray(team.members) && team.members.length > 0) {
+    for (const m of team.members) {
+      if (!m) continue;
+      const mCid = String(m.conversation_id || '').trim();
+      const mShort = String(m.short_id || (mCid ? shortConvId(mCid) : '')).trim();
+      if ((selfCid && mCid === selfCid) || (selfShort && mShort === selfShort)) continue;
+      const t = store.tabs.find(x =>
+        (mCid && x.conversation_id === mCid) ||
+        (mShort && x.conversation_id && shortConvId(x.conversation_id) === mShort)
+      );
+      const histPeer = !t ? store.conversations.find(x =>
+        (mCid && x.conversation_id === mCid) ||
+        (mShort && x.conversation_id && shortConvId(x.conversation_id) === mShort)
+      ) : null;
+      const resolvedCid = mCid || (t && t.conversation_id) || (histPeer && histPeer.conversation_id) || '';
+      const resolvedPid = Number((t && t.wt_pid) || m.wt_pid || 0);
+      const sc = mShort || shortConvId(resolvedCid);
+      const peerAlias = resolvePeerAlias(m, aliasMap, team);
+      const peerTitle = cleanDisplayTitle((t && t.title) || m.title || (histPeer && histPeer.title) || '') || '会话';
+      items.push({ cid: resolvedCid, pid: resolvedPid, sc, peerAlias, peerTitle });
+    }
+  } else {
+    const rawPeers = (team.peers && team.peers.length ? team.peers : (team.direct_peers || []))
+      .filter(ref => ref && ref !== selfCid && ref !== selfShort);
+    for (const ref of rawPeers) {
+      const t = store.tabs.find(x =>
+        x.conversation_id === ref ||
+        (x.conversation_id && shortConvId(x.conversation_id) === ref)
+      );
+      const histPeer = !t ? store.conversations.find(x =>
+        x.conversation_id === ref ||
+        (x.conversation_id && shortConvId(x.conversation_id) === ref)
+      ) : null;
+      const resolvedCid = (t && t.conversation_id) || (histPeer && histPeer.conversation_id) || (String(ref).startsWith('#') ? '' : String(ref));
+      const resolvedPid = Number((t && t.wt_pid) || 0);
+      const sc = String(ref).startsWith('#') ? String(ref) : shortConvId(resolvedCid);
+      const peerAlias = resolvePeerAlias(ref, aliasMap, team);
+      const peerTitle = cleanDisplayTitle((t && t.title) || (histPeer && histPeer.title) || '') || '会话';
+      items.push({ cid: resolvedCid, pid: resolvedPid, sc, peerAlias, peerTitle });
+    }
+  }
+
+  let html = '<div class="popover-label">协同会话成员 (' + (team.member_count || items.length + 1) + ')</div>';
+  for (const it of items) {
+    const mentionToken = it.peerAlias || it.sc;
+    const peerMainHtml = it.peerAlias
+      ? ('<span style="display:inline-flex;align-items:center;gap:5px;min-width:0">'
+        + '<span class="alias-pill"><span class="alias-pill-text">' + escapeHtml('@' + it.peerAlias) + '</span></span>'
+        + (it.sc ? '<span class="conv-short-code">' + escapeHtml(it.sc) + '</span>' : '')
+        + '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + escapeHtml(it.peerTitle) + '</span>'
+        + '</span>')
+      : ('<span>' + escapeHtml((it.sc ? (it.sc + ' · ') : '') + it.peerTitle) + '</span>');
+    html += '<button type="button" class="popover-item" data-team-open="' + escapeHtml(it.cid) + '" data-team-pid="' + it.pid + '">'
+      + peerMainHtml
+      + '<span style="color:var(--text-muted);font-size:11px;flex-shrink:0">切换</span></button>'
+      + '<button type="button" class="popover-item" data-team-mention="' + escapeHtml(mentionToken) + '">在输入框插入 @' + escapeHtml(mentionToken) + '</button>';
   }
   openPopover(btnChatTeamBadge, html);
 };
@@ -7113,11 +7651,12 @@ popoverRoot.onclick = async e => {
   else if (pop === 'refresh') { await refreshConversationsList(false); showToast('已刷新'); }
   else if (pop === 'open-term') openTerminalUrl(activeTerminalPid());
   else if (pop === 'copy-short') copyText(shortConvId(store.active.conversationId), '已复制会话编号');
+  else if (pop === 'copy-alias' && store.active.alias) copyText('@' + store.active.alias, '已复制会话别名');
   else if (pop === 'btw') openBtwDrawer();
   else if (pop === 'role') openRoleModalForTarget({ conversationId: store.active.conversationId, pid: store.active.boundPid });
   else if (pop === 'astudio-model') openAStudioModelModal(store.active.conversationId);
   else if (pop === 'share-session') openShareForSession();
-  else if (pop === 'rename') openTitleModal();
+  else if (pop === 'rename') openTitleModalForTarget({ conversationId: store.active.conversationId, pid: store.active.boundPid, focusField: 'alias' });
   else if (pop === 'chat-search') openInChatSearch();
   else if (pop === 'monitor') openWorkbench('monitor');
   else if (pop === 'local-pick-files') handleLocalPick('files');
@@ -7304,6 +7843,8 @@ sidebarList.onclick = async e => {
     if (act === 'dismiss-state') {
       const seq = Number(card.dataset.stateSeq || '0');
       await handleDismissState({ conversationId: cid, wtPid: pid, seq, triggerBtn: actBtn });
+    } else if (act === 'alias') {
+      openTitleModalForTarget({ conversationId: cid, pid, focusField: 'alias' });
     } else if (act === 'role') {
       openRoleModalForTarget({ conversationId: cid, pid });
     } else if (act === 'tasks') {

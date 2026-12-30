@@ -651,7 +651,8 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 				s.mu.Unlock()
 			}()
 			if prov, rawID := splitConvID(cid); prov == providerAStudio && mgr.astudio != nil {
-				sendText, roleCompatRev := maybePrependSendCompatRole(mgr.roles, providerAStudio, cid, bpid, head.Text)
+				sendText := appendSessionAliasMappingHint(head.Text, resolveActiveAliasTargetsFn(mgr, getCachedTitle))
+				sendText, roleCompatRev := maybePrependSendCompatRole(mgr.roles, providerAStudio, cid, bpid, sendText)
 				sendCtx, sendCancel := context.WithTimeout(context.Background(), 30*time.Second)
 				_, sendErr = mgr.astudio.SendMessage(sendCtx, rawID, "", sendText)
 				sendCancel()
@@ -660,7 +661,8 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 				}
 			} else {
 				mgr.recordTabInput(bpid)
-				sendErr = queueSendPromptFn(bpid, head.Text, false)
+				sendText := appendSessionAliasMappingHint(head.Text, resolveActiveAliasTargetsFn(mgr, getCachedTitle))
+				sendErr = queueSendPromptFn(bpid, sendText, false)
 			}
 		}()
 
@@ -893,14 +895,16 @@ func registerAgyQueueRoutes(mux *http.ServeMux, mgr *agyManager, queues *agyQueu
 				}
 				var sendErr error
 				if prov, rawID := splitConvID(cid); prov == providerAStudio && mgr.astudio != nil {
-					sendText, roleCompatRev := maybePrependSendCompatRole(mgr.roles, providerAStudio, cid, bpid, promptText)
+					sendText := appendSessionAliasMappingHint(promptText, resolveActiveAliasTargetsFn(mgr, getCachedTitle))
+					sendText, roleCompatRev := maybePrependSendCompatRole(mgr.roles, providerAStudio, cid, bpid, sendText)
 					_, sendErr = mgr.astudio.SendMessage(r.Context(), rawID, "", sendText)
 					if sendErr == nil && roleCompatRev > 0 && mgr.roles != nil {
 						mgr.roles.MarkSendCompatInjected(cid, bpid, roleCompatRev)
 					}
 				} else {
 					mgr.recordTabInput(bpid)
-					sendErr = queueSendPromptFn(bpid, promptText, true)
+					sendText := appendSessionAliasMappingHint(promptText, resolveActiveAliasTargetsFn(mgr, getCachedTitle))
+					sendErr = queueSendPromptFn(bpid, sendText, true)
 				}
 				deliveredOrUncertain = sendErr == nil || errors.Is(sendErr, ErrBrokerAckTimeout)
 				if sendErr != nil {
