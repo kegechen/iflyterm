@@ -46,7 +46,8 @@ const (
 	voiceRateLimitCount     = 12
 	voiceRateLimitWindow    = 60 * time.Second
 
-	voiceDispatchTTL       = 75 * time.Second
+	voiceDispatchTTL       = 5 * time.Minute
+	voiceTabsCacheTTL      = 2 * time.Second
 	voiceTurnCacheTTL      = 3 * time.Minute
 	voiceSessionIdleTTL    = 2 * time.Hour
 	voiceMaxSessions       = 16
@@ -610,15 +611,25 @@ func isExplicitVoiceSendConfirmation(userText string) bool {
 		return false
 	}
 
-	// Step 2: Strip ONLY explicitly whitelisted polite idioms & "don't ask again" trailers.
+	// Step 2: Strip ONLY explicitly whitelisted multi-char polite idioms, then strip optional
+	// leading single-char fillers (prefix-only so "行" never strips inside "执行").
 	for _, idiom := range []string{
 		"不用再问我了", "不用再问了", "不用再问", "不用问我了", "不用问了",
 		"别再问我了", "别再问了", "别再问", "别问我了", "别问了",
 		"不要再问我了", "不要再问了", "不要再问",
-		"没问题", "没毛病", "可以的", "好的", "好吧", "行吧", "行了",
-		"那就", "那先", "嗯嗯", "赶紧", "麻烦", "嗯", "行", "好", "那", "请", "就",
+		"没问题", "没毛病", "可以的", "可以", "好的", "好吧", "行了",
+		"那就", "那先", "嗯嗯", "赶紧", "麻烦",
 	} {
 		norm = strings.ReplaceAll(norm, idiom, "")
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, lead := range []string{"行吧", "嗯", "行", "好", "那", "请", "就"} {
+			if strings.HasPrefix(norm, lead) {
+				norm = strings.TrimPrefix(norm, lead)
+				changed = true
+			}
+		}
 	}
 	if norm == "" {
 		return false
@@ -635,11 +646,14 @@ func isExplicitVoiceSendConfirmation(userText string) bool {
 	// (handles "确认发送", "发送，确认发送", "确认发送确认发送", while rejecting ANY extra business text).
 	canonicalCmds := []string{
 		"直接发过去吧", "直接发出去吧", "直接发过去", "直接发出去",
-		"确认发送吧", "确认派发吧", "确认发送", "确认派发", "直接发送", "发送出去",
+		"确认发送吧", "确认派发吧", "确认发吧", "确认发送", "确认派发", "确认发",
+		"直接发送", "发送出去", "发给主会话", "发给电脑吧", "发给电脑",
+		"就这样发吧", "就这么发吧", "就这样发", "就这么发",
+		"帮我发过去", "帮我发出去", "帮我发送", "帮我发吧", "帮我发",
 		"发出去吧", "发过去吧", "直接发吧", "立刻发送", "马上发送", "现在发送",
 		"立刻发吧", "马上发吧", "现在发吧",
 		"发出去", "发过去", "直接发", "立刻发", "马上发", "现在发",
-		"发送吧", "派发吧", "发送", "派发", "发吧",
+		"发送吧", "派发吧", "发了吧", "发送", "派发", "发吧", "发了", "发呗",
 	}
 	rem := norm
 	matchedCount := 0
@@ -656,6 +670,7 @@ func isExplicitVoiceSendConfirmation(userText string) bool {
 		if !found {
 			// Strip optional trailing modal particle between/after repeated commands.
 			trimmed := strings.TrimPrefix(rem, "吧")
+			trimmed = strings.TrimPrefix(trimmed, "呗")
 			trimmed = strings.TrimPrefix(trimmed, "啊")
 			trimmed = strings.TrimPrefix(trimmed, "呀")
 			trimmed = strings.TrimPrefix(trimmed, "啦")
@@ -668,6 +683,82 @@ func isExplicitVoiceSendConfirmation(userText string) bool {
 		}
 	}
 	return rem == "" && matchedCount > 0
+}
+
+// isPendingDraftVoiceConfirm matches unambiguous user confirmations when a pending dispatch
+// draft is ALREADY prepared and waiting on screen/voice ("准备好了，要发吗").
+// Superset of isExplicitVoiceSendConfirmation that also accepts concise "发" / "确认执行" / "执行吧".
+func isPendingDraftVoiceConfirm(userText string) bool {
+	if isExplicitVoiceSendConfirmation(userText) {
+		return true
+	}
+	raw := strings.TrimSpace(userText)
+	if raw == "" || utf8.RuneCountInString(raw) > 24 {
+		return false
+	}
+	lowerRaw := strings.ToLower(raw)
+	for _, q := range []string{
+		"吗", "么", "呢", "?", "？",
+		"是否", "能不能", "可不可以", "行不行", "要不要",
+		"发了吗", "发了没", "没有", "啥", "什么", "怎么", "为什么",
+	} {
+		if strings.Contains(lowerRaw, q) {
+			return false
+		}
+	}
+	for _, guard := range []string{
+		"如果", "要是", "假如", "倘若", "万一", "前提", "条件",
+		"等等", "等一下", "等下", "等会", "等会儿", "稍等", "稍后", "一会儿再", "回头再", "晚点再", "先等",
+		"wait", "later", "hold",
+		"修改", "改一下", "改一改", "先改", "再改", "重新改", "补充", "加上", "换成", "重写", "调整",
+		"先看", "看看再", "删", "清空", "清除", "重置", "取消", "算了", "中止", "停止",
+		"reset", "clear", "cancel", "stop", "abort", "don't", "dont", "do not",
+		"不是", "没确认", "未确认", "我没说", "没说", "没让",
+		"暂时不", "暂不", "先不", "不想", "不发", "不行", "不对", "不能", "不可",
+		"还没", "还未", "不用发", "不用直接", "不要发", "不要直接", "别发", "别直接",
+	} {
+		if strings.Contains(lowerRaw, guard) {
+			return false
+		}
+	}
+	if strings.Contains(lowerRaw, "not ") || strings.HasPrefix(lowerRaw, "no ") || lowerRaw == "no" {
+		return false
+	}
+	norm := strings.NewReplacer(
+		" ", "", "\t", "", "\n", "", "\r", "",
+		"，", "", "。", "", "！", "", "!", "", "、", "", "：", "", ":", "", "；", "", ";", "", ",", "", ".", "",
+	).Replace(raw)
+	for _, idiom := range []string{
+		"不用再问我了", "不用再问了", "不用再问", "不用问我了", "不用问了",
+		"别再问我了", "别再问了", "别再问", "别问我了", "别问了",
+		"不要再问我了", "不要再问了", "不要再问",
+		"没问题", "没毛病", "可以的", "可以", "好的", "好吧", "行了",
+		"那就", "那先", "嗯嗯", "赶紧", "麻烦",
+	} {
+		norm = strings.ReplaceAll(norm, idiom, "")
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, lead := range []string{"行吧", "嗯", "行", "好", "那", "请", "就"} {
+			if strings.HasPrefix(norm, lead) {
+				norm = strings.TrimPrefix(norm, lead)
+				changed = true
+			}
+		}
+	}
+	if norm == "" {
+		return false
+	}
+	for _, remNeg := range []string{"不要", "别", "不用", "没", "不"} {
+		if strings.Contains(norm, remNeg) {
+			return false
+		}
+	}
+	switch norm {
+	case "发", "发啊", "发呀", "发啦", "发吧发吧", "确认执行", "确认执行吧", "执行吧", "开始发", "开始吧":
+		return true
+	}
+	return false
 }
 
 func isUserConfirmedSendContext(ctx context.Context) bool {
@@ -725,6 +816,39 @@ func (vc *voiceConciergeManager) clearUnconsumedDispatchesForSession(sid string)
 			delete(vc.dispatches, k)
 		}
 	}
+}
+
+// consumeLatestActiveDispatchForSession atomically finds and marks consumed the newest
+// unconsumed non-expired pending dispatch draft for sid (fast-path voice confirmation).
+func (vc *voiceConciergeManager) consumeLatestActiveDispatchForSession(sid string) (voicePendingDispatch, bool) {
+	if vc == nil || sid == "" {
+		return voicePendingDispatch{}, false
+	}
+	now := vc.now()
+	vc.mu.Lock()
+	defer vc.mu.Unlock()
+	vc.pruneExpiredDispatchesLocked()
+	var best *voicePendingDispatch
+	for _, d := range vc.dispatches {
+		if d == nil || d.VoiceSessionID != sid || d.Consumed || !now.Before(d.ExpiresAt) {
+			continue
+		}
+		if best == nil || d.ExpiresAt.After(best.ExpiresAt) {
+			best = d
+		}
+	}
+	if best == nil {
+		return voicePendingDispatch{}, false
+	}
+	best.Consumed = true
+	snap := *best
+	// Clear any older unconsumed drafts for the same session.
+	for k, d := range vc.dispatches {
+		if d != nil && d.VoiceSessionID == sid && !d.Consumed {
+			delete(vc.dispatches, k)
+		}
+	}
+	return snap, true
 }
 
 type voiceHangupEvent struct {
@@ -834,6 +958,10 @@ type voiceConciergeManager struct {
 	habitsMu           sync.Mutex
 	perf               *voicePerfStore
 	skipIPCheckForTest bool
+
+	tabsCacheMu sync.Mutex
+	tabsCache   []AgyTabSummary
+	tabsCacheAt time.Time
 
 	// Testable seams for session/transcript/queue/route lookup.
 	listTabsFn       func() []AgyTabSummary
@@ -1119,13 +1247,7 @@ func (vc *voiceConciergeManager) resolveCandidatesForProvider(targetProvider str
 }
 
 func (vc *voiceConciergeManager) ensureSessionRoute(sid string, focusWTPID uint32, forceRefresh bool) ([]voiceRouteCandidate, int, string) {
-	targetProvider := ""
-	if focusWTPID > 0 {
-		if tab, ok := vc.findTabByPID(focusWTPID); ok {
-			targetProvider = strings.TrimSpace(tab.Provider)
-		}
-	}
-
+	// Fast path: check cached session route BEFORE scanning active tabs (eliminates 300ms-2.6s disk/Win32 scan per turn).
 	vc.mu.Lock()
 	vc.pruneIdleSessionsLocked()
 	s, ok := vc.sessions[sid]
@@ -1141,6 +1263,13 @@ func (vc *voiceConciergeManager) ensureSessionRoute(sid string, focusWTPID uint3
 		return cands, idx, prov
 	}
 	vc.mu.Unlock()
+
+	targetProvider := ""
+	if focusWTPID > 0 {
+		if tab, ok := vc.findTabByPID(focusWTPID); ok {
+			targetProvider = strings.TrimSpace(tab.Provider)
+		}
+	}
 
 	cands := vc.resolveCandidatesForProvider(targetProvider)
 	if len(cands) == 0 {
@@ -1741,6 +1870,84 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 	if traceID != "" {
 		turnCtx = context.WithValue(turnCtx, voiceTraceIDContextKey{}, traceID)
 	}
+
+	// Zero-LLM fast-path: if an unconsumed pending draft is ALREADY waiting for this session
+	// and the user clearly confirms sending ("发/发吧/确认发送/直接发/发过去/可以发/帮我发"),
+	// dispatch it immediately in <50ms without another LLM round-trip or re-confirmation loop.
+	// Once a pending draft is consumed here, ALWAYS conclude the turn deterministically and
+	// NEVER fall through to the LLM with voiceUserConfirmedSendKey=true.
+	if isPendingDraftVoiceConfirm(req.Text) {
+		if pendingSnap, ok := vc.consumeLatestActiveDispatchForSession(req.VoiceSessionID); ok {
+			respondFast := func(spoken string, autoEv *voiceAutoDispatchEvent) {
+				span.MarkFirstToken()
+				if autoEv != nil {
+					sw.writeEvent("auto_dispatched", autoEv)
+				}
+				sw.writeEvent("delta", map[string]any{"text": spoken})
+				vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
+				if req.TurnID != "" {
+					vc.putTurnCacheWithAuto(req.VoiceSessionID, req.TurnID, spoken, nil, autoEv, nil)
+				}
+				span.MarkStreamDone(utf8.RuneCountInString(spoken))
+				sw.writeEvent("done", map[string]any{
+					"voice_session_id": req.VoiceSessionID,
+					"turn_id":          req.TurnID,
+					"full_text":        spoken,
+				})
+			}
+			if containsForbiddenVoiceResetCommand(pendingSnap.Prompt) {
+				span.MarkError("dispatch", "forbidden_reset")
+				respondFast("安全策略禁止通过语音派发重置类指令，已取消该草稿。", nil)
+				return
+			}
+			liveTab, found := vc.findTabByPIDFresh(pendingSnap.TargetWTPID)
+			if !found ||
+				liveTab.ConversationID != pendingSnap.TargetConvID ||
+				canonicalizePathBestEffort(liveTab.Cwd) != pendingSnap.TargetCwd {
+				span.MarkError("dispatch", "binding_changed")
+				respondFast("目标会话已切换或关闭，原待发草稿已取消，请重新确认。", nil)
+				return
+			}
+			execSnap := pendingSnap
+			if vc.isSessionAgySubagentMode(execSnap.VoiceSessionID) && strings.EqualFold(liveTab.Provider, "agy") {
+				execSnap.Prompt = voiceAgyCallModeDelegationPrefix + execSnap.Prompt
+			}
+			span.MarkUpstreamStart()
+			dispCtx, dispCancel := context.WithTimeout(turnCtx, 10*time.Second)
+			deliveryMode, derr := vc.executeConfirmedDispatch(dispCtx, execSnap, liveTab.RunState, true)
+			dispCancel()
+			span.MarkUpstreamEnd()
+			if derr != nil {
+				// Restore draft if still valid so user can retry without losing structured prompt.
+				if vc.now().Before(pendingSnap.ExpiresAt) {
+					vc.mu.Lock()
+					if d, exists := vc.dispatches[pendingSnap.DispatchID]; exists && d != nil {
+						d.Consumed = false
+					}
+					vc.mu.Unlock()
+				}
+				span.MarkError("dispatch", "dispatch_failed")
+				respondFast("发送到主会话失败，请稍后再试一次。", nil)
+				return
+			}
+			vc.markSessionPendingDispatchReplyWithTrace(req.VoiceSessionID, traceID)
+			autoEv := &voiceAutoDispatchEvent{
+				DispatchID:   pendingSnap.DispatchID,
+				TargetWTPID:  pendingSnap.TargetWTPID,
+				DeliveryMode: deliveryMode,
+				Reason:       "user_confirmed",
+				Summary:      pendingSnap.Summary,
+				Prompt:       pendingSnap.Prompt,
+			}
+			receipt := "好的，已经发过去了。"
+			if deliveryMode == "queued" {
+				receipt = "好的，主会话正在忙，已排入待发队列。"
+			}
+			respondFast(receipt, autoEv)
+			return
+		}
+	}
+
 	if isExplicitVoiceSendConfirmation(req.Text) && vc.hasPriorVoiceProposalOrDraft(req.VoiceSessionID) {
 		turnCtx = context.WithValue(turnCtx, voiceUserConfirmedSendKey{}, true)
 	}
@@ -2154,6 +2361,50 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 				Content:    wrapUntrustedWorkspaceData(outJSON),
 			})
 		}
+
+		// Fast-path completion: if propose_dispatch_to_agent just auto-dispatched as the sole action,
+		// return the crisp spoken receipt immediately instead of burning another 3-5s LLM round-trip
+		// (and eliminating any risk of the LLM re-asking for confirmation).
+		if autoDispatchedEv != nil && pendingHangup == nil && len(toolCalls) == 1 && toolCalls[0].Function.Name == "propose_dispatch_to_agent" {
+			var receipt string
+			if autoDispatchedEv.Reason == "user_confirmed" {
+				if autoDispatchedEv.DeliveryMode == "queued" {
+					receipt = "好的，主会话正在忙，已排入待发队列。"
+				} else {
+					receipt = "好的，已经发过去了。"
+				}
+			} else {
+				desc := truncateRunes(strings.TrimSpace(autoDispatchedEv.Summary), 32)
+				if autoDispatchedEv.DeliveryMode == "queued" {
+					if desc != "" {
+						receipt = fmt.Sprintf("好的，已将查询%s排入待发队列。", desc)
+					} else {
+						receipt = "好的，主会话正在忙，查询已排入待发队列。"
+					}
+				} else if desc != "" {
+					receipt = fmt.Sprintf("好的，已直接发给电脑查%s。", desc)
+				} else {
+					receipt = "好的，已直接发给电脑查询。"
+				}
+			}
+			if !emittedAnyDelta || !strings.ContainsAny(finalSpoken.String(), "发派队") {
+				span.MarkFirstToken()
+				finalSpoken.WriteString(receipt)
+				sw.writeEvent("delta", map[string]any{"text": receipt})
+			}
+			spoken := strings.TrimSpace(finalSpoken.String())
+			vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
+			if req.TurnID != "" {
+				vc.putTurnCacheWithAuto(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, autoDispatchedEv, pendingHangup)
+			}
+			span.MarkStreamDone(utf8.RuneCountInString(spoken))
+			sw.writeEvent("done", map[string]any{
+				"voice_session_id": req.VoiceSessionID,
+				"turn_id":          req.TurnID,
+				"full_text":        spoken,
+			})
+			return
+		}
 	}
 
 	if r.Context().Err() != nil {
@@ -2268,8 +2519,8 @@ func (vc *voiceConciergeManager) handleDispatchConfirm(w http.ResponseWriter, r 
 		return
 	}
 
-	// Re-verify live target binding (wt_pid still owns same conv_id and canonical cwd).
-	liveTab, found := vc.findTabByPID(snapshot.TargetWTPID)
+	// Re-verify live target binding (fresh scan: wt_pid still owns same conv_id and canonical cwd).
+	liveTab, found := vc.findTabByPIDFresh(snapshot.TargetWTPID)
 	if !found {
 		http.Error(w, "target session is no longer active", http.StatusConflict)
 		return
@@ -2344,13 +2595,51 @@ func (vc *voiceConciergeManager) listActiveTabs() []AgyTabSummary {
 	if vc.mgr == nil {
 		return nil
 	}
+	now := vc.now()
+	vc.tabsCacheMu.Lock()
+	if vc.tabsCache != nil && now.Sub(vc.tabsCacheAt) < voiceTabsCacheTTL {
+		out := append([]AgyTabSummary(nil), vc.tabsCache...)
+		vc.tabsCacheMu.Unlock()
+		return out
+	}
+	vc.tabsCacheMu.Unlock()
+
 	tabs, _ := vc.mgr.listConversationsAndTabs(vc.getCachedTitle)
 	sortAgyTabs(tabs)
+	vc.tabsCacheMu.Lock()
+	vc.tabsCache = append([]AgyTabSummary(nil), tabs...)
+	vc.tabsCacheAt = vc.now()
+	vc.tabsCacheMu.Unlock()
+	return tabs
+}
+
+func (vc *voiceConciergeManager) listActiveTabsFresh() []AgyTabSummary {
+	if vc.listTabsFn != nil {
+		return vc.listTabsFn()
+	}
+	if vc.mgr == nil {
+		return nil
+	}
+	tabs, _ := vc.mgr.listConversationsAndTabs(vc.getCachedTitle)
+	sortAgyTabs(tabs)
+	vc.tabsCacheMu.Lock()
+	vc.tabsCache = append([]AgyTabSummary(nil), tabs...)
+	vc.tabsCacheAt = vc.now()
+	vc.tabsCacheMu.Unlock()
 	return tabs
 }
 
 func (vc *voiceConciergeManager) findTabByPID(wtPID uint32) (AgyTabSummary, bool) {
 	for _, t := range vc.listActiveTabs() {
+		if t.WTPID == wtPID {
+			return t, true
+		}
+	}
+	return AgyTabSummary{}, false
+}
+
+func (vc *voiceConciergeManager) findTabByPIDFresh(wtPID uint32) (AgyTabSummary, bool) {
+	for _, t := range vc.listActiveTabsFresh() {
 		if t.WTPID == wtPID {
 			return t, true
 		}
@@ -2726,9 +3015,10 @@ var (
 
 // isSafeReadOnlyVoiceDispatch performs deterministic fail-closed verification before allowing
 // a read-only voice dispatch to bypass manual confirmation:
-// - Single-line (rejects CR/LF/Unicode line separators), <= 120 runes.
+// - Single-line (rejects CR/LF/Unicode line separators), <= 240 runes.
 // - Denylist inspects BOTH prompt and summary (shell operators, full-width separators, URLs,
-//   sensitive files/credentials/env dumps, compound chaining phrases, and Chinese/word-bounded English write verbs).
+//   sensitive files/credentials/env dumps, write-chaining phrases, and write verbs) after
+//   stripping explicit negated read-only disclaimers ("不修改任何文件" / "不提交代码" / "只读不写").
 // - Positive allowlist inspects ONLY prompt (never summary) and requires BOTH a read-only query verb AND target.
 func isSafeReadOnlyVoiceDispatch(prompt, summary string) (bool, string) {
 	p := strings.TrimSpace(prompt)
@@ -2739,7 +3029,7 @@ func isSafeReadOnlyVoiceDispatch(prompt, summary string) (bool, string) {
 	if strings.ContainsAny(p, "\n\r\u2028\u2029\u0085") || strings.ContainsAny(s, "\n\r\u2028\u2029\u0085") {
 		return false, "多行指令按保守策略需先确认"
 	}
-	if utf8.RuneCountInString(p) > 120 {
+	if utf8.RuneCountInString(p) > 240 {
 		return false, "指令较长或较复杂，需先确认后再派发"
 	}
 	if containsForbiddenVoiceResetCommand(p) {
@@ -2765,22 +3055,95 @@ func isSafeReadOnlyVoiceDispatch(prompt, summary string) (bool, string) {
 		}
 	}
 
-	// Reject compound chaining connectors that could sneak a second action after a read query.
+	// Reject compound chaining connectors AND adversative/proposal prefixes (e.g. "要不修改" / "不得不修改")
+	// BEFORE stripping any negated safety disclaimers so "要不修改/要不重启/要不删除" can never bypass denylist.
 	compoundConnectors := []string{
-		"然后", "顺便", "之后再", "再帮我", "接着", "并且", "同时把", "完之后", "完成后",
+		"然后帮我", "之后再", "再帮我", "完之后", "完成后",
+		"顺便改", "顺便修", "顺便提交", "顺便部署", "顺便删", "顺便推", "顺便写",
+		"然后改", "然后修", "然后提交", "然后部署", "然后删", "然后推", "然后写",
+		"并且改", "并且修", "并且提交", "并且部署", "并且删", "并且推", "并且写",
+		"顺便", "顺手", "同时把", "然后",
+		"要不", "不得不", "并非不", "不是不", "干脆", "不妨",
 	}
 	for _, conn := range compoundConnectors {
 		if strings.Contains(combinedLower, conn) {
-			return false, "包含复合操作连接词（" + conn + "），按保守策略需先确认"
+			return false, "包含复合操作或变更提议词（" + conn + "），按保守策略需先确认"
 		}
 	}
 
+	// Strip explicit negated read-only safety disclaimers and unambiguous read-only noun compounds
+	// BEFORE checking Chinese write keywords. Never strip bare "改动" so "改动一下 auth.go" stays blocked.
+	sanitizedForWriteCheck := strings.NewReplacer(
+		"严禁修改任何文件", " ",
+		"不要修改任何文件", " ",
+		"不修改任何文件", " ",
+		"不修改任何代码", " ",
+		"严禁修改", " ",
+		"不要修改", " ",
+		"不修改", " ",
+		"不做修改", " ",
+		"不改任何文件", " ",
+		"不改任何代码", " ",
+		"不要改代码", " ",
+		"不改代码", " ",
+		"不要改动", " ",
+		"不改动", " ",
+		"不提交任何代码", " ",
+		"不要提交代码", " ",
+		"不提交代码", " ",
+		"不要提交", " ",
+		"不提交", " ",
+		"不要推送", " ",
+		"不推送", " ",
+		"不执行写操作", " ",
+		"不产生副作用", " ",
+		"无副作用", " ",
+		"仅执行只读", " ",
+		"只执行只读", " ",
+		"只做只读", " ",
+		"只读不写", " ",
+		"只读查询", " ",
+		"只读分析", " ",
+		"不写入", " ",
+		"不删除", " ",
+		"不部署", " ",
+		"不构建", " ",
+		"不重启", " ",
+		"运行状态", " ",
+		"正在运行", " ",
+		"主动推送", " ",
+		"推送耗时", " ",
+		"推送状态", " ",
+		"停止播报", " ",
+		"暂停状态", " ",
+		"提交记录", " ",
+		"提交历史", " ",
+		"最近提交", " ",
+		"最新提交", " ",
+		"工作区改动", " ",
+		"git diff 改动", " ",
+		"diff 改动", " ",
+		"当前改动", " ",
+		"代码改动", " ",
+		"文件改动", " ",
+		"未提交改动", " ",
+		"本地改动", " ",
+		"最近改动", " ",
+		"改动记录", " ",
+		"改动列表", " ",
+		"改动摘要", " ",
+		"改动内容", " ",
+		"有哪些改动", " ",
+		"有什么改动", " ",
+		"的改动", " ",
+	).Replace(combinedLower)
+
 	// Word-bounded English write/exec/credential denylist.
-	if m := reReadOnlyEnDeny.FindString(combinedLower); m != "" {
+	if m := reReadOnlyEnDeny.FindString(sanitizedForWriteCheck); m != "" {
 		return false, "指令涉及潜在写操作或敏感动作（" + strings.TrimSpace(m) + "），按保守策略需先确认"
 	}
 
-	// Explicit Chinese write/mutation/side-effect phrases (checked BEFORE stripping read-only noun compounds).
+	// Explicit Chinese write/mutation/side-effect phrases.
 	cnWritePhrases := []string{
 		"修改", "改一下", "改一改", "改动一下", "改了", "改掉", "更改", "编辑", "写入", "写代码", "写一个", "改成", "替换",
 		"新增", "添加", "加上", "创建", "新建", "删除", "删掉", "移除", "清理", "清空", "清除", "擦除",
@@ -2792,34 +3155,31 @@ func isSafeReadOnlyVoiceDispatch(prompt, summary string) (bool, string) {
 		"创建pr", "创建 pr", "合并pr", "合并 pr",
 	}
 	for _, kw := range cnWritePhrases {
-		if strings.Contains(combinedLower, kw) {
+		if strings.Contains(sanitizedForWriteCheck, kw) {
 			return false, "指令涉及潜在写操作或副作用（" + kw + "），按保守策略需先确认"
 		}
 	}
 
-	// Strip safe read-only noun compounds before blocking short Chinese write verbs ("提交"/"改"/"删"/"推"/"拉"/"停"/"跑"/"写").
-	strippedCombined := strings.NewReplacer(
-		"提交记录", " ",
-		"提交历史", " ",
-		"最近提交", " ",
-		"最新提交", " ",
-		"改动", " ",
-	).Replace(combinedLower)
 	shortCnWriteVerbs := []string{"提交", "改", "删", "推", "拉", "停", "跑", "写"}
 	for _, v := range shortCnWriteVerbs {
-		if strings.Contains(strippedCombined, v) {
+		if strings.Contains(sanitizedForWriteCheck, v) {
 			return false, "指令包含潜在写动作词（" + v + "），按保守策略需先确认"
 		}
 	}
 
 	// Positive allowlist strictly checks PROMPT ONLY (summary can never vouch for an unsafe prompt).
 	cnReadVerbs := []string{
-		"查看", "看下", "看一下", "查一下", "查下", "查询", "列出", "列一下", "检查", "统计", "汇总",
+		"查看", "看下", "看一下", "看看", "查一下", "查下", "查询", "列出", "列一下", "检查", "统计", "汇总",
+		"分析", "汇报", "报告", "说明", "解释", "排查", "定位", "核查", "核对", "读取", "读一下", "检索", "搜索", "对比", "总结",
 		"有没有", "有哪些", "有无", "是否还有", "给我看",
 	}
 	cnReadTargets := []string{
 		"提交记录", "提交历史", "最近提交", "最新提交", "最近几次提交", "工作区", "改动", "变更", "差异",
 		"分支", "状态", "日志", "进度", "待评审", "待审查", "评审列表", "评审状态",
+		"埋点", "耗时", "性能", "延迟", "指标", "数据", "统计", "报告", "结果", "瓶颈", "链路",
+		"代码", "文件", "目录", "配置", "报错", "错误", "异常", "问题", "原因", "实现", "逻辑",
+		"接口", "会话", "队列", "任务", "历史", "版本", "文档", "计划", "需求", "清单", "摘要", "详情",
+		"音色", "模型", "p90", "p95", "jsonl", "trace",
 	}
 	hasVerb := reReadOnlyEnVerb.MatchString(pLower)
 	if !hasVerb {

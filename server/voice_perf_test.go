@@ -491,3 +491,109 @@ func TestVoicePriorProposalGateAndClearDispatches(t *testing.T) {
 		t.Fatalf("session with prior assistant reply should pass prior proposal gate")
 	}
 }
+
+func TestVoicePendingDraftFastConfirmAndAtomicConsume(t *testing.T) {
+	shouldConfirm := []string{
+		"发",
+		"好的发",
+		"发吧",
+		"发了吧",
+		"确认发",
+		"确认发吧",
+		"可以发",
+		"可以发了",
+		"帮我发",
+		"帮我发吧",
+		"发给电脑",
+		"发给电脑吧",
+		"确认发送",
+		"直接发",
+		"发过去",
+		"确认执行",
+		"执行吧",
+		"没问题，直接发吧",
+		"发送，确认发送",
+	}
+	for _, s := range shouldConfirm {
+		if !isPendingDraftVoiceConfirm(s) {
+			t.Fatalf("expected pending-draft confirm to accept %q", s)
+		}
+	}
+	shouldReject := []string{
+		"能不能发",
+		"可不可以发",
+		"要发吗",
+		"不是确认发送",
+		"先修改一下再发",
+		"等一下再发",
+		"等等再发",
+		"帮我发个指令把表删了",
+		"把 git reset --hard 发给电脑执行吧",
+		"取消",
+		"算了不发了",
+	}
+	for _, s := range shouldReject {
+		if isPendingDraftVoiceConfirm(s) {
+			t.Fatalf("expected pending-draft confirm to reject %q", s)
+		}
+	}
+
+	vc := &voiceConciergeManager{
+		sessions:   make(map[string]*voiceSession),
+		dispatches: make(map[string]*voicePendingDispatch),
+	}
+	now := time.Now()
+	vc.dispatches["old"] = &voicePendingDispatch{
+		DispatchID:     "old",
+		VoiceSessionID: "vs_fast",
+		Prompt:         "older prompt",
+		ExpiresAt:      now.Add(2 * time.Minute),
+	}
+	vc.dispatches["new"] = &voicePendingDispatch{
+		DispatchID:     "new",
+		VoiceSessionID: "vs_fast",
+		Prompt:         "newest prompt",
+		ExpiresAt:      now.Add(4 * time.Minute),
+	}
+	got, ok := vc.consumeLatestActiveDispatchForSession("vs_fast")
+	if !ok || got.DispatchID != "new" {
+		t.Fatalf("expected newest draft 'new', got ok=%v id=%s", ok, got.DispatchID)
+	}
+	// Second consumption must fail atomically (older draft also purged).
+	if _, ok2 := vc.consumeLatestActiveDispatchForSession("vs_fast"); ok2 {
+		t.Fatalf("expected single-shot consumption to purge remaining session drafts")
+	}
+}
+
+func TestVoiceSafeReadOnlyDispatchWithSafetyDisclaimers(t *testing.T) {
+	shouldAllow := []string{
+		"只读查询最近几轮语音链路分段耗时埋点数据，不修改任何文件、不提交代码，汇总分段耗时表和 P90/P95 瓶颈",
+		"查看当前运行状态与主动推送耗时，不改代码",
+		"帮我排查一下首响延迟原因，只读分析不修改任何文件",
+		"查一下最近提交记录和当前分支状态",
+	}
+	for _, p := range shouldAllow {
+		if ok, reason := isSafeReadOnlyVoiceDispatch(p, "只读查询埋点与状态"); !ok {
+			t.Fatalf("expected safe read-only prompt to pass: %q (reason=%s)", p, reason)
+		}
+	}
+	shouldBlock := []string{
+		"只读查询，不修改任何文件但顺便删掉临时文件",
+		"查看日志，不提交代码但修改 auth.go",
+		"查看代码，改动一下 auth.go 配置",
+		"分析并改动 main.go 配置",
+		"查看日志，要不修改一下配置",
+		"查下服务状态，要不重启服务",
+		"看下目录，要不删除旧文件",
+		"查下报错，不得不修改 auth.go",
+		"查看 web.json 配置内容",
+		"查看 git status && rm -rf /tmp/x",
+		"排查报错原因并修复这个 bug",
+	}
+	for _, p := range shouldBlock {
+		if ok, _ := isSafeReadOnlyVoiceDispatch(p, "查询"); ok {
+			t.Fatalf("expected unsafe prompt to be blocked: %q", p)
+		}
+	}
+}
+
