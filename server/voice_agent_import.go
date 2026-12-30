@@ -147,7 +147,7 @@ func resolveAutoLightVoiceCandidates(
 	}
 
 	var cands []voiceRouteCandidate
-	seen := make(map[string]bool)
+	seen := make(map[string]int)
 	addCandidate := func(src string, cfg VoiceConfig, bonus int) {
 		if !cfg.Enabled || strings.TrimSpace(cfg.APIBase) == "" || strings.TrimSpace(cfg.Model) == "" {
 			return
@@ -166,15 +166,26 @@ func resolveAutoLightVoiceCandidates(
 		cfg.APIFormat = apiFmt
 		cfg.APIBaseHost = redactVoiceHostLabel(u)
 		dedupKey := apiFmt + "|" + strings.TrimRight(cfg.APIBase, "/") + "|" + cfg.Model
-		if seen[dedupKey] {
-			return
-		}
-		seen[dedupKey] = true
-		cands = append(cands, voiceRouteCandidate{
+		cand := voiceRouteCandidate{
 			Source: src,
 			Config: cfg,
 			Score:  scoreFastLightModel(cfg.Model) + bonus,
-		})
+		}
+		if prevIdx, exists := seen[dedupKey]; exists {
+			// If a higher-priority source (e.g. explicit voice_file +30) maps to the same model, upgrade it.
+			if cand.Score > cands[prevIdx].Score {
+				cands[prevIdx] = cand
+			}
+			return
+		}
+		seen[dedupKey] = len(cands)
+		cands = append(cands, cand)
+	}
+
+	if fallbackCfg.Enabled {
+		// Register user-imported/explicit voice.json first (+30) so it wins dedup & ranks above generic
+		// auto-discovered defaults while preserving agent:* candidates for seamless fallback.
+		addCandidate("voice_file", fallbackCfg, 30)
 	}
 
 	for idx, src := range order {
@@ -206,10 +217,6 @@ func resolveAutoLightVoiceCandidates(
 			Mode:      "auto",
 			AutoRoute: true,
 		}, bonus)
-	}
-
-	if fallbackCfg.Enabled {
-		addCandidate("voice_file", fallbackCfg, -5)
 	}
 
 	sort.SliceStable(cands, func(i, j int) bool {

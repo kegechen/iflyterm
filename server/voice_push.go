@@ -278,6 +278,7 @@ func (vc *voiceConciergeManager) handleVoiceEvents(w http.ResponseWriter, r *htt
 			return false
 		}
 		commit()
+		vc.invalidateFocusSnapshot(focusPID)
 		return true
 	}
 

@@ -708,7 +708,7 @@ class VoiceSessionService : Service() {
                 }
             }
             ACTION_CONFIRM_DISPATCH -> {
-                val enqueue = intent.getBooleanExtra(EXTRA_ENQUEUE_IF_BUSY, false)
+                val enqueue = intent.getBooleanExtra(EXTRA_ENQUEUE_IF_BUSY, true)
                 confirmPendingDispatchNow(enqueue)
             }
             ACTION_CANCEL_DISPATCH -> {

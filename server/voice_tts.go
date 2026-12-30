@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -31,10 +32,19 @@ const (
 	edgeTTSWSSBase            = "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1"
 	edgeTTSDefaultVoice       = "zh-CN-XiaoxiaoNeural"
 
-	edgeTTSMaxTextRunes  = 500
-	edgeTTSMaxAudioBytes = 2 * 1024 * 1024
-	edgeTTSTimeout       = 15 * time.Second
-	edgeTTSMaxConcurrent = 4
+	edgeTTSMaxTextRunes      = 500
+	edgeTTSMaxAudioBytes     = 2 * 1024 * 1024
+	edgeTTSTimeout           = 15 * time.Second
+	edgeTTSWarmAttemptBudget = 2200 * time.Millisecond
+	edgeTTSColdAttemptBudget = 8 * time.Second
+	edgeTTSMaxConcurrent     = 4
+	edgeTTSWarmConnMaxAge    = 9 * time.Second
+	edgeTTSWarmActiveWin     = 45 * time.Second
+	edgeTTSWarmFailCooldown  = 15 * time.Second
+	edgeTTSCacheMaxItems     = 64
+	edgeTTSCacheMaxBytes     = 8 * 1024 * 1024
+	edgeTTSCacheMaxRunes     = 80
+	edgeTTSCacheTTL          = 10 * time.Minute
 )
 
 type voiceTTSVoiceOption struct {
@@ -56,18 +66,251 @@ var (
 	reEdgePitchParam = regexp.MustCompile(`^[+-]\d{1,2}Hz$`)
 )
 
+type edgeTTSCacheEntry struct {
+	key       string
+	audio     []byte
+	expiresAt time.Time
+}
+
+type edgeTTSWarmConn struct {
+	conn      *websocket.Conn
+	createdAt time.Time
+	reaper    *time.Timer
+}
+
 type edgeTTSService struct {
 	mu           sync.Mutex
 	clockSkewSec float64
 	sem          chan struct{}
 	synthesizeFn func(ctx context.Context, text, voice, rate, pitch string) ([]byte, error)
 	perf         *voicePerfStore
+
+	cacheMu    sync.Mutex
+	cacheMap   map[string]*list.Element
+	cacheList  *list.List
+	cacheBytes int
+
+	warmMu         sync.Mutex
+	warmConn       *edgeTTSWarmConn
+	warmDialing    bool
+	warmClosed     bool
+	warmFailUntil  time.Time
+	lastActivityAt time.Time
+	disablePrewarm bool
 }
 
 func newEdgeTTSService() *edgeTTSService {
 	return &edgeTTSService{
-		sem: make(chan struct{}, edgeTTSMaxConcurrent),
+		sem:       make(chan struct{}, edgeTTSMaxConcurrent),
+		cacheMap:  make(map[string]*list.Element),
+		cacheList: list.New(),
 	}
+}
+
+func (s *edgeTTSService) cacheKey(text, voice, rate, pitch string) string {
+	return voice + "|" + rate + "|" + pitch + "|" + text
+}
+
+func (s *edgeTTSService) getCachedAudio(text, voice, rate, pitch string) ([]byte, bool) {
+	if s == nil || utf8.RuneCountInString(text) > edgeTTSCacheMaxRunes {
+		return nil, false
+	}
+	key := s.cacheKey(text, voice, rate, pitch)
+	now := time.Now()
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	if s.cacheMap == nil || s.cacheList == nil {
+		return nil, false
+	}
+	el, ok := s.cacheMap[key]
+	if !ok {
+		return nil, false
+	}
+	ent := el.Value.(*edgeTTSCacheEntry)
+	if now.After(ent.expiresAt) {
+		s.cacheList.Remove(el)
+		delete(s.cacheMap, key)
+		s.cacheBytes -= len(ent.audio)
+		return nil, false
+	}
+	s.cacheList.MoveToFront(el)
+	out := make([]byte, len(ent.audio))
+	copy(out, ent.audio)
+	return out, true
+}
+
+func (s *edgeTTSService) putCachedAudio(text, voice, rate, pitch string, audio []byte) {
+	if s == nil || len(audio) == 0 || len(audio) > 256*1024 || utf8.RuneCountInString(text) > edgeTTSCacheMaxRunes {
+		return
+	}
+	key := s.cacheKey(text, voice, rate, pitch)
+	cp := make([]byte, len(audio))
+	copy(cp, audio)
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	if s.cacheMap == nil {
+		s.cacheMap = make(map[string]*list.Element)
+	}
+	if s.cacheList == nil {
+		s.cacheList = list.New()
+	}
+	if el, ok := s.cacheMap[key]; ok {
+		ent := el.Value.(*edgeTTSCacheEntry)
+		s.cacheBytes -= len(ent.audio)
+		ent.audio = cp
+		ent.expiresAt = time.Now().Add(edgeTTSCacheTTL)
+		s.cacheBytes += len(cp)
+		s.cacheList.MoveToFront(el)
+	} else {
+		ent := &edgeTTSCacheEntry{
+			key:       key,
+			audio:     cp,
+			expiresAt: time.Now().Add(edgeTTSCacheTTL),
+		}
+		el := s.cacheList.PushFront(ent)
+		s.cacheMap[key] = el
+		s.cacheBytes += len(cp)
+	}
+	for s.cacheList.Len() > edgeTTSCacheMaxItems || s.cacheBytes > edgeTTSCacheMaxBytes {
+		back := s.cacheList.Back()
+		if back == nil {
+			break
+		}
+		evictEnt := back.Value.(*edgeTTSCacheEntry)
+		s.cacheList.Remove(back)
+		delete(s.cacheMap, evictEnt.key)
+		s.cacheBytes -= len(evictEnt.audio)
+	}
+}
+
+// Close releases any idle prewarmed standby WebSocket and stops its reaper timer.
+func (s *edgeTTSService) Close() {
+	if s == nil {
+		return
+	}
+	s.warmMu.Lock()
+	s.warmClosed = true
+	wc := s.warmConn
+	s.warmConn = nil
+	s.warmMu.Unlock()
+	if wc != nil {
+		if wc.reaper != nil {
+			wc.reaper.Stop()
+		}
+		if wc.conn != nil {
+			_ = wc.conn.CloseNow()
+		}
+	}
+}
+
+// PrewarmAsync dials a single standby Edge TTS WebSocket (pure TCP+TLS+WS handshake only;
+// speech.config + ssml are pipelined together in synthesizeOnce) in the background so the
+// next spoken sentence skips ~550ms of connection setup.
+func (s *edgeTTSService) PrewarmAsync() {
+	if s == nil || s.synthesizeFn != nil {
+		return
+	}
+	now := time.Now()
+	s.warmMu.Lock()
+	if s.warmClosed || s.disablePrewarm {
+		s.warmMu.Unlock()
+		return
+	}
+	s.lastActivityAt = now
+	if s.warmDialing || now.Before(s.warmFailUntil) {
+		s.warmMu.Unlock()
+		return
+	}
+	var stale *edgeTTSWarmConn
+	if s.warmConn != nil {
+		if now.Sub(s.warmConn.createdAt) < edgeTTSWarmConnMaxAge {
+			s.warmMu.Unlock()
+			return
+		}
+		stale = s.warmConn
+		s.warmConn = nil
+	}
+	s.warmDialing = true
+	s.warmMu.Unlock()
+	if stale != nil {
+		if stale.reaper != nil {
+			stale.reaper.Stop()
+		}
+		if stale.conn != nil {
+			_ = stale.conn.CloseNow()
+		}
+	}
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		conn, resp, err := s.dialEdgeTTSConn(ctx)
+		cancel()
+		if err != nil {
+			if resp != nil && resp.StatusCode == http.StatusForbidden {
+				s.adjustClockSkewFromResp(resp)
+			}
+			s.warmMu.Lock()
+			s.warmDialing = false
+			s.warmFailUntil = time.Now().Add(edgeTTSWarmFailCooldown)
+			s.warmMu.Unlock()
+			return
+		}
+		s.warmMu.Lock()
+		s.warmDialing = false
+		if s.warmClosed || s.disablePrewarm || time.Since(s.lastActivityAt) > edgeTTSWarmActiveWin {
+			s.warmMu.Unlock()
+			_ = conn.CloseNow()
+			return
+		}
+		wc := &edgeTTSWarmConn{conn: conn, createdAt: time.Now()}
+		old := s.warmConn
+		s.warmConn = wc
+		wc.reaper = time.AfterFunc(edgeTTSWarmConnMaxAge+2*time.Second, func() {
+			s.warmMu.Lock()
+			if s.warmConn == wc {
+				s.warmConn = nil
+				s.warmMu.Unlock()
+				_ = wc.conn.CloseNow()
+				return
+			}
+			s.warmMu.Unlock()
+		})
+		s.warmMu.Unlock()
+		if old != nil {
+			if old.reaper != nil {
+				old.reaper.Stop()
+			}
+			if old.conn != nil {
+				_ = old.conn.CloseNow()
+			}
+		}
+	}()
+}
+
+func (s *edgeTTSService) takeWarmConn() *websocket.Conn {
+	if s == nil {
+		return nil
+	}
+	now := time.Now()
+	s.warmMu.Lock()
+	s.lastActivityAt = now
+	wc := s.warmConn
+	s.warmConn = nil
+	s.warmMu.Unlock()
+	if wc == nil {
+		return nil
+	}
+	if wc.reaper != nil {
+		wc.reaper.Stop()
+	}
+	if wc.conn == nil {
+		return nil
+	}
+	if now.Sub(wc.createdAt) >= edgeTTSWarmConnMaxAge {
+		_ = wc.conn.CloseNow()
+		return nil
+	}
+	return wc.conn
 }
 
 func isAllowedEdgeVoice(voice string) bool {
@@ -158,6 +401,22 @@ func (s *edgeTTSService) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	rate := normalizeEdgeTTSRate(req.Rate)
 	pitch := normalizeEdgeTTSPitch(req.Pitch)
 
+	// Fast-path short-phrase LRU cache hit bypasses concurrency semaphore for 0ms receipt delivery.
+	if s.synthesizeFn == nil {
+		if cached, hit := s.getCachedAudio(cleanText, voice, rate, pitch); hit {
+			s.PrewarmAsync()
+			if traceID != "" {
+				s.perf.RecordServerTTS(traceID, time.Since(perfStart).Milliseconds(), len(cached), "")
+			}
+			w.Header().Set("Content-Type", "audio/mpeg")
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(cached)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(cached)
+			return
+		}
+	}
+
 	waitTimer := time.NewTimer(3 * time.Second)
 	defer waitTimer.Stop()
 	select {
@@ -182,6 +441,9 @@ func (s *edgeTTSService) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		audio, err = s.synthesizeFn(ctx, cleanText, voice, rate, pitch)
 	} else {
 		audio, err = s.synthesize(ctx, cleanText, voice, rate, pitch)
+		if err == nil && len(audio) > 0 {
+			s.putCachedAudio(cleanText, voice, rate, pitch, audio)
+		}
 	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -247,18 +509,22 @@ func (s *edgeTTSService) synthesize(ctx context.Context, text, voice, rate, pitc
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		audio, resp, err := s.synthesizeOnce(ctx, text, voice, rate, pitch)
+		audio, resp, usedWarm, err := s.synthesizeOnce(ctx, text, voice, rate, pitch)
 		if err == nil {
 			return audio, nil
 		}
 		lastErr = err
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 		if resp != nil && resp.StatusCode == http.StatusForbidden {
 			s.adjustClockSkewFromResp(resp)
 		}
 		if attempt+1 < maxAttempts {
+			// If a prewarmed socket went stale/timed out, immediately retry on a fresh dial with zero backoff.
+			if usedWarm {
+				continue
+			}
 			timer := time.NewTimer(250 * time.Millisecond)
 			select {
 			case <-ctx.Done():
@@ -271,7 +537,7 @@ func (s *edgeTTSService) synthesize(ctx context.Context, text, voice, rate, pitc
 	return nil, lastErr
 }
 
-func (s *edgeTTSService) synthesizeOnce(ctx context.Context, text, voice, rate, pitch string) ([]byte, *http.Response, error) {
+func (s *edgeTTSService) dialEdgeTTSConn(ctx context.Context) (*websocket.Conn, *http.Response, error) {
 	connID := edgeRandomHex(16)
 	muid := strings.ToUpper(edgeRandomHex(16))
 	gec := generateEdgeSecMSGECv2(s.currentUnixSeconds())
@@ -306,8 +572,38 @@ func (s *edgeTTSService) synthesizeOnce(ctx context.Context, text, voice, rate, 
 		}
 		return nil, resp, err
 	}
-	defer conn.CloseNow()
 	conn.SetReadLimit(edgeTTSMaxAudioBytes + 64*1024)
+	// Do NOT send speech.config during prewarm: Edge TTS nodes may silently drop subsequent
+	// SSML frames if a connection sits idle after speech.config. We pipeline speech.config + ssml
+	// back-to-back in synthesizeOnce with zero extra RTT while still saving ~550ms TCP+TLS+WS dial.
+	return conn, nil, nil
+}
+
+func (s *edgeTTSService) synthesizeOnce(ctx context.Context, text, voice, rate, pitch string) ([]byte, *http.Response, bool, error) {
+	conn := s.takeWarmConn()
+	usedWarm := conn != nil
+	attemptCtx, cancelAttempt := context.WithTimeout(ctx, edgeTTSColdAttemptBudget)
+	defer cancelAttempt()
+
+	if conn == nil {
+		var resp *http.Response
+		var err error
+		conn, resp, err = s.dialEdgeTTSConn(attemptCtx)
+		if err != nil {
+			return nil, resp, false, err
+		}
+	}
+	defer conn.CloseNow()
+
+	// For prewarmed sockets, enforce the tight 2.2s budget ONLY on frame writes + first server frame;
+	// once the first frame arrives, immediately switch back to the full 8s attemptCtx so long 90-300 char
+	// utterances are never truncated mid-stream.
+	writeAndFirstCtx := attemptCtx
+	var cancelFirst context.CancelFunc
+	if usedWarm {
+		writeAndFirstCtx, cancelFirst = context.WithTimeout(attemptCtx, edgeTTSWarmAttemptBudget)
+		defer cancelFirst()
+	}
 
 	tsStr := edgeDateToString(time.Unix(int64(s.currentUnixSeconds()), 0).UTC())
 	cfgMsg := fmt.Sprintf(
@@ -315,8 +611,11 @@ func (s *edgeTTSService) synthesizeOnce(ctx context.Context, text, voice, rate, 
 			`{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}`+"\r\n",
 		tsStr,
 	)
-	if err := conn.Write(ctx, websocket.MessageText, []byte(cfgMsg)); err != nil {
-		return nil, nil, err
+	if err := conn.Write(writeAndFirstCtx, websocket.MessageText, []byte(cfgMsg)); err != nil {
+		if usedWarm {
+			return nil, nil, true, fmt.Errorf("warm edge tts config write failed: %w", err)
+		}
+		return nil, nil, false, err
 	}
 
 	reqID := edgeRandomHex(16)
@@ -330,18 +629,35 @@ func (s *edgeTTSService) synthesizeOnce(ctx context.Context, text, voice, rate, 
 		"X-RequestId:%s\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:%sZ\r\nPath:ssml\r\n\r\n%s",
 		reqID, tsStr, ssml,
 	)
-	if err := conn.Write(ctx, websocket.MessageText, []byte(ssmlMsg)); err != nil {
-		return nil, nil, err
+	if err := conn.Write(writeAndFirstCtx, websocket.MessageText, []byte(ssmlMsg)); err != nil {
+		if usedWarm {
+			return nil, nil, true, fmt.Errorf("warm edge tts conn write failed: %w", err)
+		}
+		return nil, nil, false, err
 	}
+	// Replenish one standby WS only after SSML write succeeded.
+	s.PrewarmAsync()
 
 	var audioBuf bytes.Buffer
+	gotFirstFrame := false
 	for {
-		msgType, data, rerr := conn.Read(ctx)
+		readCtx := attemptCtx
+		if usedWarm && !gotFirstFrame {
+			readCtx = writeAndFirstCtx
+		}
+		msgType, data, rerr := conn.Read(readCtx)
 		if rerr != nil {
 			if audioBuf.Len() > 0 && websocket.CloseStatus(rerr) == websocket.StatusNormalClosure {
 				break
 			}
-			return nil, nil, rerr
+			return nil, nil, usedWarm, rerr
+		}
+		if !gotFirstFrame {
+			gotFirstFrame = true
+			if cancelFirst != nil {
+				cancelFirst()
+				cancelFirst = nil
+			}
 		}
 		if msgType == websocket.MessageText {
 			hdrs := parseEdgeFrameHeaders(data, false)
@@ -365,16 +681,16 @@ func (s *edgeTTSService) synthesizeOnce(ctx context.Context, text, voice, rate, 
 				continue
 			}
 			if audioBuf.Len()+len(payload) > edgeTTSMaxAudioBytes {
-				return nil, nil, errors.New("tts audio exceeded limit")
+				return nil, nil, usedWarm, errors.New("tts audio exceeded limit")
 			}
 			audioBuf.Write(payload)
 		}
 	}
 	_ = conn.Close(websocket.StatusNormalClosure, "")
 	if audioBuf.Len() == 0 {
-		return nil, nil, errors.New("edge tts returned no audio")
+		return nil, nil, usedWarm, errors.New("edge tts returned no audio")
 	}
-	return audioBuf.Bytes(), nil, nil
+	return audioBuf.Bytes(), nil, usedWarm, nil
 }
 
 func parseEdgeFrameHeaders(raw []byte, headerOnly bool) map[string]string {
