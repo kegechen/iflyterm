@@ -42,7 +42,9 @@ import io.qzz.ifly.agychat.R
 import io.qzz.ifly.agychat.data.DiagLogStore
 import io.qzz.ifly.agychat.data.SoundEffectManager
 import io.qzz.ifly.agychat.data.VoiceChatStreamListener
+import io.qzz.ifly.agychat.data.VoiceMainReplyEvent
 import io.qzz.ifly.agychat.data.VoicePendingDispatch
+import io.qzz.ifly.agychat.data.VoicePushEventListener
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -399,6 +401,16 @@ class VoiceSessionService : Service() {
 
     @Volatile
     private var activeSseCall: Call? = null
+    private val pushStreamLock = Any()
+    private val pushStreamGen = AtomicLong(0L)
+    @Volatile
+    private var pushEventsCall: Call? = null
+    private var pushReconnectJob: Job? = null
+    @Volatile
+    private var pushStreamConnected: Boolean = false
+    private val pushQueueLock = Any()
+    private val announcedPushKeys = LinkedHashSet<String>()
+    private val pendingPushQueue = ArrayDeque<VoiceMainReplyEvent>()
     private var revokeCountdownJob: Job? = null
     private var voiceSessionId: String = "v_" + UUID.randomUUID().toString().replace("-", "").take(12)
     private var currentMode: String = "brainstorm"
@@ -605,9 +617,14 @@ class VoiceSessionService : Service() {
 
         if (_state.value.running) {
             if (switchedSession) {
+                stopVoicePushStream()
                 interruptPlaybackAndUpstream()
                 cancelRevokeCountdown()
                 resetAssistantTurnTracking(clearPendingInterrupted = true)
+                synchronized(pushQueueLock) {
+                    announcedPushKeys.clear()
+                    pendingPushQueue.clear()
+                }
                 updateState {
                     it.copy(
                         assistantName = assistantName,
@@ -638,6 +655,9 @@ class VoiceSessionService : Service() {
                             engineMode = engineMode,
                             hostTag = startTag
                         )
+                    }
+                    if (_state.value.running && !stopping.get() && !hangingUp.get()) {
+                        startVoicePushStream()
                     }
                 }
             } else {
@@ -755,6 +775,8 @@ class VoiceSessionService : Service() {
                     )
                 }
                 updateNotification("聆听中 · 麦克风收音中")
+                startVoicePushStream()
+                drainNextPendingPushIfIdle()
             } catch (t: Throwable) {
                 if (!isActive || stopping.get()) {
                     runCatching { created?.release() }
@@ -805,6 +827,9 @@ class VoiceSessionService : Service() {
                 )
             }
             updateNotification(hint)
+            if (nextPhase == Phase.LISTENING) {
+                drainNextPendingPushIfIdle()
+            }
         } else {
             engine?.resetUtterance()
             latestPartial = ""
@@ -831,6 +856,9 @@ class VoiceSessionService : Service() {
 
     private fun handleAnnounceEvent(spoken: String) {
         if (hangingUp.get() || stopping.get() || !_state.value.running) return
+        // When the PC server's active /api/voice/events push channel is connected, it delivers
+        // rich 2-3 sentence spoken summaries directly; skip generic canned SessionNotifier lines to avoid double-speaking.
+        if (pushStreamConnected) return
         val cur = _state.value.phase
         // Never interrupt an active dialogue turn OR cut off the user mid-utterance;
         // proactively speak when idle/listening (including when uplink mic is muted!).
@@ -846,6 +874,186 @@ class VoiceSessionService : Service() {
         }
         updateNotification(if (micMutedFlag) "主动汇报（麦已静音）" else "主动汇报中...")
         speakQuickPrompt(spoken)
+    }
+
+    private fun startVoicePushStream(backoffMs: Long = 0L) {
+        val sid = voiceSessionId
+        val pid = focusWtPid
+        val hId = boundHostId
+        val hEpoch = boundHostEpoch
+        if (sid.isBlank() || pid <= 0L || hId.isBlank() || stopping.get() || hangingUp.get()) return
+        val gen = pushStreamGen.incrementAndGet()
+        synchronized(pushStreamLock) {
+            pushReconnectJob?.cancel()
+            pushReconnectJob = null
+            runCatching { pushEventsCall?.cancel() }
+            pushEventsCall = null
+            pushStreamConnected = false
+        }
+        val job = serviceScope.launch(Dispatchers.IO) {
+            if (backoffMs > 0L) delay(backoffMs)
+            if (!isActive || gen != pushStreamGen.get() || stopping.get() || hangingUp.get() || !_state.value.running) return@launch
+            if (voiceSessionId != sid || focusWtPid != pid || boundHostId != hId) return@launch
+            val tag = io.qzz.ifly.agychat.HostTag(hId, hEpoch)
+            val everConnected = AtomicBoolean(false)
+            val call = runCatching {
+                AgyChatApp.instance.api.subscribeVoiceEvents(
+                    voiceSessionId = sid,
+                    focusWtPid = pid,
+                    hostTag = tag,
+                    listener = object : VoicePushEventListener {
+                        override fun onReady() {
+                            if (gen != pushStreamGen.get() || stopping.get() || hangingUp.get() || voiceSessionId != sid) return
+                            everConnected.set(true)
+                            pushStreamConnected = true
+                            DiagLogStore.log("Voice", "active push stream connected sid=$sid pid=$pid")
+                        }
+
+                        override fun onMainReply(event: VoiceMainReplyEvent) {
+                            if (gen != pushStreamGen.get() || stopping.get() || hangingUp.get() || voiceSessionId != sid) return
+                            handleIncomingMainReplyPush(event)
+                        }
+
+                        override fun onError(message: String, httpCode: Int) {
+                            if (gen != pushStreamGen.get()) return
+                            pushStreamConnected = false
+                            if (stopping.get() || hangingUp.get() || !_state.value.running || voiceSessionId != sid) return
+                            if (httpCode == 404 || httpCode == 405) {
+                                // Older PC daemon without /api/voice/events: fall back cleanly to SessionNotifier.
+                                DiagLogStore.log("Voice", "active push endpoint unavailable (HTTP $httpCode), using fallback")
+                                return
+                            }
+                            val nextDelay = when {
+                                everConnected.get() || backoffMs <= 0L -> 2000L
+                                backoffMs < 5000L -> 5000L
+                                else -> 10_000L
+                            }
+                            DiagLogStore.log("Voice", "push stream closed ($message), reconnecting in ${nextDelay}ms")
+                            startVoicePushStream(backoffMs = nextDelay)
+                        }
+                    }
+                )
+            }.getOrNull()
+            val shouldCancelOrphan = synchronized(pushStreamLock) {
+                if (gen != pushStreamGen.get() || stopping.get() || hangingUp.get() || !_state.value.running) {
+                    true
+                } else {
+                    pushEventsCall = call
+                    false
+                }
+            }
+            if (shouldCancelOrphan) {
+                runCatching { call?.cancel() }
+            }
+        }
+        synchronized(pushStreamLock) {
+            if (gen == pushStreamGen.get()) {
+                pushReconnectJob = job
+            } else {
+                job.cancel()
+            }
+        }
+    }
+
+    private fun stopVoicePushStream() {
+        pushStreamGen.incrementAndGet()
+        val oldCall: Call?
+        synchronized(pushStreamLock) {
+            pushStreamConnected = false
+            pushReconnectJob?.cancel()
+            pushReconnectJob = null
+            oldCall = pushEventsCall
+            pushEventsCall = null
+        }
+        runCatching { oldCall?.cancel() }
+    }
+
+    private fun handleIncomingMainReplyPush(event: VoiceMainReplyEvent) {
+        val shouldSpeakNow = synchronized(pushQueueLock) {
+            if (event.messageKey in announcedPushKeys) {
+                return
+            }
+            if (announcedPushKeys.size >= 64) {
+                announcedPushKeys.clear()
+            }
+            announcedPushKeys.add(event.messageKey)
+            val curPhase = _state.value.phase
+            val busy = curPhase == Phase.INITIALIZING ||
+                curPhase == Phase.THINKING ||
+                curPhase == Phase.SPEAKING ||
+                curPhase == Phase.BUFFERING_SEND ||
+                curPhase == Phase.HANGING_UP ||
+                (!micMutedFlag && latestPartial.isNotBlank())
+            if (busy) {
+                if (pendingPushQueue.size >= 4) pendingPushQueue.removeFirst()
+                pendingPushQueue.addLast(event)
+                false
+            } else {
+                true
+            }
+        }
+        if (shouldSpeakNow) {
+            speakMainReplyPush(event)
+        }
+    }
+
+    private fun drainNextPendingPushIfIdle(): Boolean {
+        if (hangingUp.get() || stopping.get() || !_state.value.running) return false
+        if (!micMutedFlag && latestPartial.isNotBlank()) return false
+        val next = synchronized(pushQueueLock) {
+            if (pendingPushQueue.isEmpty()) null else pendingPushQueue.removeFirst()
+        } ?: return false
+        speakMainReplyPush(next)
+        return true
+    }
+
+    private fun speakMainReplyPush(event: VoiceMainReplyEvent) {
+        if (hangingUp.get() || stopping.get() || !_state.value.running) return
+        val summary = event.spokenSummary.trim()
+        if (summary.isEmpty()) return
+        lastVoiceActivityAtMs = System.currentTimeMillis()
+        val entryId = "push_${event.messageKey.takeLast(12)}"
+        DiagLogStore.log(
+            "Voice",
+            "broadcasting main_reply key=${event.messageKey} pid=${event.wtPid} fromDispatch=${event.fromVoiceDispatch} decision=${event.hasDecision} chars=${summary.length}"
+        )
+        stopPlaybackOnly()
+        synchronized(bargeInLock) {
+            currentAssistantEntryId = entryId
+            currentAssistantTurnId = "" // Do not overwrite previous user-initiated turn_id on barge-in.
+            currentAssistantPlayedText = ""
+        }
+        upsertAssistantEntry(entryId, "📢 $summary")
+        val assistantName = _state.value.assistantName.ifBlank { VoiceModelPluginStore.getAssistantName(this) }
+        val speakHint = when {
+            micMutedFlag -> "$assistantName 汇报主会话（麦已静音）"
+            event.hasDecision -> "$assistantName 汇报待拍板事项（开口可打断）"
+            else -> "$assistantName 汇报主会话进展（开口可打断）"
+        }
+        updateState {
+            it.copy(
+                phase = Phase.SPEAKING,
+                statusHint = speakHint
+            )
+        }
+        updateNotification(if (micMutedFlag) "汇报中（麦已静音）" else "$assistantName 汇报主会话进展...")
+
+        val gen = synchronized(ttsLock) {
+            sseTurnDone.set(true)
+            ttsGeneration.get()
+        }
+        val chunker = SpokenSentenceChunker()
+        val chunks = ArrayList<String>()
+        chunks.addAll(chunker.push(summary))
+        val tail = chunker.flush()
+        if (tail.isNotEmpty()) chunks.add(tail)
+        var enqueuedAny = false
+        for (c in chunks) {
+            if (enqueueTtsSentence(c, gen)) enqueuedAny = true
+        }
+        if (!enqueuedAny) {
+            enterListeningAfterTurn()
+        }
     }
 
     private fun startIdleBatteryWatchdog() {
@@ -1367,6 +1575,7 @@ class VoiceSessionService : Service() {
             if (!hangingUp.get()) {
                 updateState { it.copy(phase = Phase.LISTENING) }
             }
+            drainNextPendingPushIfIdle()
             return
         }
 
@@ -1405,6 +1614,7 @@ class VoiceSessionService : Service() {
         ) {
             DiagLogStore.log("Voice", "filtered navigation prompt: ${finalText.take(40)}")
             updateState { it.copy(phase = Phase.LISTENING, statusHint = "已过滤导航播报") }
+            drainNextPendingPushIfIdle()
             return
         }
         if (navMode == VoiceModelPluginStore.NAV_FILTER_WAKE_WORD &&
@@ -1412,6 +1622,7 @@ class VoiceSessionService : Service() {
         ) {
             DiagLogStore.log("Voice", "driving wake-word gate ignored: ${finalText.take(40)}")
             updateState { it.copy(phase = Phase.LISTENING, statusHint = "驾驶严控：请带「$assistantName」开口") }
+            drainNextPendingPushIfIdle()
             return
         }
 
@@ -2190,6 +2401,9 @@ class VoiceSessionService : Service() {
         resetAssistantTurnTracking(clearPendingInterrupted = false)
         lastVoiceActivityAtMs = System.currentTimeMillis()
         echoGuardUntilMs = System.currentTimeMillis() + 450L
+        if (drainNextPendingPushIfIdle()) {
+            return
+        }
         DiagLogStore.log("Voice", "enterListeningAfterTurn micMuted=$micMutedFlag")
         updateState {
             it.copy(
@@ -2555,6 +2769,11 @@ class VoiceSessionService : Service() {
         idleWatchdogJob = null
         identitySyncJob?.cancel()
         identitySyncJob = null
+        stopVoicePushStream()
+        synchronized(pushQueueLock) {
+            announcedPushKeys.clear()
+            pendingPushQueue.clear()
+        }
         initJob?.cancel()
         initJob = null
         recording.set(false)

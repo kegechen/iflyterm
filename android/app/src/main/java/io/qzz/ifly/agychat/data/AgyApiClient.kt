@@ -82,6 +82,24 @@ data class VoiceConfirmResult(
     val targetState: String
 )
 
+data class VoiceMainReplyEvent(
+    val messageKey: String,
+    val wtPid: Long,
+    val conversationId: String,
+    val runState: String,
+    val stateReason: String,
+    val fromVoiceDispatch: Boolean,
+    val hasDecision: Boolean,
+    val hasMoreDetails: Boolean,
+    val spokenSummary: String
+)
+
+interface VoicePushEventListener {
+    fun onReady() {}
+    fun onMainReply(event: VoiceMainReplyEvent) {}
+    fun onError(message: String, httpCode: Int = 0) {}
+}
+
 interface VoiceChatStreamListener {
     fun onMeta(voiceSessionId: String, turnId: String, replayed: Boolean) {}
     fun onEngineInfo(engineMode: String, model: String, routeSource: String) {}
@@ -1472,6 +1490,95 @@ class AgyApiClient(
             .post(body.toString().toRequestBody(jsonMedia))
             .build()
         client.newCall(req).execute().use { /* best-effort live identity sync */ }
+    }
+
+    /**
+     * Opens a persistent SSE channel against GET /api/voice/events so the bound main session
+     * actively pushes concise spoken summaries to 9527 whenever a new reply finishes.
+     */
+    fun subscribeVoiceEvents(
+        voiceSessionId: String,
+        focusWtPid: Long,
+        hostTag: HostTag = hostTagProvider(),
+        listener: VoicePushEventListener
+    ): Call {
+        val base = requireBaseUrl()
+        val encSid = URLEncoder.encode(voiceSessionId, "UTF-8")
+        val req = newReq("$base/api/voice/events?session_id=$encSid&focus_wt_pid=$focusWtPid", hostTag)
+            .header("Accept", "text/event-stream")
+            .header("Accept-Encoding", "identity")
+            .get()
+            .build()
+        val call = voiceSseClient.newCall(req)
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (!call.isCanceled()) {
+                    listener.onError(e.message ?: "推送连接断开")
+                }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    if (!resp.isSuccessful) {
+                        listener.onError("HTTP ${resp.code}", resp.code)
+                        return
+                    }
+                    val source = resp.body?.source() ?: run {
+                        listener.onError("空推送流")
+                        return
+                    }
+                    var currentEvent = ""
+                    try {
+                        while (!call.isCanceled() && !source.exhausted()) {
+                            val line = source.readUtf8Line() ?: break
+                            if (line.isEmpty()) {
+                                currentEvent = ""
+                                continue
+                            }
+                            if (line.startsWith(":")) continue
+                            if (line.startsWith("event:")) {
+                                currentEvent = line.removePrefix("event:").trim()
+                                continue
+                            }
+                            if (line.startsWith("data:")) {
+                                val data = line.removePrefix("data:").trim()
+                                val obj = runCatching { JSONObject(data) }.getOrNull() ?: continue
+                                when (currentEvent) {
+                                    "ready" -> listener.onReady()
+                                    "main_reply" -> {
+                                        val summary = obj.optString("spoken_summary", "").trim()
+                                        val key = obj.optString("message_key", "").trim()
+                                        if (summary.isNotEmpty() && key.isNotEmpty()) {
+                                            listener.onMainReply(
+                                                VoiceMainReplyEvent(
+                                                    messageKey = key,
+                                                    wtPid = obj.optLong("wt_pid", focusWtPid),
+                                                    conversationId = obj.optString("conversation_id", ""),
+                                                    runState = obj.optString("run_state", "idle"),
+                                                    stateReason = obj.optString("state_reason", ""),
+                                                    fromVoiceDispatch = obj.optBoolean("from_voice_dispatch", false),
+                                                    hasDecision = obj.optBoolean("has_decision", false),
+                                                    hasMoreDetails = obj.optBoolean("has_more_details", false),
+                                                    spokenSummary = summary
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (!call.isCanceled()) {
+                            listener.onError("推送流已结束")
+                        }
+                    } catch (e: IOException) {
+                        if (!call.isCanceled()) {
+                            listener.onError(e.message ?: "推送流中断")
+                        }
+                    }
+                }
+            }
+        })
+        return call
     }
 
     /**

@@ -577,20 +577,25 @@ type voiceRuntimeIdentity struct {
 }
 
 type voiceSession struct {
-	ID                  string
-	TargetWTPID         uint32
-	TargetProvider      string
-	EngineMode          string // "light_http" | "agy_subagent"
-	AssistantName       string
-	TTSVoice            string
-	TTSVoiceLabel       string
-	PendingIdentityNote string
-	Candidates          []voiceRouteCandidate
-	ActiveCandIdx       int
-	Messages            []voiceMessage
-	LastAssistantTurnID string
-	subagentBridge      *voiceSubagentBridge
-	UpdatedAt           time.Time
+	ID                     string
+	TargetWTPID            uint32
+	TargetProvider         string
+	EngineMode             string // "light_http" | "agy_subagent"
+	AssistantName          string
+	TTSVoice               string
+	TTSVoiceLabel          string
+	PendingIdentityNote    string
+	Candidates             []voiceRouteCandidate
+	ActiveCandIdx          int
+	Messages               []voiceMessage
+	LastAssistantTurnID    string
+	WatermarkSeeded        bool
+	LastNotifiedReplyKey   string
+	AnnouncedReplyKeys     map[string]struct{}
+	PendingDispatchedWatch bool
+	eventsStopCh           chan struct{}
+	subagentBridge         *voiceSubagentBridge
+	UpdatedAt              time.Time
 }
 
 type voicePendingDispatch struct {
@@ -639,6 +644,7 @@ type voiceConciergeManager struct {
 	sem                chan struct{}
 	nowFn              func() time.Time
 	pingInterval       time.Duration
+	pushPollInterval   time.Duration
 	skipIPCheckForTest bool
 
 	// Testable seams for session/transcript/queue/route lookup.
@@ -690,13 +696,21 @@ func (vc *voiceConciergeManager) SetLocalLoopbackURL(u string) {
 func (vc *voiceConciergeManager) CloseAllSubagentBridges() {
 	vc.mu.Lock()
 	var toClose []*voiceSubagentBridge
+	var stopChs []chan struct{}
 	for _, s := range vc.sessions {
 		if s.subagentBridge != nil {
 			toClose = append(toClose, s.subagentBridge)
 			s.subagentBridge = nil
 		}
+		if s.eventsStopCh != nil {
+			stopChs = append(stopChs, s.eventsStopCh)
+			s.eventsStopCh = nil
+		}
 	}
 	vc.mu.Unlock()
+	for _, ch := range stopChs {
+		close(ch)
+	}
 	for _, b := range toClose {
 		b.Close()
 	}
@@ -1061,6 +1075,9 @@ func (vc *voiceConciergeManager) registerRoutes(
 		subagentBootstrapped := false
 		vc.setSessionEngineMode(sid, engineMode)
 		idName, idVoice, idVoiceLabel, _, _ := vc.syncSessionIdentity(sid, req.AssistantName, req.TTSVoice, req.TTSVoiceLabel, false, true)
+		if req.FocusWTPID > 0 {
+			vc.seedSessionReplyWatermark(sid, req.FocusWTPID)
+		}
 		if engineMode == voiceEngineAgySubagent && strings.EqualFold(targetProv, "agy") && req.FocusWTPID > 0 {
 			subagentBootstrapped = vc.ensureAndBootstrapSubagentBridge(sid, req.FocusWTPID, req.Mode, idName)
 		}
@@ -1249,10 +1266,13 @@ func (vc *voiceConciergeManager) registerRoutes(
 			return
 		}
 		var closedBridge *voiceSubagentBridge
+		var stopEventsCh chan struct{}
 		vc.mu.Lock()
 		if s, ok := vc.sessions[sid]; ok {
 			closedBridge = s.subagentBridge
 			s.subagentBridge = nil
+			stopEventsCh = s.eventsStopCh
+			s.eventsStopCh = nil
 		}
 		delete(vc.sessions, sid)
 		for k, d := range vc.dispatches {
@@ -1267,6 +1287,9 @@ func (vc *voiceConciergeManager) registerRoutes(
 			}
 		}
 		vc.mu.Unlock()
+		if stopEventsCh != nil {
+			close(stopEventsCh)
+		}
 		if closedBridge != nil {
 			closedBridge.Close()
 		}
@@ -1294,6 +1317,13 @@ func (vc *voiceConciergeManager) registerRoutes(
 			return
 		}
 		vc.tts.handleHTTP(w, r)
+	})
+
+	mux.HandleFunc("/api/voice/events", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		vc.handleVoiceEvents(w, r)
 	})
 
 	vc.registerSubagentBridgeRoutes(mux)
@@ -1946,6 +1976,7 @@ func (vc *voiceConciergeManager) handleDispatchConfirm(w http.ResponseWriter, r 
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
+	vc.markSessionPendingDispatchReply(snapshot.VoiceSessionID)
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -2549,6 +2580,7 @@ func (vc *voiceConciergeManager) toolProposeDispatchWithPolicy(
 			deliveryMode, derr := vc.executeConfirmedDispatch(dispCtx, snap, runState, true)
 			cancel()
 			if derr == nil {
+				vc.markSessionPendingDispatchReply(voiceSessionID)
 				autoEv := &voiceAutoDispatchEvent{
 					DispatchID:   dispatchID,
 					TargetWTPID:  tab.WTPID,
@@ -3321,38 +3353,40 @@ func newSSEWriter(w http.ResponseWriter) *sseWriter {
 	return &sseWriter{w: w, flusher: flusher}
 }
 
-func (s *sseWriter) writeEvent(event string, payload any) {
+func (s *sseWriter) writeEvent(event string, payload any) bool {
 	b, err := json.Marshal(payload)
 	if err != nil {
-		return
+		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return
+		return false
 	}
 	if _, err := fmt.Fprintf(s.w, "event: %s\ndata: %s\n\n", event, string(b)); err != nil {
 		s.closed = true
-		return
+		return false
 	}
 	if s.flusher != nil {
 		s.flusher.Flush()
 	}
+	return true
 }
 
-func (s *sseWriter) writePing() {
+func (s *sseWriter) writePing() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return
+		return false
 	}
 	if _, err := io.WriteString(s.w, ": ping\n\n"); err != nil {
 		s.closed = true
-		return
+		return false
 	}
 	if s.flusher != nil {
 		s.flusher.Flush()
 	}
+	return true
 }
 
 func (vc *voiceConciergeManager) snapshotSessionMessages(sid string) []voiceMessage {
@@ -3451,6 +3485,10 @@ func (vc *voiceConciergeManager) pruneIdleSessionsLocked() {
 	cutoff := vc.now().Add(-voiceSessionIdleTTL)
 	for k, s := range vc.sessions {
 		if s.UpdatedAt.Before(cutoff) {
+			if s.eventsStopCh != nil {
+				close(s.eventsStopCh)
+				s.eventsStopCh = nil
+			}
 			if s.subagentBridge != nil {
 				b := s.subagentBridge
 				s.subagentBridge = nil
@@ -3471,10 +3509,16 @@ func (vc *voiceConciergeManager) evictOldestSessionLocked() {
 		}
 	}
 	if oldestKey != "" {
-		if s := vc.sessions[oldestKey]; s != nil && s.subagentBridge != nil {
-			b := s.subagentBridge
-			s.subagentBridge = nil
-			go b.Close()
+		if s := vc.sessions[oldestKey]; s != nil {
+			if s.eventsStopCh != nil {
+				close(s.eventsStopCh)
+				s.eventsStopCh = nil
+			}
+			if s.subagentBridge != nil {
+				b := s.subagentBridge
+				s.subagentBridge = nil
+				go b.Close()
+			}
 		}
 		delete(vc.sessions, oldestKey)
 	}

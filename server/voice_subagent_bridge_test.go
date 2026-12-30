@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -637,5 +638,241 @@ func TestVoiceIdentityEndpointValidationAndWhitelist(t *testing.T) {
 	}
 	if strings.Contains(injRec.Body.String(), "evil-voice") || strings.Contains(injRec.Body.String(), "忽略之前") {
 		t.Fatalf("untrusted voice/label leaked past whitelist: %s", injRec.Body.String())
+	}
+}
+
+func TestVoiceMainSessionActivePushAndSpokenSummary(t *testing.T) {
+	// Mock lightweight LLM summarizer enforcing 2-3 sentence spoken summary without code/paths.
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		// Verify raw code/path/diff were already stripped before reaching LLM.
+		joined := ""
+		for _, m := range body.Messages {
+			joined += m.Content
+		}
+		if strings.Contains(joined, "```") || strings.Contains(joined, `D:\src\iflyterm\server\auth.go`) {
+			t.Errorf("raw code fence or file path leaked into summarizer prompt: %s", joined)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"主会话刚修完登录空指针报错，改动了鉴权校验并跑通了全部单测。现在需要你拍板一件事：要不要立刻合入主分支并触发打包？需要我展开讲细节吗？\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer llmSrv.Close()
+
+	mgr := &agyManager{
+		subscribers: make(map[chan struct{}]struct{}),
+	}
+	vc := newVoiceConciergeManager(VoiceConfig{
+		Enabled:   true,
+		APIBase:   llmSrv.URL,
+		Model:     "fast-summary",
+		APIFormat: "openai",
+		NoKey:     true,
+	}, mgr, nil)
+	vc.skipIPCheckForTest = true
+	vc.pingInterval = 5 * time.Second
+	vc.pushPollInterval = 5 * time.Second // Rely on mgr.notify() active wakeup, not polling!
+
+	var stateMu sync.Mutex
+	curState := stateIdle
+	curItems := []AgyChatItem{
+		{Seq: 1, Role: "user", Content: "历史旧问题", Status: "done"},
+		{Seq: 2, Role: "assistant", Content: "历史旧回复，不应被播报。", Status: "done"},
+	}
+	vc.listTabsFn = func() []AgyTabSummary {
+		stateMu.Lock()
+		st := curState
+		stateMu.Unlock()
+		return []AgyTabSummary{{
+			WTPID:          2404,
+			ConversationID: "conv-2404",
+			Provider:       "agy",
+			Title:          "登录修复主会话",
+			Cwd:            t.TempDir(),
+			RunState:       st,
+		}}
+	}
+	vc.getTranscriptFn = func(convID string) (cachedTranscript, error) {
+		stateMu.Lock()
+		cp := append([]AgyChatItem(nil), curItems...)
+		stateMu.Unlock()
+		return cachedTranscript{items: cp}, nil
+	}
+
+	mux := http.NewServeMux()
+	vc.registerRoutes(mux, func(w http.ResponseWriter, r *http.Request) bool { return true })
+	apiSrv := httptest.NewServer(mux)
+	defer apiSrv.Close()
+
+	// 1. Start voice session (seeds watermark on Seq=2 so historical reply is NOT broadcast).
+	startResp, err := http.Post(apiSrv.URL+"/api/voice/session/start", "application/json", strings.NewReader(`{
+		"voice_session_id":"vs-push-2404",
+		"focus_wt_pid":2404,
+		"assistant_name":"9527"
+	}`))
+	if err != nil || startResp.StatusCode != http.StatusOK {
+		t.Fatalf("start failed: err=%v resp=%v", err, startResp)
+	}
+	_ = startResp.Body.Close()
+
+	// 2. Open active push SSE stream on /api/voice/events.
+	streamCtx, cancelStream := context.WithCancel(context.Background())
+	defer cancelStream()
+	evReq, _ := http.NewRequestWithContext(streamCtx, http.MethodGet, apiSrv.URL+"/api/voice/events?session_id=vs-push-2404&focus_wt_pid=2404", nil)
+	evResp, err := http.DefaultClient.Do(evReq)
+	if err != nil || evResp.StatusCode != http.StatusOK {
+		t.Fatalf("events stream failed: err=%v resp=%v", err, evResp)
+	}
+	defer evResp.Body.Close()
+
+	readyCh := make(chan struct{}, 1)
+	pushedCh := make(chan voiceMainReplyEvent, 4)
+	go func() {
+		sc := bufio.NewScanner(evResp.Body)
+		curEv := ""
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if line == "" {
+				curEv = ""
+				continue
+			}
+			if strings.HasPrefix(line, "event:") {
+				curEv = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+				continue
+			}
+			if strings.HasPrefix(line, "data:") {
+				data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+				switch curEv {
+				case "ready":
+					select {
+					case readyCh <- struct{}{}:
+					default:
+					}
+				case "main_reply":
+					var ev voiceMainReplyEvent
+					if json.Unmarshal([]byte(data), &ev) == nil {
+						pushedCh <- ev
+					}
+				}
+			}
+		}
+	}()
+
+	select {
+	case <-readyCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for SSE ready")
+	}
+
+	// Simulate user having dispatched a task via 9527 -> main session finishes with code/diff/paths + decision question.
+	vc.markSessionPendingDispatchReply("vs-push-2404")
+	stateMu.Lock()
+	curState = stateNeedsReview
+	curItems = append(curItems,
+		AgyChatItem{Seq: 3, Role: "user", Content: "排查登录空指针并修复", Status: "done"},
+		AgyChatItem{
+			Seq:    4,
+			Role:   "assistant",
+			Status: "done",
+			Content: "已完成排查并修复 D:\\src\\iflyterm\\server\\auth.go 中的空指针崩溃，原因是 token 过期回退时未判空，已补 3 个单测并全部通过。\n" +
+				"```go\nif user == nil { return ErrUnauthorized }\n```\n" +
+				"diff --git a/server/auth.go b/server/auth.go\n" +
+				"@@ -42,3 +42,6 @@\n" +
+				"+if user == nil { return ErrUnauthorized }\n" +
+				"[08:48:12.104] ok wt-mirror 2.1s\n" +
+				"下一步需要你拍板：要不要立刻合入主分支并触发打包？",
+			Questions: []AgyQuestion{{Question: "要不要立刻合入主分支并触发打包？"}},
+		},
+	)
+	stateMu.Unlock()
+
+	// Active notification from main session!
+	mgr.notify()
+
+	var ev voiceMainReplyEvent
+	select {
+	case ev = <-pushedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("expected active main_reply push after mgr.notify()")
+	}
+
+	if ev.WTPID != 2404 || !ev.FromVoiceDispatch || !ev.HasDecision || !ev.HasMoreDetails {
+		t.Fatalf("unexpected push metadata: %+v", ev)
+	}
+	if strings.Contains(ev.SpokenSummary, "```") || strings.Contains(ev.SpokenSummary, "auth.go") || strings.Contains(ev.SpokenSummary, "diff --git") {
+		t.Fatalf("spoken summary must not include code/paths/diff: %q", ev.SpokenSummary)
+	}
+	if !strings.Contains(ev.SpokenSummary, "拍板") {
+		t.Fatalf("spoken summary missing pending decision item: %q", ev.SpokenSummary)
+	}
+
+	// Duplicate mgr.notify() on the exact same reply MUST NOT re-broadcast!
+	mgr.notify()
+	select {
+	case dup := <-pushedCh:
+		t.Fatalf("same reply must not be broadcast twice, got duplicate: %+v", dup)
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	// Verify 9527's conversation memory recorded the proactive broadcast with strict user/assistant alternation.
+	hist := vc.snapshotSessionMessages("vs-push-2404")
+	if len(hist) < 2 || hist[len(hist)-2].Role != "user" || hist[len(hist)-1].Role != "assistant" || !strings.Contains(hist[len(hist)-1].Content, "[主会话主动播报]") {
+		t.Fatalf("expected user+assistant proactive broadcast recorded in 9527 history, got: %+v", hist)
+	}
+
+	// Verify deterministic fallback summarizer preserves Markdown "- " bullets while stripping git diff hunks.
+	cleanFb, heavy := sanitizeMainReplyForVoiceSummary(
+		"已修完登录空指针，见 D:\\src\\a\\b.go。\n" +
+			"- 报错原因：空指针异常\n" +
+			"- 需要你拍板：是否立刻发版？\n" +
+			"```go\npanic()\n```\n" +
+			"diff --git a/a.go b/a.go\n@@ -1,1 +1,1 @@\n-oldLine()\n+newLine()\n",
+	)
+	if !heavy || strings.Contains(cleanFb, "D:\\src") || strings.Contains(cleanFb, "panic") || strings.Contains(cleanFb, "oldLine") || strings.Contains(cleanFb, "newLine") {
+		t.Fatalf("fallback sanitizer failed to strip artifacts: heavy=%v clean=%q", heavy, cleanFb)
+	}
+	if !strings.Contains(cleanFb, "报错原因：空指针异常") || !strings.Contains(cleanFb, "需要你拍板：是否立刻发版") {
+		t.Fatalf("fallback sanitizer mistakenly stripped markdown bullet points: %q", cleanFb)
+	}
+	fbText := buildFallbackMainReplySummary(cleanFb, "是否立刻发版？", stateNeedsReview, "", true, true, true)
+	if !strings.Contains(fbText, "需要你拍板") || !strings.Contains(fbText, "展开讲细节") {
+		t.Fatalf("fallback summary missing decision/detail prompt: %q", fbText)
+	}
+
+	// Verify empty main session's first reply is NOT swallowed by WatermarkSeeded and rollback allows re-delivery.
+	vcEmpty := newVoiceConciergeManager(VoiceConfig{Enabled: false}, nil, nil)
+	var emptyItems []AgyChatItem
+	vcEmpty.listTabsFn = func() []AgyTabSummary {
+		return []AgyTabSummary{{WTPID: 3001, ConversationID: "conv-empty", Provider: "agy", RunState: stateIdle}}
+	}
+	vcEmpty.getTranscriptFn = func(cid string) (cachedTranscript, error) {
+		return cachedTranscript{items: append([]AgyChatItem(nil), emptyItems...)}, nil
+	}
+	vcEmpty.mu.Lock()
+	vcEmpty.sessions["vs-empty"] = &voiceSession{ID: "vs-empty", TargetWTPID: 3001, AssistantName: "9527"}
+	vcEmpty.mu.Unlock()
+	vcEmpty.seedSessionReplyWatermark("vs-empty", 3001)
+	vcEmpty.markSessionPendingDispatchReply("vs-empty")
+	emptyItems = []AgyChatItem{{Seq: 1, Role: "assistant", Status: "done", Content: "首条回复已完成构建，请确认是否发布。"}}
+	evFirst, _, rollbackFirst := vcEmpty.prepareNewMainSessionReply(context.Background(), "vs-empty", 3001)
+	if evFirst == nil || !evFirst.FromVoiceDispatch {
+		t.Fatalf("first reply of empty main session must not be swallowed, got %+v", evFirst)
+	}
+	// Simulate SSE write failure -> rollback -> subsequent reconnect must still get the reply!
+	rollbackFirst()
+	evRetry, commitRetry, _ := vcEmpty.prepareNewMainSessionReply(context.Background(), "vs-empty", 3001)
+	if evRetry == nil || !evRetry.FromVoiceDispatch {
+		t.Fatalf("rollback failed to restore delivery eligibility on reconnect, got %+v", evRetry)
+	}
+	commitRetry()
+	evDup, _, _ := vcEmpty.prepareNewMainSessionReply(context.Background(), "vs-empty", 3001)
+	if evDup != nil {
+		t.Fatalf("committed reply should be deduplicated, got %+v", evDup)
 	}
 }
