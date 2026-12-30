@@ -704,6 +704,24 @@ input[type="search"]::-webkit-search-decoration {
   white-space: nowrap;
 }
 .prov-tag { font-weight: 700; margin-right: 3px; }
+.prov-icon {
+  width: 15px;
+  height: 15px;
+  display: inline-block;
+  vertical-align: -2.5px;
+  margin-right: 5px;
+  flex-shrink: 0;
+  object-fit: contain;
+  user-select: none;
+}
+.prov-sub-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  margin-right: 4px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(2, 132, 199, 0.1);
+}
 .prov-agy { color: #0284C7; }
 .prov-claude { color: #D97706; }
 .prov-codex { color: #16A34A; }
@@ -1207,8 +1225,10 @@ input[type="search"]::-webkit-search-decoration {
 }
 .astudio-folder-icon {
   flex-shrink: 0;
-  font-size: 13.5px;
-  line-height: 1;
+  width: 16px;
+  height: 16px;
+  margin-right: 0;
+  vertical-align: middle;
 }
 .astudio-folder-title {
   min-width: 0;
