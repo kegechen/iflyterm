@@ -398,15 +398,41 @@ object VoiceTurnController {
     }
 
     /**
-     * Builds a warm contextual closing farewell starting with "好的" followed by a
-     * context-aware wish (driving / walking / late night / generic fallback).
+     * Builds a gentle one-time reminder when a pending requirement draft has been left
+     * unanswered for ~90 seconds without nagging repeatedly.
+     */
+    fun buildPendingDraftIdleReminder(summary: String): String {
+        val clean = summary.trim().trim('，', '。', '！', '？', '；', '：', '、', ',', '!', '?', ';', ':', ' ')
+            .take(28)
+        return if (clean.isNotEmpty()) {
+            "顺便提醒一下，刚才还有个「$clean」的需求等着确认，现在要发吗，还是先留着？"
+        } else {
+            "顺便提醒一下，刚才还有个整理好的需求等着确认，现在要发吗，还是先留着？"
+        }
+    }
+
+    /**
+     * Builds a warm contextual closing farewell starting with "好的". When an unhandled
+     * pending requirement draft exists at hangup, reminds the user it is being saved to draft.
      */
     fun buildWarmFarewell(
         mode: String,
         bluetoothScoActive: Boolean,
         recentTexts: List<String>,
-        hourOfDay: Int
+        hourOfDay: Int,
+        hasPendingDraft: Boolean = false,
+        pendingDraftSummary: String = ""
     ): String {
+        if (hasPendingDraft) {
+            val clean = pendingDraftSummary.trim()
+                .trim('，', '。', '！', '？', '；', '：', '、', ',', '!', '?', ';', ':', ' ')
+                .take(28)
+            return if (clean.isNotEmpty()) {
+                "好的，刚才「$clean」这个需求还没处理完，挂断会直接帮你存到草稿里，回来随时接着发。下次见。"
+            } else {
+                "好的，刚才有个需求还没处理完，挂断会直接帮你存到草稿里，回来随时接着发。下次见。"
+            }
+        }
         val joined = recentTexts.takeLast(6).joinToString(" ")
         return when {
             mode == "handsfree" || bluetoothScoActive || DRIVING_HINTS.any { joined.contains(it) } ->
@@ -464,7 +490,181 @@ object VoiceTurnController {
         return false
     }
 
-    private fun normalizeForMatch(s: String): String {
+    private val SPOKEN_ACK_WORDS = listOf(
+        "准备好了", "没问题", "知道了", "了解了",
+        "好的", "好吧", "行吧", "收到", "明白", "可以", "是的", "对的", "嗯嗯"
+    )
+
+    private val SPOKEN_STUTTER_SINGLE_CHARS = charArrayOf('好', '嗯', '行', '对', '哦')
+
+    /**
+     * Collapses stuttered ack phrases ("好的好的好的", "好的，好的，好的", "收到收到") and
+     * consecutive duplicate clauses while preserving natural reduplications ("看看", "试试", "慢慢").
+     * Mirrors server/voice_concierge.go:dedupSpokenRepeats.
+     */
+    fun dedupSpokenText(raw: String): String {
+        var s = raw.trim()
+        if (s.isEmpty()) return ""
+        var changed = true
+        while (changed) {
+            changed = false
+            for (ack in SPOKEN_ACK_WORDS) {
+                val next = collapseAdjacentPhrase(s, ack)
+                if (next != s) {
+                    s = next
+                    changed = true
+                }
+            }
+            for (ch in SPOKEN_STUTTER_SINGLE_CHARS) {
+                val next = collapseTripleSingleChar(s, ch)
+                if (next != s) {
+                    s = next
+                    changed = true
+                }
+            }
+        }
+        s = collapseAdjacentDuplicateClauses(s)
+        s = collapseBackToBackLongRepeat(s)
+        return s.trim()
+    }
+
+    private fun isCjkHan(c: Char): Boolean = c in '\u4e00'..'\u9fff'
+    private fun isAsciiAlnum(c: Char): Boolean = c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9'
+    private fun isAsciiDigit(c: Char): Boolean = c in '0'..'9'
+    private fun isSpokenBoundaryChar(c: Char): Boolean = c in "，、。！!？?;；:：,. \t\r\n"
+
+    internal fun isDedupableSpokenSegment(norm: String): Boolean {
+        if (norm.length < 2) return false
+        return norm.any { isCjkHan(it) || it in 'a'..'z' }
+    }
+
+    private fun isChineseOnlyRepeatCandidate(s: String, start: Int, len: Int): Boolean {
+        var hanCount = 0
+        for (k in start until start + len) {
+            val c = s[k]
+            if (isAsciiAlnum(c)) return false
+            if (isCjkHan(c)) hanCount++
+        }
+        return hanCount >= 2
+    }
+
+    private fun collapseAdjacentPhrase(s: String, phrase: String): String {
+        val plen = phrase.length
+        if (plen == 0 || s.length < plen * 2) return s
+        val out = StringBuilder(s.length)
+        var i = 0
+        while (i < s.length) {
+            if (s.startsWith(phrase, i)) {
+                out.append(phrase)
+                i += plen
+                while (true) {
+                    var j = i
+                    while (j < s.length && s[j] in "，、。！!, \t") j++
+                    if (s.startsWith(phrase, j)) {
+                        val after = j + plen
+                        if (after < s.length && !isSpokenBoundaryChar(s[after]) && !s.startsWith(phrase, after)) {
+                            break
+                        }
+                        i = after
+                    } else {
+                        break
+                    }
+                }
+            } else {
+                out.append(s[i])
+                i++
+            }
+        }
+        return out.toString()
+    }
+
+    private fun collapseTripleSingleChar(s: String, target: Char): String {
+        val out = StringBuilder(s.length)
+        var i = 0
+        while (i < s.length) {
+            if (s[i] == target) {
+                var count = 1
+                var j = i + 1
+                while (j < s.length) {
+                    var k = j
+                    while (k < s.length && s[k] in "，、, ") k++
+                    if (k < s.length && s[k] == target) {
+                        count++
+                        j = k + 1
+                    } else {
+                        break
+                    }
+                }
+                if (count >= 3) {
+                    out.append(target)
+                    i = j
+                    continue
+                }
+            }
+            out.append(s[i])
+            i++
+        }
+        return out.toString()
+    }
+
+    private fun collapseAdjacentDuplicateClauses(s: String): String {
+        val segs = ArrayList<String>()
+        val cur = StringBuilder()
+        for (i in s.indices) {
+            val c = s[i]
+            cur.append(c)
+            // Do NOT split ASCII commas inside formatted numbers like "1,000,000".
+            if (c == ',' && i > 0 && i + 1 < s.length && isAsciiDigit(s[i - 1]) && isAsciiDigit(s[i + 1])) {
+                continue
+            }
+            if (c in "，。！？；,!?;") {
+                segs.add(cur.toString())
+                cur.setLength(0)
+            }
+        }
+        if (cur.isNotEmpty()) segs.add(cur.toString())
+        if (segs.size <= 1) return s
+        val out = StringBuilder(s.length)
+        var prevNorm = ""
+        for (seg in segs) {
+            val norm = normalizeForMatch(seg)
+            if (isDedupableSpokenSegment(norm) && norm == prevNorm) continue
+            out.append(seg)
+            prevNorm = if (isDedupableSpokenSegment(norm)) norm else if (norm.isNotEmpty()) "" else prevNorm
+        }
+        return out.toString()
+    }
+
+    private fun collapseBackToBackLongRepeat(s: String): String {
+        val n = s.length
+        if (n < 6) return s
+        val out = StringBuilder(n)
+        var i = 0
+        while (i < n) {
+            var matchedLen = 0
+            val maxL = minOf((n - i) / 2, 32)
+            for (l in maxL downTo 3) {
+                if (isChineseOnlyRepeatCandidate(s, i, l) && s.regionMatches(i, s, i + l, l)) {
+                    matchedLen = l
+                    break
+                }
+            }
+            if (matchedLen > 0) {
+                val pat = s.substring(i, i + matchedLen)
+                out.append(pat)
+                i += matchedLen
+                while (i + matchedLen <= n && s.regionMatches(i, pat, 0, matchedLen)) {
+                    i += matchedLen
+                }
+            } else {
+                out.append(s[i])
+                i++
+            }
+        }
+        return out.toString()
+    }
+
+    internal fun normalizeForMatch(s: String): String {
         val sb = StringBuilder(s.length)
         for (c in s.lowercase(Locale.US)) {
             if (c.isLetterOrDigit()) sb.append(c)
@@ -482,6 +682,7 @@ object VoiceTurnController {
 class SpokenSentenceChunker {
     private val buf = StringBuilder()
     private var firstChunkEmitted = false
+    private var lastEmittedNorm = ""
 
     @Synchronized
     fun push(delta: String): List<String> {
@@ -491,10 +692,15 @@ class SpokenSentenceChunker {
         while (true) {
             val cutIdx = findCutIndex(buf, !firstChunkEmitted)
             if (cutIdx < 0) break
-            val sentence = buf.substring(0, cutIdx + 1).trim()
+            val rawSentence = buf.substring(0, cutIdx + 1).trim()
             buf.delete(0, cutIdx + 1)
-            // Only emit & consume firstChunkEmitted when chunk has speakable text (skip leading bare punct).
+            val sentence = VoiceTurnController.dedupSpokenText(rawSentence)
+            // Only emit & consume firstChunkEmitted when chunk has speakable text (skip leading bare punct)
+            // and skip exact adjacent duplicate sentences.
             if (sentence.any { it.isLetterOrDigit() }) {
+                val norm = VoiceTurnController.normalizeForMatch(sentence)
+                if (VoiceTurnController.isDedupableSpokenSegment(norm) && norm == lastEmittedNorm) continue
+                lastEmittedNorm = if (VoiceTurnController.isDedupableSpokenSegment(norm)) norm else ""
                 ready.add(sentence)
                 firstChunkEmitted = true
             }
@@ -504,16 +710,22 @@ class SpokenSentenceChunker {
 
     @Synchronized
     fun flush(): String {
-        val tail = buf.toString().trim()
+        val prevNorm = lastEmittedNorm
+        val tail = VoiceTurnController.dedupSpokenText(buf.toString().trim())
         buf.setLength(0)
         firstChunkEmitted = false
-        return if (tail.any { it.isLetterOrDigit() }) tail else ""
+        lastEmittedNorm = ""
+        if (!tail.any { it.isLetterOrDigit() }) return ""
+        val norm = VoiceTurnController.normalizeForMatch(tail)
+        if (VoiceTurnController.isDedupableSpokenSegment(norm) && norm == prevNorm) return ""
+        return tail
     }
 
     @Synchronized
     fun clear() {
         buf.setLength(0)
         firstChunkEmitted = false
+        lastEmittedNorm = ""
     }
 
     private fun isAsciiTokenChar(c: Char): Boolean =

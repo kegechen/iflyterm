@@ -290,8 +290,8 @@ func TestVoicePendingDraftSingleToolShortCircuit(t *testing.T) {
 	if !strings.Contains(body, "event: pending_dispatch") {
 		t.Fatalf("expected pending_dispatch SSE event, got: %s", body)
 	}
-	if !strings.Contains(body, "准备好了，要发吗？") {
-		t.Fatalf("expected concise short-circuit confirmation prompt, got: %s", body)
+	if !strings.Contains(body, "收到，我整理成：登录页加回车提交，你看可以发吗？") {
+		t.Fatalf("expected natural short-circuit summary confirmation prompt, got: %s", body)
 	}
 	if got := upstreamCalls.Load(); got != 1 {
 		t.Fatalf("expected exactly 1 upstream LLM call (short-circuited), got %d", got)

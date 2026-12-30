@@ -169,6 +169,7 @@ type agyManager struct {
 	titleGen           *titleSummarizer
 	dismissed          *dismissedStateStore
 	queues             *agyQueueStore
+	drafts             *agyDraftStore
 	roles              *agyRoleStore
 	aliases            *agyAliasStore
 	astudio            *astudioManager
@@ -6238,6 +6239,7 @@ func registerAgyChatRoutes(
 	queues := newAgyQueueStore("")
 	mgr.queues = queues
 	drafts := newAgyDraftStore("")
+	mgr.drafts = drafts
 	pins := newAgyPinStore("")
 	roles := mgr.roles
 	if roles == nil {

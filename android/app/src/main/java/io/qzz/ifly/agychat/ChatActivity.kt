@@ -2716,6 +2716,10 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun startInlineVoiceCallForCurrentSession() {
+        // Flush any unsent main-session input draft to PC server immediately so the voice assistant can read it.
+        if (activeSessionKind == "main") {
+            ChatSessionStore.saveDraft(warmSession, binding.etMessage.text?.toString().orEmpty(), immediateSync = true)
+        }
         val title = binding.tvChatTitle.text?.toString().orEmpty()
         val hostId = boundHostId.ifBlank { AgyChatApp.instance.getActiveHostId() }
         val epoch = if (boundHostId.isNotBlank()) boundEpoch else AgyChatApp.instance.currentHostEpoch()

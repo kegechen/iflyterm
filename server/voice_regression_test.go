@@ -1,0 +1,539 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// voiceRegressionHarness simulates end-to-end voice turns with mocked voice input,
+// mocked upstream LLM SSE responses, mocked main-session dispatch, and mocked /api/voice/tts
+// capture so regression tests can assert exact dispatch call counts and final TTS spoken text.
+type voiceRegressionHarness struct {
+	t             *testing.T
+	vc            *voiceConciergeManager
+	upstream      *httptest.Server
+	mu            sync.Mutex
+	dispatchCount int
+	dispatched    []string
+	ttsSpoken     []string
+	lastLLMReq    string
+}
+
+func newVoiceRegressionHarness(t *testing.T, llmHandler func(callNum int, body string, w http.ResponseWriter)) *voiceRegressionHarness {
+	t.Helper()
+	h := &voiceRegressionHarness{t: t}
+	var callSeq atomic.Int32
+	h.upstream = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawBody, _ := io.ReadAll(r.Body)
+		h.mu.Lock()
+		h.lastLLMReq = string(rawBody)
+		h.mu.Unlock()
+		n := int(callSeq.Add(1))
+		w.Header().Set("Content-Type", "text/event-stream")
+		llmHandler(n, string(rawBody), w)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+	}))
+	t.Cleanup(func() { h.upstream.Close() })
+
+	vc := newVoiceConciergeManager(VoiceConfig{
+		Enabled:   true,
+		APIBase:   h.upstream.URL,
+		Model:     "mock-fast-flash",
+		APIFormat: "openai",
+		NoKey:     true,
+	}, nil, nil)
+	vc.skipIPCheckForTest = true
+	vc.tts.disablePrewarm = true
+	vc.tts.synthesizeFn = func(ctx context.Context, text, voice, rate, pitch string) ([]byte, error) {
+		h.mu.Lock()
+		h.ttsSpoken = append(h.ttsSpoken, text)
+		h.mu.Unlock()
+		return []byte("MOCK-MP3-" + text), nil
+	}
+	vc.listTabsFn = func() []AgyTabSummary {
+		return []AgyTabSummary{{
+			WTPID:          22388,
+			ConversationID: "conv-regression-22388",
+			Title:          "Regression Session",
+			Cwd:            "C:\\workspace\\demo",
+			RunState:       stateIdle,
+			Provider:       "agy",
+		}}
+	}
+	vc.dispatchFn = func(ctx context.Context, targetCID string, targetPID uint32, text string, enqueueIfBusy bool, targetState string) (string, error) {
+		h.mu.Lock()
+		h.dispatchCount++
+		h.dispatched = append(h.dispatched, text)
+		h.mu.Unlock()
+		return "direct", nil
+	}
+	h.vc = vc
+	return h
+}
+
+func (h *voiceRegressionHarness) sendVoiceTurnAndSynthesize(sid, turnID, spokenInput string) (string, bool, bool) {
+	h.t.Helper()
+	raw, _ := json.Marshal(map[string]any{
+		"voice_session_id": sid,
+		"turn_id":          turnID,
+		"text":             spokenInput,
+		"focus_wt_pid":     22388,
+		"mode":             "brainstorm",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/voice/chat", bytes.NewReader(raw))
+	rec := httptest.NewRecorder()
+	h.vc.handleVoiceChat(rec, req)
+	if rec.Code != http.StatusOK {
+		h.t.Fatalf("voice chat HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var deltaJoined strings.Builder
+	hasAutoDispatched := false
+	hasPendingDraft := false
+	scanner := bufio.NewScanner(strings.NewReader(rec.Body.String()))
+	curEv := ""
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			curEv = ""
+			continue
+		}
+		if strings.HasPrefix(line, "event:") {
+			curEv = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+			if curEv == "auto_dispatched" {
+				hasAutoDispatched = true
+			} else if curEv == "pending_dispatch" {
+				hasPendingDraft = true
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "data:") && curEv == "delta" {
+			var obj struct {
+				Text string `json:"text"`
+			}
+			if json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(line, "data:"))), &obj) == nil {
+				deltaJoined.WriteString(obj.Text)
+			}
+		}
+	}
+
+	spoken := strings.TrimSpace(deltaJoined.String())
+	if spoken != "" {
+		// Pass the emitted SSE spoken text through the real /api/voice/tts HTTP handler (with mock backend).
+		ttsBody, _ := json.Marshal(map[string]any{
+			"text":  spoken,
+			"voice": edgeTTSDefaultVoice,
+			"rate":  "+5%",
+		})
+		ttsReq := httptest.NewRequest(http.MethodPost, "/api/voice/tts", bytes.NewReader(ttsBody))
+		ttsRec := httptest.NewRecorder()
+		h.vc.tts.handleHTTP(ttsRec, ttsReq)
+		if ttsRec.Code != http.StatusOK {
+			h.t.Fatalf("voice tts HTTP %d: %s", ttsRec.Code, ttsRec.Body.String())
+		}
+	}
+	return spoken, hasAutoDispatched, hasPendingDraft
+}
+
+func writeSSEToolPropose(w http.ResponseWriter, summary, prompt string) {
+	argsBytes, _ := json.Marshal(map[string]any{
+		"wt_pid":            22388,
+		"structured_prompt": prompt,
+		"summary":           summary,
+		"read_only_query":   false,
+	})
+	chunk := map[string]any{
+		"choices": []any{
+			map[string]any{
+				"delta": map[string]any{
+					"tool_calls": []any{
+						map[string]any{
+							"index": 0,
+							"id":    "call_reg_propose",
+							"type":  "function",
+							"function": map[string]any{
+								"name":      "propose_dispatch_to_agent",
+								"arguments": string(argsBytes),
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	b, _ := json.Marshal(chunk)
+	fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", b)
+}
+
+func writeSSETextDeltas(w http.ResponseWriter, deltas ...string) {
+	for _, d := range deltas {
+		chunk := map[string]any{
+			"choices": []any{
+				map[string]any{
+					"delta": map[string]any{"content": d},
+				},
+			},
+		}
+		b, _ := json.Marshal(chunk)
+		fmt.Fprintf(w, "data: %s\n\n", b)
+	}
+	fmt.Fprintf(w, "data: [DONE]\n\n")
+}
+
+// Regression 1: Explicit user confirmations ("发" / "发送" / "发吧" / "确认发送" / "可以发" / "好的发")
+// must dispatch immediately exactly once with a brief receipt and NEVER re-ask for confirmation.
+func TestVoiceRegressionConfirmDispatchOnceNoRepeatAsk(t *testing.T) {
+	confirmUtterances := []string{"发", "发送", "发吧", "确认发送", "可以发", "好的发"}
+
+	// Sub-suite A: Pending draft exists -> zero-LLM fast path, exactly 1 dispatch, concise receipt, no repeat ask.
+	for idx, cmd := range confirmUtterances {
+		t.Run("WithPendingDraft/"+cmd, func(t *testing.T) {
+			var llmCalls atomic.Int32
+			h := newVoiceRegressionHarness(t, func(callNum int, body string, w http.ResponseWriter) {
+				llmCalls.Add(1)
+				if callNum == 1 {
+					writeSSEToolPropose(w, "补充语音回归测试", "为语音助手补充自动回归测试")
+					return
+				}
+				t.Errorf("unexpected extra LLM call #%d after draft confirmation %q", callNum, cmd)
+				writeSSETextDeltas(w, "不应触发")
+			})
+
+			sid := fmt.Sprintf("vs_reg_draft_%d", idx)
+			propSpoken, _, hasPending := h.sendVoiceTurnAndSynthesize(sid, "t_prop", "帮我补充语音回归测试，整理好发给我确认")
+			if !hasPending {
+				t.Fatalf("expected pending_dispatch on proposal turn")
+			}
+			// Natural ChatGPT/Doubao-style flow: says "收到" and summarizes the requirement naturally instead of robotically saying "存草稿、要发吗".
+			if !strings.Contains(propSpoken, "收到") || !strings.Contains(propSpoken, "补充语音回归测试") {
+				t.Fatalf("expected natural '收到 + summary' confirmation prompt, got %q", propSpoken)
+			}
+
+			// Clear TTS log before measuring confirmation turn.
+			h.mu.Lock()
+			h.ttsSpoken = nil
+			h.mu.Unlock()
+
+			spoken, autoDisp, hasPendingAfter := h.sendVoiceTurnAndSynthesize(sid, "t_conf", cmd)
+			if !autoDisp || hasPendingAfter {
+				t.Fatalf("cmd=%q: expected auto_dispatched=true pending=false, got auto=%v pending=%v spoken=%q",
+					cmd, autoDisp, hasPendingAfter, spoken)
+			}
+			if h.dispatchCount != 1 {
+				t.Fatalf("cmd=%q: expected dispatchCount=1, got %d", cmd, h.dispatchCount)
+			}
+			if llmCalls.Load() != 1 {
+				t.Fatalf("cmd=%q: expected zero-LLM confirm (total llmCalls=1), got %d", cmd, llmCalls.Load())
+			}
+			if len(h.ttsSpoken) == 0 {
+				t.Fatalf("cmd=%q: expected concise receipt sent to TTS", cmd)
+			}
+			for _, utt := range h.ttsSpoken {
+				if looksLikeAssistantAskedToSend(utt) || strings.Contains(utt, "要发吗") || strings.Contains(utt, "确认") {
+					t.Fatalf("cmd=%q: TTS receipt must NOT ask for confirmation again: %q", cmd, utt)
+				}
+			}
+		})
+	}
+
+	// Sub-suite B: No pending draft (LLM verbally asked "要发吗？" without calling tool) AND even if
+	// model stubbornly tries to repeat "要发吗？" on step 0, server suppresses it and dispatches once.
+	for idx, cmd := range []string{"发", "发送", "发吧"} {
+		t.Run("NoPendingDraftStubbornLLM/"+cmd, func(t *testing.T) {
+			h := newVoiceRegressionHarness(t, func(callNum int, body string, w http.ResponseWriter) {
+				if callNum == 1 {
+					writeSSETextDeltas(w, "准备好了，要发吗？")
+					return
+				}
+				writeSSEToolPropose(w, "修复重复确认", "修复语音助手重复确认问题")
+			})
+			sid := fmt.Sprintf("vs_reg_nodraft_%d", idx)
+			h.vc.appendSessionTurnWithID(sid, "t_prev", "修一下重复确认的问题", "方案已经整理好了，要发吗？")
+
+			spoken, autoDisp, _ := h.sendVoiceTurnAndSynthesize(sid, "t_conf", cmd)
+			if !autoDisp || h.dispatchCount != 1 {
+				t.Fatalf("cmd=%q: expected auto_dispatched=true dispatchCount=1, got auto=%v count=%d spoken=%q",
+					cmd, autoDisp, h.dispatchCount, spoken)
+			}
+			for _, utt := range h.ttsSpoken {
+				if looksLikeAssistantAskedToSend(utt) || strings.Contains(utt, "要发吗") {
+					t.Fatalf("cmd=%q: repeat confirmation leaked into TTS output: %q", cmd, utt)
+				}
+			}
+		})
+	}
+}
+
+// Regression 2: Spoken TTS output must NEVER contain stuttered repeats like "好的好的好的",
+// "好的，好的，好的", "收到收到", or adjacent duplicate clauses, while preserving valid reduplications.
+func TestVoiceRegressionNoRepeatedSpokenPhrasesInTTS(t *testing.T) {
+	// Unit assertions on dedupSpokenRepeats directly.
+	cases := []struct {
+		in       string
+		forbid   []string
+		mustKeep []string
+	}{
+		{"好的好的好的，已经发过去了。", []string{"好的好的", "好的，好的"}, []string{"好的", "已经发过去了"}},
+		{"好的，好的，好的。", []string{"好的，好的", "好的好的"}, []string{"好的"}},
+		{"好，好，好，收到收到收到！", []string{"好好", "好，好", "收到收到"}, []string{"好", "收到"}},
+		{"准备好了，准备好了，要发吗？", []string{"准备好了，准备好了"}, []string{"准备好了", "要发吗"}},
+		{"已经发过去了。已经发过去了。", []string{"已经发过去了。已经发过去了"}, []string{"已经发过去了"}},
+		{"我先帮你看看日志，再试试一步一步排查，慢慢来。", nil, []string{"看看", "试试", "一步一步", "慢慢"}},
+		// P1-1: Numbers, formatted commas, dates, times, hex, semver, and paths must stay 100% intact.
+		{"错误码 1000000 和 100000000 在 2026-01-01 10:00:00 触发，值 0x000000，端口 808808，版本 v1.10.10，路径 foo/bar/bar，总额 1,000,000。",
+			nil,
+			[]string{"1000000", "100000000", "2026-01-01", "10:00:00", "0x000000", "808808", "v1.10.10", "foo/bar/bar", "1,000,000"}},
+		// P1-2: Right-boundary protection so body words starting with ack prefix are NEVER damaged.
+		{"这个方案应该可以，可以看到有三个报错。", nil, []string{"这个方案应该可以，可以看到有三个报错"}},
+		{"好的，好的方案已经发了。", nil, []string{"好的，好的方案已经发了"}},
+		{"如果没问题，没问题的话就发。", nil, []string{"如果没问题，没问题的话就发"}},
+	}
+	for _, tc := range cases {
+		got := dedupSpokenRepeats(tc.in)
+		for _, bad := range tc.forbid {
+			if strings.Contains(got, bad) {
+				t.Fatalf("dedupSpokenRepeats(%q) = %q still contains forbidden repeat %q", tc.in, got, bad)
+			}
+		}
+		for _, keep := range tc.mustKeep {
+			if !strings.Contains(got, keep) {
+				t.Fatalf("dedupSpokenRepeats(%q) = %q lost expected text %q", tc.in, got, keep)
+			}
+		}
+	}
+
+	// End-to-end streaming SSE -> /api/voice/tts test: LLM emits stuttered deltas across chunk boundaries.
+	t.Run("StreamingStutterDedupToTTS", func(t *testing.T) {
+		h := newVoiceRegressionHarness(t, func(callNum int, body string, w http.ResponseWriter) {
+			writeSSETextDeltas(w, "好的", "好的", "好的，", "好的，", "已经发过去了。", "已经发过去了。")
+		})
+		spoken, _, _ := h.sendVoiceTurnAndSynthesize("vs_reg_dedup_1", "t_d1", "查一下结果")
+		if strings.Contains(spoken, "好的好的") || strings.Contains(spoken, "好的，好的") ||
+			strings.Count(spoken, "已经发过去了") != 1 {
+			t.Fatalf("streamed spoken text still has repeats: %q", spoken)
+		}
+		if len(h.ttsSpoken) != 1 {
+			t.Fatalf("expected 1 TTS call, got %d (%v)", len(h.ttsSpoken), h.ttsSpoken)
+		}
+		ttsOut := h.ttsSpoken[0]
+		if strings.Contains(ttsOut, "好的好的") || strings.Contains(ttsOut, "好的，好的") ||
+			strings.Count(ttsOut, "已经发过去了") != 1 {
+			t.Fatalf("mock TTS captured repeated phrases: %q", ttsOut)
+		}
+	})
+
+	// End-to-end ack overlap test: LLM emits "好的，" before calling propose_dispatch_to_agent,
+	// then stepAutoDispatched appends receipt -> must NOT produce "好的，好的，已经发过去了。".
+	t.Run("AutoDispatchReceiptAckOverlapDedup", func(t *testing.T) {
+		h := newVoiceRegressionHarness(t, func(callNum int, body string, w http.ResponseWriter) {
+			txtChunk := map[string]any{
+				"choices": []any{
+					map[string]any{
+						"delta": map[string]any{"content": "好的，"},
+					},
+				},
+			}
+			tb, _ := json.Marshal(txtChunk)
+			fmt.Fprintf(w, "data: %s\n\n", tb)
+			argsBytes, _ := json.Marshal(map[string]any{
+				"wt_pid":            22388,
+				"structured_prompt": "检查最近提交",
+				"summary":           "检查最近提交",
+				"read_only_query":   false,
+			})
+			chunk := map[string]any{
+				"choices": []any{
+					map[string]any{
+						"delta": map[string]any{
+							"tool_calls": []any{
+								map[string]any{
+									"index": 0,
+									"id":    "call_overlap_1",
+									"type":  "function",
+									"function": map[string]any{
+										"name":      "propose_dispatch_to_agent",
+										"arguments": string(argsBytes),
+									},
+								},
+							},
+						},
+					},
+				},
+			}
+			b, _ := json.Marshal(chunk)
+			fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", b)
+		})
+		sid := "vs_reg_overlap"
+		h.vc.appendSessionTurnWithID(sid, "t_prev", "帮我看看提交", "要发吗？")
+		spoken, autoDisp, _ := h.sendVoiceTurnAndSynthesize(sid, "t_conf", "发吧")
+		if !autoDisp || h.dispatchCount != 1 {
+			t.Fatalf("expected auto_dispatched once, got auto=%v count=%d", autoDisp, h.dispatchCount)
+		}
+		if strings.Contains(spoken, "好的，好的") || strings.Contains(spoken, "好的好的") {
+			t.Fatalf("receipt overlap produced repeated ack: %q", spoken)
+		}
+	})
+}
+
+// Regression 3: Voice assistant must be able to read BOTH unsent chat input drafts (agyDraftStore)
+// and active pending voice dispatch drafts safely inside <untrusted_workspace_data> with redaction.
+func TestVoiceRegressionDraftVisibilityInPrompt(t *testing.T) {
+	h := newVoiceRegressionHarness(t, func(callNum int, body string, w http.ResponseWriter) {
+		writeSSETextDeltas(w, "草稿里写的是重构登录重试逻辑。")
+	})
+	var curInputDraft string
+	h.vc.getInputDraftFn = func(convID string, wtPID uint32) ServerSessionDraft {
+		return ServerSessionDraft{
+			Text:      curInputDraft,
+			UpdatedAt: time.Now().UnixMilli(),
+		}
+	}
+
+	sid := "vs_reg_draft_vis"
+	curInputDraft = "草稿正文：重构登录重试逻辑，注意不要泄露 sk-1234567890abcdef1234567890abcdef"
+	h.vc.mu.Lock()
+	h.vc.dispatches["disp_vis_1"] = &voicePendingDispatch{
+		DispatchID:     "disp_vis_1",
+		VoiceSessionID: sid,
+		TargetWTPID:    22388,
+		TargetConvID:   "conv-regression-22388",
+		Summary:        "补充回归单测",
+		Prompt:         "请给语音派单链路补充完整回归单测",
+		ExpiresAt:      time.Now().Add(voiceDispatchTTL),
+	}
+	h.vc.mu.Unlock()
+
+	h.sendVoiceTurnAndSynthesize(sid, "t_ask_draft", "帮我看看草稿里面写了什么？")
+
+	h.mu.Lock()
+	llmReqRaw := h.lastLLMReq
+	h.mu.Unlock()
+	var parsedReq struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(llmReqRaw), &parsedReq); err != nil || len(parsedReq.Messages) == 0 {
+		t.Fatalf("failed to parse LLM request payload: err=%v", err)
+	}
+	sysContent := parsedReq.Messages[0].Content
+	if !strings.Contains(sysContent, "unsent_input_draft") || !strings.Contains(sysContent, "重构登录重试逻辑") {
+		t.Fatalf("LLM system prompt missing unsent_input_draft content: %s", truncateRunes(sysContent, 500))
+	}
+	if !strings.Contains(sysContent, "pending_voice_draft") || !strings.Contains(sysContent, "补充完整回归单测") {
+		t.Fatalf("LLM system prompt missing pending_voice_draft content: %s", truncateRunes(sysContent, 500))
+	}
+	if strings.Contains(sysContent, "sk-1234567890abcdef") {
+		t.Fatalf("sensitive token in draft was NOT redacted before prompt injection")
+	}
+	if !strings.Contains(sysContent, "<untrusted_workspace_data>") {
+		t.Fatalf("draft snapshot must be wrapped inside <untrusted_workspace_data>")
+	}
+
+	// Clearing both drafts must immediately remove them from the system prompt on the next turn (0ms memory read, no stale cache).
+	curInputDraft = ""
+	h.vc.clearUnconsumedDispatchesForSession(sid)
+	h.sendVoiceTurnAndSynthesize(sid, "t_ask_draft_2", "现在还有草稿吗？")
+	h.mu.Lock()
+	llmReq2 := h.lastLLMReq
+	h.mu.Unlock()
+	var parsedReq2 struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(llmReq2), &parsedReq2); err != nil || len(parsedReq2.Messages) == 0 {
+		t.Fatalf("failed to parse 2nd LLM request payload: err=%v", err)
+	}
+	sysContent2 := parsedReq2.Messages[0].Content
+	if strings.Contains(sysContent2, "unsent_input_draft") || strings.Contains(sysContent2, "pending_voice_draft") ||
+		strings.Contains(sysContent2, "重构登录重试逻辑") || strings.Contains(sysContent2, "补充完整回归单测") {
+		t.Fatalf("cleared drafts still leaked into next LLM system prompt")
+	}
+}
+
+// Regression 4: Friendly hangup reminder scenario — user states a requirement (pending draft created),
+// gives no follow-up, and says "先挂了吧" -> assistant must remind user the unhandled requirement
+// will be saved to draft before hanging up, and emit hangup event without re-asking "要发吗".
+func TestVoiceRegressionHangupWithUnhandledDraftRemindsAndSaves(t *testing.T) {
+	h := newVoiceRegressionHarness(t, func(callNum int, body string, w http.ResponseWriter) {
+		switch callNum {
+		case 1:
+			writeSSEToolPropose(w, "登录页加回车提交", "为登录页输入框添加回车键提交并防重复提交")
+		case 2:
+			argsBytes, _ := json.Marshal(map[string]any{
+				"reason":        "user_requested",
+				"farewell_text": "好的，下次见。",
+			})
+			chunk := map[string]any{
+				"choices": []any{
+					map[string]any{
+						"delta": map[string]any{
+							"tool_calls": []any{
+								map[string]any{
+									"index": 0,
+									"id":    "call_hangup_1",
+									"type":  "function",
+									"function": map[string]any{
+										"name":      "end_voice_call",
+										"arguments": string(argsBytes),
+									},
+								},
+							},
+						},
+					},
+				},
+			}
+			b, _ := json.Marshal(chunk)
+			fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", b)
+		default:
+			// Step after end_voice_call tool returns unhandled_draft_hint.
+			writeSSETextDeltas(w, "好的，刚才「登录页加回车提交」这个需求还没处理完，挂断会直接帮你存到草稿里，回来随时接着发。下次见。")
+		}
+	})
+
+	sid := "vs_reg_hangup_draft"
+	propSpoken, _, hasPending := h.sendVoiceTurnAndSynthesize(sid, "t_p1", "给登录页加个回车提交功能")
+	if !hasPending || !strings.Contains(propSpoken, "收到") {
+		t.Fatalf("expected pending draft with natural '收到' summary, got pending=%v spoken=%q", hasPending, propSpoken)
+	}
+
+	h.mu.Lock()
+	h.ttsSpoken = nil
+	h.mu.Unlock()
+
+	hangupSpoken, autoDisp, _ := h.sendVoiceTurnAndSynthesize(sid, "t_h1", "先聊到这，挂了吧")
+	if autoDisp || h.dispatchCount != 0 {
+		t.Fatalf("hangup must NOT dispatch unhandled draft, got auto=%v count=%d", autoDisp, h.dispatchCount)
+	}
+	if !strings.Contains(hangupSpoken, "草稿") || !strings.Contains(hangupSpoken, "还没处理完") {
+		t.Fatalf("expected friendly draft-save reminder before hangup, got %q", hangupSpoken)
+	}
+	if len(h.ttsSpoken) == 0 || !strings.Contains(h.ttsSpoken[0], "草稿") {
+		t.Fatalf("expected mock TTS to capture draft-save hangup reminder, got %v", h.ttsSpoken)
+	}
+
+	// P1-1: formatSpokenDraftSummary must redact secrets and collapse local absolute paths to basename.
+	redacted := formatSpokenDraftSummary(`修改 C:\workspace\secret\auth.go 并检查 sk-1234567890abcdef1234567890abcdef`, 60)
+	if strings.Contains(redacted, "sk-1234567890abcdef") || strings.Contains(redacted, `C:\workspace`) {
+		t.Fatalf("formatSpokenDraftSummary leaked secret or absolute path: %q", redacted)
+	}
+	if !strings.Contains(redacted, "auth.go") {
+		t.Fatalf("formatSpokenDraftSummary should keep bare filename auth.go, got %q", redacted)
+	}
+}

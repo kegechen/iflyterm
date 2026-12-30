@@ -360,6 +360,9 @@ class VoiceSessionService : Service() {
     private var idleWatchdogJob: Job? = null
     @Volatile
     private var lastVoiceActivityAtMs: Long = 0L
+
+    @Volatile
+    private var remindedPendingDispatchId: String = ""
     @Volatile
     private var lastSyncedVoiceId: String = ""
     private var lastSyncedEngineMode: String = ""
@@ -766,6 +769,7 @@ class VoiceSessionService : Service() {
         }
         if (switchedSession) {
             voiceSessionId = "v_" + UUID.randomUUID().toString().replace("-", "").take(12)
+            remindedPendingDispatchId = ""
         }
         hangingUp.set(false)
         audioFocusLost = false
@@ -1315,7 +1319,40 @@ class VoiceSessionService : Service() {
                 if (!st.running) break
                 val idleEligible = st.phase == Phase.LISTENING || st.phase == Phase.PAUSED
                 if (idleEligible && lastVoiceActivityAtMs > 0L) {
-                    val idleMs = System.currentTimeMillis() - lastVoiceActivityAtMs
+                    val nowMs = System.currentTimeMillis()
+                    val idleMs = nowMs - lastVoiceActivityAtMs
+                    // Gentle one-time reminder (~90s) if a non-expired requirement draft has been left unanswered.
+                    val pending = st.pendingDispatch
+                    val pushInFlight = synchronized(pushQueueLock) { pushBroadcastInFlight }
+                    if (st.phase == Phase.LISTENING && !micMutedFlag && !audioFocusLost &&
+                        latestPartial.isBlank() && st.livePartialText.isBlank() &&
+                        st.revokeCountdownMs == 0L && confirmingDispatchId.get() == null && !pushInFlight &&
+                        pending != null &&
+                        (pending.expiresAtMs <= 0L || nowMs < pending.expiresAtMs) &&
+                        idleMs >= 90_000L &&
+                        remindedPendingDispatchId != pending.dispatchId
+                    ) {
+                        remindedPendingDispatchId = pending.dispatchId
+                        val reminder = VoiceTurnController.buildPendingDraftIdleReminder(pending.summary)
+                        appendEntry("assistant", reminder)
+                        // Switch to SPEAKING before enqueueing so speaker AEC/barge-in gate protects
+                        // against self-capture, without refreshing lastVoiceActivityAtMs (preserves 15m auto-stop).
+                        updateState {
+                            it.copy(
+                                phase = Phase.SPEAKING,
+                                statusHint = "提醒待确认需求..."
+                            )
+                        }
+                        if (!speakQuickPrompt(reminder)) {
+                            updateState {
+                                it.copy(
+                                    phase = Phase.LISTENING,
+                                    statusHint = "聆听中..."
+                                )
+                            }
+                        }
+                        continue
+                    }
                     val limitMs = if (micMutedFlag) IDLE_AUTO_STOP_MUTED_MS else IDLE_AUTO_STOP_MS
                     if (idleMs >= limitMs) {
                         DiagLogStore.log("Voice", "idle timeout (${idleMs / 1000}s, muted=$micMutedFlag), auto-stopping voice call to save battery")
@@ -2284,13 +2321,19 @@ class VoiceSessionService : Service() {
         interruptPlaybackAndUpstream()
 
         val cur = _state.value
+        val nowMs = System.currentTimeMillis()
+        val activePending = cur.pendingDispatch?.takeIf {
+            it.prompt.isNotBlank() && (it.expiresAtMs <= 0L || nowMs < it.expiresAtMs)
+        }
         val recentUserTexts = cur.entries.filter { it.role == "user" }.map { it.text }
         val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
         val farewell = VoiceTurnController.buildWarmFarewell(
             mode = currentMode,
             bluetoothScoActive = cur.bluetoothScoActive,
             recentTexts = recentUserTexts,
-            hourOfDay = hour
+            hourOfDay = hour,
+            hasPendingDraft = activePending != null,
+            pendingDraftSummary = activePending?.summary.orEmpty()
         )
         appendEntry("assistant", farewell)
         updateState {
@@ -2306,7 +2349,7 @@ class VoiceSessionService : Service() {
             sseTurnDone.set(true)
             ttsGeneration.get()
         }
-        scheduleHangupWatchdog(6000L)
+        scheduleHangupWatchdog(if (activePending != null) 8500L else 6000L)
         val enqueued = enqueueTtsSentence(farewell, gen, edgeTimeoutMs = 1500L)
         if (!enqueued) {
             stopSessionAndSelf()
@@ -2526,7 +2569,7 @@ class VoiceSessionService : Service() {
                         )
                     }
                     updateNotification("正在挂断...")
-                    scheduleHangupWatchdog(6000L)
+                    scheduleHangupWatchdog(if (farewell.length > 24 || _state.value.pendingDispatch != null) 8500L else 6000L)
                 }
 
                 override fun onDone(fullText: String, deferredToPush: Boolean) {
@@ -3194,7 +3237,7 @@ class VoiceSessionService : Service() {
         edgeTimeoutMs: Long = 0L,
         perf: VoiceTurnPerfTracker? = null
     ): Boolean {
-        val clean = sentence.trim()
+        val clean = VoiceTurnController.dedupSpokenText(sentence)
         if (clean.isEmpty() || stopping.get()) return false
         val voiceId = VoiceModelPluginStore.getTtsVoice(this)
         val callRef = AtomicReference<Call?>(null)
@@ -3273,16 +3316,16 @@ class VoiceSessionService : Service() {
         }
     }
 
-    private fun speakQuickPrompt(text: String) {
+    private fun speakQuickPrompt(text: String): Boolean {
         val clean = text.trim()
-        if (clean.isEmpty() || stopping.get()) return
+        if (clean.isEmpty() || stopping.get()) return false
         resetAssistantTurnTracking(clearPendingInterrupted = false)
         stopPlaybackOnly()
         val gen = synchronized(ttsLock) {
             sseTurnDone.set(true)
             ttsGeneration.get()
         }
-        enqueueTtsSentence(clean, gen)
+        return enqueueTtsSentence(clean, gen)
     }
 
     private fun stopPlaybackOnly(preservePushSlot: Boolean = false) {
@@ -3584,6 +3627,7 @@ class VoiceSessionService : Service() {
         pendingPushPerfByTrace.values.forEach { it.finishAndReport("hangup") }
         pendingPushPerfByTrace.clear()
         micMutedFlag = false
+        remindedPendingDispatchId = ""
         hangupWatchdogJob?.cancel()
         hangupWatchdogJob = null
         idleWatchdogJob?.cancel()

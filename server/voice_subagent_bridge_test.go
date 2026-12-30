@@ -969,7 +969,7 @@ func TestVoiceHabitsPersistenceAndRuleSeparation(t *testing.T) {
 		Habits:        loaded,
 	})
 	if !strings.Contains(sysPrompt, "开车播报时每条不超过两句话，直接给结论") ||
-		!strings.Contains(sysPrompt, "准备好了，要发吗") ||
+		!strings.Contains(sysPrompt, "先说「收到」") ||
 		!strings.Contains(sysPrompt, "说话习惯类") ||
 		!strings.Contains(sysPrompt, "机制类") {
 		t.Fatalf("system prompt missing persisted habits or rule separation: %s", sysPrompt)
