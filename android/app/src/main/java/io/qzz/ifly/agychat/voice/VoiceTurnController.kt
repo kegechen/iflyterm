@@ -10,15 +10,24 @@ import java.util.Locale
  */
 object VoiceTurnController {
 
-    const val COMMIT_BUFFER_MS = 700L
-    const val INCOMPLETE_EXTENSION_MS = 1500L
+    const val COMMIT_BUFFER_MS = 400L
+    const val FAST_COMMAND_SILENCE_MS = 500L
+    const val FAST_COMMAND_BUFFER_MS = 200L
+    const val INCOMPLETE_EXTENSION_MS = 1100L
     const val DISPATCH_REVOKE_COUNTDOWN_MS = 3000L
 
     private val INCOMPLETE_TAILS = listOf(
         "因为", "但是", "不过", "如果", "然后", "比如", "就是", "而且", "所以",
         "虽然", "或者", "还是", "那么", "另外", "首先", "其次", "嗯", "那个",
-        "我想想", "就是说", "也就是说", "比如说", "如果说", "的", "了", "着",
+        "我想想", "就是说", "也就是说", "比如说", "如果说",
         ",", "，", "、"
+    )
+
+    // Complete 1-2 char conversational replies that must NOT incur the +1.1s incomplete extension.
+    private val COMPLETE_SHORT_REPLIES = setOf(
+        "好的", "好吧", "可以", "行吧", "行了", "是的", "对的", "没错", "继续", "展开",
+        "说说", "听见", "听到", "收到", "明白", "懂了", "谢谢", "嗯好", "可以的", "没问题",
+        "发", "发吧", "发送", "派发", "取消", "算了", "挂了", "拜拜", "再见", "停"
     )
 
     private val CANCEL_KEYWORDS = listOf("取消", "算了", "别发", "停止", "不要发", "中止", "等等", "先不发", "不用发")
@@ -57,33 +66,48 @@ object VoiceTurnController {
     // to prevent client/server confirmation drift.
     private val CANONICAL_EXPLICIT_SEND_CMDS = listOf(
         "直接发过去吧", "直接发出去吧", "直接发过去", "直接发出去",
-        "确认发送吧", "确认派发吧", "确认发送", "确认派发", "直接发送", "发送出去",
+        "确认发送吧", "确认派发吧", "确认发吧", "确认发送", "确认派发", "确认发",
+        "直接发送", "发送出去", "发给主会话", "发给电脑吧", "发给电脑",
+        "就这样发吧", "就这么发吧", "就这样发", "就这么发",
+        "帮我发过去", "帮我发出去", "帮我发送", "帮我发吧", "帮我发",
         "发出去吧", "发过去吧", "直接发吧", "立刻发送", "马上发送", "现在发送",
         "立刻发吧", "马上发吧", "现在发吧",
         "发出去", "发过去", "直接发", "立刻发", "马上发", "现在发",
-        "发送吧", "派发吧", "发送", "派发", "发吧"
+        "发送吧", "派发吧", "发了吧", "发送", "派发", "发吧", "发了", "发呗"
     )
 
     private val MANUAL_SEND_TAILS = listOf("发吧", "就这样发", "发送吧", "你觉得呢", "你说呢")
 
-    /**
-     * Returns true when the current partial utterance looks syntactically unfinished
-     * (e.g., ends with a conjunction/filler or is too short), so we extend silence wait.
-     * Single-char "发" is ONLY exempted when a dispatch draft is currently pending.
-     */
-    fun looksIncomplete(rawText: String, hasPendingDispatch: Boolean = false): Boolean {
+    fun isFastVoiceCommand(rawText: String, hasPendingDispatch: Boolean = false): Boolean {
         val text = rawText.trim()
-        if (text.isEmpty()) return true
-        // Complete short voice commands must not incur the +1.5s incomplete penalty.
-        if (matchesPureVoiceSendCommand(text) ||
+        if (text.isEmpty() || text.length > 16) return false
+        return matchesPureVoiceSendCommand(text) ||
             (hasPendingDispatch && matchesNaturalVoiceDispatchConfirm(text)) ||
             matchesCancelCommand(text) ||
             matchesHangupCommand(text) ||
             matchesStopSpeakingCommand(text)
-        ) {
+    }
+
+    /**
+     * Returns true when the current partial utterance looks syntactically unfinished
+     * (e.g., ends with a conjunction/filler or is an incomplete fragment), so we extend silence wait.
+     * Terminal punctuation from Zipformer-punct and common complete short replies do NOT incur penalty.
+     */
+    fun looksIncomplete(rawText: String, hasPendingDispatch: Boolean = false): Boolean {
+        val text = rawText.trim()
+        if (text.isEmpty()) return true
+        if (isFastVoiceCommand(text, hasPendingDispatch)) {
             return false
         }
+        val norm = normalizeForMatch(text)
+        if (norm in COMPLETE_SHORT_REPLIES) return false
         val effectiveLen = text.count { !it.isWhitespace() && it !in "，。！？、,.!?;；" }
+        if (effectiveLen < 2) return true
+        // Zipformer-punct explicitly emitted terminal punctuation -> utterance is complete.
+        val lastChar = text.last()
+        if (effectiveLen >= 3 && (lastChar == '。' || lastChar == '？' || lastChar == '！' || lastChar == '?' || lastChar == '!')) {
+            return false
+        }
         if (effectiveLen < 3) return true
         val lower = text.lowercase(Locale.US)
         return INCOMPLETE_TAILS.any { lower.endsWith(it) }
@@ -100,24 +124,33 @@ object VoiceTurnController {
     }
 
     /**
-     * Computes total silence duration required before entering the 1.8s visual/audible commit buffer.
+     * Computes total silence duration required before entering the visual commit buffer.
+     * Short unambiguous commands (e.g. "发/发吧/确认发送/取消/挂了吧") use a snappy 500ms window.
      */
     fun requiredSilenceBeforeBufferMs(
         baseSilenceMs: Long,
         partialText: String,
         hasPendingDispatch: Boolean = false
     ): Long {
-        val clamped = baseSilenceMs.coerceIn(800L, 4500L)
+        if (isFastVoiceCommand(partialText, hasPendingDispatch)) {
+            return FAST_COMMAND_SILENCE_MS
+        }
+        val clamped = baseSilenceMs.coerceIn(550L, 4500L)
         return if (looksIncomplete(partialText, hasPendingDispatch)) clamped + INCOMPLETE_EXTENSION_MS else clamped
     }
+
+    fun requiredCommitBufferMs(partialText: String, hasPendingDispatch: Boolean = false): Long =
+        if (isFastVoiceCommand(partialText, hasPendingDispatch)) FAST_COMMAND_BUFFER_MS else COMMIT_BUFFER_MS
 
     private val ALLOWED_CONFIRM_IDIOMS = listOf(
         "不用再问我了", "不用再问了", "不用再问", "不用问我了", "不用问了",
         "别再问我了", "别再问了", "别再问", "别问我了", "别问了",
         "不要再问我了", "不要再问了", "不要再问",
-        "没问题", "没毛病", "可以的", "好的", "好吧", "行吧", "行了",
-        "那就", "那先", "嗯嗯", "赶紧", "麻烦", "嗯", "行", "好", "那", "请", "就"
+        "没问题", "没毛病", "可以的", "可以", "好的", "好吧", "行了",
+        "那就", "那先", "嗯嗯", "赶紧", "麻烦"
     )
+
+    private val LEADING_CONFIRM_FILLERS = listOf("行吧", "嗯", "行", "好", "那", "请", "就")
 
     // Pre-strip hard guards: questions (including ASR without '?'), conditions, deferrals,
     // modifications, resets, cancellations, and direct negations.
@@ -161,6 +194,16 @@ object VoiceTurnController {
                 s = s.replace(idiom, "")
             }
         }
+        var changed = true
+        while (changed) {
+            changed = false
+            for (lead in LEADING_CONFIRM_FILLERS) {
+                if (s.startsWith(lead)) {
+                    s = s.removePrefix(lead)
+                    changed = true
+                }
+            }
+        }
         return s
     }
 
@@ -185,7 +228,7 @@ object VoiceTurnController {
                 rem = rem.removePrefix(cmd)
                 matchedCount++
             } else {
-                val stripped = rem.trimStart('吧', '啊', '呀', '啦', '了')
+                val stripped = rem.trimStart('吧', '呗', '啊', '呀', '啦', '了')
                 if (stripped.length < rem.length && matchedCount > 0) {
                     rem = stripped
                 } else {
@@ -203,8 +246,7 @@ object VoiceTurnController {
 
     /**
      * Natural hands-free voice confirmation when a pending dispatch draft is ALREADY displayed/announced:
-     * Supports both explicit send commands and concise pending confirmations ("发" / "好的发")
-     * while rejecting bare fillers ("嗯/好/好的/行"), questions, conditions, modifications, and negations.
+     * Mirrors server/voice_concierge.go:isPendingDraftVoiceConfirm identically.
      */
     fun matchesNaturalVoiceDispatchConfirm(spoken: String): Boolean {
         val raw = spoken.trim()
@@ -214,8 +256,16 @@ object VoiceTurnController {
         val normSpoken = stripAllowedConfirmIdioms(normalizeForMatch(raw))
         if (normSpoken.isEmpty()) return false
         if (POST_STRIP_NEGATION_GUARDS.any { normSpoken.contains(it) }) return false
-        // When a draft is ALREADY pending ("准备好了，要发吗"), accept concise "发" / "发了" / "确认执行".
-        return normSpoken == "发" || normSpoken == "发了" || normSpoken == "确认执行"
+        return normSpoken == "发" ||
+            normSpoken == "发啊" ||
+            normSpoken == "发呀" ||
+            normSpoken == "发啦" ||
+            normSpoken == "发吧发吧" ||
+            normSpoken == "确认执行" ||
+            normSpoken == "确认执行吧" ||
+            normSpoken == "执行吧" ||
+            normSpoken == "开始发" ||
+            normSpoken == "开始吧"
     }
 
     /**
@@ -405,8 +455,8 @@ class SpokenSentenceChunker {
     }
 
     private fun findCutIndex(sb: CharSequence, isFirstChunk: Boolean): Int {
-        val commaMin = if (isFirstChunk) 8 else 38
-        val hardMax = if (isFirstChunk) 24 else 90
+        val commaMin = if (isFirstChunk) 6 else 36
+        val hardMax = if (isFirstChunk) 18 else 90
         for (i in 0 until sb.length) {
             val c = sb[i]
             if (c == '。' || c == '！' || c == '？' || c == '；' || c == '\n' || c == '!' || c == '?') {

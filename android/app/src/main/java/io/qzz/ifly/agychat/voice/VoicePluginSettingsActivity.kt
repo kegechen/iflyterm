@@ -827,10 +827,10 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     private fun showEouSilenceSheet() {
         val cur = VoiceModelPluginStore.getEouSilenceMs(this)
         val presets = listOf(
-            900L to ("0.9 秒 · 极速响应" to "短句快问快答"),
-            1300L to ("1.3 秒 · 流畅推荐" to "自然对话默认节奏"),
-            2000L to ("2.0 秒 · 边想边说" to "思考时不易抢发"),
-            3000L to ("3.0 秒 · 深度思考" to "适合长段架构讨论")
+            650L to ("0.65 秒 · 极速响应" to "短句快问快答，说完即发"),
+            850L to ("0.85 秒 · 流畅推荐" to "自然对话默认节奏，兼顾防截断"),
+            1400L to ("1.4 秒 · 边想边说" to "思考停顿时不易抢发"),
+            2200L to ("2.2 秒 · 深度思考" to "适合长段架构讨论")
         )
         showTrackedSheet {
             ThemeHelper.showActionSheet(

@@ -58,6 +58,7 @@ object VoiceModelPluginStore {
     private const val KEY_MIRROR_PREFIX = "mirror_prefix"
     private const val KEY_CUSTOM_MIRRORS = "custom_mirror_prefixes"
     private const val KEY_EOU_SILENCE_MS = "eou_silence_ms"
+    private const val KEY_EOU_SILENCE_MS_V2 = "eou_silence_ms_v2"
     private const val KEY_DEFAULT_MODE = "default_mode"
     private const val KEY_CUSTOM_MANIFEST_URL = "custom_manifest_url"
     private const val KEY_ASSISTANT_NAME = "assistant_name"
@@ -767,11 +768,22 @@ object VoiceModelPluginStore {
         return TTS_VOICE_OPTIONS.firstOrNull { it.id == id } ?: TTS_VOICE_OPTIONS.first()
     }
 
-    fun getEouSilenceMs(context: Context): Long =
-        prefs(context).getLong(KEY_EOU_SILENCE_MS, 1300L).coerceIn(800L, 4500L)
+    fun getEouSilenceMs(context: Context): Long {
+        val p = prefs(context)
+        if (p.contains(KEY_EOU_SILENCE_MS_V2)) {
+            return p.getLong(KEY_EOU_SILENCE_MS_V2, 850L).coerceIn(550L, 4500L)
+        }
+        // Preserve explicit slow-thinking preference (>= 1800ms) from v1; otherwise adopt faster 850ms default.
+        val legacy = p.getLong(KEY_EOU_SILENCE_MS, -1L)
+        return if (legacy >= 1800L) legacy.coerceIn(550L, 4500L) else 850L
+    }
 
     fun setEouSilenceMs(context: Context, ms: Long) {
-        prefs(context).edit().putLong(KEY_EOU_SILENCE_MS, ms.coerceIn(800L, 4500L)).apply()
+        val clamped = ms.coerceIn(550L, 4500L)
+        prefs(context).edit()
+            .putLong(KEY_EOU_SILENCE_MS_V2, clamped)
+            .putLong(KEY_EOU_SILENCE_MS, clamped)
+            .apply()
     }
 
     fun isAutoBargeInEnabled(context: Context): Boolean =

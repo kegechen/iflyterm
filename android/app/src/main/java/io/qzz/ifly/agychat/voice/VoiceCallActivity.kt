@@ -448,7 +448,7 @@ class VoiceCallActivity : AppCompatActivity() {
         val dispatchBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         dispatchConfirmBtn = createActionChip("确认派发", 0xFF10B981.toInt(), Color.WHITE) {
             VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_CONFIRM_DISPATCH) {
-                putExtra(VoiceSessionService.EXTRA_ENQUEUE_IF_BUSY, false)
+                putExtra(VoiceSessionService.EXTRA_ENQUEUE_IF_BUSY, true)
             }
         }
         dispatchQueueBtn = createActionChip("忙碌排队", 0x33FFFFFF, Color.WHITE) {
@@ -816,7 +816,7 @@ class VoiceCallActivity : AppCompatActivity() {
                         " · 电脑忙碌将自动排队"
                     } else ""
                     dispatchTitle.text = "待派发方案$busyNote"
-                    dispatchBody.text = "${d.summary.ifBlank { d.prompt.take(120) }}\n直接说「确认发送 / 发过去吧」即可语音派发，说「取消」中止"
+                    dispatchBody.text = "${d.summary.ifBlank { d.prompt.take(120) }}\n直接说「发 / 确认发送 / 直接发」一次即可派发，说「取消」中止"
                     if (st.revokeCountdownMs > 0L) {
                         dispatchCountdownText.visibility = View.VISIBLE
                         dispatchCountdownText.text = "⏳ ${(st.revokeCountdownMs + 999) / 1000} 秒后自动发给电脑，说「取消」可撤回"

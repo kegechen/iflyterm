@@ -2085,13 +2085,14 @@ class VoiceSessionService : Service() {
                         val baseSilence = VoiceModelPluginStore.getEouSilenceMs(this@VoiceSessionService)
                         val hasPending = _state.value.pendingDispatch != null
                         val needSilence = VoiceTurnController.requiredSilenceBeforeBufferMs(baseSilence, latestPartial, hasPending)
+                        val needBuffer = VoiceTurnController.requiredCommitBufferMs(latestPartial, hasPending)
                         val silentFor = now - lastSpeechAtMs
                         if (silentFor >= needSilence && !micMutedFlag) {
                             if (bufferStartedAtMs == 0L) {
                                 bufferStartedAtMs = now
                             }
                             val elapsedBuf = now - bufferStartedAtMs
-                            val progress = (elapsedBuf.toFloat() / VoiceTurnController.COMMIT_BUFFER_MS).coerceIn(0f, 1f)
+                            val progress = (elapsedBuf.toFloat() / needBuffer).coerceIn(0f, 1f)
                             updateState {
                                 it.copy(
                                     phase = Phase.BUFFERING_SEND,
@@ -2099,7 +2100,7 @@ class VoiceSessionService : Service() {
                                     statusHint = "即将发送（继续说话可接上）..."
                                 )
                             }
-                            if (elapsedBuf >= VoiceTurnController.COMMIT_BUFFER_MS && !micMutedFlag) {
+                            if (elapsedBuf >= needBuffer && !micMutedFlag) {
                                 commitCurrentUtterance(eng)
                             }
                         }
@@ -2454,6 +2455,10 @@ class VoiceSessionService : Service() {
 
                 override fun onAutoDispatched(deliveryMode: String, summary: String, reason: String) {
                     if (turnGen != ttsGeneration.get() || stopping.get() || hangingUp.get()) return
+                    if (reason == "user_confirmed") {
+                        cancelRevokeCountdown()
+                        updateState { it.copy(pendingDispatch = null, revokeCountdownMs = 0L) }
+                    }
                     val modeTag = if (deliveryMode == "queued") "已排入待发队列" else "已直接发给主会话"
                     val desc = summary.ifBlank { if (reason == "user_confirmed") "已确认派发任务" else "只读查询指令" }
                     DiagLogStore.log("Voice", "auto_dispatched reason=$reason mode=$deliveryMode summary=$desc")
