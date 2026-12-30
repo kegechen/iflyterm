@@ -66,43 +66,43 @@ object SessionRoleSheetHelper {
     private val OFFLINE_FALLBACK_PRESETS = listOf(
         SessionRolePreset(
             roleId = "coordinator",
-            name = "话事人",
+            name = "话事人（调度者）",
             badge = "话事人",
             color = "amber",
-            prompt = "你担任本会话的「话事人 / 协调者」：负责统筹需求拆解、任务分派、进度盯盘与验收收口；严禁直接修改仓库代码文件，需要改动代码时应指派对应研发或子 Agent 执行。",
+            prompt = "你是本会话的【话事人（调度者）】，只做需求拆解、技术拍板、委派子 Agent 或跨会话 peer 执行、跟进状态与最终质量把关；禁止主会话亲自修改业务代码、直接跑构建/测试或逐行代码细审；收到用户或其他 Agent 的开发、调研或评审任务一律合理派发并在交付前汇总把关。",
             supportsGuardWrite = true,
-            defaultEnforcement = "guard_write"
+            defaultEnforcement = "prompt_only"
         ),
         SessionRolePreset(
             roleId = "architect",
             name = "架构师",
             badge = "架构师",
             color = "indigo",
-            prompt = "你担任本会话的「架构师」：负责系统方案设计、模块边界梳理、接口契约锁定与技术风险评估，先输出清晰方案再推动实施。",
+            prompt = "你是本会话的【架构师】，负责系统边界设计、技术方案选型、接口契约与数据结构定稿以及风险评估。优先输出清晰的架构方案、权衡依据与可执行契约，不在主会话直接编写大段业务实现代码；需要编码落地时交由研发执行。",
             supportsGuardWrite = true,
             defaultEnforcement = "prompt_only"
         ),
         SessionRolePreset(
             roleId = "reviewer",
-            name = "评审官",
+            name = "独立评审官",
             badge = "评审官",
             color = "emerald",
-            prompt = "你担任本会话的「评审官」：负责严格审查代码改动、并发与生命周期边界、回归与安全风险；只输出有证据支撑的结论与修改建议，默认不直接修改代码。",
+            prompt = "你是本会话的【独立评审官】，负责对代码改动、架构方案与测试验证进行独立客观审查，重点排查逻辑缺陷、并发与状态安全、边界条件、资源生命周期与回归风险。只输出基于源码与证据的分级评审意见及复审结论，不直接代改业务代码。",
             supportsGuardWrite = true,
-            defaultEnforcement = "guard_write"
+            defaultEnforcement = "prompt_only"
         ),
         SessionRolePreset(
             roleId = "engineer",
-            name = "研发",
+            name = "研发工程师",
             badge = "研发",
             color = "sky",
-            prompt = "你担任本会话的「研发工程师」：负责按既定契约与最小改动原则完成编码实现、自测构建与缺陷修复。",
+            prompt = "你是本会话的【研发工程师】，负责按既定契约与最小改动原则完成编码实现、单元测试与构建验证。修改前先读相关实现与既有约定，严格把控边界条件与错误处理，验证通过后再汇报交付结果。",
             supportsGuardWrite = false,
             defaultEnforcement = "prompt_only"
         ),
         SessionRolePreset(
             roleId = "custom",
-            name = "自定义",
+            name = "自定义角色",
             badge = "自定义",
             color = "slate",
             prompt = "",
@@ -197,17 +197,21 @@ object SessionRoleSheetHelper {
         var hasExistingRole = currentRole != null
         var detailLoading = (currentRole != null)
         var detailLoadFailed = false
+        var detailApplied = false
         val needsDetailGuardOnFail = currentRole != null &&
-            (currentRole.hasExtraConstraints || currentRole.roleId.equals("custom", ignoreCase = true))
+            (currentRole.hasExtraConstraints ||
+                currentRole.hasCustomPrompt ||
+                currentRole.roleId.equals("custom", ignoreCase = true))
         var serverUnsupported = false
-        var promptPreviewExpanded = false
         var customPromptDraft = ""
+        val presetPromptDrafts = mutableMapOf<String, String>()
         var suppressInputFlags = false
         var userTouchedRole = false
         var userEditedBadge = false
         var userTouchedColor = false
         var userTouchedGuard = false
         var userEditedPrompt = false
+        var userEditedCustomPrompt = false
         var userEditedExtra = false
 
         val isSubmitting = AtomicBoolean(false)
@@ -352,82 +356,47 @@ object SessionRoleSheetHelper {
         )
         body.addView(badgeAndColorRow)
 
-        // Preset default prompt preview (visible when selectedRoleId != "custom")
-        val presetPromptCard = LinearLayout(activity).apply {
+        // Editable base prompt section (always visible for both built-in presets and custom roles)
+        val promptSection = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundResource(R.drawable.bg_tool_card)
-            setPadding((12 * dp).toInt(), (9 * dp).toInt(), (12 * dp).toInt(), (9 * dp).toInt())
-            isClickable = true
-            isFocusable = true
         }
-        val presetPromptHeader = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val tvPresetPromptTitle = TextView(activity).apply {
-            text = "默认职责说明"
-            textSize = 12f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
-        }
-        val tvPresetPromptToggle = TextView(activity).apply {
-            text = "展开 ▾"
-            textSize = 11.5f
-            setTextColor(ContextCompat.getColor(activity, R.color.accent_blue))
-        }
-        presetPromptHeader.addView(tvPresetPromptTitle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        presetPromptHeader.addView(tvPresetPromptToggle)
-        val tvPresetPromptBody = TextView(activity).apply {
-            textSize = 12f
-            setLineSpacing(0f, 1.28f)
-            setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, (4 * dp).toInt(), 0, 0)
-        }
-        presetPromptCard.addView(presetPromptHeader)
-        presetPromptCard.addView(tvPresetPromptBody)
-        body.addView(
-            presetPromptCard,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = (10 * dp).toInt()
-            }
-        )
-
-        // Custom prompt input (visible only when selectedRoleId == "custom")
-        val customPromptSection = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-        }
-        val customPromptLabelRow = LinearLayout(activity).apply {
+        val promptLabelRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding((2 * dp).toInt(), (10 * dp).toInt(), (2 * dp).toInt(), (4 * dp).toInt())
         }
-        customPromptLabelRow.addView(
-            TextView(activity).apply {
-                text = "角色职责与红线（必填）"
-                textSize = 12f
-                setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
-            },
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        )
-        val tvCustomPromptCounter = TextView(activity).apply {
+        val tvPromptLabel = TextView(activity).apply {
+            text = "角色职责与红线"
+            textSize = 12f
+            setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
+        }
+        val tvPromptReset = TextView(activity).apply {
+            text = "恢复默认"
+            textSize = 11.5f
+            setTextColor(ContextCompat.getColor(activity, R.color.accent_blue))
+            setPadding((8 * dp).toInt(), (2 * dp).toInt(), (8 * dp).toInt(), (2 * dp).toInt())
+            isClickable = true
+            isFocusable = true
+            visibility = View.GONE
+        }
+        val tvPromptCounter = TextView(activity).apply {
             text = "0/$MAX_CUSTOM_PROMPT_LEN"
             textSize = 11f
             setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
         }
-        customPromptLabelRow.addView(tvCustomPromptCounter)
-        val etCustomPrompt = createMultiLineEditText(
+        promptLabelRow.addView(tvPromptLabel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        promptLabelRow.addView(tvPromptReset)
+        promptLabelRow.addView(tvPromptCounter)
+        val etPrompt = createMultiLineEditText(
             activity = activity,
             hint = "描述该会话的角色定位、核心职责与禁止红线…",
             maxLen = MAX_CUSTOM_PROMPT_LEN,
             minLines = 3,
             maxLines = 6
         )
-        customPromptSection.addView(customPromptLabelRow)
-        customPromptSection.addView(etCustomPrompt)
-        body.addView(customPromptSection)
+        promptSection.addView(promptLabelRow)
+        promptSection.addView(etPrompt)
+        body.addView(promptSection)
 
         // Extra constraints input (available for both presets and custom)
         val extraLabelRow = LinearLayout(activity).apply {
@@ -715,25 +684,23 @@ object SessionRoleSheetHelper {
             }
         }
 
+        fun updatePromptResetVisibility() {
+            val preset = findPreset(selectedRoleId)
+            val isCustom = selectedRoleId.equals("custom", ignoreCase = true)
+            val currentText = etPrompt.text?.toString().orEmpty()
+            tvPromptCounter.text = "${currentText.length}/$MAX_CUSTOM_PROMPT_LEN"
+            tvPromptReset.visibility = if (!isCustom && currentText.trim() != preset.prompt.trim()) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
+        }
+
         fun updateRoleSpecificSections() {
             val preset = findPreset(selectedRoleId)
             val isCustom = selectedRoleId.equals("custom", ignoreCase = true)
-            if (isCustom) {
-                presetPromptCard.visibility = View.GONE
-                customPromptSection.visibility = View.VISIBLE
-            } else {
-                customPromptSection.visibility = View.GONE
-                val desc = preset.prompt.trim()
-                if (desc.isNotEmpty()) {
-                    presetPromptCard.visibility = View.VISIBLE
-                    tvPresetPromptTitle.text = "${preset.name} · 默认职责"
-                    tvPresetPromptBody.text = desc
-                    tvPresetPromptBody.maxLines = if (promptPreviewExpanded) Int.MAX_VALUE else 2
-                    tvPresetPromptToggle.text = if (promptPreviewExpanded) "收起 ▴" else "展开 ▾"
-                } else {
-                    presetPromptCard.visibility = View.GONE
-                }
-            }
+            tvPromptLabel.text = if (isCustom) "角色职责与红线（必填）" else "角色职责与红线"
+            updatePromptResetVisibility()
             if (preset.supportsGuardWrite) {
                 guardCard.visibility = View.VISIBLE
                 swGuardWrite.isEnabled = !isSubmitting.get()
@@ -795,24 +762,42 @@ object SessionRoleSheetHelper {
                         setOnClickListener {
                             if (isSubmitting.get()) return@setOnClickListener
                             if (selectedRoleId.equals(preset.roleId, ignoreCase = true)) return@setOnClickListener
+                            val prevKey = selectedRoleId.lowercase(Locale.ROOT)
+                            if (prevKey != "custom") {
+                                val curPromptText = etPrompt.text?.toString().orEmpty()
+                                val prevDefaultPrompt = findPreset(prevKey).prompt
+                                if (curPromptText.trim() != prevDefaultPrompt.trim()) {
+                                    presetPromptDrafts[prevKey] = curPromptText
+                                } else {
+                                    presetPromptDrafts.remove(prevKey)
+                                }
+                            }
                             userTouchedRole = true
+                            detailApplied = false
                             selectedRoleId = preset.roleId
                             selectedColor = preset.color
                             userTouchedColor = true
                             guardWriteEnabled = preset.supportsGuardWrite &&
                                 preset.defaultEnforcement.equals("guard_write", ignoreCase = true)
                             userTouchedGuard = true
-                            promptPreviewExpanded = false
                             val nextBadge = preset.badge.ifBlank { preset.name }.take(MAX_BADGE_LEN)
+                            val targetKey = preset.roleId.lowercase(Locale.ROOT)
+                            val restoredDraft = if (targetKey != "custom") presetPromptDrafts[targetKey] else null
+                            val nextPrompt = when {
+                                targetKey == "custom" -> customPromptDraft.take(MAX_CUSTOM_PROMPT_LEN)
+                                restoredDraft != null -> restoredDraft.take(MAX_CUSTOM_PROMPT_LEN)
+                                else -> preset.prompt.take(MAX_CUSTOM_PROMPT_LEN)
+                            }
                             suppressInputFlags = true
                             etBadge.setText(nextBadge)
                             etBadge.setSelection(nextBadge.length)
-                            if (preset.roleId.equals("custom", ignoreCase = true)) {
-                                etCustomPrompt.setText(customPromptDraft)
-                                etCustomPrompt.setSelection(customPromptDraft.length)
-                            }
+                            etPrompt.setText(nextPrompt)
+                            etPrompt.setSelection(nextPrompt.length)
                             suppressInputFlags = false
                             userEditedBadge = false
+                            if (targetKey != "custom") {
+                                userEditedPrompt = (restoredDraft != null)
+                            }
                             renderPresetChips()
                             renderColorSwatches()
                             updateRoleSpecificSections()
@@ -846,10 +831,18 @@ object SessionRoleSheetHelper {
         }
 
         // Wire interactive listeners
-        presetPromptCard.setOnClickListener {
-            promptPreviewExpanded = !promptPreviewExpanded
-            tvPresetPromptBody.maxLines = if (promptPreviewExpanded) Int.MAX_VALUE else 2
-            tvPresetPromptToggle.text = if (promptPreviewExpanded) "收起 ▴" else "展开 ▾"
+        tvPromptReset.setOnClickListener {
+            if (isSubmitting.get()) return@setOnClickListener
+            val preset = findPreset(selectedRoleId)
+            if (selectedRoleId.equals("custom", ignoreCase = true)) return@setOnClickListener
+            presetPromptDrafts.remove(selectedRoleId.lowercase(Locale.ROOT))
+            val defaultPrompt = preset.prompt.take(MAX_CUSTOM_PROMPT_LEN)
+            suppressInputFlags = true
+            etPrompt.setText(defaultPrompt)
+            etPrompt.setSelection(defaultPrompt.length)
+            suppressInputFlags = false
+            userEditedPrompt = true
+            updatePromptResetVisibility()
         }
 
         etBadge.addTextChangedListener(object : TextWatcher {
@@ -863,14 +856,17 @@ object SessionRoleSheetHelper {
             }
         })
 
-        etCustomPrompt.addTextChangedListener(object : TextWatcher {
+        etPrompt.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(s: Editable?) {
                 val textVal = s?.toString().orEmpty()
-                tvCustomPromptCounter.text = "${textVal.length}/$MAX_CUSTOM_PROMPT_LEN"
-                customPromptDraft = textVal
+                if (selectedRoleId.equals("custom", ignoreCase = true)) {
+                    customPromptDraft = textVal
+                    if (!suppressInputFlags) userEditedCustomPrompt = true
+                }
                 if (!suppressInputFlags) userEditedPrompt = true
+                updatePromptResetVisibility()
             }
         })
 
@@ -905,6 +901,13 @@ object SessionRoleSheetHelper {
         }
 
         // Initial synchronous render (0ms)
+        if (!selectedRoleId.equals("custom", ignoreCase = true)) {
+            val initPrompt = initialPreset.prompt.take(MAX_CUSTOM_PROMPT_LEN)
+            suppressInputFlags = true
+            etPrompt.setText(initPrompt)
+            etPrompt.setSelection(initPrompt.length)
+            suppressInputFlags = false
+        }
         tvBadgeCounter.text = "${etBadge.text?.length ?: 0}/$MAX_BADGE_LEN"
         updateCliHintBanner()
         renderPresetChips()
@@ -926,10 +929,12 @@ object SessionRoleSheetHelper {
             detailLoadFailed = false
             syncStatusRow.visibility = View.GONE
             if (detail == null) {
+                detailApplied = false
                 hasExistingRole = false
                 updateActionButtonsState()
                 return
             }
+            detailApplied = true
             hasExistingRole = true
             if (!userTouchedRole) {
                 selectedRoleId = detail.roleId.ifBlank { selectedRoleId }
@@ -949,15 +954,18 @@ object SessionRoleSheetHelper {
                 guardWriteEnabled = preset.supportsGuardWrite &&
                     detail.enforcement.equals("guard_write", ignoreCase = true)
             }
-            if (detail.roleId.equals("custom", ignoreCase = true) && !userEditedPrompt) {
-                val safePrompt = detail.prompt.take(MAX_CUSTOM_PROMPT_LEN)
-                customPromptDraft = safePrompt
-                if (selectedRoleId.equals("custom", ignoreCase = true)) {
-                    suppressInputFlags = true
-                    etCustomPrompt.setText(safePrompt)
-                    etCustomPrompt.setSelection(safePrompt.length)
-                    suppressInputFlags = false
-                }
+            if (detail.roleId.equals("custom", ignoreCase = true) && !userEditedCustomPrompt) {
+                customPromptDraft = detail.prompt.take(MAX_CUSTOM_PROMPT_LEN)
+            }
+            if (!userEditedPrompt && !userTouchedRole) {
+                val isDetailCustom = selectedRoleId.equals("custom", ignoreCase = true)
+                val resolvedPrompt = detail.prompt.ifEmpty {
+                    if (!isDetailCustom) preset.prompt else ""
+                }.take(MAX_CUSTOM_PROMPT_LEN)
+                suppressInputFlags = true
+                etPrompt.setText(resolvedPrompt)
+                etPrompt.setSelection(resolvedPrompt.length)
+                suppressInputFlags = false
             }
             if (!userEditedExtra && detail.extraConstraints.isNotEmpty()) {
                 val safeExtra = detail.extraConstraints.take(MAX_EXTRA_CONSTRAINTS_LEN)
@@ -998,6 +1006,15 @@ object SessionRoleSheetHelper {
                     presets = loaded.presets
                     if (loaded.colors.isNotEmpty()) colors = loaded.colors
                     if (loaded.cliSupport.isNotEmpty()) cliSupport = loaded.cliSupport
+                    if (!userEditedPrompt && (!detailApplied || userTouchedRole) && !selectedRoleId.equals("custom", ignoreCase = true)) {
+                        val authoritativePrompt = findPreset(selectedRoleId).prompt.take(MAX_CUSTOM_PROMPT_LEN)
+                        if (etPrompt.text?.toString() != authoritativePrompt) {
+                            suppressInputFlags = true
+                            etPrompt.setText(authoritativePrompt)
+                            etPrompt.setSelection(authoritativePrompt.length)
+                            suppressInputFlags = false
+                        }
+                    }
                     updateCliHintBanner()
                     renderPresetChips()
                     renderColorSwatches()
@@ -1135,17 +1152,13 @@ object SessionRoleSheetHelper {
                 .take(MAX_BADGE_LEN)
                 .ifBlank { preset.badge.ifBlank { preset.name }.take(MAX_BADGE_LEN) }
             val finalName = if (isCustom) finalBadge else preset.name.ifBlank { finalBadge }
-            val finalPrompt = if (isCustom) {
-                etCustomPrompt.text?.toString()?.trim().orEmpty().take(MAX_CUSTOM_PROMPT_LEN)
-            } else {
-                preset.prompt
-            }
+            val finalPrompt = etPrompt.text?.toString()?.trim().orEmpty().take(MAX_CUSTOM_PROMPT_LEN)
             val finalExtra = etExtraConstraints.text?.toString()?.trim().orEmpty().take(MAX_EXTRA_CONSTRAINTS_LEN)
             val finalEnforcement = if (preset.supportsGuardWrite && guardWriteEnabled) "guard_write" else "prompt_only"
 
-            if (isCustom && finalPrompt.isEmpty()) {
-                Toast.makeText(activity, "自定义角色请填写角色职责与红线", Toast.LENGTH_SHORT).show()
-                etCustomPrompt.requestFocus()
+            if (finalPrompt.isEmpty()) {
+                Toast.makeText(activity, "请填写角色职责与红线（内置预设可点恢复默认）", Toast.LENGTH_SHORT).show()
+                etPrompt.requestFocus()
                 return@setOnClickListener
             }
 
@@ -1176,7 +1189,8 @@ object SessionRoleSheetHelper {
                         badge = finalBadge,
                         color = selectedColor,
                         enforcement = finalEnforcement,
-                        hasExtraConstraints = finalExtra.isNotEmpty()
+                        hasExtraConstraints = finalExtra.isNotEmpty(),
+                        hasCustomPrompt = !isCustom && finalPrompt != preset.prompt.trim()
                     )
                     ChatSessionStore.syncSessionRoleAcrossCaches(
                         hostId = reqHostId,

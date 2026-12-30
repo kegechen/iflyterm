@@ -62,6 +62,7 @@ data class SessionRoleSummary(
     val color: String,
     val enforcement: String = "prompt_only",
     val hasExtraConstraints: Boolean = false,
+    val hasCustomPrompt: Boolean = false,
     val rev: Long = 0L
 )
 
@@ -687,6 +688,7 @@ object AgyJsonParser {
             color = color,
             enforcement = enforcement,
             hasExtraConstraints = hasExtra,
+            hasCustomPrompt = o.optBoolean("has_custom_prompt", false),
             rev = o.optLong("rev", 0L)
         )
     }
