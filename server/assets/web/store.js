@@ -5,6 +5,14 @@ const LS_DYN_SORT = 'ifly_dynamic_sort';
 const LS_SEND_MODE = 'ifly_send_mode'; // 'enter' | 'ctrl_enter'
 const LS_HIDDEN_HIST = 'ifly_hidden_history_v1';
 const LS_RECENT_LAUNCH = 'ifly_recent_launch_v1';
+const LS_ASTUDIO_PROMOTED = 'ifly_astudio_promoted_v1';
+const LS_ASTUDIO_FOLDER_OPEN = 'ifly_astudio_folder_open_v1';
+
+export function isAStudioItem(item) {
+  if (!item) return false;
+  if (item.provider === 'astudio') return true;
+  return String(item.conversation_id || '').toLowerCase().startsWith('astudio:');
+}
 
 function readLS(key, fallback) {
   try {
@@ -398,6 +406,7 @@ export class ConversationOrderStabilizer {
 
 export function createInitialStore() {
   const hiddenArr = readJsonLS(LS_HIDDEN_HIST, []);
+  const promotedArr = readJsonLS(LS_ASTUDIO_PROMOTED, []);
   return {
     prefs: {
       theme: readLS(LS_THEME, 'system'), // system | light | dark
@@ -415,6 +424,9 @@ export function createInitialStore() {
     tabs: [],
     conversations: [],
     hiddenHistory: new Set(Array.isArray(hiddenArr) ? hiddenArr : []),
+    astudioPromoted: new Set(Array.isArray(promotedArr) ? promotedArr : []),
+    astudioFolderOpen: readLS(LS_ASTUDIO_FOLDER_OPEN, '0') === '1',
+    astudioFolderFilterCollapsed: false,
     historyVisibleLimit: 8,
     recentLaunches: readJsonLS(LS_RECENT_LAUNCH, []),
     rolePresets: null,
@@ -494,6 +506,14 @@ export function persistPrefs(store) {
 
 export function persistHiddenHistory(store) {
   writeLS(LS_HIDDEN_HIST, JSON.stringify(Array.from(store.hiddenHistory).slice(-200)));
+}
+
+export function persistAStudioPromoted(store) {
+  writeLS(LS_ASTUDIO_PROMOTED, JSON.stringify(Array.from(store.astudioPromoted).slice(-200)));
+}
+
+export function persistAStudioFolderOpen(store) {
+  writeLS(LS_ASTUDIO_FOLDER_OPEN, store.astudioFolderOpen ? '1' : '0');
 }
 
 export function recordRecentLaunch(store, command, args) {

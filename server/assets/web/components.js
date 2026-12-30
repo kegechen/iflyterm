@@ -15,7 +15,7 @@ import {
   shortConvId
 } from './markdown.js';
 import { fileDownloadUrl } from './api.js';
-import { setBoundedMap } from './store.js';
+import { setBoundedMap, isAStudioItem } from './store.js';
 
 function fastTextSig(str) {
   const s = String(str || '');
@@ -373,7 +373,20 @@ export function renderSidebarHtml(store) {
 
   const matchesRole = it => !activeRoleFilter || (it && it.role && roleFilterKey(it.role) === activeRoleFilter);
   const filterItem = it => matchesRole(it) && (!q || matchesLocalFilter(it, q) || (it.conversation_id && hitByConv.has(it.conversation_id)));
-  const visAgyTabs = agyTabs.filter(filterItem);
+  const isFoldedAStudio = it => isAStudioItem(it) && !(store.astudioPromoted && it.conversation_id && store.astudioPromoted.has(it.conversation_id));
+
+  const visAgyTabsAll = agyTabs.filter(filterItem);
+  const visAgyTabs = [];
+  const folderAStudioEntries = [];
+  const folderSeenCids = new Set();
+  for (const t of visAgyTabsAll) {
+    if (isFoldedAStudio(t)) {
+      folderAStudioEntries.push({ item: t, kind: 'agy' });
+      if (t.conversation_id) folderSeenCids.add(t.conversation_id);
+    } else {
+      visAgyTabs.push(t);
+    }
+  }
   const visOtherTabs = otherTabs.filter(filterItem);
 
   let visHistory;
@@ -386,12 +399,20 @@ export function renderSidebarHtml(store) {
     const histMap = new Map();
     for (const c of allHistory) {
       if (!q && store.hiddenHistory && store.hiddenHistory.has(c.conversation_id)) continue;
-      if (filterItem(c)) histMap.set(c.conversation_id, c);
+      if (!filterItem(c)) continue;
+      if (isFoldedAStudio(c)) {
+        if (c.conversation_id && !folderSeenCids.has(c.conversation_id)) {
+          folderSeenCids.add(c.conversation_id);
+          folderAStudioEntries.push({ item: c, kind: 'history' });
+        }
+        continue;
+      }
+      histMap.set(c.conversation_id, c);
     }
     if (q && !activeRoleFilter) {
       for (const h of store.globalSearch.hits) {
-        if (!tabCids.has(h.conversation_id) && !histMap.has(h.conversation_id)) {
-          histMap.set(h.conversation_id, {
+        if (!tabCids.has(h.conversation_id) && !histMap.has(h.conversation_id) && !folderSeenCids.has(h.conversation_id)) {
+          const hitItem = {
             conversation_id: h.conversation_id,
             provider: h.provider || '',
             title: h.title || shortConvId(h.conversation_id) || '历史对话',
@@ -400,19 +421,38 @@ export function renderSidebarHtml(store) {
             last_active_at: h.last_active_at || 0,
             message_count: 0,
             bound_pid: h.bound_pid || 0
-          });
+          };
+          if (isFoldedAStudio(hitItem)) {
+            folderSeenCids.add(h.conversation_id);
+            folderAStudioEntries.push({ item: hitItem, kind: 'history' });
+          } else {
+            histMap.set(h.conversation_id, hitItem);
+          }
         }
       }
     }
     visHistory = Array.from(histMap.values());
   } else {
+    // Separate folded AStudio history so it lives inside the AStudio folder without crowding regular history.
+    const regularHistory = [];
+    for (const c of allHistory) {
+      if (isFoldedAStudio(c)) {
+        if (store.hiddenHistory && store.hiddenHistory.has(c.conversation_id)) continue;
+        if (c.conversation_id && !folderSeenCids.has(c.conversation_id)) {
+          folderSeenCids.add(c.conversation_id);
+          folderAStudioEntries.push({ item: c, kind: 'history' });
+        }
+        continue;
+      }
+      regularHistory.push(c);
+    }
     // Slice initial window first, then exclude locally hidden items (aligned with Android MainActivity).
     const limit = store.historyVisibleLimit;
-    const windowSlice = allHistory.slice(0, limit);
+    const windowSlice = regularHistory.slice(0, limit);
     visHistory = windowSlice.filter(c => !store.hiddenHistory.has(c.conversation_id));
-    totalHiddenCount = Math.max(0, allHistory.length - limit);
+    totalHiddenCount = Math.max(0, regularHistory.length - limit);
     showExpandBtn = totalHiddenCount > 0;
-    showCollapseBtn = limit > 8 && totalHiddenCount === 0 && allHistory.length > 8;
+    showCollapseBtn = limit > 8 && totalHiddenCount === 0 && regularHistory.length > 8;
   }
 
   const renderCard = (item, kind) => {
@@ -516,12 +556,44 @@ export function renderSidebarHtml(store) {
       + (dyn ? '动态排序' : '静态排序') + '</span></div>';
     html += visAgyTabs.map(t => renderCard(t, 'agy')).join('');
   }
+  if (folderAStudioEntries.length > 0) {
+    const isFiltered = Boolean(q || activeRoleFilter);
+    const folderExpanded = isFiltered ? !store.astudioFolderFilterCollapsed : Boolean(store.astudioFolderOpen);
+    let runningCnt = 0;
+    let attentionCnt = 0;
+    for (const ent of folderAStudioEntries) {
+      if (ent.kind === 'history') continue;
+      const rs = ent.item && ent.item.run_state;
+      if (rs === 'running') runningCnt++;
+      else if (rs === 'needs_review' || rs === 'error' || rs === 'waiting') attentionCnt++;
+    }
+    const statusPills = (runningCnt > 0 ? '<span class="astudio-folder-pill running">' + runningCnt + ' 运行中</span>' : '')
+      + (attentionCnt > 0 ? '<span class="astudio-folder-pill attention">' + attentionCnt + ' 待处理</span>' : '');
+    html += '<div class="astudio-folder' + (folderExpanded ? ' open' : '') + '">'
+      + '<div class="astudio-folder-header">'
+      + '<button type="button" class="astudio-folder-toggle" data-act="toggle-astudio-folder" aria-expanded="' + (folderExpanded ? 'true' : 'false') + '">'
+      + '<span class="astudio-folder-icon" aria-hidden="true">' + (folderExpanded ? '📂' : '📁') + '</span>'
+      + '<span class="astudio-folder-title">AStudio 远控会话</span>'
+      + '<span class="astudio-folder-count">' + folderAStudioEntries.length + '</span>'
+      + statusPills
+      + '<span class="astudio-folder-chevron" aria-hidden="true">' + (folderExpanded ? '▾' : '▸') + '</span>'
+      + '</button>'
+      + '<button type="button" class="astudio-folder-new-btn" data-act="open-astudio-modal" title="新建 AStudio 角色/模型会话">+ 新建</button>'
+      + '</div>';
+    if (folderExpanded) {
+      html += '<div class="astudio-folder-body">'
+        + folderAStudioEntries.map(ent => renderCard(ent.item, ent.kind)).join('')
+        + '</div>';
+    }
+    html += '</div>';
+  }
   if (visOtherTabs.length > 0) {
     html += '<div class="section-header"><span>其他活跃终端 (' + visOtherTabs.length + ')</span></div>';
     html += visOtherTabs.map(t => renderCard(t, 'other')).join('');
   }
   if (visHistory.length > 0 || showExpandBtn || showCollapseBtn) {
-    html += '<div class="section-header"><span>历史对话 (' + ((q || activeRoleFilter) ? visHistory.length : allHistory.length) + ')</span></div>';
+    const regularHistCount = (q || activeRoleFilter) ? visHistory.length : allHistory.filter(c => !isFoldedAStudio(c)).length;
+    html += '<div class="section-header"><span>历史对话 (' + regularHistCount + ')</span></div>';
     html += visHistory.map(c => renderCard(c, 'history')).join('');
     if (showExpandBtn) {
       html += '<button type="button" class="history-toggle-btn" data-act="expand-history">更多历史对话（还有 ' + totalHiddenCount + ' 条） ▾</button>';
