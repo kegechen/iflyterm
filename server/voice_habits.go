@@ -33,7 +33,7 @@ const defaultVoiceHabitsContent = `# iFlyTerm 语音助手持久化说话习惯�
 - 默认两三句讲完；信息量大时先讲最要紧的，再问用户要不要听细节。
 
 ## 语音派单确认习惯
-- 需求沟通清楚并备好草稿后，只简短问一句「准备好了，要发吗」，不再逐字念确认口令或反复催问。
+- 需求沟通清楚并备好草稿后，只简短自然问一句「准备好了，要发吗」，不逐字念口令也不机械反复催问。
 - 听到用户说「发」「确认发送」「发吧」等明确指令后直接执行派单并简短回执，不再二次追问。
 
 ## 用户自定义习惯
@@ -71,11 +71,19 @@ func defaultVoiceHabitsPath() string {
 }
 
 func (vc *voiceConciergeManager) resolveHabitsPath() string {
+	if vc == nil {
+		return ""
+	}
 	vc.mu.Lock()
 	p := strings.TrimSpace(vc.habitsPath)
+	isTest := vc.skipIPCheckForTest
 	vc.mu.Unlock()
 	if p != "" {
 		return p
+	}
+	// Never touch user's real local habits file during unit tests unless habitsPath is explicitly set (P1-3b).
+	if isTest {
+		return ""
 	}
 	return defaultVoiceHabitsPath()
 }
@@ -151,6 +159,9 @@ func filterForbiddenVoiceHabitLines(raw string) string {
 // voice persona & speaking habits file, completely decoupled from any business repository.
 func (vc *voiceConciergeManager) loadVoiceHabitsText() string {
 	path := vc.resolveHabitsPath()
+	if path == "" {
+		return sanitizeVoiceHabitContent(defaultVoiceHabitsContent, voiceHabitsMaxPromptRunes)
+	}
 	vc.habitsMu.Lock()
 	defer vc.habitsMu.Unlock()
 
@@ -197,6 +208,9 @@ func (vc *voiceConciergeManager) appendVoiceHabit(rawHabit string) (saved string
 	}
 
 	path := vc.resolveHabitsPath()
+	if path == "" {
+		return "", false, errors.New("当前环境未启用持久化习惯路径")
+	}
 	vc.habitsMu.Lock()
 	defer vc.habitsMu.Unlock()
 
@@ -267,6 +281,9 @@ func (vc *voiceConciergeManager) replaceVoiceHabits(rawContent string) (string, 
 		return "", errors.New("习惯文件包含被安全策略禁止的规则覆盖指令")
 	}
 	path := vc.resolveHabitsPath()
+	if path == "" {
+		return "", errors.New("当前环境未启用持久化习惯路径")
+	}
 	vc.habitsMu.Lock()
 	defer vc.habitsMu.Unlock()
 	if err := writeVoiceHabitsAtomic(path, cleaned+"\n"); err != nil {
@@ -277,6 +294,9 @@ func (vc *voiceConciergeManager) replaceVoiceHabits(rawContent string) (string, 
 
 func (vc *voiceConciergeManager) resetVoiceHabits() (string, error) {
 	path := vc.resolveHabitsPath()
+	if path == "" {
+		return "", errors.New("当前环境未启用持久化习惯路径")
+	}
 	vc.habitsMu.Lock()
 	defer vc.habitsMu.Unlock()
 	if err := writeVoiceHabitsAtomic(path, defaultVoiceHabitsContent); err != nil {

@@ -108,6 +108,7 @@ func printUsage() {
   iflyterm relay status|login|hosts|unbind|transfer|refresh|config        管理官方中转通行证、主机名额或自建中转配置
   iflyterm astudio login|status|devices|select|models|model|new|logout    管理 AStudio 远程控制、模型与角色会话
   iflyterm hook install|uninstall|notify [--port 7681]                    安装、移除或触发 CLI 生命周期 Hook
+  iflyterm voice sources|import|status|perf|memory [...]                  管理语音前厅配置、性能埋点与个人长期记忆备份迁移
   iflyterm peer list|send|status [...]                                    查询同机活跃 Agent 会话并执行跨会话协同通信
   iflyterm role list|show|set|clear [...]                                 查询或设置当前/指定会话的角色与写保护策略
   iflyterm alias list|show|set|clear [...]                                查询或设置当前/指定会话的全局唯一别名（@别名）

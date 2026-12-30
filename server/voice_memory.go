@@ -309,7 +309,18 @@ func (vc *voiceConciergeManager) buildWarmSessionGreeting(assistantName string, 
 	now := vc.now()
 	greet := timeOfDayGreetingCN(now)
 	displayName := spokenAssistantDisplayName(assistantName)
-	neutral := fmt.Sprintf("%s，我是%s，随时待命，有什么需要直接说就好。", greet, displayName)
+	profile := vc.loadUserProfile()
+	greetPrefix := greet
+	if profile.UserNickname != "" {
+		greetPrefix = fmt.Sprintf("%s，%s", greet, profile.UserNickname)
+	}
+	neutral := fmt.Sprintf("%s，我是%s，随时待命，有什么需要直接说就好。", greetPrefix, displayName)
+	if looksLikeAssistantAskedToSend(neutral) {
+		neutral = fmt.Sprintf("%s，我是%s，随时待命，有什么需要直接说就好。", greet, displayName)
+	}
+	if looksLikeAssistantAskedToSend(neutral) {
+		neutral = fmt.Sprintf("%s，我是九五二七，随时待命，有什么需要直接说就好。", greet)
+	}
 	memories := vc.loadRecentCallMemories()
 	if len(memories) == 0 {
 		return neutral, 0
@@ -328,19 +339,23 @@ func (vc *voiceConciergeManager) buildWarmSessionGreeting(assistantName string, 
 		picked = &memories[len(memories)-1]
 	}
 	if picked == nil {
-		return fmt.Sprintf("%s，我是%s，很高兴再次为你服务，有什么需要直接说就好。", greet, displayName), len(memories)
+		cand := fmt.Sprintf("%s，我是%s，很高兴再次为你服务，有什么需要直接说就好。", greetPrefix, displayName)
+		if looksLikeAssistantAskedToSend(cand) {
+			return neutral, len(memories)
+		}
+		return cand, len(memories)
 	}
 
-	candidate := fmt.Sprintf("%s，我是%s，很高兴再次为你服务，有什么需要直接说就好。", greet, displayName)
+	candidate := fmt.Sprintf("%s，我是%s，很高兴再次为你服务，有什么需要直接说就好。", greetPrefix, displayName)
 	age := now.Sub(time.UnixMilli(picked.EndedAtMs))
 	if age >= 0 && age <= voiceMemoryGreetingMaxAge && picked.PendingDraft != "" &&
 		(focusWTPID == 0 || vc.hasLiveUnsentDraftForPID(focusWTPID)) {
 		candidate = fmt.Sprintf("%s，我是%s。上次还有个「%s」的需求存在草稿里，今天要先接着处理，还是聊点别的？",
-			greet, displayName, picked.PendingDraft)
+			greetPrefix, displayName, picked.PendingDraft)
 	} else if age >= 0 && age <= voiceMemoryTopicMaxAge && picked.LastUserTopic != "" {
 		topic := truncateRunes(picked.LastUserTopic, 22)
 		candidate = fmt.Sprintf("%s，我是%s。上次我们聊到「%s」，今天有什么可以帮你的？",
-			greet, displayName, topic)
+			greetPrefix, displayName, topic)
 	}
 	// Defense-in-depth (P0-2): never let interpolated memory text accidentally satisfy
 	// looksLikeAssistantAskedToSend on Turn 0.
