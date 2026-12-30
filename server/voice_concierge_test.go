@@ -641,7 +641,7 @@ func TestVoiceProposeInvalidArgsDoesNotBurnQuota(t *testing.T) {
 }
 
 func TestVoiceSystemPromptPersona9527AndHomophones(t *testing.T) {
-	p := buildVoiceSystemPrompt("brainstorm", 2404, "")
+	p := buildVoiceSystemPrompt("brainstorm", 2404, voiceRuntimeIdentity{AssistantName: ""})
 	if strings.Contains(p, "贾维斯") {
 		t.Fatalf("system prompt must not contain 贾维斯: %s", p)
 	}
@@ -651,7 +651,7 @@ func TestVoiceSystemPromptPersona9527AndHomophones(t *testing.T) {
 	if got := sanitizeAssistantName("  小可<script>  "); got != "小可script" {
 		t.Fatalf("expected sanitized custom assistant name 小可script, got: %q", got)
 	}
-	pCustom := buildVoiceSystemPrompt("brainstorm", 0, "  小可<script>  ")
+	pCustom := buildVoiceSystemPrompt("brainstorm", 0, voiceRuntimeIdentity{AssistantName: "  小可<script>  "})
 	if !strings.Contains(pCustom, "「小可script」") {
 		t.Fatalf("expected sanitized custom assistant name in prompt, got: %s", pCustom)
 	}
