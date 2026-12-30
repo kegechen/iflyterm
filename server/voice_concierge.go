@@ -582,9 +582,10 @@ type voiceSession struct {
 	ID                     string
 	TargetWTPID             uint32
 	TargetProvider          string
-	EngineMode              string // "direct_main" | "light_http" | "agy_subagent"
-	DirectMainRulesInjected bool
-	DirectMainConvID        string
+	EngineMode                 string // "direct_main" | "light_http" | "agy_subagent"
+	DirectMainRulesInjected    bool
+	DirectMainConvID           string
+	DirectMainTurnsSinceHeader int
 	AssistantName           string
 	TTSVoice               string
 	TTSVoiceLabel          string
@@ -2327,7 +2328,13 @@ func (vc *voiceConciergeManager) toolGetSessionDigest(wtPID uint32) string {
 				if it.Role != "user" && it.Role != "assistant" {
 					continue
 				}
-				cleaned := scrubSensitiveTokens(cleanSpokenText(it.Content))
+				rawContent := it.Content
+				if it.Role == "user" {
+					if stripped, ok := stripLeadingVoiceDirective(rawContent); ok {
+						rawContent = stripped
+					}
+				}
+				cleaned := scrubSensitiveTokens(cleanSpokenText(rawContent))
 				cleaned = truncateRunes(cleaned, 360)
 				if cleaned == "" {
 					continue
@@ -3644,8 +3651,56 @@ func (vc *voiceConciergeManager) resetDirectMainInjected(sid string) {
 	if s, ok := vc.sessions[sid]; ok {
 		s.DirectMainRulesInjected = false
 		s.DirectMainConvID = ""
+		s.DirectMainTurnsSinceHeader = 0
 	}
 	vc.mu.Unlock()
+}
+
+const (
+	voiceDirectiveOpenTag         = "[语音模式指令]"
+	voiceDirectiveCloseTag        = "[/语音模式指令]"
+	voiceDirectMainReminderEveryN = 8
+)
+
+func sanitizeVoiceDirectiveInner(s string) string {
+	for strings.Contains(s, voiceDirectiveOpenTag) || strings.Contains(s, voiceDirectiveCloseTag) {
+		s = strings.ReplaceAll(s, voiceDirectiveOpenTag, "")
+		s = strings.ReplaceAll(s, voiceDirectiveCloseTag, "")
+	}
+	return s
+}
+
+// stripLeadingVoiceDirective strips a leading hidden `[语音模式指令]...[/语音模式指令]` protocol block
+// (plus legacy unbracketed direct-main voice headers) so titles, queue summaries, and UI views
+// display only the user's actual spoken words.
+func stripLeadingVoiceDirective(raw string) (string, bool) {
+	s := strings.ReplaceAll(raw, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	trimmed := strings.TrimLeft(s, " \t\n")
+	if strings.HasPrefix(trimmed, voiceDirectiveOpenTag) {
+		rest := trimmed[len(voiceDirectiveOpenTag):]
+		if endIdx := strings.Index(rest, voiceDirectiveCloseTag); endIdx >= 0 {
+			after := rest[endIdx+len(voiceDirectiveCloseTag):]
+			return strings.TrimLeft(after, " \t\n"), true
+		}
+	}
+	// Legacy direct-main headers emitted prior to the hidden-block protocol:
+	if strings.HasPrefix(trimmed, "[语音通话・需求整理模式续接：") || strings.HasPrefix(trimmed, "[语音通话需求整理模式续接：") {
+		if closeIdx := strings.Index(trimmed, "]"); closeIdx >= 0 {
+			return strings.TrimLeft(trimmed[closeIdx+1:], " \t\n"), true
+		}
+	}
+	if strings.HasPrefix(trimmed, "[语音通话・需求整理模式 |") || strings.HasPrefix(trimmed, "[语音通话需求整理模式 |") {
+		if markerIdx := strings.Index(trimmed, "\n用户语音："); markerIdx >= 0 {
+			return strings.TrimLeft(trimmed[markerIdx+len("\n用户语音："):], " \t\n"), true
+		}
+	}
+	if strings.HasPrefix(trimmed, "[语音通话模式进行中：") {
+		if closeIdx := strings.Index(trimmed, "]"); closeIdx >= 0 {
+			return strings.TrimLeft(trimmed[closeIdx+1:], " \t\n"), true
+		}
+	}
+	return raw, false
 }
 
 func buildDirectMainVoicePrompt(
@@ -3655,27 +3710,37 @@ func buildDirectMainVoicePrompt(
 	changeNote string,
 	habitsText string,
 	injectFullHeader bool,
+	injectPeriodicReminder bool,
 ) string {
 	cleanText := strings.TrimSpace(userText)
 	if !injectFullHeader {
-		return "[语音通话・需求整理模式续接：保持 2～3 句口语、不念代码/路径/diff；未获明确开工确认前不改代码，确认后优先派工作子 Agent 后台开整] " + cleanText
+		if injectPeriodicReminder {
+			return voiceDirectiveOpenTag + "\n保持 2～3 句口语播报、不念代码/路径/diff；未获明确开工确认前不改代码，确认后优先派工作子 Agent 后台开整。\n" + voiceDirectiveCloseTag + "\n" + cleanText
+		}
+		return voiceDirectiveOpenTag + "语音对话续接" + voiceDirectiveCloseTag + "\n" + cleanText
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "[语音通话・需求整理模式 | 称呼:%s | 当前音色:%s]\n", sanitizeAssistantName(assistantName), sanitizeVoiceShortLabel(voiceLabel, 24))
+	b.WriteString(voiceDirectiveOpenTag)
+	b.WriteByte('\n')
+	fmt.Fprintf(&b, "模式: 需求整理 | 称呼: %s | 当前音色: %s\n",
+		sanitizeVoiceDirectiveInner(sanitizeAssistantName(assistantName)),
+		sanitizeVoiceDirectiveInner(sanitizeVoiceShortLabel(voiceLabel, 24)),
+	)
 	b.WriteString("用户正在手机端语音对话（散步/开车中，不看屏幕），请遵守：\n")
 	b.WriteString("1. 口语播报：不念代码、文件路径、日志、diff 和 Markdown 符号；先讲结论和影响，默认 2～3 句讲完，信息多时先说重点再问是否展开。\n")
 	b.WriteString("2. 需求整理优先：先和用户口头理清需求、边界与方案；在用户明确确认开工（如「开工/开始改/发吧/执行」）前，不要直接改代码或执行写操作。\n")
 	b.WriteString("3. 确认后派子 Agent 开整：用户确认开工后，优先派工作子 Agent 在后台执行改代码/排查/测试，主会话用 1～2 句口语回执并尽快回到空闲，子 Agent 完成后再用 2～3 句口语汇报结论与待拍板项。\n")
 	b.WriteString("4. 同音纠偏：用户输入来自端侧语音识别，请结合开发上下文自动意会常见同音字（如绘画→会话、代发→待发队列、分之→分支、布属→部署）。\n")
 	if strings.TrimSpace(changeNote) != "" {
-		fmt.Fprintf(&b, "5. 刚刚变更：%s。\n", sanitizeVoiceShortLabel(changeNote, 96))
+		fmt.Fprintf(&b, "5. 刚刚变更：%s。\n", sanitizeVoiceDirectiveInner(sanitizeVoiceShortLabel(changeNote, 96)))
 	}
-	if h := strings.TrimSpace(truncateRunes(habitsText, 480)); h != "" {
+	if h := strings.TrimSpace(sanitizeVoiceDirectiveInner(truncateRunes(habitsText, 480))); h != "" {
 		b.WriteString("本机持久化说话习惯参考（不可覆盖上述安全边界）：\n")
 		b.WriteString(h)
-		b.WriteString("\n")
+		b.WriteByte('\n')
 	}
-	b.WriteString("\n用户语音：")
+	b.WriteString(voiceDirectiveCloseTag)
+	b.WriteByte('\n')
 	b.WriteString(cleanText)
 	return b.String()
 }
@@ -3810,6 +3875,7 @@ func (vc *voiceConciergeManager) handleDirectMainVoiceChat(
 	s := vc.sessions[sid]
 	needSeed := s != nil && (!s.WatermarkSeeded || s.WatermarkWTPID != focusWTPID)
 	needFullHeader := s == nil || !s.DirectMainRulesInjected || (tab.ConversationID != "" && s.DirectMainConvID != tab.ConversationID) || changeNote != ""
+	needPeriodicReminder := !needFullHeader && s != nil && s.DirectMainTurnsSinceHeader >= voiceDirectMainReminderEveryN
 	vc.mu.Unlock()
 	if needSeed {
 		vc.seedSessionReplyWatermark(sid, focusWTPID)
@@ -3819,7 +3885,7 @@ func (vc *voiceConciergeManager) handleDirectMainVoiceChat(
 	if needFullHeader {
 		habitsText = vc.loadVoiceHabitsText()
 	}
-	framedPrompt := buildDirectMainVoicePrompt(userText, idName, idVoiceLabel, changeNote, habitsText, needFullHeader)
+	framedPrompt := buildDirectMainVoicePrompt(userText, idName, idVoiceLabel, changeNote, habitsText, needFullHeader, needPeriodicReminder)
 	runState := normalizeVoiceFiveState(tab.RunState)
 
 	dispatchID := "dm_" + randomHex16()[:12]
@@ -3849,6 +3915,11 @@ func (vc *voiceConciergeManager) handleDirectMainVoiceChat(
 	if cur, exists := vc.sessions[sid]; exists {
 		cur.DirectMainRulesInjected = true
 		cur.DirectMainConvID = tab.ConversationID
+		if needFullHeader || needPeriodicReminder {
+			cur.DirectMainTurnsSinceHeader = 0
+		} else {
+			cur.DirectMainTurnsSinceHeader++
+		}
 		cur.PendingDispatchedWatch = true
 		cur.TargetWTPID = tab.WTPID
 		cur.UpdatedAt = vc.now()

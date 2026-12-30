@@ -1608,7 +1608,7 @@ function refillComposerFromSerializedMessage(serializedText) {
   const imgPrefixLines = meta.images.map(p => '[附图路径: ' + p + ']');
   const textParts = [...imgPrefixLines];
   if (meta.cleanText) textParts.push(meta.cleanText);
-  const hasAnyMeta = !!(meta.quote || meta.images.length || meta.localPaths.length);
+  const hasAnyMeta = !!(meta.isVoice || meta.quote || meta.images.length || meta.localPaths.length);
   composerInput.value = textParts.length > 0 ? textParts.join('\n') : (hasAnyMeta ? '' : raw);
   autoGrowComposer();
   updateComposerButtons();
@@ -7437,9 +7437,11 @@ chatMessages.onclick = async e => {
     const seq = Number(btn.dataset.seq);
     const it = store.active.items.find(x => x.seq === seq);
     if (it) {
-      const toCopy = it.role === 'user'
-        ? (parseUserMessageMeta(it.content || '').cleanText || it.content || '')
-        : (it.content || '');
+      let toCopy = it.content || '';
+      if (it.role === 'user') {
+        const meta = parseUserMessageMeta(it.content || '');
+        toCopy = meta.cleanText || (meta.isVoice ? '' : (it.content || ''));
+      }
       copyText(toCopy, '已复制消息');
     }
     return;

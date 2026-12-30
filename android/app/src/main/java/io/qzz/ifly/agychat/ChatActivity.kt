@@ -951,7 +951,7 @@ class ChatActivity : AppCompatActivity() {
 
     private fun showUserMessageMenu(item: AgyChatItem) {
         val parsed = ChatQuoteHelper.extractAll(item.content)
-        val copyText = parsed.bodyText.ifBlank { item.content }
+        val copyText = parsed.bodyText.ifBlank { if (parsed.isVoice) "" else item.content }
         val opts = mutableListOf(
             ThemeHelper.SheetAction("复制内容") { copyToClipboard(copyText) }
         )
@@ -3694,6 +3694,9 @@ class ChatActivity : AppCompatActivity() {
                 val prefix = if (!q.syncedToServer && warmSession.serverQueueSupported) "[待同步] " else ""
                 val parsed = ChatQuoteHelper.extractAll(q.text)
                 val summaryText = buildString {
+                    if (parsed.isVoice) {
+                        append("🎙️ ")
+                    }
                     if (parsed.quote != null) {
                         append("[引用 ").append(ChatQuoteHelper.roleLabel(parsed.quote.role)).append("] ")
                     }
@@ -3703,7 +3706,7 @@ class ChatActivity : AppCompatActivity() {
                     if (parsed.localPaths.isNotEmpty()) {
                         append("[路径×").append(parsed.localPaths.size).append("] ")
                     }
-                    append(parsed.bodyText.ifBlank { q.text }.replace('\n', ' '))
+                    append(parsed.bodyText.ifBlank { if (parsed.isVoice) "" else q.text }.replace('\n', ' '))
                 }
                 val timeSuffix = formatQueueTimeHm(q.createdAt).let { if (it.isNotEmpty()) " · $it" else "" }
                 text = prefix + summaryText + timeSuffix
@@ -6317,7 +6320,7 @@ class ChatMessageAdapter(
             val candidate = items[i]
             if (candidate.role == "user") {
                 val parsed = ChatQuoteHelper.extractAll(candidate.content)
-                return parsed.bodyText.ifBlank { candidate.content.trim() }
+                return parsed.bodyText.ifBlank { if (parsed.isVoice) "" else candidate.content.trim() }
             }
         }
         return ""
@@ -6904,18 +6907,19 @@ class ChatMessageAdapter(
             val parsed = ChatQuoteHelper.extractAll(item.content)
             bindImageStrip(parsed.imagePaths, scope, hostTag, onPreviewImage)
             val cleanText = parsed.bodyText
+            val displayText = if (parsed.isVoice && cleanText.isNotEmpty()) "🎙️ $cleanText" else cleanText
             bindQuoteAndLocalPaths(
                 quote = parsed.quote,
                 localPaths = parsed.localPaths,
-                hasBodyText = cleanText.isNotEmpty(),
+                hasBodyText = displayText.isNotEmpty(),
                 onJumpToQuoteSeq = onJumpToQuoteSeq,
                 onCopyLocalPath = onCopyLocalPath
             )
             b.boxUserBubble.alpha = 1f
             b.tvUserContent.alpha = 1f
-            if (cleanText.isNotEmpty()) {
+            if (displayText.isNotEmpty()) {
                 b.tvUserContent.visibility = View.VISIBLE
-                b.tvUserContent.text = cleanText
+                b.tvUserContent.text = displayText
                 SelectableLinkMovementMethod.applyTo(b.tvUserContent, onOpenUrl)
             } else {
                 b.tvUserContent.visibility = View.GONE
@@ -6954,10 +6958,11 @@ class ChatMessageAdapter(
             val parsed = ChatQuoteHelper.extractAll(opt.text)
             bindImageStrip(parsed.imagePaths, scope, hostTag, onPreviewImage)
             val cleanText = parsed.bodyText
+            val displayText = if (parsed.isVoice && cleanText.isNotEmpty()) "🎙️ $cleanText" else cleanText
             bindQuoteAndLocalPaths(
                 quote = parsed.quote,
                 localPaths = parsed.localPaths,
-                hasBodyText = cleanText.isNotEmpty(),
+                hasBodyText = displayText.isNotEmpty(),
                 onJumpToQuoteSeq = onJumpToQuoteSeq,
                 onCopyLocalPath = onCopyLocalPath
             )
@@ -6967,9 +6972,9 @@ class ChatMessageAdapter(
                 else -> 0.85f
             }
             b.tvUserContent.alpha = 1f
-            if (cleanText.isNotEmpty()) {
+            if (displayText.isNotEmpty()) {
                 b.tvUserContent.visibility = View.VISIBLE
-                b.tvUserContent.text = cleanText
+                b.tvUserContent.text = displayText
             } else {
                 b.tvUserContent.visibility = View.GONE
             }

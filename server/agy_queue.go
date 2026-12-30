@@ -55,6 +55,9 @@ type SessionQueueStatus struct {
 }
 
 func summarizeQueuePromptText(raw string, maxRunes int) string {
+	if stripped, ok := stripLeadingVoiceDirective(raw); ok {
+		raw = stripped
+	}
 	s := strings.Join(strings.Fields(strings.TrimSpace(raw)), " ")
 	if s == "" {
 		return ""

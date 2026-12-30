@@ -963,7 +963,7 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
         key: 'seq_' + it.seq,
         sig,
         renderHtml: () => {
-          const { quote, images, localPaths, cleanText } = parseUserMessageMeta(it.content);
+          const { isVoice, quote, images, localPaths, cleanText } = parseUserMessageMeta(it.content);
           let imgHtml = '';
           if (images.length > 0) {
             imgHtml = '<div class="user-img-strip">'
@@ -973,12 +973,14 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
           }
           const localPathsHtml = renderUserLocalPathsHtml(localPaths);
           const quoteHtml = renderUserQuoteBlockHtml(quote);
-          const hasBubble = !!(quoteHtml || cleanText);
+          const voiceTagHtml = isVoice ? '<div class="msg-voice-tag">🎙️ 语音</div>' : '';
+          const hasBubble = !!(quoteHtml || cleanText || isVoice);
           return '<div class="msg-row user' + (isHit ? ' highlight-hit' : '') + '" data-seq="' + it.seq + '">'
             + imgHtml
             + localPathsHtml
             + (hasBubble
               ? '<div class="msg-bubble">'
+                + voiceTagHtml
                 + quoteHtml
                 + (cleanText ? '<div class="msg-user-text">' + escapeHtml(cleanText) + '</div>' : '')
                 + '</div>'
@@ -1100,7 +1102,7 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
       key: op.localId,
       sig,
       renderHtml: () => {
-        const { quote, images, localPaths, cleanText } = parseUserMessageMeta(op.text);
+        const { isVoice, quote, images, localPaths, cleanText } = parseUserMessageMeta(op.text);
         let stHtml = '';
         if (op.status === 'sending') {
           stHtml = '<div class="opt-status sending">' + (op.mode === 'steer' ? '⚡ 正在引导发送...' : '发送中...') + '</div>';
@@ -1121,13 +1123,15 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
         }
         const localPathsHtml = renderUserLocalPathsHtml(localPaths);
         const quoteHtml = renderUserQuoteBlockHtml(quote);
-        const bodyText = cleanText || (!images.length && !localPaths.length && !quote ? op.text : '');
-        const hasBubble = !!(quoteHtml || bodyText);
+        const voiceTagHtml = isVoice ? '<div class="msg-voice-tag">🎙️ 语音</div>' : '';
+        const bodyText = cleanText || (!images.length && !localPaths.length && !quote && !isVoice ? op.text : '');
+        const hasBubble = !!(quoteHtml || bodyText || isVoice);
         return '<div class="msg-row user">'
           + (images.length ? '<div class="user-img-strip">' + images.map(p => '<img class="user-img-thumb" src="' + escapeHtml(fileDownloadUrl(p)) + '" alt="附图">').join('') + '</div>' : '')
           + localPathsHtml
           + (hasBubble
             ? '<div class="msg-bubble">'
+              + voiceTagHtml
               + quoteHtml
               + (bodyText ? '<div class="msg-user-text">' + escapeHtml(bodyText) + '</div>' : '')
               + '</div>'
@@ -1315,6 +1319,9 @@ export function renderPendingAuthHtml(store) {
 function summarizeQueuedPromptText(rawText) {
   const meta = parseUserMessageMeta(rawText || '');
   const parts = [];
+  if (meta.isVoice) {
+    parts.push('🎙️');
+  }
   if (meta.quote) {
     parts.push(meta.quote.seq > 0 ? ('[引用 #' + meta.quote.seq + ']') : '[引用]');
   }

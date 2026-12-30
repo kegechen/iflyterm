@@ -854,6 +854,9 @@ func (m *agyManager) setCustomTitle(convID, title string) string {
 // acknowledgments/follow-ups when a more descriptive prompt exists).
 func summarizeLatestTopicTitle(items []AgyChatItem) string {
 	stripAttachmentLines := func(raw string) string {
+		if stripped, ok := stripLeadingVoiceDirective(raw); ok {
+			raw = stripped
+		}
 		var lines []string
 		for _, ln := range strings.Split(raw, "\n") {
 			t := strings.TrimSpace(ln)
@@ -3326,8 +3329,12 @@ func deriveTitleAndPreview(convID string, items []AgyChatItem) (string, string) 
 	title := convID[:minInt(8, len(convID))]
 	for _, it := range items {
 		if it.Role == "user" && it.Content != "" {
-			title = truncateRunes(strings.ReplaceAll(it.Content, "\n", " "), 44)
-			break
+			clean, _ := stripLeadingVoiceDirective(it.Content)
+			clean = strings.TrimSpace(strings.ReplaceAll(clean, "\n", " "))
+			if clean != "" {
+				title = truncateRunes(clean, 44)
+				break
+			}
 		}
 	}
 	preview := ""
@@ -3335,10 +3342,20 @@ func deriveTitleAndPreview(convID string, items []AgyChatItem) (string, string) 
 		it := items[i]
 		if (it.Role == "assistant" || it.Role == "user") && it.Content != "" {
 			prefix := ""
+			body := it.Content
 			if it.Role == "user" {
-				prefix = "我: "
+				if stripped, ok := stripLeadingVoiceDirective(body); ok {
+					body = stripped
+					prefix = "我: 🎙️ "
+				} else {
+					prefix = "我: "
+				}
 			}
-			preview = truncateRunes(prefix+strings.ReplaceAll(it.Content, "\n", " "), 72)
+			body = strings.TrimSpace(strings.ReplaceAll(body, "\n", " "))
+			if body == "" {
+				continue
+			}
+			preview = truncateRunes(prefix+body, 72)
 			break
 		}
 		if it.Role == "tool" && len(it.Tools) > 0 {
@@ -3913,18 +3930,32 @@ func summarizeConversationMeta(convID string, modTime time.Time) AgyConversation
 	s.MessageCount = len(items)
 	for _, it := range items {
 		if it.Role == "user" && it.Content != "" {
-			s.Title = truncateRunes(strings.ReplaceAll(it.Content, "\n", " "), 44)
-			break
+			clean, _ := stripLeadingVoiceDirective(it.Content)
+			clean = strings.TrimSpace(strings.ReplaceAll(clean, "\n", " "))
+			if clean != "" {
+				s.Title = truncateRunes(clean, 44)
+				break
+			}
 		}
 	}
 	for i := len(items) - 1; i >= 0; i-- {
 		it := items[i]
 		if (it.Role == "assistant" || it.Role == "user") && it.Content != "" {
 			prefix := ""
+			body := it.Content
 			if it.Role == "user" {
-				prefix = "我: "
+				if stripped, ok := stripLeadingVoiceDirective(body); ok {
+					body = stripped
+					prefix = "我: 🎙️ "
+				} else {
+					prefix = "我: "
+				}
 			}
-			s.Preview = truncateRunes(prefix+strings.ReplaceAll(it.Content, "\n", " "), 72)
+			body = strings.TrimSpace(strings.ReplaceAll(body, "\n", " "))
+			if body == "" {
+				continue
+			}
+			s.Preview = truncateRunes(prefix+body, 72)
 			break
 		}
 		if it.Role == "tool" && len(it.Tools) > 0 {
