@@ -585,13 +585,12 @@ export function renderSidebarHtml(store) {
     html += '<div class="astudio-folder' + (folderExpanded ? ' open' : '') + '">'
       + '<div class="astudio-folder-header">'
       + '<button type="button" class="astudio-folder-toggle" data-act="toggle-astudio-folder" aria-expanded="' + (folderExpanded ? 'true' : 'false') + '">'
-      + '<img class="prov-icon astudio-folder-icon" src="/assets/web/icons/astudio.svg" alt="AStudio" width="16" height="16" decoding="async">'
-      + '<span class="astudio-folder-title">AStudio 远控会话</span>'
+      + '<img class="prov-icon astudio-folder-icon" src="/assets/web/icons/astudio.svg" alt="" aria-hidden="true" width="16" height="16" decoding="async">'
+      + '<span class="astudio-folder-title">更多 AStudio 历史对话</span>'
       + '<span class="astudio-folder-count">' + folderAStudioEntries.length + '</span>'
       + statusPills
       + '<span class="astudio-folder-chevron" aria-hidden="true">' + (folderExpanded ? '▾' : '▸') + '</span>'
       + '</button>'
-      + '<button type="button" class="astudio-folder-new-btn" data-act="open-astudio-modal" title="新建 AStudio 角色/模型会话">+ 新建</button>'
       + '</div>';
     if (folderExpanded) {
       html += '<div class="astudio-folder-body">'
