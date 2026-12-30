@@ -255,7 +255,7 @@ func tsnet_update_interfaces(cJson *C.char) {
 		defaultIf = fallbackIf
 	}
 	if defaultIf != "" {
-		netmon.UpdateLastKnownDefaultRouteInterface(defaultIf)
+		updateDefaultRouteInterface(defaultIf)
 	}
 	appendDiagLog("netmon", fmt.Sprintf("ifaces kept=%v skipped=%v defaultIf=%s", keptNames, skippedNames, defaultIf))
 	ifaceMu.Lock()
