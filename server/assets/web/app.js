@@ -5714,6 +5714,11 @@ function openAStudioModal({ onAuthenticated = null } = {}) {
                   + '<span style="margin-left:auto;opacity:.7;font-size:12px">' + escapeHtml(tag) + '</span></button>';
               }).join('') + '</div></div>'
             : '';
+          const signedInOutdatedNotice = (!st.connected || !st.desktop_online) && localOutdatedSignedIn
+            ? '<div class="auth-warn" style="margin-bottom:10px">'
+              + '检测到本机 AStudio 版本为 ' + escapeHtml(st.local_version) + '，远程控制需要 3.8.6 及以上版本，请先升级 AStudio。'
+              + '</div>'
+            : '';
           wrap.innerHTML = ''
             + '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px">' + badge
             + '<span style="font-size:12px;opacity:.8">'
@@ -5721,6 +5726,7 @@ function openAStudioModal({ onAuthenticated = null } = {}) {
             + (devName ? ' · ' + escapeHtml(devName) : '')
             + ' · 会话 ' + Number(st.session_count || 0)
             + '</span></div>'
+            + signedInOutdatedNotice
             + (st.last_error ? '<div style="color:#dc2626;font-size:12px;margin-bottom:10px">' + escapeHtml(st.last_error) + '</div>' : '')
             + devicesHtml
             + '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">'

@@ -65,7 +65,7 @@ func readWindowsExeFileVersion(exePath string) string {
 		return ""
 	}
 	off := infoPtr - basePtr
-	if off+16 > uintptr(len(buf)) {
+	if off > uintptr(len(buf)) || uintptr(len(buf))-off < 16 {
 		return ""
 	}
 	// VS_FIXEDFILEINFO ABI: [0..4] dwSignature (0xFEEF04BD), [8..12] dwFileVersionMS, [12..16] dwFileVersionLS.
@@ -79,6 +79,10 @@ func readWindowsExeFileVersion(exePath string) string {
 	maj := (fileVerMS >> 16) & 0xffff
 	min := fileVerMS & 0xffff
 	pat := (fileVerLS >> 16) & 0xffff
+	bld := fileVerLS & 0xffff
+	if maj == 0 && min == 0 && pat == 0 && bld == 0 {
+		return ""
+	}
 	return fmt.Sprintf("%d.%d.%d", maj, min, pat)
 }
 
