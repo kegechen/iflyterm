@@ -108,7 +108,7 @@ interface VoiceChatStreamListener {
     fun onPendingDispatch(draft: VoicePendingDispatch) {}
     fun onAutoDispatched(deliveryMode: String, summary: String) {}
     fun onHangup(reason: String, farewell: String) {}
-    fun onDone(fullText: String) {}
+    fun onDone(fullText: String, deferredToPush: Boolean = false) {}
     fun onError(message: String) {}
 }
 
@@ -1571,7 +1571,7 @@ class AgyApiClient(
         assistantName: String = "9527",
         ttsVoice: String = "",
         ttsVoiceLabel: String = "",
-        engineMode: String = "light_http",
+        engineMode: String = "direct_main",
         hostTag: HostTag = hostTagProvider()
     ): JSONObject {
         val base = requireBaseUrl()
@@ -1605,6 +1605,7 @@ class AgyApiClient(
         assistantName: String,
         ttsVoice: String,
         ttsVoiceLabel: String,
+        engineMode: String = "",
         hostTag: HostTag = hostTagProvider()
     ) {
         val base = requireBaseUrl()
@@ -1613,6 +1614,7 @@ class AgyApiClient(
             if (assistantName.isNotBlank()) put("assistant_name", assistantName)
             if (ttsVoice.isNotBlank()) put("tts_voice", ttsVoice)
             if (ttsVoiceLabel.isNotBlank()) put("tts_voice_label", ttsVoiceLabel)
+            if (engineMode.isNotBlank()) put("engine_mode", engineMode)
         }
         val req = newReq("$base/api/voice/session/identity", hostTag)
             .post(body.toString().toRequestBody(jsonMedia))
@@ -1734,7 +1736,7 @@ class AgyApiClient(
         assistantName: String = "9527",
         ttsVoice: String = "",
         ttsVoiceLabel: String = "",
-        engineMode: String = "light_http",
+        engineMode: String = "direct_main",
         interruptedPrevSpokenText: String = "",
         interruptedPrevTurnId: String = "",
         hostTag: HostTag = hostTagProvider(),
@@ -1859,7 +1861,10 @@ class AgyApiClient(
                                     }
                                     "done" -> {
                                         sawDone = true
-                                        listener.onDone(obj.optString("full_text", ""))
+                                        listener.onDone(
+                                            obj.optString("full_text", ""),
+                                            obj.optBoolean("deferred_to_push", false)
+                                        )
                                     }
                                     "error" -> {
                                         sawError = true

@@ -580,10 +580,12 @@ type voiceRuntimeIdentity struct {
 
 type voiceSession struct {
 	ID                     string
-	TargetWTPID            uint32
-	TargetProvider         string
-	EngineMode             string // "light_http" | "agy_subagent"
-	AssistantName          string
+	TargetWTPID             uint32
+	TargetProvider          string
+	EngineMode              string // "direct_main" | "light_http" | "agy_subagent"
+	DirectMainRulesInjected bool
+	DirectMainConvID        string
+	AssistantName           string
 	TTSVoice               string
 	TTSVoiceLabel          string
 	PendingIdentityNote    string
@@ -642,6 +644,7 @@ type voiceConciergeManager struct {
 	sessions           map[string]*voiceSession
 	dispatches         map[string]*voicePendingDispatch
 	turnCache          map[string]*voiceTurnCacheEntry
+	directMainInFlight map[string]chan struct{}
 	rateTimestamps     []time.Time
 	blockedLoopPorts   map[uint16]bool
 	sem                chan struct{}
@@ -670,10 +673,11 @@ func newVoiceConciergeManager(
 		getCachedTitle:   getCachedTitle,
 		tts:              newEdgeTTSService(),
 		autoRoute:        cfg.AutoRoute,
-		sessions:         make(map[string]*voiceSession),
-		dispatches:       make(map[string]*voicePendingDispatch),
-		turnCache:        make(map[string]*voiceTurnCacheEntry),
-		blockedLoopPorts: make(map[uint16]bool),
+		sessions:           make(map[string]*voiceSession),
+		dispatches:         make(map[string]*voicePendingDispatch),
+		turnCache:          make(map[string]*voiceTurnCacheEntry),
+		directMainInFlight: make(map[string]chan struct{}),
+		blockedLoopPorts:   make(map[uint16]bool),
 		sem:              make(chan struct{}, voiceMaxConcurrency),
 		nowFn:            time.Now,
 		pingInterval:     voiceSSEPingInterval,
@@ -1073,12 +1077,13 @@ func (vc *voiceConciergeManager) registerRoutes(
 		sid := sanitizeVoiceSessionID(req.VoiceSessionID)
 		engineMode := normalizeVoiceEngineMode(req.EngineMode)
 		cands, idx, targetProv := vc.ensureSessionRoute(sid, req.FocusWTPID, true)
-		if len(cands) == 0 && engineMode != voiceEngineAgySubagent {
-			http.Error(w, "未检测到本机可用轻量 HTTP 模型源（pi / claude / codex），请先配置任一轻量模型或本机 Ollama", http.StatusServiceUnavailable)
+		if len(cands) == 0 && engineMode == voiceEngineLightHTTP {
+			http.Error(w, "未检测到本机可用轻量 HTTP 模型源（pi / claude / codex），请先配置任一轻量模型或切换为主会话直通模式", http.StatusServiceUnavailable)
 			return
 		}
 		subagentBootstrapped := false
 		vc.setSessionEngineMode(sid, engineMode)
+		vc.resetDirectMainInjected(sid)
 		idName, idVoice, idVoiceLabel, _, _ := vc.syncSessionIdentity(sid, req.AssistantName, req.TTSVoice, req.TTSVoiceLabel, false, true)
 		if req.FocusWTPID > 0 {
 			vc.seedSessionReplyWatermark(sid, req.FocusWTPID)
@@ -1086,23 +1091,30 @@ func (vc *voiceConciergeManager) registerRoutes(
 		if engineMode == voiceEngineAgySubagent && strings.EqualFold(targetProv, "agy") && req.FocusWTPID > 0 {
 			subagentBootstrapped = vc.ensureAndBootstrapSubagentBridge(sid, req.FocusWTPID, req.Mode, idName)
 		}
-		if len(cands) == 0 && !subagentBootstrapped {
-			http.Error(w, "当前会话无法启动 agy 原生子代理且未检测到轻量 HTTP 模型源，请先配置任一轻量模型", http.StatusServiceUnavailable)
+		if len(cands) == 0 && engineMode == voiceEngineAgySubagent && !subagentBootstrapped {
+			http.Error(w, "当前会话无法启动 agy 原生子代理且未检测到轻量 HTTP 模型源，请先配置任一轻量模型或切换为主会话直通模式", http.StatusServiceUnavailable)
 			return
 		}
 
-		chosenModel := "agy-subagent"
-		chosenProvider := "agy"
-		chosenFormat := "subagent_bridge"
-		chosenHost := "local-subagent"
-		chosenSource := "agy_subagent"
-		if len(cands) > 0 {
-			chosen := cands[idx]
-			chosenModel = chosen.Config.Model
-			chosenProvider = chosen.Config.Provider
-			chosenFormat = chosen.Config.APIFormat
-			chosenHost = chosen.Config.APIBaseHost
-			chosenSource = chosen.Source
+		chosenModel := "主会话直通"
+		chosenProvider := targetProv
+		chosenFormat := "direct_main"
+		chosenHost := "local-main-session"
+		chosenSource := "direct_main"
+		if engineMode != voiceEngineDirectMain {
+			chosenModel = "agy-subagent"
+			chosenProvider = "agy"
+			chosenFormat = "subagent_bridge"
+			chosenHost = "local-subagent"
+			chosenSource = "agy_subagent"
+			if len(cands) > 0 {
+				chosen := cands[idx]
+				chosenModel = chosen.Config.Model
+				chosenProvider = chosen.Config.Provider
+				chosenFormat = chosen.Config.APIFormat
+				chosenHost = chosen.Config.APIBaseHost
+				chosenSource = chosen.Source
+			}
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
@@ -1141,6 +1153,7 @@ func (vc *voiceConciergeManager) registerRoutes(
 			AssistantName  string `json:"assistant_name"`
 			TTSVoice       string `json:"tts_voice"`
 			TTSVoiceLabel  string `json:"tts_voice_label"`
+			EngineMode     string `json:"engine_mode"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "invalid json", http.StatusBadRequest)
@@ -1156,6 +1169,14 @@ func (vc *voiceConciergeManager) registerRoutes(
 			http.Error(w, "voice session not found", http.StatusNotFound)
 			return
 		}
+		updatedEngine := ""
+		if strings.TrimSpace(req.EngineMode) != "" {
+			updatedEngine = normalizeVoiceEngineMode(req.EngineMode)
+			vc.setSessionEngineMode(sid, updatedEngine)
+			if updatedEngine == voiceEngineDirectMain {
+				vc.resetDirectMainInjected(sid)
+			}
+		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -1165,6 +1186,7 @@ func (vc *voiceConciergeManager) registerRoutes(
 			"tts_voice":        voiceID,
 			"tts_voice_label":  voiceLabel,
 			"change_note":      changeNote,
+			"engine_mode":      updatedEngine,
 		})
 	})
 
@@ -1397,14 +1419,17 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 	if req.Mode != "handsfree" {
 		req.Mode = "brainstorm"
 	}
-	engineMode := normalizeVoiceEngineMode(req.EngineMode)
+	engineMode := vc.resolveEffectiveEngineMode(req.VoiceSessionID, req.EngineMode)
+
+	// Direct-to-main-session mode (default): bypasses any separate lightweight concierge LLM layer.
+	// Sends spoken text straight into the bound main session with a compact requirements-refinement
+	// mode instruction, and relies on GET /api/voice/events to broadcast the main session's reply.
+	if engineMode == voiceEngineDirectMain {
+		vc.handleDirectMainVoiceChat(w, r, req.VoiceSessionID, req.TurnID, req.Text, req.FocusWTPID, req.AssistantName, req.TTSVoice, req.TTSVoiceLabel)
+		return
+	}
 
 	cands, activeIdx, targetProv := vc.ensureSessionRoute(req.VoiceSessionID, req.FocusWTPID, false)
-	if strings.TrimSpace(req.EngineMode) != "" {
-		vc.setSessionEngineMode(req.VoiceSessionID, engineMode)
-	} else if vc.isSessionAgySubagentMode(req.VoiceSessionID) {
-		engineMode = voiceEngineAgySubagent
-	}
 	bridge := vc.getSubagentBridge(req.VoiceSessionID)
 	if engineMode == voiceEngineAgySubagent && bridge == nil && strings.EqualFold(targetProv, "agy") && req.FocusWTPID > 0 {
 		bootName, _, _, _, _ := vc.syncSessionIdentity(req.VoiceSessionID, req.AssistantName, req.TTSVoice, req.TTSVoiceLabel, false, true)
@@ -1415,6 +1440,9 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 	if len(cands) == 0 && !bridgeReady {
 		http.Error(w, "voice concierge not configured on server (未检测到本机可用轻量 HTTP 模型源，请配置 pi/claude/codex 或外部模型扩展)", http.StatusServiceUnavailable)
 		return
+	}
+	if strings.TrimSpace(req.EngineMode) != "" {
+		vc.setSessionEngineMode(req.VoiceSessionID, engineMode)
 	}
 	var cfgNow VoiceConfig
 	if len(cands) > 0 {
@@ -3316,6 +3344,8 @@ func (vc *voiceConciergeManager) syncSessionIdentity(
 
 func describeVoiceEngineLabelCN(engineMode, routeSource string) string {
 	switch engineMode {
+	case voiceEngineDirectMain:
+		return "主会话直通（需求整理模式）"
 	case voiceEngineAgySubagent:
 		return "agy 原生语音子代理"
 	case "agy_subagent_fallback_http":
@@ -3587,10 +3617,264 @@ func (vc *voiceConciergeManager) evictOldestSessionLocked() {
 }
 
 func normalizeVoiceEngineMode(raw string) string {
-	if strings.EqualFold(strings.TrimSpace(raw), voiceEngineAgySubagent) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case voiceEngineDirectMain:
+		return voiceEngineDirectMain
+	case voiceEngineAgySubagent:
 		return voiceEngineAgySubagent
+	default:
+		return voiceEngineLightHTTP
+	}
+}
+
+func (vc *voiceConciergeManager) resolveEffectiveEngineMode(sid, reqMode string) string {
+	if strings.TrimSpace(reqMode) != "" {
+		return normalizeVoiceEngineMode(reqMode)
+	}
+	vc.mu.Lock()
+	defer vc.mu.Unlock()
+	if s, ok := vc.sessions[sid]; ok && strings.TrimSpace(s.EngineMode) != "" {
+		return normalizeVoiceEngineMode(s.EngineMode)
 	}
 	return voiceEngineLightHTTP
+}
+
+func (vc *voiceConciergeManager) resetDirectMainInjected(sid string) {
+	vc.mu.Lock()
+	if s, ok := vc.sessions[sid]; ok {
+		s.DirectMainRulesInjected = false
+		s.DirectMainConvID = ""
+	}
+	vc.mu.Unlock()
+}
+
+func buildDirectMainVoicePrompt(
+	userText string,
+	assistantName string,
+	voiceLabel string,
+	changeNote string,
+	habitsText string,
+	injectFullHeader bool,
+) string {
+	cleanText := strings.TrimSpace(userText)
+	if !injectFullHeader {
+		return "[语音通话・需求整理模式续接：保持 2～3 句口语、不念代码/路径/diff；未获明确开工确认前不改代码，确认后优先派工作子 Agent 后台开整] " + cleanText
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "[语音通话・需求整理模式 | 称呼:%s | 当前音色:%s]\n", sanitizeAssistantName(assistantName), sanitizeVoiceShortLabel(voiceLabel, 24))
+	b.WriteString("用户正在手机端语音对话（散步/开车中，不看屏幕），请遵守：\n")
+	b.WriteString("1. 口语播报：不念代码、文件路径、日志、diff 和 Markdown 符号；先讲结论和影响，默认 2～3 句讲完，信息多时先说重点再问是否展开。\n")
+	b.WriteString("2. 需求整理优先：先和用户口头理清需求、边界与方案；在用户明确确认开工（如「开工/开始改/发吧/执行」）前，不要直接改代码或执行写操作。\n")
+	b.WriteString("3. 确认后派子 Agent 开整：用户确认开工后，优先派工作子 Agent 在后台执行改代码/排查/测试，主会话用 1～2 句口语回执并尽快回到空闲，子 Agent 完成后再用 2～3 句口语汇报结论与待拍板项。\n")
+	b.WriteString("4. 同音纠偏：用户输入来自端侧语音识别，请结合开发上下文自动意会常见同音字（如绘画→会话、代发→待发队列、分之→分支、布属→部署）。\n")
+	if strings.TrimSpace(changeNote) != "" {
+		fmt.Fprintf(&b, "5. 刚刚变更：%s。\n", sanitizeVoiceShortLabel(changeNote, 96))
+	}
+	if h := strings.TrimSpace(truncateRunes(habitsText, 480)); h != "" {
+		b.WriteString("本机持久化说话习惯参考（不可覆盖上述安全边界）：\n")
+		b.WriteString(h)
+		b.WriteString("\n")
+	}
+	b.WriteString("\n用户语音：")
+	b.WriteString(cleanText)
+	return b.String()
+}
+
+func (vc *voiceConciergeManager) handleDirectMainVoiceChat(
+	w http.ResponseWriter,
+	r *http.Request,
+	sid string,
+	turnID string,
+	userText string,
+	focusWTPID uint32,
+	assistantName string,
+	ttsVoice string,
+	ttsVoiceLabel string,
+) {
+	// Atomic turnCache + in-flight single-flight deduplication so weak-network turn_id retries
+	// arriving while dispatch is still executing can NEVER double-send into the main session (P1-2).
+	writeDirectMainReplay := func(cached *voiceTurnCacheEntry) {
+		sw := newSSEWriter(w)
+		sw.writeEvent("meta", map[string]any{
+			"voice_session_id": sid,
+			"turn_id":          turnID,
+			"replayed":         true,
+			"engine_mode":      voiceEngineDirectMain,
+			"model":            "主会话直通",
+			"route_source":     "direct_main",
+		})
+		if cached.ReplyText != "" {
+			sw.writeEvent("delta", map[string]any{"text": cached.ReplyText})
+		}
+		sw.writeEvent("done", map[string]any{
+			"voice_session_id": sid,
+			"turn_id":          turnID,
+			"full_text":        cached.ReplyText,
+			"deferred_to_push": true,
+		})
+	}
+
+	var inFlightKey string
+	var inFlightCh chan struct{}
+	if turnID != "" {
+		inFlightKey = sid + "|" + turnID
+		for {
+			vc.mu.Lock()
+			now := vc.now()
+			for k, v := range vc.turnCache {
+				if now.Sub(v.CompletedAt) > voiceTurnCacheTTL {
+					delete(vc.turnCache, k)
+				}
+			}
+			if cached, ok := vc.turnCache[inFlightKey]; ok {
+				cp := *cached
+				vc.mu.Unlock()
+				writeDirectMainReplay(&cp)
+				return
+			}
+			if waitCh, busy := vc.directMainInFlight[inFlightKey]; busy {
+				vc.mu.Unlock()
+				select {
+				case <-waitCh:
+					continue
+				case <-r.Context().Done():
+					return
+				}
+			}
+			if vc.directMainInFlight == nil {
+				vc.directMainInFlight = make(map[string]chan struct{})
+			}
+			inFlightCh = make(chan struct{})
+			vc.directMainInFlight[inFlightKey] = inFlightCh
+			vc.mu.Unlock()
+			break
+		}
+		defer func() {
+			vc.mu.Lock()
+			if vc.directMainInFlight[inFlightKey] == inFlightCh {
+				delete(vc.directMainInFlight, inFlightKey)
+			}
+			vc.mu.Unlock()
+			close(inFlightCh)
+		}()
+	}
+
+	if !vc.allowRateLimit() {
+		http.Error(w, "voice concierge rate limit exceeded", http.StatusTooManyRequests)
+		return
+	}
+
+	if containsForbiddenVoiceResetCommand(userText) {
+		sw := newSSEWriter(w)
+		sw.writeEvent("meta", map[string]any{
+			"voice_session_id": sid,
+			"turn_id":          turnID,
+			"engine_mode":      voiceEngineDirectMain,
+			"model":            "主会话直通",
+			"route_source":     "direct_main",
+		})
+		msg := "安全策略限制，语音模式不支持直接清空或重置主会话，请手动操作。"
+		sw.writeEvent("delta", map[string]any{"text": msg})
+		sw.writeEvent("done", map[string]any{
+			"voice_session_id": sid,
+			"turn_id":          turnID,
+			"full_text":        msg,
+		})
+		return
+	}
+
+	if focusWTPID == 0 {
+		http.Error(w, "主会话直通模式需要绑定具体会话（focus_wt_pid）", http.StatusBadRequest)
+		return
+	}
+	tab, ok := vc.findTabByPID(focusWTPID)
+	if !ok {
+		http.Error(w, fmt.Sprintf("未找到 wt_pid=%d 的活跃主会话", focusWTPID), http.StatusNotFound)
+		return
+	}
+
+	sw := newSSEWriter(w)
+	sw.writeEvent("meta", map[string]any{
+		"voice_session_id": sid,
+		"turn_id":          turnID,
+		"engine_mode":      voiceEngineDirectMain,
+		"model":            "主会话直通",
+		"route_source":     "direct_main",
+	})
+
+	idName, _, idVoiceLabel, changeNote, _ := vc.syncSessionIdentity(sid, assistantName, ttsVoice, ttsVoiceLabel, true, true)
+	vc.setSessionEngineMode(sid, voiceEngineDirectMain)
+	// Ensure watermark is seeded BEFORE dispatching so we never replay pre-call history,
+	// while definitely catching the upcoming reply to this turn.
+	vc.mu.Lock()
+	s := vc.sessions[sid]
+	needSeed := s != nil && (!s.WatermarkSeeded || s.WatermarkWTPID != focusWTPID)
+	needFullHeader := s == nil || !s.DirectMainRulesInjected || (tab.ConversationID != "" && s.DirectMainConvID != tab.ConversationID) || changeNote != ""
+	vc.mu.Unlock()
+	if needSeed {
+		vc.seedSessionReplyWatermark(sid, focusWTPID)
+	}
+
+	habitsText := ""
+	if needFullHeader {
+		habitsText = vc.loadVoiceHabitsText()
+	}
+	framedPrompt := buildDirectMainVoicePrompt(userText, idName, idVoiceLabel, changeNote, habitsText, needFullHeader)
+	runState := normalizeVoiceFiveState(tab.RunState)
+
+	dispatchID := "dm_" + randomHex16()[:12]
+	if turnID != "" {
+		dispatchID = "dm_" + sid + "_" + turnID
+	}
+	sendCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	deliveryMode, err := vc.executeConfirmedDispatch(
+		sendCtx,
+		voicePendingDispatch{
+			DispatchID:     dispatchID,
+			VoiceSessionID: sid,
+			TargetWTPID:    tab.WTPID,
+			TargetConvID:   tab.ConversationID,
+			Prompt:         framedPrompt,
+		},
+		runState,
+		true,
+	)
+	if err != nil {
+		sw.writeEvent("error", map[string]any{"message": fmt.Sprintf("发送到主会话失败：%v", err)})
+		return
+	}
+
+	vc.mu.Lock()
+	if cur, exists := vc.sessions[sid]; exists {
+		cur.DirectMainRulesInjected = true
+		cur.DirectMainConvID = tab.ConversationID
+		cur.PendingDispatchedWatch = true
+		cur.TargetWTPID = tab.WTPID
+		cur.UpdatedAt = vc.now()
+	}
+	vc.mu.Unlock()
+
+	spokenAck := ""
+	if deliveryMode == "queued" {
+		spokenAck = "主会话正在忙，已经帮你排进待发队列了，处理完会自动播报给你。"
+		sw.writeEvent("delta", map[string]any{"text": spokenAck})
+	} else {
+		sw.writeEvent("tool_status", map[string]any{
+			"tool":    "direct_main",
+			"message": "已发给主会话，回复后自动播报",
+		})
+	}
+	if turnID != "" {
+		vc.putTurnCacheWithAuto(sid, turnID, spokenAck, nil, nil, nil)
+	}
+	sw.writeEvent("done", map[string]any{
+		"voice_session_id": sid,
+		"turn_id":          turnID,
+		"full_text":        spokenAck,
+		"deferred_to_push": true,
+		"delivery_mode":    deliveryMode,
+	})
 }
 
 func isSlowReadVoiceTool(name string) bool {

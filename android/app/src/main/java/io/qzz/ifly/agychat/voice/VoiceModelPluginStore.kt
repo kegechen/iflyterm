@@ -62,7 +62,7 @@ object VoiceModelPluginStore {
     private const val KEY_CUSTOM_MANIFEST_URL = "custom_manifest_url"
     private const val KEY_ASSISTANT_NAME = "assistant_name"
     private const val KEY_TTS_VOICE = "tts_voice"
-    private const val KEY_ENGINE_MODE = "voice_engine_mode"
+    private const val KEY_ENGINE_MODE = "voice_engine_mode_v2"
     private const val KEY_AUTO_BARGE_IN_ENABLED = "auto_barge_in_enabled"
     private const val KEY_BARGE_IN_SENSITIVITY = "barge_in_sensitivity"
     private const val KEY_NAV_FILTER_MODE = "nav_filter_mode"
@@ -70,6 +70,7 @@ object VoiceModelPluginStore {
     const val DEFAULT_ASSISTANT_NAME = "9527"
     const val DEFAULT_TTS_VOICE = "zh-CN-XiaoxiaoNeural"
     const val DEFAULT_MIRROR_PREFIX = "https://gh-proxy.org/"
+    const val ENGINE_DIRECT_MAIN = "direct_main"
     const val ENGINE_LIGHT_HTTP = "light_http"
     const val ENGINE_AGY_SUBAGENT = "agy_subagent"
     const val BARGE_IN_SENS_SENSITIVE = "sensitive"
@@ -817,20 +818,28 @@ object VoiceModelPluginStore {
     }
 
     fun getEngineMode(context: Context): String {
-        val raw = prefs(context).getString(KEY_ENGINE_MODE, ENGINE_LIGHT_HTTP)?.trim().orEmpty()
-        return if (raw.equals(ENGINE_AGY_SUBAGENT, ignoreCase = true)) ENGINE_AGY_SUBAGENT else ENGINE_LIGHT_HTTP
+        val raw = prefs(context).getString(KEY_ENGINE_MODE, ENGINE_DIRECT_MAIN)?.trim().orEmpty()
+        return when {
+            raw.equals(ENGINE_LIGHT_HTTP, ignoreCase = true) -> ENGINE_LIGHT_HTTP
+            raw.equals(ENGINE_AGY_SUBAGENT, ignoreCase = true) -> ENGINE_AGY_SUBAGENT
+            else -> ENGINE_DIRECT_MAIN
+        }
     }
 
     fun setEngineMode(context: Context, mode: String) {
-        val norm = if (mode.equals(ENGINE_AGY_SUBAGENT, ignoreCase = true)) ENGINE_AGY_SUBAGENT else ENGINE_LIGHT_HTTP
+        val norm = when {
+            mode.equals(ENGINE_LIGHT_HTTP, ignoreCase = true) -> ENGINE_LIGHT_HTTP
+            mode.equals(ENGINE_AGY_SUBAGENT, ignoreCase = true) -> ENGINE_AGY_SUBAGENT
+            else -> ENGINE_DIRECT_MAIN
+        }
         prefs(context).edit().putString(KEY_ENGINE_MODE, norm).apply()
     }
 
     fun getEngineModeShortLabel(context: Context): String {
-        return if (getEngineMode(context) == ENGINE_AGY_SUBAGENT) {
-            "方案 B · agy 子代理"
-        } else {
-            "方案 A · 轻量前厅"
+        return when (getEngineMode(context)) {
+            ENGINE_LIGHT_HTTP -> "轻量前厅（省额度）"
+            ENGINE_AGY_SUBAGENT -> "agy 子代理"
+            else -> "主会话直通（默认）"
         }
     }
 

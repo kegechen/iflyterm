@@ -381,7 +381,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
 
     private fun buildPcRouteGroup(): LinearLayout {
         val group = settingsGroupContainer()
-        val (engineRow, engineVal) = buildSettingRow("前厅引擎", "方案 A · 轻量前厅") { showEngineModeSheet() }
+        val (engineRow, engineVal) = buildSettingRow("对话模式", "主会话直通（默认）") { showEngineModeSheet() }
         valEngineMode = engineVal
         group.addView(engineRow)
         group.addView(insetDivider())
@@ -540,7 +540,9 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         valMirrorHost.text = VoiceModelPluginStore.getMirrorListSummary(this)
         valEngineMode.text = VoiceModelPluginStore.getEngineModeShortLabel(this)
 
+        val isDirectMain = VoiceModelPluginStore.getEngineMode(this) == VoiceModelPluginStore.ENGINE_DIRECT_MAIN
         valPcRoute.text = when {
+            isDirectMain -> "主会话直通（无需额外模型）"
             pcStatusLoading -> "检测中"
             pc != null && pc.enabled -> {
                 if (pc.routeMode == "external") {
@@ -1087,30 +1089,32 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
 
     private fun showEngineModeSheet() {
         val cur = VoiceModelPluginStore.getEngineMode(this)
-        val isA = cur == VoiceModelPluginStore.ENGINE_LIGHT_HTTP
-        val isB = cur == VoiceModelPluginStore.ENGINE_AGY_SUBAGENT
+        val isDirect = cur == VoiceModelPluginStore.ENGINE_DIRECT_MAIN
+        val isLight = cur == VoiceModelPluginStore.ENGINE_LIGHT_HTTP
         showTrackedSheet {
             ThemeHelper.showActionSheet(
                 context = this,
-                title = "选择语音前厅引擎",
-                subtitle = "可随时切换亲自对比体验（方案 B 未就绪或非 agy 会话时自动由方案 A 兜底）",
+                title = "选择语音对话模式",
+                subtitle = "默认主会话直通（零传话损耗、无需额外模型）；偶尔省额度或极速闲聊可切轻量前厅",
                 options = listOf(
                     ThemeHelper.SheetAction(
-                        title = if (isA) "✓ 方案 A · 增强轻量前厅（推荐）" else "方案 A · 增强轻量前厅（推荐）",
-                        subtitle = "自动注入主会话上下文与队列，1~2 秒真流式回复，物理只读，全 Agent 通用",
+                        title = if (isDirect) "✓ 主会话直通 · 需求整理模式（默认）" else "主会话直通 · 需求整理模式（默认）",
+                        subtitle = "直接发给当前主会话：100% 完整上下文、先口头理需求不动手、确认后派子 Agent 后台开整、回复自动口语播报",
                         onClick = {
-                            VoiceModelPluginStore.setEngineMode(this, VoiceModelPluginStore.ENGINE_LIGHT_HTTP)
+                            VoiceModelPluginStore.setEngineMode(this, VoiceModelPluginStore.ENGINE_DIRECT_MAIN)
+                            VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
                             refreshUi()
-                            Toast.makeText(this, "已切换为方案 A · 增强轻量前厅", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this, "已切换为主会话直通（需求整理模式）", Toast.LENGTH_SHORT).show()
                         }
                     ),
                     ThemeHelper.SheetAction(
-                        title = if (isB) "✓ 方案 B · agy 原生子代理（体验版）" else "方案 B · agy 原生子代理（体验版）",
-                        subtitle = "通话时由 agy 主会话派生原生语音子代理，且通话期新任务优先派工作子代理；未就绪自动降级方案 A",
+                        title = if (isLight) "✓ 轻量前厅 · 省额度极速闲聊" else "轻量前厅 · 省额度极速闲聊",
+                        subtitle = "走独立轻量模型 1~2 秒快速响应、物理只读省主模型额度，确认后再派单给主会话",
                         onClick = {
-                            VoiceModelPluginStore.setEngineMode(this, VoiceModelPluginStore.ENGINE_AGY_SUBAGENT)
+                            VoiceModelPluginStore.setEngineMode(this, VoiceModelPluginStore.ENGINE_LIGHT_HTTP)
+                            VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
                             refreshUi()
-                            Toast.makeText(this, "已切换为方案 B · agy 原生子代理（下次通话生效）", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this, "已切换为轻量前厅（省额度 / 极速闲聊）", Toast.LENGTH_SHORT).show()
                         }
                     )
                 )

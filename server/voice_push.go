@@ -341,6 +341,7 @@ func (vc *voiceConciergeManager) prepareNewMainSessionReply(
 	s.LastNotifiedReplyKey = msgKey
 	s.PendingDispatchedWatch = false
 	assistantName := s.AssistantName
+	engineMode := s.EngineMode
 	vc.mu.Unlock()
 
 	doRollback := func() {
@@ -359,7 +360,7 @@ func (vc *voiceConciergeManager) prepareNewMainSessionReply(
 		vc.mu.Unlock()
 	}
 
-	summary, hasDecision, hasMore := vc.summarizeMainReplyForSpeech(ctx, sid, tab, item, runState, fromDispatch, assistantName)
+	summary, hasDecision, hasMore := vc.summarizeMainReplyForSpeech(ctx, sid, tab, item, runState, fromDispatch, assistantName, engineMode)
 	if ctx.Err() != nil {
 		doRollback()
 		return nil, noop, noop
@@ -503,6 +504,7 @@ func (vc *voiceConciergeManager) summarizeMainReplyForSpeech(
 	runState string,
 	fromDispatch bool,
 	assistantName string,
+	engineMode string,
 ) (summary string, hasDecision bool, hasMore bool) {
 	cleaned, hadHeavy := sanitizeMainReplyForVoiceSummary(item.Content)
 	hasDecision = detectMainReplyDecision(cleaned, runState, tab.StateReason, item.Questions)
@@ -519,6 +521,23 @@ func (vc *voiceConciergeManager) summarizeMainReplyForSpeech(
 				questionBuf.WriteString("；")
 			}
 			questionBuf.WriteString(qt)
+		}
+	}
+
+	// Direct-to-main-session zero-latency fast pass: the main session was already instructed to
+	// reply in 2-3 natural spoken sentences. Preserve structured AskUserQuestion prompts too (P1-1),
+	// and speak directly with 0ms extra LLM latency whenever the combined spoken text is clean & <= 200 runes.
+	if engineMode == voiceEngineDirectMain && !hadHeavy {
+		directSpoken := cleanSpokenText(cleaned)
+		if qStr := questionBuf.String(); qStr != "" {
+			if directSpoken == "" {
+				directSpoken = "需要你确认：" + qStr
+			} else if !strings.Contains(directSpoken, qStr) {
+				directSpoken = strings.TrimRight(directSpoken, "。；;,，") + "。需要你确认：" + qStr
+			}
+		}
+		if directSpoken != "" && utf8.RuneCountInString(directSpoken) <= 200 {
+			return directSpoken, hasDecision, false
 		}
 	}
 

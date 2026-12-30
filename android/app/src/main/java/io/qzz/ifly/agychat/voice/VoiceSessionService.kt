@@ -350,6 +350,7 @@ class VoiceSessionService : Service() {
     private var lastVoiceActivityAtMs: Long = 0L
     @Volatile
     private var lastSyncedVoiceId: String = ""
+    private var lastSyncedEngineMode: String = ""
     @Volatile
     private var autoBargeInEnabled: Boolean = true
     @Volatile
@@ -553,6 +554,7 @@ class VoiceSessionService : Service() {
         audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         currentMode = VoiceModelPluginStore.getDefaultMode(this)
         lastSyncedVoiceId = VoiceModelPluginStore.getTtsVoice(this)
+        lastSyncedEngineMode = VoiceModelPluginStore.getEngineMode(this)
         autoBargeInEnabled = VoiceModelPluginStore.isAutoBargeInEnabled(this)
         bargeInSensitivity = VoiceModelPluginStore.getBargeInSensitivity(this)
         navFilterMode = VoiceModelPluginStore.getNavFilterMode(this)
@@ -579,20 +581,29 @@ class VoiceSessionService : Service() {
             ACTION_REFRESH_PREFS -> {
                 val name = VoiceModelPluginStore.getAssistantName(this)
                 val voiceOpt = VoiceModelPluginStore.getTtsVoiceOption(this)
+                val engineMode = VoiceModelPluginStore.getEngineMode(this)
                 autoBargeInEnabled = VoiceModelPluginStore.isAutoBargeInEnabled(this)
                 bargeInSensitivity = VoiceModelPluginStore.getBargeInSensitivity(this)
                 navFilterMode = VoiceModelPluginStore.getNavFilterMode(this)
                 val cur = _state.value
-                val changed = cur.assistantName != name ||
+                val identityChanged = cur.assistantName != name ||
                     lastSyncedVoiceId != voiceOpt.id ||
                     cur.ttsVoiceLabel != voiceOpt.shortLabel
-                if (changed) {
+                val modeChanged = lastSyncedEngineMode != engineMode
+                if (identityChanged || modeChanged) {
                     lastSyncedVoiceId = voiceOpt.id
+                    lastSyncedEngineMode = engineMode
+                    val modeLabel = VoiceModelPluginStore.getEngineModeShortLabel(this)
+                    val nextHint = when {
+                        modeChanged && !identityChanged -> "已切换对话模式：$modeLabel"
+                        modeChanged -> "已更新设置：$name · $modeLabel"
+                        else -> "已更新设置：$name · ${voiceOpt.shortLabel}"
+                    }
                     updateState {
                         it.copy(
                             assistantName = name,
                             ttsVoiceLabel = voiceOpt.shortLabel,
-                            statusHint = "已更新设置：$name · ${voiceOpt.shortLabel}"
+                            statusHint = nextHint
                         )
                     }
                     updateNotification(
@@ -611,6 +622,7 @@ class VoiceSessionService : Service() {
                                     assistantName = name,
                                     ttsVoice = voiceOpt.id,
                                     ttsVoiceLabel = voiceOpt.shortLabel,
+                                    engineMode = engineMode,
                                     hostTag = io.qzz.ifly.agychat.HostTag(hId, hEpoch)
                                 )
                             }
@@ -688,6 +700,7 @@ class VoiceSessionService : Service() {
         val assistantName = VoiceModelPluginStore.getAssistantName(this)
         val voiceOpt = VoiceModelPluginStore.getTtsVoiceOption(this)
         lastSyncedVoiceId = voiceOpt.id
+        lastSyncedEngineMode = VoiceModelPluginStore.getEngineMode(this)
         autoBargeInEnabled = VoiceModelPluginStore.isAutoBargeInEnabled(this)
         bargeInSensitivity = VoiceModelPluginStore.getBargeInSensitivity(this)
         navFilterMode = VoiceModelPluginStore.getNavFilterMode(this)
@@ -824,21 +837,28 @@ class VoiceSessionService : Service() {
                         hostTag = startTag
                     )
                     val bootstrapped = resp.optBoolean("subagent_bootstrapped", false)
+                    val respEngine = resp.optString("engine_mode", engineMode).trim()
                     val assignedModel = resp.optString("model", "").trim()
                     when {
+                        respEngine == VoiceModelPluginStore.ENGINE_DIRECT_MAIN ->
+                            "主会话直通已就绪（需求整理模式），请直接说话"
                         bootstrapped -> "$assistantName 已就绪（已唤醒 agy 子代理，请直接说话）"
                         assignedModel.isNotEmpty() -> "$assistantName 已就绪 ($assignedModel)，请直接说话"
                         else -> "$assistantName 已就绪，请直接说话"
                     }
                 }.getOrElse {
-                    runCatching {
-                        val st = app.api.fetchVoiceStatus()
-                        if (!st.enabled) {
-                            "PC 端未检测到轻量模型源，请先配置任一 Agent 或外部模型扩展"
-                        } else {
-                            "$assistantName 已就绪 (${st.model})，请直接说话"
-                        }
-                    }.getOrElse { "聆听中（等待连接电脑端）" }
+                    if (engineMode == VoiceModelPluginStore.ENGINE_DIRECT_MAIN) {
+                        "主会话直通已就绪，请直接说话"
+                    } else {
+                        runCatching {
+                            val st = app.api.fetchVoiceStatus()
+                            if (!st.enabled) {
+                                "PC 端未检测到轻量模型源，可切换为「主会话直通」或配置轻量模型"
+                            } else {
+                                "$assistantName 已就绪 (${st.model})，请直接说话"
+                            }
+                        }.getOrElse { "聆听中（等待连接电脑端）" }
+                    }
                 }
 
                 val startedAudio = synchronized(audioLifecycleLock) {
@@ -2017,8 +2037,10 @@ class VoiceSessionService : Service() {
                 confirmPendingDispatchNow(enqueueIfBusy = true)
                 return
             }
-        } else if (VoiceTurnController.matchesSingleCharPendingConfirm(finalText)) {
-            // Guard against race where pendingDispatch expired right before single-char "发" committed.
+        } else if (VoiceModelPluginStore.getEngineMode(this) != VoiceModelPluginStore.ENGINE_DIRECT_MAIN &&
+            VoiceTurnController.matchesSingleCharPendingConfirm(finalText)
+        ) {
+            // Guard against race where pendingDispatch expired right before single-char "发" committed (concierge mode only).
             updateState {
                 it.copy(
                     phase = Phase.LISTENING,
@@ -2170,6 +2192,7 @@ class VoiceSessionService : Service() {
                     if (turnGen != ttsGeneration.get() || stopping.get() || autoConfirmedThisTurn.get()) return
                     DiagLogStore.log("Voice", "engine=$engineMode model=$model src=$routeSource")
                     val tag = when (engineMode) {
+                        VoiceModelPluginStore.ENGINE_DIRECT_MAIN -> "主会话直通"
                         VoiceModelPluginStore.ENGINE_AGY_SUBAGENT -> "agy 子代理"
                         "agy_subagent_fallback_http" -> "轻量前厅兜底"
                         else -> ""
@@ -2242,7 +2265,7 @@ class VoiceSessionService : Service() {
                     scheduleHangupWatchdog(6000L)
                 }
 
-                override fun onDone(fullText: String) {
+                override fun onDone(fullText: String, deferredToPush: Boolean) {
                     if (turnGen != ttsGeneration.get() || stopping.get() || autoConfirmedThisTurn.get()) return
                     val isHangingUp = hangingUp.get() || hangupRequestedByServer
                     val tail = sentenceChunker.flush()
@@ -2262,7 +2285,7 @@ class VoiceSessionService : Service() {
                     if (fullText.isNotBlank()) {
                         upsertAssistantEntry(assistantEntryId, fullText)
                     }
-                    DiagLogStore.log("Voice", "onDone chars=${fullText.length} pendingTts=${ttsPendingUtterances.get()} hangup=$isHangingUp")
+                    DiagLogStore.log("Voice", "onDone chars=${fullText.length} pendingTts=${ttsPendingUtterances.get()} hangup=$isHangingUp deferred=$deferredToPush")
                     val allPlaybackDone = synchronized(ttsLock) {
                         if (turnGen != ttsGeneration.get() || stopping.get()) {
                             false
@@ -2275,7 +2298,12 @@ class VoiceSessionService : Service() {
                         if (isHangingUp) {
                             stopSessionAndSelf()
                         } else {
-                            enterListeningAfterTurn()
+                            val idleHint = if (deferredToPush && fullText.isBlank()) {
+                                if (micMutedFlag) "已发给主会话，回复后自动播报（麦已静音）" else "已发给主会话，回复后自动播报"
+                            } else {
+                                null
+                            }
+                            enterListeningAfterTurn(customIdleHint = idleHint)
                         }
                     }
                 }
@@ -2812,7 +2840,7 @@ class VoiceSessionService : Service() {
         }
     }
 
-    private fun enterListeningAfterTurn() {
+    private fun enterListeningAfterTurn(customIdleHint: String? = null) {
         if (hangingUp.get() || stopping.get() || _state.value.phase == Phase.HANGING_UP) {
             clearPushBroadcastInFlight()
             return
@@ -2825,12 +2853,17 @@ class VoiceSessionService : Service() {
         lastVoiceActivityAtMs = System.currentTimeMillis()
         echoGuardUntilMs = System.currentTimeMillis() + 450L
         clearPushBroadcastInFlight()
+        val resolvedHint = when {
+            !customIdleHint.isNullOrBlank() -> customIdleHint
+            micMutedFlag -> "麦已静音 · 播报正常"
+            else -> "聆听中..."
+        }
         updateState {
             it.copy(
                 phase = Phase.LISTENING,
                 livePartialText = "",
                 commitBufferProgress = 0f,
-                statusHint = if (micMutedFlag) "麦已静音 · 播报正常" else "聆听中..."
+                statusHint = resolvedHint
             )
         }
         if (drainNextPendingPushIfIdle()) {

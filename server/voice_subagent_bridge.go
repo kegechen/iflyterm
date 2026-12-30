@@ -22,6 +22,7 @@ import (
 )
 
 const (
+	voiceEngineDirectMain  = "direct_main"
 	voiceEngineLightHTTP   = "light_http"
 	voiceEngineAgySubagent = "agy_subagent"
 

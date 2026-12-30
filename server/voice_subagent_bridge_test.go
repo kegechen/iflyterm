@@ -1022,3 +1022,201 @@ func TestVoiceHabitsPersistenceAndRuleSeparation(t *testing.T) {
 		t.Fatalf("habits unexpectedly wiped after invalid requests: %q", after)
 	}
 }
+
+func TestVoiceDirectMainModeRefinementAndFastBroadcast(t *testing.T) {
+	// Zero lightweight HTTP model configured: direct_main MUST still start & work end-to-end!
+	mgr := &agyManager{subscribers: make(map[chan struct{}]struct{})}
+	vc := newVoiceConciergeManager(VoiceConfig{Enabled: false}, mgr, nil)
+	vc.habitsPath = t.TempDir() + "/voice_persona.md"
+	vc.pingInterval = 100 * time.Millisecond
+	vc.pushPollInterval = 50 * time.Millisecond
+
+	var mu sync.Mutex
+	curState := stateIdle
+	curItems := []AgyChatItem{{Seq: 1, Role: "assistant", Status: "done", Content: "历史旧消息不应被播报"}}
+	var dispatched []string
+
+	vc.listTabsFn = func() []AgyTabSummary {
+		mu.Lock()
+		st := curState
+		mu.Unlock()
+		return []AgyTabSummary{{
+			WTPID:          2404,
+			ConversationID: "conv-direct-2404",
+			Provider:       "agy",
+			Title:          "直通需求整理会话",
+			Cwd:            t.TempDir(),
+			RunState:       st,
+		}}
+	}
+	vc.getTranscriptFn = func(convID string) (cachedTranscript, error) {
+		mu.Lock()
+		cp := append([]AgyChatItem(nil), curItems...)
+		mu.Unlock()
+		return cachedTranscript{items: cp}, nil
+	}
+	vc.dispatchFn = func(ctx context.Context, targetCID string, targetPID uint32, text string, enqueueIfBusy bool, targetState string) (string, error) {
+		mu.Lock()
+		dispatched = append(dispatched, text)
+		mode := "direct"
+		if targetState == stateRunning {
+			mode = "queued"
+		}
+		mu.Unlock()
+		return mode, nil
+	}
+
+	mux := http.NewServeMux()
+	vc.registerRoutes(mux, func(w http.ResponseWriter, r *http.Request) bool { return true })
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// 1. Start session in direct_main mode with NO lightweight model configured.
+	startResp, err := http.Post(srv.URL+"/api/voice/session/start", "application/json", strings.NewReader(`{
+		"voice_session_id":"vs-direct-1",
+		"focus_wt_pid":2404,
+		"assistant_name":"9527",
+		"tts_voice":"zh-CN-XiaoxiaoNeural",
+		"engine_mode":"direct_main"
+	}`))
+	if err != nil || startResp.StatusCode != http.StatusOK {
+		t.Fatalf("direct_main session start failed: err=%v resp=%v", err, startResp)
+	}
+	var startDoc map[string]any
+	_ = json.NewDecoder(startResp.Body).Decode(&startDoc)
+	_ = startResp.Body.Close()
+	if startDoc["engine_mode"] != voiceEngineDirectMain {
+		t.Fatalf("expected direct_main engine_mode, got: %+v", startDoc)
+	}
+
+	// 2. Turn 1 injects full requirements-refinement mode header + habits.
+	chat1Resp, err := http.Post(srv.URL+"/api/voice/chat", "application/json", strings.NewReader(`{
+		"voice_session_id":"vs-direct-1",
+		"turn_id":"t-d-1",
+		"focus_wt_pid":2404,
+		"engine_mode":"direct_main",
+		"text":"我想给登录页加个验证码，先帮我理下方案"
+	}`))
+	if err != nil || chat1Resp.StatusCode != http.StatusOK {
+		t.Fatalf("direct_main turn 1 failed: err=%v resp=%v", err, chat1Resp)
+	}
+	var b1 bytes.Buffer
+	_, _ = b1.ReadFrom(chat1Resp.Body)
+	_ = chat1Resp.Body.Close()
+	if !strings.Contains(b1.String(), `"deferred_to_push":true`) {
+		t.Fatalf("expected deferred_to_push=true in SSE done, got: %s", b1.String())
+	}
+
+	// Replaying the exact same turn_id MUST NOT double-dispatch into the main session!
+	replayResp, err := http.Post(srv.URL+"/api/voice/chat", "application/json", strings.NewReader(`{
+		"voice_session_id":"vs-direct-1",
+		"turn_id":"t-d-1",
+		"focus_wt_pid":2404,
+		"engine_mode":"direct_main",
+		"text":"我想给登录页加个验证码，先帮我理下方案"
+	}`))
+	if err != nil || replayResp.StatusCode != http.StatusOK {
+		t.Fatalf("turn_id replay failed: err=%v", err)
+	}
+	var bReplay bytes.Buffer
+	_, _ = bReplay.ReadFrom(replayResp.Body)
+	_ = replayResp.Body.Close()
+	if !strings.Contains(bReplay.String(), `"replayed":true`) {
+		t.Fatalf("expected replayed=true on duplicate turn_id, got: %s", bReplay.String())
+	}
+
+	// 3. Turn 2 uses compact continuation prefix without repeating the full multi-line header.
+	chat2Resp, err := http.Post(srv.URL+"/api/voice/chat", "application/json", strings.NewReader(`{
+		"voice_session_id":"vs-direct-1",
+		"turn_id":"t-d-2",
+		"focus_wt_pid":2404,
+		"engine_mode":"direct_main",
+		"text":"好的，就用短信验证码，派子代理开整吧"
+	}`))
+	if err != nil || chat2Resp.StatusCode != http.StatusOK {
+		t.Fatalf("direct_main turn 2 failed: err=%v", err)
+	}
+	var b2 bytes.Buffer
+	_, _ = b2.ReadFrom(chat2Resp.Body)
+	_ = chat2Resp.Body.Close()
+	if !strings.Contains(b2.String(), `"deferred_to_push":true`) {
+		t.Fatalf("expected turn 2 deferred_to_push=true, got: %s", b2.String())
+	}
+
+	mu.Lock()
+	if len(dispatched) != 2 {
+		t.Fatalf("expected exactly 2 dispatches (replay deduped), got %d", len(dispatched))
+	}
+	if !strings.Contains(dispatched[0], "[语音通话・需求整理模式") || !strings.Contains(dispatched[0], "派工作子 Agent") {
+		t.Fatalf("turn 1 missing full refinement header: %q", dispatched[0])
+	}
+	if !strings.Contains(dispatched[1], "续接") || strings.Contains(dispatched[1], "4. 同音纠偏") {
+		t.Fatalf("turn 2 should use compact continuation tag, got: %q", dispatched[1])
+	}
+	// 4. Busy main session returns immediate queued spoken ack.
+	curState = stateRunning
+	mu.Unlock()
+
+	busyResp, err := http.Post(srv.URL+"/api/voice/chat", "application/json", strings.NewReader(`{
+		"voice_session_id":"vs-direct-1",
+		"turn_id":"t-d-3",
+		"focus_wt_pid":2404,
+		"engine_mode":"direct_main",
+		"text":"顺便加个倒计时"
+	}`))
+	if err != nil || busyResp.StatusCode != http.StatusOK {
+		t.Fatalf("busy turn failed: err=%v", err)
+	}
+	var bBusy bytes.Buffer
+	_, _ = bBusy.ReadFrom(busyResp.Body)
+	_ = busyResp.Body.Close()
+	if !strings.Contains(bBusy.String(), "待发队列") {
+		t.Fatalf("expected busy queued spoken ack, got: %s", bBusy.String())
+	}
+
+	// 5. Direct-main zero-LLM fast broadcast preserves both concise prose AND structured AskUserQuestion prompts (P1-1).
+	mu.Lock()
+	curState = stateNeedsReview
+	curItems = append(curItems, AgyChatItem{
+		Seq:       2,
+		Role:      "assistant",
+		Status:    "done",
+		Content:   "已经理清短信验证码方案，准备派后台子代理去改。",
+		Questions: []AgyQuestion{{Question: "发送频率限制是 60 秒还是 120 秒？"}},
+	})
+	mu.Unlock()
+	evFast, commitFast, _ := vc.prepareNewMainSessionReply(context.Background(), "vs-direct-1", 2404)
+	if evFast == nil || !strings.Contains(evFast.SpokenSummary, "短信验证码") || !strings.Contains(evFast.SpokenSummary, "60 秒还是 120 秒") || evFast.HasMoreDetails {
+		t.Fatalf("expected 0ms direct fast-pass with structured question preserved, got: %+v", evFast)
+	}
+	commitFast()
+
+	// 6. Heavy code/diff reply in direct_main mode still gets sanitized & summarized cleanly.
+	mu.Lock()
+	curItems = append(curItems, AgyChatItem{
+		Seq:    3,
+		Role:   "assistant",
+		Status: "done",
+		Content: "已完成短信验证码改造，详见 C:\\workspace\\demo\\auth\\sms.go。\n```go\nfunc sendSMS() {}\n```\n需要你拍板是否开启频控开关？",
+	})
+	mu.Unlock()
+	evHeavy, _, _ := vc.prepareNewMainSessionReply(context.Background(), "vs-direct-1", 2404)
+	if evHeavy == nil || strings.Contains(evHeavy.SpokenSummary, "sms.go") || strings.Contains(evHeavy.SpokenSummary, "func sendSMS") || !evHeavy.HasDecision {
+		t.Fatalf("heavy reply in direct_main was not sanitized properly: %+v", evHeavy)
+	}
+
+	// 7. Mid-call /api/voice/session/identity syncs engine_mode cleanly (P1-4).
+	idResp, err := http.Post(srv.URL+"/api/voice/session/identity", "application/json", strings.NewReader(`{
+		"voice_session_id":"vs-direct-1",
+		"engine_mode":"light_http"
+	}`))
+	if err != nil || idResp.StatusCode != http.StatusOK {
+		t.Fatalf("identity engine_mode sync failed: err=%v resp=%v", err, idResp)
+	}
+	var idDoc map[string]any
+	_ = json.NewDecoder(idResp.Body).Decode(&idDoc)
+	_ = idResp.Body.Close()
+	if idDoc["engine_mode"] != voiceEngineLightHTTP {
+		t.Fatalf("expected synced engine_mode=light_http, got: %+v", idDoc)
+	}
+}
