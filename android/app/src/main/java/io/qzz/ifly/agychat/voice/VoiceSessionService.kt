@@ -202,7 +202,8 @@ class VoiceSessionService : Service() {
         private const val PLAYBACK_ENVELOPE_BUCKET_MS = 33
         private const val BARGE_IN_PREROLL_FRAMES = 10 // 10 * 40ms = 400ms pre-roll
         private const val SPEAKER_AEC_CONVERGENCE_MS = 400L
-        private const val IDLE_AUTO_STOP_MS = 15L * 60_000L // auto-hangup after 15m of zero speech/activity
+        private const val IDLE_AUTO_STOP_MS = 15L * 60_000L // auto-hangup after 15m of zero speech/activity when mic is active
+        private const val IDLE_AUTO_STOP_MUTED_MS = 60L * 60_000L // extend to 60m in muted listen-only mode (resets on every incoming push)
 
         private val _state = MutableStateFlow(UiState())
         val state: StateFlow<UiState> = _state
@@ -607,7 +608,7 @@ class VoiceSessionService : Service() {
                         )
                     }
                     updateNotification(
-                        if (micMutedFlag) "麦已静音 · 播报正常" else "聆听中 · 麦克风收音中"
+                        if (micMutedFlag) "麦已静音 · 持续播报主会话新回复" else "聆听中 · 麦克风收音中"
                     )
                     val sidNow = voiceSessionId
                     val hId = boundHostId
@@ -920,7 +921,7 @@ class VoiceSessionService : Service() {
             val hint = when (nextPhase) {
                 Phase.SPEAKING -> "讲话中（麦已静音）"
                 Phase.THINKING -> "思考中（麦已静音）"
-                else -> "麦已静音 · 播报正常"
+                else -> "麦已静音 · 持续播报主会话新回复"
             }
             updateState {
                 it.copy(
@@ -1213,9 +1214,15 @@ class VoiceSessionService : Service() {
                 val idleEligible = st.phase == Phase.LISTENING || st.phase == Phase.PAUSED
                 if (idleEligible && lastVoiceActivityAtMs > 0L) {
                     val idleMs = System.currentTimeMillis() - lastVoiceActivityAtMs
-                    if (idleMs >= IDLE_AUTO_STOP_MS) {
-                        DiagLogStore.log("Voice", "idle timeout (${idleMs / 1000}s), auto-stopping voice call to save battery")
-                        appendEntry("system", "已连续 15 分钟无语音交互，已自动挂断省电")
+                    val limitMs = if (micMutedFlag) IDLE_AUTO_STOP_MUTED_MS else IDLE_AUTO_STOP_MS
+                    if (idleMs >= limitMs) {
+                        DiagLogStore.log("Voice", "idle timeout (${idleMs / 1000}s, muted=$micMutedFlag), auto-stopping voice call to save battery")
+                        val timeoutMsg = if (micMutedFlag) {
+                            "静音收听已连续 60 分钟无新回复，已自动挂断省电"
+                        } else {
+                            "已连续 15 分钟无语音交互，已自动挂断省电"
+                        }
+                        appendEntry("system", timeoutMsg)
                         stopSessionAndSelf()
                         break
                     }
@@ -2855,7 +2862,7 @@ class VoiceSessionService : Service() {
         clearPushBroadcastInFlight()
         val resolvedHint = when {
             !customIdleHint.isNullOrBlank() -> customIdleHint
-            micMutedFlag -> "麦已静音 · 播报正常"
+            micMutedFlag -> "麦已静音 · 持续播报主会话新回复"
             else -> "聆听中..."
         }
         updateState {
@@ -2870,7 +2877,7 @@ class VoiceSessionService : Service() {
             return
         }
         DiagLogStore.log("Voice", "enterListeningAfterTurn micMuted=$micMutedFlag")
-        updateNotification(if (micMutedFlag) "麦已静音 · 播报正常" else "聆听中 · 麦克风收音中")
+        updateNotification(if (micMutedFlag) "麦已静音 · 持续播报主会话新回复" else "聆听中 · 麦克风收音中")
     }
 
     private fun enqueueTtsSentence(sentence: String, expectedGen: Long, edgeTimeoutMs: Long = 0L): Boolean {

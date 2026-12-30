@@ -224,11 +224,13 @@ func (vc *voiceConciergeManager) handleVoiceEvents(w http.ResponseWriter, r *htt
 		case <-watchCtx.Done():
 		}
 	}()
-	// Dedicated 4s ping goroutine so 12s LLM summarization never starves keepalive pings (< 5s P2P drain cutoff).
+	// Dedicated 4s ping goroutine so 12s LLM summarization never starves keepalive pings (< 5s P2P drain cutoff),
+	// and periodically touch s.UpdatedAt (~every 60s) so long listen-only/muted sessions never expire on the server.
 	go func() {
 		defer bgWG.Done()
 		pingTicker := time.NewTicker(pingInterval)
 		defer pingTicker.Stop()
+		lastTouch := vc.now()
 		for {
 			select {
 			case <-watchCtx.Done():
@@ -237,6 +239,14 @@ func (vc *voiceConciergeManager) handleVoiceEvents(w http.ResponseWriter, r *htt
 				if !sw.writePing() {
 					cancelWatch()
 					return
+				}
+				if now := vc.now(); now.Sub(lastTouch) >= time.Minute {
+					lastTouch = now
+					vc.mu.Lock()
+					if cur, exists := vc.sessions[sid]; exists {
+						cur.UpdatedAt = now
+					}
+					vc.mu.Unlock()
 				}
 			}
 		}
