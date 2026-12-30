@@ -518,7 +518,15 @@ const monitorPanel = new MonitorPanelController({
 });
 
 function activeTerminalPid() {
-  return store.active.boundPid || store.active.rootBoundPid || 0;
+  const a = store.active;
+  if (
+    a.provider === 'astudio' ||
+    String(a.conversationId || '').toLowerCase().startsWith('astudio:') ||
+    String(a.rootConversationId || '').toLowerCase().startsWith('astudio:')
+  ) {
+    return 0;
+  }
+  return a.boundPid || a.rootBoundPid || 0;
 }
 
 function isFocusInTerminal() {
