@@ -418,7 +418,8 @@ export function createInitialStore() {
       name: 'iFlyTerm',
       version: '',
       connected: true,
-      localDesktop: false
+      localDesktop: false,
+      astudioAvailable: false
     },
     stabilizer: new ConversationOrderStabilizer(),
     tabs: [],

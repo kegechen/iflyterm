@@ -6785,9 +6785,10 @@ func registerAgyChatRoutes(
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"tabs":          tabs,
-				"conversations": []AgyConversationSummary{},
-				"local_desktop": isDirectLoopbackDesktopRequest(r),
+				"tabs":              tabs,
+				"conversations":     []AgyConversationSummary{},
+				"local_desktop":     isDirectLoopbackDesktopRequest(r),
+				"astudio_available": mgr.astudio != nil && mgr.astudio.IsAvailable(),
 			})
 			return
 		}
@@ -6848,13 +6849,14 @@ func registerAgyChatRoutes(
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		resp := map[string]any{
-			"tabs":           tabs,
-			"conversations":  convs,
-			"host_os":        runtime.GOOS,
-			"host_name":      sanitizedHostName(),
-			"server_version": currentVersion(),
-			"server_time":    time.Now().UTC().Format(time.RFC3339),
-			"local_desktop":  isDirectLoopbackDesktopRequest(r),
+			"tabs":              tabs,
+			"conversations":     convs,
+			"host_os":           runtime.GOOS,
+			"host_name":         sanitizedHostName(),
+			"server_version":    currentVersion(),
+			"server_time":       time.Now().UTC().Format(time.RFC3339),
+			"local_desktop":     isDirectLoopbackDesktopRequest(r),
+			"astudio_available": mgr.astudio != nil && mgr.astudio.IsAvailable(),
 		}
 		if stagedVer := stagedUpdateVersionForAPI(); stagedVer != "" {
 			resp["staged_update_version"] = stagedVer

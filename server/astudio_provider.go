@@ -199,6 +199,11 @@ type astudioManager struct {
 	subscribing       map[string]chan struct{}
 	globalRev         uint64
 	reauthHalted      bool
+
+	localEnvMu   sync.Mutex
+	localEnv     astudioLocalEnv
+	localEnvAt   time.Time
+	lastLaunchAt time.Time
 }
 
 func newAStudioManager(auth *astudioAuthStore, onNotify func()) *astudioManager {
@@ -390,6 +395,84 @@ func (m *astudioManager) SessionIDForVirtualPID(pid uint32) string {
 	return m.sessionByPID[pid]
 }
 
+func (m *astudioManager) LocalEnv(forceRefresh bool) astudioLocalEnv {
+	if m == nil {
+		return astudioLocalEnv{}
+	}
+	m.localEnvMu.Lock()
+	if !forceRefresh && !m.localEnvAt.IsZero() && time.Since(m.localEnvAt) < astudioLocalEnvCacheTTL {
+		cached := m.localEnv
+		m.localEnvMu.Unlock()
+		return cached
+	}
+	m.localEnvMu.Unlock()
+
+	detect := astudioDetectLocalEnvFn
+	if detect == nil {
+		detect = detectLocalAStudioEnv
+	}
+	env := detect()
+
+	m.localEnvMu.Lock()
+	m.localEnv = env
+	m.localEnvAt = time.Now()
+	m.localEnvMu.Unlock()
+	return env
+}
+
+func (m *astudioManager) IsAvailable() bool {
+	if m == nil {
+		return false
+	}
+	if m.auth != nil && m.auth.IsSignedIn() {
+		return true
+	}
+	env := m.LocalEnv(false)
+	return env.Installed || env.Running
+}
+
+func (m *astudioManager) LaunchLocalApp() error {
+	if m == nil {
+		return astudioBadRequestError{msg: "AStudio 服务不可用"}
+	}
+	env := m.LocalEnv(true)
+	if env.Running {
+		if m.auth != nil && m.auth.IsSignedIn() {
+			m.triggerWakeup()
+		}
+		return nil
+	}
+	if !env.Installed || strings.TrimSpace(env.ExePath) == "" {
+		return astudioBadRequestError{msg: "本机未检测到已安装的 AStudio 桌面程序"}
+	}
+
+	m.localEnvMu.Lock()
+	if !m.lastLaunchAt.IsZero() && time.Since(m.lastLaunchAt) < astudioLocalLaunchCoolDn {
+		m.localEnvMu.Unlock()
+		return nil
+	}
+	m.lastLaunchAt = time.Now()
+	m.localEnvMu.Unlock()
+
+	launch := astudioLaunchLocalAppFn
+	if launch == nil {
+		launch = launchLocalAStudioApp
+	}
+	if err := launch(env.ExePath); err != nil {
+		m.localEnvMu.Lock()
+		m.lastLaunchAt = time.Time{}
+		m.localEnvMu.Unlock()
+		return err
+	}
+	m.localEnvMu.Lock()
+	m.localEnvAt = time.Time{}
+	m.localEnvMu.Unlock()
+	if m.auth != nil && m.auth.IsSignedIn() {
+		m.triggerWakeup()
+	}
+	return nil
+}
+
 func (m *astudioManager) Status(ctx context.Context, refreshDevices bool) AStudioStatusSummary {
 	if m == nil {
 		return AStudioStatusSummary{}
@@ -409,7 +492,13 @@ func (m *astudioManager) Status(ctx context.Context, refreshDevices bool) AStudi
 	lastErr := m.lastErr
 	devs := append([]AStudioDesktopDevice(nil), m.devices...)
 	m.mu.RUnlock()
-	return m.auth.BuildStatusSummary(connected, online, sessCount, lastErr, devs)
+	summary := m.auth.BuildStatusSummary(connected, online, sessCount, lastErr, devs)
+	env := m.LocalEnv(refreshDevices)
+	summary.LocalInstalled = env.Installed
+	summary.LocalRunning = env.Running
+	summary.Available = env.Installed || env.Running || summary.SignedIn
+	summary.CanLaunch = env.Installed && strings.TrimSpace(env.ExePath) != "" && !env.Running
+	return summary
 }
 
 func (m *astudioManager) connectionLoop() {
@@ -3054,6 +3143,31 @@ func registerAStudioRoutes(mux *http.ServeMux, checkAuth func(http.ResponseWrite
 		am.Reconnect(true)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("/api/astudio/launch", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST only", http.StatusMethodNotAllowed)
+			return
+		}
+		if err := am.LaunchLocalApp(); err != nil {
+			var badReq astudioBadRequestError
+			if errors.As(err, &badReq) {
+				http.Error(w, badReq.Error(), http.StatusBadRequest)
+				return
+			}
+			http.Error(w, sanitizeAStudioErrorText(err.Error()), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":     true,
+			"status": am.Status(r.Context(), false),
+		})
 	})
 }
 

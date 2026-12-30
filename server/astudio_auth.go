@@ -137,6 +137,10 @@ type AStudioStatusSummary struct {
 	SessionCount     int                    `json:"session_count"`
 	LastError        string                 `json:"last_error,omitempty"`
 	Devices          []AStudioDesktopDevice `json:"devices,omitempty"`
+	LocalInstalled   bool                   `json:"local_installed"`
+	LocalRunning     bool                   `json:"local_running"`
+	Available        bool                   `json:"available"`
+	CanLaunch        bool                   `json:"can_launch"`
 }
 
 type astudioAuthDisk struct {

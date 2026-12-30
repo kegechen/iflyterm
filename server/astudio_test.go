@@ -1321,3 +1321,94 @@ func TestMaybeAppendAStudioPeerReplyHint(t *testing.T) {
 		t.Fatalf("expected message already mentioning peer send untouched, got %q", got)
 	}
 }
+
+func TestAStudioLocalEnvDetectionAndLaunchRoute(t *testing.T) {
+	// 1. DisplayName & registry exe value parsing helpers.
+	if !isAStudioDisplayName("AStudio 3.8.7") || !isAStudioDisplayName("Astron Studio") || isAStudioDisplayName("Visual Studio Code") {
+		t.Fatal("unexpected isAStudioDisplayName matching")
+	}
+	if got := extractWindowsExeFromRegValue(`D:\Apps\AStudio\AStudio.exe,0`); !strings.HasSuffix(got, "AStudio.exe") {
+		t.Fatalf("expected AStudio.exe from icon value, got %q", got)
+	}
+	if got := extractWindowsExeFromRegValue(`"D:\Apps\AStudio\Uninstall AStudio.exe" /currentuser`); !strings.HasSuffix(got, "Uninstall AStudio.exe") {
+		t.Fatalf("expected Uninstall AStudio.exe from quoted uninstall value, got %q", got)
+	}
+
+	origDetect := astudioDetectLocalEnvFn
+	origLaunch := astudioLaunchLocalAppFn
+	t.Cleanup(func() {
+		astudioDetectLocalEnvFn = origDetect
+		astudioLaunchLocalAppFn = origLaunch
+	})
+
+	// 2. Not installed & signed out => available=false, can_launch=false, POST /api/astudio/launch => 400.
+	curEnv := astudioLocalEnv{Installed: false, Running: false, ExePath: ""}
+	launchCalls := 0
+	astudioDetectLocalEnvFn = func() astudioLocalEnv { return curEnv }
+	astudioLaunchLocalAppFn = func(exePath string) error {
+		launchCalls++
+		curEnv.Running = true
+		return nil
+	}
+
+	auth := newAStudioAuthStore(filepath.Join(t.TempDir(), "astudio.json"))
+	mgr := newAStudioManager(auth, nil)
+	if mgr.IsAvailable() {
+		t.Fatal("expected IsAvailable=false when not installed and signed out")
+	}
+	st := mgr.Status(context.Background(), true)
+	if st.Available || st.LocalInstalled || st.LocalRunning || st.CanLaunch {
+		t.Fatalf("expected all local/available flags false, got %+v", st)
+	}
+
+	mux := http.NewServeMux()
+	registerAStudioRoutes(mux, func(http.ResponseWriter, *http.Request) bool { return true }, mgr, nil)
+	req400 := httptest.NewRequest(http.MethodPost, "/api/astudio/launch", nil)
+	rec400 := httptest.NewRecorder()
+	mux.ServeHTTP(rec400, req400)
+	if rec400.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when AStudio not installed, got %d (%s)", rec400.Code, rec400.Body.String())
+	}
+
+	// 3. Installed but not running => available=true, can_launch=true; POST /api/astudio/launch starts app & never leaks exePath.
+	curEnv = astudioLocalEnv{Installed: true, Running: false, ExePath: `/fake/path/AStudio.exe`}
+	st2 := mgr.Status(context.Background(), true)
+	if !st2.Available || !st2.LocalInstalled || st2.LocalRunning || !st2.CanLaunch {
+		t.Fatalf("expected available+installed+can_launch when stopped, got %+v", st2)
+	}
+	reqLaunch := httptest.NewRequest(http.MethodPost, "/api/astudio/launch", nil)
+	recLaunch := httptest.NewRecorder()
+	mux.ServeHTTP(recLaunch, reqLaunch)
+	if recLaunch.Code != http.StatusOK {
+		t.Fatalf("expected 200 on launch, got %d (%s)", recLaunch.Code, recLaunch.Body.String())
+	}
+	if launchCalls != 1 {
+		t.Fatalf("expected 1 launch call, got %d", launchCalls)
+	}
+	if strings.Contains(recLaunch.Body.String(), "/fake/path") {
+		t.Fatalf("launch response must not leak local exe path: %s", recLaunch.Body.String())
+	}
+	// Second launch call while already running must be idempotent (0 extra launches).
+	reqLaunch2 := httptest.NewRequest(http.MethodPost, "/api/astudio/launch", nil)
+	recLaunch2 := httptest.NewRecorder()
+	mux.ServeHTTP(recLaunch2, reqLaunch2)
+	if recLaunch2.Code != http.StatusOK || launchCalls != 1 {
+		t.Fatalf("expected idempotent launch when running, code=%d calls=%d", recLaunch2.Code, launchCalls)
+	}
+
+	// 4. Signed-in cross-machine user (local not installed) must still see available=true.
+	curEnv = astudioLocalEnv{Installed: false, Running: false, ExePath: ""}
+	mgr.LocalEnv(true)
+	now := time.Now()
+	jwt := makeTestHS256JWT("uid-remote", now.Unix()-10, now.Unix()+3600)
+	if err := auth.SetDirectBearer(jwt, "device-remote-1"); err != nil {
+		t.Fatalf("SetDirectBearer failed: %v", err)
+	}
+	if !mgr.IsAvailable() {
+		t.Fatal("expected IsAvailable=true when signed in even if local AStudio not installed")
+	}
+	st3 := mgr.Status(context.Background(), false)
+	if !st3.Available || st3.LocalInstalled || st3.CanLaunch {
+		t.Fatalf("expected available=true, local_installed=false, can_launch=false for remote-only binding, got %+v", st3)
+	}
+}
