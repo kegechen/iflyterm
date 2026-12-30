@@ -34,6 +34,23 @@ object SlashCompletionHelper {
     private const val CACHE_TTL_MS = 60_000L
     private const val MAX_CACHE_ENTRIES = 32
 
+    val BTW_BUILTIN_COMMAND = AgySlashCommand(
+        command = "/btw",
+        name = "btw",
+        title = "旁路提问",
+        description = "不打断主线，浮层快速旁路问答",
+        category = "builtin",
+        source = "app",
+        needsArgs = true
+    )
+
+    fun ensureBtwCommand(commands: List<AgySlashCommand>): List<AgySlashCommand> {
+        if (commands.any { it.command.equals("/btw", ignoreCase = true) || it.name.equals("btw", ignoreCase = true) }) {
+            return commands
+        }
+        return listOf(BTW_BUILTIN_COMMAND) + commands
+    }
+
     private data class CachedCatalog(
         val items: List<AgySlashCommand>,
         val fetchedAtMs: Long
@@ -80,6 +97,7 @@ object SlashCompletionHelper {
         return when (provider.lowercase(Locale.US)) {
             "claude" -> listOf(
                 AgySlashCommand("/resume", "resume", "恢复 / 搜索历史会话", "打开交互列表搜索并切换历史对话", "builtin", "claude", interactiveTui = true),
+                BTW_BUILTIN_COMMAND,
                 AgySlashCommand("/mcp", "mcp", "MCP 服务管理", "查看、重启、启用或禁用 MCP Server", "builtin", "claude", needsArgs = true, interactiveTui = true, args = mcpArgs),
                 AgySlashCommand("/model", "model", "切换模型", "交互选择或切换当前使用的模型", "builtin", "claude", needsArgs = true, interactiveTui = true, args = listOf(
                     AgySlashArgOption("sonnet", "Sonnet", "均衡速度与推理能力"),
@@ -108,6 +126,7 @@ object SlashCompletionHelper {
             )
             "codex" -> listOf(
                 AgySlashCommand("/resume", "resume", "恢复 / 搜索历史会话", "打开交互列表搜索并恢复历史会话", "builtin", "codex", interactiveTui = true),
+                BTW_BUILTIN_COMMAND,
                 AgySlashCommand("/new", "new", "新建对话", "开启一个全新的空白会话", "builtin", "codex", confirm = true),
                 AgySlashCommand("/clear", "clear", "清空对话", "清理当前上下文重新开始", "builtin", "codex", confirm = true),
                 AgySlashCommand("/compact", "compact", "压缩上下文", "总结历史消息释放上下文窗口", "builtin", "codex"),
@@ -127,6 +146,7 @@ object SlashCompletionHelper {
             )
             "pi" -> listOf(
                 AgySlashCommand("/resume", "resume", "恢复 / 搜索历史会话", "打开交互列表搜索并切换历史会话", "builtin", "pi", interactiveTui = true),
+                BTW_BUILTIN_COMMAND,
                 AgySlashCommand("/new", "new", "新建对话", "开启全新空白会话", "builtin", "pi", confirm = true),
                 AgySlashCommand("/compact", "compact", "压缩上下文", "压缩当前上下文历史", "builtin", "pi"),
                 AgySlashCommand("/model", "model", "切换模型", "交互查看或切换当前模型", "builtin", "pi", interactiveTui = true),
@@ -139,9 +159,13 @@ object SlashCompletionHelper {
                 AgySlashCommand("/exit", "exit", "退出会话", "退出当前终端里的 Pi 会话", "builtin", "pi", confirm = true),
                 AgySlashCommand("/rename", "rename", "自定义 / 更新标题", "修改当前对话名称，或按最新话题自动更新", "builtin", "app")
             )
+            "astudio" -> listOf(
+                BTW_BUILTIN_COMMAND,
+                AgySlashCommand("/rename", "rename", "自定义 / 更新标题", "修改当前对话名称，或按最新话题自动更新", "builtin", "app")
+            )
             else -> listOf(
                 AgySlashCommand("/resume", "resume", "恢复 / 搜索历史会话", "打开终端交互会话选择器，支持搜索、分组与切换", "builtin", "agy", interactiveTui = true),
-                AgySlashCommand("/btw", "btw", "旁路提问", "不打断当前主线，开启旁路快速提问", "builtin", "agy", needsArgs = true),
+                BTW_BUILTIN_COMMAND,
                 AgySlashCommand("/mcp", "mcp", "MCP 服务管理", "查看、重启、启用或禁用 MCP Server", "builtin", "agy", needsArgs = true, interactiveTui = true, args = mcpArgs),
                 AgySlashCommand("/model", "model", "切换模型", "打开交互列表切换当前对话使用的模型与思考强度", "builtin", "agy", interactiveTui = true),
                 AgySlashCommand("/plan", "plan", "规划模式", "复杂任务先做分步方案设计再执行", "builtin", "agy", needsArgs = true),
@@ -253,6 +277,7 @@ object SlashCompletionHelper {
             "claude" -> "Claude"
             "codex" -> "Codex"
             "pi" -> "Pi"
+            "astudio" -> "AStudio"
             "" -> "Agent"
             else -> provider.trim().uppercase(Locale.ROOT)
         }

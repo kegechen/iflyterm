@@ -738,6 +738,7 @@ class AgyChatApp : Application() {
         ServerUpgradeManager.clearHost(saved.id)
         SlashCompletionHelper.clearHostCache(saved.id)
         SoundEffectManager.clearHostCache(saved.id)
+        BtwSheetHelper.clearHostCache(saved.id)
         DiagLogStore.log(
             "HostStore",
             "upsert id=${saved.id} name=${saved.name} mode=${saved.mode.prefValue} switch=$switchToIt"
@@ -768,6 +769,7 @@ class AgyChatApp : Application() {
         ChatImageHelper.clearHostThumbnails(hostId)
         SlashCompletionHelper.clearHostCache(hostId)
         SoundEffectManager.clearHostCache(hostId)
+        BtwSheetHelper.clearHostCache(hostId)
         ServerUpgradeManager.clearHost(hostId)
         DiagLogStore.clearHostOfflineErrors(hostId)
         cleanupTransientCachesAsync(purgePreviewTmp = wasActive)
@@ -1032,6 +1034,7 @@ class AgyChatApp : Application() {
             }
             clearServerHealth(saved.id)
             ServerUpgradeManager.clearHost(saved.id)
+            BtwSheetHelper.clearHostCache(saved.id)
             DiagLogStore.log("Relay", "pairing succeeded: host=${saved.id} sub=${officialSub.ifBlank { "static" }} deviceId=${res.deviceId} pc=${saved.name}")
 
             val shouldAutoSwitch = activeHostEpoch.get() == pairStartEpoch || getActiveHostId().isBlank()

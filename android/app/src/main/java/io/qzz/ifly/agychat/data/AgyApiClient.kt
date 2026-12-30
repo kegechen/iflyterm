@@ -36,6 +36,34 @@ data class UploadedImageResult(
     val mime: String
 )
 
+data class BtwTurnMessage(
+    val role: String, // "user" | "assistant"
+    val content: String
+)
+
+data class BtwMetaEvent(
+    val mode: String = "", // "native" | "sidecar"
+    val engine: String = "",
+    val btwConvId: String = "",
+    val fallbackReason: String = ""
+)
+
+data class BtwDoneEvent(
+    val mode: String = "",
+    val engine: String = "",
+    val btwConvId: String = "",
+    val answer: String = "",
+    val fallbackReason: String = "",
+    val elapsedMs: Long = 0L
+)
+
+interface BtwStreamListener {
+    fun onMeta(meta: BtwMetaEvent) {}
+    fun onDelta(text: String) {}
+    fun onDone(done: BtwDoneEvent) {}
+    fun onError(message: String, code: String = "", httpStatus: Int = 0) {}
+}
+
 class AgyApiClient(
     private val baseUrlProvider: () -> String,
     private val hostTagProvider: () -> HostTag,
@@ -70,6 +98,15 @@ class AgyApiClient(
     private val searchClient: OkHttpClient by lazy {
         client.newBuilder()
             .callTimeout(8, TimeUnit.SECONDS)
+            .build()
+    }
+
+    // Dedicated long-read SSE client sharing dispatcher/auth with `client` (matches server 4s `: ping`).
+    private val btwSseClient: OkHttpClient by lazy {
+        client.newBuilder()
+            .callTimeout(0, TimeUnit.MILLISECONDS)
+            .readTimeout(120, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
             .build()
     }
 
@@ -362,6 +399,212 @@ class AgyApiClient(
             if (mode.isNotBlank()) put("mode", mode)
         }
         postJson("$base/api/agy/send", payload, hostTag)
+    }
+
+    /**
+     * Opens a hybrid `/btw` SSE side-channel ask stream (`POST /api/agy/btw`).
+     * Supports native `agy` passthrough and universal sidecar fallback, skipping `: ping` comments
+     * and remaining silent when the returned [Call] is explicitly canceled or the active host switches.
+     */
+    fun streamBtwAsk(
+        conversationId: String,
+        pid: Long,
+        question: String,
+        preferMode: String = "auto",
+        history: List<BtwTurnMessage> = emptyList(),
+        hostTag: HostTag = hostTagProvider(),
+        listener: BtwStreamListener
+    ): Call {
+        val base = requireBaseUrl()
+        val histArr = JSONArray()
+        for (turn in history) {
+            val role = turn.role.trim()
+            val content = turn.content.trim()
+            if (role.isNotEmpty() && content.isNotEmpty()) {
+                histArr.put(
+                    JSONObject().apply {
+                        put("role", role)
+                        put("content", content)
+                    }
+                )
+            }
+        }
+        val payload = JSONObject().apply {
+            val cid = conversationId.trim()
+            if (cid.isNotEmpty()) put("conversation_id", cid)
+            if (pid > 0L) put("pid", pid)
+            put("question", question)
+            put("prefer_mode", preferMode.ifBlank { "auto" })
+            put("history", histArr)
+        }
+        val req = newReq("$base/api/agy/btw", hostTag)
+            .header("Accept", "text/event-stream")
+            .header("Accept-Encoding", "identity")
+            .header("Cache-Control", "no-cache")
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        val call = btwSseClient.newCall(req)
+
+        fun isTagStale(): Boolean {
+            val cur = hostTagProvider()
+            return cur.hostId != hostTag.hostId || cur.epoch != hostTag.epoch
+        }
+
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (call.isCanceled() || isTagStale()) return
+                if (e.javaClass.simpleName == "HostSwitchingException") return
+                val msg = e.message?.trim().orEmpty().ifBlank { "网络连接中断" }
+                listener.onError(msg, code = "network_error", httpStatus = 0)
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    if (call.isCanceled() || isTagStale()) return
+                    if (!resp.isSuccessful) {
+                        val rawErr = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
+                        if (call.isCanceled() || isTagStale()) return
+                        if (resp.code == 404 || resp.code == 405) {
+                            listener.onError(
+                                "当前电脑端版本暂不支持 /btw 旁路问答，请先升级电脑端",
+                                code = "unsupported",
+                                httpStatus = resp.code
+                            )
+                            return
+                        }
+                        val errObj = runCatching { JSONObject(rawErr) }.getOrNull()
+                        val errCode = errObj?.optString("code", "").orEmpty().trim()
+                        val errMsg = errObj?.optString("error", "").orEmpty().trim()
+                            .ifBlank { errObj?.optString("message", "").orEmpty().trim() }
+                            .ifBlank { rawErr.trim().take(200) }
+                            .ifBlank { "HTTP ${resp.code}" }
+                        listener.onError(errMsg, code = errCode, httpStatus = resp.code)
+                        return
+                    }
+
+                    val body = resp.body
+                    if (body == null) {
+                        listener.onError("服务端返回空流响应", code = "empty_body", httpStatus = resp.code)
+                        return
+                    }
+
+                    var eventName = "message"
+                    val dataLines = mutableListOf<String>()
+                    var finished = false
+                    var errored = false
+
+                    fun dispatchFrame() {
+                        if (finished || errored) {
+                            eventName = "message"
+                            dataLines.clear()
+                            return
+                        }
+                        if (dataLines.isEmpty()) {
+                            eventName = "message"
+                            return
+                        }
+                        val curEvent = eventName.trim().lowercase(java.util.Locale.ROOT).ifEmpty { "message" }
+                        val rawData = dataLines.joinToString("\n")
+                        eventName = "message"
+                        dataLines.clear()
+                        if (call.isCanceled() || isTagStale()) return
+
+                        val obj = runCatching { JSONObject(rawData) }.getOrNull()
+                        when (curEvent) {
+                            "meta" -> {
+                                if (obj != null) {
+                                    listener.onMeta(
+                                        BtwMetaEvent(
+                                            mode = obj.optString("mode", "").trim(),
+                                            engine = obj.optString("engine", "").trim(),
+                                            btwConvId = obj.optString("btw_conv_id", "").trim(),
+                                            fallbackReason = obj.optString("fallback_reason", "").trim()
+                                        )
+                                    )
+                                }
+                            }
+                            "delta" -> {
+                                val chunk = if (obj != null) {
+                                    val t = obj.optString("text", "")
+                                    if (t.isNotEmpty()) t else obj.optString("delta", "")
+                                } else {
+                                    rawData
+                                }
+                                if (chunk.isNotEmpty()) {
+                                    listener.onDelta(chunk)
+                                }
+                            }
+                            "done" -> {
+                                finished = true
+                                val doneEvt = if (obj != null) {
+                                    BtwDoneEvent(
+                                        mode = obj.optString("mode", "").trim(),
+                                        engine = obj.optString("engine", "").trim(),
+                                        btwConvId = obj.optString("btw_conv_id", "").trim(),
+                                        answer = obj.optString("full_text", "").ifEmpty { obj.optString("answer", "") },
+                                        fallbackReason = obj.optString("fallback_reason", "").trim(),
+                                        elapsedMs = obj.optLong("elapsed_ms", 0L)
+                                    )
+                                } else {
+                                    BtwDoneEvent()
+                                }
+                                listener.onDone(doneEvt)
+                            }
+                            "error" -> {
+                                errored = true
+                                val errCode = obj?.optString("code", "").orEmpty().trim()
+                                val errMsg = obj?.optString("error", "").orEmpty().trim()
+                                    .ifBlank { obj?.optString("message", "").orEmpty().trim() }
+                                    .ifBlank { rawData.trim().take(200) }
+                                    .ifBlank { "旁路问答失败" }
+                                listener.onError(errMsg, code = errCode, httpStatus = resp.code)
+                            }
+                        }
+                    }
+
+                    try {
+                        java.io.BufferedReader(
+                            java.io.InputStreamReader(body.byteStream(), Charsets.UTF_8)
+                        ).use { reader ->
+                            while (true) {
+                                val line = reader.readLine() ?: break
+                                if (call.isCanceled() || isTagStale()) return
+                                if (line.isEmpty()) {
+                                    dispatchFrame()
+                                    if (finished || errored) break
+                                    continue
+                                }
+                                if (line.startsWith(":")) {
+                                    // SSE heartbeat / comment line (e.g. `: ping`)
+                                    continue
+                                }
+                                val colon = line.indexOf(':')
+                                val field = if (colon >= 0) line.substring(0, colon) else line
+                                var value = if (colon >= 0) line.substring(colon + 1) else ""
+                                if (value.startsWith(" ")) value = value.substring(1)
+                                when (field) {
+                                    "event" -> eventName = value.trim().ifEmpty { "message" }
+                                    "data" -> dataLines.add(value)
+                                }
+                            }
+                        }
+                        if (dataLines.isNotEmpty()) {
+                            dispatchFrame()
+                        }
+                        if (!call.isCanceled() && !isTagStale() && !finished && !errored) {
+                            listener.onDone(BtwDoneEvent())
+                        }
+                    } catch (e: IOException) {
+                        if (call.isCanceled() || isTagStale()) return
+                        if (!finished && !errored) {
+                            val msg = e.message?.trim().orEmpty().ifBlank { "流式连接已断开" }
+                            listener.onError(msg, code = "stream_io_error", httpStatus = resp.code)
+                        }
+                    }
+                }
+            }
+        })
+        return call
     }
 
     fun completeHostPath(
