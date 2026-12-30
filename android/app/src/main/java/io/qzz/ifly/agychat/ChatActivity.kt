@@ -1709,20 +1709,29 @@ class ChatActivity : AppCompatActivity() {
             return
         }
         val options = candidates.map { (code, tab) ->
+            val isBlankTab = tab.conversationId.isBlank()
             val cleanAlias = tab.alias.trim()
             val agentLabel = SlashCompletionHelper.providerDisplayLabel(SlashCompletionHelper.effectiveProvider(tab))
-            val statusLabel = SlashCompletionHelper.sessionStateLabel(tab.runState)
+            val statusLabel = if (isBlankTab && (tab.runState.isBlank() || tab.runState == "idle")) {
+                "待首轮对话"
+            } else {
+                SlashCompletionHelper.sessionStateLabel(tab.runState)
+            }
             val roleBadge = tab.role?.badge?.trim().orEmpty()
-            val fallbackTitle = tab.cwd.substringAfterLast('\\').substringAfterLast('/').ifBlank { "PID ${tab.wtPid}" }
+            val fallbackTitle = tab.cwd.substringAfterLast('\\').substringAfterLast('/')
+                .ifBlank { code.removePrefix("#").ifBlank { cleanAlias.ifBlank { "新对话" } } }
             val title = tab.title.ifBlank { fallbackTitle }
             val sub = buildString {
                 append("$agentLabel · $statusLabel")
                 if (roleBadge.isNotEmpty()) append(" · $roleBadge")
-                append(" · PID ${tab.wtPid}")
                 if (tab.cwd.isNotBlank()) append(" · ${tab.cwd}")
             }
             val headline = if (cleanAlias.isNotEmpty()) {
-                if (code.isNotEmpty()) "@$cleanAlias · $code  $title" else "@$cleanAlias  $title"
+                when {
+                    isBlankTab -> "@$cleanAlias · 待对话  $title"
+                    code.isNotEmpty() -> "@$cleanAlias · $code  $title"
+                    else -> "@$cleanAlias  $title"
+                }
             } else {
                 "@$code  $title"
             }
@@ -4778,7 +4787,7 @@ class ChatActivity : AppCompatActivity() {
         if (steer) {
             Toast.makeText(this, "⚡ 已引导发送 (Alt+M)", Toast.LENGTH_SHORT).show()
         }
-        if (text.contains("@#") && activeSessionKind == "main" && boundPid > 0L) {
+        if (text.contains('@') && activeSessionKind == "main" && boundPid > 0L) {
             scope.launch {
                 delay(900L)
                 if (isActivityStarted && !isFinishing && !isDestroyed) {

@@ -199,6 +199,7 @@ data class AgyTabSummary(
     val draftText: String = "",
     val draftUpdatedAt: Long = 0L,
     val alias: String = "",
+    val mentionLabel: String = "",
     val role: SessionRoleSummary? = null
 )
 
@@ -692,6 +693,7 @@ object AgyJsonParser {
                     draftText = o.optString("draft_text", ""),
                     draftUpdatedAt = o.optLong("draft_updated_at", 0L),
                     alias = o.optString("alias", "").trim(),
+                    mentionLabel = o.optString("mention_label", "").trim(),
                     role = parseSessionRoleSummary(o.optJSONObject("role"))
                 )
             )

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -718,6 +719,218 @@ func TestQueueDrainOnceAppendsAliasMappingHint(t *testing.T) {
 	wantSuffix := "\n[iFlyTerm 别名映射: @安卓端 => #7001 (wt_pid=19948)]"
 	if !strings.HasSuffix(sentText, wantSuffix) {
 		t.Fatalf("expected alias mapping suffix on drained queue prompt, got %q", sentText)
+	}
+}
+
+func TestBlankTabMentionLabelsAndMappingHint(t *testing.T) {
+	tabs := []AgyTabSummary{
+		// Explicit alias occupied by a bound tab — blank tabs must not collide with it.
+		{WTPID: 1000, HasAgy: true, ConversationID: "1111aaaa-1111-4111-8111-111111111111", Alias: "iflyterm", Title: "Bound"},
+		// Bare shell (HasAgy=false) even with leftover Alias — must never get MentionLabel or occupy usedNorms.
+		{WTPID: 1001, HasAgy: false, Alias: "语音重构", Title: "bare-shell", Cwd: `D:\src\bare`},
+		// Blank tab with filesystem path title colliding with alias "iflyterm" -> "iflyterm-2".
+		{WTPID: 1002, HasAgy: true, Provider: providerAgy, Title: `D:\src\iflyterm`, Cwd: `D:\src\iflyterm`},
+		// Second blank tab in same dir with generic shell title -> "iflyterm-3".
+		{WTPID: 1003, HasAgy: true, Provider: providerAgy, Title: "Administrator: Windows PowerShell", Cwd: `D:\src\iflyterm`},
+		// Blank tab with spinner + CJK title -> "语音重构" (bare shell's leftover alias must NOT force -2).
+		{WTPID: 1004, HasAgy: true, Provider: providerClaude, Title: "⟳ 语音重构", Cwd: `D:\src\voice`},
+		// Blank tab with pure digits / 4-hex / reserved title -> falls back to cwd / provider.
+		{WTPID: 1005, HasAgy: true, Provider: providerClaude, Title: "12345", Cwd: ""},
+		{WTPID: 1006, HasAgy: true, Provider: providerCodex, Title: "3e11", Cwd: `D:\src\harness-demo`},
+		{WTPID: 1007, HasAgy: true, Provider: providerAgy, Title: "all", Cwd: ""},
+		// Blank tab with explicit alias -> keeps alias, MentionLabel remains empty.
+		{WTPID: 1008, HasAgy: true, Provider: providerAgy, Alias: "新窗口", Title: "Custom"},
+		// AStudio virtual PID without convID -> ignored.
+		{WTPID: astudioVirtualPIDMin + 9, HasAgy: true, Provider: providerAStudio, Title: "Remote"},
+		// 15-rune ASCII + space + ASCII title must NOT overflow to 17 runes and be dropped.
+		{WTPID: 1009, HasAgy: true, Provider: providerAgy, Title: "project-manager app", Cwd: `D:\src\fallback`},
+	}
+
+	assignBlankTabMentionLabels(tabs)
+
+	if tabs[0].MentionLabel != "" {
+		t.Fatalf("bound tab should not have MentionLabel, got %q", tabs[0].MentionLabel)
+	}
+	if tabs[1].MentionLabel != "" {
+		t.Fatalf("bare shell should not have MentionLabel, got %q", tabs[1].MentionLabel)
+	}
+	if tabs[2].MentionLabel != "iflyterm-2" {
+		t.Fatalf("expected iflyterm-2, got %q", tabs[2].MentionLabel)
+	}
+	if tabs[3].MentionLabel != "iflyterm-3" {
+		t.Fatalf("expected iflyterm-3, got %q", tabs[3].MentionLabel)
+	}
+	if tabs[4].MentionLabel != "语音重构" {
+		t.Fatalf("expected 语音重构 (not blocked by bare shell alias), got %q", tabs[4].MentionLabel)
+	}
+	if tabs[5].MentionLabel != "Claude" {
+		t.Fatalf("expected Claude fallback for pure-digit title, got %q", tabs[5].MentionLabel)
+	}
+	if tabs[6].MentionLabel != "harness-demo" {
+		t.Fatalf("expected harness-demo fallback for 4-hex title, got %q", tabs[6].MentionLabel)
+	}
+	if tabs[7].MentionLabel != "AGY" {
+		t.Fatalf("expected AGY fallback for reserved word title, got %q", tabs[7].MentionLabel)
+	}
+	if tabs[8].MentionLabel != "" {
+		t.Fatalf("explicitly aliased blank tab should not get MentionLabel, got %q", tabs[8].MentionLabel)
+	}
+	if tabs[9].MentionLabel != "" {
+		t.Fatalf("virtual PID tab should not get MentionLabel, got %q", tabs[9].MentionLabel)
+	}
+	if tabs[10].MentionLabel != "project-manager" {
+		t.Fatalf("expected 15-rune title+space+ASCII to truncate cleanly to project-manager, got %q", tabs[10].MentionLabel)
+	}
+
+	// Verify mapping hint format for blank tabs (both MentionLabel and explicit alias).
+	targets := []sessionAliasTarget{
+		{Alias: tabs[2].MentionLabel, ConvID: "", WTPID: tabs[2].WTPID, BlankTab: true},
+		{Alias: tabs[4].MentionLabel, ConvID: "", WTPID: tabs[4].WTPID, BlankTab: true},
+		{Alias: tabs[8].Alias, ConvID: "", WTPID: tabs[8].WTPID, BlankTab: true},
+	}
+	got := appendSessionAliasMappingHint("请通知 @iflyterm-2 和 @语音重构，再同步 @新窗口", targets)
+	wantSuffix := "\n[iFlyTerm 别名映射: @iflyterm-2 => wt_pid=1002 (待首轮对话); @语音重构 => wt_pid=1004 (待首轮对话); @新窗口 => wt_pid=1008 (待首轮对话)]"
+	if !strings.HasSuffix(got, wantSuffix) {
+		t.Fatalf("unexpected blank tab mapping hint:\ngot:  %q\nwant: %q", got, wantSuffix)
+	}
+}
+
+func TestListLiveTabsOnlyAndActiveAliasTargetsPreserveBlankLiveAgent(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("LOCALAPPDATA", tmp)
+	t.Setenv("XDG_STATE_HOME", tmp)
+
+	pid := uint32(os.Getpid())
+	startedAt := time.Now().Truncate(time.Second)
+	info := SessionInfo{
+		PID:       pid,
+		Title:     "语音开发",
+		Cwd:       `D:\src\iflyterm`,
+		StartedAt: startedAt,
+	}
+	infoBytes, err := json.Marshal(info)
+	if err != nil {
+		t.Fatalf("marshal SessionInfo failed: %v", err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen failed: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+				if typ, _, rerr := readFrame(c); rerr == nil && typ == msgInfoReq {
+					_ = writeFrame(c, msgInfoResp, infoBytes)
+				}
+			}(conn)
+		}
+	}()
+
+	sf := SessionFile{
+		PID:       pid,
+		Addr:      ln.Addr().String(),
+		Token:     "tok",
+		Title:     "语音开发",
+		Cwd:       `D:\src\iflyterm`,
+		StartedAt: startedAt,
+	}
+	sp, err := writeSessionFile(sf)
+	if err != nil {
+		t.Fatalf("writeSessionFile failed: %v", err)
+	}
+	defer os.Remove(sp)
+
+	mgr := newAgyManager()
+	// 1. Seed liveAgentByWT cache with our own guaranteed-alive PID and NO conversation binding.
+	mgr.updateLiveAgentCache(
+		[]liveSession{{Info: info}},
+		map[uint32]detectedAgentProc{pid: {PID: pid, Provider: providerAgy}},
+	)
+
+	tabs := mgr.listLiveTabsOnly(nil)
+	var found *AgyTabSummary
+	for i := range tabs {
+		if tabs[i].WTPID == pid {
+			found = &tabs[i]
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("expected live tab for pid=%d", pid)
+	}
+	if !found.HasAgy || found.Provider != providerAgy || found.ConversationID != "" {
+		t.Fatalf("expected blank live agent tab (HasAgy=true, Provider=agy, ConvID=''), got %+v", *found)
+	}
+
+	// activeAliasTargets should emit a title-derived blank target even without explicit aliases.
+	targets := mgr.activeAliasTargets(nil)
+	var blankTarget *sessionAliasTarget
+	for i := range targets {
+		if targets[i].WTPID == pid {
+			blankTarget = &targets[i]
+			break
+		}
+	}
+	if blankTarget == nil {
+		t.Fatalf("expected blank agent target in activeAliasTargets, got %+v", targets)
+	}
+	if !blankTarget.BlankTab || blankTarget.Alias != "语音开发" || blankTarget.ConvID != "" {
+		t.Fatalf("unexpected blank target: %+v", *blankTarget)
+	}
+
+	// 2. /clear-ed tab with alive Agent process preserves HasAgy=true and bindSource, ConvID="".
+	mgr.mu.Lock()
+	mgr.bindingsByWT[pid] = agyBinding{
+		WTPID:            pid,
+		AgentPID:         pid,
+		SessionStartedAt: startedAt,
+		ConversationID:   "",
+		Provider:         providerAgy,
+		Source:           "clear",
+		Cleared:          true,
+		UpdatedAt:        time.Now(),
+	}
+	mgr.mu.Unlock()
+	clearedTabs := mgr.listLiveTabsOnly(nil)
+	var clearedFound *AgyTabSummary
+	for i := range clearedTabs {
+		if clearedTabs[i].WTPID == pid {
+			clearedFound = &clearedTabs[i]
+			break
+		}
+	}
+	if clearedFound == nil || !clearedFound.HasAgy || clearedFound.ConversationID != "" || clearedFound.BindSource != "clear" {
+		t.Fatalf("expected /clear-ed live agent tab to preserve HasAgy and BindSource, got %+v", clearedFound)
+	}
+
+	// 3. Cached dead Agent PID + leftover explicit alias on bare shell -> HasAgy=false and excluded from activeAliasTargets.
+	aliases := newAgyAliasStore(filepath.Join(tmp, "agy-aliases.json"))
+	if _, _, aerr := aliases.Set("", pid, "残留别名", false, nil); aerr != nil {
+		t.Fatalf("aliases.Set failed: %v", aerr)
+	}
+	mgr.aliases = aliases
+	mgr.updateLiveAgentCache(
+		[]liveSession{{Info: info}},
+		map[uint32]detectedAgentProc{pid: {PID: 999999999, Provider: providerAgy}},
+	)
+	bareTabs := mgr.listLiveTabsOnly(nil)
+	for _, bt := range bareTabs {
+		if bt.WTPID == pid && bt.HasAgy {
+			t.Fatalf("expected dead cached agent PID to be treated as bare shell, got %+v", bt)
+		}
+	}
+	bareTargets := mgr.activeAliasTargets(nil)
+	for _, tg := range bareTargets {
+		if tg.WTPID == pid {
+			t.Fatalf("expected bare shell with leftover alias to be excluded from activeAliasTargets, got %+v", tg)
+		}
 	}
 }
 

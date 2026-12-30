@@ -88,9 +88,10 @@ type aliasActiveOwner struct {
 }
 
 type sessionAliasTarget struct {
-	Alias  string
-	ConvID string
-	WTPID  uint32
+	Alias    string
+	ConvID   string
+	WTPID    uint32
+	BlankTab bool
 }
 
 type agyAliasStore struct {
@@ -784,6 +785,8 @@ func appendSessionAliasMappingHint(text string, targets []sessionAliasTarget) st
 		switch {
 		case hasRealPID && short != "":
 			parts = append(parts, fmt.Sprintf("@%s => %s (wt_pid=%d)", t.Alias, short, t.WTPID))
+		case hasRealPID && t.BlankTab:
+			parts = append(parts, fmt.Sprintf("@%s => wt_pid=%d (待首轮对话)", t.Alias, t.WTPID))
 		case hasRealPID:
 			parts = append(parts, fmt.Sprintf("@%s => wt_pid=%d", t.Alias, t.WTPID))
 		case short != "":
@@ -826,23 +829,300 @@ var resolveActiveAliasTargetsFn = func(m *agyManager, getCachedTitle func(uint32
 }
 
 func (m *agyManager) activeAliasTargets(getCachedTitle func(uint32) string) []sessionAliasTarget {
-	if m == nil || m.aliases == nil {
+	if m == nil {
 		return nil
 	}
 	tabs := m.listLiveTabsOnly(getCachedTitle)
+	for i := range tabs {
+		if m.aliases != nil {
+			tabs[i].Alias = m.aliases.Get(tabs[i].ConversationID, tabs[i].WTPID)
+		}
+	}
+	assignBlankTabMentionLabels(tabs)
 	out := make([]sessionAliasTarget, 0, len(tabs))
 	for _, t := range tabs {
-		al := m.aliases.Get(t.ConversationID, t.WTPID)
-		if al == "" {
+		if !t.HasAgy && !isValidConvID(t.ConversationID) {
 			continue
 		}
-		out = append(out, sessionAliasTarget{
-			Alias:  al,
-			ConvID: t.ConversationID,
-			WTPID:  t.WTPID,
-		})
+		isBlankAgent := t.HasAgy && !isValidConvID(t.ConversationID) && t.WTPID > 0 && !isAStudioVirtualPID(t.WTPID)
+		if al := strings.TrimSpace(t.Alias); al != "" {
+			out = append(out, sessionAliasTarget{
+				Alias:    al,
+				ConvID:   t.ConversationID,
+				WTPID:    t.WTPID,
+				BlankTab: isBlankAgent,
+			})
+			continue
+		}
+		if isBlankAgent && strings.TrimSpace(t.MentionLabel) != "" {
+			out = append(out, sessionAliasTarget{
+				Alias:    strings.TrimSpace(t.MentionLabel),
+				ConvID:   "",
+				WTPID:    t.WTPID,
+				BlankTab: true,
+			})
+		}
 	}
 	return out
+}
+
+// --- Title-derived mention labels for blank live Agent tabs (before first message) ---
+
+const liveAgentCacheTTL = 2 * time.Second
+
+func (m *agyManager) updateLiveAgentCache(liveSessions []liveSession, agentByWT map[uint32]detectedAgentProc) {
+	if m == nil {
+		return
+	}
+	copied := make(map[uint32]detectedAgentProc, len(agentByWT))
+	for k, v := range agentByWT {
+		copied[k] = v
+	}
+	seen := make(map[uint32]bool, len(liveSessions))
+	for _, ls := range liveSessions {
+		seen[ls.Info.PID] = true
+	}
+	m.mu.Lock()
+	m.liveAgentByWT = copied
+	m.liveAgentSeenPIDs = seen
+	m.liveAgentAt = time.Now()
+	m.mu.Unlock()
+}
+
+func (m *agyManager) detectLiveAgentsFast(liveSessions []liveSession, bindings map[uint32]agyBinding) map[uint32]detectedAgentProc {
+	if m == nil || len(liveSessions) == 0 {
+		return nil
+	}
+	m.mu.RLock()
+	fresh := !m.liveAgentAt.IsZero() && time.Since(m.liveAgentAt) < liveAgentCacheTTL
+	if fresh {
+		for _, ls := range liveSessions {
+			if !m.liveAgentSeenPIDs[ls.Info.PID] {
+				fresh = false
+				break
+			}
+		}
+	}
+	if fresh {
+		copied := make(map[uint32]detectedAgentProc, len(m.liveAgentByWT))
+		for k, v := range m.liveAgentByWT {
+			copied[k] = v
+		}
+		m.mu.RUnlock()
+		return copied
+	}
+	m.mu.RUnlock()
+
+	preferred := make(map[uint32]uint32, len(bindings))
+	for pid, b := range bindings {
+		if b.AgentPID != 0 {
+			preferred[pid] = b.AgentPID
+		}
+	}
+	detected := m.mapAgentPIDsToWT(liveSessions, preferred)
+	m.updateLiveAgentCache(liveSessions, detected)
+	return detected
+}
+
+func stripLeadingSpinnerRunes(s string) string {
+	s = strings.TrimSpace(s)
+	for len(s) > 0 {
+		r, sz := utf8.DecodeRuneInString(s)
+		if r == utf8.RuneError && sz == 1 {
+			break
+		}
+		if strings.ContainsRune("⟳↻⏳🔄⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⠁⠂⠐⠈⠠⠄◐◓◑◒✶✻✽✢", r) {
+			s = strings.TrimSpace(s[sz:])
+			continue
+		}
+		break
+	}
+	return s
+}
+
+func isGenericBlankTabTitle(title string) bool {
+	if isGenericShellTitle(title) {
+		return true
+	}
+	low := strings.ToLower(strings.TrimSpace(title))
+	for _, pref := range []string{"administrator:", "管理员:"} {
+		if strings.HasPrefix(low, pref) {
+			low = strings.TrimSpace(low[len(pref):])
+			if isGenericShellTitle(low) {
+				return true
+			}
+		}
+	}
+	low = strings.TrimSuffix(low, ".exe")
+	switch low {
+	case "", "command prompt", "wt", "windows terminal", "mintty", "terminal":
+		return true
+	}
+	return false
+}
+
+func pathBaseDisplayName(p string) string {
+	clean := strings.TrimRight(strings.TrimSpace(p), `/\`)
+	if clean == "" {
+		return ""
+	}
+	idx := strings.LastIndexAny(clean, `/\`)
+	if idx >= 0 && idx+1 < len(clean) {
+		return clean[idx+1:]
+	}
+	return clean
+}
+
+func looksLikeFilesystemPath(s string) bool {
+	s = strings.TrimSpace(s)
+	if len(s) >= 3 && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) && s[1] == ':' && (s[2] == '\\' || s[2] == '/') {
+		return true
+	}
+	return strings.HasPrefix(s, "/") || strings.HasPrefix(s, "~/") || strings.Contains(s, "\\")
+}
+
+func providerFallbackMentionName(provider string) string {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "agy", "antigravity", "agy-desktop":
+		return "AGY"
+	case "claude":
+		return "Claude"
+	case "codex":
+		return "Codex"
+	case "pi":
+		return "Pi"
+	case "astudio":
+		return "AStudio"
+	default:
+		return "新会话"
+	}
+}
+
+func sanitizeMentionLabelFromRaw(raw string) string {
+	s := stripLeadingSpinnerRunes(raw)
+	if s == "" {
+		return ""
+	}
+	if looksLikeFilesystemPath(s) {
+		s = pathBaseDisplayName(s)
+	}
+	var out []rune
+	pendingSep := false
+	lastASCII := false
+	for _, r := range s {
+		if isAliasRune(r) {
+			if pendingSep && len(out) > 0 && lastASCII && r < 0x80 && out[len(out)-1] != '-' && out[len(out)-1] != '_' {
+				if len(out)+2 > maxAliasRunes {
+					break
+				}
+				out = append(out, '-')
+			} else if len(out) >= maxAliasRunes {
+				break
+			}
+			out = append(out, r)
+			pendingSep = false
+			lastASCII = r < 0x80
+			if len(out) >= maxAliasRunes {
+				break
+			}
+			continue
+		}
+		if len(out) > 0 {
+			pendingSep = true
+		}
+	}
+	res := strings.Trim(string(out), "-_")
+	valid, _, err := normalizeAndValidateSessionAlias(res)
+	if err != nil {
+		return ""
+	}
+	return valid
+}
+
+func deriveBlankTabMentionBase(tab AgyTabSummary) string {
+	title := stripLeadingSpinnerRunes(tab.Title)
+	if !isGenericBlankTabTitle(title) {
+		if cand := sanitizeMentionLabelFromRaw(title); cand != "" {
+			return cand
+		}
+	}
+	if cwdBase := pathBaseDisplayName(tab.Cwd); cwdBase != "" {
+		if cand := sanitizeMentionLabelFromRaw(cwdBase); cand != "" {
+			return cand
+		}
+	}
+	return providerFallbackMentionName(tab.Provider)
+}
+
+func truncateRunesWithSuffix(base, suffix string, maxTotal int) string {
+	sRunes := []rune(suffix)
+	bRunes := []rune(base)
+	keep := maxTotal - len(sRunes)
+	if keep <= 0 {
+		return suffix
+	}
+	if len(bRunes) > keep {
+		bRunes = bRunes[:keep]
+	}
+	return strings.TrimRight(string(bRunes), "-_") + suffix
+}
+
+// assignBlankTabMentionLabels assigns deterministic, collision-free, human-readable mention labels
+// derived from each blank Agent tab's list display title (falling back to cwd folder / provider name)
+// so brand-new unprompted Agent tabs can be @-mentioned naturally without exposing raw PIDs.
+func assignBlankTabMentionLabels(tabs []AgyTabSummary) {
+	if len(tabs) == 0 {
+		return
+	}
+	usedNorms := make(map[string]bool, len(tabs))
+	blankIdxs := make([]int, 0)
+	for i := range tabs {
+		tabs[i].MentionLabel = ""
+		if !tabs[i].HasAgy && !isValidConvID(tabs[i].ConversationID) {
+			continue
+		}
+		if al := strings.TrimSpace(tabs[i].Alias); al != "" {
+			usedNorms[strings.ToLower(al)] = true
+		}
+		if tabs[i].HasAgy && !isValidConvID(tabs[i].ConversationID) &&
+			strings.TrimSpace(tabs[i].Alias) == "" &&
+			tabs[i].WTPID > 0 && !isAStudioVirtualPID(tabs[i].WTPID) {
+			blankIdxs = append(blankIdxs, i)
+		}
+	}
+	if len(blankIdxs) == 0 {
+		return
+	}
+	sort.Slice(blankIdxs, func(i, j int) bool {
+		return tabs[blankIdxs[i]].WTPID < tabs[blankIdxs[j]].WTPID
+	})
+	for _, idx := range blankIdxs {
+		base := deriveBlankTabMentionBase(tabs[idx])
+		cand := base
+		if usedNorms[strings.ToLower(cand)] {
+			resolved := false
+			for n := 2; n <= 99; n++ {
+				tryCand := truncateRunesWithSuffix(base, fmt.Sprintf("-%d", n), maxAliasRunes)
+				if valid, norm, err := normalizeAndValidateSessionAlias(tryCand); err == nil && !usedNorms[norm] {
+					cand = valid
+					resolved = true
+					break
+				}
+			}
+			if !resolved {
+				fb := providerFallbackMentionName(tabs[idx].Provider)
+				for n := 2; n <= 999; n++ {
+					tryCand := truncateRunesWithSuffix(fb, fmt.Sprintf("-%d", n), maxAliasRunes)
+					if valid, norm, err := normalizeAndValidateSessionAlias(tryCand); err == nil && !usedNorms[norm] {
+						cand = valid
+						break
+					}
+				}
+			}
+		}
+		tabs[idx].MentionLabel = cand
+		usedNorms[strings.ToLower(cand)] = true
+	}
 }
 
 // --- HTTP Handler: POST /api/agy/alias ---
