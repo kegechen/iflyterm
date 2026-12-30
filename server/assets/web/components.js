@@ -64,13 +64,15 @@ const PROVIDER_ICON_MAP = {
   'agy-desktop': { src: '/assets/web/icons/agy.svg', label: 'Antigravity Desktop', sub: 'Desktop' }
 };
 
-function providerBadgeHtml(provider) {
+export function providerBadgeHtml(provider, { size = 15, extraClass = '' } = {}) {
   const p = String(provider || '').toLowerCase();
+  if (!Object.prototype.hasOwnProperty.call(PROVIDER_ICON_MAP, p)) return '';
   const meta = PROVIDER_ICON_MAP[p];
-  if (!meta) return '';
-  let html = '<img class="prov-icon prov-icon-' + escapeHtml(p) + '" src="' + meta.src
+  const sz = Math.max(12, Math.min(28, Number(size) || 15));
+  const cls = 'prov-icon prov-icon-' + escapeHtml(p) + (extraClass ? (' ' + escapeHtml(extraClass)) : '');
+  let html = '<img class="' + cls + '" src="' + meta.src
     + '" alt="' + escapeHtml(meta.label) + '" title="' + escapeHtml(meta.label)
-    + '" width="15" height="15" decoding="async">';
+    + '" width="' + sz + '" height="' + sz + '" decoding="async">';
   if (meta.sub) {
     html += '<span class="prov-tag prov-agy prov-sub-tag" title="' + escapeHtml(meta.label) + '">' + escapeHtml(meta.sub) + '</span>';
   }
