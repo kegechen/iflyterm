@@ -24,6 +24,19 @@ import java.util.TimeZone
  */
 object UiFormatHelper {
 
+    private const val ASTUDIO_VIRTUAL_PID_MIN = 0x7F000000L
+    private const val ASTUDIO_VIRTUAL_PID_MAX = 0x7FFFFFFFL
+
+    fun isAStudioSession(
+        provider: String = "",
+        conversationId: String = "",
+        wtPid: Long = 0L
+    ): Boolean {
+        return provider.trim().equals("astudio", ignoreCase = true) ||
+            conversationId.trim().startsWith("astudio:", ignoreCase = true) ||
+            wtPid in ASTUDIO_VIRTUAL_PID_MIN..ASTUDIO_VIRTUAL_PID_MAX
+    }
+
     private val ISO_TIMESTAMP_RE = Regex(
         """^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:?\d{2})?$""",
         RegexOption.IGNORE_CASE

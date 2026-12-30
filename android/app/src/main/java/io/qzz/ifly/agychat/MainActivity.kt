@@ -897,8 +897,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun showTabActionSheet(tab: AgyTabSummary) {
         adapter.closeOpenSwipe(animate = true)
+        val isAStudio = UiFormatHelper.isAStudioSession(tab.provider, tab.conversationId, tab.wtPid)
         val code = UiFormatHelper.shortSessionCode(tab.conversationId)
-        val displayTitle = tab.title.ifBlank { "PID ${tab.wtPid}" }
+        val displayTitle = tab.title.ifBlank { if (isAStudio) "AStudio 远程会话" else "PID ${tab.wtPid}" }
         val options = buildList {
             if (SessionStateHelper.canDismiss(tab.runState, tab.stateReason)) {
                 add(
@@ -1004,19 +1005,21 @@ class MainActivity : AppCompatActivity() {
                     }
                 )
             }
-            add(
-                ThemeHelper.SheetAction(
-                    title = "关闭电脑终端标签",
-                    subtitle = "历史对话记录仍会保留，随时可恢复",
-                    isDangerous = true
-                ) {
-                    confirmCloseTab(tab)
-                }
-            )
+            if (!isAStudio) {
+                add(
+                    ThemeHelper.SheetAction(
+                        title = "关闭电脑终端标签",
+                        subtitle = "历史对话记录仍会保留，随时可恢复",
+                        isDangerous = true
+                    ) {
+                        confirmCloseTab(tab)
+                    }
+                )
+            }
         }
         val sub = buildString {
             if (code.isNotEmpty()) append("$code · ")
-            append("PID ${tab.wtPid}")
+            append(if (isAStudio) "AStudio 远程会话" else "PID ${tab.wtPid}")
             if (tab.cwd.isNotBlank()) append(" · ${tab.cwd}")
         }
         ThemeHelper.showActionSheet(
@@ -1253,6 +1256,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun confirmCloseTab(tab: AgyTabSummary) {
+        if (UiFormatHelper.isAStudioSession(tab.provider, tab.conversationId, tab.wtPid)) {
+            Toast.makeText(this, "AStudio 远程会话无本地终端标签可关闭", Toast.LENGTH_SHORT).show()
+            return
+        }
         val app = AgyChatApp.instance
         val reqTag = app.currentHostTag()
         ThemeHelper.showConfirmSheet(
@@ -5336,6 +5343,7 @@ class ConversationListAdapter(
                 "claude" -> "[Claude] " to "#D97706"
                 "codex" -> "[Codex] " to "#16A34A"
                 "pi" -> "[pi] " to "#7C3AED"
+                "astudio" -> "[AStudio] " to "#0EA5E9"
                 "agy-desktop" -> "[Agy Desktop] " to "#0369A1"
                 "agy" -> "[Agy] " to "#0284C7"
                 else -> {

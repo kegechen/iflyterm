@@ -478,7 +478,7 @@ class ChatActivity : AppCompatActivity() {
             } else false
         }
         binding.btnResumeCustom.setOnClickListener {
-            if (!isResumingConversation) {
+            if (!isResumingConversation && !isCurrentAStudioSession()) {
                 showCustomResumeDialog()
             }
         }
@@ -489,7 +489,7 @@ class ChatActivity : AppCompatActivity() {
             resumeConversation(defaultCmd, defaultArgs, "")
         }
         binding.btnResumeConv.setOnLongClickListener {
-            if (!isResumingConversation) {
+            if (!isResumingConversation && !isCurrentAStudioSession()) {
                 showCustomResumeDialog()
             }
             true
@@ -3674,7 +3674,21 @@ class ChatActivity : AppCompatActivity() {
         Toast.makeText(this, "已忽略本次认证提示", Toast.LENGTH_SHORT).show()
     }
 
+    private fun isCurrentAStudioSession(): Boolean {
+        val targetConv = rootConversationId.ifBlank { conversationId }
+        val targetPid = if (rootBoundPid > 0L) rootBoundPid else boundPid
+        return UiFormatHelper.isAStudioSession(
+            provider = resolveCurrentCliProvider(),
+            conversationId = targetConv,
+            wtPid = targetPid
+        )
+    }
+
     private fun openEmbeddedTerminal() {
+        if (isCurrentAStudioSession()) {
+            Toast.makeText(this, "AStudio 远程会话无本地终端视图", Toast.LENGTH_SHORT).show()
+            return
+        }
         returnedFromTerminal = true
         val targetPid = if (rootBoundPid > 0L) rootBoundPid else boundPid
         val targetTitle = rootTitle.ifBlank { binding.tvChatTitle.text?.toString().orEmpty() }
@@ -3851,6 +3865,8 @@ class ChatActivity : AppCompatActivity() {
     private fun updateModeBars() {
         val isSide = activeSessionKind != "main"
         val online = !isSide && boundPid > 0L
+        val isAStudio = isCurrentAStudioSession()
+        binding.btnChatTerminal.visibility = if (isAStudio) View.GONE else View.VISIBLE
         binding.barSideSession.visibility = if (isSide) View.VISIBLE else View.GONE
         if (isSide) {
             binding.tvSideSessionHint.text = when {
@@ -4759,7 +4775,7 @@ class ChatActivity : AppCompatActivity() {
 
     private fun showCustomResumeDialog() {
         val targetConvId = conversationId.trim()
-        if (targetConvId.isEmpty() || isFinishing || isDestroyed || isResumingConversation) return
+        if (targetConvId.isEmpty() || isFinishing || isDestroyed || isResumingConversation || isCurrentAStudioSession()) return
         if (activeCustomResumeSheet?.isShowing == true) return
         val app = AgyChatApp.instance
         val dp = resources.displayMetrics.density
@@ -5057,6 +5073,7 @@ class ChatActivity : AppCompatActivity() {
             clean.startsWith("claude:") -> "claude"
             clean.startsWith("codex:") -> "codex"
             clean.startsWith("pi:") -> "pi"
+            clean.startsWith("astudio:") -> "astudio"
             else -> "agy"
         }
     }
@@ -5068,6 +5085,7 @@ class ChatActivity : AppCompatActivity() {
             clean.startsWith("claude:") -> clean.removePrefix("claude:")
             clean.startsWith("codex:") -> clean.removePrefix("codex:")
             clean.startsWith("pi:") -> clean.removePrefix("pi:")
+            clean.startsWith("astudio:") -> clean.removePrefix("astudio:")
             else -> clean
         }
     }
@@ -5143,13 +5161,15 @@ class ChatActivity : AppCompatActivity() {
 
     private fun refreshResumeBarUi() {
         if (isFinishing || isDestroyed) return
+        val isAStudio = isCurrentAStudioSession()
+        binding.btnResumeCustom.visibility = if (isAStudio) View.GONE else View.VISIBLE
         if (isResumingConversation) {
             binding.btnResumeConv.isEnabled = false
             binding.btnResumeCustom.isEnabled = false
             return
         }
         binding.btnResumeConv.isEnabled = true
-        binding.btnResumeCustom.isEnabled = true
+        binding.btnResumeCustom.isEnabled = !isAStudio
         if (conversationId.isBlank()) {
             binding.btnResumeConv.text = "一键恢复对话"
             return
@@ -5370,12 +5390,15 @@ class ChatActivity : AppCompatActivity() {
                 subtitle = "快速切换子 Agent、/btw，查看构建任务与用量"
             ) { openMonitorSheet() }
         )
-        sessionItems.add(
-            GlobalMoreSheetHelper.MenuItem.Action(
-                title = "切换应用内终端视图",
-                subtitle = "直达实时 ConPTY 原始终端"
-            ) { openEmbeddedTerminal() }
-        )
+        val isAStudio = isCurrentAStudioSession()
+        if (!isAStudio) {
+            sessionItems.add(
+                GlobalMoreSheetHelper.MenuItem.Action(
+                    title = "切换应用内终端视图",
+                    subtitle = "直达实时 ConPTY 原始终端"
+                ) { openEmbeddedTerminal() }
+            )
+        }
         val webTarget = AgyChatApp.resolveWebBrowserTarget(AgyChatApp.instance.getActiveHost())
         if (webTarget != null) {
             val targetConv = if (activeSessionKind == "main") conversationId else rootConversationId
@@ -5405,17 +5428,21 @@ class ChatActivity : AppCompatActivity() {
         // 2. 终端控制
         val ctrlItems = mutableListOf<GlobalMoreSheetHelper.MenuItem>()
         if (rootBoundPid > 0L || boundPid > 0L) {
-            ctrlItems.add(
-                GlobalMoreSheetHelper.MenuItem.QuickKeyChips(
-                    keys = listOf(
-                        "Ctrl+C" to { sendControl("ctrl_c", "已发送 Ctrl+C") },
-                        "允许 y" to { if (!isTuiConfirmBlocking()) sendControl("yes", "已发送 y") },
-                        "拒绝 n" to { if (!isTuiConfirmBlocking()) sendControl("no", "已发送 n") },
-                        "回车" to { if (!isTuiConfirmBlocking()) sendControl("enter", "已发送回车") },
-                        "Esc" to { sendControl("esc", "已发送 Esc") }
-                    )
+            val quickKeys = if (isAStudio) {
+                listOf(
+                    "Ctrl+C" to { sendControl("ctrl_c", "已发送 Ctrl+C") },
+                    "Esc" to { sendControl("esc", "已发送 Esc") }
                 )
-            )
+            } else {
+                listOf(
+                    "Ctrl+C" to { sendControl("ctrl_c", "已发送 Ctrl+C") },
+                    "允许 y" to { if (!isTuiConfirmBlocking()) sendControl("yes", "已发送 y") },
+                    "拒绝 n" to { if (!isTuiConfirmBlocking()) sendControl("no", "已发送 n") },
+                    "回车" to { if (!isTuiConfirmBlocking()) sendControl("enter", "已发送回车") },
+                    "Esc" to { sendControl("esc", "已发送 Esc") }
+                )
+            }
+            ctrlItems.add(GlobalMoreSheetHelper.MenuItem.QuickKeyChips(keys = quickKeys))
         }
         if (ctrlItems.isNotEmpty()) {
             groups.add(GlobalMoreSheetHelper.MenuGroup(title = "终端控制", items = ctrlItems))
