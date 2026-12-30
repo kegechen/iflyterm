@@ -119,7 +119,8 @@ class VoiceSessionService : Service() {
         val id: String,
         val role: String, // "user" | "assistant" | "system"
         val text: String,
-        val timestampMs: Long = System.currentTimeMillis()
+        val timestampMs: Long = System.currentTimeMillis(),
+        val isGreeting: Boolean = false
     )
 
     data class UiState(
@@ -912,6 +913,7 @@ class VoiceSessionService : Service() {
 
                 val startTag = io.qzz.ifly.agychat.HostTag(boundHostId, boundHostEpoch)
                 val engineMode = VoiceModelPluginStore.getEngineMode(this@VoiceSessionService)
+                var serverGreeting = ""
                 val statusHint = runCatching {
                     val resp = app.api.startVoiceSession(
                         voiceSessionId = voiceSessionId,
@@ -924,6 +926,7 @@ class VoiceSessionService : Service() {
                         hostTag = startTag
                     )
                     syncPerfToggleWithHostResponse(resp, startTag)
+                    serverGreeting = if (resp.isNull("greeting")) "" else resp.optString("greeting", "").trim().take(120)
                     val bootstrapped = resp.optBoolean("subagent_bootstrapped", false)
                     val respEngine = resp.optString("engine_mode", engineMode).trim()
                     val assignedModel = resp.optString("model", "").trim()
@@ -970,7 +973,37 @@ class VoiceSessionService : Service() {
                 }
                 updateNotification("聆听中 · 麦克风收音中")
                 startVoicePushStream()
-                drainNextPendingPushIfIdle()
+                val curSt = _state.value
+                val pushInFlight = synchronized(pushQueueLock) { pushBroadcastInFlight || pendingPushQueue.isNotEmpty() }
+                if (curSt.running && curSt.phase == Phase.LISTENING &&
+                    !micMutedFlag && !audioFocusLost && !stopping.get() && !hangingUp.get() &&
+                    latestPartial.isBlank() && !pushInFlight
+                ) {
+                    val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+                    val greeting = serverGreeting.ifBlank {
+                        VoiceTurnController.buildWarmGreeting(assistantName, hour)
+                    }
+                    if (greeting.isNotBlank()) {
+                        appendEntry("assistant", greeting, isGreeting = true)
+                        updateState { st ->
+                            if (st.phase == Phase.LISTENING) {
+                                st.copy(phase = Phase.SPEAKING, statusHint = statusHint)
+                            } else {
+                                st
+                            }
+                        }
+                        if (!speakQuickPrompt(greeting)) {
+                            if (!stopping.get() && !hangingUp.get() && _state.value.phase == Phase.SPEAKING) {
+                                updateState { it.copy(phase = Phase.LISTENING, statusHint = statusHint) }
+                            }
+                            drainNextPendingPushIfIdle()
+                        }
+                    } else {
+                        drainNextPendingPushIfIdle()
+                    }
+                } else {
+                    drainNextPendingPushIfIdle()
+                }
             } catch (t: Throwable) {
                 if (!isActive || stopping.get()) {
                     runCatching { created?.release() }
@@ -2299,6 +2332,9 @@ class VoiceSessionService : Service() {
                 continue
             }
             if (e.role == "assistant" && e.text.isNotBlank()) {
+                if (e.isGreeting || e.id.startsWith("greeting_")) {
+                    return false
+                }
                 val t = e.text.trim()
                 if (t.startsWith("📢") || t.contains("[已打断]")) {
                     return false
@@ -2409,7 +2445,13 @@ class VoiceSessionService : Service() {
         // immediately executes without asking for confirmation again ONLY when prior assistant context exists.
         val askedToSend = askedToSendBeforeTurn
         val hasPriorAssistantContext = _state.value.pendingDispatch != null ||
-            _state.value.entries.any { it.role == "assistant" && it.text.isNotBlank() }
+            _state.value.entries.any {
+                it.role == "assistant" &&
+                    !it.isGreeting &&
+                    !it.id.startsWith("greeting_") &&
+                    it.text.isNotBlank() &&
+                    !it.text.trimStart().startsWith("📢")
+            }
         val explicitSendByUser = (hasPriorAssistantContext && VoiceTurnController.hasExplicitVoiceSendCommand(text)) ||
             (askedToSend && VoiceTurnController.matchesNaturalVoiceDispatchConfirm(text))
         val autoConfirmedThisTurn = AtomicBoolean(false)
@@ -3763,9 +3805,10 @@ class VoiceSessionService : Service() {
     private fun hasRecordAudioPermission(): Boolean =
         ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
-    private fun appendEntry(role: String, text: String) {
+    private fun appendEntry(role: String, text: String, isGreeting: Boolean = false) {
         updateState { st ->
-            val list = (st.entries + TranscriptEntry(UUID.randomUUID().toString(), role, text)).takeLast(40)
+            val id = if (isGreeting) "greeting_" + UUID.randomUUID().toString() else UUID.randomUUID().toString()
+            val list = (st.entries + TranscriptEntry(id, role, text, isGreeting = isGreeting)).takeLast(40)
             st.copy(entries = list)
         }
     }

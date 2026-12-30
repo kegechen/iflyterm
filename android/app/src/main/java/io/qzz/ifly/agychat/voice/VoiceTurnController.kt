@@ -398,6 +398,24 @@ object VoiceTurnController {
     }
 
     /**
+     * Builds a polite, time-aware local fallback greeting when starting a voice call
+     * (used only if the server did not return a memory-enriched greeting).
+     */
+    fun buildWarmGreeting(assistantName: String, hourOfDay: Int): String {
+        val trimmed = assistantName.trim().take(16)
+        val displayName = if (trimmed == "9527") "九五二七" else trimmed.ifBlank { "九五二七" }
+        val timeGreet = when (hourOfDay) {
+            in 5..8 -> "早上好"
+            in 9..11 -> "上午好"
+            in 12..13 -> "中午好"
+            in 14..17 -> "下午好"
+            in 18..22 -> "晚上好"
+            else -> "夜深了，辛苦了"
+        }
+        return "$timeGreet，我是$displayName，随时待命，有什么需要直接说就好。"
+    }
+
+    /**
      * Builds a gentle one-time reminder when a pending requirement draft has been left
      * unanswered for ~90 seconds without nagging repeatedly.
      */
