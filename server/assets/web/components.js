@@ -55,15 +55,26 @@ export function cleanDisplayTitle(title) {
   return cleaned || s;
 }
 
+const PROVIDER_ICON_MAP = {
+  claude: { src: '/assets/web/icons/claude.svg', label: 'Claude' },
+  codex: { src: '/assets/web/icons/codex.svg', label: 'Codex' },
+  pi: { src: '/assets/web/icons/pi.svg', label: 'pi' },
+  astudio: { src: '/assets/web/icons/astudio.svg', label: 'AStudio' },
+  agy: { src: '/assets/web/icons/agy.svg', label: 'Antigravity' },
+  'agy-desktop': { src: '/assets/web/icons/agy.svg', label: 'Antigravity Desktop', sub: 'Desktop' }
+};
+
 function providerBadgeHtml(provider) {
   const p = String(provider || '').toLowerCase();
-  if (p === 'claude') return '<span class="prov-tag prov-claude">[Claude]</span>';
-  if (p === 'codex') return '<span class="prov-tag prov-codex">[Codex]</span>';
-  if (p === 'pi') return '<span class="prov-tag prov-pi">[pi]</span>';
-  if (p === 'astudio') return '<span class="prov-tag prov-astudio">[AStudio]</span>';
-  if (p === 'agy-desktop') return '<span class="prov-tag prov-agy">[Agy Desktop]</span>';
-  if (p === 'agy') return '<span class="prov-tag prov-agy">[Agy]</span>';
-  return '';
+  const meta = PROVIDER_ICON_MAP[p];
+  if (!meta) return '';
+  let html = '<img class="prov-icon prov-icon-' + escapeHtml(p) + '" src="' + meta.src
+    + '" alt="' + escapeHtml(meta.label) + '" title="' + escapeHtml(meta.label)
+    + '" width="15" height="15" decoding="async">';
+  if (meta.sub) {
+    html += '<span class="prov-tag prov-agy prov-sub-tag" title="' + escapeHtml(meta.label) + '">' + escapeHtml(meta.sub) + '</span>';
+  }
+  return html;
 }
 
 const HARD_BLOCK_REASONS = new Set(['目录信任', '凭据验证', 'OAuth 授权', '认证确认']);
@@ -572,7 +583,7 @@ export function renderSidebarHtml(store) {
     html += '<div class="astudio-folder' + (folderExpanded ? ' open' : '') + '">'
       + '<div class="astudio-folder-header">'
       + '<button type="button" class="astudio-folder-toggle" data-act="toggle-astudio-folder" aria-expanded="' + (folderExpanded ? 'true' : 'false') + '">'
-      + '<span class="astudio-folder-icon" aria-hidden="true">' + (folderExpanded ? '📂' : '📁') + '</span>'
+      + '<img class="prov-icon astudio-folder-icon" src="/assets/web/icons/astudio.svg" alt="AStudio" width="16" height="16" decoding="async">'
       + '<span class="astudio-folder-title">AStudio 远控会话</span>'
       + '<span class="astudio-folder-count">' + folderAStudioEntries.length + '</span>'
       + statusPills

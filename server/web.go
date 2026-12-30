@@ -31,7 +31,7 @@ import (
 //go:embed assets/xterm/xterm.js.gz assets/xterm/xterm.css assets/xterm/addon-fit.js assets/xterm/addon-webgl.js.gz
 var xtermFS embed.FS
 
-//go:embed assets/web/index.html assets/web/theme.js assets/web/styles.css assets/web/api.js assets/web/markdown.js assets/web/store.js assets/web/components.js assets/web/inline_term.js assets/web/workbench.js assets/web/share.js assets/web/app.js
+//go:embed assets/web/index.html assets/web/theme.js assets/web/styles.css assets/web/api.js assets/web/markdown.js assets/web/store.js assets/web/components.js assets/web/inline_term.js assets/web/workbench.js assets/web/share.js assets/web/app.js assets/web/icons/*.svg
 var webChatFS embed.FS
 
 const (
@@ -42,16 +42,21 @@ const (
 // webChatAssetTypes defines an explicit allowlist and fixed Content-Type for /assets/web/*
 // so ES Modules never break on Windows registries that map .js to text/plain under nosniff.
 var webChatAssetTypes = map[string]string{
-	"theme.js":       "application/javascript; charset=utf-8",
-	"styles.css":     "text/css; charset=utf-8",
-	"api.js":         "application/javascript; charset=utf-8",
-	"markdown.js":    "application/javascript; charset=utf-8",
-	"store.js":       "application/javascript; charset=utf-8",
-	"components.js":  "application/javascript; charset=utf-8",
-	"inline_term.js": "application/javascript; charset=utf-8",
-	"workbench.js":   "application/javascript; charset=utf-8",
-	"share.js":       "application/javascript; charset=utf-8",
-	"app.js":         "application/javascript; charset=utf-8",
+	"theme.js":          "application/javascript; charset=utf-8",
+	"styles.css":        "text/css; charset=utf-8",
+	"api.js":            "application/javascript; charset=utf-8",
+	"markdown.js":       "application/javascript; charset=utf-8",
+	"store.js":          "application/javascript; charset=utf-8",
+	"components.js":     "application/javascript; charset=utf-8",
+	"inline_term.js":    "application/javascript; charset=utf-8",
+	"workbench.js":      "application/javascript; charset=utf-8",
+	"share.js":          "application/javascript; charset=utf-8",
+	"app.js":            "application/javascript; charset=utf-8",
+	"icons/claude.svg":  "image/svg+xml; charset=utf-8",
+	"icons/codex.svg":   "image/svg+xml; charset=utf-8",
+	"icons/agy.svg":     "image/svg+xml; charset=utf-8",
+	"icons/astudio.svg": "image/svg+xml; charset=utf-8",
+	"icons/pi.svg":      "image/svg+xml; charset=utf-8",
 }
 
 type preparedStaticAsset struct {
