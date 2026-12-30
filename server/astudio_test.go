@@ -354,6 +354,17 @@ func TestAStudioWechatLoginAndMockCrossDispatchE2E(t *testing.T) {
 					})
 				case "message.send":
 					msgObj, _ := req.Params["message"].(map[string]any)
+					_, hasAtt := msgObj["attachments"].([]any)
+					_, hasSess := req.Params["session_id"]
+					_, hasProj := req.Params["project_id"]
+					if !hasAtt || (hasSess && hasProj) {
+						writeJSON(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      req.ID,
+							"error":   map[string]any{"code": 11004, "message": "Invalid params"},
+						})
+						continue
+					}
 					txt, _ := msgObj["text"].(string)
 					mu.Lock()
 					sentMessages = append(sentMessages, txt)
@@ -486,14 +497,18 @@ func TestAStudioWechatLoginAndMockCrossDispatchE2E(t *testing.T) {
 		t.Fatalf("AnswerWaiting approval failed: %v", err)
 	}
 	mu.Lock()
-	if len(approvalDecisions) != 1 || approvalDecisions[0]["decision"] != "accept" || approvalDecisions[0]["option_id"] != "opt-once" {
+	if len(approvalDecisions) != 1 || approvalDecisions[0]["decision"] != "accept" || approvalDecisions[0]["option_id"] != "opt-once" || approvalDecisions[0]["client_kind"] != "web" {
 		mu.Unlock()
 		t.Fatalf("unexpected approval.respond params: %+v", approvalDecisions)
 	}
+	if reqID, _ := approvalDecisions[0]["request_id"].(string); len(reqID) != 32 {
+		mu.Unlock()
+		t.Fatalf("expected 32-hex approval request_id, got %q", reqID)
+	}
 	mu.Unlock()
 
-	// 5. Send message & interrupt turn
-	if _, err := mgr.SendMessage(ctx, "thread-demo-1001", "", "继续修复并跑单测"); err != nil {
+	// 5. Send message (passing both rawID and projectID to verify session_id/project_id mutual exclusion) & interrupt turn
+	if _, err := mgr.SendMessage(ctx, "thread-demo-1001", "proj-1", "继续修复并跑单测"); err != nil {
 		t.Fatalf("SendMessage failed: %v", err)
 	}
 	if err := mgr.SendControl(ctx, "thread-demo-1001", "ctrl_c"); err != nil {
@@ -881,10 +896,17 @@ func TestAStudioRoleShortCodeAndModelSelectionE2E(t *testing.T) {
 						"result": map[string]any{"request_id": req.Params["request_id"], "mode": "model"},
 					})
 				case "message.send":
+					msgObj, _ := req.Params["message"].(map[string]any)
+					if _, hasAtt := msgObj["attachments"].([]any); !hasAtt {
+						writeJSON(map[string]any{
+							"jsonrpc": "2.0", "id": req.ID,
+							"error": map[string]any{"code": 11004, "message": "Invalid params"},
+						})
+						continue
+					}
 					mu.Lock()
 					createdSendParams = req.Params
 					mu.Unlock()
-					msgObj, _ := req.Params["message"].(map[string]any)
 					writeJSON(map[string]any{
 						"jsonrpc": "2.0", "id": req.ID,
 						"result": map[string]any{
