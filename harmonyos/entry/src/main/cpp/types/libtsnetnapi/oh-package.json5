@@ -1,0 +1,6 @@
+{
+  "name": "libtsnetnapi.so",
+  "types": "./index.d.ts",
+  "version": "1.0.0",
+  "description": "Native NAPI bridge for iFlyTerm Go tsnet/relay transport engine"
+}

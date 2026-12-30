@@ -1,0 +1,2 @@
+# Obfuscation is disabled in entry/build-profile.json5 for unsigned sideload builds.
+# Add explicit -keep rules for NAPI modules and JSON models before enabling obfuscation.

@@ -1,0 +1,109 @@
+name: Build HarmonyOS Unsigned HAP
+
+on:
+  push:
+    branches:
+      - 'feat/harmonyos*'
+      - 'main'
+    paths:
+      - 'harmonyos/**'
+      - 'android/tsnet-bridge/**'
+      - 'p2p/**'
+      - '.github/workflows/harmonyos-build.yml'
+  pull_request:
+    branches:
+      - 'main'
+    paths:
+      - 'harmonyos/**'
+      - 'android/tsnet-bridge/**'
+      - 'p2p/**'
+      - '.github/workflows/harmonyos-build.yml'
+  workflow_dispatch:
+    inputs:
+      build_mode:
+        description: 'Hvigor buildMode (release or debug)'
+        required: false
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - debug
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  harmonyos-build:
+    name: Build Unsigned HAP (arm64-v8a)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: android/tsnet-bridge/go.mod
+          cache-dependency-path: android/tsnet-bridge/go.sum
+
+      - name: Run Go transport unit tests
+        working-directory: android/tsnet-bridge
+        run: go test -count=1 ./...
+
+      - name: Setup HarmonyOS Command Line Tools & SDK
+        uses: ErBWs/setup-ohos@v2
+        with:
+          cache: true
+
+      - name: Inspect HarmonyOS toolchain environment
+        run: |
+          echo "HOS_SDK_HOME=${HOS_SDK_HOME:-}"
+          echo "OHOS_NDK_HOME=${OHOS_NDK_HOME:-}"
+          which hvigorw ohpm || true
+          hvigorw --version || true
+          ohpm --version || true
+
+      - name: Cross-compile Go tsnet-bridge for OHOS arm64-v8a
+        run: |
+          chmod +x harmonyos/scripts/build-tsnetbridge-ohos.sh
+          bash harmonyos/scripts/build-tsnetbridge-ohos.sh
+
+      - name: Install ohpm dependencies & build unsigned HAP
+        working-directory: harmonyos
+        env:
+          BUILD_MODE: ${{ inputs.build_mode || 'release' }}
+        run: |
+          ohpm install --all
+          hvigorw assembleHap --mode module -p product=default -p buildMode="${BUILD_MODE}" --no-daemon
+
+      - name: Package unsigned HAP & SHA256SUMS
+        run: |
+          set -euo pipefail
+          HAP_SRC="$(find harmonyos/entry/build/default/outputs -type f -name '*-unsigned.hap' | head -n 1)"
+          if [ -z "${HAP_SRC}" ]; then
+            HAP_SRC="$(find harmonyos/entry/build/default/outputs -type f -name '*.hap' | head -n 1)"
+          fi
+          if [ -z "${HAP_SRC}" ]; then
+            echo "ERROR: No .hap output found under harmonyos/entry/build/default/outputs" >&2
+            find harmonyos/entry/build -maxdepth 5 -ls || true
+            exit 1
+          fi
+          SHORT_SHA="${GITHUB_SHA::7}"
+          OUT_DIR="dist-harmonyos"
+          mkdir -p "${OUT_DIR}"
+          OUT_NAME="iFlyTerm-harmony-${SHORT_SHA}-arm64-unsigned.hap"
+          cp "${HAP_SRC}" "${OUT_DIR}/${OUT_NAME}"
+          (cd "${OUT_DIR}" && sha256sum "${OUT_NAME}" > SHA256SUMS.txt)
+          ls -lh "${OUT_DIR}"
+          cat "${OUT_DIR}/SHA256SUMS.txt"
+
+      - name: Upload unsigned HAP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: iFlyTerm-harmony-unsigned-hap
+          path: dist-harmonyos/
+          retention-days: 30

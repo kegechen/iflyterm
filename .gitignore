@@ -33,6 +33,23 @@ android/app/build/
 android/local.properties
 android/app/src/main/jniLibs/
 
+# HarmonyOS / Hvigor
+*.hap
+*.hsp
+*.har
+*.app
+*.p7b
+*.cer
+*.csr
+harmonyos/.hvigor/
+harmonyos/build/
+harmonyos/local.properties
+harmonyos/oh_modules/
+harmonyos/entry/build/
+harmonyos/entry/libs/
+harmonyos/entry/oh_modules/
+harmonyos/entry/.cxx/
+
 # Signing keys & secrets (NEVER commit!)
 *.jks
 *.keystore

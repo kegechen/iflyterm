@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "iFlyTerm HarmonyOS NEXT client"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Carry your desktop AI CLI and terminal sessions in your pocket"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "iFlyTerm"
+    }
+  ]
+}
