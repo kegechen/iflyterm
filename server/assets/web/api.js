@@ -398,6 +398,10 @@ export function logoutAStudio() {
   return requestJson('/api/astudio/logout', { method: 'POST' });
 }
 
+export function launchAStudioApp() {
+  return requestJson('/api/astudio/launch', { method: 'POST' });
+}
+
 export function fetchMonitor({ conversationId = '', rootConversationId = '', pid = 0, includeRbuild = false } = {}) {
   const sp = new URLSearchParams();
   if (conversationId) sp.set('conversation_id', conversationId);

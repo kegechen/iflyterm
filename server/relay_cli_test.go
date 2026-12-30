@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"encoding/json"
 	"io"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/kegechen/iflyterm/p2p"
+	"wt-mirror/internal/relayproto"
 )
 
 func TestReadSingleLineFromReaderTTYReturnsOnNewlineWithoutEOF(t *testing.T) {
@@ -660,5 +662,295 @@ func TestRelayManagerStatusRecordsSTUNServerAndNATType(t *testing.T) {
 	clearedSnap := mgr.Status()
 	if clearedSnap.P2PNATType != "" || clearedSnap.P2PSTUNServer != "" {
 		t.Fatalf("expected closeAllActiveSessions to clear P2PNATType/P2PSTUNServer, got %+v", clearedSnap)
+	}
+}
+
+func TestRelayRefreshHelpAndArgValidation(t *testing.T) {
+	for _, flag := range []string{"-h", "--help"} {
+		var outBuf, errBuf bytes.Buffer
+		rc := runRelayRefreshCLI([]string{flag}, &outBuf, &errBuf)
+		if rc != 0 {
+			t.Fatalf("expected exit 0 for %s, got %d (stderr=%q)", flag, rc, errBuf.String())
+		}
+		if !strings.Contains(outBuf.String(), "iflyterm relay refresh") || !strings.Contains(outBuf.String(), "--invite-stdin") {
+			t.Fatalf("unexpected help output:\n%s", outBuf.String())
+		}
+	}
+
+	const inviteSecret = "IFT-SYNTH-SECRET-9999"
+	cases := []struct {
+		name      string
+		args      []string
+		forbidden []string
+		wantSub   string
+	}{
+		{
+			name:      "invite-stdin positional",
+			args:      []string{"--invite-stdin", inviteSecret},
+			forbidden: []string{inviteSecret},
+			wantSub:   "--invite-stdin",
+		},
+		{
+			name:      "invite-stdin equals",
+			args:      []string{"--invite-stdin=" + inviteSecret},
+			forbidden: []string{inviteSecret},
+			wantSub:   "--invite-stdin",
+		},
+		{
+			name:      "mutually exclusive invite flags",
+			args:      []string{"--invite", inviteSecret, "--invite-stdin"},
+			forbidden: []string{inviteSecret},
+			wantSub:   "互斥",
+		},
+		{
+			name:      "unknown flag redacts secret",
+			args:      []string{"--code=" + inviteSecret},
+			forbidden: []string{inviteSecret},
+			wantSub:   "未知参数",
+		},
+		{
+			name:    "missing --invite value",
+			args:    []string{"--invite"},
+			wantSub: "缺少参数值",
+		},
+		{
+			name:    "empty --invite equals value",
+			args:    []string{"--invite="},
+			wantSub: "缺少参数值",
+		},
+		{
+			name:      "dash prefixed invite code redacted",
+			args:      []string{"-" + inviteSecret},
+			forbidden: []string{inviteSecret},
+			wantSub:   "未知参数",
+		},
+		{
+			name:      "positional invite rejected",
+			args:      []string{inviteSecret},
+			forbidden: []string{inviteSecret},
+			wantSub:   "不接受位置参数",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var outBuf, errBuf bytes.Buffer
+			rc := runRelayRefreshCLI(tc.args, &outBuf, &errBuf)
+			if rc != 2 {
+				t.Fatalf("expected exit 2 for %v, got %d (stderr=%q)", tc.args, rc, errBuf.String())
+			}
+			msg := errBuf.String()
+			if !strings.Contains(msg, tc.wantSub) {
+				t.Fatalf("expected stderr to contain %q, got:\n%s", tc.wantSub, msg)
+			}
+			for _, secret := range tc.forbidden {
+				if strings.Contains(msg, secret) || strings.Contains(outBuf.String(), secret) {
+					t.Fatalf("output leaked secret %q:\nstdout=%s\nstderr=%s", secret, outBuf.String(), msg)
+				}
+			}
+		})
+	}
+}
+
+func TestRelayRefreshInviteInPlaceVIPUpgrade(t *testing.T) {
+	t.Setenv("IFLYTERM_STATE_DIR", t.TempDir())
+	t.Setenv("IFLYTERM_DATA_DIR", t.TempDir())
+
+	issuerSeed := bytes.Repeat([]byte{0x61}, ed25519.SeedSize)
+	issuerPriv := ed25519.NewKeyFromSeed(issuerSeed)
+	now := time.Now().Truncate(time.Second)
+
+	freePassport, _, err := relayproto.IssuePassport(issuerPriv, relayproto.PassportPayload{
+		V:        1,
+		Kid:      "k1",
+		JTI:      "aaaaaaaaaaaaaaaa",
+		Sub:      "gh:987654",
+		Tier:     relayproto.TierFree,
+		Scope:    relayproto.ScopeFull,
+		MaxHosts: 3,
+		IAT:      now.Add(-24 * time.Hour).Unix(),
+		EXP:      now.Add(89 * 24 * time.Hour).Unix(),
+	}, nil)
+	if err != nil {
+		t.Fatalf("IssuePassport free failed: %v", err)
+	}
+
+	// 故意使用短时长 30 天 VIP 体验码（EXP < 原 89 天 Free EXP），验证客户端允许合法缩短且以验签后 newFP.Payload 为准
+	vipExp := now.Add(30 * 24 * time.Hour).Unix()
+	vipPassport, _, err := relayproto.IssuePassport(issuerPriv, relayproto.PassportPayload{
+		V:        1,
+		Kid:      "k1",
+		JTI:      "bbbbbbbbbbbbbbbb",
+		Sub:      "gh:987654",
+		Tier:     relayproto.TierVIP,
+		Scope:    relayproto.ScopeFull,
+		MaxHosts: 0,
+		IAT:      now.Unix(),
+		EXP:      vipExp,
+	}, nil)
+	if err != nil {
+		t.Fatalf("IssuePassport vip failed: %v", err)
+	}
+
+	var gotCode string
+	var inviteCalls int
+	var refreshCalls int
+	authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		pc, perr := relayproto.ParsePassportCertHeader(r.Header.Get(relayproto.HeaderCert))
+		if perr != nil || pc.Payload.Sub != "gh:987654" {
+			http.Error(w, `{"code":"invalid_cert"}`, http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/v1/auth/invite/renew":
+			inviteCalls++
+			var req struct {
+				Code string `json:"code"`
+			}
+			_ = json.Unmarshal(raw, &req)
+			gotCode = req.Code
+			switch req.Code {
+			case "IFT-FAIL-4030-0000-0000":
+				http.Error(w, `{"code":"vip_invite_required","error":"需要 VIP 邀请码"}`, http.StatusForbidden)
+				return
+			case "IFT-BAD-SUB0-0000-0000":
+				wrongSub, _, _ := relayproto.IssuePassport(issuerPriv, relayproto.PassportPayload{
+					V: 1, Kid: "k1", JTI: "cccccccccccccccc", Sub: "inv:deadbeef12345678",
+					Tier: relayproto.TierVIP, Scope: relayproto.ScopeFull, MaxHosts: 0,
+					IAT: now.Unix(), EXP: vipExp,
+				}, nil)
+				_ = json.NewEncoder(w).Encode(PassportIssueResp{Passport: wrongSub, Sub: "gh:987654", Tier: relayproto.TierVIP, EXP: vipExp})
+				return
+			case "IFT-BAD-PAIR-0000-0000":
+				pairOnly, _, _ := relayproto.IssuePassport(issuerPriv, relayproto.PassportPayload{
+					V: 1, Kid: "k1", JTI: "dddddddddddddddd", Sub: "gh:987654",
+					Tier: relayproto.TierVIP, Scope: relayproto.ScopePairOnly, BindNode: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+					MaxHosts: 0, IAT: now.Unix(), EXP: now.Add(5 * time.Minute).Unix(),
+				}, nil)
+				_ = json.NewEncoder(w).Encode(PassportIssueResp{Passport: pairOnly, Sub: "gh:987654", Tier: relayproto.TierVIP, EXP: vipExp})
+				return
+			}
+			// 外层 JSON 故意伪造不一致字段，验证客户端只信 newFP.Payload
+			_ = json.NewEncoder(w).Encode(PassportIssueResp{
+				Passport: vipPassport,
+				Sub:      "spoofed:sub",
+				Tier:     relayproto.TierFree,
+				Scope:    relayproto.ScopeFull,
+				MaxHosts: 3,
+				IAT:      now.Unix(),
+				EXP:      now.Add(1 * time.Hour).Unix(),
+				JTI:      "bbbbbbbbbbbbbbbb",
+			})
+		case "/v1/auth/refresh":
+			refreshCalls++
+			_ = json.NewEncoder(w).Encode(PassportIssueResp{
+				Passport: vipPassport,
+				Sub:      "gh:987654",
+				Tier:     relayproto.TierVIP,
+				Scope:    relayproto.ScopeFull,
+				MaxHosts: 0,
+				IAT:      now.Unix(),
+				EXP:      vipExp,
+				JTI:      "bbbbbbbbbbbbbbbb",
+			})
+		default:
+			http.Error(w, `{"code":"not_found"}`, http.StatusNotFound)
+		}
+	}))
+	defer authSrv.Close()
+
+	// 1) 未登录状态下 --invite-stdin 直接报错，不触碰 stdin
+	{
+		var outBuf, errBuf bytes.Buffer
+		rc := runRelayRefreshCLIWithIO([]string{"--invite-stdin"}, strings.NewReader("IFT-SHOULD-NOT-READ\n"), false, &outBuf, &errBuf)
+		if rc != 1 || !strings.Contains(errBuf.String(), "未登录") {
+			t.Fatalf("expected unauthenticated failure before stdin read, got rc=%d stderr=%q", rc, errBuf.String())
+		}
+	}
+
+	// 2) 非官方 relay_url 预检拦截，绝不调用 auth 消费一次性邀请码
+	if err := saveRelayConfig(RelayConfig{
+		Enabled:    true,
+		RelayURL:   "wss://selfhosted.example.com:18445/v1",
+		RelayToken: freePassport,
+		AuthURL:    authSrv.URL,
+	}); err != nil {
+		t.Fatalf("saveRelayConfig non-official failed: %v", err)
+	}
+	{
+		var outBuf, errBuf bytes.Buffer
+		rc := runRelayRefreshCLIWithIO([]string{"--invite=IFT-TEST-VIP1-2345-6789"}, nil, false, &outBuf, &errBuf)
+		if rc != 1 || inviteCalls != 0 || !strings.Contains(errBuf.String(), "邀请码未被消费") {
+			t.Fatalf("expected precheck block without calling auth, rc=%d inviteCalls=%d stderr=%q", rc, inviteCalls, errBuf.String())
+		}
+	}
+
+	// 3) 写入合法官方配置，验证失败响应/错 sub/pair_only 均拒收且不覆盖原配置
+	if err := saveRelayConfig(RelayConfig{
+		Enabled:    true,
+		RelayURL:   "wss://relay-term.ifly.qzz.io:18445/v1",
+		RelayToken: freePassport,
+		AuthURL:    authSrv.URL,
+	}); err != nil {
+		t.Fatalf("saveRelayConfig failed: %v", err)
+	}
+	for _, badCode := range []string{"IFT-FAIL-4030-0000-0000", "IFT-BAD-SUB0-0000-0000", "IFT-BAD-PAIR-0000-0000"} {
+		var outBuf, errBuf bytes.Buffer
+		rc := runRelayRefreshCLIWithIO([]string{"--invite=" + badCode}, nil, false, &outBuf, &errBuf)
+		if rc != 1 {
+			t.Fatalf("expected rc=1 for %s, got %d", badCode, rc)
+		}
+		if strings.Contains(outBuf.String(), "[OK]") || strings.Contains(errBuf.String(), badCode) {
+			t.Fatalf("unexpected [OK] or secret leak for %s: stdout=%q stderr=%q", badCode, outBuf.String(), errBuf.String())
+		}
+		cur, _ := loadRelayConfig()
+		if cur.RelayToken != freePassport {
+			t.Fatalf("expected RelayToken unchanged after rejected response for %s", badCode)
+		}
+	}
+
+	// 4) 通过 --invite-stdin 管道成功原地升级短时长 VIP，输出取自 newFP.Payload 并落盘
+	{
+		var outBuf, errBuf bytes.Buffer
+		rc := runRelayRefreshCLIWithIO([]string{"--invite-stdin"}, strings.NewReader("  IFT-TEST-VIP1-2345-6789  \n"), false, &outBuf, &errBuf)
+		if rc != 0 {
+			t.Fatalf("expected exit 0, got %d (stderr=%q)", rc, errBuf.String())
+		}
+		if gotCode != "IFT-TEST-VIP1-2345-6789" {
+			t.Fatalf("expected invite code sent to /v1/auth/invite/renew, got %q", gotCode)
+		}
+		out := outBuf.String()
+		if !strings.Contains(out, "已原地升级为 VIP") || !strings.Contains(out, "gh:987654") || strings.Contains(out, "spoofed:sub") {
+			t.Fatalf("expected VIP in-place upgrade message derived from newFP.Payload, got:\n%s", out)
+		}
+		saved, err := loadRelayConfig()
+		if err != nil || saved.RelayToken != vipPassport {
+			t.Fatalf("expected saved RelayToken updated to VIP passport, err=%v", err)
+		}
+	}
+
+	// 5) 重置回 Free 证，测试无参 iflyterm relay refresh 同步 VIP 成功
+	if err := saveRelayConfig(RelayConfig{
+		Enabled:    true,
+		RelayURL:   "wss://relay-term.ifly.qzz.io:18445/v1",
+		RelayToken: freePassport,
+		AuthURL:    authSrv.URL,
+	}); err != nil {
+		t.Fatalf("saveRelayConfig reset failed: %v", err)
+	}
+	{
+		var outBuf, errBuf bytes.Buffer
+		rc := runRelayRefreshCLIWithIO(nil, nil, false, &outBuf, &errBuf)
+		if rc != 0 || refreshCalls == 0 {
+			t.Fatalf("expected bare refresh success, rc=%d calls=%d stderr=%q", rc, refreshCalls, errBuf.String())
+		}
+		if !strings.Contains(outBuf.String(), "已原地升级为 VIP") {
+			t.Fatalf("expected VIP upgrade prompt on bare refresh, got:\n%s", outBuf.String())
+		}
+		saved, _ := loadRelayConfig()
+		if saved.RelayToken != vipPassport {
+			t.Fatalf("expected saved RelayToken updated to VIP passport on bare refresh")
+		}
 	}
 }

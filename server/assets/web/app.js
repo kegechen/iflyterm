@@ -42,6 +42,7 @@ import {
   updateAStudioSettings,
   createAStudioSession,
   logoutAStudio,
+  launchAStudioApp,
   streamBtwAsk,
   ChatSocket
 } from './api.js';
@@ -2309,6 +2310,7 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
     if (data.host_name) store.host.name = data.host_name;
     if (data.server_version) store.host.version = data.server_version;
     if (data.local_desktop !== undefined) store.host.localDesktop = !!data.local_desktop;
+    if (data.astudio_available !== undefined) store.host.astudioAvailable = !!data.astudio_available;
     store.host.connected = true;
     syncLocalDesktopUi();
     const prevTabsByPid = new Map(store.tabs.filter(t => Number(t.wt_pid || 0) > 0).map(t => [Number(t.wt_pid), t]));
@@ -3135,13 +3137,14 @@ async function handlePrimaryAction(forceMode = '') {
     const sendPromise = sendPromptNow(finalText, '');
     primaryActionInFlight = false;
     await sendPromise;
-    if (isBareInteractive && isActiveComposerSession(reqOpenSeq) && a.boundPid > 0) {
+    const termPid = activeTerminalPid();
+    if (isBareInteractive && isActiveComposerSession(reqOpenSeq) && termPid > 0) {
       if (window.innerWidth >= 768) {
         showToast('已发送交互命令，已在右侧打开实时终端');
         openWorkbench('term');
       } else {
         showToast('已发送交互命令，正在切至终端界面...');
-        setTimeout(() => openTerminalUrl(a.boundPid), 350);
+        setTimeout(() => openTerminalUrl(termPid), 350);
       }
     }
   } finally {
@@ -4414,12 +4417,21 @@ function openPendingImageLightbox(imgId) {
   loadLightboxIndex(idx);
 }
 
+function isAStudioUiAvailable() {
+  if (store.host.astudioAvailable) return true;
+  return (store.tabs || []).some(isAStudioItem) || (store.conversations || []).some(isAStudioItem);
+}
+
 // New Chat / Custom Resume Modal with /api/fs/complete?mode=dir and unified AStudio creation
 function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '', defaultPreset = '' } = {}) {
   const isWin = (store.host.os || '').toLowerCase() === 'windows';
+  const normDefault = String(defaultPreset || '').trim().toLowerCase();
+  const showAStudio = !isResume && (isAStudioUiAvailable() || normDefault === 'astudio');
   const presets = isResume
     ? (isWin ? ['agy', 'claude', 'codex', 'pi', 'pwsh'] : ['agy', 'claude', 'codex', 'pi', 'zsh', 'bash'])
-    : (isWin ? ['agy', 'claude', 'codex', 'pi', 'astudio', 'pwsh'] : ['agy', 'claude', 'codex', 'pi', 'astudio', 'zsh', 'bash']);
+    : (isWin
+      ? (showAStudio ? ['agy', 'claude', 'codex', 'pi', 'astudio', 'pwsh'] : ['agy', 'claude', 'codex', 'pi', 'pwsh'])
+      : (showAStudio ? ['agy', 'claude', 'codex', 'pi', 'astudio', 'zsh', 'bash'] : ['agy', 'claude', 'codex', 'pi', 'zsh', 'bash']));
   const PRESET_ICONS = {
     agy: '/assets/web/icons/agy.svg',
     claude: '/assets/web/icons/claude.svg',
@@ -4428,7 +4440,6 @@ function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '
     astudio: '/assets/web/icons/astudio.svg'
   };
   const activeProv = store.active.provider === 'agy-desktop' ? 'agy' : (store.active.provider || 'agy');
-  const normDefault = String(defaultPreset || '').trim().toLowerCase();
   const initCmd = isResume ? activeProv : (presets.includes(normDefault) ? normDefault : 'agy');
   const initCwd = defaultCwd || store.active.cwd || '';
 
@@ -4563,7 +4574,7 @@ function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '
         if (astudioFieldsEl) astudioFieldsEl.classList.add('hidden');
         try {
           const st = await fetchAStudioStatus(force);
-          if (modalClosed || mySeq !== astudioLoadSeq) return;
+          if (modalClosed || mySeq !== astudioLoadSeq || !isAStudioSelected()) return;
           if (!st || !st.signed_in) {
             astudioState.loaded = true;
             astudioState.ready = false;
@@ -4576,11 +4587,57 @@ function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '
             astudioState.loaded = true;
             astudioState.ready = false;
             if (astudioStatusEl) {
-              astudioStatusEl.innerHTML = '<div style="margin-bottom:8px">AStudio 桌面端当前未在线，请确认电脑端已开启远程控制。</div>'
+              const localOutdated = !!(st.local_installed && st.local_version && !st.local_version_supported);
+              const localStopped = !!(st.local_installed && !localOutdated && !st.local_running);
+              const offlineMsg = localOutdated
+                ? ('本机 AStudio 版本为 ' + escapeHtml(st.local_version) + '，远程控制需要 3.8.6 及以上版本，请先升级 AStudio。')
+                : (localStopped
+                  ? '本机已安装 AStudio，但当前尚未启动。'
+                  : 'AStudio 桌面端当前未在线，请确认电脑端已开启远程控制。');
+              astudioStatusEl.innerHTML = '<div id="launchAStudioOfflineHint" style="margin-bottom:8px">' + offlineMsg + '</div>'
                 + '<div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">'
+                + (st.can_launch ? '<button type="button" class="btn-primary" id="btnLaunchStartAStudio">启动本机 AStudio</button>' : '')
                 + '<button type="button" class="btn-secondary" id="btnLaunchRefreshAStudio">刷新状态</button>'
                 + '<button type="button" class="btn-secondary" id="btnLaunchOpenAStudioCfg">AStudio 绑定管理</button>'
                 + '</div>';
+              const startBtn = $('btnLaunchStartAStudio');
+              if (startBtn) {
+                startBtn.onclick = async () => {
+                  startBtn.disabled = true;
+                  startBtn.textContent = '正在启动...';
+                  const hintEl = $('launchAStudioOfflineHint');
+                  if (hintEl) hintEl.textContent = '正在启动本机 AStudio 并等待桌面端上线...';
+                  try {
+                    await launchAStudioApp();
+                    showToast('已启动本机 AStudio，等待桌面端上线');
+                    for (let i = 0; i < 8; i++) {
+                      if (modalClosed || mySeq !== astudioLoadSeq || !isAStudioSelected()) return;
+                      await new Promise(r => setTimeout(r, 1500));
+                      if (modalClosed || mySeq !== astudioLoadSeq || !isAStudioSelected()) return;
+                      try {
+                        const curSt = await fetchAStudioStatus(true);
+                        if (modalClosed || mySeq !== astudioLoadSeq || !isAStudioSelected()) return;
+                        if (curSt && curSt.connected && curSt.desktop_online) {
+                          await loadAStudioLaunchMeta(true);
+                          return;
+                        }
+                      } catch {}
+                    }
+                    if (!modalClosed && mySeq === astudioLoadSeq && isAStudioSelected()) {
+                      const h = $('launchAStudioOfflineHint');
+                      if (h) h.textContent = '已触发启动 AStudio，桌面端仍在上线中（若未开启远程控制，请在桌面端打开后点刷新）。';
+                      startBtn.disabled = false;
+                      startBtn.textContent = '重新启动 AStudio';
+                    }
+                  } catch (lerr) {
+                    if (!modalClosed && mySeq === astudioLoadSeq && isAStudioSelected()) {
+                      showToast('启动失败：' + lerr.message);
+                      startBtn.disabled = false;
+                      startBtn.textContent = '启动本机 AStudio';
+                    }
+                  }
+                };
+              }
               const cfgBtn = $('btnLaunchOpenAStudioCfg');
               if (cfgBtn) cfgBtn.onclick = () => openAStudioModal({
                 onAuthenticated: () => openLaunchModal({ isResume: false, defaultPreset: 'astudio' })
@@ -4592,7 +4649,7 @@ function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '
             return;
           }
           const meta = await fetchAStudioModels('');
-          if (modalClosed || mySeq !== astudioLoadSeq) return;
+          if (modalClosed || mySeq !== astudioLoadSeq || !isAStudioSelected()) return;
           astudioState.loaded = true;
           astudioState.ready = true;
           astudioState.models = Array.isArray(meta.models) ? meta.models : [];
@@ -5453,11 +5510,23 @@ function openAStudioModal({ onAuthenticated = null } = {}) {
           if (closed || myRenderSeq !== renderSeq) return;
 
           if (!st.signed_in) {
+            const localOutdated = !!(st.local_installed && st.local_version && !st.local_version_supported);
+            const localStoppedNotice = localOutdated
+              ? '<div class="auth-warn" style="margin-bottom:10px">'
+                + '检测到本机 AStudio 版本为 ' + escapeHtml(st.local_version) + '，远程控制需要 3.8.6 及以上版本，请先升级 AStudio。'
+                + '</div>'
+              : ((st.local_installed && !st.local_running)
+                ? '<div class="auth-warn" style="margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">'
+                  + '<span>检测到本机 AStudio 尚未启动，请先启动并在桌面端开启远程控制。</span>'
+                  + (st.can_launch ? '<button type="button" class="btn-secondary" id="btnAStudioStartLocal">启动本机 AStudio</button>' : '')
+                  + '</div>'
+                : '');
             wrap.innerHTML = ''
               + '<div style="display:flex;align-items:center;gap:8px;margin-bottom:12px">'
               + '<span class="status-badge idle">未登录</span>'
               + '<span style="font-size:12px;opacity:.75">两步完成接入：填链接（可选）→ 微信扫码</span>'
               + '</div>'
+              + localStoppedNotice
               + (st.last_error ? '<div style="color:#dc2626;font-size:12px;margin-bottom:10px">' + escapeHtml(st.last_error) + '</div>' : '')
               + '<div class="field-group"><label class="field-label">1. 输入 AStudio 远控链接（可选，留空自动匹配在线桌面端）</label>'
               + '<input class="field-input" id="astudioTargetInput" value="' + escapeHtml(st.target_device_id || '') + '" placeholder="https://astudio.xf-yun.com/r/device-.../">'
@@ -5468,6 +5537,27 @@ function openAStudioModal({ onAuthenticated = null } = {}) {
               + '<div style="display:flex;gap:8px;margin-top:12px">'
               + '<button type="button" class="btn-primary" id="btnAStudioQr">微信扫码登录</button>'
               + '</div>';
+
+            const startLocalSignedOutBtn = $('btnAStudioStartLocal');
+            if (startLocalSignedOutBtn) {
+              startLocalSignedOutBtn.onclick = async () => {
+                const seq = pollSeq;
+                startLocalSignedOutBtn.disabled = true;
+                startLocalSignedOutBtn.textContent = '正在启动...';
+                try {
+                  await launchAStudioApp();
+                  showToast('已启动本机 AStudio');
+                  await new Promise(r => setTimeout(r, 2000));
+                  if (!closed && myRenderSeq === renderSeq && seq === pollSeq) await renderStatus(true);
+                } catch (lerr) {
+                  if (!closed && myRenderSeq === renderSeq && seq === pollSeq) {
+                    showToast('启动失败：' + lerr.message);
+                    startLocalSignedOutBtn.disabled = false;
+                    startLocalSignedOutBtn.textContent = '启动本机 AStudio';
+                  }
+                }
+              };
+            }
 
             let savedTargetId = (st.target_device_id || '').trim();
             const startWechatQrLogin = async () => {
@@ -5501,11 +5591,15 @@ function openAStudioModal({ onAuthenticated = null } = {}) {
                 if (closed || seq !== pollSeq) return;
                 const liveQrBox = $('astudioQrBox');
                 if (!liveQrBox) return;
-                const imgHtml = qr.image_data_url
-                  ? '<img src="' + escapeHtml(qr.image_data_url) + '" alt="微信扫码登录" style="width:180px;height:180px;border-radius:8px;background:#fff;padding:6px;display:inline-block">'
-                  : '<a href="' + escapeHtml(qr.image_url) + '" target="_blank" rel="noopener noreferrer">点击打开微信扫码二维码</a>';
-                const fallbackLink = qr.image_data_url && qr.image_url
-                  ? '<div style="margin-top:4px"><a href="' + escapeHtml(qr.image_url) + '" target="_blank" rel="noopener noreferrer" style="font-size:12px;opacity:.75">若二维码未显示，点此新窗口打开</a></div>'
+                const safeDataUrl = (typeof qr.image_data_url === 'string' && /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(qr.image_data_url)) ? qr.image_data_url : '';
+                const safeImgUrl = (typeof qr.image_url === 'string' && /^https:\/\//i.test(qr.image_url)) ? qr.image_url : '';
+                const imgHtml = safeDataUrl
+                  ? '<img src="' + escapeHtml(safeDataUrl) + '" alt="微信扫码登录" style="width:180px;height:180px;border-radius:8px;background:#fff;padding:6px;display:inline-block">'
+                  : (safeImgUrl
+                    ? '<a href="' + escapeHtml(safeImgUrl) + '" target="_blank" rel="noopener noreferrer">点击打开微信扫码二维码</a>'
+                    : '<div style="color:#dc2626;font-size:12px">二维码链接不可用，请重试</div>');
+                const fallbackLink = safeDataUrl && safeImgUrl
+                  ? '<div style="margin-top:4px"><a href="' + escapeHtml(safeImgUrl) + '" target="_blank" rel="noopener noreferrer" style="font-size:12px;opacity:.75">若二维码未显示，点此新窗口打开</a></div>'
                   : '';
                 liveQrBox.innerHTML = '<div style="text-align:center">' + imgHtml + fallbackLink
                   + '<div id="astudioQrHint" style="font-size:12px;opacity:.8;margin-top:6px">请使用微信扫码确认登录（60秒内有效）</div>'
@@ -5576,6 +5670,8 @@ function openAStudioModal({ onAuthenticated = null } = {}) {
                     if (closed || seq !== pollSeq) return;
                     const h = $('astudioQrHint');
                     if (h) h.textContent = '登录轮询失败：' + perr.message;
+                    const box = $('astudioAccChoices');
+                    if (box) box.querySelectorAll('[data-astudio-acc]').forEach(b => { b.disabled = false; });
                   }
                 };
                 pollTimer = setTimeout(() => doPoll(''), 2000);
@@ -5598,9 +5694,15 @@ function openAStudioModal({ onAuthenticated = null } = {}) {
             return;
           }
 
+          const localOutdatedSignedIn = !!(st.local_installed && st.local_version && !st.local_version_supported);
+          const localStoppedSignedIn = !!(st.local_installed && !localOutdatedSignedIn && !st.local_running);
           const badge = st.connected && st.desktop_online
             ? '<span class="status-badge running">已连接 · 桌面在线</span>'
-            : '<span class="status-badge waiting">已登录 · 等待桌面在线</span>';
+            : (localOutdatedSignedIn
+              ? '<span class="status-badge waiting">已登录 · 本机 AStudio 低于 3.8.6</span>'
+              : (localStoppedSignedIn
+                ? '<span class="status-badge waiting">已登录 · 本机 AStudio 未启动</span>'
+                : '<span class="status-badge waiting">已登录 · 等待桌面在线</span>'));
           const devName = st.target_device_name || st.target_device_id || '';
           const devicesHtml = Array.isArray(st.devices) && st.devices.length > 1
             ? '<div class="field-group"><label class="field-label">切换 AStudio 桌面设备</label><div class="fs-list">'
@@ -5624,12 +5726,16 @@ function openAStudioModal({ onAuthenticated = null } = {}) {
             + '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">'
             + (st.connected && st.desktop_online
               ? '<button type="button" class="btn-primary" id="btnAStudioNew">新建 AStudio 对话</button>'
-              : '<button type="button" class="btn-secondary" id="btnAStudioRefresh">刷新连接状态</button>')
+              : (st.can_launch
+                ? '<button type="button" class="btn-primary" id="btnAStudioStartLocal">启动本机 AStudio</button>'
+                  + '<button type="button" class="btn-secondary" id="btnAStudioRefresh">刷新连接状态</button>'
+                : '<button type="button" class="btn-secondary" id="btnAStudioRefresh">刷新连接状态</button>'))
             + '<button type="button" class="btn-secondary" id="btnAStudioLogout">解除绑定并退出</button>'
             + '</div>';
 
           wrap.querySelectorAll('[data-astudio-dev]').forEach(btn => {
             btn.onclick = async () => {
+              renderSeq++;
               try {
                 await selectAStudioDevice({ deviceId: btn.dataset.astudioDev, name: btn.dataset.astudioName });
                 showToast('已切换 AStudio 设备');
@@ -5646,6 +5752,45 @@ function openAStudioModal({ onAuthenticated = null } = {}) {
             newBtn.onclick = () => openLaunchModal({ isResume: false, defaultPreset: 'astudio' });
           }
 
+          const startLocalBtn = $('btnAStudioStartLocal');
+          if (startLocalBtn) {
+            startLocalBtn.onclick = async () => {
+              startLocalBtn.disabled = true;
+              startLocalBtn.textContent = '正在启动...';
+              try {
+                await launchAStudioApp();
+                showToast('已启动本机 AStudio，等待桌面端上线');
+                for (let i = 0; i < 8; i++) {
+                  if (closed || myRenderSeq !== renderSeq) return;
+                  await new Promise(r => setTimeout(r, 1500));
+                  if (closed || myRenderSeq !== renderSeq) return;
+                  try {
+                    const curSt = await fetchAStudioStatus(true);
+                    if (curSt && curSt.connected && curSt.desktop_online) {
+                      await refreshConversationsList(false);
+                      if (closed || myRenderSeq !== renderSeq) return;
+                      if (typeof onAuthenticated === 'function') {
+                        onAuthenticated();
+                      } else {
+                        await renderStatus(false);
+                      }
+                      return;
+                    }
+                  } catch {}
+                }
+                if (!closed && myRenderSeq === renderSeq) {
+                  await renderStatus(true);
+                }
+              } catch (lerr) {
+                if (!closed && myRenderSeq === renderSeq) {
+                  showToast('启动失败：' + lerr.message);
+                  startLocalBtn.disabled = false;
+                  startLocalBtn.textContent = '启动本机 AStudio';
+                }
+              }
+            };
+          }
+
           const refBtn = $('btnAStudioRefresh');
           if (refBtn) refBtn.onclick = () => renderStatus(true);
 
@@ -5653,6 +5798,7 @@ function openAStudioModal({ onAuthenticated = null } = {}) {
           if (outBtn) {
             outBtn.onclick = async () => {
               if (!confirm('确认解除 AStudio 绑定并退出当前账号吗？')) return;
+              const outSeq = ++renderSeq;
               outBtn.disabled = true;
               try {
                 await logoutAStudio();
@@ -5660,7 +5806,7 @@ function openAStudioModal({ onAuthenticated = null } = {}) {
                 await renderStatus(false);
                 await refreshConversationsList(false);
               } catch (err) {
-                if (!closed && myRenderSeq === renderSeq) outBtn.disabled = false;
+                if (!closed && outSeq === renderSeq) outBtn.disabled = false;
                 showToast('解除绑定失败：' + err.message);
               }
             };
@@ -6545,7 +6691,7 @@ btnReturnMainSession.onclick = () => {
 btnGlobalMore.onclick = () => {
   openPopover(btnGlobalMore, ''
     + '<button type="button" class="popover-item" data-pop="settings">偏好设置（主题 / 排序 / 快捷键）</button>'
-    + '<button type="button" class="popover-item" data-pop="astudio">AStudio 远程控制（扫码登录 / 设备）</button>'
+    + (isAStudioUiAvailable() ? '<button type="button" class="popover-item" data-pop="astudio">AStudio 远程控制（扫码登录 / 设备）</button>' : '')
     + '<button type="button" class="popover-item" data-pop="download-file">下载电脑文件</button>'
     + '<button type="button" class="popover-item" data-pop="refresh">刷新会话列表</button>'
     + '<div class="popover-sep"></div>'

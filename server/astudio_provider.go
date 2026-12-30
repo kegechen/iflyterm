@@ -199,6 +199,11 @@ type astudioManager struct {
 	subscribing       map[string]chan struct{}
 	globalRev         uint64
 	reauthHalted      bool
+
+	localEnvMu   sync.Mutex
+	localEnv     astudioLocalEnv
+	localEnvAt   time.Time
+	lastLaunchAt time.Time
 }
 
 func newAStudioManager(auth *astudioAuthStore, onNotify func()) *astudioManager {
@@ -390,6 +395,87 @@ func (m *astudioManager) SessionIDForVirtualPID(pid uint32) string {
 	return m.sessionByPID[pid]
 }
 
+func (m *astudioManager) LocalEnv(forceRefresh bool) astudioLocalEnv {
+	if m == nil {
+		return astudioLocalEnv{}
+	}
+	m.localEnvMu.Lock()
+	if !forceRefresh && !m.localEnvAt.IsZero() && time.Since(m.localEnvAt) < astudioLocalEnvCacheTTL {
+		cached := m.localEnv
+		m.localEnvMu.Unlock()
+		return cached
+	}
+	m.localEnvMu.Unlock()
+
+	detect := astudioDetectLocalEnvFn
+	if detect == nil {
+		detect = detectLocalAStudioEnv
+	}
+	env := detect()
+
+	m.localEnvMu.Lock()
+	m.localEnv = env
+	m.localEnvAt = time.Now()
+	m.localEnvMu.Unlock()
+	return env
+}
+
+func (m *astudioManager) IsAvailable() bool {
+	if m == nil {
+		return false
+	}
+	if m.auth != nil && m.auth.IsSignedIn() {
+		return true
+	}
+	env := m.LocalEnv(false)
+	return (env.Installed || env.Running) && env.VersionSupported
+}
+
+func (m *astudioManager) LaunchLocalApp() error {
+	if m == nil {
+		return astudioBadRequestError{msg: "AStudio 服务不可用"}
+	}
+	env := m.LocalEnv(true)
+	if env.Installed && !env.VersionSupported {
+		return astudioBadRequestError{msg: fmt.Sprintf("本机 AStudio 版本为 %s，远程控制需要 3.8.6 及以上版本，请先升级 AStudio", env.Version)}
+	}
+	if env.Running {
+		if m.auth != nil && m.auth.IsSignedIn() {
+			m.triggerWakeup()
+		}
+		return nil
+	}
+	if !env.Installed || strings.TrimSpace(env.ExePath) == "" {
+		return astudioBadRequestError{msg: "本机未检测到已安装的 AStudio 桌面程序"}
+	}
+
+	m.localEnvMu.Lock()
+	if !m.lastLaunchAt.IsZero() && time.Since(m.lastLaunchAt) < astudioLocalLaunchCoolDn {
+		m.localEnvMu.Unlock()
+		return nil
+	}
+	m.lastLaunchAt = time.Now()
+	m.localEnvMu.Unlock()
+
+	launch := astudioLaunchLocalAppFn
+	if launch == nil {
+		launch = launchLocalAStudioApp
+	}
+	if err := launch(env.ExePath); err != nil {
+		m.localEnvMu.Lock()
+		m.lastLaunchAt = time.Time{}
+		m.localEnvMu.Unlock()
+		return err
+	}
+	m.localEnvMu.Lock()
+	m.localEnvAt = time.Time{}
+	m.localEnvMu.Unlock()
+	if m.auth != nil && m.auth.IsSignedIn() {
+		m.triggerWakeup()
+	}
+	return nil
+}
+
 func (m *astudioManager) Status(ctx context.Context, refreshDevices bool) AStudioStatusSummary {
 	if m == nil {
 		return AStudioStatusSummary{}
@@ -409,7 +495,15 @@ func (m *astudioManager) Status(ctx context.Context, refreshDevices bool) AStudi
 	lastErr := m.lastErr
 	devs := append([]AStudioDesktopDevice(nil), m.devices...)
 	m.mu.RUnlock()
-	return m.auth.BuildStatusSummary(connected, online, sessCount, lastErr, devs)
+	summary := m.auth.BuildStatusSummary(connected, online, sessCount, lastErr, devs)
+	env := m.LocalEnv(refreshDevices)
+	summary.LocalInstalled = env.Installed
+	summary.LocalRunning = env.Running
+	summary.LocalVersion = env.Version
+	summary.LocalVersionSupported = env.VersionSupported
+	summary.Available = ((env.Installed || env.Running) && env.VersionSupported) || summary.SignedIn
+	summary.CanLaunch = env.Installed && env.VersionSupported && strings.TrimSpace(env.ExePath) != "" && !env.Running
+	return summary
 }
 
 func (m *astudioManager) connectionLoop() {
@@ -1028,20 +1122,21 @@ func (m *astudioManager) handleNotification(gen uint64, method string, rawParams
 	case "catalog.changed":
 		go func() {
 			m.mu.RLock()
+			stale := m.connGen != gen
 			ctx := m.rootCtx
 			m.mu.RUnlock()
-			if ctx != nil {
+			if !stale && ctx != nil {
 				_ = m.RefreshCatalog(ctx)
 			}
 		}()
 	case "session.snapshot":
-		m.applySessionSnapshot(rawParams)
+		m.applySessionSnapshot(gen, rawParams)
 	case "session.sync-state":
-		m.applySessionSyncState(rawParams)
+		m.applySessionSyncState(gen, rawParams)
 	case "session.frames":
-		m.applySessionFrames(rawParams)
+		m.applySessionFrames(gen, rawParams)
 	case "session.event":
-		m.applySessionEvent(rawParams)
+		m.applySessionEvent(gen, rawParams)
 	}
 }
 
@@ -1064,7 +1159,7 @@ func (m *astudioManager) resolveSessionBySubLocked(subID, sessionID string) *ast
 	return sc
 }
 
-func (m *astudioManager) applySessionSnapshot(rawParams json.RawMessage) {
+func (m *astudioManager) applySessionSnapshot(gen uint64, rawParams json.RawMessage) {
 	var p struct {
 		SubscriptionID string                  `json:"subscription_id"`
 		SessionID      string                  `json:"session_id"`
@@ -1074,6 +1169,10 @@ func (m *astudioManager) applySessionSnapshot(rawParams json.RawMessage) {
 		return
 	}
 	m.mu.Lock()
+	if m.connGen != gen {
+		m.mu.Unlock()
+		return
+	}
 	sc := m.resolveSessionBySubLocked(p.SubscriptionID, p.SessionID)
 	if sc == nil {
 		m.mu.Unlock()
@@ -1096,7 +1195,7 @@ func (m *astudioManager) applySessionSnapshot(rawParams json.RawMessage) {
 	m.notifyChange()
 }
 
-func (m *astudioManager) applySessionSyncState(rawParams json.RawMessage) {
+func (m *astudioManager) applySessionSyncState(gen uint64, rawParams json.RawMessage) {
 	var p struct {
 		SubscriptionID string                  `json:"subscription_id"`
 		SessionID      string                  `json:"session_id"`
@@ -1107,6 +1206,10 @@ func (m *astudioManager) applySessionSyncState(rawParams json.RawMessage) {
 	}
 	var refreshID string
 	m.mu.Lock()
+	if m.connGen != gen {
+		m.mu.Unlock()
+		return
+	}
 	sc := m.resolveSessionBySubLocked(p.SubscriptionID, p.SessionID)
 	if sc == nil {
 		m.mu.Unlock()
@@ -1157,8 +1260,8 @@ func (m *astudioManager) applySessionSyncState(rawParams json.RawMessage) {
 
 	if refreshID != "" {
 		go func() {
-			ws, online := m.activeWS()
-			if ws == nil || !online {
+			ws, online, curGen := m.activeWSWithGen()
+			if ws == nil || !online || curGen != gen {
 				return
 			}
 			m.mu.RLock()
@@ -1171,7 +1274,7 @@ func (m *astudioManager) applySessionSyncState(rawParams json.RawMessage) {
 	}
 }
 
-func (m *astudioManager) applySessionFrames(rawParams json.RawMessage) {
+func (m *astudioManager) applySessionFrames(gen uint64, rawParams json.RawMessage) {
 	var p struct {
 		SubscriptionID string                  `json:"subscription_id"`
 		SessionID      string                  `json:"session_id"`
@@ -1183,6 +1286,10 @@ func (m *astudioManager) applySessionFrames(rawParams json.RawMessage) {
 		return
 	}
 	m.mu.Lock()
+	if m.connGen != gen {
+		m.mu.Unlock()
+		return
+	}
 	sc := m.resolveSessionBySubLocked(p.SubscriptionID, p.SessionID)
 	if sc == nil {
 		m.mu.Unlock()
@@ -1198,7 +1305,7 @@ func (m *astudioManager) applySessionFrames(rawParams json.RawMessage) {
 	}
 }
 
-func (m *astudioManager) applySessionEvent(rawParams json.RawMessage) {
+func (m *astudioManager) applySessionEvent(gen uint64, rawParams json.RawMessage) {
 	var p struct {
 		SubscriptionID string `json:"subscription_id"`
 		SessionID      string `json:"session_id"`
@@ -1215,6 +1322,10 @@ func (m *astudioManager) applySessionEvent(rawParams json.RawMessage) {
 	}
 	var refreshID string
 	m.mu.Lock()
+	if m.connGen != gen {
+		m.mu.Unlock()
+		return
+	}
 	sc := m.resolveSessionBySubLocked(p.SubscriptionID, p.SessionID)
 	if sc == nil {
 		m.mu.Unlock()
@@ -1245,8 +1356,8 @@ func (m *astudioManager) applySessionEvent(rawParams json.RawMessage) {
 
 	if refreshID != "" {
 		go func() {
-			ws, online := m.activeWS()
-			if ws == nil || !online {
+			ws, online, curGen := m.activeWSWithGen()
+			if ws == nil || !online || curGen != gen {
 				return
 			}
 			m.mu.RLock()
@@ -2809,7 +2920,7 @@ func registerAStudioRoutes(mux *http.ServeMux, checkAuth func(http.ResponseWrite
 		raw := firstNonEmpty(req.DeviceID, req.RemoteURL)
 		id, changed, err := am.auth.SetTargetDevice(raw, req.Name)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			http.Error(w, sanitizeAStudioErrorText(err.Error()), http.StatusBadRequest)
 			return
 		}
 		am.Reconnect(changed)
@@ -2840,7 +2951,7 @@ func registerAStudioRoutes(mux *http.ServeMux, checkAuth func(http.ResponseWrite
 			return
 		}
 		if err := am.auth.SetDirectBearer(req.BearerToken, req.Target); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			http.Error(w, sanitizeAStudioErrorText(err.Error()), http.StatusBadRequest)
 			return
 		}
 		am.Reconnect(true)
@@ -3019,6 +3130,7 @@ func registerAStudioRoutes(mux *http.ServeMux, checkAuth func(http.ResponseWrite
 			}
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusCreated)
 		resp := map[string]any{
 			"ok":              true,
@@ -3045,7 +3157,7 @@ func registerAStudioRoutes(mux *http.ServeMux, checkAuth func(http.ResponseWrite
 			return
 		}
 		if err := am.auth.Logout(); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			http.Error(w, sanitizeAStudioErrorText(err.Error()), http.StatusInternalServerError)
 			return
 		}
 		am.mu.Lock()
@@ -3053,7 +3165,33 @@ func registerAStudioRoutes(mux *http.ServeMux, checkAuth func(http.ResponseWrite
 		am.mu.Unlock()
 		am.Reconnect(true)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("/api/astudio/launch", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST only", http.StatusMethodNotAllowed)
+			return
+		}
+		if err := am.LaunchLocalApp(); err != nil {
+			var badReq astudioBadRequestError
+			if errors.As(err, &badReq) {
+				http.Error(w, badReq.Error(), http.StatusBadRequest)
+				return
+			}
+			http.Error(w, sanitizeAStudioErrorText(err.Error()), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":     true,
+			"status": am.Status(r.Context(), false),
+		})
 	})
 }
 

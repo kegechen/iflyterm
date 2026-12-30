@@ -38,14 +38,15 @@ var (
 	astudioDeviceIDRe     = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 	astudioWechatFDRe     = regexp.MustCompile(`^[A-Za-z0-9]{8}$`)
 	astudioRemoteURLRe    = regexp.MustCompile(`^/r/([A-Za-z0-9_-]{1,64})/?$`)
-	astudioSecretParam    = regexp.MustCompile(`(?i)(authorization|route_token|ssoSessionId|token)=([^&\s"']+)`)
+	astudioSecretParam    = regexp.MustCompile(`(?i)(authorization|route_token|ssoSessionId|sso_sessionid|token)=([^&\s"']+)`)
 	astudioBearerSecretRe = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+`)
+	astudioJWTSecretRe    = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
 )
 
 var errAStudioUnauthorized = errors.New("AStudio credential unauthorized (401)")
 
 // sanitizeAStudioErrorText strips sensitive query parameters (such as authorization JWTs
-// and route_token) and Bearer tokens from any error string before storing or returning it.
+// and route_token), Bearer tokens, and bare JWTs from any error string before storing or returning it.
 func sanitizeAStudioErrorText(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -53,6 +54,7 @@ func sanitizeAStudioErrorText(raw string) string {
 	}
 	s = astudioSecretParam.ReplaceAllString(s, "$1=[REDACTED]")
 	s = astudioBearerSecretRe.ReplaceAllString(s, "Bearer [REDACTED]")
+	s = astudioJWTSecretRe.ReplaceAllString(s, "[REDACTED_JWT]")
 	return s
 }
 
@@ -124,19 +126,25 @@ type AStudioWechatPollResult struct {
 // AStudioStatusSummary is the sanitized status payload exposed to Web Chat, Android, and CLI.
 // It never contains bearer tokens, SSO session IDs, or cookies.
 type AStudioStatusSummary struct {
-	Configured       bool                   `json:"configured"`
-	SignedIn         bool                   `json:"signed_in"`
-	UID              string                 `json:"uid,omitempty"`
-	DisplayName      string                 `json:"display_name,omitempty"`
-	MaskedAccount    string                 `json:"masked_account,omitempty"`
-	VisitorDeviceID  string                 `json:"visitor_device_id,omitempty"`
-	TargetDeviceID   string                 `json:"target_device_id,omitempty"`
-	TargetDeviceName string                 `json:"target_device_name,omitempty"`
-	Connected        bool                   `json:"connected"`
-	DesktopOnline    bool                   `json:"desktop_online"`
-	SessionCount     int                    `json:"session_count"`
-	LastError        string                 `json:"last_error,omitempty"`
-	Devices          []AStudioDesktopDevice `json:"devices,omitempty"`
+	Configured            bool                   `json:"configured"`
+	SignedIn              bool                   `json:"signed_in"`
+	UID                   string                 `json:"uid,omitempty"`
+	DisplayName           string                 `json:"display_name,omitempty"`
+	MaskedAccount         string                 `json:"masked_account,omitempty"`
+	VisitorDeviceID       string                 `json:"visitor_device_id,omitempty"`
+	TargetDeviceID        string                 `json:"target_device_id,omitempty"`
+	TargetDeviceName      string                 `json:"target_device_name,omitempty"`
+	Connected             bool                   `json:"connected"`
+	DesktopOnline         bool                   `json:"desktop_online"`
+	SessionCount          int                    `json:"session_count"`
+	LastError             string                 `json:"last_error,omitempty"`
+	Devices               []AStudioDesktopDevice `json:"devices,omitempty"`
+	LocalInstalled        bool                   `json:"local_installed"`
+	LocalRunning          bool                   `json:"local_running"`
+	LocalVersion          string                 `json:"local_version,omitempty"`
+	LocalVersionSupported bool                   `json:"local_version_supported"`
+	Available             bool                   `json:"available"`
+	CanLaunch             bool                   `json:"can_launch"`
 }
 
 type astudioAuthDisk struct {
@@ -241,6 +249,9 @@ func parseAStudioDeviceID(raw string) (string, error) {
 		u, err := url.Parse(v)
 		if err != nil {
 			return "", fmt.Errorf("invalid AStudio remote URL: %w", err)
+		}
+		if !strings.EqualFold(u.Scheme, "https") || !strings.EqualFold(u.Hostname(), "astudio.xf-yun.com") {
+			return "", errors.New("AStudio remote URL must use https://astudio.xf-yun.com")
 		}
 		m := astudioRemoteURLRe.FindStringSubmatch(u.Path)
 		if len(m) != 2 {

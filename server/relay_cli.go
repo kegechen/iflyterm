@@ -720,8 +720,18 @@ func runDevicesCLI(args []string) int {
 }
 
 func applyRelayConfigUpdate(cfg RelayConfig, rebind bool) int {
+	return applyRelayConfigUpdateWithIO(cfg, rebind, os.Stdout, os.Stderr)
+}
+
+func applyRelayConfigUpdateWithIO(cfg RelayConfig, rebind bool, out, errOut io.Writer) int {
+	if out == nil {
+		out = os.Stdout
+	}
+	if errOut == nil {
+		errOut = os.Stderr
+	}
 	if err := allowPassportForRelayURL(cfg.RelayURL, cfg.RelayToken); err != nil {
-		fmt.Fprintf(os.Stderr, "配置被拒绝: %v\n", err)
+		fmt.Fprintf(errOut, "配置被拒绝: %v\n", err)
 		return 1
 	}
 	if _, alive := readLiveAdminInfo(); alive {
@@ -741,21 +751,21 @@ func applyRelayConfigUpdate(cfg RelayConfig, rebind bool) int {
 		}
 		var st RelayStatusSnapshot
 		if _, err := callRelayAdmin(http.MethodPost, "/admin/relay/reload", req, &st, 15*time.Second); err != nil {
-			fmt.Fprintf(os.Stderr, "热更新配置失败: %v\n", err)
+			fmt.Fprintf(errOut, "热更新配置失败: %v\n", err)
 			var adminErr *AdminAPIError
 			if errors.As(err, &adminErr) && adminErr.Code == "host_limit_reached" && cfg.RelayToken != "" {
 				printBoundHostsGuidance(cfg.EffectiveRelayURL(), cfg.RelayToken)
 			}
 			return 1
 		}
-		fmt.Printf("已保存并热加载中转配置（enabled=%v, connected=%v, url=%s）\n", st.Enabled, st.Connected, st.RelayURL)
+		fmt.Fprintf(out, "已保存并热加载中转配置（enabled=%v, connected=%v, url=%s）\n", st.Enabled, st.Connected, st.RelayURL)
 		return 0
 	}
 	if err := saveRelayConfig(cfg); err != nil {
-		fmt.Fprintf(os.Stderr, "保存配置失败: %v\n", err)
+		fmt.Fprintf(errOut, "保存配置失败: %v\n", err)
 		return 1
 	}
-	fmt.Printf("已保存到 %s（当前 web 守护进程未运行，下次启动后生效）。\n", relayConfigPath())
+	fmt.Fprintf(out, "已保存到 %s（当前 web 守护进程未运行，下次启动后生效）。\n", relayConfigPath())
 	return 0
 }
 
@@ -830,7 +840,7 @@ func runRelayCLI(args []string) int {
 		fmt.Println("  iflyterm relay hosts [--json]                                          查看云端已绑定主机名额")
 		fmt.Println("  iflyterm relay unbind <node_id|self>                                   主动解绑指定主机并释放名额")
 		fmt.Println("  iflyterm relay transfer                                                生成 5 分钟转移码供其他电脑登录")
-		fmt.Println("  iflyterm relay refresh [--invite <码>]                                 同步续期通行证")
+		fmt.Println("  iflyterm relay refresh [--invite <码>|--invite-stdin]                  同步续期或用 VIP 邀请码原地升级")
 		fmt.Println("  iflyterm relay config --url wss://... [--token-file <f>] [--disable]   保存并热加载自建中转配置")
 		return 1
 	}
@@ -965,49 +975,7 @@ func runRelayCLI(args []string) int {
 		return 0
 
 	case "refresh":
-		var inviteCode string
-		for i := 1; i < len(args); i++ {
-			if args[i] == "--invite" && i+1 < len(args) {
-				inviteCode = strings.TrimSpace(args[i+1])
-				i++
-			}
-		}
-		cfg, err := loadRelayConfig()
-		if err != nil || !relayproto.IsPassportToken(cfg.RelayToken) {
-			fmt.Fprintln(os.Stderr, "当前未登录官方 ift1 通行证。")
-			return 1
-		}
-		cli := newRelayAuthClient(cfg.EffectiveAuthURL(), nil)
-		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-		var resp *PassportIssueResp
-		if inviteCode != "" {
-			resp, err = cli.RenewInvite(ctx, cfg.RelayToken, inviteCode)
-		} else {
-			resp, err = cli.RefreshPassport(ctx, cfg.RelayToken)
-			if err != nil {
-				// Fallback to auto-renew if account hasn't been renewed on another device yet
-				if resp2, err2 := cli.AutoRenewPassport(ctx, cfg.RelayToken); err2 == nil {
-					resp, err = resp2, nil
-				}
-			}
-		}
-		cancel()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "刷新通行证失败: %v\n", err)
-			return 1
-		}
-		if resp == nil || !relayproto.IsPassportToken(resp.Passport) {
-			fmt.Fprintln(os.Stderr, "刷新通行证失败: 服务端未返回有效通行证")
-			return 1
-		}
-		if _, perr := relayproto.ParseFullPassport(resp.Passport); perr != nil {
-			fmt.Fprintf(os.Stderr, "刷新通行证失败: 返回通行证格式无效 (%v)\n", perr)
-			return 1
-		}
-		cfg.RelayToken = resp.Passport
-		fmt.Printf("[OK] 通行证已更新（账号=%s, 等级=%s, 有效期至 %s）\n",
-			resp.Sub, resp.Tier, time.Unix(resp.EXP, 0).Local().Format("2006-01-02 15:04"))
-		return applyRelayConfigUpdate(cfg, false)
+		return runRelayRefreshCLI(args[1:], os.Stdout, os.Stderr)
 
 	case "config":
 		var (
@@ -1112,7 +1080,8 @@ func looksLikeSensitiveToken(s string) bool {
 		return false
 	}
 	lower := strings.ToLower(trimmed)
-	if strings.Contains(lower, "ift1.") || strings.Contains(lower, "ift_") {
+	if strings.Contains(lower, "ift1.") || strings.Contains(lower, "ift_") ||
+		strings.Contains(lower, "ift-") || strings.Contains(lower, "tr-") {
 		return true
 	}
 	if !strings.HasPrefix(trimmed, "-") && len(trimmed) >= 12 {
@@ -1132,17 +1101,17 @@ func sanitizeCLIArgForError(raw string) string {
 			if looksLikeSensitiveToken(flagPart) {
 				return "<token>"
 			}
-			return flagPart + "=<redacted>"
+			return relayproto.RedactSecrets(flagPart) + "=<redacted>"
 		}
 		if looksLikeSensitiveToken(trimmed) {
 			return "<token>"
 		}
-		return raw
+		return relayproto.RedactSecrets(raw)
 	}
 	if looksLikeSensitiveToken(trimmed) {
 		return "<token>"
 	}
-	return raw
+	return relayproto.RedactSecrets(raw)
 }
 
 func hasFlagArg(args []string, name string) bool {
@@ -1461,4 +1430,233 @@ func runRelayLoginCLI(args []string, out, errOut io.Writer) int {
 		return 1
 	}
 	return applyRelayConfigUpdate(cfg, true)
+}
+
+type relayRefreshOptions struct {
+	ShowHelp    bool
+	InviteCode  string
+	InviteStdin bool
+	AuthURL     string
+}
+
+func printRelayRefreshHelp(out io.Writer) {
+	if out == nil {
+		return
+	}
+	fmt.Fprintln(out, "用法:")
+	fmt.Fprintln(out, "  iflyterm relay refresh [选项]")
+	fmt.Fprintln(out, "")
+	fmt.Fprintln(out, "说明:")
+	fmt.Fprintln(out, "  向官方认证服务同步续期当前通行证；传入 VIP 邀请码可在原账号（含 GitHub 免费账号）上原地升级 VIP，无需重新配对。")
+	fmt.Fprintln(out, "")
+	fmt.Fprintln(out, "可用选项:")
+	fmt.Fprintln(out, "  --invite <邀请码>        使用邀请码原账号续期，或将免费账号原地升级为 VIP")
+	fmt.Fprintln(out, "  --invite-stdin           从标准输入读取邀请码（避免残留命令历史）")
+	fmt.Fprintln(out, "  --auth-url <https://...> 指定认证服务地址")
+	fmt.Fprintln(out, "  -h, --help               显示本帮助信息")
+	fmt.Fprintln(out, "")
+	fmt.Fprintln(out, "示例:")
+	fmt.Fprintln(out, "  iflyterm relay refresh")
+	fmt.Fprintln(out, "  iflyterm relay refresh --invite IFT-XXXX-XXXX-XXXX-XXXX")
+	fmt.Fprintln(out, "  # Windows PowerShell:")
+	fmt.Fprintln(out, "  Get-Clipboard | iflyterm relay refresh --invite-stdin")
+	fmt.Fprintln(out, "  # macOS:")
+	fmt.Fprintln(out, "  pbpaste | iflyterm relay refresh --invite-stdin")
+	fmt.Fprintln(out, "  # Linux / 通用管道:")
+	_, _ = io.WriteString(out, "  printf '%s\\n' '<邀请码>' | iflyterm relay refresh --invite-stdin\n")
+}
+
+func parseRelayRefreshArgs(args []string, errOut io.Writer) (relayRefreshOptions, int) {
+	if errOut == nil {
+		errOut = io.Discard
+	}
+	var opts relayRefreshOptions
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		val := ""
+		hasEq := false
+		if strings.HasPrefix(arg, "--") {
+			if eq := strings.IndexByte(arg, '='); eq > 0 {
+				val = arg[eq+1:]
+				arg = arg[:eq]
+				hasEq = true
+			}
+		}
+		nextVal := func(flagName string) (string, bool) {
+			var raw string
+			if hasEq {
+				raw = strings.TrimSpace(val)
+			} else {
+				if i+1 >= len(args) {
+					fmt.Fprintf(errOut, "错误：%s 缺少参数值\n", flagName)
+					return "", false
+				}
+				if strings.HasPrefix(args[i+1], "-") {
+					fmt.Fprintf(errOut, "错误：%s 缺少参数值（紧跟参数 %q；如值确实以 '-' 开头请使用 %s=<值>）\n", flagName, sanitizeCLIArgForError(args[i+1]), flagName)
+					return "", false
+				}
+				i++
+				raw = strings.TrimSpace(args[i])
+			}
+			if raw == "" {
+				fmt.Fprintf(errOut, "错误：%s 缺少参数值\n", flagName)
+				return "", false
+			}
+			return raw, true
+		}
+
+		switch arg {
+		case "-h", "--help":
+			if hasEq {
+				fmt.Fprintf(errOut, "错误：%s 不接受等号赋值\n", arg)
+				return relayRefreshOptions{}, 2
+			}
+			opts.ShowHelp = true
+			return opts, 0
+		case "--invite-stdin":
+			if hasEq {
+				printSecretStdinUsageHint(errOut, "iflyterm relay refresh", "--invite-stdin", "邀请码", "--invite")
+				return relayRefreshOptions{}, 2
+			}
+			opts.InviteStdin = true
+		case "--invite":
+			v, ok := nextVal("--invite")
+			if !ok {
+				return relayRefreshOptions{}, 2
+			}
+			opts.InviteCode = v
+		case "--auth-url":
+			v, ok := nextVal("--auth-url")
+			if !ok {
+				return relayRefreshOptions{}, 2
+			}
+			opts.AuthURL = strings.TrimRight(v, "/")
+		default:
+			isPositional := !strings.HasPrefix(args[i], "-")
+			if isPositional {
+				if opts.InviteStdin || hasFlagArg(args[i+1:], "--invite-stdin") {
+					printSecretStdinUsageHint(errOut, "iflyterm relay refresh", "--invite-stdin", "邀请码", "--invite")
+					return relayRefreshOptions{}, 2
+				}
+				fmt.Fprintln(errOut, "错误：relay refresh 不接受位置参数（请勿将邀请码直接作为位置参数传入，运行 iflyterm relay refresh --help 查看用法）")
+				return relayRefreshOptions{}, 2
+			}
+			fmt.Fprintf(errOut, "错误：未知参数: %q（请检查拼写，或运行 iflyterm relay refresh --help 查看可用参数）\n", sanitizeCLIArgForError(args[i]))
+			return relayRefreshOptions{}, 2
+		}
+	}
+	if opts.InviteStdin && opts.InviteCode != "" {
+		fmt.Fprintln(errOut, "错误：--invite 与 --invite-stdin 互斥，请仅指定其中一个。")
+		return relayRefreshOptions{}, 2
+	}
+	return opts, 0
+}
+
+func runRelayRefreshCLI(args []string, out, errOut io.Writer) int {
+	return runRelayRefreshCLIWithIO(args, os.Stdin, isStdinTTY(), out, errOut)
+}
+
+func runRelayRefreshCLIWithIO(args []string, in io.Reader, isTTY bool, out, errOut io.Writer) int {
+	if out == nil {
+		out = os.Stdout
+	}
+	if errOut == nil {
+		errOut = os.Stderr
+	}
+	opts, rc := parseRelayRefreshArgs(args, errOut)
+	if rc != 0 {
+		return rc
+	}
+	if opts.ShowHelp {
+		printRelayRefreshHelp(out)
+		return 0
+	}
+
+	// 先校验本机已登录官方通行证且目标中转地址合法，再读取邀请码或调用认证接口，避免未登录先提示粘贴或非官方地址白烧一次性邀请码
+	cfg, err := loadRelayConfig()
+	if err != nil || !relayproto.IsPassportToken(cfg.RelayToken) {
+		fmt.Fprintln(errOut, "当前未登录官方 ift1 通行证。")
+		return 1
+	}
+	if err := allowPassportForRelayURL(cfg.RelayURL, cfg.RelayToken); err != nil {
+		fmt.Fprintf(errOut, "配置被拒绝: %v（邀请码未被消费）\n", err)
+		return 1
+	}
+	var prevSub, prevTier string
+	if prevFP, perr := relayproto.ParseFullPassport(cfg.RelayToken); perr == nil {
+		prevSub = prevFP.Payload.Sub
+		prevTier = prevFP.Payload.Tier
+	}
+
+	inviteCode := opts.InviteCode
+	if opts.InviteStdin {
+		c, rerr := readSingleLineFromReader(in, errOut, isTTY, "请粘贴邀请码后按回车: ")
+		if rerr != nil {
+			fmt.Fprintf(errOut, "读取邀请码失败: %v\n", rerr)
+			return 1
+		}
+		inviteCode = c
+	}
+
+	effAuthURL := cfg.EffectiveAuthURL()
+	if opts.AuthURL != "" {
+		effAuthURL = opts.AuthURL
+	}
+	cli := newRelayAuthClient(effAuthURL, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	var resp *PassportIssueResp
+	if inviteCode != "" {
+		resp, err = cli.RenewInvite(ctx, cfg.RelayToken, inviteCode)
+	} else {
+		resp, err = cli.RefreshPassport(ctx, cfg.RelayToken)
+		if err != nil {
+			// Fallback to auto-renew if account hasn't been renewed on another device yet
+			if resp2, err2 := cli.AutoRenewPassport(ctx, cfg.RelayToken); err2 == nil {
+				resp, err = resp2, nil
+			}
+		}
+	}
+	cancel()
+	if err != nil {
+		fmt.Fprintf(errOut, "刷新通行证失败: %v\n", err)
+		return 1
+	}
+	if resp == nil || !relayproto.IsPassportToken(resp.Passport) {
+		fmt.Fprintln(errOut, "刷新通行证失败: 服务端未返回有效通行证")
+		return 1
+	}
+	newFP, perr := relayproto.ParseFullPassport(resp.Passport)
+	if perr != nil {
+		fmt.Fprintf(errOut, "刷新通行证失败: 返回通行证格式无效 (%v)\n", perr)
+		return 1
+	}
+	if newFP.Payload.Scope != relayproto.ScopeFull {
+		fmt.Fprintf(errOut, "刷新通行证失败: 返回通行证权限范围无效 (%s)\n", newFP.Payload.Scope)
+		return 1
+	}
+	if time.Now().Unix() >= newFP.Payload.EXP {
+		fmt.Fprintln(errOut, "刷新通行证失败: 服务端返回的通行证已过期")
+		return 1
+	}
+	if prevSub != "" && newFP.Payload.Sub != prevSub {
+		fmt.Fprintf(errOut, "刷新通行证失败: 返回通行证账号不匹配（期望 %s，收到 %s）\n", prevSub, newFP.Payload.Sub)
+		return 1
+	}
+	if verr := verifyPassportIssuerIfDirAvailable(resp.Passport); verr != nil {
+		fmt.Fprintf(errOut, "刷新通行证失败: 发行方签名校验未通过 (%v)\n", verr)
+		return 1
+	}
+
+	cfg.RelayToken = resp.Passport
+	if rc := applyRelayConfigUpdateWithIO(cfg, false, out, errOut); rc != 0 {
+		return rc
+	}
+	expStr := time.Unix(newFP.Payload.EXP, 0).Local().Format("2006-01-02 15:04")
+	if prevSub != "" && prevSub == newFP.Payload.Sub && prevTier != relayproto.TierVIP && newFP.Payload.Tier == relayproto.TierVIP {
+		fmt.Fprintf(out, "[OK] 已原地升级为 VIP（账号=%s, 主机名额不限, 有效期至 %s）\n", newFP.Payload.Sub, expStr)
+		fmt.Fprintln(out, "提示：原配对关系保持不变；其他已登录电脑执行 iflyterm relay refresh、手机端点击「刷新当前通行证」即可同步 VIP。")
+	} else {
+		fmt.Fprintf(out, "[OK] 通行证已更新（账号=%s, 等级=%s, 有效期至 %s）\n", newFP.Payload.Sub, newFP.Payload.Tier, expStr)
+	}
+	return 0
 }

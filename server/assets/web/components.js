@@ -386,7 +386,7 @@ export function renderSidebarHtml(store) {
 
   const matchesRole = it => !activeRoleFilter || (it && it.role && roleFilterKey(it.role) === activeRoleFilter);
   const filterItem = it => matchesRole(it) && (!q || matchesLocalFilter(it, q) || (it.conversation_id && hitByConv.has(it.conversation_id)));
-  const isFoldedAStudio = it => isAStudioItem(it) && !(store.astudioPromoted && it.conversation_id && store.astudioPromoted.has(it.conversation_id));
+  const isFoldedAStudio = it => isAStudioItem(it) && !it.pinned && !(store.astudioPromoted && it.conversation_id && store.astudioPromoted.has(it.conversation_id));
 
   const visAgyTabsAll = agyTabs.filter(filterItem);
   const visAgyTabs = [];

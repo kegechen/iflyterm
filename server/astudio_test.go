@@ -1321,3 +1321,173 @@ func TestMaybeAppendAStudioPeerReplyHint(t *testing.T) {
 		t.Fatalf("expected message already mentioning peer send untouched, got %q", got)
 	}
 }
+
+func TestAStudioLocalEnvDetectionAndLaunchRoute(t *testing.T) {
+	// 1. DisplayName & registry exe value parsing helpers.
+	if !isAStudioDisplayName("AStudio 3.8.7") || !isAStudioDisplayName("Astron Studio") || isAStudioDisplayName("Visual Studio Code") {
+		t.Fatal("unexpected isAStudioDisplayName matching")
+	}
+	if got := extractWindowsExeFromRegValue(`D:\Apps\AStudio\AStudio.exe,0`); !strings.HasSuffix(got, "AStudio.exe") {
+		t.Fatalf("expected AStudio.exe from icon value, got %q", got)
+	}
+	if got := extractWindowsExeFromRegValue(`"D:\Apps\AStudio\Uninstall AStudio.exe" /currentuser`); !strings.HasSuffix(got, "Uninstall AStudio.exe") {
+		t.Fatalf("expected Uninstall AStudio.exe from quoted uninstall value, got %q", got)
+	}
+
+	origDetect := astudioDetectLocalEnvFn
+	origLaunch := astudioLaunchLocalAppFn
+	t.Cleanup(func() {
+		astudioDetectLocalEnvFn = origDetect
+		astudioLaunchLocalAppFn = origLaunch
+	})
+
+	// 2. Not installed & signed out => available=false, can_launch=false, POST /api/astudio/launch => 400.
+	curEnv := astudioLocalEnv{Installed: false, Running: false, ExePath: ""}
+	launchCalls := 0
+	astudioDetectLocalEnvFn = func() astudioLocalEnv { return curEnv }
+	astudioLaunchLocalAppFn = func(exePath string) error {
+		launchCalls++
+		curEnv.Running = true
+		return nil
+	}
+
+	auth := newAStudioAuthStore(filepath.Join(t.TempDir(), "astudio.json"))
+	mgr := newAStudioManager(auth, nil)
+	if mgr.IsAvailable() {
+		t.Fatal("expected IsAvailable=false when not installed and signed out")
+	}
+	st := mgr.Status(context.Background(), true)
+	if st.Available || st.LocalInstalled || st.LocalRunning || st.CanLaunch {
+		t.Fatalf("expected all local/available flags false, got %+v", st)
+	}
+
+	mux := http.NewServeMux()
+	registerAStudioRoutes(mux, func(http.ResponseWriter, *http.Request) bool { return true }, mgr, nil)
+	req400 := httptest.NewRequest(http.MethodPost, "/api/astudio/launch", nil)
+	rec400 := httptest.NewRecorder()
+	mux.ServeHTTP(rec400, req400)
+	if rec400.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when AStudio not installed, got %d (%s)", rec400.Code, rec400.Body.String())
+	}
+
+	// 3. Installed with version < 3.8.6 => available=false, can_launch=false, POST /api/astudio/launch => 400.
+	curEnv = astudioLocalEnv{Installed: true, Running: false, ExePath: `/fake/path/AStudio.exe`, Version: "3.8.5", VersionSupported: false}
+	stOld := mgr.Status(context.Background(), true)
+	if stOld.Available || !stOld.LocalInstalled || stOld.LocalVersionSupported || stOld.CanLaunch || stOld.LocalVersion != "3.8.5" {
+		t.Fatalf("expected outdated 3.8.5 hidden & non-launchable, got %+v", stOld)
+	}
+	reqOld := httptest.NewRequest(http.MethodPost, "/api/astudio/launch", nil)
+	recOld := httptest.NewRecorder()
+	mux.ServeHTTP(recOld, reqOld)
+	if recOld.Code != http.StatusBadRequest || !strings.Contains(recOld.Body.String(), "3.8.6") {
+		t.Fatalf("expected 400 mentioning 3.8.6 for outdated local AStudio, got %d (%s)", recOld.Code, recOld.Body.String())
+	}
+
+	// 4. Installed (>= 3.8.6) but not running => available=true, can_launch=true; POST /api/astudio/launch starts app & never leaks exePath.
+	curEnv = astudioLocalEnv{Installed: true, Running: false, ExePath: `/fake/path/AStudio.exe`, Version: "3.8.6", VersionSupported: true}
+	st2 := mgr.Status(context.Background(), true)
+	if !st2.Available || !st2.LocalInstalled || st2.LocalRunning || !st2.CanLaunch || !st2.LocalVersionSupported {
+		t.Fatalf("expected available+installed+can_launch when stopped on 3.8.6, got %+v", st2)
+	}
+	reqLaunch := httptest.NewRequest(http.MethodPost, "/api/astudio/launch", nil)
+	recLaunch := httptest.NewRecorder()
+	mux.ServeHTTP(recLaunch, reqLaunch)
+	if recLaunch.Code != http.StatusOK {
+		t.Fatalf("expected 200 on launch, got %d (%s)", recLaunch.Code, recLaunch.Body.String())
+	}
+	if launchCalls != 1 {
+		t.Fatalf("expected 1 launch call, got %d", launchCalls)
+	}
+	if strings.Contains(recLaunch.Body.String(), "/fake/path") {
+		t.Fatalf("launch response must not leak local exe path: %s", recLaunch.Body.String())
+	}
+	// Second launch call while already running must be idempotent (0 extra launches).
+	reqLaunch2 := httptest.NewRequest(http.MethodPost, "/api/astudio/launch", nil)
+	recLaunch2 := httptest.NewRecorder()
+	mux.ServeHTTP(recLaunch2, reqLaunch2)
+	if recLaunch2.Code != http.StatusOK || launchCalls != 1 {
+		t.Fatalf("expected idempotent launch when running, code=%d calls=%d", recLaunch2.Code, launchCalls)
+	}
+
+	// 4. Signed-in cross-machine user (local not installed) must still see available=true.
+	curEnv = astudioLocalEnv{Installed: false, Running: false, ExePath: ""}
+	mgr.LocalEnv(true)
+	now := time.Now()
+	jwt := makeTestHS256JWT("uid-remote", now.Unix()-10, now.Unix()+3600)
+	if err := auth.SetDirectBearer(jwt, "device-remote-1"); err != nil {
+		t.Fatalf("SetDirectBearer failed: %v", err)
+	}
+	if !mgr.IsAvailable() {
+		t.Fatal("expected IsAvailable=true when signed in even if local AStudio not installed")
+	}
+	st3 := mgr.Status(context.Background(), false)
+	if !st3.Available || st3.LocalInstalled || st3.CanLaunch {
+		t.Fatalf("expected available=true, local_installed=false, can_launch=false for remote-only binding, got %+v", st3)
+	}
+}
+
+func TestAStudioSafeWindowsPathAndStaleConnGenIsolation(t *testing.T) {
+	// 1. Safe local Windows exe path validation rejects UNC, relative, traversal, and non-AStudio binaries.
+	if !isSafeLocalWindowsExePath(`D:\Program Files\AStudio\AStudio.exe`) ||
+		!isSafeLocalWindowsExePath(`C:/Apps/AStudio/astudio.exe`) {
+		t.Fatal("expected valid drive-letter AStudio.exe paths accepted")
+	}
+	for _, bad := range []string{
+		`\\attacker\share\AStudio.exe`,
+		`//attacker/share/AStudio.exe`,
+		`.\AStudio.exe`,
+		`AStudio.exe`,
+		`C:\Apps\..\AStudio\AStudio.exe`,
+		`C:\Windows\System32\cmd.exe`,
+		``,
+	} {
+		if isSafeLocalWindowsExePath(bad) {
+			t.Fatalf("expected unsafe path rejected: %q", bad)
+		}
+	}
+
+	// 2. Stale WS session.* notifications after Reconnect(true) must NOT resurrect ghost sessions.
+	auth := newAStudioAuthStore(filepath.Join(t.TempDir(), "astudio.json"))
+	mgr := newAStudioManager(auth, nil)
+	mgr.mu.Lock()
+	mgr.connGen = 2
+	mgr.mu.Unlock()
+
+	staleGen := uint64(1)
+	mgr.applySessionSnapshot(staleGen, json.RawMessage(`{"session_id":"ghost-1","snapshot":{}}`))
+	mgr.applySessionSyncState(staleGen, json.RawMessage(`{"session_id":"ghost-2","state":{}}`))
+	mgr.applySessionFrames(staleGen, json.RawMessage(`{"session_id":"ghost-3","message_id":"m1","turn_id":"t1","frames":[{"sequence":1,"event":{"type":"delta","text":"hi"}}]}`))
+	mgr.applySessionEvent(staleGen, json.RawMessage(`{"session_id":"ghost-4","event":{"type":"turn.completed","turn_id":"t1"}}`))
+
+	mgr.mu.RLock()
+	ghostCount := len(mgr.sessions)
+	mgr.mu.RUnlock()
+	if ghostCount != 0 {
+		t.Fatalf("expected 0 ghost sessions from stale connGen notifications, got %d", ghostCount)
+	}
+
+	// 3. Redaction strips sso_sessionid and bare JWTs.
+	sampleJWT := makeTestHS256JWT("uid-leak", time.Now().Unix()-10, time.Now().Unix()+3600)
+	sanitized := sanitizeAStudioErrorText("cookie sso_sessionid=secret123 jwt=" + sampleJWT)
+	if strings.Contains(sanitized, "secret123") || strings.Contains(sanitized, sampleJWT) {
+		t.Fatalf("expected sso_sessionid and bare JWT redacted, got %q", sanitized)
+	}
+	if _, err := parseAStudioDeviceID("http://evil.example.com/r/device-123"); err == nil {
+		t.Fatal("expected non-astudio/non-https URL rejected by parseAStudioDeviceID")
+	}
+
+	// 4. Version gate: >= 3.8.6 (inclusive).
+	for _, okVer := range []string{"3.8.6", "3.8.6.27", "3.8.7", "3.9.0", "4.0.0", "AStudio 3.8.6", "v3.10.1"} {
+		if !isAStudioVersionSupported(okVer) {
+			t.Fatalf("expected version %q supported (>= 3.8.6)", okVer)
+		}
+	}
+	for _, badVer := range []string{"", "3.8.5", "3.8.5.99", "3.7.9", "2.9.9", "AStudio 3.8.5", "invalid"} {
+		if isAStudioVersionSupported(badVer) {
+			t.Fatalf("expected version %q rejected (< 3.8.6)", badVer)
+		}
+	}
+	if compareAStudioSemver("3.8.7", "3.8.6") <= 0 || compareAStudioSemver("3.8.6", "3.8.6.27") != 0 || compareAStudioSemver("3.8.5", "3.8.6") >= 0 {
+		t.Fatal("unexpected compareAStudioSemver ordering")
+	}
+}

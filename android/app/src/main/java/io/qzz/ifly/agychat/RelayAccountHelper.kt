@@ -546,8 +546,27 @@ object RelayAccountHelper {
                                     }
                                 }
                             },
-                            ThemeHelper.SheetAction("使用邀请码续期 / 兑换", "输入 IFT-xxxx 邀请码领取或延长有效期") {
-                                showRedeemInviteDialog(activity, if (latestAccount.sub.startsWith("inv:")) latestAccount.sub else null)
+                            when {
+                                latestAccount.sub.startsWith("inv:") -> {
+                                    ThemeHelper.SheetAction("使用邀请码续期 / 升级", "输入 IFT-xxxx 邀请码延长有效期或升级 VIP") {
+                                        showRedeemInviteDialog(activity, latestAccount.sub, prevTier = latestAccount.tier)
+                                    }
+                                }
+                                latestAccount.sub.startsWith("gh:") && latestAccount.tier != "vip" -> {
+                                    ThemeHelper.SheetAction("使用 VIP 邀请码原地升级", "保留当前账号，已配对电脑无需重新配对") {
+                                        showRedeemInviteDialog(activity, latestAccount.sub, prevTier = latestAccount.tier)
+                                    }
+                                }
+                                latestAccount.sub.startsWith("gh:") -> {
+                                    ThemeHelper.SheetAction("使用 VIP 邀请码续期", "如通过 VIP 邀请码升级，可输入新 VIP 码延长有效期") {
+                                        showRedeemInviteDialog(activity, latestAccount.sub, prevTier = latestAccount.tier)
+                                    }
+                                }
+                                else -> {
+                                    ThemeHelper.SheetAction("兑换新邀请码（添加独立账号）", "输入 IFT-xxxx 邀请码作为独立账号加入列表") {
+                                        showRedeemInviteDialog(activity, null)
+                                    }
+                                }
                             },
                             ThemeHelper.SheetAction("输入电脑授权码批准登录", "手动输入新电脑终端显示的 XXXX-YYYY 授权码") {
                                 showManualApproveCodeDialog(activity, latestAccount)
@@ -559,6 +578,14 @@ object RelayAccountHelper {
                                 confirmRemoveOfficialAccount(activity, latestAccount.sub)
                             }
                         )
+                        if (latestAccount.sub.startsWith("gh:")) {
+                            actions.add(
+                                2,
+                                ThemeHelper.SheetAction("兑换新邀请码（添加独立账号）", "输入 IFT-xxxx 邀请码作为独立账号加入列表") {
+                                    showRedeemInviteDialog(activity, null)
+                                }
+                            )
+                        }
                         if (latestAllAccounts.size > 1) {
                             actions.add(
                                 ThemeHelper.SheetAction("切换查看其他账号", "当前已保存 ${latestAllAccounts.size} 个官方账号") {
@@ -590,33 +617,59 @@ object RelayAccountHelper {
         }
     }
 
-    private fun showRedeemInviteDialog(activity: Activity, renewSub: String?) {
+    private fun showRedeemInviteDialog(activity: Activity, renewSub: String?, prevTier: String = "") {
         if (!isAlive(activity)) return
-        val title = if (renewSub != null) "输入新邀请码续期" else "兑换官方中转邀请码"
-        val subtitle = if (renewSub != null) "续期账号：$renewSub" else "输入作者发放的邀请码领取通行证"
+        val isGitHub = renewSub != null && renewSub.startsWith("gh:")
+        val isGitHubUpgrade = isGitHub && prevTier != "vip"
+        val isGitHubVipRenew = isGitHub && prevTier == "vip"
+        val title = when {
+            isGitHubUpgrade -> "使用 VIP 邀请码原地升级"
+            isGitHubVipRenew -> "使用 VIP 邀请码续期"
+            renewSub != null -> "输入新邀请码续期 / 升级"
+            else -> "兑换官方中转邀请码"
+        }
+        val subtitle = when {
+            isGitHub -> "原账号：$renewSub（已配对主机无需重新配对）"
+            renewSub != null -> "原账号：$renewSub"
+            else -> "输入作者发放的邀请码领取通行证"
+        }
+        val positiveText = when {
+            isGitHubUpgrade -> "立即升级"
+            isGitHubVipRenew -> "立即续期"
+            renewSub != null -> "立即提交"
+            else -> "立即兑换"
+        }
         ThemeHelper.showInputSheet(
             context = activity,
             title = title,
             subtitle = subtitle,
             fields = listOf(
                 ThemeHelper.SheetInputField(
-                    label = "邀请码",
+                    label = if (isGitHub) "VIP 邀请码" else "邀请码",
                     hint = "IFT-XXXX-XXXX-XXXX-XXXX",
                     singleLine = true
                 )
             ),
-            positiveText = "立即兑换",
+            positiveText = positiveText,
             negativeText = "取消"
         ) { values ->
             val code = values.firstOrNull()?.trim().orEmpty()
             if (code.isEmpty()) return@showInputSheet
+            if (!quotaOpInFlight.compareAndSet(false, true)) {
+                Toast.makeText(activity, "正在处理中，请稍候…", Toast.LENGTH_SHORT).show()
+                return@showInputSheet
+            }
             val stateDir = AgyChatApp.instance.getRelayStateDir().absolutePath
             Toast.makeText(activity, "正在提交邀请码...", Toast.LENGTH_SHORT).show()
             ioExec.execute {
-                val res = if (renewSub != null) {
-                    RelayAccountStore.renewAccountWithInvite(stateDir, renewSub, code)
-                } else {
-                    RelayAccountStore.redeemInviteCode(stateDir, code)
+                val res = try {
+                    if (renewSub != null) {
+                        RelayAccountStore.renewAccountWithInvite(stateDir, renewSub, code)
+                    } else {
+                        RelayAccountStore.redeemInviteCode(stateDir, code)
+                    }
+                } finally {
+                    quotaOpInFlight.set(false)
                 }
                 if (res.ok && res.account != null) {
                     hotUpdateActiveRelayToken(res.account)
@@ -624,11 +677,28 @@ object RelayAccountHelper {
                 activity.runOnUiThread {
                     if (!isAlive(activity)) return@runOnUiThread
                     if (res.ok && res.account != null) {
-                        Toast.makeText(activity, "成功！账号 ${res.account.sub} (${res.account.tier})", Toast.LENGTH_LONG).show()
+                        val successMsg = when {
+                            renewSub != null && prevTier != "vip" && res.account.tier == "vip" ->
+                                "已原地升级为 VIP！账号 ${res.account.sub}（电脑端刷新即可同步）"
+                            renewSub != null && res.account.tier == "vip" ->
+                                "VIP 通行证已续期！账号 ${res.account.sub}（其他端刷新即可同步）"
+                            else ->
+                                "成功！账号 ${res.account.sub} (${res.account.tier})"
+                        }
+                        Toast.makeText(activity, successMsg, Toast.LENGTH_LONG).show()
+                        if (renewSub != null) {
+                            loadAndShowAccountQuota(activity, res.account, RelayAccountStore.listAccounts())
+                        }
                     } else {
+                        val failTitle = when {
+                            isGitHubUpgrade -> "VIP 升级失败"
+                            isGitHubVipRenew -> "VIP 续期失败"
+                            renewSub != null -> "邀请码续期失败"
+                            else -> "邀请码兑换失败"
+                        }
                         ThemeHelper.showConfirmSheet(
                             context = activity,
-                            title = "邀请码无效",
+                            title = failTitle,
                             message = res.error.ifBlank { "兑换失败" },
                             positiveText = "确定",
                             negativeText = null,
