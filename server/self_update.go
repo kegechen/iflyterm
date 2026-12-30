@@ -2470,7 +2470,7 @@ func runVersionCLI() int {
 		}
 		fmt.Printf("已冻结问题版本: %s（运行 iflyterm upgrade --unfreeze all 可解冻）\n", strings.Join(list, "; "))
 	}
-	if guardSt.LastRollback != nil {
+	if guardSt.LastRollback != nil && !isLastRollbackStale(guardSt.LastRollback, ver) {
 		fmt.Printf("最近一次自动/手动回退: %s -> %s (%s)\n", guardSt.LastRollback.FromVersion, guardSt.LastRollback.ToVersion, guardSt.LastRollback.Reason)
 	}
 	return 0

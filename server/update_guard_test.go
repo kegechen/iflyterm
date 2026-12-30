@@ -407,3 +407,160 @@ func TestSmokeTestStrictFirstLineAndUserCommandErrors(t *testing.T) {
 		t.Fatalf("expected missing explicit cwd to be classified as user error")
 	}
 }
+
+func TestIsLastRollbackStale(t *testing.T) {
+	cases := []struct {
+		name   string
+		rb     *rollbackRecord
+		curVer string
+		want   bool
+	}{
+		{name: "nil record", rb: nil, curVer: "v1.0.0", want: false},
+		{name: "empty toVersion", rb: &rollbackRecord{FromVersion: "v0.9.0", ToVersion: ""}, curVer: "v1.0.0", want: false},
+		{name: "empty curVer", rb: &rollbackRecord{FromVersion: "v0.9.0", ToVersion: "v0.8.9"}, curVer: "", want: false},
+		{name: "exact match", rb: &rollbackRecord{ToVersion: "v0.9.0"}, curVer: "v0.9.0", want: false},
+		{name: "missing v prefix matches", rb: &rollbackRecord{ToVersion: "v0.9.0"}, curVer: "0.9.0", want: false},
+		{name: "uppercase V prerelease matches", rb: &rollbackRecord{ToVersion: "v0.9.0-voicebeta-f95f181"}, curVer: "V0.9.0-voicebeta-f95f181", want: false},
+		{name: "prerelease vs release is stale", rb: &rollbackRecord{ToVersion: "v0.9.0-rc.1"}, curVer: "v0.9.0", want: true},
+		{name: "newer version is stale", rb: &rollbackRecord{ToVersion: "v0.9.0-voicebeta-f95f181"}, curVer: "v1.0.0-voice", want: true},
+		{name: "dev matches dev", rb: &rollbackRecord{ToVersion: "dev"}, curVer: "dev", want: false},
+		{name: "release vs dev is stale", rb: &rollbackRecord{ToVersion: "v0.9.0"}, curVer: "dev", want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isLastRollbackStale(tc.rb, tc.curVer); got != tc.want {
+				t.Fatalf("isLastRollbackStale(%+v, %q) = %v, want %v", tc.rb, tc.curVer, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestStaleLastRollbackAutoClearedAndSuppressed(t *testing.T) {
+	_, _ = setupGuardTestEnv(t)
+	origStartedAt := guardProcessStartedAt
+	t.Cleanup(func() { guardProcessStartedAt = origStartedAt })
+
+	rollbackAt := time.Now().UTC().Add(-2 * time.Minute)
+	guardProcessStartedAt = rollbackAt.Add(30 * time.Second)
+	seedRollback := func() {
+		saveGuardStateLocked(updateGuardState{
+			FrozenVersions: map[string]frozenVersionInfo{
+				"v0.9.0": {Version: "v0.9.0", Reason: "用户手动执行回退", FrozenAt: rollbackAt},
+			},
+			LastRollback: &rollbackRecord{
+				FromVersion: "v0.9.0",
+				ToVersion:   "v0.9.0-voicebeta-f95f181",
+				Reason:      "用户手动执行回退",
+				At:          rollbackAt,
+			},
+		})
+	}
+
+	// 1. Running on the rollback target version -> API still reports LastRollback and healthy check keeps it.
+	seedRollback()
+	buildVersion = "v0.9.0-voicebeta-f95f181"
+	_, frozen, rb := serverGuardSummaryForAPI()
+	if len(frozen) != 1 || frozen[0] != "v0.9.0" {
+		t.Fatalf("expected v0.9.0 frozen, got %v", frozen)
+	}
+	if rb == nil || rb.FromVersion != "v0.9.0" || rb.ToVersion != "v0.9.0-voicebeta-f95f181" {
+		t.Fatalf("expected active LastRollback while running on ToVersion, got %+v", rb)
+	}
+	confirmCurrentVersionHealthy()
+	if st := loadGuardState(); st.LastRollback == nil {
+		t.Fatalf("expected LastRollback preserved while still running on ToVersion")
+	}
+
+	// 2. P1 regression: a frozen version or a legacy process started BEFORE the rollback MUST NOT clear LastRollback.
+	buildVersion = "v0.9.0"
+	confirmCurrentVersionHealthy()
+	if st := loadGuardState(); st.LastRollback == nil {
+		t.Fatalf("frozen version must not clear LastRollback")
+	}
+
+	buildVersion = "v0.8.8"
+	guardProcessStartedAt = rollbackAt.Add(-1 * time.Minute)
+	confirmCurrentVersionHealthy()
+	if st := loadGuardState(); st.LastRollback == nil {
+		t.Fatalf("legacy process started before rollback must not clear LastRollback")
+	}
+
+	// 3. Process started AFTER rollback on a newer non-frozen version -> API suppresses stale LastRollback immediately,
+	//    and confirmCurrentVersionHealthy clears LastRollback while preserving unrelated FrozenVersions / PendingTrial.
+	guardProcessStartedAt = rollbackAt.Add(30 * time.Second)
+	saveGuardStateLocked(updateGuardState{
+		PendingTrial: &upgradeTrialState{Version: "v1.0.1", PreviousVersion: "v1.0.0-voice", StartedAt: rollbackAt},
+		FrozenVersions: map[string]frozenVersionInfo{
+			"v0.9.0": {Version: "v0.9.0", Reason: "用户手动执行回退", FrozenAt: rollbackAt},
+		},
+		LastRollback: &rollbackRecord{
+			FromVersion: "v0.9.0",
+			ToVersion:   "v0.9.0-voicebeta-f95f181",
+			Reason:      "用户手动执行回退",
+			At:          rollbackAt,
+		},
+	})
+	buildVersion = "v1.0.0-voice"
+	_, _, rb = serverGuardSummaryForAPI()
+	if rb != nil {
+		t.Fatalf("expected stale LastRollback suppressed on new version v1.0.0-voice, got %+v", rb)
+	}
+	confirmCurrentVersionHealthy()
+	if st := loadGuardState(); st.LastRollback != nil || len(st.FrozenVersions) != 1 || st.PendingTrial == nil {
+		t.Fatalf("expected only stale LastRollback cleared while preserving FrozenVersions & other PendingTrial, got %+v", st)
+	}
+
+	// 4. Simultaneous PendingTrial for current version + stale LastRollback -> both cleared on healthy confirmation.
+	saveGuardStateLocked(updateGuardState{
+		PendingTrial: &upgradeTrialState{Version: "v1.0.0-voice", PreviousVersion: "v0.9.0-voicebeta-f95f181", StartedAt: rollbackAt},
+		LastRollback: &rollbackRecord{FromVersion: "v0.9.0", ToVersion: "v0.9.0-voicebeta-f95f181", At: rollbackAt},
+	})
+	confirmCurrentVersionHealthy()
+	if st := loadGuardState(); st.PendingTrial != nil || st.LastRollback != nil {
+		t.Fatalf("expected both PendingTrial and stale LastRollback cleared, got %+v", st)
+	}
+
+	// 5. `unfreeze all` and `unfreeze ""` clear both FrozenVersions and LastRollback even while still on ToVersion.
+	for _, arg := range []string{"all", ""} {
+		seedRollback()
+		buildVersion = "v0.9.0-voicebeta-f95f181"
+		if rc := unfreezeVersionsCLI(arg); rc != 0 {
+			t.Fatalf("unfreeze %q failed: rc=%d", arg, rc)
+		}
+		if st := loadGuardState(); len(st.FrozenVersions) != 0 || st.LastRollback != nil {
+			t.Fatalf("expected unfreeze %q to clear frozen & LastRollback, got %+v", arg, st)
+		}
+	}
+
+	// 6. `unfreeze <from_version>` clears matching LastRollback (including when FrozenVersions is nil and without 'v' prefix).
+	saveGuardStateLocked(updateGuardState{
+		LastRollback: &rollbackRecord{FromVersion: "v0.9.0", ToVersion: "v0.9.0-voicebeta-f95f181", At: rollbackAt},
+	})
+	if rc := unfreezeVersionsCLI("0.9.0"); rc != 0 {
+		t.Fatalf("unfreeze 0.9.0 failed: rc=%d", rc)
+	}
+	if st := loadGuardState(); st.LastRollback != nil {
+		t.Fatalf("expected unfreeze 0.9.0 with nil FrozenVersions to clear matching LastRollback, got %+v", st)
+	}
+
+	// 7. Unfreezing an unrelated version or unknown version preserves LastRollback.
+	saveGuardStateLocked(updateGuardState{
+		FrozenVersions: map[string]frozenVersionInfo{
+			"v0.9.0": {Version: "v0.9.0", Reason: "rb", FrozenAt: rollbackAt},
+			"v0.9.1": {Version: "v0.9.1", Reason: "other", FrozenAt: rollbackAt},
+		},
+		LastRollback: &rollbackRecord{FromVersion: "v0.9.0", ToVersion: "v0.9.0-voicebeta-f95f181", At: rollbackAt},
+	})
+	if rc := unfreezeVersionsCLI("v0.9.1"); rc != 0 {
+		t.Fatalf("unfreeze v0.9.1 failed: rc=%d", rc)
+	}
+	if st := loadGuardState(); st.LastRollback == nil || len(st.FrozenVersions) != 1 {
+		t.Fatalf("expected unfreeze v0.9.1 to keep LastRollback and v0.9.0 freeze, got %+v", st)
+	}
+	if rc := unfreezeVersionsCLI("v9.9.9"); rc != 0 {
+		t.Fatalf("unfreeze unknown failed: rc=%d", rc)
+	}
+	if st := loadGuardState(); st.LastRollback == nil {
+		t.Fatalf("expected unfreeze unknown version to preserve LastRollback")
+	}
+}
