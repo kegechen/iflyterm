@@ -408,7 +408,6 @@ func (s *astudioAuthStore) Logout() error {
 	s.authEpoch++
 	s.state = astudioAuthDisk{
 		ClientRandomID: s.state.ClientRandomID,
-		TargetDeviceID: s.state.TargetDeviceID,
 	}
 	return s.persistLocked()
 }
