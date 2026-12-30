@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -636,9 +637,12 @@ func TestAStudioErrorSanitization(t *testing.T) {
 		t.Fatalf("expected path preserved in sanitized error, got %q", msg)
 	}
 
-	textSan := sanitizeAStudioErrorText("failed url?authorization=SECRET1&route_token=SECRET2 ok")
-	if strings.Contains(textSan, "SECRET1") || strings.Contains(textSan, "SECRET2") {
+	textSan := sanitizeAStudioErrorText("failed url?authorization=SECRET1&route_token=SECRET2 Header: Bearer eyJhbGciOiJIUzI1NiJ9.secret.sig ok")
+	if strings.Contains(textSan, "SECRET1") || strings.Contains(textSan, "SECRET2") || strings.Contains(textSan, "eyJhbGciOiJIUzI1NiJ9") {
 		t.Fatalf("sanitizeAStudioErrorText leaked secrets: %q", textSan)
+	}
+	if !strings.Contains(textSan, "Bearer [REDACTED]") {
+		t.Fatalf("expected Bearer token redaction, got %q", textSan)
 	}
 }
 
@@ -1075,7 +1079,8 @@ func TestAStudioSettingsWireFlexibility(t *testing.T) {
 }
 
 func TestAStudioLogoutClearsTargetDevice(t *testing.T) {
-	store := newAStudioAuthStore(filepath.Join(t.TempDir(), "astudio-auth.json"))
+	path := filepath.Join(t.TempDir(), "astudio-auth.json")
+	store := newAStudioAuthStore(path)
 	jwt := makeTestHS256JWT("u-logout", time.Now().Unix(), time.Now().Add(time.Hour).Unix())
 	if err := store.SetDirectBearer(jwt, "https://astudio.xf-yun.com/r/device-logout-test-01/"); err != nil {
 		t.Fatalf("SetDirectBearer failed: %v", err)
@@ -1088,5 +1093,197 @@ func TestAStudioLogoutClearsTargetDevice(t *testing.T) {
 	}
 	if store.IsSignedIn() || store.TargetDeviceID() != "" {
 		t.Fatalf("expected Logout to clear credentials and target device, got signed=%v target=%q", store.IsSignedIn(), store.TargetDeviceID())
+	}
+	reloaded := newAStudioAuthStore(path)
+	if reloaded.IsSignedIn() || reloaded.TargetDeviceID() != "" {
+		t.Fatalf("expected persisted Logout to clear credentials and target device, got signed=%v target=%q", reloaded.IsSignedIn(), reloaded.TargetDeviceID())
+	}
+}
+
+func TestAStudioEnsureSessionLoadedSingleFlightAndConnGen(t *testing.T) {
+	var subCalls int
+	var mu sync.Mutex
+	blockSub := make(chan struct{})
+	firstSubStarted := make(chan struct{}, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "")
+		writeJSON := func(v any) {
+			b, _ := json.Marshal(v)
+			_ = conn.Write(r.Context(), websocket.MessageText, b)
+		}
+		writeJSON(map[string]any{
+			"jsonrpc": "2.0",
+			"method":  "device.status",
+			"params":  map[string]any{"target_device_id": "device-sf-01", "online": true},
+		})
+		for {
+			_, raw, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID     string         `json:"id"`
+				Method string         `json:"method"`
+				Params map[string]any `json:"params"`
+			}
+			if json.Unmarshal(raw, &req) != nil {
+				continue
+			}
+			switch req.Method {
+			case "session.subscribe":
+				mu.Lock()
+				subCalls++
+				c := subCalls
+				mu.Unlock()
+				if c == 1 {
+					select {
+					case firstSubStarted <- struct{}{}:
+					default:
+					}
+					<-blockSub
+				}
+				writeJSON(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result":  map[string]any{"subscription_id": fmt.Sprintf("sub-%d", c)},
+				})
+			case "turn.list":
+				writeJSON(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result":  map[string]any{"turns": []map[string]any{{"turn_id": "t1", "state": "completed"}}},
+				})
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	ws, online, err := dialAStudioWSClient(ctx, wsURL, "device-sf-01", nil, nil)
+	if err != nil || !online {
+		t.Fatalf("dial failed: online=%v err=%v", online, err)
+	}
+	defer ws.Close()
+
+	mgr := newAStudioManager(newAStudioAuthStore(filepath.Join(t.TempDir(), "auth.json")), nil)
+	mgr.mu.Lock()
+	mgr.ws = ws
+	mgr.connected = true
+	mgr.desktopOnline = true
+	mgr.connGen = 1
+	mgr.mu.Unlock()
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- mgr.EnsureSessionLoaded(ctx, "thread-sf-1")
+		}()
+	}
+	<-firstSubStarted
+	time.Sleep(40 * time.Millisecond)
+	close(blockSub)
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		if e != nil {
+			t.Fatalf("EnsureSessionLoaded failed: %v", e)
+		}
+	}
+	mu.Lock()
+	gotCalls := subCalls
+	mu.Unlock()
+	if gotCalls != 1 {
+		t.Fatalf("expected single-flight session.subscribe to call once, got %d", gotCalls)
+	}
+
+	// Simulate reconnect (connGen bump) while a subscribe is in flight: stale SubscriptionID must not be stored.
+	blockSub2 := make(chan struct{})
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "")
+		writeJSON := func(v any) {
+			b, _ := json.Marshal(v)
+			_ = conn.Write(r.Context(), websocket.MessageText, b)
+		}
+		writeJSON(map[string]any{
+			"jsonrpc": "2.0",
+			"method":  "device.status",
+			"params":  map[string]any{"target_device_id": "device-sf-01", "online": true},
+		})
+		for {
+			_, raw, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID     string `json:"id"`
+				Method string `json:"method"`
+			}
+			if json.Unmarshal(raw, &req) != nil {
+				continue
+			}
+			if req.Method == "session.subscribe" {
+				<-blockSub2
+				writeJSON(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result":  map[string]any{"subscription_id": "sub-stale"},
+				})
+			} else if req.Method == "turn.list" {
+				writeJSON(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result":  map[string]any{"turns": []any{}},
+				})
+			}
+		}
+	}))
+	defer srv2.Close()
+
+	ws2, online2, err := dialAStudioWSClient(ctx, "ws"+strings.TrimPrefix(srv2.URL, "http"), "device-sf-01", nil, nil)
+	if err != nil || !online2 {
+		t.Fatalf("dial2 failed: online=%v err=%v", online2, err)
+	}
+	defer ws2.Close()
+
+	mgr.mu.Lock()
+	mgr.ws = ws2
+	mgr.connGen = 2
+	mgr.mu.Unlock()
+
+	doneStale := make(chan error, 1)
+	go func() {
+		doneStale <- mgr.EnsureSessionLoaded(ctx, "thread-stale-1")
+	}()
+	time.Sleep(40 * time.Millisecond)
+	mgr.mu.Lock()
+	mgr.connGen = 3 // simulate reconnect generation change before subscribe response returns
+	mgr.mu.Unlock()
+	close(blockSub2)
+	_ = <-doneStale
+
+	mgr.mu.RLock()
+	sc := mgr.sessions["thread-stale-1"]
+	staleSub := ""
+	if sc != nil {
+		staleSub = sc.SubscriptionID
+	}
+	mgr.mu.RUnlock()
+	if staleSub != "" {
+		t.Fatalf("expected stale SubscriptionID not to be stored after connGen bump, got %q", staleSub)
 	}
 }

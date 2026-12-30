@@ -147,6 +147,7 @@ type astudioManager struct {
 	sessionByPID      map[uint32]string               // virtual PID -> raw session_id
 	catalogRefreshing bool
 	turnRefreshing    map[string]bool
+	subscribing       map[string]chan struct{}
 	globalRev         uint64
 	reauthHalted      bool
 }
@@ -165,6 +166,7 @@ func newAStudioManager(auth *astudioAuthStore, onNotify func()) *astudioManager 
 		pidBySession:   make(map[string]uint32),
 		sessionByPID:   make(map[uint32]string),
 		turnRefreshing: make(map[string]bool),
+		subscribing:    make(map[string]chan struct{}),
 	}
 }
 
@@ -542,12 +544,17 @@ func (m *astudioManager) runSingleConnection(rootCtx context.Context, gen uint64
 }
 
 func (m *astudioManager) activeWS() (*astudioWSClient, bool) {
+	ws, online, _ := m.activeWSWithGen()
+	return ws, online
+}
+
+func (m *astudioManager) activeWSWithGen() (*astudioWSClient, bool, uint64) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if m.ws == nil || m.ws.IsClosed() {
-		return nil, false
+		return nil, false, m.connGen
 	}
-	return m.ws, m.desktopOnline
+	return m.ws, m.desktopOnline, m.connGen
 }
 
 func (m *astudioManager) RefreshCatalog(ctx context.Context) error {
@@ -691,44 +698,79 @@ func (m *astudioManager) EnsureSessionLoaded(ctx context.Context, rawID string) 
 	if rawID == "" {
 		return errors.New("empty AStudio session id")
 	}
-	ws, online := m.activeWS()
 
-	m.mu.Lock()
-	sc := m.sessions[rawID]
-	if sc == nil {
-		sc = &astudioSessionCache{
-			Summary: astudioSessionSummaryWire{ID: rawID},
-			Replies: make(map[string]*astudioReplyStreamState),
-		}
-		m.sessions[rawID] = sc
-	}
-	sc.LastAccessed = time.Now()
-	alreadySub := sc.SubscriptionID != ""
-	hasTurns := len(sc.Turns) > 0
-	m.virtualPIDForSessionLocked(rawID)
-	m.mu.Unlock()
+	ws, online, gen := m.activeWSWithGen()
+	var hasTurns bool
 
-	if ws == nil || !online {
-		if hasTurns {
-			return nil
-		}
-		return errors.New("AStudio desktop is offline")
-	}
-
-	if !alreadySub {
-		m.evictExcessSubscriptions(ctx, ws, rawID)
-		var subResp struct {
-			SubscriptionID string `json:"subscription_id"`
-		}
-		if err := ws.Call(ctx, "session.subscribe", map[string]any{"session_id": rawID}, &subResp); err == nil && strings.TrimSpace(subResp.SubscriptionID) != "" {
-			m.mu.Lock()
-			if cur := m.sessions[rawID]; cur != nil {
-				cur.SubscriptionID = strings.TrimSpace(subResp.SubscriptionID)
-				cur.SubscribedAt = time.Now()
-				m.subToSession[cur.SubscriptionID] = rawID
+	for {
+		m.mu.Lock()
+		sc := m.sessions[rawID]
+		if sc == nil {
+			sc = &astudioSessionCache{
+				Summary: astudioSessionSummaryWire{ID: rawID},
+				Replies: make(map[string]*astudioReplyStreamState),
 			}
-			m.mu.Unlock()
+			m.sessions[rawID] = sc
 		}
+		sc.LastAccessed = time.Now()
+		alreadySub := sc.SubscriptionID != ""
+		hasTurns = len(sc.Turns) > 0
+		m.virtualPIDForSessionLocked(rawID)
+
+		if ws == nil || !online {
+			m.mu.Unlock()
+			if hasTurns {
+				return nil
+			}
+			return errors.New("AStudio desktop is offline")
+		}
+		if alreadySub {
+			m.mu.Unlock()
+			break
+		}
+		if waitCh, busy := m.subscribing[rawID]; busy {
+			m.mu.Unlock()
+			select {
+			case <-waitCh:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			ws, online, gen = m.activeWSWithGen()
+			continue
+		}
+		subDone := make(chan struct{})
+		m.subscribing[rawID] = subDone
+		m.mu.Unlock()
+
+		func() {
+			defer func() {
+				m.mu.Lock()
+				if m.subscribing[rawID] == subDone {
+					delete(m.subscribing, rawID)
+				}
+				m.mu.Unlock()
+				close(subDone)
+			}()
+			m.evictExcessSubscriptions(ctx, ws, rawID)
+			var subResp struct {
+				SubscriptionID string `json:"subscription_id"`
+			}
+			if err := ws.Call(ctx, "session.subscribe", map[string]any{"session_id": rawID}, &subResp); err == nil {
+				subID := strings.TrimSpace(subResp.SubscriptionID)
+				if subID != "" {
+					m.mu.Lock()
+					if m.connGen == gen && m.ws == ws {
+						if cur := m.sessions[rawID]; cur != nil {
+							cur.SubscriptionID = subID
+							cur.SubscribedAt = time.Now()
+							m.subToSession[subID] = rawID
+						}
+					}
+					m.mu.Unlock()
+				}
+			}
+		}()
+		break
 	}
 
 	if !hasTurns {
@@ -1839,6 +1881,13 @@ func (m *astudioManager) SendMessage(ctx context.Context, rawID, projectID, text
 	if text == "" {
 		return "", errors.New("empty message text")
 	}
+	rawID = strings.TrimSpace(rawID)
+	if rawID == "" {
+		// Creating a new session reads desktop global defaults; serialize with CreateSessionWithOptions
+		// and global UpdateSessionSettings to avoid inheriting temporary overrides.
+		m.createMu.Lock()
+		defer m.createMu.Unlock()
+	}
 	ws, online := m.activeWS()
 	if ws == nil || !online {
 		return "", errors.New("AStudio 桌面端当前未在线，无法发送消息")
@@ -2299,10 +2348,6 @@ func validateAStudioPermissionMode(perm string) error {
 // UpdateSessionSettings updates model_id, reasoning_effort, and/or permission_mode on an
 // existing AStudio session (or global new-task defaults when rawSessionID is empty).
 func (m *astudioManager) UpdateSessionSettings(ctx context.Context, rawSessionID, modelQuery, reasoningEffort, permissionMode string) (AStudioSessionSettings, error) {
-	ws, online := m.activeWS()
-	if ws == nil || !online {
-		return AStudioSessionSettings{}, errors.New("AStudio 桌面端当前未在线，无法修改设置")
-	}
 	rawSessionID = strings.TrimSpace(rawSessionID)
 	modelQuery = strings.TrimSpace(modelQuery)
 	reasoningEffort = strings.TrimSpace(reasoningEffort)
@@ -2312,6 +2357,15 @@ func (m *astudioManager) UpdateSessionSettings(ctx context.Context, rawSessionID
 	}
 	if err := validateAStudioPermissionMode(permissionMode); err != nil {
 		return AStudioSessionSettings{}, err
+	}
+	if rawSessionID == "" {
+		// Serialize global default updates with CreateSessionWithOptions temporary overrides.
+		m.createMu.Lock()
+		defer m.createMu.Unlock()
+	}
+	ws, online := m.activeWS()
+	if ws == nil || !online {
+		return AStudioSessionSettings{}, errors.New("AStudio 桌面端当前未在线，无法修改设置")
 	}
 
 	cur, err := m.GetSessionSettings(ctx, rawSessionID)
@@ -2383,11 +2437,15 @@ func (m *astudioManager) CreateSessionWithOptions(ctx context.Context, opts astu
 		return "", "", err
 	}
 
-	// Serialize new-session creation when adjusting temporary global new-task defaults so
-	// concurrent role creations never race or leak one-off permissions/models into defaults.
-	if modelQuery != "" || effort != "" || perm != "" {
-		m.createMu.Lock()
-		defer m.createMu.Unlock()
+	// Always serialize new-session creation (even without explicit overrides) so concurrent
+	// creations never inherit a temporary global default override (e.g. full-access) or race
+	// with UpdateSessionSettings("") global default mutations.
+	m.createMu.Lock()
+	defer m.createMu.Unlock()
+
+	ws, online = m.activeWS()
+	if ws == nil || !online {
+		return "", "", errors.New("AStudio 桌面端当前未在线，无法创建会话")
 	}
 
 	var accountModelID string
