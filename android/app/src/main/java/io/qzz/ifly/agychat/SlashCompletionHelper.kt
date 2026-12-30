@@ -122,7 +122,7 @@ object SlashCompletionHelper {
                 AgySlashCommand("/init", "init", "初始化项目指南", "为当前仓库生成 CLAUDE.md 项目规范", "builtin", "claude"),
                 AgySlashCommand("/help", "help", "查看帮助", "显示所有可用斜杠命令与快捷键", "builtin", "claude", interactiveTui = true),
                 AgySlashCommand("/exit", "exit", "退出会话", "退出当前终端里的 CLI 会话", "builtin", "claude", confirm = true),
-                AgySlashCommand("/rename", "rename", "自定义 / 更新标题", "修改当前对话名称，或按最新话题自动更新", "builtin", "app")
+                AgySlashCommand("/rename", "rename", "名称与别名", "修改会话别名（用于 @ 提及）或自定义/自动更新标题", "builtin", "app")
             )
             "codex" -> listOf(
                 AgySlashCommand("/resume", "resume", "恢复 / 搜索历史会话", "打开交互列表搜索并恢复历史会话", "builtin", "codex", interactiveTui = true),
@@ -142,7 +142,7 @@ object SlashCompletionHelper {
                 AgySlashCommand("/review", "review", "代码评审", "审查当前分支或工作区改动", "builtin", "codex", needsArgs = true),
                 AgySlashCommand("/status", "status", "会话状态", "查看模型、上下文与工作目录状态", "builtin", "codex", interactiveTui = true),
                 AgySlashCommand("/exit", "exit", "退出会话", "退出当前终端里的 Codex 会话", "builtin", "codex", confirm = true),
-                AgySlashCommand("/rename", "rename", "自定义 / 更新标题", "修改当前对话名称，或按最新话题自动更新", "builtin", "app")
+                AgySlashCommand("/rename", "rename", "名称与别名", "修改会话别名（用于 @ 提及）或自定义/自动更新标题", "builtin", "app")
             )
             "pi" -> listOf(
                 AgySlashCommand("/resume", "resume", "恢复 / 搜索历史会话", "打开交互列表搜索并切换历史会话", "builtin", "pi", interactiveTui = true),
@@ -157,11 +157,11 @@ object SlashCompletionHelper {
                 AgySlashCommand("/reload", "reload", "重载配置与扩展", "重新加载本地 Skill、扩展与主题", "builtin", "pi"),
                 AgySlashCommand("/hotkeys", "hotkeys", "查看快捷键", "显示终端内置快捷键列表", "builtin", "pi", interactiveTui = true),
                 AgySlashCommand("/exit", "exit", "退出会话", "退出当前终端里的 Pi 会话", "builtin", "pi", confirm = true),
-                AgySlashCommand("/rename", "rename", "自定义 / 更新标题", "修改当前对话名称，或按最新话题自动更新", "builtin", "app")
+                AgySlashCommand("/rename", "rename", "名称与别名", "修改会话别名（用于 @ 提及）或自定义/自动更新标题", "builtin", "app")
             )
             "astudio" -> listOf(
                 BTW_BUILTIN_COMMAND,
-                AgySlashCommand("/rename", "rename", "自定义 / 更新标题", "修改当前对话名称，或按最新话题自动更新", "builtin", "app")
+                AgySlashCommand("/rename", "rename", "名称与别名", "修改会话别名（用于 @ 提及）或自定义/自动更新标题", "builtin", "app")
             )
             else -> listOf(
                 AgySlashCommand("/resume", "resume", "恢复 / 搜索历史会话", "打开终端交互会话选择器，支持搜索、分组与切换", "builtin", "agy", interactiveTui = true),
@@ -203,7 +203,7 @@ object SlashCompletionHelper {
                 AgySlashCommand("/learn", "learn", "沉淀规则经验", "把刚解决的偏好或规则持久化到记忆中", "builtin", "agy", needsArgs = true),
                 AgySlashCommand("/help", "help", "帮助与快捷键", "显示全部可用斜杠命令与快捷键列表", "builtin", "agy", interactiveTui = true),
                 AgySlashCommand("/exit", "exit", "退出会话", "退出当前终端里的 CLI 会话", "builtin", "agy", confirm = true),
-                AgySlashCommand("/rename", "rename", "自定义 / 更新标题", "修改当前对话名称，或按最新话题自动更新", "builtin", "app")
+                AgySlashCommand("/rename", "rename", "名称与别名", "修改会话别名（用于 @ 提及）或自定义/自动更新标题", "builtin", "app")
             )
         }
     }
@@ -223,11 +223,12 @@ object SlashCompletionHelper {
     data class MentionToken(
         val atIndex: Int,
         val endIndex: Int,
-        val query: String
+        val query: String,
+        val hasHashPrefix: Boolean = false
     )
 
     /**
-     * Detects an active "@" mention token ending at [cursorPos] (e.g. "@", "@c6", "通知 @#c6").
+     * Detects an active "@" mention token ending at [cursorPos] (e.g. "@", "@c6", "通知 @#c6", "@安卓").
      * Ignores email-like patterns such as "foo@bar.com" where "@" is preceded by a word character.
      */
     fun extractMentionToken(rawText: String, cursorPos: Int): MentionToken? {
@@ -249,10 +250,12 @@ object SlashCompletionHelper {
                 }
                 val after = rawText.substring(idx + 1, cursor)
                 if (after.contains('@')) return null
+                val hasHash = after.startsWith("#")
                 return MentionToken(
                     atIndex = idx,
                     endIndex = cursor,
-                    query = after.removePrefix("#").lowercase(Locale.ROOT)
+                    query = after.removePrefix("#").lowercase(Locale.ROOT),
+                    hasHashPrefix = hasHash
                 )
             }
             idx--
@@ -311,7 +314,8 @@ object SlashCompletionHelper {
 
     /**
      * Resolves real-time "@" active-session mention suggestions across all supported AI Agent CLIs
-     * (AGY / Claude / Codex / Pi) for cross-session coordination.
+     * (AGY / Claude / Codex / Pi / AStudio), prioritizing `tab.alias` at Tier-0 and inserting
+     * `@alias ` when present (falling back to `@#xxxx `).
      */
     fun resolveSessionMentions(
         rawText: String,
@@ -323,19 +327,26 @@ object SlashCompletionHelper {
         val token = extractMentionToken(rawText, cursorPos) ?: return null
         val q = token.query
         val candidates = eligibleMentionTabs(currentConvId, currentBoundPid, tabs).mapNotNull { (code, tab) ->
+            val cleanAlias = tab.alias.trim()
+            val aliasLower = cleanAlias.lowercase(Locale.ROOT)
             val bareCode = code.removePrefix("#").lowercase(Locale.ROOT)
             val titleLower = tab.title.lowercase(Locale.ROOT)
             val cwdLower = tab.cwd.lowercase(Locale.ROOT)
+            val roleLower = tab.role?.badge.orEmpty().lowercase(Locale.ROOT)
             val effProv = effectiveProvider(tab)
             val provLower = effProv.lowercase(Locale.ROOT)
             val provLabelLower = providerDisplayLabel(effProv).lowercase(Locale.ROOT)
             val matchTier = when {
-                q.isEmpty() -> 0
-                bareCode.startsWith(q) -> 0
-                bareCode.contains(q) -> 1
-                provLower.startsWith(q) || provLabelLower.startsWith(q) -> 1
-                titleLower.contains(q) -> 2
-                cwdLower.contains(q) -> 3
+                q.isEmpty() -> if (cleanAlias.isNotEmpty()) 0 else 1
+                !token.hasHashPrefix && aliasLower.isNotEmpty() && aliasLower.startsWith(q) -> 0
+                token.hasHashPrefix && bareCode.startsWith(q) -> 0
+                !token.hasHashPrefix && aliasLower.isNotEmpty() && aliasLower.contains(q) -> 1
+                bareCode.startsWith(q) -> 1
+                bareCode.contains(q) -> 2
+                provLower.startsWith(q) || provLabelLower.startsWith(q) -> 2
+                roleLower.isNotEmpty() && roleLower.contains(q) -> 2
+                titleLower.contains(q) -> 3
+                cwdLower.contains(q) -> 4
                 else -> return@mapNotNull null
             }
             val stateTier = SessionStateHelper.urgencyRank(tab.runState)
@@ -346,30 +357,40 @@ object SlashCompletionHelper {
 
         if (candidates.isEmpty()) return null
         val rows = candidates.map { (_, code, tab) ->
-            val badge = sessionStateLabel(tab.runState)
+            val cleanAlias = tab.alias.trim()
+            val roleBadge = tab.role?.badge?.trim().orEmpty()
+            val statusLabel = sessionStateLabel(tab.runState)
+            val badge = roleBadge.ifEmpty { statusLabel }
             val agentLabel = providerDisplayLabel(effectiveProvider(tab))
             val fallbackTitle = tab.cwd.substringAfterLast('\\').substringAfterLast('/').ifBlank { "PID ${tab.wtPid}" }
             val title = tab.title.ifBlank { fallbackTitle }
             val reason = tab.stateReason.trim()
             val desc = buildString {
                 append(agentLabel)
+                append(" · $statusLabel")
+                if (roleBadge.isNotEmpty()) append(" · $roleBadge")
                 if (reason.isNotEmpty()) append(" · $reason")
-                append(" · PID ${tab.wtPid}")
                 if (tab.cwd.isNotBlank()) append(" · ${tab.cwd}")
             }
+            val primaryLabel = if (cleanAlias.isNotEmpty()) {
+                if (code.isNotEmpty()) "@$cleanAlias · $code" else "@$cleanAlias"
+            } else {
+                "@$code"
+            }
+            val insertToken = if (cleanAlias.isNotEmpty()) "@$cleanAlias " else "@$code "
             SuggestionRow(
-                primary = "@$code",
+                primary = primaryLabel,
                 badge = badge,
                 title = title,
                 description = desc,
-                replacementText = "@$code ",
+                replacementText = insertToken,
                 hasNextStage = false,
                 replaceStart = token.atIndex,
                 replaceEnd = token.endIndex
             )
         }
         val header = if (q.isEmpty()) {
-            "@ 提及活跃 Agent 会话 (${rows.size})"
+            "提及活跃会话（匹配别名 / #短码 · ${rows.size}）"
         } else {
             "@ 匹配 \"$q\" (${rows.size})"
         }

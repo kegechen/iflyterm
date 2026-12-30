@@ -8,6 +8,7 @@ const OFFICIAL_WEBSITE_DISPLAY = 'term.ifly.qzz.io';
 
 const LS_SHARE_THEME = 'ifly_share_theme';
 const LS_SHARE_QUESTION = 'ifly_share_include_question';
+const LS_SHARE_HEADER = 'ifly_share_show_header';
 const LS_SHARE_TITLE = 'ifly_share_show_title';
 const LS_SHARE_FOOTER = 'ifly_share_show_footer';
 
@@ -609,74 +610,9 @@ function buildCardLayout(ctx, payload, options, palette) {
     if (cutY > outerPadY + 60) safeCuts.push(Math.round(cutY));
   };
 
-  // --- Card Header ---
-  const cardTopY = y;
-  y += 20;
-  const headerTopY = y;
-  const brandRowH = 22;
-  const provText = providerLabel(payload.provider);
-  const tsText = payload.timestampLabel || '';
-
-  ops.push({
-    yTop: headerTopY,
-    yBottom: headerTopY + brandRowH,
-    draw(c) {
-      // Emerald brand dot
-      c.fillStyle = palette.accent;
-      c.beginPath();
-      c.arc(contentX + 5, headerTopY + 10, 4.5, 0, Math.PI * 2);
-      c.fill();
-
-      // Brand name
-      c.font = '700 14px ' + FONT_SANS;
-      c.fillStyle = palette.titleText;
-      c.textBaseline = 'middle';
-      c.fillText('iFlyTerm', contentX + 16, headerTopY + 10.5);
-
-      const brandW = c.measureText('iFlyTerm').width;
-      // Provider badge pill
-      c.font = '600 10.5px ' + FONT_SANS;
-      const badgeW = c.measureText(provText).width + 14;
-      const bx = contentX + 16 + brandW + 8;
-      fillRoundRect(c, bx, headerTopY + 1.5, badgeW, 18, 9);
-      c.fillStyle = palette.accentSoft;
-      c.fill();
-      c.fillStyle = palette.accentText;
-      c.fillText(provText, bx + 7, headerTopY + 10.5);
-
-      if (tsText) {
-        c.font = '400 11px ' + FONT_SANS;
-        c.fillStyle = palette.mutedText;
-        const tw = c.measureText(tsText).width;
-        c.fillText(tsText, contentX + contentW - tw, headerTopY + 10.5);
-      }
-    }
-  });
-  y += brandRowH;
-
-  if (options.showTitle && payload.sessionTitle) {
-    y += 10;
-    const titleFont = '700 17px ' + FONT_SANS;
-    const titleLines = wrapPlainLines(ctx, payload.sessionTitle, contentW, titleFont).slice(0, 2);
-    const lineH = 24;
-    const startY = y;
-    ops.push({
-      yTop: startY,
-      yBottom: startY + titleLines.length * lineH,
-      draw(c) {
-        c.font = titleFont;
-        c.fillStyle = palette.titleText;
-        c.textBaseline = 'top';
-        titleLines.forEach((ln, idx) => {
-          c.fillText(ln, contentX, startY + idx * lineH);
-        });
-      }
-    });
-    y += titleLines.length * lineH;
-  }
-
-  if (options.digestNote) {
-    y += 8;
+  const addDigestNote = (topGap, bottomGap) => {
+    if (!options.digestNote) return;
+    y += topGap;
     const noteY = y;
     const noteTxt = options.digestNote;
     ops.push({
@@ -693,21 +629,95 @@ function buildCardLayout(ctx, payload, options, palette) {
         c.fillText(noteTxt, contentX + 8, noteY + 10);
       }
     });
-    y += 20;
-  }
+    y += 20 + bottomGap;
+  };
 
-  y += 14;
-  const headerDivY = y;
-  ops.push({
-    yTop: headerDivY,
-    yBottom: headerDivY + 1,
-    draw(c) {
-      c.fillStyle = palette.headerDivider;
-      c.fillRect(cardX + 1, headerDivY, cardW - 2, 1);
+  // --- Card Header ---
+  const cardTopY = y;
+  const showHeader = options.showHeader !== false;
+  if (showHeader) {
+    y += 20;
+    const headerTopY = y;
+    const brandRowH = 22;
+    const provText = providerLabel(payload.provider);
+    const tsText = payload.timestampLabel || '';
+
+    ops.push({
+      yTop: headerTopY,
+      yBottom: headerTopY + brandRowH,
+      draw(c) {
+        // Emerald brand dot
+        c.fillStyle = palette.accent;
+        c.beginPath();
+        c.arc(contentX + 5, headerTopY + 10, 4.5, 0, Math.PI * 2);
+        c.fill();
+
+        // Brand name
+        c.font = '700 14px ' + FONT_SANS;
+        c.fillStyle = palette.titleText;
+        c.textBaseline = 'middle';
+        c.fillText('iFlyTerm', contentX + 16, headerTopY + 10.5);
+
+        const brandW = c.measureText('iFlyTerm').width;
+        // Provider badge pill
+        c.font = '600 10.5px ' + FONT_SANS;
+        const badgeW = c.measureText(provText).width + 14;
+        const bx = contentX + 16 + brandW + 8;
+        fillRoundRect(c, bx, headerTopY + 1.5, badgeW, 18, 9);
+        c.fillStyle = palette.accentSoft;
+        c.fill();
+        c.fillStyle = palette.accentText;
+        c.fillText(provText, bx + 7, headerTopY + 10.5);
+
+        if (tsText) {
+          c.font = '400 11px ' + FONT_SANS;
+          c.fillStyle = palette.mutedText;
+          const tw = c.measureText(tsText).width;
+          c.fillText(tsText, contentX + contentW - tw, headerTopY + 10.5);
+        }
+      }
+    });
+    y += brandRowH;
+
+    if (options.showTitle && payload.sessionTitle) {
+      y += 10;
+      const titleFont = '700 17px ' + FONT_SANS;
+      const titleLines = wrapPlainLines(ctx, payload.sessionTitle, contentW, titleFont).slice(0, 2);
+      const lineH = 24;
+      const startY = y;
+      ops.push({
+        yTop: startY,
+        yBottom: startY + titleLines.length * lineH,
+        draw(c) {
+          c.font = titleFont;
+          c.fillStyle = palette.titleText;
+          c.textBaseline = 'top';
+          titleLines.forEach((ln, idx) => {
+            c.fillText(ln, contentX, startY + idx * lineH);
+          });
+        }
+      });
+      y += titleLines.length * lineH;
     }
-  });
-  y += 16;
-  markCut(y);
+
+    addDigestNote(8, 0);
+
+    y += 14;
+    const headerDivY = y;
+    ops.push({
+      yTop: headerDivY,
+      yBottom: headerDivY + 1,
+      draw(c) {
+        c.fillStyle = palette.headerDivider;
+        c.fillRect(cardX + 1, headerDivY, cardW - 2, 1);
+      }
+    });
+    y += 16;
+    markCut(y);
+  } else {
+    y += 22;
+    addDigestNote(0, 12);
+  }
 
   // Helper to draw rich wrapped lines and advance y
   const addRichLines = (rawText, x, maxW, fontSize, lineH, color, boldDefault = false) => {
@@ -1131,7 +1141,7 @@ function buildCardLayout(ctx, payload, options, palette) {
   }
 
   const cardBottomY = y;
-  const totalLogicalH = Math.max(220, Math.ceil(cardBottomY + outerPadY));
+  const totalLogicalH = Math.max(88, Math.ceil(cardBottomY + outerPadY));
 
   return {
     cardX,
@@ -1304,7 +1314,7 @@ export async function renderShareCardPages(payload, options) {
 
 export function formatShareMarkdownText(payload, options) {
   const lines = [];
-  if (options.showTitle && payload.sessionTitle) {
+  if (options.showHeader !== false && options.showTitle && payload.sessionTitle) {
     lines.push('# ' + payload.sessionTitle);
     const meta = [providerLabel(payload.provider), payload.timestampLabel].filter(Boolean).join(' · ');
     if (meta) lines.push('> ' + meta);
@@ -1390,6 +1400,7 @@ export function openShareModal({
   const state = {
     theme: defaultTheme,
     includeQuestion: !isSessionMode && !!baseSingle.questionText && readLS(LS_SHARE_QUESTION, '1') !== '0',
+    showHeader: readLS(LS_SHARE_HEADER, '1') !== '0',
     showTitle: readLS(LS_SHARE_TITLE, '1') !== '0',
     showFooter: readLS(LS_SHARE_FOOTER, '1') !== '0',
     contentMode: 'full', // 'full' | 'digest' | 'custom'
@@ -1522,8 +1533,9 @@ export function openShareModal({
     + (!isSessionMode && baseSingle.questionText
       ? '<label class="share-toggle-row"><input type="checkbox" id="chkShareQuestion"' + (state.includeQuestion ? ' checked' : '') + '><span>附带对应用户提问</span></label>'
       : '')
+    + '<label class="share-toggle-row"><input type="checkbox" id="chkShareHeader"' + (state.showHeader ? ' checked' : '') + '><span>显示顶部标题栏（品牌 / 标题 / 时间）</span></label>'
     + ((isSessionMode ? (sessionPayload && sessionPayload.sessionTitle) : baseSingle.sessionTitle)
-      ? '<label class="share-toggle-row"><input type="checkbox" id="chkShareTitle"' + (state.showTitle ? ' checked' : '') + '><span>显示会话标题</span></label>'
+      ? '<label class="share-toggle-row" id="rowShareTitle"' + (state.showHeader ? '' : ' style="opacity:0.45;cursor:not-allowed"') + '><input type="checkbox" id="chkShareTitle"' + (state.showTitle ? ' checked' : '') + (state.showHeader ? '' : ' disabled') + '><span>显示会话标题</span></label>'
       : '')
     + '<label class="share-toggle-row"><input type="checkbox" id="chkShareFooter"' + (state.showFooter ? ' checked' : '') + '><span>显示 iFlyTerm 品牌页脚与官网二维码</span></label>'
     + '</div></div>'
@@ -1639,6 +1651,7 @@ export function openShareModal({
       const res = await renderShareCardPages(payload, {
         theme: state.theme,
         includeQuestion: state.includeQuestion,
+        showHeader: state.showHeader,
         showTitle: state.showTitle,
         showFooter: state.showFooter,
         digestNote: payload.digestNote || ''
@@ -1783,7 +1796,21 @@ export function openShareModal({
       scheduleRender();
     };
   }
+  const chkH = $m('chkShareHeader');
   const chkT = $m('chkShareTitle');
+  const rowT = $m('rowShareTitle');
+  if (chkH) {
+    chkH.onchange = () => {
+      state.showHeader = chkH.checked;
+      writeLS(LS_SHARE_HEADER, chkH.checked ? '1' : '0');
+      if (chkT) chkT.disabled = !state.showHeader;
+      if (rowT) {
+        rowT.style.opacity = state.showHeader ? '' : '0.45';
+        rowT.style.cursor = state.showHeader ? '' : 'not-allowed';
+      }
+      scheduleRender();
+    };
+  }
   if (chkT) {
     chkT.onchange = () => {
       state.showTitle = chkT.checked;
@@ -1823,7 +1850,7 @@ export function openShareModal({
     const res = state.lastResult;
     if (!res || !res.pages.length) return;
     const payload = resolveActivePayload();
-    const slug = safeFileSlug(payload.sessionTitle);
+    const slug = safeFileSlug((state.showHeader && state.showTitle) ? payload.sessionTitle : '');
     if (res.pages.length === 1) {
       downloadBlob(res.pages[0].blob, slug + '.png');
       notify('已开始下载高清 PNG');
@@ -1846,7 +1873,7 @@ export function openShareModal({
   btnDlMd.onclick = () => {
     const payload = resolveActivePayload();
     const md = formatShareMarkdownText(payload, state);
-    const slug = safeFileSlug(payload.sessionTitle);
+    const slug = safeFileSlug((state.showHeader && state.showTitle) ? payload.sessionTitle : '');
     downloadBlob(new Blob([md], { type: 'text/markdown; charset=utf-8' }), slug + '.md');
     notify('已导出 Markdown 文件');
   };

@@ -185,7 +185,7 @@ download_latest_unix_bundle() {
   TMP_WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/iflyterm-setup.XXXXXX")"
   local sums_file="${TMP_WORK_DIR}/SHA256SUMS.txt"
 
-  echo "      正在查询最新版本清单 (SHA256SUMS.txt，优先走 Cloudflare 加速)..."
+  echo "      正在检查最新版本..."
   # Metadata only trusts built-in Cloudflare mirror + direct GitHub (never arbitrary third-party proxies).
   local sums_ok="0"
   local p u
@@ -251,39 +251,34 @@ download_latest_unix_bundle() {
   done
   all_prefixes+=("")
 
-  echo "      发现最新版本 ${release_tag}，准备下载 ${asset_name} ..."
-  local dl_ok="0" used_via="GitHub 直连"
+  echo "      发现最新版本 ${release_tag}，正在下载 ${asset_name} ..."
+  local dl_ok="0" tier_idx=0
   for p in "${all_prefixes[@]}"; do
-    local label
     u="$(build_tier_url "${p}" "${raw_archive_url}")"
-    if [[ "${p}" == "${cf_prefix}" ]]; then
-      label="Cloudflare 加速 (gh.ifly.qzz.io)"
-    elif [[ -z "${p}" ]]; then
-      label="GitHub 直连"
-    else
-      label="${p#https://}"; label="${label%/}"
-    fi
-    echo "      尝试从 ${label} 下载..."
     rm -f "${archive_path}"
     if http_get_to_file "${u}" "${archive_path}" 180 2>/dev/null && [[ -s "${archive_path}" ]]; then
       local actual_hash
       actual_hash="$(calc_sha256 "${archive_path}")"
       if [[ "${actual_hash}" == "${expected_hash}" ]]; then
         dl_ok="1"
-        used_via="${label}"
         break
       fi
-      echo "      [警告] ${label} SHA-256 校验未通过（可能为限流页或损坏），自动切换下一线路..."
+      if [[ "${tier_idx}" -lt $(( ${#all_prefixes[@]} - 1 )) ]]; then
+        echo "      [警告] 安装包校验未通过，自动切换备用线路重试..."
+      fi
       rm -f "${archive_path}"
     else
-      echo "      [警告] ${label} 下载失败，自动切换下一线路..."
+      if [[ "${tier_idx}" -lt $(( ${#all_prefixes[@]} - 1 )) ]]; then
+        echo "      [警告] 当前线路下载失败，自动切换备用线路重试..."
+      fi
     fi
+    tier_idx=$((tier_idx + 1))
   done
   if [[ "${dl_ok}" != "1" ]]; then
     echo "错误：所有下载线路均失败或未通过 SHA-256 校验 (${asset_name})，请检查网络后重试。" >&2
     return 1
   fi
-  echo "      已下载并校验通过 ${asset_name}（来源：${used_via}）"
+  echo "      已下载并校验通过 ${asset_name}"
 
   DOWNLOADED_BUNDLE_DIR="${TMP_WORK_DIR}/bundle"
   mkdir -p "${DOWNLOADED_BUNDLE_DIR}"
@@ -1063,9 +1058,9 @@ EOF
     echo
   fi
   if [[ -n "${DOWNLOADED_APK_NAME}" ]]; then
-    echo "  1. 还没装手机 App？下载安装 APK（CF 加速）：${APK_PORTAL_URL}/${DOWNLOADED_APK_NAME}"
+    echo "  1. 还没装手机 App？下载安装 APK：${APK_PORTAL_URL}/${DOWNLOADED_APK_NAME}"
   else
-    echo "  1. 还没装手机 App？前往下载最新版 APK（CF 加速）：${APK_PORTAL_URL}"
+    echo "  1. 还没装手机 App？前往下载最新版 APK：${APK_PORTAL_URL}"
   fi
   echo "  2. 日常在终端中使用：运行 iflyterm run 启动可同步到浏览器与手机的终端"
   echo

@@ -81,6 +81,7 @@ object MessageShareHelper {
 
     private const val PREF_KEY_CARD_THEME = "share_card_theme"
     private const val PREF_KEY_INCLUDE_QUESTION = "share_card_include_question"
+    private const val PREF_KEY_SHOW_HEADER = "share_card_show_header"
     private const val PREF_KEY_SHOW_TITLE = "share_card_show_title"
     private const val PREF_KEY_SHOW_FOOTER = "share_card_show_footer"
 
@@ -152,6 +153,7 @@ object MessageShareHelper {
     private data class ShareOptions(
         var theme: CardTheme,
         var includeQuestion: Boolean,
+        var showHeader: Boolean = true,
         var showTitle: Boolean,
         var showFooter: Boolean,
         var contentMode: ContentMode = ContentMode.FULL,
@@ -292,6 +294,7 @@ object MessageShareHelper {
         val options = ShareOptions(
             theme = defaultTheme,
             includeQuestion = hasQuestion && prefs.getBoolean(PREF_KEY_INCLUDE_QUESTION, false),
+            showHeader = prefs.getBoolean(PREF_KEY_SHOW_HEADER, true),
             showTitle = hasTitle && prefs.getBoolean(PREF_KEY_SHOW_TITLE, true),
             showFooter = prefs.getBoolean(PREF_KEY_SHOW_FOOTER, true),
             contentMode = ContentMode.FULL,
@@ -481,6 +484,7 @@ object MessageShareHelper {
         val chipLight = makeChip("浅色")
         val chipDark = makeChip("深色")
         val chipQuestion = if (hasQuestion) makeChip("附带提问") else null
+        val chipHeader = makeChip("显示顶栏")
         val chipTitle = if (hasTitle) makeChip("显示标题") else null
         val chipFooter = makeChip("官网二维码")
 
@@ -489,6 +493,7 @@ object MessageShareHelper {
         addChipView(chipLight)
         addChipView(chipDark)
         chipQuestion?.let { addChipView(it) }
+        addChipView(chipHeader)
         chipTitle?.let { addChipView(it) }
         addChipView(chipFooter)
 
@@ -508,7 +513,11 @@ object MessageShareHelper {
             styleChip(chipLight, options.theme == CardTheme.LIGHT)
             styleChip(chipDark, options.theme == CardTheme.DARK)
             chipQuestion?.let { styleChip(it, options.includeQuestion) }
-            chipTitle?.let { styleChip(it, options.showTitle) }
+            styleChip(chipHeader, options.showHeader)
+            chipTitle?.let {
+                it.visibility = if (options.showHeader) View.VISIBLE else View.GONE
+                styleChip(it, options.showTitle)
+            }
             styleChip(chipFooter, options.showFooter)
         }
 
@@ -661,6 +670,13 @@ object MessageShareHelper {
                 schedulePreviewRender(debounceMs = 80L)
             }
         }
+        chipHeader.setOnClickListener {
+            if (isReady && !isExporting) {
+                options.showHeader = !options.showHeader
+                prefs.edit().putBoolean(PREF_KEY_SHOW_HEADER, options.showHeader).apply()
+                schedulePreviewRender(debounceMs = 80L)
+            }
+        }
         chipTitle?.setOnClickListener {
             if (isReady && !isExporting) {
                 options.showTitle = !options.showTitle
@@ -791,7 +807,7 @@ object MessageShareHelper {
                 val intent = Intent(Intent.ACTION_SEND).apply {
                     type = "text/plain"
                     putExtra(Intent.EXTRA_TEXT, textBody)
-                    if (options.showTitle && normalized.sessionTitle.isNotBlank()) {
+                    if (options.showHeader && options.showTitle && normalized.sessionTitle.isNotBlank()) {
                         putExtra(Intent.EXTRA_SUBJECT, normalized.sessionTitle)
                     }
                 }
@@ -893,7 +909,7 @@ object MessageShareHelper {
     }
 
     private fun buildSharePlainText(payload: SharePayload, options: ShareOptions): String = buildString {
-        if (options.showTitle && payload.sessionTitle.isNotBlank()) {
+        if (options.showHeader && options.showTitle && payload.sessionTitle.isNotBlank()) {
             append(payload.sessionTitle).append("\n\n")
         }
         if (options.includeQuestion && payload.questionText.isNotBlank()) {
@@ -1033,7 +1049,7 @@ object MessageShareHelper {
         val widthSpec = View.MeasureSpec.makeMeasureSpec(CARD_WIDTH_PX, View.MeasureSpec.EXACTLY)
         val heightSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
         root.measure(widthSpec, heightSpec)
-        val totalH = root.measuredHeight.coerceAtLeast(u(220f))
+        val totalH = root.measuredHeight.coerceAtLeast(u(88f))
         root.layout(0, 0, CARD_WIDTH_PX, totalH)
 
         val maxPages = effectiveMaxPages(context)
@@ -1184,10 +1200,12 @@ object MessageShareHelper {
         }
 
         // 1. Header bar
-        val hasHeaderContent = (options.showTitle && payload.sessionTitle.isNotBlank()) ||
-            payload.provider.isNotBlank() ||
-            payload.timestampLabel.isNotBlank() ||
-            palette.isDark
+        val hasHeaderContent = options.showHeader && (
+            (options.showTitle && payload.sessionTitle.isNotBlank()) ||
+                payload.provider.isNotBlank() ||
+                payload.timestampLabel.isNotBlank() ||
+                palette.isDark
+            )
         if (hasHeaderContent) {
             val header = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -1297,7 +1315,8 @@ object MessageShareHelper {
         // 2. Body container
         val body = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(u(22f), u(18f), u(22f), u(20f))
+            val topPad = if (hasHeaderContent) u(18f) else u(22f)
+            setPadding(u(22f), topPad, u(22f), u(20f))
         }
 
         // Optional User Question block

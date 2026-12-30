@@ -39,10 +39,11 @@ var (
 	guardLockTimeout       = 1500 * time.Millisecond
 
 	// Test hooks.
-	smokeTestBinaryFn   = defaultSmokeTestBinary
-	isPIDAliveFn        = isProcessAlive
-	queryPIDStartTimeFn = queryProcessStartTime
-	resolveCurrentExeFn = resolveCurrentExecutable
+	smokeTestBinaryFn     = defaultSmokeTestBinary
+	isPIDAliveFn          = isProcessAlive
+	queryPIDStartTimeFn   = queryProcessStartTime
+	resolveCurrentExeFn   = resolveCurrentExecutable
+	guardProcessStartedAt = time.Now().UTC()
 )
 
 type lkgBackupMeta struct {
@@ -836,15 +837,48 @@ func evaluateStartupGuard(args []string) startupGuardDecision {
 	return guardActionNormal
 }
 
+func isLastRollbackStale(rb *rollbackRecord, curVer string) bool {
+	if rb == nil {
+		return false
+	}
+	toVer := strings.TrimSpace(rb.ToVersion)
+	curVer = strings.TrimSpace(curVer)
+	if toVer == "" || curVer == "" {
+		return false
+	}
+	return !versionsMatch(curVer, toVer)
+}
+
+func shouldClearStaleLastRollback(st updateGuardState, curVer string) bool {
+	if !isLastRollbackStale(st.LastRollback, curVer) {
+		return false
+	}
+	if _, frozen := isVersionFrozenInState(st, curVer); frozen {
+		return false
+	}
+	// Never let a pre-rollback legacy process (e.g., an already-open terminal tab)
+	// clear a rollback record that occurred after that process started.
+	if !st.LastRollback.At.IsZero() && guardProcessStartedAt.Before(st.LastRollback.At) {
+		return false
+	}
+	return true
+}
+
 // confirmCurrentVersionHealthy marks the current version as healthy, clearing any PendingTrial
-// for currentVersion() and cleaning leftover Windows `.old.*` files.
+// for currentVersion(), pruning stale LastRollback records from earlier versions, and cleaning
+// leftover Windows `.old.*` files.
 func confirmCurrentVersionHealthy() {
 	if _, err := os.Stat(guardStatePathReadOnly()); err != nil {
 		return
 	}
 	curVer := currentVersion()
 	quickSt := loadGuardState()
-	if quickSt.PendingTrial == nil || !versionsMatch(quickSt.PendingTrial.Version, curVer) {
+	if _, frozen := isVersionFrozenInState(quickSt, curVer); frozen {
+		return
+	}
+	hasTrial := quickSt.PendingTrial != nil && versionsMatch(quickSt.PendingTrial.Version, curVer)
+	staleRollback := shouldClearStaleLastRollback(quickSt, curVer)
+	if !hasTrial && !staleRollback {
 		return
 	}
 	unlock, locked := acquireGuardLockWithRetry(guardLockTimeout)
@@ -854,10 +888,23 @@ func confirmCurrentVersionHealthy() {
 	defer unlock()
 
 	st := loadGuardState()
+	if _, frozen := isVersionFrozenInState(st, curVer); frozen {
+		return
+	}
+	changed := false
+	trialCleared := false
 	if st.PendingTrial != nil && versionsMatch(st.PendingTrial.Version, curVer) {
 		st.PendingTrial = nil
+		changed = true
+		trialCleared = true
+	}
+	if shouldClearStaleLastRollback(st, curVer) {
+		st.LastRollback = nil
+		changed = true
+	}
+	if changed {
 		saveGuardStateLocked(st)
-		if runtime.GOOS == "windows" {
+		if trialCleared && runtime.GOOS == "windows" {
 			if targetExe, err := resolveCurrentExeFn(); err == nil {
 				cleanupOldBackupBinaries(targetExe)
 			}
@@ -1021,26 +1068,41 @@ func unfreezeVersionsCLI(target string) int {
 	target = strings.TrimSpace(target)
 	if target == "" || strings.EqualFold(target, "all") {
 		count := len(st.FrozenVersions)
+		hadRollback := st.LastRollback != nil
 		st.FrozenVersions = nil
 		st.AutoUpdatePausedUntil = time.Time{}
 		st.RecentCrashes = nil
+		st.LastRollback = nil
 		saveGuardStateLocked(st)
-		fmt.Printf("已解除全部版本冻结（共 %d 个版本）并恢复自动更新。\n", count)
+		if hadRollback {
+			fmt.Printf("已解除全部版本冻结（共 %d 个版本）、清除历史回退记录并恢复自动更新。\n", count)
+		} else {
+			fmt.Printf("已解除全部版本冻结（共 %d 个版本）并恢复自动更新。\n", count)
+		}
 		return 0
 	}
 	key := normalizeVersionKey(target)
-	if st.FrozenVersions == nil {
+	_, wasFrozen := st.FrozenVersions[key]
+	clearMatchedRollback := st.LastRollback != nil && versionsMatch(st.LastRollback.FromVersion, key)
+	if !wasFrozen && !clearMatchedRollback {
 		fmt.Printf("版本 %s 当前未被冻结。\n", target)
 		return 0
 	}
-	if _, ok := st.FrozenVersions[key]; !ok {
-		fmt.Printf("版本 %s 当前未被冻结。\n", target)
-		return 0
+	if wasFrozen {
+		delete(st.FrozenVersions, key)
+		st.AutoUpdatePausedUntil = time.Time{}
 	}
-	delete(st.FrozenVersions, key)
-	st.AutoUpdatePausedUntil = time.Time{}
+	if clearMatchedRollback {
+		st.LastRollback = nil
+	}
 	saveGuardStateLocked(st)
-	fmt.Printf("已解除版本 %s 的冻结状态。\n", key)
+	if wasFrozen && clearMatchedRollback {
+		fmt.Printf("已解除版本 %s 的冻结状态并清除历史回退记录。\n", key)
+	} else if wasFrozen {
+		fmt.Printf("已解除版本 %s 的冻结状态。\n", key)
+	} else {
+		fmt.Printf("已清除版本 %s 的历史回退记录。\n", key)
+	}
 	return 0
 }
 
@@ -1060,7 +1122,7 @@ func serverGuardSummaryForAPI() (lkgVer string, frozenVers []string, lastRollbac
 		}
 		sort.Strings(frozenVers)
 	}
-	if st.LastRollback != nil {
+	if st.LastRollback != nil && !isLastRollbackStale(st.LastRollback, currentVersion()) {
 		cp := *st.LastRollback
 		lastRollback = &cp
 	}

@@ -1094,21 +1094,27 @@ object GlobalMoreSheetHelper {
         wtPid: Long = 0L,
         preferTerminal: Boolean = false
     ) {
+        val isAStudio = UiFormatHelper.isAStudioSession(conversationId = conversationId, wtPid = wtPid)
+        val effectivePreferTerminal = preferTerminal && !isAStudio
         val chatUrl = AgyChatApp.buildWebSessionUrl(
             baseUrl = target.baseUrl,
             conversationId = conversationId,
-            wtPid = wtPid,
+            wtPid = if (isAStudio) 0L else wtPid,
             terminalMode = false
         ) ?: return
-        val termUrl = AgyChatApp.buildWebSessionUrl(
-            baseUrl = target.baseUrl,
-            conversationId = "",
-            wtPid = wtPid,
-            terminalMode = true
-        ) ?: chatUrl
+        val termUrl = if (isAStudio) {
+            null
+        } else {
+            AgyChatApp.buildWebSessionUrl(
+                baseUrl = target.baseUrl,
+                conversationId = "",
+                wtPid = wtPid,
+                terminalMode = true
+            )
+        }
 
         val (sheet, root) = createSettingsSheet(context)
-        val sheetTitle = if (preferTerminal) "在浏览器中使用终端" else "在浏览器中继续对话"
+        val sheetTitle = if (effectivePreferTerminal) "在浏览器中使用终端" else "在浏览器中继续对话"
         val sheetSub = if (target.requiresSystemTailscale) {
             "Tailscale 组网 · 建议复制到电脑或平板浏览器继续"
         } else {
@@ -1116,8 +1122,8 @@ object GlobalMoreSheetHelper {
         }
         root.addView(ThemeHelper.createSheetHeader(context, sheetTitle, sheetSub))
 
-        val primaryUrl = if (preferTerminal) termUrl else chatUrl
-        val primaryCopyLabel = if (preferTerminal) "终端网页链接" else "当前对话网页链接"
+        val primaryUrl = if (effectivePreferTerminal && termUrl != null) termUrl else chatUrl
+        val primaryCopyLabel = if (effectivePreferTerminal && termUrl != null) "终端网页链接" else "当前对话网页链接"
         val items = mutableListOf<MenuItem>()
 
         if (target.requiresSystemTailscale) {
@@ -1130,14 +1136,14 @@ object GlobalMoreSheetHelper {
             )
             items.add(
                 MenuItem.Action(
-                    title = if (preferTerminal) "在手机浏览器打开终端" else "在手机浏览器打开对话",
+                    title = if (effectivePreferTerminal && termUrl != null) "在手机浏览器打开终端" else "在手机浏览器打开对话",
                     subtitle = "仅当手机已开启系统 Tailscale VPN 时可用"
                 ) { openExternalUrl(context, primaryUrl) }
             )
         } else {
             items.add(
                 MenuItem.Action(
-                    title = if (preferTerminal) "在浏览器打开原始终端" else "在浏览器打开当前对话",
+                    title = if (effectivePreferTerminal && termUrl != null) "在浏览器打开原始终端" else "在浏览器打开当前对话",
                     subtitle = primaryUrl
                 ) { openExternalUrl(context, primaryUrl) }
             )
@@ -1149,14 +1155,14 @@ object GlobalMoreSheetHelper {
             )
         }
 
-        if (preferTerminal) {
+        if (effectivePreferTerminal) {
             items.add(
                 MenuItem.Action(
                     title = "复制网页对话模式链接",
                     subtitle = chatUrl
                 ) { copyWebUrlWithHint(context, chatUrl, target.requiresSystemTailscale, "网页对话链接") }
             )
-        } else {
+        } else if (!isAStudio && termUrl != null) {
             items.add(
                 MenuItem.Action(
                     title = if (target.requiresSystemTailscale) "复制原始终端链接 (/terminal)" else "在浏览器打开原始终端 (/terminal)",

@@ -208,10 +208,10 @@ function Invoke-VerifiedArchiveDownload([string]$rawUrl, [string]$outFile, [stri
     $extra = Get-IwrExtraParams
     $lastErr = $null
     $tiers = @(Get-DownloadTiers -trustedOnly $false)
+    $tierIdx = 0
     foreach ($tier in $tiers) {
         $url = Build-TierUrl $tier.Prefix $rawUrl
         try {
-            Write-Info "尝试从 $($tier.Label) 下载..."
             if (Test-Path $outFile) { Remove-Item $outFile -Force -ErrorAction SilentlyContinue }
             $resp = Invoke-WebRequest -Uri $url -OutFile $outFile -PassThru -TimeoutSec $timeoutSec -ErrorAction Stop @extra
             Assert-ResponseHttps $resp $url
@@ -222,13 +222,18 @@ function Invoke-VerifiedArchiveDownload([string]$rawUrl, [string]$outFile, [stri
                 }
                 Remove-Item $outFile -Force -ErrorAction SilentlyContinue
                 $lastErr = "SHA-256 不匹配（可能为镜像限流页或文件损坏）"
-                Write-Warn "$($tier.Label) 校验未通过（$lastErr），自动切换下一线路..."
+                if ($tierIdx -lt ($tiers.Count - 1)) {
+                    Write-Warn "安装包校验未通过，自动切换备用线路重试..."
+                }
             }
         } catch {
             if (Test-Path $outFile) { Remove-Item $outFile -Force -ErrorAction SilentlyContinue }
             $lastErr = $_.Exception.Message
-            Write-Warn "$($tier.Label) 下载失败，自动切换下一线路..."
+            if ($tierIdx -lt ($tiers.Count - 1)) {
+                Write-Warn "当前线路下载失败，自动切换备用线路重试..."
+            }
         }
+        $tierIdx++
     }
     throw "所有下载线路均失败或未通过 SHA-256 校验 ($rawUrl): $lastErr"
 }
@@ -259,7 +264,7 @@ function Download-LatestWindowsBundle([string]$targetVersion) {
         "https://$ghHost/$repoSlug/releases/latest/download"
     }
 
-    Write-Info "正在查询最新版本清单 (SHA256SUMS.txt，优先走 Cloudflare 加速)..."
+    Write-Info "正在检查最新版本..."
     $sumsRes = Invoke-TextDownloadWithTiers -rawUrl "$relBase/SHA256SUMS.txt" -trustedOnly $true -timeoutSec 20
     $sumsText = $sumsRes.Content
 
@@ -305,9 +310,9 @@ function Download-LatestWindowsBundle([string]$targetVersion) {
         $extractDir = Join-Path $tempRoot 'bundle'
 
         $dlUrl = "https://$ghHost/$repoSlug/releases/download/$releaseTag/$assetName"
-        Write-Info "发现最新版本 $releaseTag，准备下载 $assetName ..."
-        $via = Invoke-VerifiedArchiveDownload -rawUrl $dlUrl -outFile $zipPath -expectedHash $expectedHash -timeoutSec 180
-        Write-Ok "已下载并校验通过 $assetName（来源：$via）"
+        Write-Info "发现最新版本 $releaseTag，正在下载 $assetName ..."
+        $null = Invoke-VerifiedArchiveDownload -rawUrl $dlUrl -outFile $zipPath -expectedHash $expectedHash -timeoutSec 180
+        Write-Ok "已下载并校验通过 $assetName"
 
         Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
         $exePath = Join-Path $extractDir 'iflyterm.exe'
@@ -866,7 +871,7 @@ try {
                 $BinaryPath = Join-Path $repoRoot 'iflyterm.exe'
             }
         } elseif ($DryRun) {
-            Write-Ok "[DryRun] 将自动通过 Cloudflare 加速下载最新 Windows 正式版并校验 SHA-256"
+            Write-Ok "[DryRun] 将自动下载最新 Windows 正式版并校验完整性"
             $BinaryPath = Join-Path $InstallDir 'iflyterm.exe'
         } else {
             $dl = Download-LatestWindowsBundle -targetVersion $Version
@@ -1192,9 +1197,9 @@ try {
         Write-Host ""
     }
     if ($downloadedApkName) {
-        Write-Host "  1. 还没装手机 App？下载安装 APK（CF 加速）：$apkPortalUrl/$downloadedApkName" -ForegroundColor Yellow
+        Write-Host "  1. 还没装手机 App？下载安装 APK：$apkPortalUrl/$downloadedApkName" -ForegroundColor Yellow
     } else {
-        Write-Host "  1. 还没装手机 App？前往下载最新版 APK（CF 加速）：$apkPortalUrl" -ForegroundColor Yellow
+        Write-Host "  1. 还没装手机 App？前往下载最新版 APK：$apkPortalUrl" -ForegroundColor Yellow
     }
     Write-Host "  2. 请重新打开一个终端窗口（新开的终端才会自动同步到浏览器与手机）" -ForegroundColor White
     Write-Host ""

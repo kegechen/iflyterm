@@ -45,7 +45,7 @@ internal object OptimisticPromptReconciler {
     private val PEER_INJECTION_PREFIX_RE = Regex("^\\[(?:REQ|ACK|DONE|PING)\\b")
 
     fun normalizePromptForMatch(text: String): String {
-        val unified = text
+        val unified = io.qzz.ifly.agychat.ChatQuoteHelper.stripTrailingAliasMappingFooter(text)
             .replace("\r\n", "\n")
             .replace("\r", "\n")
             .replace("\u001B[200~", "")
@@ -376,6 +376,79 @@ object ChatSessionStore {
         draftPrefs.edit().putString("hidden_history::$hostId", arr.toString()).apply()
     }
 
+    private val astudioUiLock = Any()
+    private val astudioPromotedByHost = HashMap<String, LinkedHashSet<String>>()
+
+    fun getAStudioPromotedIds(hostId: String = AgyChatApp.instance.getActiveHostId()): Set<String> {
+        if (hostId.isBlank()) return emptySet()
+        synchronized(astudioUiLock) {
+            return loadAStudioPromotedLocked(hostId).toSet()
+        }
+    }
+
+    fun promoteAStudioConversation(hostId: String, conversationId: String) {
+        val cid = conversationId.trim()
+        if (hostId.isBlank() || cid.isEmpty()) return
+        synchronized(astudioUiLock) {
+            val set = loadAStudioPromotedLocked(hostId)
+            set.remove(cid)
+            set.add(cid)
+            while (set.size > 200) {
+                val first = set.firstOrNull() ?: break
+                set.remove(first)
+            }
+            saveAStudioPromotedLocked(hostId, set)
+        }
+    }
+
+    fun demoteAStudioConversation(hostId: String, conversationId: String) {
+        val cid = conversationId.trim()
+        if (hostId.isBlank() || cid.isEmpty()) return
+        synchronized(astudioUiLock) {
+            val set = loadAStudioPromotedLocked(hostId)
+            if (set.remove(cid)) {
+                saveAStudioPromotedLocked(hostId, set)
+            }
+        }
+    }
+
+    fun isAStudioFolderOpen(hostId: String = AgyChatApp.instance.getActiveHostId()): Boolean {
+        if (hostId.isBlank()) return false
+        return draftPrefs.getBoolean("astudio_folder_open::$hostId", false)
+    }
+
+    fun setAStudioFolderOpen(hostId: String, open: Boolean) {
+        if (hostId.isBlank()) return
+        draftPrefs.edit().putBoolean("astudio_folder_open::$hostId", open).apply()
+    }
+
+    private fun loadAStudioPromotedLocked(hostId: String): LinkedHashSet<String> {
+        astudioPromotedByHost[hostId]?.let { return it }
+        val loaded = LinkedHashSet<String>()
+        val raw = draftPrefs.getString("astudio_promoted::$hostId", "").orEmpty()
+        if (raw.isNotBlank()) {
+            runCatching {
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val id = arr.optString(i, "").trim()
+                    if (id.isNotEmpty()) loaded.add(id)
+                }
+            }
+        }
+        astudioPromotedByHost[hostId] = loaded
+        return loaded
+    }
+
+    private fun saveAStudioPromotedLocked(hostId: String, set: LinkedHashSet<String>) {
+        if (set.isEmpty()) {
+            draftPrefs.edit().remove("astudio_promoted::$hostId").apply()
+            return
+        }
+        val arr = JSONArray()
+        for (id in set) arr.put(id)
+        draftPrefs.edit().putString("astudio_promoted::$hostId", arr.toString()).apply()
+    }
+
     fun getCachedConversations(hostId: String = AgyChatApp.instance.getActiveHostId()): ConversationsPayload? {
         if (hostId.isBlank()) return null
         return cachedConversationsByHost[hostId]
@@ -402,23 +475,38 @@ object ChatSessionStore {
                 val pid = s.boundPid
                 var matched = false
                 var latestRole: SessionRoleSummary? = null
+                var latestAlias = ""
+                var hasLatestTeam = false
+                var latestTeam: SessionTeamInfo? = null
                 val matchedTab = (if (cid.isNotEmpty()) tabByConvId[cid] else null)
                     ?: (if (pid > 0L) tabByPid[pid] else null)
                 if (matchedTab != null) {
                     matched = true
                     latestRole = matchedTab.role
+                    latestAlias = matchedTab.alias
+                    hasLatestTeam = true
+                    latestTeam = matchedTab.team
                 } else if (cid.isNotEmpty()) {
                     val matchedConv = convById[cid]
                     if (matchedConv != null) {
                         matched = true
                         latestRole = matchedConv.role
+                        latestAlias = matchedConv.alias
                     }
                 }
                 if (matched) {
-                    val changed = s.role != latestRole || !s.roleSynced
+                    val roleChanged = s.role != latestRole || !s.roleSynced
+                    val aliasChanged = s.alias != latestAlias || !s.aliasSynced
+                    val teamChanged = hasLatestTeam && (s.team != latestTeam || !s.teamSynced)
                     s.role = latestRole
                     s.roleSynced = true
-                    if (changed && s.listener != null) {
+                    s.alias = latestAlias
+                    s.aliasSynced = true
+                    if (hasLatestTeam) {
+                        s.team = latestTeam
+                        s.teamSynced = true
+                    }
+                    if ((roleChanged || aliasChanged || teamChanged) && s.listener != null) {
                         toNotify.add(s)
                     }
                 }
@@ -544,6 +632,179 @@ object ChatSessionStore {
         }
     }
 
+    /**
+     * Synchronizes a live Session Alias update (from WS frame or Alias Sheet save/clear/transfer)
+     * into the host's cached ConversationsPayload and matching WarmSessions, strictly isolated by hostId.
+     * When [clearOwnerConvId] or [clearOwnerPid] is provided (after a 409 force-transfer), the previous
+     * owner's cached alias is cleared in the same pass to prevent stale duplicates.
+     */
+    fun syncSessionAliasAcrossCaches(
+        hostId: String,
+        conversationId: String,
+        wtPid: Long,
+        alias: String,
+        clearOwnerConvId: String = "",
+        clearOwnerPid: Long = 0L,
+        notifyListener: Boolean = true
+    ) {
+        if (hostId.isBlank()) return
+        val cid = conversationId.trim()
+        val cleanAlias = alias.trim()
+        val ownerCid = clearOwnerConvId.trim()
+        if (cid.isEmpty() && wtPid <= 0L && ownerCid.isEmpty() && clearOwnerPid <= 0L) return
+
+        fun isTarget(itemCid: String, itemPid: Long): Boolean {
+            return (cid.isNotEmpty() && itemCid == cid) || (wtPid > 0L && itemPid == wtPid)
+        }
+        fun isClearedOwner(itemCid: String, itemPid: Long, existingAlias: String): Boolean {
+            if (isTarget(itemCid, itemPid)) return false
+            val matchesExplicit = (ownerCid.isNotEmpty() && itemCid == ownerCid) ||
+                (clearOwnerPid > 0L && itemPid == clearOwnerPid)
+            val matchesSameAlias = cleanAlias.isNotEmpty() &&
+                existingAlias.trim().equals(cleanAlias, ignoreCase = true)
+            return matchesExplicit || matchesSameAlias
+        }
+
+        val cached = cachedConversationsByHost[hostId]
+        if (cached != null) {
+            var tabsChanged = false
+            val updatedTabs = cached.tabs.map { t ->
+                when {
+                    isTarget(t.conversationId, t.wtPid) && t.alias != cleanAlias -> {
+                        tabsChanged = true
+                        t.copy(alias = cleanAlias)
+                    }
+                    isClearedOwner(t.conversationId, t.wtPid, t.alias) && t.alias.isNotEmpty() -> {
+                        tabsChanged = true
+                        t.copy(alias = "")
+                    }
+                    else -> t
+                }
+            }
+            var convsChanged = false
+            val updatedConvs = cached.conversations.map { c ->
+                val isSelfConv = cid.isNotEmpty() && c.conversationId == cid
+                val isOldOwnerConv = !isSelfConv && (
+                    (ownerCid.isNotEmpty() && c.conversationId == ownerCid) ||
+                        (cleanAlias.isNotEmpty() && c.alias.trim().equals(cleanAlias, ignoreCase = true))
+                    )
+                when {
+                    isSelfConv && c.alias != cleanAlias -> {
+                        convsChanged = true
+                        c.copy(alias = cleanAlias)
+                    }
+                    isOldOwnerConv && c.alias.isNotEmpty() -> {
+                        convsChanged = true
+                        c.copy(alias = "")
+                    }
+                    else -> c
+                }
+            }
+            if (tabsChanged || convsChanged) {
+                cachedConversationsByHost[hostId] = cached.copy(
+                    tabs = if (tabsChanged) updatedTabs else cached.tabs,
+                    conversations = if (convsChanged) updatedConvs else cached.conversations
+                )
+            }
+        }
+        val toNotify = mutableListOf<WarmSession>()
+        synchronized(sessionsLock) {
+            for (s in sessions.values) {
+                if (s.hostId != hostId) continue
+                when {
+                    isTarget(s.conversationId, s.boundPid) -> {
+                        val changed = s.alias != cleanAlias || !s.aliasSynced
+                        s.alias = cleanAlias
+                        s.aliasSynced = true
+                        if (notifyListener && changed) {
+                            toNotify.add(s)
+                        }
+                    }
+                    isClearedOwner(s.conversationId, s.boundPid, s.alias) -> {
+                        val changed = s.alias.isNotEmpty() || !s.aliasSynced
+                        s.alias = ""
+                        s.aliasSynced = true
+                        if (notifyListener && changed) {
+                            toNotify.add(s)
+                        }
+                    }
+                }
+            }
+        }
+        if (toNotify.isNotEmpty()) {
+            mainHandler.post {
+                for (s in toNotify) {
+                    s.listener?.onSessionUpdated(s, isIncremental = true)
+                }
+            }
+        }
+    }
+
+    /**
+     * Synchronizes a custom/auto/reset conversation title into the host's cached ConversationsPayload
+     * and matching WarmSessions so Home and Chat reflect title changes immediately.
+     */
+    fun syncSessionTitleAcrossCaches(
+        hostId: String,
+        conversationId: String,
+        wtPid: Long,
+        title: String,
+        notifyListener: Boolean = true
+    ) {
+        if (hostId.isBlank()) return
+        val cid = conversationId.trim()
+        val cleanTitle = title.trim()
+        if (cid.isEmpty() && wtPid <= 0L) return
+        val cached = cachedConversationsByHost[hostId]
+        if (cached != null) {
+            var tabsChanged = false
+            val updatedTabs = cached.tabs.map { t ->
+                val match = (cid.isNotEmpty() && t.conversationId == cid) || (wtPid > 0L && t.wtPid == wtPid)
+                if (match && t.title != cleanTitle) {
+                    tabsChanged = true
+                    t.copy(title = cleanTitle)
+                } else {
+                    t
+                }
+            }
+            var convsChanged = false
+            val updatedConvs = cached.conversations.map { c ->
+                if (cid.isNotEmpty() && c.conversationId == cid && c.title != cleanTitle) {
+                    convsChanged = true
+                    c.copy(title = cleanTitle)
+                } else {
+                    c
+                }
+            }
+            if (tabsChanged || convsChanged) {
+                cachedConversationsByHost[hostId] = cached.copy(
+                    tabs = if (tabsChanged) updatedTabs else cached.tabs,
+                    conversations = if (convsChanged) updatedConvs else cached.conversations
+                )
+            }
+        }
+        val toNotify = mutableListOf<WarmSession>()
+        synchronized(sessionsLock) {
+            for (s in sessions.values) {
+                if (s.hostId != hostId) continue
+                val match = (cid.isNotEmpty() && s.conversationId == cid) || (wtPid > 0L && s.boundPid == wtPid)
+                if (!match) continue
+                val changed = s.title != cleanTitle
+                s.title = cleanTitle
+                if (notifyListener && changed) {
+                    toNotify.add(s)
+                }
+            }
+        }
+        if (toNotify.isNotEmpty()) {
+            mainHandler.post {
+                for (s in toNotify) {
+                    s.listener?.onSessionUpdated(s, isIncremental = true)
+                }
+            }
+        }
+    }
+
     fun clearHostCache(hostId: String) {
         if (hostId.isBlank()) return
         cachedConversationsByHost.remove(hostId)
@@ -565,6 +826,13 @@ object ChatSessionStore {
         synchronized(hiddenHistoryLock) {
             hiddenHistoryByHost.remove(hostId)
             draftPrefs.edit().remove("hidden_history::$hostId").apply()
+        }
+        synchronized(astudioUiLock) {
+            astudioPromotedByHost.remove(hostId)
+            draftPrefs.edit()
+                .remove("astudio_promoted::$hostId")
+                .remove("astudio_folder_open::$hostId")
+                .apply()
         }
         val ed = draftPrefs.edit()
         val p1 = "$hostId::"
@@ -598,8 +866,12 @@ object ChatSessionStore {
         var runState: String = "idle"
         var stateReason: String = ""
         var stateSeq: Long = 0L
+        var alias: String = ""
+        var aliasSynced: Boolean = false
         var role: SessionRoleSummary? = null
         var roleSynced: Boolean = false
+        var team: SessionTeamInfo? = null
+        var teamSynced: Boolean = false
         var hasMore: Boolean = false
         var initialized: Boolean = false
         var pendingQuestion: AgyPendingQuestion? = null
@@ -2262,6 +2534,20 @@ object ChatSessionStore {
         if (snap.title.isNotBlank()) {
             session.title = snap.title
         }
+        if (snap.hasAliasField) {
+            val aliasChanged = session.alias != snap.alias || !session.aliasSynced
+            session.alias = snap.alias
+            session.aliasSynced = true
+            if (aliasChanged && !snapCleared && (session.conversationId.isNotBlank() || session.boundPid > 0L)) {
+                syncSessionAliasAcrossCaches(
+                    hostId = session.hostId,
+                    conversationId = session.conversationId,
+                    wtPid = session.boundPid,
+                    alias = snap.alias,
+                    notifyListener = false
+                )
+            }
+        }
         if (snap.hasRoleField) {
             val roleChanged = session.role != snap.role || !session.roleSynced
             session.role = snap.role
@@ -2274,6 +2560,31 @@ object ChatSessionStore {
                     role = snap.role,
                     notifyListener = false
                 )
+            }
+        }
+        if (snap.hasTeamField) {
+            val teamChanged = session.team != snap.team || !session.teamSynced
+            session.team = snap.team
+            session.teamSynced = true
+            if (teamChanged && !snapCleared && (session.conversationId.isNotBlank() || session.boundPid > 0L)) {
+                val cached = cachedConversationsByHost[session.hostId]
+                if (cached != null) {
+                    val cid = session.conversationId.trim()
+                    val pid = session.boundPid
+                    var changed = false
+                    val updatedTabs = cached.tabs.map { t ->
+                        val match = (cid.isNotEmpty() && t.conversationId == cid) || (pid > 0L && t.wtPid == pid)
+                        if (match && t.team != snap.team) {
+                            changed = true
+                            t.copy(team = snap.team)
+                        } else {
+                            t
+                        }
+                    }
+                    if (changed) {
+                        cachedConversationsByHost[session.hostId] = cached.copy(tabs = updatedTabs)
+                    }
+                }
             }
         }
         val wasInitialized = session.initialized

@@ -60,7 +60,8 @@ object SessionRoleSheetHelper {
         "agy" to "hook",
         "claude" to "hook",
         "codex" to "send_compat",
-        "pi" to "send_compat"
+        "pi" to "send_compat",
+        "astudio" to "send_compat"
     )
 
     private val OFFLINE_FALLBACK_PRESETS = listOf(
@@ -131,6 +132,7 @@ object SessionRoleSheetHelper {
             "claude" -> "claude"
             "codex" -> "codex"
             "pi" -> "pi"
+            "astudio" -> "astudio"
             else -> candidate
         }
     }

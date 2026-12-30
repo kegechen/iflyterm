@@ -205,10 +205,13 @@ export function sanitizeQuoteExcerpt(raw, isSelection = false) {
     s = s.replace(nestedQuoteRe, '');
   }
 
-  // Strip attachment / local path header lines.
+  // Strip attachment / local path header lines and trailing alias-mapping footer lines.
   const keptLines = [];
   for (const line of s.split('\n')) {
     if (/^\s*\[(附图路径|本地路径|本地目录):\s*.+?\]\s*$/.test(line)) {
+      continue;
+    }
+    if (/^\s*\[iFlyTerm 别名映射:\s*[^\r\n\]]+\]\s*$/.test(line)) {
       continue;
     }
     keptLines.push(line);
@@ -341,9 +344,16 @@ export function parseUserMessageMeta(content) {
     break;
   }
 
-  const cleanText = bodyStart < lines.length
+  let cleanText = bodyStart < lines.length
     ? lines.slice(bodyStart).join('\n').replace(/^\n+/, '').replace(/\n+$/, '')
     : '';
+
+  // Strip trailing single-line "[iFlyTerm 别名映射: ...]" annotation appended for backend routing,
+  // without touching user prose in the middle of the message.
+  const aliasFooterRe = /(?:^|\n)[ \t]*\[iFlyTerm 别名映射:\s*[^\r\n\]]+\][ \t]*$/;
+  while (aliasFooterRe.test(cleanText)) {
+    cleanText = cleanText.replace(aliasFooterRe, '').replace(/\n+$/, '');
+  }
 
   return {
     isVoice,
@@ -535,6 +545,16 @@ function replaceMarkdownLinksLinear(text, onMatch) {
   return out;
 }
 
+// Highlight @alias mentions in already-escaped text while excluding emails, paths, and HTML tags.
+const ALIAS_MENTION_RE = /(^|[\s>(（\[【「『《"'：:，,。；;！!？?、])(@[\p{L}\p{N}_-]{1,16})(?=$|[\s<)）\]】」』》"'，,。；;！!？?、：:·]|&(?:quot|#39|lt|gt|amp);)/gu;
+
+export function highlightAliasMentionsHtml(escapedText) {
+  return String(escapedText || '').replace(
+    ALIAS_MENTION_RE,
+    '$1<span class="alias-mention">$2</span>'
+  );
+}
+
 export function renderInline(raw) {
   const s = String(raw || '');
   if (!s) return '';
@@ -596,8 +616,8 @@ export function renderInline(raw) {
     return stashLink('<a href="' + escUrl + '" target="_blank" rel="noopener noreferrer">' + escUrl + '</a>') + trail;
   });
 
-  // 4. Escape remaining plain text and apply emphasis across the full line.
-  let out = formatInlineEmphasis(escapeHtml(work));
+  // 4. Escape remaining plain text, apply emphasis across the full line, and highlight @alias mentions.
+  let out = highlightAliasMentionsHtml(formatInlineEmphasis(escapeHtml(work)));
 
   // 5. Strict SINGLE-PASS token restoration: never re-scan restored HTML, eliminating attribute
   //    escape via percent-decoded file:/// URLs and exponential expansion DoS.

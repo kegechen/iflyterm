@@ -73,6 +73,7 @@ export function createNewChat({
   cwd = '',
   command = '',
   args = '',
+  alias = '',
   roleId = '',
   badge = '',
   name = '',
@@ -82,6 +83,7 @@ export function createNewChat({
   enforcement = ''
 } = {}) {
   const body = { cwd, command, args };
+  if (alias) body.alias = String(alias).trim();
   if (roleId) body.role_id = roleId;
   if (badge) body.badge = badge;
   if (name) body.name = name;
@@ -94,6 +96,7 @@ export function createNewChat({
     body: JSON.stringify(body)
   });
 }
+export const createNewSession = createNewChat;
 
 export function resumeChat({ conversationId, cwd = '', command = '', args = '' }) {
   return requestJson('/api/agy/resume', {
@@ -126,6 +129,27 @@ export function updateTitle({ conversationId, title = '', mode = '' }) {
   if (title) body.title = title;
   if (mode) body.mode = mode;
   return requestJson('/api/agy/title', { method: 'POST', body: JSON.stringify(body) });
+}
+
+// Session Alias API (POST /api/agy/alias; 409 conflicts surface owner metadata via ApiError.data)
+export function setSessionAlias({
+  conversationId = '',
+  pid = 0,
+  alias = '',
+  clear = false,
+  forceTransfer = false
+} = {}) {
+  const body = {};
+  if (conversationId) body.conversation_id = conversationId;
+  if (pid > 0) body.pid = Number(pid);
+  const trimmed = String(alias || '').trim();
+  if (clear || !trimmed) {
+    body.clear = true;
+  } else {
+    body.alias = trimmed;
+    if (forceTransfer) body.force_transfer = true;
+  }
+  return requestJson('/api/agy/alias', { method: 'POST', body: JSON.stringify(body) });
 }
 
 // Session Role API

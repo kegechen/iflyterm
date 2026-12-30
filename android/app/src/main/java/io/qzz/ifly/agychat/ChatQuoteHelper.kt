@@ -75,6 +75,22 @@ object ChatQuoteHelper {
     private val ATTACHED_IMAGE_LINE_RE = Regex("""^\[附图路径:\s*(.+?)\]\s*$""")
     private val LOCAL_FILE_LINE_RE = Regex("""^\[本地路径:\s*(.+?)\]\s*$""")
     private val LOCAL_DIR_LINE_RE = Regex("""^\[本地目录:\s*(.+?)\]\s*$""")
+    private val ALIAS_MAPPING_LINE_RE = Regex("""^[ \t]*\[iFlyTerm 别名映射:\s*[^\r\n\]]+\][ \t]*$""")
+    private val TRAILING_ALIAS_MAPPING_FOOTER_RE = Regex("""(?:^|\n)[ \t]*\[iFlyTerm 别名映射:\s*[^\r\n\]]+\][ \t]*$""")
+
+    /**
+     * Strips trailing single-line `[iFlyTerm 别名映射: ...]` routing annotations appended at the end
+     * of outgoing user messages (aligned 100% with Web `markdown.js`), preserving CRLF normalization
+     * and leaving any middle-of-message prose untouched.
+     */
+    fun stripTrailingAliasMappingFooter(raw: String): String {
+        if (raw.isEmpty() || !raw.contains("[iFlyTerm 别名映射:")) return raw
+        var work = raw.replace("\r\n", "\n").replace("\r", "\n").trimEnd('\n')
+        while (TRAILING_ALIAS_MAPPING_FOOTER_RE.containsMatchIn(work)) {
+            work = TRAILING_ALIAS_MAPPING_FOOTER_RE.replace(work, "").trimEnd('\n')
+        }
+        return work
+    }
 
     private val FENCE_OPEN_RE = Regex("""^[ \t]*(```+|~~~+)[ \t]*([^\s`~]*)[ \t]*$""")
     private val MD_DATA_IMAGE_RE = Regex(
@@ -403,13 +419,14 @@ object ChatQuoteHelper {
      */
     fun extractAll(content: String): ParsedUserMessageFull {
         val prefix = parseUserMessagePrefix(content)
-        val (imagePaths, bodyText) = ChatImageHelper.extractUserImageRefs(prefix.remainingText)
+        val (imagePaths, rawBodyText) = ChatImageHelper.extractUserImageRefs(prefix.remainingText)
+        val cleanBodyText = stripTrailingAliasMappingFooter(rawBodyText)
         return ParsedUserMessageFull(
             quote = prefix.quote,
             imagePaths = imagePaths,
             localPaths = prefix.localPaths,
-            bodyText = bodyText,
-            remainingWithoutQuote = prefix.remainingText,
+            bodyText = cleanBodyText,
+            remainingWithoutQuote = stripTrailingAliasMappingFooter(prefix.remainingText),
             isVoice = prefix.isVoice
         )
     }
@@ -470,6 +487,10 @@ object ChatQuoteHelper {
             if (dirMatch != null) {
                 val p = dirMatch.groupValues[1].trim()
                 if (p.isNotEmpty()) fallbackHints.add("[目录] ${displayPathBaseName(p)}")
+                i++
+                continue
+            }
+            if (ALIAS_MAPPING_LINE_RE.matches(lines[i])) {
                 i++
                 continue
             }

@@ -2073,7 +2073,7 @@ func (vc *voiceConciergeManager) executeConfirmedDispatch(
 		vc.mgr.notify()
 		return "queued", nil
 	}
-	res, err := vc.mgr.dispatchDirectPrompt(ctx, d.TargetConvID, d.TargetWTPID, d.Prompt, "", "", nil)
+	res, err := vc.mgr.dispatchDirectPrompt(ctx, d.TargetConvID, d.TargetWTPID, d.Prompt, "", "", nil, nil)
 	if err != nil {
 		return "", err
 	}

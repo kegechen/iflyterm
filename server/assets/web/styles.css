@@ -1263,6 +1263,15 @@ input[type="search"]::-webkit-search-decoration {
   background: rgba(217, 119, 6, 0.14);
   color: #D97706;
 }
+[data-theme="dark"] .astudio-folder-count {
+  color: #38BDF8;
+}
+[data-theme="dark"] .astudio-folder-pill.running {
+  color: #60A5FA;
+}
+[data-theme="dark"] .astudio-folder-pill.attention {
+  color: #FBBF24;
+}
 .astudio-folder-chevron {
   flex-shrink: 0;
   margin-left: auto;
@@ -4101,6 +4110,255 @@ mark.search-mark.current {
   }
 }
 
+/* Session Alias Pill, Inline Mention & Two-in-One Name+Alias Modal */
+.alias-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 18px;
+  max-width: 118px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
+  color: #1D4ED8;
+  background: rgba(37, 99, 235, 0.11);
+  border: 1px solid rgba(37, 99, 235, 0.30);
+  flex-shrink: 0;
+  min-width: 0;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, transform 0.1s;
+}
+.alias-pill:hover {
+  background: rgba(37, 99, 235, 0.19);
+  border-color: #2563EB;
+}
+.alias-pill:active { transform: scale(0.97); }
+[data-theme="dark"] .alias-pill {
+  color: #93C5FD;
+  background: rgba(59, 130, 246, 0.18);
+  border-color: rgba(96, 165, 250, 0.42);
+}
+[data-theme="dark"] .alias-pill:hover {
+  background: rgba(59, 130, 246, 0.28);
+  border-color: #93C5FD;
+}
+span.alias-pill { cursor: default; }
+span.alias-pill:active { transform: none; }
+.alias-pill-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.conv-short-code,
+.header-short-code,
+.suggest-short-code {
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.header-short-code {
+  font-size: 11px;
+  opacity: 0.85;
+}
+.alias-header-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  max-width: 140px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background 0.14s, border-color 0.14s, color 0.14s;
+}
+.alias-header-btn.empty {
+  border: 1px dashed var(--border-subtle);
+  background: transparent;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+.alias-header-btn.empty:hover {
+  border-style: solid;
+  border-color: var(--accent-blue);
+  background: var(--bg-card-hover);
+  color: var(--accent-blue);
+}
+.alias-header-btn.alias-pill {
+  height: 22px;
+  max-width: 144px;
+  padding: 0 9px;
+  font-size: 11.5px;
+}
+
+/* Soft inline @alias mention highlight inside user & assistant messages */
+.alias-mention {
+  display: inline-block;
+  padding: 0 5px;
+  margin: 0 1px;
+  border-radius: 6px;
+  background: rgba(37, 99, 235, 0.13);
+  color: #1D4ED8;
+  font-weight: 700;
+  line-height: 1.38;
+}
+[data-theme="dark"] .alias-mention {
+  background: rgba(96, 165, 250, 0.20);
+  color: #93C5FD;
+}
+
+/* Session @ autocomplete rich row */
+.suggest-session-item {
+  align-items: center;
+  gap: 8px;
+}
+.suggest-session-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.suggest-session-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.suggest-session-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.suggest-alias-pill {
+  height: 18px;
+  max-width: 112px;
+}
+.suggest-role-pill {
+  height: 18px;
+  max-width: 84px;
+}
+
+/* Two-in-one Name & Alias Modal */
+.alias-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: nowrap;
+}
+.alias-input-row .field-input {
+  flex: 1;
+  min-width: 0;
+}
+.alias-preview-slot {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+}
+.alias-preview-empty {
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px dashed var(--border-subtle);
+  white-space: nowrap;
+}
+.alias-help-text {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+.alias-help-text code {
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 11px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--bg-input);
+  color: var(--text-secondary);
+}
+.alias-conflict-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: rgba(245, 158, 11, 0.11);
+  border: 1px solid rgba(217, 119, 6, 0.42);
+}
+[data-theme="dark"] .alias-conflict-box {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(251, 191, 36, 0.46);
+}
+.alias-conflict-text {
+  flex: 1;
+  min-width: 160px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #92400E;
+  line-height: 1.45;
+}
+[data-theme="dark"] .alias-conflict-text {
+  color: #FCD34D;
+}
+.alias-takeover-btn {
+  flex-shrink: 0;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid var(--status-amber);
+  background: var(--bg-surface);
+  color: #B45309;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.14s, color 0.14s;
+}
+.alias-takeover-btn:hover:not(:disabled) {
+  background: var(--status-amber);
+  color: #FFFFFF;
+}
+[data-theme="dark"] .alias-takeover-btn {
+  color: #FCD34D;
+}
+[data-theme="dark"] .alias-takeover-btn:hover:not(:disabled) {
+  color: #0F172A;
+}
+.alias-takeover-btn:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+.alias-modal-sep {
+  height: 1px;
+  background: var(--border-subtle);
+  margin: 2px 0;
+}
+.title-action-chips {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.alias-title-disabled-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
 /* /btw Hybrid Side-Channel Drawer (non-intrusive floating card above chat, below modal/toast) */
 .btw-drawer {
   position: fixed;
@@ -4455,6 +4713,10 @@ mark.search-mark.current {
   .role-header-btn { height: 20px; padding: 0 6px; font-size: 10.5px; max-width: 108px; }
   .role-header-btn.role-pill { height: 20px; padding: 0 6px; font-size: 10.5px; max-width: 110px; }
   .role-pill { max-width: 96px; }
+  .alias-header-btn, .alias-header-btn.alias-pill { height: 20px; padding: 0 6px; font-size: 10.5px; max-width: 106px; }
+  .header-short-code { display: none; }
+  .alias-pill { max-width: 94px; }
+  .alias-input-row { flex-wrap: wrap; }
   .modal-root { padding: 10px; }
   .modal-head { padding: 11px 12px; }
   .modal-body { padding: 12px; gap: 10px; }

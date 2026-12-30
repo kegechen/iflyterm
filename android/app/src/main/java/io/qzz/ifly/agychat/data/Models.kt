@@ -110,12 +110,46 @@ data class SessionRoleSaveResult(
     val summary: SessionRoleSummary? = null
 )
 
+data class SessionAliasConflict(
+    val ownerConvId: String = "",
+    val ownerShortId: String = "",
+    val ownerPid: Long = 0L,
+    val ownerTitle: String = "",
+    val ownerActive: Boolean = true,
+    val errorMessage: String = ""
+)
+
+data class SessionAliasSaveResult(
+    val ok: Boolean = true,
+    val alias: String = "",
+    val conversationId: String = "",
+    val pid: Long = 0L,
+    val transferredFrom: String = "",
+    val conflict: SessionAliasConflict? = null,
+    val errorMessage: String = "",
+    val errorCode: String = ""
+)
+
+data class AgyTeamMemberSummary(
+    val conversationId: String = "",
+    val shortId: String = "",
+    val alias: String = "",
+    val wtPid: Long = 0L,
+    val title: String = "",
+    val direct: Boolean = false
+)
+
 data class SessionTeamInfo(
     val teamId: String,
     val colorIndex: Int,
     val memberCount: Int,
     val directPeers: List<String> = emptyList(),
     val peers: List<String> = emptyList(),
+    val directPeerLabels: List<String> = emptyList(),
+    val peerLabels: List<String> = emptyList(),
+    val peerAliases: Map<String, String> = emptyMap(),
+    val summaryText: String = "",
+    val members: List<AgyTeamMemberSummary> = emptyList(),
     val lastActiveAt: Long = 0L
 )
 
@@ -164,6 +198,7 @@ data class AgyTabSummary(
     val activeTasks: List<AgyTaskSummary> = emptyList(),
     val draftText: String = "",
     val draftUpdatedAt: Long = 0L,
+    val alias: String = "",
     val role: SessionRoleSummary? = null
 )
 
@@ -184,6 +219,7 @@ data class AgyConversationSummary(
     val stateSeq: Long = 0L,
     val draftText: String = "",
     val draftUpdatedAt: Long = 0L,
+    val alias: String = "",
     val role: SessionRoleSummary? = null
 )
 
@@ -268,7 +304,90 @@ data class ConversationsPayload(
     val remoteUpgradeError: String = "",
     val lkgVersion: String = "",
     val frozenVersions: List<String> = emptyList(),
-    val lastRollback: ServerRollbackInfo? = null
+    val lastRollback: ServerRollbackInfo? = null,
+    val astudioAvailable: Boolean = false
+)
+
+data class AStudioDesktopDevice(
+    val deviceId: String,
+    val name: String = "",
+    val online: Boolean = false,
+    val remoteEnabled: Boolean = false
+)
+
+data class AStudioStatusSummary(
+    val configured: Boolean = false,
+    val signedIn: Boolean = false,
+    val uid: String = "",
+    val displayName: String = "",
+    val targetDeviceId: String = "",
+    val targetDeviceName: String = "",
+    val connected: Boolean = false,
+    val desktopOnline: Boolean = false,
+    val sessionCount: Int = 0,
+    val lastError: String = "",
+    val devices: List<AStudioDesktopDevice> = emptyList(),
+    val localInstalled: Boolean = false,
+    val localRunning: Boolean = false,
+    val localVersion: String = "",
+    val localVersionSupported: Boolean = false,
+    val available: Boolean = false,
+    val canLaunch: Boolean = false
+)
+
+data class AStudioWechatQRResult(
+    val fd: String,
+    val imageUrl: String = "",
+    val imageDataUrl: String = "",
+    val expiresInMs: Long = 60_000L
+)
+
+data class AStudioWechatAccountChoice(
+    val accountId: String,
+    val username: String = ""
+)
+
+data class AStudioWechatPollResult(
+    val status: String, // "pending" | "unbound" | "select_account" | "authenticated"
+    val accounts: List<AStudioWechatAccountChoice> = emptyList()
+)
+
+data class AStudioModelOption(
+    val modelId: String,
+    val name: String = "",
+    val group: String = "",
+    val disabled: Boolean = false,
+    val reasoningEfforts: List<String> = emptyList()
+)
+
+data class AStudioProjectOption(
+    val id: String,
+    val title: String = "",
+    val workspaceRoot: String = ""
+)
+
+data class AStudioPermissionMode(
+    val value: String,
+    val label: String = ""
+)
+
+data class AStudioSessionSettings(
+    val modelId: String = "",
+    val reasoningEffort: String = "",
+    val permissionMode: String = ""
+)
+
+data class AStudioModelsPayload(
+    val models: List<AStudioModelOption> = emptyList(),
+    val projects: List<AStudioProjectOption> = emptyList(),
+    val permissionModes: List<AStudioPermissionMode> = emptyList(),
+    val settings: AStudioSessionSettings = AStudioSessionSettings()
+)
+
+data class AStudioCreateResult(
+    val conversationId: String,
+    val wtPid: Long = 0L,
+    val modelId: String = ""
 )
 
 data class AgySearchHit(
@@ -550,8 +669,12 @@ data class ChatSnapshot(
     val hasServerDraft: Boolean = false,
     val draftText: String = "",
     val draftUpdatedAt: Long = 0L,
+    val hasAliasField: Boolean = false,
+    val alias: String = "",
     val hasRoleField: Boolean = false,
-    val role: SessionRoleSummary? = null
+    val role: SessionRoleSummary? = null,
+    val hasTeamField: Boolean = false,
+    val team: SessionTeamInfo? = null
 )
 
 object AgyJsonParser {
@@ -587,6 +710,7 @@ object AgyJsonParser {
                     activeTasks = parseActiveTasks(o.optJSONArray("active_tasks")),
                     draftText = o.optString("draft_text", ""),
                     draftUpdatedAt = o.optLong("draft_updated_at", 0L),
+                    alias = o.optString("alias", "").trim(),
                     role = parseSessionRoleSummary(o.optJSONObject("role"))
                 )
             )
@@ -613,6 +737,7 @@ object AgyJsonParser {
                     stateSeq = o.optLong("state_seq", 0L),
                     draftText = o.optString("draft_text", ""),
                     draftUpdatedAt = o.optLong("draft_updated_at", 0L),
+                    alias = o.optString("alias", "").trim(),
                     role = parseSessionRoleSummary(o.optJSONObject("role"))
                 )
             )
@@ -650,7 +775,8 @@ object AgyJsonParser {
             remoteUpgradeError = root.optString("remote_upgrade_error", ""),
             lkgVersion = root.optString("lkg_version", ""),
             frozenVersions = frozenList,
-            lastRollback = lastRollback
+            lastRollback = lastRollback,
+            astudioAvailable = root.optBoolean("astudio_available", false)
         )
     }
 
@@ -818,12 +944,52 @@ object AgyJsonParser {
             }
             return out
         }
+        val peerAliases = LinkedHashMap<String, String>()
+        val aliasMapObj = o.optJSONObject("peer_aliases")
+        if (aliasMapObj != null) {
+            val keys = aliasMapObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next().trim()
+                val v = aliasMapObj.optString(k, "").trim()
+                if (k.isNotEmpty() && v.isNotEmpty()) {
+                    peerAliases[k] = v
+                }
+            }
+        }
+        val membersArr = o.optJSONArray("members")
+        val members = if (membersArr != null && membersArr.length() > 0) {
+            ArrayList<AgyTeamMemberSummary>(membersArr.length()).apply {
+                for (i in 0 until membersArr.length()) {
+                    val m = membersArr.optJSONObject(i) ?: continue
+                    val cid = m.optString("conversation_id", "").trim()
+                    val shortId = m.optString("short_id", "").trim()
+                    if (cid.isEmpty() && shortId.isEmpty()) continue
+                    add(
+                        AgyTeamMemberSummary(
+                            conversationId = cid,
+                            shortId = shortId,
+                            alias = m.optString("alias", "").trim(),
+                            wtPid = m.optLong("wt_pid", 0L),
+                            title = m.optString("title", "").trim(),
+                            direct = m.optBoolean("direct", false)
+                        )
+                    )
+                }
+            }
+        } else {
+            emptyList()
+        }
         return SessionTeamInfo(
             teamId = teamId,
             colorIndex = o.optInt("color_index", 0),
             memberCount = memberCount,
             directPeers = readStrings(o.optJSONArray("direct_peers")),
             peers = readStrings(o.optJSONArray("peers")),
+            directPeerLabels = readStrings(o.optJSONArray("direct_peer_labels")),
+            peerLabels = readStrings(o.optJSONArray("peer_labels")),
+            peerAliases = peerAliases,
+            summaryText = o.optString("summary_text", "").trim(),
+            members = members,
             lastActiveAt = o.optLong("last_active_at", 0L)
         )
     }
@@ -1026,8 +1192,12 @@ object AgyJsonParser {
         val activeTimers = if (hasActiveTimers && !root.isNull("active_timers")) parseActiveTimers(root.optJSONArray("active_timers")) else emptyList()
         val hasActiveTasks = root.has("active_tasks")
         val activeTasks = if (hasActiveTasks && !root.isNull("active_tasks")) parseActiveTasks(root.optJSONArray("active_tasks")) else emptyList()
+        val hasAliasField = root.has("alias")
+        val parsedAlias = if (hasAliasField && !root.isNull("alias")) root.optString("alias", "").trim() else ""
         val hasRoleField = root.has("role")
         val parsedRole = if (hasRoleField && !root.isNull("role")) parseSessionRoleSummary(root.optJSONObject("role")) else null
+        val hasTeamField = root.has("team")
+        val parsedTeam = if (hasTeamField && !root.isNull("team")) root.optJSONObject("team")?.let { parseSessionTeam(it) } else null
 
         return ChatSnapshot(
             type = root.optString("type", "snapshot"),
@@ -1056,8 +1226,12 @@ object AgyJsonParser {
             hasServerDraft = hasServerDraft,
             draftText = serverDraftText,
             draftUpdatedAt = serverDraftUpdatedAt,
+            hasAliasField = hasAliasField,
+            alias = parsedAlias,
             hasRoleField = hasRoleField,
-            role = parsedRole
+            role = parsedRole,
+            hasTeamField = hasTeamField,
+            team = parsedTeam
         )
     }
 
@@ -1362,6 +1536,153 @@ object AgyJsonParser {
             available = root.optBoolean("available", packs.isNotEmpty()) && packs.isNotEmpty(),
             defaultPack = root.optString("default_pack", "").trim(),
             packs = packs
+        )
+    }
+
+    fun parseAStudioStatus(raw: String): AStudioStatusSummary {
+        val root = JSONObject(raw)
+        val devArr = root.optJSONArray("devices") ?: JSONArray()
+        val devs = ArrayList<AStudioDesktopDevice>(devArr.length())
+        for (i in 0 until devArr.length()) {
+            val d = devArr.optJSONObject(i) ?: continue
+            val id = d.optString("device_id", "").trim()
+            if (id.isEmpty()) continue
+            devs.add(
+                AStudioDesktopDevice(
+                    deviceId = id,
+                    name = d.optString("name", ""),
+                    online = d.optBoolean("online", false),
+                    remoteEnabled = d.optBoolean("remote_enabled", false)
+                )
+            )
+        }
+        return AStudioStatusSummary(
+            configured = root.optBoolean("configured", false),
+            signedIn = root.optBoolean("signed_in", false),
+            uid = root.optString("uid", ""),
+            displayName = root.optString("display_name", ""),
+            targetDeviceId = root.optString("target_device_id", ""),
+            targetDeviceName = root.optString("target_device_name", ""),
+            connected = root.optBoolean("connected", false),
+            desktopOnline = root.optBoolean("desktop_online", false),
+            sessionCount = root.optInt("session_count", 0),
+            lastError = root.optString("last_error", ""),
+            devices = devs,
+            localInstalled = root.optBoolean("local_installed", false),
+            localRunning = root.optBoolean("local_running", false),
+            localVersion = root.optString("local_version", ""),
+            localVersionSupported = root.optBoolean("local_version_supported", false),
+            available = root.optBoolean("available", false),
+            canLaunch = root.optBoolean("can_launch", false)
+        )
+    }
+
+    fun parseAStudioWechatQR(raw: String): AStudioWechatQRResult {
+        val root = JSONObject(raw)
+        return AStudioWechatQRResult(
+            fd = root.optString("fd", "").trim(),
+            imageUrl = root.optString("image_url", "").trim(),
+            imageDataUrl = root.optString("image_data_url", "").trim(),
+            expiresInMs = root.optLong("expires_in_ms", 60_000L).coerceAtLeast(10_000L)
+        )
+    }
+
+    fun parseAStudioWechatPoll(raw: String): AStudioWechatPollResult {
+        val root = JSONObject(raw)
+        val arr = root.optJSONArray("accounts") ?: JSONArray()
+        val accounts = ArrayList<AStudioWechatAccountChoice>(arr.length())
+        for (i in 0 until arr.length()) {
+            val a = arr.optJSONObject(i) ?: continue
+            val aid = a.optString("account_id", "").trim()
+            if (aid.isEmpty()) continue
+            accounts.add(
+                AStudioWechatAccountChoice(
+                    accountId = aid,
+                    username = a.optString("username", "").trim()
+                )
+            )
+        }
+        return AStudioWechatPollResult(
+            status = root.optString("status", "").trim(),
+            accounts = accounts
+        )
+    }
+
+    fun parseAStudioModels(raw: String): AStudioModelsPayload {
+        val root = JSONObject(raw)
+        val mArr = root.optJSONArray("models") ?: JSONArray()
+        val models = ArrayList<AStudioModelOption>(mArr.length())
+        for (i in 0 until mArr.length()) {
+            val m = mArr.optJSONObject(i) ?: continue
+            val id = m.optString("model_id", "").trim()
+            if (id.isEmpty()) continue
+            val efArr = m.optJSONArray("reasoning_efforts") ?: JSONArray()
+            val efforts = ArrayList<String>(efArr.length())
+            for (j in 0 until efArr.length()) {
+                val ef = efArr.optString(j, "").trim()
+                if (ef.isNotEmpty()) efforts.add(ef)
+            }
+            models.add(
+                AStudioModelOption(
+                    modelId = id,
+                    name = m.optString("name", "").trim(),
+                    group = m.optString("group", "").trim(),
+                    disabled = m.optBoolean("disabled", false),
+                    reasoningEfforts = efforts
+                )
+            )
+        }
+        val pArr = root.optJSONArray("projects") ?: JSONArray()
+        val projects = ArrayList<AStudioProjectOption>(pArr.length())
+        for (i in 0 until pArr.length()) {
+            val p = pArr.optJSONObject(i) ?: continue
+            val id = p.optString("id", "").trim()
+            if (id.isEmpty()) continue
+            projects.add(
+                AStudioProjectOption(
+                    id = id,
+                    title = p.optString("title", "").trim(),
+                    workspaceRoot = p.optString("workspace_root", "").trim()
+                )
+            )
+        }
+        val pmArr = root.optJSONArray("permission_modes") ?: JSONArray()
+        val perms = ArrayList<AStudioPermissionMode>(pmArr.length())
+        for (i in 0 until pmArr.length()) {
+            val pm = pmArr.optJSONObject(i) ?: continue
+            val v = pm.optString("value", "").trim()
+            if (v.isEmpty()) continue
+            perms.add(
+                AStudioPermissionMode(
+                    value = v,
+                    label = pm.optString("label", "").trim().ifBlank { v }
+                )
+            )
+        }
+        val sObj = root.optJSONObject("settings")
+        val settings = if (sObj != null) {
+            AStudioSessionSettings(
+                modelId = sObj.optString("model_id", "").trim(),
+                reasoningEffort = sObj.optString("reasoning_effort", "").trim(),
+                permissionMode = sObj.optString("permission_mode", "").trim()
+            )
+        } else {
+            AStudioSessionSettings()
+        }
+        return AStudioModelsPayload(
+            models = models,
+            projects = projects,
+            permissionModes = perms,
+            settings = settings
+        )
+    }
+
+    fun parseAStudioCreateResult(raw: String): AStudioCreateResult {
+        val root = JSONObject(raw)
+        return AStudioCreateResult(
+            conversationId = root.optString("conversation_id", "").trim(),
+            wtPid = root.optLong("wt_pid", 0L),
+            modelId = root.optString("model_id", "").trim()
         )
     }
 }

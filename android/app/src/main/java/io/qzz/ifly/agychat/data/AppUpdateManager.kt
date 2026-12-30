@@ -830,10 +830,9 @@ object AppUpdateManager {
             "未知大小"
         }
         val notes = info.releaseNotes.ifBlank { "包含体验优化与稳定性修复。" }.take(1200)
-        val primaryHost = getPrimaryProxy(activity).toHttpUrlOrNull()?.host.orEmpty().ifBlank { "CF 代理" }
         val msg = buildString {
             append("安装包：${info.apkName} ($sizeText)\n")
-            append("下载策略：优先 $primaryHost 加速，失败自动降级公共代理与 GitHub 直连，支持后台下载管理并在安装前强制校验 SHA-256。\n\n")
+            append("支持后台断点续传，下载完成后将自动校验安装包完整性。\n\n")
             append("更新内容：\n")
             append(notes)
         }

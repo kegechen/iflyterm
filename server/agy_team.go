@@ -18,14 +18,51 @@ const (
 	teamColdHydrateMaxItems = 20
 )
 
+// AgyTeamMemberSummary describes a teammate session inside a teamwork squad.
+type AgyTeamMemberSummary struct {
+	ConversationID string `json:"conversation_id,omitempty"`
+	ShortID        string `json:"short_id"`
+	Alias          string `json:"alias,omitempty"`
+	WTPID          uint32 `json:"wt_pid,omitempty"`
+	Title          string `json:"title,omitempty"`
+	Direct         bool   `json:"direct,omitempty"`
+}
+
 // SessionTeamInfo describes the isolated teamwork squad an active session currently belongs to.
 type SessionTeamInfo struct {
-	TeamID       string   `json:"team_id"`       // e.g. "team-a1b2" (min short code in squad)
-	ColorIndex   int      `json:"color_index"`   // 0..7 deterministic collision-free palette index
-	MemberCount  int      `json:"member_count"`  // >= 2
-	DirectPeers  []string `json:"direct_peers"`  // short codes directly interacting with this session
-	Peers        []string `json:"peers"`         // all teammates' short codes (sorted, excluding self)
-	LastActiveAt int64    `json:"last_active_at"` // Unix ms of latest squad edge activity
+	TeamID           string                 `json:"team_id"`                      // e.g. "team-a1b2" (min short code in squad)
+	ColorIndex       int                    `json:"color_index"`                  // 0..7 deterministic collision-free palette index
+	MemberCount      int                    `json:"member_count"`                 // >= 2
+	DirectPeers      []string               `json:"direct_peers"`                 // short codes directly interacting with this session
+	Peers            []string               `json:"peers"`                        // all teammates' short codes (sorted, excluding self)
+	DirectPeerLabels []string               `json:"direct_peer_labels,omitempty"` // display labels (@alias preferred, fallback #xxxx)
+	PeerLabels       []string               `json:"peer_labels,omitempty"`        // all teammates' display labels
+	PeerAliases      map[string]string      `json:"peer_aliases,omitempty"`       // #xxxx -> alias map for teammates with aliases
+	SummaryText      string                 `json:"summary_text,omitempty"`       // e.g. "与 @安卓端 协同" / "与 @安卓端 等 2 个协同"
+	Members          []AgyTeamMemberSummary `json:"members,omitempty"`            // structured teammate list (excluding self)
+	LastActiveAt     int64                  `json:"last_active_at"`               // Unix ms of latest squad edge activity
+}
+
+func formatTeamSummaryText(labels []string) string {
+	if len(labels) == 0 {
+		return ""
+	}
+	if len(labels) == 1 {
+		return fmt.Sprintf("与 %s 协同", labels[0])
+	}
+	return fmt.Sprintf("与 %s 等 %d 个协同", labels[0], len(labels))
+}
+
+func teamInfoSig(ti *SessionTeamInfo) string {
+	if ti == nil {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s:%d:%d:%s|", ti.TeamID, ti.ColorIndex, ti.MemberCount, ti.SummaryText)
+	for _, m := range ti.Members {
+		fmt.Fprintf(&b, "%s=%s:%t,", m.ShortID, m.Alias, m.Direct)
+	}
+	return b.String()
 }
 
 type teamEdgeKey struct {
@@ -183,6 +220,25 @@ func buildUniqueShortCodeMap(tabs []AgyTabSummary) map[string]string {
 	return out
 }
 
+// buildUniqueAliasMap resolves normalized lowercase alias -> convID for active tabs.
+func buildUniqueAliasMap(tabs []AgyTabSummary) map[string]string {
+	out := make(map[string]string, len(tabs))
+	for _, tab := range tabs {
+		if !tab.HasAgy || !isValidConvID(tab.ConversationID) {
+			continue
+		}
+		al := strings.TrimSpace(tab.Alias)
+		if al == "" {
+			continue
+		}
+		norm := strings.ToLower(al)
+		if _, exists := out[norm]; !exists {
+			out[norm] = tab.ConversationID
+		}
+	}
+	return out
+}
+
 // IngestPromptSignals inspects a prompt delivered to targetCID (and optional explicitSourceCID)
 // and records strong cross-session delivery edges or @#xxxx mention edges against active tabs.
 func (t *agyTeamTracker) IngestPromptSignals(targetCID, explicitSourceCID, text string, activeTabs []AgyTabSummary, now time.Time) {
@@ -257,6 +313,20 @@ func (t *agyTeamTracker) ingestPromptSignalsInternal(targetCID, explicitSourceCI
 		mentionedOnce[peerCID] = true
 		if claimColdEdge("M", peerCID) {
 			t.RecordMention(targetCID, peerCID, now)
+		}
+	}
+
+	// Scan @alias mentions against active session aliases (skipping emails and file paths).
+	if aliasMap := buildUniqueAliasMap(activeTabs); len(aliasMap) > 0 {
+		for _, normAlias := range extractSessionAliasMentions(text, aliasMap) {
+			peerCID := aliasMap[normAlias]
+			if peerCID == "" || peerCID == targetCID || strongMatched[peerCID] || mentionedOnce[peerCID] {
+				continue
+			}
+			mentionedOnce[peerCID] = true
+			if claimColdEdge("M", peerCID) {
+				t.RecordMention(targetCID, peerCID, now)
+			}
 		}
 	}
 }
@@ -375,12 +445,16 @@ func (t *agyTeamTracker) ComputeTeams(tabs []AgyTabSummary, now time.Time) map[s
 		now = time.Now()
 	}
 	activeCodes := make(map[string]string, len(tabs))
+	activeTabsByCID := make(map[string]AgyTabSummary, len(tabs))
 	for _, tab := range tabs {
 		if !tab.HasAgy || !isValidConvID(tab.ConversationID) {
 			continue
 		}
 		if code := shortSessionCode(tab.ConversationID); code != "" {
 			activeCodes[tab.ConversationID] = code
+			if _, exists := activeTabsByCID[tab.ConversationID]; !exists || strings.TrimSpace(tab.Alias) != "" {
+				activeTabsByCID[tab.ConversationID] = tab
+			}
 		}
 	}
 	if len(activeCodes) < 2 {
@@ -583,23 +657,57 @@ func (t *agyTeamTracker) ComputeTeams(tabs []AgyTabSummary, now time.Time) map[s
 		for _, selfCID := range sq.members {
 			var allPeers []string
 			var directPeers []string
+			var allLabels []string
+			var directLabels []string
+			var peerAliases map[string]string
+			members := make([]AgyTeamMemberSummary, 0, len(sq.members)-1)
 			for _, otherCID := range sq.members {
 				if otherCID == selfCID {
 					continue
 				}
 				code := activeCodes[otherCID]
-				allPeers = append(allPeers, code)
-				if directAdj[selfCID][otherCID] {
-					directPeers = append(directPeers, code)
+				otherTab := activeTabsByCID[otherCID]
+				alias := strings.TrimSpace(otherTab.Alias)
+				label := code
+				if alias != "" {
+					label = "@" + alias
+					if peerAliases == nil {
+						peerAliases = make(map[string]string)
+					}
+					peerAliases[code] = alias
 				}
+				isDirect := directAdj[selfCID][otherCID]
+				allPeers = append(allPeers, code)
+				allLabels = append(allLabels, label)
+				if isDirect {
+					directPeers = append(directPeers, code)
+					directLabels = append(directLabels, label)
+				}
+				members = append(members, AgyTeamMemberSummary{
+					ConversationID: otherCID,
+					ShortID:        code,
+					Alias:          alias,
+					WTPID:          otherTab.WTPID,
+					Title:          otherTab.Title,
+					Direct:         isDirect,
+				})
+			}
+			summaryLabels := directLabels
+			if len(summaryLabels) == 0 {
+				summaryLabels = allLabels
 			}
 			out[selfCID] = &SessionTeamInfo{
-				TeamID:       sq.teamID,
-				ColorIndex:   sq.colorIndex,
-				MemberCount:  len(sq.members),
-				DirectPeers:  directPeers,
-				Peers:        allPeers,
-				LastActiveAt: sq.lastActive.UnixMilli(),
+				TeamID:           sq.teamID,
+				ColorIndex:       sq.colorIndex,
+				MemberCount:      len(sq.members),
+				DirectPeers:      directPeers,
+				Peers:            allPeers,
+				DirectPeerLabels: directLabels,
+				PeerLabels:       allLabels,
+				PeerAliases:      peerAliases,
+				SummaryText:      formatTeamSummaryText(summaryLabels),
+				Members:          members,
+				LastActiveAt:     sq.lastActive.UnixMilli(),
 			}
 		}
 	}

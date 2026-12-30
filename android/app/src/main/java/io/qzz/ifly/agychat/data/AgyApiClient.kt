@@ -953,6 +953,70 @@ class AgyApiClient(
         return "HTTP $code: ${raw.take(160)}"
     }
 
+    fun setSessionAlias(
+        conversationId: String,
+        pid: Long,
+        alias: String,
+        clear: Boolean = false,
+        forceTransfer: Boolean = false,
+        hostTag: HostTag = hostTagProvider()
+    ): SessionAliasSaveResult {
+        val base = requireBaseUrl()
+        val aliasClient = client.newBuilder()
+            .callTimeout(12, TimeUnit.SECONDS)
+            .build()
+        val cid = conversationId.trim()
+        val payload = JSONObject().apply {
+            if (cid.isNotEmpty()) put("conversation_id", cid)
+            if (pid > 0L) put("pid", pid)
+            put("alias", if (clear) "" else alias.trim())
+            if (clear) put("clear", true)
+            if (forceTransfer) put("force_transfer", true)
+        }
+        val req = newReq("$base/api/agy/alias", hostTag)
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        aliasClient.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (resp.code == 404 || resp.code == 405) {
+                throw IOException("当前电脑端版本暂不支持会话别名，请先升级服务端")
+            }
+            val obj = runCatching { JSONObject(raw) }.getOrNull()
+            if (resp.code == 409) {
+                val errCode = obj?.optString("code", "").orEmpty().trim().ifEmpty { "alias_conflict" }
+                val errMsg = obj?.optString("error", "").orEmpty().trim()
+                    .ifEmpty { "该别名已被其他活跃会话占用" }
+                val conflict = SessionAliasConflict(
+                    ownerConvId = obj?.optString("owner_conv_id", "").orEmpty().trim(),
+                    ownerShortId = obj?.optString("owner_short_id", "").orEmpty().trim(),
+                    ownerPid = obj?.optLong("owner_pid", 0L) ?: 0L,
+                    ownerTitle = obj?.optString("owner_title", "").orEmpty().trim(),
+                    ownerActive = obj?.optBoolean("owner_active", true) ?: true,
+                    errorMessage = errMsg
+                )
+                return SessionAliasSaveResult(
+                    ok = false,
+                    alias = alias.trim(),
+                    conversationId = cid,
+                    pid = pid,
+                    conflict = conflict,
+                    errorMessage = errMsg,
+                    errorCode = errCode
+                )
+            }
+            if (!resp.isSuccessful) {
+                throw IOException(extractRoleApiError(resp.code, raw))
+            }
+            return SessionAliasSaveResult(
+                ok = obj?.optBoolean("ok", true) ?: true,
+                alias = obj?.optString("alias", if (clear) "" else alias.trim()).orEmpty().trim(),
+                conversationId = obj?.optString("conversation_id", cid).orEmpty().trim().ifEmpty { cid },
+                pid = obj?.optLong("pid", pid) ?: pid,
+                transferredFrom = obj?.optString("transferred_from", "").orEmpty().trim()
+            )
+        }
+    }
+
     fun dismissSessionState(
         conversationId: String,
         wtPid: Long,
@@ -1591,6 +1655,129 @@ class AgyApiClient(
                 )
             }
         }
+    }
+
+    // ── AStudio Remote Control APIs ───────────────────────────────────────────
+
+    fun fetchAStudioStatus(
+        refresh: Boolean = false,
+        hostTag: HostTag = hostTagProvider()
+    ): AStudioStatusSummary {
+        val base = requireBaseUrl()
+        val qs = if (refresh) "?refresh=1" else ""
+        val req = newReq("$base/api/astudio/status$qs", hostTag).get().build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}: ${raw.take(200)}")
+            }
+            return AgyJsonParser.parseAStudioStatus(raw)
+        }
+    }
+
+    fun createAStudioWechatQR(hostTag: HostTag = hostTagProvider()): AStudioWechatQRResult {
+        val base = requireBaseUrl()
+        val raw = postJson("$base/api/astudio/qr-code", JSONObject(), hostTag)
+        return AgyJsonParser.parseAStudioWechatQR(raw)
+    }
+
+    fun pollAStudioWechatQR(
+        fd: String,
+        accountId: String = "",
+        hostTag: HostTag = hostTagProvider()
+    ): AStudioWechatPollResult {
+        val base = requireBaseUrl()
+        val body = JSONObject().apply {
+            put("fd", fd)
+            if (accountId.isNotBlank()) put("account_id", accountId)
+        }
+        val raw = postJson("$base/api/astudio/qr-poll", body, hostTag)
+        return AgyJsonParser.parseAStudioWechatPoll(raw)
+    }
+
+    fun selectAStudioDevice(
+        deviceId: String = "",
+        remoteUrl: String = "",
+        name: String = "",
+        hostTag: HostTag = hostTagProvider()
+    ): String {
+        val base = requireBaseUrl()
+        val body = JSONObject().apply {
+            if (deviceId.isNotBlank()) put("device_id", deviceId)
+            if (remoteUrl.isNotBlank()) put("remote_url", remoteUrl)
+            if (name.isNotBlank()) put("name", name)
+        }
+        val raw = postJson("$base/api/astudio/select-device", body, hostTag)
+        return JSONObject(raw).optString("target_device_id", "")
+    }
+
+    fun fetchAStudioModels(
+        conversationId: String = "",
+        hostTag: HostTag = hostTagProvider()
+    ): AStudioModelsPayload {
+        val base = requireBaseUrl()
+        val qs = if (conversationId.isNotBlank()) {
+            "?conversation_id=${URLEncoder.encode(conversationId, "UTF-8")}"
+        } else ""
+        val req = newReq("$base/api/astudio/models$qs", hostTag).get().build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}: ${raw.take(200)}")
+            }
+            return AgyJsonParser.parseAStudioModels(raw)
+        }
+    }
+
+    fun updateAStudioSettings(
+        conversationId: String = "",
+        modelId: String = "",
+        reasoningEffort: String = "",
+        permissionMode: String = "",
+        hostTag: HostTag = hostTagProvider()
+    ) {
+        val base = requireBaseUrl()
+        val body = JSONObject().apply {
+            if (conversationId.isNotBlank()) put("conversation_id", conversationId)
+            if (modelId.isNotBlank()) put("model_id", modelId)
+            if (reasoningEffort.isNotBlank()) put("reasoning_effort", reasoningEffort)
+            if (permissionMode.isNotBlank()) put("permission_mode", permissionMode)
+        }
+        postJson("$base/api/astudio/settings", body, hostTag)
+    }
+
+    fun createAStudioSession(
+        text: String,
+        projectId: String = "",
+        modelId: String = "",
+        reasoningEffort: String = "",
+        permissionMode: String = "",
+        roleId: String = "",
+        extraConstraints: String = "",
+        hostTag: HostTag = hostTagProvider()
+    ): AStudioCreateResult {
+        val base = requireBaseUrl()
+        val body = JSONObject().apply {
+            put("text", text)
+            if (projectId.isNotBlank()) put("project_id", projectId)
+            if (modelId.isNotBlank()) put("model_id", modelId)
+            if (reasoningEffort.isNotBlank()) put("reasoning_effort", reasoningEffort)
+            if (permissionMode.isNotBlank()) put("permission_mode", permissionMode)
+            if (roleId.isNotBlank()) put("role_id", roleId)
+            if (extraConstraints.isNotBlank()) put("extra_constraints", extraConstraints)
+        }
+        val raw = postJson("$base/api/astudio/new", body, hostTag)
+        return AgyJsonParser.parseAStudioCreateResult(raw)
+    }
+
+    fun logoutAStudio(hostTag: HostTag = hostTagProvider()) {
+        val base = requireBaseUrl()
+        postJson("$base/api/astudio/logout", JSONObject(), hostTag)
+    }
+
+    fun launchAStudioApp(hostTag: HostTag = hostTagProvider()) {
+        val base = requireBaseUrl()
+        postJson("$base/api/astudio/launch", JSONObject(), hostTag)
     }
 
     private fun postJson(url: String, body: JSONObject, hostTag: HostTag): String {
