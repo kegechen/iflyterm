@@ -1123,11 +1123,11 @@ func tsnet_start(cStateDir, cHostname, cTargetAddr, cTargetHost, cAuthKey *C.cha
 	if bridgeGen != gen {
 		bridgeMu.Unlock()
 		cancel()
+		if tsCancel != nil {
+			tsCancel()
+		}
 		_ = ln.Close()
 		if reusedSrv == nil {
-			if tsCancel != nil {
-				tsCancel()
-			}
 			_ = srv.Close()
 		}
 		return -1
@@ -1135,7 +1135,7 @@ func tsnet_start(cStateDir, cHostname, cTargetAddr, cTargetHost, cAuthKey *C.cha
 	bridgeServer = srv
 	bridgeTsStateDir = stateDir
 	bridgeTsHostname = hostname
-	if reusedSrv == nil {
+	if tsCancel != nil {
 		bridgeTsCancel = tsCancel
 	}
 	bridgeProxy = httpSrv
