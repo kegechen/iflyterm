@@ -102,6 +102,19 @@ class VoiceSessionService : Service() {
         ERROR
     }
 
+    enum class AudioOutputRoute {
+        BLUETOOTH,
+        WIRED,
+        SPEAKER,
+        EARPIECE
+    }
+
+    enum class AudioInputRoute {
+        BLUETOOTH,
+        WIRED,
+        PHONE_MIC
+    }
+
     data class TranscriptEntry(
         val id: String,
         val role: String, // "user" | "assistant" | "system"
@@ -128,6 +141,12 @@ class VoiceSessionService : Service() {
         val statusHint: String = "未启动",
         val commitBufferProgress: Float = 0f, // 0..1 during 1.8s anti-early-send countdown
         val bluetoothScoActive: Boolean = false,
+        val audioOutputRoute: AudioOutputRoute = AudioOutputRoute.SPEAKER,
+        val audioInputRoute: AudioInputRoute = AudioInputRoute.PHONE_MIC,
+        val bluetoothHeadsetAvailable: Boolean = false,
+        val bluetoothHeadsetName: String = "",
+        val wiredHeadsetAvailable: Boolean = false,
+        val wiredHeadsetHasMic: Boolean = false,
         val entries: List<TranscriptEntry> = emptyList(),
         val pendingDispatch: VoicePendingDispatch? = null,
         val revokeCountdownMs: Long = 0L,
@@ -157,6 +176,8 @@ class VoiceSessionService : Service() {
         const val ACTION_STOP = "io.qzz.ifly.agychat.voice.STOP"
         const val ACTION_TOGGLE_PAUSE = "io.qzz.ifly.agychat.voice.TOGGLE_PAUSE"
         const val ACTION_TOGGLE_SPEAKER = "io.qzz.ifly.agychat.voice.TOGGLE_SPEAKER"
+        const val ACTION_SET_AUDIO_OUTPUT = "io.qzz.ifly.agychat.voice.SET_AUDIO_OUTPUT"
+        const val ACTION_SET_AUDIO_INPUT = "io.qzz.ifly.agychat.voice.SET_AUDIO_INPUT"
         const val ACTION_SEND_NOW = "io.qzz.ifly.agychat.voice.SEND_NOW"
         const val ACTION_REFRESH_PREFS = "io.qzz.ifly.agychat.voice.REFRESH_PREFS"
         const val ACTION_CONFIRM_DISPATCH = "io.qzz.ifly.agychat.voice.CONFIRM_DISPATCH"
@@ -172,6 +193,12 @@ class VoiceSessionService : Service() {
         const val EXTRA_FOCUS_TITLE = "focus_title"
         const val EXTRA_ENQUEUE_IF_BUSY = "enqueue_if_busy"
         const val EXTRA_ANNOUNCE_TEXT = "announce_text"
+        const val EXTRA_AUDIO_ROUTE = "audio_route"
+        const val ROUTE_BLUETOOTH = "bluetooth"
+        const val ROUTE_WIRED = "wired"
+        const val ROUTE_SPEAKER = "speaker"
+        const val ROUTE_EARPIECE = "earpiece"
+        const val ROUTE_PHONE_MIC = "phone_mic"
         private const val PLAYBACK_ENVELOPE_BUCKET_MS = 33
         private const val BARGE_IN_PREROLL_FRAMES = 10 // 10 * 40ms = 400ms pre-roll
         private const val SPEAKER_AEC_CONVERGENCE_MS = 400L
@@ -309,6 +336,7 @@ class VoiceSessionService : Service() {
     private var identitySyncJob: Job? = null
     private var ttsWorkerJob: Job? = null
     private var engine: VoicePluginEngine? = null
+    @Volatile
     private var audioRecord: AudioRecord? = null
     private var aec: AcousticEchoCanceler? = null
     private var ns: NoiseSuppressor? = null
@@ -447,30 +475,74 @@ class VoiceSessionService : Service() {
     private var revokeListeningArmed: Boolean = false
     private var bargeInSpeechFrames: Int = 0
 
+    @Volatile
+    private var desiredOutputRoute: AudioOutputRoute = AudioOutputRoute.SPEAKER
+    @Volatile
+    private var desiredInputRoute: AudioInputRoute = AudioInputRoute.PHONE_MIC
+    @Volatile
+    private var usingLegacyScoFallback: Boolean = false
+    private var legacyScoTimeoutJob: Job? = null
+    private val knownBtDeviceIds = HashSet<Int>()
+    private val knownWiredDeviceIds = HashSet<Int>()
+
     private val scoReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action != AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED) return
             val st = intent.getIntExtra(AudioManager.EXTRA_SCO_AUDIO_STATE, -1)
             val connected = st == AudioManager.SCO_AUDIO_STATE_CONNECTED
+            val am = audioManager ?: return
             if (st == AudioManager.SCO_AUDIO_STATE_DISCONNECTED) {
-                val am = audioManager
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && am != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     val commType = runCatching { am.communicationDevice?.type }.getOrNull()
                     if (commType == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || commType == AudioDeviceInfo.TYPE_BLE_HEADSET) {
                         // Modern API 31+ communication device owns the Bluetooth route; ignore stale/sticky SCO disconnect.
                         return
                     }
                 }
-                updateState { it.copy(bluetoothScoActive = false) }
-                if (_state.value.running && !stopping.get()) {
-                    am?.let { runCatching { it.isBluetoothScoOn = false } }
-                    // Stay in MODE_IN_COMMUNICATION and re-apply headset/speaker/earpiece route so sticky
-                    // SCO_DISCONNECTED broadcasts never reset am.mode to MODE_NORMAL and break hardware AEC.
-                    applyAudioOutputRoute()
+                refreshAvailableAudioDevices(am)
+                if (desiredOutputRoute == AudioOutputRoute.BLUETOOTH || desiredInputRoute == AudioInputRoute.BLUETOOTH) {
+                    // Bluetooth SCO dropped or rejected while BT was requested: fall back cleanly to wired/speaker + phone mic.
+                    val btStillAvail = _state.value.bluetoothHeadsetAvailable
+                    if (!btStillAvail || usingLegacyScoFallback) {
+                        usingLegacyScoFallback = false
+                        legacyScoTimeoutJob?.cancel()
+                        legacyScoTimeoutJob = null
+                        desiredOutputRoute = if (_state.value.wiredHeadsetAvailable) AudioOutputRoute.WIRED else AudioOutputRoute.SPEAKER
+                        desiredInputRoute = if (_state.value.wiredHeadsetHasMic) AudioInputRoute.WIRED else AudioInputRoute.PHONE_MIC
+                        if (_state.value.running && !stopping.get()) {
+                            applyAudioRoutes(desiredOutputRoute, desiredInputRoute, announceHint = false)
+                        }
+                    } else {
+                        updateState { it.copy(bluetoothScoActive = false) }
+                    }
+                } else {
+                    updateState { it.copy(bluetoothScoActive = false) }
+                    if (_state.value.running && !stopping.get()) {
+                        runCatching { am.isBluetoothScoOn = false }
+                    }
                 }
                 return
             }
-            updateState { it.copy(bluetoothScoActive = connected) }
+            if (connected && _state.value.running && !stopping.get()) {
+                legacyScoTimeoutJob?.cancel()
+                legacyScoTimeoutJob = null
+                refreshAvailableAudioDevices(am)
+                if (desiredOutputRoute == AudioOutputRoute.BLUETOOTH || desiredInputRoute == AudioInputRoute.BLUETOOTH) {
+                    updateState {
+                        it.copy(
+                            bluetoothScoActive = true,
+                            speakerOn = false,
+                            audioOutputRoute = AudioOutputRoute.BLUETOOTH,
+                            audioInputRoute = desiredInputRoute
+                        )
+                    }
+                    synchronized(audioLifecycleLock) {
+                        if (!stopping.get() && _state.value.running) {
+                            applyPreferredMicInput(am, desiredInputRoute)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -501,6 +573,8 @@ class VoiceSessionService : Service() {
             ACTION_STOP -> stopSessionAndSelf()
             ACTION_TOGGLE_PAUSE -> handleTogglePause()
             ACTION_TOGGLE_SPEAKER -> handleToggleSpeaker()
+            ACTION_SET_AUDIO_OUTPUT -> handleSetAudioOutput(intent.getStringExtra(EXTRA_AUDIO_ROUTE).orEmpty())
+            ACTION_SET_AUDIO_INPUT -> handleSetAudioInput(intent.getStringExtra(EXTRA_AUDIO_ROUTE).orEmpty())
             ACTION_SEND_NOW -> handleManualSendNow()
             ACTION_REFRESH_PREFS -> {
                 val name = VoiceModelPluginStore.getAssistantName(this)
@@ -1132,71 +1206,341 @@ class VoiceSessionService : Service() {
 
     private fun handleToggleSpeaker() {
         lastVoiceActivityAtMs = System.currentTimeMillis()
-        if (_state.value.bluetoothScoActive) {
-            updateState { it.copy(statusHint = "当前正在使用蓝牙耳麦") }
-            return
+        val am = audioManager ?: return
+        refreshAvailableAudioDevices(am)
+        val st = _state.value
+        val nextOutput = when {
+            st.bluetoothHeadsetAvailable -> when (st.audioOutputRoute) {
+                AudioOutputRoute.BLUETOOTH -> AudioOutputRoute.SPEAKER
+                AudioOutputRoute.SPEAKER -> AudioOutputRoute.EARPIECE
+                else -> AudioOutputRoute.BLUETOOTH
+            }
+            st.wiredHeadsetAvailable -> when (st.audioOutputRoute) {
+                AudioOutputRoute.WIRED -> AudioOutputRoute.SPEAKER
+                else -> AudioOutputRoute.WIRED
+            }
+            else -> if (st.audioOutputRoute == AudioOutputRoute.SPEAKER) {
+                AudioOutputRoute.EARPIECE
+            } else {
+                AudioOutputRoute.SPEAKER
+            }
         }
-        val nextSpeaker = !_state.value.speakerOn
-        updateState {
-            it.copy(
-                speakerOn = nextSpeaker,
-                statusHint = if (nextSpeaker) "已切换为扬声器免提" else "已切换为听筒模式"
-            )
+        val nextInput = when (nextOutput) {
+            AudioOutputRoute.BLUETOOTH -> AudioInputRoute.BLUETOOTH
+            AudioOutputRoute.WIRED -> if (st.wiredHeadsetHasMic) AudioInputRoute.WIRED else AudioInputRoute.PHONE_MIC
+            AudioOutputRoute.SPEAKER, AudioOutputRoute.EARPIECE ->
+                if (desiredInputRoute == AudioInputRoute.BLUETOOTH) AudioInputRoute.PHONE_MIC else desiredInputRoute
         }
-        applyAudioOutputRoute()
+        applyAudioRoutes(nextOutput, nextInput, announceHint = true)
+    }
+
+    private fun handleSetAudioOutput(routeKey: String) {
+        lastVoiceActivityAtMs = System.currentTimeMillis()
+        val am = audioManager ?: return
+        refreshAvailableAudioDevices(am)
+        val st = _state.value
+        val targetOut = when (routeKey) {
+            ROUTE_BLUETOOTH -> if (st.bluetoothHeadsetAvailable) AudioOutputRoute.BLUETOOTH else return
+            ROUTE_WIRED -> if (st.wiredHeadsetAvailable) AudioOutputRoute.WIRED else return
+            ROUTE_EARPIECE -> AudioOutputRoute.EARPIECE
+            else -> AudioOutputRoute.SPEAKER
+        }
+        val targetIn = when (targetOut) {
+            AudioOutputRoute.BLUETOOTH -> {
+                // Keep PHONE_MIC if user already explicitly chose phone mic; otherwise auto-pair BT mic too.
+                if (desiredInputRoute == AudioInputRoute.PHONE_MIC && st.audioOutputRoute == AudioOutputRoute.BLUETOOTH) {
+                    AudioInputRoute.PHONE_MIC
+                } else {
+                    AudioInputRoute.BLUETOOTH
+                }
+            }
+            AudioOutputRoute.WIRED -> {
+                if (st.wiredHeadsetHasMic && desiredInputRoute != AudioInputRoute.PHONE_MIC) {
+                    AudioInputRoute.WIRED
+                } else {
+                    AudioInputRoute.PHONE_MIC
+                }
+            }
+            AudioOutputRoute.SPEAKER, AudioOutputRoute.EARPIECE -> {
+                // Leaving Bluetooth SCO disables BT HFP mic on Android; fall back mic to wired/phone cleanly.
+                if (desiredInputRoute == AudioInputRoute.BLUETOOTH) {
+                    if (st.wiredHeadsetHasMic) AudioInputRoute.WIRED else AudioInputRoute.PHONE_MIC
+                } else {
+                    desiredInputRoute
+                }
+            }
+        }
+        applyAudioRoutes(targetOut, targetIn, announceHint = true)
+    }
+
+    private fun handleSetAudioInput(routeKey: String) {
+        lastVoiceActivityAtMs = System.currentTimeMillis()
+        val am = audioManager ?: return
+        refreshAvailableAudioDevices(am)
+        val st = _state.value
+        val targetIn = when (routeKey) {
+            ROUTE_BLUETOOTH -> if (st.bluetoothHeadsetAvailable) AudioInputRoute.BLUETOOTH else return
+            ROUTE_WIRED -> if (st.wiredHeadsetHasMic) AudioInputRoute.WIRED else return
+            else -> AudioInputRoute.PHONE_MIC
+        }
+        // On Android HFP/BLE, using the Bluetooth headset microphone requires activating the
+        // Bluetooth communication device (which simultaneously routes call output to the Bluetooth headset).
+        val targetOut = if (targetIn == AudioInputRoute.BLUETOOTH) {
+            AudioOutputRoute.BLUETOOTH
+        } else {
+            desiredOutputRoute
+        }
+        applyAudioRoutes(targetOut, targetIn, announceHint = true)
     }
 
     private fun applyAudioOutputRoute() {
+        applyAudioRoutes(desiredOutputRoute, desiredInputRoute, announceHint = false)
+    }
+
+    private fun applyAudioRoutes(
+        targetOutput: AudioOutputRoute,
+        targetInput: AudioInputRoute,
+        announceHint: Boolean
+    ) {
         val am = audioManager ?: return
-        if (_state.value.bluetoothScoActive) return
-        val speaker = _state.value.speakerOn
-        runCatching {
-            // Always stay in MODE_IN_COMMUNICATION during a voice call so Android HAL hardware
-            // AcousticEchoCanceler receives the USAGE_VOICE_COMMUNICATION far-end reference on
-            // loudspeaker as well as earpiece (enabling full-duplex speakerphone barge-in).
-            am.mode = AudioManager.MODE_IN_COMMUNICATION
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val curCommType = am.communicationDevice?.type
-                if (curCommType == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || curCommType == AudioDeviceInfo.TYPE_BLE_HEADSET) {
-                    return
+        refreshAvailableAudioDevices(am)
+        val stNow = _state.value
+
+        var effOut = targetOutput
+        if (effOut == AudioOutputRoute.BLUETOOTH && !stNow.bluetoothHeadsetAvailable) {
+            effOut = if (stNow.wiredHeadsetAvailable) AudioOutputRoute.WIRED else AudioOutputRoute.SPEAKER
+        } else if (effOut == AudioOutputRoute.WIRED && !stNow.wiredHeadsetAvailable) {
+            effOut = AudioOutputRoute.SPEAKER
+        }
+
+        var effIn = targetInput
+        if (effIn == AudioInputRoute.BLUETOOTH && !stNow.bluetoothHeadsetAvailable) {
+            effIn = if (stNow.wiredHeadsetHasMic) AudioInputRoute.WIRED else AudioInputRoute.PHONE_MIC
+        } else if (effIn == AudioInputRoute.WIRED && !stNow.wiredHeadsetHasMic) {
+            effIn = AudioInputRoute.PHONE_MIC
+        }
+        // Enforce HFP duplex invariant: BT mic requires BT comm link.
+        if (effIn == AudioInputRoute.BLUETOOTH) {
+            effOut = AudioOutputRoute.BLUETOOTH
+        }
+
+        desiredOutputRoute = effOut
+        desiredInputRoute = effIn
+
+        var btRouted = false
+        var appliedInputType = -1
+        var legacyScoPending = false
+        synchronized(audioLifecycleLock) {
+            if (stopping.get() || !_state.value.running) return
+            legacyScoTimeoutJob?.cancel()
+            legacyScoTimeoutJob = null
+            usingLegacyScoFallback = false
+            runCatching {
+                // Always stay in MODE_IN_COMMUNICATION during a voice call so Android HAL hardware
+                // AcousticEchoCanceler and Bluetooth HFP/BLE communication routing work cleanly.
+                am.mode = AudioManager.MODE_IN_COMMUNICATION
+
+                if (effOut == AudioOutputRoute.BLUETOOTH) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val btDev = findBluetoothCommDevice(am)
+                        if (btDev != null) {
+                            @Suppress("DEPRECATION")
+                            am.isSpeakerphoneOn = false
+                            btRouted = runCatching { am.setCommunicationDevice(btDev) }.getOrDefault(false)
+                        }
+                    }
+                    if (!btRouted) {
+                        val canLegacySco = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+                        if (canLegacySco && am.isBluetoothScoAvailableOffCall && hasConnectedBluetoothScoHeadset(am)) {
+                            runCatching {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                    am.clearCommunicationDevice()
+                                }
+                                @Suppress("DEPRECATION")
+                                am.isSpeakerphoneOn = false
+                                am.startBluetoothSco()
+                                am.isBluetoothScoOn = true
+                                usingLegacyScoFallback = true
+                                legacyScoPending = true
+                                btRouted = true
+                            }
+                        }
+                    }
+                    if (!btRouted) {
+                        // Fallback gracefully if BT headset refused communication link.
+                        effOut = if (stNow.wiredHeadsetAvailable) AudioOutputRoute.WIRED else AudioOutputRoute.SPEAKER
+                        effIn = if (effIn == AudioInputRoute.BLUETOOTH) {
+                            if (stNow.wiredHeadsetHasMic) AudioInputRoute.WIRED else AudioInputRoute.PHONE_MIC
+                        } else effIn
+                        desiredOutputRoute = effOut
+                        desiredInputRoute = effIn
+                    }
                 }
-                val avail = am.availableCommunicationDevices
-                val wiredDev = avail.firstOrNull {
+
+                if (effOut != AudioOutputRoute.BLUETOOTH) {
+                    runCatching {
+                        am.isBluetoothScoOn = false
+                        am.stopBluetoothSco()
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val avail = runCatching { am.availableCommunicationDevices }.getOrDefault(emptyList())
+                        val targetDev = when (effOut) {
+                            AudioOutputRoute.WIRED -> avail.firstOrNull {
+                                it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                                    it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                            }
+                            AudioOutputRoute.SPEAKER -> avail.firstOrNull {
+                                it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                            }
+                            AudioOutputRoute.EARPIECE -> avail.firstOrNull {
+                                it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                            }
+                            AudioOutputRoute.BLUETOOTH -> null
+                        }
+                        if (targetDev != null) {
+                            runCatching { am.setCommunicationDevice(targetDev) }
+                        } else {
+                            runCatching { am.clearCommunicationDevice() }
+                        }
+                        @Suppress("DEPRECATION")
+                        am.isSpeakerphoneOn = (effOut == AudioOutputRoute.SPEAKER)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        am.isSpeakerphoneOn = (effOut == AudioOutputRoute.SPEAKER)
+                    }
+                }
+            }
+            appliedInputType = applyPreferredMicInput(am, effIn)
+            if (legacyScoPending) {
+                legacyScoTimeoutJob = serviceScope.launch {
+                    delay(3000L)
+                    if (!stopping.get() && _state.value.running && usingLegacyScoFallback) {
+                        usingLegacyScoFallback = false
+                        val fbOut = if (_state.value.wiredHeadsetAvailable) AudioOutputRoute.WIRED else AudioOutputRoute.SPEAKER
+                        val fbIn = if (_state.value.wiredHeadsetHasMic) AudioInputRoute.WIRED else AudioInputRoute.PHONE_MIC
+                        applyAudioRoutes(fbOut, fbIn, announceHint = false)
+                    }
+                }
+            }
+        }
+        val btLabel = stNow.bluetoothHeadsetName.ifBlank { "蓝牙耳机" }
+        val hint = if (announceHint) {
+            val outText = when (effOut) {
+                AudioOutputRoute.BLUETOOTH -> btLabel
+                AudioOutputRoute.WIRED -> "有线耳机"
+                AudioOutputRoute.SPEAKER -> "扬声器"
+                AudioOutputRoute.EARPIECE -> "手机听筒"
+            }
+            val inText = when (effIn) {
+                AudioInputRoute.BLUETOOTH -> "蓝牙耳机麦"
+                AudioInputRoute.WIRED -> "有线耳机麦"
+                AudioInputRoute.PHONE_MIC -> "手机麦克风"
+            }
+            "已切换：输出 $outText · 麦克风 $inText"
+        } else {
+            null
+        }
+        DiagLogStore.log(
+            "Voice",
+            "audioRoute out=$effOut in=$effIn btRouted=$btRouted btAvail=${stNow.bluetoothHeadsetAvailable} wiredAvail=${stNow.wiredHeadsetAvailable} recPref=$appliedInputType"
+        )
+        updateState {
+            it.copy(
+                bluetoothScoActive = btRouted,
+                speakerOn = (effOut == AudioOutputRoute.SPEAKER),
+                audioOutputRoute = effOut,
+                audioInputRoute = effIn,
+                statusHint = hint ?: it.statusHint
+            )
+        }
+    }
+
+    private fun applyPreferredMicInput(am: AudioManager, inputRoute: AudioInputRoute): Int {
+        val rec = audioRecord ?: return -1
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return -1
+        val inputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_INPUTS) }.getOrNull().orEmpty()
+        val preferred: AudioDeviceInfo? = when (inputRoute) {
+            AudioInputRoute.BLUETOOTH -> inputs.firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && it.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+            }
+            AudioInputRoute.WIRED -> inputs.firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                    it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+            }
+            AudioInputRoute.PHONE_MIC -> inputs.firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC
+            }
+        }
+        runCatching { rec.preferredDevice = preferred }
+        return preferred?.type ?: -1
+    }
+
+    private fun findBluetoothCommDevice(am: AudioManager): AudioDeviceInfo? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null
+        val avail = runCatching { am.availableCommunicationDevices }.getOrDefault(emptyList())
+        return avail.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+            ?: avail.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLE_HEADSET }
+    }
+
+    private fun refreshAvailableAudioDevices(am: AudioManager) {
+        var btAvail = false
+        var btName = ""
+        var wiredAvail = false
+        var wiredHasMic = false
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val commDevs = runCatching { am.availableCommunicationDevices }.getOrDefault(emptyList())
+            val btComm = commDevs.firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+            }
+            if (btComm != null) {
+                btAvail = true
+                btName = btComm.productName?.toString()?.trim().orEmpty().take(24)
+            }
+            if (commDevs.any {
                     it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
                         it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
                         it.type == AudioDeviceInfo.TYPE_USB_HEADSET
                 }
-                if (wiredDev != null) {
-                    am.setCommunicationDevice(wiredDev)
-                    @Suppress("DEPRECATION")
-                    am.isSpeakerphoneOn = false
-                } else if (speaker) {
-                    val speakerDev = avail.firstOrNull {
-                        it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-                    }
-                    if (speakerDev != null) {
-                        am.setCommunicationDevice(speakerDev)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        am.isSpeakerphoneOn = true
-                    }
-                } else {
-                    val earpieceDev = avail.firstOrNull {
-                        it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
-                    }
-                    if (earpieceDev != null) {
-                        am.setCommunicationDevice(earpieceDev)
-                    } else {
-                        am.clearCommunicationDevice()
-                    }
-                    @Suppress("DEPRECATION")
-                    am.isSpeakerphoneOn = false
-                }
-            } else {
-                val useSpeaker = speaker && !hasWiredHeadsetConnected(am)
-                @Suppress("DEPRECATION")
-                am.isSpeakerphoneOn = useSpeaker
+            ) {
+                wiredAvail = true
             }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val outputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull().orEmpty()
+            val btOut = outputs.firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && it.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+            }
+            if (btOut != null) {
+                btAvail = true
+                if (btName.isBlank()) {
+                    btName = btOut.productName?.toString()?.trim().orEmpty().take(24)
+                }
+            }
+            if (outputs.any {
+                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                        it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                        it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                }
+            ) {
+                wiredAvail = true
+            }
+            val inputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_INPUTS) }.getOrNull().orEmpty()
+            wiredHasMic = inputs.any {
+                it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET || it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+            }
+        }
+        updateState {
+            it.copy(
+                bluetoothHeadsetAvailable = btAvail,
+                bluetoothHeadsetName = btName,
+                wiredHeadsetAvailable = wiredAvail,
+                wiredHeadsetHasMic = wiredHasMic
+            )
         }
     }
 
@@ -1380,6 +1724,7 @@ class VoiceSessionService : Service() {
             ns = runCatching { NoiseSuppressor.create(rec.audioSessionId)?.apply { enabled = true } }.getOrNull()
         }
         audioRecord = rec
+        audioManager?.let { applyPreferredMicInput(it, desiredInputRoute) }
         recording.set(true)
         rec.startRecording()
 
@@ -2631,23 +2976,17 @@ class VoiceSessionService : Service() {
     }
 
     private fun hasPrivateHeadsetConnected(): Boolean {
-        val am = audioManager ?: return false
-        if (_state.value.bluetoothScoActive) return true
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            val devices = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull() ?: return false
-            return devices.any { dev ->
-                dev.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-                    dev.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
-                    dev.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
-                    dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
-                    dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
-            }
-        }
-        return false
+        val st = _state.value
+        return st.audioOutputRoute == AudioOutputRoute.BLUETOOTH ||
+            st.audioOutputRoute == AudioOutputRoute.WIRED ||
+            st.audioOutputRoute == AudioOutputRoute.EARPIECE ||
+            st.bluetoothScoActive
     }
 
     private fun hasConnectedBluetoothScoHeadset(am: AudioManager): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (findBluetoothCommDevice(am) != null) return true
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             val devices = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull() ?: return false
             return devices.any { dev ->
@@ -2667,49 +3006,22 @@ class VoiceSessionService : Service() {
             }
         }
         registerAudioDeviceWatchers(am)
-        val canConnectBt = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
-            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
-        if (canConnectBt && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val btDev = runCatching {
-                am.availableCommunicationDevices.firstOrNull {
-                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
-                }
-            }.getOrNull()
-            if (btDev != null) {
-                val routed = runCatching {
-                    am.mode = AudioManager.MODE_IN_COMMUNICATION
-                    am.setCommunicationDevice(btDev)
-                }.getOrDefault(false)
-                if (routed) {
-                    updateState { it.copy(bluetoothScoActive = true) }
-                    return
-                }
-            }
+        // Enter communication mode before querying availableCommunicationDevices so Android exposes BT HFP/BLE endpoints.
+        runCatching { am.mode = AudioManager.MODE_IN_COMMUNICATION }
+        refreshAvailableAudioDevices(am)
+        val st = _state.value
+        val initOut = when {
+            st.bluetoothHeadsetAvailable -> AudioOutputRoute.BLUETOOTH
+            st.wiredHeadsetAvailable -> AudioOutputRoute.WIRED
+            st.speakerOn -> AudioOutputRoute.SPEAKER
+            else -> AudioOutputRoute.EARPIECE
         }
-        if (canConnectBt && am.isBluetoothScoAvailableOffCall && hasConnectedBluetoothScoHeadset(am)) {
-            runCatching {
-                am.mode = AudioManager.MODE_IN_COMMUNICATION
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    am.clearCommunicationDevice()
-                }
-                am.startBluetoothSco()
-                am.isBluetoothScoOn = true
-            }
-            serviceScope.launch {
-                delay(3000)
-                if (!_state.value.bluetoothScoActive && _state.value.running) {
-                    runCatching {
-                        am.isBluetoothScoOn = false
-                        am.stopBluetoothSco()
-                    }
-                    applyAudioOutputRoute()
-                }
-            }
-            return
+        val initIn = when (initOut) {
+            AudioOutputRoute.BLUETOOTH -> AudioInputRoute.BLUETOOTH
+            AudioOutputRoute.WIRED -> if (st.wiredHeadsetHasMic) AudioInputRoute.WIRED else AudioInputRoute.PHONE_MIC
+            else -> AudioInputRoute.PHONE_MIC
         }
-        // No Bluetooth communication headset active: apply communication mode + wired/speaker/earpiece route
-        // so Android HAL hardware AEC stays active.
-        applyAudioOutputRoute()
+        applyAudioRoutes(initOut, initIn, announceHint = false)
     }
 
     private fun registerAudioDeviceWatchers(am: AudioManager) {
@@ -2717,14 +3029,17 @@ class VoiceSessionService : Service() {
             if (commDeviceListener == null) {
                 val listener = AudioManager.OnCommunicationDeviceChangedListener { dev ->
                     if (stopping.get() || !_state.value.running) return@OnCommunicationDeviceChangedListener
+                    refreshAvailableAudioDevices(am)
                     val isBt = dev?.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
                         dev?.type == AudioDeviceInfo.TYPE_BLE_HEADSET
                     val wasBt = _state.value.bluetoothScoActive
                     if (wasBt != isBt) {
                         updateState { it.copy(bluetoothScoActive = isBt) }
-                        if (wasBt && !isBt) {
-                            // BLE / BT headset disconnected mid-call: restore speaker/wired route & Tier 2 AEC gate.
-                            applyAudioOutputRoute()
+                        if (wasBt && !isBt && desiredOutputRoute == AudioOutputRoute.BLUETOOTH && !_state.value.bluetoothHeadsetAvailable) {
+                            // BLE / BT headset disconnected mid-call: restore wired/speaker route & phone mic cleanly.
+                            val fbOut = if (_state.value.wiredHeadsetAvailable) AudioOutputRoute.WIRED else AudioOutputRoute.SPEAKER
+                            val fbIn = if (_state.value.wiredHeadsetHasMic) AudioInputRoute.WIRED else AudioInputRoute.PHONE_MIC
+                            applyAudioRoutes(fbOut, fbIn, announceHint = true)
                         }
                     }
                 }
@@ -2735,35 +3050,92 @@ class VoiceSessionService : Service() {
             }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && audioDeviceCallback == null) {
+            // Seed currently attached external headset IDs BEFORE registering AudioDeviceCallback so
+            // Android's initial sticky onAudioDevicesAdded replay and BT profile churn never clobber
+            // the user's chosen route or initial ready hint (P1-1).
+            synchronized(knownBtDeviceIds) {
+                knownBtDeviceIds.clear()
+                knownWiredDeviceIds.clear()
+                val existing = runCatching { am.getDevices(AudioManager.GET_DEVICES_ALL) }.getOrNull().orEmpty()
+                for (dev in existing) {
+                    if (dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+                    ) {
+                        knownBtDeviceIds.add(dev.id)
+                    } else if (dev.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                        dev.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                        dev.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                    ) {
+                        knownWiredDeviceIds.add(dev.id)
+                    }
+                }
+            }
             val cb = object : AudioDeviceCallback() {
                 override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
                     if (stopping.get() || !_state.value.running || removedDevices.isNullOrEmpty()) return
-                    val btRemoved = removedDevices.any {
-                        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && it.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+                    var btRemoved = false
+                    var wiredRemoved = false
+                    synchronized(knownBtDeviceIds) {
+                        for (dev in removedDevices) {
+                            if (dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+                            ) {
+                                knownBtDeviceIds.remove(dev.id)
+                                btRemoved = true
+                            } else if (dev.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                                dev.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                                dev.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                            ) {
+                                knownWiredDeviceIds.remove(dev.id)
+                                wiredRemoved = true
+                            }
+                        }
                     }
-                    val wiredRemoved = removedDevices.any {
-                        it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-                            it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
-                            it.type == AudioDeviceInfo.TYPE_USB_HEADSET
-                    }
-                    if (btRemoved && !hasConnectedBluetoothScoHeadset(am)) {
-                        updateState { it.copy(bluetoothScoActive = false) }
-                        applyAudioOutputRoute()
-                    } else if (wiredRemoved) {
-                        applyAudioOutputRoute()
+                    refreshAvailableAudioDevices(am)
+                    if (btRemoved && !_state.value.bluetoothHeadsetAvailable &&
+                        (desiredOutputRoute == AudioOutputRoute.BLUETOOTH || desiredInputRoute == AudioInputRoute.BLUETOOTH)
+                    ) {
+                        val fbOut = if (_state.value.wiredHeadsetAvailable) AudioOutputRoute.WIRED else AudioOutputRoute.SPEAKER
+                        val fbIn = if (_state.value.wiredHeadsetHasMic) AudioInputRoute.WIRED else AudioInputRoute.PHONE_MIC
+                        applyAudioRoutes(fbOut, fbIn, announceHint = true)
+                    } else if (wiredRemoved && !_state.value.wiredHeadsetAvailable &&
+                        (desiredOutputRoute == AudioOutputRoute.WIRED || desiredInputRoute == AudioInputRoute.WIRED)
+                    ) {
+                        val fbOut = if (_state.value.bluetoothHeadsetAvailable) AudioOutputRoute.BLUETOOTH else AudioOutputRoute.SPEAKER
+                        val fbIn = if (fbOut == AudioOutputRoute.BLUETOOTH) AudioInputRoute.BLUETOOTH else AudioInputRoute.PHONE_MIC
+                        applyAudioRoutes(fbOut, fbIn, announceHint = true)
                     }
                 }
 
                 override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
                     if (stopping.get() || !_state.value.running || addedDevices.isNullOrEmpty()) return
-                    val wiredAdded = addedDevices.any {
-                        it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-                            it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
-                            it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                    var brandNewBt = false
+                    var brandNewWired = false
+                    synchronized(knownBtDeviceIds) {
+                        for (dev in addedDevices) {
+                            if (dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+                            ) {
+                                if (knownBtDeviceIds.add(dev.id)) {
+                                    brandNewBt = true
+                                }
+                            } else if (dev.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                                dev.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                                dev.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                            ) {
+                                if (knownWiredDeviceIds.add(dev.id)) {
+                                    brandNewWired = true
+                                }
+                            }
+                        }
                     }
-                    if (wiredAdded && !_state.value.bluetoothScoActive) {
-                        applyAudioOutputRoute()
+                    refreshAvailableAudioDevices(am)
+                    if (brandNewBt && _state.value.bluetoothHeadsetAvailable) {
+                        // Automatically switch both output & mic only when a genuinely new Bluetooth headset connects.
+                        applyAudioRoutes(AudioOutputRoute.BLUETOOTH, AudioInputRoute.BLUETOOTH, announceHint = true)
+                    } else if (brandNewWired && _state.value.wiredHeadsetAvailable && desiredOutputRoute != AudioOutputRoute.BLUETOOTH) {
+                        val nextIn = if (_state.value.wiredHeadsetHasMic) AudioInputRoute.WIRED else AudioInputRoute.PHONE_MIC
+                        applyAudioRoutes(AudioOutputRoute.WIRED, nextIn, announceHint = true)
                     }
                 }
             }
@@ -2925,6 +3297,15 @@ class VoiceSessionService : Service() {
         runCatching { eng?.release() }
         SoundEffectManager.setVoiceCallSuppressed(false)
         AgyChatApp.instance.setVoiceSessionActive(false)
+        legacyScoTimeoutJob?.cancel()
+        legacyScoTimeoutJob = null
+        usingLegacyScoFallback = false
+        desiredOutputRoute = AudioOutputRoute.SPEAKER
+        desiredInputRoute = AudioInputRoute.PHONE_MIC
+        synchronized(knownBtDeviceIds) {
+            knownBtDeviceIds.clear()
+            knownWiredDeviceIds.clear()
+        }
         val nextDraftSeq = if (!mergedDraft.isNullOrEmpty()) handoffDraftSeqCounter.incrementAndGet() else 0L
         updateState { prev ->
             prev.copy(
@@ -2937,6 +3318,12 @@ class VoiceSessionService : Service() {
                 livePartialText = "",
                 commitBufferProgress = 0f,
                 bluetoothScoActive = false,
+                audioOutputRoute = AudioOutputRoute.SPEAKER,
+                audioInputRoute = AudioInputRoute.PHONE_MIC,
+                bluetoothHeadsetAvailable = false,
+                bluetoothHeadsetName = "",
+                wiredHeadsetAvailable = false,
+                wiredHeadsetHasMic = false,
                 pendingDispatch = null,
                 revokeCountdownMs = 0L,
                 statusHint = "已结束通话",

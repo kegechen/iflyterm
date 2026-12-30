@@ -217,7 +217,8 @@ class ChatActivity : AppCompatActivity() {
     private var voiceWaveAnimJob: Job? = null
     private var lastConsumedVoiceDraftSeq: Long = 0L
     private var lastInlineMicMuted: Boolean? = null
-    private var lastInlineSpeakerRoute: Int = -1 // 0=earpiece, 1=speaker, 2=bt
+    private var lastInlineMicRouteKey: String = ""
+    private var lastInlineSpeakerRoute: Int = -1 // 0=earpiece, 1=speaker, 2=bt, 3=wired
 
     private val pickImagesLauncher = registerForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(4)
@@ -2348,6 +2349,10 @@ class ChatActivity : AppCompatActivity() {
                 io.qzz.ifly.agychat.voice.VoiceSessionService.ACTION_TOGGLE_PAUSE
             )
         }
+        binding.btnVoiceInlineMic.setOnLongClickListener {
+            io.qzz.ifly.agychat.voice.VoiceAudioRouteSheet.show(this)
+            true
+        }
         binding.btnVoiceInlineHangup.setOnClickListener {
             io.qzz.ifly.agychat.voice.VoiceSessionService.sendCommand(
                 this,
@@ -2355,10 +2360,18 @@ class ChatActivity : AppCompatActivity() {
             )
         }
         binding.btnVoiceInlineSpeaker.setOnClickListener {
-            io.qzz.ifly.agychat.voice.VoiceSessionService.sendCommand(
-                this,
-                io.qzz.ifly.agychat.voice.VoiceSessionService.ACTION_TOGGLE_SPEAKER
-            )
+            if (io.qzz.ifly.agychat.voice.VoiceAudioRouteSheet.hasAnyExternalHeadset(this)) {
+                io.qzz.ifly.agychat.voice.VoiceAudioRouteSheet.show(this)
+            } else {
+                io.qzz.ifly.agychat.voice.VoiceSessionService.sendCommand(
+                    this,
+                    io.qzz.ifly.agychat.voice.VoiceSessionService.ACTION_TOGGLE_SPEAKER
+                )
+            }
+        }
+        binding.btnVoiceInlineSpeaker.setOnLongClickListener {
+            io.qzz.ifly.agychat.voice.VoiceAudioRouteSheet.show(this)
+            true
         }
         binding.btnVoiceInlineQuickAction.setOnClickListener {
             io.qzz.ifly.agychat.voice.VoiceSessionService.sendCommand(
@@ -2466,17 +2479,32 @@ class ChatActivity : AppCompatActivity() {
             shape = android.graphics.drawable.GradientDrawable.OVAL
             setColor(color)
         }
-        if (lastInlineMicMuted != muted) {
+        val micRouteKey = "$muted:${st.audioInputRoute.name}"
+        if (lastInlineMicMuted != muted || lastInlineMicRouteKey != micRouteKey) {
             lastInlineMicMuted = muted
-            binding.circleVoiceInlineMic.background = ovalBg(if (muted) 0xFFE2E8F0.toInt() else 0xFF334155.toInt())
+            lastInlineMicRouteKey = micRouteKey
+            binding.circleVoiceInlineMic.background = ovalBg(
+                when {
+                    muted -> 0xFFE2E8F0.toInt()
+                    st.audioInputRoute == io.qzz.ifly.agychat.voice.VoiceSessionService.AudioInputRoute.BLUETOOTH -> 0xFF0EA5E9.toInt()
+                    st.audioInputRoute == io.qzz.ifly.agychat.voice.VoiceSessionService.AudioInputRoute.WIRED -> 0xFF14B8A6.toInt()
+                    else -> 0xFF334155.toInt()
+                }
+            )
             binding.ivVoiceInlineMic.setImageResource(if (muted) R.drawable.ic_call_mic_off else R.drawable.ic_call_mic_on)
-            binding.tvVoiceInlineMic.text = if (muted) "麦已静音" else "麦克风"
+            binding.tvVoiceInlineMic.text = when {
+                muted -> "麦已静音"
+                st.audioInputRoute == io.qzz.ifly.agychat.voice.VoiceSessionService.AudioInputRoute.BLUETOOTH -> "蓝牙麦"
+                st.audioInputRoute == io.qzz.ifly.agychat.voice.VoiceSessionService.AudioInputRoute.WIRED -> "耳机麦"
+                else -> "麦克风"
+            }
         }
 
-        val routeCode = when {
-            st.bluetoothScoActive -> 2
-            st.speakerOn -> 1
-            else -> 0
+        val routeCode = when (st.audioOutputRoute) {
+            io.qzz.ifly.agychat.voice.VoiceSessionService.AudioOutputRoute.BLUETOOTH -> 2
+            io.qzz.ifly.agychat.voice.VoiceSessionService.AudioOutputRoute.WIRED -> 3
+            io.qzz.ifly.agychat.voice.VoiceSessionService.AudioOutputRoute.SPEAKER -> 1
+            io.qzz.ifly.agychat.voice.VoiceSessionService.AudioOutputRoute.EARPIECE -> 0
         }
         if (lastInlineSpeakerRoute != routeCode) {
             lastInlineSpeakerRoute = routeCode
@@ -2484,7 +2512,12 @@ class ChatActivity : AppCompatActivity() {
                 2 -> {
                     binding.circleVoiceInlineSpeaker.background = ovalBg(0xFF0EA5E9.toInt())
                     binding.ivVoiceInlineSpeaker.setImageResource(R.drawable.ic_call_speaker_on)
-                    binding.tvVoiceInlineSpeaker.text = "蓝牙耳麦"
+                    binding.tvVoiceInlineSpeaker.text = "蓝牙耳机"
+                }
+                3 -> {
+                    binding.circleVoiceInlineSpeaker.background = ovalBg(0xFF14B8A6.toInt())
+                    binding.ivVoiceInlineSpeaker.setImageResource(R.drawable.ic_call_speaker_on)
+                    binding.tvVoiceInlineSpeaker.text = "有线耳机"
                 }
                 1 -> {
                     binding.circleVoiceInlineSpeaker.background = ovalBg(0xFFE2E8F0.toInt())
@@ -2893,6 +2926,7 @@ class ChatActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         stopVoiceWaveAnimation(muted = false)
+        io.qzz.ifly.agychat.voice.VoiceAudioRouteSheet.dismissIfShowing()
         if (::inlineAudioPlayer.isInitialized) {
             inlineAudioPlayer.release()
         }

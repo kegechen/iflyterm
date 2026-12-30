@@ -187,6 +187,7 @@ class VoiceCallActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        VoiceAudioRouteSheet.dismissIfShowing()
         runCatching { activeSheet?.dismiss() }
         activeSheet = null
         orbAnimator?.cancel()
@@ -546,6 +547,10 @@ class VoiceCallActivity : AppCompatActivity() {
             setOnClickListener {
                 VoiceSessionService.sendCommand(this@VoiceCallActivity, VoiceSessionService.ACTION_TOGGLE_PAUSE)
             }
+            setOnLongClickListener {
+                VoiceAudioRouteSheet.show(this@VoiceCallActivity)
+                true
+            }
         }
         micBtnIcon = ImageView(this).apply {
             setImageResource(R.drawable.ic_call_mic_on)
@@ -588,7 +593,15 @@ class VoiceCallActivity : AppCompatActivity() {
             isClickable = true
             isFocusable = true
             setOnClickListener {
-                VoiceSessionService.sendCommand(this@VoiceCallActivity, VoiceSessionService.ACTION_TOGGLE_SPEAKER)
+                if (VoiceAudioRouteSheet.hasAnyExternalHeadset(this@VoiceCallActivity)) {
+                    VoiceAudioRouteSheet.show(this@VoiceCallActivity)
+                } else {
+                    VoiceSessionService.sendCommand(this@VoiceCallActivity, VoiceSessionService.ACTION_TOGGLE_SPEAKER)
+                }
+            }
+            setOnLongClickListener {
+                VoiceAudioRouteSheet.show(this@VoiceCallActivity)
+                true
             }
         }
         speakerBtnIcon = ImageView(this).apply {
@@ -748,9 +761,21 @@ class VoiceCallActivity : AppCompatActivity() {
                 ctxRow.visibility = if (showRetry || showInterrupt) View.VISIBLE else View.GONE
 
                 // Bottom 3-button visual states (WeChat / Doubao style)
-                micBtnCircle.background = circleBg(if (muted) Color.WHITE else 0x29FFFFFF)
+                micBtnCircle.background = circleBg(
+                    when {
+                        muted -> Color.WHITE
+                        st.audioInputRoute == VoiceSessionService.AudioInputRoute.BLUETOOTH -> 0xFF38BDF8.toInt()
+                        st.audioInputRoute == VoiceSessionService.AudioInputRoute.WIRED -> 0xFF14B8A6.toInt()
+                        else -> 0x29FFFFFF
+                    }
+                )
                 micBtnIcon.setImageResource(if (muted) R.drawable.ic_call_mic_off else R.drawable.ic_call_mic_on)
-                micBtnLabel.text = if (muted) "麦已静音" else "麦克风已开"
+                micBtnLabel.text = when {
+                    muted -> "麦已静音"
+                    st.audioInputRoute == VoiceSessionService.AudioInputRoute.BLUETOOTH -> "蓝牙耳机麦"
+                    st.audioInputRoute == VoiceSessionService.AudioInputRoute.WIRED -> "有线耳机麦"
+                    else -> "麦克风已开"
+                }
 
                 if (!st.running) {
                     hangupBtnCircle.background = circleBg(0xFF10B981.toInt())
@@ -760,18 +785,23 @@ class VoiceCallActivity : AppCompatActivity() {
                     hangupBtnLabel.text = "挂断"
                 }
 
-                when {
-                    st.bluetoothScoActive -> {
+                when (st.audioOutputRoute) {
+                    VoiceSessionService.AudioOutputRoute.BLUETOOTH -> {
                         speakerBtnCircle.background = circleBg(0xFF38BDF8.toInt())
                         speakerBtnIcon.setImageResource(R.drawable.ic_call_speaker_on)
-                        speakerBtnLabel.text = "蓝牙耳麦"
+                        speakerBtnLabel.text = "蓝牙耳机"
                     }
-                    st.speakerOn -> {
+                    VoiceSessionService.AudioOutputRoute.WIRED -> {
+                        speakerBtnCircle.background = circleBg(0xFF14B8A6.toInt())
+                        speakerBtnIcon.setImageResource(R.drawable.ic_call_speaker_on)
+                        speakerBtnLabel.text = "有线耳机"
+                    }
+                    VoiceSessionService.AudioOutputRoute.SPEAKER -> {
                         speakerBtnCircle.background = circleBg(Color.WHITE)
                         speakerBtnIcon.setImageResource(R.drawable.ic_call_speaker_on)
                         speakerBtnLabel.text = "扬声器已开"
                     }
-                    else -> {
+                    VoiceSessionService.AudioOutputRoute.EARPIECE -> {
                         speakerBtnCircle.background = circleBg(0x29FFFFFF)
                         speakerBtnIcon.setImageResource(R.drawable.ic_call_earpiece)
                         speakerBtnLabel.text = "听筒"
