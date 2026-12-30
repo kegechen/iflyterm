@@ -23,14 +23,20 @@ object VoiceTurnController {
         ",", "，", "、"
     )
 
-    // Complete 1-2 char conversational replies that must NOT incur the +1.1s incomplete extension.
+    // Complete short conversational replies that must NOT incur the +1.1s incomplete extension.
+    // Deliberately excludes bare single-char "发" so non-pending utterances starting with "发..." are not cut early.
     private val COMPLETE_SHORT_REPLIES = setOf(
         "好的", "好吧", "可以", "行吧", "行了", "是的", "对的", "没错", "继续", "展开",
         "说说", "听见", "听到", "收到", "明白", "懂了", "谢谢", "嗯好", "可以的", "没问题",
-        "发", "发吧", "发送", "派发", "取消", "算了", "挂了", "拜拜", "再见", "停"
+        "发吧", "发送", "派发", "取消", "算了", "挂了", "拜拜", "再见", "停"
     )
 
     private val CANCEL_KEYWORDS = listOf("取消", "算了", "别发", "停止", "不要发", "中止", "等等", "先不发", "不用发")
+
+    // Strictly anchored short cancel commands used ONLY when a pending dispatch draft is active (P1-3).
+    private val STRICT_FAST_CANCEL_REGEX = Regex(
+        "^(?:取消|算了|别发|不要发|先不发|不用发|中止)(?:吧|了)?$"
+    )
 
     // Strictly whole-utterance stop-broadcast matcher ("打断" / "别念了" / "停"):
     // Stops active TTS immediately without round-tripping to the LLM.
@@ -81,11 +87,20 @@ object VoiceTurnController {
     fun isFastVoiceCommand(rawText: String, hasPendingDispatch: Boolean = false): Boolean {
         val text = rawText.trim()
         if (text.isEmpty() || text.length > 16) return false
-        return matchesPureVoiceSendCommand(text) ||
+        if (matchesPureVoiceSendCommand(text) ||
             (hasPendingDispatch && matchesNaturalVoiceDispatchConfirm(text)) ||
-            matchesCancelCommand(text) ||
             matchesHangupCommand(text) ||
             matchesStopSpeakingCommand(text)
+        ) {
+            return true
+        }
+        if (hasPendingDispatch) {
+            val norm = normalizeForMatch(text)
+            if (norm.length in 2..6 && STRICT_FAST_CANCEL_REGEX.matches(norm)) {
+                return true
+            }
+        }
+        return false
     }
 
     /**
@@ -156,7 +171,8 @@ object VoiceTurnController {
     // modifications, resets, cancellations, and direct negations.
     // Must mirror server/voice_concierge.go:isExplicitVoiceSendConfirmation identically.
     private val QUESTION_GUARDS = listOf(
-        "吗", "么", "呢", "?", "？",
+        "吗", "呢", "?", "？",
+        "发么", "行么", "好么", "对么", "是么", "了么",
         "是否", "能不能", "可不可以", "行不行", "要不要",
         "发了吗", "发了没", "没有", "啥", "什么", "怎么", "为什么"
     )
@@ -198,6 +214,9 @@ object VoiceTurnController {
         while (changed) {
             changed = false
             for (lead in LEADING_CONFIRM_FILLERS) {
+                if (lead == "就" && (s.startsWith("就这样") || s.startsWith("就这么"))) {
+                    continue
+                }
                 if (s.startsWith(lead)) {
                     s = s.removePrefix(lead)
                     changed = true
@@ -415,8 +434,9 @@ object VoiceTurnController {
 
 /**
  * Splits incoming SSE text deltas into natural spoken sentences for low-latency TTS streaming.
- * Uses a fast first-chunk cut (>= 8 chars at comma/period or >= 20 chars) so voice response starts
- * quickly, then merges subsequent sentences naturally for smooth continuous speech.
+ * Uses a fast first-chunk cut (>= 6 chars at comma/period or >= 18 chars) with ASCII token
+ * (decimal/semver/path/URL) and UTF-16 surrogate-pair protection so voice response starts quickly
+ * without breaking numbers like "0.85" or versions like "v1.0.1".
  */
 class SpokenSentenceChunker {
     private val buf = StringBuilder()
@@ -432,7 +452,8 @@ class SpokenSentenceChunker {
             if (cutIdx < 0) break
             val sentence = buf.substring(0, cutIdx + 1).trim()
             buf.delete(0, cutIdx + 1)
-            if (sentence.isNotEmpty()) {
+            // Only emit & consume firstChunkEmitted when chunk has speakable text (skip leading bare punct).
+            if (sentence.any { it.isLetterOrDigit() }) {
                 ready.add(sentence)
                 firstChunkEmitted = true
             }
@@ -445,7 +466,7 @@ class SpokenSentenceChunker {
         val tail = buf.toString().trim()
         buf.setLength(0)
         firstChunkEmitted = false
-        return tail
+        return if (tail.any { it.isLetterOrDigit() }) tail else ""
     }
 
     @Synchronized
@@ -454,9 +475,14 @@ class SpokenSentenceChunker {
         firstChunkEmitted = false
     }
 
+    private fun isAsciiTokenChar(c: Char): Boolean =
+        (c in 'A'..'Z') || (c in 'a'..'z') || (c in '0'..'9') ||
+            c == '.' || c == '_' || c == '/' || c == ':' || c == '@' || c == '#' || c == '%' || c == '-'
+
     private fun findCutIndex(sb: CharSequence, isFirstChunk: Boolean): Int {
         val commaMin = if (isFirstChunk) 6 else 36
         val hardMax = if (isFirstChunk) 18 else 90
+        val tokenExtendMax = hardMax + 14
         for (i in 0 until sb.length) {
             val c = sb[i]
             if (c == '。' || c == '！' || c == '？' || c == '；' || c == '\n' || c == '!' || c == '?') {
@@ -467,7 +493,37 @@ class SpokenSentenceChunker {
             }
         }
         if (sb.length >= hardMax) {
-            return sb.length - 1
+            var cut = hardMax - 1
+            // Avoid splitting inside an ASCII word, decimal ("0.85"), semver ("v1.0.1"), path, or URL.
+            if (isAsciiTokenChar(sb[cut])) {
+                // First try extending up to tokenExtendMax to wait for token end if buffer already has it or more deltas are coming.
+                var end = cut
+                while (end + 1 < sb.length && end + 1 < tokenExtendMax && isAsciiTokenChar(sb[end + 1])) {
+                    end++
+                }
+                if (end + 1 == sb.length && sb.length < tokenExtendMax) {
+                    // Token may still be streaming in the next delta; wait briefly up to tokenExtendMax.
+                    return -1
+                }
+                if (end + 1 < sb.length && !isAsciiTokenChar(sb[end + 1])) {
+                    cut = end
+                } else {
+                    // Backtrack to before the ASCII token if a clean boundary exists after char 4.
+                    var back = cut
+                    while (back > 4 && isAsciiTokenChar(sb[back])) {
+                        back--
+                    }
+                    if (!isAsciiTokenChar(sb[back])) {
+                        cut = back
+                    }
+                }
+            }
+            // Never split a UTF-16 surrogate pair (e.g. emoji).
+            if (cut >= 0 && cut < sb.length && Character.isHighSurrogate(sb[cut])) {
+                cut = if (cut + 1 < sb.length) cut + 1 else cut - 1
+            }
+            if (cut < 0) return -1
+            return cut
         }
         return -1
     }

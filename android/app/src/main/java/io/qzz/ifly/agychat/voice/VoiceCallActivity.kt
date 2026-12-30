@@ -455,11 +455,11 @@ class VoiceCallActivity : AppCompatActivity() {
             VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_CONFIRM_DISPATCH) {
                 putExtra(VoiceSessionService.EXTRA_ENQUEUE_IF_BUSY, true)
             }
-        }
+        }.apply { visibility = View.GONE }
         dispatchCancelBtn = createActionChip("取消", 0x26EF4444, 0xFFFCA5A5.toInt()) {
             VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_CANCEL_DISPATCH)
         }
-        dispatchBtnRow.addView(dispatchConfirmBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        dispatchBtnRow.addView(dispatchConfirmBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
         dispatchBtnRow.addView(dispatchQueueBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
         dispatchBtnRow.addView(dispatchCancelBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         dispatchCard.addView(dispatchTitle)

@@ -397,6 +397,8 @@ func TestVoiceExplicitSendConfirmationHelper(t *testing.T) {
 		"别再问了，确认发送",
 		"好的直接发吧",
 		"直接发过去吧",
+		"就这样发",
+		"就这么发吧",
 		"发送出去吧",
 		"发送，确认发送",
 		"确认发送，确认发送",
@@ -546,21 +548,27 @@ func TestVoicePendingDraftFastConfirmAndAtomicConsume(t *testing.T) {
 	vc.dispatches["old"] = &voicePendingDispatch{
 		DispatchID:     "old",
 		VoiceSessionID: "vs_fast",
+		TargetWTPID:    22388,
 		Prompt:         "older prompt",
 		ExpiresAt:      now.Add(2 * time.Minute),
 	}
 	vc.dispatches["new"] = &voicePendingDispatch{
 		DispatchID:     "new",
 		VoiceSessionID: "vs_fast",
+		TargetWTPID:    22388,
 		Prompt:         "newest prompt",
 		ExpiresAt:      now.Add(4 * time.Minute),
 	}
-	got, ok := vc.consumeLatestActiveDispatchForSession("vs_fast")
+	// Mismatched focusWTPID must not consume another tab's draft.
+	if _, wrongTab := vc.consumeLatestActiveDispatchForSession("vs_fast", 99999); wrongTab {
+		t.Fatalf("expected mismatched focusWTPID not to consume draft")
+	}
+	got, ok := vc.consumeLatestActiveDispatchForSession("vs_fast", 22388)
 	if !ok || got.DispatchID != "new" {
 		t.Fatalf("expected newest draft 'new', got ok=%v id=%s", ok, got.DispatchID)
 	}
 	// Second consumption must fail atomically (older draft also purged).
-	if _, ok2 := vc.consumeLatestActiveDispatchForSession("vs_fast"); ok2 {
+	if _, ok2 := vc.consumeLatestActiveDispatchForSession("vs_fast", 22388); ok2 {
 		t.Fatalf("expected single-shot consumption to purge remaining session drafts")
 	}
 }
@@ -586,6 +594,15 @@ func TestVoiceSafeReadOnlyDispatchWithSafetyDisclaimers(t *testing.T) {
 		"查下服务状态，要不重启服务",
 		"看下目录，要不删除旧文件",
 		"查下报错，不得不修改 auth.go",
+		"查看状态，不能不重启服务",
+		"查看代码，何不修改 auth.go",
+		"查看日志，为什么不删除旧文件",
+		"查看代码，不要不修改 auth.go",
+		"查看代码，怎能不修改配置",
+		"查看状态，难道不重启服务",
+		"帮我主动推送到远端",
+		"立即停止播报服务",
+		"把 auth.go 的改动应用到主分支",
 		"查看 web.json 配置内容",
 		"查看 git status && rm -rf /tmp/x",
 		"排查报错原因并修复这个 bug",

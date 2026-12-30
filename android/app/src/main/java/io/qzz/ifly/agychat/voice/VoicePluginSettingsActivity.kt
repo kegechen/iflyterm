@@ -497,7 +497,8 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         val installedIds = VoiceModelPluginStore.installedPackIds(this)
         val hasInstalled = VoiceModelPluginStore.hasAnyInstalledPack(this)
         val diskMB = VoiceModelPluginStore.totalDiskUsageBytes(this) / (1024.0 * 1024.0)
-        val silenceSec = VoiceModelPluginStore.getEouSilenceMs(this) / 1000.0
+        val eouMs = VoiceModelPluginStore.getEouSilenceMs(this)
+        val silenceSec = eouMs / 1000.0
         val installing = VoiceModelPluginStore.installState.value.active
 
         // Hero card
@@ -540,7 +541,11 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         // Grouped values
         valAssistantName.text = assistantName
         valVoiceName.text = voiceOpt.shortLabel
-        valEouSilence.text = String.format(Locale.US, "%.1f 秒", silenceSec)
+        valEouSilence.text = if (eouMs % 100L == 0L) {
+            String.format(Locale.US, "%.1f 秒", silenceSec)
+        } else {
+            String.format(Locale.US, "%.2f 秒", silenceSec)
+        }
         valBargeIn.text = VoiceModelPluginStore.getBargeInSummary(this)
         valNavFilter.text = VoiceModelPluginStore.getNavFilterSummary(this)
         valPerfTrace.text = VoiceModelPluginStore.getPerfTraceSummary(this)

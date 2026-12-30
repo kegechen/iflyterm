@@ -2083,7 +2083,8 @@ class VoiceSessionService : Service() {
 
                     if (latestPartial.isNotBlank() && lastSpeechAtMs > 0L) {
                         val baseSilence = VoiceModelPluginStore.getEouSilenceMs(this@VoiceSessionService)
-                        val hasPending = _state.value.pendingDispatch != null
+                        val pendingNow = _state.value.pendingDispatch
+                        val hasPending = pendingNow != null && (pendingNow.expiresAtMs <= 0L || now <= pendingNow.expiresAtMs)
                         val needSilence = VoiceTurnController.requiredSilenceBeforeBufferMs(baseSilence, latestPartial, hasPending)
                         val needBuffer = VoiceTurnController.requiredCommitBufferMs(latestPartial, hasPending)
                         val silentFor = now - lastSpeechAtMs
