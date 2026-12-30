@@ -138,8 +138,13 @@ func TestVoiceImportFromClaudeAndCodexConfigs(t *testing.T) {
 }
 
 func TestVoiceBetaVersionGuardPreventsAutoUpdateOverwrite(t *testing.T) {
-	if !isDevVersion("v0.9.0+voicebeta") || !isDevVersion("v0.9.0-voicebeta") {
-		t.Fatalf("expected voicebeta builds to skip background auto-update")
+	for _, v := range []string{"v0.9.0+voicebeta", "v0.9.0-voicebeta", "v1.0.0-voice", "v1.0.1-voice", "v1.0.0+voice"} {
+		if !isDevVersion(v) {
+			t.Fatalf("expected voice build %q to skip background auto-update", v)
+		}
+	}
+	if isDevVersion("v1.0.1") {
+		t.Fatalf("expected stable release v1.0.1 NOT to be treated as dev version")
 	}
 	if isNewerSemver("v0.9.0", "v0.9.0+voicebeta") {
 		t.Fatalf("expected v0.9.0 NOT to be newer than v0.9.0+voicebeta")

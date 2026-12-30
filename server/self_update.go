@@ -162,7 +162,12 @@ func currentVersion() string {
 
 func isDevVersion(v string) bool {
 	s := strings.ToLower(strings.TrimSpace(v))
-	return s == "" || s == "dev" || strings.HasPrefix(s, "dev-") || strings.Contains(s, "voicebeta")
+	return s == "" ||
+		s == "dev" ||
+		strings.HasPrefix(s, "dev-") ||
+		strings.Contains(s, "voicebeta") ||
+		strings.Contains(s, "-voice") ||
+		strings.Contains(s, "+voice")
 }
 
 func isSafeReleaseTag(tag string) bool {
