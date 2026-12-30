@@ -387,6 +387,7 @@ const MAX_LIGHTBOX_IMAGE_BYTES = 20 * 1024 * 1024; // 20 MiB cap for lightbox pr
 const STREAM_RENDER_THROTTLE_MS = 80;
 const MAX_LOCAL_PATHS = 20;
 const MAX_PENDING_QUOTES = 100;
+const MAX_PENDING_ATTACHMENTS = 16;
 const DEFAULT_LOCAL_PATHS_PROMPT = '请读取并查看上述路径内容。';
 
 function isLocalHostClient() {
@@ -614,6 +615,7 @@ function exitPureTerminalMode({ keepWorkbench = false } = {}) {
 
 function leavePureTerminalToWelcome() {
   closeBtwDrawer();
+  stashActivePendingAttachments();
   exitPureTerminalMode();
   const a = store.active;
   a.conversationId = '';
@@ -651,7 +653,6 @@ function leavePureTerminalToWelcome() {
   a.highlightSeq = 0;
   a.wsStatus = 'idle';
   hideSelectionQuoteFab();
-  clearPendingLocalPaths();
   document.body.classList.remove('mobile-chat-open');
   syncUrl('', 0);
   renderSidebar();
@@ -675,7 +676,7 @@ function openPureTerminal(pid, tabHint = null) {
   closeSuggest();
   closePopover();
   hideSelectionQuoteFab();
-  clearPendingLocalPaths();
+  stashActivePendingAttachments();
   closeInChatSearch({ skipRender: true });
 
   const tab = tabHint || store.tabs.find(t => t.wt_pid === numPid) || null;
@@ -1501,7 +1502,7 @@ function renderFooterMode() {
 
 function activeQuoteSessionKey() {
   const a = store.active;
-  if (a.rootConversationId) return '';
+  if (pureTermMode || a.rootConversationId) return '';
   if (a.conversationId) return 'cid:' + a.conversationId;
   if (a.boundPid > 0) return 'pid:' + a.boundPid;
   return '';
@@ -2000,6 +2001,7 @@ const chatSocket = new ChatSocket({
         store.ui.pendingQuotes.delete(oldPidKey);
         setBoundedMap(store.ui.pendingQuotes, newCidKey, migrated, MAX_PENDING_QUOTES);
       }
+      migratePendingAttachmentKey(oldPidKey, newCidKey);
       migrateBtwCacheKey(prevPid, store.active.conversationId);
     }
 
@@ -2010,16 +2012,30 @@ const chatSocket = new ChatSocket({
       store.ui.expandedToolFullOutput.clear();
       hideSelectionQuoteFab();
       if (res.cleared) {
-        if (prevCid) store.ui.pendingQuotes.delete('cid:' + prevCid);
+        if (!isSide) openSessionSeq++;
+        if (prevCid) {
+          store.ui.pendingQuotes.delete('cid:' + prevCid);
+          deletePendingAttachmentKey('cid:' + prevCid);
+        }
         if (prevPid > 0) {
           store.ui.pendingQuotes.delete('pid:' + prevPid);
+          deletePendingAttachmentKey('pid:' + prevPid);
           btwSessionCache.delete('pid:' + prevPid);
         }
         if (store.active.boundPid > 0) {
           store.ui.pendingQuotes.delete('pid:' + store.active.boundPid);
+          deletePendingAttachmentKey('pid:' + store.active.boundPid);
           btwSessionCache.delete('pid:' + store.active.boundPid);
         }
-        clearPendingLocalPaths();
+        clearPendingImages({ skipSidebar: true });
+        clearPendingLocalPaths({ skipSidebar: true });
+        renderSidebar();
+      } else if (res.convSwitched && !isSide) {
+        openSessionSeq++;
+        const prevAttKey = prevCid ? ('cid:' + prevCid) : (prevPid > 0 ? ('pid:' + prevPid) : '');
+        stashActivePendingAttachments(prevAttKey);
+        restoreActivePendingAttachments();
+        renderSidebar();
       }
     }
 
@@ -2107,6 +2123,7 @@ async function openConversation({
 }) {
   const openSeq = ++openSessionSeq;
   closeBtwDrawer();
+  stashActivePendingAttachments();
   exitPureTerminalMode();
   cancelPendingDraftSync();
   draftPendingClear = false;
@@ -2210,8 +2227,7 @@ async function openConversation({
   composerInput.value = initialDraft;
   autoGrowComposer();
   suppressDraftSync = false;
-  clearPendingImages();
-  clearPendingLocalPaths();
+  restoreActivePendingAttachments();
 
   document.body.classList.add('mobile-chat-open');
   if (!isSide) syncUrl(a.conversationId, a.boundPid);
@@ -2295,12 +2311,13 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
     if (data.local_desktop !== undefined) store.host.localDesktop = !!data.local_desktop;
     store.host.connected = true;
     syncLocalDesktopUi();
+    const prevTabsByPid = new Map(store.tabs.filter(t => Number(t.wt_pid || 0) > 0).map(t => [Number(t.wt_pid), t]));
     const incomingTabs = Array.isArray(data.tabs) ? data.tabs : [];
     if (tabsOnly && store.tabs.length > 0) {
       // /api/agy/conversations?tabs_only=1 omits pinned/pinned_at/team/preview/updated_at/draft/active_timers/active_tasks fields.
       // Preserve only those fields onto fresh `nt` when the tab still represents the same session,
       // avoiding stale omitempty resurrection on /clear or cross-session leakage on the same PID.
-      const prevByPid = new Map(store.tabs.filter(t => Number(t.wt_pid || 0) > 0).map(t => [Number(t.wt_pid), t]));
+      const prevByPid = prevTabsByPid;
       const prevByCid = new Map(store.tabs.filter(t => t.conversation_id).map(t => [t.conversation_id, t]));
       store.tabs = incomingTabs.map(nt => {
         const pid = Number(nt.wt_pid || 0);
@@ -2334,6 +2351,7 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
     } else {
       store.tabs = incomingTabs;
     }
+    reconcilePendingAttachmentPidKeys(prevTabsByPid, store.tabs);
     if (!tabsOnly) {
       store.conversations = Array.isArray(data.conversations) ? data.conversations : [];
     }
@@ -2460,16 +2478,166 @@ function scheduleNextPoll() {
 }
 
 // Sending & Queue & Steer & Images & Local Paths
-function clearPendingImages() {
+function revokeAttachmentImages(images, keepUrls = null) {
+  for (const img of (images || [])) {
+    if (!img || !img.objectUrl) continue;
+    if (keepUrls && keepUrls.has(img.objectUrl)) continue;
+    try { URL.revokeObjectURL(img.objectUrl); } catch {}
+  }
+}
+
+function collectLiveImageUrls() {
+  const urls = new Set();
+  for (const img of store.ui.pendingImages) {
+    if (img && img.objectUrl) urls.add(img.objectUrl);
+  }
+  return urls;
+}
+
+function deletePendingAttachmentKey(key) {
+  if (!key || !store.ui.pendingAttachments.has(key)) return;
+  const entry = store.ui.pendingAttachments.get(key);
+  store.ui.pendingAttachments.delete(key);
+  if (entry && entry.images && entry.images.length) {
+    revokeAttachmentImages(entry.images, collectLiveImageUrls());
+  }
+}
+
+function migratePendingAttachmentKey(oldKey, newKey) {
+  if (!oldKey || !newKey || oldKey === newKey) return;
+  if (!store.ui.pendingAttachments.has(oldKey)) return;
+  const entry = store.ui.pendingAttachments.get(oldKey);
+  store.ui.pendingAttachments.delete(oldKey);
+  if (store.ui.pendingAttachments.has(newKey)) {
+    if (entry && entry.images && entry.images.length) {
+      revokeAttachmentImages(entry.images, collectLiveImageUrls());
+    }
+    return;
+  }
+  store.ui.pendingAttachments.set(newKey, entry);
+}
+
+function setBoundedPendingAttachments(key, entry) {
+  if (!key) return;
+  const map = store.ui.pendingAttachments;
+  if (map.has(key)) {
+    const prev = map.get(key);
+    map.delete(key);
+    if (prev && prev.images && prev.images.length) {
+      const keep = collectLiveImageUrls();
+      for (const img of (entry.images || [])) {
+        if (img && img.objectUrl) keep.add(img.objectUrl);
+      }
+      revokeAttachmentImages(prev.images, keep);
+    }
+  }
+  map.set(key, entry);
+  while (map.size > MAX_PENDING_ATTACHMENTS) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined || oldestKey === key) break;
+    const evicted = map.get(oldestKey);
+    map.delete(oldestKey);
+    if (evicted && evicted.images && evicted.images.length) {
+      revokeAttachmentImages(evicted.images, collectLiveImageUrls());
+    }
+  }
+}
+
+function stashActivePendingAttachments(explicitKey = null) {
+  const key = explicitKey !== null ? explicitKey : activeQuoteSessionKey();
   if (lightboxState.open && lightboxState.items.some(x => !!x.objectUrl)) {
     closeLightbox();
   }
-  for (const img of store.ui.pendingImages) {
-    try { URL.revokeObjectURL(img.objectUrl); } catch {}
+  const hasImgs = store.ui.pendingImages.length > 0;
+  const hasPaths = store.ui.pendingLocalPaths.length > 0;
+  if (key && (hasImgs || hasPaths)) {
+    setBoundedPendingAttachments(key, {
+      images: store.ui.pendingImages.slice(),
+      localPaths: store.ui.pendingLocalPaths.slice()
+    });
+    // Detach active arrays WITHOUT revoking objectUrls now owned by pendingAttachments.
+    store.ui.pendingImages = [];
+    store.ui.pendingLocalPaths = [];
+    renderAttachStrip();
+    updateComposerButtons();
+    return;
   }
-  store.ui.pendingImages = [];
+  if (key) deletePendingAttachmentKey(key);
+  if (hasImgs) {
+    revokeAttachmentImages(store.ui.pendingImages);
+    store.ui.pendingImages = [];
+  }
+  if (hasPaths) {
+    store.ui.pendingLocalPaths = [];
+  }
   renderAttachStrip();
   updateComposerButtons();
+}
+
+function reconcilePendingAttachmentPidKeys(prevTabsByPid, nextTabs) {
+  if (!store.ui.pendingAttachments || store.ui.pendingAttachments.size === 0) return;
+  const nextPids = new Set();
+  for (const nt of (nextTabs || [])) {
+    const pid = Number(nt.wt_pid || 0);
+    if (pid <= 0) continue;
+    nextPids.add(pid);
+    const prevTab = prevTabsByPid ? prevTabsByPid.get(pid) : null;
+    if (!prevTab) continue;
+    const prevCid = prevTab.conversation_id || '';
+    const nextCid = nt.conversation_id || '';
+    if (!prevCid && nextCid) {
+      migratePendingAttachmentKey('pid:' + pid, 'cid:' + nextCid);
+    } else if (prevCid && prevCid !== nextCid) {
+      deletePendingAttachmentKey('pid:' + pid);
+    }
+  }
+  if (prevTabsByPid) {
+    for (const pid of prevTabsByPid.keys()) {
+      if (!nextPids.has(pid)) {
+        deletePendingAttachmentKey('pid:' + pid);
+      }
+    }
+  }
+}
+
+function restoreActivePendingAttachments() {
+  const map = store.ui.pendingAttachments;
+  const key = activeQuoteSessionKey();
+  const entry = key ? map.get(key) : null;
+  if (entry) {
+    map.delete(key);
+    store.ui.pendingImages = Array.isArray(entry.images) ? entry.images : [];
+    store.ui.pendingLocalPaths = Array.isArray(entry.localPaths) ? entry.localPaths : [];
+  } else {
+    store.ui.pendingImages = [];
+    store.ui.pendingLocalPaths = [];
+  }
+  renderAttachStrip();
+  updateComposerButtons();
+}
+
+function clearPendingImages({ skipSidebar = false } = {}) {
+  if (lightboxState.open && lightboxState.items.some(x => !!x.objectUrl)) {
+    closeLightbox();
+  }
+  let changed = store.ui.pendingImages.length > 0;
+  revokeAttachmentImages(store.ui.pendingImages);
+  store.ui.pendingImages = [];
+  const key = activeQuoteSessionKey();
+  if (key && store.ui.pendingAttachments.has(key)) {
+    const entry = store.ui.pendingAttachments.get(key);
+    if (entry && entry.images && entry.images.length) {
+      revokeAttachmentImages(entry.images);
+      entry.images = [];
+      changed = true;
+    }
+    if (!entry || ((!entry.images || !entry.images.length) && (!entry.localPaths || !entry.localPaths.length))) {
+      store.ui.pendingAttachments.delete(key);
+    }
+  }
+  renderAttachStrip();
+  updateComposerButtons();
+  if (changed && !skipSidebar) renderSidebar();
 }
 
 function normalizeLocalPathKey(rawPath) {
@@ -2485,11 +2653,25 @@ function normalizeLocalPathKey(rawPath) {
   return s;
 }
 
-function clearPendingLocalPaths() {
-  if (!store.ui.pendingLocalPaths.length) return;
-  store.ui.pendingLocalPaths = [];
-  renderAttachStrip();
-  updateComposerButtons();
+function clearPendingLocalPaths({ skipSidebar = false } = {}) {
+  let changed = store.ui.pendingLocalPaths.length > 0;
+  const key = activeQuoteSessionKey();
+  if (key && store.ui.pendingAttachments.has(key)) {
+    const entry = store.ui.pendingAttachments.get(key);
+    if (entry && entry.localPaths && entry.localPaths.length) {
+      entry.localPaths = [];
+      changed = true;
+    }
+    if (!entry || ((!entry.images || !entry.images.length) && (!entry.localPaths || !entry.localPaths.length))) {
+      store.ui.pendingAttachments.delete(key);
+    }
+  }
+  if (store.ui.pendingLocalPaths.length) {
+    store.ui.pendingLocalPaths = [];
+    renderAttachStrip();
+    updateComposerButtons();
+  }
+  if (changed && !skipSidebar) renderSidebar();
 }
 
 function addLocalPathEntries(entries) {
@@ -2521,6 +2703,7 @@ function addLocalPathEntries(entries) {
   if (added > 0) {
     renderAttachStrip();
     updateComposerButtons();
+    renderSidebar();
   }
   if (capped) {
     showToast('最多同时附加 ' + MAX_LOCAL_PATHS + ' 个本机路径');
@@ -2618,6 +2801,7 @@ function extractDropLocalPathCandidates(uriList, plainText) {
 }
 
 function addImageFiles(fileList) {
+  let added = 0;
   for (const file of Array.from(fileList || [])) {
     if (!/^image\/(png|jpeg|webp|gif)$/i.test(file.type)) {
       showToast('仅支持 PNG / JPEG / WEBP / GIF 图片');
@@ -2632,12 +2816,14 @@ function addImageFiles(fileList) {
       file,
       objectUrl: URL.createObjectURL(file)
     });
+    added++;
   }
   renderAttachStrip();
   updateComposerButtons();
+  if (added > 0) renderSidebar();
 }
 
-async function buildFinalPromptWithUploads(rawText, pendingQuote = null) {
+async function buildFinalPromptWithUploads(rawText, pendingQuote = null, reqOpenSeq = null) {
   const imgs = store.ui.pendingImages.slice();
   const localPaths = store.ui.pendingLocalPaths.slice();
   const imgLines = [];
@@ -2646,8 +2832,10 @@ async function buildFinalPromptWithUploads(rawText, pendingQuote = null) {
     updateComposerButtons();
     try {
       for (let i = 0; i < imgs.length; i++) {
+        if (reqOpenSeq !== null && !isActiveComposerSession(reqOpenSeq)) return null;
         composerHint.textContent = '正在上传图片 (' + (i + 1) + '/' + imgs.length + ')...';
         const up = await uploadImage(imgs[i].file);
+        if (reqOpenSeq !== null && !isActiveComposerSession(reqOpenSeq)) return null;
         if (up && up.path) imgLines.push('[附图路径: ' + up.path + ']');
       }
     } finally {
@@ -2897,18 +3085,21 @@ async function handlePrimaryAction(forceMode = '') {
   let finalText;
   try {
     try {
-      finalText = await buildFinalPromptWithUploads(rawText, pendingQuote);
+      finalText = await buildFinalPromptWithUploads(rawText, pendingQuote, reqOpenSeq);
     } catch (e) {
-      showToast('图片上传失败：' + e.message);
+      if (isActiveComposerSession(reqOpenSeq)) {
+        showToast('图片上传失败：' + e.message);
+      }
       return;
     }
-    if (!isActiveComposerSession(reqOpenSeq)) return;
+    if (finalText === null || !isActiveComposerSession(reqOpenSeq)) return;
 
     clearDraftLocallyAndRemote(rawText);
-    clearPendingImages();
-    clearPendingLocalPaths();
+    clearPendingImages({ skipSidebar: true });
+    clearPendingLocalPaths({ skipSidebar: true });
     clearActivePendingQuote();
     closeSuggest();
+    renderSidebar();
 
     if (forceMode === 'steer') {
       const steerPromise = sendPromptNow(finalText, 'steer');
@@ -3790,6 +3981,7 @@ async function runConvCardAction(act, ctx) {
     if (!confirm('确认关闭电脑终端标签 (PID ' + pid + ') 吗？\n\n仅结束终端进程，对话历史记录会完整保留。')) return;
     try {
       await closeSession(pid);
+      deletePendingAttachmentKey('pid:' + pid);
       showToast('已关闭终端标签');
       if (pureTermMode && store.active.boundPid === pid) {
         leavePureTerminalToWelcome();
@@ -7764,6 +7956,7 @@ composerCard.addEventListener('drop', e => {
 attachStrip.onclick = e => {
   const rmImg = e.target.closest('[data-remove-img]');
   if (rmImg) {
+    if (store.ui.uploadingImages) return;
     const idx = store.ui.pendingImages.findIndex(x => x.id === rmImg.dataset.removeImg);
     if (idx >= 0) {
       if (lightboxState.open && lightboxState.items.some(x => x.id === rmImg.dataset.removeImg)) {
@@ -7773,16 +7966,19 @@ attachStrip.onclick = e => {
       store.ui.pendingImages.splice(idx, 1);
       renderAttachStrip();
       updateComposerButtons();
+      renderSidebar();
     }
     return;
   }
   const rmPath = e.target.closest('[data-remove-local-path]');
   if (rmPath) {
+    if (store.ui.uploadingImages) return;
     const idx = store.ui.pendingLocalPaths.findIndex(x => x.id === rmPath.dataset.removeLocalPath);
     if (idx >= 0) {
       store.ui.pendingLocalPaths.splice(idx, 1);
       renderAttachStrip();
       updateComposerButtons();
+      renderSidebar();
     }
     return;
   }

@@ -513,12 +513,30 @@ export function renderSidebarHtml(store) {
         + '</div>';
     }
 
+    const stashedAtt = !isTermOnly && store.ui && store.ui.pendingAttachments
+      ? (cid
+        ? (store.ui.pendingAttachments.get('cid:' + cid) || null)
+        : ((!isHistory && pid > 0) ? (store.ui.pendingAttachments.get('pid:' + pid) || null) : null))
+      : null;
+    const useActiveAtt = !isTermOnly && isSelected && !(store.active && store.active.rootConversationId);
+    const draftImgCount = useActiveAtt
+      ? ((store.ui && store.ui.pendingImages) ? store.ui.pendingImages.length : 0)
+      : (stashedAtt && Array.isArray(stashedAtt.images) ? stashedAtt.images.length : 0);
+    const draftPathCount = useActiveAtt
+      ? ((store.ui && store.ui.pendingLocalPaths) ? store.ui.pendingLocalPaths.length : 0)
+      : (stashedAtt && Array.isArray(stashedAtt.localPaths) ? stashedAtt.localPaths.length : 0);
+    const draftAttTags = [];
+    if (draftImgCount > 0) draftAttTags.push(draftImgCount === 1 ? '[图片]' : ('[' + draftImgCount + ' 张图片]'));
+    if (draftPathCount > 0) draftAttTags.push(draftPathCount === 1 ? '[本地路径]' : ('[' + draftPathCount + ' 个路径]'));
+    const hasDraftPreview = Boolean(item.draft_text) || draftAttTags.length > 0;
+
     let previewHtml;
     if (hit && hit.snippet) {
       previewHtml = '<span class="search-hit-tag">[命中 ' + (hit.match_count || 1) + ' 处 · '
         + matchFieldLabel(hit.match_field) + ']</span>' + highlightSearchHtml(hit.snippet, q);
-    } else if (item.draft_text) {
-      previewHtml = '<span class="draft-prefix">[草稿]</span>' + escapeHtml(item.draft_text);
+    } else if (hasDraftPreview) {
+      const draftSummary = draftAttTags.join(' ') + (draftAttTags.length && item.draft_text ? ' ' : '') + (item.draft_text || '');
+      previewHtml = '<span class="draft-prefix">[草稿]</span>' + escapeHtml(draftSummary);
     } else if (item.preview) {
       previewHtml = q ? highlightSearchHtml(item.preview, q) : escapeHtml(item.preview);
     } else {
