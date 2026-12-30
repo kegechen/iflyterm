@@ -31,7 +31,8 @@ android {
         create("voiceBeta") {
             dimension = "tier"
             applicationIdSuffix = ".voicebeta"
-            versionNameSuffix = "-voicebeta"
+            versionCode = 42
+            versionName = "1.0.0-voice"
             manifestPlaceholders["appLabel"] = "iFlyTerm Beta"
             buildConfigField("boolean", "IS_VOICE_BETA", "true")
         }
