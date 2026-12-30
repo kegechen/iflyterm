@@ -1,6 +1,6 @@
 # iFlyTerm 使用指南
 
-**iFlyTerm** 是一个源码公开（MITNC-1.1）的跨端 AI 对话与终端伴侣，让你在手机 App 或浏览器中以原生对话体验，随时查看和继续电脑上正在运行的 **Antigravity (`agy`) / Claude Code (`claude`) / Codex (`codex`) / pi (`pi`)** 以及任意桌面终端会话，完全不改变你原有的电脑开发工作流。
+**iFlyTerm** 是一个源码公开（MITNC-1.1）的跨端 AI 对话与终端伴侣，让你在**浏览器 Web 工作台**或 **Android 手机 App** 中以原生对话体验，随时查看、操控并继续电脑上正在运行的 **Antigravity (`agy`) / Claude Code (`claude`) / Codex (`codex`) / pi (`pi`)** 以及任意桌面终端会话，完全不改变你原有的电脑开发工作流。
 
 - **源代码仓库（MITNC-1.1）**：https://github.com/kegechen/iflyterm
 - **产品官网**：https://term.ifly.qzz.io（Cloudflare 加速） / https://kegechen.github.io/iflyterm/
@@ -15,135 +15,188 @@
 
 ## 一、两步快速开始
 
-### 第 1 步：手机安装 Android App
+### 第 1 步：电脑运行一行全自动安装与引导命令
 
-从 [CF 加速下载站](https://gh.ifly.qzz.io/iflyterm/download/latest) 或 [GitHub Releases](https://github.com/kegechen/iflyterm/releases/latest) 下载 `iFlyTerm-v*-arm64-release.apk` 并安装到安卓手机（支持主流 64 位 Android 7.0+）。
-
-### 第 2 步：电脑运行一行全自动安装与引导命令
-
-无需手动下载压缩包或配置防火墙，复制对应系统的一行命令回车即可：
+无需手动下载压缩包或配置防火墙，打开终端粘贴回车即可（若仅在本机用浏览器 Web 对话工作台，无需安装手机 App）：
 
 ```powershell
-# Windows（打开 PowerShell 直接粘贴回车）
+# Windows（PowerShell，默认进入中文交互向导）
 irm https://gh.ifly.qzz.io/iflyterm/main/server/scripts/get.ps1 | iex
+
+# Windows（纯本地 Web 免配对模式，跳过手机配对向导）
+& ([scriptblock]::Create((irm https://gh.ifly.qzz.io/iflyterm/main/server/scripts/get.ps1))) -Mode none
 ```
 
 ```bash
-# macOS / Linux（打开终端直接粘贴回车）
+# macOS / Linux（默认进入中文交互向导）
 curl -fsSL https://gh.ifly.qzz.io/iflyterm/main/server/scripts/install.sh | bash
+
+# macOS / Linux（纯本地 Web 免配对模式，跳过手机配对向导）
+curl -fsSL https://gh.ifly.qzz.io/iflyterm/main/server/scripts/install.sh | bash -s -- --mode none
 ```
 
 脚本会自动完成：
 - 通过 **Cloudflare 优先加速线路**（`gh.ifly.qzz.io`，可信源 `SHA256SUMS.txt` 强校验）下载最新正式版并解压安装，自动加入 `PATH`；
-- Windows 自动备份 Windows Terminal 的 `settings.json` 并配置透明镜像包壳（卸载可无痕还原），同时自动安装 AI CLI Hook；
-- 弹出中文交互式菜单让你按数字选择连接方式（`[1]` 官方公网加密中转 / `[2]` Tailscale 组网 / `[3]` 局域网直连），按需自动配置开机自启后台服务与仅限私网/Tailscale 的防火墙规则，并直接在终端打印手机扫码二维码。
+- Windows 自动备份 Windows Terminal 的 `settings.json` 并配置透明镜像包壳（卸载可无痕还原），同时自动为支持的 AI CLI 安装生命周期 Hook；
+- 交互模式下提供连接方式选择（`[1]` 官方公网加密中转 / `[2]` Tailscale 组网 / `[3]` 局域网直连），按需配置开机自启后台服务与仅限私网/Tailscale 的防火墙规则，并输出手机扫码二维码。
 
-> **离线/手动解压安装**：也可手动下载对应平台压缩包解压后运行 `.\scripts\install.ps1`（Windows）或 `bash scripts/install.sh`（macOS / Linux），同样支持交互向导或非交互参数（如 `-Mode relay|tailscale|lan`、`-Invite <邀请码>`、`--pair`）。
+> **离线/手动解压安装**：也可手动下载对应平台压缩包解压后运行 `.\scripts\install.ps1`（Windows，支持 `-Mode relay|tailscale|lan|none`、`-Pair`）或 `bash scripts/install.sh`（macOS / Linux，支持 `--mode relay|tailscale|lan|none`、`--pair`）。
 
-> **提示**：Windows 安装完成后，请**新开一个 Windows Terminal 窗口**，新开窗口里的终端会话才会实时同步到手机；macOS / Linux 日常执行 `iflyterm run` 即可。
+> **提示**：Windows 安装完成后，请**新开一个 Windows Terminal 窗口**，新开窗口里的终端会话才会实时同步到 Web 与手机；macOS / Linux 日常执行 `iflyterm run` 即可。
+
+### 第 2 步：手机安装 Android App（可选，移动随时续聊）
+
+从 [CF 加速下载站](https://gh.ifly.qzz.io/iflyterm/download/latest) 或 [GitHub Releases](https://github.com/kegechen/iflyterm/releases/latest) 下载 `iFlyTerm-v*-arm64-release.apk` 并安装到安卓手机（支持主流 64 位 Android 7.0+）。
 
 ---
 
-### 连接方式详解（3 种方式任选其一，每台电脑独立选用）
+## 二、Web 对话工作台使用与连接指南
 
-| 菜单选项 | 适用场景 | 是否需要自建服务器 | 是否需要 Tailscale |
+iFlyTerm 内置了与移动端体验统一、针对大屏深度优化的 **Web 对话工作台**（根路径 `/` 或 `/chat`），支持右侧分屏或全屏一键切换原始终端（`/terminal` 或 `/?mode=terminal`），免装 App、打开浏览器即可使用。
+
+### 1. 手动启停与安全鉴权边界
+
+除安装脚本自动配置的常驻后台服务外，你也可以随时通过命令手动启停 Web 服务：
+
+```powershell
+# 前台启动 Web 与移动端服务（默认端口 7681）
+iflyterm web [--port 7681] [--bind 127.0.0.1|0.0.0.0] [--no-auth] [--allow-lan]
+
+# 后台守护模式启停与状态查询
+iflyterm web-daemon start [--port 7681] [--bind 127.0.0.1|0.0.0.0] [--no-auth] [--allow-lan]
+iflyterm web-daemon status
+iflyterm web-daemon stop
+```
+
+安全与访问边界默认遵循最小暴露原则：
+- **默认来源限制**：未显式传 `--allow-lan` 时，仅允许本机回环（`127.0.0.1` / `::1`）与已校验的 Tailscale 网段访问；
+- **默认开启 Token 鉴权**：服务端自动生成访问 Token，且启动日志**默认脱敏不打印明文 Token**，避免录屏或日志泄露；
+- **开启局域网其他设备浏览器访问**：需显式传入 `--bind 0.0.0.0 --allow-lan`（仅放行 RFC1918 私有局域网 IPv4，公网明文 HTTP 请求一律拒绝；仅建议在家庭或可信私有 Wi-Fi 使用）；
+- **本机零上传路径直选**：在电脑本机浏览器（`127.0.0.1`）打开 Web 工作台时，可直接调起系统原生文件/目录选择器插入本机绝对路径，无需上传文件内容。
+
+### 2. 获取与一键打开 Web 链接（`iflyterm url`）+ Android 跨端接力
+
+由于启动日志不打印明文 Token，日常请使用 `iflyterm url` 快速查看或在默认浏览器中打开带鉴权的 Web 工作台链接：
+
+```powershell
+iflyterm url                  # 输出当前运行中服务的浏览器对话页链接（含 Token）
+iflyterm url --open           # 在系统默认浏览器中一键打开对话页（简写 -o）
+iflyterm url --terminal       # 输出或打开原始 xterm.js 终端页 /terminal（简写 --term）
+iflyterm url --current        # 精准定位当前 iflyterm run 托管终端会话
+iflyterm url --pid <wt_pid>   # 精准定位指定 wt_pid 对应的终端会话
+iflyterm url --no-token       # 脱敏输出（不含明文 Token，适合截屏或贴入日志）
+iflyterm url --json           # 以结构化 JSON 输出（可与上述参数组合）
+```
+
+**Android 跨端接力到浏览器**：在手机 App 对话页点击右上角「**更多菜单 → 在浏览器中继续对话**」，可一键打开或复制当前会话的对话页（`/`）或终端页（`/terminal`）链接，无缝切换到电脑或平板大屏继续编辑与审阅。
+
+### 3. 三种连接与配对方式全解
+
+| 连接方式 | 适用场景 | 是否需要自建服务器 | 是否需要 Tailscale |
 | --- | --- | --- | --- |
-| **[1] 官方公网加密中转 (E2EE，默认推荐)** | 跨网 4G/5G 开箱即用、免配防火墙，免费绑定 3 台主机 | **不需要**（也支持自建） | **不需要** |
-| **[2] 内置 Tailscale SDK（可选）** | 不走第三方中转，出门 4G/5G 也能直连 | 不需要 | 电脑需安装登录（脚本会检测并给链接），手机 App 已内置免装 |
-| **[3] 局域网直连 / 反代直连** | 手机与电脑在同一可信 Wi-Fi，零账号依赖、延迟最低 | 不需要 | **不需要** |
+| **① 本地 / 局域网直连** | 本机浏览器工作台或同 Wi-Fi 手机/平板访问，零账号依赖、延迟最低 | 不需要 | 不需要 |
+| **② 官方公网 E2EE 中转（默认推荐）** | 跨网 4G/5G 开箱即用、免配防火墙，同局域网自动尝试 P2P QUIC mTLS 直连加速 | 不需要（也支持自建开源 `tailterm-relay`） | 不需要 |
+| **③ 内置 Tailscale / 自建开源中转** | 偏好私有组网或自部署中转服务器，出门 4G/5G 直连 | 自建中转需自有 VPS；Tailscale 不需要 | Tailscale 模式电脑需登录，手机 App 已内置免装 |
 
-#### 方式 A：官方公网加密中转（E2EE 端到端加密，默认推荐）
+#### （1）本地浏览器 / 局域网直连（`iflyterm url --open` / `iflyterm pair --direct`）
 
-无需自己买 VPS 或部署中继服务器，也不用改防火墙：
+- **纯本机浏览器使用**：启动 `iflyterm web-daemon start` 后运行 `iflyterm url --open` 即可直接进入 Web 工作台；
+- **同局域网手机/平板直连**：在可信私有 Wi-Fi 下以 `--bind 0.0.0.0 --allow-lan` 启动服务，再运行 `iflyterm pair --direct`（多网卡时可用 `--ip <局域网IP>` 指定），打开手机 App 点右上角 `+` →「**扫码添加/批准主机**」扫码即连（也可在「主机管理与切换 → ＋ 手动添加」填写局域网地址或自有 HTTPS 反代地址）。
 
-1. **在脚本菜单选 `[1]`（或随时手动运行配对命令）**：
-   ```powershell
-   iflyterm pair --relay --wait
-   ```
-   > 有邀请码也可在脚本二级菜单选 `[1]` 输入，或直接运行：`iflyterm pair --relay --invite <邀请码> --wait`。
-2. **首次领取个人通行证（仅首次需要）**：
-   - **有邀请码**：输入邀请码直接激活（无需开浏览器）；
-   - **没有邀请码（自助领取）**：终端打印设备授权链接（`https://auth.ifly.qzz.io/authorize`）与二维码，浏览器打开按指引完成领取即可（免费绑定 **3 台主机**）；
-   - **已有账号（第 2 / 3 台电脑）**：在新电脑跑完脚本主菜单选 `1` 后，在二级菜单直接回车（选 `[2]`），直接用已登录的手机 App 点右上角 `+` →「**扫码添加/批准主机**」扫码批准即可秒领，免开浏览器。
-3. **手机扫码完成 E2EE 配对**：
-   - 通行证就绪后，终端自动输出配对二维码与一次性链接（`iflyterm://pair?...`，含 64 位电脑证书 SHA-256 指纹）；
-   - 手机端点击首页右上角 `+` →「**扫码添加/批准主机**」扫码（或「**主机管理与切换**」粘贴链接），核对指纹一致后确认，双方即建立 **TLS 1.3 双向证书钉扎（mTLS）端到端加密隧道**，中转服务器无法解密任何终端与对话内容。
-4. **名额管理与自动续期**：
-   - 通行证每周会在后台随机错峰自动续期，正常使用无需手动重新登录；
-   - 随时可在手机 App 首页右上角 `+` →「**官方中转名额管理**」或电脑端查看/解绑旧主机释放名额：
+#### （2）官方公网 E2EE 中转（支持 GitHub 登录 + 自动 P2P 直连加速）
+
+支持通过 GitHub 账号登录使用官方零信任 E2EE 中转（或自建开源 `tailterm-relay`），无需自购服务器或改动路由器/防火墙：
+
+1. **首次登录与配对**：
+   - 运行 `iflyterm relay login` 或直接运行 `iflyterm pair --relay --wait`；
+   - 浏览器打开终端输出的 `https://auth.ifly.qzz.io/authorize`，登录 GitHub 完成授权后自动签发个人 Ed25519 通行证；
+   - 随后手机 App 扫码（或粘贴 `iflyterm://pair?...` 链接）并核对 64 位电脑证书 SHA-256 指纹，双方即建立 **TLS 1.3 双向证书钉扎（mTLS）端到端加密隧道**，中转节点无法解密任何终端与对话内容；
+   - 后续添加新电脑时，在新电脑运行 `iflyterm pair --relay --wait`，直接用已登录的手机 App 点右上角 `+` →「**扫码添加/批准主机**」扫码批准即可快速登录，免开浏览器。
+2. **多主机管理与状态查看**：
+   - 通行证每周会在后台随机错峰自动续期，正常使用无需人工干预；
+   - 随时可在手机 App「**官方中转名额管理**」或电脑端查看状态与管理绑定主机：
      ```powershell
+     iflyterm relay status              # 查看中转在线状态、NAT 类型及同局域网/公网 P2P QUIC mTLS 直连加速状态
      iflyterm relay hosts               # 查看当前账号已绑定的主机与在线状态
      iflyterm relay unbind <node_id>    # 主动解绑指定主机（或 unbind self 解绑本机）
      iflyterm relay transfer            # 生成 5 分钟转移码供另一台电脑快速登录
+     iflyterm relay refresh             # 手动同步刷新通行证状态
      ```
 
-#### 方式 A-2：自建零信任公网中转（可选，不限主机数）
+#### （3）内置 Tailscale / 自建开源中转 + 小屏自适应二维码
 
-如果你希望使用自己的公网 VPS（无主机数配额限制），可部署 Release 中附带的 `iflyterm-relay`（详见 [docs/relay-e2ee-design.md](https://github.com/kegechen/iflyterm/blob/main/docs/relay-e2ee-design.md)），然后指定 `--relay-url` 配对：
-
-```powershell
-iflyterm pair --relay --relay-url wss://<你的中转域名>/v1 --relay-token-file <令牌文件路径> --wait
-```
-
-#### 方式 B：内置 Tailscale 组网（不走中转，跨网 4G/5G 直连）
-
-1. 在安装脚本菜单选 `[2]`，脚本会自动检测电脑是否已安装并登录 [Tailscale](https://tailscale.com/download)；未安装时会给出下载链接并等待你装好登录；
-2. 检测到 Tailscale 在线后，脚本自动配置服务并申请放行仅限内网的防火墙规则，随后运行 `iflyterm pair` 直接在终端打印配对二维码；
-3. **手机端无需另装 Tailscale App**（已内置 `tsnet`，不占用系统 VPN），打开 iFlyTerm App 点右上角 `+` →「**扫码添加/批准主机**」扫码，按提示登录同一 Tailscale 账号即可跨网直连。
-
-#### 方式 C：局域网直连 / 反代直连（不走中转，零账号依赖）
-
-1. 在安装脚本菜单选 `[3]`，脚本会自动过滤虚拟网卡识别局域网 IP（多网卡时供你选择）、配置 `--bind 0.0.0.0 --no-auth --allow-lan`（仅放行 RFC1918 私有 IPv4，仍拦截公网）并放行私网防火墙，随后运行 `iflyterm pair --direct` 直接输出局域网地址与扫码二维码；
-2. 手机与电脑连接同一 Wi-Fi，打开 App 点右上角 `+` →「**扫码添加/批准主机**」扫码即连（也可点右上角 `+` →「**主机管理与切换 → ＋ 手动添加 → 直连模式**」手动填入 `http://<电脑局域网IP>:7681` 或自有 `https://` 反代地址）；
-3. **安全提示**：局域网直连采用免密私网访问，仅建议在家庭或可信私有 Wi-Fi 使用，请勿在公共/公司/校园开放 Wi-Fi 开启。
-
----
-
-## 二、核心功能介绍
-
-### 1. 多 CLI 统一对话体验与快捷补全
-- **多 CLI 聚合**：自动识别 **Antigravity (`agy`)、Claude Code (`claude`)、Codex (`codex`)、pi (`pi`)** 的活跃会话与历史记录，按来源标注彩色标签；
-- **实时 `/` 斜杠与参数补全**：在输入框键入 `/` 或点击底部 `/` 按钮，自动拉取当前 Agent 支持的命令、技能（Skills）与子参数推荐（如 MCP 操作等），并完整支持 `/resume` 等交互式 TUI 命令接管；
-- **`@` 跨会话短码引用**：每个会话自动分配 4 位短码（如 `#c6ac`，活跃与历史会话均支持在列表或更多菜单中一键复制短码），输入框底部提供 `@` 快捷入口，实时补全所有 Agent CLI 的活跃会话；
-- **会话级电脑端草稿持久化**：每个会话未发送的草稿自动持久化保存在电脑服务端（`agy-drafts.json`），切换会话或重开 App 都不丢失。
-
-### 2. 高效移动端交互与首页整理
-- **首页精简交互**：顶部栏统一收敛为信号强度与通道图标（默认 E2EE 极简信号格，`TS` / `LAN` 角标及重连/异常态，点击查看详情）和统一 `+` 菜单（新建对话 / 打开实时终端 / 扫码添加/批准主机 / 主机管理与切换 / 官方中转名额管理）；
-- **历史对话右滑归档**：右滑历史会话可标记「✓ 完成」将其收拢到底部「更多历史对话」（不再自动回填旧记录，真正实现列表精简），随时可展开或右滑「↩ 恢复」；
-- **待发送队列 & 立即引导**：AI 运行中发送消息自动进入底部待发送队列，长按发送或点击 `⚡` 可通过 `Alt+M` 立即插话引导；
-- **消息时间、代码卡片与宽表格**：气泡与下载记录均显示时间；连续工具调用两级合并折叠；宽表格支持横滑、卡片视图与全屏浏览；
-- **自动渐隐悬浮按钮**：聊天与终端模式均配备回到底部悬浮按钮，静止自动半透明渐隐不遮挡内容，滑动时自动显现。
-
-### 3. 语音提醒与任务脉冲监控
-- **独立语音提醒（OpenPeon）**：支持在**完成 / 需审核 / 出错 / 下载完成**等关键事件时播放前后台语音提示——既可自动复用电脑端语音 Hook，也可直接在 Android 端按需下载内置 OpenPeon 语音包（不依赖电脑配置），随时可一键开关；
-- **子 Agent / 后台任务统一状态与脉冲监控**：只要主会话、子 Agent 或后台构建任务仍在运行，状态统一保持「运行中」，顶栏任务监控图标带脉冲动画与深浅色适配角标；点击可切 Tab 查看会话（含子 Agent）、后台任务日志与 Context Token 用量。
-
-### 4. 一键切换顺滑终端 & 单击直开文件预览
-- **内置 xterm.js 终端**：对话页右上角一键切入原始交互终端，优化移动端触控滑动、输入法弹起自适应与底部快捷按键条；
-- **图片/文件单击直开预览与断点下载**：对话中的图片、代码、Markdown、文本支持**单击直接打开应用内预览**，远端文件在预览页顶栏即可一键下载；下载任务支持 HTTP `Range` 断点续传、文件大小展示、完成提示与系统分享转发。
-
-### 5. 浏览器对话模式与 `iflyterm url`（免装 App 直接使用）
-- **默认即对话视图**：在桌面或手机浏览器访问服务根路径 `/`（或 `/chat`）即可进入内置 Web 对话工作台，无需安装 App 即可体验多 CLI 会话切换、Markdown/代码块渲染、跨端草稿/待发队列同步与右侧分屏终端；
-- **一键直达原始终端**：对话页右上角可随时切换至终端模式，也可直接访问 `/terminal`（或 `/?mode=terminal`）进入原始 xterm.js 终端界面；
-- **`iflyterm url` 快捷命令**：服务端启动日志默认脱敏不打印明文 Token，日常可通过 `iflyterm url` 快速查看或打开访问链接：
-  ```bash
-  iflyterm url                # 查看当前运行中服务的浏览器访问链接（含 Token）
-  iflyterm url --open         # 在系统默认浏览器中一键打开对话页
-  iflyterm url --terminal     # 输出或打开原始终端模式路径（/terminal）
-  iflyterm url --current      # 定位当前 iflyterm run 托管终端会话（或 --pid <wt_pid>）
-  iflyterm url --no-token     # 脱敏输出（适合截屏或贴入日志，可配 --json）
+- **内置 Tailscale 组网**：电脑安装并登录 [Tailscale](https://tailscale.com/download) 后运行 `iflyterm pair` 生成配对二维码；手机 App 已内置 `tsnet`（无需另装 Tailscale App，也不占用系统 VPN），扫码并登录同一 Tailscale 账号即可跨网直连。
+- **自建开源零信任中转（`tailterm-relay`）**：可部署 Release 附带的 `iflyterm-relay`（详见 [docs/relay-e2ee-design.md](https://github.com/kegechen/iflyterm/blob/main/docs/relay-e2ee-design.md)），然后指定 `--relay-url` 配对：
+  ```powershell
+  iflyterm pair --relay --relay-url wss://<你的中转域名>/v1 --relay-token-file <令牌文件路径> --wait
+  ```
+- **小屏自适应二维码显示**：执行 `iflyterm pair`（任意模式）时，若检测到当前终端窗口尺寸偏小，会自动在浏览器中弹出高清晰 SVG 二维码，也支持手动指定显示模式：
+  ```powershell
+  iflyterm pair --browser-qr             # 强制在浏览器打开高清晰 SVG 二维码
+  iflyterm pair --term-qr                # 强制在终端打印字符二维码
+  iflyterm pair --no-qr                  # 仅输出配对链接与指纹，不打印二维码（可配 --json）
   ```
 
-### 6. 强校验自动更新（手机端 + 电脑服务端）
-- **Android 客户端**：内置 GitHub Release 自动检测，支持 Cloudflare 优先三级 HTTPS 加速（禁止 HTTPS→HTTP 降级跳转）、`SHA256SUMS.txt` 强校验与 Android 官方 APK 签名一致性校验；
-- **电脑服务端**：后台静默检查并预下载新版本，对更新清单执行 **Ed25519 签名（`SHA256SUMS.txt.sig`）Fail-Closed 验签 + `SHA256SUMS.txt` 强校验**，下次启动自动无缝切换（不打断已打开终端），也可随时运行 `iflyterm --version`、`iflyterm upgrade --check` 或 `iflyterm upgrade` 手动升级。
+---
+
+## 三、核心功能全景（Web + Android + CLI）
+
+### 1. 四大终端 AI CLI 聚合与统一品牌标识
+- **4 家主流终端 CLI 原生聚合**：自动识别并聚合 **Antigravity (`agy`)、Claude Code (`claude`)、Codex (`codex`)、pi (`pi`)** 的活跃会话与历史记录，Web 侧边栏/聊天顶栏与 Android 端均配备统一的离线品牌矢量 SVG 图标；
+- **实时 `/` 斜杠与参数补全**：在输入框键入 `/` 或点击 `/` 按钮动态拉取当前引擎的内置命令、本地 Skills 与子参数推荐，完整支持 `/resume` 等交互式 TUI 命令接管。
+
+### 2. 会话角色（Session Role）体系
+为不同会话赋予明确职责边界与持久化人设，避免多会话并行协同时角色串台：
+- **4 套内置预设 + 自定义角色**：内置 **话事人（调度者）**、**架构师**、**评审官**、**研发** 4 套预设以及**自定义角色**；支持自由修改徽标名称（≤12 字）、5 色标签与预设基础提示词（≤1200 字，带一键「恢复默认」），并可随时叠加**临时附加约束**（≤800 字）；
+- **零浪费增量注入与可选写保护**：
+  - Antigravity (`agy`) 与 Claude Code (`claude`) 通过 Hook 增量注入（常规轮次零冗余开销，`/compact` 自动重注、`/clear` 自动保留继承角色，且严格隔离派出的子 Agent 绝不误继承写保护）；
+  - 支持对调度/架构/评审/自定义角色开启可选 `PreToolUse` 写代码硬拦截（`guard_write`，仅拦截代码编辑工具，自动放行 `scratch`/`brain` 与 Shell 协同命令）；
+  - Codex / pi 走发送期兼容注入（每个版本仅注入一次）；
+- **Agent 自主维护约束 & CLI**：在对话中口头要求 Agent 追加角色约束时，Agent 可自行调用 `iflyterm role append` 更新（超字数上限返回结构化 `role_limit_exceeded` 与完整现有内容，引导 Agent 精简合并或交由用户取舍）：
+  ```powershell
+  iflyterm role list [--json]
+  iflyterm role show|get [--target <pid|short_id>] [--json]
+  iflyterm role set [<role_id>] [--badge <徽标>] [--color <色槽>] [--prompt <内容|->] [--extra <约束|->] [--guard|--no-guard] [--target ...]
+  iflyterm role append [--field extra|prompt] [--stdin] [--target ...] "<新增约束>"
+  iflyterm role clear [--target ...]
+  ```
+
+### 3. `#短码` 跨会话协同与多会话管理
+每个会话自动分配唯一的 4 位 `#短码`（如 `#c6ac`），配合自定义会话标题、置顶排序与协同小队，高效并行管理多个 Agent 会话：
+- **跨会话 `@` 短码引用与小队协同**：在 Web 与 Android 输入框键入 `@` 或点击 `@` 快捷入口，实时联想所有活跃 Agent 会话的 `#短码` 与标题；发生跨会话协同的会话自动显示彩色**协同小队**徽标（如「与 `#7001` 协同」），点击小队弹窗即可一键切换队友或插入 `#短码`；
+- **会话标题编辑与置顶**：支持随时自定义会话标题（含一键「恢复默认」与「✨ AI 总结」），以及置顶重点会话与右滑归档历史对话；
+- **跨会话协同 CLI（`iflyterm peer`）**：支持直接通过 `wt_pid` 或 4 位短码查询同机活跃会话并发送结构化协同消息：
+  ```powershell
+  iflyterm peer list [--same-repo] [--json]
+  iflyterm peer send [--req <id>] [--kind req|ack|ping|done|note] <pid|short_id> "<消息>"
+  iflyterm peer status <pid|short_id> [--json]
+  iflyterm peer req list|status|close [...]
+  ```
+
+### 4. 统一 5 态、定时闹钟、跨端引用、草稿附件与分享卡片
+- **统一 5 态与活跃任务/闹钟**：会话状态统一收敛为 **运行中 / 待确认 / 等待中 / 空闲 / 异常**；只要主会话、子 Agent 或后台构建仍在运行即保持运行态，并将活跃定时闹钟倒计时与后台任务徽标内联展示于卡片状态栏，点击任务脉冲图标可查看子 Agent、后台任务日志与 Context Token 用量；
+- **跨端聊天引用卡片**：在 Web 与 Android 气泡上点击「引用」，自动在输入框生成结构化引用卡片并采用纯 ASCII 协议安全送达终端，避免 Windows ConPTY 吞符；
+- **草稿与附件缓存**：未发出的文字草稿自动持久化保存在电脑服务端（`agy-drafts.json`），Web 端切换会话自动按 LRU（16 会话）保留待发图片与本地路径附件草稿；
+- **高清 PNG 分享卡片**：Web 端支持选中对话气泡一键导出高清 PNG 长图卡片，支持切换浅/深色主题与隐藏头部元信息；
+- **顺滑终端、文件预览与 Android 体验增强**：一键切入 xterm.js 原始交互终端；图片/代码/Markdown 单击直开预览并支持 HTTP `Range` 断点下载；Android 端配备静默冷启动与按主机持久化几何蓝图的零分配骨架屏，并在下载管理器中内置 **APK 本地巡检**（异步解析图标、包名、版本、ABI、签名与 SHA-256，支持与已装应用版本/签名冲突对比与一键卸载）；
+- **独立语音提醒（OpenPeon）**：在完成 / 需审核 / 出错 / 下载完成等事件提供语音提醒，支持复用电脑端语音包或 Android 端按需独立下载。
+
+### 5. 强校验自动更新（手机端 + 电脑服务端）
+- **Android 客户端**：内置版本更新检测，支持多级 HTTPS 加速（严禁 HTTPS→HTTP 降级跳转）、`SHA256SUMS.txt` 强校验与官方 APK 签名一致性校验；
+- **电脑服务端**：后台静默检查并预下载新版本，对更新清单执行 **Ed25519 签名（`SHA256SUMS.txt.sig`）Fail-Closed 验签 + `SHA256SUMS.txt` 强校验**，并支持防崩溃自熔断与自动回退（LKG）；也可随时在手机端远程一键触发升级，或在电脑端手动运行：
+  ```powershell
+  iflyterm --version
+  iflyterm upgrade --check
+  iflyterm upgrade
+  iflyterm rollback               # 如需回退到升级前自动备份的上一个稳定版本
+  ```
 
 ---
 
-## 三、常见问题
+## 四、常见问题
 
 **Q1：卸载或重装手机 App 会丢对话记录或草稿吗？**
-不会丢失对话记录和已同步的会话草稿——所有历史对话、终端进程以及会话级草稿均保存在电脑端，重装后重新配对即可恢复（仅本地连接配置和未发出的本地待发送队列会在卸载时清除；正常覆盖升级不会清除任何配置）。
+不会丢失对话记录、会话角色以及已同步的会话草稿——所有历史对话、终端进程和会话元数据均保存在电脑端，重装后重新配对即可恢复（仅手机本地连接配置与未发出的本地队列会在卸载时清除；正常覆盖升级不会清除任何配置）。
 
 **Q2：如果手机丢了，怎么撤销授权？**
 使用公网加密中转模式时，在电脑端运行以下命令即可毫秒级吊销指定手机设备的访问权限：
@@ -171,9 +224,9 @@ iflyterm devices revoke <device-id>
 ~/.local/state/iflyterm/uninstall.sh
 ```
 
-**Q4：官方中转 3 台主机名额满了，或者在手机端踢掉旧主机后想重新绑定怎么办？**
+**Q4：已绑定主机名额满了，或者在手机端踢掉旧主机后想重新绑定怎么办？**
 - **释放名额**：在手机 App 首页右上角 `+` →「**官方中转名额管理**」中点击解绑旧主机（即使旧电脑已重装系统或离线也能立即释放名额），或在任意电脑执行 `iflyterm relay hosts` 与 `iflyterm relay unbind <node_id>`；
-- **重新绑定**：被解绑的主机再次需要接入时，只需在该电脑上运行一次 `iflyterm pair --relay --wait`，系统会自动重新占用名额并开启配对，手机扫码确认即可。
+- **重新绑定**：被解绑的主机再次需要接入时，只需在该电脑上运行一次 `iflyterm pair --relay --wait`，系统会自动重新绑定并开启配对，手机扫码确认即可。
 
 **Q5：官方中转通行证会过期吗？需要定期手动登录吗？**
 普通使用完全无需人工干预。单张通行证有效期为 90 天，电脑端与手机端会每周在后台按随机抖动时间自动向 `https://auth.ifly.qzz.io` 静默续期；若电脑长期关机超过 90 天，下次执行 `iflyterm relay refresh` 或重新登录即可恢复。
