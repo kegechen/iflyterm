@@ -3,10 +3,13 @@
 package main
 
 import (
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"unsafe"
 
@@ -14,13 +17,81 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
+var (
+	modVersionDLL               = windows.NewLazySystemDLL("version.dll")
+	procGetFileVersionInfoSizeW = modVersionDLL.NewProc("GetFileVersionInfoSizeW")
+	procGetFileVersionInfoW     = modVersionDLL.NewProc("GetFileVersionInfoW")
+	procVerQueryValueW          = modVersionDLL.NewProc("VerQueryValueW")
+)
+
+func readWindowsExeFileVersion(exePath string) string {
+	pathPtr, err := windows.UTF16PtrFromString(exePath)
+	if err != nil {
+		return ""
+	}
+	var handle uint32
+	size, _, _ := procGetFileVersionInfoSizeW.Call(
+		uintptr(unsafe.Pointer(pathPtr)),
+		uintptr(unsafe.Pointer(&handle)),
+	)
+	if size == 0 || size > 4*1024*1024 {
+		return ""
+	}
+	buf := make([]byte, size)
+	r1, _, _ := procGetFileVersionInfoW.Call(
+		uintptr(unsafe.Pointer(pathPtr)),
+		uintptr(handle),
+		size,
+		uintptr(unsafe.Pointer(&buf[0])),
+	)
+	if r1 == 0 {
+		return ""
+	}
+	rootPtr, err := windows.UTF16PtrFromString(`\`)
+	if err != nil {
+		return ""
+	}
+	var infoPtr uintptr
+	var infoLen uint32
+	basePtr := uintptr(unsafe.Pointer(&buf[0]))
+	r2, _, _ := procVerQueryValueW.Call(
+		basePtr,
+		uintptr(unsafe.Pointer(rootPtr)),
+		uintptr(unsafe.Pointer(&infoPtr)),
+		uintptr(unsafe.Pointer(&infoLen)),
+	)
+	runtime.KeepAlive(rootPtr)
+	if r2 == 0 || infoPtr < basePtr || infoLen < 16 {
+		return ""
+	}
+	off := infoPtr - basePtr
+	if off+16 > uintptr(len(buf)) {
+		return ""
+	}
+	// VS_FIXEDFILEINFO ABI: [0..4] dwSignature (0xFEEF04BD), [8..12] dwFileVersionMS, [12..16] dwFileVersionLS.
+	sig := binary.LittleEndian.Uint32(buf[off : off+4])
+	if sig != 0xFEEF04BD {
+		return ""
+	}
+	fileVerMS := binary.LittleEndian.Uint32(buf[off+8 : off+12])
+	fileVerLS := binary.LittleEndian.Uint32(buf[off+12 : off+16])
+	runtime.KeepAlive(buf)
+	maj := (fileVerMS >> 16) & 0xffff
+	min := fileVerMS & 0xffff
+	pat := (fileVerLS >> 16) & 0xffff
+	return fmt.Sprintf("%d.%d.%d", maj, min, pat)
+}
+
 func detectLocalAStudioEnv() astudioLocalEnv {
 	running := isLocalAStudioProcessRunningWindows()
-	exePath := findLocalAStudioExeWindows()
+	exePath, ver := findLocalAStudioWindows()
+	installed := exePath != "" || running
 	return astudioLocalEnv{
-		Installed: exePath != "" || running,
-		Running:   running,
-		ExePath:   exePath,
+		Installed:        installed,
+		Running:          running,
+		ExePath:          exePath,
+		Version:          ver,
+		VersionSupported: computeLocalVersionSupported(installed, ver),
 	}
 }
 
@@ -56,7 +127,23 @@ func isExistingRegularFile(path string) bool {
 	return err == nil && !info.IsDir()
 }
 
-func findLocalAStudioExeWindows() string {
+func findLocalAStudioWindows() (bestExe string, bestVer string) {
+	consider := func(cand, regVer string) {
+		if !isSafeLocalWindowsExePath(cand) || !isExistingRegularFile(cand) {
+			return
+		}
+		// Prefer the PE FileVersion on disk (accurate even after in-place auto-updates),
+		// falling back to the Uninstall registry DisplayVersion/DisplayName.
+		ver := normalizeAStudioVersionString(readWindowsExeFileVersion(cand))
+		if ver == "" {
+			ver = normalizeAStudioVersionString(regVer)
+		}
+		if bestExe == "" || compareAStudioSemver(ver, bestVer) > 0 {
+			bestExe = cand
+			bestVer = ver
+		}
+	}
+
 	// 1. Check standard Windows Uninstall registry hives (handles custom install drives such as D:\Program Files\AStudio).
 	type regRoot struct {
 		root registry.Key
@@ -87,31 +174,25 @@ func findLocalAStudioExeWindows() string {
 				_ = sk.Close()
 				continue
 			}
+			displayVer, _, _ := sk.GetStringValue("DisplayVersion")
 			installLoc, _, _ := sk.GetStringValue("InstallLocation")
 			displayIcon, _, _ := sk.GetStringValue("DisplayIcon")
 			uninstallStr, _, _ := sk.GetStringValue("UninstallString")
 			_ = sk.Close()
 
+			regVer := strings.TrimSpace(displayVer)
+			if regVer == "" {
+				regVer = displayName
+			}
 			if loc := strings.TrimSpace(strings.Trim(installLoc, `"`)); loc != "" {
-				cand := filepath.Join(loc, "AStudio.exe")
-				if isSafeLocalWindowsExePath(cand) && isExistingRegularFile(cand) {
-					return cand
-				}
+				consider(filepath.Join(loc, "AStudio.exe"), regVer)
 			}
 			if iconExe := extractWindowsExeFromRegValue(displayIcon); iconExe != "" {
-				if isSafeLocalWindowsExePath(iconExe) && isExistingRegularFile(iconExe) {
-					return iconExe
-				}
-				cand := filepath.Join(filepath.Dir(iconExe), "AStudio.exe")
-				if isSafeLocalWindowsExePath(cand) && isExistingRegularFile(cand) {
-					return cand
-				}
+				consider(iconExe, regVer)
+				consider(filepath.Join(filepath.Dir(iconExe), "AStudio.exe"), regVer)
 			}
 			if uninstExe := extractWindowsExeFromRegValue(uninstallStr); uninstExe != "" {
-				cand := filepath.Join(filepath.Dir(uninstExe), "AStudio.exe")
-				if isSafeLocalWindowsExePath(cand) && isExistingRegularFile(cand) {
-					return cand
-				}
+				consider(filepath.Join(filepath.Dir(uninstExe), "AStudio.exe"), regVer)
 			}
 		}
 	}
@@ -131,14 +212,12 @@ func findLocalAStudioExeWindows() string {
 		candidates = append(candidates, filepath.Join(pf86, "AStudio", "AStudio.exe"))
 	}
 	for _, cand := range candidates {
-		if isSafeLocalWindowsExePath(cand) && isExistingRegularFile(cand) {
-			return cand
-		}
+		consider(cand, "")
 	}
-	if p, err := exec.LookPath("AStudio.exe"); err == nil && isSafeLocalWindowsExePath(p) && isExistingRegularFile(p) {
-		return p
+	if p, err := exec.LookPath("AStudio.exe"); err == nil {
+		consider(p, "")
 	}
-	return ""
+	return bestExe, bestVer
 }
 
 func launchLocalAStudioApp(exePath string) error {

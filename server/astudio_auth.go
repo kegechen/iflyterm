@@ -126,23 +126,25 @@ type AStudioWechatPollResult struct {
 // AStudioStatusSummary is the sanitized status payload exposed to Web Chat, Android, and CLI.
 // It never contains bearer tokens, SSO session IDs, or cookies.
 type AStudioStatusSummary struct {
-	Configured       bool                   `json:"configured"`
-	SignedIn         bool                   `json:"signed_in"`
-	UID              string                 `json:"uid,omitempty"`
-	DisplayName      string                 `json:"display_name,omitempty"`
-	MaskedAccount    string                 `json:"masked_account,omitempty"`
-	VisitorDeviceID  string                 `json:"visitor_device_id,omitempty"`
-	TargetDeviceID   string                 `json:"target_device_id,omitempty"`
-	TargetDeviceName string                 `json:"target_device_name,omitempty"`
-	Connected        bool                   `json:"connected"`
-	DesktopOnline    bool                   `json:"desktop_online"`
-	SessionCount     int                    `json:"session_count"`
-	LastError        string                 `json:"last_error,omitempty"`
-	Devices          []AStudioDesktopDevice `json:"devices,omitempty"`
-	LocalInstalled   bool                   `json:"local_installed"`
-	LocalRunning     bool                   `json:"local_running"`
-	Available        bool                   `json:"available"`
-	CanLaunch        bool                   `json:"can_launch"`
+	Configured            bool                   `json:"configured"`
+	SignedIn              bool                   `json:"signed_in"`
+	UID                   string                 `json:"uid,omitempty"`
+	DisplayName           string                 `json:"display_name,omitempty"`
+	MaskedAccount         string                 `json:"masked_account,omitempty"`
+	VisitorDeviceID       string                 `json:"visitor_device_id,omitempty"`
+	TargetDeviceID        string                 `json:"target_device_id,omitempty"`
+	TargetDeviceName      string                 `json:"target_device_name,omitempty"`
+	Connected             bool                   `json:"connected"`
+	DesktopOnline         bool                   `json:"desktop_online"`
+	SessionCount          int                    `json:"session_count"`
+	LastError             string                 `json:"last_error,omitempty"`
+	Devices               []AStudioDesktopDevice `json:"devices,omitempty"`
+	LocalInstalled        bool                   `json:"local_installed"`
+	LocalRunning          bool                   `json:"local_running"`
+	LocalVersion          string                 `json:"local_version,omitempty"`
+	LocalVersionSupported bool                   `json:"local_version_supported"`
+	Available             bool                   `json:"available"`
+	CanLaunch             bool                   `json:"can_launch"`
 }
 
 type astudioAuthDisk struct {

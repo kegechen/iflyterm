@@ -1370,11 +1370,24 @@ func TestAStudioLocalEnvDetectionAndLaunchRoute(t *testing.T) {
 		t.Fatalf("expected 400 when AStudio not installed, got %d (%s)", rec400.Code, rec400.Body.String())
 	}
 
-	// 3. Installed but not running => available=true, can_launch=true; POST /api/astudio/launch starts app & never leaks exePath.
-	curEnv = astudioLocalEnv{Installed: true, Running: false, ExePath: `/fake/path/AStudio.exe`}
+	// 3. Installed with version < 3.8.6 => available=false, can_launch=false, POST /api/astudio/launch => 400.
+	curEnv = astudioLocalEnv{Installed: true, Running: false, ExePath: `/fake/path/AStudio.exe`, Version: "3.8.5", VersionSupported: false}
+	stOld := mgr.Status(context.Background(), true)
+	if stOld.Available || !stOld.LocalInstalled || stOld.LocalVersionSupported || stOld.CanLaunch || stOld.LocalVersion != "3.8.5" {
+		t.Fatalf("expected outdated 3.8.5 hidden & non-launchable, got %+v", stOld)
+	}
+	reqOld := httptest.NewRequest(http.MethodPost, "/api/astudio/launch", nil)
+	recOld := httptest.NewRecorder()
+	mux.ServeHTTP(recOld, reqOld)
+	if recOld.Code != http.StatusBadRequest || !strings.Contains(recOld.Body.String(), "3.8.6") {
+		t.Fatalf("expected 400 mentioning 3.8.6 for outdated local AStudio, got %d (%s)", recOld.Code, recOld.Body.String())
+	}
+
+	// 4. Installed (>= 3.8.6) but not running => available=true, can_launch=true; POST /api/astudio/launch starts app & never leaks exePath.
+	curEnv = astudioLocalEnv{Installed: true, Running: false, ExePath: `/fake/path/AStudio.exe`, Version: "3.8.6", VersionSupported: true}
 	st2 := mgr.Status(context.Background(), true)
-	if !st2.Available || !st2.LocalInstalled || st2.LocalRunning || !st2.CanLaunch {
-		t.Fatalf("expected available+installed+can_launch when stopped, got %+v", st2)
+	if !st2.Available || !st2.LocalInstalled || st2.LocalRunning || !st2.CanLaunch || !st2.LocalVersionSupported {
+		t.Fatalf("expected available+installed+can_launch when stopped on 3.8.6, got %+v", st2)
 	}
 	reqLaunch := httptest.NewRequest(http.MethodPost, "/api/astudio/launch", nil)
 	recLaunch := httptest.NewRecorder()
@@ -1461,5 +1474,20 @@ func TestAStudioSafeWindowsPathAndStaleConnGenIsolation(t *testing.T) {
 	}
 	if _, err := parseAStudioDeviceID("http://evil.example.com/r/device-123"); err == nil {
 		t.Fatal("expected non-astudio/non-https URL rejected by parseAStudioDeviceID")
+	}
+
+	// 4. Version gate: >= 3.8.6 (inclusive).
+	for _, okVer := range []string{"3.8.6", "3.8.6.27", "3.8.7", "3.9.0", "4.0.0", "AStudio 3.8.6", "v3.10.1"} {
+		if !isAStudioVersionSupported(okVer) {
+			t.Fatalf("expected version %q supported (>= 3.8.6)", okVer)
+		}
+	}
+	for _, badVer := range []string{"", "3.8.5", "3.8.5.99", "3.7.9", "2.9.9", "AStudio 3.8.5", "invalid"} {
+		if isAStudioVersionSupported(badVer) {
+			t.Fatalf("expected version %q rejected (< 3.8.6)", badVer)
+		}
+	}
+	if compareAStudioSemver("3.8.7", "3.8.6") <= 0 || compareAStudioSemver("3.8.6", "3.8.6.27") != 0 || compareAStudioSemver("3.8.5", "3.8.6") >= 0 {
+		t.Fatal("unexpected compareAStudioSemver ordering")
 	}
 }

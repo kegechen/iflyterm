@@ -428,7 +428,7 @@ func (m *astudioManager) IsAvailable() bool {
 		return true
 	}
 	env := m.LocalEnv(false)
-	return env.Installed || env.Running
+	return (env.Installed || env.Running) && env.VersionSupported
 }
 
 func (m *astudioManager) LaunchLocalApp() error {
@@ -436,6 +436,9 @@ func (m *astudioManager) LaunchLocalApp() error {
 		return astudioBadRequestError{msg: "AStudio 服务不可用"}
 	}
 	env := m.LocalEnv(true)
+	if env.Installed && !env.VersionSupported {
+		return astudioBadRequestError{msg: fmt.Sprintf("本机 AStudio 版本为 %s，远程控制需要 3.8.6 及以上版本，请先升级 AStudio", env.Version)}
+	}
 	if env.Running {
 		if m.auth != nil && m.auth.IsSignedIn() {
 			m.triggerWakeup()
@@ -496,8 +499,10 @@ func (m *astudioManager) Status(ctx context.Context, refreshDevices bool) AStudi
 	env := m.LocalEnv(refreshDevices)
 	summary.LocalInstalled = env.Installed
 	summary.LocalRunning = env.Running
-	summary.Available = env.Installed || env.Running || summary.SignedIn
-	summary.CanLaunch = env.Installed && strings.TrimSpace(env.ExePath) != "" && !env.Running
+	summary.LocalVersion = env.Version
+	summary.LocalVersionSupported = env.VersionSupported
+	summary.Available = ((env.Installed || env.Running) && env.VersionSupported) || summary.SignedIn
+	summary.CanLaunch = env.Installed && env.VersionSupported && strings.TrimSpace(env.ExePath) != "" && !env.Running
 	return summary
 }
 

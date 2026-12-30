@@ -8,18 +8,40 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
 )
 
+var macOSPlistShortVerRe = regexp.MustCompile(`<key>\s*CFBundleShortVersionString\s*</key>\s*<string>\s*([^<\s]+)\s*</string>`)
+
+func readMacOSAppVersion(appPath string) string {
+	raw, err := os.ReadFile(filepath.Join(appPath, "Contents", "Info.plist"))
+	if err != nil {
+		return ""
+	}
+	m := macOSPlistShortVerRe.FindSubmatch(raw)
+	if len(m) != 2 {
+		return ""
+	}
+	return normalizeAStudioVersionString(string(m[1]))
+}
+
 func detectLocalAStudioEnv() astudioLocalEnv {
 	running := isLocalAStudioProcessRunningUnix()
 	exePath := findLocalAStudioAppUnix()
+	ver := ""
+	if runtime.GOOS == "darwin" && exePath != "" {
+		ver = readMacOSAppVersion(exePath)
+	}
+	installed := exePath != "" || running
 	return astudioLocalEnv{
-		Installed: exePath != "" || running,
-		Running:   running,
-		ExePath:   exePath,
+		Installed:        installed,
+		Running:          running,
+		ExePath:          exePath,
+		Version:          ver,
+		VersionSupported: computeLocalVersionSupported(installed, ver),
 	}
 }
 

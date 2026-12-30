@@ -2,6 +2,8 @@ package main
 
 import (
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -14,15 +16,110 @@ const (
 // astudioLocalEnv describes local AStudio desktop installation/running state.
 // ExePath is strictly internal and must NEVER be serialized to API responses or logs.
 type astudioLocalEnv struct {
-	Installed bool
-	Running   bool
-	ExePath   string
+	Installed        bool
+	Running          bool
+	ExePath          string
+	Version          string
+	VersionSupported bool
 }
 
 var (
 	astudioDetectLocalEnvFn = detectLocalAStudioEnv
 	astudioLaunchLocalAppFn = launchLocalAStudioApp
+	astudioSemverExtractRe  = regexp.MustCompile(`(?i)\bv?(\d+)\.(\d+)(?:\.(\d+))?(?:\.\d+)?`)
 )
+
+// parseAStudioSemver extracts the semantic (major, minor, patch) triple from version strings
+// such as "3.8.7", "3.8.7.27", "v3.8.7-beta.1", or "AStudio 3.8.7".
+func parseAStudioSemver(raw string) (major, minor, patch int, ok bool) {
+	m := astudioSemverExtractRe.FindStringSubmatch(strings.TrimSpace(raw))
+	if len(m) < 3 {
+		return 0, 0, 0, false
+	}
+	maj, err1 := strconv.Atoi(m[1])
+	min, err2 := strconv.Atoi(m[2])
+	if err1 != nil || err2 != nil {
+		return 0, 0, 0, false
+	}
+	pat := 0
+	if len(m) >= 4 && m[3] != "" {
+		p, err3 := strconv.Atoi(m[3])
+		if err3 != nil {
+			return 0, 0, 0, false
+		}
+		pat = p
+	}
+	return maj, min, pat, true
+}
+
+// isAStudioVersionSupported reports whether raw satisfies the remote-control minimum
+// requirement: >= 3.8.6 (inclusive).
+func isAStudioVersionSupported(raw string) bool {
+	maj, min, pat, ok := parseAStudioSemver(raw)
+	if !ok {
+		return false
+	}
+	if maj != 3 {
+		return maj > 3
+	}
+	if min != 8 {
+		return min > 8
+	}
+	return pat >= 6
+}
+
+func normalizeAStudioVersionString(raw string) string {
+	maj, min, pat, ok := parseAStudioSemver(raw)
+	if !ok {
+		return ""
+	}
+	return strconv.Itoa(maj) + "." + strconv.Itoa(min) + "." + strconv.Itoa(pat)
+}
+
+func compareAStudioSemver(a, b string) int {
+	aMaj, aMin, aPat, aOK := parseAStudioSemver(a)
+	bMaj, bMin, bPat, bOK := parseAStudioSemver(b)
+	if !aOK && !bOK {
+		return 0
+	}
+	if aOK && !bOK {
+		return 1
+	}
+	if !aOK && bOK {
+		return -1
+	}
+	if aMaj != bMaj {
+		if aMaj > bMaj {
+			return 1
+		}
+		return -1
+	}
+	if aMin != bMin {
+		if aMin > bMin {
+			return 1
+		}
+		return -1
+	}
+	if aPat != bPat {
+		if aPat > bPat {
+			return 1
+		}
+		return -1
+	}
+	return 0
+}
+
+func computeLocalVersionSupported(installedOrRunning bool, version string) bool {
+	if !installedOrRunning {
+		return false
+	}
+	if strings.TrimSpace(version) == "" {
+		// When a platform binary cannot expose a version string (e.g., portable Linux build),
+		// avoid blocking detection; Windows/macOS always read version from PE/registry/Info.plist.
+		return true
+	}
+	return isAStudioVersionSupported(version)
+}
 
 func isAStudioDisplayName(name string) bool {
 	s := strings.ToLower(strings.TrimSpace(name))

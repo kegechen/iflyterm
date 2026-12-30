@@ -4587,10 +4587,13 @@ function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '
             astudioState.loaded = true;
             astudioState.ready = false;
             if (astudioStatusEl) {
-              const localStopped = !!(st.local_installed && !st.local_running);
-              const offlineMsg = localStopped
-                ? '本机已安装 AStudio，但当前尚未启动。'
-                : 'AStudio 桌面端当前未在线，请确认电脑端已开启远程控制。';
+              const localOutdated = !!(st.local_installed && st.local_version && !st.local_version_supported);
+              const localStopped = !!(st.local_installed && !localOutdated && !st.local_running);
+              const offlineMsg = localOutdated
+                ? ('本机 AStudio 版本为 ' + escapeHtml(st.local_version) + '，远程控制需要 3.8.6 及以上版本，请先升级 AStudio。')
+                : (localStopped
+                  ? '本机已安装 AStudio，但当前尚未启动。'
+                  : 'AStudio 桌面端当前未在线，请确认电脑端已开启远程控制。');
               astudioStatusEl.innerHTML = '<div id="launchAStudioOfflineHint" style="margin-bottom:8px">' + offlineMsg + '</div>'
                 + '<div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">'
                 + (st.can_launch ? '<button type="button" class="btn-primary" id="btnLaunchStartAStudio">启动本机 AStudio</button>' : '')
@@ -5507,12 +5510,17 @@ function openAStudioModal({ onAuthenticated = null } = {}) {
           if (closed || myRenderSeq !== renderSeq) return;
 
           if (!st.signed_in) {
-            const localStoppedNotice = (st.local_installed && !st.local_running)
-              ? '<div class="auth-warn" style="margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">'
-                + '<span>检测到本机 AStudio 尚未启动，请先启动并在桌面端开启远程控制。</span>'
-                + (st.can_launch ? '<button type="button" class="btn-secondary" id="btnAStudioStartLocal">启动本机 AStudio</button>' : '')
+            const localOutdated = !!(st.local_installed && st.local_version && !st.local_version_supported);
+            const localStoppedNotice = localOutdated
+              ? '<div class="auth-warn" style="margin-bottom:10px">'
+                + '检测到本机 AStudio 版本为 ' + escapeHtml(st.local_version) + '，远程控制需要 3.8.6 及以上版本，请先升级 AStudio。'
                 + '</div>'
-              : '';
+              : ((st.local_installed && !st.local_running)
+                ? '<div class="auth-warn" style="margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">'
+                  + '<span>检测到本机 AStudio 尚未启动，请先启动并在桌面端开启远程控制。</span>'
+                  + (st.can_launch ? '<button type="button" class="btn-secondary" id="btnAStudioStartLocal">启动本机 AStudio</button>' : '')
+                  + '</div>'
+                : '');
             wrap.innerHTML = ''
               + '<div style="display:flex;align-items:center;gap:8px;margin-bottom:12px">'
               + '<span class="status-badge idle">未登录</span>'
@@ -5686,12 +5694,15 @@ function openAStudioModal({ onAuthenticated = null } = {}) {
             return;
           }
 
-          const localStoppedSignedIn = !!(st.local_installed && !st.local_running);
+          const localOutdatedSignedIn = !!(st.local_installed && st.local_version && !st.local_version_supported);
+          const localStoppedSignedIn = !!(st.local_installed && !localOutdatedSignedIn && !st.local_running);
           const badge = st.connected && st.desktop_online
             ? '<span class="status-badge running">已连接 · 桌面在线</span>'
-            : (localStoppedSignedIn
-              ? '<span class="status-badge waiting">已登录 · 本机 AStudio 未启动</span>'
-              : '<span class="status-badge waiting">已登录 · 等待桌面在线</span>');
+            : (localOutdatedSignedIn
+              ? '<span class="status-badge waiting">已登录 · 本机 AStudio 低于 3.8.6</span>'
+              : (localStoppedSignedIn
+                ? '<span class="status-badge waiting">已登录 · 本机 AStudio 未启动</span>'
+                : '<span class="status-badge waiting">已登录 · 等待桌面在线</span>'));
           const devName = st.target_device_name || st.target_device_id || '';
           const devicesHtml = Array.isArray(st.devices) && st.devices.length > 1
             ? '<div class="field-group"><label class="field-label">切换 AStudio 桌面设备</label><div class="fs-list">'
