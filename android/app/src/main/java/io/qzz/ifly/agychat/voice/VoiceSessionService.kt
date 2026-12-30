@@ -2084,7 +2084,8 @@ class VoiceSessionService : Service() {
                     if (latestPartial.isNotBlank() && lastSpeechAtMs > 0L) {
                         val baseSilence = VoiceModelPluginStore.getEouSilenceMs(this@VoiceSessionService)
                         val pendingNow = _state.value.pendingDispatch
-                        val hasPending = pendingNow != null && (pendingNow.expiresAtMs <= 0L || now <= pendingNow.expiresAtMs)
+                        val hasPending = (pendingNow != null && (pendingNow.expiresAtMs <= 0L || now <= pendingNow.expiresAtMs)) ||
+                            lastAssistantAskedToSend()
                         val needSilence = VoiceTurnController.requiredSilenceBeforeBufferMs(baseSilence, latestPartial, hasPending)
                         val needBuffer = VoiceTurnController.requiredCommitBufferMs(latestPartial, hasPending)
                         val silentFor = now - lastSpeechAtMs
@@ -2188,6 +2189,7 @@ class VoiceSessionService : Service() {
         } else {
             rawPending
         }
+        val askedToSend = lastAssistantAskedToSend()
         if (pending != null) {
             if (VoiceTurnController.matchesCancelCommand(finalText)) {
                 appendEntry("user", finalText)
@@ -2201,10 +2203,12 @@ class VoiceSessionService : Service() {
                 confirmPendingDispatchNow(enqueueIfBusy = true)
                 return
             }
-        } else if (VoiceModelPluginStore.getEngineMode(this) != VoiceModelPluginStore.ENGINE_DIRECT_MAIN &&
+        } else if (!askedToSend &&
+            VoiceModelPluginStore.getEngineMode(this) != VoiceModelPluginStore.ENGINE_DIRECT_MAIN &&
             VoiceTurnController.matchesSingleCharPendingConfirm(finalText)
         ) {
-            // Guard against race where pendingDispatch expired right before single-char "发" committed (concierge mode only).
+            // Guard against race where pendingDispatch expired (and assistant did NOT just ask "要发吗")
+            // right before bare single-char "发" committed (concierge mode only).
             updateState {
                 it.copy(
                     phase = Phase.LISTENING,
@@ -2226,7 +2230,7 @@ class VoiceSessionService : Service() {
             return
         }
         if (navMode == VoiceModelPluginStore.NAV_FILTER_WAKE_WORD &&
-            !VoiceTurnController.passesDrivingWakeWordGate(finalText, assistantName, pending != null)
+            !VoiceTurnController.passesDrivingWakeWordGate(finalText, assistantName, pending != null || askedToSend)
         ) {
             DiagLogStore.log("Voice", "driving wake-word gate ignored: ${finalText.take(40)}")
             updateState { it.copy(phase = Phase.LISTENING, statusHint = "驾驶严控：请带「$assistantName」开口") }
@@ -2236,7 +2240,39 @@ class VoiceSessionService : Service() {
 
         val turnId = "t_" + UUID.randomUUID().toString().replace("-", "").take(10)
         appendEntry("user", finalText)
-        sendTurnToConcierge(finalText, turnId, allowAutoRetry = true, perfSnap = perfSnap)
+        sendTurnToConcierge(finalText, turnId, allowAutoRetry = true, perfSnap = perfSnap, askedToSendBeforeTurn = askedToSend)
+    }
+
+    private fun lastAssistantAskedToSend(): Boolean {
+        val nowMs = System.currentTimeMillis()
+        val entries = _state.value.entries
+        for (i in entries.indices.reversed()) {
+            val e = entries[i]
+            if (e.role == "user") {
+                return false
+            }
+            if (e.role == "system") {
+                val t = e.text
+                if (t.contains("✅") || t.contains("⚡") || t.contains("⚠") ||
+                    t.contains("取消") || t.contains("中止") ||
+                    t.contains("派发未完成") || t.contains("请求失败")
+                ) {
+                    return false
+                }
+                continue
+            }
+            if (e.role == "assistant" && e.text.isNotBlank()) {
+                val t = e.text.trim()
+                if (t.startsWith("📢") || t.contains("[已打断]")) {
+                    return false
+                }
+                if (e.timestampMs <= 0L || nowMs - e.timestampMs > 5 * 60 * 1000L || e.timestampMs > nowMs + 60_000L) {
+                    return false
+                }
+                return VoiceTurnController.looksLikeAssistantAskedToSend(t)
+            }
+        }
+        return false
     }
 
     private fun initiateLocalFastHangup() {
@@ -2292,7 +2328,8 @@ class VoiceSessionService : Service() {
         text: String,
         turnId: String,
         allowAutoRetry: Boolean,
-        perfSnap: UtterancePerfSnapshot? = null
+        perfSnap: UtterancePerfSnapshot? = null,
+        askedToSendBeforeTurn: Boolean = false
     ) {
         publishLiveMicLevel(0f)
         interruptPlaybackAndUpstream()
@@ -2327,9 +2364,11 @@ class VoiceSessionService : Service() {
         val accumulated = StringBuilder()
         // Any unambiguous explicit send command ("确认发送", "没问题，确认发送", "直接发吧", etc.)
         // immediately executes without asking for confirmation again ONLY when prior assistant context exists.
+        val askedToSend = askedToSendBeforeTurn
         val hasPriorAssistantContext = _state.value.pendingDispatch != null ||
             _state.value.entries.any { it.role == "assistant" && it.text.isNotBlank() }
-        val explicitSendByUser = hasPriorAssistantContext && VoiceTurnController.hasExplicitVoiceSendCommand(text)
+        val explicitSendByUser = (hasPriorAssistantContext && VoiceTurnController.hasExplicitVoiceSendCommand(text)) ||
+            (askedToSend && VoiceTurnController.matchesNaturalVoiceDispatchConfirm(text))
         val autoConfirmedThisTurn = AtomicBoolean(false)
         lastVoiceActivityAtMs = System.currentTimeMillis()
         val speakingHint = when {

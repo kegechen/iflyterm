@@ -74,6 +74,8 @@ object VoiceTurnController {
         "直接发过去吧", "直接发出去吧", "直接发过去", "直接发出去",
         "确认发送吧", "确认派发吧", "确认发吧", "确认发送", "确认派发", "确认发",
         "直接发送", "发送出去", "发给主会话", "发给电脑吧", "发给电脑",
+        "发给他吧", "发给它吧", "给他发吧", "给它发吧", "发给他", "发给它", "给他发", "给它发",
+        "发送一下吧", "发送一下", "发一下吧", "发一下",
         "就这样发吧", "就这么发吧", "就这样发", "就这么发",
         "帮我发过去", "帮我发出去", "帮我发送", "帮我发吧", "帮我发",
         "发出去吧", "发过去吧", "直接发吧", "立刻发送", "马上发送", "现在发送",
@@ -161,11 +163,13 @@ object VoiceTurnController {
         "不用再问我了", "不用再问了", "不用再问", "不用问我了", "不用问了",
         "别再问我了", "别再问了", "别再问", "别问我了", "别问了",
         "不要再问我了", "不要再问了", "不要再问",
-        "没问题", "没毛病", "可以的", "可以", "好的", "好吧", "行了",
+        "就按这个", "按这个",
+        "没问题", "没毛病", "可以的", "可以", "好的", "好吧", "好嘞", "行了",
+        "对的", "是的", "没错", "嗯对",
         "那就", "那先", "嗯嗯", "赶紧", "麻烦"
     )
 
-    private val LEADING_CONFIRM_FILLERS = listOf("行吧", "嗯", "行", "好", "那", "请", "就")
+    private val LEADING_CONFIRM_FILLERS = listOf("行吧", "嗯", "行", "好", "那", "请", "就", "对", "是")
 
     // Pre-strip hard guards: questions (including ASR without '?'), conditions, deferrals,
     // modifications, resets, cancellations, and direct negations.
@@ -194,6 +198,18 @@ object VoiceTurnController {
     )
 
     private val POST_STRIP_NEGATION_GUARDS = listOf("不要", "别", "不用", "没", "不")
+
+    private val SENT_RECEIPT_MARKERS = listOf(
+        "已经发过去", "已排入待发队列", "已加入待发队列", "已直接发给主会话", "已发给主会话",
+        "已直接发给电脑", "排入待发队列", "已发给电脑", "已经发送", "已发送", "已派发",
+        "已取消派发", "已语音取消", "已取消"
+    )
+
+    private val ASSISTANT_ASK_TO_SEND_MARKERS = listOf(
+        "要发吗", "排队发吗", "发不发", "发送吗", "派发吗",
+        "发过去吗", "发出去吗", "发给电脑吗", "直接发给电脑吗",
+        "要我现在发", "确认要发", "确认发送吗", "需要发送吗", "发给主会话吗", "可以发吗"
+    )
 
     private fun failsPreStripConfirmGuards(raw: String): Boolean {
         val lower = raw.lowercase(Locale.US)
@@ -235,9 +251,19 @@ object VoiceTurnController {
         val raw = spoken.trim()
         if (raw.isEmpty() || raw.length > 24) return false
         if (failsPreStripConfirmGuards(raw)) return false
-        val normSpoken = stripAllowedConfirmIdioms(normalizeForMatch(raw))
+        val normBeforeStrip = normalizeForMatch(raw)
+        if (normBeforeStrip.isEmpty()) return false
+        val normSpoken = stripAllowedConfirmIdioms(normBeforeStrip)
         if (normSpoken.isEmpty()) return false
         if (POST_STRIP_NEGATION_GUARDS.any { normSpoken.contains(it) }) return false
+
+        // Allow polite confirmation prefix + "发" (e.g. "可以发", "好的发", "那就发", "对，发")
+        // while keeping bare single-char "发" gated on pending draft or assistant ask-to-send prompt.
+        if (normBeforeStrip.length >= 2 &&
+            (normSpoken == "发" || normSpoken == "发啊" || normSpoken == "发呀" || normSpoken == "发啦")
+        ) {
+            return true
+        }
 
         var rem = normSpoken
         var matchedCount = 0
@@ -280,6 +306,7 @@ object VoiceTurnController {
             normSpoken == "发呀" ||
             normSpoken == "发啦" ||
             normSpoken == "发吧发吧" ||
+            normSpoken == "确认" ||
             normSpoken == "确认执行" ||
             normSpoken == "确认执行吧" ||
             normSpoken == "执行吧" ||
@@ -288,12 +315,26 @@ object VoiceTurnController {
     }
 
     /**
-     * Matches single-character pending-draft confirmation ("发" / "好的发" / "嗯发") so we can
-     * intercept it cleanly even if pendingDispatch expired right before utterance commit.
+     * Mirrors server/voice_concierge.go:looksLikeAssistantAskedToSend identically.
+     * Detects when the last assistant reply verbally asked whether to send/dispatch
+     * (even if the LLM forgot to emit a pending_dispatch tool call).
+     */
+    fun looksLikeAssistantAskedToSend(assistantText: String): Boolean {
+        val t = assistantText.trim()
+        if (t.isEmpty()) return false
+        if (SENT_RECEIPT_MARKERS.any { t.contains(it) }) return false
+        return ASSISTANT_ASK_TO_SEND_MARKERS.any { t.contains(it) }
+    }
+
+    /**
+     * Matches bare single-character pending-draft confirmation ("发") so we can
+     * intercept stray noise when neither pendingDispatch nor assistant ask-to-send exists.
+     * Explicit polite phrases like "可以发" / "好的发" / "对，发" are NOT swallowed here.
      */
     fun matchesSingleCharPendingConfirm(spoken: String): Boolean {
         val raw = spoken.trim()
         if (raw.isEmpty() || raw.length > 8) return false
+        if (hasExplicitVoiceSendCommand(raw)) return false
         if (failsPreStripConfirmGuards(raw)) return false
         val normSpoken = stripAllowedConfirmIdioms(normalizeForMatch(raw))
         if (normSpoken.isEmpty()) return false

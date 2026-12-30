@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -365,5 +366,253 @@ func TestVoiceFocusSnapshotSWRCacheInvalidationAndConcurrency(t *testing.T) {
 	vc.focusSnapMu.Unlock()
 	if exists {
 		t.Fatalf("expected invalidateFocusSnapshot to delete cached entry")
+	}
+}
+
+func TestVoiceExplicitSendConfirmationExpandedPhrasesAndGuards(t *testing.T) {
+	allowed := []string{
+		"可以发", "可以发。", "好的发", "那就发", "对，发", "好，发", "嗯，发",
+		"对，发吧", "是的，发送", "没错，直接发", "好嘞，发过去",
+		"发给他", "发给它", "给他发吧", "发一下", "发送一下",
+		"就按这个发吧", "按这个直接发",
+	}
+	for _, s := range allowed {
+		if !isExplicitVoiceSendConfirmation(s) {
+			t.Fatalf("expected explicit send confirmation to pass: %q", s)
+		}
+	}
+	// Bare single-char "发" must STILL be rejected by isExplicitVoiceSendConfirmation (noise guard),
+	// and only allowed by isPendingDraftVoiceConfirm when a draft or assistant ask-to-send exists.
+	if isExplicitVoiceSendConfirmation("发") {
+		t.Fatalf("bare single-char '发' must not match isExplicitVoiceSendConfirmation without context")
+	}
+	if !isPendingDraftVoiceConfirm("发") || !isPendingDraftVoiceConfirm("确认") {
+		t.Fatalf("isPendingDraftVoiceConfirm should accept '发' and '确认'")
+	}
+
+	blocked := []string{
+		"可以发吗", "好的发了吗", "对，不能发", "是的，先修改完再发",
+		"发给他之前先看看", "帮我发个指令把表删了", "如果没问题就发给他",
+	}
+	for _, s := range blocked {
+		if isExplicitVoiceSendConfirmation(s) || isPendingDraftVoiceConfirm(s) {
+			t.Fatalf("expected guarded phrase to be rejected: %q", s)
+		}
+	}
+
+	if !looksLikeAssistantAskedToSend("方案整理好了，要发吗？") {
+		t.Fatalf("expected assistant ask-to-send to match")
+	}
+	if looksLikeAssistantAskedToSend("环境准备好了，测试通过。") {
+		t.Fatalf("bare '准备好了' status statement must NOT match looksLikeAssistantAskedToSend")
+	}
+	for _, receipt := range []string{
+		"好的，已经发过去了。",
+		"好的，主会话正在忙，已排入待发队列。",
+		"好的，已直接发给电脑查日志。",
+		"已发给电脑执行。",
+		"已取消派发。",
+	} {
+		if looksLikeAssistantAskedToSend(receipt) {
+			t.Fatalf("already-sent/cancelled receipt must not match looksLikeAssistantAskedToSend: %q", receipt)
+		}
+	}
+}
+
+func TestVoiceLastAssistantAskedToSendInvalidatedByConfirmAndTTL(t *testing.T) {
+	now := time.Now()
+	vc := newVoiceConciergeManager(VoiceConfig{}, nil, nil)
+	vc.nowFn = func() time.Time { return now }
+
+	vc.appendSessionTurnWithID("vs_ttl", "t1", "整理方案", "方案准备好了，要发吗？")
+	if !vc.lastAssistantAskedToSend("vs_ttl") {
+		t.Fatalf("expected lastAssistantAskedToSend=true immediately after ask")
+	}
+
+	// Button confirm resolution must immediately invalidate lastAssistantAskedToSend even if
+	// s.Messages was not appended with a new assistant turn (P0-1).
+	now = now.Add(2 * time.Second)
+	vc.markSessionDispatchResolved("vs_ttl")
+	if vc.lastAssistantAskedToSend("vs_ttl") {
+		t.Fatalf("expected lastAssistantAskedToSend=false immediately after markSessionDispatchResolved")
+	}
+
+	// New ask re-arms it, and >5m TTL expires it.
+	now = now.Add(2 * time.Second)
+	vc.appendSessionTurnWithID("vs_ttl", "t2", "再整理个新方案", "新方案好了，要发吗？")
+	if !vc.lastAssistantAskedToSend("vs_ttl") {
+		t.Fatalf("expected new ask after resolution to re-arm lastAssistantAskedToSend")
+	}
+	now = now.Add(voiceDispatchTTL + time.Second)
+	if vc.lastAssistantAskedToSend("vs_ttl") {
+		t.Fatalf("expected lastAssistantAskedToSend=false after 5m TTL")
+	}
+}
+
+func TestVoiceConfirmedSendShortLegitimateRefusalNotForcedToRetry(t *testing.T) {
+	// P1-3: if user says "发" after an ask but model reasonably answers with a short refusal
+	// ("目前没有待发送的需求。"), server must NOT force a retry or coerce hallucinated dispatch.
+	var upstreamCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		chunk := map[string]any{
+			"choices": []any{
+				map[string]any{
+					"delta": map[string]any{"content": "目前没有待发送的需求。"},
+				},
+			},
+		}
+		b, _ := json.Marshal(chunk)
+		fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", b)
+	}))
+	defer upstream.Close()
+
+	vc := newVoiceConciergeManager(VoiceConfig{
+		Enabled:   true,
+		APIBase:   upstream.URL,
+		Model:     "test-fast-flash",
+		APIFormat: "openai",
+		NoKey:     true,
+	}, nil, nil)
+	vc.skipIPCheckForTest = true
+	vc.tts.disablePrewarm = true
+	vc.listTabsFn = func() []AgyTabSummary {
+		return []AgyTabSummary{{WTPID: 22388, ConversationID: "conv-1", RunState: stateIdle, Provider: "agy"}}
+	}
+	vc.appendSessionTurnWithID("vs_refuse", "t_prev", "聊聊", "这个方案要发吗？")
+
+	raw, _ := json.Marshal(map[string]any{
+		"voice_session_id": "vs_refuse",
+		"turn_id":          "t_refuse_1",
+		"text":             "发",
+		"focus_wt_pid":     22388,
+		"mode":             "brainstorm",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/voice/chat", bytes.NewReader(raw))
+	rec := httptest.NewRecorder()
+	vc.handleVoiceChat(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "目前没有待发送的需求") {
+		t.Fatalf("expected legitimate short refusal to pass through, got: %s", rec.Body.String())
+	}
+	if got := upstreamCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 upstream call without forced retry, got %d", got)
+	}
+}
+
+func TestVoiceConfirmedSendWithoutPendingDraftForcesDispatchAndSuppressesRepeatAsk(t *testing.T) {
+	// Reproduces the real live bug:
+	// Turn 1: LLM verbally asked "方案整理好了，要发吗？" WITHOUT calling propose_dispatch_to_agent (pending == null).
+	// Turn 2: User says "可以发。" (or "发"). Even if LLM on step 0 still tries to ask "确认要发吗？"
+	// without calling propose_dispatch_to_agent, server buffers & discards the repeat question and
+	// runs one deterministic correction pass that invokes propose_dispatch_to_agent -> auto_dispatched!
+	var upstreamCalls atomic.Int32
+	var dispatchedPrompt string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := upstreamCalls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		if n == 1 {
+			// Step 0: stubborn model forgets tool call and repeats "确认要发吗？"
+			chunk := map[string]any{
+				"choices": []any{
+					map[string]any{
+						"delta": map[string]any{"content": "确认要发吗？"},
+					},
+				},
+			}
+			b, _ := json.Marshal(chunk)
+			fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", b)
+			if flusher != nil {
+				flusher.Flush()
+			}
+			return
+		}
+		// Step 1 (after server correction prompt): invokes propose_dispatch_to_agent
+		args := `{"wt_pid":22388,"structured_prompt":"按方案A执行双APK体积隔离改造","summary":"按方案A执行双APK改造","read_only_query":false}`
+		chunk := map[string]any{
+			"choices": []any{
+				map[string]any{
+					"delta": map[string]any{
+						"tool_calls": []any{
+							map[string]any{
+								"index": 0,
+								"id":    "call_confirm_dispatch_1",
+								"type":  "function",
+								"function": map[string]any{
+									"name":      "propose_dispatch_to_agent",
+									"arguments": args,
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+		b, _ := json.Marshal(chunk)
+		fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", b)
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer upstream.Close()
+
+	vc := newVoiceConciergeManager(VoiceConfig{
+		Enabled:   true,
+		APIBase:   upstream.URL,
+		Model:     "test-fast-flash",
+		APIFormat: "openai",
+		NoKey:     true,
+	}, nil, nil)
+	vc.skipIPCheckForTest = true
+	vc.tts.disablePrewarm = true
+	vc.listTabsFn = func() []AgyTabSummary {
+		return []AgyTabSummary{{
+			WTPID:          22388,
+			ConversationID: "conv-test-22388",
+			Title:          "Test Session",
+			RunState:       stateIdle,
+			Provider:       "agy",
+		}}
+	}
+	vc.dispatchFn = func(ctx context.Context, targetCID string, targetPID uint32, text string, enqueueIfBusy bool, targetState string) (string, error) {
+		dispatchedPrompt = text
+		return "direct", nil
+	}
+
+	// Seed prior turn where assistant asked "要发吗？" WITHOUT creating a pending draft.
+	vc.appendSessionTurnWithID("vs_repeat_bug", "t_prev", "就按方案A改一下", "方案整理好了，要发吗？")
+
+	reqBody := map[string]any{
+		"voice_session_id": "vs_repeat_bug",
+		"turn_id":          "t_confirm_1",
+		"text":             "发",
+		"focus_wt_pid":     22388,
+		"mode":             "brainstorm",
+	}
+	raw, _ := json.Marshal(reqBody)
+	req := httptest.NewRequest(http.MethodPost, "/api/voice/chat", bytes.NewReader(raw))
+	rec := httptest.NewRecorder()
+	vc.handleVoiceChat(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "确认要发吗") {
+		t.Fatalf("repeat confirmation prompt leaked to SSE client: %s", body)
+	}
+	if !strings.Contains(body, "event: auto_dispatched") {
+		t.Fatalf("expected auto_dispatched SSE event after forced correction, got: %s", body)
+	}
+	if !strings.Contains(dispatchedPrompt, "方案A") {
+		t.Fatalf("expected confirmed prompt to be dispatched, got %q", dispatchedPrompt)
+	}
+	if got := upstreamCalls.Load(); got != 2 {
+		t.Fatalf("expected exactly 2 upstream calls (1 rejected repeat-ask + 1 forced dispatch), got %d", got)
 	}
 }

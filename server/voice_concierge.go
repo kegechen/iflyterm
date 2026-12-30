@@ -617,18 +617,21 @@ func isExplicitVoiceSendConfirmation(userText string) bool {
 
 	// Step 2: Strip ONLY explicitly whitelisted multi-char polite idioms, then strip optional
 	// leading single-char fillers (prefix-only so "行" never strips inside "执行").
+	normBeforeStrip := norm
 	for _, idiom := range []string{
 		"不用再问我了", "不用再问了", "不用再问", "不用问我了", "不用问了",
 		"别再问我了", "别再问了", "别再问", "别问我了", "别问了",
 		"不要再问我了", "不要再问了", "不要再问",
-		"没问题", "没毛病", "可以的", "可以", "好的", "好吧", "行了",
+		"就按这个", "按这个",
+		"没问题", "没毛病", "可以的", "可以", "好的", "好吧", "好嘞", "行了",
+		"对的", "是的", "没错", "嗯对",
 		"那就", "那先", "嗯嗯", "赶紧", "麻烦",
 	} {
 		norm = strings.ReplaceAll(norm, idiom, "")
 	}
 	for changed := true; changed; {
 		changed = false
-		for _, lead := range []string{"行吧", "嗯", "行", "好", "那", "请", "就"} {
+		for _, lead := range []string{"行吧", "嗯", "行", "好", "那", "请", "就", "对", "是"} {
 			if lead == "就" && (strings.HasPrefix(norm, "就这样") || strings.HasPrefix(norm, "就这么")) {
 				continue
 			}
@@ -649,12 +652,23 @@ func isExplicitVoiceSendConfirmation(userText string) bool {
 		}
 	}
 
+	// Step 3.5: If the utterance originally had polite confirmation prefix + "发" (e.g. "可以发",
+	// "好的发", "那就发", "对，发", "好，发") rather than a bare single-char noise "发", allow it.
+	if utf8.RuneCountInString(normBeforeStrip) >= 2 {
+		switch norm {
+		case "发", "发啊", "发呀", "发啦":
+			return true
+		}
+	}
+
 	// Step 4: Require 100% consumption by 1..3 repetitions of canonical explicit send commands
 	// (handles "确认发送", "发送，确认发送", "确认发送确认发送", while rejecting ANY extra business text).
 	canonicalCmds := []string{
 		"直接发过去吧", "直接发出去吧", "直接发过去", "直接发出去",
 		"确认发送吧", "确认派发吧", "确认发吧", "确认发送", "确认派发", "确认发",
 		"直接发送", "发送出去", "发给主会话", "发给电脑吧", "发给电脑",
+		"发给他吧", "发给它吧", "给他发吧", "给它发吧", "发给他", "发给它", "给他发", "给它发",
+		"发送一下吧", "发送一下", "发一下吧", "发一下",
 		"就这样发吧", "就这么发吧", "就这样发", "就这么发",
 		"帮我发过去", "帮我发出去", "帮我发送", "帮我发吧", "帮我发",
 		"发出去吧", "发过去吧", "直接发吧", "立刻发送", "马上发送", "现在发送",
@@ -740,14 +754,16 @@ func isPendingDraftVoiceConfirm(userText string) bool {
 		"不用再问我了", "不用再问了", "不用再问", "不用问我了", "不用问了",
 		"别再问我了", "别再问了", "别再问", "别问我了", "别问了",
 		"不要再问我了", "不要再问了", "不要再问",
-		"没问题", "没毛病", "可以的", "可以", "好的", "好吧", "行了",
+		"就按这个", "按这个",
+		"没问题", "没毛病", "可以的", "可以", "好的", "好吧", "好嘞", "行了",
+		"对的", "是的", "没错", "嗯对",
 		"那就", "那先", "嗯嗯", "赶紧", "麻烦",
 	} {
 		norm = strings.ReplaceAll(norm, idiom, "")
 	}
 	for changed := true; changed; {
 		changed = false
-		for _, lead := range []string{"行吧", "嗯", "行", "好", "那", "请", "就"} {
+		for _, lead := range []string{"行吧", "嗯", "行", "好", "那", "请", "就", "对", "是"} {
 			if lead == "就" && (strings.HasPrefix(norm, "就这样") || strings.HasPrefix(norm, "就这么")) {
 				continue
 			}
@@ -766,10 +782,110 @@ func isPendingDraftVoiceConfirm(userText string) bool {
 		}
 	}
 	switch norm {
-	case "发", "发啊", "发呀", "发啦", "发吧发吧", "确认执行", "确认执行吧", "执行吧", "开始发", "开始吧":
+	case "发", "发啊", "发呀", "发啦", "发吧发吧", "确认", "确认执行", "确认执行吧", "执行吧", "开始发", "开始吧":
 		return true
 	}
 	return false
+}
+
+var (
+	voiceSentReceiptMarkers = []string{
+		"已经发过去", "已排入待发队列", "已加入待发队列", "已直接发给主会话", "已发给主会话",
+		"已直接发给电脑", "排入待发队列", "已发给电脑", "已经发送", "已发送", "已派发",
+		"已取消派发", "已语音取消", "已取消",
+	}
+	voiceAssistantAskToSendMarkers = []string{
+		"要发吗", "排队发吗", "发不发", "发送吗", "派发吗",
+		"发过去吗", "发出去吗", "发给电脑吗", "直接发给电脑吗",
+		"要我现在发", "确认要发", "确认发送吗", "需要发送吗", "发给主会话吗", "可以发吗",
+	}
+)
+
+// looksLikeAssistantAskedToSend returns true when an assistant reply verbally asked the user
+// whether to dispatch/send (e.g. "准备好了，要发吗？" / "要排队发吗？"), excluding already-sent
+// receipts and plain status statements like "环境准备好了".
+// Mirrors Android VoiceTurnController.looksLikeAssistantAskedToSend identically.
+func looksLikeAssistantAskedToSend(assistantText string) bool {
+	t := strings.TrimSpace(assistantText)
+	if t == "" {
+		return false
+	}
+	for _, sentReceipt := range voiceSentReceiptMarkers {
+		if strings.Contains(t, sentReceipt) {
+			return false
+		}
+	}
+	for _, ask := range voiceAssistantAskToSendMarkers {
+		if strings.Contains(t, ask) {
+			return true
+		}
+	}
+	return false
+}
+
+// looksLikeHallucinatedSentReceipt detects when the LLM verbally claimed a dispatch was already
+// sent WITHOUT calling propose_dispatch_to_agent.
+func looksLikeHallucinatedSentReceipt(text string) bool {
+	t := strings.TrimSpace(text)
+	if t == "" {
+		return false
+	}
+	for _, m := range []string{
+		"已经发过去", "已排入待发队列", "已加入待发队列", "已直接发给主会话",
+		"已发给主会话", "已直接发给电脑", "已发给电脑", "已经发送", "已发送", "已派发",
+	} {
+		if strings.Contains(t, m) {
+			return true
+		}
+	}
+	return false
+}
+
+func (vc *voiceConciergeManager) markSessionDispatchResolved(sid string) {
+	if vc == nil || sid == "" {
+		return
+	}
+	now := vc.now()
+	vc.mu.Lock()
+	if s, ok := vc.sessions[sid]; ok && s != nil {
+		s.LastDispatchResolvedAt = now
+	}
+	vc.mu.Unlock()
+}
+
+func (vc *voiceConciergeManager) lastAssistantAskedToSend(sid string) bool {
+	if vc == nil || sid == "" {
+		return false
+	}
+	now := vc.now()
+	vc.mu.Lock()
+	defer vc.mu.Unlock()
+	s, ok := vc.sessions[sid]
+	if !ok || s == nil || len(s.Messages) == 0 {
+		return false
+	}
+	// Require the very last non-empty message to be an assistant prompt (never cross a newer user turn).
+	var lastMsg *voiceMessage
+	for i := len(s.Messages) - 1; i >= 0; i-- {
+		if strings.TrimSpace(s.Messages[i].Content) != "" {
+			lastMsg = &s.Messages[i]
+			break
+		}
+	}
+	if lastMsg == nil || lastMsg.Role != "assistant" {
+		return false
+	}
+	if strings.Contains(lastMsg.Content, "[已打断]") {
+		return false
+	}
+	// Enforce 5-minute TTL and invalidate immediately after any button/voice dispatch confirmation.
+	if s.LastAssistantMsgAt.IsZero() || now.Sub(s.LastAssistantMsgAt) > voiceDispatchTTL || now.Before(s.LastAssistantMsgAt) {
+		return false
+	}
+	if !s.LastDispatchResolvedAt.IsZero() && !s.LastAssistantMsgAt.After(s.LastDispatchResolvedAt) {
+		return false
+	}
+	return looksLikeAssistantAskedToSend(lastMsg.Content)
 }
 
 func isUserConfirmedSendContext(ctx context.Context) bool {
@@ -908,6 +1024,8 @@ type voiceSession struct {
 	ActiveCandIdx          int
 	Messages               []voiceMessage
 	LastAssistantTurnID    string
+	LastAssistantMsgAt     time.Time
+	LastDispatchResolvedAt time.Time
 	WatermarkSeeded        bool
 	WatermarkWTPID         uint32
 	LastNotifiedReplyKey   string
@@ -1986,7 +2104,9 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 		}
 	}
 
-	if isExplicitVoiceSendConfirmation(req.Text) && vc.hasPriorVoiceProposalOrDraft(req.VoiceSessionID) {
+	userConfirmedSend := (isExplicitVoiceSendConfirmation(req.Text) && vc.hasPriorVoiceProposalOrDraft(req.VoiceSessionID)) ||
+		(isPendingDraftVoiceConfirm(req.Text) && vc.lastAssistantAskedToSend(req.VoiceSessionID))
+	if userConfirmedSend {
 		turnCtx = context.WithValue(turnCtx, voiceUserConfirmedSendKey{}, true)
 	}
 
@@ -2207,6 +2327,15 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 				wrapUntrustedWorkspaceData(ctxSnap)
 		}
 	}
+	if userConfirmedSend && req.FocusWTPID > 0 {
+		sysPrompt += fmt.Sprintf(
+			"\n\n【本轮系统确认状态（最高优先级）】用户本轮已经明确确认发送。"+
+				"请立刻根据上一轮已确认的需求或方案调用 propose_dispatch_to_agent（wt_pid=%d）执行派单——服务端会直接放行派发，不再要求二次确认。"+
+				"严禁不调用工具就口头回复「准备好了/要发吗/确认发吗」或假称已发送；"+
+				"若对话上下文中确实没有明确待派发的需求或任务，请直接如实简短告知用户，严禁编造不存在的指令强行派发！",
+			req.FocusWTPID,
+		)
+	}
 	working := make([]voiceMessage, 0, len(history)+8)
 	working = append(working, voiceMessage{Role: "system", Content: sysPrompt})
 	working = append(working, history...)
@@ -2221,6 +2350,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 	habitSavesUsed := 0
 	emittedAnyDelta := false
 	sentToolFiller := false
+	confirmRetryUsed := false
 
 	for step := 0; step <= voiceMaxToolCallsPerTrn; step++ {
 		if turnCtx.Err() != nil {
@@ -2234,8 +2364,13 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			return
 		}
 		var stepText strings.Builder
+		var stepBufferedClean strings.Builder
 		var toolCalls []voiceToolCall
 		var err error
+		// When user already explicitly confirmed sending this turn and we haven't dispatched yet,
+		// buffer step-0 text deltas so if the LLM still hallucinates another "要发吗？" without calling
+		// propose_dispatch_to_agent we can silently discard it and run one forced correction pass.
+		bufferConfirmStep := userConfirmedSend && autoDispatchedEv == nil && !confirmRetryUsed && step == 0 && req.FocusWTPID > 0
 
 		// Allow pre-first-token failover across ranked local HTTP light candidates (up to 2 fallbacks).
 		maxFallbacks := 0
@@ -2254,23 +2389,33 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 				span.MarkRouteDone(voiceEngineLightHTTP, activeCfg.Model, cands[candIdx].Source)
 			}
 			stepText.Reset()
+			stepBufferedClean.Reset()
 			cleaner := newSpokenStreamCleaner()
 			stepEmitted := false
 			toolCalls, err = vc.callUpstreamStreamWithConfig(turnCtx, activeCfg, working, func(rawDelta string) {
-				span.MarkFirstToken()
 				stepText.WriteString(rawDelta)
 				if clean := cleaner.Push(rawDelta); clean != "" {
-					stepEmitted = true
-					emittedAnyDelta = true
-					finalSpoken.WriteString(clean)
-					sw.writeEvent("delta", map[string]any{"text": clean})
+					if bufferConfirmStep {
+						stepBufferedClean.WriteString(clean)
+					} else {
+						span.MarkFirstToken()
+						stepEmitted = true
+						emittedAnyDelta = true
+						finalSpoken.WriteString(clean)
+						sw.writeEvent("delta", map[string]any{"text": clean})
+					}
 				}
 			})
 			if tail := cleaner.Flush(); tail != "" {
-				stepEmitted = true
-				emittedAnyDelta = true
-				finalSpoken.WriteString(tail)
-				sw.writeEvent("delta", map[string]any{"text": tail})
+				if bufferConfirmStep {
+					stepBufferedClean.WriteString(tail)
+				} else {
+					span.MarkFirstToken()
+					stepEmitted = true
+					emittedAnyDelta = true
+					finalSpoken.WriteString(tail)
+					sw.writeEvent("delta", map[string]any{"text": tail})
+				}
 			}
 			if err == nil {
 				if candIdx != activeIdx {
@@ -2306,13 +2451,51 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 		}
 
 		if len(toolCalls) == 0 {
+			bufferedText := strings.TrimSpace(stepBufferedClean.String())
+			if bufferConfirmStep {
+				candidateText := bufferedText
+				if candidateText == "" {
+					candidateText = cleanSpokenText(stepText.String())
+				}
+				// Trigger ONE deterministic correction pass ONLY when the LLM clearly failed to act
+				// (empty reply, asked "要发吗" again, or hallucinated a sent receipt without calling tools).
+				// Legitimate short refusals (e.g. "目前没有待发送的需求。") pass through untouched.
+				shouldCorrect := candidateText == "" ||
+					looksLikeAssistantAskedToSend(candidateText) ||
+					looksLikeHallucinatedSentReceipt(candidateText)
+				if turnCtx.Err() == nil && shouldCorrect {
+					confirmRetryUsed = true
+					working = append(working, voiceMessage{
+						Role:    "assistant",
+						Content: stepText.String(),
+					})
+					working = append(working, voiceMessage{
+						Role: "user",
+						Content: fmt.Sprintf(
+							"【系统纠偏】用户已经明确确认发送，但你刚才没有调用 propose_dispatch_to_agent 工具。若上一轮确有待发送的需求或方案，请现在立刻调用 propose_dispatch_to_agent（wt_pid=%d）执行派发，绝不要再口头问要发吗或空口称已发；若上下文中确实没有明确待派发任务，请如实简短告知用户，严禁编造任务。",
+							req.FocusWTPID,
+						),
+					})
+					continue
+				}
+				if candidateText != "" {
+					span.MarkFirstToken()
+					emittedAnyDelta = true
+					finalSpoken.WriteString(candidateText)
+					sw.writeEvent("delta", map[string]any{"text": candidateText})
+				}
+			}
 			spoken := strings.TrimSpace(finalSpoken.String())
 			if spoken == "" {
 				spoken = cleanSpokenText(stepText.String())
 				if spoken == "" && pendingHangup != nil && strings.TrimSpace(pendingHangup.Farewell) != "" {
 					spoken = cleanSpokenText(pendingHangup.Farewell)
 				}
+				if spoken == "" && confirmRetryUsed && autoDispatchedEv == nil && pendingDraft == nil {
+					spoken = "刚才没能自动发起派单，请再说一下要发给电脑的具体内容。"
+				}
 				if spoken != "" {
+					span.MarkFirstToken()
 					sw.writeEvent("delta", map[string]any{"text": spoken})
 				}
 			}
@@ -2332,9 +2515,22 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			return
 		}
 
+		assistantContentForHistory := stepText.String()
+		if bufferConfirmStep {
+			bufferedText := strings.TrimSpace(stepBufferedClean.String())
+			if bufferedText != "" && !looksLikeAssistantAskedToSend(bufferedText) {
+				span.MarkFirstToken()
+				emittedAnyDelta = true
+				finalSpoken.WriteString(bufferedText)
+				sw.writeEvent("delta", map[string]any{"text": bufferedText})
+			} else if bufferedText != "" {
+				// Discarded redundant confirmation wording before tool call; omit from history too.
+				assistantContentForHistory = ""
+			}
+		}
 		working = append(working, voiceMessage{
 			Role:      "assistant",
-			Content:   stepText.String(),
+			Content:   assistantContentForHistory,
 			ToolCalls: toolCalls,
 		})
 
@@ -2643,6 +2839,7 @@ func (vc *voiceConciergeManager) handleDispatchConfirm(w http.ResponseWriter, r 
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
+	vc.markSessionDispatchResolved(snapshot.VoiceSessionID)
 	vc.markSessionPendingDispatchReply(snapshot.VoiceSessionID)
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -4314,6 +4511,9 @@ func (vc *voiceConciergeManager) appendSessionTurnWithID(sid, turnID, userText, 
 		voiceMessage{Role: "assistant", Content: assistantText},
 	)
 	s.LastAssistantTurnID = strings.TrimSpace(turnID)
+	if strings.TrimSpace(assistantText) != "" {
+		s.LastAssistantMsgAt = vc.now()
+	}
 	maxMsgs := voiceMaxHistoryTurns * 2
 	if len(s.Messages) > maxMsgs {
 		s.Messages = append([]voiceMessage(nil), s.Messages[len(s.Messages)-maxMsgs:]...)
