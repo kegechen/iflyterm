@@ -417,6 +417,8 @@ export function createInitialStore() {
     hiddenHistory: new Set(Array.isArray(hiddenArr) ? hiddenArr : []),
     historyVisibleLimit: 8,
     recentLaunches: readJsonLS(LS_RECENT_LAUNCH, []),
+    rolePresets: null,
+    roleFilter: '',
 
     globalSearch: {
       query: '',
@@ -436,6 +438,7 @@ export function createInitialStore() {
       title: '',
       cwd: '',
       team: null,
+      role: null,
       runState: 'idle',
       stateReason: '',
       stateSeq: 0,
@@ -572,6 +575,8 @@ export function mergeChatFrame(active, frame) {
   if (frame.pending_question !== undefined) active.pendingQuestion = frame.pending_question || null;
   if (frame.pending_auth_prompt !== undefined) active.pendingAuthPrompt = frame.pending_auth_prompt || null;
   if (frame.context !== undefined) active.context = frame.context || null;
+  if (frame.role !== undefined) active.role = frame.role || null;
+  else if (cleared) active.role = null;
   if (frame.running_tasks_count !== undefined) active.runningTasksCount = Number(frame.running_tasks_count || 0);
   if (frame.running_subagents_count !== undefined) active.runningSubagentsCount = Number(frame.running_subagents_count || 0);
   if (Array.isArray(frame.active_timers)) {

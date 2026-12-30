@@ -104,9 +104,10 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 }
 
 func shortCodePrefix(convID string, n int) string {
-	raw := strings.TrimSpace(convID)
-	if idx := strings.IndexByte(raw, ':'); idx >= 0 {
-		raw = strings.TrimSpace(raw[idx+1:])
+	prov, raw := splitConvID(strings.TrimSpace(convID))
+	raw = strings.TrimSpace(raw)
+	if prov == providerAStudio {
+		raw = strings.TrimPrefix(strings.ToLower(raw), "thread-")
 	}
 	var b strings.Builder
 	b.Grow(n)

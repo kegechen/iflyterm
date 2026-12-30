@@ -384,6 +384,53 @@ object ChatSessionStore {
     fun putCachedConversations(hostId: String, payload: ConversationsPayload) {
         if (hostId.isBlank()) return
         cachedConversationsByHost[hostId] = payload
+        val tabByConvId = HashMap<String, AgyTabSummary>(payload.tabs.size)
+        val tabByPid = HashMap<Long, AgyTabSummary>(payload.tabs.size)
+        for (t in payload.tabs) {
+            if (t.conversationId.isNotBlank()) tabByConvId[t.conversationId] = t
+            if (t.wtPid > 0L) tabByPid[t.wtPid] = t
+        }
+        val convById = HashMap<String, AgyConversationSummary>(payload.conversations.size)
+        for (c in payload.conversations) {
+            if (c.conversationId.isNotBlank()) convById[c.conversationId] = c
+        }
+        val toNotify = mutableListOf<WarmSession>()
+        synchronized(sessionsLock) {
+            for (s in sessions.values) {
+                if (s.hostId != hostId) continue
+                val cid = s.conversationId.trim()
+                val pid = s.boundPid
+                var matched = false
+                var latestRole: SessionRoleSummary? = null
+                val matchedTab = (if (cid.isNotEmpty()) tabByConvId[cid] else null)
+                    ?: (if (pid > 0L) tabByPid[pid] else null)
+                if (matchedTab != null) {
+                    matched = true
+                    latestRole = matchedTab.role
+                } else if (cid.isNotEmpty()) {
+                    val matchedConv = convById[cid]
+                    if (matchedConv != null) {
+                        matched = true
+                        latestRole = matchedConv.role
+                    }
+                }
+                if (matched) {
+                    val changed = s.role != latestRole || !s.roleSynced
+                    s.role = latestRole
+                    s.roleSynced = true
+                    if (changed && s.listener != null) {
+                        toNotify.add(s)
+                    }
+                }
+            }
+        }
+        if (toNotify.isNotEmpty()) {
+            mainHandler.post {
+                for (s in toNotify) {
+                    s.listener?.onSessionUpdated(s, isIncremental = true)
+                }
+            }
+        }
     }
 
     /**
@@ -427,6 +474,72 @@ object ChatSessionStore {
                 target.runState = runState
                 target.stateReason = stateReason
                 if (stateSeq > 0L) target.stateSeq = stateSeq
+            }
+        }
+    }
+
+    /**
+     * Synchronizes a live Session Role update (from WS frame or Role Sheet save/clear) into the
+     * host's cached ConversationsPayload and any matching WarmSession, strictly isolated by hostId.
+     */
+    fun syncSessionRoleAcrossCaches(
+        hostId: String,
+        conversationId: String,
+        wtPid: Long,
+        role: SessionRoleSummary?,
+        notifyListener: Boolean = true
+    ) {
+        if (hostId.isBlank()) return
+        val cid = conversationId.trim()
+        if (cid.isEmpty() && wtPid <= 0L) return
+        val cached = cachedConversationsByHost[hostId]
+        if (cached != null) {
+            var tabsChanged = false
+            val updatedTabs = cached.tabs.map { t ->
+                val match = (cid.isNotEmpty() && t.conversationId == cid) || (wtPid > 0L && t.wtPid == wtPid)
+                if (match && t.role != role) {
+                    tabsChanged = true
+                    t.copy(role = role)
+                } else {
+                    t
+                }
+            }
+            var convsChanged = false
+            val updatedConvs = cached.conversations.map { c ->
+                val match = cid.isNotEmpty() && c.conversationId == cid
+                if (match && c.role != role) {
+                    convsChanged = true
+                    c.copy(role = role)
+                } else {
+                    c
+                }
+            }
+            if (tabsChanged || convsChanged) {
+                cachedConversationsByHost[hostId] = cached.copy(
+                    tabs = if (tabsChanged) updatedTabs else cached.tabs,
+                    conversations = if (convsChanged) updatedConvs else cached.conversations
+                )
+            }
+        }
+        val toNotify = mutableListOf<WarmSession>()
+        synchronized(sessionsLock) {
+            for (s in sessions.values) {
+                if (s.hostId != hostId) continue
+                val match = (cid.isNotEmpty() && s.conversationId == cid) || (wtPid > 0L && s.boundPid == wtPid)
+                if (!match) continue
+                val changed = s.role != role || !s.roleSynced
+                s.role = role
+                s.roleSynced = true
+                if (notifyListener && changed) {
+                    toNotify.add(s)
+                }
+            }
+        }
+        if (toNotify.isNotEmpty()) {
+            mainHandler.post {
+                for (s in toNotify) {
+                    s.listener?.onSessionUpdated(s, isIncremental = true)
+                }
             }
         }
     }
@@ -479,11 +592,14 @@ object ChatSessionStore {
 
     class WarmSession(val hostId: String, @Volatile var key: String) {
         var conversationId: String = ""
+        var provider: String = ""
         var title: String = ""
         var boundPid: Long = 0L
         var runState: String = "idle"
         var stateReason: String = ""
         var stateSeq: Long = 0L
+        var role: SessionRoleSummary? = null
+        var roleSynced: Boolean = false
         var hasMore: Boolean = false
         var initialized: Boolean = false
         var pendingQuestion: AgyPendingQuestion? = null
@@ -2140,8 +2256,25 @@ object ChatSessionStore {
         if (snap.boundPid >= 0L) {
             session.boundPid = snap.boundPid
         }
+        if (snap.provider.isNotBlank()) {
+            session.provider = snap.provider
+        }
         if (snap.title.isNotBlank()) {
             session.title = snap.title
+        }
+        if (snap.hasRoleField) {
+            val roleChanged = session.role != snap.role || !session.roleSynced
+            session.role = snap.role
+            session.roleSynced = true
+            if (roleChanged && !snapCleared && (session.conversationId.isNotBlank() || session.boundPid > 0L)) {
+                syncSessionRoleAcrossCaches(
+                    hostId = session.hostId,
+                    conversationId = session.conversationId,
+                    wtPid = session.boundPid,
+                    role = snap.role,
+                    notifyListener = false
+                )
+            }
         }
         val wasInitialized = session.initialized
         val wasResyncing = session.needsStateResync

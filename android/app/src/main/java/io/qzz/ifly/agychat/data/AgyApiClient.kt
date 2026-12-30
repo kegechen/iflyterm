@@ -582,6 +582,134 @@ class AgyApiClient(
         return obj.optBoolean("pinned", pinned) to obj.optLong("pinned_at", 0L)
     }
 
+    fun fetchRolePresets(hostTag: HostTag): SessionRolePresetsPayload {
+        val base = requireBaseUrl()
+        val roleClient = client.newBuilder()
+            .callTimeout(10, TimeUnit.SECONDS)
+            .build()
+        val req = newReq("$base/api/agy/roles/presets", hostTag).get().build()
+        roleClient.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (resp.code == 404 || resp.code == 405) {
+                throw IOException("当前电脑端版本暂不支持会话角色，请先升级服务端")
+            }
+            if (!resp.isSuccessful) {
+                throw IOException(extractRoleApiError(resp.code, raw))
+            }
+            return AgyJsonParser.parseRolePresetsPayload(raw)
+        }
+    }
+
+    fun fetchSessionRole(
+        conversationId: String,
+        wtPid: Long,
+        hostTag: HostTag
+    ): SessionRoleDetail? {
+        val base = requireBaseUrl()
+        val parts = mutableListOf<String>()
+        val cid = conversationId.trim()
+        if (cid.isNotEmpty()) {
+            parts.add("conversation_id=${URLEncoder.encode(cid, "UTF-8")}")
+        }
+        if (wtPid > 0L) {
+            parts.add("pid=$wtPid")
+        }
+        val qs = if (parts.isEmpty()) "" else "?" + parts.joinToString("&")
+        val roleClient = client.newBuilder()
+            .callTimeout(10, TimeUnit.SECONDS)
+            .build()
+        val req = newReq("$base/api/agy/role$qs", hostTag).get().build()
+        roleClient.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (resp.code == 404 || resp.code == 405) {
+                throw IOException("当前电脑端版本暂不支持会话角色，请先升级服务端")
+            }
+            if (!resp.isSuccessful) {
+                throw IOException(extractRoleApiError(resp.code, raw))
+            }
+            return AgyJsonParser.parseSessionRoleGetResponse(raw)
+        }
+    }
+
+    fun saveSessionRole(
+        conversationId: String,
+        wtPid: Long,
+        roleId: String,
+        name: String,
+        badge: String,
+        color: String,
+        prompt: String,
+        extraConstraints: String,
+        enforcement: String,
+        hostTag: HostTag
+    ): SessionRoleSaveResult {
+        val base = requireBaseUrl()
+        val roleClient = client.newBuilder()
+            .callTimeout(12, TimeUnit.SECONDS)
+            .build()
+        val payload = JSONObject().apply {
+            val cid = conversationId.trim()
+            if (cid.isNotEmpty()) put("conversation_id", cid)
+            if (wtPid > 0L) put("pid", wtPid)
+            put("role_id", roleId)
+            put("name", name)
+            put("badge", badge)
+            put("color", color)
+            put("prompt", prompt)
+            put("extra_constraints", extraConstraints)
+            put("enforcement", enforcement)
+        }
+        val req = newReq("$base/api/agy/role", hostTag)
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        roleClient.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (resp.code == 404 || resp.code == 405) {
+                throw IOException("当前电脑端版本暂不支持会话角色，请先升级服务端")
+            }
+            if (!resp.isSuccessful) {
+                throw IOException(extractRoleApiError(resp.code, raw))
+            }
+            return AgyJsonParser.parseSessionRoleSaveResponse(raw)
+        }
+    }
+
+    fun clearSessionRole(
+        conversationId: String,
+        wtPid: Long,
+        hostTag: HostTag
+    ): SessionRoleSaveResult {
+        val base = requireBaseUrl()
+        val roleClient = client.newBuilder()
+            .callTimeout(12, TimeUnit.SECONDS)
+            .build()
+        val payload = JSONObject().apply {
+            val cid = conversationId.trim()
+            if (cid.isNotEmpty()) put("conversation_id", cid)
+            if (wtPid > 0L) put("pid", wtPid)
+            put("clear", true)
+        }
+        val req = newReq("$base/api/agy/role", hostTag)
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        roleClient.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (resp.code == 404 || resp.code == 405) {
+                throw IOException("当前电脑端版本暂不支持会话角色，请先升级服务端")
+            }
+            if (!resp.isSuccessful) {
+                throw IOException(extractRoleApiError(resp.code, raw))
+            }
+            return AgyJsonParser.parseSessionRoleSaveResponse(raw)
+        }
+    }
+
+    private fun extractRoleApiError(code: Int, raw: String): String {
+        val parsedErr = runCatching { JSONObject(raw).optString("error", "").trim() }.getOrDefault("")
+        if (parsedErr.isNotEmpty()) return parsedErr
+        return "HTTP $code: ${raw.take(160)}"
+    }
+
     fun dismissSessionState(
         conversationId: String,
         wtPid: Long,

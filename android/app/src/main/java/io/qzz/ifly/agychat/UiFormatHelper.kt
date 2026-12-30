@@ -10,6 +10,7 @@ import android.widget.TextView
 import android.widget.Toast
 import io.qzz.ifly.agychat.data.AgyTaskSummary
 import io.qzz.ifly.agychat.data.AgyTimerSummary
+import io.qzz.ifly.agychat.data.SessionRoleSummary
 import io.qzz.ifly.agychat.data.SessionTeamInfo
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -366,5 +367,56 @@ object UiFormatHelper {
         val cd = formatTimerCountdown(primary)
         val cntSuffix = if (timers.size > 1) " ×${timers.size}" else ""
         tv.text = if (verbose) "⏰ $cd$cntSuffix ▾" else "⏰ $cd$cntSuffix"
+    }
+
+    fun roleAccentColor(context: Context, colorKey: String): Int {
+        val night = ThemeHelper.isNightMode(context)
+        return when (colorKey.trim().lowercase(Locale.US)) {
+            "amber" -> Color.parseColor(if (night) "#FBBF24" else "#B45309")
+            "indigo" -> Color.parseColor(if (night) "#818CF8" else "#4338CA")
+            "emerald" -> Color.parseColor(if (night) "#34D399" else "#047857")
+            "sky" -> Color.parseColor(if (night) "#38BDF8" else "#0369A1")
+            else -> Color.parseColor(if (night) "#CBD5E1" else "#475569")
+        }
+    }
+
+    fun roleSwatchColor(colorKey: String): Int {
+        return when (colorKey.trim().lowercase(Locale.US)) {
+            "amber" -> Color.parseColor("#F59E0B")
+            "indigo" -> Color.parseColor("#6366F1")
+            "emerald" -> Color.parseColor("#10B981")
+            "sky" -> Color.parseColor("#0EA5E9")
+            else -> Color.parseColor("#64748B")
+        }
+    }
+
+    fun formatRoleBadgeLabel(role: SessionRoleSummary): String {
+        val base = role.badge.trim()
+            .ifBlank { role.name.trim() }
+            .ifBlank { role.roleId.trim() }
+        val isGuard = role.enforcement.equals("guard_write", ignoreCase = true)
+        return buildString {
+            if (isGuard) append("🔒 ")
+            append(base)
+            if (role.hasExtraConstraints) append(" •")
+        }
+    }
+
+    fun applyRoleBadge(tv: TextView, role: SessionRoleSummary) {
+        val ctx = tv.context
+        val dp = ctx.resources.displayMetrics.density
+        val night = ThemeHelper.isNightMode(ctx)
+        val accent = roleAccentColor(ctx, role.color)
+        val fillColor = Color.argb(if (night) 48 else 28, Color.red(accent), Color.green(accent), Color.blue(accent))
+        val strokeColor = Color.argb(if (night) 132 else 102, Color.red(accent), Color.green(accent), Color.blue(accent))
+        tv.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 999f * dp
+            setColor(fillColor)
+            setStroke((1f * dp).toInt().coerceAtLeast(1), strokeColor)
+        }
+        tv.setTextColor(accent)
+        tv.setTypeface(null, Typeface.BOLD)
+        tv.text = formatRoleBadgeLabel(role)
     }
 }

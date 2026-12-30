@@ -38,6 +38,9 @@ func main() {
 	if os.Args[1] == "voice-bridge" {
 		os.Exit(runVoiceBridgeCLI(os.Args[2:]))
 	}
+	if os.Args[1] == "role" {
+		os.Exit(runRoleCLI(os.Args[2:]))
+	}
 	guardDecision := evaluateStartupGuard(os.Args)
 	maybeApplyStagedUpdateAndReexec(os.Args)
 	switch os.Args[1] {
@@ -59,6 +62,8 @@ func main() {
 		os.Exit(runDevicesCLI(os.Args[2:]))
 	case "relay":
 		os.Exit(runRelayCLI(os.Args[2:]))
+	case "astudio":
+		os.Exit(runAStudioCLI(os.Args[2:]))
 	case "hook":
 		os.Exit(runHookCLI(os.Args[2:]))
 	case "voice":
@@ -98,8 +103,10 @@ func printUsage() {
   iflyterm pair --relay [--invite <码>] [--relay-url wss://...] [--wait]  生成零信任 E2EE 公网中转配对链接（默认官方中转）
   iflyterm devices list|revoke <id>                                       查看或吊销已配对手机设备
   iflyterm relay status|login|hosts|unbind|transfer|refresh|config        管理官方中转通行证、主机名额或自建中转配置
+  iflyterm astudio login|status|devices|select|models|model|new|logout    管理 AStudio 远程控制、模型与角色会话
   iflyterm hook install|uninstall|notify [--port 7681]                    安装、移除或触发 CLI 生命周期 Hook
   iflyterm peer list|send|status [...]                                    查询同机活跃 Agent 会话并执行跨会话协同通信
+  iflyterm role list|show|set|clear [...]                                 查询或设置当前/指定会话的角色与写保护策略
   iflyterm askpass [提示文案]                                             作为 SSH_ASKPASS/GIT_ASKPASS 桥接手机安全密码输入
   iflyterm upgrade [--check] [--stage-only] [--force] [--no-restart]      检查并升级服务端到最新正式版本
   iflyterm rollback [--no-restart] [--no-freeze]                          回退到升级前自动备份的上一个稳定版本

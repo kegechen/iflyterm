@@ -802,6 +802,7 @@ class AgyChatApp : Application() {
     fun deleteHostAsync(hostId: String) {
         val wasActive = getActiveHostId() == hostId
         val nextActiveId = HostStore.deleteHost(hostId)
+        io.qzz.ifly.agychat.data.ColdStartSkeletonStore.clear(this, hostId)
         serverHealthByHost.remove(hostId)
         val editor = prefs.edit()
             .remove("recent_cwds::$hostId")

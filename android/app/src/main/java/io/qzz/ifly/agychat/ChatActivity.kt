@@ -75,6 +75,7 @@ import io.qzz.ifly.agychat.data.DownloadTaskStore
 import io.qzz.ifly.agychat.data.OptimisticPrompt
 import io.qzz.ifly.agychat.data.PendingAuthPrompt
 import io.qzz.ifly.agychat.data.SessionNotifier
+import io.qzz.ifly.agychat.data.SessionRoleSummary
 import io.qzz.ifly.agychat.data.SessionStateHelper
 import io.qzz.ifly.agychat.data.SessionTeamInfo
 import io.qzz.ifly.agychat.databinding.ActivityChatBinding
@@ -180,6 +181,7 @@ class ChatActivity : AppCompatActivity() {
     private var currentTeamInfo: SessionTeamInfo? = null
     private var isResumingConversation: Boolean = false
     private var activeCustomResumeSheet: BottomSheetDialog? = null
+    private var activeRoleSheet: BottomSheetDialog? = null
 
     private val previewFileLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -533,6 +535,19 @@ class ChatActivity : AppCompatActivity() {
             true
         }
         binding.llChatHeader.setOnClickListener { openMonitorSheet() }
+        binding.llChatHeader.setOnLongClickListener {
+            if (activeSessionKind == "main" && (conversationId.isNotBlank() || boundPid > 0L)) {
+                openSessionRoleSheet()
+                true
+            } else {
+                false
+            }
+        }
+        binding.tvChatRoleBadge.setOnClickListener {
+            if (activeSessionKind == "main") {
+                openSessionRoleSheet()
+            }
+        }
         binding.btnChatDismissState.setOnClickListener { dismissCurrentSessionState() }
         binding.tvChatTaskBadge.setOnClickListener { showActiveTasksSheet() }
         binding.tvChatTimerBadge.setOnClickListener { showActiveTimersSheet() }
@@ -2736,6 +2751,8 @@ class ChatActivity : AppCompatActivity() {
             closeChatSearch()
         }
         dismissActiveAuthSheet()
+        runCatching { activeRoleSheet?.dismiss() }
+        activeRoleSheet = null
         if (warmSession.handedOffTo == null) {
             ChatSessionStore.saveDraft(warmSession, binding.etMessage.text.toString(), immediateSync = true)
         }
@@ -2883,6 +2900,8 @@ class ChatActivity : AppCompatActivity() {
         dismissActiveAuthSheet()
         runCatching { activeCustomResumeSheet?.dismiss() }
         activeCustomResumeSheet = null
+        runCatching { activeRoleSheet?.dismiss() }
+        activeRoleSheet = null
         if (::binding.isInitialized) {
             binding.btnScrollBottom.removeCallbacks(fadeScrollBottomFabRunnable)
             binding.btnScrollBottom.animate().cancel()
@@ -4644,8 +4663,101 @@ class ChatActivity : AppCompatActivity() {
         )
     }
 
+    private fun resolveCurrentSessionRole(): SessionRoleSummary? {
+        if (activeSessionKind != "main") return null
+        if (::warmSession.isInitialized && (warmSession.roleSynced || warmSession.role != null)) {
+            return warmSession.role
+        }
+        val cached = ChatSessionStore.getCachedConversations(boundHostId) ?: return null
+        val cid = rootConversationId.trim()
+        val pid = if (boundPid > 0L) boundPid else rootBoundPid
+        if (cid.isNotEmpty() || pid > 0L) {
+            val matchedTab = cached.tabs.firstOrNull { t ->
+                (cid.isNotEmpty() && t.conversationId == cid) || (pid > 0L && t.wtPid == pid)
+            }
+            if (matchedTab != null) return matchedTab.role
+        }
+        if (cid.isNotEmpty()) {
+            val matchedConv = cached.conversations.firstOrNull { it.conversationId == cid }
+            if (matchedConv != null) return matchedConv.role
+        }
+        return null
+    }
+
+    private fun resolveCurrentCliProvider(): String {
+        if (::warmSession.isInitialized && warmSession.provider.isNotBlank()) {
+            return warmSession.provider
+        }
+        val cached = ChatSessionStore.getCachedConversations(boundHostId)
+        val cid = rootConversationId.trim().ifBlank { conversationId.trim() }
+        val pid = if (boundPid > 0L) boundPid else rootBoundPid
+        if (cached != null) {
+            val matchedTab = cached.tabs.firstOrNull { t ->
+                (cid.isNotEmpty() && t.conversationId == cid) || (pid > 0L && t.wtPid == pid)
+            }
+            if (matchedTab != null) {
+                val p = SlashCompletionHelper.effectiveProvider(matchedTab)
+                if (p.isNotBlank()) return p
+            }
+            if (cid.isNotEmpty()) {
+                val matchedConv = cached.conversations.firstOrNull { it.conversationId == cid }
+                if (matchedConv != null && matchedConv.provider.isNotBlank()) {
+                    return matchedConv.provider
+                }
+            }
+        }
+        return if (cid.contains(':')) cid.substringBefore(':').trim() else ""
+    }
+
+    private fun updateRoleBadgeUi() {
+        if (!::binding.isInitialized) return
+        if (activeSessionKind != "main") {
+            binding.tvChatRoleBadge.visibility = View.GONE
+            return
+        }
+        val role = resolveCurrentSessionRole()
+        if (role != null) {
+            binding.tvChatRoleBadge.visibility = View.VISIBLE
+            UiFormatHelper.applyRoleBadge(binding.tvChatRoleBadge, role)
+        } else {
+            binding.tvChatRoleBadge.visibility = View.GONE
+        }
+    }
+
+    private fun openSessionRoleSheet() {
+        if (isFinishing || isDestroyed || activeSessionKind != "main") return
+        val targetConvId = rootConversationId.ifBlank { conversationId }
+        val targetPid = if (boundPid > 0L) boundPid else rootBoundPid
+        if (targetConvId.isBlank() && targetPid <= 0L) {
+            Toast.makeText(this, "当前会话尚未就绪，暂无法设置角色", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val displayTitle = rootTitle.ifBlank { binding.tvChatTitle.text?.toString().orEmpty() }
+        val cliProvider = resolveCurrentCliProvider()
+        val existingRole = resolveCurrentSessionRole()
+        runCatching { activeRoleSheet?.dismiss() }
+        activeRoleSheet = SessionRoleSheetHelper.show(
+            activity = this,
+            scope = scope,
+            conversationId = targetConvId,
+            wtPid = targetPid,
+            sessionTitle = displayTitle,
+            cliProvider = cliProvider,
+            currentRole = existingRole,
+            onRoleSaved = { newRole ->
+                if (isFinishing || isDestroyed) return@show
+                if (::warmSession.isInitialized) {
+                    warmSession.role = newRole
+                    warmSession.roleSynced = true
+                }
+                updateRoleBadgeUi()
+            }
+        )
+    }
+
     private fun updateTeamBadgeUi() {
         if (!::binding.isInitialized) return
+        updateRoleBadgeUi()
         if (activeSessionKind != "main") {
             currentTeamInfo = null
             binding.tvChatTaskBadge.visibility = View.GONE
@@ -5733,6 +5845,21 @@ class ChatActivity : AppCompatActivity() {
                     value = shortCode,
                     subtitle = "点击复制短码，便于跨会话协作与 @ 提及"
                 ) { UiFormatHelper.copySessionCode(this, conversationId) }
+            )
+        }
+        if (activeSessionKind == "main" && (conversationId.isNotBlank() || boundPid > 0L)) {
+            val curRole = resolveCurrentSessionRole()
+            sessionItems.add(
+                GlobalMoreSheetHelper.MenuItem.Action(
+                    title = "设置会话角色",
+                    value = curRole?.badge ?: "未设置",
+                    subtitle = if (curRole != null) {
+                        val lockHint = if (curRole.enforcement == "guard_write") " · 写代码硬拦截已开" else ""
+                        "当前角色：${curRole.name}$lockHint（点击修改或清除）"
+                    } else {
+                        "配置话事人 / 架构师 / 评审官 / 研发或自定义约束"
+                    }
+                ) { openSessionRoleSheet() }
             )
         }
         if (activeSessionKind == "main" && conversationId.isNotBlank()) {

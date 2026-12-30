@@ -98,8 +98,11 @@ func normalizeWorktreePath(p string) string {
 
 // peerShortCode returns the 4-char lowercase short identifier after stripping any provider prefix.
 func peerShortCode(convID string) string {
-	_, raw := splitConvID(strings.TrimSpace(convID))
+	prov, raw := splitConvID(strings.TrimSpace(convID))
 	raw = strings.ToLower(strings.TrimSpace(raw))
+	if prov == providerAStudio {
+		raw = strings.TrimPrefix(raw, "thread-")
+	}
 	if len(raw) >= 4 {
 		return raw[:4]
 	}
@@ -415,15 +418,20 @@ func matchPeerTarget(tabs []AgyTabSummary, selector string) (*AgyTabSummary, []A
 		return nil, nil, errors.New("无效的目标会话标识")
 	}
 
-	// 2. Exact full conversation_id or exact raw UUID (provider-stripped) match.
+	// 2. Exact full conversation_id or exact raw UUID (provider-stripped, plus AStudio "thread-" stripped) match.
 	var exact []AgyTabSummary
 	for _, t := range tabs {
 		cid := strings.ToLower(strings.TrimSpace(t.ConversationID))
 		if cid == "" {
 			continue
 		}
-		_, raw := splitConvID(cid)
-		if cid == norm || strings.ToLower(raw) == norm {
+		prov, raw := splitConvID(cid)
+		rawLow := strings.ToLower(raw)
+		trimmedAStudio := rawLow
+		if prov == providerAStudio {
+			trimmedAStudio = strings.TrimPrefix(rawLow, "thread-")
+		}
+		if cid == norm || rawLow == norm || trimmedAStudio == norm {
 			exact = append(exact, t)
 		}
 	}
@@ -445,8 +453,9 @@ func matchPeerTarget(tabs []AgyTabSummary, selector string) (*AgyTabSummary, []A
 		if cid == "" {
 			continue
 		}
-		_, raw := splitConvID(cid)
-		if strings.HasPrefix(strings.ToLower(raw), norm) {
+		prov, raw := splitConvID(cid)
+		rawLow := strings.ToLower(raw)
+		if strings.HasPrefix(rawLow, norm) || (prov == providerAStudio && strings.HasPrefix(strings.TrimPrefix(rawLow, "thread-"), norm)) {
 			prefixed = append(prefixed, t)
 		}
 	}
@@ -718,13 +727,14 @@ func runPeerCLI(args []string) int {
 		}
 
 		type peerItem struct {
-			WTPID          uint32 `json:"wt_pid"`
-			ShortID        string `json:"short_id"`
-			ConversationID string `json:"conversation_id"`
-			RunState       string `json:"run_state"`
-			Cwd            string `json:"cwd"`
-			Title          string `json:"title"`
-			IsSelf         bool   `json:"is_self"`
+			WTPID          uint32              `json:"wt_pid"`
+			ShortID        string              `json:"short_id"`
+			ConversationID string              `json:"conversation_id"`
+			RunState       string              `json:"run_state"`
+			Role           *SessionRoleSummary `json:"role,omitempty"`
+			Cwd            string              `json:"cwd"`
+			Title          string              `json:"title"`
+			IsSelf         bool                `json:"is_self"`
 		}
 		items := make([]peerItem, 0, len(filtered))
 		for _, t := range filtered {
@@ -733,6 +743,7 @@ func runPeerCLI(args []string) int {
 				ShortID:        peerShortCode(t.ConversationID),
 				ConversationID: t.ConversationID,
 				RunState:       t.RunState,
+				Role:           t.Role,
 				Cwd:            t.Cwd,
 				Title:          t.Title,
 				IsSelf:         isSameSessionTab(t, selfPID, selfConv),
@@ -753,18 +764,7 @@ func runPeerCLI(args []string) int {
 			return 0
 		}
 		for _, it := range items {
-			selfTag := ""
-			if it.IsSelf {
-				selfTag = " [self]"
-			}
-			code := it.ShortID
-			if code != "" {
-				code = "#" + code
-			} else {
-				code = "-"
-			}
-			fmt.Printf("wt_pid=%d  short=%s  state=%s  cwd=%s  title=%q%s\n",
-				it.WTPID, code, it.RunState, it.Cwd, it.Title, selfTag)
+			fmt.Println(formatPeerListLine(it.WTPID, it.ShortID, it.RunState, it.Role, it.Cwd, it.Title, it.IsSelf))
 		}
 		return 0
 
@@ -811,14 +811,21 @@ func runPeerCLI(args []string) int {
 			"cwd":             target.Cwd,
 			"title":           target.Title,
 		}
+		if target.Role != nil {
+			out["role"] = target.Role
+		}
 		if asJSON {
 			enc := json.NewEncoder(os.Stdout)
 			enc.SetIndent("", "  ")
 			_ = enc.Encode(out)
 			return 0
 		}
-		fmt.Printf("wt_pid=%d  short=#%s  state=%s  cwd=%s  title=%q\n",
-			target.WTPID, peerShortCode(target.ConversationID), target.RunState, target.Cwd, target.Title)
+		roleSeg := ""
+		if target.Role != nil && strings.TrimSpace(target.Role.Badge) != "" {
+			roleSeg = fmt.Sprintf("  role=%s(%s)", target.Role.Badge, target.Role.RoleID)
+		}
+		fmt.Printf("wt_pid=%d  short=#%s  state=%s%s  cwd=%s  title=%q\n",
+			target.WTPID, peerShortCode(target.ConversationID), target.RunState, roleSeg, target.Cwd, target.Title)
 		return 0
 
 	case "send":
@@ -1038,6 +1045,25 @@ func runPeerReqSubcommand(baseURL, token string, args []string) int {
 		printPeerUsage()
 		return 2
 	}
+}
+
+func formatPeerListLine(wtPID uint32, shortID, runState string, role *SessionRoleSummary, cwd, title string, isSelf bool) string {
+	selfTag := ""
+	if isSelf {
+		selfTag = " [self]"
+	}
+	code := shortID
+	if code != "" {
+		code = "#" + code
+	} else {
+		code = "-"
+	}
+	roleSeg := ""
+	if role != nil && strings.TrimSpace(role.Badge) != "" {
+		roleSeg = fmt.Sprintf("  role=%s(%s)", role.Badge, role.RoleID)
+	}
+	return fmt.Sprintf("wt_pid=%d  short=%s  state=%s%s  cwd=%s  title=%q%s",
+		wtPID, code, runState, roleSeg, cwd, title, selfTag)
 }
 
 func printPeerCandidates(w io.Writer, cands []AgyTabSummary) {

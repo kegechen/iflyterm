@@ -11,6 +11,9 @@ import {
   setPin,
   dismissSessionState,
   updateTitle,
+  fetchRolePresets,
+  fetchSessionRole,
+  saveSessionRole,
   fetchAutoRetryConfig,
   updateAutoRetryConfig,
   searchGlobal,
@@ -31,6 +34,14 @@ import {
   authSubmit,
   authCancel,
   authOAuthCallback,
+  fetchAStudioStatus,
+  createAStudioWechatQR,
+  pollAStudioWechatQR,
+  selectAStudioDevice,
+  fetchAStudioModels,
+  updateAStudioSettings,
+  createAStudioSession,
+  logoutAStudio,
   ChatSocket
 } from './api.js';
 import {
@@ -50,6 +61,12 @@ import {
 import {
   renderSidebarHtml,
   renderAttentionBarHtml,
+  renderRoleFilterBarHtml,
+  ROLE_COLORS,
+  normalizeRoleColor,
+  roleBadgeText,
+  buildRoleTooltip,
+  renderRolePillInnerHtml,
   cleanDisplayTitle,
   runStateBadge,
   isHardBlockStateReason,
@@ -96,6 +113,161 @@ const BUILTIN_FALLBACK_COMMANDS = [
 ];
 const PURE_SHELLS = new Set(['pwsh', 'powershell', 'cmd', 'bash', 'zsh', 'sh', 'fish']);
 
+const FALLBACK_ROLE_PRESETS = {
+  presets: [
+    {
+      role_id: 'coordinator',
+      name: '话事人（调度者）',
+      badge: '话事人',
+      color: 'amber',
+      prompt: '你担任当前团队的话事人（调度者），负责拆分目标、分配任务、跟踪进度与汇总验收，避免直接替执行成员大段改代码。',
+      supports_guard_write: true,
+      default_enforcement: 'prompt_only'
+    },
+    {
+      role_id: 'architect',
+      name: '架构师',
+      badge: '架构师',
+      color: 'indigo',
+      prompt: '你担任架构师，负责技术方案设计、接口契约评审、边界与风险把控，优先输出清晰可落地的设计文档与约束。',
+      supports_guard_write: true,
+      default_enforcement: 'prompt_only'
+    },
+    {
+      role_id: 'reviewer',
+      name: '独立评审官',
+      badge: '评审官',
+      color: 'emerald',
+      prompt: '你担任独立评审官，客观审视变更正确性、边界条件、安全与测试充分性，发现问题直接给出证据与修复建议。',
+      supports_guard_write: true,
+      default_enforcement: 'prompt_only'
+    },
+    {
+      role_id: 'engineer',
+      name: '研发工程师',
+      badge: '研发',
+      color: 'sky',
+      prompt: '你担任研发工程师，按既定接口契约与仓库规范高质量完成代码实现与自测验证。',
+      supports_guard_write: false,
+      default_enforcement: 'prompt_only'
+    },
+    {
+      role_id: 'custom',
+      name: '自定义角色',
+      badge: '自定义',
+      color: 'slate',
+      prompt: '',
+      supports_guard_write: true,
+      default_enforcement: 'prompt_only'
+    }
+  ],
+  colors: ROLE_COLORS.slice(),
+  cli_support: { agy: 'hook', claude: 'hook', codex: 'send_compat', pi: 'send_compat', astudio: 'send_compat' }
+};
+
+const ROLE_COLOR_LABELS = {
+  amber: '琥珀黄',
+  indigo: '靛青蓝',
+  emerald: '翡翠绿',
+  sky: '天空蓝',
+  slate: '岩石灰'
+};
+
+let rolePresetsInFlight = null;
+let roleModalOpenSeq = 0;
+
+async function ensureRolePresets(force = false) {
+  if (!force && store.rolePresets && Array.isArray(store.rolePresets.presets) && store.rolePresets.presets.length > 0) {
+    return store.rolePresets;
+  }
+  if (!force && rolePresetsInFlight) return rolePresetsInFlight;
+  rolePresetsInFlight = (async () => {
+    try {
+      const resp = await fetchRolePresets();
+      if (resp && Array.isArray(resp.presets) && resp.presets.length > 0) {
+        const colors = Array.isArray(resp.colors) && resp.colors.length > 0
+          ? resp.colors.map(normalizeRoleColor).filter((c, i, arr) => arr.indexOf(c) === i)
+          : ROLE_COLORS.slice();
+        store.rolePresets = {
+          presets: resp.presets,
+          colors: colors.length ? colors : ROLE_COLORS.slice(),
+          cli_support: (resp.cli_support && typeof resp.cli_support === 'object')
+            ? resp.cli_support
+            : FALLBACK_ROLE_PRESETS.cli_support
+        };
+        return store.rolePresets;
+      }
+    } catch {}
+    return store.rolePresets || FALLBACK_ROLE_PRESETS;
+  })();
+  try {
+    return await rolePresetsInFlight;
+  } finally {
+    rolePresetsInFlight = null;
+  }
+}
+
+function roleSummarySig(r) {
+  if (!r || typeof r !== 'object') return '';
+  return [
+    r.role_id || '',
+    r.name || '',
+    r.badge || '',
+    r.color || '',
+    r.enforcement || '',
+    r.has_extra_constraints ? '1' : '0',
+    r.has_custom_prompt ? '1' : '0',
+    Number(r.rev || 0)
+  ].join('|');
+}
+
+function runeCount(str) {
+  return Array.from(String(str || '')).length;
+}
+
+function truncateRunes(str, max) {
+  const chars = Array.from(String(str || ''));
+  return chars.length > max ? chars.slice(0, max).join('') : chars.join('');
+}
+
+function inferCliKey(provider, conversationId = '') {
+  const p = String(provider || '').trim().toLowerCase();
+  if (p === 'agy-desktop' || p === 'agy') return 'agy';
+  if (p === 'claude' || p === 'codex' || p === 'pi' || p === 'astudio') return p;
+  const cid = String(conversationId || '').trim().toLowerCase();
+  if (cid.startsWith('claude:')) return 'claude';
+  if (cid.startsWith('codex:')) return 'codex';
+  if (cid.startsWith('pi:')) return 'pi';
+  if (cid.startsWith('astudio:')) return 'astudio';
+  if (cid.startsWith('agy-desktop:') || cid) return 'agy';
+  return '';
+}
+
+function syncSessionRoleState({ conversationId = '', pid = 0, summary = null } = {}) {
+  const normPid = Number(pid || 0);
+  const nextSummary = summary || null;
+  for (const t of store.tabs) {
+    if ((conversationId && t.conversation_id === conversationId) || (normPid > 0 && Number(t.wt_pid || 0) === normPid)) {
+      t.role = nextSummary;
+    }
+  }
+  for (const c of store.conversations) {
+    if (conversationId && c.conversation_id === conversationId) {
+      c.role = nextSummary;
+    }
+  }
+  const a = store.active;
+  if (!a.rootConversationId) {
+    const matchActive = (conversationId && a.conversationId === conversationId)
+      || (normPid > 0 && Number(a.boundPid || 0) === normPid);
+    if (matchActive) {
+      a.role = nextSummary;
+    }
+  }
+  renderSidebar();
+  if (!pureTermMode) renderChatHeader();
+}
+
 // DOM refs
 const $ = id => document.getElementById(id);
 const hostOsBadge = $('hostOsBadge');
@@ -104,6 +276,7 @@ const hostSubEl = $('hostSub');
 const connDot = $('connDot');
 const globalSearchInput = $('globalSearchInput');
 const btnClearGlobalSearch = $('btnClearGlobalSearch');
+const roleFilterBar = $('roleFilterBar');
 const attentionBar = $('attentionBar');
 const sidebarList = $('sidebarList');
 const btnNewChat = $('btnNewChat');
@@ -141,6 +314,7 @@ const chatFooterEl = $('chatFooter');
 const chatTitleWrap = $('chatTitleWrap');
 const chatTitleEl = $('chatTitle');
 const chatSubtitleEl = $('chatSubtitle');
+const btnChatRoleBadge = $('btnChatRoleBadge');
 const btnChatTeamBadge = $('btnChatTeamBadge');
 const btnChatTaskBadge = $('btnChatTaskBadge');
 const btnChatTimerBadge = $('btnChatTimerBadge');
@@ -253,6 +427,7 @@ let convPollCount = 0;
 let convRefreshSeq = 0;
 let lastTabSig = '';
 let lastSidebarHtml = '';
+let lastRoleFilterHtml = '';
 let lastAttentionHtml = '';
 const attentionCycleIdx = { needs_review: -1, error: -1 };
 const dismissingStateKeys = new Set();
@@ -434,6 +609,7 @@ function leavePureTerminalToWelcome() {
   a.pendingAuthPrompt = null;
   a.context = null;
   a.team = null;
+  a.role = null;
   a.runningTasksCount = 0;
   a.runningSubagentsCount = 0;
   a.activeTimers = [];
@@ -496,6 +672,7 @@ function openPureTerminal(pid, tabHint = null) {
   a.pendingAuthPrompt = null;
   a.context = null;
   a.team = null;
+  a.role = null;
   a.runningTasksCount = 0;
   a.runningSubagentsCount = 0;
   a.activeTimers = [];
@@ -773,6 +950,18 @@ function renderHostHeader() {
   connDot.className = 'conn-dot ' + (store.host.connected ? 'ok' : 'warn');
 }
 
+function renderRoleFilterBar() {
+  if (!roleFilterBar) return;
+  const html = renderRoleFilterBarHtml(store);
+  if (!html && store.roleFilter) {
+    store.roleFilter = '';
+  }
+  if (html === lastRoleFilterHtml) return;
+  lastRoleFilterHtml = html;
+  roleFilterBar.innerHTML = html;
+  roleFilterBar.classList.toggle('hidden', !html);
+}
+
 function renderAttentionBar() {
   if (!attentionBar) return;
   const html = renderAttentionBarHtml(store);
@@ -783,6 +972,7 @@ function renderAttentionBar() {
 }
 
 function renderSidebar() {
+  renderRoleFilterBar();
   renderAttentionBar();
   const html = renderSidebarHtml(store);
   if (html !== lastSidebarHtml) {
@@ -800,6 +990,10 @@ function renderChatHeader() {
     chatTitleEl.textContent = '选择一个会话开始对话';
     chatSubtitleEl.textContent = '默认静态排序 · 支持跨端草稿与实时同步';
     chatSubtitleEl.className = 'chat-subtitle';
+    if (btnChatRoleBadge) {
+      btnChatRoleBadge.className = 'role-header-btn hidden';
+      btnChatRoleBadge.innerHTML = '';
+    }
     btnChatTaskBadge.classList.add('hidden');
     btnChatTaskBadge.innerHTML = '';
     btnChatTimerBadge.classList.add('hidden');
@@ -853,8 +1047,28 @@ function renderChatHeader() {
           : (a.runState === 'waiting' ? ' waiting'
             : (a.runState === 'running' ? ' running' : '')))));
 
-  // Team, active task & active timer chips
+  // Role, Team, active task & active timer chips
   const tab = store.tabs.find(t => (a.conversationId && t.conversation_id === a.conversationId) || (a.boundPid > 0 && t.wt_pid === a.boundPid));
+  const hist = !tab && a.conversationId ? store.conversations.find(c => c.conversation_id === a.conversationId) : null;
+  if (btnChatRoleBadge) {
+    if (a.rootConversationId) {
+      btnChatRoleBadge.className = 'role-header-btn hidden';
+      btnChatRoleBadge.innerHTML = '';
+    } else {
+      const curRole = a.role || (tab && tab.role) || (hist && hist.role) || null;
+      const badgeText = roleBadgeText(curRole);
+      if (badgeText) {
+        const col = normalizeRoleColor(curRole.color);
+        btnChatRoleBadge.className = 'role-header-btn role-pill role-color-' + col;
+        btnChatRoleBadge.innerHTML = renderRolePillInnerHtml(curRole);
+        btnChatRoleBadge.title = buildRoleTooltip(curRole, { interactive: true });
+      } else {
+        btnChatRoleBadge.className = 'role-header-btn empty';
+        btnChatRoleBadge.textContent = '+ 角色';
+        btnChatRoleBadge.title = '为当前会话设置角色与约束';
+      }
+    }
+  }
   const activeTasks = a.activeTasksLoaded
     ? (Array.isArray(a.activeTasks) ? a.activeTasks : [])
     : (tab && Array.isArray(tab.active_tasks) ? tab.active_tasks : []);
@@ -1670,9 +1884,9 @@ const chatSocket = new ChatSocket({
     const res = mergeChatFrame(store.active, frame);
     const isSide = !!store.active.rootConversationId;
 
-    // Sync active main session's real-time 5-state, active timers & active tasks back into store.tabs
+    // Sync active main session's real-time 5-state, active timers, active tasks & role back into store.tabs
     // so sidebar badges, top attention bar, and browser tab title update immediately without waiting for poll.
-    if (!isSide && (frame.run_state !== undefined || Array.isArray(frame.active_timers) || Array.isArray(frame.active_tasks))) {
+    if (!isSide && (frame.run_state !== undefined || frame.role !== undefined || Array.isArray(frame.active_timers) || Array.isArray(frame.active_tasks))) {
       const targetCid = store.active.conversationId || '';
       const targetPid = Number(store.active.boundPid || 0);
       let tabUpdated = false;
@@ -1686,6 +1900,13 @@ const chatSocket = new ChatSocket({
               t.run_state = nextSt;
               t.state_reason = nextRs;
               t.state_seq = nextSq;
+              tabUpdated = true;
+            }
+          }
+          if (frame.role !== undefined) {
+            const nextRole = store.active.role || null;
+            if (roleSummarySig(t.role) !== roleSummarySig(nextRole)) {
+              t.role = nextRole;
               tabUpdated = true;
             }
           }
@@ -1704,6 +1925,15 @@ const chatSocket = new ChatSocket({
             }
           }
           break;
+        }
+      }
+      if (frame.role !== undefined && targetCid) {
+        for (const c of store.conversations) {
+          if (c.conversation_id === targetCid && roleSummarySig(c.role) !== roleSummarySig(store.active.role)) {
+            c.role = store.active.role || null;
+            tabUpdated = true;
+            break;
+          }
         }
       }
       if (Array.isArray(frame.active_timers)) {
@@ -1884,6 +2114,7 @@ async function openConversation({
     a.runState = 'idle';
     a.stateReason = '';
     a.stateSeq = 0;
+    a.role = null;
   } else {
     tab = store.tabs.find(t => (conversationId && t.conversation_id === conversationId) || (pid > 0 && t.wt_pid === pid));
     hist = store.conversations.find(c => conversationId && c.conversation_id === conversationId);
@@ -1894,6 +2125,7 @@ async function openConversation({
       a.runState = tab.run_state || 'idle';
       a.stateReason = tab.state_reason || '';
       a.stateSeq = Number(tab.state_seq || 0);
+      a.role = tab.role || (hist && hist.role) || null;
       if (!a.conversationId && tab.conversation_id) a.conversationId = tab.conversation_id;
       if (!a.boundPid && tab.wt_pid) a.boundPid = tab.wt_pid;
     } else if (hist) {
@@ -1903,6 +2135,7 @@ async function openConversation({
       a.runState = hist.run_state || 'idle';
       a.stateReason = hist.state_reason || '';
       a.stateSeq = Number(hist.state_seq || 0);
+      a.role = hist.role || null;
       if (!a.boundPid && hist.bound_pid) a.boundPid = hist.bound_pid;
     } else {
       a.title = shortConvId(conversationId) || '新对话';
@@ -1911,6 +2144,7 @@ async function openConversation({
       a.runState = 'idle';
       a.stateReason = '';
       a.stateSeq = 0;
+      a.role = null;
     }
   }
 
@@ -2034,6 +2268,7 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
           pinned: nt.pinned !== undefined ? nt.pinned : prev.pinned,
           pinned_at: nt.pinned_at !== undefined ? nt.pinned_at : prev.pinned_at,
           team: nt.team !== undefined ? nt.team : prev.team,
+          role: nt.role !== undefined ? nt.role : prev.role,
           active_timers: nt.active_timers !== undefined ? nt.active_timers : prev.active_timers,
           active_tasks: nt.active_tasks !== undefined ? nt.active_tasks : prev.active_tasks,
           preview: nt.preview || prev.preview || '',
@@ -2075,6 +2310,14 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
         if (t) {
           store.active.cwd = t.cwd || store.active.cwd;
           store.active.team = store.active.rootConversationId ? null : (t.team || null);
+          if (!store.active.rootConversationId && (!tabsOnly || t.role !== undefined)) {
+            store.active.role = t.role || null;
+          }
+        } else if (!store.active.rootConversationId && lookupCid && !tabsOnly) {
+          const hist = store.conversations.find(c => c.conversation_id === lookupCid);
+          if (hist) {
+            store.active.role = hist.role || null;
+          }
         }
       }
     }
@@ -2904,7 +3147,8 @@ function openConvCardMenu(card, anchorOrPoint) {
   let html = '<button type="button" class="popover-item" data-card-pop="pin">'
     + '<span>' + (pinned ? '📍 取消置顶' : '📌 置顶对话') + '</span></button>';
   if (!isTermOnly) {
-    html += '<button type="button" class="popover-item" data-card-pop="monitor"><span>📊 查看该会话监控</span></button>'
+    html += '<button type="button" class="popover-item" data-card-pop="role"><span>🎭 设置角色</span></button>'
+      + '<button type="button" class="popover-item" data-card-pop="monitor"><span>📊 查看该会话监控</span></button>'
       + '<button type="button" class="popover-item" data-card-pop="new-tab"><span>↗ 在新标签页打开</span></button>';
   }
   if (!isHistory && pid > 0) {
@@ -2928,6 +3172,8 @@ async function runConvCardAction(act, ctx) {
       await refreshConversationsList(false);
       showToast(nextPin ? '已置顶' : '已取消置顶');
     } catch (err) { showToast('置顶失败：' + err.message); }
+  } else if (act === 'role') {
+    openRoleModalForTarget({ conversationId: cid, pid });
   } else if (act === 'monitor') {
     await openConversation({ conversationId: cid, pid, includeSeq: 0 });
     if (!workbenchOpen || workbenchTab !== 'monitor') {
@@ -3403,6 +3649,11 @@ function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '
     + '<div class="chip-row" id="launchQuickDirs" style="margin-top:4px"></div>'
     + '<div class="fs-list" id="launchFsList"><div class="empty-hint" style="padding:10px">加载目录中...</div></div>'
     + '</div>'
+    + (!isResume
+      ? '<div class="field-group" id="launchRoleGroup"><label class="field-label">初始角色（可选）</label>'
+        + '<div class="role-preset-row" id="launchRoleRow"></div>'
+        + '</div>'
+      : '')
     + '<div class="auth-warn hidden" id="launchHomeWarn">⚠ 当前工作目录为用户主目录，启动 claude / codex 可能会触发目录信任提示。</div>'
     + '<div class="cmd-preview-box" id="launchCmdPreview"></div>';
 
@@ -3421,8 +3672,38 @@ function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '
       const quickDirs = $('launchQuickDirs');
       const homeWarn = $('launchHomeWarn');
       const preview = $('launchCmdPreview');
+      const launchRoleGroup = $('launchRoleGroup');
+      const launchRoleRow = $('launchRoleRow');
       let fsTimer = null;
       let homeDir = '';
+      let selectedLaunchRole = null;
+
+      const renderLaunchRoles = presetData => {
+        if (!launchRoleRow || isResume) return;
+        const list = ((presetData && presetData.presets) || FALLBACK_ROLE_PRESETS.presets)
+          .filter(p => p && p.role_id && p.role_id !== 'custom');
+        const activeId = selectedLaunchRole ? selectedLaunchRole.role_id : '';
+        launchRoleRow.innerHTML = '<button type="button" class="role-preset-chip' + (!activeId ? ' active' : '') + '" data-launch-role="">无角色</button>'
+          + list.map(p => {
+            const col = normalizeRoleColor(p.color);
+            const isAct = activeId === p.role_id;
+            return '<button type="button" class="role-preset-chip role-color-' + col + (isAct ? ' active' : '') + '" data-launch-role="' + escapeHtml(p.role_id) + '">'
+              + '<span class="role-preset-dot" aria-hidden="true"></span>'
+              + '<span>' + escapeHtml(p.badge || p.name || p.role_id) + '</span>'
+              + '</button>';
+          }).join('');
+        launchRoleRow.querySelectorAll('[data-launch-role]').forEach(btn => {
+          btn.onclick = () => {
+            const rid = btn.dataset.launchRole || '';
+            selectedLaunchRole = rid ? (list.find(p => p.role_id === rid) || null) : null;
+            renderLaunchRoles(presetData);
+          };
+        });
+      };
+      if (!isResume) {
+        renderLaunchRoles(store.rolePresets || FALLBACK_ROLE_PRESETS);
+        ensureRolePresets().then(renderLaunchRoles).catch(() => {});
+      }
 
       const updatePreview = () => {
         const c = cmdInput.value.trim() || 'agy';
@@ -3433,6 +3714,9 @@ function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '
         const lowCmd = c.toLowerCase();
         const isHome = homeDir && cwdInput.value.trim().replace(/[/\\]+$/, '').toLowerCase() === homeDir.replace(/[/\\]+$/, '').toLowerCase();
         homeWarn.classList.toggle('hidden', !((lowCmd === 'claude' || lowCmd === 'codex') && isHome));
+        if (launchRoleGroup) {
+          launchRoleGroup.classList.toggle('hidden', PURE_SHELLS.has(lowCmd));
+        }
       };
 
       const loadDirs = async q => {
@@ -3503,7 +3787,16 @@ function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '
             await openConversation({ conversationId: nextCid, pid: resp.wt_pid || 0 });
           } else {
             recordRecentLaunch(store, command, args);
-            const resp = await createNewChat({ cwd, command, args });
+            const isPure = PURE_SHELLS.has(command.toLowerCase());
+            const roleOpts = (!isPure && selectedLaunchRole) ? {
+              roleId: selectedLaunchRole.role_id || '',
+              name: selectedLaunchRole.name || '',
+              badge: selectedLaunchRole.badge || '',
+              color: normalizeRoleColor(selectedLaunchRole.color),
+              prompt: selectedLaunchRole.prompt || '',
+              enforcement: selectedLaunchRole.default_enforcement || 'prompt_only'
+            } : {};
+            const resp = await createNewChat({ cwd, command, args, ...roleOpts });
             closeModal();
             if (PURE_SHELLS.has(command.toLowerCase())) {
               showToast('新终端已启动 (PID ' + resp.wt_pid + ')');
@@ -3529,6 +3822,525 @@ function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '
 
       updatePreview();
       loadDirs(initCwd);
+    }
+  });
+}
+
+// Session Role Editor Modal
+function openRoleModalForTarget({ conversationId = '', pid = 0 } = {}) {
+  const normPid = Number(pid || 0);
+  const tab = store.tabs.find(t =>
+    (conversationId && t.conversation_id === conversationId) ||
+    (normPid > 0 && Number(t.wt_pid || 0) === normPid)
+  );
+  const hist = !tab && conversationId
+    ? store.conversations.find(c => c.conversation_id === conversationId)
+    : null;
+  const resolvedCid = conversationId || (tab && tab.conversation_id) || '';
+  const resolvedPid = normPid || (tab && Number(tab.wt_pid || 0)) || (hist && Number(hist.bound_pid || 0)) || 0;
+  const isCurrentActive = !store.active.rootConversationId && (
+    (resolvedCid && store.active.conversationId === resolvedCid) ||
+    (resolvedPid > 0 && Number(store.active.boundPid || 0) === resolvedPid)
+  );
+  const title = cleanDisplayTitle(
+    (tab && tab.title) || (hist && hist.title) || (isCurrentActive ? store.active.title : '')
+  ) || shortConvId(resolvedCid) || (resolvedPid > 0 ? ('终端 #' + resolvedPid) : '当前会话');
+  const provider = (tab && tab.provider) || (hist && hist.provider) || (isCurrentActive ? store.active.provider : '') || '';
+  const roleSummary = (isCurrentActive && store.active.role) || (tab && tab.role) || (hist && hist.role) || null;
+  openRoleModal({
+    conversationId: resolvedCid,
+    pid: resolvedPid,
+    title,
+    provider,
+    roleSummary
+  });
+}
+
+async function openRoleModal({ conversationId = '', pid = 0, title = '', provider = '', roleSummary = null } = {}) {
+  if (!conversationId && !(Number(pid || 0) > 0)) {
+    showToast('请先选择一个会话');
+    return;
+  }
+  const openSeq = ++roleModalOpenSeq;
+  const presetBundle = await ensureRolePresets();
+  if (openSeq !== roleModalOpenSeq) return;
+
+  const presets = (presetBundle && Array.isArray(presetBundle.presets) && presetBundle.presets.length > 0)
+    ? presetBundle.presets
+    : FALLBACK_ROLE_PRESETS.presets;
+  const colors = (presetBundle && Array.isArray(presetBundle.colors) && presetBundle.colors.length > 0)
+    ? presetBundle.colors.map(normalizeRoleColor)
+    : ROLE_COLORS.slice();
+  const cliSupportMap = (presetBundle && presetBundle.cli_support) || FALLBACK_ROLE_PRESETS.cli_support;
+
+  const cliKey = inferCliKey(provider, conversationId);
+  const cliMode = cliKey ? (cliSupportMap[cliKey] || '') : '';
+  let cliHintCls = 'neutral';
+  let cliHintText = '按当前 CLI 自动适配生效';
+  if (cliMode === 'hook') {
+    cliHintCls = 'hook';
+    cliHintText = '⚡ Hook 原生实时生效';
+  } else if (cliMode === 'send_compat') {
+    cliHintCls = 'compat';
+    cliHintText = '💬 发消息时自动注入生效';
+  }
+
+  const findPreset = rid => presets.find(p => p.role_id === rid) || null;
+  const defaultPreset = presets[0] || FALLBACK_ROLE_PRESETS.presets[0];
+
+  const hasExistingRole = !!(roleSummary && roleBadgeText(roleSummary));
+  const initRoleId = (roleSummary && roleSummary.role_id) || defaultPreset.role_id || 'coordinator';
+  const hasExtraHint = !!(roleSummary && roleSummary.has_extra_constraints);
+  const hasCustomPromptHint = !!(roleSummary && roleSummary.has_custom_prompt);
+  const state = {
+    hasExistingRole,
+    roleId: initRoleId,
+    name: (roleSummary && roleSummary.name) || '',
+    badge: (roleSummary && roleSummary.badge) || '',
+    color: normalizeRoleColor((roleSummary && roleSummary.color) || defaultPreset.color),
+    prompt: '',
+    extraConstraints: '',
+    enforcement: (roleSummary && roleSummary.enforcement) || 'prompt_only',
+    hasExtraHint,
+    hasCustomPromptHint,
+    loadingDetail: hasExistingRole && (hasExtraHint || hasCustomPromptHint || initRoleId === 'custom'),
+    dirtyFields: new Set(),
+    saving: false
+  };
+
+  const initPreset = findPreset(state.roleId) || defaultPreset;
+  if (!findPreset(state.roleId)) {
+    state.roleId = initPreset.role_id;
+  }
+  if (!state.name) state.name = initPreset.name || '';
+  if (!state.badge) state.badge = initPreset.badge || '';
+  if (!roleSummary) {
+    state.color = normalizeRoleColor(initPreset.color);
+    state.prompt = initPreset.prompt || '';
+    state.enforcement = initPreset.default_enforcement || 'prompt_only';
+  } else {
+    state.prompt = state.roleId === 'custom' ? '' : (initPreset.prompt || '');
+  }
+
+  const subtitleLabel = title ? ('设置会话角色 · ' + title) : '设置会话角色';
+  const bodyHtml = ''
+    + '<div class="role-modal-top">'
+    + '<div class="role-modal-preview-wrap">'
+    + '<span class="role-modal-preview-label">徽标预览</span>'
+    + '<span id="roleLivePreview"></span>'
+    + '</div>'
+    + '<span class="role-modal-cli-hint ' + cliHintCls + '" title="' + escapeHtml(cliKey ? ('当前 CLI: ' + cliKey) : '会话角色生效机制') + '">' + escapeHtml(cliHintText) + '</span>'
+    + '</div>'
+    + '<div class="field-group">'
+    + '<label class="field-label">快捷切换角色预设</label>'
+    + '<div class="role-preset-row" id="rolePresetRow">'
+    + presets.map(p => {
+      const col = normalizeRoleColor(p.color);
+      return '<button type="button" class="role-preset-chip role-color-' + col + '" data-role-preset="' + escapeHtml(p.role_id) + '">'
+        + '<span class="role-preset-dot" aria-hidden="true"></span>'
+        + '<span>' + escapeHtml(p.badge || p.name || p.role_id) + '</span>'
+        + '</button>';
+    }).join('')
+    + '</div>'
+    + '</div>'
+    + '<div class="role-badge-color-row">'
+    + '<div class="field-group role-badge-col">'
+    + '<div class="role-field-head"><label class="field-label" for="roleBadgeInput">徽标名（可自定义）</label><span class="role-field-meta" id="roleBadgeCount">0/12</span></div>'
+    + '<input class="field-input" id="roleBadgeInput" maxlength="12" placeholder="如：话事人、总调度、Android评审">'
+    + '</div>'
+    + '<div class="field-group role-color-col">'
+    + '<label class="field-label">徽标颜色</label>'
+    + '<div class="role-color-dots" id="roleColorDots">'
+    + colors.map(c => '<button type="button" class="role-color-dot-btn role-color-' + c + '" data-role-color="' + c + '" title="' + escapeHtml(ROLE_COLOR_LABELS[c] || c) + '" aria-label="' + escapeHtml(ROLE_COLOR_LABELS[c] || c) + '"></button>').join('')
+    + '</div>'
+    + '</div>'
+    + '</div>'
+    + '<div class="field-group" id="rolePromptGroup">'
+    + '<div class="role-field-head">'
+    + '<label class="field-label" id="rolePromptLabel" for="rolePromptInput">角色职责与红线</label>'
+    + '<span class="role-field-meta">'
+    + '<button type="button" class="role-clear-mini hidden" id="btnResetRolePrompt">恢复默认</button>'
+    + '<span id="rolePromptCount">0/1200</span>'
+    + '</span>'
+    + '</div>'
+    + '<textarea class="field-textarea role-prompt-textarea" id="rolePromptInput" maxlength="1200" rows="4" placeholder="描述该会话的核心职责、工作边界与禁止事项..."></textarea>'
+    + '</div>'
+    + '<div class="field-group">'
+    + '<div class="role-field-head">'
+    + '<label class="field-label" for="roleExtraInput">临时附加约束（可选）</label>'
+    + '<span class="role-field-meta">'
+    + '<button type="button" class="role-clear-mini hidden" id="btnClearRoleExtra">清空</button>'
+    + '<span id="roleExtraCount">0/800</span>'
+    + '</span>'
+    + '</div>'
+    + '<textarea class="field-textarea" id="roleExtraInput" maxlength="800" rows="2" placeholder="如：今天只审不推代码；优先派子 Agent 实施"></textarea>'
+    + '</div>'
+    + '<div class="role-guard-box" id="roleGuardBox">'
+    + '<div class="role-guard-info">'
+    + '<div class="role-guard-title">🔒 开启写代码硬拦截（Guard Write）</div>'
+    + '<div class="role-guard-desc" id="roleGuardDesc">仅拦截仓库代码编辑工具，放行 scratch 与协同命令</div>'
+    + (cliMode === 'send_compat'
+      ? '<div class="role-guard-warn" id="roleGuardCliWarn">当前 CLI 走发消息自动注入模式，硬拦截在 agy / claude Hook 下强生效</div>'
+      : '')
+    + '</div>'
+    + '<label class="role-switch" title="切换写代码硬拦截">'
+    + '<input type="checkbox" id="roleGuardToggle">'
+    + '<span class="role-switch-track"></span>'
+    + '</label>'
+    + '</div>';
+
+  const footHtml = '<div class="role-modal-foot">'
+    + '<button type="button" class="btn-danger-ghost' + (state.hasExistingRole ? '' : ' hidden') + '" id="btnClearSessionRole">清除角色</button>'
+    + '<div class="role-modal-foot-right">'
+    + '<button type="button" class="btn-secondary" id="btnCancelRole">取消</button>'
+    + '<button type="button" class="btn-primary" id="btnSaveRole">保存生效</button>'
+    + '</div>'
+    + '</div>';
+
+  openModal({
+    title: subtitleLabel,
+    bodyHtml,
+    footHtml,
+    onMount() {
+      const previewEl = $('roleLivePreview');
+      const presetRow = $('rolePresetRow');
+      const badgeInput = $('roleBadgeInput');
+      const badgeCount = $('roleBadgeCount');
+      const colorDots = $('roleColorDots');
+      const promptLabel = $('rolePromptLabel');
+      const promptInput = $('rolePromptInput');
+      const promptCount = $('rolePromptCount');
+      const btnResetPrompt = $('btnResetRolePrompt');
+      const extraInput = $('roleExtraInput');
+      const extraCount = $('roleExtraCount');
+      const btnClearExtra = $('btnClearRoleExtra');
+      const guardBox = $('roleGuardBox');
+      const guardDesc = $('roleGuardDesc');
+      const guardToggle = $('roleGuardToggle');
+      const btnClearRole = $('btnClearSessionRole');
+      const btnCancel = $('btnCancelRole');
+      const btnSave = $('btnSaveRole');
+
+      let activeComposingEl = null;
+      let customPromptDraft = state.roleId === 'custom' ? state.prompt : '';
+      const savedPresetPrompts = new Map();
+      const isSameModalOpen = () => openSeq === roleModalOpenSeq && !modalRoot.classList.contains('hidden');
+
+      const syncUi = () => {
+        const curPreset = findPreset(state.roleId) || defaultPreset;
+        const isCustom = state.roleId === 'custom';
+        const supportsGuard = curPreset ? curPreset.supports_guard_write !== false : true;
+        if (!supportsGuard && state.enforcement === 'guard_write') {
+          state.enforcement = 'prompt_only';
+        }
+
+        presetRow.querySelectorAll('[data-role-preset]').forEach(btn => {
+          btn.classList.toggle('active', btn.dataset.rolePreset === state.roleId);
+        });
+        colorDots.querySelectorAll('[data-role-color]').forEach(btn => {
+          const isAct = btn.dataset.roleColor === state.color;
+          btn.classList.toggle('active', isAct);
+          btn.textContent = isAct ? '✓' : '';
+        });
+
+        if (activeComposingEl !== badgeInput && badgeInput.value !== state.badge) badgeInput.value = state.badge;
+        badgeCount.textContent = runeCount(state.badge) + '/12';
+
+        promptLabel.textContent = isCustom ? '角色职责与红线（必填）' : '角色职责与红线';
+        if (activeComposingEl !== promptInput && promptInput.value !== state.prompt) {
+          promptInput.value = state.prompt;
+        }
+        promptCount.textContent = runeCount(state.prompt) + '/1200';
+        const defaultPrompt = String((curPreset && curPreset.prompt) || '').trim();
+        const canResetPrompt = !isCustom && state.prompt.trim() !== defaultPrompt;
+        btnResetPrompt.classList.toggle('hidden', !canResetPrompt);
+
+        if (activeComposingEl !== extraInput && extraInput.value !== state.extraConstraints) {
+          extraInput.value = state.extraConstraints;
+        }
+        extraCount.textContent = runeCount(state.extraConstraints) + '/800';
+        btnClearExtra.classList.toggle('hidden', !state.extraConstraints.trim());
+
+        guardBox.classList.toggle('disabled', !supportsGuard);
+        guardToggle.disabled = !supportsGuard;
+        guardToggle.checked = supportsGuard && state.enforcement === 'guard_write';
+        guardDesc.textContent = supportsGuard
+          ? '仅拦截仓库代码编辑工具，放行 scratch 与协同命令'
+          : '研发工程师默认允许正常编辑仓库代码，不启用写代码硬拦截';
+
+        btnClearRole.classList.toggle('hidden', !state.hasExistingRole);
+        btnSave.disabled = state.saving || state.loadingDetail;
+        if (!state.saving) {
+          btnSave.textContent = state.loadingDetail ? '加载中...' : '保存生效';
+        }
+
+        const previewRole = {
+          role_id: state.roleId,
+          name: state.name || state.badge,
+          badge: state.badge.trim() || (curPreset && curPreset.badge) || '角色',
+          color: state.color,
+          enforcement: guardToggle.checked ? 'guard_write' : 'prompt_only',
+          has_extra_constraints: !!state.extraConstraints.trim() || (!state.dirtyFields.has('extraConstraints') && state.hasExtraHint)
+        };
+        previewEl.className = 'role-pill role-color-' + normalizeRoleColor(previewRole.color);
+        previewEl.innerHTML = renderRolePillInnerHtml(previewRole);
+      };
+
+      const setSaving = busy => {
+        state.saving = busy;
+        btnSave.disabled = busy || state.loadingDetail;
+        btnCancel.disabled = busy;
+        btnClearRole.disabled = busy;
+      };
+
+      presetRow.querySelectorAll('[data-role-preset]').forEach(btn => {
+        btn.onclick = () => {
+          const rid = btn.dataset.rolePreset;
+          const p = findPreset(rid);
+          if (!p) return;
+          const prevRoleId = state.roleId;
+          if (prevRoleId === p.role_id) return;
+          if (prevRoleId === 'custom') {
+            customPromptDraft = state.prompt;
+          } else if (savedPresetPrompts.has(prevRoleId) || state.dirtyFields.has('prompt')) {
+            savedPresetPrompts.set(prevRoleId, state.prompt);
+          }
+          state.dirtyFields.add('roleId');
+          state.dirtyFields.add('name');
+          state.dirtyFields.add('badge');
+          state.dirtyFields.add('color');
+          state.dirtyFields.add('prompt');
+          state.roleId = p.role_id;
+          state.name = p.name || p.badge || p.role_id;
+          state.badge = p.badge || p.name || '';
+          state.color = normalizeRoleColor(p.color);
+          if (p.role_id === 'custom') {
+            state.prompt = customPromptDraft;
+          } else if (savedPresetPrompts.has(p.role_id)) {
+            state.prompt = savedPresetPrompts.get(p.role_id);
+          } else {
+            state.prompt = p.prompt || '';
+          }
+          if (!p.supports_guard_write) {
+            state.enforcement = 'prompt_only';
+            state.dirtyFields.add('enforcement');
+          } else if (state.enforcement !== 'guard_write') {
+            state.enforcement = p.default_enforcement || 'prompt_only';
+          }
+          syncUi();
+          if (p.role_id === 'custom') {
+            promptInput.focus();
+          } else {
+            badgeInput.focus();
+          }
+        };
+      });
+
+      colorDots.querySelectorAll('[data-role-color]').forEach(btn => {
+        btn.onclick = () => {
+          state.dirtyFields.add('color');
+          state.color = normalizeRoleColor(btn.dataset.roleColor);
+          syncUi();
+        };
+      });
+
+      const applyBadgeInput = () => {
+        state.dirtyFields.add('badge');
+        state.badge = truncateRunes(badgeInput.value, 12);
+        syncUi();
+      };
+      const applyPromptInput = () => {
+        state.dirtyFields.add('prompt');
+        state.prompt = truncateRunes(promptInput.value, 1200);
+        if (state.roleId === 'custom') {
+          customPromptDraft = state.prompt;
+        }
+        syncUi();
+      };
+      const applyExtraInput = () => {
+        state.dirtyFields.add('extraConstraints');
+        state.extraConstraints = truncateRunes(extraInput.value, 800);
+        state.hasExtraHint = !!state.extraConstraints.trim();
+        syncUi();
+      };
+
+      const bindImeSafeInput = (el, handler) => {
+        el.addEventListener('compositionstart', () => { activeComposingEl = el; });
+        el.addEventListener('compositionend', () => {
+          if (activeComposingEl === el) activeComposingEl = null;
+          handler();
+        });
+        el.oninput = e => {
+          if (e && e.isComposing) return;
+          handler();
+        };
+      };
+      bindImeSafeInput(badgeInput, applyBadgeInput);
+      bindImeSafeInput(promptInput, applyPromptInput);
+      bindImeSafeInput(extraInput, applyExtraInput);
+
+      btnResetPrompt.onclick = () => {
+        const curPreset = findPreset(state.roleId);
+        if (!curPreset || curPreset.role_id === 'custom') return;
+        state.prompt = truncateRunes(curPreset.prompt || '', 1200);
+        savedPresetPrompts.delete(curPreset.role_id);
+        state.dirtyFields.add('prompt');
+        syncUi();
+        promptInput.focus();
+      };
+      btnClearExtra.onclick = () => {
+        state.dirtyFields.add('extraConstraints');
+        state.extraConstraints = '';
+        state.hasExtraHint = false;
+        syncUi();
+        extraInput.focus();
+      };
+      guardToggle.onchange = () => {
+        state.dirtyFields.add('enforcement');
+        state.enforcement = guardToggle.checked ? 'guard_write' : 'prompt_only';
+        syncUi();
+      };
+
+      const submitSave = async () => {
+        if (state.saving || state.loadingDetail) return;
+        const curPreset = findPreset(state.roleId) || defaultPreset;
+        const badge = state.badge.trim();
+        if (!badge) {
+          showToast('请填写徽标名（1~12 字）');
+          badgeInput.focus();
+          return;
+        }
+        const isCustom = state.roleId === 'custom';
+        const promptVal = state.prompt.trim();
+        const extraVal = state.extraConstraints.trim();
+        if (!promptVal) {
+          showToast('请填写角色职责与红线（内置预设可点恢复默认）');
+          promptInput.focus();
+          return;
+        }
+        const supportsGuard = curPreset ? curPreset.supports_guard_write !== false : true;
+        const enforcement = (supportsGuard && state.enforcement === 'guard_write') ? 'guard_write' : 'prompt_only';
+        const nameVal = isCustom ? badge : ((curPreset && curPreset.name) || badge);
+
+        setSaving(true);
+        btnSave.textContent = '保存中...';
+        try {
+          const resp = await saveSessionRole({
+            conversationId,
+            pid,
+            roleId: state.roleId,
+            name: nameVal,
+            badge,
+            color: normalizeRoleColor(state.color),
+            prompt: promptVal,
+            extraConstraints: extraVal,
+            enforcement
+          });
+          const summary = (resp && resp.summary !== undefined)
+            ? resp.summary
+            : {
+                role_id: state.roleId,
+                name: nameVal,
+                badge,
+                color: normalizeRoleColor(state.color),
+                enforcement,
+                has_extra_constraints: !!extraVal,
+                has_custom_prompt: !isCustom && promptVal !== String((curPreset && curPreset.prompt) || '').trim(),
+                rev: (resp && resp.role && resp.role.rev) || 1
+              };
+          if (isSameModalOpen()) closeModal();
+          syncSessionRoleState({ conversationId, pid, summary });
+          showToast('角色已生效：' + badge);
+        } catch (err) {
+          if (isSameModalOpen()) {
+            setSaving(false);
+            btnSave.textContent = '保存生效';
+          }
+          showToast('保存角色失败：' + err.message);
+        }
+      };
+
+      btnSave.onclick = submitSave;
+      btnCancel.onclick = closeModal;
+      btnClearRole.onclick = async () => {
+        if (state.saving) return;
+        setSaving(true);
+        btnClearRole.textContent = '清除中...';
+        try {
+          await saveSessionRole({ conversationId, pid, clear: true });
+          if (isSameModalOpen()) closeModal();
+          syncSessionRoleState({ conversationId, pid, summary: null });
+          showToast('已清除该会话角色');
+        } catch (err) {
+          if (isSameModalOpen()) {
+            setSaving(false);
+            btnClearRole.textContent = '清除角色';
+          }
+          showToast('清除角色失败：' + err.message);
+        }
+      };
+
+      const onKeySave = e => {
+        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+          e.preventDefault();
+          submitSave();
+        }
+      };
+      badgeInput.onkeydown = onKeySave;
+      promptInput.onkeydown = onKeySave;
+      extraInput.onkeydown = onKeySave;
+
+      syncUi();
+
+      // Fetch authoritative full role details (prompt / extra_constraints / enforcement) in background.
+      fetchSessionRole({ conversationId, pid }).then(resp => {
+        if (!isSameModalOpen()) return;
+        const full = resp && resp.role;
+        state.hasExistingRole = !!(full && roleBadgeText(full));
+        if (full) {
+          const matchedPreset = findPreset(full.role_id);
+          const resolvedRoleId = matchedPreset ? matchedPreset.role_id : (full.role_id || 'custom');
+          const resolvedPrompt = truncateRunes(
+            (typeof full.prompt === 'string' && full.prompt.trim())
+              ? full.prompt
+              : ((matchedPreset && matchedPreset.prompt) || ''),
+            1200
+          );
+          if (resolvedRoleId === 'custom') {
+            if (!customPromptDraft) customPromptDraft = resolvedPrompt;
+          } else if (resolvedPrompt && resolvedPrompt.trim() !== String((matchedPreset && matchedPreset.prompt) || '').trim()) {
+            if (!savedPresetPrompts.has(resolvedRoleId)) {
+              savedPresetPrompts.set(resolvedRoleId, resolvedPrompt);
+            }
+          }
+          if (!state.dirtyFields.has('roleId')) {
+            state.roleId = resolvedRoleId;
+          }
+          if (!state.dirtyFields.has('name')) {
+            state.name = full.name || (matchedPreset && matchedPreset.name) || full.badge || '';
+          }
+          if (!state.dirtyFields.has('badge')) {
+            state.badge = truncateRunes(full.badge || (matchedPreset && matchedPreset.badge) || '', 12);
+          }
+          if (!state.dirtyFields.has('color')) {
+            state.color = normalizeRoleColor(full.color || (matchedPreset && matchedPreset.color));
+          }
+          if (!state.dirtyFields.has('prompt') && !state.dirtyFields.has('roleId')) {
+            state.prompt = resolvedPrompt;
+          }
+          if (!state.dirtyFields.has('extraConstraints')) {
+            state.extraConstraints = truncateRunes(full.extra_constraints || '', 800);
+            state.hasExtraHint = !!state.extraConstraints.trim();
+          }
+          if (!state.dirtyFields.has('enforcement')) {
+            state.enforcement = full.enforcement === 'guard_write' ? 'guard_write' : 'prompt_only';
+          }
+        }
+      }).catch(() => {}).finally(() => {
+        if (!isSameModalOpen()) return;
+        state.loadingDetail = false;
+        syncUi();
+      });
     }
   });
 }
@@ -3579,6 +4391,371 @@ function openTitleModal() {
 }
 
 // Download Host File Modal (/api/fs/complete?mode=all)
+function openAStudioModal() {
+  let pollTimer = null;
+  let pollSeq = 0;
+  let renderSeq = 0;
+  let closed = false;
+  const stopPoll = () => {
+    pollSeq++;
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+  };
+  openModal({
+    title: 'AStudio 远程控制接入',
+    bodyHtml: '<div id="astudioModalBody"><div class="empty-hint" style="padding:12px">正在读取 AStudio 状态...</div></div>',
+    footHtml: '<button type="button" class="btn-secondary" id="btnCloseAStudio">关闭</button>',
+    onMount() {
+      const wrap = $('astudioModalBody');
+      const closeBtn = $('btnCloseAStudio');
+      const prevClose = modalRoot._shareClose;
+      const cleanup = () => {
+        closed = true;
+        stopPoll();
+        if (typeof prevClose === 'function') prevClose();
+      };
+      modalRoot._shareClose = cleanup;
+      closeBtn.onclick = () => closeModal();
+
+      const renderStatus = async (refresh = false) => {
+        stopPoll();
+        const myRenderSeq = ++renderSeq;
+        try {
+          const st = await fetchAStudioStatus(refresh);
+          if (closed || myRenderSeq !== renderSeq) return;
+          const badge = st.connected && st.desktop_online
+            ? '<span class="status-badge running">已连接 · 桌面在线</span>'
+            : (st.signed_in
+              ? '<span class="status-badge waiting">已登录 · 等待桌面在线</span>'
+              : '<span class="status-badge idle">未登录</span>');
+          const devicesHtml = Array.isArray(st.devices) && st.devices.length
+            ? '<div class="field-group"><label class="field-label">可用 AStudio 桌面设备</label><div class="fs-list">'
+              + st.devices.map(d => {
+                const active = d.device_id === st.target_device_id;
+                const tag = (d.online ? '在线' : '离线') + (d.remote_enabled ? ' · 远控已开' : ' · 远控未开');
+                return '<button type="button" class="fs-row" data-astudio-dev="' + escapeHtml(d.device_id) + '" data-astudio-name="' + escapeHtml(d.name || '') + '">'
+                  + '<span>' + (active ? '✓ ' : '') + escapeHtml(d.name || d.device_id) + '</span>'
+                  + '<span style="margin-left:auto;opacity:.7;font-size:12px">' + escapeHtml(tag) + '</span></button>';
+              }).join('') + '</div></div>'
+            : '';
+          wrap.innerHTML = ''
+            + '<div style="display:flex;align-items:center;gap:8px;margin-bottom:12px">' + badge
+            + (st.signed_in ? '<span style="font-size:12px;opacity:.8">' + escapeHtml(st.display_name || st.uid || '') + ' · 会话 ' + Number(st.session_count || 0) + '</span>' : '')
+            + '</div>'
+            + (st.last_error ? '<div style="color:#dc2626;font-size:12px;margin-bottom:10px">' + escapeHtml(st.last_error) + '</div>' : '')
+            + '<div class="field-group"><label class="field-label">AStudio 远程控制链接或设备 ID</label>'
+            + '<div style="display:flex;gap:8px">'
+            + '<input class="field-input" id="astudioTargetInput" value="' + escapeHtml(st.target_device_id || '') + '" placeholder="粘贴 https://astudio.xf-yun.com/r/device-.../ 或 device-...">'
+            + '<button type="button" class="btn-secondary" id="btnAStudioSaveTarget">绑定</button>'
+            + '</div></div>'
+            + devicesHtml
+            + '<div id="astudioQrBox" style="margin:12px 0"></div>'
+            + (st.connected && st.desktop_online
+              ? '<div class="field-group"><label class="field-label">新建 AStudio 角色对话（可指定模型与项目）</label>'
+                + '<div id="astudioNewFormMeta" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px">'
+                + '<select class="field-input" id="astudioNewRole">'
+                + '<option value="">角色：默认（不设角色）</option>'
+                + '<option value="reviewer">独立评审官（评审代码/方案）</option>'
+                + '<option value="engineer">研发工程师（编码/测试）</option>'
+                + '<option value="architect">架构师（方案/接口设计）</option>'
+                + '<option value="coordinator">话事人（调度/把关）</option>'
+                + '</select>'
+                + '<select class="field-input" id="astudioNewModel"><option value="">模型：加载中...</option></select>'
+                + '<select class="field-input" id="astudioNewProject"><option value="">项目：默认日常会话</option></select>'
+                + '<select class="field-input" id="astudioNewPerm">'
+                + '<option value="">权限：沿用默认</option>'
+                + '<option value="approval-required">操作前确认</option>'
+                + '<option value="auto">自动</option>'
+                + '<option value="full-access">完全访问</option>'
+                + '</select>'
+                + '</div>'
+                + '<div style="display:flex;gap:8px">'
+                + '<input class="field-input" id="astudioNewPrompt" placeholder="输入首条任务/评审指令，直接发起 AStudio 角色会话...">'
+                + '<button type="button" class="btn-primary" id="btnAStudioNew">创建并发送</button>'
+                + '</div></div>'
+              : '')
+            + '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">'
+            + '<button type="button" class="btn-primary" id="btnAStudioQr">' + (st.signed_in ? '重新微信扫码登录' : '微信扫码登录 Astron') + '</button>'
+            + (st.signed_in ? '<button type="button" class="btn-secondary" id="btnAStudioRefresh">刷新设备</button>' : '')
+            + (st.signed_in ? '<button type="button" class="btn-secondary" id="btnAStudioLogout">退出账号</button>' : '')
+            + '</div>';
+
+          const saveBtn = $('btnAStudioSaveTarget');
+          if (saveBtn) {
+            saveBtn.onclick = async () => {
+              const raw = ($('astudioTargetInput')?.value || '').trim();
+              if (!raw) { showToast('请输入远控链接或设备 ID'); return; }
+              try {
+                await selectAStudioDevice({ remoteUrl: raw });
+                showToast('已更新目标 AStudio 设备');
+                await renderStatus(true);
+                await refreshConversationsList(false);
+              } catch (err) {
+                showToast('绑定失败：' + err.message);
+              }
+            };
+          }
+
+          wrap.querySelectorAll('[data-astudio-dev]').forEach(btn => {
+            btn.onclick = async () => {
+              try {
+                await selectAStudioDevice({ deviceId: btn.dataset.astudioDev, name: btn.dataset.astudioName });
+                showToast('已切换 AStudio 设备');
+                await renderStatus(false);
+                await refreshConversationsList(false);
+              } catch (err) {
+                showToast('切换失败：' + err.message);
+              }
+            };
+          });
+
+          const newBtn = $('btnAStudioNew');
+          if (newBtn) {
+            // Load live desktop models and projects into selectors asynchronously.
+            fetchAStudioModels('').then(meta => {
+              if (closed || myRenderSeq !== renderSeq) return;
+              const selModel = $('astudioNewModel');
+              if (selModel && Array.isArray(meta.models)) {
+                const curId = (meta.settings && meta.settings.model_id) || '';
+                selModel.innerHTML = '<option value="">模型：沿用当前默认</option>'
+                  + meta.models.filter(m => !m.disabled).map(m => {
+                    const grp = m.group && m.group !== 'builtin' ? ' [' + m.group + ']' : '';
+                    const isCur = m.model_id === curId ? ' (默认)' : '';
+                    return '<option value="' + escapeHtml(m.model_id) + '">' + escapeHtml((m.name || m.model_id) + grp + isCur) + '</option>';
+                  }).join('');
+              }
+              const selProj = $('astudioNewProject');
+              if (selProj && Array.isArray(meta.projects)) {
+                selProj.innerHTML = '<option value="">项目：默认日常会话</option>'
+                  + meta.projects.map(p => '<option value="' + escapeHtml(p.id) + '">' + escapeHtml(p.title || p.workspace_root || p.id) + '</option>').join('');
+              }
+            }).catch(() => {
+              const selModel = $('astudioNewModel');
+              if (selModel && !closed) selModel.innerHTML = '<option value="">模型：沿用当前默认</option>';
+            });
+
+            newBtn.onclick = async () => {
+              const txt = ($('astudioNewPrompt')?.value || '').trim();
+              if (!txt) { showToast('请输入首条消息'); return; }
+              const roleId = ($('astudioNewRole')?.value || '').trim();
+              const modelId = ($('astudioNewModel')?.value || '').trim();
+              const projectId = ($('astudioNewProject')?.value || '').trim();
+              const permissionMode = ($('astudioNewPerm')?.value || '').trim();
+              newBtn.disabled = true;
+              try {
+                const res = await createAStudioSession({ text: txt, roleId, modelId, projectId, permissionMode });
+                closeModal();
+                await refreshConversationsList(false);
+                if (res && res.conversation_id) {
+                  openConversation({ conversationId: res.conversation_id, pid: Number(res.wt_pid || 0) });
+                }
+              } catch (err) {
+                if (!closed) newBtn.disabled = false;
+                showToast('创建失败：' + err.message);
+              }
+            };
+          }
+
+          const refBtn = $('btnAStudioRefresh');
+          if (refBtn) refBtn.onclick = () => renderStatus(true);
+
+          const outBtn = $('btnAStudioLogout');
+          if (outBtn) {
+            outBtn.onclick = async () => {
+              try {
+                await logoutAStudio();
+                showToast('已退出 AStudio 账号');
+                await renderStatus(false);
+                await refreshConversationsList(false);
+              } catch (err) {
+                showToast('退出失败：' + err.message);
+              }
+            };
+          }
+
+          const qrBtn = $('btnAStudioQr');
+          if (qrBtn) {
+            qrBtn.onclick = async () => {
+              stopPoll();
+              const seq = pollSeq;
+              const qrBox = $('astudioQrBox');
+              if (!qrBox) return;
+              qrBox.innerHTML = '<div class="empty-hint" style="padding:8px">正在生成微信登录二维码...</div>';
+              try {
+                const qr = await createAStudioWechatQR();
+                if (closed || seq !== pollSeq) return;
+                const imgHtml = qr.image_data_url
+                  ? '<img src="' + escapeHtml(qr.image_data_url) + '" alt="微信扫码登录" style="width:180px;height:180px;border-radius:8px;background:#fff;padding:6px">'
+                  : '<a href="' + escapeHtml(qr.image_url) + '" target="_blank" rel="noopener">点击打开微信扫码二维码</a>';
+                qrBox.innerHTML = '<div style="text-align:center">' + imgHtml
+                  + '<div id="astudioQrHint" style="font-size:12px;opacity:.8;margin-top:6px">请使用微信扫码确认登录（60秒内有效）</div>'
+                  + '<div id="astudioAccChoices" style="margin-top:8px"></div></div>';
+
+                const deadline = Date.now() + Number(qr.expires_in_ms || 60000);
+                const doPoll = async (accountId = '') => {
+                  if (closed || seq !== pollSeq) return;
+                  if (!accountId && Date.now() > deadline) {
+                    const h = $('astudioQrHint');
+                    if (h) h.textContent = '二维码已过期，请重新点击获取';
+                    return;
+                  }
+                  try {
+                    const pr = await pollAStudioWechatQR(qr.fd, accountId);
+                    if (closed || seq !== pollSeq) return;
+                    if (pr.status === 'pending') {
+                      pollTimer = setTimeout(() => doPoll(''), 2000);
+                    } else if (pr.status === 'unbound') {
+                      const h = $('astudioQrHint');
+                      if (h) h.textContent = '该微信尚未绑定 Astron 账号，请先在 AStudio 中绑定。';
+                    } else if (pr.status === 'select_account' && Array.isArray(pr.accounts)) {
+                      const h = $('astudioQrHint');
+                      if (h) h.textContent = '扫码成功，请选择要登录的 Astron 账号：';
+                      const box = $('astudioAccChoices');
+                      if (box) {
+                        box.innerHTML = pr.accounts.map(a => '<button type="button" class="btn-secondary" style="margin:4px" data-astudio-acc="' + escapeHtml(a.account_id) + '">'
+                          + escapeHtml(a.username || a.account_id) + '</button>').join('');
+                        box.querySelectorAll('[data-astudio-acc]').forEach(ab => {
+                          ab.onclick = () => {
+                            box.querySelectorAll('[data-astudio-acc]').forEach(b => { b.disabled = true; });
+                            doPoll(ab.dataset.astudioAcc);
+                          };
+                        });
+                      }
+                    } else if (pr.status === 'authenticated') {
+                      showToast('AStudio 微信扫码登录成功');
+                      await renderStatus(true);
+                      await refreshConversationsList(false);
+                    }
+                  } catch (perr) {
+                    if (closed || seq !== pollSeq) return;
+                    const h = $('astudioQrHint');
+                    if (h) h.textContent = '登录轮询失败：' + perr.message;
+                  }
+                };
+                pollTimer = setTimeout(() => doPoll(''), 2000);
+              } catch (err) {
+                if (closed || seq !== pollSeq) return;
+                qrBox.innerHTML = '<div style="color:#dc2626;font-size:12px">获取二维码失败：' + escapeHtml(err.message) + '</div>';
+              }
+            };
+          }
+        } catch (err) {
+          if (closed || myRenderSeq !== renderSeq) return;
+          wrap.innerHTML = '<div style="color:#dc2626;font-size:12px">读取状态失败：' + escapeHtml(err.message) + '</div>';
+        }
+      };
+
+      renderStatus(false);
+    }
+  });
+}
+
+function openAStudioModelModal(conversationId) {
+  let closed = false;
+  openModal({
+    title: '切换 AStudio 模型与权限',
+    bodyHtml: '<div id="astudioModelModalBody"><div class="empty-hint" style="padding:12px">正在拉取桌面端可用模型...</div></div>',
+    footHtml: '<button type="button" class="btn-secondary" id="btnCancelAStudioModel">取消</button>'
+      + '<button type="button" class="btn-primary" id="btnSaveAStudioModel" disabled>应用设置</button>',
+    onMount() {
+      const wrap = $('astudioModelModalBody');
+      const cancelBtn = $('btnCancelAStudioModel');
+      const saveBtn = $('btnSaveAStudioModel');
+      const prevClose = modalRoot._shareClose;
+      modalRoot._shareClose = () => {
+        closed = true;
+        if (typeof prevClose === 'function') prevClose();
+      };
+      cancelBtn.onclick = () => closeModal();
+
+      fetchAStudioModels(conversationId).then(meta => {
+        if (closed) return;
+        const models = Array.isArray(meta.models) ? meta.models : [];
+        const cur = meta.settings || {};
+        const perms = Array.isArray(meta.permission_modes) && meta.permission_modes.length
+          ? meta.permission_modes
+          : [
+            { value: 'approval-required', label: '操作前确认' },
+            { value: 'auto', label: '自动' },
+            { value: 'full-access', label: '完全访问' }
+          ];
+        wrap.innerHTML = ''
+          + '<div class="field-group"><label class="field-label">当前会话模型</label>'
+          + '<select class="field-input" id="astudioEditModel">'
+          + models.map(m => {
+            const grp = m.group && m.group !== 'builtin' ? ' [' + m.group + ']' : '';
+            const dis = m.disabled ? ' disabled' : '';
+            const sel = m.model_id === cur.model_id ? ' selected' : '';
+            return '<option value="' + escapeHtml(m.model_id) + '"' + sel + dis + '>'
+              + escapeHtml((m.name || m.model_id) + grp + (m.disabled ? '（不可用）' : '')) + '</option>';
+          }).join('')
+          + '</select></div>'
+          + '<div class="field-group" id="astudioEffortGroup"><label class="field-label">推理强度</label>'
+          + '<select class="field-input" id="astudioEditEffort"></select></div>'
+          + '<div class="field-group"><label class="field-label">权限模式</label>'
+          + '<select class="field-input" id="astudioEditPerm">'
+          + perms.map(p => '<option value="' + escapeHtml(p.value) + '"' + (p.value === cur.permission_mode ? ' selected' : '') + '>'
+            + escapeHtml(p.label || p.value) + '</option>').join('')
+          + '</select></div>';
+
+        const selModel = $('astudioEditModel');
+        const selEffort = $('astudioEditEffort');
+        const effortGroup = $('astudioEffortGroup');
+        const syncEffortOptions = () => {
+          const picked = models.find(m => m.model_id === selModel.value);
+          const list = picked && Array.isArray(picked.reasoning_efforts) ? picked.reasoning_efforts : [];
+          if (!list.length) {
+            effortGroup.classList.add('hidden');
+            selEffort.innerHTML = '';
+            return;
+          }
+          effortGroup.classList.remove('hidden');
+          const defVal = (picked.model_id === cur.model_id && cur.reasoning_effort) || picked.default_reasoning_effort || list[0];
+          selEffort.innerHTML = list.map(ev => '<option value="' + escapeHtml(ev) + '"' + (ev === defVal ? ' selected' : '') + '>'
+            + escapeHtml(ev) + '</option>').join('');
+        };
+        selModel.onchange = syncEffortOptions;
+        syncEffortOptions();
+        saveBtn.disabled = false;
+
+        saveBtn.onclick = async () => {
+          const nextModel = selModel.value || '';
+          const nextEffort = effortGroup.classList.contains('hidden') ? '' : (selEffort.value || '');
+          const nextPerm = ($('astudioEditPerm')?.value || '');
+          const modelChanged = nextModel !== cur.model_id;
+          const sendModel = modelChanged ? nextModel : '';
+          const sendEffort = nextEffort && (modelChanged || nextEffort !== cur.reasoning_effort) ? nextEffort : '';
+          const sendPerm = nextPerm && nextPerm !== cur.permission_mode ? nextPerm : '';
+          if (!sendModel && !sendEffort && !sendPerm) {
+            showToast('未修改设置');
+            closeModal();
+            return;
+          }
+          saveBtn.disabled = true;
+          try {
+            await updateAStudioSettings({
+              conversationId,
+              modelId: sendModel,
+              reasoningEffort: sendEffort,
+              permissionMode: sendPerm
+            });
+            showToast('已更新 AStudio 会话模型与权限');
+            closeModal();
+          } catch (err) {
+            if (!closed) saveBtn.disabled = false;
+            showToast('更新失败：' + err.message);
+          }
+        };
+      }).catch(err => {
+        if (closed) return;
+        wrap.innerHTML = '<div style="color:#dc2626;font-size:12px">读取模型列表失败：' + escapeHtml(err.message) + '</div>';
+      });
+    }
+  });
+}
+
 function openDownloadFileModal() {
   const initQ = store.active.cwd || '';
   openModal({
@@ -4260,7 +5437,7 @@ async function handleDismissState({ conversationId = '', wtPid = 0, seq = 0, tri
 }
 
 chatTitleWrap.onclick = e => {
-  if (e.target && e.target.closest && e.target.closest('#btnChatTaskBadge, #btnChatTimerBadge, #btnChatTeamBadge')) return;
+  if (e.target && e.target.closest && e.target.closest('#btnChatRoleBadge, #btnChatTaskBadge, #btnChatTimerBadge, #btnChatTeamBadge')) return;
   const dismissBtn = e.target && e.target.closest && e.target.closest('[data-act="dismiss-active-state"]');
   if (dismissBtn) {
     e.stopPropagation();
@@ -4344,6 +5521,7 @@ btnReturnMainSession.onclick = () => {
 btnGlobalMore.onclick = () => {
   openPopover(btnGlobalMore, ''
     + '<button type="button" class="popover-item" data-pop="settings">偏好设置（主题 / 排序 / 快捷键）</button>'
+    + '<button type="button" class="popover-item" data-pop="astudio">AStudio 远程控制（扫码登录 / 设备）</button>'
     + '<button type="button" class="popover-item" data-pop="download-file">下载电脑文件</button>'
     + '<button type="button" class="popover-item" data-pop="refresh">刷新会话列表</button>'
     + '<div class="popover-sep"></div>'
@@ -4360,6 +5538,7 @@ function resolveShareMeta() {
     else if (a.conversationId.startsWith('claude:')) provider = 'claude';
     else if (a.conversationId.startsWith('codex:')) provider = 'codex';
     else if (a.conversationId.startsWith('pi:')) provider = 'pi';
+    else if (a.conversationId.startsWith('astudio:')) provider = 'astudio';
     else provider = 'agy';
   }
   return { sessionTitle: cleanTitle, provider };
@@ -4445,13 +5624,21 @@ btnChatMore.onclick = () => {
   const hasConv = !!a.conversationId;
   const hasPid = a.boundPid > 0;
   let html = '';
-  if (hasConv) {
-    html += '<div class="popover-label">' + (a.rootConversationId ? '当前子会话' : '当前会话') + '</div>'
-      + '<button type="button" class="popover-item" data-pop="share-session">分享 / 导出当前会话</button>'
-      + '<button type="button" class="popover-item" data-pop="copy-short">复制会话编号 ' + escapeHtml(shortConvId(a.conversationId)) + '</button>'
-      + (!a.rootConversationId ? '<button type="button" class="popover-item" data-pop="rename">修改 / 自动更新标题</button>' : '')
-      + '<button type="button" class="popover-item" data-pop="chat-search">搜索本会话消息</button>'
-      + '<button type="button" class="popover-item" data-pop="monitor">会话与任务监控</button>';
+  if (hasConv || hasPid) {
+    html += '<div class="popover-label">' + (a.rootConversationId ? '当前子会话' : '当前会话') + '</div>';
+    if (!a.rootConversationId) {
+      html += '<button type="button" class="popover-item" data-pop="role">🎭 设置会话角色</button>';
+      if (a.provider === 'astudio' || (a.conversationId && a.conversationId.startsWith('astudio:'))) {
+        html += '<button type="button" class="popover-item" data-pop="astudio-model">🤖 切换 AStudio 模型 / 权限</button>';
+      }
+    }
+    if (hasConv) {
+      html += '<button type="button" class="popover-item" data-pop="share-session">分享 / 导出当前会话</button>'
+        + '<button type="button" class="popover-item" data-pop="copy-short">复制会话编号 ' + escapeHtml(shortConvId(a.conversationId)) + '</button>'
+        + (!a.rootConversationId ? '<button type="button" class="popover-item" data-pop="rename">修改 / 自动更新标题</button>' : '')
+        + '<button type="button" class="popover-item" data-pop="chat-search">搜索本会话消息</button>'
+        + '<button type="button" class="popover-item" data-pop="monitor">会话与任务监控</button>';
+    }
   }
   if (hasPid) {
     html += '<div class="popover-sep"></div><div class="popover-label">终端快捷控制</div>'
@@ -4469,6 +5656,15 @@ btnChatMore.onclick = () => {
     + '<button type="button" class="popover-item" data-pop="settings">外观与偏好设置</button>';
   openPopover(btnChatMore, html);
 };
+
+if (btnChatRoleBadge) {
+  btnChatRoleBadge.onclick = e => {
+    e.stopPropagation();
+    const a = store.active;
+    if (a.rootConversationId) return;
+    openRoleModalForTarget({ conversationId: a.conversationId, pid: a.boundPid });
+  };
+}
 
 btnChatTeamBadge.onclick = e => {
   e.stopPropagation();
@@ -4735,10 +5931,13 @@ popoverRoot.onclick = async e => {
     return;
   }
   if (pop === 'settings') openSettingsModal();
+  else if (pop === 'astudio') openAStudioModal();
   else if (pop === 'download-file') openDownloadFileModal();
   else if (pop === 'refresh') { await refreshConversationsList(false); showToast('已刷新'); }
   else if (pop === 'open-term') openTerminalUrl(activeTerminalPid());
   else if (pop === 'copy-short') copyText(shortConvId(store.active.conversationId), '已复制会话编号');
+  else if (pop === 'role') openRoleModalForTarget({ conversationId: store.active.conversationId, pid: store.active.boundPid });
+  else if (pop === 'astudio-model') openAStudioModelModal(store.active.conversationId);
   else if (pop === 'share-session') openShareForSession();
   else if (pop === 'rename') openTitleModal();
   else if (pop === 'chat-search') openInChatSearch();
@@ -4802,6 +6001,16 @@ btnClearGlobalSearch.onclick = () => {
   renderSidebar();
 };
 
+if (roleFilterBar) {
+  roleFilterBar.onclick = e => {
+    const chip = e.target.closest('[data-role-filter]');
+    if (!chip) return;
+    const nextKey = chip.dataset.roleFilter || '';
+    store.roleFilter = (nextKey && store.roleFilter === nextKey) ? '' : nextKey;
+    renderSidebar();
+  };
+}
+
 if (attentionBar) {
   attentionBar.onclick = e => {
     const chip = e.target.closest('[data-attn-state]');
@@ -4829,12 +6038,13 @@ if (attentionBar) {
     const target = matching[nextIdx];
     if (!target) return;
 
-    // Clear search filter if active so the target card is visible in sidebar.
-    if (store.globalSearch.query) {
+    // Clear search & role filters if active so the target card is visible in sidebar.
+    if (store.globalSearch.query || store.roleFilter) {
       globalSearchInput.value = '';
       store.globalSearch.query = '';
       store.globalSearch.hits = [];
       store.globalSearch.loading = false;
+      store.roleFilter = '';
       btnClearGlobalSearch.classList.add('hidden');
       renderSidebar();
     }
@@ -4894,6 +6104,8 @@ sidebarList.onclick = async e => {
     if (act === 'dismiss-state') {
       const seq = Number(card.dataset.stateSeq || '0');
       await handleDismissState({ conversationId: cid, wtPid: pid, seq, triggerBtn: actBtn });
+    } else if (act === 'role') {
+      openRoleModalForTarget({ conversationId: cid, pid });
     } else if (act === 'tasks') {
       const tab = store.tabs.find(t => (cid && t.conversation_id === cid) || (pid > 0 && t.wt_pid === pid));
       const tasks = (tab && Array.isArray(tab.active_tasks)) ? tab.active_tasks : [];
@@ -5881,4 +7093,5 @@ document.addEventListener('visibilitychange', () => {
 applyTheme(store.prefs.theme);
 initResizers();
 updateComposerButtons();
+ensureRolePresets().catch(() => {});
 refreshConversationsList(true).then(() => scheduleNextPoll());

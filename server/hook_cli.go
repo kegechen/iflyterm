@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -19,16 +21,23 @@ import (
 )
 
 const (
-	maxHookStdinBytes      = 256 * 1024
-	hookPeerQueryTimeout   = 300 * time.Millisecond
-	collabStateMaxAge      = 24 * time.Hour
-	agyHookEntryName       = "iflyterm"
+	maxHookStdinBytes          = 256 * 1024
+	hookPeerQueryTimeout       = 300 * time.Millisecond
+	collabStateMaxAge          = 24 * time.Hour
+	roleInjectStateMaxAge      = 7 * 24 * time.Hour
+	roleAnchorReminderInterval = 15
+	agyHookEntryName           = "iflyterm"
 )
 
 var (
-	hookConvIDCamelFallbackRe = regexp.MustCompile(`"conversationId"\s*:\s*"([^"\\]+)"`)
-	hookConvIDFallbackRe      = regexp.MustCompile(`"conversation_id"\s*:\s*"([^"\\]+)"`)
-	hookSessionIDFallbackRe   = regexp.MustCompile(`"session_id"\s*:\s*"([^"\\]+)"`)
+	hookConvIDCamelFallbackRe     = regexp.MustCompile(`"conversationId"\s*:\s*"([^"\\]+)"`)
+	hookConvIDFallbackRe          = regexp.MustCompile(`"conversation_id"\s*:\s*"([^"\\]+)"`)
+	hookSessionIDFallbackRe       = regexp.MustCompile(`"session_id"\s*:\s*"([^"\\]+)"`)
+	hookToolNameFallbackRe        = regexp.MustCompile(`"(?:tool_name|toolName)"\s*:\s*"([^"\\]+)"`)
+	hookTargetPathFallbackRe      = regexp.MustCompile(`"(?:TargetFile|target_file|file_path|filePath|Path|path|notebook_path|notebookPath|AbsolutePath|absolute_path)"\s*:\s*"((?:[^"\\]|\\.)+)"`)
+	hookAgentIDFallbackRe         = regexp.MustCompile(`"(?:agent_id|agentId)"\s*:\s*"([^"\\]+)"`)
+	hookTranscriptPathFallbackRe  = regexp.MustCompile(`"(?:transcript_path|transcriptPath)"\s*:\s*"((?:[^"\\]|\\.)+)"`)
+	hookCurrentPIDFn              = func() uint32 { return uint32(os.Getpid()) }
 )
 
 // runHookCLI installs, removes, or triggers Antigravity / Claude CLI lifecycle hooks.
@@ -161,8 +170,14 @@ type hookStdinInfo struct {
 	ParsedJSON       bool
 	Cwd              string
 	WorkspacePath    string
-	DetectedCLI      string // "agy" | "claude" | ""
-	NotificationType string // Claude Code Notification hook notification_type (e.g. "permission_prompt", "elicitation_dialog")
+	DetectedCLI      string   // "agy" | "claude" | ""
+	NotificationType string   // Claude Code Notification hook notification_type (e.g. "permission_prompt", "elicitation_dialog")
+	Source           string   // Claude Code SessionStart source (e.g. "startup", "resume", "clear", "compact")
+	ToolName         string   // PreToolUse tool_name / toolName
+	ToolTargetPaths  []string // PreToolUse extracted target file paths
+	AgentID          string   // Claude Code subagent agent_id
+	AgentType        string   // Claude Code subagent agent_type
+	TranscriptPath   string   // Claude Code transcript_path
 }
 
 func resolveHookConvAndCLI(cliFlag, envAgyConvID string, info hookStdinInfo) (convID, cliKind string) {
@@ -242,7 +257,7 @@ func runHookNotify(args []string) int {
 		)
 	}
 
-	maybeEmitHookCollabContext(os.Stdout, cliKind, event, wtPID, convID, info)
+	maybeHandleHookOutput(os.Stdout, cliKind, event, stateRootDirReadOnly(), wtPID, convID, info, time.Now())
 	return 0
 }
 
@@ -268,18 +283,62 @@ func parseHookStdin(stdin *os.File) hookStdinInfo {
 	return parseHookStdinBytes(raw)
 }
 
+func extractToolTargetPathsFromInput(input map[string]any) []string {
+	if len(input) == 0 {
+		return nil
+	}
+	pathKeys := []string{
+		"TargetFile", "target_file",
+		"file_path", "filePath",
+		"Path", "path",
+		"notebook_path", "notebookPath",
+		"AbsolutePath", "absolute_path",
+		"Destination", "destination",
+	}
+	seen := make(map[string]bool)
+	var out []string
+	addPath := func(raw string) {
+		p := strings.TrimSpace(raw)
+		if p == "" || seen[p] {
+			return
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	for _, k := range pathKeys {
+		if v, ok := input[k]; ok {
+			if s, ok := v.(string); ok {
+				addPath(s)
+			}
+		}
+	}
+	return out
+}
+
 func parseHookStdinBytes(raw []byte) hookStdinInfo {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return hookStdinInfo{}
 	}
 	var payload struct {
-		ConversationIDCamel string   `json:"conversationId"`
-		ConversationIDSnake string   `json:"conversation_id"`
-		SessionID           string   `json:"session_id"`
-		InvocationNum       int      `json:"invocationNum"`
-		Cwd                 string   `json:"cwd"`
-		WorkspacePaths      []string `json:"workspacePaths"`
-		NotificationType    string   `json:"notification_type"`
+		ConversationIDCamel string         `json:"conversationId"`
+		ConversationIDSnake string         `json:"conversation_id"`
+		SessionID           string         `json:"session_id"`
+		InvocationNum       int            `json:"invocationNum"`
+		Cwd                 string         `json:"cwd"`
+		WorkspacePaths      []string       `json:"workspacePaths"`
+		NotificationType    string         `json:"notification_type"`
+		Source              string         `json:"source"`
+		ToolNameSnake       string         `json:"tool_name"`
+		ToolNameCamel       string         `json:"toolName"`
+		ToolInputSnake      map[string]any `json:"tool_input"`
+		ToolInputCamel      map[string]any `json:"toolInput"`
+		Arguments           map[string]any `json:"arguments"`
+		AgentIDSnake        string         `json:"agent_id"`
+		AgentIDCamel        string         `json:"agentId"`
+		AgentTypeSnake      string         `json:"agent_type"`
+		AgentTypeCamel      string         `json:"agentType"`
+		TranscriptPathSnake string         `json:"transcript_path"`
+		TranscriptPathCamel string         `json:"transcriptPath"`
 	}
 	if err := json.Unmarshal(raw, &payload); err == nil {
 		out := hookStdinInfo{
@@ -287,6 +346,33 @@ func parseHookStdinBytes(raw []byte) hookStdinInfo {
 			InvocationNum:    payload.InvocationNum,
 			Cwd:              strings.TrimSpace(payload.Cwd),
 			NotificationType: strings.TrimSpace(payload.NotificationType),
+			Source:           strings.TrimSpace(payload.Source),
+			AgentID:          strings.TrimSpace(payload.AgentIDSnake),
+			AgentType:        strings.TrimSpace(payload.AgentTypeSnake),
+			TranscriptPath:   strings.TrimSpace(payload.TranscriptPathSnake),
+		}
+		if out.AgentID == "" {
+			out.AgentID = strings.TrimSpace(payload.AgentIDCamel)
+		}
+		if out.AgentType == "" {
+			out.AgentType = strings.TrimSpace(payload.AgentTypeCamel)
+		}
+		if out.TranscriptPath == "" {
+			out.TranscriptPath = strings.TrimSpace(payload.TranscriptPathCamel)
+		}
+		if payload.ToolNameSnake != "" {
+			out.ToolName = strings.TrimSpace(payload.ToolNameSnake)
+		} else if payload.ToolNameCamel != "" {
+			out.ToolName = strings.TrimSpace(payload.ToolNameCamel)
+		}
+		if len(payload.ToolInputSnake) > 0 {
+			out.ToolTargetPaths = append(out.ToolTargetPaths, extractToolTargetPathsFromInput(payload.ToolInputSnake)...)
+		}
+		if len(payload.ToolInputCamel) > 0 {
+			out.ToolTargetPaths = append(out.ToolTargetPaths, extractToolTargetPathsFromInput(payload.ToolInputCamel)...)
+		}
+		if len(payload.Arguments) > 0 {
+			out.ToolTargetPaths = append(out.ToolTargetPaths, extractToolTargetPathsFromInput(payload.Arguments)...)
 		}
 		if len(payload.WorkspacePaths) > 0 {
 			out.WorkspacePath = strings.TrimSpace(payload.WorkspacePaths[0])
@@ -334,10 +420,43 @@ func parseHookStdinBytes(raw []byte) hookStdinInfo {
 	consider(hookConvIDCamelFallbackRe, "", "agy")
 	consider(hookConvIDFallbackRe, "", "")
 	consider(hookSessionIDFallbackRe, "claude:", "claude")
-	if best.pos >= 0 {
-		return hookStdinInfo{ConvID: best.val, DetectedCLI: best.cli}
+
+	metaScan := raw
+	if len(metaScan) > 4096 {
+		metaScan = metaScan[:4096]
 	}
-	return hookStdinInfo{}
+	var out hookStdinInfo
+	if best.pos >= 0 {
+		out.ConvID = best.val
+		out.DetectedCLI = best.cli
+	}
+	if m := hookToolNameFallbackRe.FindSubmatch(metaScan); len(m) == 2 {
+		out.ToolName = strings.TrimSpace(string(m[1]))
+	}
+	if m := hookAgentIDFallbackRe.FindSubmatch(metaScan); len(m) == 2 {
+		out.AgentID = strings.TrimSpace(string(m[1]))
+	}
+	if m := hookTranscriptPathFallbackRe.FindSubmatch(metaScan); len(m) == 2 {
+		var unquoted string
+		if json.Unmarshal([]byte(`"`+string(m[1])+`"`), &unquoted) == nil {
+			out.TranscriptPath = strings.TrimSpace(unquoted)
+		} else {
+			out.TranscriptPath = strings.TrimSpace(string(m[1]))
+		}
+	}
+	if matches := hookTargetPathFallbackRe.FindAllSubmatch(metaScan, 4); len(matches) > 0 {
+		for _, m := range matches {
+			if len(m) == 2 {
+				var unquoted string
+				if json.Unmarshal([]byte(`"`+string(m[1])+`"`), &unquoted) == nil {
+					if p := strings.TrimSpace(unquoted); p != "" {
+						out.ToolTargetPaths = append(out.ToolTargetPaths, p)
+					}
+				}
+			}
+		}
+	}
+	return out
 }
 
 // extractHookConvID keeps compatibility with existing unit tests and callers.
@@ -374,6 +493,9 @@ func buildWorkspacePeerNotice(peers []AgyTabSummary) string {
 		} else {
 			code = fmt.Sprintf("pid:%d", p.WTPID)
 		}
+		if p.Role != nil && strings.TrimSpace(p.Role.Badge) != "" {
+			code = fmt.Sprintf("%s [%s]", code, strings.TrimSpace(p.Role.Badge))
+		}
 		state := p.RunState
 		if state == "" {
 			state = "idle"
@@ -399,7 +521,11 @@ func buildPeerSetSignature(peers []AgyTabSummary) string {
 	}
 	parts := make([]string, 0, len(peers))
 	for _, p := range peers {
-		parts = append(parts, fmt.Sprintf("%d:%s", p.WTPID, strings.TrimSpace(p.ConversationID)))
+		entry := fmt.Sprintf("%d:%s", p.WTPID, strings.TrimSpace(p.ConversationID))
+		if p.Role != nil && strings.TrimSpace(p.Role.Badge) != "" {
+			entry += ":" + strings.TrimSpace(p.Role.RoleID) + ":" + strings.TrimSpace(p.Role.Badge)
+		}
+		parts = append(parts, entry)
 	}
 	return strings.Join(parts, "|")
 }
@@ -494,19 +620,460 @@ func writeHookInjectJSON(w io.Writer, cliKind, event, msg string) {
 	}
 }
 
+type roleInjectState struct {
+	InjectedRev      uint64 `json:"injected_rev"`
+	InjectedRoleID   string `json:"injected_role_id,omitempty"`
+	InjectedBadge    string `json:"injected_badge,omitempty"`
+	TurnsSinceInject int    `json:"turns_since_inject"`
+	CompactCount     int    `json:"compact_count"`
+	UpdatedAt        int64  `json:"updated_at"`
+}
+
+func roleInjectStateFilePath(stateDir, stateKey string) string {
+	sum := sha256.Sum256([]byte(stateKey))
+	return filepath.Join(stateDir, "role-inject-state", hex.EncodeToString(sum[:])+".json")
+}
+
+func loadAndPruneRoleInjectState(stateDir, stateKey string, now time.Time) (string, roleInjectState) {
+	dir := filepath.Join(stateDir, "role-inject-state")
+	if entries, err := os.ReadDir(dir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+				continue
+			}
+			if fi, err := e.Info(); err == nil && now.Sub(fi.ModTime()) > roleInjectStateMaxAge {
+				_ = os.Remove(filepath.Join(dir, e.Name()))
+			}
+		}
+	}
+	p := roleInjectStateFilePath(stateDir, stateKey)
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return p, roleInjectState{}
+	}
+	var st roleInjectState
+	if json.Unmarshal(raw, &st) != nil {
+		return p, roleInjectState{}
+	}
+	return p, st
+}
+
+func saveRoleInjectState(filePath string, st roleInjectState, now time.Time) {
+	if filePath == "" {
+		return
+	}
+	st.UpdatedAt = now.Unix()
+	if err := os.MkdirAll(filepath.Dir(filePath), 0700); err != nil {
+		return
+	}
+	raw, err := json.Marshal(st)
+	if err != nil {
+		return
+	}
+	_ = atomicWriteFile(filePath, raw)
+}
+
+func buildRoleFullPrompt(role SessionRole) string {
+	role = effectiveSessionRole(role)
+	var b strings.Builder
+	fmt.Fprintf(&b, "[iFlyTerm Session Role: %s (%s)]\n%s", role.Badge, role.RoleID, role.Prompt)
+	if strings.TrimSpace(role.ExtraConstraints) != "" {
+		b.WriteString("\n附加临时约束：\n")
+		b.WriteString(strings.TrimSpace(role.ExtraConstraints))
+	}
+	b.WriteString("\n")
+	b.WriteString(roleSelfManageGuidance)
+	return b.String()
+}
+
+func buildRoleAnchorReminder(role SessionRole) string {
+	return fmt.Sprintf("[iFlyTerm Role Reminder] 当前会话角色仍为【%s】（%s），请持续遵守既定角色职责与约束。", role.Badge, role.RoleID)
+}
+
+func buildRoleClearedNotice() string {
+	return "[iFlyTerm Session Role Cleared] 当前会话角色限制已解除，恢复为常规默认助手模式。"
+}
+
+func isAgyCompactTranscriptLine(line []byte) bool {
+	hasCheckpoint := bytes.Contains(line, []byte(`"CHECKPOINT"`))
+	hasSummary := bytes.Contains(line, []byte("<CONTEXT_SUMMARY>"))
+	if !hasCheckpoint && !hasSummary {
+		return false
+	}
+	var st struct {
+		Type    string `json:"type"`
+		Source  string `json:"source"`
+		Content string `json:"content"`
+	}
+	if json.Unmarshal(line, &st) != nil {
+		return false
+	}
+	if st.Type == "CHECKPOINT" {
+		return true
+	}
+	return st.Type == "USER_INPUT" && st.Source == "USER_EXPLICIT" && strings.Contains(st.Content, "<CONTEXT_SUMMARY>")
+}
+
+func countAgyContextSummaries(convID string) int {
+	prov, _ := splitConvID(convID)
+	if !isValidConvID(convID) || !isAgyFamilyProvider(prov) {
+		return 0
+	}
+	tp := agyTranscriptPathForConvID(convID)
+	f, err := os.Open(tp)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+
+	reader := bufio.NewReaderSize(f, 32*1024)
+	count := 0
+	for {
+		line, rerr := reader.ReadBytes('\n')
+		if len(line) > 0 && isAgyCompactTranscriptLine(bytes.TrimSpace(line)) {
+			count++
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	return count
+}
+
+// isSubagentHookInvocation strictly identifies background subagents, /btw side branches,
+// and non-interactive child CLI invocations so they NEVER inherit parent session roles or guard_write.
+func isSubagentHookInvocation(cliKind, convID string, info hookStdinInfo) bool {
+	if strings.TrimSpace(info.AgentID) != "" || strings.TrimSpace(info.AgentType) != "" {
+		return true
+	}
+	if tp := strings.TrimSpace(info.TranscriptPath); tp != "" {
+		norm := strings.ToLower(strings.ReplaceAll(tp, "\\", "/"))
+		if strings.Contains(norm, "/subagents/") {
+			return true
+		}
+	}
+	if isValidConvID(convID) && isSubagentTranscript(convID) {
+		return true
+	}
+	prov := ""
+	if isValidConvID(convID) {
+		prov, _ = splitConvID(convID)
+	} else if cliKind == "claude" {
+		prov = providerClaude
+	} else if cliKind == "agy" {
+		prov = providerAgy
+	}
+	if curPID := hookCurrentPIDFn(); curPID != 0 {
+		_, agentPID := resolveHookAncestorsFn(curPID)
+		if agentPID != 0 && isHookAgentNonInteractiveFn(prov, agentPID) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveHookSessionRole reads <stateDir>/agy-roles.json directly (<1ms, zero HTTP RTT)
+// while enforcing strict subagent isolation and verified main-session PID fallback.
+func resolveHookSessionRole(stateDir, cliKind, convID string, wtPID uint32, info hookStdinInfo) (*SessionRole, string, bool) {
+	if isSubagentHookInvocation(cliKind, convID, info) {
+		return nil, "", true
+	}
+	stateKey := queueSessionKey(convID, wtPID)
+	if stateKey == "" {
+		return nil, "", false
+	}
+	if strings.TrimSpace(stateDir) == "" {
+		return nil, stateKey, false
+	}
+	rolesMap := loadRolesSnapshotFromFile(filepath.Join(stateDir, "agy-roles.json"))
+	if len(rolesMap) == 0 {
+		return nil, stateKey, false
+	}
+
+	if isValidConvID(convID) {
+		convKey := queueSessionKey(convID, 0)
+		if r, ok := rolesMap[convKey]; ok {
+			eff := effectiveSessionRole(r)
+			return &eff, convKey, false
+		}
+		if wtPID > 0 {
+			// Only fall back to pid:<wtPID> if this convID is confirmed to be the tab's bound main
+			// conversation (or the tab is cleared/unbound awaiting its first main conversation).
+			if b, hasBind := loadBindingForWTFromFile(filepath.Join(stateDir, "agy-bindings.json"), wtPID); hasBind {
+				if !b.Cleared && isValidConvID(b.ConversationID) && b.ConversationID != convID {
+					return nil, convKey, false
+				}
+			}
+			if r, ok := rolesMap[queueSessionKey("", wtPID)]; ok {
+				eff := effectiveSessionRole(r)
+				return &eff, convKey, false
+			}
+		}
+		return nil, convKey, false
+	}
+
+	if wtPID > 0 {
+		pidKey := queueSessionKey("", wtPID)
+		if r, ok := rolesMap[pidKey]; ok {
+			eff := effectiveSessionRole(r)
+			return &eff, pidKey, false
+		}
+		return nil, pidKey, false
+	}
+	return nil, stateKey, false
+}
+
+func evaluateHookRoleInjection(stateDir, cliKind, event string, wtPID uint32, convID string, info hookStdinInfo, now time.Time) string {
+	if cliKind != "agy" && cliKind != "claude" {
+		return ""
+	}
+	evLower := strings.ToLower(strings.TrimSpace(event))
+	isStart := evLower == "sessionstart" || evLower == "session_start"
+	switch evLower {
+	case "sessionstart", "session_start":
+	case "preinvocation":
+		if cliKind != "agy" || !info.ParsedJSON || info.InvocationNum != 0 {
+			return ""
+		}
+	case "userpromptsubmit":
+		if cliKind != "claude" {
+			return ""
+		}
+	default:
+		return ""
+	}
+
+	role, stateKey, isSub := resolveHookSessionRole(stateDir, cliKind, convID, wtPID, info)
+	if isSub || stateKey == "" || strings.TrimSpace(stateDir) == "" {
+		return ""
+	}
+	statePath, prev := loadAndPruneRoleInjectState(stateDir, stateKey, now)
+	curCompact := 0
+	if cliKind == "agy" && isValidConvID(convID) {
+		curCompact = countAgyContextSummaries(convID)
+	}
+
+	if isStart {
+		if role == nil {
+			if prev.InjectedRev > 0 {
+				saveRoleInjectState(statePath, roleInjectState{CompactCount: curCompact}, now)
+			}
+			return ""
+		}
+		saveRoleInjectState(statePath, roleInjectState{
+			InjectedRev:      role.Rev,
+			InjectedRoleID:   role.RoleID,
+			InjectedBadge:    role.Badge,
+			TurnsSinceInject: 0,
+			CompactCount:     curCompact,
+		}, now)
+		return buildRoleFullPrompt(*role)
+	}
+
+	// PreInvocation(0) / UserPromptSubmit incremental injection (0 extra tokens on normal turns).
+	if role == nil {
+		if prev.InjectedRev > 0 {
+			saveRoleInjectState(statePath, roleInjectState{CompactCount: curCompact}, now)
+			return buildRoleClearedNotice()
+		}
+		return ""
+	}
+
+	needFull := prev.InjectedRev != role.Rev || (cliKind == "agy" && curCompact > prev.CompactCount)
+	if needFull {
+		saveRoleInjectState(statePath, roleInjectState{
+			InjectedRev:      role.Rev,
+			InjectedRoleID:   role.RoleID,
+			InjectedBadge:    role.Badge,
+			TurnsSinceInject: 0,
+			CompactCount:     curCompact,
+		}, now)
+		return buildRoleFullPrompt(*role)
+	}
+
+	nextTurns := prev.TurnsSinceInject + 1
+	if nextTurns >= roleAnchorReminderInterval {
+		saveRoleInjectState(statePath, roleInjectState{
+			InjectedRev:      role.Rev,
+			InjectedRoleID:   role.RoleID,
+			InjectedBadge:    role.Badge,
+			TurnsSinceInject: 0,
+			CompactCount:     curCompact,
+		}, now)
+		return buildRoleAnchorReminder(*role)
+	}
+
+	saveRoleInjectState(statePath, roleInjectState{
+		InjectedRev:      role.Rev,
+		InjectedRoleID:   role.RoleID,
+		InjectedBadge:    role.Badge,
+		TurnsSinceInject: nextTurns,
+		CompactCount:     curCompact,
+	}, now)
+	return ""
+}
+
+func isDeterministicCodeWriteTool(cliKind, toolName string) bool {
+	name := strings.TrimSpace(toolName)
+	if name == "" {
+		return false
+	}
+	if idx := strings.LastIndex(name, ":"); idx >= 0 {
+		name = name[idx+1:]
+	}
+	lower := strings.ToLower(name)
+	switch cliKind {
+	case "agy":
+		switch lower {
+		case "write_to_file", "replace_file_content", "multi_replace_file_content", "edit_file", "write_file":
+			return true
+		}
+	case "claude":
+		switch lower {
+		case "write", "edit", "multiedit", "notebookedit":
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeSlashCleanLower(p string) string {
+	s := strings.TrimSpace(p)
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "\\", "/")
+	// Handle Windows drive letter prefix cleanly before POSIX path.Clean.
+	prefix := ""
+	if len(s) >= 2 && s[1] == ':' && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) {
+		prefix = strings.ToLower(s[:2])
+		s = s[2:]
+	}
+	cleaned := path.Clean(s)
+	return strings.ToLower(prefix + cleaned)
+}
+
+func isSafeNonCodePath(rawPath string) bool {
+	norm := normalizeSlashCleanLower(rawPath)
+	if norm == "" {
+		return false
+	}
+	if idx := strings.Index(norm, "/.gemini/"); idx >= 0 {
+		rest := norm[idx+len("/.gemini"):]
+		if strings.Contains(rest, "/brain/") || strings.HasSuffix(rest, "/brain") {
+			return true
+		}
+	}
+	if strings.Contains(norm, "/scratch/") || strings.HasSuffix(norm, "/scratch") {
+		return true
+	}
+	if strings.HasPrefix(norm, "/tmp/") || norm == "/tmp" ||
+		strings.HasPrefix(norm, "/private/tmp/") || norm == "/private/tmp" ||
+		strings.Contains(norm, "/appdata/local/temp/") ||
+		(strings.HasPrefix(norm, "/var/folders/") && strings.Contains(norm, "/t/")) {
+		return true
+	}
+	if tmpDir := normalizeSlashCleanLower(os.TempDir()); tmpDir != "" && tmpDir != "/" {
+		if norm == tmpDir || strings.HasPrefix(norm, tmpDir+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func writeHookDenyJSON(w io.Writer, cliKind, reason string) {
+	if w == nil || strings.TrimSpace(reason) == "" {
+		return
+	}
+	switch cliKind {
+	case "agy":
+		out := map[string]any{
+			"decision": "deny",
+			"reason":   reason,
+		}
+		if b, err := json.Marshal(out); err == nil {
+			_, _ = w.Write(append(b, '\n'))
+		}
+	case "claude":
+		out := map[string]any{
+			"hookSpecificOutput": map[string]any{
+				"hookEventName":            "PreToolUse",
+				"permissionDecision":       "deny",
+				"permissionDecisionReason": reason,
+			},
+		}
+		if b, err := json.Marshal(out); err == nil {
+			_, _ = w.Write(append(b, '\n'))
+		}
+	}
+}
+
+// maybeEnforceHookWriteGuardForDir enforces optional guard_write protection on PreToolUse.
+// When allowed, stdout MUST remain strictly empty (0 bytes).
+func maybeEnforceHookWriteGuardForDir(w io.Writer, cliKind, event, stateDir string, wtPID uint32, convID string, info hookStdinInfo) bool {
+	if (cliKind != "agy" && cliKind != "claude") || !strings.EqualFold(strings.TrimSpace(event), "pretooluse") {
+		return false
+	}
+	if !isDeterministicCodeWriteTool(cliKind, info.ToolName) {
+		return false
+	}
+	role, _, isSub := resolveHookSessionRole(stateDir, cliKind, convID, wtPID, info)
+	if isSub || role == nil {
+		return false
+	}
+	if role.Enforcement != roleEnforcementGuard || !roleSupportsGuardWrite(role.RoleID) {
+		return false
+	}
+	// Automatically allow non-code safe directories (.gemini/.../brain/, /scratch/, temp dirs)
+	// ONLY when the hook JSON stdin was parsed cleanly (fail-closed on truncated >256KB payloads).
+	if info.ParsedJSON && len(info.ToolTargetPaths) > 0 {
+		allSafe := true
+		for _, p := range info.ToolTargetPaths {
+			if !isSafeNonCodePath(p) {
+				allSafe = false
+				break
+			}
+		}
+		if allSafe {
+			return false
+		}
+	}
+	reason := fmt.Sprintf("当前会话角色为【%s】（写保护已开启），请委派子 Agent 修改代码，或在 iFlyTerm 顶栏调整角色/关闭写保护。", role.Badge)
+	writeHookDenyJSON(w, cliKind, reason)
+	return true
+}
+
+func maybeHandleHookOutput(w io.Writer, cliKind, event, stateDir string, wtPID uint32, convID string, info hookStdinInfo, now time.Time) {
+	if strings.EqualFold(strings.TrimSpace(event), "pretooluse") {
+		maybeEnforceHookWriteGuardForDir(w, cliKind, event, stateDir, wtPID, convID, info)
+		return
+	}
+	maybeEmitHookContextForDir(w, cliKind, event, stateDir, wtPID, convID, info, now)
+}
+
 func maybeEmitHookCollabContext(w io.Writer, cliKind, event string, wtPID uint32, convID string, info hookStdinInfo) {
-	if wtPID == 0 || (cliKind != "agy" && cliKind != "claude") {
+	maybeEmitHookContextForDir(w, cliKind, event, stateRootDirReadOnly(), wtPID, convID, info, time.Now())
+}
+
+func maybeEmitHookContextForDir(w io.Writer, cliKind, event, stateDir string, wtPID uint32, convID string, info hookStdinInfo, now time.Time) {
+	if cliKind != "agy" && cliKind != "claude" {
 		return
 	}
-	if strings.TrimSpace(os.Getenv("IFLYTERM_COLLAB_PROMPT")) == "0" {
-		return
-	}
+	collabEnabled := wtPID != 0 && strings.TrimSpace(os.Getenv("IFLYTERM_COLLAB_PROMPT")) != "0"
 	evLower := strings.ToLower(strings.TrimSpace(event))
 	switch evLower {
 	case "sessionstart", "session_start":
-		// Pure local static context injection: zero network calls on startup.
-		msg := buildCollabSessionStartPrompt(wtPID, peerShortCode(convID))
-		writeHookInjectJSON(w, cliKind, "SessionStart", msg)
+		// Pure local context injection: zero network calls on startup.
+		var msgs []string
+		if collabEnabled {
+			msgs = append(msgs, buildCollabSessionStartPrompt(wtPID, peerShortCode(convID)))
+		}
+		if roleMsg := evaluateHookRoleInjection(stateDir, cliKind, event, wtPID, convID, info, now); roleMsg != "" {
+			msgs = append(msgs, roleMsg)
+		}
+		if len(msgs) > 0 {
+			writeHookInjectJSON(w, cliKind, "SessionStart", strings.Join(msgs, "\n\n"))
+		}
 		return
 
 	case "preinvocation":
@@ -522,6 +1089,21 @@ func maybeEmitHookCollabContext(w io.Writer, cliKind, event string, wtPID uint32
 		return
 	}
 
+	var msgs []string
+	if roleMsg := evaluateHookRoleInjection(stateDir, cliKind, event, wtPID, convID, info, now); roleMsg != "" {
+		msgs = append(msgs, roleMsg)
+	}
+	if collabEnabled {
+		if peerMsg := computeWorkspacePeerNoticeForHook(stateDir, wtPID, convID, info, now); peerMsg != "" {
+			msgs = append(msgs, peerMsg)
+		}
+	}
+	if len(msgs) > 0 {
+		writeHookInjectJSON(w, cliKind, event, strings.Join(msgs, "\n\n"))
+	}
+}
+
+func computeWorkspacePeerNoticeForHook(stateDir string, wtPID uint32, convID string, info hookStdinInfo, now time.Time) string {
 	workDir := info.Cwd
 	if workDir == "" {
 		workDir = info.WorkspacePath
@@ -531,18 +1113,41 @@ func maybeEmitHookCollabContext(w io.Writer, cliKind, event string, wtPID uint32
 	}
 	worktreeRoot := findGitWorktreeRoot(workDir)
 	if worktreeRoot == "" {
-		return
+		return ""
 	}
 	webInfo, ok := discoverLocalWebInfo()
 	if !ok {
-		return
+		return ""
 	}
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", webInfo.Port)
 	tabs, err := fetchPeerTabs(baseURL, webInfo.Token, true, hookPeerQueryTimeout)
 	if err != nil {
-		return
+		return ""
 	}
-	emitWorkspacePeerNoticeIfChanged(w, cliKind, event, stateRootDir(), worktreeRoot, wtPID, convID, tabs, time.Now())
+	return workspacePeerNoticeIfChanged(stateDir, worktreeRoot, wtPID, convID, tabs, now)
+}
+
+func workspacePeerNoticeIfChanged(
+	stateDir, worktreeRoot string,
+	wtPID uint32,
+	convID string,
+	tabs []AgyTabSummary,
+	now time.Time,
+) string {
+	peers := filterSameWorktreePeers(tabs, worktreeRoot, wtPID, convID)
+	sig := buildPeerSetSignature(peers)
+	statePath, prevSig := loadAndPruneCollabSignature(stateDir, convID, wtPID, now)
+	if len(peers) == 0 {
+		if prevSig != "" {
+			saveCollabSignature(statePath, "", now)
+		}
+		return ""
+	}
+	if sig == prevSig {
+		return ""
+	}
+	saveCollabSignature(statePath, sig, now)
+	return buildWorkspacePeerNotice(peers)
 }
 
 func emitWorkspacePeerNoticeIfChanged(
@@ -553,20 +1158,9 @@ func emitWorkspacePeerNoticeIfChanged(
 	tabs []AgyTabSummary,
 	now time.Time,
 ) {
-	peers := filterSameWorktreePeers(tabs, worktreeRoot, wtPID, convID)
-	sig := buildPeerSetSignature(peers)
-	statePath, prevSig := loadAndPruneCollabSignature(stateDir, convID, wtPID, now)
-	if len(peers) == 0 {
-		if prevSig != "" {
-			saveCollabSignature(statePath, "", now)
-		}
-		return
+	if msg := workspacePeerNoticeIfChanged(stateDir, worktreeRoot, wtPID, convID, tabs, now); msg != "" {
+		writeHookInjectJSON(w, cliKind, event, msg)
 	}
-	if sig == prevSig {
-		return
-	}
-	saveCollabSignature(statePath, sig, now)
-	writeHookInjectJSON(w, cliKind, event, buildWorkspacePeerNotice(peers))
 }
 
 func postHookNotification(endpoint, hookTok string, wtPID, agyPID uint32, convID, event string) error {

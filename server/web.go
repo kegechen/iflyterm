@@ -1184,6 +1184,10 @@ func runWebServer(args []string) (exitCode int) {
 			return
 		}
 		pidNum, _ := strconv.Atoi(r.URL.Query().Get("pid"))
+		if pidNum > 0 && isAStudioVirtualPID(uint32(pidNum)) {
+			http.Error(w, "AStudio remote sessions do not attach to a local PTY terminal", http.StatusBadRequest)
+			return
+		}
 		readOnly := r.URL.Query().Get("readonly") == "1"
 		noSnap := r.URL.Query().Get("nosnap") == "1"
 		snapKB, _ := strconv.Atoi(r.URL.Query().Get("snap_kb"))

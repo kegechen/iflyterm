@@ -892,8 +892,18 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 				}
 				s.mu.Unlock()
 			}()
-			mgr.recordTabInput(bpid)
-			sendErr = queueSendPromptFn(bpid, head.Text, false)
+			if prov, rawID := splitConvID(cid); prov == providerAStudio && mgr.astudio != nil {
+				sendText, roleCompatRev := maybePrependSendCompatRole(mgr.roles, providerAStudio, cid, bpid, head.Text)
+				sendCtx, sendCancel := context.WithTimeout(context.Background(), 30*time.Second)
+				_, sendErr = mgr.astudio.SendMessage(sendCtx, rawID, "", sendText)
+				sendCancel()
+				if sendErr == nil && roleCompatRev > 0 && mgr.roles != nil {
+					mgr.roles.MarkSendCompatInjected(cid, bpid, roleCompatRev)
+				}
+			} else {
+				mgr.recordTabInput(bpid)
+				sendErr = queueSendPromptFn(bpid, head.Text, false)
+			}
 		}()
 
 		if sendErr != nil {
@@ -938,7 +948,7 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 			continue
 		}
 
-		if isResetConversationCommand(head.Text) {
+		if prov, _ := splitConvID(cid); prov != providerAStudio && isResetConversationCommand(head.Text) {
 			mgr.markTabCleared(bpid)
 			s.ClearActivePrompt(cid, bpid)
 		} else {
@@ -1170,8 +1180,17 @@ func registerAgyQueueRoutes(mux *http.ServeMux, mgr *agyManager, queues *agyQueu
 						totalItems = len(parsed.items)
 					}
 				}
-				mgr.recordTabInput(bpid)
-				sendErr := queueSendPromptFn(bpid, promptText, true)
+				var sendErr error
+				if prov, rawID := splitConvID(cid); prov == providerAStudio && mgr.astudio != nil {
+					sendText, roleCompatRev := maybePrependSendCompatRole(mgr.roles, providerAStudio, cid, bpid, promptText)
+					_, sendErr = mgr.astudio.SendMessage(r.Context(), rawID, "", sendText)
+					if sendErr == nil && roleCompatRev > 0 && mgr.roles != nil {
+						mgr.roles.MarkSendCompatInjected(cid, bpid, roleCompatRev)
+					}
+				} else {
+					mgr.recordTabInput(bpid)
+					sendErr = queueSendPromptFn(bpid, promptText, true)
+				}
 				deliveredOrUncertain = sendErr == nil || errors.Is(sendErr, ErrBrokerAckTimeout)
 				if sendErr != nil {
 					if found && !errors.Is(sendErr, ErrBrokerAckTimeout) {
@@ -1180,7 +1199,7 @@ func registerAgyQueueRoutes(mux *http.ServeMux, mgr *agyManager, queues *agyQueu
 					http.Error(w, sendErr.Error(), http.StatusBadGateway)
 					return
 				}
-				if isResetConversationCommand(promptText) {
+				if prov, _ := splitConvID(cid); prov != providerAStudio && isResetConversationCommand(promptText) {
 					mgr.markTabCleared(bpid)
 					queues.ClearActivePrompt(cid, bpid)
 				} else {
