@@ -815,6 +815,10 @@ func newWebCheckAuth(token string, noAuth, allowLAN bool, allowedHosts map[strin
 			return false
 		}
 		if noAuth {
+			if r.URL.Path == codexDesktopQueueRoute {
+				http.Error(w, "Codex Desktop queue requires token authentication or a paired relay device", http.StatusUnauthorized)
+				return false
+			}
 			if !isAllowedHost(r.Host, allowedHosts) {
 				http.Error(w, "Forbidden: host not allowed in --no-auth mode (configure IFLYTERM_ALLOWED_HOSTS or enable token auth)", http.StatusForbidden)
 				return false
@@ -1508,6 +1512,7 @@ func runWebServer(args []string) (exitCode int) {
 	defer stopSignals()
 
 	agyMgr = registerAgyChatRoutes(rootCtx, mux, checkAuth, getCachedTitle)
+	registerCodexDesktopQueueRoute(mux, checkAuth)
 	startAutoUpdateLoop(rootCtx)
 
 	var addrs []string

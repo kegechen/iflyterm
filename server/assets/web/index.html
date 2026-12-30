@@ -127,10 +127,11 @@
     <footer class="chat-footer" id="chatFooter">
       <!-- 状态 1：离线历史恢复条 -->
       <div class="mode-bar hidden" id="barResume">
-        <div class="mode-bar-text">当前为历史对话（未绑定活跃终端），可恢复后继续对话</div>
+        <div class="mode-bar-text" id="resumeModeLabel">当前为历史对话（未绑定活跃终端），可恢复后继续对话</div>
         <div class="mode-bar-actions">
           <button type="button" class="btn-secondary" id="btnResumeCustom">自定义恢复</button>
           <button type="button" class="btn-primary" id="btnResumeNow">一键恢复对话</button>
+          <button type="button" class="btn-primary hidden" id="btnCodexDesktopQueue">发到 Codex Desktop</button>
         </div>
       </div>
 
