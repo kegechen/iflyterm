@@ -1,6 +1,5 @@
 import { pasteboard } from '@kit.BasicServicesKit';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
-import { promptAction } from '@kit.ArkUI';
 import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { webview } from '@kit.ArkWeb';
 import { AppController } from '../core/AppController';
@@ -96,10 +95,6 @@ struct Index {
     try {
       this.getUIContext().getPromptAction().showToast({ message: msg, duration: 2500 });
     } catch (_) {
-      try {
-        promptAction.showToast({ message: msg, duration: 2500 });
-      } catch (_) {
-      }
     }
   }
 
@@ -523,10 +518,11 @@ struct Index {
     Row() {
       // Host selector pill
       Row() {
-        Circle()
+        Row()
           .width(9)
           .height(9)
-          .fill(this.statusDotColor())
+          .borderRadius(5)
+          .backgroundColor(this.statusDotColor())
           .margin({ right: 8 })
         Column() {
           Text(this.activeHost ? this.activeHost.name : 'iFlyTerm')
@@ -629,19 +625,22 @@ struct Index {
         })
 
       Row() {
-        PasteButton({ text: PasteDescription.PASTE })
-          .height(42)
-          .layoutWeight(1)
-          .backgroundColor('#1E293B')
-          .fontColor('#E2E8F0')
-          .borderRadius(10)
-          .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
-            if (result === PasteButtonOnClickResult.SUCCESS) {
-              this.readClipboardAndHandle(false);
-            } else {
-              this.activeModal = 'pair_input';
-            }
-          })
+        Row() {
+          PasteButton({ text: PasteDescription.PASTE })
+            .width('100%')
+            .height(42)
+            .backgroundColor('#1E293B')
+            .fontColor('#E2E8F0')
+            .borderRadius(10)
+            .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
+              if (result === PasteButtonOnClickResult.SUCCESS) {
+                this.readClipboardAndHandle(false);
+              } else {
+                this.activeModal = 'pair_input';
+              }
+            })
+        }
+        .layoutWeight(1)
 
         Button('手动输入链接')
           .height(42)

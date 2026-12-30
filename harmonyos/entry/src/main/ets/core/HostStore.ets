@@ -169,7 +169,9 @@ class HostStoreImpl {
     try {
       this.pref.putSync(KEY_HOSTS_V1, JSON.stringify(items));
       this.pref.putSync(KEY_ACTIVE_HOST_ID, this.activeId);
-      this.pref.flushSync();
+      this.pref.flush().catch((e: Object) => {
+        DiagLogStore.log('HostStore', `flush failed: ${String(e)}`);
+      });
     } catch (e) {
       DiagLogStore.log('HostStore', `persist failed: ${String(e)}`);
     }
@@ -336,30 +338,44 @@ class HostStoreImpl {
     if (!this.pref) {
       return 'auto';
     }
-    return this.pref.getSync(KEY_P2P_MODE, 'auto') as string;
+    try {
+      return this.pref.getSync(KEY_P2P_MODE, 'auto') as string;
+    } catch (_) {
+      return 'auto';
+    }
   }
 
   setP2PMode(mode: string): void {
     if (!this.pref) {
       return;
     }
-    this.pref.putSync(KEY_P2P_MODE, mode);
-    this.pref.flushSync();
+    try {
+      this.pref.putSync(KEY_P2P_MODE, mode);
+      this.pref.flush().catch((_: Object) => {});
+    } catch (_) {
+    }
   }
 
   getTermShortcutBarVisible(): boolean {
     if (!this.pref) {
       return true;
     }
-    return this.pref.getSync(KEY_TERM_SHORTCUT_BAR, true) as boolean;
+    try {
+      return this.pref.getSync(KEY_TERM_SHORTCUT_BAR, true) as boolean;
+    } catch (_) {
+      return true;
+    }
   }
 
   setTermShortcutBarVisible(visible: boolean): void {
     if (!this.pref) {
       return;
     }
-    this.pref.putSync(KEY_TERM_SHORTCUT_BAR, visible);
-    this.pref.flushSync();
+    try {
+      this.pref.putSync(KEY_TERM_SHORTCUT_BAR, visible);
+      this.pref.flush().catch((_: Object) => {});
+    } catch (_) {
+    }
   }
 }
 
