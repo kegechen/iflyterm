@@ -138,12 +138,20 @@ func TestAStudioWechatLoginAndMockCrossDispatchE2E(t *testing.T) {
 			})
 			return
 		case "/v1/astudio-cross-dispatch/devices/register":
+			if r.Header.Get("Origin") == "" || r.Header.Get("Referer") == "" {
+				http.Error(w, "403 Forbidden", http.StatusForbidden)
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"code": 0,
 				"data": map[string]any{"device_id": "device-visitor-01"},
 			})
 			return
 		case "/v1/astudio-cross-dispatch/devices/query":
+			if r.Header.Get("Origin") == "" || r.Header.Get("Referer") == "" {
+				http.Error(w, "403 Forbidden", http.StatusForbidden)
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"code": 0,
 				"data": map[string]any{
@@ -161,12 +169,20 @@ func TestAStudioWechatLoginAndMockCrossDispatchE2E(t *testing.T) {
 			})
 			return
 		case "/v1/astudio-lb/route-tokens":
+			if r.Header.Get("Origin") == "" || r.Header.Get("Referer") == "" {
+				http.Error(w, "403 Forbidden", http.StatusForbidden)
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"code": 0,
 				"data": map[string]any{"route_token": "rt-001"},
 			})
 			return
 		case "/v1/astudio-cross-dispatch/channel":
+			if r.Header.Get("Origin") == "" {
+				http.Error(w, "403 Forbidden", http.StatusForbidden)
+				return
+			}
 			q := r.URL.Query()
 			if q.Get("role") != "visitor" || q.Get("target_device_id") != "device-desktop-01" || q.Get("route_token") != "rt-001" {
 				http.Error(w, "bad ws query", http.StatusBadRequest)

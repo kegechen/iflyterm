@@ -4482,18 +4482,145 @@ function openAStudioModal() {
             + (st.signed_in ? '<button type="button" class="btn-secondary" id="btnAStudioLogout">退出账号</button>' : '')
             + '</div>';
 
+          let savedTargetId = (st.target_device_id || '').trim();
+          let qrActive = false;
+          let bindSeq = 0;
+
+          const startWechatQrLogin = async () => {
+            stopPoll();
+            const seq = pollSeq;
+            qrActive = true;
+            const qrBtnEl = $('btnAStudioQr');
+            if (qrBtnEl) qrBtnEl.disabled = true;
+            const qrBox = $('astudioQrBox');
+            if (qrBox) {
+              qrBox.innerHTML = '<div class="empty-hint" style="padding:8px">正在生成微信登录二维码...</div>';
+            }
+            try {
+              const pendingRaw = ($('astudioTargetInput')?.value || '').trim();
+              if (pendingRaw && pendingRaw !== savedTargetId) {
+                const myBindSeq = ++bindSeq;
+                try {
+                  const selRes = await selectAStudioDevice({ remoteUrl: pendingRaw });
+                  if (closed || seq !== pollSeq) return;
+                  if (myBindSeq === bindSeq && selRes && selRes.target_device_id) {
+                    savedTargetId = selRes.target_device_id;
+                    const inp = $('astudioTargetInput');
+                    if (inp && inp.value.trim() === pendingRaw) inp.value = savedTargetId;
+                  }
+                } catch (bindErr) {
+                  if (!closed && seq === pollSeq && myBindSeq === bindSeq) {
+                    showToast('目标设备未生效：' + bindErr.message);
+                  }
+                }
+              }
+              const qr = await createAStudioWechatQR();
+              if (closed || seq !== pollSeq) return;
+              const liveQrBox = $('astudioQrBox');
+              if (!liveQrBox) {
+                qrActive = false;
+                return;
+              }
+              const imgHtml = qr.image_data_url
+                ? '<img src="' + escapeHtml(qr.image_data_url) + '" alt="微信扫码登录" style="width:180px;height:180px;border-radius:8px;background:#fff;padding:6px;display:inline-block">'
+                : '<a href="' + escapeHtml(qr.image_url) + '" target="_blank" rel="noopener noreferrer">点击打开微信扫码二维码</a>';
+              const fallbackLink = qr.image_data_url && qr.image_url
+                ? '<div style="margin-top:4px"><a href="' + escapeHtml(qr.image_url) + '" target="_blank" rel="noopener noreferrer" style="font-size:12px;opacity:.75">若二维码未显示，点此新窗口打开</a></div>'
+                : '';
+              liveQrBox.innerHTML = '<div style="text-align:center">' + imgHtml + fallbackLink
+                + '<div id="astudioQrHint" style="font-size:12px;opacity:.8;margin-top:6px">请使用微信扫码确认登录（60秒内有效）</div>'
+                + '<div id="astudioAccChoices" style="margin-top:8px"></div></div>';
+
+              const deadline = Date.now() + Number(qr.expires_in_ms || 60000);
+              const doPoll = async (accountId = '') => {
+                if (closed || seq !== pollSeq) return;
+                if (!accountId && Date.now() > deadline) {
+                  qrActive = false;
+                  const h = $('astudioQrHint');
+                  if (h) h.textContent = '二维码已过期，请重新点击获取';
+                  return;
+                }
+                try {
+                  const pr = await pollAStudioWechatQR(qr.fd, accountId);
+                  if (closed || seq !== pollSeq) return;
+                  if (pr.status === 'pending') {
+                    pollTimer = setTimeout(() => doPoll(''), 2000);
+                  } else if (pr.status === 'unbound') {
+                    qrActive = false;
+                    const h = $('astudioQrHint');
+                    if (h) h.textContent = '该微信尚未绑定 Astron 账号，请先在 AStudio 中绑定。';
+                  } else if (pr.status === 'select_account' && Array.isArray(pr.accounts)) {
+                    const h = $('astudioQrHint');
+                    if (h) h.textContent = '扫码成功，请选择要登录的 Astron 账号：';
+                    const box = $('astudioAccChoices');
+                    if (box) {
+                      box.innerHTML = pr.accounts.map(a => '<button type="button" class="btn-secondary" style="margin:4px" data-astudio-acc="' + escapeHtml(a.account_id) + '">'
+                        + escapeHtml(a.username || a.account_id) + '</button>').join('');
+                      box.querySelectorAll('[data-astudio-acc]').forEach(ab => {
+                        ab.onclick = () => {
+                          box.querySelectorAll('[data-astudio-acc]').forEach(b => { b.disabled = true; });
+                          doPoll(ab.dataset.astudioAcc);
+                        };
+                      });
+                    }
+                  } else if (pr.status === 'authenticated') {
+                    qrActive = false;
+                    showToast('AStudio 微信扫码登录成功');
+                    await renderStatus(true);
+                    await refreshConversationsList(false);
+                  } else {
+                    qrActive = false;
+                  }
+                } catch (perr) {
+                  if (closed || seq !== pollSeq) return;
+                  qrActive = false;
+                  const h = $('astudioQrHint');
+                  if (h) h.textContent = '登录轮询失败：' + perr.message;
+                }
+              };
+              pollTimer = setTimeout(() => doPoll(''), 2000);
+            } catch (err) {
+              if (closed || seq !== pollSeq) return;
+              qrActive = false;
+              const liveQrBox = $('astudioQrBox');
+              if (liveQrBox) {
+                liveQrBox.innerHTML = '<div style="color:#dc2626;font-size:12px">获取二维码失败：' + escapeHtml(err.message) + '</div>';
+              }
+            } finally {
+              if (!closed && seq === pollSeq) {
+                const liveBtn = $('btnAStudioQr');
+                if (liveBtn) liveBtn.disabled = false;
+              }
+            }
+          };
+
           const saveBtn = $('btnAStudioSaveTarget');
           if (saveBtn) {
             saveBtn.onclick = async () => {
               const raw = ($('astudioTargetInput')?.value || '').trim();
               if (!raw) { showToast('请输入远控链接或设备 ID'); return; }
+              const myBindSeq = ++bindSeq;
+              saveBtn.disabled = true;
               try {
-                await selectAStudioDevice({ remoteUrl: raw });
+                const res = await selectAStudioDevice({ remoteUrl: raw });
+                if (closed || myRenderSeq !== renderSeq) return;
+                if (myBindSeq === bindSeq) {
+                  savedTargetId = (res && res.target_device_id) || savedTargetId;
+                  const inp = $('astudioTargetInput');
+                  if (inp && savedTargetId && inp.value.trim() === raw) inp.value = savedTargetId;
+                }
                 showToast('已更新目标 AStudio 设备');
-                await renderStatus(true);
-                await refreshConversationsList(false);
+                if (st.signed_in) {
+                  await renderStatus(true);
+                  await refreshConversationsList(false);
+                } else if (!qrActive) {
+                  startWechatQrLogin();
+                }
               } catch (err) {
+                if (closed || myRenderSeq !== renderSeq) return;
                 showToast('绑定失败：' + err.message);
+              } finally {
+                if (!closed && myRenderSeq === renderSeq) saveBtn.disabled = false;
               }
             };
           }
@@ -4577,69 +4704,7 @@ function openAStudioModal() {
 
           const qrBtn = $('btnAStudioQr');
           if (qrBtn) {
-            qrBtn.onclick = async () => {
-              stopPoll();
-              const seq = pollSeq;
-              const qrBox = $('astudioQrBox');
-              if (!qrBox) return;
-              qrBox.innerHTML = '<div class="empty-hint" style="padding:8px">正在生成微信登录二维码...</div>';
-              try {
-                const qr = await createAStudioWechatQR();
-                if (closed || seq !== pollSeq) return;
-                const imgHtml = qr.image_data_url
-                  ? '<img src="' + escapeHtml(qr.image_data_url) + '" alt="微信扫码登录" style="width:180px;height:180px;border-radius:8px;background:#fff;padding:6px">'
-                  : '<a href="' + escapeHtml(qr.image_url) + '" target="_blank" rel="noopener">点击打开微信扫码二维码</a>';
-                qrBox.innerHTML = '<div style="text-align:center">' + imgHtml
-                  + '<div id="astudioQrHint" style="font-size:12px;opacity:.8;margin-top:6px">请使用微信扫码确认登录（60秒内有效）</div>'
-                  + '<div id="astudioAccChoices" style="margin-top:8px"></div></div>';
-
-                const deadline = Date.now() + Number(qr.expires_in_ms || 60000);
-                const doPoll = async (accountId = '') => {
-                  if (closed || seq !== pollSeq) return;
-                  if (!accountId && Date.now() > deadline) {
-                    const h = $('astudioQrHint');
-                    if (h) h.textContent = '二维码已过期，请重新点击获取';
-                    return;
-                  }
-                  try {
-                    const pr = await pollAStudioWechatQR(qr.fd, accountId);
-                    if (closed || seq !== pollSeq) return;
-                    if (pr.status === 'pending') {
-                      pollTimer = setTimeout(() => doPoll(''), 2000);
-                    } else if (pr.status === 'unbound') {
-                      const h = $('astudioQrHint');
-                      if (h) h.textContent = '该微信尚未绑定 Astron 账号，请先在 AStudio 中绑定。';
-                    } else if (pr.status === 'select_account' && Array.isArray(pr.accounts)) {
-                      const h = $('astudioQrHint');
-                      if (h) h.textContent = '扫码成功，请选择要登录的 Astron 账号：';
-                      const box = $('astudioAccChoices');
-                      if (box) {
-                        box.innerHTML = pr.accounts.map(a => '<button type="button" class="btn-secondary" style="margin:4px" data-astudio-acc="' + escapeHtml(a.account_id) + '">'
-                          + escapeHtml(a.username || a.account_id) + '</button>').join('');
-                        box.querySelectorAll('[data-astudio-acc]').forEach(ab => {
-                          ab.onclick = () => {
-                            box.querySelectorAll('[data-astudio-acc]').forEach(b => { b.disabled = true; });
-                            doPoll(ab.dataset.astudioAcc);
-                          };
-                        });
-                      }
-                    } else if (pr.status === 'authenticated') {
-                      showToast('AStudio 微信扫码登录成功');
-                      await renderStatus(true);
-                      await refreshConversationsList(false);
-                    }
-                  } catch (perr) {
-                    if (closed || seq !== pollSeq) return;
-                    const h = $('astudioQrHint');
-                    if (h) h.textContent = '登录轮询失败：' + perr.message;
-                  }
-                };
-                pollTimer = setTimeout(() => doPoll(''), 2000);
-              } catch (err) {
-                if (closed || seq !== pollSeq) return;
-                qrBox.innerHTML = '<div style="color:#dc2626;font-size:12px">获取二维码失败：' + escapeHtml(err.message) + '</div>';
-              }
-            };
+            qrBtn.onclick = () => startWechatQrLogin();
           }
         } catch (err) {
           if (closed || myRenderSeq !== renderSeq) return;

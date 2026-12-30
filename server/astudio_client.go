@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -238,6 +240,24 @@ type astudioWSClient struct {
 	done    chan struct{}
 }
 
+func astudioOriginForURL(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u == nil || u.Host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "wss":
+		scheme = "https"
+	case "ws":
+		scheme = "http"
+	case "http", "https":
+	default:
+		return ""
+	}
+	return scheme + "://" + u.Host
+}
+
 func dialAStudioWSClient(
 	ctx context.Context,
 	wsURL string,
@@ -248,7 +268,17 @@ func dialAStudioWSClient(
 	dialCtx, cancel := context.WithTimeout(ctx, astudioWSAdmitTimeout)
 	defer cancel()
 
-	conn, _, err := websocket.Dial(dialCtx, wsURL, nil)
+	var dialOpts *websocket.DialOptions
+	hdr := make(http.Header)
+	if origin := astudioOriginForURL(wsURL); origin != "" {
+		hdr.Set("Origin", origin)
+	}
+	hdr.Set("User-Agent", astudioDispatchUserAgent)
+	if len(hdr) > 0 {
+		dialOpts = &websocket.DialOptions{HTTPHeader: hdr}
+	}
+
+	conn, _, err := websocket.Dial(dialCtx, wsURL, dialOpts)
 	if err != nil {
 		return nil, false, sanitizeAStudioURLError("AStudio WS dial failed", err)
 	}

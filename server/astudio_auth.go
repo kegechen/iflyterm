@@ -26,6 +26,7 @@ const (
 	astudioDefaultWechatSSOBase   = "https://sso.xfyun.cn/"
 	astudioDefaultAuthBase        = "https://agent.xfyun.cn/xingchen-studio/"
 	astudioDefaultDispatchAPIBase = "https://astudio.xf-yun.com"
+	astudioDispatchUserAgent      = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 	astudioWechatQRAlphabet  = "ABCDEFGHJKMNPQRSTWXYZabcdefhijkmnprstwxyz2345678"
 	astudioWechatQRExpiresMs = 60_000
@@ -975,6 +976,11 @@ func (s *astudioAuthStore) postDispatchJSONOnce(ctx context.Context, path, beare
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+bearer)
+	req.Header.Set("User-Agent", astudioDispatchUserAgent)
+	if origin := astudioOriginForURL(s.dispatchAPIBase); origin != "" {
+		req.Header.Set("Origin", origin)
+		req.Header.Set("Referer", origin+"/")
+	}
 
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
