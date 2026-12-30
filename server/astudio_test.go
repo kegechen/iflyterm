@@ -1073,3 +1073,20 @@ func TestAStudioSettingsWireFlexibility(t *testing.T) {
 		t.Fatalf("round-trip mismatch: %+v", payload2.Models)
 	}
 }
+
+func TestAStudioLogoutClearsTargetDevice(t *testing.T) {
+	store := newAStudioAuthStore(filepath.Join(t.TempDir(), "astudio-auth.json"))
+	jwt := makeTestHS256JWT("u-logout", time.Now().Unix(), time.Now().Add(time.Hour).Unix())
+	if err := store.SetDirectBearer(jwt, "https://astudio.xf-yun.com/r/device-logout-test-01/"); err != nil {
+		t.Fatalf("SetDirectBearer failed: %v", err)
+	}
+	if !store.IsSignedIn() || store.TargetDeviceID() != "device-logout-test-01" {
+		t.Fatalf("expected signed in with target device, got signed=%v target=%q", store.IsSignedIn(), store.TargetDeviceID())
+	}
+	if err := store.Logout(); err != nil {
+		t.Fatalf("Logout failed: %v", err)
+	}
+	if store.IsSignedIn() || store.TargetDeviceID() != "" {
+		t.Fatalf("expected Logout to clear credentials and target device, got signed=%v target=%q", store.IsSignedIn(), store.TargetDeviceID())
+	}
+}
