@@ -196,10 +196,6 @@ class AgyApiClient(
             .build()
     }
 
-    private data class CachedSizeEntry(val bytes: Long, val expiresAtMs: Long)
-    private val fileSizeCache = java.util.concurrent.ConcurrentHashMap<String, CachedSizeEntry>()
-    private val inFlightFileSizes = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<Long>>()
-
     data class RemoteFileMeta(
         val bytes: Long = -1L,
         val etag: String = "",
