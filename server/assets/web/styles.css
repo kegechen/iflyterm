@@ -2945,6 +2945,9 @@ input[type="search"]::-webkit-search-decoration {
 .field-input:focus { border-color: var(--accent-blue); }
 .chip-row { display: flex; flex-wrap: wrap; gap: 6px; }
 .chip-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   padding: 4px 10px;
   border-radius: 999px;
   border: 1px solid var(--border-subtle);
@@ -2952,6 +2955,17 @@ input[type="search"]::-webkit-search-decoration {
   color: var(--text-primary);
   font-size: 12px;
   cursor: pointer;
+}
+.chip-prov-icon {
+  width: 14px;
+  height: 14px;
+  margin-right: 0;
+  vertical-align: middle;
+}
+.launch-section-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
 .chip-btn:hover, .chip-btn.active { border-color: var(--accent-blue); background: var(--bg-option-selected); color: var(--accent-blue); }
 .fs-list {
