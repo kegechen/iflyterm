@@ -432,6 +432,7 @@ type androidIfaceDTO struct {
 	Loop   bool     `json:"loop"`
 	Active bool     `json:"active"`
 	Addrs  []string `json:"addrs"`
+	DNS    []string `json:"dns,omitempty"`
 }
 
 func isCellularWWANInterface(name string) bool {

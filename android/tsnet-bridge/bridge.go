@@ -85,7 +85,12 @@ func appendDiagLog(cat, msg string) {
 }
 
 //export tsnet_logs_text
-func tsnet_logs_text() *C.char {
+func tsnet_logs_text() (ret *C.char) {
+	defer func() {
+		if r := recover(); r != nil {
+			ret = C.CString("")
+		}
+	}()
 	logMu.Lock()
 	joined := strings.Join(logLines, "\n")
 	logMu.Unlock()
@@ -94,6 +99,7 @@ func tsnet_logs_text() *C.char {
 
 //export tsnet_clear_logs
 func tsnet_clear_logs() {
+	defer func() { _ = recover() }()
 	logMu.Lock()
 	logLines = nil
 	logMu.Unlock()
@@ -171,6 +177,11 @@ func isTailscaleCGNAT(ip net.IP) bool {
 
 //export tsnet_update_interfaces
 func tsnet_update_interfaces(cJson *C.char) {
+	defer func() {
+		if r := recover(); r != nil {
+			appendDiagLog("panic", fmt.Sprintf("tsnet_update_interfaces panic: %v", r))
+		}
+	}()
 	raw := C.GoString(cJson)
 	if strings.TrimSpace(raw) == "" {
 		return
@@ -181,9 +192,13 @@ func tsnet_update_interfaces(cJson *C.char) {
 	}
 	out := make([]netmon.Interface, 0, len(dtos))
 	var keptNames, skippedNames []string
+	var dnsServers []string
 	defaultIf := ""
 	fallbackIf := ""
 	for i, d := range dtos {
+		if len(d.DNS) > 0 {
+			dnsServers = append(dnsServers, d.DNS...)
+		}
 		if isVirtualTunnelIface(d.Name) {
 			skippedNames = append(skippedNames, d.Name)
 			continue
@@ -256,6 +271,9 @@ func tsnet_update_interfaces(cJson *C.char) {
 	}
 	if defaultIf != "" {
 		updateDefaultRouteInterface(defaultIf)
+	}
+	if len(dnsServers) > 0 {
+		updateSystemDNS(dnsServers)
 	}
 	appendDiagLog("netmon", fmt.Sprintf("ifaces kept=%v skipped=%v defaultIf=%s", keptNames, skippedNames, defaultIf))
 	ifaceMu.Lock()
@@ -380,11 +398,21 @@ func pokeNetworkInternal(minInterval time.Duration, reason string) {
 
 //export tsnet_notify_network_change
 func tsnet_notify_network_change() {
+	defer func() {
+		if r := recover(); r != nil {
+			appendDiagLog("panic", fmt.Sprintf("tsnet_notify_network_change panic: %v", r))
+		}
+	}()
 	pokeNetworkInternal(1500*time.Millisecond, "available")
 }
 
 //export tsnet_notify_network_change_ex
 func tsnet_notify_network_change_ex(cReason *C.char) {
+	defer func() {
+		if r := recover(); r != nil {
+			appendDiagLog("panic", fmt.Sprintf("tsnet_notify_network_change_ex panic: %v", r))
+		}
+	}()
 	reason := strings.TrimSpace(C.GoString(cReason))
 	if reason == "" {
 		reason = "available"
@@ -393,7 +421,13 @@ func tsnet_notify_network_change_ex(cReason *C.char) {
 }
 
 //export tsnet_set_p2p_mode
-func tsnet_set_p2p_mode(mode *C.char) C.int {
+func tsnet_set_p2p_mode(mode *C.char) (ret C.int) {
+	defer func() {
+		if r := recover(); r != nil {
+			appendDiagLog("panic", fmt.Sprintf("tsnet_set_p2p_mode panic: %v", r))
+			ret = -1
+		}
+	}()
 	if mode == nil {
 		return -1
 	}
@@ -416,6 +450,11 @@ func tsnet_set_p2p_mode(mode *C.char) C.int {
 
 //export tsnet_set_foreground
 func tsnet_set_foreground(fg C.int) {
+	defer func() {
+		if r := recover(); r != nil {
+			appendDiagLog("panic", fmt.Sprintf("tsnet_set_foreground panic: %v", r))
+		}
+	}()
 	isFG := fg != 0
 	setDefaultForeground(isFG)
 	bridgeMu.Lock()
@@ -429,11 +468,21 @@ func tsnet_set_foreground(fg C.int) {
 
 //export relay_cancel_pair
 func relay_cancel_pair() {
+	defer func() {
+		if r := recover(); r != nil {
+			appendDiagLog("panic", fmt.Sprintf("relay_cancel_pair panic: %v", r))
+		}
+	}()
 	cancelActivePair()
 }
 
 //export tsnet_stop
 func tsnet_stop() {
+	defer func() {
+		if r := recover(); r != nil {
+			appendDiagLog("panic", fmt.Sprintf("tsnet_stop panic: %v", r))
+		}
+	}()
 	// Intentionally do NOT call cancelActivePair() here so switching hosts never
 	// aborts an independent background pairing flow.
 	bridgeMu.Lock()
@@ -444,6 +493,11 @@ func tsnet_stop() {
 
 //export tsnet_logout
 func tsnet_logout() {
+	defer func() {
+		if r := recover(); r != nil {
+			appendDiagLog("panic", fmt.Sprintf("tsnet_logout panic: %v", r))
+		}
+	}()
 	cancelActivePair()
 	bridgeMu.Lock()
 	gen := bridgeGen
@@ -481,7 +535,13 @@ func tsnet_logout() {
 }
 
 //export tsnet_status_json
-func tsnet_status_json() *C.char {
+func tsnet_status_json() (ret *C.char) {
+	defer func() {
+		if r := recover(); r != nil {
+			appendDiagLog("panic", fmt.Sprintf("tsnet_status_json panic: %v", r))
+			ret = C.CString("{}")
+		}
+	}()
 	bridgeMu.Lock()
 	snap := bridgeStatus
 	bridgeMu.Unlock()
@@ -490,7 +550,13 @@ func tsnet_status_json() *C.char {
 }
 
 //export tsnet_local_proxy_token
-func tsnet_local_proxy_token() *C.char {
+func tsnet_local_proxy_token() (ret *C.char) {
+	defer func() {
+		if r := recover(); r != nil {
+			appendDiagLog("panic", fmt.Sprintf("tsnet_local_proxy_token panic: %v", r))
+			ret = C.CString("")
+		}
+	}()
 	bridgeMu.Lock()
 	tok := bridgeLocalToken
 	bridgeMu.Unlock()
@@ -499,6 +565,11 @@ func tsnet_local_proxy_token() *C.char {
 
 //export relay_reset_identity
 func relay_reset_identity(cStateDir *C.char) {
+	defer func() {
+		if r := recover(); r != nil {
+			appendDiagLog("panic", fmt.Sprintf("relay_reset_identity panic: %v", r))
+		}
+	}()
 	stateDir := strings.TrimSpace(C.GoString(cStateDir))
 	cancelActivePair()
 	bridgeMu.Lock()
@@ -512,7 +583,13 @@ func relay_reset_identity(cStateDir *C.char) {
 }
 
 //export relay_pair
-func relay_pair(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cPairCode, cDevName, cDevModel, cAppVer *C.char, cNeedPassport C.int) *C.char {
+func relay_pair(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cPairCode, cDevName, cDevModel, cAppVer *C.char, cNeedPassport C.int) (ret *C.char) {
+	defer func() {
+		if r := recover(); r != nil {
+			appendDiagLog("panic", fmt.Sprintf("relay_pair panic: %v", r))
+			ret = C.CString(`{"ok":false,"error":"internal bridge panic"}`)
+		}
+	}()
 	stateDir := strings.TrimSpace(C.GoString(cStateDir))
 	relayURL := strings.TrimSpace(C.GoString(cRelayURL))
 	nodeID := strings.ToLower(strings.TrimSpace(C.GoString(cNodeID)))
@@ -563,7 +640,13 @@ func relay_pair(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cPairCode, cD
 }
 
 //export relay_update_token
-func relay_update_token(cRelayToken, cNodeID, cStateDir *C.char, cEpoch C.longlong) C.int {
+func relay_update_token(cRelayToken, cNodeID, cStateDir *C.char, cEpoch C.longlong) (ret C.int) {
+	defer func() {
+		if r := recover(); r != nil {
+			appendDiagLog("panic", fmt.Sprintf("relay_update_token panic: %v", r))
+			ret = 0
+		}
+	}()
 	tok := strings.TrimSpace(C.GoString(cRelayToken))
 	nodeID := strings.ToLower(strings.TrimSpace(C.GoString(cNodeID)))
 	stateDir := strings.TrimSpace(C.GoString(cStateDir))
@@ -590,7 +673,13 @@ func relay_update_token(cRelayToken, cNodeID, cStateDir *C.char, cEpoch C.longlo
 }
 
 //export relay_sync_directory
-func relay_sync_directory(cStateDir, cDirURL *C.char) *C.char {
+func relay_sync_directory(cStateDir, cDirURL *C.char) (ret *C.char) {
+	defer func() {
+		if r := recover(); r != nil {
+			appendDiagLog("panic", fmt.Sprintf("relay_sync_directory panic: %v", r))
+			ret = C.CString(`{"ok":false,"status":0,"error":"internal bridge panic"}`)
+		}
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 11*time.Second)
 	defer cancel()
 	out := performRelaySyncDirectory(ctx, C.GoString(cStateDir), C.GoString(cDirURL), relayBuiltinRootKeys, nil)
@@ -599,7 +688,13 @@ func relay_sync_directory(cStateDir, cDirURL *C.char) *C.char {
 }
 
 //export relay_unbind
-func relay_unbind(cRelayURL, cRelayToken, cNodeID *C.char) *C.char {
+func relay_unbind(cRelayURL, cRelayToken, cNodeID *C.char) (ret *C.char) {
+	defer func() {
+		if r := recover(); r != nil {
+			appendDiagLog("panic", fmt.Sprintf("relay_unbind panic: %v", r))
+			ret = C.CString(`{"ok":false,"status":0,"error":"internal bridge panic"}`)
+		}
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 	out := performRelayUnbind(ctx, C.GoString(cRelayURL), C.GoString(cRelayToken), C.GoString(cNodeID), nil)
@@ -608,7 +703,13 @@ func relay_unbind(cRelayURL, cRelayToken, cNodeID *C.char) *C.char {
 }
 
 //export relay_list_bindings
-func relay_list_bindings(cRelayURL, cRelayToken *C.char) *C.char {
+func relay_list_bindings(cRelayURL, cRelayToken *C.char) (ret *C.char) {
+	defer func() {
+		if r := recover(); r != nil {
+			appendDiagLog("panic", fmt.Sprintf("relay_list_bindings panic: %v", r))
+			ret = C.CString(`{"ok":false,"status":0,"error":"internal bridge panic"}`)
+		}
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 9*time.Second)
 	defer cancel()
 	out := performRelayListBindings(ctx, C.GoString(cRelayURL), C.GoString(cRelayToken), nil)
@@ -617,7 +718,13 @@ func relay_list_bindings(cRelayURL, cRelayToken *C.char) *C.char {
 }
 
 //export relay_signed_auth_post
-func relay_signed_auth_post(cAuthBaseURL, cPath, cBodyJSON, cPassport *C.char) *C.char {
+func relay_signed_auth_post(cAuthBaseURL, cPath, cBodyJSON, cPassport *C.char) (ret *C.char) {
+	defer func() {
+		if r := recover(); r != nil {
+			appendDiagLog("panic", fmt.Sprintf("relay_signed_auth_post panic: %v", r))
+			ret = C.CString(`{"ok":false,"status":0,"error":"internal bridge panic"}`)
+		}
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 11*time.Second)
 	defer cancel()
 	out := performSignedAuthPost(ctx, C.GoString(cAuthBaseURL), C.GoString(cPath), C.GoString(cBodyJSON), C.GoString(cPassport), nil)
@@ -626,14 +733,26 @@ func relay_signed_auth_post(cAuthBaseURL, cPath, cBodyJSON, cPassport *C.char) *
 }
 
 //export relay_parse_passport
-func relay_parse_passport(cToken, cStateDir, cRelayURL, cNodeID *C.char) *C.char {
+func relay_parse_passport(cToken, cStateDir, cRelayURL, cNodeID *C.char) (ret *C.char) {
+	defer func() {
+		if r := recover(); r != nil {
+			appendDiagLog("panic", fmt.Sprintf("relay_parse_passport panic: %v", r))
+			ret = C.CString(`{"ok":false,"error":"internal bridge panic"}`)
+		}
+	}()
 	out := inspectPassportForAndroid(C.GoString(cToken), C.GoString(cStateDir), C.GoString(cRelayURL), C.GoString(cNodeID))
 	b, _ := json.Marshal(out)
 	return C.CString(string(b))
 }
 
 //export relay_start
-func relay_start(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cDeviceID *C.char, cEpoch C.longlong) C.int {
+func relay_start(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cDeviceID *C.char, cEpoch C.longlong) (ret C.int) {
+	defer func() {
+		if r := recover(); r != nil {
+			appendDiagLog("panic", fmt.Sprintf("relay_start panic: %v", r))
+			ret = -1
+		}
+	}()
 	stateDir := strings.TrimSpace(C.GoString(cStateDir))
 	relayURL := strings.TrimSpace(C.GoString(cRelayURL))
 	nodeID := strings.ToLower(strings.TrimSpace(C.GoString(cNodeID)))
@@ -773,7 +892,13 @@ func relay_start(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cDeviceID *C
 }
 
 //export tsnet_start
-func tsnet_start(cStateDir, cHostname, cTargetAddr, cTargetHost, cAuthKey *C.char, cEpoch C.longlong) C.int {
+func tsnet_start(cStateDir, cHostname, cTargetAddr, cTargetHost, cAuthKey *C.char, cEpoch C.longlong) (ret C.int) {
+	defer func() {
+		if r := recover(); r != nil {
+			appendDiagLog("panic", fmt.Sprintf("tsnet_start panic: %v", r))
+			ret = -1
+		}
+	}()
 	stateDir := strings.TrimSpace(C.GoString(cStateDir))
 	hostname := strings.TrimSpace(C.GoString(cHostname))
 	targetAddr := strings.TrimSpace(C.GoString(cTargetAddr))
