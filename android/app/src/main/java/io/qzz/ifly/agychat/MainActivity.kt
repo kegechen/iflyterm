@@ -126,6 +126,7 @@ class MainActivity : AppCompatActivity() {
     private var hostManagerSheet: com.google.android.material.bottomsheet.BottomSheetDialog? = null
     private var hostEditorSheet: com.google.android.material.bottomsheet.BottomSheetDialog? = null
     private var activeRoleSheet: com.google.android.material.bottomsheet.BottomSheetDialog? = null
+    private var activeAliasSheet: com.google.android.material.bottomsheet.BottomSheetDialog? = null
     private var isQrScanInFlight: Boolean = false
     private var currentContentMode: HomeContentMode = HomeContentMode.SKELETON_LOADING
     private var skeletonFadeSeq: Long = 0L
@@ -218,6 +219,8 @@ class MainActivity : AppCompatActivity() {
             hostEditorSheet = null
             activeRoleSheet?.dismiss()
             activeRoleSheet = null
+            activeAliasSheet?.dismiss()
+            activeAliasSheet = null
             resetConnectionTracking(clearFetchError = true)
             binding.swipeRefresh.isEnabled = true
             binding.swipeRefresh.isRefreshing = false
@@ -391,6 +394,13 @@ class MainActivity : AppCompatActivity() {
             when (row) {
                 is ListRow.TabRow -> openSessionRoleSheetForTab(row.tab)
                 is ListRow.HistoryRow -> openSessionRoleSheetForHistory(row.conv)
+                else -> Unit
+            }
+        },
+        onAliasClick = { row ->
+            when (row) {
+                is ListRow.TabRow -> openSessionAliasSheetForTab(row.tab, focusAlias = true)
+                is ListRow.HistoryRow -> openSessionAliasSheetForHistory(row.conv, focusAlias = true)
                 else -> Unit
             }
         }
@@ -924,6 +934,7 @@ class MainActivity : AppCompatActivity() {
         adapter.closeOpenSwipe(animate = true)
         val isAStudio = UiFormatHelper.isAStudioSession(tab.provider, tab.conversationId, tab.wtPid)
         val code = UiFormatHelper.shortSessionCode(tab.conversationId)
+        val curAlias = tab.alias.trim()
         val displayTitle = tab.title.ifBlank { if (isAStudio) "AStudio 远程会话" else "PID ${tab.wtPid}" }
         val options = buildList {
             if (SessionStateHelper.canDismiss(tab.runState, tab.stateReason)) {
@@ -993,6 +1004,18 @@ class MainActivity : AppCompatActivity() {
                     }
                 )
             }
+            add(
+                ThemeHelper.SheetAction(
+                    title = if (curAlias.isNotEmpty()) "🏷 名称与别名（@$curAlias）" else "🏷 名称与别名",
+                    subtitle = if (curAlias.isNotEmpty()) {
+                        "修改/清除 @$curAlias 别名或自定义会话标题"
+                    } else {
+                        "设置全局唯一 @别名（用于跨会话提及）或修改标题"
+                    }
+                ) {
+                    openSessionAliasSheetForTab(tab, focusAlias = true)
+                }
+            )
             val activeTasks = tab.activeTasks
             if (activeTasks.isNotEmpty()) {
                 add(
@@ -1054,6 +1077,16 @@ class MainActivity : AppCompatActivity() {
                     }
                 )
             }
+            if (curAlias.isNotEmpty()) {
+                add(
+                    ThemeHelper.SheetAction(
+                        title = "复制会话别名 @$curAlias",
+                        subtitle = "可在其他会话中直接 @$curAlias 提及或协作"
+                    ) {
+                        UiFormatHelper.copySessionAlias(this@MainActivity, curAlias)
+                    }
+                )
+            }
             if (code.isNotEmpty()) {
                 add(
                     ThemeHelper.SheetAction(
@@ -1077,6 +1110,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         val sub = buildString {
+            if (curAlias.isNotEmpty()) append("@$curAlias · ")
             if (code.isNotEmpty()) append("$code · ")
             append(if (isAStudio) "AStudio 远程会话" else "PID ${tab.wtPid}")
             if (tab.cwd.isNotBlank()) append(" · ${tab.cwd}")
@@ -1093,35 +1127,79 @@ class MainActivity : AppCompatActivity() {
         val team = originTab.team ?: return
         val tabs = latestPayload?.tabs.orEmpty()
         val curHostId = AgyChatApp.instance.getActiveHostId()
-        val orderedCodes = LinkedHashSet<String>().apply {
-            addAll(team.directPeers)
-            addAll(team.peers)
-        }.toList()
-        val options = orderedCodes.mapNotNull { peerCode ->
-            val peerTab = tabs.firstOrNull {
-                it.hasAgy &&
-                    it.wtPid != originTab.wtPid &&
-                    it.conversationId != originTab.conversationId &&
-                    it.team?.teamId == team.teamId &&
-                    UiFormatHelper.shortSessionCode(it.conversationId).equals(peerCode, ignoreCase = true)
-            } ?: return@mapNotNull null
-            val peerTitle = peerTab.title.ifBlank { "PID ${peerTab.wtPid}" }
-            val provLabel = SlashCompletionHelper.providerDisplayLabel(SlashCompletionHelper.effectiveProvider(peerTab))
-            val stateLabel = SlashCompletionHelper.sessionStateLabel(peerTab.runState)
-            val relLabel = if (team.directPeers.contains(peerCode)) "直接协作" else "同组会话"
-            ThemeHelper.SheetAction(
-                title = "$peerCode · $peerTitle",
-                subtitle = "$provLabel · $stateLabel · $relLabel · 点击直达对话"
-            ) {
-                startActivity(
-                    Intent(this, ChatActivity::class.java).apply {
-                        putExtra(ChatActivity.EXTRA_HOST_ID, curHostId)
-                        putExtra(ChatActivity.EXTRA_CONV_ID, peerTab.conversationId)
-                        putExtra(ChatActivity.EXTRA_WT_PID, peerTab.wtPid)
-                        putExtra(ChatActivity.EXTRA_TITLE, peerTab.title)
-                        putExtra(ChatActivity.EXTRA_CWD, peerTab.cwd)
+        val options = if (team.members.isNotEmpty()) {
+            team.members.sortedByDescending { it.direct }.mapNotNull { m ->
+                val peerTab = tabs.firstOrNull {
+                    it.hasAgy &&
+                        it.wtPid != originTab.wtPid &&
+                        it.conversationId != originTab.conversationId &&
+                        ((m.conversationId.isNotBlank() && it.conversationId == m.conversationId) ||
+                            (m.shortId.isNotBlank() && UiFormatHelper.shortSessionCode(it.conversationId).equals(m.shortId, ignoreCase = true)))
+                } ?: return@mapNotNull null
+                val liveAlias = peerTab.alias.trim()
+                val shortCode = m.shortId.ifBlank { UiFormatHelper.shortSessionCode(peerTab.conversationId) }
+                val peerTitle = peerTab.title.ifBlank { m.title.ifBlank { "PID ${peerTab.wtPid}" } }
+                val provLabel = SlashCompletionHelper.providerDisplayLabel(SlashCompletionHelper.effectiveProvider(peerTab))
+                val stateLabel = SlashCompletionHelper.sessionStateLabel(peerTab.runState)
+                val relLabel = if (m.direct) "直接协作" else "同组会话"
+                val headline = buildString {
+                    if (liveAlias.isNotEmpty()) {
+                        append("@$liveAlias")
+                        if (shortCode.isNotEmpty()) append(" · $shortCode")
+                    } else if (shortCode.isNotEmpty()) {
+                        append(shortCode)
                     }
-                )
+                    if (isNotEmpty()) append(" · ")
+                    append(peerTitle)
+                }
+                ThemeHelper.SheetAction(
+                    title = headline,
+                    subtitle = "$provLabel · $stateLabel · $relLabel · 点击直达对话"
+                ) {
+                    startActivity(
+                        Intent(this, ChatActivity::class.java).apply {
+                            putExtra(ChatActivity.EXTRA_HOST_ID, curHostId)
+                            putExtra(ChatActivity.EXTRA_CONV_ID, peerTab.conversationId)
+                            putExtra(ChatActivity.EXTRA_WT_PID, peerTab.wtPid)
+                            putExtra(ChatActivity.EXTRA_TITLE, peerTab.title)
+                            putExtra(ChatActivity.EXTRA_CWD, peerTab.cwd)
+                        }
+                    )
+                }
+            }
+        } else {
+            val orderedCodes = LinkedHashSet<String>().apply {
+                addAll(team.directPeers)
+                addAll(team.peers)
+            }.toList()
+            orderedCodes.mapNotNull { peerCode ->
+                val peerTab = tabs.firstOrNull {
+                    it.hasAgy &&
+                        it.wtPid != originTab.wtPid &&
+                        it.conversationId != originTab.conversationId &&
+                        it.team?.teamId == team.teamId &&
+                        UiFormatHelper.shortSessionCode(it.conversationId).equals(peerCode, ignoreCase = true)
+                } ?: return@mapNotNull null
+                val liveAlias = peerTab.alias.trim()
+                val peerTitle = peerTab.title.ifBlank { "PID ${peerTab.wtPid}" }
+                val provLabel = SlashCompletionHelper.providerDisplayLabel(SlashCompletionHelper.effectiveProvider(peerTab))
+                val stateLabel = SlashCompletionHelper.sessionStateLabel(peerTab.runState)
+                val relLabel = if (team.directPeers.contains(peerCode)) "直接协作" else "同组会话"
+                val headline = if (liveAlias.isNotEmpty()) "@$liveAlias · $peerCode · $peerTitle" else "$peerCode · $peerTitle"
+                ThemeHelper.SheetAction(
+                    title = headline,
+                    subtitle = "$provLabel · $stateLabel · $relLabel · 点击直达对话"
+                ) {
+                    startActivity(
+                        Intent(this, ChatActivity::class.java).apply {
+                            putExtra(ChatActivity.EXTRA_HOST_ID, curHostId)
+                            putExtra(ChatActivity.EXTRA_CONV_ID, peerTab.conversationId)
+                            putExtra(ChatActivity.EXTRA_WT_PID, peerTab.wtPid)
+                            putExtra(ChatActivity.EXTRA_TITLE, peerTab.title)
+                            putExtra(ChatActivity.EXTRA_CWD, peerTab.cwd)
+                        }
+                    )
+                }
             }
         }
         if (options.isEmpty()) {
@@ -1456,6 +1534,8 @@ class MainActivity : AppCompatActivity() {
         hostEditorSheet = null
         activeRoleSheet?.dismiss()
         activeRoleSheet = null
+        activeAliasSheet?.dismiss()
+        activeAliasSheet = null
         AgyChatApp.instance.removeHostSwitchListener(hostSwitchListener)
         super.onDestroy()
         scope.cancel()
@@ -1962,7 +2042,8 @@ class MainActivity : AppCompatActivity() {
         val anySheetShowing = networkStatusSheet?.isShowing == true ||
             hostManagerSheet?.isShowing == true ||
             hostEditorSheet?.isShowing == true ||
-            activeRoleSheet?.isShowing == true
+            activeRoleSheet?.isShowing == true ||
+            activeAliasSheet?.isShowing == true
         if (!hasFocus || isQrScanInFlight || anySheetShowing) {
             pendingAutoErrorDedupKey = dedupKey
             return
@@ -3059,6 +3140,7 @@ class MainActivity : AppCompatActivity() {
     private fun showHistoryActionSheet(conv: AgyConversationSummary, isHidden: Boolean) {
         adapter.closeOpenSwipe(animate = true)
         val code = UiFormatHelper.shortSessionCode(conv.conversationId)
+        val curAlias = conv.alias.trim()
         val displayTitle = conv.title.ifBlank { conv.conversationId.substringAfter(':').take(8) }
         val curHostId = AgyChatApp.instance.getActiveHostId()
         val isAStudio = UiFormatHelper.isAStudioSession(conv.provider, conv.conversationId, conv.boundPid)
@@ -3130,6 +3212,28 @@ class MainActivity : AppCompatActivity() {
                     openSessionRoleSheetForHistory(conv)
                 }
             )
+            add(
+                ThemeHelper.SheetAction(
+                    title = if (curAlias.isNotEmpty()) "🏷 名称与别名（@$curAlias）" else "🏷 名称与别名",
+                    subtitle = if (curAlias.isNotEmpty()) {
+                        "修改/清除 @$curAlias 别名或自定义历史对话标题"
+                    } else {
+                        "设置会话别名或自定义/自动更新对话标题"
+                    }
+                ) {
+                    openSessionAliasSheetForHistory(conv, focusAlias = true)
+                }
+            )
+            if (curAlias.isNotEmpty()) {
+                add(
+                    ThemeHelper.SheetAction(
+                        title = "复制会话别名 @$curAlias",
+                        subtitle = "用于快速定位或在其他会话中引用"
+                    ) {
+                        UiFormatHelper.copySessionAlias(this@MainActivity, curAlias)
+                    }
+                )
+            }
             if (code.isNotEmpty()) {
                 add(
                     ThemeHelper.SheetAction(
@@ -3177,10 +3281,15 @@ class MainActivity : AppCompatActivity() {
             )
         }
         val baseSub = "历史对话 · ${conv.messageCount} 条记录"
+        val sub = buildString {
+            if (curAlias.isNotEmpty()) append("@$curAlias · ")
+            if (code.isNotEmpty()) append("$code · ")
+            append(baseSub)
+        }
         ThemeHelper.showActionSheet(
             context = this,
             title = displayTitle,
-            subtitle = if (code.isNotEmpty()) "$code · $baseSub" else baseSub,
+            subtitle = sub,
             options = options
         )
     }
@@ -3339,13 +3448,17 @@ class MainActivity : AppCompatActivity() {
                 )
             t.hasAgy && (q.isEmpty() ||
                 contentHit ||
+                matchesAliasQuery(t.alias, q) ||
                 t.title.lowercase(Locale.ROOT).contains(q) ||
                 t.preview.lowercase(Locale.ROOT).contains(q) ||
                 t.provider.lowercase(Locale.ROOT).contains(q) ||
                 t.cwd.lowercase(Locale.ROOT).contains(q) ||
                 t.stateReason.lowercase(Locale.ROOT).contains(q) ||
                 matchesRoleQuery(t.role, q) ||
-                (t.team != null && (q == "协同" || q == "协作" || q == "team" || t.team.peers.any { it.lowercase(Locale.ROOT).contains(q) })) ||
+                (t.team != null && (q == "协同" || q == "协作" || q == "team" ||
+                    t.team.peers.any { it.lowercase(Locale.ROOT).contains(q) } ||
+                    t.team.peerAliases.values.any { matchesAliasQuery(it, q) } ||
+                    t.team.members.any { matchesAliasQuery(it.alias, q) })) ||
                 (code.isNotEmpty() && (code.contains(q) || (qBare.isNotEmpty() && code.removePrefix("#").contains(qBare)))))
         }.sortedWith(tabComparator)
         val activeTabConvIds = payload.tabs.asSequence()
@@ -3383,7 +3496,19 @@ class MainActivity : AppCompatActivity() {
                     serverSearchHitsByConvId[t.conversationId] ?: serverSearchHitsByPid[t.wtPid]
                 } else null
                 val dismissing = dismissStateLockKey(hostId, t.conversationId, t.wtPid) in dismissingStateKeys
-                rows.add(ListRow.TabRow(t, draft, hit, if (hit != null) searchQuery else "", isDismissingState = dismissing))
+                val teamLabel = t.team?.takeIf { it.memberCount >= 2 }
+                    ?.let { UiFormatHelper.formatTeamCompactLabel(it, verbose = false, activeTabs = payload.tabs) }
+                    .orEmpty()
+                rows.add(
+                    ListRow.TabRow(
+                        tab = t,
+                        draftPreview = draft,
+                        searchHit = hit,
+                        searchHighlightQuery = if (hit != null) searchQuery else "",
+                        isDismissingState = dismissing,
+                        teamBadgeLabel = teamLabel
+                    )
+                )
             }
         }
         if (totalFoldedAStudio > 0) {
@@ -3392,7 +3517,10 @@ class MainActivity : AppCompatActivity() {
                 foldedAStudioTabs.forEach { t ->
                     val draft = ChatSessionStore.resolveDraftPreviewForHome(t.conversationId, t.wtPid, t.draftText, t.draftUpdatedAt, hostId)
                     val dismissing = dismissStateLockKey(hostId, t.conversationId, t.wtPid) in dismissingStateKeys
-                    rows.add(ListRow.TabRow(t, draft, isDismissingState = dismissing))
+                    val teamLabel = t.team?.takeIf { it.memberCount >= 2 }
+                        ?.let { UiFormatHelper.formatTeamCompactLabel(it, verbose = false, activeTabs = payload.tabs) }
+                        .orEmpty()
+                    rows.add(ListRow.TabRow(t, draft, isDismissingState = dismissing, teamBadgeLabel = teamLabel))
                 }
                 foldedAStudioHist.forEach { c ->
                     val draft = ChatSessionStore.resolveDraftPreviewForHome(c.conversationId, c.boundPid, c.draftText, c.draftUpdatedAt, hostId)
@@ -3402,6 +3530,7 @@ class MainActivity : AppCompatActivity() {
         }
         val otherTabs = payload.tabs.filter { t ->
             !t.hasAgy && (q.isEmpty() ||
+                matchesAliasQuery(t.alias, q) ||
                 t.title.lowercase(Locale.ROOT).contains(q) ||
                 t.cwd.lowercase(Locale.ROOT).contains(q) ||
                 t.stateReason.lowercase(Locale.ROOT).contains(q) ||
@@ -3423,6 +3552,7 @@ class MainActivity : AppCompatActivity() {
                 val code = UiFormatHelper.shortSessionCode(c.conversationId)
                 val contentHit = hasServerHits && serverSearchHitsByConvId.containsKey(c.conversationId)
                 contentHit ||
+                    matchesAliasQuery(c.alias, q) ||
                     c.title.lowercase(Locale.ROOT).contains(q) ||
                     c.provider.lowercase(Locale.ROOT).contains(q) ||
                     c.preview.lowercase(Locale.ROOT).contains(q) ||
@@ -3585,6 +3715,133 @@ class MainActivity : AppCompatActivity() {
         return role.badge.lowercase(Locale.ROOT).contains(lowerQuery) ||
             role.name.lowercase(Locale.ROOT).contains(lowerQuery) ||
             role.roleId.lowercase(Locale.ROOT).contains(lowerQuery)
+    }
+
+    private fun matchesAliasQuery(alias: String, lowerQuery: String): Boolean {
+        val clean = alias.trim().lowercase(Locale.ROOT)
+        if (clean.isEmpty() || lowerQuery.isEmpty()) return false
+        val qNoAt = lowerQuery.removePrefix("@")
+        return clean.contains(lowerQuery) ||
+            "@$clean".contains(lowerQuery) ||
+            (qNoAt.isNotEmpty() && clean.contains(qNoAt))
+    }
+
+    private fun openSessionAliasSheetForTab(tab: AgyTabSummary, focusAlias: Boolean = true) {
+        openSessionAliasSheet(
+            conversationId = tab.conversationId,
+            wtPid = tab.wtPid,
+            currentTitle = tab.title,
+            currentAlias = tab.alias,
+            focusAlias = focusAlias
+        )
+    }
+
+    private fun openSessionAliasSheetForHistory(conv: AgyConversationSummary, focusAlias: Boolean = true) {
+        openSessionAliasSheet(
+            conversationId = conv.conversationId,
+            wtPid = conv.boundPid,
+            currentTitle = conv.title,
+            currentAlias = conv.alias,
+            focusAlias = focusAlias
+        )
+    }
+
+    private fun openSessionAliasSheet(
+        conversationId: String,
+        wtPid: Long,
+        currentTitle: String,
+        currentAlias: String,
+        focusAlias: Boolean = true
+    ) {
+        if (isFinishing || isDestroyed) return
+        val app = AgyChatApp.instance
+        val reqHostId = app.getActiveHostId()
+        val reqEpoch = app.currentHostEpoch()
+        if (reqHostId.isBlank()) return
+        adapter.closeOpenSwipe(animate = false)
+        runCatching { activeAliasSheet?.dismiss() }
+        var createdSheet: com.google.android.material.bottomsheet.BottomSheetDialog? = null
+        createdSheet = SessionAliasSheetHelper.show(
+            activity = this,
+            scope = scope,
+            conversationId = conversationId,
+            wtPid = wtPid,
+            currentTitle = currentTitle,
+            currentAlias = currentAlias,
+            focusAlias = focusAlias,
+            onAliasChanged = { newAlias, clearOwnerConvId, clearOwnerPid ->
+                if (isFinishing || isDestroyed ||
+                    app.getActiveHostId() != reqHostId ||
+                    app.currentHostEpoch() != reqEpoch
+                ) {
+                    return@show
+                }
+                val cid = conversationId.trim()
+                val ownerCid = clearOwnerConvId.trim()
+                val cleanNewAlias = newAlias.trim()
+                latestPayload?.let { cur ->
+                    val updated = cur.copy(
+                        tabs = cur.tabs.map { t ->
+                            val isSelf = (cid.isNotEmpty() && t.conversationId == cid) || (wtPid > 0L && t.wtPid == wtPid)
+                            val isOldOwner = !isSelf && (
+                                (ownerCid.isNotEmpty() && t.conversationId == ownerCid) ||
+                                    (clearOwnerPid > 0L && t.wtPid == clearOwnerPid) ||
+                                    (cleanNewAlias.isNotEmpty() && t.alias.trim().equals(cleanNewAlias, ignoreCase = true))
+                                )
+                            when {
+                                isSelf -> t.copy(alias = cleanNewAlias)
+                                isOldOwner -> t.copy(alias = "")
+                                else -> t
+                            }
+                        },
+                        conversations = cur.conversations.map { c ->
+                            val isSelfConv = cid.isNotEmpty() && c.conversationId == cid
+                            val isOldOwnerConv = !isSelfConv && (
+                                (ownerCid.isNotEmpty() && c.conversationId == ownerCid) ||
+                                    (cleanNewAlias.isNotEmpty() && c.alias.trim().equals(cleanNewAlias, ignoreCase = true))
+                                )
+                            when {
+                                isSelfConv -> c.copy(alias = cleanNewAlias)
+                                isOldOwnerConv -> c.copy(alias = "")
+                                else -> c
+                            }
+                        }
+                    )
+                    ChatSessionStore.putCachedConversations(reqHostId, updated)
+                    renderPayload(updated)
+                }
+                loadConversations(showErrors = false, force = true)
+            },
+            onTitleChanged = { newTitle ->
+                if (isFinishing || isDestroyed ||
+                    app.getActiveHostId() != reqHostId ||
+                    app.currentHostEpoch() != reqEpoch
+                ) {
+                    return@show
+                }
+                val cid = conversationId.trim()
+                latestPayload?.let { cur ->
+                    val updated = cur.copy(
+                        tabs = cur.tabs.map { t ->
+                            val match = (cid.isNotEmpty() && t.conversationId == cid) || (wtPid > 0L && t.wtPid == wtPid)
+                            if (match) t.copy(title = newTitle) else t
+                        },
+                        conversations = cur.conversations.map { c ->
+                            if (cid.isNotEmpty() && c.conversationId == cid) c.copy(title = newTitle) else c
+                        }
+                    )
+                    ChatSessionStore.putCachedConversations(reqHostId, updated)
+                    renderPayload(updated)
+                }
+                loadConversations(showErrors = false, force = true)
+            },
+            onDismiss = {
+                if (activeAliasSheet === createdSheet) {
+                    activeAliasSheet = null
+                }
+            }
+        )
+        activeAliasSheet = createdSheet
     }
 
     private fun openSessionRoleSheetForTab(tab: AgyTabSummary) {
@@ -5510,7 +5767,8 @@ sealed class ListRow {
         val draftPreview: String,
         val searchHit: AgySearchHit? = null,
         val searchHighlightQuery: String = "",
-        val isDismissingState: Boolean = false
+        val isDismissingState: Boolean = false,
+        val teamBadgeLabel: String = ""
     ) : ListRow() {
         override val stableKey: String get() = "tab:${tab.wtPid}"
     }
@@ -5546,7 +5804,8 @@ class ConversationListAdapter(
     private val onDismissState: (AgyTabSummary) -> Unit,
     private val onOpenTasks: (AgyTabSummary) -> Unit,
     private val onOpenTimers: (AgyTabSummary) -> Unit,
-    private val onRoleClick: (ListRow) -> Unit
+    private val onRoleClick: (ListRow) -> Unit,
+    private val onAliasClick: (ListRow) -> Unit
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
     private var rows: List<ListRow> = emptyList()
@@ -5744,6 +6003,10 @@ class ConversationListAdapter(
                     closeOpenSwipe(animate = true)
                     onRoleClick(row)
                 },
+                onAliasClick = {
+                    closeOpenSwipe(animate = true)
+                    onAliasClick(row)
+                },
                 click = {
                     if (openedSwipeKey != null) {
                         closeOpenSwipe(animate = true)
@@ -5772,6 +6035,10 @@ class ConversationListAdapter(
                 onRoleClick = {
                     closeOpenSwipe(animate = true)
                     onRoleClick(row)
+                },
+                onAliasClick = {
+                    closeOpenSwipe(animate = true)
+                    onAliasClick(row)
                 },
                 click = {
                     if (openedSwipeKey != null) {
@@ -5899,7 +6166,11 @@ class ConversationListAdapter(
             val hasStateBar = !isHistory && b.llStateReasonBar.visibility == View.VISIBLE
             val previewLines = b.tvPreview.lineCount.coerceIn(1, 2)
             val hasChipRow = !isHistory && b.llCardChips.visibility == View.VISIBLE
-            val hasTeam = !isHistory && (b.tvTeamBadge.visibility == View.VISIBLE || b.tvRoleBadge.visibility == View.VISIBLE)
+            val hasTeam = !isHistory && (
+                b.tvTeamBadge.visibility == View.VISIBLE ||
+                    b.tvRoleBadge.visibility == View.VISIBLE ||
+                    b.tvAliasBadge.visibility == View.VISIBLE
+                )
             val titleAvail = b.tvTitle.width
             val rawTitleFrac = if (titleAvail > 0) {
                 b.tvTitle.paint.measureText(b.tvTitle.text?.toString().orEmpty()) / titleAvail.toFloat()
@@ -5978,6 +6249,8 @@ class ConversationListAdapter(
             b.cardContent.scaleY = 1f
             b.llStateReasonBar.animate().cancel()
             b.llStateReasonBar.alpha = 1f
+            b.tvAliasBadge.visibility = View.GONE
+            b.tvAliasBadge.setOnClickListener(null)
             b.tvRoleBadge.visibility = View.GONE
             b.tvRoleBadge.setOnClickListener(null)
         }
@@ -6063,6 +6336,7 @@ class ConversationListAdapter(
             onOpenTasks: () -> Unit,
             onOpenTimers: () -> Unit,
             onRoleClick: () -> Unit,
+            onAliasClick: () -> Unit,
             click: () -> Unit,
             longClick: () -> Unit
         ) {
@@ -6110,6 +6384,15 @@ class ConversationListAdapter(
             val activeTimers = tab.activeTimers
             boundActiveTasks = activeTasks
             boundActiveTimers = activeTimers
+            val alias = tab.alias.trim()
+            if (alias.isNotEmpty()) {
+                b.tvAliasBadge.visibility = View.VISIBLE
+                UiFormatHelper.applyAliasBadge(b.tvAliasBadge, alias)
+                b.tvAliasBadge.setOnClickListener { onAliasClick() }
+            } else {
+                b.tvAliasBadge.visibility = View.GONE
+                b.tvAliasBadge.setOnClickListener(null)
+            }
             val role = tab.role
             if (role != null) {
                 b.tvRoleBadge.visibility = View.VISIBLE
@@ -6122,7 +6405,12 @@ class ConversationListAdapter(
             val team = tab.team
             if (team != null && team.memberCount >= 2) {
                 b.tvTeamBadge.visibility = View.VISIBLE
-                UiFormatHelper.applyTeamBadge(b.tvTeamBadge, team, verbose = false)
+                UiFormatHelper.applyTeamBadge(
+                    tv = b.tvTeamBadge,
+                    team = team,
+                    verbose = false,
+                    labelOverride = row.teamBadgeLabel.ifBlank { null }
+                )
             } else {
                 b.tvTeamBadge.visibility = View.GONE
             }
@@ -6238,6 +6526,7 @@ class ConversationListAdapter(
             onOpenStateChanged: (Boolean) -> Unit,
             onSwipeAction: () -> Unit,
             onRoleClick: () -> Unit,
+            onAliasClick: () -> Unit,
             click: () -> Unit,
             longClick: () -> Unit
         ) {
@@ -6268,6 +6557,15 @@ class ConversationListAdapter(
             b.tvStateTimerBadge.setOnClickListener(null)
             b.tvStateTaskBadge.visibility = View.GONE
             b.tvStateTaskBadge.setOnClickListener(null)
+            val alias = conv.alias.trim()
+            if (alias.isNotEmpty()) {
+                b.tvAliasBadge.visibility = View.VISIBLE
+                UiFormatHelper.applyAliasBadge(b.tvAliasBadge, alias)
+                b.tvAliasBadge.setOnClickListener { onAliasClick() }
+            } else {
+                b.tvAliasBadge.visibility = View.GONE
+                b.tvAliasBadge.setOnClickListener(null)
+            }
             val role = conv.role
             if (role != null) {
                 b.tvRoleBadge.visibility = View.VISIBLE

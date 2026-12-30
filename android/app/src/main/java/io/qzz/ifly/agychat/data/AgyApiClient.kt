@@ -788,6 +788,70 @@ class AgyApiClient(
         return "HTTP $code: ${raw.take(160)}"
     }
 
+    fun setSessionAlias(
+        conversationId: String,
+        pid: Long,
+        alias: String,
+        clear: Boolean = false,
+        forceTransfer: Boolean = false,
+        hostTag: HostTag = hostTagProvider()
+    ): SessionAliasSaveResult {
+        val base = requireBaseUrl()
+        val aliasClient = client.newBuilder()
+            .callTimeout(12, TimeUnit.SECONDS)
+            .build()
+        val cid = conversationId.trim()
+        val payload = JSONObject().apply {
+            if (cid.isNotEmpty()) put("conversation_id", cid)
+            if (pid > 0L) put("pid", pid)
+            put("alias", if (clear) "" else alias.trim())
+            if (clear) put("clear", true)
+            if (forceTransfer) put("force_transfer", true)
+        }
+        val req = newReq("$base/api/agy/alias", hostTag)
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        aliasClient.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (resp.code == 404 || resp.code == 405) {
+                throw IOException("当前电脑端版本暂不支持会话别名，请先升级服务端")
+            }
+            val obj = runCatching { JSONObject(raw) }.getOrNull()
+            if (resp.code == 409) {
+                val errCode = obj?.optString("code", "").orEmpty().trim().ifEmpty { "alias_conflict" }
+                val errMsg = obj?.optString("error", "").orEmpty().trim()
+                    .ifEmpty { "该别名已被其他活跃会话占用" }
+                val conflict = SessionAliasConflict(
+                    ownerConvId = obj?.optString("owner_conv_id", "").orEmpty().trim(),
+                    ownerShortId = obj?.optString("owner_short_id", "").orEmpty().trim(),
+                    ownerPid = obj?.optLong("owner_pid", 0L) ?: 0L,
+                    ownerTitle = obj?.optString("owner_title", "").orEmpty().trim(),
+                    ownerActive = obj?.optBoolean("owner_active", true) ?: true,
+                    errorMessage = errMsg
+                )
+                return SessionAliasSaveResult(
+                    ok = false,
+                    alias = alias.trim(),
+                    conversationId = cid,
+                    pid = pid,
+                    conflict = conflict,
+                    errorMessage = errMsg,
+                    errorCode = errCode
+                )
+            }
+            if (!resp.isSuccessful) {
+                throw IOException(extractRoleApiError(resp.code, raw))
+            }
+            return SessionAliasSaveResult(
+                ok = obj?.optBoolean("ok", true) ?: true,
+                alias = obj?.optString("alias", if (clear) "" else alias.trim()).orEmpty().trim(),
+                conversationId = obj?.optString("conversation_id", cid).orEmpty().trim().ifEmpty { cid },
+                pid = obj?.optLong("pid", pid) ?: pid,
+                transferredFrom = obj?.optString("transferred_from", "").orEmpty().trim()
+            )
+        }
+    }
+
     fun dismissSessionState(
         conversationId: String,
         wtPid: Long,

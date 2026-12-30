@@ -10,14 +10,19 @@ import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.text.Spannable
+import android.text.SpannableString
 import android.text.SpannableStringBuilder
+import android.text.style.BackgroundColorSpan
 import android.text.style.ForegroundColorSpan
 import android.text.style.ImageSpan
 import android.text.style.RelativeSizeSpan
 import android.text.style.StyleSpan
+import android.text.style.TypefaceSpan
+import android.text.style.URLSpan
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import io.qzz.ifly.agychat.data.AgyTabSummary
 import io.qzz.ifly.agychat.data.AgyTaskSummary
 import io.qzz.ifly.agychat.data.AgyTimerSummary
 import io.qzz.ifly.agychat.data.SessionRoleSummary
@@ -359,6 +364,178 @@ object UiFormatHelper {
         return true
     }
 
+    /** Copies the conversation's alias (e.g. "@安卓端") to clipboard with Toast feedback. */
+    fun copySessionAlias(context: Context, alias: String): Boolean {
+        val clean = alias.trim().trimStart('@', '#')
+        if (clean.isEmpty()) return false
+        val formatted = "@$clean"
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return false
+        cm.setPrimaryClip(ClipData.newPlainText("session_alias", formatted))
+        Toast.makeText(context, "已复制会话别名 $formatted", Toast.LENGTH_SHORT).show()
+        return true
+    }
+
+    private val ALIAS_RESERVED_WORDS = setOf(
+        "all", "self", "here", "everyone", "list", "set", "show", "get", "clear"
+    )
+
+    /**
+     * Local alias normalization and validation mirroring backend `normalizeAndValidateSessionAlias`.
+     * Returns `(normalizedAlias, null)` when valid (or `"" to null` for empty clear input),
+     * or `(cleaned, errorMessage)` when invalid.
+     */
+    fun validateSessionAliasLocal(raw: String): Pair<String, String?> {
+        val s = raw.trim().trimStart('@', '#')
+        if (s.isEmpty()) return "" to null
+        val codePoints = s.codePointCount(0, s.length)
+        if (codePoints > 16) {
+            return s to "别名长度不能超过 16 个字符"
+        }
+        if (s.startsWith('-')) {
+            return s to "别名不能以连字符(-)开头（避免与命令行参数冲突）"
+        }
+        var allDigits = true
+        var allAsciiHex = true
+        var hasAlphaNum = false
+        var i = 0
+        while (i < s.length) {
+            val cp = s.codePointAt(i)
+            val isAlphaNum = Character.isLetter(cp) || Character.isDigit(cp)
+            val ok = isAlphaNum || cp == '_'.code || cp == '-'.code
+            if (!ok) {
+                return s to "仅支持中英文、数字、下划线(_)和连字符(-)，不能含空格或特殊符号"
+            }
+            if (isAlphaNum) hasAlphaNum = true
+            if (!Character.isDigit(cp)) allDigits = false
+            val isHex = (cp in '0'.code..'9'.code) || (cp in 'a'.code..'f'.code) || (cp in 'A'.code..'F'.code)
+            if (!isHex) allAsciiHex = false
+            i += Character.charCount(cp)
+        }
+        if (!hasAlphaNum) {
+            return s to "别名至少需要包含 1 个字母或数字"
+        }
+        if (allDigits) {
+            return s to "别名不能为纯数字（避免与终端 PID 冲突）"
+        }
+        if (codePoints == 4 && allAsciiHex) {
+            return s to "别名不能为 4 位纯十六进制字符（避免与会话短码冲突）"
+        }
+        if (s.lowercase(Locale.ROOT) in ALIAS_RESERVED_WORDS) {
+            return s to "「$s」为系统保留词，请换一个别名"
+        }
+        return s to null
+    }
+
+    /** Styles a compact clickable blue `@alias` pill matching the light/dark design spec. */
+    fun applyAliasBadge(tv: TextView, alias: String) {
+        val clean = alias.trim().trimStart('@', '#')
+        if (clean.isEmpty()) return
+        val ctx = tv.context
+        val dp = ctx.resources.displayMetrics.density
+        val night = ThemeHelper.isNightMode(ctx)
+        val fg = Color.parseColor(if (night) "#60A5FA" else "#2563EB")
+        val fill = Color.parseColor(if (night) "#1E3A5F" else "#EFF6FF")
+        val stroke = if (night) Color.argb(140, 59, 130, 246) else Color.parseColor("#BFDBFE")
+        tv.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 999f * dp
+            setColor(fill)
+            setStroke((1f * dp).toInt().coerceAtLeast(1), stroke)
+        }
+        tv.setTextColor(fg)
+        tv.setTypeface(null, Typeface.BOLD)
+        tv.text = "@$clean"
+    }
+
+    // Mirrors Web `markdown.js` ALIAS_MENTION_RE: highlights `@alias` while skipping emails and file/package paths.
+    private val ALIAS_MENTION_RE = Regex(
+        """(^|[\s>(（\[【「『《"'：:，,。；;！!？?、])(@[\p{L}\p{N}_-]{1,16})(?=$|[\s<)）\]】」』》"'，,。；;！!？?、：:·])"""
+    )
+
+    private fun isAllDigitsAlias(tokenWithoutAt: String): Boolean {
+        if (tokenWithoutAt.isEmpty()) return true
+        for (ch in tokenWithoutAt) {
+            if (!ch.isDigit()) return false
+        }
+        return true
+    }
+
+    private fun overlapsProtectedSpan(spannable: Spannable, start: Int, end: Int): Boolean {
+        val spans = spannable.getSpans(start, end, Any::class.java)
+        for (sp in spans) {
+            if (sp is URLSpan) return true
+            if (sp is TypefaceSpan && sp.family.equals("monospace", ignoreCase = true)) return true
+            val clsName = sp.javaClass.name
+            if (clsName.contains("CodeSpan") || clsName.contains("CodeBlockSpan") || clsName.contains("LinkSpan")) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Highlights `@alias` mentions inside a plain or styled text message using soft blue spans,
+     * preserving native TextView selection/copy and skipping emails, paths, links, and code blocks.
+     */
+    fun highlightAliasMentions(
+        context: Context,
+        text: CharSequence,
+        onUserBubble: Boolean = false
+    ): CharSequence {
+        if (text.isEmpty() || !text.contains('@')) return text
+        val sp = if (text is Spannable) text else SpannableString(text)
+        applyAliasMentionSpans(context, sp, onUserBubble = onUserBubble)
+        return sp
+    }
+
+    fun applyAliasMentionSpans(
+        context: Context,
+        spannable: Spannable,
+        onUserBubble: Boolean = false
+    ) {
+        val str = spannable.toString()
+        if (str.isEmpty() || !str.contains('@')) return
+        val night = ThemeHelper.isNightMode(context)
+        val fgColor = when {
+            night -> Color.parseColor("#93C5FD")
+            onUserBubble -> Color.parseColor("#1D4ED8")
+            else -> Color.parseColor("#2563EB")
+        }
+        val bgColor = when {
+            night -> Color.argb(72, 59, 130, 246)
+            onUserBubble -> Color.argb(46, 37, 99, 235)
+            else -> Color.argb(30, 37, 99, 235)
+        }
+        for (m in ALIAS_MENTION_RE.findAll(str)) {
+            val g2 = m.groups[2] ?: continue
+            val start = g2.range.first
+            val end = g2.range.last + 1
+            if (start < 0 || end > spannable.length || end <= start + 1) continue
+            val bare = g2.value.substring(1)
+            if (isAllDigitsAlias(bare) ||
+                bare.startsWith('-') ||
+                bare.none { it.isLetterOrDigit() } ||
+                bare.lowercase(Locale.ROOT) in ALIAS_RESERVED_WORDS
+            ) continue
+            if (overlapsProtectedSpan(spannable, start, end)) continue
+            spannable.setSpan(BackgroundColorSpan(bgColor), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            spannable.setSpan(ForegroundColorSpan(fgColor), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            spannable.setSpan(StyleSpan(Typeface.BOLD), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+    }
+
+    fun applyAliasMentionSpans(tv: TextView, onUserBubble: Boolean = false) {
+        val cur = tv.text ?: return
+        if (cur.isEmpty() || !cur.contains('@')) return
+        if (cur is Spannable) {
+            applyAliasMentionSpans(tv.context, cur, onUserBubble = onUserBubble)
+        } else {
+            val sp = SpannableString(cur)
+            applyAliasMentionSpans(tv.context, sp, onUserBubble = onUserBubble)
+            tv.text = sp
+        }
+    }
+
     // 8 distinct Light/Dark-readable accent hues for isolated multi-session collaboration groups.
     private val TEAM_COLORS_LIGHT = intArrayOf(
         Color.parseColor("#047857"), // Emerald
@@ -388,16 +565,89 @@ object UiFormatHelper {
         return palette[idx]
     }
 
-    fun formatTeamCompactLabel(team: SessionTeamInfo, verbose: Boolean = false): String {
+    /**
+     * Resolves display labels (`@alias` preferred, fallback `#xxxx`) for teammates in [team],
+     * consulting live [activeTabs] first so alias edits/clears on peers reflect immediately.
+     */
+    fun resolveTeamPeerLabels(
+        team: SessionTeamInfo,
+        activeTabs: List<AgyTabSummary> = emptyList()
+    ): List<String> {
+        val liveByConv = HashMap<String, AgyTabSummary>(activeTabs.size)
+        val liveByCode = HashMap<String, AgyTabSummary>(activeTabs.size)
+        for (t in activeTabs) {
+            if (t.conversationId.isNotBlank()) {
+                liveByConv[t.conversationId] = t
+                val code = shortSessionCode(t.conversationId).lowercase(Locale.ROOT)
+                if (code.isNotEmpty() && (!liveByCode.containsKey(code) || t.alias.isNotBlank())) {
+                    liveByCode[code] = t
+                }
+            }
+        }
+        val memberByCode = HashMap<String, String>(team.members.size)
+        for (m in team.members) {
+            val codeKey = m.shortId.trim().lowercase(Locale.ROOT)
+            val liveTab = (if (m.conversationId.isNotBlank()) liveByConv[m.conversationId] else null)
+                ?: (if (codeKey.isNotEmpty()) liveByCode[codeKey] else null)
+            val resolvedAlias = if (liveTab != null) liveTab.alias.trim() else m.alias.trim()
+            val label = if (resolvedAlias.isNotEmpty()) "@$resolvedAlias" else m.shortId.trim()
+            if (codeKey.isNotEmpty() && label.isNotEmpty()) {
+                memberByCode[codeKey] = label
+            }
+        }
+
+        if (team.members.isNotEmpty()) {
+            val directMembers = team.members.filter { it.direct }
+            val chosen = if (directMembers.isNotEmpty()) directMembers else team.members
+            val labels = chosen.mapNotNull { m ->
+                val codeKey = m.shortId.trim().lowercase(Locale.ROOT)
+                val liveTab = (if (m.conversationId.isNotBlank()) liveByConv[m.conversationId] else null)
+                    ?: (if (codeKey.isNotEmpty()) liveByCode[codeKey] else null)
+                val al = if (liveTab != null) liveTab.alias.trim() else m.alias.trim()
+                val label = if (al.isNotEmpty()) "@$al" else m.shortId.trim()
+                label.ifEmpty { null }
+            }
+            if (labels.isNotEmpty()) return labels
+        }
+
         val displayPeers = if (team.directPeers.isNotEmpty()) team.directPeers else team.peers
-        if (displayPeers.isEmpty()) {
+        if (displayPeers.isNotEmpty()) {
+            return displayPeers.map { code ->
+                val codeKey = code.trim().lowercase(Locale.ROOT)
+                val liveTab = liveByCode[codeKey]
+                if (liveTab != null) {
+                    val al = liveTab.alias.trim()
+                    if (al.isNotEmpty()) "@$al" else code
+                } else {
+                    memberByCode[codeKey]
+                        ?: team.peerAliases.entries.firstOrNull { it.key.equals(code, ignoreCase = true) }
+                            ?.value?.trim()?.takeIf { it.isNotEmpty() }?.let { "@$it" }
+                        ?: code
+                }
+            }
+        }
+
+        return if (team.directPeerLabels.isNotEmpty()) team.directPeerLabels else team.peerLabels
+    }
+
+    fun formatTeamCompactLabel(
+        team: SessionTeamInfo,
+        verbose: Boolean = false,
+        activeTabs: List<AgyTabSummary> = emptyList()
+    ): String {
+        val displayLabels = resolveTeamPeerLabels(team, activeTabs)
+        if (displayLabels.isEmpty()) {
+            if (verbose && team.summaryText.isNotBlank()) {
+                return "⚡ ${team.summaryText} ▾"
+            }
             return if (verbose) "⚡ 协同中 (${team.memberCount}) ▾" else "⚡ 协同 ${team.memberCount}"
         }
-        val first = displayPeers.first()
-        val extraCount = maxOf(team.memberCount - 2, displayPeers.size - 1).coerceAtLeast(0)
+        val first = displayLabels.first()
+        val peerTotal = maxOf(team.memberCount - 1, displayLabels.size).coerceAtLeast(1)
+        val extraCount = (peerTotal - 1).coerceAtLeast(0)
         return if (verbose) {
             if (extraCount > 0) {
-                "⚡ 协同 ${team.memberCount} · $first +$extraCount ▾"
+                "⚡ 与 $first 等 $peerTotal 个协同 ▾"
             } else {
                 "⚡ 与 $first 协同 ▾"
             }
@@ -410,7 +660,13 @@ object UiFormatHelper {
         }
     }
 
-    fun applyTeamBadge(tv: TextView, team: SessionTeamInfo, verbose: Boolean = false) {
+    fun applyTeamBadge(
+        tv: TextView,
+        team: SessionTeamInfo,
+        verbose: Boolean = false,
+        activeTabs: List<AgyTabSummary> = emptyList(),
+        labelOverride: String? = null
+    ) {
         val ctx = tv.context
         val dp = ctx.resources.displayMetrics.density
         val night = ThemeHelper.isNightMode(ctx)
@@ -426,7 +682,8 @@ object UiFormatHelper {
         tv.background = bg
         tv.setTextColor(accent)
         tv.setTypeface(null, Typeface.BOLD)
-        tv.text = formatTeamCompactLabel(team, verbose = verbose)
+        tv.text = labelOverride?.takeIf { it.isNotBlank() }
+            ?: formatTeamCompactLabel(team, verbose = verbose, activeTabs = activeTabs)
     }
 
     fun formatTimerCountdown(timer: AgyTimerSummary, nowMs: Long = System.currentTimeMillis()): String {

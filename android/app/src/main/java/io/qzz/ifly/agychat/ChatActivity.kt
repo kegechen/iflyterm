@@ -169,6 +169,7 @@ class ChatActivity : AppCompatActivity() {
     private var isResumingConversation: Boolean = false
     private var activeCustomResumeSheet: BottomSheetDialog? = null
     private var activeRoleSheet: BottomSheetDialog? = null
+    private var activeAliasSheet: BottomSheetDialog? = null
     private var activeBtwSheet: BottomSheetDialog? = null
 
     private val previewFileLauncher = registerForActivityResult(
@@ -506,6 +507,16 @@ class ChatActivity : AppCompatActivity() {
         binding.tvChatRoleBadge.setOnClickListener {
             if (activeSessionKind == "main") {
                 openSessionRoleSheet()
+            }
+        }
+        binding.tvChatAliasBadge.setOnClickListener {
+            if (activeSessionKind == "main") {
+                showEditTitleSheet(focusAlias = true)
+            }
+        }
+        binding.tvChatShortCode.setOnClickListener {
+            if (activeSessionKind == "main") {
+                showEditTitleSheet(focusAlias = true)
             }
         }
         binding.btnChatDismissState.setOnClickListener { dismissCurrentSessionState() }
@@ -1698,19 +1709,29 @@ class ChatActivity : AppCompatActivity() {
             return
         }
         val options = candidates.map { (code, tab) ->
+            val cleanAlias = tab.alias.trim()
             val agentLabel = SlashCompletionHelper.providerDisplayLabel(SlashCompletionHelper.effectiveProvider(tab))
             val statusLabel = SlashCompletionHelper.sessionStateLabel(tab.runState)
+            val roleBadge = tab.role?.badge?.trim().orEmpty()
             val fallbackTitle = tab.cwd.substringAfterLast('\\').substringAfterLast('/').ifBlank { "PID ${tab.wtPid}" }
             val title = tab.title.ifBlank { fallbackTitle }
             val sub = buildString {
-                append("$agentLabel · $statusLabel · PID ${tab.wtPid}")
+                append("$agentLabel · $statusLabel")
+                if (roleBadge.isNotEmpty()) append(" · $roleBadge")
+                append(" · PID ${tab.wtPid}")
                 if (tab.cwd.isNotBlank()) append(" · ${tab.cwd}")
             }
+            val headline = if (cleanAlias.isNotEmpty()) {
+                if (code.isNotEmpty()) "@$cleanAlias · $code  $title" else "@$cleanAlias  $title"
+            } else {
+                "@$code  $title"
+            }
+            val insertToken = cleanAlias.ifEmpty { code }
             ThemeHelper.SheetAction(
-                title = "@$code  $title",
+                title = headline,
                 subtitle = sub
             ) {
-                insertMentionAtCursor(code)
+                insertMentionAtCursor(insertToken)
             }
         }
         ThemeHelper.showActionSheet(
@@ -1794,119 +1815,55 @@ class ChatActivity : AppCompatActivity() {
         }
     }
 
-    private fun showEditTitleSheet() {
-        if (isFinishing || isDestroyed) return
-        val cid = conversationId.trim()
-        if (cid.isBlank()) {
-            Toast.makeText(this, "请先发送首条消息生成对话后再修改标题", Toast.LENGTH_SHORT).show()
+    private fun showEditTitleSheet(focusAlias: Boolean = false) {
+        if (isFinishing || isDestroyed || activeSessionKind != "main") return
+        val targetConvId = rootConversationId.ifBlank { conversationId }.trim()
+        val targetPid = if (boundPid > 0L) boundPid else rootBoundPid
+        if (targetConvId.isEmpty() && targetPid <= 0L) {
+            Toast.makeText(this, "当前会话尚未就绪，暂无法编辑名称与别名", Toast.LENGTH_SHORT).show()
             return
         }
         val app = AgyChatApp.instance
         if (app.getActiveHostId() != boundHostId || app.currentHostEpoch() != boundEpoch) {
             return
         }
-
-        val dp = resources.displayMetrics.density
-        val (sheet, root) = ThemeHelper.createStyledSheet(this)
-        root.addView(ThemeHelper.createSheetHeader(this, "对话标题", "自定义名称或按最新话题自动更新"))
-
-        val curTitle = binding.tvChatTitle.text?.toString().orEmpty()
-        val etTitle = ThemeHelper.createStyledEditText(this, "输入新标题（留空恢复默认）", curTitle)
-        etTitle.setSelection(etTitle.text.length)
-        root.addView(etTitle)
-
-        fun submitTitleChange(title: String, mode: String, okToast: String) {
-            val reqTag = HostTag(boundHostId, boundEpoch)
-            val targetCid = cid
-            val targetSession = warmSession
-            sheet.dismiss()
-            scope.launch {
-                try {
-                    val newTitle = withContext(Dispatchers.IO) {
-                        AgyChatApp.instance.api.updateConversationTitle(
-                            conversationId = targetCid,
-                            title = title,
-                            mode = mode,
-                            hostTag = reqTag
-                        )
-                    }
-                    if (isFinishing || isDestroyed ||
-                        AgyChatApp.instance.getActiveHostId() != reqTag.hostId ||
-                        AgyChatApp.instance.currentHostEpoch() != reqTag.epoch ||
-                        conversationId != targetCid
-                    ) {
-                        return@launch
-                    }
-                    val display = newTitle.ifBlank { curTitle }
+        val curTitle = rootTitle.ifBlank { binding.tvChatTitle.text?.toString().orEmpty() }
+        val curAlias = resolveCurrentSessionAlias()
+        val targetSession = warmSession
+        runCatching { activeAliasSheet?.dismiss() }
+        var createdSheet: BottomSheetDialog? = null
+        createdSheet = SessionAliasSheetHelper.show(
+            activity = this,
+            scope = scope,
+            conversationId = targetConvId,
+            wtPid = targetPid,
+            currentTitle = curTitle,
+            currentAlias = curAlias,
+            focusAlias = focusAlias,
+            onAliasChanged = { newAlias, _, _ ->
+                if (isFinishing || isDestroyed) return@show
+                if (warmSession === targetSession) {
+                    targetSession.alias = newAlias
+                    targetSession.aliasSynced = true
+                }
+                updateTeamBadgeUi()
+            },
+            onTitleChanged = { newTitle ->
+                if (isFinishing || isDestroyed) return@show
+                val display = newTitle.ifBlank { curTitle }
+                if (warmSession === targetSession) {
                     targetSession.title = display
+                    rootTitle = display
                     binding.tvChatTitle.text = display
-                    Toast.makeText(this@ChatActivity, okToast, Toast.LENGTH_SHORT).show()
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (t: Throwable) {
-                    if (!isFinishing && !isDestroyed) {
-                        Toast.makeText(this@ChatActivity, "更新标题失败: ${t.message}", Toast.LENGTH_LONG).show()
-                    }
+                }
+            },
+            onDismiss = {
+                if (activeAliasSheet === createdSheet) {
+                    activeAliasSheet = null
                 }
             }
-        }
-
-        val quickRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, (12 * dp).toInt(), 0, 0)
-        }
-        val btnAuto = MaterialButton(
-            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
-        ).apply {
-            text = "自动更新标题"
-            textSize = 13f
-            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.accent_blue))
-            setOnClickListener {
-                submitTitleChange(title = "", mode = "auto", okToast = "已按最新话题自动更新标题")
-            }
-        }
-        val btnReset = MaterialButton(
-            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
-        ).apply {
-            text = "恢复默认"
-            textSize = 13f
-            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_secondary))
-            setOnClickListener {
-                submitTitleChange(title = "", mode = "reset", okToast = "已恢复默认标题")
-            }
-        }
-        quickRow.addView(btnAuto, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (6 * dp).toInt() })
-        quickRow.addView(btnReset, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = (6 * dp).toInt() })
-        root.addView(quickRow)
-
-        val btnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, (10 * dp).toInt(), 0, 0)
-        }
-        val btnCancel = MaterialButton(
-            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
-        ).apply {
-            text = "取消"
-            textSize = 13.5f
-            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_secondary))
-            setOnClickListener { sheet.dismiss() }
-        }
-        val btnSave = MaterialButton(this).apply {
-            text = "保存标题"
-            textSize = 13.5f
-            setOnClickListener {
-                val input = etTitle.text.toString().trim()
-                if (input.isEmpty()) {
-                    submitTitleChange(title = "", mode = "reset", okToast = "已恢复默认标题")
-                } else {
-                    submitTitleChange(title = input, mode = "", okToast = "标题已更新")
-                }
-            }
-        }
-        btnRow.addView(btnCancel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (6 * dp).toInt() })
-        btnRow.addView(btnSave, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = (6 * dp).toInt() })
-        root.addView(btnRow)
-        MonitorSheetHelper.showLifecycleBoundSheet(this, sheet, root)
+        )
+        activeAliasSheet = createdSheet
     }
 
     private fun setupInputImagePaste() {
@@ -2404,6 +2361,8 @@ class ChatActivity : AppCompatActivity() {
         dismissActiveAuthSheet()
         runCatching { activeRoleSheet?.dismiss() }
         activeRoleSheet = null
+        runCatching { activeAliasSheet?.dismiss() }
+        activeAliasSheet = null
         runCatching { activeBtwSheet?.dismiss() }
         activeBtwSheet = null
         if (forceResetBlank || newConvId.isBlank()) {
@@ -2548,6 +2507,8 @@ class ChatActivity : AppCompatActivity() {
         activeCustomResumeSheet = null
         runCatching { activeRoleSheet?.dismiss() }
         activeRoleSheet = null
+        runCatching { activeAliasSheet?.dismiss() }
+        activeAliasSheet = null
         runCatching { activeBtwSheet?.dismiss() }
         activeBtwSheet = null
         if (::binding.isInitialized) {
@@ -3735,6 +3696,8 @@ class ChatActivity : AppCompatActivity() {
             closeChatSearch()
         }
         dismissActiveAuthSheet()
+        runCatching { activeAliasSheet?.dismiss() }
+        activeAliasSheet = null
         runCatching { activeBtwSheet?.dismiss() }
         activeBtwSheet = null
 
@@ -4240,9 +4203,55 @@ class ChatActivity : AppCompatActivity() {
         )
     }
 
+    private fun resolveCurrentSessionAlias(): String {
+        if (activeSessionKind != "main") return ""
+        if (::warmSession.isInitialized && (warmSession.aliasSynced || warmSession.alias.isNotBlank())) {
+            return warmSession.alias.trim()
+        }
+        val cached = ChatSessionStore.getCachedConversations(boundHostId) ?: return ""
+        val cid = rootConversationId.trim().ifBlank { conversationId.trim() }
+        val pid = if (boundPid > 0L) boundPid else rootBoundPid
+        if (cid.isNotEmpty() || pid > 0L) {
+            val matchedTab = cached.tabs.firstOrNull { t ->
+                (cid.isNotEmpty() && t.conversationId == cid) || (pid > 0L && t.wtPid == pid)
+            }
+            if (matchedTab != null) return matchedTab.alias.trim()
+        }
+        if (cid.isNotEmpty()) {
+            val matchedConv = cached.conversations.firstOrNull { it.conversationId == cid }
+            if (matchedConv != null) return matchedConv.alias.trim()
+        }
+        return ""
+    }
+
+    private fun updateAliasBadgeUi() {
+        if (!::binding.isInitialized) return
+        if (activeSessionKind != "main") {
+            binding.tvChatAliasBadge.visibility = View.GONE
+            binding.tvChatShortCode.visibility = View.GONE
+            return
+        }
+        val alias = resolveCurrentSessionAlias()
+        if (alias.isNotEmpty()) {
+            binding.tvChatAliasBadge.visibility = View.VISIBLE
+            UiFormatHelper.applyAliasBadge(binding.tvChatAliasBadge, alias)
+            val shortCode = UiFormatHelper.shortSessionCode(rootConversationId.ifBlank { conversationId })
+            if (shortCode.isNotEmpty()) {
+                binding.tvChatShortCode.visibility = View.VISIBLE
+                binding.tvChatShortCode.text = shortCode
+            } else {
+                binding.tvChatShortCode.visibility = View.GONE
+            }
+        } else {
+            binding.tvChatAliasBadge.visibility = View.GONE
+            binding.tvChatShortCode.visibility = View.GONE
+        }
+    }
+
     private fun updateTeamBadgeUi() {
         if (!::binding.isInitialized) return
         updateRoleBadgeUi()
+        updateAliasBadgeUi()
         if (activeSessionKind != "main") {
             currentTeamInfo = null
             binding.tvChatTaskBadge.visibility = View.GONE
@@ -4270,16 +4279,21 @@ class ChatActivity : AppCompatActivity() {
         val activeTab = if (boundPid > 0L && rootConversationId.isNotBlank()) {
             tabs.firstOrNull { tab -> tab.conversationId == rootConversationId }
         } else null
-        val team = activeTab?.team
+        val team = if (::warmSession.isInitialized && warmSession.teamSynced) {
+            warmSession.team
+        } else {
+            activeTab?.team
+        }
         if (team != null && team.memberCount >= 2) {
             currentTeamInfo = team
             binding.tvChatTeamBadge.visibility = View.VISIBLE
-            UiFormatHelper.applyTeamBadge(binding.tvChatTeamBadge, team, verbose = true)
+            UiFormatHelper.applyTeamBadge(binding.tvChatTeamBadge, team, verbose = true, activeTabs = tabs)
         } else {
             currentTeamInfo = null
             binding.tvChatTeamBadge.visibility = View.GONE
         }
-        val anyChipVisible = binding.tvChatTaskBadge.visibility == View.VISIBLE ||
+        val anyChipVisible = binding.tvChatAliasBadge.visibility == View.VISIBLE ||
+            binding.tvChatTaskBadge.visibility == View.VISIBLE ||
             binding.tvChatTimerBadge.visibility == View.VISIBLE ||
             binding.tvChatTeamBadge.visibility == View.VISIBLE
         binding.hsvChatChips.visibility = if (anyChipVisible) View.VISIBLE else View.GONE
@@ -4334,51 +4348,120 @@ class ChatActivity : AppCompatActivity() {
         }
         ensureMentionTabsFresh(force = false)
         val tabs = ChatSessionStore.getCachedConversations(boundHostId)?.tabs.orEmpty()
-        val orderedCodes = LinkedHashSet<String>().apply {
-            addAll(team.directPeers)
-            addAll(team.peers)
-        }.toList()
         val options = buildList {
-            for (peerCode in orderedCodes) {
-                val peerTab = tabs.firstOrNull {
-                    it.hasAgy &&
-                        it.wtPid != rootBoundPid &&
-                        it.conversationId != rootConversationId &&
-                        it.team?.teamId == team.teamId &&
-                        UiFormatHelper.shortSessionCode(it.conversationId).equals(peerCode, ignoreCase = true)
-                }
-                val relLabel = if (team.directPeers.contains(peerCode)) "直接协作" else "同组会话"
-                if (peerTab != null) {
-                    val peerTitle = peerTab.title.ifBlank { "PID ${peerTab.wtPid}" }
-                    val provLabel = SlashCompletionHelper.providerDisplayLabel(SlashCompletionHelper.effectiveProvider(peerTab))
-                    val stateLabel = SlashCompletionHelper.sessionStateLabel(peerTab.runState)
-                    add(
-                        ThemeHelper.SheetAction(
-                            title = "切换到 $peerCode · $peerTitle",
-                            subtitle = "$provLabel · $stateLabel · $relLabel"
-                        ) {
-                            startActivity(
-                                Intent(this@ChatActivity, ChatActivity::class.java).apply {
-                                    putExtra(EXTRA_HOST_ID, boundHostId)
-                                    putExtra(EXTRA_CONV_ID, peerTab.conversationId)
-                                    putExtra(EXTRA_WT_PID, peerTab.wtPid)
-                                    putExtra(EXTRA_TITLE, peerTab.title)
-                                    putExtra(EXTRA_CWD, peerTab.cwd)
+            if (team.members.isNotEmpty()) {
+                for (m in team.members.sortedByDescending { it.direct }) {
+                    val peerTab = tabs.firstOrNull {
+                        it.hasAgy &&
+                            it.wtPid != rootBoundPid &&
+                            it.conversationId != rootConversationId &&
+                            ((m.conversationId.isNotBlank() && it.conversationId == m.conversationId) ||
+                                (m.shortId.isNotBlank() && UiFormatHelper.shortSessionCode(it.conversationId).equals(m.shortId, ignoreCase = true)))
+                    }
+                    val peerCode = m.shortId.ifBlank {
+                        peerTab?.let { UiFormatHelper.shortSessionCode(it.conversationId) }.orEmpty()
+                    }
+                    val liveAlias = if (peerTab != null) peerTab.alias.trim() else m.alias.trim()
+                    val relLabel = if (m.direct) "直接协作" else "同组会话"
+                    val displayIdentity = buildString {
+                        if (liveAlias.isNotEmpty()) {
+                            append("@$liveAlias")
+                            if (peerCode.isNotEmpty()) append(" · $peerCode")
+                        } else if (peerCode.isNotEmpty()) {
+                            append(peerCode)
+                        }
+                    }
+                    if (peerTab != null) {
+                        val peerTitle = peerTab.title.ifBlank { m.title.ifBlank { "PID ${peerTab.wtPid}" } }
+                        val provLabel = SlashCompletionHelper.providerDisplayLabel(SlashCompletionHelper.effectiveProvider(peerTab))
+                        val stateLabel = SlashCompletionHelper.sessionStateLabel(peerTab.runState)
+                        add(
+                            ThemeHelper.SheetAction(
+                                title = "切换到 $displayIdentity · $peerTitle",
+                                subtitle = "$provLabel · $stateLabel · $relLabel"
+                            ) {
+                                startActivity(
+                                    Intent(this@ChatActivity, ChatActivity::class.java).apply {
+                                        putExtra(EXTRA_HOST_ID, boundHostId)
+                                        putExtra(EXTRA_CONV_ID, peerTab.conversationId)
+                                        putExtra(EXTRA_WT_PID, peerTab.wtPid)
+                                        putExtra(EXTRA_TITLE, peerTab.title)
+                                        putExtra(EXTRA_CWD, peerTab.cwd)
+                                    }
+                                )
+                                finish()
+                            }
+                        )
+                    }
+                    val mentionToken = liveAlias.ifEmpty { peerCode }
+                    if (isSlashActionAllowed() && mentionToken.isNotEmpty()) {
+                        add(
+                            ThemeHelper.SheetAction(
+                                title = "在输入框插入 @$mentionToken",
+                                subtitle = if (liveAlias.isNotEmpty() && peerCode.isNotEmpty()) {
+                                    "快速提及该协同会话（$peerCode · $relLabel）"
+                                } else {
+                                    "快速提及该协同会话（$relLabel）"
                                 }
-                            )
-                            finish()
-                        }
-                    )
+                            ) {
+                                insertMentionAtCursor(mentionToken)
+                            }
+                        )
+                    }
                 }
-                if (isSlashActionAllowed()) {
-                    add(
-                        ThemeHelper.SheetAction(
-                            title = "在输入框插入 @$peerCode",
-                            subtitle = "快速提及该协同会话（$relLabel）"
-                        ) {
-                            insertMentionAtCursor(peerCode)
-                        }
-                    )
+            } else {
+                val orderedCodes = LinkedHashSet<String>().apply {
+                    addAll(team.directPeers)
+                    addAll(team.peers)
+                }.toList()
+                for (peerCode in orderedCodes) {
+                    val peerTab = tabs.firstOrNull {
+                        it.hasAgy &&
+                            it.wtPid != rootBoundPid &&
+                            it.conversationId != rootConversationId &&
+                            it.team?.teamId == team.teamId &&
+                            UiFormatHelper.shortSessionCode(it.conversationId).equals(peerCode, ignoreCase = true)
+                    }
+                    val liveAlias = if (peerTab != null) {
+                        peerTab.alias.trim()
+                    } else {
+                        team.peerAliases.entries.firstOrNull { it.key.equals(peerCode, ignoreCase = true) }?.value?.trim().orEmpty()
+                    }
+                    val relLabel = if (team.directPeers.contains(peerCode)) "直接协作" else "同组会话"
+                    val displayIdentity = if (liveAlias.isNotEmpty()) "@$liveAlias · $peerCode" else peerCode
+                    if (peerTab != null) {
+                        val peerTitle = peerTab.title.ifBlank { "PID ${peerTab.wtPid}" }
+                        val provLabel = SlashCompletionHelper.providerDisplayLabel(SlashCompletionHelper.effectiveProvider(peerTab))
+                        val stateLabel = SlashCompletionHelper.sessionStateLabel(peerTab.runState)
+                        add(
+                            ThemeHelper.SheetAction(
+                                title = "切换到 $displayIdentity · $peerTitle",
+                                subtitle = "$provLabel · $stateLabel · $relLabel"
+                            ) {
+                                startActivity(
+                                    Intent(this@ChatActivity, ChatActivity::class.java).apply {
+                                        putExtra(EXTRA_HOST_ID, boundHostId)
+                                        putExtra(EXTRA_CONV_ID, peerTab.conversationId)
+                                        putExtra(EXTRA_WT_PID, peerTab.wtPid)
+                                        putExtra(EXTRA_TITLE, peerTab.title)
+                                        putExtra(EXTRA_CWD, peerTab.cwd)
+                                    }
+                                )
+                                finish()
+                            }
+                        )
+                    }
+                    val mentionToken = liveAlias.ifEmpty { peerCode }
+                    if (isSlashActionAllowed()) {
+                        add(
+                            ThemeHelper.SheetAction(
+                                title = "在输入框插入 @$mentionToken",
+                                subtitle = "快速提及该协同会话（$relLabel）"
+                            ) {
+                                insertMentionAtCursor(mentionToken)
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -5348,6 +5431,16 @@ class ChatActivity : AppCompatActivity() {
                 ) { dismissCurrentSessionState() }
             )
         }
+        val curAlias = resolveCurrentSessionAlias()
+        if (curAlias.isNotEmpty()) {
+            sessionItems.add(
+                GlobalMoreSheetHelper.MenuItem.Action(
+                    title = "会话别名",
+                    value = "@$curAlias",
+                    subtitle = "点击复制 @$curAlias，便于跨会话 @ 提及"
+                ) { UiFormatHelper.copySessionAlias(this, curAlias) }
+            )
+        }
         val shortCode = UiFormatHelper.shortSessionCode(conversationId)
         if (shortCode.isNotEmpty()) {
             sessionItems.add(
@@ -5381,13 +5474,12 @@ class ChatActivity : AppCompatActivity() {
                     }
                 ) { openSessionRoleSheet() }
             )
-        }
-        if (activeSessionKind == "main" && conversationId.isNotBlank()) {
             sessionItems.add(
                 GlobalMoreSheetHelper.MenuItem.Action(
-                    title = "修改 / 自动更新标题",
-                    subtitle = "自定义对话名称，或按最新话题自动提炼"
-                ) { showEditTitleSheet() }
+                    title = "🏷 名称与别名",
+                    value = if (curAlias.isNotEmpty()) "@$curAlias" else "设置别名/标题",
+                    subtitle = "设置全局唯一 @别名、自定义会话标题或 AI 自动总结"
+                ) { showEditTitleSheet(focusAlias = false) }
             )
         }
         sessionItems.add(
@@ -6238,7 +6330,11 @@ class ChatMessageAdapter(
             b.tvUserContent.alpha = 1f
             if (cleanText.isNotEmpty()) {
                 b.tvUserContent.visibility = View.VISIBLE
-                b.tvUserContent.text = cleanText
+                b.tvUserContent.text = UiFormatHelper.highlightAliasMentions(
+                    b.root.context,
+                    cleanText,
+                    onUserBubble = true
+                )
                 SelectableLinkMovementMethod.applyTo(b.tvUserContent, onOpenUrl)
             } else {
                 b.tvUserContent.visibility = View.GONE
@@ -6292,7 +6388,11 @@ class ChatMessageAdapter(
             b.tvUserContent.alpha = 1f
             if (cleanText.isNotEmpty()) {
                 b.tvUserContent.visibility = View.VISIBLE
-                b.tvUserContent.text = cleanText
+                b.tvUserContent.text = UiFormatHelper.highlightAliasMentions(
+                    b.root.context,
+                    cleanText,
+                    onUserBubble = true
+                )
             } else {
                 b.tvUserContent.visibility = View.GONE
             }
@@ -6438,6 +6538,7 @@ class ChatMessageAdapter(
                 b.tvAssistantContent.visibility = View.VISIBLE
                 b.tvAssistantContent.highlightColor = ContextCompat.getColor(ctx, R.color.text_highlight)
                 markwon.setMarkdown(b.tvAssistantContent, item.content)
+                UiFormatHelper.applyAliasMentionSpans(b.tvAssistantContent, onUserBubble = false)
                 SelectableLinkMovementMethod.applyTo(b.tvAssistantContent, scopedOpenUrl)
             } else {
                 b.tvAssistantContent.visibility = View.GONE
@@ -6453,6 +6554,7 @@ class ChatMessageAdapter(
                                 setTextIsSelectable(true)
                             }
                             markwon.setMarkdown(tv, seg.markdown)
+                            UiFormatHelper.applyAliasMentionSpans(tv, onUserBubble = false)
                             SelectableLinkMovementMethod.applyTo(tv, scopedOpenUrl)
                             val lp = LinearLayout.LayoutParams(
                                 ViewGroup.LayoutParams.MATCH_PARENT,

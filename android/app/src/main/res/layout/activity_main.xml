@@ -166,7 +166,7 @@
                 android:background="@null"
                 android:drawableStart="@drawable/ic_search"
                 android:drawablePadding="8dp"
-                android:hint="搜索对话标题或内容..."
+                android:hint="搜索标题、别名、内容或 #短码..."
                 android:imeOptions="actionSearch"
                 android:inputType="text"
                 android:maxLines="1"

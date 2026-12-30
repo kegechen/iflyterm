@@ -110,12 +110,46 @@ data class SessionRoleSaveResult(
     val summary: SessionRoleSummary? = null
 )
 
+data class SessionAliasConflict(
+    val ownerConvId: String = "",
+    val ownerShortId: String = "",
+    val ownerPid: Long = 0L,
+    val ownerTitle: String = "",
+    val ownerActive: Boolean = true,
+    val errorMessage: String = ""
+)
+
+data class SessionAliasSaveResult(
+    val ok: Boolean = true,
+    val alias: String = "",
+    val conversationId: String = "",
+    val pid: Long = 0L,
+    val transferredFrom: String = "",
+    val conflict: SessionAliasConflict? = null,
+    val errorMessage: String = "",
+    val errorCode: String = ""
+)
+
+data class AgyTeamMemberSummary(
+    val conversationId: String = "",
+    val shortId: String = "",
+    val alias: String = "",
+    val wtPid: Long = 0L,
+    val title: String = "",
+    val direct: Boolean = false
+)
+
 data class SessionTeamInfo(
     val teamId: String,
     val colorIndex: Int,
     val memberCount: Int,
     val directPeers: List<String> = emptyList(),
     val peers: List<String> = emptyList(),
+    val directPeerLabels: List<String> = emptyList(),
+    val peerLabels: List<String> = emptyList(),
+    val peerAliases: Map<String, String> = emptyMap(),
+    val summaryText: String = "",
+    val members: List<AgyTeamMemberSummary> = emptyList(),
     val lastActiveAt: Long = 0L
 )
 
@@ -164,6 +198,7 @@ data class AgyTabSummary(
     val activeTasks: List<AgyTaskSummary> = emptyList(),
     val draftText: String = "",
     val draftUpdatedAt: Long = 0L,
+    val alias: String = "",
     val role: SessionRoleSummary? = null
 )
 
@@ -184,6 +219,7 @@ data class AgyConversationSummary(
     val stateSeq: Long = 0L,
     val draftText: String = "",
     val draftUpdatedAt: Long = 0L,
+    val alias: String = "",
     val role: SessionRoleSummary? = null
 )
 
@@ -614,8 +650,12 @@ data class ChatSnapshot(
     val hasServerDraft: Boolean = false,
     val draftText: String = "",
     val draftUpdatedAt: Long = 0L,
+    val hasAliasField: Boolean = false,
+    val alias: String = "",
     val hasRoleField: Boolean = false,
-    val role: SessionRoleSummary? = null
+    val role: SessionRoleSummary? = null,
+    val hasTeamField: Boolean = false,
+    val team: SessionTeamInfo? = null
 )
 
 object AgyJsonParser {
@@ -651,6 +691,7 @@ object AgyJsonParser {
                     activeTasks = parseActiveTasks(o.optJSONArray("active_tasks")),
                     draftText = o.optString("draft_text", ""),
                     draftUpdatedAt = o.optLong("draft_updated_at", 0L),
+                    alias = o.optString("alias", "").trim(),
                     role = parseSessionRoleSummary(o.optJSONObject("role"))
                 )
             )
@@ -677,6 +718,7 @@ object AgyJsonParser {
                     stateSeq = o.optLong("state_seq", 0L),
                     draftText = o.optString("draft_text", ""),
                     draftUpdatedAt = o.optLong("draft_updated_at", 0L),
+                    alias = o.optString("alias", "").trim(),
                     role = parseSessionRoleSummary(o.optJSONObject("role"))
                 )
             )
@@ -883,12 +925,52 @@ object AgyJsonParser {
             }
             return out
         }
+        val peerAliases = LinkedHashMap<String, String>()
+        val aliasMapObj = o.optJSONObject("peer_aliases")
+        if (aliasMapObj != null) {
+            val keys = aliasMapObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next().trim()
+                val v = aliasMapObj.optString(k, "").trim()
+                if (k.isNotEmpty() && v.isNotEmpty()) {
+                    peerAliases[k] = v
+                }
+            }
+        }
+        val membersArr = o.optJSONArray("members")
+        val members = if (membersArr != null && membersArr.length() > 0) {
+            ArrayList<AgyTeamMemberSummary>(membersArr.length()).apply {
+                for (i in 0 until membersArr.length()) {
+                    val m = membersArr.optJSONObject(i) ?: continue
+                    val cid = m.optString("conversation_id", "").trim()
+                    val shortId = m.optString("short_id", "").trim()
+                    if (cid.isEmpty() && shortId.isEmpty()) continue
+                    add(
+                        AgyTeamMemberSummary(
+                            conversationId = cid,
+                            shortId = shortId,
+                            alias = m.optString("alias", "").trim(),
+                            wtPid = m.optLong("wt_pid", 0L),
+                            title = m.optString("title", "").trim(),
+                            direct = m.optBoolean("direct", false)
+                        )
+                    )
+                }
+            }
+        } else {
+            emptyList()
+        }
         return SessionTeamInfo(
             teamId = teamId,
             colorIndex = o.optInt("color_index", 0),
             memberCount = memberCount,
             directPeers = readStrings(o.optJSONArray("direct_peers")),
             peers = readStrings(o.optJSONArray("peers")),
+            directPeerLabels = readStrings(o.optJSONArray("direct_peer_labels")),
+            peerLabels = readStrings(o.optJSONArray("peer_labels")),
+            peerAliases = peerAliases,
+            summaryText = o.optString("summary_text", "").trim(),
+            members = members,
             lastActiveAt = o.optLong("last_active_at", 0L)
         )
     }
@@ -1090,8 +1172,12 @@ object AgyJsonParser {
         val activeTimers = if (hasActiveTimers && !root.isNull("active_timers")) parseActiveTimers(root.optJSONArray("active_timers")) else emptyList()
         val hasActiveTasks = root.has("active_tasks")
         val activeTasks = if (hasActiveTasks && !root.isNull("active_tasks")) parseActiveTasks(root.optJSONArray("active_tasks")) else emptyList()
+        val hasAliasField = root.has("alias")
+        val parsedAlias = if (hasAliasField && !root.isNull("alias")) root.optString("alias", "").trim() else ""
         val hasRoleField = root.has("role")
         val parsedRole = if (hasRoleField && !root.isNull("role")) parseSessionRoleSummary(root.optJSONObject("role")) else null
+        val hasTeamField = root.has("team")
+        val parsedTeam = if (hasTeamField && !root.isNull("team")) root.optJSONObject("team")?.let { parseSessionTeam(it) } else null
 
         return ChatSnapshot(
             type = root.optString("type", "snapshot"),
@@ -1119,8 +1205,12 @@ object AgyJsonParser {
             hasServerDraft = hasServerDraft,
             draftText = serverDraftText,
             draftUpdatedAt = serverDraftUpdatedAt,
+            hasAliasField = hasAliasField,
+            alias = parsedAlias,
             hasRoleField = hasRoleField,
-            role = parsedRole
+            role = parsedRole,
+            hasTeamField = hasTeamField,
+            team = parsedTeam
         )
     }
 
