@@ -213,6 +213,40 @@ func mcpDiagToolList() []map[string]any {
 				},
 			},
 		},
+		{
+			"name":        "tailterm_voice_perf",
+			"description": "查询、开关或分析语音通话端到端性能埋点（按 trace_id 查单次全链路分段耗时，或按时间范围统计均值/P50/P90/P95 及最慢环节定位）。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action": map[string]any{
+						"type":        "string",
+						"enum":        []string{"analyze", "enable", "disable", "status", "clear"},
+						"description": "analyze（默认，按 trace_id 或时间范围分析）、enable/disable（开关埋点）、status（查看开关状态）、clear（清空记录）。",
+					},
+					"trace_id": map[string]any{
+						"type":        "string",
+						"description": "可选，按单个 trace_id 查看该轮完整端云分段耗时明细。",
+					},
+					"since": map[string]any{
+						"type":        "string",
+						"description": "可选，起始时间或相对时长（如 1h、24h、7d 或 RFC3339）。",
+					},
+					"until": map[string]any{
+						"type":        "string",
+						"description": "可选，截止时间（RFC3339 或 YYYY-MM-DD HH:MM:SS）。",
+					},
+					"engine_mode": map[string]any{
+						"type":        "string",
+						"description": "可选，按引擎模式过滤（direct_main / light_http / agy_subagent）。",
+					},
+					"limit": map[string]any{
+						"type":        "integer",
+						"description": "最多分析轮次（默认 100）。",
+					},
+				},
+			},
+		},
 	}
 }
 
@@ -244,8 +278,129 @@ func dispatchMCPDiagTool(baseURL, name string, args map[string]any) (string, boo
 			tailLines = int(v)
 		}
 		return toolDiagADBPull(serial, tailLines)
+	case "tailterm_voice_perf":
+		return toolDiagVoicePerf(baseURL, args)
 	default:
 		return "unknown tool: " + name, true
+	}
+}
+
+func toolDiagVoicePerf(baseURL string, args map[string]any) (string, bool) {
+	action, _ := args["action"].(string)
+	if action == "" {
+		action = "analyze"
+	}
+	switch action {
+	case "enable", "disable":
+		on := action == "enable"
+		payload, _ := json.Marshal(map[string]bool{"enabled": on})
+		req, err := http.NewRequest(http.MethodPost, baseURL+"/api/diag/voice-perf/config", bytes.NewReader(payload))
+		if err != nil {
+			return err.Error(), true
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if _, tok := readLocalWebDaemonAccess(); tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		resp, err := (&http.Client{Timeout: 4 * time.Second}).Do(req)
+		if err != nil {
+			st := newVoicePerfStore(stateRootDir())
+			if serr := st.SetEnabled(on); serr != nil {
+				return fmt.Sprintf("设置失败: %v", serr), true
+			}
+			return fmt.Sprintf("服务离线，已直接更新本地语音性能埋点开关为 %v。", on), false
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if resp.StatusCode >= 300 {
+			return fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body))), true
+		}
+		return fmt.Sprintf("语音性能埋点已设为 %v。", on), false
+	case "clear":
+		req, err := http.NewRequest(http.MethodDelete, baseURL+"/api/diag/voice-perf/traces", nil)
+		if err == nil {
+			if _, tok := readLocalWebDaemonAccess(); tok != "" {
+				req.Header.Set("Authorization", "Bearer "+tok)
+			}
+			if resp, derr := (&http.Client{Timeout: 4 * time.Second}).Do(req); derr == nil {
+				body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+				if resp.StatusCode >= 300 {
+					return fmt.Sprintf("清空失败 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body))), true
+				}
+				return "已清空语音性能埋点记录。", false
+			}
+		}
+		st := newVoicePerfStore(stateRootDir())
+		if err := st.Clear(); err != nil {
+			return fmt.Sprintf("清空失败: %v", err), true
+		}
+		return "已清空本地语音性能埋点记录。", false
+	case "status":
+		code, body, err := httpGetLocal(baseURL+"/api/diag/voice-perf/config", 4*time.Second)
+		if err == nil && code == http.StatusOK {
+			return string(body), false
+		}
+		st := newVoicePerfStore(stateRootDir())
+		return fmt.Sprintf("enabled=%v file=%s", st.IsEnabled(), filepath.Base(st.traceLogPath())), false
+	default:
+		q := url.Values{}
+		if v, _ := args["trace_id"].(string); strings.TrimSpace(v) != "" {
+			q.Set("trace_id", strings.TrimSpace(v))
+		}
+		if v, _ := args["since"].(string); strings.TrimSpace(v) != "" {
+			q.Set("since", strings.TrimSpace(v))
+		}
+		if v, _ := args["until"].(string); strings.TrimSpace(v) != "" {
+			q.Set("until", strings.TrimSpace(v))
+		}
+		if v, _ := args["engine_mode"].(string); strings.TrimSpace(v) != "" {
+			q.Set("engine_mode", strings.TrimSpace(v))
+		}
+		if v, ok := args["limit"].(float64); ok && int(v) > 0 {
+			q.Set("limit", fmt.Sprintf("%d", int(v)))
+		}
+		target := baseURL + "/api/diag/voice-perf/traces"
+		if enc := q.Encode(); enc != "" {
+			target += "?" + enc
+		}
+		code, body, err := httpGetLocal(target, 5*time.Second)
+		if err == nil {
+			if code == http.StatusOK {
+				var doc struct {
+					Analysis voicePerfAnalysis `json:"analysis"`
+				}
+				if json.Unmarshal(body, &doc) == nil {
+					return formatVoicePerfTextReport(doc.Analysis), false
+				}
+				return string(body), false
+			}
+			if code >= 400 && code < 500 {
+				return fmt.Sprintf("请求参数错误 (HTTP %d): %s", code, strings.TrimSpace(string(body))), true
+			}
+		}
+		st := newVoicePerfStore(stateRootDir())
+		now := time.Now()
+		since, serr := parseVoicePerfTimeParam(q.Get("since"), now)
+		if serr != nil {
+			return fmt.Sprintf("参数 since 无效: %v", serr), true
+		}
+		until, uerr := parseVoicePerfTimeParam(q.Get("until"), now)
+		if uerr != nil {
+			return fmt.Sprintf("参数 until 无效: %v", uerr), true
+		}
+		limit := 100
+		if v, ok := args["limit"].(float64); ok && int(v) > 0 {
+			limit = int(v)
+		}
+		a := st.Analyze(voicePerfQueryOpts{
+			TraceID:    q.Get("trace_id"),
+			Since:      since,
+			Until:      until,
+			EngineMode: q.Get("engine_mode"),
+			Limit:      limit,
+		})
+		return formatVoicePerfTextReport(a), false
 	}
 }
 
@@ -254,10 +409,8 @@ func httpGetLocal(targetURL string, timeout time.Duration) (int, []byte, error) 
 	if err != nil {
 		return 0, nil, err
 	}
-	if tokBytes, err := os.ReadFile(filepath.Join(stateRootDir(), "web-token")); err == nil {
-		if tok := strings.TrimSpace(string(tokBytes)); tok != "" {
-			req.Header.Set("Authorization", "Bearer "+tok)
-		}
+	if _, tok := readLocalWebDaemonAccess(); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	cli := &http.Client{Timeout: timeout}
 	resp, err := cli.Do(req)

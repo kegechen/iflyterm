@@ -396,9 +396,12 @@ func runVoiceCLI(args []string) int {
 		fmt.Println("  iflyterm voice import [auto|pi|claude|codex] [--model <模型ID>]         一键从本机 Agent 配置导入到 voice.json（不回显 URL 与 Key）")
 		fmt.Println("  iflyterm voice import-pi [--provider <名>] [--model <模型ID>]           import pi 的兼容别名")
 		fmt.Println("  iflyterm voice status                                                   查看当前语音前厅脱敏配置状态")
+		fmt.Println("  iflyterm voice perf [status|on|off|show <trace_id>|report|clear]        开关与离线分析语音全链路性能埋点")
 		return 0
 	}
 	switch args[0] {
+	case "perf":
+		return runVoicePerfCLI(args[1:])
 	case "sources":
 		profiles := discoverVoiceAgentProfiles()
 		for _, p := range profiles {
@@ -551,6 +554,178 @@ type voiceToolCall struct {
 }
 
 type voiceLocalHTTPKey struct{}
+type voiceUserConfirmedSendKey struct{}
+type voiceTraceIDContextKey struct{}
+
+// isExplicitVoiceSendConfirmation returns true ONLY when the user utters an unambiguous,
+// short send/dispatch confirmation command (e.g. "确认发送", "没问题，确认发送",
+// "确认发送，不用再问我了", "好的，直接发吧", "发送，确认发送") with ZERO leftover business
+// instructions and ZERO question/negation/condition/deferral/modification/reset words.
+// Mirrors Android VoiceTurnController.hasExplicitVoiceSendCommand identically.
+func isExplicitVoiceSendConfirmation(userText string) bool {
+	raw := strings.TrimSpace(userText)
+	if raw == "" || utf8.RuneCountInString(raw) > 24 {
+		return false
+	}
+	lowerRaw := strings.ToLower(raw)
+	// Step 1: Block ALL questions (including ASR utterances without '?'), conditions,
+	// deferrals, modifications, resets, cancellations, and direct negations BEFORE stripping idioms.
+	for _, q := range []string{
+		"吗", "么", "呢", "?", "？",
+		"是否", "能不能", "可不可以", "行不行", "要不要",
+		"发了吗", "发了没", "没有", "啥", "什么", "怎么", "为什么",
+	} {
+		if strings.Contains(lowerRaw, q) {
+			return false
+		}
+	}
+	for _, guard := range []string{
+		// Conditional
+		"如果", "要是", "假如", "倘若", "万一", "前提", "条件",
+		// Deferral / wait
+		"等等", "等一下", "等下", "等会", "等会儿", "稍等", "稍后", "一会儿再", "回头再", "晚点再", "先等",
+		"wait", "later", "hold",
+		// Modification / addition / review / reset / cancel
+		"修改", "改一下", "改一改", "先改", "再改", "重新改", "补充", "加上", "换成", "重写", "调整",
+		"先看", "看看再", "删", "清空", "清除", "重置", "取消", "算了", "中止", "停止",
+		"reset", "clear", "cancel", "stop", "abort", "don't", "dont", "do not",
+		// Direct negations (distinct from allowed "没问题"/"不用再问*"/"别再问*")
+		"不是", "没确认", "未确认", "我没说", "没说", "没让",
+		"暂时不", "暂不", "先不", "不想", "不发", "不行", "不对", "不能", "不可",
+		"还没", "还未", "不用发", "不用直接", "不要发", "不要直接", "别发", "别直接",
+	} {
+		if strings.Contains(lowerRaw, guard) {
+			return false
+		}
+	}
+	if strings.Contains(lowerRaw, "not ") || strings.HasPrefix(lowerRaw, "no ") || lowerRaw == "no" {
+		return false
+	}
+
+	norm := strings.NewReplacer(
+		" ", "", "\t", "", "\n", "", "\r", "",
+		"，", "", "。", "", "！", "", "!", "", "、", "", "：", "", ":", "", "；", "", ";", "", ",", "", ".", "",
+	).Replace(raw)
+	if norm == "" {
+		return false
+	}
+
+	// Step 2: Strip ONLY explicitly whitelisted polite idioms & "don't ask again" trailers.
+	for _, idiom := range []string{
+		"不用再问我了", "不用再问了", "不用再问", "不用问我了", "不用问了",
+		"别再问我了", "别再问了", "别再问", "别问我了", "别问了",
+		"不要再问我了", "不要再问了", "不要再问",
+		"没问题", "没毛病", "可以的", "好的", "好吧", "行吧", "行了",
+		"那就", "那先", "嗯嗯", "赶紧", "麻烦", "嗯", "行", "好", "那", "请", "就",
+	} {
+		norm = strings.ReplaceAll(norm, idiom, "")
+	}
+	if norm == "" {
+		return false
+	}
+
+	// Step 3: Block ANY remaining negation character after stripping whitelisted polite idioms.
+	for _, remNeg := range []string{"不要", "别", "不用", "没", "不"} {
+		if strings.Contains(norm, remNeg) {
+			return false
+		}
+	}
+
+	// Step 4: Require 100% consumption by 1..3 repetitions of canonical explicit send commands
+	// (handles "确认发送", "发送，确认发送", "确认发送确认发送", while rejecting ANY extra business text).
+	canonicalCmds := []string{
+		"直接发过去吧", "直接发出去吧", "直接发过去", "直接发出去",
+		"确认发送吧", "确认派发吧", "确认发送", "确认派发", "直接发送", "发送出去",
+		"发出去吧", "发过去吧", "直接发吧", "立刻发送", "马上发送", "现在发送",
+		"立刻发吧", "马上发吧", "现在发吧",
+		"发出去", "发过去", "直接发", "立刻发", "马上发", "现在发",
+		"发送吧", "派发吧", "发送", "派发", "发吧",
+	}
+	rem := norm
+	matchedCount := 0
+	for len(rem) > 0 && matchedCount < 3 {
+		found := false
+		for _, cmd := range canonicalCmds {
+			if strings.HasPrefix(rem, cmd) {
+				rem = strings.TrimPrefix(rem, cmd)
+				matchedCount++
+				found = true
+				break
+			}
+		}
+		if !found {
+			// Strip optional trailing modal particle between/after repeated commands.
+			trimmed := strings.TrimPrefix(rem, "吧")
+			trimmed = strings.TrimPrefix(trimmed, "啊")
+			trimmed = strings.TrimPrefix(trimmed, "呀")
+			trimmed = strings.TrimPrefix(trimmed, "啦")
+			trimmed = strings.TrimPrefix(trimmed, "了")
+			if len(trimmed) < len(rem) && matchedCount > 0 {
+				rem = trimmed
+				continue
+			}
+			return false
+		}
+	}
+	return rem == "" && matchedCount > 0
+}
+
+func isUserConfirmedSendContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(voiceUserConfirmedSendKey{}).(bool)
+	return v
+}
+
+func voiceTraceIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(voiceTraceIDContextKey{}).(string)
+	return sanitizeVoicePerfID(v)
+}
+
+// hasPriorVoiceProposalOrDraft returns true ONLY when the voice session already has an
+// unconsumed non-expired pending dispatch draft OR at least one prior assistant reply
+// (meaning the assistant already discussed/proposed a plan before the user confirmed sending).
+// Prevents first-turn confirmation bypass on brand-new sessions.
+func (vc *voiceConciergeManager) hasPriorVoiceProposalOrDraft(sid string) bool {
+	if vc == nil || sid == "" {
+		return false
+	}
+	now := vc.now()
+	vc.mu.Lock()
+	defer vc.mu.Unlock()
+	for _, d := range vc.dispatches {
+		if d != nil && d.VoiceSessionID == sid && !d.Consumed && now.Before(d.ExpiresAt) {
+			return true
+		}
+	}
+	if s, ok := vc.sessions[sid]; ok && s != nil {
+		for _, m := range s.Messages {
+			if m.Role == "assistant" && strings.TrimSpace(m.Content) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// clearUnconsumedDispatchesForSession purges stale unconsumed drafts for a voice session once
+// an auto_dispatched send succeeds so old drafts cannot linger or be replayed.
+func (vc *voiceConciergeManager) clearUnconsumedDispatchesForSession(sid string) {
+	if vc == nil || sid == "" {
+		return
+	}
+	vc.mu.Lock()
+	defer vc.mu.Unlock()
+	for k, d := range vc.dispatches {
+		if d != nil && d.VoiceSessionID == sid && !d.Consumed {
+			delete(vc.dispatches, k)
+		}
+	}
+}
 
 type voiceHangupEvent struct {
 	Reason   string `json:"reason"`
@@ -561,6 +736,7 @@ type voiceAutoDispatchEvent struct {
 	DispatchID   string `json:"dispatch_id"`
 	TargetWTPID  uint32 `json:"target_wt_pid"`
 	DeliveryMode string `json:"delivery_mode"` // "direct" | "queued"
+	Reason       string `json:"reason,omitempty"` // "user_confirmed" | "read_only_fast"
 	Summary      string `json:"summary"`
 	Prompt       string `json:"prompt"`
 }
@@ -598,8 +774,10 @@ type voiceSession struct {
 	WatermarkWTPID         uint32
 	LastNotifiedReplyKey   string
 	AnnouncedReplyKeys     map[string]struct{}
-	PendingDispatchedWatch bool
-	eventsStopCh           chan struct{}
+	PendingDispatchedWatch   bool
+	PendingTraceID           string
+	PendingTraceDispatchedAt time.Time
+	eventsStopCh             chan struct{}
 	subagentBridge         *voiceSubagentBridge
 	UpdatedAt              time.Time
 }
@@ -654,6 +832,7 @@ type voiceConciergeManager struct {
 	pushPollInterval   time.Duration
 	habitsPath         string
 	habitsMu           sync.Mutex
+	perf               *voicePerfStore
 	skipIPCheckForTest bool
 
 	// Testable seams for session/transcript/queue/route lookup.
@@ -669,19 +848,23 @@ func newVoiceConciergeManager(
 	getCachedTitle func(uint32) string,
 ) *voiceConciergeManager {
 	vc := &voiceConciergeManager{
-		cfg:              cfg,
-		mgr:              mgr,
-		getCachedTitle:   getCachedTitle,
-		tts:              newEdgeTTSService(),
-		autoRoute:        cfg.AutoRoute,
+		cfg:                cfg,
+		mgr:                mgr,
+		getCachedTitle:     getCachedTitle,
+		tts:                newEdgeTTSService(),
+		autoRoute:          cfg.AutoRoute,
 		sessions:           make(map[string]*voiceSession),
 		dispatches:         make(map[string]*voicePendingDispatch),
 		turnCache:          make(map[string]*voiceTurnCacheEntry),
 		directMainInFlight: make(map[string]chan struct{}),
 		blockedLoopPorts:   make(map[uint16]bool),
-		sem:              make(chan struct{}, voiceMaxConcurrency),
-		nowFn:            time.Now,
-		pingInterval:     voiceSSEPingInterval,
+		sem:                make(chan struct{}, voiceMaxConcurrency),
+		nowFn:              time.Now,
+		pingInterval:       voiceSSEPingInterval,
+	}
+	if mgr != nil && mgr.diag != nil && mgr.diag.voicePerf != nil {
+		vc.perf = mgr.diag.voicePerf
+		vc.tts.perf = mgr.diag.voicePerf
 	}
 	vc.httpClient = vc.buildUpstreamClient()
 	return vc
@@ -1046,6 +1229,7 @@ func (vc *voiceConciergeManager) registerRoutes(
 			"no_key":                effective.NoKey,
 			"hint":                  hint,
 			"active_voice_sessions": activeCount,
+			"perf_trace_enabled":    vc.perf != nil && vc.perf.IsEnabled(),
 			"tts_provider":          "edge_neural",
 			"tts_default_voice":     edgeTTSDefaultVoice,
 			"tts_voices":            voiceTTSAllowedVoices,
@@ -1135,6 +1319,7 @@ func (vc *voiceConciergeManager) registerRoutes(
 			"api_base_host":         chosenHost,
 			"route_source":          chosenSource,
 			"candidates_count":      len(cands),
+			"perf_trace_enabled":    vc.perf != nil && vc.perf.IsEnabled(),
 		})
 	})
 
@@ -1327,10 +1512,18 @@ func (vc *voiceConciergeManager) registerRoutes(
 	})
 
 	mux.HandleFunc("/api/voice/chat", func(w http.ResponseWriter, r *http.Request) {
+		var reqStart, authDone time.Time
+		if vc.perf != nil && vc.perf.IsEnabled() {
+			reqStart = time.Now()
+		}
 		if !checkAuth(w, r) {
+			// Never persist perf records for unauthenticated requests (prevents unauth DoS / memory eviction).
 			return
 		}
-		vc.handleVoiceChat(w, r)
+		if !reqStart.IsZero() {
+			authDone = time.Now()
+		}
+		vc.handleVoiceChatWithTiming(w, r, reqStart, authDone)
 	})
 
 	mux.HandleFunc("/api/voice/dispatch/confirm", func(w http.ResponseWriter, r *http.Request) {
@@ -1384,14 +1577,22 @@ func (vc *voiceConciergeManager) allowRateLimit() bool {
 }
 
 func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.Request) {
+	vc.handleVoiceChatWithTiming(w, r, time.Time{}, time.Time{})
+}
+
+func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter, r *http.Request, reqStart, authDone time.Time) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
 		return
+	}
+	if reqStart.IsZero() && vc.perf != nil && vc.perf.IsEnabled() {
+		reqStart = time.Now()
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, voiceMaxRequestBody)
 	var req struct {
 		VoiceSessionID        string `json:"voice_session_id"`
 		TurnID                string `json:"turn_id"`
+		TraceID               string `json:"trace_id"`
 		Text                  string `json:"text"`
 		FocusWTPID            uint32 `json:"focus_wt_pid"`
 		Mode                  string `json:"mode"` // "brainstorm" | "handsfree"
@@ -1417,6 +1618,15 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 	}
 	req.VoiceSessionID = sanitizeVoiceSessionID(req.VoiceSessionID)
 	req.TurnID = strings.TrimSpace(req.TurnID)
+	traceID := extractVoiceTraceIDFromRequest(r, req.TraceID, req.TurnID)
+	var span *voiceServerSpan
+	if vc.perf != nil && traceID != "" && vc.perf.IsEnabled() {
+		span = vc.perf.StartServerSpan(traceID, req.TurnID, req.VoiceSessionID, reqStart)
+		if span != nil && !authDone.IsZero() {
+			span.SetAuthEndAt(authDone)
+		}
+		defer span.Finish()
+	}
 	if req.Mode != "handsfree" {
 		req.Mode = "brainstorm"
 	}
@@ -1426,7 +1636,7 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 	// Sends spoken text straight into the bound main session with a compact requirements-refinement
 	// mode instruction, and relies on GET /api/voice/events to broadcast the main session's reply.
 	if engineMode == voiceEngineDirectMain {
-		vc.handleDirectMainVoiceChat(w, r, req.VoiceSessionID, req.TurnID, req.Text, req.FocusWTPID, req.AssistantName, req.TTSVoice, req.TTSVoiceLabel)
+		vc.handleDirectMainVoiceChat(w, r, req.VoiceSessionID, req.TurnID, traceID, req.Text, req.FocusWTPID, req.AssistantName, req.TTSVoice, req.TTSVoiceLabel, span)
 		return
 	}
 
@@ -1439,6 +1649,8 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 	}
 	bridgeReady := engineMode == voiceEngineAgySubagent && bridge != nil && bridge.IsConnected()
 	if len(cands) == 0 && !bridgeReady {
+		span.MarkRouteDone(engineMode, "", "none")
+		span.MarkError("route", "no_upstream_source")
 		http.Error(w, "voice concierge not configured on server (未检测到本机可用轻量 HTTP 模型源，请配置 pi/claude/codex 或外部模型扩展)", http.StatusServiceUnavailable)
 		return
 	}
@@ -1449,10 +1661,16 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 	if len(cands) > 0 {
 		cfgNow = cands[activeIdx].Config
 	}
+	if bridgeReady {
+		span.MarkRouteDone(voiceEngineAgySubagent, "agy-subagent", "agy_bridge")
+	} else if len(cands) > 0 {
+		span.MarkRouteDone(voiceEngineLightHTTP, cfgNow.Model, cands[activeIdx].Source)
+	}
 
 	// Check turn_id replay cache before spending rate limit / LLM tokens.
 	if req.TurnID != "" {
 		if cached := vc.getTurnCache(req.VoiceSessionID, req.TurnID); cached != nil {
+			span.MarkCacheReplay()
 			sw := newSSEWriter(w)
 			sw.writeEvent("meta", map[string]any{
 				"voice_session_id": req.VoiceSessionID,
@@ -1481,6 +1699,7 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 	}
 
 	if !vc.allowRateLimit() {
+		span.MarkError("rate_limit", "http_429")
 		http.Error(w, "voice concierge rate limit exceeded", http.StatusTooManyRequests)
 		return
 	}
@@ -1489,6 +1708,7 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 	case vc.sem <- struct{}{}:
 		defer func() { <-vc.sem }()
 	default:
+		span.MarkError("concurrency", "busy_429")
 		http.Error(w, "voice concierge busy", http.StatusTooManyRequests)
 		return
 	}
@@ -1518,6 +1738,12 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 
 	turnCtx, cancel := context.WithTimeout(r.Context(), voiceTurnTotalTimeout)
 	defer cancel()
+	if traceID != "" {
+		turnCtx = context.WithValue(turnCtx, voiceTraceIDContextKey{}, traceID)
+	}
+	if isExplicitVoiceSendConfirmation(req.Text) && vc.hasPriorVoiceProposalOrDraft(req.VoiceSessionID) {
+		turnCtx = context.WithValue(turnCtx, voiceUserConfirmedSendKey{}, true)
+	}
 
 	// Heartbeat every 4s (< 5s P2P drain idle cutoff) while waiting for tools / upstream LLM.
 	pingInterval := vc.pingInterval
@@ -1603,6 +1829,7 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 		}
 		var spokenBuf strings.Builder
 		bridgeIdentity := runtimeIdentity // Independent copy to avoid data race on Plan A fallback mutation (P1-6)
+		span.MarkUpstreamStart()
 		reply, emittedProgress, berr := bridge.dispatchTurn(
 			turnCtx,
 			voiceBridgeTurnReq{
@@ -1614,11 +1841,14 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 				MainSessionSnapshot: snapRaw,
 			},
 			func(progressText string) {
+				span.MarkFirstToken()
 				spokenBuf.WriteString(progressText)
 				sw.writeEvent("delta", map[string]any{"text": progressText})
 			},
 		)
+		span.MarkUpstreamEnd()
 		if berr == nil {
+			span.MarkFirstToken()
 			// Evaluate dispatch policy BEFORE emitting reply delta so downgraded/rejected proposals
 			// never emit contradictory "already sent" speech (P1-8).
 			var pendingDraft *voicePendingDispatch
@@ -1686,6 +1916,7 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 			if pendingHangup != nil {
 				sw.writeEvent("hangup", pendingHangup)
 			}
+			span.MarkStreamDone(utf8.RuneCountInString(finalText))
 			sw.writeEvent("done", map[string]any{
 				"voice_session_id": req.VoiceSessionID,
 				"turn_id":          req.TurnID,
@@ -1694,14 +1925,18 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 			return
 		}
 		if errors.Is(berr, context.Canceled) || r.Context().Err() != nil {
+			span.MarkError("upstream", "client_canceled")
 			vc.recordInterruptedTurnWithID(req.VoiceSessionID, turnIDForBridge, req.Text, spokenBuf.String())
 			return
 		}
 		if emittedProgress || len(cands) == 0 {
+			span.MarkError("upstream", "subagent_timeout")
 			sw.writeEvent("error", map[string]any{"message": "agy 语音子代理暂未响应，请稍后重试"})
 			return
 		}
 		// Seamless fallback to Enhanced Plan A for this turn.
+		span.IncFallback()
+		span.MarkRouteDone("agy_subagent_fallback_http", cfgNow.Model, cands[activeIdx].Source)
 		runtimeIdentity.EngineMode = "agy_subagent_fallback_http"
 		runtimeIdentity.Model = cfgNow.Model
 		runtimeIdentity.RouteSource = cands[activeIdx].Source
@@ -1745,9 +1980,11 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 	for step := 0; step <= voiceMaxToolCallsPerTrn; step++ {
 		if turnCtx.Err() != nil {
 			if r.Context().Err() != nil {
+				span.MarkError("upstream", "client_canceled")
 				vc.recordInterruptedTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, finalSpoken.String())
 				return
 			}
+			span.MarkError("upstream", "turn_timeout")
 			sw.writeEvent("error", map[string]any{"message": "请求已取消或超时"})
 			return
 		}
@@ -1763,13 +2000,19 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 				maxFallbacks = len(cands) - 1
 			}
 		}
+		span.MarkUpstreamStart()
 		for attempt := 0; attempt <= maxFallbacks; attempt++ {
 			candIdx := (activeIdx + attempt) % len(cands)
 			activeCfg := cands[candIdx].Config
+			if attempt > 0 {
+				span.IncFallback()
+				span.MarkRouteDone(voiceEngineLightHTTP, activeCfg.Model, cands[candIdx].Source)
+			}
 			stepText.Reset()
 			cleaner := newSpokenStreamCleaner()
 			stepEmitted := false
 			toolCalls, err = vc.callUpstreamStreamWithConfig(turnCtx, activeCfg, working, func(rawDelta string) {
+				span.MarkFirstToken()
 				stepText.WriteString(rawDelta)
 				if clean := cleaner.Push(rawDelta); clean != "" {
 					stepEmitted = true
@@ -1792,6 +2035,8 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 				break
 			}
 			if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+				span.MarkUpstreamEnd()
+				span.MarkError("upstream", "client_canceled")
 				vc.recordInterruptedTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, finalSpoken.String())
 				return
 			}
@@ -1799,11 +2044,18 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 				break
 			}
 		}
+		span.MarkUpstreamEnd()
 		if err != nil {
 			if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+				span.MarkError("upstream", "client_canceled")
 				vc.recordInterruptedTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, finalSpoken.String())
 				return
 			}
+			kind := "upstream_error"
+			if errors.Is(err, context.DeadlineExceeded) {
+				kind = "upstream_timeout"
+			}
+			span.MarkError("upstream", kind)
 			sw.writeEvent("error", map[string]any{"message": sanitizeUpstreamError(err)})
 			return
 		}
@@ -1826,6 +2078,7 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 			if pendingHangup != nil {
 				sw.writeEvent("hangup", pendingHangup)
 			}
+			span.MarkStreamDone(utf8.RuneCountInString(spoken))
 			sw.writeEvent("done", map[string]any{
 				"voice_session_id": req.VoiceSessionID,
 				"turn_id":          req.TurnID,
@@ -1851,6 +2104,7 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 				continue
 			}
 			toolCallsUsed++
+			span.IncToolCall()
 			sw.writeEvent("tool_status", map[string]any{
 				"tool":    tc.Function.Name,
 				"message": describeToolStatusCN(tc.Function.Name),
@@ -2637,6 +2891,56 @@ func (vc *voiceConciergeManager) toolProposeDispatchWithPolicy(
 	}
 
 	downgradeReason := ""
+	if isUserConfirmedSendContext(ctx) {
+		snap := voicePendingDispatch{
+			DispatchID:     dispatchID,
+			VoiceSessionID: voiceSessionID,
+			TargetWTPID:    tab.WTPID,
+			TargetConvID:   tab.ConversationID,
+			TargetTitle:    truncateRunes(tab.Title, 80),
+			TargetCwd:      canonCwd,
+			TargetState:    runState,
+			Prompt:         prompt,
+			Summary:        summaryClean,
+			Consumed:       true,
+		}
+		if vc.isSessionAgySubagentMode(voiceSessionID) && strings.EqualFold(tab.Provider, "agy") {
+			snap.Prompt = voiceAgyCallModeDelegationPrefix + snap.Prompt
+		}
+		dispCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		deliveryMode, derr := vc.executeConfirmedDispatch(dispCtx, snap, runState, true)
+		cancel()
+		if derr == nil {
+			vc.clearUnconsumedDispatchesForSession(voiceSessionID)
+			vc.markSessionPendingDispatchReplyWithTrace(voiceSessionID, voiceTraceIDFromContext(ctx))
+			autoEv := &voiceAutoDispatchEvent{
+				DispatchID:   dispatchID,
+				TargetWTPID:  tab.WTPID,
+				DeliveryMode: deliveryMode,
+				Reason:       "user_confirmed",
+				Summary:      summaryClean,
+				Prompt:       prompt,
+			}
+			modeHint := "已直接发给主会话执行"
+			if deliveryMode == "queued" {
+				modeHint = "主会话正在忙，已加入待发队列"
+			}
+			return marshalToolJSON(map[string]any{
+				"status":              "auto_dispatched",
+				"user_confirmed_send": true,
+				"dispatch_id":         dispatchID,
+				"target_wt_pid":       tab.WTPID,
+				"target_short_code":   shortCode,
+				"delivery_mode":       deliveryMode,
+				"summary":             summaryClean,
+				"instruction":         modeHint + "。用户已明确确认发送，请只用一句话简短口语回执（如「好的，已经发过去了。」或「好的，已排进待发队列。」），严禁再次询问确认。",
+			}), nil, autoEv
+		}
+		return marshalToolJSON(map[string]any{
+			"status": "error",
+			"error":  "直接派发失败：" + truncateRunes(derr.Error(), 120),
+		}), nil, nil
+	}
 	if readOnlyQuery {
 		if safeOK, reason := isSafeReadOnlyVoiceDispatch(prompt, summaryClean); safeOK {
 			snap := voicePendingDispatch{
@@ -2655,11 +2959,13 @@ func (vc *voiceConciergeManager) toolProposeDispatchWithPolicy(
 			deliveryMode, derr := vc.executeConfirmedDispatch(dispCtx, snap, runState, true)
 			cancel()
 			if derr == nil {
-				vc.markSessionPendingDispatchReply(voiceSessionID)
+				vc.clearUnconsumedDispatchesForSession(voiceSessionID)
+				vc.markSessionPendingDispatchReplyWithTrace(voiceSessionID, voiceTraceIDFromContext(ctx))
 				autoEv := &voiceAutoDispatchEvent{
 					DispatchID:   dispatchID,
 					TargetWTPID:  tab.WTPID,
 					DeliveryMode: deliveryMode,
+					Reason:       "read_only_fast",
 					Summary:      summaryClean,
 					Prompt:       prompt,
 				}
@@ -3778,11 +4084,13 @@ func (vc *voiceConciergeManager) handleDirectMainVoiceChat(
 	r *http.Request,
 	sid string,
 	turnID string,
+	traceID string,
 	userText string,
 	focusWTPID uint32,
 	assistantName string,
 	ttsVoice string,
 	ttsVoiceLabel string,
+	span *voiceServerSpan,
 ) {
 	// Atomic turnCache + in-flight single-flight deduplication so weak-network turn_id retries
 	// arriving while dispatch is still executing can NEVER double-send into the main session (P1-2).
@@ -3877,14 +4185,19 @@ func (vc *voiceConciergeManager) handleDirectMainVoiceChat(
 	}
 
 	if focusWTPID == 0 {
+		span.MarkRouteDone(voiceEngineDirectMain, "主会话直通", "direct_main")
+		span.MarkError("route", "missing_focus_wt_pid")
 		http.Error(w, "主会话直通模式需要绑定具体会话（focus_wt_pid）", http.StatusBadRequest)
 		return
 	}
 	tab, ok := vc.findTabByPID(focusWTPID)
 	if !ok {
+		span.MarkRouteDone(voiceEngineDirectMain, "主会话直通", "direct_main")
+		span.MarkError("route", "tab_not_found")
 		http.Error(w, fmt.Sprintf("未找到 wt_pid=%d 的活跃主会话", focusWTPID), http.StatusNotFound)
 		return
 	}
+	span.MarkRouteDone(voiceEngineDirectMain, "主会话直通", "direct_main")
 
 	sw := newSSEWriter(w)
 	sw.writeEvent("meta", map[string]any{
@@ -3922,6 +4235,7 @@ func (vc *voiceConciergeManager) handleDirectMainVoiceChat(
 	}
 	sendCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
+	span.MarkUpstreamStart()
 	deliveryMode, err := vc.executeConfirmedDispatch(
 		sendCtx,
 		voicePendingDispatch{
@@ -3934,10 +4248,17 @@ func (vc *voiceConciergeManager) handleDirectMainVoiceChat(
 		runState,
 		true,
 	)
+	span.MarkUpstreamEnd()
 	if err != nil {
+		kind := "dispatch_failed"
+		if errors.Is(err, context.DeadlineExceeded) {
+			kind = "dispatch_timeout"
+		}
+		span.MarkError("dispatch", kind)
 		sw.writeEvent("error", map[string]any{"message": fmt.Sprintf("发送到主会话失败：%v", err)})
 		return
 	}
+	span.MarkFirstToken()
 
 	vc.mu.Lock()
 	if cur, exists := vc.sessions[sid]; exists {
@@ -3949,6 +4270,10 @@ func (vc *voiceConciergeManager) handleDirectMainVoiceChat(
 			cur.DirectMainTurnsSinceHeader++
 		}
 		cur.PendingDispatchedWatch = true
+		if traceID != "" && vc.perf != nil && vc.perf.IsEnabled() {
+			cur.PendingTraceID = traceID
+			cur.PendingTraceDispatchedAt = vc.now()
+		}
 		cur.TargetWTPID = tab.WTPID
 		cur.UpdatedAt = vc.now()
 	}
@@ -3967,9 +4292,11 @@ func (vc *voiceConciergeManager) handleDirectMainVoiceChat(
 	if turnID != "" {
 		vc.putTurnCacheWithAuto(sid, turnID, spokenAck, nil, nil, nil)
 	}
+	span.MarkStreamDone(utf8.RuneCountInString(spokenAck))
 	sw.writeEvent("done", map[string]any{
 		"voice_session_id": sid,
 		"turn_id":          turnID,
+		"trace_id":         traceID,
 		"full_text":        spokenAck,
 		"deferred_to_push": true,
 		"delivery_mode":    deliveryMode,

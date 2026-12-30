@@ -49,10 +49,11 @@ func (c *diagClient) enqueueText(payload []byte) bool {
 }
 
 type diagHub struct {
-	mu      sync.Mutex
-	saveMu  sync.Mutex
-	clients map[string]*diagClient
-	pending map[string]chan diagReply
+	mu        sync.Mutex
+	saveMu    sync.Mutex
+	clients   map[string]*diagClient
+	pending   map[string]chan diagReply
+	voicePerf *voicePerfStore
 }
 
 type diagReply struct {
@@ -62,8 +63,9 @@ type diagReply struct {
 
 func newDiagHub() *diagHub {
 	return &diagHub{
-		clients: make(map[string]*diagClient),
-		pending: make(map[string]chan diagReply),
+		clients:   make(map[string]*diagClient),
+		pending:   make(map[string]chan diagReply),
+		voicePerf: newVoicePerfStore(stateRootDir()),
 	}
 }
 
@@ -313,6 +315,8 @@ func (h *diagHub) pullLive(action string, timeout time.Duration) (string, *diagC
 }
 
 func (h *diagHub) registerRoutes(mux *http.ServeMux, checkAuth func(http.ResponseWriter, *http.Request) bool) {
+	h.registerVoicePerfRoutes(mux, checkAuth)
+
 	// Manual or automatic HTTP upload / read of Android diagnostic report.
 	mux.HandleFunc("/api/diag/log", func(w http.ResponseWriter, r *http.Request) {
 		if !checkAuth(w, r) {
@@ -516,13 +520,14 @@ func (h *diagHub) registerRoutes(mux *http.ServeMux, checkAuth func(http.Respons
 				return
 			case wsOpText:
 				var msg struct {
-					Type    string `json:"type"`
-					ReqID   string `json:"req_id"`
-					Device  string `json:"device"`
-					Version string `json:"version"`
-					Reason  string `json:"reason"`
-					Report  string `json:"report"`
-					Error   string `json:"error"`
+					Type    string          `json:"type"`
+					ReqID   string          `json:"req_id"`
+					Device  string          `json:"device"`
+					Version string          `json:"version"`
+					Reason  string          `json:"reason"`
+					Report  string          `json:"report"`
+					Perf    json.RawMessage `json:"perf"`
+					Error   string          `json:"error"`
 				}
 				if json.Unmarshal(payload, &msg) != nil {
 					continue
@@ -545,6 +550,13 @@ func (h *diagHub) registerRoutes(mux *http.ServeMux, checkAuth func(http.Respons
 							reason = "auto_sync"
 						}
 						_, _ = h.saveReport(msg.Report, curDevice, curVersion, reason, client.remoteAddr)
+					}
+				case "voice_perf":
+					if h.voicePerf != nil && len(msg.Perf) > 0 && len(msg.Perf) <= voicePerfMaxReportBody {
+						var rec voicePerfRecord
+						if json.Unmarshal(msg.Perf, &rec) == nil {
+							_ = h.voicePerf.RecordClientReport(rec, curDevice, curVersion)
+						}
 					}
 				case "reply":
 					h.mu.Lock()

@@ -42,6 +42,7 @@ var (
 // finishes an assistant reply (either autonomously or in response to a voice-dispatched prompt).
 type voiceMainReplyEvent struct {
 	MessageKey        string `json:"message_key"`
+	TraceID           string `json:"trace_id,omitempty"`
 	WTPID             uint32 `json:"wt_pid"`
 	ConversationID    string `json:"conversation_id,omitempty"`
 	RunState          string `json:"run_state"`
@@ -53,10 +54,18 @@ type voiceMainReplyEvent struct {
 }
 
 func (vc *voiceConciergeManager) markSessionPendingDispatchReply(sid string) {
+	vc.markSessionPendingDispatchReplyWithTrace(sid, "")
+}
+
+func (vc *voiceConciergeManager) markSessionPendingDispatchReplyWithTrace(sid, traceID string) {
 	vc.mu.Lock()
 	defer vc.mu.Unlock()
 	if s, ok := vc.sessions[sid]; ok {
 		s.PendingDispatchedWatch = true
+		if tid := sanitizeVoicePerfID(traceID); tid != "" {
+			s.PendingTraceID = tid
+			s.PendingTraceDispatchedAt = vc.now()
+		}
 		s.UpdatedAt = vc.now()
 	}
 }
@@ -347,9 +356,13 @@ func (vc *voiceConciergeManager) prepareNewMainSessionReply(
 	}
 	prevLastKey := s.LastNotifiedReplyKey
 	fromDispatch := s.PendingDispatchedWatch
+	pendingTraceID := s.PendingTraceID
+	pendingTraceAt := s.PendingTraceDispatchedAt
 	s.AnnouncedReplyKeys[msgKey] = struct{}{}
 	s.LastNotifiedReplyKey = msgKey
 	s.PendingDispatchedWatch = false
+	s.PendingTraceID = ""
+	s.PendingTraceDispatchedAt = time.Time{}
 	assistantName := s.AssistantName
 	engineMode := s.EngineMode
 	vc.mu.Unlock()
@@ -366,10 +379,24 @@ func (vc *voiceConciergeManager) prepareNewMainSessionReply(
 			if fromDispatch {
 				cur.PendingDispatchedWatch = true
 			}
+			if pendingTraceID != "" && cur.PendingTraceID == "" {
+				cur.PendingTraceID = pendingTraceID
+				cur.PendingTraceDispatchedAt = pendingTraceAt
+			}
 		}
 		vc.mu.Unlock()
 	}
 
+	var mainWaitMs int64
+	var summaryStart time.Time
+	perfActive := vc.perf != nil && vc.perf.ShouldTrace(pendingTraceID)
+	if perfActive {
+		now := vc.now()
+		if !pendingTraceAt.IsZero() && !now.Before(pendingTraceAt) {
+			mainWaitMs = now.Sub(pendingTraceAt).Milliseconds()
+		}
+		summaryStart = time.Now()
+	}
 	summary, hasDecision, hasMore := vc.summarizeMainReplyForSpeech(ctx, sid, tab, item, runState, fromDispatch, assistantName, engineMode)
 	if ctx.Err() != nil {
 		doRollback()
@@ -378,14 +405,22 @@ func (vc *voiceConciergeManager) prepareNewMainSessionReply(
 	if strings.TrimSpace(summary) == "" {
 		return nil, noop, noop
 	}
+	var summaryMs int64
+	if perfActive {
+		summaryMs = time.Since(summaryStart).Milliseconds()
+	}
 
 	doCommit := func() {
 		// Record broadcast in 9527's session history only after SSE delivery succeeds.
 		vc.appendProactiveBroadcastTurn(sid, summary)
+		if perfActive {
+			vc.perf.RecordServerPush(pendingTraceID, sid, mainWaitMs, summaryMs, utf8.RuneCountInString(summary))
+		}
 	}
 
 	return &voiceMainReplyEvent{
 		MessageKey:        msgKey,
+		TraceID:           pendingTraceID,
 		WTPID:             tab.WTPID,
 		ConversationID:    tab.ConversationID,
 		RunState:          runState,

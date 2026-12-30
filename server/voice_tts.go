@@ -61,6 +61,7 @@ type edgeTTSService struct {
 	clockSkewSec float64
 	sem          chan struct{}
 	synthesizeFn func(ctx context.Context, text, voice, rate, pitch string) ([]byte, error)
+	perf         *voicePerfStore
 }
 
 func newEdgeTTSService() *edgeTTSService {
@@ -127,14 +128,23 @@ func (s *edgeTTSService) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
 	var req struct {
-		Text  string `json:"text"`
-		Voice string `json:"voice"`
-		Rate  string `json:"rate"`
-		Pitch string `json:"pitch"`
+		Text    string `json:"text"`
+		Voice   string `json:"voice"`
+		Rate    string `json:"rate"`
+		Pitch   string `json:"pitch"`
+		TraceID string `json:"trace_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
+	}
+	traceID := ""
+	var perfStart time.Time
+	if s.perf != nil && s.perf.IsEnabled() {
+		traceID = extractVoiceTraceIDFromRequest(r, req.TraceID, "")
+		if traceID != "" {
+			perfStart = time.Now()
+		}
 	}
 	cleanText := sanitizeTTSSpokenText(req.Text)
 	if cleanText == "" {
@@ -156,6 +166,9 @@ func (s *edgeTTSService) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	case <-r.Context().Done():
 		return
 	case <-waitTimer.C:
+		if traceID != "" {
+			s.perf.RecordServerTTS(traceID, time.Since(perfStart).Milliseconds(), 0, "tts_busy_429")
+		}
 		http.Error(w, "tts service busy", http.StatusTooManyRequests)
 		return
 	}
@@ -174,12 +187,25 @@ func (s *edgeTTSService) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, context.Canceled) {
 			return
 		}
+		if traceID != "" {
+			kind := "tts_failed"
+			if errors.Is(err, context.DeadlineExceeded) {
+				kind = "tts_timeout"
+			}
+			s.perf.RecordServerTTS(traceID, time.Since(perfStart).Milliseconds(), 0, kind)
+		}
 		http.Error(w, "tts synthesis failed: "+truncateRunes(err.Error(), 120), http.StatusBadGateway)
 		return
 	}
 	if len(audio) == 0 {
+		if traceID != "" {
+			s.perf.RecordServerTTS(traceID, time.Since(perfStart).Milliseconds(), 0, "tts_empty_audio")
+		}
 		http.Error(w, "empty tts audio", http.StatusBadGateway)
 		return
+	}
+	if traceID != "" {
+		s.perf.RecordServerTTS(traceID, time.Since(perfStart).Milliseconds(), len(audio), "")
 	}
 	w.Header().Set("Content-Type", "audio/mpeg")
 	w.Header().Set("Cache-Control", "no-store")

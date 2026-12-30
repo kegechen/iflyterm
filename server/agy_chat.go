@@ -162,6 +162,7 @@ type agyManager struct {
 	mu                 sync.RWMutex
 	persistMu          sync.Mutex
 	telemetry          *telemetryStore
+	diag               *diagHub
 	teams              *agyTeamTracker
 	authPrompts        *authPromptManager
 	peerState          *peerCollabStore
@@ -6232,6 +6233,7 @@ func registerAgyChatRoutes(
 	slashCatalog := newSlashCatalogStore()
 	soundPacks := newSoundPackStore()
 	diag := newDiagHub()
+	mgr.diag = diag
 	btwMgr := newBtwManager()
 	queues := newAgyQueueStore("")
 	mgr.queues = queues
