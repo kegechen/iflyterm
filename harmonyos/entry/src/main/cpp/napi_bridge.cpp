@@ -1,8 +1,12 @@
 #include <algorithm>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "napi/native_api.h"
@@ -38,6 +42,72 @@ void tsnet_set_foreground(int fg);
 
 namespace {
 
+// Dedicated worker pool isolated from libuv's default 4-thread pool so long-running
+// start/pair/network calls can never starve stop or other host operations.
+class DedicatedWorkerPool {
+public:
+    explicit DedicatedWorkerPool(size_t workerCount) : workerCount_(workerCount) {}
+
+    void Post(std::function<void()> task) {
+        std::call_once(startOnce_, [this]() {
+            for (size_t i = 0; i < workerCount_; ++i) {
+                std::thread([this]() { RunLoop(); }).detach();
+            }
+        });
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            queue_.push_back(std::move(task));
+        }
+        cv_.notify_one();
+    }
+
+private:
+    void RunLoop() {
+        for (;;) {
+            std::function<void()> task;
+            {
+                std::unique_lock<std::mutex> lock(mu_);
+                cv_.wait(lock, [this]() { return !queue_.empty(); });
+                task = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            try {
+                if (task) {
+                    task();
+                }
+            } catch (...) {
+            }
+        }
+    }
+
+    size_t workerCount_;
+    std::once_flag startOnce_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<std::function<void()>> queue_;
+};
+
+enum class WorkerLane {
+    kLifecycle,  // Serial FIFO for start / logout / token update / reset
+    kStopFast,   // Dedicated non-blocking lane for stop so start can never starve stop
+    kNetworkIo   // Dedicated multi-thread pool for pair / sync / unbind / bindings / auth POST
+};
+
+DedicatedWorkerPool& PoolForLane(WorkerLane lane) {
+    static auto* lifecyclePool = new DedicatedWorkerPool(1);
+    static auto* stopFastPool = new DedicatedWorkerPool(1);
+    static auto* networkIoPool = new DedicatedWorkerPool(4);
+    switch (lane) {
+        case WorkerLane::kLifecycle:
+            return *lifecyclePool;
+        case WorkerLane::kStopFast:
+            return *stopFastPool;
+        case WorkerLane::kNetworkIo:
+            return *networkIoPool;
+    }
+    return *networkIoPool;
+}
+
 std::string TakeAndFreeCString(char* raw, const char* fallback) {
     if (raw == nullptr) {
         return std::string(fallback ? fallback : "");
@@ -59,15 +129,15 @@ std::string ReadStringArg(napi_env env, napi_value val) {
     if (napi_get_value_string_utf8(env, val, nullptr, 0, &len) != napi_ok) {
         return "";
     }
-    std::string out(len, '\0');
-    if (len > 0) {
-        size_t copied = 0;
-        if (napi_get_value_string_utf8(env, val, &out[0], len + 1, &copied) != napi_ok) {
-            return "";
-        }
-        out.resize(copied);
+    if (len == 0) {
+        return "";
     }
-    return out;
+    std::vector<char> buf(len + 1, '\0');
+    size_t copied = 0;
+    if (napi_get_value_string_utf8(env, val, buf.data(), buf.size(), &copied) != napi_ok) {
+        return "";
+    }
+    return std::string(buf.data(), std::min(copied, len));
 }
 
 int64_t ReadInt64Arg(napi_env env, napi_value val, int64_t fallback = 0) {
@@ -112,16 +182,50 @@ enum class AsyncKind {
 };
 
 struct AsyncWorkContext {
-    napi_async_work work = nullptr;
+    napi_threadsafe_function tsfn = nullptr;
     napi_deferred deferred = nullptr;
     AsyncKind kind = AsyncKind::kVoid;
     std::function<void(AsyncWorkContext*)> execute;
     std::string strResult;
     int32_t intResult = 0;
     bool boolResult = false;
+    bool failed = false;
 };
 
-napi_value QueueAsync(napi_env env, const char* name, AsyncKind kind,
+void ResolveOnJsThread(napi_env env, napi_value /*js_cb*/, void* /*context*/, void* data) {
+    auto* c = static_cast<AsyncWorkContext*>(data);
+    if (c == nullptr) {
+        return;
+    }
+    if (env != nullptr && c->deferred != nullptr) {
+        if (!c->failed) {
+            napi_value res = nullptr;
+            switch (c->kind) {
+                case AsyncKind::kString:
+                    res = MakeString(env, c->strResult);
+                    break;
+                case AsyncKind::kInt32:
+                    napi_create_int32(env, c->intResult, &res);
+                    break;
+                case AsyncKind::kBool:
+                    napi_get_boolean(env, c->boolResult, &res);
+                    break;
+                case AsyncKind::kVoid:
+                    res = MakeUndefined(env);
+                    break;
+            }
+            napi_resolve_deferred(env, c->deferred, res);
+        } else {
+            napi_value errMsg = MakeString(env, "native async worker exception");
+            napi_value errObj = nullptr;
+            napi_create_error(env, nullptr, errMsg, &errObj);
+            napi_reject_deferred(env, c->deferred, errObj);
+        }
+    }
+    delete c;
+}
+
+napi_value QueueAsync(napi_env env, const char* name, WorkerLane lane, AsyncKind kind,
                       std::function<void(AsyncWorkContext*)> execFn) {
     auto* ctx = new AsyncWorkContext();
     ctx->kind = kind;
@@ -134,52 +238,12 @@ napi_value QueueAsync(napi_env env, const char* name, AsyncKind kind,
     }
 
     napi_value resourceName = MakeString(env, name);
-    napi_status st = napi_create_async_work(
-        env, nullptr, resourceName,
-        [](napi_env /*env*/, void* data) {
-            auto* c = static_cast<AsyncWorkContext*>(data);
-            try {
-                if (c->execute) {
-                    c->execute(c);
-                }
-            } catch (...) {
-                c->strResult = "{\"ok\":false,\"error\":\"native exception\"}";
-                c->intResult = -1;
-                c->boolResult = false;
-            }
-        },
-        [](napi_env env, napi_status status, void* data) {
-            auto* c = static_cast<AsyncWorkContext*>(data);
-            if (status == napi_ok) {
-                napi_value res = nullptr;
-                switch (c->kind) {
-                    case AsyncKind::kString:
-                        res = MakeString(env, c->strResult);
-                        break;
-                    case AsyncKind::kInt32:
-                        napi_create_int32(env, c->intResult, &res);
-                        break;
-                    case AsyncKind::kBool:
-                        napi_get_boolean(env, c->boolResult, &res);
-                        break;
-                    case AsyncKind::kVoid:
-                        res = MakeUndefined(env);
-                        break;
-                }
-                napi_resolve_deferred(env, c->deferred, res);
-            } else {
-                napi_value errMsg = MakeString(env, "native async work failed");
-                napi_value errObj = nullptr;
-                napi_create_error(env, nullptr, errMsg, &errObj);
-                napi_reject_deferred(env, c->deferred, errObj);
-            }
-            napi_delete_async_work(env, c->work);
-            delete c;
-        },
-        ctx, &ctx->work);
+    napi_status st = napi_create_threadsafe_function(
+        env, nullptr, nullptr, resourceName, 1, 1, nullptr, nullptr, nullptr,
+        ResolveOnJsThread, &ctx->tsfn);
 
-    if (st != napi_ok) {
-        napi_value errMsg = MakeString(env, "failed to create native async work");
+    if (st != napi_ok || ctx->tsfn == nullptr) {
+        napi_value errMsg = MakeString(env, "failed to create threadsafe function");
         napi_value errObj = nullptr;
         napi_create_error(env, nullptr, errMsg, &errObj);
         napi_reject_deferred(env, ctx->deferred, errObj);
@@ -187,15 +251,28 @@ napi_value QueueAsync(napi_env env, const char* name, AsyncKind kind,
         return promise;
     }
 
-    if (napi_queue_async_work(env, ctx->work) != napi_ok) {
-        napi_delete_async_work(env, ctx->work);
-        napi_value errMsg = MakeString(env, "failed to queue native async work");
-        napi_value errObj = nullptr;
-        napi_create_error(env, nullptr, errMsg, &errObj);
-        napi_reject_deferred(env, ctx->deferred, errObj);
-        delete ctx;
-        return promise;
-    }
+    PoolForLane(lane).Post([ctx]() {
+        napi_threadsafe_function tsfn = ctx->tsfn;
+        try {
+            if (ctx->execute) {
+                ctx->execute(ctx);
+            }
+        } catch (...) {
+            ctx->failed = true;
+            ctx->strResult = "{\"ok\":false,\"error\":\"native exception\"}";
+            ctx->intResult = -1;
+            ctx->boolResult = false;
+        }
+        napi_status callSt = napi_call_threadsafe_function(tsfn, ctx, napi_tsfn_blocking);
+        if (callSt == napi_ok) {
+            // Ownership of ctx has transferred to ResolveOnJsThread; release worker ref here.
+            napi_release_threadsafe_function(tsfn, napi_tsfn_release);
+        } else {
+            napi_release_threadsafe_function(tsfn, napi_tsfn_abort);
+            delete ctx;
+        }
+    });
+
     return promise;
 }
 
@@ -211,7 +288,7 @@ napi_value GetArg(const std::vector<napi_value>& args, size_t idx) {
     return idx < args.size() ? args[idx] : nullptr;
 }
 
-// --- Async methods (network I/O & lifecycle) ---
+// --- Async methods (isolated from libuv threadpool) ---
 
 napi_value NapiTsnetStart(napi_env env, napi_callback_info info) {
     auto args = ReadArgs(env, info, 6);
@@ -222,7 +299,7 @@ napi_value NapiTsnetStart(napi_env env, napi_callback_info info) {
     std::string authKey = ReadStringArg(env, GetArg(args, 4));
     int64_t epoch = ReadInt64Arg(env, GetArg(args, 5), 0);
 
-    return QueueAsync(env, "tsnetStart", AsyncKind::kInt32,
+    return QueueAsync(env, "tsnetStart", WorkerLane::kLifecycle, AsyncKind::kInt32,
         [stateDir, hostname, targetAddr, targetHost, authKey, epoch](AsyncWorkContext* c) {
             c->intResult = tsnet_start(
                 stateDir.c_str(), hostname.c_str(), targetAddr.c_str(),
@@ -240,7 +317,7 @@ napi_value NapiRelayStart(napi_env env, napi_callback_info info) {
     std::string deviceId = ReadStringArg(env, GetArg(args, 5));
     int64_t epoch = ReadInt64Arg(env, GetArg(args, 6), 0);
 
-    return QueueAsync(env, "relayStart", AsyncKind::kInt32,
+    return QueueAsync(env, "relayStart", WorkerLane::kLifecycle, AsyncKind::kInt32,
         [stateDir, relayUrl, nodeId, pcFp, relayToken, deviceId, epoch](AsyncWorkContext* c) {
             c->intResult = relay_start(
                 stateDir.c_str(), relayUrl.c_str(), nodeId.c_str(),
@@ -262,7 +339,7 @@ napi_value NapiRelayPair(napi_env env, napi_callback_info info) {
     std::string appVer = ReadStringArg(env, GetArg(args, 8));
     bool needPassport = ReadBoolArg(env, GetArg(args, 9), false);
 
-    return QueueAsync(env, "relayPair", AsyncKind::kString,
+    return QueueAsync(env, "relayPair", WorkerLane::kNetworkIo, AsyncKind::kString,
         [stateDir, relayUrl, nodeId, pcFp, relayToken, pairCode, devName, devModel, appVer, needPassport](AsyncWorkContext* c) {
             char* raw = relay_pair(
                 stateDir.c_str(), relayUrl.c_str(), nodeId.c_str(), pcFp.c_str(),
@@ -279,7 +356,7 @@ napi_value NapiRelayUpdateToken(napi_env env, napi_callback_info info) {
     std::string stateDir = ReadStringArg(env, GetArg(args, 2));
     int64_t epoch = ReadInt64Arg(env, GetArg(args, 3), 0);
 
-    return QueueAsync(env, "relayUpdateToken", AsyncKind::kBool,
+    return QueueAsync(env, "relayUpdateToken", WorkerLane::kLifecycle, AsyncKind::kBool,
         [relayToken, nodeId, stateDir, epoch](AsyncWorkContext* c) {
             c->boolResult = relay_update_token(
                 relayToken.c_str(), nodeId.c_str(), stateDir.c_str(),
@@ -292,7 +369,7 @@ napi_value NapiRelaySyncDirectory(napi_env env, napi_callback_info info) {
     std::string stateDir = ReadStringArg(env, GetArg(args, 0));
     std::string dirUrl = ReadStringArg(env, GetArg(args, 1));
 
-    return QueueAsync(env, "relaySyncDirectory", AsyncKind::kString,
+    return QueueAsync(env, "relaySyncDirectory", WorkerLane::kNetworkIo, AsyncKind::kString,
         [stateDir, dirUrl](AsyncWorkContext* c) {
             char* raw = relay_sync_directory(stateDir.c_str(), dirUrl.c_str());
             c->strResult = TakeAndFreeCString(raw, "{\"ok\":false,\"status\":0,\"error\":\"null response\"}");
@@ -305,7 +382,7 @@ napi_value NapiRelayUnbind(napi_env env, napi_callback_info info) {
     std::string relayToken = ReadStringArg(env, GetArg(args, 1));
     std::string nodeId = ReadStringArg(env, GetArg(args, 2));
 
-    return QueueAsync(env, "relayUnbind", AsyncKind::kString,
+    return QueueAsync(env, "relayUnbind", WorkerLane::kNetworkIo, AsyncKind::kString,
         [relayUrl, relayToken, nodeId](AsyncWorkContext* c) {
             char* raw = relay_unbind(relayUrl.c_str(), relayToken.c_str(), nodeId.c_str());
             c->strResult = TakeAndFreeCString(raw, "{\"ok\":false,\"status\":0,\"error\":\"null response\"}");
@@ -317,7 +394,7 @@ napi_value NapiRelayListBindings(napi_env env, napi_callback_info info) {
     std::string relayUrl = ReadStringArg(env, GetArg(args, 0));
     std::string relayToken = ReadStringArg(env, GetArg(args, 1));
 
-    return QueueAsync(env, "relayListBindings", AsyncKind::kString,
+    return QueueAsync(env, "relayListBindings", WorkerLane::kNetworkIo, AsyncKind::kString,
         [relayUrl, relayToken](AsyncWorkContext* c) {
             char* raw = relay_list_bindings(relayUrl.c_str(), relayToken.c_str());
             c->strResult = TakeAndFreeCString(raw, "{\"ok\":false,\"status\":0,\"error\":\"null response\"}");
@@ -331,7 +408,7 @@ napi_value NapiRelaySignedAuthPost(napi_env env, napi_callback_info info) {
     std::string bodyJson = ReadStringArg(env, GetArg(args, 2));
     std::string passport = ReadStringArg(env, GetArg(args, 3));
 
-    return QueueAsync(env, "relaySignedAuthPost", AsyncKind::kString,
+    return QueueAsync(env, "relaySignedAuthPost", WorkerLane::kNetworkIo, AsyncKind::kString,
         [authBaseUrl, path, bodyJson, passport](AsyncWorkContext* c) {
             char* raw = relay_signed_auth_post(
                 authBaseUrl.c_str(), path.c_str(), bodyJson.c_str(), passport.c_str());
@@ -340,13 +417,13 @@ napi_value NapiRelaySignedAuthPost(napi_env env, napi_callback_info info) {
 }
 
 napi_value NapiTsnetStop(napi_env env, napi_callback_info /*info*/) {
-    return QueueAsync(env, "tsnetStop", AsyncKind::kVoid, [](AsyncWorkContext* /*c*/) {
+    return QueueAsync(env, "tsnetStop", WorkerLane::kStopFast, AsyncKind::kVoid, [](AsyncWorkContext* /*c*/) {
         tsnet_stop();
     });
 }
 
 napi_value NapiTsnetLogout(napi_env env, napi_callback_info /*info*/) {
-    return QueueAsync(env, "tsnetLogout", AsyncKind::kVoid, [](AsyncWorkContext* /*c*/) {
+    return QueueAsync(env, "tsnetLogout", WorkerLane::kLifecycle, AsyncKind::kVoid, [](AsyncWorkContext* /*c*/) {
         tsnet_logout();
     });
 }
@@ -354,7 +431,7 @@ napi_value NapiTsnetLogout(napi_env env, napi_callback_info /*info*/) {
 napi_value NapiRelayResetIdentity(napi_env env, napi_callback_info info) {
     auto args = ReadArgs(env, info, 1);
     std::string stateDir = ReadStringArg(env, GetArg(args, 0));
-    return QueueAsync(env, "relayResetIdentity", AsyncKind::kVoid,
+    return QueueAsync(env, "relayResetIdentity", WorkerLane::kLifecycle, AsyncKind::kVoid,
         [stateDir](AsyncWorkContext* /*c*/) {
             relay_reset_identity(stateDir.c_str());
         });
