@@ -375,12 +375,16 @@ class VoiceSessionService : Service() {
     private var commDeviceListener: Any? = null
     private var audioDeviceCallback: AudioDeviceCallback? = null
 
+    @Volatile
+    private var audioFocusLost: Boolean = false
+
     private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         when (focusChange) {
             AudioManager.AUDIOFOCUS_LOSS,
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                 // System phone call or higher-priority audio took focus: release MODE_IN_COMMUNICATION
                 // and stop current TTS playback so phone calls are never disrupted.
+                audioFocusLost = true
                 stopPlaybackOnly()
                 audioManager?.let { am ->
                     runCatching {
@@ -392,8 +396,10 @@ class VoiceSessionService : Service() {
                 }
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
+                audioFocusLost = false
                 if (_state.value.running && !stopping.get() && !hangingUp.get()) {
                     applyAudioOutputRoute()
+                    drainNextPendingPushIfIdle()
                 }
             }
         }
@@ -409,6 +415,7 @@ class VoiceSessionService : Service() {
     @Volatile
     private var pushStreamConnected: Boolean = false
     private val pushQueueLock = Any()
+    private var pushBroadcastInFlight: Boolean = false
     private val announcedPushKeys = LinkedHashSet<String>()
     private val pendingPushQueue = ArrayDeque<VoiceMainReplyEvent>()
     private var revokeCountdownJob: Job? = null
@@ -541,7 +548,10 @@ class VoiceSessionService : Service() {
                 val enqueue = intent.getBooleanExtra(EXTRA_ENQUEUE_IF_BUSY, false)
                 confirmPendingDispatchNow(enqueue)
             }
-            ACTION_CANCEL_DISPATCH -> cancelPendingDispatch("已取消派发草稿")
+            ACTION_CANCEL_DISPATCH -> {
+                cancelPendingDispatch("已取消派发草稿")
+                drainNextPendingPushIfIdle()
+            }
             ACTION_RETRY_FAILED_TURN -> retryLastFailedTurn()
             ACTION_HARDWARE_DOUBLE_TAP -> handleHardwareDoubleTap()
             ACTION_ANNOUNCE_EVENT -> {
@@ -595,6 +605,7 @@ class VoiceSessionService : Service() {
             voiceSessionId = "v_" + UUID.randomUUID().toString().replace("-", "").take(12)
         }
         hangingUp.set(false)
+        audioFocusLost = false
         hangupRequestedByServer = false
         hangupServerFarewell = ""
         hangupWatchdogJob?.cancel()
@@ -622,6 +633,7 @@ class VoiceSessionService : Service() {
                 cancelRevokeCountdown()
                 resetAssistantTurnTracking(clearPendingInterrupted = true)
                 synchronized(pushQueueLock) {
+                    pushBroadcastInFlight = false
                     announcedPushKeys.clear()
                     pendingPushQueue.clear()
                 }
@@ -855,7 +867,7 @@ class VoiceSessionService : Service() {
     }
 
     private fun handleAnnounceEvent(spoken: String) {
-        if (hangingUp.get() || stopping.get() || !_state.value.running) return
+        if (hangingUp.get() || stopping.get() || !_state.value.running || audioFocusLost) return
         // When the PC server's active /api/voice/events push channel is connected, it delivers
         // rich 2-3 sentence spoken summaries directly; skip generic canned SessionNotifier lines to avoid double-speaking.
         if (pushStreamConnected) return
@@ -944,6 +956,14 @@ class VoiceSessionService : Service() {
             }
             if (shouldCancelOrphan) {
                 runCatching { call?.cancel() }
+            } else if (call == null && gen == pushStreamGen.get() && !stopping.get() && !hangingUp.get() && _state.value.running) {
+                val nextDelay = when {
+                    backoffMs <= 0L -> 2000L
+                    backoffMs < 5000L -> 5000L
+                    else -> 10_000L
+                }
+                DiagLogStore.log("Voice", "push stream subscribe returned null, retrying in ${nextDelay}ms")
+                startVoicePushStream(backoffMs = nextDelay)
             }
         }
         synchronized(pushStreamLock) {
@@ -973,22 +993,31 @@ class VoiceSessionService : Service() {
             if (event.messageKey in announcedPushKeys) {
                 return
             }
-            if (announcedPushKeys.size >= 64) {
-                announcedPushKeys.clear()
+            while (announcedPushKeys.size >= 64) {
+                val oldest = announcedPushKeys.iterator()
+                if (oldest.hasNext()) {
+                    oldest.next()
+                    oldest.remove()
+                } else {
+                    break
+                }
             }
             announcedPushKeys.add(event.messageKey)
-            val curPhase = _state.value.phase
-            val busy = curPhase == Phase.INITIALIZING ||
-                curPhase == Phase.THINKING ||
-                curPhase == Phase.SPEAKING ||
-                curPhase == Phase.BUFFERING_SEND ||
-                curPhase == Phase.HANGING_UP ||
-                (!micMutedFlag && latestPartial.isNotBlank())
-            if (busy) {
+            val st = _state.value
+            val idle = st.running &&
+                !stopping.get() &&
+                !hangingUp.get() &&
+                !audioFocusLost &&
+                !pushBroadcastInFlight &&
+                (st.phase == Phase.LISTENING || st.phase == Phase.PAUSED) &&
+                (micMutedFlag || latestPartial.isBlank())
+            if (!idle) {
                 if (pendingPushQueue.size >= 4) pendingPushQueue.removeFirst()
                 pendingPushQueue.addLast(event)
                 false
             } else {
+                // Atomically reserve playback slot under pushQueueLock to prevent TOCTOU double-broadcast.
+                pushBroadcastInFlight = true
                 true
             }
         }
@@ -998,26 +1027,49 @@ class VoiceSessionService : Service() {
     }
 
     private fun drainNextPendingPushIfIdle(): Boolean {
-        if (hangingUp.get() || stopping.get() || !_state.value.running) return false
-        if (!micMutedFlag && latestPartial.isNotBlank()) return false
         val next = synchronized(pushQueueLock) {
-            if (pendingPushQueue.isEmpty()) null else pendingPushQueue.removeFirst()
+            val st = _state.value
+            val idle = st.running &&
+                !stopping.get() &&
+                !hangingUp.get() &&
+                !audioFocusLost &&
+                !pushBroadcastInFlight &&
+                (st.phase == Phase.LISTENING || st.phase == Phase.PAUSED) &&
+                (micMutedFlag || latestPartial.isBlank())
+            if (!idle || pendingPushQueue.isEmpty()) {
+                null
+            } else {
+                pushBroadcastInFlight = true
+                pendingPushQueue.removeFirst()
+            }
         } ?: return false
         speakMainReplyPush(next)
         return true
     }
 
+    private fun clearPushBroadcastInFlight() {
+        synchronized(pushQueueLock) {
+            pushBroadcastInFlight = false
+        }
+    }
+
     private fun speakMainReplyPush(event: VoiceMainReplyEvent) {
-        if (hangingUp.get() || stopping.get() || !_state.value.running) return
+        if (hangingUp.get() || stopping.get() || !_state.value.running || audioFocusLost) {
+            clearPushBroadcastInFlight()
+            return
+        }
         val summary = event.spokenSummary.trim()
-        if (summary.isEmpty()) return
+        if (summary.isEmpty()) {
+            clearPushBroadcastInFlight()
+            return
+        }
         lastVoiceActivityAtMs = System.currentTimeMillis()
         val entryId = "push_${event.messageKey.takeLast(12)}"
         DiagLogStore.log(
             "Voice",
             "broadcasting main_reply key=${event.messageKey} pid=${event.wtPid} fromDispatch=${event.fromVoiceDispatch} decision=${event.hasDecision} chars=${summary.length}"
         )
-        stopPlaybackOnly()
+        stopPlaybackOnly(preservePushSlot = true)
         synchronized(bargeInLock) {
             currentAssistantEntryId = entryId
             currentAssistantTurnId = "" // Do not overwrite previous user-initiated turn_id on barge-in.
@@ -1534,7 +1586,8 @@ class VoiceSessionService : Service() {
 
                     if (latestPartial.isNotBlank() && lastSpeechAtMs > 0L) {
                         val baseSilence = VoiceModelPluginStore.getEouSilenceMs(this@VoiceSessionService)
-                        val needSilence = VoiceTurnController.requiredSilenceBeforeBufferMs(baseSilence, latestPartial)
+                        val hasPending = _state.value.pendingDispatch != null
+                        val needSilence = VoiceTurnController.requiredSilenceBeforeBufferMs(baseSilence, latestPartial, hasPending)
                         val silentFor = now - lastSpeechAtMs
                         if (silentFor >= needSilence && !micMutedFlag) {
                             if (bufferStartedAtMs == 0L) {
@@ -1589,6 +1642,20 @@ class VoiceSessionService : Service() {
             return
         }
 
+        // Immediate stop-broadcast fast path ("打断" / "别念了" / "停"): stop playback & in-flight SSE cleanly without sending noise to LLM.
+        if (VoiceTurnController.matchesStopSpeakingCommand(finalText, assistantName)) {
+            interruptPlaybackAndUpstream()
+            resetAssistantTurnTracking(clearPendingInterrupted = false)
+            updateState {
+                it.copy(
+                    phase = Phase.LISTENING,
+                    statusHint = if (micMutedFlag) "麦已静音 · 已停止播报" else "已停止播报"
+                )
+            }
+            updateNotification(if (micMutedFlag) "麦已静音 · 播报正常" else "聆听中 · 已停止播报")
+            return
+        }
+
         // Pure voice dispatch confirmation/cancel whenever a pending draft exists
         // (no screen tap or short-code memorization required during a voice call!).
         val pending = _state.value.pendingDispatch
@@ -1605,6 +1672,16 @@ class VoiceSessionService : Service() {
                 confirmPendingDispatchNow(enqueueIfBusy = true)
                 return
             }
+        } else if (VoiceTurnController.matchesSingleCharPendingConfirm(finalText)) {
+            // Guard against race where pendingDispatch expired right before single-char "发" committed.
+            updateState {
+                it.copy(
+                    phase = Phase.LISTENING,
+                    statusHint = "当前没有待确认的派发草稿"
+                )
+            }
+            drainNextPendingPushIfIdle()
+            return
         }
 
         // Driving navigation & ambient interference gate (does not alter on-device streaming ASR).
@@ -2392,6 +2469,7 @@ class VoiceSessionService : Service() {
 
     private fun enterListeningAfterTurn() {
         if (hangingUp.get() || stopping.get() || _state.value.phase == Phase.HANGING_UP) {
+            clearPushBroadcastInFlight()
             return
         }
         publishLivePlaybackLevel(0f)
@@ -2401,10 +2479,7 @@ class VoiceSessionService : Service() {
         resetAssistantTurnTracking(clearPendingInterrupted = false)
         lastVoiceActivityAtMs = System.currentTimeMillis()
         echoGuardUntilMs = System.currentTimeMillis() + 450L
-        if (drainNextPendingPushIfIdle()) {
-            return
-        }
-        DiagLogStore.log("Voice", "enterListeningAfterTurn micMuted=$micMutedFlag")
+        clearPushBroadcastInFlight()
         updateState {
             it.copy(
                 phase = Phase.LISTENING,
@@ -2413,6 +2488,10 @@ class VoiceSessionService : Service() {
                 statusHint = if (micMutedFlag) "麦已静音 · 播报正常" else "聆听中..."
             )
         }
+        if (drainNextPendingPushIfIdle()) {
+            return
+        }
+        DiagLogStore.log("Voice", "enterListeningAfterTurn micMuted=$micMutedFlag")
         updateNotification(if (micMutedFlag) "麦已静音 · 播报正常" else "聆听中 · 麦克风收音中")
     }
 
@@ -2497,7 +2576,10 @@ class VoiceSessionService : Service() {
         enqueueTtsSentence(clean, gen)
     }
 
-    private fun stopPlaybackOnly() {
+    private fun stopPlaybackOnly(preservePushSlot: Boolean = false) {
+        if (!preservePushSlot) {
+            clearPushBroadcastInFlight()
+        }
         val staleItems = ArrayList<TtsQueueItem>()
         synchronized(ttsLock) {
             ttsGeneration.incrementAndGet()

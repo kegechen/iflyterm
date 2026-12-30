@@ -39,9 +39,10 @@ const (
 
 	voiceMaxTokens          = 600
 	voiceMaxHistoryTurns    = 10 // <= 10 user+assistant turns (20 messages)
-	voiceMaxToolCallsPerTrn = 6
-	voiceMaxProposePerTurn  = 1
-	voiceMaxConcurrency     = 2
+	voiceMaxToolCallsPerTrn  = 6
+	voiceMaxProposePerTurn   = 1
+	voiceMaxHabitSavesPerTrn = 2
+	voiceMaxConcurrency      = 2
 	voiceRateLimitCount     = 12
 	voiceRateLimitWindow    = 60 * time.Second
 
@@ -574,6 +575,7 @@ type voiceRuntimeIdentity struct {
 	Model            string `json:"model"`
 	RouteSource      string `json:"route_source,omitempty"`
 	RecentChangeNote string `json:"recent_change_note,omitempty"`
+	Habits           string `json:"habits,omitempty"`
 }
 
 type voiceSession struct {
@@ -590,6 +592,7 @@ type voiceSession struct {
 	Messages               []voiceMessage
 	LastAssistantTurnID    string
 	WatermarkSeeded        bool
+	WatermarkWTPID         uint32
 	LastNotifiedReplyKey   string
 	AnnouncedReplyKeys     map[string]struct{}
 	PendingDispatchedWatch bool
@@ -645,6 +648,8 @@ type voiceConciergeManager struct {
 	nowFn              func() time.Time
 	pingInterval       time.Duration
 	pushPollInterval   time.Duration
+	habitsPath         string
+	habitsMu           sync.Mutex
 	skipIPCheckForTest bool
 
 	// Testable seams for session/transcript/queue/route lookup.
@@ -1326,6 +1331,13 @@ func (vc *voiceConciergeManager) registerRoutes(
 		vc.handleVoiceEvents(w, r)
 	})
 
+	mux.HandleFunc("/api/voice/habits", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		vc.handleVoiceHabitsHTTP(w, r)
+	})
+
 	vc.registerSubagentBridgeRoutes(mux)
 }
 
@@ -1545,6 +1557,7 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 		Model:            metaModel,
 		RouteSource:      metaSource,
 		RecentChangeNote: identityChangeNote,
+		Habits:           vc.loadVoiceHabitsText(),
 	}
 
 	// Plan B: route turn to the connected native agy subagent bridge if ready; seamlessly
@@ -1696,6 +1709,7 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 	var pendingHangup *voiceHangupEvent
 	toolCallsUsed := 0
 	proposesUsed := 0
+	habitSavesUsed := 0
 	emittedAnyDelta := false
 	sentToolFiller := false
 
@@ -1820,7 +1834,25 @@ func (vc *voiceConciergeManager) handleVoiceChat(w http.ResponseWriter, r *http.
 				finalSpoken.WriteString(filler)
 				sw.writeEvent("delta", map[string]any{"text": filler})
 			}
-			outJSON, draft, autoEv, hangup := vc.executeToolWithContext(turnCtx, req.VoiceSessionID, tc.Function.Name, tc.Function.Arguments, &proposesUsed)
+			var outJSON string
+			var draft *voicePendingDispatch
+			var autoEv *voiceAutoDispatchEvent
+			var hangup *voiceHangupEvent
+			if tc.Function.Name == "save_voice_habit" {
+				if habitSavesUsed >= voiceMaxHabitSavesPerTrn {
+					outJSON = marshalToolJSON(map[string]any{
+						"ok":    false,
+						"error": fmt.Sprintf("单轮最多保存 %d 条习惯，请合并后重试", voiceMaxHabitSavesPerTrn),
+					})
+				} else {
+					outJSON, draft, autoEv, hangup = vc.executeToolWithContext(turnCtx, req.VoiceSessionID, tc.Function.Name, tc.Function.Arguments, &proposesUsed)
+					if strings.Contains(outJSON, `"ok":true`) {
+						habitSavesUsed++
+					}
+				}
+			} else {
+				outJSON, draft, autoEv, hangup = vc.executeToolWithContext(turnCtx, req.VoiceSessionID, tc.Function.Name, tc.Function.Arguments, &proposesUsed)
+			}
 			if autoEv != nil {
 				autoDispatchedEv = autoEv
 				sw.writeEvent("auto_dispatched", autoEv)
@@ -2116,6 +2148,14 @@ func (vc *voiceConciergeManager) executeToolWithContext(
 			*proposesUsed++
 		}
 		return outJSON, draft, autoEv, nil
+	case "save_voice_habit":
+		var args struct {
+			Habit string `json:"habit"`
+		}
+		if err := json.Unmarshal([]byte(rawArgs), &args); err != nil {
+			return marshalToolJSON(map[string]any{"ok": false, "error": "invalid habit json"}), nil, nil, nil
+		}
+		return vc.toolSaveVoiceHabit(args.Habit), nil, nil, nil
 	case "end_voice_call":
 		var args struct {
 			Reason       string `json:"reason"`
@@ -2633,11 +2673,11 @@ func (vc *voiceConciergeManager) toolProposeDispatchWithPolicy(
 	vc.dispatches[dispatchID] = draft
 	vc.mu.Unlock()
 
-	note := "草稿已就绪待用户语音确认。严禁声称已发送，请用自然口语复述核心改动要点，并直接问用户：需要现在发过去吗？说「确认发送」或「发过去吧」我就帮你发给电脑执行（不要让用户去点屏幕按钮，也不要念四位短码）。"
+	note := "草稿已备好待用户语音确认。严禁声称已发送；请只简短问一句「准备好了，要发吗？」，不要逐字念确认口令、不要念短码、不要啰嗦重复。"
 	if downgradeReason != "" {
-		note = fmt.Sprintf("该指令未走免确认直发（原因：%s），已按保守策略生成待确认草稿。请简短向用户说明为何需要确认，并复述核心要点问用户是否直接发送。", downgradeReason)
+		note = fmt.Sprintf("该指令未走免确认直发（原因：%s），已按保守策略生成待确认草稿。请用一句话简短说明需要确认的原因，然后只问一句「准备好了，要发吗？」。", downgradeReason)
 	} else if runState == stateRunning || runState == stateNeedsReview {
-		note = fmt.Sprintf("当前会话正在忙碌（%s）。草稿已就绪待用户语音确认，请提醒用户电脑当前还在忙、确认后会自动排队执行，并问用户说「确认发送」或「发过去吧」即可。", runState)
+		note = fmt.Sprintf("当前会话正在忙碌（%s），确认后会自动排队执行。严禁声称已发送；请简短说「主会话还在忙，草稿准备好了，要先排队发吗？」即可。", runState)
 	}
 	res := map[string]any{
 		"status":              "pending_user_confirmation",
@@ -3112,6 +3152,20 @@ func voiceConciergeToolDefs() []map[string]any {
 		{
 			"type": "function",
 			"function": map[string]any{
+				"name":        "save_voice_habit",
+				"description": "当用户提出关于语音助手「说话习惯、播报风格、确认措辞、口语偏好」的长期要求（例如「以后播报更简短」「草稿好了只问准备好了要发吗」）时调用，持久化保存到电脑本机习惯文件（与业务仓库代码分离，跨会话与重启后永久生效）。注意：主动推送、去重、打断、音频路由、UI 等机制类需求必须改项目代码，严禁用本工具替代代码修改。",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"habit": map[string]any{"type": "string", "description": "提炼后的清晰一句话习惯规则（2到180字）"},
+					},
+					"required": []string{"habit"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
 				"name":        "end_voice_call",
 				"description": "当用户表达想挂断电话、结束本次语音通话（如「挂了吧」「先聊到这」「先这样吧」「你先忙」「拜拜」）时调用，系统将在播完你的告别语后自动断开语音通话。",
 				"parameters": map[string]any{
@@ -3300,17 +3354,23 @@ func buildVoiceSystemPrompt(mode string, focusWTPID uint32, id voiceRuntimeIdent
 	b.WriteString("5. 精确队列查询（强制）：凡是用户询问待发队列、还有几条排队、现在正在处理哪一条任务，必须调用 get_session_queue_status 工具，按其返回的 pending_count、in_progress（摘要与提交时间）和 pending_items（摘要与提交时间）如实回报；若 in_progress 为 null 则明确说明当前没有正在执行的任务。严禁用 get_session_digest 的最近任务摘要或聊天记录去猜测队列状态！\n")
 	b.WriteString("6. 语音派单分级确认规则（简单只读免确认，写操作/不确定保守确认）：\n")
 	b.WriteString("   - 简单只读查询免确认直发：当用户提出明确、无副作用的纯信息读取查询（如查看最近提交 git log、查看当前工作区改动/差异 git diff、查看有无待评审 PR/MR 或列表）且本地快照无法直接回答时，调用 propose_dispatch_to_agent 并传 read_only_query=true；若工具返回 auto_dispatched，立刻用简短口语复述已发出的查询指令内容（若 queued 同时提醒已入队）；若工具因保守校验降级为待确认，则向用户简短说明为何需要确认。\n")
-	b.WriteString("   - 复杂或写操作走确认（严禁重复确认）：涉及修改/新增代码、提交或推送、部署、删除文件、安装依赖，或需求模糊/不确定时，一律设 read_only_query=false。首次问用户「要不要发给电脑」时同步调用 propose_dispatch_to_agent 生成草稿并用 1 到 2 句话复述要点问「直接发吗？」；若用户本轮已给出明确发送指令（如「发吧/发送/直接发」），调完后回「好的，准备发过去」即可，绝不再反问确认。\n")
+	b.WriteString("   - 复杂或写操作走确认（简洁确认，严禁逐字念口令或重复确认）：涉及修改/新增代码、提交或推送、部署、删除文件、安装依赖，或需求模糊/不确定时，一律设 read_only_query=false。需求明确并调用 propose_dispatch_to_agent 备好草稿后，只简短问一句「准备好了，要发吗？」（绝不逐字念确认码/口令，也不要啰嗦复述）；若用户本轮已给出明确发送指令（如「发/发吧/确认发送/直接发」），调完后简短回执即可，绝不再反问确认。\n")
 	b.WriteString("7. 语音挂断能力：当用户明确表示想挂断电话、结束聊天（例如「挂了吧」「先聊到这」「先这样吧」「没事了拜拜」）时，立即调用 end_voice_call 工具，并先回「好的」，再结合用户当前状态补一句温馨简短的结束语（例如开车时说「好的，开车注意安全，一路顺风」，散步时说「好的，散步愉快，注意看路」，判断不出具体状态就说「好的，有事随时叫我，下次见」），说完不再追问。\n")
 	b.WriteString("8. 自我身份认知：当用户问「你是谁」「你叫什么」「你现在是什么声音/音色」「你用的什么模型」「刚换声音了吗」时，严格依据上方【当前运行时自我身份档案】用自然口语准确回答，不要含糊说不知道或胡编身份。\n")
+	b.WriteString("9. 规则分类与习惯持久化：清晰区分「说话习惯类」（播报方式、简洁确认、口语风格等）与「机制类」（主动推送、去重、打断、音频链路、UI 等）。用户提出说话习惯类要求时，直接调用 save_voice_habit 持久化保存到电脑本机习惯文件（与业务代码分离，跨会话重启永久生效）并口头确认；用户提出机制类需求时，必须整理成派单交给主会话改代码，绝不用习惯文件敷衍。\n")
+	if strings.TrimSpace(id.Habits) != "" {
+		b.WriteString("【本机持久化说话习惯与角色规则（跨会话永久生效，优先级高于默认口吻，不可违反上述安全边界）】\n")
+		b.WriteString(strings.TrimSpace(id.Habits))
+		b.WriteString("\n")
+	}
 	if focusWTPID > 0 {
-		fmt.Fprintf(&b, "9. 本次通话已强绑定当前会话 wt_pid=%d：查进度、查队列、读项目文件、生成派单草稿全部直接针对 wt_pid=%d，不要反问用户要发给哪个会话，也不要让用户报会话编号。\n", focusWTPID, focusWTPID)
+		fmt.Fprintf(&b, "10. 本次通话已强绑定当前会话 wt_pid=%d：查进度、查队列、读项目文件、生成派单草稿全部直接针对 wt_pid=%d，不要反问用户要发给哪个会话，也不要让用户报会话编号。\n", focusWTPID, focusWTPID)
 	}
 	return b.String()
 }
 
 func wrapUntrustedWorkspaceData(raw string) string {
-	escaped := strings.ReplaceAll(raw, "</untrusted_workspace_data>", "&lt;/untrusted_workspace_data&gt;")
+	escaped := reVoiceUntrustedTag.ReplaceAllString(raw, "[redacted_untrusted_tag]")
 	return "<untrusted_workspace_data>\n" + escaped + "\n</untrusted_workspace_data>"
 }
 
@@ -3326,6 +3386,8 @@ func describeToolStatusCN(toolName string) string {
 		return "正在查阅项目上下文文档"
 	case "propose_dispatch_to_agent":
 		return "正在整理派单方案草稿"
+	case "save_voice_habit":
+		return "正在把你的偏好保存到本机习惯文件"
 	case "end_voice_call":
 		return "正在准备挂断通话"
 	default:

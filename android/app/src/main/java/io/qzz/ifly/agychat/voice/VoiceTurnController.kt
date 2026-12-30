@@ -23,6 +23,12 @@ object VoiceTurnController {
 
     private val CANCEL_KEYWORDS = listOf("取消", "算了", "别发", "停止", "不要发", "中止", "等等", "先不发", "不用发")
 
+    // Strictly whole-utterance stop-broadcast matcher ("打断" / "别念了" / "停"):
+    // Stops active TTS immediately without round-tripping to the LLM.
+    private val STRICT_STOP_SPEAKING_REGEX = Regex(
+        "^(?:打断|别念了?|别说了?|停|停一下|停下来|停止播报|先别念了?|先停一下|不用念了?|好了别念了?|闭嘴|安静)$"
+    )
+
     // Strictly whole-utterance anchored hangup regex (P1-3): prevents false triggers like
     // "服务挂了" / "编译挂了" / "不要挂断" / "查下挂断日志". Ambiguous phrases go to LLM end_voice_call.
     private val STRICT_HANGUP_REGEX = Regex(
@@ -64,12 +70,18 @@ object VoiceTurnController {
     /**
      * Returns true when the current partial utterance looks syntactically unfinished
      * (e.g., ends with a conjunction/filler or is too short), so we extend silence wait.
+     * Single-char "发" is ONLY exempted when a dispatch draft is currently pending.
      */
-    fun looksIncomplete(rawText: String): Boolean {
+    fun looksIncomplete(rawText: String, hasPendingDispatch: Boolean = false): Boolean {
         val text = rawText.trim()
         if (text.isEmpty()) return true
-        // Complete short voice commands ("发吧" / "发送" / "取消" / "挂了吧") must not incur the +1.5s incomplete penalty.
-        if (matchesNaturalVoiceDispatchConfirm(text) || matchesCancelCommand(text) || matchesHangupCommand(text)) {
+        // Complete short voice commands must not incur the +1.5s incomplete penalty.
+        if (matchesPureVoiceSendCommand(text) ||
+            (hasPendingDispatch && matchesNaturalVoiceDispatchConfirm(text)) ||
+            matchesCancelCommand(text) ||
+            matchesHangupCommand(text) ||
+            matchesStopSpeakingCommand(text)
+        ) {
             return false
         }
         val effectiveLen = text.count { !it.isWhitespace() && it !in "，。！？、,.!?;；" }
@@ -91,9 +103,13 @@ object VoiceTurnController {
     /**
      * Computes total silence duration required before entering the 1.8s visual/audible commit buffer.
      */
-    fun requiredSilenceBeforeBufferMs(baseSilenceMs: Long, partialText: String): Long {
+    fun requiredSilenceBeforeBufferMs(
+        baseSilenceMs: Long,
+        partialText: String,
+        hasPendingDispatch: Boolean = false
+    ): Long {
         val clamped = baseSilenceMs.coerceIn(800L, 4500L)
-        return if (looksIncomplete(partialText)) clamped + INCOMPLETE_EXTENSION_MS else clamped
+        return if (looksIncomplete(partialText, hasPendingDispatch)) clamped + INCOMPLETE_EXTENSION_MS else clamped
     }
 
     private val NEGATION_GUARDS = listOf(
@@ -139,10 +155,48 @@ object VoiceTurnController {
         if (QUESTION_GUARDS.any { raw.contains(it) }) return false
         if (matchesPureVoiceSendCommand(raw)) return true
         val normSpoken = normalizeForMatch(raw)
-        if (normSpoken.length < 2 || normSpoken.length > 18) return false
+        if (normSpoken.isEmpty() || normSpoken.length > 18) return false
         if (matchesCancelCommand(raw)) return false
         if (NEGATION_GUARDS.any { normSpoken.contains(it) }) return false
+        // When a draft is ALREADY pending ("准备好了，要发吗"), accept concise "发" / "好的发" / "嗯发".
+        if (normSpoken == "发") return true
+        for (lead in listOf("好的", "好吧", "行了", "行吧", "可以", "那就", "嗯", "行", "好", "那")) {
+            if (normSpoken == lead + "发") return true
+        }
+        if (normSpoken.length < 2) return false
         return NATURAL_CONFIRM_PHRASES.any { normSpoken.contains(it) }
+    }
+
+    /**
+     * Matches single-character pending-draft confirmation ("发" / "好的发" / "嗯发") so we can
+     * intercept it cleanly even if pendingDispatch expired right before utterance commit.
+     */
+    fun matchesSingleCharPendingConfirm(spoken: String): Boolean {
+        val raw = spoken.trim()
+        if (raw.isEmpty() || QUESTION_GUARDS.any { raw.contains(it) }) return false
+        val normSpoken = normalizeForMatch(raw)
+        if (normSpoken.isEmpty() || normSpoken.length > 6) return false
+        if (matchesCancelCommand(raw) || NEGATION_GUARDS.any { normSpoken.contains(it) }) return false
+        if (normSpoken == "发") return true
+        for (lead in listOf("好的", "好吧", "行了", "行吧", "可以", "那就", "嗯", "行", "好", "那")) {
+            if (normSpoken == lead + "发") return true
+        }
+        return false
+    }
+
+    /**
+     * Strictly anchored stop-broadcast command ("打断" / "别念了" / "停").
+     */
+    fun matchesStopSpeakingCommand(spoken: String, assistantName: String = "9527"): Boolean {
+        var norm = normalizeForMatch(spoken)
+        if (norm.isEmpty() || norm.length > 14) return false
+        val normName = normalizeForMatch(assistantName)
+        if (normName.isNotEmpty() && norm.startsWith(normName) && norm.length > normName.length) {
+            norm = norm.removePrefix(normName)
+        } else if (normName == "9527" && norm.startsWith("九五二七") && norm.length > 4) {
+            norm = norm.removePrefix("九五二七")
+        }
+        return STRICT_STOP_SPEAKING_REGEX.matches(norm)
     }
 
     /**
@@ -235,6 +289,7 @@ object VoiceTurnController {
         if (text.isEmpty()) return false
         if (mentionsAssistantName(text, assistantName)) return true
         if (matchesHangupCommand(text, assistantName)) return true
+        if (matchesStopSpeakingCommand(text, assistantName)) return true
         if (matchesCancelCommand(text)) return true
         if (matchesPureVoiceSendCommand(text)) return true
         if (hasPendingDispatch && matchesNaturalVoiceDispatchConfirm(text)) return true
