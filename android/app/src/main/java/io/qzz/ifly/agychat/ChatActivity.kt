@@ -182,6 +182,7 @@ class ChatActivity : AppCompatActivity() {
     private var isResumingConversation: Boolean = false
     private var activeCustomResumeSheet: BottomSheetDialog? = null
     private var activeRoleSheet: BottomSheetDialog? = null
+    private var activeBtwSheet: BottomSheetDialog? = null
 
     private val previewFileLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -508,6 +509,15 @@ class ChatActivity : AppCompatActivity() {
         binding.btnSteerSend.setOnClickListener { onSteerSendClicked() }
         binding.btnSend.setOnLongClickListener {
             val txt = binding.etMessage.text.toString().trim()
+            if (pendingImageUris.isEmpty() && !isSending && inFlightPastedImages == 0) {
+                val (isBtw, btwQuestion) = parseBtwCommand(txt)
+                if (isBtw) {
+                    clearInputAndDraft(preserveQuote = true)
+                    hideSlashSuggestions()
+                    openBtwSheet(btwQuestion)
+                    return@setOnLongClickListener true
+                }
+            }
             if ((txt.isNotEmpty() || pendingImageUris.isNotEmpty()) &&
                 boundPid > 0L &&
                 !isSending &&
@@ -1277,6 +1287,13 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun showSendOptionsDialog(text: String) {
+        val (isBtw, btwQuestion) = parseBtwCommand(text)
+        if (isBtw && pendingImageUris.isEmpty()) {
+            clearInputAndDraft(preserveQuote = true)
+            hideSlashSuggestions()
+            openBtwSheet(btwQuestion)
+            return
+        }
         if (isTuiConfirmBlocking()) return
         ThemeHelper.showActionSheet(
             context = this,
@@ -1333,7 +1350,59 @@ class ChatActivity : AppCompatActivity() {
         showKeyboard()
     }
 
+    private fun parseBtwCommand(rawText: String): Pair<Boolean, String> {
+        val trimmed = rawText.trim()
+        if (trimmed.equals("/btw", ignoreCase = true)) {
+            return true to ""
+        }
+        if (trimmed.length > 4 &&
+            trimmed.startsWith("/btw", ignoreCase = true) &&
+            trimmed[4].isWhitespace()
+        ) {
+            return true to trimmed.substring(4).trim()
+        }
+        return false to ""
+    }
+
+    private fun openBtwSheet(initialQuestion: String = "") {
+        if (isFinishing || isDestroyed) return
+        val targetConvId = if (activeSessionKind == "main") conversationId else rootConversationId
+        val targetPid = if (activeSessionKind == "main") boundPid else rootBoundPid
+        if (targetConvId.isBlank() && targetPid <= 0L) {
+            Toast.makeText(this, "当前会话尚未就绪，暂无法使用 /btw 旁路问答", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val displayTitle = rootTitle.ifBlank { binding.tvChatTitle.text?.toString().orEmpty() }
+        runCatching { activeBtwSheet?.dismiss() }
+        var createdSheet: BottomSheetDialog? = null
+        createdSheet = BtwSheetHelper.show(
+            activity = this,
+            markwon = markwon,
+            conversationId = targetConvId,
+            wtPid = targetPid,
+            sessionTitle = displayTitle,
+            initialQuestion = initialQuestion,
+            canQuoteToMain = canQuoteCurrentSession(),
+            onQuoteToMain = { answer ->
+                if (!isFinishing && !isDestroyed && canQuoteCurrentSession()) {
+                    setPendingQuote(0L, "AI 助手（/btw）", answer, isSelection = false)
+                }
+            },
+            onDismiss = {
+                if (activeBtwSheet === createdSheet) {
+                    activeBtwSheet = null
+                }
+            }
+        )
+        activeBtwSheet = createdSheet
+    }
+
     private fun dispatchSlashCommand(cmd: String) {
+        val (isBtw, btwQuestion) = parseBtwCommand(cmd)
+        if (isBtw) {
+            openBtwSheet(btwQuestion)
+            return
+        }
         if (!isSlashActionAllowed() || isTuiConfirmBlocking()) return
         if (runState == "running") {
             enqueueText(cmd, clearInput = false)
@@ -1368,6 +1437,7 @@ class ChatActivity : AppCompatActivity() {
             cid.startsWith("claude:") -> "claude"
             cid.startsWith("codex:") -> "codex"
             cid.startsWith("pi:") -> "pi"
+            cid.startsWith("astudio:") -> "astudio"
             else -> {
                 val cmd = AgyChatApp.instance.getLaunchCommand().trim().lowercase(Locale.US)
                 when {
@@ -1422,8 +1492,9 @@ class ChatActivity : AppCompatActivity() {
                     return@launch
                 }
                 if (remote.isNotEmpty()) {
-                    SlashCompletionHelper.putCachedCatalog(boundHostId, prov, effectiveCwd, remote)
-                    slashCatalog = remote
+                    val normalized = SlashCompletionHelper.ensureBtwCommand(remote)
+                    SlashCompletionHelper.putCachedCatalog(boundHostId, prov, effectiveCwd, normalized)
+                    slashCatalog = normalized
                     lastSlashRenderKey = ""
                     updateSlashSuggestions()
                 }
@@ -1751,6 +1822,9 @@ class ChatActivity : AppCompatActivity() {
             catalog = catalog
         ) { cmd ->
             when {
+                cmd.command.equals("/btw", ignoreCase = true) -> {
+                    openBtwSheet("")
+                }
                 cmd.command.equals("/rename", ignoreCase = true) -> {
                     showEditTitleSheet()
                 }
@@ -2786,6 +2860,11 @@ class ChatActivity : AppCompatActivity() {
         dismissActiveAuthSheet()
         runCatching { activeRoleSheet?.dismiss() }
         activeRoleSheet = null
+        runCatching { activeBtwSheet?.dismiss() }
+        activeBtwSheet = null
+        if (forceResetBlank || newConvId.isBlank()) {
+            BtwSheetHelper.clearPidCache(boundHostId, boundPid)
+        }
         if (warmSession.handedOffTo == null) {
             ChatSessionStore.saveDraft(warmSession, binding.etMessage.text.toString(), immediateSync = true)
         }
@@ -2936,6 +3015,8 @@ class ChatActivity : AppCompatActivity() {
         activeCustomResumeSheet = null
         runCatching { activeRoleSheet?.dismiss() }
         activeRoleSheet = null
+        runCatching { activeBtwSheet?.dismiss() }
+        activeBtwSheet = null
         if (::binding.isInitialized) {
             binding.btnScrollBottom.removeCallbacks(fadeScrollBottomFabRunnable)
             binding.btnScrollBottom.animate().cancel()
@@ -4300,6 +4381,8 @@ class ChatActivity : AppCompatActivity() {
             closeChatSearch()
         }
         dismissActiveAuthSheet()
+        runCatching { activeBtwSheet?.dismiss() }
+        activeBtwSheet = null
 
         // Persist current session's scroll position and (for main session) unsent draft without breaking its tab binding.
         if (activeSessionKind == "main") {
@@ -5071,6 +5154,16 @@ class ChatActivity : AppCompatActivity() {
             return
         }
         if (text.isEmpty() && !hasImages) return
+        if (!hasImages) {
+            val (isBtw, btwQuestion) = parseBtwCommand(text)
+            if (isBtw) {
+                binding.btnSend.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                clearInputAndDraft(preserveQuote = true)
+                hideSlashSuggestions()
+                openBtwSheet(btwQuestion)
+                return
+            }
+        }
         if (boundPid <= 0L) {
             Toast.makeText(this, "当前对话未绑定活跃终端，请先恢复到终端", Toast.LENGTH_SHORT).show()
             return
@@ -5098,6 +5191,16 @@ class ChatActivity : AppCompatActivity() {
             return
         }
         val text = binding.etMessage.text.toString().trim()
+        if (pendingImageUris.isEmpty() && !isSending) {
+            val (isBtw, btwQuestion) = parseBtwCommand(text)
+            if (isBtw) {
+                binding.btnSteerSend.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                clearInputAndDraft(preserveQuote = true)
+                hideSlashSuggestions()
+                openBtwSheet(btwQuestion)
+                return
+            }
+        }
         if ((text.isEmpty() && pendingImageUris.isEmpty()) || boundPid <= 0L || isSending) return
         if (isTuiConfirmBlocking()) return
         binding.btnSteerSend.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
@@ -5193,12 +5296,14 @@ class ChatActivity : AppCompatActivity() {
         }
     }
 
-    private fun clearInputAndDraft() {
+    private fun clearInputAndDraft(preserveQuote: Boolean = false) {
         suppressDraftSave = true
         binding.etMessage.setText("")
         suppressDraftSave = false
-        warmSession.pendingQuote = null
-        renderQuotePreview()
+        if (!preserveQuote) {
+            warmSession.pendingQuote = null
+            renderQuotePreview()
+        }
         ChatSessionStore.saveDraft(warmSession, "", immediateSync = true)
         updateActionButton()
     }
@@ -5879,6 +5984,15 @@ class ChatActivity : AppCompatActivity() {
                     value = shortCode,
                     subtitle = "点击复制短码，便于跨会话协作与 @ 提及"
                 ) { UiFormatHelper.copySessionCode(this, conversationId) }
+            )
+        }
+        if (conversationId.isNotBlank() || rootConversationId.isNotBlank() || boundPid > 0L || rootBoundPid > 0L) {
+            sessionItems.add(
+                GlobalMoreSheetHelper.MenuItem.Action(
+                    title = "💬 旁路提问（/btw）",
+                    value = "无痕浮层",
+                    subtitle = "不打断当前主线，在浮层快速旁路问答并可引用回主框"
+                ) { openBtwSheet("") }
             )
         }
         if (activeSessionKind == "main" && (conversationId.isNotBlank() || boundPid > 0L)) {

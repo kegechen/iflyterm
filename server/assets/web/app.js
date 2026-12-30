@@ -42,6 +42,7 @@ import {
   updateAStudioSettings,
   createAStudioSession,
   logoutAStudio,
+  streamBtwAsk,
   ChatSocket
 } from './api.js';
 import {
@@ -89,6 +90,7 @@ import {
 } from './components.js';
 import {
   escapeHtml,
+  renderMarkdown,
   shortConvId,
   formatFileSize,
   formatShortClock,
@@ -106,7 +108,18 @@ const store = createInitialStore();
 const fileSizeCache = new Map();
 const commandsCache = new Map(); // provider|cwd -> { at, commands }
 
+const BUILTIN_BTW_COMMAND = {
+  command: '/btw',
+  name: 'btw',
+  title: '旁路提问',
+  description: '不打断主线，浮层快速旁路问答',
+  category: 'builtin',
+  source: 'app',
+  needs_args: true
+};
+
 const BUILTIN_FALLBACK_COMMANDS = [
+  BUILTIN_BTW_COMMAND,
   { command: '/clear', name: 'clear', description: '清空当前对话上下文开始新会话', category: 'builtin', confirm: true },
   { command: '/compact', name: 'compact', description: '压缩当前对话上下文', category: 'builtin' },
   { command: '/model', name: 'model', description: '切换模型（打开交互终端）', category: 'builtin', interactive_tui: true },
@@ -374,6 +387,7 @@ const MAX_LIGHTBOX_IMAGE_BYTES = 20 * 1024 * 1024; // 20 MiB cap for lightbox pr
 const STREAM_RENDER_THROTTLE_MS = 80;
 const MAX_LOCAL_PATHS = 20;
 const MAX_PENDING_QUOTES = 100;
+const MAX_PENDING_ATTACHMENTS = 16;
 const DEFAULT_LOCAL_PATHS_PROMPT = '请读取并查看上述路径内容。';
 
 function isLocalHostClient() {
@@ -505,7 +519,15 @@ const monitorPanel = new MonitorPanelController({
 });
 
 function activeTerminalPid() {
-  return store.active.boundPid || store.active.rootBoundPid || 0;
+  const a = store.active;
+  if (
+    a.provider === 'astudio' ||
+    String(a.conversationId || '').toLowerCase().startsWith('astudio:') ||
+    String(a.rootConversationId || '').toLowerCase().startsWith('astudio:')
+  ) {
+    return 0;
+  }
+  return a.boundPid || a.rootBoundPid || 0;
 }
 
 function isFocusInTerminal() {
@@ -592,6 +614,8 @@ function exitPureTerminalMode({ keepWorkbench = false } = {}) {
 }
 
 function leavePureTerminalToWelcome() {
+  closeBtwDrawer();
+  stashActivePendingAttachments();
   exitPureTerminalMode();
   const a = store.active;
   a.conversationId = '';
@@ -629,7 +653,6 @@ function leavePureTerminalToWelcome() {
   a.highlightSeq = 0;
   a.wsStatus = 'idle';
   hideSelectionQuoteFab();
-  clearPendingLocalPaths();
   document.body.classList.remove('mobile-chat-open');
   syncUrl('', 0);
   renderSidebar();
@@ -643,6 +666,7 @@ function openPureTerminal(pid, tabHint = null) {
   const numPid = Number(pid || 0);
   if (numPid <= 0) return;
   openSessionSeq++;
+  closeBtwDrawer();
   cancelPendingDraftSync();
   draftPendingClear = false;
   lastClearedDraftNorm = '';
@@ -652,7 +676,7 @@ function openPureTerminal(pid, tabHint = null) {
   closeSuggest();
   closePopover();
   hideSelectionQuoteFab();
-  clearPendingLocalPaths();
+  stashActivePendingAttachments();
   closeInChatSearch({ skipRender: true });
 
   const tab = tabHint || store.tabs.find(t => t.wt_pid === numPid) || null;
@@ -1478,7 +1502,7 @@ function renderFooterMode() {
 
 function activeQuoteSessionKey() {
   const a = store.active;
-  if (a.rootConversationId) return '';
+  if (pureTermMode || a.rootConversationId) return '';
   if (a.conversationId) return 'cid:' + a.conversationId;
   if (a.boundPid > 0) return 'pid:' + a.boundPid;
   return '';
@@ -1519,7 +1543,9 @@ function renderQuotePreviewBar() {
     quotePreviewBar.innerHTML = '';
     return;
   }
-  const roleLabel = (q.role === 'user' || q.role === '你') ? '你' : 'AI 助手';
+  const roleLabel = (q.role === 'user' || q.role === '你')
+    ? '你'
+    : ((q.role && q.role !== 'assistant') ? q.role : 'AI 助手');
   const seqTag = q.seq > 0 ? (' #' + Number(q.seq)) : '';
   const excerptTag = q.isSelection ? '<span class="quote-excerpt-tag">节选</span>' : '';
   const previewText = String(q.text || '').replace(/\s+/g, ' ').trim();
@@ -1975,18 +2001,41 @@ const chatSocket = new ChatSocket({
         store.ui.pendingQuotes.delete(oldPidKey);
         setBoundedMap(store.ui.pendingQuotes, newCidKey, migrated, MAX_PENDING_QUOTES);
       }
+      migratePendingAttachmentKey(oldPidKey, newCidKey);
+      migrateBtwCacheKey(prevPid, store.active.conversationId);
     }
 
     if (res.cleared || res.convSwitched) {
+      closeBtwDrawer();
       store.ui.expandedThinkings.clear();
       store.ui.expandedTools.clear();
       store.ui.expandedToolFullOutput.clear();
       hideSelectionQuoteFab();
       if (res.cleared) {
-        if (prevCid) store.ui.pendingQuotes.delete('cid:' + prevCid);
-        if (prevPid > 0) store.ui.pendingQuotes.delete('pid:' + prevPid);
-        if (store.active.boundPid > 0) store.ui.pendingQuotes.delete('pid:' + store.active.boundPid);
-        clearPendingLocalPaths();
+        if (!isSide) openSessionSeq++;
+        if (prevCid) {
+          store.ui.pendingQuotes.delete('cid:' + prevCid);
+          deletePendingAttachmentKey('cid:' + prevCid);
+        }
+        if (prevPid > 0) {
+          store.ui.pendingQuotes.delete('pid:' + prevPid);
+          deletePendingAttachmentKey('pid:' + prevPid);
+          btwSessionCache.delete('pid:' + prevPid);
+        }
+        if (store.active.boundPid > 0) {
+          store.ui.pendingQuotes.delete('pid:' + store.active.boundPid);
+          deletePendingAttachmentKey('pid:' + store.active.boundPid);
+          btwSessionCache.delete('pid:' + store.active.boundPid);
+        }
+        clearPendingImages({ skipSidebar: true });
+        clearPendingLocalPaths({ skipSidebar: true });
+        renderSidebar();
+      } else if (res.convSwitched && !isSide) {
+        openSessionSeq++;
+        const prevAttKey = prevCid ? ('cid:' + prevCid) : (prevPid > 0 ? ('pid:' + prevPid) : '');
+        stashActivePendingAttachments(prevAttKey);
+        restoreActivePendingAttachments();
+        renderSidebar();
       }
     }
 
@@ -2073,6 +2122,8 @@ async function openConversation({
   sideLabel = ''
 }) {
   const openSeq = ++openSessionSeq;
+  closeBtwDrawer();
+  stashActivePendingAttachments();
   exitPureTerminalMode();
   cancelPendingDraftSync();
   draftPendingClear = false;
@@ -2176,8 +2227,7 @@ async function openConversation({
   composerInput.value = initialDraft;
   autoGrowComposer();
   suppressDraftSync = false;
-  clearPendingImages();
-  clearPendingLocalPaths();
+  restoreActivePendingAttachments();
 
   document.body.classList.add('mobile-chat-open');
   if (!isSide) syncUrl(a.conversationId, a.boundPid);
@@ -2261,12 +2311,13 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
     if (data.local_desktop !== undefined) store.host.localDesktop = !!data.local_desktop;
     store.host.connected = true;
     syncLocalDesktopUi();
+    const prevTabsByPid = new Map(store.tabs.filter(t => Number(t.wt_pid || 0) > 0).map(t => [Number(t.wt_pid), t]));
     const incomingTabs = Array.isArray(data.tabs) ? data.tabs : [];
     if (tabsOnly && store.tabs.length > 0) {
       // /api/agy/conversations?tabs_only=1 omits pinned/pinned_at/team/preview/updated_at/draft/active_timers/active_tasks fields.
       // Preserve only those fields onto fresh `nt` when the tab still represents the same session,
       // avoiding stale omitempty resurrection on /clear or cross-session leakage on the same PID.
-      const prevByPid = new Map(store.tabs.filter(t => Number(t.wt_pid || 0) > 0).map(t => [Number(t.wt_pid), t]));
+      const prevByPid = prevTabsByPid;
       const prevByCid = new Map(store.tabs.filter(t => t.conversation_id).map(t => [t.conversation_id, t]));
       store.tabs = incomingTabs.map(nt => {
         const pid = Number(nt.wt_pid || 0);
@@ -2300,6 +2351,7 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
     } else {
       store.tabs = incomingTabs;
     }
+    reconcilePendingAttachmentPidKeys(prevTabsByPid, store.tabs);
     if (!tabsOnly) {
       store.conversations = Array.isArray(data.conversations) ? data.conversations : [];
     }
@@ -2426,16 +2478,166 @@ function scheduleNextPoll() {
 }
 
 // Sending & Queue & Steer & Images & Local Paths
-function clearPendingImages() {
+function revokeAttachmentImages(images, keepUrls = null) {
+  for (const img of (images || [])) {
+    if (!img || !img.objectUrl) continue;
+    if (keepUrls && keepUrls.has(img.objectUrl)) continue;
+    try { URL.revokeObjectURL(img.objectUrl); } catch {}
+  }
+}
+
+function collectLiveImageUrls() {
+  const urls = new Set();
+  for (const img of store.ui.pendingImages) {
+    if (img && img.objectUrl) urls.add(img.objectUrl);
+  }
+  return urls;
+}
+
+function deletePendingAttachmentKey(key) {
+  if (!key || !store.ui.pendingAttachments.has(key)) return;
+  const entry = store.ui.pendingAttachments.get(key);
+  store.ui.pendingAttachments.delete(key);
+  if (entry && entry.images && entry.images.length) {
+    revokeAttachmentImages(entry.images, collectLiveImageUrls());
+  }
+}
+
+function migratePendingAttachmentKey(oldKey, newKey) {
+  if (!oldKey || !newKey || oldKey === newKey) return;
+  if (!store.ui.pendingAttachments.has(oldKey)) return;
+  const entry = store.ui.pendingAttachments.get(oldKey);
+  store.ui.pendingAttachments.delete(oldKey);
+  if (store.ui.pendingAttachments.has(newKey)) {
+    if (entry && entry.images && entry.images.length) {
+      revokeAttachmentImages(entry.images, collectLiveImageUrls());
+    }
+    return;
+  }
+  store.ui.pendingAttachments.set(newKey, entry);
+}
+
+function setBoundedPendingAttachments(key, entry) {
+  if (!key) return;
+  const map = store.ui.pendingAttachments;
+  if (map.has(key)) {
+    const prev = map.get(key);
+    map.delete(key);
+    if (prev && prev.images && prev.images.length) {
+      const keep = collectLiveImageUrls();
+      for (const img of (entry.images || [])) {
+        if (img && img.objectUrl) keep.add(img.objectUrl);
+      }
+      revokeAttachmentImages(prev.images, keep);
+    }
+  }
+  map.set(key, entry);
+  while (map.size > MAX_PENDING_ATTACHMENTS) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined || oldestKey === key) break;
+    const evicted = map.get(oldestKey);
+    map.delete(oldestKey);
+    if (evicted && evicted.images && evicted.images.length) {
+      revokeAttachmentImages(evicted.images, collectLiveImageUrls());
+    }
+  }
+}
+
+function stashActivePendingAttachments(explicitKey = null) {
+  const key = explicitKey !== null ? explicitKey : activeQuoteSessionKey();
   if (lightboxState.open && lightboxState.items.some(x => !!x.objectUrl)) {
     closeLightbox();
   }
-  for (const img of store.ui.pendingImages) {
-    try { URL.revokeObjectURL(img.objectUrl); } catch {}
+  const hasImgs = store.ui.pendingImages.length > 0;
+  const hasPaths = store.ui.pendingLocalPaths.length > 0;
+  if (key && (hasImgs || hasPaths)) {
+    setBoundedPendingAttachments(key, {
+      images: store.ui.pendingImages.slice(),
+      localPaths: store.ui.pendingLocalPaths.slice()
+    });
+    // Detach active arrays WITHOUT revoking objectUrls now owned by pendingAttachments.
+    store.ui.pendingImages = [];
+    store.ui.pendingLocalPaths = [];
+    renderAttachStrip();
+    updateComposerButtons();
+    return;
   }
-  store.ui.pendingImages = [];
+  if (key) deletePendingAttachmentKey(key);
+  if (hasImgs) {
+    revokeAttachmentImages(store.ui.pendingImages);
+    store.ui.pendingImages = [];
+  }
+  if (hasPaths) {
+    store.ui.pendingLocalPaths = [];
+  }
   renderAttachStrip();
   updateComposerButtons();
+}
+
+function reconcilePendingAttachmentPidKeys(prevTabsByPid, nextTabs) {
+  if (!store.ui.pendingAttachments || store.ui.pendingAttachments.size === 0) return;
+  const nextPids = new Set();
+  for (const nt of (nextTabs || [])) {
+    const pid = Number(nt.wt_pid || 0);
+    if (pid <= 0) continue;
+    nextPids.add(pid);
+    const prevTab = prevTabsByPid ? prevTabsByPid.get(pid) : null;
+    if (!prevTab) continue;
+    const prevCid = prevTab.conversation_id || '';
+    const nextCid = nt.conversation_id || '';
+    if (!prevCid && nextCid) {
+      migratePendingAttachmentKey('pid:' + pid, 'cid:' + nextCid);
+    } else if (prevCid && prevCid !== nextCid) {
+      deletePendingAttachmentKey('pid:' + pid);
+    }
+  }
+  if (prevTabsByPid) {
+    for (const pid of prevTabsByPid.keys()) {
+      if (!nextPids.has(pid)) {
+        deletePendingAttachmentKey('pid:' + pid);
+      }
+    }
+  }
+}
+
+function restoreActivePendingAttachments() {
+  const map = store.ui.pendingAttachments;
+  const key = activeQuoteSessionKey();
+  const entry = key ? map.get(key) : null;
+  if (entry) {
+    map.delete(key);
+    store.ui.pendingImages = Array.isArray(entry.images) ? entry.images : [];
+    store.ui.pendingLocalPaths = Array.isArray(entry.localPaths) ? entry.localPaths : [];
+  } else {
+    store.ui.pendingImages = [];
+    store.ui.pendingLocalPaths = [];
+  }
+  renderAttachStrip();
+  updateComposerButtons();
+}
+
+function clearPendingImages({ skipSidebar = false } = {}) {
+  if (lightboxState.open && lightboxState.items.some(x => !!x.objectUrl)) {
+    closeLightbox();
+  }
+  let changed = store.ui.pendingImages.length > 0;
+  revokeAttachmentImages(store.ui.pendingImages);
+  store.ui.pendingImages = [];
+  const key = activeQuoteSessionKey();
+  if (key && store.ui.pendingAttachments.has(key)) {
+    const entry = store.ui.pendingAttachments.get(key);
+    if (entry && entry.images && entry.images.length) {
+      revokeAttachmentImages(entry.images);
+      entry.images = [];
+      changed = true;
+    }
+    if (!entry || ((!entry.images || !entry.images.length) && (!entry.localPaths || !entry.localPaths.length))) {
+      store.ui.pendingAttachments.delete(key);
+    }
+  }
+  renderAttachStrip();
+  updateComposerButtons();
+  if (changed && !skipSidebar) renderSidebar();
 }
 
 function normalizeLocalPathKey(rawPath) {
@@ -2451,11 +2653,25 @@ function normalizeLocalPathKey(rawPath) {
   return s;
 }
 
-function clearPendingLocalPaths() {
-  if (!store.ui.pendingLocalPaths.length) return;
-  store.ui.pendingLocalPaths = [];
-  renderAttachStrip();
-  updateComposerButtons();
+function clearPendingLocalPaths({ skipSidebar = false } = {}) {
+  let changed = store.ui.pendingLocalPaths.length > 0;
+  const key = activeQuoteSessionKey();
+  if (key && store.ui.pendingAttachments.has(key)) {
+    const entry = store.ui.pendingAttachments.get(key);
+    if (entry && entry.localPaths && entry.localPaths.length) {
+      entry.localPaths = [];
+      changed = true;
+    }
+    if (!entry || ((!entry.images || !entry.images.length) && (!entry.localPaths || !entry.localPaths.length))) {
+      store.ui.pendingAttachments.delete(key);
+    }
+  }
+  if (store.ui.pendingLocalPaths.length) {
+    store.ui.pendingLocalPaths = [];
+    renderAttachStrip();
+    updateComposerButtons();
+  }
+  if (changed && !skipSidebar) renderSidebar();
 }
 
 function addLocalPathEntries(entries) {
@@ -2487,6 +2703,7 @@ function addLocalPathEntries(entries) {
   if (added > 0) {
     renderAttachStrip();
     updateComposerButtons();
+    renderSidebar();
   }
   if (capped) {
     showToast('最多同时附加 ' + MAX_LOCAL_PATHS + ' 个本机路径');
@@ -2584,6 +2801,7 @@ function extractDropLocalPathCandidates(uriList, plainText) {
 }
 
 function addImageFiles(fileList) {
+  let added = 0;
   for (const file of Array.from(fileList || [])) {
     if (!/^image\/(png|jpeg|webp|gif)$/i.test(file.type)) {
       showToast('仅支持 PNG / JPEG / WEBP / GIF 图片');
@@ -2598,12 +2816,14 @@ function addImageFiles(fileList) {
       file,
       objectUrl: URL.createObjectURL(file)
     });
+    added++;
   }
   renderAttachStrip();
   updateComposerButtons();
+  if (added > 0) renderSidebar();
 }
 
-async function buildFinalPromptWithUploads(rawText, pendingQuote = null) {
+async function buildFinalPromptWithUploads(rawText, pendingQuote = null, reqOpenSeq = null) {
   const imgs = store.ui.pendingImages.slice();
   const localPaths = store.ui.pendingLocalPaths.slice();
   const imgLines = [];
@@ -2612,8 +2832,10 @@ async function buildFinalPromptWithUploads(rawText, pendingQuote = null) {
     updateComposerButtons();
     try {
       for (let i = 0; i < imgs.length; i++) {
+        if (reqOpenSeq !== null && !isActiveComposerSession(reqOpenSeq)) return null;
         composerHint.textContent = '正在上传图片 (' + (i + 1) + '/' + imgs.length + ')...';
         const up = await uploadImage(imgs[i].file);
+        if (reqOpenSeq !== null && !isActiveComposerSession(reqOpenSeq)) return null;
         if (up && up.path) imgLines.push('[附图路径: ' + up.path + ']');
       }
     } finally {
@@ -2773,7 +2995,7 @@ async function sendPromptNow(finalText, mode = '') {
 
 async function handlePrimaryAction(forceMode = '') {
   const a = store.active;
-  if (primaryActionInFlight || a.boundPid <= 0 || a.rootConversationId || store.ui.uploadingImages) return;
+  if (primaryActionInFlight || a.rootConversationId) return;
 
   const rawText = composerInput.value.trim();
   const hasImgs = store.ui.pendingImages.length > 0;
@@ -2781,6 +3003,18 @@ async function handlePrimaryAction(forceMode = '') {
   const pendingQuote = getActivePendingQuote();
   const hasQuote = !!pendingQuote;
   const hasRichMeta = hasImgs || hasLocalPaths || hasQuote;
+
+  // Highest-priority /btw interception: bypasses isRunning queueing and boundPid <= 0 read-only restriction.
+  if (!hasRichMeta && /^\/btw(?:$|\s[\s\S]*)/i.test(rawText) && (a.conversationId || a.boundPid > 0)) {
+    const btwQuestion = rawText.replace(/^\/btw\s*/i, '').trim();
+    clearDraftLocallyAndRemote(rawText);
+    closeSuggest();
+    openBtwDrawer({ initialQuestion: btwQuestion });
+    return;
+  }
+
+  if (a.boundPid <= 0 || store.ui.uploadingImages) return;
+
   const hasSendable = rawText.length > 0 || hasImgs || hasLocalPaths;
   const isRunning = a.runState === 'running';
 
@@ -2851,18 +3085,21 @@ async function handlePrimaryAction(forceMode = '') {
   let finalText;
   try {
     try {
-      finalText = await buildFinalPromptWithUploads(rawText, pendingQuote);
+      finalText = await buildFinalPromptWithUploads(rawText, pendingQuote, reqOpenSeq);
     } catch (e) {
-      showToast('图片上传失败：' + e.message);
+      if (isActiveComposerSession(reqOpenSeq)) {
+        showToast('图片上传失败：' + e.message);
+      }
       return;
     }
-    if (!isActiveComposerSession(reqOpenSeq)) return;
+    if (finalText === null || !isActiveComposerSession(reqOpenSeq)) return;
 
     clearDraftLocallyAndRemote(rawText);
-    clearPendingImages();
-    clearPendingLocalPaths();
+    clearPendingImages({ skipSidebar: true });
+    clearPendingLocalPaths({ skipSidebar: true });
     clearActivePendingQuote();
     closeSuggest();
+    renderSidebar();
 
     if (forceMode === 'steer') {
       const steerPromise = sendPromptNow(finalText, 'steer');
@@ -2929,6 +3166,12 @@ function renderSuggest() {
   suggestTray.classList.remove('hidden');
 }
 
+function ensureBuiltinBtwCommand(list) {
+  const arr = Array.isArray(list) ? list : [];
+  if (arr.some(c => c && String(c.command || '').toLowerCase() === '/btw')) return arr;
+  return [BUILTIN_BTW_COMMAND, ...arr];
+}
+
 async function getCommandsForActive() {
   const prov = store.active.provider || 'agy';
   const cwd = store.active.cwd || '';
@@ -2937,7 +3180,8 @@ async function getCommandsForActive() {
   if (cached && Date.now() - cached.at < 60000) return cached.commands;
   try {
     const resp = await fetchCommands(prov, cwd, false);
-    const cmds = (resp && Array.isArray(resp.commands) && resp.commands.length) ? resp.commands : BUILTIN_FALLBACK_COMMANDS;
+    const rawCmds = (resp && Array.isArray(resp.commands) && resp.commands.length) ? resp.commands : BUILTIN_FALLBACK_COMMANDS;
+    const cmds = ensureBuiltinBtwCommand(rawCmds);
     setBoundedMap(commandsCache, key, { at: Date.now(), commands: cmds }, 200);
     return cmds;
   } catch {
@@ -3113,6 +3357,512 @@ function applySuggestItem(idx) {
   }
 }
 
+// Hybrid /btw Side-Channel Drawer (in-memory LRU cache, max 8 sessions, max 6 turns history)
+const MAX_BTW_SESSIONS = 8;
+const MAX_BTW_HISTORY_TURNS = 6;
+const MAX_BTW_STORED_TURNS = 20;
+const btwSessionCache = new Map(); // key ("conv:<cid>" | "pid:<pid>") -> { key, conversationId, pid, meta, turns }
+let btwDrawerEl = null;
+let btwOpen = false;
+let btwActiveKey = '';
+let btwAbortCtrl = null;
+let btwStreamSeq = 0;
+let btwRenderRaf = 0;
+let btwComposing = false;
+let btwAutoScroll = true;
+
+function btwSessionKeyFor(conversationId = '', pid = 0) {
+  const cid = String(conversationId || '').trim();
+  if (cid) return 'conv:' + cid;
+  const nPid = Number(pid || 0);
+  if (nPid > 0) return 'pid:' + nPid;
+  return '';
+}
+
+function getOrCreateBtwSession({ conversationId = '', pid = 0 } = {}) {
+  const key = btwSessionKeyFor(conversationId, pid);
+  if (!key) return null;
+  let entry = btwSessionCache.get(key);
+  if (entry) {
+    btwSessionCache.delete(key);
+    if (conversationId) entry.conversationId = conversationId;
+    if (pid > 0) entry.pid = Number(pid);
+    btwSessionCache.set(key, entry);
+    return entry;
+  }
+  while (btwSessionCache.size >= MAX_BTW_SESSIONS) {
+    const oldestKey = btwSessionCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    btwSessionCache.delete(oldestKey);
+  }
+  entry = {
+    key,
+    conversationId: String(conversationId || '').trim(),
+    pid: Number(pid || 0),
+    meta: null,
+    turns: []
+  };
+  btwSessionCache.set(key, entry);
+  return entry;
+}
+
+function migrateBtwCacheKey(oldPid, newConversationId) {
+  const oldKey = btwSessionKeyFor('', oldPid);
+  const newKey = btwSessionKeyFor(newConversationId, 0);
+  if (!oldKey || !newKey || oldKey === newKey) return;
+  const existing = btwSessionCache.get(oldKey);
+  if (!existing) return;
+  btwSessionCache.delete(oldKey);
+  existing.key = newKey;
+  existing.conversationId = newConversationId;
+  if (!btwSessionCache.has(newKey)) {
+    btwSessionCache.set(newKey, existing);
+  }
+  if (btwActiveKey === oldKey) {
+    btwActiveKey = newKey;
+  }
+}
+
+function isBtwDrawerOpen() {
+  return btwOpen && !!btwDrawerEl && !btwDrawerEl.classList.contains('hidden');
+}
+
+function ensureBtwDrawerEl() {
+  if (btwDrawerEl) return btwDrawerEl;
+  const el = document.createElement('div');
+  el.id = 'btwDrawerRoot';
+  el.className = 'btw-drawer hidden';
+  el.setAttribute('role', 'dialog');
+  el.setAttribute('aria-label', '旁路提问 /btw');
+  el.innerHTML = ''
+    + '<div class="btw-card">'
+    + '<div class="btw-head">'
+    + '<div class="btw-head-left">'
+    + '<span class="btw-title">旁路提问<code>/btw</code></span>'
+    + '<span class="btw-mode-badge hidden" id="btwModeBadge"></span>'
+    + '</div>'
+    + '<div class="btw-head-actions">'
+    + '<button type="button" class="mini-btn" id="btnBtwClear" title="清空当前会话的旁路记录">清空</button>'
+    + '<button type="button" class="mini-btn" id="btnBtwClose" title="关闭 (Esc)" aria-label="关闭旁路提问">×</button>'
+    + '</div>'
+    + '</div>'
+    + '<div class="btw-fallback-note hidden" id="btwFallbackNote">原生响应超时，已切旁路回答</div>'
+    + '<div class="btw-messages" id="btwMessages"></div>'
+    + '<div class="btw-footer">'
+    + '<textarea class="btw-input" id="btwInput" rows="1" placeholder="输入旁路问题...（Enter 发送，Shift+Enter 换行）"></textarea>'
+    + '<button type="button" class="btw-send-btn" id="btnBtwAction">发送</button>'
+    + '</div>'
+    + '</div>';
+  document.body.appendChild(el);
+  btwDrawerEl = el;
+
+  const msgEl = el.querySelector('#btwMessages');
+  const inputEl = el.querySelector('#btwInput');
+  const actionBtn = el.querySelector('#btnBtwAction');
+  const clearBtn = el.querySelector('#btnBtwClear');
+  const closeBtn = el.querySelector('#btnBtwClose');
+
+  const autoGrowBtwInput = () => {
+    inputEl.style.height = 'auto';
+    inputEl.style.height = Math.min(120, Math.max(36, inputEl.scrollHeight)) + 'px';
+  };
+
+  msgEl.addEventListener('scroll', () => {
+    btwAutoScroll = (msgEl.scrollHeight - msgEl.clientHeight - msgEl.scrollTop) <= 48;
+  });
+
+  msgEl.onclick = e => {
+    const copyCodeBtn = e.target.closest('[data-act="copy-code"]');
+    if (copyCodeBtn) {
+      const codeEl = copyCodeBtn.closest('.md-code-card')?.querySelector('pre code');
+      if (codeEl) copyText(codeEl.textContent || '', '已复制代码');
+      return;
+    }
+    const actBtn = e.target.closest('[data-btw-act]');
+    if (!actBtn) return;
+    const act = actBtn.dataset.btwAct;
+    const turnId = actBtn.dataset.btwTurn || '';
+    const entry = btwActiveKey ? btwSessionCache.get(btwActiveKey) : null;
+    if (!entry) return;
+    const turn = entry.turns.find(t => t.id === turnId);
+    if (!turn) return;
+
+    if (act === 'copy') {
+      if (turn.answer) copyText(turn.answer, '已复制');
+    } else if (act === 'quote') {
+      if (!turn.answer) return;
+      setActivePendingQuote({
+        seq: 0,
+        role: 'AI 助手（/btw）',
+        text: turn.answer,
+        isSelection: false
+      });
+      closeBtwDrawer();
+      if (store.active.boundPid > 0 && !store.active.rootConversationId) {
+        composerInput.focus();
+      } else {
+        showToast('已暂存引用，恢复会话后可发送');
+      }
+    } else if (act === 'retry') {
+      if (btwAbortCtrl) return;
+      const q = turn.question;
+      entry.turns = entry.turns.filter(t => t.id !== turnId);
+      submitBtwQuestion(q);
+    }
+  };
+
+  inputEl.addEventListener('compositionstart', () => { btwComposing = true; });
+  inputEl.addEventListener('compositionend', () => {
+    btwComposing = false;
+    autoGrowBtwInput();
+    syncBtwFooterControls();
+  });
+  inputEl.oninput = e => {
+    if (e && e.isComposing) return;
+    autoGrowBtwInput();
+    syncBtwFooterControls();
+  };
+  inputEl.onkeydown = e => {
+    if (e.isComposing || e.keyCode === 229 || btwComposing) return;
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      if (btwAbortCtrl) return;
+      const q = inputEl.value.trim();
+      if (!q) return;
+      inputEl.value = '';
+      autoGrowBtwInput();
+      submitBtwQuestion(q);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      closeBtwDrawer();
+    }
+  };
+
+  actionBtn.onclick = () => {
+    if (btwAbortCtrl) {
+      abortBtwStream();
+      return;
+    }
+    const q = inputEl.value.trim();
+    if (!q) return;
+    inputEl.value = '';
+    autoGrowBtwInput();
+    submitBtwQuestion(q);
+  };
+
+  clearBtn.onclick = () => {
+    abortBtwStream();
+    const entry = btwActiveKey ? btwSessionCache.get(btwActiveKey) : null;
+    if (entry) {
+      entry.turns = [];
+      entry.meta = null;
+    }
+    renderBtwDrawer();
+    inputEl.focus();
+  };
+
+  closeBtn.onclick = () => closeBtwDrawer();
+  return el;
+}
+
+function syncBtwFooterControls() {
+  if (!btwDrawerEl) return;
+  const inputEl = btwDrawerEl.querySelector('#btwInput');
+  const actionBtn = btwDrawerEl.querySelector('#btnBtwAction');
+  const clearBtn = btwDrawerEl.querySelector('#btnBtwClear');
+  const entry = btwActiveKey ? btwSessionCache.get(btwActiveKey) : null;
+  const isStreaming = !!btwAbortCtrl;
+  if (actionBtn) {
+    if (isStreaming) {
+      actionBtn.textContent = '停止';
+      actionBtn.classList.add('stop');
+      actionBtn.disabled = false;
+    } else {
+      actionBtn.textContent = '发送';
+      actionBtn.classList.remove('stop');
+      actionBtn.disabled = !inputEl || !inputEl.value.trim();
+    }
+  }
+  if (clearBtn) {
+    clearBtn.disabled = !entry || (entry.turns.length === 0 && !entry.meta);
+  }
+}
+
+function scheduleBtwRender() {
+  if (btwRenderRaf) return;
+  btwRenderRaf = requestAnimationFrame(() => {
+    btwRenderRaf = 0;
+    renderBtwDrawer();
+  });
+}
+
+function renderBtwDrawer() {
+  if (!btwDrawerEl || !btwOpen) return;
+  const badgeEl = btwDrawerEl.querySelector('#btwModeBadge');
+  const fallbackEl = btwDrawerEl.querySelector('#btwFallbackNote');
+  const msgEl = btwDrawerEl.querySelector('#btwMessages');
+  const entry = btwActiveKey ? btwSessionCache.get(btwActiveKey) : null;
+  const meta = entry && entry.meta;
+  const isStreaming = !!btwAbortCtrl;
+
+  if (badgeEl) {
+    if (meta && (meta.mode === 'native_agy' || meta.mode === 'native')) {
+      badgeEl.className = 'btw-mode-badge native';
+      badgeEl.textContent = '⚡ 原生 /btw';
+      badgeEl.title = '原生 /btw 旁路透传';
+    } else if (meta && meta.mode) {
+      const eng = String(meta.engine || '').trim();
+      badgeEl.className = 'btw-mode-badge sidecar';
+      badgeEl.textContent = '💬 旁路问答' + (eng ? (' · ' + eng) : '');
+      badgeEl.title = eng ? ('通用旁路问答引擎：' + eng) : '通用旁路问答';
+    } else if (isStreaming) {
+      badgeEl.className = 'btw-mode-badge pending';
+      badgeEl.textContent = '⏳ 连接中...';
+      badgeEl.title = '正在建立旁路问答流';
+    } else {
+      badgeEl.className = 'btw-mode-badge hidden';
+      badgeEl.textContent = '';
+    }
+  }
+  if (fallbackEl) {
+    const fbReason = (meta && meta.fallback_reason) || '';
+    if (fbReason === 'native_timeout') {
+      fallbackEl.textContent = '原生响应超时，已切旁路回答';
+      fallbackEl.classList.remove('hidden');
+    } else if (fbReason === 'native_send_failed') {
+      fallbackEl.textContent = '原生指令发送失败，已切旁路回答';
+      fallbackEl.classList.remove('hidden');
+    } else {
+      fallbackEl.classList.add('hidden');
+    }
+  }
+
+  const turns = (entry && entry.turns) || [];
+  if (turns.length === 0) {
+    msgEl.innerHTML = '<div class="btw-empty">'
+      + '<div class="btw-empty-title">不打断主线 · 随时旁路提问</div>'
+      + '<div>针对当前会话上下文快速提问，不写入主对话历史、不触发队列阻塞；支持最多 6 轮追问、一键复制或引用到主输入框。</div>'
+      + '</div>';
+  } else {
+    msgEl.innerHTML = turns.map(t => {
+      const isTurnStreaming = t.status === 'streaming';
+      const hasAnswer = !!(t.answer && t.answer.trim());
+      let bodyHtml = '';
+      if (hasAnswer) {
+        bodyHtml = '<div class="btw-a-body md-body">' + renderMarkdown(t.answer)
+          + (isTurnStreaming ? '<span class="btw-cursor" aria-hidden="true"></span>' : '')
+          + '</div>';
+      } else if (isTurnStreaming) {
+        bodyHtml = '<div class="btw-a-body"><span class="btw-thinking-hint">正在思考...</span><span class="btw-cursor" aria-hidden="true"></span></div>';
+      }
+      if (t.status === 'stopped') {
+        bodyHtml += '<div class="btw-stopped-tag">' + (hasAnswer ? '已停止生成（已保留当前内容）' : '已停止生成') + '</div>';
+      }
+      if (t.status === 'error') {
+        bodyHtml += '<div class="btw-err-box">'
+          + '<span>' + escapeHtml(t.error || '旁路问答失败，请稍后重试') + '</span>'
+          + '<button type="button" class="mini-btn" data-btw-act="retry" data-btw-turn="' + escapeHtml(t.id) + '">重试</button>'
+          + '</div>';
+      }
+      let actionsHtml = '';
+      if (!isTurnStreaming && hasAnswer) {
+        actionsHtml = '<div class="btw-a-actions">'
+          + '<button type="button" class="btw-act-btn" data-btw-act="copy" data-btw-turn="' + escapeHtml(t.id) + '">复制</button>'
+          + '<button type="button" class="btw-act-btn" data-btw-act="quote" data-btw-turn="' + escapeHtml(t.id) + '">引用到主输入框</button>'
+          + '</div>';
+      }
+      return '<div class="btw-turn" data-btw-turn-id="' + escapeHtml(t.id) + '">'
+        + '<div class="btw-q-row"><div class="btw-q-bubble">' + escapeHtml(t.question) + '</div></div>'
+        + '<div class="btw-a-card">' + bodyHtml + actionsHtml + '</div>'
+        + '</div>';
+    }).join('');
+    if (btwAutoScroll) {
+      msgEl.scrollTop = msgEl.scrollHeight;
+    }
+  }
+  syncBtwFooterControls();
+}
+
+function abortBtwStream() {
+  btwStreamSeq++;
+  if (btwRenderRaf) {
+    cancelAnimationFrame(btwRenderRaf);
+    btwRenderRaf = 0;
+  }
+  if (btwAbortCtrl) {
+    const ctrl = btwAbortCtrl;
+    btwAbortCtrl = null;
+    try { ctrl.abort(); } catch {}
+  }
+  const entry = btwActiveKey ? btwSessionCache.get(btwActiveKey) : null;
+  if (entry) {
+    for (const t of entry.turns) {
+      if (t.status === 'streaming') {
+        t.status = 'stopped';
+      }
+    }
+  }
+  if (btwOpen) renderBtwDrawer();
+}
+
+function closeBtwDrawer() {
+  abortBtwStream();
+  btwOpen = false;
+  if (btwDrawerEl) {
+    btwDrawerEl.classList.add('hidden');
+  }
+}
+
+function openBtwDrawer({ initialQuestion = '' } = {}) {
+  const a = store.active;
+  const targetCid = a.rootConversationId ? '' : (a.conversationId || '');
+  const targetPid = a.rootConversationId ? 0 : Number(a.boundPid || 0);
+  if (!targetCid && targetPid <= 0) {
+    showToast('请先选择一个会话');
+    return;
+  }
+  const entry = getOrCreateBtwSession({ conversationId: targetCid, pid: targetPid });
+  if (!entry) return;
+  if (btwActiveKey && btwActiveKey !== entry.key) {
+    abortBtwStream();
+  }
+  btwActiveKey = entry.key;
+  const el = ensureBtwDrawerEl();
+  btwOpen = true;
+  btwAutoScroll = true;
+  el.classList.remove('hidden');
+  renderBtwDrawer();
+
+  const q = String(initialQuestion || '').trim();
+  if (q) {
+    submitBtwQuestion(q);
+  } else {
+    const inputEl = el.querySelector('#btwInput');
+    if (inputEl) {
+      requestAnimationFrame(() => inputEl.focus());
+    }
+  }
+}
+
+async function submitBtwQuestion(question) {
+  const q = String(question || '').trim();
+  if (!q) return;
+  const a = store.active;
+  const targetCid = a.rootConversationId ? '' : (a.conversationId || '');
+  const targetPid = a.rootConversationId ? 0 : Number(a.boundPid || 0);
+  const entry = getOrCreateBtwSession({ conversationId: targetCid, pid: targetPid });
+  if (!entry) return;
+
+  abortBtwStream();
+  btwActiveKey = entry.key;
+
+  // Build up to 6 recent completed turns as side-channel context (never touches main transcript)
+  const completed = entry.turns
+    .filter(t => (t.status === 'done' || t.status === 'stopped') && t.answer && t.answer.trim())
+    .slice(-MAX_BTW_HISTORY_TURNS);
+  const history = [];
+  for (const t of completed) {
+    history.push({ role: 'user', content: t.question });
+    history.push({ role: 'assistant', content: t.answer });
+  }
+
+  const turn = {
+    id: 'btw_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+    question: q,
+    answer: '',
+    status: 'streaming',
+    error: '',
+    meta: null
+  };
+  entry.turns.push(turn);
+  if (entry.turns.length > MAX_BTW_STORED_TURNS) {
+    entry.turns.splice(0, entry.turns.length - MAX_BTW_STORED_TURNS);
+  }
+  btwAutoScroll = true;
+
+  const ctrl = new AbortController();
+  btwAbortCtrl = ctrl;
+  const seq = ++btwStreamSeq;
+  renderBtwDrawer();
+
+  try {
+    await streamBtwAsk({
+      conversationId: entry.conversationId,
+      pid: entry.pid,
+      question: q,
+      preferMode: '',
+      history,
+      signal: ctrl.signal,
+      onMeta(meta) {
+        if (seq !== btwStreamSeq) return;
+        entry.meta = meta || null;
+        turn.meta = meta || null;
+        scheduleBtwRender();
+      },
+      onDelta(data) {
+        if (seq !== btwStreamSeq) return;
+        const piece = (data && typeof data.text === 'string')
+          ? data.text
+          : ((data && typeof data.delta === 'string') ? data.delta : '');
+        if (piece) {
+          turn.answer += piece;
+          scheduleBtwRender();
+        }
+      },
+      onDone(data) {
+        if (seq !== btwStreamSeq) return;
+        if (data && typeof data === 'object') {
+          if (data.mode || data.engine || data.fallback_reason) {
+            entry.meta = { ...(entry.meta || {}), ...data };
+            turn.meta = entry.meta;
+          }
+          const finalText = (typeof data.full_text === 'string' && data.full_text)
+            ? data.full_text
+            : ((typeof data.text === 'string' && data.text) ? data.text : '');
+          if (finalText && (!turn.answer || finalText.length > turn.answer.length)) {
+            turn.answer = finalText;
+          }
+        }
+        if (turn.status === 'streaming') {
+          turn.status = 'done';
+        }
+      },
+      onError(err) {
+        if (seq !== btwStreamSeq) return;
+        turn.status = 'error';
+        turn.error = (err && err.message) ? err.message : '旁路问答失败';
+      }
+    });
+    if (seq !== btwStreamSeq) return;
+    if (turn.status === 'streaming') {
+      turn.status = 'done';
+    }
+  } catch (err) {
+    if (seq !== btwStreamSeq) return;
+    if (err && err.name === 'AbortError') {
+      if (turn.status === 'streaming') turn.status = 'stopped';
+    } else if (turn.status !== 'error') {
+      turn.status = 'error';
+      turn.error = (err && err.message) ? err.message : '旁路问答请求失败';
+    }
+  } finally {
+    if (seq === btwStreamSeq) {
+      btwAbortCtrl = null;
+      if (btwRenderRaf) {
+        cancelAnimationFrame(btwRenderRaf);
+        btwRenderRaf = 0;
+      }
+      if (btwOpen) {
+        renderBtwDrawer();
+        const inputEl = btwDrawerEl && btwDrawerEl.querySelector('#btwInput');
+        if (inputEl && turn.status !== 'streaming') {
+          inputEl.focus();
+        }
+      }
+    }
+  }
+}
+
 // Popover & Modals
 let activeCardMenuTarget = null;
 let activeTimerPopoverKey = null;
@@ -3231,6 +3981,7 @@ async function runConvCardAction(act, ctx) {
     if (!confirm('确认关闭电脑终端标签 (PID ' + pid + ') 吗？\n\n仅结束终端进程，对话历史记录会完整保留。')) return;
     try {
       await closeSession(pid);
+      deletePendingAttachmentKey('pid:' + pid);
       showToast('已关闭终端标签');
       if (pureTermMode && store.active.boundPid === pid) {
         leavePureTerminalToWelcome();
@@ -5900,6 +6651,7 @@ btnChatMore.onclick = () => {
   if (hasConv || hasPid) {
     html += '<div class="popover-label">' + (a.rootConversationId ? '当前子会话' : '当前会话') + '</div>';
     if (!a.rootConversationId) {
+      html += '<button type="button" class="popover-item" data-pop="btw">💬 旁路提问 (/btw)</button>';
       html += '<button type="button" class="popover-item" data-pop="role">🎭 设置会话角色</button>';
       if (a.provider === 'astudio' || (a.conversationId && a.conversationId.startsWith('astudio:'))) {
         html += '<button type="button" class="popover-item" data-pop="astudio-model">🤖 切换 AStudio 模型 / 权限</button>';
@@ -6209,6 +6961,7 @@ popoverRoot.onclick = async e => {
   else if (pop === 'refresh') { await refreshConversationsList(false); showToast('已刷新'); }
   else if (pop === 'open-term') openTerminalUrl(activeTerminalPid());
   else if (pop === 'copy-short') copyText(shortConvId(store.active.conversationId), '已复制会话编号');
+  else if (pop === 'btw') openBtwDrawer();
   else if (pop === 'role') openRoleModalForTarget({ conversationId: store.active.conversationId, pid: store.active.boundPid });
   else if (pop === 'astudio-model') openAStudioModelModal(store.active.conversationId);
   else if (pop === 'share-session') openShareForSession();
@@ -7203,6 +7956,7 @@ composerCard.addEventListener('drop', e => {
 attachStrip.onclick = e => {
   const rmImg = e.target.closest('[data-remove-img]');
   if (rmImg) {
+    if (store.ui.uploadingImages) return;
     const idx = store.ui.pendingImages.findIndex(x => x.id === rmImg.dataset.removeImg);
     if (idx >= 0) {
       if (lightboxState.open && lightboxState.items.some(x => x.id === rmImg.dataset.removeImg)) {
@@ -7212,16 +7966,19 @@ attachStrip.onclick = e => {
       store.ui.pendingImages.splice(idx, 1);
       renderAttachStrip();
       updateComposerButtons();
+      renderSidebar();
     }
     return;
   }
   const rmPath = e.target.closest('[data-remove-local-path]');
   if (rmPath) {
+    if (store.ui.uploadingImages) return;
     const idx = store.ui.pendingLocalPaths.findIndex(x => x.id === rmPath.dataset.removeLocalPath);
     if (idx >= 0) {
       store.ui.pendingLocalPaths.splice(idx, 1);
       renderAttachStrip();
       updateComposerButtons();
+      renderSidebar();
     }
     return;
   }
@@ -7339,6 +8096,7 @@ window.addEventListener('keydown', e => {
     if (!lightboxRoot.classList.contains('hidden')) { closeLightbox(); return; }
     if (!modalRoot.classList.contains('hidden')) { closeModal(); return; }
     if (!popoverRoot.classList.contains('hidden')) { closePopover(); return; }
+    if (isBtwDrawerOpen()) { closeBtwDrawer(); return; }
     if (store.ui.inChatSearchOpen) { closeInChatSearch(); return; }
     if (!suggestState.open && getActivePendingQuote()) { clearActivePendingQuote(); return; }
     return;

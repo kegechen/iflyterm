@@ -488,6 +488,7 @@ export function createInitialStore() {
       questionDrafts: new Map(), // questionId -> [{ selectedIndices: Set, useOther, otherText }]
       pendingImages: [], // { id, file, objectUrl }
       pendingLocalPaths: [], // { id, path, name, is_dir, size }
+      pendingAttachments: new Map(), // sessionKey -> { images: [], localPaths: [] }
       pendingQuotes: new Map(), // sessionKey -> { seq, role, text, isSelection }
       uploadingImages: false,
       inChatSearchOpen: false,

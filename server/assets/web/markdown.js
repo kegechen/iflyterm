@@ -424,81 +424,142 @@ function highlightCode(rawCode, lang) {
   return out;
 }
 
-function renderInlinePlain(raw) {
-  // Split markdown links [text](url) first so inner characters are safely handled.
-  let out = '';
-  const mdLinkRe = /\[([^\]]+)\]\(([^)\s]+(?:\s+"[^"]*")?)\)/g;
-  let last = 0;
-  let m;
-  const formatPlainText = seg => {
-    let s = escapeHtml(seg);
-    s = s.replace(/\*\*([^*\n]+?)\*\*/g, '<strong>$1</strong>');
-    s = s.replace(/~~([^~\n]+?)~~/g, '<del>$1</del>');
-    s = s.replace(/(^|[^*])\*([^*\n]+?)\*(?!\*)/g, '$1<em>$2</em>');
-    return s;
-  };
-  const formatProse = segment => {
-    // Extract bare http(s) URLs BEFORE escapeHtml so quotes/brackets/entities never bleed into href.
-    const bareUrlRe = /https?:\/\/[^\s<>"'`)\]}]+/g;
-    let res = '';
-    let pos = 0;
-    let um;
-    while ((um = bareUrlRe.exec(segment)) !== null) {
-      if (um.index > pos) {
-        res += formatPlainText(segment.slice(pos, um.index));
-      }
-      const rawUrl = um[0];
-      const clean = rawUrl.replace(/[.,;:!?'"）)】]+$/, '');
-      const trail = rawUrl.slice(clean.length);
-      const escUrl = escapeHtml(clean);
-      res += '<a href="' + escUrl + '" target="_blank" rel="noopener noreferrer">' + escUrl + '</a>' + formatPlainText(trail);
-      pos = um.index + rawUrl.length;
-    }
-    if (pos < segment.length) {
-      res += formatPlainText(segment.slice(pos));
-    }
-    return res;
-  };
+function makeInlineSentinel(text) {
+  let open = '\uE000';
+  let close = '\uE001';
+  let pad = 'S';
+  while (text.includes(open) || text.includes(close)) {
+    pad += pad;
+    open = '\uE000' + pad;
+    close = pad + '\uE001';
+  }
+  return { open, close };
+}
 
-  while ((m = mdLinkRe.exec(raw)) !== null) {
-    if (m.index > last) {
-      out += formatProse(raw.slice(last, m.index));
+function formatInlineEmphasis(escaped) {
+  let s = escaped;
+  s = s.replace(/\*\*([^*\n]+?)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/~~([^~\n]+?)~~/g, '<del>$1</del>');
+  s = s.replace(/(^|[^*])\*([^*\n]+?)\*(?!\*)/g, '$1<em>$2</em>');
+  return s;
+}
+
+// Linear-time O(N) matcher for Markdown links [label](url) or [label](url "title"),
+// avoiding quadratic regex backtracking on unclosed `[a](b` repetitions.
+function replaceMarkdownLinksLinear(text, onMatch) {
+  if (!text.includes('](') || !text.includes(')')) return text;
+  let out = '';
+  let emitPos = 0;
+  let scanPos = 0;
+  while (scanPos < text.length) {
+    const mid = text.indexOf('](', scanPos);
+    if (mid < 0) break;
+    const openBr = text.lastIndexOf('[', mid - 1);
+    if (openBr < emitPos || openBr + 1 >= mid) {
+      scanPos = mid + 2;
+      continue;
     }
-    const label = escapeHtml(m[1]);
-    const urlPart = m[2].replace(/\s+"[^"]*"$/, '');
-    const safe = sanitizeUrl(urlPart);
-    if (safe && safe.kind === 'external') {
-      out += '<a href="' + escapeHtml(safe.href) + '" target="_blank" rel="noopener noreferrer">' + label + '</a>';
-    } else if (safe && safe.kind === 'file') {
-      const fpath = normalizeFileLinkPath(safe.href);
-      out += '<button type="button" class="file-link" data-file-path="' + escapeHtml(fpath) + '">' + label + '</button>';
-    } else {
-      // Blocked scheme (e.g. javascript:, data:, vbscript:) -> render inert plain text
-      out += label + ' (' + escapeHtml(urlPart) + ')';
+    const label = text.slice(openBr + 1, mid);
+    if (label.includes(']') || label.includes('\n')) {
+      scanPos = mid + 2;
+      continue;
     }
-    last = m.index + m[0].length;
+    const closePar = text.indexOf(')', mid + 2);
+    if (closePar < 0) break;
+    const urlPart = text.slice(mid + 2, closePar);
+    if (!urlPart || urlPart.includes('\n') || !/^[^\s)]+(?:\s+"[^"\n]*")?$/.test(urlPart)) {
+      scanPos = mid + 2;
+      continue;
+    }
+    const full = text.slice(openBr, closePar + 1);
+    const replacement = onMatch(full, label, urlPart);
+    if (replacement === null) {
+      scanPos = mid + 2;
+      continue;
+    }
+    if (openBr > emitPos) out += text.slice(emitPos, openBr);
+    out += replacement;
+    emitPos = closePar + 1;
+    scanPos = emitPos;
   }
-  if (last < raw.length) {
-    out += formatProse(raw.slice(last));
-  }
+  if (emitPos === 0) return text;
+  if (emitPos < text.length) out += text.slice(emitPos);
   return out;
 }
 
 export function renderInline(raw) {
   const s = String(raw || '');
-  let out = '';
-  const codeRe = /`([^`\n]+)`/g;
-  let last = 0;
-  let m;
-  while ((m = codeRe.exec(s)) !== null) {
-    if (m.index > last) {
-      out += renderInlinePlain(s.slice(last, m.index));
+  if (!s) return '';
+  const { open, close } = makeInlineSentinel(s);
+  const escRe = str => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const codeTokens = [];
+  const linkTokens = [];
+  const stashCode = html => {
+    const id = codeTokens.length;
+    codeTokens.push(html);
+    return open + 'C' + id + close;
+  };
+  const stashLink = html => {
+    const id = linkTokens.length;
+    linkTokens.push(html);
+    return open + 'L' + id + close;
+  };
+  const codeTokRe = new RegExp(escRe(open) + 'C(\\d+)' + escRe(close), 'g');
+  const restoreCodeOnly = str => {
+    if (codeTokens.length === 0 || !str.includes(open)) return str;
+    return str.replace(codeTokRe, (_m, idxStr) => {
+      const idx = Number(idxStr);
+      return idx >= 0 && idx < codeTokens.length ? codeTokens[idx] : '';
+    });
+  };
+
+  // 1. Stash inline code spans first (double backticks may wrap single backticks, without letting an
+  //    unclosed `` steal a later single `) so code stays literal while outer emphasis can wrap across `code`.
+  let work = s.replace(/(?<!`)``((?:[^`\n]|(?<!`)`(?!`))+)``(?!`)|(?<!`)`([^`\n]+)`(?!`)/g, (_m, dbl, sgl) => {
+    const inner = dbl !== undefined ? dbl.trim() : sgl;
+    return stashCode('<code class="inline-code">' + escapeHtml(inner) + '</code>');
+  });
+
+  // 2. Stash Markdown links [label](url). Reject any URL containing a stashed token so HTML can
+  //    never be expanded inside href/data-file-path; restore code tokens ONLY inside the link label.
+  work = replaceMarkdownLinksLinear(work, (_full, rawLabel, rawUrlPart) => {
+    if (rawUrlPart.includes(open)) return null;
+    const label = restoreCodeOnly(formatInlineEmphasis(escapeHtml(rawLabel)));
+    const urlPart = rawUrlPart.replace(/\s+"[^"]*"$/, '');
+    const safe = sanitizeUrl(urlPart);
+    if (safe && safe.kind === 'external') {
+      return stashLink('<a href="' + escapeHtml(safe.href) + '" target="_blank" rel="noopener noreferrer">' + label + '</a>');
     }
-    out += '<code class="inline-code">' + escapeHtml(m[1]) + '</code>';
-    last = m.index + m[0].length;
-  }
-  if (last < s.length) {
-    out += renderInlinePlain(s.slice(last));
+    if (safe && safe.kind === 'file') {
+      const fpath = normalizeFileLinkPath(safe.href);
+      return stashLink('<button type="button" class="file-link" data-file-path="' + escapeHtml(fpath) + '">' + label + '</button>');
+    }
+    // Blocked scheme (e.g. javascript:, data:, vbscript:) -> render inert plain text
+    return stashLink(label + ' (' + escapeHtml(urlPart) + ')');
+  });
+
+  // 3. Stash bare http(s) URLs BEFORE escapeHtml/emphasis. Strip trailing punctuation & closing
+  //    emphasis markers (`*`, `~`) so **https://example.com** stays bold with a clean href.
+  work = work.replace(/https?:\/\/[^\s<>"'`)\]}\uE000\uE001]+/g, rawUrl => {
+    const clean = rawUrl.replace(/[.,;:!?'"）)】。，；！？、*~]+$/, '');
+    if (!/^https?:\/\/[^/\s]+/i.test(clean)) return rawUrl;
+    const trail = rawUrl.slice(clean.length);
+    const escUrl = escapeHtml(clean);
+    return stashLink('<a href="' + escUrl + '" target="_blank" rel="noopener noreferrer">' + escUrl + '</a>') + trail;
+  });
+
+  // 4. Escape remaining plain text and apply emphasis across the full line.
+  let out = formatInlineEmphasis(escapeHtml(work));
+
+  // 5. Strict SINGLE-PASS token restoration: never re-scan restored HTML, eliminating attribute
+  //    escape via percent-decoded file:/// URLs and exponential expansion DoS.
+  if (codeTokens.length > 0 || linkTokens.length > 0) {
+    const anyTokRe = new RegExp(escRe(open) + '([CL])(\\d+)' + escRe(close), 'g');
+    out = out.replace(anyTokRe, (_m, kind, idxStr) => {
+      const idx = Number(idxStr);
+      const list = kind === 'C' ? codeTokens : linkTokens;
+      return idx >= 0 && idx < list.length ? list[idx] : '';
+    });
   }
   return out;
 }
@@ -551,6 +612,147 @@ function renderCodeCard(lang, code) {
     + '</div>';
 }
 
+const HR_LINE_RE = /^\s*(?:[-*_]\s*){3,}$/;
+const FENCE_OPEN_RE = /^\s*(```+|~~~+)\s*([^\s`~]*)(?:\s.*)?$/;
+const LIST_MAX_DEPTH = 12;
+
+function measureLineIndent(line) {
+  let cols = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === ' ') cols++;
+    else if (ch === '\t') cols += 4 - (cols % 4);
+    else break;
+  }
+  return cols;
+}
+
+function parseListMarker(line) {
+  if (!line || HR_LINE_RE.test(line)) return null;
+  let m = /^([ \t]*)([-*+])\s+(.*)$/.exec(line);
+  if (m) {
+    return { indent: measureLineIndent(m[1]), type: 'ul', start: 1, text: m[3] };
+  }
+  m = /^([ \t]*)(\d{1,9})\.\s+(.*)$/.exec(line);
+  if (m) {
+    return { indent: measureLineIndent(m[1]), type: 'ol', start: parseInt(m[2], 10), text: m[3] };
+  }
+  return null;
+}
+
+function formatListItemInline(text, type) {
+  let itemText = text;
+  if (type === 'ul') {
+    if (/^\[x\]\s+/i.test(itemText)) {
+      itemText = '☑ ' + itemText.replace(/^\[x\]\s+/i, '');
+    } else if (/^\[\s\]\s+/.test(itemText)) {
+      itemText = '☐ ' + itemText.replace(/^\[\s\]\s+/, '');
+    }
+  }
+  return renderInline(itemText);
+}
+
+function parseListBlock(lines, startIdx) {
+  const first = parseListMarker(lines[startIdx]);
+  const stack = [{
+    type: first.type,
+    indent: first.indent,
+    start: first.start,
+    items: [formatListItemInline(first.text, first.type)]
+  }];
+
+  const closeTop = () => {
+    const top = stack.pop();
+    const openTag = (top.type === 'ol' && top.start !== 1)
+      ? ('<ol start="' + top.start + '">')
+      : ('<' + top.type + '>');
+    const html = openTag + top.items.map(it => '<li>' + it + '</li>').join('') + '</' + top.type + '>';
+    if (stack.length > 0) {
+      const parent = stack[stack.length - 1];
+      if (parent.items.length > 0) {
+        parent.items[parent.items.length - 1] += html;
+      } else {
+        parent.items.push(html);
+      }
+      return '';
+    }
+    return html;
+  };
+
+  let i = startIdx + 1;
+  while (i < lines.length) {
+    const line = lines[i];
+
+    // Allow blank lines inside loose lists when followed by a nested sub-item or same-type root sibling.
+    if (/^\s*$/.test(line)) {
+      let j = i + 1;
+      while (j < lines.length && /^\s*$/.test(lines[j])) j++;
+      if (j >= lines.length) break;
+      const next = parseListMarker(lines[j]);
+      if (!next) break;
+      const root = stack[0];
+      if (next.indent > root.indent || (next.indent === root.indent && next.type === root.type)) {
+        i = j;
+        continue;
+      }
+      break;
+    }
+
+    if (HR_LINE_RE.test(line)) break;
+
+    const m = parseListMarker(line);
+    if (m) {
+      while (stack.length > 1 && m.indent < stack[stack.length - 1].indent) {
+        closeTop();
+      }
+      const top = stack[stack.length - 1];
+      if (m.indent < top.indent) break;
+      if (m.indent > top.indent && stack.length < LIST_MAX_DEPTH) {
+        stack.push({
+          type: m.type,
+          indent: m.indent,
+          start: m.start,
+          items: [formatListItemInline(m.text, m.type)]
+        });
+      } else if (m.type === top.type) {
+        top.items.push(formatListItemInline(m.text, m.type));
+      } else if (stack.length === 1) {
+        break;
+      } else {
+        closeTop();
+        stack.push({
+          type: m.type,
+          indent: m.indent,
+          start: m.start,
+          items: [formatListItemInline(m.text, m.type)]
+        });
+      }
+      i++;
+      continue;
+    }
+
+    // Indented soft-wrapped continuation line belonging to the current list item.
+    const top = stack[stack.length - 1];
+    if (
+      measureLineIndent(line) > top.indent &&
+      !FENCE_OPEN_RE.test(line) &&
+      !/^\s*#{1,6}\s+/.test(line) &&
+      !/^\s*>\s?/.test(line) &&
+      !(line.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1]))
+    ) {
+      top.items[top.items.length - 1] += '<br>' + renderInline(line.trim());
+      i++;
+      continue;
+    }
+    break;
+  }
+
+  while (stack.length > 1) {
+    closeTop();
+  }
+  return { html: closeTop(), nextIdx: i };
+}
+
 const MARKDOWN_CACHE_LIMIT = 300;
 const MARKDOWN_CACHE_MAX_LEN = 65536;
 const markdownCache = new Map();
@@ -573,8 +775,8 @@ export function renderMarkdown(raw) {
   while (i < lines.length) {
     const line = lines[i];
 
-    // 1. Fenced code block (``` or ~~~)
-    const fenceMatch = /^\s*(```+|~~~+)\s*([^\s`~]*)\s*$/.exec(line);
+    // 1. Fenced code block (``` or ~~~), tolerating optional metadata after language token
+    const fenceMatch = FENCE_OPEN_RE.exec(line);
     if (fenceMatch) {
       const fenceChar = fenceMatch[1][0];
       const fenceLen = fenceMatch[1].length;
@@ -610,7 +812,7 @@ export function renderMarkdown(raw) {
     }
 
     // 4. Horizontal rule
-    if (/^\s*(?:[-*_]\s*){3,}$/.test(line)) {
+    if (HR_LINE_RE.test(line)) {
       out.push('<hr>');
       i++;
       continue;
@@ -641,44 +843,24 @@ export function renderMarkdown(raw) {
       continue;
     }
 
-    // 7. Unordered list
-    if (/^\s*[-*+]\s+/.test(line)) {
-      const items = [];
-      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
-        let itemText = lines[i].replace(/^\s*[-*+]\s+/, '');
-        if (/^\[x\]\s+/i.test(itemText)) {
-          itemText = '☑ ' + itemText.replace(/^\[x\]\s+/i, '');
-        } else if (/^\[\s\]\s+/.test(itemText)) {
-          itemText = '☐ ' + itemText.replace(/^\[\s\]\s+/, '');
-        }
-        items.push('<li>' + renderInline(itemText) + '</li>');
-        i++;
-      }
-      out.push('<ul>' + items.join('') + '</ul>');
+    // 7. Ordered / Unordered list (supports indentation nesting, loose lists & <ol start="N">)
+    if (parseListMarker(line)) {
+      const parsed = parseListBlock(lines, i);
+      out.push(parsed.html);
+      i = parsed.nextIdx;
       continue;
     }
 
-    // 8. Ordered list
-    if (/^\s*\d+\.\s+/.test(line)) {
-      const items = [];
-      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-        items.push('<li>' + renderInline(lines[i].replace(/^\s*\d+\.\s+/, '')) + '</li>');
-        i++;
-      }
-      out.push('<ol>' + items.join('') + '</ol>');
-      continue;
-    }
-
-    // 9. Paragraph
+    // 8. Paragraph
     const pLines = [];
     while (
       i < lines.length &&
       !/^\s*$/.test(lines[i]) &&
-      !/^\s*(```+|~~~+)/.test(lines[i]) &&
+      !FENCE_OPEN_RE.test(lines[i]) &&
       !/^\s*#{1,6}\s+/.test(lines[i]) &&
+      !HR_LINE_RE.test(lines[i]) &&
       !/^\s*>\s?/.test(lines[i]) &&
-      !/^\s*[-*+]\s+/.test(lines[i]) &&
-      !/^\s*\d+\.\s+/.test(lines[i]) &&
+      !parseListMarker(lines[i]) &&
       !(lines[i].includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1]))
     ) {
       pLines.push(renderInline(lines[i]));
@@ -686,6 +868,10 @@ export function renderMarkdown(raw) {
     }
     if (pLines.length > 0) {
       out.push('<p>' + pLines.join('<br>') + '</p>');
+    } else {
+      // Defensive forward-progress guarantee so malformed block starters (e.g. `# `) can never loop forever.
+      out.push('<p>' + renderInline(lines[i]) + '</p>');
+      i++;
     }
   }
   const html = out.join('\n');

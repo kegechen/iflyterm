@@ -69,52 +69,52 @@ type AgyChatItem struct {
 
 // AgyTabSummary describes a live wt-mirror tab and its detected AI CLI child process.
 type AgyTabSummary struct {
-	WTPID          uint32 `json:"wt_pid"`
-	AgyPID         uint32 `json:"agy_pid,omitempty"`
-	HasAgy         bool   `json:"has_agy"`
-	Provider       string `json:"provider,omitempty"` // "agy" | "claude" | "codex" | "pi"
-	Title          string `json:"title"`
-	Cwd            string `json:"cwd"`
-	ConversationID string `json:"conversation_id,omitempty"`
-	BindSource     string           `json:"bind_source,omitempty"` // "hook" | "manual" | "cmdline" | "auto"
-	RunState       string           `json:"run_state"`             // "needs_review" | "error" | "running" | "waiting" | "idle"
-	StateReason    string           `json:"state_reason,omitempty"`
-	StateSeq       int              `json:"state_seq,omitempty"`
-	Preview        string           `json:"preview,omitempty"`
-	UpdatedAt      string           `json:"updated_at,omitempty"`
-	StartedAt      int64            `json:"started_at,omitempty"`
-	LastActiveAt   int64            `json:"last_active_at,omitempty"`
+	WTPID          uint32              `json:"wt_pid"`
+	AgyPID         uint32              `json:"agy_pid,omitempty"`
+	HasAgy         bool                `json:"has_agy"`
+	Provider       string              `json:"provider,omitempty"` // "agy" | "claude" | "codex" | "pi"
+	Title          string              `json:"title"`
+	Cwd            string              `json:"cwd"`
+	ConversationID string              `json:"conversation_id,omitempty"`
+	BindSource     string              `json:"bind_source,omitempty"` // "hook" | "manual" | "cmdline" | "auto"
+	RunState       string              `json:"run_state"`             // "needs_review" | "error" | "running" | "waiting" | "idle"
+	StateReason    string              `json:"state_reason,omitempty"`
+	StateSeq       int                 `json:"state_seq,omitempty"`
+	Preview        string              `json:"preview,omitempty"`
+	UpdatedAt      string              `json:"updated_at,omitempty"`
+	StartedAt      int64               `json:"started_at,omitempty"`
+	LastActiveAt   int64               `json:"last_active_at,omitempty"`
 	Pinned         bool                `json:"pinned,omitempty"`
 	PinnedAt       int64               `json:"pinned_at,omitempty"`
 	Role           *SessionRoleSummary `json:"role,omitempty"`
 	Team           *SessionTeamInfo    `json:"team,omitempty"`
-	ActiveTimers   []AgyTimerSummary `json:"active_timers,omitempty"`
-	ActiveTasks    []AgyTaskSummary  `json:"active_tasks,omitempty"`
-	DraftText      string            `json:"draft_text,omitempty"`
-	DraftUpdatedAt int64             `json:"draft_updated_at,omitempty"`
+	ActiveTimers   []AgyTimerSummary   `json:"active_timers,omitempty"`
+	ActiveTasks    []AgyTaskSummary    `json:"active_tasks,omitempty"`
+	DraftText      string              `json:"draft_text,omitempty"`
+	DraftUpdatedAt int64               `json:"draft_updated_at,omitempty"`
 }
 
 // AgyConversationSummary describes a conversation found across Agy / Claude / Codex / pi.
 type AgyConversationSummary struct {
-	ConversationID string `json:"conversation_id"`
-	Provider       string `json:"provider,omitempty"` // "agy" | "claude" | "codex" | "pi"
-	Title          string `json:"title"`
-	Cwd            string `json:"cwd,omitempty"`
-	Preview        string `json:"preview,omitempty"`
-	UpdatedAt      string `json:"updated_at"`
-	LastActiveAt   int64  `json:"last_active_at,omitempty"`
+	ConversationID string              `json:"conversation_id"`
+	Provider       string              `json:"provider,omitempty"` // "agy" | "claude" | "codex" | "pi"
+	Title          string              `json:"title"`
+	Cwd            string              `json:"cwd,omitempty"`
+	Preview        string              `json:"preview,omitempty"`
+	UpdatedAt      string              `json:"updated_at"`
+	LastActiveAt   int64               `json:"last_active_at,omitempty"`
 	Pinned         bool                `json:"pinned,omitempty"`
 	PinnedAt       int64               `json:"pinned_at,omitempty"`
 	Role           *SessionRoleSummary `json:"role,omitempty"`
 	MessageCount   int                 `json:"message_count"`
-	BoundPID       uint32 `json:"bound_pid,omitempty"`
-	RunState       string `json:"run_state"` // "needs_review" | "error" | "running" | "waiting" | "idle"
-	StateReason    string `json:"state_reason,omitempty"`
-	StateSeq       int               `json:"state_seq,omitempty"`
-	ActiveTimers   []AgyTimerSummary `json:"active_timers,omitempty"`
-	ActiveTasks    []AgyTaskSummary  `json:"active_tasks,omitempty"`
-	DraftText      string            `json:"draft_text,omitempty"`
-	DraftUpdatedAt int64             `json:"draft_updated_at,omitempty"`
+	BoundPID       uint32              `json:"bound_pid,omitempty"`
+	RunState       string              `json:"run_state"` // "needs_review" | "error" | "running" | "waiting" | "idle"
+	StateReason    string              `json:"state_reason,omitempty"`
+	StateSeq       int                 `json:"state_seq,omitempty"`
+	ActiveTimers   []AgyTimerSummary   `json:"active_timers,omitempty"`
+	ActiveTasks    []AgyTaskSummary    `json:"active_tasks,omitempty"`
+	DraftText      string              `json:"draft_text,omitempty"`
+	DraftUpdatedAt int64               `json:"draft_updated_at,omitempty"`
 }
 
 type agyBinding struct {
@@ -170,10 +170,10 @@ type agyManager struct {
 	astudio            *astudioManager
 	retryExhaustedByWT map[uint32]bool
 	retrySyncAtByWT    map[uint32]time.Time
-	bindingsByWT       map[uint32]agyBinding // wt_pid -> binding
-	liveTitleByWT      map[uint32]string     // wt_pid -> latest live OSC title
-	liveTitleAtByWT    map[uint32]time.Time  // wt_pid -> timestamp of liveTitleByWT entry
-	customTitles       map[string]string     // convID -> custom or auto-refreshed title
+	bindingsByWT       map[uint32]agyBinding     // wt_pid -> binding
+	liveTitleByWT      map[uint32]string         // wt_pid -> latest live OSC title
+	liveTitleAtByWT    map[uint32]time.Time      // wt_pid -> timestamp of liveTitleByWT entry
+	customTitles       map[string]string         // convID -> custom or auto-refreshed title
 	cmdCache           map[uint32]string         // agy_pid -> cmdline
 	cmdArgsCache       map[uint32]cachedProcArgs // agy_pid -> parsed argv + lossless flag
 	cmdCacheAt         time.Time
@@ -6126,6 +6126,7 @@ func registerAgyChatRoutes(
 	slashCatalog := newSlashCatalogStore()
 	soundPacks := newSoundPackStore()
 	diag := newDiagHub()
+	btwMgr := newBtwManager()
 	queues := newAgyQueueStore("")
 	mgr.queues = queues
 	drafts := newAgyDraftStore("")
@@ -6903,6 +6904,9 @@ func registerAgyChatRoutes(
 	mux.HandleFunc("/api/agy/role/append", func(w http.ResponseWriter, r *http.Request) {
 		handleAgyRoleAppendHTTP(w, r, checkAuth, mgr, roles, getCachedTitle)
 	})
+	mux.HandleFunc("/api/agy/btw", func(w http.ResponseWriter, r *http.Request) {
+		handleAgyBtwHTTP(w, r, checkAuth, mgr, btwMgr, getCachedTitle)
+	})
 	registerAgySearchRoute(mux, checkAuth, mgr, getCachedTitle)
 
 	// Fetch chat messages for a conversation with backward pagination (before_seq + limit).
@@ -7089,7 +7093,7 @@ func registerAgyChatRoutes(
 		}
 		if prov, rawID := splitConvID(cid); prov == providerAStudio && mgr.astudio != nil {
 			if err := mgr.astudio.AnswerWaiting(r.Context(), rawID, req.Answers); err != nil {
-				http.Error(w, err.Error(), http.StatusBadGateway)
+				http.Error(w, sanitizeAStudioErrorText(err.Error()), http.StatusBadGateway)
 				return
 			}
 			mgr.dismissed.Clear(cid, bpid)
@@ -7181,7 +7185,7 @@ func registerAgyChatRoutes(
 		if req.Control != "" {
 			if targetProv, targetRawID := splitConvID(targetCID); targetProv == providerAStudio && mgr.astudio != nil {
 				if err := mgr.astudio.SendControl(r.Context(), targetRawID, req.Control); err != nil {
-					http.Error(w, err.Error(), http.StatusBadGateway)
+					http.Error(w, sanitizeAStudioErrorText(err.Error()), http.StatusBadGateway)
 					return
 				}
 			} else {
@@ -7524,7 +7528,7 @@ func registerAgyChatRoutes(
 		}
 		if prov, rawID := splitConvID(req.ConversationID); prov == providerAStudio && mgr.astudio != nil {
 			if err := mgr.astudio.EnsureSessionLoaded(r.Context(), rawID); err != nil {
-				http.Error(w, err.Error(), http.StatusBadGateway)
+				http.Error(w, sanitizeAStudioErrorText(err.Error()), http.StatusBadGateway)
 				return
 			}
 			vpid := mgr.astudio.VirtualPIDForSession(rawID)
@@ -8213,6 +8217,7 @@ func (m *agyManager) dispatchDirectPrompt(
 		}()
 		if targetProv, targetRawID := splitConvID(targetCID); targetProv == providerAStudio && m.astudio != nil {
 			sendText, roleCompatRev := maybePrependSendCompatRole(m.roles, providerAStudio, targetCID, targetPID, text)
+			sendText = maybeAppendAStudioPeerReplyHint(sendText, explicitSrc, normEnv)
 			_, serr := m.astudio.SendMessage(ctx, targetRawID, "", sendText)
 			deliveredOrUncertain = serr == nil
 			if deliveredOrUncertain {
@@ -8226,6 +8231,9 @@ func (m *agyManager) dispatchDirectPrompt(
 				if m.queues != nil && strings.TrimSpace(text) != "" {
 					m.queues.RecordActivePrompt(targetCID, targetPID, "", text, time.Now().UnixMilli(), "direct")
 				}
+			}
+			if serr != nil {
+				serr = errors.New(sanitizeAStudioErrorText(serr.Error()))
 			}
 			return serr
 		}

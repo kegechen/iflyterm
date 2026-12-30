@@ -586,6 +586,29 @@ func runAStudioSelectCLI(args []string) int {
 		fmt.Fprintln(os.Stderr, "用法: iflyterm astudio select <device_id|远控链接>")
 		return 2
 	}
+	if _, ok := discoverLocalWebInfo(); ok {
+		data, code, err := callLocalAStudioAPI(http.MethodPost, "/api/astudio/select-device", map[string]any{
+			"remote_url": args[0],
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "通过本机守护进程设置目标设备失败: %v\n", err)
+			return 1
+		}
+		if code < 200 || code >= 300 {
+			fmt.Fprintf(os.Stderr, "设置目标设备失败 (HTTP %d): %s\n", code, strings.TrimSpace(string(data)))
+			return 1
+		}
+		var resp struct {
+			TargetDeviceID string `json:"target_device_id"`
+		}
+		_ = json.Unmarshal(data, &resp)
+		id := resp.TargetDeviceID
+		if id == "" {
+			id = args[0]
+		}
+		fmt.Printf("已将目标 AStudio 桌面设备切换为: %s\n", id)
+		return 0
+	}
 	store := newAStudioAuthStore("")
 	id, _, err := store.SetTargetDevice(args[0], "")
 	if err != nil {
@@ -597,6 +620,19 @@ func runAStudioSelectCLI(args []string) int {
 }
 
 func runAStudioLogoutCLI() int {
+	if _, ok := discoverLocalWebInfo(); ok {
+		data, code, err := callLocalAStudioAPI(http.MethodPost, "/api/astudio/logout", nil)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "通过本机守护进程退出失败: %v\n", err)
+			return 1
+		}
+		if code < 200 || code >= 300 {
+			fmt.Fprintf(os.Stderr, "清除凭据失败 (HTTP %d): %s\n", code, strings.TrimSpace(string(data)))
+			return 1
+		}
+		fmt.Println("已退出 AStudio 账号并清除本地凭据。")
+		return 0
+	}
 	store := newAStudioAuthStore("")
 	if err := store.Logout(); err != nil {
 		fmt.Fprintf(os.Stderr, "清除凭据失败: %v\n", err)

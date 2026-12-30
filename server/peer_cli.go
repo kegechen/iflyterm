@@ -19,7 +19,8 @@ import (
 
 const (
 	peerMaxMessageBytes = 8 * 1024
-	peerHTTPTimeout     = 2500 * time.Millisecond
+	peerHTTPTimeout     = 8 * time.Second
+	peerSendHTTPTimeout = 15 * time.Second
 	peerClientHeaderKey = "X-IFlyTerm-Client"
 	peerClientHeaderVal = "cli"
 )
@@ -163,7 +164,7 @@ func fetchPeerTabs(baseURL, token string, tabsOnly bool, timeout time.Duration) 
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, errors.New("无法连接本机 iFlyTerm 守护服务")
+		return nil, fmt.Errorf("无法连接本机 iFlyTerm 守护服务: %v", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -191,7 +192,7 @@ type peerSendResponse struct {
 
 func sendPeerMessageHTTP(baseURL, token string, targetPID uint32, targetConvID, sourceConvID, text string, env *PeerEnvelope, timeout time.Duration) (peerSendResponse, error) {
 	if timeout <= 0 {
-		timeout = 10 * time.Second
+		timeout = peerSendHTTPTimeout
 	}
 	bodyMap := map[string]any{
 		"pid":             targetPID,
@@ -226,7 +227,7 @@ func sendPeerMessageHTTP(baseURL, token string, targetPID uint32, targetConvID, 
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return peerSendResponse{}, errors.New("无法连接本机 iFlyTerm 守护服务")
+		return peerSendResponse{}, fmt.Errorf("无法连接本机 iFlyTerm 守护服务: %v", err)
 	}
 	defer resp.Body.Close()
 	respRaw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -304,7 +305,7 @@ func fetchPeerReqsListHTTP(baseURL, token string, activeOnly bool, timeout time.
 	client := &http.Client{Timeout: timeout, Transport: &http.Transport{Proxy: nil}}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, errors.New("无法连接本机 iFlyTerm 守护服务")
+		return nil, fmt.Errorf("无法连接本机 iFlyTerm 守护服务: %v", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -341,7 +342,7 @@ func closePeerReqHTTP(baseURL, token, reqID string, timeout time.Duration) (*Pee
 	client := &http.Client{Timeout: timeout, Transport: &http.Transport{Proxy: nil}}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, errors.New("无法连接本机 iFlyTerm 守护服务")
+		return nil, fmt.Errorf("无法连接本机 iFlyTerm 守护服务: %v", err)
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -694,7 +695,7 @@ func runPeerCLI(args []string) int {
 				return 2
 			}
 		}
-		tabs, err := fetchPeerTabs(baseURL, webInfo.Token, false, peerHTTPTimeout)
+		tabs, err := fetchPeerTabs(baseURL, webInfo.Token, true, peerHTTPTimeout)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err.Error())
 			return 1
@@ -792,7 +793,7 @@ func runPeerCLI(args []string) int {
 			fmt.Fprintln(os.Stderr, "用法: iflyterm peer status <pid|short_id> [--json]")
 			return 2
 		}
-		tabs, err := fetchPeerTabs(baseURL, webInfo.Token, false, peerHTTPTimeout)
+		tabs, err := fetchPeerTabs(baseURL, webInfo.Token, true, peerHTTPTimeout)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err.Error())
 			return 1
@@ -881,7 +882,7 @@ func runPeerCLI(args []string) int {
 			cleanMsg = formatPeerMessageWithEnvelopePrefix(cleanMsg, normEnv, now)
 		}
 
-		tabs, err := fetchPeerTabs(baseURL, webInfo.Token, false, peerHTTPTimeout)
+		tabs, err := fetchPeerTabs(baseURL, webInfo.Token, true, peerHTTPTimeout)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err.Error())
 			return 1
@@ -897,7 +898,7 @@ func runPeerCLI(args []string) int {
 			fmt.Fprintln(os.Stderr, "已拒绝向当前自身会话发送协同消息（如需强制发送请加 --allow-self）。")
 			return 1
 		}
-		sendResp, err := sendPeerMessageHTTP(baseURL, webInfo.Token, target.WTPID, target.ConversationID, selfConv, cleanMsg, normEnv, 10*time.Second)
+		sendResp, err := sendPeerMessageHTTP(baseURL, webInfo.Token, target.WTPID, target.ConversationID, selfConv, cleanMsg, normEnv, peerSendHTTPTimeout)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err.Error())
 			return 1
