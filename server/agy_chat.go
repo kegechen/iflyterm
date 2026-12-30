@@ -6125,6 +6125,7 @@ func registerAgyChatRoutes(
 	slashCatalog := newSlashCatalogStore()
 	soundPacks := newSoundPackStore()
 	diag := newDiagHub()
+	btwMgr := newBtwManager()
 	queues := newAgyQueueStore("")
 	drafts := newAgyDraftStore("")
 	pins := newAgyPinStore("")
@@ -6899,6 +6900,9 @@ func registerAgyChatRoutes(
 	})
 	mux.HandleFunc("/api/agy/role/append", func(w http.ResponseWriter, r *http.Request) {
 		handleAgyRoleAppendHTTP(w, r, checkAuth, mgr, roles, getCachedTitle)
+	})
+	mux.HandleFunc("/api/agy/btw", func(w http.ResponseWriter, r *http.Request) {
+		handleAgyBtwHTTP(w, r, checkAuth, mgr, btwMgr, getCachedTitle)
 	})
 	registerAgySearchRoute(mux, checkAuth, mgr, getCachedTitle)
 

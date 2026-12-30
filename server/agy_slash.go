@@ -62,6 +62,8 @@ func normalizeSlashProvider(raw string) string {
 		return providerCodex
 	case providerPi:
 		return providerPi
+	case providerAStudio:
+		return providerAStudio
 	default:
 		return providerAgy
 	}
@@ -217,10 +219,20 @@ func buildMCPArgs(serverNames []string) []SlashArgOption {
 
 func builtinSlashCommandsForProvider(provider string) []SlashCommandItem {
 	mcpArgs := buildMCPArgs(discoverMCPServerNames(provider))
+	btwItem := SlashCommandItem{
+		Command:     "/btw",
+		Name:        "btw",
+		Title:       "旁路提问",
+		Description: "不打断主线，浮层快速旁路问答",
+		Category:    "builtin",
+		Source:      "app",
+		NeedsArgs:   true,
+	}
 	switch provider {
 	case providerClaude:
 		return []SlashCommandItem{
 			{Command: "/resume", Name: "resume", Title: "恢复 / 搜索历史会话", Description: "打开交互列表搜索并切换历史对话", Category: "builtin", Source: providerClaude, InteractiveTUI: true},
+			btwItem,
 			{Command: "/mcp", Name: "mcp", Title: "MCP 服务管理", Description: "查看、重启、启用或禁用 MCP Server", Category: "builtin", Source: providerClaude, NeedsArgs: true, InteractiveTUI: true, Args: mcpArgs},
 			{Command: "/model", Name: "model", Title: "切换模型", Description: "交互选择或切换当前使用的模型", Category: "builtin", Source: providerClaude, NeedsArgs: true, InteractiveTUI: true, Args: []SlashArgOption{
 				{Value: "sonnet", Title: "Sonnet", Description: "均衡速度与推理能力"},
@@ -250,6 +262,7 @@ func builtinSlashCommandsForProvider(provider string) []SlashCommandItem {
 	case providerCodex:
 		return []SlashCommandItem{
 			{Command: "/resume", Name: "resume", Title: "恢复 / 搜索历史会话", Description: "打开交互列表搜索并恢复历史会话", Category: "builtin", Source: providerCodex, InteractiveTUI: true},
+			btwItem,
 			{Command: "/new", Name: "new", Title: "新建对话", Description: "开启一个全新的空白会话", Category: "builtin", Source: providerCodex, Confirm: true},
 			{Command: "/clear", Name: "clear", Title: "清空对话", Description: "清理当前上下文重新开始", Category: "builtin", Source: providerCodex, Confirm: true},
 			{Command: "/compact", Name: "compact", Title: "压缩上下文", Description: "总结历史消息释放上下文窗口", Category: "builtin", Source: providerCodex},
@@ -271,6 +284,7 @@ func builtinSlashCommandsForProvider(provider string) []SlashCommandItem {
 	case providerPi:
 		return []SlashCommandItem{
 			{Command: "/resume", Name: "resume", Title: "恢复 / 搜索历史会话", Description: "打开交互列表搜索并切换历史会话", Category: "builtin", Source: providerPi, InteractiveTUI: true},
+			btwItem,
 			{Command: "/new", Name: "new", Title: "新建对话", Description: "开启全新空白会话", Category: "builtin", Source: providerPi, Confirm: true},
 			{Command: "/compact", Name: "compact", Title: "压缩上下文", Description: "压缩当前上下文历史", Category: "builtin", Source: providerPi},
 			{Command: "/model", Name: "model", Title: "切换模型", Description: "交互查看或切换当前模型", Category: "builtin", Source: providerPi, InteractiveTUI: true},
@@ -283,10 +297,15 @@ func builtinSlashCommandsForProvider(provider string) []SlashCommandItem {
 			{Command: "/exit", Name: "exit", Title: "退出会话", Description: "退出当前终端里的 Pi 会话", Category: "builtin", Source: providerPi, Confirm: true},
 			{Command: "/rename", Name: "rename", Title: "自定义 / 更新标题", Description: "修改当前对话名称或按最新话题自动提炼", Category: "builtin", Source: "app"},
 		}
+	case providerAStudio:
+		return []SlashCommandItem{
+			btwItem,
+			{Command: "/rename", Name: "rename", Title: "自定义 / 更新标题", Description: "修改当前对话名称或按最新话题自动提炼", Category: "builtin", Source: "app"},
+		}
 	default: // agy
 		return []SlashCommandItem{
 			{Command: "/resume", Name: "resume", Title: "恢复 / 搜索历史会话", Description: "打开终端交互会话选择器，支持搜索、分组与切换", Category: "builtin", Source: providerAgy, InteractiveTUI: true},
-			{Command: "/btw", Name: "btw", Title: "旁路提问", Description: "不打断当前主线，开启旁路快速提问", Category: "builtin", Source: providerAgy, NeedsArgs: true},
+			btwItem,
 			{Command: "/mcp", Name: "mcp", Title: "MCP 服务管理", Description: "查看、重启、启用或禁用 MCP Server", Category: "builtin", Source: providerAgy, NeedsArgs: true, InteractiveTUI: true, Args: mcpArgs},
 			{Command: "/model", Name: "model", Title: "切换模型", Description: "打开交互列表切换当前对话使用的模型与思考强度", Category: "builtin", Source: providerAgy, InteractiveTUI: true},
 			{Command: "/plan", Name: "plan", Title: "规划模式", Description: "复杂任务先做分步方案设计再执行", Category: "builtin", Source: providerAgy, NeedsArgs: true},
@@ -703,6 +722,8 @@ func buildSlashCatalog(provider, cleanCwd string) []SlashCommandItem {
 		if home != "" {
 			addAll(scanSkillsDir(filepath.Join(home, ".pi", "agent", "skills"), "pi"))
 		}
+	case providerAStudio:
+		// AI Studio uses app-native slash commands only.
 	default: // agy
 		if agyRoot != "" {
 			addAll(scanSkillsDir(filepath.Join(agyRoot, "skills"), "user"))

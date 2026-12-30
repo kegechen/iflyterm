@@ -1,6 +1,10 @@
 // HTTP & WebSocket API client for iFlyTerm Web Chat.
 // All mutations (including sending prompts) use REST endpoints so errors/409 conflicts are surfaced cleanly.
 
+function authHeaders(extra = {}) {
+  return { ...extra };
+}
+
 export class ApiError extends Error {
   constructor(message, status, data = null) {
     super(message);
@@ -401,6 +405,132 @@ export function fetchMonitor({ conversationId = '', rootConversationId = '', pid
   if (pid > 0) sp.set('pid', String(pid));
   if (includeRbuild) sp.set('include_rbuild', '1');
   return requestJson('/api/agy/monitor?' + sp.toString());
+}
+
+// Hybrid /btw side-channel SSE ask (native agy passthrough or universal sidecar).
+export async function streamBtwAsk({
+  conversationId = '',
+  pid = 0,
+  question = '',
+  preferMode = '',
+  history = [],
+  signal,
+  onMeta,
+  onDelta,
+  onDone,
+  onError
+} = {}) {
+  const body = {
+    question: String(question || ''),
+    history: Array.isArray(history) ? history : []
+  };
+  if (preferMode === 'native_agy' || preferMode === 'generic') {
+    body.prefer_mode = preferMode;
+  }
+  if (conversationId) body.conversation_id = conversationId;
+  if (pid > 0) body.pid = Number(pid);
+
+  const res = await fetch('/api/agy/btw', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: authHeaders({
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream'
+    }),
+    body: JSON.stringify(body),
+    signal
+  });
+
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    let data = null;
+    if (text) {
+      try { data = JSON.parse(text); } catch { data = null; }
+    }
+    const msg = (data && (data.error || data.message)) || text || ('HTTP ' + res.status);
+    const err = new ApiError(msg, res.status, data);
+    if (onError) onError(err);
+    throw err;
+  }
+
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const err = new ApiError('当前浏览器不支持流式响应读取', 0);
+    if (onError) onError(err);
+    throw err;
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buf = '';
+  let finished = false;
+  let streamErr = null;
+
+  const dispatchFrame = rawFrame => {
+    const block = String(rawFrame || '').trim();
+    if (!block) return;
+    let eventName = 'message';
+    const dataLines = [];
+    for (const rawLine of block.split('\n')) {
+      const line = rawLine.replace(/\r$/, '');
+      if (!line || line.startsWith(':')) continue;
+      const colon = line.indexOf(':');
+      const field = colon >= 0 ? line.slice(0, colon) : line;
+      let val = colon >= 0 ? line.slice(colon + 1) : '';
+      if (val.startsWith(' ')) val = val.slice(1);
+      if (field === 'event') eventName = val.trim() || 'message';
+      else if (field === 'data') dataLines.push(val);
+    }
+    if (dataLines.length === 0) return;
+    const rawData = dataLines.join('\n');
+    let parsed = null;
+    try { parsed = JSON.parse(rawData); } catch { parsed = { text: rawData }; }
+
+    if (eventName === 'meta') {
+      onMeta && onMeta(parsed);
+    } else if (eventName === 'delta') {
+      onDelta && onDelta(parsed);
+    } else if (eventName === 'done') {
+      finished = true;
+      onDone && onDone(parsed);
+    } else if (eventName === 'error') {
+      if (!streamErr) {
+        const msg = (parsed && (parsed.error || parsed.message)) || '旁路问答失败';
+        const err = new ApiError(msg, 0, parsed);
+        streamErr = err;
+        onError && onError(err);
+      }
+    }
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) {
+        buf += decoder.decode(value, { stream: true });
+        buf = buf.replace(/\r\n/g, '\n');
+        let sepIdx;
+        while ((sepIdx = buf.indexOf('\n\n')) !== -1) {
+          const frame = buf.slice(0, sepIdx);
+          buf = buf.slice(sepIdx + 2);
+          dispatchFrame(frame);
+        }
+      }
+    }
+    const tail = decoder.decode();
+    if (tail) buf += tail.replace(/\r\n/g, '\n');
+    if (buf.trim()) {
+      for (const frame of buf.split('\n\n')) {
+        dispatchFrame(frame);
+      }
+    }
+    if (streamErr) throw streamErr;
+    if (!finished) {
+      onDone && onDone({});
+    }
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
 }
 
 // Real-time Chat WebSocket with generation guard, exponential backoff, and online/visibility watchdog.
