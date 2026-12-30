@@ -31,10 +31,12 @@ on:
 
 permissions:
   contents: read
+  id-token: write
+  attestations: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   harmonyos-build:
@@ -50,12 +52,17 @@ jobs:
           go-version-file: android/tsnet-bridge/go.mod
           cache-dependency-path: android/tsnet-bridge/go.sum
 
-      - name: Run Go transport unit tests
+      - name: Run Go transport unit tests & vet (default and ohos tags)
         working-directory: android/tsnet-bridge
-        run: go test -count=1 ./...
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+          go vet -tags ohos ./...
+          go test -tags ohos -count=1 ./...
 
       - name: Setup HarmonyOS Command Line Tools & SDK
-        uses: ErBWs/setup-ohos@v2
+        # Pinned to exact commit SHA for ErBWs/setup-ohos@v2
+        uses: ErBWs/setup-ohos@4dbb63025116eb6165ceac58a4bf47cbdc5ac721
         with:
           cache: true
 
@@ -72,7 +79,7 @@ jobs:
           chmod +x harmonyos/scripts/build-tsnetbridge-ohos.sh
           bash harmonyos/scripts/build-tsnetbridge-ohos.sh
 
-      - name: Install ohpm dependencies & build unsigned HAP
+      - name: Install ohpm dependencies & build unsigned HAP (with ArkTS typeCheck)
         working-directory: harmonyos
         env:
           BUILD_MODE: ${{ inputs.build_mode || 'release' }}
@@ -80,7 +87,7 @@ jobs:
           ohpm install --all
           hvigorw assembleHap --mode module -p product=default -p buildMode="${BUILD_MODE}" --no-daemon
 
-      - name: Package unsigned HAP & SHA256SUMS
+      - name: Package & audit unsigned HAP native libraries
         run: |
           set -euo pipefail
           HAP_SRC="$(find harmonyos/entry/build/default/outputs -type f -name '*-unsigned.hap' | head -n 1)"
@@ -92,6 +99,44 @@ jobs:
             find harmonyos/entry/build -maxdepth 5 -ls || true
             exit 1
           fi
+
+          echo "=== Auditing native .so entries inside HAP ==="
+          SO_LIST="$(unzip -l "${HAP_SRC}" | awk '/libs\/arm64-v8a\/.*\.so$/ {print $1, $4}')"
+          echo "${SO_LIST}"
+          BRIDGE_CNT="$(echo "${SO_LIST}" | grep -c 'libs/arm64-v8a/libtsnetbridge\.so$' || true)"
+          NAPI_CNT="$(echo "${SO_LIST}" | grep -c 'libs/arm64-v8a/libtsnetnapi\.so$' || true)"
+          if [ "${BRIDGE_CNT}" -ne 1 ] || [ "${NAPI_CNT}" -ne 1 ]; then
+            echo "ERROR: Expected exactly 1 libtsnetbridge.so (got ${BRIDGE_CNT}) and 1 libtsnetnapi.so (got ${NAPI_CNT})" >&2
+            exit 1
+          fi
+
+          AUDIT_DIR="$(mktemp -d /tmp/hap-audit-XXXXXX)"
+          trap 'rm -rf "${AUDIT_DIR}"' EXIT
+          unzip -q -o "${HAP_SRC}" 'libs/arm64-v8a/libtsnetbridge.so' 'libs/arm64-v8a/libtsnetnapi.so' -d "${AUDIT_DIR}"
+
+          BRIDGE_SO="${AUDIT_DIR}/libs/arm64-v8a/libtsnetbridge.so"
+          NAPI_SO="${AUDIT_DIR}/libs/arm64-v8a/libtsnetnapi.so"
+
+          file "${BRIDGE_SO}" "${NAPI_SO}"
+          readelf -d "${BRIDGE_SO}" | grep -E 'SONAME|NEEDED'
+          readelf -d "${NAPI_SO}" | grep -E 'SONAME|NEEDED|RUNPATH|RPATH'
+
+          readelf -d "${BRIDGE_SO}" | grep -q 'SONAME.*\[libtsnetbridge\.so\]'
+          readelf -d "${NAPI_SO}" | grep -q 'NEEDED.*\[libtsnetbridge\.so\]'
+          readelf -d "${NAPI_SO}" | grep -qE '(RUNPATH|RPATH).*\$ORIGIN'
+          if readelf -d "${NAPI_SO}" | grep -q '/home/runner'; then
+            echo "ERROR: Runner absolute path leaked into libtsnetnapi.so RUNPATH/RPATH" >&2
+            exit 1
+          fi
+
+          for sym in tsnet_start relay_start relay_pair tsnet_stop tsnet_status_json; do
+            if ! nm -D "${BRIDGE_SO}" | grep -qE " T ${sym}$"; then
+              echo "ERROR: Missing expected exported symbol ${sym} in libtsnetbridge.so" >&2
+              exit 1
+            fi
+          done
+          echo "HAP native library audit passed."
+
           SHORT_SHA="${GITHUB_SHA::7}"
           OUT_DIR="dist-harmonyos"
           mkdir -p "${OUT_DIR}"
@@ -101,9 +146,15 @@ jobs:
           ls -lh "${OUT_DIR}"
           cat "${OUT_DIR}/SHA256SUMS.txt"
 
+      - name: Attest build provenance for unsigned HAP
+        if: github.event_name != 'pull_request'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist-harmonyos/*.hap
+
       - name: Upload unsigned HAP artifact
         uses: actions/upload-artifact@v4
         with:
           name: iFlyTerm-harmony-unsigned-hap
           path: dist-harmonyos/
-          retention-days: 30
+          retention-days: 90
