@@ -3172,7 +3172,7 @@ function openConvCardMenu(card, anchorOrPoint) {
     + '<span>' + (pinned ? '📍 取消置顶' : '📌 置顶对话') + '</span></button>';
   if (isAStudio) {
     html += '<button type="button" class="popover-item" data-card-pop="' + (isPromotedAStudio ? 'astudio-demote' : 'astudio-promote') + '">'
-      + '<span>' + (isPromotedAStudio ? '📁 移回 AStudio 文件夹' : '↗ 移出 AStudio 文件夹') + '</span></button>';
+      + '<span>' + (isPromotedAStudio ? '📁 收回到 AStudio 历史' : '↗ 移出到主列表') + '</span></button>';
   }
   if (!isTermOnly) {
     html += '<button type="button" class="popover-item" data-card-pop="role"><span>🎭 设置角色</span></button>';
@@ -3207,12 +3207,12 @@ async function runConvCardAction(act, ctx) {
     store.astudioPromoted.add(cid);
     persistAStudioPromoted(store);
     renderSidebar();
-    showToast('已移出 AStudio 文件夹');
+    showToast('已移出到主列表');
   } else if (act === 'astudio-demote' && cid) {
     store.astudioPromoted.delete(cid);
     persistAStudioPromoted(store);
     renderSidebar();
-    showToast('已移回 AStudio 文件夹');
+    showToast('已收回到 AStudio 历史');
   } else if (act === 'astudio-model' && cid) {
     openAStudioModelModal(cid);
   } else if (act === 'role') {
@@ -4023,6 +4023,10 @@ function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '
           btn.textContent = '创建中...';
           try {
             const res = await createAStudioSession({ text: txt, roleId, modelId, reasoningEffort, projectId, permissionMode });
+            if (res && res.conversation_id) {
+              store.astudioPromoted.add(res.conversation_id);
+              persistAStudioPromoted(store);
+            }
             closeModal();
             showToast('已创建 AStudio 对话');
             await refreshConversationsList(false);
@@ -6359,11 +6363,6 @@ sidebarList.onclick = async e => {
   const toggleBtn = e.target.closest('[data-act]');
   if (toggleBtn) {
     const act = toggleBtn.dataset.act;
-    if (act === 'open-astudio-modal') {
-      e.stopPropagation();
-      openLaunchModal({ isResume: false, defaultPreset: 'astudio' });
-      return;
-    }
     if (act === 'toggle-astudio-folder') {
       const isFiltered = Boolean((store.globalSearch.query || '').trim() || store.roleFilter);
       if (isFiltered) {

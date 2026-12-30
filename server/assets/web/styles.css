@@ -1190,8 +1190,7 @@ input[type="search"]::-webkit-search-decoration {
 .astudio-folder-header {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 8px 4px 4px;
+  padding: 4px;
   border-radius: 11px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-card);
@@ -1222,8 +1221,7 @@ input[type="search"]::-webkit-search-decoration {
   cursor: pointer;
   user-select: none;
 }
-.astudio-folder-toggle:focus-visible,
-.astudio-folder-new-btn:focus-visible {
+.astudio-folder-toggle:focus-visible {
   outline: 2px solid #0284C7;
   outline-offset: 1px;
 }
@@ -1264,22 +1262,6 @@ input[type="search"]::-webkit-search-decoration {
 .astudio-folder-pill.attention {
   background: rgba(217, 119, 6, 0.14);
   color: #D97706;
-}
-.astudio-folder-new-btn {
-  flex-shrink: 0;
-  padding: 3px 8px;
-  border-radius: 7px;
-  border: 1px solid var(--border-subtle);
-  background: transparent;
-  color: #0284C7;
-  font-size: 11px;
-  font-weight: 600;
-  cursor: pointer;
-  white-space: nowrap;
-}
-.astudio-folder-new-btn:hover {
-  background: rgba(2, 132, 199, 0.12);
-  border-color: rgba(2, 132, 199, 0.35);
 }
 .astudio-folder-chevron {
   flex-shrink: 0;
