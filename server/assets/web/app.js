@@ -65,6 +65,7 @@ import {
   renderSidebarHtml,
   renderAttentionBarHtml,
   renderRoleFilterBarHtml,
+  providerBadgeHtml,
   ROLE_COLORS,
   normalizeRoleColor,
   roleBadgeText,
@@ -315,6 +316,7 @@ const chatMainEl = $('chatMain');
 const pendingCardsEl = $('pendingCards');
 const chatFooterEl = $('chatFooter');
 const chatTitleWrap = $('chatTitleWrap');
+const chatProviderIconEl = $('chatProviderIcon');
 const chatTitleEl = $('chatTitle');
 const chatSubtitleEl = $('chatSubtitle');
 const btnChatRoleBadge = $('btnChatRoleBadge');
@@ -990,6 +992,10 @@ function renderChatHeader() {
   const a = store.active;
   const hasSession = !!(a.conversationId || a.boundPid > 0);
   if (!hasSession) {
+    if (chatProviderIconEl) {
+      chatProviderIconEl.classList.add('hidden');
+      chatProviderIconEl.innerHTML = '';
+    }
     chatTitleEl.textContent = '选择一个会话开始对话';
     chatSubtitleEl.textContent = '默认静态排序 · 支持跨端草稿与实时同步';
     chatSubtitleEl.className = 'chat-subtitle';
@@ -1008,6 +1014,19 @@ function renderChatHeader() {
     return;
   }
 
+  const tab = store.tabs.find(t => (a.conversationId && t.conversation_id === a.conversationId) || (a.boundPid > 0 && t.wt_pid === a.boundPid));
+  const hist = !tab && a.conversationId ? store.conversations.find(c => c.conversation_id === a.conversationId) : null;
+  if (chatProviderIconEl) {
+    const effProvider = a.provider || (tab && tab.provider) || (hist && hist.provider) || inferCliKey('', a.conversationId);
+    const provHtml = providerBadgeHtml(effProvider, { size: 18, extraClass: 'chat-header-prov-icon' });
+    if (provHtml) {
+      chatProviderIconEl.innerHTML = provHtml;
+      chatProviderIconEl.classList.remove('hidden');
+    } else {
+      chatProviderIconEl.innerHTML = '';
+      chatProviderIconEl.classList.add('hidden');
+    }
+  }
   chatTitleEl.textContent = cleanDisplayTitle(a.title) || shortConvId(a.conversationId) || '新对话';
   const subHtmlParts = [];
   if (a.wsStatus === 'closed' || a.wsStatus === 'error') {
@@ -1051,8 +1070,6 @@ function renderChatHeader() {
             : (a.runState === 'running' ? ' running' : '')))));
 
   // Role, Team, active task & active timer chips
-  const tab = store.tabs.find(t => (a.conversationId && t.conversation_id === a.conversationId) || (a.boundPid > 0 && t.wt_pid === a.boundPid));
-  const hist = !tab && a.conversationId ? store.conversations.find(c => c.conversation_id === a.conversationId) : null;
   if (btnChatRoleBadge) {
     if (a.rootConversationId) {
       btnChatRoleBadge.className = 'role-header-btn hidden';

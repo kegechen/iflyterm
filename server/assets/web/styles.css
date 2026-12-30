@@ -722,6 +722,10 @@ input[type="search"]::-webkit-search-decoration {
   border-radius: 4px;
   background: rgba(2, 132, 199, 0.1);
 }
+[data-theme="dark"] .prov-sub-tag {
+  color: #38BDF8;
+  background: rgba(56, 189, 248, 0.16);
+}
 .prov-agy { color: #0284C7; }
 .prov-claude { color: #D97706; }
 .prov-codex { color: #16A34A; }
@@ -1327,6 +1331,18 @@ input[type="search"]::-webkit-search-decoration {
   align-items: center;
   gap: 8px;
   min-width: 0;
+}
+.chat-provider-slot {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.chat-header-prov-icon {
+  width: 18px;
+  height: 18px;
+  margin-right: 0;
+  vertical-align: middle;
 }
 .chat-title {
   font-size: 15px;
