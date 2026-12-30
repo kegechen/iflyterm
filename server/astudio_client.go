@@ -181,6 +181,38 @@ type astudioSessionStateWire struct {
 	NextCursor      string                   `json:"next_cursor,omitempty"`
 }
 
+// astudioExtractLocalizedText normalizes wire fields that AStudio may encode as either
+// a plain string or a localized object such as {"text":{"zh-CN":"...","en-US":"..."}}.
+func astudioExtractLocalizedText(raw json.RawMessage) string {
+	return astudioExtractLocalizedTextDepth(raw, 0)
+}
+
+func astudioExtractLocalizedTextDepth(raw json.RawMessage, depth int) string {
+	if depth >= 8 {
+		return ""
+	}
+	raw = json.RawMessage(strings.TrimSpace(string(raw)))
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return strings.TrimSpace(s)
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return ""
+	}
+	for _, k := range []string{"zh-CN", "zh_CN", "zh", "text", "label", "en-US", "en_US", "en", "name"} {
+		if sub, ok := obj[k]; ok {
+			if v := astudioExtractLocalizedTextDepth(sub, depth+1); v != "" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
 // AStudioModelOption describes one selectable model returned by AStudio's session.settings.get RPC.
 type AStudioModelOption struct {
 	ModelID                string   `json:"model_id"`
@@ -196,10 +228,103 @@ type AStudioModelOption struct {
 	DefaultReasoningEffort string   `json:"default_reasoning_effort,omitempty"`
 }
 
+func (m *AStudioModelOption) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		ModelID                string            `json:"model_id"`
+		ID                     string            `json:"id"`
+		Name                   string            `json:"name"`
+		Group                  string            `json:"group"`
+		Source                 string            `json:"source"`
+		Badge                  json.RawMessage   `json:"badge"`
+		Detail                 json.RawMessage   `json:"detail"`
+		CreditType             string            `json:"credit_type"`
+		CreditLabel            json.RawMessage   `json:"credit_label"`
+		Disabled               bool              `json:"disabled"`
+		Unavailable            bool              `json:"unavailable"`
+		ReasoningEfforts       []json.RawMessage `json:"reasoning_efforts"`
+		DefaultReasoningEffort string            `json:"default_reasoning_effort"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	id := strings.TrimSpace(raw.ModelID)
+	if id == "" {
+		id = strings.TrimSpace(raw.ID)
+	}
+	var efforts []string
+	for _, er := range raw.ReasoningEfforts {
+		var es string
+		if json.Unmarshal(er, &es) == nil && strings.TrimSpace(es) != "" {
+			efforts = append(efforts, strings.TrimSpace(es))
+		}
+	}
+	*m = AStudioModelOption{
+		ModelID:                id,
+		Name:                   strings.TrimSpace(raw.Name),
+		Group:                  strings.TrimSpace(raw.Group),
+		Source:                 strings.TrimSpace(raw.Source),
+		Badge:                  astudioExtractLocalizedText(raw.Badge),
+		Detail:                 astudioExtractLocalizedText(raw.Detail),
+		CreditType:             strings.TrimSpace(raw.CreditType),
+		CreditLabel:            astudioExtractLocalizedText(raw.CreditLabel),
+		Disabled:               raw.Disabled || raw.Unavailable,
+		ReasoningEfforts:       efforts,
+		DefaultReasoningEffort: strings.TrimSpace(raw.DefaultReasoningEffort),
+	}
+	return nil
+}
+
 // AStudioPermissionMode describes one selectable permission mode on AStudio desktop.
 type AStudioPermissionMode struct {
 	Value string `json:"value"` // "approval-required" | "auto" | "full-access"
 	Label string `json:"label"`
+}
+
+func defaultAStudioPermissionLabel(val string) string {
+	switch strings.TrimSpace(val) {
+	case "approval-required":
+		return "操作前确认"
+	case "auto":
+		return "自动"
+	case "full-access":
+		return "完全访问"
+	default:
+		return strings.TrimSpace(val)
+	}
+}
+
+func (p *AStudioPermissionMode) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*p = AStudioPermissionMode{}
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		s = strings.TrimSpace(s)
+		*p = AStudioPermissionMode{
+			Value: s,
+			Label: defaultAStudioPermissionLabel(s),
+		}
+		return nil
+	}
+	var raw struct {
+		Value string          `json:"value"`
+		Label json.RawMessage `json:"label"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	val := strings.TrimSpace(raw.Value)
+	lbl := astudioExtractLocalizedText(raw.Label)
+	if lbl == "" {
+		lbl = defaultAStudioPermissionLabel(val)
+	}
+	*p = AStudioPermissionMode{
+		Value: val,
+		Label: lbl,
+	}
+	return nil
 }
 
 // AStudioSessionSettings represents the active model/reasoning/permission settings for a session or global default.

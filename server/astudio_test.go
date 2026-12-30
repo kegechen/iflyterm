@@ -982,5 +982,72 @@ func TestAStudioRoleShortCodeAndModelSelectionE2E(t *testing.T) {
 	}
 }
 
-
-
+func TestAStudioSettingsWireFlexibility(t *testing.T) {
+	raw := `{
+		"settings": {"version": 5, "model_id": "spark-x2", "reasoning_effort": "high", "permission_mode": "approval-required"},
+		"models": [
+			{
+				"model_id": "spark-x2",
+				"name": "Spark X2",
+				"group": "builtin",
+				"badge": {"text": {"zh-CN": "推荐", "en-US": "Recommended"}, "tone": "accent"},
+				"detail": {"zh-CN": "通用模型"},
+				"credit_label": {"text": {"zh-CN": "免费"}},
+				"reasoning_efforts": ["low", "high", null]
+			},
+			{
+				"id": "legacy-model-1",
+				"name": "Legacy Model",
+				"group": "custom",
+				"badge": "Beta",
+				"unavailable": true
+			}
+		],
+		"permission_modes": [
+			"approval-required",
+			{"value": "auto", "label": {"zh-CN": "自动模式"}},
+			"full-access"
+		]
+	}`
+	var payload AStudioSettingsPayload
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		t.Fatalf("unmarshal AStudioSettingsPayload failed: %v", err)
+	}
+	if len(payload.Models) != 2 {
+		t.Fatalf("expected 2 models, got %d", len(payload.Models))
+	}
+	if payload.Models[0].Badge != "推荐" || payload.Models[0].Detail != "通用模型" || payload.Models[0].CreditLabel != "免费" {
+		t.Fatalf("unexpected localized model fields: %+v", payload.Models[0])
+	}
+	if len(payload.Models[0].ReasoningEfforts) != 2 {
+		t.Fatalf("expected 2 filtered reasoning efforts, got %+v", payload.Models[0].ReasoningEfforts)
+	}
+	if payload.Models[1].ModelID != "legacy-model-1" || payload.Models[1].Badge != "Beta" || !payload.Models[1].Disabled {
+		t.Fatalf("unexpected fallback/unavailable model: %+v", payload.Models[1])
+	}
+	if len(payload.PermissionModes) != 3 ||
+		payload.PermissionModes[0].Value != "approval-required" || payload.PermissionModes[0].Label != "操作前确认" ||
+		payload.PermissionModes[1].Value != "auto" || payload.PermissionModes[1].Label != "自动模式" ||
+		payload.PermissionModes[2].Value != "full-access" || payload.PermissionModes[2].Label != "完全访问" {
+		t.Fatalf("unexpected permission modes: %+v", payload.PermissionModes)
+	}
+	// Verify fallback extraction and Marshal->Unmarshal round-trip idempotency.
+	if got := astudioExtractLocalizedText(json.RawMessage(`{"zh-CN":null,"text":123,"en-US":"Fallback"}`)); got != "Fallback" {
+		t.Fatalf("expected en-US fallback, got %q", got)
+	}
+	var pm AStudioPermissionMode
+	if err := json.Unmarshal([]byte(`{"value":"custom-mode","label":null}`), &pm); err != nil || pm.Value != "custom-mode" || pm.Label != "custom-mode" {
+		t.Fatalf("unexpected unknown permission mode fallback: %+v (err=%v)", pm, err)
+	}
+	roundTripBytes, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal round-trip failed: %v", err)
+	}
+	var payload2 AStudioSettingsPayload
+	if err := json.Unmarshal(roundTripBytes, &payload2); err != nil {
+		t.Fatalf("unmarshal round-trip failed: %v", err)
+	}
+	if len(payload2.Models) != 2 || payload2.Models[0].Badge != "推荐" || payload2.Models[1].ModelID != "legacy-model-1" {
+		t.Fatalf("round-trip mismatch: %+v", payload2.Models)
+	}
+}
