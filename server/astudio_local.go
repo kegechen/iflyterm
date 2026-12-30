@@ -85,3 +85,35 @@ func extractWindowsExeFromRegValue(raw string) string {
 	}
 	return filepath.Clean(s)
 }
+
+// isSafeLocalWindowsExePath validates that p is a local drive-letter absolute path
+// ending in AStudio.exe (rejecting UNC/network shares, relative paths, and traversal).
+func isSafeLocalWindowsExePath(p string) bool {
+	s := strings.TrimSpace(p)
+	if len(s) < 3 {
+		return false
+	}
+	// Reject UNC paths (\\server\share\...) and device/network prefixes (//...).
+	if strings.HasPrefix(s, `\\`) || strings.HasPrefix(s, `//`) {
+		return false
+	}
+	// Require ASCII drive letter + ':' + path separator.
+	c := s[0]
+	isDrive := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+	if !isDrive || s[1] != ':' || (s[2] != '\\' && s[2] != '/') {
+		return false
+	}
+	// Reject any ".." segment before cleaning.
+	for _, seg := range strings.FieldsFunc(s[3:], func(r rune) bool { return r == '\\' || r == '/' }) {
+		if seg == ".." {
+			return false
+		}
+	}
+	// Check executable basename (handle both backslash and slash on non-Windows test hosts).
+	lastSep := strings.LastIndexAny(s, `\/`)
+	base := s
+	if lastSep >= 0 {
+		base = s[lastSep+1:]
+	}
+	return strings.EqualFold(base, "AStudio.exe")
+}

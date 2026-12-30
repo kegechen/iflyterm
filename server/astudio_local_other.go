@@ -62,22 +62,33 @@ func findLocalAStudioAppUnix() string {
 }
 
 func launchLocalAStudioApp(appPath string) error {
-	appPath = strings.TrimSpace(appPath)
-	if appPath == "" {
+	appPath = filepath.Clean(strings.TrimSpace(appPath))
+	if appPath == "" || !filepath.IsAbs(appPath) || strings.HasPrefix(appPath, "-") {
+		return errors.New("未找到有效的本机 AStudio 程序")
+	}
+	info, err := os.Stat(appPath)
+	if err != nil {
 		return errors.New("未找到有效的本机 AStudio 程序")
 	}
 	var cmd *exec.Cmd
 	if runtime.GOOS == "darwin" {
+		if !info.IsDir() || !strings.HasSuffix(strings.ToLower(appPath), ".app") {
+			return errors.New("未找到有效的本机 AStudio 程序")
+		}
 		cmd = exec.Command("open", "-a", appPath)
 	} else {
+		if info.IsDir() {
+			return errors.New("未找到有效的本机 AStudio 程序")
+		}
 		cmd = exec.Command(appPath)
 		cmd.Dir = filepath.Dir(appPath)
 	}
 	if err := cmd.Start(); err != nil {
 		return errors.New("启动本机 AStudio 失败")
 	}
-	if cmd.Process != nil {
-		_ = cmd.Process.Release()
-	}
+	// Reap the spawned child process asynchronously so Unix never leaks <defunct> zombies.
+	go func() {
+		_ = cmd.Wait()
+	}()
 	return nil
 }

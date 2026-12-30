@@ -1117,20 +1117,21 @@ func (m *astudioManager) handleNotification(gen uint64, method string, rawParams
 	case "catalog.changed":
 		go func() {
 			m.mu.RLock()
+			stale := m.connGen != gen
 			ctx := m.rootCtx
 			m.mu.RUnlock()
-			if ctx != nil {
+			if !stale && ctx != nil {
 				_ = m.RefreshCatalog(ctx)
 			}
 		}()
 	case "session.snapshot":
-		m.applySessionSnapshot(rawParams)
+		m.applySessionSnapshot(gen, rawParams)
 	case "session.sync-state":
-		m.applySessionSyncState(rawParams)
+		m.applySessionSyncState(gen, rawParams)
 	case "session.frames":
-		m.applySessionFrames(rawParams)
+		m.applySessionFrames(gen, rawParams)
 	case "session.event":
-		m.applySessionEvent(rawParams)
+		m.applySessionEvent(gen, rawParams)
 	}
 }
 
@@ -1153,7 +1154,7 @@ func (m *astudioManager) resolveSessionBySubLocked(subID, sessionID string) *ast
 	return sc
 }
 
-func (m *astudioManager) applySessionSnapshot(rawParams json.RawMessage) {
+func (m *astudioManager) applySessionSnapshot(gen uint64, rawParams json.RawMessage) {
 	var p struct {
 		SubscriptionID string                  `json:"subscription_id"`
 		SessionID      string                  `json:"session_id"`
@@ -1163,6 +1164,10 @@ func (m *astudioManager) applySessionSnapshot(rawParams json.RawMessage) {
 		return
 	}
 	m.mu.Lock()
+	if m.connGen != gen {
+		m.mu.Unlock()
+		return
+	}
 	sc := m.resolveSessionBySubLocked(p.SubscriptionID, p.SessionID)
 	if sc == nil {
 		m.mu.Unlock()
@@ -1185,7 +1190,7 @@ func (m *astudioManager) applySessionSnapshot(rawParams json.RawMessage) {
 	m.notifyChange()
 }
 
-func (m *astudioManager) applySessionSyncState(rawParams json.RawMessage) {
+func (m *astudioManager) applySessionSyncState(gen uint64, rawParams json.RawMessage) {
 	var p struct {
 		SubscriptionID string                  `json:"subscription_id"`
 		SessionID      string                  `json:"session_id"`
@@ -1196,6 +1201,10 @@ func (m *astudioManager) applySessionSyncState(rawParams json.RawMessage) {
 	}
 	var refreshID string
 	m.mu.Lock()
+	if m.connGen != gen {
+		m.mu.Unlock()
+		return
+	}
 	sc := m.resolveSessionBySubLocked(p.SubscriptionID, p.SessionID)
 	if sc == nil {
 		m.mu.Unlock()
@@ -1246,8 +1255,8 @@ func (m *astudioManager) applySessionSyncState(rawParams json.RawMessage) {
 
 	if refreshID != "" {
 		go func() {
-			ws, online := m.activeWS()
-			if ws == nil || !online {
+			ws, online, curGen := m.activeWSWithGen()
+			if ws == nil || !online || curGen != gen {
 				return
 			}
 			m.mu.RLock()
@@ -1260,7 +1269,7 @@ func (m *astudioManager) applySessionSyncState(rawParams json.RawMessage) {
 	}
 }
 
-func (m *astudioManager) applySessionFrames(rawParams json.RawMessage) {
+func (m *astudioManager) applySessionFrames(gen uint64, rawParams json.RawMessage) {
 	var p struct {
 		SubscriptionID string                  `json:"subscription_id"`
 		SessionID      string                  `json:"session_id"`
@@ -1272,6 +1281,10 @@ func (m *astudioManager) applySessionFrames(rawParams json.RawMessage) {
 		return
 	}
 	m.mu.Lock()
+	if m.connGen != gen {
+		m.mu.Unlock()
+		return
+	}
 	sc := m.resolveSessionBySubLocked(p.SubscriptionID, p.SessionID)
 	if sc == nil {
 		m.mu.Unlock()
@@ -1287,7 +1300,7 @@ func (m *astudioManager) applySessionFrames(rawParams json.RawMessage) {
 	}
 }
 
-func (m *astudioManager) applySessionEvent(rawParams json.RawMessage) {
+func (m *astudioManager) applySessionEvent(gen uint64, rawParams json.RawMessage) {
 	var p struct {
 		SubscriptionID string `json:"subscription_id"`
 		SessionID      string `json:"session_id"`
@@ -1304,6 +1317,10 @@ func (m *astudioManager) applySessionEvent(rawParams json.RawMessage) {
 	}
 	var refreshID string
 	m.mu.Lock()
+	if m.connGen != gen {
+		m.mu.Unlock()
+		return
+	}
 	sc := m.resolveSessionBySubLocked(p.SubscriptionID, p.SessionID)
 	if sc == nil {
 		m.mu.Unlock()
@@ -1334,8 +1351,8 @@ func (m *astudioManager) applySessionEvent(rawParams json.RawMessage) {
 
 	if refreshID != "" {
 		go func() {
-			ws, online := m.activeWS()
-			if ws == nil || !online {
+			ws, online, curGen := m.activeWSWithGen()
+			if ws == nil || !online || curGen != gen {
 				return
 			}
 			m.mu.RLock()
@@ -2898,7 +2915,7 @@ func registerAStudioRoutes(mux *http.ServeMux, checkAuth func(http.ResponseWrite
 		raw := firstNonEmpty(req.DeviceID, req.RemoteURL)
 		id, changed, err := am.auth.SetTargetDevice(raw, req.Name)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			http.Error(w, sanitizeAStudioErrorText(err.Error()), http.StatusBadRequest)
 			return
 		}
 		am.Reconnect(changed)
@@ -2929,7 +2946,7 @@ func registerAStudioRoutes(mux *http.ServeMux, checkAuth func(http.ResponseWrite
 			return
 		}
 		if err := am.auth.SetDirectBearer(req.BearerToken, req.Target); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			http.Error(w, sanitizeAStudioErrorText(err.Error()), http.StatusBadRequest)
 			return
 		}
 		am.Reconnect(true)
@@ -3108,6 +3125,7 @@ func registerAStudioRoutes(mux *http.ServeMux, checkAuth func(http.ResponseWrite
 			}
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusCreated)
 		resp := map[string]any{
 			"ok":              true,
@@ -3134,7 +3152,7 @@ func registerAStudioRoutes(mux *http.ServeMux, checkAuth func(http.ResponseWrite
 			return
 		}
 		if err := am.auth.Logout(); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			http.Error(w, sanitizeAStudioErrorText(err.Error()), http.StatusInternalServerError)
 			return
 		}
 		am.mu.Lock()
@@ -3142,6 +3160,7 @@ func registerAStudioRoutes(mux *http.ServeMux, checkAuth func(http.ResponseWrite
 		am.mu.Unlock()
 		am.Reconnect(true)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 	})
 

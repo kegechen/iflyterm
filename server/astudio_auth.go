@@ -38,14 +38,15 @@ var (
 	astudioDeviceIDRe     = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 	astudioWechatFDRe     = regexp.MustCompile(`^[A-Za-z0-9]{8}$`)
 	astudioRemoteURLRe    = regexp.MustCompile(`^/r/([A-Za-z0-9_-]{1,64})/?$`)
-	astudioSecretParam    = regexp.MustCompile(`(?i)(authorization|route_token|ssoSessionId|token)=([^&\s"']+)`)
+	astudioSecretParam    = regexp.MustCompile(`(?i)(authorization|route_token|ssoSessionId|sso_sessionid|token)=([^&\s"']+)`)
 	astudioBearerSecretRe = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+`)
+	astudioJWTSecretRe    = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
 )
 
 var errAStudioUnauthorized = errors.New("AStudio credential unauthorized (401)")
 
 // sanitizeAStudioErrorText strips sensitive query parameters (such as authorization JWTs
-// and route_token) and Bearer tokens from any error string before storing or returning it.
+// and route_token), Bearer tokens, and bare JWTs from any error string before storing or returning it.
 func sanitizeAStudioErrorText(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -53,6 +54,7 @@ func sanitizeAStudioErrorText(raw string) string {
 	}
 	s = astudioSecretParam.ReplaceAllString(s, "$1=[REDACTED]")
 	s = astudioBearerSecretRe.ReplaceAllString(s, "Bearer [REDACTED]")
+	s = astudioJWTSecretRe.ReplaceAllString(s, "[REDACTED_JWT]")
 	return s
 }
 
@@ -245,6 +247,9 @@ func parseAStudioDeviceID(raw string) (string, error) {
 		u, err := url.Parse(v)
 		if err != nil {
 			return "", fmt.Errorf("invalid AStudio remote URL: %w", err)
+		}
+		if !strings.EqualFold(u.Scheme, "https") || !strings.EqualFold(u.Hostname(), "astudio.xf-yun.com") {
+			return "", errors.New("AStudio remote URL must use https://astudio.xf-yun.com")
 		}
 		m := astudioRemoteURLRe.FindStringSubmatch(u.Path)
 		if len(m) != 2 {

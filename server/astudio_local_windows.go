@@ -94,22 +94,22 @@ func findLocalAStudioExeWindows() string {
 
 			if loc := strings.TrimSpace(strings.Trim(installLoc, `"`)); loc != "" {
 				cand := filepath.Join(loc, "AStudio.exe")
-				if isExistingRegularFile(cand) {
+				if isSafeLocalWindowsExePath(cand) && isExistingRegularFile(cand) {
 					return cand
 				}
 			}
 			if iconExe := extractWindowsExeFromRegValue(displayIcon); iconExe != "" {
-				if strings.EqualFold(filepath.Base(iconExe), "AStudio.exe") && isExistingRegularFile(iconExe) {
+				if isSafeLocalWindowsExePath(iconExe) && isExistingRegularFile(iconExe) {
 					return iconExe
 				}
 				cand := filepath.Join(filepath.Dir(iconExe), "AStudio.exe")
-				if isExistingRegularFile(cand) {
+				if isSafeLocalWindowsExePath(cand) && isExistingRegularFile(cand) {
 					return cand
 				}
 			}
 			if uninstExe := extractWindowsExeFromRegValue(uninstallStr); uninstExe != "" {
 				cand := filepath.Join(filepath.Dir(uninstExe), "AStudio.exe")
-				if isExistingRegularFile(cand) {
+				if isSafeLocalWindowsExePath(cand) && isExistingRegularFile(cand) {
 					return cand
 				}
 			}
@@ -131,11 +131,11 @@ func findLocalAStudioExeWindows() string {
 		candidates = append(candidates, filepath.Join(pf86, "AStudio", "AStudio.exe"))
 	}
 	for _, cand := range candidates {
-		if isExistingRegularFile(cand) {
+		if isSafeLocalWindowsExePath(cand) && isExistingRegularFile(cand) {
 			return cand
 		}
 	}
-	if p, err := exec.LookPath("AStudio.exe"); err == nil && isExistingRegularFile(p) {
+	if p, err := exec.LookPath("AStudio.exe"); err == nil && isSafeLocalWindowsExePath(p) && isExistingRegularFile(p) {
 		return p
 	}
 	return ""
@@ -143,7 +143,7 @@ func findLocalAStudioExeWindows() string {
 
 func launchLocalAStudioApp(exePath string) error {
 	exePath = strings.TrimSpace(exePath)
-	if !isExistingRegularFile(exePath) || !strings.EqualFold(filepath.Base(exePath), "AStudio.exe") {
+	if !isSafeLocalWindowsExePath(exePath) || !isExistingRegularFile(exePath) {
 		return errors.New("未找到有效的本机 AStudio 可执行程序")
 	}
 	cmd := exec.Command(exePath)

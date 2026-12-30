@@ -1412,3 +1412,54 @@ func TestAStudioLocalEnvDetectionAndLaunchRoute(t *testing.T) {
 		t.Fatalf("expected available=true, local_installed=false, can_launch=false for remote-only binding, got %+v", st3)
 	}
 }
+
+func TestAStudioSafeWindowsPathAndStaleConnGenIsolation(t *testing.T) {
+	// 1. Safe local Windows exe path validation rejects UNC, relative, traversal, and non-AStudio binaries.
+	if !isSafeLocalWindowsExePath(`D:\Program Files\AStudio\AStudio.exe`) ||
+		!isSafeLocalWindowsExePath(`C:/Apps/AStudio/astudio.exe`) {
+		t.Fatal("expected valid drive-letter AStudio.exe paths accepted")
+	}
+	for _, bad := range []string{
+		`\\attacker\share\AStudio.exe`,
+		`//attacker/share/AStudio.exe`,
+		`.\AStudio.exe`,
+		`AStudio.exe`,
+		`C:\Apps\..\AStudio\AStudio.exe`,
+		`C:\Windows\System32\cmd.exe`,
+		``,
+	} {
+		if isSafeLocalWindowsExePath(bad) {
+			t.Fatalf("expected unsafe path rejected: %q", bad)
+		}
+	}
+
+	// 2. Stale WS session.* notifications after Reconnect(true) must NOT resurrect ghost sessions.
+	auth := newAStudioAuthStore(filepath.Join(t.TempDir(), "astudio.json"))
+	mgr := newAStudioManager(auth, nil)
+	mgr.mu.Lock()
+	mgr.connGen = 2
+	mgr.mu.Unlock()
+
+	staleGen := uint64(1)
+	mgr.applySessionSnapshot(staleGen, json.RawMessage(`{"session_id":"ghost-1","snapshot":{}}`))
+	mgr.applySessionSyncState(staleGen, json.RawMessage(`{"session_id":"ghost-2","state":{}}`))
+	mgr.applySessionFrames(staleGen, json.RawMessage(`{"session_id":"ghost-3","message_id":"m1","turn_id":"t1","frames":[{"sequence":1,"event":{"type":"delta","text":"hi"}}]}`))
+	mgr.applySessionEvent(staleGen, json.RawMessage(`{"session_id":"ghost-4","event":{"type":"turn.completed","turn_id":"t1"}}`))
+
+	mgr.mu.RLock()
+	ghostCount := len(mgr.sessions)
+	mgr.mu.RUnlock()
+	if ghostCount != 0 {
+		t.Fatalf("expected 0 ghost sessions from stale connGen notifications, got %d", ghostCount)
+	}
+
+	// 3. Redaction strips sso_sessionid and bare JWTs.
+	sampleJWT := makeTestHS256JWT("uid-leak", time.Now().Unix()-10, time.Now().Unix()+3600)
+	sanitized := sanitizeAStudioErrorText("cookie sso_sessionid=secret123 jwt=" + sampleJWT)
+	if strings.Contains(sanitized, "secret123") || strings.Contains(sanitized, sampleJWT) {
+		t.Fatalf("expected sso_sessionid and bare JWT redacted, got %q", sanitized)
+	}
+	if _, err := parseAStudioDeviceID("http://evil.example.com/r/device-123"); err == nil {
+		t.Fatal("expected non-astudio/non-https URL rejected by parseAStudioDeviceID")
+	}
+}
