@@ -6897,6 +6897,9 @@ func registerAgyChatRoutes(
 	mux.HandleFunc("/api/agy/role", func(w http.ResponseWriter, r *http.Request) {
 		handleAgyRoleHTTP(w, r, checkAuth, mgr, roles, getCachedTitle)
 	})
+	mux.HandleFunc("/api/agy/role/append", func(w http.ResponseWriter, r *http.Request) {
+		handleAgyRoleAppendHTTP(w, r, checkAuth, mgr, roles, getCachedTitle)
+	})
 	registerAgySearchRoute(mux, checkAuth, mgr, getCachedTitle)
 
 	// Fetch chat messages for a conversation with backward pagination (before_seq + limit).

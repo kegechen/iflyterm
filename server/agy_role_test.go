@@ -1002,3 +1002,373 @@ func TestPeerListNoticeAndRoleCLICommands(t *testing.T) {
 		t.Fatalf("role show after clear failed: code=%d stdout=%q stderr=%q", code, out.String(), errBuf.String())
 	}
 }
+
+func TestAgyRoleHasCustomPromptPatchAppendAndStructuredLimitErrors(t *testing.T) {
+	t.Setenv("IFLYTERM_STATE_DIR", t.TempDir())
+	mux := http.NewServeMux()
+	authed := true
+	checkAuth := func(w http.ResponseWriter, r *http.Request) bool {
+		if !authed {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return false
+		}
+		return true
+	}
+	mgr := registerAgyChatRoutes(t.Context(), mux, checkAuth, func(uint32) string { return "" })
+
+	const convID = "abab1111-1111-4111-8111-111111111111"
+
+	// 1. Auth & method checks on /api/agy/role/append.
+	authed = false
+	recUnauth := httptest.NewRecorder()
+	mux.ServeHTTP(recUnauth, httptest.NewRequest(http.MethodPost, "/api/agy/role/append", strings.NewReader(`{"conversation_id":"`+convID+`","text":"hi"}`)))
+	if recUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("append unauth expected 401, got %d", recUnauth.Code)
+	}
+	authed = true
+
+	recGet := httptest.NewRecorder()
+	mux.ServeHTTP(recGet, httptest.NewRequest(http.MethodGet, "/api/agy/role/append", nil))
+	if recGet.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("append GET expected 405, got %d", recGet.Code)
+	}
+
+	// 2. Patch / Append when no role is set returns 409 role_not_set.
+	recPatchUnset := httptest.NewRecorder()
+	mux.ServeHTTP(recPatchUnset, httptest.NewRequest(http.MethodPost, "/api/agy/role",
+		strings.NewReader(`{"conversation_id":"`+convID+`","patch":true,"extra_constraints":"规则1"}`)))
+	if recPatchUnset.Code != http.StatusConflict {
+		t.Fatalf("patch unset role expected 409, got %d: %s", recPatchUnset.Code, recPatchUnset.Body.String())
+	}
+	var unsetResp map[string]any
+	if err := json.Unmarshal(recPatchUnset.Body.Bytes(), &unsetResp); err != nil || unsetResp["code"] != roleErrCodeNotSet {
+		t.Fatalf("unexpected 409 body: %s", recPatchUnset.Body.String())
+	}
+
+	recAppendUnset := httptest.NewRecorder()
+	mux.ServeHTTP(recAppendUnset, httptest.NewRequest(http.MethodPost, "/api/agy/role/append",
+		strings.NewReader(`{"conversation_id":"`+convID+`","text":"规则1"}`)))
+	if recAppendUnset.Code != http.StatusConflict {
+		t.Fatalf("append unset role expected 409, got %d: %s", recAppendUnset.Code, recAppendUnset.Body.String())
+	}
+
+	// 3. Set preset coordinator -> HasCustomPrompt=false; override prompt -> HasCustomPrompt=true & WS sig changes;
+	// patch prompt="" restores preset default -> HasCustomPrompt=false.
+	recSet := httptest.NewRecorder()
+	mux.ServeHTTP(recSet, httptest.NewRequest(http.MethodPost, "/api/agy/role",
+		strings.NewReader(`{"conversation_id":"`+convID+`","role_id":"coordinator","badge":"大总管","color":"indigo","enforcement":"guard_write","extra_constraints":"红线A"}`)))
+	if recSet.Code != http.StatusOK {
+		t.Fatalf("initial set failed: %d %s", recSet.Code, recSet.Body.String())
+	}
+	sum0 := mgr.roles.GetSummary(convID, 0)
+	if sum0 == nil || sum0.HasCustomPrompt {
+		t.Fatalf("default preset must have HasCustomPrompt=false, got %+v", sum0)
+	}
+	sig0 := roleSummarySig(sum0)
+
+	// Patch ONLY prompt -> preserves badge/color/enforcement/extra_constraints and flips HasCustomPrompt=true.
+	recPatchPrompt := httptest.NewRecorder()
+	mux.ServeHTTP(recPatchPrompt, httptest.NewRequest(http.MethodPost, "/api/agy/role",
+		strings.NewReader(`{"conversation_id":"`+convID+`","patch":true,"prompt":"自定义话事人核心职责"}`)))
+	if recPatchPrompt.Code != http.StatusOK {
+		t.Fatalf("patch prompt failed: %d %s", recPatchPrompt.Code, recPatchPrompt.Body.String())
+	}
+	role1, ok := mgr.roles.Get(convID, 0)
+	sum1 := mgr.roles.GetSummary(convID, 0)
+	if !ok || role1.Badge != "大总管" || role1.Color != "indigo" || role1.Enforcement != roleEnforcementGuard ||
+		role1.ExtraConstraints != "红线A" || role1.Prompt != "自定义话事人核心职责" || !sum1.HasCustomPrompt {
+		t.Fatalf("patch prompt clobbered fields or missed HasCustomPrompt: role=%+v sum=%+v", role1, sum1)
+	}
+	if roleSummarySig(sum1) == sig0 {
+		t.Fatalf("roleSummarySig must change when HasCustomPrompt changes")
+	}
+
+	// Patch prompt="" restores default preset prompt and clears HasCustomPrompt.
+	recRestore := httptest.NewRecorder()
+	mux.ServeHTTP(recRestore, httptest.NewRequest(http.MethodPost, "/api/agy/role",
+		strings.NewReader(`{"conversation_id":"`+convID+`","patch":true,"prompt":""}`)))
+	if recRestore.Code != http.StatusOK {
+		t.Fatalf("patch restore default prompt failed: %d %s", recRestore.Code, recRestore.Body.String())
+	}
+	role2, _ := mgr.roles.Get(convID, 0)
+	sum2 := mgr.roles.GetSummary(convID, 0)
+	if sum2.HasCustomPrompt || !strings.Contains(role2.Prompt, "话事人") || role2.Badge != "大总管" || role2.ExtraConstraints != "红线A" {
+		t.Fatalf("restore default prompt failed: role=%+v sum=%+v", role2, sum2)
+	}
+
+	// 4. POST /api/agy/role/append normal + dedupe idempotent + dedupe=false + field=prompt + limit_exceeded.
+	recApp1 := httptest.NewRecorder()
+	mux.ServeHTTP(recApp1, httptest.NewRequest(http.MethodPost, "/api/agy/role/append",
+		strings.NewReader(`{"conversation_id":"`+convID+`","text":"红线B"}`)))
+	if recApp1.Code != http.StatusOK || recApp1.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("append 1 failed: code=%d cc=%q body=%s", recApp1.Code, recApp1.Header().Get("Cache-Control"), recApp1.Body.String())
+	}
+	var app1 roleAppendHTTPResponse
+	if err := json.Unmarshal(recApp1.Body.Bytes(), &app1); err != nil || !app1.OK || app1.Deduped || app1.Field != "extra" || app1.MaxRunes != maxRoleExtraRunes {
+		t.Fatalf("unexpected append 1 resp: %s", recApp1.Body.String())
+	}
+	if app1.Role == nil || app1.Role.ExtraConstraints != "红线A\n红线B" {
+		t.Fatalf("unexpected extra_constraints after append 1: %+v", app1.Role)
+	}
+	revAfterApp1 := app1.Role.Rev
+
+	// Duplicate append with default dedupe=true is idempotent (200, deduped=true, same rev).
+	recAppDup := httptest.NewRecorder()
+	mux.ServeHTTP(recAppDup, httptest.NewRequest(http.MethodPost, "/api/agy/role/append",
+		strings.NewReader(`{"conversation_id":"`+convID+`","text":"红线B"}`)))
+	if recAppDup.Code != http.StatusOK {
+		t.Fatalf("append dedupe failed: %d %s", recAppDup.Code, recAppDup.Body.String())
+	}
+	var appDup roleAppendHTTPResponse
+	if err := json.Unmarshal(recAppDup.Body.Bytes(), &appDup); err != nil || !appDup.Deduped || appDup.Role.Rev != revAfterApp1 {
+		t.Fatalf("expected deduped=true without rev bump, got %s", recAppDup.Body.String())
+	}
+
+	// Overflow on append returns structured 400 role_limit_exceeded with current_content.
+	recAppOver := httptest.NewRecorder()
+	mux.ServeHTTP(recAppOver, httptest.NewRequest(http.MethodPost, "/api/agy/role/append",
+		strings.NewReader(`{"conversation_id":"`+convID+`","text":"`+strings.Repeat("超", 796)+`"}`)))
+	if recAppOver.Code != http.StatusBadRequest {
+		t.Fatalf("append overflow expected 400, got %d: %s", recAppOver.Code, recAppOver.Body.String())
+	}
+	var overResp roleLimitError
+	if err := json.Unmarshal(recAppOver.Body.Bytes(), &overResp); err != nil || overResp.Code != roleErrCodeLimitExceeded ||
+		overResp.Field != "extra" || overResp.MaxRunes != 800 || overResp.CurrentContent != "红线A\n红线B" ||
+		overResp.OverflowRunes <= 0 || !strings.Contains(overResp.Guidance, "iflyterm role set --extra") {
+		t.Fatalf("unexpected structured role_limit_exceeded body: %s", recAppOver.Body.String())
+	}
+
+	// Overflow on POST /api/agy/role patch also returns structured 400 role_limit_exceeded with current_content.
+	recSetOver := httptest.NewRecorder()
+	mux.ServeHTTP(recSetOver, httptest.NewRequest(http.MethodPost, "/api/agy/role",
+		strings.NewReader(`{"conversation_id":"`+convID+`","patch":true,"extra_constraints":"`+strings.Repeat("限", 805)+`"}`)))
+	if recSetOver.Code != http.StatusBadRequest {
+		t.Fatalf("patch overflow expected 400, got %d: %s", recSetOver.Code, recSetOver.Body.String())
+	}
+	var setOver roleLimitError
+	if err := json.Unmarshal(recSetOver.Body.Bytes(), &setOver); err != nil || setOver.Code != roleErrCodeLimitExceeded ||
+		setOver.CurrentContent != "红线A\n红线B" || setOver.OverflowRunes != 5 {
+		t.Fatalf("unexpected patch role_limit_exceeded body: %s", recSetOver.Body.String())
+	}
+
+	// Append to field="prompt" appends onto effective preset prompt and marks HasCustomPrompt=true.
+	recAppPrompt := httptest.NewRecorder()
+	mux.ServeHTTP(recAppPrompt, httptest.NewRequest(http.MethodPost, "/api/agy/role/append",
+		strings.NewReader(`{"conversation_id":"`+convID+`","field":"prompt","text":"补充职责：优先派发独立评审官"}`)))
+	if recAppPrompt.Code != http.StatusOK {
+		t.Fatalf("append prompt failed: %d %s", recAppPrompt.Code, recAppPrompt.Body.String())
+	}
+	var appPrompt roleAppendHTTPResponse
+	if err := json.Unmarshal(recAppPrompt.Body.Bytes(), &appPrompt); err != nil || appPrompt.Field != "prompt" ||
+		appPrompt.MaxRunes != maxRolePromptRunes || appPrompt.Summary == nil || !appPrompt.Summary.HasCustomPrompt ||
+		!strings.Contains(appPrompt.Role.Prompt, "补充职责：优先派发独立评审官") {
+		t.Fatalf("unexpected append prompt resp: %s", recAppPrompt.Body.String())
+	}
+}
+
+func TestRoleCLIAppendGetPatchStdinAncestorAndGuardWriteShellAllow(t *testing.T) {
+	const selfConv = "9999aaaa-1111-4111-8111-111111111111"
+	const selfPID uint32 = 91001
+	stateDir := t.TempDir()
+	store := newAgyRoleStore(filepath.Join(stateDir, "agy-roles.json"))
+
+	// Clear IFLYTERM_WT_PID and ANTIGRAVITY_CONVERSATION_ID to verify ancestor process tree fallback.
+	t.Setenv("IFLYTERM_WT_PID", "")
+	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "")
+	origPIDFn := roleCLIProcessPIDFn
+	origFindAnc := roleCLIFindAncestorWT
+	defer func() {
+		roleCLIProcessPIDFn = origPIDFn
+		roleCLIFindAncestorWT = origFindAnc
+	}()
+	roleCLIProcessPIDFn = func() uint32 { return 91999 }
+	roleCLIFindAncestorWT = func(pid uint32) (uint32, uint32) {
+		if pid == 91999 {
+			return selfPID, 91500
+		}
+		return 0, 0
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/agy/conversations":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tabs": []AgyTabSummary{
+					{
+						WTPID:          selfPID,
+						HasAgy:         true,
+						ConversationID: selfConv,
+						RunState:       "running",
+						Title:          "Self Tab",
+						Role:           store.GetSummary(selfConv, selfPID),
+					},
+				},
+			})
+		case "/api/agy/role":
+			handleAgyRoleHTTP(w, r, nil, nil, store, nil)
+		case "/api/agy/role/append":
+			handleAgyRoleAppendHTTP(w, r, nil, nil, store, nil)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Set coordinator without --target (resolved via ancestor wt_pid).
+	var out, errBuf bytes.Buffer
+	if code := runRoleCLIAgainstURLWithStdin("set", []string{"coordinator", "--badge", "话事人", "--guard"}, srv.URL, "tok", nil, &out, &errBuf); code != 0 {
+		t.Fatalf("role set via ancestor failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	// 2. Append constraint without --target.
+	out.Reset()
+	errBuf.Reset()
+	if code := runRoleCLIAgainstURLWithStdin("append", []string{"严禁直接改业务代码"}, srv.URL, "tok", nil, &out, &errBuf); code != 0 {
+		t.Fatalf("role append failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "ok wt_pid=91001 field=extra runes=9/800 remaining=791") {
+		t.Fatalf("unexpected role append output: %q", out.String())
+	}
+
+	// 3. Duplicate append prints deduped=true.
+	out.Reset()
+	errBuf.Reset()
+	if code := runRoleCLIAgainstURLWithStdin("append", []string{"严禁直接改业务代码"}, srv.URL, "tok", nil, &out, &errBuf); code != 0 {
+		t.Fatalf("role append dedupe failed: code=%d err=%q", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "deduped=true") {
+		t.Fatalf("expected deduped=true in output, got %q", out.String())
+	}
+
+	// 4. Overflow append returns exit 1 and prints structured guidance + current_content to stderr.
+	out.Reset()
+	errBuf.Reset()
+	if code := runRoleCLIAgainstURLWithStdin("append", []string{strings.Repeat("超", 795)}, srv.URL, "tok", nil, &out, &errBuf); code != 1 {
+		t.Fatalf("overflow append expected exit 1, got %d (out=%q err=%q)", code, out.String(), errBuf.String())
+	}
+	errStr := errBuf.String()
+	if !strings.Contains(errStr, "[role_limit_exceeded] 追加失败：field=extra 超出上限") ||
+		!strings.Contains(errStr, "操作指引：") ||
+		!strings.Contains(errStr, "--- current_content (9/800) ---") ||
+		!strings.Contains(errStr, "严禁直接改业务代码") ||
+		!strings.Contains(errStr, "--- end ---") {
+		t.Fatalf("unexpected overflow stderr format: %q", errStr)
+	}
+
+	// 4b. Overflow append with --json exits 1 and echoes raw JSON to stdout.
+	out.Reset()
+	errBuf.Reset()
+	if code := runRoleCLIAgainstURLWithStdin("append", []string{"--json", strings.Repeat("超", 795)}, srv.URL, "tok", nil, &out, &errBuf); code != 1 {
+		t.Fatalf("overflow append --json expected exit 1, got %d", code)
+	}
+	var jsonErr map[string]any
+	if err := json.Unmarshal(out.Bytes(), &jsonErr); err != nil || jsonErr["code"] != roleErrCodeLimitExceeded || jsonErr["current_content"] != "严禁直接改业务代码" {
+		t.Fatalf("overflow append --json expected raw server JSON on stdout, got %q", out.String())
+	}
+
+	// 5. Partial `iflyterm role set --extra -` via stdin updates only extra without wiping badge/guard_write.
+	out.Reset()
+	errBuf.Reset()
+	if code := runRoleCLIAgainstURLWithStdin("set", []string{"--extra", "-"}, srv.URL, "tok", strings.NewReader("精简合并后约束1\n精简合并后约束2"), &out, &errBuf); code != 0 {
+		t.Fatalf("partial role set --extra - failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "role=话事人(coordinator) enforcement=guard_write") {
+		t.Fatalf("partial set clobbered badge or guard_write: %q", out.String())
+	}
+
+	// 6. `iflyterm role get` (alias of show) prints prompt (n/1200) and extra (n/800).
+	out.Reset()
+	errBuf.Reset()
+	if code := runRoleCLIAgainstURLWithStdin("get", nil, srv.URL, "tok", nil, &out, &errBuf); code != 0 {
+		t.Fatalf("role get failed: code=%d err=%q", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "prompt (") || !strings.Contains(out.String(), "/1200):") ||
+		!strings.Contains(out.String(), "extra (17/800)") || !strings.Contains(out.String(), "精简合并后约束1") {
+		t.Fatalf("unexpected role get output: %q", out.String())
+	}
+
+	// 7. Full hook prompt & send-compat prefix include concise self-management guidance.
+	curRole, _ := store.Get(selfConv, 0)
+	if !strings.Contains(buildRoleFullPrompt(curRole), "iflyterm role append") ||
+		!strings.Contains(buildRoleFullPrompt(curRole), "role_limit_exceeded") {
+		t.Fatalf("buildRoleFullPrompt missing self-management guidance")
+	}
+	if !strings.Contains(formatSendCompatRolePrefix(curRole), "iflyterm role append") ||
+		!strings.Contains(formatSendCompatRolePrefix(curRole), "role_limit_exceeded") {
+		t.Fatalf("formatSendCompatRolePrefix missing self-management guidance")
+	}
+
+	// 8. Regression: under guard_write, run_command / Bash invoking `iflyterm role append` MUST be strictly allowed (0-byte stdout).
+	origHookAnc := resolveHookAncestorsFn
+	origHookNonInter := isHookAgentNonInteractiveFn
+	defer func() {
+		resolveHookAncestorsFn = origHookAnc
+		isHookAgentNonInteractiveFn = origHookNonInter
+	}()
+	resolveHookAncestorsFn = func(uint32) (uint32, uint32) { return 0, 0 }
+	isHookAgentNonInteractiveFn = func(string, uint32) bool { return false }
+
+	var agyCmdBuf bytes.Buffer
+	if maybeEnforceHookWriteGuardForDir(&agyCmdBuf, "agy", "PreToolUse", stateDir, selfPID, selfConv, hookStdinInfo{
+		ParsedJSON: true,
+		ToolName:   "run_command",
+	}) || agyCmdBuf.Len() != 0 {
+		t.Fatalf("run_command invoking iflyterm role append must be allowed under guard_write, got %q", agyCmdBuf.String())
+	}
+	var claudeBashBuf bytes.Buffer
+	if maybeEnforceHookWriteGuardForDir(&claudeBashBuf, "claude", "PreToolUse", stateDir, selfPID, selfConv, hookStdinInfo{
+		ParsedJSON: true,
+		ToolName:   "Bash",
+	}) || claudeBashBuf.Len() != 0 {
+		t.Fatalf("Bash invoking iflyterm role append must be allowed under guard_write, got %q", claudeBashBuf.String())
+	}
+
+	// 9. P2 edge cases:
+	// 9a. `role set --extra` missing value MUST error (never hang waiting for stdin);
+	//     `--stdin --extra --json` and `--stdin --extra --target 1234` MUST NOT swallow subsequent flags;
+	//     `--prompt - --extra -` simultaneous stdin MUST error.
+	if _, err := parseRoleSetArgs([]string{"--extra"}); err == nil {
+		t.Fatalf("expected error for bare --extra without value or --stdin")
+	}
+	if _, err := parseRoleSetArgs([]string{"--prompt"}); err == nil {
+		t.Fatalf("expected error for bare --prompt without value or --stdin")
+	}
+	optsStdinOrder, err := parseRoleSetArgs([]string{"--stdin", "--extra", "--json", "--target", "1234"})
+	if err != nil || !optsStdinOrder.UseStdin || optsStdinOrder.StdinField != "extra" || !optsStdinOrder.AsJSON || optsStdinOrder.Target != "1234" {
+		t.Fatalf("unexpected parse for --stdin --extra --json --target 1234: opts=%+v err=%v", optsStdinOrder, err)
+	}
+	if _, err := parseRoleSetArgs([]string{"--prompt", "-", "--extra", "-"}); err == nil {
+		t.Fatalf("expected error when both --prompt - and --extra - request stdin")
+	}
+
+	// 9b. `role append "- 严禁直接修改业务代码"` Markdown bullet MUST NOT be rejected as unknown flag,
+	//     and bare `-` is equivalent to `--stdin`.
+	appBullet, err := parseRoleAppendArgs([]string{"- 严禁直接修改业务代码"})
+	if err != nil || appBullet.UseStdin || appBullet.Text != "- 严禁直接修改业务代码" {
+		t.Fatalf("expected Markdown bullet accepted by role append, opts=%+v err=%v", appBullet, err)
+	}
+	appDash, err := parseRoleAppendArgs([]string{"-"})
+	if err != nil || !appDash.UseStdin {
+		t.Fatalf("expected bare '-' equivalent to --stdin, opts=%+v err=%v", appDash, err)
+	}
+
+	// 9c. Patch switching role_id updates untouched old-preset default name/badge/color to new preset defaults
+	//     while preserving user-customized fields and extra_constraints.
+	const switchConv = "cdcd1111-1111-4111-8111-111111111111"
+	if _, err := store.Set(switchConv, 0, SessionRoleInput{
+		RoleID:           "coordinator",
+		Color:            "indigo", // customized (coordinator default is amber)
+		ExtraConstraints: "保留红线",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	targetRole := "reviewer"
+	switched, err := store.Patch(switchConv, 0, SessionRolePatch{RoleID: &targetRole})
+	if err != nil {
+		t.Fatalf("Patch role_id switch failed: %v", err)
+	}
+	if switched.RoleID != "reviewer" || switched.Name != "独立评审官" || switched.Badge != "评审官" ||
+		switched.Color != "indigo" || switched.ExtraConstraints != "保留红线" {
+		t.Fatalf("unexpected switched role metadata: %+v", switched)
+	}
+}

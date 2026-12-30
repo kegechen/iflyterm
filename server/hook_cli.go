@@ -681,6 +681,8 @@ func buildRoleFullPrompt(role SessionRole) string {
 		b.WriteString("\n附加临时约束：\n")
 		b.WriteString(strings.TrimSpace(role.ExtraConstraints))
 	}
+	b.WriteString("\n")
+	b.WriteString(roleSelfManageGuidance)
 	return b.String()
 }
 

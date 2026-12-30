@@ -216,8 +216,18 @@ function roleSummarySig(r) {
     r.color || '',
     r.enforcement || '',
     r.has_extra_constraints ? '1' : '0',
+    r.has_custom_prompt ? '1' : '0',
     Number(r.rev || 0)
   ].join('|');
+}
+
+function runeCount(str) {
+  return Array.from(String(str || '')).length;
+}
+
+function truncateRunes(str, max) {
+  const chars = Array.from(String(str || ''));
+  return chars.length > max ? chars.slice(0, max).join('') : chars.join('');
 }
 
 function inferCliKey(provider, conversationId = '') {
@@ -3881,6 +3891,7 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
   const hasExistingRole = !!(roleSummary && roleBadgeText(roleSummary));
   const initRoleId = (roleSummary && roleSummary.role_id) || defaultPreset.role_id || 'coordinator';
   const hasExtraHint = !!(roleSummary && roleSummary.has_extra_constraints);
+  const hasCustomPromptHint = !!(roleSummary && roleSummary.has_custom_prompt);
   const state = {
     hasExistingRole,
     roleId: initRoleId,
@@ -3891,7 +3902,8 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
     extraConstraints: '',
     enforcement: (roleSummary && roleSummary.enforcement) || 'prompt_only',
     hasExtraHint,
-    loadingDetail: hasExistingRole && (hasExtraHint || initRoleId === 'custom'),
+    hasCustomPromptHint,
+    loadingDetail: hasExistingRole && (hasExtraHint || hasCustomPromptHint || initRoleId === 'custom'),
     dirtyFields: new Set(),
     saving: false
   };
@@ -3943,13 +3955,15 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
     + '</div>'
     + '</div>'
     + '</div>'
-    + '<div class="field-group" id="rolePresetPromptGroup">'
-    + '<label class="field-label" id="rolePresetPromptLabel">角色默认职责与红线</label>'
-    + '<div class="role-prompt-preview" id="rolePresetPromptPreview"></div>'
+    + '<div class="field-group" id="rolePromptGroup">'
+    + '<div class="role-field-head">'
+    + '<label class="field-label" id="rolePromptLabel" for="rolePromptInput">角色职责与红线</label>'
+    + '<span class="role-field-meta">'
+    + '<button type="button" class="role-clear-mini hidden" id="btnResetRolePrompt">恢复默认</button>'
+    + '<span id="rolePromptCount">0/1200</span>'
+    + '</span>'
     + '</div>'
-    + '<div class="field-group hidden" id="roleCustomPromptGroup">'
-    + '<div class="role-field-head"><label class="field-label" for="roleCustomPromptInput">角色职责与红线</label><span class="role-field-meta" id="rolePromptCount">0/1200</span></div>'
-    + '<textarea class="field-textarea" id="roleCustomPromptInput" maxlength="1200" rows="3" placeholder="描述该会话的核心职责、工作边界与禁止事项..."></textarea>'
+    + '<textarea class="field-textarea role-prompt-textarea" id="rolePromptInput" maxlength="1200" rows="4" placeholder="描述该会话的核心职责、工作边界与禁止事项..."></textarea>'
     + '</div>'
     + '<div class="field-group">'
     + '<div class="role-field-head">'
@@ -3993,12 +4007,10 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
       const badgeInput = $('roleBadgeInput');
       const badgeCount = $('roleBadgeCount');
       const colorDots = $('roleColorDots');
-      const presetPromptGroup = $('rolePresetPromptGroup');
-      const presetPromptLabel = $('rolePresetPromptLabel');
-      const presetPromptPreview = $('rolePresetPromptPreview');
-      const customPromptGroup = $('roleCustomPromptGroup');
-      const customPromptInput = $('roleCustomPromptInput');
+      const promptLabel = $('rolePromptLabel');
+      const promptInput = $('rolePromptInput');
       const promptCount = $('rolePromptCount');
+      const btnResetPrompt = $('btnResetRolePrompt');
       const extraInput = $('roleExtraInput');
       const extraCount = $('roleExtraCount');
       const btnClearExtra = $('btnClearRoleExtra');
@@ -4010,6 +4022,8 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
       const btnSave = $('btnSaveRole');
 
       let activeComposingEl = null;
+      let customPromptDraft = state.roleId === 'custom' ? state.prompt : '';
+      const savedPresetPrompts = new Map();
       const isSameModalOpen = () => openSeq === roleModalOpenSeq && !modalRoot.classList.contains('hidden');
 
       const syncUi = () => {
@@ -4030,25 +4044,21 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
         });
 
         if (activeComposingEl !== badgeInput && badgeInput.value !== state.badge) badgeInput.value = state.badge;
-        badgeCount.textContent = state.badge.length + '/12';
+        badgeCount.textContent = runeCount(state.badge) + '/12';
 
-        presetPromptGroup.classList.toggle('hidden', isCustom);
-        customPromptGroup.classList.toggle('hidden', !isCustom);
-        if (isCustom) {
-          if (activeComposingEl !== customPromptInput && customPromptInput.value !== state.prompt) {
-            customPromptInput.value = state.prompt;
-          }
-          promptCount.textContent = state.prompt.length + '/1200';
-        } else {
-          const pName = curPreset.name || curPreset.badge || state.roleId;
-          presetPromptLabel.textContent = pName + ' · 默认职责与红线';
-          presetPromptPreview.textContent = (state.prompt || curPreset.prompt || '（暂无默认职责描述）').trim();
+        promptLabel.textContent = isCustom ? '角色职责与红线（必填）' : '角色职责与红线';
+        if (activeComposingEl !== promptInput && promptInput.value !== state.prompt) {
+          promptInput.value = state.prompt;
         }
+        promptCount.textContent = runeCount(state.prompt) + '/1200';
+        const defaultPrompt = String((curPreset && curPreset.prompt) || '').trim();
+        const canResetPrompt = !isCustom && state.prompt.trim() !== defaultPrompt;
+        btnResetPrompt.classList.toggle('hidden', !canResetPrompt);
 
         if (activeComposingEl !== extraInput && extraInput.value !== state.extraConstraints) {
           extraInput.value = state.extraConstraints;
         }
-        extraCount.textContent = state.extraConstraints.length + '/800';
+        extraCount.textContent = runeCount(state.extraConstraints) + '/800';
         btnClearExtra.classList.toggle('hidden', !state.extraConstraints.trim());
 
         guardBox.classList.toggle('disabled', !supportsGuard);
@@ -4089,6 +4099,12 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
           const p = findPreset(rid);
           if (!p) return;
           const prevRoleId = state.roleId;
+          if (prevRoleId === p.role_id) return;
+          if (prevRoleId === 'custom') {
+            customPromptDraft = state.prompt;
+          } else if (savedPresetPrompts.has(prevRoleId) || state.dirtyFields.has('prompt')) {
+            savedPresetPrompts.set(prevRoleId, state.prompt);
+          }
           state.dirtyFields.add('roleId');
           state.dirtyFields.add('name');
           state.dirtyFields.add('badge');
@@ -4099,7 +4115,9 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
           state.badge = p.badge || p.name || '';
           state.color = normalizeRoleColor(p.color);
           if (p.role_id === 'custom') {
-            if (prevRoleId !== 'custom') state.prompt = '';
+            state.prompt = customPromptDraft;
+          } else if (savedPresetPrompts.has(p.role_id)) {
+            state.prompt = savedPresetPrompts.get(p.role_id);
           } else {
             state.prompt = p.prompt || '';
           }
@@ -4111,7 +4129,7 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
           }
           syncUi();
           if (p.role_id === 'custom') {
-            customPromptInput.focus();
+            promptInput.focus();
           } else {
             badgeInput.focus();
           }
@@ -4128,17 +4146,20 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
 
       const applyBadgeInput = () => {
         state.dirtyFields.add('badge');
-        state.badge = badgeInput.value.slice(0, 12);
+        state.badge = truncateRunes(badgeInput.value, 12);
         syncUi();
       };
-      const applyCustomPromptInput = () => {
+      const applyPromptInput = () => {
         state.dirtyFields.add('prompt');
-        state.prompt = customPromptInput.value.slice(0, 1200);
+        state.prompt = truncateRunes(promptInput.value, 1200);
+        if (state.roleId === 'custom') {
+          customPromptDraft = state.prompt;
+        }
         syncUi();
       };
       const applyExtraInput = () => {
         state.dirtyFields.add('extraConstraints');
-        state.extraConstraints = extraInput.value.slice(0, 800);
+        state.extraConstraints = truncateRunes(extraInput.value, 800);
         state.hasExtraHint = !!state.extraConstraints.trim();
         syncUi();
       };
@@ -4155,9 +4176,18 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
         };
       };
       bindImeSafeInput(badgeInput, applyBadgeInput);
-      bindImeSafeInput(customPromptInput, applyCustomPromptInput);
+      bindImeSafeInput(promptInput, applyPromptInput);
       bindImeSafeInput(extraInput, applyExtraInput);
 
+      btnResetPrompt.onclick = () => {
+        const curPreset = findPreset(state.roleId);
+        if (!curPreset || curPreset.role_id === 'custom') return;
+        state.prompt = truncateRunes(curPreset.prompt || '', 1200);
+        savedPresetPrompts.delete(curPreset.role_id);
+        state.dirtyFields.add('prompt');
+        syncUi();
+        promptInput.focus();
+      };
       btnClearExtra.onclick = () => {
         state.dirtyFields.add('extraConstraints');
         state.extraConstraints = '';
@@ -4181,11 +4211,11 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
           return;
         }
         const isCustom = state.roleId === 'custom';
-        const promptVal = isCustom ? state.prompt.trim() : (state.prompt || (curPreset && curPreset.prompt) || '');
+        const promptVal = state.prompt.trim();
         const extraVal = state.extraConstraints.trim();
-        if (isCustom && !promptVal) {
-          showToast('自定义角色必须填写角色职责提示词');
-          customPromptInput.focus();
+        if (!promptVal) {
+          showToast('请填写角色职责与红线（内置预设可点恢复默认）');
+          promptInput.focus();
           return;
         }
         const supportsGuard = curPreset ? curPreset.supports_guard_write !== false : true;
@@ -4215,6 +4245,7 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
                 color: normalizeRoleColor(state.color),
                 enforcement,
                 has_extra_constraints: !!extraVal,
+                has_custom_prompt: !isCustom && promptVal !== String((curPreset && curPreset.prompt) || '').trim(),
                 rev: (resp && resp.role && resp.role.rev) || 1
               };
           if (isSameModalOpen()) closeModal();
@@ -4256,7 +4287,7 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
         }
       };
       badgeInput.onkeydown = onKeySave;
-      customPromptInput.onkeydown = onKeySave;
+      promptInput.onkeydown = onKeySave;
       extraInput.onkeydown = onKeySave;
 
       syncUi();
@@ -4268,23 +4299,37 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
         state.hasExistingRole = !!(full && roleBadgeText(full));
         if (full) {
           const matchedPreset = findPreset(full.role_id);
+          const resolvedRoleId = matchedPreset ? matchedPreset.role_id : (full.role_id || 'custom');
+          const resolvedPrompt = truncateRunes(
+            (typeof full.prompt === 'string' && full.prompt.trim())
+              ? full.prompt
+              : ((matchedPreset && matchedPreset.prompt) || ''),
+            1200
+          );
+          if (resolvedRoleId === 'custom') {
+            if (!customPromptDraft) customPromptDraft = resolvedPrompt;
+          } else if (resolvedPrompt && resolvedPrompt.trim() !== String((matchedPreset && matchedPreset.prompt) || '').trim()) {
+            if (!savedPresetPrompts.has(resolvedRoleId)) {
+              savedPresetPrompts.set(resolvedRoleId, resolvedPrompt);
+            }
+          }
           if (!state.dirtyFields.has('roleId')) {
-            state.roleId = matchedPreset ? matchedPreset.role_id : (full.role_id || 'custom');
+            state.roleId = resolvedRoleId;
           }
           if (!state.dirtyFields.has('name')) {
             state.name = full.name || (matchedPreset && matchedPreset.name) || full.badge || '';
           }
           if (!state.dirtyFields.has('badge')) {
-            state.badge = String(full.badge || (matchedPreset && matchedPreset.badge) || '').slice(0, 12);
+            state.badge = truncateRunes(full.badge || (matchedPreset && matchedPreset.badge) || '', 12);
           }
           if (!state.dirtyFields.has('color')) {
             state.color = normalizeRoleColor(full.color || (matchedPreset && matchedPreset.color));
           }
           if (!state.dirtyFields.has('prompt') && !state.dirtyFields.has('roleId')) {
-            state.prompt = String(full.prompt !== undefined ? full.prompt : ((matchedPreset && matchedPreset.prompt) || '')).slice(0, 1200);
+            state.prompt = resolvedPrompt;
           }
           if (!state.dirtyFields.has('extraConstraints')) {
-            state.extraConstraints = String(full.extra_constraints || '').slice(0, 800);
+            state.extraConstraints = truncateRunes(full.extra_constraints || '', 800);
             state.hasExtraHint = !!state.extraConstraints.trim();
           }
           if (!state.dirtyFields.has('enforcement')) {

@@ -20,14 +20,75 @@ import (
 )
 
 const (
-	maxRoleSessions       = 200
-	maxRoleNameRunes      = 24
-	maxRoleBadgeRunes     = 12
-	maxRolePromptRunes    = 1200
-	maxRoleExtraRunes     = 800
-	roleEnforcementPrompt = "prompt_only"
-	roleEnforcementGuard  = "guard_write"
+	maxRoleSessions          = 200
+	maxRoleNameRunes         = 24
+	maxRoleBadgeRunes        = 12
+	maxRolePromptRunes       = 1200
+	maxRoleExtraRunes        = 800
+	roleEnforcementPrompt    = "prompt_only"
+	roleEnforcementGuard     = "guard_write"
+	roleErrCodeNotSet        = "role_not_set"
+	roleErrCodeLimitExceeded = "role_limit_exceeded"
+	roleSelfManageGuidance   = `若用户通过消息要求向你的角色追加或调整约束，可执行 iflyterm role append "<约束>"（或 iflyterm role get / set --extra|--prompt）；若返回 role_limit_exceeded，请根据返回的 current_content 自行精简合并后用 set 更新，或把全部现有约束展示给用户决定取舍。`
 )
+
+var errRoleNotSet = errors.New("当前会话尚未设置角色，请先设置角色后再修改")
+
+// roleLimitError represents a structured 400 error when prompt or extra_constraints exceeds its rune limit.
+type roleLimitError struct {
+	Code           string `json:"code"`
+	Message        string `json:"error"`
+	Field          string `json:"field"`
+	MaxRunes       int    `json:"max_runes"`
+	CurrentRunes   int    `json:"current_runes"`
+	IncomingRunes  int    `json:"incoming_runes"`
+	AttemptedRunes int    `json:"attempted_runes"`
+	OverflowRunes  int    `json:"overflow_runes"`
+	RemainingRunes int    `json:"remaining_runes"`
+	CurrentContent string `json:"current_content"`
+	Guidance       string `json:"guidance"`
+}
+
+func (e *roleLimitError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Message
+}
+
+func newRoleLimitError(field string, maxRunes int, currentContent, incomingText, attemptedContent string) *roleLimitError {
+	curRunes := utf8.RuneCountInString(currentContent)
+	remRunes := maxRunes - curRunes
+	if remRunes < 0 {
+		remRunes = 0
+	}
+	inRunes := utf8.RuneCountInString(incomingText)
+	attRunes := utf8.RuneCountInString(attemptedContent)
+	overflow := attRunes - maxRunes
+	if overflow < 0 {
+		overflow = 0
+	}
+	flagName := "--extra"
+	label := "附加临时约束"
+	if field == "prompt" {
+		flagName = "--prompt"
+		label = "角色提示词"
+	}
+	guidance := fmt.Sprintf("字数超限。请在保留关键红线前提下精简合并现有与新增约束（总长 ≤%d 字），然后执行 `iflyterm role set %s \"<精简后完整内容>\"`（支持 --stdin）覆盖更新；若内容均不可删减，请把 current_content 完整展示给用户由用户决定取舍。", maxRunes, flagName)
+	return &roleLimitError{
+		Code:           roleErrCodeLimitExceeded,
+		Message:        fmt.Sprintf("%s超出字数上限（%d/%d，超出 %d 字）", label, attRunes, maxRunes, overflow),
+		Field:          field,
+		MaxRunes:       maxRunes,
+		CurrentRunes:   curRunes,
+		IncomingRunes:  inRunes,
+		AttemptedRunes: attRunes,
+		OverflowRunes:  overflow,
+		RemainingRunes: remRunes,
+		CurrentContent: currentContent,
+		Guidance:       guidance,
+	}
+}
 
 // RolePreset describes one built-in session role preset (or the custom role template).
 type RolePreset struct {
@@ -61,6 +122,7 @@ type SessionRoleSummary struct {
 	Color               string `json:"color"`
 	Enforcement         string `json:"enforcement"`
 	HasExtraConstraints bool   `json:"has_extra_constraints,omitempty"`
+	HasCustomPrompt     bool   `json:"has_custom_prompt,omitempty"`
 	Rev                 uint64 `json:"rev"`
 }
 
@@ -73,6 +135,27 @@ type SessionRoleInput struct {
 	Prompt           string `json:"prompt"`
 	ExtraConstraints string `json:"extra_constraints"`
 	Enforcement      string `json:"enforcement"`
+}
+
+// SessionRolePatch carries optional pointer fields for partial role updates (`patch: true`).
+type SessionRolePatch struct {
+	RoleID           *string
+	Name             *string
+	Badge            *string
+	Color            *string
+	Prompt           *string
+	ExtraConstraints *string
+	Enforcement      *string
+}
+
+type roleAppendResult struct {
+	Role           SessionRole
+	Summary        SessionRoleSummary
+	Deduped        bool
+	Field          string
+	CurrentRunes   int
+	MaxRunes       int
+	RemainingRunes int
 }
 
 var (
@@ -222,6 +305,12 @@ func effectiveSessionRole(r SessionRole) SessionRole {
 }
 
 func summarizeSessionRole(r SessionRole) SessionRoleSummary {
+	hasCustomPrompt := false
+	if r.RoleID != "" && r.RoleID != "custom" && strings.TrimSpace(r.Prompt) != "" {
+		if preset, ok := lookupRolePreset(r.RoleID); ok && r.Prompt != preset.Prompt {
+			hasCustomPrompt = true
+		}
+	}
 	r = effectiveSessionRole(r)
 	return SessionRoleSummary{
 		RoleID:              r.RoleID,
@@ -230,6 +319,7 @@ func summarizeSessionRole(r SessionRole) SessionRoleSummary {
 		Color:               r.Color,
 		Enforcement:         r.Enforcement,
 		HasExtraConstraints: strings.TrimSpace(r.ExtraConstraints) != "",
+		HasCustomPrompt:     hasCustomPrompt,
 		Rev:                 r.Rev,
 	}
 }
@@ -238,7 +328,7 @@ func roleSummarySig(s *SessionRoleSummary) string {
 	if s == nil {
 		return ""
 	}
-	return fmt.Sprintf("%s|%s|%s|%s|%s|%t|%d", s.RoleID, s.Name, s.Badge, s.Color, s.Enforcement, s.HasExtraConstraints, s.Rev)
+	return fmt.Sprintf("%s|%s|%s|%s|%s|%t|%t|%d", s.RoleID, s.Name, s.Badge, s.Color, s.Enforcement, s.HasExtraConstraints, s.HasCustomPrompt, s.Rev)
 }
 
 func roleSupportsGuardWrite(roleID string) bool {
@@ -249,6 +339,10 @@ func roleSupportsGuardWrite(roleID string) bool {
 // validateAndBuildSessionRole validates and normalizes user role input into a persisted SessionRole
 // (omitting redundant preset default prompts on disk while preserving user overrides).
 func validateAndBuildSessionRole(in SessionRoleInput) (SessionRole, error) {
+	return validateAndBuildSessionRoleWithCurrent(in, "", "")
+}
+
+func validateAndBuildSessionRoleWithCurrent(in SessionRoleInput, curPrompt, curExtra string) (SessionRole, error) {
 	roleID := strings.ToLower(strings.TrimSpace(in.RoleID))
 	preset, ok := lookupRolePreset(roleID)
 	if !ok {
@@ -281,7 +375,7 @@ func validateAndBuildSessionRole(in SessionRoleInput) (SessionRole, error) {
 
 	prompt := sanitizeRoleMultiline(in.Prompt)
 	if utf8.RuneCountInString(prompt) > maxRolePromptRunes {
-		return SessionRole{}, fmt.Errorf("角色提示词过长（最多 %d 字符）", maxRolePromptRunes)
+		return SessionRole{}, newRoleLimitError("prompt", maxRolePromptRunes, curPrompt, prompt, prompt)
 	}
 	if roleID == "custom" {
 		if prompt == "" {
@@ -294,7 +388,7 @@ func validateAndBuildSessionRole(in SessionRoleInput) (SessionRole, error) {
 
 	extra := sanitizeRoleMultiline(in.ExtraConstraints)
 	if utf8.RuneCountInString(extra) > maxRoleExtraRunes {
-		return SessionRole{}, fmt.Errorf("附加临时约束过长（最多 %d 字符）", maxRoleExtraRunes)
+		return SessionRole{}, newRoleLimitError("extra", maxRoleExtraRunes, curExtra, extra, extra)
 	}
 
 	enforcement := strings.ToLower(strings.TrimSpace(in.Enforcement))
@@ -596,18 +690,24 @@ func (s *agyRoleStore) Set(convID string, wtPID uint32, in SessionRoleInput) (Se
 	if key == "" {
 		return SessionRole{}, errors.New("conversation_id or pid required")
 	}
-	built, err := validateAndBuildSessionRole(in)
-	if err != nil {
-		return SessionRole{}, err
-	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if isValidConvID(convID) && wtPID > 0 {
 		s.migratePIDToConvLocked(convID, wtPID)
 	}
+	curPrompt, curExtra := "", ""
+	cur, hasCur := s.roles[key]
+	if hasCur {
+		curPrompt = effectiveSessionRole(cur).Prompt
+		curExtra = cur.ExtraConstraints
+	}
+	built, err := validateAndBuildSessionRoleWithCurrent(in, curPrompt, curExtra)
+	if err != nil {
+		return SessionRole{}, err
+	}
 	s.nextRev++
-	if cur, ok := s.roles[key]; ok && cur.Rev >= s.nextRev {
+	if hasCur && cur.Rev >= s.nextRev {
 		s.nextRev = cur.Rev + 1
 	}
 	built.Rev = s.nextRev
@@ -621,6 +721,241 @@ func (s *agyRoleStore) Set(convID string, wtPID uint32, in SessionRoleInput) (Se
 	}
 	s.persistLocked()
 	return effectiveSessionRole(built), nil
+}
+
+// Patch partially updates only explicitly provided fields on an existing session role.
+// If the session has no role yet and patch.RoleID is empty, returns errRoleNotSet.
+func (s *agyRoleStore) Patch(convID string, wtPID uint32, patch SessionRolePatch) (SessionRole, error) {
+	if s == nil {
+		return SessionRole{}, errors.New("role store unavailable")
+	}
+	key := queueSessionKey(convID, wtPID)
+	if key == "" {
+		return SessionRole{}, errors.New("conversation_id or pid required")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if isValidConvID(convID) && wtPID > 0 {
+		s.migratePIDToConvLocked(convID, wtPID)
+	}
+	cur, hasCur := s.roles[key]
+	var merged SessionRoleInput
+	curPrompt, curExtra := "", ""
+	if !hasCur {
+		if patch.RoleID == nil || strings.TrimSpace(*patch.RoleID) == "" {
+			return SessionRole{}, errRoleNotSet
+		}
+		merged.RoleID = *patch.RoleID
+		if patch.Name != nil {
+			merged.Name = *patch.Name
+		}
+		if patch.Badge != nil {
+			merged.Badge = *patch.Badge
+		}
+		if patch.Color != nil {
+			merged.Color = *patch.Color
+		}
+		if patch.Prompt != nil {
+			merged.Prompt = *patch.Prompt
+		}
+		if patch.ExtraConstraints != nil {
+			merged.ExtraConstraints = *patch.ExtraConstraints
+		}
+		if patch.Enforcement != nil {
+			merged.Enforcement = *patch.Enforcement
+		}
+	} else {
+		curPrompt = effectiveSessionRole(cur).Prompt
+		curExtra = cur.ExtraConstraints
+		merged = SessionRoleInput{
+			RoleID:           cur.RoleID,
+			Name:             cur.Name,
+			Badge:            cur.Badge,
+			Color:            cur.Color,
+			Prompt:           cur.Prompt,
+			ExtraConstraints: cur.ExtraConstraints,
+			Enforcement:      cur.Enforcement,
+		}
+		newRoleID := cur.RoleID
+		if patch.RoleID != nil && strings.TrimSpace(*patch.RoleID) != "" {
+			newRoleID = strings.ToLower(strings.TrimSpace(*patch.RoleID))
+			merged.RoleID = newRoleID
+		}
+		if newRoleID != cur.RoleID {
+			if oldPreset, ok := lookupRolePreset(cur.RoleID); ok {
+				if patch.Name == nil && cur.Name == oldPreset.Name {
+					merged.Name = ""
+				}
+				if patch.Badge == nil && cur.Badge == oldPreset.Badge {
+					merged.Badge = ""
+				}
+				if patch.Color == nil && cur.Color == oldPreset.Color {
+					merged.Color = ""
+				}
+			}
+		}
+		if patch.Name != nil {
+			merged.Name = *patch.Name
+		}
+		if patch.Badge != nil {
+			merged.Badge = *patch.Badge
+		}
+		if patch.Color != nil {
+			merged.Color = *patch.Color
+		}
+		if patch.Prompt != nil {
+			merged.Prompt = *patch.Prompt
+		}
+		if patch.ExtraConstraints != nil {
+			merged.ExtraConstraints = *patch.ExtraConstraints
+		}
+		if patch.Enforcement != nil {
+			merged.Enforcement = *patch.Enforcement
+		}
+	}
+
+	built, err := validateAndBuildSessionRoleWithCurrent(merged, curPrompt, curExtra)
+	if err != nil {
+		return SessionRole{}, err
+	}
+	s.nextRev++
+	if hasCur && cur.Rev >= s.nextRev {
+		s.nextRev = cur.Rev + 1
+	}
+	built.Rev = s.nextRev
+	built.UpdatedAt = time.Now().UnixMilli()
+	s.roles[key] = built
+	if isValidConvID(convID) && wtPID > 0 {
+		if pk := queueSessionKey("", wtPID); pk != "" {
+			delete(s.roles, pk)
+			delete(s.sendCompatInjected, pk)
+		}
+	}
+	s.persistLocked()
+	return effectiveSessionRole(built), nil
+}
+
+func isRoleAppendDuplicate(current, incoming string) bool {
+	if current == "" || incoming == "" {
+		return false
+	}
+	if current == incoming {
+		return true
+	}
+	if !strings.ContainsRune(incoming, '\n') {
+		for _, line := range strings.Split(current, "\n") {
+			if strings.TrimSpace(line) == incoming {
+				return true
+			}
+		}
+		return false
+	}
+	return strings.Contains("\n"+current+"\n", "\n"+incoming+"\n")
+}
+
+// Append atomically appends sanitized text to either `extra` (max 800 runes) or `prompt` (max 1200 runes)
+// of an existing session role, with optional line-level deduplication and structured overflow reporting.
+func (s *agyRoleStore) Append(convID string, wtPID uint32, field, text string, dedupe bool) (roleAppendResult, error) {
+	if s == nil {
+		return roleAppendResult{}, errors.New("role store unavailable")
+	}
+	key := queueSessionKey(convID, wtPID)
+	if key == "" {
+		return roleAppendResult{}, errors.New("conversation_id or pid required")
+	}
+	normField := strings.ToLower(strings.TrimSpace(field))
+	if normField == "" {
+		normField = "extra"
+	}
+	if normField != "extra" && normField != "prompt" {
+		return roleAppendResult{}, fmt.Errorf("无效的 field: %q（可选: extra, prompt）", field)
+	}
+	incoming := sanitizeRoleMultiline(text)
+	if incoming == "" {
+		return roleAppendResult{}, errors.New("追加内容不能为空")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if isValidConvID(convID) && wtPID > 0 {
+		s.migratePIDToConvLocked(convID, wtPID)
+	}
+	cur, ok := s.roles[key]
+	if !ok {
+		return roleAppendResult{}, errRoleNotSet
+	}
+
+	var current string
+	var maxRunes int
+	if normField == "prompt" {
+		current = effectiveSessionRole(cur).Prompt
+		maxRunes = maxRolePromptRunes
+	} else {
+		current = cur.ExtraConstraints
+		maxRunes = maxRoleExtraRunes
+	}
+
+	if dedupe && isRoleAppendDuplicate(current, incoming) {
+		curRunes := utf8.RuneCountInString(current)
+		rem := maxRunes - curRunes
+		if rem < 0 {
+			rem = 0
+		}
+		return roleAppendResult{
+			Role:           effectiveSessionRole(cur),
+			Summary:        summarizeSessionRole(cur),
+			Deduped:        true,
+			Field:          normField,
+			CurrentRunes:   curRunes,
+			MaxRunes:       maxRunes,
+			RemainingRunes: rem,
+		}, nil
+	}
+
+	combined := incoming
+	if current != "" {
+		combined = current + "\n" + incoming
+	}
+	attemptedRunes := utf8.RuneCountInString(combined)
+	if attemptedRunes > maxRunes {
+		return roleAppendResult{}, newRoleLimitError(normField, maxRunes, current, incoming, combined)
+	}
+
+	if normField == "prompt" {
+		if preset, ok := lookupRolePreset(cur.RoleID); ok && cur.RoleID != "custom" && combined == preset.Prompt {
+			cur.Prompt = ""
+		} else {
+			cur.Prompt = combined
+		}
+	} else {
+		cur.ExtraConstraints = combined
+	}
+
+	s.nextRev++
+	if cur.Rev >= s.nextRev {
+		s.nextRev = cur.Rev + 1
+	}
+	cur.Rev = s.nextRev
+	cur.UpdatedAt = time.Now().UnixMilli()
+	s.roles[key] = cur
+	if isValidConvID(convID) && wtPID > 0 {
+		if pk := queueSessionKey("", wtPID); pk != "" {
+			delete(s.roles, pk)
+			delete(s.sendCompatInjected, pk)
+		}
+	}
+	s.persistLocked()
+
+	return roleAppendResult{
+		Role:           effectiveSessionRole(cur),
+		Summary:        summarizeSessionRole(cur),
+		Deduped:        false,
+		Field:          normField,
+		CurrentRunes:   attemptedRunes,
+		MaxRunes:       maxRunes,
+		RemainingRunes: maxRunes - attemptedRunes,
+	}, nil
 }
 
 func (s *agyRoleStore) Clear(convID string, wtPID uint32) bool {
@@ -752,6 +1087,8 @@ func formatSendCompatRolePrefix(role SessionRole) string {
 		b.WriteString("\n附加临时约束：\n")
 		b.WriteString(strings.TrimSpace(role.ExtraConstraints))
 	}
+	b.WriteString("\n")
+	b.WriteString(roleSelfManageGuidance)
 	return b.String()
 }
 
@@ -844,6 +1181,113 @@ func handleAgyRolePresetsHTTP(
 	})
 }
 
+func writeRoleErrorHTTP(w http.ResponseWriter, err error) {
+	if errors.Is(err, errRoleNotSet) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":    false,
+			"code":  roleErrCodeNotSet,
+			"error": err.Error(),
+		})
+		return
+	}
+	var limitErr *roleLimitError
+	if errors.As(err, &limitErr) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":              false,
+			"code":            limitErr.Code,
+			"error":           limitErr.Message,
+			"field":           limitErr.Field,
+			"max_runes":       limitErr.MaxRunes,
+			"current_runes":   limitErr.CurrentRunes,
+			"incoming_runes":  limitErr.IncomingRunes,
+			"attempted_runes": limitErr.AttemptedRunes,
+			"overflow_runes":  limitErr.OverflowRunes,
+			"remaining_runes": limitErr.RemainingRunes,
+			"current_content": limitErr.CurrentContent,
+			"guidance":        limitErr.Guidance,
+		})
+		return
+	}
+	http.Error(w, err.Error(), http.StatusBadRequest)
+}
+
+func handleAgyRoleAppendHTTP(
+	w http.ResponseWriter,
+	r *http.Request,
+	checkAuth func(http.ResponseWriter, *http.Request) bool,
+	mgr *agyManager,
+	roles *agyRoleStore,
+	getCachedTitle func(uint32) string,
+) {
+	if checkAuth != nil && !checkAuth(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
+	var req struct {
+		ConversationID string `json:"conversation_id"`
+		PID            uint32 `json:"pid"`
+		Field          string `json:"field"`
+		Text           string `json:"text"`
+		Dedupe         *bool  `json:"dedupe"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	cid := strings.TrimSpace(req.ConversationID)
+	pid := req.PID
+	if cid != "" && !isValidConvID(cid) {
+		http.Error(w, "invalid conversation_id", http.StatusBadRequest)
+		return
+	}
+	cid, pid = resolveRoleTarget(mgr, cid, pid, getCachedTitle)
+	if !isValidConvID(cid) && pid == 0 {
+		http.Error(w, "conversation_id or pid required", http.StatusBadRequest)
+		return
+	}
+	dedupe := true
+	if req.Dedupe != nil {
+		dedupe = *req.Dedupe
+	}
+	res, err := roles.Append(cid, pid, req.Field, req.Text, dedupe)
+	if err != nil {
+		writeRoleErrorHTTP(w, err)
+		return
+	}
+	if !res.Deduped && mgr != nil {
+		mgr.notify()
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":              true,
+		"deduped":         res.Deduped,
+		"field":           res.Field,
+		"current_runes":   res.CurrentRunes,
+		"max_runes":       res.MaxRunes,
+		"remaining_runes": res.RemainingRunes,
+		"role":            res.Role,
+		"summary":         res.Summary,
+		"conversation_id": cid,
+		"pid":             pid,
+	})
+}
+
 func handleAgyRoleHTTP(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -897,16 +1341,17 @@ func handleAgyRoleHTTP(
 	case http.MethodPost:
 		r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
 		var req struct {
-			ConversationID   string `json:"conversation_id"`
-			PID              uint32 `json:"pid"`
-			Clear            bool   `json:"clear"`
-			RoleID           string `json:"role_id"`
-			Name             string `json:"name"`
-			Badge            string `json:"badge"`
-			Color            string `json:"color"`
-			Prompt           string `json:"prompt"`
-			ExtraConstraints string `json:"extra_constraints"`
-			Enforcement      string `json:"enforcement"`
+			ConversationID   string  `json:"conversation_id"`
+			PID              uint32  `json:"pid"`
+			Clear            bool    `json:"clear"`
+			Patch            bool    `json:"patch"`
+			RoleID           *string `json:"role_id"`
+			Name             *string `json:"name"`
+			Badge            *string `json:"badge"`
+			Color            *string `json:"color"`
+			Prompt           *string `json:"prompt"`
+			ExtraConstraints *string `json:"extra_constraints"`
+			Enforcement      *string `json:"enforcement"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 			var maxErr *http.MaxBytesError
@@ -929,7 +1374,11 @@ func handleAgyRoleHTTP(
 			return
 		}
 
-		if req.Clear || strings.TrimSpace(req.RoleID) == "" {
+		roleIDVal := ""
+		if req.RoleID != nil {
+			roleIDVal = strings.TrimSpace(*req.RoleID)
+		}
+		if req.Clear || (!req.Patch && roleIDVal == "") {
 			roles.Clear(cid, pid)
 			if mgr != nil {
 				mgr.notify()
@@ -946,17 +1395,39 @@ func handleAgyRoleHTTP(
 			return
 		}
 
-		role, err := roles.Set(cid, pid, SessionRoleInput{
-			RoleID:           req.RoleID,
-			Name:             req.Name,
-			Badge:            req.Badge,
-			Color:            req.Color,
-			Prompt:           req.Prompt,
-			ExtraConstraints: req.ExtraConstraints,
-			Enforcement:      req.Enforcement,
-		})
+		var (
+			role SessionRole
+			err  error
+		)
+		if req.Patch {
+			role, err = roles.Patch(cid, pid, SessionRolePatch{
+				RoleID:           req.RoleID,
+				Name:             req.Name,
+				Badge:            req.Badge,
+				Color:            req.Color,
+				Prompt:           req.Prompt,
+				ExtraConstraints: req.ExtraConstraints,
+				Enforcement:      req.Enforcement,
+			})
+		} else {
+			deref := func(p *string) string {
+				if p == nil {
+					return ""
+				}
+				return *p
+			}
+			role, err = roles.Set(cid, pid, SessionRoleInput{
+				RoleID:           roleIDVal,
+				Name:             deref(req.Name),
+				Badge:            deref(req.Badge),
+				Color:            deref(req.Color),
+				Prompt:           deref(req.Prompt),
+				ExtraConstraints: deref(req.ExtraConstraints),
+				Enforcement:      deref(req.Enforcement),
+			})
+		}
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			writeRoleErrorHTTP(w, err)
 			return
 		}
 		if mgr != nil {
@@ -980,6 +1451,11 @@ func handleAgyRoleHTTP(
 
 // --- `iflyterm role` CLI fast-path subcommand ---
 
+var (
+	roleCLIProcessPIDFn   = func() uint32 { return uint32(os.Getpid()) }
+	roleCLIFindAncestorWT = findAncestorWTAndAgentPID
+)
+
 func printRoleCLIUsage(w io.Writer) {
 	if w == nil {
 		w = os.Stdout
@@ -987,29 +1463,64 @@ func printRoleCLIUsage(w io.Writer) {
 	fmt.Fprintln(w, `用法:
   iflyterm role list [--json]
       列出内置会话角色预设（名称、默认徽标、色槽与写保护支持）
-  iflyterm role show [--target <pid|short_id>] [--json]
-      查看当前或指定会话的角色配置
-  iflyterm role set <coordinator|architect|reviewer|engineer|custom> [--name <名>] [--badge <徽标>] [--color <色槽>] [--prompt <提示词>] [--extra <附加约束>] [--guard] [--target <pid|short_id>] [--json]
-      为当前或指定会话设置角色（--guard 开启写代码硬拦截）
+  iflyterm role show|get [--target <pid|short_id>] [--json]
+      查看当前或指定会话的角色配置（含 prompt 与 extra 字数统计）
+  iflyterm role set [<role_id>] [--patch] [--name <名>] [--badge <徽标>] [--color <色槽>] [--prompt <提示词|->] [--extra <附加约束|->] [--stdin [--field extra|prompt]] [--guard|--no-guard] [--target <pid|short_id>] [--json]
+      设置角色或省略 <role_id> 局部更新指定字段（--guard 开启写代码硬拦截，--stdin/- 从标准输入读取）
+  iflyterm role append [--field extra|prompt] [--no-dedupe] [--stdin] [--target <pid|short_id>] [--json] "<约束>"
+      向当前或指定会话的 extra(≤800字) 或 prompt(≤1200字) 原子追加约束（默认按行去重，超限返回 current_content）
   iflyterm role clear [--target <pid|short_id>] [--json]
       清空当前或指定会话的角色限制`)
 }
 
 type roleCLISetOptions struct {
-	RoleID      string
-	Name        string
-	Badge       string
-	Color       string
-	Prompt      string
-	Extra       string
-	Enforcement string
-	Target      string
-	AsJSON      bool
-	ShowHelp    bool
+	RoleID         string
+	HasRoleID      bool
+	Patch          bool
+	Name           string
+	HasName        bool
+	Badge          string
+	HasBadge       bool
+	Color          string
+	HasColor       bool
+	Prompt         string
+	HasPrompt      bool
+	Extra          string
+	HasExtra       bool
+	Enforcement    string
+	HasEnforcement bool
+	UseStdin       bool
+	StdinField     string // "extra" | "prompt"
+	Target         string
+	AsJSON         bool
+	ShowHelp       bool
+}
+
+func isKnownRoleSetFlag(a string) bool {
+	switch a {
+	case "-h", "--help", "--json", "--patch", "--guard", "--no-guard",
+		"--stdin", "--extra-stdin", "--prompt-stdin",
+		"--field", "--name", "--badge", "--color", "--prompt", "--extra", "--target":
+		return true
+	}
+	return false
 }
 
 func parseRoleSetArgs(args []string) (roleCLISetOptions, error) {
 	var opts roleCLISetOptions
+	bindStdinField := func(field string) error {
+		if opts.StdinField != "" && opts.StdinField != field {
+			return errors.New("不能同时从标准输入读取 prompt 和 extra")
+		}
+		opts.UseStdin = true
+		opts.StdinField = field
+		if field == "prompt" {
+			opts.HasPrompt = true
+		} else {
+			opts.HasExtra = true
+		}
+		return nil
+	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch a {
@@ -1018,39 +1529,97 @@ func parseRoleSetArgs(args []string) (roleCLISetOptions, error) {
 			return opts, nil
 		case "--json":
 			opts.AsJSON = true
+		case "--patch":
+			opts.Patch = true
 		case "--guard":
 			opts.Enforcement = roleEnforcementGuard
+			opts.HasEnforcement = true
 		case "--no-guard":
 			opts.Enforcement = roleEnforcementPrompt
+			opts.HasEnforcement = true
+		case "--stdin":
+			opts.UseStdin = true
+		case "--extra-stdin":
+			if err := bindStdinField("extra"); err != nil {
+				return opts, err
+			}
+		case "--prompt-stdin":
+			if err := bindStdinField("prompt"); err != nil {
+				return opts, err
+			}
+		case "--field":
+			if i+1 >= len(args) {
+				return opts, errors.New("--field 缺少参数值（可选: extra, prompt）")
+			}
+			f := strings.ToLower(strings.TrimSpace(args[i+1]))
+			if f != "extra" && f != "prompt" {
+				return opts, fmt.Errorf("无效的 --field 参数: %s（可选: extra, prompt）", args[i+1])
+			}
+			if opts.StdinField != "" && opts.StdinField != f {
+				return opts, errors.New("不能同时从标准输入读取 prompt 和 extra")
+			}
+			opts.StdinField = f
+			i++
 		case "--name":
 			if i+1 >= len(args) {
 				return opts, errors.New("--name 缺少参数值")
 			}
 			opts.Name = args[i+1]
+			opts.HasName = true
 			i++
 		case "--badge":
 			if i+1 >= len(args) {
 				return opts, errors.New("--badge 缺少参数值")
 			}
 			opts.Badge = args[i+1]
+			opts.HasBadge = true
 			i++
 		case "--color":
 			if i+1 >= len(args) {
 				return opts, errors.New("--color 缺少参数值")
 			}
 			opts.Color = args[i+1]
+			opts.HasColor = true
 			i++
 		case "--prompt":
+			if i+1 < len(args) && (args[i+1] == "-" || args[i+1] == "--stdin") {
+				if err := bindStdinField("prompt"); err != nil {
+					return opts, err
+				}
+				i++
+				continue
+			}
+			if opts.UseStdin && (i+1 >= len(args) || isKnownRoleSetFlag(args[i+1])) {
+				if err := bindStdinField("prompt"); err != nil {
+					return opts, err
+				}
+				continue
+			}
 			if i+1 >= len(args) {
-				return opts, errors.New("--prompt 缺少参数值")
+				return opts, errors.New("--prompt 缺少参数值（如需从标准输入读取请传 - 或配合 --stdin）")
 			}
 			opts.Prompt = args[i+1]
+			opts.HasPrompt = true
 			i++
 		case "--extra":
+			if i+1 < len(args) && (args[i+1] == "-" || args[i+1] == "--stdin") {
+				if err := bindStdinField("extra"); err != nil {
+					return opts, err
+				}
+				i++
+				continue
+			}
+			if opts.UseStdin && (i+1 >= len(args) || isKnownRoleSetFlag(args[i+1])) {
+				if err := bindStdinField("extra"); err != nil {
+					return opts, err
+				}
+				continue
+			}
 			if i+1 >= len(args) {
-				return opts, errors.New("--extra 缺少参数值")
+				return opts, errors.New("--extra 缺少参数值（如需从标准输入读取请传 - 或配合 --stdin）")
 			}
 			opts.Extra = args[i+1]
+			opts.HasExtra = true
 			i++
 		case "--target":
 			if i+1 >= len(args) {
@@ -1062,17 +1631,197 @@ func parseRoleSetArgs(args []string) (roleCLISetOptions, error) {
 			if strings.HasPrefix(a, "-") {
 				return opts, fmt.Errorf("未知参数: %s", a)
 			}
-			if opts.RoleID == "" {
+			if !opts.HasRoleID {
 				opts.RoleID = strings.ToLower(strings.TrimSpace(a))
+				opts.HasRoleID = true
 			} else {
 				return opts, fmt.Errorf("多余的位置参数: %s", a)
 			}
 		}
 	}
-	if opts.RoleID == "" {
-		return opts, errors.New("缺少角色类型（可选: coordinator, architect, reviewer, engineer, custom）")
+	if opts.UseStdin {
+		if opts.StdinField == "" {
+			if opts.HasPrompt && !opts.HasExtra {
+				opts.StdinField = "prompt"
+			} else {
+				opts.StdinField = "extra"
+			}
+		}
+		if opts.StdinField == "prompt" {
+			opts.HasPrompt = true
+		} else {
+			opts.HasExtra = true
+		}
+	}
+	hasAnyField := opts.HasName || opts.HasBadge || opts.HasColor || opts.HasPrompt || opts.HasExtra || opts.HasEnforcement
+	if !opts.HasRoleID {
+		if !hasAnyField {
+			return opts, errors.New("缺少角色类型或待更新字段（用法: iflyterm role set [<role_id>] [--extra ...] [--prompt ...]）")
+		}
+		opts.Patch = true
 	}
 	return opts, nil
+}
+
+type roleCLIAppendOptions struct {
+	Field    string
+	Dedupe   bool
+	UseStdin bool
+	Target   string
+	Text     string
+	AsJSON   bool
+	ShowHelp bool
+}
+
+func parseRoleAppendArgs(args []string) (roleCLIAppendOptions, error) {
+	opts := roleCLIAppendOptions{
+		Field:  "extra",
+		Dedupe: true,
+	}
+	var pos []string
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i+1:]...)
+			break
+		}
+		switch a {
+		case "-h", "--help":
+			opts.ShowHelp = true
+			return opts, nil
+		case "--json":
+			opts.AsJSON = true
+		case "--no-dedupe":
+			opts.Dedupe = false
+		case "--stdin", "-":
+			if a == "-" && len(pos) > 0 {
+				pos = append(pos, a)
+			} else {
+				opts.UseStdin = true
+			}
+		case "--field":
+			if i+1 >= len(args) {
+				return opts, errors.New("--field 缺少参数值（可选: extra, prompt）")
+			}
+			f := strings.ToLower(strings.TrimSpace(args[i+1]))
+			if f != "extra" && f != "prompt" {
+				return opts, fmt.Errorf("无效的 --field 参数: %s（可选: extra, prompt）", args[i+1])
+			}
+			opts.Field = f
+			i++
+		case "--target":
+			if i+1 >= len(args) {
+				return opts, errors.New("--target 缺少参数值")
+			}
+			opts.Target = strings.TrimSpace(args[i+1])
+			i++
+		default:
+			if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "- ") && len(pos) == 0 {
+				return opts, fmt.Errorf("未知参数: %s", a)
+			}
+			pos = append(pos, a)
+		}
+		i++
+	}
+	if opts.UseStdin {
+		if len(pos) > 0 {
+			return opts, errors.New("--stdin 不能与位置约束参数同时使用")
+		}
+	} else {
+		if len(pos) == 0 {
+			return opts, errors.New("缺少待追加的约束文本（或请使用 --stdin 从标准输入读取）")
+		}
+		opts.Text = strings.Join(pos, " ")
+	}
+	return opts, nil
+}
+
+type roleHTTPAPIError struct {
+	Action     string
+	StatusCode int
+	RawBody    []byte
+	Code       string
+	Message    string
+	LimitErr   *roleLimitError
+}
+
+func (e *roleHTTPAPIError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Message != "" {
+		return fmt.Sprintf("%s失败: %s", e.Action, e.Message)
+	}
+	return fmt.Sprintf("%s失败: %s", e.Action, strings.TrimSpace(string(e.RawBody)))
+}
+
+func parseRoleHTTPAPIError(action string, statusCode int, raw []byte) error {
+	apiErr := &roleHTTPAPIError{
+		Action:     action,
+		StatusCode: statusCode,
+		RawBody:    bytes.TrimSpace(raw),
+	}
+	var env struct {
+		Code           string `json:"code"`
+		Error          string `json:"error"`
+		Field          string `json:"field"`
+		MaxRunes       int    `json:"max_runes"`
+		CurrentRunes   int    `json:"current_runes"`
+		IncomingRunes  int    `json:"incoming_runes"`
+		AttemptedRunes int    `json:"attempted_runes"`
+		OverflowRunes  int    `json:"overflow_runes"`
+		RemainingRunes int    `json:"remaining_runes"`
+		CurrentContent string `json:"current_content"`
+		Guidance       string `json:"guidance"`
+	}
+	if json.Unmarshal(raw, &env) == nil && (env.Code != "" || env.Error != "") {
+		apiErr.Code = env.Code
+		apiErr.Message = env.Error
+		if env.Code == roleErrCodeLimitExceeded {
+			apiErr.LimitErr = &roleLimitError{
+				Code:           env.Code,
+				Message:        env.Error,
+				Field:          env.Field,
+				MaxRunes:       env.MaxRunes,
+				CurrentRunes:   env.CurrentRunes,
+				IncomingRunes:  env.IncomingRunes,
+				AttemptedRunes: env.AttemptedRunes,
+				OverflowRunes:  env.OverflowRunes,
+				RemainingRunes: env.RemainingRunes,
+				CurrentContent: env.CurrentContent,
+				Guidance:       env.Guidance,
+			}
+		}
+	}
+	return apiErr
+}
+
+func renderRoleCLIError(err error, asJSON bool, actionLabel string, stdout, stderr io.Writer) int {
+	var apiErr *roleHTTPAPIError
+	if errors.As(err, &apiErr) {
+		if asJSON && len(apiErr.RawBody) > 0 && json.Valid(apiErr.RawBody) {
+			_, _ = stdout.Write(append(bytes.TrimRight(apiErr.RawBody, "\r\n"), '\n'))
+			return 1
+		}
+		if le := apiErr.LimitErr; le != nil {
+			fmt.Fprintf(stderr, "[role_limit_exceeded] %s：field=%s 超出上限（%d/%d，超出 %d 字；当前 %d 字，剩余 %d 字，待追加 %d 字）\n",
+				actionLabel, le.Field, le.AttemptedRunes, le.MaxRunes, le.OverflowRunes, le.CurrentRunes, le.RemainingRunes, le.IncomingRunes)
+			fmt.Fprintf(stderr, "操作指引：%s\n", le.Guidance)
+			fmt.Fprintf(stderr, "--- current_content (%d/%d) ---\n", le.CurrentRunes, le.MaxRunes)
+			if le.CurrentContent != "" {
+				fmt.Fprintln(stderr, le.CurrentContent)
+			}
+			fmt.Fprintln(stderr, "--- end ---")
+			return 1
+		}
+		if apiErr.Code != "" && apiErr.Message != "" {
+			fmt.Fprintf(stderr, "[%s] %s\n", apiErr.Code, apiErr.Message)
+			return 1
+		}
+	}
+	fmt.Fprintln(stderr, err.Error())
+	return 1
 }
 
 func fetchSessionRoleHTTP(baseURL, token, convID string, pid uint32, timeout time.Duration) (*SessionRole, error) {
@@ -1103,7 +1852,7 @@ func fetchSessionRoleHTTP(baseURL, token, convID string, pid uint32, timeout tim
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("查询角色失败: %s", strings.TrimSpace(string(raw)))
+		return nil, parseRoleHTTPAPIError("查询角色", resp.StatusCode, raw)
 	}
 	var payload struct {
 		OK   bool         `json:"ok"`
@@ -1141,7 +1890,7 @@ func postSessionRoleHTTP(baseURL, token string, bodyMap map[string]any, timeout 
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("更新角色失败: %s", strings.TrimSpace(string(raw)))
+		return nil, parseRoleHTTPAPIError("更新角色", resp.StatusCode, raw)
 	}
 	var payload struct {
 		OK   bool         `json:"ok"`
@@ -1151,6 +1900,54 @@ func postSessionRoleHTTP(baseURL, token string, bodyMap map[string]any, timeout 
 		return nil, err
 	}
 	return payload.Role, nil
+}
+
+type roleAppendHTTPResponse struct {
+	OK             bool                `json:"ok"`
+	Deduped        bool                `json:"deduped"`
+	Field          string              `json:"field"`
+	CurrentRunes   int                 `json:"current_runes"`
+	MaxRunes       int                 `json:"max_runes"`
+	RemainingRunes int                 `json:"remaining_runes"`
+	Role           *SessionRole        `json:"role"`
+	Summary        *SessionRoleSummary `json:"summary"`
+	ConversationID string              `json:"conversation_id"`
+	PID            uint32              `json:"pid"`
+}
+
+func postSessionRoleAppendHTTP(baseURL, token string, bodyMap map[string]any, timeout time.Duration) (roleAppendHTTPResponse, error) {
+	if timeout <= 0 {
+		timeout = peerHTTPTimeout
+	}
+	rawBody, err := json.Marshal(bodyMap)
+	if err != nil {
+		return roleAppendHTTPResponse{}, err
+	}
+	endpoint := strings.TrimRight(baseURL, "/") + "/api/agy/role/append"
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(rawBody))
+	if err != nil {
+		return roleAppendHTTPResponse{}, err
+	}
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	req.Header.Set(peerClientHeaderKey, peerClientHeaderVal)
+	client := &http.Client{Timeout: timeout, Transport: &http.Transport{Proxy: nil}}
+	resp, err := client.Do(req)
+	if err != nil {
+		return roleAppendHTTPResponse{}, errors.New("无法连接本机 iFlyTerm 守护服务")
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if resp.StatusCode != http.StatusOK {
+		return roleAppendHTTPResponse{}, parseRoleHTTPAPIError("追加约束", resp.StatusCode, raw)
+	}
+	var payload roleAppendHTTPResponse
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return roleAppendHTTPResponse{}, err
+	}
+	return payload, nil
 }
 
 func resolveRoleCLITarget(baseURL, token, targetSelector string, stderr io.Writer) (uint32, string, error) {
@@ -1172,6 +1969,13 @@ func resolveRoleCLITarget(baseURL, token, targetSelector string, stderr io.Write
 		}
 		return target.WTPID, strings.TrimSpace(target.ConversationID), nil
 	}
+	if envWTPID == 0 {
+		if curPID := roleCLIProcessPIDFn(); curPID != 0 {
+			if foundWT, _ := roleCLIFindAncestorWT(curPID); foundWT != 0 {
+				envWTPID = foundWT
+			}
+		}
+	}
 	selfPID, selfConv := resolveSelfIdentity(tabs, envWTPID, envConvID)
 	if selfPID == 0 && !isValidConvID(selfConv) {
 		return 0, "", errors.New("无法识别当前会话，请通过 --target <pid|short_id> 显式指定目标会话")
@@ -1180,10 +1984,14 @@ func resolveRoleCLITarget(baseURL, token, targetSelector string, stderr io.Write
 }
 
 func runRoleCLI(args []string) int {
-	return runRoleCLIWithIO(args, os.Stdout, os.Stderr)
+	return runRoleCLIWithAllIO(args, os.Stdin, os.Stdout, os.Stderr)
 }
 
 func runRoleCLIWithIO(args []string, stdout, stderr io.Writer) int {
+	return runRoleCLIWithAllIO(args, os.Stdin, stdout, stderr)
+}
+
+func runRoleCLIWithAllIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if stdout == nil {
 		stdout = os.Stdout
 	}
@@ -1238,7 +2046,7 @@ func runRoleCLIWithIO(args []string, stdout, stderr io.Writer) int {
 	}
 
 	switch sub {
-	case "show", "clear":
+	case "show", "get", "clear":
 		for _, a := range args[1:] {
 			if a == "-h" || a == "--help" {
 				printRoleCLIUsage(stdout)
@@ -1247,6 +2055,11 @@ func runRoleCLIWithIO(args []string, stdout, stderr io.Writer) int {
 		}
 	case "set":
 		if opts, _ := parseRoleSetArgs(args[1:]); opts.ShowHelp {
+			printRoleCLIUsage(stdout)
+			return 0
+		}
+	case "append":
+		if opts, _ := parseRoleAppendArgs(args[1:]); opts.ShowHelp {
 			printRoleCLIUsage(stdout)
 			return 0
 		}
@@ -1262,10 +2075,14 @@ func runRoleCLIWithIO(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", webInfo.Port)
-	return runRoleCLIAgainstURL(sub, args[1:], baseURL, webInfo.Token, stdout, stderr)
+	return runRoleCLIAgainstURLWithStdin(sub, args[1:], baseURL, webInfo.Token, stdin, stdout, stderr)
 }
 
 func runRoleCLIAgainstURL(sub string, subArgs []string, baseURL, token string, stdout, stderr io.Writer) int {
+	return runRoleCLIAgainstURLWithStdin(sub, subArgs, baseURL, token, os.Stdin, stdout, stderr)
+}
+
+func runRoleCLIAgainstURLWithStdin(sub string, subArgs []string, baseURL, token string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if stdout == nil {
 		stdout = os.Stdout
 	}
@@ -1273,7 +2090,7 @@ func runRoleCLIAgainstURL(sub string, subArgs []string, baseURL, token string, s
 		stderr = os.Stderr
 	}
 	switch sub {
-	case "show":
+	case "show", "get":
 		target := ""
 		asJSON := false
 		for i := 0; i < len(subArgs); i++ {
@@ -1299,8 +2116,7 @@ func runRoleCLIAgainstURL(sub string, subArgs []string, baseURL, token string, s
 		}
 		role, err := fetchSessionRoleHTTP(baseURL, token, cid, pid, peerHTTPTimeout)
 		if err != nil {
-			fmt.Fprintln(stderr, err.Error())
-			return 1
+			return renderRoleCLIError(err, asJSON, "查询失败", stdout, stderr)
 		}
 		if asJSON {
 			enc := json.NewEncoder(stdout)
@@ -1318,8 +2134,11 @@ func runRoleCLIAgainstURL(sub string, subArgs []string, baseURL, token string, s
 		}
 		fmt.Fprintf(stdout, "role=%s(%s)  name=%s  color=%s  enforcement=%s  rev=%d\n",
 			role.Badge, role.RoleID, role.Name, role.Color, role.Enforcement, role.Rev)
+		fmt.Fprintf(stdout, "prompt (%d/%d): %s\n", utf8.RuneCountInString(role.Prompt), maxRolePromptRunes, role.Prompt)
 		if role.ExtraConstraints != "" {
-			fmt.Fprintf(stdout, "extra_constraints=%s\n", role.ExtraConstraints)
+			fmt.Fprintf(stdout, "extra (%d/%d) extra_constraints=%s\n", utf8.RuneCountInString(role.ExtraConstraints), maxRoleExtraRunes, role.ExtraConstraints)
+		} else {
+			fmt.Fprintf(stdout, "extra (0/%d): (空)\n", maxRoleExtraRunes)
 		}
 		return 0
 
@@ -1352,8 +2171,7 @@ func runRoleCLIAgainstURL(sub string, subArgs []string, baseURL, token string, s
 			"conversation_id": cid,
 			"clear":           true,
 		}, peerHTTPTimeout); err != nil {
-			fmt.Fprintln(stderr, err.Error())
-			return 1
+			return renderRoleCLIError(err, asJSON, "清空失败", stdout, stderr)
 		}
 		if asJSON {
 			enc := json.NewEncoder(stdout)
@@ -1379,18 +2197,45 @@ func runRoleCLIAgainstURL(sub string, subArgs []string, baseURL, token string, s
 			fmt.Fprintln(stderr, err.Error())
 			return 2
 		}
-		// Local pre-validation before hitting daemon.
-		if _, verr := validateAndBuildSessionRole(SessionRoleInput{
-			RoleID:           opts.RoleID,
-			Name:             opts.Name,
-			Badge:            opts.Badge,
-			Color:            opts.Color,
-			Prompt:           opts.Prompt,
-			ExtraConstraints: opts.Extra,
-			Enforcement:      opts.Enforcement,
-		}); verr != nil {
-			fmt.Fprintln(stderr, verr.Error())
-			return 2
+		if opts.UseStdin {
+			if stdin == nil {
+				stdin = os.Stdin
+			}
+			buf, rerr := io.ReadAll(io.LimitReader(stdin, 16*1024+1))
+			if rerr != nil {
+				fmt.Fprintf(stderr, "读取标准输入失败: %v\n", rerr)
+				return 1
+			}
+			if len(buf) > 16*1024 {
+				fmt.Fprintln(stderr, "标准输入内容超过上限 (16KB)")
+				return 1
+			}
+			stdinText := string(buf)
+			if opts.StdinField == "prompt" {
+				opts.Prompt = stdinText
+				opts.HasPrompt = true
+			} else {
+				opts.Extra = stdinText
+				opts.HasExtra = true
+			}
+		}
+		// Local pre-validation for non-patch sets (skip limit errors so daemon returns structured current_content).
+		if !opts.Patch {
+			if _, verr := validateAndBuildSessionRole(SessionRoleInput{
+				RoleID:           opts.RoleID,
+				Name:             opts.Name,
+				Badge:            opts.Badge,
+				Color:            opts.Color,
+				Prompt:           opts.Prompt,
+				ExtraConstraints: opts.Extra,
+				Enforcement:      opts.Enforcement,
+			}); verr != nil {
+				var limitErr *roleLimitError
+				if !errors.As(verr, &limitErr) {
+					fmt.Fprintln(stderr, verr.Error())
+					return 2
+				}
+			}
 		}
 		pid, cid, err := resolveRoleCLITarget(baseURL, token, opts.Target, stderr)
 		if err != nil {
@@ -1400,32 +2245,36 @@ func runRoleCLIAgainstURL(sub string, subArgs []string, baseURL, token string, s
 		body := map[string]any{
 			"pid":             pid,
 			"conversation_id": cid,
-			"role_id":         opts.RoleID,
 		}
-		if opts.Name != "" {
+		if opts.Patch {
+			body["patch"] = true
+		}
+		if opts.HasRoleID {
+			body["role_id"] = opts.RoleID
+		}
+		if opts.HasName {
 			body["name"] = opts.Name
 		}
-		if opts.Badge != "" {
+		if opts.HasBadge {
 			body["badge"] = opts.Badge
 		}
-		if opts.Color != "" {
+		if opts.HasColor {
 			body["color"] = opts.Color
 		}
-		if opts.Prompt != "" {
+		if opts.HasPrompt {
 			body["prompt"] = opts.Prompt
 		}
-		if opts.Extra != "" {
+		if opts.HasExtra {
 			body["extra_constraints"] = opts.Extra
 		}
-		if opts.Enforcement != "" {
+		if opts.HasEnforcement {
 			body["enforcement"] = opts.Enforcement
 		}
 		role, err := postSessionRoleHTTP(baseURL, token, body, peerHTTPTimeout)
 		if err != nil {
-			fmt.Fprintln(stderr, err.Error())
-			return 1
+			return renderRoleCLIError(err, opts.AsJSON, "更新失败", stdout, stderr)
 		}
-		if asJSON := opts.AsJSON; asJSON {
+		if opts.AsJSON {
 			enc := json.NewEncoder(stdout)
 			enc.SetIndent("", "  ")
 			_ = enc.Encode(map[string]any{
@@ -1442,6 +2291,69 @@ func runRoleCLIAgainstURL(sub string, subArgs []string, baseURL, token string, s
 		} else {
 			fmt.Fprintf(stdout, "ok wt_pid=%d\n", pid)
 		}
+		return 0
+
+	case "append":
+		opts, err := parseRoleAppendArgs(subArgs)
+		if opts.ShowHelp {
+			printRoleCLIUsage(stdout)
+			return 0
+		}
+		if err != nil {
+			fmt.Fprintln(stderr, err.Error())
+			return 2
+		}
+		text := opts.Text
+		if opts.UseStdin {
+			if stdin == nil {
+				stdin = os.Stdin
+			}
+			buf, rerr := io.ReadAll(io.LimitReader(stdin, 16*1024+1))
+			if rerr != nil {
+				fmt.Fprintf(stderr, "读取标准输入失败: %v\n", rerr)
+				return 1
+			}
+			if len(buf) > 16*1024 {
+				fmt.Fprintln(stderr, "标准输入内容超过上限 (16KB)")
+				return 1
+			}
+			text = string(buf)
+		}
+		if sanitizeRoleMultiline(text) == "" {
+			fmt.Fprintln(stderr, "追加内容不能为空")
+			return 2
+		}
+		pid, cid, err := resolveRoleCLITarget(baseURL, token, opts.Target, stderr)
+		if err != nil {
+			fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		res, err := postSessionRoleAppendHTTP(baseURL, token, map[string]any{
+			"pid":             pid,
+			"conversation_id": cid,
+			"field":           opts.Field,
+			"text":            text,
+			"dedupe":          opts.Dedupe,
+		}, peerHTTPTimeout)
+		if err != nil {
+			return renderRoleCLIError(err, opts.AsJSON, "追加失败", stdout, stderr)
+		}
+		if opts.AsJSON {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(res)
+			return 0
+		}
+		var rev uint64
+		if res.Role != nil {
+			rev = res.Role.Rev
+		}
+		dedupeTag := ""
+		if res.Deduped {
+			dedupeTag = " deduped=true"
+		}
+		fmt.Fprintf(stdout, "ok wt_pid=%d field=%s runes=%d/%d remaining=%d rev=%d%s\n",
+			pid, res.Field, res.CurrentRunes, res.MaxRunes, res.RemainingRunes, rev, dedupeTag)
 		return 0
 	}
 	return 2
