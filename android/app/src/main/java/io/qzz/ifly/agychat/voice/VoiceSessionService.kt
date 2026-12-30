@@ -165,7 +165,18 @@ class VoiceSessionService : Service() {
         val text: String,
         val voiceId: String,
         val audioDeferred: Deferred<ByteArray?>,
-        val activeCall: AtomicReference<Call?>
+        val activeCall: AtomicReference<Call?>,
+        val perf: VoiceTurnPerfTracker? = null
+    )
+
+    private data class UtterancePerfSnapshot(
+        val captureStartMono: Long,
+        val captureEndMono: Long,
+        val asrStartMono: Long,
+        val asrEndMono: Long,
+        val asrCpuMs: Long,
+        val asrFinalizeMs: Long,
+        val commitMono: Long
     )
 
     companion object {
@@ -359,11 +370,67 @@ class VoiceSessionService : Service() {
     @Volatile
     private var navFilterMode: String = VoiceModelPluginStore.NAV_FILTER_SMART
     @Volatile
+    private var perfTraceEnabled: Boolean = false
+    @Volatile
     private var micMutedFlag: Boolean = false
     @Volatile
     private var hangupRequestedByServer: Boolean = false
     @Volatile
     private var hangupServerFarewell: String = ""
+
+    // Privacy-safe E2E performance tracking state (unused / zero-alloc when perfTraceEnabled == false)
+    // Audio-thread-owned utterance counters; cross-thread resets signal via utterancePerfResetPending.
+    private var utteranceCaptureStartMono: Long = 0L
+    private var utteranceCaptureEndMono: Long = 0L
+    private var utteranceAsrStartMono: Long = 0L
+    private var utteranceAsrCpuNs: Long = 0L
+    private val utterancePerfResetPending = AtomicBoolean(false)
+    private val activeTurnPerfRef = AtomicReference<VoiceTurnPerfTracker?>(null)
+    private val pendingPushPerfByTrace = ConcurrentHashMap<String, VoiceTurnPerfTracker>()
+
+    private fun resetUtterancePerfCounters() {
+        utterancePerfResetPending.set(true)
+    }
+
+    private fun putPendingPushPerf(tracker: VoiceTurnPerfTracker) {
+        val nowMono = android.os.SystemClock.elapsedRealtime()
+        val ttlMs = 180_000L
+        val it = pendingPushPerfByTrace.entries.iterator()
+        while (it.hasNext()) {
+            val entry = it.next()
+            if (nowMono - entry.value.createdAtMono > ttlMs) {
+                it.remove()
+                entry.value.markError("push", "push_wait_timeout")
+                entry.value.finishAndReport("timeout")
+            }
+        }
+        while (pendingPushPerfByTrace.size >= 16) {
+            val oldest = pendingPushPerfByTrace.entries.minByOrNull { it.value.createdAtMono } ?: break
+            if (pendingPushPerfByTrace.remove(oldest.key, oldest.value)) {
+                oldest.value.markError("push", "push_queue_evicted")
+                oldest.value.finishAndReport("cancelled")
+            }
+        }
+        pendingPushPerfByTrace[tracker.traceId] = tracker
+    }
+
+    private fun syncPerfToggleWithHostResponse(resp: org.json.JSONObject?, hostTag: io.qzz.ifly.agychat.HostTag) {
+        val localOn = VoiceModelPluginStore.isPerfTraceEnabled(this)
+        val dirty = VoiceModelPluginStore.isPerfTraceDirty(this)
+        val hasServerFlag = resp != null && resp.has("perf_trace_enabled")
+        val serverOn = if (hasServerFlag) resp!!.optBoolean("perf_trace_enabled", false) else null
+        when {
+            dirty || (localOn && serverOn == false) -> {
+                perfTraceEnabled = localOn
+                VoiceTurnPerfTracker.syncConfigAsync(applicationContext, localOn, hostTag)
+            }
+            serverOn != null && serverOn != localOn -> {
+                // Local is clean and server has a newer CLI/MCP toggle (serverOn == true while localOn == false).
+                perfTraceEnabled = serverOn
+                VoiceModelPluginStore.setPerfTraceEnabled(this, serverOn, markDirty = false)
+            }
+        }
+    }
 
     // Natural neural TTS pipeline + system TTS fallback
     private val ttsLock = Any()
@@ -559,6 +626,7 @@ class VoiceSessionService : Service() {
         autoBargeInEnabled = VoiceModelPluginStore.isAutoBargeInEnabled(this)
         bargeInSensitivity = VoiceModelPluginStore.getBargeInSensitivity(this)
         navFilterMode = VoiceModelPluginStore.getNavFilterMode(this)
+        perfTraceEnabled = VoiceModelPluginStore.isPerfTraceEnabled(this)
         initSystemTtsFallback()
         startTtsPlaybackWorker()
     }
@@ -586,6 +654,14 @@ class VoiceSessionService : Service() {
                 autoBargeInEnabled = VoiceModelPluginStore.isAutoBargeInEnabled(this)
                 bargeInSensitivity = VoiceModelPluginStore.getBargeInSensitivity(this)
                 navFilterMode = VoiceModelPluginStore.getNavFilterMode(this)
+                val newPerfOn = VoiceModelPluginStore.isPerfTraceEnabled(this)
+                perfTraceEnabled = newPerfOn
+                if (!newPerfOn) {
+                    activeTurnPerfRef.getAndSet(null)?.discardWithoutReporting()
+                    pendingPushPerfByTrace.values.forEach { it.discardWithoutReporting() }
+                    pendingPushPerfByTrace.clear()
+                    resetUtterancePerfCounters()
+                }
                 val cur = _state.value
                 val identityChanged = cur.assistantName != name ||
                     lastSyncedVoiceId != voiceOpt.id ||
@@ -705,6 +781,7 @@ class VoiceSessionService : Service() {
         autoBargeInEnabled = VoiceModelPluginStore.isAutoBargeInEnabled(this)
         bargeInSensitivity = VoiceModelPluginStore.getBargeInSensitivity(this)
         navFilterMode = VoiceModelPluginStore.getNavFilterMode(this)
+        perfTraceEnabled = VoiceModelPluginStore.isPerfTraceEnabled(this)
         lastVoiceActivityAtMs = System.currentTimeMillis()
 
         val notif = buildNotification("正在连接 $assistantName...")
@@ -720,6 +797,10 @@ class VoiceSessionService : Service() {
                 interruptPlaybackAndUpstream()
                 cancelRevokeCountdown()
                 resetAssistantTurnTracking(clearPendingInterrupted = true)
+                activeTurnPerfRef.getAndSet(null)?.finishAndReport("cancelled")
+                pendingPushPerfByTrace.values.forEach { it.finishAndReport("cancelled") }
+                pendingPushPerfByTrace.clear()
+                resetUtterancePerfCounters()
                 synchronized(pushQueueLock) {
                     pushBroadcastInFlight = false
                     announcedPushKeys.clear()
@@ -744,7 +825,7 @@ class VoiceSessionService : Service() {
                 val startTag = io.qzz.ifly.agychat.HostTag(boundHostId, boundHostEpoch)
                 val engineMode = VoiceModelPluginStore.getEngineMode(this@VoiceSessionService)
                 serviceScope.launch {
-                    runCatching {
+                    val resp = runCatching {
                         app.api.startVoiceSession(
                             voiceSessionId = voiceSessionId,
                             focusWtPid = focusWtPid,
@@ -755,7 +836,8 @@ class VoiceSessionService : Service() {
                             engineMode = engineMode,
                             hostTag = startTag
                         )
-                    }
+                    }.getOrNull()
+                    syncPerfToggleWithHostResponse(resp, startTag)
                     if (_state.value.running && !stopping.get() && !hangingUp.get()) {
                         startVoicePushStream()
                     }
@@ -837,6 +919,7 @@ class VoiceSessionService : Service() {
                         engineMode = engineMode,
                         hostTag = startTag
                     )
+                    syncPerfToggleWithHostResponse(resp, startTag)
                     val bootstrapped = resp.optBoolean("subagent_bootstrapped", false)
                     val respEngine = resp.optString("engine_mode", engineMode).trim()
                     val assignedModel = resp.optString("model", "").trim()
@@ -914,6 +997,7 @@ class VoiceSessionService : Service() {
             publishLiveMicLevel(0f)
             bargeInSpeechFrames = 0
             engine?.resetUtterance()
+            resetUtterancePerfCounters()
             latestPartial = ""
             bufferStartedAtMs = 0L
             val curPhase = _state.value.phase
@@ -939,6 +1023,7 @@ class VoiceSessionService : Service() {
             }
         } else {
             engine?.resetUtterance()
+            resetUtterancePerfCounters()
             latestPartial = ""
             bufferStartedAtMs = 0L
             val curPhase = _state.value.phase
@@ -1149,17 +1234,33 @@ class VoiceSessionService : Service() {
     }
 
     private fun speakMainReplyPush(event: VoiceMainReplyEvent) {
+        val removedPushPerf = if (event.traceId.isNotBlank()) {
+            pendingPushPerfByTrace.remove(event.traceId)
+        } else {
+            null
+        }
         if (hangingUp.get() || stopping.get() || !_state.value.running || audioFocusLost) {
+            removedPushPerf?.finishAndReport("cancelled")
             clearPushBroadcastInFlight()
             return
         }
         val summary = event.spokenSummary.trim()
         if (summary.isEmpty()) {
+            removedPushPerf?.finishAndReport("cancelled")
             clearPushBroadcastInFlight()
             return
         }
         lastVoiceActivityAtMs = System.currentTimeMillis()
         val entryId = "push_${event.messageKey.takeLast(12)}"
+        val pushPerf = if (perfTraceEnabled && removedPushPerf != null) {
+            removedPushPerf.also {
+                it.markPushReceived(summary.length)
+                activeTurnPerfRef.getAndSet(it)?.finishAndReport("interrupted")
+            }
+        } else {
+            removedPushPerf?.discardWithoutReporting()
+            null
+        }
         DiagLogStore.log(
             "Voice",
             "broadcasting main_reply key=${event.messageKey} pid=${event.wtPid} fromDispatch=${event.fromVoiceDispatch} decision=${event.hasDecision} chars=${summary.length}"
@@ -1196,9 +1297,10 @@ class VoiceSessionService : Service() {
         if (tail.isNotEmpty()) chunks.add(tail)
         var enqueuedAny = false
         for (c in chunks) {
-            if (enqueueTtsSentence(c, gen)) enqueuedAny = true
+            if (enqueueTtsSentence(c, gen, perf = pushPerf)) enqueuedAny = true
         }
         if (!enqueuedAny) {
+            pushPerf?.finishAndReport("ok")
             enterListeningAfterTurn()
         }
     }
@@ -1635,6 +1737,8 @@ class VoiceSessionService : Service() {
             if (hangingUp.get() || stopping.get()) return
             val prevPhase = _state.value.phase
             if (prevPhase != Phase.SPEAKING && prevPhase != Phase.THINKING) return
+            activeTurnPerfRef.getAndSet(null)?.finishAndReport("barge_in")
+            resetUtterancePerfCounters()
             DiagLogStore.log(
                 "Voice",
                 "bargeIn source=$source prevPhase=$prevPhase preRollFrames=${preRoll.size} aec=${isHardwareAecActive()}"
@@ -1898,8 +2002,30 @@ class VoiceSessionService : Service() {
 
                     publishLiveMicLevel(normLevel)
 
+                    if (utterancePerfResetPending.getAndSet(false)) {
+                        utteranceCaptureStartMono = 0L
+                        utteranceCaptureEndMono = 0L
+                        utteranceAsrStartMono = 0L
+                        utteranceAsrCpuNs = 0L
+                    }
+                    val feedStartNs = if (perfTraceEnabled) System.nanoTime() else 0L
                     val feed = eng.feedAudio(samples, sampleRate)
                     val now = System.currentTimeMillis()
+                    val textChanged = feed.partialText != latestPartial && feed.partialText.isNotEmpty()
+                    if (perfTraceEnabled) {
+                        val feedCostNs = (System.nanoTime() - feedStartNs).coerceAtLeast(0L)
+                        if (feed.speechDetected || textChanged) {
+                            val nowMono = android.os.SystemClock.elapsedRealtime()
+                            if (utteranceCaptureStartMono == 0L) {
+                                utteranceCaptureStartMono = nowMono
+                                utteranceAsrStartMono = nowMono
+                            }
+                            utteranceCaptureEndMono = nowMono
+                        }
+                        if (feed.speechDetected || feed.partialText.isNotBlank()) {
+                            utteranceAsrCpuNs += feedCostNs
+                        }
+                    }
                     if (feed.speechDetected || feed.partialText.isNotBlank()) {
                         lastVoiceActivityAtMs = now
                     }
@@ -1922,7 +2048,6 @@ class VoiceSessionService : Service() {
                         }
                     }
 
-                    val textChanged = feed.partialText != latestPartial && feed.partialText.isNotEmpty()
                     if (feed.speechDetected || textChanged) {
                         lastSpeechAtMs = now
                         if (bufferStartedAtMs != 0L) {
@@ -1991,7 +2116,30 @@ class VoiceSessionService : Service() {
     private fun commitCurrentUtterance(eng: VoicePluginEngine) {
         if (hangingUp.get() || stopping.get() || micMutedFlag) return
         publishLiveMicLevel(0f)
+        val perfOn = perfTraceEnabled
+        val finalizeStartNs = if (perfOn) System.nanoTime() else 0L
         val finalText = eng.finishAndResetUtterance().ifBlank { latestPartial }.trim()
+        val perfSnap = if (perfOn) {
+            val nowMono = android.os.SystemClock.elapsedRealtime()
+            val finMs = ((System.nanoTime() - finalizeStartNs) / 1_000_000L).coerceAtLeast(0L)
+            val cpuMs = (utteranceAsrCpuNs / 1_000_000L) + finMs
+            val snap = UtterancePerfSnapshot(
+                captureStartMono = utteranceCaptureStartMono,
+                captureEndMono = utteranceCaptureEndMono,
+                asrStartMono = utteranceAsrStartMono,
+                asrEndMono = nowMono,
+                asrCpuMs = cpuMs,
+                asrFinalizeMs = finMs,
+                commitMono = nowMono
+            )
+            utteranceCaptureStartMono = 0L
+            utteranceCaptureEndMono = 0L
+            utteranceAsrStartMono = 0L
+            utteranceAsrCpuNs = 0L
+            snap
+        } else {
+            null
+        }
         latestPartial = ""
         bufferStartedAtMs = 0L
         lastSpeechAtMs = 0L
@@ -2016,6 +2164,7 @@ class VoiceSessionService : Service() {
 
         // Immediate stop-broadcast fast path ("打断" / "别念了" / "停"): stop playback & in-flight SSE cleanly without sending noise to LLM.
         if (VoiceTurnController.matchesStopSpeakingCommand(finalText, assistantName)) {
+            activeTurnPerfRef.getAndSet(null)?.finishAndReport("barge_in")
             interruptPlaybackAndUpstream()
             resetAssistantTurnTracking(clearPendingInterrupted = false)
             updateState {
@@ -2028,9 +2177,15 @@ class VoiceSessionService : Service() {
             return
         }
 
-        // Pure voice dispatch confirmation/cancel whenever a pending draft exists
+        // Pure voice dispatch confirmation/cancel whenever a NON-EXPIRED pending draft exists
         // (no screen tap or short-code memorization required during a voice call!).
-        val pending = _state.value.pendingDispatch
+        val rawPending = _state.value.pendingDispatch
+        val pending = if (rawPending != null && rawPending.expiresAtMs > 0L && System.currentTimeMillis() > rawPending.expiresAtMs) {
+            updateState { it.copy(pendingDispatch = null, revokeCountdownMs = 0L) }
+            null
+        } else {
+            rawPending
+        }
         if (pending != null) {
             if (VoiceTurnController.matchesCancelCommand(finalText)) {
                 appendEntry("user", finalText)
@@ -2079,12 +2234,13 @@ class VoiceSessionService : Service() {
 
         val turnId = "t_" + UUID.randomUUID().toString().replace("-", "").take(10)
         appendEntry("user", finalText)
-        sendTurnToConcierge(finalText, turnId, allowAutoRetry = true)
+        sendTurnToConcierge(finalText, turnId, allowAutoRetry = true, perfSnap = perfSnap)
     }
 
     private fun initiateLocalFastHangup() {
         // Atomically enter HANGING_UP, immediately cancel any 3s dispatch countdown & disable mic/barge-in (P0-4).
         if (!hangingUp.compareAndSet(false, true)) return
+        activeTurnPerfRef.getAndSet(null)?.finishAndReport("hangup")
         cancelRevokeCountdown()
         publishLiveMicLevel(0f)
         interruptPlaybackAndUpstream()
@@ -2130,7 +2286,12 @@ class VoiceSessionService : Service() {
         }
     }
 
-    private fun sendTurnToConcierge(text: String, turnId: String, allowAutoRetry: Boolean) {
+    private fun sendTurnToConcierge(
+        text: String,
+        turnId: String,
+        allowAutoRetry: Boolean,
+        perfSnap: UtterancePerfSnapshot? = null
+    ) {
         publishLiveMicLevel(0f)
         interruptPlaybackAndUpstream()
         sentenceChunker.clear()
@@ -2162,9 +2323,11 @@ class VoiceSessionService : Service() {
             Pair(prevText, prevTid)
         }
         val accumulated = StringBuilder()
-        // Only pure short send imperatives ("发吧" / "发送" / "直接发" / "好的发吧") may auto-confirm
-        // when no pending draft existed yet, preserving P0-1 review for brand-new multi-word requests.
-        val explicitSendByUser = VoiceTurnController.matchesPureVoiceSendCommand(text)
+        // Any unambiguous explicit send command ("确认发送", "没问题，确认发送", "直接发吧", etc.)
+        // immediately executes without asking for confirmation again ONLY when prior assistant context exists.
+        val hasPriorAssistantContext = _state.value.pendingDispatch != null ||
+            _state.value.entries.any { it.role == "assistant" && it.text.isNotBlank() }
+        val explicitSendByUser = hasPriorAssistantContext && VoiceTurnController.hasExplicitVoiceSendCommand(text)
         val autoConfirmedThisTurn = AtomicBoolean(false)
         lastVoiceActivityAtMs = System.currentTimeMillis()
         val speakingHint = when {
@@ -2181,6 +2344,41 @@ class VoiceSessionService : Service() {
         val engineMode = VoiceModelPluginStore.getEngineMode(this)
         val voiceOpt = VoiceModelPluginStore.getTtsVoiceOption(this)
         val boundTag = io.qzz.ifly.agychat.HostTag(boundHostId, boundHostEpoch)
+        val turnPerf = if (perfTraceEnabled) {
+            val routeTag = when (_state.value.audioOutputRoute) {
+                AudioOutputRoute.BLUETOOTH -> "bluetooth"
+                AudioOutputRoute.WIRED -> "headset"
+                AudioOutputRoute.EARPIECE -> "earpiece"
+                AudioOutputRoute.SPEAKER -> "speaker"
+            }
+            VoiceTurnPerfTracker(
+                traceId = VoiceTurnPerfTracker.newTraceId(),
+                turnId = turnId,
+                voiceSessionId = voiceSessionId,
+                engineMode = engineMode,
+                audioRoute = routeTag,
+                hostTag = boundTag,
+                appVersion = DiagLogStore.getVersionLabel(this),
+                deviceLabel = DiagLogStore.getDeviceLabel()
+            ).also { tracker ->
+                if (perfSnap != null) {
+                    tracker.setCaptureAndAsrMetrics(
+                        captureStartMonoMs = perfSnap.captureStartMono,
+                        captureEndMonoMs = perfSnap.captureEndMono,
+                        asrStartMonoMs = perfSnap.asrStartMono,
+                        asrEndMonoMs = perfSnap.asrEndMono,
+                        asrCpuMs = perfSnap.asrCpuMs,
+                        asrFinalizeDurationMs = perfSnap.asrFinalizeMs,
+                        asrCharCount = text.length,
+                        commitMonoMs = perfSnap.commitMono
+                    )
+                }
+                tracker.markNetRequestStart()
+                activeTurnPerfRef.getAndSet(tracker)?.finishAndReport("cancelled")
+            }
+        } else {
+            null
+        }
         activeSseCall = AgyChatApp.instance.api.streamVoiceChat(
             voiceSessionId = voiceSessionId,
             turnId = turnId,
@@ -2193,10 +2391,16 @@ class VoiceSessionService : Service() {
             engineMode = engineMode,
             interruptedPrevSpokenText = interruptedPrev,
             interruptedPrevTurnId = interruptedPrevTurn,
+            traceId = turnPerf?.traceId.orEmpty(),
             hostTag = boundTag,
             listener = object : VoiceChatStreamListener {
+                override fun onFirstResponseByte() {
+                    turnPerf?.markNetFirstByte()
+                }
+
                 override fun onEngineInfo(engineMode: String, model: String, routeSource: String) {
                     if (turnGen != ttsGeneration.get() || stopping.get() || autoConfirmedThisTurn.get()) return
+                    turnPerf?.markEngineInfo(engineMode, model, routeSource)
                     DiagLogStore.log("Voice", "engine=$engineMode model=$model src=$routeSource")
                     val tag = when (engineMode) {
                         VoiceModelPluginStore.ENGINE_DIRECT_MAIN -> "主会话直通"
@@ -2217,6 +2421,7 @@ class VoiceSessionService : Service() {
 
                 override fun onDelta(delta: String) {
                     if (turnGen != ttsGeneration.get() || stopping.get() || autoConfirmedThisTurn.get()) return
+                    turnPerf?.markNetFirstDelta()
                     val isHangingUp = hangingUp.get() || hangupRequestedByServer
                     accumulated.append(delta)
                     upsertAssistantEntry(assistantEntryId, accumulated.toString())
@@ -2225,7 +2430,7 @@ class VoiceSessionService : Service() {
                         var enqueuedAny = false
                         val edgeCap = if (isHangingUp) 1500L else 0L
                         for (s in sentences) {
-                            if (enqueueTtsSentence(s, turnGen, edgeTimeoutMs = edgeCap)) enqueuedAny = true
+                            if (enqueueTtsSentence(s, turnGen, edgeTimeoutMs = edgeCap, perf = turnPerf)) enqueuedAny = true
                         }
                         if (enqueuedAny && turnGen == ttsGeneration.get() && !stopping.get() && !isHangingUp) {
                             val liveHint = if (micMutedFlag) "$assistantName 讲话中（麦已静音）" else speakingHint
@@ -2240,17 +2445,24 @@ class VoiceSessionService : Service() {
                     DiagLogStore.log("Voice", "pending_dispatch id=${draft.dispatchId} pid=${draft.targetWtPid} autoConfirm=$explicitSendByUser")
                     updateState { it.copy(pendingDispatch = draft) }
                     if (explicitSendByUser && autoConfirmedThisTurn.compareAndSet(false, true)) {
+                        turnPerf?.finishAndReport("ok")
+                        turnPerf?.let { activeTurnPerfRef.compareAndSet(it, null) }
                         interruptPlaybackAndUpstream()
                         confirmPendingDispatchNow(enqueueIfBusy = true)
                     }
                 }
 
-                override fun onAutoDispatched(deliveryMode: String, summary: String) {
+                override fun onAutoDispatched(deliveryMode: String, summary: String, reason: String) {
                     if (turnGen != ttsGeneration.get() || stopping.get() || hangingUp.get()) return
                     val modeTag = if (deliveryMode == "queued") "已排入待发队列" else "已直接发给主会话"
-                    val desc = summary.ifBlank { "只读查询指令" }
-                    DiagLogStore.log("Voice", "auto_dispatched mode=$deliveryMode summary=$desc")
-                    appendEntry("system", "⚡ 免确认只读直发（$modeTag）：$desc")
+                    val desc = summary.ifBlank { if (reason == "user_confirmed") "已确认派发任务" else "只读查询指令" }
+                    DiagLogStore.log("Voice", "auto_dispatched reason=$reason mode=$deliveryMode summary=$desc")
+                    val label = if (reason == "user_confirmed") {
+                        "✅ 已确认直发（$modeTag）：$desc"
+                    } else {
+                        "⚡ 免确认只读直发（$modeTag）：$desc"
+                    }
+                    appendEntry("system", label)
                 }
 
                 override fun onHangup(reason: String, farewell: String) {
@@ -2274,20 +2486,22 @@ class VoiceSessionService : Service() {
 
                 override fun onDone(fullText: String, deferredToPush: Boolean) {
                     if (turnGen != ttsGeneration.get() || stopping.get() || autoConfirmedThisTurn.get()) return
+                    turnPerf?.markNetDone(deferredToPush, fullText.length)
                     val isHangingUp = hangingUp.get() || hangupRequestedByServer
                     val tail = sentenceChunker.flush()
                     if (tail.isNotEmpty()) {
                         val enq = enqueueTtsSentence(
                             tail,
                             turnGen,
-                            edgeTimeoutMs = if (isHangingUp) 1500L else 0L
+                            edgeTimeoutMs = if (isHangingUp) 1500L else 0L,
+                            perf = turnPerf
                         )
                         if (enq && turnGen == ttsGeneration.get() && !stopping.get() && !isHangingUp) {
                             val liveHint = if (micMutedFlag) "$assistantName 讲话中（麦已静音）" else speakingHint
                             updateState { it.copy(phase = Phase.SPEAKING, statusHint = liveHint) }
                         }
                     } else if (isHangingUp && accumulated.isEmpty() && hangupServerFarewell.isNotBlank()) {
-                        enqueueTtsSentence(hangupServerFarewell, turnGen, edgeTimeoutMs = 1500L)
+                        enqueueTtsSentence(hangupServerFarewell, turnGen, edgeTimeoutMs = 1500L, perf = turnPerf)
                     }
                     if (fullText.isNotBlank()) {
                         upsertAssistantEntry(assistantEntryId, fullText)
@@ -2303,8 +2517,17 @@ class VoiceSessionService : Service() {
                     }
                     if (allPlaybackDone) {
                         if (isHangingUp) {
+                            turnPerf?.finishAndReport("hangup")
                             stopSessionAndSelf()
                         } else {
+                            if (deferredToPush && turnPerf != null) {
+                                // Direct-main mode (both idle & queued): hold tracker until main_reply push finishes TTS playback.
+                                putPendingPushPerf(turnPerf)
+                                activeTurnPerfRef.compareAndSet(turnPerf, null)
+                            } else {
+                                turnPerf?.finishAndReport("ok")
+                                activeTurnPerfRef.compareAndSet(turnPerf, null)
+                            }
                             val idleHint = if (deferredToPush && fullText.isBlank()) {
                                 if (micMutedFlag) "已发给主会话，回复后自动播报（麦已静音）" else "已发给主会话，回复后自动播报"
                             } else {
@@ -2318,6 +2541,7 @@ class VoiceSessionService : Service() {
                 override fun onError(message: String) {
                     if (turnGen != ttsGeneration.get() || stopping.get() || autoConfirmedThisTurn.get()) return
                     if (hangingUp.get()) {
+                        turnPerf?.finishAndReport("hangup")
                         stopSessionAndSelf()
                         return
                     }
@@ -2327,13 +2551,27 @@ class VoiceSessionService : Service() {
                         accumulated.isEmpty() &&
                         (message.contains("中断") || message.contains("波动"))
                     if (shouldRetry) {
+                        // Discard failed-attempt tracker silently so retry produces a single clean perf record.
+                        turnPerf?.discardWithoutReporting()
+                        turnPerf?.let { activeTurnPerfRef.compareAndSet(it, null) }
                         serviceScope.launch {
                             delay(600)
                             if (_state.value.running && turnGen == ttsGeneration.get()) {
-                                sendTurnToConcierge(text, turnId, allowAutoRetry = false)
+                                sendTurnToConcierge(text, turnId, allowAutoRetry = false, perfSnap = perfSnap)
                             }
                         }
                         return
+                    }
+                    if (turnPerf != null) {
+                        val httpMatch = Regex("HTTP\\s+(\\d{3})", RegexOption.IGNORE_CASE).find(message)
+                        val errKind = when {
+                            httpMatch != null -> "http_${httpMatch.groupValues[1]}"
+                            message.contains("超时") || message.contains("timeout", ignoreCase = true) -> "net_timeout"
+                            else -> "sse_error"
+                        }
+                        turnPerf.markError("network", errKind)
+                        turnPerf.finishAndReport()
+                        activeTurnPerfRef.compareAndSet(turnPerf, null)
                     }
                     appendEntry("system", "请求失败：$message")
                     updateState {
@@ -2407,6 +2645,7 @@ class VoiceSessionService : Service() {
                     enqueueIfBusy = enqueueIfBusy,
                     hostTag = boundTag
                 )
+                if (hangingUp.get() || stopping.get()) return@launch
                 val msg = if (res.deliveryMode == "queued") {
                     "已加入 #${draft.targetShortCode} 的待发队列"
                 } else {
@@ -2428,6 +2667,7 @@ class VoiceSessionService : Service() {
                 }
                 speakQuickPrompt(spokenReceipt)
             } catch (t: Throwable) {
+                if (hangingUp.get() || stopping.get()) return@launch
                 val err = t.message ?: "派发失败"
                 appendEntry("system", "⚠ 派发未完成：$err")
                 updateState {
@@ -2491,13 +2731,20 @@ class VoiceSessionService : Service() {
                     }
                     val playedNeural = if (mp3Bytes != null && mp3Bytes.isNotEmpty()) {
                         DiagLogStore.log("Voice", "playMP3 bytes=${mp3Bytes.size} chars=${item.text.length}")
-                        playMp3BytesSuspending(mp3Bytes, item.gen)
+                        val ok = playMp3BytesSuspending(mp3Bytes, item.gen) {
+                            item.perf?.markPlayStart("edge")
+                        }
+                        if (ok) item.perf?.markPlayEnd()
+                        ok
                     } else {
                         DiagLogStore.log("Voice", "TTS empty/failed, falling back to system TTS chars=${item.text.length}")
                         false
                     }
                     if (!playedNeural && item.gen == ttsGeneration.get() && !stopping.get()) {
+                        item.perf?.markTtsSynthEnd("system", 0)
+                        item.perf?.markPlayStart("system")
                         playSystemTtsFallbackSuspending(item.text, item.gen)
+                        item.perf?.markPlayEnd()
                     }
                 } catch (_: Throwable) {
                     // Best-effort single sentence playback; keep worker loop alive.
@@ -2515,9 +2762,19 @@ class VoiceSessionService : Service() {
                         releaseAudioFocus()
                         if (hangingUp.get() || _state.value.phase == Phase.HANGING_UP) {
                             if (sseTurnDone.get() && !stopping.get()) {
+                                item.perf?.finishAndReport("hangup")
                                 stopSessionAndSelf()
                             }
                         } else if (sseTurnDone.get() && _state.value.phase == Phase.SPEAKING) {
+                            val perfItem = item.perf
+                            if (perfItem != null && perfItem.isDeferredWaitingPush()) {
+                                // Direct-main queued ack finished speaking; hold tracker until main_reply push arrives.
+                                putPendingPushPerf(perfItem)
+                                activeTurnPerfRef.compareAndSet(perfItem, null)
+                            } else {
+                                perfItem?.finishAndReport("ok")
+                                perfItem?.let { activeTurnPerfRef.compareAndSet(it, null) }
+                            }
                             enterListeningAfterTurn()
                         }
                     }
@@ -2526,7 +2783,11 @@ class VoiceSessionService : Service() {
         }
     }
 
-    private suspend fun playMp3BytesSuspending(mp3Bytes: ByteArray, gen: Long): Boolean {
+    private suspend fun playMp3BytesSuspending(
+        mp3Bytes: ByteArray,
+        gen: Long,
+        onActualPlayStart: (() -> Unit)? = null
+    ): Boolean {
         val tmpFile = File(cacheDir, "voice_tts_${gen}_${ttsSeq.incrementAndGet()}.mp3")
         val done = CompletableDeferred<Boolean>()
         var localPlayer: MediaPlayer? = null
@@ -2569,6 +2830,7 @@ class VoiceSessionService : Service() {
                     activePlayerDone = done
                     published = true
                     playbackStartedAtMs = System.currentTimeMillis()
+                    onActualPlayStart?.invoke()
                     mp.start()
                     true
                 }
@@ -2854,6 +3116,7 @@ class VoiceSessionService : Service() {
         }
         publishLivePlaybackLevel(0f)
         engine?.resetUtterance()
+        resetUtterancePerfCounters()
         latestPartial = ""
         bufferStartedAtMs = 0L
         resetAssistantTurnTracking(clearPendingInterrupted = false)
@@ -2880,13 +3143,20 @@ class VoiceSessionService : Service() {
         updateNotification(if (micMutedFlag) "麦已静音 · 持续播报主会话新回复" else "聆听中 · 麦克风收音中")
     }
 
-    private fun enqueueTtsSentence(sentence: String, expectedGen: Long, edgeTimeoutMs: Long = 0L): Boolean {
+    private fun enqueueTtsSentence(
+        sentence: String,
+        expectedGen: Long,
+        edgeTimeoutMs: Long = 0L,
+        perf: VoiceTurnPerfTracker? = null
+    ): Boolean {
         val clean = sentence.trim()
         if (clean.isEmpty() || stopping.get()) return false
         val voiceId = VoiceModelPluginStore.getTtsVoice(this)
         val callRef = AtomicReference<Call?>(null)
+        val traceIdForTts = perf?.traceId.orEmpty()
         synchronized(ttsLock) {
             if (expectedGen != ttsGeneration.get() || stopping.get()) return false
+            perf?.markTtsSynthStart()
             val deferred = serviceScope.async(Dispatchers.IO) {
                 ttsPrefetchSemaphore.withPermit {
                     if (expectedGen != ttsGeneration.get() || stopping.get()) return@withPermit null
@@ -2898,6 +3168,7 @@ class VoiceSessionService : Service() {
                                     text = clean,
                                     voice = voiceId,
                                     rate = "+5%",
+                                    traceId = traceIdForTts,
                                     onCallCreated = { c ->
                                         callRef.set(c)
                                         if (expectedGen != ttsGeneration.get() || stopping.get()) {
@@ -2909,6 +3180,8 @@ class VoiceSessionService : Service() {
                         }
                         if (bytes == null) {
                             runCatching { callRef.get()?.cancel() }
+                        } else {
+                            perf?.markTtsSynthEnd("edge", bytes.size)
                         }
                         return@withPermit bytes
                     }
@@ -2921,6 +3194,7 @@ class VoiceSessionService : Service() {
                                 text = clean,
                                 voice = voiceId,
                                 rate = "+5%",
+                                traceId = traceIdForTts,
                                 onCallCreated = { c ->
                                     callRef.set(c)
                                     if (expectedGen != ttsGeneration.get() || stopping.get()) {
@@ -2931,6 +3205,9 @@ class VoiceSessionService : Service() {
                         }
                         if (res.isSuccess) {
                             val bytes = res.getOrNull()
+                            if (bytes != null && bytes.isNotEmpty()) {
+                                perf?.markTtsSynthEnd("edge", bytes.size)
+                            }
                             DiagLogStore.log("Voice", "TTS ok try=$attempt ${bytes?.size ?: 0}B in ${System.currentTimeMillis() - t0}ms")
                             return@withPermit bytes
                         }
@@ -2938,10 +3215,12 @@ class VoiceSessionService : Service() {
                         DiagLogStore.log("Voice", "TTS err try=$attempt: ${lastErr?.message?.take(100)}")
                         if (attempt < 2) delay(300L)
                     }
+                    // Recoverable fallback to system TTS: do not poison turn status with error_stage;
+                    // tts_provider="system"/"mixed" captures the fallback cleanly.
                     null
                 }
             }
-            val item = TtsQueueItem(expectedGen, clean, voiceId, deferred, callRef)
+            val item = TtsQueueItem(expectedGen, clean, voiceId, deferred, callRef, perf)
             inFlightTtsItems.add(item)
             ttsPendingUtterances.incrementAndGet()
             ttsChannel.trySend(item)
@@ -3256,6 +3535,9 @@ class VoiceSessionService : Service() {
     private fun stopSessionAndSelf() {
         if (!stopping.compareAndSet(false, true)) return
         hangingUp.set(true)
+        activeTurnPerfRef.getAndSet(null)?.finishAndReport("hangup")
+        pendingPushPerfByTrace.values.forEach { it.finishAndReport("hangup") }
+        pendingPushPerfByTrace.clear()
         micMutedFlag = false
         hangupWatchdogJob?.cancel()
         hangupWatchdogJob = null

@@ -79,6 +79,26 @@ object DiagSyncAgent {
         onHostSwitched(app?.getActiveHostId().orEmpty(), app?.currentHostEpoch() ?: 0L)
     }
 
+    /**
+     * Sends a privacy-safe voice E2E performance record over the existing live /ws/diag/agent channel.
+     * Returns false when not connected to the target host so caller can fall back to HTTP POST.
+     */
+    fun sendVoicePerfReport(perfPayload: JSONObject, hostTag: HostTag): Boolean {
+        val targetWs = synchronized(stateLock) {
+            if (connected && ws != null && boundHostId == hostTag.hostId && boundEpoch == hostTag.epoch) {
+                ws
+            } else {
+                null
+            }
+        } ?: return false
+        val frame = JSONObject().apply {
+            put("type", "voice_perf")
+            put("device", DiagLogStore.getDeviceLabel())
+            put("perf", perfPayload)
+        }
+        return runCatching { targetWs.send(frame.toString()) }.getOrDefault(false)
+    }
+
     fun ensureConnected(context: Context, reason: String = "reachable") {
         if (backgroundPaused) return
         val appCtx = context.applicationContext

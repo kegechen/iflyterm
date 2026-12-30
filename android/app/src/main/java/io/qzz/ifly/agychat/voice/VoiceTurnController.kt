@@ -53,16 +53,15 @@ object VoiceTurnController {
         "(?:当前道路限速|您已超速|已超速请减速|区间测速|前方有?(?:测速|违章拍照|闯红灯拍照|压线拍照|电子眼|监控|礼让行人|拥堵|缓行|事故|施工)|已为您重新规划路线|您已偏航|全程约?\\d+|到达目的地附近|本次导航结束|导航已结束|请沿当前道路继续行驶|准备(?:左转|右转|掉头|靠右|靠左)|保持(?:直行|靠左|靠右)行驶|通过(?:红绿灯|路口|环岛)|驶入(?:主路|辅路|隧道|高速|高架|匝道))"
     )
 
-    // Explicit short send commands (matched after stripping optional polite lead-ins like "好的/行/嗯/那就").
-    // Deliberately excludes bare filler words ("嗯/好/好的/行") to prevent accidental triggers.
-    private val STRICT_SHORT_CONFIRM_REGEX = Regex(
-        "^(?:发吧|发送(?:吧)?|发了|发出去(?:吧)?|发过去(?:吧)?|派发(?:吧)?|执行(?:吧)?|发吧发吧|确认发送|确认派发|确认执行|直接发(?:吧)?|帮我发(?:吧)?|发给电脑(?:吧)?|发给他(?:吧)?|发给它(?:吧)?)$"
-    )
-
-    private val NATURAL_CONFIRM_PHRASES = listOf(
-        "确认派发", "确认发送", "确认执行", "发过去", "发出去", "发给电脑", "交给电脑",
-        "发给主会话", "发给他", "发给它", "直接发", "马上发", "立刻发", "现在发",
-        "可以发", "就这样发", "就这么发", "开始执行", "派发吧", "发送吧", "执行吧", "帮我发"
+    // Canonical explicit send commands — IDENTICAL to server/voice_concierge.go:isExplicitVoiceSendConfirmation
+    // to prevent client/server confirmation drift.
+    private val CANONICAL_EXPLICIT_SEND_CMDS = listOf(
+        "直接发过去吧", "直接发出去吧", "直接发过去", "直接发出去",
+        "确认发送吧", "确认派发吧", "确认发送", "确认派发", "直接发送", "发送出去",
+        "发出去吧", "发过去吧", "直接发吧", "立刻发送", "马上发送", "现在发送",
+        "立刻发吧", "马上发吧", "现在发吧",
+        "发出去", "发过去", "直接发", "立刻发", "马上发", "现在发",
+        "发送吧", "派发吧", "发送", "派发", "发吧"
     )
 
     private val MANUAL_SEND_TAILS = listOf("发吧", "就这样发", "发送吧", "你觉得呢", "你说呢")
@@ -112,59 +111,111 @@ object VoiceTurnController {
         return if (looksIncomplete(partialText, hasPendingDispatch)) clamped + INCOMPLETE_EXTENSION_MS else clamped
     }
 
-    private val NEGATION_GUARDS = listOf(
-        "不发", "不想", "不要", "别", "暂不", "先不", "还没", "不是",
-        "不了", "不出", "不动", "不行", "不好", "不对", "不用", "没",
-        "等会", "稍等", "再发", "改一下", "改一改", "修改", "补充", "加上", "换成"
+    private val ALLOWED_CONFIRM_IDIOMS = listOf(
+        "不用再问我了", "不用再问了", "不用再问", "不用问我了", "不用问了",
+        "别再问我了", "别再问了", "别再问", "别问我了", "别问了",
+        "不要再问我了", "不要再问了", "不要再问",
+        "没问题", "没毛病", "可以的", "好的", "好吧", "行吧", "行了",
+        "那就", "那先", "嗯嗯", "赶紧", "麻烦", "嗯", "行", "好", "那", "请", "就"
     )
 
-    private val QUESTION_GUARDS = listOf("吗", "么", "呢", "?", "？")
+    // Pre-strip hard guards: questions (including ASR without '?'), conditions, deferrals,
+    // modifications, resets, cancellations, and direct negations.
+    // Must mirror server/voice_concierge.go:isExplicitVoiceSendConfirmation identically.
+    private val QUESTION_GUARDS = listOf(
+        "吗", "么", "呢", "?", "？",
+        "是否", "能不能", "可不可以", "行不行", "要不要",
+        "发了吗", "发了没", "没有", "啥", "什么", "怎么", "为什么"
+    )
 
-    /**
-     * Strict pure send command matcher (only short unambiguous send imperatives with optional
-     * polite lead-ins, e.g. "发吧", "好的发吧", "发送", "直接发", "发过去吧").
-     * Safe to use as an explicit user send intent even when no pending draft was pre-created.
-     */
-    fun matchesPureVoiceSendCommand(spoken: String): Boolean {
-        val raw = spoken.trim()
-        if (raw.isEmpty()) return false
-        if (QUESTION_GUARDS.any { raw.contains(it) }) return false
-        val normSpoken = normalizeForMatch(raw)
-        if (normSpoken.length < 2 || normSpoken.length > 12) return false
-        if (matchesCancelCommand(raw)) return false
-        if (NEGATION_GUARDS.any { normSpoken.contains(it) }) return false
+    private val PRE_STRIP_HARD_GUARDS = listOf(
+        // Conditional
+        "如果", "要是", "假如", "倘若", "万一", "前提", "条件",
+        // Deferral / wait
+        "等等", "等一下", "等下", "等会", "等会儿", "稍等", "稍后", "一会儿再", "回头再", "晚点再", "先等",
+        "wait", "later", "hold",
+        // Modification / addition / review / reset / cancel
+        "修改", "改一下", "改一改", "先改", "再改", "重新改", "补充", "加上", "换成", "重写", "调整",
+        "先看", "看看再", "删", "清空", "清除", "重置", "取消", "算了", "中止", "停止",
+        "reset", "clear", "cancel", "stop", "abort", "don't", "dont", "do not",
+        // Direct negations (distinct from allowed "没问题"/"不用再问*"/"别再问*")
+        "不是", "没确认", "未确认", "我没说", "没说", "没让",
+        "暂时不", "暂不", "先不", "不想", "不发", "不行", "不对", "不能", "不可",
+        "还没", "还未", "不用发", "不用直接", "不要发", "不要直接", "别发", "别直接"
+    )
 
-        if (STRICT_SHORT_CONFIRM_REGEX.matches(normSpoken)) return true
-        for (lead in listOf("好的", "好吧", "行了", "行吧", "可以", "那先", "那就", "嗯", "行", "好", "那")) {
-            if (normSpoken.startsWith(lead) && normSpoken.length > lead.length) {
-                val stripped = normSpoken.removePrefix(lead)
-                if (STRICT_SHORT_CONFIRM_REGEX.matches(stripped)) return true
-            }
-        }
+    private val POST_STRIP_NEGATION_GUARDS = listOf("不要", "别", "不用", "没", "不")
+
+    private fun failsPreStripConfirmGuards(raw: String): Boolean {
+        val lower = raw.lowercase(Locale.US)
+        if (QUESTION_GUARDS.any { lower.contains(it) }) return true
+        if (PRE_STRIP_HARD_GUARDS.any { lower.contains(it) }) return true
+        if (lower.contains("not ") || lower.startsWith("no ") || lower == "no") return true
         return false
     }
 
+    private fun stripAllowedConfirmIdioms(normSpoken: String): String {
+        var s = normSpoken
+        for (idiom in ALLOWED_CONFIRM_IDIOMS) {
+            if (s.contains(idiom)) {
+                s = s.replace(idiom, "")
+            }
+        }
+        return s
+    }
+
+    /**
+     * Explicit voice send command matcher — identical rules to server/voice_concierge.go:
+     * requires short utterance (<= 24 chars), zero question/negation/condition/deferral/modification/reset
+     * words, and 100% consumption by 1..3 repetitions of canonical explicit send commands.
+     */
+    fun hasExplicitVoiceSendCommand(spoken: String): Boolean {
+        val raw = spoken.trim()
+        if (raw.isEmpty() || raw.length > 24) return false
+        if (failsPreStripConfirmGuards(raw)) return false
+        val normSpoken = stripAllowedConfirmIdioms(normalizeForMatch(raw))
+        if (normSpoken.isEmpty()) return false
+        if (POST_STRIP_NEGATION_GUARDS.any { normSpoken.contains(it) }) return false
+
+        var rem = normSpoken
+        var matchedCount = 0
+        while (rem.isNotEmpty() && matchedCount < 3) {
+            val cmd = CANONICAL_EXPLICIT_SEND_CMDS.firstOrNull { rem.startsWith(it) }
+            if (cmd != null) {
+                rem = rem.removePrefix(cmd)
+                matchedCount++
+            } else {
+                val stripped = rem.trimStart('吧', '啊', '呀', '啦', '了')
+                if (stripped.length < rem.length && matchedCount > 0) {
+                    rem = stripped
+                } else {
+                    return false
+                }
+            }
+        }
+        return rem.isEmpty() && matchedCount > 0
+    }
+
+    /**
+     * Strict pure send command matcher (alias of canonical explicit send command matcher).
+     */
+    fun matchesPureVoiceSendCommand(spoken: String): Boolean = hasExplicitVoiceSendCommand(spoken)
+
     /**
      * Natural hands-free voice confirmation when a pending dispatch draft is ALREADY displayed/announced:
-     * Supports both pure short send commands and short confirmation phrases while rejecting bare
-     * fillers ("嗯/好/好的/行"), questions ("现在发吗"), and negative/revision phrases.
+     * Supports both explicit send commands and concise pending confirmations ("发" / "好的发")
+     * while rejecting bare fillers ("嗯/好/好的/行"), questions, conditions, modifications, and negations.
      */
     fun matchesNaturalVoiceDispatchConfirm(spoken: String): Boolean {
         val raw = spoken.trim()
-        if (raw.isEmpty()) return false
-        if (QUESTION_GUARDS.any { raw.contains(it) }) return false
-        if (matchesPureVoiceSendCommand(raw)) return true
-        val normSpoken = normalizeForMatch(raw)
-        if (normSpoken.isEmpty() || normSpoken.length > 18) return false
-        if (matchesCancelCommand(raw)) return false
-        if (NEGATION_GUARDS.any { normSpoken.contains(it) }) return false
-        // When a draft is ALREADY pending ("准备好了，要发吗"), accept concise "发" / "好的发" / "嗯发".
-        if (normSpoken == "发") return true
-        for (lead in listOf("好的", "好吧", "行了", "行吧", "可以", "那就", "嗯", "行", "好", "那")) {
-            if (normSpoken == lead + "发") return true
-        }
-        if (normSpoken.length < 2) return false
-        return NATURAL_CONFIRM_PHRASES.any { normSpoken.contains(it) }
+        if (raw.isEmpty() || raw.length > 24) return false
+        if (failsPreStripConfirmGuards(raw)) return false
+        if (hasExplicitVoiceSendCommand(raw)) return true
+        val normSpoken = stripAllowedConfirmIdioms(normalizeForMatch(raw))
+        if (normSpoken.isEmpty()) return false
+        if (POST_STRIP_NEGATION_GUARDS.any { normSpoken.contains(it) }) return false
+        // When a draft is ALREADY pending ("准备好了，要发吗"), accept concise "发" / "发了" / "确认执行".
+        return normSpoken == "发" || normSpoken == "发了" || normSpoken == "确认执行"
     }
 
     /**
@@ -173,15 +224,12 @@ object VoiceTurnController {
      */
     fun matchesSingleCharPendingConfirm(spoken: String): Boolean {
         val raw = spoken.trim()
-        if (raw.isEmpty() || QUESTION_GUARDS.any { raw.contains(it) }) return false
-        val normSpoken = normalizeForMatch(raw)
-        if (normSpoken.isEmpty() || normSpoken.length > 6) return false
-        if (matchesCancelCommand(raw) || NEGATION_GUARDS.any { normSpoken.contains(it) }) return false
-        if (normSpoken == "发") return true
-        for (lead in listOf("好的", "好吧", "行了", "行吧", "可以", "那就", "嗯", "行", "好", "那")) {
-            if (normSpoken == lead + "发") return true
-        }
-        return false
+        if (raw.isEmpty() || raw.length > 8) return false
+        if (failsPreStripConfirmGuards(raw)) return false
+        val normSpoken = stripAllowedConfirmIdioms(normalizeForMatch(raw))
+        if (normSpoken.isEmpty()) return false
+        if (POST_STRIP_NEGATION_GUARDS.any { normSpoken.contains(it) }) return false
+        return normSpoken == "发"
     }
 
     /**

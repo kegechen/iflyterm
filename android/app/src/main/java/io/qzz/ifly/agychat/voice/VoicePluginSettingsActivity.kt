@@ -68,6 +68,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     private lateinit var valEouSilence: TextView
     private lateinit var valBargeIn: TextView
     private lateinit var valNavFilter: TextView
+    private lateinit var valPerfTrace: TextView
     private lateinit var valMirrorHost: TextView
     private lateinit var valEngineMode: TextView
     private lateinit var valPcRoute: TextView
@@ -359,6 +360,12 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         val (navRow, navVal) = buildSettingRow("驾驶防干扰", "智能过滤导航（推荐）") { showNavFilterSheet() }
         valNavFilter = navVal
         group.addView(navRow)
+        group.addView(insetDivider())
+
+        // Row 6: End-to-end voice performance trace toggle (zero overhead when off)
+        val (perfRow, perfVal) = buildSettingRow("性能耗时埋点", "已关闭（零开销）") { showPerfTraceSheet() }
+        valPerfTrace = perfVal
+        group.addView(perfRow)
 
         return group
     }
@@ -536,6 +543,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         valEouSilence.text = String.format(Locale.US, "%.1f 秒", silenceSec)
         valBargeIn.text = VoiceModelPluginStore.getBargeInSummary(this)
         valNavFilter.text = VoiceModelPluginStore.getNavFilterSummary(this)
+        valPerfTrace.text = VoiceModelPluginStore.getPerfTraceSummary(this)
 
         valMirrorHost.text = VoiceModelPluginStore.getMirrorListSummary(this)
         valEngineMode.text = VoiceModelPluginStore.getEngineModeShortLabel(this)
@@ -730,6 +738,22 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
             res.onSuccess { st ->
                 cachedPcStatus = st
                 pcStatusError = ""
+                // Sync PC CLI/MCP perf toggle with local store unless user has an unsynced offline toggle.
+                if (VoiceModelPluginStore.isPerfTraceDirty(this@VoicePluginSettingsActivity)) {
+                    val localOn = VoiceModelPluginStore.isPerfTraceEnabled(this@VoicePluginSettingsActivity)
+                    VoiceTurnPerfTracker.syncConfigAsync(applicationContext, localOn)
+                } else if (st.perfTraceEnabled != null &&
+                    st.perfTraceEnabled != VoiceModelPluginStore.isPerfTraceEnabled(this@VoicePluginSettingsActivity)
+                ) {
+                    VoiceModelPluginStore.setPerfTraceEnabled(
+                        this@VoicePluginSettingsActivity,
+                        st.perfTraceEnabled,
+                        markDirty = false
+                    )
+                    if (VoiceSessionService.isRunning()) {
+                        VoiceSessionService.sendCommand(this@VoicePluginSettingsActivity, VoiceSessionService.ACTION_REFRESH_PREFS)
+                    }
+                }
                 if (showToast) {
                     Toast.makeText(this@VoicePluginSettingsActivity, "状态已刷新", Toast.LENGTH_SHORT).show()
                 }
@@ -880,6 +904,41 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                             Toast.makeText(
                                 this,
                                 "说话自动打断：${VoiceModelPluginStore.getBargeInSummary(this)}",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    )
+                }
+            )
+        }
+    }
+
+    private fun showPerfTraceSheet() {
+        val enabled = VoiceModelPluginStore.isPerfTraceEnabled(this)
+        val choices = listOf(
+            true to ("开启全链路耗时埋点" to "按 trace_id 串起收音、ASR、网络、服务端与 TTS 播报耗时，脱敏不含语音与正文"),
+            false to ("关闭（默认 · 零开销）" to "不采集、不上报任何性能指标，不影响通话延迟")
+        )
+        showTrackedSheet {
+            ThemeHelper.showActionSheet(
+                context = this,
+                title = "语音性能耗时埋点",
+                subtitle = "通过现有诊断通道自动汇聚落盘，可在电脑端执行 iflyterm voice perf report 分析瓶颈",
+                options = choices.map { (on, pair) ->
+                    val selected = enabled == on
+                    ThemeHelper.SheetAction(
+                        title = if (selected) "✓ ${pair.first}" else pair.first,
+                        subtitle = pair.second,
+                        onClick = {
+                            VoiceModelPluginStore.setPerfTraceEnabled(this, on, markDirty = true)
+                            if (VoiceSessionService.isRunning()) {
+                                VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
+                            }
+                            refreshUi()
+                            VoiceTurnPerfTracker.syncConfigAsync(applicationContext, on)
+                            Toast.makeText(
+                                this,
+                                if (on) "已开启语音性能埋点" else "已关闭语音性能埋点（零开销）",
                                 Toast.LENGTH_SHORT
                             ).show()
                         }

@@ -66,6 +66,8 @@ object VoiceModelPluginStore {
     private const val KEY_AUTO_BARGE_IN_ENABLED = "auto_barge_in_enabled"
     private const val KEY_BARGE_IN_SENSITIVITY = "barge_in_sensitivity"
     private const val KEY_NAV_FILTER_MODE = "nav_filter_mode"
+    private const val KEY_PERF_TRACE_ENABLED = "voice_perf_trace_enabled"
+    private const val KEY_PERF_TRACE_DIRTY = "voice_perf_trace_dirty"
 
     const val DEFAULT_ASSISTANT_NAME = "9527"
     const val DEFAULT_TTS_VOICE = "zh-CN-XiaoxiaoNeural"
@@ -386,6 +388,29 @@ object VoiceModelPluginStore {
     fun setPrivacyAccepted(context: Context, accepted: Boolean) {
         prefs(context).edit().putBoolean(KEY_PRIVACY_ACCEPTED, accepted).apply()
     }
+
+    fun isPerfTraceEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_PERF_TRACE_ENABLED, false)
+
+    fun setPerfTraceEnabled(context: Context, enabled: Boolean, markDirty: Boolean = false) {
+        prefs(context).edit()
+            .putBoolean(KEY_PERF_TRACE_ENABLED, enabled)
+            .putBoolean(KEY_PERF_TRACE_DIRTY, markDirty)
+            .apply()
+    }
+
+    fun isPerfTraceDirty(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_PERF_TRACE_DIRTY, false)
+
+    fun clearPerfTraceDirty(context: Context, expectedEnabled: Boolean? = null) {
+        if (expectedEnabled != null && isPerfTraceEnabled(context) != expectedEnabled) {
+            return
+        }
+        prefs(context).edit().putBoolean(KEY_PERF_TRACE_DIRTY, false).apply()
+    }
+
+    fun getPerfTraceSummary(context: Context): String =
+        if (isPerfTraceEnabled(context)) "已开启（仅记录耗时）" else "已关闭（零开销）"
 
     fun normalizeMirrorUrl(raw: String): String {
         val clean = raw.trim()

@@ -45,7 +45,8 @@ data class VoiceConciergeStatus(
     val noKey: Boolean,
     val activeSessions: Int,
     val routeMode: String = "",
-    val routeSource: String = ""
+    val routeSource: String = "",
+    val perfTraceEnabled: Boolean? = null
 )
 
 data class VoiceAgentProfileInfo(
@@ -84,6 +85,7 @@ data class VoiceConfirmResult(
 
 data class VoiceMainReplyEvent(
     val messageKey: String,
+    val traceId: String = "",
     val wtPid: Long,
     val conversationId: String,
     val runState: String,
@@ -101,12 +103,13 @@ interface VoicePushEventListener {
 }
 
 interface VoiceChatStreamListener {
+    fun onFirstResponseByte() {}
     fun onMeta(voiceSessionId: String, turnId: String, replayed: Boolean) {}
     fun onEngineInfo(engineMode: String, model: String, routeSource: String) {}
     fun onToolStatus(tool: String, message: String) {}
     fun onDelta(text: String) {}
     fun onPendingDispatch(draft: VoicePendingDispatch) {}
-    fun onAutoDispatched(deliveryMode: String, summary: String) {}
+    fun onAutoDispatched(deliveryMode: String, summary: String, reason: String = "") {}
     fun onHangup(reason: String, farewell: String) {}
     fun onDone(fullText: String, deferredToPush: Boolean = false) {}
     fun onError(message: String) {}
@@ -174,6 +177,16 @@ class AgyApiClient(
     private val searchClient: OkHttpClient by lazy {
         client.newBuilder()
             .callTimeout(8, TimeUnit.SECONDS)
+            .build()
+    }
+
+    // Short-timeout client for best-effort voice perf config sync & report fallback (never stalls reporter queue).
+    private val perfClient: OkHttpClient by lazy {
+        client.newBuilder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .writeTimeout(4, TimeUnit.SECONDS)
+            .callTimeout(5, TimeUnit.SECONDS)
             .build()
     }
 
@@ -1866,7 +1879,8 @@ class AgyApiClient(
             noKey = obj.optBoolean("no_key", false),
             activeSessions = obj.optInt("active_voice_sessions", 0),
             routeMode = obj.optString("route_mode", ""),
-            routeSource = obj.optString("route_source", "")
+            routeSource = obj.optString("route_source", ""),
+            perfTraceEnabled = if (obj.has("perf_trace_enabled")) obj.optBoolean("perf_trace_enabled", false) else null
         )
     }
 
@@ -1965,6 +1979,7 @@ class AgyApiClient(
         text: String,
         voice: String = "zh-CN-XiaoxiaoNeural",
         rate: String = "+5%",
+        traceId: String = "",
         onCallCreated: ((Call) -> Unit)? = null
     ): ByteArray {
         val tag = hostTagProvider()
@@ -1973,9 +1988,14 @@ class AgyApiClient(
             put("text", text)
             put("voice", voice)
             put("rate", rate)
+            if (traceId.isNotBlank()) put("trace_id", traceId)
         }
-        val req = newReq("$base/api/voice/tts", tag)
+        val reqBuilder = newReq("$base/api/voice/tts", tag)
             .header("Accept", "audio/mpeg")
+        if (traceId.isNotBlank()) {
+            reqBuilder.header("X-Voice-Trace-Id", traceId)
+        }
+        val req = reqBuilder
             .post(body.toString().toRequestBody(jsonMedia))
             .build()
         val call = client.newCall(req)
@@ -1988,6 +2008,31 @@ class AgyApiClient(
             val bytes = resp.body?.bytes() ?: throw IOException("空音频响应")
             if (bytes.isEmpty()) throw IOException("空音频响应")
             return bytes
+        }
+    }
+
+    fun setVoicePerfConfig(enabled: Boolean, hostTag: HostTag = hostTagProvider()) {
+        val base = requireBaseUrl()
+        val body = JSONObject().apply { put("enabled", enabled) }
+        val req = newReq("$base/api/diag/voice-perf/config", hostTag)
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        perfClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}")
+            }
+        }
+    }
+
+    fun postVoicePerfReport(payload: JSONObject, hostTag: HostTag = hostTagProvider()) {
+        val base = requireBaseUrl()
+        val req = newReq("$base/api/diag/voice-perf/report", hostTag)
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        perfClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}")
+            }
         }
     }
 
@@ -2112,6 +2157,7 @@ class AgyApiClient(
                                             listener.onMainReply(
                                                 VoiceMainReplyEvent(
                                                     messageKey = key,
+                                                    traceId = obj.optString("trace_id", ""),
                                                     wtPid = obj.optLong("wt_pid", focusWtPid),
                                                     conversationId = obj.optString("conversation_id", ""),
                                                     runState = obj.optString("run_state", "idle"),
@@ -2169,6 +2215,7 @@ class AgyApiClient(
         engineMode: String = "direct_main",
         interruptedPrevSpokenText: String = "",
         interruptedPrevTurnId: String = "",
+        traceId: String = "",
         hostTag: HostTag = hostTagProvider(),
         listener: VoiceChatStreamListener
     ): Call {
@@ -2176,6 +2223,7 @@ class AgyApiClient(
         val body = JSONObject().apply {
             put("voice_session_id", voiceSessionId)
             put("turn_id", turnId)
+            if (traceId.isNotBlank()) put("trace_id", traceId)
             put("text", text)
             if (focusWtPid > 0L) put("focus_wt_pid", focusWtPid)
             put("mode", mode)
@@ -2190,9 +2238,14 @@ class AgyApiClient(
                 put("interrupted_prev_turn_id", interruptedPrevTurnId)
             }
         }
-        val req = newReq("$base/api/voice/chat", hostTag)
+        val reqBuilder = newReq("$base/api/voice/chat", hostTag)
             .header("Accept", "text/event-stream")
             .header("Accept-Encoding", "identity")
+        if (traceId.isNotBlank()) {
+            reqBuilder.header("X-Voice-Trace-Id", traceId)
+            reqBuilder.header("X-Voice-Turn-Id", turnId)
+        }
+        val req = reqBuilder
             .post(body.toString().toRequestBody(jsonMedia))
             .build()
         val call = voiceSseClient.newCall(req)
@@ -2204,6 +2257,7 @@ class AgyApiClient(
             }
 
             override fun onResponse(call: Call, response: Response) {
+                listener.onFirstResponseByte()
                 response.use { resp ->
                     if (!resp.isSuccessful) {
                         val errBody = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
@@ -2280,7 +2334,8 @@ class AgyApiClient(
                                     "auto_dispatched" -> {
                                         listener.onAutoDispatched(
                                             obj.optString("delivery_mode", "direct"),
-                                            obj.optString("summary", "")
+                                            obj.optString("summary", ""),
+                                            obj.optString("reason", "")
                                         )
                                     }
                                     "hangup" -> {
