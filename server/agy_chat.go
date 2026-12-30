@@ -7222,6 +7222,7 @@ func registerAgyChatRoutes(
 						queues.EndDirectSend(handle, totalItems, delivered)
 					}()
 					sendText, roleCompatRev := maybePrependSendCompatRole(roles, providerAStudio, targetCID, targetPID, req.Text)
+					sendText = maybeAppendAStudioPeerReplyHint(sendText, explicitSrc, normEnv)
 					_, serr := mgr.astudio.SendMessage(r.Context(), targetRawID, "", sendText)
 					delivered = serr == nil
 					if delivered {

@@ -1287,3 +1287,37 @@ func TestAStudioEnsureSessionLoadedSingleFlightAndConnGen(t *testing.T) {
 		t.Fatalf("expected stale SubscriptionID not to be stored after connGen bump, got %q", staleSub)
 	}
 }
+
+func TestMaybeAppendAStudioPeerReplyHint(t *testing.T) {
+	// 1. Direct user message (no sourceConvID and no ReqID) stays untouched.
+	if got := maybeAppendAStudioPeerReplyHint("普通聊天消息", "", nil); got != "普通聊天消息" {
+		t.Fatalf("expected direct message untouched, got %q", got)
+	}
+	// 2. Peer request with ReqID appends ack+done reply instructions targeting sender short code.
+	gotReq := maybeAppendAStudioPeerReplyHint(
+		"[REQ-0828-01] 请评审鸿蒙改动",
+		"08286258-6bc4-4f56-99cf-0f10dc686176",
+		&PeerEnvelope{ReqID: "REQ-0828-01", Kind: "req"},
+	)
+	if !strings.Contains(gotReq, "iflyterm peer send --req REQ-0828-01 --kind ack 0828") ||
+		!strings.Contains(gotReq, "iflyterm peer send --req REQ-0828-01 --kind done 0828") {
+		t.Fatalf("expected ack+done reply hint, got %q", gotReq)
+	}
+	// 3. Fallback extracting sender short code from REQ-<4hex>-... when sourceConvID is empty.
+	gotFallback := maybeAppendAStudioPeerReplyHint(
+		"[REQ-0828-02] 再审一遍",
+		"",
+		&PeerEnvelope{ReqID: "REQ-0828-02", Kind: "req"},
+	)
+	if !strings.Contains(gotFallback, "--kind done 0828") {
+		t.Fatalf("expected sender short code extracted from ReqID, got %q", gotFallback)
+	}
+	// 4. Terminal ack/done replies or messages already containing peer send are untouched.
+	if got := maybeAppendAStudioPeerReplyHint("[DONE REQ-0828-01] ok", "08286258-0000", &PeerEnvelope{ReqID: "REQ-0828-01", Kind: "done"}); strings.Contains(got, "协同回信指引") {
+		t.Fatalf("expected done message untouched, got %q", got)
+	}
+	manual := "[REQ-0828-03] 审完请跑 iflyterm peer send 0828 ok"
+	if got := maybeAppendAStudioPeerReplyHint(manual, "08286258-0000", &PeerEnvelope{ReqID: "REQ-0828-03", Kind: "req"}); got != manual {
+		t.Fatalf("expected message already mentioning peer send untouched, got %q", got)
+	}
+}

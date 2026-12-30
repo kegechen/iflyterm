@@ -30,7 +30,56 @@ const (
 	astudioMaxProjectsToScan     = 16
 )
 
-var astudioAccountModelIDRe = regexp.MustCompile(`^account-[a-f0-9]{64}$`)
+var (
+	astudioAccountModelIDRe = regexp.MustCompile(`^account-[a-f0-9]{64}$`)
+	astudioReqSenderCodeRe  = regexp.MustCompile(`(?i)^REQ-([a-f0-9]{4})-`)
+)
+
+// maybeAppendAStudioPeerReplyHint appends a concise reply-channel instruction when an
+// iFlyTerm peer session sends a collaboration request to an AStudio session. Unlike managed
+// local CLI terminals, AStudio sessions do not run iFlyTerm SessionStart hooks and would
+// otherwise only print their answer in their own chat window without calling peer send back.
+func maybeAppendAStudioPeerReplyHint(text, sourceConvID string, env *PeerEnvelope) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return text
+	}
+	reqID := ""
+	kind := ""
+	if env != nil {
+		reqID = strings.TrimSpace(env.ReqID)
+		kind = strings.ToLower(strings.TrimSpace(env.Kind))
+	}
+	// Only append for peer-originated requests/pings/notes; skip direct human chats and terminal ack/done replies.
+	if strings.TrimSpace(sourceConvID) == "" && reqID == "" {
+		return text
+	}
+	if kind == "ack" || kind == "done" {
+		return text
+	}
+	if strings.Contains(strings.ToLower(trimmed), "peer send") {
+		return text
+	}
+	srcShort := peerShortCode(sourceConvID)
+	if srcShort == "" && reqID != "" {
+		if m := astudioReqSenderCodeRe.FindStringSubmatch(reqID); len(m) == 2 {
+			srcShort = strings.ToLower(m[1])
+		}
+	}
+	if srcShort == "" {
+		return text
+	}
+	if reqID != "" {
+		return trimmed + fmt.Sprintf(
+			"\n\n[iFlyTerm 协同回信指引] 本消息由 iFlyTerm 兄弟会话 #%s 发来。你在本窗口的直接文本输出不会自动回传给对方——收到后请先执行 `iflyterm peer send --req %s --kind ack %s \"[ACK %s] 已收到\"` 回执，完成后务必执行 `iflyterm peer send --req %s --kind done %s \"[DONE %s] <结论>\"` 回传结果。",
+			srcShort, reqID, srcShort, reqID, reqID, srcShort, reqID,
+		)
+	}
+	return trimmed + fmt.Sprintf(
+		"\n\n[iFlyTerm 协同回信指引] 本消息由 iFlyTerm 兄弟会话 #%s 发来。你在本窗口的直接文本输出不会自动回传给对方——如需回复请执行 `iflyterm peer send %s \"<回复内容>\"`。",
+		srcShort, srcShort,
+	)
+}
 
 type astudioBadRequestError struct {
 	msg string
@@ -655,7 +704,13 @@ func (m *astudioManager) RefreshCatalog(ctx context.Context) error {
 			}
 			m.sessions[s.ID] = sc
 		}
+		prevTitle := sc.Summary.Title
 		sc.Summary = s
+		if strings.HasPrefix(strings.TrimSpace(s.Title), "[iFlyTerm Session Role:") &&
+			strings.TrimSpace(prevTitle) != "" &&
+			!strings.HasPrefix(strings.TrimSpace(prevTitle), "[iFlyTerm Session Role:") {
+			sc.Summary.Title = prevTitle
+		}
 		if p, ok := projMap[s.ProjectID]; ok {
 			if sc.ProjectTitle == "" || p.Title != "" {
 				sc.ProjectTitle = p.Title
@@ -701,6 +756,8 @@ func (m *astudioManager) EnsureSessionLoaded(ctx context.Context, rawID string) 
 
 	ws, online, gen := m.activeWSWithGen()
 	var hasTurns bool
+	justSubscribed := false
+	turnsBeforeSub := 0
 
 	for {
 		m.mu.Lock()
@@ -714,7 +771,8 @@ func (m *astudioManager) EnsureSessionLoaded(ctx context.Context, rawID string) 
 		}
 		sc.LastAccessed = time.Now()
 		alreadySub := sc.SubscriptionID != ""
-		hasTurns = len(sc.Turns) > 0
+		turnsBeforeSub = len(sc.Turns)
+		hasTurns = turnsBeforeSub > 0
 		m.virtualPIDForSessionLocked(rawID)
 
 		if ws == nil || !online {
@@ -764,6 +822,7 @@ func (m *astudioManager) EnsureSessionLoaded(ctx context.Context, rawID string) 
 							cur.SubscriptionID = subID
 							cur.SubscribedAt = time.Now()
 							m.subToSession[subID] = rawID
+							justSubscribed = true
 						}
 					}
 					m.mu.Unlock()
@@ -773,17 +832,31 @@ func (m *astudioManager) EnsureSessionLoaded(ctx context.Context, rawID string) 
 		break
 	}
 
-	if !hasTurns {
-		// Re-check whether session.subscribe already populated turns via session.snapshot.
+	needTurnFetch := !hasTurns
+	if justSubscribed {
+		// Re-subscribing after daemon restart or LRU eviction may have stale cached turns;
+		// fetch fresh turns unless session.subscribe's snapshot already updated them.
+		m.mu.RLock()
+		curTurns := 0
+		if cur := m.sessions[rawID]; cur != nil {
+			curTurns = len(cur.Turns)
+		}
+		m.mu.RUnlock()
+		if curTurns <= turnsBeforeSub {
+			needTurnFetch = true
+		}
+	} else if !hasTurns {
 		m.mu.RLock()
 		if cur := m.sessions[rawID]; cur != nil && len(cur.Turns) > 0 {
-			hasTurns = true
+			needTurnFetch = false
 		}
 		m.mu.RUnlock()
 	}
-	if !hasTurns {
-		if err := m.fetchTurnList(ctx, ws, rawID); err != nil {
-			return err
+	if needTurnFetch {
+		if curWS, curOnline, curGen := m.activeWSWithGen(); curWS != nil && curOnline && curGen == gen {
+			if err := m.fetchTurnList(ctx, ws, rawID); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
