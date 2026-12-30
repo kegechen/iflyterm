@@ -3862,10 +3862,23 @@ class ChatActivity : AppCompatActivity() {
         Toast.makeText(this, toastMsg, Toast.LENGTH_SHORT).show()
     }
 
+    private fun updateChatProviderIconUi() {
+        val prov = resolveCurrentCliProvider()
+        val iconRes = UiFormatHelper.providerIconRes(prov, conversationId, boundPid)
+        if (iconRes != 0) {
+            binding.ivChatProviderIcon.setImageResource(iconRes)
+            binding.ivChatProviderIcon.visibility = View.VISIBLE
+        } else {
+            binding.ivChatProviderIcon.setImageDrawable(null)
+            binding.ivChatProviderIcon.visibility = View.GONE
+        }
+    }
+
     private fun updateModeBars() {
         val isSide = activeSessionKind != "main"
         val online = !isSide && boundPid > 0L
         val isAStudio = isCurrentAStudioSession()
+        updateChatProviderIconUi()
         binding.btnChatTerminal.visibility = if (isAStudio) View.GONE else View.VISIBLE
         binding.barSideSession.visibility = if (isSide) View.VISIBLE else View.GONE
         if (isSide) {
@@ -5391,6 +5404,21 @@ class ChatActivity : AppCompatActivity() {
             ) { openMonitorSheet() }
         )
         val isAStudio = isCurrentAStudioSession()
+        if (isAStudio && activeSessionKind == "main" && conversationId.isNotBlank()) {
+            sessionItems.add(
+                GlobalMoreSheetHelper.MenuItem.Action(
+                    title = "切换 AStudio 模型 / 权限",
+                    subtitle = "为当前会话选择模型、推理强度与权限模式"
+                ) {
+                    AStudioSheetHelper.showModelSheet(
+                        activity = this,
+                        scope = scope,
+                        conversationId = conversationId,
+                        sessionTitle = binding.tvChatTitle.text?.toString().orEmpty()
+                    )
+                }
+            )
+        }
         if (!isAStudio) {
             sessionItems.add(
                 GlobalMoreSheetHelper.MenuItem.Action(

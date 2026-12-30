@@ -318,6 +318,10 @@ class MainActivity : AppCompatActivity() {
                         latestPayload?.let { renderPayload(it) }
                     }
                 }
+                is ListRow.AStudioFolderHeader -> {
+                    ChatSessionStore.setAStudioFolderOpen(curHostId, !row.expanded)
+                    latestPayload?.let { renderPayload(it) }
+                }
                 else -> Unit
             }
         },
@@ -552,40 +556,61 @@ class MainActivity : AppCompatActivity() {
         )
 
         val dynamicSortEnabled = app.isDynamicConversationSortEnabled()
-        val toolItems = listOf(
-            GlobalMoreSheetHelper.MenuItem.Action(
-                title = "新建终端对话",
-                subtitle = "在当前主机启动新的 AI 终端标签"
-            ) { showNewChatDialog() },
-            GlobalMoreSheetHelper.MenuItem.Action(
-                title = "打开原始终端视图",
-                subtitle = "直达实时 ConPTY Web 终端"
-            ) {
-                openRawTerminal()
-            },
-            GlobalMoreSheetHelper.MenuItem.Action(
-                title = "动态更新会话顺序",
-                value = if (dynamicSortEnabled) "已开启" else "已关闭",
-                subtitle = if (dynamicSortEnabled) {
-                    "有新动态时自动按最新活跃重排（点击关闭）"
-                } else {
-                    "固定顺序不随新消息或下拉刷新变动（点击开启）"
-                },
-                showChevron = false
-            ) {
-                val next = !app.isDynamicConversationSortEnabled()
-                app.setDynamicConversationSortEnabled(next)
-                orderStabilizer.reset()
-                latestPayload?.let {
-                    renderPayload(it, fromLiveFetch = hasLiveLoaded, resetOrder = true)
-                }
-                Toast.makeText(
-                    this,
-                    if (next) "已开启：会话列表将按最新活跃动态重排" else "已关闭：会话按固定顺序排列，不再变动",
-                    Toast.LENGTH_SHORT
-                ).show()
+        val toolItems = buildList {
+            add(
+                GlobalMoreSheetHelper.MenuItem.Action(
+                    title = "新建终端对话",
+                    subtitle = "在当前主机启动新的 AI 终端标签"
+                ) { showNewChatDialog() }
+            )
+            if (isAStudioUiAvailable()) {
+                add(
+                    GlobalMoreSheetHelper.MenuItem.Action(
+                        title = "AStudio 远程控制",
+                        subtitle = "扫码登录、桌面设备切换与一键启动"
+                    ) {
+                        AStudioSheetHelper.showConfigSheet(
+                            activity = this@MainActivity,
+                            scope = scope,
+                            onStatusChanged = { loadConversations(showErrors = false) },
+                            onOpenNewAStudio = { showNewChatDialog(defaultPreset = "astudio") }
+                        )
+                    }
+                )
             }
-        )
+            add(
+                GlobalMoreSheetHelper.MenuItem.Action(
+                    title = "打开原始终端视图",
+                    subtitle = "直达实时 ConPTY Web 终端"
+                ) {
+                    openRawTerminal()
+                }
+            )
+            add(
+                GlobalMoreSheetHelper.MenuItem.Action(
+                    title = "动态更新会话顺序",
+                    value = if (dynamicSortEnabled) "已开启" else "已关闭",
+                    subtitle = if (dynamicSortEnabled) {
+                        "有新动态时自动按最新活跃重排（点击关闭）"
+                    } else {
+                        "固定顺序不随新消息或下拉刷新变动（点击开启）"
+                    },
+                    showChevron = false
+                ) {
+                    val next = !app.isDynamicConversationSortEnabled()
+                    app.setDynamicConversationSortEnabled(next)
+                    orderStabilizer.reset()
+                    latestPayload?.let {
+                        renderPayload(it, fromLiveFetch = hasLiveLoaded, resetOrder = true)
+                    }
+                    Toast.makeText(
+                        this@MainActivity,
+                        if (next) "已开启：会话列表将按最新活跃动态重排" else "已关闭：会话按固定顺序排列，不再变动",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            )
+        }
 
         GlobalMoreSheetHelper.show(
             context = this,
@@ -919,6 +944,40 @@ class MainActivity : AppCompatActivity() {
                     toggleSessionPin(tab.conversationId, tab.wtPid, !tab.pinned, displayTitle)
                 }
             )
+            if (isAStudio && tab.conversationId.isNotBlank()) {
+                val curHostId = AgyChatApp.instance.getActiveHostId()
+                if (!tab.pinned) {
+                    val promoted = tab.conversationId in ChatSessionStore.getAStudioPromotedIds(curHostId)
+                    add(
+                        ThemeHelper.SheetAction(
+                            title = if (promoted) "📁 收回到 AStudio 历史" else "↗ 移出到主列表",
+                            subtitle = if (promoted) "折叠收纳进「更多 AStudio 历史对话」" else "固定显示在主会话列表中"
+                        ) {
+                            if (promoted) {
+                                ChatSessionStore.demoteAStudioConversation(curHostId, tab.conversationId)
+                                Toast.makeText(this@MainActivity, "已收回到 AStudio 历史", Toast.LENGTH_SHORT).show()
+                            } else {
+                                ChatSessionStore.promoteAStudioConversation(curHostId, tab.conversationId)
+                                Toast.makeText(this@MainActivity, "已移出到主列表", Toast.LENGTH_SHORT).show()
+                            }
+                            latestPayload?.let { renderPayload(it) }
+                        }
+                    )
+                }
+                add(
+                    ThemeHelper.SheetAction(
+                        title = "🤖 切换 AStudio 模型 / 权限",
+                        subtitle = "为当前 AStudio 会话指定模型、推理强度与权限模式"
+                    ) {
+                        AStudioSheetHelper.showModelSheet(
+                            activity = this@MainActivity,
+                            scope = scope,
+                            conversationId = tab.conversationId,
+                            sessionTitle = displayTitle
+                        )
+                    }
+                )
+            }
             if (tab.hasAgy) {
                 val curRole = tab.role
                 add(
@@ -3001,6 +3060,9 @@ class MainActivity : AppCompatActivity() {
         adapter.closeOpenSwipe(animate = true)
         val code = UiFormatHelper.shortSessionCode(conv.conversationId)
         val displayTitle = conv.title.ifBlank { conv.conversationId.substringAfter(':').take(8) }
+        val curHostId = AgyChatApp.instance.getActiveHostId()
+        val isAStudio = UiFormatHelper.isAStudioSession(conv.provider, conv.conversationId, conv.boundPid)
+        val isFoldedAStudio = searchQuery.isEmpty() && isFoldedAStudioConversation(conv, curHostId)
         val options = buildList {
             add(
                 ThemeHelper.SheetAction(
@@ -3020,6 +3082,41 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
             )
+            if (isAStudio && conv.conversationId.isNotBlank()) {
+                if (!conv.pinned) {
+                    val promoted = conv.conversationId in ChatSessionStore.getAStudioPromotedIds(curHostId)
+                    add(
+                        ThemeHelper.SheetAction(
+                            title = if (promoted) "📁 收回到 AStudio 历史" else "↗ 移出到主列表",
+                            subtitle = if (promoted) "折叠收纳进「更多 AStudio 历史对话」" else "固定显示在主会话列表中"
+                        ) {
+                            if (promoted) {
+                                ChatSessionStore.demoteAStudioConversation(curHostId, conv.conversationId)
+                                expandedHistoryIds.remove(conv.conversationId)
+                                Toast.makeText(this@MainActivity, "已收回到 AStudio 历史", Toast.LENGTH_SHORT).show()
+                            } else {
+                                ChatSessionStore.promoteAStudioConversation(curHostId, conv.conversationId)
+                                expandedHistoryIds.add(conv.conversationId)
+                                Toast.makeText(this@MainActivity, "已移出到主列表", Toast.LENGTH_SHORT).show()
+                            }
+                            latestPayload?.let { renderPayload(it) }
+                        }
+                    )
+                }
+                add(
+                    ThemeHelper.SheetAction(
+                        title = "🤖 切换 AStudio 模型 / 权限",
+                        subtitle = "为当前 AStudio 会话指定模型、推理强度与权限模式"
+                    ) {
+                        AStudioSheetHelper.showModelSheet(
+                            activity = this@MainActivity,
+                            scope = scope,
+                            conversationId = conv.conversationId,
+                            sessionTitle = displayTitle
+                        )
+                    }
+                )
+            }
             val curRole = conv.role
             add(
                 ThemeHelper.SheetAction(
@@ -3043,30 +3140,32 @@ class MainActivity : AppCompatActivity() {
                     }
                 )
             }
-            val inRecentWindow = isInRecentHistoryWindow(conv.conversationId)
-            if (isHidden && inRecentWindow) {
-                add(
-                    ThemeHelper.SheetAction(
-                        title = "放回主列表",
-                        subtitle = "重新显示在顶部「历史对话」主列表中"
-                    ) {
-                        unhideHistoryConversationWithUndo(conv)
-                    }
-                )
-            }
-            if (searchQuery.isEmpty() || (!isHidden && inRecentWindow)) {
-                add(
-                    ThemeHelper.SheetAction(
-                        title = "完成并收起",
-                        subtitle = if (searchQuery.isEmpty()) {
-                            "从当前列表移出，收进底部「更多历史对话」"
-                        } else {
-                            "收进底部「更多历史对话」，不再占主列表位置"
+            if (!isFoldedAStudio) {
+                val inRecentWindow = isInRecentHistoryWindow(conv.conversationId)
+                if (isHidden && inRecentWindow) {
+                    add(
+                        ThemeHelper.SheetAction(
+                            title = "放回主列表",
+                            subtitle = "重新显示在顶部「历史对话」主列表中"
+                        ) {
+                            unhideHistoryConversationWithUndo(conv)
                         }
-                    ) {
-                        hideHistoryConversationWithUndo(conv)
-                    }
-                )
+                    )
+                }
+                if (searchQuery.isEmpty() || (!isHidden && inRecentWindow)) {
+                    add(
+                        ThemeHelper.SheetAction(
+                            title = "完成并收起",
+                            subtitle = if (searchQuery.isEmpty()) {
+                                "从当前列表移出，收进底部「更多历史对话」"
+                            } else {
+                                "收进底部「更多历史对话」，不再占主列表位置"
+                            }
+                        ) {
+                            hideHistoryConversationWithUndo(conv)
+                        }
+                    )
+                }
             }
             add(
                 ThemeHelper.SheetAction(
@@ -3100,8 +3199,20 @@ class MainActivity : AppCompatActivity() {
             .sortedWith(orderStabilizer.historyComparator(dynamicSort, ::effectiveActivityMs))
     }
 
+    private fun isFoldedAStudioConversation(conv: AgyConversationSummary, hostId: String): Boolean {
+        if (!UiFormatHelper.isAStudioSession(conv.provider, conv.conversationId, conv.boundPid)) return false
+        if (conv.pinned) return false
+        val promoted = ChatSessionStore.getAStudioPromotedIds(hostId)
+        return conv.conversationId.isBlank() || conv.conversationId !in promoted
+    }
+
+    private fun primaryUnboundHistory(payload: ConversationsPayload?, hostId: String): List<AgyConversationSummary> {
+        return sortedUnboundHistory(payload).filter { !isFoldedAStudioConversation(it, hostId) }
+    }
+
     private fun isInRecentHistoryWindow(conversationId: String): Boolean {
-        return sortedUnboundHistory(latestPayload)
+        val hostId = AgyChatApp.instance.getActiveHostId()
+        return primaryUnboundHistory(latestPayload, hostId)
             .asSequence()
             .take(INITIAL_HISTORY_LIMIT)
             .any { it.conversationId == conversationId }
@@ -3111,7 +3222,7 @@ class MainActivity : AppCompatActivity() {
         val payload = latestPayload ?: return
         val hostId = AgyChatApp.instance.getActiveHostId()
         val hiddenIds = ChatSessionStore.getHiddenHistoryIds(hostId)
-        val history = sortedUnboundHistory(payload)
+        val history = primaryUnboundHistory(payload, hostId)
         val primaryIds = history.asSequence()
             .take(INITIAL_HISTORY_LIMIT)
             .filter { it.conversationId !in hiddenIds }
@@ -3243,16 +3354,50 @@ class MainActivity : AppCompatActivity() {
         val activeTabPids = payload.tabs.asSequence()
             .filter { it.hasAgy }
             .mapTo(HashSet()) { it.wtPid }
-        if (chatTabs.isNotEmpty()) {
-            val header = if (q.isNotEmpty()) "活跃对话终端（匹配 ${chatTabs.size} 条）" else "活跃对话终端（右滑置顶 · 长按更多）"
+
+        val promotedAStudioIds = ChatSessionStore.getAStudioPromotedIds(hostId)
+        val isAStudioFolderExpanded = ChatSessionStore.isAStudioFolderOpen(hostId)
+        fun isFoldedAStudioTab(t: AgyTabSummary): Boolean =
+            q.isEmpty() &&
+                UiFormatHelper.isAStudioSession(t.provider, t.conversationId, t.wtPid) &&
+                !t.pinned &&
+                (t.conversationId.isBlank() || t.conversationId !in promotedAStudioIds)
+        fun isFoldedAStudioConv(c: AgyConversationSummary): Boolean =
+            q.isEmpty() &&
+                UiFormatHelper.isAStudioSession(c.provider, c.conversationId, c.boundPid) &&
+                !c.pinned &&
+                (c.conversationId.isBlank() || c.conversationId !in promotedAStudioIds)
+
+        val primaryChatTabs = if (q.isEmpty()) chatTabs.filter { !isFoldedAStudioTab(it) } else chatTabs
+        val foldedAStudioTabs = if (q.isEmpty()) chatTabs.filter { isFoldedAStudioTab(it) } else emptyList()
+        val allUnboundHistoryRaw = sortedUnboundHistory(payload)
+        val foldedAStudioHist = if (q.isEmpty()) allUnboundHistoryRaw.filter { isFoldedAStudioConv(it) } else emptyList()
+        val totalFoldedAStudio = foldedAStudioTabs.size + foldedAStudioHist.size
+
+        if (primaryChatTabs.isNotEmpty()) {
+            val header = if (q.isNotEmpty()) "活跃对话终端（匹配 ${primaryChatTabs.size} 条）" else "活跃对话终端（右滑置顶 · 长按更多）"
             rows.add(ListRow.Header("chat_tabs", header))
-            chatTabs.forEach { t ->
+            primaryChatTabs.forEach { t ->
                 val draft = ChatSessionStore.resolveDraftPreviewForHome(t.conversationId, t.wtPid, t.draftText, t.draftUpdatedAt, hostId)
                 val hit = if (hasServerHits) {
                     serverSearchHitsByConvId[t.conversationId] ?: serverSearchHitsByPid[t.wtPid]
                 } else null
                 val dismissing = dismissStateLockKey(hostId, t.conversationId, t.wtPid) in dismissingStateKeys
                 rows.add(ListRow.TabRow(t, draft, hit, if (hit != null) searchQuery else "", isDismissingState = dismissing))
+            }
+        }
+        if (totalFoldedAStudio > 0) {
+            rows.add(ListRow.AStudioFolderHeader(count = totalFoldedAStudio, expanded = isAStudioFolderExpanded))
+            if (isAStudioFolderExpanded) {
+                foldedAStudioTabs.forEach { t ->
+                    val draft = ChatSessionStore.resolveDraftPreviewForHome(t.conversationId, t.wtPid, t.draftText, t.draftUpdatedAt, hostId)
+                    val dismissing = dismissStateLockKey(hostId, t.conversationId, t.wtPid) in dismissingStateKeys
+                    rows.add(ListRow.TabRow(t, draft, isDismissingState = dismissing))
+                }
+                foldedAStudioHist.forEach { c ->
+                    val draft = ChatSessionStore.resolveDraftPreviewForHome(c.conversationId, c.boundPid, c.draftText, c.draftUpdatedAt, hostId)
+                    rows.add(ListRow.HistoryRow(c, isHidden = false, draftPreview = draft, allowSwipe = false))
+                }
             }
         }
         val otherTabs = payload.tabs.filter { t ->
@@ -3269,7 +3414,7 @@ class MainActivity : AppCompatActivity() {
                 rows.add(ListRow.TabRow(t, "", isDismissingState = dismissing))
             }
         }
-        val allUnboundHistory = sortedUnboundHistory(payload)
+        val allUnboundHistory = if (q.isEmpty()) allUnboundHistoryRaw.filter { !isFoldedAStudioConv(it) } else allUnboundHistoryRaw
         val unboundById = allUnboundHistory.associateBy { it.conversationId }
         val history: List<AgyConversationSummary> = if (q.isEmpty()) {
             allUnboundHistory
@@ -4213,7 +4358,14 @@ class MainActivity : AppCompatActivity() {
     // New Chat Sheet (OS-aware shell presets)
     // =========================================================================
 
-    private fun showNewChatDialog() {
+    private fun isAStudioUiAvailable(): Boolean {
+        val p = latestPayload ?: return false
+        if (p.astudioAvailable) return true
+        return p.tabs.any { UiFormatHelper.isAStudioSession(it.provider, it.conversationId, it.wtPid) } ||
+            p.conversations.any { UiFormatHelper.isAStudioSession(it.provider, it.conversationId, it.boundPid) }
+    }
+
+    private fun showNewChatDialog(defaultPreset: String = "") {
         val app = AgyChatApp.instance
         val sheetTag = app.currentHostTag()
         val activeHost = app.getActiveHost()
@@ -4234,11 +4386,20 @@ class MainActivity : AppCompatActivity() {
 
         box.addView(ThemeHelper.createFieldLabel(this, "快捷命令预设（点击快速填充）"))
 
-        val presets = when (activeHost?.osHint?.lowercase(Locale.US)) {
-            "windows" -> listOf("agy" to "agy", "claude" to "claude", "codex" to "codex", "pi" to "pi", "pwsh" to "pwsh")
-            "darwin" -> listOf("agy" to "agy", "claude" to "claude", "codex" to "codex", "pi" to "pi", "zsh" to "zsh", "bash" to "bash")
-            "linux" -> listOf("agy" to "agy", "claude" to "claude", "codex" to "codex", "pi" to "pi", "bash" to "bash", "zsh" to "zsh")
-            else -> listOf("agy" to "agy", "claude" to "claude", "codex" to "codex", "pi" to "pi", "pwsh" to "pwsh", "zsh" to "zsh", "bash" to "bash")
+        val normDefault = defaultPreset.trim().lowercase(Locale.US)
+        val showAStudio = isAStudioUiAvailable() || normDefault == "astudio"
+        val presets = buildList {
+            add("agy" to "agy")
+            add("claude" to "claude")
+            add("codex" to "codex")
+            add("pi" to "pi")
+            if (showAStudio) add("astudio" to "astudio")
+            when (activeHost?.osHint?.lowercase(Locale.US)) {
+                "windows" -> add("pwsh" to "pwsh")
+                "darwin" -> { add("zsh" to "zsh"); add("bash" to "bash") }
+                "linux" -> { add("bash" to "bash"); add("zsh" to "zsh") }
+                else -> { add("pwsh" to "pwsh"); add("zsh" to "zsh"); add("bash" to "bash") }
+            }
         }
         val presetScroll = android.widget.HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
@@ -4249,9 +4410,369 @@ class MainActivity : AppCompatActivity() {
         }
         presetScroll.addView(presetRow)
 
-        val etCommand = ThemeHelper.createStyledEditText(this, "启动命令，例如 claude / codex / pi / agy", app.getLaunchCommand())
+        val initialCmd = if (normDefault.isNotEmpty()) normDefault else app.getLaunchCommand()
+        val etCommand = ThemeHelper.createStyledEditText(this, "启动命令，例如 claude / codex / pi / agy", initialCmd)
         val etArgs = ThemeHelper.createStyledEditText(this, "附加参数（可选），例如 --model <model-name>", app.getLaunchArgs())
         val etCwd = ThemeHelper.createStyledEditText(this, "工作目录（留空使用主机默认目录）", app.getLaunchCwd())
+
+        val localSection = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val astudioSection = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        val astudioStatusBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, (6 * dp).toInt(), 0, (6 * dp).toInt())
+        }
+        val astudioFieldsBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        astudioSection.addView(astudioStatusBox)
+        astudioSection.addView(astudioFieldsBox)
+
+        val etAStudioPrompt = ThemeHelper.createStyledEditText(
+            this,
+            "输入首条任务或评审指令，直接发起 AStudio 会话...",
+            ""
+        ).apply {
+            minLines = 3
+            maxLines = 6
+            gravity = Gravity.TOP or Gravity.START
+            isSingleLine = false
+        }
+        var astudioReady = false
+        var astudioLoaded = false
+        var isCreatingAStudio = false
+        var astudioLoadSeq = 0
+        var astudioJob: Job? = null
+        var astudioStartJob: Job? = null
+        var astudioCreateJob: Job? = null
+        var sheetClosed = false
+        var selAStudioModelId = ""
+        var selAStudioEffort = ""
+        var selAStudioProjectId = ""
+        var selAStudioPerm = ""
+        var btnCreateRef: com.google.android.material.button.MaterialButton? = null
+
+        fun isAStudioSelected(): Boolean =
+            showAStudio && etCommand.text.toString().trim().equals("astudio", ignoreCase = true)
+
+        fun isLaunchSheetAlive(seq: Int = astudioLoadSeq): Boolean =
+            !sheetClosed && !isFinishing && !isDestroyed &&
+                seq == astudioLoadSeq && app.currentHostEpoch() == sheetTag.epoch
+
+        fun syncCreateButton() {
+            val btn = btnCreateRef ?: return
+            if (isCreatingAStudio) {
+                btn.text = "创建中..."
+                btn.isEnabled = false
+                return
+            }
+            if (isAStudioSelected()) {
+                btn.text = "创建并发送"
+                btn.isEnabled = astudioReady
+            } else {
+                btn.text = "创建并进入"
+                btn.isEnabled = true
+            }
+        }
+
+        lateinit var loadAStudioLaunchMeta: (Boolean) -> Unit
+        loadAStudioLaunchMeta = { force ->
+            if (!force && (astudioLoaded || astudioJob?.isActive == true)) {
+                syncCreateButton()
+            } else {
+                astudioJob?.cancel()
+                astudioStartJob?.cancel()
+                astudioStartJob = null
+                val mySeq = ++astudioLoadSeq
+                if (force) {
+                    astudioLoaded = false
+                    astudioReady = false
+                }
+                astudioStatusBox.visibility = View.VISIBLE
+                astudioFieldsBox.visibility = View.GONE
+                astudioStatusBox.removeAllViews()
+                astudioStatusBox.addView(
+                    TextView(this).apply {
+                        text = "正在读取 AStudio 远控状态与可用模型..."
+                        textSize = 12.5f
+                        setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
+                        setPadding(0, (8 * dp).toInt(), 0, (8 * dp).toInt())
+                    }
+                )
+                syncCreateButton()
+
+                astudioJob = scope.launch {
+                    try {
+                        val st = withContext(Dispatchers.IO) { app.api.fetchAStudioStatus(force, sheetTag) }
+                        if (!isLaunchSheetAlive(mySeq) || !isAStudioSelected()) return@launch
+                        if (!st.signedIn) {
+                            astudioLoaded = true
+                            astudioReady = false
+                            sheet.dismiss()
+                            AStudioSheetHelper.showConfigSheet(
+                                activity = this@MainActivity,
+                                scope = scope,
+                                onStatusChanged = { loadConversations(showErrors = false) },
+                                onAuthenticated = { showNewChatDialog(defaultPreset = "astudio") }
+                            )
+                            return@launch
+                        }
+                        if (!st.connected || !st.desktopOnline) {
+                            astudioLoaded = true
+                            astudioReady = false
+                            astudioStatusBox.removeAllViews()
+                            val localOutdated = st.localInstalled && st.localVersion.isNotBlank() && !st.localVersionSupported
+                            val localStopped = st.localInstalled && !localOutdated && !st.localRunning
+                            val tvHint = TextView(this@MainActivity).apply {
+                                text = when {
+                                    localOutdated -> "电脑端 AStudio 版本为 ${st.localVersion}，远程控制需要 3.8.6 及以上版本，请先升级电脑端 AStudio。"
+                                    localStopped -> "电脑端已安装 AStudio，但当前尚未启动。"
+                                    else -> "AStudio 桌面端当前未在线，请确认电脑端已开启远程控制。"
+                                }
+                                textSize = 12.5f
+                                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.status_amber))
+                                setPadding(0, (4 * dp).toInt(), 0, (10 * dp).toInt())
+                            }
+                            astudioStatusBox.addView(tvHint)
+                            if (st.canLaunch) {
+                                val btnStart = com.google.android.material.button.MaterialButton(this@MainActivity).apply {
+                                    text = "启动电脑端 AStudio"
+                                    textSize = 13f
+                                }
+                                btnStart.setOnClickListener {
+                                    astudioStartJob?.cancel()
+                                    btnStart.isEnabled = false
+                                    btnStart.text = "正在启动..."
+                                    tvHint.text = "正在启动电脑端 AStudio 并等待桌面端上线..."
+                                    astudioStartJob = scope.launch {
+                                        try {
+                                            withContext(Dispatchers.IO) { app.api.launchAStudioApp(sheetTag) }
+                                            if (!isLaunchSheetAlive(mySeq) || !isAStudioSelected()) return@launch
+                                            Toast.makeText(this@MainActivity, "已启动电脑端 AStudio，等待上线", Toast.LENGTH_SHORT).show()
+                                            for (i in 0 until 8) {
+                                                if (!isLaunchSheetAlive(mySeq) || !isAStudioSelected()) return@launch
+                                                kotlinx.coroutines.delay(1500L)
+                                                if (!isLaunchSheetAlive(mySeq) || !isAStudioSelected()) return@launch
+                                                val cur = try {
+                                                    withContext(Dispatchers.IO) { app.api.fetchAStudioStatus(true, sheetTag) }
+                                                } catch (ce: Throwable) {
+                                                    if (ce is kotlinx.coroutines.CancellationException) throw ce
+                                                    null
+                                                }
+                                                if (!isLaunchSheetAlive(mySeq) || !isAStudioSelected()) return@launch
+                                                if (cur != null && cur.connected && cur.desktopOnline) {
+                                                    loadAStudioLaunchMeta(true)
+                                                    return@launch
+                                                }
+                                            }
+                                            if (isLaunchSheetAlive(mySeq) && isAStudioSelected()) {
+                                                tvHint.text = "已触发启动 AStudio，桌面端仍在上线中，可稍后点击刷新。"
+                                                btnStart.isEnabled = true
+                                                btnStart.text = "重新启动 AStudio"
+                                            }
+                                        } catch (e: Throwable) {
+                                            if (e is kotlinx.coroutines.CancellationException) throw e
+                                            if (e is HostSwitchingException) return@launch
+                                            if (isLaunchSheetAlive(mySeq) && isAStudioSelected()) {
+                                                Toast.makeText(this@MainActivity, "启动失败：${e.message}", Toast.LENGTH_SHORT).show()
+                                                btnStart.isEnabled = true
+                                                btnStart.text = "启动电脑端 AStudio"
+                                            }
+                                        }
+                                    }
+                                }
+                                astudioStatusBox.addView(
+                                    btnStart,
+                                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                        bottomMargin = (6 * dp).toInt()
+                                    }
+                                )
+                            }
+                            val btnRow = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
+                            val btnRef = com.google.android.material.button.MaterialButton(
+                                this@MainActivity, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+                            ).apply {
+                                text = "刷新状态"
+                                textSize = 12.5f
+                                setOnClickListener { loadAStudioLaunchMeta(true) }
+                            }
+                            val btnCfg = com.google.android.material.button.MaterialButton(
+                                this@MainActivity, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+                            ).apply {
+                                text = "绑定管理"
+                                textSize = 12.5f
+                                setOnClickListener {
+                                    sheet.dismiss()
+                                    AStudioSheetHelper.showConfigSheet(
+                                        activity = this@MainActivity,
+                                        scope = scope,
+                                        onStatusChanged = { loadConversations(showErrors = false) },
+                                        onAuthenticated = { showNewChatDialog(defaultPreset = "astudio") }
+                                    )
+                                }
+                            }
+                            btnRow.addView(btnRef, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (8 * dp).toInt() })
+                            btnRow.addView(btnCfg, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                            astudioStatusBox.addView(btnRow)
+                            syncCreateButton()
+                            return@launch
+                        }
+
+                        val meta = withContext(Dispatchers.IO) { app.api.fetchAStudioModels("", sheetTag) }
+                        if (!isLaunchSheetAlive(mySeq) || !isAStudioSelected()) return@launch
+                        astudioLoaded = true
+                        astudioReady = true
+                        astudioStatusBox.visibility = View.GONE
+                        astudioFieldsBox.visibility = View.VISIBLE
+                        astudioFieldsBox.removeAllViews()
+
+                        val enabledModels = meta.models.filter { !it.disabled }
+
+                        fun buildChipStrip(
+                            title: String,
+                            options: List<Pair<String, String>>,
+                            currentGetter: () -> String,
+                            onSelect: (String) -> Unit
+                        ): Pair<View, () -> Unit> {
+                            val wrap = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+                            wrap.addView(ThemeHelper.createFieldLabel(this@MainActivity, title))
+                            val row = LinearLayout(this@MainActivity).apply {
+                                orientation = LinearLayout.HORIZONTAL
+                                setPadding(0, (3 * dp).toInt(), 0, (8 * dp).toInt())
+                            }
+                            val hScroll = android.widget.HorizontalScrollView(this@MainActivity).apply {
+                                isHorizontalScrollBarEnabled = false
+                                addView(row)
+                            }
+                            wrap.addView(hScroll)
+                            val rebuild: () -> Unit = {
+                                val cur = currentGetter()
+                                row.removeAllViews()
+                                for ((v, lbl) in options) {
+                                    val act = v == cur
+                                    val chip = TextView(this@MainActivity).apply {
+                                        text = lbl
+                                        textSize = 12f
+                                        setPadding((11 * dp).toInt(), (6 * dp).toInt(), (11 * dp).toInt(), (6 * dp).toInt())
+                                        setBackgroundResource(if (act) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
+                                        setTextColor(
+                                            ContextCompat.getColor(
+                                                this@MainActivity,
+                                                if (act) R.color.accent_blue else R.color.text_secondary
+                                            )
+                                        )
+                                        setOnClickListener { onSelect(v) }
+                                    }
+                                    row.addView(
+                                        chip,
+                                        LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                            marginEnd = (6 * dp).toInt()
+                                        }
+                                    )
+                                }
+                            }
+                            rebuild()
+                            return wrap to rebuild
+                        }
+
+                        val modelOpts = buildList {
+                            add("" to "沿用默认")
+                            for (m in enabledModels) {
+                                val curMark = if (m.modelId == meta.settings.modelId) " (默认)" else ""
+                                add(m.modelId to "${m.name.ifBlank { m.modelId }}$curMark")
+                            }
+                        }
+                        val effortContainer = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+                        fun refreshEffortStrip() {
+                            effortContainer.removeAllViews()
+                            val chosenId = selAStudioModelId.ifBlank { meta.settings.modelId }
+                            val effs = enabledModels.firstOrNull { it.modelId == chosenId }?.reasoningEfforts.orEmpty()
+                            if (effs.isEmpty()) {
+                                selAStudioEffort = ""
+                                return
+                            }
+                            if (selAStudioEffort.isNotBlank() && selAStudioEffort !in effs) selAStudioEffort = ""
+                            val opts = listOf("" to "沿用默认") + effs.map { it to it }
+                            var rebuildEf: (() -> Unit)? = null
+                            val (v, rb) = buildChipStrip("推理强度", opts, { selAStudioEffort }) {
+                                selAStudioEffort = it
+                                rebuildEf?.invoke()
+                            }
+                            rebuildEf = rb
+                            effortContainer.addView(v)
+                        }
+
+                        var rebuildModels: (() -> Unit)? = null
+                        val (modelView, rbModels) = buildChipStrip("模型", modelOpts, { selAStudioModelId }) {
+                            selAStudioModelId = it
+                            rebuildModels?.invoke()
+                            refreshEffortStrip()
+                        }
+                        rebuildModels = rbModels
+                        astudioFieldsBox.addView(modelView)
+                        astudioFieldsBox.addView(effortContainer)
+                        refreshEffortStrip()
+
+                        if (meta.projects.isNotEmpty()) {
+                            val projOpts = listOf("" to "默认日常会话") + meta.projects.map {
+                                it.id to it.title.ifBlank { it.workspaceRoot.ifBlank { it.id } }
+                            }
+                            var rebuildProj: (() -> Unit)? = null
+                            val (projView, rbProj) = buildChipStrip("AStudio 项目", projOpts, { selAStudioProjectId }) {
+                                selAStudioProjectId = it
+                                rebuildProj?.invoke()
+                            }
+                            rebuildProj = rbProj
+                            astudioFieldsBox.addView(projView)
+                        }
+
+                        val permOpts = listOf("" to "沿用默认") + (
+                            if (meta.permissionModes.isNotEmpty()) meta.permissionModes.map { it.value to it.label }
+                            else listOf("approval-required" to "操作前确认", "auto" to "自动", "full-access" to "完全访问")
+                        )
+                        var rebuildPerm: (() -> Unit)? = null
+                        val (permView, rbPerm) = buildChipStrip("权限模式", permOpts, { selAStudioPerm }) {
+                            selAStudioPerm = it
+                            rebuildPerm?.invoke()
+                        }
+                        rebuildPerm = rbPerm
+                        astudioFieldsBox.addView(permView)
+
+                        astudioFieldsBox.addView(ThemeHelper.createFieldLabel(this@MainActivity, "首条任务 / 指令"))
+                        (etAStudioPrompt.parent as? ViewGroup)?.removeView(etAStudioPrompt)
+                        astudioFieldsBox.addView(etAStudioPrompt)
+                        syncCreateButton()
+                    } catch (e: Throwable) {
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                        if (e is HostSwitchingException) return@launch
+                        if (!isLaunchSheetAlive(mySeq) || !isAStudioSelected()) return@launch
+                        astudioLoaded = false
+                        astudioReady = false
+                        astudioStatusBox.removeAllViews()
+                        astudioStatusBox.addView(
+                            TextView(this@MainActivity).apply {
+                                text = "加载 AStudio 信息失败：${e.message}"
+                                textSize = 12.5f
+                                setTextColor(Color.parseColor("#DC2626"))
+                                setPadding(0, (4 * dp).toInt(), 0, (8 * dp).toInt())
+                            }
+                        )
+                        astudioStatusBox.addView(
+                            com.google.android.material.button.MaterialButton(
+                                this@MainActivity, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+                            ).apply {
+                                text = "重试"
+                                setOnClickListener { loadAStudioLaunchMeta(true) }
+                            }
+                        )
+                        syncCreateButton()
+                    }
+                }
+            }
+        }
 
         val tvPreview = TextView(this).apply {
             textSize = 12f
@@ -4275,6 +4796,20 @@ class MainActivity : AppCompatActivity() {
         }
 
         fun updatePreview() {
+            val astudioMode = isAStudioSelected()
+            localSection.visibility = if (astudioMode) View.GONE else View.VISIBLE
+            astudioSection.visibility = if (astudioMode) View.VISIBLE else View.GONE
+            if (astudioMode) {
+                tvHomeCwdWarn.visibility = View.GONE
+                syncCreateButton()
+                if (!astudioLoaded && astudioJob?.isActive != true) {
+                    loadAStudioLaunchMeta(false)
+                }
+                return
+            }
+            astudioStartJob?.cancel()
+            astudioStartJob = null
+            syncCreateButton()
             val c = etCommand.text.toString().trim().ifEmpty { AgyChatApp.DEFAULT_LAUNCH_CMD }
             val a = etArgs.text.toString().trim()
             val full = if (a.isEmpty()) c else "$c $a"
@@ -4308,7 +4843,8 @@ class MainActivity : AppCompatActivity() {
         fun refreshChips() {
             val cur = etCommand.text.toString().trim()
             for ((tv, cmdVal) in chipViews) {
-                val selected = cur == cmdVal
+                val selected = cur.equals(cmdVal, ignoreCase = true)
+                tv.isEnabled = !isCreatingAStudio
                 tv.setBackgroundResource(if (selected) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
                 tv.setTextColor(
                     ContextCompat.getColor(
@@ -4323,10 +4859,13 @@ class MainActivity : AppCompatActivity() {
             val chip = TextView(this).apply {
                 text = label
                 textSize = 12.5f
+                gravity = Gravity.CENTER_VERTICAL
                 setPadding((12 * dp).toInt(), (7 * dp).toInt(), (12 * dp).toInt(), (7 * dp).toInt())
+                UiFormatHelper.applyChipStartIcon(this, UiFormatHelper.providerIconRes(cmdVal), sizeDp = 14f, gapDp = 5f)
                 isClickable = true
                 isFocusable = true
                 setOnClickListener {
+                    if (isCreatingAStudio) return@setOnClickListener
                     etCommand.setText(cmdVal)
                     etCommand.setSelection(cmdVal.length)
                     refreshChips()
@@ -4343,11 +4882,13 @@ class MainActivity : AppCompatActivity() {
             )
         }
         box.addView(presetScroll)
+        box.addView(localSection)
+        box.addView(astudioSection)
 
         // Per-host recent command+args combinations (up to 5)
         val recentPresets = app.getRecentLaunchPresets(sheetTag.hostId)
         if (recentPresets.isNotEmpty()) {
-            box.addView(ThemeHelper.createFieldLabel(this, "最近常用命令组合（点击一键填入）"))
+            localSection.addView(ThemeHelper.createFieldLabel(this, "最近常用命令组合（点击一键填入）"))
             val recentScroll = android.widget.HorizontalScrollView(this).apply {
                 isHorizontalScrollBarEnabled = false
             }
@@ -4384,7 +4925,7 @@ class MainActivity : AppCompatActivity() {
                 )
             }
             recentScroll.addView(recentRow)
-            box.addView(recentScroll)
+            localSection.addView(recentScroll)
         }
 
         val watcher = object : TextWatcher {
@@ -4398,15 +4939,13 @@ class MainActivity : AppCompatActivity() {
         etCommand.addTextChangedListener(watcher)
         etArgs.addTextChangedListener(watcher)
         etCwd.addTextChangedListener(watcher)
-        refreshChips()
-        updatePreview()
 
-        box.addView(ThemeHelper.createFieldLabel(this, "启动命令（同时作为该主机恢复历史对话的默认命令）"))
-        box.addView(etCommand)
-        box.addView(ThemeHelper.createFieldLabel(this, "附加参数（可选）"))
-        box.addView(etArgs)
-        box.addView(ThemeHelper.createFieldLabel(this, "工作目录（输入或点击下方目录实时补全）"))
-        box.addView(etCwd)
+        localSection.addView(ThemeHelper.createFieldLabel(this, "启动命令（同时作为该主机恢复历史对话的默认命令）"))
+        localSection.addView(etCommand)
+        localSection.addView(ThemeHelper.createFieldLabel(this, "附加参数（可选）"))
+        localSection.addView(etArgs)
+        localSection.addView(ThemeHelper.createFieldLabel(this, "工作目录（输入或点击下方目录实时补全）"))
+        localSection.addView(etCwd)
 
         val recentProjectPaths = buildList<Pair<String, String>> {
             val seen = LinkedHashSet<String>()
@@ -4450,20 +4989,20 @@ class MainActivity : AppCompatActivity() {
                 updatePreview()
             }
         )
-        box.addView(
+        localSection.addView(
             pathCompleter.container,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = (8 * dp).toInt()
             }
         )
 
-        box.addView(
+        localSection.addView(
             tvPreview,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = (12 * dp).toInt()
             }
         )
-        box.addView(
+        localSection.addView(
             tvHomeCwdWarn,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
@@ -4500,6 +5039,60 @@ class MainActivity : AppCompatActivity() {
                     return@setOnClickListener
                 }
                 val reqTag = sheetTag
+                if (isAStudioSelected()) {
+                    if (isCreatingAStudio) return@setOnClickListener
+                    val promptText = etAStudioPrompt.text?.toString()?.trim().orEmpty()
+                    if (promptText.isEmpty()) {
+                        Toast.makeText(this@MainActivity, "请输入首条任务或指令", Toast.LENGTH_SHORT).show()
+                        etAStudioPrompt.requestFocus()
+                        return@setOnClickListener
+                    }
+                    isCreatingAStudio = true
+                    refreshChips()
+                    syncCreateButton()
+                    astudioCreateJob?.cancel()
+                    astudioCreateJob = scope.launch {
+                        try {
+                            val res = withContext(Dispatchers.IO) {
+                                app.api.createAStudioSession(
+                                    text = promptText,
+                                    projectId = selAStudioProjectId,
+                                    modelId = selAStudioModelId,
+                                    reasoningEffort = selAStudioEffort,
+                                    permissionMode = selAStudioPerm,
+                                    hostTag = reqTag
+                                )
+                            }
+                            if (app.currentHostEpoch() != reqTag.epoch || isFinishing || isDestroyed) return@launch
+                            if (res.conversationId.isNotBlank()) {
+                                ChatSessionStore.promoteAStudioConversation(reqTag.hostId, res.conversationId)
+                            }
+                            if (sheet.isShowing) sheet.dismiss()
+                            Toast.makeText(this@MainActivity, "已新建 AStudio 对话", Toast.LENGTH_SHORT).show()
+                            loadConversations(showErrors = false)
+                            if (res.conversationId.isNotBlank() || res.wtPid > 0L) {
+                                startActivity(
+                                    Intent(this@MainActivity, ChatActivity::class.java).apply {
+                                        putExtra(ChatActivity.EXTRA_HOST_ID, reqTag.hostId)
+                                        putExtra(ChatActivity.EXTRA_CONV_ID, res.conversationId)
+                                        putExtra(ChatActivity.EXTRA_WT_PID, res.wtPid)
+                                        putExtra(ChatActivity.EXTRA_TITLE, promptText.take(36))
+                                    }
+                                )
+                            }
+                        } catch (t: Throwable) {
+                            if (t is kotlinx.coroutines.CancellationException) throw t
+                            if (t is HostSwitchingException) return@launch
+                            if (!sheetClosed && !isFinishing && !isDestroyed && app.currentHostEpoch() == reqTag.epoch) {
+                                isCreatingAStudio = false
+                                refreshChips()
+                                syncCreateButton()
+                                Toast.makeText(this@MainActivity, "创建 AStudio 对话失败: ${t.message}", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
+                    return@setOnClickListener
+                }
                 val cmd = etCommand.text.toString().trim().ifEmpty { AgyChatApp.DEFAULT_LAUNCH_CMD }
                 val args = etArgs.text.toString().trim()
                 val cwd = etCwd.text.toString().trim().ifEmpty { AgyChatApp.DEFAULT_LAUNCH_CWD }
@@ -4540,12 +5133,20 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+        btnCreateRef = btnCreate
         actions.addView(btnCancel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (10 * dp).toInt() })
         actions.addView(btnCreate, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.6f))
         root.addView(actions)
 
+        refreshChips()
+        updatePreview()
+
         sheet.setContentView(root)
         sheet.setOnDismissListener {
+            sheetClosed = true
+            astudioJob?.cancel()
+            astudioStartJob?.cancel()
+            astudioCreateJob?.cancel()
             pathCompleter.dispose()
             hideKeyboard(root)
         }
@@ -4929,6 +5530,12 @@ sealed class ListRow {
     ) : ListRow() {
         override val stableKey: String get() = "load_more_history"
     }
+    data class AStudioFolderHeader(
+        val count: Int,
+        val expanded: Boolean
+    ) : ListRow() {
+        override val stableKey: String get() = "astudio_folder"
+    }
 }
 
 class ConversationListAdapter(
@@ -5016,6 +5623,7 @@ class ConversationListAdapter(
     override fun getItemViewType(position: Int): Int = when (rows[position]) {
         is ListRow.Header -> 0
         is ListRow.LoadMoreHistory -> 2
+        is ListRow.AStudioFolderHeader -> 3
         else -> 1
     }
 
@@ -5047,6 +5655,49 @@ class ConversationListAdapter(
                 }
                 box.addView(btn)
                 LoadMoreVH(box, btn)
+            }
+            3 -> {
+                val ctx = parent.context
+                val dp = ctx.resources.displayMetrics.density
+                val row = LinearLayout(ctx).apply {
+                    layoutParams = RecyclerView.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        setMargins((12 * dp).toInt(), (6 * dp).toInt(), (12 * dp).toInt(), (4 * dp).toInt())
+                    }
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setBackgroundResource(R.drawable.bg_bubble_assistant)
+                    setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+                    isClickable = true
+                    isFocusable = true
+                }
+                val icon = android.widget.ImageView(ctx).apply {
+                    setImageResource(R.drawable.ic_provider_astudio)
+                    scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+                }
+                val titleTv = TextView(ctx).apply {
+                    text = "更多 AStudio 历史对话"
+                    textSize = 13.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(ContextCompat.getColor(ctx, R.color.text_primary))
+                }
+                val countTv = TextView(ctx).apply {
+                    textSize = 11.5f
+                    setTextColor(ContextCompat.getColor(ctx, R.color.text_secondary))
+                    setBackgroundResource(R.drawable.bg_pill)
+                    setPadding((8 * dp).toInt(), (2 * dp).toInt(), (8 * dp).toInt(), (2 * dp).toInt())
+                }
+                val chevronTv = TextView(ctx).apply {
+                    textSize = 13f
+                    setTextColor(ContextCompat.getColor(ctx, R.color.text_muted))
+                }
+                row.addView(icon, LinearLayout.LayoutParams((18 * dp).toInt(), (18 * dp).toInt()).apply { marginEnd = (8 * dp).toInt() })
+                row.addView(titleTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                row.addView(countTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (8 * dp).toInt() })
+                row.addView(chevronTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                AStudioFolderVH(row, countTv, chevronTv)
             }
             else -> {
                 val b = ItemConversationBinding.inflate(inf, parent, false)
@@ -5159,6 +5810,15 @@ class ConversationListAdapter(
                     vh.btn.isLongClickable = false
                 }
             }
+            is ListRow.AStudioFolderHeader -> {
+                val vh = holder as AStudioFolderVH
+                vh.countTv.text = row.count.toString()
+                vh.chevronTv.text = if (row.expanded) "▾" else "▸"
+                vh.itemView.setOnClickListener {
+                    closeOpenSwipe(animate = true)
+                    onClick(row)
+                }
+            }
         }
     }
 
@@ -5207,6 +5867,14 @@ class ConversationListAdapter(
                         )
                     )
                 }
+                is ListRow.AStudioFolderHeader -> {
+                    out.add(
+                        SkeletonRowSpec(
+                            type = SkeletonRowSpec.TYPE_LOAD_MORE,
+                            heightDp = (itemH / dp).coerceIn(36f, 64f).roundToInt().toFloat()
+                        )
+                    )
+                }
             }
             accY += itemH + topM + botM
         }
@@ -5216,6 +5884,7 @@ class ConversationListAdapter(
 
     class HeaderVH(val tv: TextView) : RecyclerView.ViewHolder(tv)
     class LoadMoreVH(view: View, val btn: TextView) : RecyclerView.ViewHolder(view)
+    class AStudioFolderVH(view: View, val countTv: TextView, val chevronTv: TextView) : RecyclerView.ViewHolder(view)
 
     class ItemVH(private val b: ItemConversationBinding) : RecyclerView.ViewHolder(b.root) {
         var boundRowKey: String = ""
@@ -5334,28 +6003,22 @@ class ConversationListAdapter(
             }
         }
 
-        private fun formatTitleWithProvider(provider: String, rawTitle: String, pinned: Boolean = false): CharSequence {
-            val sb = SpannableStringBuilder()
-            if (pinned) {
-                sb.append("📌 ")
-            }
-            val (tag, colorHex) = when (provider.lowercase(Locale.US)) {
-                "claude" -> "[Claude] " to "#D97706"
-                "codex" -> "[Codex] " to "#16A34A"
-                "pi" -> "[pi] " to "#7C3AED"
-                "astudio" -> "[AStudio] " to "#0EA5E9"
-                "agy-desktop" -> "[Agy Desktop] " to "#0369A1"
-                "agy" -> "[Agy] " to "#0284C7"
-                else -> {
-                    sb.append(rawTitle)
-                    return sb
-                }
-            }
-            val tagStart = sb.length
-            sb.append(tag)
-            sb.setSpan(ForegroundColorSpan(Color.parseColor(colorHex)), tagStart, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-            sb.append(rawTitle)
-            return sb
+        private fun formatTitleWithProvider(
+            provider: String,
+            rawTitle: String,
+            conversationId: String = "",
+            wtPid: Long = 0L,
+            pinned: Boolean = false
+        ): CharSequence {
+            return UiFormatHelper.formatTitleWithProviderIcon(
+                context = b.root.context,
+                provider = provider,
+                rawTitle = rawTitle,
+                conversationId = conversationId,
+                wtPid = wtPid,
+                pinned = pinned,
+                iconDp = 15f
+            )
         }
 
         private fun buildHighlightedSnippet(hit: AgySearchHit, query: String): CharSequence {
@@ -5425,7 +6088,7 @@ class ConversationListAdapter(
 
             val baseTitle = tab.title.ifBlank { "终端会话 (PID ${tab.wtPid})" }
             b.tvTitle.text = if (tab.hasAgy) {
-                formatTitleWithProvider(tab.provider, baseTitle, pinned = tab.pinned)
+                formatTitleWithProvider(tab.provider, baseTitle, tab.conversationId, tab.wtPid, pinned = tab.pinned)
             } else {
                 if (tab.pinned) "📌 $baseTitle" else baseTitle
             }
@@ -5593,7 +6256,7 @@ class ConversationListAdapter(
             b.btnSwipeAction.setOnClickListener { onSwipeAction() }
 
             val baseTitle = conv.title.ifBlank { conv.conversationId.substringAfter(':').take(8) }
-            b.tvTitle.text = formatTitleWithProvider(conv.provider, baseTitle, pinned = conv.pinned)
+            b.tvTitle.text = formatTitleWithProvider(conv.provider, baseTitle, conv.conversationId, conv.boundPid, pinned = conv.pinned)
             boundActiveTasks = emptyList()
             boundActiveTimers = emptyList()
             b.llCardChips.visibility = View.GONE

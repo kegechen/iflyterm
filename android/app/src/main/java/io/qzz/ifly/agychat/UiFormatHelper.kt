@@ -3,11 +3,21 @@ package io.qzz.ifly.agychat
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.text.Spannable
+import android.text.SpannableStringBuilder
+import android.text.style.ForegroundColorSpan
+import android.text.style.ImageSpan
+import android.text.style.RelativeSizeSpan
+import android.text.style.StyleSpan
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.content.ContextCompat
 import io.qzz.ifly.agychat.data.AgyTaskSummary
 import io.qzz.ifly.agychat.data.AgyTimerSummary
 import io.qzz.ifly.agychat.data.SessionRoleSummary
@@ -35,6 +45,158 @@ object UiFormatHelper {
         return provider.trim().equals("astudio", ignoreCase = true) ||
             conversationId.trim().startsWith("astudio:", ignoreCase = true) ||
             wtPid in ASTUDIO_VIRTUAL_PID_MIN..ASTUDIO_VIRTUAL_PID_MAX
+    }
+
+    fun normalizeProviderKey(
+        provider: String = "",
+        conversationId: String = "",
+        wtPid: Long = 0L
+    ): String {
+        val p = provider.trim().lowercase(Locale.US)
+        if (p == "claude" || p == "codex" || p == "pi" || p == "astudio" || p == "agy-desktop" || p == "agy") {
+            return p
+        }
+        val cid = conversationId.trim().lowercase(Locale.US)
+        return when {
+            cid.startsWith("astudio:") || wtPid in ASTUDIO_VIRTUAL_PID_MIN..ASTUDIO_VIRTUAL_PID_MAX -> "astudio"
+            cid.startsWith("claude:") -> "claude"
+            cid.startsWith("codex:") -> "codex"
+            cid.startsWith("pi:") -> "pi"
+            cid.startsWith("agy-desktop:") -> "agy-desktop"
+            cid.startsWith("agy:") -> "agy"
+            else -> ""
+        }
+    }
+
+    fun providerIconRes(
+        provider: String = "",
+        conversationId: String = "",
+        wtPid: Long = 0L
+    ): Int {
+        return when (normalizeProviderKey(provider, conversationId, wtPid)) {
+            "agy", "agy-desktop" -> R.drawable.ic_provider_agy
+            "claude" -> R.drawable.ic_provider_claude
+            "codex" -> R.drawable.ic_provider_codex
+            "pi" -> R.drawable.ic_provider_pi
+            "astudio" -> R.drawable.ic_provider_astudio
+            else -> 0
+        }
+    }
+
+    fun providerDisplayName(key: String): String = when (key.trim().lowercase(Locale.US)) {
+        "agy" -> "Antigravity"
+        "agy-desktop" -> "Antigravity Desktop"
+        "claude" -> "Claude"
+        "codex" -> "Codex"
+        "pi" -> "pi"
+        "astudio" -> "AStudio"
+        else -> key
+    }
+
+    private class CenteredImageSpan(drawable: Drawable) : ImageSpan(drawable) {
+        override fun getSize(
+            paint: Paint,
+            text: CharSequence?,
+            start: Int,
+            end: Int,
+            fm: Paint.FontMetricsInt?
+        ): Int {
+            val d = drawable
+            val rect = d.bounds
+            if (fm != null) {
+                val pfm = paint.fontMetricsInt
+                fm.ascent = pfm.ascent
+                fm.top = pfm.top
+                fm.descent = pfm.descent
+                fm.bottom = pfm.bottom
+                val fontHeight = pfm.descent - pfm.ascent
+                val drHeight = rect.bottom - rect.top
+                if (drHeight > fontHeight) {
+                    val half = (drHeight - fontHeight) / 2
+                    fm.ascent = pfm.ascent - half
+                    fm.top = fm.ascent
+                    fm.descent = pfm.descent + half
+                    fm.bottom = fm.descent
+                }
+            }
+            return rect.right
+        }
+
+        override fun draw(
+            canvas: Canvas,
+            text: CharSequence?,
+            start: Int,
+            end: Int,
+            x: Float,
+            top: Int,
+            y: Int,
+            bottom: Int,
+            paint: Paint
+        ) {
+            val d = drawable
+            val fm = paint.fontMetricsInt
+            val lineCenter = y + (fm.ascent + fm.descent) / 2f
+            val transY = lineCenter - d.bounds.height() / 2f
+            canvas.save()
+            canvas.translate(x, transY)
+            d.draw(canvas)
+            canvas.restore()
+        }
+    }
+
+    fun formatTitleWithProviderIcon(
+        context: Context,
+        provider: String,
+        rawTitle: String,
+        conversationId: String = "",
+        wtPid: Long = 0L,
+        pinned: Boolean = false,
+        iconDp: Float = 15f
+    ): CharSequence {
+        val sb = SpannableStringBuilder()
+        if (pinned) {
+            sb.append("📌 ")
+        }
+        val key = normalizeProviderKey(provider, conversationId, wtPid)
+        val iconRes = providerIconRes(key, conversationId, wtPid)
+        if (iconRes != 0) {
+            val d = ContextCompat.getDrawable(context, iconRes)?.mutate()
+            if (d != null) {
+                val sizePx = (iconDp * context.resources.displayMetrics.density).toInt().coerceAtLeast(12)
+                d.setBounds(0, 0, sizePx, sizePx)
+                val start = sb.length
+                sb.append(" ")
+                sb.setSpan(CenteredImageSpan(d), start, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.append(" ")
+            }
+            if (key == "agy-desktop") {
+                val tagStart = sb.length
+                sb.append("Desktop ")
+                val tagColor = Color.parseColor(if (ThemeHelper.isNightMode(context)) "#38BDF8" else "#0369A1")
+                sb.setSpan(ForegroundColorSpan(tagColor), tagStart, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.setSpan(RelativeSizeSpan(0.78f), tagStart, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.setSpan(StyleSpan(Typeface.BOLD), tagStart, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+        }
+        sb.append(rawTitle)
+        return sb
+    }
+
+    fun applyChipStartIcon(tv: TextView, iconRes: Int, sizeDp: Float = 14f, gapDp: Float = 5f) {
+        val ctx = tv.context
+        val dp = ctx.resources.displayMetrics.density
+        if (iconRes == 0) {
+            tv.setCompoundDrawables(null, null, null, null)
+            tv.compoundDrawablePadding = 0
+            return
+        }
+        val d = ContextCompat.getDrawable(ctx, iconRes)?.mutate()
+        if (d != null) {
+            val px = (sizeDp * dp).toInt().coerceAtLeast(12)
+            d.setBounds(0, 0, px, px)
+            tv.setCompoundDrawables(d, null, null, null)
+            tv.compoundDrawablePadding = (gapDp * dp).toInt()
+        }
     }
 
     private val ISO_TIMESTAMP_RE = Regex(

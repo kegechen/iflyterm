@@ -1428,6 +1428,129 @@ class AgyApiClient(
         }
     }
 
+    // ── AStudio Remote Control APIs ───────────────────────────────────────────
+
+    fun fetchAStudioStatus(
+        refresh: Boolean = false,
+        hostTag: HostTag = hostTagProvider()
+    ): AStudioStatusSummary {
+        val base = requireBaseUrl()
+        val qs = if (refresh) "?refresh=1" else ""
+        val req = newReq("$base/api/astudio/status$qs", hostTag).get().build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}: ${raw.take(200)}")
+            }
+            return AgyJsonParser.parseAStudioStatus(raw)
+        }
+    }
+
+    fun createAStudioWechatQR(hostTag: HostTag = hostTagProvider()): AStudioWechatQRResult {
+        val base = requireBaseUrl()
+        val raw = postJson("$base/api/astudio/qr-code", JSONObject(), hostTag)
+        return AgyJsonParser.parseAStudioWechatQR(raw)
+    }
+
+    fun pollAStudioWechatQR(
+        fd: String,
+        accountId: String = "",
+        hostTag: HostTag = hostTagProvider()
+    ): AStudioWechatPollResult {
+        val base = requireBaseUrl()
+        val body = JSONObject().apply {
+            put("fd", fd)
+            if (accountId.isNotBlank()) put("account_id", accountId)
+        }
+        val raw = postJson("$base/api/astudio/qr-poll", body, hostTag)
+        return AgyJsonParser.parseAStudioWechatPoll(raw)
+    }
+
+    fun selectAStudioDevice(
+        deviceId: String = "",
+        remoteUrl: String = "",
+        name: String = "",
+        hostTag: HostTag = hostTagProvider()
+    ): String {
+        val base = requireBaseUrl()
+        val body = JSONObject().apply {
+            if (deviceId.isNotBlank()) put("device_id", deviceId)
+            if (remoteUrl.isNotBlank()) put("remote_url", remoteUrl)
+            if (name.isNotBlank()) put("name", name)
+        }
+        val raw = postJson("$base/api/astudio/select-device", body, hostTag)
+        return JSONObject(raw).optString("target_device_id", "")
+    }
+
+    fun fetchAStudioModels(
+        conversationId: String = "",
+        hostTag: HostTag = hostTagProvider()
+    ): AStudioModelsPayload {
+        val base = requireBaseUrl()
+        val qs = if (conversationId.isNotBlank()) {
+            "?conversation_id=${URLEncoder.encode(conversationId, "UTF-8")}"
+        } else ""
+        val req = newReq("$base/api/astudio/models$qs", hostTag).get().build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}: ${raw.take(200)}")
+            }
+            return AgyJsonParser.parseAStudioModels(raw)
+        }
+    }
+
+    fun updateAStudioSettings(
+        conversationId: String = "",
+        modelId: String = "",
+        reasoningEffort: String = "",
+        permissionMode: String = "",
+        hostTag: HostTag = hostTagProvider()
+    ) {
+        val base = requireBaseUrl()
+        val body = JSONObject().apply {
+            if (conversationId.isNotBlank()) put("conversation_id", conversationId)
+            if (modelId.isNotBlank()) put("model_id", modelId)
+            if (reasoningEffort.isNotBlank()) put("reasoning_effort", reasoningEffort)
+            if (permissionMode.isNotBlank()) put("permission_mode", permissionMode)
+        }
+        postJson("$base/api/astudio/settings", body, hostTag)
+    }
+
+    fun createAStudioSession(
+        text: String,
+        projectId: String = "",
+        modelId: String = "",
+        reasoningEffort: String = "",
+        permissionMode: String = "",
+        roleId: String = "",
+        extraConstraints: String = "",
+        hostTag: HostTag = hostTagProvider()
+    ): AStudioCreateResult {
+        val base = requireBaseUrl()
+        val body = JSONObject().apply {
+            put("text", text)
+            if (projectId.isNotBlank()) put("project_id", projectId)
+            if (modelId.isNotBlank()) put("model_id", modelId)
+            if (reasoningEffort.isNotBlank()) put("reasoning_effort", reasoningEffort)
+            if (permissionMode.isNotBlank()) put("permission_mode", permissionMode)
+            if (roleId.isNotBlank()) put("role_id", roleId)
+            if (extraConstraints.isNotBlank()) put("extra_constraints", extraConstraints)
+        }
+        val raw = postJson("$base/api/astudio/new", body, hostTag)
+        return AgyJsonParser.parseAStudioCreateResult(raw)
+    }
+
+    fun logoutAStudio(hostTag: HostTag = hostTagProvider()) {
+        val base = requireBaseUrl()
+        postJson("$base/api/astudio/logout", JSONObject(), hostTag)
+    }
+
+    fun launchAStudioApp(hostTag: HostTag = hostTagProvider()) {
+        val base = requireBaseUrl()
+        postJson("$base/api/astudio/launch", JSONObject(), hostTag)
+    }
+
     private fun postJson(url: String, body: JSONObject, hostTag: HostTag): String {
         val req = newReq(url, hostTag)
             .post(body.toString().toRequestBody(jsonMedia))

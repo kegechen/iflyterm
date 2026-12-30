@@ -376,6 +376,79 @@ object ChatSessionStore {
         draftPrefs.edit().putString("hidden_history::$hostId", arr.toString()).apply()
     }
 
+    private val astudioUiLock = Any()
+    private val astudioPromotedByHost = HashMap<String, LinkedHashSet<String>>()
+
+    fun getAStudioPromotedIds(hostId: String = AgyChatApp.instance.getActiveHostId()): Set<String> {
+        if (hostId.isBlank()) return emptySet()
+        synchronized(astudioUiLock) {
+            return loadAStudioPromotedLocked(hostId).toSet()
+        }
+    }
+
+    fun promoteAStudioConversation(hostId: String, conversationId: String) {
+        val cid = conversationId.trim()
+        if (hostId.isBlank() || cid.isEmpty()) return
+        synchronized(astudioUiLock) {
+            val set = loadAStudioPromotedLocked(hostId)
+            set.remove(cid)
+            set.add(cid)
+            while (set.size > 200) {
+                val first = set.firstOrNull() ?: break
+                set.remove(first)
+            }
+            saveAStudioPromotedLocked(hostId, set)
+        }
+    }
+
+    fun demoteAStudioConversation(hostId: String, conversationId: String) {
+        val cid = conversationId.trim()
+        if (hostId.isBlank() || cid.isEmpty()) return
+        synchronized(astudioUiLock) {
+            val set = loadAStudioPromotedLocked(hostId)
+            if (set.remove(cid)) {
+                saveAStudioPromotedLocked(hostId, set)
+            }
+        }
+    }
+
+    fun isAStudioFolderOpen(hostId: String = AgyChatApp.instance.getActiveHostId()): Boolean {
+        if (hostId.isBlank()) return false
+        return draftPrefs.getBoolean("astudio_folder_open::$hostId", false)
+    }
+
+    fun setAStudioFolderOpen(hostId: String, open: Boolean) {
+        if (hostId.isBlank()) return
+        draftPrefs.edit().putBoolean("astudio_folder_open::$hostId", open).apply()
+    }
+
+    private fun loadAStudioPromotedLocked(hostId: String): LinkedHashSet<String> {
+        astudioPromotedByHost[hostId]?.let { return it }
+        val loaded = LinkedHashSet<String>()
+        val raw = draftPrefs.getString("astudio_promoted::$hostId", "").orEmpty()
+        if (raw.isNotBlank()) {
+            runCatching {
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val id = arr.optString(i, "").trim()
+                    if (id.isNotEmpty()) loaded.add(id)
+                }
+            }
+        }
+        astudioPromotedByHost[hostId] = loaded
+        return loaded
+    }
+
+    private fun saveAStudioPromotedLocked(hostId: String, set: LinkedHashSet<String>) {
+        if (set.isEmpty()) {
+            draftPrefs.edit().remove("astudio_promoted::$hostId").apply()
+            return
+        }
+        val arr = JSONArray()
+        for (id in set) arr.put(id)
+        draftPrefs.edit().putString("astudio_promoted::$hostId", arr.toString()).apply()
+    }
+
     fun getCachedConversations(hostId: String = AgyChatApp.instance.getActiveHostId()): ConversationsPayload? {
         if (hostId.isBlank()) return null
         return cachedConversationsByHost[hostId]
@@ -565,6 +638,13 @@ object ChatSessionStore {
         synchronized(hiddenHistoryLock) {
             hiddenHistoryByHost.remove(hostId)
             draftPrefs.edit().remove("hidden_history::$hostId").apply()
+        }
+        synchronized(astudioUiLock) {
+            astudioPromotedByHost.remove(hostId)
+            draftPrefs.edit()
+                .remove("astudio_promoted::$hostId")
+                .remove("astudio_folder_open::$hostId")
+                .apply()
         }
         val ed = draftPrefs.edit()
         val p1 = "$hostId::"
