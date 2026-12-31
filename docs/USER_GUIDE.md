@@ -191,6 +191,64 @@ iflyterm url --json           # 以结构化 JSON 输出（可与上述参数组
   iflyterm rollback               # 如需回退到升级前自动备份的上一个稳定版本
   ```
 
+### 6. 语音助手前厅模型配置（自动导入 / 自定义 API / 本机 Ollama）
+语音助手（VoiceBeta）在手机端完成离线语音识别（原始音频不上传云端），仅把转写文字通过加密通道发往电脑端「轻量前厅」整理口语、查队列或派单。前厅支持 **自动复用本机 Agent** 或 **接入任意自定义 API / 本机 Ollama**：
+
+#### 方式 A：已安装 `pi` / `Claude Code` / `Codex`（零配置自动路由）
+电脑端 `iflyterm web` 启动时默认自动探测本机 `pi`、`claude`、`codex` 配置并择优使用最快的轻量模型，无需手工配置；也可显式查看或导入：
+```powershell
+iflyterm voice sources           # 扫描本机可用的 pi / claude / codex 轻量模型（脱敏展示）
+iflyterm voice import auto       # 一键导入并写入受保护的 voice.json
+iflyterm voice status            # 查看当前语音前厅状态（不回显密钥）
+```
+
+#### 方式 B：没有上述 Agent，或想用自己的 API（推荐：手机端表单 / 交互命令）
+支持任意 **OpenAI 兼容接口**（DeepSeek、OpenAI、硅基流动、阿里云百炼等）、**Anthropic 接口**，以及**本机免 Key 服务**（如 Ollama / vLLM）：
+
+1. **手机端设置页（零碰文件、即时热生效）**：
+   打开「语音助手设置 → 电脑端模型 → **自定义 API（OpenAI / Anthropic / Ollama）**」，选择协议、填写 API Base URL、模型 ID 与 API Key（本机 Ollama 勾选「本机服务免 Key」），点击「保存并生效」即可写入电脑端受保护的 `voice.json` 并立即生效；后续可随时点击「恢复自动路由」切回本机 Agent。
+2. **电脑端交互式命令（`iflyterm voice setup`）**：
+   ```powershell
+   # 交互式引导（依次选择协议、地址、模型与密钥，支持热同步运行中的 web 服务）
+   iflyterm voice setup
+
+   # 或非交互脚本方式（通过标准输入或密钥文件传入，禁止命令行明文 --api-key）
+   echo "sk-你的Key" | iflyterm voice setup --api-base https://api.deepseek.com/v1 --model deepseek-chat --api-key-stdin
+   iflyterm voice setup --api-base http://127.0.0.1:11434/v1 --model qwen2.5:7b --no-key
+
+   # 校验与恢复默认自动路由
+   iflyterm voice status
+   iflyterm voice reset
+   ```
+3. **手动编辑 `voice.json` 或环境变量**（适合容器/脚本部署）：
+   - 配置文件路径：
+     - Windows：`%LOCALAPPDATA%\wt-mirror\voice.json`
+     - macOS：`~/Library/Application Support/iFlyTerm/voice.json`
+     - Linux：`${XDG_STATE_HOME:-~/.local/state}/iflyterm/voice.json`（Unix 权限 `0600`）
+   - OpenAI 兼容示例（Anthropic 协议把 `api_format` 改为 `"anthropic"`）：
+     ```json
+     {
+       "mode": "external",
+       "api_base": "https://api.deepseek.com/v1",
+       "api_key": "sk-你的Key",
+       "model": "deepseek-chat",
+       "api_format": "openai"
+     }
+     ```
+   - 本机 Ollama 免 Key 示例：
+     ```json
+     {
+       "mode": "external",
+       "api_base": "http://127.0.0.1:11434/v1",
+       "model": "qwen2.5:7b",
+       "api_format": "openai",
+       "no_key": true
+     }
+     ```
+   - 环境变量覆盖（优先级高于 `voice.json`）：`IFLYTERM_VOICE_API_BASE`、`IFLYTERM_VOICE_API_KEY`（或 `DEEPSEEK_API_KEY`）、`IFLYTERM_VOICE_MODEL`、`IFLYTERM_VOICE_NO_KEY=1`；也支持启动参数 `--voice-api-base`、`--voice-model`、`--voice-api-key-file <路径>`。
+
+> **安全边界**：外网接口强制要求 `https://`（且拦截内网/保留 IP 防 SSRF）；仅本机 loopback（`127.0.0.1` / `localhost` / `::1` + 显式端口）允许 `http://` 与免 Key 模式；命令行严禁明文 `--api-key` / `--voice-api-key`，所有日志与状态输出均不回显密钥。
+
 ---
 
 ## 四、常见问题

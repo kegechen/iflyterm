@@ -119,6 +119,13 @@ From the Android app, tap **More Menu → Continue in Browser (在浏览器中�
 iflyterm role list|show|set|append|clear [...]
 iflyterm peer list|send|status|req [...]
 
+# Voice Concierge (auto-import pi/claude/codex, custom OpenAI/Anthropic API, or local Ollama)
+iflyterm voice setup              # Interactive wizard for custom API / local Ollama (hot-reloads running daemon)
+iflyterm voice import auto        # Import from local pi / claude / codex config
+iflyterm voice status             # Show redacted active voice concierge config
+iflyterm voice reset              # Clear custom voice.json and restore auto-routing
+# Full voice setup guide (including Android in-app setup & voice.json): docs/USER_GUIDE.md
+
 # Authorized mobile devices (instant revocation)
 iflyterm devices list
 iflyterm devices revoke <device_id>
