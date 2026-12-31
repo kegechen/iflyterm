@@ -1,5 +1,6 @@
 package io.qzz.ifly.agychat.data
 
+import io.qzz.ifly.agychat.HostSwitchingException
 import io.qzz.ifly.agychat.HostTag
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
@@ -642,6 +643,7 @@ class AgyApiClient(
         conversationId: String,
         text: String,
         mode: String = "",
+        clientMsgId: String = "",
         hostTag: HostTag
     ) {
         val base = requireBaseUrl()
@@ -650,8 +652,93 @@ class AgyApiClient(
             put("conversation_id", conversationId)
             put("text", text)
             if (mode.isNotBlank()) put("mode", mode)
+            if (clientMsgId.isNotBlank()) put("client_msg_id", clientMsgId)
         }
         postJson("$base/api/agy/send", payload, hostTag)
+    }
+
+    /**
+     * Strict on-demand host CPU/memory metrics fetch (`GET /api/host/metrics`).
+     * Uses a 4-second timeout, truly cancels the underlying OkHttp Call on coroutine cancellation,
+     * checks `ok != false`, and distinguishes HTTP 404/501 (legacy PC server) from network errors.
+     * NEVER call from a periodic background poller.
+     */
+    suspend fun fetchHostMetrics(hostTag: HostTag): io.qzz.ifly.agychat.HostMetricsFetchResult {
+        val base = try {
+            requireBaseUrl()
+        } catch (t: Throwable) {
+            return io.qzz.ifly.agychat.HostMetricsFetchResult.Error(t.message ?: "未连接主机")
+        }
+        val metricsClient = client.newBuilder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .writeTimeout(4, TimeUnit.SECONDS)
+            .callTimeout(4, TimeUnit.SECONDS)
+            .build()
+        val req = newReq("$base/api/host/metrics", hostTag).get().build()
+        val call = metricsClient.newCall(req)
+        return suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation {
+                runCatching { call.cancel() }
+            }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (!cont.isActive) return
+                    if (e is HostSwitchingException) {
+                        cont.resumeWithException(e)
+                        return
+                    }
+                    val res = if (e is java.io.InterruptedIOException) {
+                        io.qzz.ifly.agychat.HostMetricsFetchResult.Error("获取超时，请重试", isTimeout = true)
+                    } else {
+                        io.qzz.ifly.agychat.HostMetricsFetchResult.Error(e.message?.take(80) ?: "暂无法获取主机状态")
+                    }
+                    cont.resume(res)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val result = try {
+                        response.use { resp ->
+                            if (resp.code == 404 || resp.code == 501) {
+                                io.qzz.ifly.agychat.HostMetricsFetchResult.UnsupportedLegacy
+                            } else {
+                                val body = resp.body?.string().orEmpty()
+                                if (!resp.isSuccessful) {
+                                    io.qzz.ifly.agychat.HostMetricsFetchResult.Error("HTTP ${resp.code}")
+                                } else {
+                                    val obj = JSONObject(body)
+                                    if (!obj.optBoolean("ok", true)) {
+                                        val errMsg = obj.optString("error", "").trim().ifEmpty { "主机指标采集失败" }
+                                        io.qzz.ifly.agychat.HostMetricsFetchResult.Error(errMsg)
+                                    } else {
+                                        val metrics = io.qzz.ifly.agychat.HostMetrics(
+                                            hostOs = obj.optString("host_os", "").trim(),
+                                            arch = obj.optString("arch", "").trim(),
+                                            cpuCores = obj.optInt("cpu_cores", 0),
+                                            cpuPercent = obj.optDouble("cpu_percent", -1.0),
+                                            memUsedBytes = obj.optLong("mem_used_bytes", 0L),
+                                            memTotalBytes = obj.optLong("mem_total_bytes", 0L),
+                                            memPercent = obj.optDouble("mem_percent", -1.0),
+                                            uptimeSec = obj.optLong("uptime_sec", 0L),
+                                            serverVersion = obj.optString("server_version", "").trim(),
+                                            liveSessionsCount = obj.optInt("live_sessions_count", 0),
+                                            sampledAtMs = obj.optLong("sampled_at_ms", System.currentTimeMillis())
+                                        )
+                                        io.qzz.ifly.agychat.HostMetricsFetchResult.Ok(metrics)
+                                    }
+                                }
+                            }
+                        }
+                    } catch (e: HostSwitchingException) {
+                        if (cont.isActive) cont.resumeWithException(e)
+                        return
+                    } catch (t: Throwable) {
+                        io.qzz.ifly.agychat.HostMetricsFetchResult.Error(t.message?.take(80) ?: "响应解析失败")
+                    }
+                    if (cont.isActive) cont.resume(result)
+                }
+            })
+        }
     }
 
     /**

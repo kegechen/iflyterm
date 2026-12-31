@@ -221,8 +221,11 @@ data class AgyTabSummary(
     val conversationId: String,
     val bindSource: String,
     val runState: String,
+    val mainRunState: String = "",
     val stateReason: String = "",
     val stateSeq: Long = 0L,
+    val waitingTimers: Int = 0,
+    val hasPendingAuth: Boolean = false,
     val preview: String,
     val updatedAt: String,
     val startedAt: Long = 0L,
@@ -247,6 +250,8 @@ data class AgyTabSummary(
     val resumeCmdSource: String = "",
     val resumeLocked: Boolean = false
 ) {
+    fun effectiveMainRunState(): String = mainRunState.ifBlank { runState.ifBlank { "idle" } }
+
     fun resumeMeta(): ResumeMetaView = ResumeMetaView(
         resumeCwd = resumeCwd,
         resumeCwdSource = resumeCwdSource,
@@ -271,8 +276,11 @@ data class AgyConversationSummary(
     val messageCount: Int,
     val boundPid: Long,
     val runState: String,
+    val mainRunState: String = "",
     val stateReason: String = "",
     val stateSeq: Long = 0L,
+    val waitingTimers: Int = 0,
+    val hasPendingAuth: Boolean = false,
     val draftText: String = "",
     val draftUpdatedAt: Long = 0L,
     val alias: String = "",
@@ -754,6 +762,7 @@ data class ChatSnapshot(
     val title: String,
     val boundPid: Long,
     val runState: String,
+    val mainRunState: String = "",
     val stateReason: String = "",
     val stateSeq: Long = 0L,
     val lastSeq: Int,
@@ -765,6 +774,8 @@ data class ChatSnapshot(
     val context: AgyContextStats? = null,
     val runningTasksCount: Int = 0,
     val runningSubagentsCount: Int = 0,
+    val waitingTimers: Int = 0,
+    val hasPendingAuth: Boolean = false,
     val hasActiveTimers: Boolean = false,
     val activeTimers: List<AgyTimerSummary> = emptyList(),
     val hasActiveTasks: Boolean = false,
@@ -795,6 +806,8 @@ data class ChatSnapshot(
     val resumeCmdSource: String = "",
     val resumeLocked: Boolean = false
 ) {
+    fun effectiveMainRunState(): String = mainRunState.ifBlank { runState.ifBlank { "idle" } }
+
     fun resumeMeta(): ResumeMetaView = ResumeMetaView(
         resumeCwd = resumeCwd,
         resumeCwdSource = resumeCwdSource,
@@ -889,8 +902,11 @@ object AgyJsonParser {
                     conversationId = o.optString("conversation_id", ""),
                     bindSource = o.optString("bind_source", ""),
                     runState = o.optString("run_state", "idle"),
+                    mainRunState = o.optString("main_run_state", "").ifBlank { o.optString("run_state", "idle") },
                     stateReason = o.optString("state_reason", ""),
                     stateSeq = o.optLong("state_seq", 0L),
+                    waitingTimers = o.optInt("waiting_timers", 0),
+                    hasPendingAuth = o.optBoolean("has_pending_auth", false),
                     preview = o.optString("preview", ""),
                     updatedAt = o.optString("updated_at", ""),
                     startedAt = o.optLong("started_at", 0L),
@@ -936,8 +952,11 @@ object AgyJsonParser {
                     messageCount = o.optInt("message_count", 0),
                     boundPid = o.optLong("bound_pid", 0),
                     runState = o.optString("run_state", "idle"),
+                    mainRunState = o.optString("main_run_state", "").ifBlank { o.optString("run_state", "idle") },
                     stateReason = o.optString("state_reason", ""),
                     stateSeq = o.optLong("state_seq", 0L),
+                    waitingTimers = o.optInt("waiting_timers", 0),
+                    hasPendingAuth = o.optBoolean("has_pending_auth", false),
                     draftText = o.optString("draft_text", ""),
                     draftUpdatedAt = o.optLong("draft_updated_at", 0L),
                     alias = o.optString("alias", "").trim(),
@@ -1426,13 +1445,33 @@ object AgyJsonParser {
         val hasResumeMetaFields = resumeMetaObj != null
         val parsedResumeMeta = parseResumeMeta(resumeMetaObj)
 
+        val parsedRunState = root.optString("run_state", "idle")
+        val parsedMainRunState = root.optString("main_run_state", "").trim().ifEmpty { parsedRunState }
+        val parsedRunningTasks = if (root.has("running_tasks")) {
+            root.optInt("running_tasks", root.optInt("running_tasks_count", 0))
+        } else {
+            root.optInt("running_tasks_count", 0)
+        }
+        val parsedRunningSubagents = if (root.has("running_subagents")) {
+            root.optInt("running_subagents", root.optInt("running_subagents_count", 0))
+        } else {
+            root.optInt("running_subagents_count", 0)
+        }
+        val parsedWaitingTimers = root.optInt("waiting_timers", activeTimers.size)
+        val parsedHasPendingAuth = if (root.has("has_pending_auth")) {
+            root.optBoolean("has_pending_auth", pendingAuthPrompt != null)
+        } else {
+            pendingAuthPrompt != null
+        }
+
         return ChatSnapshot(
             type = root.optString("type", "snapshot"),
             conversationId = root.optString("conversation_id", ""),
             provider = root.optString("provider", ""),
             title = root.optString("title", ""),
             boundPid = root.optLong("bound_pid", 0),
-            runState = root.optString("run_state", "idle"),
+            runState = parsedRunState,
+            mainRunState = parsedMainRunState,
             stateReason = root.optString("state_reason", ""),
             stateSeq = parsedStateSeq,
             lastSeq = parsedLastSeq,
@@ -1442,8 +1481,10 @@ object AgyJsonParser {
             pendingQuestion = pendingQuestion,
             pendingAuthPrompt = pendingAuthPrompt,
             context = contextStats,
-            runningTasksCount = root.optInt("running_tasks_count", 0),
-            runningSubagentsCount = root.optInt("running_subagents_count", 0),
+            runningTasksCount = parsedRunningTasks,
+            runningSubagentsCount = parsedRunningSubagents,
+            waitingTimers = parsedWaitingTimers,
+            hasPendingAuth = parsedHasPendingAuth,
             hasActiveTimers = hasActiveTimers,
             activeTimers = activeTimers,
             hasActiveTasks = hasActiveTasks,

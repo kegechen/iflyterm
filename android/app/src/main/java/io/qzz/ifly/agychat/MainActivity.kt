@@ -43,6 +43,7 @@ import io.qzz.ifly.agychat.data.AgySearchHit
 import io.qzz.ifly.agychat.data.AgyTabSummary
 import io.qzz.ifly.agychat.data.AppUpdateManager
 import io.qzz.ifly.agychat.data.ChatSessionStore
+import io.qzz.ifly.agychat.data.SessionRolePreset
 import io.qzz.ifly.agychat.data.ColdStartSkeletonStore
 import io.qzz.ifly.agychat.data.ConversationsPayload
 import io.qzz.ifly.agychat.data.DiagLogStore
@@ -150,6 +151,8 @@ class MainActivity : AppCompatActivity() {
     private var appVersionLabel: String = ""
     private var appVersionFull: String = ""
     private var latestPayload: ConversationsPayload? = null
+    private var selectedRoleFilterKey: String = ""
+    private var lastRoleFilterSig: String = ""
     private var searchQuery: String = ""
     private var searchJob: Job? = null
     private var isServerSearching: Boolean = false
@@ -191,6 +194,12 @@ class MainActivity : AppCompatActivity() {
             fedHostsFetchJob?.cancel()
             fedHostsFetchJob = null
             lastFedHostsFetchMs = 0L
+            selectedRoleFilterKey = ""
+            lastRoleFilterSig = ""
+            if (::binding.isInitialized) {
+                binding.barRoleFilter.visibility = View.GONE
+                binding.barRoleFilter.removeAllViews()
+            }
             updateFedLockdownPill(false)
             pendingSkeletonCaptureRunnable?.let { binding.rvConversations.removeCallbacks(it) }
             pendingSkeletonCaptureRunnable = null
@@ -696,7 +705,7 @@ class MainActivity : AppCompatActivity() {
             val blueColor = ContextCompat.getColor(this, R.color.accent_blue)
 
             if (hasHeaderWarn) {
-                val titleSb = SpannableStringBuilder("⚠ ")
+                val titleSb = SpannableStringBuilder("⚠\uFE0E ")
                 titleSb.setSpan(
                     ForegroundColorSpan(amberColor),
                     0,
@@ -727,15 +736,15 @@ class MainActivity : AppCompatActivity() {
                     if (serverVerTag.isNotEmpty()) subSb.append(serverVerTag)
                 }
                 health != null && health.frozenVersions.isNotEmpty() -> {
-                    appendColored("⚠ 已冻结 ${health.frozenVersions.size} 版", amberColor)
+                    appendColored("⚠\uFE0E 已冻结 ${health.frozenVersions.size} 版", amberColor)
                     if (serverVerTag.isNotEmpty()) subSb.append(serverVerTag)
                 }
                 upgradeStatus.kind == ServerUpgradeManager.StatusKind.WARNING_OUTDATED -> {
-                    appendColored("⚠ ${upgradeStatus.shortLabel}", amberColor)
+                    appendColored("⚠\uFE0E ${upgradeStatus.shortLabel}", amberColor)
                     if (serverVerTag.isNotEmpty()) subSb.append(serverVerTag)
                 }
                 health?.lastRollback != null -> {
-                    appendColored("⚠ 已自动回退", amberColor)
+                    appendColored("⚠\uFE0E 已自动回退", amberColor)
                     if (serverVerTag.isNotEmpty()) subSb.append(serverVerTag)
                 }
                 health != null && health.stagedUpdateVersion.isNotBlank() -> {
@@ -828,7 +837,7 @@ class MainActivity : AppCompatActivity() {
         if (dupMatch is DuplicateHostMatch.RelayFingerprintConflict) {
             val oldHost = dupMatch.existing
             val warnMsg = buildString {
-                append("⚠️ 安全警告：节点 ID 相同，但电脑公钥指纹已发生变化！\n\n")
+                append("⚠\uFE0E 安全警告：节点 ID 相同，但电脑公钥指纹已发生变化！\n\n")
                 append("已有主机：${oldHost.name}\n")
                 append("原指纹：${fpShort(oldHost.relayPcFp)}\n")
                 append("新指纹：${fpShort(dupMatch.newPcFp)}\n\n")
@@ -993,7 +1002,7 @@ class MainActivity : AppCompatActivity() {
             }
             add(
                 ThemeHelper.SheetAction(
-                    title = if (tab.pinned) "取消置顶" else "📌 置顶会话",
+                    title = if (tab.pinned) "取消置顶" else "置顶会话",
                     subtitle = if (tab.pinned) "恢复至常规排序位置" else "固定在活跃列表最顶部，跨重启持久化"
                 ) {
                     toggleSessionPin(tab.conversationId, tab.wtPid, !tab.pinned, displayTitle)
@@ -1005,7 +1014,7 @@ class MainActivity : AppCompatActivity() {
                     val promoted = tab.conversationId in ChatSessionStore.getAStudioPromotedIds(curHostId)
                     add(
                         ThemeHelper.SheetAction(
-                            title = if (promoted) "📁 收回到 AStudio 历史" else "↗ 移出到主列表",
+                            title = if (promoted) "收回到 AStudio 历史" else "↗\uFE0E 移出到主列表",
                             subtitle = if (promoted) "折叠收纳进「更多 AStudio 历史对话」" else "固定显示在主会话列表中"
                         ) {
                             if (promoted) {
@@ -1021,7 +1030,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 add(
                     ThemeHelper.SheetAction(
-                        title = "🤖 切换 AStudio 模型 / 权限",
+                        title = "切换 AStudio 模型 / 权限",
                         subtitle = "为当前 AStudio 会话指定模型、推理强度与权限模式"
                     ) {
                         AStudioSheetHelper.showModelSheet(
@@ -1037,7 +1046,7 @@ class MainActivity : AppCompatActivity() {
                 val curRole = tab.role
                 add(
                     ThemeHelper.SheetAction(
-                        title = if (curRole != null) "🎭 设置角色（当前：${curRole.badge}）" else "🎭 设置会话角色",
+                        title = if (curRole != null) "设置角色（当前：${curRole.badge}）" else "设置会话角色",
                         subtitle = if (curRole != null) {
                             "切换预设、调整徽标、附加约束或写代码拦截"
                         } else {
@@ -1188,7 +1197,7 @@ class MainActivity : AppCompatActivity() {
         }
         ThemeHelper.showActionSheet(
             context = this,
-            title = "⚡ 协同组（${team.memberCount} 会话）",
+            title = "协同组（${team.memberCount} 会话）",
             subtitle = "独立协同分组，互不干扰其他并行会话组",
             options = options
         )
@@ -1633,347 +1642,32 @@ class MainActivity : AppCompatActivity() {
             showHostManagerSheet()
             return
         }
-        val dp = resources.displayMetrics.density
-        val (sheet, root) = ThemeHelper.createStyledSheet(this)
-        networkStatusSheet = sheet
-        sheet.setOnDismissListener {
-            if (networkStatusSheet === sheet) networkStatusSheet = null
-        }
-
-        val sheetTitle = if (fromError) "连接异常 · ${active.name}" else "连接状态 · ${active.name}"
-        val headerView = ThemeHelper.createSheetHeader(
-            this,
-            sheetTitle,
-            when (active.mode) {
-                ConnectionMode.RELAY -> formatRelayTransportSubtitle(app.getActiveTunnelStatus())
-                ConnectionMode.TSNET -> "内置 Tailscale (TS)"
-                ConnectionMode.DIRECT -> "局域网直连 (LAN)"
+        networkStatusSheet = ConnectionStatusSheetHelper.show(
+            activity = this,
+            scope = scope,
+            active = active,
+            fromError = fromError,
+            lastLoadedOk = lastLoadedOk,
+            lastFetchError = lastFetchError,
+            lastFetchRttMs = lastFetchRttMs,
+            formatRelayTransportSubtitle = ::formatRelayTransportSubtitle,
+            onP2PModeChanged = {
+                refreshStatusUi()
+                binding.root.postDelayed({
+                    if (!isFinishing && !isDestroyed && app.getActiveHostId() == active.id) {
+                        refreshStatusUi()
+                    }
+                }, 350L)
+            },
+            onOpenHostSettings = { showHostEditorSheet(active) },
+            onReconnect = { retryConnection(showToastOnError = true) },
+            onScanRepair = { launchQrScanner() },
+            onOpenDiagLog = { startActivity(Intent(this@MainActivity, DiagLogActivity::class.java)) },
+            onOpenHostManager = { showHostManagerSheet() },
+            onSheetDismissed = { dismissed ->
+                if (networkStatusSheet === dismissed) networkStatusSheet = null
             }
         )
-        val headerTitleView = headerView.getChildAt(0) as? TextView
-        val headerSubtitleView = headerView.getChildAt(1) as? TextView
-        root.addView(headerView)
-
-        val body = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-
-        val webTarget = AgyChatApp.resolveWebBrowserTarget(active)
-        val infoCard = TextView(this).apply {
-            textSize = 12.5f
-            setLineSpacing(0f, 1.32f)
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
-            setBackgroundResource(R.drawable.bg_tool_card)
-            setPadding((14 * dp).toInt(), (12 * dp).toInt(), (14 * dp).toInt(), (12 * dp).toInt())
-        }
-
-        fun renderStatusSnapshot() {
-            val st = app.getActiveTunnelStatus()
-            val isRelayP2pActive = active.mode == ConnectionMode.RELAY &&
-                st.state == "running" &&
-                (st.transportPath == TsnetStatus.TRANSPORT_LAN_P2P ||
-                    st.transportPath == TsnetStatus.TRANSPORT_WAN_P2P)
-            val effectiveRtt = when {
-                isRelayP2pActive && st.p2pRttMs > 0L -> st.p2pRttMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                active.mode == ConnectionMode.RELAY && st.rttMs > 0 -> st.rttMs
-                active.mode == ConnectionMode.TSNET && st.rttMs > 0 -> st.rttMs
-                lastFetchRttMs > 0 -> lastFetchRttMs
-                else -> 0
-            }
-            val qualityLabel = when {
-                effectiveRtt <= 0 -> ""
-                effectiveRtt < 120 -> " · 信号优 (${effectiveRtt}ms)"
-                effectiveRtt < 350 -> " · 信号中 (${effectiveRtt}ms)"
-                else -> " · 信号弱 (${effectiveRtt}ms)"
-            }
-            val modeTag = when (active.mode) {
-                ConnectionMode.RELAY -> formatRelayTransportSubtitle(st)
-                ConnectionMode.TSNET -> "内置 Tailscale (TS)"
-                ConnectionMode.DIRECT -> "局域网直连 (LAN)"
-            }
-            val currentlyInError = when {
-                active.mode == ConnectionMode.DIRECT -> lastFetchError.isNotBlank()
-                !TsnetBridge.loaded -> true
-                st.state == "running" -> lastFetchError.isNotBlank()
-                else -> fromError
-            }
-            headerTitleView?.text = if (currentlyInError) "连接异常 · ${active.name}" else "连接状态 · ${active.name}"
-            headerSubtitleView?.text = if (currentlyInError) "$modeTag · 请检查连接配置或重试" else modeTag
-            headerSubtitleView?.setTextColor(
-                ContextCompat.getColor(
-                    this@MainActivity,
-                    if (currentlyInError) R.color.status_red else R.color.text_muted
-                )
-            )
-            val stateIncludesFetchError = (active.mode == ConnectionMode.DIRECT && lastFetchError.isNotBlank()) ||
-                (active.mode != ConnectionMode.DIRECT && st.state == "running" && lastFetchError.isNotBlank())
-            val stateDesc = when {
-                app.isPairingInProgress && !app.hasServerConfigured() -> "正在完成设备配对..."
-                active.mode == ConnectionMode.DIRECT -> when {
-                    lastFetchError.isNotBlank() -> "网络异常：$lastFetchError"
-                    lastLoadedOk -> "直连在线$qualityLabel"
-                    else -> "正在连接直连地址..."
-                }
-                !TsnetBridge.loaded -> "内置隧道组件加载失败"
-                st.state == "running" && lastFetchError.isNotBlank() -> "隧道已连，但接口请求失败：$lastFetchError"
-                st.state == "running" -> "在线$qualityLabel"
-                st.state == "pc_offline" -> "主机离线（等待电脑上线）"
-                st.state == "needs_login" -> "需要完成 Tailscale 授权登录"
-                st.state == "revoked" -> "当前设备证书已被电脑吊销"
-                st.state == "token_expired" -> "官方中转通行证已过期（点击名额管理一键续期）"
-                st.state == "not_bound" || st.state == "unbound" -> "主机未绑定到当前中转账号，请在电脑重新配对"
-                st.state == "stopped" -> "加密通道未启动"
-                st.state == "error" -> if (fromError) "连接失败，可调整配置或立即重连" else "网络波动，正在自动重连..."
-                else -> if (fromError) "连接超时，未能建立加密通道" else "正在建立加密通道..."
-            }
-
-            infoCard.text = buildString {
-                append("状态：$stateDesc\n")
-                when (active.mode) {
-                    ConnectionMode.RELAY -> {
-                        if (isRelayP2pActive) {
-                            val accelDesc = if (st.transportPath == TsnetStatus.TRANSPORT_LAN_P2P) {
-                                "局域网直连加速 (QUIC E2EE)"
-                            } else {
-                                "P2P 直连加速 (QUIC E2EE)"
-                            }
-                            append("加速路径：$accelDesc\n")
-                            if (st.p2pRttMs > 0L) {
-                                append("实时延迟：${st.p2pRttMs} ms\n")
-                            }
-                        }
-                        if (st.state == "running") {
-                            val showNatType = st.p2pNatType.isNotBlank() &&
-                                !(st.p2pNatType == TsnetStatus.NAT_UNKNOWN && st.p2pStunServer.isBlank())
-                            if (showNatType) {
-                                append("NAT 类型：${GlobalMoreSheetHelper.formatNatTypeLabel(st.p2pNatType)}\n")
-                            }
-                            if (st.p2pStunServer.isNotBlank()) {
-                                append("探测节点：${st.p2pStunServer}\n")
-                            }
-                        }
-                        append("直连策略：${GlobalMoreSheetHelper.p2pModeDisplayName(app.getP2PMode())}\n")
-                        if (active.relayDeviceId.isNotBlank()) append("设备 ID：${active.relayDeviceId}\n")
-                        if (st.deviceFp.length >= 16) append("手机指纹：${st.deviceFp.take(10)}...${st.deviceFp.takeLast(6)}\n")
-                        append("网页对话：电脑终端运行 iflyterm url 获取浏览器地址\n")
-                    }
-                    ConnectionMode.TSNET -> {
-                        if (st.tailscaleIp.isNotBlank()) append("Tailscale IP：${st.tailscaleIp}\n")
-                        append("目标地址：${active.tsTargetAddr}\n")
-                    }
-                    ConnectionMode.DIRECT -> {
-                        append("目标地址：${active.directUrl}\n")
-                    }
-                }
-                val err = if (stateIncludesFetchError) st.lastError else lastFetchError.ifBlank { st.lastError }
-                if (err.isNotBlank()) {
-                    append("最近错误：$err")
-                }
-            }.trim()
-        }
-
-        renderStatusSnapshot()
-        body.addView(
-            infoCard,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = (if (webTarget != null) 6 else 10).let { (it * dp).toInt() }
-            }
-        )
-        if (active.mode == ConnectionMode.RELAY) {
-            val p2pSelector = GlobalMoreSheetHelper.buildP2PModeSelectorView(
-                context = this,
-                showSectionTitle = true,
-                onModeSelected = {
-                    renderStatusSnapshot()
-                    refreshStatusUi()
-                    binding.root.postDelayed({
-                        if (!isFinishing && !isDestroyed && sheet.isShowing && app.getActiveHostId() == active.id) {
-                            renderStatusSnapshot()
-                            refreshStatusUi()
-                        }
-                    }, 350L)
-                }
-            )
-            body.addView(
-                p2pSelector,
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = (10 * dp).toInt()
-                }
-            )
-        }
-        if (webTarget != null) {
-            val webChatUrl = AgyChatApp.buildWebSessionUrl(webTarget.baseUrl)
-            if (webChatUrl != null) {
-                val webRow = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding((4 * dp).toInt(), (2 * dp).toInt(), (4 * dp).toInt(), (10 * dp).toInt())
-                }
-                val tvCopyWeb = TextView(this).apply {
-                    text = if (webTarget.requiresSystemTailscale) "📋 复制网页对话链接（需 Tailscale）" else "📋 复制网页对话链接"
-                    textSize = 12.5f
-                    setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_blue))
-                    setOnClickListener {
-                        GlobalMoreSheetHelper.copyWebUrlWithHint(
-                            this@MainActivity,
-                            webChatUrl,
-                            webTarget.requiresSystemTailscale
-                        )
-                    }
-                }
-                webRow.addView(tvCopyWeb, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                if (!webTarget.requiresSystemTailscale) {
-                    val tvOpenWeb = TextView(this).apply {
-                        text = "浏览器打开 ↗"
-                        textSize = 12.5f
-                        setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_blue))
-                        setPadding((12 * dp).toInt(), 0, 0, 0)
-                        setOnClickListener {
-                            sheet.dismiss()
-                            GlobalMoreSheetHelper.openExternalUrl(this@MainActivity, webChatUrl)
-                        }
-                    }
-                    webRow.addView(tvOpenWeb)
-                }
-                body.addView(webRow)
-            }
-        }
-
-        val primaryRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-        if (fromError) {
-            val btnEditHostPrimary = com.google.android.material.button.MaterialButton(this).apply {
-                text = "连接设置"
-                textSize = 13f
-                setOnClickListener {
-                    sheet.dismiss()
-                    showHostEditorSheet(active)
-                }
-            }
-            val btnReconnectSecondary = com.google.android.material.button.MaterialButton(
-                this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
-            ).apply {
-                text = "立即重连刷新"
-                textSize = 13f
-                setOnClickListener {
-                    sheet.dismiss()
-                    retryConnection(showToastOnError = true)
-                }
-            }
-            primaryRow.addView(btnEditHostPrimary, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f).apply { marginEnd = (8 * dp).toInt() })
-            primaryRow.addView(btnReconnectSecondary, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f))
-            body.addView(primaryRow)
-
-            val secondaryRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(0, (6 * dp).toInt(), 0, 0)
-            }
-            val btnScanPair = com.google.android.material.button.MaterialButton(
-                this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
-            ).apply {
-                text = "扫码重新配对"
-                textSize = 12.5f
-                setOnClickListener {
-                    sheet.dismiss()
-                    launchQrScanner()
-                }
-            }
-            val btnSwitch = com.google.android.material.button.MaterialButton(
-                this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
-            ).apply {
-                text = "切换主机"
-                textSize = 12.5f
-                setOnClickListener {
-                    sheet.dismiss()
-                    showHostManagerSheet()
-                }
-            }
-            secondaryRow.addView(btnScanPair, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (8 * dp).toInt() })
-            secondaryRow.addView(btnSwitch, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            body.addView(secondaryRow)
-
-            val btnDiagLink = com.google.android.material.button.MaterialButton(
-                this, null, com.google.android.material.R.attr.borderlessButtonStyle
-            ).apply {
-                text = "查看连接诊断日志"
-                textSize = 12.5f
-                setOnClickListener {
-                    sheet.dismiss()
-                    startActivity(Intent(this@MainActivity, DiagLogActivity::class.java))
-                }
-            }
-            body.addView(
-                btnDiagLink,
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    gravity = Gravity.CENTER_HORIZONTAL
-                    topMargin = (2 * dp).toInt()
-                }
-            )
-        } else {
-            val btnReconnect = com.google.android.material.button.MaterialButton(this).apply {
-                text = "立即重连刷新"
-                textSize = 13f
-                setOnClickListener {
-                    sheet.dismiss()
-                    retryConnection(showToastOnError = true)
-                }
-            }
-            val btnEditHost = com.google.android.material.button.MaterialButton(
-                this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
-            ).apply {
-                text = "连接设置"
-                textSize = 13f
-                setOnClickListener {
-                    sheet.dismiss()
-                    showHostEditorSheet(active)
-                }
-            }
-            primaryRow.addView(btnReconnect, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f).apply { marginEnd = (8 * dp).toInt() })
-            primaryRow.addView(btnEditHost, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            body.addView(primaryRow)
-
-            val secondaryRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(0, (6 * dp).toInt(), 0, 0)
-            }
-            val btnSwitch = com.google.android.material.button.MaterialButton(
-                this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
-            ).apply {
-                text = "切换 / 管理主机"
-                textSize = 12.5f
-                setOnClickListener {
-                    sheet.dismiss()
-                    showHostManagerSheet()
-                }
-            }
-            val btnDiag = com.google.android.material.button.MaterialButton(
-                this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
-            ).apply {
-                text = "连接诊断日志"
-                textSize = 12.5f
-                setOnClickListener {
-                    sheet.dismiss()
-                    startActivity(Intent(this@MainActivity, DiagLogActivity::class.java))
-                }
-            }
-            secondaryRow.addView(btnSwitch, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (8 * dp).toInt() })
-            secondaryRow.addView(btnDiag, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            body.addView(secondaryRow)
-        }
-
-        val maxH = (resources.displayMetrics.heightPixels * 0.78f).toInt()
-        val scroll = MaxHeightScrollView(this, maxH).apply {
-            isVerticalScrollBarEnabled = false
-            addView(body)
-        }
-        root.addView(
-            scroll,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        )
-
-        sheet.setContentView(root)
-        ThemeHelper.safeShowSheet(this, sheet)
     }
 
     private fun resetConnectionTracking(clearFetchError: Boolean = true) {
@@ -3199,7 +2893,7 @@ class MainActivity : AppCompatActivity() {
         val options = buildList {
             add(
                 ThemeHelper.SheetAction(
-                    title = if (conv.pinned) "取消置顶" else "📌 置顶对话",
+                    title = if (conv.pinned) "取消置顶" else "置顶对话",
                     subtitle = when {
                         conv.pinned -> "恢复至常规排序位置"
                         isHidden -> "置顶并恢复显示在历史对话顶部，跨重启持久化"
@@ -3220,7 +2914,7 @@ class MainActivity : AppCompatActivity() {
                     val promoted = conv.conversationId in ChatSessionStore.getAStudioPromotedIds(curHostId)
                     add(
                         ThemeHelper.SheetAction(
-                            title = if (promoted) "📁 收回到 AStudio 历史" else "↗ 移出到主列表",
+                            title = if (promoted) "收回到 AStudio 历史" else "↗\uFE0E 移出到主列表",
                             subtitle = if (promoted) "折叠收纳进「更多 AStudio 历史对话」" else "固定显示在主会话列表中"
                         ) {
                             if (promoted) {
@@ -3238,7 +2932,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 add(
                     ThemeHelper.SheetAction(
-                        title = "🤖 切换 AStudio 模型 / 权限",
+                        title = "切换 AStudio 模型 / 权限",
                         subtitle = "为当前 AStudio 会话指定模型、推理强度与权限模式"
                     ) {
                         AStudioSheetHelper.showModelSheet(
@@ -3253,7 +2947,7 @@ class MainActivity : AppCompatActivity() {
             val curRole = conv.role
             add(
                 ThemeHelper.SheetAction(
-                    title = if (curRole != null) "🎭 设置角色（当前：${curRole.badge}）" else "🎭 设置会话角色",
+                    title = if (curRole != null) "设置角色（当前：${curRole.badge}）" else "设置会话角色",
                     subtitle = if (curRole != null) {
                         "修改或清除该对话的角色与附加约束"
                     } else {
@@ -3470,6 +3164,197 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private fun renderRoleFilterBar(payload: ConversationsPayload) {
+        val entries = RoleFilterLogic.collectEntries(payload.tabs, payload.conversations)
+        if (entries.isEmpty()) {
+            selectedRoleFilterKey = ""
+            lastRoleFilterSig = ""
+            binding.barRoleFilter.visibility = View.GONE
+            binding.barRoleFilter.removeAllViews()
+            return
+        }
+        val screenWidthDp = resources.configuration.screenWidthDp
+        val maxVisible = when {
+            screenWidthDp >= 440 -> 4
+            screenWidthDp >= 370 -> 3
+            else -> 2
+        }
+        val packed = RoleFilterLogic.packSingleRow(entries, selectedRoleFilterKey, maxVisible)
+        selectedRoleFilterKey = packed.resolvedActiveKey
+        val sig = buildString {
+            append(selectedRoleFilterKey).append('|').append(maxVisible).append('|')
+            append(ThemeHelper.isNightMode(this@MainActivity)).append('|')
+            for (e in entries) {
+                append(e.key).append(':').append(e.badge).append(':').append(e.color).append(':').append(e.count).append(';')
+            }
+        }
+        binding.barRoleFilter.visibility = View.VISIBLE
+        if (sig == lastRoleFilterSig && binding.barRoleFilter.childCount > 0) return
+        lastRoleFilterSig = sig
+        binding.barRoleFilter.removeAllViews()
+
+        val dp = resources.displayMetrics.density
+        val night = ThemeHelper.isNightMode(this)
+        val gapPx = (6 * dp).toInt()
+        val accentBlue = ContextCompat.getColor(this, R.color.accent_blue)
+        val pillBg = ContextCompat.getColor(this, R.color.bg_badge)
+        val borderSubtle = ContextCompat.getColor(this, R.color.border_subtle)
+        val textSecondary = ContextCompat.getColor(this, R.color.text_secondary)
+        val rippleBlue = ContextCompat.getColor(this, R.color.fed_ripple_blue)
+
+        val insetV = (6 * dp).toInt()
+        val padV = (10 * dp).toInt()
+        fun createFilterChipBg(fill: Int, stroke: Int, ripple: Int): android.graphics.drawable.Drawable {
+            val content = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 999f * dp
+                setColor(fill)
+                if (stroke != Color.TRANSPARENT) {
+                    setStroke((1 * dp).toInt().coerceAtLeast(1), stroke)
+                }
+            }
+            val mask = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 999f * dp
+                setColor(Color.WHITE)
+            }
+            val rippleBg = android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(ripple),
+                content,
+                mask
+            )
+            return android.graphics.drawable.InsetDrawable(rippleBg, 0, insetV, 0, insetV)
+        }
+
+        val allSelected = selectedRoleFilterKey.isEmpty()
+        val btnAll = TextView(this).apply {
+            text = "全部"
+            textSize = 12f
+            setTypeface(null, if (allSelected) Typeface.BOLD else Typeface.NORMAL)
+            maxLines = 1
+            gravity = Gravity.CENTER
+            minHeight = (44 * dp).toInt()
+            setTextColor(if (allSelected) Color.WHITE else textSecondary)
+            background = createFilterChipBg(
+                fill = if (allSelected) accentBlue else pillBg,
+                stroke = if (allSelected) Color.TRANSPARENT else borderSubtle,
+                ripple = rippleBlue
+            )
+            setPadding((11 * dp).toInt(), padV, (11 * dp).toInt(), padV)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                if (selectedRoleFilterKey.isNotEmpty()) {
+                    selectedRoleFilterKey = ""
+                    latestPayload?.let { renderPayload(it) }
+                }
+            }
+        }
+        binding.barRoleFilter.addView(btnAll)
+
+        val darkInkText = Color.parseColor("#0F172A")
+        for (ent in packed.visible) {
+            val active = selectedRoleFilterKey == ent.key
+            val resolved = UiFormatHelper.resolveRoleColor(this, ent.color)
+            val ripple = androidx.core.graphics.ColorUtils.setAlphaComponent(resolved.fg, if (night) 56 else 40)
+            val chip = TextView(this).apply {
+                text = "${ent.badge} ${ent.count}"
+                textSize = 12f
+                fontFeatureSettings = "tnum"
+                setTypeface(null, Typeface.BOLD)
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                maxWidth = (118 * dp).toInt()
+                gravity = Gravity.CENTER
+                minHeight = (44 * dp).toInt()
+                if (active) {
+                    // WCAG AA solid selected state: Light uses fg + white (>=5.3:1), Dark uses dot + #0F172A (>=7:1)
+                    setTextColor(if (night) darkInkText else Color.WHITE)
+                    background = createFilterChipBg(
+                        fill = if (night) resolved.dot else resolved.fg,
+                        stroke = Color.TRANSPARENT,
+                        ripple = ripple
+                    )
+                } else {
+                    setTextColor(resolved.fg)
+                    background = createFilterChipBg(
+                        fill = resolved.bg,
+                        stroke = resolved.border,
+                        ripple = ripple
+                    )
+                }
+                setPadding((10 * dp).toInt(), padV, (10 * dp).toInt(), padV)
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    selectedRoleFilterKey = if (selectedRoleFilterKey == ent.key) "" else ent.key
+                    latestPayload?.let { renderPayload(it) }
+                }
+            }
+            binding.barRoleFilter.addView(
+                chip,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginStart = gapPx
+                }
+            )
+        }
+
+        if (packed.overflow.isNotEmpty()) {
+            val btnMore = TextView(this).apply {
+                text = "+${packed.overflow.size} ▾"
+                textSize = 12f
+                fontFeatureSettings = "tnum"
+                setTypeface(null, Typeface.BOLD)
+                maxLines = 1
+                gravity = Gravity.CENTER
+                minHeight = (44 * dp).toInt()
+                setTextColor(textSecondary)
+                background = createFilterChipBg(pillBg, borderSubtle, rippleBlue)
+                setPadding((10 * dp).toInt(), padV, (10 * dp).toInt(), padV)
+                isClickable = true
+                isFocusable = true
+                contentDescription = "展开更多角色筛选"
+                setOnClickListener {
+                    val actions = buildList {
+                        add(
+                            ThemeHelper.SheetAction(
+                                title = if (selectedRoleFilterKey.isEmpty()) "全部角色（当前）" else "全部角色",
+                                subtitle = "取消角色筛选，显示全部会话"
+                            ) {
+                                selectedRoleFilterKey = ""
+                                latestPayload?.let { renderPayload(it) }
+                            }
+                        )
+                        for (ent in entries) {
+                            val isSel = selectedRoleFilterKey == ent.key
+                            add(
+                                ThemeHelper.SheetAction(
+                                    title = if (isSel) "${ent.badge}（${ent.count} · 当前）" else "${ent.badge}（${ent.count}）",
+                                    subtitle = ent.name
+                                ) {
+                                    selectedRoleFilterKey = if (isSel) "" else ent.key
+                                    latestPayload?.let { renderPayload(it) }
+                                }
+                            )
+                        }
+                    }
+                    ThemeHelper.showActionSheet(
+                        context = this@MainActivity,
+                        title = "按会话角色筛选",
+                        subtitle = "共 ${entries.size} 类角色",
+                        options = actions
+                    )
+                }
+            }
+            binding.barRoleFilter.addView(
+                btnMore,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginStart = gapPx
+                }
+            )
+        }
+    }
+
     private fun renderPayload(
         rawPayload: ConversationsPayload,
         fromLiveFetch: Boolean = false,
@@ -3477,6 +3362,8 @@ class MainActivity : AppCompatActivity() {
     ) {
         val payload = applyPinOverrides(rawPayload)
         latestPayload = payload
+        renderRoleFilterBar(payload)
+        val activeRoleKey = selectedRoleFilterKey
         val hostId = AgyChatApp.instance.getActiveHostId()
         val dynamicSort = AgyChatApp.instance.isDynamicConversationSortEnabled()
         orderStabilizer.syncAnchors(
@@ -3492,6 +3379,7 @@ class MainActivity : AppCompatActivity() {
         val rows = mutableListOf<ListRow>()
         val tabComparator = orderStabilizer.tabComparator(dynamicSort, ::effectiveActivityMs)
         val chatTabs = payload.tabs.filter { t ->
+            if (!RoleFilterLogic.matchesRoleFilter(t.role, activeRoleKey)) return@filter false
             val code = UiFormatHelper.shortSessionCode(t.conversationId)
             val contentHit = hasServerHits && (
                 (t.conversationId.isNotBlank() && serverSearchHitsByConvId.containsKey(t.conversationId)) ||
@@ -3532,10 +3420,12 @@ class MainActivity : AppCompatActivity() {
                 !c.pinned &&
                 (c.conversationId.isBlank() || c.conversationId !in promotedAStudioIds)
 
-        val primaryChatTabs = if (q.isEmpty()) chatTabs.filter { !isFoldedAStudioTab(it) } else chatTabs
-        val foldedAStudioTabs = if (q.isEmpty()) chatTabs.filter { isFoldedAStudioTab(it) } else emptyList()
-        val allUnboundHistoryRaw = sortedUnboundHistory(payload)
-        val foldedAStudioHist = if (q.isEmpty()) allUnboundHistoryRaw.filter { isFoldedAStudioConv(it) } else emptyList()
+        val primaryChatTabs = if (q.isEmpty() && activeRoleKey.isEmpty()) chatTabs.filter { !isFoldedAStudioTab(it) } else chatTabs
+        val foldedAStudioTabs = if (q.isEmpty() && activeRoleKey.isEmpty()) chatTabs.filter { isFoldedAStudioTab(it) } else emptyList()
+        val allUnboundHistoryRaw = sortedUnboundHistory(payload).filter { c ->
+            RoleFilterLogic.matchesRoleFilter(c.role, activeRoleKey)
+        }
+        val foldedAStudioHist = if (q.isEmpty() && activeRoleKey.isEmpty()) allUnboundHistoryRaw.filter { isFoldedAStudioConv(it) } else emptyList()
         val totalFoldedAStudio = foldedAStudioTabs.size + foldedAStudioHist.size
 
         if (primaryChatTabs.isNotEmpty()) {
@@ -3580,6 +3470,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         val otherTabs = payload.tabs.filter { t ->
+            if (!RoleFilterLogic.matchesRoleFilter(t.role, activeRoleKey)) return@filter false
             !t.hasAgy && (q.isEmpty() ||
                 matchesAliasQuery(t.alias, q) ||
                 t.title.lowercase(Locale.ROOT).contains(q) ||
@@ -3594,7 +3485,7 @@ class MainActivity : AppCompatActivity() {
                 rows.add(ListRow.TabRow(t, "", isDismissingState = dismissing))
             }
         }
-        val allUnboundHistory = if (q.isEmpty()) allUnboundHistoryRaw.filter { !isFoldedAStudioConv(it) } else allUnboundHistoryRaw
+        val allUnboundHistory = if (q.isEmpty() && activeRoleKey.isEmpty()) allUnboundHistoryRaw.filter { !isFoldedAStudioConv(it) } else allUnboundHistoryRaw
         val unboundById = allUnboundHistory.associateBy { it.conversationId }
         val history: List<AgyConversationSummary> = if (q.isEmpty()) {
             allUnboundHistory
@@ -3742,6 +3633,20 @@ class MainActivity : AppCompatActivity() {
                 onSecondary = {
                     binding.etSearch.setText("")
                     binding.etSearch.requestFocus()
+                }
+            )
+        } else if (activeRoleKey.isNotEmpty()) {
+            renderHomeContentMode(
+                mode = HomeContentMode.EMPTY_SEARCH,
+                title = "当前角色下暂无会话",
+                subtitle = "该角色筛选条件下没有匹配的活跃终端或历史对话",
+                visualType = EmptyVisualType.ICON,
+                iconRes = R.drawable.ic_search,
+                iconTintRes = R.color.text_muted,
+                secondaryText = "显示全部角色",
+                onSecondary = {
+                    selectedRoleFilterKey = ""
+                    latestPayload?.let { renderPayload(it) }
                 }
             )
         } else {
@@ -4020,9 +3925,13 @@ class MainActivity : AppCompatActivity() {
     private fun jumpToNextAttentionSession(targetState: String) {
         if (targetState != SessionStateHelper.STATE_NEEDS_REVIEW && targetState != SessionStateHelper.STATE_ERROR) return
         adapter.closeOpenSwipe(animate = false)
-        // Clear active search filter so the target card is guaranteed to be visible in static order.
+        // Clear active search & role filters so the target card is guaranteed to be visible in static order.
         if (searchQuery.isNotEmpty()) {
             binding.etSearch.setText("")
+        }
+        if (selectedRoleFilterKey.isNotEmpty()) {
+            selectedRoleFilterKey = ""
+            latestPayload?.let { renderPayload(it) }
         }
         val currentRows = adapter.currentRows()
         val matching = currentRows.filterIsInstance<ListRow.TabRow>().filter { row ->
@@ -4221,7 +4130,7 @@ class MainActivity : AppCompatActivity() {
                     if (hasWarning) {
                         val sb = SpannableStringBuilder("$baseName ")
                         val s = sb.length
-                        sb.append("⚠")
+                        sb.append("⚠\uFE0E")
                         sb.setSpan(ForegroundColorSpan(amberColor), s, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                         text = sb
                     } else {
@@ -4289,7 +4198,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (upSt.kind == ServerUpgradeManager.StatusKind.WARNING_OUTDATED) {
                     infoCol.addView(TextView(this).apply {
-                        text = "⚠ 服务端 ${upSt.currentVersion} · ${upSt.shortLabel}"
+                        text = "⚠\uFE0E 服务端 ${upSt.currentVersion} · ${upSt.shortLabel}"
                         textSize = 11f
                         setTextColor(amberColor)
                         maxLines = 1
@@ -4307,7 +4216,7 @@ class MainActivity : AppCompatActivity() {
                     })
                 } else if (hasFrozen) {
                     infoCol.addView(TextView(this).apply {
-                        text = "⚠ 已冻结 ${hHealth!!.frozenVersions.size} 个升级版本，点击详情查看"
+                        text = "⚠\uFE0E 已冻结 ${hHealth!!.frozenVersions.size} 个升级版本，点击详情查看"
                         textSize = 11f
                         setTextColor(amberColor)
                         maxLines = 1
@@ -4316,7 +4225,7 @@ class MainActivity : AppCompatActivity() {
                     })
                 } else if (hasRollback) {
                     infoCol.addView(TextView(this).apply {
-                        text = "⚠ 上次升级已自动回退，点击详情查看"
+                        text = "⚠\uFE0E 上次升级已自动回退，点击详情查看"
                         textSize = 11f
                         setTextColor(amberColor)
                         maxLines = 1
@@ -4425,7 +4334,7 @@ class MainActivity : AppCompatActivity() {
         val btnGlobal = com.google.android.material.button.MaterialButton(
             this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
         ).apply {
-            text = "⚙ 全局外观、升级与安全设置"
+            text = "全局外观、升级与安全设置"
             textSize = 12.5f
             setOnClickListener {
                 sheet.dismiss()
@@ -4515,9 +4424,9 @@ class MainActivity : AppCompatActivity() {
         }
         val hasRollback = health?.lastRollback != null
         val sheetTitle = when {
-            status.kind == ServerUpgradeManager.StatusKind.WARNING_OUTDATED -> "⚠ 服务端版本过低（${host.name}）"
-            hasFrozen -> "⚠ 升级版本已冻结（${host.name}）"
-            hasRollback -> "⚠ 上次升级已自动回退（${host.name}）"
+            status.kind == ServerUpgradeManager.StatusKind.WARNING_OUTDATED -> "⚠\uFE0E 服务端版本过低（${host.name}）"
+            hasFrozen -> "⚠\uFE0E 升级版本已冻结（${host.name}）"
+            hasRollback -> "⚠\uFE0E 上次升级已自动回退（${host.name}）"
             else -> "服务端升级与版本状态（${host.name}）"
         }
         val sheetSubtitle = buildString {
@@ -5141,6 +5050,7 @@ class MainActivity : AppCompatActivity() {
         }
         var detectedHomeDir = ""
         var detectedDefaultIsHome = false
+        var roleQuickWrapRef: View? = null
 
         fun normalizeDirKey(raw: String): String {
             val unified = raw.trim().replace('\\', '/')
@@ -5153,6 +5063,7 @@ class MainActivity : AppCompatActivity() {
             localSection.visibility = if (astudioMode) View.GONE else View.VISIBLE
             astudioSection.visibility = if (astudioMode) View.VISIBLE else View.GONE
             if (astudioMode) {
+                roleQuickWrapRef?.visibility = View.VISIBLE
                 tvHomeCwdWarn.visibility = View.GONE
                 syncCreateButton()
                 if (!astudioLoaded && astudioJob?.isActive != true) {
@@ -5173,6 +5084,7 @@ class MainActivity : AppCompatActivity() {
                 .substringAfterLast('\\')
                 .substringAfterLast('/')
                 .removeSuffix(".exe")
+            roleQuickWrapRef?.visibility = if (RoleFilterLogic.isPlainShellCommand(c)) View.GONE else View.VISIBLE
             val needsTrustCheck = cmdBase == "claude" || cmdBase == "codex"
             val cwdVal = etCwd.text.toString().trim()
             val normCwd = normalizeDirKey(cwdVal)
@@ -5360,6 +5272,121 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
 
+        // Initial Session Role Quick-Select (12-color Morandi chips; hidden for plain shell commands)
+        val quickRolePresets = SessionRoleSheetHelper.getQuickPresets(sheetTag.hostId)
+        var selectedInitialRole: SessionRolePreset? = null
+        val roleQuickWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, (8 * dp).toInt(), 0, (2 * dp).toInt())
+        }
+        roleQuickWrap.addView(ThemeHelper.createFieldLabel(this, "初始角色（可选，创建后自动绑定）"))
+        val roleQuickScroll = android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+        }
+        val roleQuickRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, (4 * dp).toInt(), 0, (4 * dp).toInt())
+        }
+        val roleChipRefs = mutableListOf<Pair<SessionRolePreset?, TextView>>()
+        val quickInsetV = (5 * dp).toInt()
+        val quickPadV = (10 * dp).toInt()
+        val darkInkRoleText = Color.parseColor("#0F172A")
+        fun refreshQuickRoleChips() {
+            val isNight = ThemeHelper.isNightMode(this@MainActivity)
+            val accentBlue = ContextCompat.getColor(this@MainActivity, R.color.accent_blue)
+            val pillBg = ContextCompat.getColor(this@MainActivity, R.color.bg_badge)
+            val borderSubtle = ContextCompat.getColor(this@MainActivity, R.color.border_subtle)
+            val textSec = ContextCompat.getColor(this@MainActivity, R.color.text_secondary)
+            for ((preset, tv) in roleChipRefs) {
+                val activeChip = selectedInitialRole?.roleId == preset?.roleId
+                val bg = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = 999f * dp
+                    if (preset == null) {
+                        setColor(if (activeChip) accentBlue else pillBg)
+                        if (!activeChip) setStroke((1 * dp).toInt().coerceAtLeast(1), borderSubtle)
+                    } else {
+                        val rc = UiFormatHelper.resolveRoleColor(this@MainActivity, preset.color)
+                        if (activeChip) {
+                            setColor(if (isNight) rc.dot else rc.fg)
+                        } else {
+                            setColor(rc.bg)
+                            setStroke((1 * dp).toInt().coerceAtLeast(1), rc.border)
+                        }
+                    }
+                }
+                val mask = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = 999f * dp
+                    setColor(Color.WHITE)
+                }
+                val rippleColor = if (preset == null) {
+                    ContextCompat.getColor(this@MainActivity, R.color.fed_ripple_blue)
+                } else {
+                    val rc = UiFormatHelper.resolveRoleColor(this@MainActivity, preset.color)
+                    androidx.core.graphics.ColorUtils.setAlphaComponent(rc.fg, if (isNight) 56 else 40)
+                }
+                val rippleBg = android.graphics.drawable.RippleDrawable(
+                    android.content.res.ColorStateList.valueOf(rippleColor),
+                    bg,
+                    mask
+                )
+                tv.background = android.graphics.drawable.InsetDrawable(rippleBg, 0, quickInsetV, 0, quickInsetV)
+                tv.setPadding((11 * dp).toInt(), quickPadV, (11 * dp).toInt(), quickPadV)
+                tv.setTextColor(
+                    when {
+                        activeChip && preset == null -> Color.WHITE
+                        activeChip -> if (isNight) darkInkRoleText else Color.WHITE
+                        preset == null -> textSec
+                        else -> UiFormatHelper.resolveRoleColor(this@MainActivity, preset.color).fg
+                    }
+                )
+                tv.setTypeface(null, if (activeChip || preset != null) Typeface.BOLD else Typeface.NORMAL)
+            }
+        }
+        val noneRoleChip = TextView(this).apply {
+            text = "不指定"
+            textSize = 12f
+            gravity = Gravity.CENTER
+            minHeight = (44 * dp).toInt()
+            setPadding((11 * dp).toInt(), quickPadV, (11 * dp).toInt(), quickPadV)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                selectedInitialRole = null
+                refreshQuickRoleChips()
+            }
+        }
+        roleChipRefs.add(null to noneRoleChip)
+        roleQuickRow.addView(noneRoleChip, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            marginEnd = (6 * dp).toInt()
+        })
+        for (preset in quickRolePresets) {
+            val chip = TextView(this).apply {
+                text = preset.badge.ifBlank { preset.name }
+                textSize = 12f
+                maxLines = 1
+                gravity = Gravity.CENTER
+                minHeight = (44 * dp).toInt()
+                setPadding((11 * dp).toInt(), quickPadV, (11 * dp).toInt(), quickPadV)
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    selectedInitialRole = if (selectedInitialRole?.roleId == preset.roleId) null else preset
+                    refreshQuickRoleChips()
+                }
+            }
+            roleChipRefs.add(preset to chip)
+            roleQuickRow.addView(chip, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = (6 * dp).toInt()
+            })
+        }
+        refreshQuickRoleChips()
+        roleQuickScroll.addView(roleQuickRow)
+        roleQuickWrap.addView(roleQuickScroll)
+        roleQuickWrapRef = roleQuickWrap
+        box.addView(roleQuickWrap)
+
         val scroll = androidx.core.widget.NestedScrollView(this).apply {
             isVerticalScrollBarEnabled = false
             isNestedScrollingEnabled = true
@@ -5420,6 +5447,25 @@ class MainActivity : AppCompatActivity() {
                             if (res.conversationId.isNotBlank()) {
                                 ChatSessionStore.promoteAStudioConversation(reqTag.hostId, res.conversationId)
                             }
+                            val initRole = selectedInitialRole
+                            if (initRole != null && (res.conversationId.isNotBlank() || res.wtPid > 0L)) {
+                                runCatching {
+                                    withContext(Dispatchers.IO) {
+                                        app.api.saveSessionRole(
+                                            conversationId = res.conversationId,
+                                            wtPid = res.wtPid,
+                                            roleId = initRole.roleId,
+                                            name = initRole.name,
+                                            badge = initRole.badge,
+                                            color = initRole.color,
+                                            prompt = initRole.prompt,
+                                            extraConstraints = "",
+                                            enforcement = initRole.defaultEnforcement.ifBlank { "prompt_only" },
+                                            hostTag = reqTag
+                                        )
+                                    }
+                                }
+                            }
                             if (sheet.isShowing) sheet.dismiss()
                             Toast.makeText(this@MainActivity, "已新建 AStudio 对话", Toast.LENGTH_SHORT).show()
                             loadConversations(showErrors = false)
@@ -5450,6 +5496,12 @@ class MainActivity : AppCompatActivity() {
                 val args = etArgs.text.toString().trim()
                 val cwd = etCwd.text.toString().trim().ifEmpty { AgyChatApp.DEFAULT_LAUNCH_CWD }
                 app.saveLaunchDefaults(cmd, args, cwd)
+                val lowCmdCheck = cmd.lowercase(Locale.US)
+                val initRoleForNewTab = if (lowCmdCheck in setOf(
+                        "pwsh", "pwsh.exe", "powershell", "powershell.exe",
+                        "cmd", "cmd.exe", "zsh", "bash", "sh", "fish"
+                    )
+                ) null else selectedInitialRole
                 sheet.dismiss()
                 scope.launch {
                     try {
@@ -5457,6 +5509,24 @@ class MainActivity : AppCompatActivity() {
                             app.api.createNewSession(cwd, cmd, args, hostTag = reqTag)
                         }
                         if (app.currentHostEpoch() != reqTag.epoch) return@launch
+                        if (initRoleForNewTab != null && pid > 0L) {
+                            runCatching {
+                                withContext(Dispatchers.IO) {
+                                    app.api.saveSessionRole(
+                                        conversationId = "",
+                                        wtPid = pid,
+                                        roleId = initRoleForNewTab.roleId,
+                                        name = initRoleForNewTab.name,
+                                        badge = initRoleForNewTab.badge,
+                                        color = initRoleForNewTab.color,
+                                        prompt = initRoleForNewTab.prompt,
+                                        extraConstraints = "",
+                                        enforcement = initRoleForNewTab.defaultEnforcement.ifBlank { "prompt_only" },
+                                        hostTag = reqTag
+                                    )
+                                }
+                            }
+                        }
                         Toast.makeText(this@MainActivity, "已创建终端标签 PID=$pid", Toast.LENGTH_SHORT).show()
                         loadConversations(showErrors = false)
                         val lowCmd = cmd.lowercase(Locale.US)
@@ -6423,7 +6493,8 @@ class ConversationListAdapter(
                     val elapsed = UiFormatHelper.formatTaskElapsed(primary.startedAt, nowMs)
                     val cntSuffix = if (boundActiveTasks.size > 1) " ×${boundActiveTasks.size}" else ""
                     val next = buildString {
-                        append("$icon $label")
+                        if (icon.isNotEmpty()) append("$icon ")
+                        append(label)
                         if (elapsed.isNotBlank()) append(" $elapsed")
                         append(cntSuffix)
                     }
@@ -6440,7 +6511,7 @@ class ConversationListAdapter(
                     val primary = boundActiveTimers[0]
                     val cd = UiFormatHelper.formatTimerCountdown(primary, nowMs)
                     val cntSuffix = if (boundActiveTimers.size > 1) " ×${boundActiveTimers.size}" else ""
-                    val next = "⏰ $cd$cntSuffix"
+                    val next = "$cd$cntSuffix"
                     if (targetTimerView.text.toString() != next) targetTimerView.text = next
                 }
             }
@@ -6629,11 +6700,14 @@ class ConversationListAdapter(
 
             if (tab.pinned) {
                 b.btnSwipeAction.setBackgroundResource(R.drawable.bg_swipe_restore)
+                b.ivSwipeActionIcon.visibility = View.GONE
+                b.tvSwipeActionIcon.visibility = View.VISIBLE
                 b.tvSwipeActionIcon.text = "✕"
                 b.tvSwipeActionLabel.text = "取消置顶"
             } else {
                 b.btnSwipeAction.setBackgroundResource(R.drawable.bg_swipe_pin)
-                b.tvSwipeActionIcon.text = "📌"
+                b.tvSwipeActionIcon.visibility = View.GONE
+                b.ivSwipeActionIcon.visibility = View.VISIBLE
                 b.tvSwipeActionLabel.text = "置顶"
             }
             b.btnSwipeAction.setOnClickListener { onSwipeAction() }
@@ -6683,7 +6757,7 @@ class ConversationListAdapter(
                     tab.runState == SessionStateHelper.STATE_ERROR ||
                     tab.runState == SessionStateHelper.STATE_WAITING) &&
                 (reason.isNotEmpty() || canDismiss)
-            // Place at most one inline badge right after the state reason (e.g. "等待中 · 定时等待 [⏰ 02:06]")
+            // Place at most one inline badge right after the state reason (e.g. "等待中 · 定时等待 [02:06]")
             // when the state bar has no dismiss button, avoiding duplicate display in FlowChipLayout.
             val inlineTimerInStateBar = showReasonBar && !canDismiss && activeTimers.isNotEmpty()
             val inlineTaskInStateBar = showReasonBar && !canDismiss && activeTasks.isNotEmpty() && !inlineTimerInStateBar
@@ -6881,6 +6955,8 @@ class ConversationListAdapter(
             b.swipeRow.setRevealedImmediate(row.allowSwipe && initiallyOpen)
 
             b.btnSwipeAction.setBackgroundResource(R.drawable.bg_swipe_done)
+            b.ivSwipeActionIcon.visibility = View.GONE
+            b.tvSwipeActionIcon.visibility = View.VISIBLE
             b.tvSwipeActionIcon.text = "✓"
             b.tvSwipeActionLabel.text = "完成"
             b.cardContent.alpha = 1f

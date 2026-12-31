@@ -241,6 +241,20 @@
         </LinearLayout>
     </LinearLayout>
 
+    <!-- Single-row 12-color Morandi Role Filter Bar (0dp height when no roles present) -->
+    <LinearLayout
+        android:id="@+id/barRoleFilter"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="@color/bg_surface"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="14dp"
+        android:paddingTop="0dp"
+        android:paddingEnd="14dp"
+        android:paddingBottom="2dp"
+        android:visibility="gone" />
+
     <!-- Sticky Top Attention Summary Bar (static list order preserved) -->
     <LinearLayout
         android:id="@+id/barAttentionSummary"

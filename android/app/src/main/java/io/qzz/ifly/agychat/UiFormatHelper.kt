@@ -207,7 +207,16 @@ object UiFormatHelper {
     ): CharSequence {
         val sb = SpannableStringBuilder()
         if (pinned) {
-            sb.append("📌 ")
+            val pinDrawable = ContextCompat.getDrawable(context, R.drawable.ic_pin)?.mutate()
+            if (pinDrawable != null) {
+                pinDrawable.setTint(ContextCompat.getColor(context, R.color.fed_amber_text))
+                val sizePx = ((iconDp - 1f).coerceAtLeast(12f) * context.resources.displayMetrics.density).toInt()
+                pinDrawable.setBounds(0, 0, sizePx, sizePx)
+                val start = sb.length
+                sb.append(" ")
+                sb.setSpan(CenteredImageSpan(pinDrawable), start, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.append(" ")
+            }
         }
         val key = normalizeProviderKey(provider, conversationId, wtPid)
         val iconRes = providerIconRes(key, conversationId, wtPid)
@@ -763,24 +772,24 @@ object UiFormatHelper {
         val displayLabels = resolveTeamPeerLabels(team, activeTabs)
         if (displayLabels.isEmpty()) {
             if (verbose && team.summaryText.isNotBlank()) {
-                return "⚡ ${team.summaryText} ▾"
+                return "${team.summaryText} ▾"
             }
-            return if (verbose) "⚡ 协同中 (${team.memberCount}) ▾" else "⚡ 协同 ${team.memberCount}"
+            return if (verbose) "协同中 (${team.memberCount}) ▾" else "协同 ${team.memberCount}"
         }
         val first = displayLabels.first()
         val peerTotal = maxOf(team.memberCount - 1, displayLabels.size).coerceAtLeast(1)
         val extraCount = (peerTotal - 1).coerceAtLeast(0)
         return if (verbose) {
             if (extraCount > 0) {
-                "⚡ 与 $first 等 $peerTotal 个协同 ▾"
+                "与 $first 等 $peerTotal 个协同 ▾"
             } else {
-                "⚡ 与 $first 协同 ▾"
+                "与 $first 协同 ▾"
             }
         } else {
             if (extraCount > 0) {
-                "⚡ $first +$extraCount"
+                "$first +$extraCount"
             } else {
-                "⚡ $first"
+                first
             }
         }
     }
@@ -802,8 +811,35 @@ object UiFormatHelper {
         tv.setTextColor(accent)
         tv.setTypeface(null, Typeface.BOLD)
         tv.fontFeatureSettings = "tnum"
+        applyTintedChipStartIcon(tv, R.drawable.ic_bolt, accent, sizeDp = 12f, gapDp = 3f)
         tv.text = labelOverride?.takeIf { it.isNotBlank() }
             ?: formatTeamCompactLabel(team, verbose = verbose, activeTabs = activeTabs)
+    }
+
+    fun applyTintedChipStartIcon(
+        tv: TextView,
+        iconRes: Int,
+        tintColor: Int,
+        sizeDp: Float = 12f,
+        gapDp: Float = 3f
+    ) {
+        if (iconRes == 0) {
+            tv.setCompoundDrawablesRelative(null, null, null, null)
+            tv.compoundDrawablePadding = 0
+            return
+        }
+        val d = ContextCompat.getDrawable(tv.context, iconRes)?.mutate()
+        if (d == null) {
+            tv.setCompoundDrawablesRelative(null, null, null, null)
+            tv.compoundDrawablePadding = 0
+            return
+        }
+        val dp = tv.context.resources.displayMetrics.density
+        val sizePx = (sizeDp * dp).toInt().coerceAtLeast(10)
+        d.setTint(tintColor)
+        d.setBounds(0, 0, sizePx, sizePx)
+        tv.setCompoundDrawablesRelative(d, null, null, null)
+        tv.compoundDrawablePadding = (gapDp * dp).toInt()
     }
 
     fun formatTimerCountdown(timer: AgyTimerSummary, nowMs: Long = System.currentTimeMillis()): String {
@@ -854,13 +890,13 @@ object UiFormatHelper {
     fun taskKindIconAndLabel(kind: String, label: String): Pair<String, String> {
         val cleanLabel = label.trim()
         return when (kind.trim().lowercase(Locale.ROOT)) {
-            "winbuild" -> "🔨" to cleanLabel.ifEmpty { "winbuild" }
-            "rbuild" -> "🔨" to cleanLabel.ifEmpty { "rbuild" }
-            "build_tea" -> "☁" to cleanLabel.ifEmpty { "build_tea" }
-            "ibuild" -> "☁" to cleanLabel.ifEmpty { "ibuild" }
-            "devops" -> "☁" to cleanLabel.ifEmpty { "devops" }
-            "workflow" -> "⚡" to cleanLabel.ifEmpty { "workflow" }
-            else -> "⚙" to cleanLabel.ifEmpty { "后台任务" }
+            "winbuild" -> "" to cleanLabel.ifEmpty { "winbuild" }
+            "rbuild" -> "" to cleanLabel.ifEmpty { "rbuild" }
+            "build_tea" -> "" to cleanLabel.ifEmpty { "build_tea" }
+            "ibuild" -> "" to cleanLabel.ifEmpty { "ibuild" }
+            "devops" -> "" to cleanLabel.ifEmpty { "devops" }
+            "workflow" -> "" to cleanLabel.ifEmpty { "workflow" }
+            else -> "" to cleanLabel.ifEmpty { "后台任务" }
         }
     }
 
@@ -876,12 +912,14 @@ object UiFormatHelper {
         tv.setTextColor(accent)
         tv.setTypeface(null, Typeface.BOLD)
         tv.fontFeatureSettings = "tnum"
+        applyTintedChipStartIcon(tv, R.drawable.ic_cpu, accent, sizeDp = 12f, gapDp = 3f)
         val (icon, label) = taskKindIconAndLabel(primary.kind, primary.label)
         val elapsed = formatTaskElapsed(primary.startedAt)
         val cntSuffix = if (tasks.size > 1) " ×${tasks.size}" else ""
         tv.text = if (verbose) {
             buildString {
-                append("$icon $label")
+                if (icon.isNotEmpty()) append("$icon ")
+                append(label)
                 if (primary.stage.isNotBlank()) append(" · ${primary.stage}")
                 if (elapsed.isNotBlank()) append(" · $elapsed")
                 append(cntSuffix)
@@ -889,7 +927,8 @@ object UiFormatHelper {
             }
         } else {
             buildString {
-                append("$icon $label")
+                if (icon.isNotEmpty()) append("$icon ")
+                append(label)
                 if (elapsed.isNotBlank()) append(" $elapsed")
                 append(cntSuffix)
             }
@@ -910,9 +949,10 @@ object UiFormatHelper {
         tv.setTextColor(accent)
         tv.setTypeface(null, Typeface.BOLD)
         tv.fontFeatureSettings = "tnum"
+        applyTintedChipStartIcon(tv, R.drawable.ic_timer, accent, sizeDp = 12f, gapDp = 3f)
         val cd = formatTimerCountdown(primary)
         val cntSuffix = if (timers.size > 1) " ×${timers.size}" else ""
-        tv.text = if (verbose) "⏰ $cd$cntSuffix ▾" else "⏰ $cd$cntSuffix"
+        tv.text = if (verbose) "$cd$cntSuffix ▾" else "$cd$cntSuffix"
     }
 
     data class RoleColorSpec(
@@ -1007,14 +1047,9 @@ object UiFormatHelper {
     }
 
     fun formatRoleBadgeLabel(role: SessionRoleSummary): String {
-        val base = role.badge.trim()
+        return role.badge.trim()
             .ifBlank { role.name.trim() }
             .ifBlank { role.roleId.trim() }
-        val isGuard = role.enforcement.equals("guard_write", ignoreCase = true)
-        return buildString {
-            if (isGuard) append("🔒 ")
-            append(base)
-        }
     }
 
     fun applyRoleBadge(tv: TextView, role: SessionRoleSummary) {
@@ -1027,6 +1062,8 @@ object UiFormatHelper {
         tv.setTextColor(resolved.fg)
         tv.setTypeface(null, Typeface.BOLD)
         tv.fontFeatureSettings = "tnum"
+        val isGuard = role.enforcement.equals("guard_write", ignoreCase = true)
+        applyTintedChipStartIcon(tv, if (isGuard) R.drawable.ic_lock_secret else 0, resolved.fg, sizeDp = 11.5f, gapDp = 3f)
         tv.text = formatRoleBadgeLabel(role)
     }
 }

@@ -389,6 +389,7 @@ object ChatSessionStore {
     private const val OPTIMISTIC_RECONCILE_DELAY_MS = 12_000L
     private const val OPTIMISTIC_RUNNING_GRACE_MS = 22_000L
     private const val MAX_OPTIMISTIC_RECONCILE_RETRIES = 2
+    private const val MAX_PENDING_WS_SENDS = 32
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val sendExecutor = Executors.newSingleThreadExecutor { r ->
@@ -678,6 +679,9 @@ object ChatSessionStore {
                 ?: (if (wtPid > 0L) sessions["$hostId::pid:$wtPid"] else null)
             if (target != null) {
                 target.runState = runState
+                if (runState == SessionStateHelper.STATE_IDLE || runState == SessionStateHelper.STATE_NEEDS_REVIEW || runState == SessionStateHelper.STATE_ERROR) {
+                    target.mainRunState = runState
+                }
                 target.stateReason = stateReason
                 if (stateSeq > 0L) target.stateSeq = stateSeq
             }
@@ -980,14 +984,30 @@ object ChatSessionStore {
         val snapshot: ChatSnapshot
     )
 
+    data class PendingWsSend(
+        val clientMsgId: String,
+        val optId: String,
+        val text: String,
+        val steer: Boolean,
+        val pid: Long,
+        val convId: String,
+        val tag: HostTag,
+        val onError: ((String) -> Unit)? = null,
+        var timeoutRunnable: Runnable? = null
+    )
+
     class WarmSession(val hostId: String, @Volatile var key: String) {
         var conversationId: String = ""
         var provider: String = ""
         var title: String = ""
         var boundPid: Long = 0L
         var runState: String = "idle"
+        var mainRunState: String = "idle"
         var stateReason: String = ""
         var stateSeq: Long = 0L
+        var waitingTimers: Int = 0
+        var hasPendingAuth: Boolean = false
+        val pendingWsSends = ConcurrentHashMap<String, PendingWsSend>()
         var alias: String = ""
         var aliasSynced: Boolean = false
         var role: SessionRoleSummary? = null
@@ -2108,14 +2128,15 @@ object ChatSessionStore {
             return
         }
 
-        val prevRunState = session.runState
-        val wasIdle = prevRunState != "running"
+        val prevMainState = session.mainRunState.ifBlank { session.runState }
+        val wasIdle = prevMainState != "running"
         val opt = createOptimisticPrompt(session, text, steer = steer)
         session.optimisticPrompts.add(opt)
         if (wasIdle) {
             session.optimisticRunning = true
         }
         session.runState = "running"
+        session.mainRunState = "running"
         session.stateReason = ""
         if (wasIdle && !text.trim().startsWith("/")) {
             val sKey = baseSessionKey(session.conversationId, session.boundPid)
@@ -2126,45 +2147,193 @@ object ChatSessionStore {
         val pid = session.boundPid
         val convId = session.conversationId
         val tag = HostTag(expectedHostId, expectedEpoch)
+        val clientMsgId = "cm-${System.currentTimeMillis()}-${java.util.UUID.randomUUID().toString().take(8)}"
+
+        val ws = if (session.wsConnected) session.ws else null
+        if (ws != null) {
+            pruneReconciledPendingWsSends(session)
+        }
+        if (ws != null && session.pendingWsSends.size < MAX_PENDING_WS_SENDS) {
+            val pending = PendingWsSend(
+                clientMsgId = clientMsgId,
+                optId = opt.id,
+                text = text,
+                steer = steer,
+                pid = pid,
+                convId = convId,
+                tag = tag,
+                onError = onError
+            )
+            val fallbackRunnable = Runnable {
+                val active = resolveActiveSession(session)
+                val removed = active.pendingWsSends.remove(clientMsgId) ?: session.pendingWsSends.remove(clientMsgId)
+                if (removed != null) {
+                    removed.timeoutRunnable = null
+                    // Fail-safe against duplicate execution on legacy servers (no send_ack):
+                    // only fall back to HTTP if the optimistic prompt is STILL in "sending" state.
+                    if (active.optimisticPrompts.any { it.id == removed.optId && it.status == "sending" }) {
+                        dispatchViaHttpFallback(active, removed)
+                    }
+                }
+            }
+            pending.timeoutRunnable = fallbackRunnable
+            session.pendingWsSends[clientMsgId] = pending
+            val wsFrame = JSONObject().apply {
+                put("type", "send")
+                put("text", text)
+                if (steer) put("mode", "steer")
+                put("client_msg_id", clientMsgId)
+            }
+            val queued = runCatching { ws.send(wsFrame.toString()) }.getOrDefault(false)
+            if (queued) {
+                mainHandler.postDelayed(fallbackRunnable, 6_000L)
+                return
+            }
+            session.pendingWsSends.remove(clientMsgId)
+        }
+
+        dispatchViaHttpFallback(
+            session,
+            PendingWsSend(
+                clientMsgId = clientMsgId,
+                optId = opt.id,
+                text = text,
+                steer = steer,
+                pid = pid,
+                convId = convId,
+                tag = tag,
+                onError = onError
+            )
+        )
+    }
+
+    private fun dispatchViaHttpFallback(session: WarmSession, pending: PendingWsSend) {
+        val app = AgyChatApp.instance
+        pending.timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        pending.timeoutRunnable = null
         sendExecutor.execute {
             try {
-                if (app.getActiveHostId() != expectedHostId || app.currentHostEpoch() != expectedEpoch) {
+                if (app.getActiveHostId() != pending.tag.hostId || app.currentHostEpoch() != pending.tag.epoch) {
                     throw IllegalStateException("已切换主机")
                 }
                 app.api.sendPrompt(
-                    wtPid = pid,
-                    conversationId = convId,
-                    text = text,
-                    mode = if (steer) "steer" else "",
-                    hostTag = tag
+                    wtPid = pending.pid,
+                    conversationId = pending.convId,
+                    text = pending.text,
+                    mode = if (pending.steer) "steer" else "",
+                    clientMsgId = pending.clientMsgId,
+                    hostTag = pending.tag
                 )
                 mainHandler.post {
-                    val active = resolveActiveSession(session)
-                    if (active.optimisticPrompts.none { it.id == opt.id }) return@post
-                    val now = System.currentTimeMillis()
-                    opt.status = "sent"
-                    opt.sentAt = now
-                    active.optimisticReconcileRetries = 0
-                    val effectiveRunState = if (active.optimisticRunning) "idle" else active.runState
-                    reconcileOptimisticLocked(active, effectiveRunState, now)
-                    active.listener?.onSessionUpdated(active, isIncremental = true)
+                    markOptimisticSent(session, pending.optId)
                 }
             } catch (t: Throwable) {
                 val msg = t.message ?: "发送失败"
                 mainHandler.post {
-                    val active = resolveActiveSession(session)
-                    if (active.optimisticPrompts.none { it.id == opt.id }) return@post
-                    opt.status = "failed"
-                    opt.errorMsg = msg
-                    if (active.optimisticRunning && active.runState == "running" &&
-                        active.optimisticPrompts.none { it.status == "sending" || it.status == "sent" }
-                    ) {
-                        active.runState = "idle"
-                        active.optimisticRunning = false
-                    }
-                    active.listener?.onSessionUpdated(active, isIncremental = true)
-                    onError?.invoke(msg)
+                    markOptimisticFailed(session, pending.optId, msg, pending.onError)
                 }
+            }
+        }
+    }
+
+    private fun markOptimisticSent(session: WarmSession, optId: String) {
+        val active = resolveActiveSession(session)
+        val opt = active.optimisticPrompts.firstOrNull { it.id == optId } ?: return
+        val now = System.currentTimeMillis()
+        opt.status = "sent"
+        opt.sentAt = now
+        active.optimisticReconcileRetries = 0
+        val effectiveRunState = if (active.optimisticRunning) "idle" else active.mainRunState.ifBlank { active.runState }
+        reconcileOptimisticLocked(active, effectiveRunState, now)
+        active.listener?.onSessionUpdated(active, isIncremental = true)
+    }
+
+    private fun markOptimisticFailed(
+        session: WarmSession,
+        optId: String,
+        msg: String,
+        onError: ((String) -> Unit)?
+    ) {
+        val active = resolveActiveSession(session)
+        val opt = active.optimisticPrompts.firstOrNull { it.id == optId }
+        if (opt != null) {
+            opt.status = "failed"
+            opt.errorMsg = msg
+        }
+        if (active.optimisticRunning &&
+            active.optimisticPrompts.none { it.status == "sending" || it.status == "sent" }
+        ) {
+            if (active.mainRunState == "running") active.mainRunState = "idle"
+            if (active.runState == "running") active.runState = "idle"
+            active.optimisticRunning = false
+        }
+        active.listener?.onSessionUpdated(active, isIncremental = true)
+        onError?.invoke(msg)
+    }
+
+    private fun handleWsSendControlFrame(session: WarmSession, rawText: String): Boolean {
+        if (!rawText.contains("\"send_ack\"") && !rawText.contains("\"send_error\"")) return false
+        val obj = runCatching { JSONObject(rawText) }.getOrNull() ?: return false
+        val type = obj.optString("type", "")
+        if (type != "send_ack" && type != "send_error") return false
+        val clientMsgId = obj.optString("client_msg_id", "").trim()
+        val errCode = obj.optString("code", "").trim()
+        val errMsg = obj.optString("error", "").trim()
+        mainHandler.post {
+            val active = resolveActiveSession(session)
+            val pending = if (clientMsgId.isNotEmpty()) {
+                active.pendingWsSends.remove(clientMsgId) ?: session.pendingWsSends.remove(clientMsgId)
+            } else null
+            pending?.timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+            if (type == "send_ack") {
+                if (pending != null) {
+                    markOptimisticSent(active, pending.optId)
+                }
+            } else {
+                val formatted = io.qzz.ifly.agychat.ChatStateDecoupler.formatSendErrorMessage(errCode, errMsg)
+                if (pending != null) {
+                    markOptimisticFailed(active, pending.optId, formatted, pending.onError)
+                }
+            }
+        }
+        return true
+    }
+
+    private fun flushPendingWsSendsToHttp(session: WarmSession) {
+        if (session.pendingWsSends.isEmpty()) return
+        val active = resolveActiveSession(session)
+        val keys = session.pendingWsSends.keys.toList()
+        for (k in keys) {
+            val pending = session.pendingWsSends.remove(k) ?: continue
+            pending.timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+            pending.timeoutRunnable = null
+            if (active.optimisticPrompts.any { it.id == pending.optId && it.status == "sending" }) {
+                dispatchViaHttpFallback(active, pending)
+            }
+        }
+    }
+
+    private fun clearPendingWsSends(session: WarmSession) {
+        if (session.pendingWsSends.isEmpty()) return
+        val keys = session.pendingWsSends.keys.toList()
+        for (k in keys) {
+            val pending = session.pendingWsSends.remove(k) ?: continue
+            pending.timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+            pending.timeoutRunnable = null
+        }
+    }
+
+    private fun pruneReconciledPendingWsSends(session: WarmSession) {
+        if (session.pendingWsSends.isEmpty()) return
+        val sendingOptIds = session.optimisticPrompts
+            .asSequence()
+            .filter { it.status == "sending" }
+            .mapTo(HashSet()) { it.id }
+        val keys = session.pendingWsSends.keys.toList()
+        for (k in keys) {
+            val pending = session.pendingWsSends[k] ?: continue
+            if (pending.optId !in sendingOptIds) {
+                session.pendingWsSends.remove(k)?.timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
             }
         }
     }
@@ -2209,6 +2378,7 @@ object ChatSessionStore {
         if (session.optimisticPrompts.isEmpty()) {
             session.reconciledUserSeqs.clear()
         }
+        pruneReconciledPendingWsSends(session)
         if (session.optimisticPrompts.any { it.status == "sent" }) {
             scheduleOptimisticReconcile(session)
         } else {
@@ -2508,6 +2678,7 @@ object ChatSessionStore {
 
                     override fun onMessage(webSocket: WebSocket, text: String) {
                         if (session.wsGeneration != myGen || app.currentHostEpoch() != myEpoch) return
+                        if (handleWsSendControlFrame(session, text)) return
                         val snap = runCatching { AgyJsonParser.parseChatSnapshot(text) }.getOrNull() ?: return
                         mainHandler.post {
                             if (session.wsGeneration != myGen || session.ws !== webSocket) return@post
@@ -2528,6 +2699,7 @@ object ChatSessionStore {
                             if (session.wsGeneration != myGen || session.ws !== webSocket) return@post
                             session.ws = null
                             session.wsConnected = false
+                            flushPendingWsSendsToHttp(session)
                             session.lastConnStatusText = "连接断开，重连中..."
                             scheduleChatReconnect(session, pageSize, session.lastConnStatusText)
                         }
@@ -2540,6 +2712,11 @@ object ChatSessionStore {
                             if (session.wsGeneration != myGen || session.ws !== webSocket) return@post
                             session.ws = null
                             session.wsConnected = false
+                            if (reason == "host_switched" || reason == "idle") {
+                                clearPendingWsSends(session)
+                            } else {
+                                flushPendingWsSendsToHttp(session)
+                            }
                             if (reason != "idle" && reason != "host_switched" && reason != "relock_conv") {
                                 session.lastConnStatusText = "服务连接已重置，正在重连..."
                                 scheduleChatReconnect(session, pageSize, session.lastConnStatusText)
@@ -2869,6 +3046,9 @@ object ChatSessionStore {
         val prevPendingQuestion = session.pendingQuestion
         val prevPendingAuth = session.pendingAuthPrompt
         session.runState = snap.runState
+        session.mainRunState = snap.effectiveMainRunState()
+        session.waitingTimers = snap.waitingTimers
+        session.hasPendingAuth = snap.hasPendingAuth
         session.stateReason = if (snapCleared) "" else snap.stateReason
         if (snapCleared) {
             session.stateSeq = 0L
@@ -3106,6 +3286,7 @@ object ChatSessionStore {
         session.reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
         session.reconnectRunnable = null
         cancelOptimisticReconcile(session)
+        clearPendingWsSends(session)
         session.optimisticReconcileRetries = 0
         val old = session.ws
         session.ws = null

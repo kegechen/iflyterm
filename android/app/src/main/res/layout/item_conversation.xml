@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <io.qzz.ifly.agychat.SwipeRevealRowLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:id="@+id/swipeRow"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
@@ -8,7 +9,7 @@
     android:layout_marginEnd="12dp"
     android:layout_marginBottom="4dp">
 
-    <!-- Left-side action revealed on right-swipe ("✓ 完成" / "📌 置顶") -->
+    <!-- Left-side action revealed on right-swipe ("完成" / "置顶") -->
     <LinearLayout
         android:id="@+id/btnSwipeAction"
         android:layout_width="82dp"
@@ -29,6 +30,16 @@
             android:textColor="@android:color/white"
             android:textSize="17sp"
             android:textStyle="bold" />
+
+        <ImageView
+            android:id="@+id/ivSwipeActionIcon"
+            android:layout_width="18dp"
+            android:layout_height="18dp"
+            android:contentDescription="@null"
+            android:scaleType="fitCenter"
+            android:src="@drawable/ic_pin"
+            android:visibility="gone"
+            app:tint="@android:color/white" />
 
         <TextView
             android:id="@+id/tvSwipeActionLabel"
@@ -92,16 +103,16 @@
                 android:textSize="15sp"
                 android:textStyle="bold" />
 
-            <TextView
+            <ImageView
                 android:id="@+id/tvPinIcon"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
+                android:layout_width="13dp"
+                android:layout_height="13dp"
                 android:layout_marginStart="6dp"
                 android:contentDescription="已置顶"
-                android:includeFontPadding="false"
-                android:text="📌"
-                android:textSize="12.5sp"
-                android:visibility="gone" />
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_pin"
+                android:visibility="gone"
+                app:tint="@color/fed_amber_text" />
 
             <io.qzz.ifly.agychat.RunningOrbitBadgeView
                 android:id="@+id/tvBadge"
@@ -122,7 +133,7 @@
             android:layout_marginTop="6dp"
             android:visibility="gone">
 
-            <!-- 1. Role chip (12-color Morandi palette + optional 🔒 write-guard) -->
+            <!-- 1. Role chip (12-color Morandi palette + optional lock write-guard icon) -->
             <TextView
                 android:id="@+id/tvRoleBadge"
                 android:layout_width="wrap_content"

@@ -213,7 +213,7 @@ object MonitorSheetHelper {
         val nowMs = System.currentTimeMillis()
 
         root.addView(TextView(context).apply {
-            text = "🔨 活跃后台任务 (${tasks.size})"
+            text = "活跃后台任务 (${tasks.size})"
             textSize = 16f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(ContextCompat.getColor(context, R.color.text_primary))
@@ -234,7 +234,7 @@ object MonitorSheetHelper {
                 gravity = Gravity.CENTER_VERTICAL
             }
             head.addView(TextView(context).apply {
-                text = "$icon $label"
+                text = if (icon.isNotEmpty()) "$icon $label" else label
                 textSize = 12.5f
                 setTypeface(typeface, Typeface.BOLD)
                 setTextColor(ContextCompat.getColor(context, R.color.accent_blue))
@@ -291,7 +291,7 @@ object MonitorSheetHelper {
 
         if (onOpenMonitorTasks != null) {
             root.addView(MaterialButton(context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
-                text = "📊 在监控面板查看任务与日志"
+                text = "在监控面板查看任务与日志"
                 textSize = 13f
                 setOnClickListener {
                     dialog.dismiss()
@@ -316,7 +316,7 @@ object MonitorSheetHelper {
         val nowMs = System.currentTimeMillis()
 
         root.addView(TextView(context).apply {
-            text = "⏰ 活跃定时任务 (${timers.size})"
+            text = "活跃定时任务 (${timers.size})"
             textSize = 16f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(ContextCompat.getColor(context, R.color.text_primary))
@@ -387,7 +387,7 @@ object MonitorSheetHelper {
 
         if (onOpenMonitorTasks != null) {
             root.addView(MaterialButton(context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
-                text = "📊 在监控面板查看任务详情"
+                text = "在监控面板查看任务详情"
                 textSize = 13f
                 setOnClickListener {
                     dialog.dismiss()
@@ -473,7 +473,7 @@ object MonitorSheetHelper {
                 context = context,
                 items = listOf(
                     SlidingSegmentedTabBar.TabItem("会话"),
-                    SlidingSegmentedTabBar.TabItem("Task"),
+                    SlidingSegmentedTabBar.TabItem("任务"),
                     SlidingSegmentedTabBar.TabItem("Context")
                 ),
                 initialIndex = activeTab
@@ -537,7 +537,7 @@ object MonitorSheetHelper {
             }.orEmpty()
 
             bar.updateTabTitle(TAB_SESSIONS, if (sessCount > 1) "会话 ($sessCount)" else "会话")
-            bar.updateTabTitle(TAB_TASKS, if (runningTasks > 0) "Task ($runningTasks)" else "Task")
+            bar.updateTabTitle(TAB_TASKS, if (runningTasks > 0) "任务 ($runningTasks)" else "任务")
             bar.updateTabTitle(TAB_CONTEXT, "Context$ctxPct")
         }
 
@@ -1344,7 +1344,7 @@ object MonitorSheetHelper {
                 }
                 val (badgeText, badgeColor) = when {
                     t.status == "running" && t.isTimer -> {
-                        val tLabel = if (t.cronExpression.isNotBlank()) "⏰ 循环定时" else "⏰ 定时等待"
+                        val tLabel = if (t.cronExpression.isNotBlank()) "循环定时" else "定时等待"
                         tLabel to ContextCompat.getColor(context, R.color.status_indigo)
                     }
                     t.status == "running" -> {

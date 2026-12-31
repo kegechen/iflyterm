@@ -146,6 +146,7 @@ class ChatActivity : AppCompatActivity() {
             "image/webp",
             "image/gif"
         )
+        internal val codeHighlightCache = android.util.LruCache<String, CharSequence>(48)
     }
 
     private lateinit var binding: ActivityChatBinding
@@ -175,6 +176,7 @@ class ChatActivity : AppCompatActivity() {
     private var activeSideTitle: String = ""
     private var cwd: String = ""
     private var runState: String = "idle"
+    private var mainRunState: String = "idle"
     private var stateReason: String = ""
     private var stateSeq: Long = 0L
     private val dismissingStateKeys = mutableSetOf<String>()
@@ -544,11 +546,13 @@ class ChatActivity : AppCompatActivity() {
             }
             if (cachedTab != null) {
                 runState = cachedTab.runState.ifBlank { SessionStateHelper.STATE_IDLE }
+                mainRunState = cachedTab.effectiveMainRunState()
                 stateReason = cachedTab.stateReason
                 stateSeq = cachedTab.stateSeq
             }
         } else {
             runState = warmSession.runState
+            mainRunState = ChatStateDecoupler.resolveMainRunState(warmSession.mainRunState, warmSession.runState)
             stateReason = warmSession.stateReason
             stateSeq = warmSession.stateSeq
         }
@@ -830,7 +834,14 @@ class ChatActivity : AppCompatActivity() {
             }
             true
         }
-        binding.llChatHeader.setOnClickListener { openMonitorSheet() }
+        binding.llChatHeader.contentDescription = "点击编辑标题与别名，长按设置角色"
+        binding.llChatHeader.setOnClickListener {
+            if (activeSessionKind == "main" && (conversationId.isNotBlank() || boundPid > 0L)) {
+                showEditTitleSheet(focusAlias = false)
+            } else {
+                openMonitorSheet(MonitorSheetHelper.TAB_SESSIONS)
+            }
+        }
         binding.llChatHeader.setOnLongClickListener {
             if (activeSessionKind == "main" && (conversationId.isNotBlank() || boundPid > 0L)) {
                 openSessionRoleSheet()
@@ -1401,7 +1412,8 @@ class ChatActivity : AppCompatActivity() {
             return
         }
         val label = ChatQuoteHelper.roleLabel(q.role)
-        binding.tvQuotePreviewTitle.text = if (q.isSelection) "引用 $label · 节选" else "引用 $label"
+        val seqPart = if (q.seq > 0L) " · #${q.seq}" else ""
+        binding.tvQuotePreviewTitle.text = if (q.isSelection) "引用 $label$seqPart · 节选" else "引用 $label$seqPart"
         binding.tvQuotePreviewExcerpt.text = ChatQuoteHelper.formatPreviewSnippet(q.excerpt).ifBlank { q.excerpt }
         binding.barQuotePreview.visibility = View.VISIBLE
     }
@@ -1918,7 +1930,7 @@ class ChatActivity : AppCompatActivity() {
             context = this,
             title = "选择发送方式",
             options = listOf(
-                ThemeHelper.SheetAction("⚡ 立即引导发送 (Alt+M)", "在 AI 当前轮次中立即插话引导") {
+                ThemeHelper.SheetAction("立即引导发送 (Alt+M)", "在 AI 当前轮次中立即插话引导") {
                     if (!isTuiConfirmBlocking()) sendWithOptionalImages(text, steer = true, enqueue = false)
                 },
                 ThemeHelper.SheetAction("加入待发送队列", "等本轮执行结束后自动发送") {
@@ -2023,7 +2035,7 @@ class ChatActivity : AppCompatActivity() {
             return
         }
         if (!isSlashActionAllowed() || isTuiConfirmBlocking()) return
-        if (runState == "running") {
+        if (ChatStateDecoupler.shouldAutoEnqueue(mainRunState, runState)) {
             enqueueText(cmd, clearInput = false)
         } else {
             dispatchTextNow(cmd, steer = false, clearInput = false)
@@ -2379,7 +2391,7 @@ class ChatActivity : AppCompatActivity() {
 
     private fun dispatchInteractiveTuiCommand(cmd: String, clearInput: Boolean = true) {
         if (!isSlashActionAllowed() || isTuiConfirmBlocking()) return
-        if (!warmSession.wsConnected || runState == "running") {
+        if (!warmSession.wsConnected || ChatStateDecoupler.isMainSessionRunning(mainRunState, runState)) {
             Toast.makeText(
                 this,
                 "交互式终端指令需在线且空闲时执行，请等待当前任务完成或直接切入终端",
@@ -4666,6 +4678,7 @@ class ChatActivity : AppCompatActivity() {
         isLoadingMore = false
         cancelPendingJump()
         runState = nextSession.runState
+        mainRunState = ChatStateDecoupler.resolveMainRunState(nextSession.mainRunState, nextSession.runState)
         stateReason = nextSession.stateReason
         stateSeq = nextSession.stateSeq
         hasMoreHistory = nextSession.hasMore
@@ -5329,6 +5342,7 @@ class ChatActivity : AppCompatActivity() {
             }
         }
         runState = warmSession.runState
+        mainRunState = ChatStateDecoupler.resolveMainRunState(warmSession.mainRunState, warmSession.runState)
         stateReason = warmSession.stateReason
         stateSeq = warmSession.stateSeq
         hasMoreHistory = warmSession.hasMore
@@ -5582,7 +5596,7 @@ class ChatActivity : AppCompatActivity() {
                 val parsed = ChatQuoteHelper.extractAll(q.text)
                 val summaryText = buildString {
                     if (parsed.isVoice) {
-                        append("🎙️ ")
+                        append("[语音] ")
                     }
                     if (parsed.quote != null) {
                         append("[引用 ").append(ChatQuoteHelper.roleLabel(parsed.quote.role)).append("] ")
@@ -5619,7 +5633,7 @@ class ChatActivity : AppCompatActivity() {
                         id = q.id,
                         onSuccess = {
                             if (!isFinishing && !isDestroyed) {
-                                Toast.makeText(this@ChatActivity, "⚡ 已引导发送 (Alt+M)", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(this@ChatActivity, "已引导发送 (Alt+M)", Toast.LENGTH_SHORT).show()
                             }
                         },
                         onError = { err ->
@@ -6402,6 +6416,7 @@ class ChatActivity : AppCompatActivity() {
         isLoadingMore = false
         cancelPendingJump()
         runState = nextSession.runState
+        mainRunState = ChatStateDecoupler.resolveMainRunState(nextSession.mainRunState, nextSession.runState)
         stateReason = nextSession.stateReason
         stateSeq = nextSession.stateSeq
         hasMoreHistory = nextSession.hasMore
@@ -6779,9 +6794,11 @@ class ChatActivity : AppCompatActivity() {
                 SessionNotifier.syncStateFromWs(boundHostId, targetPid, targetConv, nextState)
                 if (warmSession === targetSession) {
                     targetSession.runState = nextState
+                    targetSession.mainRunState = nextState
                     targetSession.stateReason = nextReason
                     if (nextSeq > 0L) targetSession.stateSeq = nextSeq
                     runState = nextState
+                    mainRunState = nextState
                     stateReason = nextReason
                     if (nextSeq > 0L) stateSeq = nextSeq
                 }
@@ -7085,7 +7102,8 @@ class ChatActivity : AppCompatActivity() {
                         val elapsed = UiFormatHelper.formatTaskElapsed(primary.startedAt, nowMs)
                         val cntSuffix = if (tasks.size > 1) " ×${tasks.size}" else ""
                         val next = buildString {
-                            append("$icon $label")
+                            if (icon.isNotEmpty()) append("$icon ")
+                            append(label)
                             if (primary.stage.isNotBlank()) append(" · ${primary.stage}")
                             if (elapsed.isNotBlank()) append(" · $elapsed")
                             append(cntSuffix)
@@ -7097,7 +7115,7 @@ class ChatActivity : AppCompatActivity() {
                         val primary = timers[0]
                         val cd = UiFormatHelper.formatTimerCountdown(primary, nowMs)
                         val cntSuffix = if (timers.size > 1) " ×${timers.size}" else ""
-                        val next = "⏰ $cd$cntSuffix ▾"
+                        val next = "$cd$cntSuffix ▾"
                         if (binding.tvChatTimerBadge.text.toString() != next) binding.tvChatTimerBadge.text = next
                     }
                     if (fedExp != null && fedExp.active && binding.tvChatFedBadge.visibility == View.VISIBLE) {
@@ -7248,7 +7266,7 @@ class ChatActivity : AppCompatActivity() {
         }
         ThemeHelper.showActionSheet(
             context = this,
-            title = "⚡ 当前协同组（${team.memberCount} 会话）",
+            title = "当前协同组（${team.memberCount} 会话）",
             subtitle = "仅包含与本会话存在协作关系的活跃会话",
             options = options
         )
@@ -7298,8 +7316,14 @@ class ChatActivity : AppCompatActivity() {
         val hasImages = pendingImageUris.isNotEmpty()
         val isImportingImages = inFlightPastedImages > 0
         val hasPayload = hasText || hasImages
-        val isRunning = runState == "running"
-        val isStopMode = isRunning && !hasPayload && !isSending && !isImportingImages
+        val isMainRunning = ChatStateDecoupler.isMainSessionRunning(mainRunState, runState)
+        val isStopMode = ChatStateDecoupler.shouldShowStopButton(
+            mainRunState = mainRunState,
+            aggregateRunState = runState,
+            hasPayload = hasPayload,
+            isSending = isSending,
+            isImportingImages = isImportingImages
+        )
 
         binding.btnAttachImage.isEnabled = !isSending && boundPid > 0L
         binding.btnAttachImage.alpha = if (binding.btnAttachImage.isEnabled) 1f else 0.45f
@@ -7312,15 +7336,15 @@ class ChatActivity : AppCompatActivity() {
         binding.etMessage.isEnabled = !isSending
         renderPendingImagesPanel()
 
-        // Show direct Alt+M steer button right next to Send when Agent is busy and user has text or images.
+        // Show direct Alt+M steer button right next to Send when main session is busy and user has text or images.
         binding.btnSteerSend.visibility =
-            if (isRunning && hasPayload && boundPid > 0L && !isSending && !isImportingImages) View.VISIBLE else View.GONE
+            if (isMainRunning && hasPayload && boundPid > 0L && !isSending && !isImportingImages) View.VISIBLE else View.GONE
         binding.etMessage.hint = when {
             isSending -> "发送中…"
             isImportingImages -> "正在读取图片…"
             hasImages -> "添加图片说明…"
             warmSession.pendingQuote != null -> "回复引用内容…"
-            isRunning -> "追加消息…"
+            isMainRunning -> "追加消息…"
             else -> "输入消息…"
         }
 
@@ -7351,7 +7375,7 @@ class ChatActivity : AppCompatActivity() {
                 )
                 binding.btnSend.alpha = 1f
                 binding.btnSend.setBackgroundResource(R.drawable.bg_circle_send)
-                binding.btnSend.contentDescription = if (isRunning) "加入待发送队列" else "发送消息"
+                binding.btnSend.contentDescription = if (isMainRunning) "加入待发送队列" else "发送消息"
             }
             else -> {
                 binding.btnSend.isEnabled = false
@@ -7374,7 +7398,8 @@ class ChatActivity : AppCompatActivity() {
         }
         val text = binding.etMessage.text.toString().trim()
         val hasImages = pendingImageUris.isNotEmpty()
-        if (runState == "running" && text.isEmpty() && !hasImages) {
+        val isMainRunning = ChatStateDecoupler.isMainSessionRunning(mainRunState, runState)
+        if (isMainRunning && text.isEmpty() && !hasImages) {
             val now = android.os.SystemClock.elapsedRealtime()
             if (now - lastSendOrStopActionAtMs < 500L) return
             lastSendOrStopActionAtMs = now
@@ -7418,7 +7443,7 @@ class ChatActivity : AppCompatActivity() {
             Toast.makeText(this, "当前网络暂未连接，已保存到本地队列，联网后自动同步电脑发送", Toast.LENGTH_SHORT).show()
             return
         }
-        if (runState == "running") {
+        if (ChatStateDecoupler.shouldAutoEnqueue(mainRunState, runState)) {
             sendWithOptionalImages(text, steer = false, enqueue = true)
         } else if (!hasImages && warmSession.pendingQuote == null && findInteractiveTuiCommand(text) != null) {
             dispatchInteractiveTuiCommand(text, clearInput = true)
@@ -7573,13 +7598,29 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun dispatchTextNow(text: String, steer: Boolean, clearInput: Boolean = true) {
+        val targetSession = warmSession
+        val origInputBeforeClear = if (clearInput) binding.etMessage.text?.toString().orEmpty() else ""
         if (clearInput) clearInputAndDraft()
         userScrolledUp = false
-        ChatSessionStore.dispatchNow(warmSession, text, steer = steer) { err ->
-            Toast.makeText(this@ChatActivity, "发送失败: $err", Toast.LENGTH_LONG).show()
+        ChatSessionStore.dispatchNow(targetSession, text, steer = steer) { err ->
+            if (!isFinishing && !isDestroyed) {
+                val displayErr = if (err.startsWith("发送失败") || err.startsWith("终端正在等待") || err.startsWith("当前会话正在处理")) {
+                    err
+                } else {
+                    "发送失败：$err"
+                }
+                Toast.makeText(this@ChatActivity, displayErr, Toast.LENGTH_LONG).show()
+                if (clearInput &&
+                    warmSession === targetSession &&
+                    origInputBeforeClear.isNotBlank() &&
+                    ChatStateDecoupler.shouldRestoreDraftOnSendError(binding.etMessage.text)
+                ) {
+                    putTextIntoInput(origInputBeforeClear)
+                }
+            }
         }
         if (steer) {
-            Toast.makeText(this, "⚡ 已引导发送 (Alt+M)", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "已引导发送 (Alt+M)", Toast.LENGTH_SHORT).show()
         }
         if (text.contains('@') && activeSessionKind == "main" && boundPid > 0L) {
             scope.launch {
@@ -10134,8 +10175,9 @@ class ChatMessageAdapter(
 
             if (quote != null) {
                 b.boxUserQuote.visibility = View.VISIBLE
+                val seqPart = if (quote.seq > 0L) " · #${quote.seq}" else ""
                 val arrow = if (quote.seq > 0L) " ↗\uFE0E" else ""
-                b.tvUserQuoteHeader.text = "回复 ${ChatQuoteHelper.roleLabel(quote.role)}$arrow"
+                b.tvUserQuoteHeader.text = "回复 ${ChatQuoteHelper.roleLabel(quote.role)}$seqPart$arrow"
                 b.tvUserQuoteBody.text = quote.excerpt
                 b.boxUserQuote.isClickable = quote.seq > 0L
                 b.boxUserQuote.isFocusable = quote.seq > 0L
@@ -10161,15 +10203,23 @@ class ChatMessageAdapter(
                 b.llUserLocalPaths.removeAllViews()
                 val maxChipW = (220 * dp).toInt()
                 localPaths.forEachIndexed { idx, ref ->
-                    val icon = if (ref.isDir) "📁 " else "📄 "
-                    val label = icon + ChatQuoteHelper.displayPathBaseName(ref.path)
+                    val label = ChatQuoteHelper.displayPathBaseName(ref.path)
+                    val pathTextColor = ContextCompat.getColor(ctx, R.color.text_user_bubble)
                     val chip = TextView(ctx).apply {
                         text = label
                         textSize = 11.5f
                         maxLines = 1
                         maxWidth = maxChipW
                         ellipsize = TextUtils.TruncateAt.MIDDLE
-                        setTextColor(ContextCompat.getColor(ctx, R.color.text_user_bubble))
+                        gravity = Gravity.CENTER_VERTICAL
+                        setTextColor(pathTextColor)
+                        UiFormatHelper.applyTintedChipStartIcon(
+                            this,
+                            if (ref.isDir) R.drawable.ic_fed_folder else R.drawable.ic_copy,
+                            pathTextColor,
+                            sizeDp = 12f,
+                            gapDp = 4f
+                        )
                         setBackgroundResource(R.drawable.bg_user_path_pill)
                         setPadding((8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
                         isClickable = true
@@ -10284,7 +10334,7 @@ class ChatMessageAdapter(
             val rawCleanText = parsed.bodyText
             val inboundFed = FedUiHelper.parseInboundFedMessage(rawCleanText)
             val cleanText = inboundFed?.body ?: rawCleanText
-            val displayText = if (parsed.isVoice && cleanText.isNotEmpty()) "🎙️ $cleanText" else cleanText
+            val displayText = if (parsed.isVoice && cleanText.isNotEmpty()) "[语音] $cleanText" else cleanText
             if (inboundFed != null) {
                 val ctx = b.root.context
                 val isCtrl = inboundFed.tier.equals("controlled_task", ignoreCase = true)
@@ -10384,7 +10434,7 @@ class ChatMessageAdapter(
             val parsed = ChatQuoteHelper.extractAll(opt.text)
             bindImageStrip(parsed.imagePaths, scope, hostTag, onPreviewImage)
             val cleanText = parsed.bodyText
-            val displayText = if (parsed.isVoice && cleanText.isNotEmpty()) "🎙️ $cleanText" else cleanText
+            val displayText = if (parsed.isVoice && cleanText.isNotEmpty()) "[语音] $cleanText" else cleanText
             bindQuoteAndLocalPaths(
                 quote = parsed.quote,
                 localPaths = parsed.localPaths,
@@ -10414,11 +10464,11 @@ class ChatMessageAdapter(
             b.tvUserStatus.visibility = View.VISIBLE
             when (opt.status) {
                 "sending" -> {
-                    b.tvUserStatus.text = timePrefix + if (opt.isSteer) "⚡ 正在引导发送..." else "发送中..."
+                    b.tvUserStatus.text = timePrefix + if (opt.isSteer) "正在引导发送..." else "发送中..."
                     b.tvUserStatus.setTextColor(ContextCompat.getColor(b.root.context, R.color.text_muted))
                 }
                 "sent" -> {
-                    b.tvUserStatus.text = timePrefix + if (opt.isSteer) "⚡ 已引导发送 · 等待响应" else "已发出 · 等待响应"
+                    b.tvUserStatus.text = timePrefix + if (opt.isSteer) "已引导发送 · 等待响应" else "已发出 · 等待响应"
                     b.tvUserStatus.setTextColor(ContextCompat.getColor(b.root.context, R.color.accent_blue_text))
                 }
                 "unconfirmed" -> {
@@ -10857,8 +10907,19 @@ class ChatMessageAdapter(
                                 card.addView(langRow)
 
                                 // Native selectable code TextView inside horizontal scroller (long lines scroll cleanly without breaking vertical RV scroll)
+                                val isNightCode = ThemeHelper.isNightMode(ctx)
+                                val highlightedCode: CharSequence = if (seg.lang.isNotBlank() && seg.code.length <= 12 * 1024) {
+                                    val cacheKey = "${if (isNightCode) 1 else 0}:${seg.lang}:${seg.code.length}:${seg.code.hashCode()}"
+                                    ChatActivity.codeHighlightCache.get(cacheKey) ?: run {
+                                        val sp = CodeHighlighter.highlightSnippet(seg.code, seg.lang, isNightCode)
+                                        ChatActivity.codeHighlightCache.put(cacheKey, sp)
+                                        sp
+                                    }
+                                } else {
+                                    seg.code
+                                }
                                 val tvCode = SelectionAwareTextView(ctx).apply {
-                                    text = seg.code
+                                    text = highlightedCode
                                     typeface = android.graphics.Typeface.MONOSPACE
                                     textSize = 12.5f
                                     setLineSpacing(0f, 1.25f)
@@ -11343,7 +11404,7 @@ class ChatMessageAdapter(
                             ApkInstallComparison.UPGRADE -> "可覆盖升级"
                             ApkInstallComparison.SAME_VERSION -> "同版本重装"
                             ApkInstallComparison.DOWNGRADE -> "版本降级"
-                            ApkInstallComparison.SIGNATURE_MISMATCH -> "⚠ 签名不一致"
+                            ApkInstallComparison.SIGNATURE_MISMATCH -> "⚠\uFE0E 签名不一致"
                             ApkInstallComparison.NOT_INSTALLED -> "未安装"
                         }
                         val sz = if (info.fileSize > 0L) DownloadTaskStore.formatBytes(info.fileSize) else ""
@@ -12041,7 +12102,7 @@ class ChatMessageAdapter(
             }
             val icon = when (status) {
                 "running" -> "⏳"
-                "warn" -> "⚠"
+                "warn" -> "⚠\uFE0E"
                 "error" -> "✗"
                 else -> "✓"
             }
@@ -12139,7 +12200,7 @@ class ChatMessageAdapter(
             }
             val icon = when (effStatus) {
                 "running" -> "⏳"
-                "warn" -> "⚠"
+                "warn" -> "⚠\uFE0E"
                 "error" -> "✗"
                 else -> "✓"
             }

@@ -143,6 +143,12 @@ object SessionRoleSheetHelper {
     private const val MAX_CACHED_HOSTS = 16
     private val cachedPresetsByHost = ConcurrentHashMap<String, CachedRolePresets>()
 
+    fun getQuickPresets(hostId: String): List<SessionRolePreset> {
+        val fromCache = cachedPresetsByHost[hostId]?.payload?.presets.orEmpty()
+        val source = if (fromCache.isNotEmpty()) fromCache else OFFLINE_FALLBACK_PRESETS
+        return source.filter { !it.roleId.equals("custom", ignoreCase = true) }
+    }
+
     fun normalizeCliKey(cliProvider: String, conversationId: String = ""): String {
         val raw = cliProvider.trim().lowercase(Locale.ROOT)
         val candidate = when {
