@@ -573,12 +573,35 @@ export function launchAStudioApp() {
   return requestJson('/api/astudio/launch', { method: 'POST' });
 }
 
-export function fetchMonitor({ conversationId = '', rootConversationId = '', pid = 0, includeRbuild = false } = {}) {
+export function fetchMonitor({
+  conversationId = '',
+  rootConversationId = '',
+  pid = 0,
+  includeRbuild = false,
+  subagentHistoryLimit = 0,
+  taskHistoryLimit = 0
+} = {}) {
   const sp = new URLSearchParams();
   if (conversationId) sp.set('conversation_id', conversationId);
   if (rootConversationId) sp.set('root_conversation_id', rootConversationId);
   if (pid > 0) sp.set('pid', String(pid));
   if (includeRbuild) sp.set('include_rbuild', '1');
+  if (subagentHistoryLimit === 'all') {
+    sp.set('subagent_history_limit', 'all');
+  } else {
+    const nSub = Math.trunc(Number(subagentHistoryLimit));
+    if (Number.isFinite(nSub) && nSub > 0) {
+      sp.set('subagent_history_limit', String(Math.min(200, nSub)));
+    }
+  }
+  if (taskHistoryLimit === 'all') {
+    sp.set('task_history_limit', 'all');
+  } else {
+    const nTask = Math.trunc(Number(taskHistoryLimit));
+    if (Number.isFinite(nTask) && nTask > 0) {
+      sp.set('task_history_limit', String(Math.min(200, nTask)));
+    }
+  }
   return requestJson('/api/agy/monitor?' + sp.toString());
 }
 

@@ -268,6 +268,32 @@ export class FilePreviewController {
   }
 }
 
+const MONITOR_HISTORY_DEFAULT_LIMIT = 5;
+const MONITOR_HISTORY_STEP = 10;
+const MONITOR_HISTORY_MAX_LIMIT = 200;
+
+export function computeMonitorHistoryMeta(total, shown, hasMore) {
+  const totalNum = Number(total);
+  const shownNum = Number(shown);
+  const hasValidTotal = Number.isFinite(totalNum) && totalNum > 0;
+  const safeTotal = hasValidTotal ? Math.trunc(totalNum) : 0;
+  const safeShown = (Number.isFinite(shownNum) && shownNum >= 0) ? Math.trunc(shownNum) : 0;
+  const cappedTotal = Math.min(safeTotal, MONITOR_HISTORY_MAX_LIMIT);
+  const canLoadMore = Boolean(hasMore) && safeShown < cappedTotal;
+  const remaining = canLoadMore ? Math.max(1, cappedTotal - safeShown) : 0;
+  const subtitleHint = (hasValidTotal && safeTotal > safeShown)
+    ? ('已显示 ' + safeShown + ' / 共 ' + safeTotal)
+    : '';
+  return {
+    total: safeTotal,
+    shown: safeShown,
+    cappedTotal,
+    remaining,
+    canLoadMore,
+    subtitleHint
+  };
+}
+
 export class MonitorPanelController {
   constructor({ mountEl, onOpenSubSession, onPreviewFile, onCopy, onRender }) {
     this.mountEl = mountEl;
@@ -281,21 +307,36 @@ export class MonitorPanelController {
     this.lastRootKey = '';
     this.lastRbuildLoaded = false;
     this.loadingBuilds = false;
+    this.subagentHistoryLimit = MONITOR_HISTORY_DEFAULT_LIMIT;
+    this.taskHistoryLimit = MONITOR_HISTORY_DEFAULT_LIMIT;
+    this.loadingMoreSubagents = false;
+    this.loadingMoreTasks = false;
     this.pollTimer = null;
     this.active = false;
     this.refreshGen = 0;
     this.getTarget = null;
   }
 
+  _resetPagination() {
+    this.subagentHistoryLimit = MONITOR_HISTORY_DEFAULT_LIMIT;
+    this.taskHistoryLimit = MONITOR_HISTORY_DEFAULT_LIMIT;
+    this.loadingMoreSubagents = false;
+    this.loadingMoreTasks = false;
+  }
+
   start(getTarget) {
+    const wasActive = this.active;
     this.getTarget = getTarget;
     this.active = true;
+    if (!wasActive) {
+      this._resetPagination();
+    }
     // Initial fetch does NOT carry include_rbuild=1 unless user is on tasks tab
     this.refresh(this.subTab === 'tasks', false);
     if (this.pollTimer) clearInterval(this.pollTimer);
     this.pollTimer = setInterval(() => {
-      if (this.active && !document.hidden && !this.loadingBuilds) {
-        // Routine polling never carries include_rbuild=1 and pauses while rbuild query is inflight
+      if (this.active && !document.hidden && !this.loadingBuilds && !this.loadingMoreSubagents && !this.loadingMoreTasks) {
+        // Routine polling never carries include_rbuild=1 and pauses while rbuild / pagination query is inflight
         this.refresh(false, false);
       }
     }, 5000);
@@ -304,6 +345,7 @@ export class MonitorPanelController {
   stop() {
     this.active = false;
     this.loadingBuilds = false;
+    this._resetPagination();
     this.refreshGen++;
     if (this.pollTimer) { clearInterval(this.pollTimer); this.pollTimer = null; }
   }
@@ -315,7 +357,7 @@ export class MonitorPanelController {
     const sameRoot = !!(this.data && nextRootKey && nextRootKey === this.lastRootKey);
     if (sameRoot) {
       // Switching within the same session family (main <-> subagent/btw):
-      // keep family list visible, move active highlight immediately, and refresh context in background.
+      // keep family list & pagination visible, move active highlight immediately, and refresh context in background.
       if (this.active) {
         this.render();
         this.refresh(false, false);
@@ -327,14 +369,37 @@ export class MonitorPanelController {
     this.lastRootKey = '';
     this.lastRbuildLoaded = false;
     this.loadingBuilds = false;
+    this._resetPagination();
     if (this.active) {
       this.mountEl.innerHTML = '<div class="empty-hint">正在切换会话监控数据...</div>';
       this.refresh(this.subTab === 'tasks', true);
     }
   }
 
-  async refresh(includeRbuild = false, forceLoading = false) {
+  loadMoreSubagents() {
+    if (!this.active || this.loadingMoreSubagents) return;
+    if (this.subagentHistoryLimit >= MONITOR_HISTORY_MAX_LIMIT) return;
+    const prevLimit = this.subagentHistoryLimit;
+    this.subagentHistoryLimit = Math.min(MONITOR_HISTORY_MAX_LIMIT, prevLimit + MONITOR_HISTORY_STEP);
+    this.loadingMoreSubagents = true;
+    if (this.data && this.subTab === 'sessions') this.render();
+    this.refresh(false, false, { loadingMoreKind: 'subagents', prevLimit });
+  }
+
+  loadMoreTasks() {
+    if (!this.active || this.loadingMoreTasks) return;
+    if (this.taskHistoryLimit >= MONITOR_HISTORY_MAX_LIMIT) return;
+    const prevLimit = this.taskHistoryLimit;
+    this.taskHistoryLimit = Math.min(MONITOR_HISTORY_MAX_LIMIT, prevLimit + MONITOR_HISTORY_STEP);
+    this.loadingMoreTasks = true;
+    if (this.data && this.subTab === 'tasks') this.render();
+    this.refresh(false, false, { loadingMoreKind: 'tasks', prevLimit });
+  }
+
+  async refresh(includeRbuild = false, forceLoading = false, opts = {}) {
     if (!this.getTarget || !this.active) return;
+    const loadingMoreKind = (opts && opts.loadingMoreKind) || '';
+    const prevLimit = (opts && typeof opts.prevLimit === 'number') ? opts.prevLimit : 0;
     const t = this.getTarget();
     if (!t || (!t.conversationId && !(t.boundPid > 0))) {
       this.refreshGen++;
@@ -343,6 +408,7 @@ export class MonitorPanelController {
       this.lastRootKey = '';
       this.lastRbuildLoaded = false;
       this.loadingBuilds = false;
+      this._resetPagination();
       this.mountEl.innerHTML = '<div class="empty-hint">请选择左侧任意会话查看会话级监控（子 Agent / 后台任务 / Context）</div>';
       return;
     }
@@ -356,6 +422,7 @@ export class MonitorPanelController {
         this.data = null;
         this.lastRbuildLoaded = false;
         this.loadingBuilds = false;
+        this._resetPagination();
         forceLoading = true;
       }
     }
@@ -372,13 +439,17 @@ export class MonitorPanelController {
         conversationId: t.conversationId || '',
         rootConversationId: t.rootConversationId || t.conversationId || '',
         pid: t.boundPid || 0,
-        includeRbuild
+        includeRbuild,
+        subagentHistoryLimit: this.subagentHistoryLimit,
+        taskHistoryLimit: this.taskHistoryLimit
       })) || {};
       if (!this.active || gen !== this.refreshGen) return;
       if (includeRbuild) {
         this.lastRbuildLoaded = true;
       }
       this.loadingBuilds = false;
+      this.loadingMoreSubagents = false;
+      this.loadingMoreTasks = false;
       // Preserve previously loaded external build statuses on lightweight 5s refreshes
       if (!includeRbuild && this.data &&
         (!data.external_builds || data.external_builds.length === 0) &&
@@ -392,6 +463,13 @@ export class MonitorPanelController {
     } catch (e) {
       if (!this.active || gen !== this.refreshGen) return;
       this.loadingBuilds = false;
+      this.loadingMoreSubagents = false;
+      this.loadingMoreTasks = false;
+      if (loadingMoreKind === 'subagents' && prevLimit > 0) {
+        this.subagentHistoryLimit = prevLimit;
+      } else if (loadingMoreKind === 'tasks' && prevLimit > 0) {
+        this.taskHistoryLimit = prevLimit;
+      }
       const errMsg = (e && e.message) ? e.message : String(e || '未知错误');
       this.renderError(t, errMsg);
     }
@@ -439,9 +517,11 @@ export class MonitorPanelController {
     if (retryBtn) retryBtn.onclick = () => this.refresh(this.subTab === 'tasks' || this.lastRbuildLoaded, true);
   }
 
-  render() {
+  render({ resetScroll = false } = {}) {
     const d = this.data;
     if (!d) return;
+    const prevBodyEl = this.mountEl ? this.mountEl.querySelector('.mon-body') : null;
+    const prevScrollTop = (!resetScroll && prevBodyEl) ? prevBodyEl.scrollTop : 0;
     const t = this.getTarget ? this.getTarget() : null;
     const activeCid = (t && t.conversationId) || d.conversation_id || '';
     const ctx = d.context || {};
@@ -459,6 +539,16 @@ export class MonitorPanelController {
     const tasks = Array.isArray(d.tasks) ? d.tasks : [];
     const localBuilds = Array.isArray(d.local_builds) ? d.local_builds : [];
     const runningTasksCount = tasks.filter(x => x.status === 'running').length + localBuilds.length;
+    const subMeta = computeMonitorHistoryMeta(
+      d.subagents_history_total,
+      d.subagents_history_shown,
+      d.subagents_history_has_more
+    );
+    const taskMeta = computeMonitorHistoryMeta(
+      d.tasks_history_total,
+      d.tasks_history_shown,
+      d.tasks_history_has_more
+    );
     const scopeTitle = cleanDisplayTitle(ctx.active_title || (t && t.title)) || shortConvId(activeCid) || (t && t.boundPid ? ('终端 #' + t.boundPid) : '当前会话');
     const scopeShort = shortConvId(activeCid);
     const rawPct = Number(ctx.context_percent || 0);
@@ -488,8 +578,9 @@ export class MonitorPanelController {
       if (subCnt > 0) bits.push(subCnt + ' 个子 Agent');
       if (btwCnt > 0) bits.push(btwCnt + ' 条 /btw');
       if (runCnt > 0) bits.push(runCnt + ' 运行中');
+      if (subMeta.subtitleHint) bits.push(subMeta.subtitleHint);
       html += '<div class="section-header" style="padding-top:2px"><span>当前会话家族（点击切换视图）</span>'
-        + (bits.length ? '<span>' + escapeHtml(bits.join(' · ')) + '</span>' : '') + '</div>';
+        + (bits.length ? '<span class="mon-hist-summary">' + escapeHtml(bits.join(' · ')) + '</span>' : '') + '</div>';
       if (!sessions.length) {
         html += '<div class="empty-hint">当前为空白新会话，发送首条消息后即可查看主会话、子 Agent 与 /btw 分支。</div>';
       } else {
@@ -512,9 +603,20 @@ export class MonitorPanelController {
             + '<div class="mon-card-meta">' + escapeHtml([shortConvId(s.conversation_id), s.role, s.model, s.step_count ? (s.step_count + ' 步') : ''].filter(Boolean).join(' · ')) + '</div>'
             + '</button>';
         }).join('');
+        if (subMeta.canLoadMore) {
+          html += '<div class="mon-load-more-wrap">'
+            + '<button type="button" class="mon-load-more-btn" data-mact="load-more-subagents"'
+            + (this.loadingMoreSubagents ? ' disabled' : '') + '>'
+            + (this.loadingMoreSubagents
+              ? '加载中...'
+              : ('加载更多历史会话（还有 ' + subMeta.remaining + ' 条）'))
+            + '</button></div>';
+        }
       }
     } else if (this.subTab === 'tasks') {
-      html += '<div class="section-header" style="padding-top:2px"><span>本会话后台任务 (' + tasks.length + ')</span></div>';
+      html += '<div class="section-header" style="padding-top:2px"><span>本会话后台任务 (' + tasks.length + ')</span>'
+        + (taskMeta.subtitleHint ? '<span class="mon-hist-summary">' + escapeHtml(taskMeta.subtitleHint) + '</span>' : '')
+        + '</div>';
       if (!tasks.length) {
         html += '<div class="empty-hint" style="padding:14px">当前会话暂无后台任务</div>';
       } else {
@@ -562,6 +664,15 @@ export class MonitorPanelController {
             + (tk.log_path ? ' <button type="button" class="mini-btn" data-log-path="' + escapeHtml(tk.log_path) + '">查看日志</button>' : '')
             + '</div></div>';
         }).join('');
+        if (taskMeta.canLoadMore) {
+          html += '<div class="mon-load-more-wrap">'
+            + '<button type="button" class="mon-load-more-btn" data-mact="load-more-tasks"'
+            + (this.loadingMoreTasks ? ' disabled' : '') + '>'
+            + (this.loadingMoreTasks
+              ? '加载中...'
+              : ('加载更多历史任务（还有 ' + taskMeta.remaining + ' 条）'))
+            + '</button></div>';
+        }
       }
 
       if (localBuilds.length > 0) {
@@ -615,11 +726,17 @@ export class MonitorPanelController {
 
     html += '</div>';
     this.mountEl.innerHTML = html;
+    if (prevScrollTop > 0) {
+      const nextBodyEl = this.mountEl.querySelector('.mon-body');
+      if (nextBodyEl) nextBodyEl.scrollTop = prevScrollTop;
+    }
 
     this.mountEl.querySelectorAll('[data-mtab]').forEach(btn => {
       btn.onclick = () => {
-        this.subTab = btn.dataset.mtab;
-        this.render();
+        const nextTab = btn.dataset.mtab;
+        const tabChanged = nextTab !== this.subTab;
+        this.subTab = nextTab;
+        this.render({ resetScroll: tabChanged });
         if (this.subTab === 'tasks' && !this.lastRbuildLoaded && !this.loadingBuilds) {
           this.refresh(true, false);
         }
@@ -629,6 +746,10 @@ export class MonitorPanelController {
     if (refBtn) refBtn.onclick = () => this.refresh(this.subTab === 'tasks' || this.lastRbuildLoaded, false);
     const qBuildBtn = this.mountEl.querySelector('[data-mact="query-rbuild"]');
     if (qBuildBtn) qBuildBtn.onclick = () => this.refresh(true, false);
+    const moreSubBtn = this.mountEl.querySelector('[data-mact="load-more-subagents"]');
+    if (moreSubBtn) moreSubBtn.onclick = () => this.loadMoreSubagents();
+    const moreTaskBtn = this.mountEl.querySelector('[data-mact="load-more-tasks"]');
+    if (moreTaskBtn) moreTaskBtn.onclick = () => this.loadMoreTasks();
     this.mountEl.querySelectorAll('[data-sub-cid]').forEach(btn => {
       btn.onclick = () => this.onOpenSubSession && this.onOpenSubSession({
         conversationId: btn.dataset.subCid,
