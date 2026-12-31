@@ -96,6 +96,9 @@ func printSessionList(sessions []liveSession) {
 		if label == "" || strings.EqualFold(label, s.Info.Shell) {
 			label = s.Info.Foreground
 		}
+		if s.Info.Headless {
+			label = "[后台] " + label
+		}
 		runes := []rune(label)
 		if len(runes) > 28 {
 			label = string(runes[:27]) + "…"

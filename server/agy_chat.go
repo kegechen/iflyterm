@@ -72,6 +72,7 @@ type AgyTabSummary struct {
 	WTPID          uint32              `json:"wt_pid"`
 	AgyPID         uint32              `json:"agy_pid,omitempty"`
 	HasAgy         bool                `json:"has_agy"`
+	Headless       bool                `json:"headless,omitempty"`
 	Provider       string              `json:"provider,omitempty"` // "agy" | "claude" | "codex" | "pi"
 	Title          string              `json:"title"`
 	Cwd            string              `json:"cwd"`
@@ -4120,6 +4121,7 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 			WTPID:    info.PID,
 			AgyPID:   ap.PID,
 			HasAgy:   ap.PID != 0,
+			Headless: info.Headless,
 			Provider: ap.Provider,
 			Title:    title,
 			Cwd:      info.Cwd,
@@ -4879,6 +4881,7 @@ func (m *agyManager) listLiveTabsOnly(getCachedTitle func(uint32) string) []AgyT
 			WTPID:          ls.Info.PID,
 			AgyPID:         agyPID,
 			HasAgy:         hasAgy,
+			Headless:       ls.Info.Headless,
 			Provider:       prov,
 			Title:          title,
 			Cwd:            cwd,

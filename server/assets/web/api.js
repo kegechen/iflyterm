@@ -109,6 +109,13 @@ export function closeSession(pid) {
   return requestJson('/api/sessions?pid=' + encodeURIComponent(String(pid)), { method: 'DELETE' });
 }
 
+export function openSessionInDesktopTerminal(pid) {
+  return requestJson('/api/sessions/open-terminal', {
+    method: 'POST',
+    body: JSON.stringify({ pid: Number(pid) })
+  });
+}
+
 export function setPin({ conversationId = '', pid = 0, pinned }) {
   const body = { pinned: !!pinned };
   if (conversationId) body.conversation_id = conversationId;

@@ -8,6 +8,7 @@ import {
   createNewChat,
   resumeChat,
   closeSession,
+  openSessionInDesktopTerminal,
   setPin,
   dismissSessionState,
   updateTitle,
@@ -4264,6 +4265,12 @@ function openConvCardMenu(card, anchorOrPoint) {
       + '<button type="button" class="popover-item" data-card-pop="new-tab"><span>↗ 在新标签页打开</span></button>';
   }
   if (!isHistory && pid > 0 && !isAStudio) {
+    const tab = store.tabs.find(t => Number(t.wt_pid || 0) === pid) || null;
+    const isWinHost = String((store.host && store.host.os) || '').toLowerCase() === 'windows';
+    if (isWinHost) {
+      const label = (tab && tab.headless) ? '🖥 在电脑终端显示（后台）' : '🖥 在电脑终端显示';
+      html += '<button type="button" class="popover-item" data-card-pop="open-desktop"><span>' + label + '</span></button>';
+    }
     html += '<div class="popover-sep"></div>'
       + '<button type="button" class="popover-item danger" data-card-pop="close-tab"><span>× 关闭电脑终端标签</span></button>';
   } else if (isHistory && cid) {
@@ -4310,6 +4317,11 @@ async function runConvCardAction(act, ctx) {
     if (cid) sp.set('conv', cid);
     if (pid > 0) sp.set('pid', String(pid));
     window.open('/?' + sp.toString(), '_blank', 'noopener');
+  } else if (act === 'open-desktop' && pid > 0) {
+    try {
+      await openSessionInDesktopTerminal(pid);
+      showToast('已在电脑终端中打开（关闭标签不影响后台会话）');
+    } catch (err) { showToast('打开电脑终端失败：' + err.message); }
   } else if (act === 'close-tab' && pid > 0) {
     if (!confirm('确认关闭电脑终端标签 (PID ' + pid + ') 吗？\n\n仅结束终端进程，对话历史记录会完整保留。')) return;
     try {

@@ -302,11 +302,81 @@ func shouldServeTerminalPage(r *http.Request) bool {
 	return strings.EqualFold(strings.TrimSpace(q.Get("mode")), "terminal")
 }
 
+var errDesktopTerminalUnsupported = errors.New("当前系统暂不支持远程拉起桌面终端窗口")
+
 func serveTerminalHTML(w http.ResponseWriter) {
+	desktopSupported := "false"
+	if runtime.GOOS == "windows" {
+		desktopSupported = "true"
+	}
+	html := strings.Replace(webIndexHTML, "{{DESKTOP_OPEN_SUPPORTED}}", desktopSupported, 1)
 	w.Header().Set("Content-Security-Policy", terminalPageCSP)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
-	_, _ = w.Write([]byte(webIndexHTML))
+	_, _ = w.Write([]byte(html))
+}
+
+func handleOpenSessionInDesktopTerminal(
+	w http.ResponseWriter,
+	r *http.Request,
+	listSessions func() []liveSession,
+	openFn func(SessionInfo) error,
+) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
+	var req struct {
+		PID uint32 `json:"pid"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		http.Error(w, "invalid request body", http.StatusBadRequest)
+		return
+	}
+	pid := req.PID
+	if pid == 0 {
+		if raw := strings.TrimSpace(r.URL.Query().Get("pid")); raw != "" {
+			if parsed, err := strconv.ParseUint(raw, 10, 32); err == nil {
+				pid = uint32(parsed)
+			}
+		}
+	}
+	if pid == 0 {
+		http.Error(w, "missing pid", http.StatusBadRequest)
+		return
+	}
+	if isAStudioVirtualPID(pid) {
+		http.Error(w, "AStudio 远程会话不支持在本地桌面终端打开", http.StatusBadRequest)
+		return
+	}
+	var target *liveSession
+	for _, s := range listSessions() {
+		if s.Info.PID == pid {
+			cp := s
+			target = &cp
+			break
+		}
+	}
+	if target == nil {
+		http.Error(w, "未找到运行中的终端会话", http.StatusNotFound)
+		return
+	}
+	if err := openFn(target.Info); err != nil {
+		if errors.Is(err, errDesktopTerminalUnsupported) {
+			http.Error(w, err.Error(), http.StatusNotImplemented)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":       true,
+		"pid":      target.Info.PID,
+		"headless": target.Info.Headless,
+	})
 }
 
 func serveWebChatHTML(w http.ResponseWriter) {
@@ -449,7 +519,9 @@ func queryTailscaleCLIIPv4() string {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, bin, "ip", "-4").Output()
+	cmd := exec.CommandContext(ctx, bin, "ip", "-4")
+	configureHiddenCmd(cmd)
+	out, err := cmd.Output()
 	if err != nil {
 		return ""
 	}
@@ -1135,6 +1207,13 @@ func runWebServer(args []string) (exitCode int) {
 
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_ = json.NewEncoder(w).Encode(list)
+	})
+
+	mux.HandleFunc("/api/sessions/open-terminal", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		handleOpenSessionInDesktopTerminal(w, r, listLiveSessions, openSessionInDesktopTerminal)
 	})
 
 	var agyMgr *agyManager
@@ -2057,7 +2136,7 @@ const webIndexHTML = `<!DOCTYPE html>
 </head>
 <body>
   <div class="tabbar" id="tabbar">
-    <button class="tab-add" id="btnNewTab" title="新建终端标签页（在本机 Windows Terminal 打开新标签）">+</button>
+    <button class="tab-add" id="btnNewTab" title="在后台新建终端会话（不激活电脑终端窗口）">+</button>
   </div>
   <div class="mobile-tabbar" id="mobileTabbar">
     <select id="mobileTabSelect" aria-label="切换终端标签"></select>
@@ -2071,6 +2150,7 @@ const webIndexHTML = `<!DOCTYPE html>
     <span id="status">未连接</span>
     <button id="btnRefresh" title="刷新标签列表">刷新</button>
     <button id="btnRO" title="切换只读/交互">交互中</button>
+    <button id="btnOpenDesktop" class="hidden" title="在电脑桌面终端（Windows Terminal）打开新标签并实时附着查看此后台会话（关闭标签不中断后台会话）">🖥 桌面显示</button>
     <button id="btnFitMode" title="默认锁定电脑原始宽度防止电脑端布局错乱，点击可切换适配本屏">电脑宽</button>
     <button id="btnFontDec" title="缩小字号">A-</button>
     <button id="btnFontInc" title="放大字号">A+</button>
@@ -2119,7 +2199,9 @@ const btnMobileCloseTab = document.getElementById('btnMobileCloseTab');
 const metaInfo = document.getElementById('metaInfo');
 const statusEl = document.getElementById('status');
 const btnRO = document.getElementById('btnRO');
+const btnOpenDesktop = document.getElementById('btnOpenDesktop');
 const btnFitMode = document.getElementById('btnFitMode');
+const desktopTerminalSupported = {{DESKTOP_OPEN_SUPPORTED}};
 const btnBottom = document.getElementById('btnBottom');
 const btnToggleKeys = document.getElementById('btnToggleKeys');
 const btnChatMode = document.getElementById('btnChatMode');
@@ -3434,8 +3516,12 @@ function isHostWidthLocked(p) {
 }
 
 function updateFitModeButton() {
-  if (!btnFitMode) return;
   const p = activePane();
+  if (btnOpenDesktop) {
+    const showDesktopBtn = !!(desktopTerminalSupported && p && p.infoReceived && p.hostHeadless);
+    btnOpenDesktop.classList.toggle('hidden', !showDesktopBtn);
+  }
+  if (!btnFitMode) return;
   if (!p || !p.infoReceived) {
     btnFitMode.textContent = '电脑宽';
     btnFitMode.disabled = true;
@@ -4128,6 +4214,38 @@ btnRO.onclick = () => {
   }
   if (!isMobile) focusActiveTerm();
 };
+if (btnOpenDesktop) {
+  btnOpenDesktop.onclick = async () => {
+    btnOpenDesktop.blur();
+    const p = activePane();
+    if (!p || !p.pid) return;
+    btnOpenDesktop.disabled = true;
+    try {
+      const res = await fetch('/api/sessions/open-terminal', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pid: Number(p.pid) })
+      });
+      if (!res.ok) {
+        const msg = (await res.text()).trim() || ('HTTP ' + res.status);
+        setPaneStatus(p, '桌面显示失败: ' + msg, 'err');
+      } else {
+        const prevText = p.statusText;
+        const prevKind = p.statusKind;
+        setPaneStatus(p, '● 已在电脑桌面终端打开', 'ok');
+        setTimeout(() => {
+          if (tabPanes.get(p.pid) === p && p.statusText === '● 已在电脑桌面终端打开') {
+            setPaneStatus(p, prevText || (readOnly ? '● 只读中' : '● 已连接'), prevKind || (readOnly ? 'warn' : 'ok'));
+          }
+        }, 2500);
+      }
+    } catch (e) {
+      setPaneStatus(p, '桌面显示失败: ' + e.message, 'err');
+    } finally {
+      btnOpenDesktop.disabled = false;
+    }
+  };
+}
 btnFitMode.onclick = () => {
   btnFitMode.blur();
   const p = activePane();
