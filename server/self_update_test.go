@@ -14,10 +14,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1713,6 +1715,14 @@ func TestStaleWebDaemonVersionAndSync(t *testing.T) {
 		tmp := t.TempDir()
 		t.Setenv("IFLYTERM_STATE_DIR", tmp)
 		pid := uint32(os.Getpid())
+		origCmdArgsFn := webDaemonQueryCmdArgsFn
+		webDaemonQueryCmdArgsFn = func(p uint32) ([]string, bool) {
+			if p == pid {
+				return []string{"iflyterm.exe", "web", "--port", "7681"}, true
+			}
+			return nil, true
+		}
+		defer func() { webDaemonQueryCmdArgsFn = origCmdArgsFn }()
 		raw, _ := json.Marshal(map[string]any{
 			"pid":     pid,
 			"port":    7681,
@@ -1926,4 +1936,411 @@ func TestStaleWebDaemonVersionAndSync(t *testing.T) {
 			t.Fatalf("expected false when no guard state / LKG exists")
 		}
 	})
+}
+
+func TestSwapTempBinaryOverTargetWindowsBackoffAndCopyFallback(t *testing.T) {
+	// 1. Verify production Windows rename backoff window totals 5 seconds with monotonic growth.
+	var total time.Duration
+	for i, d := range windowsRenameRetryDelays {
+		total += d
+		if i > 0 && d < windowsRenameRetryDelays[i-1] {
+			t.Fatalf("expected monotonic exponential backoff, got %v", windowsRenameRetryDelays)
+		}
+	}
+	if total != 5*time.Second {
+		t.Fatalf("expected 5s total Windows rename backoff window, got %v", total)
+	}
+
+	// 2. Simulate Defender locking tmpPath->targetExe AND locking rollback backupPath->targetExe;
+	// copyFileSync MUST restore targetExe so the executable never disappears from disk.
+	tmpDir := t.TempDir()
+	targetExe := filepath.Join(tmpDir, "iflyterm.exe")
+	tmpPath := filepath.Join(tmpDir, ".iflyterm-upd-new.tmp.exe")
+	origBytes := []byte("original-lkg-iflyterm-binary-bytes")
+	newBytes := []byte("new-iflyterm-binary-bytes")
+	if err := os.WriteFile(targetExe, origBytes, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tmpPath, newBytes, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	origDelays := windowsRenameRetryDelays
+	origRename := renameFileFn
+	windowsRenameRetryDelays = []time.Duration{time.Millisecond, 2 * time.Millisecond}
+	var swapAttempts, rollbackAttempts atomic.Int32
+	renameFileFn = func(oldPath, newPath string) error {
+		// Allow targetExe -> backupPath rename to succeed.
+		if oldPath == targetExe {
+			return os.Rename(oldPath, newPath)
+		}
+		// Simulate Defender lock on tmpPath -> targetExe.
+		if oldPath == tmpPath && newPath == targetExe {
+			swapAttempts.Add(1)
+			return errors.New("simulated defender lock on tmp swap")
+		}
+		// Simulate Defender lock on backupPath -> targetExe rollback rename.
+		if strings.HasPrefix(oldPath, targetExe+".old.") && newPath == targetExe {
+			rollbackAttempts.Add(1)
+			return errors.New("simulated defender lock on backup rollback rename")
+		}
+		return os.Rename(oldPath, newPath)
+	}
+	defer func() {
+		windowsRenameRetryDelays = origDelays
+		renameFileFn = origRename
+	}()
+
+	err := swapTempBinaryOverTargetWindows(tmpPath, targetExe)
+	if err == nil || !strings.Contains(err.Error(), "copyFileSync") {
+		t.Fatalf("expected copyFileSync fallback error message, got: %v", err)
+	}
+	if swapAttempts.Load() != 3 || rollbackAttempts.Load() != 3 {
+		t.Fatalf("expected retry loops (3 attempts each), got swap=%d rollback=%d", swapAttempts.Load(), rollbackAttempts.Load())
+	}
+	got, rerr := os.ReadFile(targetExe)
+	if rerr != nil {
+		t.Fatalf("targetExe vanished after failed swap! read err=%v", rerr)
+	}
+	if !bytes.Equal(got, origBytes) {
+		t.Fatalf("targetExe content corrupted after copyFileSync rollback: got %q, want %q", string(got), string(origBytes))
+	}
+
+	// 3. P1-2: copyFileSyncOnce rejects empty source file without leaving a 0-byte/truncated target.
+	emptySrc := filepath.Join(tmpDir, "empty.bin")
+	badDst := filepath.Join(tmpDir, "bad-dst.exe")
+	if err := os.WriteFile(emptySrc, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyFileSyncOnce(emptySrc, badDst); err == nil {
+		t.Fatal("expected copyFileSyncOnce to reject 0-byte source file")
+	}
+	if _, statErr := os.Stat(badDst); !os.IsNotExist(statErr) {
+		t.Fatalf("expected failed copyFileSyncOnce to leave no target file behind, statErr=%v", statErr)
+	}
+}
+
+func TestWebDaemonPIDIdentityAndStopProtection(t *testing.T) {
+	// 1. Command-line classification strictly accepts web/web-daemon and rejects run/mcp/unrelated.
+	goodCmds := [][]string{
+		{"C:\\Users\\demo\\AppData\\Local\\iFlyTerm\\iflyterm.exe", "web", "--port", "7681"},
+		{"/usr/local/bin/wt-mirror", "web-daemon", "start", "--port", "7681"},
+		{"iflyterm", "--flag", "web"},
+	}
+	for _, args := range goodCmds {
+		if !isWebDaemonCommandArgs(args) {
+			t.Fatalf("expected web daemon args %v to be accepted", args)
+		}
+	}
+	badCmds := [][]string{
+		nil,
+		{"iflyterm.exe"},
+		{"wt-mirror.exe", "web-daemon"},
+		{"wt-mirror.exe", "web-daemon", "stop"},
+		{"wt-mirror.exe", "web-daemon", "status"},
+		{"wt-mirror.exe", "run", "pwsh.exe"},
+		{"wt-mirror.exe", "run", "--", "echo", "web"},
+		{"iflyterm.exe", "mcp"},
+		{"iflyterm.exe", "mcp-diag"},
+		{"C:\\Windows\\System32\\notepad.exe", "web"},
+		{"python.exe", "web", "--port", "7681"},
+	}
+	for _, args := range badCmds {
+		if isWebDaemonCommandArgs(args) {
+			t.Fatalf("expected non-web args %v to be strictly rejected", args)
+		}
+	}
+
+	origAlive := webDaemonIsAliveFn
+	origStart := webDaemonQueryStartFn
+	origArgs := webDaemonQueryCmdArgsFn
+	origTerm := webDaemonTerminateFn
+	origShut := webDaemonCallShutdownFn
+	origGrace := webDaemonStopGracefulWaitMax
+	origKillWait := webDaemonStopKillWaitMax
+	origDirect := webDaemonRestartDirectFn
+	defer func() {
+		webDaemonIsAliveFn = origAlive
+		webDaemonQueryStartFn = origStart
+		webDaemonQueryCmdArgsFn = origArgs
+		webDaemonTerminateFn = origTerm
+		webDaemonCallShutdownFn = origShut
+		webDaemonStopGracefulWaitMax = origGrace
+		webDaemonStopKillWaitMax = origKillWait
+		webDaemonRestartDirectFn = origDirect
+	}()
+	webDaemonStopGracefulWaitMax = 50 * time.Millisecond
+	webDaemonStopKillWaitMax = 50 * time.Millisecond
+
+	// 2. PID reused by `wt-mirror run`: readRunningWebDaemonInfo returns false and stopRunningWebDaemon MUST NOT kill it!
+	tmp := t.TempDir()
+	t.Setenv("IFLYTERM_STATE_DIR", tmp)
+	recycledPID := uint32(42424)
+	t0 := time.Now().Add(-10 * time.Minute).UTC()
+	var termCalled atomic.Int32
+	webDaemonIsAliveFn = func(pid uint32) bool { return pid == recycledPID }
+	webDaemonQueryStartFn = func(pid uint32) time.Time { return t0 }
+	webDaemonQueryCmdArgsFn = func(pid uint32) ([]string, bool) {
+		return []string{"wt-mirror.exe", "run", "pwsh.exe"}, true
+	}
+	webDaemonTerminateFn = func(pid uint32) error {
+		termCalled.Add(1)
+		return nil
+	}
+	webDaemonCallShutdownFn = func() error { return errors.New("shutdown failed") }
+
+	raw, _ := json.Marshal(savedWebDaemonInfo{
+		PID:           recycledPID,
+		Port:          7681,
+		Version:       "v1.0.0",
+		ProcStartNano: t0.UnixNano(),
+		Role:          "web-daemon",
+	})
+	if err := os.WriteFile(filepath.Join(tmp, "web.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, alive := readRunningWebDaemonInfo(); alive {
+		t.Fatal("readRunningWebDaemonInfo must reject PID belonging to wt-mirror run")
+	}
+	if err := stopRunningWebDaemon(savedWebDaemonInfo{PID: recycledPID, ProcStartNano: t0.UnixNano(), Role: "web-daemon"}); err == nil {
+		t.Fatal("stopRunningWebDaemon must return error when PID belongs to wt-mirror run")
+	}
+	if termCalled.Load() != 0 {
+		t.Fatalf("stopRunningWebDaemon MUST NOT terminate wt-mirror run, termCalled=%d", termCalled.Load())
+	}
+
+	// 3. PID reused by another web process with mismatched proc_start_nano: MUST refuse to kill!
+	webDaemonQueryCmdArgsFn = func(pid uint32) ([]string, bool) {
+		return []string{"iflyterm.exe", "web", "--port", "7681"}, true
+	}
+	webDaemonQueryStartFn = func(pid uint32) time.Time { return t0.Add(30 * time.Second) }
+	if _, alive := readRunningWebDaemonInfo(); alive {
+		t.Fatal("readRunningWebDaemonInfo must reject mismatched proc_start_nano")
+	}
+	if err := stopRunningWebDaemon(savedWebDaemonInfo{PID: recycledPID, ProcStartNano: t0.UnixNano(), Role: "web-daemon"}); err == nil {
+		t.Fatal("stopRunningWebDaemon must reject mismatched proc_start_nano")
+	}
+	if termCalled.Load() != 0 {
+		t.Fatalf("stopRunningWebDaemon MUST NOT terminate mismatched start time, termCalled=%d", termCalled.Load())
+	}
+
+	// 4. Backward compatibility: legacy web.json without proc_start_nano/role still works if cmdline matches web.
+	webDaemonQueryStartFn = func(pid uint32) time.Time { return t0 }
+	legacyRaw, _ := json.Marshal(map[string]any{"pid": recycledPID, "port": 7681, "version": "v1.0.0"})
+	if err := os.WriteFile(filepath.Join(tmp, "web.json"), legacyRaw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if info, alive := readRunningWebDaemonInfo(); !alive || info.PID != recycledPID {
+		t.Fatalf("legacy web.json without proc_start_nano/role must remain compatible, alive=%v info=%+v", alive, info)
+	}
+
+	// 5. stopRunningWebDaemon failure MUST cause restartWebDaemonIfRunningForVersionTo to return startedOK=false (never fake true!).
+	webDaemonRestartDirectFn = func(uint32, string) (bool, string) { return false, "" }
+	webDaemonTerminateFn = func(pid uint32) error {
+		termCalled.Add(1)
+		return errors.New("access denied")
+	}
+	wasRunning, startedOK, prevInfo, _ := restartWebDaemonIfRunningForVersionTo("C:\\iflyterm.exe", "v1.2.0", &bytes.Buffer{})
+	if !wasRunning || startedOK || prevInfo.PID != recycledPID {
+		t.Fatalf("stop failure MUST return wasRunning=true, startedOK=false; got wasRunning=%v startedOK=%v prev=%+v", wasRunning, startedOK, prevInfo)
+	}
+}
+
+func TestWaitForNewWebDaemonVersionAndHealthStability(t *testing.T) {
+	if webDaemonStartTimeout != 15*time.Second {
+		t.Fatalf("expected default webDaemonStartTimeout=15s, got %v", webDaemonStartTimeout)
+	}
+
+	tmp := t.TempDir()
+	t.Setenv("IFLYTERM_STATE_DIR", tmp)
+
+	origAlive := webDaemonIsAliveFn
+	origArgs := webDaemonQueryCmdArgsFn
+	origProbe := webDaemonHealthProbeFn
+	origPoll := webDaemonPollInterval
+	origInterval := webDaemonHealthInterval
+	origWindow := webDaemonHealthWindow
+	defer func() {
+		webDaemonIsAliveFn = origAlive
+		webDaemonQueryCmdArgsFn = origArgs
+		webDaemonHealthProbeFn = origProbe
+		webDaemonPollInterval = origPoll
+		webDaemonHealthInterval = origInterval
+		webDaemonHealthWindow = origWindow
+	}()
+	webDaemonPollInterval = 10 * time.Millisecond
+	webDaemonHealthInterval = 20 * time.Millisecond
+	webDaemonHealthWindow = 40 * time.Millisecond
+
+	newPID := uint32(55555)
+	webDaemonIsAliveFn = func(pid uint32) bool { return pid == newPID }
+	webDaemonQueryCmdArgsFn = func(pid uint32) ([]string, bool) {
+		return []string{"iflyterm.exe", "web", "--port", "7681"}, true
+	}
+
+	writeWebJSON := func(info savedWebDaemonInfo) {
+		raw, _ := json.Marshal(info)
+		if err := os.WriteFile(filepath.Join(tmp, "web.json"), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Version mismatch must NOT pass waitForNewWebDaemon.
+	writeWebJSON(savedWebDaemonInfo{PID: newPID, Port: 7681, Version: "v1.0.0", Role: "web-daemon"})
+	webDaemonHealthProbeFn = func(savedWebDaemonInfo) bool { return true }
+	if pid, ok := waitForNewWebDaemon(100, "v1.2.0", 80*time.Millisecond); ok || pid != 0 {
+		t.Fatalf("expected version mismatch to fail, got pid=%d ok=%v", pid, ok)
+	}
+
+	// 2. Matching version + flaky health probe (passes #1, fails #2 during stability window) MUST fail!
+	writeWebJSON(savedWebDaemonInfo{PID: newPID, Port: 7681, Version: "v1.2.0", Role: "web-daemon"})
+	var probeHits atomic.Int32
+	webDaemonHealthProbeFn = func(savedWebDaemonInfo) bool {
+		return probeHits.Add(1) == 1
+	}
+	if pid, ok := waitForNewWebDaemon(100, "v1.2.0", 300*time.Millisecond); ok || pid != 0 {
+		t.Fatalf("expected transient health failure during stability window to fail, got pid=%d ok=%v", pid, ok)
+	}
+	if probeHits.Load() < 2 {
+		t.Fatalf("expected at least 2 health probes, got %d", probeHits.Load())
+	}
+
+	// 3. Real HTTP health probe: /api/health 200 OK passes stability window (requiring >= 2 probes across window).
+	var healthHits atomic.Int32
+	srvHealth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/health" && r.Header.Get("Authorization") == "Bearer test-tok-123" {
+			healthHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srvHealth.Close()
+	_, portStr, _ := net.SplitHostPort(srvHealth.Listener.Addr().String())
+	var portNum int
+	for _, c := range portStr {
+		portNum = portNum*10 + int(c-'0')
+	}
+	writeWebJSON(savedWebDaemonInfo{PID: newPID, Port: portNum, Token: "test-tok-123", Version: "v1.2.0", Role: "web-daemon"})
+	webDaemonHealthProbeFn = defaultProbeWebDaemonHealth
+	if pid, ok := waitForNewWebDaemon(100, "v1.2.0", 500*time.Millisecond); !ok || pid != newPID {
+		t.Fatalf("expected stable /api/health 200 OK to succeed, got pid=%d ok=%v", pid, ok)
+	}
+	if healthHits.Load() < 2 {
+		t.Fatalf("expected at least 2 /api/health 200 OK probes, got %d", healthHits.Load())
+	}
+
+	// 4. Backward compatibility: /api/health returns 404 -> falls back to /api/sessions 200 OK.
+	var sessHits atomic.Int32
+	srvFallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/sessions" && r.Header.Get("Authorization") == "Bearer tok-fb" {
+			sessHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`[]`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srvFallback.Close()
+	_, portStr2, _ := net.SplitHostPort(srvFallback.Listener.Addr().String())
+	portNum2 := 0
+	for _, c := range portStr2 {
+		portNum2 = portNum2*10 + int(c-'0')
+	}
+	writeWebJSON(savedWebDaemonInfo{PID: newPID, Port: portNum2, Token: "tok-fb", Version: "v1.2.0"})
+	if pid, ok := waitForNewWebDaemon(100, "v1.2.0", 500*time.Millisecond); !ok || pid != newPID {
+		t.Fatalf("expected /api/sessions fallback 200 OK to succeed, got pid=%d ok=%v", pid, ok)
+	}
+	if sessHits.Load() < 2 {
+		t.Fatalf("expected at least 2 /api/sessions fallback probes, got %d", sessHits.Load())
+	}
+
+	// 4b. Explicit bind address regression (P0-1): when info.Addrs only contains an explicit bind
+	// address and 127.0.0.1:<info.Port> is unreachable, health probe MUST follow info.Addrs and succeed.
+	gotURLs := buildWebDaemonHealthProbeURLs(savedWebDaemonInfo{
+		Port:  7681,
+		Addrs: []string{"192.168.1.50:7681", "0.0.0.0:7681", "[::]:7681", "127.0.0.1:7681"},
+	})
+	if len(gotURLs) != 3 || gotURLs[0] != "http://127.0.0.1:7681" || gotURLs[1] != "http://[::1]:7681" || gotURLs[2] != "http://192.168.1.50:7681" {
+		t.Fatalf("unexpected normalized probe URLs: %v", gotURLs)
+	}
+	deadLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadPort := deadLn.Addr().(*net.TCPAddr).Port
+	_ = deadLn.Close()
+	if !defaultProbeWebDaemonHealth(savedWebDaemonInfo{
+		PID:   newPID,
+		Port:  deadPort, // 127.0.0.1:<deadPort> is closed/unreachable!
+		Addrs: []string{srvHealth.Listener.Addr().String()},
+		Token: "test-tok-123",
+	}) {
+		t.Fatal("expected defaultProbeWebDaemonHealth to probe explicit info.Addrs even when 127.0.0.1:<Port> is unreachable")
+	}
+
+	// 5. Windows-specific scheduled task /End-before-/Run, TailTerm-Web fallback, & Job Object strictness.
+	if runtime.GOOS == "windows" {
+		origQ := winSchtasksQueryFn
+		origE := winSchtasksEndFn
+		origR := winSchtasksRunFn
+		origWait := winSchtasksEndWait
+		origSpawn := winSpawnDetachedStartFn
+		defer func() {
+			winSchtasksQueryFn = origQ
+			winSchtasksEndFn = origE
+			winSchtasksRunFn = origR
+			winSchtasksEndWait = origWait
+			winSpawnDetachedStartFn = origSpawn
+		}()
+		winSchtasksEndWait = 5 * time.Millisecond
+
+		var events []string
+		winSchtasksQueryFn = func(_ context.Context, name string) error {
+			if name == "wt-mirror-web" {
+				return nil
+			}
+			return errors.New("not found")
+		}
+		winSchtasksEndFn = func(_ context.Context, name string) error {
+			events = append(events, "end:"+name)
+			return errors.New("task not currently running") // must be ignored
+		}
+		winSchtasksRunFn = func(_ context.Context, name string) error {
+			events = append(events, "run:"+name)
+			return nil
+		}
+		ok, desc := startManagedWebServiceAfterStop("C:\\iflyterm.exe")
+		if !ok || !strings.Contains(desc, "wt-mirror-web") || len(events) != 2 || events[0] != "end:wt-mirror-web" || events[1] != "run:wt-mirror-web" {
+			t.Fatalf("expected /End before /Run on wt-mirror-web, got ok=%v desc=%q events=%v", ok, desc, events)
+		}
+
+		// Legacy TailTerm-Web fallback when wt-mirror-web and iFlyTerm-Web are absent.
+		events = nil
+		winSchtasksQueryFn = func(_ context.Context, name string) error {
+			if name == "TailTerm-Web" {
+				return nil
+			}
+			return errors.New("not found")
+		}
+		ok, desc = startManagedWebServiceAfterStop("C:\\iflyterm.exe")
+		if !ok || !strings.Contains(desc, "TailTerm-Web") || len(events) != 2 || events[0] != "end:TailTerm-Web" || events[1] != "run:TailTerm-Web" {
+			t.Fatalf("expected TailTerm-Web fallback with /End before /Run, got ok=%v desc=%q events=%v", ok, desc, events)
+		}
+
+		// Restricted Job Object: spawnDetachedWebStart MUST NOT silently fall back without breakaway.
+		var spawnCalls int
+		winSpawnDetachedStartFn = func(_ string, _ []string, _ uint32) error {
+			spawnCalls++
+			return errors.New("access denied: job breakaway disallowed")
+		}
+		err := spawnDetachedWebStart("C:\\iflyterm.exe", []string{"start", "--port", "7681"})
+		if err == nil || !strings.Contains(err.Error(), "Job Object") || !strings.Contains(err.Error(), "wt-mirror-web") {
+			t.Fatalf("expected actionable Job Object error guiding scheduled task, got: %v", err)
+		}
+		if spawnCalls != 1 {
+			t.Fatalf("spawnDetachedWebStart must NOT retry without CREATE_BREAKAWAY_FROM_JOB, calls=%d", spawnCalls)
+		}
+	}
 }

@@ -47,6 +47,7 @@ type runningWebStatus struct {
 	Running  bool
 	Port     int
 	Addrs    []string
+	Token    string
 	NoAuth   bool
 	AllowLAN bool
 }
@@ -60,6 +61,7 @@ func readRunningWebStatus() runningWebStatus {
 		PID      uint32   `json:"pid"`
 		Port     int      `json:"port"`
 		Addrs    []string `json:"addrs"`
+		Token    string   `json:"token"`
 		NoAuth   bool     `json:"no_auth"`
 		AllowLAN bool     `json:"allow_lan"`
 	}
@@ -73,6 +75,7 @@ func readRunningWebStatus() runningWebStatus {
 		Running:  true,
 		Port:     wi.Port,
 		Addrs:    wi.Addrs,
+		Token:    strings.TrimSpace(wi.Token),
 		NoAuth:   wi.NoAuth,
 		AllowLAN: wi.AllowLAN,
 	}
@@ -532,6 +535,44 @@ func parsePairArgs(args []string) (pairCLIOptions, error) {
 	return opts, nil
 }
 
+func directPairSecureStartCmd(selectedIP string, port int) string {
+	bind := strings.TrimSpace(selectedIP)
+	if bind == "" {
+		bind = "127.0.0.1"
+	}
+	return fmt.Sprintf("iflyterm web-daemon start --bind %s --port %d", bind, port)
+}
+
+func formatDirectPairWarnings(info directPairInfo, ws runningWebStatus) []string {
+	startCmd := directPairSecureStartCmd(info.SelectedIP, info.Port)
+	var out []string
+	if !ws.Running {
+		out = append(out, fmt.Sprintf("[警告] 未检测到运行中的 iFlyTerm Web 服务，请先以默认 Token 鉴权模式启动：\n  %s\n（启动后运行 iflyterm url 获取带 Token 的安全直连链接；跨网推荐使用端到端加密中转：iflyterm pair --relay --wait）", startCmd))
+		return out
+	}
+	if isListeningLoopbackOnly(ws.Addrs) {
+		out = append(out, fmt.Sprintf("[警告] 当前服务仅监听本机 127.0.0.1，局域网设备无法直连；请以默认 Token 鉴权模式重启并绑定局域网地址：\n  iflyterm web-daemon stop && %s\n（重启后运行 iflyterm url 获取带 Token 的安全链接）", startCmd))
+	}
+	if ws.NoAuth {
+		out = append(out, fmt.Sprintf("[安全提示] 当前服务关闭了 Token 鉴权（裸奔风险），建议切换回默认 Token 鉴权安全直连配置：\n  iflyterm web-daemon stop && %s", startCmd))
+	}
+	return out
+}
+
+func formatTailscalePairWarnings(port int, ws runningWebStatus) []string {
+	var out []string
+	if !ws.Running {
+		out = append(out, fmt.Sprintf("[警告] 未检测到运行中的 iFlyTerm Web 服务，请先以默认 Token 鉴权模式启动：\n  iflyterm web-daemon start --port %d", port))
+		return out
+	}
+	if isListeningLoopbackOnly(ws.Addrs) {
+		out = append(out, fmt.Sprintf("[警告] 当前服务仅监听本机 127.0.0.1（Tailscale 无法直连），请以默认 Token 鉴权模式重启服务：\n  iflyterm web-daemon stop && iflyterm web-daemon start --port %d", port))
+	}
+	if ws.NoAuth {
+		out = append(out, fmt.Sprintf("[安全提示] 当前服务关闭了 Token 鉴权，建议切换回默认 Token 鉴权模式：\n  iflyterm web-daemon stop && iflyterm web-daemon start --port %d", port))
+	}
+	return out
+}
 func runPairInfo(args []string) int {
 	for _, a := range args {
 		if a == "--relay" || strings.HasPrefix(a, "--relay=") {
@@ -595,21 +636,15 @@ func runPairInfo(args []string) int {
 				fmt.Fprintf(os.Stderr, "[警告] 指定的 IP %s 不在本机当前活跃局域网网卡列表中，请确认手机可路由到该地址。\n", normIP)
 			}
 		}
-		if !ws.Running {
-			fmt.Fprintf(os.Stderr, "[警告] 未检测到运行中的 iFlyTerm Web 服务，请先启动：\n  iflyterm web-daemon start --bind 0.0.0.0 --port %d --no-auth --allow-lan\n", info.Port)
-		} else {
-			if !ws.AllowLAN || isListeningLoopbackOnly(ws.Addrs) {
-				fmt.Fprintf(os.Stderr, "[警告] 当前服务未开启局域网监听或 --allow-lan（扫码后可能返回 403/无法连接），请先重启服务：\n  iflyterm web-daemon stop && iflyterm web-daemon start --bind 0.0.0.0 --port %d --no-auth --allow-lan\n", info.Port)
-			} else if !ws.NoAuth {
-				fmt.Fprintf(os.Stderr, "[警告] 当前服务开启了 Token 鉴权，手机 App 直连模式需免 Token（否则会 401），请重启服务并加 --no-auth：\n  iflyterm web-daemon stop && iflyterm web-daemon start --bind 0.0.0.0 --port %d --no-auth --allow-lan\n", info.Port)
-			}
+		for _, warn := range formatDirectPairWarnings(info, ws) {
+			fmt.Fprintln(os.Stderr, warn)
 		}
 		fmt.Printf("局域网 IP      : %s\n", info.SelectedIP)
 		fmt.Printf("监听端口       : %d\n", info.Port)
 		fmt.Printf("手机直连地址   : %s\n", info.DirectURL)
-		fmt.Printf("浏览器对话地址 : %s/（同局域网电脑/平板/手机浏览器直开即对话）\n", strings.TrimRight(info.DirectURL, "/"))
-		if ws.Running && !ws.NoAuth {
-			fmt.Println("                 （已启用 Token 鉴权，运行 iflyterm url 获取带 Token 的完整链接）")
+		fmt.Printf("浏览器对话地址 : %s/（同局域网电脑/平板/手机浏览器打开）\n", strings.TrimRight(info.DirectURL, "/"))
+		if !ws.Running || !ws.NoAuth {
+			fmt.Println("鉴权模式       : Token 鉴权（默认安全模式，运行 iflyterm url 获取带 Token 的完整链接）")
 		}
 		if len(info.Candidates) > 1 {
 			fmt.Println("其他可选网卡 IP:")
@@ -669,10 +704,8 @@ func runPairInfo(args []string) int {
 		return 0
 	}
 	ws := readRunningWebStatus()
-	if !ws.Running {
-		fmt.Fprintf(os.Stderr, "[警告] 未检测到运行中的 iFlyTerm Web 服务，请先启动：\n  iflyterm web-daemon start --port %d --no-auth\n", info.Port)
-	} else if isListeningLoopbackOnly(ws.Addrs) {
-		fmt.Fprintf(os.Stderr, "[警告] 当前服务仅监听本机 127.0.0.1（Tailscale 无法直连），请重启服务：\n  iflyterm web-daemon stop && iflyterm web-daemon start --port %d --no-auth\n", info.Port)
+	for _, warn := range formatTailscalePairWarnings(info.Port, ws) {
+		fmt.Fprintln(os.Stderr, warn)
 	}
 	fmt.Printf("Tailscale 状态 : %s\n", info.TailscaleState)
 	fmt.Printf("Tailscale IP   : %s\n", info.TailscaleIP)

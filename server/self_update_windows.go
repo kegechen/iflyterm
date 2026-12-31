@@ -3,12 +3,14 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
@@ -140,14 +142,87 @@ func restartRunningManagedWebServiceDirect(oldPID uint32, targetExe string) (boo
 	return false, ""
 }
 
+func defaultWinSchtasksQuery(ctx context.Context, taskName string) error {
+	cmd := exec.CommandContext(ctx, "schtasks.exe", "/Query", "/TN", taskName)
+	configureHiddenCmd(cmd)
+	return cmd.Run()
+}
+
+func defaultWinSchtasksEnd(ctx context.Context, taskName string) error {
+	cmd := exec.CommandContext(ctx, "schtasks.exe", "/End", "/TN", taskName)
+	configureHiddenCmd(cmd)
+	return cmd.Run()
+}
+
+func defaultWinSchtasksRun(ctx context.Context, taskName string) error {
+	cmd := exec.CommandContext(ctx, "schtasks.exe", "/Run", "/TN", taskName)
+	configureHiddenCmd(cmd)
+	return cmd.Run()
+}
+
 func startManagedWebServiceAfterStop(targetExe string) (bool, string) {
-	// On Windows, scheduled tasks (iFlyTerm-Web / TailTerm-Web / wt-mirror-web) are AtLogOn
-	// bootstrap triggers that run `iflyterm web-daemon start ...` and exit immediately rather
-	// than supervising the daemon. Invoking `schtasks /Run` on existing InteractiveToken tasks
-	// flashes a visible CMD console window for CUI binaries, so self-upgrade restarts the daemon
-	// directly via spawnDetachedWebStart (windowless, job-breakaway, preserving live web.json args).
 	_ = targetExe
+	queryFn := winSchtasksQueryFn
+	if queryFn == nil {
+		queryFn = defaultWinSchtasksQuery
+	}
+	endFn := winSchtasksEndFn
+	if endFn == nil {
+		endFn = defaultWinSchtasksEnd
+	}
+	runFn := winSchtasksRunFn
+	if runFn == nil {
+		runFn = defaultWinSchtasksRun
+	}
+	for _, taskName := range []string{"wt-mirror-web", "iFlyTerm-Web", "TailTerm-Web"} {
+		qCtx, qCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		qErr := queryFn(qCtx, taskName)
+		qCancel()
+		if qErr != nil {
+			continue
+		}
+		// Clear lingering conhost.exe wrapper / Running / delayed-restart state so
+		// MultipleInstances=IgnoreNew never silently drops the subsequent `/Run`.
+		// Ignore "not currently running" errors from `/End`.
+		eCtx, eCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = endFn(eCtx, taskName)
+		eCancel()
+		if winSchtasksEndWait > 0 {
+			time.Sleep(winSchtasksEndWait)
+		}
+		rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		rErr := runFn(rCtx, taskName)
+		rCancel()
+		if rErr == nil {
+			return true, fmt.Sprintf("Windows ScheduledTask (%s)", taskName)
+		}
+	}
 	return false, ""
+}
+
+func defaultWinSpawnDetachedStart(targetExe string, webArgs []string, flags uint32) error {
+	baseEnv := envWithSetVar(os.Environ(), updateReexecGuardEnv, "1")
+	logPath := filepath.Join(stateRootDir(), "web.log")
+
+	cmd := exec.Command(targetExe, webArgs...)
+	cmd.Env = baseEnv
+	configureDetachedDaemonCmdWithFlags(cmd, flags)
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err == nil {
+		cmd.Stdout = logFile
+		cmd.Stderr = logFile
+	}
+	err = cmd.Start()
+	if logFile != nil {
+		_ = logFile.Close()
+	}
+	if err != nil {
+		return err
+	}
+	if cmd.Process != nil {
+		_ = cmd.Process.Release()
+	}
+	return nil
 }
 
 func spawnDetachedWebStart(targetExe string, startArgs []string) error {
@@ -155,38 +230,16 @@ func spawnDetachedWebStart(targetExe string, startArgs []string) error {
 	if len(startArgs) > 1 {
 		webArgs = append(webArgs, startArgs[1:]...)
 	}
-	baseEnv := envWithSetVar(os.Environ(), updateReexecGuardEnv, "1")
-	logPath := filepath.Join(stateRootDir(), "web.log")
-
-	tryStart := func(flags uint32) error {
-		cmd := exec.Command(targetExe, webArgs...)
-		cmd.Env = baseEnv
-		configureDetachedDaemonCmdWithFlags(cmd, flags)
-		logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
-		if err == nil {
-			cmd.Stdout = logFile
-			cmd.Stderr = logFile
-		}
-		err = cmd.Start()
-		if logFile != nil {
-			_ = logFile.Close()
-		}
-		if err != nil {
-			return err
-		}
-		if cmd.Process != nil {
-			_ = cmd.Process.Release()
-		}
-		return nil
+	startFn := winSpawnDetachedStartFn
+	if startFn == nil {
+		startFn = defaultWinSpawnDetachedStart
 	}
-
-	if err := tryStart(detachedDaemonBaseFlags | windows.CREATE_BREAKAWAY_FROM_JOB); err == nil {
-		return nil
+	// Strictly require CREATE_BREAKAWAY_FROM_JOB so a web daemon launched from a restricted
+	// Job Object (e.g. CI/Agent subprocess) is never silently left attached to the caller's
+	// Job Object and killed on exit.
+	if err := startFn(targetExe, webArgs, detachedDaemonBaseFlags|windows.CREATE_BREAKAWAY_FROM_JOB); err != nil {
+		return fmt.Errorf("当前进程受 Windows Job Object 限制，无法脱离启动独立 web 守护进程 (%w)；已禁止静默降级以防退出连带误杀，请通过计划任务启动（如 Start-ScheduledTask -TaskName 'wt-mirror-web' 或 'iFlyTerm-Web'）", err)
 	}
-	if err := tryStart(detachedDaemonBaseFlags); err != nil {
-		return err
-	}
-	fmt.Fprintln(os.Stderr, "[update] 提示：当前进程受 Job Object 限制，已降级以无脱离模式重启 web 守护进程。")
 	return nil
 }
 

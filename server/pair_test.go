@@ -219,3 +219,70 @@ func TestParsePairArgsStrictValidation(t *testing.T) {
 		t.Fatalf("expected runPairInfo unknown flag --derect to exit 2, got %d", rc)
 	}
 }
+
+func TestDirectAndTailscalePairGuidanceNoAuthDeprecated(t *testing.T) {
+	info := directPairInfo{
+		Port:       7681,
+		Scheme:     "http",
+		SelectedIP: "192.168.1.88",
+		DirectURL:  "http://192.168.1.88:7681",
+	}
+
+	cases := []struct {
+		name string
+		ws   runningWebStatus
+		want string
+	}{
+		{
+			name: "not_running",
+			ws:   runningWebStatus{Running: false},
+			want: "iflyterm web-daemon start --bind 192.168.1.88 --port 7681",
+		},
+		{
+			name: "loopback_only_with_token_auth",
+			ws:   runningWebStatus{Running: true, Addrs: []string{"127.0.0.1:7681"}, NoAuth: false},
+			want: "iflyterm web-daemon stop && iflyterm web-daemon start --bind 192.168.1.88 --port 7681",
+		},
+		{
+			name: "running_with_no_auth_warns_to_switch_back",
+			ws:   runningWebStatus{Running: true, Addrs: []string{"0.0.0.0:7681"}, NoAuth: true, AllowLAN: true},
+			want: "Token 鉴权",
+		},
+	}
+	for _, tc := range cases {
+		warns := formatDirectPairWarnings(info, tc.ws)
+		joined := strings.Join(warns, "\n")
+		if strings.Contains(joined, "--no-auth") {
+			t.Fatalf("%s: direct pair guidance must NOT recommend --no-auth, got:\n%s", tc.name, joined)
+		}
+		if strings.Contains(joined, "--allow-lan") {
+			t.Fatalf("%s: direct pair guidance must NOT recommend --no-auth --allow-lan, got:\n%s", tc.name, joined)
+		}
+		if !strings.Contains(joined, tc.want) {
+			t.Fatalf("%s: expected guidance to contain %q, got:\n%s", tc.name, tc.want, joined)
+		}
+	}
+
+	// Token-authenticated LAN server should produce zero warnings!
+	secureWarns := formatDirectPairWarnings(info, runningWebStatus{
+		Running:  true,
+		Addrs:    []string{"192.168.1.88:7681"},
+		NoAuth:   false,
+		AllowLAN: true,
+	})
+	if len(secureWarns) != 0 {
+		t.Fatalf("expected zero warnings for Token-authenticated direct server, got: %v", secureWarns)
+	}
+
+	// Tailscale pairing guidance must also never recommend --no-auth.
+	for _, ws := range []runningWebStatus{
+		{Running: false},
+		{Running: true, Addrs: []string{"127.0.0.1:7681"}},
+		{Running: true, Addrs: []string{"100.64.0.1:7681"}, NoAuth: true},
+	} {
+		joined := strings.Join(formatTailscalePairWarnings(7681, ws), "\n")
+		if strings.Contains(joined, "--no-auth") {
+			t.Fatalf("tailscale pair guidance must NOT recommend --no-auth, got:\n%s", joined)
+		}
+	}
+}

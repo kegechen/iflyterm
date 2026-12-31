@@ -2041,22 +2041,111 @@ func envWithSetVar(env []string, key, val string) []string {
 	return append(out, prefix+val)
 }
 
+var (
+	// Exponential backoff delays for Windows binary rename under transient Defender/AV locks (total 5s).
+	windowsRenameRetryDelays = []time.Duration{
+		50 * time.Millisecond,
+		100 * time.Millisecond,
+		200 * time.Millisecond,
+		400 * time.Millisecond,
+		800 * time.Millisecond,
+		1200 * time.Millisecond,
+		2250 * time.Millisecond,
+	}
+	renameFileFn = os.Rename
+
+	// Testable Windows scheduled task & detached start hooks (used by self_update_windows.go).
+	winSchtasksQueryFn      func(ctx context.Context, taskName string) error
+	winSchtasksEndFn        func(ctx context.Context, taskName string) error
+	winSchtasksRunFn        func(ctx context.Context, taskName string) error
+	winSchtasksEndWait      = 150 * time.Millisecond
+	winSpawnDetachedStartFn func(targetExe string, webArgs []string, flags uint32) error
+)
+
 func renameWithRetry(oldPath, newPath string) error {
+	return renameWithRetryDelays(oldPath, newPath, runtime.GOOS == "windows")
+}
+
+func renameWithRetryDelays(oldPath, newPath string, useWindowsBackoff bool) error {
 	var err error
 	delays := []time.Duration{0}
-	if runtime.GOOS == "windows" {
-		delays = []time.Duration{50 * time.Millisecond, 100 * time.Millisecond, 150 * time.Millisecond, 200 * time.Millisecond, 300 * time.Millisecond}
+	if useWindowsBackoff && len(windowsRenameRetryDelays) > 0 {
+		delays = append([]time.Duration{0}, windowsRenameRetryDelays...)
 	}
 	for i, d := range delays {
-		err = os.Rename(oldPath, newPath)
+		if i > 0 && d > 0 {
+			time.Sleep(d)
+		}
+		err = renameFileFn(oldPath, newPath)
 		if err == nil {
 			return nil
 		}
-		if i+1 < len(delays) && d > 0 {
-			time.Sleep(d)
-		}
 	}
 	return err
+}
+
+// copyFileSync copies srcPath over dstPath and fsyncs dstPath to disk so a rollback
+// succeeds even when Defender/AV holds a delete-sharing lock on backupPath that blocks os.Rename.
+func copyFileSync(srcPath, dstPath string) error {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * 100 * time.Millisecond)
+		}
+		if err := copyFileSyncOnce(srcPath, dstPath); err != nil {
+			lastErr = err
+			continue
+		}
+		return nil
+	}
+	return lastErr
+}
+
+func copyFileSyncOnce(srcPath, dstPath string) error {
+	in, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	fi, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() || fi.Size() <= 0 || fi.Size() > maxExtractedBinarySize {
+		return fmt.Errorf("兜底恢复源二进制体积异常 (size=%d)", fi.Size())
+	}
+	expectedSize := fi.Size()
+
+	out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
+	if err != nil {
+		return err
+	}
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			_ = os.Remove(dstPath)
+		}
+	}()
+
+	n, copyErr := io.Copy(out, io.LimitReader(in, maxExtractedBinarySize+1))
+	syncErr := out.Sync()
+	closeErr := out.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if syncErr != nil {
+		return syncErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if n != expectedSize || n <= 0 || n > maxExtractedBinarySize {
+		return fmt.Errorf("兜底恢复二进制写入长度不完整 (got=%d want=%d)", n, expectedSize)
+	}
+	_ = os.Chmod(dstPath, 0755)
+	succeeded = true
+	return nil
 }
 
 // copyVerifiedBinaryToTemp copies srcBin into targetDir as a new temp file while verifying
@@ -2111,19 +2200,27 @@ func copyVerifiedBinaryToTemp(srcBin, expectedSHA256, targetDir string) (string,
 // inside targetExe's directory. On Windows, renames locked targetExe out of the way with retry.
 func swapTempBinaryOverTarget(tmpPath, targetExe string) error {
 	if runtime.GOOS != "windows" {
-		if err := os.Rename(tmpPath, targetExe); err != nil {
+		if err := renameFileFn(tmpPath, targetExe); err != nil {
 			return err
 		}
 		return nil
 	}
+	return swapTempBinaryOverTargetWindows(tmpPath, targetExe)
+}
 
+func swapTempBinaryOverTargetWindows(tmpPath, targetExe string) error {
 	backupPath := fmt.Sprintf("%s.old.%s-%s", targetExe, time.Now().Format("20060102-150405"), randomShortHex(2))
-	if err := renameWithRetry(targetExe, backupPath); err != nil {
+	if err := renameWithRetryDelays(targetExe, backupPath, true); err != nil {
 		return fmt.Errorf("重命名当前可执行文件失败: %w", err)
 	}
-	if err := renameWithRetry(tmpPath, targetExe); err != nil {
-		// Roll back immediately so targetExe is never missing.
-		_ = renameWithRetry(backupPath, targetExe)
+	if err := renameWithRetryDelays(tmpPath, targetExe, true); err != nil {
+		// Roll back immediately so targetExe is never missing on disk.
+		if rbErr := renameWithRetryDelays(backupPath, targetExe, true); rbErr != nil {
+			if copyErr := copyFileSync(backupPath, targetExe); copyErr != nil {
+				return fmt.Errorf("替换可执行文件失败且 rename/copyFileSync 回滚均失败 (swap=%v, rename_rb=%v, copy_rb=%v)", err, rbErr, copyErr)
+			}
+			return fmt.Errorf("替换可执行文件失败（rename 回滚遇锁，已通过 copyFileSync 兜底恢复原文件）: %w", err)
+		}
 		return fmt.Errorf("替换可执行文件失败（已回滚）: %w", err)
 	}
 	// Keep the just-swapped backupPath as the single previous-version backup and
@@ -2808,12 +2905,13 @@ func runUpgradeCLI(args []string) int {
 	fmt.Printf("已替换可执行文件: %s (%s -> %s，已自动备份 %s 作为回退版本)\n", targetExe, curVer, rel.VersionTag, curVer)
 
 	if !noRestart {
-		wasRunning, startedOK, prevInfo, managedBySvc := restartWebDaemonIfRunning(targetExe)
+		wasRunning, startedOK, prevInfo, managedBySvc := restartWebDaemonIfRunningForVersion(targetExe, rel.VersionTag)
 		if wasRunning && !startedOK {
 			fmt.Fprintf(os.Stderr, "[警告] 新版 %s web 守护进程启动失败，正在自动冻结并回退至稳定版本...\n", rel.VersionTag)
 			if rolledTo, rbErr := rollbackAndFreezeNow(targetExe, rel.VersionTag, "升级后 web 守护进程未能健康启动"); rbErr == nil {
 				recordRemoteState("failed", rel.VersionTag, fmt.Sprintf("升级 %s 启动失败，已自动回退至 %s", rel.VersionTag, rolledTo))
 				fmt.Fprintf(os.Stderr, "[iFlyTerm] 已自动回退至 %s 并冻结 %s，正在重新拉起 web 服务...\n", rolledTo, rel.VersionTag)
+				prevInfo.Version = rolledTo
 				restartWebDaemonWithFallback(targetExe, prevInfo, managedBySvc)
 				return 1
 			} else {
@@ -2836,12 +2934,16 @@ func runUpgradeCLI(args []string) int {
 }
 
 type savedWebDaemonInfo struct {
-	PID      uint32   `json:"pid"`
-	Port     int      `json:"port"`
-	NoAuth   bool     `json:"no_auth"`
-	AllowLAN bool     `json:"allow_lan"`
-	Args     []string `json:"args"`
-	Version  string   `json:"version"`
+	PID           uint32   `json:"pid"`
+	Port          int      `json:"port"`
+	Addrs         []string `json:"addrs,omitempty"`
+	Token         string   `json:"token,omitempty"`
+	NoAuth        bool     `json:"no_auth"`
+	AllowLAN      bool     `json:"allow_lan"`
+	Args          []string `json:"args"`
+	Version       string   `json:"version"`
+	ProcStartNano int64    `json:"proc_start_nano,omitempty"`
+	Role          string   `json:"role,omitempty"`
 }
 
 func displayDaemonVersion(ver string) string {
@@ -2898,22 +3000,24 @@ func shouldRestartWebDaemonOnAutoApply(cmdName string) bool {
 }
 
 type staleWebDaemonDeps struct {
-	selfPID       uint32
-	allowRollback bool
-	readInfo      func() (savedWebDaemonInfo, bool)
-	restart       func(targetExe string, out io.Writer) (wasRunning bool, startedOK bool, prevInfo savedWebDaemonInfo, managedBySvc bool)
-	rollback      func(targetExe, badVersion, reason string) (string, error)
-	restartAfter  func(targetExe string, prevInfo savedWebDaemonInfo, managedBySvc bool, out io.Writer)
+	selfPID           uint32
+	allowRollback     bool
+	readInfo          func() (savedWebDaemonInfo, bool)
+	restart           func(targetExe string, out io.Writer) (wasRunning bool, startedOK bool, prevInfo savedWebDaemonInfo, managedBySvc bool)
+	restartForVersion func(targetExe, expectedVersion string, out io.Writer) (wasRunning bool, startedOK bool, prevInfo savedWebDaemonInfo, managedBySvc bool)
+	rollback          func(targetExe, badVersion, reason string) (string, error)
+	restartAfter      func(targetExe string, prevInfo savedWebDaemonInfo, managedBySvc bool, out io.Writer)
 }
 
 func defaultStaleWebDaemonDeps() staleWebDaemonDeps {
 	return staleWebDaemonDeps{
-		selfPID:       uint32(os.Getpid()),
-		allowRollback: false,
-		readInfo:      readRunningWebDaemonInfo,
-		restart:       restartWebDaemonIfRunningTo,
-		rollback:      rollbackAndFreezeNow,
-		restartAfter:  restartWebDaemonWithFallbackTo,
+		selfPID:           uint32(os.Getpid()),
+		allowRollback:     false,
+		readInfo:          readRunningWebDaemonInfo,
+		restart:           restartWebDaemonIfRunningTo,
+		restartForVersion: restartWebDaemonIfRunningForVersionTo,
+		rollback:          rollbackAndFreezeNow,
+		restartAfter:      restartWebDaemonWithFallbackTo,
 	}
 }
 
@@ -2938,7 +3042,17 @@ func syncStaleWebDaemonIfNeeded(targetExe, binaryVer string, out io.Writer, deps
 		return staleWebDaemonSyncResult{}
 	}
 	fmt.Fprintf(out, "检测到后台 web 守护进程仍运行旧版本 (%s)，正在无缝重启以切换至 %s...\n", displayDaemonVersion(info.Version), binaryVer)
-	wasRunning, startedOK, prevInfo, managedBySvc := deps.restart(targetExe, out)
+	var (
+		wasRunning   bool
+		startedOK    bool
+		prevInfo     savedWebDaemonInfo
+		managedBySvc bool
+	)
+	if deps.restartForVersion != nil {
+		wasRunning, startedOK, prevInfo, managedBySvc = deps.restartForVersion(targetExe, binaryVer, out)
+	} else {
+		wasRunning, startedOK, prevInfo, managedBySvc = deps.restart(targetExe, out)
+	}
 	if !wasRunning {
 		return staleWebDaemonSyncResult{}
 	}
@@ -2954,6 +3068,7 @@ func syncStaleWebDaemonIfNeeded(targetExe, binaryVer string, out io.Writer, deps
 				res.errMsg = fmt.Sprintf("升级 %s 启动失败，已自动回退至 %s", binaryVer, rolledTo)
 				fmt.Fprintf(os.Stderr, "[iFlyTerm] 已自动回退至 %s 并冻结 %s，正在重新拉起 web 服务...\n", rolledTo, binaryVer)
 				if deps.restartAfter != nil {
+					prevInfo.Version = rolledTo
 					deps.restartAfter(targetExe, prevInfo, managedBySvc, out)
 				}
 				return res
@@ -2982,6 +3097,112 @@ func syncStaleWebDaemonIfNeeded(targetExe, binaryVer string, out io.Writer, deps
 	return res
 }
 
+var (
+	// Configurable timeouts & test hooks for web daemon identity verification, stop, and health probing.
+	webDaemonStartTimeout   = 15 * time.Second
+	webDaemonPollInterval   = 150 * time.Millisecond
+	webDaemonHealthInterval = 1500 * time.Millisecond
+	webDaemonHealthWindow   = 3 * time.Second
+
+	webDaemonIsAliveFn      = isProcessAlive
+	webDaemonQueryStartFn   = queryProcessStartTime
+	webDaemonQueryCmdArgsFn = queryProcessCommandArgsNative
+	webDaemonTerminateFn    = terminateSessionProcess
+	webDaemonCallShutdownFn = func() error {
+		_, err := callRelayAdmin("POST", "/admin/shutdown", nil, nil, 2*time.Second)
+		return err
+	}
+	webDaemonHealthProbeFn       = defaultProbeWebDaemonHealth
+	webDaemonRestartDirectFn     = restartRunningManagedWebServiceDirect
+	webDaemonStartManagedSvcFn   = startManagedWebServiceAfterStop
+	webDaemonSpawnDetachedFn     = spawnDetachedWebStart
+	webDaemonStopGracefulWaitMax = 3 * time.Second
+	webDaemonStopKillWaitMax     = 2 * time.Second
+)
+
+func isIFlyTermBinaryName(base string) bool {
+	b := strings.ToLower(strings.TrimSpace(base))
+	if b == "" {
+		return false
+	}
+	return strings.Contains(b, "iflyterm") || strings.Contains(b, "wt-mirror") || strings.Contains(b, "tailterm")
+}
+
+// isWebDaemonCommandArgs verifies that argv belongs to an iFlyTerm/wt-mirror web daemon
+// process (`web` or `web-daemon start`) and strictly rejects `run`, `mcp`, `mcp-diag`,
+// short-lived `web-daemon stop/status`, or unrelated processes (even if "web" appears later
+// in user shell arguments).
+func isWebDaemonCommandArgs(args []string) bool {
+	if len(args) < 2 {
+		return false
+	}
+	base := strings.ToLower(baseNameAnyOS(args[0]))
+	if !isIFlyTermBinaryName(base) {
+		return false
+	}
+	subcmd := ""
+	subcmdIdx := -1
+	for i := 1; i < len(args); i++ {
+		tok := strings.ToLower(strings.TrimSpace(args[i]))
+		if tok == "" {
+			continue
+		}
+		if strings.HasPrefix(tok, "-") {
+			continue
+		}
+		subcmd = tok
+		subcmdIdx = i
+		break
+	}
+	switch subcmd {
+	case "web":
+		return true
+	case "web-daemon":
+		for i := subcmdIdx + 1; i < len(args); i++ {
+			tok := strings.ToLower(strings.TrimSpace(args[i]))
+			if tok == "" || strings.HasPrefix(tok, "-") {
+				continue
+			}
+			return tok == "start"
+		}
+		return false
+	case "run", "mcp", "mcp-diag":
+		return false
+	default:
+		return false
+	}
+}
+
+func verifyWebDaemonProcessIdentity(info savedWebDaemonInfo) error {
+	if info.PID == 0 {
+		return errors.New("web.json 缺少合法 PID")
+	}
+	if !webDaemonIsAliveFn(info.PID) {
+		return fmt.Errorf("进程 PID=%d 已退出", info.PID)
+	}
+	if role := strings.ToLower(strings.TrimSpace(info.Role)); role != "" && role != "web-daemon" && role != "web" {
+		return fmt.Errorf("web.json 角色不匹配 (%q)", info.Role)
+	}
+	if info.ProcStartNano > 0 {
+		curStart := webDaemonQueryStartFn(info.PID)
+		if !curStart.IsZero() {
+			diff := curStart.UnixNano() - info.ProcStartNano
+			if diff < 0 {
+				diff = -diff
+			}
+			// 5s tolerance accommodates slow startup / AV first-scan jitter while still catching PID reuse.
+			if diff > int64(5*time.Second) {
+				return fmt.Errorf("PID=%d 进程创建时间与 web.json 不一致，疑似 PID 复用", info.PID)
+			}
+		}
+	}
+	args, _ := webDaemonQueryCmdArgsFn(info.PID)
+	if !isWebDaemonCommandArgs(args) {
+		return fmt.Errorf("PID=%d 命令行校验未通过（非 web 守护进程，排除 run/mcp 误杀）", info.PID)
+	}
+	return nil
+}
+
 func readRunningWebDaemonInfo() (savedWebDaemonInfo, bool) {
 	var info savedWebDaemonInfo
 	raw, err := os.ReadFile(filepath.Join(stateRootDirReadOnly(), "web.json"))
@@ -2991,31 +3212,55 @@ func readRunningWebDaemonInfo() (savedWebDaemonInfo, bool) {
 	if err := json.Unmarshal(raw, &info); err != nil || info.PID == 0 {
 		return info, false
 	}
-	if !isProcessAlive(info.PID) {
+	if err := verifyWebDaemonProcessIdentity(info); err != nil {
 		return info, false
 	}
 	return info, true
 }
 
-func stopRunningWebDaemon(pid uint32) bool {
-	if _, err := callRelayAdmin("POST", "/admin/shutdown", nil, nil, 2*time.Second); err == nil {
-		for i := 0; i < 30; i++ {
-			if !isProcessAlive(pid) {
-				return true
+func stopRunningWebDaemon(info savedWebDaemonInfo) error {
+	if info.PID == 0 {
+		return errors.New("无效的 web 守护进程 PID (0)")
+	}
+	if !webDaemonIsAliveFn(info.PID) {
+		return nil
+	}
+	if err := verifyWebDaemonProcessIdentity(info); err != nil {
+		return fmt.Errorf("拒绝停止 PID=%d: %w", info.PID, err)
+	}
+	if err := webDaemonCallShutdownFn(); err == nil {
+		deadline := time.Now().Add(webDaemonStopGracefulWaitMax)
+		for time.Now().Before(deadline) {
+			if !webDaemonIsAliveFn(info.PID) {
+				return nil
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
 	}
-	if err := terminateSessionProcess(pid); err != nil {
-		return false
+	if !webDaemonIsAliveFn(info.PID) {
+		return nil
 	}
-	for i := 0; i < 20; i++ {
-		if !isProcessAlive(pid) {
-			return true
+	// Re-verify process identity right before forced termination to prevent TOCTOU PID-reuse kills.
+	if err := verifyWebDaemonProcessIdentity(info); err != nil {
+		if !webDaemonIsAliveFn(info.PID) {
+			return nil
+		}
+		return fmt.Errorf("强杀前复核 PID=%d 身份失败（已中止强杀以防误杀）: %w", info.PID, err)
+	}
+	if err := webDaemonTerminateFn(info.PID); err != nil {
+		return fmt.Errorf("终止旧 web 守护进程 (PID=%d) 失败: %w", info.PID, err)
+	}
+	deadline := time.Now().Add(webDaemonStopKillWaitMax)
+	for time.Now().Before(deadline) {
+		if !webDaemonIsAliveFn(info.PID) {
+			return nil
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	return !isProcessAlive(pid)
+	if !webDaemonIsAliveFn(info.PID) {
+		return nil
+	}
+	return fmt.Errorf("旧 web 守护进程 (PID=%d) 终止后仍未退出", info.PID)
 }
 
 func buildWebRestartArgs(info savedWebDaemonInfo) []string {
@@ -3037,22 +3282,184 @@ func buildWebRestartArgs(info savedWebDaemonInfo) []string {
 	return out
 }
 
-func waitForNewWebDaemon(oldPID uint32, timeout time.Duration) (uint32, bool) {
+// buildWebDaemonHealthProbeURLs derives ordered HTTP base URLs for local health probing
+// from web.json's bound `addrs` (normalizing 0.0.0.0/empty -> 127.0.0.1 and :: -> [::1],
+// preferring loopback first, then explicit LAN/Tailscale bind addresses). Falls back to
+// http://127.0.0.1:<port> only when `addrs` has no usable entries.
+func buildWebDaemonHealthProbeURLs(info savedWebDaemonInfo) []string {
+	var loopbackURLs []string
+	var otherURLs []string
+	seen := make(map[string]struct{}, len(info.Addrs)+1)
+
+	addAddr := func(raw string) {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			return
+		}
+		host, portStr, err := net.SplitHostPort(s)
+		if err != nil {
+			return
+		}
+		portNum, perr := strconv.Atoi(strings.TrimSpace(portStr))
+		if perr != nil || portNum <= 0 || portNum > 65535 {
+			return
+		}
+		h := strings.TrimSpace(host)
+		switch h {
+		case "", "0.0.0.0":
+			h = "127.0.0.1"
+		case "::":
+			h = "::1"
+		}
+		hp := net.JoinHostPort(h, strconv.Itoa(portNum))
+		u := "http://" + hp
+		key := strings.ToLower(u)
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		isLoop := strings.EqualFold(h, "localhost")
+		if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+			isLoop = true
+		}
+		if isLoop {
+			loopbackURLs = append(loopbackURLs, u)
+		} else {
+			otherURLs = append(otherURLs, u)
+		}
+	}
+
+	for _, addr := range info.Addrs {
+		addAddr(addr)
+	}
+	if len(loopbackURLs) == 0 && len(otherURLs) == 0 && info.Port > 0 && info.Port <= 65535 {
+		loopbackURLs = append(loopbackURLs, fmt.Sprintf("http://127.0.0.1:%d", info.Port))
+	}
+	return append(loopbackURLs, otherURLs...)
+}
+
+func defaultProbeWebDaemonHealth(info savedWebDaemonInfo) bool {
+	baseURLs := buildWebDaemonHealthProbeURLs(info)
+	if len(baseURLs) == 0 {
+		return false
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	doProbe := func(baseURL, path string) (int, error) {
+		req, err := http.NewRequest(http.MethodGet, baseURL+path, nil)
+		if err != nil {
+			return 0, err
+		}
+		if tok := strings.TrimSpace(info.Token); tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, err
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		return resp.StatusCode, nil
+	}
+	for _, baseURL := range baseURLs {
+		code, err := doProbe(baseURL, "/api/health")
+		if err == nil && code == http.StatusOK {
+			return true
+		}
+		// Backward compatibility: older/current web.go builds without /api/health return 404.
+		if err == nil && code == http.StatusNotFound {
+			code2, err2 := doProbe(baseURL, "/api/sessions")
+			if err2 == nil && code2 == http.StatusOK {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func daemonVersionMatchesExpected(actual, expected string) bool {
+	exp := strings.TrimSpace(expected)
+	if exp == "" || isDevVersion(exp) {
+		return true
+	}
+	return versionsMatch(actual, exp)
+}
+
+func waitForNewWebDaemon(oldPID uint32, expectedVersion string, timeout time.Duration) (uint32, bool) {
+	if timeout <= 0 {
+		timeout = webDaemonStartTimeout
+	}
 	deadline := time.Now().Add(timeout)
+	poll := webDaemonPollInterval
+	if poll <= 0 {
+		poll = 150 * time.Millisecond
+	}
+	interval := webDaemonHealthInterval
+	if interval <= 0 {
+		interval = 1500 * time.Millisecond
+	}
+	window := webDaemonHealthWindow
+	if window <= 0 {
+		window = 3 * time.Second
+	}
+
 	for time.Now().Before(deadline) {
-		if newInfo, ok := readRunningWebDaemonInfo(); ok && newInfo.PID != 0 && newInfo.PID != oldPID {
+		newInfo, ok := readRunningWebDaemonInfo()
+		if !ok || newInfo.PID == 0 || newInfo.PID == oldPID {
+			time.Sleep(poll)
+			continue
+		}
+		if !daemonVersionMatchesExpected(newInfo.Version, expectedVersion) {
+			time.Sleep(poll)
+			continue
+		}
+		if !webDaemonHealthProbeFn(newInfo) {
+			time.Sleep(poll)
+			continue
+		}
+		// Require continuous healthy probes over webDaemonHealthWindow (default 3s)
+		// with at least two 200 OK checks spaced by >= webDaemonHealthInterval (default 1.5s).
+		stableSince := time.Now()
+		okChecks := 1
+		stable := true
+		for okChecks < 2 || time.Since(stableSince) < window {
+			sleepDur := interval
+			if rem := window - time.Since(stableSince); okChecks >= 1 && rem > 0 && rem < sleepDur && okChecks >= 2 {
+				sleepDur = rem
+			}
+			time.Sleep(sleepDur)
+			curInfo, alive := readRunningWebDaemonInfo()
+			if !alive || curInfo.PID != newInfo.PID || !daemonVersionMatchesExpected(curInfo.Version, expectedVersion) {
+				stable = false
+				break
+			}
+			if !webDaemonHealthProbeFn(curInfo) {
+				stable = false
+				break
+			}
+			okChecks++
+		}
+		if stable {
 			return newInfo.PID, true
 		}
-		time.Sleep(150 * time.Millisecond)
+		// The candidate daemon failed health stability during its startup window; fail fast for rollback.
+		return 0, false
 	}
 	return 0, false
 }
 
 func restartWebDaemonIfRunning(targetExe string) (wasRunning bool, startedOK bool, prevInfo savedWebDaemonInfo, managedBySvc bool) {
-	return restartWebDaemonIfRunningTo(targetExe, os.Stdout)
+	return restartWebDaemonIfRunningForVersionTo(targetExe, "", os.Stdout)
+}
+
+func restartWebDaemonIfRunningForVersion(targetExe, expectedVersion string) (wasRunning bool, startedOK bool, prevInfo savedWebDaemonInfo, managedBySvc bool) {
+	return restartWebDaemonIfRunningForVersionTo(targetExe, expectedVersion, os.Stdout)
 }
 
 func restartWebDaemonIfRunningTo(targetExe string, out io.Writer) (wasRunning bool, startedOK bool, prevInfo savedWebDaemonInfo, managedBySvc bool) {
+	return restartWebDaemonIfRunningForVersionTo(targetExe, "", out)
+}
+
+func restartWebDaemonIfRunningForVersionTo(targetExe, expectedVersion string, out io.Writer) (wasRunning bool, startedOK bool, prevInfo savedWebDaemonInfo, managedBySvc bool) {
 	if out == nil {
 		out = os.Stdout
 	}
@@ -3064,42 +3471,42 @@ func restartWebDaemonIfRunningTo(targetExe string, out io.Writer) (wasRunning bo
 
 	// On Unix (macOS LaunchAgent with KeepAlive=true / Linux systemd --user), if the running PID
 	// is owned by the system service manager, restart directly via the manager to avoid stop+kickstart races.
-	if handled, desc := restartRunningManagedWebServiceDirect(info.PID, targetExe); handled {
-		if newPID, ok := waitForNewWebDaemon(info.PID, 6*time.Second); ok {
+	if handled, desc := webDaemonRestartDirectFn(info.PID, targetExe); handled {
+		if newPID, ok := waitForNewWebDaemon(info.PID, expectedVersion, webDaemonStartTimeout); ok {
 			fmt.Fprintf(out, "已通过 %s 重启新版 web 守护进程 (PID=%d)。\n", desc, newPID)
 			return true, true, info, true
 		}
-		fmt.Fprintf(os.Stderr, "[警告] 已通过 %s 触发重启，但未在 6s 内检测到新版 web 守护进程就绪。\n", desc)
+		fmt.Fprintf(os.Stderr, "[警告] 已通过 %s 触发重启，但未在 %v 内通过版本与健康稳定性校验。\n", desc, webDaemonStartTimeout)
 		return true, false, info, true
 	}
 
-	if !stopRunningWebDaemon(info.PID) {
-		fmt.Fprintln(os.Stderr, "[警告] 旧 web 守护进程未能及时退出，请手动重启 web 服务（不触发回退）。")
-		return true, true, info, false
+	if err := stopRunningWebDaemon(info); err != nil {
+		fmt.Fprintf(os.Stderr, "[警告] 停止旧 web 守护进程 (PID=%d) 失败: %v\n", info.PID, err)
+		return true, false, info, false
 	}
 	_ = os.Remove(filepath.Join(stateRootDirReadOnly(), "web.json"))
 	_ = os.Remove(relayAdminInfoPath())
 
-	if restarted, desc := startManagedWebServiceAfterStop(targetExe); restarted {
-		if newPID, ok := waitForNewWebDaemon(info.PID, 6*time.Second); ok {
+	if restarted, desc := webDaemonStartManagedSvcFn(targetExe); restarted {
+		if newPID, ok := waitForNewWebDaemon(info.PID, expectedVersion, webDaemonStartTimeout); ok {
 			fmt.Fprintf(out, "已通过 %s 重新拉起新版 web 守护进程 (PID=%d)。\n", desc, newPID)
 			return true, true, info, true
 		}
 		// Do not blindly spawn an unmanaged orphan process when a managed service already failed to come up.
-		fmt.Fprintf(os.Stderr, "[警告] 已通过 %s 启动，但未在 6s 内检测到新版 web 守护进程就绪。\n", desc)
+		fmt.Fprintf(os.Stderr, "[警告] 已通过 %s 启动，但未在 %v 内通过版本与健康稳定性校验。\n", desc, webDaemonStartTimeout)
 		return true, false, info, true
 	}
 
 	restartArgs := append([]string{"start"}, buildWebRestartArgs(info)...)
-	if err := spawnDetachedWebStart(targetExe, restartArgs); err != nil {
-		fmt.Fprintf(os.Stderr, "[警告] 自动重启 web 守护进程失败: %v（请手动执行 web-daemon start）\n", err)
+	if err := webDaemonSpawnDetachedFn(targetExe, restartArgs); err != nil {
+		fmt.Fprintf(os.Stderr, "[警告] 自动重启 web 守护进程失败: %v\n", err)
 		return true, false, info, false
 	}
-	if newPID, ok := waitForNewWebDaemon(info.PID, 5*time.Second); ok {
-		fmt.Fprintf(out, "新版 web 守护进程已启动 (PID=%d)。\n", newPID)
+	if newPID, ok := waitForNewWebDaemon(info.PID, expectedVersion, webDaemonStartTimeout); ok {
+		fmt.Fprintf(out, "新版 web 守护进程已启动并通过健康校验 (PID=%d)。\n", newPID)
 		return true, true, info, false
 	}
-	fmt.Fprintln(os.Stderr, "[警告] 未在超时内检测到新版 web 守护进程就绪。")
+	fmt.Fprintf(os.Stderr, "[警告] 未在 %v 内检测到新版 web 守护进程通过健康稳定性校验。\n", webDaemonStartTimeout)
 	return true, false, info, false
 }
 
@@ -3113,12 +3520,12 @@ func restartWebDaemonWithFallbackTo(targetExe string, prevInfo savedWebDaemonInf
 	}
 	// Ensure any lingering failed new daemon process is stopped before restarting LKG.
 	if curInfo, alive := readRunningWebDaemonInfo(); alive && curInfo.PID != 0 {
-		_ = stopRunningWebDaemon(curInfo.PID)
+		_ = stopRunningWebDaemon(curInfo)
 		_ = os.Remove(filepath.Join(stateRootDirReadOnly(), "web.json"))
 		_ = os.Remove(relayAdminInfoPath())
 	}
-	if restarted, desc := startManagedWebServiceAfterStop(targetExe); restarted {
-		if newPID, ok := waitForNewWebDaemon(0, 6*time.Second); ok {
+	if restarted, desc := webDaemonStartManagedSvcFn(targetExe); restarted {
+		if newPID, ok := waitForNewWebDaemon(0, prevInfo.Version, webDaemonStartTimeout); ok {
 			fmt.Fprintf(out, "已通过 %s 重新拉起回退版本 web 守护进程 (PID=%d)。\n", desc, newPID)
 			return
 		}
@@ -3128,11 +3535,11 @@ func restartWebDaemonWithFallbackTo(targetExe string, prevInfo savedWebDaemonInf
 		}
 	}
 	restartArgs := append([]string{"start"}, buildWebRestartArgs(prevInfo)...)
-	if err := spawnDetachedWebStart(targetExe, restartArgs); err != nil {
+	if err := webDaemonSpawnDetachedFn(targetExe, restartArgs); err != nil {
 		fmt.Fprintf(os.Stderr, "[警告] 重新拉起回退版本 web 守护进程失败: %v\n", err)
 		return
 	}
-	if newPID, ok := waitForNewWebDaemon(0, 5*time.Second); ok {
+	if newPID, ok := waitForNewWebDaemon(0, prevInfo.Version, webDaemonStartTimeout); ok {
 		fmt.Fprintf(out, "回退版本 web 守护进程已恢复运行 (PID=%d)。\n", newPID)
 	}
 }

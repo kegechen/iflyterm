@@ -1175,7 +1175,7 @@ func runRollbackCLI(args []string) int {
 		fmt.Printf("已自动冻结版本 %s（如需重新升级到该版本，请使用 iflyterm upgrade --unfreeze %s 或 --force）。\n", curVer, curVer)
 	}
 	if !noRestart {
-		_, _, _, _ = restartWebDaemonIfRunning(targetExe)
+		_, _, _, _ = restartWebDaemonIfRunningForVersion(targetExe, rolledTo)
 	}
 	fmt.Printf("回退完成: %s -> %s\n", curVer, rolledTo)
 	return 0

@@ -436,13 +436,19 @@ New-NetFirewallRule -DisplayName `$rn -Direction Inbound -Action Allow -Protocol
 }
 
 function Register-AndStartService([string]$exePath, [string]$webArgs, [string]$listenDesc) {
+    # Normalize `web-daemon start ...` to foreground `web ...` so Task Scheduler supervises the
+    # real long-lived daemon process directly and RestartCount=3 actually restarts on crash.
+    $supervisedArgs = ($webArgs -replace '^\s*web-daemon\s+start\b', 'web').Trim()
+    if (-not $supervisedArgs) {
+        $supervisedArgs = "web --bind 127.0.0.1 --port $Port"
+    }
     $conhostExe = Join-Path $env:SystemRoot 'System32\conhost.exe'
     $useHeadlessConhost = ([System.Environment]::OSVersion.Version.Build -ge 18362) -and (Test-Path -LiteralPath $conhostExe)
     if ($DryRun) {
         if ($useHeadlessConhost) {
-            Write-Ok "[DryRun] 将注册计划任务 $taskName -> `"$conhostExe`" --headless -- `"$exePath`" $webArgs"
+            Write-Ok "[DryRun] 将注册常驻托管计划任务 $taskName -> `"$conhostExe`" --headless -- `"$exePath`" $supervisedArgs"
         } else {
-            Write-Ok "[DryRun] 将注册计划任务 $taskName -> `"$exePath`" $webArgs"
+            Write-Ok "[DryRun] 将注册常驻托管计划任务 $taskName -> `"$exePath`" $supervisedArgs"
         }
         return $true
     }
@@ -457,12 +463,12 @@ function Register-AndStartService([string]$exePath, [string]$webArgs, [string]$l
     }
 
     $taskUserId = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-    # Run via `conhost.exe --headless` (Win10 1903 build 18362+ / Win11 inbox) so Task Scheduler's
-    # InteractiveToken trigger never flashes a visible CMD window for the CUI launcher.
+    # Run foreground `web ...` directly via `conhost.exe --headless` (Win10 1903 build 18362+ / Win11 inbox)
+    # so Task Scheduler supervises the real daemon with zero console flash and honors RestartCount=3.
     if ($useHeadlessConhost) {
-        $action = New-ScheduledTaskAction -Execute $conhostExe -Argument "--headless -- `"$exePath`" $webArgs"
+        $action = New-ScheduledTaskAction -Execute $conhostExe -Argument "--headless -- `"$exePath`" $supervisedArgs"
     } else {
-        $action = New-ScheduledTaskAction -Execute $exePath -Argument $webArgs
+        $action = New-ScheduledTaskAction -Execute $exePath -Argument $supervisedArgs
     }
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $taskUserId
     $settings = New-ScheduledTaskSettingsSet `
@@ -615,7 +621,7 @@ function Test-RelayAlreadyLoggedIn([string]$exePath) {
 
 function Invoke-RelaySetupFlow([string]$exePath, [string]$inviteCode, [bool]$interactive) {
     Write-Step "配置方式：官方公网加密中转（无需改防火墙）"
-    $webArgs = "web-daemon start --bind 127.0.0.1 --port $Port"
+    $webArgs = "web --bind 127.0.0.1 --port $Port"
     if ($NoAuth) { $webArgs += ' --no-auth' }
     [void](Register-AndStartService -exePath $exePath -webArgs $webArgs -listenDesc "仅本机 127.0.0.1:$Port + E2EE 中转")
     if ($DryRun) { return 'done' }
@@ -716,8 +722,9 @@ function Invoke-TailscaleSetupFlow([string]$exePath, [bool]$interactive) {
     }
 
     # Omit --bind so iflyterm web binds both 127.0.0.1:<Port> and <TailscaleIP>:<Port>.
-    # Security: web.go strictly limits --no-auth to loopback + verified Tailscale 100.64.0.0/10 peers.
-    $webArgs = "web-daemon start --port $Port --no-auth"
+    # Default to Token authentication; only disable auth if -NoAuth is explicitly passed.
+    $webArgs = "web --port $Port"
+    if ($NoAuth) { $webArgs += ' --no-auth' }
     [void](Register-AndStartService -exePath $exePath -webArgs $webArgs -listenDesc "本机 + Tailscale ($($ts.IP):$Port)")
     [void](Ensure-IFlyTermFirewallRule -targetPort $Port)
     if (-not $DryRun) {
@@ -784,7 +791,9 @@ function Invoke-LanSetupFlow([string]$exePath, [bool]$interactive) {
     }
 
     # Bind 0.0.0.0 so local hooks (127.0.0.1) and LAN DHCP IP both work; --allow-lan still blocks public IPs.
-    $webArgs = "web-daemon start --bind 0.0.0.0 --port $Port --no-auth --allow-lan"
+    # Default to Token authentication; only disable auth if -NoAuth is explicitly passed.
+    $webArgs = "web --bind 0.0.0.0 --port $Port --allow-lan"
+    if ($NoAuth) { $webArgs += ' --no-auth' }
     [void](Register-AndStartService -exePath $exePath -webArgs $webArgs -listenDesc "局域网 0.0.0.0:$Port（仅放行私有局域网）")
     [void](Ensure-IFlyTermFirewallRule -targetPort $Port)
 
@@ -1160,7 +1169,7 @@ try {
                 '2' { $res = Invoke-TailscaleSetupFlow -exePath $installedExe -interactive $true }
                 '3' { $res = Invoke-LanSetupFlow -exePath $installedExe -interactive $true }
                 '0' {
-                    $webArgs = "web-daemon start --bind 127.0.0.1 --port $Port"
+                    $webArgs = "web --bind 127.0.0.1 --port $Port"
                     if ($NoAuth) { $webArgs += ' --no-auth' }
                     [void](Register-AndStartService -exePath $installedExe -webArgs $webArgs -listenDesc "仅本机 127.0.0.1:$Port")
                     $res = 'done'
@@ -1180,7 +1189,7 @@ try {
         [void](Invoke-LanSetupFlow -exePath $installedExe -interactive $canInteract)
     } else {
         $bindAddr = if ($Bind) { $Bind } else { '127.0.0.1' }
-        $webArgs = if ($bindAddr -eq 'auto') { "web-daemon start --port $Port" } else { "web-daemon start --bind $bindAddr --port $Port" }
+        $webArgs = if ($bindAddr -eq 'auto') { "web --port $Port" } else { "web --bind $bindAddr --port $Port" }
         if ($NoAuth) { $webArgs += ' --no-auth' }
         if ($AllowLan) { $webArgs += ' --allow-lan' }
         [void](Register-AndStartService -exePath $installedExe -webArgs $webArgs -listenDesc "${bindAddr}:${Port}")
