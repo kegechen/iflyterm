@@ -179,6 +179,7 @@ type EgressPrivacyGateway struct {
 	Username          string
 	Hostname          string
 	StateDir          string
+	localTokensMu     sync.RWMutex
 	LocalTokens       []string // Exact local tokens (web-token/admin-token/hook-token) -> BLOCK
 	RuntimeEnvSecrets []string // Qualifying env secrets (len>=16, H>=3.0, non-pure-path) -> MASK
 
@@ -212,6 +213,20 @@ func NewEgressPrivacyGateway(localTokens ...string) *EgressPrivacyGateway {
 		}
 	}
 	return gw
+}
+
+// AddLocalTokens safely registers additional local secrets (e.g. adminSrv.token) under lock (P1-4).
+func (g *EgressPrivacyGateway) AddLocalTokens(tokens ...string) {
+	if g == nil || len(tokens) == 0 {
+		return
+	}
+	g.localTokensMu.Lock()
+	defer g.localTokensMu.Unlock()
+	for _, tok := range tokens {
+		if t := strings.TrimSpace(tok); len(t) >= 12 {
+			g.LocalTokens = append(g.LocalTokens, t)
+		}
+	}
 }
 
 // collectRuntimeEnvSecrets extracts sensitive env values meeting Security Reviewer Note #2:
@@ -620,6 +635,8 @@ func (g *EgressPrivacyGateway) matchesIFlyTermSecret(s string) bool {
 		rePrivIFTCodes.MatchString(s) {
 		return true
 	}
+	g.localTokensMu.RLock()
+	defer g.localTokensMu.RUnlock()
 	for _, tok := range g.LocalTokens {
 		if len(tok) >= 12 && strings.Contains(s, tok) {
 			return true
@@ -635,6 +652,8 @@ func (g *EgressPrivacyGateway) matchesIFlyTermSecretBytes(b []byte) bool {
 		rePrivIFTCodes.Match(b) {
 		return true
 	}
+	g.localTokensMu.RLock()
+	defer g.localTokensMu.RUnlock()
 	for _, tok := range g.LocalTokens {
 		if len(tok) >= 12 && strings.Contains(string(b), tok) {
 			return true

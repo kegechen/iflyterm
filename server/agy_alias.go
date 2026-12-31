@@ -743,6 +743,141 @@ func extractSessionAliasMentions(text string, activeNorms map[string]string) []s
 	return out
 }
 
+// CrossHostMention represents a verified `@<host>/<session>` cross-host mention
+// whose `<host>` matches a locally paired host handle (or unambiguous 6~8 hex node_id prefix).
+type CrossHostMention struct {
+	Raw        string
+	HostHandle string
+	HostFP     string
+	SessionRef string
+}
+
+// extractCrossHostMentions scans text for `@<host>/<session>` mentions.
+// To avoid false positives on npm scoped packages like `@types/node` or `@babel/core`,
+// a mention is ONLY recognized when `<host>` resolves against locally paired hosts
+// (exact case-insensitive handle match, or unambiguous 6~8 hex node_id prefix).
+func extractCrossHostMentions(text string, pairedHosts []PairedHost) []CrossHostMention {
+	if strings.TrimSpace(text) == "" || len(pairedHosts) == 0 {
+		return nil
+	}
+	active := make([]PairedHost, 0, len(pairedHosts))
+	byHandle := make(map[string]PairedHost, len(pairedHosts))
+	for _, h := range pairedHosts {
+		if h.Revoked {
+			continue
+		}
+		active = append(active, h)
+		if h.Handle != "" {
+			byHandle[strings.ToLower(strings.TrimSpace(h.Handle))] = h
+		}
+	}
+	if len(active) == 0 {
+		return nil
+	}
+
+	resolveHostToken := func(tok string) (PairedHost, bool) {
+		low := strings.ToLower(strings.TrimSpace(tok))
+		if low == "" {
+			return PairedHost{}, false
+		}
+		if h, ok := byHandle[low]; ok {
+			return h, true
+		}
+		if len(low) >= 6 && len(low) <= 8 && isHexLower(low) {
+			var matched []PairedHost
+			for _, h := range active {
+				if strings.HasPrefix(strings.ToLower(h.NodeID), low) {
+					matched = append(matched, h)
+				}
+			}
+			if len(matched) == 1 {
+				return matched[0], true
+			}
+		}
+		return PairedHost{}, false
+	}
+
+	var out []CrossHostMention
+	seen := make(map[string]bool)
+	for i := 0; i < len(text); i++ {
+		if text[i] != '@' {
+			continue
+		}
+		if i > 0 {
+			prev, _ := utf8.DecodeLastRuneInString(text[:i])
+			if isAliasMentionDisallowedPrev(prev) {
+				continue
+			}
+		}
+		// Read host segment before '/'.
+		hStart := i + 1
+		hEnd := hStart
+		for hEnd < len(text) {
+			r, sz := utf8.DecodeRuneInString(text[hEnd:])
+			if r == utf8.RuneError && sz == 1 {
+				break
+			}
+			if !isAliasRune(r) {
+				break
+			}
+			hEnd += sz
+		}
+		if hEnd == hStart || hEnd >= len(text) || text[hEnd] != '/' {
+			continue
+		}
+		hostTok := text[hStart:hEnd]
+		host, ok := resolveHostToken(hostTok)
+		if !ok {
+			continue
+		}
+		// Read session segment after '/' (supports alias, #short, pid).
+		sStart := hEnd + 1
+		sEnd := sStart
+		if sEnd < len(text) && text[sEnd] == '#' {
+			sEnd++
+		}
+		for sEnd < len(text) {
+			r, sz := utf8.DecodeRuneInString(text[sEnd:])
+			if r == utf8.RuneError && sz == 1 {
+				break
+			}
+			if !isAliasRune(r) {
+				break
+			}
+			sEnd += sz
+		}
+		sessTok := strings.TrimSpace(text[sStart:sEnd])
+		if sessTok == "" || sessTok == "#" {
+			continue
+		}
+		key := strings.ToLower(host.HostFP + "/" + sessTok)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, CrossHostMention{
+			Raw:        text[i:sEnd],
+			HostHandle: host.Handle,
+			HostFP:     host.HostFP,
+			SessionRef: sessTok,
+		})
+	}
+	return out
+}
+
+func isHexLower(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 // appendSessionAliasMappingHint resolves `@alias` mentions in outgoing user text against active
 // sessions and appends a single compact mapping line at the end for the receiving Agent.
 func appendSessionAliasMappingHint(text string, targets []sessionAliasTarget) string {

@@ -376,6 +376,7 @@ type FedManager struct {
 	audit           *FedAuditLogger
 	cb              *FedCircuitBreaker
 	executor        FedSessionExecutor
+	sessionResolver func(rawRef string) string // Normalizes alias:/short: -> conv:<cid>/pid:<n> before loop/grant checks
 	hostLabel       string
 	fedChanLn       *chanListener
 	outerTLS        *tls.Config
@@ -415,6 +416,7 @@ type FedManager struct {
 	authMu               sync.Mutex
 	stopped              bool
 	fedSessionEpoch      uint64
+	onlineNodesFn        func() map[string]bool
 	dialingRelayOutbound int // In-flight outbound Relay dials reserved under authMu (P1-5)
 	inboundRelay         map[string]map[*activeFedInboundRelay]struct{}
 	inboundRelayTotal  int
@@ -569,6 +571,22 @@ func (m *FedManager) Audit() *FedAuditLogger { return m.audit }
 func (m *FedManager) SetExecutor(exec FedSessionExecutor) {
 	m.authMu.Lock()
 	m.executor = exec
+	m.authMu.Unlock()
+}
+
+// SetSessionResolver wires a canonical session key normalizer (alias:/short: -> conv:/pid:)
+// invoked BEFORE VisitedChain loop detection and ExposureGrant lookup.
+func (m *FedManager) SetSessionResolver(fn func(rawRef string) string) {
+	m.authMu.Lock()
+	m.sessionResolver = fn
+	m.authMu.Unlock()
+}
+
+// SetOnlineNodesProvider wires a callback returning currently online peer node_ids from Relay
+// so HostStatusViews accurately distinguishes reachable="online"+transport="idle" from "offline" (P1-3, R1).
+func (m *FedManager) SetOnlineNodesProvider(fn func() map[string]bool) {
+	m.authMu.Lock()
+	m.onlineNodesFn = fn
 	m.authMu.Unlock()
 }
 
@@ -828,6 +846,14 @@ func (m *FedManager) ActiveFedStats() (inRelay, outRelay, inP2P, outP2P int) {
 
 // HostStatusViews builds GET /api/fed/hosts with split reachable & transport fields (UI contract R1).
 func (m *FedManager) HostStatusViews(onlineNodes map[string]bool) []FedHostStatusView {
+	if onlineNodes == nil {
+		m.authMu.Lock()
+		fn := m.onlineNodesFn
+		m.authMu.Unlock()
+		if fn != nil {
+			onlineNodes = fn()
+		}
+	}
 	hosts := m.store.ListPairedHosts(false)
 	out := make([]FedHostStatusView, 0, len(hosts))
 	for _, h := range hosts {
@@ -1718,6 +1744,16 @@ func (m *FedManager) handleFedMessages(w http.ResponseWriter, r *http.Request) {
 	}
 
 	env := req.Envelope
+	// Normalize alias:/short: target session references to canonical conv:<cid>/pid:<n>
+	// BEFORE VisitedChain cycle detection and ExposureGrant lookup (M2 security invariant).
+	m.authMu.Lock()
+	resolver := m.sessionResolver
+	m.authMu.Unlock()
+	if resolver != nil && strings.TrimSpace(env.ToSession) != "" {
+		if canonical := strings.TrimSpace(resolver(env.ToSession)); canonical != "" {
+			env.ToSession = canonical
+		}
+	}
 	if err := ValidateFedEnvelope(&env, m.id.NodeID, env.ToSession, m.now()); err != nil {
 		pe, _ := err.(*FedProtoError)
 		status := http.StatusBadRequest
@@ -1798,9 +1834,9 @@ func (m *FedManager) handleFedMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// P1-2: For kind=="done", atomically persist DONE + sanitized ResultBody inside ReserveOrCheckInboundWithResult.
+	// P1-2 & P1-1: For kind=="done" or "reject", atomically persist terminal state + sanitized ResultBody.
 	var donePayload *SanitizedPayload
-	if env.Kind == "done" {
+	if env.Kind == "done" || env.Kind == "reject" {
 		p := privRes.Payload
 		donePayload = &p
 	}

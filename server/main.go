@@ -65,6 +65,10 @@ func main() {
 		os.Exit(runPairInfo(os.Args[2:]))
 	case "devices":
 		os.Exit(runDevicesCLI(os.Args[2:]))
+	case "host":
+		os.Exit(runHostCLI(os.Args[2:]))
+	case "expose":
+		os.Exit(runExposeCLI(os.Args[2:]))
 	case "relay":
 		os.Exit(runRelayCLI(os.Args[2:]))
 	case "astudio":
@@ -108,6 +112,8 @@ func printUsage() {
   iflyterm pair [--direct [--ip <lan_ip>]] [--port 7681] [--no-qr] [--json] 输出 Tailscale 或局域网直连配对二维码与链接
   iflyterm pair --relay [--invite <码>] [--relay-url wss://...] [--wait]  生成零信任 E2EE 公网中转配对链接（默认官方中转）
   iflyterm devices list|revoke <id>                                       查看或吊销已配对手机设备
+  iflyterm host list|pair|accept|alias|status|revoke|lockdown [...]       管理跨主机配对关系、别名、连通状态与联邦急停
+  iflyterm expose set|list|off|revoke [...]                               管理当前/指定会话的跨主机最小权限暴露策略
   iflyterm relay status|login|hosts|unbind|transfer|refresh|config        管理官方中转通行证、主机名额或自建中转配置
   iflyterm astudio login|status|devices|select|models|model|new|logout    管理 AStudio 远程控制、模型与角色会话
   iflyterm hook install|uninstall|notify [--port 7681]                    安装、移除或触发 CLI 生命周期 Hook

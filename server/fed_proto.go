@@ -772,6 +772,27 @@ func ClearActiveFedTurn(wtPID uint32) error {
 	})
 }
 
+// HasAnyActiveFedTurn reports whether ANY wt_pid_<N>.json guard file currently exists
+// under fed-turn-state/ (P0-3: Fail-Closed when agent callers omit source_wt_pid).
+func HasAnyActiveFedTurn() bool {
+	fedTurnStateMu.Lock()
+	defer fedTurnStateMu.Unlock()
+	entries, err := os.ReadDir(fedTurnStateDir())
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if strings.HasPrefix(name, fedTurnStateFilePrefix) && strings.HasSuffix(name, ".json") {
+			return true
+		}
+	}
+	return false
+}
+
 // --- Async Federation Request Store (Pure Async Job + 32KiB/24h Sanitized Result + Rate Limit + Trace Fanout) ---
 
 // FedReqRecord persists the async job lifecycle of one cross-host request (§5.3).
@@ -1192,6 +1213,10 @@ func (s *FedReqStore) ReserveOrCheckInboundWithResult(env FedEnvelope, principal
 				}
 				rec.State = FedReqStateDone
 			case "reject":
+				if donePayload != nil && donePayload.IsValid() && donePayload.Decision() != PrivacyBlock {
+					rec.ResultBody = truncateResultBody32KiB(donePayload.Text())
+					rec.ResultExpiresMs = nowMs + fedResultBodyTTL.Milliseconds()
+				}
 				rec.State = FedReqStateRejected
 			case "cancel":
 				rec.State = FedReqStateClosed

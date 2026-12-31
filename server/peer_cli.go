@@ -199,6 +199,9 @@ func sendPeerMessageHTTP(baseURL, token string, targetPID uint32, targetConvID, 
 		"conversation_id": targetConvID,
 		"text":            text,
 	}
+	if srcPID := parseEnvWTPID(); srcPID > 0 {
+		bodyMap["source_wt_pid"] = srcPID
+	}
 	if strings.TrimSpace(sourceConvID) != "" {
 		bodyMap["source_conversation_id"] = strings.TrimSpace(sourceConvID)
 	}
@@ -516,25 +519,28 @@ func filterSameWorktreePeers(tabs []AgyTabSummary, worktreeRoot string, selfPID 
 
 func printPeerUsage() {
 	fmt.Println(`用法:
-  iflyterm peer list [--same-repo] [--json]                                                 列出活跃 Agent 会话（--same-repo 仅列同工作树并发会话）
-  iflyterm peer send [--req <id>] [--kind req|ack|ping|done|note] [--ttl <秒>] [--msg-id <id>] [--stdin] [--allow-self] <pid|alias|short_id> "<消息>"
-                                                                                            向指定会话发送结构化协同消息（自动防重/防过期/防终态回弹）
-  iflyterm peer status <pid|alias|short_id> [--json]                                        查询指定会话当前运行状态
-  iflyterm peer req status <req_id> [--json]                                                查询协同请求状态机当前状态
+  iflyterm peer list [--same-repo] [--remote <host>|--all-hosts] [--json]                   列出活跃 Agent 会话（支持跨主机远端已暴露会话）
+  iflyterm peer send [--req <id>] [--kind req|ack|ping|done|note] [--tier read_only|controlled_task] [--queue-if-busy] [--ttl <秒>] [--msg-id <id>] [--stdin] [--allow-self] <pid|alias|short_id|@host/target> "<消息>"
+                                                                                            向同机或跨主机目标会话发送结构化协同消息
+  iflyterm peer status <pid|alias|short_id|@host/target> [--json]                           查询同机或远端已暴露会话当前运行状态
+  iflyterm peer req status <req_id> [--remote <host>] [--json]                              查询协同请求状态机当前状态（支持跨主机查询）
   iflyterm peer req list [--active] [--json]                                                列出近期协同请求记录
-  iflyterm peer req close <req_id>                                                          将指定协同请求显式标记为 CLOSED`)
+  iflyterm peer req close <req_id> [--remote <host>]                                        将指定协同请求显式标记为 CLOSED（支持远端取消）
+  iflyterm peer audit [--tail 50] [--req <id>] [--host <host>] [--decision <d>] [--json]    查看跨主机联邦脱敏与策略审计日志`)
 }
 
 type peerSendOptions struct {
-	Selector  string
-	Msg       string
-	UseStdin  bool
-	AllowSelf bool
-	ShowHelp  bool
-	ReqID     string
-	Kind      string
-	TTLSec    int
-	MsgID     string
+	Selector    string
+	Msg         string
+	UseStdin    bool
+	AllowSelf   bool
+	ShowHelp    bool
+	ReqID       string
+	Kind        string
+	Tier        string
+	QueueIfBusy bool
+	TTLSec      int
+	MsgID       string
 }
 
 func parsePeerSendArgs(args []string) (peerSendOptions, error) {
@@ -554,6 +560,9 @@ func parsePeerSendArgs(args []string) (peerSendOptions, error) {
 		case "--allow-self":
 			opts.AllowSelf = true
 			i++
+		case "--queue-if-busy":
+			opts.QueueIfBusy = true
+			i++
 		case "--req":
 			if i+1 >= len(args) {
 				return opts, errors.New("--req 缺少参数值")
@@ -565,6 +574,12 @@ func parsePeerSendArgs(args []string) (peerSendOptions, error) {
 				return opts, errors.New("--kind 缺少参数值")
 			}
 			opts.Kind = strings.ToLower(strings.TrimSpace(args[i+1]))
+			i += 2
+		case "--tier":
+			if i+1 >= len(args) {
+				return opts, errors.New("--tier 缺少参数值")
+			}
+			opts.Tier = strings.ToLower(strings.TrimSpace(args[i+1]))
 			i += 2
 		case "--ttl":
 			if i+1 >= len(args) {
@@ -659,7 +674,7 @@ func runPeerCLI(args []string) int {
 	}
 	// Handle subcommand --help offline BEFORE probing web.json / daemon connectivity.
 	switch sub {
-	case "list", "ls", "status":
+	case "list", "ls", "status", "audit":
 		for _, a := range args[1:] {
 			if a == "-h" || a == "--help" {
 				printPeerUsage()
@@ -700,12 +715,24 @@ func runPeerCLI(args []string) int {
 	case "list", "ls":
 		sameRepo := false
 		asJSON := false
-		for _, a := range args[1:] {
+		remoteHost := ""
+		allHosts := false
+		for i := 1; i < len(args); i++ {
+			a := args[i]
 			switch a {
 			case "--same-repo":
 				sameRepo = true
 			case "--json":
 				asJSON = true
+			case "--all-hosts":
+				allHosts = true
+			case "--remote":
+				if i+1 >= len(args) {
+					fmt.Fprintln(os.Stderr, "--remote 缺少主机句柄参数")
+					return 2
+				}
+				remoteHost = strings.TrimPrefix(strings.TrimSpace(args[i+1]), "@")
+				i++
 			case "-h", "--help":
 				printPeerUsage()
 				return 0
@@ -714,6 +741,13 @@ func runPeerCLI(args []string) int {
 				return 2
 			}
 		}
+		if remoteHost != "" {
+			return runPeerRemoteList(baseURL, webInfo.Token, remoteHost, asJSON)
+		}
+		if allHosts {
+			return runPeerAllHostsList(baseURL, webInfo.Token, asJSON)
+		}
+
 		tabs, err := fetchPeerTabs(baseURL, webInfo.Token, true, peerHTTPTimeout)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err.Error())
@@ -811,9 +845,15 @@ func runPeerCLI(args []string) int {
 			}
 		}
 		if selector == "" {
-			fmt.Fprintln(os.Stderr, "用法: iflyterm peer status <pid|short_id> [--json]")
+			fmt.Fprintln(os.Stderr, "用法: iflyterm peer status <pid|alias|short_id|@host/target> [--json]")
 			return 2
 		}
+		if hostSel, sessSel, isCross := ParseCrossHostSelector(selector); isCross {
+			if matchedHost, ok := matchPairedFedHostHTTP(baseURL, webInfo.Token, hostSel); ok {
+				return runPeerRemoteStatus(baseURL, webInfo.Token, matchedHost.Handle, sessSel, asJSON)
+			}
+		}
+
 		tabs, err := fetchPeerTabs(baseURL, webInfo.Token, true, peerHTTPTimeout)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err.Error())
@@ -910,6 +950,16 @@ func runPeerCLI(args []string) int {
 			cleanMsg = formatPeerMessageWithEnvelopePrefix(cleanMsg, normEnv, now)
 		}
 
+		// Cross-host routing ONLY when selector contains '/' AND left segment matches a locally paired host.
+		// Non-paired '@scope/pkg' strings are NOT misrouted to federation.
+		if hostSel, sessSel, isCross := ParseCrossHostSelector(opts.Selector); isCross {
+			if matchedHost, ok := matchPairedFedHostHTTP(baseURL, webInfo.Token, hostSel); ok {
+				return runPeerCrossHostSend(baseURL, webInfo.Token, matchedHost.Handle, sessSel, envWTPID, envConvID, cleanMsg, opts)
+			}
+			fmt.Fprintf(os.Stderr, "未找到已配对主机 %q（如需查看已配对主机请执行 `iflyterm host list`）。\n", hostSel)
+			return 1
+		}
+
 		tabs, err := fetchPeerTabs(baseURL, webInfo.Token, true, peerHTTPTimeout)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err.Error())
@@ -947,6 +997,9 @@ func runPeerCLI(args []string) int {
 	case "req":
 		return runPeerReqSubcommand(baseURL, webInfo.Token, args[1:])
 
+	case "audit":
+		return runPeerAuditSubcommand(baseURL, webInfo.Token, args[1:])
+
 	default:
 		fmt.Fprintf(os.Stderr, "未知 peer 子命令: %s\n", sub)
 		printPeerUsage()
@@ -964,10 +1017,19 @@ func runPeerReqSubcommand(baseURL, token string, args []string) int {
 	case "status":
 		asJSON := false
 		reqID := ""
-		for _, a := range args[1:] {
+		remoteHost := ""
+		for i := 1; i < len(args); i++ {
+			a := args[i]
 			switch a {
 			case "--json":
 				asJSON = true
+			case "--remote":
+				if i+1 >= len(args) {
+					fmt.Fprintln(os.Stderr, "--remote 缺少主机参数")
+					return 2
+				}
+				remoteHost = strings.TrimPrefix(strings.TrimSpace(args[i+1]), "@")
+				i++
 			case "-h", "--help":
 				printPeerUsage()
 				return 0
@@ -982,8 +1044,11 @@ func runPeerReqSubcommand(baseURL, token string, args []string) int {
 			}
 		}
 		if reqID == "" {
-			fmt.Fprintln(os.Stderr, "用法: iflyterm peer req status <req_id> [--json]")
+			fmt.Fprintln(os.Stderr, "用法: iflyterm peer req status <req_id> [--remote <host>] [--json]")
 			return 2
+		}
+		if remoteHost != "" {
+			return runPeerFedReqStatus(baseURL, token, reqID, remoteHost, asJSON)
 		}
 		rec, found, err := fetchPeerReqStatusHTTP(baseURL, token, reqID, peerHTTPTimeout)
 		if err != nil {
@@ -991,6 +1056,10 @@ func runPeerReqSubcommand(baseURL, token string, args []string) int {
 			return 1
 		}
 		if !found {
+			// Fallback to local/remote federation req store when not found in same-host peer store.
+			if code := runPeerFedReqStatusQuiet(baseURL, token, reqID, "", asJSON); code == 0 {
+				return 0
+			}
 			fmt.Fprintf(os.Stderr, "未找到协同请求记录: %s\n", strings.ToUpper(strings.TrimSpace(reqID)))
 			return 1
 		}
@@ -1044,10 +1113,21 @@ func runPeerReqSubcommand(baseURL, token string, args []string) int {
 
 	case "close":
 		reqID := ""
-		for _, a := range args[1:] {
+		remoteHost := ""
+		for i := 1; i < len(args); i++ {
+			a := args[i]
 			if a == "-h" || a == "--help" {
 				printPeerUsage()
 				return 0
+			}
+			if a == "--remote" {
+				if i+1 >= len(args) {
+					fmt.Fprintln(os.Stderr, "--remote 缺少主机参数")
+					return 2
+				}
+				remoteHost = strings.TrimPrefix(strings.TrimSpace(args[i+1]), "@")
+				i++
+				continue
 			}
 			if strings.HasPrefix(a, "-") {
 				fmt.Fprintf(os.Stderr, "未知参数: %s\n", a)
@@ -1058,11 +1138,17 @@ func runPeerReqSubcommand(baseURL, token string, args []string) int {
 			}
 		}
 		if reqID == "" {
-			fmt.Fprintln(os.Stderr, "用法: iflyterm peer req close <req_id>")
+			fmt.Fprintln(os.Stderr, "用法: iflyterm peer req close <req_id> [--remote <host>]")
 			return 2
+		}
+		if remoteHost != "" {
+			return runPeerFedReqClose(baseURL, token, reqID, remoteHost)
 		}
 		rec, err := closePeerReqHTTP(baseURL, token, reqID, peerHTTPTimeout)
 		if err != nil {
+			if code := runPeerFedReqCloseQuiet(baseURL, token, reqID, ""); code == 0 {
+				return 0
+			}
 			fmt.Fprintln(os.Stderr, err.Error())
 			return 1
 		}

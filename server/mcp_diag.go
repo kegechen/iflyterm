@@ -247,6 +247,81 @@ func mcpDiagToolList() []map[string]any {
 				},
 			},
 		},
+		{
+			"name":        "iflyterm_fed_list_peers",
+			"description": "列出已配对跨主机节点及其连通状态（reachable/transport）；可选查询指定主机或全部在线主机上已显式暴露的远端 Agent 会话列表。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"host": map[string]any{
+						"type":        "string",
+						"description": "可选：指定已配对主机句柄（如 kylin）或 node_id 前缀，不填则列出所有已配对主机。",
+					},
+					"include_sessions": map[string]any{
+						"type":        "boolean",
+						"description": "可选：为 true 时同步拉取目标主机已显式暴露的远端会话摘要列表。",
+					},
+				},
+			},
+		},
+		{
+			"name":        "iflyterm_fed_send",
+			"description": "向跨主机已暴露的远端会话（@<host>/<session>）发送结构化跨机消息（req/ack/ping/done/note）。出站内容强制经过 EgressPrivacyGateway 四层脱敏/拦截；若命中高危凭证规则将阻断并返回 rule_id。",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"target", "text"},
+				"properties": map[string]any{
+					"target": map[string]any{
+						"type":        "string",
+						"description": "目标跨主机选择器，格式 @<host>/<alias|#short|pid>（如 @kylin/构建机）。",
+					},
+					"text": map[string]any{
+						"type":        "string",
+						"description": "要发送的正文内容（严禁包含私钥、token、内网凭据）。",
+					},
+					"kind": map[string]any{
+						"type":        "string",
+						"enum":        []string{"req", "ack", "ping", "done", "note"},
+						"description": "消息类型，默认 req。",
+					},
+					"req_id": map[string]any{
+						"type":        "string",
+						"description": "可选：关联的跨机请求编号（ack/ping/done 时必填）。",
+					},
+					"tier": map[string]any{
+						"type":        "string",
+						"enum":        []string{"read_only", "controlled_task"},
+						"description": "可选：请求权限档位（默认 read_only，不得高于对端会话暴露档位）。",
+					},
+					"ttl_sec": map[string]any{
+						"type":        "integer",
+						"description": "可选：消息有效期秒数（默认 1800）。",
+					},
+					"queue_if_busy": map[string]any{
+						"type":        "boolean",
+						"description": "可选：目标会话忙碌时是否入队等待（默认 false，忙时立即返回 409 session_busy）。",
+					},
+				},
+			},
+		},
+		{
+			"name":        "iflyterm_fed_poll_req",
+			"description": "查询跨主机协同请求（req_id）的最新状态与已脱敏的结果正文（本地回推缓存或远端实时查询）。",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"req_id"},
+				"properties": map[string]any{
+					"req_id": map[string]any{
+						"type":        "string",
+						"description": "要查询的跨机请求编号（如 REQ-AB12-01）。",
+					},
+					"host": map[string]any{
+						"type":        "string",
+						"description": "可选：指定远端主机句柄以实时拉取远端请求状态。",
+					},
+				},
+			},
+		},
 	}
 }
 
@@ -280,6 +355,12 @@ func dispatchMCPDiagTool(baseURL, name string, args map[string]any) (string, boo
 		return toolDiagADBPull(serial, tailLines)
 	case "tailterm_voice_perf":
 		return toolDiagVoicePerf(baseURL, args)
+	case "iflyterm_fed_list_peers":
+		return toolFedListPeers(baseURL, args)
+	case "iflyterm_fed_send":
+		return toolFedSend(baseURL, args)
+	case "iflyterm_fed_poll_req":
+		return toolFedPollReq(baseURL, args)
 	default:
 		return "unknown tool: " + name, true
 	}
@@ -743,4 +824,209 @@ func toolDiagADBPull(serial string, tailLines int) (string, bool) {
 		sb.WriteString(strings.Join(lines, "\n") + "\n")
 	}
 	return sb.String(), false
+}
+
+// --- Phase 1 Cross-Host Federation MCP Tools (strictly 3 tools per R5) ---
+
+func mcpFedHTTPJSON(method, endpoint string, body any, timeout time.Duration) (int, []byte, error) {
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	var reader io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return 0, nil, err
+		}
+		reader = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, endpoint, reader)
+	if err != nil {
+		return 0, nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	}
+	if _, tok := readLocalWebDaemonAccess(); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	req.Header.Set(peerClientHeaderKey, "mcp")
+	cli := &http.Client{
+		Timeout:   timeout,
+		Transport: &http.Transport{Proxy: nil},
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	return resp.StatusCode, raw, nil
+}
+
+func toolFedListPeers(baseURL string, args map[string]any) (string, bool) {
+	base := strings.TrimRight(baseURL, "/")
+	hostFilter, _ := args["host"].(string)
+	hostFilter = strings.TrimPrefix(strings.TrimSpace(hostFilter), "@")
+	includeSessions, _ := args["include_sessions"].(bool)
+
+	code, raw, err := mcpFedHTTPJSON(http.MethodGet, base+"/api/fed/hosts", nil, 8*time.Second)
+	if err != nil {
+		return fmt.Sprintf("查询跨主机列表失败（服务端不可达）: %v", err), true
+	}
+	if code != http.StatusOK {
+		return fmt.Sprintf("查询跨主机列表失败 (HTTP %d): %s", code, strings.TrimSpace(string(raw))), true
+	}
+	var hostsResp fedHostsAPIResp
+	if err := json.Unmarshal(raw, &hostsResp); err != nil {
+		return fmt.Sprintf("解析跨主机列表失败: %v", err), true
+	}
+
+	var matched []FedHostStatusView
+	for _, h := range hostsResp.Hosts {
+		if hostFilter == "" ||
+			strings.EqualFold(h.Handle, hostFilter) ||
+			strings.HasPrefix(strings.ToLower(h.NodeID), strings.ToLower(hostFilter)) {
+			matched = append(matched, h)
+		}
+	}
+	if hostFilter != "" && len(matched) == 0 {
+		return fmt.Sprintf("未找到已配对主机 %q。", hostFilter), true
+	}
+
+	type peerResult struct {
+		Host     FedHostStatusView          `json:"host"`
+		Sessions []FedExposedSessionSummary `json:"sessions,omitempty"`
+		Error    string                     `json:"error,omitempty"`
+	}
+	items := make([]peerResult, 0, len(matched))
+	for _, h := range matched {
+		item := peerResult{Host: h}
+		if includeSessions && !hostsResp.Lockdown && h.Reachable != FedReachableCircuitOpen {
+			sc, sraw, serr := mcpFedHTTPJSON(http.MethodGet, base+"/api/fed/hosts/"+url.PathEscape(h.Handle)+"/sessions", nil, 12*time.Second)
+			if serr != nil {
+				item.Error = serr.Error()
+			} else if sc != http.StatusOK {
+				item.Error = fmt.Sprintf("HTTP %d: %s", sc, strings.TrimSpace(string(sraw)))
+			} else {
+				var sr struct {
+					Sessions []FedExposedSessionSummary `json:"sessions"`
+				}
+				if json.Unmarshal(sraw, &sr) == nil {
+					item.Sessions = sr.Sessions
+				}
+			}
+		}
+		items = append(items, item)
+	}
+	outBytes, _ := json.MarshalIndent(map[string]any{
+		"self_node_id":    hostsResp.SelfNodeID,
+		"self_host_label": hostsResp.SelfHostLabel,
+		"lockdown":        hostsResp.Lockdown,
+		"peers":           items,
+	}, "", "  ")
+	return string(outBytes), false
+}
+
+func toolFedSend(baseURL string, args map[string]any) (string, bool) {
+	base := strings.TrimRight(baseURL, "/")
+	target, _ := args["target"].(string)
+	text, _ := args["text"].(string)
+	target = strings.TrimSpace(target)
+	text = strings.TrimSpace(text)
+	if target == "" || text == "" {
+		return "缺少必填参数 target 或 text（target 格式应为 @<host>/<session>）。", true
+	}
+	kind, _ := args["kind"].(string)
+	reqID, _ := args["req_id"].(string)
+	tier, _ := args["tier"].(string)
+	queueIfBusy, _ := args["queue_if_busy"].(bool)
+	ttlSec := 0
+	if v, ok := args["ttl_sec"].(float64); ok && int(v) > 0 {
+		ttlSec = int(v)
+	}
+
+	payload := map[string]any{
+		"target":        target,
+		"text":          text,
+		"kind":          strings.TrimSpace(kind),
+		"req_id":        strings.TrimSpace(reqID),
+		"tier":          strings.TrimSpace(tier),
+		"ttl_sec":       ttlSec,
+		"queue_if_busy": queueIfBusy,
+		"source_wt_pid": parseEnvWTPID(),
+	}
+	if cid := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")); cid != "" {
+		payload["source_session"] = "conv:" + cid
+	}
+
+	code, raw, err := mcpFedHTTPJSON(http.MethodPost, base+"/api/fed/send", payload, 25*time.Second)
+	if err != nil {
+		return fmt.Sprintf("跨主机发送失败（服务端不可达）: %v", err), true
+	}
+	var respObj struct {
+		OK              bool     `json:"ok"`
+		ReqID           string   `json:"req_id"`
+		State           string   `json:"state"`
+		Code            string   `json:"code"`
+		ErrorCode       string   `json:"error_code"`
+		RuleID          string   `json:"rule_id"`
+		RunState        string   `json:"run_state"`
+		Transport       string   `json:"transport"`
+		Queued          bool     `json:"queued"`
+		PrivacyDecision string   `json:"privacy_decision"`
+		RuleIDs         []string `json:"rule_ids"`
+		Message         string   `json:"message"`
+	}
+	_ = json.Unmarshal(raw, &respObj)
+	if code < 200 || code >= 300 || !respObj.OK {
+		errCode := respObj.Code
+		if errCode == "" {
+			errCode = respObj.ErrorCode
+		}
+		if respObj.RuleID != "" {
+			return fmt.Sprintf("跨主机发送被出站隐私网关拦截: code=%s rule_id=%s message=%s", errCode, respObj.RuleID, respObj.Message), true
+		}
+		if errCode != "" {
+			extra := ""
+			if respObj.RunState != "" {
+				extra = " run_state=" + respObj.RunState
+			}
+			return fmt.Sprintf("跨主机发送失败 (HTTP %d): code=%s%s message=%s", code, errCode, extra, respObj.Message), true
+		}
+		return fmt.Sprintf("跨主机发送失败 (HTTP %d): %s", code, strings.TrimSpace(string(raw))), true
+	}
+	outBytes, _ := json.MarshalIndent(map[string]any{
+		"ok":               true,
+		"req_id":           respObj.ReqID,
+		"state":            respObj.State,
+		"transport":        respObj.Transport,
+		"queued":           respObj.Queued,
+		"privacy_decision": respObj.PrivacyDecision,
+		"rule_ids":         respObj.RuleIDs,
+	}, "", "  ")
+	return string(outBytes), false
+}
+
+func toolFedPollReq(baseURL string, args map[string]any) (string, bool) {
+	base := strings.TrimRight(baseURL, "/")
+	reqID, _ := args["req_id"].(string)
+	reqID = strings.ToUpper(strings.TrimSpace(reqID))
+	if reqID == "" {
+		return "缺少必填参数 req_id。", true
+	}
+	host, _ := args["host"].(string)
+	host = strings.TrimPrefix(strings.TrimSpace(host), "@")
+	endpoint := base + "/api/fed/reqs/" + url.PathEscape(reqID)
+	if host != "" {
+		endpoint += "?remote=" + url.QueryEscape(host)
+	}
+	code, raw, err := mcpFedHTTPJSON(http.MethodGet, endpoint, nil, 12*time.Second)
+	if err != nil {
+		return fmt.Sprintf("查询跨主机请求失败（服务端不可达）: %v", err), true
+	}
+	if code != http.StatusOK {
+		return fmt.Sprintf("查询跨主机请求失败 (HTTP %d): %s", code, strings.TrimSpace(string(raw))), true
+	}
+	return strings.TrimSpace(string(raw)), false
 }

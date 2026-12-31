@@ -47,6 +47,8 @@ type adminInfoFile struct {
 // It is NEVER mounted on the business mux, so Relay tunnels and Tailscale peers cannot reach it.
 type RelayAdminServer struct {
 	mgr        *RelayManager
+	fedMgr     *FedManager
+	fedExec    *ExistingTabExecutor
 	token      string
 	addr       string
 	httpSrv    *http.Server
@@ -55,6 +57,10 @@ type RelayAdminServer struct {
 }
 
 func startRelayAdminServer(mgr *RelayManager, onShutdown func()) (*RelayAdminServer, error) {
+	return startRelayAdminServerWithFed(mgr, nil, nil, onShutdown)
+}
+
+func startRelayAdminServerWithFed(mgr *RelayManager, fedMgr *FedManager, fedExec *ExistingTabExecutor, onShutdown func()) (*RelayAdminServer, error) {
 	tok, err := relayproto.RandomHex(32) // 256-bit fresh per-boot token
 	if err != nil {
 		return nil, err
@@ -66,6 +72,8 @@ func startRelayAdminServer(mgr *RelayManager, onShutdown func()) (*RelayAdminSer
 
 	as := &RelayAdminServer{
 		mgr:        mgr,
+		fedMgr:     fedMgr,
+		fedExec:    fedExec,
 		token:      tok,
 		addr:       ln.Addr().String(),
 		ln:         ln,
@@ -80,6 +88,9 @@ func startRelayAdminServer(mgr *RelayManager, onShutdown func()) (*RelayAdminSer
 	mux.HandleFunc("/admin/relay/devices", as.auth(as.handleDevices))
 	mux.HandleFunc("/admin/relay/devices/revoke", as.auth(as.handleRevoke))
 	mux.HandleFunc("/admin/shutdown", as.auth(as.handleShutdown))
+	if fedMgr != nil {
+		registerFedAdminRoutes(mux, as.auth, fedMgr, fedExec)
+	}
 
 	as.httpSrv = &http.Server{
 		Handler:           mux,

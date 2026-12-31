@@ -380,6 +380,10 @@ func handleOpenSessionInDesktopTerminal(
 }
 
 func serveWebChatHTML(w http.ResponseWriter) {
+	serveWebChatHTMLWithNonce(w, nil, nil)
+}
+
+func serveWebChatHTMLWithNonce(w http.ResponseWriter, r *http.Request, uiNonces *fedUINonceManager) {
 	raw, err := webChatFS.ReadFile("assets/web/index.html")
 	if err != nil {
 		http.Error(w, "web chat UI unavailable", http.StatusInternalServerError)
@@ -387,6 +391,16 @@ func serveWebChatHTML(w http.ResponseWriter) {
 	}
 	ver := url.QueryEscape(currentVersion())
 	html := strings.ReplaceAll(string(raw), "{{ASSET_VER}}", ver)
+	// P0-1: NEVER issue a privileged browser session or inject uiNonce to Bearer/CLI/MCP callers
+	// or non-navigation requests using web-token; NEVER echo uiNonce in HTTP response headers.
+	if uiNonces != nil && r != nil {
+		if uiNonce := uiNonces.IssueOrVerifyForBrowserHTML(w, r); uiNonce != "" {
+			metaTag := fmt.Sprintf(`<meta name="iflyterm-ui-nonce" content="%s">`, uiNonce)
+			if idx := strings.Index(html, "</head>"); idx >= 0 {
+				html = html[:idx] + metaTag + "\n" + html[idx:]
+			}
+		}
+	}
 	w.Header().Set("Content-Security-Policy", webChatCSP)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
@@ -431,6 +445,10 @@ func registerXtermAssetRoutes(mux *http.ServeMux, checkAuth func(http.ResponseWr
 }
 
 func registerWebPageRoutes(mux *http.ServeMux, checkAuth func(http.ResponseWriter, *http.Request) bool) {
+	registerWebPageRoutesWithNonce(mux, checkAuth, nil)
+}
+
+func registerWebPageRoutesWithNonce(mux *http.ServeMux, checkAuth func(http.ResponseWriter, *http.Request) bool, uiNonces *fedUINonceManager) {
 	mux.HandleFunc("/assets/web/", func(w http.ResponseWriter, r *http.Request) {
 		if !checkAuth(w, r) {
 			return
@@ -445,7 +463,7 @@ func registerWebPageRoutes(mux *http.ServeMux, checkAuth func(http.ResponseWrite
 		if !checkAuth(w, r) {
 			return
 		}
-		serveWebChatHTML(w)
+		serveWebChatHTMLWithNonce(w, r, uiNonces)
 	})
 	mux.HandleFunc("/terminal", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/terminal" {
@@ -469,7 +487,7 @@ func registerWebPageRoutes(mux *http.ServeMux, checkAuth func(http.ResponseWrite
 			serveTerminalHTML(w)
 			return
 		}
-		serveWebChatHTML(w)
+		serveWebChatHTMLWithNonce(w, r, uiNonces)
 	})
 }
 
@@ -1626,7 +1644,8 @@ func runWebServer(args []string) (exitCode int) {
 		stop()
 	})
 
-	registerWebPageRoutes(mux, checkAuth)
+	fedUINonces := newFedUINonceManager()
+	registerWebPageRoutesWithNonce(mux, checkAuth, fedUINonces)
 
 	rootCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
@@ -1755,8 +1774,43 @@ func runWebServer(args []string) (exitCode int) {
 	}
 
 	var relayHTTP *http.Server
+	var fedHTTP *http.Server
+	var fedMgr *FedManager
+	var fedExec *ExistingTabExecutor
 	var adminSrv *RelayAdminServer
 	if relayMgr != nil {
+		// Initialize physically isolated Cross-Host Agent Federation manager & HTTP server.
+		cfgProvider := func() (RelayConfig, bool) {
+			st := relayMgr.Status()
+			c, _ := loadRelayConfig()
+			if st.RelayURL != "" {
+				c.RelayURL = st.RelayURL
+			}
+			c.Enabled = st.Enabled
+			return c, st.Connected
+		}
+		var fmErr error
+		fedMgr, fmErr = NewFedManager(FedManagerOptions{
+			Identity:    relayMgr.Identity(),
+			Privacy:     NewEgressPrivacyGateway(loadLocalTokensForPrivacyGateway(token, "")...),
+			CfgProvider: cfgProvider,
+		})
+		if fmErr != nil {
+			fmt.Fprintf(os.Stderr, "[fed] 初始化跨主机联邦管理器失败: %v\n", fmErr)
+		} else {
+			fedExec = NewExistingTabExecutor(agyMgr, fedMgr, getCachedTitle)
+			fedMgr.SetExecutor(fedExec)
+			fedMgr.SetSessionResolver(fedExec.ResolveCanonicalSessionKey)
+			fedMgr.SetOnlineNodesProvider(relayMgr.OnlineNodesSnapshot)
+			agyMgr.SetFederation(fedMgr, fedExec)
+			relayMgr.SetFedManager(fedMgr)
+			registerFedControlRoutes(mux, fedMgr, fedExec, relayMgr, checkAuth, fedUINonces, token, noAuth)
+
+			fedHTTP = fedMgr.NewFedHTTPServer()
+			fedHTTP.BaseContext = baseCtxFn
+			defer fedMgr.Stop()
+		}
+
 		relayHTTP = &http.Server{
 			Handler:           wrapRelayP2PSignalHandler(relayMgr, securedHandler),
 			BaseContext:       baseCtxFn,
@@ -1769,11 +1823,19 @@ func runWebServer(args []string) (exitCode int) {
 		}()
 
 		var admErr error
-		adminSrv, admErr = startRelayAdminServer(relayMgr, stopSignals)
+		adminSrv, admErr = startRelayAdminServerWithFed(relayMgr, fedMgr, fedExec, stopSignals)
 		if admErr != nil {
 			fmt.Fprintf(os.Stderr, "[relay] 启动本地管理面失败: %v\n", admErr)
 		} else {
+			if fedMgr != nil && adminSrv != nil && len(adminSrv.token) >= 12 {
+				fedMgr.Privacy().AddLocalTokens(adminSrv.token)
+			}
 			defer adminSrv.Close()
+		}
+		if fedHTTP != nil && fedMgr != nil {
+			go func() {
+				_ = fedHTTP.Serve(fedMgr.FedListener())
+			}()
 		}
 
 		cfg, _ := loadRelayConfig()
@@ -1812,6 +1874,9 @@ func runWebServer(args []string) (exitCode int) {
 		_ = srv.Shutdown(shutCtx)
 		if relayHTTP != nil {
 			_ = relayHTTP.Shutdown(shutCtx)
+		}
+		if fedHTTP != nil {
+			_ = fedHTTP.Shutdown(shutCtx)
 		}
 		shutCancel()
 		return 0

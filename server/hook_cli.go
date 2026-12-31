@@ -34,10 +34,18 @@ var (
 	hookConvIDFallbackRe         = regexp.MustCompile(`"conversation_id"\s*:\s*"([^"\\]+)"`)
 	hookSessionIDFallbackRe      = regexp.MustCompile(`"session_id"\s*:\s*"([^"\\]+)"`)
 	hookToolNameFallbackRe       = regexp.MustCompile(`"(?:tool_name|toolName)"\s*:\s*"([^"\\]+)"`)
-	hookTargetPathFallbackRe     = regexp.MustCompile(`"(?:TargetFile|target_file|file_path|filePath|Path|path|notebook_path|notebookPath|AbsolutePath|absolute_path)"\s*:\s*"((?:[^"\\]|\\.)+)"`)
+	hookToolCmdFallbackRe        = regexp.MustCompile(`"(?:CommandLine|command_line|command|cmd)"\s*:\s*"((?:[^"\\]|\\.)+)"`)
+	hookTargetPathFallbackRe     = regexp.MustCompile(`"(?:TargetFile|target_file|file_path|filePath|Path|path|notebook_path|notebookPath|AbsolutePath|absolute_path|SearchPath|search_path|Directory|directory)"\s*:\s*"((?:[^"\\]|\\.)+)"`)
 	hookAgentIDFallbackRe        = regexp.MustCompile(`"(?:agent_id|agentId)"\s*:\s*"([^"\\]+)"`)
 	hookTranscriptPathFallbackRe = regexp.MustCompile(`"(?:transcript_path|transcriptPath)"\s*:\s*"((?:[^"\\]|\\.)+)"`)
 	hookCurrentPIDFn             = func() uint32 { return uint32(os.Getpid()) }
+
+	// Federation PreToolUse hard-guard Shell patterns (P0-2, P0-3).
+	reFedForbiddenMgmtCmd     = regexp.MustCompile(`(?i)(?:^|[\s;|&()'"\\/` + "`" + `])(?:iflyterm|wt-mirror)(?:\.exe)?\s+(?:host|expose|hook|relay|devices|web|web-daemon)\b`)
+	reFedForbiddenLocalURL    = regexp.MustCompile(`(?i)(?:127\.\d{1,3}(?:\.\d{1,3}){0,2}\s*:\s*\d{2,5}|localhost\s*:\s*\d{2,5}|\[::1\]\s*:\s*\d{2,5}|::ffff:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|0\.0\.0\.0\s*:\s*\d{2,5}|\b0x7f[0-9a-f.]*\b|\b2130706433\b)`)
+	reFedForbiddenFilesCmd    = regexp.MustCompile(`(?i)(?:web\.json|admin\.json|web-token|hook-token|hooks\.json|settings\.json|relay-config\.json|relay-identity\.(?:key|crt)|paired_hosts\.json|authorized_devices\.json|fed-turn-state|fed-exposures\.json|fed-config\.json|fed-reqs(?:-state)?\.json|fed-audit\.jsonl|wt-mirror[\\/]|\.ssh[\\/]|id_rsa|id_ed25519|\.aws[\\/]|\.kube[\\/]|\.gnupg[\\/])`)
+	reFedForbiddenEnvStateCmd = regexp.MustCompile(`(?i)(?:(?:localappdata|iflyterm_state_dir|wt_mirror_state_dir)[^\r\n]*(?:wt-mirror|iflyterm|\.json|token)|(?:^|[\s;&|])(?:export\s+|set\s+|unset\s+|env\s+-u\s+|remove-item\s+env:|del\s+env:|\$env:)?(?:iflyterm_wt_pid|antigravity_conversation_id)\s*(?:=|$|[\s;&|]))`)
+	reFedDangerousShellCmd    = regexp.MustCompile(`(?i)(?:\bgit\s+push\b[^\r\n]*(?:--force|-f\b|--force-with-lease)|\brm\s+-[a-z]*r[a-z]*f|\brm\s+-[a-z]*f[a-z]*r|\bremove-item\b[^\r\n]*-recurse[^\r\n]*-force|\brmdir\s+/s\b|\bschtasks\b|\b(?:register|start|stop|unregister)-scheduledtask\b|\bsystemctl\b|\blaunchctl\b|\bsc\.exe\b|\b(?:curl|wget|scp|sftp|rsync|ncat|invoke-webrequest|invoke-restmethod|iwr|irm)\b|(?:^|[;&|(\s])-(?:enc|encodedcommand)\b|\bfrombase64string\b|\b(?:iex|invoke-expression)\b)`)
 )
 
 // runHookCLI installs, removes, or triggers Antigravity / Claude CLI lifecycle hooks.
@@ -168,16 +176,20 @@ type hookStdinInfo struct {
 	ConvID           string
 	InvocationNum    int
 	ParsedJSON       bool
+	StdinTimedOut    bool
+	StdinTruncated   bool
 	Cwd              string
 	WorkspacePath    string
-	DetectedCLI      string   // "agy" | "claude" | ""
-	NotificationType string   // Claude Code Notification hook notification_type (e.g. "permission_prompt", "elicitation_dialog")
-	Source           string   // Claude Code SessionStart source (e.g. "startup", "resume", "clear", "compact")
-	ToolName         string   // PreToolUse tool_name / toolName
-	ToolTargetPaths  []string // PreToolUse extracted target file paths
-	AgentID          string   // Claude Code subagent agent_id
-	AgentType        string   // Claude Code subagent agent_type
-	TranscriptPath   string   // Claude Code transcript_path
+	DetectedCLI      string         // "agy" | "claude" | ""
+	NotificationType string         // Claude Code Notification hook notification_type (e.g. "permission_prompt", "elicitation_dialog")
+	Source           string         // Claude Code SessionStart source (e.g. "startup", "resume", "clear", "compact")
+	ToolName         string         // PreToolUse tool_name / toolName
+	ToolCommand      string         // PreToolUse extracted shell CommandLine / command / cmd (P0-3)
+	ToolArgs         map[string]any // PreToolUse merged tool_input / toolInput / arguments
+	ToolTargetPaths  []string       // PreToolUse extracted target file paths
+	AgentID          string         // Claude Code subagent agent_id
+	AgentType        string         // Claude Code subagent agent_type
+	TranscriptPath   string         // Claude Code transcript_path
 }
 
 func resolveHookConvAndCLI(cliFlag, envAgyConvID string, info hookStdinInfo) (convID, cliKind string) {
@@ -247,6 +259,7 @@ func runHookNotify(args []string) int {
 			hookTok = strings.TrimSpace(string(raw))
 		}
 		hookCwd, hookLaunchCmd := extractHookSessionMeta(cliKind, convID, info)
+		isSub := isSubagentHookInvocation(cliKind, convID, info)
 		_ = postHookNotificationPayload(
 			fmt.Sprintf("http://127.0.0.1:%d/api/agy/hook", notifyPort),
 			hookTok,
@@ -258,6 +271,7 @@ func runHookNotify(args []string) int {
 				NotificationType: info.NotificationType,
 				Cwd:              hookCwd,
 				LaunchCmd:        hookLaunchCmd,
+				IsSubagent:       isSub,
 			},
 		)
 	}
@@ -276,16 +290,22 @@ func parseHookStdin(stdin *os.File) hookStdinInfo {
 	}
 	dataCh := make(chan []byte, 1)
 	go func() {
-		buf, _ := io.ReadAll(io.LimitReader(stdin, maxHookStdinBytes))
+		buf, _ := io.ReadAll(io.LimitReader(stdin, maxHookStdinBytes+1))
 		dataCh <- buf
 	}()
 	var raw []byte
 	select {
 	case raw = <-dataCh:
 	case <-time.After(200 * time.Millisecond):
-		return hookStdinInfo{}
+		return hookStdinInfo{StdinTimedOut: true}
 	}
-	return parseHookStdinBytes(raw)
+	truncated := len(raw) > maxHookStdinBytes
+	if truncated {
+		raw = raw[:maxHookStdinBytes]
+	}
+	info := parseHookStdinBytes(raw)
+	info.StdinTruncated = truncated
+	return info
 }
 
 func extractToolTargetPathsFromInput(input map[string]any) []string {
@@ -294,11 +314,20 @@ func extractToolTargetPathsFromInput(input map[string]any) []string {
 	}
 	pathKeys := []string{
 		"TargetFile", "target_file",
+		"TargetDir", "target_dir",
 		"file_path", "filePath",
 		"Path", "path",
 		"notebook_path", "notebookPath",
 		"AbsolutePath", "absolute_path",
 		"Destination", "destination",
+		"SearchPath", "search_path",
+		"SearchDirectory", "search_directory",
+		"SearchRoot", "search_root",
+		"Directory", "directory",
+		"DirectoryPath", "directory_path",
+		"Dir", "dir",
+		"Root", "root",
+		"Cwd", "cwd",
 	}
 	seen := make(map[string]bool)
 	var out []string
@@ -318,6 +347,20 @@ func extractToolTargetPathsFromInput(input map[string]any) []string {
 		}
 	}
 	return out
+}
+
+func extractToolCommandFromInput(input map[string]any) string {
+	if len(input) == 0 {
+		return ""
+	}
+	for _, k := range []string{"CommandLine", "command_line", "command", "Command", "cmd", "Cmd", "script"} {
+		if v, ok := input[k]; ok {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+	}
+	return ""
 }
 
 func parseHookStdinBytes(raw []byte) hookStdinInfo {
@@ -372,12 +415,28 @@ func parseHookStdinBytes(raw []byte) hookStdinInfo {
 		}
 		if len(payload.ToolInputSnake) > 0 {
 			out.ToolTargetPaths = append(out.ToolTargetPaths, extractToolTargetPathsFromInput(payload.ToolInputSnake)...)
+			if out.ToolCommand == "" {
+				out.ToolCommand = extractToolCommandFromInput(payload.ToolInputSnake)
+			}
+			out.ToolArgs = payload.ToolInputSnake
 		}
 		if len(payload.ToolInputCamel) > 0 {
 			out.ToolTargetPaths = append(out.ToolTargetPaths, extractToolTargetPathsFromInput(payload.ToolInputCamel)...)
+			if out.ToolCommand == "" {
+				out.ToolCommand = extractToolCommandFromInput(payload.ToolInputCamel)
+			}
+			if out.ToolArgs == nil {
+				out.ToolArgs = payload.ToolInputCamel
+			}
 		}
 		if len(payload.Arguments) > 0 {
 			out.ToolTargetPaths = append(out.ToolTargetPaths, extractToolTargetPathsFromInput(payload.Arguments)...)
+			if out.ToolCommand == "" {
+				out.ToolCommand = extractToolCommandFromInput(payload.Arguments)
+			}
+			if out.ToolArgs == nil {
+				out.ToolArgs = payload.Arguments
+			}
 		}
 		if len(payload.WorkspacePaths) > 0 {
 			out.WorkspacePath = strings.TrimSpace(payload.WorkspacePaths[0])
@@ -437,6 +496,14 @@ func parseHookStdinBytes(raw []byte) hookStdinInfo {
 	}
 	if m := hookToolNameFallbackRe.FindSubmatch(metaScan); len(m) == 2 {
 		out.ToolName = strings.TrimSpace(string(m[1]))
+	}
+	if m := hookToolCmdFallbackRe.FindSubmatch(metaScan); len(m) == 2 {
+		var unquoted string
+		if json.Unmarshal([]byte(`"`+string(m[1])+`"`), &unquoted) == nil {
+			out.ToolCommand = strings.TrimSpace(unquoted)
+		} else {
+			out.ToolCommand = strings.TrimSpace(string(m[1]))
+		}
 	}
 	if m := hookAgentIDFallbackRe.FindSubmatch(metaScan); len(m) == 2 {
 		out.AgentID = strings.TrimSpace(string(m[1]))
@@ -1054,8 +1121,512 @@ func maybeEnforceHookWriteGuardForDir(w io.Writer, cliKind, event, stateDir stri
 	return true
 }
 
+// --- Cross-Host Federation Hard PreToolUse Guard (wt_pid:<N> covers entire Subagent tree, P0-2, P0-3, P0-5) ---
+
+func normalizeHookToolName(raw string) string {
+	name := strings.TrimSpace(raw)
+	if idx := strings.LastIndex(name, ":"); idx >= 0 {
+		name = name[idx+1:]
+	}
+	return strings.ToLower(strings.TrimSpace(name))
+}
+
+func isFedReadOnlyAllowedTool(cliKind, normTool string) bool {
+	switch cliKind {
+	case "agy":
+		switch normTool {
+		case "read_file", "view_file", "view_file_outline", "view_code_item", "grep_search", "find_by_name", "list_dir":
+			return true
+		}
+	case "claude":
+		switch normTool {
+		case "read", "grep", "glob", "ls":
+			return true
+		}
+	default:
+		switch normTool {
+		case "read_file", "view_file", "view_file_outline", "view_code_item", "grep_search", "find_by_name", "list_dir", "read", "grep", "glob", "ls":
+			return true
+		}
+	}
+	return false
+}
+
+func isFedShellTool(normTool string) bool {
+	switch normTool {
+	case "run_command", "bash", "shell", "powershell", "cmd", "execute_command", "terminal":
+		return true
+	}
+	return false
+}
+
+// isFedSendMCPInvocation identifies direct, namespaced (`mcp__<server>__iflyterm_fed_send`),
+// or `call_mcp_tool` invocations of `iflyterm_fed_send`, verifying the MCP server name (P0-2d).
+func isFedSendMCPInvocation(normTool string, toolArgs map[string]any) bool {
+	if normTool == "iflyterm_fed_send" {
+		return true
+	}
+	if strings.HasPrefix(normTool, "mcp__") && strings.HasSuffix(normTool, "__iflyterm_fed_send") {
+		srv := strings.TrimSuffix(strings.TrimPrefix(normTool, "mcp__"), "__iflyterm_fed_send")
+		return isTrustedFedMCPServerName(srv)
+	}
+	if normTool == "call_mcp_tool" {
+		tName := strings.TrimSpace(fmt.Sprint(toolArgs["ToolName"]))
+		if !strings.EqualFold(tName, "iflyterm_fed_send") {
+			return false
+		}
+		if rawSrv, ok := toolArgs["ServerName"]; ok {
+			srv := strings.TrimSpace(fmt.Sprint(rawSrv))
+			if srv != "" && !isTrustedFedMCPServerName(srv) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func isTrustedFedMCPServerName(serverName string) bool {
+	s := strings.ToLower(strings.TrimSpace(serverName))
+	return s == "tailterm-diag" || s == "tailterm_diag" || s == "iflyterm" || s == "tailterm" || s == "iflyterm-diag"
+}
+
+// verifyHardHookInstalled checks whether `~/.gemini/config/hooks.json` (for agy) or
+// `~/.claude/settings.json` (for claude) has an enabled iFlyTerm PreToolUse hook installed (P1-2).
+var verifyHardHookInstalledFn = verifyHardHookInstalledDefault
+
+func verifyHardHookInstalledDefault(provider string) error {
+	prov := strings.ToLower(strings.TrimSpace(provider))
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return &FedProtoError{HTTPStatus: 400, Code: "hook_not_installed", Message: "无法定位用户目录以校验硬护栏 Hook 安装状态"}
+	}
+	switch prov {
+	case "agy":
+		p := filepath.Join(home, ".gemini", "config", "hooks.json")
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return &FedProtoError{HTTPStatus: 400, Code: "hook_not_installed", Message: "Antigravity CLI 未安装 iFlyTerm 硬护栏 Hook，请先执行 `iflyterm hook install`"}
+		}
+		raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+		var root map[string]any
+		if json.Unmarshal(raw, &root) != nil {
+			return &FedProtoError{HTTPStatus: 400, Code: "hook_not_installed", Message: "Antigravity hooks.json 解析失败，请重新执行 `iflyterm hook install`"}
+		}
+		entry, ok := root[agyHookEntryName].(map[string]any)
+		if !ok || entry == nil {
+			return &FedProtoError{HTTPStatus: 400, Code: "hook_not_installed", Message: "Antigravity hooks.json 缺少 iflyterm Hook 项，请先执行 `iflyterm hook install`"}
+		}
+		if en, hasEn := entry["enabled"].(bool); hasEn && !en {
+			return &FedProtoError{HTTPStatus: 400, Code: "hook_not_installed", Message: "Antigravity hooks.json 中 iflyterm Hook 已禁用，请启用或重新执行 `iflyterm hook install`"}
+		}
+		if preList, ok := entry["PreToolUse"].([]any); !ok || len(preList) == 0 {
+			return &FedProtoError{HTTPStatus: 400, Code: "hook_not_installed", Message: "Antigravity hooks.json 缺少 PreToolUse 硬护栏钩子，请先执行 `iflyterm hook install`"}
+		}
+		return nil
+	case "claude":
+		p := filepath.Join(home, ".claude", "settings.json")
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return &FedProtoError{HTTPStatus: 400, Code: "hook_not_installed", Message: "Claude Code 未安装 iFlyTerm 硬护栏 Hook，请先执行 `iflyterm hook install`"}
+		}
+		raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+		var root map[string]any
+		if json.Unmarshal(raw, &root) != nil {
+			return &FedProtoError{HTTPStatus: 400, Code: "hook_not_installed", Message: "Claude settings.json 解析失败，请重新执行 `iflyterm hook install`"}
+		}
+		hooksMap, _ := root["hooks"].(map[string]any)
+		preList, _ := hooksMap["PreToolUse"].([]any)
+		for _, item := range preList {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			inner, _ := m["hooks"].([]any)
+			for _, ih := range inner {
+				ihm, ok := ih.(map[string]any)
+				if !ok {
+					continue
+				}
+				if cmd, _ := ihm["command"].(string); isOurHookCommand(cmd) {
+					return nil
+				}
+			}
+		}
+		return &FedProtoError{HTTPStatus: 400, Code: "hook_not_installed", Message: "Claude settings.json 缺少 iFlyTerm PreToolUse 硬护栏钩子，请先执行 `iflyterm hook install`"}
+	default:
+		return nil
+	}
+}
+
+// resolvePathWithAncestorSymlinks converts rawPath (resolved against cwd if relative) to a
+// clean absolute path, resolving symlinks on the target OR its nearest existing ancestor so
+// creating a new file inside a symlinked directory cannot escape AllowedRoots or hit stateDir (P0-2).
+func resolvePathWithAncestorSymlinks(rawPath, cwd string) string {
+	p := strings.TrimSpace(rawPath)
+	if p == "" {
+		return ""
+	}
+	if !filepath.IsAbs(p) && strings.TrimSpace(cwd) != "" {
+		p = filepath.Join(cwd, p)
+	}
+	if abs, err := filepath.Abs(p); err == nil && abs != "" {
+		p = abs
+	}
+	p = filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(p); err == nil && resolved != "" {
+		return filepath.Clean(resolved)
+	}
+	// Walk upward to nearest existing ancestor and resolve its symlinks, then rejoin suffix.
+	var suffix []string
+	cur := p
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		suffix = append([]string{filepath.Base(cur)}, suffix...)
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil && resolved != "" {
+			parts := append([]string{filepath.Clean(resolved)}, suffix...)
+			return filepath.Clean(filepath.Join(parts...))
+		}
+	}
+	return p
+}
+
+func normalizeShellCmdForFedGuard(cmd string) string {
+	if cmd == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(cmd))
+	prevSpace := false
+	for i := 0; i < len(cmd); i++ {
+		c := cmd[i]
+		if c == '"' || c == '\'' || c == '`' || c == '^' {
+			continue
+		}
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		prevSpace = false
+		b.WriteByte(c)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func isFedForbiddenPath(rawPath, cwd, stateDir string) bool {
+	p := strings.TrimSpace(rawPath)
+	if p == "" {
+		return false
+	}
+	resolved := resolvePathWithAncestorSymlinks(p, cwd)
+	norm := normalizeSlashCleanLower(resolved)
+	rawNorm := normalizeSlashCleanLower(p)
+	if norm == "" {
+		return true
+	}
+	if stateDir != "" {
+		sdResolved := resolvePathWithAncestorSymlinks(stateDir, "")
+		sd := normalizeSlashCleanLower(sdResolved)
+		if sd != "" && (norm == sd || strings.HasPrefix(norm, sd+"/")) {
+			return true
+		}
+		sdRaw := normalizeSlashCleanLower(stateDir)
+		if sdRaw != "" && (norm == sdRaw || strings.HasPrefix(norm, sdRaw+"/")) {
+			return true
+		}
+	}
+	// Check universal forbidden config & credential locations (P0-2).
+	checkNorms := []string{norm}
+	if rawNorm != "" && rawNorm != norm {
+		checkNorms = append(checkNorms, rawNorm)
+	}
+	for _, cn := range checkNorms {
+		for _, frag := range []string{
+			"/.gemini/config/hooks.json",
+			"/.gemini/antigravity-cli/hooks.json",
+			"/.claude/settings",
+			"/.codex/",
+			"/.pi/",
+			"/.ssh/",
+			"/.aws/",
+			"/.kube/",
+			"/.gnupg/",
+			"/wt-mirror/",
+			"/iflyterm/web.json",
+			"/iflyterm/admin.json",
+			"/iflyterm/relay-config.json",
+			"/iflyterm/fed-",
+			"/iflyterm/paired_hosts.json",
+			"/iflyterm/authorized_devices.json",
+			"/etc/shadow",
+			"/etc/passwd",
+		} {
+			if strings.Contains(cn, frag) || strings.HasSuffix(cn, strings.TrimSuffix(frag, "/")) {
+				return true
+			}
+		}
+	}
+	base := path.Base(norm)
+	if base == ".env" || strings.HasPrefix(base, ".env.") ||
+		base == "id_rsa" || base == "id_ed25519" ||
+		base == "web.json" || base == "admin.json" ||
+		base == "web-token" || base == "hook-token" ||
+		base == "relay-config.json" ||
+		base == "fed-reqs.json" || base == "fed-reqs-state.json" ||
+		base == "fed-audit.jsonl" || base == "fed-exposures.json" || base == "fed-config.json" ||
+		base == "paired_hosts.json" || base == "authorized_devices.json" ||
+		strings.HasSuffix(base, ".key") || strings.HasSuffix(base, ".pem") ||
+		strings.HasSuffix(base, ".jks") || strings.HasSuffix(base, ".p12") || strings.HasSuffix(base, ".pfx") {
+		return true
+	}
+	if filepath.IsAbs(resolved) && isBlockedDownloadFile(resolved) {
+		return true
+	}
+	return false
+}
+
+func isPathWithinFedAllowedRoots(rawPath, cwd string, allowedRoots []string) bool {
+	// P0-2: Fail-Closed when allowedRoots is empty!
+	if len(allowedRoots) == 0 {
+		return false
+	}
+	p := strings.TrimSpace(rawPath)
+	if p == "" {
+		return false
+	}
+	effCwd := strings.TrimSpace(cwd)
+	if !filepath.IsAbs(p) && effCwd == "" {
+		effCwd = allowedRoots[0]
+	}
+	resolvedP := resolvePathWithAncestorSymlinks(p, effCwd)
+	normP := normalizeSlashCleanLower(resolvedP)
+	if normP == "" {
+		return false
+	}
+	for _, r := range allowedRoots {
+		rc := strings.TrimSpace(r)
+		if rc == "" {
+			continue
+		}
+		resolvedR := resolvePathWithAncestorSymlinks(rc, "")
+		normR := normalizeSlashCleanLower(resolvedR)
+		if normR != "" && (normP == normR || strings.HasPrefix(normP, normR+"/")) {
+			return true
+		}
+	}
+	return false
+}
+
+func mentionsLocalDaemonPortInCmd(cmd, stateDir string) bool {
+	if cmd == "" || stateDir == "" {
+		return false
+	}
+	low := strings.ToLower(cmd)
+	var ports []string
+	if info, ok := discoverLocalWebInfoFromDir(stateDir); ok && info.Port > 0 {
+		ports = append(ports, strconv.Itoa(info.Port))
+	}
+	if raw, err := os.ReadFile(filepath.Join(stateDir, "admin.json")); err == nil {
+		var ai adminInfoFile
+		if json.Unmarshal(raw, &ai) == nil && ai.Addr != "" {
+			if idx := strings.LastIndex(ai.Addr, ":"); idx >= 0 {
+				if p := strings.TrimSpace(ai.Addr[idx+1:]); p != "" {
+					ports = append(ports, p)
+				}
+			}
+		}
+	}
+	for _, p := range ports {
+		if strings.Contains(low, "127.0.0.1:"+p) ||
+			strings.Contains(low, "localhost:"+p) ||
+			strings.Contains(low, "[::1]:"+p) ||
+			strings.Contains(low, "0.0.0.0:"+p) {
+			return true
+		}
+	}
+	return false
+}
+
+func readActiveFedTurnFromDir(stateDir string, wtPID uint32) (*FedActiveTurnState, bool, error) {
+	if strings.TrimSpace(stateDir) == "" || wtPID == 0 {
+		return nil, false, nil
+	}
+	p := filepath.Join(stateDir, "fed-turn-state", fmt.Sprintf("%s%d.json", fedTurnStateFilePrefix, wtPID))
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, nil
+		}
+		return nil, true, err
+	}
+	var st FedActiveTurnState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return nil, true, err
+	}
+	return &st, true, nil
+}
+
+// maybeEnforceFedTurnGuardForDir enforces the non-escapable Cross-Host Federation PreToolUse
+// hard guard keyed by wt_pid:<N> (NEVER exempts Subagents! Fail-Closed on parse/truncation/timeout).
+func maybeEnforceFedTurnGuardForDir(w io.Writer, cliKind, event, stateDir string, wtPID uint32, info hookStdinInfo) bool {
+	if (cliKind != "agy" && cliKind != "claude") || !strings.EqualFold(strings.TrimSpace(event), "pretooluse") {
+		return false
+	}
+	if wtPID == 0 || strings.TrimSpace(stateDir) == "" {
+		return false
+	}
+	// CRITICAL (P0-3): Read wt_pid_<wtPID>.json directly without calling isSubagentHookInvocation
+	// so Subagents spawned by the session inherit the exact same hard guard!
+	turn, exists, err := readActiveFedTurnFromDir(stateDir, wtPID)
+	if !exists {
+		return false
+	}
+	if err != nil || turn == nil {
+		writeHookDenyJSON(w, cliKind, "[iFlyTerm 跨机护栏] 活跃跨机轮次状态损坏，按 Fail-Closed 策略拒绝工具调用。")
+		return true
+	}
+
+	// P0-3: Strict Fail-Closed on stdin timeout, truncation (>256KB), or JSON parse failure.
+	if info.StdinTimedOut || info.StdinTruncated || !info.ParsedJSON {
+		writeHookDenyJSON(w, cliKind, "[iFlyTerm 跨机护栏] 工具参数解析失败、超时或超长截断，跨机受控轮次按 Fail-Closed 策略拒绝执行。")
+		return true
+	}
+
+	normTool := normalizeHookToolName(info.ToolName)
+	if normTool == "" {
+		writeHookDenyJSON(w, cliKind, "[iFlyTerm 跨机护栏] 无法识别工具名，按 Fail-Closed 策略拒绝执行。")
+		return true
+	}
+
+	// Universal Forbidden Zone (applies to BOTH read_only and controlled_task, P0-2).
+	for _, p := range info.ToolTargetPaths {
+		if isFedForbiddenPath(p, info.Cwd, stateDir) {
+			writeHookDenyJSON(w, cliKind, fmt.Sprintf("[iFlyTerm 跨机护栏] 禁止访问系统敏感配置或凭证路径（%s）。", filepath.Base(p)))
+			return true
+		}
+	}
+	if cmd := strings.TrimSpace(info.ToolCommand); cmd != "" {
+		unquoted := normalizeShellCmdForFedGuard(cmd)
+		for _, cand := range []string{cmd, unquoted} {
+			if cand == "" {
+				continue
+			}
+			if reFedForbiddenMgmtCmd.MatchString(cand) ||
+				reFedForbiddenLocalURL.MatchString(cand) ||
+				reFedForbiddenFilesCmd.MatchString(cand) ||
+				reFedForbiddenEnvStateCmd.MatchString(cand) ||
+				mentionsLocalDaemonPortInCmd(cand, stateDir) {
+				writeHookDenyJSON(w, cliKind, "[iFlyTerm 跨机护栏] 跨机受控轮次禁止调用管理命令、读取守护配置、篡改身份环境变量或访问本机守护端口。")
+				return true
+			}
+			lowCand := strings.ToLower(cand)
+			lowCandSlash := strings.ToLower(strings.ReplaceAll(cand, `\`, "/"))
+			sdClean := filepath.Clean(stateDir)
+			if strings.Contains(lowCand, strings.ToLower(sdClean)) ||
+				strings.Contains(lowCandSlash, strings.ToLower(filepath.ToSlash(sdClean))) {
+				writeHookDenyJSON(w, cliKind, "[iFlyTerm 跨机护栏] 跨机受控轮次禁止通过 Shell 访问 iFlyTerm 状态目录。")
+				return true
+			}
+		}
+	}
+
+	// Tier 1: read_only — strict tool allowlist ONLY (P0-3).
+	if turn.Tier == FedTierReadOnly {
+		// Allow iflyterm_fed_send ONLY when replying ack/done to active ReqID AND verified non-empty origin host (P0-2d).
+		if isFedSendMCPInvocation(normTool, info.ToolArgs) {
+			argsMap := info.ToolArgs
+			if normTool == "call_mcp_tool" {
+				if sub, ok := info.ToolArgs["Arguments"].(map[string]any); ok {
+					argsMap = sub
+				}
+			}
+			gotReq, _ := argsMap["req_id"].(string)
+			gotKind, _ := argsMap["kind"].(string)
+			gotTarget, _ := argsMap["target"].(string)
+			gotKind = strings.ToLower(strings.TrimSpace(gotKind))
+			if turn.FromHostHandle == "" {
+				writeHookDenyJSON(w, cliKind, "[iFlyTerm 跨机护栏] read_only 轮次缺少原发起主机绑定，按 Fail-Closed 拒绝调用 iflyterm_fed_send。")
+				return true
+			}
+			hs, _, ok := ParseCrossHostSelector(gotTarget)
+			if ok && strings.EqualFold(hs, turn.FromHostHandle) &&
+				strings.EqualFold(strings.TrimSpace(gotReq), turn.ReqID) &&
+				(gotKind == "ack" || gotKind == "done") {
+				return false
+			}
+			writeHookDenyJSON(w, cliKind, "[iFlyTerm 跨机护栏] read_only 档位仅允许通过 iflyterm_fed_send 向原发起主机回传当前请求的 ack/done 结论。")
+			return true
+		}
+
+		if isFedShellTool(normTool) || info.ToolCommand != "" {
+			writeHookDenyJSON(w, cliKind, "[iFlyTerm 跨机护栏] read_only 档位严格禁止执行任何 Shell 命令。")
+			return true
+		}
+		if !isFedReadOnlyAllowedTool(cliKind, normTool) {
+			writeHookDenyJSON(w, cliKind, fmt.Sprintf("[iFlyTerm 跨机护栏] read_only 档位严格白名单已拦截非只读或未知工具 %q。", info.ToolName))
+			return true
+		}
+		// Enforce AllowedRoots fence on every path parameter; when ToolTargetPaths is empty, validate info.Cwd (P0-2d).
+		if len(info.ToolTargetPaths) == 0 {
+			if !isPathWithinFedAllowedRoots(info.Cwd, "", turn.AllowedRoots) {
+				writeHookDenyJSON(w, cliKind, "[iFlyTerm 跨机护栏] read_only 档位未提供合法工作区路径或当前目录不在允许围栏内。")
+				return true
+			}
+		} else {
+			for _, p := range info.ToolTargetPaths {
+				if !isPathWithinFedAllowedRoots(p, info.Cwd, turn.AllowedRoots) {
+					writeHookDenyJSON(w, cliKind, "[iFlyTerm 跨机护栏] read_only 档位禁止读取工作区目录围栏之外的文件。")
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	// Tier 2: controlled_task — workspace fence + dangerous shell blocking (P0-2).
+	if turn.Tier == FedTierControlledTask {
+		for _, p := range info.ToolTargetPaths {
+			if !isPathWithinFedAllowedRoots(p, info.Cwd, turn.AllowedRoots) {
+				writeHookDenyJSON(w, cliKind, "[iFlyTerm 跨机护栏] controlled_task 档位禁止越界读写工作区目录围栏之外的文件。")
+				return true
+			}
+		}
+		if isFedShellTool(normTool) || info.ToolCommand != "" {
+			if strings.TrimSpace(info.ToolCommand) == "" {
+				writeHookDenyJSON(w, cliKind, "[iFlyTerm 跨机护栏] 无法提取 Shell 命令行，按 Fail-Closed 策略拒绝执行。")
+				return true
+			}
+			// P0-2c: Validate Shell execution working directory is inside AllowedRoots.
+			if strings.TrimSpace(info.Cwd) != "" && !isPathWithinFedAllowedRoots(info.Cwd, "", turn.AllowedRoots) {
+				writeHookDenyJSON(w, cliKind, "[iFlyTerm 跨机护栏] controlled_task 档位禁止在工作区目录围栏之外执行 Shell 命令。")
+				return true
+			}
+			unquoted := normalizeShellCmdForFedGuard(info.ToolCommand)
+			if reFedDangerousShellCmd.MatchString(info.ToolCommand) || reFedDangerousShellCmd.MatchString(unquoted) {
+				writeHookDenyJSON(w, cliKind, "[iFlyTerm 跨机护栏] controlled_task 档位已拦截高危 Shell 命令（强推/强制删除/系统服务修改/外传或编码执行）。")
+				return true
+			}
+		}
+		return false
+	}
+
+	// Unknown tier: Fail-Closed DENY.
+	writeHookDenyJSON(w, cliKind, "[iFlyTerm 跨机护栏] 未知的跨机权限档位，按 Fail-Closed 策略拒绝工具调用。")
+	return true
+}
+
 func maybeHandleHookOutput(w io.Writer, cliKind, event, stateDir string, wtPID uint32, convID string, info hookStdinInfo, now time.Time) {
 	if strings.EqualFold(strings.TrimSpace(event), "pretooluse") {
+		if maybeEnforceFedTurnGuardForDir(w, cliKind, event, stateDir, wtPID, info) {
+			return
+		}
 		maybeEnforceHookWriteGuardForDir(w, cliKind, event, stateDir, wtPID, convID, info)
 		return
 	}
@@ -1182,6 +1753,7 @@ type hookNotifyPayload struct {
 	NotificationType string
 	Cwd              string
 	LaunchCmd        string
+	IsSubagent       bool
 }
 
 func extractHookSessionMeta(cliKind, convID string, info hookStdinInfo) (cwd, launchCmd string) {
@@ -1238,6 +1810,9 @@ func postHookNotificationPayload(endpoint, hookTok string, p hookNotifyPayload) 
 	}
 	if lc := strings.TrimSpace(p.LaunchCmd); lc != "" && len(lc) <= maxHookLaunchCmdLen {
 		payload["launch_cmd"] = lc
+	}
+	if p.IsSubagent {
+		payload["is_subagent"] = true
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {

@@ -279,6 +279,10 @@ type RelayManager struct {
 
 	// authMu guards device whitelist, activeSessions, P2P sessions/attempts, pairing, and stopped state (prevents revoke/stop TOCTOU).
 	authMu            sync.Mutex
+	fedMgr            *FedManager // Physically isolated cross-host federation manager (zero sharing of chanLn/devices)
+	onlineCacheMu     sync.Mutex
+	onlineCacheAt     time.Time
+	onlineCacheNodes  map[string]bool
 	stopped           bool
 	sessionEpoch      uint64
 	devices           map[string]*AuthorizedDevice // keyed by DeviceFP
@@ -389,6 +393,62 @@ func (m *RelayManager) authClient(cfg RelayConfig) *RelayAuthClient {
 	return cli
 }
 
+// OnlineNodesSnapshot returns a short-TTL (5s) cached set of online peer node_ids from Relay bindings
+// so GET /api/fed/hosts accurately reports reachable="online" with transport="idle" after 25s idle reap (P1-3, R1).
+func (m *RelayManager) OnlineNodesSnapshot() map[string]bool {
+	if m == nil {
+		return nil
+	}
+	now := m.now()
+	m.onlineCacheMu.Lock()
+	if m.onlineCacheNodes != nil && now.Sub(m.onlineCacheAt) < 5*time.Second {
+		cp := make(map[string]bool, len(m.onlineCacheNodes))
+		for k, v := range m.onlineCacheNodes {
+			cp[k] = v
+		}
+		m.onlineCacheMu.Unlock()
+		return cp
+	}
+	m.onlineCacheMu.Unlock()
+
+	m.runMu.Lock()
+	cfg := m.cfg
+	connected := m.connected
+	m.runMu.Unlock()
+	relayURL := strings.TrimSpace(cfg.EffectiveRelayURL())
+	if !cfg.Enabled || !connected || relayURL == "" || strings.TrimSpace(cfg.RelayToken) == "" {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	resp, err := RelayListBindings(ctx, relayURL, cfg.RelayToken, m.outerTLS)
+	if err != nil || resp == nil {
+		return nil
+	}
+	nodes := make(map[string]bool, len(resp.Bindings)+len(resp.LegacyNodes))
+	for _, b := range resp.Bindings {
+		if b.Online && strings.TrimSpace(b.NodeID) != "" {
+			nodes[strings.TrimSpace(b.NodeID)] = true
+		}
+	}
+	for _, b := range resp.LegacyNodes {
+		if b.Online && strings.TrimSpace(b.NodeID) != "" {
+			nodes[strings.TrimSpace(b.NodeID)] = true
+		}
+	}
+	m.onlineCacheMu.Lock()
+	m.onlineCacheAt = m.now()
+	m.onlineCacheNodes = nodes
+	m.onlineCacheMu.Unlock()
+
+	cp := make(map[string]bool, len(nodes))
+	for k, v := range nodes {
+		cp[k] = v
+	}
+	return cp
+}
+
 func (m *RelayManager) signalAttemptDoneLocked() {
 	if m.attemptDoneCh != nil {
 		select {
@@ -418,6 +478,20 @@ func (m *RelayManager) Listener() net.Listener {
 // Identity returns PC's Ed25519 identity.
 func (m *RelayManager) Identity() *relayproto.Identity {
 	return m.id
+}
+
+// SetFedManager wires the physically isolated FedManager for ALPNFedMux / ALPNFedPair dispatch.
+func (m *RelayManager) SetFedManager(fm *FedManager) {
+	m.authMu.Lock()
+	m.fedMgr = fm
+	m.authMu.Unlock()
+}
+
+func (m *RelayManager) getFedManager() *FedManager {
+	m.authMu.Lock()
+	fm := m.fedMgr
+	m.authMu.Unlock()
+	return fm
 }
 
 // IsDeviceAuthorized checks under authMu whether deviceFP is currently authorized and not revoked.
@@ -496,6 +570,9 @@ func (m *RelayManager) StartOrReloadWithRebind(cfg RelayConfig, rebindOnce bool)
 	m.authMu.Unlock()
 	if needCloseSessions {
 		m.closeAllActiveSessions()
+		if fm := m.getFedManager(); fm != nil {
+			fm.CloseAllOnRelaySwitch()
+		}
 	}
 
 	go func() {
@@ -580,6 +657,9 @@ func (m *RelayManager) Stop() {
 	m.authMu.Unlock()
 
 	m.closeAllActiveSessions()
+	if fm := m.getFedManager(); fm != nil {
+		fm.CloseAllOnRelaySwitch()
+	}
 	_ = m.chanLn.Close()
 	m.stopWg.Wait()
 	if m.outerHTTPClient != nil {
@@ -1468,6 +1548,11 @@ func (m *RelayManager) handleIncomingSession(parentCtx context.Context, cfg Rela
 
 	var peerFP string
 	var peerDevID string
+	fedMgr := m.getFedManager()
+	nextProtos := []string{relayproto.ALPNMux, relayproto.ALPNPair}
+	if fedMgr != nil {
+		nextProtos = append(nextProtos, ALPNFedMux, ALPNFedPair)
+	}
 
 	tlsCfg := &tls.Config{
 		MinVersion:             tls.VersionTLS13,
@@ -1475,7 +1560,7 @@ func (m *RelayManager) handleIncomingSession(parentCtx context.Context, cfg Rela
 		SessionTicketsDisabled: true,
 		Certificates:           []tls.Certificate{m.id.Cert},
 		ClientAuth:             tls.RequireAnyClientCert,
-		NextProtos:             []string{relayproto.ALPNMux, relayproto.ALPNPair},
+		NextProtos:             nextProtos,
 		VerifyConnection: func(cs tls.ConnectionState) error {
 			fp, verr := relayproto.VerifyPeerSPKI(cs, "", "")
 			if verr != nil {
@@ -1502,6 +1587,21 @@ func (m *RelayManager) handleIncomingSession(parentCtx context.Context, cfg Rela
 				}
 				peerFP = fp
 				return nil
+			case ALPNFedMux:
+				if fedMgr == nil {
+					return errors.New("federation unavailable")
+				}
+				if _, err := fedMgr.VerifyInboundFedHost(fp); err != nil {
+					return err
+				}
+				peerFP = fp
+				return nil
+			case ALPNFedPair:
+				if fedMgr == nil || !fedMgr.HasActiveHostPairing() {
+					return errors.New("no active host pairing session")
+				}
+				peerFP = fp
+				return nil
 			default:
 				return fmt.Errorf("unsupported ALPN: %q", cs.NegotiatedProtocol)
 			}
@@ -1524,13 +1624,23 @@ func (m *RelayManager) handleIncomingSession(parentCtx context.Context, cfg Rela
 	}
 
 	alpn := tlsConn.ConnectionState().NegotiatedProtocol
-	if alpn == relayproto.ALPNPair {
+	switch alpn {
+	case relayproto.ALPNPair:
 		m.handlePairConn(parentCtx, tlsConn, ws, connCancel, peerFP)
 		return
-	}
-	if alpn == relayproto.ALPNMux {
+	case relayproto.ALPNMux:
 		m.handleMuxConn(tlsConn, ws, connCancel, peerFP, peerDevID, expectedEpoch)
 		return
+	case ALPNFedPair:
+		if fedMgr != nil {
+			fedMgr.HandleIncomingFedPairConn(parentCtx, tlsConn, ws, connCancel, peerFP)
+			return
+		}
+	case ALPNFedMux:
+		if fedMgr != nil {
+			fedMgr.HandleIncomingFedMuxConn(tlsConn, ws, connCancel, peerFP)
+			return
+		}
 	}
 	connCancel()
 	_ = tlsConn.Close()

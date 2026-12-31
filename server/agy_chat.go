@@ -94,8 +94,10 @@ type AgyTabSummary struct {
 	Team           *SessionTeamInfo    `json:"team,omitempty"`
 	ActiveTimers   []AgyTimerSummary   `json:"active_timers,omitempty"`
 	ActiveTasks    []AgyTaskSummary    `json:"active_tasks,omitempty"`
-	DraftText      string              `json:"draft_text,omitempty"`
-	DraftUpdatedAt int64               `json:"draft_updated_at,omitempty"`
+	DraftText      string                `json:"draft_text,omitempty"`
+	DraftUpdatedAt int64                 `json:"draft_updated_at,omitempty"`
+	FedExposure    *FedExposureSummary   `json:"fed_exposure,omitempty"`
+	ActiveFedTurn  *FedActiveTurnSummary `json:"active_fed_turn,omitempty"`
 	ResumeMetaView
 }
 
@@ -119,8 +121,10 @@ type AgyConversationSummary struct {
 	StateSeq       int                 `json:"state_seq,omitempty"`
 	ActiveTimers   []AgyTimerSummary   `json:"active_timers,omitempty"`
 	ActiveTasks    []AgyTaskSummary    `json:"active_tasks,omitempty"`
-	DraftText      string              `json:"draft_text,omitempty"`
-	DraftUpdatedAt int64               `json:"draft_updated_at,omitempty"`
+	DraftText      string                `json:"draft_text,omitempty"`
+	DraftUpdatedAt int64                 `json:"draft_updated_at,omitempty"`
+	FedExposure    *FedExposureSummary   `json:"fed_exposure,omitempty"`
+	ActiveFedTurn  *FedActiveTurnSummary `json:"active_fed_turn,omitempty"`
 	ResumeMetaView
 }
 
@@ -406,6 +410,35 @@ type agyManager struct {
 	transcriptSF         convSingleflight[cachedTranscript]
 	subscribers          map[chan struct{}]struct{}
 	onTabCleared         func(uint32)
+	fedMgr               *FedManager
+	fedExec              *ExistingTabExecutor
+}
+
+func (m *agyManager) SetFederation(fedMgr *FedManager, fedExec *ExistingTabExecutor) {
+	m.mu.Lock()
+	m.fedMgr = fedMgr
+	m.fedExec = fedExec
+	m.mu.Unlock()
+}
+
+func (m *agyManager) getFedMgr() *FedManager {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	fm := m.fedMgr
+	m.mu.RUnlock()
+	return fm
+}
+
+func (m *agyManager) getFedExec() *ExistingTabExecutor {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	fe := m.fedExec
+	m.mu.RUnlock()
+	return fe
 }
 
 func newAgyManager() *agyManager {
@@ -1942,6 +1975,13 @@ func (m *agyManager) markTabFresh(wtPID uint32, sessionStartedAt time.Time, prov
 	if onClear != nil {
 		onClear(wtPID)
 	}
+	// §5.1: Auto-close cross-host exposure grants on new blank tab so new sessions never inherit stale grants.
+	m.mu.RLock()
+	fm := m.fedMgr
+	m.mu.RUnlock()
+	if fm != nil {
+		fm.Store().RevokeSessionLifetimeExposures(fmt.Sprintf("pid:%d", wtPID), true)
+	}
 	m.persistBindings()
 	invalidateDiscoverCache()
 	m.notify()
@@ -2029,6 +2069,16 @@ func (m *agyManager) resetTabForNewAgent(
 	if onClear != nil {
 		onClear(wtPID)
 	}
+	// §5.1: Auto-close cross-host exposure grants on agent restart / /clear so new sessions never inherit stale grants.
+	m.mu.RLock()
+	fm := m.fedMgr
+	m.mu.RUnlock()
+	if fm != nil {
+		if isValidConvID(prevConvID) {
+			fm.Store().RevokeSessionLifetimeExposures("conv:"+prevConvID, true)
+		}
+		fm.Store().RevokeSessionLifetimeExposures(fmt.Sprintf("pid:%d", wtPID), true)
+	}
 	m.persistBindings()
 	invalidateDiscoverCache()
 	m.notify()
@@ -2102,6 +2152,16 @@ func (m *agyManager) deleteBindingIfStale(
 	}
 	if onClear != nil {
 		onClear(wtPID)
+	}
+	// §5.1: Auto-close cross-host exposure grants when binding is dropped.
+	m.mu.RLock()
+	fm := m.fedMgr
+	m.mu.RUnlock()
+	if fm != nil {
+		if isValidConvID(cur.ConversationID) {
+			fm.Store().RevokeSessionLifetimeExposures("conv:"+cur.ConversationID, true)
+		}
+		fm.Store().RevokeSessionLifetimeExposures(fmt.Sprintf("pid:%d", wtPID), true)
 	}
 	m.persistBindings()
 	m.notify()
@@ -2306,6 +2366,16 @@ func (m *agyManager) markTabCleared(wtPID uint32) {
 	if onClear != nil {
 		onClear(wtPID)
 	}
+	// §5.1: Auto-close cross-host exposure grants on /clear so new sessions never inherit stale grants.
+	m.mu.RLock()
+	fm := m.fedMgr
+	m.mu.RUnlock()
+	if fm != nil {
+		if isValidConvID(activePrevConv) {
+			fm.Store().RevokeSessionLifetimeExposures("conv:"+activePrevConv, true)
+		}
+		fm.Store().RevokeSessionLifetimeExposures(fmt.Sprintf("pid:%d", wtPID), true)
+	}
 	m.persistBindings()
 	invalidateDiscoverCache()
 	m.notify()
@@ -2372,6 +2442,16 @@ func (m *agyManager) markTabClearedFromHistory(wtPID uint32, expectedConvID stri
 	}
 	if onClear != nil {
 		onClear(wtPID)
+	}
+	// §5.1: Auto-close cross-host exposure grants on /clear so new sessions never inherit stale grants.
+	m.mu.RLock()
+	fm := m.fedMgr
+	m.mu.RUnlock()
+	if fm != nil {
+		if isValidConvID(expectedConvID) {
+			fm.Store().RevokeSessionLifetimeExposures("conv:"+expectedConvID, true)
+		}
+		fm.Store().RevokeSessionLifetimeExposures(fmt.Sprintf("pid:%d", wtPID), true)
 	}
 	m.persistBindings()
 	invalidateDiscoverCache()
@@ -2782,6 +2862,10 @@ func (m *agyManager) updateHookStateWithMeta(wtPID, agyPID uint32, convID, event
 }
 
 func (m *agyManager) updateHookStateWithMetaFull(wtPID, agyPID uint32, convID, event, notificationType, hookCwd, hookLaunchCmd string) {
+	m.updateHookStateWithMetaFullSubagent(wtPID, agyPID, convID, event, notificationType, hookCwd, hookLaunchCmd, false)
+}
+
+func (m *agyManager) updateHookStateWithMetaFullSubagent(wtPID, agyPID uint32, convID, event, notificationType, hookCwd, hookLaunchCmd string, isSubagent bool) {
 	var agentPID uint32
 	if agyPID != 0 {
 		foundWT, foundAgent := resolveHookAncestorsFn(agyPID)
@@ -2794,8 +2878,9 @@ func (m *agyManager) updateHookStateWithMetaFull(wtPID, agyPID uint32, convID, e
 	isSessionStart := evLower == "sessionstart" || evLower == "session_start"
 	isStopEvent := evLower == "stop" || evLower == "idle"
 	runState, stateReason := classifyHookEventState(event, notificationType)
-	// Never let a background subagent or /btw side branch overwrite the parent terminal tab's main binding.
-	if isSubagentTranscript(convID) {
+	// P0-2a: Never let a background subagent or /btw side branch overwrite the parent terminal tab's
+	// main binding OR fire OnSessionStopHook to prematurely tear down the parent active_fed_turn guard!
+	if isSubagent || isSubagentTranscript(convID) {
 		return
 	}
 	if wtPID != 0 && isValidConvID(convID) {
@@ -3070,6 +3155,14 @@ func (m *agyManager) updateHookStateWithMetaFull(wtPID, agyPID uint32, convID, e
 			}
 			if upd.Cwd != "" || upd.HasLaunch {
 				m.sessionMeta.Upsert(convID, wtPID, upd)
+			}
+		}
+		if fm := m.getFedMgr(); fm != nil {
+			fm.Store().MigrateExposurePIDToConv(wtPID, convID)
+		}
+		if isStopEvent && !isSubagent {
+			if fe := m.getFedExec(); fe != nil {
+				go fe.OnSessionStopHook(wtPID, convID)
 			}
 		}
 		m.persistBindings()
@@ -7708,12 +7801,13 @@ func registerAgyChatRoutes(
 			NotificationType string `json:"notification_type"`
 			Cwd              string `json:"cwd"`
 			LaunchCmd        string `json:"launch_cmd"`
+			IsSubagent       bool   `json:"is_subagent"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "invalid json", http.StatusBadRequest)
 			return
 		}
-		mgr.updateHookStateWithMetaFull(req.WTPID, req.AgyPID, req.ConversationID, req.Event, req.NotificationType, req.Cwd, req.LaunchCmd)
+		mgr.updateHookStateWithMetaFullSubagent(req.WTPID, req.AgyPID, req.ConversationID, req.Event, req.NotificationType, req.Cwd, req.LaunchCmd, req.IsSubagent)
 		w.WriteHeader(http.StatusNoContent)
 	})
 
@@ -8060,6 +8154,7 @@ func registerAgyChatRoutes(
 				}
 			}
 			assignBlankTabMentionLabels(tabs)
+			decorateTabsWithFedState(tabs, mgr.getFedMgr())
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -8131,6 +8226,7 @@ func registerAgyChatRoutes(
 			convs[i].Role = roles.GetSummary(convs[i].ConversationID, convs[i].BoundPID)
 		}
 		sortAgyTabs(tabs)
+		decorateTabsWithFedState(tabs, mgr.getFedMgr())
 		sortAgyConversations(convs)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
@@ -8441,6 +8537,7 @@ func registerAgyChatRoutes(
 			PID                  uint32        `json:"pid"`
 			ConversationID       string        `json:"conversation_id"`
 			SourceConversationID string        `json:"source_conversation_id"`
+			SourceWTPID          uint32        `json:"source_wt_pid"`
 			Text                 string        `json:"text"`
 			Control              string        `json:"control"`
 			Mode                 string        `json:"mode"` // "" | "steer"
@@ -8477,6 +8574,37 @@ func registerAgyChatRoutes(
 		explicitSrc := strings.TrimSpace(req.SourceConversationID)
 		if explicitSrc == "" {
 			explicitSrc = strings.TrimSpace(r.Header.Get("X-Source-Conv-Id"))
+		}
+
+		// P0-3 & P0-5: Fail-Closed if an agent client (peer-cli/cli/mcp) omits source identity
+		// while any active_fed_turn exists on this host; block local peer send from read_only
+		// active_fed_turn, and propagate hop_count + guard tier/roots for controlled_task.
+		if req.Control == "" {
+			if cerr := enforceMissingFedSourceIdentity(r, req.SourceWTPID, explicitSrc); cerr != nil {
+				http.Error(w, cerr.Error(), http.StatusForbidden)
+				return
+			}
+			srcPID := req.SourceWTPID
+			if srcPID == 0 && explicitSrc != "" {
+				for _, t := range mgr.listLiveTabsOnly(getCachedTitle) {
+					if strings.EqualFold(strings.TrimSpace(t.ConversationID), explicitSrc) {
+						srcPID = t.WTPID
+						break
+					}
+				}
+			}
+			selfNodeID := ""
+			if fm := mgr.getFedMgr(); fm != nil && fm.id != nil {
+				selfNodeID = fm.id.NodeID
+			}
+			if cerr := enforceLocalPeerFedCausalGuard(srcPID, targetPID, selfNodeID, explicitSrc); cerr != nil {
+				status := http.StatusForbidden
+				if pe, ok := cerr.(*FedProtoError); ok && pe.HTTPStatus > 0 {
+					status = pe.HTTPStatus
+				}
+				http.Error(w, cerr.Error(), status)
+				return
+			}
 		}
 
 		if err := mgr.waitPendingLaunch(r.Context(), targetPID); err != nil {
@@ -9302,8 +9430,37 @@ func registerAgyChatRoutes(
 		var lastAlias string
 		var lastTeamSig string
 		var lastResumeMetaSig string
+		var lastFedSig string
 		var sentInitial bool
 		var lastTotalCount int
+
+		computeFedStateForWS := func(cid string, bpid uint32) (*FedExposureSummary, *FedActiveTurnSummary, string) {
+			var expSum *FedExposureSummary
+			var turnSum *FedActiveTurnSummary
+			if fm := mgr.getFedMgr(); fm != nil {
+				var g *FedExposureGrant
+				if isValidConvID(cid) {
+					g = fm.Store().GetActiveExposureForSession("conv:" + strings.TrimSpace(cid))
+				}
+				if g == nil && bpid > 0 {
+					g = fm.Store().GetActiveExposureForSession(fmt.Sprintf("pid:%d", bpid))
+				}
+				expSum = fedExposureSummaryFromGrant(g, time.Now())
+			}
+			if bpid > 0 {
+				if turn, _ := ReadActiveFedTurn(bpid); turn != nil {
+					turnSum = turn.Summary()
+				}
+			}
+			var sb strings.Builder
+			if expSum != nil {
+				fmt.Fprintf(&sb, "e:%s:%s:%t:%d", expSum.GrantID, expSum.Tier, expSum.UnsafeSoftCLI, expSum.ExpiresAtMs)
+			}
+			if turnSum != nil {
+				fmt.Fprintf(&sb, "|t:%s:%s:%t:%d", turnSum.ReqID, turnSum.Tier, turnSum.DoneSent, turnSum.ExpiresAtMs)
+			}
+			return expSum, turnSum, sb.String()
+		}
 
 		authPromptSig := func(p *PendingAuthPrompt) string {
 			if p == nil {
@@ -9363,6 +9520,15 @@ func registerAgyChatRoutes(
 			if sv.Reason != "" {
 				frame["state_reason"] = sv.Reason
 			}
+			if expSum, turnSum, fSig := computeFedStateForWS(cid, bpid); fSig != "" || lastFedSig != "" {
+				lastFedSig = fSig
+				if expSum != nil {
+					frame["fed_exposure"] = expSum
+				}
+				if turnSum != nil {
+					frame["active_fed_turn"] = turnSum
+				}
+			}
 			applyResumeMetaToMap(frame, curResumeMeta)
 			payload, _ := json.Marshal(frame)
 			return ws.WriteFrame(wsOpText, payload) == nil
@@ -9398,7 +9564,8 @@ func registerAgyChatRoutes(
 			pendingAuth := mgr.authPrompts.GetForWT(bpid)
 			authSig := authPromptSig(pendingAuth)
 			retryEx := mgr.isRetryExhaustedNonBlocking(bpid)
-			draftChanged := curDraft.UpdatedAt != lastDraftAt || len(curDraft.Text) != lastDraftLen || authSig != lastAuthPromptSig || dRev != lastDismissRev || roleSig != lastRoleSig || curAlias != lastAlias || tSig != lastTeamSig || rmSig != lastResumeMetaSig
+			curFedExp, curFedTurn, fedSig := computeFedStateForWS(cid, bpid)
+			draftChanged := curDraft.UpdatedAt != lastDraftAt || len(curDraft.Text) != lastDraftLen || authSig != lastAuthPromptSig || dRev != lastDismissRev || roleSig != lastRoleSig || curAlias != lastAlias || tSig != lastTeamSig || rmSig != lastResumeMetaSig || fedSig != lastFedSig
 			if !isValidConvID(cid) {
 				liveTitle := mgr.liveTitle(bpid, getCachedTitle)
 				sv := mgr.resolveUnifiedSessionStateNonBlocking("", bpid, stateIdle, "", 0, hookRun, hookReason, liveTitle, 0, 0, 0)
@@ -9542,7 +9709,7 @@ func registerAgyChatRoutes(
 			}
 			timerSig := activeTimersSig(activeTimers)
 			taskSig := activeTasksSig(activeTasks)
-			sig := fmt.Sprintf("%s:%d:%d:%d:%s:%s:%d:%d:%d:%d:%d:%d:%d:%s:%s:%t:%s:%s:%s:%s:%s:%s:%s", cid, fi.Size(), fi.ModTime().UnixNano(), fullSigSize, titleHint, customTitle, qRev, dRev, curDraft.UpdatedAt, len(curDraft.Text), runningTasks, runningSubagents, waitingTimers, timerSig, taskSig, retryEx, authSig, hookRun, hookReason, roleSig, curAlias, tSig, rmSig)
+			sig := fmt.Sprintf("%s:%d:%d:%d:%s:%s:%d:%d:%d:%d:%d:%d:%d:%s:%s:%t:%s:%s:%s:%s:%s:%s:%s:%s", cid, fi.Size(), fi.ModTime().UnixNano(), fullSigSize, titleHint, customTitle, qRev, dRev, curDraft.UpdatedAt, len(curDraft.Text), runningTasks, runningSubagents, waitingTimers, timerSig, taskSig, retryEx, authSig, hookRun, hookReason, roleSig, curAlias, tSig, rmSig, fedSig)
 			mayHaveTimedOut := (lastSentRun == stateRunning && time.Since(fi.ModTime()) > runningThinkingIdleCutoff) ||
 				((lastSentRun == stateNeedsReview || lastSentRun == stateError || lastSentRun == stateWaiting) && time.Since(fi.ModTime()) > richStateStaleCutoff)
 			if !force && !convSwitched && !mayHaveTimedOut && sig == lastSig && bpid == lastSentBound && (hookRun == "" || hookRun == lastSentRun) {
@@ -9590,7 +9757,7 @@ func registerAgyChatRoutes(
 			_, _ = h.Write(rawQueueStatus)
 			_, _ = h.Write(rawDraft)
 			sum := h.Sum(nil)
-			curHash := fmt.Sprintf("%s|%d|%s|%s|%d|%d|%s|%d|%d|%d|%s|%s|%s|%s|%s|%s|%s|%x", cid, bpid, runState, sv.Reason, sv.Seq, len(parsed.items), chatTitle, runningTasks, runningSubagents, waitingTimers, timerSig, taskSig, authSig, roleSig, curAlias, tSig, rmSig, sum)
+			curHash := fmt.Sprintf("%s|%d|%s|%s|%d|%d|%s|%d|%d|%d|%s|%s|%s|%s|%s|%s|%s|%s|%x", cid, bpid, runState, sv.Reason, sv.Seq, len(parsed.items), chatTitle, runningTasks, runningSubagents, waitingTimers, timerSig, taskSig, authSig, roleSig, curAlias, tSig, rmSig, fedSig, sum)
 			if !force && !convSwitched && sentInitial && curHash == lastTailHash && runState == lastSentRun && sv.Reason == lastSentReason && bpid == lastSentBound {
 				lastSig = sig
 				lastQueueRev = qRev
@@ -9602,6 +9769,7 @@ func registerAgyChatRoutes(
 				lastAlias = curAlias
 				lastTeamSig = tSig
 				lastResumeMetaSig = rmSig
+				lastFedSig = fedSig
 				return true
 			}
 			lastSig = sig
@@ -9620,6 +9788,7 @@ func registerAgyChatRoutes(
 			lastAlias = curAlias
 			lastTeamSig = tSig
 			lastResumeMetaSig = rmSig
+			lastFedSig = fedSig
 			lastTotalCount = len(parsed.items)
 			sentInitial = true
 
@@ -9650,6 +9819,9 @@ func registerAgyChatRoutes(
 				"active_timers":           activeTimers,
 				"active_tasks":            activeTasks,
 			}
+			// Always emit fed_exposure & active_fed_turn (including null) so frontend clears badges/banners on revoke/stop (P2-2).
+			frame["fed_exposure"] = curFedExp
+			frame["active_fed_turn"] = curFedTurn
 			if sv.Reason != "" {
 				frame["state_reason"] = sv.Reason
 			}
