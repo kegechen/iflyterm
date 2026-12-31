@@ -23,6 +23,47 @@ export function contextUsageColorVar(pct) {
   return 'var(--ctx-' + contextUsageLevel(pct) + ')';
 }
 
+const MONITOR_STATUS_LABELS = {
+  idle: '空闲',
+  running: '运行中',
+  in_progress: '运行中',
+  active: '运行中',
+  building: '构建中',
+  done: '已完成',
+  completed: '已完成',
+  complete: '已完成',
+  finished: '已完成',
+  success: '已完成',
+  succeeded: '已完成',
+  ok: '正常',
+  waiting: '等待中',
+  pending: '等待中',
+  queued: '排队中',
+  needs_review: '待确认',
+  review: '待确认',
+  attention: '待确认',
+  error: '异常',
+  failed: '异常',
+  fail: '异常',
+  timeout: '超时',
+  cancelled: '已取消',
+  canceled: '已取消',
+  aborted: '已取消',
+  stopped: '已停止',
+  offline: '离线',
+  online: '在线'
+};
+
+export function formatMonitorStatusLabel(status, fallback = '') {
+  const raw = String(status || '').trim();
+  if (!raw) return fallback;
+  const key = raw.toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(MONITOR_STATUS_LABELS, key)) {
+    return MONITOR_STATUS_LABELS[key];
+  }
+  return raw;
+}
+
 // Safe streaming reader with strict 1 MiB byte cap when Content-Length is missing.
 async function fetchTextCapped(filePath, signal) {
   const res = await fetch(fileDownloadUrl(filePath), { credentials: 'same-origin', signal });
@@ -202,7 +243,7 @@ export class FilePreviewController {
       if (preEl) preEl.textContent = this.currentText;
     }
     const copyBtn = this.mountEl.querySelector('#btnPrevCopy');
-    if (copyBtn) copyBtn.onclick = () => this.onCopy && this.onCopy(this.currentText, '已复制文件内容');
+    if (copyBtn) copyBtn.onclick = () => this.onCopy && this.onCopy(this.currentText, '已复制文件内容', copyBtn);
     const mdBtn = this.mountEl.querySelector('#btnPrevToggleMd');
     if (mdBtn) {
       mdBtn.onclick = () => {
@@ -440,14 +481,19 @@ export class MonitorPanelController {
       } else {
         html += sessions.map(s => {
           const isCur = activeCid && s.conversation_id === activeCid;
-          const stCls = s.status === 'running' ? 'running' : (s.status === 'error' ? 'error' : (s.status === 'waiting' ? 'waiting' : (s.status === 'needs_review' ? 'needs_review' : 'idle')));
+          const rawSt = String(s.status || 'done').trim().toLowerCase();
+          const stCls = rawSt === 'running' ? 'running'
+            : ((rawSt === 'error' || rawSt === 'failed') ? 'error'
+              : ((rawSt === 'waiting' || rawSt === 'pending' || rawSt === 'queued') ? 'waiting'
+                : (rawSt === 'needs_review' ? 'needs_review' : 'idle')));
+          const stLabel = formatMonitorStatusLabel(s.status || 'done', '已完成');
           return '<button type="button" class="mon-card' + (isCur ? ' current' : '') + '" data-sub-cid="' + escapeHtml(s.conversation_id)
             + '" data-sub-kind="' + escapeHtml(s.kind) + '" data-sub-title="' + escapeHtml(cleanDisplayTitle(s.title) || s.role || s.kind) + '">'
             + '<div class="mon-card-top"><span>' + (s.kind === 'main' ? '🏠 主会话 · ' : (s.kind === 'btw' ? '💬 /btw · ' : '🤖 '))
             + escapeHtml(cleanDisplayTitle(s.title) || s.role || shortConvId(s.conversation_id)) + '</span>'
             + '<span class="status-badge ' + stCls + '">'
             + '<span class="badge-dot" aria-hidden="true"></span>'
-            + '<span>' + (isCur ? '当前 · ' : '') + escapeHtml(s.status || 'done') + '</span></span></div>'
+            + '<span>' + (isCur ? '当前 · ' : '') + escapeHtml(stLabel) + '</span></span></div>'
             + (s.preview ? '<div class="mon-card-sub">' + escapeHtml(s.preview) + '</div>' : '')
             + '<div class="mon-card-meta">' + escapeHtml([shortConvId(s.conversation_id), s.role, s.model, s.step_count ? (s.step_count + ' 步') : ''].filter(Boolean).join(' · ')) + '</div>'
             + '</button>';
@@ -459,15 +505,19 @@ export class MonitorPanelController {
         html += '<div class="empty-hint" style="padding:14px">当前会话暂无后台任务</div>';
       } else {
         html += tasks.map(tk => {
-          const tkCls = tk.status === 'failed' ? 'error' : (tk.status === 'running' ? (tk.is_timer ? 'waiting' : 'running') : 'idle');
+          const rawTkSt = String(tk.status || '').trim().toLowerCase();
+          const tkCls = (rawTkSt === 'failed' || rawTkSt === 'error') ? 'error'
+            : (rawTkSt === 'running' ? (tk.is_timer ? 'waiting' : 'running')
+              : ((rawTkSt === 'waiting' || rawTkSt === 'pending' || rawTkSt === 'queued') ? 'waiting'
+                : (rawTkSt === 'needs_review' ? 'needs_review' : 'idle')));
           const tMeta = !tk.is_timer ? taskKindBadgeMeta(tk) : null;
           const titlePrefix = tk.is_timer ? '⏰ ' : (tMeta ? (tMeta.icon + ' ') : '');
           const kindPillHtml = (!tk.is_timer && tk.label)
             ? '<span class="task-kind-tag">' + escapeHtml(tk.label) + '</span> '
             : '';
-          let statusText = tk.status || '';
+          let statusText = formatMonitorStatusLabel(tk.status, '空闲');
           let timerBadgeHtml = '';
-          if (tk.is_timer && tk.status === 'running') {
+          if (tk.is_timer && rawTkSt === 'running') {
             statusText = tk.cron_expression ? '循环定时' : '定时等待';
             const isCron = !!tk.cron_expression;
             const cdPrefix = isCron ? '周期 ' : '剩余 ';
@@ -475,8 +525,8 @@ export class MonitorPanelController {
               ? (' data-timer-fire-at="' + escapeHtml(tk.fire_at) + '" data-timer-prefix="' + escapeHtml(cdPrefix) + '"')
               : '';
             timerBadgeHtml = '<span class="timer-pop-cd"' + fireAttr + '>' + escapeHtml(cdPrefix + formatTimerCountdown(tk)) + '</span>';
-          } else if (!tk.is_timer && tk.status === 'running') {
-            statusText = tk.stage || '运行中';
+          } else if (!tk.is_timer && rawTkSt === 'running') {
+            statusText = formatMonitorStatusLabel(tk.stage, '运行中') || '运行中';
             const elapsed = formatTaskElapsed(tk.started_at);
             if (elapsed) {
               const elapsedAttr = tk.started_at
@@ -515,7 +565,7 @@ export class MonitorPanelController {
       if (extBuilds.length > 0) {
         html += extBuilds.map(b =>
           '<div class="mon-card" style="cursor:default"><div class="mon-card-top"><span>' + escapeHtml(b.name) + '</span>'
-          + '<span class="status-badge">' + escapeHtml(b.status) + '</span></div>'
+          + '<span class="status-badge">' + escapeHtml(formatMonitorStatusLabel(b.status, '空闲')) + '</span></div>'
           + (b.output ? '<pre class="tool-pre" style="max-height:120px">' + escapeHtml(b.output) + '</pre>' : '')
           + '</div>'
         ).join('');

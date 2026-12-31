@@ -90,6 +90,7 @@ import {
   renderSuggestTrayHtml,
   isAuthPromptExpired,
   teamColor,
+  teamColorVars,
   resolvePeerAlias,
   resolvePeerLabel
 } from './components.js';
@@ -405,7 +406,9 @@ const btnQuickPalette = $('btnQuickPalette');
 const sidebarEl = $('sidebar');
 const resizerLeft = $('resizerLeft');
 const resizerRight = $('resizerRight');
+const workbenchBackdrop = $('workbenchBackdrop');
 const workbenchEl = $('workbench');
+const wbTermTabBtn = workbenchEl ? workbenchEl.querySelector('[data-wb-tab="term"]') : null;
 const btnWbMobileBack = $('btnWbMobileBack');
 const btnWbToggleSidebar = $('btnWbToggleSidebar');
 const wbPureTitleWrap = $('wbPureTitleWrap');
@@ -635,16 +638,24 @@ const monitorPanel = new MonitorPanelController({
   }
 });
 
-function activeTerminalPid() {
+function isAStudioVirtualPid(pid) {
+  const n = Number(pid || 0);
+  return n >= 0x7F000000 && n <= 0x7FFFFFFF;
+}
+
+function isActiveAStudioSession() {
   const a = store.active;
-  if (
-    a.provider === 'astudio' ||
-    String(a.conversationId || '').toLowerCase().startsWith('astudio:') ||
-    String(a.rootConversationId || '').toLowerCase().startsWith('astudio:')
-  ) {
-    return 0;
-  }
-  return a.boundPid || a.rootBoundPid || 0;
+  return a.provider === 'astudio'
+    || String(a.conversationId || '').toLowerCase().startsWith('astudio:')
+    || String(a.rootConversationId || '').toLowerCase().startsWith('astudio:')
+    || isAStudioVirtualPid(a.boundPid || 0);
+}
+
+function activeTerminalPid() {
+  if (isActiveAStudioSession()) return 0;
+  const a = store.active;
+  const pid = a.boundPid || a.rootBoundPid || 0;
+  return isAStudioVirtualPid(pid) ? 0 : pid;
 }
 
 function isFocusInTerminal() {
@@ -862,6 +873,7 @@ function openWorkbench(tab, opts = {}) {
   workbenchOpen = true;
   workbenchTab = pureTermMode ? 'term' : (tab || workbenchTab);
   workbenchEl.classList.remove('hidden');
+  if (workbenchBackdrop) workbenchBackdrop.classList.toggle('hidden', pureTermMode);
   resizerRight.classList.toggle('hidden', pureTermMode);
 
   workbenchEl.querySelectorAll('[data-wb-tab]').forEach(b => {
@@ -904,6 +916,7 @@ function closeWorkbench() {
   monitorPanel.stop();
   filePreview.clearBlob();
   workbenchEl.classList.add('hidden');
+  if (workbenchBackdrop) workbenchBackdrop.classList.add('hidden');
   resizerRight.classList.add('hidden');
   syncTimerCountdownTicker();
   clampPanelWidths();
@@ -1046,6 +1059,10 @@ function triggerQuickPalette() {
       newChat: () => openLaunchModal({ isResume: false }),
       toggleTerm: () => {
         if (pureTermMode) return;
+        if (isActiveAStudioSession()) {
+          showToast('AStudio 远控会话无本地终端视图');
+          return;
+        }
         if (window.innerWidth < 768) openTerminalUrl(activeTerminalPid());
         else if (workbenchOpen && workbenchTab === 'term') closeWorkbench();
         else openWorkbench('term');
@@ -1101,10 +1118,33 @@ function showToast(msg, ms = 2400) {
   setTimeout(() => el.remove(), ms);
 }
 
-async function copyText(text, label = '已复制到剪贴板') {
+const copiedBtnTimers = new WeakMap();
+function flashCopiedBtn(btn, doneText = '✓ 已复制', ms = 1500) {
+  if (!btn || !(btn instanceof HTMLElement) || !btn.isConnected) return;
+  const prevTimer = copiedBtnTimers.get(btn);
+  if (prevTimer) clearTimeout(prevTimer);
+  if (btn.dataset.origCopyLabel === undefined) {
+    btn.dataset.origCopyLabel = btn.textContent || '';
+  }
+  btn.textContent = doneText;
+  btn.classList.add('copied');
+  const tid = setTimeout(() => {
+    copiedBtnTimers.delete(btn);
+    if (!btn.isConnected) return;
+    if (btn.dataset.origCopyLabel !== undefined) {
+      btn.textContent = btn.dataset.origCopyLabel;
+      delete btn.dataset.origCopyLabel;
+    }
+    btn.classList.remove('copied');
+  }, ms);
+  copiedBtnTimers.set(btn, tid);
+}
+
+async function copyText(text, label = '已复制到剪贴板', triggerBtn = null) {
   try {
     await navigator.clipboard.writeText(text);
     showToast(label);
+    if (triggerBtn) flashCopiedBtn(triggerBtn);
   } catch {
     const ta = document.createElement('textarea');
     ta.value = text;
@@ -1112,7 +1152,15 @@ async function copyText(text, label = '已复制到剪贴板') {
     ta.style.opacity = '0';
     document.body.appendChild(ta);
     ta.select();
-    try { document.execCommand('copy'); showToast(label); } catch { showToast('复制失败'); }
+    try {
+      const ok = document.execCommand('copy');
+      if (ok) {
+        showToast(label);
+        if (triggerBtn) flashCopiedBtn(triggerBtn);
+      } else {
+        showToast('复制失败');
+      }
+    } catch { showToast('复制失败'); }
     ta.remove();
   }
 }
@@ -1240,6 +1288,8 @@ function renderChatHeader() {
     btnChatTimerBadge.classList.add('hidden');
     btnChatTimerBadge.innerHTML = '';
     btnChatTeamBadge.classList.add('hidden');
+    btnChatTerminal.classList.remove('hidden');
+    if (wbTermTabBtn) wbTermTabBtn.classList.remove('hidden');
     btnChatMonitor.classList.add('hidden');
     syncTimerCountdownTicker();
     updateDocumentTitle();
@@ -1412,15 +1462,23 @@ function renderChatHeader() {
       peers = a.team.direct_peers && a.team.direct_peers.length ? a.team.direct_peers : (a.team.peers || []);
     }
     const first = peers.length ? resolvePeerLabel(peers[0], aliasMap, a.team) : ('×' + a.team.member_count);
-    const col = teamColor(a.team.color_index);
+    const vars = teamColorVars(a.team.color_index);
     btnChatTeamBadge.textContent = peers.length > 1
       ? ('⚡ 与 ' + first + ' 等 ' + peers.length + ' 个协同 ▾')
       : ('⚡ 与 ' + first + ' 协同 ▾');
-    btnChatTeamBadge.style.color = col;
-    btnChatTeamBadge.style.background = col + '1a';
+    btnChatTeamBadge.style.color = vars.color;
+    btnChatTeamBadge.style.background = vars.bg;
     btnChatTeamBadge.classList.remove('hidden');
   } else {
     btnChatTeamBadge.classList.add('hidden');
+  }
+
+  // Hide raw terminal entry on AStudio virtual-PID sessions (no local PTY)
+  const isAst = isActiveAStudioSession();
+  btnChatTerminal.classList.toggle('hidden', isAst);
+  if (wbTermTabBtn) wbTermTabBtn.classList.toggle('hidden', isAst);
+  if (isAst && workbenchOpen && workbenchTab === 'term' && !pureTermMode) {
+    openWorkbench('monitor');
   }
 
   // Monitor badge (show whenever a conversation OR bound active PID is selected)
@@ -3642,8 +3700,6 @@ async function populateAtSuggest(query) {
     'wt', 'windows terminal', 'mintty', 'terminal'
   ]);
 
-  const isAStudioVirtualPid = pid => pid >= 0x7F000000 && pid <= 0x7FFFFFFF;
-
   const isGenericBlankTitle = raw => {
     let s = cleanDisplayTitle(raw || '').toLowerCase()
       .replace(/^(administrator|管理员):\s*/i, '')
@@ -3917,7 +3973,7 @@ function ensureBtwDrawerEl() {
     const copyCodeBtn = e.target.closest('[data-act="copy-code"]');
     if (copyCodeBtn) {
       const codeEl = copyCodeBtn.closest('.md-code-card')?.querySelector('pre code');
-      if (codeEl) copyText(codeEl.textContent || '', '已复制代码');
+      if (codeEl) copyText(codeEl.textContent || '', '已复制代码', copyCodeBtn);
       return;
     }
     const actBtn = e.target.closest('[data-btw-act]');
@@ -3930,7 +3986,7 @@ function ensureBtwDrawerEl() {
     if (!turn) return;
 
     if (act === 'copy') {
-      if (turn.answer) copyText(turn.answer, '已复制');
+      if (turn.answer) copyText(turn.answer, '已复制', actBtn);
     } else if (act === 'quote') {
       if (!turn.answer) return;
       setActivePendingQuote({
@@ -7483,6 +7539,7 @@ function runInChatSearch(dir = 0, { preferredSeq = 0, multiTerm = false } = {}) 
 btnNewChat.onclick = () => openLaunchModal({ isResume: false });
 btnSidebarTerminal.onclick = () => openTerminalUrl(activeTerminalPid());
 btnChatTerminal.onclick = () => {
+  if (isActiveAStudioSession()) return;
   if (window.innerWidth < 768) {
     openTerminalUrl(activeTerminalPid());
   } else if (workbenchOpen && workbenchTab === 'term') {
@@ -7554,6 +7611,9 @@ chatTitleWrap.onclick = e => {
 btnToggleSidebar.onclick = toggleSidebarCollapsed;
 btnQuickPalette.onclick = triggerQuickPalette;
 btnCloseWorkbench.onclick = closeWorkbench;
+if (workbenchBackdrop) {
+  workbenchBackdrop.onclick = closeWorkbench;
+}
 if (btnWbMobileBack) {
   btnWbMobileBack.onclick = () => { leavePureTerminalToWelcome(); };
 }
@@ -7604,7 +7664,7 @@ wbPreviewMount.onclick = e => {
   const copyCodeBtn = e.target.closest('[data-act="copy-code"]');
   if (copyCodeBtn) {
     const codeEl = copyCodeBtn.closest('.md-code-card')?.querySelector('pre code');
-    if (codeEl) copyText(codeEl.textContent || '', '已复制代码');
+    if (codeEl) copyText(codeEl.textContent || '', '已复制代码', copyCodeBtn);
   }
 };
 btnMobileBack.onclick = () => { document.body.classList.remove('mobile-chat-open'); };
@@ -7743,18 +7803,26 @@ btnChatMore.onclick = () => {
         + '<button type="button" class="popover-item" data-pop="monitor">会话与任务监控</button>';
     }
   }
+  const isAStudio = isActiveAStudioSession();
   if (hasPid) {
-    html += '<div class="popover-sep"></div><div class="popover-label">终端快捷控制</div>'
-      + '<div class="popover-chips">'
-      + '<button type="button" class="popover-chip" data-ctrl="ctrl_c">Ctrl+C</button>'
-      + '<button type="button" class="popover-chip" data-ctrl="yes">允许 y</button>'
-      + '<button type="button" class="popover-chip" data-ctrl="no">拒绝 n</button>'
-      + '<button type="button" class="popover-chip" data-ctrl="enter">回车</button>'
-      + '<button type="button" class="popover-chip" data-ctrl="esc">Esc</button>'
-      + '</div>';
+    if (isAStudio) {
+      html += '<div class="popover-sep"></div><div class="popover-label">会话控制</div>'
+        + '<div class="popover-chips">'
+        + '<button type="button" class="popover-chip" data-ctrl="ctrl_c">Ctrl+C</button>'
+        + '</div>';
+    } else {
+      html += '<div class="popover-sep"></div><div class="popover-label">终端快捷控制</div>'
+        + '<div class="popover-chips">'
+        + '<button type="button" class="popover-chip" data-ctrl="ctrl_c">Ctrl+C</button>'
+        + '<button type="button" class="popover-chip" data-ctrl="yes">允许 y</button>'
+        + '<button type="button" class="popover-chip" data-ctrl="no">拒绝 n</button>'
+        + '<button type="button" class="popover-chip" data-ctrl="enter">回车</button>'
+        + '<button type="button" class="popover-chip" data-ctrl="esc">Esc</button>'
+        + '</div>';
+    }
   }
   html += '<div class="popover-sep"></div>'
-    + '<button type="button" class="popover-item" data-pop="open-term">切换原始终端视图</button>'
+    + (!isAStudio ? '<button type="button" class="popover-item" data-pop="open-term">切换原始终端视图</button>' : '')
     + '<button type="button" class="popover-item" data-pop="download-file">下载电脑文件</button>'
     + '<button type="button" class="popover-item" data-pop="settings">外观与偏好设置</button>';
   openPopover(btnChatMore, html);
@@ -8384,12 +8452,12 @@ chatMessages.onclick = async e => {
   if (act === 'open-image') { openImageLightbox(btn.dataset.filePath); return; }
   if (act === 'copy-code') {
     const codeEl = btn.closest('.md-code-card')?.querySelector('pre code');
-    if (codeEl) copyText(codeEl.textContent || '', '已复制代码');
+    if (codeEl) copyText(codeEl.textContent || '', '已复制代码', btn);
     return;
   }
   if (act === 'copy-table') {
     const card = btn.closest('.md-table-card');
-    if (card) copyText(card.dataset.tableMd || '', '已复制 Markdown 表格');
+    if (card) copyText(card.dataset.tableMd || '', '已复制 Markdown 表格', btn);
     return;
   }
   if (act === 'expand-table') {
@@ -8419,7 +8487,7 @@ chatMessages.onclick = async e => {
   if (act === 'copy-thinking') {
     const seq = Number(btn.dataset.seq);
     const it = store.active.items.find(x => x.seq === seq);
-    if (it && it.thinking) copyText(it.thinking, '已复制思考过程');
+    if (it && it.thinking) copyText(it.thinking, '已复制思考过程', btn);
     return;
   }
   if (act === 'toggle-tool') {
@@ -8436,7 +8504,7 @@ chatMessages.onclick = async e => {
   }
   if (act === 'copy-tool-group') {
     const card = btn.closest('.tool-group-card');
-    if (card) copyText(card.innerText || '', '已复制工具详情');
+    if (card) copyText(card.innerText || '', '已复制工具详情', btn);
     return;
   }
   if (act === 'copy-local-path') {
@@ -8459,7 +8527,7 @@ chatMessages.onclick = async e => {
       const toCopy = it.role === 'user'
         ? (parseUserMessageMeta(it.content || '').cleanText || it.content || '')
         : (it.content || '');
-      copyText(toCopy, '已复制消息');
+      copyText(toCopy, '已复制消息', btn);
     }
     return;
   }
@@ -8783,7 +8851,7 @@ authPromptSlot.onclick = async e => {
     return;
   }
   if (act === 'copy-code') {
-    copyText(btn.dataset.code || '', '已复制设备码');
+    copyText(btn.dataset.code || '', '已复制设备码', btn);
     return;
   }
 
@@ -9389,6 +9457,7 @@ window.addEventListener('keydown', e => {
     if (isBtwDrawerOpen()) { closeBtwDrawer(); return; }
     if (store.ui.inChatSearchOpen) { closeInChatSearch(); return; }
     if (!suggestState.open && getActivePendingQuote()) { clearActivePendingQuote(); return; }
+    if (window.innerWidth <= 1120 && workbenchOpen && !pureTermMode) { closeWorkbench(); return; }
     return;
   }
   if (isFocusInTerminal()) return;
@@ -9416,6 +9485,7 @@ window.addEventListener('keydown', e => {
     triggerQuickPalette();
   } else if (k === 'j' && !pureTermMode) {
     e.preventDefault();
+    if (isActiveAStudioSession()) return;
     if (window.innerWidth < 768) openTerminalUrl(activeTerminalPid());
     else if (workbenchOpen && workbenchTab === 'term') closeWorkbench();
     else openWorkbench('term');

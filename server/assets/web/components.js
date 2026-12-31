@@ -36,13 +36,47 @@ export function isAuthPromptExpired(ap) {
   return exp > 0 && Date.now() >= exp;
 }
 
-const TEAM_PALETTE = [
-  '#2563EB', '#7C3AED', '#059669', '#D97706',
-  '#DC2626', '#0891B2', '#DB2777', '#4F46E5'
+// 8-hue Light/Dark palette aligned 1:1 (indices 0..7) with Android UiFormatHelper.kt
+const TEAM_COLORS_LIGHT = [
+  '#047857', // 0 Emerald
+  '#4338CA', // 1 Indigo
+  '#B45309', // 2 Amber
+  '#BE123C', // 3 Rose
+  '#0E7490', // 4 Cyan
+  '#6D28D9', // 5 Violet
+  '#4D7C0F', // 6 Lime
+  '#0369A1'  // 7 Sky
 ];
 
+const TEAM_COLORS_DARK = [
+  '#34D399', // 0 Emerald
+  '#818CF8', // 1 Indigo
+  '#FBBF24', // 2 Amber
+  '#FB7185', // 3 Rose
+  '#22D3EE', // 4 Cyan
+  '#A78BFA', // 5 Violet
+  '#A3E635', // 6 Lime
+  '#38BDF8'  // 7 Sky
+];
+
+export function teamColorIndex(index) {
+  const n = Math.trunc(Number(index || 0));
+  const len = TEAM_COLORS_LIGHT.length;
+  return Number.isFinite(n) ? (((n % len) + len) % len) : 0;
+}
+
 export function teamColor(index) {
-  return TEAM_PALETTE[Math.abs(Number(index || 0)) % TEAM_PALETTE.length];
+  const idx = teamColorIndex(index);
+  const isDark = typeof document !== 'undefined' && document.documentElement?.dataset?.theme === 'dark';
+  return (isDark ? TEAM_COLORS_DARK : TEAM_COLORS_LIGHT)[idx];
+}
+
+export function teamColorVars(index) {
+  const idx = teamColorIndex(index);
+  return {
+    color: 'var(--team-color-' + idx + ')',
+    bg: 'var(--team-bg-' + idx + ')'
+  };
 }
 
 export const LEADING_CLI_SPINNER_RE = /^[⟳↻⏳🔄⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⠁⠂⠐⠈⠠⠄◐◓◑◒✶✻✽✢]+\s*/u;
@@ -274,8 +308,8 @@ export function renderTeamPillHtml(team, aliasByConvId = null) {
     : (team.peers && team.peers.length ? team.peers : (Array.isArray(team.members) ? team.members : []));
   const first = peers.length ? resolvePeerLabel(peers[0], aliasByConvId, team) : '';
   const extra = peers.length > 1 ? ' +' + (peers.length - 1) : '';
-  const col = teamColor(team.color_index);
-  return '<span class="team-pill" style="color:' + col + ';background:' + col + '1a">⚡ '
+  const vars = teamColorVars(team.color_index);
+  return '<span class="team-pill" style="color:' + vars.color + ';background:' + vars.bg + '">⚡ '
     + escapeHtml(first || ('×' + team.member_count)) + escapeHtml(extra) + '</span>';
 }
 
@@ -316,8 +350,8 @@ export function renderRolePillInnerHtml(role) {
   if (!text) return '';
   const hasLock = role.enforcement === 'guard_write';
   const hasExtra = !!role.has_extra_constraints;
-  return '<span class="role-pill-text">' + escapeHtml(text) + '</span>'
-    + (hasLock ? '<span class="role-pill-lock" aria-hidden="true" title="写代码硬拦截">🔒</span>' : '')
+  return (hasLock ? '<span class="role-pill-lock" aria-hidden="true" title="写代码硬拦截">🔒</span>' : '')
+    + '<span class="role-pill-text">' + escapeHtml(text) + '</span>'
     + (hasExtra ? '<span class="role-pill-extra" aria-hidden="true" title="含临时附加约束"></span>' : '');
 }
 
