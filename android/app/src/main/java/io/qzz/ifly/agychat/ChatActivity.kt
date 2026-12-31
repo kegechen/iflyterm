@@ -9,6 +9,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
@@ -20,6 +21,8 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -7677,13 +7680,19 @@ class ChatMessageAdapter(
                     }
                     val actionHint = buildActionHint(isDownloaded, isStaleUpdate)
 
+                    val isNight = (ctx.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                        Configuration.UI_MODE_NIGHT_YES
+                    val pausedTextColor = if (isNight) {
+                        ContextCompat.getColor(ctx, R.color.status_amber)
+                    } else {
+                        Color.parseColor("#B45309")
+                    }
+
                     var cardProgressDrawable: RoundedProgressCardDrawable? = null
                     val card = LinearLayout(ctx).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = android.view.Gravity.CENTER_VERTICAL
                         if (isDownloading || isPaused) {
-                            val isNight = (ctx.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-                                Configuration.UI_MODE_NIGHT_YES
                             val baseColor = ContextCompat.getColor(ctx, R.color.bg_card_tool)
                             val borderBase = ContextCompat.getColor(ctx, R.color.border_subtle)
                             val toneColor = ContextCompat.getColor(
@@ -7692,9 +7701,9 @@ class ChatMessageAdapter(
                             )
                             val fillAlpha = when {
                                 isPaused && isNight -> 52
-                                isPaused -> 34
+                                isPaused -> 46
                                 isNight -> 58
-                                else -> 38
+                                else -> 46
                             }
                             val strokeAlpha = if (isNight) 96 else 80
                             val fillColor = ColorUtils.compositeColors(
@@ -7714,7 +7723,13 @@ class ChatMessageAdapter(
                                 initialProgress = taskProgressFraction
                             )
                             cardProgressDrawable = drawable
-                            background = drawable
+                            val rippleColor = ColorUtils.setAlphaComponent(toneColor, if (isNight) 44 else 32)
+                            val rippleMask = GradientDrawable().apply {
+                                shape = GradientDrawable.RECTANGLE
+                                cornerRadius = 12f * dp
+                                setColor(Color.WHITE)
+                            }
+                            background = RippleDrawable(ColorStateList.valueOf(rippleColor), drawable, rippleMask)
                         } else {
                             setBackgroundResource(R.drawable.bg_tool_card)
                         }
@@ -7772,15 +7787,17 @@ class ChatMessageAdapter(
                         }
                         textSize = 11.5f
                         setTextColor(
-                            ContextCompat.getColor(
-                                ctx,
-                                when {
-                                    isStaleUpdate || isPaused -> R.color.status_amber
-                                    isDownloaded -> R.color.status_green
-                                    else -> R.color.text_muted
-                                }
-                            )
+                            when {
+                                isPaused -> pausedTextColor
+                                isDownloading -> ContextCompat.getColor(ctx, R.color.text_secondary)
+                                isStaleUpdate -> ContextCompat.getColor(ctx, R.color.status_amber)
+                                isDownloaded -> ContextCompat.getColor(ctx, R.color.status_green)
+                                else -> ContextCompat.getColor(ctx, R.color.text_muted)
+                            }
                         )
+                        if (isDownloading || isPaused) {
+                            fontFeatureSettings = "tnum"
+                        }
                         maxLines = 1
                         ellipsize = android.text.TextUtils.TruncateAt.END
                         setPadding(0, (2 * dp).toInt(), 0, 0)
@@ -7896,7 +7913,7 @@ class ChatMessageAdapter(
                     if (isDownloaded || isStaleUpdate || isDownloading || isPaused || canPreview) {
                         val pillLabel = when {
                             isDownloading -> if (taskProgressPct >= 0) "$taskProgressPct%" else "下载中"
-                            isPaused -> if (taskProgressPct >= 0) "$taskProgressPct%" else "继续"
+                            isPaused -> if (taskProgressPct >= 0) "\u25B8 $taskProgressPct%" else "继续"
                             isStaleUpdate && canPreview -> if (isAudioOrVideo) "播放" else "预览"
                             isStaleUpdate -> "下载"
                             isDownloaded && isApk -> "安装"
@@ -7905,7 +7922,8 @@ class ChatMessageAdapter(
                             else -> "预览"
                         }
                         val pillColor = when {
-                            isStaleUpdate || isPaused -> ContextCompat.getColor(ctx, R.color.status_amber)
+                            isPaused -> pausedTextColor
+                            isStaleUpdate -> ContextCompat.getColor(ctx, R.color.status_amber)
                             isDownloaded -> ContextCompat.getColor(ctx, R.color.status_green)
                             else -> ContextCompat.getColor(ctx, R.color.accent_blue)
                         }
@@ -7914,7 +7932,30 @@ class ChatMessageAdapter(
                             textSize = 11.5f
                             setTypeface(typeface, android.graphics.Typeface.BOLD)
                             setTextColor(pillColor)
-                            setBackgroundResource(R.drawable.bg_pill)
+                            if (isDownloading || isPaused) {
+                                val toneColor = ContextCompat.getColor(
+                                    ctx,
+                                    if (isPaused) R.color.status_amber else R.color.accent_blue
+                                )
+                                val surfaceBg = ContextCompat.getColor(
+                                    ctx,
+                                    if (isNight) R.color.bg_root else R.color.bg_surface
+                                )
+                                val pillStroke = ColorUtils.setAlphaComponent(toneColor, if (isNight) 110 else 96)
+                                val pillShape = GradientDrawable().apply {
+                                    shape = GradientDrawable.RECTANGLE
+                                    cornerRadius = 20f * dp
+                                    setColor(surfaceBg)
+                                    setStroke((1 * dp).toInt().coerceAtLeast(1), pillStroke)
+                                }
+                                val pillRipple = ColorUtils.setAlphaComponent(toneColor, if (isNight) 48 else 36)
+                                background = RippleDrawable(ColorStateList.valueOf(pillRipple), pillShape, null)
+                                gravity = android.view.Gravity.CENTER
+                                minWidth = (52 * dp).toInt()
+                                fontFeatureSettings = "tnum"
+                            } else {
+                                setBackgroundResource(R.drawable.bg_pill)
+                            }
                             setPadding((10 * dp).toInt(), (5 * dp).toInt(), (10 * dp).toInt(), (5 * dp).toInt())
                             when {
                                 isStaleUpdate || isPaused -> setOnClickListener { onRefClick(ref) }
@@ -8040,7 +8081,7 @@ class ChatMessageAdapter(
                                         val frac = (liveDl.toFloat() / liveTotal.toFloat()).coerceIn(0f, 1f)
                                         val pct = ((liveDl * 100L) / liveTotal).toInt().coerceIn(0, 100)
                                         cardProgressDrawable?.setProgressFraction(frac)
-                                        actionPillView?.text = "$pct%"
+                                        actionPillView?.text = if (isPaused) "\u25B8 $pct%" else "$pct%"
                                     }
                                 } else if (!apkInspected && !isDownloading && !isPaused) {
                                     val hintNow = buildActionHint(isDownloaded, isStaleUpdate)
