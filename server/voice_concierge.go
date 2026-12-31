@@ -2146,6 +2146,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 				return
 			}
 			execSnap := pendingSnap
+			execSnap.TargetStateReason = strings.TrimSpace(liveTab.StateReason)
 			if vc.isSessionAgySubagentMode(execSnap.VoiceSessionID) && strings.EqualFold(liveTab.Provider, "agy") {
 				execSnap.Prompt = voiceAgyCallModeDelegationPrefix + execSnap.Prompt
 			}
@@ -3036,6 +3037,7 @@ func (vc *voiceConciergeManager) handleDispatchConfirm(w http.ResponseWriter, r 
 
 	// Plan B call-mode rule: when an agy session is in active voice subagent mode, instruct
 	// the main session to delegate heavy work to a worker subagent so the main session stays responsive.
+	snapshot.TargetStateReason = strings.TrimSpace(liveTab.StateReason)
 	if vc.isSessionAgySubagentMode(snapshot.VoiceSessionID) && strings.EqualFold(liveTab.Provider, "agy") {
 		snapshot.Prompt = voiceAgyCallModeDelegationPrefix + snapshot.Prompt
 	}
@@ -3205,6 +3207,36 @@ func (vc *voiceConciergeManager) handleDispatchCancel(w http.ResponseWriter, r *
 	})
 }
 
+// isBlockingModalNeedsReview fails CLOSED: only free-text decision reasons ("", 方案拍板)
+// with no active auth prompt return false (deliver directly). Interactive modals including
+// 计划审批 (ExitPlanMode), 权限审批, 目录信任, 凭据/OAuth 认证, 问题选择, and any unknown reason
+// return true so voice prompts enqueue safely instead of colliding with modal TUIs.
+func isBlockingModalNeedsReview(mgr *agyManager, wtPID uint32, stateReason string) bool {
+	if mgr != nil && mgr.authPrompts != nil && wtPID != 0 && mgr.authPrompts.GetForWT(wtPID) != nil {
+		return true
+	}
+	switch strings.TrimSpace(stateReason) {
+	case "", reasonDecisionPending:
+		return false
+	default:
+		return true
+	}
+}
+
+func shouldQueueVoiceDispatch(mgr *agyManager, wtPID uint32, liveState, stateReason string, enqueueIfBusy bool) bool {
+	if !enqueueIfBusy {
+		return false
+	}
+	st := normalizeVoiceFiveState(liveState)
+	if st == stateRunning {
+		return true
+	}
+	if st == stateNeedsReview {
+		return isBlockingModalNeedsReview(mgr, wtPID, stateReason)
+	}
+	return false
+}
+
 func (vc *voiceConciergeManager) executeConfirmedDispatch(
 	ctx context.Context,
 	d voicePendingDispatch,
@@ -3221,7 +3253,7 @@ func (vc *voiceConciergeManager) executeConfirmedDispatch(
 	if vc.mgr == nil {
 		return "", errors.New("agy manager unavailable")
 	}
-	if enqueueIfBusy && (liveState == stateRunning || liveState == stateNeedsReview) && vc.mgr.queues != nil {
+	if vc.mgr.queues != nil && shouldQueueVoiceDispatch(vc.mgr, d.TargetWTPID, liveState, d.TargetStateReason, enqueueIfBusy) {
 		// Use unique DispatchID (not VoiceSessionID) so consecutive queued dispatches in the
 		// same voice call are never swallowed by clientID idempotency deduplication (P0-1).
 		if _, _, err := vc.mgr.queues.Enqueue(d.TargetConvID, d.TargetWTPID, d.Prompt, "voice:"+d.DispatchID); err != nil {
@@ -3974,16 +4006,17 @@ func (vc *voiceConciergeManager) toolProposeDispatchWithPolicy(
 	downgradeReason := ""
 	if isUserConfirmedSendContext(ctx) {
 		snap := voicePendingDispatch{
-			DispatchID:     dispatchID,
-			VoiceSessionID: voiceSessionID,
-			TargetWTPID:    tab.WTPID,
-			TargetConvID:   tab.ConversationID,
-			TargetTitle:    truncateRunes(tab.Title, 80),
-			TargetCwd:      canonCwd,
-			TargetState:    runState,
-			Prompt:         prompt,
-			Summary:        summaryClean,
-			Consumed:       true,
+			DispatchID:        dispatchID,
+			VoiceSessionID:    voiceSessionID,
+			TargetWTPID:       tab.WTPID,
+			TargetConvID:      tab.ConversationID,
+			TargetTitle:       truncateRunes(tab.Title, 80),
+			TargetCwd:         canonCwd,
+			TargetState:       runState,
+			TargetStateReason: strings.TrimSpace(tab.StateReason),
+			Prompt:            prompt,
+			Summary:           summaryClean,
+			Consumed:          true,
 		}
 		if vc.isSessionAgySubagentMode(voiceSessionID) && strings.EqualFold(tab.Provider, "agy") {
 			snap.Prompt = voiceAgyCallModeDelegationPrefix + snap.Prompt
@@ -4030,16 +4063,17 @@ func (vc *voiceConciergeManager) toolProposeDispatchWithPolicy(
 	if readOnlyQuery {
 		if safeOK, reason := isSafeReadOnlyVoiceDispatch(prompt, summaryClean); safeOK {
 			snap := voicePendingDispatch{
-				DispatchID:     dispatchID,
-				VoiceSessionID: voiceSessionID,
-				TargetWTPID:    tab.WTPID,
-				TargetConvID:   tab.ConversationID,
-				TargetTitle:    truncateRunes(tab.Title, 80),
-				TargetCwd:      canonCwd,
-				TargetState:    runState,
-				Prompt:         voiceReadOnlyFastDispatchHeader + prompt,
-				Summary:        summaryClean,
-				Consumed:       true,
+				DispatchID:        dispatchID,
+				VoiceSessionID:    voiceSessionID,
+				TargetWTPID:       tab.WTPID,
+				TargetConvID:      tab.ConversationID,
+				TargetTitle:       truncateRunes(tab.Title, 80),
+				TargetCwd:         canonCwd,
+				TargetState:       runState,
+				TargetStateReason: strings.TrimSpace(tab.StateReason),
+				Prompt:            voiceReadOnlyFastDispatchHeader + prompt,
+				Summary:           summaryClean,
+				Consumed:          true,
 			}
 			dispCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			deliveryMode, derr := vc.executeConfirmedDispatch(dispCtx, snap, runState, true)
@@ -5527,7 +5561,7 @@ func (vc *voiceConciergeManager) handleDirectMainVoiceChat(
 		http.Error(w, "主会话直通模式需要绑定具体会话（focus_wt_pid）", http.StatusBadRequest)
 		return
 	}
-	tab, ok := vc.findTabByPID(focusWTPID)
+	tab, ok := vc.findTabByPIDFresh(focusWTPID)
 	if !ok {
 		span.MarkRouteDone(voiceEngineDirectMain, "主会话直通", "direct_main")
 		span.MarkError("route", "tab_not_found")
@@ -5576,11 +5610,13 @@ func (vc *voiceConciergeManager) handleDirectMainVoiceChat(
 	deliveryMode, err := vc.executeConfirmedDispatch(
 		sendCtx,
 		voicePendingDispatch{
-			DispatchID:     dispatchID,
-			VoiceSessionID: sid,
-			TargetWTPID:    tab.WTPID,
-			TargetConvID:   tab.ConversationID,
-			Prompt:         framedPrompt,
+			DispatchID:        dispatchID,
+			VoiceSessionID:    sid,
+			TargetWTPID:       tab.WTPID,
+			TargetConvID:      tab.ConversationID,
+			TargetState:       runState,
+			TargetStateReason: strings.TrimSpace(tab.StateReason),
+			Prompt:            framedPrompt,
 		},
 		runState,
 		true,
@@ -6004,7 +6040,7 @@ func (vc *voiceConciergeManager) computeFocusContextSnapshotJSON(focusWTPID uint
 }
 
 func (vc *voiceConciergeManager) ensureAndBootstrapSubagentBridge(sid string, focusWTPID uint32, mode, assistantName string) bool {
-	tab, ok := vc.findTabByPID(focusWTPID)
+	tab, ok := vc.findTabByPIDFresh(focusWTPID)
 	if !ok || !strings.EqualFold(tab.Provider, "agy") {
 		return false
 	}
@@ -6068,11 +6104,13 @@ func (vc *voiceConciergeManager) ensureAndBootstrapSubagentBridge(sid string, fo
 	}
 	prompt := buildAgySubagentBootstrapPrompt(sid, assistantName, mode, exePath)
 	dispatchSnap := voicePendingDispatch{
-		DispatchID:     "bridge_boot_" + sid,
-		VoiceSessionID: sid,
-		TargetWTPID:    focusWTPID,
-		TargetConvID:   tab.ConversationID,
-		Prompt:         prompt,
+		DispatchID:        "bridge_boot_" + sid,
+		VoiceSessionID:    sid,
+		TargetWTPID:       focusWTPID,
+		TargetConvID:      tab.ConversationID,
+		TargetState:       tab.RunState,
+		TargetStateReason: strings.TrimSpace(tab.StateReason),
+		Prompt:            prompt,
 	}
 	liveState := tab.RunState
 	go func() {

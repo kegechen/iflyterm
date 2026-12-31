@@ -1117,3 +1117,75 @@ func TestVoiceRegressionInCallMemoryCancelConfirmAndRedaction(t *testing.T) {
 		t.Fatalf("expected RAM in-call memory freed after hangup, still got: %s", got)
 	}
 }
+
+// TestVoiceRegressionNeedsReviewDecisionDispatchesDirectly verifies that when the main session
+// is in stateNeedsReview ("待拍板") waiting for a text decision (方案拍板 / 计划审批 / empty reason),
+// voice dispatch delivers directly instead of deadlocking in the server queue (which only auto-drains
+// on stateIdle), while stateRunning and blocking terminal modals (权限审批 / auth prompt) still enqueue safely.
+func TestVoiceRegressionNeedsReviewDecisionDispatchesDirectly(t *testing.T) {
+	mgr := newAgyManager()
+	mgr.queues = newAgyQueueStore(filepath.Join(t.TempDir(), "queues.json"))
+	mgr.authPrompts = newAuthPromptManager(nil)
+
+	// 1) Normal "待拍板" free-text decision (方案拍板 / "") must NOT enqueue -> direct send!
+	for _, reason := range []string{"", reasonDecisionPending} {
+		if shouldQueueVoiceDispatch(mgr, 22388, stateNeedsReview, reason, true) {
+			t.Fatalf("needs_review with text-decision reason %q must dispatch directly, not enqueue", reason)
+		}
+	}
+	// 2) stateIdle / stateWaiting / stateError must NOT enqueue.
+	for _, st := range []string{stateIdle, stateWaiting, stateError} {
+		if shouldQueueVoiceDispatch(mgr, 22388, st, "", true) {
+			t.Fatalf("state %q must dispatch directly", st)
+		}
+	}
+	// 3) stateRunning, ExitPlanMode (计划审批), blocking modals, and unknown reasons MUST fail-closed (enqueue).
+	if !shouldQueueVoiceDispatch(mgr, 22388, stateRunning, "", true) {
+		t.Fatalf("stateRunning must enqueue when enqueueIfBusy=true")
+	}
+	for _, modalReason := range []string{
+		reasonPlanReview, reasonDirTrust, reasonPermissionReview, reasonCredentialAuth,
+		reasonOAuthAuth, reasonAuthConfirm, reasonQuestionSelect, "未知弹窗状态",
+	} {
+		if !shouldQueueVoiceDispatch(mgr, 22388, stateNeedsReview, modalReason, true) {
+			t.Fatalf("blocking/unknown modal needs_review (%q) must fail-closed and enqueue safely", modalReason)
+		}
+	}
+	// 4) Live pending auth prompt on wtPID forces queueing even if stateReason is empty.
+	mgr.authPrompts.OpenBrokerEvent(22388, PendingAuthPrompt{
+		WTPID: 22388,
+		Kind:  "pty_secret",
+	})
+	if !shouldQueueVoiceDispatch(mgr, 22388, stateNeedsReview, "", true) {
+		t.Fatalf("active pending auth prompt must force queueing")
+	}
+	mgr.authPrompts.ClearBrokerEvent(22388)
+
+	// 5) Real executeConfirmedDispatch check: stateNeedsReview (方案拍板) must NOT enqueue into mgr.queues.
+	vc := newVoiceConciergeManager(VoiceConfig{}, mgr, nil)
+	vc.skipIPCheckForTest = true
+	_, _ = vc.executeConfirmedDispatch(context.Background(), voicePendingDispatch{
+		DispatchID:        "disp-nr-1",
+		VoiceSessionID:    "vs-nr-1",
+		TargetWTPID:       999999, // non-existent broker PID so direct send fails fast without real PTY I/O
+		TargetConvID:      "conv-nr-1",
+		TargetState:       stateNeedsReview,
+		TargetStateReason: reasonDecisionPending,
+		Prompt:            "按方案一直接动手",
+	}, stateNeedsReview, true)
+	if q := mgr.queues.List("conv-nr-1", 999999); len(q) != 0 {
+		t.Fatalf("expected 方案拍板 dispatch NOT queued into server queue, got %d queued items", len(q))
+	}
+	// Contrast: stateRunning DOES enqueue into mgr.queues cleanly.
+	mode, err := vc.executeConfirmedDispatch(context.Background(), voicePendingDispatch{
+		DispatchID:     "disp-run-1",
+		VoiceSessionID: "vs-nr-1",
+		TargetWTPID:    999999,
+		TargetConvID:   "conv-nr-1",
+		TargetState:    stateRunning,
+		Prompt:         "等当前任务跑完后补单测",
+	}, stateRunning, true)
+	if err != nil || mode != "queued" || len(mgr.queues.List("conv-nr-1", 999999)) != 1 {
+		t.Fatalf("expected stateRunning queued, got mode=%q err=%v qlen=%d", mode, err, len(mgr.queues.List("conv-nr-1", 999999)))
+	}
+}
