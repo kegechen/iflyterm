@@ -28,6 +28,18 @@ const (
 	// ALPN is the dedicated TLS 1.3 ALPN identifier for iFlyTerm P2P QUIC sessions.
 	ALPN = "tailterm-p2p/1"
 
+	// FedALPN is the physically isolated TLS 1.3 ALPN identifier for cross-host federation P2P QUIC sessions.
+	FedALPN = "iflyterm-fed-p2p/1"
+
+	// FedSignalPath is the in-band E2EE HTTP path used over Federation Relay to exchange P2P candidates.
+	FedSignalPath = "/_iflyterm/fed/p2p/negotiate"
+
+	// FedPingPath is the 1-RTT HTTP/1.1 probe path executed over the newly established Federation QUIC link.
+	FedPingPath = "/_iflyterm/fed/p2p/ping"
+
+	// FedSignalHost is the internal Host header required on all in-band Federation P2P signaling/probe requests.
+	FedSignalHost = "fed-p2p-signal.iflyterm.internal"
+
 	// MaxNegotiateBodyBytes caps the JSON signaling payload size.
 	MaxNegotiateBodyBytes = 4096
 
@@ -383,10 +395,21 @@ func DecodePunchSecret(s string) ([]byte, error) {
 	return raw, nil
 }
 
-// ValidateNegotiateRequest validates required signaling fields on a NegotiateRequest.
+// ValidateNegotiateRequest validates required signaling fields on a NegotiateRequest
+// using the default mobile-to-PC P2P ALPN.
 func ValidateNegotiateRequest(req *NegotiateRequest) error {
+	return ValidateNegotiateRequestWithALPN(req, ALPN)
+}
+
+// ValidateNegotiateRequestWithALPN validates required signaling fields on a NegotiateRequest
+// against an explicit expected ALPN (e.g. ALPN or FedALPN).
+func ValidateNegotiateRequestWithALPN(req *NegotiateRequest, expectedALPN string) error {
 	if req == nil {
 		return errors.New("p2p: nil negotiate request")
+	}
+	expectedALPN = strings.TrimSpace(expectedALPN)
+	if expectedALPN == "" {
+		return errors.New("p2p: expected alpn is required")
 	}
 	if req.ProtoVer != ProtoVersion {
 		return fmt.Errorf("p2p: unsupported proto_ver %d", req.ProtoVer)
@@ -397,7 +420,7 @@ func ValidateNegotiateRequest(req *NegotiateRequest) error {
 	if !IsLowerHex(req.PunchSecret, 64) {
 		return errors.New("p2p: invalid punch_secret")
 	}
-	if req.ALPN != ALPN {
+	if req.ALPN != expectedALPN {
 		return fmt.Errorf("p2p: unsupported alpn %q", req.ALPN)
 	}
 	if req.Mode == "" {

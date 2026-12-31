@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"time"
 
@@ -90,24 +91,40 @@ func VerifyPeerSPKI(expectedFPHex string) func(rawCerts [][]byte, verifiedChains
 	}
 }
 
-func verifyQUICConnectionState(cs tls.ConnectionState) error {
-	if cs.Version != tls.VersionTLS13 {
-		return fmt.Errorf("p2p: unexpected TLS version 0x%x", cs.Version)
+func verifyQUICConnectionStateWithALPN(expectedALPN string) func(tls.ConnectionState) error {
+	return func(cs tls.ConnectionState) error {
+		if cs.Version != tls.VersionTLS13 {
+			return fmt.Errorf("p2p: unexpected TLS version 0x%x", cs.Version)
+		}
+		if cs.DidResume {
+			return errors.New("p2p: TLS session resumption forbidden")
+		}
+		if expectedALPN == "" || cs.NegotiatedProtocol != expectedALPN {
+			return fmt.Errorf("p2p: unexpected ALPN %q (want %q)", cs.NegotiatedProtocol, expectedALPN)
+		}
+		return nil
 	}
-	if cs.DidResume {
-		return errors.New("p2p: TLS session resumption forbidden")
-	}
-	if cs.NegotiatedProtocol != ALPN {
-		return fmt.Errorf("p2p: unexpected ALPN %q (want %q)", cs.NegotiatedProtocol, ALPN)
-	}
-	return nil
 }
 
-// BuildServerTLSConfig creates a strict TLS 1.3 mTLS server config for QUIC.
+func verifyQUICConnectionState(cs tls.ConnectionState) error {
+	return verifyQUICConnectionStateWithALPN(ALPN)(cs)
+}
+
+// BuildServerTLSConfig creates a strict TLS 1.3 mTLS server config for QUIC using the default ALPN.
 // verifyPeer is required so unauthenticated clients are rejected fail-closed.
 func BuildServerTLSConfig(cert tls.Certificate, verifyPeer func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error) (*tls.Config, error) {
+	return BuildServerTLSConfigWithALPN(cert, ALPN, verifyPeer)
+}
+
+// BuildServerTLSConfigWithALPN creates a strict TLS 1.3 mTLS server config for QUIC pinned to expectedALPN.
+// verifyPeer is required so unauthenticated clients are rejected fail-closed.
+func BuildServerTLSConfigWithALPN(cert tls.Certificate, expectedALPN string, verifyPeer func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error) (*tls.Config, error) {
 	if len(cert.Certificate) == 0 || cert.PrivateKey == nil {
 		return nil, errors.New("p2p: server certificate and private key are required")
+	}
+	expectedALPN = strings.TrimSpace(expectedALPN)
+	if expectedALPN == "" {
+		return nil, errors.New("p2p: server expectedALPN is required")
 	}
 	if verifyPeer == nil {
 		return nil, errors.New("p2p: server verifyPeer callback is required")
@@ -116,18 +133,28 @@ func BuildServerTLSConfig(cert tls.Certificate, verifyPeer func(rawCerts [][]byt
 		Certificates:           []tls.Certificate{cert},
 		ClientAuth:             tls.RequireAnyClientCert,
 		MinVersion:             tls.VersionTLS13,
-		NextProtos:             []string{ALPN},
+		NextProtos:             []string{expectedALPN},
 		SessionTicketsDisabled: true,
 		VerifyPeerCertificate:  verifyPeer,
-		VerifyConnection:       verifyQUICConnectionState,
+		VerifyConnection:       verifyQUICConnectionStateWithALPN(expectedALPN),
 	}, nil
 }
 
-// BuildClientTLSConfig creates a strict TLS 1.3 mTLS client config for QUIC.
+// BuildClientTLSConfig creates a strict TLS 1.3 mTLS client config for QUIC using the default ALPN.
 // Standard CA verification is replaced by the mandatory verifyPeer SPKI pinning callback.
 func BuildClientTLSConfig(cert tls.Certificate, verifyPeer func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error) (*tls.Config, error) {
+	return BuildClientTLSConfigWithALPN(cert, ALPN, verifyPeer)
+}
+
+// BuildClientTLSConfigWithALPN creates a strict TLS 1.3 mTLS client config for QUIC pinned to expectedALPN.
+// Standard CA verification is replaced by the mandatory verifyPeer SPKI pinning callback.
+func BuildClientTLSConfigWithALPN(cert tls.Certificate, expectedALPN string, verifyPeer func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error) (*tls.Config, error) {
 	if len(cert.Certificate) == 0 || cert.PrivateKey == nil {
 		return nil, errors.New("p2p: client certificate and private key are required")
+	}
+	expectedALPN = strings.TrimSpace(expectedALPN)
+	if expectedALPN == "" {
+		return nil, errors.New("p2p: client expectedALPN is required")
 	}
 	if verifyPeer == nil {
 		return nil, errors.New("p2p: client verifyPeer callback is required")
@@ -136,11 +163,11 @@ func BuildClientTLSConfig(cert tls.Certificate, verifyPeer func(rawCerts [][]byt
 		Certificates:           []tls.Certificate{cert},
 		InsecureSkipVerify:     true, // Self-signed Ed25519 cert authenticated strictly by verifyPeer.
 		MinVersion:             tls.VersionTLS13,
-		NextProtos:             []string{ALPN},
+		NextProtos:             []string{expectedALPN},
 		SessionTicketsDisabled: true,
 		ClientSessionCache:     nil,
 		VerifyPeerCertificate:  verifyPeer,
-		VerifyConnection:       verifyQUICConnectionState,
+		VerifyConnection:       verifyQUICConnectionStateWithALPN(expectedALPN),
 	}, nil
 }
 

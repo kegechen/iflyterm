@@ -1128,3 +1128,138 @@ func TestDemuxEnqueueFullDropsWithoutBlocking(t *testing.T) {
 		t.Fatalf("expected DroppedFull > 0 when PunchChan is full, stats=%+v", demux.Stats())
 	}
 }
+
+func TestParameterizedALPNValidationAndCrossALPNRejection(t *testing.T) {
+	attemptID, err := GenerateAttemptID()
+	if err != nil {
+		t.Fatalf("GenerateAttemptID: %v", err)
+	}
+	secret, err := GeneratePunchSecret()
+	if err != nil {
+		t.Fatalf("GeneratePunchSecret: %v", err)
+	}
+
+	// 1. ValidateNegotiateRequestWithALPN strictly pins expectedALPN.
+	fedReq := &NegotiateRequest{
+		ProtoVer:    ProtoVersion,
+		AttemptID:   attemptID,
+		PunchSecret: secret,
+		ALPN:        FedALPN,
+		Mode:        ModeAuto,
+	}
+	if err := ValidateNegotiateRequestWithALPN(fedReq, FedALPN); err != nil {
+		t.Fatalf("FedALPN negotiate request should pass: %v", err)
+	}
+	if err := ValidateNegotiateRequest(fedReq); err == nil {
+		t.Fatal("mobile ValidateNegotiateRequest must reject FedALPN")
+	}
+	if err := ValidateNegotiateRequestWithALPN(fedReq, ""); err == nil {
+		t.Fatal("empty expectedALPN must fail closed")
+	}
+	mobileReq := *fedReq
+	mobileReq.ALPN = ALPN
+	if err := ValidateNegotiateRequestWithALPN(&mobileReq, FedALPN); err == nil {
+		t.Fatal("ValidateNegotiateRequestWithALPN(FedALPN) must reject mobile ALPN")
+	}
+
+	// 2. QUIC TLS handshake: FedALPN client <-> FedALPN server succeeds,
+	//    while FedALPN client <-> mobile ALPN server (and vice versa) MUST fail!
+	srvCert, srvFP := mustGenerateEd25519Cert(t, "fed-server")
+	cliCert, cliFP := mustGenerateEd25519Cert(t, "fed-client")
+
+	if _, err := BuildServerTLSConfigWithALPN(srvCert, "", VerifyPeerSPKI(cliFP)); err == nil {
+		t.Fatal("BuildServerTLSConfigWithALPN must reject empty ALPN")
+	}
+	if _, err := BuildClientTLSConfigWithALPN(cliCert, "", VerifyPeerSPKI(srvFP)); err == nil {
+		t.Fatal("BuildClientTLSConfigWithALPN must reject empty ALPN")
+	}
+
+	fedSrvTLS, err := BuildServerTLSConfigWithALPN(srvCert, FedALPN, VerifyPeerSPKI(cliFP))
+	if err != nil {
+		t.Fatalf("BuildServerTLSConfigWithALPN: %v", err)
+	}
+	fedCliTLS, err := BuildClientTLSConfigWithALPN(cliCert, FedALPN, VerifyPeerSPKI(srvFP))
+	if err != nil {
+		t.Fatalf("BuildClientTLSConfigWithALPN: %v", err)
+	}
+	mobileSrvTLS, err := BuildServerTLSConfig(srvCert, VerifyPeerSPKI(cliFP))
+	if err != nil {
+		t.Fatalf("BuildServerTLSConfig: %v", err)
+	}
+
+	// 2a. Matching FedALPN succeeds.
+	srvUDP1, _ := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	cliUDP1, _ := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	srvDemux1 := NewDemuxPacketConn(srvUDP1)
+	defer srvDemux1.Close()
+	cliDemux1 := NewDemuxPacketConn(cliUDP1)
+	defer cliDemux1.Close()
+	srvDemux1.AllowPeer(cliDemux1.LocalAddr().(*net.UDPAddr))
+	cliDemux1.AllowPeer(srvDemux1.LocalAddr().(*net.UDPAddr))
+
+	srvTr1 := &quic.Transport{Conn: srvDemux1}
+	defer srvTr1.Close()
+	qLn1, err := srvTr1.Listen(fedSrvTLS, NewQUICConfig())
+	if err != nil {
+		t.Fatalf("fed quic listen: %v", err)
+	}
+	defer qLn1.Close()
+
+	accCh := make(chan *quic.Conn, 1)
+	go func() {
+		if c, err := qLn1.Accept(context.Background()); err == nil {
+			accCh <- c
+		}
+	}()
+
+	cliTr1 := &quic.Transport{Conn: cliDemux1}
+	defer cliTr1.Close()
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel1()
+	cliQ1, err := cliTr1.Dial(ctx1, srvDemux1.LocalAddr().(*net.UDPAddr), fedCliTLS, NewQUICConfig())
+	if err != nil {
+		t.Fatalf("FedALPN QUIC dial failed: %v", err)
+	}
+	if got := cliQ1.ConnectionState().TLS.NegotiatedProtocol; got != FedALPN {
+		cliQ1.CloseWithError(0, "bad alpn")
+		t.Fatalf("unexpected negotiated ALPN: got %q want %q", got, FedALPN)
+	}
+	select {
+	case sc := <-accCh:
+		sc.CloseWithError(0, "done")
+	case <-time.After(2 * time.Second):
+		cliQ1.CloseWithError(0, "timeout")
+		t.Fatal("server did not accept FedALPN QUIC connection")
+	}
+	cliQ1.CloseWithError(0, "done")
+
+	// 2b. Cross-ALPN attack: FedALPN client dialing mobile ALPN server MUST fail.
+	srvUDP2, _ := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	cliUDP2, _ := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	srvDemux2 := NewDemuxPacketConn(srvUDP2)
+	defer srvDemux2.Close()
+	cliDemux2 := NewDemuxPacketConn(cliUDP2)
+	defer cliDemux2.Close()
+	srvDemux2.AllowPeer(cliDemux2.LocalAddr().(*net.UDPAddr))
+	cliDemux2.AllowPeer(srvDemux2.LocalAddr().(*net.UDPAddr))
+
+	srvTr2 := &quic.Transport{Conn: srvDemux2}
+	defer srvTr2.Close()
+	qLn2, err := srvTr2.Listen(mobileSrvTLS, NewQUICConfig())
+	if err != nil {
+		t.Fatalf("mobile quic listen: %v", err)
+	}
+	defer qLn2.Close()
+	go func() {
+		_, _ = qLn2.Accept(context.Background())
+	}()
+
+	cliTr2 := &quic.Transport{Conn: cliDemux2}
+	defer cliTr2.Close()
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel2()
+	if c, err := cliTr2.Dial(ctx2, srvDemux2.LocalAddr().(*net.UDPAddr), fedCliTLS, NewQUICConfig()); err == nil {
+		c.CloseWithError(0, "unexpected")
+		t.Fatal("cross-ALPN handshake (FedALPN -> mobile ALPN) MUST fail")
+	}
+}
