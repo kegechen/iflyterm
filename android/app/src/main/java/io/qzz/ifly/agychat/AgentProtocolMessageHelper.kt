@@ -662,6 +662,20 @@ object AgentProtocolParser {
             rawText = input.text
         )
     }
+
+    private val PATH_LINE_SUFFIX_RE = Regex(":\\d+(?:-\\d+)?$")
+    private val WIN_ABS_PATH_RE = Regex("^[A-Za-z]:[/\\\\].+")
+
+    /**
+     * Distinguishes absolute filesystem paths (file preview/download) from repo-relative paths (copy).
+     */
+    fun isAbsoluteClickablePath(rawPath: String): Boolean {
+        val clean = PATH_LINE_SUFFIX_RE.replace(rawPath.trim(), "")
+        if (clean.isEmpty()) return false
+        return clean.startsWith("file://", ignoreCase = true) ||
+            WIN_ABS_PATH_RE.matches(clean) ||
+            (clean.startsWith("/") && !clean.startsWith("//"))
+    }
 }
 
 // --- Pure-JVM User Message Navigation Calculator (shared by RecyclerView dock) ---
@@ -767,6 +781,16 @@ object ChatUserNavLogic {
         return canPrev to canNext
     }
 
+    fun computeEffectiveBoundaryState(
+        userIndices: List<Int>,
+        anchorPos: Int,
+        canScrollUp: Boolean,
+        canScrollDown: Boolean
+    ): Pair<Boolean, Boolean> {
+        val (canPrev, canNext) = computeBoundaryState(userIndices, anchorPos)
+        return (canPrev && canScrollUp) to (canNext && canScrollDown)
+    }
+
     fun formatJumpBadge(ordinal: Int, total: Int): String {
         if (total <= 0) return ""
         val clamped = ordinal.coerceIn(1, total)
@@ -811,12 +835,14 @@ object AgentProtocolCardViewHelper {
             clipToOutline = true
         }
 
-        // --- Single-line 44dp header (with independent opaque mask RippleDrawable) ---
+        // --- Collapsible 44dp header (adaptive two-row layout on <420dp screens so title never crushes) ---
+        val isCompactWidth = context.resources.configuration.screenWidthDp < 420
+        val headerPadV = ((if (isCompactWidth) 8 else 7) * dp).toInt()
         val headerRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
+            orientation = if (isCompactWidth) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = (44 * dp).toInt()
-            setPadding((12 * dp).toInt(), (7 * dp).toInt(), (10 * dp).toInt(), (7 * dp).toInt())
+            setPadding((12 * dp).toInt(), headerPadV, (10 * dp).toInt(), headerPadV)
             isClickable = true
             isFocusable = true
             background = createCardHeaderRipple(isDark, 12f * dp)
@@ -827,12 +853,6 @@ object AgentProtocolCardViewHelper {
             imageTintList = ColorStateList.valueOf(palette.accentBar)
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
-        headerRow.addView(
-            iconView,
-            LinearLayout.LayoutParams((15 * dp).toInt(), (15 * dp).toInt()).apply {
-                marginEnd = (7 * dp).toInt()
-            }
-        )
 
         val titleTv = TextView(context).apply {
             text = parsed.title
@@ -842,57 +862,117 @@ object AgentProtocolCardViewHelper {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
-        headerRow.addView(
-            titleTv,
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = (6 * dp).toInt()
-            }
-        )
 
-        // Compact right metadata cluster: REQ-ID pill + single verdict/status pill + chevron
+        // Compact metadata cluster: REQ-ID pill + single verdict/status pill + chevron (all strictly single-line)
         val reqPill = TextView(context).apply {
             text = parsed.reqId
             textSize = 10.5f
             typeface = Typeface.MONOSPACE
             fontFeatureSettings = "tnum"
             setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            maxWidth = ((if (isCompactWidth) 180 else 136) * dp).toInt()
             background = GradientDrawable().apply {
                 cornerRadius = 6f * dp
                 setColor(ContextCompat.getColor(context, R.color.bg_badge))
             }
             setPadding((6 * dp).toInt(), (2 * dp).toInt(), (6 * dp).toInt(), (2 * dp).toInt())
         }
-        headerRow.addView(
-            reqPill,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                marginEnd = (5 * dp).toInt()
-            }
-        )
 
         val badgePill = TextView(context).apply {
             text = parsed.badgeLabel
             textSize = 10.5f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(palette.badgeFg)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             background = GradientDrawable().apply {
                 cornerRadius = 999f * dp
                 setColor(palette.badgeBg)
             }
             setPadding((7 * dp).toInt(), (2 * dp).toInt(), (7 * dp).toInt(), (2 * dp).toInt())
         }
-        headerRow.addView(
-            badgePill,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                marginEnd = (5 * dp).toInt()
-            }
-        )
 
         val chevronTv = TextView(context).apply {
             text = if (expanded) "收起 ▴\uFE0E" else "展开 ▾\uFE0E"
             textSize = 11f
             setTextColor(ContextCompat.getColor(context, R.color.text_muted))
+            maxLines = 1
         }
-        headerRow.addView(chevronTv)
+
+        if (isCompactWidth) {
+            val topLine = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            topLine.addView(
+                iconView,
+                LinearLayout.LayoutParams((15 * dp).toInt(), (15 * dp).toInt()).apply {
+                    marginEnd = (7 * dp).toInt()
+                }
+            )
+            topLine.addView(
+                titleTv,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = (6 * dp).toInt()
+                }
+            )
+            topLine.addView(
+                chevronTv,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            )
+
+            val metaLine = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding((22 * dp).toInt(), 0, 0, 0)
+            }
+            metaLine.addView(
+                reqPill,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = (6 * dp).toInt()
+                }
+            )
+            metaLine.addView(
+                badgePill,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            )
+
+            headerRow.addView(topLine, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            headerRow.addView(
+                metaLine,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = (4 * dp).toInt()
+                }
+            )
+        } else {
+            headerRow.addView(
+                iconView,
+                LinearLayout.LayoutParams((15 * dp).toInt(), (15 * dp).toInt()).apply {
+                    marginEnd = (7 * dp).toInt()
+                }
+            )
+            headerRow.addView(
+                titleTv,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = (6 * dp).toInt()
+                }
+            )
+            headerRow.addView(
+                reqPill,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = (5 * dp).toInt()
+                }
+            )
+            headerRow.addView(
+                badgePill,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = (5 * dp).toInt()
+                }
+            )
+            headerRow.addView(chevronTv)
+        }
         cardRoot.addView(headerRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         // --- Expandable structured body ---
@@ -956,7 +1036,7 @@ object AgentProtocolCardViewHelper {
                             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                         )
                         val itemCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-                        appendTokensColumn(context, dp, itemCol, item.tokens, onPathClick)
+                        appendTokensColumn(context, dp, isDark, itemCol, item.tokens, onPathClick)
                         row.addView(itemCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
                         innerContent.addView(row)
                     }
@@ -966,21 +1046,23 @@ object AgentProtocolCardViewHelper {
                         orientation = LinearLayout.VERTICAL
                         setPadding(0, (2 * dp).toInt(), 0, (4 * dp).toInt())
                     }
-                    appendTokensColumn(context, dp, pCol, block.tokens, onPathClick)
+                    appendTokensColumn(context, dp, isDark, pCol, block.tokens, onPathClick)
                     innerContent.addView(pCol)
                 }
             }
         }
 
-        // Collapsible technical footnotes
+        // Collapsible technical footnotes (44dp touch height + opaque-mask rounded RippleDrawable)
         if (parsed.hasFootnotes) {
             var fnExpanded = false
             val fnToggle = TextView(context).apply {
                 text = "${parsed.footnoteSummary} ▸\uFE0E"
                 textSize = 11f
                 setTextColor(ContextCompat.getColor(context, R.color.text_muted))
-                minimumHeight = (36 * dp).toInt()
+                minimumHeight = (44 * dp).toInt()
                 gravity = Gravity.CENTER_VERTICAL
+                background = createCardHeaderRipple(isDark, 8f * dp)
+                setPadding((4 * dp).toInt(), (6 * dp).toInt(), (4 * dp).toInt(), (6 * dp).toInt())
                 isClickable = true
                 isFocusable = true
             }
@@ -1006,7 +1088,7 @@ object AgentProtocolCardViewHelper {
         }
         bodyContainer.addView(innerContent)
 
-        // Footer toolbar (44dp touch targets for "复制原文" and "收起")
+        // Footer toolbar (44dp touch targets + opaque-mask rounded RippleDrawable for "复制原文" and "收起")
         val footerRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
@@ -1018,7 +1100,8 @@ object AgentProtocolCardViewHelper {
             setTextColor(ContextCompat.getColor(context, R.color.accent_blue_text))
             gravity = Gravity.CENTER
             minimumHeight = (44 * dp).toInt()
-            setPadding((10 * dp).toInt(), 0, (10 * dp).toInt(), 0)
+            background = createCardHeaderRipple(isDark, 8f * dp)
+            setPadding((10 * dp).toInt(), (6 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt())
             isClickable = true
             isFocusable = true
             setOnClickListener {
@@ -1037,7 +1120,8 @@ object AgentProtocolCardViewHelper {
             setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
             gravity = Gravity.CENTER
             minimumHeight = (44 * dp).toInt()
-            setPadding((10 * dp).toInt(), 0, (10 * dp).toInt(), 0)
+            background = createCardHeaderRipple(isDark, 8f * dp)
+            setPadding((10 * dp).toInt(), (6 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt())
             isClickable = true
             isFocusable = true
         }
@@ -1072,6 +1156,7 @@ object AgentProtocolCardViewHelper {
     private fun appendTokensColumn(
         context: Context,
         dp: Float,
+        isDark: Boolean,
         parent: LinearLayout,
         tokens: List<AgentInlineToken>,
         onPathClick: ((String) -> Unit)?
@@ -1099,6 +1184,7 @@ object AgentProtocolCardViewHelper {
             })
         }
         for (pt in pathTokens) {
+            val isAbsPath = AgentProtocolParser.isAbsoluteClickablePath(pt.path)
             val pill = TextView(context).apply {
                 text = pt.display
                 textSize = 11.5f
@@ -1106,15 +1192,17 @@ object AgentProtocolCardViewHelper {
                 setTextColor(ContextCompat.getColor(context, R.color.accent_blue_text))
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.MIDDLE
-                background = GradientDrawable().apply {
-                    cornerRadius = 6f * dp
-                    setColor(ContextCompat.getColor(context, R.color.bg_alias_chip))
-                    setStroke(max(1, dp.roundToInt()), ContextCompat.getColor(context, R.color.border_alias_chip))
-                }
+                background = createTintedPillRipple(
+                    isDark = isDark,
+                    fillColor = ContextCompat.getColor(context, R.color.bg_alias_chip),
+                    strokeColor = ContextCompat.getColor(context, R.color.border_alias_chip),
+                    strokeWidthPx = max(1, dp.roundToInt()),
+                    radiusPx = 6f * dp
+                )
                 setPadding((8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
                 isClickable = true
                 isFocusable = true
-                contentDescription = "点击复制路径 ${pt.path}"
+                contentDescription = if (isAbsPath) "打开文件 ${pt.path}" else "复制路径 ${pt.path}"
                 setOnClickListener {
                     if (onPathClick != null) {
                         onPathClick(pt.path)
@@ -1132,6 +1220,28 @@ object AgentProtocolCardViewHelper {
                 }
             )
         }
+    }
+
+    private fun createTintedPillRipple(
+        isDark: Boolean,
+        fillColor: Int,
+        strokeColor: Int,
+        strokeWidthPx: Int,
+        radiusPx: Float
+    ): RippleDrawable {
+        val content = GradientDrawable().apply {
+            cornerRadius = radiusPx
+            setColor(fillColor)
+            setStroke(strokeWidthPx, strokeColor)
+        }
+        val mask = GradientDrawable().apply {
+            cornerRadius = radiusPx
+            setColor(Color.WHITE)
+        }
+        val rippleColor = ColorStateList.valueOf(
+            if (isDark) Color.argb(42, 255, 255, 255) else Color.argb(26, 37, 99, 235)
+        )
+        return RippleDrawable(rippleColor, content, mask)
     }
 
     private fun createCardHeaderRipple(isDark: Boolean, radiusPx: Float): RippleDrawable {

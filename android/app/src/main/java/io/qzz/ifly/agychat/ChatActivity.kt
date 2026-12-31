@@ -9238,19 +9238,27 @@ class ChatMessageAdapter(
         }
     }
 
-    private fun parseProtocolItem(item: AgyChatItem, ctx: AgentProtocolParseContext): ParsedAgentProtocolMessage? {
-        if (!item.role.equals("user", ignoreCase = true)) return null
-        val q = ChatQuoteHelper.extractAll(item.content)
-        val inboundFed = FedUiHelper.parseInboundFedMessage(q.bodyText)
+    private fun parseProtocolText(
+        role: String,
+        rawContent: String,
+        ctx: AgentProtocolParseContext
+    ): ParsedAgentProtocolMessage? {
+        if (!role.equals("user", ignoreCase = true)) return null
+        val prefix = ChatQuoteHelper.parseUserMessagePrefix(rawContent)
+        val (imagePaths, rawBodyText) = ChatImageHelper.extractUserImageRefs(prefix.remainingText)
+        val inboundFed = FedUiHelper.parseInboundFedMessage(rawBodyText)
         val input = AgentProtocolMessageInput(
-            role = item.role,
-            text = q.bodyText,
-            isVoice = q.isVoice,
-            hasImages = q.imagePaths.isNotEmpty() || q.localPaths.isNotEmpty(),
-            hasQuote = q.quote != null || inboundFed != null
+            role = role,
+            text = rawBodyText,
+            isVoice = prefix.isVoice,
+            hasImages = imagePaths.isNotEmpty() || prefix.localPaths.isNotEmpty(),
+            hasQuote = prefix.quote != null || inboundFed != null
         )
         return AgentProtocolParser.parse(input, ctx)
     }
+
+    private fun parseProtocolItem(item: AgyChatItem, ctx: AgentProtocolParseContext): ParsedAgentProtocolMessage? =
+        parseProtocolText(item.role, item.content, ctx)
 
     fun computeRealUserAdapterPositions(): List<Int> {
         val out = ArrayList<Int>()
@@ -9267,15 +9275,7 @@ class ChatMessageAdapter(
         val optOffset = headerOffset + displayRows.size
         for (j in optimistic.indices) {
             val opt = optimistic[j]
-            val q = ChatQuoteHelper.extractAll(opt.text)
-            val input = AgentProtocolMessageInput(
-                role = "user",
-                text = q.bodyText,
-                isVoice = q.isVoice,
-                hasImages = q.imagePaths.isNotEmpty() || q.localPaths.isNotEmpty(),
-                hasQuote = q.quote != null || FedUiHelper.parseInboundFedMessage(q.bodyText) != null
-            )
-            if (AgentProtocolParser.parse(input, ctx) == null) {
+            if (parseProtocolText("user", opt.text, ctx) == null) {
                 out.add(optOffset + j)
             }
         }

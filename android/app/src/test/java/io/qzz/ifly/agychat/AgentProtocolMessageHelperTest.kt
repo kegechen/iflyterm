@@ -249,4 +249,73 @@ class AgentProtocolMessageHelperTest {
         assertEquals(ChatNavDockSide.LEFT, ChatNavDockSide.fromPref("left"))
         assertEquals(ChatNavDockSide.RIGHT, ChatNavDockSide.LEFT.flipped())
     }
+
+    @Test
+    fun effectiveBoundaryState_disablesNextAtBottomAndPrevAtTop() {
+        val userIndices = listOf(0, 3, 5)
+        // Last turn shorter than viewport: anchorPos=3 < last(5), but RecyclerView already at bottom (canScrollDown=false)
+        val atBottom = ChatUserNavLogic.computeEffectiveBoundaryState(
+            userIndices = userIndices,
+            anchorPos = 3,
+            canScrollUp = true,
+            canScrollDown = false
+        )
+        assertTrue(atBottom.first)
+        assertFalse(atBottom.second)
+
+        // At top (canScrollUp=false)
+        val atTop = ChatUserNavLogic.computeEffectiveBoundaryState(
+            userIndices = userIndices,
+            anchorPos = 3,
+            canScrollUp = false,
+            canScrollDown = true
+        )
+        assertFalse(atTop.first)
+        assertTrue(atTop.second)
+
+        // Middle of scrollable list
+        val inMiddle = ChatUserNavLogic.computeEffectiveBoundaryState(
+            userIndices = userIndices,
+            anchorPos = 3,
+            canScrollUp = true,
+            canScrollDown = true
+        )
+        assertTrue(inMiddle.first)
+        assertTrue(inMiddle.second)
+    }
+
+    @Test
+    fun isAbsoluteClickablePath_distinguishesAbsoluteAndRelativePaths() {
+        assertTrue(AgentProtocolParser.isAbsoluteClickablePath("D:\\src\\iflyterm\\server\\web.go:42"))
+        assertTrue(AgentProtocolParser.isAbsoluteClickablePath("C:/work/demo/app.kt:10-20"))
+        assertTrue(AgentProtocolParser.isAbsoluteClickablePath("/home/user/project/main.go:8"))
+        assertTrue(AgentProtocolParser.isAbsoluteClickablePath("file:///tmp/test.txt"))
+        assertFalse(AgentProtocolParser.isAbsoluteClickablePath("server/assets/web/app.js:42"))
+        assertFalse(AgentProtocolParser.isAbsoluteClickablePath("android/app/src/MainActivity.kt"))
+        assertFalse(AgentProtocolParser.isAbsoluteClickablePath("//unc-like/path"))
+    }
+
+    @Test
+    fun parseUserMessagePrefix_preservesTrailingAliasMappingFooterForProtocolCard() {
+        val raw = "[DONE REQ-3e11-339] 验收完成 PASS\n[iFlyTerm 别名映射: @老A => #3e11 (wt_pid=36860); @UI => #1827 (wt_pid=7368)]"
+        val prefix = ChatQuoteHelper.parseUserMessagePrefix(raw)
+        val (imgs, rawBody) = ChatImageHelper.extractUserImageRefs(prefix.remainingText)
+        assertTrue(imgs.isEmpty())
+        assertTrue(rawBody.contains("[iFlyTerm 别名映射:"))
+
+        val parsed = AgentProtocolParser.parse(
+            AgentProtocolMessageInput(
+                role = "user",
+                text = rawBody,
+                isVoice = prefix.isVoice,
+                hasImages = imgs.isNotEmpty() || prefix.localPaths.isNotEmpty(),
+                hasQuote = prefix.quote != null
+            ),
+            AgentProtocolParseContext(selfShortCode = "3e11")
+        )
+        assertNotNull(parsed)
+        assertTrue(parsed!!.hasFootnotes)
+        assertEquals("技术附注：别名映射 (2)", parsed.footnoteSummary)
+        assertEquals("@UI", parsed.senderAlias)
+    }
 }

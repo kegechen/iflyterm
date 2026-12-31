@@ -223,6 +223,7 @@ class ChatFloatingNavDockHelper(
         dockColumn = SwipeInterceptDockColumn(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
+            minimumWidth = (48 * dp).toInt()
             clipChildren = false
             clipToPadding = false
         }
@@ -352,6 +353,8 @@ class ChatFloatingNavDockHelper(
         refreshVisibilityAndBounds()
     }
 
+    private var dockHasVisibleControls = false
+
     fun getDockSide(): ChatNavDockSide = dockSide
 
     /**
@@ -362,6 +365,9 @@ class ChatFloatingNavDockHelper(
         if (disposed) return
         realUserIndices = positions
         refreshVisibilityAndBounds()
+        recyclerView.post {
+            if (!disposed) refreshVisibilityAndBounds()
+        }
     }
 
     fun refreshVisibilityAndBounds() {
@@ -378,11 +384,22 @@ class ChatFloatingNavDockHelper(
             syncJumpBadgeBottomMargin()
         }
 
+        val anyVisibleNow = showUserNav || nextBottomVis == View.VISIBLE
+        if (!dockHasVisibleControls && anyVisibleNow) {
+            scheduleIdleFade()
+        }
+        dockHasVisibleControls = anyVisibleNow
+
         if (showUserNav) {
             val anchorPos = computeAnchorAdapterPosition()
-            val (canPrev, canNext) = ChatUserNavLogic.computeBoundaryState(realUserIndices, anchorPos)
-            setNavButtonEnabled(btnUserPrev, canPrev)
-            setNavButtonEnabled(btnUserNext, canNext)
+            val (effectiveCanPrev, effectiveCanNext) = ChatUserNavLogic.computeEffectiveBoundaryState(
+                userIndices = realUserIndices,
+                anchorPos = anchorPos,
+                canScrollUp = canScrollUp,
+                canScrollDown = canScrollDown
+            )
+            setNavButtonEnabled(btnUserPrev, effectiveCanPrev)
+            setNavButtonEnabled(btnUserNext, effectiveCanNext)
         }
     }
 
@@ -458,9 +475,15 @@ class ChatFloatingNavDockHelper(
 
         val accent = ContextCompat.getColor(context, R.color.accent_blue)
         val originalFg = targetView.foreground
+        val r16 = 16f * dp
+        val r4 = 4f * dp
         val outlineDrawable = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = 14f * dp
+            if (targetView.id == R.id.boxUserBubble) {
+                cornerRadii = floatArrayOf(r16, r16, r16, r16, r4, r4, r16, r16)
+            } else {
+                cornerRadius = 14f * dp
+            }
             setColor(Color.TRANSPARENT)
             setStroke((2 * dp).roundToInt(), accent)
         }
@@ -539,6 +562,12 @@ class ChatFloatingNavDockHelper(
     }
 
     private fun performUserJump(direction: Int) {
+        val canScrollUp = recyclerView.canScrollVertically(-1)
+        val canScrollDown = recyclerView.canScrollVertically(1)
+        if ((direction < 0 && !canScrollUp) || (direction > 0 && !canScrollDown)) {
+            refreshVisibilityAndBounds()
+            return
+        }
         val anchorPos = computeAnchorAdapterPosition()
         val jump = ChatUserNavLogic.resolveJumpTarget(realUserIndices, anchorPos, direction)
         if (!jump.found) {
