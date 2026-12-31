@@ -168,7 +168,7 @@ func (vc *voiceConciergeManager) handleVoiceEvents(w http.ResponseWriter, r *htt
 	s, ok := vc.sessions[sid]
 	if !ok {
 		vc.mu.Unlock()
-		http.Error(w, "voice session not found", http.StatusNotFound)
+		writeVoiceJSONError(w, http.StatusNotFound, "voice_session_not_found", "voice session not found", nil)
 		return
 	}
 	s.TargetWTPID = focusPID
@@ -306,6 +306,11 @@ func (vc *voiceConciergeManager) handleVoiceEvents(w http.ResponseWriter, r *htt
 	}
 	defer stopFocusFlushTimer()
 
+	isPublicWeb := false
+	if ra, ok := RelayAuthFromContext(r.Context()); ok && (ra.IsWebGateway() || ra.Transport == RelayTransportWeb) {
+		isPublicWeb = true
+	}
+
 	pushFocusState := func(forceFlush bool) bool {
 		if forceFlush && pendingFocusEv != nil && pendingFocusSig != lastFocusSig {
 			if watchCtx.Err() != nil || !sw.writeEvent("focus_state", pendingFocusEv) {
@@ -317,7 +322,7 @@ func (vc *voiceConciergeManager) handleVoiceEvents(w http.ResponseWriter, r *htt
 			pendingFocusSig = ""
 			return true
 		}
-		ev, sig := vc.buildFocusStateEvent(focusPID)
+		ev, sig := vc.buildFocusStateEventForContext(focusPID, isPublicWeb)
 		if ev == nil || sig == "" || sig == lastFocusSig {
 			return watchCtx.Err() == nil
 		}
@@ -836,6 +841,19 @@ func (vc *voiceConciergeManager) callUpstreamTextOnly(
 	cfgNow VoiceConfig,
 	messages []voiceMessage,
 ) (string, error) {
+	return vc.callUpstreamTextOnlyWithOpts(ctx, cfgNow, messages, 240, 0.3)
+}
+
+func (vc *voiceConciergeManager) callUpstreamTextOnlyWithOpts(
+	ctx context.Context,
+	cfgNow VoiceConfig,
+	messages []voiceMessage,
+	maxTokens int,
+	temperature float64,
+) (string, error) {
+	if maxTokens <= 0 {
+		maxTokens = 240
+	}
 	isLocalHTTP := strings.HasPrefix(strings.ToLower(strings.TrimSpace(cfgNow.APIBase)), "http://")
 	reqCtx := context.WithValue(ctx, voiceLocalHTTPKey{}, isLocalHTTP)
 	if strings.EqualFold(cfgNow.APIFormat, "anthropic") {
@@ -849,11 +867,12 @@ func (vc *voiceConciergeManager) callUpstreamTextOnly(
 			}
 		}
 		payload := map[string]any{
-			"model":      cfgNow.Model,
-			"max_tokens": 240,
-			"system":     sysPrompt,
-			"messages":   anthMsgs,
-			"stream":     false,
+			"model":       cfgNow.Model,
+			"max_tokens":  maxTokens,
+			"temperature": temperature,
+			"system":      sysPrompt,
+			"messages":    anthMsgs,
+			"stream":      false,
 		}
 		bodyBytes, err := json.Marshal(payload)
 		if err != nil {
@@ -882,7 +901,7 @@ func (vc *voiceConciergeManager) callUpstreamTextOnly(
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return "", fmt.Errorf("anthropic summary HTTP %d", resp.StatusCode)
 		}
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
 		var doc struct {
 			Content []struct {
 				Type string `json:"type"`
@@ -901,13 +920,13 @@ func (vc *voiceConciergeManager) callUpstreamTextOnly(
 		return strings.TrimSpace(sb.String()), nil
 	}
 
-	// OpenAI-compatible SSE stream with ZERO tools exposed.
+	// OpenAI-compatible SSE stream (with JSON fallback) and ZERO tools exposed.
 	payload := map[string]any{
 		"model":       cfgNow.Model,
 		"messages":    messages,
 		"stream":      true,
-		"max_tokens":  240,
-		"temperature": 0.3,
+		"max_tokens":  maxTokens,
+		"temperature": temperature,
 	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
@@ -930,6 +949,23 @@ func (vc *voiceConciergeManager) callUpstreamTextOnly(
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return "", fmt.Errorf("summary upstream HTTP %d", resp.StatusCode)
+	}
+	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+		var doc struct {
+			Choices []struct {
+				Message struct {
+					Content string `json:"content"`
+				} `json:"message"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			return "", err
+		}
+		if len(doc.Choices) > 0 {
+			return strings.TrimSpace(doc.Choices[0].Message.Content), nil
+		}
+		return "", nil
 	}
 	var out strings.Builder
 	scanner := bufio.NewScanner(io.LimitReader(resp.Body, 512*1024))

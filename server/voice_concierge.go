@@ -95,13 +95,17 @@ type VoiceCLIFlags struct {
 }
 
 type voiceFileConfig struct {
-	Mode      string `json:"mode,omitempty"` // "auto" | "external"
-	APIBase   string `json:"api_base,omitempty"`
-	Model     string `json:"model,omitempty"`
-	APIKey    string `json:"api_key,omitempty"`
-	APIFormat string `json:"api_format,omitempty"` // "openai" | "anthropic"
-	NoKey     bool   `json:"no_key,omitempty"`
-	Provider  string `json:"provider,omitempty"`
+	Mode       string `json:"mode,omitempty"` // "auto" | "external"
+	APIBase    string `json:"api_base,omitempty"`
+	Model      string `json:"model,omitempty"`
+	APIKey     string `json:"api_key,omitempty"`
+	APIFormat  string `json:"api_format,omitempty"` // "openai" | "anthropic"
+	NoKey      bool   `json:"no_key,omitempty"`
+	Provider   string `json:"provider,omitempty"`
+	STTMode    string `json:"stt_mode,omitempty"`     // "" | "disabled" | "openai_compatible"
+	STTAPIBase string `json:"stt_api_base,omitempty"` // optional; falls back to api_base if empty
+	STTModel   string `json:"stt_model,omitempty"`    // default "whisper-1"
+	STTAPIKey  string `json:"stt_api_key,omitempty"`  // empty reuses api_key ONLY when same origin
 }
 
 // VoiceConfig is the resolved, validated runtime configuration for voice concierge.
@@ -117,6 +121,10 @@ type VoiceConfig struct {
 	Provider         string
 	APIKey           string
 	NoKey            bool
+	STTMode          string
+	STTAPIBase       string
+	STTModel         string
+	STTAPIKey        string
 }
 
 func isAgentImportedProvider(provider string) bool {
@@ -231,6 +239,28 @@ func loadVoiceConfig(flags VoiceCLIFlags, getenv func(string) string) (VoiceConf
 		explicitExternal = true
 	}
 
+	sttMode := strings.ToLower(strings.TrimSpace(fileCfg.STTMode))
+	if v := strings.ToLower(strings.TrimSpace(getenv("IFLYTERM_VOICE_STT_MODE"))); v != "" {
+		sttMode = v
+	}
+	sttAPIBase := strings.TrimRight(strings.TrimSpace(fileCfg.STTAPIBase), "/")
+	if v := strings.TrimRight(strings.TrimSpace(getenv("IFLYTERM_VOICE_STT_API_BASE")), "/"); v != "" {
+		sttAPIBase = v
+	}
+	sttModel := strings.TrimSpace(fileCfg.STTModel)
+	if v := strings.TrimSpace(getenv("IFLYTERM_VOICE_STT_MODEL")); v != "" {
+		sttModel = v
+	}
+	sttAPIKey := strings.TrimSpace(fileCfg.STTAPIKey)
+	if v := strings.TrimSpace(getenv("IFLYTERM_VOICE_STT_API_KEY")); v != "" {
+		sttAPIKey = v
+	}
+	if sttMode == "openai_compatible" && sttAPIBase != "" {
+		if _, serr := validateVoiceBaseURL(sttAPIBase, true); serr != nil {
+			return VoiceConfig{}, fmt.Errorf("无效的 stt_api_base: %w", serr)
+		}
+	}
+
 	resolvedMode := "auto"
 	if explicitExternal {
 		resolvedMode = "external"
@@ -243,6 +273,10 @@ func loadVoiceConfig(flags VoiceCLIFlags, getenv func(string) string) (VoiceConf
 			Mode:             resolvedMode,
 			ExternalOverride: explicitExternal,
 			Model:            model,
+			STTMode:          sttMode,
+			STTAPIBase:       sttAPIBase,
+			STTModel:         sttModel,
+			STTAPIKey:        sttAPIKey,
 		}, nil
 	}
 
@@ -267,6 +301,10 @@ func loadVoiceConfig(flags VoiceCLIFlags, getenv func(string) string) (VoiceConf
 		Provider:         fileCfg.Provider,
 		APIKey:           apiKey,
 		NoKey:            noKey,
+		STTMode:          sttMode,
+		STTAPIBase:       sttAPIBase,
+		STTModel:         sttModel,
+		STTAPIKey:        sttAPIKey,
 	}, nil
 }
 
@@ -1073,6 +1111,8 @@ type voiceSession struct {
 	LastAssistantMsgAt       time.Time
 	LastDispatchResolvedAt   time.Time
 	PendingDraftReplace      *voicePendingDraftReplace
+	PendingVoiceQuestion     *voicePendingQuestion
+	PendingVoiceAuth         *voicePendingAuth
 	WatermarkSeeded          bool
 	WatermarkWTPID           uint32
 	LastNotifiedReplyKey     string
@@ -1133,27 +1173,33 @@ type voiceConciergeManager struct {
 	draftUndoByKey     map[string]voiceDraftUndoSnapshot
 	turnCache          map[string]*voiceTurnCacheEntry
 	directMainInFlight map[string]chan struct{}
-	rateTimestamps     []time.Time
-	blockedLoopPorts   map[uint16]bool
-	sem                 chan struct{}
-	analystSem          chan struct{}
-	analysisCancels     map[string]map[string]context.CancelFunc
-	activeAnalysisByPID map[uint32]string
-	analysisTimeout     time.Duration
-	nowFn               func() time.Time
-	pingInterval       time.Duration
-	pushPollInterval   time.Duration
-	focusStateThrottle time.Duration
-	habitsPath         string
-	habitsMu           sync.Mutex
-	memoryPath         string
-	memoryMu           sync.Mutex
-	profilePath        string
-	profileMu          sync.Mutex
-	configPath         string
-	configMu           sync.Mutex
-	perf               *voicePerfStore
-	skipIPCheckForTest bool
+	rateTimestamps       []time.Time
+	polishRateTimestamps []time.Time
+	sttRateTimestamps    []time.Time
+	blockedLoopPorts     map[uint16]bool
+	sem                  chan struct{}
+	polishSem            chan struct{}
+	sttSem               chan struct{}
+	analystSem           chan struct{}
+	analysisCancels      map[string]map[string]context.CancelFunc
+	activeAnalysisByPID  map[uint32]string
+	analysisTimeout      time.Duration
+	polishTimeout        time.Duration
+	sttTimeout           time.Duration
+	nowFn                func() time.Time
+	pingInterval         time.Duration
+	pushPollInterval     time.Duration
+	focusStateThrottle   time.Duration
+	habitsPath           string
+	habitsMu             sync.Mutex
+	memoryPath           string
+	memoryMu             sync.Mutex
+	profilePath          string
+	profileMu            sync.Mutex
+	configPath           string
+	configMu             sync.Mutex
+	perf                 *voicePerfStore
+	skipIPCheckForTest   bool
 
 	tabsCacheMu     sync.Mutex
 	tabsCache       []AgyTabSummary
@@ -1163,14 +1209,21 @@ type voiceConciergeManager struct {
 	focusSnapMu    sync.Mutex
 	focusSnapCache map[uint32]*voiceFocusSnapEntry
 
+	hotwordsCacheMu sync.Mutex
+	hotwordsCache   map[uint32]*voiceHotwordsCacheEntry
+
 	// Testable seams for session/transcript/queue/route lookup.
-	listTabsFn       func() []AgyTabSummary
-	getTranscriptFn  func(convID string) (cachedTranscript, error)
-	getInputDraftFn  func(convID string, wtPID uint32) ServerSessionDraft
-	setInputDraftFn  func(convID string, wtPID uint32, text string) (ServerSessionDraft, error)
+	listTabsFn        func() []AgyTabSummary
+	getTranscriptFn   func(convID string) (cachedTranscript, error)
+	getInputDraftFn   func(convID string, wtPID uint32) ServerSessionDraft
+	setInputDraftFn   func(convID string, wtPID uint32, text string) (ServerSessionDraft, error)
 	dispatchFn        func(ctx context.Context, targetCID string, targetPID uint32, text string, enqueueIfBusy bool, targetState string) (string, error)
 	autoCandidatesFn  func(targetProvider string, fallback VoiceConfig) []voiceRouteCandidate
 	analysisLLMCallFn func(ctx context.Context, messages []voiceMessage) (string, error)
+	answerQuestionFn  func(ctx context.Context, convID string, wtPID uint32, questions []AgyQuestion, answers []agyAnswerItem) error
+	authPromptGetFn   func(wtPID uint32) *PendingAuthPrompt
+	authSubmitFn      func(promptID string, wtPID uint32, optionKey string) (int, error)
+	isActiveFedTurnFn func(wtPID uint32) bool
 }
 
 func newVoiceConciergeManager(
@@ -1179,23 +1232,26 @@ func newVoiceConciergeManager(
 	getCachedTitle func(uint32) string,
 ) *voiceConciergeManager {
 	vc := &voiceConciergeManager{
-		cfg:                cfg,
-		mgr:                mgr,
-		getCachedTitle:     getCachedTitle,
-		tts:                newEdgeTTSService(),
-		autoRoute:          cfg.AutoRoute,
-		sessions:           make(map[string]*voiceSession),
-		dispatches:         make(map[string]*voicePendingDispatch),
-		draftUndoByKey:     make(map[string]voiceDraftUndoSnapshot),
-		turnCache:          make(map[string]*voiceTurnCacheEntry),
-		directMainInFlight: make(map[string]chan struct{}),
-		blockedLoopPorts:   make(map[uint16]bool),
+		cfg:                 cfg,
+		mgr:                 mgr,
+		getCachedTitle:      getCachedTitle,
+		tts:                 newEdgeTTSService(),
+		autoRoute:           cfg.AutoRoute,
+		sessions:            make(map[string]*voiceSession),
+		dispatches:          make(map[string]*voicePendingDispatch),
+		draftUndoByKey:      make(map[string]voiceDraftUndoSnapshot),
+		turnCache:           make(map[string]*voiceTurnCacheEntry),
+		directMainInFlight:  make(map[string]chan struct{}),
+		blockedLoopPorts:    make(map[uint16]bool),
 		sem:                 make(chan struct{}, voiceMaxConcurrency),
+		polishSem:           make(chan struct{}, voicePolishMaxConc),
+		sttSem:              make(chan struct{}, voiceSTTMaxConc),
 		analystSem:          make(chan struct{}, voiceReadOnlyAnalysisMaxConc),
 		analysisCancels:     make(map[string]map[string]context.CancelFunc),
 		activeAnalysisByPID: make(map[uint32]string),
+		hotwordsCache:       make(map[uint32]*voiceHotwordsCacheEntry),
 		nowFn:               time.Now,
-		pingInterval:       voiceSSEPingInterval,
+		pingInterval:        voiceSSEPingInterval,
 	}
 	if mgr != nil && mgr.diag != nil && mgr.diag.voicePerf != nil {
 		vc.perf = mgr.diag.voicePerf
@@ -1206,6 +1262,18 @@ func newVoiceConciergeManager(
 			mgr.drafts.AddOnChangeListener(func(_ string, wtPID uint32) {
 				vc.invalidateFocusSnapshot(wtPID)
 			})
+			mgr.drafts.SetVoiceUndoHooks(
+				func(convID string, wtPID uint32, ttl time.Duration) (string, bool) {
+					snap, ok := vc.consumeDraftUndoSnapshot(convID, wtPID, ttl)
+					if !ok {
+						return "", false
+					}
+					return snap.PreviousText, true
+				},
+				func(convID string, wtPID uint32, restored ServerSessionDraft) {
+					vc.onDraftUndoneFromAPI(convID, wtPID, restored)
+				},
+			)
 		}
 		if mgr.authPrompts != nil {
 			mgr.authPrompts.AddOnChangeListener(func() {
@@ -1440,6 +1508,12 @@ func (vc *voiceConciergeManager) currentConfig() VoiceConfig {
 
 func (vc *voiceConciergeManager) updateConfig(cfg VoiceConfig) {
 	vc.mu.Lock()
+	if cfg.STTMode == "" && cfg.STTAPIBase == "" && cfg.STTModel == "" && cfg.STTAPIKey == "" && vc.cfg.STTMode != "" {
+		cfg.STTMode = vc.cfg.STTMode
+		cfg.STTAPIBase = vc.cfg.STTAPIBase
+		cfg.STTModel = vc.cfg.STTModel
+		cfg.STTAPIKey = vc.cfg.STTAPIKey
+	}
 	vc.cfg = cfg
 	vc.autoRoute = cfg.AutoRoute
 	// Clear cached per-session candidates so updated voice config takes effect on next turn.
@@ -1603,6 +1677,14 @@ func (vc *voiceConciergeManager) registerRoutes(
 			apiBaseDisplay = redactVoiceBaseURL(effective.APIBase)
 		}
 
+		sttCfg, sttErr := vc.resolveSTTConfig(effective)
+		sttEnabled := sttErr == nil && sttCfg.Enabled
+		sttProvider := ""
+		if sttEnabled {
+			sttProvider = sttCfg.Provider
+		}
+		polishEnabled := effective.Enabled && gatewayReachable
+
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -1623,6 +1705,9 @@ func (vc *voiceConciergeManager) registerRoutes(
 			"tts_provider":          "edge_neural",
 			"tts_default_voice":     edgeTTSDefaultVoice,
 			"tts_voices":            voiceTTSAllowedVoices,
+			"stt_enabled":           sttEnabled,
+			"stt_provider":          sttProvider,
+			"polish_enabled":        polishEnabled,
 		})
 	})
 
@@ -1830,6 +1915,12 @@ func (vc *voiceConciergeManager) registerRoutes(
 			}
 			vc.configMu.Lock()
 			fc.Mode = "auto"
+			if curCfg := vc.currentConfig(); curCfg.STTMode != "" {
+				fc.STTMode = curCfg.STTMode
+				fc.STTAPIBase = curCfg.STTAPIBase
+				fc.STTModel = curCfg.STTModel
+				fc.STTAPIKey = curCfg.STTAPIKey
+			}
 			if cfgPath := vc.resolveConfigPath(); cfgPath != "" {
 				if err := saveVoiceConfigFile(cfgPath, fc); err != nil {
 					vc.configMu.Unlock()
@@ -2016,6 +2107,27 @@ func (vc *voiceConciergeManager) registerRoutes(
 			return
 		}
 		vc.handleVoiceMemoryImportHTTP(w, r)
+	})
+
+	mux.HandleFunc("/api/voice/polish", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		vc.handleVoicePolish(w, r)
+	})
+
+	mux.HandleFunc("/api/voice/stt", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		vc.handleVoiceSTT(w, r)
+	})
+
+	mux.HandleFunc("/api/voice/hotwords", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		vc.handleVoiceHotwords(w, r)
 	})
 
 	vc.registerSubagentBridgeRoutes(mux)
@@ -2209,10 +2321,21 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 		turnCtx = context.WithValue(turnCtx, voiceTraceIDContextKey{}, traceID)
 	}
 	turnCtx = withVoiceTurnMeta(turnCtx, req.FocusWTPID, req.Text)
+	if ra, ok := RelayAuthFromContext(r.Context()); ok && (ra.IsWebGateway() || ra.Transport == RelayTransportWeb) {
+		turnCtx = withVoicePublicWebGateway(turnCtx, true)
+	}
 
 	hasPendingReplace := vc.hasActivePendingDraftReplace(req.VoiceSessionID)
 	if hasPendingReplace {
 		vc.clearPendingDraftReplaceIfNotConfirm(req.VoiceSessionID, req.Text)
+	}
+	hasPendingAuth := vc.hasActivePendingVoiceAuth(req.VoiceSessionID)
+	if hasPendingAuth {
+		vc.clearPendingVoiceAuthIfNotConfirm(req.VoiceSessionID, req.Text)
+	}
+	hasPendingQuestion := vc.hasActivePendingVoiceQuestion(req.VoiceSessionID)
+	if hasPendingQuestion {
+		vc.clearPendingVoiceQuestionIfNotConfirm(req.VoiceSessionID, req.Text)
 	}
 
 	// Zero-LLM fast-path: if an unconsumed pending draft is ALREADY waiting for this session
@@ -2220,8 +2343,8 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 	// dispatch it immediately in <50ms without another LLM round-trip or re-confirmation loop.
 	// Once a pending draft is consumed here, ALWAYS conclude the turn deterministically and
 	// NEVER fall through to the LLM with voiceUserConfirmedSendKey=true.
-	// Defense-in-depth (P2-2): never enter Zero-LLM send fast-path when awaiting draft replace confirmation.
-	if !hasPendingReplace && isPendingDraftVoiceConfirm(req.Text) {
+	// Defense-in-depth (P2-2): never enter Zero-LLM send fast-path when awaiting draft replace, auth, or question confirmation.
+	if !hasPendingReplace && !hasPendingAuth && !hasPendingQuestion && isPendingDraftVoiceConfirm(req.Text) {
 		if pendingSnap, ok := vc.consumeLatestActiveDispatchForSession(req.VoiceSessionID, req.FocusWTPID); ok {
 			respondFast := func(spoken string, autoEv *voiceAutoDispatchEvent) {
 				span.MarkFirstToken()
@@ -2316,7 +2439,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 		}
 	}
 
-	userConfirmedSend := !hasPendingReplace &&
+	userConfirmedSend := !hasPendingReplace && !hasPendingAuth && !hasPendingQuestion &&
 		((isExplicitVoiceSendConfirmation(req.Text) && vc.hasPriorVoiceProposalOrDraft(req.VoiceSessionID)) ||
 			(isPendingDraftVoiceConfirm(req.Text) && vc.lastAssistantAskedToSend(req.VoiceSessionID)))
 	if userConfirmedSend {
@@ -2442,8 +2565,11 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			var bridgeDraftUpdatedEv *voiceDraftUpdatedEvent
 			replyText := dedupSpokenRepeats(strings.TrimSpace(reply.Text))
 			hasBridgePropose := strings.TrimSpace(reply.ProposePrompt) != ""
+			bridgeDraftMode := strings.ToLower(strings.TrimSpace(reply.SaveDraftMode))
 			hasBridgeSaveDraft := strings.TrimSpace(reply.SaveDraftText) != "" ||
-				strings.EqualFold(strings.TrimSpace(reply.SaveDraftMode), "replace") ||
+				bridgeDraftMode == "replace" ||
+				bridgeDraftMode == "revise" ||
+				bridgeDraftMode == "undo" ||
 				reply.SaveDraftWTPID > 0 ||
 				strings.TrimSpace(reply.SaveDraftTarget) != ""
 			if hasBridgePropose && hasBridgeSaveDraft {
@@ -2465,8 +2591,15 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 							replyText = "已经帮你存进输入框草稿了，随时可以接着改或让我发。"
 						}
 					}
+				case "draft_undone":
+					bridgeDraftUpdatedEv = saveRes.DraftEvent
+					if replyText == "" || looksLikeAssistantAskedToSend(replyText) {
+						replyText = "已经帮你撤销刚才的草稿改动，恢复到上一版草稿了。"
+					}
 				case "need_replace_confirm":
-					if saveRes.ExistingDraftPreview != "" {
+					if saveRes.ShrinkGuardTriggered {
+						replyText = "修订后的新草稿比原草稿缩短了超过 80%，为防漏掉原有内容已暂停覆盖，你确认要覆盖原草稿吗？"
+					} else if saveRes.ExistingDraftPreview != "" {
 						replyText = fmt.Sprintf("当前输入框里已有草稿，内容大概是「%s」，你想追加在后面，还是直接覆盖？", truncateRunes(saveRes.ExistingDraftPreview, 42))
 					} else {
 						replyText = "当前输入框里已有草稿，你想追加在后面，还是直接覆盖？"
@@ -2994,16 +3127,21 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 		// Fast-path completion for sole save_to_input_draft call: guarantees crisp spoken receipt
 		// without burning a second LLM round-trip and guarantees we never ask "要发吗？".
 		if stepSaveDraftRes != nil && pendingHangup == nil && len(toolCalls) == 1 && toolCalls[0].Function.Name == "save_to_input_draft" &&
-			(stepSaveDraftRes.Status == "draft_saved" || stepSaveDraftRes.Status == "need_replace_confirm") {
+			(stepSaveDraftRes.Status == "draft_saved" || stepSaveDraftRes.Status == "draft_undone" || stepSaveDraftRes.Status == "need_replace_confirm") {
 			var receipt string
-			if stepSaveDraftRes.Status == "draft_saved" {
+			switch stepSaveDraftRes.Status {
+			case "draft_saved":
 				if req.FocusWTPID > 0 && stepSaveDraftRes.TargetWTPID != req.FocusWTPID && stepSaveDraftRes.TargetSpokenName != "" {
 					receipt = fmt.Sprintf("已经帮你存进%s的输入框草稿了，随时可以接着改或让我发。", stepSaveDraftRes.TargetSpokenName)
 				} else {
 					receipt = "已经帮你存进输入框草稿了，随时可以接着改或让我发。"
 				}
-			} else {
-				if stepSaveDraftRes.ExistingDraftPreview != "" {
+			case "draft_undone":
+				receipt = "已经帮你撤销刚才的草稿改动，恢复到上一版草稿了。"
+			default:
+				if stepSaveDraftRes.ShrinkGuardTriggered {
+					receipt = "修订后的新草稿比原草稿缩短了超过 80%，为防漏掉原有内容已暂停覆盖，你确认要覆盖原草稿吗？"
+				} else if stepSaveDraftRes.ExistingDraftPreview != "" {
 					receipt = fmt.Sprintf("当前输入框里已有草稿，内容大概是「%s」，你想追加在后面，还是直接覆盖？", truncateRunes(stepSaveDraftRes.ExistingDraftPreview, 42))
 				} else {
 					receipt = "当前输入框里已有草稿，你想追加在后面，还是直接覆盖？"
@@ -3879,11 +4017,11 @@ func (vc *voiceConciergeManager) executeToolWithTurnState(
 		}
 		return res.OutJSON, nil, nil, nil, nil, &res
 	case "save_to_input_draft":
-		if turnActions.proposesUsed > 0 {
-			return marshalToolJSON(map[string]any{"ok": false, "error": "本轮已调用 propose_dispatch_to_agent，禁止同轮再调用 save_to_input_draft"}), nil, nil, nil, nil, nil
-		}
 		if turnActions.saveDraftsUsed >= voiceMaxSaveDraftPerTurn {
 			return marshalToolJSON(map[string]any{"ok": false, "error": "save_to_input_draft limit reached for this turn (max 1)"}), nil, nil, nil, nil, nil
+		}
+		if turnActions.hasWriteActionUsed() {
+			return marshalToolJSON(map[string]any{"ok": false, "error": "本轮已执行写/确认类工具，禁止同轮再调用其他写/确认工具（单轮至多允许 1 个写/确认动作）"}), nil, nil, nil, nil, nil
 		}
 		var args voiceSaveToInputDraftArgs
 		if err := json.Unmarshal([]byte(rawArgs), &args); err != nil {
@@ -3894,12 +4032,44 @@ func (vc *voiceConciergeManager) executeToolWithTurnState(
 			turnActions.saveDraftsUsed++
 		}
 		return res.OutJSON, nil, nil, nil, &res, nil
-	case "propose_dispatch_to_agent":
-		if turnActions.saveDraftsUsed > 0 {
-			return marshalToolJSON(map[string]any{"error": "本轮已调用 save_to_input_draft，禁止同轮再调用 propose_dispatch_to_agent"}), nil, nil, nil, nil, nil
+	case "answer_session_question":
+		if turnActions.answersUsed >= 1 {
+			return marshalToolJSON(map[string]any{"ok": false, "error": "answer_session_question limit reached for this turn (max 1)"}), nil, nil, nil, nil, nil
 		}
+		if turnActions.hasWriteActionUsed() {
+			return marshalToolJSON(map[string]any{"ok": false, "error": "本轮已执行写/确认类工具，禁止同轮再调用其他写/确认工具（单轮至多允许 1 个写/确认动作）"}), nil, nil, nil, nil, nil
+		}
+		var args voiceAnswerSessionQuestionArgs
+		if err := json.Unmarshal([]byte(rawArgs), &args); err != nil {
+			return marshalToolJSON(map[string]any{"ok": false, "error": "invalid answer_session_question arguments"}), nil, nil, nil, nil, nil
+		}
+		outJSON, counted := vc.executeAnswerSessionQuestion(ctx, voiceSessionID, args)
+		if counted {
+			turnActions.answersUsed++
+		}
+		return outJSON, nil, nil, nil, nil, nil
+	case "approve_session_auth":
+		if turnActions.authsUsed >= 1 {
+			return marshalToolJSON(map[string]any{"ok": false, "error": "approve_session_auth limit reached for this turn (max 1)"}), nil, nil, nil, nil, nil
+		}
+		if turnActions.hasWriteActionUsed() {
+			return marshalToolJSON(map[string]any{"ok": false, "error": "本轮已执行写/确认类工具，禁止同轮再调用其他写/确认工具（单轮至多允许 1 个写/确认动作）"}), nil, nil, nil, nil, nil
+		}
+		var args voiceApproveSessionAuthArgs
+		if err := json.Unmarshal([]byte(rawArgs), &args); err != nil {
+			return marshalToolJSON(map[string]any{"ok": false, "error": "invalid approve_session_auth arguments"}), nil, nil, nil, nil, nil
+		}
+		outJSON, counted := vc.executeApproveSessionAuth(ctx, voiceSessionID, args)
+		if counted {
+			turnActions.authsUsed++
+		}
+		return outJSON, nil, nil, nil, nil, nil
+	case "propose_dispatch_to_agent":
 		if turnActions.proposesUsed >= voiceMaxProposePerTurn {
 			return marshalToolJSON(map[string]any{"error": "propose_dispatch_to_agent limit reached for this turn (max 1)"}), nil, nil, nil, nil, nil
+		}
+		if turnActions.hasWriteActionUsed() {
+			return marshalToolJSON(map[string]any{"error": "本轮已执行写/确认类工具，禁止同轮再调用其他写/确认工具（单轮至多允许 1 个写/确认动作）"}), nil, nil, nil, nil, nil
 		}
 		var args struct {
 			WTPID            uint32 `json:"wt_pid"`
@@ -5150,16 +5320,61 @@ func voiceConciergeToolDefs() []map[string]any {
 			"type": "function",
 			"function": map[string]any{
 				"name":        "save_to_input_draft",
-				"description": "将整理好的思路、大纲或需求沉淀到目标会话的输入框草稿箱（绝不触发 PTY 发送）。已有非空草稿时默认 append 追加，覆盖需用户明确要求或确认；严禁与 propose_dispatch_to_agent 同轮混调；存完后直接告知已存入草稿箱，绝不反问「要发吗」。",
+				"description": "将整理好的思路、大纲或需求沉淀、修订或撤回到目标会话的输入框草稿箱（绝不触发 PTY 发送）。mode 支持 append(默认追加)、replace(覆写，须用户明说或确认)、revise(局部修订现有草稿并自动存撤销快照)、undo(单步撤销最近 10 分钟内改动，text 可留空)；单轮与其它写/确认工具互斥；存完后直接告知结果，绝不反问「要发吗」。",
 				"parameters": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"target_session": map[string]any{"type": "string", "description": "可选，目标会话的精确别名、精确短码或 wt_pid（留空默认当前焦点会话；严禁模糊标题匹配）"},
 						"wt_pid":         map[string]any{"type": "integer", "description": "可选，目标会话的精确 wt_pid"},
-						"text":           map[string]any{"type": "string", "description": "要写入输入框草稿箱的清晰结构化文本（非空、<=4KB、禁 /clear /reset /new）"},
-						"mode":           map[string]any{"type": "string", "enum": []string{"append", "replace"}, "description": "默认 append（已有草稿时追加）；仅用户明确说覆盖/替换/重写或二次确认后才可传 replace"},
+						"text":           map[string]any{"type": "string", "description": "要写入输入框草稿箱的清晰结构化文本（mode=undo 时可留空；其他模式非空、<=4KB、禁 /clear /reset /new）"},
+						"mode":           map[string]any{"type": "string", "enum": []string{"append", "replace", "revise", "undo"}, "description": "默认 append；局部改稿用 revise；撤销上一版草稿用 undo；全量覆写用 replace"},
 					},
-					"required": []string{"text"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "answer_session_question",
+				"description": "受控语音直答目标会话当前挂起的 ask_question 交互式多选题。必须传入从 inspect_session_state/read_session_conversation/focus_state 获取的最新 question_hash 防过期误答；选项须精确匹配候选文本或 1-based 序号；高危词或 custom_text 会触发二阶段口头确认。",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"wt_pid":         map[string]any{"type": "integer", "description": "可选，目标会话精确 wt_pid（留空默认当前焦点会话）"},
+						"target_session": map[string]any{"type": "string", "description": "可选，目标会话精确别名/短码"},
+						"question_hash":  map[string]any{"type": "string", "description": "必填，当前待回答问题的 16 位哈希校验码"},
+						"answers": map[string]any{
+							"type":        "array",
+							"description": "每道题的回答列表",
+							"items": map[string]any{
+								"type": "object",
+								"properties": map[string]any{
+									"question_index":   map[string]any{"type": "integer", "description": "0-based 题目序号"},
+									"selected_options": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "精确选项文本或 1-based 序号"},
+									"custom_text":      map[string]any{"type": "string", "description": "可选，选择 Other 时的自定义文本（<=400字）"},
+								},
+								"required": []string{"question_index"},
+							},
+						},
+					},
+					"required": []string{"question_hash", "answers"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "approve_session_auth",
+				"description": "受控语音处理目标会话挂起的低中危 tui_confirm 权限确认弹窗（两阶段 action_hash 强制防误批；askpass/pty_secret/oauth_handoff 及高危黑名单永不允许批准，高危项仅允许拒绝 exit/cancel；禁止在跨机协作回合或临时公网 Web 会话审批）。",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"wt_pid":         map[string]any{"type": "integer", "description": "可选，目标会话精确 wt_pid（留空默认当前焦点会话）"},
+						"target_session": map[string]any{"type": "string", "description": "可选，目标会话精确别名/短码"},
+						"prompt_id":      map[string]any{"type": "string", "description": "当前待审批弹窗的 prompt_id"},
+						"option_key":     map[string]any{"type": "string", "description": "精确匹配的选项 key（如 trust 或 exit）"},
+					},
+					"required": []string{"prompt_id", "option_key"},
 				},
 			},
 		},
@@ -5406,7 +5621,7 @@ func buildVoiceSystemPrompt(mode string, focusWTPID uint32, id voiceRuntimeIdent
 	b.WriteString("   - 【状态/信息查询】：优先读取下方实时快照中的 main_run_state、busy_breakdown（精准区分主会话忙 vs 子Agent忙/后台任务忙/定时等待/权限认证弹窗）与 queue_status 直接口语答复；需要更多细节时静默调用本地只读工具（list_active_sessions / inspect_session_state / read_session_conversation / read_project_context / read_project_git），直接口语汇总答案，绝不提派单，严禁用聊天记录猜测队列状态；若是跨文件复杂排查或架构权衡，调用 start_readonly_analysis 后台异步只读深析，立刻回执并照常聊天，绝不打断主会话。\n")
 	b.WriteString("   - 【思路梳理/脑暴】：用户还在发散讨论或理思路时，不要急着调用 propose_dispatch_to_agent 催派单；先帮用户提炼不超过 3 个核心要点 + 1 个收敛追问，必要时轻声问一句「要不要先帮你记进草稿箱」。\n")
 	b.WriteString("   - 【零延迟事实纠偏】：仅当用户输入与已注入快照或刚查出的硬事实直接矛盾时（如目标会话指错、其实主会话空闲只是子Agent在跑、或卡在权限/认证弹窗）主动纠偏；严格遵守「1 句事实 + 1 句问询（≤40 字）」模板，严禁长篇说教。\n")
-	b.WriteString("   - 【明确落盘 vs 派单】：用户只想先沉淀思路/大纲/需求到输入框不立刻执行时，调用 save_to_input_draft（已有草稿默认 append，覆盖须用户明说或确认），存完直接回「已经帮你存进输入框草稿了，随时可以接着改或让我发」，绝不反问「要发吗」，且严禁与 propose_dispatch_to_agent 同轮混调；仅当用户确认要改代码执行或本地工具无法完成的远端只读查询时才调用 propose_dispatch_to_agent。\n")
+	b.WriteString("   - 【明确落盘 vs 派单 vs 受控直答/审批】：用户只想先沉淀/追改/撤销思路或需求到输入框不立刻执行时，调用 save_to_input_draft（append/revise/undo/replace），存完直接回「已经帮你存进输入框草稿了，随时可以接着改或让我发」，绝不反问「要发吗」；用户口头回答挂起的 ask_question 多选题时先核对 question_hash 再调 answer_session_question；用户处理低中危 tui_confirm 权限弹窗时调用 approve_session_auth（批准必须按服务端 need_voice_confirm 朗读真实摘要待用户二次确认，绝不私自跳过，密码/高危/跨机/公网一律引导手机操作）；单轮内这四类写/确认动作严格互斥至多执行 1 个；仅当用户确认要改代码执行或本地工具无法完成的远端只读查询时才调用 propose_dispatch_to_agent。\n")
 	b.WriteString("6. 本地只读优先自查 + 派单分级确认规则：\n")
 	b.WriteString("   - 查本地 git 历史/分支/改动、读代码或 grep/找文件、查草稿/队列/子Agent/构建/协作小队，一律由你直接调用 read_project_git、read_project_context、inspect_session_state、read_session_conversation 本地只读回答，绝不派单打扰主会话。\n")
 	b.WriteString("   - 仅本地无法直接完成的简单无副作用只读查询（如查远端待审 PR/MR）设 read_only_query=true 免确认直发；若返回 auto_dispatched 简短复述结果，若降级为待确认简短说明原因。\n")
@@ -5450,6 +5665,10 @@ func describeToolStatusCN(toolName string) string {
 		return "正在启动后台只读深度分析"
 	case "save_to_input_draft":
 		return "正在把整理好的内容存入输入框草稿箱"
+	case "answer_session_question":
+		return "正在核对并提交你的选择题回答"
+	case "approve_session_auth":
+		return "正在按安全策略核验权限确认弹窗"
 	case "propose_dispatch_to_agent":
 		return "正在整理派单方案草稿"
 	case "save_voice_habit":

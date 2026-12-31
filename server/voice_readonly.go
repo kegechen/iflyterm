@@ -4,17 +4,21 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -31,10 +35,14 @@ const (
 	voiceGrepMaxOutputBytes     = 6 * 1024
 	voiceBuildColdTimeout       = 2500 * time.Millisecond
 	voiceSaveDraftMaxBytes      = 4 * 1024
-	voiceMaxSaveDraftPerTurn    = 1
-	voiceDraftReplaceConfirmTTL = 2 * time.Minute
-	voiceMaxTurnToolOutputBytes = 28 * 1024
-	voiceMaxDraftUndoEntries    = 32
+	voiceMaxSaveDraftPerTurn      = 1
+	voiceDraftReplaceConfirmTTL   = 2 * time.Minute
+	voiceDraftUndoTTL             = 10 * time.Minute
+	voicePendingQuestionTTL       = 60 * time.Second
+	voicePendingAuthTTL           = 60 * time.Second
+	voiceAnswerCustomTextMaxRunes = 400
+	voiceMaxTurnToolOutputBytes   = 28 * 1024
+	voiceMaxDraftUndoEntries      = 32
 )
 
 var (
@@ -282,9 +290,27 @@ func (vc *voiceConciergeManager) hasDraftReadOnly(convID string, wtPID uint32) b
 	return false
 }
 
+func (vc *voiceConciergeManager) getPendingAuthForWT(wtPID uint32) *PendingAuthPrompt {
+	if vc == nil || wtPID == 0 {
+		return nil
+	}
+	if vc.authPromptGetFn != nil {
+		return vc.authPromptGetFn(wtPID)
+	}
+	if vc.mgr != nil && vc.mgr.authPrompts != nil {
+		return vc.mgr.authPrompts.GetForWT(wtPID)
+	}
+	return nil
+}
+
 func (vc *voiceConciergeManager) hasPendingAuthReadOnly(wtPID uint32, tabFallback bool) bool {
-	if vc != nil && vc.mgr != nil && vc.mgr.authPrompts != nil && wtPID != 0 {
-		return vc.mgr.authPrompts.GetForWT(wtPID) != nil
+	if vc != nil && wtPID != 0 {
+		if vc.authPromptGetFn != nil {
+			return vc.authPromptGetFn(wtPID) != nil
+		}
+		if vc.mgr != nil && vc.mgr.authPrompts != nil {
+			return vc.mgr.authPrompts.GetForWT(wtPID) != nil
+		}
 	}
 	return tabFallback
 }
@@ -825,23 +851,19 @@ func (vc *voiceConciergeManager) toolInspectSessionState(
 		}
 
 		// Stuck pending auth prompt (scrubbed, no secrets/KeySteps).
-		if vc.mgr != nil && vc.mgr.authPrompts != nil && tab.WTPID != 0 {
-			if ap := vc.mgr.authPrompts.GetForWT(tab.WTPID); ap != nil {
-				optLabels := make([]string, 0, len(ap.Options))
-				for _, opt := range ap.Options {
-					if lbl := truncateRunes(scrubVoiceToolOutput(opt.Label), 40); lbl != "" {
-						optLabels = append(optLabels, lbl)
-					}
-				}
-				act["auth_prompt"] = map[string]any{
-					"prompt_id":    ap.PromptID,
-					"kind":         ap.Kind,
-					"title":        truncateRunes(scrubVoiceToolOutput(ap.Title), 100),
-					"source_hint":  truncateRunes(scrubVoiceToolOutput(ap.SourceHint), 100),
-					"process_name": truncateRunes(scrubVoiceToolOutput(ap.ProcessName), 40),
-					"options":      optLabels,
-				}
+		if ap := vc.getPendingAuthForWT(tab.WTPID); ap != nil {
+			act["auth_prompt"] = map[string]any{
+				"prompt_id":        ap.PromptID,
+				"kind":             ap.Kind,
+				"title":            truncateRunes(scrubVoiceToolOutput(ap.Title), 100),
+				"source_hint":      truncateRunes(scrubVoiceToolOutput(ap.SourceHint), 100),
+				"process_name":     truncateRunes(scrubVoiceToolOutput(ap.ProcessName), 40),
+				"voice_approvable": vc.isAuthPromptVoiceApprovable(tab.WTPID, ap, isVoicePublicWebGatewayContext(ctx)),
+				"options":          buildScrubbedAuthOptionSummaries(ap.Options),
 			}
+		}
+		if pq := findPendingQuestion(transcriptItems); pq != nil && len(pq.Questions) > 0 {
+			act["pending_question"] = buildPendingQuestionSummary(tab.ConversationID, pq)
 		}
 
 		// Role: SessionRoleSummary + truncated extra_constraints (<=160 runes), NEVER full role.Prompt!
@@ -1108,9 +1130,11 @@ func (vc *voiceConciergeManager) toolReadSessionConversationRecent(ctx context.C
 		outItems = append(outItems, entry)
 	}
 
-	// Always surface unanswered ask_question options so the user can answer by voice.
+	// Always surface unanswered ask_question options (with question_hash) so the user can answer by voice.
 	var pendingQuestions []AgyQuestion
+	var pendingQuestionHash string
 	if pq := findPendingQuestion(parsedItems); pq != nil && len(pq.Questions) > 0 {
+		pendingQuestionHash = computeQuestionHash(tab.ConversationID, pq)
 		for _, q := range pq.Questions {
 			opts := make([]string, 0, len(q.Options))
 			for _, o := range q.Options {
@@ -1145,6 +1169,7 @@ func (vc *voiceConciergeManager) toolReadSessionConversationRecent(ctx context.C
 		}
 		if len(pendingQuestions) > 0 {
 			doc["pending_questions"] = pendingQuestions
+			doc["question_hash"] = pendingQuestionHash
 		}
 		return marshalToolJSON(doc)
 	}
@@ -1910,20 +1935,44 @@ func voiceProjectGrep(ctx context.Context, canonCwd, rel, query string) string {
 // Live Focus State SSE Event Builder (used by voice_push.go /api/voice/events)
 // ============================================================================
 
+type voicePendingAuthOptionSummary struct {
+	Key   string `json:"key"`
+	Label string `json:"label"`
+	Style string `json:"style,omitempty"`
+}
+
+type voicePendingAuthSummary struct {
+	PromptID        string                          `json:"prompt_id"`
+	Kind            string                          `json:"kind"`
+	Title           string                          `json:"title"`
+	VoiceApprovable bool                            `json:"voice_approvable"`
+	Options         []voicePendingAuthOptionSummary `json:"options,omitempty"`
+}
+
+type voicePendingQuestionSummary struct {
+	QuestionHash  string   `json:"question_hash"`
+	Count         int      `json:"count"`
+	FirstQuestion string   `json:"first_question"`
+	IsMultiSelect bool     `json:"is_multi_select"`
+	Options       []string `json:"options,omitempty"`
+}
+
 type voiceFocusStateEvent struct {
-	WTPID                uint32 `json:"wt_pid"`
-	ConversationID       string `json:"conversation_id,omitempty"`
-	EffectiveRunState    string `json:"effective_run_state"`
-	MainRunState         string `json:"main_run_state"`
-	BusyKind             string `json:"busy_kind"`
-	StateReason          string `json:"state_reason,omitempty"`
-	RunningSubagents     int    `json:"running_subagents"`
-	RunningBgTasks       int    `json:"running_bg_tasks"`
-	WaitingTimers        int    `json:"waiting_timers"`
-	HasPendingAuthPrompt bool   `json:"has_pending_auth_prompt"`
-	PendingQueueCount    int    `json:"pending_queue_count"`
-	HasDraft             bool   `json:"has_draft"`
-	SummaryCN            string `json:"summary_cn"`
+	WTPID                  uint32                       `json:"wt_pid"`
+	ConversationID         string                       `json:"conversation_id,omitempty"`
+	EffectiveRunState      string                       `json:"effective_run_state"`
+	MainRunState           string                       `json:"main_run_state"`
+	BusyKind               string                       `json:"busy_kind"`
+	StateReason            string                       `json:"state_reason,omitempty"`
+	RunningSubagents       int                          `json:"running_subagents"`
+	RunningBgTasks         int                          `json:"running_bg_tasks"`
+	WaitingTimers          int                          `json:"waiting_timers"`
+	HasPendingAuthPrompt   bool                         `json:"has_pending_auth_prompt"`
+	PendingQueueCount      int                          `json:"pending_queue_count"`
+	HasDraft               bool                         `json:"has_draft"`
+	SummaryCN              string                       `json:"summary_cn"`
+	PendingAuthSummary     *voicePendingAuthSummary     `json:"pending_auth_summary,omitempty"`
+	PendingQuestionSummary *voicePendingQuestionSummary `json:"pending_question_summary,omitempty"`
 }
 
 // findTabByPIDLiveForPush bypasses the 3-12s tabsCache when running against a real agyManager
@@ -1946,7 +1995,57 @@ func (vc *voiceConciergeManager) findTabByPIDLiveForPush(focusWTPID uint32) (Agy
 	return AgyTabSummary{}, false
 }
 
+func buildScrubbedAuthOptionSummaries(options []PendingAuthOption) []voicePendingAuthOptionSummary {
+	if len(options) == 0 {
+		return nil
+	}
+	out := make([]voicePendingAuthOptionSummary, 0, minInt(len(options), 6))
+	for _, opt := range options {
+		key := strings.TrimSpace(opt.Key)
+		lbl := truncateRunes(scrubVoiceToolOutput(strings.TrimSpace(opt.Label)), 40)
+		if key == "" && lbl == "" {
+			continue
+		}
+		out = append(out, voicePendingAuthOptionSummary{
+			Key:   key,
+			Label: lbl,
+			Style: strings.TrimSpace(opt.Style),
+		})
+		if len(out) >= 6 {
+			break
+		}
+	}
+	return out
+}
+
+func buildPendingQuestionSummary(convID string, pq *AgyPendingQuestion) *voicePendingQuestionSummary {
+	if pq == nil || len(pq.Questions) == 0 {
+		return nil
+	}
+	first := pq.Questions[0]
+	opts := make([]string, 0, minInt(len(first.Options), 8))
+	for _, o := range first.Options {
+		if s := truncateRunes(scrubVoiceToolOutput(strings.TrimSpace(o)), 60); s != "" {
+			opts = append(opts, s)
+		}
+		if len(opts) >= 8 {
+			break
+		}
+	}
+	return &voicePendingQuestionSummary{
+		QuestionHash:  computeQuestionHash(convID, pq),
+		Count:         len(pq.Questions),
+		FirstQuestion: truncateRunes(scrubVoiceToolOutput(strings.TrimSpace(first.Question)), 120),
+		IsMultiSelect: first.IsMultiSelect,
+		Options:       opts,
+	}
+}
+
 func (vc *voiceConciergeManager) buildFocusStateEvent(focusWTPID uint32) (*voiceFocusStateEvent, string) {
+	return vc.buildFocusStateEventForContext(focusWTPID, false)
+}
+
+func (vc *voiceConciergeManager) buildFocusStateEventForContext(focusWTPID uint32, isPublicWeb bool) (*voiceFocusStateEvent, string) {
 	if vc == nil || focusWTPID == 0 {
 		return nil, ""
 	}
@@ -1954,34 +2053,65 @@ func (vc *voiceConciergeManager) buildFocusStateEvent(focusWTPID uint32) (*voice
 	if !ok {
 		return nil, ""
 	}
-	hasAuth := vc.hasPendingAuthReadOnly(tab.WTPID, tab.HasPendingAuth)
+	liveAuth := vc.getPendingAuthForWT(tab.WTPID)
+	hasAuth := liveAuth != nil || vc.hasPendingAuthReadOnly(tab.WTPID, tab.HasPendingAuth)
+	var authSummary *voicePendingAuthSummary
+	if liveAuth != nil {
+		authSummary = &voicePendingAuthSummary{
+			PromptID:        liveAuth.PromptID,
+			Kind:            liveAuth.Kind,
+			Title:           truncateRunes(scrubVoiceToolOutput(strings.TrimSpace(liveAuth.Title)), 100),
+			VoiceApprovable: vc.isAuthPromptVoiceApprovable(tab.WTPID, liveAuth, isPublicWeb),
+			Options:         buildScrubbedAuthOptionSummaries(liveAuth.Options),
+		}
+	}
+
+	var questionSummary *voicePendingQuestionSummary
+	if tab.ConversationID != "" {
+		if parsed, err := vc.getTranscript(tab.ConversationID); err == nil {
+			if pq := findPendingQuestion(parsed.items); pq != nil && len(pq.Questions) > 0 {
+				questionSummary = buildPendingQuestionSummary(tab.ConversationID, pq)
+			}
+		}
+	}
+
 	hasDraft := vc.hasDraftReadOnly(tab.ConversationID, tab.WTPID)
 	pendingQ := vc.pendingQueueCountReadOnly(tab.ConversationID, tab.WTPID, tab.PendingQueueCount)
-	bd := buildVoiceBusyBreakdown(tab, hasAuth, false)
+	bd := buildVoiceBusyBreakdown(tab, hasAuth, questionSummary != nil)
 	busyKind := computeVoiceBusyKind(tab, hasAuth)
 	eff := normalizeVoiceFiveState(tab.RunState)
 	if hasAuth {
 		eff = stateNeedsReview
 	}
 	ev := &voiceFocusStateEvent{
-		WTPID:                tab.WTPID,
-		ConversationID:       tab.ConversationID,
-		EffectiveRunState:    eff,
-		MainRunState:         effectiveMainRunState(tab),
-		BusyKind:             busyKind,
-		StateReason:          truncateRunes(scrubVoiceToolOutput(strings.TrimSpace(tab.StateReason)), 64),
-		RunningSubagents:     tab.RunningSubagents,
-		RunningBgTasks:       tab.RunningTasks,
-		WaitingTimers:        tab.WaitingTimers,
-		HasPendingAuthPrompt: hasAuth,
-		PendingQueueCount:    pendingQ,
-		HasDraft:             hasDraft,
-		SummaryCN:            bd.SummaryCN,
+		WTPID:                  tab.WTPID,
+		ConversationID:         tab.ConversationID,
+		EffectiveRunState:      eff,
+		MainRunState:           effectiveMainRunState(tab),
+		BusyKind:               busyKind,
+		StateReason:            truncateRunes(scrubVoiceToolOutput(strings.TrimSpace(tab.StateReason)), 64),
+		RunningSubagents:       tab.RunningSubagents,
+		RunningBgTasks:         tab.RunningTasks,
+		WaitingTimers:          tab.WaitingTimers,
+		HasPendingAuthPrompt:   hasAuth,
+		PendingQueueCount:      pendingQ,
+		HasDraft:               hasDraft,
+		SummaryCN:              bd.SummaryCN,
+		PendingAuthSummary:     authSummary,
+		PendingQuestionSummary: questionSummary,
 	}
-	sig := fmt.Sprintf("%d|%s|%s|%s|%s|%s|%d|%d|%d|%t|%d|%t|%s",
+	authSig := ""
+	if authSummary != nil {
+		authSig = fmt.Sprintf("%s|%s|%s|%t|%d", authSummary.PromptID, authSummary.Kind, authSummary.Title, authSummary.VoiceApprovable, len(authSummary.Options))
+	}
+	qSig := ""
+	if questionSummary != nil {
+		qSig = fmt.Sprintf("%s|%d", questionSummary.QuestionHash, questionSummary.Count)
+	}
+	sig := fmt.Sprintf("%d|%s|%s|%s|%s|%s|%d|%d|%d|%t|%d|%t|%s|%s|%s",
 		ev.WTPID, ev.ConversationID, ev.EffectiveRunState, ev.MainRunState, ev.BusyKind, ev.StateReason,
 		ev.RunningSubagents, ev.RunningBgTasks, ev.WaitingTimers, ev.HasPendingAuthPrompt,
-		ev.PendingQueueCount, ev.HasDraft, ev.SummaryCN)
+		ev.PendingQueueCount, ev.HasDraft, ev.SummaryCN, authSig, qSig)
 	return ev, sig
 }
 
@@ -1993,16 +2123,17 @@ type voiceSaveToInputDraftArgs struct {
 	TargetSession string `json:"target_session,omitempty"`
 	WTPID         uint32 `json:"wt_pid,omitempty"`
 	Text          string `json:"text"`
-	Mode          string `json:"mode,omitempty"` // "append" (default) | "replace"
+	Mode          string `json:"mode,omitempty"` // "append" (default) | "replace" | "revise" | "undo"
 }
 
 type voiceDraftUpdatedEvent struct {
 	WTPID          uint32 `json:"wt_pid"`
 	ConversationID string `json:"conversation_id,omitempty"`
-	Mode           string `json:"mode"` // "append" | "replace"
+	Mode           string `json:"mode"` // "append" | "replace" | "revise" | "undo"
 	DraftChars     int    `json:"draft_chars"`
 	Preview        string `json:"preview"`
 	UpdatedAtMs    int64  `json:"updated_at_ms"`
+	UndoAvailable  bool   `json:"undo_available"`
 }
 
 type voiceDraftUndoSnapshot struct {
@@ -2021,19 +2152,29 @@ type voicePendingDraftReplace struct {
 
 type voiceSaveDraftResult struct {
 	OutJSON              string
-	Status               string // "draft_saved" | "need_replace_confirm" | "error"
+	Status               string // "draft_saved" | "draft_undone" | "need_replace_confirm" | "error"
 	TargetWTPID          uint32
 	TargetSpokenName     string
 	ExistingDraftPreview string
+	ShrinkGuardTriggered bool
 	ErrorMessage         string
 	DraftEvent           *voiceDraftUpdatedEvent
-	CountedAction        bool // true when save_to_input_draft completed a valid call (saved or need_replace_confirm)
+	CountedAction        bool // true when save_to_input_draft completed a valid call (saved, undone, or need_replace_confirm)
 }
 
 type voiceTurnActionState struct {
 	proposesUsed   int
 	saveDraftsUsed int
+	answersUsed    int
+	authsUsed      int
 	analysesUsed   int
+}
+
+func (st *voiceTurnActionState) hasWriteActionUsed() bool {
+	if st == nil {
+		return false
+	}
+	return st.proposesUsed > 0 || st.saveDraftsUsed > 0 || st.answersUsed > 0 || st.authsUsed > 0
 }
 
 var (
@@ -2062,7 +2203,63 @@ var (
 		"重写", "重写吧", "重新写", "换掉", "换掉吧",
 		"确认", "确定", "可以", "可以的", "好的", "好", "好吧", "行", "行吧", "嗯", "嗯好", "对", "是的", "没问题", "同意", "ok", "yes",
 	}
+	voiceDraftReviseNegatedPhrases = []string{
+		"不要改", "别改", "不用改", "不改", "勿改",
+		"不要修改", "别修改", "不用修改", "不修改",
+		"不要删", "别删", "不用删", "不删",
+		"不要调整", "别调整", "不用调整", "不要动", "别动",
+		"don't edit", "do not edit", "don't change", "do not change", "don't revise", "do not revise",
+	}
+	voiceDraftReviseIntentPhrases = []string{
+		"改成", "改为", "改", "换成", "删掉", "删除", "去掉", "加上", "补充", "调整", "精简", "修改", "修订", "微调", "润色",
+		"revise", "edit", "update", "change", "remove", "shorten", "polish",
+	}
+	voiceDraftHeavyShrinkPhrases = []string{
+		"删掉大部分", "只保留", "只留", "仅保留", "全删只留", "删到只剩", "精简到只剩", "其他都删", "其余都删", "其它都删",
+		"keep only", "delete most",
+	}
 )
+
+func hasExplicitVoiceDraftReviseIntent(userText string) bool {
+	raw := strings.TrimSpace(userText)
+	if raw == "" {
+		return false
+	}
+	low := strings.ToLower(raw)
+	if strings.ContainsAny(raw, "?？") && (strings.Contains(raw, "改吗") || strings.Contains(raw, "删吗") || strings.Contains(raw, "换吗")) {
+		return false
+	}
+	for _, neg := range voiceDraftOverwriteNegatedPhrases {
+		if strings.Contains(low, neg) {
+			return false
+		}
+	}
+	for _, neg := range voiceDraftReviseNegatedPhrases {
+		if strings.Contains(low, neg) {
+			return false
+		}
+	}
+	for _, kw := range voiceDraftReviseIntentPhrases {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasExplicitVoiceDraftHeavyShrinkIntent(userText string) bool {
+	raw := strings.TrimSpace(userText)
+	if raw == "" {
+		return false
+	}
+	low := strings.ToLower(raw)
+	for _, kw := range voiceDraftHeavyShrinkPhrases {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
 
 // hasExplicitVoiceDraftOverwriteIntent checks the user's raw utterance for explicit overwrite intent,
 // rejecting negated phrases ("不要覆盖"/"别替换") and questions ("要覆盖吗？").
@@ -2166,6 +2363,51 @@ func (vc *voiceConciergeManager) getLastDraftUndoSnapshot(convID string, wtPID u
 		snap, ok = vc.draftUndoByKey[queueSessionKey("", wtPID)]
 	}
 	return snap, ok
+}
+
+// consumeDraftUndoSnapshot atomically pops the most recent undo snapshot if within ttl.
+func (vc *voiceConciergeManager) consumeDraftUndoSnapshot(convID string, wtPID uint32, ttl time.Duration) (voiceDraftUndoSnapshot, bool) {
+	if vc == nil {
+		return voiceDraftUndoSnapshot{}, false
+	}
+	key := queueSessionKey(convID, wtPID)
+	if key == "" {
+		return voiceDraftUndoSnapshot{}, false
+	}
+	nowMs := vc.now().UnixMilli()
+	vc.mu.Lock()
+	defer vc.mu.Unlock()
+	usedKey := key
+	snap, ok := vc.draftUndoByKey[usedKey]
+	if !ok && wtPID > 0 {
+		usedKey = queueSessionKey("", wtPID)
+		snap, ok = vc.draftUndoByKey[usedKey]
+	}
+	if !ok {
+		return voiceDraftUndoSnapshot{}, false
+	}
+	delete(vc.draftUndoByKey, usedKey)
+	if ttl > 0 && nowMs-snap.ReplacedAtMs > ttl.Milliseconds() {
+		return voiceDraftUndoSnapshot{}, false
+	}
+	return snap, true
+}
+
+func (vc *voiceConciergeManager) onDraftUndoneFromAPI(convID string, wtPID uint32, restored ServerSessionDraft) {
+	if vc == nil {
+		return
+	}
+	vc.invalidateFocusSnapshot(wtPID)
+	ev := voiceDraftUpdatedEvent{
+		WTPID:          wtPID,
+		ConversationID: strings.TrimSpace(convID),
+		Mode:           "undo",
+		DraftChars:     utf8.RuneCountInString(strings.TrimSpace(restored.Text)),
+		Preview:        truncateRunes(scrubVoiceToolOutput(cleanSpokenText(restored.Text)), 120),
+		UpdatedAtMs:    restored.UpdatedAt,
+		UndoAvailable:  false,
+	}
+	vc.emitDraftUpdatedEvent("", ev)
 }
 
 func (vc *voiceConciergeManager) recordDraftUndoSnapshot(convID string, wtPID uint32, prev ServerSessionDraft) {
@@ -2340,6 +2582,78 @@ func (vc *voiceConciergeManager) executeSaveToInputDraft(
 		}
 	}
 
+	mode := strings.ToLower(strings.TrimSpace(args.Mode))
+	if mode == "" {
+		mode = "append"
+	}
+	if mode != "append" && mode != "replace" && mode != "revise" && mode != "undo" {
+		return fail("mode 仅支持 append、replace、revise 或 undo")
+	}
+
+	// Single-step undo: allows empty text, pops 10-minute TTL undo snapshot and restores draft.
+	if mode == "undo" {
+		tab, errMsg := vc.resolveExactLiveDraftTarget(ctx, args.WTPID, args.TargetSession)
+		if errMsg != "" {
+			return fail(errMsg)
+		}
+		vc.clearPendingDispatchesForDraftWrite(voiceSessionID)
+		snap, ok := vc.consumeDraftUndoSnapshot(tab.ConversationID, tab.WTPID, voiceDraftUndoTTL)
+		if !ok {
+			msg := "没有可撤销的近期草稿快照（仅支持撤回 10 分钟内最近一次草稿修改）"
+			return voiceSaveDraftResult{
+				OutJSON:      marshalToolJSON(map[string]any{"ok": false, "status": "error", "code": "no_undo_snapshot", "error": msg}),
+				Status:       "error",
+				ErrorMessage: msg,
+			}
+		}
+		savedDraft, err := vc.setInputDraft(tab.ConversationID, tab.WTPID, snap.PreviousText)
+		if err != nil {
+			return fail("撤销草稿失败: " + scrubVoiceToolOutput(err.Error()))
+		}
+		if voiceSessionID != "" {
+			now := vc.now()
+			vc.mu.Lock()
+			if s, exists := vc.sessions[voiceSessionID]; exists && s != nil {
+				s.PendingDraftReplace = nil
+				s.LastDispatchResolvedAt = now
+				vc.recordInCallRequirementLocked(s, "", "draft_undone", truncateRunes(savedDraft.Text, 80), savedDraft.Text, "已撤销并恢复上一版草稿")
+			}
+			vc.mu.Unlock()
+		}
+		vc.invalidateFocusSnapshot(tab.WTPID)
+		preview := truncateRunes(scrubVoiceToolOutput(cleanSpokenText(savedDraft.Text)), 120)
+		draftChars := utf8.RuneCountInString(strings.TrimSpace(savedDraft.Text))
+		ev := &voiceDraftUpdatedEvent{
+			WTPID:          tab.WTPID,
+			ConversationID: tab.ConversationID,
+			Mode:           "undo",
+			DraftChars:     draftChars,
+			Preview:        preview,
+			UpdatedAtMs:    savedDraft.UpdatedAt,
+			UndoAvailable:  false,
+		}
+		vc.emitDraftUpdatedEvent(voiceSessionID, *ev)
+		outJSON := marshalToolJSON(map[string]any{
+			"ok":              true,
+			"status":          "draft_undone",
+			"wt_pid":          tab.WTPID,
+			"conversation_id": tab.ConversationID,
+			"mode":            "undo",
+			"draft_chars":     draftChars,
+			"preview":         preview,
+			"undo_available":  false,
+			"instruction":     "已成功撤销并恢复上一版输入框草稿，请简短口语告知用户已撤回。",
+		})
+		return voiceSaveDraftResult{
+			OutJSON:          outJSON,
+			Status:           "draft_undone",
+			TargetWTPID:      tab.WTPID,
+			TargetSpokenName: voiceTabSpokenName(tab),
+			DraftEvent:       ev,
+			CountedAction:    true,
+		}
+	}
+
 	rawText := strings.TrimSpace(args.Text)
 	if rawText == "" {
 		return fail("草稿内容不能为空，已拒绝清空或写入空草稿")
@@ -2349,14 +2663,6 @@ func (vc *voiceConciergeManager) executeSaveToInputDraft(
 	}
 	if len(rawText) > voiceSaveDraftMaxBytes {
 		return fail(fmt.Sprintf("草稿内容超过 %d KB 上限，请精简后再保存", voiceSaveDraftMaxBytes/1024))
-	}
-
-	mode := strings.ToLower(strings.TrimSpace(args.Mode))
-	if mode == "" {
-		mode = "append"
-	}
-	if mode != "append" && mode != "replace" {
-		return fail("mode 仅支持 append 或 replace")
 	}
 
 	tab, errMsg := vc.resolveExactLiveDraftTarget(ctx, args.WTPID, args.TargetSession)
@@ -2378,27 +2684,51 @@ func (vc *voiceConciergeManager) executeSaveToInputDraft(
 	undoSaved := false
 
 	if existingText != "" {
-		if mode == "append" {
+		switch mode {
+		case "append":
 			finalText = existingText + "\n\n" + rawText
 			if len(finalText) > maxDraftTextBytes {
 				return fail(fmt.Sprintf("追加后草稿总长超过 %d KB 上限，请先整理精简", maxDraftTextBytes/1024))
 			}
-		} else {
-			// Deterministic server-side overwrite gate: NEVER blindly trust LLM's mode="replace".
-			allowReplace := hasExplicitVoiceDraftOverwriteIntent(meta.UserText)
-			if !allowReplace && voiceSessionID != "" {
+		case "replace", "revise":
+			// Check whether prior turn already granted PendingDraftReplace confirmation for this exact target.
+			confirmedPending := false
+			if voiceSessionID != "" {
 				now := vc.now()
 				vc.mu.Lock()
 				if s, ok := vc.sessions[voiceSessionID]; ok && s != nil && s.PendingDraftReplace != nil {
 					p := s.PendingDraftReplace
 					if !now.After(p.ExpiresAt) && p.TargetWTPID == tab.WTPID && p.TargetConvID == tab.ConversationID &&
 						isVoiceDraftReplaceConfirm(meta.UserText) {
-						allowReplace = true
+						confirmedPending = true
 					}
 				}
 				vc.mu.Unlock()
 			}
-			if !allowReplace {
+
+			allowWrite := confirmedPending
+			shrinkBlocked := false
+			if mode == "replace" {
+				if !allowWrite {
+					allowWrite = hasExplicitVoiceDraftOverwriteIntent(meta.UserText)
+				}
+			} else {
+				// mode == "revise": require revise/overwrite intent OR prior PendingDraftReplace confirmation,
+				// PLUS a strict >80% shrink guard (new < 20% of existing runes) to prevent accidental truncation.
+				if !allowWrite {
+					allowWrite = hasExplicitVoiceDraftReviseIntent(meta.UserText) || hasExplicitVoiceDraftOverwriteIntent(meta.UserText)
+				}
+				if allowWrite && !confirmedPending {
+					existingRunes := utf8.RuneCountInString(existingText)
+					newRunes := utf8.RuneCountInString(rawText)
+					if existingRunes >= 10 && newRunes*5 < existingRunes && !hasExplicitVoiceDraftHeavyShrinkIntent(meta.UserText) {
+						allowWrite = false
+						shrinkBlocked = true
+					}
+				}
+			}
+
+			if !allowWrite {
 				// Record pending replace confirmation for this exact target & session (2m TTL).
 				if voiceSessionID != "" {
 					now := vc.now()
@@ -2420,14 +2750,19 @@ func (vc *voiceConciergeManager) executeSaveToInputDraft(
 					vc.mu.Unlock()
 				}
 				existingPreview := truncateRunes(scrubVoiceToolOutput(cleanSpokenText(existingText)), 120)
+				instruction := "目标会话已有非空草稿，服务端拒绝未经用户明确确认直接覆盖。请先简短口语告知现有草稿内容摘要，询问用户是要追加在后面还是直接覆盖，绝不要问要发吗。"
+				if shrinkBlocked {
+					instruction = "修订后的新草稿比原草稿缩短了超过 80%，为防漏抄原有条款服务端已拦截。请先简短告知用户新草稿大幅缩短，询问是否确认覆盖原草稿，绝不要问要发吗。"
+				}
 				outJSON := marshalToolJSON(map[string]any{
 					"ok":                     false,
 					"status":                 "need_replace_confirm",
+					"shrink_guard_triggered": shrinkBlocked,
 					"wt_pid":                 tab.WTPID,
 					"conversation_id":        tab.ConversationID,
 					"existing_draft_chars":   utf8.RuneCountInString(existingText),
 					"existing_draft_preview": existingPreview,
-					"instruction":            "目标会话已有非空草稿，服务端拒绝未经用户明确确认直接覆盖。请先简短口语告知现有草稿内容摘要，询问用户是要追加在后面还是直接覆盖，绝不要问要发吗。",
+					"instruction":            instruction,
 				})
 				return voiceSaveDraftResult{
 					OutJSON:              outJSON,
@@ -2435,10 +2770,11 @@ func (vc *voiceConciergeManager) executeSaveToInputDraft(
 					TargetWTPID:          tab.WTPID,
 					TargetSpokenName:     voiceTabSpokenName(tab),
 					ExistingDraftPreview: existingPreview,
+					ShrinkGuardTriggered: shrinkBlocked,
 					CountedAction:        true,
 				}
 			}
-			// Overwrite authorized: keep 1 in-memory undo snapshot before replacing.
+			// Overwrite / revise authorized: keep 1 in-memory undo snapshot before replacing.
 			vc.recordDraftUndoSnapshot(tab.ConversationID, tab.WTPID, existingDraft)
 			undoSaved = true
 		}
@@ -2466,6 +2802,8 @@ func (vc *voiceConciergeManager) executeSaveToInputDraft(
 		reason := "已追加存入输入框草稿"
 		if effectiveMode == "replace" {
 			reason = "已覆盖存入输入框草稿"
+		} else if effectiveMode == "revise" {
+			reason = "已修订更新输入框草稿"
 		}
 		vc.recordInCallRequirementLocked(s, "", "draft_saved", truncateRunes(rawText, 80), rawText, reason)
 		vc.mu.Unlock()
@@ -2482,6 +2820,7 @@ func (vc *voiceConciergeManager) executeSaveToInputDraft(
 		DraftChars:     draftChars,
 		Preview:        preview,
 		UpdatedAtMs:    savedDraft.UpdatedAt,
+		UndoAvailable:  undoSaved,
 	}
 	vc.emitDraftUpdatedEvent(voiceSessionID, *ev)
 
@@ -2552,4 +2891,752 @@ func applyTurnToolOutputBudget(outJSON string, usedBytes *int, limitBytes int) s
 	}
 	*usedBytes = limitBytes
 	return res
+}
+
+// ============================================================================
+// Wave 2: Controlled Voice Question Answering & Two-Stage Auth Approval
+// ============================================================================
+
+type voicePublicWebGatewayContextKey struct{}
+
+func withVoicePublicWebGateway(ctx context.Context, isWebGateway bool) context.Context {
+	if !isWebGateway {
+		return ctx
+	}
+	return context.WithValue(ctx, voicePublicWebGatewayContextKey{}, true)
+}
+
+func isVoicePublicWebGatewayContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(voicePublicWebGatewayContextKey{}).(bool)
+	return v
+}
+
+type voicePendingQuestion struct {
+	TargetWTPID  uint32
+	TargetConvID string
+	QuestionHash string
+	AnswersSig   string
+	ExpiresAt    time.Time
+}
+
+type voicePendingAuth struct {
+	TargetWTPID uint32
+	PromptID    string
+	OptionKey   string
+	ActionHash  string
+	ExpiresAt   time.Time
+}
+
+type voiceAnswerQuestionItemArg struct {
+	QuestionIndex   int      `json:"question_index"`
+	SelectedOptions []string `json:"selected_options,omitempty"`
+	CustomText      string   `json:"custom_text,omitempty"`
+}
+
+type voiceAnswerSessionQuestionArgs struct {
+	WTPID         uint32                       `json:"wt_pid,omitempty"`
+	TargetSession string                       `json:"target_session,omitempty"`
+	QuestionHash  string                       `json:"question_hash"`
+	Answers       []voiceAnswerQuestionItemArg `json:"answers"`
+}
+
+type voiceApproveSessionAuthArgs struct {
+	WTPID         uint32 `json:"wt_pid,omitempty"`
+	TargetSession string `json:"target_session,omitempty"`
+	PromptID      string `json:"prompt_id"`
+	OptionKey     string `json:"option_key"`
+}
+
+var (
+	voiceQuestionHighRiskKeywords = []string{
+		"删除", "格式化", "强推", "覆盖生产", "密码", "secret", "token", "release", "publish",
+		"rm -rf", "reset --hard", "drop", "force",
+	}
+	voiceAuthHighRiskKeywords = []string{
+		"rm -rf", "rm -fr", "force", "reset --hard", "delete", "drop", "sudo", "schtasks",
+		"publish", "release", "push", "format", "chmod", "chown", "credential", "token", "secret",
+		"删除", "强推", "格式化", "覆盖生产", "密码", "密钥",
+	}
+	voiceAuthConfirmNegateGuards = []string{
+		"不要", "别", "不用", "不行", "不对", "不能", "算了", "取消", "拒绝", "不批准", "不允许", "不同意", "先不", "暂不",
+		"等等", "等一下", "稍等",
+		"吗", "呢", "?", "？", "么", "是不是", "要不要", "能不能", "可不可以",
+		"cancel", "no", "not", "deny", "reject", "exit", "wait",
+	}
+	voiceAuthConfirmAffirmTokens = []string{
+		"确认", "确定", "确认批准", "确认允许", "确认信任", "确认通过", "确认回答", "确认提交",
+		"允许", "允许吧", "批准", "批准吧", "通过", "通过吧", "信任", "信任吧", "同意", "同意吧",
+		"可以", "可以的", "好的", "好", "好吧", "行", "行吧", "嗯", "嗯好", "对", "是的", "没问题", "ok", "yes",
+	}
+	voiceChineseOrdinals = map[string]int{
+		"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
+	}
+)
+
+func computeQuestionHash(convID string, pq *AgyPendingQuestion) string {
+	if pq == nil || len(pq.Questions) == 0 {
+		return ""
+	}
+	canon, err := json.Marshal(pq.Questions)
+	if err != nil {
+		return ""
+	}
+	raw := fmt.Sprintf("%s:%d:%s", strings.TrimSpace(convID), pq.Seq, string(canon))
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+func computeAuthActionHash(p *PendingAuthPrompt, wtPID uint32, optionKey string) string {
+	if p == nil {
+		return ""
+	}
+	raw := fmt.Sprintf("%s|%d|%s|%s|%s|%s",
+		strings.TrimSpace(p.PromptID),
+		wtPID,
+		strings.TrimSpace(p.Kind),
+		strings.TrimSpace(p.Title),
+		strings.TrimSpace(p.SourceHint),
+		strings.TrimSpace(optionKey),
+	)
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+func isVoiceAuthRejectOptionKey(optionKey string) bool {
+	switch strings.ToLower(strings.TrimSpace(optionKey)) {
+	case "exit", "cancel", "deny", "reject", "no":
+		return true
+	default:
+		return false
+	}
+}
+
+func isHighRiskAuthText(texts ...string) bool {
+	for _, t := range texts {
+		norm := strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(t))), " ")
+		if norm == "" {
+			continue
+		}
+		for _, kw := range voiceAuthHighRiskKeywords {
+			if strings.Contains(norm, kw) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isHighRiskQuestionText(texts ...string) bool {
+	for _, t := range texts {
+		norm := strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(t))), " ")
+		if norm == "" {
+			continue
+		}
+		for _, kw := range voiceQuestionHighRiskKeywords {
+			if strings.Contains(norm, kw) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isVoiceAuthApproveConfirm(userText string) bool {
+	raw := strings.TrimSpace(userText)
+	if raw == "" || utf8.RuneCountInString(raw) > 32 {
+		return false
+	}
+	low := strings.ToLower(raw)
+	for _, guard := range voiceAuthConfirmNegateGuards {
+		if strings.Contains(low, guard) {
+			return false
+		}
+	}
+	norm := strings.NewReplacer(
+		" ", "", "\t", "", "\n", "", "\r", "",
+		"，", "", "。", "", "！", "", "!", "", "、", "", "：", "", ":", "", "；", "", ";", "", ",", "", ".", "",
+	).Replace(low)
+	if norm == "" {
+		return false
+	}
+	for _, tok := range voiceAuthConfirmAffirmTokens {
+		if norm == tok {
+			return true
+		}
+	}
+	// Allow one polite lead-in prefix (e.g. "好的确认批准", "嗯可以") after all negative/question guards passed.
+	for _, pfx := range []string{"好的", "好吧", "行吧", "嗯好", "嗯", "好", "行", "可以"} {
+		if strings.HasPrefix(norm, pfx) && len(norm) > len(pfx) {
+			rest := norm[len(pfx):]
+			for _, tok := range voiceAuthConfirmAffirmTokens {
+				if rest == tok {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (vc *voiceConciergeManager) isActiveFedTurnPresent(wtPID uint32) bool {
+	if vc == nil || wtPID == 0 {
+		return false
+	}
+	if vc.isActiveFedTurnFn != nil {
+		return vc.isActiveFedTurnFn(wtPID)
+	}
+	st, err := ReadActiveFedTurn(wtPID)
+	return err == nil && st != nil
+}
+
+func (vc *voiceConciergeManager) isAuthPromptVoiceApprovable(wtPID uint32, p *PendingAuthPrompt, isPublicWeb bool) bool {
+	if p == nil || isPublicWeb {
+		return false
+	}
+	if p.Kind != "tui_confirm" {
+		return false
+	}
+	if vc.isActiveFedTurnPresent(wtPID) {
+		return false
+	}
+	if isHighRiskAuthText(p.Title, p.SourceHint) {
+		return false
+	}
+	for _, opt := range p.Options {
+		if isVoiceAuthRejectOptionKey(opt.Key) {
+			continue
+		}
+		if isHighRiskAuthText(opt.Label, opt.RawLabel) {
+			return false
+		}
+	}
+	return true
+}
+
+func (vc *voiceConciergeManager) hasActivePendingVoiceAuth(sid string) bool {
+	if vc == nil || sid == "" {
+		return false
+	}
+	now := vc.now()
+	vc.mu.Lock()
+	defer vc.mu.Unlock()
+	s, ok := vc.sessions[sid]
+	if !ok || s == nil || s.PendingVoiceAuth == nil {
+		return false
+	}
+	if now.After(s.PendingVoiceAuth.ExpiresAt) {
+		s.PendingVoiceAuth = nil
+		return false
+	}
+	return true
+}
+
+func (vc *voiceConciergeManager) clearPendingVoiceAuthIfNotConfirm(sid, userText string) {
+	if vc == nil || sid == "" || isVoiceAuthApproveConfirm(userText) {
+		return
+	}
+	vc.mu.Lock()
+	if s, ok := vc.sessions[sid]; ok && s != nil && s.PendingVoiceAuth != nil {
+		s.PendingVoiceAuth = nil
+	}
+	vc.mu.Unlock()
+}
+
+func (vc *voiceConciergeManager) hasActivePendingVoiceQuestion(sid string) bool {
+	if vc == nil || sid == "" {
+		return false
+	}
+	now := vc.now()
+	vc.mu.Lock()
+	defer vc.mu.Unlock()
+	s, ok := vc.sessions[sid]
+	if !ok || s == nil || s.PendingVoiceQuestion == nil {
+		return false
+	}
+	if now.After(s.PendingVoiceQuestion.ExpiresAt) {
+		s.PendingVoiceQuestion = nil
+		return false
+	}
+	return true
+}
+
+func (vc *voiceConciergeManager) clearPendingVoiceQuestionIfNotConfirm(sid, userText string) {
+	if vc == nil || sid == "" || isVoiceAuthApproveConfirm(userText) {
+		return
+	}
+	vc.mu.Lock()
+	if s, ok := vc.sessions[sid]; ok && s != nil && s.PendingVoiceQuestion != nil {
+		s.PendingVoiceQuestion = nil
+	}
+	vc.mu.Unlock()
+}
+
+func parseVoiceOrdinalIndex(raw string) (int, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	if n, err := strconv.Atoi(s); err == nil && n >= 1 {
+		return n, true
+	}
+	s = strings.TrimPrefix(s, "选")
+	s = strings.TrimPrefix(s, "选项")
+	s = strings.TrimPrefix(s, "方案")
+	s = strings.TrimPrefix(s, "第")
+	s = strings.TrimSuffix(s, "项")
+	s = strings.TrimSuffix(s, "个")
+	s = strings.TrimSpace(s)
+	if n, err := strconv.Atoi(s); err == nil && n >= 1 {
+		return n, true
+	}
+	if n, ok := voiceChineseOrdinals[s]; ok {
+		return n, true
+	}
+	return 0, false
+}
+
+func matchVoiceQuestionOptionIndex(options []string, rawChoice string) (int, bool) {
+	choice := strings.TrimSpace(rawChoice)
+	if choice == "" || len(options) == 0 {
+		return -1, false
+	}
+	for i, opt := range options {
+		if strings.TrimSpace(opt) == choice {
+			return i, true
+		}
+	}
+	for i, opt := range options {
+		if strings.EqualFold(strings.TrimSpace(opt), choice) {
+			return i, true
+		}
+	}
+	if ord, ok := parseVoiceOrdinalIndex(choice); ok && ord >= 1 && ord <= len(options) {
+		return ord - 1, true
+	}
+	return -1, false
+}
+
+func (vc *voiceConciergeManager) answerQuestion(
+	ctx context.Context,
+	convID string,
+	wtPID uint32,
+	questions []AgyQuestion,
+	answers []agyAnswerItem,
+) error {
+	if vc.answerQuestionFn != nil {
+		return vc.answerQuestionFn(ctx, convID, wtPID, questions, answers)
+	}
+	if prov, rawID := splitConvID(convID); prov == providerAStudio && vc.mgr != nil && vc.mgr.astudio != nil {
+		return vc.mgr.astudio.AnswerWaiting(ctx, rawID, answers)
+	}
+	return sendAgyQuestionAnswers(wtPID, questions, answers)
+}
+
+func (vc *voiceConciergeManager) submitPendingAuth(promptID string, wtPID uint32, optionKey string) (int, error) {
+	if vc.authSubmitFn != nil {
+		return vc.authSubmitFn(promptID, wtPID, optionKey)
+	}
+	if vc.mgr == nil || vc.mgr.authPrompts == nil {
+		return 503, errors.New("认证弹窗管理器不可用")
+	}
+	return vc.mgr.authPrompts.Submit(
+		promptID,
+		wtPID,
+		false,
+		false,
+		map[string]string{"option_key": optionKey},
+		sendSecretToWTBroker,
+	)
+}
+
+func (vc *voiceConciergeManager) executeAnswerSessionQuestion(
+	ctx context.Context,
+	voiceSessionID string,
+	args voiceAnswerSessionQuestionArgs,
+) (string, bool) {
+	fail := func(status, msg string, extra map[string]any) (string, bool) {
+		doc := map[string]any{"ok": false, "status": status, "error": msg}
+		for k, v := range extra {
+			doc[k] = v
+		}
+		return marshalToolJSON(doc), false
+	}
+
+	tab, errMsg := vc.resolveExactLiveDraftTarget(ctx, args.WTPID, args.TargetSession)
+	if errMsg != "" {
+		return fail("error", errMsg, nil)
+	}
+	if tab.ConversationID == "" {
+		return fail("question_expired", "目标会话当前没有可回答的待确认问题", nil)
+	}
+	parsed, err := vc.getTranscript(tab.ConversationID)
+	if err != nil {
+		return fail("question_expired", "读取目标会话问题状态失败", nil)
+	}
+	pq := findPendingQuestion(parsed.items)
+	if pq == nil || len(pq.Questions) == 0 {
+		return fail("question_expired", "目标会话当前没有待回答的问题，可能已过期或已被回答", nil)
+	}
+
+	liveHash := computeQuestionHash(tab.ConversationID, pq)
+	if strings.TrimSpace(args.QuestionHash) == "" || strings.TrimSpace(args.QuestionHash) != liveHash {
+		return fail("question_expired", "待回答问题已变化或过期，已拒绝提交，请重新核对最新问题后再回答", map[string]any{
+			"live_question_hash": liveHash,
+		})
+	}
+	if len(args.Answers) == 0 {
+		return fail("invalid_answer", "缺少回答内容 answers", nil)
+	}
+
+	mapped := make([]agyAnswerItem, len(pq.Questions))
+	answeredIdx := make([]bool, len(pq.Questions))
+	needsConfirm := false
+	var summaryParts []string
+
+	for _, ans := range args.Answers {
+		if ans.QuestionIndex < 0 || ans.QuestionIndex >= len(pq.Questions) {
+			return fail("invalid_answer", fmt.Sprintf("question_index=%d 超出题目范围", ans.QuestionIndex), nil)
+		}
+		if answeredIdx[ans.QuestionIndex] {
+			return fail("invalid_answer", fmt.Sprintf("question_index=%d 重复提交", ans.QuestionIndex), nil)
+		}
+		answeredIdx[ans.QuestionIndex] = true
+		q := pq.Questions[ans.QuestionIndex]
+
+		custom := strings.TrimSpace(ans.CustomText)
+		if custom != "" {
+			if containsForbiddenVoiceResetCommand(custom) {
+				return fail("forbidden_command", "自定义回答禁止包含重置类指令（/clear、/reset、/new）", nil)
+			}
+			if utf8.RuneCountInString(custom) > voiceAnswerCustomTextMaxRunes {
+				return fail("invalid_answer", "custom_text 超过 400 字上限", nil)
+			}
+			mapped[ans.QuestionIndex] = agyAnswerItem{
+				UseOther:  true,
+				OtherText: custom,
+			}
+			needsConfirm = true
+			summaryParts = append(summaryParts, fmt.Sprintf("自定义回答「%s」", truncateRunes(scrubVoiceToolOutput(custom), 40)))
+			continue
+		}
+
+		if len(ans.SelectedOptions) == 0 {
+			return fail("invalid_option", fmt.Sprintf("第 %d 题未选择任何选项", ans.QuestionIndex+1), nil)
+		}
+		if !q.IsMultiSelect && len(ans.SelectedOptions) > 1 {
+			return fail("invalid_option", fmt.Sprintf("第 %d 题为单选题，禁止多选", ans.QuestionIndex+1), nil)
+		}
+		seenOpt := make(map[int]bool, len(ans.SelectedOptions))
+		indices := make([]int, 0, len(ans.SelectedOptions))
+		chosenLabels := make([]string, 0, len(ans.SelectedOptions))
+		for _, rawChoice := range ans.SelectedOptions {
+			idx, ok := matchVoiceQuestionOptionIndex(q.Options, rawChoice)
+			if !ok {
+				return fail("invalid_option", fmt.Sprintf("第 %d 题选项「%s」不匹配任何候选选项", ans.QuestionIndex+1, truncateRunes(scrubVoiceToolOutput(rawChoice), 40)), nil)
+			}
+			if !seenOpt[idx] {
+				seenOpt[idx] = true
+				indices = append(indices, idx)
+				chosenLabels = append(chosenLabels, q.Options[idx])
+			}
+		}
+		if isHighRiskQuestionText(append([]string{q.Question}, chosenLabels...)...) {
+			needsConfirm = true
+		}
+		mapped[ans.QuestionIndex] = agyAnswerItem{
+			SelectedIndices: indices,
+		}
+		summaryParts = append(summaryParts, truncateRunes(scrubVoiceToolOutput(strings.Join(chosenLabels, "、")), 50))
+	}
+
+	for qi, ok := range answeredIdx {
+		if !ok {
+			return fail("invalid_answer", fmt.Sprintf("第 %d 题尚未提供回答", qi+1), nil)
+		}
+	}
+
+	if needsConfirm {
+		answersSigBytes, _ := json.Marshal(mapped)
+		answersSig := string(answersSigBytes)
+		meta := voiceTurnMetaFromContext(ctx)
+		confirmed := false
+		now := vc.now()
+		if voiceSessionID != "" {
+			vc.mu.Lock()
+			if s, ok := vc.sessions[voiceSessionID]; ok && s != nil && s.PendingVoiceQuestion != nil {
+				p := s.PendingVoiceQuestion
+				if now.After(p.ExpiresAt) {
+					s.PendingVoiceQuestion = nil
+				} else if p.TargetWTPID == tab.WTPID && p.TargetConvID == tab.ConversationID &&
+					p.QuestionHash == liveHash && p.AnswersSig == answersSig &&
+					isVoiceAuthApproveConfirm(meta.UserText) {
+					// Atomically consume pending state under lock to prevent concurrent double-submit into PTY.
+					s.PendingVoiceQuestion = nil
+					confirmed = true
+				}
+			}
+			vc.mu.Unlock()
+		}
+		if !confirmed {
+			if voiceSessionID != "" {
+				vc.mu.Lock()
+				s, ok := vc.sessions[voiceSessionID]
+				if !ok {
+					if len(vc.sessions) >= voiceMaxSessions {
+						vc.evictOldestSessionLocked()
+					}
+					s = &voiceSession{ID: voiceSessionID, TargetWTPID: tab.WTPID}
+					vc.sessions[voiceSessionID] = s
+				}
+				s.PendingVoiceQuestion = &voicePendingQuestion{
+					TargetWTPID:  tab.WTPID,
+					TargetConvID: tab.ConversationID,
+					QuestionHash: liveHash,
+					AnswersSig:   answersSig,
+					ExpiresAt:    now.Add(voicePendingQuestionTTL),
+				}
+				s.UpdatedAt = now
+				vc.mu.Unlock()
+			}
+			summary := strings.Join(summaryParts, "；")
+			return marshalToolJSON(map[string]any{
+				"ok":            false,
+				"status":        "need_voice_confirm",
+				"wt_pid":        tab.WTPID,
+				"question_hash": liveHash,
+				"summary":       summary,
+				"instruction":   fmt.Sprintf("该回答涉及高危关键词或自定义文本，需要用户二次口头确认。请简短朗读即将提交的答案「%s」，请用户明确说确认后再提交。", summary),
+			}), true
+		}
+	}
+
+	if err := vc.answerQuestion(ctx, tab.ConversationID, tab.WTPID, pq.Questions, mapped); err != nil {
+		return fail("error", "提交问题回答失败: "+scrubVoiceToolOutput(err.Error()), nil)
+	}
+
+	if voiceSessionID != "" {
+		vc.mu.Lock()
+		if s, ok := vc.sessions[voiceSessionID]; ok && s != nil {
+			s.PendingVoiceQuestion = nil
+		}
+		vc.mu.Unlock()
+	}
+	if vc.mgr != nil {
+		if vc.mgr.dismissed != nil {
+			vc.mgr.dismissed.Clear(tab.ConversationID, tab.WTPID)
+		}
+		vc.mgr.notify()
+	}
+	vc.invalidateFocusSnapshot(tab.WTPID)
+
+	summary := strings.Join(summaryParts, "；")
+	return marshalToolJSON(map[string]any{
+		"ok":            true,
+		"status":        "answered",
+		"wt_pid":        tab.WTPID,
+		"question_hash": liveHash,
+		"summary":       summary,
+		"instruction":   fmt.Sprintf("已把你的选择「%s」提交给目标会话，请简短口语告知用户已选好并继续推进。", summary),
+	}), true
+}
+
+func (vc *voiceConciergeManager) executeApproveSessionAuth(
+	ctx context.Context,
+	voiceSessionID string,
+	args voiceApproveSessionAuthArgs,
+) (string, bool) {
+	fail := func(status, msg string, extra map[string]any) (string, bool) {
+		doc := map[string]any{"ok": false, "status": status, "error": msg}
+		for k, v := range extra {
+			doc[k] = v
+		}
+		return marshalToolJSON(doc), false
+	}
+
+	tab, errMsg := vc.resolveExactLiveDraftTarget(ctx, args.WTPID, args.TargetSession)
+	if errMsg != "" {
+		return fail("error", errMsg, nil)
+	}
+
+	// Context Fail-Closed gate: NEVER allow voice auth approval over public web gateway or active federated turns.
+	if isVoicePublicWebGatewayContext(ctx) {
+		return fail("blocked_context", "安全策略禁止在临时公网 Web 会话中通过语音审批权限，请在桌面或配对手机端操作", nil)
+	}
+	if vc.isActiveFedTurnPresent(tab.WTPID) {
+		return fail("blocked_context", "当前会话正处于活跃跨机协作回合，安全策略禁止语音审批权限，请亲自核对屏幕操作", nil)
+	}
+
+	clearPendingAuth := func() {
+		if voiceSessionID == "" {
+			return
+		}
+		vc.mu.Lock()
+		if s, ok := vc.sessions[voiceSessionID]; ok && s != nil {
+			s.PendingVoiceAuth = nil
+		}
+		vc.mu.Unlock()
+	}
+
+	live := vc.getPendingAuthForWT(tab.WTPID)
+	if live == nil {
+		clearPendingAuth()
+		return fail("no_pending_auth", "目标会话当前没有待处理的权限确认弹窗", nil)
+	}
+
+	reqPromptID := strings.TrimSpace(args.PromptID)
+	if reqPromptID == "" {
+		clearPendingAuth()
+		return fail("invalid_prompt_id", "缺少必填参数 prompt_id，请先核对当前权限弹窗编号", map[string]any{
+			"live_prompt_id": live.PromptID,
+		})
+	}
+	if reqPromptID != live.PromptID {
+		clearPendingAuth()
+		return fail("auth_prompt_changed", "权限确认弹窗已变更，已拒绝执行，请重新查看最新弹窗", map[string]any{
+			"live_prompt_id": live.PromptID,
+		})
+	}
+
+	// Kind Fail-Closed gate: askpass / pty_secret / oauth_handoff are NEVER allowed via voice.
+	if live.Kind != "tui_confirm" {
+		clearPendingAuth()
+		return fail("blocked_high_risk", "涉及密码或账号登录，安全策略不允许语音代填，请直接在手机屏幕上输入", map[string]any{
+			"kind":        live.Kind,
+			"instruction": "请直接告知用户「涉及密码或账号登录，安全策略不允许语音代填，请直接在手机屏幕上输入」。",
+		})
+	}
+
+	optKey := strings.TrimSpace(args.OptionKey)
+	var matchedOpt *PendingAuthOption
+	for i := range live.Options {
+		if live.Options[i].Key == optKey {
+			cp := live.Options[i]
+			matchedOpt = &cp
+			break
+		}
+	}
+	if matchedOpt == nil {
+		return fail("invalid_option", "option_key 未精确命中当前权限弹窗的任何选项", nil)
+	}
+
+	isReject := isVoiceAuthRejectOptionKey(matchedOpt.Key)
+	if !isReject && isHighRiskAuthText(live.Title, live.SourceHint, matchedOpt.Label, matchedOpt.RawLabel) {
+		clearPendingAuth()
+		return fail("blocked_high_risk", "该权限确认命中高危操作黑名单，安全策略禁止语音批准，仅允许语音拒绝或在手机屏幕亲自点按", map[string]any{
+			"instruction": "请告知用户该弹窗涉及高危操作，安全策略不允许语音批准，请到手机屏幕上亲自点按，或者说「拒绝」让我帮你取消。",
+		})
+	}
+
+	liveHash := computeAuthActionHash(live, tab.WTPID, matchedOpt.Key)
+	meta := voiceTurnMetaFromContext(ctx)
+
+	if !isReject {
+		// Mandatory two-stage action_hash confirmation: NEVER auto-approve in a single turn.
+		now := vc.now()
+		stage2Authorized := false
+		toctouChanged := false
+
+		if voiceSessionID != "" {
+			vc.mu.Lock()
+			if s, ok := vc.sessions[voiceSessionID]; ok && s != nil && s.PendingVoiceAuth != nil {
+				p := s.PendingVoiceAuth
+				if now.After(p.ExpiresAt) {
+					s.PendingVoiceAuth = nil
+				} else if p.TargetWTPID == tab.WTPID {
+					if p.PromptID != live.PromptID || p.ActionHash != liveHash {
+						// Prompt swapped or mutated between Stage 1 and Stage 2 -> fail-closed TOCTOU reject!
+						s.PendingVoiceAuth = nil
+						toctouChanged = true
+					} else if p.OptionKey == matchedOpt.Key && isVoiceAuthApproveConfirm(meta.UserText) {
+						// Atomically consume pending auth under lock to prevent concurrent double-submit.
+						s.PendingVoiceAuth = nil
+						stage2Authorized = true
+					}
+				}
+			}
+			vc.mu.Unlock()
+		}
+
+		if toctouChanged {
+			return fail("auth_prompt_changed", "检测到权限弹窗内容或编号在确认期间发生变化，已出于安全原因拒绝执行，请重新核对最新弹窗", map[string]any{
+				"live_prompt_id": live.PromptID,
+			})
+		}
+
+		if !stage2Authorized {
+			if voiceSessionID != "" {
+				vc.mu.Lock()
+				s, ok := vc.sessions[voiceSessionID]
+				if !ok {
+					if len(vc.sessions) >= voiceMaxSessions {
+						vc.evictOldestSessionLocked()
+					}
+					s = &voiceSession{ID: voiceSessionID, TargetWTPID: tab.WTPID}
+					vc.sessions[voiceSessionID] = s
+				}
+				s.PendingVoiceAuth = &voicePendingAuth{
+					TargetWTPID: tab.WTPID,
+					PromptID:    live.PromptID,
+					OptionKey:   matchedOpt.Key,
+					ActionHash:  liveHash,
+					ExpiresAt:   now.Add(voicePendingAuthTTL),
+				}
+				s.UpdatedAt = now
+				vc.mu.Unlock()
+			}
+			actionSummary := truncateRunes(scrubVoiceToolOutput(strings.TrimSpace(
+				strings.Join([]string{live.Title, live.SourceHint, matchedOpt.Label}, " · "),
+			)), 140)
+			return marshalToolJSON(map[string]any{
+				"ok":             false,
+				"status":         "need_voice_confirm",
+				"wt_pid":         tab.WTPID,
+				"prompt_id":      live.PromptID,
+				"option_key":     matchedOpt.Key,
+				"action_hash":    liveHash,
+				"action_summary": actionSummary,
+				"instruction":    fmt.Sprintf("已挂起权限审批待二次确认。请简短口语朗读真实操作摘要「%s」，请用户明确回复确认后再放行，绝不要声称已经批准。", actionSummary),
+			}), true
+		}
+	}
+
+	// Stage 2 final live re-check right before Submit to close any remaining TOCTOU window.
+	liveCheck := vc.getPendingAuthForWT(tab.WTPID)
+	if liveCheck == nil || liveCheck.PromptID != live.PromptID || computeAuthActionHash(liveCheck, tab.WTPID, matchedOpt.Key) != liveHash {
+		clearPendingAuth()
+		return fail("auth_prompt_changed", "权限确认弹窗在提交前已变化或消失，已拒绝执行", nil)
+	}
+
+	if _, err := vc.submitPendingAuth(liveCheck.PromptID, tab.WTPID, matchedOpt.Key); err != nil {
+		clearPendingAuth()
+		return fail("error", "提交权限操作失败: "+scrubVoiceToolOutput(err.Error()), nil)
+	}
+
+	clearPendingAuth()
+	vc.invalidateFocusSnapshot(tab.WTPID)
+	if vc.mgr != nil {
+		vc.mgr.notify()
+	}
+
+	statusStr := "approved"
+	instruction := fmt.Sprintf("已帮你批准「%s」，请简短口语回执已放行。", truncateRunes(scrubVoiceToolOutput(matchedOpt.Label), 32))
+	if isReject {
+		statusStr = "rejected"
+		instruction = fmt.Sprintf("已帮你拒绝/取消该权限弹窗（%s），请简短口语回执。", truncateRunes(scrubVoiceToolOutput(matchedOpt.Label), 32))
+	}
+	log.Printf("[voice] approve_session_auth status=%s wt_pid=%d prompt_id=%s kind=%s option=%s action_hash=%s",
+		statusStr, tab.WTPID, liveCheck.PromptID, liveCheck.Kind, matchedOpt.Key, liveHash)
+
+	return marshalToolJSON(map[string]any{
+		"ok":          true,
+		"status":      statusStr,
+		"wt_pid":      tab.WTPID,
+		"prompt_id":   liveCheck.PromptID,
+		"option_key":  matchedOpt.Key,
+		"action_hash": liveHash,
+		"instruction": instruction,
+	}), true
 }

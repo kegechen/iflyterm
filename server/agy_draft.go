@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -26,11 +27,38 @@ type ServerSessionDraft struct {
 }
 
 type agyDraftStore struct {
-	mu          sync.Mutex
-	path        string
-	drafts      map[string]ServerSessionDraft
-	rev         uint64
-	onListeners []func(convID string, wtPID uint32)
+	mu            sync.Mutex
+	path          string
+	drafts        map[string]ServerSessionDraft
+	rev           uint64
+	onListeners   []func(convID string, wtPID uint32)
+	undoConsumeFn func(convID string, wtPID uint32, ttl time.Duration) (string, bool)
+	undoAppliedFn func(convID string, wtPID uint32, restored ServerSessionDraft)
+}
+
+func (s *agyDraftStore) SetVoiceUndoHooks(
+	consumeFn func(convID string, wtPID uint32, ttl time.Duration) (string, bool),
+	appliedFn func(convID string, wtPID uint32, restored ServerSessionDraft),
+) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.undoConsumeFn = consumeFn
+	s.undoAppliedFn = appliedFn
+	s.mu.Unlock()
+}
+
+func (s *agyDraftStore) getVoiceUndoHooks() (
+	func(convID string, wtPID uint32, ttl time.Duration) (string, bool),
+	func(convID string, wtPID uint32, restored ServerSessionDraft),
+) {
+	if s == nil {
+		return nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.undoConsumeFn, s.undoAppliedFn
 }
 
 func (s *agyDraftStore) AddOnChangeListener(fn func(convID string, wtPID uint32)) {
@@ -463,5 +491,86 @@ func registerAgyDraftRoutes(
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
+	})
+
+	// Single-step undo for the most recent voice/composer draft replacement/revision (10m TTL).
+	mux.HandleFunc("/api/agy/draft/undo", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST only", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		r.Body = http.MaxBytesReader(w, r.Body, 4096)
+		var req struct {
+			PID            uint32 `json:"pid"`
+			ConversationID string `json:"conversation_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":    false,
+				"code":  "invalid_json",
+				"error": "invalid json",
+			})
+			return
+		}
+		cid, bpid, err := resolveDraftTarget(mgr, req.ConversationID, req.PID, getCachedTitle)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":    false,
+				"code":  "invalid_target",
+				"error": err.Error(),
+			})
+			return
+		}
+		consumeFn, appliedFn := drafts.getVoiceUndoHooks()
+		if consumeFn == nil {
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":    false,
+				"code":  "no_undo_snapshot",
+				"error": "没有可撤销的近期草稿快照",
+			})
+			return
+		}
+		prevText, ok := consumeFn(cid, bpid, 10*time.Minute)
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":    false,
+				"code":  "no_undo_snapshot",
+				"error": "没有可撤销的近期草稿快照",
+			})
+			return
+		}
+		d, changed, err := drafts.Set(cid, bpid, prevText)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":    false,
+				"code":  "draft_save_failed",
+				"error": err.Error(),
+			})
+			return
+		}
+		if changed && mgr != nil {
+			mgr.notify()
+		}
+		if appliedFn != nil {
+			appliedFn(cid, bpid, d)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":               true,
+			"conversation_id":  cid,
+			"bound_pid":        bpid,
+			"draft_text":       d.Text,
+			"draft_chars":      utf8.RuneCountInString(strings.TrimSpace(d.Text)),
+			"draft_updated_at": d.UpdatedAt,
+		})
 	})
 }
