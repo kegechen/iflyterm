@@ -22,11 +22,14 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.core.widget.NestedScrollView
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
+import java.util.WeakHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 enum class AppThemeMode(val prefValue: String, val label: String) {
@@ -43,9 +46,20 @@ enum class AppThemeMode(val prefValue: String, val label: String) {
     }
 }
 
-class MaxHeightScrollView(context: Context, private val maxHeightPx: Int) : NestedScrollView(context) {
+class MaxHeightScrollView(context: Context, initialMaxHeightPx: Int) : NestedScrollView(context) {
+    val baseMaxHeightPx: Int = initialMaxHeightPx
+    private var maxHeightPx: Int = initialMaxHeightPx
+
     init {
         isNestedScrollingEnabled = true
+    }
+
+    fun setMaxHeightPx(px: Int) {
+        val clamped = px.coerceAtLeast(0)
+        if (maxHeightPx != clamped) {
+            maxHeightPx = clamped
+            requestLayout()
+        }
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -66,6 +80,94 @@ class MaxHeightScrollView(context: Context, private val maxHeightPx: Int) : Nest
 
 object ThemeHelper {
     const val KEY_THEME_MODE = "app_theme_mode"
+    private val sheetBaseBottomPadding = WeakHashMap<View, Int>()
+
+    private fun findFirstMaxHeightScrollView(view: View): MaxHeightScrollView? {
+        if (view is MaxHeightScrollView) return view
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                val found = findFirstMaxHeightScrollView(view.getChildAt(i))
+                if (found != null) return found
+            }
+        }
+        return null
+    }
+
+    private fun containsEditableInput(view: View): Boolean {
+        if (view is EditText) return true
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                if (containsEditableInput(view.getChildAt(i))) return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Applies targetSdk 35 edge-to-edge navigation bar and IME bottom insets to a BottomSheet
+     * root without double padding (paired with `paddingBottomSystemWindowInsets=false`).
+     * Idempotent on the same [root]: preserves the initial [baseBottomPaddingPx] across calls.
+     * Dynamically tightens [scrollView] (or the primary MaxHeightScrollView when the sheet has
+     * editable inputs) while IME is shown so action buttons stay visible above the keyboard.
+     */
+    fun applyBottomSheetInsets(
+        root: View,
+        baseBottomPaddingPx: Int = root.paddingBottom,
+        scrollView: MaxHeightScrollView? = null,
+        imeScrollReserveDp: Float = 220f
+    ) {
+        val baseBottom = sheetBaseBottomPadding.getOrPut(root) { baseBottomPaddingPx }
+        val baseLeft = root.paddingLeft
+        val baseTop = root.paddingTop
+        val baseRight = root.paddingRight
+        val dp = root.resources.displayMetrics.density
+
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+            val navBars = insets.getInsets(
+                WindowInsetsCompat.Type.navigationBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val topBars = insets.getInsets(
+                WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            val extraBottom = maxOf(navBars.bottom, ime.bottom)
+            if (v.paddingBottom != baseBottom + extraBottom ||
+                v.paddingLeft != baseLeft ||
+                v.paddingTop != baseTop ||
+                v.paddingRight != baseRight
+            ) {
+                v.setPadding(baseLeft, baseTop, baseRight, baseBottom + extraBottom)
+            }
+
+            val targetScroll = scrollView ?: if (ime.bottom > 0) {
+                if (containsEditableInput(v)) findFirstMaxHeightScrollView(v) else null
+            } else {
+                findFirstMaxHeightScrollView(v)
+            }
+            if (targetScroll != null && targetScroll.baseMaxHeightPx > 0) {
+                if (ime.bottom > 0) {
+                    val screenH = v.resources.displayMetrics.heightPixels
+                    val reservePx = (imeScrollReserveDp * dp).toInt()
+                    val avail = (screenH - ime.bottom - topBars.top - reservePx).coerceAtLeast((110 * dp).toInt())
+                    targetScroll.setMaxHeightPx(minOf(targetScroll.baseMaxHeightPx, avail))
+                } else {
+                    targetScroll.setMaxHeightPx(targetScroll.baseMaxHeightPx)
+                }
+            }
+            insets
+        }
+        if (root.isAttachedToWindow) {
+            ViewCompat.requestApplyInsets(root)
+        } else {
+            root.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) {
+                    v.removeOnAttachStateChangeListener(this)
+                    ViewCompat.requestApplyInsets(v)
+                }
+                override fun onViewDetachedFromWindow(v: View) = Unit
+            })
+        }
+    }
 
     fun getThemeMode(prefs: SharedPreferences): AppThemeMode =
         AppThemeMode.fromPref(prefs.getString(KEY_THEME_MODE, AppThemeMode.SYSTEM.prefValue))
@@ -104,11 +206,13 @@ object ThemeHelper {
     fun createStyledSheet(context: Context): Pair<BottomSheetDialog, LinearLayout> {
         val dp = context.resources.displayMetrics.density
         val dialog = BottomSheetDialog(context, R.style.ThemeOverlay_TailTerm_BottomSheet)
+        val baseBottom = (18 * dp).toInt()
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundResource(R.drawable.bg_bottom_sheet)
-            setPadding((18 * dp).toInt(), (10 * dp).toInt(), (18 * dp).toInt(), (18 * dp).toInt())
+            setPadding((18 * dp).toInt(), (10 * dp).toInt(), (18 * dp).toInt(), baseBottom)
         }
+        applyBottomSheetInsets(root, baseBottom)
         // Drag handle pill
         val handle = View(context).apply {
             setBackgroundResource(R.drawable.bg_sheet_handle)
@@ -359,7 +463,7 @@ object ThemeHelper {
             text = positiveText
             textSize = 14f
             if (isDangerous) {
-                backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(context, R.color.status_red))
+                backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(context, R.color.danger_fill))
                 setTextColor(Color.WHITE)
             }
             setOnClickListener {
@@ -482,7 +586,7 @@ object ThemeHelper {
                 setTextColor(
                     ContextCompat.getColor(
                         context,
-                        if (opt.isDangerous) R.color.status_red else R.color.text_primary
+                        if (opt.isDangerous) R.color.danger_text else R.color.text_primary
                     )
                 )
             })
@@ -572,6 +676,7 @@ object ThemeHelper {
             addView(form)
         }
         root.addView(scroll)
+        applyBottomSheetInsets(root, root.paddingBottom, scrollView = scroll, imeScrollReserveDp = 210f)
 
         fun hideIme() {
             val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager

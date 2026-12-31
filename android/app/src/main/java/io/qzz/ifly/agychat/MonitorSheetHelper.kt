@@ -62,12 +62,11 @@ object MonitorSheetHelper {
      */
     fun resolveContextColor(context: Context, pct: Double): Int {
         val v = if (pct.isFinite()) pct.coerceIn(0.0, 100.0) else 0.0
-        val dark = ThemeHelper.isNightMode(context)
         return when {
-            v >= 85.0 -> Color.parseColor(if (dark) "#F87171" else "#DC2626")
-            v >= 70.0 -> Color.parseColor(if (dark) "#FB923C" else "#EA580C")
-            v >= 50.0 -> Color.parseColor(if (dark) "#FACC15" else "#CA8A04")
-            else -> Color.parseColor(if (dark) "#4ADE80" else "#16A34A")
+            v >= 85.0 -> ContextCompat.getColor(context, R.color.status_red_text)
+            v >= 70.0 -> ContextCompat.getColor(context, R.color.status_orange_text)
+            v >= 50.0 -> ContextCompat.getColor(context, R.color.status_amber_text)
+            else -> ContextCompat.getColor(context, R.color.status_green_text)
         }
     }
 
@@ -843,7 +842,12 @@ object MonitorSheetHelper {
                 item.addView(TextView(context).apply {
                     text = metaParts.joinToString(" · ")
                     textSize = 11f
-                    setTextColor(ContextCompat.getColor(context, R.color.text_muted))
+                    setTextColor(
+                        ContextCompat.getColor(
+                            context,
+                            if (isCurrent) R.color.text_secondary else R.color.text_muted
+                        )
+                    )
                     setPadding(0, (4 * dp).toInt(), 0, 0)
                 })
 

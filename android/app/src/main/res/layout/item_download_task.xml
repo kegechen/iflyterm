@@ -78,7 +78,7 @@
                     android:paddingEnd="7dp"
                     android:paddingBottom="2dp"
                     android:text="下载中"
-                    android:textColor="@color/accent_blue"
+                    android:textColor="@color/accent_blue_text"
                     android:textSize="11sp" />
             </LinearLayout>
 
@@ -196,7 +196,7 @@
             android:paddingStart="10dp"
             android:paddingEnd="10dp"
             android:text="删除"
-            android:textColor="@color/status_red"
+            android:textColor="@color/status_red_text"
             android:textSize="12.5sp" />
     </LinearLayout>
 </LinearLayout>

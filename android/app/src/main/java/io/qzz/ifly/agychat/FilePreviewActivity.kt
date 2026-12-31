@@ -141,6 +141,7 @@ class FilePreviewActivity : AppCompatActivity() {
     private var galleryAdapter: ImageGalleryAdapter? = null
     private val galleryStates = HashMap<Int, GalleryPageState>()
     private val galleryLoadJobs = HashMap<Int, Job>()
+    private var loadFileJob: Job? = null
     private val previewTempFiles = Collections.synchronizedSet(LinkedHashSet<File>())
 
     private fun deleteTempFileAsync(file: File?) {
@@ -220,6 +221,7 @@ class FilePreviewActivity : AppCompatActivity() {
         binding.btnPreviewDownload.setOnClickListener { saveRemoteFileToDownloads() }
         binding.btnPreviewShare.setOnClickListener { shareCurrentFile() }
         binding.btnPreviewMore.setOnClickListener { showPreviewMoreMenu() }
+        binding.btnPreviewRetry.setOnClickListener { loadFileContent() }
         binding.btnToggleMode.setOnClickListener {
             showMarkdownRendered = !showMarkdownRendered
             renderTextContent()
@@ -770,9 +772,21 @@ class FilePreviewActivity : AppCompatActivity() {
     }
 
     private fun loadFileContent() {
+        loadFileJob?.cancel()
         binding.viewPreviewLoading.visibility = View.VISIBLE
-        scope.launch {
+        binding.pbPreviewLoading.visibility = View.VISIBLE
+        binding.btnPreviewRetry.visibility = View.GONE
+        binding.tvLoadingHint.text = "正在读取文件内容..."
+        binding.tvLoadingHint.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
+        binding.tvPreviewMeta.text = "加载中..."
+        binding.scrollMarkdown.visibility = View.GONE
+        binding.scrollCodeVertical.visibility = View.GONE
+        binding.imagePreviewContainer.visibility = View.GONE
+        loadFileJob = scope.launch {
             try {
+                if (remotePath.isBlank() && localUriStr.isBlank()) {
+                    throw IOException("缺少文件路径，无法预览")
+                }
                 val localMime = if (localUriStr.isNotBlank()) {
                     runCatching { contentResolver.getType(Uri.parse(localUriStr)) }.getOrNull().orEmpty()
                 } else {
@@ -854,7 +868,10 @@ class FilePreviewActivity : AppCompatActivity() {
             } catch (t: Throwable) {
                 if (isFinishing || isDestroyed || t is HostSwitchingException) return@launch
                 binding.viewPreviewLoading.visibility = View.VISIBLE
-                binding.tvLoadingHint.text = "加载失败：${t.message}"
+                binding.pbPreviewLoading.visibility = View.GONE
+                binding.tvLoadingHint.text = "加载失败：${t.message.orEmpty().ifBlank { "无法读取文件内容" }}"
+                binding.tvLoadingHint.setTextColor(ContextCompat.getColor(this@FilePreviewActivity, R.color.status_red_text))
+                binding.btnPreviewRetry.visibility = View.VISIBLE
                 binding.tvPreviewMeta.text = "加载失败"
             }
         }

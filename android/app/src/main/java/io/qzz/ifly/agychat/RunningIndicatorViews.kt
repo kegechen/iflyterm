@@ -140,11 +140,14 @@ class RunningOrbitBadgeView @JvmOverloads constructor(
     private val textMutedColor = ContextCompat.getColor(context, R.color.text_muted)
 
     private val statusBlue = ContextCompat.getColor(context, R.color.status_blue)
-    private val accentBlue = ContextCompat.getColor(context, R.color.accent_blue)
+    private val accentBlueText = ContextCompat.getColor(context, R.color.accent_blue_text)
     private val statusAmber = ContextCompat.getColor(context, R.color.status_amber)
+    private val statusAmberText = ContextCompat.getColor(context, R.color.status_amber_text)
     private val statusRed = ContextCompat.getColor(context, R.color.status_red)
+    private val statusRedText = ContextCompat.getColor(context, R.color.status_red_text)
     private val statusIndigo = ContextCompat.getColor(context, R.color.status_indigo)
     private val statusGreen = ContextCompat.getColor(context, R.color.status_green)
+    private val statusGreenText = ContextCompat.getColor(context, R.color.status_green_text)
 
     private val isDarkTheme = ColorUtils.calculateLuminance(pillFillColor) <= 0.5
 
@@ -262,11 +265,11 @@ class RunningOrbitBadgeView @JvmOverloads constructor(
     }
 
     private fun resolveTextColor(state: SessionVisualState): Int = when (state) {
-        SessionVisualState.RUNNING -> accentBlue
-        SessionVisualState.NEEDS_REVIEW -> statusAmber
-        SessionVisualState.ERROR -> statusRed
+        SessionVisualState.RUNNING -> accentBlueText
+        SessionVisualState.NEEDS_REVIEW -> statusAmberText
+        SessionVisualState.ERROR -> statusRedText
         SessionVisualState.WAITING -> statusIndigo
-        SessionVisualState.IDLE -> statusGreen
+        SessionVisualState.IDLE -> statusGreenText
         SessionVisualState.TERM -> textSecondaryColor
         SessionVisualState.HISTORY -> textMutedColor
     }

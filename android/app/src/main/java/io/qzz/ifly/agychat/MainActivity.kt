@@ -5013,7 +5013,7 @@ class MainActivity : AppCompatActivity() {
                             TextView(this@MainActivity).apply {
                                 text = "加载 AStudio 信息失败：${e.message}"
                                 textSize = 12.5f
-                                setTextColor(Color.parseColor("#DC2626"))
+                                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.status_red_text))
                                 setPadding(0, (4 * dp).toInt(), 0, (8 * dp).toInt())
                             }
                         )
@@ -6387,7 +6387,7 @@ class ConversationListAdapter(
                 b.tvPreview.text = buildHighlightedSnippet(row.searchHit, row.searchHighlightQuery)
             } else if (row.draftPreview.isNotEmpty()) {
                 val sb = SpannableStringBuilder("[草稿] ")
-                sb.setSpan(ForegroundColorSpan(Color.parseColor("#F87171")), 0, 4, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.setSpan(ForegroundColorSpan(ContextCompat.getColor(b.root.context, R.color.status_red_text)), 0, 4, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                 sb.append(row.draftPreview.replace('\n', ' '))
                 b.tvPreview.text = sb
             } else if (!tab.hasAgy) {
@@ -6484,8 +6484,8 @@ class ConversationListAdapter(
             if (showReasonBar) {
                 b.llStateReasonBar.visibility = View.VISIBLE
                 val (barBgRes, reasonColorRes) = when (tab.runState) {
-                    SessionStateHelper.STATE_NEEDS_REVIEW -> R.drawable.bg_state_bar_review to R.color.status_amber
-                    SessionStateHelper.STATE_ERROR -> R.drawable.bg_state_bar_error to R.color.status_red
+                    SessionStateHelper.STATE_NEEDS_REVIEW -> R.drawable.bg_state_bar_review to R.color.status_amber_text
+                    SessionStateHelper.STATE_ERROR -> R.drawable.bg_state_bar_error to R.color.status_red_text
                     else -> R.drawable.bg_state_bar_waiting to R.color.status_indigo
                 }
                 b.llStateReasonBar.setBackgroundResource(barBgRes)
@@ -6604,7 +6604,7 @@ class ConversationListAdapter(
                 b.tvPreview.text = buildHighlightedSnippet(row.searchHit, row.searchHighlightQuery)
             } else if (row.draftPreview.isNotEmpty()) {
                 val sb = SpannableStringBuilder("[草稿] ")
-                sb.setSpan(ForegroundColorSpan(Color.parseColor("#F87171")), 0, 4, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.setSpan(ForegroundColorSpan(ContextCompat.getColor(b.root.context, R.color.status_red_text)), 0, 4, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                 sb.append(row.draftPreview.replace('\n', ' '))
                 b.tvPreview.text = sb
             } else {

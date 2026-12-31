@@ -4164,11 +4164,11 @@ class ChatActivity : AppCompatActivity() {
             ContextCompat.getColor(
                 this,
                 when {
-                    wsDisconnected -> R.color.status_amber
-                    !isSide && runState == SessionStateHelper.STATE_NEEDS_REVIEW -> R.color.status_amber
-                    !isSide && runState == SessionStateHelper.STATE_ERROR -> R.color.status_red
+                    wsDisconnected -> R.color.status_amber_text
+                    !isSide && runState == SessionStateHelper.STATE_NEEDS_REVIEW -> R.color.status_amber_text
+                    !isSide && runState == SessionStateHelper.STATE_ERROR -> R.color.status_red_text
                     isWaitingState -> R.color.status_indigo
-                    isHeaderRunning -> R.color.accent_blue
+                    isHeaderRunning -> R.color.accent_blue_text
                     else -> R.color.text_secondary
                 }
             )
@@ -6625,15 +6625,15 @@ class ChatMessageAdapter(
                 }
                 "sent" -> {
                     b.tvUserStatus.text = timePrefix + if (opt.isSteer) "⚡ 已引导发送 · 等待响应" else "已发出 · 等待响应"
-                    b.tvUserStatus.setTextColor(ContextCompat.getColor(b.root.context, R.color.accent_blue))
+                    b.tvUserStatus.setTextColor(ContextCompat.getColor(b.root.context, R.color.accent_blue_text))
                 }
                 "unconfirmed" -> {
                     b.tvUserStatus.text = "${timePrefix}终端未确认收到 · 点此重发或编辑"
-                    b.tvUserStatus.setTextColor(ContextCompat.getColor(b.root.context, R.color.status_amber))
+                    b.tvUserStatus.setTextColor(ContextCompat.getColor(b.root.context, R.color.status_amber_text))
                 }
                 else -> {
                     b.tvUserStatus.text = "${timePrefix}发送失败 · 点此重试或编辑"
-                    b.tvUserStatus.setTextColor(ContextCompat.getColor(b.root.context, R.color.status_red))
+                    b.tvUserStatus.setTextColor(ContextCompat.getColor(b.root.context, R.color.status_red_text))
                 }
             }
             b.boxUserBubble.setOnLongClickListener(null)

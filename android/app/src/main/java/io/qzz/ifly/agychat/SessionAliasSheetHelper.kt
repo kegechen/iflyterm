@@ -355,7 +355,7 @@ object SessionAliasSheetHelper {
             text = "✨ AI 总结"
             textSize = 12.5f
             setTypeface(typeface, Typeface.BOLD)
-            setTextColor(ContextCompat.getColor(activity, R.color.accent_blue))
+            setTextColor(ContextCompat.getColor(activity, R.color.accent_blue_text))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = 8f * dp
@@ -440,9 +440,9 @@ object SessionAliasSheetHelper {
             val cpLen = cleaned.codePointCount(0, cleaned.length)
             tvAliasCount.text = "$cpLen/$MAX_ALIAS_CHARS"
             if (errMsg != null) {
-                tvAliasCount.setTextColor(ContextCompat.getColor(activity, R.color.status_red))
+                tvAliasCount.setTextColor(ContextCompat.getColor(activity, R.color.status_red_text))
                 tvAliasHint.text = errMsg
-                tvAliasHint.setTextColor(ContextCompat.getColor(activity, R.color.status_red))
+                tvAliasHint.setTextColor(ContextCompat.getColor(activity, R.color.status_red_text))
                 tvAliasPreview.visibility = View.GONE
             } else {
                 tvAliasCount.setTextColor(ContextCompat.getColor(activity, R.color.text_muted))

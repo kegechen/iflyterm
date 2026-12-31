@@ -143,7 +143,7 @@ object AStudioSheetHelper {
                     TextView(activity).apply {
                         text = "检测到电脑端 AStudio 版本为 ${st.localVersion}，远程控制需要 3.8.6 及以上版本，请先升级电脑端 AStudio。"
                         textSize = 12f
-                        setTextColor(ContextCompat.getColor(activity, R.color.status_amber))
+                        setTextColor(ContextCompat.getColor(activity, R.color.status_amber_text))
                         setBackgroundResource(R.drawable.bg_tool_card)
                         setPadding((12 * dp).toInt(), (9 * dp).toInt(), (12 * dp).toInt(), (9 * dp).toInt())
                     },
@@ -161,7 +161,7 @@ object AStudioSheetHelper {
                     TextView(activity).apply {
                         text = "检测到电脑端 AStudio 尚未启动，请先启动并在桌面端开启远程控制。"
                         textSize = 12f
-                        setTextColor(ContextCompat.getColor(activity, R.color.status_amber))
+                        setTextColor(ContextCompat.getColor(activity, R.color.status_amber_text))
                     }
                 )
                 if (st.canLaunch) {
@@ -212,7 +212,7 @@ object AStudioSheetHelper {
                     TextView(activity).apply {
                         text = st.lastError
                         textSize = 12f
-                        setTextColor(Color.parseColor("#DC2626"))
+                        setTextColor(ContextCompat.getColor(activity, R.color.status_red_text))
                         setPadding(0, 0, 0, (8 * dp).toInt())
                     }
                 )
@@ -270,7 +270,7 @@ object AStudioSheetHelper {
                                 if (bindErr is HostSwitchingException) return@launch
                                 if (!isAlive(seq)) return@launch
                                 tvQrHint.text = "远控链接格式无效：${bindErr.message}"
-                                tvQrHint.setTextColor(Color.parseColor("#DC2626"))
+                                tvQrHint.setTextColor(ContextCompat.getColor(activity, R.color.status_red_text))
                                 return@launch
                             }
                         }
@@ -435,7 +435,7 @@ object AStudioSheetHelper {
                         if (err is HostSwitchingException) return@launch
                         if (!isAlive(seq)) return@launch
                         tvQrHint.text = "获取二维码失败：${err.message}"
-                        tvQrHint.setTextColor(Color.parseColor("#DC2626"))
+                        tvQrHint.setTextColor(ContextCompat.getColor(activity, R.color.status_red_text))
                     } finally {
                         if (isAlive(seq)) {
                             btnQr.isEnabled = true
@@ -463,9 +463,9 @@ object AStudioSheetHelper {
                 else -> "● 已登录 · 等待桌面在线"
             }
             val statusColor = if (st.connected && st.desktopOnline) {
-                ContextCompat.getColor(activity, R.color.status_green)
+                ContextCompat.getColor(activity, R.color.status_green_text)
             } else {
-                ContextCompat.getColor(activity, R.color.status_amber)
+                ContextCompat.getColor(activity, R.color.status_amber_text)
             }
             contentBox.addView(
                 TextView(activity).apply {
@@ -499,7 +499,7 @@ object AStudioSheetHelper {
                     TextView(activity).apply {
                         text = "本机 AStudio 版本为 ${st.localVersion}，远程控制需要 3.8.6 及以上版本，请先升级电脑端 AStudio。"
                         textSize = 12f
-                        setTextColor(ContextCompat.getColor(activity, R.color.status_amber))
+                        setTextColor(ContextCompat.getColor(activity, R.color.status_amber_text))
                         setBackgroundResource(R.drawable.bg_tool_card)
                         setPadding((12 * dp).toInt(), (9 * dp).toInt(), (12 * dp).toInt(), (9 * dp).toInt())
                     },
@@ -514,7 +514,7 @@ object AStudioSheetHelper {
                     TextView(activity).apply {
                         text = st.lastError
                         textSize = 12f
-                        setTextColor(Color.parseColor("#DC2626"))
+                        setTextColor(ContextCompat.getColor(activity, R.color.status_red_text))
                         setPadding(0, 0, 0, (8 * dp).toInt())
                     }
                 )
@@ -532,7 +532,7 @@ object AStudioSheetHelper {
                         setTextColor(
                             ContextCompat.getColor(
                                 activity,
-                                if (active) R.color.accent_blue else R.color.text_primary
+                                if (active) R.color.accent_blue_text else R.color.text_primary
                             )
                         )
                         setBackgroundResource(if (active) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
@@ -662,7 +662,7 @@ object AStudioSheetHelper {
             ).apply {
                 text = "解除绑定并退出"
                 textSize = 13f
-                setTextColor(Color.parseColor("#DC2626"))
+                setTextColor(ContextCompat.getColor(activity, R.color.status_red_text))
             }
             btnLogout.setOnClickListener {
                 ThemeHelper.showConfirmSheet(
@@ -736,7 +736,7 @@ object AStudioSheetHelper {
                         TextView(activity).apply {
                             text = "读取 AStudio 状态失败：${e.message}"
                             textSize = 12.5f
-                            setTextColor(Color.parseColor("#DC2626"))
+                            setTextColor(ContextCompat.getColor(activity, R.color.status_red_text))
                             setPadding(0, (8 * dp).toInt(), 0, (10 * dp).toInt())
                         }
                     )
@@ -885,7 +885,7 @@ object AStudioSheetHelper {
                             setTextColor(
                                 ContextCompat.getColor(
                                     activity,
-                                    if (active) R.color.accent_blue else R.color.text_secondary
+                                    if (active) R.color.accent_blue_text else R.color.text_secondary
                                 )
                             )
                             setOnClickListener {
@@ -915,7 +915,7 @@ object AStudioSheetHelper {
                             setTextColor(
                                 ContextCompat.getColor(
                                     activity,
-                                    if (active) R.color.accent_blue else R.color.text_primary
+                                    if (active) R.color.accent_blue_text else R.color.text_primary
                                 )
                             )
                             setOnClickListener {
@@ -964,7 +964,7 @@ object AStudioSheetHelper {
                             setTextColor(
                                 ContextCompat.getColor(
                                     activity,
-                                    if (active) R.color.accent_blue else R.color.text_secondary
+                                    if (active) R.color.accent_blue_text else R.color.text_secondary
                                 )
                             )
                             setOnClickListener {
@@ -1023,7 +1023,7 @@ object AStudioSheetHelper {
                     TextView(activity).apply {
                         text = "拉取模型失败：${e.message}"
                         textSize = 12.5f
-                        setTextColor(Color.parseColor("#DC2626"))
+                        setTextColor(ContextCompat.getColor(activity, R.color.status_red_text))
                     }
                 )
             }

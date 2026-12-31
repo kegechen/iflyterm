@@ -731,7 +731,7 @@ object SlashCompletionHelper {
                 textSize = 13.5f
                 typeface = Typeface.MONOSPACE
                 setTypeface(typeface, Typeface.BOLD)
-                setTextColor(ContextCompat.getColor(activity, R.color.accent_blue))
+                setTextColor(ContextCompat.getColor(activity, R.color.accent_blue_text))
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
                 maxWidth = (180 * dp).toInt()
@@ -870,7 +870,7 @@ object SlashCompletionHelper {
                         textSize = 13.5f
                         typeface = Typeface.MONOSPACE
                         setTypeface(typeface, Typeface.BOLD)
-                        setTextColor(ContextCompat.getColor(activity, R.color.accent_blue))
+                        setTextColor(ContextCompat.getColor(activity, R.color.accent_blue_text))
                         maxLines = 1
                         ellipsize = TextUtils.TruncateAt.END
                         maxWidth = (180 * dp).toInt()
@@ -897,7 +897,7 @@ object SlashCompletionHelper {
                         topRow.addView(TextView(activity).apply {
                             text = sheetBadge
                             textSize = 10.5f
-                            setTextColor(ContextCompat.getColor(activity, R.color.accent_blue))
+                            setTextColor(ContextCompat.getColor(activity, R.color.accent_blue_text))
                             setBackgroundResource(R.drawable.bg_badge_version)
                             setPadding((6 * dp).toInt(), (1.5f * dp).toInt(), (6 * dp).toInt(), (1.5f * dp).toInt())
                         })

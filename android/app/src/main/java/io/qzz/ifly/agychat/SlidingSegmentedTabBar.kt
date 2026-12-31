@@ -43,7 +43,7 @@ class SlidingSegmentedTabBar(
     private val gapPx = (4 * dp).toInt()
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private val colorEvaluator = ArgbEvaluator()
-    private val activeTitleColor = ContextCompat.getColor(context, R.color.accent_blue)
+    private val activeTitleColor = ContextCompat.getColor(context, R.color.accent_blue_text)
     private val inactiveTitleColor = ContextCompat.getColor(context, R.color.text_secondary)
     private val activeSubColor = ContextCompat.getColor(context, R.color.text_secondary)
     private val inactiveSubColor = ContextCompat.getColor(context, R.color.text_muted)

@@ -277,7 +277,7 @@ object SessionRoleSheetHelper {
             text = "当前电脑端版本暂不支持会话角色，请先升级电脑端服务。"
             textSize = 12f
             setLineSpacing(0f, 1.25f)
-            setTextColor(ContextCompat.getColor(activity, R.color.status_amber))
+            setTextColor(ContextCompat.getColor(activity, R.color.status_amber_text))
             background = buildSoftBannerBg(activity, ContextCompat.getColor(activity, R.color.status_amber))
             setPadding((12 * dp).toInt(), (8 * dp).toInt(), (12 * dp).toInt(), (8 * dp).toInt())
             visibility = View.GONE
@@ -375,7 +375,7 @@ object SessionRoleSheetHelper {
         val tvPromptReset = TextView(activity).apply {
             text = "恢复默认"
             textSize = 11.5f
-            setTextColor(ContextCompat.getColor(activity, R.color.accent_blue))
+            setTextColor(ContextCompat.getColor(activity, R.color.accent_blue_text))
             setPadding((8 * dp).toInt(), (2 * dp).toInt(), (8 * dp).toInt(), (2 * dp).toInt())
             isClickable = true
             isFocusable = true
@@ -417,7 +417,7 @@ object SessionRoleSheetHelper {
         val tvExtraClear = TextView(activity).apply {
             text = "清空"
             textSize = 11.5f
-            setTextColor(ContextCompat.getColor(activity, R.color.accent_blue))
+            setTextColor(ContextCompat.getColor(activity, R.color.accent_blue_text))
             setPadding((8 * dp).toInt(), (2 * dp).toInt(), (8 * dp).toInt(), (2 * dp).toInt())
             isClickable = true
             isFocusable = true
@@ -497,7 +497,7 @@ object SessionRoleSheetHelper {
             text = "重试"
             textSize = 12f
             setTypeface(typeface, Typeface.BOLD)
-            setTextColor(ContextCompat.getColor(activity, R.color.accent_blue))
+            setTextColor(ContextCompat.getColor(activity, R.color.accent_blue_text))
             setPadding((10 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt())
             isClickable = true
             isFocusable = true
@@ -619,7 +619,7 @@ object SessionRoleSheetHelper {
 
             if (hasExistingRole) {
                 btnClearOrCancel.text = if (submitting && btnClearOrCancel.tag == "clearing") "清除中…" else "清除角色"
-                btnClearOrCancel.setTextColor(ContextCompat.getColor(activity, R.color.status_red))
+                btnClearOrCancel.setTextColor(ContextCompat.getColor(activity, R.color.danger_text))
                 btnClearOrCancel.isEnabled = !clearLocked
                 btnClearOrCancel.alpha = if (clearLocked) 0.55f else 1f
             } else {
@@ -1062,7 +1062,7 @@ object SessionRoleSheetHelper {
                     } else {
                         detailLoading = false
                         detailLoadFailed = true
-                        tvSyncStatus.setTextColor(ContextCompat.getColor(activity, R.color.status_amber))
+                        tvSyncStatus.setTextColor(ContextCompat.getColor(activity, R.color.status_amber_text))
                         tvSyncStatus.text = if (needsDetailGuardOnFail) {
                             "当前角色详情加载失败，为防覆盖已有职责或附加约束，请点击重试"
                         } else {

@@ -129,7 +129,7 @@
                     android:paddingEnd="7dp"
                     android:paddingBottom="2dp"
                     android:text="标为空闲"
-                    android:textColor="@color/status_amber"
+                    android:textColor="@color/status_amber_text"
                     android:textSize="10.5sp"
                     android:textStyle="bold"
                     android:visibility="gone" />
@@ -451,7 +451,7 @@
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:text="需要你确认选择"
-                android:textColor="@color/accent_blue"
+                android:textColor="@color/accent_blue_text"
                 android:textSize="13sp"
                 android:textStyle="bold" />
 
@@ -752,7 +752,7 @@
                 android:paddingStart="8dp"
                 android:paddingEnd="8dp"
                 android:text="清空"
-                android:textColor="@color/status_red"
+                android:textColor="@color/status_red_text"
                 android:textSize="12sp" />
 
             <TextView
@@ -762,7 +762,7 @@
                 android:paddingStart="6dp"
                 android:paddingEnd="4dp"
                 android:text="收起 ▾"
-                android:textColor="@color/accent_blue"
+                android:textColor="@color/accent_blue_text"
                 android:textSize="12sp" />
         </LinearLayout>
 
@@ -913,7 +913,7 @@
                         android:ellipsize="end"
                         android:maxLines="1"
                         android:text="引用 AI 助手"
-                        android:textColor="@color/accent_blue"
+                        android:textColor="@color/accent_blue_text"
                         android:textSize="11.5sp"
                         android:textStyle="bold" />
 

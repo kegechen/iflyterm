@@ -1176,11 +1176,13 @@ object GlobalMoreSheetHelper {
     private fun createSettingsSheet(context: Context): Pair<BottomSheetDialog, LinearLayout> {
         val dp = context.resources.displayMetrics.density
         val dialog = BottomSheetDialog(context, R.style.ThemeOverlay_TailTerm_BottomSheet)
+        val baseBottom = (16 * dp).toInt()
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundResource(R.drawable.bg_settings_sheet)
-            setPadding((14 * dp).toInt(), (10 * dp).toInt(), (14 * dp).toInt(), (16 * dp).toInt())
+            setPadding((14 * dp).toInt(), (10 * dp).toInt(), (14 * dp).toInt(), baseBottom)
         }
+        ThemeHelper.applyBottomSheetInsets(root, baseBottom)
         val handle = View(context).apply {
             setBackgroundResource(R.drawable.bg_sheet_handle)
         }
@@ -1352,8 +1354,8 @@ object GlobalMoreSheetHelper {
                 ContextCompat.getColor(
                     context,
                     when {
-                        item.isDangerous -> R.color.status_red
-                        item.isWarning -> R.color.status_amber
+                        item.isDangerous -> R.color.danger_text
+                        item.isWarning -> R.color.status_amber_text
                         else -> R.color.text_primary
                     }
                 )

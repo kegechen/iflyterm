@@ -236,7 +236,7 @@
                 android:foreground="?attr/selectableItemBackgroundBorderless"
                 android:maxLines="1"
                 android:text="待确认 0"
-                android:textColor="@color/status_amber"
+                android:textColor="@color/status_amber_text"
                 android:textSize="11sp"
                 android:visibility="gone" />
 
@@ -251,7 +251,7 @@
                 android:foreground="?attr/selectableItemBackgroundBorderless"
                 android:maxLines="1"
                 android:text="出错 0"
-                android:textColor="@color/status_red"
+                android:textColor="@color/status_red_text"
                 android:textSize="11sp"
                 android:visibility="gone" />
         </LinearLayout>

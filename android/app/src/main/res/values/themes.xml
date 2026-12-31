@@ -14,9 +14,12 @@
 
     <style name="ThemeOverlay.TailTerm.BottomSheet" parent="ThemeOverlay.Material3.BottomSheetDialog">
         <item name="bottomSheetStyle">@style/Widget.TailTerm.BottomSheet</item>
+        <item name="enableEdgeToEdge">true</item>
+        <item name="android:windowSoftInputMode">adjustResize</item>
     </style>
 
     <style name="Widget.TailTerm.BottomSheet" parent="Widget.Material3.BottomSheet.Modal">
         <item name="android:background">@drawable/bg_bottom_sheet</item>
+        <item name="paddingBottomSystemWindowInsets">false</item>
     </style>
 </resources>

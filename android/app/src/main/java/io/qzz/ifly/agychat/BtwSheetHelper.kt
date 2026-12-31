@@ -31,6 +31,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.recyclerview.widget.LinearLayoutManager
@@ -142,8 +144,18 @@ object BtwSheetHelper {
 
     private class MaxHeightLinearLayout(
         context: Context,
-        private val maxHeightPx: Int
+        initialMaxHeightPx: Int
     ) : LinearLayout(context) {
+        private var maxHeightPx: Int = initialMaxHeightPx
+
+        fun setMaxHeightPx(px: Int) {
+            val clamped = px.coerceAtLeast(0)
+            if (maxHeightPx != clamped) {
+                maxHeightPx = clamped
+                requestLayout()
+            }
+        }
+
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             val capped = if (maxHeightPx > 0) {
                 val mode = MeasureSpec.getMode(heightMeasureSpec)
@@ -202,10 +214,11 @@ object BtwSheetHelper {
         @Suppress("DEPRECATION")
         dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
 
+        val baseBottomPad = (12 * dp).toInt()
         val root = MaxHeightLinearLayout(activity, maxSheetH).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundResource(R.drawable.bg_bottom_sheet)
-            setPadding((14 * dp).toInt(), (10 * dp).toInt(), (14 * dp).toInt(), (12 * dp).toInt())
+            setPadding((14 * dp).toInt(), (10 * dp).toInt(), (14 * dp).toInt(), baseBottomPad)
         }
 
         // Handle pill
@@ -305,9 +318,47 @@ object BtwSheetHelper {
         )
 
         // Middle message area (empty placeholder + RecyclerView)
+        val defaultContentMinH = (220 * dp).toInt()
+        val imeContentMinH = (96 * dp).toInt()
         val contentHost = FrameLayout(activity).apply {
-            minimumHeight = (220 * dp).toInt()
+            minimumHeight = defaultContentMinH
         }
+        val baseLeftPad = root.paddingLeft
+        val baseTopPad = root.paddingTop
+        val baseRightPad = root.paddingRight
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+            val navBars = insets.getInsets(
+                WindowInsetsCompat.Type.navigationBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val topBars = insets.getInsets(
+                WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            val extraBottom = maxOf(navBars.bottom, ime.bottom)
+            if (v.paddingBottom != baseBottomPad + extraBottom) {
+                v.setPadding(baseLeftPad, baseTopPad, baseRightPad, baseBottomPad + extraBottom)
+            }
+            if (ime.bottom > 0) {
+                val screenH = v.resources.displayMetrics.heightPixels
+                root.setMaxHeightPx(minOf(maxSheetH, (screenH - topBars.top - (16 * dp).toInt()).coerceAtLeast((260 * dp).toInt())))
+                if (contentHost.minimumHeight != imeContentMinH) {
+                    contentHost.minimumHeight = imeContentMinH
+                }
+            } else {
+                root.setMaxHeightPx(maxSheetH)
+                if (contentHost.minimumHeight != defaultContentMinH) {
+                    contentHost.minimumHeight = defaultContentMinH
+                }
+            }
+            insets
+        }
+        root.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {
+                v.removeOnAttachStateChangeListener(this)
+                ViewCompat.requestApplyInsets(v)
+            }
+            override fun onViewDetachedFromWindow(v: View) = Unit
+        })
         val emptyBox = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER

@@ -25,11 +25,12 @@
 
     <color name="text_primary">#F0F4F8</color>
     <color name="text_secondary">#94A3B8</color>
-    <color name="text_muted">#64748B</color>
+    <color name="text_muted">#8B9BB2</color>
     <color name="icon_primary">#E8EEF5</color>
     <color name="icon_secondary">#94A3B8</color>
 
-    <color name="accent_blue">#3B82F6</color>
+    <color name="accent_blue">#2563EB</color>
+    <color name="accent_blue_text">#60A5FA</color>
     <color name="bg_send_active">#E2E8F0</color>
     <color name="icon_send_active">#0F172A</color>
     <color name="bg_send_disabled">#273142</color>
@@ -37,8 +38,14 @@
     <color name="icon_stop">#F0F4F8</color>
     <color name="status_blue">#3B82F6</color>
     <color name="status_green">#22C55E</color>
+    <color name="status_green_text">#4ADE80</color>
     <color name="status_amber">#F59E0B</color>
+    <color name="status_amber_text">#FBBF24</color>
+    <color name="status_orange_text">#FB923C</color>
     <color name="status_red">#EF4444</color>
+    <color name="status_red_text">#F87171</color>
+    <color name="danger_text">#F87171</color>
+    <color name="danger_fill">#DC2626</color>
     <color name="status_indigo">#818CF8</color>
     <color name="bg_state_bar_review">#1FF59E0B</color>
     <color name="border_state_bar_review">#42F59E0B</color>

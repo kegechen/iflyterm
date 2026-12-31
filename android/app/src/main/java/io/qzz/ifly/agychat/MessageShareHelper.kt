@@ -111,8 +111,36 @@ object MessageShareHelper {
     )
     private val SENTENCE_SPLIT_RE = Regex("""(?<=[。！？!?；;])\s*|(?<=\.)\s+(?=[A-Z\u4E00-\u9FFF])""")
     private val SENSITIVE_SECRET_RE = Regex(
-        """-----BEGIN [^\r\n]*PRIVATE KEY-----|(?i)\bBearer\s+\S+|\bsk-[A-Za-z0-9_-]{4,}|\bghp_[A-Za-z0-9]{4,}|\bgithub_pat_[A-Za-z0-9_]{4,}|\bAKIA[0-9A-Z]{16}\b|(?i)\b(?:password|token)\s*=\s*\S+"""
+        """-----BEGIN [^\r\n]*PRIVATE KEY-----|(?i)\bBearer\s+(?!\[已脱敏\])[A-Za-z0-9._~+/=-]{6,}|\bsk-(?!\[已脱敏\])[A-Za-z0-9_-]{8,}|\bghp_(?!\[已脱敏\])[A-Za-z0-9]{8,}|\bgho_(?!\[已脱敏\])[A-Za-z0-9]{8,}|\bgithub_pat_(?!\[已脱敏\])[A-Za-z0-9_]{8,}|\bAIza(?!\[已脱敏\])[0-9A-Za-z_-]{20,}|\bxox[baprs]-(?!\[已脱敏\])[0-9A-Za-z-]{10,}|\bAKIA[0-9A-Z]{16}\b|(?i)\b(?:password|passwd|token|api_?key|secret)['"]?\s*[:=]\s*['"]?(?!\[已脱敏\])[^\s'",;}]{4,}['"]?"""
     )
+    private val REDACT_PEM_BLOCK_RE = Regex("""-----BEGIN [^\r\n]*PRIVATE KEY-----[\s\S]*?-----END [^\r\n]*PRIVATE KEY-----""")
+    private val REDACT_PEM_HEAD_RE = Regex("""-----BEGIN [^\r\n]*PRIVATE KEY-----""")
+    private val REDACT_BEARER_RE = Regex("""(?i)(\bBearer\s+)(?!\[已脱敏\])[A-Za-z0-9._~+/=-]{6,}""")
+    private val REDACT_SK_RE = Regex("""\bsk-(?!\[已脱敏\])[A-Za-z0-9_-]{8,}""")
+    private val REDACT_GHP_RE = Regex("""\bghp_(?!\[已脱敏\])[A-Za-z0-9]{8,}""")
+    private val REDACT_GHO_RE = Regex("""\bgho_(?!\[已脱敏\])[A-Za-z0-9]{8,}""")
+    private val REDACT_GH_PAT_RE = Regex("""\bgithub_pat_(?!\[已脱敏\])[A-Za-z0-9_]{8,}""")
+    private val REDACT_AIZA_RE = Regex("""\bAIza(?!\[已脱敏\])[0-9A-Za-z_-]{20,}""")
+    private val REDACT_XOX_RE = Regex("""\b(xox[baprs]-)(?!\[已脱敏\])[0-9A-Za-z-]{10,}""")
+    private val REDACT_AKIA_RE = Regex("""\bAKIA[0-9A-Z]{16}\b""")
+    private val REDACT_KV_RE = Regex("""(?i)(\b(?:password|passwd|token|api_?key|secret)['"]?\s*[:=]\s*['"]?)(?!\[已脱敏\])[^\s'",;}]{4,}(['"]?)""")
+
+    fun redactSensitiveText(text: String): String {
+        if (text.isEmpty()) return text
+        var out = text
+        out = REDACT_PEM_BLOCK_RE.replace(out, "[PRIVATE KEY 已脱敏]")
+        out = REDACT_PEM_HEAD_RE.replace(out, "[PRIVATE KEY 已脱敏]")
+        out = REDACT_BEARER_RE.replace(out, "$1[已脱敏]")
+        out = REDACT_SK_RE.replace(out, "sk-[已脱敏]")
+        out = REDACT_GHP_RE.replace(out, "ghp_[已脱敏]")
+        out = REDACT_GHO_RE.replace(out, "gho_[已脱敏]")
+        out = REDACT_GH_PAT_RE.replace(out, "github_pat_[已脱敏]")
+        out = REDACT_AIZA_RE.replace(out, "AIza[已脱敏]")
+        out = REDACT_XOX_RE.replace(out, "$1[已脱敏]")
+        out = REDACT_AKIA_RE.replace(out, "AKIA[已脱敏]")
+        out = REDACT_KV_RE.replace(out, "$1[已脱敏]$2")
+        return out
+    }
 
     private val shareFileSeq = AtomicInteger(0)
 
@@ -301,13 +329,16 @@ object MessageShareHelper {
             digestNote = ""
         )
 
+        var redactedQuestionOverride: String? = null
+
         fun resolveActivePayload(): SharePayload {
             val md = when (options.contentMode) {
                 ContentMode.DIGEST -> if (digest.wasCompacted) digest.markdown else normalized.answerMarkdown
                 ContentMode.CUSTOM -> options.customMarkdown.ifBlank { normalized.answerMarkdown }
                 ContentMode.FULL -> normalized.answerMarkdown
             }
-            return normalized.copy(answerMarkdown = md)
+            val qText = redactedQuestionOverride ?: normalized.questionText
+            return normalized.copy(answerMarkdown = md, questionText = qText)
         }
 
         val dp = activity.resources.displayMetrics.density
@@ -342,7 +373,7 @@ object MessageShareHelper {
             setTextColor(if (isNightUi) Color.parseColor("#FCD34D") else Color.parseColor("#B45309"))
         }
         val btnSecretRedact = TextView(activity).apply {
-            text = "去脱敏"
+            text = "一键脱敏"
             textSize = 11.5f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(if (isNightUi) Color.parseColor("#FEF3C7") else Color.parseColor("#92400E"))
@@ -455,7 +486,7 @@ object MessageShareHelper {
             tv.setTextColor(
                 ContextCompat.getColor(
                     activity,
-                    if (selected) R.color.accent_blue else R.color.text_secondary
+                    if (selected) R.color.accent_blue_text else R.color.text_secondary
                 )
             )
         }
@@ -633,7 +664,31 @@ object MessageShareHelper {
             }
         }
 
-        btnSecretRedact.setOnClickListener { openExcerptEditor(openInFreeEditTab = true) }
+        btnSecretRedact.setOnClickListener {
+            if (!isReady || isExporting || sheetDismissed) return@setOnClickListener
+            val active = resolveActivePayload()
+            val redactedAnswer = redactSensitiveText(active.answerMarkdown)
+            val answerChanged = redactedAnswer != active.answerMarkdown
+            var questionChanged = false
+            if (options.includeQuestion && active.questionText.isNotBlank()) {
+                val redactedQ = redactSensitiveText(active.questionText)
+                if (redactedQ != active.questionText) {
+                    redactedQuestionOverride = redactedQ
+                    questionChanged = true
+                }
+            }
+            if (answerChanged) {
+                excerptSelectedIds = null
+                options.customMarkdown = redactedAnswer
+                options.contentMode = ContentMode.CUSTOM
+            }
+            if (answerChanged || questionChanged) {
+                schedulePreviewRender(debounceMs = 0L)
+                Toast.makeText(activity, "已自动脱敏敏感凭据，可点「节选/编辑」微调", Toast.LENGTH_SHORT).show()
+            } else {
+                openExcerptEditor(openInFreeEditTab = true)
+            }
+        }
 
         chipDigest.setOnClickListener {
             if (isReady && !isExporting && digest.wasCompacted) {
@@ -2533,7 +2588,7 @@ object MessageShareHelper {
         fun makeQuickLink(label: String): TextView = TextView(activity).apply {
             text = label
             textSize = 12f
-            setTextColor(ContextCompat.getColor(activity, R.color.accent_blue))
+            setTextColor(ContextCompat.getColor(activity, R.color.accent_blue_text))
             setPadding((8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
             isClickable = true
             isFocusable = true
@@ -2604,7 +2659,7 @@ object MessageShareHelper {
         fun updateBlocksUi() {
             val totalChars = blocks.filter { it.id in selectedIds }.sumOf { it.markdown.length }
             tvSelectedStat.text = "已选 ${selectedIds.size}/${blocks.size} 段 · 约 $totalChars 字"
-            val accentColor = ContextCompat.getColor(activity, R.color.accent_blue)
+            val accentColor = ContextCompat.getColor(activity, R.color.accent_blue_text)
             val mutedColor = ContextCompat.getColor(activity, R.color.text_muted)
             for ((blk, card, tvCheck) in rowViews) {
                 val checked = blk.id in selectedIds
