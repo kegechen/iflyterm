@@ -1174,7 +1174,7 @@ func runWebServer(args []string) (exitCode int) {
 			}
 			// Only allow closing verified wt-mirror session PIDs.
 			var target *liveSession
-			for _, s := range listLiveSessions() {
+			for _, s := range listRawLiveSessions() {
 				if int(s.Info.PID) == pidNum {
 					cp := s
 					target = &cp

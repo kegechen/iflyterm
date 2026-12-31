@@ -44,7 +44,7 @@ func querySessionInfo(sf SessionFile) (SessionInfo, error) {
 	return info, nil
 }
 
-func listLiveSessions() []liveSession {
+func listRawLiveSessions() []liveSession {
 	files := loadLiveSessionFiles()
 	if len(files) == 0 {
 		return nil
@@ -65,6 +65,235 @@ func listLiveSessions() []liveSession {
 	for _, r := range results {
 		if r != nil {
 			out = append(out, *r)
+		}
+	}
+	return out
+}
+
+func listLiveSessions() []liveSession {
+	return filterAttachViewerSessions(listRawLiveSessions())
+}
+
+type attachProcCacheEntry struct {
+	isAttach  bool
+	checkedAt time.Time
+}
+
+var (
+	attachProcCacheMu sync.Mutex
+	attachProcCache   = make(map[uint32]attachProcCacheEntry)
+)
+
+const attachProcCacheTTL = 15 * time.Second
+
+func isMirrorBinaryName(name string) bool {
+	base := stripExeSuffix(name)
+	return base == "iflyterm" || base == "wt-mirror" || base == "tailterm"
+}
+
+func splitCmdLineHeadTokens(cmdLine string, maxTokens int) []string {
+	var out []string
+	var cur strings.Builder
+	var quote rune
+	inTok := false
+	for _, r := range cmdLine {
+		if quote != 0 {
+			if r == quote {
+				quote = 0
+			} else {
+				cur.WriteRune(r)
+			}
+			continue
+		}
+		if r == '"' || r == '\'' {
+			quote = r
+			inTok = true
+			continue
+		}
+		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
+			if inTok {
+				out = append(out, cur.String())
+				cur.Reset()
+				inTok = false
+				if maxTokens > 0 && len(out) >= maxTokens {
+					return out
+				}
+			}
+			continue
+		}
+		cur.WriteRune(r)
+		inTok = true
+	}
+	if inTok {
+		out = append(out, cur.String())
+	}
+	return out
+}
+
+// isAttachSubcommandArgs reports whether a mirror CLI process invocation is `attach` / `a`.
+func isAttachSubcommandArgs(args []string, cmdLine string) bool {
+	sub := ""
+	if len(args) >= 2 {
+		sub = strings.TrimSpace(args[1])
+	} else if cmdLine != "" {
+		toks := splitCmdLineHeadTokens(cmdLine, 2)
+		if len(toks) >= 2 {
+			sub = strings.TrimSpace(toks[1])
+		}
+	}
+	return strings.EqualFold(sub, "attach") || strings.EqualFold(sub, "a")
+}
+
+func isAttachProcessCached(pid uint32) bool {
+	now := time.Now()
+	attachProcCacheMu.Lock()
+	if ent, ok := attachProcCache[pid]; ok && now.Sub(ent.checkedAt) < attachProcCacheTTL {
+		attachProcCacheMu.Unlock()
+		return ent.isAttach
+	}
+	attachProcCacheMu.Unlock()
+
+	args, _ := queryProcessCommandArgsNative(pid)
+	cmdLine := ""
+	if len(args) < 2 {
+		cmdLine = queryProcessCommandLineNative(pid)
+	}
+	isAttach := isAttachSubcommandArgs(args, cmdLine)
+
+	attachProcCacheMu.Lock()
+	if len(attachProcCache) > 256 {
+		attachProcCache = make(map[uint32]attachProcCacheEntry, 32)
+	}
+	attachProcCache[pid] = attachProcCacheEntry{isAttach: isAttach, checkedAt: now}
+	attachProcCacheMu.Unlock()
+	return isAttach
+}
+
+// filterAttachViewerSessions hides outer `iflyterm run` shell tabs whose sole purpose is
+// hosting a nested `iflyterm attach` client attached to another live session. Such outer
+// shells otherwise show up as duplicate plain terminals (HasAgy=false) mirroring the target's
+// OSC title. Sessions running any live AI agent process are never hidden.
+func filterAttachViewerSessions(sessions []liveSession) []liveSession {
+	if len(sessions) == 0 {
+		return sessions
+	}
+	procs := snapshotProcesses()
+	if len(procs) == 0 {
+		return sessions
+	}
+	return filterAttachViewerSessionsWithProcs(sessions, procs, isAttachProcessCached)
+}
+
+func filterAttachViewerSessionsWithProcs(
+	sessions []liveSession,
+	procs map[uint32]procEntry,
+	isAttachFn func(pid uint32) bool,
+) []liveSession {
+	if len(sessions) == 0 || len(procs) == 0 || isAttachFn == nil {
+		return sessions
+	}
+	children := make(map[uint32][]procEntry, len(procs)/2)
+	for _, p := range procs {
+		if p.PPID != 0 && p.PPID != p.PID {
+			children[p.PPID] = append(children[p.PPID], p)
+		}
+	}
+
+	out := make([]liveSession, 0, len(sessions))
+	for _, s := range sessions {
+		wtPID := s.Info.PID
+		if wtPID == 0 {
+			out = append(out, s)
+			continue
+		}
+		type node struct {
+			pid   uint32
+			depth int
+		}
+		queue := []node{{pid: wtPID, depth: 0}}
+		visited := map[uint32]bool{wtPID: true}
+		hasAgent := false
+		var mirrorChildren []uint32
+
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			if cur.depth >= 12 {
+				continue
+			}
+			for _, ch := range children[cur.pid] {
+				if visited[ch.PID] {
+					continue
+				}
+				visited[ch.PID] = true
+				if isAgentCandidateProc(ch.Name) {
+					hasAgent = true
+				}
+				if isMirrorBinaryName(ch.Name) {
+					mirrorChildren = append(mirrorChildren, ch.PID)
+				}
+				queue = append(queue, node{pid: ch.PID, depth: cur.depth + 1})
+			}
+		}
+
+		isNestedAttachViewer := false
+		if !hasAgent && len(mirrorChildren) > 0 {
+			for _, mpid := range mirrorChildren {
+				if isAttachFn(mpid) {
+					isNestedAttachViewer = true
+					break
+				}
+			}
+		}
+		if !isNestedAttachViewer {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func detectCurrentHostingWTPID(sessions []liveSession, procs map[uint32]procEntry) uint32 {
+	sessionPIDs := make(map[uint32]bool, len(sessions))
+	for _, s := range sessions {
+		if s.Info.PID != 0 {
+			sessionPIDs[s.Info.PID] = true
+		}
+	}
+	if len(sessionPIDs) == 0 {
+		return 0
+	}
+	if raw := strings.TrimSpace(os.Getenv("IFLYTERM_WT_PID")); raw != "" {
+		if parsed, err := strconv.ParseUint(raw, 10, 32); err == nil && sessionPIDs[uint32(parsed)] {
+			return uint32(parsed)
+		}
+	}
+	if len(procs) == 0 {
+		return 0
+	}
+	cur := uint32(os.Getpid())
+	visited := make(map[uint32]bool, 16)
+	for depth := 0; depth < 16 && cur != 0 && !visited[cur]; depth++ {
+		visited[cur] = true
+		p, ok := procs[cur]
+		if !ok || p.PPID == 0 || p.PPID == cur {
+			break
+		}
+		if sessionPIDs[p.PPID] {
+			return p.PPID
+		}
+		cur = p.PPID
+	}
+	return 0
+}
+
+func filterSelfSessionForAttach(sessions []liveSession, selfWTPID uint32) []liveSession {
+	if selfWTPID == 0 || len(sessions) == 0 {
+		return sessions
+	}
+	out := make([]liveSession, 0, len(sessions))
+	for _, s := range sessions {
+		if s.Info.PID != selfWTPID {
+			out = append(out, s)
 		}
 	}
 	return out
@@ -133,9 +362,19 @@ func runAttach(args []string) int {
 		}
 	}
 
-	sessions := listLiveSessions()
+	rawSessions := listRawLiveSessions()
+	procs := snapshotProcesses()
+	selfWTPID := detectCurrentHostingWTPID(rawSessions, procs)
+	if target != "" && selfWTPID != 0 {
+		if num, err := strconv.Atoi(target); err == nil && num > 0 && uint32(num) == selfWTPID {
+			fmt.Printf("不能附着到当前终端自身 (PID=%d)。\n", selfWTPID)
+			return 1
+		}
+	}
+	allSessions := filterAttachViewerSessionsWithProcs(rawSessions, procs, isAttachProcessCached)
+	sessions := filterSelfSessionForAttach(allSessions, selfWTPID)
 	if len(sessions) == 0 {
-		fmt.Println("当前没有可连接的终端会话。")
+		fmt.Println("当前没有可连接的其他终端会话。")
 		return 1
 	}
 
@@ -257,7 +496,7 @@ func runAttach(args []string) int {
 			case <-time.After(150 * time.Millisecond):
 			}
 			consoleCtrl.Restore()
-			fmt.Print("\x1b[0m\r\n[iFlyTerm] 已断开连接（远端终端会话保持运行）。\r\n")
+			fmt.Print("\x1b]0;\x07\x1b[0m\r\n[iFlyTerm] 已断开连接（远端终端会话保持运行）。\r\n")
 		})
 	}
 	defer cleanup()
