@@ -497,35 +497,54 @@ jobs:
         uses: actions/cache@v4
         with:
           path: android/app/libs/sherpa-onnx-static-link-onnxruntime-1.13.8.aar
-          key: sherpa-onnx-aar-1.13.8-0dca55c15b73ddfe
+          key: sherpa-onnx-aar-1.13.8-0dca55c15b73ddfe-v2
 
       - name: Ensure & verify Sherpa-ONNX AAR (SHA-256 & 16KB ELF alignment)
         run: |
           set -euo pipefail
           AAR_NAME="sherpa-onnx-static-link-onnxruntime-1.13.8.aar"
-          AAR_SHA256="0dca55c15b73ddfe1e36a9f969b413ec357f94984344a51278595e29aa05fbd8"
+          HF_SHA256="0dca55c15b73ddfe1e36a9f969b413ec357f94984344a51278595e29aa05fbd8"
+          GH_SHA256="b22c3fc1b6a45666d28892bb2f7694beeb77a8362d7ebd77c1a5431ec9435471"
           AAR_PATH="android/app/libs/${AAR_NAME}"
           mkdir -p android/app/libs
+          is_known_aar_sha() {
+            [ "$1" = "$HF_SHA256" ] || [ "$1" = "$GH_SHA256" ]
+          }
           if [ -f "$AAR_PATH" ]; then
             ACTUAL=$(sha256sum "$AAR_PATH" | awk '{print tolower($1)}')
-            if [ "$ACTUAL" != "$AAR_SHA256" ]; then
-              echo "Cached AAR SHA-256 mismatch ($ACTUAL != $AAR_SHA256), re-downloading..."
+            if ! is_known_aar_sha "$ACTUAL"; then
+              echo "Cached AAR SHA-256 mismatch ($ACTUAL), re-downloading..."
               rm -f "$AAR_PATH"
             fi
           fi
           if [ ! -f "$AAR_PATH" ]; then
-            curl -fL --retry 3 --connect-timeout 15 --max-time 300 \
-              "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/${AAR_NAME}" \
-              -o "${AAR_PATH}.tmp"
-            ACTUAL=$(sha256sum "${AAR_PATH}.tmp" | awk '{print tolower($1)}')
-            if [ "$ACTUAL" != "$AAR_SHA256" ]; then
-              echo "ERROR: SHA-256 mismatch for ${AAR_NAME} (got=$ACTUAL want=$AAR_SHA256)" >&2
+            if curl -fL --retry 3 --connect-timeout 15 --max-time 300 \
+              "https://huggingface.co/csukuangfj2/sherpa-onnx-libs/resolve/main/android/aar/1.13.8/${AAR_NAME}" \
+              -o "${AAR_PATH}.tmp"; then
+              ACTUAL=$(sha256sum "${AAR_PATH}.tmp" | awk '{print tolower($1)}')
+              if [ "$ACTUAL" != "$HF_SHA256" ]; then
+                echo "ERROR: HuggingFace SHA-256 mismatch for ${AAR_NAME} (got=$ACTUAL want=$HF_SHA256)" >&2
+                rm -f "${AAR_PATH}.tmp"
+                exit 1
+              fi
+              mv -f "${AAR_PATH}.tmp" "$AAR_PATH"
+            else
               rm -f "${AAR_PATH}.tmp"
-              exit 1
+              echo "HuggingFace download failed, falling back to official k2-fsa/sherpa-onnx GitHub Release..."
+              curl -fL --retry 3 --connect-timeout 15 --max-time 300 \
+                "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/${AAR_NAME}" \
+                -o "${AAR_PATH}.tmp"
+              ACTUAL=$(sha256sum "${AAR_PATH}.tmp" | awk '{print tolower($1)}')
+              if [ "$ACTUAL" != "$GH_SHA256" ]; then
+                echo "ERROR: GitHub Release SHA-256 mismatch for ${AAR_NAME} (got=$ACTUAL want=$GH_SHA256)" >&2
+                rm -f "${AAR_PATH}.tmp"
+                exit 1
+              fi
+              mv -f "${AAR_PATH}.tmp" "$AAR_PATH"
             fi
-            mv -f "${AAR_PATH}.tmp" "$AAR_PATH"
           fi
-          echo "Verified ${AAR_PATH} (sha256=${AAR_SHA256})."
+          FINAL_SHA=$(sha256sum "$AAR_PATH" | awk '{print tolower($1)}')
+          echo "Verified ${AAR_PATH} (sha256=${FINAL_SHA})."
           TMP_AAR=$(mktemp -d)
           trap 'rm -rf "$TMP_AAR"' EXIT
           unzip -q -o "$AAR_PATH" "jni/arm64-v8a/*.so" -d "$TMP_AAR"
