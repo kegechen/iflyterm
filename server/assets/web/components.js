@@ -30,6 +30,222 @@ import {
   FED_SVG_GLOBE
 } from './fed.js';
 
+// Monochrome inline SVGs (zero bare color emojis; inherit currentColor for Light/Dark WCAG AA).
+export const UI_SVG_PIN = '<svg class="ui-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 1 1 0 0 0 1-1V4a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v1a1 1 0 0 0 1 1 1 1 0 0 1 1 1z"/></svg>';
+export const UI_SVG_LOCK = '<svg class="ui-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>';
+export const UI_SVG_KEY = '<svg class="ui-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>';
+export const UI_SVG_SHIELD = '<svg class="ui-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>';
+export const UI_SVG_HAND = '<svg class="ui-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
+export const UI_SVG_HAMMER = '<svg class="ui-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 12-8.5 8.5c-.83.83-2.17.83-3 0 0 0 0 0 0 0a2.12 2.12 0 0 1 0-3L12 9"/><path d="M17.64 15 22 10.64"/><path d="m20.91 11.7-1.25-1.25c-.6-.6-.93-1.4-.93-2.25v-.86L16.01 4.6a5.56 5.56 0 0 0-3.94-1.64H9l.92.82A6.18 6.18 0 0 1 12 8.4v1.56l2 2h2.47l2.26 1.91"/></svg>';
+export const UI_SVG_CLOUD = '<svg class="ui-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>';
+export const UI_SVG_BOLT = '<svg class="ui-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>';
+export const UI_SVG_GEAR = '<svg class="ui-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
+export const UI_SVG_CLOCK = '<svg class="ui-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>';
+export const UI_SVG_FOLDER = '<svg class="ui-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>';
+export const UI_SVG_FILE = '<svg class="ui-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>';
+export const UI_SVG_MIC = '<svg class="ui-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>';
+export const UI_SVG_IMAGE = '<svg class="ui-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>';
+export const UI_SVG_WARN = '<svg class="ui-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
+export const UI_SVG_CHECK = '<svg class="ui-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
+export const UI_SVG_CROSS = '<svg class="ui-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+export const UI_SVG_RUN = '<svg class="ui-svg ui-svg-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>';
+export const UI_SVG_BOX_CHECK = '<svg class="ui-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><polyline points="8 12 11 15 16 9"/></svg>';
+export const UI_SVG_BOX_EMPTY = '<svg class="ui-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/></svg>';
+export const UI_SVG_REFRESH = '<svg class="ui-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>';
+export const UI_SVG_TAG = '<svg class="ui-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg>';
+export const UI_SVG_USER = '<svg class="ui-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>';
+export const UI_SVG_CHAT = '<svg class="ui-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>';
+export const UI_SVG_SEARCH = '<svg class="ui-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>';
+export const UI_SVG_SPARKLE = '<svg class="ui-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/></svg>';
+export const UI_SVG_BOT = '<svg class="ui-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="8" width="18" height="12" rx="2"/><path d="M12 8V4H8"/><line x1="9" y1="14" x2="9.01" y2="14"/><line x1="15" y1="14" x2="15.01" y2="14"/></svg>';
+
+// Cross-day aware message bubble timestamp: HH:MM for today, MM/DD HH:MM same year, YYYY/MM/DD HH:MM cross year.
+export function formatMessageBubbleClock(iso, nowMs = Date.now()) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const now = new Date(nowMs);
+  const pad = n => (n < 10 ? '0' + n : '' + n);
+  const hm = pad(d.getHours()) + ':' + pad(d.getMinutes());
+  if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()) {
+    return hm;
+  }
+  const md = pad(d.getMonth() + 1) + '/' + pad(d.getDate());
+  if (d.getFullYear() === now.getFullYear()) {
+    return md + ' ' + hm;
+  }
+  return d.getFullYear() + '/' + md + ' ' + hm;
+}
+
+// Timestamp with seconds (HH:MM:SS or MM/DD HH:MM:SS) for diagnostic/audit views.
+export function formatClockWithSeconds(ts, nowMs = Date.now()) {
+  if (!ts) return '';
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return '';
+  const now = new Date(nowMs);
+  const pad = n => (n < 10 ? '0' + n : '' + n);
+  const hms = pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+  if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()) {
+    return hms;
+  }
+  return pad(d.getMonth() + 1) + '/' + pad(d.getDate()) + ' ' + hms;
+}
+
+// Metric severity thresholds aligned to W1-E spec: <80% normal, 80-91.9% warn (amber), >=92% critical (red).
+export function classifyMetricLevel(percent) {
+  const n = Number(percent);
+  if (!Number.isFinite(n) || n < 80) return 'normal';
+  if (n < 92) return 'warn';
+  return 'critical';
+}
+
+export function formatBytesGB(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return '0.0 GB';
+  const gb = n / (1024 * 1024 * 1024);
+  return gb >= 100 ? (Math.round(gb) + ' GB') : (gb.toFixed(1) + ' GB');
+}
+
+export function formatHostUptime(uptimeSec) {
+  const sec = Math.floor(Number(uptimeSec || 0));
+  if (!Number.isFinite(sec) || sec <= 0) return '刚刚启动';
+  const days = Math.floor(sec / 86400);
+  const hrs = Math.floor((sec % 86400) / 3600);
+  const mins = Math.floor((sec % 3600) / 60);
+  if (days > 0) return '运行 ' + days + ' 天 ' + hrs + ' 小时';
+  if (hrs > 0) return '运行 ' + hrs + ' 小时 ' + mins + ' 分钟';
+  return '运行 ' + Math.max(1, mins) + ' 分钟';
+}
+
+export function renderHostStatusPopoverHtml({
+  connState = 'ok',
+  host = {},
+  activeCount = 0,
+  historyCount = 0,
+  wsStatus = 'idle',
+  isRemoteWeb = false,
+  remoteSession = null,
+  metricsState = { status: 'idle', data: null, error: '', unsupported: false, fetchedAt: 0 },
+  refreshCooldown = false
+} = {}) {
+  const stateMap = {
+    ok: { cls: 'ok', title: '已连接', desc: isRemoteWeb ? '公网中转隧道在线' : '本机服务端在线运行' },
+    connecting: { cls: 'connecting', title: '正在连接…', desc: '正在建立与主机的实时连接' },
+    offline: { cls: 'offline', title: '主机离线', desc: isRemoteWeb ? '目标电脑暂时离线或网络中断' : '浏览器当前处于离线状态' },
+    error: { cls: 'error', title: '连接异常', desc: host.lastError || '无法访问服务端接口，正在重试' }
+  };
+  const st = stateMap[connState] || stateMap.error;
+  const hostName = String(host.name || 'iFlyTerm');
+  const osBadge = String((metricsState.data && metricsState.data.host_os) || host.os || 'PC').toUpperCase();
+  const archStr = (metricsState.data && metricsState.data.arch) ? ('/' + String(metricsState.data.arch)) : '';
+  const rawVer = String((metricsState.data && metricsState.data.server_version) || host.version || '');
+  const verStr = rawVer ? (/^v/i.test(rawVer) ? rawVer : ('v' + rawVer)) : '';
+
+  // Layer 1: Hero status card
+  let html = '<div class="host-pop-wrap">'
+    + '<div class="host-pop-hero state-' + st.cls + '">'
+    + '<div class="host-pop-hero-top">'
+    + '<span class="conn-dot ' + st.cls + '" aria-hidden="true"></span>'
+    + '<span class="host-pop-state-title">' + escapeHtml(st.title) + '</span>'
+    + (verStr ? '<span class="host-pop-ver mono">' + escapeHtml(verStr) + '</span>' : '')
+    + '</div>'
+    + '<div class="host-pop-hero-sub">' + escapeHtml(st.desc) + '</div>'
+    + '<div class="host-pop-hero-meta">'
+    + '<span class="host-os-badge">' + escapeHtml(osBadge + archStr) + '</span>'
+    + '<span class="host-pop-name">' + escapeHtml(hostName) + '</span>'
+    + '<span class="host-pop-sess">' + Number(activeCount) + ' 活跃 · ' + Number(historyCount) + ' 历史</span>'
+    + '</div>'
+    + '</div>';
+
+  // Layer 2: On-demand CPU & Memory dual meter card
+  html += '<div class="host-pop-metrics">'
+    + '<div class="host-pop-metrics-head">'
+    + '<span class="host-pop-section-title">实时主机负载</span>'
+    + '<button type="button" class="host-pop-refresh-btn" data-host-pop="refresh-metrics"'
+    + (connState !== 'ok' || metricsState.status === 'loading' || refreshCooldown ? ' disabled' : '')
+    + ' title="手动刷新主机 CPU 与内存指标">'
+    + UI_SVG_REFRESH + '<span>刷新</span></button>'
+    + '</div>';
+
+  if (connState !== 'ok') {
+    html += '<div class="host-pop-metrics-muted">连接恢复后可按需查看 CPU 与内存使用率</div>';
+  } else if (metricsState.status === 'loading' && !metricsState.data) {
+    html += '<div class="host-pop-skel" aria-label="正在获取主机指标">'
+      + '<div class="host-pop-skel-row"><span class="host-pop-skel-bar w45"></span><span class="host-pop-skel-bar w25"></span></div>'
+      + '<div class="host-pop-skel-track"></div>'
+      + '<div class="host-pop-skel-row"><span class="host-pop-skel-bar w45"></span><span class="host-pop-skel-bar w35"></span></div>'
+      + '<div class="host-pop-skel-track"></div>'
+      + '</div>';
+  } else if (metricsState.unsupported) {
+    html += '<div class="host-pop-metrics-muted">当前服务端版本暂不支持实时性能指标接口</div>';
+  } else if (metricsState.status === 'error' && !metricsState.data) {
+    html += '<div class="host-pop-metrics-err">'
+      + '<span>' + escapeHtml(metricsState.error || '指标获取失败') + '</span>'
+      + '<button type="button" class="mini-btn" data-host-pop="refresh-metrics">重试</button>'
+      + '</div>';
+  } else if (metricsState.data) {
+    const m = metricsState.data;
+    const cpuPct = Math.max(0, Math.min(100, Number(m.cpu_percent || 0)));
+    const memPct = Math.max(0, Math.min(100, Number(m.mem_percent || 0)));
+    const cpuLvl = classifyMetricLevel(cpuPct);
+    const memLvl = classifyMetricLevel(memPct);
+    const coresStr = Number(m.cpu_cores || 0) > 0 ? (' · ' + Number(m.cpu_cores) + ' 核') : '';
+    const memDetail = Number(m.mem_total_bytes || 0) > 0
+      ? (formatBytesGB(m.mem_used_bytes) + ' / ' + formatBytesGB(m.mem_total_bytes))
+      : '';
+    const uptimeStr = Number(m.uptime_sec || 0) > 0 ? formatHostUptime(m.uptime_sec) : '';
+    const sampledStr = metricsState.fetchedAt ? formatClockWithSeconds(metricsState.fetchedAt) : '';
+
+    html += '<div class="host-metric-row">'
+      + '<div class="host-metric-head">'
+      + '<span class="host-metric-label">CPU' + escapeHtml(coresStr) + '</span>'
+      + '<span class="host-metric-val lvl-' + cpuLvl + ' tabular">' + cpuPct.toFixed(1) + '%</span>'
+      + '</div>'
+      + '<div class="host-metric-track"><div class="host-metric-fill lvl-' + cpuLvl + '" style="width:' + cpuPct.toFixed(1) + '%"></div></div>'
+      + '</div>'
+      + '<div class="host-metric-row">'
+      + '<div class="host-metric-head">'
+      + '<span class="host-metric-label">内存' + (memDetail ? (' · ' + escapeHtml(memDetail)) : '') + '</span>'
+      + '<span class="host-metric-val lvl-' + memLvl + ' tabular">' + memPct.toFixed(1) + '%</span>'
+      + '</div>'
+      + '<div class="host-metric-track"><div class="host-metric-fill lvl-' + memLvl + '" style="width:' + memPct.toFixed(1) + '%"></div></div>'
+      + '</div>';
+    if (uptimeStr || sampledStr) {
+      html += '<div class="host-metric-foot">'
+        + '<span>' + escapeHtml(uptimeStr) + '</span>'
+        + (sampledStr ? '<span class="tabular">采样 ' + escapeHtml(sampledStr) + '</span>' : '')
+        + '</div>';
+    }
+  } else {
+    html += '<div class="host-pop-metrics-muted">点击刷新获取主机实时负载</div>';
+  }
+  html += '</div>';
+
+  // Layer 3: Collapsible Technical Details
+  const wsLabelMap = { open: '实时通道已建立', connecting: '连接中', closed: '已断开', error: '通道异常', idle: '未打开会话' };
+  const connModeLabel = isRemoteWeb
+    ? ('中转网页 (' + (remoteSession && remoteSession.isTemp ? '临时模式' : '信任模式') + ')')
+    : '本地直连';
+  html += '<details class="host-pop-details">'
+    + '<summary>技术详情</summary>'
+    + '<div class="host-pop-kv-list">'
+    + '<div class="host-pop-kv"><span>连接方式</span><span>' + escapeHtml(connModeLabel) + '</span></div>'
+    + '<div class="host-pop-kv"><span>对话通道</span><span>' + escapeHtml(wsLabelMap[wsStatus] || wsStatus) + '</span></div>'
+    + (verStr ? '<div class="host-pop-kv"><span>服务端版本</span><span class="mono">' + escapeHtml(verStr) + '</span></div>' : '')
+    + (host.lastCheckedAt ? '<div class="host-pop-kv"><span>最近心跳</span><span class="tabular">' + escapeHtml(formatClockWithSeconds(host.lastCheckedAt)) + '</span></div>' : '')
+    + '</div>'
+    + '</details>';
+
+  // Layer 4: Bottom Action Buttons
+  html += '<div class="host-pop-actions">'
+    + '<button type="button" class="btn-secondary host-pop-act-btn" data-host-pop="diag">诊断日志</button>'
+    + '<button type="button" class="btn-primary host-pop-act-btn" data-host-pop="refresh-all">刷新全部状态</button>'
+    + '</div>'
+    + '</div>';
+
+  return html;
+}
+
 function fastTextSig(str) {
   const s = String(str || '');
   const len = s.length;
@@ -221,19 +437,19 @@ export function taskKindBadgeMeta(task) {
   const label = String((task && task.label) || '').trim();
   switch (kind) {
     case 'winbuild':
-      return { icon: '🔨', label: label || 'winbuild' };
+      return { icon: UI_SVG_HAMMER, label: label || 'winbuild' };
     case 'rbuild':
-      return { icon: '🔨', label: label || 'rbuild' };
+      return { icon: UI_SVG_HAMMER, label: label || 'rbuild' };
     case 'build_tea':
-      return { icon: '☁', label: label || 'build_tea' };
+      return { icon: UI_SVG_CLOUD, label: label || 'build_tea' };
     case 'ibuild':
-      return { icon: '☁', label: label || 'ibuild' };
+      return { icon: UI_SVG_CLOUD, label: label || 'ibuild' };
     case 'devops':
-      return { icon: '☁', label: label || 'devops' };
+      return { icon: UI_SVG_CLOUD, label: label || 'devops' };
     case 'workflow':
-      return { icon: '⚡', label: label || 'workflow' };
+      return { icon: UI_SVG_BOLT, label: label || 'workflow' };
     default:
-      return { icon: '⚙', label: label || '后台任务' };
+      return { icon: UI_SVG_GEAR, label: label || '后台任务' };
   }
 }
 
@@ -262,7 +478,7 @@ function renderTimerPillHtml(timers) {
   const fireAttr = (!primary.cron_expression && primary.fire_at) ? (' data-timer-fire-at="' + escapeHtml(primary.fire_at) + '"') : '';
   const cntHtml = timers.length > 1 ? ('<span class="timer-pill-cnt">×' + timers.length + '</span>') : '';
   return '<button type="button" class="timer-pill" data-card-act="timers" title="点击查看定时任务与倒计时">'
-    + '<span class="pill-icon" aria-hidden="true">⏰</span>'
+    + '<span class="pill-icon" aria-hidden="true">' + UI_SVG_CLOCK + '</span>'
     + '<span class="timer-pill-cd"' + fireAttr + '>' + escapeHtml(label) + '</span>'
     + cntHtml
     + '</button>';
@@ -323,7 +539,7 @@ export function renderTeamPillHtml(team, aliasByConvId = null) {
   const vars = teamColorVars(team.color_index);
   const label = (first || ('×' + team.member_count)) + extra;
   return '<button type="button" class="team-pill" data-card-act="team" style="color:' + vars.color + ';background:' + vars.bg + '" title="' + escapeHtml('协同团队 · ' + label + '（点击查看成员）') + '">'
-    + '<span class="pill-icon" aria-hidden="true">⚡</span>'
+    + '<span class="pill-icon" aria-hidden="true">' + UI_SVG_BOLT + '</span>'
     + '<span class="team-pill-text">' + escapeHtml(label) + '</span>'
     + '</button>';
 }
@@ -391,7 +607,7 @@ export function renderRolePillInnerHtml(role) {
   const text = roleBadgeText(role);
   if (!text) return '';
   const hasLock = role.enforcement === 'guard_write';
-  return (hasLock ? '<span class="role-pill-lock" aria-hidden="true" title="写代码硬拦截">🔒</span>' : '')
+  return (hasLock ? '<span class="role-pill-lock" aria-hidden="true" title="写代码硬拦截">' + UI_SVG_LOCK + '</span>' : '')
     + '<span class="role-pill-text">' + escapeHtml(text) + '</span>';
 }
 
@@ -825,7 +1041,7 @@ export function renderSidebarHtml(store) {
       + providerBadgeHtml(item.provider)
       + '<span class="conv-title-text">' + escapeHtml(rawTitle) + '</span>'
       + '</div>'
-      + (item.pinned ? '<span class="conv-pin-icon" role="img" aria-label="已置顶" title="已置顶">📌</span>' : '')
+      + (item.pinned ? '<span class="conv-pin-icon" role="img" aria-label="已置顶" title="已置顶">' + UI_SVG_PIN + '</span>' : '')
       + '<span class="status-badge ' + badge.cls + '" title="' + escapeHtml(badgeTitle) + '">'
       + (badge.isFiveState ? '<span class="badge-dot" aria-hidden="true"></span>' : '')
       + '<span>' + escapeHtml(badge.label) + '</span></span>'
@@ -1017,7 +1233,7 @@ function renderToolGroupHtml(group, expandedTools, expandedFullOut, highlightSeq
   const isPartialError = !hasRunning && errCount > 0 && errCount < allTools.length;
   const isAllError = !hasRunning && errCount > 0 && errCount === allTools.length;
   const stateCls = hasRunning ? 'running' : (isPartialError ? 'warn' : (isAllError ? 'error' : 'done'));
-  const stateIcon = hasRunning ? '⏳' : (isPartialError ? '⚠' : (isAllError ? '✗' : '✓'));
+  const stateIcon = hasRunning ? UI_SVG_RUN : (isPartialError ? UI_SVG_WARN : (isAllError ? UI_SVG_CROSS : UI_SVG_CHECK));
 
   let headerSummaryHtml = '';
   let headerTooltip = '';
@@ -1066,7 +1282,7 @@ function renderToolGroupHtml(group, expandedTools, expandedFullOut, highlightSeq
     for (let idx = 0; idx < allTools.length; idx++) {
       const t = allTools[idx];
       const tCls = t.status === 'running' ? 'running' : (t.status === 'error' ? 'error' : 'done');
-      const tIcon = t.status === 'running' ? '⏳' : (t.status === 'error' ? '✗' : '✓');
+      const tIcon = t.status === 'running' ? UI_SVG_RUN : (t.status === 'error' ? UI_SVG_CROSS : UI_SVG_CHECK);
       const outKey = group.key + '_' + idx;
       const rawOut = String(t.output_preview || '');
       const truncated = rawOut.length > 8000 && !expandedFullOut.has(outKey);
@@ -1145,7 +1361,7 @@ function renderUserLocalPathsHtml(localPaths) {
   if (!Array.isArray(localPaths) || localPaths.length === 0) return '';
   return '<div class="user-local-path-strip">'
     + localPaths.map(lp => {
-      const icon = lp.isDir ? '📁' : '📄';
+      const icon = lp.isDir ? UI_SVG_FOLDER : UI_SVG_FILE;
       const dirHint = shortParentDirHint(lp.path);
       const canPreview = !lp.isDir && isPreviewableFilePath(lp.path);
       return '<div class="user-local-path-pill">'
@@ -1264,7 +1480,7 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
     }
     const it = entry.item;
     const isHit = !!(active.highlightSeq && it.seq === active.highlightSeq);
-    const clock = formatShortClock(it.created_at);
+    const clock = formatMessageBubbleClock(it.created_at);
 
     if (it.role === 'user') {
       const parsedMeta = parseUserMessageMeta(it.content);
@@ -1310,7 +1526,7 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
           }
           const localPathsHtml = renderUserLocalPathsHtml(localPaths);
           const quoteHtml = renderUserQuoteBlockHtml(quote);
-          const voiceTagHtml = isVoice ? '<div class="msg-voice-tag">🎙️ 语音</div>' : '';
+          const voiceTagHtml = isVoice ? '<div class="msg-voice-tag">' + UI_SVG_MIC + '<span>语音</span></div>' : '';
           const inboundFed = parseInboundFedMessage(cleanText);
           const displayText = inboundFed ? inboundFed.body : cleanText;
           const inboundBarHtml = inboundFed ? renderInboundFedHeaderHtml(inboundFed) : '';
@@ -1391,7 +1607,7 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
                 + '" data-file-card="' + escapeHtml(f.path) + '" title="点击预览大图：' + escapeHtml(f.path) + '">'
                 + '<span class="img-thumb-frame">'
                 + '<img class="img-thumb-img" src="' + escapeHtml(fileDownloadUrl(f.path)) + '" alt="' + escapeHtml(f.name) + '" loading="lazy" decoding="async">'
-                + '<span class="img-thumb-fallback">🖼 预览</span>'
+                + '<span class="img-thumb-fallback">' + UI_SVG_IMAGE + ' 预览</span>'
                 + '</span>'
                 + '<span class="img-thumb-meta file-card-name">' + escapeHtml(f.name + sizeLabel) + '</span>'
                 + '</button>';
@@ -1416,7 +1632,7 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
         }
         if (files.pills.length > 0) {
           filesHtml += '<div class="file-pill-row">' + files.pills.map(f =>
-            '<button type="button" class="file-pill" data-file-path="' + escapeHtml(f.path) + '" title="' + escapeHtml(f.path) + '">📄 <span>' + escapeHtml(f.name) + '</span></button>'
+            '<button type="button" class="file-pill" data-file-path="' + escapeHtml(f.path) + '" title="' + escapeHtml(f.path) + '">' + UI_SVG_FILE + '<span>' + escapeHtml(f.name) + '</span></button>'
           ).join('') + '</div>';
         }
 
@@ -1450,7 +1666,7 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
         const { isVoice, quote, images, localPaths, cleanText } = parseUserMessageMeta(op.text);
         let stHtml = '';
         if (op.status === 'sending') {
-          stHtml = '<div class="opt-status sending">' + (op.mode === 'steer' ? '⚡ 正在引导发送...' : '发送中...') + '</div>';
+          stHtml = '<div class="opt-status sending">' + (op.mode === 'steer' ? (UI_SVG_BOLT + ' 正在引导发送...') : '发送中...') + '</div>';
         } else if (op.status === 'sent') {
           stHtml = '<div class="opt-status">已发出 · 等待终端响应</div>';
         } else if (op.status === 'unconfirmed') {
@@ -1468,7 +1684,7 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
         }
         const localPathsHtml = renderUserLocalPathsHtml(localPaths);
         const quoteHtml = renderUserQuoteBlockHtml(quote);
-        const voiceTagHtml = isVoice ? '<div class="msg-voice-tag">🎙️ 语音</div>' : '';
+        const voiceTagHtml = isVoice ? '<div class="msg-voice-tag">' + UI_SVG_MIC + '<span>语音</span></div>' : '';
         const bodyText = cleanText || (!images.length && !localPaths.length && !quote && !isVoice ? op.text : '');
         const hasBubble = !!(quoteHtml || bodyText || isVoice);
         return '<div class="msg-row user">'
@@ -1523,9 +1739,9 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
             ? '思考 / 处理中...'
             : (failedCount > 0 ? '存在失败步骤' : '进行中步骤');
           const iconFor = (st) => {
-            if (st === 'done') return '✓';
+            if (st === 'done') return UI_SVG_CHECK;
             if (st === 'in_progress') return '●';
-            if (st === 'failed') return '✕';
+            if (st === 'failed') return UI_SVG_CROSS;
             if (st === 'skipped') return '–';
             return '○';
           };
@@ -1594,14 +1810,14 @@ export function renderPendingQuestionHtml(store) {
       const cleanOpt = opt.replace(/^\(Recommended\)\s*/i, '');
       bodyHtml += '<button type="button" class="q-opt' + (sel ? ' selected' : '') + '"'
         + ' data-q-act="toggle-opt" data-qid="' + escapeHtml(qid) + '" data-qi="' + qi + '" data-oi="' + oi + '">'
-        + '<span>' + (sel ? (q.is_multi_select ? '☑' : '●') : (q.is_multi_select ? '☐' : '○')) + '</span>'
+        + '<span>' + (sel ? (q.is_multi_select ? UI_SVG_BOX_CHECK : '●') : (q.is_multi_select ? UI_SVG_BOX_EMPTY : '○')) + '</span>'
         + (isRec ? '<span class="rec-tag">推荐</span>' : '')
         + '<span>' + escapeHtml(cleanOpt) + '</span></button>';
     });
 
     bodyHtml += '<button type="button" class="q-opt' + (d.useOther ? ' selected' : '') + '"'
       + ' data-q-act="toggle-other" data-qid="' + escapeHtml(qid) + '" data-qi="' + qi + '">'
-      + '<span>' + (d.useOther ? (q.is_multi_select ? '☑' : '●') : (q.is_multi_select ? '☐' : '○')) + '</span>'
+      + '<span>' + (d.useOther ? (q.is_multi_select ? UI_SVG_BOX_CHECK : '●') : (q.is_multi_select ? UI_SVG_BOX_EMPTY : '○')) + '</span>'
       + '<span>其他（自定义输入内容）</span></button>';
 
     if (d.useOther) {
@@ -1612,7 +1828,7 @@ export function renderPendingQuestionHtml(store) {
   });
 
   return '<div class="pending-card">'
-    + '<div class="pending-card-head"><span>✋ Agent 等待你的确认</span>'
+    + '<div class="pending-card-head"><span class="pending-card-title">' + UI_SVG_HAND + '<span>Agent 等待你的确认</span></span>'
     + '<button type="button" class="mini-btn" data-q-act="skip">跳过 / Esc</button></div>'
     + '<div class="pending-card-body">' + bodyHtml + '</div>'
     + '<div class="pending-card-foot">'
@@ -1640,7 +1856,7 @@ export function renderPendingAuthHtml(store) {
         + escapeHtml(opt.key || '') + '">' + escapeHtml(opt.label || opt.key || '确认') + '</button>';
     }).join('');
     return '<div class="pending-card auth-card" data-auth-id="' + escapeHtml(ap.prompt_id) + '" data-auth-pid="' + Number(pid) + '">'
-      + '<div class="pending-card-head"><span>🔐 目录信任确认</span>'
+      + '<div class="pending-card-head"><span class="pending-card-title">' + UI_SVG_SHIELD + '<span>目录信任确认</span></span>'
       + '<button type="button" class="mini-btn" data-auth-act="cancel">忽略</button></div>'
       + '<div class="pending-card-body">'
       + '<div class="auth-meta">' + escapeHtml(ap.title || 'CLI 请求确认信任当前工作目录')
@@ -1653,7 +1869,7 @@ export function renderPendingAuthHtml(store) {
     const safeAuthUrl = /^https:\/\//i.test(ap.authorize_url || '') ? ap.authorize_url : '';
     const needCb = Number(ap.callback_port || 0) >= 1024;
     return '<div class="pending-card auth-card" data-auth-id="' + escapeHtml(ap.prompt_id) + '" data-auth-pid="' + Number(pid) + '">'
-      + '<div class="pending-card-head"><span>🔑 网页登录授权 (OAuth)</span>'
+      + '<div class="pending-card-head"><span class="pending-card-title">' + UI_SVG_KEY + '<span>网页登录授权 (OAuth)</span></span>'
       + '<button type="button" class="mini-btn" data-auth-act="cancel">忽略</button></div>'
       + '<div class="pending-card-body">'
       + '<div class="auth-meta">' + escapeHtml(ap.title || '终端触发了网页登录流程')
@@ -1702,14 +1918,14 @@ export function renderPendingAuthHtml(store) {
   }
 
   return '<div class="pending-card auth-card" data-auth-id="' + escapeHtml(ap.prompt_id) + '" data-auth-pid="' + Number(pid) + '">'
-    + '<div class="pending-card-head"><span>🔒 ' + escapeHtml(isPtySecret ? '终端安全输入' : 'SSH / Git 凭据请求') + '</span>'
+    + '<div class="pending-card-head"><span class="pending-card-title">' + UI_SVG_LOCK + '<span>' + escapeHtml(isPtySecret ? '终端安全输入' : 'SSH / Git 凭据请求') + '</span></span>'
     + '<button type="button" class="mini-btn" data-auth-act="cancel">忽略</button></div>'
     + '<div class="pending-card-body">'
     + '<div class="auth-meta">' + escapeHtml(ap.title || '')
     + (ap.source_hint ? ' · ' + escapeHtml(ap.source_hint) : '')
     + '（安全通道直传，不写入对话记录、不落盘）</div>'
     + (echoWarn
-      ? '<div class="auth-warn">⚠ 终端当前回显状态为 ' + escapeHtml(ap.echo_state || 'unknown')
+      ? '<div class="auth-warn">' + UI_SVG_WARN + ' 终端当前回显状态为 ' + escapeHtml(ap.echo_state || 'unknown')
         + '，直接注入可能会在终端画面中可见，请确认是否继续。</div>'
       : '')
     + fieldsHtml
@@ -1725,7 +1941,7 @@ function summarizeQueuedPromptText(rawText) {
   const meta = parseUserMessageMeta(rawText || '');
   const parts = [];
   if (meta.isVoice) {
-    parts.push('🎙️');
+    parts.push('[语音]');
   }
   if (meta.quote) {
     parts.push(meta.quote.seq > 0 ? ('[引用 #' + meta.quote.seq + ']') : '[引用]');
@@ -1772,7 +1988,7 @@ export function renderQueueTrayHtml(store) {
       return '<div class="queue-item" data-qid="' + escapeHtml(item.id) + '">'
         + '<span class="queue-item-text" title="' + escapeHtml(summary) + '">' + escapeHtml(summary) + '</span>'
         + (tStr ? '<span class="queue-item-time">' + escapeHtml(tStr) + '</span>' : '')
-        + '<button type="button" class="mini-btn" data-qtray-act="steer" data-qid="' + escapeHtml(item.id) + '" title="立即引导发送 (Alt+M)">⚡ 引导</button>'
+        + '<button type="button" class="mini-btn" data-qtray-act="steer" data-qid="' + escapeHtml(item.id) + '" title="立即引导发送 (Alt+M)">' + UI_SVG_BOLT + ' 引导</button>'
         + '<button type="button" class="mini-btn" data-qtray-act="edit" data-qid="' + escapeHtml(item.id) + '" title="编辑回填">编辑</button>'
         + '<button type="button" class="mini-btn" data-qtray-act="del" data-qid="' + escapeHtml(item.id) + '" title="删除">删除</button>'
         + '</div>';

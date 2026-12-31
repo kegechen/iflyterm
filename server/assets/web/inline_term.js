@@ -11,6 +11,16 @@ import { authPending } from './api.js';
 
 const TERM_AUTO_REPLY_RE = /\x1b\[\??[0-9;]*\$y|\x1b\[[?>=][0-9;]*c|\x1b\[\??[0-9]+;[0-9]+R|\x1b\[\?[0-9]+u|\x1bP[^\x1b]*\x1b\\|\x1b\](?:4;\d+|1[0-9]);rgb:[^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const ENC = new TextEncoder();
+const LS_INLINE_TERM_FONT = 'ifly_inline_term_font_size_v1';
+const RECONNECT_BACKOFF_MS = [1000, 2000, 4000, 8000, 15000];
+
+function readInlineFontSize() {
+  try {
+    const v = Number(localStorage.getItem(LS_INLINE_TERM_FONT));
+    if (Number.isFinite(v) && v >= 9 && v <= 22) return Math.round(v);
+  } catch {}
+  return 13;
+}
 
 const TERM_THEME = {
   background: '#0c0c0c',
@@ -142,11 +152,23 @@ export class InlineTerminalController {
     this.hostCols = 0;
     this.hostRows = 0;
     this.fitLocalWidth = false; // always default host-locked for desktop safety
+    this.userFitPref = null;
     this.lastCols = 0;
     this.lastRows = 0;
+    this.lastSeq = 0;
+    this.reconnectAttempt = 0;
+    this.sessionGone = false;
+    this.fontSize = readInlineFontSize();
 
     this._onPageHide = () => this.releaseSizeOnly();
+    this._onVisibilityChange = () => {
+      if (document.hidden || this.sessionGone || !this.pid || !this.term) return;
+      if (!this.ws || this.ws.readyState === WebSocket.CLOSED) {
+        this._connectWs(this.gen, true);
+      }
+    };
     window.addEventListener('pagehide', this._onPageHide);
+    document.addEventListener('visibilitychange', this._onVisibilityChange);
   }
 
   isOpen() {
@@ -209,6 +231,7 @@ export class InlineTerminalController {
       return;
     }
     this.fitLocalWidth = next;
+    this.userFitPref = next;
     if (!next) {
       this.lastCols = 0;
       this.lastRows = 0;
@@ -218,6 +241,30 @@ export class InlineTerminalController {
       this.setStatus('● 已适配本屏', 'warn');
     }
     this.applyResize(next);
+  }
+
+  setFontSize(nextPx) {
+    const clamped = Math.max(9, Math.min(22, Math.round(Number(nextPx) || this.fontSize)));
+    if (clamped === this.fontSize) return this.fontSize;
+    this.fontSize = clamped;
+    try { localStorage.setItem(LS_INLINE_TERM_FONT, String(clamped)); } catch {}
+    if (this.term) {
+      this.term.options.fontSize = clamped;
+      this.applyResize(false, 40);
+    }
+    return this.fontSize;
+  }
+
+  adjustFontSize(delta) {
+    return this.setFontSize(this.fontSize + Number(delta || 0));
+  }
+
+  refit() {
+    if (!this.term) return false;
+    try { this.term.write('\x1b[?2026l\x1b[0m'); } catch {}
+    this.applyResize(true, 0);
+    try { this.term.refresh(0, Math.max(0, this.term.rows - 1)); } catch {}
+    return true;
   }
 
   releaseSizeOnly() {
@@ -297,8 +344,12 @@ export class InlineTerminalController {
     this.hostCols = 0;
     this.hostRows = 0;
     this.fitLocalWidth = false;
+    this.userFitPref = null;
     this.lastCols = 0;
     this.lastRows = 0;
+    this.lastSeq = 0;
+    this.reconnectAttempt = 0;
+    this.sessionGone = false;
     this.setStatus('加载终端引擎...', 'warn');
     this.updateControlButtons();
     if (!this.term) {
@@ -339,7 +390,7 @@ export class InlineTerminalController {
     this.mountEl.innerHTML = '';
     const term = new window.Terminal({
       fontFamily: "'Cascadia Mono', 'Cascadia Code', 'JetBrains Mono', Consolas, 'Microsoft YaHei', monospace",
-      fontSize: 13,
+      fontSize: this.fontSize,
       lineHeight: 1.15,
       cursorBlink: true,
       scrollback: 6000,
@@ -375,20 +426,47 @@ export class InlineTerminalController {
   _startAuthPoll(gen, pid) {
     if (this.authPollTimer) clearInterval(this.authPollTimer);
     const poll = () => {
-      if (gen !== this.gen || document.hidden) return;
+      if (gen !== this.gen || this.sessionGone || document.hidden) return;
       authPending(pid).then(resp => {
-        if (gen !== this.gen) return;
+        if (gen !== this.gen || this.sessionGone) return;
         if (resp && resp.pending_auth_prompt && this.onAuthPrompt) {
           this.onAuthPrompt(resp.pending_auth_prompt);
         }
-      }).catch(() => {});
+      }).catch(err => {
+        if (gen !== this.gen) return;
+        if (err && err.status === 404) {
+          this._markSessionGone(gen);
+        }
+      });
     };
     poll();
     this.authPollTimer = setInterval(poll, 3000);
   }
 
-  _connectWs(gen, keepScrollback) {
-    if (gen !== this.gen || !this.pid) return;
+  _markSessionGone(gen) {
+    if (gen !== this.gen || this.sessionGone) return;
+    this.sessionGone = true;
+    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
+    if (this.authPollTimer) { clearInterval(this.authPollTimer); this.authPollTimer = null; }
+    this.setStatus('终端会话已结束', 'warn');
+  }
+
+  async _probeSessionStillAlive(gen, pid) {
+    try {
+      const res = await fetch('/api/sessions', { credentials: 'same-origin', cache: 'no-store' });
+      if (gen !== this.gen) return true;
+      if (res.status === 404) return false;
+      if (!res.ok) return true;
+      const list = await res.json().catch(() => null);
+      if (!Array.isArray(list)) return true;
+      return list.some(s => Number(s && s.pid) === Number(pid));
+    } catch {
+      return true;
+    }
+  }
+
+  _connectWs(gen, isReconnect) {
+    if (gen !== this.gen || !this.pid || this.sessionGone) return;
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
     if (this.ws) {
       const old = this.ws;
@@ -396,12 +474,15 @@ export class InlineTerminalController {
       try { old.onclose = null; old.close(); } catch {}
     }
     this.infoReceived = false;
-    if (!keepScrollback && this.term) {
+    const useDeltaSeq = isReconnect && this.lastSeq > 0;
+    if (!useDeltaSeq && this.term) {
       this.term.reset();
     }
-    this.setStatus(keepScrollback ? '重连中...' : '连接中...', 'warn');
+    this.setStatus(isReconnect ? '重连中...' : '连接中...', 'warn');
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const snap = keepScrollback ? '&nosnap=1' : '&snap_kb=1024';
+    const snap = useDeltaSeq
+      ? ('&last_seq=' + encodeURIComponent(String(this.lastSeq)))
+      : ('&snap_kb=' + (isReconnect ? '512' : '1024'));
     const url = proto + '//' + location.host + '/ws?pid=' + encodeURIComponent(String(this.pid))
       + '&readonly=' + (this.readOnly ? '1' : '0') + snap;
 
@@ -411,6 +492,7 @@ export class InlineTerminalController {
 
     sock.onopen = () => {
       if (gen !== this.gen || this.ws !== sock) return;
+      this.reconnectAttempt = 0;
       this.setStatus(this.readOnly ? '● 只读中' : '● 已连接', this.readOnly ? 'warn' : 'ok');
       this.updateControlButtons();
     };
@@ -421,13 +503,32 @@ export class InlineTerminalController {
       } else if (typeof ev.data === 'string') {
         try {
           const msg = JSON.parse(ev.data);
+          if (typeof msg.seq === 'number' && msg.seq > this.lastSeq) {
+            this.lastSeq = msg.seq;
+          }
           if (msg.type === 'info' && msg.data) {
             this.infoReceived = true;
             this.hostHeadless = !!msg.data.headless;
             if (msg.data.cols > 0) this.hostCols = msg.data.cols;
             if (msg.data.rows > 0) this.hostRows = msg.data.rows;
-            this.fitLocalWidth = this.hostHeadless;
+            const infoSeq = Number(msg.data.current_seq || msg.data.last_seq || msg.data.seq || 0);
+            if (Number.isFinite(infoSeq) && infoSeq > this.lastSeq) this.lastSeq = infoSeq;
+            this.fitLocalWidth = this.hostHeadless
+              ? true
+              : (this.userFitPref !== null ? this.userFitPref : false);
             this.applyResize(!this.isHostLocked());
+          } else if (msg.type === 'resync') {
+            const rSeq = Number(msg.seq || msg.last_seq || 0);
+            if (Number.isFinite(rSeq) && rSeq > 0) this.lastSeq = rSeq;
+            if (this.term) {
+              this.term.reset();
+              this.term.write('\x1b[?2026l\x1b[0m');
+              if (typeof msg.data === 'string' && msg.data) this.term.write(msg.data);
+            }
+          } else if (msg.type === 'seq') {
+            if (typeof msg.last_seq === 'number' && msg.last_seq > this.lastSeq) {
+              this.lastSeq = msg.last_seq;
+            }
           } else if (msg.type === 'size' && msg.cols > 0 && msg.rows > 0) {
             this.hostCols = msg.cols;
             this.hostRows = msg.rows;
@@ -446,14 +547,34 @@ export class InlineTerminalController {
       if (gen !== this.gen || this.ws !== sock) return;
       this.setStatus('连接异常', 'err');
     };
-    sock.onclose = () => {
+    sock.onclose = async ev => {
       if (gen !== this.gen || this.ws !== sock) return;
       this.ws = null;
-      this.setStatus('已断开，重连中...', 'warn');
+      const code = ev && typeof ev.code === 'number' ? ev.code : 1006;
+      if (code === 1000 || code === 4004 || code === 4404) {
+        this._markSessionGone(gen);
+        return;
+      }
+      const alive = await this._probeSessionStillAlive(gen, this.pid);
+      if (gen !== this.gen) return;
+      if (!alive) {
+        this._markSessionGone(gen);
+        return;
+      }
+      if (document.hidden) {
+        this.setStatus('已暂停（切回标签自动重连）', 'warn');
+        return;
+      }
+      const idx = Math.min(this.reconnectAttempt, RECONNECT_BACKOFF_MS.length - 1);
+      const delay = RECONNECT_BACKOFF_MS[idx];
+      this.reconnectAttempt++;
+      this.setStatus('已断开，' + Math.round(delay / 1000) + 's 后重连...', 'warn');
       this.reconnectTimer = setTimeout(() => {
         this.reconnectTimer = null;
-        this._connectWs(gen, true);
-      }, 2000);
+        if (gen === this.gen && !this.sessionGone && !document.hidden) {
+          this._connectWs(gen, true);
+        }
+      }, delay);
     };
   }
 

@@ -364,6 +364,7 @@ export function saveChatSnapshotCache(store, active, scrollState = null) {
     cwd: active.cwd || '',
     context: active.context && typeof active.context === 'object' ? { ...active.context } : null,
     runState: active.runState || 'idle',
+    mainRunState: active.mainRunState || active.runState || 'idle',
     stateReason: active.stateReason || '',
     // When truncated to the trailing 25 items, previous scrollTop belongs to a taller DOM coordinate space;
     // reset to atBottom=true, scrollTop=0 so re-opening never jumps into an arbitrary mid-offset.
@@ -532,6 +533,9 @@ export function createInitialStore() {
       name: 'iFlyTerm',
       version: '',
       connected: true,
+      connState: 'connecting', // ok | connecting | offline | error
+      lastError: '',
+      lastCheckedAt: 0,
       localDesktop: false,
       astudioAvailable: false
     },
@@ -569,6 +573,9 @@ export function createInitialStore() {
       team: null,
       role: null,
       runState: 'idle',
+      mainRunState: 'idle',
+      waitingTimers: 0,
+      hasPendingAuth: false,
       stateReason: '',
       stateSeq: 0,
       items: [],
@@ -711,10 +718,25 @@ export function mergeChatFrame(active, frame) {
   } else if (frame.state_reason !== undefined) {
     active.stateReason = frame.state_reason || '';
   }
+  if (frame.main_run_state !== undefined && frame.main_run_state !== '') {
+    active.mainRunState = frame.main_run_state;
+  } else if (frame.run_state !== undefined) {
+    // Legacy server fallback: when main_run_state is absent, inherit run_state.
+    active.mainRunState = frame.run_state || 'idle';
+  }
+  if (frame.waiting_timers !== undefined) {
+    active.waitingTimers = Math.max(0, Number(frame.waiting_timers || 0));
+  }
+  if (frame.has_pending_auth !== undefined) {
+    active.hasPendingAuth = Boolean(frame.has_pending_auth);
+  }
   if (frame.state_seq !== undefined || frame.last_seq !== undefined) {
     active.stateSeq = Number(frame.state_seq || frame.last_seq || 0);
   }
   if (cleared) {
+    active.mainRunState = 'idle';
+    active.waitingTimers = 0;
+    active.hasPendingAuth = false;
     active.stateReason = '';
     active.stateSeq = 0;
   }
@@ -836,7 +858,7 @@ export function mergeChatFrame(active, frame) {
   // Reconcile optimistic user bubbles against confirmed server user items.
   if (active.optimistic.length > 0) {
     reconcileOptimisticPrompts(active, {
-      runState: active.runState || 'idle',
+      runState: active.mainRunState || active.runState || 'idle',
       nowMs: Date.now(),
       allowTimeout: frame.type !== 'page'
     });

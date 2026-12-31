@@ -2,6 +2,7 @@
 
 import {
   fetchConversations,
+  fetchHostMetrics,
   fetchChat,
   sendChat,
   submitAnswer,
@@ -146,6 +147,23 @@ import {
   formatTimerConditionLabel,
   formatTaskElapsed,
   taskKindBadgeMeta,
+  formatClockWithSeconds,
+  renderHostStatusPopoverHtml,
+  UI_SVG_PIN,
+  UI_SVG_LOCK,
+  UI_SVG_BOLT,
+  UI_SVG_CLOCK,
+  UI_SVG_FOLDER,
+  UI_SVG_FILE,
+  UI_SVG_IMAGE,
+  UI_SVG_WARN,
+  UI_SVG_RUN,
+  UI_SVG_TAG,
+  UI_SVG_USER,
+  UI_SVG_CHAT,
+  UI_SVG_SEARCH,
+  UI_SVG_SPARKLE,
+  UI_SVG_BOT,
   buildDisplayEntries,
   buildMessageNodeSpecs,
   renderPendingQuestionHtml,
@@ -488,6 +506,9 @@ const wbPaneMonitor = $('wbPaneMonitor');
 const wbPanePreview = $('wbPanePreview');
 const wbTermStatus = $('wbTermStatus');
 const wbTermMount = $('wbTermMount');
+const btnWbFontDec = $('btnWbFontDec');
+const btnWbFontInc = $('btnWbFontInc');
+const btnWbRefit = $('btnWbRefit');
 const btnWbFitMode = $('btnWbFitMode');
 const btnWbRO = $('btnWbRO');
 const btnWbFullscreen = $('btnWbFullscreen');
@@ -1670,6 +1691,29 @@ function initFloatingNavDock() {
 // Renderers
 let sidebarLoadedOnce = false;
 
+const hostStatusPopState = {
+  open: false,
+  abortCtrl: null,
+  timeoutId: null,
+  cooldownUntil: 0,
+  cooldownTimer: null,
+  metrics: {
+    status: 'idle', // idle | loading | ready | error
+    data: null,
+    error: '',
+    unsupported: false,
+    fetchedAt: 0
+  }
+};
+
+function resolveHostConnState() {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return 'offline';
+  if (remoteWebState && remoteWebState.active && remoteWebState.offline503) return 'offline';
+  const st = store.host.connState || (store.host.connected ? 'ok' : 'error');
+  if (st === 'connecting' || st === 'offline' || st === 'error') return st;
+  return store.host.connected ? 'ok' : 'error';
+}
+
 function renderHostHeader() {
   hostOsBadge.textContent = store.host.os ? store.host.os.toUpperCase() : 'PC';
   hostNameEl.textContent = store.host.name || 'iFlyTerm';
@@ -1679,11 +1723,197 @@ function renderHostHeader() {
     : '';
   hostSubEl.textContent = verDisp
     + activeCount + ' 个活跃对话 · ' + store.conversations.length + ' 条历史';
-  connDot.className = 'conn-dot ' + (store.host.connected ? 'ok' : 'warn');
-  const connText = store.host.connected ? '已连接' : '连接异常，正在重试';
+  const cState = resolveHostConnState();
+  connDot.className = 'conn-dot ' + cState;
+  const connTextMap = {
+    ok: '已连接 · 点击查看主机状态与实时负载',
+    connecting: '正在连接主机…',
+    offline: '主机离线或网络已断开',
+    error: '连接异常，正在重试'
+  };
+  const connText = connTextMap[cState] || connTextMap.error;
   connDot.title = connText;
   connDot.setAttribute('aria-label', connText);
+  if (hostStatusPopState.open) {
+    refreshHostStatusPopoverDom();
+  }
 }
+
+function abortHostMetricsFetch() {
+  if (hostStatusPopState.timeoutId) {
+    clearTimeout(hostStatusPopState.timeoutId);
+    hostStatusPopState.timeoutId = null;
+  }
+  if (hostStatusPopState.abortCtrl) {
+    try { hostStatusPopState.abortCtrl.abort(); } catch {}
+    hostStatusPopState.abortCtrl = null;
+  }
+}
+
+function closeHostStatusPopoverCleanup() {
+  hostStatusPopState.open = false;
+  abortHostMetricsFetch();
+  if (hostStatusPopState.cooldownTimer) {
+    clearTimeout(hostStatusPopState.cooldownTimer);
+    hostStatusPopState.cooldownTimer = null;
+  }
+}
+
+function buildCurrentHostStatusPopoverHtml() {
+  const activeCount = store.tabs.filter(t => t.has_agy).length;
+  return renderHostStatusPopoverHtml({
+    connState: resolveHostConnState(),
+    host: store.host,
+    activeCount,
+    historyCount: store.conversations.length,
+    wsStatus: store.active.wsStatus || 'idle',
+    isRemoteWeb: Boolean(remoteWebState && remoteWebState.active),
+    remoteSession: remoteWebState ? remoteWebState.session : null,
+    metricsState: hostStatusPopState.metrics,
+    refreshCooldown: Date.now() < hostStatusPopState.cooldownUntil
+  });
+}
+
+function refreshHostStatusPopoverDom() {
+  if (!hostStatusPopState.open) return;
+  const menu = popoverRoot ? popoverRoot.querySelector('.popover-menu.host-status-popover') : null;
+  if (!menu) return;
+  const openDetails = menu.querySelector('details.host-pop-details');
+  const wasDetailsOpen = !!(openDetails && openDetails.open);
+  menu.innerHTML = buildCurrentHostStatusPopoverHtml();
+  if (wasDetailsOpen) {
+    const nextDetails = menu.querySelector('details.host-pop-details');
+    if (nextDetails) nextDetails.open = true;
+  }
+}
+
+async function fetchHostMetricsOnDemand({ manual = false } = {}) {
+  if (!hostStatusPopState.open) return;
+  if (resolveHostConnState() !== 'ok') {
+    refreshHostStatusPopoverDom();
+    return;
+  }
+  const now = Date.now();
+  if (manual && now < hostStatusPopState.cooldownUntil) return;
+  if (manual) {
+    hostStatusPopState.cooldownUntil = now + 2000;
+    if (hostStatusPopState.cooldownTimer) clearTimeout(hostStatusPopState.cooldownTimer);
+    hostStatusPopState.cooldownTimer = setTimeout(() => {
+      hostStatusPopState.cooldownTimer = null;
+      refreshHostStatusPopoverDom();
+    }, 2050);
+  }
+  abortHostMetricsFetch();
+  const ac = new AbortController();
+  hostStatusPopState.abortCtrl = ac;
+  hostStatusPopState.metrics = {
+    ...hostStatusPopState.metrics,
+    status: 'loading',
+    error: '',
+    unsupported: false
+  };
+  refreshHostStatusPopoverDom();
+
+  hostStatusPopState.timeoutId = setTimeout(() => {
+    hostStatusPopState.timeoutId = null;
+    try { ac.abort(); } catch {}
+  }, 4000);
+
+  try {
+    const data = await fetchHostMetrics({ signal: ac.signal });
+    if (hostStatusPopState.abortCtrl !== ac || !hostStatusPopState.open) return;
+    if (hostStatusPopState.timeoutId) {
+      clearTimeout(hostStatusPopState.timeoutId);
+      hostStatusPopState.timeoutId = null;
+    }
+    hostStatusPopState.abortCtrl = null;
+    hostStatusPopState.metrics = {
+      status: 'ready',
+      data: data || null,
+      error: '',
+      unsupported: false,
+      fetchedAt: Date.now()
+    };
+    refreshHostStatusPopoverDom();
+  } catch (err) {
+    if (hostStatusPopState.abortCtrl !== ac || !hostStatusPopState.open) return;
+    if (hostStatusPopState.timeoutId) {
+      clearTimeout(hostStatusPopState.timeoutId);
+      hostStatusPopState.timeoutId = null;
+    }
+    hostStatusPopState.abortCtrl = null;
+    const status = err && typeof err.status === 'number' ? err.status : 0;
+    const isUnsupported = status === 404 || status === 501;
+    const isAbort = err && err.name === 'AbortError';
+    hostStatusPopState.metrics = {
+      status: 'error',
+      data: hostStatusPopState.metrics.data,
+      error: isAbort ? '获取主机指标超时，请重试' : ((err && err.message) || '获取主机指标失败'),
+      unsupported: isUnsupported,
+      fetchedAt: hostStatusPopState.metrics.fetchedAt
+    };
+    refreshHostStatusPopoverDom();
+  }
+}
+
+function openHostDiagnosticsModal() {
+  const cState = resolveHostConnState();
+  const m = hostStatusPopState.metrics;
+  const diagObj = {
+    captured_at: formatClockWithSeconds(Date.now()),
+    connection_state: cState,
+    remote_web: Boolean(remoteWebState && remoteWebState.active),
+    host: {
+      name: store.host.name,
+      os: store.host.os,
+      version: store.host.version,
+      last_checked_at: store.host.lastCheckedAt ? formatClockWithSeconds(store.host.lastCheckedAt) : '',
+      last_error: store.host.lastError || ''
+    },
+    active_session: {
+      conversation_id: store.active.conversationId || '',
+      bound_pid: store.active.boundPid || 0,
+      ws_status: store.active.wsStatus || 'idle',
+      run_state: store.active.runState || 'idle',
+      main_run_state: store.active.mainRunState || store.active.runState || 'idle',
+      waiting_timers: store.active.waitingTimers || 0
+    },
+    metrics: m.data || { status: m.status, error: m.error || '', unsupported: !!m.unsupported }
+  };
+  const diagText = JSON.stringify(diagObj, null, 2);
+  openModal({
+    title: '连接与主机诊断日志',
+    bodyHtml: '<div class="field-group"><label class="field-label">当前状态快照（不含任何凭据或私钥）</label>'
+      + '<pre class="tool-pre" style="max-height:360px;overflow:auto;user-select:text">' + escapeHtml(diagText) + '</pre></div>',
+    footHtml: '<button type="button" class="btn-secondary" id="btnDiagCopy">复制诊断信息</button>'
+      + '<button type="button" class="btn-primary" id="btnDiagClose">关闭</button>',
+    onMount() {
+      const btnCopy = $('btnDiagCopy');
+      const btnClose = $('btnDiagClose');
+      if (btnCopy) btnCopy.onclick = () => copyText(diagText, '已复制诊断快照');
+      if (btnClose) btnClose.onclick = closeModal;
+    }
+  });
+}
+
+function openHostStatusPopover() {
+  if (!hostBlock) return;
+  hostStatusPopState.open = true;
+  openPopover(hostBlock, buildCurrentHostStatusPopoverHtml(), {
+    menuClass: 'host-status-popover',
+    align: 'left',
+    returnFocusEl: hostBlock,
+    onClose: closeHostStatusPopoverCleanup
+  });
+  fetchHostMetricsOnDemand({ manual: false });
+}
+
+window.addEventListener('offline', () => renderHostHeader());
+window.addEventListener('online', () => {
+  if (store.host.connState === 'offline') store.host.connState = 'connecting';
+  renderHostHeader();
+  refreshConversationsList(false, { tabsOnly: true });
+});
 
 const ROLE_FILTER_GAP_PX = 5;
 const roleFilterLayout = {
@@ -2194,7 +2424,7 @@ function renderChatHeader() {
     const cdText = formatTimerCountdown(primary);
     const fireAttr = (!primary.cron_expression && primary.fire_at) ? (' data-timer-fire-at="' + escapeHtml(primary.fire_at) + '"') : '';
     const cntSuffix = activeTimers.length > 1 ? (' ×' + activeTimers.length) : '';
-    btnChatTimerBadge.innerHTML = '<span aria-hidden="true">⏰</span>'
+    btnChatTimerBadge.innerHTML = '<span aria-hidden="true">' + UI_SVG_CLOCK + '</span>'
       + '<span' + fireAttr + '>' + escapeHtml(cdText) + '</span>'
       + (cntSuffix ? '<span>' + escapeHtml(cntSuffix) + '</span>' : '')
       + '<span aria-hidden="true">▾</span>';
@@ -2222,9 +2452,11 @@ function renderChatHeader() {
     }
     const first = peers.length ? resolvePeerLabel(peers[0], aliasMap, a.team) : ('×' + a.team.member_count);
     const vars = teamColorVars(a.team.color_index);
-    btnChatTeamBadge.textContent = peers.length > 1
-      ? ('⚡ 与 ' + first + ' 等 ' + peers.length + ' 个协同 ▾')
-      : ('⚡ 与 ' + first + ' 协同 ▾');
+    btnChatTeamBadge.innerHTML = UI_SVG_BOLT + '<span>' + escapeHtml(
+      peers.length > 1
+        ? ('与 ' + first + ' 等 ' + peers.length + ' 个协同')
+        : ('与 ' + first + ' 协同')
+    ) + '</span><span aria-hidden="true">▾</span>';
     btnChatTeamBadge.style.color = vars.color;
     btnChatTeamBadge.style.background = vars.bg;
     btnChatTeamBadge.classList.remove('hidden');
@@ -3303,7 +3535,7 @@ function renderAttachStrip() {
   ).join('');
   const pathHtml = localPaths.map(lp => {
     const isImg = !lp.is_dir && isImageFilePath(lp.path);
-    const icon = lp.is_dir ? '📁' : (isImg ? '🖼' : '📄');
+    const icon = lp.is_dir ? UI_SVG_FOLDER : (isImg ? UI_SVG_IMAGE : UI_SVG_FILE);
     const sub = lp.is_dir ? '本机目录' : (lp.size > 0 ? formatFileSize(lp.size) : '本机文件');
     return '<div class="attach-local-chip' + (isImg ? ' clickable' : '') + '"'
       + (isImg ? (' data-preview-local-img="' + escapeHtml(lp.path) + '" role="button" tabindex="0"') : '')
@@ -3319,16 +3551,23 @@ function renderAttachStrip() {
   attachStrip.innerHTML = imgHtml + pathHtml;
 }
 
+function getActiveMainRunState(a = store.active) {
+  if (!a) return 'idle';
+  return a.mainRunState || a.runState || 'idle';
+}
+
 function updateComposerButtons() {
   const hasContent = composerInput.value.trim().length > 0
     || store.ui.pendingImages.length > 0
     || store.ui.pendingLocalPaths.length > 0;
-  const isRunning = store.active.runState === 'running';
+  const isRunning = getActiveMainRunState(store.active) === 'running';
+  const bgActive = !isRunning && (store.active.runState === 'running' || store.active.runState === 'waiting' || store.active.runningSubagentsCount > 0 || store.active.waitingTimers > 0);
   const busy = store.ui.uploadingImages;
 
+  const baseShortcutHint = store.prefs.sendMode === 'ctrl_enter' ? 'Ctrl+Enter 发送 · Enter 换行' : 'Enter 发送 · Shift+Enter 换行';
   composerHint.textContent = busy
     ? '正在上传图片...'
-    : (store.prefs.sendMode === 'ctrl_enter' ? 'Ctrl+Enter 发送 · Enter 换行' : 'Enter 发送 · Shift+Enter 换行');
+    : (bgActive ? ('后台运行中 · 可直接发送 · ' + baseShortcutHint) : baseShortcutHint);
 
   if (busy) {
     btnSteerSend.classList.add('hidden');
@@ -3478,18 +3717,100 @@ function scheduleDraftSync() {
   }, 400);
 }
 
+// Bounded tracker for in-flight WS sendPrompt requests with 4.5s HTTP fallback (legacy-server safe).
+const MAX_PENDING_WS_SENDS = 64;
+const WS_SEND_FALLBACK_TIMEOUT_MS = 4500;
+const pendingWsSends = new Map(); // localId -> { timer, gen, pid, conversationId, finalText, mode, opt }
+
+function clearPendingWsSend(localId) {
+  const rec = pendingWsSends.get(localId);
+  if (!rec) return null;
+  if (rec.timer) clearTimeout(rec.timer);
+  pendingWsSends.delete(localId);
+  return rec;
+}
+
+function clearAllPendingWsSends({ fallbackToHttp = false, matchGen = -1 } = {}) {
+  const entries = Array.from(pendingWsSends.entries());
+  for (const [id, rec] of entries) {
+    if (rec.timer) clearTimeout(rec.timer);
+    pendingWsSends.delete(id);
+    if (fallbackToHttp && (matchGen < 0 || rec.gen === matchGen) && rec.gen === activeSocketGen) {
+      const still = store.active.optimistic.find(x => x.localId === id && x.status === 'sending');
+      if (still) {
+        sendPromptViaHttpFallback(still, rec.gen, rec.pid, rec.conversationId, rec.finalText, rec.mode);
+      }
+    }
+  }
+}
+
+function handlePromptSendFailure(localId, errMsg = '发送失败') {
+  clearPendingWsSend(localId);
+  const msg = String(errMsg || '发送失败').trim();
+  const hitIdx = localId ? store.active.optimistic.findIndex(x => x.localId === localId) : -1;
+  if (hitIdx >= 0) {
+    const failedOpt = store.active.optimistic[hitIdx];
+    if (!composerInput.value.trim() && failedOpt.text) {
+      store.active.optimistic.splice(hitIdx, 1);
+      refillComposerFromSerializedMessage(failedOpt.text);
+      autoGrowComposer();
+      updateComposerButtons();
+      scheduleDraftSync();
+    } else {
+      failedOpt.status = 'failed';
+      failedOpt.error = msg;
+    }
+    renderMessages({ preserveScroll: !followBottom });
+  }
+  showToast('发送失败：' + msg);
+}
+
 // WebSocket instance
 const chatSocket = new ChatSocket({
   onGen(gen) {
+    clearAllPendingWsSends();
     activeSocketGen = gen;
   },
   onStatus(st, gen) {
     if (gen !== activeSocketGen) return;
     store.active.wsStatus = st;
+    if (st === 'closed' || st === 'error') {
+      clearAllPendingWsSends({ fallbackToHttp: true, matchGen: gen });
+    }
     renderChatHeader();
   },
   onFrame(frame, gen) {
     if (gen !== activeSocketGen) return;
+    // Handle WS client_msg_id send_ack / send_error frames before full frame merge.
+    if (frame && frame.type === 'send_ack') {
+      const mid = String(frame.client_msg_id || '').trim();
+      if (mid) {
+        clearPendingWsSend(mid);
+        const hit = store.active.optimistic.find(x => x.localId === mid);
+        if (hit && hit.status === 'sending') {
+          hit.status = 'sent';
+          hit.sentAt = Date.now();
+          reconcileOptimisticPrompts(store.active, {
+            runState: getActiveMainRunState(store.active),
+            nowMs: hit.sentAt,
+            allowTimeout: false
+          });
+          if (store.active.optimistic.some(x => x.status === 'sent')) {
+            scheduleOptimisticReconcile(gen);
+          } else {
+            cancelOptimisticReconcile();
+          }
+          renderMessages({ preserveScroll: !followBottom });
+        }
+      }
+      return;
+    }
+    if (frame && frame.type === 'send_error') {
+      const mid = String(frame.client_msg_id || '').trim();
+      const errMsg = String(frame.error || frame.message || '消息发送失败').trim();
+      handlePromptSendFailure(mid, errMsg);
+      return;
+    }
     const prevCid = store.active.conversationId || '';
     const prevPid = Number(store.active.boundPid || 0);
     const prevDraftText = store.active.draftText || '';
@@ -3597,6 +3918,7 @@ const chatSocket = new ChatSocket({
     }
 
     if (res.cleared || res.convSwitched) {
+      clearAllPendingWsSends();
       closeBtwDrawer();
       resetFloatingNavTransientState();
       store.ui.expandedThinkings.clear();
@@ -3821,6 +4143,9 @@ async function openConversation({
     a.cwd = (rootTab && rootTab.cwd) || '';
     a.resumeMeta = null;
     a.runState = 'idle';
+    a.mainRunState = 'idle';
+    a.waitingTimers = 0;
+    a.hasPendingAuth = false;
     a.stateReason = '';
     a.stateSeq = 0;
     a.role = null;
@@ -3834,6 +4159,9 @@ async function openConversation({
       a.cwd = tab.cwd || tab.resume_cwd || (hist && (hist.resume_cwd || hist.cwd)) || '';
       a.resumeMeta = extractResumeMeta(tab) || extractResumeMeta(hist) || null;
       a.runState = tab.run_state || 'idle';
+      a.mainRunState = tab.main_run_state || tab.run_state || 'idle';
+      a.waitingTimers = Number(tab.waiting_timers || 0);
+      a.hasPendingAuth = Boolean(tab.has_pending_auth);
       a.stateReason = tab.state_reason || '';
       a.stateSeq = Number(tab.state_seq || 0);
       a.role = tab.role || (hist && hist.role) || null;
@@ -3846,6 +4174,9 @@ async function openConversation({
       a.cwd = hist.resume_cwd || hist.cwd || '';
       a.resumeMeta = extractResumeMeta(hist) || null;
       a.runState = hist.run_state || 'idle';
+      a.mainRunState = hist.main_run_state || hist.run_state || 'idle';
+      a.waitingTimers = 0;
+      a.hasPendingAuth = false;
       a.stateReason = hist.state_reason || '';
       a.stateSeq = Number(hist.state_seq || 0);
       a.role = hist.role || null;
@@ -3857,6 +4188,9 @@ async function openConversation({
       a.cwd = '';
       a.resumeMeta = null;
       a.runState = 'idle';
+      a.mainRunState = 'idle';
+      a.waitingTimers = 0;
+      a.hasPendingAuth = false;
       a.stateReason = '';
       a.stateSeq = 0;
       a.role = null;
@@ -3878,6 +4212,7 @@ async function openConversation({
     if (cachedSnap.context) a.context = cachedSnap.context;
     if (!tab && !hist && cachedSnap.runState) {
       a.runState = cachedSnap.runState;
+      a.mainRunState = cachedSnap.mainRunState || cachedSnap.runState;
       a.stateReason = cachedSnap.stateReason || '';
     }
     a.initialized = true;
@@ -3991,6 +4326,9 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
     if (data.local_desktop !== undefined) store.host.localDesktop = !!data.local_desktop;
     if (data.astudio_available !== undefined) store.host.astudioAvailable = !!data.astudio_available;
     store.host.connected = true;
+    store.host.connState = 'ok';
+    store.host.lastError = '';
+    store.host.lastCheckedAt = Date.now();
     syncLocalDesktopUi();
     const prevTabsByPid = new Map(store.tabs.filter(t => Number(t.wt_pid || 0) > 0).map(t => [Number(t.wt_pid), t]));
     const incomingTabs = Array.isArray(data.tabs) ? data.tabs : [];
@@ -4177,6 +4515,9 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
   } catch (err) {
     if (reqSeq !== convRefreshSeq) return;
     store.host.connected = false;
+    store.host.connState = (typeof navigator !== 'undefined' && navigator.onLine === false) ? 'offline' : 'error';
+    store.host.lastError = (err && err.message) ? err.message : '网络连接异常';
+    store.host.lastCheckedAt = Date.now();
     renderHostHeader();
     if (!sidebarLoadedOnce) {
       const errMsg = (err && err.message) ? err.message : '网络连接异常';
@@ -4667,9 +5008,51 @@ async function reconcileOptimisticNow(gen) {
   }
 }
 
+async function sendPromptViaHttpFallback(opt, gen, pid, conversationId, finalText, mode = '') {
+  clearPendingWsSend(opt.localId);
+  try {
+    const resp = await sendChat({
+      pid,
+      conversationId,
+      text: finalText,
+      mode,
+      clientMsgId: opt.localId
+    });
+    if (gen !== activeSocketGen) return;
+    const still = store.active.optimistic.find(x => x.localId === opt.localId);
+    if (!still) {
+      // Already reconciled by a fast WS frame before HTTP send response returned.
+      renderMessages({ preserveScroll: !followBottom });
+      return;
+    }
+    if (resp && resp.dropped) {
+      handlePromptSendFailure(opt.localId, resp.drop_reason || '终端未能投递');
+      return;
+    }
+    still.status = 'sent';
+    still.sentAt = Date.now();
+    reconcileOptimisticPrompts(store.active, {
+      runState: getActiveMainRunState(store.active),
+      nowMs: still.sentAt,
+      allowTimeout: false
+    });
+    if (store.active.optimistic.some(x => x.status === 'sent')) {
+      scheduleOptimisticReconcile(gen);
+    } else {
+      cancelOptimisticReconcile();
+    }
+    renderMessages();
+  } catch (e) {
+    if (gen !== activeSocketGen) return;
+    handlePromptSendFailure(opt.localId, (e && e.message) || '发送失败');
+  }
+}
+
 async function sendPromptNow(finalText, mode = '') {
   const a = store.active;
   const gen = activeSocketGen;
+  const pid = a.boundPid;
+  const conversationId = a.conversationId;
   const now = Date.now();
   const norm = normalizePromptText(finalText);
   // Prevent accidental double-send while an identical prompt is still in flight.
@@ -4681,48 +5064,30 @@ async function sendPromptNow(finalText, mode = '') {
   followBottom = true;
   renderMessages();
 
-  try {
-    const resp = await sendChat({
-      pid: a.boundPid,
-      conversationId: a.conversationId,
-      text: finalText,
-      mode
-    });
-    if (gen !== activeSocketGen) return;
-    const still = store.active.optimistic.find(x => x.localId === opt.localId);
-    if (!still) {
-      // Already reconciled by a fast WS frame before HTTP send response returned.
-      renderMessages({ preserveScroll: !followBottom });
-      return;
+  // Prefer live Chat WS sendPrompt (with client_msg_id send_ack/send_error) when target matches;
+  // automatically fall back to HTTP sendChat after 4.5s for legacy servers that don't handle WS send frames.
+  const wsTarget = chatSocket && chatSocket.target;
+  const wsReady = !!(chatSocket && chatSocket.ws && chatSocket.ws.readyState === WebSocket.OPEN && wsTarget
+    && (!wsTarget.conversationId || wsTarget.conversationId === conversationId)
+    && (!wsTarget.pid || wsTarget.pid === pid));
+  if (wsReady && chatSocket.sendPrompt({ clientMsgId: opt.localId, text: finalText, mode })) {
+    if (pendingWsSends.size >= MAX_PENDING_WS_SENDS) {
+      const oldestKey = pendingWsSends.keys().next().value;
+      if (oldestKey !== undefined) clearPendingWsSend(oldestKey);
     }
-    if (resp && resp.dropped) {
-      still.status = 'failed';
-      still.error = resp.drop_reason || '终端未能投递';
-    } else {
-      still.status = 'sent';
-      still.sentAt = Date.now();
-      reconcileOptimisticPrompts(store.active, {
-        runState: store.active.runState,
-        nowMs: still.sentAt,
-        allowTimeout: false
-      });
-      if (store.active.optimistic.some(x => x.status === 'sent')) {
-        scheduleOptimisticReconcile(gen);
-      } else {
-        cancelOptimisticReconcile();
+    const timer = setTimeout(() => {
+      const rec = clearPendingWsSend(opt.localId);
+      if (!rec || rec.gen !== activeSocketGen) return;
+      const still = store.active.optimistic.find(x => x.localId === opt.localId && x.status === 'sending');
+      if (still) {
+        sendPromptViaHttpFallback(still, rec.gen, rec.pid, rec.conversationId, rec.finalText, rec.mode);
       }
-    }
-    renderMessages();
-  } catch (e) {
-    if (gen !== activeSocketGen) return;
-    const still = store.active.optimistic.find(x => x.localId === opt.localId);
-    if (still) {
-      still.status = 'failed';
-      still.error = e.message || '发送失败';
-    }
-    renderMessages();
-    showToast('发送失败：' + e.message);
+    }, WS_SEND_FALLBACK_TIMEOUT_MS);
+    pendingWsSends.set(opt.localId, { timer, gen, pid, conversationId, finalText, mode, opt });
+    return;
   }
+
+  await sendPromptViaHttpFallback(opt, gen, pid, conversationId, finalText, mode);
 }
 
 async function handlePrimaryAction(forceMode = '') {
@@ -4748,7 +5113,7 @@ async function handlePrimaryAction(forceMode = '') {
   if (a.boundPid <= 0 || store.ui.uploadingImages) return;
 
   const hasSendable = rawText.length > 0 || hasImgs || hasLocalPaths;
-  const isRunning = a.runState === 'running';
+  const isRunning = getActiveMainRunState(a) === 'running';
 
   // Block sending if an active (non-expired) directory trust confirmation card is pending
   if (a.pendingAuthPrompt && isAuthPromptExpired(a.pendingAuthPrompt)) {
@@ -5069,7 +5434,7 @@ async function populateAtSuggest(query) {
       suggestState.emptyText = '该目录下无匹配文件';
       suggestState.activeIndex = 0;
       suggestState.items = entries.map(e => ({
-        label: (e.is_dir ? '📁 ' : '📄 ') + e.name,
+        label: e.name,
         desc: e.path,
         badge: e.is_dir ? '目录' : formatFileSize(e.size),
         insert: e.path + (e.is_dir ? (resp.sep || '/') : ' '),
@@ -5551,16 +5916,16 @@ function renderBtwDrawer() {
   if (badgeEl) {
     if (meta && (meta.mode === 'native_agy' || meta.mode === 'native')) {
       badgeEl.className = 'btw-mode-badge native';
-      badgeEl.textContent = '⚡ 原生 /btw';
+      badgeEl.innerHTML = UI_SVG_BOLT + '<span>原生 /btw</span>';
       badgeEl.title = '原生 /btw 旁路透传';
     } else if (meta && meta.mode) {
       const eng = String(meta.engine || '').trim();
       badgeEl.className = 'btw-mode-badge sidecar';
-      badgeEl.textContent = '💬 旁路问答' + (eng ? (' · ' + eng) : '');
+      badgeEl.innerHTML = UI_SVG_CHAT + '<span>旁路问答' + escapeHtml(eng ? (' · ' + eng) : '') + '</span>';
       badgeEl.title = eng ? ('通用旁路问答引擎：' + eng) : '通用旁路问答';
     } else if (isStreaming) {
       badgeEl.className = 'btw-mode-badge pending';
-      badgeEl.textContent = '⏳ 连接中...';
+      badgeEl.innerHTML = UI_SVG_RUN + '<span>连接中...</span>';
       badgeEl.title = '正在建立旁路问答流';
     } else {
       badgeEl.className = 'btw-mode-badge hidden';
@@ -5907,17 +6272,17 @@ function openConvCardMenu(card, anchorOrPoint) {
   const canDismiss = !isHistory && tab && tab.run_state === 'needs_review' && !isHardBlockStateReason(stateReason);
 
   let html = '<button type="button" class="popover-item" data-card-pop="pin">'
-    + '<span>' + (pinned ? '📍 取消置顶' : '📌 置顶对话') + '</span></button>';
+    + '<span class="pop-item-label">' + UI_SVG_PIN + '<span>' + (pinned ? '取消置顶' : '置顶对话') + '</span></span></button>';
   if (canDismiss) {
-    html += '<button type="button" class="popover-item" data-card-pop="dismiss-state"><span>✓ 标为空闲</span></button>';
+    html += '<button type="button" class="popover-item" data-card-pop="dismiss-state"><span>标为空闲</span></button>';
   }
   if (isAStudio && !pinned) {
     html += '<button type="button" class="popover-item" data-card-pop="' + (isPromotedAStudio ? 'astudio-demote' : 'astudio-promote') + '">'
-      + '<span>' + (isPromotedAStudio ? '📁 收回到 AStudio 历史' : '↗ 移出到主列表') + '</span></button>';
+      + '<span class="pop-item-label">' + (isPromotedAStudio ? (UI_SVG_FOLDER + '<span>收回到 AStudio 历史</span>') : '<span>↗ 移出到主列表</span>') + '</span></button>';
   }
   if (!isTermOnly) {
-    html += '<button type="button" class="popover-item" data-card-pop="alias"><span>🏷 名称与别名</span></button>';
-    html += '<button type="button" class="popover-item" data-card-pop="role"><span>🎭 设置角色</span></button>';
+    html += '<button type="button" class="popover-item" data-card-pop="alias"><span class="pop-item-label">' + UI_SVG_TAG + '<span>名称与别名</span></span></button>';
+    html += '<button type="button" class="popover-item" data-card-pop="role"><span class="pop-item-label">' + UI_SVG_USER + '<span>设置角色</span></span></button>';
     if (!isHistory) {
       if (remoteWebState.active) {
         html += '<button type="button" class="popover-item is-restricted-disabled" disabled title="' + escapeHtml(REMOTE_WEB_RESTRICTED_HINT) + '">'
@@ -5932,15 +6297,15 @@ function openConvCardMenu(card, anchorOrPoint) {
       html += '<button type="button" class="popover-item" data-card-pop="copy-short"><span>复制短码 ' + escapeHtml(cardShort) + '</span></button>';
     }
     if (isAStudio) {
-      html += '<button type="button" class="popover-item" data-card-pop="astudio-model"><span>🤖 切换 AStudio 模型 / 权限</span></button>';
+      html += '<button type="button" class="popover-item" data-card-pop="astudio-model"><span>切换 AStudio 模型 / 权限</span></button>';
     }
-    html += '<button type="button" class="popover-item" data-card-pop="monitor"><span>📊 查看该会话监控</span></button>'
+    html += '<button type="button" class="popover-item" data-card-pop="monitor"><span>查看该会话任务</span></button>'
       + '<button type="button" class="popover-item" data-card-pop="new-tab"><span>↗ 在新标签页打开</span></button>';
   }
   if (!isHistory && pid > 0 && !isAStudio) {
     const isWinHost = String((store.host && store.host.os) || '').toLowerCase() === 'windows';
     if (isWinHost) {
-      const label = (tab && tab.headless) ? '🖥 在电脑终端显示（后台）' : '🖥 在电脑终端显示';
+      const label = (tab && tab.headless) ? '在电脑终端显示（后台）' : '在电脑终端显示';
       if (remoteWebState.active) {
         html += '<button type="button" class="popover-item is-restricted-disabled" disabled title="' + escapeHtml(REMOTE_WEB_RESTRICTED_HINT) + '">'
           + '<span>' + label + '</span><span class="popover-sub-hint">' + escapeHtml(REMOTE_WEB_RESTRICTED_HINT) + '</span></button>';
@@ -5952,7 +6317,7 @@ function openConvCardMenu(card, anchorOrPoint) {
       + '<button type="button" class="popover-item danger" data-card-pop="close-tab"><span>× 关闭电脑终端标签</span></button>';
   } else if (isHistory && cid) {
     html += '<div class="popover-sep"></div>'
-      + '<button type="button" class="popover-item" data-card-pop="hide-hist"><span>✓ 标记完成并收起</span></button>';
+      + '<button type="button" class="popover-item" data-card-pop="hide-hist"><span>标记完成并收起</span></button>';
   }
   openPopover(anchorOrPoint, html);
   activeCardMenuTarget = { cid, pid, kind, pinned, alias: cardAlias, short: cardShort, stateSeq };
@@ -7281,7 +7646,7 @@ function openCustomResumeModal({ conversationId = '', defaultCwd = '' } = {}) {
     + '<label class="field-label" for="launchCwdInput">工作目录</label>'
     + '<input class="field-input mono-input" id="launchCwdInput" value="' + escapeHtml(initCwd) + '" placeholder="输入或点选电脑目录..." autocomplete="off" spellcheck="false">'
     + '<div class="chip-row" id="launchQuickDirs" style="margin-top:4px"></div>'
-    + '<div class="resume-risk-note hidden" id="launchCwdMissingWarn">⚠ 当前记录的工作目录可能已不存在，可点选其他目录或恢复默认。</div>'
+    + '<div class="resume-risk-note hidden" id="launchCwdMissingWarn">' + UI_SVG_WARN + ' 当前记录的工作目录可能已不存在，可点选其他目录或恢复默认。</div>'
     + '<div class="fs-list" id="launchFsList"><div class="empty-hint" style="padding:10px">加载目录中...</div></div>'
     + '</div>'
     + '<label class="resume-lock-card" id="resumeLockCard" for="launchSaveDefaultChk">'
@@ -7292,8 +7657,8 @@ function openCustomResumeModal({ conversationId = '', defaultCwd = '' } = {}) {
     + '</span>'
     + '</label>'
     + '<div class="auth-warn hidden" id="launchConflictWarn" role="alert"></div>'
-    + '<div class="auth-warn hidden" id="launchHomeWarn">⚠ 当前工作目录为用户主目录，启动 claude / codex 可能会触发目录信任提示。</div>'
-    + '<div class="resume-risk-note hidden" id="launchSkipPermWarn">⚠ 已启用跳过权限确认参数，恢复后将自动跳过工具审批确认。</div>'
+    + '<div class="auth-warn hidden" id="launchHomeWarn">' + UI_SVG_WARN + ' 当前工作目录为用户主目录，启动 claude / codex 可能会触发目录信任提示。</div>'
+    + '<div class="resume-risk-note hidden" id="launchSkipPermWarn">' + UI_SVG_WARN + ' 已启用跳过权限确认参数，恢复后将自动跳过工具审批确认。</div>'
     + '<div class="cmd-preview-box resume-cmd-preview" id="launchCmdPreview" aria-label="恢复命令实时预览"></div>';
 
   const footHtml = ''
@@ -7472,8 +7837,8 @@ function openCustomResumeModal({ conversationId = '', defaultCwd = '' } = {}) {
           if (isConflict) {
             const inferred = inferLaunchProviderFromCmd(rawCmd);
             conflictWarn.textContent = inferred === 'shell'
-              ? '⚠ 恢复对话需要兼容 ' + targetProv + ' 的启动命令，不能直接使用纯 Shell（' + rawCmd + '）。'
-              : '⚠ 启动命令 "' + rawCmd + '" 与当前 ' + targetProv + ' 会话不兼容，不可保存为该会话默认。';
+              ? '恢复对话需要兼容 ' + targetProv + ' 的启动命令，不能直接使用纯 Shell（' + rawCmd + '）。'
+              : '启动命令 "' + rawCmd + '" 与当前 ' + targetProv + ' 会话不兼容，不可保存为该会话默认。';
             conflictWarn.classList.remove('hidden');
           } else {
             conflictWarn.classList.add('hidden');
@@ -7518,7 +7883,7 @@ function openCustomResumeModal({ conversationId = '', defaultCwd = '' } = {}) {
           serverDefaultCwd = resp.default_cwd || serverDefaultCwd;
           const entries = resp.entries || [];
           fsList.innerHTML = entries.length
-            ? entries.map(e => '<button type="button" class="fs-row" data-dir="' + escapeHtml(e.path) + '"><span title="' + escapeHtml(e.name) + '">📁 ' + escapeHtml(e.name) + '</span><span style="color:var(--text-muted);font-size:11px" title="' + escapeHtml(e.path) + '">' + escapeHtml(e.path) + '</span></button>').join('')
+            ? entries.map(e => '<button type="button" class="fs-row" data-dir="' + escapeHtml(e.path) + '"><span title="' + escapeHtml(e.name) + '">' + UI_SVG_FOLDER + ' ' + escapeHtml(e.name) + '</span><span style="color:var(--text-muted);font-size:11px" title="' + escapeHtml(e.path) + '">' + escapeHtml(e.path) + '</span></button>').join('')
             : '<div class="empty-hint" style="padding:10px">无匹配子目录</div>';
           fsList.querySelectorAll('[data-dir]').forEach(row => {
             row.onclick = () => {
@@ -7737,7 +8102,7 @@ function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '
         + '<div class="role-preset-row" id="launchRoleRow"></div>'
         + '</div>'
       : '')
-    + '<div class="auth-warn hidden" id="launchHomeWarn">⚠ 当前工作目录为用户主目录，启动 claude / codex 可能会触发目录信任提示。</div>'
+    + '<div class="auth-warn hidden" id="launchHomeWarn">' + UI_SVG_WARN + ' 当前工作目录为用户主目录，启动 claude / codex 可能会触发目录信任提示。</div>'
     + '<div class="cmd-preview-box" id="launchCmdPreview"></div>';
 
   const footHtml = '<button type="button" class="btn-secondary" id="btnCancelLaunch">取消</button>'
@@ -8022,7 +8387,7 @@ function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '
           });
           const entries = resp.entries || [];
           fsList.innerHTML = entries.length
-            ? entries.map(e => '<button type="button" class="fs-row" data-dir="' + escapeHtml(e.path) + '"><span title="' + escapeHtml(e.name) + '">📁 ' + escapeHtml(e.name) + '</span><span style="color:var(--text-muted);font-size:11px" title="' + escapeHtml(e.path) + '">' + escapeHtml(e.path) + '</span></button>').join('')
+            ? entries.map(e => '<button type="button" class="fs-row" data-dir="' + escapeHtml(e.path) + '"><span title="' + escapeHtml(e.name) + '">' + UI_SVG_FOLDER + ' ' + escapeHtml(e.name) + '</span><span style="color:var(--text-muted);font-size:11px" title="' + escapeHtml(e.path) + '">' + escapeHtml(e.path) + '</span></button>').join('')
             : '<div class="empty-hint" style="padding:10px">无匹配子目录</div>';
           fsList.querySelectorAll('[data-dir]').forEach(row => {
             row.onclick = () => { cwdInput.value = row.dataset.dir; updatePreview(); loadDirs(row.dataset.dir); };
@@ -8201,13 +8566,13 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
   const cliKey = inferCliKey(provider, conversationId);
   const cliMode = cliKey ? (cliSupportMap[cliKey] || '') : '';
   let cliHintCls = 'neutral';
-  let cliHintText = '按当前 CLI 自动适配生效';
+  let cliHintHtml = '<span>按当前 CLI 自动适配生效</span>';
   if (cliMode === 'hook') {
     cliHintCls = 'hook';
-    cliHintText = '⚡ Hook 原生实时生效';
+    cliHintHtml = UI_SVG_BOLT + '<span>Hook 原生实时生效</span>';
   } else if (cliMode === 'send_compat') {
     cliHintCls = 'compat';
-    cliHintText = '💬 发消息时自动注入生效';
+    cliHintHtml = UI_SVG_CHAT + '<span>发消息时自动注入生效</span>';
   }
 
   const findPreset = rid => presets.find(p => p.role_id === rid) || null;
@@ -8259,7 +8624,7 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
     + '<span class="role-modal-preview-label">徽标预览</span>'
     + '<span id="roleLivePreview"></span>'
     + '</div>'
-    + '<span class="role-modal-cli-hint ' + cliHintCls + '" title="' + escapeHtml(cliKey ? ('当前 CLI: ' + cliKey) : '会话角色生效机制') + '">' + escapeHtml(cliHintText) + '</span>'
+    + '<span class="role-modal-cli-hint ' + cliHintCls + '" title="' + escapeHtml(cliKey ? ('当前 CLI: ' + cliKey) : '会话角色生效机制') + '">' + cliHintHtml + '</span>'
     + '</div>'
     + '<div class="field-group">'
     + '<label class="field-label">快捷切换角色预设</label>'
@@ -8316,7 +8681,7 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
     + '</div>'
     + '<div class="role-guard-box" id="roleGuardBox">'
     + '<div class="role-guard-info">'
-    + '<div class="role-guard-title">🔒 开启写代码硬拦截（Guard Write）</div>'
+    + '<div class="role-guard-title">' + UI_SVG_LOCK + ' 开启写代码硬拦截（Guard Write）</div>'
     + '<div class="role-guard-desc" id="roleGuardDesc">仅拦截仓库代码编辑工具，放行 scratch 与协同命令</div>'
     + (cliMode === 'send_compat'
       ? '<div class="role-guard-warn" id="roleGuardCliWarn">当前 CLI 走发消息自动注入模式，硬拦截在 agy / claude Hook 下强生效</div>'
@@ -8867,7 +9232,7 @@ function openTitleModal(opts = {}) {
     + (hasConv
       ? '<div class="title-action-chips">'
         + '<button type="button" class="btn-secondary" id="btnResetTitle" style="height:30px;padding:0 11px;font-size:12px">恢复默认</button>'
-        + '<button type="button" class="btn-secondary" id="btnAutoTitle" style="height:30px;padding:0 11px;font-size:12px">✨ AI 总结</button>'
+        + '<button type="button" class="btn-secondary" id="btnAutoTitle" style="height:30px;padding:0 11px;font-size:12px">' + UI_SVG_SPARKLE + ' AI 总结</button>'
         + '</div>'
       : '<div class="alias-title-disabled-hint">首条消息写入后可修改会话标题，会话别名现即可提前设置。</div>')
     + '</div>';
@@ -8939,7 +9304,7 @@ function openTitleModal(opts = {}) {
           const ownerTag = c.owner_short_id || (c.owner_pid > 0 ? ('PID ' + c.owner_pid) : '另一会话');
           const ownerKind = c.owner_active ? '活跃会话' : '历史会话';
           const ownerTitlePart = c.owner_title ? ('（' + c.owner_title + '）') : '';
-          conflictText.textContent = '⚠️ 别名「' + (c.alias || trimmedAlias) + '」正被' + ownerKind + ' ' + ownerTag + ownerTitlePart + ' 占用';
+          conflictText.textContent = '别名「' + (c.alias || trimmedAlias) + '」正被' + ownerKind + ' ' + ownerTag + ownerTitlePart + ' 占用';
           conflictBox.classList.remove('hidden');
         } else {
           conflictBox.classList.add('hidden');
@@ -9623,7 +9988,7 @@ function openDownloadFileModal() {
           lastBaseDir = (resp && resp.base_dir) ? String(resp.base_dir) : '';
           list.innerHTML = entries.length
             ? entries.map(e => '<button type="button" class="fs-row" data-path="' + escapeHtml(e.path) + '" data-dir="' + (e.is_dir ? '1' : '0') + '">'
-              + '<span>' + (e.is_dir ? '📁 ' : '📄 ') + escapeHtml(e.name) + '</span>'
+              + '<span>' + (e.is_dir ? UI_SVG_FOLDER : UI_SVG_FILE) + ' ' + escapeHtml(e.name) + '</span>'
               + '<span style="color:var(--text-muted);font-size:11px">' + (e.is_dir ? '目录' : formatFileSize(e.size)) + '</span></button>').join('')
             : '<div class="empty-hint" style="padding:10px">无匹配条目</div>';
           list.querySelectorAll('.fs-row').forEach(r => {
@@ -10349,9 +10714,26 @@ async function handleDismissState({ conversationId = '', wtPid = 0, seq = 0, tri
   }
 }
 
+if (hostBlock) {
+  hostBlock.onclick = e => {
+    if (e.target && e.target.closest && e.target.closest('#btnRemoteWebBadge, #btnSidebarFedPill')) return;
+    openHostStatusPopover();
+  };
+  hostBlock.onkeydown = e => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    if (e.target && e.target.closest && e.target.closest('#btnRemoteWebBadge, #btnSidebarFedPill')) return;
+    e.preventDefault();
+    openHostStatusPopover();
+  };
+}
+
 chatTitleWrap.onclick = e => {
   if (e.target && e.target.closest && e.target.closest('#btnChatAliasBadge, #btnChatRoleBadge, #btnChatFedBadge, #btnChatTaskBadge, #btnChatTimerBadge, #btnChatTeamBadge, #chatCtxBadge, #btnChatDismissState')) return;
-  if (store.active.conversationId || store.active.boundPid > 0) openWorkbench('monitor');
+  const a = store.active;
+  if (a.rootConversationId) return;
+  if (a.conversationId || a.boundPid > 0) {
+    openTitleModalForTarget({ conversationId: a.conversationId, pid: a.boundPid, focusField: 'title' });
+  }
 };
 if (chatCtxBadgeEl) {
   chatCtxBadgeEl.onclick = e => {
@@ -10398,6 +10780,9 @@ if (btnWbSwitchToChat) {
     }
   };
 }
+if (btnWbFontDec) btnWbFontDec.onclick = () => inlineTerm.adjustFontSize(-1);
+if (btnWbFontInc) btnWbFontInc.onclick = () => inlineTerm.adjustFontSize(1);
+if (btnWbRefit) btnWbRefit.onclick = () => inlineTerm.refit();
 btnWbFitMode.onclick = () => inlineTerm.toggleFitMode();
 btnWbRO.onclick = () => inlineTerm.toggleReadOnly();
 btnWbFullscreen.onclick = () => openTerminalUrl(activeTerminalPid());
@@ -10614,16 +10999,16 @@ btnChatMore.onclick = () => {
   if (hasConv || hasPid) {
     html += '<div class="popover-label">' + (a.rootConversationId ? '当前子会话' : '当前会话') + '</div>';
     if (hasConv) {
-      html += '<button type="button" class="popover-item" data-pop="chat-search">🔍 搜索本会话消息</button>';
+      html += '<button type="button" class="popover-item" data-pop="chat-search"><span class="pop-item-label">' + UI_SVG_SEARCH + '<span>搜索本会话消息</span></span></button>';
     }
     if (!a.rootConversationId) {
       const curTab = store.tabs.find(t => (a.conversationId && t.conversation_id === a.conversationId) || (a.boundPid > 0 && t.wt_pid === a.boundPid));
       const curHist = !curTab && a.conversationId ? store.conversations.find(c => c.conversation_id === a.conversationId) : null;
       const curPinned = !!((curTab && curTab.pinned) || (curHist && curHist.pinned));
-      html += '<button type="button" class="popover-item" data-pop="pin">' + (curPinned ? '📍 取消置顶' : '📌 置顶会话') + '</button>';
-      html += '<button type="button" class="popover-item" data-pop="btw">💬 旁路提问 (/btw)</button>';
-      html += '<button type="button" class="popover-item" data-pop="rename">🏷 名称与别名</button>';
-      html += '<button type="button" class="popover-item" data-pop="role">🎭 设置会话角色</button>';
+      html += '<button type="button" class="popover-item" data-pop="pin"><span class="pop-item-label">' + UI_SVG_PIN + '<span>' + (curPinned ? '取消置顶' : '置顶会话') + '</span></span></button>';
+      html += '<button type="button" class="popover-item" data-pop="btw"><span class="pop-item-label">' + UI_SVG_CHAT + '<span>旁路提问 (/btw)</span></span></button>';
+      html += '<button type="button" class="popover-item" data-pop="rename"><span class="pop-item-label">' + UI_SVG_TAG + '<span>名称与别名</span></span></button>';
+      html += '<button type="button" class="popover-item" data-pop="role"><span class="pop-item-label">' + UI_SVG_USER + '<span>设置会话角色</span></span></button>';
       if (hasPid) {
         const expLabel = (a.fedExposure && a.fedExposure.active) ? '（已开启）' : '（未开启）';
         if (remoteWebState.active) {
@@ -10634,7 +11019,7 @@ btnChatMore.onclick = () => {
         }
       }
       if (a.provider === 'astudio' || (a.conversationId && a.conversationId.startsWith('astudio:'))) {
-        html += '<button type="button" class="popover-item" data-pop="astudio-model">🤖 切换 AStudio 模型 / 权限</button>';
+        html += '<button type="button" class="popover-item" data-pop="astudio-model"><span class="pop-item-label">' + UI_SVG_BOT + '<span>切换 AStudio 模型 / 权限</span></span></button>';
       }
     }
     if (hasConv) {
@@ -10857,7 +11242,7 @@ function syncTimerCountdownTicker() {
 function openTimersPopover(anchorEl, timers, { cid = '', pid = 0 } = {}) {
   if (!anchorEl || !Array.isArray(timers) || timers.length === 0) return;
   const nowMs = Date.now();
-  let html = '<div class="popover-label">⏰ 活跃定时任务 (' + timers.length + ')</div>'
+  let html = '<div class="popover-label">活跃定时任务 (' + timers.length + ')</div>'
     + '<div class="timer-pop-list">';
   for (const t of timers) {
     const isCron = !!t.cron_expression;
@@ -10882,7 +11267,7 @@ function openTimersPopover(anchorEl, timers, { cid = '', pid = 0 } = {}) {
   html += '</div>';
   if (cid || pid > 0) {
     html += '<div class="popover-sep"></div>'
-      + '<button type="button" class="popover-item" data-timer-monitor-cid="' + escapeHtml(cid) + '" data-timer-monitor-pid="' + Number(pid || 0) + '">📊 在监控面板查看任务详情</button>';
+      + '<button type="button" class="popover-item" data-timer-monitor-cid="' + escapeHtml(cid) + '" data-timer-monitor-pid="' + Number(pid || 0) + '">在任务面板查看详情</button>';
   }
   openPopover(anchorEl, html, { menuClass: 'timer-popover-menu', align: 'left' });
   activeTimerPopoverKey = { cid: cid || '', pid: Number(pid || 0) };
@@ -10892,7 +11277,7 @@ function openTimersPopover(anchorEl, timers, { cid = '', pid = 0 } = {}) {
 function openTasksPopover(anchorEl, tasks, { cid = '', pid = 0 } = {}) {
   if (!anchorEl || !Array.isArray(tasks) || tasks.length === 0) return;
   const nowMs = Date.now();
-  let html = '<div class="popover-label">🔨 活跃后台任务 (' + tasks.length + ')</div>'
+  let html = '<div class="popover-label">活跃后台任务 (' + tasks.length + ')</div>'
     + '<div class="timer-pop-list">';
   for (const t of tasks) {
     const meta = taskKindBadgeMeta(t);
@@ -10919,7 +11304,7 @@ function openTasksPopover(anchorEl, tasks, { cid = '', pid = 0 } = {}) {
   html += '</div>';
   if (cid || pid > 0) {
     html += '<div class="popover-sep"></div>'
-      + '<button type="button" class="popover-item" data-timer-monitor-cid="' + escapeHtml(cid) + '" data-timer-monitor-pid="' + Number(pid || 0) + '">📊 在监控面板查看任务详情</button>';
+      + '<button type="button" class="popover-item" data-timer-monitor-cid="' + escapeHtml(cid) + '" data-timer-monitor-pid="' + Number(pid || 0) + '">在任务面板查看详情</button>';
   }
   openPopover(anchorEl, html, { menuClass: 'timer-popover-menu', align: 'left' });
   activeTaskPopoverKey = { cid: cid || '', pid: Number(pid || 0) };
@@ -10950,6 +11335,23 @@ popoverRoot.onclick = async e => {
   if (e.target === popoverRoot) { closePopover(); return; }
   const btn = e.target.closest('button');
   if (!btn || btn.disabled) return;
+  const hostPopAct = btn.dataset.hostPop;
+  if (hostPopAct) {
+    if (hostPopAct === 'refresh-metrics') {
+      fetchHostMetricsOnDemand({ manual: true });
+      return;
+    }
+    if (hostPopAct === 'refresh-all') {
+      refreshConversationsList(false, { tabsOnly: false });
+      fetchHostMetricsOnDemand({ manual: true });
+      return;
+    }
+    if (hostPopAct === 'diag') {
+      closePopover();
+      openHostDiagnosticsModal();
+      return;
+    }
+  }
   const rolePopClear = btn.dataset.rolePopClear;
   const rolePopFilter = btn.dataset.rolePopFilter;
   const pop = btn.dataset.pop;
@@ -12461,16 +12863,16 @@ if (btnLocalAdd) {
   btnLocalAdd.onclick = () => {
     const localItemsHtml = remoteWebState.active
       ? '<button type="button" class="popover-item is-restricted-disabled" disabled title="' + escapeHtml(REMOTE_WEB_RESTRICTED_HINT) + '">'
-          + '<span>📄 选择本机文件（直引路径）</span><span class="popover-sub-hint">' + escapeHtml(REMOTE_WEB_RESTRICTED_HINT) + '</span></button>'
+          + '<span class="pop-item-label">' + UI_SVG_FILE + '<span>选择本机文件（直引路径）</span></span><span class="popover-sub-hint">' + escapeHtml(REMOTE_WEB_RESTRICTED_HINT) + '</span></button>'
         + '<button type="button" class="popover-item is-restricted-disabled" disabled title="' + escapeHtml(REMOTE_WEB_RESTRICTED_HINT) + '">'
-          + '<span>📁 选择本机目录（直引路径）</span><span class="popover-sub-hint">' + escapeHtml(REMOTE_WEB_RESTRICTED_HINT) + '</span></button>'
-      : '<button type="button" class="popover-item" data-pop="local-pick-files"><span>📄 选择本机文件（直引路径）</span></button>'
-        + '<button type="button" class="popover-item" data-pop="local-pick-folder"><span>📁 选择本机目录（直引路径）</span></button>';
+          + '<span class="pop-item-label">' + UI_SVG_FOLDER + '<span>选择本机目录（直引路径）</span></span><span class="popover-sub-hint">' + escapeHtml(REMOTE_WEB_RESTRICTED_HINT) + '</span></button>'
+      : '<button type="button" class="popover-item" data-pop="local-pick-files"><span class="pop-item-label">' + UI_SVG_FILE + '<span>选择本机文件（直引路径）</span></span></button>'
+        + '<button type="button" class="popover-item" data-pop="local-pick-folder"><span class="pop-item-label">' + UI_SVG_FOLDER + '<span>选择本机目录（直引路径）</span></span></button>';
     openPopover(
       btnLocalAdd,
       localItemsHtml
         + '<div class="popover-sep"></div>'
-        + '<button type="button" class="popover-item" data-pop="local-upload-image"><span>🖼 上传图片附件</span></button>',
+        + '<button type="button" class="popover-item" data-pop="local-upload-image"><span class="pop-item-label">' + UI_SVG_IMAGE + '<span>上传图片附件</span></span></button>',
       { align: 'left', preferAbove: true }
     );
   };

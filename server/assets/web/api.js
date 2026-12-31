@@ -139,6 +139,11 @@ export function fetchConversations(tabsOnly = false) {
   return requestJson('/api/agy/conversations' + q);
 }
 
+// On-demand host CPU/memory/uptime metrics (only called when user opens the host status popover).
+export function fetchHostMetrics({ signal } = {}) {
+  return requestJson('/api/host/metrics', { method: 'GET', signal });
+}
+
 export function fetchChat({ conversationId = '', pid = 0, beforeSeq = 0, includeSeq = 0, limit = 25 } = {}) {
   const sp = new URLSearchParams();
   if (conversationId) sp.set('conversation_id', conversationId);
@@ -149,13 +154,14 @@ export function fetchChat({ conversationId = '', pid = 0, beforeSeq = 0, include
   return requestJson('/api/agy/chat?' + sp.toString());
 }
 
-export function sendChat({ pid = 0, conversationId = '', text = '', control = '', mode = '' }) {
+export function sendChat({ pid = 0, conversationId = '', text = '', control = '', mode = '', clientMsgId = '' }) {
   const body = {};
   if (pid > 0) body.pid = Number(pid);
   if (conversationId) body.conversation_id = conversationId;
   if (control) body.control = control;
   else body.text = text;
   if (mode) body.mode = mode;
+  if (clientMsgId) body.client_msg_id = String(clientMsgId);
   return requestJson('/api/agy/send', { method: 'POST', body: JSON.stringify(body) });
 }
 
@@ -790,6 +796,22 @@ export class ChatSocket {
     if (!this.target) return;
     if (conversationId !== undefined) this.target.conversationId = conversationId || '';
     if (pid !== undefined) this.target.pid = Number(pid || 0);
+  }
+
+  // Send a prompt/control frame over the live Chat WS with client_msg_id for send_ack / send_error tracking.
+  sendPrompt({ clientMsgId = '', text = '', mode = '', control = '' } = {}) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    const payload = { type: 'send' };
+    if (clientMsgId) payload.client_msg_id = String(clientMsgId);
+    if (control) payload.control = String(control);
+    else payload.text = String(text || '');
+    if (mode) payload.mode = String(mode);
+    try {
+      this.ws.send(JSON.stringify(payload));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   _connect(gen) {

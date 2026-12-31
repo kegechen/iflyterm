@@ -2,7 +2,8 @@
 // Strictly adheres to Phase 1 boundaries: zero privileged_approval, zero mobile pairing bridge,
 // single non-downgradeable strict egress privacy gateway, and zero Phase 2 placeholder controls.
 
-import { escapeHtml, formatRelativeTime, formatShortClock, shortConvId } from './markdown.js';
+import { escapeHtml, formatRelativeTime, shortConvId } from './markdown.js';
+import { formatClockWithSeconds } from './components.js';
 import {
   fetchFedHosts,
   renameFedHostAlias,
@@ -870,7 +871,7 @@ export function openFedHubModal({
       const dec = String(ent.decision || 'ALLOW').toUpperCase();
       const decCls = dec === 'BLOCK' ? 'red' : (dec === 'REJECT' ? 'amber' : (dec === 'MASK' ? 'blue' : 'green'));
       const dirLabel = ent.direction === 'outbound' ? '↑ 出站' : '↓ 入站';
-      const tsClock = ent.ts ? formatShortClock(new Date(ent.ts).toISOString()) : '';
+      const tsClock = ent.ts ? formatClockWithSeconds(ent.ts) : '';
       const redInfo = formatFedRedactionsCompact(ent.redactions);
       const isExp = expandedAuditIdx.has(idx);
       const rules = Array.isArray(ent.rule_ids) ? ent.rule_ids : [];
