@@ -1883,6 +1883,9 @@ input[type="search"]::-webkit-search-decoration {
   transform: translate(-50%, -100%);
   transition: background 0.12s ease, color 0.12s ease;
 }
+.selection-quote-fab.below {
+  transform: translate(-50%, 0);
+}
 .selection-quote-fab:hover {
   background: var(--accent-blue);
   color: #ffffff;
@@ -3186,13 +3189,21 @@ input[type="search"]::-webkit-search-decoration {
   text-align: left;
 }
 .fs-row > span:first-child {
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.fs-row > span:last-child { flex-shrink: 0; }
+.fs-row > span:last-child {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+}
 .fs-row:last-child { border-bottom: none; }
 .fs-row:hover { background: var(--bg-card-hover); }
 .cmd-preview-box {

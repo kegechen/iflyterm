@@ -1416,6 +1416,14 @@ export function openShareModal({
   };
 
   let customEditTimer = null;
+  const prevFocusEl = document.activeElement;
+  let shareTrapHandler = null;
+
+  const getShareFocusables = container => {
+    if (!container) return [];
+    const sel = 'button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    return Array.from(container.querySelectorAll(sel)).filter(el => el.offsetParent !== null && !el.closest('.hidden'));
+  };
 
   const revokePreviewUrls = () => {
     for (const u of state.previewUrls) {
@@ -1426,11 +1434,18 @@ export function openShareModal({
 
   const close = () => {
     if (customEditTimer) { clearTimeout(customEditTimer); customEditTimer = null; }
+    if (shareTrapHandler) {
+      rootEl.removeEventListener('keydown', shareTrapHandler);
+      shareTrapHandler = null;
+    }
     state.renderGen++;
     revokePreviewUrls();
     rootEl.classList.add('hidden');
     rootEl.innerHTML = '';
-    rootEl._shareClose = null;
+    if (rootEl._shareClose === close) rootEl._shareClose = null;
+    if (prevFocusEl && prevFocusEl.isConnected && typeof prevFocusEl.focus === 'function') {
+      try { prevFocusEl.focus(); } catch {}
+    }
   };
 
   const resolveActivePayload = () => {
@@ -1475,11 +1490,11 @@ export function openShareModal({
     ? '勾选轮次生成多轮高清长图或导出 Markdown 文档'
     : '生成 1080px 高清长图（带官网二维码），支持直接粘贴到飞书/微信';
 
-  rootEl.innerHTML = '<div class="modal-card share-modal-card">'
+  rootEl.innerHTML = '<div class="modal-card share-modal-card" role="dialog" aria-modal="true" aria-labelledby="shareModalTitle" tabindex="-1">'
     + '<div class="modal-head share-modal-head">'
-    + '<div><div style="font-size:15px;font-weight:700">' + escapeHtml(modalTitle) + '</div>'
+    + '<div><div id="shareModalTitle" style="font-size:15px;font-weight:700">' + escapeHtml(modalTitle) + '</div>'
     + '<div style="font-size:11.5px;color:var(--text-muted);font-weight:400;margin-top:2px">' + escapeHtml(modalSub) + '</div></div>'
-    + '<button type="button" class="icon-btn" id="btnShareClose" title="关闭">×</button>'
+    + '<button type="button" class="icon-btn" id="btnShareClose" title="关闭" aria-label="关闭分享弹窗">×</button>'
     + '</div>'
     + '<div class="share-studio-body">'
     + '<div class="share-preview-pane">'
@@ -1555,6 +1570,30 @@ export function openShareModal({
 
   rootEl.classList.remove('hidden');
   rootEl._shareClose = close;
+
+  const shareDialog = rootEl.querySelector('.share-modal-card') || rootEl;
+  shareTrapHandler = e => {
+    if (e.key !== 'Tab') return;
+    const focusables = getShareFocusables(shareDialog);
+    if (!focusables.length) {
+      e.preventDefault();
+      shareDialog.focus();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey && (document.activeElement === first || !shareDialog.contains(document.activeElement))) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && (document.activeElement === last || !shareDialog.contains(document.activeElement))) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
+  rootEl.addEventListener('keydown', shareTrapHandler);
+  const initFocusables = getShareFocusables(shareDialog);
+  if (initFocusables.length) initFocusables[0].focus();
+  else shareDialog.focus();
 
   const $m = id => rootEl.querySelector('#' + id);
   const previewStage = $m('sharePreviewStage');

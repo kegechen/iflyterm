@@ -1849,7 +1849,10 @@ function hideSelectionQuoteFab() {
     selectionQuoteTimer = null;
   }
   selectionQuoteDraft = null;
-  if (btnSelectionQuote) btnSelectionQuote.classList.add('hidden');
+  if (btnSelectionQuote) {
+    btnSelectionQuote.classList.add('hidden');
+    btnSelectionQuote.classList.remove('below');
+  }
 }
 
 function renderQuotePreviewBar() {
@@ -4690,8 +4693,54 @@ function revokeLightboxBlob() {
   }
 }
 
-function closeLightbox() {
+let lightboxPrevFocusEl = null;
+let lightboxTrapHandler = null;
+
+function bindLightboxFocusTrap() {
+  if (lightboxTrapHandler) {
+    lightboxRoot.removeEventListener('keydown', lightboxTrapHandler);
+    lightboxTrapHandler = null;
+  }
+  lightboxRoot.setAttribute('role', 'dialog');
+  lightboxRoot.setAttribute('aria-modal', 'true');
+  lightboxRoot.setAttribute('aria-label', '图片预览');
+  lightboxRoot.setAttribute('tabindex', '-1');
+
+  lightboxTrapHandler = e => {
+    if (e.key !== 'Tab') return;
+    const focusables = getFocusableElements(lightboxRoot);
+    if (!focusables.length) {
+      e.preventDefault();
+      lightboxRoot.focus();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey && (document.activeElement === first || !lightboxRoot.contains(document.activeElement))) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && (document.activeElement === last || !lightboxRoot.contains(document.activeElement))) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
+  lightboxRoot.addEventListener('keydown', lightboxTrapHandler);
+
+  const initFocus = lightboxRoot.querySelector('#btnCloseLightbox')
+    || lightboxRoot.querySelector('#lbCloseTop')
+    || getFocusableElements(lightboxRoot)[0]
+    || lightboxRoot;
+  if (initFocus && typeof initFocus.focus === 'function') {
+    try { initFocus.focus(); } catch {}
+  }
+}
+
+function closeLightbox({ restoreFocus = true } = {}) {
   revokeLightboxBlob();
+  if (lightboxTrapHandler) {
+    lightboxRoot.removeEventListener('keydown', lightboxTrapHandler);
+    lightboxTrapHandler = null;
+  }
   lightboxState.open = false;
   lightboxState.items = [];
   lightboxState.index = 0;
@@ -4703,7 +4752,18 @@ function closeLightbox() {
   lightboxState.dragging = false;
   lightboxState.dragDownOnStage = false;
   lightboxRoot.classList.add('hidden');
+  lightboxRoot.removeAttribute('role');
+  lightboxRoot.removeAttribute('aria-modal');
+  lightboxRoot.removeAttribute('aria-label');
+  lightboxRoot.removeAttribute('tabindex');
   lightboxRoot.innerHTML = '';
+  if (restoreFocus) {
+    const prev = lightboxPrevFocusEl;
+    lightboxPrevFocusEl = null;
+    if (prev && prev.isConnected && typeof prev.focus === 'function') {
+      try { prev.focus(); } catch {}
+    }
+  }
 }
 
 function applyLightboxTransform() {
@@ -5037,7 +5097,8 @@ async function loadLightboxIndex(idx) {
 }
 
 function openImageLightbox(filePath, explicitList = null) {
-  closeLightbox();
+  const savedPrev = lightboxState.open ? lightboxPrevFocusEl : document.activeElement;
+  closeLightbox({ restoreFocus: false });
   const gallery = explicitList && explicitList.length
     ? {
         items: explicitList.map(p => ({ path: p, name: p.replace(/^.*[/\\]/, '') })),
@@ -5045,18 +5106,21 @@ function openImageLightbox(filePath, explicitList = null) {
       }
     : collectConversationImages(filePath);
   if (!gallery.items.length) return;
+  lightboxPrevFocusEl = savedPrev;
   lightboxState.open = true;
   lightboxState.items = gallery.items;
   lightboxState.index = gallery.index;
   renderLightboxShell();
   lightboxRoot.classList.remove('hidden');
+  bindLightboxFocusTrap();
   loadLightboxIndex(gallery.index);
 }
 
 function openPendingImageLightbox(imgId) {
   const imgs = store.ui.pendingImages;
   if (!imgs.length) return;
-  closeLightbox();
+  const savedPrev = lightboxState.open ? lightboxPrevFocusEl : document.activeElement;
+  closeLightbox({ restoreFocus: false });
   const items = imgs.map((img, i) => ({
     id: img.id,
     objectUrl: img.objectUrl,
@@ -5065,11 +5129,13 @@ function openPendingImageLightbox(imgId) {
     size: (img.file && img.file.size) || 0
   }));
   const idx = Math.max(0, items.findIndex(x => x.id === imgId));
+  lightboxPrevFocusEl = savedPrev;
   lightboxState.open = true;
   lightboxState.items = items;
   lightboxState.index = idx;
   renderLightboxShell();
   lightboxRoot.classList.remove('hidden');
+  bindLightboxFocusTrap();
   loadLightboxIndex(idx);
 }
 
@@ -5336,7 +5402,7 @@ function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '
           astudioState.loaded = false;
           astudioState.ready = false;
           if (astudioStatusEl) {
-            astudioStatusEl.innerHTML = '<div style="color:#dc2626;margin-bottom:8px">加载 AStudio 信息失败：' + escapeHtml(err.message) + '</div>'
+            astudioStatusEl.innerHTML = '<div style="color:var(--danger-text);margin-bottom:8px">加载 AStudio 信息失败：' + escapeHtml(err.message) + '</div>'
               + '<button type="button" class="btn-secondary" id="btnLaunchRetryAStudio">重试</button>';
             const retryBtn = $('btnLaunchRetryAStudio');
             if (retryBtn) retryBtn.onclick = () => loadAStudioLaunchMeta(true);
@@ -5434,7 +5500,7 @@ function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '
           });
           const entries = resp.entries || [];
           fsList.innerHTML = entries.length
-            ? entries.map(e => '<button type="button" class="fs-row" data-dir="' + escapeHtml(e.path) + '"><span>📁 ' + escapeHtml(e.name) + '</span><span style="color:var(--text-muted);font-size:11px">' + escapeHtml(e.path) + '</span></button>').join('')
+            ? entries.map(e => '<button type="button" class="fs-row" data-dir="' + escapeHtml(e.path) + '"><span title="' + escapeHtml(e.name) + '">📁 ' + escapeHtml(e.name) + '</span><span style="color:var(--text-muted);font-size:11px" title="' + escapeHtml(e.path) + '">' + escapeHtml(e.path) + '</span></button>').join('')
             : '<div class="empty-hint" style="padding:10px">无匹配子目录</div>';
           fsList.querySelectorAll('[data-dir]').forEach(row => {
             row.onclick = () => { cwdInput.value = row.dataset.dir; updatePreview(); loadDirs(row.dataset.dir); };
@@ -6440,7 +6506,7 @@ function openAStudioModal({ onAuthenticated = null } = {}) {
               + '<span style="font-size:12px;opacity:.75">两步完成接入：填链接（可选）→ 微信扫码</span>'
               + '</div>'
               + localStoppedNotice
-              + (st.last_error ? '<div style="color:#dc2626;font-size:12px;margin-bottom:10px">' + escapeHtml(st.last_error) + '</div>' : '')
+              + (st.last_error ? '<div style="color:var(--danger-text);font-size:12px;margin-bottom:10px">' + escapeHtml(st.last_error) + '</div>' : '')
               + '<div class="field-group"><label class="field-label">1. 输入 AStudio 远控链接（可选，留空自动匹配在线桌面端）</label>'
               + '<input class="field-input" id="astudioTargetInput" value="' + escapeHtml(st.target_device_id || '') + '" placeholder="https://astudio.xf-yun.com/r/device-.../">'
               + '</div>'
@@ -6495,7 +6561,7 @@ function openAStudioModal({ onAuthenticated = null } = {}) {
                     if (closed || seq !== pollSeq) return;
                     const errBox = $('astudioQrBox');
                     if (errBox) {
-                      errBox.innerHTML = '<div style="color:#dc2626;font-size:12px">远控链接格式无效：' + escapeHtml(bindErr.message) + '</div>';
+                      errBox.innerHTML = '<div style="color:var(--danger-text);font-size:12px">远控链接格式无效：' + escapeHtml(bindErr.message) + '</div>';
                     }
                     return;
                   }
@@ -6510,7 +6576,7 @@ function openAStudioModal({ onAuthenticated = null } = {}) {
                   ? '<img src="' + escapeHtml(safeDataUrl) + '" alt="微信扫码登录" style="width:180px;height:180px;border-radius:8px;background:#fff;padding:6px;display:inline-block">'
                   : (safeImgUrl
                     ? '<a href="' + escapeHtml(safeImgUrl) + '" target="_blank" rel="noopener noreferrer">点击打开微信扫码二维码</a>'
-                    : '<div style="color:#dc2626;font-size:12px">二维码链接不可用，请重试</div>');
+                    : '<div style="color:var(--danger-text);font-size:12px">二维码链接不可用，请重试</div>');
                 const fallbackLink = safeDataUrl && safeImgUrl
                   ? '<div style="margin-top:4px"><a href="' + escapeHtml(safeImgUrl) + '" target="_blank" rel="noopener noreferrer" style="font-size:12px;opacity:.75">若二维码未显示，点此新窗口打开</a></div>'
                   : '';
@@ -6592,7 +6658,7 @@ function openAStudioModal({ onAuthenticated = null } = {}) {
                 if (closed || seq !== pollSeq) return;
                 const liveQrBox = $('astudioQrBox');
                 if (liveQrBox) {
-                  liveQrBox.innerHTML = '<div style="color:#dc2626;font-size:12px">获取二维码失败：' + escapeHtml(err.message) + '</div>';
+                  liveQrBox.innerHTML = '<div style="color:var(--danger-text);font-size:12px">获取二维码失败：' + escapeHtml(err.message) + '</div>';
                 }
               } finally {
                 if (!closed && seq === pollSeq) {
@@ -6640,7 +6706,7 @@ function openAStudioModal({ onAuthenticated = null } = {}) {
             + ' · 会话 ' + Number(st.session_count || 0)
             + '</span></div>'
             + signedInOutdatedNotice
-            + (st.last_error ? '<div style="color:#dc2626;font-size:12px;margin-bottom:10px">' + escapeHtml(st.last_error) + '</div>' : '')
+            + (st.last_error ? '<div style="color:var(--danger-text);font-size:12px;margin-bottom:10px">' + escapeHtml(st.last_error) + '</div>' : '')
             + devicesHtml
             + '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">'
             + (st.connected && st.desktop_online
@@ -6738,7 +6804,7 @@ function openAStudioModal({ onAuthenticated = null } = {}) {
           }
         } catch (err) {
           if (closed || myRenderSeq !== renderSeq) return;
-          wrap.innerHTML = '<div style="color:#dc2626;font-size:12px">读取状态失败：' + escapeHtml(err.message) + '</div>';
+          wrap.innerHTML = '<div style="color:var(--danger-text);font-size:12px">读取状态失败：' + escapeHtml(err.message) + '</div>';
         }
       };
 
@@ -6845,7 +6911,7 @@ function openAStudioModelModal(conversationId) {
         };
       }).catch(err => {
         if (closed) return;
-        wrap.innerHTML = '<div style="color:#dc2626;font-size:12px">读取模型列表失败：' + escapeHtml(err.message) + '</div>';
+        wrap.innerHTML = '<div style="color:var(--danger-text);font-size:12px">读取模型列表失败：' + escapeHtml(err.message) + '</div>';
       });
     }
   });
@@ -8690,14 +8756,33 @@ function updateSelectionQuoteFab() {
   }
   const bodyRect = chatBodyEl.getBoundingClientRect();
   const rawLeft = rect.left + rect.width / 2 - bodyRect.left;
-  const rawTop = rect.top - bodyRect.top - 8;
   const clampedLeft = Math.max(56, Math.min(bodyRect.width - 56, rawLeft));
-  const clampedTop = Math.max(38, Math.min(bodyRect.height - 12, rawTop));
+  const fabH = btnSelectionQuote.offsetHeight || 32;
+  const gap = 8;
+  const isTouchNarrow = window.innerWidth < 768
+    || (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches);
+  const topThreshold = fabH + gap + (isTouchNarrow ? 52 : 6);
+  const spaceAboveBody = rect.top - bodyRect.top;
+  const spaceBelowBody = bodyRect.bottom - rect.bottom;
+  const viewportTopTight = rect.top < (isTouchNarrow ? 104 : 56);
+  const placeBelow = (spaceAboveBody < topThreshold || viewportTopTight)
+    && (spaceBelowBody >= fabH + gap || spaceBelowBody > spaceAboveBody);
+
+  let clampedTop;
+  if (placeBelow) {
+    const rawBottomTop = rect.bottom - bodyRect.top + gap;
+    const maxTop = Math.max(8, bodyRect.height - fabH - 8);
+    clampedTop = Math.max(8, Math.min(maxTop, rawBottomTop));
+  } else {
+    const rawTop = rect.top - bodyRect.top - gap;
+    clampedTop = Math.max(fabH + 6, Math.min(bodyRect.height - 12, rawTop));
+  }
 
   selectionQuoteDraft = {
     seq,
     text: selectedText
   };
+  btnSelectionQuote.classList.toggle('below', placeBelow);
   btnSelectionQuote.style.left = Math.round(clampedLeft) + 'px';
   btnSelectionQuote.style.top = Math.round(clampedTop) + 'px';
   btnSelectionQuote.classList.remove('hidden');
@@ -9444,6 +9529,13 @@ window.addEventListener('keydown', e => {
   if (e.isComposing || e.keyCode === 229) return;
   if (lightboxState.open) {
     if (e.key === 'Escape') { e.preventDefault(); closeLightbox(); return; }
+    if (e.key === 'Tab' && !lightboxRoot.contains(document.activeElement)) {
+      e.preventDefault();
+      const focusables = getFocusableElements(lightboxRoot);
+      if (focusables.length) (e.shiftKey ? focusables[focusables.length - 1] : focusables[0]).focus();
+      else lightboxRoot.focus();
+      return;
+    }
     if (e.key === 'ArrowLeft') { e.preventDefault(); stepLightbox(-1); return; }
     if (e.key === 'ArrowRight') { e.preventDefault(); stepLightbox(1); return; }
     if (e.key === '+' || e.key === '=') { e.preventDefault(); zoomLightboxBy(1.25); return; }

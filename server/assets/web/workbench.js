@@ -198,7 +198,7 @@ export class FilePreviewController {
     } catch (e) {
       if (e.name === 'AbortError') return;
       this.mountEl.innerHTML = headerBar('加载失败')
-        + '<div class="empty-hint" style="color:var(--status-red)">无法预览该文件：' + escapeHtml(e.message) + '</div>';
+        + '<div class="empty-hint" style="color:var(--status-red-text)">无法预览该文件：' + escapeHtml(e.message) + '</div>';
     }
   }
 
