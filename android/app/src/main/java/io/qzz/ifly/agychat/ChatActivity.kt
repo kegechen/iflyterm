@@ -86,6 +86,7 @@ import io.qzz.ifly.agychat.data.AgyAnswerItem
 import io.qzz.ifly.agychat.data.AgyChatItem
 import io.qzz.ifly.agychat.data.AgyChatTool
 import io.qzz.ifly.agychat.data.AgyPendingQuestion
+import io.qzz.ifly.agychat.data.AgyPlanStep
 import io.qzz.ifly.agychat.data.AgySessionEntry
 import io.qzz.ifly.agychat.data.AgySlashCommand
 import io.qzz.ifly.agychat.data.AgyTabSummary
@@ -190,6 +191,7 @@ class ChatActivity : AppCompatActivity() {
     private var isActivityStarted: Boolean = false
     private val pageSize = 25
     private val pendingImageUris = mutableListOf<Uri>()
+    private val inFlightSendingImageUris = mutableSetOf<String>()
     private val maxPendingImages = 4
     private var inFlightPastedImages = 0
     private var chatSearchMatches: List<Int> = emptyList()
@@ -294,19 +296,120 @@ class ChatActivity : AppCompatActivity() {
         ActivityResultContracts.PickMultipleVisualMedia(4)
     ) { uris ->
         if (uris.isNullOrEmpty()) return@registerForActivityResult
-        var added = 0
-        for (u in uris) {
-            if (pendingImageUris.size + inFlightPastedImages >= maxPendingImages) break
-            if (!pendingImageUris.contains(u)) {
-                pendingImageUris.add(u)
-                added++
+        if (activeSessionKind != "main" || boundPid <= 0L) {
+            Toast.makeText(this, "请先在电脑终端恢复对话后再发送图片", Toast.LENGTH_SHORT).show()
+            return@registerForActivityResult
+        }
+        if (isSending) {
+            Toast.makeText(this, "正在发送中，请稍候", Toast.LENGTH_SHORT).show()
+            return@registerForActivityResult
+        }
+        val availableSlots = maxPendingImages - (pendingImageUris.size + inFlightPastedImages)
+        if (availableSlots <= 0) {
+            Toast.makeText(this, "单条消息最多附加 $maxPendingImages 张图片", Toast.LENGTH_SHORT).show()
+            return@registerForActivityResult
+        }
+        val truncatedByLimit = uris.size > availableSlots
+        val toImport = uris.take(availableSlots)
+        val targetSession = warmSession
+        val importCount = toImport.size
+        inFlightPastedImages += importCount
+        updateActionButton()
+
+        val protectedUris = ChatSessionStore.allReferencedDraftImageUris() +
+            pendingImageUris.map { it.toString() } +
+            inFlightSendingImageUris
+        scope.launch(Dispatchers.IO) {
+            var accounted = true
+            try {
+                val imported = mutableListOf<Uri>()
+                try {
+                    for (src in toImport) {
+                        ensureActive()
+                        val cached = ChatImageHelper.cachePastedImageUri(
+                            context = this@ChatActivity,
+                            sourceUri = src,
+                            protectedUris = protectedUris
+                        )
+                        if (cached != null) imported.add(cached)
+                    }
+                } catch (ce: CancellationException) {
+                    ChatImageHelper.cleanupPastedImageFilesAsync(this@ChatActivity, imported)
+                    throw ce
+                }
+
+                withContext(Dispatchers.Main) {
+                    if (accounted) {
+                        inFlightPastedImages = (inFlightPastedImages - importCount).coerceAtLeast(0)
+                        accounted = false
+                    }
+                    if (isFinishing || isDestroyed ||
+                        isSending ||
+                        warmSession !== targetSession ||
+                        activeSessionKind != "main" ||
+                        boundPid <= 0L
+                    ) {
+                        ChatImageHelper.cleanupPastedImageFilesAsync(this@ChatActivity, imported)
+                        if (!isFinishing && !isDestroyed) {
+                            updateActionButton()
+                        }
+                        return@withContext
+                    }
+
+                    val existingHashes = pendingImageUris.mapNotNull {
+                        ChatImageHelper.pastedImageHash(this@ChatActivity, it)
+                    }.toMutableSet()
+                    var added = 0
+                    var duplicateCount = 0
+                    val unusedCleanup = mutableListOf<Uri>()
+                    for (u in imported) {
+                        val h = ChatImageHelper.pastedImageHash(this@ChatActivity, u)
+                        if (pendingImageUris.contains(u) || (h != null && !existingHashes.add(h))) {
+                            duplicateCount++
+                            unusedCleanup.add(u)
+                            continue
+                        }
+                        if (pendingImageUris.size >= maxPendingImages) {
+                            unusedCleanup.add(u)
+                            continue
+                        }
+                        pendingImageUris.add(u)
+                        added++
+                    }
+                    if (unusedCleanup.isNotEmpty()) {
+                        ChatImageHelper.cleanupPastedImageFilesAsync(this@ChatActivity, unusedCleanup)
+                    }
+                    if (added > 0) {
+                        persistPendingImagesToWarmSession()
+                        renderPendingImagesPanel()
+                        updateActionButton()
+                        if (truncatedByLimit || unusedCleanup.size > duplicateCount) {
+                            Toast.makeText(
+                                this@ChatActivity,
+                                "单条消息最多附加 $maxPendingImages 张图片",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    } else {
+                        updateActionButton()
+                        if (duplicateCount > 0) {
+                            Toast.makeText(this@ChatActivity, "该图片已在待发送列表中", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(this@ChatActivity, "无法读取所选图片", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            } finally {
+                if (accounted) {
+                    withContext(NonCancellable + Dispatchers.Main.immediate) {
+                        inFlightPastedImages = (inFlightPastedImages - importCount).coerceAtLeast(0)
+                        if (!isFinishing && !isDestroyed) {
+                            updateActionButton()
+                        }
+                    }
+                }
             }
         }
-        if (added == 0 && pendingImageUris.size + inFlightPastedImages >= maxPendingImages) {
-            Toast.makeText(this, "单条消息最多附加 $maxPendingImages 张图片", Toast.LENGTH_SHORT).show()
-        }
-        renderPendingImagesPanel()
-        updateActionButton()
     }
 
     private val sessionListener = object : ChatSessionStore.WarmSession.Listener {
@@ -509,7 +612,17 @@ class ChatActivity : AppCompatActivity() {
             onUserLongPress = { item -> showUserMessageMenu(item) },
             onOptimisticClick = { opt -> handleOptimisticTap(opt) },
             onLoadMoreClick = { loadOlderMessages() }
-        )
+        ).apply {
+            onTogglePlanSteps = {
+                if (!isFinishing && !isDestroyed && ::warmSession.isInitialized) {
+                    warmSession.planStepsCollapsed = !warmSession.planStepsCollapsed
+                    val isRunning = (boundPid > 0L || activeSessionKind != "main") &&
+                        runState == "running" && warmSession.pendingQuestion == null
+                    val showFooter = isRunning || warmSession.planSteps.isNotEmpty()
+                    updatePlanSteps(warmSession.planSteps, warmSession.planStepsCollapsed, showFooter, isRunning)
+                }
+            }
+        }
         val lm = LinearLayoutManager(this).apply { stackFromEnd = true }
         binding.rvMessages.layoutManager = lm
         binding.rvMessages.adapter = adapter
@@ -812,6 +925,7 @@ class ChatActivity : AppCompatActivity() {
             binding.etMessage.setSelection(warmSession.draftText.length)
             suppressDraftSave = false
         }
+        restorePendingImagesFromWarmSession()
 
         binding.etMessage.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
@@ -1625,9 +1739,18 @@ class ChatActivity : AppCompatActivity() {
                 } else {
                     ChatSessionStore.mergeHistoricalItems(targetSession, snap.items, snap.hasMore)
                     hasMoreHistory = targetSession.hasMore
-                    val showTyping = (boundPid > 0L || activeSessionKind != "main") &&
+                    val isRunning = (boundPid > 0L || activeSessionKind != "main") &&
                         runState == "running" && targetSession.pendingQuestion == null
-                    adapter.replaceAll(targetSession.items, targetSession.optimisticPrompts, hasMoreHistory, showTyping)
+                    val showFooter = isRunning || targetSession.planSteps.isNotEmpty()
+                    adapter.replaceAll(
+                        targetSession.items,
+                        targetSession.optimisticPrompts,
+                        hasMoreHistory,
+                        showFooter,
+                        isRunning,
+                        targetSession.planSteps,
+                        targetSession.planStepsCollapsed
+                    )
                     firstLoadDone = true
                     updateChatStateOverlay()
                     if (tryExecutePendingJump()) return@launch
@@ -3428,6 +3551,9 @@ class ChatActivity : AppCompatActivity() {
         inFlightPastedImages += importCount
         updateActionButton()
 
+        val protectedUris = ChatSessionStore.allReferencedDraftImageUris() +
+            pendingImageUris.map { it.toString() } +
+            inFlightSendingImageUris
         scope.launch(Dispatchers.IO) {
             var accounted = true
             try {
@@ -3440,7 +3566,8 @@ class ChatActivity : AppCompatActivity() {
                         val cached = ChatImageHelper.cachePastedImageUri(
                             context = this@ChatActivity,
                             sourceUri = src,
-                            fallbackMime = fallbackMime
+                            fallbackMime = fallbackMime,
+                            protectedUris = protectedUris
                         )
                         if (cached != null) imported.add(cached)
                     }
@@ -3495,6 +3622,7 @@ class ChatActivity : AppCompatActivity() {
                         ChatImageHelper.cleanupPastedImageFilesAsync(this@ChatActivity, unusedCleanup)
                     }
                     if (added > 0) {
+                        persistPendingImagesToWarmSession()
                         binding.rootChat.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                         renderPendingImagesPanel()
                         updateActionButton()
@@ -3521,6 +3649,67 @@ class ChatActivity : AppCompatActivity() {
                         if (!isFinishing && !isDestroyed) {
                             updateActionButton()
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun persistPendingImagesToWarmSession() {
+        if (!::warmSession.isInitialized || activeSessionKind != "main") return
+        ChatSessionStore.saveDraftImages(warmSession, pendingImageUris.map { it.toString() })
+    }
+
+    private fun cleanupUnreferencedDraftImagesAsync(uris: Collection<Uri>) {
+        if (uris.isEmpty()) return
+        val referenced = ChatSessionStore.allReferencedDraftImageUris() + inFlightSendingImageUris
+        val toDelete = uris.filter { it.toString() !in referenced }
+        if (toDelete.isNotEmpty()) {
+            ChatImageHelper.cleanupPastedImageFilesAsync(applicationContext, toDelete)
+        }
+    }
+
+    private fun restorePendingImagesFromWarmSession() {
+        pendingImageUris.clear()
+        lastPendingImagesKey = ""
+        if (!::warmSession.isInitialized || activeSessionKind != "main") {
+            renderPendingImagesPanel()
+            updateActionButton()
+            return
+        }
+        val targetSession = warmSession
+        val stored = targetSession.draftImageUris.toList()
+        if (stored.isEmpty()) {
+            renderPendingImagesPanel()
+            updateActionButton()
+            return
+        }
+        val parsedUris = mutableListOf<Uri>()
+        for (raw in stored) {
+            val parsed = runCatching { Uri.parse(raw) }.getOrNull() ?: continue
+            if (parsedUris.size < maxPendingImages && !parsedUris.contains(parsed)) {
+                parsedUris.add(parsed)
+            }
+        }
+        pendingImageUris.addAll(parsedUris)
+        renderPendingImagesPanel()
+        updateActionButton()
+
+        // Verify readability off the main thread so OS cache eviction or expired URIs are pruned safely.
+        val appCtx = applicationContext
+        scope.launch(Dispatchers.IO) {
+            val deadUris = parsedUris.filterNot { ChatImageHelper.isDraftImageReadable(appCtx, it) }
+            if (deadUris.isEmpty()) return@launch
+            val deadSet = deadUris.map { it.toString() }.toSet()
+            withContext(Dispatchers.Main) {
+                val remaining = targetSession.draftImageUris.filter { it !in deadSet }
+                if (remaining.size != targetSession.draftImageUris.size) {
+                    ChatSessionStore.saveDraftImages(targetSession, remaining)
+                }
+                if (!isFinishing && !isDestroyed && warmSession === targetSession && activeSessionKind == "main") {
+                    if (pendingImageUris.removeAll { it.toString() in deadSet }) {
+                        renderPendingImagesPanel()
+                        updateActionButton()
                     }
                 }
             }
@@ -3592,7 +3781,8 @@ class ChatActivity : AppCompatActivity() {
                     setOnClickListener {
                         if (isSending) return@setOnClickListener
                         pendingImageUris.remove(uri)
-                        ChatImageHelper.cleanupPastedImageFilesAsync(this@ChatActivity, listOf(uri))
+                        persistPendingImagesToWarmSession()
+                        cleanupUnreferencedDraftImagesAsync(listOf(uri))
                         renderPendingImagesPanel()
                         updateActionButton()
                     }
@@ -4262,6 +4452,9 @@ class ChatActivity : AppCompatActivity() {
         }
         if (warmSession.handedOffTo == null) {
             ChatSessionStore.saveDraft(warmSession, binding.etMessage.text.toString(), immediateSync = true)
+            if (!isSending) {
+                persistPendingImagesToWarmSession()
+            }
         }
         cancelInitialHttpFallback()
         initialLoadJob?.cancel()
@@ -4309,13 +4502,7 @@ class ChatActivity : AppCompatActivity() {
         lastQueueRenderKey = ""
         slashDismissedText = ""
         lastSlashRenderKey = ""
-        if (!isSending && pendingImageUris.isNotEmpty()) {
-            val staleImages = pendingImageUris.toList()
-            pendingImageUris.clear()
-            ChatImageHelper.cleanupPastedImageFilesAsync(this, staleImages)
-            renderPendingImagesPanel()
-            updateActionButton()
-        }
+        restorePendingImagesFromWarmSession()
         activeQuestionKey = ""
         currentPendingQuestion = null
         questionStates.clear()
@@ -4374,6 +4561,9 @@ class ChatActivity : AppCompatActivity() {
             // Persist draft unconditionally on exit (main session only).
             if (activeSessionKind == "main") {
                 ChatSessionStore.saveDraft(warmSession, binding.etMessage.text.toString(), immediateSync = true)
+                if (!isSending) {
+                    persistPendingImagesToWarmSession()
+                }
             }
             val lm = binding.rvMessages.layoutManager as? LinearLayoutManager
             if (lm != null && firstLoadDone) {
@@ -4426,9 +4616,6 @@ class ChatActivity : AppCompatActivity() {
         }
         globalLayoutListener?.let {
             window.decorView.viewTreeObserver.removeOnGlobalLayoutListener(it)
-        }
-        if (!isChangingConfigurations && !isSending && pendingImageUris.isNotEmpty()) {
-            ChatImageHelper.cleanupPastedImageFilesAsync(applicationContext, pendingImageUris.toList())
         }
         super.onDestroy()
         scope.cancel()
@@ -4978,10 +5165,19 @@ class ChatActivity : AppCompatActivity() {
         hasMoreHistory = warmSession.hasMore
 
         val shouldAutoScroll = pendingJumpSeq <= 0 && (!firstLoadDone || !userScrolledUp)
-        val showTyping = (boundPid > 0L || activeSessionKind != "main") &&
+        val isRunning = (boundPid > 0L || activeSessionKind != "main") &&
             runState == "running" && warmSession.pendingQuestion == null
+        val showFooter = isRunning || warmSession.planSteps.isNotEmpty()
         if (!firstLoadDone || !isIncremental) {
-            adapter.replaceAll(warmSession.items, warmSession.optimisticPrompts, hasMoreHistory, showTyping)
+            adapter.replaceAll(
+                warmSession.items,
+                warmSession.optimisticPrompts,
+                hasMoreHistory,
+                showFooter,
+                isRunning,
+                warmSession.planSteps,
+                warmSession.planStepsCollapsed
+            )
             firstLoadDone = true
             if (pendingJumpSeq > 0) {
                 tryExecutePendingJump()
@@ -4994,13 +5190,22 @@ class ChatActivity : AppCompatActivity() {
                 scrollToBottom()
             }
         } else {
-            adapter.mergeTail(warmSession.items, warmSession.optimisticPrompts, hasMoreHistory, showTyping)
+            adapter.mergeTail(
+                warmSession.items,
+                warmSession.optimisticPrompts,
+                hasMoreHistory,
+                showFooter,
+                isRunning,
+                warmSession.planSteps,
+                warmSession.planStepsCollapsed
+            )
             if (pendingJumpSeq > 0) {
                 tryExecutePendingJump()
             } else if (shouldAutoScroll) {
                 scrollToBottom()
             }
         }
+        renderPendingImagesPanel()
         updatePendingQuestionUi(warmSession.pendingQuestion)
         updatePendingAuthPromptUi(warmSession.pendingAuthPrompt)
         updateModeBars()
@@ -5958,6 +6163,9 @@ class ChatActivity : AppCompatActivity() {
         // Persist current session's scroll position and (for main session) unsent draft without breaking its tab binding.
         if (activeSessionKind == "main") {
             ChatSessionStore.saveDraft(warmSession, binding.etMessage.text.toString(), immediateSync = true)
+            if (!isSending) {
+                persistPendingImagesToWarmSession()
+            }
             if (warmSession.title.isNotBlank()) {
                 rootTitle = warmSession.title
             }
@@ -6015,6 +6223,7 @@ class ChatActivity : AppCompatActivity() {
         binding.etMessage.setText(if (activeSessionKind == "main") nextSession.draftText else "")
         binding.etMessage.setSelection(binding.etMessage.text?.length ?: 0)
         suppressDraftSave = false
+        restorePendingImagesFromWarmSession()
 
         firstLoadDone = false
         initialLoadError = ""
@@ -6930,10 +7139,12 @@ class ChatActivity : AppCompatActivity() {
             return
         }
         val uris = pendingImageUris.toList()
+        val uriStrings = uris.map { it.toString() }
         val targetSession = warmSession
         val capturedQuote = targetSession.pendingQuote
         val reqTag = HostTag(boundHostId, boundEpoch)
         isSending = true
+        inFlightSendingImageUris.addAll(uriStrings)
         updateActionButton()
 
         scope.launch {
@@ -6966,8 +7177,15 @@ class ChatActivity : AppCompatActivity() {
                 }
                 val imagePrompt = ChatImageHelper.buildPromptWithImages(uploadedPaths, text)
                 val finalPrompt = ChatQuoteHelper.buildQuotedPrompt(capturedQuote, imagePrompt)
-                pendingImageUris.removeAll(uris.toSet())
-                renderPendingImagesPanel()
+                val sentSet = uriStrings.toSet()
+                val remainingForTarget = targetSession.draftImageUris.filter { it !in sentSet }
+                ChatSessionStore.saveDraftImages(targetSession, remainingForTarget)
+                inFlightSendingImageUris.removeAll(sentSet)
+                if (warmSession === targetSession) {
+                    pendingImageUris.removeAll(uris.toSet())
+                    renderPendingImagesPanel()
+                }
+                cleanupUnreferencedDraftImagesAsync(uris)
                 isSending = false
                 if (warmSession === targetSession) {
                     if (enqueue) {
@@ -7001,6 +7219,7 @@ class ChatActivity : AppCompatActivity() {
                     ).show()
                 }
             } finally {
+                inFlightSendingImageUris.removeAll(uriStrings.toSet())
                 isSending = false
                 if (!isFinishing && !isDestroyed) {
                     updateActionButton()
@@ -8728,6 +8947,26 @@ class ChatMessageAdapter(
     private var showHeader = false
     private var loadingMore = false
     private var showTypingFooter = false
+    private var typingIsRunning = false
+    private var planSteps: List<AgyPlanStep> = emptyList()
+    private var planStepsCollapsed: Boolean = false
+    var onTogglePlanSteps: (() -> Unit)? = null
+
+    fun updatePlanSteps(
+        newPlanSteps: List<AgyPlanStep>,
+        newCollapsed: Boolean,
+        typing: Boolean = showTypingFooter,
+        running: Boolean = typingIsRunning
+    ) {
+        val changed = planSteps != newPlanSteps || planStepsCollapsed != newCollapsed || typingIsRunning != running
+        planSteps = newPlanSteps
+        planStepsCollapsed = newCollapsed
+        typingIsRunning = running
+        if (changed && typing && showTypingFooter) {
+            val pos = (if (showHeader) 1 else 0) + displayRows.size + optimistic.size
+            notifyItemChanged(pos)
+        }
+    }
 
     fun oldestSeq(): Int? = items.firstOrNull()?.seq
 
@@ -8889,7 +9128,10 @@ class ChatMessageAdapter(
         newItems: List<AgyChatItem>,
         newOptimistic: List<OptimisticPrompt>,
         hasMore: Boolean,
-        typing: Boolean
+        typing: Boolean,
+        running: Boolean = typing,
+        newPlanSteps: List<AgyPlanStep> = emptyList(),
+        newPlanStepsCollapsed: Boolean = false
     ) {
         items.clear()
         items.addAll(newItems)
@@ -8899,6 +9141,9 @@ class ChatMessageAdapter(
         showHeader = hasMore
         loadingMore = false
         showTypingFooter = typing
+        typingIsRunning = running
+        planSteps = newPlanSteps
+        planStepsCollapsed = newPlanStepsCollapsed
         notifyDataSetChanged()
     }
 
@@ -8932,7 +9177,10 @@ class ChatMessageAdapter(
         tail: List<AgyChatItem>,
         newOptimistic: List<OptimisticPrompt>,
         hasMore: Boolean,
-        typing: Boolean
+        typing: Boolean,
+        running: Boolean = typing,
+        newPlanSteps: List<AgyPlanStep> = emptyList(),
+        newPlanStepsCollapsed: Boolean = false
     ) {
         val idxById = HashMap<String, Int>(items.size)
         for (i in items.indices) {
@@ -8969,6 +9217,10 @@ class ChatMessageAdapter(
                 a.id != b.id || a.status != b.status || a.errorMsg != b.errorMsg
             }
         val typingChanged = showTypingFooter != typing
+        val stepsChanged = planSteps != newPlanSteps || planStepsCollapsed != newPlanStepsCollapsed || typingIsRunning != running
+        planSteps = newPlanSteps
+        planStepsCollapsed = newPlanStepsCollapsed
+        typingIsRunning = running
         if (optChanged || typingChanged) {
             val tailStart = (if (showHeader) 1 else 0) + displayRows.size
             val oldTailCount = optimistic.size + (if (showTypingFooter) 1 else 0)
@@ -8983,6 +9235,9 @@ class ChatMessageAdapter(
             } else if (oldTailCount > newTailCount) {
                 notifyItemRangeRemoved(tailStart + newTailCount, oldTailCount - newTailCount)
             }
+        } else if (stepsChanged && showTypingFooter) {
+            val pos = (if (showHeader) 1 else 0) + displayRows.size + optimistic.size
+            notifyItemChanged(pos)
         }
     }
 
@@ -9034,28 +9289,92 @@ class ChatMessageAdapter(
                 LoadMoreVH(tv)
             }
             4 -> {
-                val dp = parent.context.resources.displayMetrics.density
-                val row = LinearLayout(parent.context).apply {
-                    layoutParams = ViewGroup.LayoutParams(
+                val ctx = parent.context
+                val dp = ctx.resources.displayMetrics.density
+                val root = LinearLayout(ctx).apply {
+                    layoutParams = RecyclerView.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
                     )
+                    orientation = LinearLayout.VERTICAL
+                    setPadding((14 * dp).toInt(), (6 * dp).toInt(), (14 * dp).toInt(), (10 * dp).toInt())
+                }
+
+                // Classic fallback row when no plan_steps exist
+                val simpleRow = LinearLayout(ctx).apply {
                     orientation = LinearLayout.HORIZONTAL
-                    gravity = android.view.Gravity.CENTER_VERTICAL
-                    setPadding((14 * dp).toInt(), (8 * dp).toInt(), (14 * dp).toInt(), (10 * dp).toInt())
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, (2 * dp).toInt(), 0, (2 * dp).toInt())
                 }
-                val pb = ProgressBar(parent.context).apply {
-                    isIndeterminate = true
-                }
-                val tv = TextView(parent.context).apply {
+                val pbSimple = ProgressBar(ctx).apply { isIndeterminate = true }
+                val tvSimple = TextView(ctx).apply {
                     text = "思考 / 处理中..."
                     textSize = 12.5f
-                    setTextColor(ContextCompat.getColor(parent.context, R.color.text_secondary))
+                    setTextColor(ContextCompat.getColor(ctx, R.color.text_secondary))
                     setPadding((10 * dp).toInt(), 0, 0, 0)
                 }
-                row.addView(pb, LinearLayout.LayoutParams((16 * dp).toInt(), (16 * dp).toInt()))
-                row.addView(tv)
-                TypingVH(row)
+                simpleRow.addView(pbSimple, LinearLayout.LayoutParams((16 * dp).toInt(), (16 * dp).toInt()))
+                simpleRow.addView(tvSimple)
+                root.addView(simpleRow)
+
+                // Structured plan_steps checklist card
+                val stepsCard = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.VERTICAL
+                    visibility = View.GONE
+                    background = GradientDrawable().apply {
+                        setColor(ContextCompat.getColor(ctx, R.color.bg_thinking))
+                        setStroke((1 * dp).toInt().coerceAtLeast(1), ContextCompat.getColor(ctx, R.color.border_thinking))
+                        cornerRadius = 12 * dp
+                    }
+                    setPadding((12 * dp).toInt(), (9 * dp).toInt(), (12 * dp).toInt(), (9 * dp).toInt())
+                }
+                val headerRow = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val pbCard = ProgressBar(ctx).apply { isIndeterminate = true }
+                val tvStaticDot = TextView(ctx).apply {
+                    text = "∷"
+                    textSize = 13f
+                    gravity = Gravity.CENTER
+                    setTextColor(ContextCompat.getColor(ctx, R.color.text_muted))
+                    visibility = View.GONE
+                }
+                val tvHeader = TextView(ctx).apply {
+                    textSize = 12.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(ContextCompat.getColor(ctx, R.color.text_primary))
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding((8 * dp).toInt(), 0, (8 * dp).toInt(), 0)
+                }
+                val tvChevron = TextView(ctx).apply {
+                    text = "▾"
+                    textSize = 13f
+                    setTextColor(ContextCompat.getColor(ctx, R.color.text_muted))
+                }
+                headerRow.addView(pbCard, LinearLayout.LayoutParams((15 * dp).toInt(), (15 * dp).toInt()))
+                headerRow.addView(tvStaticDot, LinearLayout.LayoutParams((15 * dp).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT))
+                headerRow.addView(
+                    tvHeader,
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                )
+                headerRow.addView(tvChevron)
+                stepsCard.addView(headerRow)
+
+                val stepsList = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(0, (6 * dp).toInt(), 0, 0)
+                }
+                stepsCard.addView(stepsList)
+                root.addView(
+                    stepsCard,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                )
+                TypingVH(root, simpleRow, stepsCard, headerRow, pbCard, tvStaticDot, tvHeader, tvChevron, stepsList)
             }
             6 -> {
                 val ctx = parent.context
@@ -9195,6 +9514,10 @@ class ChatMessageAdapter(
                 onCopyLocalPath = onCopyLocalPath,
                 onOptimisticClick = onOptimisticClick
             )
+            return
+        }
+        if (holder is TypingVH) {
+            holder.bind(planSteps, planStepsCollapsed, typingIsRunning, onTogglePlanSteps)
         }
     }
 
@@ -9206,7 +9529,117 @@ class ChatMessageAdapter(
     }
 
     class LoadMoreVH(val tv: TextView) : RecyclerView.ViewHolder(tv)
-    class TypingVH(view: View) : RecyclerView.ViewHolder(view)
+    class TypingVH(
+        view: View,
+        private val simpleRow: View,
+        private val stepsCard: View,
+        private val headerRow: View,
+        private val pbCard: ProgressBar,
+        private val tvStaticDot: TextView,
+        private val tvHeader: TextView,
+        private val tvChevron: TextView,
+        private val stepsList: LinearLayout
+    ) : RecyclerView.ViewHolder(view) {
+        private var boundSteps: List<AgyPlanStep>? = null
+        private var boundCollapsed: Boolean? = null
+        private var boundRunning: Boolean? = null
+
+        fun bind(
+            steps: List<AgyPlanStep>,
+            collapsed: Boolean,
+            isRunning: Boolean,
+            onToggle: (() -> Unit)?
+        ) {
+            headerRow.setOnClickListener { onToggle?.invoke() }
+            if (steps.isEmpty()) {
+                boundSteps = emptyList()
+                boundCollapsed = false
+                boundRunning = isRunning
+                simpleRow.visibility = if (isRunning) View.VISIBLE else View.GONE
+                stepsCard.visibility = View.GONE
+                return
+            }
+            simpleRow.visibility = View.GONE
+            stepsCard.visibility = View.VISIBLE
+            if (boundSteps == steps && boundCollapsed == collapsed && boundRunning == isRunning) return
+            boundSteps = steps
+            boundCollapsed = collapsed
+            boundRunning = isRunning
+
+            val ctx = itemView.context
+            val dp = ctx.resources.displayMetrics.density
+            val doneCount = steps.count { it.status == "done" }
+            val hasFailed = steps.any { it.status == "failed" }
+            val activeStep = steps.firstOrNull { it.status == "in_progress" }
+            val statusLabel = when {
+                isRunning -> "思考 / 处理中..."
+                hasFailed -> "存在失败步骤"
+                else -> "进行中步骤"
+            }
+            val suffix = if (collapsed && activeStep != null) activeStep.title else statusLabel
+            pbCard.visibility = if (isRunning) View.VISIBLE else View.GONE
+            tvStaticDot.visibility = if (isRunning) View.GONE else View.VISIBLE
+            tvStaticDot.setTextColor(
+                ContextCompat.getColor(
+                    ctx,
+                    if (hasFailed) R.color.status_red_text else R.color.text_muted
+                )
+            )
+            tvHeader.text = "$doneCount/${steps.size} steps · $suffix"
+            tvChevron.text = if (collapsed) "▸" else "▾"
+            stepsList.visibility = if (collapsed) View.GONE else View.VISIBLE
+
+            if (collapsed) return
+            stepsList.removeAllViews()
+            val iconWidth = (18 * dp).toInt()
+            val rowPadV = (2.5f * dp).toInt()
+            for (step in steps) {
+                val row = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.TOP
+                    setPadding(0, rowPadV, 0, rowPadV)
+                }
+                val (symbol, iconColor, textColor, isBold, strike) = when (step.status) {
+                    "done" -> StepStyle("✓", R.color.status_green_text, R.color.text_secondary, false, false)
+                    "in_progress" -> StepStyle("●", R.color.accent_blue_text, R.color.text_primary, true, false)
+                    "failed" -> StepStyle("✕", R.color.status_red_text, R.color.status_red_text, true, false)
+                    "skipped" -> StepStyle("–", R.color.text_muted, R.color.text_muted, false, true)
+                    else -> StepStyle("○", R.color.text_muted, R.color.text_muted, false, false)
+                }
+                val tvIcon = TextView(ctx).apply {
+                    text = symbol
+                    textSize = 12f
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(ContextCompat.getColor(ctx, iconColor))
+                }
+                val tvTitle = TextView(ctx).apply {
+                    text = step.title
+                    textSize = 12.5f
+                    setLineSpacing(2 * dp, 1f)
+                    setTextColor(ContextCompat.getColor(ctx, textColor))
+                    if (isBold) setTypeface(null, Typeface.BOLD)
+                    if (strike) paintFlags = paintFlags or Paint.STRIKE_THRU_TEXT_FLAG
+                }
+                row.addView(tvIcon, LinearLayout.LayoutParams(iconWidth, ViewGroup.LayoutParams.WRAP_CONTENT))
+                row.addView(
+                    tvTitle,
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        marginStart = (4 * dp).toInt()
+                    }
+                )
+                stepsList.addView(row)
+            }
+        }
+
+        private data class StepStyle(
+            val symbol: String,
+            val iconColorRes: Int,
+            val textColorRes: Int,
+            val bold: Boolean,
+            val strike: Boolean
+        )
+    }
     class TimeDividerVH(view: View, val tv: TextView) : RecyclerView.ViewHolder(view)
 
     class UserVH(private val b: ItemChatUserBinding) : RecyclerView.ViewHolder(b.root) {

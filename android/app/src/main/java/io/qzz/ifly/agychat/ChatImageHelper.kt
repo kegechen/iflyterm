@@ -291,12 +291,16 @@ object ChatImageHelper {
     fun cachePastedImageUri(
         context: Context,
         sourceUri: Uri,
-        fallbackMime: String? = null
+        fallbackMime: String? = null,
+        protectedUris: Collection<String> = emptyList()
     ): Uri? {
         val appCtx = context.applicationContext
         val dir = File(appCtx.cacheDir, PASTED_CACHE_DIR)
         if (!dir.exists() && !dir.mkdirs()) return null
-        cleanupOldPastedImages(dir)
+        val protectedNames = protectedUris.mapNotNullTo(HashSet()) { raw ->
+            runCatching { pastedImageFileName(appCtx, Uri.parse(raw)) }.getOrNull()
+        }
+        cleanupOldPastedImages(dir, protectedNames)
 
         val tmpFile = File(dir, "tmp_${UUID.randomUUID()}.bin")
         return try {
@@ -360,13 +364,39 @@ object ChatImageHelper {
         }
     }
 
-    /** Extracts the 16-hex content hash for a cached pasted-image URI so duplicates can be detected without sharing files. */
-    fun pastedImageHash(context: Context, uri: Uri): String? {
+    /** Returns the cached file name if [uri] belongs to our pasted_images FileProvider path. */
+    fun pastedImageFileName(context: Context, uri: Uri): String? {
         val appCtx = context.applicationContext
         if (uri.scheme != "content" || uri.authority != "${appCtx.packageName}.fileprovider") return null
         val segs = uri.pathSegments
         if (segs.size != 2 || segs[0] != PASTED_CACHE_DIR) return null
-        return pastedFileNameRe.matchEntire(segs[1])?.groupValues?.getOrNull(1)
+        val name = segs[1]
+        if (name.isBlank() || name.contains('/') || name.contains('\\') || name.contains("..")) return null
+        return name
+    }
+
+    /** Extracts the 16-hex content hash for a cached pasted-image URI so duplicates can be detected without sharing files. */
+    fun pastedImageHash(context: Context, uri: Uri): String? {
+        val name = pastedImageFileName(context, uri) ?: return null
+        return pastedFileNameRe.matchEntire(name)?.groupValues?.getOrNull(1)
+    }
+
+    /** Fast readability check for persisted draft image URIs (handles OS cache eviction gracefully). */
+    fun isDraftImageReadable(context: Context, uri: Uri): Boolean {
+        val appCtx = context.applicationContext
+        val name = pastedImageFileName(appCtx, uri)
+        if (name != null) {
+            return runCatching {
+                val dir = File(appCtx.cacheDir, PASTED_CACHE_DIR).canonicalFile
+                val target = File(dir, name).canonicalFile
+                target.parentFile == dir && target.isFile && target.length() > 0L
+            }.getOrDefault(false)
+        }
+        return runCatching {
+            appCtx.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                afd.length != 0L
+            } ?: false
+        }.getOrDefault(false)
     }
 
     /** Asynchronously deletes cached pasted-image files independently of Activity lifecycle cancellation. */
@@ -384,11 +414,7 @@ object ChatImageHelper {
     /** Deletes a cached pasted-image temp file if [uri] belongs to our pasted_images FileProvider path. */
     fun cleanupPastedImageFile(context: Context, uri: Uri) {
         val appCtx = context.applicationContext
-        if (uri.scheme != "content" || uri.authority != "${appCtx.packageName}.fileprovider") return
-        val segs = uri.pathSegments
-        if (segs.size != 2 || segs[0] != PASTED_CACHE_DIR) return
-        val name = segs[1]
-        if (name.isBlank() || name.contains('/') || name.contains('\\') || name.contains("..")) return
+        val name = pastedImageFileName(appCtx, uri) ?: return
         runCatching {
             val dir = File(appCtx.cacheDir, PASTED_CACHE_DIR).canonicalFile
             val target = File(dir, name).canonicalFile
@@ -398,11 +424,11 @@ object ChatImageHelper {
         }
     }
 
-    private fun cleanupOldPastedImages(dir: File) {
+    private fun cleanupOldPastedImages(dir: File, protectedNames: Set<String> = emptySet()) {
         val cutoff = System.currentTimeMillis() - PASTED_CACHE_MAX_AGE_MS
         runCatching {
             dir.listFiles()?.forEach { f ->
-                if (f.isFile && f.lastModified() in 1L until cutoff) {
+                if (f.isFile && f.name !in protectedNames && f.lastModified() in 1L until cutoff) {
                     f.delete()
                 }
             }

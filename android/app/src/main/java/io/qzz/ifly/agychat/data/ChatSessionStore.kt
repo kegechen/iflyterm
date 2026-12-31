@@ -37,6 +37,101 @@ data class OptimisticPrompt(
     var baselineKnown: Boolean = false
 )
 
+internal object DraftImageUriCodec {
+    const val DEFAULT_MAX_COUNT = 4
+
+    fun normalize(uris: Collection<String>, maxCount: Int = DEFAULT_MAX_COUNT): List<String> {
+        if (maxCount <= 0 || uris.isEmpty()) return emptyList()
+        val seen = LinkedHashSet<String>()
+        val out = ArrayList<String>(minOf(uris.size, maxCount))
+        for (raw in uris) {
+            if (out.size >= maxCount) break
+            val u = raw.trim()
+            if (u.isEmpty() || u.any { it.code < 0x20 || it.code == 0x7F }) continue
+            if (seen.add(u)) out.add(u)
+        }
+        return out
+    }
+
+    fun encode(uris: Collection<String>, maxCount: Int = DEFAULT_MAX_COUNT): String {
+        val list = normalize(uris, maxCount)
+        if (list.isEmpty()) return ""
+        val sb = StringBuilder()
+        sb.append('[')
+        for ((idx, item) in list.withIndex()) {
+            if (idx > 0) sb.append(',')
+            sb.append('"')
+            for (ch in item) {
+                when (ch) {
+                    '\\' -> sb.append("\\\\")
+                    '"' -> sb.append("\\\"")
+                    '\t' -> sb.append("\\t")
+                    else -> sb.append(ch)
+                }
+            }
+            sb.append('"')
+        }
+        sb.append(']')
+        return sb.toString()
+    }
+
+    fun decode(raw: String?, maxCount: Int = DEFAULT_MAX_COUNT): List<String> {
+        if (raw.isNullOrBlank() || maxCount <= 0) return emptyList()
+        val s = raw.trim()
+        if (!s.startsWith('[') || !s.endsWith(']')) return emptyList()
+        val parsed = ArrayList<String>()
+        var i = 1
+        val end = s.length - 1
+        while (i < end && s[i].isWhitespace()) i++
+        if (i == end) return emptyList()
+        var expectValue = true
+        while (i < end) {
+            while (i < end && s[i].isWhitespace()) i++
+            if (i >= end) break
+            if (!expectValue) {
+                if (s[i] != ',') return emptyList()
+                i++
+                while (i < end && s[i].isWhitespace()) i++
+                if (i >= end) return emptyList() // trailing comma
+                expectValue = true
+            }
+            if (s[i] != '"') return emptyList()
+            i++
+            val sb = StringBuilder()
+            var closed = false
+            while (i < end) {
+                val ch = s[i++]
+                if (ch == '"') {
+                    closed = true
+                    break
+                }
+                if (ch == '\\' && i < end) {
+                    val esc = s[i++]
+                    when (esc) {
+                        '\\', '"', '/' -> sb.append(esc)
+                        't' -> sb.append('\t')
+                        'n' -> sb.append('\n')
+                        'r' -> sb.append('\r')
+                        'u' -> {
+                            if (i + 4 > end) return emptyList()
+                            val hex = s.substring(i, i + 4).toIntOrNull(16) ?: return emptyList()
+                            sb.append(hex.toChar())
+                            i += 4
+                        }
+                        else -> sb.append(esc)
+                    }
+                } else {
+                    sb.append(ch)
+                }
+            }
+            if (!closed) return emptyList()
+            parsed.add(sb.toString())
+            expectValue = false
+        }
+        return normalize(parsed, maxCount)
+    }
+}
+
 internal object OptimisticPromptReconciler {
     const val CLOCK_SKEW_MS = 15_000L
     private const val TRUNCATION_MIN_PREFIX_CHARS = 64
@@ -864,9 +959,12 @@ object ChatSessionStore {
         val p3 = "qdel::$hostId::"
         val p4 = "draft_dirty::$hostId::"
         val p5 = "draft_ts::$hostId::"
+        val p6 = "draft_imgs::$hostId::"
         draftUnsupportedHostEpochs.remove(hostId)
         for (k in draftPrefs.all.keys) {
-            if (k.startsWith(p1) || k.startsWith(p2) || k.startsWith(p3) || k.startsWith(p4) || k.startsWith(p5)) {
+            if (k.startsWith(p1) || k.startsWith(p2) || k.startsWith(p3) ||
+                k.startsWith(p4) || k.startsWith(p5) || k.startsWith(p6)
+            ) {
                 ed.remove(k)
             }
         }
@@ -911,12 +1009,15 @@ object ChatSessionStore {
         var activeTimersLoaded: Boolean = false
         var activeTasks: List<AgyTaskSummary> = emptyList()
         var activeTasksLoaded: Boolean = false
+        var planSteps: List<AgyPlanStep> = emptyList()
+        var planStepsCollapsed: Boolean = false
         var needsStateResync: Boolean = false
         val items = mutableListOf<AgyChatItem>()
         val expandedToolIds = mutableSetOf<String>()
         val expandedThinkingIds = mutableSetOf<String>()
 
         var draftText: String = ""
+        val draftImageUris = mutableListOf<String>()
         var draftSeq: Long = 0L
         var draftDirty: Boolean = false
         var serverDraftSupported: Boolean = false
@@ -1030,6 +1131,74 @@ object ChatSessionStore {
 
     private fun draftDirtyKey(primaryKey: String): String = "draft_dirty::$primaryKey"
     private fun draftSyncedAtKey(primaryKey: String): String = "draft_ts::$primaryKey"
+    private fun draftImagesKey(primaryKey: String): String = "draft_imgs::$primaryKey"
+
+    internal fun encodeDraftImageUris(uris: Collection<String>, maxCount: Int = DraftImageUriCodec.DEFAULT_MAX_COUNT): String =
+        DraftImageUriCodec.encode(uris, maxCount)
+
+    internal fun decodeDraftImageUris(raw: String?, maxCount: Int = DraftImageUriCodec.DEFAULT_MAX_COUNT): List<String> =
+        DraftImageUriCodec.decode(raw, maxCount)
+
+    fun getDraftImageUrisFor(
+        conversationId: String,
+        wtPid: Long,
+        hostId: String = AgyChatApp.instance.getActiveHostId()
+    ): List<String> {
+        if (hostId.isBlank()) return emptyList()
+        val convKey = if (conversationId.isNotBlank()) "$hostId::conv:$conversationId" else ""
+        val pidKey = if (wtPid > 0L) "$hostId::pid:$wtPid" else ""
+        if (convKey.isNotEmpty()) {
+            val list = decodeDraftImageUris(draftPrefs.getString(draftImagesKey(convKey), ""))
+            if (list.isNotEmpty()) return list
+        }
+        if (pidKey.isNotEmpty()) {
+            val list = decodeDraftImageUris(draftPrefs.getString(draftImagesKey(pidKey), ""))
+            if (list.isNotEmpty()) return list
+        }
+        return emptyList()
+    }
+
+    fun saveDraftImages(session: WarmSession, uris: Collection<String>) {
+        val normalized = DraftImageUriCodec.normalize(uris)
+        synchronized(sessionsLock) {
+            session.draftImageUris.clear()
+            session.draftImageUris.addAll(normalized)
+        }
+        val hostId = session.hostId
+        val primaryKey = sessionKey(hostId, session.conversationId, session.boundPid)
+        val pidPrimaryKey = if (session.boundPid > 0L) "$hostId::pid:${session.boundPid}" else ""
+        val encoded = encodeDraftImageUris(normalized)
+        val ed = draftPrefs.edit()
+        if (encoded.isEmpty()) {
+            ed.remove(draftImagesKey(primaryKey))
+            if (pidPrimaryKey.isNotEmpty()) {
+                ed.remove(draftImagesKey(pidPrimaryKey))
+            }
+        } else {
+            ed.putString(draftImagesKey(primaryKey), encoded)
+            if (session.conversationId.isNotBlank() && pidPrimaryKey.isNotEmpty()) {
+                ed.remove(draftImagesKey(pidPrimaryKey))
+            }
+        }
+        ed.apply()
+    }
+
+    fun allReferencedDraftImageUris(): Set<String> {
+        val out = HashSet<String>()
+        synchronized(sessionsLock) {
+            for (s in sessions.values) {
+                out.addAll(s.draftImageUris)
+            }
+        }
+        runCatching {
+            for ((k, v) in draftPrefs.all) {
+                if (k.startsWith("draft_imgs::") && v is String && v.isNotBlank()) {
+                    out.addAll(decodeDraftImageUris(v))
+                }
+            }
+        }
+        return out
+    }
 
     private fun loadDraftMetaFor(
         conversationId: String,
@@ -1472,6 +1641,7 @@ object ChatSessionStore {
         val result = synchronized(sessionsLock) {
             val key = sessionKey(hostId, conversationId, wtPid)
             var s = sessions[key]
+            var migratedPidSession: WarmSession? = null
             if (s == null && conversationId.isNotBlank() && wtPid > 0) {
                 val byPid = sessions.remove("$hostId::pid:$wtPid")
                 if (byPid != null) {
@@ -1479,6 +1649,9 @@ object ChatSessionStore {
                     byPid.conversationId = conversationId
                     sessions[key] = byPid
                     s = byPid
+                    if (byPid.draftImageUris.isNotEmpty()) {
+                        migratedPidSession = byPid
+                    }
                 }
             }
             if (s == null) {
@@ -1488,6 +1661,7 @@ object ChatSessionStore {
                     this.boundPid = wtPid
                     this.title = fallbackTitle
                     this.draftText = getDraftFor(conversationId, wtPid, hostId)
+                    this.draftImageUris.addAll(getDraftImageUrisFor(conversationId, wtPid, hostId))
                     this.draftDirty = savedDirty
                     this.serverDraftUpdatedAt = savedSyncedAt
                     this.pendingDeleteQueueIds.addAll(loadPendingDeletesFor(conversationId, wtPid, hostId))
@@ -1524,10 +1698,16 @@ object ChatSessionStore {
                     if (persistedQueue.isNotEmpty()) s.queuedPrompts.addAll(persistedQueue)
                 }
             }
-            s
+            s to migratedPidSession
         }
         wsToClose?.let { closeWsInternal(it) }
-        return result
+        result.second?.let { migrated ->
+            val imgs = synchronized(sessionsLock) { migrated.draftImageUris.toList() }
+            if (imgs.isNotEmpty()) {
+                saveDraftImages(migrated, imgs)
+            }
+        }
+        return result.first
     }
 
     /** Detaches an old session from its previous live terminal tab without mutating its chat history. */
@@ -1544,6 +1724,8 @@ object ChatSessionStore {
         session.activeTimersLoaded = false
         session.activeTasks = emptyList()
         session.activeTasksLoaded = false
+        session.planSteps = emptyList()
+        session.planStepsCollapsed = false
         cancelOptimisticReconcile(session)
         if (session.runState == "running") {
             session.runState = "idle"
@@ -1567,6 +1749,7 @@ object ChatSessionStore {
                 this.boundPid = wtPid
                 this.title = fallbackTitle.ifBlank { "新对话" }
                 this.draftText = getDraftFor("", wtPid, hostId)
+                this.draftImageUris.addAll(getDraftImageUrisFor("", wtPid, hostId))
             }.also { sessions[key] = it }
         }
         oldToClose?.let { closeWsInternal(it) }
@@ -2393,6 +2576,7 @@ object ChatSessionStore {
             session.activeTimersLoaded = false
             session.activeTasks = emptyList()
             session.activeTasksLoaded = false
+            session.planSteps = emptyList()
             cancelOptimisticReconcile(session)
             for (opt in session.optimisticPrompts) {
                 if (opt.status == "sent") {
@@ -2433,6 +2617,8 @@ object ChatSessionStore {
             session.activeTimersLoaded = false
             session.activeTasks = emptyList()
             session.activeTasksLoaded = false
+            session.planSteps = emptyList()
+            session.planStepsCollapsed = false
             closeWsInternal(session)
             if (listener != null) {
                 session.pendingReplacement = null
@@ -2501,6 +2687,12 @@ object ChatSessionStore {
                     persistDraftLocalOnly(session, "", dirty = false, syncedAt = 0L)
                     saveDraft(target, carried, immediateSync = true)
                 }
+                if (session.draftImageUris.isNotEmpty()) {
+                    if (target.draftImageUris.isEmpty()) {
+                        saveDraftImages(target, session.draftImageUris.toList())
+                    }
+                    saveDraftImages(session, emptyList())
+                }
                 if (session.reconciledUserSeqs.isNotEmpty()) {
                     target.reconciledUserSeqs.addAll(session.reconciledUserSeqs)
                     session.reconciledUserSeqs.clear()
@@ -2541,6 +2733,9 @@ object ChatSessionStore {
                 session.draftDirty = true
                 persistDraftLocalOnly(session, session.draftText, dirty = true)
                 scheduleDraftServerSync(session, immediate = true)
+            }
+            if (session.draftImageUris.isNotEmpty()) {
+                saveDraftImages(session, session.draftImageUris.toList())
             }
             if (session.queuedPrompts.isEmpty()) {
                 val persisted = loadQueuedFor(snap.conversationId, session.boundPid, session.hostId)
@@ -2748,6 +2943,11 @@ object ChatSessionStore {
         } else if (snapCleared) {
             session.activeTasks = emptyList()
             session.activeTasksLoaded = false
+        }
+        if (snap.hasPlanSteps) {
+            session.planSteps = snap.planSteps
+        } else if (snapCleared) {
+            session.planSteps = emptyList()
         }
 
         val incremental: Boolean

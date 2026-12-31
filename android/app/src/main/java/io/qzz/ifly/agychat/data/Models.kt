@@ -734,6 +734,11 @@ data class SessionQueueStatus(
     val pendingItems: List<QueueStatusItem> = emptyList()
 )
 
+data class AgyPlanStep(
+    val title: String,
+    val status: String // done | in_progress | pending | skipped | failed
+)
+
 data class ChatSnapshot(
     val type: String, // snapshot | tail | page
     val conversationId: String,
@@ -756,6 +761,8 @@ data class ChatSnapshot(
     val activeTimers: List<AgyTimerSummary> = emptyList(),
     val hasActiveTasks: Boolean = false,
     val activeTasks: List<AgyTaskSummary> = emptyList(),
+    val hasPlanSteps: Boolean = false,
+    val planSteps: List<AgyPlanStep> = emptyList(),
     val queuedPrompts: List<QueuedPrompt>? = null,
     val queueStatus: SessionQueueStatus? = null,
     val hasServerDraft: Boolean = false,
@@ -1387,6 +1394,8 @@ object AgyJsonParser {
         val activeTimers = if (hasActiveTimers && !root.isNull("active_timers")) parseActiveTimers(root.optJSONArray("active_timers")) else emptyList()
         val hasActiveTasks = root.has("active_tasks")
         val activeTasks = if (hasActiveTasks && !root.isNull("active_tasks")) parseActiveTasks(root.optJSONArray("active_tasks")) else emptyList()
+        val hasPlanSteps = root.has("plan_steps")
+        val planSteps = if (hasPlanSteps && !root.isNull("plan_steps")) parsePlanSteps(root.optJSONArray("plan_steps")) else emptyList()
         val hasAliasField = root.has("alias")
         val parsedAlias = if (hasAliasField && !root.isNull("alias")) root.optString("alias", "").trim() else ""
         val hasRoleField = root.has("role")
@@ -1431,6 +1440,8 @@ object AgyJsonParser {
             activeTimers = activeTimers,
             hasActiveTasks = hasActiveTasks,
             activeTasks = activeTasks,
+            hasPlanSteps = hasPlanSteps,
+            planSteps = planSteps,
             queuedPrompts = queuedPrompts,
             queueStatus = queueStatus,
             hasServerDraft = hasServerDraft,
@@ -1455,6 +1466,30 @@ object AgyJsonParser {
             resumeCmdSource = parsedResumeMeta.resumeCmdSource,
             resumeLocked = parsedResumeMeta.resumeLocked
         )
+    }
+
+    fun normalizePlanStepStatus(raw: String?): String {
+        return when (raw?.trim()?.lowercase()?.replace('-', '_')?.replace(' ', '_').orEmpty()) {
+            "done", "completed", "complete", "finished", "success" -> "done"
+            "in_progress", "running", "active", "working" -> "in_progress"
+            "failed", "fail", "error" -> "failed"
+            "skipped", "skip", "cancelled", "canceled" -> "skipped"
+            else -> "pending"
+        }
+    }
+
+    fun parsePlanSteps(arr: JSONArray?): List<AgyPlanStep> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val out = ArrayList<AgyPlanStep>(minOf(arr.length(), 64))
+        for (i in 0 until arr.length()) {
+            if (out.size >= 64) break
+            val o = arr.optJSONObject(i) ?: continue
+            val title = o.optString("title", "").trim()
+            if (title.isEmpty()) continue
+            val status = normalizePlanStepStatus(o.optString("status", ""))
+            out.add(AgyPlanStep(title = title, status = status))
+        }
+        return out
     }
 
     fun parseQueueStatusItem(o: JSONObject?): QueueStatusItem? {
