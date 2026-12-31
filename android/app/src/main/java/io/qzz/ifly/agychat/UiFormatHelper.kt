@@ -814,25 +814,95 @@ object UiFormatHelper {
         tv.text = if (verbose) "⏰ $cd$cntSuffix ▾" else "⏰ $cd$cntSuffix"
     }
 
+    data class RoleColorSpec(
+        val key: String,
+        val labelZh: String,
+        val lightFg: Int,
+        val lightDot: Int,
+        val darkFg: Int,
+        val darkDot: Int
+    )
+
+    data class ResolvedRoleColor(
+        val key: String,
+        val labelZh: String,
+        val fg: Int,
+        val dot: Int,
+        val bg: Int,
+        val border: Int
+    )
+
+    private const val ROLE_BG_ALPHA_LIGHT = 0x1C     // 11% frosted tint
+    private const val ROLE_BORDER_ALPHA_LIGHT = 0x4D // 30% border
+    private const val ROLE_BG_ALPHA_DARK = 0x2B      // 17% frosted tint
+    private const val ROLE_BORDER_ALPHA_DARK = 0x5C  // 36% border
+
+    // 12-color low-saturation Morandi role palette ordered clockwise by hue (100% backward-compatible with legacy 5 keys).
+    val ROLE_COLOR_PALETTE: List<RoleColorSpec> = listOf(
+        RoleColorSpec("coral", "陶土橙", Color.parseColor("#9E4B35"), Color.parseColor("#C46B52"), Color.parseColor("#E6A593"), Color.parseColor("#D28570")),
+        RoleColorSpec("amber", "暖琥珀", Color.parseColor("#9A5B13"), Color.parseColor("#C27D2E"), Color.parseColor("#E5B97A"), Color.parseColor("#D49B4B")),
+        RoleColorSpec("sage", "鼠尾草", Color.parseColor("#4A6B3E"), Color.parseColor("#6A8C5D"), Color.parseColor("#A9C89D"), Color.parseColor("#85AD76")),
+        RoleColorSpec("emerald", "青玉绿", Color.parseColor("#1F6F58"), Color.parseColor("#348C72"), Color.parseColor("#88CDB8"), Color.parseColor("#5BB49A")),
+        RoleColorSpec("teal", "松雾青", Color.parseColor("#1C6B72"), Color.parseColor("#378B93"), Color.parseColor("#85CCD2"), Color.parseColor("#59B0B8")),
+        RoleColorSpec("sky", "晴雾蓝", Color.parseColor("#1D6485"), Color.parseColor("#3A84A6"), Color.parseColor("#8CC8E3"), Color.parseColor("#5FA8CA")),
+        RoleColorSpec("indigo", "雾靛蓝", Color.parseColor("#464B9E"), Color.parseColor("#6368B8"), Color.parseColor("#B2B7EE"), Color.parseColor("#8A90DC")),
+        RoleColorSpec("violet", "薰衣草", Color.parseColor("#5E4B9A"), Color.parseColor("#7E6BC0"), Color.parseColor("#C3B5EC"), Color.parseColor("#9E8EDB")),
+        RoleColorSpec("plum", "烟紫梅", Color.parseColor("#7B4479"), Color.parseColor("#9E649C"), Color.parseColor("#D4A3D2"), Color.parseColor("#B980B7")),
+        RoleColorSpec("rose", "干枯玫瑰", Color.parseColor("#9B445A"), Color.parseColor("#BE657B"), Color.parseColor("#E4A3B4"), Color.parseColor("#CF8095")),
+        RoleColorSpec("stone", "暖沙棕", Color.parseColor("#6E5D4F"), Color.parseColor("#8F7C6C"), Color.parseColor("#CFC2B6"), Color.parseColor("#ACA093")),
+        RoleColorSpec("slate", "冷岩灰", Color.parseColor("#465569"), Color.parseColor("#64748B"), Color.parseColor("#C0CBD8"), Color.parseColor("#94A3B8"))
+    )
+
+    val ROLE_COLOR_KEYS: List<String> = ROLE_COLOR_PALETTE.map { it.key }
+
+    private val ROLE_COLOR_MAP: Map<String, RoleColorSpec> = ROLE_COLOR_PALETTE.associateBy { it.key }
+    private val FALLBACK_ROLE_COLOR: RoleColorSpec = ROLE_COLOR_MAP.getValue("slate")
+
+    fun isKnownRoleColor(colorKey: String): Boolean {
+        val norm = colorKey.trim().lowercase(Locale.US)
+        return ROLE_COLOR_MAP.containsKey(norm)
+    }
+
+    fun roleColorSpec(colorKey: String): RoleColorSpec {
+        val norm = colorKey.trim().lowercase(Locale.US)
+        return ROLE_COLOR_MAP[norm] ?: FALLBACK_ROLE_COLOR
+    }
+
+    fun roleColorDisplayName(colorKey: String): String = roleColorSpec(colorKey).labelZh
+
+    fun resolveRoleColor(night: Boolean, colorKey: String): ResolvedRoleColor {
+        val spec = roleColorSpec(colorKey)
+        val fg = if (night) spec.darkFg else spec.lightFg
+        val dot = if (night) spec.darkDot else spec.lightDot
+        val bgAlpha = if (night) ROLE_BG_ALPHA_DARK else ROLE_BG_ALPHA_LIGHT
+        val borderAlpha = if (night) ROLE_BORDER_ALPHA_DARK else ROLE_BORDER_ALPHA_LIGHT
+        val r = Color.red(dot)
+        val g = Color.green(dot)
+        val b = Color.blue(dot)
+        return ResolvedRoleColor(
+            key = spec.key,
+            labelZh = spec.labelZh,
+            fg = fg,
+            dot = dot,
+            bg = Color.argb(bgAlpha, r, g, b),
+            border = Color.argb(borderAlpha, r, g, b)
+        )
+    }
+
+    fun resolveRoleColor(context: Context, colorKey: String): ResolvedRoleColor {
+        return resolveRoleColor(ThemeHelper.isNightMode(context), colorKey)
+    }
+
     fun roleAccentColor(context: Context, colorKey: String): Int {
-        val night = ThemeHelper.isNightMode(context)
-        return when (colorKey.trim().lowercase(Locale.US)) {
-            "amber" -> Color.parseColor(if (night) "#FBBF24" else "#B45309")
-            "indigo" -> Color.parseColor(if (night) "#818CF8" else "#4338CA")
-            "emerald" -> Color.parseColor(if (night) "#34D399" else "#047857")
-            "sky" -> Color.parseColor(if (night) "#38BDF8" else "#0369A1")
-            else -> Color.parseColor(if (night) "#CBD5E1" else "#475569")
-        }
+        return resolveRoleColor(context, colorKey).fg
+    }
+
+    fun roleSwatchColor(context: Context, colorKey: String): Int {
+        return resolveRoleColor(context, colorKey).dot
     }
 
     fun roleSwatchColor(colorKey: String): Int {
-        return when (colorKey.trim().lowercase(Locale.US)) {
-            "amber" -> Color.parseColor("#F59E0B")
-            "indigo" -> Color.parseColor("#6366F1")
-            "emerald" -> Color.parseColor("#10B981")
-            "sky" -> Color.parseColor("#0EA5E9")
-            else -> Color.parseColor("#64748B")
-        }
+        return roleColorSpec(colorKey).lightDot
     }
 
     fun formatRoleBadgeLabel(role: SessionRoleSummary): String {
@@ -850,17 +920,14 @@ object UiFormatHelper {
     fun applyRoleBadge(tv: TextView, role: SessionRoleSummary) {
         val ctx = tv.context
         val dp = ctx.resources.displayMetrics.density
-        val night = ThemeHelper.isNightMode(ctx)
-        val accent = roleAccentColor(ctx, role.color)
-        val fillColor = Color.argb(if (night) 48 else 28, Color.red(accent), Color.green(accent), Color.blue(accent))
-        val strokeColor = Color.argb(if (night) 132 else 102, Color.red(accent), Color.green(accent), Color.blue(accent))
+        val resolved = resolveRoleColor(ctx, role.color)
         tv.background = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = 999f * dp
-            setColor(fillColor)
-            setStroke((1f * dp).toInt().coerceAtLeast(1), strokeColor)
+            setColor(resolved.bg)
+            setStroke((1f * dp).toInt().coerceAtLeast(1), resolved.border)
         }
-        tv.setTextColor(accent)
+        tv.setTextColor(resolved.fg)
         tv.setTypeface(null, Typeface.BOLD)
         tv.text = formatRoleBadgeLabel(role)
     }

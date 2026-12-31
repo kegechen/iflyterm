@@ -3,9 +3,17 @@ package io.qzz.ifly.agychat
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
+import android.content.res.ColorStateList
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.text.Editable
 import android.text.InputFilter
 import android.text.InputType
@@ -21,6 +29,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.widget.TooltipCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
@@ -54,7 +63,7 @@ object SessionRoleSheetHelper {
     private const val MAX_EXTRA_CONSTRAINTS_LEN = 800
     private const val MAX_CUSTOM_PROMPT_LEN = 1200
 
-    private val DEFAULT_COLORS = listOf("amber", "indigo", "emerald", "sky", "slate")
+    private val DEFAULT_COLORS = UiFormatHelper.ROLE_COLOR_KEYS
 
     private val DEFAULT_CLI_SUPPORT = mapOf(
         "agy" to "hook",
@@ -117,6 +126,20 @@ object SessionRoleSheetHelper {
         val payload: SessionRolePresetsPayload
     )
 
+    private data class SwatchBinding(
+        val key: String,
+        val view: View,
+        val drawable: ColorSwatchDrawable
+    )
+
+    private fun normalizeAvailableColors(rawColors: List<String>): List<String> {
+        return rawColors
+            .map { it.trim().lowercase(Locale.US) }
+            .filter { UiFormatHelper.isKnownRoleColor(it) }
+            .distinct()
+            .ifEmpty { DEFAULT_COLORS }
+    }
+
     private const val MAX_CACHED_HOSTS = 16
     private val cachedPresetsByHost = ConcurrentHashMap<String, CachedRolePresets>()
 
@@ -171,7 +194,7 @@ object SessionRoleSheetHelper {
             cliSupport = DEFAULT_CLI_SUPPORT
         )
         var presets: List<SessionRolePreset> = initialPayload.presets.ifEmpty { OFFLINE_FALLBACK_PRESETS }
-        var colors: List<String> = initialPayload.colors.ifEmpty { DEFAULT_COLORS }
+        var colors: List<String> = normalizeAvailableColors(initialPayload.colors)
         var cliSupport: Map<String, String> = initialPayload.cliSupport.ifEmpty { DEFAULT_CLI_SUPPORT }
 
         fun findPreset(roleId: String): SessionRolePreset {
@@ -187,10 +210,18 @@ object SessionRoleSheetHelper {
         }
 
         var selectedRoleId = currentRole?.roleId?.ifBlank { initialPreset.roleId } ?: initialPreset.roleId
-        var selectedColor = currentRole?.color?.ifBlank { initialPreset.color } ?: initialPreset.color
-        if (colors.none { it.equals(selectedColor, ignoreCase = true) }) {
-            selectedColor = initialPreset.color
+
+        fun resolveValidSelectedColor(candidate: String): String {
+            val norm = UiFormatHelper.roleColorSpec(candidate).key
+            if (colors.contains(norm)) return norm
+            val presetColor = UiFormatHelper.roleColorSpec(findPreset(selectedRoleId).color).key
+            if (colors.contains(presetColor)) return presetColor
+            return colors.first()
         }
+
+        var selectedColor = resolveValidSelectedColor(
+            currentRole?.color?.ifBlank { initialPreset.color } ?: initialPreset.color
+        )
         var guardWriteEnabled = when {
             !initialPreset.supportsGuardWrite -> false
             currentRole != null -> currentRole.enforcement.equals("guard_write", ignoreCase = true)
@@ -310,7 +341,7 @@ object SessionRoleSheetHelper {
         }
         body.addView(presetContainer)
 
-        // Badge name + 5 color swatches
+        // Badge name + 12-color Morandi swatch grid
         val badgeLabelRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -345,32 +376,35 @@ object SessionRoleSheetHelper {
 
         val colorRowWrap = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding((2 * dp).toInt(), (8 * dp).toInt(), 0, 0)
+            setPadding(0, (8 * dp).toInt(), 0, 0)
         }
-        colorRowWrap.addView(
+        val colorLabelRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((2 * dp).toInt(), 0, (2 * dp).toInt(), (4 * dp).toInt())
+        }
+        colorLabelRow.addView(
             TextView(activity).apply {
                 text = "徽标颜色"
                 textSize = 12f
                 setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
             },
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = (2 * dp).toInt()
-            }
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         )
-        val colorRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        val tvSelectedColorName = TextView(activity).apply {
+            textSize = 11f
+            setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
         }
-        val colorScroll = android.widget.HorizontalScrollView(activity).apply {
-            isHorizontalScrollBarEnabled = false
-            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
-            addView(
-                colorRow,
-                FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            )
+        colorLabelRow.addView(tvSelectedColorName)
+        colorRowWrap.addView(
+            colorLabelRow,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        val colorGrid = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
         }
         colorRowWrap.addView(
-            colorScroll,
+            colorGrid,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
         body.addView(
@@ -650,72 +684,103 @@ object SessionRoleSheetHelper {
             }
         }
 
+        var renderedColorKeys: List<String> = emptyList()
+        var renderedNightMode: Boolean? = null
+        val swatchBindings = mutableListOf<SwatchBinding>()
+
         fun renderColorSwatches() {
-            colorRow.removeAllViews()
-            val touchSize = (48 * dp).toInt()
-            val ringSize = (26 * dp).toInt()
-            val innerSize = (20 * dp).toInt()
+            tvSelectedColorName.text = UiFormatHelper.roleColorDisplayName(selectedColor)
             val night = ThemeHelper.isNightMode(activity)
-            val rippleAttr = android.util.TypedValue()
-            val hasRipple = activity.theme.resolveAttribute(
-                android.R.attr.selectableItemBackgroundBorderless,
-                rippleAttr,
-                true
-            )
-            colors.forEach { colorKey ->
-                val selected = colorKey.equals(selectedColor, ignoreCase = true)
-                val swatchColor = UiFormatHelper.roleSwatchColor(colorKey)
-                val touchTarget = FrameLayout(activity).apply {
-                    if (hasRipple) {
-                        setBackgroundResource(rippleAttr.resourceId)
-                    }
-                    contentDescription = "颜色 $colorKey"
-                    isClickable = true
-                    isFocusable = true
-                    setOnClickListener {
-                        if (isSubmitting.get()) return@setOnClickListener
-                        userTouchedColor = true
-                        selectedColor = colorKey
-                        renderColorSwatches()
-                        updatePreviewBadge()
-                    }
+            val orderedColors = normalizeAvailableColors(colors)
+            if (orderedColors == renderedColorKeys && renderedNightMode == night && swatchBindings.isNotEmpty()) {
+                swatchBindings.forEach { binding ->
+                    val isSel = binding.key.equals(selectedColor, ignoreCase = true)
+                    binding.drawable.setSwatchSelected(isSel)
+                    binding.view.isSelected = isSel
                 }
-                val ring = FrameLayout(activity).apply {
-                    background = GradientDrawable().apply {
+                return
+            }
+
+            colorGrid.removeAllViews()
+            swatchBindings.clear()
+            renderedColorKeys = orderedColors
+            renderedNightMode = night
+
+            val cols = 6
+            val touchSize = (44 * dp).toInt()
+            val rowGap = (2 * dp).toInt()
+            val rows = orderedColors.chunked(cols)
+            rows.forEachIndexed { rIdx, rowKeys ->
+                val rowLayout = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                rowKeys.forEach { colorKey ->
+                    val selected = colorKey.equals(selectedColor, ignoreCase = true)
+                    val resolved = UiFormatHelper.resolveRoleColor(activity, colorKey)
+                    val swatchColor = resolved.dot
+                    val colorName = resolved.labelZh
+                    val rippleColor = ColorStateList.valueOf(
+                        Color.argb(
+                            if (night) 0x3D else 0x28,
+                            Color.red(swatchColor),
+                            Color.green(swatchColor),
+                            Color.blue(swatchColor)
+                        )
+                    )
+                    val rippleMask = GradientDrawable().apply {
                         shape = GradientDrawable.OVAL
-                        setColor(Color.TRANSPARENT)
-                        if (selected) {
-                            setStroke((2f * dp).toInt().coerceAtLeast(2), swatchColor)
+                        setColor(Color.WHITE)
+                    }
+                    val swatchDrawable = ColorSwatchDrawable(
+                        dotColor = swatchColor,
+                        initialSelected = selected,
+                        night = night,
+                        dp = dp
+                    )
+                    val touchTarget = View(activity).apply {
+                        background = RippleDrawable(rippleColor, swatchDrawable, rippleMask)
+                        contentDescription = colorName
+                        isSelected = selected
+                        isClickable = true
+                        isFocusable = true
+                        TooltipCompat.setTooltipText(this, colorName)
+                        setOnClickListener {
+                            if (isSubmitting.get()) return@setOnClickListener
+                            userTouchedColor = true
+                            selectedColor = colorKey
+                            renderColorSwatches()
+                            updatePreviewBadge()
                         }
                     }
-                }
-                val dot = TextView(activity).apply {
-                    background = GradientDrawable().apply {
-                        shape = GradientDrawable.OVAL
-                        setColor(swatchColor)
-                        if (!selected) {
-                            val border = if (night) Color.argb(60, 255, 255, 255) else Color.argb(40, 0, 0, 0)
-                            setStroke((1f * dp).toInt().coerceAtLeast(1), border)
-                        }
+                    swatchBindings.add(SwatchBinding(colorKey, touchTarget, swatchDrawable))
+                    val cell = FrameLayout(activity).apply {
+                        addView(
+                            touchTarget,
+                            FrameLayout.LayoutParams(touchSize, touchSize, Gravity.CENTER)
+                        )
                     }
-                    gravity = Gravity.CENTER
-                    text = if (selected) "✓" else ""
-                    textSize = 10.5f
-                    setTypeface(null, Typeface.BOLD)
-                    setTextColor(Color.WHITE)
-                    includeFontPadding = false
+                    rowLayout.addView(
+                        cell,
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    )
                 }
-                ring.addView(
-                    dot,
-                    FrameLayout.LayoutParams(innerSize, innerSize, Gravity.CENTER)
-                )
-                touchTarget.addView(
-                    ring,
-                    FrameLayout.LayoutParams(ringSize, ringSize, Gravity.CENTER)
-                )
-                colorRow.addView(
-                    touchTarget,
-                    LinearLayout.LayoutParams(touchSize, touchSize)
+                if (rowKeys.size < cols) {
+                    repeat(cols - rowKeys.size) {
+                        rowLayout.addView(
+                            View(activity),
+                            LinearLayout.LayoutParams(0, 1, 1f)
+                        )
+                    }
+                }
+                colorGrid.addView(
+                    rowLayout,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        if (rIdx > 0) topMargin = rowGap
+                    }
                 )
             }
         }
@@ -770,7 +835,7 @@ object SessionRoleSheetHelper {
                 }
                 chunk.forEachIndexed { cIdx, preset ->
                     val selected = preset.roleId.equals(selectedRoleId, ignoreCase = true)
-                    val accent = UiFormatHelper.roleAccentColor(activity, preset.color)
+                    val resolved = UiFormatHelper.resolveRoleColor(activity, preset.color)
                     val chip = TextView(activity).apply {
                         text = preset.badge.ifBlank { preset.name }
                         textSize = 12.5f
@@ -782,15 +847,19 @@ object SessionRoleSheetHelper {
                         isClickable = true
                         isFocusable = true
                         if (selected) {
-                            val fill = Color.argb(if (night) 58 else 32, Color.red(accent), Color.green(accent), Color.blue(accent))
-                            val stroke = Color.argb(if (night) 170 else 140, Color.red(accent), Color.green(accent), Color.blue(accent))
+                            val stroke = Color.argb(
+                                if (night) 0x80 else 0x70,
+                                Color.red(resolved.dot),
+                                Color.green(resolved.dot),
+                                Color.blue(resolved.dot)
+                            )
                             background = GradientDrawable().apply {
                                 shape = GradientDrawable.RECTANGLE
                                 cornerRadius = 10f * dp
-                                setColor(fill)
+                                setColor(resolved.bg)
                                 setStroke((1.5f * dp).toInt().coerceAtLeast(2), stroke)
                             }
-                            setTextColor(accent)
+                            setTextColor(resolved.fg)
                         } else {
                             setBackgroundResource(R.drawable.bg_option_normal_ripple)
                             setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
@@ -811,7 +880,7 @@ object SessionRoleSheetHelper {
                             userTouchedRole = true
                             detailApplied = false
                             selectedRoleId = preset.roleId
-                            selectedColor = preset.color
+                            selectedColor = resolveValidSelectedColor(preset.color)
                             userTouchedColor = true
                             guardWriteEnabled = preset.supportsGuardWrite &&
                                 preset.defaultEnforcement.equals("guard_write", ignoreCase = true)
@@ -977,7 +1046,9 @@ object SessionRoleSheetHelper {
             }
             val preset = findPreset(selectedRoleId)
             if (!userTouchedColor && detail.color.isNotBlank()) {
-                selectedColor = detail.color
+                selectedColor = resolveValidSelectedColor(detail.color)
+            } else {
+                selectedColor = resolveValidSelectedColor(selectedColor)
             }
             if (!userEditedBadge && detail.badge.isNotBlank()) {
                 val safeBadge = detail.badge.take(MAX_BADGE_LEN)
@@ -1040,7 +1111,10 @@ object SessionRoleSheetHelper {
                     }
                     cachedPresetsByHost[reqHostId] = CachedRolePresets(reqEpoch, loaded)
                     presets = loaded.presets
-                    if (loaded.colors.isNotEmpty()) colors = loaded.colors
+                    if (loaded.colors.isNotEmpty()) {
+                        colors = normalizeAvailableColors(loaded.colors)
+                    }
+                    selectedColor = resolveValidSelectedColor(selectedColor)
                     if (loaded.cliSupport.isNotEmpty()) cliSupport = loaded.cliSupport
                     if (!userEditedPrompt && (!detailApplied || userTouchedRole) && !selectedRoleId.equals("custom", ignoreCase = true)) {
                         val authoritativePrompt = findPreset(selectedRoleId).prompt.take(MAX_CUSTOM_PROMPT_LEN)
@@ -1349,5 +1423,109 @@ object SessionRoleSheetHelper {
             setColor(fill)
             setStroke((1f * dp).toInt().coerceAtLeast(1), stroke)
         }
+    }
+
+    /**
+     * Vector-drawn role color swatch: 24dp solid dot, plus when selected a 2dp surface gap,
+     * 2dp matching outer ring, and a crisp centered white vector checkmark.
+     */
+    private class ColorSwatchDrawable(
+        private val dotColor: Int,
+        initialSelected: Boolean,
+        night: Boolean,
+        private val dp: Float
+    ) : Drawable() {
+
+        private var selected: Boolean = initialSelected
+        private val idleBorderBaseAlpha: Int = if (night) 52 else 34
+
+        private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = dotColor
+        }
+
+        private val idleBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1f * dp
+            color = if (night) Color.argb(idleBorderBaseAlpha, 255, 255, 255) else Color.argb(idleBorderBaseAlpha, 0, 0, 0)
+        }
+
+        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 2f * dp
+            color = dotColor
+        }
+
+        private val checkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 2.1f * dp
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+            color = Color.WHITE
+        }
+
+        private val checkPath = Path()
+
+        fun setSwatchSelected(value: Boolean) {
+            if (selected != value) {
+                selected = value
+                invalidateSelf()
+            }
+        }
+
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            if (b.isEmpty) return
+            val maxR = minOf(b.width(), b.height()) / 2f
+            if (maxR <= 0f) return
+            val cx = b.exactCenterX()
+            val cy = b.exactCenterY()
+            val gap = 2f * dp
+            val ringStroke = ringPaint.strokeWidth
+            val maxDotRadius = (maxR - gap - ringStroke).coerceAtLeast(maxR * 0.5f)
+            val dotRadius = minOf(12f * dp, maxDotRadius) // 24dp diameter clamped to bounds
+
+            if (selected) {
+                // 2dp gap between dot (r=12dp) and outer ring inner edge (r=14dp); ring stroke=2dp -> center r=15dp
+                val ringRadius = (dotRadius + gap + ringStroke / 2f).coerceAtMost((maxR - ringStroke / 2f).coerceAtLeast(0f))
+                if (ringRadius > 0f) {
+                    canvas.drawCircle(cx, cy, ringRadius, ringPaint)
+                }
+            }
+
+            canvas.drawCircle(cx, cy, dotRadius, dotPaint)
+
+            if (selected) {
+                checkPath.reset()
+                checkPath.moveTo(cx - dotRadius * 0.36f, cy + dotRadius * 0.02f)
+                checkPath.lineTo(cx - dotRadius * 0.08f, cy + dotRadius * 0.30f)
+                checkPath.lineTo(cx + dotRadius * 0.38f, cy - dotRadius * 0.26f)
+                canvas.drawPath(checkPath, checkPaint)
+            } else {
+                val borderRadius = (dotRadius - idleBorderPaint.strokeWidth / 2f).coerceAtLeast(0f)
+                if (borderRadius > 0f) {
+                    canvas.drawCircle(cx, cy, borderRadius, idleBorderPaint)
+                }
+            }
+        }
+
+        override fun setAlpha(alpha: Int) {
+            dotPaint.alpha = alpha
+            ringPaint.alpha = alpha
+            checkPaint.alpha = alpha
+            idleBorderPaint.alpha = (idleBorderBaseAlpha * alpha) / 255
+            invalidateSelf()
+        }
+
+        override fun setColorFilter(colorFilter: ColorFilter?) {
+            dotPaint.colorFilter = colorFilter
+            ringPaint.colorFilter = colorFilter
+            checkPaint.colorFilter = colorFilter
+            idleBorderPaint.colorFilter = colorFilter
+            invalidateSelf()
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
     }
 }
