@@ -639,7 +639,8 @@ func TestQueueDrainBlockedInReviewErrorAndWaitingStates(t *testing.T) {
 	}
 	mgr.setRetryExhausted(selfPID, false)
 
-	// Case C: waiting (schedule timer active) -> queue MUST NOT drain.
+	// Case C: waiting (schedule timer active) -> v1.2.0 decouples MainState=idle from background
+	// schedule timers so normal queued messages MUST drain instead of deadlocking up to 24h.
 	convWait := "55555555-2222-3333-4444-555555555552"
 	nowISO := now.UTC().Format(time.RFC3339)
 	writeTestAgyTranscript(t, convWait, []string{
@@ -660,8 +661,8 @@ func TestQueueDrainBlockedInReviewErrorAndWaitingStates(t *testing.T) {
 	if _, _, err := qs.Enqueue(convWait, selfPID, "排队消息W", "q-w"); err != nil {
 		t.Fatalf("Enqueue wait failed: %v", err)
 	}
-	if n := qs.DrainOnce(mgr, nil); n != 0 || len(sent) != 0 {
-		t.Fatalf("queue must NOT drain during waiting (schedule timer), dispatched=%d sent=%v", n, sent)
+	if n := qs.DrainOnce(mgr, nil); n != 1 || len(sent) != 1 || sent[0] != "排队消息W" {
+		t.Fatalf("queue should drain during waiting (schedule timer, MainState=idle), dispatched=%d sent=%v", n, sent)
 	}
 
 	// Case D: Switch back to dismissed convReview (now genuinely idle) -> queue MUST drain!
@@ -674,7 +675,7 @@ func TestQueueDrainBlockedInReviewErrorAndWaitingStates(t *testing.T) {
 		RunState:         stateIdle,
 		UpdatedAt:        now,
 	})
-	if n := qs.DrainOnce(mgr, nil); n != 1 || len(sent) != 1 || sent[0] != "排队消息A" {
+	if n := qs.DrainOnce(mgr, nil); n != 1 || len(sent) != 2 || sent[1] != "排队消息A" {
 		t.Fatalf("queue should drain once dismissed & idle, dispatched=%d sent=%v", n, sent)
 	}
 }
