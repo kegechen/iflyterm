@@ -625,7 +625,7 @@ func (m *agyManager) searchConversations(ctx context.Context, rawQuery string, l
 		return resp
 	}
 
-	liveTabs := m.listLiveTabsOnly(getCachedTitle)
+	liveTabs := m.listLiveTabsLightweight(getCachedTitle)
 	boundPIDByConv := make(map[string]uint32, len(liveTabs))
 	for _, t := range liveTabs {
 		if t.ConversationID != "" && t.WTPID != 0 {

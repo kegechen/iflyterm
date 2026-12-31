@@ -4803,9 +4803,21 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 	return tabs, convs
 }
 
-// listLiveTabsOnly returns currently live terminal tabs with cached bindings and hook state,
-// bypassing full conversation history scanning and transcript hydration so latency stays <10ms.
+// listLiveTabsOnly returns currently live terminal tabs with cached bindings, hook state,
+// cached transcript state, and telemetry activity (running subagents/tasks/timers),
+// bypassing full conversation history scanning so latency stays low while 4s tabs_only polls
+// stay 100% consistent with full list refreshes (preventing running<->idle oscillation).
 func (m *agyManager) listLiveTabsOnly(getCachedTitle func(uint32) string) []AgyTabSummary {
+	return m.listLiveTabsInternal(getCachedTitle, true)
+}
+
+// listLiveTabsLightweight returns live terminal tabs without transcript/telemetry hydration,
+// used by hot send-path alias/mention lookup and search candidate discovery.
+func (m *agyManager) listLiveTabsLightweight(getCachedTitle func(uint32) string) []AgyTabSummary {
+	return m.listLiveTabsInternal(getCachedTitle, false)
+}
+
+func (m *agyManager) listLiveTabsInternal(getCachedTitle func(uint32) string, includeActivity bool) []AgyTabSummary {
 	liveSessions := listLiveSessions()
 	m.syncAutoRetryStates(liveSessions)
 	m.mu.RLock()
@@ -4855,12 +4867,16 @@ func (m *agyManager) listLiveTabsOnly(getCachedTitle func(uint32) string) []AgyT
 			}
 		}
 		liveT := m.liveTitle(ls.Info.PID, getCachedTitle)
+		stateTitle := strings.TrimSpace(ls.Info.Title)
+		if stateTitle == "" || isGenericShellTitle(stateTitle) {
+			stateTitle = liveT
+		}
 		title := ""
 		if convID != "" {
 			title = customTitles[convID]
 		}
 		if title == "" {
-			title = liveT
+			title = stateTitle
 		}
 		if title == "" {
 			title = ls.Info.Title
@@ -4872,7 +4888,33 @@ func (m *agyManager) listLiveTabsOnly(getCachedTitle func(uint32) string) []AgyT
 		if cwd == "" {
 			cwd = ls.File.Cwd
 		}
-		sv := m.resolveUnifiedSessionState(convID, ls.Info.PID, stateIdle, "", 0, hookRunState, hookStateReason, liveT, 0, 0, 0)
+		tState := stateIdle
+		tReason := ""
+		tSeq := 0
+		var tFileSize int64
+		rt, rs, wt := 0, 0, 0
+		var activeTimers []AgyTimerSummary
+		var activeTasks []AgyTaskSummary
+		if includeActivity && convID != "" {
+			if _, tp := resolveSessionPath(convID); tp != "" {
+				if fi, serr := os.Stat(tp); serr == nil && !fi.IsDir() {
+					meta := m.summarizeConversationMetaCached(convID, fi)
+					tState = meta.RunState
+					tReason = meta.StateReason
+					tSeq = meta.StateSeq
+					tFileSize = fi.Size()
+				}
+			}
+			if m.telemetry != nil {
+				rt, rs, wt, activeTimers, activeTasks = m.telemetry.getActivityCountsAndActiveItems(convID)
+			}
+		}
+		sv := m.resolveUnifiedSessionStateWithSize(
+			convID, ls.Info.PID,
+			tState, tReason, tSeq, tFileSize,
+			hookRunState, hookStateReason, stateTitle,
+			rt, rs, wt,
+		)
 		var startedMs int64
 		if !ls.Info.StartedAt.IsZero() {
 			startedMs = ls.Info.StartedAt.UnixMilli()
@@ -4890,6 +4932,8 @@ func (m *agyManager) listLiveTabsOnly(getCachedTitle func(uint32) string) []AgyT
 			RunState:       sv.State,
 			StateReason:    sv.Reason,
 			StateSeq:       sv.Seq,
+			ActiveTimers:   activeTimers,
+			ActiveTasks:    activeTasks,
 			StartedAt:      startedMs,
 			LastActiveAt:   ls.Info.LastActivity.UnixMilli(),
 		})
@@ -6876,10 +6920,11 @@ func registerAgyChatRoutes(
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"tabs":              tabs,
-				"conversations":     []AgyConversationSummary{},
-				"local_desktop":     isDirectLoopbackDesktopRequest(r),
-				"astudio_available": mgr.astudio != nil && mgr.astudio.IsAvailable(),
+				"tabs":                tabs,
+				"conversations":       []AgyConversationSummary{},
+				"tabs_state_hydrated": true,
+				"local_desktop":       isDirectLoopbackDesktopRequest(r),
+				"astudio_available":   mgr.astudio != nil && mgr.astudio.IsAvailable(),
 			})
 			return
 		}

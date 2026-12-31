@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1264,4 +1265,166 @@ func TestActiveBuildTasksRecognitionAndStageExtraction(t *testing.T) {
 			t.Fatalf("dismissed entry with seq=42,fileSize=600000 must invalidate on quick-scan when fileSize grows")
 		}
 	})
+}
+
+func TestListLiveTabsOnlyPreservesRunningSubagentAndTranscriptState(t *testing.T) {
+	setupIsolatedBrainEnv(t)
+
+	pid := uint32(os.Getpid())
+	startedAt := time.Now().Truncate(time.Second)
+	info := SessionInfo{
+		PID:       pid,
+		Title:     "UI/UX 设计",
+		Cwd:       `D:\src\iflyterm`,
+		StartedAt: startedAt,
+	}
+	infoBytes, err := json.Marshal(info)
+	if err != nil {
+		t.Fatalf("marshal SessionInfo: %v", err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+				if typ, _, rerr := readFrame(c); rerr == nil && typ == msgInfoReq {
+					_ = writeFrame(c, msgInfoResp, infoBytes)
+				}
+			}(conn)
+		}
+	}()
+
+	sp, err := writeSessionFile(SessionFile{
+		PID:       pid,
+		Addr:      ln.Addr().String(),
+		Token:     "tok",
+		Title:     info.Title,
+		Cwd:       info.Cwd,
+		StartedAt: startedAt,
+	})
+	if err != nil {
+		t.Fatalf("writeSessionFile: %v", err)
+	}
+	defer os.Remove(sp)
+
+	rootConvID := "18275002-20e5-4d81-b5cd-64dc055f9f27"
+	subConvID := "d2678adf-1e96-4a94-ab39-6195428f90b9"
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+
+	// Main transcript finished its turn (idle) and hook reported idle, while child subagent is actively running.
+	// Note: main agy transcripts start at step_index=0 (step_index>0 on line 1 marks a side-thread/subagent).
+	writeTestAgyTranscript(t, rootConvID, []string{
+		`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"` + nowISO + `","content":"评审 UI"}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + nowISO + `","content":"已派出子代理","tool_calls":[{"name":"invoke_subagent","args":{"Role":"UI Reviewer","TypeName":"research"}}]}`,
+		`{"step_index":2,"type":"GENERIC","source":"MODEL","status":"DONE","created_at":"` + nowISO + `","content":"Created the following subagent:\n{\"conversationId\":\"` + subConvID + `\"}"}`,
+		`{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + nowISO + `","content":"等待子代理结果"}`,
+	}, time.Now())
+	writeTestAgyTranscript(t, subConvID, []string{
+		`{"step_index":0,"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","created_at":"` + nowISO + `","content":"[Message] sender=` + rootConvID + ` content=review"}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"RUNNING","created_at":"` + nowISO + `","content":"checking files"}`,
+	}, time.Now())
+
+	mgr := newAgyManager()
+	mgr.telemetry = newTelemetryStore()
+	mgr.setBinding(agyBinding{
+		WTPID:            pid,
+		AgentPID:         pid,
+		SessionStartedAt: startedAt,
+		ConversationID:   rootConvID,
+		Provider:         providerAgy,
+		Source:           "hook",
+		RunState:         stateIdle,
+		UpdatedAt:        time.Now(),
+	})
+
+	tabs := mgr.listLiveTabsOnly(nil)
+	var got *AgyTabSummary
+	for i := range tabs {
+		if tabs[i].WTPID == pid {
+			got = &tabs[i]
+			break
+		}
+	}
+	if got == nil {
+		t.Fatalf("expected live tab for pid=%d", pid)
+	}
+	if got.RunState != stateRunning || got.StateSeq <= 0 {
+		t.Fatalf("listLiveTabsOnly must stay running with StateSeq>0 while subagent runs (no running<->idle oscillation), got RunState=%q StateSeq=%d", got.RunState, got.StateSeq)
+	}
+
+	// Once subagent finishes, listLiveTabsOnly must promptly settle back to idle with StateSeq>0.
+	writeTestAgyTranscript(t, subConvID, []string{
+		`{"step_index":0,"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","created_at":"` + nowISO + `","content":"[Message] sender=` + rootConvID + ` content=review"}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + nowISO + `","content":"all done"}`,
+	}, time.Now().Add(time.Second))
+
+	tabsAfter := mgr.listLiveTabsOnly(nil)
+	var gotAfter *AgyTabSummary
+	for i := range tabsAfter {
+		if tabsAfter[i].WTPID == pid {
+			gotAfter = &tabsAfter[i]
+			break
+		}
+	}
+	if gotAfter == nil {
+		t.Fatalf("expected live tab after subagent done")
+	}
+	if gotAfter.RunState != stateIdle || gotAfter.StateSeq <= 0 {
+		t.Fatalf("listLiveTabsOnly must settle to idle with StateSeq>0 once subagent finishes, got RunState=%q StateSeq=%d", gotAfter.RunState, gotAfter.StateSeq)
+	}
+
+	// Lightweight path (used by send-time alias resolution) must skip transcript/telemetry hydration.
+	lightTabs := mgr.listLiveTabsLightweight(nil)
+	for _, lt := range lightTabs {
+		if lt.WTPID == pid {
+			if lt.StateSeq != 0 || len(lt.ActiveTasks) != 0 || len(lt.ActiveTimers) != 0 {
+				t.Fatalf("listLiveTabsLightweight must stay unhydrated, got StateSeq=%d tasks=%d timers=%d", lt.StateSeq, len(lt.ActiveTasks), len(lt.ActiveTimers))
+			}
+		}
+	}
+
+	// Active timer in root transcript must appear in listLiveTabsOnly and promote state to waiting.
+	tp := writeTestAgyTranscript(t, rootConvID, []string{
+		`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"` + nowISO + `","content":"5分钟后检查"}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + nowISO + `","tool_calls":[{"name":"schedule","args":{"DurationSeconds":300,"Prompt":"检查构建"}}]}`,
+		`{"step_index":2,"type":"GENERIC","source":"MODEL","status":"DONE","created_at":"` + nowISO + `","content":"Tool is running as a background task with task id: ` + rootConvID + `/task-9\nTask Description: 检查构建"}`,
+		`{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + nowISO + `","content":"已设好定时检查。"}`,
+	}, time.Now().Add(2*time.Second))
+	timerTabs := mgr.listLiveTabsOnly(nil)
+	var gotTimer *AgyTabSummary
+	for i := range timerTabs {
+		if timerTabs[i].WTPID == pid {
+			gotTimer = &timerTabs[i]
+			break
+		}
+	}
+	if gotTimer == nil || gotTimer.RunState != stateWaiting || len(gotTimer.ActiveTimers) != 1 {
+		t.Fatalf("listLiveTabsOnly must surface waiting timer state, got %+v", gotTimer)
+	}
+
+	// Dismissed needs_review with fileSize stays idle until transcript grows.
+	tp = writeTestAgyTranscript(t, rootConvID, []string{
+		`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"` + nowISO + `","content":"怎么选"}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + nowISO + `","content":"目前有两种方案：\n方案 A：保留原接口\n方案 B：升级新接口\n请确认你倾向选哪个方案？"}`,
+	}, time.Now().Add(3*time.Second))
+	fi, serr := os.Stat(tp)
+	if serr != nil {
+		t.Fatalf("stat transcript: %v", serr)
+	}
+	mgr.dismissSessionStateWithSize(rootConvID, pid, 1, fi.Size())
+	dismissedTabs := mgr.listLiveTabsOnly(nil)
+	for _, dt := range dismissedTabs {
+		if dt.WTPID == pid && dt.RunState != stateIdle {
+			t.Fatalf("dismissed needs_review must stay idle on unchanged fileSize in listLiveTabsOnly, got %q", dt.RunState)
+		}
+	}
 }

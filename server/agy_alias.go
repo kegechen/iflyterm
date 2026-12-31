@@ -809,7 +809,7 @@ func (m *agyManager) activeAliasOwners(getCachedTitle func(uint32) string) []ali
 	if m == nil {
 		return nil
 	}
-	tabs := m.listLiveTabsOnly(getCachedTitle)
+	tabs := m.listLiveTabsLightweight(getCachedTitle)
 	out := make([]aliasActiveOwner, 0, len(tabs))
 	for _, t := range tabs {
 		if t.WTPID == 0 && !isValidConvID(t.ConversationID) {
@@ -832,7 +832,7 @@ func (m *agyManager) activeAliasTargets(getCachedTitle func(uint32) string) []se
 	if m == nil {
 		return nil
 	}
-	tabs := m.listLiveTabsOnly(getCachedTitle)
+	tabs := m.listLiveTabsLightweight(getCachedTitle)
 	for i := range tabs {
 		if m.aliases != nil {
 			tabs[i].Alias = m.aliases.Get(tabs[i].ConversationID, tabs[i].WTPID)

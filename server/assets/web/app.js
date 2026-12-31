@@ -2508,9 +2508,11 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
     const prevTabsByPid = new Map(store.tabs.filter(t => Number(t.wt_pid || 0) > 0).map(t => [Number(t.wt_pid), t]));
     const incomingTabs = Array.isArray(data.tabs) ? data.tabs : [];
     if (tabsOnly && store.tabs.length > 0) {
-      // /api/agy/conversations?tabs_only=1 omits pinned/pinned_at/team/preview/updated_at/draft/active_timers/active_tasks fields.
-      // Preserve only those fields onto fresh `nt` when the tab still represents the same session,
+      // /api/agy/conversations?tabs_only=1 omits pinned/pinned_at/team/preview/updated_at/draft fields
+      // (and on legacy servers without tabs_state_hydrated also omits transcript state / active_timers / active_tasks).
+      // Preserve only omitted fields onto fresh `nt` when the tab still represents the same session,
       // avoiding stale omitempty resurrection on /clear or cross-session leakage on the same PID.
+      const serverHydratedTabs = !!data.tabs_state_hydrated;
       const prevByPid = prevTabsByPid;
       const prevByCid = new Map(store.tabs.filter(t => t.conversation_id).map(t => [t.conversation_id, t]));
       store.tabs = incomingTabs.map(nt => {
@@ -2522,9 +2524,11 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
         ));
         const prev = (nt.conversation_id && prevByCid.get(nt.conversation_id)) || (sameConvOnPid ? prevPidTab : null);
         if (!prev) return nt;
-        const preserveTranscriptState = (nt.run_state === 'idle' || !nt.run_state) &&
-          !Number(nt.state_seq || 0) &&
-          (prev.run_state === 'needs_review' || prev.run_state === 'error' || prev.run_state === 'waiting');
+        const hasHydratedState = serverHydratedTabs || Number(nt.state_seq || 0) > 0;
+        const preserveTranscriptState = !hasHydratedState &&
+          (nt.run_state === 'idle' || !nt.run_state) &&
+          Number(prev.state_seq || 0) > 0 &&
+          (prev.run_state === 'running' || prev.run_state === 'needs_review' || prev.run_state === 'error' || prev.run_state === 'waiting');
         return {
           ...nt,
           run_state: preserveTranscriptState ? prev.run_state : nt.run_state,
@@ -2536,8 +2540,8 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
           role: nt.role !== undefined ? nt.role : prev.role,
           alias: nt.alias || '',
           mention_label: nt.mention_label || '',
-          active_timers: nt.active_timers !== undefined ? nt.active_timers : prev.active_timers,
-          active_tasks: nt.active_tasks !== undefined ? nt.active_tasks : prev.active_tasks,
+          active_timers: nt.active_timers !== undefined ? nt.active_timers : (hasHydratedState ? [] : prev.active_timers),
+          active_tasks: nt.active_tasks !== undefined ? nt.active_tasks : (hasHydratedState ? [] : prev.active_tasks),
           preview: nt.preview || prev.preview || '',
           updated_at: nt.updated_at || prev.updated_at || '',
           draft_text: nt.draft_text !== undefined ? nt.draft_text : prev.draft_text,
