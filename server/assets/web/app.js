@@ -834,6 +834,8 @@ function leavePureTerminalToWelcome() {
   a.activeTimersLoaded = false;
   a.activeTasks = [];
   a.activeTasksLoaded = false;
+  a.planSteps = [];
+  store.ui.planStepsCollapsed = false;
   a.fedExposure = null;
   a.activeFedTurn = null;
   a.fedStateLoaded = false;
@@ -903,6 +905,8 @@ function openPureTerminal(pid, tabHint = null) {
   a.activeTimersLoaded = false;
   a.activeTasks = [];
   a.activeTasksLoaded = false;
+  a.planSteps = [];
+  store.ui.planStepsCollapsed = false;
   a.fedExposure = null;
   a.activeFedTurn = null;
   a.fedStateLoaded = false;
@@ -3174,6 +3178,7 @@ const chatSocket = new ChatSocket({
       store.ui.expandedThinkings.clear();
       store.ui.expandedTools.clear();
       store.ui.expandedToolFullOutput.clear();
+      store.ui.planStepsCollapsed = false;
       hideSelectionQuoteFab();
       if (res.cleared) {
         if (!isSide) openSessionSeq++;
@@ -3358,6 +3363,8 @@ async function openConversation({
   a.activeTimersLoaded = false;
   a.activeTasks = [];
   a.activeTasksLoaded = false;
+  a.planSteps = [];
+  store.ui.planStepsCollapsed = false;
   a.fedExposure = null;
   a.activeFedTurn = null;
   a.fedStateLoaded = false;
@@ -10229,6 +10236,11 @@ chatMessages.onclick = async e => {
         }
       });
     }
+    return;
+  }
+  if (act === 'toggle-plan-steps') {
+    store.ui.planStepsCollapsed = !store.ui.planStepsCollapsed;
+    renderMessages({ preserveScroll: true });
     return;
   }
   if (act === 'toggle-thinking') {

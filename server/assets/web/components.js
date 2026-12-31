@@ -1404,12 +1404,68 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
     });
   }
 
-  if (active.runState === 'running') {
-    nodes.push({
-      key: 'sys_typing',
-      sig: '1',
-      renderHtml: () => '<div class="typing-footer"><span class="spinner"></span><span>思考 / 处理中...</span></div>'
-    });
+  const planSteps = Array.isArray(active.planSteps) ? active.planSteps : [];
+  const isRunning = active.runState === 'running';
+  if (isRunning || planSteps.length > 0) {
+    if (planSteps.length === 0) {
+      nodes.push({
+        key: 'sys_typing',
+        sig: '1',
+        renderHtml: () => '<div class="typing-footer"><span class="spinner"></span><span>思考 / 处理中...</span></div>'
+      });
+    } else {
+      const collapsed = !!(store.ui && store.ui.planStepsCollapsed);
+      const normStatus = (raw) => {
+        const s = String(raw || '').trim().toLowerCase().replace(/[-\s]+/g, '_');
+        if (s === 'done' || s === 'completed' || s === 'complete' || s === 'finished' || s === 'success') return 'done';
+        if (s === 'in_progress' || s === 'running' || s === 'active' || s === 'working') return 'in_progress';
+        if (s === 'failed' || s === 'fail' || s === 'error') return 'failed';
+        if (s === 'skipped' || s === 'skip' || s === 'cancelled' || s === 'canceled') return 'skipped';
+        return 'pending';
+      };
+      const stepSig = (isRunning ? 'R' : 'I') + '|' + (collapsed ? 'C' : 'E') + '|'
+        + JSON.stringify(planSteps.map(s => [normStatus(s.status), String(s.title || '')]));
+      nodes.push({
+        key: 'sys_typing',
+        sig: stepSig,
+        renderHtml: () => {
+          let doneCount = 0;
+          let failedCount = 0;
+          for (const s of planSteps) {
+            const st = normStatus(s.status);
+            if (st === 'done') doneCount++;
+            else if (st === 'failed') failedCount++;
+          }
+          const statusLabel = isRunning
+            ? '思考 / 处理中...'
+            : (failedCount > 0 ? '存在失败步骤' : '进行中步骤');
+          const iconFor = (st) => {
+            if (st === 'done') return '✓';
+            if (st === 'in_progress') return '●';
+            if (st === 'failed') return '✕';
+            if (st === 'skipped') return '–';
+            return '○';
+          };
+          const listHtml = collapsed ? '' : '<ul class="plan-steps-list">' + planSteps.map((s) => {
+            const st = normStatus(s.status);
+            return '<li class="plan-step-item is-' + st + '">'
+              + '<span class="plan-step-icon is-' + st + '" aria-hidden="true">' + iconFor(st) + '</span>'
+              + '<span class="plan-step-title">' + escapeHtml(s.title || '') + '</span>'
+              + '</li>';
+          }).join('') + '</ul>';
+          return '<div class="plan-steps-card' + (isRunning ? ' is-running' : '') + '">'
+            + '<button type="button" class="plan-steps-head" data-act="toggle-plan-steps" aria-expanded="' + (!collapsed) + '">'
+            + (isRunning ? '<span class="spinner"></span>' : '<span class="plan-steps-head-dot" aria-hidden="true">∷</span>')
+            + '<span class="plan-steps-count">' + doneCount + '/' + planSteps.length + ' steps</span>'
+            + '<span class="plan-steps-sep" aria-hidden="true">·</span>'
+            + '<span class="plan-steps-status">' + statusLabel + '</span>'
+            + '<span class="plan-steps-chevron" aria-hidden="true">' + (collapsed ? '▸' : '▾') + '</span>'
+            + '</button>'
+            + listHtml
+            + '</div>';
+        }
+      });
+    }
   }
 
   return { emptyMode: false, emptyHtml: '', nodes };

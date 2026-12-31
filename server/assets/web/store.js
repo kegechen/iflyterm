@@ -588,6 +588,7 @@ export function createInitialStore() {
       activeTimersLoaded: false,
       activeTasks: [],
       activeTasksLoaded: false,
+      planSteps: [],
       fedExposure: null,
       activeFedTurn: null,
       fedStateLoaded: false,
@@ -606,6 +607,7 @@ export function createInitialStore() {
       expandedTools: new Set(),
       expandedToolFullOutput: new Set(),
       queueCollapsed: false,
+      planStepsCollapsed: false,
       questionDrafts: new Map(), // questionId -> [{ selectedIndices: Set, useOther, otherText }]
       pendingImages: [], // { id, file, objectUrl }
       pendingLocalPaths: [], // { id, path, name, is_dir, size }
@@ -751,6 +753,11 @@ export function mergeChatFrame(active, frame) {
   } else if (cleared) {
     active.activeTasks = [];
     active.activeTasksLoaded = false;
+  }
+  if (Array.isArray(frame.plan_steps)) {
+    active.planSteps = frame.plan_steps;
+  } else if (cleared || (prevCid && nextCid && prevCid !== nextCid)) {
+    active.planSteps = [];
   }
   if (frame.fed_exposure !== undefined) {
     active.fedExposure = frame.fed_exposure || null;
