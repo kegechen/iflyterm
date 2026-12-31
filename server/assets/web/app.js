@@ -66,6 +66,13 @@ import {
   isRemoteLogoutAlreadyEndedError
 } from './remote_web.js';
 import {
+  parseSequenceDiagram,
+  layoutSequenceDiagram,
+  renderSequenceDiagramSvg,
+  exportSequenceSvgBlob,
+  exportSequencePngBlob
+} from './sequence_diagram.js';
+import {
   describeFedHostStatus,
   matchPairedCrossHost,
   parseDirectCrossHostCommand,
@@ -1167,6 +1174,7 @@ function triggerQuickPalette() {
         store.prefs.theme = curDark ? 'light' : 'dark';
         persistPrefs(store);
         applyTheme(store.prefs.theme);
+        refreshSequenceCardsTheme();
         showToast('已切换为' + (curDark ? '浅色主题' : '深色主题'));
       },
       toggleSort: () => {
@@ -2026,6 +2034,7 @@ function renderMessages({ preserveScroll = false, scrollToSeq = 0, skipSearchMar
   }
 
   patchMessagesDom();
+  syncAllSequenceCards();
 
   if (!skipSearchMarkUpdate && store.ui.inChatSearchOpen && activeSearchTerms.length > 0) {
     applyChatSearchMarks(activeSearchTerms);
@@ -5913,6 +5922,7 @@ function closeLightbox({ restoreFocus = true } = {}) {
     lightboxResizeHandler = null;
   }
   lightboxState.open = false;
+  lightboxState.kind = 'image';
   lightboxState.items = [];
   lightboxState.index = 0;
   lightboxState.scale = 1;
@@ -5924,6 +5934,13 @@ function closeLightbox({ restoreFocus = true } = {}) {
   lightboxState.fitH = 0;
   lightboxState.dragging = false;
   lightboxState.dragDownOnStage = false;
+  lightboxState.seqSource = '';
+  lightboxState.seqDiagram = null;
+  lightboxState.seqLayout = null;
+  lightboxState.seqIsDark = false;
+  lightboxState.seqThemeManual = false;
+  lightboxState.seqView = 'diagram';
+  lightboxState.seqExportBusy = false;
   lightboxRoot.classList.add('hidden');
   lightboxRoot.removeAttribute('role');
   lightboxRoot.removeAttribute('aria-modal');
@@ -5959,6 +5976,9 @@ function computeLightboxFitSize() {
 }
 
 function getLightboxMaxScale() {
+  if (lightboxState.kind === 'sequence') {
+    return 6;
+  }
   const natW = lightboxState.natW;
   const fitW = lightboxState.fitW;
   const actual = (natW > 0 && fitW > 0) ? (natW / fitW) : 1;
@@ -5966,27 +5986,29 @@ function getLightboxMaxScale() {
 }
 
 function applyLightboxTransform() {
-  const img = lightboxRoot.querySelector('#lbImg');
+  const targetEl = lightboxState.kind === 'sequence'
+    ? lightboxRoot.querySelector('#lbSeqFrame')
+    : lightboxRoot.querySelector('#lbImg');
   const stage = lightboxRoot.querySelector('#lbStage');
   const pctBtn = lightboxRoot.querySelector('#lbZoomPct');
   const actualBtn = lightboxRoot.querySelector('#lbZoomActual');
   const zoomed = lightboxState.scale > 1.01;
-  if (img) {
+  if (targetEl) {
     if (lightboxState.fitW > 0 && lightboxState.fitH > 0) {
       const dispW = Math.max(1, Math.round(lightboxState.fitW * lightboxState.scale));
       const dispH = Math.max(1, Math.round(lightboxState.fitH * lightboxState.scale));
-      img.style.width = dispW + 'px';
-      img.style.height = dispH + 'px';
+      targetEl.style.width = dispW + 'px';
+      targetEl.style.height = dispH + 'px';
     } else {
-      img.style.width = '';
-      img.style.height = '';
+      targetEl.style.width = '';
+      targetEl.style.height = '';
     }
-    // Use layout dimensions for crisp native-pixel scaling and translate-only for panning,
+    // Use layout dimensions for crisp native-pixel/vector scaling and translate-only for panning,
     // avoiding Chromium/Edge GPU-layer upscaling blur from transform: scale().
-    img.style.transform = (lightboxState.tx !== 0 || lightboxState.ty !== 0)
+    targetEl.style.transform = (lightboxState.tx !== 0 || lightboxState.ty !== 0)
       ? ('translate(' + Math.round(lightboxState.tx) + 'px, ' + Math.round(lightboxState.ty) + 'px)')
       : 'none';
-    img.classList.toggle('zoomed', zoomed);
+    targetEl.classList.toggle('zoomed', zoomed);
   }
   if (stage) {
     stage.classList.toggle('zoomed', zoomed);
@@ -6037,8 +6059,10 @@ function zoomLightboxBy(factor, pivotClientX = null, pivotClientY = null) {
 }
 
 function toggleLightboxActualSize() {
-  const img = lightboxRoot.querySelector('#lbImg');
-  if (!img || !lightboxState.natW) return;
+  const targetEl = lightboxState.kind === 'sequence'
+    ? lightboxRoot.querySelector('#lbSeqFrame')
+    : lightboxRoot.querySelector('#lbImg');
+  if (!targetEl || !lightboxState.natW) return;
   if (!lightboxState.fitW) computeLightboxFitSize();
   const fitW = lightboxState.fitW || lightboxState.natW;
   const target = fitW > 0 ? (lightboxState.natW / fitW) : 1;
@@ -6372,12 +6396,301 @@ function openPendingImageLightbox(imgId) {
   const idx = Math.max(0, items.findIndex(x => x.id === imgId));
   lightboxPrevFocusEl = savedPrev;
   lightboxState.open = true;
+  lightboxState.kind = 'image';
   lightboxState.items = items;
   lightboxState.index = idx;
   renderLightboxShell();
   lightboxRoot.classList.remove('hidden');
   bindLightboxFocusTrap();
   loadLightboxIndex(idx);
+}
+
+// --- Native Sequence Diagram Inline Sync, Theme Sync & Fullscreen Lightbox (§2 & §4.1) ---
+
+function isCurrentDocDark() {
+  return document.documentElement.getAttribute('data-theme') === 'dark';
+}
+
+function syncSequenceScrollShadows(viewport) {
+  if (!viewport) return;
+  const stage = viewport.closest('.md-seq-stage');
+  if (!stage) return;
+  const canScroll = viewport.scrollWidth > viewport.clientWidth + 2;
+  const left = stage.querySelector('.md-seq-shadow-left');
+  const right = stage.querySelector('.md-seq-shadow-right');
+  if (left) left.classList.toggle('visible', canScroll && viewport.scrollLeft > 2);
+  if (right) right.classList.toggle('visible', canScroll && (viewport.scrollLeft + viewport.clientWidth < viewport.scrollWidth - 2));
+}
+
+function syncAllSequenceCards() {
+  if (!chatMessages) return;
+  chatMessages.querySelectorAll('.md-seq-viewport').forEach(vp => syncSequenceScrollShadows(vp));
+}
+
+function makeResponsiveVectorSvg(svgHtml) {
+  return String(svgHtml || '').replace(
+    /<svg\b([^>]*)>/,
+    (m, attrs) => '<svg' + attrs.replace(/\s+(?:width|height)="[^"]*"/g, '') + ' width="100%" height="100%">'
+  );
+}
+
+function updateSequenceLightboxSvg() {
+  if (!lightboxState.open || lightboxState.kind !== 'sequence' || !lightboxState.seqLayout) return;
+  const frame = lightboxRoot.querySelector('#lbSeqFrame');
+  const themeBtn = lightboxRoot.querySelector('#lbSeqTheme');
+  if (frame) {
+    const svgHtml = renderSequenceDiagramSvg(lightboxState.seqLayout, { isDark: lightboxState.seqIsDark });
+    frame.innerHTML = makeResponsiveVectorSvg(svgHtml);
+    frame.classList.toggle('dark', lightboxState.seqIsDark);
+    frame.classList.toggle('light', !lightboxState.seqIsDark);
+  }
+  if (themeBtn) {
+    themeBtn.textContent = lightboxState.seqIsDark ? '浅色底' : '深色底';
+    themeBtn.title = lightboxState.seqIsDark ? '切换为浅色画布（便于白底导图贴进文档）' : '切换为深色画布';
+  }
+}
+
+function refreshSequenceCardsTheme() {
+  const isDark = isCurrentDocDark();
+  if (chatMessages) {
+    chatMessages.querySelectorAll('.md-seq-card[data-seq-state="ready"]').forEach(card => {
+      const src = card.getAttribute('data-mermaid-src') || '';
+      const host = card.querySelector('.md-seq-svg-host');
+      if (!src || !host) return;
+      const parsed = parseSequenceDiagram(src, { closed: true });
+      if (!parsed.ok) return;
+      const layout = layoutSequenceDiagram(parsed.diagram);
+      host.innerHTML = renderSequenceDiagramSvg(layout, { isDark });
+      const vp = card.querySelector('.md-seq-viewport');
+      if (vp) syncSequenceScrollShadows(vp);
+    });
+  }
+  if (lightboxState.open && lightboxState.kind === 'sequence' && !lightboxState.seqThemeManual) {
+    lightboxState.seqIsDark = isDark;
+    updateSequenceLightboxSvg();
+  }
+}
+
+function downloadSequenceBlob(blob, filename) {
+  if (!blob) return;
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => { try { URL.revokeObjectURL(url); } catch {} }, 4000);
+}
+
+function openSequenceLightbox(source, triggerEl = null) {
+  const rawSrc = String(source || '');
+  const parsed = parseSequenceDiagram(rawSrc, { closed: true });
+  if (!parsed.ok) {
+    showToast(parsed.errorMessage || '无法预览该时序图');
+    return;
+  }
+  const layout = layoutSequenceDiagram(parsed.diagram);
+  const savedPrev = lightboxState.open ? lightboxPrevFocusEl : (triggerEl || document.activeElement);
+  closeLightbox({ restoreFocus: false });
+
+  lightboxPrevFocusEl = savedPrev;
+  lightboxState.open = true;
+  lightboxState.kind = 'sequence';
+  lightboxState.seqSource = rawSrc;
+  lightboxState.seqDiagram = parsed.diagram;
+  lightboxState.seqLayout = layout;
+  lightboxState.seqIsDark = isCurrentDocDark();
+  lightboxState.seqThemeManual = false;
+  lightboxState.seqView = 'diagram';
+  lightboxState.seqExportBusy = false;
+  lightboxState.natW = layout.width;
+  lightboxState.natH = layout.height;
+  lightboxState.scale = 1;
+  lightboxState.tx = 0;
+  lightboxState.ty = 0;
+
+  const pCount = parsed.diagram.participantCount;
+  const sCount = parsed.diagram.stepCount;
+  const metaText = '时序图 · ' + pCount + ' 参与者 · ' + sCount + ' 步';
+
+  lightboxRoot.innerHTML = ''
+    + '<button type="button" class="lb-close-top" id="lbCloseTop" title="关闭 (Esc)" aria-label="关闭全屏预览">×</button>'
+    + '<div class="lightbox-stage lb-seq-stage" id="lbStage">'
+      + '<div class="lb-seq-frame ' + (lightboxState.seqIsDark ? 'dark' : 'light') + '" id="lbSeqFrame"></div>'
+      + '<div class="lb-seq-source-panel hidden" id="lbSeqSourcePanel">'
+        + '<pre class="lb-seq-source-pre"><code>' + escapeHtml(rawSrc) + '</code></pre>'
+      + '</div>'
+    + '</div>'
+    + '<div class="lightbox-bar" id="lbBar">'
+      + '<div class="lb-meta">'
+        + '<span class="lb-name">' + escapeHtml(metaText) + '</span>'
+        + '<span class="lb-dim tabular">' + Math.round(layout.width) + '×' + Math.round(layout.height) + '</span>'
+      + '</div>'
+      + '<div class="lb-zoom-group" id="lbSeqZoomGroup">'
+        + '<button type="button" class="lb-btn" id="lbZoomOut" title="缩小 (-)">−</button>'
+        + '<button type="button" class="lb-btn lb-pct" id="lbZoomPct" title="适应屏幕 (0)">100%</button>'
+        + '<button type="button" class="lb-btn" id="lbZoomIn" title="放大 (+)">+</button>'
+        + '<button type="button" class="lb-btn" id="lbZoomActual" title="1:1 原始尺寸 / 适应屏幕 (1)">1:1</button>'
+      + '</div>'
+      + '<div class="lb-actions">'
+        + '<button type="button" class="lb-btn" id="lbSeqTheme">' + (lightboxState.seqIsDark ? '浅色底' : '深色底') + '</button>'
+        + '<button type="button" class="lb-btn" id="lbSeqView" title="在矢量图与源码之间切换">源码</button>'
+        + '<button type="button" class="lb-btn" id="lbSeqCopy">复制源码</button>'
+        + '<button type="button" class="lb-btn" id="lbSeqDlSvg">下载 SVG</button>'
+        + '<button type="button" class="lb-btn" id="lbSeqDlPng">下载 PNG</button>'
+        + '<button type="button" class="lb-btn primary" id="btnCloseLightbox">关闭</button>'
+      + '</div>'
+    + '</div>';
+
+  lightboxRoot.classList.remove('hidden');
+  bindLightboxFocusTrap();
+  lightboxRoot.setAttribute('aria-label', '时序图全屏预览');
+  updateSequenceLightboxSvg();
+
+  const stage = lightboxRoot.querySelector('#lbStage');
+  const frame = lightboxRoot.querySelector('#lbSeqFrame');
+  const srcPanel = lightboxRoot.querySelector('#lbSeqSourcePanel');
+  const zoomGroup = lightboxRoot.querySelector('#lbSeqZoomGroup');
+  const viewBtn = lightboxRoot.querySelector('#lbSeqView');
+  const themeBtn = lightboxRoot.querySelector('#lbSeqTheme');
+  const copyBtn = lightboxRoot.querySelector('#lbSeqCopy');
+  const dlSvgBtn = lightboxRoot.querySelector('#lbSeqDlSvg');
+  const dlPngBtn = lightboxRoot.querySelector('#lbSeqDlPng');
+
+  computeLightboxFitSize();
+  applyLightboxTransform();
+
+  lightboxRoot.querySelector('#lbCloseTop').onclick = () => closeLightbox();
+  lightboxRoot.querySelector('#btnCloseLightbox').onclick = () => closeLightbox();
+  lightboxRoot.querySelector('#lbZoomOut').onclick = () => zoomLightboxBy(1 / 1.18);
+  lightboxRoot.querySelector('#lbZoomIn').onclick = () => zoomLightboxBy(1.18);
+  lightboxRoot.querySelector('#lbZoomPct').onclick = resetLightboxTransform;
+  lightboxRoot.querySelector('#lbZoomActual').onclick = toggleLightboxActualSize;
+
+  if (themeBtn) {
+    themeBtn.onclick = () => {
+      lightboxState.seqIsDark = !lightboxState.seqIsDark;
+      lightboxState.seqThemeManual = true;
+      updateSequenceLightboxSvg();
+    };
+  }
+  if (viewBtn) {
+    viewBtn.onclick = () => {
+      const nextSrc = lightboxState.seqView !== 'source';
+      lightboxState.seqView = nextSrc ? 'source' : 'diagram';
+      if (frame) frame.classList.toggle('hidden', nextSrc);
+      if (srcPanel) srcPanel.classList.toggle('hidden', !nextSrc);
+      if (zoomGroup) zoomGroup.classList.toggle('hidden', nextSrc);
+      viewBtn.textContent = nextSrc ? '图表' : '源码';
+      viewBtn.classList.toggle('active', nextSrc);
+      if (!nextSrc) {
+        computeLightboxFitSize();
+        applyLightboxTransform();
+      }
+    };
+  }
+  if (copyBtn) {
+    copyBtn.onclick = () => copyText(lightboxState.seqSource, '已复制时序图源码', copyBtn);
+  }
+  if (dlSvgBtn) {
+    dlSvgBtn.onclick = () => {
+      const blob = exportSequenceSvgBlob(lightboxState.seqDiagram, { isDark: lightboxState.seqIsDark });
+      if (!blob) {
+        showToast('导出 SVG 失败');
+        return;
+      }
+      downloadSequenceBlob(blob, 'iflyterm-sequence-' + (lightboxState.seqIsDark ? 'dark' : 'light') + '.svg');
+      showToast('已下载 SVG 时序图');
+    };
+  }
+  if (dlPngBtn) {
+    dlPngBtn.onclick = async () => {
+      if (lightboxState.seqExportBusy) return;
+      lightboxState.seqExportBusy = true;
+      dlPngBtn.disabled = true;
+      const origTxt = dlPngBtn.textContent;
+      dlPngBtn.textContent = '导出中...';
+      try {
+        const blob = await exportSequencePngBlob(lightboxState.seqDiagram, { isDark: lightboxState.seqIsDark, scale: 2 });
+        if (!blob) throw new Error('画布渲染失败');
+        downloadSequenceBlob(blob, 'iflyterm-sequence-' + (lightboxState.seqIsDark ? 'dark' : 'light') + '@2x.png');
+        showToast('已下载 2x 高清 PNG');
+      } catch (err) {
+        showToast('导出 PNG 失败：' + ((err && err.message) || '未知错误'));
+      } finally {
+        lightboxState.seqExportBusy = false;
+        if (dlPngBtn.isConnected) {
+          dlPngBtn.disabled = false;
+          dlPngBtn.textContent = origTxt;
+        }
+      }
+    };
+  }
+
+  // Wheel zoom around cursor (0.25x ~ 6.0x)
+  stage.addEventListener('wheel', e => {
+    if (!lightboxState.open || lightboxState.kind !== 'sequence' || lightboxState.seqView !== 'diagram') return;
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.18 : (1 / 1.18);
+    zoomLightboxBy(factor, e.clientX, e.clientY);
+  }, { passive: false });
+
+  // Double-click toggles Fit <-> 1:1 (or 2.0x for smaller diagrams) around click pivot
+  frame.addEventListener('dblclick', e => {
+    e.stopPropagation();
+    if (lightboxState.scale > 1.05) {
+      resetLightboxTransform();
+    } else {
+      const actual = (lightboxState.natW > 0 && lightboxState.fitW > 0)
+        ? (lightboxState.natW / lightboxState.fitW)
+        : 2.0;
+      const target = actual > 1.35 ? actual : 2.0;
+      setLightboxZoom(Math.min(getLightboxMaxScale(), target), e.clientX, e.clientY);
+    }
+  });
+
+  // Pointer drag panning (defer setPointerCapture until 4px move to protect dblclick)
+  stage.addEventListener('pointerdown', e => {
+    if (e.button !== 0 || lightboxState.seqView !== 'diagram') return;
+    if (e.target !== stage && !frame.contains(e.target)) return;
+    lightboxState.dragging = true;
+    lightboxState.dragMoved = false;
+    lightboxState.dragDownOnStage = (e.target === stage);
+    lightboxState.dragStartX = e.clientX;
+    lightboxState.dragStartY = e.clientY;
+    lightboxState.dragBaseTx = lightboxState.tx;
+    lightboxState.dragBaseTy = lightboxState.ty;
+    applyLightboxTransform();
+  });
+  stage.addEventListener('pointermove', e => {
+    if (!lightboxState.dragging) return;
+    const dx = e.clientX - lightboxState.dragStartX;
+    const dy = e.clientY - lightboxState.dragStartY;
+    if (!lightboxState.dragMoved && (Math.abs(dx) > 4 || Math.abs(dy) > 4)) {
+      lightboxState.dragMoved = true;
+      try { stage.setPointerCapture(e.pointerId); } catch {}
+    }
+    if (lightboxState.scale > 1.01) {
+      lightboxState.tx = lightboxState.dragBaseTx + dx;
+      lightboxState.ty = lightboxState.dragBaseTy + dy;
+      applyLightboxTransform();
+    }
+  });
+  const endSeqDrag = e => {
+    if (!lightboxState.dragging) return;
+    const wasMoved = lightboxState.dragMoved;
+    const downOnStage = lightboxState.dragDownOnStage;
+    lightboxState.dragging = false;
+    lightboxState.dragDownOnStage = false;
+    try { stage.releasePointerCapture(e.pointerId); } catch {}
+    applyLightboxTransform();
+    if (!wasMoved && downOnStage && lightboxState.scale <= 1.01) {
+      closeLightbox();
+    }
+  };
+  stage.addEventListener('pointerup', endSeqDrag);
+  stage.addEventListener('pointercancel', endSeqDrag);
 }
 
 function isAStudioUiAvailable() {
@@ -8868,6 +9181,7 @@ function openSettingsModal() {
           store.prefs.theme = btn.dataset.themeV;
           persistPrefs(store);
           applyTheme(store.prefs.theme);
+          refreshSequenceCardsTheme();
           $('setThemeRow').querySelectorAll('.chip-btn').forEach(x => x.classList.toggle('active', x === btn));
         };
       });
@@ -8981,7 +9295,7 @@ function openSettingsModal() {
 const MAX_SEARCH_MARKS = 1500;
 const MAX_SEARCH_AUTO_EXPAND_TOOLS = 25;
 const MAX_SEARCH_AUTO_EXPAND_FULL_OUT = 10;
-const SEARCH_SKIP_SELECTOR = 'script, style, textarea, input, mark, .msg-footer-bar, .tool-group-footer, .thinking-actions, .load-more-row, .time-divider, .thinking-toggle, .tool-group-header, .md-code-head, .md-table-head, .file-card-actions, .opt-status, button.mini-btn';
+const SEARCH_SKIP_SELECTOR = 'script, style, textarea, input, mark, svg, .md-seq-header, .md-seq-expand-bar, .msg-footer-bar, .tool-group-footer, .thinking-actions, .load-more-row, .time-divider, .thinking-toggle, .tool-group-header, .md-code-head, .md-table-head, .file-card-actions, .opt-status, button.mini-btn';
 
 let activeSearchTerms = [];
 let activeSearchMarks = [];
@@ -10445,6 +10759,62 @@ chatMessages.onclick = async e => {
     return;
   }
 
+  const seqTabBtn = e.target.closest('.md-seq-tab[data-seq-tab]');
+  if (seqTabBtn) {
+    const card = seqTabBtn.closest('.md-seq-card');
+    const target = seqTabBtn.getAttribute('data-seq-tab');
+    if (card && target) {
+      card.setAttribute('data-seq-view', target);
+      card.querySelectorAll('.md-seq-tab[data-seq-tab]').forEach(b => {
+        const act = b === seqTabBtn;
+        b.classList.toggle('active', act);
+        b.setAttribute('aria-selected', act ? 'true' : 'false');
+      });
+      const stageEl = card.querySelector('.md-seq-stage');
+      const srcWrap = card.querySelector('.md-seq-source-wrap');
+      if (stageEl) stageEl.hidden = target !== 'diagram';
+      if (srcWrap) srcWrap.hidden = target !== 'source';
+      if (target === 'diagram') {
+        const vp = card.querySelector('.md-seq-viewport');
+        if (vp) syncSequenceScrollShadows(vp);
+      }
+    }
+    return;
+  }
+
+  const seqCopyBtn = e.target.closest('.md-seq-copy-btn');
+  if (seqCopyBtn) {
+    const card = seqCopyBtn.closest('.md-seq-card');
+    const src = card ? (card.getAttribute('data-mermaid-src') || '') : '';
+    if (src) copyText(src, '已复制时序图源码', seqCopyBtn);
+    return;
+  }
+
+  const seqExpandBtn = e.target.closest('.md-seq-expand-bar');
+  if (seqExpandBtn) {
+    const card = seqExpandBtn.closest('.md-seq-card');
+    const vp = card && card.querySelector('.md-seq-viewport');
+    if (card && vp) {
+      const expanded = seqExpandBtn.getAttribute('data-seq-expanded') === 'true';
+      const next = !expanded;
+      const steps = card.getAttribute('data-seq-steps') || '';
+      seqExpandBtn.setAttribute('data-seq-expanded', next ? 'true' : 'false');
+      card.classList.toggle('is-collapsed', !next);
+      vp.style.maxHeight = next ? 'none' : '460px';
+      seqExpandBtn.textContent = next ? '收起 ▴\uFE0E' : ('展开完整时序图（共 ' + steps + ' 步） ▾\uFE0E');
+      syncSequenceScrollShadows(vp);
+    }
+    return;
+  }
+
+  const seqFsBtn = e.target.closest('.md-seq-fullscreen-btn');
+  if (seqFsBtn) {
+    const card = seqFsBtn.closest('.md-seq-card');
+    const src = card ? (card.getAttribute('data-mermaid-src') || '') : '';
+    if (src) openSequenceLightbox(src, seqFsBtn);
+    return;
+  }
+
   const btn = e.target.closest('[data-act]');
   if (!btn) return;
   const act = btn.dataset.act;
@@ -11583,11 +11953,13 @@ window.addEventListener('keydown', e => {
       else lightboxRoot.focus();
       return;
     }
-    if (e.key === 'ArrowLeft') { e.preventDefault(); stepLightbox(-1); return; }
-    if (e.key === 'ArrowRight') { e.preventDefault(); stepLightbox(1); return; }
-    if (e.key === '+' || e.key === '=') { e.preventDefault(); zoomLightboxBy(1.25); return; }
-    if (e.key === '-' || e.key === '_') { e.preventDefault(); zoomLightboxBy(0.8); return; }
+    if (lightboxState.kind === 'sequence' && lightboxState.seqView === 'source') return;
+    if (e.key === 'ArrowLeft' && lightboxState.kind !== 'sequence') { e.preventDefault(); stepLightbox(-1); return; }
+    if (e.key === 'ArrowRight' && lightboxState.kind !== 'sequence') { e.preventDefault(); stepLightbox(1); return; }
+    if (e.key === '+' || e.key === '=') { e.preventDefault(); zoomLightboxBy(1.18); return; }
+    if (e.key === '-' || e.key === '_') { e.preventDefault(); zoomLightboxBy(1 / 1.18); return; }
     if (e.key === '0') { e.preventDefault(); resetLightboxTransform(); return; }
+    if (e.key === '1') { e.preventDefault(); toggleLightboxActualSize(); return; }
     return;
   }
   if (e.key === 'Escape') {
@@ -11642,9 +12014,26 @@ window.addEventListener('keydown', e => {
 // React to system dark mode change when theme === 'system'
 if (window.matchMedia) {
   window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
-    if (store.prefs.theme === 'system') applyTheme('system');
+    if (store.prefs.theme === 'system') {
+      applyTheme('system');
+      refreshSequenceCardsTheme();
+    }
   });
 }
+
+// Dynamic scroll shadows for inline sequenceDiagram viewports (captured scroll + resize)
+if (chatMessages) {
+  chatMessages.addEventListener('scroll', e => {
+    if (e.target && e.target.classList && e.target.classList.contains('md-seq-viewport')) {
+      syncSequenceScrollShadows(e.target);
+    }
+  }, { capture: true, passive: true });
+}
+let seqShadowResizeTimer = null;
+window.addEventListener('resize', () => {
+  if (seqShadowResizeTimer) clearTimeout(seqShadowResizeTimer);
+  seqShadowResizeTimer = setTimeout(syncAllSequenceCards, 120);
+});
 
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {

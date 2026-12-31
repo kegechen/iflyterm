@@ -1,6 +1,8 @@
 // Zero-dependency XSS-safe Markdown renderer & content extractors for iFlyTerm Web Chat.
 // Pure module (no DOM required) so it can be unit-tested directly under Node.js.
 
+import { isSequenceDiagramBlock, renderSequenceCardHtml } from './sequence_diagram.js';
+
 export function escapeHtml(str) {
   return String(str == null ? '' : str)
     .replace(/&/g, '&amp;')
@@ -911,15 +913,23 @@ const MARKDOWN_CACHE_LIMIT = 300;
 const MARKDOWN_CACHE_MAX_LEN = 65536;
 const markdownCache = new Map();
 
-export function renderMarkdown(raw) {
+function isCurrentDocDark() {
+  return typeof document !== 'undefined'
+    && document.documentElement
+    && document.documentElement.getAttribute('data-theme') === 'dark';
+}
+
+export function renderMarkdown(raw, options = {}) {
   const src = String(raw || '').replace(/\r\n/g, '\n');
   if (!src.trim()) return '';
+  const isDark = options && options.isDark !== undefined ? Boolean(options.isDark) : isCurrentDocDark();
+  const cacheKey = (isDark ? 'D:' : 'L:') + src;
   const cacheable = src.length <= MARKDOWN_CACHE_MAX_LEN;
-  if (cacheable && markdownCache.has(src)) {
-    const cached = markdownCache.get(src);
+  if (cacheable && markdownCache.has(cacheKey)) {
+    const cached = markdownCache.get(cacheKey);
     // Refresh LRU order
-    markdownCache.delete(src);
-    markdownCache.set(src, cached);
+    markdownCache.delete(cacheKey);
+    markdownCache.set(cacheKey, cached);
     return cached;
   }
   const lines = src.split('\n');
@@ -936,17 +946,24 @@ export function renderMarkdown(raw) {
       const fenceLen = fenceMatch[1].length;
       const lang = fenceMatch[2] || '';
       const codeLines = [];
+      let closed = false;
       i++;
       while (i < lines.length) {
         const closeMatch = new RegExp('^\\s*' + fenceChar + '{' + fenceLen + ',}\\s*$');
         if (closeMatch.test(lines[i])) {
+          closed = true;
           i++;
           break;
         }
         codeLines.push(lines[i]);
         i++;
       }
-      out.push(renderCodeCard(lang, codeLines.join('\n')));
+      const codeText = codeLines.join('\n');
+      if (isSequenceDiagramBlock(lang, codeText)) {
+        out.push(renderSequenceCardHtml(codeText, { closed, isDark }));
+      } else {
+        out.push(renderCodeCard(lang, codeText));
+      }
       continue;
     }
 
@@ -1034,7 +1051,7 @@ export function renderMarkdown(raw) {
       const oldestKey = markdownCache.keys().next().value;
       if (oldestKey !== undefined) markdownCache.delete(oldestKey);
     }
-    markdownCache.set(src, html);
+    markdownCache.set(cacheKey, html);
   }
   return html;
 }
@@ -1063,6 +1080,11 @@ export function highlightSearchHtml(rawText, query) {
 // Complete UI chrome / noise selector stripped before serializing a DOM selection into Markdown.
 export const SELECTION_NOISE_SELECTOR = [
   '.md-code-header',
+  '.md-seq-header',
+  '.md-seq-expand-bar',
+  '.md-seq-fade-mask',
+  '.md-seq-shadow-left',
+  '.md-seq-shadow-right',
   '.md-table-bar',
   '.msg-footer-bar',
   '.msg-time',
@@ -1468,6 +1490,14 @@ function serializeBlockNodes(container, opts) {
     }
     flushBareLis();
 
+    if (hasClass(node, 'md-seq-card')) {
+      flushInline();
+      const rawSrc = (typeof node.getAttribute === 'function' ? node.getAttribute('data-mermaid-src') : '') || '';
+      const codeEl = typeof node.querySelector === 'function' ? node.querySelector('.md-seq-source-wrap code, pre code') : null;
+      const codeTxt = rawSrc || (codeEl ? String(codeEl.textContent || '') : '');
+      if (codeTxt.trim().length > 0) blocks.push(wrapFencedCode(codeTxt, 'mermaid'));
+      continue;
+    }
     if (hasClass(node, 'md-code-card')) {
       flushInline();
       const lang = readCodeCardLang(node) || fallbackCodeLang;
@@ -1672,6 +1702,18 @@ export function extractSelectionMarkdown(range, rootEl) {
   }
 
   // 1. Inspect ORIGINAL DOM context BEFORE cloning contents.
+  const startSeqCard = closestEl(range.startContainer, '.md-seq-card', rootEl);
+  const endSeqCard = closestEl(range.endContainer, '.md-seq-card', rootEl);
+  if (startSeqCard && startSeqCard === endSeqCard) {
+    const startSeqCode = closestEl(range.startContainer, '.md-seq-source-wrap code', rootEl);
+    const endSeqCode = closestEl(range.endContainer, '.md-seq-source-wrap code', rootEl);
+    if (startSeqCode && startSeqCode === endSeqCode) {
+      return wrapFencedCode(fallbackRaw, 'mermaid');
+    }
+    const rawSrc = (typeof startSeqCard.getAttribute === 'function' ? startSeqCard.getAttribute('data-mermaid-src') : '') || '';
+    if (rawSrc.trim()) return wrapFencedCode(rawSrc, 'mermaid');
+  }
+
   const startCodeEl = closestEl(range.startContainer, '.md-code-card pre code', rootEl);
   const endCodeEl = closestEl(range.endContainer, '.md-code-card pre code', rootEl);
   if (startCodeEl && startCodeEl === endCodeEl) {

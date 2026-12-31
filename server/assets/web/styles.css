@@ -4267,6 +4267,26 @@ input[type="search"]::-webkit-search-decoration {
 .lb-btn.primary:hover { filter: brightness(1.08); }
 @media (max-width: 767px) {
   .lightbox-stage { padding: 14px 10px 8px; }
+  .lightbox-bar {
+    padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
+  }
+  .lb-actions,
+  .lb-zoom-group {
+    flex-wrap: wrap;
+    width: 100%;
+    justify-content: flex-start;
+  }
+  .lightbox-bar .lb-btn {
+    min-height: 44px;
+    min-width: 44px;
+    padding: 8px 10px;
+  }
+  .lb-close-top {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
   .lb-nav { width: 38px; height: 52px; font-size: 26px; }
   .lb-prev { left: 8px; }
   .lb-next { right: 8px; }
@@ -8091,6 +8111,319 @@ span.alias-pill:active { transform: none; }
   .remote-web-logout-btn,
   .remote-offline-retry-btn,
   .remote-expired-btn {
+    min-height: 44px;
+  }
+}
+
+/* ============================================================================
+ * Native sequenceDiagram Inline Card, Fullscreen Lightbox & Share Preview (§2-4)
+ * ============================================================================ */
+
+.md-seq-card {
+  margin: 10px 0;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+.md-seq-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 36px;
+  padding: 5px 10px;
+  background: var(--bg-code-header);
+  border-bottom: 1px solid var(--border-subtle);
+  user-select: none;
+}
+.md-seq-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+  font-size: 12px;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.md-seq-icon {
+  flex-shrink: 0;
+  color: var(--accent-blue-text);
+}
+.md-seq-meta-full,
+.md-seq-meta-compact {
+  color: var(--text-muted);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+.md-seq-meta-compact { display: none; }
+@media (max-width: 480px) {
+  .md-seq-meta-full { display: none; }
+  .md-seq-meta-compact { display: inline; }
+}
+.md-seq-pulse-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent-blue);
+  flex-shrink: 0;
+  animation: skelPulse 1.2s ease-in-out infinite;
+}
+.md-seq-fallback-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+  background: var(--bg-badge);
+  border: 1px solid var(--border-subtle);
+  white-space: nowrap;
+}
+.md-seq-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.md-seq-tabs {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+}
+.md-seq-tab {
+  min-height: 22px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.md-seq-tab.active {
+  background: var(--bg-surface);
+  color: var(--accent-blue-text);
+  box-shadow: var(--shadow-sm);
+}
+.md-seq-tab:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.md-seq-tab:focus-visible,
+.md-seq-copy-btn:focus-visible,
+.md-seq-fullscreen-btn:focus-visible,
+.md-seq-expand-bar:focus-visible {
+  outline: 2px solid var(--accent-blue-text);
+  outline-offset: 1px;
+}
+.md-seq-fullscreen-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 7px;
+}
+.md-seq-stage {
+  position: relative;
+  background: #FAFCFF;
+}
+[data-theme="dark"] .md-seq-stage {
+  background: #0E1525;
+}
+.md-seq-viewport {
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+}
+.md-seq-svg-host {
+  display: flex;
+  justify-content: flex-start;
+  min-width: 100%;
+}
+.md-seq-svg-host > svg {
+  display: block;
+  flex-shrink: 0;
+  margin: 0 auto;
+}
+.md-seq-shadow-left,
+.md-seq-shadow-right {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 22px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.16s ease;
+  z-index: 2;
+}
+.md-seq-shadow-left {
+  left: 0;
+  background: linear-gradient(to right, rgba(15, 23, 42, 0.08), transparent);
+}
+.md-seq-shadow-right {
+  right: 0;
+  background: linear-gradient(to left, rgba(15, 23, 42, 0.08), transparent);
+}
+[data-theme="dark"] .md-seq-shadow-left {
+  background: linear-gradient(to right, rgba(0, 0, 0, 0.36), transparent);
+}
+[data-theme="dark"] .md-seq-shadow-right {
+  background: linear-gradient(to left, rgba(0, 0, 0, 0.36), transparent);
+}
+.md-seq-shadow-left.visible,
+.md-seq-shadow-right.visible {
+  opacity: 1;
+}
+.md-seq-stage:has(.md-seq-expand-bar) .md-seq-shadow-left,
+.md-seq-stage:has(.md-seq-expand-bar) .md-seq-shadow-right,
+.md-seq-card.is-collapsed .md-seq-shadow-left,
+.md-seq-card.is-collapsed .md-seq-shadow-right {
+  bottom: 34px;
+}
+.md-seq-fade-mask {
+  display: none;
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 34px;
+  height: 44px;
+  pointer-events: none;
+  background: linear-gradient(to bottom, transparent, #FAFCFF);
+  z-index: 3;
+}
+[data-theme="dark"] .md-seq-fade-mask {
+  background: linear-gradient(to bottom, transparent, #0E1525);
+}
+.md-seq-card.is-collapsed .md-seq-fade-mask {
+  display: block;
+}
+.md-seq-expand-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 12px;
+  border: none;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-code-header);
+  color: var(--accent-blue-text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.md-seq-expand-bar:hover {
+  background: var(--bg-card-hover);
+}
+.md-seq-source-wrap {
+  background: var(--bg-code-block);
+  overflow-x: auto;
+}
+.md-seq-code {
+  margin: 0;
+  padding: 12px 14px;
+  font-family: "Cascadia Mono", Consolas, ui-monospace, monospace;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-code-block);
+  white-space: pre;
+}
+
+/* Fullscreen Lightbox Sequence Diagram Mode (§4.1) */
+.lb-seq-stage {
+  cursor: default;
+}
+.lb-seq-stage.zoomed { cursor: grab; }
+.lb-seq-stage.dragging { cursor: grabbing; }
+.lb-seq-frame {
+  border-radius: 14px;
+  overflow: hidden;
+  user-select: none;
+  box-shadow: var(--shadow-md);
+  flex-shrink: 0;
+}
+.lb-seq-frame.light {
+  background: #FAFCFF;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+}
+.lb-seq-frame.dark {
+  background: #0E1525;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+}
+.lb-seq-frame > svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.lb-seq-source-panel {
+  width: min(860px, 92vw);
+  max-height: 76vh;
+  overflow: auto;
+  border-radius: 12px;
+  background: var(--bg-code-block);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-md);
+}
+.lb-seq-source-pre {
+  margin: 0;
+  padding: 16px 18px;
+  font-family: "Cascadia Mono", Consolas, ui-monospace, monospace;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-code-block);
+  white-space: pre;
+}
+
+/* Share Studio Visual Block Editor pure sequenceDiagram preview (§4.3) */
+.share-seq-preview {
+  border-radius: 8px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+.share-seq-preview.is-collapsed {
+  max-height: 185px;
+}
+.share-seq-preview > svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+}
+
+@media (max-width: 767px) {
+  .md-seq-header {
+    min-height: 44px;
+    padding: 6px 10px;
+  }
+  .md-seq-tab,
+  .md-seq-copy-btn,
+  .md-seq-fullscreen-btn {
+    min-height: 36px;
+  }
+  .md-seq-expand-bar {
+    min-height: 44px;
+  }
+  .md-seq-fade-mask,
+  .md-seq-stage:has(.md-seq-expand-bar) .md-seq-shadow-left,
+  .md-seq-stage:has(.md-seq-expand-bar) .md-seq-shadow-right,
+  .md-seq-card.is-collapsed .md-seq-shadow-left,
+  .md-seq-card.is-collapsed .md-seq-shadow-right {
+    bottom: 44px;
+  }
+  .md-seq-fullscreen-btn {
+    min-width: 44px;
     min-height: 44px;
   }
 }

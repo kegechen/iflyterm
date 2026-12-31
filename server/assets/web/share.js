@@ -8,6 +8,14 @@ import {
   parsePipeRow,
   isTableSeparatorLine
 } from './markdown.js';
+import {
+  isSequenceDiagramBlock,
+  parseSequenceDiagram,
+  layoutSequenceDiagram,
+  renderSequenceDiagramSvg,
+  computeShareLayout,
+  drawSequenceDiagramToCanvas
+} from './sequence_diagram.js';
 
 export const OFFICIAL_WEBSITE_URL = 'https://term.ifly.qzz.io/';
 const OFFICIAL_WEBSITE_DISPLAY = 'term.ifly.qzz.io';
@@ -1378,6 +1386,80 @@ function buildCardLayout(ctx, payload, options, palette) {
         y += boxH + 10;
         markCut(y);
       } else if (b.type === 'code') {
+        // Pure-mode native sequenceDiagram rendering (zero chrome + 452u adaptive scaling + row-level safeCuts)
+        if (isSequenceDiagramBlock(b.lang, b.code)) {
+          const innerPadX = 8;
+          const innerPadY = 8;
+          const seqTargetW = Math.max(200, contentW - innerPadX * 2);
+          const shareSeq = computeShareLayout(b.code, {
+            targetWidth: seqTargetW,
+            showCaption: true,
+            measureText: (txt, fs, bold) => {
+              ctx.font = (bold ? '600 ' : '400 ') + fs + 'px ' + FONT_SANS;
+              return ctx.measureText(txt).width;
+            }
+          });
+          if (shareSeq.ok) {
+            const top = y;
+            const boxH = innerPadY * 2 + shareSeq.totalHeight;
+            const offsetX = contentX + innerPadX + Math.max(0, (seqTargetW - shareSeq.diagramWidth) / 2);
+            const diagramTopY = top + innerPadY + shareSeq.captionH;
+
+            ops.push({
+              yTop: top,
+              yBottom: top + boxH,
+              draw(c) {
+                fillRoundRect(c, contentX, top, contentW, boxH, 10);
+                c.fillStyle = palette.isDark ? '#0E1525' : '#FAFCFF';
+                c.fill();
+                c.strokeStyle = palette.codeBorder;
+                c.lineWidth = 1;
+                c.stroke();
+
+                c.save();
+                fillRoundRect(c, contentX, top, contentW, boxH, 10);
+                c.clip();
+
+                if (shareSeq.captionH > 0) {
+                  c.font = '600 9.5px ' + FONT_MONO;
+                  c.fillStyle = palette.mutedText;
+                  c.textBaseline = 'middle';
+                  c.fillText(shareSeq.captionText, contentX + innerPadX + 2, top + innerPadY + shareSeq.captionH * 0.5);
+                }
+
+                drawSequenceDiagramToCanvas(c, shareSeq.layout, {
+                  isDark: palette.isDark,
+                  shareMode: true,
+                  scale: shareSeq.scale,
+                  x: offsetX,
+                  y: diagramTopY
+                });
+
+                if (shareSeq.showScaleHint && shareSeq.hintH > 0) {
+                  c.font = '400 9.5px ' + FONT_SANS;
+                  c.fillStyle = palette.mutedText;
+                  c.textBaseline = 'middle';
+                  c.textAlign = 'center';
+                  c.fillText(
+                    shareSeq.scaleHintText,
+                    contentX + contentW * 0.5,
+                    diagramTopY + shareSeq.diagramHeight + shareSeq.hintH * 0.5
+                  );
+                  c.textAlign = 'left';
+                }
+                c.restore();
+              }
+            });
+
+            for (const cutY of shareSeq.safeCuts) {
+              markCut(top + innerPadY + cutY);
+            }
+            y += boxH + 12;
+            markCut(y);
+            continue;
+          }
+        }
+
         // Truncate overly long code ONLY during Canvas card painting (never during parsing / .md export).
         let displayCode = String(b.code || '');
         if (displayCode.length > MAX_CODE_CHARS) {
@@ -1895,6 +1977,24 @@ function describeBlockMeta(blk) {
   }
   if (blk.type === 'code') {
     const codeLines = String(blk.code || '').split('\n').length;
+    if (isSequenceDiagramBlock(blk.lang, blk.code)) {
+      const parsed = parseSequenceDiagram(blk.code, { closed: true });
+      if (parsed.ok) {
+        const lay = layoutSequenceDiagram(parsed.diagram);
+        return {
+          label: '时序图 · ' + parsed.diagram.stepCount + ' 步',
+          lineCount: codeLines,
+          collapsible: lay.height > 185,
+          isSequenceDiagram: true
+        };
+      }
+      return {
+        label: '时序图（源码）',
+        lineCount: codeLines,
+        collapsible: codeLines > BLOCK_COLLAPSE_CODE_LINES || (blk.code || '').length > BLOCK_COLLAPSE_CHARS,
+        isSequenceDiagram: true
+      };
+    }
     return {
       label: '代码' + (blk.lang ? (' · ' + blk.lang) : ''),
       lineCount: codeLines,
@@ -2502,6 +2602,19 @@ export function openShareModal({
             + '</label>';
         }).join('');
         bodyHtml = '<div class="share-block-list-wrap' + (isCollapsed ? ' is-collapsed' : '') + '">' + itemsHtml + '</div>';
+      } else if (blk.type === 'code' && isSequenceDiagramBlock(blk.lang, blk.code)) {
+        const parsedSeq = parseSequenceDiagram(blk.code, { closed: true });
+        if (parsedSeq.ok) {
+          const lay = layoutSequenceDiagram(parsedSeq.diagram);
+          const svg = renderSequenceDiagramSvg(lay, { isDark: state.theme === 'dark' });
+          bodyHtml = '<div class="share-seq-preview' + (isCollapsed ? ' is-collapsed' : '') + '">'
+            + svg
+            + '</div>';
+        } else {
+          bodyHtml = '<div class="share-block-md md-content' + (isCollapsed ? ' is-collapsed' : '') + '">'
+            + '<pre class="md-seq-code"><code>' + escapeHtml(blk.code || '') + '</code></pre>'
+            + '</div>';
+        }
       } else {
         // P2-2: Render Setext headings using ATX syntax in preview so they visually match H1/H2,
         // while keeping rawMarkdown untouched for lossless export.
@@ -3243,6 +3356,9 @@ export function openShareModal({
         state.theme = btn.dataset.stheme;
         writeLS(LS_SHARE_THEME, state.theme);
         themeRow.querySelectorAll('[data-stheme]').forEach(b => b.classList.toggle('active', b === btn));
+        if (!isSessionMode && !state.editingBlockId) {
+          renderBlocksList();
+        }
         scheduleRender(true);
       };
     });

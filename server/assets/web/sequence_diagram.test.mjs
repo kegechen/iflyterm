@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { renderMarkdown, SELECTION_NOISE_SELECTOR } from './markdown.js';
 
 import {
   SEQ_LIMITS,
@@ -398,4 +399,37 @@ test('theme tokens match 12-color Morandi spec in both Light and Dark themes', (
   assert.equal(SEQ_THEME_DARK.canvasBg, '#0E1525');
   assert.equal(SEQ_THEME_LIGHT.autonumberBg, '#2563EB');
   assert.equal(SEQ_THEME_DARK.autonumberBg, '#60A5FA');
+});
+
+test('Stage 2A markdown integration: closed SVG, streaming fallback, error fallback, theme cache isolation & selection noise', () => {
+  const closedMd = '```mermaid\nsequenceDiagram\n  A->>B: Hello\n  B-->>A: World\n```';
+  const lightHtml = renderMarkdown(closedMd, { isDark: false });
+  const darkHtml = renderMarkdown(closedMd, { isDark: true });
+  assert.ok(lightHtml.includes('class="md-seq-card"'));
+  assert.ok(lightHtml.includes('data-seq-state="ready"'));
+  assert.ok(lightHtml.includes('<svg '));
+  assert.ok(lightHtml.includes('#FAFCFF'));
+  assert.ok(darkHtml.includes('#0E1525'));
+  assert.notEqual(lightHtml, darkHtml);
+
+  // Streaming unclosed fence degrades silently without red error
+  const streamingMd = '```mermaid\nsequenceDiagram\n  A->>B: Partial';
+  const streamHtml = renderMarkdown(streamingMd, { isDark: false });
+  assert.ok(streamHtml.includes('data-seq-state="streaming"'));
+  assert.ok(streamHtml.includes('生成时序图中…'));
+
+  // Invalid syntax degrades silently to source fallback
+  const badMd = '```mermaid\nsequenceDiagram\n  loop Broken\n```';
+  const badHtml = renderMarkdown(badMd, { isDark: false });
+  assert.ok(badHtml.includes('data-seq-state="fallback"'));
+  assert.ok(badHtml.includes('已回退源码'));
+
+  // Non-sequence mermaid remains regular md-code-card
+  const graphMd = '```mermaid\ngraph TD\n  A-->B\n```';
+  const graphHtml = renderMarkdown(graphMd, { isDark: false });
+  assert.ok(graphHtml.includes('class="md-code-card"'));
+
+  // Noise selector includes sequence header and expand bar
+  assert.ok(SELECTION_NOISE_SELECTOR.includes('.md-seq-header'));
+  assert.ok(SELECTION_NOISE_SELECTOR.includes('.md-seq-expand-bar'));
 });
