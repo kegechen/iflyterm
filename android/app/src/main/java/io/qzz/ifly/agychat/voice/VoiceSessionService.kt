@@ -363,11 +363,13 @@ class VoiceSessionService : Service() {
     private var initJob: Job? = null
     private var identitySyncJob: Job? = null
     private var ttsWorkerJob: Job? = null
+    @Volatile
     private var engine: VoicePluginEngine? = null
     @Volatile
     private var audioRecord: AudioRecord? = null
     private var aec: AcousticEchoCanceler? = null
     private var ns: NoiseSuppressor? = null
+    @Volatile
     private var audioThread: Thread? = null
     private val recording = AtomicBoolean(false)
     private val stopping = AtomicBoolean(false)
@@ -411,10 +413,14 @@ class VoiceSessionService : Service() {
     private val mutedReminderPlaying = AtomicBoolean(false)
 
     // Privacy-safe E2E performance tracking state (unused / zero-alloc when perfTraceEnabled == false)
-    // Audio-thread-owned utterance counters; cross-thread resets signal via utterancePerfResetPending.
+    // Utterance counters updated on audioThread and read under utteranceCommitLock on commit/flush.
+    @Volatile
     private var utteranceCaptureStartMono: Long = 0L
+    @Volatile
     private var utteranceCaptureEndMono: Long = 0L
+    @Volatile
     private var utteranceAsrStartMono: Long = 0L
+    @Volatile
     private var utteranceAsrCpuNs: Long = 0L
     private val utterancePerfResetPending = AtomicBoolean(false)
     private val activeTurnPerfRef = AtomicReference<VoiceTurnPerfTracker?>(null)
@@ -561,9 +567,18 @@ class VoiceSessionService : Service() {
     @Volatile
     private var focusTitle: String = ""
 
-    // EOU tracking accessed on audio thread
+    // EOU & utterance commit coordination:
+    // - utteranceCommitLock + utteranceEpoch serialize commit vs reset so no utterance double-commits.
+    // - pendingMuteFlushEpoch (-1L = none, >= 0L = target epoch) is a single atomic claim for mute-flush.
+    // - utteranceResetPending lets the main thread schedule async ASR/VAD reset on audioThread without JNI blocking.
+    private val utteranceCommitLock = Any()
+    private val utteranceEpoch = AtomicLong(0L)
+    private val pendingMuteFlushEpoch = AtomicLong(-1L)
+    private val utteranceResetPending = AtomicBoolean(false)
     @Volatile
     private var lastSpeechAtMs: Long = 0L
+
+    private fun hasPendingMuteFlush(): Boolean = pendingMuteFlushEpoch.get() >= 0L
     @Volatile
     private var bufferStartedAtMs: Long = 0L
     @Volatile
@@ -1085,27 +1100,93 @@ class VoiceSessionService : Service() {
     private fun handleTogglePause() {
         if (hangingUp.get() || stopping.get() || !_state.value.running) return
         lastVoiceActivityAtMs = System.currentTimeMillis()
-        // Decoupled uplink-only microphone mute: muting ONLY stops ASR/barge-in uplink,
-        // NEVER interrupts ongoing downlink TTS playback or prevents proactive announcements.
+        // Decoupled uplink-only microphone mute: muting ONLY stops new ASR/barge-in uplink,
+        // NEVER drops an already-spoken utterance waiting on EOU or interrupts downlink TTS playback.
         val nextMuted = !micMutedFlag
         if (nextMuted) {
-            micMutedFlag = true
             resetMutedSpeechReminderState(hideBanner = false)
             publishLiveMicLevel(0f)
             bargeInSpeechFrames = 0
-            engine?.resetUtterance()
+            val initialPhase = _state.value.phase
+            val canHaveUncommittedSpeech = initialPhase == Phase.LISTENING || initialPhase == Phase.BUFFERING_SEND
+            if (canHaveUncommittedSpeech && engine != null) {
+                val hasVisibleSpeech = latestPartial.isNotBlank() || lastSpeechAtMs > 0L
+                val epochNow = utteranceEpoch.get()
+                bufferStartedAtMs = 0L
+                forceSendRequested = false
+                // Arm pendingMuteFlushEpoch BEFORE setting micMutedFlag=true so push/announce idle gates
+                // never see (micMutedFlag==true && !hasPendingMuteFlush()) and preempt the spoken utterance.
+                utteranceResetPending.set(false)
+                pendingMuteFlushEpoch.set(epochNow)
+                micMutedFlag = true
+                var notifHint: String? = null
+                updateState { cur ->
+                    when (cur.phase) {
+                        Phase.LISTENING, Phase.BUFFERING_SEND -> {
+                            if (hasVisibleSpeech) {
+                                notifHint = "麦已静音 · 正在发送..."
+                                cur.copy(
+                                    micMuted = true,
+                                    mutedSpeechHintVisible = false,
+                                    micLevel = 0f,
+                                    commitBufferProgress = 0f,
+                                    statusHint = "麦已静音 · 正在识别并发送..."
+                                )
+                            } else {
+                                notifHint = "麦已静音 · 持续播报主会话新回复"
+                                cur.copy(
+                                    phase = Phase.LISTENING,
+                                    micMuted = true,
+                                    mutedSpeechHintVisible = false,
+                                    micLevel = 0f,
+                                    livePartialText = "",
+                                    commitBufferProgress = 0f,
+                                    statusHint = notifHint!!
+                                )
+                            }
+                        }
+                        Phase.THINKING -> {
+                            notifHint = "思考中（麦已静音）"
+                            cur.copy(micMuted = true, mutedSpeechHintVisible = false, micLevel = 0f, statusHint = notifHint!!)
+                        }
+                        Phase.SPEAKING -> {
+                            notifHint = "讲话中（麦已静音）"
+                            cur.copy(micMuted = true, mutedSpeechHintVisible = false, micLevel = 0f, statusHint = notifHint!!)
+                        }
+                        else -> cur.copy(micMuted = true, mutedSpeechHintVisible = false, micLevel = 0f)
+                    }
+                }
+                notifHint?.let { updateNotification(it) }
+                // Fallback if audioThread is not actively looping so a spoken utterance is never stranded.
+                if (audioThread?.isAlive != true || !recording.get()) {
+                    serviceScope.launch(Dispatchers.IO) {
+                        consumeMuteFlushIfPending(engine)
+                    }
+                }
+                return
+            }
+
+            pendingMuteFlushEpoch.set(-1L)
+            micMutedFlag = true
+            utteranceEpoch.incrementAndGet()
+            utteranceResetPending.set(true)
             resetUtterancePerfCounters()
             latestPartial = ""
+            lastSpeechAtMs = 0L
             bufferStartedAtMs = 0L
-            val curPhase = _state.value.phase
-            val nextPhase = if (curPhase == Phase.BUFFERING_SEND || curPhase == Phase.PAUSED) Phase.LISTENING else curPhase
-            val hint = when (nextPhase) {
-                Phase.SPEAKING -> "讲话中（麦已静音）"
-                Phase.THINKING -> "思考中（麦已静音）"
-                else -> "麦已静音 · 持续播报主会话新回复"
-            }
-            updateState {
-                it.copy(
+            forceSendRequested = false
+            var notifHint = "麦已静音 · 持续播报主会话新回复"
+            var settledListening = false
+            updateState { cur ->
+                val nextPhase = if (cur.phase == Phase.BUFFERING_SEND || cur.phase == Phase.PAUSED) Phase.LISTENING else cur.phase
+                settledListening = nextPhase == Phase.LISTENING
+                val hint = when (nextPhase) {
+                    Phase.SPEAKING -> "讲话中（麦已静音）"
+                    Phase.THINKING -> "思考中（麦已静音）"
+                    else -> "麦已静音 · 持续播报主会话新回复"
+                }
+                notifHint = hint
+                cur.copy(
                     phase = nextPhase,
                     micMuted = true,
                     mutedSpeechHintVisible = false,
@@ -1115,44 +1196,56 @@ class VoiceSessionService : Service() {
                     statusHint = hint
                 )
             }
-            updateNotification(hint)
-            if (nextPhase == Phase.LISTENING) {
+            updateNotification(notifHint)
+            if (settledListening) {
                 drainNextPendingPushIfIdle()
             }
         } else {
-            // Strict unmute ordering (P1-2): stop any active reminder TTS + arm 250ms echo guard,
-            // flush Silero VAD/ASR buffers & counters, update state, and flip micMutedFlag=false LAST
-            // so audioThread never feeds stale mute-period VAD state or reminder tail audio into ASR.
+            // Strict unmute ordering (P1-2): stop any active reminder TTS + arm 250ms echo guard.
+            // Only keep an in-flight mute-flush if real speech is buffered; if it was a silent mute
+            // followed by quick unmute, clear pendingMuteFlushEpoch so opening speech isn't truncated.
             val interruptedMutedReminder = mutedReminderPlaying.compareAndSet(true, false)
             if (interruptedMutedReminder) {
                 stopPlaybackOnly()
                 echoGuardUntilMs = maxOf(echoGuardUntilMs, System.currentTimeMillis() + 250L)
             }
             resetMutedSpeechReminderState(hideBanner = false)
-            engine?.resetUtterance()
-            resetUtterancePerfCounters()
-            latestPartial = ""
-            bufferStartedAtMs = 0L
-            val curPhase = _state.value.phase
-            val nextPhase = if (curPhase == Phase.PAUSED || interruptedMutedReminder) Phase.LISTENING else curPhase
-            val hint = when (nextPhase) {
-                Phase.SPEAKING -> "播报中..."
-                Phase.THINKING -> "思考中..."
-                else -> "麦克风已打开，请说"
+            val preserveSpeechFlush = hasPendingMuteFlush() && (latestPartial.isNotBlank() || lastSpeechAtMs > 0L)
+            if (!preserveSpeechFlush) {
+                pendingMuteFlushEpoch.set(-1L)
+                utteranceEpoch.incrementAndGet()
+                utteranceResetPending.set(true)
+                resetUtterancePerfCounters()
+                latestPartial = ""
+                lastSpeechAtMs = 0L
+                bufferStartedAtMs = 0L
+                forceSendRequested = false
             }
-            updateState {
-                it.copy(
+            var notifText = "聆听中 · 麦克风收音中"
+            var settledListening = false
+            updateState { cur ->
+                val nextPhase = if (cur.phase == Phase.PAUSED || interruptedMutedReminder) Phase.LISTENING else cur.phase
+                settledListening = nextPhase == Phase.LISTENING
+                val hint = when {
+                    preserveSpeechFlush && (nextPhase == Phase.LISTENING || nextPhase == Phase.BUFFERING_SEND) ->
+                        "正在识别并发送..."
+                    nextPhase == Phase.SPEAKING -> "播报中..."
+                    nextPhase == Phase.THINKING -> "思考中..."
+                    else -> "麦克风已打开，请说"
+                }
+                notifText = if (nextPhase == Phase.LISTENING) "聆听中 · 麦克风收音中" else hint
+                cur.copy(
                     phase = nextPhase,
                     micMuted = false,
                     mutedSpeechHintVisible = false,
-                    livePartialText = "",
+                    livePartialText = if (preserveSpeechFlush) cur.livePartialText else "",
                     commitBufferProgress = 0f,
                     statusHint = hint
                 )
             }
             micMutedFlag = false
-            updateNotification(if (nextPhase == Phase.LISTENING) "聆听中 · 麦克风收音中" else hint)
-            if (interruptedMutedReminder && nextPhase == Phase.LISTENING) {
+            updateNotification(notifText)
+            if (interruptedMutedReminder && !preserveSpeechFlush && settledListening) {
                 drainNextPendingPushIfIdle()
             }
         }
@@ -1295,6 +1388,7 @@ class VoiceSessionService : Service() {
         // Never interrupt an active dialogue turn OR cut off the user mid-utterance;
         // proactively speak when idle/listening (including when uplink mic is muted!).
         if (cur != Phase.LISTENING && cur != Phase.PAUSED) return
+        if (hasPendingMuteFlush()) return
         if (!micMutedFlag && latestPartial.isNotBlank()) return
         lastVoiceActivityAtMs = System.currentTimeMillis()
         appendEntry("assistant", spoken)
@@ -1429,6 +1523,7 @@ class VoiceSessionService : Service() {
                 !hangingUp.get() &&
                 !audioFocusLost &&
                 !pushBroadcastInFlight &&
+                !hasPendingMuteFlush() &&
                 (st.phase == Phase.LISTENING || st.phase == Phase.PAUSED) &&
                 (micMutedFlag || latestPartial.isBlank())
             if (!idle) {
@@ -1454,6 +1549,7 @@ class VoiceSessionService : Service() {
                 !hangingUp.get() &&
                 !audioFocusLost &&
                 !pushBroadcastInFlight &&
+                !hasPendingMuteFlush() &&
                 (st.phase == Phase.LISTENING || st.phase == Phase.PAUSED) &&
                 (micMutedFlag || latestPartial.isBlank())
             if (!idle || pendingPushQueue.isEmpty()) {
@@ -2038,38 +2134,50 @@ class VoiceSessionService : Service() {
                 }
             }
 
-            eng?.resetUtterance()
-            latestPartial = ""
-            bufferStartedAtMs = 0L
-            // Zero echo guard on deliberate user barge-in so opening words are captured immediately.
-            echoGuardUntilMs = 0L
-            val nowMs = System.currentTimeMillis()
-            lastSpeechAtMs = nowMs
-            lastVoiceActivityAtMs = nowMs
+            pendingMuteFlushEpoch.set(-1L)
+            utteranceResetPending.set(false)
+            synchronized(utteranceCommitLock) {
+                utteranceEpoch.incrementAndGet()
+                eng?.resetUtterance()
+                latestPartial = ""
+                bufferStartedAtMs = 0L
+                forceSendRequested = false
+                // Zero echo guard on deliberate user barge-in so opening words are captured immediately.
+                echoGuardUntilMs = 0L
+                val nowMs = System.currentTimeMillis()
+                lastSpeechAtMs = if (!micMutedFlag && preRoll.isNotEmpty()) nowMs else 0L
+                lastVoiceActivityAtMs = nowMs
+            }
 
             // Replay short clean pre-roll frames (headset or hardware-AEC active) only if uplink mic is active.
             var recoveredPartial = ""
             if (!micMutedFlag && eng != null && preRoll.isNotEmpty()) {
                 for (frame in preRoll) {
+                    if (micMutedFlag) break
                     val res = eng.feedAudio(frame, 16000)
                     if (res.partialText.isNotBlank()) {
                         recoveredPartial = res.partialText
                     }
                 }
             }
-            if (recoveredPartial.isNotBlank()) {
-                latestPartial = recoveredPartial
+            val mutedNow = micMutedFlag
+            val effectivePartial = if (mutedNow) "" else recoveredPartial
+            if (effectivePartial.isNotBlank()) {
+                latestPartial = effectivePartial
+            } else if (mutedNow) {
+                latestPartial = ""
+                lastSpeechAtMs = 0L
             }
 
             updateState {
                 it.copy(
                     phase = Phase.LISTENING,
-                    livePartialText = recoveredPartial,
+                    livePartialText = effectivePartial,
                     commitBufferProgress = 0f,
-                    statusHint = if (micMutedFlag) "已停止播报（麦仍静音）" else resetHint
+                    statusHint = if (mutedNow) "已停止播报（麦仍静音）" else resetHint
                 )
             }
-            updateNotification(if (micMutedFlag) "麦已静音 · 播报正常" else "聆听中 · 麦克风收音中")
+            updateNotification(if (mutedNow) "麦已静音 · 播报正常" else "聆听中 · 麦克风收音中")
         }
     }
 
@@ -2167,6 +2275,19 @@ class VoiceSessionService : Service() {
                     }
                     if (mutedSpeechResetPending.getAndSet(false)) {
                         mutedSpeechFrames = 0
+                    }
+                    if (hasPendingMuteFlush()) {
+                        consumeMuteFlushIfPending(engine)
+                        bargeInSpeechFrames = 0
+                        mutedSpeechFrames = 0
+                        preRollBuf.clear()
+                        publishLiveMicLevel(0f)
+                        continue
+                    }
+                    if (utteranceResetPending.getAndSet(false)) {
+                        synchronized(utteranceCommitLock) {
+                            engine?.resetUtterance()
+                        }
                     }
                     if (micMutedFlag) {
                         bargeInSpeechFrames = 0
@@ -2398,8 +2519,13 @@ class VoiceSessionService : Service() {
                     }
 
                     if (micMutedFlag) {
-                        latestPartial = ""
-                        bufferStartedAtMs = 0L
+                        if (hasPendingMuteFlush()) {
+                            consumeMuteFlushIfPending(eng)
+                        } else {
+                            latestPartial = ""
+                            bufferStartedAtMs = 0L
+                            lastSpeechAtMs = 0L
+                        }
                         continue
                     }
 
@@ -2447,42 +2573,137 @@ class VoiceSessionService : Service() {
         audioThread = t
     }
 
-    private fun commitCurrentUtterance(eng: VoicePluginEngine) {
-        if (hangingUp.get() || stopping.get() || micMutedFlag) return
-        publishLiveMicLevel(0f)
-        val perfOn = perfTraceEnabled
-        val finalizeStartNs = if (perfOn) System.nanoTime() else 0L
-        val finalText = eng.finishAndResetUtterance().ifBlank { latestPartial }.trim()
-        val perfSnap = if (perfOn) {
-            val nowMono = android.os.SystemClock.elapsedRealtime()
-            val finMs = ((System.nanoTime() - finalizeStartNs) / 1_000_000L).coerceAtLeast(0L)
-            val cpuMs = (utteranceAsrCpuNs / 1_000_000L) + finMs
-            val snap = UtterancePerfSnapshot(
-                captureStartMono = utteranceCaptureStartMono,
-                captureEndMono = utteranceCaptureEndMono,
-                asrStartMono = utteranceAsrStartMono,
-                asrEndMono = nowMono,
-                asrCpuMs = cpuMs,
-                asrFinalizeMs = finMs,
-                commitMono = nowMono
-            )
-            utteranceCaptureStartMono = 0L
-            utteranceCaptureEndMono = 0L
-            utteranceAsrStartMono = 0L
-            utteranceAsrCpuNs = 0L
-            snap
-        } else {
-            null
+    private fun consumeMuteFlushIfPending(eng: VoicePluginEngine?) {
+        val expectedEpoch = pendingMuteFlushEpoch.getAndSet(-1L)
+        if (expectedEpoch < 0L) return
+        if (hangingUp.get() || stopping.get()) return
+        if (eng == null) {
+            clearAbortedMuteFlushUi()
+            return
         }
-        latestPartial = ""
-        bufferStartedAtMs = 0L
-        lastSpeechAtMs = 0L
+        val hasSpeech = latestPartial.isNotBlank() || lastSpeechAtMs > 0L
+        if (!hasSpeech) {
+            var shouldSettleUi = false
+            synchronized(utteranceCommitLock) {
+                if (utteranceEpoch.get() != expectedEpoch) {
+                    // EOU already consumed this epoch; settle UI OUTSIDE lock if phase remained LISTENING/BUFFERING_SEND.
+                    shouldSettleUi = true
+                } else {
+                    val curPhase = _state.value.phase
+                    if (curPhase == Phase.LISTENING || curPhase == Phase.BUFFERING_SEND) {
+                        utteranceEpoch.incrementAndGet()
+                        eng.resetUtterance()
+                        resetUtterancePerfCounters()
+                        latestPartial = ""
+                        lastSpeechAtMs = 0L
+                        bufferStartedAtMs = 0L
+                        forceSendRequested = false
+                        shouldSettleUi = true
+                    }
+                }
+            }
+            if (shouldSettleUi) {
+                clearAbortedMuteFlushUi()
+            }
+            return
+        }
+        DiagLogStore.log("Voice", "mute-flush committing utterance partialChars=${latestPartial.length} lastSpeechMs=$lastSpeechAtMs")
+        commitCurrentUtterance(eng, allowWhileMuted = true, expectedEpoch = expectedEpoch)
+    }
+
+    private fun clearAbortedMuteFlushUi() {
+        if (hangingUp.get() || stopping.get()) return
+        val curMuted = micMutedFlag
+        val idleHint = if (curMuted) "麦已静音 · 持续播报主会话新回复" else "聆听中..."
+        var settled = false
+        updateState { cur ->
+            if (cur.phase != Phase.LISTENING && cur.phase != Phase.BUFFERING_SEND) {
+                settled = false
+                cur
+            } else {
+                settled = true
+                cur.copy(
+                    phase = Phase.LISTENING,
+                    livePartialText = "",
+                    commitBufferProgress = 0f,
+                    statusHint = idleHint
+                )
+            }
+        }
+        if (!settled) return
+        updateNotification(if (curMuted) "麦已静音 · 持续播报主会话新回复" else "聆听中 · 麦克风收音中")
+        drainNextPendingPushIfIdle()
+    }
+
+    private fun commitCurrentUtterance(
+        eng: VoicePluginEngine,
+        allowWhileMuted: Boolean = false,
+        expectedEpoch: Long = -1L
+    ) {
+        var finalText = ""
+        var perfSnap: UtterancePerfSnapshot? = null
+        var aborted = false
+        var needSettleOnAbort = false
+        synchronized(utteranceCommitLock) {
+            if (hangingUp.get() || stopping.get()) {
+                aborted = true
+            } else if (!allowWhileMuted && micMutedFlag) {
+                aborted = true
+            } else if (expectedEpoch >= 0L && utteranceEpoch.get() != expectedEpoch) {
+                aborted = true
+                needSettleOnAbort = allowWhileMuted
+            } else {
+                val curPhase = _state.value.phase
+                val fallbackPartial = latestPartial
+                val hadSpeech = fallbackPartial.isNotBlank() || lastSpeechAtMs > 0L
+                if ((curPhase != Phase.LISTENING && curPhase != Phase.BUFFERING_SEND) || (!hadSpeech && !allowWhileMuted)) {
+                    aborted = true
+                } else {
+                    // Claim this utterance atomically so concurrent EOU and mute-flush can never double-commit.
+                    utteranceEpoch.incrementAndGet()
+                    pendingMuteFlushEpoch.set(-1L)
+                    utteranceResetPending.set(false)
+                    publishLiveMicLevel(0f)
+                    val perfOn = perfTraceEnabled
+                    val finalizeStartNs = if (perfOn) System.nanoTime() else 0L
+                    finalText = eng.finishAndResetUtterance().ifBlank { fallbackPartial }.trim()
+                    perfSnap = if (perfOn) {
+                        val nowMono = android.os.SystemClock.elapsedRealtime()
+                        val finMs = ((System.nanoTime() - finalizeStartNs) / 1_000_000L).coerceAtLeast(0L)
+                        val cpuMs = (utteranceAsrCpuNs / 1_000_000L) + finMs
+                        val snap = UtterancePerfSnapshot(
+                            captureStartMono = utteranceCaptureStartMono,
+                            captureEndMono = utteranceCaptureEndMono,
+                            asrStartMono = utteranceAsrStartMono,
+                            asrEndMono = nowMono,
+                            asrCpuMs = cpuMs,
+                            asrFinalizeMs = finMs,
+                            commitMono = nowMono
+                        )
+                        utteranceCaptureStartMono = 0L
+                        utteranceCaptureEndMono = 0L
+                        utteranceAsrStartMono = 0L
+                        utteranceAsrCpuNs = 0L
+                        snap
+                    } else {
+                        null
+                    }
+                    latestPartial = ""
+                    bufferStartedAtMs = 0L
+                    lastSpeechAtMs = 0L
+                    forceSendRequested = false
+                }
+            }
+        }
+        if (aborted) {
+            if (needSettleOnAbort) {
+                clearAbortedMuteFlushUi()
+            }
+            return
+        }
         updateState { it.copy(livePartialText = "", commitBufferProgress = 0f) }
         if (finalText.isEmpty()) {
-            if (!hangingUp.get()) {
-                updateState { it.copy(phase = Phase.LISTENING) }
-            }
-            drainNextPendingPushIfIdle()
+            clearAbortedMuteFlushUi()
             return
         }
 
@@ -2531,7 +2752,9 @@ class VoiceSessionService : Service() {
             if (VoiceTurnController.matchesNaturalVoiceDispatchConfirm(finalText)) {
                 appendEntry("user", finalText)
                 // User already reviewed the draft and gave an explicit send command: dispatch immediately without extra nagging.
-                confirmPendingDispatchNow(enqueueIfBusy = true)
+                if (!confirmPendingDispatchNow(enqueueIfBusy = true)) {
+                    clearAbortedMuteFlushUi()
+                }
                 return
             }
         } else if (!askedToSend &&
@@ -2543,9 +2766,10 @@ class VoiceSessionService : Service() {
             updateState {
                 it.copy(
                     phase = Phase.LISTENING,
-                    statusHint = "当前没有待确认的派发草稿"
+                    statusHint = if (micMutedFlag) "麦已静音 · 当前没有待确认的派发草稿" else "当前没有待确认的派发草稿"
                 )
             }
+            updateNotification(if (micMutedFlag) "麦已静音 · 持续播报主会话新回复" else "聆听中 · 麦克风收音中")
             drainNextPendingPushIfIdle()
             return
         }
@@ -2556,7 +2780,13 @@ class VoiceSessionService : Service() {
             VoiceTurnController.isLikelyNavigationPrompt(finalText, assistantName)
         ) {
             DiagLogStore.log("Voice", "filtered navigation prompt: ${finalText.take(40)}")
-            updateState { it.copy(phase = Phase.LISTENING, statusHint = "已过滤导航播报") }
+            updateState {
+                it.copy(
+                    phase = Phase.LISTENING,
+                    statusHint = if (micMutedFlag) "麦已静音 · 已过滤导航播报" else "已过滤导航播报"
+                )
+            }
+            updateNotification(if (micMutedFlag) "麦已静音 · 持续播报主会话新回复" else "聆听中 · 麦克风收音中")
             drainNextPendingPushIfIdle()
             return
         }
@@ -2564,7 +2794,13 @@ class VoiceSessionService : Service() {
             !VoiceTurnController.passesDrivingWakeWordGate(finalText, assistantName, pending != null || askedToSend)
         ) {
             DiagLogStore.log("Voice", "driving wake-word gate ignored: ${finalText.take(40)}")
-            updateState { it.copy(phase = Phase.LISTENING, statusHint = "驾驶严控：请带「$assistantName」开口") }
+            updateState {
+                it.copy(
+                    phase = Phase.LISTENING,
+                    statusHint = if (micMutedFlag) "麦已静音 · 驾驶严控未命中唤醒词" else "驾驶严控：请带「$assistantName」开口"
+                )
+            }
+            updateNotification(if (micMutedFlag) "麦已静音 · 持续播报主会话新回复" else "聆听中 · 麦克风收音中")
             drainNextPendingPushIfIdle()
             return
         }
@@ -2679,16 +2915,17 @@ class VoiceSessionService : Service() {
         hangupRequestedByServer = false
         hangupServerFarewell = ""
         val assistantName = VoiceModelPluginStore.getAssistantName(this)
+        val thinkingHint = if (micMutedFlag) "$assistantName 思考中（麦已静音）..." else "$assistantName 思考中..."
         updateState {
             it.copy(
                 phase = Phase.THINKING,
                 assistantName = assistantName,
-                statusHint = "$assistantName 思考中...",
+                statusHint = thinkingHint,
                 lastFailedTurnText = "",
                 lastFailedTurnId = ""
             )
         }
-        updateNotification("$assistantName 思考中...")
+        updateNotification(thinkingHint)
 
         val assistantEntryId = "a_$turnId"
         val (interruptedPrev, interruptedPrevTurn) = synchronized(bargeInLock) {
@@ -2797,7 +3034,14 @@ class VoiceSessionService : Service() {
                         else -> ""
                     }
                     if (tag.isNotEmpty() && _state.value.phase == Phase.THINKING) {
-                        updateState { it.copy(statusHint = "$assistantName ($tag) 思考中...") }
+                        val suffix = if (micMutedFlag) "（麦已静音）" else ""
+                        updateState { cur ->
+                            if (cur.phase == Phase.THINKING) {
+                                cur.copy(statusHint = "$assistantName ($tag) 思考中$suffix...")
+                            } else {
+                                cur
+                            }
+                        }
                     }
                 }
 
@@ -2891,6 +3135,7 @@ class VoiceSessionService : Service() {
                         if (enq && turnGen == ttsGeneration.get() && !stopping.get() && !isHangingUp) {
                             val liveHint = if (micMutedFlag) "$assistantName 讲话中（麦已静音）" else speakingHint
                             updateState { it.copy(phase = Phase.SPEAKING, statusHint = liveHint) }
+                            updateNotification(if (micMutedFlag) "讲话中（麦已静音）" else "$assistantName 播报中...")
                         }
                     } else if (isHangingUp && accumulated.isEmpty() && hangupServerFarewell.isNotBlank()) {
                         enqueueTtsSentence(hangupServerFarewell, turnGen, edgeTimeoutMs = 1500L, perf = turnPerf)
@@ -3044,12 +3289,12 @@ class VoiceSessionService : Service() {
         }
     }
 
-    private fun confirmPendingDispatchNow(enqueueIfBusy: Boolean) {
-        if (hangingUp.get() || stopping.get()) return
+    private fun confirmPendingDispatchNow(enqueueIfBusy: Boolean): Boolean {
+        if (hangingUp.get() || stopping.get()) return false
         lastVoiceActivityAtMs = System.currentTimeMillis()
         cancelRevokeCountdown()
-        val draft = _state.value.pendingDispatch ?: return
-        if (!confirmingDispatchId.compareAndSet(null, draft.dispatchId)) return
+        val draft = _state.value.pendingDispatch ?: return false
+        if (!confirmingDispatchId.compareAndSet(null, draft.dispatchId)) return false
         updateState { it.copy(statusHint = "正在确认派发到 #${draft.targetShortCode}...") }
         val boundTag = io.qzz.ifly.agychat.HostTag(boundHostId, boundHostEpoch)
         serviceScope.launch {
@@ -3099,6 +3344,7 @@ class VoiceSessionService : Service() {
                 confirmingDispatchId.compareAndSet(draft.dispatchId, null)
             }
         }
+        return true
     }
 
     private fun cancelPendingDispatch(reason: String) {
@@ -3114,6 +3360,7 @@ class VoiceSessionService : Service() {
             )
         }.pendingDispatch
         appendEntry("system", reason)
+        updateNotification(if (micMutedFlag) "麦已静音 · 持续播报主会话新回复" else "聆听中 · 麦克风收音中")
         if (cancelledDraft != null) {
             val sid = cancelledDraft.voiceSessionId.ifBlank { voiceSessionId }
             val did = cancelledDraft.dispatchId
@@ -3561,10 +3808,17 @@ class VoiceSessionService : Service() {
         }
         val wasMutedReminder = mutedReminderPlaying.getAndSet(false)
         publishLivePlaybackLevel(0f)
-        engine?.resetUtterance()
-        resetUtterancePerfCounters()
-        latestPartial = ""
-        bufferStartedAtMs = 0L
+        pendingMuteFlushEpoch.set(-1L)
+        utteranceResetPending.set(false)
+        synchronized(utteranceCommitLock) {
+            utteranceEpoch.incrementAndGet()
+            engine?.resetUtterance()
+            resetUtterancePerfCounters()
+            latestPartial = ""
+            lastSpeechAtMs = 0L
+            bufferStartedAtMs = 0L
+            forceSendRequested = false
+        }
         resetAssistantTurnTracking(clearPendingInterrupted = false)
         if (!wasMutedReminder) {
             lastVoiceActivityAtMs = System.currentTimeMillis()
@@ -4000,6 +4254,8 @@ class VoiceSessionService : Service() {
         pendingPushPerfByTrace.values.forEach { it.finishAndReport("hangup") }
         pendingPushPerfByTrace.clear()
         micMutedFlag = false
+        pendingMuteFlushEpoch.set(-1L)
+        utteranceResetPending.set(false)
         mutedReminderPlaying.set(false)
         resetMutedSpeechReminderState(hideBanner = false)
         remindedPendingDispatchId = ""
@@ -4025,33 +4281,17 @@ class VoiceSessionService : Service() {
         resetAssistantTurnTracking(clearPendingInterrupted = true)
 
         // Snapshot unsent draft BEFORE clearing UiState (Reminder #1 & P0-5):
-        // Priority 1: unconfirmed pendingDispatch.prompt; Priority 2: half-spoken livePartialText (excluding hangup phrase).
+        // Stop audio capture & join audioThread first so any in-flight feedAudio frame finishes
+        // before we check speech presence and flush trailing Zipformer tokens.
         val snapBeforeStop = _state.value
         val assistantName = snapBeforeStop.assistantName.ifBlank { VoiceModelPluginStore.getAssistantName(this) }
         val pendingPrompt = snapBeforeStop.pendingDispatch?.prompt?.trim().orEmpty()
-        val rawPartial = snapBeforeStop.livePartialText.trim().ifBlank { latestPartial.trim() }
-        val usablePartial = if (rawPartial.isNotEmpty() && !VoiceTurnController.matchesHangupCommand(rawPartial, assistantName)) {
-            rawPartial
-        } else ""
-        val unsentDraft = pendingPrompt.ifBlank { usablePartial }
-        latestPartial = ""
 
         val snapHostId = boundHostId
         val snapHostEpoch = boundHostEpoch
         val snapConvId = focusConvId
         val snapPid = focusWtPid
         val snapVoiceSid = voiceSessionId
-
-        // Persist directly into ChatSessionStore so lock-screen / notification hangup never drops drafts (P0-5).
-        val mergedDraft = if (unsentDraft.isNotEmpty() && snapHostId.isNotBlank()) {
-            io.qzz.ifly.agychat.data.ChatSessionStore.appendAndSaveVoiceDraft(
-                hostId = snapHostId,
-                hostEpoch = snapHostEpoch,
-                conversationId = snapConvId,
-                wtPid = snapPid,
-                voiceText = unsentDraft
-            )
-        } else null
 
         // Schedule server session cleanup on application-scoped IO scope so onDestroy() cannot cancel it (P0-4c).
         if (snapVoiceSid.isNotBlank() && snapHostId.isNotBlank()) {
@@ -4079,6 +4319,36 @@ class VoiceSessionService : Service() {
             Tuple5(r, th, a, n, e)
         }
         runCatching { t?.join(1500) }
+        val hadUncommittedSpeech = (snapBeforeStop.phase == Phase.LISTENING || snapBeforeStop.phase == Phase.BUFFERING_SEND) &&
+            (lastSpeechAtMs > 0L || latestPartial.isNotBlank() || snapBeforeStop.livePartialText.isNotBlank())
+        val flushedOnStop = if (pendingPrompt.isEmpty() && hadUncommittedSpeech && eng != null) {
+            runCatching { eng.finishAndResetUtterance().trim() }.getOrDefault("")
+        } else {
+            ""
+        }
+        val rawPartial = flushedOnStop.ifBlank {
+            snapBeforeStop.livePartialText.trim().ifBlank { latestPartial.trim() }
+        }
+        val usablePartial = if (rawPartial.isNotEmpty() && !VoiceTurnController.matchesHangupCommand(rawPartial, assistantName)) {
+            rawPartial
+        } else ""
+        val unsentDraft = pendingPrompt.ifBlank { usablePartial }
+        latestPartial = ""
+        lastSpeechAtMs = 0L
+        bufferStartedAtMs = 0L
+        forceSendRequested = false
+
+        // Persist directly into ChatSessionStore so lock-screen / notification hangup never drops drafts (P0-5).
+        val mergedDraft = if (unsentDraft.isNotEmpty() && snapHostId.isNotBlank()) {
+            io.qzz.ifly.agychat.data.ChatSessionStore.appendAndSaveVoiceDraft(
+                hostId = snapHostId,
+                hostEpoch = snapHostEpoch,
+                conversationId = snapConvId,
+                wtPid = snapPid,
+                voiceText = unsentDraft
+            )
+        } else null
+
         runCatching { rec?.release() }
         runCatching { aecToRel?.release() }
         runCatching { nsToRel?.release() }
