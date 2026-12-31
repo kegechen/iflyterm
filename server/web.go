@@ -2072,7 +2072,80 @@ const webIndexHTML = `<!DOCTYPE html>
   body.mobile-mode .toolbar .meta { display: none; }
   body.mobile-mode .toolbar button,
   body.mobile-mode #status { flex-shrink: 0; }
-  body.embed-mode #btnChatMode { display: none !important; }
+  body.embed-mode #btnChatMode,
+  body.embed-mode #remoteWebPill,
+  body.embed-mode #btnRemoteLogout { display: none !important; }
+
+  /* Remote Web Gateway toolbar pill, logout button & overlays */
+  .remote-pill {
+    display: inline-flex; align-items: center; gap: 4px;
+    height: 24px; padding: 0 8px;
+    border-radius: 999px; font-size: 11.5px; font-weight: 600;
+    border: 1px solid transparent; white-space: nowrap; flex-shrink: 0;
+  }
+  .remote-pill.hidden, .remote-logout-btn.hidden, .remote-overlay.hidden { display: none !important; }
+  .remote-pill.temp {
+    color: #FBBF24;
+    background: rgba(245, 158, 11, 0.16);
+    border-color: rgba(245, 158, 11, 0.42);
+  }
+  .remote-pill.trusted {
+    color: #38BDF8;
+    background: rgba(56, 189, 248, 0.14);
+    border-color: rgba(56, 189, 248, 0.38);
+  }
+  .remote-pill .rw-dot {
+    width: 6px; height: 6px; border-radius: 50%;
+    background: currentColor; flex-shrink: 0;
+  }
+  .toolbar button.remote-logout-btn {
+    color: #f87171;
+    background: rgba(248, 113, 113, 0.10);
+    border: 1px solid rgba(248, 113, 113, 0.55);
+    border-radius: 5px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .toolbar button.remote-logout-btn:hover {
+    background: rgba(248, 113, 113, 0.22);
+    border-color: #f87171;
+  }
+  @media (max-width: 640px) {
+    .remote-pill .rw-label { display: none; }
+    .remote-pill { padding: 0 7px; }
+    .toolbar button.remote-logout-btn { min-height: 36px; padding: 4px 10px; }
+  }
+  .remote-overlay {
+    position: fixed; inset: 0; z-index: 95;
+    display: flex; align-items: center; justify-content: center;
+    padding: 16px;
+    background: rgba(9, 12, 18, 0.74);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+  }
+  .remote-dialog {
+    width: 100%; max-width: 380px;
+    background: #161b22; color: var(--fg);
+    border: 1px solid var(--border); border-radius: 14px;
+    padding: 20px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  }
+  .remote-dialog h3 { margin: 0 0 8px; font-size: 16px; font-weight: 700; color: #f0f4f8; }
+  .remote-dialog p { margin: 0 0 16px; font-size: 13px; line-height: 1.55; color: #94a3b8; }
+  .remote-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
+  .remote-dialog-actions button {
+    min-height: 38px; padding: 0 14px; border-radius: 8px;
+    font-size: 13px; font-weight: 600;
+    border: 1px solid var(--border); background: #212633; color: var(--fg);
+  }
+  .remote-dialog-actions button.primary {
+    width: 100%; background: #2563eb; border-color: #2563eb; color: #fff;
+  }
+  .remote-dialog-actions button.primary:hover { background: #1d4ed8; }
+  .remote-dialog-actions button.danger {
+    background: #dc2626; border-color: #dc2626; color: #fff;
+  }
+  .remote-dialog-actions button.danger:hover { background: #b91c1c; }
+  .remote-dialog-actions button:disabled { opacity: 0.6; cursor: wait; }
 
   /* Compact Action Toolbar */
   .toolbar {
@@ -2289,6 +2362,8 @@ const webIndexHTML = `<!DOCTYPE html>
     <button id="btnChatMode" title="切换到对话模式">💬 对话</button>
     <span class="meta" id="metaInfo">加载会话中...</span>
     <span class="spacer"></span>
+    <span id="remoteWebPill" class="remote-pill hidden" title="中转网页模式"></span>
+    <button id="btnRemoteLogout" class="remote-logout-btn hidden" title="退出中转网页登录">退出</button>
     <span id="status">未连接</span>
     <button id="btnRefresh" title="刷新标签列表">刷新</button>
     <button id="btnRO" title="切换只读/交互">交互中</button>
@@ -2329,6 +2404,25 @@ const webIndexHTML = `<!DOCTYPE html>
       <button id="btnSendLine">发送+回车</button>
     </div>
   </div>
+  <div id="remoteConfirmOverlay" class="remote-overlay hidden" role="alertdialog" aria-modal="true">
+    <div class="remote-dialog">
+      <h3>退出中转网页登录？</h3>
+      <p id="remoteConfirmMsg">退出将立即断开中转连接，并自动清理本浏览器上的缓存、Cookie 与本地存储。</p>
+      <div class="remote-dialog-actions">
+        <button type="button" id="btnRemoteConfirmCancel">取消</button>
+        <button type="button" id="btnRemoteConfirmOk" class="danger">确认退出并清理</button>
+      </div>
+    </div>
+  </div>
+  <div id="remoteExpiredOverlay" class="remote-overlay hidden" role="alertdialog" aria-modal="true">
+    <div class="remote-dialog" style="text-align:center">
+      <h3>中转网页登录已失效</h3>
+      <p>当前会话可能已过期、长时间无操作自动登出，或已在手机/电脑端下线。本浏览器缓存与凭证已清理。</p>
+      <div class="remote-dialog-actions">
+        <button type="button" id="btnRemoteExpiredLogin" class="primary">返回扫码登录</button>
+      </div>
+    </div>
+  </div>
 <script src="/assets/xterm/xterm.js"></script>
 <script src="/assets/xterm/addon-fit.js"></script>
 <script src="/assets/xterm/addon-webgl.js"></script>
@@ -2354,6 +2448,219 @@ const retryText = document.getElementById('retryText');
 const btnRetryNow = document.getElementById('btnRetryNow');
 const btnRetryCancel = document.getElementById('btnRetryCancel');
 const btnRetryDisable = document.getElementById('btnRetryDisable');
+const remoteWebPill = document.getElementById('remoteWebPill');
+const btnRemoteLogout = document.getElementById('btnRemoteLogout');
+const remoteConfirmOverlay = document.getElementById('remoteConfirmOverlay');
+const remoteConfirmMsg = document.getElementById('remoteConfirmMsg');
+const btnRemoteConfirmCancel = document.getElementById('btnRemoteConfirmCancel');
+const btnRemoteConfirmOk = document.getElementById('btnRemoteConfirmOk');
+const remoteExpiredOverlay = document.getElementById('remoteExpiredOverlay');
+const btnRemoteExpiredLogin = document.getElementById('btnRemoteExpiredLogin');
+
+// Remote Web Gateway thin adapter (zero DOM impact in local direct mode)
+let remoteWebSession = null;
+let remoteOffline503 = false;
+let remoteExpired = false;
+let remoteLogoutInFlight = false;
+let remoteProbePromise = null;
+let wsHeartbeatTimer = null;
+let sessionsPollTimer = null;
+
+function readRemoteWebCsrf() {
+  const parts = String(document.cookie || '').split(';');
+  for (let i = 0; i < parts.length; i++) {
+    const item = parts[i].trim();
+    if (!item.startsWith('__Host-ift_web_csrf=')) continue;
+    const raw = item.slice('__Host-ift_web_csrf='.length).trim();
+    try { return decodeURIComponent(raw); } catch { return raw; }
+  }
+  return '';
+}
+
+async function remoteFetch(url, opts = {}) {
+  const method = String((opts && opts.method) || 'GET').toUpperCase();
+  const headers = Object.assign({}, (opts && opts.headers) || {});
+  if (method === 'POST' || method === 'PUT' || method === 'DELETE' || method === 'PATCH') {
+    const csrf = readRemoteWebCsrf();
+    if (csrf && !headers['X-IFlyTerm-CSRF']) {
+      headers['X-IFlyTerm-CSRF'] = csrf;
+    }
+  }
+  const res = await fetch(url, Object.assign({ credentials: 'same-origin' }, opts, { headers }));
+  if (remoteWebSession && !String(url).startsWith('/_web/')) {
+    if (res.status === 401) {
+      handleRemoteExpired401();
+    } else if (res.status === 503) {
+      setRemoteOffline503(true);
+    } else if (res.ok && remoteOffline503) {
+      setRemoteOffline503(false);
+    }
+  }
+  return res;
+}
+
+function formatRemoteRemShort(expSec) {
+  const rem = Math.floor((Number(expSec || 0) * 1000 - Date.now()) / 1000);
+  if (!Number.isFinite(rem) || rem <= 0) return '即将到期';
+  const mins = Math.floor(rem / 60);
+  if (mins < 60) return mins + 'm';
+  const hrs = Math.floor(mins / 60);
+  const m = mins % 60;
+  return m > 0 ? (hrs + 'h ' + m + 'm') : (hrs + 'h');
+}
+
+function renderRemoteWebToolbar() {
+  if (!remoteWebPill || !btnRemoteLogout) return;
+  if (!remoteWebSession) {
+    remoteWebPill.classList.add('hidden');
+    btnRemoteLogout.classList.add('hidden');
+    return;
+  }
+  const isTemp = Boolean(remoteWebSession.isTemp);
+  remoteWebPill.className = 'remote-pill ' + (isTemp ? 'temp' : 'trusted');
+  remoteWebPill.innerHTML = '<span class="rw-dot"></span><span class="rw-label">' + (isTemp ? '临时网页' : '中转网页') + '</span>';
+  remoteWebPill.title = (isTemp ? '临时公用电脑模式' : '信任个人电脑模式')
+    + ' · 目标 ' + remoteWebSession.pcName
+    + ' · 剩余 ' + formatRemoteRemShort(remoteWebSession.expiresAt);
+  btnRemoteLogout.classList.remove('hidden');
+}
+
+function setRemoteOffline503(offline) {
+  if (!remoteWebSession || remoteExpired) return;
+  const next = Boolean(offline);
+  if (remoteOffline503 === next) return;
+  remoteOffline503 = next;
+  updateRetryBanner();
+}
+
+function handleRemoteExpired401() {
+  if (remoteExpired) return;
+  remoteExpired = true;
+  remoteOffline503 = false;
+  if (wsHeartbeatTimer) { clearInterval(wsHeartbeatTimer); wsHeartbeatTimer = null; }
+  if (sessionsPollTimer) { clearInterval(sessionsPollTimer); sessionsPollTimer = null; }
+  for (const p of tabPanes.values()) {
+    if (p.reconnectTimer) { clearTimeout(p.reconnectTimer); p.reconnectTimer = null; }
+    if (p.ws) { try { p.ws.onclose = null; p.ws.close(); } catch {} p.ws = null; }
+  }
+  if (remoteConfirmOverlay) remoteConfirmOverlay.classList.add('hidden');
+  updateRetryBanner();
+  if (remoteExpiredOverlay) {
+    remoteExpiredOverlay.classList.remove('hidden');
+    if (btnRemoteExpiredLogin) btnRemoteExpiredLogin.focus();
+  } else {
+    location.replace('/_web/login?reason=expired');
+  }
+}
+
+function probeRemoteWebSessionTerminal() {
+  if (remoteProbePromise) return remoteProbePromise;
+  remoteProbePromise = (async () => {
+    try {
+      const res = await fetch('/_web/api/session', { method: 'GET', credentials: 'same-origin', cache: 'no-store' });
+      if (res.status === 401) {
+        if (remoteWebSession) handleRemoteExpired401();
+        return 401;
+      }
+      if (!res.ok) return res.status;
+      const data = await res.json().catch(() => null);
+      if (!data || data.ok !== true) return 0;
+      const rawMode = String(data.mode || '').toLowerCase();
+      const isTemp = typeof data.session_cookie_only === 'boolean'
+        ? data.session_cookie_only
+        : (rawMode === 'temp' || (rawMode !== 'trusted' && rawMode !== 'trust'));
+      remoteWebSession = {
+        pcName: String(data.pc_name || '').trim() || '目标电脑',
+        isTemp,
+        expiresAt: Number(data.expires_at || 0),
+        gatewayHost: String(data.gateway_host || '').trim()
+      };
+      renderRemoteWebToolbar();
+      updateFitModeButton();
+      return 200;
+    } catch {
+      return 0;
+    } finally {
+      remoteProbePromise = null;
+    }
+  })();
+  return remoteProbePromise;
+}
+
+if (btnRemoteExpiredLogin) {
+  btnRemoteExpiredLogin.onclick = () => { location.replace('/_web/login?reason=expired'); };
+}
+if (btnRemoteLogout) {
+  btnRemoteLogout.onclick = () => {
+    btnRemoteLogout.blur();
+    if (!remoteWebSession || remoteLogoutInFlight || !remoteConfirmOverlay) return;
+    if (remoteConfirmMsg) {
+      remoteConfirmMsg.textContent = '退出将立即断开与「' + remoteWebSession.pcName + '」的中转连接，并自动清理本浏览器上的缓存、Cookie 与本地存储。';
+    }
+    remoteConfirmOverlay.classList.remove('hidden');
+    if (btnRemoteConfirmCancel) btnRemoteConfirmCancel.focus();
+  };
+}
+if (btnRemoteConfirmCancel) {
+  btnRemoteConfirmCancel.onclick = () => {
+    if (remoteLogoutInFlight) return;
+    if (remoteConfirmOverlay) remoteConfirmOverlay.classList.add('hidden');
+    focusActiveTerm();
+  };
+}
+if (remoteConfirmOverlay) {
+  remoteConfirmOverlay.onclick = e => {
+    if (e.target === remoteConfirmOverlay && !remoteLogoutInFlight) {
+      remoteConfirmOverlay.classList.add('hidden');
+      focusActiveTerm();
+    }
+  };
+}
+if (btnRemoteConfirmOk) {
+  btnRemoteConfirmOk.onclick = async () => {
+    if (remoteLogoutInFlight) return;
+    remoteLogoutInFlight = true;
+    btnRemoteConfirmOk.disabled = true;
+    btnRemoteConfirmOk.textContent = '正在退出...';
+    if (btnRemoteConfirmCancel) btnRemoteConfirmCancel.disabled = true;
+    try {
+      const res = await remoteFetch('/_web/api/logout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}'
+      });
+      let alreadyEnded = false;
+      if (!res.ok) {
+        let errCode = '';
+        try {
+          const errData = await res.json();
+          errCode = String((errData && errData.code) || '').toLowerCase();
+        } catch {}
+        if (res.status === 401 || (res.status === 403 && errCode === 'csrf_failed')) {
+          alreadyEnded = true;
+        } else {
+          throw new Error('HTTP ' + res.status);
+        }
+      }
+      if (res.ok || alreadyEnded) {
+        remoteExpired = true;
+        if (wsHeartbeatTimer) { clearInterval(wsHeartbeatTimer); wsHeartbeatTimer = null; }
+        if (sessionsPollTimer) { clearInterval(sessionsPollTimer); sessionsPollTimer = null; }
+        for (const p of tabPanes.values()) {
+          if (p.reconnectTimer) { clearTimeout(p.reconnectTimer); p.reconnectTimer = null; }
+          if (p.ws) { try { p.ws.onclose = null; p.ws.close(); } catch {} p.ws = null; }
+        }
+        location.replace('/_web/login?reason=logged_out');
+      }
+    } catch (err) {
+      remoteLogoutInFlight = false;
+      btnRemoteConfirmOk.disabled = false;
+      btnRemoteConfirmOk.textContent = '确认退出并清理';
+      if (btnRemoteConfirmCancel) btnRemoteConfirmCancel.disabled = false;
+      setStatus('退出失败: ' + ((err && err.message) || '网络异常'), 'err');
+    }
+  };
+}
 
 const urlParams = new URLSearchParams(location.search);
 const initialPidParam = urlParams.get('pid') || '';
@@ -2506,6 +2813,18 @@ function updateRetryBanner() {
   const pid = currentPid ? String(currentPid) : '';
   const st = pid ? retryStates[pid] : null;
   const wasHidden = retryBanner.classList.contains('hidden');
+  if (remoteOffline503 && remoteWebSession && !remoteExpired) {
+    retryBanner.className = 'retry-banner counting';
+    retryText.textContent = '目标电脑「' + remoteWebSession.pcName + '」暂时离线或正在重连（登录态已保留，不会退出）';
+    btnRetryNow.style.display = '';
+    btnRetryNow.textContent = '立即重试';
+    btnRetryCancel.style.display = 'none';
+    if (btnRetryDisable) btnRetryDisable.style.display = 'none';
+    if (wasHidden) scheduleResize();
+    return;
+  }
+  btnRetryCancel.style.display = '';
+  if (btnRetryDisable) btnRetryDisable.style.display = '';
   if (!st || !st.status || st.status === 'idle') {
     retryBanner.className = 'retry-banner hidden';
     if (!wasHidden) scheduleResize();
@@ -3517,6 +3836,7 @@ termWrap.addEventListener('pointerup', e => {
   }
 });
 window.addEventListener('focus', () => {
+  if (remoteExpired) return;
   if (document.activeElement !== imeInput) {
     focusActiveTerm();
   }
@@ -3526,6 +3846,7 @@ window.addEventListener('focus', () => {
   }
 });
 document.addEventListener('visibilitychange', () => {
+  if (remoteExpired) return;
   if (!document.hidden) {
     const p = activePane();
     if (p) {
@@ -3537,18 +3858,21 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 window.addEventListener('online', () => {
+  if (remoteExpired) return;
   const p = activePane();
   if (p && (!p.ws || p.ws.readyState === WebSocket.CLOSED)) {
     connectPane(p, p.hasLoaded);
   }
 });
 statusEl.onclick = () => {
+  if (remoteExpired) return;
   const p = activePane();
   if (p) connectPane(p, false);
 };
 
 // Client-side WebSocket heartbeat check every 25s (catches half-open mobile links).
-setInterval(() => {
+wsHeartbeatTimer = setInterval(() => {
+  if (remoteExpired) return;
   if (!document.hidden) {
     const p = activePane();
     if (p && (!p.ws || p.ws.readyState === WebSocket.CLOSED)) {
@@ -3660,7 +3984,7 @@ function isHostWidthLocked(p) {
 function updateFitModeButton() {
   const p = activePane();
   if (btnOpenDesktop) {
-    const showDesktopBtn = !!(desktopTerminalSupported && p && p.infoReceived && p.hostHeadless);
+    const showDesktopBtn = !!(desktopTerminalSupported && !remoteWebSession && p && p.infoReceived && p.hostHeadless);
     btnOpenDesktop.classList.toggle('hidden', !showDesktopBtn);
   }
   if (!btnFitMode) return;
@@ -3895,19 +4219,20 @@ function switchTab(pid) {
 
 function scheduleReconnect(pane) {
   if (pane.reconnectTimer) { clearTimeout(pane.reconnectTimer); pane.reconnectTimer = null; }
-  if (!tabPanes.has(pane.pid)) return;
+  if (remoteExpired || !tabPanes.has(pane.pid)) return;
   const delay = Math.min(1000 * Math.pow(2, pane.reconnectAttempt), 5000);
   pane.reconnectAttempt++;
   setPaneStatus(pane, '重连中...', 'warn');
   pane.reconnectTimer = setTimeout(() => {
     pane.reconnectTimer = null;
-    if (tabPanes.has(pane.pid) && (!pane.ws || pane.ws.readyState === WebSocket.CLOSED)) {
+    if (!remoteExpired && tabPanes.has(pane.pid) && (!pane.ws || pane.ws.readyState === WebSocket.CLOSED)) {
       connectPane(pane, pane.hasLoaded);
     }
   }, delay);
 }
 
 function connectPane(pane, keepScrollback = false) {
+  if (remoteExpired) return;
   if (pane.reconnectTimer) { clearTimeout(pane.reconnectTimer); pane.reconnectTimer = null; }
   if (pane.ws) {
     const oldWs = pane.ws;
@@ -3947,6 +4272,7 @@ function connectPane(pane, keepScrollback = false) {
     pane.reconnectAttempt = 0;
     pane.hasLoaded = true;
     pane.everLoaded = true;
+    if (remoteOffline503) setRemoteOffline503(false);
     setPaneStatus(pane, readOnly ? '● 只读中' : '● 已连接', readOnly ? 'warn' : 'ok');
     if (String(currentPid) === pane.pid) {
       // Wait for initial 'info' frame before deciding whether to send PTY resize so desktop tabs
@@ -4029,14 +4355,24 @@ function connectPane(pane, keepScrollback = false) {
     if (pane.ws !== sock) return;
     setPaneStatus(pane, '连接异常', 'err');
   };
-  sock.onclose = () => {
+  sock.onclose = ev => {
     if (pane.ws !== sock) return;
     pane.ws = null;
-    if (!tabPanes.has(pane.pid)) return;
-    // Quickly probe /api/sessions to distinguish normal 'exit' (tab gone -> switch neighbor) from transient disconnect.
+    if (remoteExpired || !tabPanes.has(pane.pid)) return;
+    const closeCode = ev && typeof ev.code === 'number' ? ev.code : 1006;
+    // Quickly probe session/tabs to distinguish 401 expiry, 503 PC offline, and normal tab exit.
     setTimeout(async () => {
+      if (remoteExpired) return;
+      if (remoteWebSession && (closeCode === 1006 || closeCode === 1008 || closeCode === 1011)) {
+        const st = await probeRemoteWebSessionTerminal();
+        if (st === 401 || remoteExpired) {
+          handleRemoteExpired401();
+          return;
+        }
+      }
       try {
-        const res = await fetch('/api/sessions');
+        const res = await remoteFetch('/api/sessions');
+        if (remoteExpired) return;
         if (res.ok) {
           const latest = await res.json();
           const stillAlive = latest.some(s => String(s.pid) === pane.pid);
@@ -4046,7 +4382,7 @@ function connectPane(pane, keepScrollback = false) {
           }
         }
       } catch {}
-      if (tabPanes.has(pane.pid) && (!pane.ws || pane.ws.readyState === WebSocket.CLOSED)) {
+      if (!remoteExpired && tabPanes.has(pane.pid) && (!pane.ws || pane.ws.readyState === WebSocket.CLOSED)) {
         if (!isMobile || String(currentPid) === pane.pid) {
           scheduleReconnect(pane);
         }
@@ -4096,12 +4432,12 @@ async function closeTabWithConfirm(s) {
   const pid = String(s.pid);
   setStatus('正在关闭标签...', 'warn');
   try {
-    const res = await fetch('/api/sessions?pid=' + encodeURIComponent(pid), { method: 'DELETE' });
+    const res = await remoteFetch('/api/sessions?pid=' + encodeURIComponent(pid), { method: 'DELETE' });
     if (!res.ok && res.status !== 204) {
       setStatus('关闭失败', 'err');
       return;
     }
-    const latestRes = await fetch('/api/sessions');
+    const latestRes = await remoteFetch('/api/sessions');
     const latest = latestRes.ok ? await latestRes.json() : sessions.filter(x => String(x.pid) !== pid);
     handleSessionGone(pid, latest);
   } catch {
@@ -4110,8 +4446,14 @@ async function closeTabWithConfirm(s) {
 }
 
 async function refreshSessions(autoConnect = false, selectPid = null) {
+  if (remoteExpired) return;
   try {
-    const res = await fetch('/api/sessions');
+    const res = await remoteFetch('/api/sessions');
+    if (remoteExpired) return;
+    if (res.status === 503 && remoteWebSession) {
+      setStatus('目标电脑离线/重连中', 'warn');
+      return;
+    }
     if (!res.ok) { setStatus('鉴权失败', 'err'); return; }
     const latest = await res.json();
     const liveSet = new Set();
@@ -4179,7 +4521,7 @@ btnNewTab.onclick = async () => {
   try {
     const cur = sessions.find(x => String(x.pid) === String(currentPid));
     const cwd = cur ? cur.cwd : '';
-    const res = await fetch('/api/sessions', {
+    const res = await remoteFetch('/api/sessions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ cwd })
@@ -4218,6 +4560,14 @@ if (btnMobileCloseTab) {
 
 btnRetryNow.onclick = () => {
   btnRetryNow.blur();
+  if (remoteOffline503 && remoteWebSession) {
+    refreshSessions(false);
+    const p = activePane();
+    if (p && (!p.ws || p.ws.readyState === WebSocket.CLOSED)) {
+      connectPane(p, p.hasLoaded);
+    }
+    return;
+  }
   const p = activePane();
   if (!p) return;
   if (readOnly) {
@@ -4257,9 +4607,8 @@ if (btnRetryDisable) {
     }
     btnRetryDisable.disabled = true;
     try {
-      const resp = await fetch('/api/agy/auto-retry/config', {
+      const resp = await remoteFetch('/api/agy/auto-retry/config', {
         method: 'POST',
-        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled: false })
       });
@@ -4363,13 +4712,15 @@ if (btnOpenDesktop) {
     if (!p || !p.pid) return;
     btnOpenDesktop.disabled = true;
     try {
-      const res = await fetch('/api/sessions/open-terminal', {
+      const res = await remoteFetch('/api/sessions/open-terminal', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pid: Number(p.pid) })
       });
       if (!res.ok) {
-        const msg = (await res.text()).trim() || ('HTTP ' + res.status);
+        const msg = (remoteWebSession && (res.status === 403 || res.status === 404))
+          ? '公网中转网页暂不支持此项高敏感操作，请在手机 App 或本机操作'
+          : ((await res.text()).trim() || ('HTTP ' + res.status));
         setPaneStatus(p, '桌面显示失败: ' + msg, 'err');
       } else {
         const prevText = p.statusText;
@@ -4467,13 +4818,20 @@ imeInput.addEventListener('keydown', e => {
   }
 });
 
-if (initialPidParam) {
-  switchTab(initialPidParam);
-  refreshSessions(false, null);
-} else {
-  refreshSessions(true, null);
-}
-setInterval(() => refreshSessions(false), 5000);
+probeRemoteWebSessionTerminal().finally(() => {
+  if (remoteExpired) return;
+  if (initialPidParam) {
+    switchTab(initialPidParam);
+    refreshSessions(false, null);
+  } else {
+    refreshSessions(true, null);
+  }
+  sessionsPollTimer = setInterval(() => {
+    if (remoteExpired) return;
+    if (remoteWebSession) renderRemoteWebToolbar();
+    refreshSessions(false);
+  }, 5000);
+});
 </script>
 </body>
 </html>`

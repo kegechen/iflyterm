@@ -7780,3 +7780,305 @@ span.alias-pill:active { transform: none; }
   }
   .desktop-inline { display: none; }
 }
+
+/* ============================================================================
+ * Remote Web (Relay QR Login M3) UI Styles (WCAG 2.1 AA, §1.1 & §3.1-3.3)
+ * ============================================================================ */
+
+.remote-web-badge {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  border: 1px solid transparent;
+  transition: filter 0.14s ease, transform 0.1s ease;
+}
+.remote-web-badge:hover { filter: brightness(0.96); }
+.remote-web-badge:focus-visible {
+  outline: 2px solid var(--accent-blue-text);
+  outline-offset: 1px;
+}
+.remote-web-badge.temp,
+.remote-web-pill.temp {
+  color: #92400E;
+  background: rgba(217, 119, 6, 0.12);
+  border-color: rgba(217, 119, 6, 0.34);
+}
+[data-theme="dark"] .remote-web-badge.temp,
+[data-theme="dark"] .remote-web-pill.temp {
+  color: #FBBF24;
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.38);
+}
+.remote-web-badge.trusted,
+.remote-web-pill.trusted {
+  color: #1D4ED8;
+  background: rgba(37, 99, 235, 0.10);
+  border-color: rgba(37, 99, 235, 0.28);
+}
+[data-theme="dark"] .remote-web-badge.trusted,
+[data-theme="dark"] .remote-web-pill.trusted {
+  color: #60A5FA;
+  background: rgba(59, 130, 246, 0.18);
+  border-color: rgba(59, 130, 246, 0.38);
+}
+
+.remote-web-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  border: 1px solid transparent;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.popover-menu.remote-web-popover-menu {
+  width: 268px;
+  padding: 12px;
+}
+.remote-web-popover {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.remote-web-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.remote-web-pop-pc {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+.remote-web-pop-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--bg-card-tool);
+  border: 1px solid var(--border-subtle);
+}
+.remote-web-pop-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  min-width: 0;
+}
+.remote-web-pop-k {
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+.remote-web-pop-v {
+  color: var(--text-primary);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+  min-width: 0;
+}
+.remote-web-pop-note {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+.remote-web-logout-btn {
+  width: 100%;
+  min-height: 36px;
+  padding: 0 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  color: var(--danger-text);
+  background: transparent;
+  border: 1px solid var(--danger-text);
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.remote-web-logout-btn:hover {
+  background: rgba(220, 38, 38, 0.10);
+}
+.remote-web-logout-btn:focus-visible {
+  outline: 2px solid var(--accent-blue-text);
+  outline-offset: 2px;
+}
+
+.remote-web-menu-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px 2px 2px;
+}
+.remote-web-menu-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 8px 4px;
+}
+.remote-web-menu-rem {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+.popover-item.is-restricted-disabled,
+.btn-secondary.is-restricted-disabled {
+  opacity: 0.62;
+  cursor: not-allowed;
+}
+.popover-sub-hint {
+  display: block;
+  margin-left: auto;
+  padding-left: 8px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+/* 503 PC Offline Non-Blocking Amber Banner (never logs out, never clears draft) */
+.remote-offline-banner {
+  flex-shrink: 0;
+  padding: 8px 14px;
+  background: #FFFBEB;
+  border-bottom: 1px solid rgba(217, 119, 6, 0.36);
+  color: #92400E;
+}
+[data-theme="dark"] .remote-offline-banner {
+  background: rgba(245, 158, 11, 0.14);
+  border-bottom-color: rgba(245, 158, 11, 0.38);
+  color: #FBBF24;
+}
+.remote-offline-banner-inner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+.remote-offline-icon {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.remote-offline-msg {
+  flex: 1 1 220px;
+  font-weight: 500;
+}
+.remote-offline-cd {
+  font-size: 11.5px;
+  opacity: 0.85;
+  white-space: nowrap;
+}
+.remote-offline-retry-btn {
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid currentColor;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.remote-offline-retry-btn:hover {
+  background: rgba(217, 119, 6, 0.14);
+}
+.remote-offline-retry-btn:focus-visible {
+  outline: 2px solid var(--accent-blue-text);
+  outline-offset: 2px;
+}
+
+/* 401 Session Expired Blocking Overlay (z-index: 95, §3.2) */
+.remote-expired-root {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(15, 23, 42, 0.62);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+.remote-expired-card {
+  width: 100%;
+  max-width: 392px;
+  padding: 24px 22px 20px;
+  border-radius: 16px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-md);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+.remote-expired-icon {
+  width: 52px;
+  height: 52px;
+  border-radius: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--danger-text);
+  background: rgba(220, 38, 38, 0.10);
+}
+[data-theme="dark"] .remote-expired-icon {
+  background: rgba(239, 68, 68, 0.16);
+}
+.remote-expired-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+.remote-expired-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+.remote-expired-btn {
+  width: 100%;
+  min-height: 40px;
+  margin-top: 4px;
+  border-radius: 8px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+@media (max-width: 767px) {
+  .remote-web-logout-btn,
+  .remote-offline-retry-btn,
+  .remote-expired-btn {
+    min-height: 44px;
+  }
+}

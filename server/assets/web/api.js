@@ -1,6 +1,99 @@
 // HTTP & WebSocket API client for iFlyTerm Web Chat.
 // All mutations (including sending prompts) use REST endpoints so errors/409 conflicts are surfaced cleanly.
 
+import {
+  REMOTE_WEB_SESSION_ENDPOINT,
+  REMOTE_WEB_LOGOUT_ENDPOINT,
+  injectRemoteWebCsrfHeaders,
+  normalizeRemoteWebSession,
+  classifyRemoteWebHttpStatus
+} from './remote_web.js';
+
+let _remoteWebMode = false;
+let _remoteWebHooks = {
+  onUnauthorized: null,
+  onServiceUnavailable: null,
+  onServiceRecovered: null,
+  onRestricted: null
+};
+
+export function setRemoteWebApiState({
+  active = false,
+  onUnauthorized = null,
+  onServiceUnavailable = null,
+  onServiceRecovered = null,
+  onRestricted = null
+} = {}) {
+  _remoteWebMode = Boolean(active);
+  _remoteWebHooks = {
+    onUnauthorized,
+    onServiceUnavailable,
+    onServiceRecovered,
+    onRestricted
+  };
+}
+
+export function isRemoteWebMode() {
+  return _remoteWebMode;
+}
+
+export async function probeRemoteWebSession() {
+  try {
+    const res = await fetch(REMOTE_WEB_SESSION_ENDPOINT, {
+      method: 'GET',
+      credentials: 'same-origin',
+      cache: 'no-store'
+    });
+    if (!res.ok) {
+      return { status: res.status, session: null };
+    }
+    const data = await res.json().catch(() => null);
+    const session = normalizeRemoteWebSession(data);
+    return { status: res.status, session };
+  } catch {
+    return { status: 0, session: null };
+  }
+}
+
+export async function logoutRemoteWebSession() {
+  const res = await fetch(REMOTE_WEB_LOGOUT_ENDPOINT, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: injectRemoteWebCsrfHeaders({ 'Content-Type': 'application/json' }, 'POST'),
+    body: '{}'
+  });
+  const text = await res.text().catch(() => '');
+  let data = null;
+  if (text) {
+    try { data = JSON.parse(text); } catch { data = null; }
+  }
+  if (!res.ok) {
+    const msg = (data && (data.error || data.message || data.code)) || text || ('HTTP ' + res.status);
+    throw new ApiError(msg, res.status, data);
+  }
+  return data || { ok: true };
+}
+
+function handleRemoteWebResponse(url, method, status) {
+  if (!_remoteWebMode) return null;
+  const isWebMeta = String(url || '').startsWith('/_web/');
+  if (isWebMeta) return null;
+  if (status >= 200 && status < 300) {
+    _remoteWebHooks.onServiceRecovered && _remoteWebHooks.onServiceRecovered();
+    return null;
+  }
+  const decision = classifyRemoteWebHttpStatus({ status, url, method, isRemoteWeb: true });
+  if (decision.action === 'expired_401') {
+    _remoteWebHooks.onUnauthorized && _remoteWebHooks.onUnauthorized({ status, url, method });
+  } else if (decision.action === 'offline_503') {
+    _remoteWebHooks.onServiceUnavailable && _remoteWebHooks.onServiceUnavailable({ status, url, method });
+  } else if (decision.action === 'restricted') {
+    _remoteWebHooks.onRestricted && _remoteWebHooks.onRestricted(decision.message, url);
+    return decision.message;
+  }
+  return null;
+}
+
 function authHeaders(extra = {}) {
   return { ...extra };
 }
@@ -16,14 +109,18 @@ export class ApiError extends Error {
 }
 
 async function requestJson(url, opts = {}) {
+  const method = String((opts && opts.method) || 'GET').toUpperCase();
+  const baseHeaders = {
+    ...(opts.body && !(opts.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
+    ...(opts.headers || {})
+  };
+  const headers = injectRemoteWebCsrfHeaders(baseHeaders, method);
   const res = await fetch(url, {
     credentials: 'same-origin',
     ...opts,
-    headers: {
-      ...(opts.body && !(opts.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
-      ...(opts.headers || {})
-    }
+    headers
   });
+  const restrictedMsg = handleRemoteWebResponse(url, method, res.status);
   if (res.status === 204) return null;
   const text = await res.text();
   let data = null;
@@ -31,7 +128,7 @@ async function requestJson(url, opts = {}) {
     try { data = JSON.parse(text); } catch { data = null; }
   }
   if (!res.ok) {
-    const msg = (data && (data.error || data.message)) || text || ('HTTP ' + res.status);
+    const msg = restrictedMsg || (data && (data.error || data.message)) || text || ('HTTP ' + res.status);
     throw new ApiError(msg, res.status, data);
   }
   return data;
@@ -300,7 +397,9 @@ export function fileInlineUrl(filePath) {
 }
 
 export async function headFile(filePath) {
-  const res = await fetch(fileDownloadUrl(filePath), { method: 'HEAD', credentials: 'same-origin' });
+  const url = fileDownloadUrl(filePath);
+  const res = await fetch(url, { method: 'HEAD', credentials: 'same-origin' });
+  handleRemoteWebResponse(url, 'HEAD', res.status);
   if (!res.ok) return null;
   const len = Number(res.headers.get('Content-Length') || '-1');
   return {
@@ -310,8 +409,10 @@ export async function headFile(filePath) {
 }
 
 export async function fetchFileBlob(filePath, signal) {
-  const res = await fetch(fileDownloadUrl(filePath), { credentials: 'same-origin', signal });
-  if (!res.ok) throw new ApiError('文件加载失败', res.status);
+  const url = fileDownloadUrl(filePath);
+  const res = await fetch(url, { credentials: 'same-origin', signal });
+  const restrictedMsg = handleRemoteWebResponse(url, 'GET', res.status);
+  if (!res.ok) throw new ApiError(restrictedMsg || '文件加载失败', res.status);
   return res.blob();
 }
 
@@ -507,21 +608,22 @@ export async function streamBtwAsk({
   const res = await fetch('/api/agy/btw', {
     method: 'POST',
     credentials: 'same-origin',
-    headers: authHeaders({
+    headers: injectRemoteWebCsrfHeaders(authHeaders({
       'Content-Type': 'application/json',
       Accept: 'text/event-stream'
-    }),
+    }), 'POST'),
     body: JSON.stringify(body),
     signal
   });
 
+  const restrictedMsg = handleRemoteWebResponse('/api/agy/btw', 'POST', res.status);
   if (!res.ok) {
     const text = await res.text().catch(() => '');
     let data = null;
     if (text) {
       try { data = JSON.parse(text); } catch { data = null; }
     }
-    const msg = (data && (data.error || data.message)) || text || ('HTTP ' + res.status);
+    const msg = restrictedMsg || (data && (data.error || data.message)) || text || ('HTTP ' + res.status);
     const err = new ApiError(msg, res.status, data);
     if (onError) onError(err);
     throw err;
@@ -619,8 +721,11 @@ export class ChatSocket {
     this.attempt = 0;
     this.reconnectTimer = null;
     this.closed = false;
+    this.halted = false;
+    this._probing = false;
 
     this._onResume = () => {
+      if (this.halted || this.closed || this._probing) return;
       if (this.target && (!this.ws || this.ws.readyState === WebSocket.CLOSED)) {
         this._connect(this.gen);
       }
@@ -630,6 +735,7 @@ export class ChatSocket {
       if (!document.hidden) this._onResume();
     });
     this._watchdog = setInterval(() => {
+      if (this.halted || this.closed || this._probing) return;
       if (!document.hidden && this.target && (!this.ws || this.ws.readyState === WebSocket.CLOSED)) {
         this._connect(this.gen);
       }
@@ -637,12 +743,23 @@ export class ChatSocket {
   }
 
   connect({ conversationId = '', pid = 0, limit = 25 }) {
+    if (this.halted) return this.gen;
     this.disconnect();
     this.closed = false;
     this.attempt = 0;
     this.target = { conversationId, pid, limit };
     this._connect(this.gen);
     return this.gen;
+  }
+
+  // Permanently stops all future reconnects and watchdogs (used on Remote Web 401 expiry).
+  halt() {
+    this.halted = true;
+    this.disconnect();
+    if (this._watchdog) {
+      clearInterval(this._watchdog);
+      this._watchdog = null;
+    }
   }
 
   // Update reconnect target in-place (e.g. after pid-only promotion or /clear) without dropping active WS.
@@ -653,7 +770,7 @@ export class ChatSocket {
   }
 
   _connect(gen) {
-    if (this.closed || gen !== this.gen || !this.target) return;
+    if (this.halted || this.closed || gen !== this.gen || !this.target) return;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -676,6 +793,9 @@ export class ChatSocket {
     sock.onopen = () => {
       if (gen !== this.gen || this.ws !== sock) return;
       this.attempt = 0;
+      if (_remoteWebMode) {
+        _remoteWebHooks.onServiceRecovered && _remoteWebHooks.onServiceRecovered();
+      }
       this.onStatus && this.onStatus('open', gen);
     };
     sock.onmessage = ev => {
@@ -690,21 +810,56 @@ export class ChatSocket {
       if (gen !== this.gen || this.ws !== sock) return;
       this.onStatus && this.onStatus('error', gen);
     };
-    sock.onclose = () => {
+    sock.onclose = ev => {
       if (gen !== this.gen || this.ws !== sock) return;
       this.ws = null;
       this.onStatus && this.onStatus('closed', gen);
-      const delay = Math.min(1000 * Math.pow(2, this.attempt), 6000);
-      this.attempt++;
-      this.reconnectTimer = setTimeout(() => {
-        this.reconnectTimer = null;
-        this._connect(gen);
-      }, delay);
+      if (this.halted || this.closed) return;
+
+      const scheduleNext = () => {
+        if (this.halted || this.closed || gen !== this.gen) return;
+        if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+          return;
+        }
+        const delay = Math.min(1000 * Math.pow(2, this.attempt), 6000);
+        this.attempt++;
+        this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = null;
+          if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+            return;
+          }
+          this._connect(gen);
+        }, delay);
+      };
+
+      const closeCode = ev && typeof ev.code === 'number' ? ev.code : 1006;
+      if (_remoteWebMode && (closeCode === 1006 || closeCode === 1008 || closeCode === 1011)) {
+        this._probing = true;
+        probeRemoteWebSession().then(probe => {
+          if (this.halted || this.closed || gen !== this.gen) return;
+          if (probe.status === 401) {
+            this.halt();
+            _remoteWebHooks.onUnauthorized && _remoteWebHooks.onUnauthorized({ status: 401, source: 'ws' });
+            return;
+          }
+          if (probe.status === 503) {
+            _remoteWebHooks.onServiceUnavailable && _remoteWebHooks.onServiceUnavailable({ status: 503, source: 'ws' });
+          }
+          scheduleNext();
+        }).catch(() => {
+          scheduleNext();
+        }).finally(() => {
+          if (gen === this.gen) this._probing = false;
+        });
+        return;
+      }
+      scheduleNext();
     };
   }
 
   disconnect() {
     this.closed = true;
+    this._probing = false;
     this.gen++;
     this.target = null;
     this.onGen && this.onGen(this.gen);

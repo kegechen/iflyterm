@@ -9,6 +9,18 @@ set -euo pipefail
 #   Behind reverse proxy / Cloudflare Tunnel (127.0.0.1:18445):
 #     sudo bash install-relay.sh --binary ./iflyterm-relay --public-host relay.example.com \
 #       --listen 127.0.0.1:18445 --trusted-proxy-cidrs 127.0.0.1/32 --client-ip-header CF-Connecting-IP
+#   With optional public Remote Web Gateway (behind Caddy HTTPS :443 -> 127.0.0.1:18447):
+#     sudo bash install-relay.sh --binary ./iflyterm-relay --public-host relay.example.com \
+#       --listen 127.0.0.1:18445 --trusted-proxy-cidrs 127.0.0.1/32 \
+#       --web-listen 127.0.0.1:18447 --web-public-host app.example.com
+#
+#   Example Caddyfile snippet for the Remote Web Gateway (443 -> 127.0.0.1:18447):
+#     app.example.com {
+#       header Strict-Transport-Security "max-age=31536000; includeSubDomains"
+#       reverse_proxy 127.0.0.1:18447 {
+#         flush_interval -1
+#       }
+#     }
 
 BINARY="./iflyterm-relay"
 LISTEN=":443"
@@ -18,6 +30,8 @@ TLS_KEY=""
 TRUSTED_PROXY_CIDRS=""
 CLIENT_IP_HEADER=""
 ADMIN_LISTEN=""
+WEB_LISTEN=""
+WEB_PUBLIC_HOST=""
 ISSUER_PUBKEY_FILE=""
 REVOCATION_PUBKEY_FILE=""
 REVOKED_FILE=""
@@ -31,8 +45,8 @@ validate_exec_arg() {
   if [[ -z "$val" ]]; then
     return 0
   fi
-  if [[ "$val" =~ [[:space:][:cntrl:]%\$\`\"\'\\] ]]; then
-    echo "ERROR: unsafe characters in ${name}: value must not contain whitespace, control chars, quotes, backslash, '$', backtick, or '%'" >&2
+  if [[ "$val" =~ [[:space:][:cntrl:]%\$\`\"\'\\\;] ]]; then
+    echo "ERROR: unsafe characters in ${name}: value must not contain whitespace, control chars, quotes, backslash, ';', '$', backtick, or '%'" >&2
     exit 1
   fi
 }
@@ -54,6 +68,8 @@ while [[ $# -gt 0 ]]; do
     --trusted-proxy-cidrs) require_arg_value "$1" "$#"; TRUSTED_PROXY_CIDRS="$2"; shift 2 ;;
     --client-ip-header) require_arg_value "$1" "$#"; CLIENT_IP_HEADER="$2"; shift 2 ;;
     --admin-listen) require_arg_value "$1" "$#"; ADMIN_LISTEN="$2"; shift 2 ;;
+    --web-listen) require_arg_value "$1" "$#"; WEB_LISTEN="$2"; shift 2 ;;
+    --web-public-host) require_arg_value "$1" "$#"; WEB_PUBLIC_HOST="$2"; shift 2 ;;
     --issuer-pubkey-file) require_arg_value "$1" "$#"; ISSUER_PUBKEY_FILE="$2"; shift 2 ;;
     --revocation-pubkey-file) require_arg_value "$1" "$#"; REVOCATION_PUBKEY_FILE="$2"; shift 2 ;;
     --revoked-file) require_arg_value "$1" "$#"; REVOKED_FILE="$2"; shift 2 ;;
@@ -72,6 +88,14 @@ if [[ ( -n "$TLS_CERT" && -z "$TLS_KEY" ) || ( -z "$TLS_CERT" && -n "$TLS_KEY" )
   echo "ERROR: --tls-cert and --tls-key must be specified together" >&2
   exit 1
 fi
+if [[ ( -n "$WEB_LISTEN" && -z "$WEB_PUBLIC_HOST" ) || ( -z "$WEB_LISTEN" && -n "$WEB_PUBLIC_HOST" ) ]]; then
+  echo "ERROR: --web-listen and --web-public-host must be specified together" >&2
+  exit 1
+fi
+if [[ -n "$WEB_PUBLIC_HOST" && ( "$WEB_PUBLIC_HOST" == *"://"* || "$WEB_PUBLIC_HOST" == *"/"* ) ]]; then
+  echo "ERROR: --web-public-host must be a bare host[:port] without scheme or path (e.g. app.ifly.qzz.io)" >&2
+  exit 1
+fi
 for kv in \
   "LISTEN:${LISTEN}" \
   "PUBLIC_HOST:${PUBLIC_HOST}" \
@@ -80,6 +104,8 @@ for kv in \
   "TRUSTED_PROXY_CIDRS:${TRUSTED_PROXY_CIDRS}" \
   "CLIENT_IP_HEADER:${CLIENT_IP_HEADER}" \
   "ADMIN_LISTEN:${ADMIN_LISTEN}" \
+  "WEB_LISTEN:${WEB_LISTEN}" \
+  "WEB_PUBLIC_HOST:${WEB_PUBLIC_HOST}" \
   "ISSUER_PUBKEY_FILE:${ISSUER_PUBKEY_FILE}" \
   "REVOCATION_PUBKEY_FILE:${REVOCATION_PUBKEY_FILE}" \
   "REVOKED_FILE:${REVOKED_FILE}" \
@@ -136,6 +162,9 @@ if [[ -n "$CLIENT_IP_HEADER" ]]; then
 fi
 if [[ -n "$ADMIN_LISTEN" ]]; then
   EXTRA_ARGS+=" --admin-listen ${ADMIN_LISTEN}"
+fi
+if [[ -n "$WEB_LISTEN" && -n "$WEB_PUBLIC_HOST" ]]; then
+  EXTRA_ARGS+=" --web-listen ${WEB_LISTEN} --web-public-host ${WEB_PUBLIC_HOST}"
 fi
 if [[ -n "$ISSUER_PUBKEY_FILE" ]]; then
   EXTRA_ARGS+=" --issuer-pubkey-file ${ISSUER_PUBKEY_FILE}"

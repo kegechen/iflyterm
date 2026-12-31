@@ -7,6 +7,7 @@
 <script src="/assets/web/theme.js?v={{ASSET_VER}}"></script>
 <link rel="stylesheet" href="/assets/web/styles.css?v={{ASSET_VER}}">
 <link rel="modulepreload" href="/assets/web/api.js">
+<link rel="modulepreload" href="/assets/web/remote_web.js">
 <link rel="modulepreload" href="/assets/web/store.js">
 <link rel="modulepreload" href="/assets/web/markdown.js">
 <link rel="modulepreload" href="/assets/web/components.js">
@@ -27,6 +28,7 @@
           <span class="conn-dot ok" id="connDot" title="已连接"></span>
         </div>
         <div class="host-sub-row">
+          <button type="button" class="remote-web-badge hidden" id="btnRemoteWebBadge" title="中转网页会话"></button>
           <div class="host-sub" id="hostSub">正在加载会话...</div>
           <button type="button" class="sidebar-fed-pill hidden" id="btnSidebarFedPill" title="管理跨主机协同与互信"></button>
         </div>
@@ -108,6 +110,9 @@
         </button>
       </div>
     </header>
+
+    <!-- 中转网页 503 目标电脑离线/重连非阻断横幅 -->
+    <div class="remote-offline-banner hidden" id="remoteOfflineBanner" role="status" aria-live="polite"></div>
 
     <!-- 会话内搜索条 -->
     <div class="chat-search-bar hidden" id="chatSearchBar">
@@ -255,6 +260,7 @@
 <div id="confirmRoot" class="confirm-root hidden"></div>
 <div id="lightboxRoot" class="lightbox-root hidden"></div>
 <div id="toastRoot" class="toast-root" aria-live="polite"></div>
+<div id="remoteExpiredRoot" class="remote-expired-root hidden"></div>
 
 <script type="module" src="/assets/web/app.js?v={{ASSET_VER}}"></script>
 </body>

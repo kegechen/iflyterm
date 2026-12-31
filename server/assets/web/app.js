@@ -49,8 +49,22 @@ import {
   streamBtwAsk,
   ChatSocket,
   fetchFedHosts,
-  sendFedMessage
+  sendFedMessage,
+  setRemoteWebApiState,
+  probeRemoteWebSession,
+  logoutRemoteWebSession
 } from './api.js';
+import {
+  REMOTE_WEB_LOGIN_LOGGED_OUT_URL,
+  REMOTE_WEB_LOGIN_EXPIRED_URL,
+  REMOTE_WEB_RESTRICTED_HINT,
+  REMOTE_WEB_SVG_ICONS,
+  buildRemoteWebBadgeModel,
+  buildRemoteWebPopoverHtml,
+  buildRemoteWebOfflineBannerText,
+  shouldAllowRemoteFullPoll,
+  isRemoteLogoutAlreadyEndedError
+} from './remote_web.js';
 import {
   describeFedHostStatus,
   matchPairedCrossHost,
@@ -420,7 +434,10 @@ const roleFilterBar = $('roleFilterBar');
 const attentionBar = $('attentionBar');
 const sidebarList = $('sidebarList');
 const hostBlock = $('hostBlock');
+const btnRemoteWebBadge = $('btnRemoteWebBadge');
 const btnSidebarFedPill = $('btnSidebarFedPill');
+const remoteOfflineBanner = $('remoteOfflineBanner');
+const remoteExpiredRoot = $('remoteExpiredRoot');
 const btnNewChat = $('btnNewChat');
 const btnSidebarTerminal = $('btnSidebarTerminal');
 const btnGlobalMore = $('btnGlobalMore');
@@ -3749,7 +3766,12 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
       }
     }
 
-    if (tabsOnly && tabsChanged) {
+    if (tabsOnly && tabsChanged && shouldAllowRemoteFullPoll(
+      remoteWebState.active,
+      document.hidden,
+      Date.now(),
+      remoteWebState.lastUserInputAt
+    )) {
       refreshConversationsList(false, { tabsOnly: false });
     }
 
@@ -3811,10 +3833,18 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
 
 function scheduleNextPoll() {
   if (convPollTimer) clearTimeout(convPollTimer);
+  if (remoteWebState.expired401) return;
   const interval = document.hidden ? 20000 : 4000;
   convPollTimer = setTimeout(async () => {
+    if (remoteWebState.expired401) return;
     convPollCount++;
-    const needFull = (convPollCount % 5 === 0);
+    const allowFull = shouldAllowRemoteFullPoll(
+      remoteWebState.active,
+      document.hidden,
+      Date.now(),
+      remoteWebState.lastUserInputAt
+    );
+    const needFull = (convPollCount % 5 === 0) && allowFull;
     await refreshConversationsList(false, { tabsOnly: !needFull });
     scheduleNextPoll();
   }, interval);
@@ -5529,7 +5559,12 @@ function openConvCardMenu(card, anchorOrPoint) {
     html += '<button type="button" class="popover-item" data-card-pop="alias"><span>🏷 名称与别名</span></button>';
     html += '<button type="button" class="popover-item" data-card-pop="role"><span>🎭 设置角色</span></button>';
     if (!isHistory) {
-      html += '<button type="button" class="popover-item" data-card-pop="fed-expose"><span>跨机接入设置</span></button>';
+      if (remoteWebState.active) {
+        html += '<button type="button" class="popover-item is-restricted-disabled" disabled title="' + escapeHtml(REMOTE_WEB_RESTRICTED_HINT) + '">'
+          + '<span>跨机接入设置</span><span class="popover-sub-hint">' + escapeHtml(REMOTE_WEB_RESTRICTED_HINT) + '</span></button>';
+      } else {
+        html += '<button type="button" class="popover-item" data-card-pop="fed-expose"><span>跨机接入设置</span></button>';
+      }
     }
     if (cardAlias) {
       html += '<button type="button" class="popover-item" data-card-pop="copy-alias"><span>复制别名 ' + escapeHtml('@' + cardAlias) + '</span></button>';
@@ -5546,7 +5581,12 @@ function openConvCardMenu(card, anchorOrPoint) {
     const isWinHost = String((store.host && store.host.os) || '').toLowerCase() === 'windows';
     if (isWinHost) {
       const label = (tab && tab.headless) ? '🖥 在电脑终端显示（后台）' : '🖥 在电脑终端显示';
-      html += '<button type="button" class="popover-item" data-card-pop="open-desktop"><span>' + label + '</span></button>';
+      if (remoteWebState.active) {
+        html += '<button type="button" class="popover-item is-restricted-disabled" disabled title="' + escapeHtml(REMOTE_WEB_RESTRICTED_HINT) + '">'
+          + '<span>' + label + '</span><span class="popover-sub-hint">' + escapeHtml(REMOTE_WEB_RESTRICTED_HINT) + '</span></button>';
+      } else {
+        html += '<button type="button" class="popover-item" data-card-pop="open-desktop"><span>' + label + '</span></button>';
+      }
     }
     html += '<div class="popover-sep"></div>'
       + '<button type="button" class="popover-item danger" data-card-pop="close-tab"><span>× 关闭电脑终端标签</span></button>';
@@ -7002,7 +7042,11 @@ function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '
                   : 'AStudio 桌面端当前未在线，请确认电脑端已开启远程控制。');
               astudioStatusEl.innerHTML = '<div id="launchAStudioOfflineHint" style="margin-bottom:8px">' + offlineMsg + '</div>'
                 + '<div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">'
-                + (st.can_launch ? '<button type="button" class="btn-primary" id="btnLaunchStartAStudio">启动本机 AStudio</button>' : '')
+                + (st.can_launch
+                  ? (remoteWebState.active
+                    ? '<button type="button" class="btn-secondary is-restricted-disabled" disabled title="' + escapeHtml(REMOTE_WEB_RESTRICTED_HINT) + '">启动本机 AStudio（' + escapeHtml(REMOTE_WEB_RESTRICTED_HINT) + '）</button>'
+                    : '<button type="button" class="btn-primary" id="btnLaunchStartAStudio">启动本机 AStudio</button>')
+                  : '')
                 + '<button type="button" class="btn-secondary" id="btnLaunchRefreshAStudio">刷新状态</button>'
                 + '<button type="button" class="btn-secondary" id="btnLaunchOpenAStudioCfg">AStudio 绑定管理</button>'
                 + '</div>';
@@ -8251,7 +8295,11 @@ function openAStudioModal({ onAuthenticated = null } = {}) {
               : ((st.local_installed && !st.local_running)
                 ? '<div class="auth-warn" style="margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">'
                   + '<span>检测到本机 AStudio 尚未启动，请先启动并在桌面端开启远程控制。</span>'
-                  + (st.can_launch ? '<button type="button" class="btn-secondary" id="btnAStudioStartLocal">启动本机 AStudio</button>' : '')
+                  + (st.can_launch
+                    ? (remoteWebState.active
+                      ? '<button type="button" class="btn-secondary is-restricted-disabled" disabled title="' + escapeHtml(REMOTE_WEB_RESTRICTED_HINT) + '">启动本机 AStudio（' + escapeHtml(REMOTE_WEB_RESTRICTED_HINT) + '）</button>'
+                      : '<button type="button" class="btn-secondary" id="btnAStudioStartLocal">启动本机 AStudio</button>')
+                    : '')
                   + '</div>'
                 : '');
             wrap.innerHTML = ''
@@ -8468,7 +8516,9 @@ function openAStudioModal({ onAuthenticated = null } = {}) {
             + (st.connected && st.desktop_online
               ? '<button type="button" class="btn-primary" id="btnAStudioNew">新建 AStudio 对话</button>'
               : (st.can_launch
-                ? '<button type="button" class="btn-primary" id="btnAStudioStartLocal">启动本机 AStudio</button>'
+                ? (remoteWebState.active
+                  ? '<button type="button" class="btn-secondary is-restricted-disabled" disabled title="' + escapeHtml(REMOTE_WEB_RESTRICTED_HINT) + '">启动本机 AStudio（' + escapeHtml(REMOTE_WEB_RESTRICTED_HINT) + '）</button>'
+                  : '<button type="button" class="btn-primary" id="btnAStudioStartLocal">启动本机 AStudio</button>')
                   + '<button type="button" class="btn-secondary" id="btnAStudioRefresh">刷新连接状态</button>'
                 : '<button type="button" class="btn-secondary" id="btnAStudioRefresh">刷新连接状态</button>'))
             + '<button type="button" class="btn-secondary" id="btnAStudioLogout">解除绑定并退出</button>'
@@ -9518,14 +9568,22 @@ btnGlobalMore.onclick = () => {
   const fedSub = store.fed.lockdown
     ? '（急停生效中）'
     : (store.fed.hosts.length > 0 ? ('（' + store.fed.hosts.length + ' 台已配对）') : '');
+  const fedItemHtml = remoteWebState.active
+    ? '<button type="button" class="popover-item" data-pop="fed-hub"><span>跨主机协同与互信' + escapeHtml(fedSub) + '</span><span class="popover-sub-hint">策略修改' + escapeHtml(REMOTE_WEB_RESTRICTED_HINT) + '</span></button>'
+    : '<button type="button" class="popover-item" data-pop="fed-hub">跨主机协同与互信' + escapeHtml(fedSub) + '</button>';
+  const remoteLogoutHtml = remoteWebState.active
+    ? '<div class="popover-sep"></div>'
+      + '<button type="button" class="popover-item danger" data-pop="remote-web-logout">退出中转网页登录</button>'
+    : '';
   openPopover(btnGlobalMore, ''
-    + '<button type="button" class="popover-item" data-pop="fed-hub">跨主机协同与互信' + escapeHtml(fedSub) + '</button>'
+    + fedItemHtml
     + '<button type="button" class="popover-item" data-pop="settings">偏好设置（主题 / 排序 / 快捷键）</button>'
     + (isAStudioUiAvailable() ? '<button type="button" class="popover-item" data-pop="astudio">AStudio 远程控制（扫码登录 / 设备）</button>' : '')
     + '<button type="button" class="popover-item" data-pop="download-file">下载电脑文件</button>'
     + '<button type="button" class="popover-item" data-pop="refresh">刷新会话列表</button>'
     + '<div class="popover-sep"></div>'
-    + '<button type="button" class="popover-item" data-pop="open-term">打开全屏终端视图</button>');
+    + '<button type="button" class="popover-item" data-pop="open-term">打开全屏终端视图</button>'
+    + remoteLogoutHtml);
 };
 
 function resolveShareMeta() {
@@ -9660,6 +9718,17 @@ btnChatMore.onclick = () => {
   const hasConv = !!a.conversationId;
   const hasPid = a.boundPid > 0;
   let html = '';
+  if (remoteWebState.active && remoteWebState.session) {
+    const rwModel = buildRemoteWebBadgeModel(remoteWebState.session);
+    const pillCls = rwModel.isTemp ? 'remote-web-pill temp' : 'remote-web-pill trusted';
+    html += '<div class="remote-web-menu-card">'
+      + '<div class="remote-web-menu-row">'
+        + '<span class="' + pillCls + '">' + rwModel.iconSvg + '<span>' + escapeHtml(rwModel.label) + '</span></span>'
+        + '<span class="remote-web-menu-rem tabular">剩余 ' + escapeHtml(rwModel.remainingText) + '</span>'
+      + '</div>'
+      + '<button type="button" class="popover-item danger" data-pop="remote-web-logout">退出中转网页登录</button>'
+      + '</div><div class="popover-sep"></div>';
+  }
   if (hasConv || hasPid) {
     html += '<div class="popover-label">' + (a.rootConversationId ? '当前子会话' : '当前会话') + '</div>';
     if (hasConv) {
@@ -9671,7 +9740,12 @@ btnChatMore.onclick = () => {
       html += '<button type="button" class="popover-item" data-pop="role">🎭 设置会话角色</button>';
       if (hasPid) {
         const expLabel = (a.fedExposure && a.fedExposure.active) ? '（已开启）' : '（未开启）';
-        html += '<button type="button" class="popover-item" data-pop="fed-expose">跨机接入设置' + expLabel + '</button>';
+        if (remoteWebState.active) {
+          html += '<button type="button" class="popover-item is-restricted-disabled" disabled title="' + escapeHtml(REMOTE_WEB_RESTRICTED_HINT) + '">'
+            + '<span>跨机接入设置' + expLabel + '</span><span class="popover-sub-hint">' + escapeHtml(REMOTE_WEB_RESTRICTED_HINT) + '</span></button>';
+        } else {
+          html += '<button type="button" class="popover-item" data-pop="fed-expose">跨机接入设置' + expLabel + '</button>';
+        }
       }
       if (a.provider === 'astudio' || (a.conversationId && a.conversationId.startsWith('astudio:'))) {
         html += '<button type="button" class="popover-item" data-pop="astudio-model">🤖 切换 AStudio 模型 / 权限</button>';
@@ -10080,6 +10154,7 @@ popoverRoot.onclick = async e => {
   else if (pop === 'local-pick-files') handleLocalPick('files');
   else if (pop === 'local-pick-folder') handleLocalPick('folder');
   else if (pop === 'local-upload-image') imageFileInput.click();
+  else if (pop === 'remote-web-logout') triggerRemoteWebLogout();
 };
 
 popoverRoot.oncontextmenu = e => {
@@ -11423,11 +11498,16 @@ attachStrip.onkeydown = e => {
 
 if (btnLocalAdd) {
   btnLocalAdd.onclick = () => {
+    const localItemsHtml = remoteWebState.active
+      ? '<button type="button" class="popover-item is-restricted-disabled" disabled title="' + escapeHtml(REMOTE_WEB_RESTRICTED_HINT) + '">'
+          + '<span>📄 选择本机文件（直引路径）</span><span class="popover-sub-hint">' + escapeHtml(REMOTE_WEB_RESTRICTED_HINT) + '</span></button>'
+        + '<button type="button" class="popover-item is-restricted-disabled" disabled title="' + escapeHtml(REMOTE_WEB_RESTRICTED_HINT) + '">'
+          + '<span>📁 选择本机目录（直引路径）</span><span class="popover-sub-hint">' + escapeHtml(REMOTE_WEB_RESTRICTED_HINT) + '</span></button>'
+      : '<button type="button" class="popover-item" data-pop="local-pick-files"><span>📄 选择本机文件（直引路径）</span></button>'
+        + '<button type="button" class="popover-item" data-pop="local-pick-folder"><span>📁 选择本机目录（直引路径）</span></button>';
     openPopover(
       btnLocalAdd,
-      ''
-        + '<button type="button" class="popover-item" data-pop="local-pick-files"><span>📄 选择本机文件（直引路径）</span></button>'
-        + '<button type="button" class="popover-item" data-pop="local-pick-folder"><span>📁 选择本机目录（直引路径）</span></button>'
+      localItemsHtml
         + '<div class="popover-sep"></div>'
         + '<button type="button" class="popover-item" data-pop="local-upload-image"><span>🖼 上传图片附件</span></button>',
       { align: 'left', preferAbove: true }
@@ -11566,21 +11646,325 @@ document.addEventListener('visibilitychange', () => {
       timerCountdownTicker = null;
     }
   } else {
+    if (remoteWebState.expired401) return;
     updateLiveTimerCountdowns();
     syncTimerCountdownTicker();
-    refreshConversationsList(false);
+    const tabsOnlyOnVis = !shouldAllowRemoteFullPoll(
+      remoteWebState.active,
+      document.hidden,
+      Date.now(),
+      remoteWebState.lastUserInputAt
+    );
+    refreshConversationsList(false, { tabsOnly: tabsOnlyOnVis });
     scheduleNextPoll();
   }
 });
+
+// --- Remote Web (Relay QR Login M3) Thin Integration ---
+
+const REMOTE_USER_ACTIVITY_EVENTS = ['pointerdown', 'keydown', 'wheel', 'touchstart'];
+const remoteWebState = {
+  active: false,
+  session: null,
+  offline503: false,
+  offlineCountdown: 5,
+  offlineTimer: null,
+  badgeTicker: null,
+  expired401: false,
+  logoutInFlight: false,
+  lastRestrictedToastAt: 0,
+  lastUserInputAt: Date.now(),
+  userActivityBound: false
+};
+
+function onRemoteUserActivity() {
+  remoteWebState.lastUserInputAt = Date.now();
+}
+
+function bindRemoteUserActivityListeners() {
+  if (remoteWebState.userActivityBound) return;
+  remoteWebState.userActivityBound = true;
+  remoteWebState.lastUserInputAt = Date.now();
+  for (const evName of REMOTE_USER_ACTIVITY_EVENTS) {
+    window.addEventListener(evName, onRemoteUserActivity, { passive: true });
+  }
+}
+
+function unbindRemoteUserActivityListeners() {
+  if (!remoteWebState.userActivityBound) return;
+  remoteWebState.userActivityBound = false;
+  for (const evName of REMOTE_USER_ACTIVITY_EVENTS) {
+    window.removeEventListener(evName, onRemoteUserActivity);
+  }
+}
+
+function haltRemoteWebAllBackgroundWork() {
+  remoteWebState.expired401 = true;
+  remoteWebState.offline503 = false;
+  stopRemoteOfflineTimer();
+  unbindRemoteUserActivityListeners();
+  chatSocket.halt();
+  if (convPollTimer) {
+    clearTimeout(convPollTimer);
+    convPollTimer = null;
+  }
+  if (timerCountdownTicker) {
+    clearInterval(timerCountdownTicker);
+    timerCountdownTicker = null;
+  }
+  if (remoteWebState.badgeTicker) {
+    clearInterval(remoteWebState.badgeTicker);
+    remoteWebState.badgeTicker = null;
+  }
+}
+
+function renderRemoteWebBadge() {
+  if (!btnRemoteWebBadge) return;
+  if (!remoteWebState.active || !remoteWebState.session) {
+    btnRemoteWebBadge.className = 'remote-web-badge hidden';
+    btnRemoteWebBadge.innerHTML = '';
+    return;
+  }
+  const model = buildRemoteWebBadgeModel(remoteWebState.session);
+  btnRemoteWebBadge.className = 'remote-web-badge ' + model.variant;
+  btnRemoteWebBadge.innerHTML = model.iconSvg + '<span>' + escapeHtml(model.label) + '</span>';
+  btnRemoteWebBadge.title = model.title;
+  btnRemoteWebBadge.setAttribute('aria-label', model.title);
+}
+
+function stopRemoteOfflineTimer() {
+  if (remoteWebState.offlineTimer) {
+    clearInterval(remoteWebState.offlineTimer);
+    remoteWebState.offlineTimer = null;
+  }
+}
+
+function renderRemoteOfflineBanner() {
+  if (!remoteOfflineBanner) return;
+  if (!remoteWebState.active || !remoteWebState.offline503 || remoteWebState.expired401) {
+    remoteOfflineBanner.classList.add('hidden');
+    remoteOfflineBanner.innerHTML = '';
+    return;
+  }
+  const msg = buildRemoteWebOfflineBannerText(remoteWebState.session);
+  const cd = Math.max(1, remoteWebState.offlineCountdown);
+  remoteOfflineBanner.innerHTML = ''
+    + '<div class="remote-offline-banner-inner">'
+      + '<span class="remote-offline-icon">' + REMOTE_WEB_SVG_ICONS.offlineWarn + '</span>'
+      + '<span class="remote-offline-msg">' + escapeHtml(msg) + '</span>'
+      + '<span class="remote-offline-cd tabular" id="remoteOfflineCd">' + cd + 's 后重试...</span>'
+      + '<button type="button" class="remote-offline-retry-btn" id="btnRemoteOfflineRetry">立即重试</button>'
+    + '</div>';
+  remoteOfflineBanner.classList.remove('hidden');
+  const retryBtn = $('btnRemoteOfflineRetry');
+  if (retryBtn) {
+    retryBtn.onclick = () => {
+      remoteWebState.offlineCountdown = 5;
+      const cdEl = $('remoteOfflineCd');
+      if (cdEl) cdEl.textContent = '正在重试...';
+      retryBtn.disabled = true;
+      refreshConversationsList(false).finally(() => {
+        retryBtn.disabled = false;
+      });
+      if (store.active.conversationId || store.active.boundPid > 0) {
+        chatSocket.connect({
+          conversationId: store.active.conversationId || '',
+          pid: store.active.boundPid || 0,
+          limit: 25
+        });
+      }
+    };
+  }
+}
+
+function handleRemoteWebOffline503() {
+  if (!remoteWebState.active || remoteWebState.expired401) return;
+  if (!remoteWebState.offline503) {
+    remoteWebState.offline503 = true;
+    remoteWebState.offlineCountdown = 5;
+    renderRemoteOfflineBanner();
+    stopRemoteOfflineTimer();
+    remoteWebState.offlineTimer = setInterval(() => {
+      if (!remoteWebState.offline503 || remoteWebState.expired401) {
+        stopRemoteOfflineTimer();
+        return;
+      }
+      remoteWebState.offlineCountdown -= 1;
+      if (remoteWebState.offlineCountdown <= 0) {
+        remoteWebState.offlineCountdown = 5;
+        if (!document.hidden) {
+          refreshConversationsList(false, { tabsOnly: true });
+        }
+      }
+      const cdEl = $('remoteOfflineCd');
+      if (cdEl) cdEl.textContent = remoteWebState.offlineCountdown + 's 后重试...';
+    }, 1000);
+  }
+}
+
+function handleRemoteWebRecovered() {
+  if (!remoteWebState.offline503) return;
+  remoteWebState.offline503 = false;
+  stopRemoteOfflineTimer();
+  renderRemoteOfflineBanner();
+  showToast('已重新连接目标电脑');
+}
+
+function handleRemoteWebRestricted(message) {
+  const now = Date.now();
+  if (now - remoteWebState.lastRestrictedToastAt < 1800) return;
+  remoteWebState.lastRestrictedToastAt = now;
+  showToast(message);
+}
+
+function handleRemoteWebExpired() {
+  if (!remoteWebState.active || remoteWebState.expired401) return;
+  haltRemoteWebAllBackgroundWork();
+  renderRemoteOfflineBanner();
+  closePopover();
+  closeModal();
+  closeConfirmDialog(false);
+
+  if (!remoteExpiredRoot) {
+    location.replace(REMOTE_WEB_LOGIN_EXPIRED_URL);
+    return;
+  }
+  remoteExpiredRoot.innerHTML = ''
+    + '<div class="remote-expired-card" role="alertdialog" aria-modal="true" aria-labelledby="remoteExpiredTitle" aria-describedby="remoteExpiredDesc">'
+      + '<div class="remote-expired-icon">' + REMOTE_WEB_SVG_ICONS.expiredLock + '</div>'
+      + '<h2 class="remote-expired-title" id="remoteExpiredTitle">中转网页登录已失效</h2>'
+      + '<p class="remote-expired-desc" id="remoteExpiredDesc">当前会话可能已过期、长时间无操作自动登出，或已在手机/电脑端下线。本浏览器缓存与凭证已清理。</p>'
+      + '<button type="button" class="btn-primary remote-expired-btn" id="btnRemoteBackToLogin">返回扫码登录</button>'
+    + '</div>';
+  remoteExpiredRoot.classList.remove('hidden');
+  const goBtn = $('btnRemoteBackToLogin');
+  if (goBtn) {
+    goBtn.onclick = () => { location.replace(REMOTE_WEB_LOGIN_EXPIRED_URL); };
+    goBtn.focus();
+  }
+}
+
+function triggerRemoteWebLogout() {
+  if (!remoteWebState.active || remoteWebState.logoutInFlight) return;
+  closePopover();
+  if (!confirmRoot) return;
+  if (confirmResolver) closeConfirmDialog(false);
+  confirmPrevFocusEl = document.activeElement;
+  const pcName = (remoteWebState.session && remoteWebState.session.pcName) || '目标电脑';
+  const msg = '退出将立即断开与「' + pcName + '」的中转连接，并自动清理本浏览器上的缓存、Cookie 与本地存储（适用于公用电脑安全离场）。';
+
+  confirmRoot.innerHTML = '<div class="modal-card confirm-card" role="alertdialog" aria-modal="true" aria-labelledby="confirmTitleText" aria-describedby="confirmMsgText" tabindex="-1">'
+    + '<div class="modal-head"><span id="confirmTitleText">退出中转网页登录？</span>'
+    + '<button type="button" class="mini-btn" id="btnCloseConfirm" aria-label="关闭确认弹窗">×</button></div>'
+    + '<div class="modal-body"><div class="confirm-msg" id="confirmMsgText">' + escapeHtml(msg) + '</div></div>'
+    + '<div class="modal-foot">'
+    + '<button type="button" class="btn-secondary" id="btnConfirmCancel">取消</button>'
+    + '<button type="button" class="btn-danger-solid" id="btnConfirmOk">确认退出并清理</button>'
+    + '</div></div>';
+  confirmRoot.classList.remove('hidden');
+
+  const btnClose = confirmRoot.querySelector('#btnCloseConfirm');
+  const btnCancel = confirmRoot.querySelector('#btnConfirmCancel');
+  const btnOk = confirmRoot.querySelector('#btnConfirmOk');
+  const dialog = confirmRoot.querySelector('.confirm-card');
+
+  const dismissIfIdle = () => {
+    if (remoteWebState.logoutInFlight) return;
+    closeConfirmDialog(false);
+  };
+  if (btnClose) btnClose.onclick = dismissIfIdle;
+  if (btnCancel) btnCancel.onclick = dismissIfIdle;
+  confirmRoot.onclick = e => {
+    if (e.target === confirmRoot) dismissIfIdle();
+  };
+  confirmTrapHandler = e => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      dismissIfIdle();
+    }
+  };
+  confirmRoot.addEventListener('keydown', confirmTrapHandler);
+
+  if (btnOk) {
+    btnOk.onclick = async () => {
+      if (remoteWebState.logoutInFlight) return;
+      remoteWebState.logoutInFlight = true;
+      btnOk.disabled = true;
+      btnOk.textContent = '正在退出...';
+      if (btnCancel) btnCancel.disabled = true;
+      if (btnClose) btnClose.disabled = true;
+      try {
+        await logoutRemoteWebSession();
+        haltRemoteWebAllBackgroundWork();
+        location.replace(REMOTE_WEB_LOGIN_LOGGED_OUT_URL);
+      } catch (err) {
+        const errCode = (err && (err.code || (err.data && err.data.code))) || '';
+        if (isRemoteLogoutAlreadyEndedError(err && err.status, errCode)) {
+          haltRemoteWebAllBackgroundWork();
+          location.replace(REMOTE_WEB_LOGIN_LOGGED_OUT_URL);
+          return;
+        }
+        remoteWebState.logoutInFlight = false;
+        btnOk.disabled = false;
+        btnOk.textContent = '确认退出并清理';
+        if (btnCancel) btnCancel.disabled = false;
+        if (btnClose) btnClose.disabled = false;
+        showToast('退出失败：' + ((err && err.message) || '网络异常'));
+      }
+    };
+  }
+  if (btnCancel) btnCancel.focus();
+  else if (dialog) dialog.focus();
+}
+
+if (btnRemoteWebBadge) {
+  btnRemoteWebBadge.onclick = e => {
+    e.stopPropagation();
+    if (!remoteWebState.active || !remoteWebState.session) return;
+    openPopover(btnRemoteWebBadge, buildRemoteWebPopoverHtml(remoteWebState.session, escapeHtml), {
+      menuClass: 'remote-web-popover-menu'
+    });
+  };
+}
+
+async function initRemoteWebSession() {
+  const probe = await probeRemoteWebSession();
+  if (!probe || !probe.session) {
+    // Local direct mode (404 / non-ok): zero DOM mutations, zero popups, zero error toasts.
+    return;
+  }
+  remoteWebState.active = true;
+  remoteWebState.session = probe.session;
+  bindRemoteUserActivityListeners();
+  setRemoteWebApiState({
+    active: true,
+    onUnauthorized: handleRemoteWebExpired,
+    onServiceUnavailable: handleRemoteWebOffline503,
+    onServiceRecovered: handleRemoteWebRecovered,
+    onRestricted: handleRemoteWebRestricted
+  });
+  renderRemoteWebBadge();
+  if (remoteWebState.badgeTicker) clearInterval(remoteWebState.badgeTicker);
+  remoteWebState.badgeTicker = setInterval(() => {
+    if (!remoteWebState.active || remoteWebState.expired401) return;
+    renderRemoteWebBadge();
+  }, 30000);
+}
 
 // Bootstrap
 applyTheme(store.prefs.theme);
 initResizers();
 initRoleFilterObserver();
 updateComposerButtons();
-ensureRolePresets().catch(() => {});
-refreshFedHosts().catch(() => {});
-refreshConversationsList(true).then(() => scheduleNextPoll());
+initRemoteWebSession()
+  .catch(() => {})
+  .finally(() => {
+    if (remoteWebState.expired401) return;
+    ensureRolePresets().catch(() => {});
+    refreshFedHosts().catch(() => {});
+    refreshConversationsList(true).then(() => scheduleNextPoll());
+  });
 
 
 // --- Cross-Host Agent Federation Controller Glue (M3 Web UI) ---
