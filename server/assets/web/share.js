@@ -1546,8 +1546,11 @@ export function openShareModal({
     + '<button type="button" class="btn-secondary" id="btnShareDlMd">导出 .md</button>'
     + '</div>'
     + '<div class="share-foot-right">'
-    + '<button type="button" class="btn-secondary" id="btnShareDlPng">下载 PNG</button>'
-    + '<button type="button" class="btn-primary" id="btnShareCopyImg">复制图片</button>'
+    + ((window.isSecureContext && navigator.clipboard && typeof navigator.clipboard.write === 'function' && typeof window.ClipboardItem === 'function')
+      ? ('<button type="button" class="btn-secondary" id="btnShareDlPng">下载 PNG</button>'
+        + '<button type="button" class="btn-primary" id="btnShareCopyImg">复制图片</button>')
+      : ('<button type="button" class="btn-secondary" id="btnShareCopyImg" title="当前非 HTTPS 环境不支持直接写入剪贴板图片，请使用「下载 PNG」">复制图片（需 HTTPS/本机）</button>'
+        + '<button type="button" class="btn-primary" id="btnShareDlPng">下载 PNG</button>'))
     + '</div></div></div>';
 
   rootEl.classList.remove('hidden');
@@ -1567,6 +1570,13 @@ export function openShareModal({
   const btnDlPng = $m('btnShareDlPng');
   const btnCopyMd = $m('btnShareCopyMd');
   const btnDlMd = $m('btnShareDlMd');
+  const downloadedPageSet = new Set();
+  const pageDlBar = document.createElement('div');
+  pageDlBar.id = 'sharePageDlBar';
+  pageDlBar.className = 'share-page-dl-bar hidden';
+  if (previewStage && previewStage.parentElement) {
+    previewStage.parentElement.insertBefore(pageDlBar, previewStage);
+  }
 
   const renderTurnList = () => {
     if (!isSessionMode) return;
@@ -1599,6 +1609,41 @@ export function openShareModal({
     });
   };
 
+  const renderPageDlBar = () => {
+    const res = state.lastResult;
+    if (!res || res.pages.length <= 1) {
+      pageDlBar.classList.add('hidden');
+      pageDlBar.innerHTML = '';
+      btnDlPng.textContent = '下载 PNG';
+      return;
+    }
+    btnDlPng.textContent = '下载第 ' + (state.activePageIdx + 1) + '/' + res.pages.length + ' 页 PNG';
+    pageDlBar.classList.remove('hidden');
+    pageDlBar.innerHTML = '<span class="share-page-dl-hint">共 ' + res.pages.length + ' 页，逐页点击下载防拦截：</span>'
+      + '<div class="share-page-dl-chips">'
+      + res.pages.map((_, idx) => {
+        const done = downloadedPageSet.has(idx);
+        const active = idx === state.activePageIdx;
+        return '<button type="button" class="mini-btn share-page-dl-chip' + (active ? ' active' : '') + (done ? ' done' : '') + '" data-dl-page="' + idx + '">'
+          + '第 ' + (idx + 1) + ' 页 ' + (done ? '✓' : '↓') + '</button>';
+      }).join('')
+      + '</div>';
+    pageDlBar.querySelectorAll('[data-dl-page]').forEach(btn => {
+      btn.onclick = () => {
+        const idx = Number(btn.dataset.dlPage);
+        const curRes = state.lastResult;
+        if (!curRes || !curRes.pages[idx]) return;
+        const payload = resolveActivePayload();
+        const slug = safeFileSlug((state.showHeader && state.showTitle) ? payload.sessionTitle : '');
+        state.activePageIdx = idx;
+        downloadBlob(curRes.pages[idx].blob, slug + '-p' + (idx + 1) + '.png');
+        downloadedPageSet.add(idx);
+        renderPreviewImage();
+        notify('已开始下载第 ' + (idx + 1) + '/' + curRes.pages.length + ' 页高清 PNG');
+      };
+    });
+  };
+
   const renderPreviewImage = () => {
     const res = state.lastResult;
     if (!res || !res.pages.length) return;
@@ -1614,6 +1659,7 @@ export function openShareModal({
     } else {
       pageNav.classList.add('hidden');
     }
+    renderPageDlBar();
     const pageSummary = res.pages.length > 1
       ? (res.width + '×' + page.height + ' · 共 ' + res.pages.length + ' 页' + (res.truncated ? '（超长已截断至前 ' + res.maxPages + ' 页）' : ''))
       : (res.width + '×' + page.height + ' px');
@@ -1639,7 +1685,11 @@ export function openShareModal({
     if (!hasContent) {
       revokePreviewUrls();
       state.lastResult = null;
+      downloadedPageSet.clear();
       pageNav.classList.add('hidden');
+      pageDlBar.classList.add('hidden');
+      pageDlBar.innerHTML = '';
+      btnDlPng.textContent = '下载 PNG';
       metaPill.textContent = '暂无内容';
       metaPill.classList.remove('warn');
       previewStage.innerHTML = '<div class="empty-hint">' + (isSessionMode ? '请至少勾选 1 条对话轮次' : '请输入或保留要分享的正文内容') + '</div>';
@@ -1658,6 +1708,7 @@ export function openShareModal({
       });
       if (gen !== state.renderGen) return;
       revokePreviewUrls();
+      downloadedPageSet.clear();
       state.lastResult = res;
       state.previewUrls = res.pages.map(p => URL.createObjectURL(p.blob));
       if (state.activePageIdx >= res.pages.length) state.activePageIdx = 0;
@@ -1855,12 +1906,14 @@ export function openShareModal({
       downloadBlob(res.pages[0].blob, slug + '.png');
       notify('已开始下载高清 PNG');
     } else {
-      res.pages.forEach((p, idx) => {
-        setTimeout(() => {
-          downloadBlob(p.blob, slug + '-p' + (idx + 1) + '.png');
-        }, idx * 220);
-      });
-      notify('已分页下载共 ' + res.pages.length + ' 张高清 PNG');
+      const idx = Math.max(0, Math.min(res.pages.length - 1, state.activePageIdx));
+      downloadBlob(res.pages[idx].blob, slug + '-p' + (idx + 1) + '.png');
+      downloadedPageSet.add(idx);
+      renderPageDlBar();
+      const remaining = res.pages.length - downloadedPageSet.size;
+      notify(remaining > 0
+        ? ('已开始下载第 ' + (idx + 1) + '/' + res.pages.length + ' 页（其余 ' + remaining + ' 页可点上方页码逐页下载）')
+        : ('已全部下载共 ' + res.pages.length + ' 页高清 PNG'));
     }
   };
 

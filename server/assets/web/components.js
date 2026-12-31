@@ -1367,6 +1367,7 @@ export function renderPendingAuthHtml(store) {
         ? '<div class="field-group"><label class="field-label">授权完成后，粘贴浏览器地址栏中的 http://localhost:'
           + Number(ap.callback_port) + escapeHtml(ap.callback_path || '') + '... 回调地址：</label>'
           + '<input class="field-input" id="oauthCallbackInput" type="text" placeholder="http://localhost:' + Number(ap.callback_port) + '/..."></div>'
+          + '<div class="auth-inline-error hidden" role="alert"></div>'
         : '')
       + '</div>'
       + (needCb
@@ -1389,6 +1390,8 @@ export function renderPendingAuthHtml(store) {
       + '<label class="field-label">' + escapeHtml(f.label || f.key) + (f.required ? ' *' : '') + '</label>'
       + '<div style="display:flex;gap:6px">'
       + '<input class="field-input auth-field-input" data-field-key="' + escapeHtml(f.key) + '"'
+      + ' data-required="' + (f.required ? '1' : '0') + '"'
+      + ' data-field-label="' + escapeHtml(f.label || f.key) + '"'
       + ' type="' + (isPwd ? 'password' : 'text') + '"'
       + ' placeholder="' + escapeHtml(f.placeholder || '') + '" autocomplete="off">'
       + (isPwd ? '<button type="button" class="mini-btn" data-auth-act="toggle-pwd">显示</button>' : '')
@@ -1407,6 +1410,7 @@ export function renderPendingAuthHtml(store) {
         + '，直接注入可能会在终端画面中可见，请确认是否继续。</div>'
       : '')
     + fieldsHtml
+    + '<div class="auth-inline-error hidden" role="alert"></div>'
     + '</div>'
     + '<div class="pending-card-foot">'
     + '<button type="button" class="btn-secondary" data-auth-act="cancel-ctrlc">取消并发 Ctrl+C</button>'

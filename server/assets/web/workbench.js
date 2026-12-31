@@ -673,6 +673,10 @@ export function openCommandPalette({ rootEl, store, actions }) {
         if (chosen && chosen.run) chosen.run();
       };
     });
+    const activeEl = box.querySelector('.suggest-item.active');
+    if (activeEl && typeof activeEl.scrollIntoView === 'function') {
+      activeEl.scrollIntoView({ block: 'nearest' });
+    }
   };
 
   rootEl.innerHTML = '<div class="modal-card" role="dialog" aria-modal="true" aria-label="快速命令面板" style="max-width:580px">'

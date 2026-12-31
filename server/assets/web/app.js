@@ -496,6 +496,7 @@ const btnSendAction = $('btnSendAction');
 
 const popoverRoot = $('popoverRoot');
 const modalRoot = $('modalRoot');
+const confirmRoot = $('confirmRoot');
 const lightboxRoot = $('lightboxRoot');
 const toastRoot = $('toastRoot');
 
@@ -1785,6 +1786,10 @@ function clearActivePendingQuote() {
 }
 
 function hideSelectionQuoteFab() {
+  if (selectionQuoteTimer) {
+    clearTimeout(selectionQuoteTimer);
+    selectionQuoteTimer = null;
+  }
   selectionQuoteDraft = null;
   if (btnSelectionQuote) btnSelectionQuote.classList.add('hidden');
 }
@@ -3367,7 +3372,14 @@ async function handlePrimaryAction(forceMode = '') {
 
   // Confirm dangerous slash commands (/clear, /new, /exit)
   if (!hasRichMeta && /^\/(clear|new|exit)\b/i.test(rawText)) {
-    if (!confirm('确认执行命令 ' + rawText.split(/\s+/)[0] + ' 吗？')) return;
+    const cmdName = rawText.split(/\s+/)[0];
+    const ok = await openConfirmDialog({
+      title: '确认执行命令',
+      message: '确认执行命令 ' + cmdName + ' 吗？',
+      confirmText: '确认执行',
+      danger: true
+    });
+    if (!ok) return;
   }
 
   const isBareInteractive = !hasRichMeta && /^\/(model|resume|config)\s*$/i.test(rawText);
@@ -3460,6 +3472,10 @@ function renderSuggest() {
   }
   suggestTray.innerHTML = renderSuggestTrayHtml(suggestState);
   suggestTray.classList.remove('hidden');
+  const activeEl = suggestTray.querySelector('.suggest-item.active');
+  if (activeEl && typeof activeEl.scrollIntoView === 'function') {
+    activeEl.scrollIntoView({ block: 'nearest' });
+  }
 }
 
 function ensureBuiltinBtwCommand(list) {
@@ -4418,7 +4434,13 @@ async function runConvCardAction(act, ctx) {
       showToast('已在电脑终端中打开（关闭标签不影响后台会话）');
     } catch (err) { showToast('打开电脑终端失败：' + err.message); }
   } else if (act === 'close-tab' && pid > 0) {
-    if (!confirm('确认关闭电脑终端标签 (PID ' + pid + ') 吗？\n\n仅结束终端进程，对话历史记录会完整保留。')) return;
+    const ok = await openConfirmDialog({
+      title: '关闭电脑终端标签',
+      message: '确认关闭电脑终端标签 (PID ' + pid + ') 吗？\n\n仅结束终端进程，对话历史记录会完整保留。',
+      confirmText: '关闭终端',
+      danger: true
+    });
+    if (!ok) return;
     try {
       await closeSession(pid);
       deletePendingAttachmentKey('pid:' + pid);
@@ -4438,6 +4460,95 @@ async function runConvCardAction(act, ctx) {
 
 let modalPrevFocusEl = null;
 let modalTrapHandler = null;
+let confirmPrevFocusEl = null;
+let confirmTrapHandler = null;
+let confirmResolver = null;
+
+function closeConfirmDialog(result = false) {
+  if (confirmTrapHandler && confirmRoot) {
+    confirmRoot.removeEventListener('keydown', confirmTrapHandler);
+    confirmTrapHandler = null;
+  }
+  if (confirmRoot) {
+    confirmRoot.classList.add('hidden');
+    confirmRoot.innerHTML = '';
+    confirmRoot.onclick = null;
+  }
+  const resolver = confirmResolver;
+  confirmResolver = null;
+  const prev = confirmPrevFocusEl;
+  confirmPrevFocusEl = null;
+  if (prev && prev.isConnected && typeof prev.focus === 'function') {
+    try { prev.focus(); } catch {}
+  }
+  if (resolver) resolver(!!result);
+}
+
+function openConfirmDialog({
+  title = '请确认',
+  message = '',
+  confirmText = '确认',
+  cancelText = '取消',
+  danger = false
+}) {
+  if (!confirmRoot) return Promise.resolve(false);
+  if (confirmResolver) closeConfirmDialog(false);
+  confirmPrevFocusEl = document.activeElement;
+  return new Promise(resolve => {
+    confirmResolver = resolve;
+    const confirmBtnCls = danger ? 'btn-danger-solid' : 'btn-primary';
+    confirmRoot.innerHTML = '<div class="modal-card confirm-card" role="alertdialog" aria-modal="true" aria-labelledby="confirmTitleText" aria-describedby="confirmMsgText" tabindex="-1">'
+      + '<div class="modal-head"><span id="confirmTitleText">' + escapeHtml(title) + '</span>'
+      + '<button type="button" class="mini-btn" id="btnCloseConfirm" aria-label="关闭确认弹窗">×</button></div>'
+      + '<div class="modal-body"><div class="confirm-msg" id="confirmMsgText">' + escapeHtml(message) + '</div></div>'
+      + '<div class="modal-foot">'
+      + '<button type="button" class="btn-secondary" id="btnConfirmCancel">' + escapeHtml(cancelText) + '</button>'
+      + '<button type="button" class="' + confirmBtnCls + '" id="btnConfirmOk">' + escapeHtml(confirmText) + '</button>'
+      + '</div></div>';
+    confirmRoot.classList.remove('hidden');
+
+    const btnClose = confirmRoot.querySelector('#btnCloseConfirm');
+    const btnCancel = confirmRoot.querySelector('#btnConfirmCancel');
+    const btnOk = confirmRoot.querySelector('#btnConfirmOk');
+    const dialog = confirmRoot.querySelector('.confirm-card');
+    if (btnClose) btnClose.onclick = () => closeConfirmDialog(false);
+    if (btnCancel) btnCancel.onclick = () => closeConfirmDialog(false);
+    if (btnOk) btnOk.onclick = () => closeConfirmDialog(true);
+    confirmRoot.onclick = e => {
+      if (e.target === confirmRoot) closeConfirmDialog(false);
+    };
+
+    confirmTrapHandler = e => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeConfirmDialog(false);
+        return;
+      }
+      if (e.key !== 'Tab') return;
+      const focusables = getFocusableElements(dialog || confirmRoot);
+      if (!focusables.length) {
+        e.preventDefault();
+        if (dialog) dialog.focus();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey && (document.activeElement === first || !(dialog || confirmRoot).contains(document.activeElement))) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && (document.activeElement === last || !(dialog || confirmRoot).contains(document.activeElement))) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    confirmRoot.addEventListener('keydown', confirmTrapHandler);
+
+    if (danger && btnCancel) btnCancel.focus();
+    else if (btnOk) btnOk.focus();
+    else if (dialog) dialog.focus();
+  });
+}
 
 function getFocusableElements(container) {
   if (!container) return [];
@@ -6549,7 +6660,13 @@ function openAStudioModal({ onAuthenticated = null } = {}) {
           const outBtn = $('btnAStudioLogout');
           if (outBtn) {
             outBtn.onclick = async () => {
-              if (!confirm('确认解除 AStudio 绑定并退出当前账号吗？')) return;
+              const ok = await openConfirmDialog({
+                title: '解除 AStudio 绑定',
+                message: '确认解除 AStudio 绑定并退出当前账号吗？',
+                confirmText: '解除绑定',
+                danger: true
+              });
+              if (!ok) return;
               const outSeq = ++renderSeq;
               outBtn.disabled = true;
               try {
@@ -6684,17 +6801,34 @@ function openDownloadFileModal() {
     title: '下载电脑文件',
     bodyHtml: '<div class="field-group"><label class="field-label">电脑文件路径</label>'
       + '<input class="field-input" id="dlPathInput" value="' + escapeHtml(initQ) + '" placeholder="输入目录或文件绝对路径...">'
+      + '<div class="dl-inline-error hidden" id="dlPathError" role="alert"></div>'
       + '<div class="fs-list" id="dlFsList"><div class="empty-hint" style="padding:10px">加载中...</div></div></div>',
     footHtml: '<button type="button" class="btn-secondary" id="btnCancelDl">关闭</button>'
       + '<button type="button" class="btn-primary" id="btnConfirmDl">下载文件</button>',
     onMount() {
       const inp = $('dlPathInput');
+      const errEl = $('dlPathError');
       const list = $('dlFsList');
+      const btnDl = $('btnConfirmDl');
       let t = null;
+      let selectedIsDir = false;
+      let lastEntries = [];
+      let lastBaseDir = '';
+
+      const normPath = p => String(p || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+      const setDlError = msg => {
+        if (!errEl) return;
+        errEl.textContent = msg || '';
+        errEl.classList.toggle('hidden', !msg);
+        if (inp) inp.classList.toggle('input-invalid', !!msg);
+      };
+
       const load = async q => {
         try {
           const resp = await completeFsPath(q, 'all', 40);
           const entries = (resp && resp.entries) || [];
+          lastEntries = entries;
+          lastBaseDir = (resp && resp.base_dir) ? String(resp.base_dir) : '';
           list.innerHTML = entries.length
             ? entries.map(e => '<button type="button" class="fs-row" data-path="' + escapeHtml(e.path) + '" data-dir="' + (e.is_dir ? '1' : '0') + '">'
               + '<span>' + (e.is_dir ? '📁 ' : '📄 ') + escapeHtml(e.name) + '</span>'
@@ -6703,18 +6837,61 @@ function openDownloadFileModal() {
           list.querySelectorAll('.fs-row').forEach(r => {
             r.onclick = () => {
               inp.value = r.dataset.path;
-              if (r.dataset.dir === '1') load(r.dataset.path);
+              if (r.dataset.dir === '1') {
+                selectedIsDir = true;
+                setDlError('当前选择的是目录，请继续点选目录内的具体文件');
+                load(r.dataset.path);
+              } else {
+                selectedIsDir = false;
+                setDlError('');
+              }
             };
           });
         } catch {
           list.innerHTML = '<div class="empty-hint" style="padding:10px">路径浏览暂不可用</div>';
         }
       };
-      inp.oninput = () => { if (t) clearTimeout(t); t = setTimeout(() => load(inp.value.trim()), 200); };
+      inp.oninput = () => {
+        selectedIsDir = false;
+        setDlError('');
+        if (t) clearTimeout(t);
+        t = setTimeout(() => load(inp.value.trim()), 200);
+      };
       $('btnCancelDl').onclick = closeModal;
-      $('btnConfirmDl').onclick = () => {
+      btnDl.onclick = async () => {
         const p = inp.value.trim();
-        if (!p) return;
+        if (!p) {
+          setDlError('请输入要下载的文件路径');
+          inp.focus();
+          return;
+        }
+        const normP = normPath(p);
+        const matchedEntry = lastEntries.find(e => normPath(e.path) === normP);
+        let isDir = selectedIsDir
+          || /[\\/]$/.test(p)
+          || !!(matchedEntry && matchedEntry.is_dir)
+          || (!!lastBaseDir && normPath(lastBaseDir) === normP && (!matchedEntry || matchedEntry.is_dir));
+        if (!isDir && !matchedEntry) {
+          btnDl.disabled = true;
+          try {
+            const check = await completeFsPath(p, 'all', 10);
+            const cEntries = (check && check.entries) || [];
+            const cMatch = cEntries.find(e => normPath(e.path) === normP);
+            if ((cMatch && cMatch.is_dir) || (check && check.base_dir && normPath(check.base_dir) === normP && !cMatch)) {
+              isDir = true;
+            }
+          } catch {} finally {
+            btnDl.disabled = false;
+          }
+          if (!inp.isConnected) return;
+        }
+        if (isDir) {
+          setDlError('目录不可直接下载，请点选或输入具体文件路径');
+          showToast('目录不可直接下载，请选择具体文件');
+          inp.focus();
+          return;
+        }
+        setDlError('');
         const a = document.createElement('a');
         a.href = fileDownloadUrl(p);
         a.download = '';
@@ -8456,16 +8633,28 @@ function updateSelectionQuoteFab() {
   btnSelectionQuote.classList.remove('hidden');
 }
 
+let selectionQuoteTimer = null;
+
 document.addEventListener('mouseup', e => {
   if (e && btnSelectionQuote && e.target === btnSelectionQuote) return;
   requestAnimationFrame(updateSelectionQuoteFab);
 });
 document.addEventListener('selectionchange', () => {
-  if (!selectionQuoteDraft) return;
+  if (selectionQuoteTimer) {
+    clearTimeout(selectionQuoteTimer);
+    selectionQuoteTimer = null;
+  }
   const sel = window.getSelection ? window.getSelection() : null;
   if (!sel || sel.isCollapsed || sel.toString().trim().length < 2) {
-    hideSelectionQuoteFab();
+    if (selectionQuoteDraft) hideSelectionQuoteFab();
+    return;
   }
+  const a = store.active;
+  if (a.boundPid <= 0 || a.rootConversationId || pureTermMode) return;
+  selectionQuoteTimer = setTimeout(() => {
+    selectionQuoteTimer = null;
+    updateSelectionQuoteFab();
+  }, 200);
 });
 if (btnSelectionQuote) {
   btnSelectionQuote.addEventListener('mousedown', e => {
@@ -8644,8 +8833,21 @@ authPromptSlot.onclick = async e => {
   }
   if (act === 'oauth-submit') {
     const inp = card.querySelector('#oauthCallbackInput');
+    const errEl = card.querySelector('.auth-inline-error');
     const cbUrl = inp ? inp.value.trim() : '';
-    if (!cbUrl) return showToast('请粘贴回调地址');
+    if (!cbUrl) {
+      if (errEl) {
+        errEl.textContent = '请先粘贴授权完成后的回调地址';
+        errEl.classList.remove('hidden');
+      }
+      if (inp) {
+        inp.classList.add('input-invalid');
+        inp.focus();
+      }
+      return;
+    }
+    if (errEl) { errEl.textContent = ''; errEl.classList.add('hidden'); }
+    if (inp) inp.classList.remove('input-invalid');
     setAuthCardBusy(true);
     try {
       const resp = await authOAuthCallback({ promptId, wtPid, callbackUrl: cbUrl });
@@ -8660,13 +8862,52 @@ authPromptSlot.onclick = async e => {
     return;
   }
   if (act === 'submit-secret') {
+    const inputs = Array.from(card.querySelectorAll('.auth-field-input'));
+    const errEl = card.querySelector('.auth-inline-error');
     const values = {};
-    card.querySelectorAll('.auth-field-input').forEach(inp => {
-      values[inp.dataset.fieldKey] = inp.value;
-    });
+    let firstMissing = null;
+    let firstMissingLabel = '';
+    let hasRequiredFlag = false;
+    let nonEmptyCount = 0;
+    for (const inp of inputs) {
+      inp.classList.remove('input-invalid');
+      const val = inp.value;
+      values[inp.dataset.fieldKey] = val;
+      if (val.trim()) nonEmptyCount++;
+      if (inp.dataset.required === '1') {
+        hasRequiredFlag = true;
+        if (!val.trim() && !firstMissing) {
+          firstMissing = inp;
+          firstMissingLabel = inp.dataset.fieldLabel || inp.dataset.fieldKey || '凭据';
+        }
+      }
+    }
+    if (!firstMissing && !hasRequiredFlag && inputs.length > 0 && nonEmptyCount === 0) {
+      firstMissing = inputs[0];
+      firstMissingLabel = inputs[0].dataset.fieldLabel || inputs[0].dataset.fieldKey || '凭据';
+    }
+    if (firstMissing) {
+      firstMissing.classList.add('input-invalid');
+      firstMissing.focus();
+      if (errEl) {
+        errEl.textContent = '请填写必填项：' + firstMissingLabel;
+        errEl.classList.remove('hidden');
+      }
+      return;
+    }
+    if (errEl) {
+      errEl.textContent = '';
+      errEl.classList.add('hidden');
+    }
     let confirmEchoOn = false;
     if (btn.dataset.echoWarn === '1') {
-      if (!confirm('当前终端未确认关闭回显，提交的内容可能会短暂显示在电脑终端屏幕上。\n\n确认继续提交吗？')) return;
+      const ok = await openConfirmDialog({
+        title: '终端回显安全提醒',
+        message: '当前终端未确认关闭回显，提交的内容可能会短暂显示在电脑终端屏幕上。\n\n确认继续提交吗？',
+        confirmText: '仍要提交',
+        danger: true
+      });
+      if (!ok) return;
       confirmEchoOn = true;
     }
     setAuthCardBusy(true);
@@ -8680,7 +8921,13 @@ authPromptSlot.onclick = async e => {
       await doSubmit(confirmEchoOn);
     } catch (err) {
       if (err.status === 409 && err.code === 'echo_confirm_required') {
-        if (confirm('服务端检测到终端回显可能开启，确认仍要安全提交吗？')) {
+        const ok = await openConfirmDialog({
+          title: '终端回显安全提醒',
+          message: '服务端检测到终端回显可能开启，确认仍要安全提交吗？',
+          confirmText: '确认提交',
+          danger: true
+        });
+        if (ok) {
           try { await doSubmit(true); } catch (e2) { showToast('提交失败：' + e2.message); }
         }
       } else {
@@ -8692,10 +8939,48 @@ authPromptSlot.onclick = async e => {
   }
 };
 
-// Queue Tray events
+authPromptSlot.addEventListener('input', e => {
+  const inp = e.target;
+  if (!inp || (!inp.classList.contains('auth-field-input') && inp.id !== 'oauthCallbackInput')) return;
+  inp.classList.remove('input-invalid');
+  const card = inp.closest('.auth-card');
+  const errEl = card && card.querySelector('.auth-inline-error');
+  if (errEl) {
+    errEl.textContent = '';
+    errEl.classList.add('hidden');
+  }
+});
+
+// Queue Tray events (with inflight lock against duplicate clicks)
+let queueActionInFlight = false;
+
+function setQueueTrayBusy(busy) {
+  queueTray.querySelectorAll('[data-qtray-act]').forEach(b => {
+    if (b.dataset.qtrayAct !== 'toggle') b.disabled = !!busy;
+  });
+}
+
+async function steerQueuedPrompt(qid) {
+  if (!qid || queueActionInFlight) return;
+  const a = store.active;
+  queueActionInFlight = true;
+  setQueueTrayBusy(true);
+  try {
+    const resp = await queueUpdate({ pid: a.boundPid, conversationId: a.conversationId, id: qid, steerNow: true });
+    if (resp && Array.isArray(resp.queued_prompts)) a.queuedPrompts = resp.queued_prompts;
+    renderQueueTray();
+    showToast('已立即引导发送');
+  } catch (err) {
+    showToast('引导发送失败：' + err.message);
+  } finally {
+    queueActionInFlight = false;
+    setQueueTrayBusy(false);
+  }
+}
+
 queueTray.onclick = async e => {
   const btn = e.target.closest('[data-qtray-act]');
-  if (!btn) return;
+  if (!btn || btn.disabled) return;
   const act = btn.dataset.qtrayAct;
   const qid = btn.dataset.qid || '';
   const a = store.active;
@@ -8704,27 +8989,38 @@ queueTray.onclick = async e => {
     renderQueueTray();
     return;
   }
+  if (queueActionInFlight) return;
   if (act === 'clear') {
-    if (!confirm('确认清空全部待发送队列吗？')) return;
+    const ok = await openConfirmDialog({
+      title: '清空待发送队列',
+      message: '确认清空全部待发送队列吗？',
+      confirmText: '清空队列',
+      danger: true
+    });
+    if (!ok || queueActionInFlight) return;
+    queueActionInFlight = true;
+    setQueueTrayBusy(true);
     try {
       const resp = await queueDelete({ pid: a.boundPid, conversationId: a.conversationId, clearAll: true });
       a.queuedPrompts = (resp && resp.queued_prompts) || [];
       renderQueueTray();
       showToast('已清空队列');
-    } catch (err) { showToast('清空失败：' + err.message); }
+    } catch (err) {
+      showToast('清空失败：' + err.message);
+    } finally {
+      queueActionInFlight = false;
+      setQueueTrayBusy(false);
+    }
     return;
   }
   if (act === 'steer') {
-    try {
-      const resp = await queueUpdate({ pid: a.boundPid, conversationId: a.conversationId, id: qid, steerNow: true });
-      if (resp && Array.isArray(resp.queued_prompts)) a.queuedPrompts = resp.queued_prompts;
-      renderQueueTray();
-      showToast('已立即引导发送');
-    } catch (err) { showToast('引导发送失败：' + err.message); }
+    await steerQueuedPrompt(qid);
     return;
   }
   if (act === 'edit' || act === 'del') {
     const item = (a.queuedPrompts || []).find(x => x.id === qid);
+    queueActionInFlight = true;
+    setQueueTrayBusy(true);
     try {
       const resp = await queueDelete({ pid: a.boundPid, conversationId: a.conversationId, id: qid });
       if (resp && Array.isArray(resp.queued_prompts)) a.queuedPrompts = resp.queued_prompts;
@@ -8732,7 +9028,12 @@ queueTray.onclick = async e => {
       if (act === 'edit' && item) {
         refillComposerFromSerializedMessage(item.text || '');
       }
-    } catch (err) { showToast('操作失败：' + err.message); }
+    } catch (err) {
+      showToast('操作失败：' + err.message);
+    } finally {
+      queueActionInFlight = false;
+      setQueueTrayBusy(false);
+    }
   }
 };
 
@@ -9082,6 +9383,7 @@ window.addEventListener('keydown', e => {
   }
   if (e.key === 'Escape') {
     if (!lightboxRoot.classList.contains('hidden')) { closeLightbox(); return; }
+    if (confirmRoot && !confirmRoot.classList.contains('hidden')) { closeConfirmDialog(false); return; }
     if (!modalRoot.classList.contains('hidden')) { closeModal(); return; }
     if (!popoverRoot.classList.contains('hidden')) { closePopover(); return; }
     if (isBtwDrawerOpen()) { closeBtwDrawer(); return; }
@@ -9090,7 +9392,23 @@ window.addEventListener('keydown', e => {
     return;
   }
   if (isFocusInTerminal()) return;
+  if (confirmRoot && !confirmRoot.classList.contains('hidden')) return;
   if (!modalRoot.classList.contains('hidden')) return;
+  if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === 'm') {
+    if (!pureTermMode && store.active.boundPid > 0) {
+      if (btnSteerSend && !btnSteerSend.classList.contains('hidden') && !btnSteerSend.disabled) {
+        e.preventDefault();
+        handlePrimaryAction('steer');
+        return;
+      }
+      if (Array.isArray(store.active.queuedPrompts) && store.active.queuedPrompts.length > 0 && !queueActionInFlight) {
+        e.preventDefault();
+        steerQueuedPrompt(store.active.queuedPrompts[0].id);
+        return;
+      }
+    }
+    return;
+  }
   if (!(e.ctrlKey || e.metaKey)) return;
   const k = e.key.toLowerCase();
   if (k === 'k') {
