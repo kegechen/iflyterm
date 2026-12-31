@@ -1223,9 +1223,19 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
   for (const t of (store.tabs || [])) {
     if (t && t.conversation_id) putProtoAlias(t.conversation_id, t.alias);
   }
-  if (active.team && Array.isArray(active.team.peers)) {
-    for (const p of active.team.peers) {
-      if (p && p.conversation_id && p.alias) putProtoAlias(p.conversation_id, p.alias);
+  if (active.team) {
+    const teamLists = [
+      ...(Array.isArray(active.team.peers) ? active.team.peers : []),
+      ...(Array.isArray(active.team.members) ? active.team.members : [])
+    ];
+    for (const p of teamLists) {
+      if (!p || !p.alias) continue;
+      if (p.conversation_id) {
+        putProtoAlias(p.conversation_id, p.alias);
+      } else if (p.short_code) {
+        const sc = String(p.short_code).replace(/^#/, '').trim().toLowerCase();
+        if (sc) protoAliasMap.set(sc, String(p.alias).trim());
+      }
     }
   }
   const isDocDark = typeof document !== 'undefined'
@@ -1258,18 +1268,14 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
 
     if (it.role === 'user') {
       const parsedMeta = parseUserMessageMeta(it.content);
-      const proto = parsedMeta.localPaths.length === 0
+      const isPlainProtocolCandidate = !parsedMeta.isVoice
+        && !parsedMeta.quote
+        && parsedMeta.images.length === 0
+        && parsedMeta.localPaths.length === 0;
+      // Pass raw it.content (preserving trailing [iFlyTerm 别名映射: ...] footer) so footnotes & sender alias lookup work.
+      const proto = isPlainProtocolCandidate
         ? parseAgentProtocolMessage(
-            {
-              role: 'user',
-              text: parsedMeta.cleanText,
-              meta: {
-                isVoice: parsedMeta.isVoice,
-                images: parsedMeta.images,
-                hasQuote: Boolean(parsedMeta.quote),
-                quoteText: parsedMeta.quote || ''
-              }
-            },
+            { role: 'user', text: it.content },
             { selfShortCode, aliasMap: protoAliasMap }
           )
         : null;

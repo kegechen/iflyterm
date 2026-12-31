@@ -1344,10 +1344,27 @@ function updateScrollFab(visible, { skipUserNavSync = false } = {}) {
 let navDockSide = loadNavDockSide();
 let navDockInteracting = false;
 let navJumpBadgeTimer = null;
+let navJumpBadgeHideTimer = null;
 let navPulseTimer = null;
 let navPulseTargetEl = null;
 let navJumpTargetTop = 0;
 let navJumpPendingUntil = 0;
+
+function resetFloatingNavTransientState() {
+  navJumpPendingUntil = 0;
+  navJumpTargetTop = 0;
+  if (navJumpBadgeTimer) { clearTimeout(navJumpBadgeTimer); navJumpBadgeTimer = null; }
+  if (navJumpBadgeHideTimer) { clearTimeout(navJumpBadgeHideTimer); navJumpBadgeHideTimer = null; }
+  if (chatNavJumpBadge) {
+    chatNavJumpBadge.classList.remove('visible');
+    chatNavJumpBadge.classList.add('hidden');
+  }
+  if (navPulseTimer) { clearTimeout(navPulseTimer); navPulseTimer = null; }
+  if (navPulseTargetEl) {
+    navPulseTargetEl.classList.remove('jump-user-pulse');
+    navPulseTargetEl = null;
+  }
+}
 
 function prefersReducedMotion() {
   return typeof window !== 'undefined'
@@ -1402,14 +1419,33 @@ function syncUserMessageNavPill() {
 function showNavJumpBadge(label) {
   if (!chatNavJumpBadge || !label) return;
   if (navJumpBadgeTimer) { clearTimeout(navJumpBadgeTimer); navJumpBadgeTimer = null; }
+  if (navJumpBadgeHideTimer) { clearTimeout(navJumpBadgeHideTimer); navJumpBadgeHideTimer = null; }
   chatNavJumpBadge.textContent = label;
+  const wasHidden = chatNavJumpBadge.classList.contains('hidden');
   chatNavJumpBadge.classList.remove('hidden');
-  chatNavJumpBadge.classList.add('visible');
+  if (wasHidden && !prefersReducedMotion()) {
+    chatNavJumpBadge.classList.remove('visible');
+    requestAnimationFrame(() => {
+      if (chatNavJumpBadge && !chatNavJumpBadge.classList.contains('hidden')) {
+        chatNavJumpBadge.classList.add('visible');
+      }
+    });
+  } else {
+    chatNavJumpBadge.classList.add('visible');
+  }
   navJumpBadgeTimer = setTimeout(() => {
     navJumpBadgeTimer = null;
-    if (chatNavJumpBadge) {
-      chatNavJumpBadge.classList.remove('visible');
+    if (!chatNavJumpBadge) return;
+    chatNavJumpBadge.classList.remove('visible');
+    if (prefersReducedMotion()) {
       chatNavJumpBadge.classList.add('hidden');
+    } else {
+      navJumpBadgeHideTimer = setTimeout(() => {
+        navJumpBadgeHideTimer = null;
+        if (chatNavJumpBadge && !chatNavJumpBadge.classList.contains('visible')) {
+          chatNavJumpBadge.classList.add('hidden');
+        }
+      }, 180);
     }
   }, NAV_JUMP_BADGE_HOLD_MS);
 }
@@ -3556,6 +3592,7 @@ const chatSocket = new ChatSocket({
 
     if (res.cleared || res.convSwitched) {
       closeBtwDrawer();
+      resetFloatingNavTransientState();
       store.ui.expandedThinkings.clear();
       if (store.ui.expandedProtocols) store.ui.expandedProtocols.clear();
       store.ui.expandedTools.clear();
@@ -3718,6 +3755,7 @@ async function openConversation({
   closeSuggest();
   closePopover();
   hideSelectionQuoteFab();
+  resetFloatingNavTransientState();
   store.ui.expandedThinkings.clear();
   if (store.ui.expandedProtocols) store.ui.expandedProtocols.clear();
   store.ui.expandedTools.clear();
@@ -9903,17 +9941,12 @@ function expandContainersForChatSearch(terms, { preferredSeq = 0 } = {}) {
         const protoKey = 'proto_' + it.seq;
         if (!store.ui.expandedProtocols.has(protoKey) && (forceExpand || expandedProtocolsCount < MAX_SEARCH_AUTO_EXPAND_PROTOCOLS)) {
           const parsedMeta = parseUserMessageMeta(it.content);
-          if (parsedMeta.localPaths.length === 0) {
-            const proto = parseAgentProtocolMessage({
-              role: 'user',
-              text: parsedMeta.cleanText,
-              meta: {
-                isVoice: parsedMeta.isVoice,
-                images: parsedMeta.images,
-                hasQuote: Boolean(parsedMeta.quote),
-                quoteText: parsedMeta.quote || ''
-              }
-            });
+          const isPlainProto = !parsedMeta.isVoice
+            && !parsedMeta.quote
+            && parsedMeta.images.length === 0
+            && parsedMeta.localPaths.length === 0;
+          if (isPlainProto) {
+            const proto = parseAgentProtocolMessage({ role: 'user', text: it.content });
             if (proto) {
               store.ui.expandedProtocols.add(protoKey);
               expandedProtocolsCount++;
@@ -11243,10 +11276,12 @@ chatMessages.onclick = async e => {
     const row = protoHeaderBtn.closest('.peer-proto-row');
     const protoKey = row && row.dataset ? row.dataset.protoKey : '';
     if (protoKey) {
+      const isBottomCollapse = protoHeaderBtn.classList.contains('peer-proto-collapse-btn');
       const prevScrollTop = chatMessages.scrollTop;
+      const boxTop = chatMessages.getBoundingClientRect().top;
       const prevRowTop = row.getBoundingClientRect().top;
       if (!store.ui.expandedProtocols) store.ui.expandedProtocols = new Set();
-      if (protoHeaderBtn.classList.contains('peer-proto-collapse-btn')) {
+      if (isBottomCollapse) {
         store.ui.expandedProtocols.delete(protoKey);
       } else if (store.ui.expandedProtocols.has(protoKey)) {
         store.ui.expandedProtocols.delete(protoKey);
@@ -11257,8 +11292,13 @@ chatMessages.onclick = async e => {
       renderMessages({ preserveScroll: false });
       const updatedRow = chatMessages.querySelector('.peer-proto-row[data-proto-key="' + protoKey + '"]');
       if (updatedRow) {
-        const delta = Math.round(updatedRow.getBoundingClientRect().top - prevRowTop);
-        chatMessages.scrollTop = Math.max(0, chatMessages.scrollTop + delta);
+        if (isBottomCollapse && prevRowTop < boxTop) {
+          const updatedTop = updatedRow.getBoundingClientRect().top;
+          chatMessages.scrollTop = Math.max(0, chatMessages.scrollTop + Math.round(updatedTop - boxTop) - NAV_JUMP_TOP_OFFSET_PX);
+        } else {
+          const delta = Math.round(updatedRow.getBoundingClientRect().top - prevRowTop);
+          chatMessages.scrollTop = Math.max(0, chatMessages.scrollTop + delta);
+        }
       } else {
         chatMessages.scrollTop = prevScrollTop;
       }

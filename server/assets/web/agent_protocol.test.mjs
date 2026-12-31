@@ -18,8 +18,9 @@ import {
   shouldHandleNavShortcut,
   renderFloatingNavDockHtml
 } from './agent_protocol.js';
-import { SELECTION_NOISE_SELECTOR } from './markdown.js';
+import { SELECTION_NOISE_SELECTOR, extractSelectionMarkdown } from './markdown.js';
 import { buildMessageNodeSpecs } from './components.js';
+import { createInitialStore } from './store.js';
 
 test('strictly identifies first-line anchored Agent protocol messages and never mis-folds human chat', () => {
   const ctx = {
@@ -286,6 +287,11 @@ test('Stage 2B integration: SELECTION_NOISE_SELECTOR and buildMessageNodeSpecs p
   assert.ok(SELECTION_NOISE_SELECTOR.includes('.peer-proto-header'));
   assert.ok(SELECTION_NOISE_SELECTOR.includes('.peer-proto-footer'));
   assert.ok(SELECTION_NOISE_SELECTOR.includes('.peer-proto-footnotes summary'));
+  assert.ok(SELECTION_NOISE_SELECTOR.includes('button:not(.file-link):not(.peer-proto-path-pill)'));
+
+  // P2-W1: store.ui initializes expandedProtocols as a Set
+  const initStore = createInitialStore();
+  assert.ok(initStore.ui.expandedProtocols instanceof Set);
 
   const baseStore = {
     conversations: [
@@ -304,7 +310,9 @@ test('Stage 2B integration: SELECTION_NOISE_SELECTOR and buildMessageNodeSpecs p
       initialized: true,
       hasMore: false,
       loadingMore: false,
-      team: null,
+      team: {
+        members: [{ conversation_id: '99ab0000-0000-0000-0000-000000000001', alias: '评审官' }]
+      },
       optimistic: [],
       items: [
         { seq: 1, role: 'user', content: '请帮我排查样式问题' },
@@ -327,6 +335,11 @@ test('Stage 2B integration: SELECTION_NOISE_SELECTOR and buildMessageNodeSpecs p
           seq: 5,
           role: 'user',
           content: '[本地路径: /workspace/demo/app.js]\n[REQ-3e11-999] 带附件不折叠'
+        },
+        {
+          seq: 6,
+          role: 'user',
+          content: '[DONE REQ-60b8-01] 复审结论 PASS\n1. 已核验 server/assets/web/markdown.js:1106\n[iFlyTerm 别名映射: @小喽喽 => #60b8 (wt_pid=14232); @评审官 => #99ab (wt_pid=9999)]'
         }
       ]
     }
@@ -349,11 +362,22 @@ test('Stage 2B integration: SELECTION_NOISE_SELECTOR and buildMessageNodeSpecs p
   assert.ok(reqHtml.includes('收到来自 @老A 的请求'));
   assert.ok(reqHtml.includes('#F4F8FB'));
   assert.equal(reqHtml.includes('is-expanded'), false);
+  // P1-W1 regression: raw [iFlyTerm 别名映射: ...] preserved -> footnotes rendered
+  assert.ok(reqHtml.includes('peer-proto-footnotes'));
+  assert.ok(reqHtml.includes('技术附注：别名映射'));
 
   const doneHtml = htmlByKey.get('seq_4');
   assert.ok(doneHtml.includes('class="msg-row peer-proto-row"'));
   assert.ok(doneHtml.includes('PASS'));
   assert.ok(doneHtml.includes('#F3FAF7'));
+
+  // P1-W1 regression: reply to own REQ (reqShort === selfShort === '60b8') resolves peer alias '@评审官' from footer & renders footnotes
+  const ownReqReplyHtml = htmlByKey.get('seq_6');
+  assert.ok(ownReqReplyHtml.includes('class="msg-row peer-proto-row"'));
+  assert.ok(ownReqReplyHtml.includes('收到来自 @评审官 的答复'));
+  assert.equal(ownReqReplyHtml.includes('收到来自 @小喽喽'), false);
+  assert.ok(ownReqReplyHtml.includes('peer-proto-footnotes'));
+  assert.ok(ownReqReplyHtml.includes('技术附注：别名映射 (2)'));
 
   // Persisting user expansion across incremental WS re-renders
   baseStore.ui.expandedProtocols.add('proto_2');
@@ -362,4 +386,97 @@ test('Stage 2B integration: SELECTION_NOISE_SELECTOR and buildMessageNodeSpecs p
   const reqHtmlExpanded = reqNode2.renderHtml();
   assert.ok(reqHtmlExpanded.includes('is-expanded'));
   assert.ok(reqHtmlExpanded.includes('aria-expanded="true"'));
+});
+
+test('P1-W3 regression: extractSelectionMarkdown preserves .peer-proto-path-pill full path while stripping noise chrome', () => {
+  const makeText = val => ({ nodeType: 3, nodeValue: val, textContent: val, childNodes: [] });
+  const makeEl = (tag, attrs = {}, children = []) => {
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      attrs: { ...attrs },
+      childNodes: [],
+      parentNode: null,
+      parentElement: null,
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+      hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); },
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      appendChild(c) {
+        c.parentNode = this;
+        c.parentElement = this;
+        this.childNodes.push(c);
+        return c;
+      },
+      remove() {
+        if (this.parentNode && Array.isArray(this.parentNode.childNodes)) {
+          const i = this.parentNode.childNodes.indexOf(this);
+          if (i >= 0) this.parentNode.childNodes.splice(i, 1);
+        }
+        this.parentNode = null;
+        this.parentElement = null;
+      },
+      closest() { return null; },
+      contains(n) {
+        if (n === this) return true;
+        return this.childNodes.some(c => c === n || (c.contains && c.contains(n)));
+      },
+      get textContent() {
+        return this.childNodes.map(c => c.textContent || c.nodeValue || '').join('');
+      },
+      querySelectorAll(sel) {
+        const res = [];
+        const walk = node => {
+          for (const c of (node.childNodes || [])) {
+            if (c.nodeType !== 1) continue;
+            const cls = ' ' + (c.attrs.class || '') + ' ';
+            if (sel === '.md-code-card') {
+              if (cls.includes(' md-code-card ')) res.push(c);
+            } else if (sel === SELECTION_NOISE_SELECTOR) {
+              const isNoiseHeader = cls.includes(' peer-proto-header ') || cls.includes(' peer-proto-footer ');
+              const isNoiseBtn = c.tagName === 'BUTTON' && !cls.includes(' file-link ') && !cls.includes(' peer-proto-path-pill ');
+              if (isNoiseHeader || isNoiseBtn) res.push(c);
+            }
+            walk(c);
+          }
+        };
+        walk(this);
+        return res;
+      }
+    };
+    for (const ch of children) el.appendChild(ch);
+    return el;
+  };
+
+  const frag = makeEl('div', {}, [
+    makeEl('button', { class: 'peer-proto-header' }, [makeText('收到来自 @老A 的请求')]),
+    makeEl('p', { class: 'peer-proto-para' }, [
+      makeText('请检查 '),
+      makeEl('button', {
+        class: 'peer-proto-path-pill',
+        'data-copy-path': 'server/assets/web/markdown.js:1106'
+      }, [makeText('server/…/markdown.js:1106')]),
+      makeText(' 的选区逻辑')
+    ]),
+    makeEl('div', { class: 'peer-proto-footer' }, [
+      makeEl('button', { class: 'peer-proto-copy-raw' }, [makeText('复制原文')])
+    ])
+  ]);
+
+  const doc = { createElement: tag => makeEl(tag) };
+  frag.ownerDocument = doc;
+  const range = {
+    commonAncestorContainer: frag,
+    startContainer: frag,
+    endContainer: frag,
+    cloneContents: () => frag,
+    toString: () => '请检查 server/…/markdown.js:1106 的选区逻辑'
+  };
+  const rootEl = { nodeType: 1, ownerDocument: doc, contains: () => true };
+
+  const md = extractSelectionMarkdown(range, rootEl);
+  assert.equal(md.includes('收到来自'), false);
+  assert.equal(md.includes('复制原文'), false);
+  assert.ok(md.includes('`server/assets/web/markdown.js:1106`'));
+  assert.ok(md.includes('请检查'));
+  assert.ok(md.includes('的选区逻辑'));
 });

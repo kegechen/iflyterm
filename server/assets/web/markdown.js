@@ -1099,7 +1099,7 @@ export const SELECTION_NOISE_SELECTOR = [
   '.user-quote-block',
   '.msg-voice-tag',
   '.user-local-paths',
-  'button:not(.file-link)'
+  'button:not(.file-link):not(.peer-proto-path-pill)'
 ].join(', ');
 
 function wrapFencedCode(code, lang) {
@@ -1305,6 +1305,14 @@ function serializeInlineNodes(parentNode, opts) {
     }
     if (tag === 'BUTTON' && hasClass(child, 'file-link')) {
       const label = String(child.textContent || '').trim();
+      if (label) out += wrapInlineCode(label);
+      continue;
+    }
+    if (tag === 'BUTTON' && hasClass(child, 'peer-proto-path-pill')) {
+      const copyPath = typeof child.getAttribute === 'function'
+        ? String(child.getAttribute('data-copy-path') || '').trim()
+        : '';
+      const label = copyPath || String(child.textContent || '').trim();
       if (label) out += wrapInlineCode(label);
       continue;
     }
@@ -1749,6 +1757,15 @@ export function extractSelectionMarkdown(range, rootEl) {
   const endFileBtn = closestEl(range.endContainer, 'button.file-link', rootEl);
   if (startFileBtn && startFileBtn === endFileBtn) {
     return wrapInlineCode(fallbackRaw.trim());
+  }
+
+  const startProtoPathBtn = closestEl(range.startContainer, 'button.peer-proto-path-pill', rootEl);
+  const endProtoPathBtn = closestEl(range.endContainer, 'button.peer-proto-path-pill', rootEl);
+  if (startProtoPathBtn && startProtoPathBtn === endProtoPathBtn) {
+    const copyPath = typeof startProtoPathBtn.getAttribute === 'function'
+      ? String(startProtoPathBtn.getAttribute('data-copy-path') || '').trim()
+      : '';
+    return wrapInlineCode(copyPath || fallbackRaw.trim());
   }
 
   const startInlineCode = closestEl(range.startContainer, 'code.inline-code', rootEl);

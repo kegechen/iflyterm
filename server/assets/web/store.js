@@ -604,6 +604,7 @@ export function createInitialStore() {
     // UI transient state preserved across WS updates
     ui: {
       expandedThinkings: new Set(),
+      expandedProtocols: new Set(),
       expandedTools: new Set(),
       expandedToolFullOutput: new Set(),
       queueCollapsed: false,
