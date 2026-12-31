@@ -18,6 +18,7 @@
 <link rel="modulepreload" href="/assets/web/inline_term.js">
 <link rel="modulepreload" href="/assets/web/share.js">
 <link rel="modulepreload" href="/assets/web/role_validation.js">
+<link rel="modulepreload" href="/assets/web/voice_input.js">
 </head>
 <body>
 <!-- 中转网页 503 目标电脑离线/重连非阻断顶栏横幅（全视图可见，本地模式 hidden 占 0px） -->
@@ -197,6 +198,9 @@
 
         <div class="composer-card" id="composerCard">
           <div class="quote-preview-bar hidden" id="quotePreviewBar"></div>
+          <div class="voice-dictation-bar hidden" id="voiceDictationBar" role="status" aria-live="polite"></div>
+          <div class="voice-polish-preview hidden" id="voicePolishPreview" role="region" aria-label="AI 需求整理预览"></div>
+          <div class="voice-undo-bar hidden" id="voiceUndoBar" role="status" aria-live="polite"></div>
           <div class="attach-strip hidden" id="attachStrip"></div>
           <textarea id="composerInput" rows="1" placeholder="输入消息...（/ 命令，@ 提及会话或路径，支持粘贴/拖拽图片）"></textarea>
           <div class="composer-toolbar">
@@ -213,6 +217,13 @@
               </button>
               <button type="button" class="tool-icon-btn" id="btnInsertAt" title="提及活跃会话 @#xxxx 或文件路径">
                 <span>@</span>
+              </button>
+              <button type="button" class="tool-icon-btn voice-dictate-btn hidden" id="btnVoiceDictate" title="语音听写（点击开始/停止，长按松手结束）" aria-label="语音听写">
+                <svg class="voice-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/><path d="M8.5 22h7"/></svg>
+              </button>
+              <button type="button" class="voice-polish-chip hidden" id="btnPolishDraft" title="AI 去口水词整理需求 (Alt+P)" aria-label="AI 整理需求">
+                <svg class="voice-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3Z"/><path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15Z"/></svg>
+                <span class="voice-polish-chip-label">整理需求</span>
               </button>
               <span class="composer-hint" id="composerHint">Enter 发送 · Shift+Enter 换行</span>
             </div>

@@ -35,6 +35,10 @@ import {
   queueDelete,
   saveDraft,
   deleteDraft,
+  fetchVoiceStatus,
+  polishVoiceDraft,
+  transcribeVoiceAudio,
+  undoVoiceDraft,
   authSubmit,
   authCancel,
   authOAuthCallback,
@@ -200,6 +204,26 @@ import {
   validateRoleTextLimits,
   formatRoleLimitExceededMessage
 } from './role_validation.js';
+import {
+  VOICE_POLISH_TIMEOUT_MS,
+  VOICE_PTT_HOLD_MS,
+  VOICE_POST_DICTATE_PULSE_MS,
+  VOICE_POLISH_POST_DICTATE_MIN_RUNES,
+  VOICE_SVG_POLISH,
+  VOICE_SVG_SPIN,
+  countUnicodeRunes,
+  detectBrowserVoiceCapabilities,
+  normalizeVoiceStatus,
+  computeVoiceUiAvailability,
+  evaluatePolishEligibility,
+  insertTextAtCursor,
+  mapVoiceApiError,
+  createVoiceUndoManager,
+  renderVoiceDictationBarHtml,
+  renderVoicePolishPreviewHtml,
+  renderVoiceUndoBarHtml,
+  WebVoiceDictationController
+} from './voice_input.js';
 
 const store = createInitialStore();
 const fileSizeCache = new Map();
@@ -578,6 +602,9 @@ const queueTray = $('queueTray');
 const suggestTray = $('suggestTray');
 const composerCard = $('composerCard');
 const quotePreviewBar = $('quotePreviewBar');
+const voiceDictationBar = $('voiceDictationBar');
+const voicePolishPreview = $('voicePolishPreview');
+const voiceUndoBar = $('voiceUndoBar');
 const attachStrip = $('attachStrip');
 const composerInput = $('composerInput');
 const imageFileInput = $('imageFileInput');
@@ -585,6 +612,8 @@ const btnLocalAdd = $('btnLocalAdd');
 const btnPickImage = $('btnPickImage');
 const btnInsertSlash = $('btnInsertSlash');
 const btnInsertAt = $('btnInsertAt');
+const btnVoiceDictate = $('btnVoiceDictate');
+const btnPolishDraft = $('btnPolishDraft');
 const composerHint = $('composerHint');
 const btnSteerSend = $('btnSteerSend');
 const btnSendAction = $('btnSendAction');
@@ -3563,16 +3592,22 @@ function updateComposerButtons() {
   const isRunning = getActiveMainRunState(store.active) === 'running';
   const bgActive = !isRunning && (store.active.runState === 'running' || store.active.runState === 'waiting' || store.active.runningSubagentsCount > 0 || store.active.waitingTimers > 0);
   const busy = store.ui.uploadingImages;
+  const dictating = !!(typeof voiceDictationCtrl !== 'undefined' && voiceDictationCtrl && voiceDictationCtrl.isActive());
 
   const baseShortcutHint = store.prefs.sendMode === 'ctrl_enter' ? 'Ctrl+Enter 发送 · Enter 换行' : 'Enter 发送 · Shift+Enter 换行';
   composerHint.textContent = busy
     ? '正在上传图片...'
-    : (bgActive ? ('后台运行中 · 可直接发送 · ' + baseShortcutHint) : baseShortcutHint);
+    : (dictating
+      ? '语音听写进行中，完成后可发送'
+      : (bgActive ? ('后台运行中 · 可直接发送 · ' + baseShortcutHint) : baseShortcutHint));
 
-  if (busy) {
+  if (typeof syncVoiceToolbarUi === 'function') syncVoiceToolbarUi();
+
+  if (busy || dictating) {
     btnSteerSend.classList.add('hidden');
     btnSendAction.className = 'send-btn disabled';
     btnSendAction.disabled = true;
+    btnSendAction.title = dictating ? '语音听写进行中，完成后可发送' : '正在上传图片...';
     return;
   }
 
@@ -3811,6 +3846,25 @@ const chatSocket = new ChatSocket({
       handlePromptSendFailure(mid, errMsg);
       return;
     }
+    if (frame && !store.active.rootConversationId && (frame.type === 'draft_updated' || frame.draft_undo_available !== undefined || frame.undo_available !== undefined)) {
+      const undoFlag = frame.draft_undo_available !== undefined ? frame.draft_undo_available : frame.undo_available;
+      if (undoFlag !== undefined) {
+        voiceUndoManager.markServerUndo(getActiveVoiceSessionKey(), Boolean(undoFlag));
+        renderVoiceUndoBar();
+      }
+      if (frame.type === 'draft_updated' && typeof frame.draft_text === 'string') {
+        const isEditingLocally = localDraftDirty || !!draftSyncTimer;
+        if (!isEditingLocally && composerInput.value !== frame.draft_text) {
+          suppressDraftSync = true;
+          composerInput.value = frame.draft_text;
+          store.active.draftText = frame.draft_text;
+          autoGrowComposer();
+          updateComposerButtons();
+          suppressDraftSync = false;
+        }
+        return;
+      }
+    }
     const prevCid = store.active.conversationId || '';
     const prevPid = Number(store.active.boundPid || 0);
     const prevDraftText = store.active.draftText || '';
@@ -3919,6 +3973,7 @@ const chatSocket = new ChatSocket({
 
     if (res.cleared || res.convSwitched) {
       clearAllPendingWsSends();
+      cleanupVoiceTransientOnSessionChange({ clearUndo: res.cleared });
       closeBtwDrawer();
       resetFloatingNavTransientState();
       store.ui.expandedThinkings.clear();
@@ -4071,6 +4126,7 @@ async function openConversation({
 }) {
   stashActiveChatSnapshot();
   const openSeq = ++openSessionSeq;
+  cleanupVoiceTransientOnSessionChange({ clearUndo: false });
   closeBtwDrawer();
   stashActivePendingAttachments();
   exitPureTerminalMode();
@@ -4228,6 +4284,8 @@ async function openConversation({
   composerInput.value = initialDraft;
   autoGrowComposer();
   suppressDraftSync = false;
+  renderVoiceUndoBar();
+  syncVoiceToolbarUi();
   restoreActivePendingAttachments();
 
   document.body.classList.add('mobile-chat-open');
@@ -12661,6 +12719,15 @@ composerInput.addEventListener('keydown', e => {
       closeSuggest();
       return;
     }
+  } else if (e.key === 'Escape' && voiceDictationCtrl.isActive()) {
+    e.preventDefault();
+    voiceDictationCtrl.cancel();
+    composerInput.focus();
+    return;
+  } else if (e.key === 'Escape' && voicePolishState.open) {
+    e.preventDefault();
+    closeVoicePolishPreview({ restoreFocus: true });
+    return;
   } else if (e.key === 'Escape' && getActivePendingQuote()) {
     e.preventDefault();
     clearActivePendingQuote();
@@ -12979,6 +13046,8 @@ window.addEventListener('keydown', e => {
     if (!popoverRoot.classList.contains('hidden')) { closePopover({ restoreFocus: true }); return; }
     if (isBtwDrawerOpen()) { closeBtwDrawer(); return; }
     if (store.ui.inChatSearchOpen) { closeInChatSearch(); return; }
+    if (voiceDictationCtrl.isActive()) { voiceDictationCtrl.cancel(); composerInput.focus(); return; }
+    if (voicePolishState.open) { closeVoicePolishPreview({ restoreFocus: true }); return; }
     if (!suggestState.open && getActivePendingQuote()) { clearActivePendingQuote(); return; }
     if (window.innerWidth <= 1120 && workbenchOpen && !pureTermMode) { closeWorkbench(); return; }
     return;
@@ -12996,6 +13065,20 @@ window.addEventListener('keydown', e => {
   })) {
     e.preventDefault();
     jumpUserMessage(e.key === 'ArrowUp' ? -1 : +1);
+    return;
+  }
+  if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === 'p') {
+    if (!pureTermMode && !store.active.rootConversationId && !composerWrap.classList.contains('hidden')) {
+      const elig = evaluatePolishEligibility(composerInput.value, {
+        polishEnabled: voiceStatusState.polishEnabled,
+        justDictated: voicePolishState.justDictated
+      });
+      if (elig.visible && elig.enabled) {
+        e.preventDefault();
+        triggerVoicePolish(voicePolishState.style || 'structured');
+        return;
+      }
+    }
     return;
   }
   if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === 'm') {
@@ -13064,6 +13147,10 @@ window.addEventListener('resize', () => {
 
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
+    if (typeof clearVoicePttState === 'function') clearVoicePttState();
+    if (voiceDictationCtrl && voiceDictationCtrl.isActive()) {
+      voiceDictationCtrl.cancel();
+    }
     if (timerCountdownTicker) {
       clearInterval(timerCountdownTicker);
       timerCountdownTicker = null;
@@ -13400,6 +13487,599 @@ async function initRemoteWebSession() {
   }, 30000);
 }
 
+// --- Wave 2 Web Voice Dictation, AI Polish Preview & Single-Step Undo (W2-C) ---
+
+let voiceStatusState = normalizeVoiceStatus(null);
+const browserVoiceCaps = detectBrowserVoiceCapabilities(typeof window !== 'undefined' ? window : null);
+const voiceUndoManager = createVoiceUndoManager();
+let voiceUndoBusy = false;
+
+const voicePolishState = {
+  open: false,
+  loading: false,
+  style: 'structured',
+  rawText: '',
+  polishedText: '',
+  correctedTerms: [],
+  showRaw: false,
+  error: '',
+  canRetry: false,
+  abortCtrl: null,
+  timeoutId: null,
+  cooldownUntil: 0,
+  cooldownTimer: null,
+  pulseTimer: null,
+  justDictated: false
+};
+
+function getActiveVoiceSessionKey() {
+  const a = store.active;
+  if (!a || a.rootConversationId) return '';
+  if (a.conversationId) return 'cid:' + a.conversationId;
+  if (a.boundPid > 0) return 'pid:' + a.boundPid;
+  return 'draft:global';
+}
+
+function canVoiceDirectSend() {
+  const a = store.active;
+  return Boolean(a && a.boundPid > 0 && !a.rootConversationId && !pureTermMode);
+}
+
+function renderVoiceDictationBar() {
+  if (!voiceDictationBar) return;
+  const html = renderVoiceDictationBarHtml(voiceDictationCtrl.state);
+  voiceDictationBar.innerHTML = html;
+  voiceDictationBar.classList.toggle('hidden', !html);
+}
+
+function renderVoicePolishPreview() {
+  if (!voicePolishPreview) return;
+  if (!voicePolishState.open) {
+    voicePolishPreview.classList.add('hidden');
+    voicePolishPreview.innerHTML = '';
+    return;
+  }
+  voicePolishPreview.innerHTML = renderVoicePolishPreviewHtml({
+    ...voicePolishState,
+    canDirectSend: canVoiceDirectSend()
+  });
+  voicePolishPreview.classList.remove('hidden');
+}
+
+function renderVoiceUndoBar() {
+  if (!voiceUndoBar) return;
+  const key = getActiveVoiceSessionKey();
+  const st = key ? voiceUndoManager.getState(key) : null;
+  if (!st) {
+    voiceUndoBar.classList.add('hidden');
+    voiceUndoBar.innerHTML = '';
+    return;
+  }
+  voiceUndoBar.innerHTML = renderVoiceUndoBarHtml({ ...st, busy: voiceUndoBusy });
+  voiceUndoBar.classList.remove('hidden');
+}
+
+function abortVoicePolishRequest() {
+  if (voicePolishState.timeoutId) {
+    clearTimeout(voicePolishState.timeoutId);
+    voicePolishState.timeoutId = null;
+  }
+  if (voicePolishState.abortCtrl) {
+    try { voicePolishState.abortCtrl.abort(); } catch {}
+    voicePolishState.abortCtrl = null;
+  }
+}
+
+function closeVoicePolishPreview({ restoreFocus = false } = {}) {
+  abortVoicePolishRequest();
+  voicePolishState.open = false;
+  voicePolishState.loading = false;
+  voicePolishState.error = '';
+  voicePolishState.canRetry = false;
+  voicePolishState.showRaw = false;
+  renderVoicePolishPreview();
+  syncVoiceToolbarUi();
+  if (restoreFocus && composerInput && composerInput.isConnected) {
+    composerInput.focus();
+  }
+}
+
+function clearPolishPostDictatePulse() {
+  if (voicePolishState.pulseTimer) {
+    clearTimeout(voicePolishState.pulseTimer);
+    voicePolishState.pulseTimer = null;
+  }
+  voicePolishState.justDictated = false;
+  if (btnPolishDraft) btnPolishDraft.classList.remove('is-pulsing');
+}
+
+function triggerPolishPostDictatePulse() {
+  clearPolishPostDictatePulse();
+  if (!voiceStatusState.polishEnabled) return;
+  voicePolishState.justDictated = true;
+  syncVoiceToolbarUi();
+  if (btnPolishDraft && !btnPolishDraft.classList.contains('hidden')) {
+    btnPolishDraft.classList.add('is-pulsing');
+  }
+  voicePolishState.pulseTimer = setTimeout(() => {
+    voicePolishState.pulseTimer = null;
+    if (btnPolishDraft) btnPolishDraft.classList.remove('is-pulsing');
+    voicePolishState.justDictated = false;
+    syncVoiceToolbarUi();
+  }, VOICE_POST_DICTATE_PULSE_MS);
+}
+
+function syncVoiceToolbarUi() {
+  const avail = computeVoiceUiAvailability(voiceStatusState, browserVoiceCaps);
+  if (btnVoiceDictate) {
+    btnVoiceDictate.classList.toggle('hidden', !avail.showDictate);
+    const rec = voiceDictationCtrl && voiceDictationCtrl.state.phase === 'recording';
+    btnVoiceDictate.classList.toggle('is-recording', rec);
+    btnVoiceDictate.setAttribute('aria-pressed', rec ? 'true' : 'false');
+    btnVoiceDictate.title = rec
+      ? '正在语音听写，点击完成（Esc 取消）'
+      : '语音听写（点击开始/停止，长按松手结束）';
+  }
+  if (btnPolishDraft) {
+    const elig = evaluatePolishEligibility(composerInput ? composerInput.value : '', {
+      polishEnabled: avail.showPolishBase,
+      justDictated: voicePolishState.justDictated
+    });
+    const inCooldown = Date.now() < voicePolishState.cooldownUntil;
+    const hideWhileDictating = !!(voiceDictationCtrl && voiceDictationCtrl.isActive());
+    const showChip = !hideWhileDictating && (elig.visible || voicePolishState.loading);
+    btnPolishDraft.classList.toggle('hidden', !showChip);
+    if (showChip) {
+      btnPolishDraft.disabled = voicePolishState.loading || !elig.enabled || inCooldown;
+      if (voicePolishState.loading) {
+        btnPolishDraft.innerHTML = VOICE_SVG_SPIN + '<span class="voice-polish-chip-label">整理中…</span>';
+        btnPolishDraft.title = '正在整理需求，请稍候';
+      } else if (elig.tooLong) {
+        btnPolishDraft.innerHTML = VOICE_SVG_POLISH + '<span class="voice-polish-chip-label">整理需求</span>';
+        btnPolishDraft.title = elig.reason;
+      } else if (inCooldown) {
+        const rem = Math.max(1, Math.ceil((voicePolishState.cooldownUntil - Date.now()) / 1000));
+        btnPolishDraft.innerHTML = VOICE_SVG_POLISH + '<span class="voice-polish-chip-label">冷却 ' + rem + 's</span>';
+        btnPolishDraft.title = '整理过于频繁，请稍后再试';
+      } else {
+        btnPolishDraft.innerHTML = VOICE_SVG_POLISH + '<span class="voice-polish-chip-label">整理需求</span>';
+        btnPolishDraft.title = 'AI 去口水词整理需求 (Alt+P)';
+      }
+    }
+  }
+}
+
+let voiceDictatePrevPhase = 'idle';
+let voiceDictateAccumRunes = 0;
+
+const voicePttState = {
+  timer: null,
+  engaged: false,
+  suppressNextClick: false,
+  suppressResetTimer: null,
+  activePointerId: null
+};
+
+function releaseVoicePttCapture(pointerId) {
+  const pid = pointerId !== undefined ? pointerId : voicePttState.activePointerId;
+  if (btnVoiceDictate && pid !== null && pid !== undefined) {
+    try {
+      if (typeof btnVoiceDictate.hasPointerCapture === 'function' && btnVoiceDictate.hasPointerCapture(pid)) {
+        btnVoiceDictate.releasePointerCapture(pid);
+      }
+    } catch {}
+  }
+  voicePttState.activePointerId = null;
+}
+
+function clearVoicePttState() {
+  if (voicePttState.timer) {
+    clearTimeout(voicePttState.timer);
+    voicePttState.timer = null;
+  }
+  if (voicePttState.suppressResetTimer) {
+    clearTimeout(voicePttState.suppressResetTimer);
+    voicePttState.suppressResetTimer = null;
+  }
+  releaseVoicePttCapture();
+  voicePttState.engaged = false;
+  voicePttState.suppressNextClick = false;
+}
+
+const voiceDictationCtrl = new WebVoiceDictationController({
+  win: typeof window !== 'undefined' ? window : null,
+  transcribeFn: transcribeVoiceAudio,
+  getFocusPid: () => (store.active && store.active.boundPid) || 0,
+  onStateChange(nextState) {
+    const prevPhase = voiceDictatePrevPhase;
+    const nextPhase = (nextState && nextState.phase) || 'idle';
+    voiceDictatePrevPhase = nextPhase;
+    if (prevPhase !== 'recording' && nextPhase === 'recording') {
+      voiceDictateAccumRunes = 0;
+    }
+    renderVoiceDictationBar();
+    updateComposerButtons();
+    if ((prevPhase === 'recording' || prevPhase === 'transcribing') && nextPhase === 'idle') {
+      if (voiceDictateAccumRunes >= VOICE_POLISH_POST_DICTATE_MIN_RUNES) {
+        triggerPolishPostDictatePulse();
+      }
+      voiceDictateAccumRunes = 0;
+    }
+  },
+  onCommitText(chunk, meta = {}) {
+    if (!chunk || !composerInput) return;
+    const start = composerInput.selectionStart;
+    const end = composerInput.selectionEnd;
+    const res = insertTextAtCursor(composerInput.value, start, end, chunk);
+    composerInput.value = res.text;
+    try { composerInput.setSelectionRange(res.cursorPos, res.cursorPos); } catch {}
+    voiceDictateAccumRunes += countUnicodeRunes(String(chunk).trim());
+    autoGrowComposer();
+    updateComposerButtons();
+    scheduleDraftSync();
+    // MediaRecorder emits idle immediately before committing its single final transcript.
+    if (meta && meta.completed && voiceDictationCtrl.state.phase === 'idle') {
+      if (voiceDictateAccumRunes >= VOICE_POLISH_POST_DICTATE_MIN_RUNES) {
+        triggerPolishPostDictatePulse();
+      }
+      voiceDictateAccumRunes = 0;
+    }
+  }
+});
+
+function cleanupVoiceTransientOnSessionChange({ clearUndo = false } = {}) {
+  clearVoicePttState();
+  voiceDictateAccumRunes = 0;
+  if (voiceDictationCtrl && voiceDictationCtrl.state.phase !== 'idle') {
+    voiceDictationCtrl.cancel();
+  }
+  closeVoicePolishPreview({ restoreFocus: false });
+  clearPolishPostDictatePulse();
+  if (clearUndo) {
+    const key = getActiveVoiceSessionKey();
+    if (key) voiceUndoManager.clear(key);
+  }
+  renderVoiceUndoBar();
+}
+
+async function triggerVoicePolish(requestedStyle = 'structured', { useCurrentRaw = false } = {}) {
+  if (!voiceStatusState.polishEnabled) return;
+  const now = Date.now();
+  if (now < voicePolishState.cooldownUntil) {
+    const rem = Math.max(1, Math.ceil((voicePolishState.cooldownUntil - now) / 1000));
+    showToast('整理过于频繁，请 ' + rem + 's 后重试');
+    return;
+  }
+  const rawText = (useCurrentRaw && voicePolishState.rawText)
+    ? voicePolishState.rawText
+    : String((composerInput && composerInput.value) || '').trim();
+  const elig = evaluatePolishEligibility(rawText, {
+    polishEnabled: voiceStatusState.polishEnabled,
+    justDictated: voicePolishState.justDictated || useCurrentRaw
+  });
+  if (!elig.visible || !elig.enabled) {
+    if (elig.tooLong) showToast(elig.reason);
+    return;
+  }
+
+  // Mutual exclusion with active dictation
+  if (voiceDictationCtrl.isActive()) {
+    voiceDictationCtrl.cancel();
+  }
+  clearPolishPostDictatePulse();
+  abortVoicePolishRequest();
+
+  const style = requestedStyle === 'concise' ? 'concise' : 'structured';
+  const ac = new AbortController();
+  voicePolishState.open = true;
+  voicePolishState.loading = true;
+  voicePolishState.style = style;
+  voicePolishState.rawText = rawText;
+  voicePolishState.error = '';
+  voicePolishState.canRetry = false;
+  voicePolishState.abortCtrl = ac;
+  voicePolishState.timeoutId = setTimeout(() => {
+    voicePolishState.timeoutId = null;
+    try { ac.abort(); } catch {}
+  }, VOICE_POLISH_TIMEOUT_MS);
+
+  renderVoicePolishPreview();
+  syncVoiceToolbarUi();
+
+  const a = store.active;
+  try {
+    const resp = await polishVoiceDraft({
+      rawText,
+      wtPid: (a && a.boundPid) || 0,
+      conversationId: (a && a.conversationId) || '',
+      style,
+      signal: ac.signal
+    });
+    if (voicePolishState.abortCtrl !== ac) return;
+    abortVoicePolishRequest();
+    voicePolishState.loading = false;
+    const polished = String((resp && resp.polished_text) || '').trim();
+    if (!polished || polished === rawText) {
+      closeVoicePolishPreview({ restoreFocus: true });
+      showToast('当前表述已经很清晰，无需整理');
+      return;
+    }
+    voicePolishState.polishedText = polished;
+    voicePolishState.correctedTerms = Array.isArray(resp && resp.corrected_terms) ? resp.corrected_terms : [];
+    renderVoicePolishPreview();
+    syncVoiceToolbarUi();
+  } catch (err) {
+    if (voicePolishState.abortCtrl !== ac) return;
+    abortVoicePolishRequest();
+    voicePolishState.loading = false;
+    const mapped = mapVoiceApiError(err, 'polish');
+    if (mapped.hidePolish) {
+      voiceStatusState.polishEnabled = false;
+      closeVoicePolishPreview({ restoreFocus: true });
+      showToast(mapped.message);
+      return;
+    }
+    if (mapped.retryAfterSec > 0) {
+      voicePolishState.cooldownUntil = Date.now() + mapped.retryAfterSec * 1000;
+      if (voicePolishState.cooldownTimer) clearInterval(voicePolishState.cooldownTimer);
+      voicePolishState.cooldownTimer = setInterval(() => {
+        if (Date.now() >= voicePolishState.cooldownUntil) {
+          clearInterval(voicePolishState.cooldownTimer);
+          voicePolishState.cooldownTimer = null;
+        }
+        syncVoiceToolbarUi();
+      }, 1000);
+    }
+    if (mapped.code === 'forbidden_command') {
+      closeVoicePolishPreview({ restoreFocus: true });
+      showToast(mapped.message);
+      return;
+    }
+    voicePolishState.error = mapped.message;
+    voicePolishState.canRetry = mapped.canRetry;
+    renderVoicePolishPreview();
+    syncVoiceToolbarUi();
+  }
+}
+
+async function triggerDraftUndo() {
+  if (voiceUndoBusy) return;
+  const key = getActiveVoiceSessionKey();
+  const st = key ? voiceUndoManager.getState(key) : null;
+  if (!st) {
+    renderVoiceUndoBar();
+    return;
+  }
+  if (st.hasLocal) {
+    const prev = voiceUndoManager.consumeLocal(key);
+    if (prev !== null && composerInput) {
+      composerInput.value = prev;
+      autoGrowComposer();
+      updateComposerButtons();
+      scheduleDraftSync();
+      composerInput.focus();
+      showToast('已撤销至整理前原文');
+    }
+    renderVoiceUndoBar();
+    return;
+  }
+  if (st.serverAvailable) {
+    const reqOpenSeq = openSessionSeq;
+    voiceUndoBusy = true;
+    renderVoiceUndoBar();
+    try {
+      const a = store.active;
+      const resp = await undoVoiceDraft({
+        pid: (a && a.boundPid) || 0,
+        conversationId: (a && a.conversationId) || ''
+      });
+      voiceUndoManager.clearServer(key);
+      if (reqOpenSeq !== openSessionSeq || getActiveVoiceSessionKey() !== key) return;
+      if (resp && typeof resp.draft_text === 'string' && composerInput) {
+        suppressDraftSync = true;
+        composerInput.value = resp.draft_text;
+        store.active.draftText = resp.draft_text;
+        if (Number(resp.draft_updated_at || 0) > 0) {
+          store.active.draftUpdatedAt = Number(resp.draft_updated_at);
+        }
+        autoGrowComposer();
+        updateComposerButtons();
+        suppressDraftSync = false;
+      }
+      showToast('已撤销最近一次语音草稿更新');
+    } catch (err) {
+      const mapped = mapVoiceApiError(err, 'undo');
+      if (mapped.code === 'no_undo_snapshot') {
+        voiceUndoManager.clearServer(key);
+      } else if (reqOpenSeq === openSessionSeq && getActiveVoiceSessionKey() === key) {
+        showToast('撤销失败：' + mapped.message);
+      }
+    } finally {
+      voiceUndoBusy = false;
+      renderVoiceUndoBar();
+    }
+  }
+}
+
+async function initVoiceCapabilities() {
+  try {
+    const raw = await fetchVoiceStatus();
+    voiceStatusState = normalizeVoiceStatus(raw);
+  } catch {
+    // 404 on older servers or network hiccup: degrade silently with zero error toast.
+    voiceStatusState = normalizeVoiceStatus(null);
+  }
+  syncVoiceToolbarUi();
+}
+
+// Dictation button: supports both click toggle and long-press PTT (>= 220ms) with pointer capture.
+if (btnVoiceDictate) {
+  const startDictateNow = isPtt => {
+    const avail = computeVoiceUiAvailability(voiceStatusState, browserVoiceCaps);
+    if (!avail.showDictate) return;
+    if (voicePolishState.open) closeVoicePolishPreview({ restoreFocus: false });
+    voiceDictationCtrl.start({
+      mode: avail.dictateMode,
+      isPtt,
+      canFallbackMedia: avail.canFallbackMediaRecorder
+    });
+  };
+
+  const armSuppressClickReset = () => {
+    if (voicePttState.suppressResetTimer) clearTimeout(voicePttState.suppressResetTimer);
+    voicePttState.suppressResetTimer = setTimeout(() => {
+      voicePttState.suppressResetTimer = null;
+      voicePttState.suppressNextClick = false;
+    }, 120);
+  };
+
+  btnVoiceDictate.addEventListener('pointerdown', e => {
+    if (e.button !== undefined && e.button !== 0) return;
+    clearVoicePttState();
+    if (voiceDictationCtrl.isActive()) return;
+    voicePttState.activePointerId = e.pointerId;
+    try { btnVoiceDictate.setPointerCapture(e.pointerId); } catch {}
+    voicePttState.timer = setTimeout(() => {
+      voicePttState.timer = null;
+      voicePttState.engaged = true;
+      voicePttState.suppressNextClick = true;
+      startDictateNow(true);
+    }, VOICE_PTT_HOLD_MS);
+  });
+
+  const endPointerHold = (e, cancelled = false) => {
+    if (voicePttState.activePointerId !== null && e && e.pointerId !== undefined && e.pointerId !== voicePttState.activePointerId) {
+      return;
+    }
+    releaseVoicePttCapture(e && e.pointerId);
+    if (voicePttState.timer) {
+      clearTimeout(voicePttState.timer);
+      voicePttState.timer = null;
+    }
+    if (voicePttState.engaged) {
+      voicePttState.engaged = false;
+      if (!cancelled && voiceDictationCtrl.state.phase === 'recording') {
+        voiceDictationCtrl.stop();
+      } else {
+        // Cancels both cancelled PTT holds and in-flight async getUserMedia before phase reaches 'recording'.
+        voiceDictationCtrl.cancel();
+      }
+      armSuppressClickReset();
+    }
+  };
+  btnVoiceDictate.addEventListener('pointerup', e => endPointerHold(e, false));
+  btnVoiceDictate.addEventListener('pointercancel', e => endPointerHold(e, true));
+  btnVoiceDictate.addEventListener('lostpointercapture', e => endPointerHold(e, true));
+
+  btnVoiceDictate.onclick = () => {
+    if (voicePttState.suppressNextClick) {
+      voicePttState.suppressNextClick = false;
+      if (voicePttState.suppressResetTimer) {
+        clearTimeout(voicePttState.suppressResetTimer);
+        voicePttState.suppressResetTimer = null;
+      }
+      return;
+    }
+    if (voiceDictationCtrl.state.phase === 'recording') {
+      voiceDictationCtrl.stop();
+    } else if (voiceDictationCtrl.state.phase === 'transcribing') {
+      voiceDictationCtrl.cancel();
+    } else {
+      startDictateNow(false);
+    }
+  };
+}
+
+if (btnPolishDraft) {
+  btnPolishDraft.onclick = () => {
+    triggerVoicePolish(voicePolishState.style || 'structured');
+  };
+}
+
+if (voiceDictationBar) {
+  voiceDictationBar.onclick = e => {
+    const btn = e.target.closest('[data-voice-act]');
+    if (!btn) return;
+    const act = btn.dataset.voiceAct;
+    if (act === 'stop-dictate') {
+      voiceDictationCtrl.stop();
+    } else if (act === 'cancel-dictate') {
+      voiceDictationCtrl.cancel();
+      if (composerInput) composerInput.focus();
+    } else if (act === 'retry-dictate') {
+      voiceDictationCtrl.retryLast();
+    }
+  };
+}
+
+if (voicePolishPreview) {
+  voicePolishPreview.onclick = async e => {
+    const styleBtn = e.target.closest('[data-polish-style]');
+    if (styleBtn && !styleBtn.disabled) {
+      const nextStyle = styleBtn.dataset.polishStyle;
+      if (nextStyle && nextStyle !== voicePolishState.style) {
+        triggerVoicePolish(nextStyle, { useCurrentRaw: true });
+      }
+      return;
+    }
+    const actBtn = e.target.closest('[data-polish-act]');
+    if (!actBtn) return;
+    const act = actBtn.dataset.polishAct;
+    if (act === 'toggle-raw') {
+      voicePolishState.showRaw = !voicePolishState.showRaw;
+      renderVoicePolishPreview();
+    } else if (act === 'keep' || act === 'cancel-loading') {
+      closeVoicePolishPreview({ restoreFocus: true });
+    } else if (act === 'retry') {
+      triggerVoicePolish(voicePolishState.style || 'structured', { useCurrentRaw: true });
+    } else if (act === 'replace') {
+      const polished = voicePolishState.polishedText;
+      if (polished && composerInput) {
+        const prevText = composerInput.value;
+        const key = getActiveVoiceSessionKey();
+        if (key) voiceUndoManager.recordLocal(key, prevText, { label: '已替换为整理后需求' });
+        composerInput.value = polished;
+        autoGrowComposer();
+        updateComposerButtons();
+        scheduleDraftSync();
+        renderVoiceUndoBar();
+      }
+      closeVoicePolishPreview({ restoreFocus: true });
+    } else if (act === 'send') {
+      const polished = voicePolishState.polishedText;
+      closeVoicePolishPreview({ restoreFocus: false });
+      if (polished && composerInput) {
+        composerInput.value = polished;
+        autoGrowComposer();
+        updateComposerButtons();
+        await handlePrimaryAction('');
+      }
+    }
+  };
+}
+
+if (voiceUndoBar) {
+  voiceUndoBar.onclick = e => {
+    const btn = e.target.closest('[data-voice-undo]');
+    if (!btn) return;
+    const act = btn.dataset.voiceUndo;
+    if (act === 'undo') {
+      triggerDraftUndo();
+    } else if (act === 'dismiss') {
+      const key = getActiveVoiceSessionKey();
+      if (key) voiceUndoManager.clear(key);
+      renderVoiceUndoBar();
+    }
+  };
+}
+
+window.addEventListener('pagehide', () => {
+  clearVoicePttState();
+  if (voiceDictationCtrl && voiceDictationCtrl.isActive()) {
+    voiceDictationCtrl.cancel();
+  }
+});
+
 // Bootstrap
 applyTheme(store.prefs.theme);
 initResizers();
@@ -13410,6 +14090,7 @@ initRemoteWebSession()
   .catch(() => {})
   .finally(() => {
     if (remoteWebState.expired401) return;
+    initVoiceCapabilities().catch(() => {});
     ensureRolePresets().catch(() => {});
     refreshFedHosts().catch(() => {});
     refreshConversationsList(true).then(() => scheduleNextPoll());

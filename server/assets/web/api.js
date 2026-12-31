@@ -476,6 +476,64 @@ export function deleteDraft({ pid = 0, conversationId = '', signal } = {}) {
   });
 }
 
+// Wave 2 Voice Dictation, AI Polish & Single-Step Draft Undo APIs
+export function fetchVoiceStatus({ signal } = {}) {
+  return requestJson('/api/voice/status', { method: 'GET', signal });
+}
+
+export function polishVoiceDraft({
+  rawText = '',
+  wtPid = 0,
+  conversationId = '',
+  style = 'structured',
+  currentDraft = '',
+  signal
+} = {}) {
+  const body = {
+    raw_text: String(rawText || ''),
+    style: String(style || 'structured')
+  };
+  if (wtPid > 0) body.wt_pid = Number(wtPid);
+  if (conversationId) body.conversation_id = String(conversationId);
+  if (body.style === 'revise' && currentDraft) {
+    body.current_draft = String(currentDraft);
+  }
+  return requestJson('/api/voice/polish', {
+    method: 'POST',
+    body: JSON.stringify(body),
+    signal
+  });
+}
+
+export function transcribeVoiceAudio({
+  blob,
+  filename = 'dictation.webm',
+  language = 'zh',
+  focusWtPid = 0,
+  signal
+} = {}) {
+  const fd = new FormData();
+  fd.append('audio', blob, filename || 'dictation.webm');
+  if (language) fd.append('language', String(language));
+  if (focusWtPid > 0) fd.append('focus_wt_pid', String(Number(focusWtPid)));
+  return requestJson('/api/voice/stt', {
+    method: 'POST',
+    body: fd,
+    signal
+  });
+}
+
+export function undoVoiceDraft({ pid = 0, conversationId = '', signal } = {}) {
+  const body = {};
+  if (pid > 0) body.pid = Number(pid);
+  if (conversationId) body.conversation_id = String(conversationId);
+  return requestJson('/api/agy/draft/undo', {
+    method: 'POST',
+    body: JSON.stringify(body),
+    signal
+  });
+}
+
 // Auth prompt API
 export function authPending(pid) {
   return requestJson('/api/agy/auth/pending?pid=' + encodeURIComponent(String(pid)));
