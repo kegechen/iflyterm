@@ -19,8 +19,9 @@ import (
 )
 
 const (
-	voiceSTTMaxBodyBytes  = 5 << 20 // 5 MiB hard ceiling
-	voiceSTTTimeout       = 15 * time.Second
+	voiceSTTMaxBodyBytes          = 5 << 20                       // 5 MiB audio payload hard ceiling
+	voiceSTTMaxMultipartBodyBytes = voiceSTTMaxBodyBytes + 256<<10 // 5 MiB audio + 256 KiB multipart boundary/header headroom
+	voiceSTTTimeout               = 15 * time.Second
 	voiceSTTRateWindow    = time.Minute
 	voiceSTTRateLimit     = 20
 	voiceSTTMaxConc       = 2
@@ -239,7 +240,7 @@ func (vc *voiceConciergeManager) handleVoiceSTT(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, voiceSTTMaxBodyBytes)
+	r.Body = http.MaxBytesReader(w, r.Body, voiceSTTMaxMultipartBodyBytes)
 	mr, err := r.MultipartReader()
 	if err != nil {
 		writeVoiceJSONError(w, http.StatusBadRequest, "invalid_multipart", "请使用 multipart/form-data 上传音频", nil)

@@ -1301,3 +1301,365 @@ func TestVoiceWave2_15_ReviewFixesAndEdgeCases(t *testing.T) {
 		t.Fatalf("atomic Stage 2 consumption failed: first=%s second=%s calls=%d", outFirst, outSecond, atomic.LoadInt32(&doubleTapCalls))
 	}
 }
+
+// 16. W2-P1-1 regression: approve_session_auth & answer_session_question deterministic receipt fast-path
+// MUST emit "等一下，" correction even when the upstream LLM streamed premature confirmation text
+// (emittedAnyDelta == true) before invoking the tool.
+func TestVoiceWave2_16_DeterministicReceiptsOnPrematureDelta(t *testing.T) {
+	type tcSpec struct {
+		name           string
+		toolName       string
+		toolArgs       string
+		setup          func(vc *voiceConciergeManager)
+		isPublicWeb    bool
+		wantSubstring  string
+		prematureDelta string
+	}
+
+	convID := "3e11242d-77f2-4f42-8af6-cd1377bcfdd3"
+	qs := []AgyQuestion{{
+		Question: "是否删除旧数据并强推？",
+		Options:  []string{"确认删除并强推", "取消"},
+	}}
+	qHash := computeQuestionHash(convID, &AgyPendingQuestion{Seq: 50, Questions: qs})
+
+	cases := []tcSpec{
+		{
+			name:           "auth_need_voice_confirm",
+			toolName:       "approve_session_auth",
+			toolArgs:       `{"wt_pid":36860,"prompt_id":"ap_1","option_key":"trust"}`,
+			prematureDelta: "好的，已经帮你批准了。",
+			wantSubstring:  "等一下，",
+			setup: func(vc *voiceConciergeManager) {
+				vc.authPromptGetFn = func(wtPID uint32) *PendingAuthPrompt {
+					return &PendingAuthPrompt{
+						PromptID: "ap_1", WTPID: wtPID, Kind: "tui_confirm", Title: "信任目录 iflyterm？",
+						Options: []PendingAuthOption{{Key: "trust", Label: "信任此目录"}},
+					}
+				}
+			},
+		},
+		{
+			name:           "auth_blocked_high_risk",
+			toolName:       "approve_session_auth",
+			toolArgs:       `{"wt_pid":36860,"prompt_id":"ap_hr","option_key":"trust"}`,
+			prematureDelta: "好的，马上批准。",
+			wantSubstring:  "等一下，该弹窗涉及高危操作",
+			setup: func(vc *voiceConciergeManager) {
+				vc.authPromptGetFn = func(wtPID uint32) *PendingAuthPrompt {
+					return &PendingAuthPrompt{
+						PromptID: "ap_hr", WTPID: wtPID, Kind: "tui_confirm", Title: "执行 rm -rf ./dist？",
+						Options: []PendingAuthOption{{Key: "trust", Label: "允许"}},
+					}
+				}
+			},
+		},
+		{
+			name:           "auth_blocked_context",
+			toolName:       "approve_session_auth",
+			toolArgs:       `{"wt_pid":36860,"prompt_id":"ap_ctx","option_key":"trust"}`,
+			prematureDelta: "没问题，帮你点允许。",
+			isPublicWeb:    true,
+			wantSubstring:  "等一下，安全策略禁止在临时公网 Web 会话中通过语音审批权限",
+			setup: func(vc *voiceConciergeManager) {
+				vc.authPromptGetFn = func(wtPID uint32) *PendingAuthPrompt {
+					return &PendingAuthPrompt{
+						PromptID: "ap_ctx", WTPID: wtPID, Kind: "tui_confirm", Title: "信任目录？",
+						Options: []PendingAuthOption{{Key: "trust", Label: "信任"}},
+					}
+				}
+			},
+		},
+		{
+			name:           "auth_prompt_changed",
+			toolName:       "approve_session_auth",
+			toolArgs:       `{"wt_pid":36860,"prompt_id":"ap_old","option_key":"trust"}`,
+			prematureDelta: "好的，已批准。",
+			wantSubstring:  "等一下，权限确认弹窗刚才已经发生变化",
+			setup: func(vc *voiceConciergeManager) {
+				vc.authPromptGetFn = func(wtPID uint32) *PendingAuthPrompt {
+					return &PendingAuthPrompt{
+						PromptID: "ap_new", WTPID: wtPID, Kind: "tui_confirm", Title: "新弹窗",
+						Options: []PendingAuthOption{{Key: "trust", Label: "信任"}},
+					}
+				}
+			},
+		},
+		{
+			name:           "question_need_voice_confirm",
+			toolName:       "answer_session_question",
+			toolArgs:       fmt.Sprintf(`{"wt_pid":36860,"question_hash":%q,"answers":[{"question_index":0,"selected_options":["1"]}]}`, qHash),
+			prematureDelta: "好的，已经帮你选好了。",
+			wantSubstring:  "等一下，这个回答涉及高危内容或自定义文本",
+			setup: func(vc *voiceConciergeManager) {
+				vc.getTranscriptFn = func(cid string) (cachedTranscript, error) {
+					return cachedTranscript{items: []AgyChatItem{{Seq: 50, Role: "tool", Status: "running", Questions: qs}}}, nil
+				}
+			},
+		},
+		{
+			name:           "question_expired",
+			toolName:       "answer_session_question",
+			toolArgs:       `{"wt_pid":36860,"question_hash":"deadbeef00000000","answers":[{"question_index":0,"selected_options":["1"]}]}`,
+			prematureDelta: "好的，已提交回答。",
+			wantSubstring:  "等一下，刚才那个待回答的问题已经变化或过期了",
+			setup: func(vc *voiceConciergeManager) {
+				vc.getTranscriptFn = func(cid string) (cachedTranscript, error) {
+					return cachedTranscript{items: []AgyChatItem{{Seq: 50, Role: "tool", Status: "running", Questions: qs}}}, nil
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var upstreamCalls atomic.Int32
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				upstreamCalls.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream")
+				flusher, _ := w.(http.Flusher)
+				chunk1, _ := json.Marshal(map[string]any{
+					"choices": []map[string]any{{
+						"delta": map[string]any{"content": tc.prematureDelta},
+					}},
+				})
+				chunk2, _ := json.Marshal(map[string]any{
+					"choices": []map[string]any{{
+						"delta": map[string]any{
+							"tool_calls": []map[string]any{{
+								"index": 0,
+								"id":    "call_1",
+								"type":  "function",
+								"function": map[string]any{
+									"name":      tc.toolName,
+									"arguments": tc.toolArgs,
+								},
+							}},
+						},
+					}},
+				})
+				fmt.Fprintf(w, "data: %s\n\ndata: %s\n\ndata: [DONE]\n\n", chunk1, chunk2)
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}))
+			defer up.Close()
+
+			_, vc, mux := newWave2TestManager(t, VoiceConfig{
+				Enabled:          true,
+				Mode:             "external",
+				ExternalOverride: true,
+				APIBase:          up.URL,
+				APIBaseHost:      "local-gateway",
+				Model:            "deepseek-chat",
+				APIFormat:        "openai",
+				APIKey:           "sk-test-receipt-key",
+			})
+			vc.listTabsFn = func() []AgyTabSummary {
+				return []AgyTabSummary{{WTPID: 36860, ConversationID: convID, Alias: "老A", RunState: "needs_review"}}
+			}
+			if tc.setup != nil {
+				tc.setup(vc)
+			}
+
+			bodyBytes, _ := json.Marshal(map[string]any{
+				"voice_session_id": "vs_" + tc.name,
+				"focus_wt_pid":     36860,
+				"text":             "帮我处理一下",
+			})
+			req := httptest.NewRequest(http.MethodPost, "/api/voice/chat", bytes.NewReader(bodyBytes))
+			req.Header.Set("Content-Type", "application/json")
+			if tc.isPublicWeb {
+				req = req.WithContext(context.WithValue(req.Context(), relayDeviceCtxKey, RelayAuthContext{
+					Transport:    RelayTransportWeb,
+					WebSessionID: "web-sess-1",
+					GatewayFP:    "gw-fp-1",
+				}))
+			}
+			rr := httptest.NewRecorder()
+			mux.ServeHTTP(rr, req)
+			if rr.Code != http.StatusOK {
+				t.Fatalf("expected 200 SSE, got %d: %s", rr.Code, rr.Body.String())
+			}
+			rawSSE := rr.Body.String()
+			if !strings.Contains(rawSSE, tc.wantSubstring) {
+				t.Fatalf("expected deterministic correction %q in SSE output, got:\n%s", tc.wantSubstring, rawSSE)
+			}
+			if gotCalls := upstreamCalls.Load(); gotCalls != 1 {
+				t.Fatalf("fast-path MUST NOT burn a second LLM round-trip, got %d upstream calls", gotCalls)
+			}
+		})
+	}
+}
+
+// 17. W2-P1-2 regression: external config API & CLI voice setup preserve existing STT* in voice.json;
+// reset-auto deletes voice.json AND clears stale in-memory STT* (while preserving env-injected STT*).
+func TestVoiceWave2_17_ExternalPreservesSTTAndResetAutoClearsRAM(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "voice.json")
+	seed := voiceFileConfig{
+		Mode:       "external",
+		APIBase:    "https://api.deepseek.com/v1",
+		Model:      "deepseek-chat",
+		APIKey:     "sk-old-llm-key",
+		APIFormat:  "openai",
+		STTMode:    "openai_compatible",
+		STTAPIBase: "https://stt.example.com/v1",
+		STTModel:   "whisper-1",
+		STTAPIKey:  "sk-stt-secret-key",
+	}
+	if err := saveVoiceConfigFile(cfgPath, seed); err != nil {
+		t.Fatalf("seed voice.json: %v", err)
+	}
+
+	_, vc, mux := newWave2TestManager(t, VoiceConfig{
+		Enabled:          true,
+		Mode:             "external",
+		ExternalOverride: true,
+		APIBase:          seed.APIBase,
+		Model:            seed.Model,
+		APIKey:           seed.APIKey,
+		APIFormat:        "openai",
+		STTMode:          seed.STTMode,
+		STTAPIBase:       seed.STTAPIBase,
+		STTModel:         seed.STTModel,
+		STTAPIKey:        seed.STTAPIKey,
+	})
+	vc.SetConfigPath(cfgPath)
+
+	// 17a. POST /api/voice/config/external updates LLM while preserving all STT* on disk AND in RAM.
+	extBody := `{"api_base":"https://api.deepseek.com/v1","model":"deepseek-reasoner","api_format":"openai"}`
+	rrExt := httptest.NewRecorder()
+	mux.ServeHTTP(rrExt, httptest.NewRequest(http.MethodPost, "/api/voice/config/external", strings.NewReader(extBody)))
+	if rrExt.Code != http.StatusOK {
+		t.Fatalf("POST /api/voice/config/external failed: %d %s", rrExt.Code, rrExt.Body.String())
+	}
+	diskAfterExt, ok := readVoiceFileConfigBestEffort(cfgPath)
+	if !ok || diskAfterExt.Model != "deepseek-reasoner" ||
+		diskAfterExt.STTMode != "openai_compatible" ||
+		diskAfterExt.STTAPIBase != "https://stt.example.com/v1" ||
+		diskAfterExt.STTModel != "whisper-1" ||
+		diskAfterExt.STTAPIKey != "sk-stt-secret-key" {
+		t.Fatalf("POST /api/voice/config/external wiped STT* on disk: %+v", diskAfterExt)
+	}
+	ramAfterExt := vc.currentConfig()
+	if ramAfterExt.STTMode != "openai_compatible" || ramAfterExt.STTAPIKey != "sk-stt-secret-key" {
+		t.Fatalf("POST /api/voice/config/external wiped STT* in RAM: %+v", ramAfterExt)
+	}
+
+	// 17b. CLI `voice setup` also preserves existing STT* in voice.json.
+	var cliOut, cliErr bytes.Buffer
+	code := runVoiceSetupCLIWithIO(
+		[]string{"--config", cfgPath, "--api-base", "https://api.deepseek.com/v1", "--model", "deepseek-v3"},
+		strings.NewReader(""), &cliOut, &cliErr, false,
+	)
+	if code != 0 {
+		t.Fatalf("voice setup CLI failed code=%d err=%s", code, cliErr.String())
+	}
+	diskAfterCLI, ok := readVoiceFileConfigBestEffort(cfgPath)
+	if !ok || diskAfterCLI.Model != "deepseek-v3" ||
+		diskAfterCLI.STTMode != "openai_compatible" ||
+		diskAfterCLI.STTAPIKey != "sk-stt-secret-key" {
+		t.Fatalf("CLI voice setup wiped STT* on disk: %+v", diskAfterCLI)
+	}
+
+	// 17c. POST /api/voice/config/reset-auto removes voice.json AND clears stale in-memory STT* (no split-brain).
+	t.Setenv("IFLYTERM_VOICE_STT_MODE", "")
+	t.Setenv("IFLYTERM_VOICE_STT_API_BASE", "")
+	t.Setenv("IFLYTERM_VOICE_STT_MODEL", "")
+	t.Setenv("IFLYTERM_VOICE_STT_API_KEY", "")
+	rrReset := httptest.NewRecorder()
+	mux.ServeHTTP(rrReset, httptest.NewRequest(http.MethodPost, "/api/voice/config/reset-auto", nil))
+	if rrReset.Code != http.StatusOK {
+		t.Fatalf("POST /api/voice/config/reset-auto failed: %d %s", rrReset.Code, rrReset.Body.String())
+	}
+	if _, err := os.Stat(cfgPath); !os.IsNotExist(err) {
+		t.Fatalf("expected voice.json to be deleted after reset-auto")
+	}
+	ramAfterReset := vc.currentConfig()
+	if ramAfterReset.STTMode != "" || ramAfterReset.STTAPIBase != "" || ramAfterReset.STTModel != "" || ramAfterReset.STTAPIKey != "" {
+		t.Fatalf("SPLIT-BRAIN: reset-auto left stale STT* in memory after deleting voice.json: %+v", ramAfterReset)
+	}
+
+	// 17d. When STT* is injected via env vars, reset-auto reloads and retains env-injected STT*.
+	t.Setenv("IFLYTERM_VOICE_STT_MODE", "openai_compatible")
+	t.Setenv("IFLYTERM_VOICE_STT_API_BASE", "https://env-stt.example.com/v1")
+	t.Setenv("IFLYTERM_VOICE_STT_MODEL", "whisper-large")
+	rrResetEnv := httptest.NewRecorder()
+	mux.ServeHTTP(rrResetEnv, httptest.NewRequest(http.MethodPost, "/api/voice/config/reset-auto", nil))
+	if rrResetEnv.Code != http.StatusOK {
+		t.Fatalf("POST /api/voice/config/reset-auto (env) failed: %d %s", rrResetEnv.Code, rrResetEnv.Body.String())
+	}
+	ramEnv := vc.currentConfig()
+	if ramEnv.STTMode != "openai_compatible" || ramEnv.STTAPIBase != "https://env-stt.example.com/v1" || ramEnv.STTModel != "whisper-large" {
+		t.Fatalf("expected env-injected STT* to survive reset-auto, got %+v", ramEnv)
+	}
+}
+
+// 18. W2-P2 regression: exact 5MiB audio + multipart boundary headroom passes /api/voice/stt,
+// answer_session_question calls recordTabInput, and isVoiceAuthApproveConfirm accepts short object phrases.
+func TestVoiceWave2_18_P2MultipartHeadroomTabInputAndConfirmPhrases(t *testing.T) {
+	// 18a. Exact 5MiB WAV audio + multipart headers MUST succeed (not rejected by raw 5MiB body cap).
+	sttSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"text": "正好五兆音频通过"})
+	}))
+	defer sttSrv.Close()
+
+	mgr, vc, mux := newWave2TestManager(t, VoiceConfig{
+		Enabled:    true,
+		STTMode:    "openai_compatible",
+		STTAPIBase: sttSrv.URL,
+	})
+	exact5MiB := make([]byte, voiceSTTMaxBodyBytes)
+	copy(exact5MiB, []byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+	buf5M, ct5M := makeWave2MultipartAudio(t, exact5MiB, "zh", "36860")
+	if buf5M.Len() <= voiceSTTMaxBodyBytes {
+		t.Fatalf("expected multipart body (%d) > 5MiB", buf5M.Len())
+	}
+	req5M := httptest.NewRequest(http.MethodPost, "/api/voice/stt", buf5M)
+	req5M.Header.Set("Content-Type", ct5M)
+	rr5M := httptest.NewRecorder()
+	mux.ServeHTTP(rr5M, req5M)
+	if rr5M.Code != http.StatusOK {
+		t.Fatalf("expected 200 for exact 5MiB audio + multipart headers, got %d: %s", rr5M.Code, rr5M.Body.String())
+	}
+
+	// 18b. answer_session_question calls mgr.recordTabInput(wtPID).
+	convID := "3e11242d-77f2-4f42-8af6-cd1377bcfdd3"
+	qs := []AgyQuestion{{Question: "选哪个？", Options: []string{"A", "B"}}}
+	vc.listTabsFn = func() []AgyTabSummary {
+		return []AgyTabSummary{{WTPID: 36860, ConversationID: convID, Alias: "老A"}}
+	}
+	vc.getTranscriptFn = func(cid string) (cachedTranscript, error) {
+		return cachedTranscript{items: []AgyChatItem{{Seq: 61, Role: "tool", Status: "running", Questions: qs}}}, nil
+	}
+	vc.answerQuestionFn = func(ctx context.Context, cid string, wtPID uint32, q []AgyQuestion, a []agyAnswerItem) error {
+		return nil
+	}
+	qHash := computeQuestionHash(convID, &AgyPendingQuestion{Seq: 61, Questions: qs})
+	outAns, counted := vc.executeAnswerSessionQuestion(withVoiceTurnMeta(context.Background(), 36860, "选第一项"), "vs_p2", voiceAnswerSessionQuestionArgs{
+		WTPID: 36860, QuestionHash: qHash, Answers: []voiceAnswerQuestionItemArg{{QuestionIndex: 0, SelectedOptions: []string{"1"}}},
+	})
+	if !counted || !strings.Contains(outAns, `"status":"answered"`) {
+		t.Fatalf("expected answered, got counted=%v out=%s", counted, outAns)
+	}
+	mgr.mu.Lock()
+	recorded := !mgr.lastInputAt[36860].IsZero()
+	mgr.mu.Unlock()
+	if !recorded {
+		t.Fatalf("expected executeAnswerSessionQuestion to call mgr.recordTabInput(36860)")
+	}
+
+	// 18c. isVoiceAuthApproveConfirm mildly accepts short affirmative phrases with concise objects while rejecting negations/questions.
+	for _, yes := range []string{"确认允许", "好，批准吧", "确认允许这个", "好的，批准这个操作吧", "确认信任此目录", "同意这个方案"} {
+		if !isVoiceAuthApproveConfirm(yes) {
+			t.Fatalf("expected %q to pass isVoiceAuthApproveConfirm", yes)
+		}
+	}
+	for _, no := range []string{"好的，不要批准这个", "批准这个操作吗？", "允许一下但是先等等", "嗯，我看看再说", "嗯，今天天气不错"} {
+		if isVoiceAuthApproveConfirm(no) {
+			t.Fatalf("SECURITY VIOLATION: %q MUST NOT pass isVoiceAuthApproveConfirm", no)
+		}
+	}
+}

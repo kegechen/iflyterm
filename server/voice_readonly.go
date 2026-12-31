@@ -2962,7 +2962,7 @@ var (
 	}
 	voiceAuthConfirmNegateGuards = []string{
 		"不要", "别", "不用", "不行", "不对", "不能", "算了", "取消", "拒绝", "不批准", "不允许", "不同意", "先不", "暂不",
-		"等等", "等一下", "稍等",
+		"等等", "等一下", "稍等", "再说", "看看", "看一下", "查一下", "核对", "先看", "但是", "不过", "可是", "还是", "换一个", "改一下",
 		"吗", "呢", "?", "？", "么", "是不是", "要不要", "能不能", "可不可以",
 		"cancel", "no", "not", "deny", "reject", "exit", "wait",
 	}
@@ -2970,6 +2970,10 @@ var (
 		"确认", "确定", "确认批准", "确认允许", "确认信任", "确认通过", "确认回答", "确认提交",
 		"允许", "允许吧", "批准", "批准吧", "通过", "通过吧", "信任", "信任吧", "同意", "同意吧",
 		"可以", "可以的", "好的", "好", "好吧", "行", "行吧", "嗯", "嗯好", "对", "是的", "没问题", "ok", "yes",
+	}
+	voiceAuthConfirmActionVerbs = []string{
+		"确认批准", "确认允许", "确认信任", "确认通过", "确认回答", "确认提交", "确认执行",
+		"批准", "允许", "信任", "同意", "确认",
 	}
 	voiceChineseOrdinals = map[string]int{
 		"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
@@ -3067,12 +3071,27 @@ func isVoiceAuthApproveConfirm(userText string) bool {
 			return true
 		}
 	}
-	// Allow one polite lead-in prefix (e.g. "好的确认批准", "嗯可以") after all negative/question guards passed.
-	for _, pfx := range []string{"好的", "好吧", "行吧", "嗯好", "嗯", "好", "行", "可以"} {
+	// Strip at most one polite lead-in prefix (e.g. "好的确认批准", "好，批准吧", "嗯可以") after all negative/question guards passed.
+	core := norm
+	for _, pfx := range []string{"没问题", "好的", "好吧", "行吧", "嗯好", "可以", "嗯", "好", "行"} {
 		if strings.HasPrefix(norm, pfx) && len(norm) > len(pfx) {
 			rest := norm[len(pfx):]
 			for _, tok := range voiceAuthConfirmAffirmTokens {
 				if rest == tok {
+					return true
+				}
+			}
+			core = rest
+			break
+		}
+	}
+	// Mildly allow short affirmative phrases with a concise object/particle (e.g. "确认允许这个",
+	// "好的，批准这个操作吧", "确认信任此目录") while strictly requiring an explicit authorization verb.
+	if utf8.RuneCountInString(core) <= 16 {
+		for _, verb := range voiceAuthConfirmActionVerbs {
+			if strings.HasPrefix(core, verb) && len(core) > len(verb) {
+				obj := core[len(verb):]
+				if utf8.RuneCountInString(obj) <= 10 {
 					return true
 				}
 			}
@@ -3425,6 +3444,7 @@ func (vc *voiceConciergeManager) executeAnswerSessionQuestion(
 		vc.mu.Unlock()
 	}
 	if vc.mgr != nil {
+		vc.mgr.recordTabInput(tab.WTPID)
 		if vc.mgr.dismissed != nil {
 			vc.mgr.dismissed.Clear(tab.ConversationID, tab.WTPID)
 		}

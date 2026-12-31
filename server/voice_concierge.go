@@ -497,6 +497,9 @@ func runVoiceCLI(args []string) int {
 			fmt.Fprintf(os.Stderr, "[voice] 导入失败: %v\n", err)
 			return 1
 		}
+		if prevFile, ok := readVoiceFileConfigBestEffort(""); ok {
+			mergePreservedSTTIntoFileConfig(&fc, prevFile)
+		}
 		if err := saveVoiceConfigFile("", fc); err != nil {
 			fmt.Fprintf(os.Stderr, "[voice] 写入 voice.json 失败: %v\n", err)
 			return 1
@@ -1508,7 +1511,8 @@ func (vc *voiceConciergeManager) currentConfig() VoiceConfig {
 
 func (vc *voiceConciergeManager) updateConfig(cfg VoiceConfig) {
 	vc.mu.Lock()
-	if cfg.STTMode == "" && cfg.STTAPIBase == "" && cfg.STTModel == "" && cfg.STTAPIKey == "" && vc.cfg.STTMode != "" {
+	if !hasAnySTTFields(cfg.STTMode, cfg.STTAPIBase, cfg.STTModel, cfg.STTAPIKey) &&
+		hasAnySTTFields(vc.cfg.STTMode, vc.cfg.STTAPIBase, vc.cfg.STTModel, vc.cfg.STTAPIKey) {
 		cfg.STTMode = vc.cfg.STTMode
 		cfg.STTAPIBase = vc.cfg.STTAPIBase
 		cfg.STTModel = vc.cfg.STTModel
@@ -1517,6 +1521,21 @@ func (vc *voiceConciergeManager) updateConfig(cfg VoiceConfig) {
 	vc.cfg = cfg
 	vc.autoRoute = cfg.AutoRoute
 	// Clear cached per-session candidates so updated voice config takes effect on next turn.
+	for _, s := range vc.sessions {
+		if s != nil {
+			s.Candidates = nil
+			s.ActiveCandIdx = 0
+		}
+	}
+	vc.mu.Unlock()
+}
+
+// replaceConfig replaces runtime VoiceConfig without carrying over stale STT* fields
+// from the previous in-memory config (e.g. after reset-auto deletes voice.json).
+func (vc *voiceConciergeManager) replaceConfig(cfg VoiceConfig) {
+	vc.mu.Lock()
+	vc.cfg = cfg
+	vc.autoRoute = cfg.AutoRoute
 	for _, s := range vc.sessions {
 		if s != nil {
 			s.Candidates = nil
@@ -1915,13 +1934,21 @@ func (vc *voiceConciergeManager) registerRoutes(
 			}
 			vc.configMu.Lock()
 			fc.Mode = "auto"
-			if curCfg := vc.currentConfig(); curCfg.STTMode != "" {
-				fc.STTMode = curCfg.STTMode
-				fc.STTAPIBase = curCfg.STTAPIBase
-				fc.STTModel = curCfg.STTModel
-				fc.STTAPIKey = curCfg.STTAPIKey
+			cfgPath := vc.resolveConfigPath()
+			if cfgPath != "" {
+				if prevFile, ok := readVoiceFileConfigBestEffort(cfgPath); ok {
+					mergePreservedSTTIntoFileConfig(&fc, prevFile)
+				}
 			}
-			if cfgPath := vc.resolveConfigPath(); cfgPath != "" {
+			if curCfg := vc.currentConfig(); hasAnySTTFields(curCfg.STTMode, curCfg.STTAPIBase, curCfg.STTModel, curCfg.STTAPIKey) {
+				mergePreservedSTTIntoFileConfig(&fc, voiceFileConfig{
+					STTMode:    curCfg.STTMode,
+					STTAPIBase: curCfg.STTAPIBase,
+					STTModel:   curCfg.STTModel,
+					STTAPIKey:  curCfg.STTAPIKey,
+				})
+			}
+			if cfgPath != "" {
 				if err := saveVoiceConfigFile(cfgPath, fc); err != nil {
 					vc.configMu.Unlock()
 					http.Error(w, "保存 voice.json 失败", http.StatusInternalServerError)
@@ -2819,6 +2846,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 	emittedAnyDelta := false
 	sentToolFiller := false
 	confirmRetryUsed := false
+	var pendingCriticalReceipt *voiceDeterministicActionReceipt
 
 	for step := 0; step <= voiceMaxToolCallsPerTrn; step++ {
 		if turnCtx.Err() != nil {
@@ -2968,6 +2996,23 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 					sw.writeEvent("delta", map[string]any{"text": spoken})
 				}
 			}
+			if pendingCriticalReceipt != nil && !pendingCriticalReceipt.Emitted {
+				pendingCriticalReceipt.Emitted = true
+				corr := pendingCriticalReceipt.Receipt
+				if strings.TrimSpace(spoken) != "" {
+					corr = "等一下，" + corr
+					if finalSpoken.Len() > 0 {
+						finalSpoken.WriteString(" ")
+					} else {
+						finalSpoken.WriteString(spoken)
+						finalSpoken.WriteString(" ")
+					}
+				}
+				span.MarkFirstToken()
+				finalSpoken.WriteString(corr)
+				sw.writeEvent("delta", map[string]any{"text": corr})
+				spoken = strings.TrimSpace(finalSpoken.String())
+			}
 			vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
 			if req.TurnID != "" {
 				vc.putTurnCacheWithAuto(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, autoDispatchedEv, pendingHangup)
@@ -3008,6 +3053,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 		var stepDraftDowngraded bool
 		var stepSaveDraftRes *voiceSaveDraftResult
 		var stepAnalysisRes *voiceReadOnlyAnalysisResult
+		var stepActionReceipt *voiceDeterministicActionReceipt
 		for _, tc := range toolCalls {
 			if toolCallsUsed >= voiceMaxToolCallsPerTrn {
 				working = append(working, voiceMessage{
@@ -3079,6 +3125,12 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			}
 			if hangup != nil {
 				pendingHangup = hangup
+			}
+			if ar := extractVoiceActionDeterministicReceipt(tc.Function.Name, outJSON); ar != nil {
+				stepActionReceipt = ar
+				if ar.IsCorrectionRequired {
+					pendingCriticalReceipt = ar
+				}
 			}
 			budgetedJSON := applyTurnToolOutputBudget(outJSON, &toolOutputBytesUsed, voiceMaxTurnToolOutputBytes)
 			working = append(working, voiceMessage{
@@ -3167,6 +3219,53 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 					finalSpoken.WriteString(receipt)
 					sw.writeEvent("delta", map[string]any{"text": receipt})
 				}
+			}
+			spoken := strings.TrimSpace(finalSpoken.String())
+			vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
+			if req.TurnID != "" {
+				vc.putTurnCacheWithAuto(req.VoiceSessionID, req.TurnID, spoken, nil, nil, nil)
+			}
+			span.MarkStreamDone(utf8.RuneCountInString(spoken))
+			sw.writeEvent("done", map[string]any{
+				"voice_session_id": req.VoiceSessionID,
+				"turn_id":          req.TurnID,
+				"full_text":        spoken,
+			})
+			return
+		}
+
+		// Deterministic receipt fast-path for approve_session_auth & answer_session_question:
+		// mirrors save_to_input_draft so premature streamed deltas (emittedAnyDelta == true) can NEVER
+		// swallow need_voice_confirm / blocked_high_risk / blocked_context / auth_prompt_changed / question_expired.
+		if stepActionReceipt != nil && pendingHangup == nil &&
+			(stepActionReceipt.IsCorrectionRequired || (len(toolCalls) == 1 && stepActionReceipt.IsFastPath)) {
+			receipt := stepActionReceipt.Receipt
+			if !emittedAnyDelta {
+				span.MarkFirstToken()
+				finalSpoken.WriteString(receipt)
+				sw.writeEvent("delta", map[string]any{"text": receipt})
+			} else if stepActionReceipt.IsCorrectionRequired {
+				// Always emit deterministic correction prompt even if the model streamed premature
+				// confirmation text (e.g. "好的，已帮你批准") before the tool returned a block/confirm status.
+				corrected := "等一下，" + receipt
+				if finalSpoken.Len() > 0 {
+					finalSpoken.WriteString(" ")
+				}
+				finalSpoken.WriteString(corrected)
+				sw.writeEvent("delta", map[string]any{"text": corrected})
+			} else {
+				cur := strings.TrimSpace(finalSpoken.String())
+				if cur == "" || !stepActionReceipt.AlreadySpoken(cur) {
+					if finalSpoken.Len() > 0 {
+						finalSpoken.WriteString(" ")
+					}
+					finalSpoken.WriteString(receipt)
+					sw.writeEvent("delta", map[string]any{"text": receipt})
+				}
+			}
+			stepActionReceipt.Emitted = true
+			if pendingCriticalReceipt == stepActionReceipt {
+				pendingCriticalReceipt.Emitted = true
 			}
 			spoken := strings.TrimSpace(finalSpoken.String())
 			vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
@@ -3427,7 +3526,17 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 
 	// Exceeded max tool loop rounds; conclude cleanly.
 	fallback := strings.TrimSpace(finalSpoken.String())
-	if fallback == "" {
+	if pendingCriticalReceipt != nil && !pendingCriticalReceipt.Emitted {
+		pendingCriticalReceipt.Emitted = true
+		corr := pendingCriticalReceipt.Receipt
+		if fallback != "" {
+			corr = "等一下，" + corr
+			finalSpoken.WriteString(" ")
+		}
+		finalSpoken.WriteString(corr)
+		sw.writeEvent("delta", map[string]any{"text": corr})
+		fallback = strings.TrimSpace(finalSpoken.String())
+	} else if fallback == "" {
 		if pendingHangup != nil && strings.TrimSpace(pendingHangup.Farewell) != "" {
 			fallback = cleanSpokenText(pendingHangup.Farewell)
 		} else {
@@ -3447,6 +3556,184 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 		"turn_id":          req.TurnID,
 		"full_text":        fallback,
 	})
+}
+
+type voiceDeterministicActionReceipt struct {
+	ToolName             string
+	Status               string
+	Receipt              string
+	IsCorrectionRequired bool
+	IsFastPath           bool
+	Emitted              bool
+}
+
+func (r *voiceDeterministicActionReceipt) AlreadySpoken(cur string) bool {
+	if r == nil || strings.TrimSpace(cur) == "" {
+		return false
+	}
+	switch r.Status {
+	case "approved":
+		return strings.Contains(cur, "批准") || strings.Contains(cur, "放行") || strings.Contains(cur, "已允许")
+	case "rejected":
+		return strings.Contains(cur, "拒绝") || strings.Contains(cur, "取消")
+	case "answered":
+		return strings.Contains(cur, "提交") || strings.Contains(cur, "选好") || strings.Contains(cur, "回答")
+	default:
+		return false
+	}
+}
+
+func ensureSpokenCNEndPunct(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	for _, suf := range []string{"。", "！", "？", "!", "?"} {
+		if strings.HasSuffix(s, suf) {
+			return s
+		}
+	}
+	return s + "。"
+}
+
+func extractVoiceActionDeterministicReceipt(toolName, outJSON string) *voiceDeterministicActionReceipt {
+	if toolName != "approve_session_auth" && toolName != "answer_session_question" {
+		return nil
+	}
+	var doc struct {
+		Status        string `json:"status"`
+		Error         string `json:"error"`
+		Kind          string `json:"kind"`
+		ActionSummary string `json:"action_summary"`
+		Summary       string `json:"summary"`
+	}
+	if err := json.Unmarshal([]byte(outJSON), &doc); err != nil {
+		return nil
+	}
+	status := strings.TrimSpace(doc.Status)
+	if status == "" {
+		return nil
+	}
+
+	switch toolName {
+	case "approve_session_auth":
+		switch status {
+		case "need_voice_confirm":
+			receipt := "该权限操作需要你二次口头确认，确认放行吗？"
+			if s := truncateRunes(strings.TrimSpace(doc.ActionSummary), 64); s != "" {
+				receipt = fmt.Sprintf("该权限操作需要你二次口头确认：%s，确认放行吗？", s)
+			}
+			return &voiceDeterministicActionReceipt{
+				ToolName:             toolName,
+				Status:               status,
+				Receipt:              receipt,
+				IsCorrectionRequired: true,
+				IsFastPath:           true,
+			}
+		case "blocked_high_risk":
+			receipt := "该弹窗涉及高危操作，安全策略不允许语音批准，请到手机屏幕上亲自点按，或者说「拒绝」让我帮你取消。"
+			if doc.Kind != "" && doc.Kind != "tui_confirm" {
+				receipt = "涉及密码或账号登录，安全策略不允许语音代填，请直接在手机屏幕上输入。"
+			}
+			return &voiceDeterministicActionReceipt{
+				ToolName:             toolName,
+				Status:               status,
+				Receipt:              receipt,
+				IsCorrectionRequired: true,
+				IsFastPath:           true,
+			}
+		case "blocked_context":
+			receipt := ensureSpokenCNEndPunct(doc.Error)
+			if receipt == "" {
+				receipt = "当前安全策略禁止通过语音审批权限，请在桌面或配对手机端亲自操作。"
+			}
+			return &voiceDeterministicActionReceipt{
+				ToolName:             toolName,
+				Status:               status,
+				Receipt:              receipt,
+				IsCorrectionRequired: true,
+				IsFastPath:           true,
+			}
+		case "auth_prompt_changed":
+			return &voiceDeterministicActionReceipt{
+				ToolName:             toolName,
+				Status:               status,
+				Receipt:              "权限确认弹窗刚才已经发生变化，已出于安全原因拒绝执行，请重新核对最新弹窗。",
+				IsCorrectionRequired: true,
+				IsFastPath:           true,
+			}
+		case "no_pending_auth", "invalid_prompt_id":
+			receipt := ensureSpokenCNEndPunct(doc.Error)
+			if receipt == "" {
+				receipt = "目标会话当前没有待处理的权限确认弹窗。"
+			}
+			return &voiceDeterministicActionReceipt{
+				ToolName:             toolName,
+				Status:               status,
+				Receipt:              receipt,
+				IsCorrectionRequired: true,
+				IsFastPath:           true,
+			}
+		case "approved":
+			return &voiceDeterministicActionReceipt{
+				ToolName:   toolName,
+				Status:     status,
+				Receipt:    "好的，已经帮你批准放行了。",
+				IsFastPath: true,
+			}
+		case "rejected":
+			return &voiceDeterministicActionReceipt{
+				ToolName:   toolName,
+				Status:     status,
+				Receipt:    "好的，已经帮你拒绝并取消这个权限弹窗了。",
+				IsFastPath: true,
+			}
+		}
+
+	case "answer_session_question":
+		switch status {
+		case "need_voice_confirm":
+			receipt := "这个回答涉及高危内容或自定义文本，需要你再明确说一次确认后再提交。"
+			if s := truncateRunes(strings.TrimSpace(doc.Summary), 52); s != "" {
+				receipt = fmt.Sprintf("这个回答涉及高危内容或自定义文本，即将提交「%s」，请再明确说一次确认我再提交。", s)
+			}
+			return &voiceDeterministicActionReceipt{
+				ToolName:             toolName,
+				Status:               status,
+				Receipt:              receipt,
+				IsCorrectionRequired: true,
+				IsFastPath:           true,
+			}
+		case "question_expired":
+			return &voiceDeterministicActionReceipt{
+				ToolName:             toolName,
+				Status:               status,
+				Receipt:              "刚才那个待回答的问题已经变化或过期了，已拒绝提交，请重新核对最新问题后再回答。",
+				IsCorrectionRequired: true,
+				IsFastPath:           true,
+			}
+		case "forbidden_command":
+			return &voiceDeterministicActionReceipt{
+				ToolName:             toolName,
+				Status:               status,
+				Receipt:              "自定义回答不能包含重置类指令，已拦截提交。",
+				IsCorrectionRequired: true,
+				IsFastPath:           true,
+			}
+		case "answered":
+			receipt := "已经把你的回答提交给会话继续推进了。"
+			if s := truncateRunes(strings.TrimSpace(doc.Summary), 48); s != "" {
+				receipt = fmt.Sprintf("已经把你的选择「%s」提交给会话继续推进了。", s)
+			}
+			return &voiceDeterministicActionReceipt{
+				ToolName:   toolName,
+				Status:     status,
+				Receipt:    receipt,
+				IsFastPath: true,
+			}
+		}
+	}
+	return nil
 }
 
 func shouldFailoverVoiceUpstreamErr(err error) bool {

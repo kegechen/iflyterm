@@ -37,6 +37,57 @@ type voiceExternalConfigRequest struct {
 	NoKey     bool   `json:"no_key"`
 }
 
+func hasAnySTTFields(mode, apiBase, model, apiKey string) bool {
+	return strings.TrimSpace(mode) != "" ||
+		strings.TrimSpace(apiBase) != "" ||
+		strings.TrimSpace(model) != "" ||
+		strings.TrimSpace(apiKey) != ""
+}
+
+func mergePreservedSTTIntoFileConfig(dst *voiceFileConfig, src voiceFileConfig) {
+	if dst == nil || !hasAnySTTFields(src.STTMode, src.STTAPIBase, src.STTModel, src.STTAPIKey) {
+		return
+	}
+	if strings.TrimSpace(dst.STTMode) == "" {
+		dst.STTMode = strings.ToLower(strings.TrimSpace(src.STTMode))
+	}
+	if strings.TrimSpace(dst.STTAPIBase) == "" {
+		dst.STTAPIBase = strings.TrimRight(strings.TrimSpace(src.STTAPIBase), "/")
+	}
+	if strings.TrimSpace(dst.STTModel) == "" {
+		dst.STTModel = strings.TrimSpace(src.STTModel)
+	}
+	if strings.TrimSpace(dst.STTAPIKey) == "" {
+		dst.STTAPIKey = strings.TrimSpace(src.STTAPIKey)
+	}
+}
+
+func readVoiceFileConfigBestEffort(path string) (voiceFileConfig, bool) {
+	p := strings.TrimSpace(path)
+	if p == "" {
+		p = filepath.Join(stateRootDir(), "voice.json")
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+		return voiceFileConfig{}, false
+	}
+	var fc voiceFileConfig
+	if json.Unmarshal(raw, &fc) != nil {
+		return voiceFileConfig{}, false
+	}
+	return fc, true
+}
+
+func readEnvSTTConfig(getenv func(string) string) (mode, apiBase, model, apiKey string) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	return strings.ToLower(strings.TrimSpace(getenv("IFLYTERM_VOICE_STT_MODE"))),
+		strings.TrimRight(strings.TrimSpace(getenv("IFLYTERM_VOICE_STT_API_BASE")), "/"),
+		strings.TrimSpace(getenv("IFLYTERM_VOICE_STT_MODEL")),
+		strings.TrimSpace(getenv("IFLYTERM_VOICE_STT_API_KEY"))
+}
+
 func (vc *voiceConciergeManager) SetConfigPath(path string) {
 	vc.mu.Lock()
 	vc.configPath = strings.TrimSpace(path)
@@ -266,6 +317,26 @@ func (vc *voiceConciergeManager) registerConfigRoutes(
 
 		cfgPath := vc.resolveConfigPath()
 		if cfgPath != "" {
+			if prevFile, ok := readVoiceFileConfigBestEffort(cfgPath); ok {
+				mergePreservedSTTIntoFileConfig(&fc, prevFile)
+			}
+		}
+		if !hasAnySTTFields(fc.STTMode, fc.STTAPIBase, fc.STTModel, fc.STTAPIKey) &&
+			hasAnySTTFields(existing.STTMode, existing.STTAPIBase, existing.STTModel, existing.STTAPIKey) {
+			mergePreservedSTTIntoFileConfig(&fc, voiceFileConfig{
+				STTMode:    existing.STTMode,
+				STTAPIBase: existing.STTAPIBase,
+				STTModel:   existing.STTModel,
+				STTAPIKey:  existing.STTAPIKey,
+			})
+		}
+		if hasAnySTTFields(fc.STTMode, fc.STTAPIBase, fc.STTModel, fc.STTAPIKey) {
+			newCfg.STTMode = fc.STTMode
+			newCfg.STTAPIBase = fc.STTAPIBase
+			newCfg.STTModel = fc.STTModel
+			newCfg.STTAPIKey = fc.STTAPIKey
+		}
+		if cfgPath != "" {
 			if err := saveVoiceConfigFile(cfgPath, fc); err != nil {
 				http.Error(w, "保存 voice.json 失败", http.StatusInternalServerError)
 				return
@@ -311,11 +382,18 @@ func (vc *voiceConciergeManager) registerConfigRoutes(
 				return
 			}
 		}
-		vc.updateConfig(VoiceConfig{
+		// Explicitly replace runtime config so stale STT* from deleted voice.json is cleared
+		// instead of lingering in memory; only environment-injected STT* survives reset-auto.
+		envSTTMode, envSTTBase, envSTTModel, envSTTKey := readEnvSTTConfig(os.Getenv)
+		vc.replaceConfig(VoiceConfig{
 			Enabled:          false,
 			Mode:             "auto",
 			ExternalOverride: false,
 			AutoRoute:        true,
+			STTMode:          envSTTMode,
+			STTAPIBase:       envSTTBase,
+			STTModel:         envSTTModel,
+			STTAPIKey:        envSTTKey,
 		})
 
 		cands := vc.resolveCandidatesForProvider("")
@@ -579,21 +657,24 @@ func runVoiceSetupCLIWithIO(
 		targetPath = filepath.Join(stateRootDir(), "voice.json")
 	}
 
-	// Read existing voice.json (if any) so same-origin external edits can preserve saved API key.
+	// Read existing voice.json (if any) so same-origin external edits can preserve saved API key and STT* settings.
 	var existingCfg VoiceConfig
-	if raw, err := os.ReadFile(targetPath); err == nil && len(bytes.TrimSpace(raw)) > 0 {
-		var prev voiceFileConfig
-		if json.Unmarshal(raw, &prev) == nil {
-			prevMode := strings.ToLower(strings.TrimSpace(prev.Mode))
-			isExt := prevMode == "external" || (prevMode == "" && strings.TrimSpace(prev.APIBase) != "" && !isAgentImportedProvider(prev.Provider))
-			existingCfg = VoiceConfig{
-				ExternalOverride: isExt,
-				APIBase:          prev.APIBase,
-				Model:            prev.Model,
-				APIKey:           prev.APIKey,
-				APIFormat:        prev.APIFormat,
-				NoKey:            prev.NoKey,
-			}
+	var prevFileCfg voiceFileConfig
+	if prev, ok := readVoiceFileConfigBestEffort(targetPath); ok {
+		prevFileCfg = prev
+		prevMode := strings.ToLower(strings.TrimSpace(prev.Mode))
+		isExt := prevMode == "external" || (prevMode == "" && strings.TrimSpace(prev.APIBase) != "" && !isAgentImportedProvider(prev.Provider))
+		existingCfg = VoiceConfig{
+			ExternalOverride: isExt,
+			APIBase:          prev.APIBase,
+			Model:            prev.Model,
+			APIKey:           prev.APIKey,
+			APIFormat:        prev.APIFormat,
+			NoKey:            prev.NoKey,
+			STTMode:          prev.STTMode,
+			STTAPIBase:       prev.STTAPIBase,
+			STTModel:         prev.STTModel,
+			STTAPIKey:        prev.STTAPIKey,
 		}
 	}
 
@@ -744,6 +825,7 @@ func runVoiceSetupCLIWithIO(
 		fmt.Fprintf(errOut, "[voice] 配置校验失败: %v\n", err)
 		return 1
 	}
+	mergePreservedSTTIntoFileConfig(&fc, prevFileCfg)
 	if err := saveVoiceConfigFile(targetPath, fc); err != nil {
 		fmt.Fprintf(errOut, "[voice] 写入配置文件失败: %v\n", err)
 		return 1
