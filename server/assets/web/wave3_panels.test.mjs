@@ -25,6 +25,7 @@ import {
   countSafeFixableChecks,
   mapDoctorError,
   renderDoctorModalBodyHtml,
+  renderDoctorModalFooterHtml,
   validateRoundtableDraft,
   extractRoundtableMentionCandidates,
   renderRoundtableSeatBarHtml,
@@ -36,6 +37,7 @@ import {
   buildToolGroupThreeSegmentSummary,
   sortToolsErrorsFirst,
   formatThinkingDurationSec,
+  formatThinkingElapsedSec,
   extractThinkingPeekText,
   serializeTableMatrixToCsv,
   serializeTableMatrixToMarkdown,
@@ -67,6 +69,12 @@ test('W3-A: 4-state attention bar hides completely when counts are zero and supp
   assert.deepEqual(counts, { needs_review: 1, running: 2, error: 1, online: 5 });
   assert.equal(isStatusFilterMatch(busyStore.tabs[1], 'running'), true);
   assert.equal(isStatusFilterMatch(busyStore.tabs[0], 'running'), false);
+  // P1-3: 'urgent' filter matches both needs_review and error
+  assert.equal(isStatusFilterMatch(busyStore.tabs[0], 'urgent'), true);
+  assert.equal(isStatusFilterMatch(busyStore.tabs[3], 'urgent'), true);
+  assert.equal(isStatusFilterMatch(busyStore.tabs[1], 'urgent'), false);
+  const urgentBarHtml = renderFourStateAttentionBarHtml({ ...busyStore, statusFilter: 'urgent' });
+  assert.match(urgentBarHtml, /data-attn-clear="1"/);
 
   const html = renderFourStateAttentionBarHtml(busyStore);
   assert.match(html, /待处理.*1/);
@@ -131,9 +139,12 @@ test('W3-B: Doctor report normalizes fixed 5-check order, filters safe/temp-web 
   assert.match(htmlLocal, /一键自愈安全项（2 项）/);
   assert.match(htmlLocal, /复制脱敏诊断包/);
 
-  const htmlTemp = renderDoctorModalBodyHtml({ report: norm, isTempWeb: true });
+  const htmlTemp = renderDoctorModalBodyHtml({ report: norm, isTempWeb: true, omitFooter: true });
   assert.match(htmlTemp, /仅限本机或手机操作/);
-  assert.match(htmlTemp, /一键自愈安全项（1 项）/);
+  assert.match(htmlTemp, /1 项可一键修复/);
+  assert.ok(!htmlTemp.includes('doc-footer-bar'));
+  const footTemp = renderDoctorModalFooterHtml({ report: norm, isTempWeb: true });
+  assert.match(footTemp, /一键自愈安全项（1 项）/);
 
   assert.equal(mapDoctorError({ status: 403, data: { code: 'forbidden_in_temp_web' } }).code, 'forbidden_in_temp_web');
   assert.equal(mapDoctorError({ status: 404 }).code, 'unsupported');
@@ -171,7 +182,8 @@ test('W3-C: Roundtable draft validation enforces 2..5 seats, 1..3 rounds, mentio
     ],
     messages: [
       { msg_id: 'm1', round: 1, seat_id: 's1', alias: '架构师', role_badge: '架构师', color_slot: 'indigo', kind: 'opinion', content: '同意两阶段 **action_hash** 防 TOCTOU' },
-      { msg_id: 'm2', round: 1, kind: 'system', content: '@安全官 正在核验中' }
+      { msg_id: 'm2', round: 1, kind: 'system', content: '@安全官 正在核验中' },
+      { msg_id: 'm3', round: 1, kind: 'summary', content: '后端自动收敛摘要文本' }
     ],
     summary_card: {
       consensus: ['一致同意采用 action_hash'],
@@ -200,6 +212,10 @@ test('W3-C: Roundtable draft validation enforces 2..5 seats, 1..3 rounds, mentio
 
   const msgHtml = renderRoundtableMessagesHtml(rt);
   assert.ok(!msgHtml.includes('<script>alert(1)'), 'must escape roundtable topic XSS');
+  assert.ok(!msgHtml.includes('>席位<'), 'P0-2: must skip kind=summary when summary_card exists');
+  assert.ok(!msgHtml.includes('后端自动收敛摘要文本'), 'P0-2: duplicate summary message must not render');
+  const msgHtmlNoCard = renderRoundtableMessagesHtml({ ...rt, summary_card: null });
+  assert.match(msgHtmlNoCard, /rt-system-pill">后端自动收敛摘要文本/);
   assert.match(msgHtml, /role-color-indigo/);
   assert.match(msgHtml, /规则要点提取/);
   assert.match(msgHtml, /采纳共识并填入输入框/);
@@ -236,6 +252,8 @@ test('W3-D: Tool 3-segment summary, error-first sorting, Thinking peek, Table CS
 
   assert.equal(formatThinkingDurationSec({ thinking_ms: 14200 }), '14s');
   assert.equal(formatThinkingDurationSec({ duration_ms: 75000 }), '1m 15s');
+  assert.equal(formatThinkingDurationSec({}, 9200), '9s');
+  assert.equal(formatThinkingElapsedSec(10000, 16500), '6s');
   assert.equal(extractThinkingPeekText('l1\nl2\nl3\nl4\nl5', 3), 'l3\nl4\nl5');
 
   const csv = serializeTableMatrixToCsv(
@@ -272,6 +290,20 @@ test('W3-D: Tool 3-segment summary, error-first sorting, Thinking peek, Table CS
   assert.match(apHtml, /#abcdef12/);
   assert.match(apHtml, /批准此单次执行/);
   assert.match(apHtml, /安全策略禁止普通本地令牌自审批/);
+
+  // P1-10: Approved 120s one-time ticket banner persists even after server removes pending approval ID
+  const retainedFb = new Map([['fa_ok99', {
+    kind: 'approved',
+    message: '已签发一次性票据（120s 有效），等待远端重试完全一致命令',
+    expiresAtMs: Date.now() + 100000,
+    fromHostHandle: 'mac-mini',
+    reqId: 'REQ-88',
+    actionHash: '1122334455667788',
+    commandPreview: 'git push'
+  }]]);
+  const retainedHtml = renderFedApprovalsHtml([], { feedbackById: retainedFb });
+  assert.match(retainedHtml, /已签发一次性票据（120s 有效）/);
+  assert.match(retainedHtml, /@mac-mini/);
 });
 
 test('Wave 3 Hygiene: all 10 monochrome 24x24 SVGs are valid and touched Web files contain zero bare color emojis', () => {

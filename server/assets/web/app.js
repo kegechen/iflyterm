@@ -74,11 +74,13 @@ import {
   W3_SVG_DOCTOR_SHIELD,
   W3_SVG_ROUNDTABLE,
   W3_SVG_ROUNDTABLE_STOP,
+  isStatusFilterMatch,
   renderCommandDashboardHtml,
   normalizeDoctorReport,
   isDoctorFixAllowedInMode,
   mapDoctorError,
   renderDoctorModalBodyHtml,
+  renderDoctorModalFooterHtml,
   validateRoundtableDraft,
   extractRoundtableMentionCandidates,
   formatRoundtableCountdown,
@@ -89,6 +91,7 @@ import {
   extractTableMatrixFromEl,
   serializeTableMatrixToCsv,
   serializeTableMatrixToMarkdown,
+  formatThinkingElapsedSec,
   formatFedApprovalCountdown,
   mapFedApprovalDecideError
 } from './wave3_panels.js';
@@ -835,6 +838,11 @@ function buildTabTitlePrefix(activeRunState = '') {
 }
 
 function updateDocumentTitle(customTitle = '') {
+  if (store.activeRoundtable && store.activeRoundtable.roundtable_id) {
+    const rt = store.activeRoundtable;
+    document.title = '圆桌 · ' + (cleanDisplayTitle(rt.topic) || rt.roundtable_id) + ' - iFlyTerm';
+    return;
+  }
   const a = store.active;
   const hasSession = !!(a.conversationId || a.boundPid > 0);
   const prefix = buildTabTitlePrefix(hasSession ? a.runState : '');
@@ -2327,11 +2335,14 @@ function renderChatHeader() {
     btnChatTimerBadge.classList.add('hidden');
     btnChatTimerBadge.innerHTML = '';
     btnChatTeamBadge.classList.add('hidden');
+    btnChatTerminal.classList.add('hidden');
+    btnChatMore.classList.add('hidden');
     btnChatMonitor.classList.add('hidden');
     syncTimerCountdownTicker();
     updateDocumentTitle();
     return;
   }
+  btnChatMore.classList.remove('hidden');
 
   const a = store.active;
   const hasSession = !!(a.conversationId || a.boundPid > 0);
@@ -2695,7 +2706,10 @@ function patchMessagesDom() {
   const spec = buildMessageNodeSpecs(store, fileSizeCache);
   const sessTag = String(openSessionSeq);
   if (spec.emptyMode) {
-    const dashHtml = renderCommandDashboardHtml(store, { isRemoteWeb: remoteWebState.active });
+    const dashHtml = renderCommandDashboardHtml(store, {
+      isRemoteWeb: remoteWebState.active,
+      connState: resolveHostConnState()
+    });
     if (chatMessages.dataset.mode !== 'empty' || chatMessages.dataset.sessionSeq !== sessTag || chatMessages.dataset.dashSig !== dashHtml) {
       chatMessages.innerHTML = dashHtml;
       chatMessages.dataset.mode = 'empty';
@@ -2779,6 +2793,7 @@ function renderMessages({ preserveScroll = false, scrollToSeq = 0, skipSearchMar
   patchMessagesDom();
   syncAllSequenceCards();
   syncAllTableCards();
+  syncTimerCountdownTicker();
 
   if (!skipSearchMarkUpdate && store.ui.inChatSearchOpen && activeSearchTerms.length > 0) {
     applyChatSearchMarks(activeSearchTerms);
@@ -2888,6 +2903,21 @@ function scheduleFrameRender(gen, { scrollToSeq = 0, immediate = false } = {}) {
 }
 
 function renderPendingCards() {
+  if (store.activeRoundtable && store.activeRoundtable.roundtable_id) {
+    if (authExpireTimer) {
+      clearTimeout(authExpireTimer);
+      authExpireTimer = null;
+    }
+    if (authPromptSlot.innerHTML) {
+      authPromptSlot.innerHTML = '';
+      authPromptSlot.dataset.renderedId = '';
+    }
+    if (questionSlot.innerHTML) {
+      questionSlot.innerHTML = '';
+      questionSlot.dataset.renderedId = '';
+    }
+    return;
+  }
   if (authExpireTimer) {
     clearTimeout(authExpireTimer);
     authExpireTimer = null;
@@ -2933,6 +2963,7 @@ function renderFooterMode() {
     barResume.classList.add('hidden');
     barSideSession.classList.add('hidden');
     composerWrap.classList.add('hidden');
+    if (btnSteerSend) btnSteerSend.classList.add('hidden');
     return;
   }
   const a = store.active;
@@ -4272,6 +4303,7 @@ async function openConversation({
   hideSelectionQuoteFab();
   resetFloatingNavTransientState();
   store.ui.expandedThinkings.clear();
+  store.ui?.thinkingTimers?.clear?.();
   if (store.ui.expandedProtocols) store.ui.expandedProtocols.clear();
   store.ui.expandedTools.clear();
   store.ui.expandedToolFullOutput.clear();
@@ -5284,6 +5316,7 @@ async function sendPromptNow(finalText, mode = '') {
 }
 
 async function handlePrimaryAction(forceMode = '') {
+  if (store.activeRoundtable && store.activeRoundtable.roundtable_id) return;
   if (voiceDictationCtrl && voiceDictationCtrl.isActive()) return;
   const a = store.active;
   if (primaryActionInFlight || a.rootConversationId) return;
@@ -6712,9 +6745,9 @@ function closeModal() {
   }
 }
 
-function openModal({ title, subtitle = '', bodyHtml, footHtml = '', wide = false, cardClass = '', footClass = '', onMount = null }) {
+function openModal({ title, subtitle = '', bodyHtml, footHtml = '', wide = false, cardClass = '', footClass = '', returnFocusEl = null, onMount = null }) {
   const wasHidden = modalRoot.classList.contains('hidden');
-  const savedPrev = wasHidden ? document.activeElement : modalPrevFocusEl;
+  const savedPrev = returnFocusEl || (wasHidden ? document.activeElement : modalPrevFocusEl);
   if (typeof modalRoot._shareClose === 'function' || modalTrapHandler) {
     modalPrevFocusEl = null;
     closeModal();
@@ -8219,7 +8252,7 @@ function openCustomResumeModal({ conversationId = '', defaultCwd = '' } = {}) {
 }
 
 // New Chat / Custom Resume Modal with /api/fs/complete?mode=dir and unified AStudio creation
-function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '', defaultPreset = '' } = {}) {
+function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '', defaultPreset = '', defaultArgs = '' } = {}) {
   if (isResume) {
     return openCustomResumeModal({ conversationId, defaultCwd });
   }
@@ -8269,7 +8302,7 @@ function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '
       : '')
     + '<div style="display:flex;gap:8px">'
     + '<div class="field-group" style="flex:1"><label class="field-label">启动命令</label><input class="field-input" id="launchCmdInput" value="' + escapeHtml(initCmd) + '"></div>'
-    + '<div class="field-group" style="flex:1.4"><label class="field-label">附加参数（可选）</label><input class="field-input" id="launchArgsInput" placeholder="如 --model ..."></div>'
+    + '<div class="field-group" style="flex:1.4"><label class="field-label">附加参数（可选）</label><input class="field-input" id="launchArgsInput" value="' + escapeHtml(defaultArgs || '') + '" placeholder="如 --model ..."></div>'
     + '</div>'
     + '<div class="field-group"><label class="field-label">工作目录</label>'
     + '<input class="field-input" id="launchCwdInput" value="' + escapeHtml(initCwd) + '" placeholder="输入或点选电脑目录...">'
@@ -11537,7 +11570,7 @@ function maybeCloseStaleTaskPopover(cid, pid, tasks) {
 }
 
 function getVisibleCountdownNodes() {
-  const all = document.querySelectorAll('[data-timer-fire-at], [data-task-started-at], [data-rt-deadline], [data-fed-ap-exp]');
+  const all = document.querySelectorAll('[data-timer-fire-at], [data-task-started-at], [data-rt-deadline], [data-fed-ap-exp], [data-thinking-started-at]');
   const visible = [];
   for (const el of all) {
     if (!el.closest('.hidden')) visible.push(el);
@@ -11557,6 +11590,13 @@ function updateLiveTimerCountdowns() {
   }
   const nowMs = Date.now();
   for (const el of nodes) {
+    const thinkStarted = el.getAttribute('data-thinking-started-at');
+    if (thinkStarted) {
+      const dur = formatThinkingElapsedSec(Number(thinkStarted), nowMs);
+      const nextText = '思考中' + (dur ? (' ' + dur) : '…');
+      if (el.textContent !== nextText) el.textContent = nextText;
+      continue;
+    }
     const rtDeadline = el.getAttribute('data-rt-deadline');
     if (rtDeadline) {
       const cd = formatRoundtableCountdown(Number(rtDeadline), nowMs);
@@ -11573,6 +11613,12 @@ function updateLiveTimerCountdowns() {
       const nextText = cd.expired ? '已过期' : ('剩余 ' + cd.text);
       if (el.textContent !== nextText) el.textContent = nextText;
       el.classList.toggle('urgent', !!cd.urgent);
+      if (cd.expired) {
+        const card = el.closest('.fed-approval-card');
+        if (card) {
+          card.querySelectorAll('.fed-ap-btn').forEach(b => { b.disabled = true; });
+        }
+      }
       continue;
     }
     const fireAt = el.getAttribute('data-timer-fire-at');
@@ -11724,7 +11770,7 @@ popoverRoot.onclick = async e => {
     }
     if (hostPopAct === 'doctor') {
       closePopover();
-      openDoctorModal({ autoRefresh: false });
+      openDoctorModal({ autoRefresh: false, returnFocusEl: hostBlock });
       return;
     }
     if (hostPopAct === 'diag') {
@@ -11804,7 +11850,7 @@ popoverRoot.onclick = async e => {
     return;
   }
   if (pop === 'settings') openSettingsModal();
-  else if (pop === 'doctor') openDoctorModal({ autoRefresh: false });
+  else if (pop === 'doctor') openDoctorModal({ autoRefresh: false, returnFocusEl: btnGlobalMore });
   else if (pop === 'fed-hub') openFedHubEntry();
   else if (pop === 'fed-expose') openFedExposureForTarget({ conversationId: store.active.conversationId, pid: store.active.boundPid });
   else if (pop === 'astudio') openAStudioModal();
@@ -12084,9 +12130,10 @@ chatMessages.onclick = async e => {
     if (da === 'quick-palette') { openQuickPalette(); return; }
     if (da === 'open-doctor') { openDoctorModal({ autoRefresh: false }); return; }
     if (da === 'view-all-urgent') {
-      store.statusFilter = 'needs_review';
+      store.statusFilter = 'urgent';
       store.roleFilter = '';
       renderSidebar();
+      if (sidebarList) sidebarList.scrollTop = 0;
       if (window.innerWidth < 768) document.body.classList.remove('mobile-chat-open');
       return;
     }
@@ -12094,11 +12141,12 @@ chatMessages.onclick = async e => {
   const dashFilterBtn = e.target.closest('[data-dash-filter]');
   if (dashFilterBtn) {
     const key = dashFilterBtn.dataset.dashFilter || '';
-    store.statusFilter = (key === 'online' || store.statusFilter === key) ? '' : key;
+    const wasSame = store.statusFilter === key;
+    store.statusFilter = (key === 'online' || wasSame) ? '' : key;
     renderSidebar();
     if (sidebarList) sidebarList.scrollTop = 0;
-    if (key !== 'online') {
-      const firstMatch = (store.tabs || []).find(t => t && t.run_state === key);
+    if (key !== 'online' && !wasSame) {
+      const firstMatch = (store.tabs || []).find(t => isStatusFilterMatch(t, key));
       if (firstMatch) {
         if (!firstMatch.has_agy && firstMatch.wt_pid > 0) openPureTerminal(firstMatch.wt_pid, firstMatch);
         else openConversation({ conversationId: firstMatch.conversation_id || '', pid: firstMatch.wt_pid || 0 });
@@ -12119,8 +12167,9 @@ chatMessages.onclick = async e => {
   if (dashWsBtn) {
     const cwd = dashWsBtn.dataset.dashLaunchCwd || '';
     const prov = dashWsBtn.dataset.dashLaunchProvider || '';
+    const args = dashWsBtn.dataset.dashLaunchArgs || '';
     const preset = prov === 'agy-desktop' ? 'agy' : prov;
-    openLaunchModal({ defaultCwd: cwd, defaultPreset: preset });
+    openLaunchModal({ defaultCwd: cwd, defaultPreset: preset, defaultArgs: args });
     return;
   }
 
@@ -13389,7 +13438,16 @@ window.addEventListener('keydown', e => {
   }
   if (isFocusInTerminal()) return;
   if (confirmRoot && !confirmRoot.classList.contains('hidden')) return;
-  if (!modalRoot.classList.contains('hidden')) return;
+  if (!modalRoot.classList.contains('hidden')) {
+    if (e.key === 'Tab' && !modalRoot.contains(document.activeElement)) {
+      e.preventDefault();
+      const dialog = modalRoot.querySelector('.modal-card') || modalRoot;
+      const focusables = getFocusableElements(dialog);
+      if (focusables.length) (e.shiftKey ? focusables[focusables.length - 1] : focusables[0]).focus();
+      else dialog.focus();
+    }
+    return;
+  }
   const activeEl = document.activeElement;
   const activeTag = activeEl && activeEl.tagName ? activeEl.tagName.toUpperCase() : '';
   const inEditableInput = activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT' || !!(activeEl && activeEl.isContentEditable);
@@ -13417,7 +13475,7 @@ window.addEventListener('keydown', e => {
     return;
   }
   if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === 'm') {
-    if (!pureTermMode && store.active.boundPid > 0) {
+    if (!pureTermMode && !(store.activeRoundtable && store.activeRoundtable.roundtable_id) && store.active.boundPid > 0) {
       if (btnSteerSend && !btnSteerSend.classList.contains('hidden') && !btnSteerSend.disabled) {
         e.preventDefault();
         handlePrimaryAction('steer');
@@ -13599,8 +13657,13 @@ function renderRemoteOfflineBanner() {
       + '<span class="remote-offline-msg">' + escapeHtml(msg) + '</span>'
       + '<span class="remote-offline-cd tabular" id="remoteOfflineCd">' + cd + 's 后重试...</span>'
       + '<button type="button" class="remote-offline-retry-btn" id="btnRemoteOfflineRetry">立即重试</button>'
+      + '<button type="button" class="remote-offline-retry-btn" id="btnRemoteOfflineDoctor">诊断修复</button>'
     + '</div>';
   remoteOfflineBanner.classList.remove('hidden');
+  const doctorBtn = $('btnRemoteOfflineDoctor');
+  if (doctorBtn) {
+    doctorBtn.onclick = () => openDoctorModal({ autoRefresh: true, returnFocusEl: doctorBtn });
+  }
   const retryBtn = $('btnRemoteOfflineRetry');
   if (retryBtn) {
     retryBtn.onclick = () => {
@@ -14378,6 +14441,8 @@ if (voiceDictationBar) {
       if (composerInput) composerInput.focus();
     } else if (act === 'retry-dictate') {
       voiceDictationCtrl.retryLast();
+    } else if (act === 'open-doctor') {
+      openDoctorModal({ autoRefresh: true, returnFocusEl: btn });
     }
   };
 }
@@ -14807,7 +14872,7 @@ const roundtableMentionHint = $('roundtableMentionHint');
 
 // --- W3-B: 5-Item One-Click Health Doctor & Self-Heal Modal ---
 
-function openDoctorModal({ autoRefresh = false } = {}) {
+function openDoctorModal({ autoRefresh = false, returnFocusEl = null } = {}) {
   let closed = false;
   let reqSeq = 0;
   const state = {
@@ -14819,18 +14884,43 @@ function openDoctorModal({ autoRefresh = false } = {}) {
     report: null,
     fixResults: null,
     expandedIds: new Set(),
-    isTempWeb: Boolean(remoteWebState.active && remoteWebState.session && remoteWebState.session.isTemp)
+    isTempWeb: Boolean(remoteWebState.active && remoteWebState.session && remoteWebState.session.isTemp),
+    omitFooter: true
   };
 
   let bodyEl = null;
-  let refreshBtn = null;
+  let footEl = null;
+  let headRefreshBtn = null;
 
   const renderBody = () => {
     if (closed || !bodyEl) return;
+    const dialog = modalRoot.querySelector('.doctor-modal-card');
+    const activeEl = document.activeElement;
+    const hadFocusInBody = !!(activeEl && (bodyEl.contains(activeEl) || (footEl && footEl.contains(activeEl))));
+    const prevAct = (hadFocusInBody && activeEl.dataset) ? (activeEl.dataset.docAct || '') : '';
+    const prevCheckId = (hadFocusInBody && activeEl.dataset) ? (activeEl.dataset.checkId || '') : '';
+    const prevActionId = (hadFocusInBody && activeEl.dataset) ? (activeEl.dataset.actionId || '') : '';
+
     bodyEl.innerHTML = renderDoctorModalBodyHtml(state);
-    if (refreshBtn) {
-      refreshBtn.disabled = state.loading || Boolean(state.fixingActionId);
-      refreshBtn.textContent = state.loading ? '检测中…' : '重新检测';
+    if (footEl) {
+      footEl.innerHTML = renderDoctorModalFooterHtml(state);
+    }
+    if (headRefreshBtn) {
+      headRefreshBtn.disabled = state.loading || Boolean(state.fixingActionId);
+      headRefreshBtn.textContent = state.loading ? '检测中…' : '重新检测';
+    }
+    if (hadFocusInBody) {
+      let nextTarget = null;
+      if (prevAct) {
+        const scope = dialog || modalRoot;
+        if (prevCheckId) nextTarget = scope.querySelector('[data-doc-act="' + prevAct + '"][data-check-id="' + prevCheckId + '"]:not(:disabled)');
+        else if (prevActionId) nextTarget = scope.querySelector('[data-doc-act="' + prevAct + '"][data-action-id="' + prevActionId + '"]:not(:disabled)');
+        else nextTarget = scope.querySelector('[data-doc-act="' + prevAct + '"]:not(:disabled)');
+      }
+      if (!nextTarget && dialog) nextTarget = dialog;
+      if (nextTarget && typeof nextTarget.focus === 'function') {
+        try { nextTarget.focus({ preventScroll: true }); } catch {}
+      }
     }
   };
 
@@ -14884,98 +14974,105 @@ function openDoctorModal({ autoRefresh = false } = {}) {
     }
   };
 
+  const handleDoctorActionClick = async e => {
+    const btn = e.target.closest('[data-doc-act]');
+    if (!btn || btn.disabled) return;
+    const act = btn.dataset.docAct;
+    if (act === 'close') { closeModal(); return; }
+    if (act === 'refresh') { await runCheck(true); return; }
+    if (act === 'toggle-detail') {
+      const cid = btn.dataset.checkId || '';
+      if (!cid) return;
+      if (state.expandedIds.has(cid)) state.expandedIds.delete(cid);
+      else state.expandedIds.add(cid);
+      renderBody();
+      return;
+    }
+    if (act === 'fix-one') {
+      const actionId = btn.dataset.actionId || '';
+      const risk = btn.dataset.fixRisk || 'safe';
+      const label = btn.dataset.fixLabel || '执行修复';
+      if (!actionId) return;
+      if (risk === 'confirm') {
+        const ok = await openConfirmDialog({
+          title: '确认执行高影响自愈动作？',
+          message: '即将执行「' + label + '」（' + actionId + '）。此操作可能短暂中断本机 Web 守护进程或重建计划任务，不影响已打开的终端进程。确认继续？',
+          confirmText: '确认执行',
+          cancelText: '取消',
+          danger: true
+        });
+        if (!ok || closed) return;
+        await executeFix([actionId], { confirmHighImpact: true, busyKey: actionId });
+      } else {
+        await executeFix([actionId], { confirmHighImpact: false, busyKey: actionId });
+      }
+      return;
+    }
+    if (act === 'fix-all-safe') {
+      if (state.isTempWeb) {
+        const allowedIds = (state.report && Array.isArray(state.report.checks) ? state.report.checks : [])
+          .filter(c => c && c.fixable && c.status !== 'ok' && c.fix_risk !== 'confirm' && c.fix_action_id && isDoctorFixAllowedInMode(c.fix_action_id, { isTempWeb: true }))
+          .map(c => c.fix_action_id);
+        if (allowedIds.length === 0) {
+          showToast('临时公网网页模式下无可自动执行的安全修复项');
+          return;
+        }
+        await executeFix(allowedIds, { confirmHighImpact: false, busyKey: 'all_safe' });
+      } else {
+        await executeFix(['all_safe'], { confirmHighImpact: false, busyKey: 'all_safe' });
+      }
+      return;
+    }
+    if (act === 'copy-bundle') {
+      if (state.copyingBundle) return;
+      state.copyingBundle = true;
+      renderBody();
+      try {
+        const txt = await fetchDoctorBundle({ format: 'text' });
+        if (closed) return;
+        await copyText(String(txt || ''), '已复制脱敏诊断报告（已隐藏敏感信息）');
+      } catch (err) {
+        if (!closed) {
+          const mapped = mapDoctorError(err);
+          state.error = mapped.message;
+        }
+      } finally {
+        if (!closed) {
+          state.copyingBundle = false;
+          renderBody();
+        }
+      }
+    }
+  };
+
   openModal({
     title: '系统健康自检与自愈',
     subtitle: '5 项核心链路体检 · 100% 脱敏诊断包',
     cardClass: 'doctor-modal-card',
+    footClass: 'doc-modal-foot',
+    returnFocusEl,
     bodyHtml: '<div id="doctorModalBody" class="doc-modal-body"></div>',
-    footHtml: '<button type="button" class="btn-secondary" id="btnDoctorRefresh">重新检测</button>'
-      + '<button type="button" class="btn-primary" id="btnDoctorClose">关闭</button>',
+    footHtml: '<div id="doctorModalFoot" class="doc-modal-foot-inner"></div>',
     onMount() {
       bodyEl = $('doctorModalBody');
-      refreshBtn = $('btnDoctorRefresh');
-      const closeBtn = $('btnDoctorClose');
+      footEl = $('doctorModalFoot');
+      const modalHead = modalRoot.querySelector('.doctor-modal-card .modal-head');
+      const closeBtn = modalRoot.querySelector('#btnCloseModal');
+      if (modalHead && closeBtn) {
+        headRefreshBtn = document.createElement('button');
+        headRefreshBtn.type = 'button';
+        headRefreshBtn.className = 'mini-btn doc-head-refresh-btn';
+        headRefreshBtn.textContent = '重新检测';
+        headRefreshBtn.onclick = () => runCheck(true);
+        modalHead.insertBefore(headRefreshBtn, closeBtn);
+      }
       const prevClose = modalRoot._shareClose;
       modalRoot._shareClose = () => {
         closed = true;
         if (typeof prevClose === 'function') prevClose();
       };
-      if (refreshBtn) refreshBtn.onclick = () => runCheck(true);
-      if (closeBtn) closeBtn.onclick = closeModal;
-      if (bodyEl) {
-        bodyEl.onclick = async e => {
-          const btn = e.target.closest('[data-doc-act]');
-          if (!btn || btn.disabled) return;
-          const act = btn.dataset.docAct;
-          if (act === 'refresh') {
-            await runCheck(true);
-            return;
-          }
-          if (act === 'toggle-detail') {
-            const cid = btn.dataset.checkId || '';
-            if (!cid) return;
-            if (state.expandedIds.has(cid)) state.expandedIds.delete(cid);
-            else state.expandedIds.add(cid);
-            renderBody();
-            return;
-          }
-          if (act === 'fix-one') {
-            const actionId = btn.dataset.actionId || '';
-            const risk = btn.dataset.fixRisk || 'safe';
-            const label = btn.dataset.fixLabel || '执行修复';
-            if (!actionId) return;
-            if (risk === 'confirm') {
-              const ok = await openConfirmDialog({
-                title: '确认执行高影响自愈动作？',
-                message: '即将执行「' + label + '」（' + actionId + '）。此操作可能短暂中断本机 Web 守护进程或重建计划任务，不影响已打开的终端进程。确认继续？',
-                confirmText: '确认执行',
-                cancelText: '取消',
-                danger: true
-              });
-              if (!ok || closed) return;
-              await executeFix([actionId], { confirmHighImpact: true, busyKey: actionId });
-            } else {
-              await executeFix([actionId], { confirmHighImpact: false, busyKey: actionId });
-            }
-            return;
-          }
-          if (act === 'fix-all-safe') {
-            if (state.isTempWeb) {
-              const allowedIds = (state.report && Array.isArray(state.report.checks) ? state.report.checks : [])
-                .filter(c => c && c.fixable && c.status !== 'ok' && c.fix_risk !== 'confirm' && c.fix_action_id && isDoctorFixAllowedInMode(c.fix_action_id, { isTempWeb: true }))
-                .map(c => c.fix_action_id);
-              if (allowedIds.length === 0) {
-                showToast('临时公网网页模式下无可自动执行的安全修复项');
-                return;
-              }
-              await executeFix(allowedIds, { confirmHighImpact: false, busyKey: 'all_safe' });
-            } else {
-              await executeFix(['all_safe'], { confirmHighImpact: false, busyKey: 'all_safe' });
-            }
-            return;
-          }
-          if (act === 'copy-bundle') {
-            if (state.copyingBundle) return;
-            state.copyingBundle = true;
-            renderBody();
-            try {
-              const txt = await fetchDoctorBundle({ format: 'text' });
-              if (closed) return;
-              await copyText(String(txt || ''), '已复制脱敏诊断报告（已隐藏敏感信息）');
-            } catch (err) {
-              if (!closed) {
-                const mapped = mapDoctorError(err);
-                state.error = mapped.message;
-              }
-            } finally {
-              if (!closed) {
-                state.copyingBundle = false;
-                renderBody();
-              }
-            }
-          }
-        };
-      }
+      if (bodyEl) bodyEl.onclick = handleDoctorActionClick;
+      if (footEl) footEl.onclick = handleDoctorActionClick;
       runCheck(Boolean(autoRefresh));
     }
   });
@@ -15182,6 +15279,7 @@ async function openRoundtableView(roundtableId, initialRt = null) {
   document.body.classList.add('mobile-chat-open');
   renderSidebar();
   renderChatHeader();
+  renderPendingCards();
   renderFooterMode();
   renderRoundtableBars();
   renderRoundtableStreamDom();
@@ -15215,6 +15313,7 @@ function exitRoundtableView({ skipRender = false } = {}) {
   if (!skipRender) {
     renderSidebar();
     renderChatHeader();
+    renderPendingCards();
     renderFooterMode();
     renderMessages({ preserveScroll: false });
   }
@@ -15256,14 +15355,23 @@ async function handleRoundtableAction(act, triggerEl = null) {
       return;
     }
     exitRoundtableView({ skipRender: false });
-    if (composerInput) {
+    const canFillComposer = Boolean(
+      composerInput
+      && composerWrap
+      && !composerWrap.classList.contains('hidden')
+      && store.active.boundPid > 0
+      && !store.active.rootConversationId
+    );
+    if (canFillComposer) {
       composerInput.value = draft;
       autoGrowComposer();
       updateComposerButtons();
       composerInput.focus();
       scheduleDraftSync();
+      showToast('已将圆桌共识填入输入框，确认后即可派发');
+    } else {
+      await copyText(draft, '已复制圆桌共识，请切换到在线会话粘贴派发');
     }
-    showToast('已将圆桌共识填入输入框，确认后即可派发');
     return;
   }
   if (rtActionInFlight) return;
@@ -15307,9 +15415,49 @@ async function handleRoundtableAction(act, triggerEl = null) {
     return;
   }
   if (act === 'stop') {
+    const hasLocalThinking = Array.isArray(rt.seats) && rt.seats.some(s => s && s.state === 'thinking' && !s.host_handle);
+    let sendCtrlC = false;
+    if (hasLocalThinking) {
+      const choice = await new Promise(resolve => {
+        openModal({
+          title: '暂停全员圆桌讨论',
+          subtitle: '立即停止本场圆桌并清理未发送的排队扇出',
+          returnFocusEl: triggerEl || null,
+          bodyHtml: '<div class="field-group">'
+            + '<label class="rt-stop-ctrlc-opt"><input type="checkbox" id="chkRtStopCtrlC"><span>同时向仍在思考的本机席位发送 Ctrl+C 中断</span></label>'
+            + '</div>',
+          footHtml: '<button type="button" class="btn-secondary" id="btnCancelRtStop">取消</button>'
+            + '<button type="button" class="btn-danger" id="btnConfirmRtStop">立即暂停全员</button>',
+          onMount() {
+            let settled = false;
+            const finish = val => {
+              if (settled) return;
+              settled = true;
+              resolve(val);
+            };
+            const prevClose = modalRoot._shareClose;
+            modalRoot._shareClose = () => {
+              if (typeof prevClose === 'function') prevClose();
+              finish(null);
+            };
+            const cancelBtn = $('btnCancelRtStop');
+            const okBtn = $('btnConfirmRtStop');
+            if (cancelBtn) cancelBtn.onclick = () => { finish(null); closeModal(); };
+            if (okBtn) okBtn.onclick = () => {
+              const chk = $('chkRtStopCtrlC');
+              const withCtrlC = Boolean(chk && chk.checked);
+              finish({ sendCtrlC: withCtrlC });
+              closeModal();
+            };
+          }
+        });
+      });
+      if (!choice) return;
+      sendCtrlC = Boolean(choice.sendCtrlC);
+    }
     rtActionInFlight = true;
     try {
-      const resp = await stopRoundtable(id, { sendCtrlC: false });
+      const resp = await stopRoundtable(id, { sendCtrlC });
       const nextRt = (resp && resp.roundtable) || resp;
       if (nextRt && nextRt.roundtable_id) {
         store.activeRoundtable = nextRt;
@@ -15317,7 +15465,7 @@ async function handleRoundtableAction(act, triggerEl = null) {
         renderRoundtableBars();
         renderRoundtableStreamDom();
       }
-      showToast('已急停全员并清理未发送的排队扇出');
+      showToast(sendCtrlC ? '已急停全员并向本机思考席位发送 Ctrl+C' : '已急停全员并清理未发送的排队扇出');
     } catch (err) {
       showToast('暂停失败：' + (err && err.message ? err.message : '请求失败'));
     } finally {
@@ -15457,9 +15605,12 @@ async function refreshFedApprovals() {
     const resp = await fetchFedApprovals();
     const list = Array.isArray(resp && resp.approvals) ? resp.approvals : (Array.isArray(resp) ? resp : []);
     store.fed.approvals = list;
+    const nowMs = Date.now();
     const validIds = new Set(list.map(a => a && a.approval_id ? String(a.approval_id) : '').filter(Boolean));
-    for (const oldId of Array.from(store.fed.approvalFeedbackById.keys())) {
-      if (!validIds.has(oldId)) store.fed.approvalFeedbackById.delete(oldId);
+    for (const [oldId, fb] of Array.from(store.fed.approvalFeedbackById.entries())) {
+      if (validIds.has(oldId)) continue;
+      const keepApproved = fb && fb.kind === 'approved' && Number(fb.expiresAtMs || 0) > nowMs;
+      if (!keepApproved) store.fed.approvalFeedbackById.delete(oldId);
     }
     for (const oldId of Array.from(store.fed.approvalExpandedCmdIds.values())) {
       if (!validIds.has(oldId)) store.fed.approvalExpandedCmdIds.delete(oldId);
@@ -15493,12 +15644,18 @@ async function handleFedApprovalAction(btn) {
   renderFedInlineSlot();
 
   try {
+    const origAp = (store.fed.approvals || []).find(a => a && String(a.approval_id) === String(id)) || null;
     await decideFedApproval({ approvalId: id, decision: act, expectedActionHash });
     store.fed.approvalFeedbackById.set(id, {
       kind: act === 'approve' ? 'approved' : 'denied',
       message: act === 'approve'
         ? '已签发一次性票据（120s 有效），等待远端重试完全一致命令'
-        : '已拒绝本次跨机命令执行'
+        : '已拒绝本次跨机命令执行',
+      expiresAtMs: act === 'approve' ? (Date.now() + 120000) : 0,
+      fromHostHandle: (origAp && origAp.from_host_handle) || '',
+      reqId: (origAp && origAp.req_id) || '',
+      actionHash: expectedActionHash || (origAp && origAp.action_hash) || '',
+      commandPreview: (origAp && origAp.command_preview) || ''
     });
     renderFedInlineSlot();
     if (act === 'deny') {

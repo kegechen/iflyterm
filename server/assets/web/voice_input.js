@@ -376,6 +376,7 @@ export function renderVoiceDictationBarHtml(state) {
       + '<span class="voice-dict-msg">' + escapeVoiceHtml(state.error || '语音听写失败') + '</span>'
       + '<div class="voice-dict-actions">'
       + (state.canRetry ? '<button type="button" class="voice-dict-btn primary" data-voice-act="retry-dictate">重试</button>' : '')
+      + '<button type="button" class="voice-dict-btn" data-voice-act="open-doctor">诊断修复</button>'
       + '<button type="button" class="voice-dict-btn" data-voice-act="cancel-dictate">关闭</button>'
       + '</div></div>';
   }

@@ -929,38 +929,38 @@ input[type="search"]::-webkit-search-decoration {
 }
 .attention-chip:active { transform: scale(0.96); }
 .attention-chip.needs_review {
-  color: var(--status-amber-text);
-  background: rgba(217, 119, 6, 0.11);
-  border: 1.5px solid rgba(217, 119, 6, 0.45);
+  color: var(--w3-review-fg);
+  background: var(--w3-review-bg);
+  border: 1.5px solid var(--w3-review-border);
 }
 .attention-chip.needs_review:hover {
-  background: rgba(217, 119, 6, 0.18);
-  border-color: var(--status-amber-text);
+  border-color: var(--w3-review-fg);
 }
 .attention-chip.needs_review .badge-dot {
-  background: var(--status-amber);
+  background: var(--w3-review-fg);
   animation: reviewDoublePulse 2.4s ease-in-out infinite;
 }
 .attention-chip.error {
-  color: var(--status-red-text);
-  background: rgba(220, 38, 38, 0.09);
-  border: 1.5px solid rgba(220, 38, 38, 0.45);
+  color: var(--w3-error-fg);
+  background: var(--w3-error-bg);
+  border: 1.5px solid var(--w3-error-border);
 }
 .attention-chip.error:hover {
-  background: rgba(220, 38, 38, 0.16);
-  border-color: var(--status-red-text);
+  border-color: var(--w3-error-fg);
 }
 .attention-chip.error .badge-dot {
-  background: var(--status-red);
+  background: var(--w3-error-fg);
   box-shadow: 0 0 0 2.5px rgba(220, 38, 38, 0.22);
 }
 [data-theme="dark"] .attention-chip.needs_review {
-  background: rgba(245, 158, 11, 0.15);
-  border-color: rgba(245, 158, 11, 0.52);
+  color: var(--w3-review-fg);
+  background: var(--w3-review-bg);
+  border-color: var(--w3-review-border);
 }
 [data-theme="dark"] .attention-chip.error {
-  background: rgba(239, 68, 68, 0.14);
-  border-color: rgba(239, 68, 68, 0.52);
+  color: var(--w3-error-fg);
+  background: var(--w3-error-bg);
+  border-color: var(--w3-error-border);
 }
 .conv-card.attn-flash {
   animation: attnCardFlash 0.9s ease-out;
@@ -9952,7 +9952,7 @@ span.alias-pill:active { transform: none; }
   gap: 6px;
   overflow-x: auto;
   scrollbar-width: none;
-  padding: 2px 0;
+  padding: 4px 8px;
 }
 .attention-bar-inner::-webkit-scrollbar { display: none; }
 .attention-chips {
@@ -10217,6 +10217,10 @@ span.alias-pill:active { transform: none; }
   font-size: 11.5px;
   color: var(--text-secondary);
   flex-shrink: 0;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .cmd-urgent-title {
   font-size: 13.5px;
@@ -10342,15 +10346,41 @@ span.alias-pill:active { transform: none; }
 }
 
 /* --- W3-B: 5-Item One-Click Health Doctor Modal --- */
+.host-pop-actions {
+  flex-wrap: wrap;
+}
 .host-pop-doctor-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 5px;
+  flex: 1 0 100%;
 }
 .doctor-modal-card {
   width: min(560px, 94vw);
+  max-width: 560px;
   max-height: 86dvh;
+}
+.doc-head-refresh-btn {
+  margin-left: auto;
+  margin-right: 6px;
+}
+.doc-modal-foot {
+  padding: 10px 16px;
+}
+.doc-modal-foot-inner {
+  width: 100%;
+  display: flex;
+  gap: 10px;
+}
+.rt-stop-ctrlc-opt {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-primary);
+  cursor: pointer;
+  min-height: 36px;
 }
 .doc-modal-body {
   display: flex;
@@ -10748,6 +10778,9 @@ span.alias-pill:active { transform: none; }
   overflow-x: auto;
   scrollbar-width: none;
   min-width: 0;
+  padding: 0 12px;
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 16px, #000 calc(100% - 16px), transparent 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 16px, #000 calc(100% - 16px), transparent 100%);
 }
 .rt-seats-scroll::-webkit-scrollbar { display: none; }
 .rt-seat-pill {
@@ -10791,6 +10824,7 @@ span.alias-pill:active { transform: none; }
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+  flex-wrap: wrap;
 }
 .rt-round-pill {
   font-size: 11.5px;
@@ -11186,6 +11220,10 @@ span.alias-pill:active { transform: none; }
 }
 
 /* Wide Markdown Table Scroll Shadows & #lightboxRoot Fullscreen Table Viewer */
+.md-table-bar {
+  flex-wrap: wrap;
+  gap: 6px;
+}
 .md-table-actions {
   display: inline-flex;
   align-items: center;
@@ -11233,8 +11271,10 @@ span.alias-pill:active { transform: none; }
 }
 .lb-table-sheet {
   width: min(1240px, 96vw);
-  max-height: calc(100vh - 120px);
+  max-height: 100%;
   overflow: auto;
+  user-select: text;
+  -webkit-user-select: text;
   border-radius: 12px;
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
@@ -11451,6 +11491,10 @@ span.alias-pill:active { transform: none; }
   }
   .cmd-dashboard { padding: 18px 14px 28px; }
   .cmd-action-btn { min-height: 44px; }
+  .modal-root:has(.doctor-modal-card) {
+    padding: 0;
+    align-items: flex-end;
+  }
   .doctor-modal-card {
     width: 100vw;
     max-width: 100vw;
@@ -11458,18 +11502,37 @@ span.alias-pill:active { transform: none; }
     border-radius: 16px 16px 0 0;
     align-self: flex-end;
   }
+  .doctor-modal-card .modal-foot {
+    padding-bottom: calc(10px + env(safe-area-inset-bottom));
+  }
+  .doctor-modal-card .modal-foot button,
+  .doc-head-refresh-btn,
   .doc-fix-btn,
   .doc-detail-toggle,
   .doc-foot-btn { min-height: 44px; }
-  .doc-footer-bar { flex-direction: column; }
+  .doc-footer-bar,
+  .doc-modal-foot-inner { flex-direction: column; }
   .rt-seatbar-inner { flex-wrap: wrap; row-gap: 6px; }
+  .rt-seat-pill { min-height: 44px; }
+  .launch-mode-tab,
+  .launch-rt-seat-chip,
+  .thinking-toggle,
+  .rt-mention-actions button,
+  .fed-ap-cmd-toggle { min-height: 44px; }
   .rt-stop-btn,
+  .rt-stop-btn.compact,
   .rt-ctrl-btn { min-height: 44px; padding: 6px 12px; }
   .rt-foot-btn { min-height: 44px; flex: 1; }
+  .lb-table-stage { padding: 10px 8px 6px; }
   .md-table-expand-btn,
   .md-table-copy-btn { min-height: 44px; padding: 6px 10px; }
   .tool-group-header { min-height: 44px; }
   .fed-ap-btn { min-height: 48px; }
+}
+@media (max-width: 480px) {
+  .rt-seatbar-controls { gap: 4px; width: 100%; }
+  .rt-seatbar-controls .rt-ctrl-btn,
+  .rt-seatbar-controls .rt-stop-btn { padding: 6px 9px; font-size: 11.5px; }
 }
 @media (max-width: 640px) {
   .cmd-stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }

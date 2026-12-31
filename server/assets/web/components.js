@@ -38,6 +38,7 @@ import {
   buildToolGroupThreeSegmentSummary,
   sortToolsErrorsFirst,
   formatThinkingDurationSec,
+  formatThinkingElapsedSec,
   extractThinkingPeekText
 } from './wave3_panels.js';
 
@@ -1617,13 +1618,36 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
       && !String(it.content || '').trim()
       && (it.status === 'streaming' || (isLastItem && active.runState === 'running'))
     );
-    const thinkDurStr = formatThinkingDurationSec(it);
+    let thinkStartedAtMs = 0;
+    let thinkFallbackMs = 0;
+    if (it.thinking) {
+      if (!store.ui.thinkingTimers) store.ui.thinkingTimers = new Map();
+      const parsedCreated = Date.parse(it.created_at || '');
+      let rec = store.ui.thinkingTimers.get(thinkKey);
+      if (isThinkingStreaming) {
+        if (!rec) {
+          rec = {
+            startedAtMs: (Number.isFinite(parsedCreated) && parsedCreated > 0) ? parsedCreated : Date.now(),
+            durationMs: 0
+          };
+          store.ui.thinkingTimers.set(thinkKey, rec);
+        }
+        thinkStartedAtMs = rec.startedAtMs;
+      } else if (rec) {
+        if (!rec.durationMs && rec.startedAtMs > 0) {
+          rec.durationMs = Math.max(1000, Date.now() - rec.startedAtMs);
+        }
+        thinkFallbackMs = rec.durationMs || 0;
+      }
+    }
+    const thinkDurStr = isThinkingStreaming
+      ? formatThinkingElapsedSec(thinkStartedAtMs)
+      : formatThinkingDurationSec(it, thinkFallbackMs);
     const roleCls = it.role === 'system' ? 'system' : 'assistant';
     const sig = roleCls + '|' + it.seq + '|' + clock + '|' + (it.model || '')
       + '|' + (isHit ? '1' : '0')
       + '|' + (thinkOpen ? '1' : '0')
-      + '|' + (isThinkingStreaming ? 'S' : 'D')
-      + '|' + thinkDurStr
+      + '|' + (isThinkingStreaming ? ('S:' + thinkStartedAtMs) : ('D:' + thinkDurStr))
       + '|' + fastTextSig(it.thinking)
       + '|' + fastTextSig(it.content);
 
@@ -1636,11 +1660,14 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
           const headLabel = isThinkingStreaming
             ? ('思考中' + (thinkDurStr ? (' ' + thinkDurStr) : '…'))
             : ('已思考' + (thinkDurStr ? (' ' + thinkDurStr) : ''));
+          const startedAttr = (isThinkingStreaming && thinkStartedAtMs > 0)
+            ? (' data-thinking-started-at="' + thinkStartedAtMs + '"')
+            : '';
           const actionLabel = thinkOpen ? '收起 ▴' : (isThinkingStreaming ? '展开全文 ▾' : '展开 ▾');
           const peekText = (!thinkOpen && isThinkingStreaming) ? extractThinkingPeekText(it.thinking, 3) : '';
           thinkHtml = '<div class="thinking-box' + (isThinkingStreaming ? ' is-streaming' : ' is-done') + (thinkOpen ? ' is-open' : '') + '">'
             + '<button type="button" class="thinking-toggle" data-act="toggle-thinking" data-key="' + thinkKey + '" aria-expanded="' + (thinkOpen ? 'true' : 'false') + '">'
-            + '<span class="thinking-toggle-left">' + UI_SVG_SPARKLE + '<span class="thinking-toggle-label tabular">' + escapeHtml(headLabel) + '</span></span>'
+            + '<span class="thinking-toggle-left">' + UI_SVG_SPARKLE + '<span class="thinking-toggle-label tabular"' + startedAttr + '>' + escapeHtml(headLabel) + '</span></span>'
             + '<span class="thinking-toggle-action">' + escapeHtml(actionLabel) + '</span>'
             + '</button>'
             + (peekText

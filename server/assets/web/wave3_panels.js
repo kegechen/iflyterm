@@ -92,6 +92,7 @@ export function isStatusFilterMatch(tab, statusFilter) {
   const rs = String(tab.run_state || 'idle');
   const eligible = Boolean(tab.has_agy || rs === 'needs_review' || rs === 'error');
   if (!eligible) return false;
+  if (sf === 'urgent') return rs === 'needs_review' || rs === 'error';
   return rs === sf;
 }
 
@@ -123,8 +124,9 @@ export function renderFourStateAttentionBarHtml(store) {
   if (!hasAny && !activeFilter) return '';
 
   const pills = [];
-  if (counts.needs_review > 0 || activeFilter === 'needs_review') {
-    const isAct = activeFilter === 'needs_review';
+  const isUrgentMode = activeFilter === 'urgent';
+  if (counts.needs_review > 0 || activeFilter === 'needs_review' || (isUrgentMode && counts.needs_review > 0)) {
+    const isAct = activeFilter === 'needs_review' || isUrgentMode;
     pills.push(
       '<button type="button" class="attention-chip needs_review' + (isAct ? ' active' : '')
       + '" data-attn-state="needs_review" aria-pressed="' + (isAct ? 'true' : 'false')
@@ -143,8 +145,8 @@ export function renderFourStateAttentionBarHtml(store) {
       + '<span>运行中 <strong class="tabular">' + counts.running + '</strong></span></button>'
     );
   }
-  if (counts.error > 0 || activeFilter === 'error') {
-    const isAct = activeFilter === 'error';
+  if (counts.error > 0 || activeFilter === 'error' || (isUrgentMode && counts.error > 0)) {
+    const isAct = activeFilter === 'error' || isUrgentMode;
     pills.push(
       '<button type="button" class="attention-chip error' + (isAct ? ' active' : '')
       + '" data-attn-state="error" aria-pressed="' + (isAct ? 'true' : 'false')
@@ -242,10 +244,17 @@ export function computeCommandDashboardModel(store) {
   const workspaces = Array.from(wsMap.values())
     .sort((a, b) => b.ts - a.ts)
     .slice(0, 4)
-    .map(w => ({
-      ...w,
-      commandSummary: providerCmdLabel(w.provider)
-    }));
+    .map(w => {
+      const cmdSum = providerCmdLabel(w.provider);
+      const matchedRecent = recentLaunches.find(r => r && String(r.command || '').toLowerCase() === String(w.provider || '').toLowerCase())
+        || (!w.provider && recentLaunches.length > 0 ? recentLaunches[0] : null);
+      const cmdArgs = matchedRecent && matchedRecent.args ? String(matchedRecent.args).trim() : '';
+      return {
+        ...w,
+        commandSummary: cmdSum,
+        commandArgs: cmdArgs
+      };
+    });
 
   return {
     counts,
@@ -256,12 +265,15 @@ export function computeCommandDashboardModel(store) {
   };
 }
 
-export function renderCommandDashboardHtml(store, { isRemoteWeb = false } = {}) {
+export function renderCommandDashboardHtml(store, { isRemoteWeb = false, connState: connStateOverride = '' } = {}) {
   const model = computeCommandDashboardModel(store);
   const host = (store && store.host) || {};
   const hostName = String(host.name || 'iFlyTerm');
-  const connState = String(host.connState || (host.connected ? 'ok' : 'error'));
+  const rawConn = connStateOverride || String(host.connState || (host.connected ? 'ok' : 'error'));
+  const connState = rawConn === 'ok' ? (isRemoteWeb ? 'relay' : 'direct') : rawConn;
   const connLabelMap = {
+    direct: '本机在线',
+    relay: '中转在线',
     ok: isRemoteWeb ? '中转在线' : '本机在线',
     connecting: '正在连接…',
     offline: '主机离线',
@@ -325,6 +337,7 @@ export function renderCommandDashboardHtml(store, { isRemoteWeb = false } = {}) 
     const cardsHtml = model.workspaces.map(w =>
       '<button type="button" class="cmd-ws-card" data-dash-launch-cwd="' + escapeHtml(w.cwd)
       + '" data-dash-launch-provider="' + escapeHtml(w.provider)
+      + '" data-dash-launch-args="' + escapeHtml(w.commandArgs || '')
       + '" title="' + escapeHtml(w.cwd) + '">'
       + '<span class="cmd-ws-head">'
       + '<span class="cmd-ws-ico">' + W3_SVG_CMD_WORKSPACE + '</span>'
@@ -489,6 +502,30 @@ export function mapDoctorError(err) {
   };
 }
 
+export function renderDoctorModalFooterHtml({
+  loading = false,
+  fixingActionId = '',
+  copyingBundle = false,
+  unsupported = false,
+  report = null,
+  isTempWeb = false
+} = {}) {
+  if (unsupported || !report) {
+    return '<button type="button" class="btn-secondary" data-doc-act="refresh"' + (loading ? ' disabled' : '') + '>'
+      + (loading ? '检测中…' : '重新检测') + '</button>'
+      + '<button type="button" class="btn-primary" data-doc-act="close">关闭</button>';
+  }
+  const safeFixCount = countSafeFixableChecks(report, { isTempWeb });
+  return '<button type="button" class="btn-secondary doc-foot-btn" data-doc-act="copy-bundle"' + (copyingBundle ? ' disabled' : '') + '>'
+    + (copyingBundle ? '正在生成脱敏包…' : '复制脱敏诊断包')
+    + '</button>'
+    + (safeFixCount > 0
+      ? '<button type="button" class="btn-primary doc-foot-btn" data-doc-act="fix-all-safe"' + (fixingActionId ? ' disabled' : '') + '>'
+        + (fixingActionId === 'all_safe' ? '正在自愈…' : ('一键自愈安全项（' + safeFixCount + ' 项）'))
+        + '</button>'
+      : '<button type="button" class="btn-primary doc-foot-btn" data-doc-act="close">关闭</button>');
+}
+
 export function renderDoctorModalBodyHtml({
   loading = false,
   fixingActionId = '',
@@ -498,7 +535,8 @@ export function renderDoctorModalBodyHtml({
   report = null,
   fixResults = null,
   expandedIds = null,
-  isTempWeb = false
+  isTempWeb = false,
+  omitFooter = false
 } = {}) {
   const expanded = expandedIds instanceof Set ? expandedIds : new Set();
 
@@ -543,7 +581,7 @@ export function renderDoctorModalBodyHtml({
     const okCount = checks.filter(c => c.status === 'ok').length;
     const issueCount = checks.length - okCount;
     const safeFixCount = countSafeFixableChecks(report, { isTempWeb });
-    const allFixableCount = checks.filter(c => c.fixable && c.status !== 'ok').length;
+    const allFixableCount = checks.filter(c => c.fixable && c.status !== 'ok' && isDoctorFixAllowedInMode(c.fix_action_id, { isTempWeb })).length;
     const ov = report.overall_status || 'ok';
     const ovIcon = ov === 'error' ? W3_SVG_DOCTOR_FAIL : (ov === 'warn' ? W3_SVG_DOCTOR_WARN : W3_SVG_DOCTOR_PASS);
     const ovTitle = ov === 'ok'
@@ -638,17 +676,19 @@ export function renderDoctorModalBodyHtml({
     }
     html += '</div>';
 
-    // 3. Footer Action Bar
-    html += '<div class="doc-footer-bar">'
-      + '<button type="button" class="btn-secondary doc-foot-btn" data-doc-act="copy-bundle"' + (copyingBundle ? ' disabled' : '') + '>'
-      + (copyingBundle ? '正在生成脱敏包…' : '复制脱敏诊断包')
-      + '</button>';
-    if (safeFixCount > 0) {
-      html += '<button type="button" class="btn-primary doc-foot-btn" data-doc-act="fix-all-safe"' + (fixingActionId ? ' disabled' : '') + '>'
-        + (fixingActionId === 'all_safe' ? '正在自愈…' : ('一键自愈安全项（' + safeFixCount + ' 项）'))
+    // 3. Footer Action Bar (omitted when hoisted into fixed .modal-foot)
+    if (!omitFooter) {
+      html += '<div class="doc-footer-bar">'
+        + '<button type="button" class="btn-secondary doc-foot-btn" data-doc-act="copy-bundle"' + (copyingBundle ? ' disabled' : '') + '>'
+        + (copyingBundle ? '正在生成脱敏包…' : '复制脱敏诊断包')
         + '</button>';
+      if (safeFixCount > 0) {
+        html += '<button type="button" class="btn-primary doc-foot-btn" data-doc-act="fix-all-safe"' + (fixingActionId ? ' disabled' : '') + '>'
+          + (fixingActionId === 'all_safe' ? '正在自愈…' : ('一键自愈安全项（' + safeFixCount + ' 项）'))
+          + '</button>';
+      }
+      html += '</div>';
     }
-    html += '</div>';
   }
   return html;
 }
@@ -971,6 +1011,11 @@ export function renderRoundtableMessagesHtml(rt, { isDark = false } = {}) {
     if (!m) continue;
     const kind = String(m.kind || 'opinion').toLowerCase();
     if (kind === 'topic') continue;
+    if (kind === 'summary') {
+      if (rt.summary_card) continue;
+      html += '<div class="rt-system-pill">' + escapeHtml(m.content || '') + '</div>';
+      continue;
+    }
     if (kind === 'system') {
       html += '<div class="rt-system-pill">' + escapeHtml(m.content || '') + '</div>';
       continue;
@@ -1077,11 +1122,23 @@ export function sortToolsErrorsFirst(allTools = []) {
   return indexed;
 }
 
-export function formatThinkingDurationSec(item) {
-  if (!item || typeof item !== 'object') return '';
-  const ms = Number(item.thinking_ms || item.thinking_duration_ms || item.duration_ms || 0);
+export function formatThinkingDurationSec(item, fallbackMs = 0) {
+  const msFromItem = (item && typeof item === 'object')
+    ? Number(item.thinking_ms || item.thinking_duration_ms || item.duration_ms || 0)
+    : 0;
+  const ms = (Number.isFinite(msFromItem) && msFromItem > 0) ? msFromItem : Number(fallbackMs || 0);
   if (!Number.isFinite(ms) || ms <= 0) return '';
   const sec = Math.max(1, Math.round(ms / 1000));
+  if (sec < 60) return sec + 's';
+  const m = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return rem > 0 ? (m + 'm ' + rem + 's') : (m + 'm');
+}
+
+export function formatThinkingElapsedSec(startedAtMs, nowMs = Date.now()) {
+  const st = Number(startedAtMs || 0);
+  if (!Number.isFinite(st) || st <= 0) return '';
+  const sec = Math.max(1, Math.floor((nowMs - st) / 1000));
   if (sec < 60) return sec + 's';
   const m = Math.floor(sec / 60);
   const rem = sec % 60;
@@ -1197,15 +1254,34 @@ export function renderFedApprovalsHtml(approvals = [], {
   nowMs = Date.now()
 } = {}) {
   const list = Array.isArray(approvals) ? approvals : [];
-  if (list.length === 0) return '';
   const deciding = decidingIds instanceof Set ? decidingIds : new Set();
   const feedback = feedbackById instanceof Map ? feedbackById : new Map();
   const expandedCmds = expandedCmdIds instanceof Set ? expandedCmdIds : new Set();
+  const seenIds = new Set();
+  const combined = list.slice();
+  // Retain recently approved 120s one-time ticket notices even after server removes the pending approval ID.
+  for (const [fid, fb] of feedback.entries()) {
+    if (!fb || fb.kind !== 'approved') continue;
+    if (fb.expiresAtMs && nowMs >= fb.expiresAtMs) continue;
+    if (!combined.some(a => a && String(a.approval_id) === String(fid))) {
+      combined.push({
+        approval_id: fid,
+        from_host_handle: fb.fromHostHandle || '',
+        req_id: fb.reqId || '',
+        action_hash: fb.actionHash || '',
+        command_preview: fb.commandPreview || '',
+        expires_at_ms: fb.expiresAtMs || 0
+      });
+    }
+  }
+  if (combined.length === 0) return '';
 
   const cards = [];
-  for (const ap of list) {
+  for (const ap of combined) {
     if (!ap || !ap.approval_id) continue;
     const id = String(ap.approval_id);
+    if (seenIds.has(id)) continue;
+    seenIds.add(id);
     const fb = feedback.get(id) || null;
     const cd = formatFedApprovalCountdown(ap.expires_at_ms, nowMs);
     if (cd.expired && (!fb || fb.kind !== 'approved')) continue;
@@ -1217,6 +1293,7 @@ export function renderFedApprovalsHtml(approvals = [], {
     const isCmdLong = cmdText.split('\n').length > 4 || cmdText.length > 220;
     const isCmdExp = expandedCmds.has(id);
     const isBusy = deciding.has(id);
+    const disableBtns = isBusy || cd.expired;
 
     let footHtml = '';
     if (fb && fb.kind === 'approved') {
@@ -1237,9 +1314,9 @@ export function renderFedApprovalsHtml(approvals = [], {
       footHtml = hintHtml
         + '<div class="fed-ap-actions">'
         + '<button type="button" class="fed-ap-btn deny" data-fed-ap-act="deny" data-approval-id="' + escapeHtml(id)
-        + '" data-action-hash="' + escapeHtml(hashFull) + '"' + (isBusy ? ' disabled' : '') + '>拒绝</button>'
+        + '" data-action-hash="' + escapeHtml(hashFull) + '"' + (disableBtns ? ' disabled' : '') + '>拒绝</button>'
         + '<button type="button" class="fed-ap-btn approve" data-fed-ap-act="approve" data-approval-id="' + escapeHtml(id)
-        + '" data-action-hash="' + escapeHtml(hashFull) + '"' + (isBusy ? ' disabled' : '') + '>'
+        + '" data-action-hash="' + escapeHtml(hashFull) + '"' + (disableBtns ? ' disabled' : '') + '>'
         + (isBusy ? '提交中…' : '批准此单次执行') + '</button>'
         + '</div>';
     }

@@ -517,7 +517,8 @@ export function renderFedInlineSlotHtml(store) {
   if (!fed) return '';
   let html = '';
 
-  if (Array.isArray(fed.approvals) && fed.approvals.length > 0) {
+  const hasRetainedApproved = fed.approvalFeedbackById && Array.from(fed.approvalFeedbackById.values()).some(v => v && v.kind === 'approved');
+  if ((Array.isArray(fed.approvals) && fed.approvals.length > 0) || hasRetainedApproved) {
     html += renderFedApprovalsHtml(fed.approvals, {
       decidingIds: fed.approvalDecidingIds,
       feedbackById: fed.approvalFeedbackById,
