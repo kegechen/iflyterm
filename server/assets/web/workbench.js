@@ -1,7 +1,18 @@
 // Desktop Right Workbench (3-Tab Monitor + Safe In-App File/Log Previewer) & Ctrl+K Command Palette (M2).
 
 import { fetchMonitor, headFile, fileDownloadUrl, fetchFileBlob } from './api.js';
-import { runStateBadge, cleanDisplayTitle, formatTimerCountdown, formatTimerConditionLabel, formatTaskElapsed, taskKindBadgeMeta } from './components.js';
+import {
+  runStateBadge,
+  cleanDisplayTitle,
+  formatTimerCountdown,
+  formatTimerConditionLabel,
+  formatTaskElapsed,
+  taskKindBadgeMeta,
+  UI_SVG_CHAT,
+  UI_SVG_BOT,
+  UI_SVG_CLOCK,
+  UI_SVG_GEAR
+} from './components.js';
 import { escapeHtml, renderMarkdown, formatFileSize, shortConvId, isImageFilePath, isBinaryFilePath } from './markdown.js';
 
 const MAX_PREVIEW_BYTES = 1024 * 1024; // 1 MiB strict cap to prevent large-log OOM
@@ -371,7 +382,7 @@ export class MonitorPanelController {
     this.loadingBuilds = false;
     this._resetPagination();
     if (this.active) {
-      this.mountEl.innerHTML = '<div class="empty-hint">正在切换会话监控数据...</div>';
+      this.mountEl.innerHTML = '<div class="empty-hint">正在切换会话任务数据...</div>';
       this.refresh(this.subTab === 'tasks', true);
     }
   }
@@ -409,7 +420,7 @@ export class MonitorPanelController {
       this.lastRbuildLoaded = false;
       this.loadingBuilds = false;
       this._resetPagination();
-      this.mountEl.innerHTML = '<div class="empty-hint">请选择左侧任意会话查看会话级监控（子 Agent / 后台任务 / Context）</div>';
+      this.mountEl.innerHTML = '<div class="empty-hint">请选择左侧任意会话查看会话级任务与上下文（子 Agent / 后台任务 / Context）</div>';
       return;
     }
     const scopeKey = (t.conversationId || '') + '|' + (t.rootConversationId || '') + '|' + (t.boundPid || 0);
@@ -487,7 +498,7 @@ export class MonitorPanelController {
     const runningTasksCount = tasks.filter(x => x.status === 'running').length + localBuilds.length;
 
     const html = '<div class="mon-scope-bar">'
-      + '<span class="mon-scope-tag">会话监控</span>'
+      + '<span class="mon-scope-tag">会话任务</span>'
       + '<span class="mon-scope-title" title="' + escapeHtml(scopeTitle) + '">' + escapeHtml(scopeTitle) + (scopeShort ? ' · ' + escapeHtml(scopeShort) : '') + '</span>'
       + '</div>'
       + '<div class="mon-subtabs">'
@@ -498,7 +509,7 @@ export class MonitorPanelController {
       + '</div>'
       + '<div class="mon-body">'
       + '<div class="state-error-card" role="alert">'
-      + '<div class="state-error-title">监控数据加载失败</div>'
+      + '<div class="state-error-title">任务数据加载失败</div>'
       + '<div class="state-error-msg">' + escapeHtml(errMsg) + '</div>'
       + '<button type="button" class="btn-secondary" data-mact="retry">重试</button>'
       + '</div>'
@@ -560,7 +571,7 @@ export class MonitorPanelController {
       : 'Context';
 
     let html = '<div class="mon-scope-bar">'
-      + '<span class="mon-scope-tag">会话监控</span>'
+      + '<span class="mon-scope-tag">会话任务</span>'
       + '<span class="mon-scope-title" title="' + escapeHtml(scopeTitle) + '">' + escapeHtml(scopeTitle) + (scopeShort ? ' · ' + escapeHtml(scopeShort) : '') + '</span>'
       + '</div>'
       + '<div class="mon-subtabs">'
@@ -594,7 +605,7 @@ export class MonitorPanelController {
           const stLabel = formatMonitorStatusLabel(s.status || 'done', '已完成');
           return '<button type="button" class="mon-card' + (isCur ? ' current' : '') + '" data-sub-cid="' + escapeHtml(s.conversation_id)
             + '" data-sub-kind="' + escapeHtml(s.kind) + '" data-sub-title="' + escapeHtml(cleanDisplayTitle(s.title) || s.role || s.kind) + '">'
-            + '<div class="mon-card-top"><span>' + (s.kind === 'main' ? '🏠 主会话 · ' : (s.kind === 'btw' ? '💬 /btw · ' : '🤖 '))
+            + '<div class="mon-card-top"><span>' + (s.kind === 'main' ? (UI_SVG_CHAT + ' 主会话 · ') : (s.kind === 'btw' ? (UI_SVG_CHAT + ' /btw · ') : (UI_SVG_BOT + ' ')))
             + escapeHtml(cleanDisplayTitle(s.title) || s.role || shortConvId(s.conversation_id)) + '</span>'
             + '<span class="status-badge ' + stCls + '">'
             + '<span class="badge-dot" aria-hidden="true"></span>'
@@ -627,7 +638,7 @@ export class MonitorPanelController {
               : ((rawTkSt === 'waiting' || rawTkSt === 'pending' || rawTkSt === 'queued') ? 'waiting'
                 : (rawTkSt === 'needs_review' ? 'needs_review' : 'idle')));
           const tMeta = !tk.is_timer ? taskKindBadgeMeta(tk) : null;
-          const titlePrefix = tk.is_timer ? '⏰ ' : (tMeta ? (tMeta.icon + ' ') : '');
+          const titlePrefix = tk.is_timer ? (UI_SVG_CLOCK + ' ') : (tMeta ? (tMeta.icon + ' ') : '');
           const kindPillHtml = (!tk.is_timer && tk.label)
             ? '<span class="task-kind-tag">' + escapeHtml(tk.label) + '</span> '
             : '';
@@ -678,7 +689,7 @@ export class MonitorPanelController {
       if (localBuilds.length > 0) {
         html += '<div class="section-header"><span>本机构建进程 (' + localBuilds.length + ')</span></div>';
         html += localBuilds.map(lb =>
-          '<div class="mon-card" style="cursor:default"><div class="mon-card-top"><span>⚙ ' + escapeHtml(lb.name || lb.kind || 'build') + '</span>'
+          '<div class="mon-card" style="cursor:default"><div class="mon-card-top"><span>' + UI_SVG_GEAR + ' ' + escapeHtml(lb.name || lb.kind || 'build') + '</span>'
           + '<span class="status-badge running"><span class="badge-dot" aria-hidden="true"></span><span>PID ' + Number(lb.pid || 0) + '</span></span></div></div>'
         ).join('');
       }
@@ -779,11 +790,11 @@ export function openCommandPalette({ rootEl, store, actions }) {
 
     const quickActions = [
       { kind: 'action', label: '+ 新建对话 / 终端', desc: '启动新 agy / claude / codex / shell 会话', badge: '操作', run: actions.newChat },
-      { kind: 'action', label: '⌨ 开关右侧分屏终端', desc: '大屏边对话边看实时终端 (Ctrl+J)', badge: '工作台', run: actions.toggleTerm },
-      { kind: 'action', label: '📊 打开 Monitor 监控面板', desc: '查看子 Agent、后台任务与 Context 用量', badge: '工作台', run: actions.openMonitor },
-      { kind: 'action', label: '◧ 折叠 / 展开左侧会话栏', desc: '增大对话阅读视野 (Ctrl+B)', badge: '布局', run: actions.toggleSidebar },
-      { kind: 'action', label: '🌗 切换浅色 / 深色主题', desc: '快速切换外观', badge: '外观', run: actions.toggleTheme },
-      { kind: 'action', label: '⇄ 切换静态 / 动态会话排序', desc: '当前：' + (store.prefs.dynamicSort ? '动态排序' : '静态排序'), badge: '排序', run: actions.toggleSort }
+      { kind: 'action', label: '开关右侧分屏终端', desc: '大屏边对话边看实时终端 (Ctrl+J)', badge: '工作台', run: actions.toggleTerm },
+      { kind: 'action', label: '打开任务与上下文面板', desc: '查看子 Agent、后台任务与 Context 用量', badge: '工作台', run: actions.openMonitor },
+      { kind: 'action', label: '折叠 / 展开左侧会话栏', desc: '增大对话阅读视野 (Ctrl+B)', badge: '布局', run: actions.toggleSidebar },
+      { kind: 'action', label: '切换浅色 / 深色主题', desc: '快速切换外观', badge: '外观', run: actions.toggleTheme },
+      { kind: 'action', label: '切换静态 / 动态会话排序', desc: '当前：' + (store.prefs.dynamicSort ? '动态排序' : '静态排序'), badge: '排序', run: actions.toggleSort }
     ];
 
     for (const t of store.stabilizer.sortTabs(store.tabs, store.prefs.dynamicSort)) {
@@ -792,7 +803,7 @@ export function openCommandPalette({ rootEl, store, actions }) {
       const fullBadge = b.isFiveState && t.state_reason ? (b.label + ' · ' + t.state_reason) : b.label;
       list.push({
         kind: t.has_agy ? 'tab' : 'term',
-        label: (t.pinned ? '📌 ' : '') + (cleanDisplayTitle(t.title) || ('终端 #' + t.wt_pid)),
+        label: (t.pinned ? '[置顶] ' : '') + (cleanDisplayTitle(t.title) || ('终端 #' + t.wt_pid)),
         desc: [sc, t.provider, t.cwd].filter(Boolean).join(' · '),
         badge: fullBadge,
         badgeCls: b.isFiveState ? b.cls : '',
@@ -803,7 +814,7 @@ export function openCommandPalette({ rootEl, store, actions }) {
       const sc = shortConvId(c.conversation_id);
       list.push({
         kind: 'hist',
-        label: (c.pinned ? '📌 ' : '') + (cleanDisplayTitle(c.title) || sc || '历史对话'),
+        label: (c.pinned ? '[置顶] ' : '') + (cleanDisplayTitle(c.title) || sc || '历史对话'),
         desc: [sc, c.provider, c.preview].filter(Boolean).join(' · '),
         badge: '历史',
         run: () => actions.openHistory(c)

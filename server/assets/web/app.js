@@ -987,6 +987,7 @@ function openPureTerminal(pid, tabHint = null) {
   if (numPid <= 0) return;
   stashActiveChatSnapshot();
   exitRoundtableView({ skipRender: true });
+  cleanupVoiceTransientOnSessionChange({ clearUndo: false });
   openSessionSeq++;
   closeBtwDrawer();
   cancelPendingDraftSync();
@@ -1271,7 +1272,7 @@ function triggerQuickPalette() {
       },
       openMonitor: () => {
         if (pureTermMode) {
-          showToast('当前为空终端，启动 AI 对话后可查看监控');
+          showToast('当前为空终端，启动 AI 对话后可查看任务面板');
           return;
         }
         openWorkbench('monitor');
@@ -1774,7 +1775,8 @@ function resolveHostConnState() {
   if (remoteWebState && remoteWebState.active && remoteWebState.offline503) return 'offline';
   const st = store.host.connState || (store.host.connected ? 'ok' : 'error');
   if (st === 'connecting' || st === 'offline' || st === 'error') return st;
-  return store.host.connected ? 'ok' : 'error';
+  if (!store.host.connected) return 'error';
+  return (remoteWebState && remoteWebState.active) ? 'relay' : 'direct';
 }
 
 function renderHostHeader() {
@@ -1789,6 +1791,8 @@ function renderHostHeader() {
   const cState = resolveHostConnState();
   connDot.className = 'conn-dot ' + cState;
   const connTextMap = {
+    direct: '已直连 · 点击查看主机状态与实时负载',
+    relay: '中转已连接 · 点击查看主机状态与实时负载',
     ok: '已连接 · 点击查看主机状态与实时负载',
     connecting: '正在连接主机…',
     offline: '主机离线或网络已断开',
@@ -1841,6 +1845,10 @@ function refreshHostStatusPopoverDom() {
   if (!hostStatusPopState.open) return;
   const menu = popoverRoot ? popoverRoot.querySelector('.popover-menu.host-status-popover') : null;
   if (!menu) return;
+  const activeEl = document.activeElement;
+  const hadFocusInside = !!(activeEl && menu.contains(activeEl));
+  const focusedHostAct = (hadFocusInside && activeEl.dataset) ? (activeEl.dataset.hostPop || '') : '';
+  const focusedSummary = hadFocusInside && activeEl.tagName === 'SUMMARY';
   const openDetails = menu.querySelector('details.host-pop-details');
   const wasDetailsOpen = !!(openDetails && openDetails.open);
   menu.innerHTML = buildCurrentHostStatusPopoverHtml();
@@ -1848,11 +1856,25 @@ function refreshHostStatusPopoverDom() {
     const nextDetails = menu.querySelector('details.host-pop-details');
     if (nextDetails) nextDetails.open = true;
   }
+  if (hadFocusInside) {
+    let targetFocus = null;
+    if (focusedHostAct) {
+      targetFocus = menu.querySelector('[data-host-pop="' + focusedHostAct + '"]:not(:disabled)');
+    } else if (focusedSummary) {
+      targetFocus = menu.querySelector('details.host-pop-details summary');
+    }
+    if (!targetFocus) targetFocus = menu;
+    try {
+      if (targetFocus === menu && !menu.hasAttribute('tabindex')) menu.setAttribute('tabindex', '-1');
+      targetFocus.focus({ preventScroll: true });
+    } catch {}
+  }
 }
 
 async function fetchHostMetricsOnDemand({ manual = false } = {}) {
   if (!hostStatusPopState.open) return;
-  if (resolveHostConnState() !== 'ok') {
+  const curConn = resolveHostConnState();
+  if (curConn !== 'direct' && curConn !== 'relay' && curConn !== 'ok') {
     refreshHostStatusPopoverDom();
     return;
   }
@@ -1968,6 +1990,11 @@ function openHostStatusPopover() {
     returnFocusEl: hostBlock,
     onClose: closeHostStatusPopoverCleanup
   });
+  const menu = popoverRoot ? popoverRoot.querySelector('.popover-menu.host-status-popover') : null;
+  if (menu) {
+    menu.setAttribute('tabindex', '-1');
+    try { menu.focus({ preventScroll: true }); } catch {}
+  }
   fetchHostMetricsOnDemand({ manual: false });
 }
 
@@ -2435,7 +2462,7 @@ function renderChatHeader() {
       const rawPct = Number(a.context.context_percent || 0);
       const pct = Number.isFinite(rawPct) ? Math.min(100, Math.max(0, Math.round(rawPct))) : 0;
       const lvl = contextUsageLevel(rawPct);
-      const ctxTip = (a.context.context_used || 0).toLocaleString() + ' / ' + (a.context.context_limit || 0).toLocaleString() + ' tokens · 点击查看上下文监控';
+      const ctxTip = (a.context.context_used || 0).toLocaleString() + ' / ' + (a.context.context_limit || 0).toLocaleString() + ' tokens · 点击查看上下文与任务面板';
       chatCtxBadgeEl.className = 'chat-ctx-badge ctx-' + lvl;
       chatCtxBadgeEl.textContent = 'Ctx ' + pct + '%';
       chatCtxBadgeEl.title = ctxTip;
@@ -5114,7 +5141,7 @@ function scheduleOptimisticReconcile(gen) {
   if (gen !== activeSocketGen) return;
   const sentOpts = store.active.optimistic.filter(x => x.status === 'sent');
   if (sentOpts.length === 0) return;
-  const timeoutMs = store.active.runState === 'running'
+  const timeoutMs = getActiveMainRunState(store.active) === 'running'
     ? OPTIMISTIC_RUNNING_GRACE_MS
     : OPTIMISTIC_RECONCILE_DELAY_MS;
   const now = Date.now();
@@ -5140,7 +5167,7 @@ async function reconcileOptimisticNow(gen) {
   const targetCid = a.conversationId || '';
   const targetPid = isSide ? 0 : Number(a.boundPid || 0);
   if (!targetCid && targetPid <= 0) {
-    reconcileOptimisticPrompts(a, { runState: a.runState, nowMs: Date.now(), allowTimeout: true });
+    reconcileOptimisticPrompts(a, { runState: getActiveMainRunState(a), nowMs: Date.now(), allowTimeout: true });
     renderMessages({ preserveScroll: !followBottom });
     if (a.optimistic.some(x => x.status === 'sent')) scheduleOptimisticReconcile(gen);
     return;
@@ -5157,12 +5184,12 @@ async function reconcileOptimisticNow(gen) {
     if (snap) {
       mergeChatFrame(store.active, { ...snap, type: 'snapshot' });
     } else {
-      reconcileOptimisticPrompts(store.active, { runState: store.active.runState, nowMs: Date.now(), allowTimeout: true });
+      reconcileOptimisticPrompts(store.active, { runState: getActiveMainRunState(store.active), nowMs: Date.now(), allowTimeout: true });
     }
     renderMessages({ preserveScroll: !followBottom });
   } catch {
     if (gen !== activeSocketGen) return;
-    reconcileOptimisticPrompts(store.active, { runState: store.active.runState, nowMs: Date.now(), allowTimeout: true });
+    reconcileOptimisticPrompts(store.active, { runState: getActiveMainRunState(store.active), nowMs: Date.now(), allowTimeout: true });
     renderMessages({ preserveScroll: !followBottom });
   } finally {
     if (gen === activeSocketGen) {
@@ -5257,6 +5284,7 @@ async function sendPromptNow(finalText, mode = '') {
 }
 
 async function handlePrimaryAction(forceMode = '') {
+  if (voiceDictationCtrl && voiceDictationCtrl.isActive()) return;
   const a = store.active;
   if (primaryActionInFlight || a.rootConversationId) return;
 
@@ -11052,10 +11080,17 @@ if (hostBlock) {
 chatTitleWrap.onclick = e => {
   if (e.target && e.target.closest && e.target.closest('#btnChatAliasBadge, #btnChatRoleBadge, #btnChatFedBadge, #btnChatTaskBadge, #btnChatTimerBadge, #btnChatTeamBadge, #chatCtxBadge, #btnChatDismissState')) return;
   const a = store.active;
-  if (a.rootConversationId) return;
+  if (a.rootConversationId || (store.activeRoundtable && store.activeRoundtable.roundtable_id)) return;
   if (a.conversationId || a.boundPid > 0) {
     openTitleModalForTarget({ conversationId: a.conversationId, pid: a.boundPid, focusField: 'title' });
   }
+};
+chatTitleWrap.onkeydown = e => {
+  if (e.isComposing || e.keyCode === 229) return;
+  if (e.key !== 'Enter' && e.key !== ' ') return;
+  if (e.target !== chatTitleWrap) return;
+  e.preventDefault();
+  chatTitleWrap.onclick(e);
 };
 if (chatCtxBadgeEl) {
   chatCtxBadgeEl.onclick = e => {
@@ -13593,6 +13628,7 @@ function handleRemoteWebOffline503() {
     remoteWebState.offline503 = true;
     remoteWebState.offlineCountdown = 5;
     renderRemoteOfflineBanner();
+    renderHostHeader();
     stopRemoteOfflineTimer();
     remoteWebState.offlineTimer = setInterval(() => {
       if (!remoteWebState.offline503 || remoteWebState.expired401) {
@@ -13617,6 +13653,7 @@ function handleRemoteWebRecovered() {
   remoteWebState.offline503 = false;
   stopRemoteOfflineTimer();
   renderRemoteOfflineBanner();
+  renderHostHeader();
   showToast('已重新连接目标电脑');
 }
 
@@ -13904,8 +13941,7 @@ function triggerPolishPostDictatePulse() {
   voicePolishState.pulseTimer = setTimeout(() => {
     voicePolishState.pulseTimer = null;
     if (btnPolishDraft) btnPolishDraft.classList.remove('is-pulsing');
-    voicePolishState.justDictated = false;
-    syncVoiceToolbarUi();
+    // Stop pulsing after 3s without immediately hiding the chip for 10..14-rune post-dictation drafts.
   }, VOICE_POST_DICTATE_PULSE_MS);
 }
 
@@ -13935,8 +13971,9 @@ function syncVoiceToolbarUi() {
         btnPolishDraft.innerHTML = VOICE_SVG_SPIN + '<span class="voice-polish-chip-label">整理中…</span>';
         btnPolishDraft.title = '正在整理需求，请稍候';
       } else if (elig.tooLong) {
-        btnPolishDraft.innerHTML = VOICE_SVG_POLISH + '<span class="voice-polish-chip-label">整理需求</span>';
+        btnPolishDraft.innerHTML = VOICE_SVG_POLISH + '<span class="voice-polish-chip-label">超 2000 字</span>';
         btnPolishDraft.title = elig.reason;
+        btnPolishDraft.setAttribute('aria-label', elig.reason);
       } else if (inCooldown) {
         const rem = Math.max(1, Math.ceil((voicePolishState.cooldownUntil - Date.now()) / 1000));
         btnPolishDraft.innerHTML = VOICE_SVG_POLISH + '<span class="voice-polish-chip-label">冷却 ' + rem + 's</span>';
@@ -13957,7 +13994,10 @@ const voicePttState = {
   engaged: false,
   suppressNextClick: false,
   suppressResetTimer: null,
-  activePointerId: null
+  activePointerId: null,
+  startY: 0,
+  cancelPreview: false,
+  preDictateDraft: null
 };
 
 function releaseVoicePttCapture(pointerId) {
@@ -13984,6 +14024,9 @@ function clearVoicePttState() {
   releaseVoicePttCapture();
   voicePttState.engaged = false;
   voicePttState.suppressNextClick = false;
+  voicePttState.startY = 0;
+  voicePttState.cancelPreview = false;
+  voicePttState.preDictateDraft = null;
 }
 
 const voiceDictationCtrl = new WebVoiceDictationController({
@@ -14150,7 +14193,8 @@ async function triggerDraftUndo() {
     renderVoiceUndoBar();
     return;
   }
-  if (st.hasLocal) {
+  const preferServer = st.source === 'server' && st.serverAvailable;
+  if (st.hasLocal && !preferServer) {
     const prev = voiceUndoManager.consumeLocal(key);
     if (prev !== null && composerInput) {
       composerInput.value = prev;
@@ -14238,6 +14282,9 @@ if (btnVoiceDictate) {
     clearVoicePttState();
     if (voiceDictationCtrl.isActive()) return;
     voicePttState.activePointerId = e.pointerId;
+    voicePttState.startY = Number(e.clientY || 0);
+    voicePttState.cancelPreview = false;
+    voicePttState.preDictateDraft = composerInput ? composerInput.value : '';
     try { btnVoiceDictate.setPointerCapture(e.pointerId); } catch {}
     voicePttState.timer = setTimeout(() => {
       voicePttState.timer = null;
@@ -14247,22 +14294,45 @@ if (btnVoiceDictate) {
     }, VOICE_PTT_HOLD_MS);
   });
 
+  btnVoiceDictate.addEventListener('pointermove', e => {
+    if (!voicePttState.engaged) return;
+    if (voicePttState.activePointerId !== null && e.pointerId !== voicePttState.activePointerId) return;
+    const deltaY = voicePttState.startY - Number(e.clientY || 0);
+    const shouldCancel = deltaY > 48;
+    if (voicePttState.cancelPreview !== shouldCancel) {
+      voicePttState.cancelPreview = shouldCancel;
+      voiceDictationCtrl.setCancelPreview(shouldCancel);
+    }
+  });
+
   const endPointerHold = (e, cancelled = false) => {
     if (voicePttState.activePointerId !== null && e && e.pointerId !== undefined && e.pointerId !== voicePttState.activePointerId) {
       return;
     }
+    const wasCancelPreview = voicePttState.cancelPreview;
+    const savedDraft = voicePttState.preDictateDraft;
     releaseVoicePttCapture(e && e.pointerId);
     if (voicePttState.timer) {
       clearTimeout(voicePttState.timer);
       voicePttState.timer = null;
     }
+    voicePttState.cancelPreview = false;
+    voicePttState.preDictateDraft = null;
     if (voicePttState.engaged) {
       voicePttState.engaged = false;
-      if (!cancelled && voiceDictationCtrl.state.phase === 'recording') {
+      const shouldCancel = cancelled || wasCancelPreview;
+      if (!shouldCancel && voiceDictationCtrl.state.phase === 'recording') {
         voiceDictationCtrl.stop();
       } else {
-        // Cancels both cancelled PTT holds and in-flight async getUserMedia before phase reaches 'recording'.
+        // Cancels both cancelled/slid-up PTT holds and in-flight async getUserMedia before phase reaches 'recording'.
         voiceDictationCtrl.cancel();
+        if (wasCancelPreview && savedDraft !== null && composerInput && composerInput.value !== savedDraft) {
+          composerInput.value = savedDraft;
+          autoGrowComposer();
+          updateComposerButtons();
+          scheduleDraftSync();
+        }
+        if (wasCancelPreview) showToast('已取消本次语音并恢复草稿');
       }
       armSuppressClickReset();
     }

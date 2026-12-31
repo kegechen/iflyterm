@@ -97,16 +97,19 @@ export function formatRelativeTime(isoOrMs) {
   return (d.getMonth() + 1) + '/' + d.getDate();
 }
 
-export function formatTimeDividerLabel(ts) {
+export function formatTimeDividerLabel(ts, nowMs = Date.now()) {
   const d = new Date(ts);
   if (Number.isNaN(d.getTime())) return '';
-  const now = new Date();
+  const now = new Date(nowMs);
   const pad = n => (n < 10 ? '0' + n : '' + n);
   const hm = pad(d.getHours()) + ':' + pad(d.getMinutes());
   const startOfDay = dt => new Date(dt.getFullYear(), dt.getMonth(), dt.getDate()).getTime();
   const dayDiff = Math.round((startOfDay(now) - startOfDay(d)) / 86_400_000);
   if (dayDiff === 0) return '今天 ' + hm;
   if (dayDiff === 1) return '昨天 ' + hm;
+  if (d.getFullYear() !== now.getFullYear()) {
+    return d.getFullYear() + '年' + (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + hm;
+  }
   return (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + hm;
 }
 

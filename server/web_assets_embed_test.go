@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"compress/gzip"
+	"encoding/base64"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
@@ -171,5 +174,58 @@ func TestWebAuthFailLimiterBackoff(t *testing.T) {
 	_, blocked = lim.RecordFailure("100.64.0.9")
 	if !blocked {
 		t.Fatalf("expected hard block at attempt %d", webAuthFailHardThresh)
+	}
+}
+
+func TestWebSeqTrackerAndResyncDataB64(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	tr := newWebSeqTracker(100, 200*time.Millisecond)
+	tr.nowFn = func() time.Time { return now }
+
+	// First chunk emits immediately.
+	seq, emit := tr.Advance(12)
+	if !emit || seq != 112 {
+		t.Fatalf("first Advance: got seq=%d emit=%v, want 112 true", seq, emit)
+	}
+	// Subsequent small chunk within 200ms coalesces until FlushDue or interval elapses.
+	now = now.Add(50 * time.Millisecond)
+	seq, emit = tr.Advance(8)
+	if emit || seq != 120 {
+		t.Fatalf("coalesced Advance: got seq=%d emit=%v, want 120 false", seq, emit)
+	}
+	if fseq, due := tr.FlushDue(); !due || fseq != 120 {
+		t.Fatalf("FlushDue: got seq=%d due=%v, want 120 true", fseq, due)
+	}
+	if _, due := tr.FlushDue(); due {
+		t.Fatal("second FlushDue without new output should be false")
+	}
+
+	// Resync resets seq and preserves invalid UTF-8 bytes losslessly via data_b64.
+	tr.SetResync(500)
+	if _, due := tr.FlushDue(); due {
+		t.Fatal("FlushDue right after SetResync should be false")
+	}
+	rawBytes := []byte{0x1b, '[', '3', '1', 'm', 0xff, 0xfe, 'O', 'K'}
+	frameBytes, err := buildWSResyncFrameJSON(500, rawBytes)
+	if err != nil {
+		t.Fatalf("buildWSResyncFrameJSON: %v", err)
+	}
+	var parsed struct {
+		Type    string `json:"type"`
+		Seq     uint64 `json:"seq"`
+		DataB64 string `json:"data_b64"`
+	}
+	if err := json.Unmarshal(frameBytes, &parsed); err != nil {
+		t.Fatalf("unmarshal resync JSON: %v", err)
+	}
+	if parsed.Type != "resync" || parsed.Seq != 500 {
+		t.Fatalf("unexpected header: %+v", parsed)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(parsed.DataB64)
+	if err != nil {
+		t.Fatalf("base64 decode: %v", err)
+	}
+	if !bytes.Equal(decoded, rawBytes) {
+		t.Fatalf("data_b64 mismatch: got %x, want %x", decoded, rawBytes)
 	}
 }

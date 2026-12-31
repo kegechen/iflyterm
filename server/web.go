@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -1652,7 +1653,36 @@ func runWebServer(args []string) (exitCode int) {
 			}
 		}()
 
-		// Broker -> WebSocket binary output + live OSC title sync + auto-retry state + web hyperlink sanitizer.
+		// Broker -> WebSocket binary output + live OSC title sync + auto-retry state + web hyperlink sanitizer + real-time seq sync.
+		seqTracker := newWebSeqTracker(authInfo.CurrentSeq, 200*time.Millisecond)
+		emitSeqWS := func(seq uint64) error {
+			msg, merr := json.Marshal(map[string]any{
+				"type":     "seq",
+				"last_seq": seq,
+			})
+			if merr != nil {
+				return nil
+			}
+			return ws.WriteFrame(wsOpText, msg)
+		}
+		go func() {
+			ticker := time.NewTicker(200 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-ticker.C:
+					if seq, due := seqTracker.FlushDue(); due {
+						if err := emitSeqWS(seq); err != nil {
+							stop()
+							return
+						}
+					}
+				}
+			}
+		}()
+
 		go func() {
 			defer stop()
 			var osc oscStateTracker
@@ -1723,6 +1753,7 @@ func runWebServer(args []string) (exitCode int) {
 						case msgOut:
 							if len(p) > 0 {
 								osc.Feed(p)
+								seqTracker.Advance(len(p))
 								snapBuf = append(snapBuf, p...)
 								if len(snapBuf) >= maxCollectBytes {
 									goto snapDone
@@ -1745,6 +1776,11 @@ func runWebServer(args []string) (exitCode int) {
 					if err := writeSanitizedOut(snapBuf); err != nil {
 						return
 					}
+					if seq, due := seqTracker.FlushDue(); due {
+						if err := emitSeqWS(seq); err != nil {
+							return
+						}
+					}
 				}
 				if len(pendingRetry) > 0 {
 					var st AutoRetryState
@@ -1765,6 +1801,11 @@ func runWebServer(args []string) (exitCode int) {
 					if err := writeSanitizedOut(p); err != nil {
 						return
 					}
+					if seq, shouldEmit := seqTracker.Advance(len(p)); shouldEmit {
+						if err := emitSeqWS(seq); err != nil {
+							return
+						}
+					}
 				} else if t == msgResync && len(p) >= 8 {
 					seq := binary.BigEndian.Uint64(p[:8])
 					vtRaw := p[8:]
@@ -1773,11 +1814,8 @@ func runWebServer(args []string) (exitCode int) {
 						emitTitle()
 					}
 					clean := linkSan.Filter(vtRaw)
-					resyncMsg, merr := json.Marshal(map[string]any{
-						"type": "resync",
-						"seq":  seq,
-						"data": string(clean),
-					})
+					seqTracker.SetResync(seq)
+					resyncMsg, merr := buildWSResyncFrameJSON(seq, clean)
 					if merr == nil {
 						if err := ws.WriteFrame(wsOpText, resyncMsg); err != nil {
 							return
@@ -2255,18 +2293,17 @@ const webIndexHTML = `<!DOCTYPE html>
   .mobile-tabbar select {
     flex: 1;
     min-width: 0;
-    height: 32px;
+    height: 36px;
     background: var(--tab-bg);
     color: var(--fg);
     border: 1px solid var(--border);
     border-radius: 6px;
     padding: 0 8px;
     font-size: 13px;
-    outline: none;
   }
   .mobile-tabbar button {
-    width: 32px;
-    height: 32px;
+    width: 36px;
+    height: 36px;
     flex-shrink: 0;
     display: flex;
     align-items: center;
@@ -2277,6 +2314,14 @@ const webIndexHTML = `<!DOCTYPE html>
     border-radius: 6px;
     font-size: 16px;
     line-height: 1;
+  }
+  .toolbar button:focus-visible,
+  .keyrow button:focus-visible,
+  .mobile-tabbar button:focus-visible,
+  .mobile-tabbar select:focus-visible,
+  .tabbar button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
   .mobile-tabbar button.close-btn:hover { background: rgba(248, 81, 73, 0.22); color: #ff7b72; }
   body.mobile-mode .tabbar { display: none; }
@@ -2350,6 +2395,9 @@ const webIndexHTML = `<!DOCTYPE html>
     .remote-pill { padding: 0 7px; }
   }
   @media (max-width: 767px) {
+    .mobile-tabbar select { min-height: 44px; height: 44px; }
+    .mobile-tabbar button { min-width: 44px; min-height: 44px; width: 44px; height: 44px; }
+    .toolbar button { min-height: 44px; min-width: 44px; padding: 6px 10px; }
     .toolbar button.remote-logout-btn { min-height: 44px; min-width: 44px; padding: 8px 12px; }
     .remote-dialog-actions button { min-height: 44px; min-width: 44px; padding: 8px 14px; }
     .retry-banner { flex-wrap: wrap; row-gap: 6px; padding: 8px 10px; }
@@ -2637,7 +2685,7 @@ const webIndexHTML = `<!DOCTYPE html>
     color: #e0f2fe;
   }
   .keyrow button.mod-locked {
-    background: #0284c7;
+    background: #0369a1;
     border-color: #38bdf8;
     color: #ffffff;
     box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.55);
@@ -3092,7 +3140,13 @@ const stickyMods = { ctrl: 0, alt: 0 };
 const stickyLastTap = { ctrl: 0, alt: 0 };
 function normalizeStickyLevel(v) {
   if (v === true) return 1;
-  if (!v) return 0;
+  if (v === false || v === null || v === undefined || v === '') return 0;
+  if (typeof v === 'string') {
+    const s = v.trim().toLowerCase();
+    if (s === 'off' || s === '0' || s === 'false' || s === 'none') return 0;
+    if (s === 'armed' || s === 'once' || s === '1' || s === 'true') return 1;
+    if (s === 'locked' || s === 'lock' || s === '2') return 2;
+  }
   const n = Math.trunc(Number(v));
   return n >= 2 ? 2 : (n === 1 ? 1 : 0);
 }
@@ -4875,7 +4929,16 @@ function connectPane(pane, keepScrollback = false) {
           if (Number.isFinite(rSeq) && rSeq > 0) pane.lastSeq = rSeq;
           pane.term.reset();
           pane.term.write('\x1b[?2026l\x1b[0m');
-          if (typeof msg.data === 'string' && msg.data) {
+          if (typeof msg.data_b64 === 'string' && msg.data_b64) {
+            try {
+              const bin = atob(msg.data_b64);
+              const bytes = new Uint8Array(bin.length);
+              for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+              pane.term.write(bytes);
+            } catch {
+              if (typeof msg.data === 'string' && msg.data) pane.term.write(msg.data);
+            }
+          } else if (typeof msg.data === 'string' && msg.data) {
             pane.term.write(msg.data);
           }
         } else if (msg.type === 'seq') {
@@ -5448,3 +5511,71 @@ probeRemoteWebSessionTerminal().finally(() => {
 </script>
 </body>
 </html>`
+
+// webSeqTracker tracks raw unfiltered broker output byte offsets for a /ws session
+// and throttles {"type":"seq","last_seq":...} updates to the browser so delta reconnects
+// always carry an up-to-date sequence number without re-appending historical output.
+type webSeqTracker struct {
+	mu          sync.Mutex
+	curSeq      uint64
+	lastSentSeq uint64
+	lastSentAt  time.Time
+	interval    time.Duration
+	nowFn       func() time.Time
+}
+
+func newWebSeqTracker(initialSeq uint64, interval time.Duration) *webSeqTracker {
+	if interval <= 0 {
+		interval = 200 * time.Millisecond
+	}
+	return &webSeqTracker{
+		curSeq:      initialSeq,
+		lastSentSeq: initialSeq,
+		interval:    interval,
+		nowFn:       time.Now,
+	}
+}
+
+func (t *webSeqTracker) Advance(rawLen int) (uint64, bool) {
+	if rawLen <= 0 {
+		return 0, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.curSeq += uint64(rawLen)
+	now := t.nowFn()
+	if t.lastSentAt.IsZero() || now.Sub(t.lastSentAt) >= t.interval || t.curSeq-t.lastSentSeq >= 16*1024 {
+		t.lastSentSeq = t.curSeq
+		t.lastSentAt = now
+		return t.curSeq, true
+	}
+	return t.curSeq, false
+}
+
+func (t *webSeqTracker) SetResync(seq uint64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.curSeq = seq
+	t.lastSentSeq = seq
+	t.lastSentAt = t.nowFn()
+}
+
+func (t *webSeqTracker) FlushDue() (uint64, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.curSeq <= t.lastSentSeq {
+		return t.curSeq, false
+	}
+	t.lastSentSeq = t.curSeq
+	t.lastSentAt = t.nowFn()
+	return t.curSeq, true
+}
+
+func buildWSResyncFrameJSON(seq uint64, clean []byte) ([]byte, error) {
+	return json.Marshal(map[string]any{
+		"type":     "resync",
+		"seq":      seq,
+		"data_b64": base64.StdEncoding.EncodeToString(clean),
+		"data":     string(clean),
+	})
+}

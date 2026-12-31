@@ -396,13 +396,17 @@ export function renderVoiceDictationBarHtml(state) {
   });
   const sourceLabel = isMedia ? '云端转写' : '实时听写';
   const preview = String(state.interimText || '').trim();
-  return '<div class="voice-dict-inner is-recording' + (timer.isAmberWarn ? ' is-amber-warn' : '') + '">'
+  const isCancelPreview = Boolean(state.cancelPreview);
+  return '<div class="voice-dict-inner is-recording'
+    + (isCancelPreview ? ' is-cancel-preview' : (timer.isAmberWarn ? ' is-amber-warn' : '')) + '">'
     + '<span class="voice-rec-dot" aria-hidden="true"></span>'
     + '<span class="voice-rec-timer tabular">' + escapeVoiceHtml(timer.label) + '</span>'
     + '<span class="voice-rec-wave" aria-hidden="true"><i></i><i></i><i></i><i></i></span>'
-    + '<span class="voice-rec-badge">' + escapeVoiceHtml(sourceLabel) + '</span>'
+    + '<span class="voice-rec-badge">' + escapeVoiceHtml(isCancelPreview ? '准备取消' : sourceLabel) + '</span>'
     + '<span class="voice-rec-preview" title="' + escapeVoiceHtml(preview) + '">'
-    + escapeVoiceHtml(preview || (state.isPtt ? '按住说话，松手自动转写…' : '正在聆听，请直接口述…'))
+    + escapeVoiceHtml(isCancelPreview
+      ? '松开手指取消本次语音并恢复草稿'
+      : (preview || (state.isPtt ? '按住说话，松手结束 · 上滑取消' : '正在聆听，请直接口述…')))
     + '</span>'
     + '<div class="voice-dict-actions">'
     + '<button type="button" class="voice-dict-btn" data-voice-act="cancel-dictate" title="丢弃本次录音 (Esc)">取消</button>'
@@ -509,6 +513,7 @@ export class WebVoiceDictationController {
       elapsedSec: 0,
       interimText: '',
       isPtt: false,
+      cancelPreview: false,
       error: '',
       canRetry: false
     };
@@ -528,6 +533,12 @@ export class WebVoiceDictationController {
 
   isActive() {
     return this.state.phase === 'recording' || this.state.phase === 'transcribing';
+  }
+
+  setCancelPreview(flag) {
+    const next = Boolean(flag);
+    if (this.state.cancelPreview === next) return;
+    this._emit({ cancelPreview: next });
   }
 
   _emit(patch) {
@@ -595,6 +606,7 @@ export class WebVoiceDictationController {
       elapsedSec: 0,
       interimText: '',
       isPtt: false,
+      cancelPreview: false,
       error: '',
       canRetry: false
     });

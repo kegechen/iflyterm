@@ -523,7 +523,18 @@ export class InlineTerminalController {
             if (this.term) {
               this.term.reset();
               this.term.write('\x1b[?2026l\x1b[0m');
-              if (typeof msg.data === 'string' && msg.data) this.term.write(msg.data);
+              if (typeof msg.data_b64 === 'string' && msg.data_b64) {
+                try {
+                  const bin = atob(msg.data_b64);
+                  const bytes = new Uint8Array(bin.length);
+                  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                  this.term.write(bytes);
+                } catch {
+                  if (typeof msg.data === 'string' && msg.data) this.term.write(msg.data);
+                }
+              } else if (typeof msg.data === 'string' && msg.data) {
+                this.term.write(msg.data);
+              }
             }
           } else if (msg.type === 'seq') {
             if (typeof msg.last_seq === 'number' && msg.last_seq > this.lastSeq) {

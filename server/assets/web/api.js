@@ -74,12 +74,24 @@ export async function logoutRemoteWebSession() {
   return data || { ok: true };
 }
 
-function handleRemoteWebResponse(url, method, status) {
+function isVoiceService503Exempt(url, status, data) {
+  if (status !== 503) return false;
+  const code = String((data && (data.code || data.error_code)) || '').trim();
+  if (code === 'voice_llm_unavailable' || code === 'voice_stt_unavailable' || code === 'stt_unavailable') {
+    return true;
+  }
+  return String(url || '').startsWith('/api/voice/') && Boolean(code);
+}
+
+function handleRemoteWebResponse(url, method, status, data = null) {
   if (!_remoteWebMode) return null;
   const isWebMeta = String(url || '').startsWith('/_web/');
   if (isWebMeta) return null;
   if (status >= 200 && status < 300) {
     _remoteWebHooks.onServiceRecovered && _remoteWebHooks.onServiceRecovered();
+    return null;
+  }
+  if (isVoiceService503Exempt(url, status, data)) {
     return null;
   }
   const decision = classifyRemoteWebHttpStatus({ status, url, method, isRemoteWeb: true });
@@ -120,13 +132,16 @@ async function requestJson(url, opts = {}) {
     ...opts,
     headers
   });
-  const restrictedMsg = handleRemoteWebResponse(url, method, res.status);
-  if (res.status === 204) return null;
+  if (res.status === 204) {
+    handleRemoteWebResponse(url, method, res.status, null);
+    return null;
+  }
   const text = await res.text();
   let data = null;
   if (text) {
     try { data = JSON.parse(text); } catch { data = null; }
   }
+  const restrictedMsg = handleRemoteWebResponse(url, method, res.status, data);
   if (!res.ok) {
     const msg = restrictedMsg || (data && (data.error || data.message)) || text || ('HTTP ' + res.status);
     throw new ApiError(msg, res.status, data);

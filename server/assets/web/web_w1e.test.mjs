@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { createInitialStore, mergeChatFrame } from './store.js';
-import { buildQuotedPrompt } from './markdown.js';
+import { buildQuotedPrompt, formatTimeDividerLabel } from './markdown.js';
 import {
   formatMessageBubbleClock,
   formatClockWithSeconds,
@@ -80,6 +80,9 @@ test('formatClockWithSeconds includes HH:MM:SS', () => {
 
   assert.equal(formatClockWithSeconds(sameDay, now), '08:07:09');
   assert.equal(formatClockWithSeconds(prevDay, now), '04/16 14:02:55');
+  const prevYear = new Date(2025, 11, 31, 23, 59, 58).getTime();
+  assert.equal(formatClockWithSeconds(prevYear, now), '2025/12/31 23:59:58');
+  assert.equal(formatTimeDividerLabel(prevYear, now), '2025年12月31日 23:59');
 });
 
 test('host metrics helpers classify 80%/92% thresholds and format GB/uptime', () => {
@@ -120,7 +123,7 @@ test('renderHostStatusPopoverHtml covers 4 states, metrics bars, unsupported 404
       }
     }
   });
-  assert.ok(loadedHtml.includes('state-ok'));
+  assert.ok(loadedHtml.includes('state-direct'));
   assert.ok(loadedHtml.includes('Dev&lt;PC&gt;'));
   assert.ok(!loadedHtml.includes('Dev<PC>'));
   assert.ok(loadedHtml.includes('lvl-warn'));
@@ -128,6 +131,28 @@ test('renderHostStatusPopoverHtml covers 4 states, metrics bars, unsupported 404
   assert.ok(loadedHtml.includes('84.5%'));
   assert.ok(loadedHtml.includes('92.2%'));
   assert.ok(loadedHtml.includes('诊断日志'));
+
+  const relayLoadingHtml = renderHostStatusPopoverHtml({
+    connState: 'ok',
+    isRemoteWeb: true,
+    host: { name: 'RelayPC' },
+    metricsState: { status: 'loading', data: null }
+  });
+  assert.ok(relayLoadingHtml.includes('state-relay'));
+  assert.ok(relayLoadingHtml.includes('正在获取主机负载'));
+  assert.ok(relayLoadingHtml.includes('获取中'));
+
+  const cachedRefreshingHtml = renderHostStatusPopoverHtml({
+    connState: 'direct',
+    host: { name: 'DirectPC' },
+    metricsState: {
+      status: 'loading',
+      fetchedAt: Date.now(),
+      data: { cpu_percent: 20, mem_percent: 40 }
+    }
+  });
+  assert.ok(cachedRefreshingHtml.includes('正在刷新主机负载'));
+  assert.ok(cachedRefreshingHtml.includes('获取中'));
 
   const unsupportedHtml = renderHostStatusPopoverHtml({
     connState: 'ok',
@@ -188,4 +213,9 @@ test('Batch 3 hygiene: zero bare color emojis in index.html, components.js & app
 
   const fedSrc = fs.readFileSync(path.join(__dirname, 'fed.js'), 'utf8');
   assert.ok(fedSrc.includes('formatClockWithSeconds(ent.ts)'), 'fed.js audit log must include seconds');
+
+  for (const extraFile of ['workbench.js', 'share.js']) {
+    const src = fs.readFileSync(path.join(__dirname, extraFile), 'utf8');
+    assert.ok(!appEmojiRe.test(src), extraFile + ' must not contain bare color emojis');
+  }
 });

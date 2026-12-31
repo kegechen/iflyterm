@@ -200,6 +200,16 @@ test('renderers XSS-escape corrected_terms, raw/polished text, interim text and 
   assert.ok(undoHtml.includes('&lt;tag&gt;'));
   assert.ok(undoHtml.includes('撤销更新'));
 
+  const cancelPreviewHtml = renderVoiceDictationBarHtml({
+    phase: 'recording',
+    mode: 'webspeech',
+    elapsedSec: 3,
+    isPtt: true,
+    cancelPreview: true
+  });
+  assert.ok(cancelPreviewHtml.includes('is-cancel-preview'));
+  assert.ok(cancelPreviewHtml.includes('松开手指取消'));
+
   const emojiRe = /[\u{1F300}-\u{1FAFF}\u26A0\u26A1\u23F0\u23F3\u2728]/u;
   const voiceSrc = fs.readFileSync(path.join(__dirname, 'voice_input.js'), 'utf8');
   assert.ok(!emojiRe.test(voiceSrc), 'voice_input.js must contain zero bare color emojis');

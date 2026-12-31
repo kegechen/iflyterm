@@ -1592,9 +1592,9 @@ function buildCardLayout(ctx, payload, options, palette) {
           if (it.selected === false) continue;
           const indentPx = Math.min(3, it.indent || 0) * 16;
           const displayMarker = it.taskState === 'checked'
-            ? '☑'
+            ? '✓'
             : it.taskState === 'unchecked'
-              ? '☐'
+              ? '○'
               : (it.ordered ? it.marker : '•');
           const markerW = it.ordered ? Math.max(22, displayMarker.length * 8 + 6) : 16;
           const itemY = y;
@@ -2287,7 +2287,7 @@ export function openShareModal({
     + '</div>'
     + mobileTabsHtml
     + '<div class="share-secret-banner hidden" id="shareSecretBanner" role="alert">'
-    + '<span id="shareSecretText">⚠ 检测到可能含密钥/Token，建议先脱敏再分享</span>'
+    + '<span id="shareSecretText"><svg class="ui-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg> 检测到可能含密钥/Token，建议先脱敏再分享</span>'
     + '<button type="button" class="mini-btn share-redact-btn" id="btnShareRedact">一键全部脱敏</button>'
     + '</div>'
     + '<div class="share-studio-body" id="shareStudioBody" data-mobile-tab="preview" data-view="' + state.activeView + '">'
@@ -2457,7 +2457,7 @@ export function openShareModal({
     const secretCount = countSensitiveSecrets(activeTextForSecretScan(payload));
     secretBanner.classList.toggle('hidden', secretCount === 0);
     if (secretText && secretCount > 0) {
-      secretText.textContent = '⚠ 共发现 ' + secretCount + ' 处敏感凭据，建议先脱敏再分享';
+      secretText.innerHTML = '<svg class="ui-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg> 共发现 ' + secretCount + ' 处敏感凭据，建议先脱敏再分享';
     }
 
     const hasContent = payload.mode === 'session'
@@ -2593,9 +2593,9 @@ export function openShareModal({
           const checked = it.selected !== false;
           const indentPx = Math.min(3, it.indent || 0) * 16;
           const itemPrefix = it.taskState === 'checked'
-            ? '☑ '
+            ? '[x] '
             : it.taskState === 'unchecked'
-              ? '☐ '
+              ? '[ ] '
               : (it.ordered ? (it.marker + ' ') : '');
           return '<label class="share-block-list-item' + (checked ? '' : ' is-excluded') + '" style="padding-left:' + indentPx + 'px">'
             + '<input type="checkbox" data-blk-item="' + escapeHtml(blk.id) + ':' + itemIdx + '"' + (checked ? ' checked' : '') + '>'
@@ -2637,7 +2637,7 @@ export function openShareModal({
         : '';
 
       const statusChipsHtml = (secretCnt > 0
-        ? ('<span class="share-blk-badge warn">⚠ 敏感(' + secretCnt + ')</span>'
+        ? ('<span class="share-blk-badge warn"><svg class="ui-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg> 敏感(' + secretCnt + ')</span>'
           + '<button type="button" class="mini-btn share-blk-redact-btn" data-blk-redact="' + escapeHtml(blk.id) + '">脱敏此块</button>')
         : '')
         + (hasRedactedUndo

@@ -88,7 +88,7 @@ export function formatMessageBubbleClock(iso, nowMs = Date.now()) {
   return d.getFullYear() + '/' + md + ' ' + hm;
 }
 
-// Timestamp with seconds (HH:MM:SS or MM/DD HH:MM:SS) for diagnostic/audit views.
+// Timestamp with seconds (HH:MM:SS today, MM/DD HH:MM:SS same year, YYYY/MM/DD HH:MM:SS cross year).
 export function formatClockWithSeconds(ts, nowMs = Date.now()) {
   if (!ts) return '';
   const d = new Date(ts);
@@ -99,7 +99,11 @@ export function formatClockWithSeconds(ts, nowMs = Date.now()) {
   if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()) {
     return hms;
   }
-  return pad(d.getMonth() + 1) + '/' + pad(d.getDate()) + ' ' + hms;
+  const md = pad(d.getMonth() + 1) + '/' + pad(d.getDate());
+  if (d.getFullYear() === now.getFullYear()) {
+    return md + ' ' + hms;
+  }
+  return d.getFullYear() + '/' + md + ' ' + hms;
 }
 
 // Metric severity thresholds aligned to W1-E spec: <80% normal, 80-91.9% warn (amber), >=92% critical (red).
@@ -139,13 +143,18 @@ export function renderHostStatusPopoverHtml({
   metricsState = { status: 'idle', data: null, error: '', unsupported: false, fetchedAt: 0 },
   refreshCooldown = false
 } = {}) {
+  const normalizedConn = (connState === 'ok')
+    ? (isRemoteWeb ? 'relay' : 'direct')
+    : connState;
+  const isOnline = normalizedConn === 'direct' || normalizedConn === 'relay';
   const stateMap = {
-    ok: { cls: 'ok', title: '已连接', desc: isRemoteWeb ? '公网中转隧道在线' : '本机服务端在线运行' },
+    direct: { cls: 'direct', title: '已直连', desc: '本机服务端在线运行' },
+    relay: { cls: 'relay', title: '中转已连接', desc: '公网中转隧道在线' },
     connecting: { cls: 'connecting', title: '正在连接…', desc: '正在建立与主机的实时连接' },
     offline: { cls: 'offline', title: '主机离线', desc: isRemoteWeb ? '目标电脑暂时离线或网络中断' : '浏览器当前处于离线状态' },
     error: { cls: 'error', title: '连接异常', desc: host.lastError || '无法访问服务端接口，正在重试' }
   };
-  const st = stateMap[connState] || stateMap.error;
+  const st = stateMap[normalizedConn] || stateMap.error;
   const hostName = String(host.name || 'iFlyTerm');
   const osBadge = String((metricsState.data && metricsState.data.host_os) || host.os || 'PC').toUpperCase();
   const archStr = (metricsState.data && metricsState.data.arch) ? ('/' + String(metricsState.data.arch)) : '';
@@ -169,19 +178,22 @@ export function renderHostStatusPopoverHtml({
     + '</div>';
 
   // Layer 2: On-demand CPU & Memory dual meter card
+  const isLoadingMetrics = metricsState.status === 'loading';
+  const refreshIconHtml = isLoadingMetrics ? UI_SVG_RUN : UI_SVG_REFRESH;
   html += '<div class="host-pop-metrics">'
     + '<div class="host-pop-metrics-head">'
     + '<span class="host-pop-section-title">实时主机负载</span>'
-    + '<button type="button" class="host-pop-refresh-btn" data-host-pop="refresh-metrics"'
-    + (connState !== 'ok' || metricsState.status === 'loading' || refreshCooldown ? ' disabled' : '')
+    + '<button type="button" class="host-pop-refresh-btn' + (isLoadingMetrics ? ' is-loading' : '') + '" data-host-pop="refresh-metrics"'
+    + (!isOnline || isLoadingMetrics || refreshCooldown ? ' disabled' : '')
     + ' title="手动刷新主机 CPU 与内存指标">'
-    + UI_SVG_REFRESH + '<span>刷新</span></button>'
+    + refreshIconHtml + '<span>' + (isLoadingMetrics ? '获取中…' : '刷新') + '</span></button>'
     + '</div>';
 
-  if (connState !== 'ok') {
+  if (!isOnline) {
     html += '<div class="host-pop-metrics-muted">连接恢复后可按需查看 CPU 与内存使用率</div>';
-  } else if (metricsState.status === 'loading' && !metricsState.data) {
-    html += '<div class="host-pop-skel" aria-label="正在获取主机指标">'
+  } else if (isLoadingMetrics && !metricsState.data) {
+    html += '<div class="host-pop-skel" role="status" aria-live="polite">'
+      + '<div class="host-pop-loading-text">正在获取主机负载…</div>'
       + '<div class="host-pop-skel-row"><span class="host-pop-skel-bar w45"></span><span class="host-pop-skel-bar w25"></span></div>'
       + '<div class="host-pop-skel-track"></div>'
       + '<div class="host-pop-skel-row"><span class="host-pop-skel-bar w45"></span><span class="host-pop-skel-bar w35"></span></div>'
@@ -192,7 +204,7 @@ export function renderHostStatusPopoverHtml({
   } else if (metricsState.status === 'error' && !metricsState.data) {
     html += '<div class="host-pop-metrics-err">'
       + '<span>' + escapeHtml(metricsState.error || '指标获取失败') + '</span>'
-      + '<button type="button" class="mini-btn" data-host-pop="refresh-metrics">重试</button>'
+      + '<button type="button" class="mini-btn host-pop-retry-btn" data-host-pop="refresh-metrics">重试</button>'
       + '</div>';
   } else if (metricsState.data) {
     const m = metricsState.data;
@@ -221,7 +233,12 @@ export function renderHostStatusPopoverHtml({
       + '</div>'
       + '<div class="host-metric-track"><div class="host-metric-fill lvl-' + memLvl + '" style="width:' + memPct.toFixed(1) + '%"></div></div>'
       + '</div>';
-    if (uptimeStr || sampledStr) {
+    if (isLoadingMetrics) {
+      html += '<div class="host-metric-foot host-metric-refreshing" role="status" aria-live="polite">'
+        + '<span>正在刷新主机负载…</span>'
+        + (sampledStr ? '<span class="tabular">上次 ' + escapeHtml(sampledStr) + '</span>' : '')
+        + '</div>';
+    } else if (uptimeStr || sampledStr) {
       html += '<div class="host-metric-foot">'
         + '<span>' + escapeHtml(uptimeStr) + '</span>'
         + (sampledStr ? '<span class="tabular">采样 ' + escapeHtml(sampledStr) + '</span>' : '')
