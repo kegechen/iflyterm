@@ -565,7 +565,10 @@ class ChatFloatingNavDockHelper(
         recyclerView.post {
             if (disposed) return@post
             recyclerView.findViewHolderForAdapterPosition(jump.targetAdapterPos)?.itemView?.let { itemV ->
-                pulseUserBubbleView(itemV)
+                val bubbleTarget = itemV.findViewById<View>(R.id.boxUserBubble)
+                    ?.takeIf { it.visibility == View.VISIBLE }
+                    ?: itemV
+                pulseUserBubbleView(bubbleTarget)
             }
             refreshVisibilityAndBounds()
         }

@@ -213,6 +213,13 @@ class ChatActivity : AppCompatActivity() {
     private var monitorPulseAnim: ObjectAnimator? = null
     private var lastMonitorActiveCount: Int = -1
     private var currentTeamInfo: SessionTeamInfo? = null
+    private var floatingNavDock: ChatFloatingNavDockHelper? = null
+    private var cachedProtoCtxHostId: String = ""
+    private var cachedProtoCtxActiveCid: String = ""
+    private var cachedProtoCtxSelfAlias: String = ""
+    private var cachedProtoCtxPayloadRef: io.qzz.ifly.agychat.data.ConversationsPayload? = null
+    private var cachedProtoCtxTeamRef: SessionTeamInfo? = null
+    private var cachedProtoCtxValue: AgentProtocolParseContext? = null
     private var isResumingConversation: Boolean = false
     private data class ResumeCwdProbeEntry(
         val exists: Boolean,
@@ -614,7 +621,8 @@ class ChatActivity : AppCompatActivity() {
             onCopyLocalPath = { ref -> copyLocalPathRef(ref) },
             onUserLongPress = { item -> showUserMessageMenu(item) },
             onOptimisticClick = { opt -> handleOptimisticTap(opt) },
-            onLoadMoreClick = { loadOlderMessages() }
+            onLoadMoreClick = { loadOlderMessages() },
+            protocolParseContextProvider = { buildAgentProtocolParseContext() }
         ).apply {
             onTogglePlanSteps = {
                 if (!isFinishing && !isDestroyed && ::warmSession.isInitialized) {
@@ -631,6 +639,28 @@ class ChatActivity : AppCompatActivity() {
         binding.rvMessages.adapter = adapter
         binding.rvMessages.itemAnimator = null
 
+        floatingNavDock = ChatFloatingNavDockHelper(
+            context = this,
+            hostFrame = binding.frameChatMessages,
+            recyclerView = binding.rvMessages,
+            prefs = AgyChatApp.instance.prefs,
+            lifecycleOwner = this,
+            onScrollToBottom = { scrollToBottom() },
+            onUserJumpRequested = { _, ordinal, total ->
+                if (ordinal < total) {
+                    userScrolledUp = true
+                }
+                binding.rvMessages.post {
+                    if (!isFinishing && !isDestroyed) {
+                        userScrolledUp = binding.rvMessages.canScrollVertically(1)
+                    }
+                }
+            }
+        )
+        adapter.onRealUserPositionsChanged = { positions ->
+            floatingNavDock?.updateRealUserMessagePositions(positions)
+        }
+
         binding.rvMessages.addOnScrollListener(object : RecyclerView.OnScrollListener() {
             override fun onScrollStateChanged(rv: RecyclerView, newState: Int) {
                 if (newState == RecyclerView.SCROLL_STATE_DRAGGING) {
@@ -641,24 +671,11 @@ class ChatActivity : AppCompatActivity() {
                         hideKeyboard()
                     }
                 }
-                val canScrollDown = rv.canScrollVertically(1)
-                if (canScrollDown) {
-                    showScrollBottomFab(armFade = newState == RecyclerView.SCROLL_STATE_IDLE)
-                } else {
-                    hideScrollBottomFab()
-                }
             }
 
             override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
                 val canScrollDown = rv.canScrollVertically(1)
                 userScrolledUp = canScrollDown
-                if (canScrollDown) {
-                    if (dy != 0 || binding.btnScrollBottom.visibility != View.VISIBLE) {
-                        showScrollBottomFab(armFade = rv.scrollState == RecyclerView.SCROLL_STATE_IDLE)
-                    }
-                } else {
-                    hideScrollBottomFab()
-                }
 
                 if (dy < 0 && hasMoreHistory && !isLoadingMore && firstLoadDone) {
                     val firstVisible = lm.findFirstVisibleItemPosition()
@@ -709,7 +726,6 @@ class ChatActivity : AppCompatActivity() {
         }
         refreshFedHostsForChat()
         binding.btnChatStateRetry.setOnClickListener { retryInitialChatLoad() }
-        binding.btnScrollBottom.setOnClickListener { scrollToBottom() }
         if (!warmSession.initialized) {
             updateChatStateOverlay()
         }
@@ -1673,6 +1689,7 @@ class ChatActivity : AppCompatActivity() {
                 warmSession.expandedToolIds.add(loc.collapsedToolGroupKey)
                 adapter.notifyItemChanged(targetPos)
             }
+            adapter.expandProtocolAtAdapterPosition(targetPos)
             val q = binding.etChatSearch.text?.toString().orEmpty().trim()
             if (q.isNotEmpty() && binding.barChatSearch.visibility == View.VISIBLE) {
                 chatSearchMatches = adapter.findMatchingAdapterPositions(q)
@@ -1689,7 +1706,7 @@ class ChatActivity : AppCompatActivity() {
                 }
             }
             userScrolledUp = true
-            showScrollBottomFab(armFade = true)
+            refreshFloatingNavDock()
             // Post scroll after ToolGroup expansion layout pass to prevent offset drift.
             binding.rvMessages.post {
                 if (isFinishing || isDestroyed) return@post
@@ -1864,15 +1881,26 @@ class ChatActivity : AppCompatActivity() {
         if (chatSearchIndex !in chatSearchMatches.indices) return
         val targetPos = chatSearchMatches[chatSearchIndex]
         binding.tvChatSearchCount.text = "${chatSearchIndex + 1}/${chatSearchMatches.size}"
-        val lm = binding.rvMessages.layoutManager as? LinearLayoutManager ?: return
+        val expandedProto = adapter.expandProtocolAtAdapterPosition(targetPos)
         val topOffset = (48 * resources.displayMetrics.density).toInt()
-        lm.scrollToPositionWithOffset(targetPos, topOffset)
-        binding.rvMessages.post {
-            val vh = binding.rvMessages.findViewHolderForAdapterPosition(targetPos)
-            val v = vh?.itemView ?: return@post
-            v.animate().cancel()
-            v.alpha = 0.45f
-            v.animate().alpha(1f).setDuration(380L).start()
+        val scrollAndPulse = {
+            if (!isFinishing && !isDestroyed) {
+                val lm = binding.rvMessages.layoutManager as? LinearLayoutManager
+                lm?.scrollToPositionWithOffset(targetPos, topOffset)
+                binding.rvMessages.post {
+                    if (isFinishing || isDestroyed) return@post
+                    val vh = binding.rvMessages.findViewHolderForAdapterPosition(targetPos)
+                    val v = vh?.itemView ?: return@post
+                    v.animate().cancel()
+                    v.alpha = 0.45f
+                    v.animate().alpha(1f).setDuration(380L).start()
+                }
+            }
+        }
+        if (expandedProto) {
+            binding.rvMessages.post { scrollAndPulse() }
+        } else {
+            scrollAndPulse()
         }
     }
 
@@ -4639,7 +4667,8 @@ class ChatActivity : AppCompatActivity() {
         stateReason = nextSession.stateReason
         stateSeq = nextSession.stateSeq
         hasMoreHistory = nextSession.hasMore
-        hideScrollBottomFab()
+        floatingNavDock?.updateRealUserMessagePositions(emptyList())
+        refreshFloatingNavDock()
         lastQueueRenderKey = ""
         slashDismissedText = ""
         lastSlashRenderKey = ""
@@ -4738,11 +4767,8 @@ class ChatActivity : AppCompatActivity() {
         activeAliasSheet = null
         runCatching { activeBtwSheet?.dismiss() }
         activeBtwSheet = null
-        if (::binding.isInitialized) {
-            binding.btnScrollBottom.removeCallbacks(fadeScrollBottomFabRunnable)
-            binding.btnScrollBottom.animate().cancel()
-        }
-        scrollBottomFabTargetAlpha = 0f
+        floatingNavDock?.destroy()
+        floatingNavDock = null
         pendingOpenMentionSheet = false
         slashCatalogJob?.cancel()
         mentionTabsFetchJob?.cancel()
@@ -5326,7 +5352,7 @@ class ChatActivity : AppCompatActivity() {
                 val lm = binding.rvMessages.layoutManager as LinearLayoutManager
                 lm.scrollToPositionWithOffset(warmSession.savedFirstPos, warmSession.savedTopOffset)
                 userScrolledUp = true
-                showScrollBottomFab(armFade = true)
+                refreshFloatingNavDock()
             } else if (shouldAutoScroll) {
                 scrollToBottom()
             }
@@ -6377,7 +6403,8 @@ class ChatActivity : AppCompatActivity() {
         stateReason = nextSession.stateReason
         stateSeq = nextSession.stateSeq
         hasMoreHistory = nextSession.hasMore
-        hideScrollBottomFab()
+        floatingNavDock?.updateRealUserMessagePositions(emptyList())
+        refreshFloatingNavDock()
         lastQueueRenderKey = ""
         slashDismissedText = ""
         lastSlashRenderKey = ""
@@ -7563,51 +7590,72 @@ class ChatActivity : AppCompatActivity() {
         scrollToBottom()
     }
 
-    private var scrollBottomFabTargetAlpha = 0f
-
-    private val fadeScrollBottomFabRunnable = Runnable {
-        if (!isFinishing && !isDestroyed && ::binding.isInitialized &&
-            binding.btnScrollBottom.visibility == View.VISIBLE
+    private fun buildAgentProtocolParseContext(): AgentProtocolParseContext {
+        val activeCid = if (activeSessionKind == "main") {
+            conversationId.ifBlank { rootConversationId }
+        } else {
+            conversationId
+        }
+        val cached = ChatSessionStore.getCachedConversations(boundHostId)
+        val teamInfo = currentTeamInfo
+        val selfAlias = resolveCurrentSessionAlias()
+        val existing = cachedProtoCtxValue
+        if (existing != null &&
+            cachedProtoCtxHostId == boundHostId &&
+            cachedProtoCtxActiveCid == activeCid &&
+            cachedProtoCtxSelfAlias == selfAlias &&
+            cachedProtoCtxPayloadRef === cached &&
+            cachedProtoCtxTeamRef === teamInfo
         ) {
-            scrollBottomFabTargetAlpha = 0.28f
-            binding.btnScrollBottom.animate()
-                .alpha(0.28f)
-                .setDuration(400L)
-                .start()
+            return existing
+        }
+        val selfShort = AgentProtocolParser.normalizeShortCode(UiFormatHelper.shortSessionCode(activeCid))
+        val aliasMap = LinkedHashMap<String, String>()
+        if (cached != null) {
+            for (t in cached.tabs) {
+                val al = t.alias.trim()
+                if (al.isNotEmpty() && t.conversationId.isNotBlank()) {
+                    val code = AgentProtocolParser.normalizeShortCode(UiFormatHelper.shortSessionCode(t.conversationId))
+                    if (code.isNotEmpty()) aliasMap[code] = al
+                }
+            }
+            for (c in cached.conversations) {
+                val al = c.alias.trim()
+                if (al.isNotEmpty() && c.conversationId.isNotBlank()) {
+                    val code = AgentProtocolParser.normalizeShortCode(UiFormatHelper.shortSessionCode(c.conversationId))
+                    if (code.isNotEmpty() && !aliasMap.containsKey(code)) aliasMap[code] = al
+                }
+            }
+        }
+        teamInfo?.members?.forEach { m ->
+            val al = m.alias.trim()
+            val code = AgentProtocolParser.normalizeShortCode(
+                m.shortId.ifBlank { UiFormatHelper.shortSessionCode(m.conversationId) }
+            )
+            if (al.isNotEmpty() && code.isNotEmpty()) {
+                aliasMap[code] = al
+            }
+        }
+        if (selfShort.isNotEmpty() && selfAlias.isNotEmpty()) {
+            aliasMap[selfShort] = selfAlias
+        }
+        return AgentProtocolParseContext(selfShortCode = selfShort, aliasMap = aliasMap).also {
+            cachedProtoCtxHostId = boundHostId
+            cachedProtoCtxActiveCid = activeCid
+            cachedProtoCtxSelfAlias = selfAlias
+            cachedProtoCtxPayloadRef = cached
+            cachedProtoCtxTeamRef = teamInfo
+            cachedProtoCtxValue = it
         }
     }
 
-    private fun showScrollBottomFab(armFade: Boolean = true) {
+    private fun refreshFloatingNavDock() {
         if (!::binding.isInitialized) return
-        val btn = binding.btnScrollBottom
-        btn.removeCallbacks(fadeScrollBottomFabRunnable)
-        val wasHidden = btn.visibility != View.VISIBLE
-        if (wasHidden) {
-            btn.animate().cancel()
-            btn.alpha = 0f
-            btn.visibility = View.VISIBLE
-            scrollBottomFabTargetAlpha = 0f
+        binding.rvMessages.post {
+            if (!isFinishing && !isDestroyed) {
+                floatingNavDock?.refreshVisibilityAndBounds()
+            }
         }
-        // Only start the brighten animation when not already targeting 1f so continuous
-        // 60/120Hz onScrolled frames never cancel and stall an in-flight fade-in.
-        if (scrollBottomFabTargetAlpha != 1f) {
-            scrollBottomFabTargetAlpha = 1f
-            btn.animate().cancel()
-            btn.animate().alpha(1f).setDuration(140L).start()
-        }
-        if (armFade) {
-            btn.postDelayed(fadeScrollBottomFabRunnable, 1800L)
-        }
-    }
-
-    private fun hideScrollBottomFab() {
-        if (!::binding.isInitialized) return
-        val btn = binding.btnScrollBottom
-        btn.removeCallbacks(fadeScrollBottomFabRunnable)
-        btn.animate().cancel()
-        scrollBottomFabTargetAlpha = 0f
-        btn.alpha = 1f
-        btn.visibility = View.GONE
     }
 
     private fun scrollToBottom() {
@@ -7615,7 +7663,7 @@ class ChatActivity : AppCompatActivity() {
         if (count > 0) {
             binding.rvMessages.scrollToPosition(count - 1)
             userScrolledUp = false
-            hideScrollBottomFab()
+            refreshFloatingNavDock()
         }
     }
 
@@ -9057,7 +9105,8 @@ class ChatMessageAdapter(
     private val onCopyLocalPath: (LocalPathRef) -> Unit,
     private val onUserLongPress: (AgyChatItem) -> Unit,
     private val onOptimisticClick: (OptimisticPrompt) -> Unit,
-    private val onLoadMoreClick: () -> Unit
+    private val onLoadMoreClick: () -> Unit,
+    private val protocolParseContextProvider: () -> AgentProtocolParseContext = { AgentProtocolParseContext() }
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
     private var canQuote: Boolean = false
@@ -9147,6 +9196,8 @@ class ChatMessageAdapter(
     ) {
         expandedToolIds = toolIds
         expandedThinkingIds = thinkingIds
+        expandedProtocolIds.clear()
+        seqCardStates.clear()
     }
 
     private sealed class DisplayRow {
@@ -9172,6 +9223,82 @@ class ChatMessageAdapter(
     private var planSteps: List<AgyPlanStep> = emptyList()
     private var planStepsCollapsed: Boolean = false
     var onTogglePlanSteps: (() -> Unit)? = null
+    var onRealUserPositionsChanged: ((List<Int>) -> Unit)? = null
+
+    private val expandedProtocolIds = LinkedHashMap<String, Boolean>(64, 0.75f, true)
+
+    private fun setProtocolExpanded(key: String, expanded: Boolean) {
+        if (expanded) {
+            if (expandedProtocolIds.size >= 200 && !expandedProtocolIds.containsKey(key)) {
+                expandedProtocolIds.keys.firstOrNull()?.let { expandedProtocolIds.remove(it) }
+            }
+            expandedProtocolIds[key] = true
+        } else {
+            expandedProtocolIds.remove(key)
+        }
+    }
+
+    private fun parseProtocolItem(item: AgyChatItem, ctx: AgentProtocolParseContext): ParsedAgentProtocolMessage? {
+        if (!item.role.equals("user", ignoreCase = true)) return null
+        val q = ChatQuoteHelper.extractAll(item.content)
+        val inboundFed = FedUiHelper.parseInboundFedMessage(q.bodyText)
+        val input = AgentProtocolMessageInput(
+            role = item.role,
+            text = q.bodyText,
+            isVoice = q.isVoice,
+            hasImages = q.imagePaths.isNotEmpty() || q.localPaths.isNotEmpty(),
+            hasQuote = q.quote != null || inboundFed != null
+        )
+        return AgentProtocolParser.parse(input, ctx)
+    }
+
+    fun computeRealUserAdapterPositions(): List<Int> {
+        val out = ArrayList<Int>()
+        val ctx = protocolParseContextProvider()
+        val headerOffset = if (showHeader) 1 else 0
+        for (i in displayRows.indices) {
+            val row = displayRows[i]
+            if (row is DisplayRow.Single && row.item.role == "user") {
+                if (parseProtocolItem(row.item, ctx) == null) {
+                    out.add(headerOffset + i)
+                }
+            }
+        }
+        val optOffset = headerOffset + displayRows.size
+        for (j in optimistic.indices) {
+            val opt = optimistic[j]
+            val q = ChatQuoteHelper.extractAll(opt.text)
+            val input = AgentProtocolMessageInput(
+                role = "user",
+                text = q.bodyText,
+                isVoice = q.isVoice,
+                hasImages = q.imagePaths.isNotEmpty() || q.localPaths.isNotEmpty(),
+                hasQuote = q.quote != null || FedUiHelper.parseInboundFedMessage(q.bodyText) != null
+            )
+            if (AgentProtocolParser.parse(input, ctx) == null) {
+                out.add(optOffset + j)
+            }
+        }
+        return out
+    }
+
+    private fun notifyRealUserPositions() {
+        onRealUserPositionsChanged?.invoke(computeRealUserAdapterPositions())
+    }
+
+    fun expandProtocolAtAdapterPosition(adapterPos: Int): Boolean {
+        val rowIdx = adapterPos - (if (showHeader) 1 else 0)
+        if (rowIdx !in displayRows.indices) return false
+        val row = displayRows[rowIdx] as? DisplayRow.Single ?: return false
+        val item = row.item
+        val ctx = protocolParseContextProvider()
+        if (parseProtocolItem(item, ctx) == null) return false
+        val protoKey = "${item.id}:${item.content.hashCode()}"
+        if (expandedProtocolIds[protoKey] == true) return false
+        setProtocolExpanded(protoKey, true)
+        notifyItemChanged(adapterPos)
+        return true
+    }
 
     fun updatePlanSteps(
         newPlanSteps: List<AgyPlanStep>,
@@ -9343,6 +9470,9 @@ class ChatMessageAdapter(
             hadHeader && !showHeader -> notifyItemRemoved(0)
             hadHeader && showHeader -> notifyItemChanged(0)
         }
+        if (hadHeader != showHeader) {
+            notifyRealUserPositions()
+        }
     }
 
     fun replaceAll(
@@ -9366,6 +9496,7 @@ class ChatMessageAdapter(
         planSteps = newPlanSteps
         planStepsCollapsed = newPlanStepsCollapsed
         notifyDataSetChanged()
+        notifyRealUserPositions()
     }
 
     fun prependOlder(older: List<AgyChatItem>, hasMore: Boolean): Int {
@@ -9391,6 +9522,7 @@ class ChatMessageAdapter(
         }
         val headerOffset = if (willHaveHeader) 1 else 0
         dispatchDisplayRowDiff(oldRows, newRows, headerOffset)
+        notifyRealUserPositions()
         return (newRows.size - oldRows.size).coerceAtLeast(0)
     }
 
@@ -9459,6 +9591,9 @@ class ChatMessageAdapter(
         } else if (stepsChanged && showTypingFooter) {
             val pos = (if (showHeader) 1 else 0) + displayRows.size + optimistic.size
             notifyItemChanged(pos)
+        }
+        if (changed || optChanged) {
+            notifyRealUserPositions()
         }
     }
 
@@ -9714,16 +9849,25 @@ class ChatMessageAdapter(
                 is DisplayRow.Single -> {
                     val item = row.item
                     when (holder) {
-                        is UserVH -> holder.bindReal(
-                            item = item,
-                            scope = scope,
-                            hostTag = hostTagProvider(),
-                            onPreviewImage = onPreviewImage,
-                            onOpenUrl = onOpenUrl,
-                            onJumpToQuoteSeq = onJumpToQuoteSeq,
-                            onCopyLocalPath = onCopyLocalPath,
-                            onUserLongPress = onUserLongPress
-                        )
+                        is UserVH -> {
+                            val protoCtx = protocolParseContextProvider()
+                            val protoMsg = parseProtocolItem(item, protoCtx)
+                            val protoKey = "${item.id}:${item.content.hashCode()}"
+                            holder.bindReal(
+                                item = item,
+                                scope = scope,
+                                hostTag = hostTagProvider(),
+                                protocolMessage = protoMsg,
+                                protocolExpanded = protoMsg != null && expandedProtocolIds[protoKey] == true,
+                                onProtocolToggleExpanded = { exp -> setProtocolExpanded(protoKey, exp) },
+                                onCopyRawText = onCopyText,
+                                onPreviewImage = onPreviewImage,
+                                onOpenUrl = onOpenUrl,
+                                onJumpToQuoteSeq = onJumpToQuoteSeq,
+                                onCopyLocalPath = onCopyLocalPath,
+                                onUserLongPress = onUserLongPress
+                            )
+                        }
                         is AssistantVH -> holder.bind(
                             item = item,
                             markwon = markwon,
@@ -9896,8 +10040,14 @@ class ChatMessageAdapter(
     class TimeDividerVH(view: View, val tv: TextView) : RecyclerView.ViewHolder(view)
 
     class UserVH(private val b: ItemChatUserBinding) : RecyclerView.ViewHolder(b.root) {
+        private companion object {
+            val PROTO_PATH_LINE_SUFFIX_RE = Regex(":\\d+(?:-\\d+)?$")
+            val PROTO_WIN_ABS_PATH_RE = Regex("^[A-Za-z]:[/\\\\].+")
+        }
+
         private var boundImageKey: String = ""
         private var allImagesLoaded: Boolean = false
+        private var boundProtocolKey: String = ""
 
         private fun bindImageStrip(
             imagePaths: List<String>,
@@ -10053,12 +10203,80 @@ class ChatMessageAdapter(
             item: AgyChatItem,
             scope: CoroutineScope,
             hostTag: HostTag,
+            protocolMessage: ParsedAgentProtocolMessage? = null,
+            protocolExpanded: Boolean = false,
+            onProtocolToggleExpanded: ((Boolean) -> Unit)? = null,
+            onCopyRawText: ((String) -> Unit)? = null,
             onPreviewImage: (String, List<String>) -> Unit,
             onOpenUrl: (String) -> Unit,
             onJumpToQuoteSeq: (Long) -> Unit,
             onCopyLocalPath: (LocalPathRef) -> Unit,
             onUserLongPress: (AgyChatItem) -> Unit
         ) {
+            if (protocolMessage != null) {
+                val ctx = b.root.context
+                val isDark = ThemeHelper.isNightMode(ctx)
+                b.llUserBubbleGroup.visibility = View.GONE
+                b.boxUserProtocolCard.visibility = View.VISIBLE
+                val renderKey = "${item.id}:${item.content.hashCode()}:${protocolMessage.title}:${protocolMessage.badgeLabel}:$isDark:$protocolExpanded"
+                if (boundProtocolKey != renderKey || b.boxUserProtocolCard.childCount == 0) {
+                    boundProtocolKey = renderKey
+                    b.boxUserProtocolCard.removeAllViews()
+                    val cardView = AgentProtocolCardViewHelper.createProtocolCardView(
+                        context = ctx,
+                        parsed = protocolMessage,
+                        initiallyExpanded = protocolExpanded,
+                        onToggleExpanded = { exp ->
+                            boundProtocolKey = "${item.id}:${item.content.hashCode()}:${protocolMessage.title}:${protocolMessage.badgeLabel}:$isDark:$exp"
+                            onProtocolToggleExpanded?.invoke(exp)
+                        },
+                        onPathClick = { path ->
+                            val trimmedPath = path.trim()
+                            val cleanPath = PROTO_PATH_LINE_SUFFIX_RE.replace(trimmedPath, "")
+                            val isAbsolute = cleanPath.startsWith("file://", ignoreCase = true) ||
+                                PROTO_WIN_ABS_PATH_RE.matches(cleanPath) ||
+                                (cleanPath.startsWith("/") && !cleanPath.startsWith("//"))
+                            if (isAbsolute) {
+                                onOpenUrl(cleanPath)
+                            } else {
+                                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("File Path", trimmedPath))
+                                Toast.makeText(ctx, "已复制路径", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        onCopyRaw = { raw ->
+                            if (onCopyRawText != null) onCopyRawText(item.content)
+                            else {
+                                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("Agent Protocol", raw))
+                                Toast.makeText(ctx, "已复制原始协议文本", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    )
+                    val longClick = View.OnLongClickListener {
+                        onUserLongPress(item)
+                        true
+                    }
+                    cardView.setOnLongClickListener(longClick)
+                    (cardView as? ViewGroup)?.getChildAt(0)?.setOnLongClickListener(longClick)
+                    b.boxUserProtocolCard.addView(
+                        cardView,
+                        FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        )
+                    )
+                }
+                return
+            }
+
+            if (boundProtocolKey.isNotEmpty() || b.boxUserProtocolCard.childCount > 0) {
+                boundProtocolKey = ""
+                b.boxUserProtocolCard.removeAllViews()
+            }
+            b.boxUserProtocolCard.visibility = View.GONE
+            b.llUserBubbleGroup.visibility = View.VISIBLE
+
             val parsed = ChatQuoteHelper.extractAll(item.content)
             bindImageStrip(parsed.imagePaths, scope, hostTag, onPreviewImage)
             val rawCleanText = parsed.bodyText
@@ -10154,6 +10372,12 @@ class ChatMessageAdapter(
             onCopyLocalPath: (LocalPathRef) -> Unit,
             onOptimisticClick: (OptimisticPrompt) -> Unit
         ) {
+            if (boundProtocolKey.isNotEmpty() || b.boxUserProtocolCard.childCount > 0) {
+                boundProtocolKey = ""
+                b.boxUserProtocolCard.removeAllViews()
+            }
+            b.boxUserProtocolCard.visibility = View.GONE
+            b.llUserBubbleGroup.visibility = View.VISIBLE
             b.llUserFedHeader.visibility = View.GONE
             val parsed = ChatQuoteHelper.extractAll(opt.text)
             bindImageStrip(parsed.imagePaths, scope, hostTag, onPreviewImage)
