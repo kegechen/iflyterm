@@ -6,6 +6,7 @@ import android.content.ClipData
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -16,17 +17,21 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -36,10 +41,15 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
+import androidx.recyclerview.widget.DiffUtil
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
+import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
 import com.google.zxing.BarcodeFormat
@@ -111,7 +121,7 @@ object MessageShareHelper {
     )
     private val SENTENCE_SPLIT_RE = Regex("""(?<=[。！？!?；;])\s*|(?<=\.)\s+(?=[A-Z\u4E00-\u9FFF])""")
     private val SENSITIVE_SECRET_RE = Regex(
-        """-----BEGIN [^\r\n]*PRIVATE KEY-----|(?i)\bBearer\s+(?!\[已脱敏\])[A-Za-z0-9._~+/=-]{6,}|\bsk-(?!\[已脱敏\])[A-Za-z0-9_-]{8,}|\bghp_(?!\[已脱敏\])[A-Za-z0-9]{8,}|\bgho_(?!\[已脱敏\])[A-Za-z0-9]{8,}|\bgithub_pat_(?!\[已脱敏\])[A-Za-z0-9_]{8,}|\bAIza(?!\[已脱敏\])[0-9A-Za-z_-]{20,}|\bxox[baprs]-(?!\[已脱敏\])[0-9A-Za-z-]{10,}|\bAKIA[0-9A-Z]{16}\b|(?i)\b(?:password|passwd|token|api_?key|secret)['"]?\s*[:=]\s*['"]?(?!\[已脱敏\])[^\s'",;}]{4,}['"]?"""
+        """-----BEGIN [^\r\n]*PRIVATE KEY-----|(?i)\bBearer\s+(?!\[已脱敏\])[A-Za-z0-9._~+/=-]{6,}|\bsk-(?!\[已脱敏\])[A-Za-z0-9_-]{8,}|\bghp_(?!\[已脱敏\])[A-Za-z0-9]{8,}|\bgho_(?!\[已脱敏\])[A-Za-z0-9]{8,}|\bgithub_pat_(?!\[已脱敏\])[A-Za-z0-9_]{8,}|\bAIza(?!\[已脱敏\])[0-9A-Za-z_-]{20,}|\bxox[baprs]-(?!\[已脱敏\])[0-9A-Za-z-]{10,}|\bAKIA[0-9A-Z]{16}\b|(?i)\b(?:password|passwd|token|api[_-]?key|secret)['"]?\s*[:=]\s*['"]?(?!\[已脱敏\])[^\s'",;}]{4,}['"]?"""
     )
     private val REDACT_PEM_BLOCK_RE = Regex("""-----BEGIN [^\r\n]*PRIVATE KEY-----[\s\S]*?-----END [^\r\n]*PRIVATE KEY-----""")
     private val REDACT_PEM_HEAD_RE = Regex("""-----BEGIN [^\r\n]*PRIVATE KEY-----""")
@@ -123,7 +133,7 @@ object MessageShareHelper {
     private val REDACT_AIZA_RE = Regex("""\bAIza(?!\[已脱敏\])[0-9A-Za-z_-]{20,}""")
     private val REDACT_XOX_RE = Regex("""\b(xox[baprs]-)(?!\[已脱敏\])[0-9A-Za-z-]{10,}""")
     private val REDACT_AKIA_RE = Regex("""\bAKIA[0-9A-Z]{16}\b""")
-    private val REDACT_KV_RE = Regex("""(?i)(\b(?:password|passwd|token|api_?key|secret)['"]?\s*[:=]\s*['"]?)(?!\[已脱敏\])[^\s'",;}]{4,}(['"]?)""")
+    private val REDACT_KV_RE = Regex("""(?i)(\b(?:password|passwd|token|api[_-]?key|secret)['"]?\s*[:=]\s*['"]?)(?!\[已脱敏\])[^\s'",;}]{4,}(['"]?)""")
 
     fun redactSensitiveText(text: String): String {
         if (text.isEmpty()) return text
@@ -168,14 +178,6 @@ object MessageShareHelper {
         val originalChars: Int,
         val digestChars: Int,
         val wasCompacted: Boolean
-    )
-
-    private data class SelectableBlock(
-        val id: Int,
-        val kindLabel: String,
-        val preview: String,
-        val markdown: String,
-        val isKeyPoint: Boolean
     )
 
     private data class ShareOptions(
@@ -286,10 +288,13 @@ object MessageShareHelper {
     fun showShareSheet(
         activity: Activity,
         scope: CoroutineScope,
-        payload: SharePayload
+        payload: SharePayload,
+        initialCustomMarkdown: String? = null,
+        isSelection: Boolean = false
     ) {
         if (activity.isFinishing || activity.isDestroyed) return
-        val cleanAnswer = payload.answerMarkdown.trim()
+        val initialSelection = initialCustomMarkdown?.trim().orEmpty()
+        val cleanAnswer = payload.answerMarkdown.trim().ifEmpty { initialSelection }
         if (cleanAnswer.isEmpty()) {
             Toast.makeText(activity, "当前消息暂无可分享正文", Toast.LENGTH_SHORT).show()
             return
@@ -301,6 +306,8 @@ object MessageShareHelper {
             provider = payload.provider.trim(),
             timestampLabel = payload.timestampLabel.trim()
         )
+        val hasInitialSelection = isSelection && initialSelection.isNotEmpty()
+        var selectionBannerActive = hasInitialSelection
 
         val prefs = AgyChatApp.instance.prefs
         val defaultTheme = when (prefs.getString(PREF_KEY_CARD_THEME, "")) {
@@ -321,11 +328,14 @@ object MessageShareHelper {
         )
         val options = ShareOptions(
             theme = defaultTheme,
-            includeQuestion = hasQuestion && prefs.getBoolean(PREF_KEY_INCLUDE_QUESTION, false),
+            // Selection shares default to NOT attaching the preceding user question so the card
+            // stays focused on the selected excerpt; user can still opt in via the chip.
+            includeQuestion = !hasInitialSelection && hasQuestion && prefs.getBoolean(PREF_KEY_INCLUDE_QUESTION, false),
             showHeader = prefs.getBoolean(PREF_KEY_SHOW_HEADER, true),
             showTitle = hasTitle && prefs.getBoolean(PREF_KEY_SHOW_TITLE, true),
             showFooter = prefs.getBoolean(PREF_KEY_SHOW_FOOTER, true),
-            contentMode = ContentMode.FULL,
+            contentMode = if (hasInitialSelection) ContentMode.CUSTOM else ContentMode.FULL,
+            customMarkdown = if (hasInitialSelection) initialSelection else "",
             digestNote = ""
         )
 
@@ -348,8 +358,53 @@ object MessageShareHelper {
             ThemeHelper.createSheetHeader(
                 activity,
                 "分享消息卡片",
-                "生成高清长图（带官网二维码）或纯文本"
+                if (hasInitialSelection) "已载入选中片段 · 可视选块或生成高清长图" else "生成高清长图（带官网二维码）或纯文本"
             )
+        )
+
+        // Selection context strip ("已载入选中片段 · 恢复整条回复")
+        val selectionBanner = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable().apply {
+                setColor(ContextCompat.getColor(activity, R.color.bg_option_selected))
+                cornerRadius = 11f * dp
+                setStroke(
+                    (1 * dp).toInt().coerceAtLeast(1),
+                    ContextCompat.getColor(activity, R.color.border_alias_chip)
+                )
+            }
+            setPadding((11 * dp).toInt(), (7 * dp).toInt(), (10 * dp).toInt(), (7 * dp).toInt())
+            visibility = if (selectionBannerActive && normalized.answerMarkdown != initialSelection) View.VISIBLE else View.GONE
+        }
+        val tvSelectionBanner = TextView(activity).apply {
+            text = "已载入选中片段 · 共 ${initialSelection.length} 字"
+            textSize = 12f
+            setTextColor(ContextCompat.getColor(activity, R.color.accent_blue_text))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val btnRestoreFullReply = TextView(activity).apply {
+            text = "恢复整条回复"
+            textSize = 12f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(ContextCompat.getColor(activity, R.color.accent_blue_text))
+            setPadding((8 * dp).toInt(), (4 * dp).toInt(), (6 * dp).toInt(), (4 * dp).toInt())
+            isClickable = true
+            isFocusable = true
+        }
+        selectionBanner.addView(
+            tvSelectionBanner,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = (6 * dp).toInt()
+            }
+        )
+        selectionBanner.addView(btnRestoreFullReply)
+        root.addView(
+            selectionBanner,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = (8 * dp).toInt()
+            }
         )
 
         // Amber sensitive-credential warning banner (shown only when background regex scan hits)
@@ -535,7 +590,7 @@ object MessageShareHelper {
         var initJob: Job? = null
         var previewJob: Job? = null
         var exportJob: Job? = null
-        var excerptSelectedIds: MutableSet<Int>? = null
+        var savedEditorBlocks: MutableList<ShareBlock>? = null
         var activeExcerptSheet: BottomSheetDialog? = null
 
         fun updateChipStyles() {
@@ -620,36 +675,53 @@ object MessageShareHelper {
             }
         }
 
-        fun openExcerptEditor(openInFreeEditTab: Boolean) {
+        fun openExcerptEditor(openInSourceTab: Boolean) {
             if (!isReady || isExporting || sheetDismissed || openingExcerptSheet || activeExcerptSheet?.isShowing == true) {
                 return
             }
             openingExcerptSheet = true
             val fromDigest = options.contentMode == ContentMode.DIGEST
-            val isCustomFreeText = options.contentMode == ContentMode.CUSTOM && excerptSelectedIds == null
-            val currentMd = resolveActivePayload().answerMarkdown
+            val activeMd = resolveActivePayload().answerMarkdown
+            val cachedBlocks = savedEditorBlocks
             scope.launch {
                 try {
-                    val blocks = withContext(Dispatchers.Default) {
-                        parseSelectableBlocks(normalized.answerMarkdown)
+                    val blocksForEditor = withContext(Dispatchers.Default) {
+                        if (cachedBlocks != null) {
+                            cloneShareBlocks(cachedBlocks)
+                        } else {
+                            val sourceForBlocks = when {
+                                selectionBannerActive -> options.customMarkdown.ifBlank { activeMd }
+                                fromDigest -> normalized.answerMarkdown
+                                options.contentMode == ContentMode.CUSTOM -> options.customMarkdown.ifBlank { normalized.answerMarkdown }
+                                else -> normalized.answerMarkdown
+                            }
+                            val parsed = parseMarkdownBlocks(sourceForBlocks)
+                            if (fromDigest && parsed.size > 1) {
+                                val hasAnyKey = parsed.any { it.isKeyPoint }
+                                if (hasAnyKey) {
+                                    parsed.forEach { blk -> blk.setBlockSelected(blk.isKeyPoint) }
+                                }
+                            }
+                            parsed
+                        }
                     }
                     if (sheetDismissed || activity.isFinishing || activity.isDestroyed) return@launch
                     activeExcerptSheet = showExcerptEditorSheet(
                         activity = activity,
-                        blocks = blocks,
-                        currentMarkdown = currentMd,
-                        initialSelectedIds = excerptSelectedIds,
-                        isCustomFreeText = isCustomFreeText,
-                        fromDigestMode = fromDigest,
-                        openInFreeEditTab = openInFreeEditTab,
-                        onApply = { selectedText, selectedIds ->
-                            excerptSelectedIds = selectedIds
+                        initialBlocks = blocksForEditor,
+                        initialSourceMarkdown = activeMd,
+                        isSelectionMode = selectionBannerActive,
+                        openInSourceTab = openInSourceTab,
+                        onApply = { selectedText, updatedBlocks ->
+                            savedEditorBlocks = updatedBlocks?.let { cloneShareBlocks(it) }
                             options.customMarkdown = selectedText
                             options.contentMode = ContentMode.CUSTOM
                             schedulePreviewRender(debounceMs = 0L)
                         },
                         onResetFull = {
-                            excerptSelectedIds = null
+                            selectionBannerActive = false
+                            selectionBanner.visibility = View.GONE
+                            savedEditorBlocks = null
                             options.customMarkdown = ""
                             options.contentMode = ContentMode.FULL
                             schedulePreviewRender(debounceMs = 0L)
@@ -664,11 +736,43 @@ object MessageShareHelper {
             }
         }
 
+        btnRestoreFullReply.setOnClickListener {
+            if (!isReady || isExporting || sheetDismissed) return@setOnClickListener
+            selectionBannerActive = false
+            selectionBanner.visibility = View.GONE
+            savedEditorBlocks = null
+            options.customMarkdown = ""
+            options.contentMode = ContentMode.FULL
+            schedulePreviewRender(debounceMs = 0L)
+            Toast.makeText(activity, "已恢复整条回复", Toast.LENGTH_SHORT).show()
+        }
+
         btnSecretRedact.setOnClickListener {
             if (!isReady || isExporting || sheetDismissed) return@setOnClickListener
             val active = resolveActivePayload()
-            val redactedAnswer = redactSensitiveText(active.answerMarkdown)
-            val answerChanged = redactedAnswer != active.answerMarkdown
+            var answerChanged = false
+            val existingBlocks = savedEditorBlocks
+            if (existingBlocks != null) {
+                for (blk in existingBlocks) {
+                    if (redactBlock(blk, ::redactSensitiveText)) {
+                        answerChanged = true
+                    }
+                }
+                if (answerChanged) {
+                    val rebuilt = serializeBlocksToMarkdown(existingBlocks).trim()
+                    if (rebuilt.isNotEmpty()) {
+                        options.customMarkdown = rebuilt
+                        options.contentMode = ContentMode.CUSTOM
+                    }
+                }
+            } else {
+                val redactedAnswer = redactSensitiveText(active.answerMarkdown)
+                if (redactedAnswer != active.answerMarkdown) {
+                    answerChanged = true
+                    options.customMarkdown = redactedAnswer
+                    options.contentMode = ContentMode.CUSTOM
+                }
+            }
             var questionChanged = false
             if (options.includeQuestion && active.questionText.isNotBlank()) {
                 val redactedQ = redactSensitiveText(active.questionText)
@@ -677,21 +781,19 @@ object MessageShareHelper {
                     questionChanged = true
                 }
             }
-            if (answerChanged) {
-                excerptSelectedIds = null
-                options.customMarkdown = redactedAnswer
-                options.contentMode = ContentMode.CUSTOM
-            }
             if (answerChanged || questionChanged) {
                 schedulePreviewRender(debounceMs = 0L)
                 Toast.makeText(activity, "已自动脱敏敏感凭据，可点「节选/编辑」微调", Toast.LENGTH_SHORT).show()
             } else {
-                openExcerptEditor(openInFreeEditTab = true)
+                openExcerptEditor(openInSourceTab = false)
             }
         }
 
         chipDigest.setOnClickListener {
             if (isReady && !isExporting && digest.wasCompacted) {
+                selectionBannerActive = false
+                selectionBanner.visibility = View.GONE
+                savedEditorBlocks = null
                 options.contentMode = if (options.contentMode == ContentMode.DIGEST) {
                     ContentMode.FULL
                 } else {
@@ -701,7 +803,7 @@ object MessageShareHelper {
             }
         }
         chipExcerpt.setOnClickListener {
-            openExcerptEditor(openInFreeEditTab = false)
+            openExcerptEditor(openInSourceTab = false)
         }
 
         chipLight.setOnClickListener {
@@ -934,7 +1036,7 @@ object MessageShareHelper {
         initJob = scope.launch {
             val (computedDigest, autoDigest) = withContext(Dispatchers.Default) {
                 val d = buildDigestMarkdown(normalized.answerMarkdown)
-                val auto = d.wasCompacted && isLongReply(normalized.answerMarkdown)
+                val auto = !hasInitialSelection && d.wasCompacted && isLongReply(normalized.answerMarkdown)
                 if (options.showFooter) {
                     getOrCreateOfficialQrBitmap()
                 }
@@ -942,7 +1044,9 @@ object MessageShareHelper {
             }
             if (sheetDismissed || activity.isFinishing || activity.isDestroyed) return@launch
             digest = computedDigest
-            options.contentMode = if (autoDigest) ContentMode.DIGEST else ContentMode.FULL
+            if (!hasInitialSelection) {
+                options.contentMode = if (autoDigest) ContentMode.DIGEST else ContentMode.FULL
+            }
             options.digestNote = if (computedDigest.wasCompacted) {
                 "已智能摘取核心要点 · 原文 ${computedDigest.originalChars} 字"
             } else {
@@ -2438,144 +2542,818 @@ object MessageShareHelper {
         }
     }
 
-    private fun parseSelectableBlocks(rawMarkdown: String): List<SelectableBlock> {
-        val segments = MarkdownRichSegmenter.splitSegments(rawMarkdown.trim())
-        val blocks = mutableListOf<SelectableBlock>()
-        var nextId = 1
+    private fun cloneShareBlocks(src: List<ShareBlock>): MutableList<ShareBlock> {
+        return src.mapTo(ArrayList(src.size)) { blk ->
+            blk.copy(
+                items = blk.items.mapTo(ArrayList(blk.items.size)) { it.copy() },
+                headers = blk.headers.toList(),
+                alignments = blk.alignments.toList(),
+                rows = blk.rows.map { it.toList() }
+            )
+        }
+    }
 
-        segments.forEach { seg ->
-            when (seg) {
-                is MarkdownRichSegmenter.Segment.Code -> {
-                    val lineCount = seg.code.count { it == '\n' } + 1
-                    val lang = seg.lang.trim()
-                    val label = if (lang.isNotEmpty()) "代码块 · ${lang.uppercase(Locale.US)} · ${lineCount}行" else "代码块 · ${lineCount}行"
-                    val preview = seg.code.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty().trim().take(80)
-                    blocks.add(
-                        SelectableBlock(
-                            id = nextId++,
-                            kindLabel = label,
-                            preview = preview.ifBlank { "(代码片段)" },
-                            markdown = "```$lang\n${seg.code}\n```",
-                            isKeyPoint = lineCount <= DIGEST_MAX_CODE_LINES
-                        )
-                    )
+    private fun buildEditorMarkwon(context: Context): Markwon {
+        val dp = context.resources.displayMetrics.density
+        return Markwon.builder(context)
+            .usePlugin(StrikethroughPlugin.create())
+            .usePlugin(object : AbstractMarkwonPlugin() {
+                override fun configureTheme(builder: MarkwonTheme.Builder) {
+                    builder
+                        .linkColor(ContextCompat.getColor(context, R.color.accent_blue_text))
+                        .codeBackgroundColor(ContextCompat.getColor(context, R.color.bg_code_inline))
+                        .codeBlockBackgroundColor(ContextCompat.getColor(context, R.color.bg_code_block))
+                        .codeTextColor(ContextCompat.getColor(context, R.color.text_code_block))
+                        .codeBlockTextColor(ContextCompat.getColor(context, R.color.text_code_block))
+                        .codeBlockMargin((8 * dp).toInt())
+                        .blockQuoteColor(ContextCompat.getColor(context, R.color.accent_blue))
+                        .blockQuoteWidth((3 * dp).toInt())
+                        .thematicBreakColor(ContextCompat.getColor(context, R.color.border_subtle))
                 }
-                is MarkdownRichSegmenter.Segment.Table -> {
-                    val cols = seg.headers.size
-                    val rows = seg.rows.size
-                    val hdrPreview = seg.headers.joinToString(" | ") { MarkdownRichSegmenter.stripMarkdownForMeasure(it) }.take(80)
-                    blocks.add(
-                        SelectableBlock(
-                            id = nextId++,
-                            kindLabel = "表格 · ${cols}列×${rows}行",
-                            preview = hdrPreview.ifBlank { "(Markdown 表格)" },
-                            markdown = seg.rawMarkdown.trim(),
-                            isKeyPoint = true
-                        )
-                    )
+            })
+            .build()
+    }
+
+    private fun blockTypeLabel(block: ShareBlock): String = when (block.type) {
+        ShareBlockType.HEADING -> "标题 H${block.level.coerceIn(1, 6)}"
+        ShareBlockType.PARAGRAPH -> "段落"
+        ShareBlockType.LIST -> {
+            val checked = block.items.count { it.selected }
+            if (checked == block.items.size) {
+                "列表 (${block.items.size}项)"
+            } else {
+                "列表 (已选 $checked/${block.items.size} 项)"
+            }
+        }
+        ShareBlockType.QUOTE -> "引用"
+        ShareBlockType.CODE -> {
+            val lines = if (block.code.isEmpty()) 0 else block.code.count { it == '\n' } + 1
+            val lang = block.lang.trim()
+            if (lang.isNotEmpty()) "代码 · ${lang.lowercase(Locale.US)} · ${lines}行" else "代码 · ${lines}行"
+        }
+        ShareBlockType.TABLE -> "表格 · ${block.headers.size}列×${block.rows.size}行"
+        ShareBlockType.HR -> "分割线"
+    }
+
+    private fun blockEditTitle(block: ShareBlock): String = when (block.type) {
+        ShareBlockType.HEADING -> "编辑标题"
+        ShareBlockType.PARAGRAPH -> "编辑段落"
+        ShareBlockType.LIST -> "编辑列表"
+        ShareBlockType.QUOTE -> "编辑引用"
+        ShareBlockType.CODE -> "编辑代码块"
+        ShareBlockType.TABLE -> "编辑表格"
+        ShareBlockType.HR -> "编辑此块"
+    }
+
+    private fun blockContainsSecret(block: ShareBlock): Boolean {
+        if (block.type == ShareBlockType.HR) return false
+        return SENSITIVE_SECRET_RE.containsMatchIn(block.rawMarkdown)
+    }
+
+    private class ShareBlockAdapter(
+        private val context: Context,
+        private val markwon: Markwon,
+        private val blocks: MutableList<ShareBlock>,
+        private val maxPreviewChars: Int,
+        private val onBlockSelectionChanged: () -> Unit,
+        private val onRequestEditBlock: (position: Int, block: ShareBlock) -> Unit,
+        private val onRedactBlockClick: (position: Int, block: ShareBlock) -> Unit,
+        private val onUndoRedactClick: (position: Int, block: ShareBlock) -> Unit
+    ) : RecyclerView.Adapter<ShareBlockAdapter.BlockVH>() {
+
+        private val expandedBodyIds = HashSet<String>()
+        private val expandedListSplitIds = HashSet<String>()
+        private val expandedLongListIds = HashSet<String>()
+
+        private val dp = context.resources.displayMetrics.density
+        private val isNightUi = ThemeHelper.isNightMode(context)
+        private val accentBlue = ContextCompat.getColor(context, R.color.accent_blue)
+        private val accentBlueText = ContextCompat.getColor(context, R.color.accent_blue_text)
+        private val textPrimary = ContextCompat.getColor(context, R.color.text_primary)
+        private val textSecondary = ContextCompat.getColor(context, R.color.text_secondary)
+        private val textMuted = ContextCompat.getColor(context, R.color.text_muted)
+        private val bgCard = ContextCompat.getColor(context, R.color.bg_card)
+        private val bgCardTool = ContextCompat.getColor(context, R.color.bg_card_tool)
+        private val bgCodeBlock = ContextCompat.getColor(context, R.color.bg_code_block)
+        private val bgCodeHeader = ContextCompat.getColor(context, R.color.bg_code_header)
+        private val textCodeBlock = ContextCompat.getColor(context, R.color.text_code_block)
+        private val borderSubtle = ContextCompat.getColor(context, R.color.border_subtle)
+        private val bgOptionSelected = ContextCompat.getColor(context, R.color.bg_option_selected)
+        private val greenText = ContextCompat.getColor(context, R.color.status_green_text)
+        private val amberText = if (isNightUi) Color.parseColor("#FCD34D") else Color.parseColor("#B45309")
+        private val amberBg = if (isNightUi) Color.argb(46, 245, 158, 11) else Color.parseColor("#FEF3C7")
+
+        init {
+            setHasStableIds(true)
+        }
+
+        override fun getItemId(position: Int): Long {
+            val id = blocks[position].id
+            var h = 1125899906842597L
+            for (ch in id) {
+                h = 31L * h + ch.code.toLong()
+            }
+            return h
+        }
+
+        override fun getItemCount(): Int = blocks.size
+
+        private data class BlockDiffKey(
+            val id: String,
+            val type: ShareBlockType,
+            val rawMarkdown: String,
+            val triState: SelectionTriState,
+            val edited: Boolean,
+            val isRedacted: Boolean,
+            val listSelectionMask: List<Boolean>
+        )
+
+        private fun snapshotOf(list: List<ShareBlock>): List<BlockDiffKey> = list.map { b ->
+            BlockDiffKey(
+                id = b.id,
+                type = b.type,
+                rawMarkdown = b.rawMarkdown,
+                triState = b.selectionState(),
+                edited = b.edited,
+                isRedacted = b.isRedacted,
+                listSelectionMask = if (b.type == ShareBlockType.LIST) b.items.map { it.selected } else emptyList()
+            )
+        }
+
+        fun replaceBlocks(newBlocks: List<ShareBlock>) {
+            val oldSnapshot = snapshotOf(blocks)
+            val newSnapshot = snapshotOf(newBlocks)
+            val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
+                override fun getOldListSize(): Int = oldSnapshot.size
+                override fun getNewListSize(): Int = newSnapshot.size
+                override fun areItemsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean =
+                    oldSnapshot[oldItemPosition].id == newSnapshot[newItemPosition].id
+                override fun areContentsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean =
+                    oldSnapshot[oldItemPosition] == newSnapshot[newItemPosition]
+            })
+            blocks.clear()
+            blocks.addAll(newBlocks)
+            val validIds = blocks.mapTo(HashSet()) { it.id }
+            expandedBodyIds.retainAll(validIds)
+            expandedListSplitIds.retainAll(validIds)
+            expandedLongListIds.retainAll(validIds)
+            diff.dispatchUpdatesTo(this)
+        }
+
+        class BlockVH(
+            val card: LinearLayout,
+            val tvCheck: TextView,
+            val tvType: TextView,
+            val tvEditedBadge: TextView,
+            val btnSplitList: TextView,
+            val btnSecretAction: TextView,
+            val btnEdit: TextView,
+            val tvRestoreHint: TextView,
+            val bodyContainer: LinearLayout
+        ) : RecyclerView.ViewHolder(card)
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): BlockVH {
+            val card = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding((11 * dp).toInt(), (9 * dp).toInt(), (11 * dp).toInt(), (9 * dp).toInt())
+                layoutParams = RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = (8 * dp).toInt()
                 }
-                is MarkdownRichSegmenter.Segment.Prose -> {
-                    val sections = splitProseIntoSections(seg.markdown)
-                    sections.forEach { (heading, lines) ->
-                        val bodyText = lines.joinToString("\n").trim()
-                        val full = listOfNotNull(heading, bodyText.takeIf { it.isNotEmpty() }).joinToString("\n\n").trim()
-                        if (full.isNotEmpty()) {
-                            val cleanHeading = heading?.replace(Regex("""^#{1,6}\s+"""), "")?.trim().orEmpty()
-                            val kind = if (cleanHeading.isNotEmpty()) "章节 · ${cleanHeading.take(18)}" else "正文段落"
-                            val previewSource = bodyText.ifBlank { cleanHeading }
-                            val preview = MarkdownRichSegmenter.stripMarkdownForMeasure(previewSource)
-                                .replace('\n', ' ')
-                                .replace(Regex("""\s+"""), " ")
-                                .trim()
-                                .take(90)
-                            val keyPoint = cleanHeading.isEmpty() ||
-                                CONCLUSION_HINT_RE.containsMatchIn(cleanHeading) ||
-                                full.length <= 360 ||
-                                blocks.isEmpty()
-                            blocks.add(
-                                SelectableBlock(
-                                    id = nextId++,
-                                    kindLabel = kind,
-                                    preview = preview.ifBlank { full.take(80) },
-                                    markdown = full,
-                                    isKeyPoint = keyPoint
-                                )
-                            )
-                        }
+            }
+
+            val header = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+
+            val tvCheck = TextView(context).apply {
+                textSize = 17f
+                setTypeface(typeface, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                minWidth = (32 * dp).toInt()
+                minHeight = (36 * dp).toInt()
+                isClickable = true
+                isFocusable = true
+            }
+
+            val tvType = TextView(context).apply {
+                textSize = 12f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(textPrimary)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+
+            val tvEditedBadge = TextView(context).apply {
+                text = "已改"
+                textSize = 10f
+                setTextColor(accentBlueText)
+                background = GradientDrawable().apply {
+                    setColor(bgOptionSelected)
+                    cornerRadius = 5f * dp
+                }
+                setPadding((5 * dp).toInt(), (1.5f * dp).toInt(), (5 * dp).toInt(), (1.5f * dp).toInt())
+                visibility = View.GONE
+            }
+
+            val titleWrap = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(tvType, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                addView(
+                    tvEditedBadge,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        marginStart = (5 * dp).toInt()
                     }
+                )
+            }
+
+            fun makeHeaderChip(textCol: Int, bgCol: Int): TextView = TextView(context).apply {
+                textSize = 11f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(textCol)
+                background = GradientDrawable().apply {
+                    setColor(bgCol)
+                    cornerRadius = 7f * dp
+                }
+                setPadding((8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
+                minHeight = (28 * dp).toInt()
+                gravity = Gravity.CENTER
+                isClickable = true
+                isFocusable = true
+            }
+
+            val btnSplitList = makeHeaderChip(accentBlueText, bgOptionSelected).apply {
+                visibility = View.GONE
+            }
+            val btnSecretAction = makeHeaderChip(amberText, amberBg).apply {
+                visibility = View.GONE
+            }
+            val btnEdit = makeHeaderChip(textSecondary, bgCardTool).apply {
+                text = "编辑"
+            }
+            val tvRestoreHint = TextView(context).apply {
+                text = "点卡恢复"
+                textSize = 11f
+                setTextColor(accentBlueText)
+                setPadding((6 * dp).toInt(), (4 * dp).toInt(), (2 * dp).toInt(), (4 * dp).toInt())
+                visibility = View.GONE
+            }
+
+            header.addView(tvCheck, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = (4 * dp).toInt()
+            })
+            header.addView(titleWrap, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = (4 * dp).toInt()
+            })
+            header.addView(btnSplitList, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = (5 * dp).toInt()
+            })
+            header.addView(btnSecretAction, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = (5 * dp).toInt()
+            })
+            header.addView(btnEdit)
+            header.addView(tvRestoreHint)
+
+            val bodyContainer = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding((4 * dp).toInt(), (5 * dp).toInt(), (2 * dp).toInt(), (2 * dp).toInt())
+            }
+
+            card.addView(header, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            card.addView(bodyContainer, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+            return BlockVH(
+                card = card,
+                tvCheck = tvCheck,
+                tvType = tvType,
+                tvEditedBadge = tvEditedBadge,
+                btnSplitList = btnSplitList,
+                btnSecretAction = btnSecretAction,
+                btnEdit = btnEdit,
+                tvRestoreHint = tvRestoreHint,
+                bodyContainer = bodyContainer
+            )
+        }
+
+        override fun onBindViewHolder(holder: BlockVH, position: Int) {
+            val block = blocks[position]
+            val tri = block.selectionState()
+            val isSelected = tri != SelectionTriState.UNCHECKED
+
+            // Card container styling: crisp blue border when selected, 0.48 faded when excluded
+            holder.card.background = GradientDrawable().apply {
+                setColor(if (isSelected) bgCard else bgCardTool)
+                cornerRadius = 12f * dp
+                val strokeW = if (isSelected) (1.5f * dp).toInt().coerceAtLeast(2) else (1 * dp).toInt().coerceAtLeast(1)
+                setStroke(strokeW, if (isSelected) accentBlue else borderSubtle)
+            }
+            holder.card.alpha = if (isSelected) 1f else 0.48f
+
+            holder.tvCheck.text = when (tri) {
+                SelectionTriState.CHECKED -> "☑"
+                SelectionTriState.INDETERMINATE -> "⊟"
+                SelectionTriState.UNCHECKED -> "☐"
+            }
+            holder.tvCheck.setTextColor(if (isSelected) accentBlue else textMuted)
+
+            holder.tvType.text = if (isSelected) blockTypeLabel(block) else "${blockTypeLabel(block)} · 已排除"
+            holder.tvType.setTextColor(if (isSelected) textPrimary else textMuted)
+            holder.tvEditedBadge.visibility = if (block.edited && isSelected) View.VISIBLE else View.GONE
+
+            // Toggle selection when tapping checkbox; tapping an excluded card restores it immediately
+            val toggleWholeBlock = View.OnClickListener {
+                val pos = holder.bindingAdapterPosition
+                if (pos == RecyclerView.NO_POSITION || pos >= blocks.size) return@OnClickListener
+                val target = blocks[pos]
+                val nowSelected = target.selectionState() != SelectionTriState.UNCHECKED
+                target.setBlockSelected(!nowSelected)
+                notifyItemChanged(pos)
+                onBlockSelectionChanged()
+            }
+            holder.tvCheck.setOnClickListener(toggleWholeBlock)
+            holder.card.setOnClickListener {
+                val pos = holder.bindingAdapterPosition
+                if (pos == RecyclerView.NO_POSITION || pos >= blocks.size) return@setOnClickListener
+                val target = blocks[pos]
+                if (target.selectionState() == SelectionTriState.UNCHECKED) {
+                    target.setBlockSelected(true)
+                    notifyItemChanged(pos)
+                    onBlockSelectionChanged()
+                }
+            }
+
+            // List split-select toggle
+            if (isSelected && block.type == ShareBlockType.LIST && block.items.isNotEmpty()) {
+                val splitOpen = expandedListSplitIds.contains(block.id)
+                holder.btnSplitList.visibility = View.VISIBLE
+                holder.btnSplitList.text = if (splitOpen) "收起子项 ▴" else "拆分勾选 ▾"
+                holder.btnSplitList.setOnClickListener {
+                    val pos = holder.bindingAdapterPosition
+                    if (pos == RecyclerView.NO_POSITION || pos >= blocks.size) return@setOnClickListener
+                    val id = blocks[pos].id
+                    if (!expandedListSplitIds.remove(id)) expandedListSplitIds.add(id)
+                    notifyItemChanged(pos)
+                }
+            } else {
+                holder.btnSplitList.visibility = View.GONE
+                holder.btnSplitList.setOnClickListener(null)
+            }
+
+            // Per-block redact / undo chip
+            val hasSecret = blockContainsSecret(block)
+            if (isSelected && block.isRedacted) {
+                holder.btnSecretAction.visibility = View.VISIBLE
+                holder.btnSecretAction.text = "✓ 已脱敏 · 撤销"
+                holder.btnSecretAction.setTextColor(greenText)
+                (holder.btnSecretAction.background as? GradientDrawable)?.setColor(
+                    if (isNightUi) Color.argb(44, 34, 197, 94) else Color.parseColor("#DCFCE7")
+                )
+                holder.btnSecretAction.setOnClickListener {
+                    val pos = holder.bindingAdapterPosition
+                    if (pos != RecyclerView.NO_POSITION && pos < blocks.size) {
+                        onUndoRedactClick(pos, blocks[pos])
+                    }
+                }
+            } else if (isSelected && hasSecret) {
+                holder.btnSecretAction.visibility = View.VISIBLE
+                holder.btnSecretAction.text = "⚠ 脱敏"
+                holder.btnSecretAction.setTextColor(amberText)
+                (holder.btnSecretAction.background as? GradientDrawable)?.setColor(amberBg)
+                holder.btnSecretAction.setOnClickListener {
+                    val pos = holder.bindingAdapterPosition
+                    if (pos != RecyclerView.NO_POSITION && pos < blocks.size) {
+                        onRedactBlockClick(pos, blocks[pos])
+                    }
+                }
+            } else {
+                holder.btnSecretAction.visibility = View.GONE
+                holder.btnSecretAction.setOnClickListener(null)
+            }
+
+            // Single-block overlay edit button
+            if (isSelected && block.type != ShareBlockType.HR) {
+                holder.btnEdit.visibility = View.VISIBLE
+                holder.tvRestoreHint.visibility = View.GONE
+                holder.btnEdit.setOnClickListener {
+                    val pos = holder.bindingAdapterPosition
+                    if (pos != RecyclerView.NO_POSITION && pos < blocks.size) {
+                        onRequestEditBlock(pos, blocks[pos])
+                    }
+                }
+            } else {
+                holder.btnEdit.visibility = View.GONE
+                holder.btnEdit.setOnClickListener(null)
+                holder.tvRestoreHint.visibility = if (!isSelected) View.VISIBLE else View.GONE
+            }
+
+            // Body rendering by semantic type
+            holder.bodyContainer.removeAllViews()
+            bindBlockBody(holder, block, isSelected)
+        }
+
+        private fun bindBlockBody(holder: BlockVH, block: ShareBlock, isSelected: Boolean) {
+            val container = holder.bodyContainer
+            when (block.type) {
+                ShareBlockType.HR -> {
+                    container.addView(
+                        View(context).apply { setBackgroundColor(borderSubtle) },
+                        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (1.5f * dp).toInt().coerceAtLeast(1)).apply {
+                            topMargin = (6 * dp).toInt()
+                            bottomMargin = (6 * dp).toInt()
+                        }
+                    )
+                }
+                ShareBlockType.CODE -> {
+                    bindCodeBody(holder, block)
+                }
+                ShareBlockType.TABLE -> {
+                    bindTableBody(container, block)
+                }
+                ShareBlockType.LIST -> {
+                    if (isSelected && expandedListSplitIds.contains(block.id)) {
+                        bindListSplitChildren(holder, block)
+                    } else {
+                        val previewMd = serializeSingleBlock(block).ifBlank { block.rawMarkdown }
+                        bindMarkwonBody(holder, block, previewMd, maxCollapsedLines = 6, maxCollapsedChars = 320)
+                    }
+                }
+                ShareBlockType.HEADING,
+                ShareBlockType.PARAGRAPH,
+                ShareBlockType.QUOTE -> {
+                    val md = serializeSingleBlock(block).ifBlank { block.rawMarkdown }
+                    bindMarkwonBody(holder, block, md, maxCollapsedLines = 6, maxCollapsedChars = 320)
                 }
             }
         }
-        return blocks
+
+        private fun bindMarkwonBody(
+            holder: BlockVH,
+            block: ShareBlock,
+            fullMd: String,
+            maxCollapsedLines: Int,
+            maxCollapsedChars: Int
+        ) {
+            val expanded = expandedBodyIds.contains(block.id)
+            val lines = fullMd.split('\n')
+            val isLong = lines.size > maxCollapsedLines || fullMd.length > maxCollapsedChars
+            val rawForRender = when {
+                !expanded && isLong -> {
+                    val byLines = if (lines.size > maxCollapsedLines) lines.take(maxCollapsedLines).joinToString("\n") else fullMd
+                    val capped = if (byLines.length > maxCollapsedChars) byLines.take(maxCollapsedChars).trimEnd() + "…" else "$byLines\n…"
+                    capped
+                }
+                fullMd.length > maxPreviewChars -> {
+                    fullMd.take(maxPreviewChars).trimEnd() + "\n\n*…预览已截断（点击「编辑」查看完整 ${fullMd.length} 字）*"
+                }
+                else -> fullMd
+            }
+            val tv = TextView(context).apply {
+                textSize = 13.5f
+                setTextColor(textPrimary)
+                setLineSpacing(0f, 1.32f)
+            }
+            markwon.setMarkdown(tv, rawForRender)
+            holder.bodyContainer.addView(
+                tv,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            )
+            if (isLong) {
+                holder.bodyContainer.addView(makeExpandToggle(holder, block.id, expanded, "展开全文 ▾", "收起 ▴"))
+            }
+        }
+
+        private fun bindCodeBody(holder: BlockVH, block: ShareBlock) {
+            // Slice first 8 lines BEFORE setting text so 500+ line code blocks never drop frames.
+            val allLines = block.code.split('\n')
+            val totalLines = allLines.size
+            val expanded = expandedBodyIds.contains(block.id)
+            val collapsedLimit = 8
+            val maxExpandedLines = if (maxPreviewChars <= 1200) 24 else 48
+            val displayCode = when {
+                !expanded && totalLines > collapsedLimit -> {
+                    allLines.take(collapsedLimit).joinToString("\n")
+                }
+                expanded && totalLines > maxExpandedLines -> {
+                    val sub = allLines.take(maxExpandedLines).joinToString("\n")
+                    val clipped = if (sub.length > maxPreviewChars) sub.take(maxPreviewChars) else sub
+                    "$clipped\n…（共 $totalLines 行，点击「编辑」查看完整代码）"
+                }
+                else -> {
+                    val joined = allLines.joinToString("\n")
+                    if (joined.length > maxPreviewChars) {
+                        joined.take(maxPreviewChars) + "\n…（点击「编辑」查看完整代码）"
+                    } else {
+                        joined
+                    }
+                }
+            }
+            val tvCode = TextView(context).apply {
+                text = displayCode.ifEmpty { "(空代码块)" }
+                typeface = Typeface.MONOSPACE
+                textSize = 11.5f
+                setTextColor(textCodeBlock)
+                setLineSpacing(0f, 1.3f)
+                background = GradientDrawable().apply {
+                    setColor(bgCodeBlock)
+                    cornerRadius = 8f * dp
+                    setStroke((1 * dp).toInt().coerceAtLeast(1), borderSubtle)
+                }
+                setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
+            }
+            holder.bodyContainer.addView(
+                tvCode,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            )
+            if (totalLines > collapsedLimit) {
+                holder.bodyContainer.addView(
+                    makeExpandToggle(holder, block.id, expanded, "展开代码（共 $totalLines 行）▾", "收起代码 ▴")
+                )
+            }
+        }
+
+        private fun bindTableBody(container: LinearLayout, block: ShareBlock) {
+            val cols = block.headers.size
+            if (cols <= 0) return
+            val previewBox = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                background = GradientDrawable().apply {
+                    setColor(bgCardTool)
+                    cornerRadius = 8f * dp
+                    setStroke((1 * dp).toInt().coerceAtLeast(1), borderSubtle)
+                }
+                clipToOutline = true
+            }
+            val maxVisibleCols = min(cols, 4)
+            fun makePreviewRow(cells: List<String>, isHeader: Boolean): LinearLayout {
+                val row = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    if (isHeader) setBackgroundColor(bgCodeHeader)
+                    setPadding((8 * dp).toInt(), (5 * dp).toInt(), (8 * dp).toInt(), (5 * dp).toInt())
+                }
+                for (c in 0 until maxVisibleCols) {
+                    val raw = MarkdownRichSegmenter.stripMarkdownForMeasure(cells.getOrNull(c).orEmpty())
+                    val tv = TextView(context).apply {
+                        text = raw.ifBlank { "—" }
+                        textSize = if (isHeader) 11.5f else 12f
+                        if (isHeader) setTypeface(typeface, Typeface.BOLD)
+                        setTextColor(if (isHeader) textSecondary else textPrimary)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                        setPadding(0, 0, (6 * dp).toInt(), 0)
+                    }
+                    row.addView(tv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                }
+                if (cols > maxVisibleCols) {
+                    val tvMore = TextView(context).apply {
+                        text = "+${cols - maxVisibleCols}列"
+                        textSize = 10.5f
+                        setTextColor(textMuted)
+                    }
+                    row.addView(tvMore)
+                }
+                return row
+            }
+
+            previewBox.addView(makePreviewRow(block.headers, isHeader = true))
+            val previewRows = block.rows.take(4)
+            for (r in previewRows) {
+                previewBox.addView(
+                    View(context).apply { setBackgroundColor(borderSubtle) },
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (1 * dp).toInt().coerceAtLeast(1))
+                )
+                previewBox.addView(makePreviewRow(r, isHeader = false))
+            }
+            container.addView(
+                previewBox,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            )
+            if (block.rows.size > 4) {
+                container.addView(
+                    TextView(context).apply {
+                        text = "…共 ${block.rows.size} 行（轻量预览前 4 行，导出卡片展示完整表格）"
+                        textSize = 11f
+                        setTextColor(textMuted)
+                        setPadding(0, (4 * dp).toInt(), 0, 0)
+                    }
+                )
+            }
+        }
+
+        private fun bindListSplitChildren(holder: BlockVH, block: ShareBlock) {
+            val container = holder.bodyContainer
+            val total = block.items.size
+            val showAll = total <= 30 || expandedLongListIds.contains(block.id)
+            val limit = if (showAll) total else 12
+
+            for (idx in 0 until limit) {
+                val item = block.items[idx]
+                val indentPx = (item.indent.coerceIn(0, 4) * 14 * dp).toInt()
+                val row = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = (36 * dp).toInt()
+                    setPadding(indentPx, (4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt())
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        val pos = holder.bindingAdapterPosition
+                        if (pos == RecyclerView.NO_POSITION || pos >= blocks.size) return@setOnClickListener
+                        blocks[pos].setListItemSelected(item.id, !item.selected)
+                        notifyItemChanged(pos)
+                        onBlockSelectionChanged()
+                    }
+                }
+                val tvBox = TextView(context).apply {
+                    text = if (item.selected) "☑" else "☐"
+                    textSize = 15f
+                    setTextColor(if (item.selected) accentBlue else textMuted)
+                    setPadding(0, 0, (7 * dp).toInt(), 0)
+                }
+                val taskPrefix = when (item.taskState) {
+                    TaskItemState.CHECKED -> "[✓] "
+                    TaskItemState.UNCHECKED -> "[ ] "
+                    TaskItemState.NONE -> ""
+                }
+                val itemLabel = if (item.ordered) "${item.marker} $taskPrefix${item.text}" else "$taskPrefix${item.text}"
+                val tvText = TextView(context).apply {
+                    text = itemLabel.replace('\n', ' ').take(240)
+                    textSize = 13f
+                    setTextColor(if (item.selected) textPrimary else textMuted)
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                    if (!item.selected) {
+                        paintFlags = paintFlags or Paint.STRIKE_THRU_TEXT_FLAG
+                        alpha = 0.65f
+                    }
+                }
+                row.addView(tvBox)
+                row.addView(tvText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                container.addView(
+                    row,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                )
+            }
+
+            if (!showAll) {
+                val tvMore = TextView(context).apply {
+                    text = "展开剩余 ${total - limit} 项 ▾"
+                    textSize = 12f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(accentBlueText)
+                    setPadding((4 * dp).toInt(), (6 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        val pos = holder.bindingAdapterPosition
+                        if (pos != RecyclerView.NO_POSITION && pos < blocks.size) {
+                            expandedLongListIds.add(blocks[pos].id)
+                            notifyItemChanged(pos)
+                        }
+                    }
+                }
+                container.addView(tvMore)
+            }
+        }
+
+        private fun makeExpandToggle(
+            holder: BlockVH,
+            blockId: String,
+            expanded: Boolean,
+            expandLabel: String,
+            collapseLabel: String
+        ): TextView = TextView(context).apply {
+            text = if (expanded) collapseLabel else expandLabel
+            textSize = 11.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(accentBlueText)
+            setPadding(0, (5 * dp).toInt(), (8 * dp).toInt(), (2 * dp).toInt())
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                val pos = holder.bindingAdapterPosition
+                if (pos == RecyclerView.NO_POSITION || pos >= blocks.size) return@setOnClickListener
+                if (!expandedBodyIds.remove(blockId)) expandedBodyIds.add(blockId)
+                notifyItemChanged(pos)
+            }
+        }
     }
 
     private fun showExcerptEditorSheet(
         activity: Activity,
-        blocks: List<SelectableBlock>,
-        currentMarkdown: String,
-        initialSelectedIds: Set<Int>?,
-        isCustomFreeText: Boolean,
-        fromDigestMode: Boolean = false,
-        openInFreeEditTab: Boolean = false,
-        onApply: (selectedMarkdown: String, selectedIds: MutableSet<Int>?) -> Unit,
+        initialBlocks: MutableList<ShareBlock>,
+        initialSourceMarkdown: String,
+        isSelectionMode: Boolean = false,
+        openInSourceTab: Boolean = false,
+        onApply: (selectedMarkdown: String, updatedBlocks: MutableList<ShareBlock>?) -> Unit,
         onResetFull: () -> Unit,
         onDismissed: () -> Unit
     ): BottomSheetDialog? {
         if (activity.isFinishing || activity.isDestroyed) return null
         val dp = activity.resources.displayMetrics.density
+        val isNightUi = ThemeHelper.isNightMode(activity)
         val (sheet, root) = ThemeHelper.createStyledSheet(activity)
 
-        root.addView(
-            ThemeHelper.createSheetHeader(
-                activity,
-                "节选与微调分享内容",
-                "勾选要保留的段落或直接修改文字，仅影响本次分享卡片"
-            )
-        )
+        // 90% screen height, non-draggable (preserve ThemeHelper's setOnShowListener — do NOT overwrite it!)
+        sheet.behavior.isDraggable = false
+        sheet.behavior.skipCollapsed = true
+        sheet.behavior.state = BottomSheetBehavior.STATE_EXPANDED
+        sheet.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
 
-        // Two-mode switcher: 按段落勾选 | 自由编辑文字
-        var isEditTextMode = openInFreeEditTab || isCustomFreeText || blocks.size <= 1
-        var userEditedText = isCustomFreeText
-        var userTouchedBlockSelection = false
-        var syncingEditorText = false
-        val selectedIds = LinkedHashSet<Int>().apply {
-            when {
-                initialSelectedIds != null -> {
-                    addAll(initialSelectedIds.filter { id -> blocks.any { it.id == id } })
-                }
-                fromDigestMode -> {
-                    blocks.filter { it.isKeyPoint }.forEach { add(it.id) }
-                    if (isEmpty() && blocks.isNotEmpty()) {
-                        add(blocks.first().id)
-                    }
-                }
-                else -> {
-                    blocks.forEach { add(it.id) }
-                }
-            }
+        // Hide drag handle pill since sheet is fixed-height & non-draggable
+        if (root.childCount > 0) {
+            root.getChildAt(0).visibility = View.GONE
+        }
+        val baseBottomPad = (12 * dp).toInt()
+        root.setPadding((14 * dp).toInt(), (10 * dp).toInt(), (14 * dp).toInt(), baseBottomPad)
+        ThemeHelper.applyBottomSheetInsets(root, baseBottomPad)
+
+        val blocks = cloneShareBlocks(initialBlocks)
+        val am = activity.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val isLowMem = (am?.memoryClass ?: 256) <= 128
+        val maxPreviewChars = if (isLowMem) 1200 else 3600
+        val editorMarkwon = buildEditorMarkwon(activity)
+
+        var isSourceTab = openInSourceTab || blocks.isEmpty()
+        var sourceDirty = false
+        var syncingSourceText = false
+        var editingOverlayPos = -1
+        var editingOverlayOriginalRaw = ""
+
+        val layerHost = FrameLayout(activity)
+        root.addView(layerHost, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        // =====================================================================
+        // Layer 0: Main Visual-Block / Source-Edit View
+        // =====================================================================
+        val mainLayer = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
         }
 
-        val tabRow = LinearLayout(activity).apply {
+        // Top Header with 48dp Close button
+        val headerRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 0, 0, (8 * dp).toInt())
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((2 * dp).toInt(), 0, 0, (6 * dp).toInt())
         }
-        fun makeTabBtn(label: String): TextView = TextView(activity).apply {
-            text = label
-            textSize = 12.5f
+        val titleCol = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val tvHeaderTitle = TextView(activity).apply {
+            text = "节选与编辑"
+            textSize = 17f
             setTypeface(typeface, Typeface.BOLD)
+            setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
+        }
+        val tvHeaderSub = TextView(activity).apply {
+            text = if (isSelectionMode) "已载入选中片段 · 可视选块或单块精修" else "可视选块勾选或源码精修 · 仅影响本次分享卡片"
+            textSize = 11.5f
+            setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
+        }
+        titleCol.addView(tvHeaderTitle)
+        titleCol.addView(tvHeaderSub)
+
+        val closeRipple = TypedValue()
+        val hasCloseRipple = activity.theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, closeRipple, true) && closeRipple.resourceId != 0
+        val btnCloseSheet = TextView(activity).apply {
+            text = "✕"
+            textSize = 16f
+            setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
             gravity = Gravity.CENTER
-            setPadding((12 * dp).toInt(), (8 * dp).toInt(), (12 * dp).toInt(), (8 * dp).toInt())
+            contentDescription = "关闭编辑器"
+            if (hasCloseRipple) setBackgroundResource(closeRipple.resourceId)
             isClickable = true
             isFocusable = true
         }
-        val tabBlocks = makeTabBtn("按段落勾选 (${blocks.size})")
-        val tabEditor = makeTabBtn("自由编辑文字")
-        tabRow.addView(tabBlocks, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (8 * dp).toInt() })
-        tabRow.addView(tabEditor, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        root.addView(tabRow)
+        headerRow.addView(titleCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        headerRow.addView(btnCloseSheet, LinearLayout.LayoutParams((48 * dp).toInt(), (48 * dp).toInt()))
+        mainLayer.addView(headerRow)
 
-        // Panel 1: Checkbox block picker
-        val blocksPanel = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        // Segmented Tab Bar: 可视选块 (N) | 源码编辑
+        val tabBar = SlidingSegmentedTabBar(
+            context = activity,
+            items = listOf(
+                SlidingSegmentedTabBar.TabItem("可视选块 (${blocks.size})"),
+                SlidingSegmentedTabBar.TabItem("源码编辑")
+            ),
+            initialIndex = if (isSourceTab) 1 else 0
+        )
+        mainLayer.addView(
+            tabBar,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = (8 * dp).toInt()
+            }
+        )
+
+        // --- Sub-panel A: Visual Blocks ---
+        val visualPanel = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (!isSourceTab) View.VISIBLE else View.GONE
+        }
+
         val quickBar = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -2584,44 +3362,100 @@ object MessageShareHelper {
         val tvSelectedStat = TextView(activity).apply {
             textSize = 11.5f
             setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         }
-        fun makeQuickLink(label: String): TextView = TextView(activity).apply {
+        fun makeQuickBtn(label: String): TextView = TextView(activity).apply {
             text = label
-            textSize = 12f
+            textSize = 11.5f
+            setTypeface(typeface, Typeface.BOLD)
             setTextColor(ContextCompat.getColor(activity, R.color.accent_blue_text))
-            setPadding((8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
+            setPadding((7 * dp).toInt(), (5 * dp).toInt(), (7 * dp).toInt(), (5 * dp).toInt())
             isClickable = true
             isFocusable = true
         }
-        val btnAll = makeQuickLink("全选")
-        val btnKeyOnly = makeQuickLink("仅选要点")
-        val btnNone = makeQuickLink("清空")
+        val btnAll = makeQuickBtn("全选")
+        val btnKeyOnly = makeQuickBtn("要点")
+        val btnStripCode = makeQuickBtn("去代码")
+        val btnClearAll = makeQuickBtn("清空")
         quickBar.addView(tvSelectedStat, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         quickBar.addView(btnAll)
         quickBar.addView(btnKeyOnly)
-        quickBar.addView(btnNone)
-        blocksPanel.addView(quickBar)
+        quickBar.addView(btnStripCode)
+        quickBar.addView(btnClearAll)
+        visualPanel.addView(quickBar)
 
-        val blockListBox = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        val maxListH = (activity.resources.displayMetrics.heightPixels * 0.42f).toInt()
-            .coerceIn((200 * dp).toInt(), (380 * dp).toInt())
-        val blocksScroll = MaxHeightScrollView(activity, maxListH).apply {
-            isVerticalScrollBarEnabled = true
-            addView(blockListBox)
-        }
-        blocksPanel.addView(blocksScroll)
-
-        // Panel 2: Free text editor
-        val editorPanel = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
+        // In-place secret banner inside visual blocks tab
+        val editorSecretBanner = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable().apply {
+                setColor(if (isNightUi) Color.argb(46, 245, 158, 11) else Color.parseColor("#FEF3C7"))
+                cornerRadius = 10f * dp
+                setStroke(
+                    (1 * dp).toInt().coerceAtLeast(1),
+                    if (isNightUi) Color.argb(120, 251, 191, 36) else Color.parseColor("#F59E0B")
+                )
+            }
+            setPadding((10 * dp).toInt(), (7 * dp).toInt(), (8 * dp).toInt(), (7 * dp).toInt())
             visibility = View.GONE
         }
-        val etCustom = EditText(activity).apply {
-            setText(currentMarkdown)
-            hint = "可自由删改文字、隐藏敏感路径或精简结论..."
+        val tvEditorSecretWarn = TextView(activity).apply {
+            textSize = 11.5f
+            setTextColor(if (isNightUi) Color.parseColor("#FCD34D") else Color.parseColor("#B45309"))
+        }
+        val btnEditorRedactAll = TextView(activity).apply {
+            text = "一键脱敏"
+            textSize = 11.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(if (isNightUi) Color.parseColor("#FEF3C7") else Color.parseColor("#92400E"))
+            background = GradientDrawable().apply {
+                setColor(if (isNightUi) Color.argb(72, 245, 158, 11) else Color.argb(45, 217, 119, 6))
+                cornerRadius = 8f * dp
+            }
+            setPadding((9 * dp).toInt(), (4 * dp).toInt(), (9 * dp).toInt(), (4 * dp).toInt())
+            isClickable = true
+            isFocusable = true
+        }
+        editorSecretBanner.addView(
+            tvEditorSecretWarn,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (8 * dp).toInt() }
+        )
+        editorSecretBanner.addView(btnEditorRedactAll)
+        visualPanel.addView(
+            editorSecretBanner,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = (8 * dp).toInt()
+            }
+        )
+
+        val rvBlocks = RecyclerView(activity).apply {
+            layoutManager = LinearLayoutManager(activity)
+            itemAnimator = null
+            clipToPadding = false
+            setPadding(0, 0, 0, (4 * dp).toInt())
+        }
+        val tvBlocksEmpty = TextView(activity).apply {
+            text = "当前内容为空，可切换「源码编辑」输入内容"
             textSize = 13f
+            setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
+            gravity = Gravity.CENTER
+            setPadding((16 * dp).toInt(), (32 * dp).toInt(), (16 * dp).toInt(), (32 * dp).toInt())
+            visibility = View.GONE
+        }
+        visualPanel.addView(rvBlocks, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        visualPanel.addView(tvBlocksEmpty, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        // --- Sub-panel B: Full-Height Source Editor ---
+        val sourcePanel = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (isSourceTab) View.VISIBLE else View.GONE
+        }
+        val etSource = EditText(activity).apply {
+            setText(if (isSourceTab) initialSourceMarkdown else serializeBlocksToMarkdown(blocks))
+            hint = "直接编辑 Markdown 源码，未改动源码切回「可视选块」会完整保留未选块..."
+            textSize = 13f
+            typeface = Typeface.MONOSPACE
             setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
             setHintTextColor(ContextCompat.getColor(activity, R.color.text_muted))
             background = GradientDrawable().apply {
@@ -2630,213 +3464,482 @@ object MessageShareHelper {
                 setStroke((1 * dp).toInt().coerceAtLeast(1), ContextCompat.getColor(activity, R.color.border_subtle))
             }
             gravity = Gravity.TOP or Gravity.START
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
-            setLineSpacing(0f, 1.35f)
-            minHeight = (180 * dp).toInt()
-            maxHeight = maxListH
+            setLineSpacing(0f, 1.38f)
             isVerticalScrollBarEnabled = true
         }
-        etCustom.addTextChangedListener(object : android.text.TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-            override fun afterTextChanged(s: android.text.Editable?) {
-                if (!syncingEditorText && isEditTextMode) {
-                    userEditedText = true
-                }
-            }
-        })
-        editorPanel.addView(etCustom, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        sourcePanel.addView(etSource, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        root.addView(blocksPanel)
-        root.addView(editorPanel)
+        mainLayer.addView(visualPanel, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        mainLayer.addView(sourcePanel, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        fun buildSelectedBlocksMarkdown(): String {
-            return blocks.filter { it.id in selectedIds }.joinToString("\n\n") { it.markdown }.trim()
-        }
-
-        val rowViews = mutableListOf<Triple<SelectableBlock, LinearLayout, TextView>>()
-        fun updateBlocksUi() {
-            val totalChars = blocks.filter { it.id in selectedIds }.sumOf { it.markdown.length }
-            tvSelectedStat.text = "已选 ${selectedIds.size}/${blocks.size} 段 · 约 $totalChars 字"
-            val accentColor = ContextCompat.getColor(activity, R.color.accent_blue_text)
-            val mutedColor = ContextCompat.getColor(activity, R.color.text_muted)
-            for ((blk, card, tvCheck) in rowViews) {
-                val checked = blk.id in selectedIds
-                card.setBackgroundResource(if (checked) R.drawable.bg_option_selected_ripple else R.drawable.bg_option_normal_ripple)
-                tvCheck.text = if (checked) "✓" else "○"
-                tvCheck.setTextColor(if (checked) accentColor else mutedColor)
-            }
-        }
-
-        for (blk in blocks) {
-            val card = LinearLayout(activity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding((12 * dp).toInt(), (9 * dp).toInt(), (12 * dp).toInt(), (9 * dp).toInt())
-                isClickable = true
-                isFocusable = true
-            }
-            val tvCheck = TextView(activity).apply {
-                textSize = 15f
-                setTypeface(typeface, Typeface.BOLD)
-                gravity = Gravity.CENTER
-            }
-            val infoCol = LinearLayout(activity).apply {
-                orientation = LinearLayout.VERTICAL
-            }
-            val tvMeta = TextView(activity).apply {
-                text = "${blk.kindLabel}  ·  ${blk.markdown.length} 字"
-                textSize = 11.5f
-                setTypeface(typeface, Typeface.BOLD)
-                setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-            }
-            val tvPrev = TextView(activity).apply {
-                text = blk.preview
-                textSize = 12f
-                setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
-                maxLines = 2
-                ellipsize = TextUtils.TruncateAt.END
-            }
-            infoCol.addView(tvMeta)
-            infoCol.addView(
-                tvPrev,
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = (2 * dp).toInt()
-                }
-            )
-            card.addView(tvCheck, LinearLayout.LayoutParams((24 * dp).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (8 * dp).toInt() })
-            card.addView(infoCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            card.setOnClickListener {
-                if (blk.id in selectedIds) selectedIds.remove(blk.id) else selectedIds.add(blk.id)
-                userTouchedBlockSelection = true
-                userEditedText = false
-                updateBlocksUi()
-            }
-            rowViews.add(Triple(blk, card, tvCheck))
-            blockListBox.addView(
-                card,
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = (6 * dp).toInt()
-                }
-            )
-        }
-
-        btnAll.setOnClickListener {
-            selectedIds.clear()
-            blocks.forEach { selectedIds.add(it.id) }
-            userTouchedBlockSelection = true
-            userEditedText = false
-            updateBlocksUi()
-        }
-        btnKeyOnly.setOnClickListener {
-            selectedIds.clear()
-            blocks.filter { it.isKeyPoint }.forEach { selectedIds.add(it.id) }
-            if (selectedIds.isEmpty() && blocks.isNotEmpty()) {
-                selectedIds.add(blocks.first().id)
-            }
-            userTouchedBlockSelection = true
-            userEditedText = false
-            updateBlocksUi()
-        }
-        btnNone.setOnClickListener {
-            selectedIds.clear()
-            userTouchedBlockSelection = true
-            userEditedText = false
-            updateBlocksUi()
-        }
-
-        fun hideIme() {
-            val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
-            val token = etCustom.windowToken ?: sheet.currentFocus?.windowToken ?: root.windowToken
-            imm.hideSoftInputFromWindow(token, 0)
-        }
-
-        fun setEditorTextSilently(text: String) {
-            syncingEditorText = true
-            try {
-                etCustom.setText(text)
-                etCustom.setSelection(text.length)
-            } finally {
-                syncingEditorText = false
-            }
-        }
-
-        fun updateModeUi() {
-            val accent = ContextCompat.getColor(activity, R.color.accent_blue_text)
-            val secondary = ContextCompat.getColor(activity, R.color.text_secondary)
-            tabBlocks.setBackgroundResource(if (!isEditTextMode) R.drawable.bg_option_selected_ripple else R.drawable.bg_option_normal_ripple)
-            tabBlocks.setTextColor(if (!isEditTextMode) accent else secondary)
-            tabEditor.setBackgroundResource(if (isEditTextMode) R.drawable.bg_option_selected_ripple else R.drawable.bg_option_normal_ripple)
-            tabEditor.setTextColor(if (isEditTextMode) accent else secondary)
-            blocksPanel.visibility = if (!isEditTextMode) View.VISIBLE else View.GONE
-            editorPanel.visibility = if (isEditTextMode) View.VISIBLE else View.GONE
-            if (!isEditTextMode) {
-                hideIme()
-                updateBlocksUi()
-            } else if (!userEditedText) {
-                val synced = if (!userTouchedBlockSelection && (fromDigestMode || openInFreeEditTab)) {
-                    currentMarkdown.ifBlank { buildSelectedBlocksMarkdown() }
-                } else {
-                    buildSelectedBlocksMarkdown().ifBlank { currentMarkdown }
-                }
-                setEditorTextSilently(synced)
-            }
-        }
-
-        tabBlocks.setOnClickListener {
-            if (isEditTextMode) {
-                isEditTextMode = false
-                updateModeUi()
-            }
-        }
-        tabEditor.setOnClickListener {
-            if (!isEditTextMode) {
-                isEditTextMode = true
-                updateModeUi()
-            }
-        }
-
-        // Bottom buttons
+        // Bottom Footer Actions
         val footerRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, (12 * dp).toInt(), 0, 0)
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, (10 * dp).toInt(), 0, 0)
         }
         val btnReset = MaterialButton(
             activity, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
         ).apply {
-            text = "恢复全文"
+            text = if (isSelectionMode) "恢复整条回复" else "恢复全文"
             textSize = 13f
-            setOnClickListener {
-                hideIme()
-                sheet.dismiss()
-                onResetFull()
-            }
+            minHeight = (46 * dp).toInt()
         }
         val btnApply = MaterialButton(activity).apply {
             text = "应用到卡片"
-            textSize = 13f
-            setOnClickListener {
-                val finalMd = if (isEditTextMode) {
-                    etCustom.text?.toString().orEmpty().trim()
-                } else {
-                    buildSelectedBlocksMarkdown()
-                }
-                if (finalMd.isEmpty()) {
-                    Toast.makeText(activity, "请至少保留一段内容", Toast.LENGTH_SHORT).show()
-                    return@setOnClickListener
-                }
-                hideIme()
-                sheet.dismiss()
-                val keepIds = if (isEditTextMode) null else LinkedHashSet(selectedIds)
-                onApply(finalMd, keepIds)
-            }
+            textSize = 13.5f
+            minHeight = (46 * dp).toInt()
         }
         footerRow.addView(btnReset, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (8 * dp).toInt() })
-        footerRow.addView(btnApply, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.4f))
-        root.addView(footerRow)
+        footerRow.addView(btnApply, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.45f))
+        mainLayer.addView(footerRow)
+
+        // =====================================================================
+        // Layer 1: Same-Sheet Overlay Single-Block Editor (Zero 3rd Dialog / Zero IME Focus Loss)
+        // =====================================================================
+        val singleBlockOverlay = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(ContextCompat.getColor(activity, R.color.bg_surface))
+            isClickable = true
+            isFocusable = true
+            visibility = View.GONE
+        }
+
+        val overlayTopBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, (2 * dp).toInt(), 0, (8 * dp).toInt())
+        }
+        val btnOverlayBack = TextView(activity).apply {
+            text = "← 返回选块"
+            textSize = 13f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
+            minHeight = (44 * dp).toInt()
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((2 * dp).toInt(), 0, (8 * dp).toInt(), 0)
+            isClickable = true
+            isFocusable = true
+        }
+        val tvOverlayTitle = TextView(activity).apply {
+            text = "编辑此块"
+            textSize = 15f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val btnOverlayRevert = TextView(activity).apply {
+            text = "还原"
+            textSize = 12.5f
+            setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
+            minHeight = (44 * dp).toInt()
+            gravity = Gravity.CENTER
+            setPadding((10 * dp).toInt(), 0, (10 * dp).toInt(), 0)
+            isClickable = true
+            isFocusable = true
+        }
+        val accentBlueColor = ContextCompat.getColor(activity, R.color.accent_blue)
+        val btnOverlaySave = TextView(activity).apply {
+            text = "保存"
+            textSize = 13f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            minHeight = (36 * dp).toInt()
+            setPadding((16 * dp).toInt(), (6 * dp).toInt(), (16 * dp).toInt(), (6 * dp).toInt())
+            background = RippleDrawable(
+                ColorStateList.valueOf(Color.argb(60, 255, 255, 255)),
+                GradientDrawable().apply {
+                    setColor(accentBlueColor)
+                    cornerRadius = 10f * dp
+                },
+                null
+            )
+            isClickable = true
+            isFocusable = true
+        }
+        overlayTopBar.addView(btnOverlayBack)
+        overlayTopBar.addView(tvOverlayTitle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        overlayTopBar.addView(btnOverlayRevert)
+        overlayTopBar.addView(btnOverlaySave, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            marginStart = (4 * dp).toInt()
+        })
+        singleBlockOverlay.addView(overlayTopBar)
+
+        val overlaySecretBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable().apply {
+                setColor(if (isNightUi) Color.argb(46, 245, 158, 11) else Color.parseColor("#FEF3C7"))
+                cornerRadius = 10f * dp
+                setStroke(
+                    (1 * dp).toInt().coerceAtLeast(1),
+                    if (isNightUi) Color.argb(120, 251, 191, 36) else Color.parseColor("#F59E0B")
+                )
+            }
+            setPadding((10 * dp).toInt(), (7 * dp).toInt(), (8 * dp).toInt(), (7 * dp).toInt())
+            visibility = View.GONE
+        }
+        val tvOverlaySecret = TextView(activity).apply {
+            text = "⚠ 此块含敏感凭据，建议脱敏"
+            textSize = 11.5f
+            setTextColor(if (isNightUi) Color.parseColor("#FCD34D") else Color.parseColor("#B45309"))
+        }
+        val btnOverlayRedact = TextView(activity).apply {
+            text = "一键脱敏此块"
+            textSize = 11.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(if (isNightUi) Color.parseColor("#FEF3C7") else Color.parseColor("#92400E"))
+            background = GradientDrawable().apply {
+                setColor(if (isNightUi) Color.argb(72, 245, 158, 11) else Color.argb(45, 217, 119, 6))
+                cornerRadius = 8f * dp
+            }
+            setPadding((9 * dp).toInt(), (4 * dp).toInt(), (9 * dp).toInt(), (4 * dp).toInt())
+            isClickable = true
+            isFocusable = true
+        }
+        overlaySecretBar.addView(tvOverlaySecret, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = (8 * dp).toInt()
+        })
+        overlaySecretBar.addView(btnOverlayRedact)
+        singleBlockOverlay.addView(
+            overlaySecretBar,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = (8 * dp).toInt()
+            }
+        )
+
+        val etSingleBlock = EditText(activity).apply {
+            hint = "修改此块 Markdown 原文..."
+            textSize = 13.5f
+            typeface = Typeface.MONOSPACE
+            setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
+            setHintTextColor(ContextCompat.getColor(activity, R.color.text_muted))
+            background = GradientDrawable().apply {
+                setColor(ContextCompat.getColor(activity, R.color.bg_card_tool))
+                cornerRadius = 12f * dp
+                setStroke((1.5f * dp).toInt().coerceAtLeast(2), accentBlueColor)
+            }
+            gravity = Gravity.TOP or Gravity.START
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+            setLineSpacing(0f, 1.4f)
+            isVerticalScrollBarEnabled = true
+        }
+        singleBlockOverlay.addView(etSingleBlock, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        layerHost.addView(mainLayer, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        layerHost.addView(singleBlockOverlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        // =====================================================================
+        // State Synchronization & Event Wiring
+        // =====================================================================
+        fun hideIme() {
+            val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
+            val token = sheet.currentFocus?.windowToken ?: etSingleBlock.windowToken ?: etSource.windowToken ?: root.windowToken
+            imm.hideSoftInputFromWindow(token, 0)
+        }
+
+        fun updateOverlaySecretBanner() {
+            val txt = etSingleBlock.text?.toString().orEmpty()
+            overlaySecretBar.visibility = if (SENSITIVE_SECRET_RE.containsMatchIn(txt)) View.VISIBLE else View.GONE
+        }
+
+        lateinit var overlayBackCallback: OnBackPressedCallback
+
+        fun closeSingleBlockOverlay() {
+            hideIme()
+            editingOverlayPos = -1
+            overlayBackCallback.isEnabled = false
+            singleBlockOverlay.animate().cancel()
+            singleBlockOverlay.visibility = View.GONE
+            mainLayer.visibility = View.VISIBLE
+        }
+
+        overlayBackCallback = object : OnBackPressedCallback(false) {
+            override fun handleOnBackPressed() {
+                if (singleBlockOverlay.visibility == View.VISIBLE) {
+                    closeSingleBlockOverlay()
+                }
+            }
+        }
+        sheet.onBackPressedDispatcher.addCallback(sheet, overlayBackCallback)
+
+        fun openSingleBlockOverlay(pos: Int, block: ShareBlock) {
+            editingOverlayPos = pos
+            editingOverlayOriginalRaw = block.rawMarkdown
+            tvOverlayTitle.text = blockEditTitle(block)
+            etSingleBlock.setText(block.rawMarkdown)
+            etSingleBlock.setSelection(etSingleBlock.text?.length ?: 0)
+            updateOverlaySecretBanner()
+            // Hide mainLayer from keyboard focus and TalkBack traversal while overlay is active
+            mainLayer.visibility = View.INVISIBLE
+            overlayBackCallback.isEnabled = true
+            singleBlockOverlay.visibility = View.VISIBLE
+            singleBlockOverlay.alpha = 0f
+            singleBlockOverlay.translationX = 28f * dp
+            singleBlockOverlay.animate()
+                .alpha(1f)
+                .translationX(0f)
+                .setDuration(160L)
+                .start()
+            etSingleBlock.requestFocus()
+            etSingleBlock.post {
+                val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.showSoftInput(etSingleBlock, InputMethodManager.SHOW_IMPLICIT)
+            }
+        }
+
+        fun setSourceTextSilently(text: String) {
+            syncingSourceText = true
+            try {
+                etSource.setText(text)
+                etSource.setSelection(text.length)
+            } finally {
+                syncingSourceText = false
+            }
+        }
+
+        fun refreshVisualStatsAndApply() {
+            tabBar.updateTabTitle(0, "可视选块 (${blocks.size})")
+            val isEmptyList = blocks.isEmpty()
+            rvBlocks.visibility = if (isEmptyList) View.GONE else View.VISIBLE
+            tvBlocksEmpty.visibility = if (isEmptyList) View.VISIBLE else View.GONE
+
+            val selectedCount = blocks.count { it.selectionState() != SelectionTriState.UNCHECKED }
+            val serialized = serializeBlocksToMarkdown(blocks)
+            val totalChars = serialized.length
+            tvSelectedStat.text = if (selectedCount == 0) {
+                "已选 0/${blocks.size} 块 · 请至少保留 1 块"
+            } else {
+                "已选 $selectedCount/${blocks.size} 块 · 约 $totalChars 字"
+            }
+
+            val secretBlockCount = blocks.count { it.selectionState() != SelectionTriState.UNCHECKED && blockContainsSecret(it) }
+            if (secretBlockCount > 0) {
+                tvEditorSecretWarn.text = "⚠ 检测到 $secretBlockCount 块含敏感凭据，可一键原地脱敏"
+                editorSecretBanner.visibility = View.VISIBLE
+            } else {
+                editorSecretBanner.visibility = View.GONE
+            }
+
+            val canApply = if (isSourceTab) {
+                etSource.text?.toString().orEmpty().trim().isNotEmpty()
+            } else {
+                selectedCount > 0 && serialized.trim().isNotEmpty()
+            }
+            btnApply.isEnabled = canApply
+            btnApply.alpha = if (canApply) 1f else 0.45f
+        }
+
+        lateinit var blockAdapter: ShareBlockAdapter
+        blockAdapter = ShareBlockAdapter(
+            context = activity,
+            markwon = editorMarkwon,
+            blocks = blocks,
+            maxPreviewChars = maxPreviewChars,
+            onBlockSelectionChanged = {
+                refreshVisualStatsAndApply()
+            },
+            onRequestEditBlock = { pos, block ->
+                openSingleBlockOverlay(pos, block)
+            },
+            onRedactBlockClick = { pos, block ->
+                if (redactBlock(block, ::redactSensitiveText)) {
+                    blockAdapter.notifyItemChanged(pos)
+                    refreshVisualStatsAndApply()
+                    Toast.makeText(activity, "已原地脱敏该块", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onUndoRedactClick = { pos, block ->
+                if (undoBlockRedact(block)) {
+                    blockAdapter.notifyItemChanged(pos)
+                    refreshVisualStatsAndApply()
+                    Toast.makeText(activity, "已撤销该块脱敏", Toast.LENGTH_SHORT).show()
+                }
+            }
+        )
+        rvBlocks.adapter = blockAdapter
+
+        // Quick action bar handlers
+        btnAll.setOnClickListener {
+            blocks.forEach { it.setBlockSelected(true) }
+            blockAdapter.notifyDataSetChanged()
+            refreshVisualStatsAndApply()
+        }
+        btnKeyOnly.setOnClickListener {
+            val hasAnyKey = blocks.any { it.isKeyPoint }
+            if (hasAnyKey) {
+                blocks.forEach { it.setBlockSelected(it.isKeyPoint) }
+            } else if (blocks.isNotEmpty()) {
+                blocks.forEachIndexed { i, b -> b.setBlockSelected(i == 0) }
+            }
+            blockAdapter.notifyDataSetChanged()
+            refreshVisualStatsAndApply()
+        }
+        btnStripCode.setOnClickListener {
+            var stripped = 0
+            for (blk in blocks) {
+                if (blk.type == ShareBlockType.CODE && blk.selectionState() != SelectionTriState.UNCHECKED) {
+                    blk.setBlockSelected(false)
+                    stripped++
+                }
+            }
+            blockAdapter.notifyDataSetChanged()
+            refreshVisualStatsAndApply()
+            if (stripped > 0) {
+                Toast.makeText(activity, "已取消勾选 $stripped 个代码块", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(activity, "当前已无选中的代码块", Toast.LENGTH_SHORT).show()
+            }
+        }
+        btnClearAll.setOnClickListener {
+            blocks.forEach { it.setBlockSelected(false) }
+            blockAdapter.notifyDataSetChanged()
+            refreshVisualStatsAndApply()
+        }
+
+        // In-place bulk redaction (never kicks user to source tab!)
+        btnEditorRedactAll.setOnClickListener {
+            var count = 0
+            for (i in blocks.indices) {
+                if (redactBlock(blocks[i], ::redactSensitiveText)) {
+                    count++
+                }
+            }
+            if (count > 0) {
+                blockAdapter.notifyDataSetChanged()
+                refreshVisualStatsAndApply()
+                Toast.makeText(activity, "已原地脱敏 $count 块敏感内容，保留全部勾选态", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        // Source text dirty watcher
+        etSource.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                if (!syncingSourceText && isSourceTab) {
+                    sourceDirty = true
+                    refreshVisualStatsAndApply()
+                }
+            }
+        })
+
+        etSingleBlock.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                if (singleBlockOverlay.visibility == View.VISIBLE) {
+                    updateOverlaySecretBanner()
+                }
+            }
+        })
+
+        // Overlay actions
+        btnOverlayBack.setOnClickListener { closeSingleBlockOverlay() }
+        btnOverlayRevert.setOnClickListener {
+            etSingleBlock.setText(editingOverlayOriginalRaw)
+            etSingleBlock.setSelection(editingOverlayOriginalRaw.length)
+            updateOverlaySecretBanner()
+            Toast.makeText(activity, "已还原此块修改前内容", Toast.LENGTH_SHORT).show()
+        }
+        btnOverlayRedact.setOnClickListener {
+            val cur = etSingleBlock.text?.toString().orEmpty()
+            val redacted = redactSensitiveText(cur)
+            if (redacted != cur) {
+                etSingleBlock.setText(redacted)
+                etSingleBlock.setSelection(redacted.length)
+                updateOverlaySecretBanner()
+                Toast.makeText(activity, "已脱敏此块敏感凭据", Toast.LENGTH_SHORT).show()
+            }
+        }
+        btnOverlaySave.setOnClickListener {
+            val pos = editingOverlayPos
+            val updatedRaw = etSingleBlock.text?.toString().orEmpty()
+            if (updatedRaw.trim().isEmpty()) {
+                Toast.makeText(activity, "块内容不能为空，如需排除请取消勾选该块", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            if (pos in blocks.indices) {
+                val replacement = applyBlockEdit(blocks[pos], updatedRaw)
+                closeSingleBlockOverlay()
+                if (replacement.size == 1 && replacement[0] === blocks[pos]) {
+                    blockAdapter.notifyItemChanged(pos)
+                } else if (replacement.isNotEmpty()) {
+                    val spliced = ArrayList<ShareBlock>(blocks.size - 1 + replacement.size).apply {
+                        addAll(blocks.subList(0, pos))
+                        addAll(replacement)
+                        addAll(blocks.subList(pos + 1, blocks.size))
+                    }
+                    blockAdapter.replaceBlocks(spliced)
+                }
+                refreshVisualStatsAndApply()
+            } else {
+                closeSingleBlockOverlay()
+            }
+        }
+
+        // Tab switch with sourceDirty guard
+        tabBar.onTabSelected = { idx, _ ->
+            val wantSource = idx == 1
+            if (wantSource != isSourceTab) {
+                isSourceTab = wantSource
+                if (isSourceTab) {
+                    setSourceTextSilently(serializeBlocksToMarkdown(blocks))
+                    sourceDirty = false
+                    visualPanel.visibility = View.GONE
+                    sourcePanel.visibility = View.VISIBLE
+                } else {
+                    hideIme()
+                    if (sourceDirty) {
+                        val reparsed = parseMarkdownBlocks(etSource.text?.toString().orEmpty())
+                        blockAdapter.replaceBlocks(reparsed)
+                        sourceDirty = false
+                        Toast.makeText(activity, "已按修改后的源码重新拆分为 ${blocks.size} 块", Toast.LENGTH_SHORT).show()
+                    }
+                    sourcePanel.visibility = View.GONE
+                    visualPanel.visibility = View.VISIBLE
+                }
+                refreshVisualStatsAndApply()
+            }
+        }
+
+        btnCloseSheet.setOnClickListener {
+            hideIme()
+            sheet.dismiss()
+        }
+        btnReset.setOnClickListener {
+            hideIme()
+            sheet.dismiss()
+            onResetFull()
+        }
+        btnApply.setOnClickListener {
+            val finalMd: String
+            val blocksOut: MutableList<ShareBlock>?
+            if (isSourceTab) {
+                finalMd = etSource.text?.toString().orEmpty().trim()
+                blocksOut = if (sourceDirty) {
+                    parseMarkdownBlocks(finalMd)
+                } else {
+                    cloneShareBlocks(blocks)
+                }
+            } else {
+                finalMd = serializeBlocksToMarkdown(blocks).trim()
+                blocksOut = cloneShareBlocks(blocks)
+            }
+            if (finalMd.isEmpty()) {
+                Toast.makeText(activity, "请至少保留 1 块内容", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            hideIme()
+            sheet.dismiss()
+            onApply(finalMd, blocksOut)
+        }
 
         val lifecycleOwner = activity as? LifecycleOwner
         val destroyObserver = object : DefaultLifecycleObserver {
@@ -2851,9 +3954,12 @@ object MessageShareHelper {
             onDismissed()
         }
 
-        updateBlocksUi()
-        updateModeUi()
-        sheet.setContentView(root)
+        refreshVisualStatsAndApply()
+        val screenH = activity.resources.displayMetrics.heightPixels
+        val sheetHeightPx = (screenH * 0.90f).toInt()
+            .coerceAtLeast((420 * dp).toInt())
+            .coerceAtMost(screenH)
+        sheet.setContentView(root, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, sheetHeightPx))
         sheet.show()
         return sheet
     }

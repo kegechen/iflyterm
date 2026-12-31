@@ -118,4 +118,5 @@ dependencies {
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     implementation("org.apache.commons:commons-compress:1.26.2")
     add("voiceBetaImplementation", files("libs/sherpa-onnx-static-link-onnxruntime-1.13.8.aar"))
+    testImplementation("junit:junit:4.13.2")
 }

@@ -22,16 +22,21 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
 import android.graphics.drawable.RippleDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.text.Editable
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.view.ActionMode
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
+import android.view.Menu
+import android.view.MenuItem
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -64,6 +69,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.checkbox.MaterialCheckBox
@@ -111,6 +117,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.lang.ref.Reference
+import java.lang.ref.WeakReference
 import java.net.URLDecoder
 import java.util.Locale
 
@@ -135,6 +142,7 @@ class ChatActivity : AppCompatActivity() {
     private lateinit var binding: ActivityChatBinding
     private lateinit var markwon: Markwon
     private lateinit var inlineAudioPlayer: ChatInlineAudioPlayer
+    private lateinit var selectionController: SelectionActionController
     private lateinit var adapter: ChatMessageAdapter
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
@@ -380,6 +388,7 @@ class ChatActivity : AppCompatActivity() {
 
         markwon = Markwon.builder(this)
             .usePlugin(StrikethroughPlugin.create())
+            .usePlugin(ListMetaMarkwonPlugin())
             .usePlugin(object : AbstractMarkwonPlugin() {
                 override fun configureTheme(builder: MarkwonTheme.Builder) {
                     val dp = resources.displayMetrics.density
@@ -418,6 +427,8 @@ class ChatActivity : AppCompatActivity() {
             }
         }
 
+        setupSelectionActionController()
+
         adapter = ChatMessageAdapter(
             markwon = markwon,
             scope = scope,
@@ -425,6 +436,7 @@ class ChatActivity : AppCompatActivity() {
             expandedToolIds = warmSession.expandedToolIds,
             expandedThinkingIds = warmSession.expandedThinkingIds,
             inlineAudioPlayer = inlineAudioPlayer,
+            selectionController = selectionController,
             onSaveAudioFile = { remotePath, fileName -> showAudioDownloadSheet(remotePath, fileName) },
             onDownloadFile = { remotePath, msgCreatedAtMs -> confirmAndDownloadFile(remotePath, msgCreatedAtMs) },
             onPreviewImage = { remotePath, galleryPaths ->
@@ -433,8 +445,8 @@ class ChatActivity : AppCompatActivity() {
             },
             onOpenUrl = { url -> handleMarkdownLink(this, url) },
             onCopyText = { text -> copyToClipboard(text) },
-            onFreeSelectText = { title, text, quoteSeq, quoteRole, isCodeSnippet ->
-                showFreeSelectDialog(title, text, quoteSeq, quoteRole, isCodeSnippet)
+            onFreeSelectText = { title, text, quoteSeq, quoteRole, isCodeSnippet, codeLang, sourceItem ->
+                showFreeSelectDialog(title, text, quoteSeq, quoteRole, isCodeSnippet, codeLang, sourceItem)
             },
             onShareReply = { item -> openShareSheetForReply(item) },
             onQuoteItem = { item -> quoteChatItem(item) },
@@ -756,38 +768,168 @@ class ChatActivity : AppCompatActivity() {
         Toast.makeText(this, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
     }
 
+    private fun setupSelectionActionController() {
+        val dp = resources.displayMetrics.density
+        val surfaceBg = ContextCompat.getColor(this, R.color.bg_surface)
+        val borderColor = ContextCompat.getColor(this, R.color.border_subtle)
+        val accentBlue = ContextCompat.getColor(this, R.color.accent_blue)
+
+        // Capsule styling for outer rootChat selection bar (WCAG AA compliant in light & dark modes)
+        binding.barSelectionActions.background = GradientDrawable().apply {
+            setColor(surfaceBg)
+            cornerRadius = 22f * dp
+            setStroke((1 * dp).toInt().coerceAtLeast(1), borderColor)
+        }
+        val sharePill = RippleDrawable(
+            ColorStateList.valueOf(Color.argb(64, 255, 255, 255)),
+            GradientDrawable().apply {
+                setColor(accentBlue)
+                cornerRadius = 18f * dp
+            },
+            null
+        )
+        val insetV = (4 * dp).toInt()
+        binding.btnSelShareCard.background = InsetDrawable(sharePill, 0, insetV, 0, insetV)
+
+        // Enforce strict focus isolation on container + all children so clicks never clear TextView selection
+        val nonFocusableViews = arrayOf<View>(
+            binding.barSelectionActions,
+            binding.tvSelectionCount,
+            binding.viewSelDivider,
+            binding.btnSelQuote,
+            binding.btnSelShareCard,
+            binding.btnSelClose
+        )
+        for (v in nonFocusableViews) {
+            v.isFocusable = false
+            v.isFocusableInTouchMode = false
+        }
+
+        selectionController = SelectionActionController(
+            barContainer = binding.barSelectionActions,
+            tvCount = binding.tvSelectionCount,
+            viewDivider = binding.viewSelDivider,
+            btnQuote = binding.btnSelQuote,
+            btnShareCard = binding.btnSelShareCard,
+            btnClose = binding.btnSelClose,
+            canQuoteProvider = { canQuoteCurrentSession() },
+            onQuoteSelection = { resolved ->
+                setPendingQuote(
+                    seq = resolved.meta.item.seq.toLong(),
+                    role = resolved.meta.item.role.ifBlank { ChatQuoteHelper.ROLE_ASSISTANT },
+                    rawText = resolved.markdown,
+                    isSelection = true
+                )
+            },
+            onShareSelection = { resolved ->
+                openShareSheetForReply(
+                    item = resolved.meta.item,
+                    initialCustomMarkdown = resolved.markdown,
+                    isSelection = true
+                )
+            },
+            onSelectionEmptyHint = { msg ->
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+
+    private fun wrapCodeMarkdown(code: String, lang: String): String {
+        val fenceLen = maxOf(3, SpannedToMarkdown.longestBacktickRun(code) + 1)
+        val fence = "`".repeat(fenceLen)
+        val cleanLang = lang.trim()
+        return "$fence$cleanLang\n$code\n$fence"
+    }
+
     private fun showFreeSelectDialog(
         title: String,
         text: String,
         quoteSeq: Long = 0L,
         quoteRole: String = "",
-        isCodeSnippet: Boolean = false
+        isCodeSnippet: Boolean = false,
+        codeLang: String = "",
+        sourceItem: AgyChatItem? = null
     ) {
-        if (quoteRole.isBlank() || !canQuoteCurrentSession()) {
-            ThemeHelper.showTextViewerSheet(
-                context = this,
-                title = title,
-                text = text,
-                monospace = true,
-                primaryActionText = "复制全部",
-                onPrimaryAction = { copyToClipboard(text) }
-            )
-            return
-        }
         val dp = resources.displayMetrics.density
+        val canQuote = quoteRole.isNotBlank() && canQuoteCurrentSession()
+        val accentBlue = ContextCompat.getColor(this, R.color.accent_blue)
+        val accentBlueText = ContextCompat.getColor(this, R.color.accent_blue_text)
+        val textPrimary = ContextCompat.getColor(this, R.color.text_primary)
+        val textSecondary = ContextCompat.getColor(this, R.color.text_secondary)
+        val bgOptionSelected = ContextCompat.getColor(this, R.color.bg_option_selected)
+        val bgCardTool = ContextCompat.getColor(this, R.color.bg_card_tool)
+        val borderSubtle = ContextCompat.getColor(this, R.color.border_subtle)
+
         val (sheet, root) = ThemeHelper.createStyledSheet(this)
+        // Lock dragging so selection handle drags never accidentally dismiss the sheet.
+        // Do NOT overwrite setOnShowListener (ThemeHelper configures transparent background + EXPANDED).
+        sheet.behavior.isDraggable = false
+        if (root.childCount > 0) {
+            root.getChildAt(0).visibility = View.GONE
+        }
+
+        // Top header row with 48dp Close button
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, (6 * dp).toInt())
+        }
+        val tvTitle = TextView(this).apply {
+            this.text = title
+            textSize = 17f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(textPrimary)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val closeRipple = android.util.TypedValue()
+        val hasCloseRipple = theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, closeRipple, true) && closeRipple.resourceId != 0
+        val btnCloseTop = TextView(this).apply {
+            this.text = "✕"
+            textSize = 16f
+            setTextColor(textSecondary)
+            gravity = Gravity.CENTER
+            contentDescription = "关闭"
+            if (hasCloseRipple) setBackgroundResource(closeRipple.resourceId)
+            isClickable = true
+            isFocusable = false
+            isFocusableInTouchMode = false
+            setOnClickListener { sheet.dismiss() }
+        }
+        headerRow.addView(tvTitle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        headerRow.addView(btnCloseTop, LinearLayout.LayoutParams((48 * dp).toInt(), (48 * dp).toInt()))
+        root.addView(headerRow)
+
+        // Real-time selection status banner
+        val tvSelStatus = TextView(this).apply {
+            this.text = "长按自由划选 · 底部按钮将自动切为「选中态」"
+            textSize = 12f
+            setTextColor(textSecondary)
+            background = GradientDrawable().apply {
+                setColor(bgCardTool)
+                cornerRadius = 9f * dp
+                setStroke((1 * dp).toInt().coerceAtLeast(1), borderSubtle)
+            }
+            setPadding((10 * dp).toInt(), (6 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt())
+            isFocusable = false
+            isFocusableInTouchMode = false
+        }
         root.addView(
-            ThemeHelper.createSheetHeader(
-                this,
-                title,
-                "长按自由划选复制，或划选后点「引用」局部引用"
-            )
+            tvSelStatus,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = (8 * dp).toInt()
+            }
         )
-        val tv = TextView(this).apply {
+
+        var snapStart = -1
+        var snapEnd = -1
+        var snapTimeMs = 0L
+
+        val tv = SelectionAwareTextView(this).apply {
             this.text = text
             textSize = 13f
             typeface = Typeface.MONOSPACE
-            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_primary))
+            setTextColor(textPrimary)
             highlightColor = ContextCompat.getColor(this@ChatActivity, R.color.text_highlight)
             setLineSpacing(0f, 1.32f)
             setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
@@ -804,80 +946,176 @@ class ChatActivity : AppCompatActivity() {
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
 
+        // Bottom 48dp three-button action bar (non-focusable to protect TextView selection)
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             setPadding(0, (10 * dp).toInt(), 0, 0)
+            isFocusable = false
+            isFocusableInTouchMode = false
         }
         val btnHPad = (8 * dp).toInt()
-        val btnClose = MaterialButton(
-            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
-        ).apply {
-            this.text = "关闭"
+        val btnMinH = (48 * dp).toInt()
+
+        fun makeSheetActionButton(label: String): TextView = TextView(this).apply {
+            this.text = label
             textSize = 13f
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            minWidth = 0
-            minimumWidth = 0
-            setPadding(btnHPad, paddingTop, btnHPad, paddingBottom)
-            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_secondary))
-            setOnClickListener { sheet.dismiss() }
+            minHeight = btnMinH
+            setPadding(btnHPad, (10 * dp).toInt(), btnHPad, (10 * dp).toInt())
+            isClickable = true
+            isFocusable = false
+            isFocusableInTouchMode = false
         }
-        val btnQuote = MaterialButton(
-            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
-        ).apply {
-            this.text = "引用"
-            textSize = 13f
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            minWidth = 0
-            minimumWidth = 0
-            setPadding(btnHPad, paddingTop, btnHPad, paddingBottom)
-            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.accent_blue))
-            setOnClickListener {
-                val rawStart = tv.selectionStart
-                val rawEnd = tv.selectionEnd
-                val selStart = minOf(rawStart, rawEnd)
-                val selEnd = maxOf(rawStart, rawEnd)
-                val selected = if (selStart >= 0 && selEnd > selStart && selEnd <= tv.text.length) {
-                    tv.text.subSequence(selStart, selEnd).toString().trim()
-                } else {
-                    ""
-                }
-                sheet.dismiss()
-                if (selected.isNotEmpty()) {
-                    setPendingQuote(quoteSeq, quoteRole, selected, isSelection = true)
-                } else {
-                    setPendingQuote(quoteSeq, quoteRole, text, isSelection = isCodeSnippet)
-                }
+
+        val btnQuote = if (canQuote) makeSheetActionButton("引用全文") else null
+        val btnShare = makeSheetActionButton("分享卡片")
+        val btnCopy = makeSheetActionButton("复制全部")
+
+        fun styleButton(btn: TextView, primary: Boolean) {
+            if (primary) {
+                btn.setTextColor(Color.WHITE)
+                btn.background = RippleDrawable(
+                    ColorStateList.valueOf(Color.argb(64, 255, 255, 255)),
+                    GradientDrawable().apply {
+                        setColor(accentBlue)
+                        cornerRadius = 12f * dp
+                    },
+                    null
+                )
+            } else {
+                btn.setTextColor(textPrimary)
+                btn.background = RippleDrawable(
+                    ColorStateList.valueOf(Color.argb(36, 37, 99, 235)),
+                    GradientDrawable().apply {
+                        setColor(bgCardTool)
+                        cornerRadius = 12f * dp
+                        setStroke((1 * dp).toInt().coerceAtLeast(1), borderSubtle)
+                    },
+                    null
+                )
             }
         }
-        val btnCopy = MaterialButton(this).apply {
-            this.text = "复制全部"
-            textSize = 13f
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            minWidth = 0
-            minimumWidth = 0
-            setPadding(btnHPad, paddingTop, btnHPad, paddingBottom)
-            setOnClickListener {
-                sheet.dismiss()
-                copyToClipboard(text)
+
+        fun resolveSelectedText(): String? {
+            val content = tv.text ?: return null
+            val liveS = minOf(tv.selectionStart, tv.selectionEnd)
+            val liveE = maxOf(tv.selectionStart, tv.selectionEnd)
+            if (liveS >= 0 && liveE > liveS && liveE <= content.length) {
+                val sub = content.subSequence(liveS, liveE).toString().trim()
+                if (sub.isNotEmpty()) return sub
+            }
+            if (snapStart >= 0 && snapEnd > snapStart && snapEnd <= content.length &&
+                SystemClock.elapsedRealtime() - snapTimeMs <= 600L
+            ) {
+                val sub = content.subSequence(snapStart, snapEnd).toString().trim()
+                if (sub.isNotEmpty()) return sub
+            }
+            return null
+        }
+
+        fun updateSelectionButtons(selStart: Int, selEnd: Int) {
+            val s = minOf(selStart, selEnd)
+            val e = maxOf(selStart, selEnd)
+            val content = tv.text ?: ""
+            val hasSel = s >= 0 && e > s && e <= content.length
+            if (hasSel) {
+                snapStart = s
+                snapEnd = e
+                snapTimeMs = SystemClock.elapsedRealtime()
+                val selStr = content.subSequence(s, e).toString()
+                val statusLabel = if (isCodeSnippet) {
+                    val lines = selStr.count { it == '\n' } + 1
+                    "✓ 已选中代码 · $lines 行 · 按钮已自动切为「选中态」"
+                } else {
+                    "✓ 已选中 ${selStr.trim().length} 字 · 按钮已自动切为「选中态」"
+                }
+                tvSelStatus.text = statusLabel
+                tvSelStatus.setTextColor(accentBlueText)
+                (tvSelStatus.background as? GradientDrawable)?.apply {
+                    setColor(bgOptionSelected)
+                    setStroke((1 * dp).toInt().coerceAtLeast(1), ContextCompat.getColor(this@ChatActivity, R.color.border_alias_chip))
+                }
+                btnQuote?.text = "引用选中"
+                btnShare.text = "↗ 分享选中"
+                btnCopy.text = "复制选中"
+                btnQuote?.let { styleButton(it, primary = false) }
+                styleButton(btnShare, primary = true)
+                styleButton(btnCopy, primary = false)
+            } else {
+                tvSelStatus.text = "长按自由划选 · 底部按钮将自动切为「选中态」"
+                tvSelStatus.setTextColor(textSecondary)
+                (tvSelStatus.background as? GradientDrawable)?.apply {
+                    setColor(bgCardTool)
+                    setStroke((1 * dp).toInt().coerceAtLeast(1), borderSubtle)
+                }
+                btnQuote?.text = "引用全文"
+                btnShare.text = "分享卡片"
+                btnCopy.text = "复制全部"
+                btnQuote?.let { styleButton(it, primary = false) }
+                styleButton(btnShare, primary = false)
+                styleButton(btnCopy, primary = false)
             }
         }
-        btnRow.addView(btnClose, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f))
+
+        tv.onSelectionChangedListener = { _, selStart, selEnd ->
+            updateSelectionButtons(selStart, selEnd)
+        }
+
+        btnQuote?.setOnClickListener {
+            val selected = resolveSelectedText()
+            sheet.dismiss()
+            if (!selected.isNullOrEmpty()) {
+                setPendingQuote(quoteSeq, quoteRole, selected, isSelection = true)
+            } else {
+                setPendingQuote(quoteSeq, quoteRole, text, isSelection = isCodeSnippet)
+            }
+        }
+        btnShare.setOnClickListener {
+            val selected = resolveSelectedText()
+            val fullMd = if (isCodeSnippet) wrapCodeMarkdown(text, codeLang) else text
+            val hasExplicitSelection = !selected.isNullOrEmpty()
+            val customMd = when {
+                hasExplicitSelection -> if (isCodeSnippet) wrapCodeMarkdown(selected!!, codeLang) else selected
+                isCodeSnippet || (sourceItem != null && fullMd != sourceItem.content) -> fullMd
+                else -> null
+            }
+            sheet.dismiss()
+            openShareSheetForSnippet(
+                fullMarkdown = fullMd,
+                selectedMarkdown = customMd,
+                isSelection = customMd != null,
+                sourceItem = sourceItem
+            )
+        }
+        btnCopy.setOnClickListener {
+            val selected = resolveSelectedText()
+            sheet.dismiss()
+            copyToClipboard(if (!selected.isNullOrEmpty()) selected else text)
+        }
+
+        if (btnQuote != null) {
+            btnRow.addView(btnQuote, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            btnRow.addView(
+                btnShare,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f).apply {
+                    marginStart = (8 * dp).toInt()
+                }
+            )
+        } else {
+            btnRow.addView(btnShare, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f))
+        }
         btnRow.addView(
-            btnQuote,
+            btnCopy,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginStart = (8 * dp).toInt()
             }
         )
-        btnRow.addView(
-            btnCopy,
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f).apply {
-                marginStart = (8 * dp).toInt()
-            }
-        )
         root.addView(btnRow)
+        updateSelectionButtons(-1, -1)
         MonitorSheetHelper.showLifecycleBoundSheet(this, sheet, root)
     }
 
@@ -975,7 +1213,11 @@ class ChatActivity : AppCompatActivity() {
         updateActionButton()
     }
 
-    private fun openShareSheetForReply(item: AgyChatItem) {
+    private fun openShareSheetForReply(
+        item: AgyChatItem,
+        initialCustomMarkdown: String? = null,
+        isSelection: Boolean = false
+    ) {
         val rawTitle = binding.tvChatTitle.text?.toString().orEmpty().trim()
         val cleanTitle = if (rawTitle == "加载中..." || rawTitle == "新会话" || rawTitle.isBlank()) {
             ""
@@ -993,7 +1235,8 @@ class ChatActivity : AppCompatActivity() {
         val tsLabel = UiFormatHelper.parseIsoUtcMillis(item.createdAt)
             ?.let { UiFormatHelper.formatBubbleTime(it) }
             ?: formatRelativeTime(item.createdAt)
-        val questionText = adapter.findPrecedingUserQuestion(item)
+        val isAssistant = item.role != "user"
+        val questionText = if (isAssistant) adapter.findPrecedingUserQuestion(item) else ""
         MessageShareHelper.showShareSheet(
             activity = this,
             scope = scope,
@@ -1003,7 +1246,52 @@ class ChatActivity : AppCompatActivity() {
                 sessionTitle = cleanTitle,
                 provider = provider,
                 timestampLabel = tsLabel
+            ),
+            initialCustomMarkdown = initialCustomMarkdown,
+            isSelection = isSelection
+        )
+    }
+
+    private fun openShareSheetForSnippet(
+        fullMarkdown: String,
+        selectedMarkdown: String?,
+        isSelection: Boolean,
+        sourceItem: AgyChatItem?
+    ) {
+        if (sourceItem != null) {
+            openShareSheetForReply(
+                item = sourceItem,
+                initialCustomMarkdown = selectedMarkdown,
+                isSelection = isSelection
             )
+            return
+        }
+        val rawTitle = binding.tvChatTitle.text?.toString().orEmpty().trim()
+        val cleanTitle = if (rawTitle == "加载中..." || rawTitle == "新会话" || rawTitle.isBlank()) {
+            ""
+        } else {
+            rawTitle
+        }
+        val provider = when {
+            conversationId.startsWith("agy-desktop:") -> "agy-desktop"
+            conversationId.startsWith("claude:") -> "claude"
+            conversationId.startsWith("codex:") -> "codex"
+            conversationId.startsWith("pi:") -> "pi"
+            conversationId.isNotBlank() -> "agy"
+            else -> ""
+        }
+        MessageShareHelper.showShareSheet(
+            activity = this,
+            scope = scope,
+            payload = MessageShareHelper.SharePayload(
+                answerMarkdown = fullMarkdown,
+                questionText = "",
+                sessionTitle = cleanTitle,
+                provider = provider,
+                timestampLabel = ""
+            ),
+            initialCustomMarkdown = selectedMarkdown,
+            isSelection = isSelection
         )
     }
 
@@ -1011,7 +1299,17 @@ class ChatActivity : AppCompatActivity() {
         val parsed = ChatQuoteHelper.extractAll(item.content)
         val copyText = parsed.bodyText.ifBlank { if (parsed.isVoice) "" else item.content }
         val opts = mutableListOf(
-            ThemeHelper.SheetAction("复制内容") { copyToClipboard(copyText) }
+            ThemeHelper.SheetAction("复制内容") { copyToClipboard(copyText) },
+            ThemeHelper.SheetAction("自由选字 / 分享卡片", "划选任意片段或生成分享卡片") {
+                showFreeSelectDialog(
+                    title = "用户消息 · 自由选字",
+                    text = copyText.ifBlank { item.content },
+                    quoteSeq = item.seq.toLong(),
+                    quoteRole = ChatQuoteHelper.ROLE_USER,
+                    isCodeSnippet = false,
+                    sourceItem = item
+                )
+            }
         )
         if (activeSessionKind == "main" && boundPid > 0L) {
             opts.add(ThemeHelper.SheetAction("引用回复") { quoteChatItem(item) })
@@ -2868,6 +3166,9 @@ class ChatActivity : AppCompatActivity() {
         if (!forceResetBlank && newConvId == conversationId) {
             return
         }
+        if (::selectionController.isInitialized) {
+            selectionController.clearAll()
+        }
         if (binding.barChatSearch.visibility == View.VISIBLE) {
             closeChatSearch()
         }
@@ -3005,6 +3306,9 @@ class ChatActivity : AppCompatActivity() {
         io.qzz.ifly.agychat.voice.VoiceAudioRouteSheet.dismissIfShowing()
         if (::inlineAudioPlayer.isInitialized) {
             inlineAudioPlayer.release()
+        }
+        if (::selectionController.isInitialized) {
+            selectionController.clearAll()
         }
         stopMonitorPulse()
         dismissActiveAuthSheet()
@@ -4648,6 +4952,9 @@ class ChatActivity : AppCompatActivity() {
 
     private fun updateModeBars() {
         updateVoiceCallButtonVisibility()
+        if (::selectionController.isInitialized) {
+            selectionController.refreshCanQuote()
+        }
         val isSide = activeSessionKind != "main"
         val online = !isSide && boundPid > 0L
         val isAStudio = isCurrentAStudioSession()
@@ -6972,12 +7279,13 @@ class ChatMessageAdapter(
     private var expandedToolIds: MutableSet<String>,
     private var expandedThinkingIds: MutableSet<String>,
     private val inlineAudioPlayer: ChatInlineAudioPlayer,
+    private val selectionController: SelectionActionController,
     private val onSaveAudioFile: (String, String) -> Unit,
     private val onDownloadFile: (String, Long?) -> Unit,
     private val onPreviewImage: (String, List<String>) -> Unit,
     private val onOpenUrl: (String) -> Unit,
     private val onCopyText: (String) -> Unit,
-    private val onFreeSelectText: (String, String, Long, String, Boolean) -> Unit,
+    private val onFreeSelectText: (String, String, Long, String, Boolean, String, AgyChatItem?) -> Unit,
     private val onShareReply: (AgyChatItem) -> Unit,
     private val onQuoteItem: (AgyChatItem) -> Unit,
     private val onJumpToQuoteSeq: (Long) -> Unit,
@@ -7476,7 +7784,7 @@ class ChatMessageAdapter(
                 }
                 is DisplayRow.ToolGroup -> {
                     (holder as ToolVH).bindGroup(row.groupKey, row.items, expandedToolIds, onCopyText) { t, txt ->
-                        onFreeSelectText(t, txt, 0L, "", false)
+                        onFreeSelectText(t, txt, 0L, "", false, "", null)
                     }
                 }
                 is DisplayRow.Single -> {
@@ -7499,6 +7807,7 @@ class ChatMessageAdapter(
                             hostTag = hostTagProvider(),
                             expandedSet = expandedThinkingIds,
                             canQuote = canQuote,
+                            selectionController = selectionController,
                             onDownloadFile = onDownloadFile,
                             onPreviewImage = onPreviewImage,
                             onOpenUrl = onOpenUrl,
@@ -7512,7 +7821,7 @@ class ChatMessageAdapter(
                             onFileCardBound = { boundFileCardSeen = true }
                         )
                         is ToolVH -> holder.bind(item, expandedToolIds, onCopyText) { t, txt ->
-                            onFreeSelectText(t, txt, 0L, "", false)
+                            onFreeSelectText(t, txt, 0L, "", false, "", null)
                         }
                     }
                 }
@@ -7530,6 +7839,13 @@ class ChatMessageAdapter(
                 onCopyLocalPath = onCopyLocalPath,
                 onOptimisticClick = onOptimisticClick
             )
+        }
+    }
+
+    override fun onViewRecycled(holder: RecyclerView.ViewHolder) {
+        super.onViewRecycled(holder)
+        if (holder is AssistantVH) {
+            holder.unbindSelection(selectionController)
         }
     }
 
@@ -7818,15 +8134,60 @@ class ChatMessageAdapter(
     }
 
     class AssistantVH(private val b: ItemChatAssistantBinding) : RecyclerView.ViewHolder(b.root) {
+        private var boundItemId: String = ""
         private var boundContentKey: String = ""
         private var boundFileCardsVersion: Long = -1L
         private var fileCardsBindSeq: Long = 0L
         private var boundCardRefs: List<ChatFileExtractor.FileRef> = emptyList()
         private var boundMessageImagePaths: List<String> = emptyList()
+        private var pendingContentBind: (() -> Unit)? = null
+
+        private fun viewTreeHasSelection(v: View): Boolean {
+            if (v is TextView && v.hasSelection()) return true
+            if (v is ViewGroup) {
+                for (i in 0 until v.childCount) {
+                    if (viewTreeHasSelection(v.getChildAt(i))) return true
+                }
+            }
+            return false
+        }
+
+        private fun hasActiveSelection(): Boolean {
+            if (b.tvAssistantContent.hasSelection()) return true
+            if (b.tvThinkingBody.hasSelection()) return true
+            return viewTreeHasSelection(b.llAssistantBlocks)
+        }
+
+        private fun detachSelectionViewsInTree(v: View, controller: SelectionActionController) {
+            if (v is SelectionAwareTextView) {
+                controller.detach(v)
+            } else if (v is ViewGroup) {
+                for (i in 0 until v.childCount) {
+                    detachSelectionViewsInTree(v.getChildAt(i), controller)
+                }
+            }
+        }
+
+        fun unbindSelection(controller: SelectionActionController) {
+            pendingContentBind = null
+            boundItemId = ""
+            boundContentKey = ""
+            controller.detach(b.tvAssistantContent)
+            controller.detach(b.tvThinkingBody)
+            detachSelectionViewsInTree(b.llAssistantBlocks, controller)
+        }
+
+        private fun flushPendingContentIfIdle() {
+            if (hasActiveSelection()) return
+            val deferred = pendingContentBind ?: return
+            pendingContentBind = null
+            deferred.invoke()
+        }
 
         private fun bindThinking(
             item: AgyChatItem,
             expandedSet: MutableSet<String>,
+            selectionController: SelectionActionController,
             onCopyText: (String) -> Unit
         ) {
             if (item.thinking.isNotBlank()) {
@@ -7836,18 +8197,32 @@ class ChatMessageAdapter(
                 b.tvThinkingBody.visibility = if (open) View.VISIBLE else View.GONE
                 b.llThinkingFooter.visibility = if (open) View.VISIBLE else View.GONE
                 if (open) {
-                    b.tvThinkingBody.text = item.thinking
-                    SelectableLinkMovementMethod.ensureSelectable(b.tvThinkingBody)
+                    if (!b.tvThinkingBody.hasSelection()) {
+                        b.tvThinkingBody.text = item.thinking
+                        SelectableLinkMovementMethod.ensureSelectable(b.tvThinkingBody)
+                    }
+                    selectionController.attach(
+                        tv = b.tvThinkingBody,
+                        meta = SelectionHostMeta(
+                            hostId = "think:${item.id}",
+                            kind = SelectionHostKind.THINKING,
+                            item = item
+                        ),
+                        onActionModeDestroyed = { flushPendingContentIfIdle() }
+                    )
+                } else {
+                    selectionController.detach(b.tvThinkingBody)
                 }
                 val toggleThinking = View.OnClickListener {
                     if (expandedSet.contains(item.id)) expandedSet.remove(item.id) else expandedSet.add(item.id)
-                    bindThinking(item, expandedSet, onCopyText)
+                    bindThinking(item, expandedSet, selectionController, onCopyText)
                 }
                 b.tvThinkingToggle.setOnClickListener(toggleThinking)
                 b.llThinkingFooter.setOnClickListener(toggleThinking)
                 b.btnThinkingCollapseBottom.setOnClickListener(toggleThinking)
                 b.btnThinkingCopy.setOnClickListener { onCopyText(item.thinking) }
             } else {
+                selectionController.detach(b.tvThinkingBody)
                 b.boxThinking.visibility = View.GONE
             }
         }
@@ -7859,11 +8234,12 @@ class ChatMessageAdapter(
             hostTag: HostTag,
             expandedSet: MutableSet<String>,
             canQuote: Boolean,
+            selectionController: SelectionActionController,
             onDownloadFile: (String, Long?) -> Unit,
             onPreviewImage: (String, List<String>) -> Unit,
             onOpenUrl: (String) -> Unit,
             onCopyText: (String) -> Unit,
-            onFreeSelectText: (String, String, Long, String, Boolean) -> Unit,
+            onFreeSelectText: (String, String, Long, String, Boolean, String, AgyChatItem?) -> Unit,
             onQuoteItem: (AgyChatItem) -> Unit,
             onShareReply: (AgyChatItem) -> Unit,
             inlineAudioPlayer: ChatInlineAudioPlayer,
@@ -7871,7 +8247,39 @@ class ChatMessageAdapter(
             fileCardsVersion: Long = 0L,
             onFileCardBound: () -> Unit = {}
         ) {
-            bindThinking(item, expandedSet, onCopyText)
+            // Defer streaming re-bind on the same message while user has an active selection
+            if (boundItemId == item.id && hasActiveSelection()) {
+                pendingContentBind = {
+                    bind(
+                        item = item,
+                        markwon = markwon,
+                        scope = scope,
+                        hostTag = hostTag,
+                        expandedSet = expandedSet,
+                        canQuote = canQuote,
+                        selectionController = selectionController,
+                        onDownloadFile = onDownloadFile,
+                        onPreviewImage = onPreviewImage,
+                        onOpenUrl = onOpenUrl,
+                        onCopyText = onCopyText,
+                        onFreeSelectText = onFreeSelectText,
+                        onQuoteItem = onQuoteItem,
+                        onShareReply = onShareReply,
+                        inlineAudioPlayer = inlineAudioPlayer,
+                        onSaveAudioFile = onSaveAudioFile,
+                        fileCardsVersion = fileCardsVersion,
+                        onFileCardBound = onFileCardBound
+                    )
+                }
+                return
+            }
+            if (boundItemId.isNotEmpty() && boundItemId != item.id) {
+                unbindSelection(selectionController)
+            }
+            boundItemId = item.id
+            pendingContentBind = null
+
+            bindThinking(item, expandedSet, selectionController, onCopyText)
             b.tvAssistantTime.text = UiFormatHelper.parseIsoUtcMillis(item.createdAt)
                 ?.let { UiFormatHelper.formatBubbleTime(it) }
                 ?: formatRelativeTime(item.createdAt)
@@ -7879,7 +8287,7 @@ class ChatMessageAdapter(
             b.btnQuoteReply.setOnClickListener { onQuoteItem(item) }
             b.btnCopyReply.setOnClickListener { onCopyText(item.content) }
             b.btnSelectReply.setOnClickListener {
-                onFreeSelectText("自由选择复制", item.content, item.seq.toLong(), ChatQuoteHelper.ROLE_ASSISTANT, false)
+                onFreeSelectText("自由选字", item.content, item.seq.toLong(), ChatQuoteHelper.ROLE_ASSISTANT, false, "", item)
             }
             b.btnShareReply.visibility = if (item.content.isNotBlank()) View.VISIBLE else View.GONE
             b.btnShareReply.setOnClickListener { onShareReply(item) }
@@ -7953,155 +8361,185 @@ class ChatMessageAdapter(
                     }
                 }
                 val segments = MarkdownRichSegmenter.splitSegments(item.content)
+                detachSelectionViewsInTree(b.llAssistantBlocks, selectionController)
                 b.llAssistantBlocks.removeAllViews()
                 b.scrollCodeChips.visibility = View.GONE
 
                 if (segments.size == 1 && segments[0] is MarkdownRichSegmenter.Segment.Prose) {
                     b.llAssistantBlocks.visibility = View.GONE
-                b.tvAssistantContent.visibility = View.VISIBLE
-                b.tvAssistantContent.highlightColor = ContextCompat.getColor(ctx, R.color.text_highlight)
-                markwon.setMarkdown(b.tvAssistantContent, item.content)
-                UiFormatHelper.applyAliasMentionSpans(b.tvAssistantContent, onUserBubble = false)
-                SelectableLinkMovementMethod.applyTo(b.tvAssistantContent, scopedOpenUrl)
-            } else {
-                b.tvAssistantContent.visibility = View.GONE
-                b.llAssistantBlocks.visibility = View.VISIBLE
-                segments.forEachIndexed { segIdx, seg ->
-                    when (seg) {
-                        is MarkdownRichSegmenter.Segment.Prose -> {
-                            val tv = TextView(ctx).apply {
-                                setTextColor(ContextCompat.getColor(ctx, R.color.text_primary))
-                                highlightColor = ContextCompat.getColor(ctx, R.color.text_highlight)
-                                textSize = 15f
-                                setLineSpacing(0f, 1.3f)
-                                setTextIsSelectable(true)
+                    b.tvAssistantContent.visibility = View.VISIBLE
+                    b.tvAssistantContent.highlightColor = ContextCompat.getColor(ctx, R.color.text_highlight)
+                    markwon.setMarkdown(b.tvAssistantContent, item.content)
+                    UiFormatHelper.applyAliasMentionSpans(b.tvAssistantContent, onUserBubble = false)
+                    SelectableLinkMovementMethod.applyTo(b.tvAssistantContent, scopedOpenUrl)
+                    selectionController.attach(
+                        tv = b.tvAssistantContent,
+                        meta = SelectionHostMeta(
+                            hostId = "prose:${item.id}",
+                            kind = SelectionHostKind.PROSE,
+                            item = item
+                        ),
+                        onActionModeDestroyed = { flushPendingContentIfIdle() }
+                    )
+                } else {
+                    selectionController.detach(b.tvAssistantContent)
+                    b.tvAssistantContent.visibility = View.GONE
+                    b.llAssistantBlocks.visibility = View.VISIBLE
+                    segments.forEachIndexed { segIdx, seg ->
+                        when (seg) {
+                            is MarkdownRichSegmenter.Segment.Prose -> {
+                                val tv = SelectionAwareTextView(ctx).apply {
+                                    setTextColor(ContextCompat.getColor(ctx, R.color.text_primary))
+                                    highlightColor = ContextCompat.getColor(ctx, R.color.text_highlight)
+                                    textSize = 15f
+                                    setLineSpacing(0f, 1.3f)
+                                    setTextIsSelectable(true)
+                                }
+                                markwon.setMarkdown(tv, seg.markdown)
+                                UiFormatHelper.applyAliasMentionSpans(tv, onUserBubble = false)
+                                SelectableLinkMovementMethod.applyTo(tv, scopedOpenUrl)
+                                selectionController.attach(
+                                    tv = tv,
+                                    meta = SelectionHostMeta(
+                                        hostId = "prose:${item.id}:$segIdx",
+                                        kind = SelectionHostKind.PROSE,
+                                        item = item
+                                    ),
+                                    onActionModeDestroyed = { flushPendingContentIfIdle() }
+                                )
+                                val lp = LinearLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.WRAP_CONTENT
+                                ).apply {
+                                    if (segIdx > 0) topMargin = (8 * dp).toInt()
+                                }
+                                b.llAssistantBlocks.addView(tv, lp)
                             }
-                            markwon.setMarkdown(tv, seg.markdown)
-                            UiFormatHelper.applyAliasMentionSpans(tv, onUserBubble = false)
-                            SelectableLinkMovementMethod.applyTo(tv, scopedOpenUrl)
-                            val lp = LinearLayout.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.WRAP_CONTENT
-                            ).apply {
-                                if (segIdx > 0) topMargin = (8 * dp).toInt()
+                            is MarkdownRichSegmenter.Segment.Table -> {
+                                val tableCard = MarkdownTableRenderer.createTableCard(
+                                    context = ctx,
+                                    table = seg,
+                                    markwon = markwon,
+                                    onOpenUrl = scopedOpenUrl,
+                                    onCopyMarkdown = onCopyText
+                                )
+                                val cardLp = LinearLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.WRAP_CONTENT
+                                ).apply {
+                                    topMargin = if (segIdx > 0) (8 * dp).toInt() else (2 * dp).toInt()
+                                    bottomMargin = (2 * dp).toInt()
+                                }
+                                b.llAssistantBlocks.addView(tableCard, cardLp)
                             }
-                            b.llAssistantBlocks.addView(tv, lp)
-                        }
-                        is MarkdownRichSegmenter.Segment.Table -> {
-                            val tableCard = MarkdownTableRenderer.createTableCard(
-                                context = ctx,
-                                table = seg,
-                                markwon = markwon,
-                                onOpenUrl = scopedOpenUrl,
-                                onCopyMarkdown = onCopyText
-                            )
-                            val cardLp = LinearLayout.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.WRAP_CONTENT
-                            ).apply {
-                                topMargin = if (segIdx > 0) (8 * dp).toInt() else (2 * dp).toInt()
-                                bottomMargin = (2 * dp).toInt()
-                            }
-                            b.llAssistantBlocks.addView(tableCard, cardLp)
-                        }
-                        is MarkdownRichSegmenter.Segment.Code -> {
-                            val card = LinearLayout(ctx).apply {
-                                orientation = LinearLayout.VERTICAL
-                                setBackgroundResource(R.drawable.bg_code_card)
-                            }
-                            // Top language badge
-                            val langText = seg.lang.ifBlank { "CODE" }.uppercase(Locale.US)
-                            val tvLang = TextView(ctx).apply {
-                                text = langText
-                                textSize = 10.5f
-                                setTextColor(ContextCompat.getColor(ctx, R.color.text_muted))
-                                setPadding((11 * dp).toInt(), (6 * dp).toInt(), (11 * dp).toInt(), (3 * dp).toInt())
-                            }
-                            card.addView(tvLang)
+                            is MarkdownRichSegmenter.Segment.Code -> {
+                                val card = LinearLayout(ctx).apply {
+                                    orientation = LinearLayout.VERTICAL
+                                    setBackgroundResource(R.drawable.bg_code_card)
+                                }
+                                // Top language badge
+                                val langText = seg.lang.ifBlank { "CODE" }.uppercase(Locale.US)
+                                val tvLang = TextView(ctx).apply {
+                                    text = langText
+                                    textSize = 10.5f
+                                    setTextColor(ContextCompat.getColor(ctx, R.color.text_muted))
+                                    setPadding((11 * dp).toInt(), (6 * dp).toInt(), (11 * dp).toInt(), (3 * dp).toInt())
+                                }
+                                card.addView(tvLang)
 
-                            // Native selectable code TextView inside horizontal scroller (long lines scroll cleanly without breaking vertical RV scroll)
-                            val tvCode = TextView(ctx).apply {
-                                text = seg.code
-                                typeface = android.graphics.Typeface.MONOSPACE
-                                textSize = 12.5f
-                                setLineSpacing(0f, 1.25f)
-                                setHorizontallyScrolling(true)
-                                setTextColor(ContextCompat.getColor(ctx, R.color.text_code_block))
-                                highlightColor = ContextCompat.getColor(ctx, R.color.text_highlight)
-                                setTextIsSelectable(true)
-                                setPadding((11 * dp).toInt(), (4 * dp).toInt(), (11 * dp).toInt(), (8 * dp).toInt())
-                            }
-                            val hScroll = CodeBlockHorizontalScrollView(ctx).apply {
-                                isFillViewport = true
-                                isHorizontalScrollBarEnabled = true
-                                overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
-                                addView(
-                                    tvCode,
-                                    FrameLayout.LayoutParams(
-                                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                                // Native selectable code TextView inside horizontal scroller (long lines scroll cleanly without breaking vertical RV scroll)
+                                val tvCode = SelectionAwareTextView(ctx).apply {
+                                    text = seg.code
+                                    typeface = android.graphics.Typeface.MONOSPACE
+                                    textSize = 12.5f
+                                    setLineSpacing(0f, 1.25f)
+                                    setHorizontallyScrolling(true)
+                                    setTextColor(ContextCompat.getColor(ctx, R.color.text_code_block))
+                                    highlightColor = ContextCompat.getColor(ctx, R.color.text_highlight)
+                                    setTextIsSelectable(true)
+                                    setPadding((11 * dp).toInt(), (4 * dp).toInt(), (11 * dp).toInt(), (8 * dp).toInt())
+                                }
+                                selectionController.attach(
+                                    tv = tvCode,
+                                    meta = SelectionHostMeta(
+                                        hostId = "code:${item.id}:$segIdx",
+                                        kind = SelectionHostKind.CODE,
+                                        item = item,
+                                        codeLang = seg.lang
+                                    ),
+                                    onActionModeDestroyed = { flushPendingContentIfIdle() }
+                                )
+                                val hScroll = CodeBlockHorizontalScrollView(ctx).apply {
+                                    isFillViewport = true
+                                    isHorizontalScrollBarEnabled = true
+                                    overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+                                    addView(
+                                        tvCode,
+                                        FrameLayout.LayoutParams(
+                                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                                            ViewGroup.LayoutParams.WRAP_CONTENT
+                                        )
+                                    )
+                                }
+                                card.addView(
+                                    hScroll,
+                                    LinearLayout.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
                                         ViewGroup.LayoutParams.WRAP_CONTENT
                                     )
                                 )
-                            }
-                            card.addView(
-                                hScroll,
-                                LinearLayout.LayoutParams(
+
+                                // Divider + Copy / Free Select bar directly below each code block!
+                                val div = View(ctx).apply {
+                                    setBackgroundColor(ContextCompat.getColor(ctx, R.color.border_subtle))
+                                }
+                                card.addView(div, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (1 * dp).toInt().coerceAtLeast(1)))
+
+                                val footer = LinearLayout(ctx).apply {
+                                    orientation = LinearLayout.HORIZONTAL
+                                    gravity = android.view.Gravity.CENTER_VERTICAL
+                                    setBackgroundColor(ContextCompat.getColor(ctx, R.color.bg_code_header))
+                                    setPadding((10 * dp).toInt(), (5 * dp).toInt(), (10 * dp).toInt(), (5 * dp).toInt())
+                                }
+                                val btnCopyCode = TextView(ctx).apply {
+                                    text = "复制代码"
+                                    textSize = 11.5f
+                                    setTextColor(ContextCompat.getColor(ctx, R.color.accent_blue))
+                                    setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_copy, 0, 0, 0)
+                                    compoundDrawablePadding = (4 * dp).toInt()
+                                    setPadding((4 * dp).toInt(), (3 * dp).toInt(), (8 * dp).toInt(), (3 * dp).toInt())
+                                    isClickable = true
+                                    isFocusable = true
+                                    setOnClickListener { onCopyText(seg.code) }
+                                }
+                                val btnSelectCode = TextView(ctx).apply {
+                                    text = "自由选字"
+                                    textSize = 11.5f
+                                    setTextColor(ContextCompat.getColor(ctx, R.color.text_secondary))
+                                    setPadding((8 * dp).toInt(), (3 * dp).toInt(), (4 * dp).toInt(), (3 * dp).toInt())
+                                    isClickable = true
+                                    isFocusable = true
+                                    setOnClickListener {
+                                        onFreeSelectText("$langText 代码", seg.code, item.seq.toLong(), ChatQuoteHelper.ROLE_ASSISTANT, true, seg.lang, item)
+                                    }
+                                }
+                                footer.addView(btnCopyCode)
+                                footer.addView(View(ctx), LinearLayout.LayoutParams(0, 1, 1f))
+                                footer.addView(btnSelectCode)
+                                card.addView(footer)
+
+                                val cardLp = LinearLayout.LayoutParams(
                                     ViewGroup.LayoutParams.MATCH_PARENT,
                                     ViewGroup.LayoutParams.WRAP_CONTENT
-                                )
-                            )
-
-                            // Divider + Copy / Free Select bar directly below each code block!
-                            val div = View(ctx).apply {
-                                setBackgroundColor(ContextCompat.getColor(ctx, R.color.border_subtle))
-                            }
-                            card.addView(div, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (1 * dp).toInt().coerceAtLeast(1)))
-
-                            val footer = LinearLayout(ctx).apply {
-                                orientation = LinearLayout.HORIZONTAL
-                                gravity = android.view.Gravity.CENTER_VERTICAL
-                                setBackgroundColor(ContextCompat.getColor(ctx, R.color.bg_code_header))
-                                setPadding((10 * dp).toInt(), (5 * dp).toInt(), (10 * dp).toInt(), (5 * dp).toInt())
-                            }
-                            val btnCopyCode = TextView(ctx).apply {
-                                text = "复制代码"
-                                textSize = 11.5f
-                                setTextColor(ContextCompat.getColor(ctx, R.color.accent_blue))
-                                setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_copy, 0, 0, 0)
-                                compoundDrawablePadding = (4 * dp).toInt()
-                                setPadding((4 * dp).toInt(), (3 * dp).toInt(), (8 * dp).toInt(), (3 * dp).toInt())
-                                isClickable = true
-                                isFocusable = true
-                                setOnClickListener { onCopyText(seg.code) }
-                            }
-                            val btnSelectCode = TextView(ctx).apply {
-                                text = "自由选字"
-                                textSize = 11.5f
-                                setTextColor(ContextCompat.getColor(ctx, R.color.text_secondary))
-                                setPadding((8 * dp).toInt(), (3 * dp).toInt(), (4 * dp).toInt(), (3 * dp).toInt())
-                                isClickable = true
-                                isFocusable = true
-                                setOnClickListener {
-                                    onFreeSelectText("$langText 代码", seg.code, item.seq.toLong(), ChatQuoteHelper.ROLE_ASSISTANT, true)
+                                ).apply {
+                                    topMargin = if (segIdx > 0) (8 * dp).toInt() else (2 * dp).toInt()
+                                    bottomMargin = (2 * dp).toInt()
                                 }
+                                b.llAssistantBlocks.addView(card, cardLp)
                             }
-                            footer.addView(btnCopyCode)
-                            footer.addView(View(ctx), LinearLayout.LayoutParams(0, 1, 1f))
-                            footer.addView(btnSelectCode)
-                            card.addView(footer)
-
-                            val cardLp = LinearLayout.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.WRAP_CONTENT
-                            ).apply {
-                                topMargin = if (segIdx > 0) (8 * dp).toInt() else (2 * dp).toInt()
-                                bottomMargin = (2 * dp).toInt()
-                            }
-                            b.llAssistantBlocks.addView(card, cardLp)
                         }
                     }
                 }
-            }
             }
 
             boundFileCardsVersion = fileCardsVersion
@@ -9188,5 +9626,443 @@ private class CodeBlockHorizontalScrollView(context: Context) : HorizontalScroll
             }
         }
         return super.onTouchEvent(ev)
+    }
+}
+
+enum class SelectionHostKind {
+    PROSE,
+    THINKING,
+    CODE
+}
+
+data class SelectionHostMeta(
+    val hostId: String,
+    val kind: SelectionHostKind,
+    val item: AgyChatItem,
+    val codeLang: String = ""
+)
+
+data class ResolvedTextSelection(
+    val meta: SelectionHostMeta,
+    val markdown: String,
+    val plainText: String
+)
+
+/**
+ * Zero-conflict selection controller coordinating:
+ * 1. Primary bottom contextual bar (`barSelectionActions` in outer `rootChat`, visible even offline)
+ *    with strict non-focusable buttons + 600ms selection snapshot fallback against OEM touch blur.
+ * 2. Conservative standard [ActionMode.Callback] menu injection (`Menu.CATEGORY_SECONDARY + 10/11`),
+ *    idempotent in both `onCreateActionMode` and `onPrepareActionMode`, never calling `menu.clear()`,
+ *    with cross-bubble `activeHost?.mode !== mode` race guard in `onDestroyActionMode`.
+ */
+class SelectionActionController(
+    private val barContainer: View,
+    private val tvCount: TextView,
+    private val viewDivider: View,
+    private val btnQuote: TextView,
+    private val btnShareCard: TextView,
+    private val btnClose: TextView,
+    private val canQuoteProvider: () -> Boolean,
+    private val onQuoteSelection: (ResolvedTextSelection) -> Unit,
+    private val onShareSelection: (ResolvedTextSelection) -> Unit,
+    private val onSelectionEmptyHint: (String) -> Unit
+) {
+    companion object {
+        private const val SNAPSHOT_TTL_MS = 600L
+    }
+
+    private data class ActiveHost(
+        val viewRef: WeakReference<SelectionAwareTextView>,
+        val meta: SelectionHostMeta,
+        val mode: ActionMode,
+        val onActionModeDestroyed: (() -> Unit)?
+    )
+
+    private data class SelectionSnapshot(
+        val viewRef: WeakReference<SelectionAwareTextView>,
+        val meta: SelectionHostMeta,
+        val start: Int,
+        val end: Int,
+        val plainFallback: String,
+        val timestampMs: Long
+    )
+
+    private var activeHost: ActiveHost? = null
+    private var lastValidSelection: SelectionSnapshot? = null
+    private var pendingHideCheck: Runnable? = null
+    private var pendingDestroyedCallback: (() -> Unit)? = null
+
+    private fun isAnyBarButtonPressed(): Boolean =
+        btnQuote.isPressed || btnShareCard.isPressed || btnClose.isPressed
+
+    private fun cancelPendingHide() {
+        pendingHideCheck?.let { barContainer.removeCallbacks(it) }
+        pendingHideCheck = null
+    }
+
+    init {
+        btnQuote.setOnClickListener {
+            val resolved = resolveCurrentSelection()
+            finishActiveSelection()
+            if (resolved != null) {
+                onQuoteSelection(resolved)
+            } else {
+                onSelectionEmptyHint("请先划选要引用的内容")
+            }
+        }
+        btnShareCard.setOnClickListener {
+            val resolved = resolveCurrentSelection()
+            finishActiveSelection()
+            if (resolved != null) {
+                onShareSelection(resolved)
+            } else {
+                onSelectionEmptyHint("请先划选要分享的内容")
+            }
+        }
+        btnClose.setOnClickListener {
+            finishActiveSelection()
+        }
+    }
+
+    fun attach(
+        tv: SelectionAwareTextView,
+        meta: SelectionHostMeta,
+        onActionModeDestroyed: (() -> Unit)? = null
+    ) {
+        tv.onSelectionChangedListener = { view, selStart, selEnd ->
+            handleSelectionChanged(view, meta, selStart, selEnd)
+        }
+        tv.customSelectionActionModeCallback = object : ActionMode.Callback {
+            override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
+                cancelPendingHide()
+                pendingDestroyedCallback = null
+                activeHost = ActiveHost(WeakReference(tv), meta, mode, onActionModeDestroyed)
+                val s = minOf(tv.selectionStart, tv.selectionEnd)
+                val e = maxOf(tv.selectionStart, tv.selectionEnd)
+                if (s >= 0 && e > s) {
+                    recordSnapshot(tv, meta, s, e)
+                }
+                showBarFor(tv, meta)
+                injectSecondaryMenuItems(menu)
+                return true
+            }
+
+            override fun onPrepareActionMode(mode: ActionMode, menu: Menu): Boolean {
+                injectSecondaryMenuItems(menu)
+                if (activeHost?.mode === mode) {
+                    showBarFor(tv, meta)
+                }
+                return true
+            }
+
+            override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean {
+                return when (item.itemId) {
+                    R.id.menu_selection_share_card -> {
+                        val resolved = resolveCurrentSelection()
+                        mode.finish()
+                        if (resolved != null) {
+                            onShareSelection(resolved)
+                        } else {
+                            onSelectionEmptyHint("请先划选要分享的内容")
+                        }
+                        true
+                    }
+                    R.id.menu_selection_quote_reply -> {
+                        val resolved = resolveCurrentSelection()
+                        mode.finish()
+                        if (resolved != null) {
+                            onQuoteSelection(resolved)
+                        } else {
+                            onSelectionEmptyHint("请先划选要引用的内容")
+                        }
+                        true
+                    }
+                    else -> false
+                }
+            }
+
+            override fun onDestroyActionMode(mode: ActionMode) {
+                // Guard against cross-bubble race where old bubble A's delayed destroy clears bubble B's bar.
+                if (activeHost?.mode !== mode) return
+                val destroyed = activeHost
+                activeHost = null
+                val onDestroyed = destroyed?.onActionModeDestroyed
+                cancelPendingHide()
+
+                if (isAnyBarButtonPressed()) {
+                    // Hold bar visible and defer streaming rebind until the in-flight bar button press completes
+                    // so OEM ACTION_DOWN blur never drops the click or clears lastValidSelection mid-tap.
+                    pendingDestroyedCallback = onDestroyed
+                    var checks = 0
+                    val waitRelease = object : Runnable {
+                        override fun run() {
+                            if (activeHost != null) {
+                                pendingHideCheck = null
+                                pendingDestroyedCallback = null
+                                return
+                            }
+                            if (isAnyBarButtonPressed() && checks < 20) {
+                                checks++
+                                barContainer.postDelayed(this, 40L)
+                                return
+                            }
+                            pendingHideCheck = null
+                            val cb = pendingDestroyedCallback
+                            pendingDestroyedCallback = null
+                            barContainer.visibility = View.GONE
+                            cb?.invoke()
+                        }
+                    }
+                    pendingHideCheck = waitRelease
+                    barContainer.postDelayed(waitRelease, 50L)
+                } else {
+                    barContainer.visibility = View.GONE
+                    // Post so AOSP Editor finishes clearing TextView selection before flushing deferred streaming bind.
+                    barContainer.post {
+                        if (activeHost == null) {
+                            onDestroyed?.invoke()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun detach(tv: SelectionAwareTextView) {
+        tv.onSelectionChangedListener = null
+        tv.customSelectionActionModeCallback = null
+        val cur = activeHost
+        if (cur != null && cur.viewRef.get() === tv) {
+            cancelPendingHide()
+            pendingDestroyedCallback = null
+            activeHost = null
+            runCatching { cur.mode.finish() }
+            barContainer.visibility = View.GONE
+        }
+        if (!isAnyBarButtonPressed() && lastValidSelection?.viewRef?.get() === tv) {
+            lastValidSelection = null
+        }
+    }
+
+    fun refreshCanQuote() {
+        if (barContainer.visibility == View.VISIBLE) {
+            val allowQuote = canQuoteProvider()
+            btnQuote.visibility = if (allowQuote) View.VISIBLE else View.GONE
+            viewDivider.visibility = if (allowQuote) View.VISIBLE else View.GONE
+        }
+    }
+
+    fun clearAll() {
+        cancelPendingHide()
+        pendingDestroyedCallback = null
+        val cur = activeHost
+        activeHost = null
+        lastValidSelection = null
+        if (cur != null) {
+            runCatching { cur.mode.finish() }
+        }
+        barContainer.visibility = View.GONE
+    }
+
+    private fun finishActiveSelection() {
+        cancelPendingHide()
+        val deferredCb = pendingDestroyedCallback
+        pendingDestroyedCallback = null
+        val cur = activeHost
+        activeHost = null
+        if (cur != null) {
+            runCatching { cur.mode.finish() }
+            cur.viewRef.get()?.let { tv ->
+                runCatching {
+                    val sp = tv.text as? android.text.Spannable
+                    if (sp != null) {
+                        android.text.Selection.removeSelection(sp)
+                    }
+                }
+            }
+        }
+        barContainer.visibility = View.GONE
+        val postCb = cur?.onActionModeDestroyed ?: deferredCb
+        if (postCb != null) {
+            barContainer.post {
+                if (activeHost == null) {
+                    postCb.invoke()
+                }
+            }
+        }
+    }
+
+    private fun injectSecondaryMenuItems(menu: Menu) {
+        // NEVER call menu.clear(): preserve 100% of system Copy / Select All / Share items.
+        if (menu.findItem(R.id.menu_selection_share_card) == null) {
+            menu.add(
+                Menu.NONE,
+                R.id.menu_selection_share_card,
+                Menu.CATEGORY_SECONDARY + 10,
+                "分享卡片"
+            ).setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
+        }
+        val allowQuote = canQuoteProvider()
+        val existingQuote = menu.findItem(R.id.menu_selection_quote_reply)
+        if (allowQuote) {
+            if (existingQuote == null) {
+                menu.add(
+                    Menu.NONE,
+                    R.id.menu_selection_quote_reply,
+                    Menu.CATEGORY_SECONDARY + 11,
+                    "引用回复"
+                ).setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
+            }
+        } else if (existingQuote != null) {
+            menu.removeItem(R.id.menu_selection_quote_reply)
+        }
+    }
+
+    private fun handleSelectionChanged(
+        tv: SelectionAwareTextView,
+        meta: SelectionHostMeta,
+        selStart: Int,
+        selEnd: Int
+    ) {
+        val s = minOf(selStart, selEnd)
+        val e = maxOf(selStart, selEnd)
+        val content = tv.text ?: return
+        if (s >= 0 && e > s && e <= content.length) {
+            recordSnapshot(tv, meta, s, e)
+            if (activeHost?.viewRef?.get() === tv) {
+                updateCountLabel(content, s, e, meta)
+                val allowQuote = canQuoteProvider()
+                btnQuote.visibility = if (allowQuote) View.VISIBLE else View.GONE
+                viewDivider.visibility = if (allowQuote) View.VISIBLE else View.GONE
+                if (barContainer.visibility != View.VISIBLE) {
+                    barContainer.visibility = View.VISIBLE
+                }
+            }
+        }
+    }
+
+    private fun recordSnapshot(
+        tv: SelectionAwareTextView,
+        meta: SelectionHostMeta,
+        start: Int,
+        end: Int
+    ) {
+        val content = tv.text ?: return
+        if (start < 0 || end <= start || end > content.length) return
+        lastValidSelection = SelectionSnapshot(
+            viewRef = WeakReference(tv),
+            meta = meta,
+            start = start,
+            end = end,
+            plainFallback = content.subSequence(start, end).toString(),
+            timestampMs = SystemClock.elapsedRealtime()
+        )
+    }
+
+    private fun showBarFor(tv: SelectionAwareTextView, meta: SelectionHostMeta) {
+        val allowQuote = canQuoteProvider()
+        btnQuote.visibility = if (allowQuote) View.VISIBLE else View.GONE
+        viewDivider.visibility = if (allowQuote) View.VISIBLE else View.GONE
+
+        val content = tv.text ?: ""
+        val s = minOf(tv.selectionStart, tv.selectionEnd)
+        val e = maxOf(tv.selectionStart, tv.selectionEnd)
+        if (s >= 0 && e > s && e <= content.length) {
+            updateCountLabel(content, s, e, meta)
+        } else {
+            val snap = lastValidSelection
+            if (snap != null && snap.meta.hostId == meta.hostId &&
+                SystemClock.elapsedRealtime() - snap.timestampMs <= SNAPSHOT_TTL_MS
+            ) {
+                updateCountLabel(snap.plainFallback, 0, snap.plainFallback.length, meta)
+            } else {
+                tvCount.text = if (meta.kind == SelectionHostKind.CODE) "已选代码" else "已选文本"
+            }
+        }
+        barContainer.visibility = View.VISIBLE
+    }
+
+    private fun updateCountLabel(text: CharSequence, start: Int, end: Int, meta: SelectionHostMeta) {
+        if (start < 0 || end <= start || end > text.length) return
+        val selected = text.subSequence(start, end).toString()
+        tvCount.text = if (meta.kind == SelectionHostKind.CODE) {
+            val lines = selected.count { it == '\n' } + 1
+            "已选代码 · $lines 行"
+        } else {
+            val chars = selected.trim().length.coerceAtLeast(selected.length.coerceAtMost(1))
+            "已选 $chars 字"
+        }
+    }
+
+    private fun resolveCurrentSelection(): ResolvedTextSelection? {
+        val cur = activeHost
+        val tv = cur?.viewRef?.get()
+        if (cur != null && tv != null) {
+            val text = tv.text
+            if (text != null) {
+                val s = minOf(tv.selectionStart, tv.selectionEnd)
+                val e = maxOf(tv.selectionStart, tv.selectionEnd)
+                if (s >= 0 && e > s && e <= text.length) {
+                    val md = extractMarkdown(text, s, e, cur.meta)
+                    val plain = text.subSequence(s, e).toString().trim()
+                    if (md.isNotBlank()) {
+                        return ResolvedTextSelection(cur.meta, md, plain)
+                    }
+                }
+            }
+        }
+
+        // 600ms snapshot fallback for OEM ROMs that clear selection right before button click fires
+        val snap = lastValidSelection ?: return null
+        val age = SystemClock.elapsedRealtime() - snap.timestampMs
+        if (age <= SNAPSHOT_TTL_MS) {
+            val snapTv = snap.viewRef.get()
+            val text = snapTv?.text
+            val md = if (text != null && snap.start >= 0 && snap.end > snap.start && snap.end <= text.length) {
+                extractMarkdown(text, snap.start, snap.end, snap.meta)
+            } else {
+                formatPlainFallback(snap.plainFallback, snap.meta)
+            }
+            if (md.isNotBlank()) {
+                return ResolvedTextSelection(snap.meta, md, snap.plainFallback.trim())
+            }
+        }
+        return null
+    }
+
+    private fun extractMarkdown(
+        text: CharSequence,
+        start: Int,
+        end: Int,
+        meta: SelectionHostMeta
+    ): String {
+        return when (meta.kind) {
+            SelectionHostKind.CODE -> {
+                val raw = text.subSequence(start, end).toString()
+                if (raw.isBlank()) return ""
+                val fenceLen = maxOf(3, SpannedToMarkdown.longestBacktickRun(raw) + 1)
+                val fence = "`".repeat(fenceLen)
+                val lang = meta.codeLang.trim()
+                "$fence$lang\n$raw\n$fence"
+            }
+            SelectionHostKind.PROSE,
+            SelectionHostKind.THINKING -> {
+                SpannedToMarkdown.convert(text, start, end).trim()
+                    .ifEmpty { text.subSequence(start, end).toString().trim() }
+            }
+        }
+    }
+
+    private fun formatPlainFallback(raw: String, meta: SelectionHostMeta): String {
+        if (raw.isBlank()) return ""
+        return if (meta.kind == SelectionHostKind.CODE) {
+            val fenceLen = maxOf(3, SpannedToMarkdown.longestBacktickRun(raw) + 1)
+            val fence = "`".repeat(fenceLen)
+            val lang = meta.codeLang.trim()
+            "$fence$lang\n$raw\n$fence"
+        } else {
+            raw.trim()
+        }
     }
 }

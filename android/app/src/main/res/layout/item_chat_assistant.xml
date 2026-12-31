@@ -42,7 +42,7 @@
                 android:textColor="@color/text_secondary"
                 android:textSize="12sp" />
 
-            <TextView
+            <io.qzz.ifly.agychat.SelectionAwareTextView
                 android:id="@+id/tvThinkingBody"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -99,7 +99,7 @@
             android:layout_height="wrap_content"
             android:orientation="vertical" />
 
-        <TextView
+        <io.qzz.ifly.agychat.SelectionAwareTextView
             android:id="@+id/tvAssistantContent"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

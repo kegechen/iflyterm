@@ -41,7 +41,6 @@ object MarkdownRichSegmenter {
         ) : Segment()
     }
 
-    private val fencedRe = Regex("""```([A-Za-z0-9_+#.-]*)[ \t]*\r?\n([\s\S]*?)```""")
     private val sepCellRe = Regex("""^:?-{1,}:?$""")
     private val mdStripLinkRe = Regex("""\[([^\]]+)]\([^)]+\)""")
     private val mdStripInlineRe = Regex("""[`*_~]""")
@@ -49,21 +48,17 @@ object MarkdownRichSegmenter {
     fun splitSegments(markdown: String): List<Segment> {
         if (markdown.isEmpty()) return listOf(Segment.Prose(markdown))
         val out = mutableListOf<Segment>()
-        var cursor = 0
-        for (m in fencedRe.findAll(markdown)) {
-            if (m.range.first > cursor) {
-                val prose = markdown.substring(cursor, m.range.first)
-                appendProseAndTables(prose, out)
+        for (seg in splitFencedSegments(markdown)) {
+            when (seg) {
+                is FencedSegment.Text -> appendProseAndTables(seg.markdown, out)
+                is FencedSegment.Code -> {
+                    val lang = seg.lang.trim()
+                    val code = seg.code.trimEnd('\r', '\n')
+                    if (code.isNotBlank()) {
+                        out.add(Segment.Code(lang, code))
+                    }
+                }
             }
-            val lang = m.groupValues[1].trim()
-            val code = m.groupValues[2].trimEnd('\r', '\n')
-            if (code.isNotBlank()) {
-                out.add(Segment.Code(lang, code))
-            }
-            cursor = m.range.last + 1
-        }
-        if (cursor < markdown.length) {
-            appendProseAndTables(markdown.substring(cursor), out)
         }
         return if (out.isEmpty()) listOf(Segment.Prose(markdown)) else out
     }
