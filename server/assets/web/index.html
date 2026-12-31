@@ -10,6 +10,7 @@
 <link rel="modulepreload" href="/assets/web/store.js">
 <link rel="modulepreload" href="/assets/web/markdown.js">
 <link rel="modulepreload" href="/assets/web/components.js">
+<link rel="modulepreload" href="/assets/web/fed.js">
 <link rel="modulepreload" href="/assets/web/workbench.js">
 <link rel="modulepreload" href="/assets/web/inline_term.js">
 <link rel="modulepreload" href="/assets/web/share.js">
@@ -25,7 +26,10 @@
           <span class="host-name" id="hostName">iFlyTerm</span>
           <span class="conn-dot ok" id="connDot" title="已连接"></span>
         </div>
-        <div class="host-sub" id="hostSub">正在加载会话...</div>
+        <div class="host-sub-row">
+          <div class="host-sub" id="hostSub">正在加载会话...</div>
+          <button type="button" class="sidebar-fed-pill hidden" id="btnSidebarFedPill" title="管理跨主机协同与互信"></button>
+        </div>
       </div>
       <div class="header-actions">
         <button type="button" class="icon-btn" id="btnNewChat" title="新建对话">
@@ -73,6 +77,7 @@
           <span class="chat-provider-slot hidden" id="chatProviderIcon"></span>
           <span class="chat-title" id="chatTitle">选择一个会话开始对话</span>
           <button type="button" class="role-header-btn hidden" id="btnChatRoleBadge" title="设置会话角色"></button>
+          <button type="button" class="fed-header-btn hidden" id="btnChatFedBadge" title="管理跨主机接入策略"></button>
           <button type="button" class="task-chip hidden" id="btnChatTaskBadge" title="点击查看当前会话活跃后台任务"></button>
           <button type="button" class="timer-chip hidden" id="btnChatTimerBadge" title="点击查看当前会话活跃定时任务"></button>
           <button type="button" class="team-chip hidden" id="btnChatTeamBadge"></button>
@@ -103,6 +108,9 @@
       <button type="button" class="mini-btn" id="btnSearchClose" title="关闭">×</button>
     </div>
 
+    <!-- 跨机受控响应护栏横幅 (UI R2: active_fed_turn) -->
+    <div class="fed-turn-banner hidden" id="fedTurnBanner" role="status" aria-live="polite"></div>
+
     <!-- 消息滚动流 -->
     <div class="chat-body" id="chatBody">
       <div class="chat-messages" id="chatMessages">
@@ -121,8 +129,9 @@
       </div>
     </div>
 
-    <!-- 交互卡片区：认证提示 & ask_question -->
+    <!-- 交互卡片区：认证提示 & ask_question & 跨机恢复/异步状态卡 -->
     <div class="pending-cards" id="pendingCards">
+      <div id="fedAlertSlot"></div>
       <div id="authPromptSlot"></div>
       <div id="questionSlot"></div>
     </div>

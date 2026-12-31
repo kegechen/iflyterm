@@ -588,6 +588,9 @@ export function createInitialStore() {
       activeTimersLoaded: false,
       activeTasks: [],
       activeTasksLoaded: false,
+      fedExposure: null,
+      activeFedTurn: null,
+      fedStateLoaded: false,
       wsStatus: 'idle', // idle | connecting | open | closed | error
       initialized: false,
       snapshotCacheInvalidated: false,
@@ -613,6 +616,21 @@ export function createInitialStore() {
       inChatSearchQuery: '',
       inChatSearchMatches: [], // active <mark> elements
       inChatSearchIdx: -1
+    },
+
+    // Cross-Host Agent Federation state (Phase 1, UI R1~R5)
+    fed: {
+      hosts: [],
+      lockdown: false,
+      lockdownAtMs: 0,
+      lockdownReason: '',
+      selfNodeId: '',
+      selfHostLabel: '',
+      loaded: false,
+      loadedAt: 0,
+      remoteSessionsCache: new Map(), // handle -> { at, transport, sessions, error }
+      recentJobs: [], // recent outbound cross-host async jobs
+      inlineAlert: null // { tone, code, ruleId, title, detail, actions, retryPayload }
     }
   };
 }
@@ -733,6 +751,20 @@ export function mergeChatFrame(active, frame) {
   } else if (cleared) {
     active.activeTasks = [];
     active.activeTasksLoaded = false;
+  }
+  if (frame.fed_exposure !== undefined) {
+    active.fedExposure = frame.fed_exposure || null;
+    active.fedStateLoaded = true;
+  } else if (cleared) {
+    active.fedExposure = null;
+    active.fedStateLoaded = false;
+  }
+  if (frame.active_fed_turn !== undefined) {
+    active.activeFedTurn = frame.active_fed_turn || null;
+    active.fedStateLoaded = true;
+  } else if (cleared) {
+    active.activeFedTurn = null;
+    active.fedStateLoaded = false;
   }
 
   const incoming = Array.isArray(frame.items) ? frame.items : [];

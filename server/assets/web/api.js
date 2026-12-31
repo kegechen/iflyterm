@@ -719,3 +719,138 @@ export class ChatSocket {
     }
   }
 }
+
+
+// --- Cross-Host Agent Federation API (Phase 1, UI Contract R1~R5) ---
+
+export function readFedUINonce() {
+  if (typeof document === 'undefined') return '';
+  const el = document.querySelector('meta[name="iflyterm-ui-nonce"]');
+  return el ? String(el.getAttribute('content') || '').trim() : '';
+}
+
+function fedPrivilegedHeaders(extra = {}) {
+  const nonce = readFedUINonce();
+  return {
+    ...extra,
+    ...(nonce ? { 'X-IFlyTerm-UI-Nonce': nonce } : {})
+  };
+}
+
+export function fetchFedHosts() {
+  return requestJson('/api/fed/hosts');
+}
+
+export function renameFedHostAlias(host, newHandle) {
+  return requestJson('/api/fed/hosts/alias', {
+    method: 'POST',
+    headers: fedPrivilegedHeaders(),
+    body: JSON.stringify({ host: String(host || ''), new_handle: String(newHandle || '') })
+  });
+}
+
+export function revokeFedHost(host) {
+  return requestJson('/api/fed/hosts/revoke', {
+    method: 'POST',
+    headers: fedPrivilegedHeaders(),
+    body: JSON.stringify({ host: String(host || '') })
+  });
+}
+
+export function setFedLockdown(lockdown, reason = '') {
+  return requestJson('/api/fed/lockdown', {
+    method: 'POST',
+    headers: fedPrivilegedHeaders(),
+    body: JSON.stringify({ lockdown: !!lockdown, reason: String(reason || '') })
+  });
+}
+
+export function fetchFedHostSessions(handle) {
+  return requestJson('/api/fed/hosts/' + encodeURIComponent(String(handle || '')) + '/sessions');
+}
+
+export function fetchFedExposures() {
+  return requestJson('/api/fed/exposures');
+}
+
+export function saveFedExposure(grant) {
+  return requestJson('/api/fed/exposures', {
+    method: 'POST',
+    headers: fedPrivilegedHeaders(),
+    body: JSON.stringify(grant || {})
+  });
+}
+
+export function revokeFedExposure(grantOrSessionKey) {
+  return requestJson('/api/fed/exposures/' + encodeURIComponent(String(grantOrSessionKey || '')), {
+    method: 'DELETE',
+    headers: fedPrivilegedHeaders()
+  });
+}
+
+export function forceTakeoverFedTurn(wtPid) {
+  return requestJson('/api/fed/turns/' + encodeURIComponent(String(wtPid || 0)) + '/takeover', {
+    method: 'POST',
+    headers: fedPrivilegedHeaders(),
+    body: JSON.stringify({})
+  });
+}
+
+export function sendFedMessage({
+  target = '',
+  host = '',
+  session = '',
+  text = '',
+  kind = 'req',
+  reqId = '',
+  tier = 'read_only',
+  ttlSec = 1800,
+  queueIfBusy = false,
+  sourceWtPid = 0,
+  sourceSession = ''
+} = {}) {
+  const body = {
+    text: String(text || ''),
+    kind: String(kind || 'req'),
+    tier: String(tier || 'read_only'),
+    ttl_sec: Number(ttlSec || 1800),
+    queue_if_busy: !!queueIfBusy
+  };
+  if (target) body.target = String(target);
+  if (host) body.host = String(host);
+  if (session) body.session = String(session);
+  if (reqId) body.req_id = String(reqId);
+  if (sourceWtPid > 0) body.source_wt_pid = Number(sourceWtPid);
+  if (sourceSession) body.source_session = String(sourceSession);
+  return requestJson('/api/fed/send', {
+    method: 'POST',
+    body: JSON.stringify(body)
+  });
+}
+
+export function fetchFedReqs(limit = 30) {
+  return requestJson('/api/fed/reqs?limit=' + encodeURIComponent(String(limit)));
+}
+
+export function fetchFedReqStatus(reqId, remoteHost = '') {
+  const q = remoteHost ? ('?remote=' + encodeURIComponent(String(remoteHost))) : '';
+  return requestJson('/api/fed/reqs/' + encodeURIComponent(String(reqId || '')) + q);
+}
+
+export function cancelFedReq(reqId, remoteHost = '') {
+  const q = remoteHost ? ('?remote=' + encodeURIComponent(String(remoteHost))) : '';
+  return requestJson('/api/fed/reqs/' + encodeURIComponent(String(reqId || '')) + '/cancel' + q, {
+    method: 'POST',
+    body: JSON.stringify({})
+  });
+}
+
+export function fetchFedAudit({ tail = 50, reqId = '', host = '', decision = '', direction = '' } = {}) {
+  const sp = new URLSearchParams();
+  if (tail > 0) sp.set('tail', String(tail));
+  if (reqId) sp.set('req_id', String(reqId).trim());
+  if (host) sp.set('host', String(host).trim());
+  if (decision) sp.set('decision', String(decision).trim());
+  if (direction) sp.set('direction', String(direction).trim());
+  return requestJson('/api/fed/audit?' + sp.toString());
+}

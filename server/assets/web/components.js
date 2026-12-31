@@ -17,6 +17,13 @@ import {
 } from './markdown.js';
 import { fileDownloadUrl } from './api.js';
 import { setBoundedMap, isAStudioItem } from './store.js';
+import {
+  renderFedExposurePillHtml,
+  parseInboundFedMessage,
+  renderInboundFedHeaderHtml,
+  highlightCrossHostMentionsHtml,
+  FED_SVG_GLOBE
+} from './fed.js';
 
 function fastTextSig(str) {
   const s = String(str || '');
@@ -710,6 +717,7 @@ export function renderSidebarHtml(store) {
     const aliasText = !isTermOnly ? String(item.alias || '').trim() : '';
     const aliasHtml = aliasText ? renderAliasPillHtml(aliasText, { shortCode: short, clickable: true }) : '';
     const roleHtml = !isTermOnly ? renderRolePillHtml(item.role, { clickable: true }) : '';
+    const fedExpHtml = (!isTermOnly && !isHistory) ? renderFedExposurePillHtml(item.fed_exposure, { clickable: true }) : '';
     const teamHtml = renderTeamPillHtml(item.team, aliasByConvId);
     const taskHtml = !isHistory ? renderTaskPillHtml(item.active_tasks) : '';
     const timerHtml = !isHistory ? renderTimerPillHtml(item.active_timers) : '';
@@ -722,7 +730,8 @@ export function renderSidebarHtml(store) {
     const metaTaskHtml = inlineTaskInStateBar ? '' : taskHtml;
     const metaTimerHtml = inlineTimerInStateBar ? '' : timerHtml;
 
-    const pillItems = [roleHtml, aliasHtml, metaTimerHtml, metaTaskHtml, teamHtml].filter(Boolean);
+    // Scheme A+: Role -> @Alias -> Cross-Host Exposure -> Timer / Task / Team
+    const pillItems = [roleHtml, aliasHtml, fedExpHtml, metaTimerHtml, metaTaskHtml, teamHtml].filter(Boolean);
     const pillsBarHtml = pillItems.length > 0
       ? '<div class="conv-pills">' + pillItems.join('') + '</div>'
       : '';
@@ -1219,15 +1228,23 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
           const localPathsHtml = renderUserLocalPathsHtml(localPaths);
           const quoteHtml = renderUserQuoteBlockHtml(quote);
           const voiceTagHtml = isVoice ? '<div class="msg-voice-tag">🎙️ 语音</div>' : '';
-          const hasBubble = !!(quoteHtml || cleanText || isVoice);
+          const inboundFed = parseInboundFedMessage(cleanText);
+          const displayText = inboundFed ? inboundFed.body : cleanText;
+          const inboundBarHtml = inboundFed ? renderInboundFedHeaderHtml(inboundFed) : '';
+          const pairedHosts = (store && store.fed && Array.isArray(store.fed.hosts)) ? store.fed.hosts : [];
+          const renderedTextHtml = displayText
+            ? highlightCrossHostMentionsHtml(highlightAliasMentionsHtml(escapeHtml(displayText)), pairedHosts)
+            : '';
+          const hasBubble = !!(quoteHtml || displayText || isVoice || inboundBarHtml);
           return '<div class="msg-row user' + (isHit ? ' highlight-hit' : '') + '" data-seq="' + it.seq + '">'
             + imgHtml
             + localPathsHtml
             + (hasBubble
-              ? '<div class="msg-bubble">'
+              ? '<div class="msg-bubble' + (inboundBarHtml ? ' has-fed-inbound' : '') + '">'
+                + inboundBarHtml
                 + voiceTagHtml
                 + quoteHtml
-                + (cleanText ? '<div class="msg-user-text">' + highlightAliasMentionsHtml(escapeHtml(cleanText)) + '</div>' : '')
+                + (renderedTextHtml ? '<div class="msg-user-text">' + renderedTextHtml + '</div>' : '')
                 + '</div>'
               : '')
             + '<div class="msg-footer-bar">'
@@ -1627,26 +1644,83 @@ export function renderQueueTrayHtml(store) {
 
 export function renderSuggestTrayHtml(suggestState) {
   if (!suggestState || !suggestState.open) return '';
-  const { mode, atTab, items, activeIndex, title } = suggestState;
-  let head = '<div class="suggest-head"><span>' + escapeHtml(title || '') + '</span>';
-  if (mode === 'at') {
-    head += '<div class="suggest-tabs">'
-      + '<button type="button" class="suggest-tab' + (atTab === 'session' ? ' active' : '') + '" data-sug-tab="session">活跃会话</button>'
-      + '<button type="button" class="suggest-tab' + (atTab === 'file' ? ' active' : '') + '" data-sug-tab="file">电脑路径</button>'
+  const { mode, atTab, items, activeIndex, title, fedStage2 } = suggestState;
+  let head = '<div class="suggest-head">';
+  if (mode === 'at' && atTab === 'session' && fedStage2 && fedStage2.handle) {
+    head += '<span class="suggest-fed-nav">'
+      + '<button type="button" class="mini-btn" data-sug-fed-back="1" title="返回跨机主机列表">← 跨机 · @' + escapeHtml(fedStage2.handle) + '</button>'
+      + (fedStage2.transport ? '<span class="fed-mini-tag green">' + escapeHtml(fedStage2.transport) + '</span>' : '')
+      + '</span>'
+      + '<div class="suggest-tabs">'
+      + '<button type="button" class="mini-btn" data-sug-fed-refresh="' + escapeHtml(fedStage2.handle) + '" title="刷新远端暴露会话">刷新</button>'
       + '</div>';
+  } else {
+    head += '<span>' + escapeHtml(title || '') + '</span>';
+    if (mode === 'at') {
+      head += '<div class="suggest-tabs">'
+        + '<button type="button" class="suggest-tab' + (atTab === 'session' ? ' active' : '') + '" data-sug-tab="session">活跃会话</button>'
+        + '<button type="button" class="suggest-tab' + (atTab === 'file' ? ' active' : '') + '" data-sug-tab="file">电脑路径</button>'
+        + '</div>';
+    }
   }
   head += '</div>';
+
+  if (fedStage2 && fedStage2.loading) {
+    return head + '<div class="fed-skel-list compact"><div class="fed-skel-line"></div><div class="fed-skel-line"></div></div>';
+  }
+  if (fedStage2 && fedStage2.error) {
+    return head + '<div class="empty-hint" style="padding:12px">' + escapeHtml(fedStage2.error)
+      + ' <button type="button" class="mini-btn" data-sug-fed-refresh="' + escapeHtml(fedStage2.handle) + '">重试</button></div>';
+  }
 
   if (!items || items.length === 0) {
     return head + '<div class="empty-hint" style="padding:12px">' + escapeHtml(suggestState.emptyText || '无匹配项') + '</div>';
   }
+
+  let lastGroup = '';
   const list = '<div class="suggest-list">' + items.map((it, idx) => {
+    let groupHtml = '';
+    if (it.groupLabel && it.groupLabel !== lastGroup) {
+      lastGroup = it.groupLabel;
+      groupHtml = '<div class="suggest-group-head"><span>' + escapeHtml(it.groupLabel) + '</span>'
+        + (it.groupBadge ? '<span class="fed-mini-tag red">' + escapeHtml(it.groupBadge) + '</span>' : '')
+        + '</div>';
+    }
+    if (it.kind === 'fed_host') {
+      return groupHtml + '<button type="button" class="suggest-item suggest-fed-host' + (idx === activeIndex ? ' active' : '') + (it.disabled ? ' disabled' : '') + '" data-sug-idx="' + idx + '"' + (it.disabled ? ' disabled' : '') + '>'
+        + '<span class="fed-dot ' + escapeHtml(it.dotCls || 'muted') + '" aria-hidden="true"></span>'
+        + '<div class="suggest-session-main">'
+        + '<div class="suggest-session-top">'
+        + '<span class="fed-sug-handle mono">@' + escapeHtml(it.handle) + '</span>'
+        + (it.hostLabel ? '<span class="suggest-session-title">' + escapeHtml(it.hostLabel) + '</span>' : '')
+        + '</div>'
+        + '</div>'
+        + '<span class="fed-mini-tag ' + escapeHtml(it.statusCls || 'muted') + '">' + escapeHtml(it.statusLabel || '') + '</span>'
+        + '<span class="suggest-chevron" aria-hidden="true">›</span>'
+        + '</button>';
+    }
+    if (it.kind === 'fed_session') {
+      const tierTag = it.unsafeSoft
+        ? '<span class="fed-mini-tag red">软约束</span>'
+        : (it.tier === 'controlled_task' ? '<span class="fed-mini-tag amber">受控</span>' : '<span class="fed-mini-tag blue">只读</span>');
+      return groupHtml + '<button type="button" class="suggest-item suggest-session-item' + (idx === activeIndex ? ' active' : '') + '" data-sug-idx="' + idx + '">'
+        + '<span class="fed-sug-globe" aria-hidden="true">' + FED_SVG_GLOBE + '</span>'
+        + '<div class="suggest-session-main">'
+        + '<div class="suggest-session-top">'
+        + '<span class="fed-sug-handle mono">' + escapeHtml(it.refLabel) + '</span>'
+        + (it.roleBadge ? '<span class="fed-mini-tag muted">' + escapeHtml(it.roleBadge) + '</span>' : '')
+        + tierTag
+        + '</div>'
+        + (it.desc ? '<div class="suggest-desc">' + escapeHtml(it.desc) + '</div>' : '')
+        + '</div>'
+        + '</button>';
+    }
     if (it.kind === 'session') {
       const aliasHtml = it.alias ? renderAliasPillHtml(it.alias, { clickable: false, extraClass: 'suggest-alias-pill' }) : '';
       const shortHtml = it.shortId ? '<span class="suggest-short-code">' + escapeHtml(it.shortId) + '</span>' : '';
       const roleHtml = it.role ? renderRolePillHtml(it.role, { clickable: false, extraClass: 'suggest-role-pill' }) : '';
       const dotCls = runStateBadge(it.runState || 'idle', true, false).cls;
-      return '<button type="button" class="suggest-item suggest-session-item' + (idx === activeIndex ? ' active' : '') + '" data-sug-idx="' + idx + '">'
+      return groupHtml + '<button type="button" class="suggest-item suggest-session-item' + (idx === activeIndex ? ' active' : '') + '" data-sug-idx="' + idx + '">'
         + '<span class="status-dot ' + dotCls + '" aria-hidden="true"></span>'
         + '<div class="suggest-session-main">'
         + '<div class="suggest-session-top">'
@@ -1658,7 +1732,7 @@ export function renderSuggestTrayHtml(suggestState) {
         + roleHtml
         + '</button>';
     }
-    return '<button type="button" class="suggest-item' + (idx === activeIndex ? ' active' : '') + '" data-sug-idx="' + idx + '">'
+    return groupHtml + '<button type="button" class="suggest-item' + (idx === activeIndex ? ' active' : '') + '" data-sug-idx="' + idx + '">'
       + '<div class="suggest-main"><div class="suggest-name">' + escapeHtml(it.label) + '</div>'
       + (it.desc ? '<div class="suggest-desc">' + escapeHtml(it.desc) + '</div>' : '')
       + '</div>'

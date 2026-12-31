@@ -47,8 +47,28 @@ import {
   logoutAStudio,
   launchAStudioApp,
   streamBtwAsk,
-  ChatSocket
+  ChatSocket,
+  fetchFedHosts,
+  sendFedMessage
 } from './api.js';
+import {
+  describeFedHostStatus,
+  matchPairedCrossHost,
+  parseDirectCrossHostCommand,
+  renderFedExposurePillHtml,
+  renderActiveFedTurnBannerHtml,
+  renderFedInlineSlotHtml,
+  buildFedErrorRecoveryCard,
+  formatFedRedactionsCompact,
+  openFedHubModal,
+  openFedExposureModal,
+  getCachedRemoteFedSessions,
+  triggerFedForceTakeover,
+  pollFedJobRecord,
+  cancelFedJobRecord,
+  FED_SVG_GLOBE,
+  FED_SVG_WARN
+} from './fed.js';
 import {
   createInitialStore,
   persistPrefs,
@@ -398,6 +418,8 @@ const btnClearGlobalSearch = $('btnClearGlobalSearch');
 const roleFilterBar = $('roleFilterBar');
 const attentionBar = $('attentionBar');
 const sidebarList = $('sidebarList');
+const hostBlock = $('hostBlock');
+const btnSidebarFedPill = $('btnSidebarFedPill');
 const btnNewChat = $('btnNewChat');
 const btnSidebarTerminal = $('btnSidebarTerminal');
 const btnGlobalMore = $('btnGlobalMore');
@@ -437,6 +459,9 @@ const chatProviderIconEl = $('chatProviderIcon');
 const chatTitleEl = $('chatTitle');
 const chatSubtitleEl = $('chatSubtitle');
 const btnChatRoleBadge = $('btnChatRoleBadge');
+const btnChatFedBadge = $('btnChatFedBadge');
+const fedTurnBanner = $('fedTurnBanner');
+const fedAlertSlot = $('fedAlertSlot');
 let btnChatAliasBadge = $('btnChatAliasBadge');
 let chatHeaderShortCode = $('chatHeaderShortCode');
 if (!btnChatAliasBadge && chatTitleEl && chatTitleEl.parentElement) {
@@ -809,6 +834,9 @@ function leavePureTerminalToWelcome() {
   a.activeTimersLoaded = false;
   a.activeTasks = [];
   a.activeTasksLoaded = false;
+  a.fedExposure = null;
+  a.activeFedTurn = null;
+  a.fedStateLoaded = false;
   cancelOptimisticReconcile();
   retryingOptIds.clear();
   a.initialized = false;
@@ -875,6 +903,9 @@ function openPureTerminal(pid, tabHint = null) {
   a.activeTimersLoaded = false;
   a.activeTasks = [];
   a.activeTasksLoaded = false;
+  a.fedExposure = null;
+  a.activeFedTurn = null;
+  a.fedStateLoaded = false;
   cancelOptimisticReconcile();
   retryingOptIds.clear();
   a.initialized = false;
@@ -1564,6 +1595,14 @@ function renderChatHeader() {
       btnChatRoleBadge.className = 'role-header-btn hidden';
       btnChatRoleBadge.innerHTML = '';
     }
+    if (btnChatFedBadge) {
+      btnChatFedBadge.className = 'fed-header-btn hidden';
+      btnChatFedBadge.innerHTML = '';
+    }
+    if (fedTurnBanner) {
+      fedTurnBanner.classList.add('hidden');
+      fedTurnBanner.innerHTML = '';
+    }
     btnChatTaskBadge.classList.add('hidden');
     btnChatTaskBadge.innerHTML = '';
     btnChatTimerBadge.classList.add('hidden');
@@ -1687,6 +1726,7 @@ function renderChatHeader() {
       }
     }
   }
+  renderFedHeaderAndBanner(tab);
   const activeTasks = a.activeTasksLoaded
     ? (Array.isArray(a.activeTasks) ? a.activeTasks : [])
     : (tab && Array.isArray(tab.active_tasks) ? tab.active_tasks : []);
@@ -3318,6 +3358,9 @@ async function openConversation({
   a.activeTimersLoaded = false;
   a.activeTasks = [];
   a.activeTasksLoaded = false;
+  a.fedExposure = null;
+  a.activeFedTurn = null;
+  a.fedStateLoaded = false;
   cancelOptimisticReconcile();
   retryingOptIds.clear();
   a.initialized = false;
@@ -4289,6 +4332,15 @@ async function handlePrimaryAction(forceMode = '') {
 
   if (!hasSendable) return;
 
+  // Direct cross-host send when prompt begins with verified `@<paired_host>/<session> <text>` (no attachments).
+  if (!hasRichMeta && !forceMode) {
+    const directFed = parseDirectCrossHostCommand(rawText, store.fed.hosts);
+    if (directFed) {
+      await dispatchDirectCrossHostSend(directFed, { queueIfBusy: false, tier: 'read_only' });
+      return;
+    }
+  }
+
   // Handle /rename directly via title modal (skip when attaching images/local paths/quote)
   if (!hasRichMeta && /^\/rename\b/i.test(rawText)) {
     const arg = rawText.replace(/^\/rename\s*/i, '').trim();
@@ -4402,7 +4454,17 @@ async function handlePrimaryAction(forceMode = '') {
 }
 
 // Slash (/) and Mention (@) completion
+function cancelFedStage2Suggest() {
+  if (fedStage2DebounceTimer) {
+    clearTimeout(fedStage2DebounceTimer);
+    fedStage2DebounceTimer = null;
+  }
+  fedStage2ReqSeq++;
+  suggestState.fedStage2 = null;
+}
+
 function closeSuggest() {
+  cancelFedStage2Suggest();
   suggestState.open = false;
   suggestState.items = [];
   suggestTray.classList.add('hidden');
@@ -4540,6 +4602,7 @@ async function updateSuggestFromInput() {
 
 async function populateAtSuggest(query) {
   if (suggestState.atTab === 'file') {
+    cancelFedStage2Suggest();
     const cwd = store.active.cwd || '';
     let absQ = query;
     if (!query) {
@@ -4572,6 +4635,22 @@ async function populateAtSuggest(query) {
   }
 
   // Active agent sessions prioritized by alias/mentionLabel match > shortId match > title match, then urgency.
+  // Stage 2 cross-host completion when query contains '/': ONLY triggers if left segment matches a locally paired host
+  // (zero false positives on npm packages like @types/node or @babel/core).
+  const slashIdx = String(query || '').indexOf('/');
+  if (slashIdx >= 0) {
+    const seg1 = String(query || '').slice(0, slashIdx);
+    const seg2 = String(query || '').slice(slashIdx + 1).trim().toLowerCase();
+    const matchedHost = matchPairedCrossHost(seg1, store.fed.hosts);
+    if (!matchedHost || store.fed.lockdown) {
+      closeSuggest();
+      return;
+    }
+    await populateFedStage2Suggest(matchedHost, seg2, false);
+    return;
+  }
+  cancelFedStage2Suggest();
+
   // Brand-new unprompted live Agent tabs (has_agy && !conversation_id) are included via their
   // title-derived mention_label (never raw PIDs).
   const rank = { needs_review: 0, error: 1, running: 2, waiting: 3, idle: 4 };
@@ -4690,10 +4769,7 @@ async function populateAtSuggest(query) {
     })
     .map(x => x.tab);
 
-  suggestState.title = '提及活跃会话（匹配 @别名 / #短码 / 标题）';
-  suggestState.emptyText = '当前无其他活跃 Agent 会话';
-  suggestState.activeIndex = 0;
-  suggestState.items = candidates.map(t => {
+  const localItems = candidates.map(t => {
     const isBlank = !t.conversation_id;
     const sc = shortConvId(t.conversation_id);
     const alias = String(t.alias || '').trim();
@@ -4708,6 +4784,7 @@ async function populateAtSuggest(query) {
       : (sc ? ('@' + sc + ' ') : ('@' + mentionLabel + ' '));
     return {
       kind: 'session',
+      groupLabel: (store.fed.hosts && store.fed.hosts.length > 0) ? '本机会话' : '',
       alias,
       shortId,
       title,
@@ -4719,12 +4796,44 @@ async function populateAtSuggest(query) {
       insert
     };
   });
+
+  // Group 2: Locally paired cross-host peers (only when pairedHosts.length > 0)
+  const fedHostItems = [];
+  const pairedHosts = Array.isArray(store.fed.hosts) ? store.fed.hosts : [];
+  for (const h of pairedHosts) {
+    if (!h || !h.handle) continue;
+    const hLow = String(h.handle).toLowerCase();
+    const lLow = String(h.host_label || '').toLowerCase();
+    const nLow = String(h.node_id || '').toLowerCase();
+    if (cleanQ && !hLow.includes(cleanQ) && !lLow.includes(cleanQ) && !nLow.startsWith(cleanQ)) continue;
+    const st = describeFedHostStatus(h);
+    fedHostItems.push({
+      kind: 'fed_host',
+      groupLabel: '跨机主机（已配对）',
+      groupBadge: store.fed.lockdown ? '急停生效中' : '',
+      handle: h.handle,
+      hostLabel: h.host_label || '',
+      dotCls: st.dotCls,
+      statusCls: st.cls,
+      statusLabel: st.shortLabel,
+      disabled: !!store.fed.lockdown,
+      insert: '@' + h.handle + '/',
+      keepOpen: true
+    });
+  }
+
+  suggestState.title = pairedHosts.length > 0
+    ? '提及活跃会话或跨机主机（@host/alias）'
+    : '提及活跃会话（匹配 @别名 / #短码 / 标题）';
+  suggestState.emptyText = '当前无匹配会话或已配对主机';
+  suggestState.activeIndex = 0;
+  suggestState.items = [...localItems, ...fedHostItems];
   renderSuggest();
 }
 
 function applySuggestItem(idx) {
   const it = suggestState.items[idx];
-  if (!it) return;
+  if (!it || it.disabled) return;
   const val = composerInput.value;
   const next = val.slice(0, suggestState.tokenStart) + it.insert + val.slice(suggestState.tokenEnd);
   composerInput.value = next;
@@ -5348,6 +5457,9 @@ function openConvCardMenu(card, anchorOrPoint) {
   if (!isTermOnly) {
     html += '<button type="button" class="popover-item" data-card-pop="alias"><span>🏷 名称与别名</span></button>';
     html += '<button type="button" class="popover-item" data-card-pop="role"><span>🎭 设置角色</span></button>';
+    if (!isHistory) {
+      html += '<button type="button" class="popover-item" data-card-pop="fed-expose"><span>跨机接入设置</span></button>';
+    }
     if (isAStudio) {
       html += '<button type="button" class="popover-item" data-card-pop="astudio-model"><span>🤖 切换 AStudio 模型 / 权限</span></button>';
     }
@@ -5397,6 +5509,8 @@ async function runConvCardAction(act, ctx) {
     openTitleModalForTarget({ conversationId: cid, pid, focusField: 'alias' });
   } else if (act === 'role') {
     openRoleModalForTarget({ conversationId: cid, pid });
+  } else if (act === 'fed-expose') {
+    openFedExposureForTarget({ conversationId: cid, pid });
   } else if (act === 'monitor') {
     await openConversation({ conversationId: cid, pid, includeSeq: 0 });
     if (!workbenchOpen || workbenchTab !== 'monitor') {
@@ -9245,7 +9359,11 @@ btnReturnMainSession.onclick = () => {
 };
 
 btnGlobalMore.onclick = () => {
+  const fedSub = store.fed.lockdown
+    ? '（急停生效中）'
+    : (store.fed.hosts.length > 0 ? ('（' + store.fed.hosts.length + ' 台已配对）') : '');
   openPopover(btnGlobalMore, ''
+    + '<button type="button" class="popover-item" data-pop="fed-hub">跨主机协同与互信' + escapeHtml(fedSub) + '</button>'
     + '<button type="button" class="popover-item" data-pop="settings">偏好设置（主题 / 排序 / 快捷键）</button>'
     + (isAStudioUiAvailable() ? '<button type="button" class="popover-item" data-pop="astudio">AStudio 远程控制（扫码登录 / 设备）</button>' : '')
     + '<button type="button" class="popover-item" data-pop="download-file">下载电脑文件</button>'
@@ -9392,6 +9510,10 @@ btnChatMore.onclick = () => {
       html += '<button type="button" class="popover-item" data-pop="btw">💬 旁路提问 (/btw)</button>';
       html += '<button type="button" class="popover-item" data-pop="rename">🏷 名称与别名</button>';
       html += '<button type="button" class="popover-item" data-pop="role">🎭 设置会话角色</button>';
+      if (hasPid) {
+        const expLabel = (a.fedExposure && a.fedExposure.active) ? '（已开启）' : '（未开启）';
+        html += '<button type="button" class="popover-item" data-pop="fed-expose">跨机接入设置' + expLabel + '</button>';
+      }
       if (a.provider === 'astudio' || (a.conversationId && a.conversationId.startsWith('astudio:'))) {
         html += '<button type="button" class="popover-item" data-pop="astudio-model">🤖 切换 AStudio 模型 / 权限</button>';
       }
@@ -9780,6 +9902,8 @@ popoverRoot.onclick = async e => {
     return;
   }
   if (pop === 'settings') openSettingsModal();
+  else if (pop === 'fed-hub') openFedHubEntry();
+  else if (pop === 'fed-expose') openFedExposureForTarget({ conversationId: store.active.conversationId, pid: store.active.boundPid });
   else if (pop === 'astudio') openAStudioModal();
   else if (pop === 'download-file') openDownloadFileModal();
   else if (pop === 'refresh') { await refreshConversationsList(false); showToast('已刷新'); }
@@ -9997,6 +10121,8 @@ sidebarList.onclick = async e => {
       openTitleModalForTarget({ conversationId: cid, pid, focusField: 'alias' });
     } else if (act === 'role') {
       openRoleModalForTarget({ conversationId: cid, pid });
+    } else if (act === 'fed') {
+      openFedExposureForTarget({ conversationId: cid, pid });
     } else if (act === 'tasks') {
       const tab = store.tabs.find(t => (cid && t.conversation_id === cid) || (pid > 0 && t.wt_pid === pid));
       const tasks = (tab && Array.isArray(tab.active_tasks)) ? tab.active_tasks : [];
@@ -10810,6 +10936,26 @@ queueTray.onclick = async e => {
 
 // Suggest Tray events
 suggestTray.onclick = e => {
+  const fedBackBtn = e.target.closest('[data-sug-fed-back]');
+  if (fedBackBtn) {
+    const val = composerInput.value;
+    const before = val.slice(0, suggestState.tokenEnd);
+    const slashPos = before.lastIndexOf('/');
+    if (slashPos >= suggestState.tokenStart) {
+      composerInput.value = val.slice(0, slashPos) + val.slice(suggestState.tokenEnd);
+      composerInput.setSelectionRange(slashPos, slashPos);
+      updateSuggestFromInput();
+      composerInput.focus();
+    }
+    return;
+  }
+  const fedRefreshBtn = e.target.closest('[data-sug-fed-refresh]');
+  if (fedRefreshBtn) {
+    const h = matchPairedCrossHost(fedRefreshBtn.dataset.sugFedRefresh, store.fed.hosts);
+    if (h) populateFedStage2Suggest(h, '', true);
+    composerInput.focus();
+    return;
+  }
   const tabBtn = e.target.closest('[data-sug-tab]');
   if (tabBtn) {
     suggestState.atTab = tabBtn.dataset.sugTab;
@@ -10818,7 +10964,7 @@ suggestTray.onclick = e => {
     return;
   }
   const itemBtn = e.target.closest('[data-sug-idx]');
-  if (itemBtn) {
+  if (itemBtn && !itemBtn.disabled) {
     applySuggestItem(Number(itemBtn.dataset.sugIdx));
   }
 };
@@ -10875,15 +11021,25 @@ composerInput.addEventListener('input', () => {
 composerInput.addEventListener('keydown', e => {
   if (e.isComposing || e.keyCode === 229) return;
   if (suggestState.open && suggestState.items.length > 0) {
+    const stepEnabledSuggest = delta => {
+      const len = suggestState.items.length;
+      for (let i = 1; i <= len; i++) {
+        const cand = (suggestState.activeIndex + delta * i + len * 2) % len;
+        if (suggestState.items[cand] && !suggestState.items[cand].disabled) {
+          suggestState.activeIndex = cand;
+          return;
+        }
+      }
+    };
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      suggestState.activeIndex = (suggestState.activeIndex + 1) % suggestState.items.length;
+      stepEnabledSuggest(1);
       renderSuggest();
       return;
     }
     if (e.key === 'ArrowUp') {
       e.preventDefault();
-      suggestState.activeIndex = (suggestState.activeIndex - 1 + suggestState.items.length) % suggestState.items.length;
+      stepEnabledSuggest(-1);
       renderSuggest();
       return;
     }
@@ -11253,4 +11409,329 @@ initResizers();
 initRoleFilterObserver();
 updateComposerButtons();
 ensureRolePresets().catch(() => {});
+refreshFedHosts().catch(() => {});
 refreshConversationsList(true).then(() => scheduleNextPoll());
+
+
+// --- Cross-Host Agent Federation Controller Glue (M3 Web UI) ---
+
+let fedStage2DebounceTimer = null;
+let fedStage2ReqSeq = 0;
+
+function renderSidebarFedPill() {
+  if (!btnSidebarFedPill) return;
+  if (store.fed.lockdown) {
+    btnSidebarFedPill.className = 'sidebar-fed-pill lockdown';
+    btnSidebarFedPill.innerHTML = FED_SVG_WARN + '<span>跨机已急停</span>';
+    btnSidebarFedPill.title = '跨机全局急停生效中，点击前往联邦管理解除';
+    return;
+  }
+  const cnt = (store.fed.hosts || []).length;
+  if (cnt > 0) {
+    btnSidebarFedPill.className = 'sidebar-fed-pill';
+    btnSidebarFedPill.innerHTML = FED_SVG_GLOBE + '<span>跨机 ' + cnt + '</span>';
+    btnSidebarFedPill.title = '已配对 ' + cnt + ' 台主机，点击管理跨主机协同与互信';
+    return;
+  }
+  btnSidebarFedPill.className = 'sidebar-fed-pill hidden';
+  btnSidebarFedPill.innerHTML = '';
+}
+
+async function refreshFedHosts() {
+  try {
+    const resp = await fetchFedHosts();
+    store.fed.hosts = Array.isArray(resp && resp.hosts) ? resp.hosts : [];
+    store.fed.lockdown = !!(resp && resp.lockdown);
+    store.fed.lockdownAtMs = Number((resp && resp.lockdown_at_ms) || 0);
+    store.fed.lockdownReason = String((resp && resp.lockdown_reason) || '');
+    store.fed.selfNodeId = String((resp && resp.self_node_id) || '');
+    store.fed.selfHostLabel = String((resp && resp.self_host_label) || '');
+    store.fed.loaded = true;
+    store.fed.loadedAt = Date.now();
+    renderSidebarFedPill();
+  } catch {
+    // Graceful no-op when relay/federation is disabled on this daemon.
+  }
+}
+
+function renderFedInlineSlot() {
+  if (!fedAlertSlot) return;
+  fedAlertSlot.innerHTML = renderFedInlineSlotHtml(store);
+}
+
+function renderFedHeaderAndBanner(tab) {
+  const a = store.active;
+  const curExp = a.fedStateLoaded ? a.fedExposure : ((tab && tab.fed_exposure) || null);
+  const curTurn = a.fedStateLoaded ? a.activeFedTurn : ((tab && tab.active_fed_turn) || null);
+
+  if (btnChatFedBadge) {
+    const pillHtml = (!a.rootConversationId && curExp && curExp.active)
+      ? renderFedExposurePillHtml(curExp, { clickable: false, headerMode: true })
+      : '';
+    if (pillHtml) {
+      btnChatFedBadge.className = 'fed-header-btn';
+      btnChatFedBadge.innerHTML = pillHtml;
+    } else {
+      btnChatFedBadge.className = 'fed-header-btn hidden';
+      btnChatFedBadge.innerHTML = '';
+    }
+  }
+  if (fedTurnBanner) {
+    const bannerHtml = (!a.rootConversationId && curTurn && curTurn.req_id)
+      ? renderActiveFedTurnBannerHtml(curTurn)
+      : '';
+    if (bannerHtml) {
+      fedTurnBanner.innerHTML = bannerHtml;
+      fedTurnBanner.classList.remove('hidden');
+    } else {
+      fedTurnBanner.innerHTML = '';
+      fedTurnBanner.classList.add('hidden');
+    }
+  }
+  renderFedInlineSlot();
+}
+
+function openFedHubEntry(opts = {}) {
+  openFedHubModal({
+    store,
+    openModal,
+    openConfirmDialog,
+    copyText,
+    showToast,
+    onHostsUpdated: () => {
+      renderSidebarFedPill();
+      renderSidebar();
+    },
+    initialTab: opts.initialTab || 'hosts',
+    initialAuditFilter: opts.initialAuditFilter || null
+  });
+}
+
+function openFedExposureForTarget({ conversationId = '', pid = 0 } = {}) {
+  const tab = store.tabs.find(t => (conversationId && t.conversation_id === conversationId) || (pid > 0 && t.wt_pid === pid)) || null;
+  const isAct = (!conversationId && pid > 0 && store.active.boundPid === pid) || (conversationId && store.active.conversationId === conversationId);
+  const target = {
+    conversationId: conversationId || (tab && tab.conversation_id) || '',
+    pid: pid || (tab && tab.wt_pid) || 0,
+    alias: (tab && tab.alias) || (isAct ? store.active.alias : ''),
+    provider: (tab && tab.provider) || (isAct ? store.active.provider : 'agy'),
+    cwd: (tab && tab.cwd) || (isAct ? store.active.cwd : ''),
+    fedExposure: isAct
+      ? (store.active.fedStateLoaded ? store.active.fedExposure : ((tab && tab.fed_exposure) || null))
+      : ((tab && tab.fed_exposure) || null)
+  };
+  openFedExposureModal({
+    store,
+    target,
+    openModal,
+    closeModal,
+    openConfirmDialog,
+    copyText,
+    showToast,
+    onExposureChanged: async () => {
+      await refreshConversationsList(false);
+      renderChatHeader();
+      renderFedInlineSlot();
+    },
+    onOpenAudit: () => openFedHubEntry({ initialTab: 'audit' })
+  });
+}
+
+async function populateFedStage2Suggest(host, sessQuery, forceRefresh) {
+  const seq = ++fedStage2ReqSeq;
+  const st = describeFedHostStatus(host);
+  suggestState.fedStage2 = {
+    handle: host.handle,
+    transport: st.shortLabel,
+    loading: true,
+    error: ''
+  };
+  suggestState.items = [];
+  suggestState.emptyText = '@' + host.handle + ' 当前暂无开启跨机接入的会话（需在目标会话中手动开启）';
+  renderSuggest();
+
+  if (fedStage2DebounceTimer) clearTimeout(fedStage2DebounceTimer);
+  const runFetch = async () => {
+    const ent = await getCachedRemoteFedSessions(store, host.handle, forceRefresh);
+    if (seq !== fedStage2ReqSeq || !suggestState.open) return;
+    const trLabel = ent.transport || st.shortLabel;
+    suggestState.fedStage2 = {
+      handle: host.handle,
+      transport: trLabel,
+      loading: false,
+      error: ent.error || ''
+    };
+    const lowQ = String(sessQuery || '').trim().toLowerCase().replace(/^[@#]+/, '');
+    const sessions = Array.isArray(ent.sessions) ? ent.sessions : [];
+    const filtered = sessions.filter(s => {
+      if (!lowQ) return true;
+      const hay = [s.alias, s.short_code, s.title, s.workspace_name, s.session_key].filter(Boolean).join(' ').toLowerCase();
+      return hay.includes(lowQ);
+    });
+    suggestState.activeIndex = 0;
+    suggestState.items = filtered.map(s => {
+      const refSeg = s.alias ? s.alias : (s.short_code ? ('#' + s.short_code) : s.session_key);
+      const refLabel = '@' + host.handle + '/' + refSeg;
+      const desc = [s.title, s.workspace_name].filter(Boolean).join(' · ');
+      return {
+        kind: 'fed_session',
+        refLabel,
+        tier: s.tier || 'read_only',
+        unsafeSoft: !!s.unsafe_soft_cli,
+        roleBadge: s.role_badge || '',
+        desc,
+        insert: refLabel + ' ',
+        keepOpen: false
+      };
+    });
+    renderSuggest();
+  };
+
+  if (forceRefresh) {
+    await runFetch();
+  } else {
+    fedStage2DebounceTimer = setTimeout(() => { runFetch(); }, 150);
+  }
+}
+
+async function dispatchDirectCrossHostSend(cmd, { queueIfBusy = false, tier = 'read_only' } = {}) {
+  if (!cmd || !cmd.body) return;
+  const a = store.active;
+  primaryActionInFlight = true;
+  store.fed.inlineAlert = null;
+  renderFedInlineSlot();
+  try {
+    const resp = await sendFedMessage({
+      target: cmd.target,
+      text: cmd.body,
+      kind: 'req',
+      tier,
+      queueIfBusy,
+      sourceWtPid: a.boundPid || 0,
+      sourceSession: a.conversationId ? ('conv:' + a.conversationId) : ''
+    });
+    // Preserve draft on failure; clear ONLY on accepted delivery.
+    clearDraftLocallyAndRemote(composerInput.value);
+    closeSuggest();
+    const job = {
+      reqId: resp.req_id,
+      target: cmd.target,
+      hostHandle: cmd.hostHandle,
+      state: resp.queued ? 'QUEUED' : (resp.state || 'OPEN'),
+      transport: resp.transport || '',
+      redactions: resp.redaction_summary || null,
+      resultBody: '',
+      expanded: false,
+      createdAtMs: Date.now(),
+      elapsedSec: 0
+    };
+    store.fed.recentJobs = [job, ...(store.fed.recentJobs || []).filter(j => j.reqId !== job.reqId)].slice(0, 6);
+    renderFedInlineSlot();
+    showToast(resp.queued ? ('已加入对端队列：' + cmd.target) : ('已发送跨机请求：' + resp.req_id));
+  } catch (err) {
+    // Draft is preserved untouched in composerInput!
+    store.fed.inlineAlert = buildFedErrorRecoveryCard(err, { cmd, target: cmd.target, tier });
+    renderFedInlineSlot();
+  } finally {
+    primaryActionInFlight = false;
+  }
+}
+
+if (hostBlock) {
+  hostBlock.style.cursor = 'pointer';
+  hostBlock.onclick = () => openFedHubEntry();
+}
+if (btnSidebarFedPill) {
+  btnSidebarFedPill.onclick = e => {
+    e.stopPropagation();
+    openFedHubEntry();
+  };
+}
+if (btnChatFedBadge) {
+  btnChatFedBadge.onclick = e => {
+    e.stopPropagation();
+    if (store.active.rootConversationId) return;
+    openFedExposureForTarget({ conversationId: store.active.conversationId, pid: store.active.boundPid });
+  };
+}
+if (fedTurnBanner) {
+  fedTurnBanner.onclick = async e => {
+    const btn = e.target.closest('[data-fed-act="takeover"]');
+    if (!btn) return;
+    await triggerFedForceTakeover({
+      wtPid: store.active.boundPid,
+      openConfirmDialog,
+      showToast,
+      store,
+      onDone: async () => {
+        store.active.activeFedTurn = null;
+        renderChatHeader();
+        await refreshConversationsList(false);
+      }
+    });
+  };
+}
+if (fedAlertSlot) {
+  fedAlertSlot.onclick = async e => {
+    const alertBtn = e.target.closest('[data-fed-alert-act]');
+    if (alertBtn) {
+      const act = alertBtn.dataset.fedAlertAct;
+      const curAlert = store.fed.inlineAlert;
+      if (act === 'dismiss') {
+        store.fed.inlineAlert = null;
+        renderFedInlineSlot();
+      } else if (act === 'reload-page') {
+        location.reload();
+      } else if (act === 'copy-hook-install') {
+        await copyText('iflyterm hook install', '已复制 iflyterm hook install');
+      } else if (act === 'focus-composer') {
+        composerInput.focus();
+      } else if (act === 'open-fed-hub') {
+        openFedHubEntry();
+      } else if (act === 'queue-busy' && curAlert && curAlert.retryContext && curAlert.retryContext.cmd) {
+        await dispatchDirectCrossHostSend(curAlert.retryContext.cmd, { queueIfBusy: true, tier: curAlert.retryContext.tier || 'read_only' });
+      } else if (act === 'retry-send' && curAlert && curAlert.retryContext && curAlert.retryContext.cmd) {
+        await dispatchDirectCrossHostSend(curAlert.retryContext.cmd, { queueIfBusy: false, tier: curAlert.retryContext.tier || 'read_only' });
+      } else if (act === 'retry-readonly' && curAlert && curAlert.retryContext && curAlert.retryContext.cmd) {
+        await dispatchDirectCrossHostSend(curAlert.retryContext.cmd, { queueIfBusy: false, tier: 'read_only' });
+      }
+      return;
+    }
+
+    const jobBtn = e.target.closest('[data-fed-job-act]');
+    if (jobBtn) {
+      const act = jobBtn.dataset.fedJobAct;
+      const reqId = jobBtn.dataset.reqId || '';
+      const job = (store.fed.recentJobs || []).find(j => j.reqId === reqId);
+      if (act === 'poll') {
+        try {
+          await pollFedJobRecord(store, reqId);
+          renderFedInlineSlot();
+        } catch (err) {
+          showToast('查询失败：' + err.message);
+        }
+      } else if (act === 'cancel') {
+        try {
+          await cancelFedJobRecord(store, reqId);
+          renderFedInlineSlot();
+          showToast('已取消跨机任务 ' + reqId);
+        } catch (err) {
+          showToast('取消失败：' + err.message);
+        }
+      } else if (act === 'copy-result' && job && job.resultBody) {
+        await copyText(job.resultBody, '已复制脱敏结果');
+      } else if (act === 'toggle-result' && job) {
+        job.expanded = !job.expanded;
+        renderFedInlineSlot();
+      } else if (act === 'redactions' && job) {
+        const info = formatFedRedactionsCompact(job.redactions);
+        const body = info.items.map(it => '<div class="popover-label">' + escapeHtml(it.label + ' × ' + it.count) + '</div>').join('')
+          + '<div class="popover-sep"></div><div class="popover-label">为防二次泄露，此处仅展示脱敏类别与数量，不记录原始明文。</div>';
+        openPopover(jobBtn, body);
+      } else if (act === 'dismiss-job') {
+        store.fed.recentJobs = (store.fed.recentJobs || []).filter(j => j.reqId !== reqId);
+        renderFedInlineSlot();
+      }
+    }
+  };
+}
