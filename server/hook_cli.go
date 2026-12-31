@@ -1622,9 +1622,95 @@ func maybeEnforceFedTurnGuardForDir(w io.Writer, cliKind, event, stateDir string
 	return true
 }
 
+// maybeEnforceVoiceReadOnlyTurnForDir enforces the non-escapable voice-readonly-turn PreToolUse
+// hard guard keyed by wt_pid:<N> (NEVER exempts Subagents! Fail-Closed on parse/truncation/timeout/empty AllowedRoots).
+func maybeEnforceVoiceReadOnlyTurnForDir(w io.Writer, cliKind, event, stateDir string, wtPID uint32, info hookStdinInfo, now time.Time) bool {
+	if (cliKind != "agy" && cliKind != "claude") || !strings.EqualFold(strings.TrimSpace(event), "pretooluse") {
+		return false
+	}
+	if wtPID == 0 || strings.TrimSpace(stateDir) == "" {
+		return false
+	}
+	// CRITICAL: Read wt_pid_<wtPID>.json directly WITHOUT exempting Subagents so any Subagent
+	// spawned during a voice read-only turn inherits the exact same strict read-only lock!
+	turn, exists, err := ReadVoiceReadOnlyTurnFromDir(stateDir, wtPID)
+	if !exists {
+		return false
+	}
+	if err != nil || turn == nil {
+		writeHookDenyJSON(w, cliKind, "[iFlyTerm 语音只读护栏] 语音只读回合锁状态损坏，按 Fail-Closed 策略拒绝工具调用。")
+		return true
+	}
+	// Auto-release once the 120s TTL has elapsed (prevents permanent lockout even if Stop hook was missed).
+	if turn.ExpiresAtMs > 0 && now.UnixMilli() > turn.ExpiresAtMs {
+		return false
+	}
+
+	// Strict Fail-Closed on stdin timeout, truncation (>256KB), or JSON parse failure.
+	if info.StdinTimedOut || info.StdinTruncated || !info.ParsedJSON {
+		writeHookDenyJSON(w, cliKind, "[iFlyTerm 语音只读护栏] 工具参数解析失败、超时或超长截断，按 Fail-Closed 策略拒绝执行。")
+		return true
+	}
+
+	normTool := normalizeHookToolName(info.ToolName)
+	if normTool == "" {
+		writeHookDenyJSON(w, cliKind, "[iFlyTerm 语音只读护栏] 无法识别工具名，按 Fail-Closed 策略拒绝执行。")
+		return true
+	}
+
+	// Universal Forbidden Zone: block sensitive config/credentials, stateDir, and local daemon ports.
+	if strings.TrimSpace(info.Cwd) != "" && isFedForbiddenPath(info.Cwd, "", stateDir) {
+		writeHookDenyJSON(w, cliKind, "[iFlyTerm 语音只读护栏] 当前工作目录位于禁止访问的敏感区域，已拒绝执行。")
+		return true
+	}
+	for _, p := range info.ToolTargetPaths {
+		if isFedForbiddenPath(p, info.Cwd, stateDir) {
+			writeHookDenyJSON(w, cliKind, fmt.Sprintf("[iFlyTerm 语音只读护栏] 禁止访问系统敏感配置或凭证路径（%s）。", filepath.Base(p)))
+			return true
+		}
+	}
+	if cmd := strings.TrimSpace(info.ToolCommand); cmd != "" {
+		if mentionsLocalDaemonPortInCmd(cmd, stateDir) {
+			writeHookDenyJSON(w, cliKind, "[iFlyTerm 语音只读护栏] 语音只读回合禁止访问本机守护端口或执行 Shell 命令。")
+			return true
+		}
+		writeHookDenyJSON(w, cliKind, "[iFlyTerm 语音只读护栏] 语音只读回合严格禁止执行任何 Shell 命令。")
+		return true
+	}
+	if isFedShellTool(normTool) {
+		writeHookDenyJSON(w, cliKind, "[iFlyTerm 语音只读护栏] 语音只读回合严格禁止执行任何 Shell 命令。")
+		return true
+	}
+
+	// Strict read-only tool allowlist (blocks file writes, edits, unknown MCP write tools, etc.).
+	if !isFedReadOnlyAllowedTool(cliKind, normTool) {
+		writeHookDenyJSON(w, cliKind, fmt.Sprintf("[iFlyTerm 语音只读护栏] 语音只读回合白名单已拦截非只读或未知工具 %q。", info.ToolName))
+		return true
+	}
+
+	// Strict workspace AllowedRoots fence (Fail-Closed when AllowedRoots is empty; resolves ancestor symlinks).
+	if len(info.ToolTargetPaths) == 0 {
+		if !isPathWithinFedAllowedRoots(info.Cwd, "", turn.AllowedRoots) {
+			writeHookDenyJSON(w, cliKind, "[iFlyTerm 语音只读护栏] 未提供合法工作区路径或当前目录不在允许围栏内。")
+			return true
+		}
+	} else {
+		for _, p := range info.ToolTargetPaths {
+			if !isPathWithinFedAllowedRoots(p, info.Cwd, turn.AllowedRoots) {
+				writeHookDenyJSON(w, cliKind, "[iFlyTerm 语音只读护栏] 语音只读回合禁止读取工作区目录围栏之外的文件。")
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func maybeHandleHookOutput(w io.Writer, cliKind, event, stateDir string, wtPID uint32, convID string, info hookStdinInfo, now time.Time) {
 	if strings.EqualFold(strings.TrimSpace(event), "pretooluse") {
 		if maybeEnforceFedTurnGuardForDir(w, cliKind, event, stateDir, wtPID, info) {
+			return
+		}
+		if maybeEnforceVoiceReadOnlyTurnForDir(w, cliKind, event, stateDir, wtPID, info, now) {
 			return
 		}
 		maybeEnforceHookWriteGuardForDir(w, cliKind, event, stateDir, wtPID, convID, info)

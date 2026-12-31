@@ -107,6 +107,7 @@ type voiceServerPerf struct {
 	ServerTotalMs        int64  `json:"server_total_ms,omitempty"`
 	ToolCallsCount       int    `json:"tool_calls_count,omitempty"`
 	FallbackCount        int    `json:"fallback_count,omitempty"`
+	DeferredToPush       bool   `json:"deferred_to_push,omitempty"`
 	ReplyChars           int    `json:"reply_chars,omitempty"`
 	MainSessionWaitMs    int64  `json:"main_session_wait_ms,omitempty"`
 	SummaryLlmMs         int64  `json:"summary_llm_ms,omitempty"`
@@ -637,6 +638,7 @@ type voiceServerSpan struct {
 	streamDoneAt    time.Time
 	toolCallsCount  int
 	fallbackCount   int
+	deferredToPush  bool
 	replyChars      int
 	errorStage      string
 	errorKind       string
@@ -815,6 +817,15 @@ func (sp *voiceServerSpan) IncFallback() {
 	sp.mu.Unlock()
 }
 
+func (sp *voiceServerSpan) MarkDeferredToPush() {
+	if sp == nil {
+		return
+	}
+	sp.mu.Lock()
+	sp.deferredToPush = true
+	sp.mu.Unlock()
+}
+
 func (sp *voiceServerSpan) MarkError(stage, kind string) {
 	if sp == nil {
 		return
@@ -860,6 +871,7 @@ func (sp *voiceServerSpan) Finish() {
 		ServerTotalMs:  clampDurationMs(now.Sub(sp.startedAt).Milliseconds()),
 		ToolCallsCount: clampCountInt(sp.toolCallsCount, voicePerfMaxCount),
 		FallbackCount:  clampCountInt(sp.fallbackCount, voicePerfMaxCount),
+		DeferredToPush: sp.deferredToPush,
 		ReplyChars:     clampCountInt(sp.replyChars, voicePerfMaxCount),
 		ErrorStage:     sp.errorStage,
 		ErrorKind:      sp.errorKind,
@@ -1228,6 +1240,9 @@ func mergeVoiceServerPerf(dst, src *voiceServerPerf) {
 	}
 	if src.ToolExecMs > 0 {
 		dst.ToolExecMs = src.ToolExecMs
+	}
+	if src.DeferredToPush {
+		dst.DeferredToPush = true
 	}
 	if src.UpstreamStartMs > 0 {
 		dst.UpstreamStartMs = src.UpstreamStartMs
@@ -1778,9 +1793,13 @@ func formatVoicePerfTextReport(a voicePerfAnalysis) string {
 		}
 		if r.Server != nil {
 			sv := r.Server
-			fmt.Fprintf(&b, "  [服务端] 鉴权=%dms 路由=%dms 快照=%dms 工具=%dms 首字=%dms 上游=%dms 流式完成=%dms 主会话等待=%dms 摘要=%dms TTS=%dms(%d次/%dB) 服务端总=%dms\n",
+			deferTag := ""
+			if sv.DeferredToPush {
+				deferTag = " [异步推播]"
+			}
+			fmt.Fprintf(&b, "  [服务端] 鉴权=%dms 路由=%dms 快照=%dms 工具=%dms 首字=%dms 上游=%dms 流式完成=%dms 主会话等待=%dms 摘要=%dms TTS=%dms(%d次/%dB) 服务端总=%dms%s\n",
 				sv.AuthMs, sv.RouteMs, sv.SnapshotMs, sv.ToolExecMs, sv.FirstTokenMs, sv.UpstreamMs, sv.StreamDoneMs,
-				sv.MainSessionWaitMs, sv.SummaryLlmMs, sv.TtsTotalMs, sv.TtsCalls, sv.TtsBytes, sv.ServerTotalMs)
+				sv.MainSessionWaitMs, sv.SummaryLlmMs, sv.TtsTotalMs, sv.TtsCalls, sv.TtsBytes, sv.ServerTotalMs, deferTag)
 		}
 	}
 	return b.String()

@@ -250,25 +250,25 @@ func TestVoicePhase2_MutualExclusionAndPendingDispatchPurgeNoMisdispatch(t *test
 	// 1. Unit check: same-turn mutual exclusion in both directions & max 1 save_to_input_draft per turn.
 	ctx := withVoiceTurnMeta(context.Background(), 3001, "存草稿")
 	st1 := &voiceTurnActionState{}
-	out1, _, _, _, _ := vc.executeToolWithTurnState(ctx, "vs-mutex-1", "save_to_input_draft", `{"text":"第一条草稿"}`, st1)
+	out1, _, _, _, _, _ := vc.executeToolWithTurnState(ctx, "vs-mutex-1", "save_to_input_draft", `{"text":"第一条草稿"}`, st1)
 	if !strings.Contains(out1, `"draft_saved"`) {
 		t.Fatalf("expected first save_to_input_draft to succeed, got %s", out1)
 	}
-	out2, _, _, _, _ := vc.executeToolWithTurnState(ctx, "vs-mutex-1", "save_to_input_draft", `{"text":"第二条草稿"}`, st1)
+	out2, _, _, _, _, _ := vc.executeToolWithTurnState(ctx, "vs-mutex-1", "save_to_input_draft", `{"text":"第二条草稿"}`, st1)
 	if !strings.Contains(out2, "limit reached") {
 		t.Fatalf("expected second save_to_input_draft in same turn to fail, got %s", out2)
 	}
-	outProposeAfterSave, dAfter, aAfter, _, _ := vc.executeToolWithTurnState(ctx, "vs-mutex-1", "propose_dispatch_to_agent", `{"wt_pid":3001,"structured_prompt":"修改代码","summary":"修改代码"}`, st1)
+	outProposeAfterSave, dAfter, aAfter, _, _, _ := vc.executeToolWithTurnState(ctx, "vs-mutex-1", "propose_dispatch_to_agent", `{"wt_pid":3001,"structured_prompt":"修改代码","summary":"修改代码"}`, st1)
 	if dAfter != nil || aAfter != nil || !strings.Contains(outProposeAfterSave, "禁止同轮") {
 		t.Fatalf("expected propose_dispatch_to_agent blocked after save_to_input_draft in same turn, got %s", outProposeAfterSave)
 	}
 
 	st2 := &voiceTurnActionState{}
-	_, dFirst, _, _, _ := vc.executeToolWithTurnState(ctx, "vs-mutex-2", "propose_dispatch_to_agent", `{"wt_pid":3001,"structured_prompt":"重构 auth.go","summary":"重构auth"}`, st2)
+	_, dFirst, _, _, _, _ := vc.executeToolWithTurnState(ctx, "vs-mutex-2", "propose_dispatch_to_agent", `{"wt_pid":3001,"structured_prompt":"重构 auth.go","summary":"重构auth"}`, st2)
 	if dFirst == nil {
 		t.Fatalf("expected first propose_dispatch_to_agent to create pending draft")
 	}
-	outSaveAfterPropose, _, _, _, _ := vc.executeToolWithTurnState(ctx, "vs-mutex-2", "save_to_input_draft", `{"text":"试图同轮写草稿"}`, st2)
+	outSaveAfterPropose, _, _, _, _, _ := vc.executeToolWithTurnState(ctx, "vs-mutex-2", "save_to_input_draft", `{"text":"试图同轮写草稿"}`, st2)
 	if !strings.Contains(outSaveAfterPropose, "禁止同轮") {
 		t.Fatalf("expected save_to_input_draft blocked after propose_dispatch_to_agent in same turn, got %s", outSaveAfterPropose)
 	}
@@ -642,6 +642,7 @@ func TestVoicePhase2_MaxTokens850_28KBToolBudget_AndAdvisorSystemPrompt(t *testi
 		"read_session_conversation",
 		"read_project_context",
 		"read_project_git",
+		"start_readonly_analysis",
 		"save_to_input_draft",
 		"propose_dispatch_to_agent",
 		"remember_user_preference",
@@ -651,9 +652,12 @@ func TestVoicePhase2_MaxTokens850_28KBToolBudget_AndAdvisorSystemPrompt(t *testi
 			t.Fatalf("voiceConciergeToolDefs missing %q", want)
 		}
 	}
-	for _, legacy := range []string{"get_session_queue_status", "get_session_digest", "save_voice_habit", "start_readonly_analysis"} {
+	if len(defs) != 10 {
+		t.Fatalf("expected exactly 10 orthogonal tools in voiceConciergeToolDefs, got %d", len(defs))
+	}
+	for _, legacy := range []string{"get_session_queue_status", "get_session_digest", "save_voice_habit"} {
 		if names[legacy] {
-			t.Fatalf("voiceConciergeToolDefs must NOT expose %q in Phase 2", legacy)
+			t.Fatalf("voiceConciergeToolDefs must NOT expose legacy tool %q", legacy)
 		}
 	}
 
@@ -670,6 +674,7 @@ func TestVoicePhase2_MaxTokens850_28KBToolBudget_AndAdvisorSystemPrompt(t *testi
 		"已经帮你存进输入框草稿了，随时可以接着改或让我发",
 		"inspect_session_state",
 		"read_session_conversation",
+		"start_readonly_analysis",
 		"main_run_state",
 		"busy_breakdown",
 	} {
@@ -681,7 +686,6 @@ func TestVoicePhase2_MaxTokens850_28KBToolBudget_AndAdvisorSystemPrompt(t *testi
 		"get_session_queue_status",
 		"get_session_digest",
 		"save_voice_habit",
-		"start_readonly_analysis",
 	} {
 		if strings.Contains(prompt, mustNotHave) {
 			t.Fatalf("Phase 2 system prompt must NOT mention %q", mustNotHave)

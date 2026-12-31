@@ -160,6 +160,7 @@ func (vc *voiceConciergeManager) handleVoiceEvents(w http.ResponseWriter, r *htt
 	// so invalid or stale reconnects can never evict active calls or resurrect closed sessions.
 	stopCh := make(chan struct{})
 	draftEventsCh := make(chan voiceDraftUpdatedEvent, 8)
+	asyncPushWakeCh := make(chan struct{}, 1)
 	var prevStop chan struct{}
 	needSeed := false
 	vc.mu.Lock()
@@ -174,6 +175,7 @@ func (vc *voiceConciergeManager) handleVoiceEvents(w http.ResponseWriter, r *htt
 	prevStop = s.eventsStopCh
 	s.eventsStopCh = stopCh
 	s.draftEventsCh = draftEventsCh
+	s.asyncPushWakeCh = asyncPushWakeCh
 	needSeed = !s.WatermarkSeeded || s.WatermarkWTPID != focusPID
 	s.UpdatedAt = vc.now()
 	vc.mu.Unlock()
@@ -193,6 +195,9 @@ func (vc *voiceConciergeManager) handleVoiceEvents(w http.ResponseWriter, r *htt
 			}
 			if cur.draftEventsCh == draftEventsCh {
 				cur.draftEventsCh = nil
+			}
+			if cur.asyncPushWakeCh == asyncPushWakeCh {
+				cur.asyncPushWakeCh = nil
 			}
 		}
 		vc.mu.Unlock()
@@ -360,7 +365,21 @@ func (vc *voiceConciergeManager) handleVoiceEvents(w http.ResponseWriter, r *htt
 		return true
 	}
 
-	// Perform an immediate check in case a reply finished during reconnect.
+	flushAsyncPushQueue := func() bool {
+		queued := vc.popAsyncPushEventsForFocus(sid, focusPID)
+		for i, qev := range queued {
+			if watchCtx.Err() != nil || !sw.writeEvent("main_reply", qev) {
+				vc.requeueAsyncPushFront(sid, queued[i:])
+				return false
+			}
+		}
+		return watchCtx.Err() == nil
+	}
+
+	// Perform an immediate check in case a reply or L2 analysis finished during reconnect.
+	if !flushAsyncPushQueue() {
+		return
+	}
 	if !checkAndPush() {
 		return
 	}
@@ -369,6 +388,10 @@ func (vc *voiceConciergeManager) handleVoiceEvents(w http.ResponseWriter, r *htt
 		select {
 		case <-watchCtx.Done():
 			return
+		case <-asyncPushWakeCh:
+			if !flushAsyncPushQueue() {
+				return
+			}
 		case dev := <-draftEventsCh:
 			if !sw.writeEvent("draft_updated", dev) {
 				return

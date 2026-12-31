@@ -2374,6 +2374,8 @@ func (m *agyManager) markTabCleared(wtPID uint32) {
 	if m.aliases != nil {
 		m.aliases.MoveOnClear(activePrevConv, wtPID)
 	}
+	// Phase 3 closure point #2: /clear always releases any active voice-readonly-turn lock.
+	_ = ClearVoiceReadOnlyTurn(wtPID)
 	if m.sessionMeta != nil && isValidConvID(activePrevConv) {
 		m.sessionMeta.CloneForClear(activePrevConv, wtPID, prov)
 	}
@@ -2891,6 +2893,7 @@ func (m *agyManager) updateHookStateWithMetaFullSubagent(wtPID, agyPID uint32, c
 	evLower := strings.ToLower(strings.TrimSpace(event))
 	isSessionStart := evLower == "sessionstart" || evLower == "session_start"
 	isStopEvent := evLower == "stop" || evLower == "idle"
+	isSessionEnd := evLower == "sessionend" || evLower == "session_end"
 	runState, stateReason := classifyHookEventState(event, notificationType)
 	// P0-2a: Never let a background subagent or /btw side branch overwrite the parent terminal tab's
 	// main binding OR fire OnSessionStopHook to prematurely tear down the parent active_fed_turn guard!
@@ -3174,6 +3177,11 @@ func (m *agyManager) updateHookStateWithMetaFullSubagent(wtPID, agyPID uint32, c
 		if fm := m.getFedMgr(); fm != nil {
 			fm.Store().MigrateExposurePIDToConv(wtPID, convID)
 		}
+		if (isStopEvent || isSessionEnd) && !isSubagent {
+			// Phase 3 closure point #1: release voice-readonly-turn lock ONLY on main-session Stop/SessionEnd
+			// (isSubagent is already rejected above so subagent Stop NEVER prematurely drops the parent lock).
+			_ = ClearVoiceReadOnlyTurn(wtPID)
+		}
 		if isStopEvent && !isSubagent {
 			if fe := m.getFedExec(); fe != nil {
 				go fe.OnSessionStopHook(wtPID, convID)
@@ -3204,6 +3212,11 @@ func (m *agyManager) updateHookStateWithMetaFullSubagent(wtPID, agyPID uint32, c
 				for _, pid := range matchedPIDs {
 					m.dismissed.Clear(convID, pid)
 				}
+			}
+		}
+		if (isStopEvent || isSessionEnd) && !isSubagent {
+			for _, pid := range matchedPIDs {
+				_ = ClearVoiceReadOnlyTurn(pid)
 			}
 		}
 		m.notify()
@@ -7758,6 +7771,7 @@ func registerAgyChatRoutes(
 	mgr.astudio.Start(rootCtx)
 	registerAStudioRoutes(mux, checkAuth, mgr.astudio, roles)
 	queues.StartDrainLoop(rootCtx, mgr, getCachedTitle)
+	StartVoiceReadOnlyTurnWatchdog(rootCtx)
 
 	// Slash command & local skill catalog for real-time "/" autocomplete.
 	mux.HandleFunc("/api/agy/commands", func(w http.ResponseWriter, r *http.Request) {
@@ -8861,6 +8875,8 @@ func registerAgyChatRoutes(
 		}
 
 		if req.Control != "" {
+			// Phase 3 closure point #3 (Ctrl-C / control takeover): release any active voice read-only lock.
+			_ = ClearVoiceReadOnlyTurn(targetPID)
 			if targetProv, targetRawID := splitConvID(targetCID); targetProv == providerAStudio && mgr.astudio != nil {
 				if err := mgr.astudio.SendControl(r.Context(), targetRawID, req.Control); err != nil {
 					http.Error(w, sanitizeAStudioErrorText(err.Error()), http.StatusBadGateway)
@@ -8887,6 +8903,8 @@ func registerAgyChatRoutes(
 			return
 		}
 
+		// Phase 3 closure point #3: manual HTTP /api/agy/send human takeover releases any active voice read-only lock.
+		_ = ClearVoiceReadOnlyTurn(targetPID)
 		res, err := mgr.dispatchDirectPrompt(r.Context(), targetCID, targetPID, req.Text, req.Mode, explicitSrc, normEnv, getCachedTitle)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
@@ -9589,9 +9607,11 @@ func registerAgyChatRoutes(
 						continue
 					}
 					if req.control != "" {
+						_ = ClearVoiceReadOnlyTurn(bpid)
 						mgr.recordTabInput(bpid)
 						_ = sendAgyControl(bpid, req.control)
 					} else if req.text != "" {
+						_ = ClearVoiceReadOnlyTurn(bpid)
 						totalItems := 0
 						if isValidConvID(targetCID) {
 							if parsed, perr := mgr.getParsedTranscript(targetCID); perr == nil {

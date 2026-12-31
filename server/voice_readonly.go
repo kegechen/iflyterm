@@ -2033,6 +2033,7 @@ type voiceSaveDraftResult struct {
 type voiceTurnActionState struct {
 	proposesUsed   int
 	saveDraftsUsed int
+	analysesUsed   int
 }
 
 var (

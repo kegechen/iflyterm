@@ -25,9 +25,11 @@ const (
 
 // ServerQueuedPrompt represents a queued follow-up prompt stored persistently on the host PC.
 type ServerQueuedPrompt struct {
-	ID        string `json:"id"`
-	Text      string `json:"text"`
-	CreatedAt int64  `json:"created_at"` // Unix milliseconds
+	ID           string   `json:"id"`
+	Text         string   `json:"text"`
+	CreatedAt    int64    `json:"created_at"` // Unix milliseconds
+	ReadOnlyLock bool     `json:"read_only_lock,omitempty"`
+	AllowedRoots []string `json:"allowed_roots,omitempty"`
 }
 
 // QueueStatusItem describes either the currently executing prompt or a pending queued prompt
@@ -395,6 +397,10 @@ func (s *agyQueueStore) List(convID string, wtPID uint32) []ServerQueuedPrompt {
 }
 
 func (s *agyQueueStore) Enqueue(convID string, wtPID uint32, text, clientID string) (ServerQueuedPrompt, []ServerQueuedPrompt, error) {
+	return s.EnqueueWithOptions(convID, wtPID, text, clientID, false, nil)
+}
+
+func (s *agyQueueStore) EnqueueWithOptions(convID string, wtPID uint32, text, clientID string, readOnlyLock bool, allowedRoots []string) (ServerQueuedPrompt, []ServerQueuedPrompt, error) {
 	cleaned := strings.TrimRight(sanitizeBracketedPaste(text), "\n")
 	if strings.TrimSpace(cleaned) == "" {
 		return ServerQueuedPrompt{}, nil, errors.New("消息内容为空")
@@ -429,10 +435,16 @@ func (s *agyQueueStore) Enqueue(convID string, wtPID uint32, text, clientID stri
 		return ServerQueuedPrompt{}, nil, fmt.Errorf("待发送队列已满（最多 %d 条）", maxQueueItemsPerSession)
 	}
 
+	var rootsCopy []string
+	if readOnlyLock {
+		rootsCopy = cleanVoiceAllowedRoots(allowedRoots)
+	}
 	item := ServerQueuedPrompt{
-		ID:        id,
-		Text:      cleaned,
-		CreatedAt: time.Now().UnixMilli(),
+		ID:           id,
+		Text:         cleaned,
+		CreatedAt:    time.Now().UnixMilli(),
+		ReadOnlyLock: readOnlyLock,
+		AllowedRoots: rootsCopy,
 	}
 	cur = append(cur, item)
 	s.queues[key] = cur
@@ -994,6 +1006,18 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 			continue
 		}
 
+		// Phase 3 hard read-only lock gate (performed OUTSIDE s.mu to prevent lock-order inversion
+		// with fedTurnStateMu / OS store lock): ReadOnlyLock items require COMPLETE idleness
+		// (main_run_state=="idle" && running_subagents==0 && running_bg_tasks==0 && no active fed-turn).
+		s.mu.Lock()
+		headNeedsReadOnlyLock := len(s.queues[key]) > 0 && s.queues[key][0].ReadOnlyLock
+		s.mu.Unlock()
+		if headNeedsReadOnlyLock {
+			if sv.MainState != stateIdle || rs != 0 || rt != 0 || isActiveFedTurnPresent(bpid) {
+				continue
+			}
+		}
+
 		// Atomically re-check dispatch gates and pop the front item under lock, marking key+pid inFlight.
 		s.mu.Lock()
 		nowPop := time.Now()
@@ -1007,6 +1031,12 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 		}
 		cur := s.queues[key]
 		if len(cur) == 0 {
+			s.mu.Unlock()
+			continue
+		}
+		// If a ReadOnlyLock item arrived at the head between the pre-check and acquiring s.mu,
+		// defer to the next drain cycle so isActiveFedTurnPresent runs cleanly outside s.mu.
+		if cur[0].ReadOnlyLock && !headNeedsReadOnlyLock {
 			s.mu.Unlock()
 			continue
 		}
@@ -1032,6 +1062,7 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 		s.mu.Unlock()
 
 		var sendErr error
+		lockWritten := false
 		func() {
 			defer func() {
 				s.mu.Lock()
@@ -1059,9 +1090,36 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 					mgr.roles.MarkSendCompatInjected(cid, bpid, roleCompatRev)
 				}
 			} else {
+				if head.ReadOnlyLock {
+					roots := cleanVoiceAllowedRoots(head.AllowedRoots)
+					if len(roots) == 0 && mgr.sessionMeta != nil {
+						if meta, ok := mgr.sessionMeta.Get(cid, bpid); ok && strings.TrimSpace(meta.Cwd) != "" {
+							roots = cleanVoiceAllowedRoots([]string{meta.Cwd})
+						}
+					}
+					if len(roots) == 0 {
+						sendErr = errors.New("voice-readonly-turn: missing allowed_roots for queued read-only prompt")
+						return
+					}
+					if werr := WriteVoiceReadOnlyTurnIfNoFedTurn(VoiceReadOnlyTurnState{
+						WTPID:          bpid,
+						ConversationID: cid,
+						AllowedRoots:   roots,
+					}); werr != nil {
+						sendErr = werr
+						return
+					}
+					lockWritten = true
+				} else {
+					// Normal write queued prompt: ensure any stale voice read-only lock is cleared.
+					_ = ClearVoiceReadOnlyTurn(bpid)
+				}
 				mgr.recordTabInput(bpid)
 				sendText := appendSessionAliasMappingHint(head.Text, resolveActiveAliasTargetsFn(mgr, getCachedTitle))
 				sendErr = queueSendPromptFn(bpid, sendText, false)
+				if sendErr != nil && lockWritten && !errors.Is(sendErr, ErrBrokerAckTimeout) {
+					_ = ClearVoiceReadOnlyTurn(bpid)
+				}
 			}
 		}()
 
@@ -1348,6 +1406,8 @@ func registerAgyQueueRoutes(mux *http.ServeMux, mgr *agyManager, queues *agyQueu
 						mgr.roles.MarkSendCompatInjected(cid, bpid, roleCompatRev)
 					}
 				} else {
+					// Human steer_now takeover (closure point #4): clear any active voice read-only lock before sending.
+					_ = ClearVoiceReadOnlyTurn(bpid)
 					mgr.recordTabInput(bpid)
 					sendText := appendSessionAliasMappingHint(promptText, resolveActiveAliasTargetsFn(mgr, getCachedTitle))
 					sendErr = queueSendPromptFn(bpid, sendText, true)
