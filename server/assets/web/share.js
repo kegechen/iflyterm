@@ -2128,22 +2128,22 @@ export function openShareModal({
 
   const mobileTabsHtml = isSessionMode
     ? '<div class="share-mobile-tabs" id="shareMobileTabs" role="tablist">'
-      + '<button type="button" class="share-mobile-tab active" data-mtab="preview">卡片预览</button>'
-      + '<button type="button" class="share-mobile-tab" data-mtab="settings">轮次与设置</button>'
+      + '<button type="button" class="share-mobile-tab active" role="tab" aria-selected="true" data-mtab="preview">卡片预览</button>'
+      + '<button type="button" class="share-mobile-tab" role="tab" aria-selected="false" data-mtab="settings">轮次与设置</button>'
       + '</div>'
     : '<div class="share-mobile-tabs" id="shareMobileTabs" role="tablist">'
-      + '<button type="button" class="share-mobile-tab active" data-mtab="preview">卡片预览</button>'
-      + '<button type="button" class="share-mobile-tab" data-mtab="edit">选块 / 编辑</button>'
-      + '<button type="button" class="share-mobile-tab" data-mtab="settings">外观设置</button>'
+      + '<button type="button" class="share-mobile-tab active" role="tab" aria-selected="true" data-mtab="preview">卡片预览</button>'
+      + '<button type="button" class="share-mobile-tab" role="tab" aria-selected="false" data-mtab="edit">选块 / 编辑</button>'
+      + '<button type="button" class="share-mobile-tab" role="tab" aria-selected="false" data-mtab="settings">外观设置</button>'
       + '</div>';
 
   const stageTopBarHtml = isSessionMode
     ? ''
     : '<div class="share-stage-toolbar" id="shareStageToolbar">'
       + '<div class="share-view-tabs" id="shareViewTabs" role="tablist">'
-      + '<button type="button" class="chip-btn' + (state.activeView === 'preview' ? ' active' : '') + '" data-sview="preview">卡片预览</button>'
-      + '<button type="button" class="chip-btn' + (state.activeView === 'blocks' ? ' active' : '') + '" data-sview="blocks">可视选块</button>'
-      + '<button type="button" class="chip-btn' + (state.activeView === 'source' ? ' active' : '') + '" data-sview="source">源码编辑</button>'
+      + '<button type="button" class="chip-btn' + (state.activeView === 'preview' ? ' active' : '') + '" role="tab" aria-selected="' + (state.activeView === 'preview' ? 'true' : 'false') + '" data-sview="preview">卡片预览</button>'
+      + '<button type="button" class="chip-btn' + (state.activeView === 'blocks' ? ' active' : '') + '" role="tab" aria-selected="' + (state.activeView === 'blocks' ? 'true' : 'false') + '" data-sview="blocks">可视选块</button>'
+      + '<button type="button" class="chip-btn' + (state.activeView === 'source' ? ' active' : '') + '" role="tab" aria-selected="' + (state.activeView === 'source' ? 'true' : 'false') + '" data-sview="source">源码编辑</button>'
       + '</div>'
       + '<button type="button" class="mini-btn share-split-toggle hidden" id="btnShareSplitToggle" aria-pressed="' + (state.splitPreview ? 'true' : 'false') + '" title="宽屏左右分屏实时对照预览">'
       + (state.splitPreview ? '分屏预览 ✓' : '分屏预览') + '</button>'
@@ -2186,6 +2186,10 @@ export function openShareModal({
     + '<button type="button" class="icon-btn" id="btnShareClose" title="关闭" aria-label="关闭分享弹窗">×</button>'
     + '</div>'
     + mobileTabsHtml
+    + '<div class="share-secret-banner hidden" id="shareSecretBanner" role="alert">'
+    + '<span id="shareSecretText">⚠ 检测到可能含密钥/Token，建议先脱敏再分享</span>'
+    + '<button type="button" class="mini-btn share-redact-btn" id="btnShareRedact">一键全部脱敏</button>'
+    + '</div>'
     + '<div class="share-studio-body" id="shareStudioBody" data-mobile-tab="preview" data-view="' + state.activeView + '">'
     + '<div class="share-stage-pane" id="shareStagePane">'
     + stageTopBarHtml
@@ -2208,10 +2212,6 @@ export function openShareModal({
     + '</div></div>'
     + '</div></div>'
     + '<div class="share-controls-pane" id="shareControlsPane">'
-    + '<div class="share-secret-banner hidden" id="shareSecretBanner">'
-    + '<span id="shareSecretText">⚠ 检测到可能含密钥/Token，建议先脱敏再分享</span>'
-    + '<button type="button" class="mini-btn share-redact-btn" id="btnShareRedact">一键全部脱敏</button>'
-    + '</div>'
     + (isSessionMode
       ? '<div class="share-ctrl-group">'
         + '<div class="share-ctrl-head"><span class="share-ctrl-label">选择要分享的对话轮次 (<span id="shareTurnCount">0</span>)</span>'
@@ -2279,6 +2279,8 @@ export function openShareModal({
 
   const shareDialog = rootEl.querySelector('.share-modal-card') || rootEl;
   shareTrapHandler = e => {
+    // P1-W4: Never cancel inline block editing while an IME composition (e.g. Chinese Pinyin) is active.
+    if (e.isComposing || e.keyCode === 229) return;
     // P1-3 & P2-5: Pressing Escape inside an inline block editor exits block editing first without closing Share Studio,
     // and restores keyboard focus to the block's Edit button.
     if (e.key === 'Escape' && state.editingBlockId) {
@@ -2379,7 +2381,9 @@ export function openShareModal({
 
     if (mobileTabs) {
       mobileTabs.querySelectorAll('[data-mtab]').forEach(btn => {
-        btn.classList.toggle('active', btn.dataset.mtab === state.mobileTab);
+        const active = btn.dataset.mtab === state.mobileTab;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-selected', active ? 'true' : 'false');
       });
     }
 
@@ -2392,7 +2396,9 @@ export function openShareModal({
 
     if (viewTabs) {
       viewTabs.querySelectorAll('[data-sview]').forEach(btn => {
-        btn.classList.toggle('active', btn.dataset.sview === state.activeView);
+        const active = btn.dataset.sview === state.activeView;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-selected', active ? 'true' : 'false');
       });
     }
 
@@ -2429,6 +2435,7 @@ export function openShareModal({
     if (ctrlPane) {
       ctrlPane.classList.toggle('hidden', mobile && state.mobileTab !== 'settings');
     }
+    renderBlocksStats();
   };
 
   const renderBlocksStats = () => {
@@ -2444,7 +2451,9 @@ export function openShareModal({
     }
     const serialized = serializeBlocksToMarkdown(state.blocks);
     const charLen = serialized.replace(/\s+/g, '').length;
-    blocksStatEl.textContent = '已选 ' + selectedCount + '/' + total + ' 块 · 约 ' + charLen + ' 字';
+    blocksStatEl.textContent = selectedCount === 0 && !isPreviewCurrentlyVisible()
+      ? ('已选 0/' + total + ' 块 · 请至少勾选 1 块以启用导出')
+      : ('已选 ' + selectedCount + '/' + total + ' 块 · 约 ' + charLen + ' 字');
     blocksStatEl.classList.toggle('empty', selectedCount === 0);
   };
 
@@ -2543,7 +2552,7 @@ export function openShareModal({
         + '</div>';
     }).join('');
 
-    // Set true tri-state indeterminate property on list parent checkboxes
+    // Set true tri-state indeterminate property & ARIA mixed state on list parent checkboxes
     for (const blk of state.blocks) {
       if (blk.type === 'list') {
         const chk = blocksListEl.querySelector('input[data-blk-chk="' + blk.id + '"]');
@@ -2551,6 +2560,8 @@ export function openShareModal({
           const st = getListBlockSelectionState(blk);
           chk.checked = st === 'all';
           chk.indeterminate = st === 'partial';
+          if (st === 'partial') chk.setAttribute('aria-checked', 'mixed');
+          else chk.removeAttribute('aria-checked');
         }
       }
     }
@@ -2618,9 +2629,10 @@ export function openShareModal({
       };
     });
 
-    // Bind inline block editor keyboard shortcuts (P1-3 & P2-5: Escape exits block edit & restores focus)
+    // Bind inline block editor keyboard shortcuts (P1-3, P1-W4 IME guard & P2-5 focus restore)
     blocksListEl.querySelectorAll('textarea[data-blk-editor]').forEach(ta => {
       ta.addEventListener('keydown', e => {
+        if (e.isComposing || e.keyCode === 229) return;
         if (e.key === 'Escape') {
           e.preventDefault();
           e.stopPropagation();
@@ -2724,6 +2736,12 @@ export function openShareModal({
     state.sourceDirty = false;
     state.digestApplied = false;
     renderBlocksList();
+    if (blocksListEl) {
+      const editBtn = blocksListEl.querySelector('[data-blk-edit="' + blockId + '"]');
+      if (editBtn && typeof editBtn.focus === 'function') {
+        try { editBtn.focus(); } catch {}
+      }
+    }
     onContentMutated();
   };
 

@@ -6268,7 +6268,7 @@ function openCustomResumeModal({ conversationId = '', defaultCwd = '' } = {}) {
     + '<div class="cmd-preview-box resume-cmd-preview" id="launchCmdPreview" aria-label="恢复命令实时预览"></div>';
 
   const footHtml = ''
-    + '<span class="resume-draft-pill hidden" id="launchDraftClearHint" role="status">草稿态：点「恢复对话」后提交带 clear_default</span>'
+    + '<span class="resume-draft-pill hidden" id="launchDraftClearHint" role="status">草稿态：点「恢复对话」后将解除默认锁定并按系统默认恢复</span>'
     + '<div class="resume-foot-actions">'
     + '<button type="button" class="btn-secondary" id="btnCancelLaunch">取消</button>'
     + '<button type="button" class="btn-primary" id="btnConfirmLaunch">恢复对话</button>'
@@ -6348,7 +6348,7 @@ function openCustomResumeModal({ conversationId = '', defaultCwd = '' } = {}) {
         if (pendingClearLock) {
           badgeKind = resetTarget.badgeKind;
           badgeLabel = badgeKind === 'auto' ? '自动识别' : '系统默认';
-          badgeTip = '已切为还原默认草稿态，点击「恢复对话」提交 clear_default 后生效';
+          badgeTip = '已切为还原默认草稿态，点击「恢复对话」后将解除默认锁定';
           summaryDesc = editedAfterReset
             ? '已标记清除旧锁定；本次将使用当前表单参数恢复'
             : '已还原为默认配置，点击「恢复对话」后清除锁定';
@@ -6532,7 +6532,9 @@ function openCustomResumeModal({ conversationId = '', defaultCwd = '' } = {}) {
         resetBtn.onclick = () => {
           if (submitting) return;
           const target = computeResetTarget();
-          pendingClearLock = true;
+          // P1-A1: Only enter clear-lock draft state when the session was originally locked;
+          // for unlocked sessions, merely restore clean form values without sending clear_default.
+          pendingClearLock = initialLocked;
           editedAfterReset = false;
           if (saveDefaultChk) saveDefaultChk.checked = false;
           cmdInput.value = target.cmd;
@@ -10369,6 +10371,7 @@ function updateSelectionQuoteFab() {
 }
 
 let selectionQuoteTimer = null;
+let selectionBarTouchGuardUntil = 0;
 
 document.addEventListener('mouseup', e => {
   if (e && selectionActionBar && e.target && selectionActionBar.contains(e.target)) return;
@@ -10381,6 +10384,7 @@ document.addEventListener('selectionchange', () => {
   }
   const sel = window.getSelection ? window.getSelection() : null;
   if (!sel || sel.isCollapsed || sel.toString().trim().length < 2) {
+    if (Date.now() < selectionBarTouchGuardUntil) return;
     if (selectionQuoteDraft) hideSelectionQuoteFab();
     return;
   }
@@ -10391,9 +10395,15 @@ document.addEventListener('selectionchange', () => {
   }, 200);
 });
 if (selectionActionBar) {
+  const armSelectionBarTouchGuard = () => {
+    selectionBarTouchGuardUntil = Date.now() + 320;
+  };
   selectionActionBar.addEventListener('mousedown', e => {
+    armSelectionBarTouchGuard();
     e.preventDefault();
   });
+  selectionActionBar.addEventListener('pointerdown', armSelectionBarTouchGuard, { passive: true });
+  selectionActionBar.addEventListener('touchstart', armSelectionBarTouchGuard, { passive: true });
 }
 if (btnSelectionQuote) {
   btnSelectionQuote.onclick = () => {
