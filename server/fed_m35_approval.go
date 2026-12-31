@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -333,29 +332,11 @@ func validateFedBareFileOrSymlinkToken(tok, effCwd, stateDir string, allowedRoot
 	return true
 }
 
-// validateFedBackslashArg implements M35-P0-1 for non-flag tokens containing '\':
-//   - Non-Windows: unconditionally rejected (POSIX escape).
-//   - Windows: rejects leading/trailing '\', '\\', '\-', '-\', '\=', '=\', disguised flags,
-//     and checks both the Windows relative path and POSIX-unescaped form against AllowedRoots & forbidden paths.
+// validateFedBackslashArg unconditionally rejects backslashes in auto-allowlisted commands so
+// Windows / Git Bash / POSIX backslash escape semantics can never smuggle flags, traversal,
+// or symlink names (complex backslash paths fall back to two-stage human approval).
 func validateFedBackslashArg(tok, effCwd, stateDir string, allowedRoots []string) bool {
-	if !strings.Contains(tok, `\`) {
-		return true
-	}
-	if runtime.GOOS != "windows" {
-		return false
-	}
-	if strings.HasPrefix(tok, `\`) || strings.HasSuffix(tok, `\`) ||
-		strings.Contains(tok, `\\`) || strings.Contains(tok, `\-`) ||
-		strings.Contains(tok, `-\`) || strings.Contains(tok, `\=`) ||
-		strings.Contains(tok, `=\`) {
-		return false
-	}
-	// Guard against Git Bash / POSIX unescaping turning a benign-looking token into a flag or sensitive file (e.g. `.e\nv`).
-	unesc := strings.ReplaceAll(tok, `\`, "")
-	if strings.HasPrefix(unesc, "-") || strings.HasPrefix(strings.ToLower(unesc), ".env") || isFedForbiddenPath(unesc, effCwd, stateDir) {
-		return false
-	}
-	return validateFedSafeCommandPathArg(tok, effCwd, stateDir, allowedRoots)
+	return !strings.Contains(tok, `\`)
 }
 
 func normalizeFedFlagName(tok string) (flagName string, isFlag bool) {
@@ -399,10 +380,94 @@ func isAllowedFedFindstrSwitch(tok string) bool {
 }
 
 func hasDisallowedShortFlagRune(tok string, forbidden rune) bool {
-	if !strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "--") || strings.Contains(tok, "=") {
+	if !strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "--") {
 		return false
 	}
-	return strings.ContainsRune(tok[1:], forbidden)
+	head := tok[1:]
+	if eq := strings.IndexByte(head, '='); eq >= 0 {
+		head = head[:eq]
+	}
+	return strings.ContainsRune(head, forbidden)
+}
+
+func isAllowedFedPytestTBValue(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "auto", "long", "short", "line", "native", "no":
+		return true
+	default:
+		return false
+	}
+}
+
+// isAllowedFedPytestArgs enforces a strict read-only flag allowlist for pytest so Python argparse
+// prefix abbreviations (allow_abbrev=True, e.g. --pyarg / --confcut / --rootdi) can never bypass.
+func isAllowedFedPytestArgs(args []string) bool {
+	expectVal := ""
+	for _, a := range args {
+		if expectVal != "" {
+			kind := expectVal
+			expectVal = ""
+			if strings.HasPrefix(a, "-") {
+				return false
+			}
+			if kind == "tb" && !isAllowedFedPytestTBValue(a) {
+				return false
+			}
+			continue
+		}
+		if !strings.HasPrefix(a, "-") {
+			continue
+		}
+		if eq := strings.IndexByte(a, '='); eq > 0 {
+			flagName := a[:eq]
+			val := a[eq+1:]
+			if val == "" {
+				return false
+			}
+			switch flagName {
+			case "-k", "-m", "--maxfail", "--durations":
+				continue
+			case "--tb":
+				if !isAllowedFedPytestTBValue(val) {
+					return false
+				}
+				continue
+			default:
+				return false
+			}
+		}
+		switch a {
+		case "-q", "--quiet", "-v", "-vv", "-vvv", "--verbose",
+			"-s", "-x", "--exitfirst",
+			"--no-header", "--no-summary",
+			"--collect-only", "--co",
+			"--lf", "--last-failed", "--ff", "--failed-first",
+			"--disable-warnings",
+			"-ra", "-rf", "-rs", "-rx", "-rA":
+			continue
+		case "-k", "-m", "--maxfail", "--durations":
+			expectVal = "any"
+			continue
+		case "--tb":
+			expectVal = "tb"
+			continue
+		}
+		// Allow combined safe zero-arg short flags consisting strictly of q/v/s/x (e.g. -qx, -vs).
+		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 2 {
+			allSafe := true
+			for _, r := range a[1:] {
+				if r != 'q' && r != 'v' && r != 's' && r != 'x' {
+					allSafe = false
+					break
+				}
+			}
+			if allSafe {
+				continue
+			}
+		}
+		return false
+	}
+	return expectVal == ""
 }
 
 func isAllowedFedGitBranchArgs(args []string) bool {
@@ -458,12 +523,9 @@ func isFedSafeControlledShellCommand(rawCmd, cwd, stateDir string, allowedRoots 
 	if cmd == "" || len(allowedRoots) == 0 {
 		return false
 	}
-	// Hard reject shell chaining, pipes, redirection, backgrounding, subshells, env expansion ($/%), NUL, and multiline commands.
-	if strings.ContainsAny(cmd, ";|&`><\r\n$%\x00") {
-		return false
-	}
-	// M35-P0-1: Reject POSIX backslash escapes before whitespace or quotes.
-	if strings.Contains(cmd, `\ `) || strings.Contains(cmd, "\\\t") || strings.Contains(cmd, `\"`) || strings.Contains(cmd, `\'`) {
+	// Hard reject shell chaining, pipes, redirection, backgrounding, subshells, env expansion ($/%),
+	// NUL, multiline, backslashes (escape smuggling across cmd/Git Bash/POSIX), and shell globs (* ? [ ]).
+	if strings.ContainsAny(cmd, ";|&`><\r\n$%\x00\\*?[]") {
 		return false
 	}
 
@@ -567,21 +629,9 @@ func isFedSafeControlledShellCommand(rawCmd, cwd, stateDir string, allowedRoots 
 
 	case "pytest":
 		argStartIdx = 1
-		for _, a := range tokens[1:] {
-			lowA := strings.ToLower(a)
-			if lowA == "-c" || strings.HasPrefix(lowA, "-c=") || (len(lowA) > 2 && strings.HasPrefix(lowA, "-c") && !strings.HasPrefix(lowA, "--")) ||
-				lowA == "--config-file" || strings.HasPrefix(lowA, "--config-file=") ||
-				lowA == "-o" || strings.HasPrefix(lowA, "-o=") || (len(lowA) > 2 && strings.HasPrefix(lowA, "-o") && !strings.HasPrefix(lowA, "--")) ||
-				lowA == "--override-ini" || strings.HasPrefix(lowA, "--override-ini=") ||
-				lowA == "-p" || strings.HasPrefix(lowA, "-p=") || (len(lowA) > 2 && strings.HasPrefix(lowA, "-p") && !strings.HasPrefix(lowA, "--")) ||
-				lowA == "--rootdir" || strings.HasPrefix(lowA, "--rootdir=") ||
-				lowA == "--confcutdir" || strings.HasPrefix(lowA, "--confcutdir=") ||
-				lowA == "--basetemp" || strings.HasPrefix(lowA, "--basetemp=") ||
-				lowA == "--junitxml" || strings.HasPrefix(lowA, "--junitxml=") ||
-				lowA == "--junit-xml" || strings.HasPrefix(lowA, "--junit-xml=") ||
-				lowA == "--pyargs" || strings.HasPrefix(lowA, "--pyargs=") {
-				return false
-			}
+		checkBareFileTokens = true
+		if !isAllowedFedPytestArgs(tokens[1:]) {
+			return false
 		}
 
 	case "npm":

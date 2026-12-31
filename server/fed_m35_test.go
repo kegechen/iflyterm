@@ -217,6 +217,7 @@ func TestFedM35ControlledTaskWhitelistAndPhase1Pending(t *testing.T) {
 		"winbuild go test ./...",
 		"rbuild test",
 		"pytest -q",
+		"pytest -q -v -k smoke --maxfail=2 --tb=short",
 		"npm test",
 		"npm run test",
 		"npm run build",
@@ -226,7 +227,7 @@ func TestFedM35ControlledTaskWhitelistAndPhase1Pending(t *testing.T) {
 		"dir",
 		"rg main .",
 		"grep -rn func .",
-		"findstr /s main *.go",
+		"findstr /s main main.go",
 	}
 	for _, cmd := range safeCmds {
 		if denied, out := runHook(cmd); denied {
@@ -321,6 +322,22 @@ func TestFedM35ControlledTaskWhitelistAndPhase1Pending(t *testing.T) {
 		"grep -R foo .",
 		"grep -Rn foo .",
 		"grep --dereference-recursive foo .",
+		// M35-REV-2 backslash mix/escape, short-flag '=' bypass, glob expansion, and pytest argparse abbrev:
+		`ls .\.\/.\.\/outside`,
+		`ls c\:\/Users/alice`,
+		`ls s\ymlink_to_outside`,
+		"grep -Re=foo .",
+		"rg -Le=foo .",
+		"rg . .en*",
+		"rg . *.key",
+		"ls symlink_to_out*",
+		"rg . .e[n]v",
+		"ls .en?",
+		"pytest --pyarg evil_pkg",
+		"pytest --confcut=/tmp",
+		"pytest --rootdi=/tmp",
+		"pytest --basete=/tmp",
+		"pytest --overrid=addopts=x",
 	}
 	approvalIDRe := regexp.MustCompile(`approval_id=(fa_[0-9a-f]{8})`)
 	for _, cmd := range nonSafeCmds {
