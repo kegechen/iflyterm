@@ -737,12 +737,17 @@ function renderTableCard(headerLine, sepLine, bodyLines) {
   const headers = splitTableRow(headerLine);
   const rawMd = [headerLine, sepLine, ...bodyLines].join('\n');
   const rows = bodyLines.map(splitTableRow);
-  let html = '<div class="md-table-card" data-table-md="' + escapeHtml(rawMd) + '">';
-  html += '<div class="md-table-bar"><span>表格 · ' + rows.length + ' 行</span><div>';
-  html += '<button type="button" class="mini-btn" data-act="copy-table">复制 Markdown</button> ';
-  html += '<button type="button" class="mini-btn" data-act="expand-table">全屏查看</button>';
+  const isWideDefault = headers.length >= 4;
+  const expandSvg = '<svg class="w3-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M9 21H3v-6"/><path d="M21 3l-7 7"/><path d="M3 21l7-7"/></svg>';
+  let html = '<div class="md-table-card' + (isWideDefault ? ' is-wide-table' : '') + '" data-table-md="' + escapeHtml(rawMd) + '" data-table-cols="' + headers.length + '">';
+  html += '<div class="md-table-bar"><span>表格 · ' + rows.length + ' 行 × ' + headers.length + ' 列</span><div class="md-table-actions">';
+  html += '<button type="button" class="mini-btn md-table-copy-btn" data-act="copy-table">复制 Markdown</button>';
+  html += '<button type="button" class="mini-btn md-table-expand-btn' + (isWideDefault ? '' : ' is-auto-hidden') + '" data-act="expand-table" title="全屏查看宽表格（吸顶表头 · 冻结首列 · 导出 CSV）">' + expandSvg + '<span>全屏</span></button>';
   html += '</div></div>';
-  html += '<div class="md-table-scroll"><table><thead><tr>';
+  html += '<div class="md-table-scroll-wrap">'
+    + '<div class="md-table-shadow-left" aria-hidden="true"></div>'
+    + '<div class="md-table-shadow-right" aria-hidden="true"></div>'
+    + '<div class="md-table-scroll"><table><thead><tr>';
   for (const h of headers) {
     html += '<th>' + renderInline(h) + '</th>';
   }
@@ -754,7 +759,7 @@ function renderTableCard(headerLine, sepLine, bodyLines) {
     }
     html += '</tr>';
   }
-  html += '</tbody></table></div></div>';
+  html += '</tbody></table></div></div></div>';
   return html;
 }
 
@@ -1089,9 +1094,12 @@ export const SELECTION_NOISE_SELECTOR = [
   '.peer-proto-footer',
   '.peer-proto-footnotes summary',
   '.md-table-bar',
+  '.md-table-shadow-left',
+  '.md-table-shadow-right',
   '.msg-footer-bar',
   '.msg-time',
   '.msg-actions',
+  '.thinking-peek',
   '.thinking-actions',
   '.assistant-img-grid',
   '.file-attach-list',

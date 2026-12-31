@@ -1112,3 +1112,98 @@ export function fetchFedAudit({ tail = 50, reqId = '', host = '', decision = '',
   if (direction) sp.set('direction', String(direction).trim());
   return requestJson('/api/fed/audit?' + sp.toString());
 }
+
+// --- Wave 3B: DoctorEngine Health Check & Self-Heal API ---
+
+export function fetchDoctor({ refresh = false, signal } = {}) {
+  const q = refresh ? '?refresh=1' : '';
+  return requestJson('/api/doctor' + q, { signal });
+}
+
+export function runDoctorFix({ actionIds = [], confirmHighImpact = false, signal } = {}) {
+  return requestJson('/api/doctor/fix', {
+    method: 'POST',
+    body: JSON.stringify({
+      action_ids: Array.isArray(actionIds) ? actionIds : [],
+      confirm_high_impact: Boolean(confirmHighImpact)
+    }),
+    signal
+  });
+}
+
+export async function fetchDoctorBundle({ format = 'text', signal } = {}) {
+  const fmt = format === 'json' ? 'json' : 'text';
+  const url = '/api/doctor/bundle?format=' + encodeURIComponent(fmt);
+  if (fmt === 'json') {
+    return requestJson(url, { signal });
+  }
+  const headers = injectRemoteWebCsrfHeaders({}, 'GET');
+  const res = await fetch(url, { credentials: 'same-origin', headers, signal });
+  const restrictedMsg = handleRemoteWebResponse(url, 'GET', res.status);
+  const text = await res.text();
+  if (!res.ok) {
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+    const msg = restrictedMsg || (data && (data.error || data.message)) || text || ('HTTP ' + res.status);
+    throw new ApiError(msg, res.status, data);
+  }
+  return text;
+}
+
+// --- Wave 3C: CollabRoundtable v1 Controlled Multi-Model API ---
+
+export function createRoundtable(payload = {}) {
+  return requestJson('/api/collab/roundtables', {
+    method: 'POST',
+    body: JSON.stringify(payload || {})
+  });
+}
+
+export function fetchRoundtables({ active = true, limit = 20, signal } = {}) {
+  const sp = new URLSearchParams();
+  if (active) sp.set('active', '1');
+  if (limit > 0) sp.set('limit', String(limit));
+  return requestJson('/api/collab/roundtables?' + sp.toString(), { signal });
+}
+
+export function fetchRoundtableDetail(roundtableId, { signal } = {}) {
+  return requestJson('/api/collab/roundtables/' + encodeURIComponent(String(roundtableId || '')), { signal });
+}
+
+export function advanceRoundtableNext(roundtableId) {
+  return requestJson('/api/collab/roundtables/' + encodeURIComponent(String(roundtableId || '')) + '/next', {
+    method: 'POST',
+    body: JSON.stringify({})
+  });
+}
+
+export function convergeRoundtable(roundtableId) {
+  return requestJson('/api/collab/roundtables/' + encodeURIComponent(String(roundtableId || '')) + '/converge', {
+    method: 'POST',
+    body: JSON.stringify({})
+  });
+}
+
+export function stopRoundtable(roundtableId, { sendCtrlC = false } = {}) {
+  return requestJson('/api/collab/roundtables/' + encodeURIComponent(String(roundtableId || '')) + '/stop', {
+    method: 'POST',
+    body: JSON.stringify({ send_ctrl_c: Boolean(sendCtrlC) })
+  });
+}
+
+// --- Wave 3D: Cross-Host Federation M3.5 One-Time action_hash Approval API ---
+
+export function fetchFedApprovals({ signal } = {}) {
+  return requestJson('/api/fed/approvals', { signal });
+}
+
+export function decideFedApproval({ approvalId = '', decision = 'deny', expectedActionHash = '' } = {}) {
+  return requestJson('/api/fed/approvals/' + encodeURIComponent(String(approvalId || '')) + '/decide', {
+    method: 'POST',
+    headers: fedPrivilegedHeaders(),
+    body: JSON.stringify({
+      decision: decision === 'approve' ? 'approve' : 'deny',
+      expected_action_hash: String(expectedActionHash || '')
+    })
+  });
+}

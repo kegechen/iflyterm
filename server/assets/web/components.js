@@ -29,6 +29,17 @@ import {
   highlightCrossHostMentionsHtml,
   FED_SVG_GLOBE
 } from './fed.js';
+import {
+  W3_SVG_DOCTOR_SHIELD,
+  W3_SVG_ROUNDTABLE,
+  renderFourStateAttentionBarHtml,
+  renderCommandDashboardHtml,
+  isStatusFilterMatch,
+  buildToolGroupThreeSegmentSummary,
+  sortToolsErrorsFirst,
+  formatThinkingDurationSec,
+  extractThinkingPeekText
+} from './wave3_panels.js';
 
 // Monochrome inline SVGs (zero bare color emojis; inherit currentColor for Light/Dark WCAG AA).
 export const UI_SVG_PIN = '<svg class="ui-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 1 1 0 0 0 1-1V4a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v1a1 1 0 0 0 1 1 1 1 0 0 1 1 1z"/></svg>';
@@ -236,10 +247,12 @@ export function renderHostStatusPopoverHtml({
     + '</div>'
     + '</details>';
 
-  // Layer 4: Bottom Action Buttons
+  // Layer 4: Bottom Action Buttons (Wave 3B: Primary entry for 5-item Health Doctor)
   html += '<div class="host-pop-actions">'
+    + '<button type="button" class="btn-secondary host-pop-act-btn host-pop-doctor-btn" data-host-pop="doctor">'
+    + W3_SVG_DOCTOR_SHIELD + '<span>运行全面自检</span></button>'
     + '<button type="button" class="btn-secondary host-pop-act-btn" data-host-pop="diag">诊断日志</button>'
-    + '<button type="button" class="btn-primary host-pop-act-btn" data-host-pop="refresh-all">刷新全部状态</button>'
+    + '<button type="button" class="btn-primary host-pop-act-btn" data-host-pop="refresh-all">刷新状态</button>'
     + '</div>'
     + '</div>';
 
@@ -307,7 +320,7 @@ export function teamColorVars(index) {
   };
 }
 
-export const LEADING_CLI_SPINNER_RE = /^[⟳↻⏳🔄⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⠁⠂⠐⠈⠠⠄◐◓◑◒✶✻✽✢]+\s*/u;
+export const LEADING_CLI_SPINNER_RE = /^[⟳↻⏳\u{1F504}⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⠁⠂⠐⠈⠠⠄◐◓◑◒✶✻✽✢]+\s*/u;
 
 // Strip static CLI terminal-title spinner prefixes (e.g. "⟳ Review PR...") so cards
 // and headers don't display a frozen loading glyph next to our real status indicators.
@@ -363,30 +376,7 @@ export function runStateBadge(runState, hasAgy = true, isHistory = false) {
 }
 
 export function renderAttentionBarHtml(store) {
-  const tabs = store.tabs || [];
-  let reviewCount = 0;
-  let errorCount = 0;
-  for (const t of tabs) {
-    if (!t.has_agy && t.run_state !== 'needs_review' && t.run_state !== 'error') continue;
-    if (t.run_state === 'needs_review') reviewCount++;
-    else if (t.run_state === 'error') errorCount++;
-  }
-  if (reviewCount === 0 && errorCount === 0) return '';
-  let html = '<div class="attention-bar-inner">';
-  html += '<span class="attention-prefix">待处理</span>';
-  html += '<div class="attention-chips">';
-  if (reviewCount > 0) {
-    html += '<button type="button" class="attention-chip needs_review" data-attn-state="needs_review" title="点击轮流定位待确认会话">'
-      + '<span class="badge-dot" aria-hidden="true"></span>'
-      + '<span>待确认 ' + reviewCount + '</span></button>';
-  }
-  if (errorCount > 0) {
-    html += '<button type="button" class="attention-chip error" data-attn-state="error" title="点击轮流定位出错会话">'
-      + '<span class="badge-dot" aria-hidden="true"></span>'
-      + '<span>出错 ' + errorCount + '</span></button>';
-  }
-  html += '</div></div>';
-  return html;
+  return renderFourStateAttentionBarHtml(store);
 }
 
 export function formatTimerCountdown(timer, nowMs = Date.now()) {
@@ -832,11 +822,14 @@ export function renderSidebarHtml(store) {
     }
   }
 
+  const activeStatusFilter = String(store.statusFilter || '').trim();
   const matchesRole = it => !activeRoleFilter || (it && it.role && roleFilterKey(it.role) === activeRoleFilter);
-  const filterItem = it => matchesRole(it) && (!q || matchesLocalFilter(it, q) || (it.conversation_id && hitByConv.has(it.conversation_id)));
+  const matchesStatus = (it, isHist = false) => !activeStatusFilter || (!isHist && isStatusFilterMatch(it, activeStatusFilter));
+  const filterTab = it => matchesRole(it) && matchesStatus(it, false) && (!q || matchesLocalFilter(it, q) || (it.conversation_id && hitByConv.has(it.conversation_id)));
+  const filterHist = it => !activeStatusFilter && matchesRole(it) && (!q || matchesLocalFilter(it, q) || (it.conversation_id && hitByConv.has(it.conversation_id)));
   const isFoldedAStudio = it => isAStudioItem(it) && !it.pinned && !(store.astudioPromoted && it.conversation_id && store.astudioPromoted.has(it.conversation_id));
 
-  const visAgyTabsAll = agyTabs.filter(filterItem);
+  const visAgyTabsAll = agyTabs.filter(filterTab);
   const visAgyTabs = [];
   const folderAStudioEntries = [];
   const folderSeenCids = new Set();
@@ -848,19 +841,21 @@ export function renderSidebarHtml(store) {
       visAgyTabs.push(t);
     }
   }
-  const visOtherTabs = otherTabs.filter(filterItem);
+  const visOtherTabs = otherTabs.filter(filterTab);
 
   let visHistory;
   let totalHiddenCount = 0;
   let showExpandBtn = false;
   let showCollapseBtn = false;
-  if (q || activeRoleFilter) {
+  if (activeStatusFilter) {
+    visHistory = [];
+  } else if (q || activeRoleFilter) {
     // Combine local history + server search hits not already in tabs
     const tabCids = new Set(sortedTabs.map(t => t.conversation_id).filter(Boolean));
     const histMap = new Map();
     for (const c of allHistory) {
       if (!q && store.hiddenHistory && store.hiddenHistory.has(c.conversation_id)) continue;
-      if (!filterItem(c)) continue;
+      if (!filterHist(c)) continue;
       if (isFoldedAStudio(c)) {
         if (c.conversation_id && !folderSeenCids.has(c.conversation_id)) {
           folderSeenCids.add(c.conversation_id);
@@ -1061,6 +1056,35 @@ export function renderSidebarHtml(store) {
     html += '<div class="section-header"><span>正在检索历史消息...</span></div>';
   }
 
+  // Active Multi-Model Roundtables lightweight section (0 DOM when empty)
+  const rtList = Array.isArray(store.roundtables) ? store.roundtables : [];
+  if (rtList.length > 0 && !activeRoleFilter && !activeStatusFilter) {
+    const activeRtId = (store.activeRoundtable && store.activeRoundtable.roundtable_id) || '';
+    const matchingRts = q
+      ? rtList.filter(r => (String(r.topic || '') + ' ' + String(r.roundtable_id || '')).toLowerCase().includes(q.toLowerCase()))
+      : rtList;
+    if (matchingRts.length > 0) {
+      html += '<div class="section-header"><span>多声部圆桌 (' + matchingRts.length + ')</span></div>';
+      html += matchingRts.map(r => {
+        const isSel = activeRtId && r.roundtable_id === activeRtId;
+        const st = String(r.status || 'RUNNING').toUpperCase();
+        const stLabel = st === 'RUNNING' ? ('第 ' + Number(r.current_round || 1) + '/' + Number(r.max_rounds || 2) + ' 轮')
+          : (st === 'CONVERGING' ? '收敛中' : (st === 'DONE' ? '已收敛' : (st === 'STOPPED' ? '已急停' : '已超时')));
+        const stCls = st === 'RUNNING' ? 'running' : (st === 'DONE' ? 'done' : (st === 'STOPPED' ? 'stopped' : 'warn'));
+        const seatCnt = Array.isArray(r.seats) ? r.seats.length : 0;
+        return '<button type="button" class="rt-sidebar-card' + (isSel ? ' selected' : '')
+          + '" data-open-rt="' + escapeHtml(r.roundtable_id || '') + '">'
+          + '<span class="rt-sb-top">'
+          + '<span class="rt-sb-ico">' + W3_SVG_ROUNDTABLE + '</span>'
+          + '<span class="rt-sb-title">' + escapeHtml(r.topic || r.roundtable_id || '圆桌讨论') + '</span>'
+          + '<span class="rt-sb-badge state-' + stCls + ' tabular">' + escapeHtml(stLabel) + '</span>'
+          + '</span>'
+          + '<span class="rt-sb-meta">' + seatCnt + ' 位席位 · ' + escapeHtml(r.mode === 'brainstorm' ? '头脑风暴' : '只读评审') + '</span>'
+          + '</button>';
+      }).join('');
+    }
+  }
+
   if (visAgyTabs.length > 0) {
     html += '<div class="section-header"><span>活跃对话终端 (' + visAgyTabs.length + ')</span><span>'
       + (dyn ? '动态排序' : '静态排序') + '</span></div>';
@@ -1112,7 +1136,11 @@ export function renderSidebarHtml(store) {
   }
 
   if (!html) {
-    html = '<div class="empty-hint">' + ((q || activeRoleFilter) ? '未找到匹配的对话或消息' : '暂无活跃会话，点击左上角 + 新建对话') + '</div>';
+    const hasFilter = Boolean(q || activeRoleFilter || activeStatusFilter);
+    html = '<div class="empty-hint">'
+      + '<div>' + (hasFilter ? '当前筛选无匹配会话' : '暂无活跃会话，点击左上角 + 新建对话') + '</div>'
+      + (hasFilter ? '<button type="button" class="btn-secondary sm sidebar-clear-filter-btn" data-act="clear-sidebar-filters">清空筛选</button>' : '')
+      + '</div>';
   }
   return html;
 }
@@ -1226,6 +1254,7 @@ function renderToolGroupHtml(group, expandedTools, expandedFullOut, highlightSeq
       });
     }
   }
+  const summaryMeta = buildToolGroupThreeSegmentSummary(allTools);
   const runningTools = allTools.filter(t => t.status === 'running');
   const errorTools = allTools.filter(t => t.status === 'error');
   const hasRunning = runningTools.length > 0;
@@ -1237,6 +1266,7 @@ function renderToolGroupHtml(group, expandedTools, expandedFullOut, highlightSeq
 
   let headerSummaryHtml = '';
   let headerTooltip = '';
+  let statusPillHtml = '';
   if (allTools.length === 1) {
     const t = allTools[0];
     const detail = extractToolCommandOrSummary(t, 88);
@@ -1248,29 +1278,32 @@ function renderToolGroupHtml(group, expandedTools, expandedFullOut, highlightSeq
       + (detail ? (' · <code class="tool-group-cmd">' + escapeHtml(detail) + '</code>') : '')
       + (exitTag ? (' <span class="tool-group-err-meta">' + escapeHtml(exitTag.trim()) + '</span>') : '');
     headerTooltip = (t.name || 'tool') + (fullDetail ? ' · ' + fullDetail : '') + exitTag;
+    statusPillHtml = hasRunning
+      ? '<span class="tool-group-pill running">执行中</span>'
+      : (errCount > 0
+        ? '<span class="tool-group-pill error">1 项失败</span>'
+        : '<span class="tool-group-pill ok">成功</span>');
   } else if (hasRunning) {
     const focus = runningTools[runningTools.length - 1];
-    const detail = extractToolCommandOrSummary(focus, 64);
+    const detail = extractToolCommandOrSummary(focus, 56);
     const fullDetail = extractToolCommandOrSummary(focus, 120);
-    headerSummaryHtml = '调用了 ' + allTools.length + ' 个工具 · 正在执行: ' + escapeHtml(focus.name || 'tool')
+    headerSummaryHtml = '<span class="tool-seg-text">' + escapeHtml(summaryMeta.text) + '</span>'
+      + ' · 正在执行: ' + escapeHtml(focus.name || 'tool')
       + (detail ? (' · <code class="tool-group-cmd">' + escapeHtml(detail) + '</code>') : '');
-    headerTooltip = '正在执行: ' + (focus.name || 'tool') + (fullDetail ? ' · ' + fullDetail : '');
+    headerTooltip = summaryMeta.text + ' · 正在执行: ' + (focus.name || 'tool') + (fullDetail ? ' · ' + fullDetail : '');
+    statusPillHtml = '<span class="tool-group-pill running">执行中</span>';
   } else if (errCount > 0) {
-    const focus = errorTools[errorTools.length - 1];
-    const detail = extractToolCommandOrSummary(focus, 68);
-    const errLabel = isPartialError ? (errCount + ' 项出错') : ('全部出错 (' + errCount + ')');
-    const errCls = isPartialError ? 'warn' : 'error';
-    headerSummaryHtml = '调用了 ' + allTools.length + ' 个工具 · '
-      + '<span class="tool-group-err-label ' + errCls + '">' + escapeHtml(errLabel) + '</span>: '
-      + escapeHtml(focus.name || 'tool')
-      + (detail ? (' · <code class="tool-group-cmd">' + escapeHtml(detail) + '</code>') : '');
-    headerTooltip = errorTools.map(t => {
+    headerSummaryHtml = '<span class="tool-seg-text">' + escapeHtml(summaryMeta.text) + '</span>';
+    headerTooltip = summaryMeta.text + '\n' + errorTools.map(t => {
       const d = extractToolCommandOrSummary(t, 120);
       const ex = hasValidExitCode(t) ? (' (exit=' + Number(t.exit_code) + ')') : '';
       return (t.name || 'tool') + (d ? ': ' + d : '') + ex;
     }).join('\n');
+    statusPillHtml = '<span class="tool-group-pill error tabular">' + errCount + ' 项失败</span>';
   } else {
-    headerSummaryHtml = '调用了 ' + allTools.length + ' 个工具';
+    headerSummaryHtml = '<span class="tool-seg-text">' + escapeHtml(summaryMeta.text) + '</span>';
+    headerTooltip = summaryMeta.text + ' · 共 ' + allTools.length + ' 次调用全部成功';
+    statusPillHtml = '<span class="tool-group-pill ok">全部成功</span>';
   }
 
   const isOpen = expandedTools.has(group.key);
@@ -1278,20 +1311,21 @@ function renderToolGroupHtml(group, expandedTools, expandedFullOut, highlightSeq
 
   let bodyHtml = '';
   if (isOpen) {
+    const orderedTools = sortToolsErrorsFirst(allTools);
     bodyHtml = '<div class="tool-group-body">';
-    for (let idx = 0; idx < allTools.length; idx++) {
-      const t = allTools[idx];
+    for (const { tool: t, origIdx } of orderedTools) {
       const tCls = t.status === 'running' ? 'running' : (t.status === 'error' ? 'error' : 'done');
       const tIcon = t.status === 'running' ? UI_SVG_RUN : (t.status === 'error' ? UI_SVG_CROSS : UI_SVG_CHECK);
-      const outKey = group.key + '_' + idx;
+      const outKey = group.key + '_' + origIdx;
       const rawOut = String(t.output_preview || '');
       const truncated = rawOut.length > 8000 && !expandedFullOut.has(outKey);
       const shownOut = truncated ? rawOut.slice(0, 8000) + '\n...（已截断，共 ' + rawOut.length + ' 字符）' : rawOut;
 
-      bodyHtml += '<div class="tool-entry" data-seq="' + Number(t.seq || 0) + '">'
+      bodyHtml += '<div class="tool-entry' + (t.status === 'error' ? ' is-error-pinned' : '') + '" data-seq="' + Number(t.seq || 0) + '">'
         + '<div class="tool-entry-head">'
         + '<span class="tool-state-icon ' + tCls + '">' + tIcon + '</span>'
         + '<span>' + escapeHtml(t.name || 'tool') + '</span>'
+        + (t.status === 'error' && errCount > 0 && allTools.length > 1 ? '<span class="tool-err-pin-tag">失败置顶</span>' : '')
         + (t.exit_code !== undefined && t.exit_code !== null
           ? '<span class="tool-exit-badge' + (t.exit_code !== 0 ? ' err' : '') + '">exit=' + Number(t.exit_code) + '</span>'
           : '')
@@ -1325,7 +1359,8 @@ function renderToolGroupHtml(group, expandedTools, expandedFullOut, highlightSeq
     + (headerTooltip ? (' title="' + escapeHtml(headerTooltip) + '"') : '') + '>'
     + '<span class="tool-state-icon ' + stateCls + '">' + stateIcon + '</span>'
     + '<span class="tool-group-summary">' + headerSummaryHtml + '</span>'
-    + '<span>' + (isOpen ? '▴' : '▸') + '</span>'
+    + statusPillHtml
+    + '<span class="tool-group-chevron" aria-hidden="true">' + (isOpen ? '▴' : '▸') + '</span>'
     + '</button>'
     + bodyHtml
     + '</div></div>';
@@ -1384,8 +1419,7 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
   if (!hasSession) {
     return {
       emptyMode: true,
-      emptyHtml: '<div class="welcome-state"><div class="welcome-logo">iFlyTerm</div>'
-        + '<div class="welcome-desc">在左侧选择一个活跃会话或历史对话，或点击左上角 + 新建对话</div></div>',
+      emptyHtml: renderCommandDashboardHtml(store),
       nodes: []
     };
   }
@@ -1560,10 +1594,19 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
     // Assistant or system bubble
     const thinkKey = 'th_' + it.seq;
     const thinkOpen = store.ui.expandedThinkings.has(thinkKey);
+    const isLastItem = active.items.length > 0 && active.items[active.items.length - 1].seq === it.seq;
+    const isThinkingStreaming = Boolean(
+      it.thinking
+      && !String(it.content || '').trim()
+      && (it.status === 'streaming' || (isLastItem && active.runState === 'running'))
+    );
+    const thinkDurStr = formatThinkingDurationSec(it);
     const roleCls = it.role === 'system' ? 'system' : 'assistant';
     const sig = roleCls + '|' + it.seq + '|' + clock + '|' + (it.model || '')
       + '|' + (isHit ? '1' : '0')
       + '|' + (thinkOpen ? '1' : '0')
+      + '|' + (isThinkingStreaming ? 'S' : 'D')
+      + '|' + thinkDurStr
       + '|' + fastTextSig(it.thinking)
       + '|' + fastTextSig(it.content);
 
@@ -1573,10 +1616,19 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
       renderHtml: () => {
         let thinkHtml = '';
         if (it.thinking) {
-          thinkHtml = '<div class="thinking-box">'
-            + '<button type="button" class="thinking-toggle" data-act="toggle-thinking" data-key="' + thinkKey + '">'
-            + '<span>深度思考 · ' + (thinkOpen ? '点击收起' : '点击展开') + '</span><span>' + (thinkOpen ? '▴' : '▸') + '</span>'
+          const headLabel = isThinkingStreaming
+            ? ('思考中' + (thinkDurStr ? (' ' + thinkDurStr) : '…'))
+            : ('已思考' + (thinkDurStr ? (' ' + thinkDurStr) : ''));
+          const actionLabel = thinkOpen ? '收起 ▴' : (isThinkingStreaming ? '展开全文 ▾' : '展开 ▾');
+          const peekText = (!thinkOpen && isThinkingStreaming) ? extractThinkingPeekText(it.thinking, 3) : '';
+          thinkHtml = '<div class="thinking-box' + (isThinkingStreaming ? ' is-streaming' : ' is-done') + (thinkOpen ? ' is-open' : '') + '">'
+            + '<button type="button" class="thinking-toggle" data-act="toggle-thinking" data-key="' + thinkKey + '" aria-expanded="' + (thinkOpen ? 'true' : 'false') + '">'
+            + '<span class="thinking-toggle-left">' + UI_SVG_SPARKLE + '<span class="thinking-toggle-label tabular">' + escapeHtml(headLabel) + '</span></span>'
+            + '<span class="thinking-toggle-action">' + escapeHtml(actionLabel) + '</span>'
             + '</button>'
+            + (peekText
+              ? '<div class="thinking-peek" data-act="toggle-thinking" data-key="' + thinkKey + '" title="点击展开完整思考内容">' + escapeHtml(peekText) + '</div>'
+              : '')
             + (thinkOpen
               ? '<div class="thinking-content">' + escapeHtml(it.thinking) + '</div>'
                 + '<div class="thinking-actions" data-act="toggle-thinking" data-key="' + thinkKey + '" title="点击收起思考过程">'

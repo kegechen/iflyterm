@@ -31,7 +31,7 @@ import (
 //go:embed assets/xterm/xterm.js.gz assets/xterm/xterm.css assets/xterm/addon-fit.js assets/xterm/addon-webgl.js.gz
 var xtermFS embed.FS
 
-//go:embed assets/web/index.html assets/web/theme.js assets/web/styles.css assets/web/api.js assets/web/remote_web.js assets/web/markdown.js assets/web/sequence_diagram.js assets/web/agent_protocol.js assets/web/store.js assets/web/components.js assets/web/fed.js assets/web/inline_term.js assets/web/workbench.js assets/web/share.js assets/web/role_validation.js assets/web/voice_input.js assets/web/app.js assets/web/icons/*.svg
+//go:embed assets/web/index.html assets/web/theme.js assets/web/styles.css assets/web/api.js assets/web/remote_web.js assets/web/markdown.js assets/web/sequence_diagram.js assets/web/agent_protocol.js assets/web/store.js assets/web/components.js assets/web/fed.js assets/web/inline_term.js assets/web/workbench.js assets/web/share.js assets/web/role_validation.js assets/web/voice_input.js assets/web/wave3_panels.js assets/web/app.js assets/web/icons/*.svg
 var webChatFS embed.FS
 
 const (
@@ -57,6 +57,7 @@ var webChatAssetTypes = map[string]string{
 	"share.js":            "application/javascript; charset=utf-8",
 	"role_validation.js":  "application/javascript; charset=utf-8",
 	"voice_input.js":      "application/javascript; charset=utf-8",
+	"wave3_panels.js":     "application/javascript; charset=utf-8",
 	"app.js":              "application/javascript; charset=utf-8",
 	"icons/claude.svg":    "image/svg+xml; charset=utf-8",
 	"icons/codex.svg":     "image/svg+xml; charset=utf-8",

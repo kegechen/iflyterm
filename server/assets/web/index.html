@@ -19,6 +19,7 @@
 <link rel="modulepreload" href="/assets/web/share.js">
 <link rel="modulepreload" href="/assets/web/role_validation.js">
 <link rel="modulepreload" href="/assets/web/voice_input.js">
+<link rel="modulepreload" href="/assets/web/wave3_panels.js">
 </head>
 <body>
 <!-- 中转网页 503 目标电脑离线/重连非阻断顶栏横幅（全视图可见，本地模式 hidden 占 0px） -->
@@ -129,6 +130,9 @@
     <!-- 跨机受控响应护栏横幅 (UI R2: active_fed_turn) -->
     <div class="fed-turn-banner hidden" id="fedTurnBanner" role="status" aria-live="polite"></div>
 
+    <!-- 多模型受控圆桌席位条（仅活跃圆桌会话显示，普通会话 0 DOM 占位） -->
+    <div class="roundtable-seat-bar hidden" id="roundtableSeatBar" role="region" aria-label="圆桌席位状态与控制"></div>
+
     <!-- 消息滚动流 -->
     <div class="chat-body" id="chatBody">
       <div class="chat-messages" id="chatMessages">
@@ -191,8 +195,12 @@
         </div>
       </div>
 
+      <!-- 圆桌底部聚合发言条（仅运行中圆桌会话展示，防流式并发跳屏） -->
+      <div class="roundtable-speaking-bar hidden" id="roundtableSpeakingBar" role="status" aria-live="polite"></div>
+
       <!-- 状态 3：在线主会话输入器 -->
       <div class="composer-wrap" id="composerWrap">
+        <div class="roundtable-mention-hint hidden" id="roundtableMentionHint" role="region" aria-label="发起多模型圆桌讨论提示"></div>
         <div class="queue-tray hidden" id="queueTray"></div>
         <div class="suggest-tray hidden" id="suggestTray"></div>
 

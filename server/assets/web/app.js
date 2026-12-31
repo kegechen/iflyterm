@@ -55,10 +55,43 @@ import {
   ChatSocket,
   fetchFedHosts,
   sendFedMessage,
+  fetchDoctor,
+  runDoctorFix,
+  fetchDoctorBundle,
+  createRoundtable,
+  fetchRoundtables,
+  fetchRoundtableDetail,
+  advanceRoundtableNext,
+  convergeRoundtable,
+  stopRoundtable,
+  fetchFedApprovals,
+  decideFedApproval,
   setRemoteWebApiState,
   probeRemoteWebSession,
   logoutRemoteWebSession
 } from './api.js';
+import {
+  W3_SVG_DOCTOR_SHIELD,
+  W3_SVG_ROUNDTABLE,
+  W3_SVG_ROUNDTABLE_STOP,
+  renderCommandDashboardHtml,
+  normalizeDoctorReport,
+  isDoctorFixAllowedInMode,
+  mapDoctorError,
+  renderDoctorModalBodyHtml,
+  validateRoundtableDraft,
+  extractRoundtableMentionCandidates,
+  formatRoundtableCountdown,
+  renderRoundtableSeatBarHtml,
+  renderRoundtableMessagesHtml,
+  renderRoundtableSpeakingBarHtml,
+  buildRoundtableAdoptDraft,
+  extractTableMatrixFromEl,
+  serializeTableMatrixToCsv,
+  serializeTableMatrixToMarkdown,
+  formatFedApprovalCountdown,
+  mapFedApprovalDecideError
+} from './wave3_panels.js';
 import {
   REMOTE_WEB_LOGIN_LOGGED_OUT_URL,
   REMOTE_WEB_LOGIN_EXPIRED_URL,
@@ -953,6 +986,7 @@ function openPureTerminal(pid, tabHint = null) {
   const numPid = Number(pid || 0);
   if (numPid <= 0) return;
   stashActiveChatSnapshot();
+  exitRoundtableView({ skipRender: true });
   openSessionSeq++;
   closeBtwDrawer();
   cancelPendingDraftSync();
@@ -2221,6 +2255,57 @@ function renderSidebar() {
 }
 
 function renderChatHeader() {
+  if (store.activeRoundtable && store.activeRoundtable.roundtable_id) {
+    const rt = store.activeRoundtable;
+    if (chatProviderIconEl) {
+      chatProviderIconEl.classList.add('hidden');
+      chatProviderIconEl.innerHTML = '';
+    }
+    chatTitleEl.textContent = '圆桌 · ' + (rt.topic || rt.roundtable_id);
+    if (chatPinIconEl) chatPinIconEl.classList.add('hidden');
+    const seatCnt = Array.isArray(rt.seats) ? rt.seats.length : 0;
+    const modeText = rt.mode === 'brainstorm' ? '头脑风暴' : '只读评审';
+    const subText = modeText + ' · ' + seatCnt + ' 席受控协作 · 上限 ' + (rt.max_rounds || 2) + ' 轮';
+    if (chatSubtitleLeftEl) {
+      chatSubtitleLeftEl.innerHTML = '<span class="chat-subtitle-meta">' + escapeHtml(subText) + '</span>';
+    } else if (chatSubtitleEl) {
+      chatSubtitleEl.textContent = subText;
+    }
+    if (chatCtxBadgeEl) {
+      chatCtxBadgeEl.className = 'chat-ctx-badge hidden';
+      chatCtxBadgeEl.textContent = '';
+    }
+    if (btnChatDismissState) btnChatDismissState.classList.add('hidden');
+    if (chatSubtitleEl) chatSubtitleEl.className = 'chat-subtitle';
+    if (chatPillsRowEl) chatPillsRowEl.classList.add('hidden');
+    if (btnChatAliasBadge) {
+      btnChatAliasBadge.className = 'alias-header-btn hidden';
+      btnChatAliasBadge.textContent = '';
+      btnChatAliasBadge.dataset.shortOnly = '';
+    }
+    if (btnChatRoleBadge) {
+      btnChatRoleBadge.className = 'role-header-btn hidden';
+      btnChatRoleBadge.innerHTML = '';
+    }
+    if (btnChatFedBadge) {
+      btnChatFedBadge.className = 'fed-header-btn hidden';
+      btnChatFedBadge.innerHTML = '';
+    }
+    if (fedTurnBanner) {
+      fedTurnBanner.classList.add('hidden');
+      fedTurnBanner.innerHTML = '';
+    }
+    btnChatTaskBadge.classList.add('hidden');
+    btnChatTaskBadge.innerHTML = '';
+    btnChatTimerBadge.classList.add('hidden');
+    btnChatTimerBadge.innerHTML = '';
+    btnChatTeamBadge.classList.add('hidden');
+    btnChatMonitor.classList.add('hidden');
+    syncTimerCountdownTicker();
+    updateDocumentTitle();
+    return;
+  }
+
   const a = store.active;
   const hasSession = !!(a.conversationId || a.boundPid > 0);
   if (!hasSession) {
@@ -2576,16 +2661,23 @@ function cancelScheduledFrameRender() {
 }
 
 function patchMessagesDom() {
+  if (store.activeRoundtable && store.activeRoundtable.roundtable_id) {
+    renderRoundtableStreamDom();
+    return;
+  }
   const spec = buildMessageNodeSpecs(store, fileSizeCache);
   const sessTag = String(openSessionSeq);
   if (spec.emptyMode) {
-    if (chatMessages.dataset.mode !== 'empty' || chatMessages.dataset.sessionSeq !== sessTag) {
-      chatMessages.innerHTML = spec.emptyHtml;
+    const dashHtml = renderCommandDashboardHtml(store, { isRemoteWeb: remoteWebState.active });
+    if (chatMessages.dataset.mode !== 'empty' || chatMessages.dataset.sessionSeq !== sessTag || chatMessages.dataset.dashSig !== dashHtml) {
+      chatMessages.innerHTML = dashHtml;
       chatMessages.dataset.mode = 'empty';
       chatMessages.dataset.sessionSeq = sessTag;
+      chatMessages.dataset.dashSig = dashHtml;
     }
     return;
   }
+  delete chatMessages.dataset.dashSig;
 
   let inner = chatMessages.firstElementChild;
   if (
@@ -2659,6 +2751,7 @@ function renderMessages({ preserveScroll = false, scrollToSeq = 0, skipSearchMar
 
   patchMessagesDom();
   syncAllSequenceCards();
+  syncAllTableCards();
 
   if (!skipSearchMarkUpdate && store.ui.inChatSearchOpen && activeSearchTerms.length > 0) {
     applyChatSearchMarks(activeSearchTerms);
@@ -2809,6 +2902,12 @@ function rerenderQuestionCardForce() {
 }
 
 function renderFooterMode() {
+  if (store.activeRoundtable && store.activeRoundtable.roundtable_id) {
+    barResume.classList.add('hidden');
+    barSideSession.classList.add('hidden');
+    composerWrap.classList.add('hidden');
+    return;
+  }
   const a = store.active;
   const hasSession = !!(a.conversationId || a.boundPid > 0);
   if (!hasSession) {
@@ -3816,6 +3915,10 @@ const chatSocket = new ChatSocket({
   },
   onFrame(frame, gen) {
     if (gen !== activeSocketGen) return;
+    if (frame && frame.type === 'roundtable_updated') {
+      handleRoundtableUpdatedEvent(frame);
+      return;
+    }
     // Handle WS client_msg_id send_ack / send_error frames before full frame merge.
     if (frame && frame.type === 'send_ack') {
       const mid = String(frame.client_msg_id || '').trim();
@@ -4125,6 +4228,7 @@ async function openConversation({
   sideLabel = ''
 }) {
   stashActiveChatSnapshot();
+  exitRoundtableView({ skipRender: true });
   const openSeq = ++openSessionSeq;
   cleanupVoiceTransientOnSessionChange({ clearUndo: false });
   closeBtwDrawer();
@@ -4498,10 +4602,14 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
     renderSidebar();
     if (!pureTermMode) {
       renderChatHeader();
+      if (!store.active.conversationId && store.active.boundPid <= 0 && !store.activeRoundtable) {
+        patchMessagesDom();
+      }
       if (store.active.conversationId && store.active.boundPid <= 0 && !store.active.rootConversationId) {
         renderResumeBar();
       }
     }
+    pollWave3BackgroundPanels({ tabsOnly });
     if (activeTimerPopoverKey) {
       const popTab = store.tabs.find(t =>
         (activeTimerPopoverKey.cid && t.conversation_id === activeTimerPopoverKey.cid) ||
@@ -8114,7 +8222,14 @@ function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '
     return '<button type="button" class="chip-btn' + (p === initCmd ? ' active' : '') + '" data-preset="' + p + '">' + iconHtml + '<span>' + p + '</span></button>';
   };
 
-  const bodyHtml = '<div class="field-group"><label class="field-label">快捷启动预设</label>'
+  const bodyHtml = (!isResume
+      ? '<div class="launch-mode-tabs" id="launchModeTabs" role="tablist" aria-label="新建对话模式">'
+        + '<button type="button" class="launch-mode-tab active" data-launch-mode="single" role="tab" aria-selected="true">单 Agent</button>'
+        + '<button type="button" class="launch-mode-tab" data-launch-mode="roundtable" role="tab" aria-selected="false">' + W3_SVG_ROUNDTABLE + '<span>圆桌讨论</span></button>'
+        + '</div>'
+      : '')
+    + '<div id="launchSingleModeWrap">'
+    + '<div class="field-group"><label class="field-label">快捷启动预设</label>'
     + '<div class="chip-row" id="launchPresetRow">'
     + presets.map(renderPresetChip).join('')
     + '</div></div>'
@@ -8161,7 +8276,30 @@ function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '
         + '</div>'
       : '')
     + '<div class="auth-warn hidden" id="launchHomeWarn">' + UI_SVG_WARN + ' 当前工作目录为用户主目录，启动 claude / codex 可能会触发目录信任提示。</div>'
-    + '<div class="cmd-preview-box" id="launchCmdPreview"></div>';
+    + '<div class="cmd-preview-box" id="launchCmdPreview"></div>'
+    + '</div>'
+    + (!isResume
+      ? '<div id="launchRoundtableWrap" class="launch-rt-wrap hidden">'
+        + '<div class="field-group"><label class="field-label">选择 2~5 位活跃席位（仅对已在线 AI 终端开放）</label>'
+        + '<div class="launch-rt-seats" id="launchRtSeats"></div></div>'
+        + '<div class="field-group"><label class="field-label">圆桌讨论议题</label>'
+        + '<textarea class="field-textarea" id="launchRtTopic" rows="3" placeholder="例如：评审本次重构方案是否存在并发竞态或回归风险…"></textarea></div>'
+        + '<div class="launch-rt-opts-row">'
+        + '<div class="field-group" style="flex:1;margin-bottom:0"><label class="field-label">讨论模式</label>'
+        + '<div class="chip-row" id="launchRtModeRow">'
+        + '<button type="button" class="chip-btn active" data-rt-mode="review">只读评审（默认）</button>'
+        + '<button type="button" class="chip-btn" data-rt-mode="brainstorm">头脑风暴</button>'
+        + '</div></div>'
+        + '<div class="field-group" style="margin-bottom:0"><label class="field-label">轮次上限</label>'
+        + '<div class="chip-row" id="launchRtRoundsRow">'
+        + '<button type="button" class="chip-btn" data-rt-rounds="1">1 轮</button>'
+        + '<button type="button" class="chip-btn active" data-rt-rounds="2">2 轮</button>'
+        + '<button type="button" class="chip-btn" data-rt-rounds="3">3 轮</button>'
+        + '</div></div>'
+        + '</div>'
+        + '<div class="launch-rt-hint">受控圆桌默认每轮结束后暂停，由你决定进入下一轮或一键汇总共识；任意时刻可点击「暂停全员」立即急停。</div>'
+        + '</div>'
+      : '');
 
   const footHtml = '<button type="button" class="btn-secondary" id="btnCancelLaunch">取消</button>'
     + '<button type="button" class="btn-primary" id="btnConfirmLaunch">' + (isResume ? '恢复对话' : '启动新建') + '</button>';
@@ -8190,6 +8328,15 @@ function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '
       const confirmBtn = $('btnConfirmLaunch');
       const launchRoleGroup = $('launchRoleGroup');
       const launchRoleRow = $('launchRoleRow');
+      const launchSingleModeWrap = $('launchSingleModeWrap');
+      const launchRoundtableWrap = $('launchRoundtableWrap');
+      const launchModeTabs = $('launchModeTabs');
+      const launchRtSeatsEl = $('launchRtSeats');
+      const launchRtTopicEl = $('launchRtTopic');
+      let launchTabMode = 'single'; // 'single' | 'roundtable'
+      let rtMode = 'review';
+      let rtMaxRounds = 2;
+      const rtSelectedSelectors = new Set();
       let fsTimer = null;
       let homeDir = '';
       let selectedLaunchRole = null;
@@ -8481,9 +8628,126 @@ function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '
         fsTimer = setTimeout(() => loadDirs(cwdInput.value.trim()), 200);
       };
       $('btnCancelLaunch').onclick = closeModal;
+      const liveRtTabs = (store.tabs || []).filter(t => t && t.has_agy && Number(t.wt_pid || 0) > 0);
+      const renderLaunchRtSeats = () => {
+        if (!launchRtSeatsEl) return;
+        if (liveRtTabs.length < 2) {
+          launchRtSeatsEl.innerHTML = '<div class="empty-hint" style="padding:10px">当前在线 AI 终端不足 2 个（已有 ' + liveRtTabs.length + ' 个），请先启动至少 2 个活跃对话后再开启圆桌。</div>';
+          return;
+        }
+        launchRtSeatsEl.innerHTML = liveRtTabs.map(t => {
+          const alias = String(t.alias || '').trim();
+          const sc = shortConvId(t.conversation_id || '');
+          const sel = alias ? ('@' + alias) : (sc ? ('@' + sc) : ('pid:' + t.wt_pid));
+          const col = t.role ? normalizeRoleColor(t.role.color) : 'slate';
+          const badge = t.role ? roleBadgeText(t.role) : '';
+          const title = cleanDisplayTitle(t.title) || sc || ('PID ' + t.wt_pid);
+          const isPicked = rtSelectedSelectors.has(sel);
+          return '<button type="button" class="launch-rt-seat-chip role-color-' + col + (isPicked ? ' active' : '')
+            + '" data-rt-seat="' + escapeHtml(sel) + '" aria-pressed="' + (isPicked ? 'true' : 'false') + '">'
+            + '<span class="role-filter-dot" aria-hidden="true"></span>'
+            + '<span class="launch-rt-seat-main">' + escapeHtml(alias ? ('@' + alias) : (sc || ('#' + t.wt_pid))) + '</span>'
+            + (badge ? '<span class="launch-rt-seat-role">' + escapeHtml(badge) + '</span>' : '')
+            + '<span class="launch-rt-seat-title">' + escapeHtml(title) + '</span>'
+            + '</button>';
+        }).join('');
+        launchRtSeatsEl.querySelectorAll('[data-rt-seat]').forEach(chip => {
+          chip.onclick = () => {
+            const sel = chip.dataset.rtSeat || '';
+            if (!sel) return;
+            if (rtSelectedSelectors.has(sel)) {
+              rtSelectedSelectors.delete(sel);
+            } else {
+              if (rtSelectedSelectors.size >= 5) {
+                showToast('单场圆桌最多选择 5 个席位');
+                return;
+              }
+              rtSelectedSelectors.add(sel);
+            }
+            renderLaunchRtSeats();
+          };
+        });
+      };
+      if (launchModeTabs) {
+        launchModeTabs.querySelectorAll('[data-launch-mode]').forEach(tabBtn => {
+          tabBtn.onclick = () => {
+            if (submitting) return;
+            launchTabMode = tabBtn.dataset.launchMode === 'roundtable' ? 'roundtable' : 'single';
+            launchModeTabs.querySelectorAll('[data-launch-mode]').forEach(b => {
+              const act = b.dataset.launchMode === launchTabMode;
+              b.classList.toggle('active', act);
+              b.setAttribute('aria-selected', act ? 'true' : 'false');
+            });
+            if (launchSingleModeWrap) launchSingleModeWrap.classList.toggle('hidden', launchTabMode === 'roundtable');
+            if (launchRoundtableWrap) launchRoundtableWrap.classList.toggle('hidden', launchTabMode !== 'roundtable');
+            if (launchTabMode === 'roundtable') {
+              renderLaunchRtSeats();
+              if (confirmBtn) {
+                confirmBtn.disabled = false;
+                confirmBtn.textContent = '开启圆桌讨论';
+              }
+              if (launchRtTopicEl) launchRtTopicEl.focus();
+            } else {
+              updatePreview();
+            }
+          };
+        });
+      }
+      const rtModeRow = $('launchRtModeRow');
+      if (rtModeRow) {
+        rtModeRow.querySelectorAll('[data-rt-mode]').forEach(b => {
+          b.onclick = () => {
+            rtMode = b.dataset.rtMode === 'brainstorm' ? 'brainstorm' : 'review';
+            rtModeRow.querySelectorAll('[data-rt-mode]').forEach(x => x.classList.toggle('active', x.dataset.rtMode === rtMode));
+          };
+        });
+      }
+      const rtRoundsRow = $('launchRtRoundsRow');
+      if (rtRoundsRow) {
+        rtRoundsRow.querySelectorAll('[data-rt-rounds]').forEach(b => {
+          b.onclick = () => {
+            rtMaxRounds = Math.max(1, Math.min(3, Number(b.dataset.rtRounds || 2)));
+            rtRoundsRow.querySelectorAll('[data-rt-rounds]').forEach(x => x.classList.toggle('active', Number(x.dataset.rtRounds) === rtMaxRounds));
+          };
+        });
+      }
       $('btnConfirmLaunch').onclick = async () => {
         if (submitting) return;
         const btn = $('btnConfirmLaunch');
+        if (launchTabMode === 'roundtable') {
+          const check = validateRoundtableDraft({
+            topic: launchRtTopicEl ? launchRtTopicEl.value : '',
+            selectors: Array.from(rtSelectedSelectors),
+            maxRounds: rtMaxRounds,
+            mode: rtMode
+          });
+          if (!check.ok) {
+            showToast(check.error);
+            if (launchRtTopicEl && !String(launchRtTopicEl.value || '').trim()) launchRtTopicEl.focus();
+            return;
+          }
+          submitting = true;
+          btn.disabled = true;
+          btn.textContent = '开启中…';
+          try {
+            const resp = await createRoundtable(check.payload);
+            const rt = (resp && resp.roundtable) || resp;
+            closeModal();
+            if (rt && rt.roundtable_id) {
+              upsertRoundtableSummary(rt);
+              await openRoundtableView(rt.roundtable_id, rt);
+              showToast('已开启多声部圆桌讨论');
+            }
+          } catch (e) {
+            submitting = false;
+            if (!modalClosed) {
+              btn.disabled = false;
+              btn.textContent = '开启圆桌讨论';
+            }
+            showToast('开启圆桌失败：' + (e && e.message ? e.message : '请求失败'));
+          }
+          return;
+        }
         if (isAStudioSelected()) {
           if (!astudioState.ready) {
             showToast('请先完成 AStudio 远程控制登录并保持桌面端在线');
@@ -10279,7 +10543,7 @@ const MAX_SEARCH_MARKS = 1500;
 const MAX_SEARCH_AUTO_EXPAND_TOOLS = 25;
 const MAX_SEARCH_AUTO_EXPAND_FULL_OUT = 10;
 const MAX_SEARCH_AUTO_EXPAND_PROTOCOLS = 25;
-const SEARCH_SKIP_SELECTOR = 'script, style, textarea, input, mark, svg, [hidden], .peer-proto-footnotes:not([open]), .md-seq-header, .md-seq-expand-bar, .peer-proto-header, .peer-proto-footer, .msg-footer-bar, .tool-group-footer, .thinking-actions, .load-more-row, .time-divider, .thinking-toggle, .tool-group-header, .md-code-head, .md-table-head, .file-card-actions, .opt-status, button.mini-btn';
+const SEARCH_SKIP_SELECTOR = 'script, style, textarea, input, mark, svg, [hidden], .peer-proto-footnotes:not([open]), .md-seq-header, .md-seq-expand-bar, .peer-proto-header, .peer-proto-footer, .msg-footer-bar, .tool-group-footer, .thinking-peek, .thinking-actions, .load-more-row, .time-divider, .thinking-toggle, .tool-group-header, .md-code-head, .md-table-head, .md-table-bar, .file-card-actions, .opt-status, button.mini-btn';
 
 let activeSearchTerms = [];
 let activeSearchMarks = [];
@@ -10902,6 +11166,7 @@ btnGlobalMore.onclick = () => {
     : '';
   openPopover(btnGlobalMore, ''
     + fedItemHtml
+    + '<button type="button" class="popover-item" data-pop="doctor">系统健康自检与自愈</button>'
     + '<button type="button" class="popover-item" data-pop="settings">偏好设置（主题 / 排序 / 快捷键）</button>'
     + (isAStudioUiAvailable() ? '<button type="button" class="popover-item" data-pop="astudio">AStudio 远程控制（扫码登录 / 设备）</button>' : '')
     + '<button type="button" class="popover-item" data-pop="download-file">下载电脑文件</button>'
@@ -11237,7 +11502,7 @@ function maybeCloseStaleTaskPopover(cid, pid, tasks) {
 }
 
 function getVisibleCountdownNodes() {
-  const all = document.querySelectorAll('[data-timer-fire-at], [data-task-started-at]');
+  const all = document.querySelectorAll('[data-timer-fire-at], [data-task-started-at], [data-rt-deadline], [data-fed-ap-exp]');
   const visible = [];
   for (const el of all) {
     if (!el.closest('.hidden')) visible.push(el);
@@ -11257,6 +11522,24 @@ function updateLiveTimerCountdowns() {
   }
   const nowMs = Date.now();
   for (const el of nodes) {
+    const rtDeadline = el.getAttribute('data-rt-deadline');
+    if (rtDeadline) {
+      const cd = formatRoundtableCountdown(Number(rtDeadline), nowMs);
+      const rt = store.activeRoundtable;
+      if (rt && cd) {
+        const nextText = '（第 ' + Number(rt.current_round || 1) + '/' + Number(rt.max_rounds || 2) + ' 轮 · 剩余 ' + cd + '）';
+        if (el.textContent !== nextText) el.textContent = nextText;
+      }
+      continue;
+    }
+    const fedApExp = el.getAttribute('data-fed-ap-exp');
+    if (fedApExp) {
+      const cd = formatFedApprovalCountdown(Number(fedApExp), nowMs);
+      const nextText = cd.expired ? '已过期' : ('剩余 ' + cd.text);
+      if (el.textContent !== nextText) el.textContent = nextText;
+      el.classList.toggle('urgent', !!cd.urgent);
+      continue;
+    }
     const fireAt = el.getAttribute('data-timer-fire-at');
     if (fireAt) {
       const prefix = el.getAttribute('data-timer-prefix') || '';
@@ -11404,6 +11687,11 @@ popoverRoot.onclick = async e => {
       fetchHostMetricsOnDemand({ manual: true });
       return;
     }
+    if (hostPopAct === 'doctor') {
+      closePopover();
+      openDoctorModal({ autoRefresh: false });
+      return;
+    }
     if (hostPopAct === 'diag') {
       closePopover();
       openHostDiagnosticsModal();
@@ -11481,6 +11769,7 @@ popoverRoot.onclick = async e => {
     return;
   }
   if (pop === 'settings') openSettingsModal();
+  else if (pop === 'doctor') openDoctorModal({ autoRefresh: false });
   else if (pop === 'fed-hub') openFedHubEntry();
   else if (pop === 'fed-expose') openFedExposureForTarget({ conversationId: store.active.conversationId, pid: store.active.boundPid });
   else if (pop === 'astudio') openAStudioModal();
@@ -11597,87 +11886,51 @@ if (roleFilterBar) {
 
 if (attentionBar) {
   attentionBar.onclick = e => {
+    const clearBtn = e.target.closest('[data-attn-clear]');
+    if (clearBtn) {
+      store.statusFilter = '';
+      store.astudioFolderFilterCollapsed = false;
+      renderSidebar();
+      return;
+    }
     const chip = e.target.closest('[data-attn-state]');
     if (!chip) return;
-    const targetState = chip.dataset.attnState;
-    if (targetState !== 'needs_review' && targetState !== 'error') return;
-    const sortedTabs = store.stabilizer.sortTabs(store.tabs, store.prefs.dynamicSort);
-    const matching = sortedTabs.filter(t => t.run_state === targetState && (t.has_agy || t.run_state === 'needs_review' || t.run_state === 'error'));
-    if (matching.length === 0) return;
-
-    // Advance cyclic pointer while keeping list static order untouched.
-    const curCid = store.active.rootConversationId || store.active.conversationId;
-    const curPid = store.active.rootBoundPid || store.active.boundPid;
-    let curMatchIdx = matching.findIndex(t =>
-      (t.conversation_id && curCid && t.conversation_id === curCid) ||
-      (t.wt_pid > 0 && curPid > 0 && t.wt_pid === curPid)
-    );
-    let nextIdx;
-    if (curMatchIdx >= 0) {
-      nextIdx = (curMatchIdx + 1) % matching.length;
-    } else {
-      nextIdx = (attentionCycleIdx[targetState] + 1) % matching.length;
-    }
-    attentionCycleIdx[targetState] = nextIdx;
-    const target = matching[nextIdx];
-    if (!target) return;
-
-    // Clear search & role filters if active, and expand collapsed AStudio folder if target is folded.
-    let needSidebarRender = false;
-    if (store.globalSearch.query || store.roleFilter) {
-      globalSearchInput.value = '';
-      store.globalSearch.query = '';
-      store.globalSearch.hits = [];
-      store.globalSearch.loading = false;
-      store.roleFilter = '';
-      store.astudioFolderFilterCollapsed = false;
-      btnClearGlobalSearch.classList.add('hidden');
-      needSidebarRender = true;
-    }
-    if (isAStudioItem(target) && !store.astudioPromoted.has(target.conversation_id) && !store.astudioFolderOpen) {
-      store.astudioFolderOpen = true;
-      persistAStudioFolderOpen(store);
-      needSidebarRender = true;
-    }
-    if (needSidebarRender) renderSidebar();
-
-    const isSameOpenMain = !pureTermMode && !store.active.rootConversationId && target.has_agy && (
-      (target.conversation_id && store.active.conversationId && target.conversation_id === store.active.conversationId) ||
-      (!target.conversation_id && target.wt_pid > 0 && target.wt_pid === store.active.boundPid)
-    );
-    const isSameOpenPure = pureTermMode && !target.has_agy && target.wt_pid > 0 && target.wt_pid === store.active.boundPid;
-
-    if (isSameOpenMain || isSameOpenPure) {
-      document.body.classList.add('mobile-chat-open');
-    } else if (!target.has_agy && target.wt_pid > 0) {
-      openPureTerminal(target.wt_pid, target);
-    } else {
-      openConversation({ conversationId: target.conversation_id || '', pid: target.wt_pid || 0 });
-    }
-    requestAnimationFrame(() => {
-      const cards = sidebarList.querySelectorAll('.conv-card');
-      for (const el of cards) {
-        const matchCid = target.conversation_id && el.dataset.cid === target.conversation_id;
-        const matchPid = target.wt_pid > 0 && Number(el.dataset.pid || '0') === target.wt_pid;
-        if (matchCid || matchPid) {
-          el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-          el.classList.remove('attn-flash');
-          void el.offsetWidth;
-          el.classList.add('attn-flash');
-          break;
-        }
-      }
-    });
+    const targetState = chip.dataset.attnState || '';
+    if (targetState !== 'needs_review' && targetState !== 'running' && targetState !== 'error') return;
+    // Toggle 4-state orthogonal filter (stacks cleanly with store.roleFilter & globalSearch)
+    store.statusFilter = store.statusFilter === targetState ? '' : targetState;
+    store.astudioFolderFilterCollapsed = false;
+    renderSidebar();
+    if (sidebarList) sidebarList.scrollTop = 0;
   };
 }
 
 // Sidebar click delegation
 sidebarList.onclick = async e => {
+  const openRtBtn = e.target.closest('[data-open-rt]');
+  if (openRtBtn) {
+    const rtId = openRtBtn.dataset.openRt || '';
+    if (rtId) await openRoundtableView(rtId);
+    return;
+  }
+
   const toggleBtn = e.target.closest('[data-act]');
   if (toggleBtn) {
     const act = toggleBtn.dataset.act;
+    if (act === 'clear-sidebar-filters') {
+      globalSearchInput.value = '';
+      store.globalSearch.query = '';
+      store.globalSearch.hits = [];
+      store.globalSearch.loading = false;
+      store.roleFilter = '';
+      store.statusFilter = '';
+      store.astudioFolderFilterCollapsed = false;
+      btnClearGlobalSearch.classList.add('hidden');
+      renderSidebar();
+      return;
+    }
     if (act === 'toggle-astudio-folder') {
-      const isFiltered = Boolean((store.globalSearch.query || '').trim() || store.roleFilter);
+      const isFiltered = Boolean((store.globalSearch.query || '').trim() || store.roleFilter || store.statusFilter);
       if (isFiltered) {
         store.astudioFolderFilterCollapsed = !store.astudioFolderFilterCollapsed;
       } else {
@@ -11786,6 +12039,63 @@ chatMessages.addEventListener('error', e => {
 // Messages click delegation
 chatMessages.onclick = async e => {
   if (e.target.closest('a[download]')) return;
+
+  // W3-A: Live Command Dashboard interactions (only active when no session is selected)
+  const dashActBtn = e.target.closest('[data-dash-act]');
+  if (dashActBtn) {
+    const da = dashActBtn.dataset.dashAct;
+    if (da === 'open-host-pop') { openHostStatusPopover(); return; }
+    if (da === 'new-chat') { openLaunchModal(); return; }
+    if (da === 'quick-palette') { openQuickPalette(); return; }
+    if (da === 'open-doctor') { openDoctorModal({ autoRefresh: false }); return; }
+    if (da === 'view-all-urgent') {
+      store.statusFilter = 'needs_review';
+      store.roleFilter = '';
+      renderSidebar();
+      if (window.innerWidth < 768) document.body.classList.remove('mobile-chat-open');
+      return;
+    }
+  }
+  const dashFilterBtn = e.target.closest('[data-dash-filter]');
+  if (dashFilterBtn) {
+    const key = dashFilterBtn.dataset.dashFilter || '';
+    store.statusFilter = (key === 'online' || store.statusFilter === key) ? '' : key;
+    renderSidebar();
+    if (sidebarList) sidebarList.scrollTop = 0;
+    if (key !== 'online') {
+      const firstMatch = (store.tabs || []).find(t => t && t.run_state === key);
+      if (firstMatch) {
+        if (!firstMatch.has_agy && firstMatch.wt_pid > 0) openPureTerminal(firstMatch.wt_pid, firstMatch);
+        else openConversation({ conversationId: firstMatch.conversation_id || '', pid: firstMatch.wt_pid || 0 });
+      }
+    }
+    return;
+  }
+  const dashOpenBtn = e.target.closest('[data-dash-open-cid], [data-dash-open-pid]');
+  if (dashOpenBtn) {
+    const cid = dashOpenBtn.dataset.dashOpenCid || '';
+    const pid = Number(dashOpenBtn.dataset.dashOpenPid || '0');
+    const kind = dashOpenBtn.dataset.dashOpenKind || 'agy';
+    if (kind === 'other' && pid > 0) openPureTerminal(pid);
+    else openConversation({ conversationId: cid, pid });
+    return;
+  }
+  const dashWsBtn = e.target.closest('[data-dash-launch-cwd]');
+  if (dashWsBtn) {
+    const cwd = dashWsBtn.dataset.dashLaunchCwd || '';
+    const prov = dashWsBtn.dataset.dashLaunchProvider || '';
+    const preset = prov === 'agy-desktop' ? 'agy' : prov;
+    openLaunchModal({ defaultCwd: cwd, defaultPreset: preset });
+    return;
+  }
+
+  // W3-C: Roundtable summary card actions inside chatMessages
+  const rtActBtn = e.target.closest('[data-rt-act]');
+  if (rtActBtn) {
+    await handleRoundtableAction(rtActBtn.dataset.rtAct, rtActBtn);
+    return;
+  }
+
   const fileEl = e.target.closest('[data-file-path]');
   if (fileEl && fileEl.dataset.filePath && fileEl.dataset.act !== 'open-image') {
     const p = fileEl.dataset.filePath;
@@ -11877,19 +12187,7 @@ chatMessages.onclick = async e => {
   }
   if (act === 'expand-table') {
     const card = btn.closest('.md-table-card');
-    const tbl = card?.querySelector('.md-table-scroll');
-    if (tbl) {
-      openModal({
-        title: '表格全屏查看',
-        wide: true,
-        bodyHtml: '<div class="md-table-card" style="margin:0"><div class="md-table-scroll">' + tbl.innerHTML + '</div></div>',
-        footHtml: '<button type="button" class="btn-secondary" id="btnCopyFullTbl">复制 Markdown</button><button type="button" class="btn-primary" id="btnCloseFullTbl">关闭</button>',
-        onMount() {
-          $('btnCopyFullTbl').onclick = () => copyText(card.dataset.tableMd || '', '已复制表格');
-          $('btnCloseFullTbl').onclick = closeModal;
-        }
-      });
-    }
+    if (card) openTableLightbox(card, btn);
     return;
   }
   if (act === 'toggle-plan-steps') {
@@ -12682,6 +12980,7 @@ composerInput.addEventListener('input', () => {
   updateComposerButtons();
   scheduleDraftSync();
   updateSuggestFromInput();
+  updateRoundtableMentionHint();
 });
 
 composerInput.addEventListener('keydown', e => {
@@ -13030,6 +13329,7 @@ window.addEventListener('keydown', e => {
       else lightboxRoot.focus();
       return;
     }
+    if (lightboxState.kind === 'table') return;
     if (lightboxState.kind === 'sequence' && lightboxState.seqView === 'source') return;
     if (e.key === 'ArrowLeft' && lightboxState.kind !== 'sequence') { e.preventDefault(); stepLightbox(-1); return; }
     if (e.key === 'ArrowRight' && lightboxState.kind !== 'sequence') { e.preventDefault(); stepLightbox(1); return; }
@@ -14134,6 +14434,9 @@ async function refreshFedHosts() {
     store.fed.loaded = true;
     store.fed.loadedAt = Date.now();
     renderSidebarFedPill();
+    if (store.fed.hosts.length > 0) {
+      refreshFedApprovals();
+    }
   } catch {
     // Graceful no-op when relay/federation is disabled on this daemon.
   }
@@ -14355,6 +14658,12 @@ if (fedTurnBanner) {
 }
 if (fedAlertSlot) {
   fedAlertSlot.onclick = async e => {
+    const apBtn = e.target.closest('[data-fed-ap-act]');
+    if (apBtn) {
+      await handleFedApprovalAction(apBtn);
+      return;
+    }
+
     const alertBtn = e.target.closest('[data-fed-alert-act]');
     if (alertBtn) {
       const act = alertBtn.dataset.fedAlertAct;
@@ -14416,4 +14725,764 @@ if (fedAlertSlot) {
       }
     }
   };
+}
+
+// ============================================================================
+// Wave 3 Controllers (W3-B Doctor Modal, W3-C Roundtable, W3-D Table Lightbox & Fed M3.5)
+// ============================================================================
+
+const roundtableSeatBar = $('roundtableSeatBar');
+const roundtableSpeakingBar = $('roundtableSpeakingBar');
+const roundtableMentionHint = $('roundtableMentionHint');
+
+// --- W3-B: 5-Item One-Click Health Doctor & Self-Heal Modal ---
+
+function openDoctorModal({ autoRefresh = false } = {}) {
+  let closed = false;
+  let reqSeq = 0;
+  const state = {
+    loading: true,
+    fixingActionId: '',
+    copyingBundle: false,
+    error: '',
+    unsupported: false,
+    report: null,
+    fixResults: null,
+    expandedIds: new Set(),
+    isTempWeb: Boolean(remoteWebState.active && remoteWebState.session && remoteWebState.session.isTemp)
+  };
+
+  let bodyEl = null;
+  let refreshBtn = null;
+
+  const renderBody = () => {
+    if (closed || !bodyEl) return;
+    bodyEl.innerHTML = renderDoctorModalBodyHtml(state);
+    if (refreshBtn) {
+      refreshBtn.disabled = state.loading || Boolean(state.fixingActionId);
+      refreshBtn.textContent = state.loading ? '检测中…' : '重新检测';
+    }
+  };
+
+  const runCheck = async (refresh = false) => {
+    const seq = ++reqSeq;
+    state.loading = true;
+    state.error = '';
+    if (refresh) state.fixResults = null;
+    renderBody();
+    try {
+      const raw = await fetchDoctor({ refresh });
+      if (closed || seq !== reqSeq) return;
+      state.unsupported = false;
+      state.report = normalizeDoctorReport(raw);
+    } catch (err) {
+      if (closed || seq !== reqSeq) return;
+      const mapped = mapDoctorError(err);
+      if (mapped.code === 'unsupported') state.unsupported = true;
+      state.error = mapped.message;
+    } finally {
+      if (!closed && seq === reqSeq) {
+        state.loading = false;
+        renderBody();
+      }
+    }
+  };
+
+  const executeFix = async (actionIds, { confirmHighImpact = false, busyKey = '' } = {}) => {
+    if (state.fixingActionId) return;
+    state.fixingActionId = busyKey || (actionIds[0] || 'all_safe');
+    state.error = '';
+    renderBody();
+    try {
+      const resp = await runDoctorFix({ actionIds, confirmHighImpact });
+      if (closed) return;
+      if (resp && resp.report) {
+        state.report = normalizeDoctorReport(resp.report);
+      }
+      state.fixResults = Array.isArray(resp && resp.results) ? resp.results : null;
+      const okCnt = (state.fixResults || []).filter(r => r && r.ok).length;
+      if (okCnt > 0) showToast('已完成 ' + okCnt + ' 项安全自愈');
+    } catch (err) {
+      if (closed) return;
+      const mapped = mapDoctorError(err);
+      state.error = mapped.message;
+    } finally {
+      if (!closed) {
+        state.fixingActionId = '';
+        renderBody();
+      }
+    }
+  };
+
+  openModal({
+    title: '系统健康自检与自愈',
+    subtitle: '5 项核心链路体检 · 100% 脱敏诊断包',
+    cardClass: 'doctor-modal-card',
+    bodyHtml: '<div id="doctorModalBody" class="doc-modal-body"></div>',
+    footHtml: '<button type="button" class="btn-secondary" id="btnDoctorRefresh">重新检测</button>'
+      + '<button type="button" class="btn-primary" id="btnDoctorClose">关闭</button>',
+    onMount() {
+      bodyEl = $('doctorModalBody');
+      refreshBtn = $('btnDoctorRefresh');
+      const closeBtn = $('btnDoctorClose');
+      const prevClose = modalRoot._shareClose;
+      modalRoot._shareClose = () => {
+        closed = true;
+        if (typeof prevClose === 'function') prevClose();
+      };
+      if (refreshBtn) refreshBtn.onclick = () => runCheck(true);
+      if (closeBtn) closeBtn.onclick = closeModal;
+      if (bodyEl) {
+        bodyEl.onclick = async e => {
+          const btn = e.target.closest('[data-doc-act]');
+          if (!btn || btn.disabled) return;
+          const act = btn.dataset.docAct;
+          if (act === 'refresh') {
+            await runCheck(true);
+            return;
+          }
+          if (act === 'toggle-detail') {
+            const cid = btn.dataset.checkId || '';
+            if (!cid) return;
+            if (state.expandedIds.has(cid)) state.expandedIds.delete(cid);
+            else state.expandedIds.add(cid);
+            renderBody();
+            return;
+          }
+          if (act === 'fix-one') {
+            const actionId = btn.dataset.actionId || '';
+            const risk = btn.dataset.fixRisk || 'safe';
+            const label = btn.dataset.fixLabel || '执行修复';
+            if (!actionId) return;
+            if (risk === 'confirm') {
+              const ok = await openConfirmDialog({
+                title: '确认执行高影响自愈动作？',
+                message: '即将执行「' + label + '」（' + actionId + '）。此操作可能短暂中断本机 Web 守护进程或重建计划任务，不影响已打开的终端进程。确认继续？',
+                confirmText: '确认执行',
+                cancelText: '取消',
+                danger: true
+              });
+              if (!ok || closed) return;
+              await executeFix([actionId], { confirmHighImpact: true, busyKey: actionId });
+            } else {
+              await executeFix([actionId], { confirmHighImpact: false, busyKey: actionId });
+            }
+            return;
+          }
+          if (act === 'fix-all-safe') {
+            if (state.isTempWeb) {
+              const allowedIds = (state.report && Array.isArray(state.report.checks) ? state.report.checks : [])
+                .filter(c => c && c.fixable && c.status !== 'ok' && c.fix_risk !== 'confirm' && c.fix_action_id && isDoctorFixAllowedInMode(c.fix_action_id, { isTempWeb: true }))
+                .map(c => c.fix_action_id);
+              if (allowedIds.length === 0) {
+                showToast('临时公网网页模式下无可自动执行的安全修复项');
+                return;
+              }
+              await executeFix(allowedIds, { confirmHighImpact: false, busyKey: 'all_safe' });
+            } else {
+              await executeFix(['all_safe'], { confirmHighImpact: false, busyKey: 'all_safe' });
+            }
+            return;
+          }
+          if (act === 'copy-bundle') {
+            if (state.copyingBundle) return;
+            state.copyingBundle = true;
+            renderBody();
+            try {
+              const txt = await fetchDoctorBundle({ format: 'text' });
+              if (closed) return;
+              await copyText(String(txt || ''), '已复制脱敏诊断报告（已隐藏敏感信息）');
+            } catch (err) {
+              if (!closed) {
+                const mapped = mapDoctorError(err);
+                state.error = mapped.message;
+              }
+            } finally {
+              if (!closed) {
+                state.copyingBundle = false;
+                renderBody();
+              }
+            }
+          }
+        };
+      }
+      runCheck(Boolean(autoRefresh));
+    }
+  });
+}
+
+// --- W3-D: Wide Table Dynamic Scroll Shadows & #lightboxRoot Fullscreen Table Viewer ---
+
+function syncTableCardScrollShadow(card) {
+  if (!card) return;
+  const scrollEl = card.querySelector('.md-table-scroll');
+  if (!scrollEl) return;
+  const maxScroll = Math.max(0, scrollEl.scrollWidth - scrollEl.clientWidth);
+  const isOverflow = maxScroll > 4;
+  card.classList.toggle('is-overflow', isOverflow);
+  const expandBtn = card.querySelector('.md-table-expand-btn');
+  if (expandBtn) {
+    const colCnt = Number(card.dataset.tableCols || '0');
+    expandBtn.classList.toggle('is-auto-hidden', !(isOverflow || colCnt >= 4));
+  }
+  const left = scrollEl.scrollLeft;
+  card.classList.toggle('has-shadow-left', isOverflow && left > 2);
+  card.classList.toggle('has-shadow-right', isOverflow && left < maxScroll - 2);
+}
+
+function syncAllTableCards(root = chatMessages) {
+  if (!root || !root.querySelectorAll) return;
+  root.querySelectorAll('.md-table-card').forEach(card => {
+    const scrollEl = card.querySelector('.md-table-scroll');
+    if (scrollEl && !scrollEl.dataset.w3ScrollBound) {
+      scrollEl.dataset.w3ScrollBound = '1';
+      scrollEl.addEventListener('scroll', () => syncTableCardScrollShadow(card), { passive: true });
+    }
+    syncTableCardScrollShadow(card);
+  });
+}
+
+window.addEventListener('resize', () => {
+  syncAllTableCards(chatMessages);
+}, { passive: true });
+
+function downloadBlobFile(blob, filename) {
+  if (!blob) return;
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => { try { URL.revokeObjectURL(url); } catch {} }, 4000);
+}
+
+function openTableLightbox(cardEl, triggerEl = null) {
+  if (!cardEl) return;
+  const origTable = cardEl.querySelector('.md-table-scroll table');
+  if (!origTable) return;
+  const matrix = extractTableMatrixFromEl(origTable);
+  const rawMd = cardEl.dataset.tableMd || serializeTableMatrixToMarkdown(matrix.headers, matrix.rows);
+  const savedPrev = lightboxState.open ? lightboxPrevFocusEl : (triggerEl || document.activeElement);
+  closeLightbox({ restoreFocus: false });
+
+  lightboxPrevFocusEl = savedPrev;
+  lightboxState.open = true;
+  lightboxState.kind = 'table';
+
+  const rowCnt = matrix.rows.length;
+  const colCnt = matrix.headers.length;
+  let freezeCol1 = false;
+
+  lightboxRoot.innerHTML = ''
+    + '<button type="button" class="lb-close-top" id="lbCloseTop" title="关闭 (Esc)" aria-label="关闭宽表格全屏视图">×</button>'
+    + '<div class="lightbox-stage lb-table-stage" id="lbStage">'
+      + '<div class="lb-table-sheet" id="lbTableSheet"></div>'
+    + '</div>'
+    + '<div class="lightbox-bar" id="lbBar">'
+      + '<div class="lb-meta">'
+        + '<span class="lb-name">宽表格全屏视图</span>'
+        + '<span class="lb-dim tabular">' + rowCnt + ' 行 × ' + colCnt + ' 列</span>'
+      + '</div>'
+      + '<div class="lb-actions">'
+        + '<button type="button" class="lb-btn" id="lbTblFreeze" aria-pressed="false" title="冻结第一列方便横向对照">冻结首列</button>'
+        + '<button type="button" class="lb-btn" id="lbTblCopyMd">复制 Markdown</button>'
+        + '<button type="button" class="lb-btn" id="lbTblExportCsv">导出 CSV</button>'
+        + '<button type="button" class="lb-btn primary" id="btnCloseLightbox">关闭</button>'
+      + '</div>'
+    + '</div>';
+
+  const sheet = lightboxRoot.querySelector('#lbTableSheet');
+  if (sheet) {
+    const cloned = origTable.cloneNode(true);
+    cloned.querySelectorAll('mark.search-mark').forEach(mk => {
+      const txt = document.createTextNode(mk.textContent || '');
+      mk.replaceWith(txt);
+    });
+    cloned.normalize();
+    cloned.classList.add('lb-wide-table');
+    sheet.appendChild(cloned);
+  }
+
+  lightboxRoot.classList.remove('hidden');
+  bindLightboxFocusTrap();
+  lightboxRoot.setAttribute('aria-label', 'Markdown 宽表格全屏查看');
+
+  const stage = lightboxRoot.querySelector('#lbStage');
+  if (stage) {
+    stage.onclick = ev => {
+      if (ev.target === stage) closeLightbox();
+    };
+  }
+  lightboxRoot.querySelector('#lbCloseTop').onclick = () => closeLightbox();
+  lightboxRoot.querySelector('#btnCloseLightbox').onclick = () => closeLightbox();
+  const freezeBtn = lightboxRoot.querySelector('#lbTblFreeze');
+  if (freezeBtn && sheet) {
+    freezeBtn.onclick = () => {
+      freezeCol1 = !freezeCol1;
+      sheet.classList.toggle('is-freeze-col1', freezeCol1);
+      freezeBtn.classList.toggle('active', freezeCol1);
+      freezeBtn.setAttribute('aria-pressed', freezeCol1 ? 'true' : 'false');
+    };
+  }
+  const copyMdBtn = lightboxRoot.querySelector('#lbTblCopyMd');
+  if (copyMdBtn) {
+    copyMdBtn.onclick = () => copyText(rawMd, '已复制 Markdown 表格', copyMdBtn);
+  }
+  const exportCsvBtn = lightboxRoot.querySelector('#lbTblExportCsv');
+  if (exportCsvBtn) {
+    exportCsvBtn.onclick = () => {
+      const csv = '\uFEFF' + serializeTableMatrixToCsv(matrix.headers, matrix.rows);
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+      const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      downloadBlobFile(blob, 'iflyterm-table-' + ts + '.csv');
+      showToast('已导出 CSV 文件');
+    };
+  }
+}
+
+// --- W3-C: Controlled Multi-Model Roundtable UI ---
+
+let rtActionInFlight = false;
+let rtMentionMode = 'review';
+let rtMentionDismissedText = '';
+let rtOpenSeq = 0;
+
+function upsertRoundtableSummary(rt) {
+  if (!rt || !rt.roundtable_id) return;
+  const list = Array.isArray(store.roundtables) ? store.roundtables.slice() : [];
+  const idx = list.findIndex(x => x && x.roundtable_id === rt.roundtable_id);
+  if (idx >= 0) list[idx] = { ...list[idx], ...rt };
+  else list.unshift(rt);
+  store.roundtables = list.slice(0, 20);
+  renderSidebar();
+}
+
+function renderRoundtableStreamDom() {
+  const rt = store.activeRoundtable;
+  if (!rt || !rt.roundtable_id) return;
+  const isDark = isCurrentDocDark();
+  const html = renderRoundtableMessagesHtml(rt, { isDark });
+  const sig = 'rt|' + rt.roundtable_id + '|' + (rt.updated_at_ms || 0) + '|' + (isDark ? 'D' : 'L') + '|' + (rt.messages ? rt.messages.length : 0) + '|' + (rt.summary_card ? 'S' : 'N');
+  if (chatMessages.dataset.mode !== 'roundtable' || chatMessages.dataset.rtSig !== sig) {
+    const keepBottom = isNearBottom();
+    const prevTop = chatMessages.scrollTop;
+    chatMessages.innerHTML = html;
+    chatMessages.dataset.mode = 'roundtable';
+    chatMessages.dataset.rtSig = sig;
+    syncAllSequenceCards();
+    syncAllTableCards();
+    if (keepBottom) scrollToBottom();
+    else chatMessages.scrollTop = prevTop;
+  }
+}
+
+function renderRoundtableBars() {
+  const rt = store.activeRoundtable;
+  const active = Boolean(rt && rt.roundtable_id);
+  if (roundtableSeatBar) {
+    const seatHtml = active ? renderRoundtableSeatBarHtml(rt) : '';
+    roundtableSeatBar.innerHTML = seatHtml;
+    roundtableSeatBar.classList.toggle('hidden', !seatHtml);
+  }
+  if (roundtableSpeakingBar) {
+    const speakHtml = active ? renderRoundtableSpeakingBarHtml(rt) : '';
+    roundtableSpeakingBar.innerHTML = speakHtml;
+    roundtableSpeakingBar.classList.toggle('hidden', !speakHtml);
+  }
+  if (active) {
+    renderChatHeader();
+  }
+  syncTimerCountdownTicker();
+}
+
+async function openRoundtableView(roundtableId, initialRt = null) {
+  const id = String(roundtableId || '').trim();
+  if (!id) return;
+  const seq = ++rtOpenSeq;
+  exitPureTerminalMode();
+  closePopover();
+  if (initialRt && initialRt.roundtable_id === id) {
+    store.activeRoundtable = initialRt;
+  } else {
+    const found = (store.roundtables || []).find(r => r && r.roundtable_id === id) || { roundtable_id: id, topic: '正在加载圆桌…', seats: [], messages: [] };
+    store.activeRoundtable = found;
+  }
+  document.body.classList.add('mobile-chat-open');
+  renderSidebar();
+  renderChatHeader();
+  renderFooterMode();
+  renderRoundtableBars();
+  renderRoundtableStreamDom();
+  try {
+    const resp = await fetchRoundtableDetail(id);
+    if (seq !== rtOpenSeq || !store.activeRoundtable || store.activeRoundtable.roundtable_id !== id) return;
+    const rt = (resp && resp.roundtable) || resp;
+    if (rt && rt.roundtable_id) {
+      store.activeRoundtable = rt;
+      upsertRoundtableSummary(rt);
+      renderRoundtableBars();
+      renderRoundtableStreamDom();
+    }
+  } catch (err) {
+    if (seq === rtOpenSeq) showToast('加载圆桌详情失败：' + (err && err.message ? err.message : '请求失败'));
+  }
+}
+
+function exitRoundtableView({ skipRender = false } = {}) {
+  if (!store.activeRoundtable) return;
+  store.activeRoundtable = null;
+  delete chatMessages.dataset.rtSig;
+  if (roundtableSeatBar) {
+    roundtableSeatBar.innerHTML = '';
+    roundtableSeatBar.classList.add('hidden');
+  }
+  if (roundtableSpeakingBar) {
+    roundtableSpeakingBar.innerHTML = '';
+    roundtableSpeakingBar.classList.add('hidden');
+  }
+  if (!skipRender) {
+    renderSidebar();
+    renderChatHeader();
+    renderFooterMode();
+    renderMessages({ preserveScroll: false });
+  }
+}
+
+async function handleRoundtableAction(act, triggerEl = null) {
+  const rt = store.activeRoundtable;
+  if (!rt || !rt.roundtable_id) return;
+  const id = rt.roundtable_id;
+
+  if (act === 'exit') {
+    exitRoundtableView({ skipRender: false });
+    return;
+  }
+  if (act === 'mention-seat') {
+    const seatId = (triggerEl && triggerEl.dataset && triggerEl.dataset.seatId) || '';
+    const alias = (triggerEl && triggerEl.dataset && triggerEl.dataset.seatAlias) || '';
+    const seats = Array.isArray(rt.seats) ? rt.seats : [];
+    const seat = seats.find(s => s && ((seatId && s.seat_id === seatId) || (alias && (s.alias === alias || s.short_code === alias)))) || null;
+    if (seat) {
+      const label = seat.alias ? ('@' + seat.alias) : (seat.role_badge || seat.short_code || seat.seat_id);
+      const infoParts = [
+        label + (seat.host_handle ? ('@' + seat.host_handle) : ''),
+        seat.short_code ? ('短码 ' + seat.short_code) : '',
+        seat.provider ? ('引擎 ' + seat.provider) : '',
+        '已发言 ' + Number(seat.reply_count || 0) + ' 次',
+        seat.last_req_id ? ('单号 ' + seat.last_req_id) : ''
+      ].filter(Boolean);
+      showToast(infoParts.join(' · '));
+    } else if (alias) {
+      showToast(alias.startsWith('@') ? alias : ('@' + alias));
+    }
+    return;
+  }
+  if (act === 'adopt-summary') {
+    const draft = buildRoundtableAdoptDraft(rt);
+    if (!draft) {
+      showToast('暂无可采纳的圆桌共识摘要');
+      return;
+    }
+    exitRoundtableView({ skipRender: false });
+    if (composerInput) {
+      composerInput.value = draft;
+      autoGrowComposer();
+      updateComposerButtons();
+      composerInput.focus();
+      scheduleDraftSync();
+    }
+    showToast('已将圆桌共识填入输入框，确认后即可派发');
+    return;
+  }
+  if (rtActionInFlight) return;
+
+  if (act === 'next') {
+    rtActionInFlight = true;
+    try {
+      const resp = await advanceRoundtableNext(id);
+      const nextRt = (resp && resp.roundtable) || resp;
+      if (nextRt && nextRt.roundtable_id) {
+        store.activeRoundtable = nextRt;
+        upsertRoundtableSummary(nextRt);
+        renderRoundtableBars();
+        renderRoundtableStreamDom();
+      }
+      showToast('已进入下一轮互评');
+    } catch (err) {
+      showToast('推进下一轮失败：' + (err && err.message ? err.message : '请求失败'));
+    } finally {
+      rtActionInFlight = false;
+    }
+    return;
+  }
+  if (act === 'converge') {
+    rtActionInFlight = true;
+    try {
+      const resp = await convergeRoundtable(id);
+      const nextRt = (resp && resp.roundtable) || resp;
+      if (nextRt && nextRt.roundtable_id) {
+        store.activeRoundtable = nextRt;
+        upsertRoundtableSummary(nextRt);
+        renderRoundtableBars();
+        renderRoundtableStreamDom();
+      }
+      showToast('已生成圆桌共识与分歧摘要卡');
+    } catch (err) {
+      showToast('总结共识失败：' + (err && err.message ? err.message : '请求失败'));
+    } finally {
+      rtActionInFlight = false;
+    }
+    return;
+  }
+  if (act === 'stop') {
+    rtActionInFlight = true;
+    try {
+      const resp = await stopRoundtable(id, { sendCtrlC: false });
+      const nextRt = (resp && resp.roundtable) || resp;
+      if (nextRt && nextRt.roundtable_id) {
+        store.activeRoundtable = nextRt;
+        upsertRoundtableSummary(nextRt);
+        renderRoundtableBars();
+        renderRoundtableStreamDom();
+      }
+      showToast('已急停全员并清理未发送的排队扇出');
+    } catch (err) {
+      showToast('暂停失败：' + (err && err.message ? err.message : '请求失败'));
+    } finally {
+      rtActionInFlight = false;
+    }
+  }
+}
+
+if (roundtableSeatBar) {
+  roundtableSeatBar.onclick = async e => {
+    const btn = e.target.closest('[data-rt-act]');
+    if (!btn) return;
+    await handleRoundtableAction(btn.dataset.rtAct, btn);
+  };
+}
+if (roundtableSpeakingBar) {
+  roundtableSpeakingBar.onclick = async e => {
+    const btn = e.target.closest('[data-rt-act]');
+    if (!btn) return;
+    await handleRoundtableAction(btn.dataset.rtAct, btn);
+  };
+}
+
+function updateRoundtableMentionHint() {
+  if (!roundtableMentionHint) return;
+  if (!store.roundtablesSupported || store.activeRoundtable) {
+    roundtableMentionHint.classList.add('hidden');
+    roundtableMentionHint.innerHTML = '';
+    return;
+  }
+  const text = String(composerInput ? composerInput.value : '');
+  if (rtMentionDismissedText && rtMentionDismissedText === text) {
+    return;
+  }
+  const cands = extractRoundtableMentionCandidates(text, store);
+  if (cands.length < 2) {
+    roundtableMentionHint.classList.add('hidden');
+    roundtableMentionHint.innerHTML = '';
+    rtMentionDismissedText = '';
+    return;
+  }
+  const names = cands.map(c => c.selector).join(' · ');
+  roundtableMentionHint.innerHTML = '<div class="rt-mention-inner">'
+    + '<span class="rt-mention-msg">' + W3_SVG_ROUNDTABLE
+    + '<span>检测到 <strong>' + cands.length + '</strong> 位协作者（' + escapeHtml(names) + '），可开启受控圆桌讨论（最多 2 轮）</span></span>'
+    + '<div class="rt-mention-actions">'
+    + '<button type="button" class="mini-btn' + (rtMentionMode === 'review' ? ' active' : '') + '" data-rt-hint="mode-review">只读评审</button>'
+    + '<button type="button" class="mini-btn' + (rtMentionMode === 'brainstorm' ? ' active' : '') + '" data-rt-hint="mode-brainstorm">头脑风暴</button>'
+    + '<button type="button" class="btn-primary sm" data-rt-hint="launch">发起圆桌</button>'
+    + '<button type="button" class="mini-btn" data-rt-hint="dismiss" aria-label="忽略提示">×</button>'
+    + '</div></div>';
+  roundtableMentionHint.classList.remove('hidden');
+}
+
+if (roundtableMentionHint) {
+  roundtableMentionHint.onclick = async e => {
+    const btn = e.target.closest('[data-rt-hint]');
+    if (!btn) return;
+    const act = btn.dataset.rtHint;
+    if (act === 'mode-review') {
+      rtMentionMode = 'review';
+      updateRoundtableMentionHint();
+      return;
+    }
+    if (act === 'mode-brainstorm') {
+      rtMentionMode = 'brainstorm';
+      updateRoundtableMentionHint();
+      return;
+    }
+    if (act === 'dismiss') {
+      rtMentionDismissedText = String(composerInput ? composerInput.value : '');
+      roundtableMentionHint.classList.add('hidden');
+      return;
+    }
+    if (act === 'launch') {
+      const rawText = String(composerInput ? composerInput.value : '').trim();
+      const cands = extractRoundtableMentionCandidates(rawText, store);
+      const check = validateRoundtableDraft({
+        topic: rawText,
+        selectors: cands.map(c => c.selector),
+        maxRounds: 2,
+        mode: rtMentionMode
+      });
+      if (!check.ok) {
+        showToast(check.error);
+        return;
+      }
+      btn.disabled = true;
+      try {
+        const resp = await createRoundtable(check.payload);
+        const rt = (resp && resp.roundtable) || resp;
+        clearDraftLocallyAndRemote(rawText);
+        roundtableMentionHint.classList.add('hidden');
+        if (rt && rt.roundtable_id) {
+          upsertRoundtableSummary(rt);
+          await openRoundtableView(rt.roundtable_id, rt);
+          showToast('已发起多声部受控圆桌讨论');
+        }
+      } catch (err) {
+        btn.disabled = false;
+        showToast('发起圆桌失败：' + (err && err.message ? err.message : '请求失败'));
+      }
+    }
+  };
+}
+
+function handleRoundtableUpdatedEvent(frame) {
+  const id = String((frame && frame.roundtable_id) || '').trim();
+  if (!id) return;
+  const existing = (store.roundtables || []).find(r => r && r.roundtable_id === id);
+  if (existing) {
+    if (frame.status) existing.status = frame.status;
+    if (frame.current_round !== undefined) existing.current_round = Number(frame.current_round);
+    if (Array.isArray(frame.seats)) existing.seats = frame.seats;
+    renderSidebar();
+  }
+  if (store.activeRoundtable && store.activeRoundtable.roundtable_id === id) {
+    fetchRoundtableDetail(id).then(resp => {
+      const rt = (resp && resp.roundtable) || resp;
+      if (rt && rt.roundtable_id && store.activeRoundtable && store.activeRoundtable.roundtable_id === id) {
+        store.activeRoundtable = rt;
+        upsertRoundtableSummary(rt);
+        renderRoundtableBars();
+        renderRoundtableStreamDom();
+      }
+    }).catch(() => {});
+  }
+}
+
+// --- W3-D: Federation M3.5 One-Time action_hash Approval Tickets ---
+
+async function refreshFedApprovals() {
+  if (!store.fed || !store.fed.approvalsSupported) return;
+  const hasFedActivity = (Array.isArray(store.fed.hosts) && store.fed.hosts.length > 0) || Boolean(store.active && store.active.activeFedTurn);
+  if (!hasFedActivity) return;
+  try {
+    const resp = await fetchFedApprovals();
+    const list = Array.isArray(resp && resp.approvals) ? resp.approvals : (Array.isArray(resp) ? resp : []);
+    store.fed.approvals = list;
+    const validIds = new Set(list.map(a => a && a.approval_id ? String(a.approval_id) : '').filter(Boolean));
+    for (const oldId of Array.from(store.fed.approvalFeedbackById.keys())) {
+      if (!validIds.has(oldId)) store.fed.approvalFeedbackById.delete(oldId);
+    }
+    for (const oldId of Array.from(store.fed.approvalExpandedCmdIds.values())) {
+      if (!validIds.has(oldId)) store.fed.approvalExpandedCmdIds.delete(oldId);
+    }
+    renderFedInlineSlot();
+    syncTimerCountdownTicker();
+  } catch (err) {
+    if (err && err.status === 404) {
+      store.fed.approvalsSupported = false;
+    }
+  }
+}
+
+async function handleFedApprovalAction(btn) {
+  const act = btn.dataset.fedApAct || '';
+  const id = btn.dataset.approvalId || '';
+  const expectedActionHash = btn.dataset.actionHash || '';
+  if (!id) return;
+
+  if (act === 'toggle-cmd') {
+    if (store.fed.approvalExpandedCmdIds.has(id)) store.fed.approvalExpandedCmdIds.delete(id);
+    else store.fed.approvalExpandedCmdIds.add(id);
+    renderFedInlineSlot();
+    return;
+  }
+  if (act !== 'approve' && act !== 'deny') return;
+  if (store.fed.approvalDecidingIds.has(id)) return;
+
+  store.fed.approvalDecidingIds.add(id);
+  store.fed.approvalFeedbackById.delete(id);
+  renderFedInlineSlot();
+
+  try {
+    await decideFedApproval({ approvalId: id, decision: act, expectedActionHash });
+    store.fed.approvalFeedbackById.set(id, {
+      kind: act === 'approve' ? 'approved' : 'denied',
+      message: act === 'approve'
+        ? '已签发一次性票据（120s 有效），等待远端重试完全一致命令'
+        : '已拒绝本次跨机命令执行'
+    });
+    renderFedInlineSlot();
+    if (act === 'deny') {
+      setTimeout(() => {
+        store.fed.approvals = (store.fed.approvals || []).filter(a => a && a.approval_id !== id);
+        renderFedInlineSlot();
+      }, 2000);
+    }
+  } catch (err) {
+    const mapped = mapFedApprovalDecideError(err);
+    store.fed.approvalFeedbackById.set(id, {
+      kind: 'error',
+      isLoopbackBlocked: mapped.isLoopbackBlocked,
+      message: mapped.message
+    });
+    renderFedInlineSlot();
+  } finally {
+    store.fed.approvalDecidingIds.delete(id);
+    renderFedInlineSlot();
+  }
+}
+
+// Gentle Wave 3 poll piggybacked onto existing refreshConversationsList (no extra timer, 404-safe).
+let w3LastBgPollAt = 0;
+function pollWave3BackgroundPanels({ tabsOnly = false } = {}) {
+  if (document.hidden || remoteWebState.expired401) return;
+  const now = Date.now();
+  if (tabsOnly && now - w3LastBgPollAt < 8000 && !store.activeRoundtable) return;
+  w3LastBgPollAt = now;
+
+  if (store.roundtablesSupported) {
+    fetchRoundtables({ active: true, limit: 20 }).then(resp => {
+      const list = Array.isArray(resp && resp.roundtables) ? resp.roundtables : [];
+      const prevSig = JSON.stringify((store.roundtables || []).map(r => [r.roundtable_id, r.status, r.current_round, r.updated_at_ms]));
+      const nextSig = JSON.stringify(list.map(r => [r.roundtable_id, r.status, r.current_round, r.updated_at_ms]));
+      if (prevSig !== nextSig) {
+        store.roundtables = list;
+        renderSidebar();
+      }
+      if (store.activeRoundtable && store.activeRoundtable.roundtable_id && String(store.activeRoundtable.status || '').toUpperCase() === 'RUNNING') {
+        const curId = store.activeRoundtable.roundtable_id;
+        fetchRoundtableDetail(curId).then(detailResp => {
+          const rt = (detailResp && detailResp.roundtable) || detailResp;
+          if (rt && rt.roundtable_id && store.activeRoundtable && store.activeRoundtable.roundtable_id === curId) {
+            store.activeRoundtable = rt;
+            renderRoundtableBars();
+            renderRoundtableStreamDom();
+          }
+        }).catch(() => {});
+      }
+    }).catch(err => {
+      if (err && err.status === 404) store.roundtablesSupported = false;
+    });
+  }
+
+  refreshFedApprovals();
 }

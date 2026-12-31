@@ -551,6 +551,10 @@ export function createInitialStore() {
     recentLaunches: readJsonLS(LS_RECENT_LAUNCH, []),
     rolePresets: null,
     roleFilter: '',
+    statusFilter: '', // '' | 'needs_review' | 'running' | 'error'
+    roundtables: [],
+    activeRoundtable: null,
+    roundtablesSupported: true,
 
     globalSearch: {
       query: '',
@@ -640,7 +644,12 @@ export function createInitialStore() {
       loadedAt: 0,
       remoteSessionsCache: new Map(), // handle -> { at, transport, sessions, error }
       recentJobs: [], // recent outbound cross-host async jobs
-      inlineAlert: null // { tone, code, ruleId, title, detail, actions, retryPayload }
+      inlineAlert: null, // { tone, code, ruleId, title, detail, actions, retryPayload }
+      approvals: [], // M3.5 pending one-time action_hash approval tickets
+      approvalsSupported: true,
+      approvalDecidingIds: new Set(),
+      approvalFeedbackById: new Map(),
+      approvalExpandedCmdIds: new Set()
     }
   };
 }

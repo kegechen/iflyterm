@@ -4,6 +4,7 @@
 
 import { escapeHtml, formatRelativeTime, shortConvId } from './markdown.js';
 import { formatClockWithSeconds } from './components.js';
+import { renderFedApprovalsHtml } from './wave3_panels.js';
 import {
   fetchFedHosts,
   renameFedHostAlias,
@@ -515,6 +516,14 @@ export function renderFedInlineSlotHtml(store) {
   const fed = store && store.fed;
   if (!fed) return '';
   let html = '';
+
+  if (Array.isArray(fed.approvals) && fed.approvals.length > 0) {
+    html += renderFedApprovalsHtml(fed.approvals, {
+      decidingIds: fed.approvalDecidingIds,
+      feedbackById: fed.approvalFeedbackById,
+      expandedCmdIds: fed.approvalExpandedCmdIds
+    });
+  }
 
   if (fed.inlineAlert) {
     const al = fed.inlineAlert;
