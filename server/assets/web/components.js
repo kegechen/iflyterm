@@ -313,7 +313,34 @@ export function renderTeamPillHtml(team, aliasByConvId = null) {
     + escapeHtml(first || ('×' + team.member_count)) + escapeHtml(extra) + '</span>';
 }
 
-export const ROLE_COLORS = ['amber', 'indigo', 'emerald', 'sky', 'slate'];
+export const ROLE_COLORS = [
+  'coral',
+  'amber',
+  'sage',
+  'emerald',
+  'teal',
+  'sky',
+  'indigo',
+  'violet',
+  'plum',
+  'rose',
+  'stone',
+  'slate'
+];
+export const ROLE_COLOR_LABELS = {
+  coral: '陶土橙',
+  amber: '暖琥珀',
+  sage: '鼠尾草',
+  emerald: '青玉绿',
+  teal: '松雾青',
+  sky: '晴雾蓝',
+  indigo: '雾靛蓝',
+  violet: '薰衣草',
+  plum: '烟紫梅',
+  rose: '干枯玫瑰',
+  stone: '暖沙棕',
+  slate: '冷岩灰'
+};
 const ROLE_COLOR_SET = new Set(ROLE_COLORS);
 
 export function normalizeRoleColor(color) {
@@ -382,7 +409,7 @@ export function renderAliasPillHtml(alias, { clickable = true, extraClass = '' }
     + '<span class="alias-pill-text">' + escapeHtml(label) + '</span></span>';
 }
 
-export function renderRoleFilterBarHtml(store) {
+export function collectRoleFilterEntries(store) {
   const entries = new Map();
   const seenConv = new Set();
   const collect = item => {
@@ -401,6 +428,7 @@ export function renderRoleFilterBarHtml(store) {
       entries.set(key, {
         key,
         badge: roleBadgeText(item.role),
+        name: String(item.role.name || '').trim(),
         color: normalizeRoleColor(item.role.color),
         count: 1
       });
@@ -412,17 +440,89 @@ export function renderRoleFilterBarHtml(store) {
     if (store.hiddenHistory && store.hiddenHistory.has(c.conversation_id)) continue;
     collect(c);
   }
-  if (entries.size === 0) return '';
-  const activeKey = entries.has(store.roleFilter) ? store.roleFilter : '';
-  let html = '<div class="role-filter-inner">';
-  html += '<button type="button" class="role-filter-chip' + (!activeKey ? ' active' : '') + '" data-role-filter="">全部</button>';
-  for (const ent of entries.values()) {
+  const list = Array.from(entries.values());
+  list.sort((a, b) => b.count - a.count);
+  return list;
+}
+
+export function renderRoleFilterAllChipHtml({ active = false } = {}) {
+  return '<button type="button" class="role-filter-chip role-filter-all' + (active ? ' active' : '')
+    + '" data-role-filter="" aria-pressed="' + (active ? 'true' : 'false') + '" title="显示全部会话">全部</button>';
+}
+
+export function renderRoleFilterChipHtml(ent, { active = false } = {}) {
+  const fullLabel = (ent.name && ent.name !== ent.badge)
+    ? (ent.badge + ' · ' + ent.name)
+    : ent.badge;
+  const tip = fullLabel + '（' + ent.count + ' 个会话）';
+  return '<button type="button" class="role-filter-chip role-filter-item role-color-' + ent.color + (active ? ' active' : '')
+    + '" data-role-filter="' + escapeHtml(ent.key)
+    + '" aria-pressed="' + (active ? 'true' : 'false')
+    + '" title="' + escapeHtml(tip) + '">'
+    + '<span class="role-filter-dot" aria-hidden="true"></span>'
+    + '<span class="role-filter-label">' + escapeHtml(ent.badge) + '</span>'
+    + '<span class="role-filter-cnt">' + ent.count + '</span>'
+    + '</button>';
+}
+
+export function renderRoleFilterMoreBtnHtml(overflowCount, { expanded = false } = {}) {
+  const n = Math.max(0, Number(overflowCount || 0));
+  if (n <= 0) return '';
+  const arrow = expanded ? '▴' : '▾';
+  const label = '展开其余 ' + n + ' 个角色筛选';
+  return '<button type="button" class="role-filter-more' + (expanded ? ' open' : '')
+    + '" data-role-more="1" aria-haspopup="true" aria-expanded="' + (expanded ? 'true' : 'false')
+    + '" aria-label="' + escapeHtml(label)
+    + '" title="' + escapeHtml('查看全部角色筛选（已折叠 ' + n + ' 项）') + '">'
+    + '<span class="role-filter-more-cnt">+' + n + '</span>'
+    + '<span class="role-filter-more-arrow" aria-hidden="true">' + arrow + '</span>'
+    + '</button>';
+}
+
+export function renderRoleFilterPopoverHtml(entries, { activeKey = '', overflowCount = 0 } = {}) {
+  const list = Array.isArray(entries) ? entries : [];
+  if (list.length === 0) return '';
+  const hasFilter = Boolean(activeKey);
+  const metaText = overflowCount > 0
+    ? ('全部角色（' + list.length + ' · 折叠 ' + overflowCount + '）')
+    : ('全部角色（' + list.length + '）');
+  let html = '<div class="role-popover-head">'
+    + '<span class="role-popover-title">' + escapeHtml(metaText) + '</span>'
+    + '<button type="button" class="role-popover-clear" data-role-pop-clear="1"' + (hasFilter ? '' : ' disabled') + '>清除筛选</button>'
+    + '</div>';
+  html += '<div class="role-popover-grid" role="group" aria-label="全部角色筛选">';
+  for (const ent of list) {
     const isAct = activeKey === ent.key;
-    html += '<button type="button" class="role-filter-chip role-color-' + ent.color + (isAct ? ' active' : '') + '" data-role-filter="' + escapeHtml(ent.key) + '">'
+    const fullLabel = (ent.name && ent.name !== ent.badge)
+      ? (ent.badge + ' · ' + ent.name)
+      : ent.badge;
+    const tip = fullLabel + '（' + ent.count + ' 个会话）';
+    html += '<button type="button" class="role-popover-item role-color-' + ent.color + (isAct ? ' active' : '')
+      + '" data-role-pop-filter="' + escapeHtml(ent.key)
+      + '" aria-pressed="' + (isAct ? 'true' : 'false')
+      + '" title="' + escapeHtml(tip) + '">'
       + '<span class="role-filter-dot" aria-hidden="true"></span>'
-      + '<span class="role-filter-label">' + escapeHtml(ent.badge) + '</span>'
+      + '<span class="role-popover-name">' + escapeHtml(ent.badge) + '</span>'
       + '<span class="role-filter-cnt">' + ent.count + '</span>'
       + '</button>';
+  }
+  html += '</div>';
+  return html;
+}
+
+export function renderRoleFilterBarHtml(store, { visibleEntries = null, overflowCount = 0, expanded = false, chipMaxWidth = 0 } = {}) {
+  const allEntries = collectRoleFilterEntries(store);
+  if (allEntries.length === 0) return '';
+  const activeKey = allEntries.some(e => e.key === store.roleFilter) ? store.roleFilter : '';
+  const shown = Array.isArray(visibleEntries) ? visibleEntries : allEntries;
+  const styleAttr = chipMaxWidth > 0 ? (' style="--role-chip-max-w:' + Math.round(chipMaxWidth) + 'px"') : '';
+  let html = '<div class="role-filter-inner"' + styleAttr + '>';
+  html += renderRoleFilterAllChipHtml({ active: !activeKey });
+  for (const ent of shown) {
+    html += renderRoleFilterChipHtml(ent, { active: activeKey === ent.key });
+  }
+  if (overflowCount > 0) {
+    html += renderRoleFilterMoreBtnHtml(overflowCount, { expanded });
   }
   html += '</div>';
   return html;

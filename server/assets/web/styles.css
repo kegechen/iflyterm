@@ -348,20 +348,21 @@ input[type="search"]::-webkit-search-decoration {
 }
 .search-clear:hover { color: var(--text-primary); }
 
-/* Role Filter Chip Bar (shown on demand below search bar when any session has a role) */
+/* Role Filter Chip Bar (strict single-line dynamic measurement + overflow "+N ▾" popover) */
 .role-filter-bar {
-  padding: 0 12px 8px;
+  padding: 0 10px 6px;
   flex-shrink: 0;
 }
 .role-filter-inner {
   display: flex;
   align-items: center;
+  flex-wrap: nowrap;
   gap: 5px;
-  overflow-x: auto;
-  scrollbar-width: none;
-  padding-bottom: 1px;
+  width: 100%;
+  overflow: hidden;
+  padding: 2px;
+  margin: -2px 0 0;
 }
-.role-filter-inner::-webkit-scrollbar { display: none; }
 .role-filter-chip {
   display: inline-flex;
   align-items: center;
@@ -376,8 +377,12 @@ input[type="search"]::-webkit-search-decoration {
   font-weight: 600;
   white-space: nowrap;
   flex-shrink: 0;
+  min-width: 0;
   cursor: pointer;
   transition: background 0.14s, border-color 0.14s, color 0.14s;
+}
+.role-filter-chip.role-filter-item {
+  max-width: var(--role-chip-max-w, 116px);
 }
 .role-filter-chip:hover {
   border-color: var(--accent-blue-text);
@@ -396,87 +401,323 @@ input[type="search"]::-webkit-search-decoration {
   flex-shrink: 0;
 }
 .role-filter-label {
-  max-width: 84px;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .role-filter-cnt {
   font-size: 10.5px;
-  opacity: 0.8;
+  opacity: 0.82;
+  flex-shrink: 0;
   font-variant-numeric: tabular-nums;
 }
-
-/* Session Role 5-color palette (fixed whitelist: amber/indigo/emerald/sky/slate) */
-.role-color-amber {
-  --role-fg: #B45309;
-  --role-bg: rgba(245, 158, 11, 0.13);
-  --role-border: rgba(217, 119, 6, 0.38);
-  --role-dot: #D97706;
-  --role-bg-hover: rgba(245, 158, 11, 0.22);
+.role-filter-more {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  height: 24px;
+  padding: 0 8px;
+  margin-left: auto;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: background 0.14s, border-color 0.14s, color 0.14s;
 }
-.role-color-indigo {
-  --role-fg: #4338CA;
-  --role-bg: rgba(99, 102, 241, 0.12);
-  --role-border: rgba(99, 102, 241, 0.36);
-  --role-dot: #4F46E5;
-  --role-bg-hover: rgba(99, 102, 241, 0.20);
+.role-filter-more:hover {
+  border-color: var(--accent-blue-text);
+  color: var(--text-primary);
+}
+.role-filter-more.open {
+  background: var(--bg-option-selected);
+  border-color: var(--accent-blue-text);
+  color: var(--accent-blue-text);
+}
+.role-filter-more:focus-visible,
+.role-filter-chip:focus-visible {
+  outline: 2px solid var(--accent-blue-text);
+  outline-offset: 1px;
+}
+.role-filter-more-arrow {
+  font-size: 10px;
+  line-height: 1;
+}
+
+/* Role Filter Overflow Popover */
+.popover-menu.role-filter-popover {
+  width: min(272px, calc(100vw - 20px));
+  min-width: 240px;
+  max-width: min(280px, calc(100vw - 20px));
+  max-height: min(280px, calc(100vh - 20px));
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  overflow: hidden;
+}
+.role-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px 6px;
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+.role-popover-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.role-popover-clear {
+  border: none;
+  background: transparent;
+  color: var(--accent-blue-text);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s, opacity 0.12s;
+}
+.role-popover-clear:hover:not(:disabled) {
+  background: var(--bg-option-selected);
+}
+.role-popover-clear:disabled {
+  color: var(--text-muted);
+  opacity: 0.55;
+  cursor: default;
+}
+.role-popover-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  overflow-y: auto;
+  min-height: 0;
+  padding: 4px;
+}
+.role-popover-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-height: 28px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--role-border, var(--border-subtle));
+  background: var(--role-bg, var(--bg-input));
+  color: var(--role-fg, var(--text-primary));
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+.role-popover-item:focus-visible {
+  outline: 2px solid var(--accent-blue-text);
+  outline-offset: 1px;
+}
+.role-popover-item:hover {
+  background: var(--role-bg-hover, var(--bg-card-hover));
+  border-color: var(--role-fg, var(--accent-blue-text));
+}
+.role-popover-item.active {
+  color: #FFFFFF;
+  background: var(--role-dot, var(--accent-blue));
+  border-color: var(--role-dot, var(--accent-blue));
+}
+[data-theme="dark"] .role-popover-item.active {
+  color: #0F172A;
+}
+.role-popover-name {
+  white-space: normal;
+  word-break: break-word;
+}
+
+/* Session Role 12-color low-saturation Morandi palette (Light: 11% bg / 30% border; Dark: 17% bg / 36% border) */
+.role-color-coral {
+  --role-fg: #9E4B35;
+  --role-bg: rgba(196, 107, 82, 0.11);
+  --role-border: rgba(196, 107, 82, 0.30);
+  --role-dot: #C46B52;
+  --role-bg-hover: rgba(196, 107, 82, 0.19);
+}
+.role-color-amber {
+  --role-fg: #9A5B13;
+  --role-bg: rgba(194, 125, 46, 0.11);
+  --role-border: rgba(194, 125, 46, 0.30);
+  --role-dot: #C27D2E;
+  --role-bg-hover: rgba(194, 125, 46, 0.19);
+}
+.role-color-sage {
+  --role-fg: #4A6B3E;
+  --role-bg: rgba(106, 140, 93, 0.11);
+  --role-border: rgba(106, 140, 93, 0.30);
+  --role-dot: #6A8C5D;
+  --role-bg-hover: rgba(106, 140, 93, 0.19);
 }
 .role-color-emerald {
-  --role-fg: #047857;
-  --role-bg: rgba(16, 185, 129, 0.12);
-  --role-border: rgba(5, 150, 105, 0.36);
-  --role-dot: #059669;
-  --role-bg-hover: rgba(16, 185, 129, 0.20);
+  --role-fg: #1F6F58;
+  --role-bg: rgba(52, 140, 114, 0.11);
+  --role-border: rgba(52, 140, 114, 0.30);
+  --role-dot: #348C72;
+  --role-bg-hover: rgba(52, 140, 114, 0.19);
+}
+.role-color-teal {
+  --role-fg: #1C6B72;
+  --role-bg: rgba(55, 139, 147, 0.11);
+  --role-border: rgba(55, 139, 147, 0.30);
+  --role-dot: #378B93;
+  --role-bg-hover: rgba(55, 139, 147, 0.19);
 }
 .role-color-sky {
-  --role-fg: #0369A1;
-  --role-bg: rgba(14, 165, 233, 0.12);
-  --role-border: rgba(2, 132, 199, 0.36);
-  --role-dot: #0284C7;
-  --role-bg-hover: rgba(14, 165, 233, 0.20);
+  --role-fg: #1D6485;
+  --role-bg: rgba(58, 132, 166, 0.11);
+  --role-border: rgba(58, 132, 166, 0.30);
+  --role-dot: #3A84A6;
+  --role-bg-hover: rgba(58, 132, 166, 0.19);
+}
+.role-color-indigo {
+  --role-fg: #464B9E;
+  --role-bg: rgba(99, 104, 184, 0.11);
+  --role-border: rgba(99, 104, 184, 0.30);
+  --role-dot: #6368B8;
+  --role-bg-hover: rgba(99, 104, 184, 0.19);
+}
+.role-color-violet {
+  --role-fg: #5E4B9A;
+  --role-bg: rgba(126, 107, 192, 0.11);
+  --role-border: rgba(126, 107, 192, 0.30);
+  --role-dot: #7E6BC0;
+  --role-bg-hover: rgba(126, 107, 192, 0.19);
+}
+.role-color-plum {
+  --role-fg: #7B4479;
+  --role-bg: rgba(158, 100, 156, 0.11);
+  --role-border: rgba(158, 100, 156, 0.30);
+  --role-dot: #9E649C;
+  --role-bg-hover: rgba(158, 100, 156, 0.19);
+}
+.role-color-rose {
+  --role-fg: #9B445A;
+  --role-bg: rgba(190, 101, 123, 0.11);
+  --role-border: rgba(190, 101, 123, 0.30);
+  --role-dot: #BE657B;
+  --role-bg-hover: rgba(190, 101, 123, 0.19);
+}
+.role-color-stone {
+  --role-fg: #6E5D4F;
+  --role-bg: rgba(143, 124, 108, 0.11);
+  --role-border: rgba(143, 124, 108, 0.30);
+  --role-dot: #8F7C6C;
+  --role-bg-hover: rgba(143, 124, 108, 0.19);
 }
 .role-color-slate {
-  --role-fg: #334155;
-  --role-bg: rgba(100, 116, 139, 0.12);
-  --role-border: rgba(100, 116, 139, 0.36);
-  --role-dot: #475569;
-  --role-bg-hover: rgba(100, 116, 139, 0.20);
+  --role-fg: #465569;
+  --role-bg: rgba(100, 116, 139, 0.11);
+  --role-border: rgba(100, 116, 139, 0.30);
+  --role-dot: #64748B;
+  --role-bg-hover: rgba(100, 116, 139, 0.19);
+}
+
+[data-theme="dark"] .role-color-coral {
+  --role-fg: #E6A593;
+  --role-bg: rgba(210, 133, 112, 0.17);
+  --role-border: rgba(210, 133, 112, 0.36);
+  --role-dot: #D28570;
+  --role-bg-hover: rgba(210, 133, 112, 0.26);
 }
 [data-theme="dark"] .role-color-amber {
-  --role-fg: #FCD34D;
-  --role-bg: rgba(245, 158, 11, 0.18);
-  --role-border: rgba(251, 191, 36, 0.44);
-  --role-dot: #FBBF24;
-  --role-bg-hover: rgba(245, 158, 11, 0.28);
+  --role-fg: #E5B97A;
+  --role-bg: rgba(212, 155, 75, 0.17);
+  --role-border: rgba(212, 155, 75, 0.36);
+  --role-dot: #D49B4B;
+  --role-bg-hover: rgba(212, 155, 75, 0.26);
 }
-[data-theme="dark"] .role-color-indigo {
-  --role-fg: #A5B4FC;
-  --role-bg: rgba(129, 140, 248, 0.18);
-  --role-border: rgba(129, 140, 248, 0.44);
-  --role-dot: #818CF8;
-  --role-bg-hover: rgba(129, 140, 248, 0.28);
+[data-theme="dark"] .role-color-sage {
+  --role-fg: #A9C89D;
+  --role-bg: rgba(133, 173, 118, 0.17);
+  --role-border: rgba(133, 173, 118, 0.36);
+  --role-dot: #85AD76;
+  --role-bg-hover: rgba(133, 173, 118, 0.26);
 }
 [data-theme="dark"] .role-color-emerald {
-  --role-fg: #6EE7B7;
-  --role-bg: rgba(16, 185, 129, 0.18);
-  --role-border: rgba(52, 211, 153, 0.44);
-  --role-dot: #34D399;
-  --role-bg-hover: rgba(16, 185, 129, 0.28);
+  --role-fg: #88CDB8;
+  --role-bg: rgba(91, 180, 154, 0.17);
+  --role-border: rgba(91, 180, 154, 0.36);
+  --role-dot: #5BB49A;
+  --role-bg-hover: rgba(91, 180, 154, 0.26);
+}
+[data-theme="dark"] .role-color-teal {
+  --role-fg: #85CCD2;
+  --role-bg: rgba(89, 176, 184, 0.17);
+  --role-border: rgba(89, 176, 184, 0.36);
+  --role-dot: #59B0B8;
+  --role-bg-hover: rgba(89, 176, 184, 0.26);
 }
 [data-theme="dark"] .role-color-sky {
-  --role-fg: #7DD3FC;
-  --role-bg: rgba(56, 189, 248, 0.18);
-  --role-border: rgba(56, 189, 248, 0.44);
-  --role-dot: #38BDF8;
-  --role-bg-hover: rgba(56, 189, 248, 0.28);
+  --role-fg: #8CC8E3;
+  --role-bg: rgba(95, 168, 202, 0.17);
+  --role-border: rgba(95, 168, 202, 0.36);
+  --role-dot: #5FA8CA;
+  --role-bg-hover: rgba(95, 168, 202, 0.26);
+}
+[data-theme="dark"] .role-color-indigo {
+  --role-fg: #B2B7EE;
+  --role-bg: rgba(138, 144, 220, 0.17);
+  --role-border: rgba(138, 144, 220, 0.36);
+  --role-dot: #8A90DC;
+  --role-bg-hover: rgba(138, 144, 220, 0.26);
+}
+[data-theme="dark"] .role-color-violet {
+  --role-fg: #C3B5EC;
+  --role-bg: rgba(158, 142, 219, 0.17);
+  --role-border: rgba(158, 142, 219, 0.36);
+  --role-dot: #9E8EDB;
+  --role-bg-hover: rgba(158, 142, 219, 0.26);
+}
+[data-theme="dark"] .role-color-plum {
+  --role-fg: #D4A3D2;
+  --role-bg: rgba(185, 128, 183, 0.17);
+  --role-border: rgba(185, 128, 183, 0.36);
+  --role-dot: #B980B7;
+  --role-bg-hover: rgba(185, 128, 183, 0.26);
+}
+[data-theme="dark"] .role-color-rose {
+  --role-fg: #E4A3B4;
+  --role-bg: rgba(207, 128, 149, 0.17);
+  --role-border: rgba(207, 128, 149, 0.36);
+  --role-dot: #CF8095;
+  --role-bg-hover: rgba(207, 128, 149, 0.26);
+}
+[data-theme="dark"] .role-color-stone {
+  --role-fg: #CFC2B6;
+  --role-bg: rgba(172, 160, 147, 0.17);
+  --role-border: rgba(172, 160, 147, 0.36);
+  --role-dot: #ACA093;
+  --role-bg-hover: rgba(172, 160, 147, 0.26);
 }
 [data-theme="dark"] .role-color-slate {
-  --role-fg: #CBD5E1;
-  --role-bg: rgba(148, 163, 184, 0.18);
-  --role-border: rgba(148, 163, 184, 0.44);
+  --role-fg: #C0CBD8;
+  --role-bg: rgba(148, 163, 184, 0.17);
+  --role-border: rgba(148, 163, 184, 0.36);
   --role-dot: #94A3B8;
-  --role-bg-hover: rgba(148, 163, 184, 0.28);
+  --role-bg-hover: rgba(148, 163, 184, 0.26);
 }
 
 .role-filter-chip[class*="role-color-"] {
@@ -3313,8 +3554,8 @@ input[type="search"]::-webkit-search-decoration {
 }
 .role-badge-color-row {
   display: flex;
-  align-items: flex-end;
-  gap: 10px;
+  align-items: flex-start;
+  gap: 12px;
   flex-wrap: wrap;
 }
 .role-badge-col {
@@ -3325,32 +3566,48 @@ input[type="search"]::-webkit-search-decoration {
   flex: 0 0 auto;
 }
 .role-color-dots {
-  display: flex;
+  display: grid;
+  grid-template-columns: repeat(6, 30px);
+  gap: 4px;
   align-items: center;
-  gap: 7px;
-  height: 36px;
+  justify-items: center;
+  padding: 2px 0;
 }
 .role-color-dot-btn {
-  width: 24px;
-  height: 24px;
+  width: 30px;
+  height: 30px;
   border-radius: 50%;
-  border: 2px solid transparent;
-  background: var(--role-dot);
-  color: #FFFFFF;
-  font-size: 12px;
-  font-weight: 700;
+  border: none;
+  background: transparent;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
   padding: 0;
+}
+.role-color-dot-btn:focus-visible {
+  outline: 2px solid var(--accent-blue-text);
+  outline-offset: 2px;
+}
+.role-color-swatch {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--role-dot);
+  color: #FFFFFF;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-shadow: 0 1px 1.5px rgba(0, 0, 0, 0.28);
   transition: transform 0.12s, box-shadow 0.12s;
 }
-.role-color-dot-btn:hover { transform: scale(1.08); }
-.role-color-dot-btn.active {
+.role-color-dot-btn:hover .role-color-swatch { transform: scale(1.08); }
+.role-color-dot-btn.active .role-color-swatch {
   box-shadow: 0 0 0 2px var(--bg-surface), 0 0 0 4px var(--role-dot);
 }
-[data-theme="dark"] .role-color-dot-btn { color: #0F172A; }
 .role-field-head {
   display: flex;
   align-items: center;
@@ -5022,6 +5279,28 @@ span.alias-pill:active { transform: none; }
   .timer-chip, .task-chip { padding: 1px 6px; font-size: 10.5px; }
   .task-chip { max-width: 150px; }
   .task-chip-stage { display: none; }
+  .role-filter-bar { padding: 0 10px 2px; }
+  .role-filter-inner { padding: 6px 2px; margin: -6px 0 0; }
+  .role-filter-chip,
+  .role-filter-more {
+    position: relative;
+    height: 32px;
+    font-size: 12px;
+  }
+  .role-filter-chip::after,
+  .role-filter-more::after {
+    content: "";
+    position: absolute;
+    inset: -6px 0;
+  }
+  .role-color-dots {
+    grid-template-columns: repeat(6, 40px);
+    gap: 4px;
+  }
+  .role-color-dot-btn {
+    width: 40px;
+    height: 40px;
+  }
   .role-header-btn { height: 20px; padding: 0 6px; font-size: 10.5px; max-width: 108px; }
   .role-header-btn.role-pill { height: 20px; padding: 0 6px; font-size: 10.5px; max-width: 110px; }
   .role-pill { max-width: 96px; }

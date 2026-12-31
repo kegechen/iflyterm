@@ -69,8 +69,14 @@ import {
   renderSidebarHtml,
   renderAttentionBarHtml,
   renderRoleFilterBarHtml,
+  collectRoleFilterEntries,
+  renderRoleFilterAllChipHtml,
+  renderRoleFilterChipHtml,
+  renderRoleFilterMoreBtnHtml,
+  renderRoleFilterPopoverHtml,
   providerBadgeHtml,
   ROLE_COLORS,
+  ROLE_COLOR_LABELS,
   normalizeRoleColor,
   roleBadgeText,
   buildRoleTooltip,
@@ -188,14 +194,6 @@ const FALLBACK_ROLE_PRESETS = {
   cli_support: { agy: 'hook', claude: 'hook', codex: 'send_compat', pi: 'send_compat', astudio: 'send_compat' }
 };
 
-const ROLE_COLOR_LABELS = {
-  amber: '琥珀黄',
-  indigo: '靛青蓝',
-  emerald: '翡翠绿',
-  sky: '天空蓝',
-  slate: '岩石灰'
-};
-
 let rolePresetsInFlight = null;
 let roleModalOpenSeq = 0;
 
@@ -208,12 +206,9 @@ async function ensureRolePresets(force = false) {
     try {
       const resp = await fetchRolePresets();
       if (resp && Array.isArray(resp.presets) && resp.presets.length > 0) {
-        const colors = Array.isArray(resp.colors) && resp.colors.length > 0
-          ? resp.colors.map(normalizeRoleColor).filter((c, i, arr) => arr.indexOf(c) === i)
-          : ROLE_COLORS.slice();
         store.rolePresets = {
           presets: resp.presets,
-          colors: colors.length ? colors : ROLE_COLORS.slice(),
+          colors: ROLE_COLORS.slice(),
           cli_support: (resp.cli_support && typeof resp.cli_support === 'object')
             ? resp.cli_support
             : FALLBACK_ROLE_PRESETS.cli_support
@@ -1227,16 +1222,259 @@ function renderHostHeader() {
   connDot.setAttribute('aria-label', connText);
 }
 
-function renderRoleFilterBar() {
-  if (!roleFilterBar) return;
-  const html = renderRoleFilterBarHtml(store);
-  if (!html && store.roleFilter) {
+const ROLE_FILTER_GAP_PX = 5;
+const roleFilterLayout = {
+  entries: [],
+  activeKey: '',
+  overflowCount: 0,
+  lastSig: '',
+  lastObservedWidth: -1,
+  ro: null,
+  rafId: 0,
+  measuring: false
+};
+
+function getRoleFilterMoreBtn() {
+  return roleFilterBar ? roleFilterBar.querySelector('[data-role-more]') : null;
+}
+
+function syncRoleFilterMoreButtonUi(expanded) {
+  const btn = getRoleFilterMoreBtn();
+  if (!btn) return;
+  btn.classList.toggle('open', !!expanded);
+  btn.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+  const arrow = btn.querySelector('.role-filter-more-arrow');
+  if (arrow) arrow.textContent = expanded ? '▴' : '▾';
+}
+
+function openRoleFilterPopover(anchorBtn) {
+  if (!anchorBtn || !roleFilterLayout.entries.length || roleFilterLayout.overflowCount <= 0) return;
+  const html = renderRoleFilterPopoverHtml(roleFilterLayout.entries, {
+    activeKey: roleFilterLayout.activeKey,
+    overflowCount: roleFilterLayout.overflowCount
+  });
+  if (!html) return;
+  openPopover(anchorBtn, html, {
+    menuClass: 'role-filter-popover',
+    align: 'right',
+    returnFocusEl: () => getRoleFilterMoreBtn(),
+    onClose() {
+      activeRoleFilterPopoverOpen = false;
+      syncRoleFilterMoreButtonUi(false);
+    }
+  });
+  activeRoleFilterPopoverOpen = true;
+  syncRoleFilterMoreButtonUi(true);
+}
+
+function packRoleFilterOrder(orderIndices, widths, budget, gap) {
+  const visible = [];
+  let used = 0;
+  for (let i = 0; i < orderIndices.length; i++) {
+    const idx = orderIndices[i];
+    const need = gap + widths[idx];
+    if (used + need <= budget) {
+      visible.push(idx);
+      used += need;
+    } else {
+      break;
+    }
+  }
+  return visible;
+}
+
+function renderRoleFilterBar({ force = false } = {}) {
+  if (!roleFilterBar || roleFilterLayout.measuring) return;
+  const entries = collectRoleFilterEntries(store);
+  if (entries.length === 0) {
+    if (store.roleFilter) store.roleFilter = '';
+    if (activeRoleFilterPopoverOpen) closePopover();
+    roleFilterLayout.entries = [];
+    roleFilterLayout.activeKey = '';
+    roleFilterLayout.overflowCount = 0;
+    roleFilterLayout.lastSig = '';
+    roleFilterLayout.lastObservedWidth = -1;
+    if (lastRoleFilterHtml !== '') {
+      lastRoleFilterHtml = '';
+      roleFilterBar.innerHTML = '';
+    }
+    roleFilterBar.classList.add('hidden');
+    return;
+  }
+
+  const activeKey = entries.some(e => e.key === store.roleFilter) ? store.roleFilter : '';
+  if (store.roleFilter && !activeKey) {
     store.roleFilter = '';
   }
-  if (html === lastRoleFilterHtml) return;
-  lastRoleFilterHtml = html;
-  roleFilterBar.innerHTML = html;
-  roleFilterBar.classList.toggle('hidden', !html);
+  roleFilterBar.classList.remove('hidden');
+
+  const cs = window.getComputedStyle ? window.getComputedStyle(roleFilterBar) : null;
+  const barPadX = cs
+    ? (parseFloat(cs.paddingLeft || '0') + parseFloat(cs.paddingRight || '0'))
+    : 20;
+  const contentWidth = Math.floor(roleFilterBar.clientWidth - barPadX);
+  // .role-filter-inner keeps 2px horizontal padding on each side (4px total) so focus-visible rings are not clipped.
+  const containerWidth = Math.floor(contentWidth - 4);
+  const isMobile = window.innerWidth <= 767;
+  const dataSig = entries.map(e => e.key + ':' + e.badge + ':' + e.name + ':' + e.color + ':' + e.count).join('||');
+  const layoutSig = containerWidth + '|' + (isMobile ? 'm' : 'd') + '|' + activeKey + '|' + dataSig;
+
+  if (!force && layoutSig === roleFilterLayout.lastSig) return;
+
+  roleFilterLayout.entries = entries;
+  roleFilterLayout.activeKey = activeKey;
+
+  if (containerWidth <= 0) {
+    if (activeRoleFilterPopoverOpen) closePopover();
+    const fallbackHtml = renderRoleFilterBarHtml(store, {
+      visibleEntries: entries,
+      overflowCount: 0,
+      expanded: false
+    });
+    if (fallbackHtml !== lastRoleFilterHtml) {
+      lastRoleFilterHtml = fallbackHtml;
+      roleFilterBar.innerHTML = fallbackHtml;
+    }
+    roleFilterLayout.overflowCount = 0;
+    roleFilterLayout.lastSig = layoutSig;
+    roleFilterLayout.lastObservedWidth = Math.max(0, contentWidth);
+    return;
+  }
+
+  roleFilterLayout.measuring = true;
+  try {
+    const measureHtml = '<div class="role-filter-inner">'
+      + renderRoleFilterAllChipHtml({ active: !activeKey })
+      + entries.map(ent => renderRoleFilterChipHtml(ent, { active: activeKey === ent.key })).join('')
+      + (entries.length > 1 ? renderRoleFilterMoreBtnHtml(entries.length, { expanded: false }) : '')
+      + '</div>';
+    roleFilterBar.innerHTML = measureHtml;
+
+    const inner = roleFilterBar.firstElementChild;
+    const allBtn = inner ? inner.querySelector('.role-filter-all') : null;
+    const sampleMoreBtn = inner ? inner.querySelector('[data-role-more]') : null;
+    const allW = allBtn ? Math.ceil(allBtn.getBoundingClientRect().width) : 42;
+    const sampleMoreW = sampleMoreBtn ? Math.ceil(sampleMoreBtn.getBoundingClientRect().width) : 44;
+
+    let chipMaxW;
+    if (entries.length === 1) {
+      chipMaxW = Math.max(68, Math.min(116, Math.floor(containerWidth - allW - ROLE_FILTER_GAP_PX)));
+    } else {
+      const fixedW = allW + sampleMoreW + 2 * ROLE_FILTER_GAP_PX;
+      const avail = containerWidth - fixedW;
+      chipMaxW = Math.max(68, Math.min(116, Math.floor((avail - ROLE_FILTER_GAP_PX) / 2)));
+    }
+    if (inner) {
+      inner.style.setProperty('--role-chip-max-w', chipMaxW + 'px');
+    }
+
+    const chipEls = inner ? Array.from(inner.querySelectorAll('.role-filter-item')) : [];
+    const widths = chipEls.map(el => Math.ceil(el.getBoundingClientRect().width));
+
+    let totalWithoutMore = allW;
+    for (let i = 0; i < widths.length; i++) {
+      totalWithoutMore += ROLE_FILTER_GAP_PX + widths[i];
+    }
+
+    let visibleEntries;
+    let overflowCount = 0;
+    if (entries.length === 1 || totalWithoutMore <= containerWidth) {
+      visibleEntries = entries;
+      overflowCount = 0;
+    } else {
+      const baseOrder = entries.map((_, i) => i);
+      const budget = containerWidth - allW - ROLE_FILTER_GAP_PX - sampleMoreW;
+      let visibleIdx = packRoleFilterOrder(baseOrder, widths, budget, ROLE_FILTER_GAP_PX);
+
+      // Selected role must never disappear: promote to slot #2 (right after "全部") if folded.
+      if (activeKey) {
+        const activeIdx = entries.findIndex(e => e.key === activeKey);
+        if (activeIdx >= 0 && !visibleIdx.includes(activeIdx)) {
+          const promotedOrder = [activeIdx, ...baseOrder.filter(i => i !== activeIdx)];
+          visibleIdx = packRoleFilterOrder(promotedOrder, widths, budget, ROLE_FILTER_GAP_PX);
+          if (!visibleIdx.includes(activeIdx)) {
+            visibleIdx = [activeIdx];
+          }
+        }
+      }
+      visibleEntries = visibleIdx.map(i => entries[i]);
+      overflowCount = Math.max(0, entries.length - visibleEntries.length);
+    }
+
+    const shouldKeepPopover = activeRoleFilterPopoverOpen && overflowCount > 0;
+    const finalHtml = renderRoleFilterBarHtml(store, {
+      visibleEntries,
+      overflowCount,
+      expanded: shouldKeepPopover,
+      chipMaxWidth: chipMaxW
+    });
+    roleFilterBar.innerHTML = finalHtml;
+    lastRoleFilterHtml = finalHtml;
+    roleFilterLayout.overflowCount = overflowCount;
+    roleFilterLayout.lastSig = layoutSig;
+    roleFilterLayout.lastObservedWidth = contentWidth;
+
+    if (activeRoleFilterPopoverOpen) {
+      if (overflowCount === 0) {
+        closePopover();
+      } else {
+        const activeMenu = $('activePopoverMenu');
+        if (activeMenu && activeMenu.classList.contains('role-filter-popover')) {
+          activeMenu.innerHTML = renderRoleFilterPopoverHtml(entries, {
+            activeKey,
+            overflowCount
+          });
+          const moreBtn = getRoleFilterMoreBtn();
+          if (moreBtn) {
+            positionPopoverMenu(activeMenu, moreBtn, { align: 'right' });
+          }
+        }
+      }
+    }
+  } finally {
+    roleFilterLayout.measuring = false;
+  }
+}
+
+function scheduleRoleFilterLayout(force = false) {
+  if (roleFilterLayout.rafId) return;
+  roleFilterLayout.rafId = requestAnimationFrame(() => {
+    roleFilterLayout.rafId = 0;
+    renderRoleFilterBar({ force });
+  });
+}
+
+function initRoleFilterObserver() {
+  if (!roleFilterBar || roleFilterLayout.ro) return;
+  if (typeof ResizeObserver === 'function') {
+    const ro = new ResizeObserver(entries => {
+      if (roleFilterLayout.measuring) return;
+      const entry = entries && entries[0];
+      const w = entry ? Math.floor(entry.contentRect.width) : Math.floor(roleFilterBar.clientWidth);
+      if (w <= 0) {
+        roleFilterLayout.lastObservedWidth = 0;
+        if (activeRoleFilterPopoverOpen) closePopover();
+        return;
+      }
+      if (w !== roleFilterLayout.lastObservedWidth) {
+        scheduleRoleFilterLayout(false);
+      }
+    });
+    ro.observe(roleFilterBar);
+    roleFilterLayout.ro = ro;
+    window.addEventListener('pagehide', () => {
+      if (roleFilterLayout.rafId) {
+        cancelAnimationFrame(roleFilterLayout.rafId);
+        roleFilterLayout.rafId = 0;
+      }
+      if (roleFilterLayout.ro) {
+        roleFilterLayout.ro.disconnect();
+        roleFilterLayout.ro = null;
+      }
+    }, { once: true });
+  } else {
+    window.addEventListener('resize', () => scheduleRoleFilterLayout(false));
+  }
 }
 
 function renderAttentionBar() {
@@ -4368,24 +4606,37 @@ async function submitBtwQuestion(question) {
 let activeCardMenuTarget = null;
 let activeTimerPopoverKey = null;
 let activeTaskPopoverKey = null;
+let activePopoverOnClose = null;
+let activePopoverReturnFocusEl = null;
+let activeRoleFilterPopoverOpen = false;
 
-function closePopover() {
+function closePopover({ restoreFocus = false } = {}) {
   activeCardMenuTarget = null;
   activeTimerPopoverKey = null;
   activeTaskPopoverKey = null;
+  const onClose = activePopoverOnClose;
+  const returnFocusEl = activePopoverReturnFocusEl;
+  activePopoverOnClose = null;
+  activePopoverReturnFocusEl = null;
   popoverRoot.classList.add('hidden');
   popoverRoot.innerHTML = '';
+  if (typeof onClose === 'function') {
+    try { onClose(); } catch {}
+  }
+  if (restoreFocus && returnFocusEl) {
+    let target = returnFocusEl;
+    if (typeof returnFocusEl === 'function') {
+      try { target = returnFocusEl(); } catch { target = null; }
+    }
+    if (target && target.isConnected && typeof target.focus === 'function') {
+      try { target.focus(); } catch {}
+    }
+  }
   syncTimerCountdownTicker();
 }
 
-function openPopover(anchorEl, html, opts = {}) {
-  activeCardMenuTarget = null;
-  activeTimerPopoverKey = null;
-  activeTaskPopoverKey = null;
-  const menuCls = opts.menuClass ? ('popover-menu ' + escapeHtml(opts.menuClass)) : 'popover-menu';
-  popoverRoot.innerHTML = '<div class="' + menuCls + '" id="activePopoverMenu">' + html + '</div>';
-  popoverRoot.classList.remove('hidden');
-  const menu = $('activePopoverMenu');
+function positionPopoverMenu(menu, anchorEl, opts = {}) {
+  if (!menu) return;
   const mw = menu.offsetWidth || 220;
   const mh = menu.offsetHeight || 200;
   let left;
@@ -4396,7 +4647,12 @@ function openPopover(anchorEl, html, opts = {}) {
     left = Math.min(window.innerWidth - mw - 10, Math.max(10, rawLeft));
     top = rect.bottom + 6;
     if (opts.preferAbove || top + mh > window.innerHeight - 10) {
-      top = Math.max(10, rect.top - mh - 6);
+      const aboveTop = rect.top - mh - 6;
+      if (aboveTop >= 10) {
+        top = aboveTop;
+      } else {
+        top = Math.max(10, window.innerHeight - mh - 10);
+      }
     }
   } else {
     const px = Number((anchorEl && anchorEl.x) || 12);
@@ -4406,6 +4662,25 @@ function openPopover(anchorEl, html, opts = {}) {
   }
   menu.style.left = left + 'px';
   menu.style.top = top + 'px';
+}
+
+function openPopover(anchorEl, html, opts = {}) {
+  const prevOnClose = activePopoverOnClose;
+  activePopoverOnClose = null;
+  activePopoverReturnFocusEl = null;
+  if (typeof prevOnClose === 'function') {
+    try { prevOnClose(); } catch {}
+  }
+  activeCardMenuTarget = null;
+  activeTimerPopoverKey = null;
+  activeTaskPopoverKey = null;
+  activePopoverOnClose = typeof opts.onClose === 'function' ? opts.onClose : null;
+  activePopoverReturnFocusEl = opts.returnFocusEl || null;
+  const menuCls = opts.menuClass ? ('popover-menu ' + escapeHtml(opts.menuClass)) : 'popover-menu';
+  popoverRoot.innerHTML = '<div class="' + menuCls + '" id="activePopoverMenu">' + html + '</div>';
+  popoverRoot.classList.remove('hidden');
+  const menu = $('activePopoverMenu');
+  positionPopoverMenu(menu, anchorEl, opts);
 }
 
 function openConvCardMenu(card, anchorOrPoint) {
@@ -5673,9 +5948,7 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
   const presets = (presetBundle && Array.isArray(presetBundle.presets) && presetBundle.presets.length > 0)
     ? presetBundle.presets
     : FALLBACK_ROLE_PRESETS.presets;
-  const colors = (presetBundle && Array.isArray(presetBundle.colors) && presetBundle.colors.length > 0)
-    ? presetBundle.colors.map(normalizeRoleColor)
-    : ROLE_COLORS.slice();
+  const colors = ROLE_COLORS.slice();
   const cliSupportMap = (presetBundle && presetBundle.cli_support) || FALLBACK_ROLE_PRESETS.cli_support;
 
   const cliKey = inferCliKey(provider, conversationId);
@@ -5755,8 +6028,15 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
     + '</div>'
     + '<div class="field-group role-color-col">'
     + '<label class="field-label">徽标颜色</label>'
-    + '<div class="role-color-dots" id="roleColorDots">'
-    + colors.map(c => '<button type="button" class="role-color-dot-btn role-color-' + c + '" data-role-color="' + c + '" title="' + escapeHtml(ROLE_COLOR_LABELS[c] || c) + '" aria-label="' + escapeHtml(ROLE_COLOR_LABELS[c] || c) + '"></button>').join('')
+    + '<div class="role-color-dots" id="roleColorDots" role="group" aria-label="选择徽标颜色">'
+    + colors.map(c => {
+      const label = ROLE_COLOR_LABELS[c] || ROLE_COLOR_LABELS.slate;
+      return '<button type="button" class="role-color-dot-btn role-color-' + c
+        + '" data-role-color="' + c
+        + '" title="' + escapeHtml(label)
+        + '" aria-label="' + escapeHtml(label)
+        + '" aria-pressed="false"><span class="role-color-swatch" aria-hidden="true"></span></button>';
+    }).join('')
     + '</div>'
     + '</div>'
     + '</div>'
@@ -5845,7 +6125,9 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
         colorDots.querySelectorAll('[data-role-color]').forEach(btn => {
           const isAct = btn.dataset.roleColor === state.color;
           btn.classList.toggle('active', isAct);
-          btn.textContent = isAct ? '✓' : '';
+          btn.setAttribute('aria-pressed', isAct ? 'true' : 'false');
+          const swatch = btn.querySelector('.role-color-swatch');
+          if (swatch) swatch.textContent = isAct ? '✓' : '';
         });
 
         if (activeComposingEl !== badgeInput && badgeInput.value !== state.badge) badgeInput.value = state.badge;
@@ -8171,7 +8453,9 @@ btnChatTimerBadge.onclick = e => {
 popoverRoot.onclick = async e => {
   if (e.target === popoverRoot) { closePopover(); return; }
   const btn = e.target.closest('button');
-  if (!btn) return;
+  if (!btn || btn.disabled) return;
+  const rolePopClear = btn.dataset.rolePopClear;
+  const rolePopFilter = btn.dataset.rolePopFilter;
   const pop = btn.dataset.pop;
   const cardPop = btn.dataset.cardPop;
   const cardCtx = activeCardMenuTarget;
@@ -8181,6 +8465,19 @@ popoverRoot.onclick = async e => {
   const timerMonitorCid = btn.dataset.timerMonitorCid;
   const timerMonitorPid = Number(btn.dataset.timerMonitorPid || '0');
   closePopover();
+
+  if (rolePopClear) {
+    store.roleFilter = '';
+    store.astudioFolderFilterCollapsed = false;
+    renderSidebar();
+    return;
+  }
+  if (rolePopFilter !== undefined) {
+    store.roleFilter = (rolePopFilter && store.roleFilter === rolePopFilter) ? '' : rolePopFilter;
+    store.astudioFolderFilterCollapsed = false;
+    renderSidebar();
+    return;
+  }
 
   if (timerMonitorCid || timerMonitorPid > 0) {
     const sameOpen = !store.active.rootConversationId && (
@@ -8304,8 +8601,18 @@ btnClearGlobalSearch.onclick = () => {
 
 if (roleFilterBar) {
   roleFilterBar.onclick = e => {
+    const moreBtn = e.target.closest('[data-role-more]');
+    if (moreBtn) {
+      if (activeRoleFilterPopoverOpen) {
+        closePopover({ restoreFocus: true });
+      } else {
+        openRoleFilterPopover(moreBtn);
+      }
+      return;
+    }
     const chip = e.target.closest('[data-role-filter]');
     if (!chip) return;
+    if (activeRoleFilterPopoverOpen) closePopover();
     const nextKey = chip.dataset.roleFilter || '';
     store.roleFilter = (nextKey && store.roleFilter === nextKey) ? '' : nextKey;
     store.astudioFolderFilterCollapsed = false;
@@ -9547,7 +9854,7 @@ window.addEventListener('keydown', e => {
     if (!lightboxRoot.classList.contains('hidden')) { closeLightbox(); return; }
     if (confirmRoot && !confirmRoot.classList.contains('hidden')) { closeConfirmDialog(false); return; }
     if (!modalRoot.classList.contains('hidden')) { closeModal(); return; }
-    if (!popoverRoot.classList.contains('hidden')) { closePopover(); return; }
+    if (!popoverRoot.classList.contains('hidden')) { closePopover({ restoreFocus: true }); return; }
     if (isBtwDrawerOpen()) { closeBtwDrawer(); return; }
     if (store.ui.inChatSearchOpen) { closeInChatSearch(); return; }
     if (!suggestState.open && getActivePendingQuote()) { clearActivePendingQuote(); return; }
@@ -9616,6 +9923,7 @@ document.addEventListener('visibilitychange', () => {
 // Bootstrap
 applyTheme(store.prefs.theme);
 initResizers();
+initRoleFilterObserver();
 updateComposerButtons();
 ensureRolePresets().catch(() => {});
 refreshConversationsList(true).then(() => scheduleNextPoll());
