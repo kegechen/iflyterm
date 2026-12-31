@@ -196,6 +196,28 @@
                     android:visibility="gone" />
             </io.qzz.ifly.agychat.StateBarRowLayout>
 
+            <!-- 2b. Cross-host exposure pill (Scheme A+: Role -> @Alias -> Fed -> Timer -> Task -> Team; 0px when unexposed) -->
+            <TextView
+                android:id="@+id/tvFedBadge"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:clickable="true"
+                android:ellipsize="end"
+                android:focusable="true"
+                android:fontFeatureSettings="tnum"
+                android:gravity="center_vertical"
+                android:includeFontPadding="false"
+                android:maxLines="1"
+                android:maxWidth="172dp"
+                android:minHeight="20dp"
+                android:paddingStart="7dp"
+                android:paddingTop="2dp"
+                android:paddingEnd="7dp"
+                android:paddingBottom="2dp"
+                android:textSize="10.5sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+
             <!-- 3a. Timer countdown chip (deduped against stateBar inline timer) -->
             <TextView
                 android:id="@+id/tvTimerBadge"

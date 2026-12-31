@@ -896,6 +896,10 @@ object ChatSessionStore {
         var roleSynced: Boolean = false
         var team: SessionTeamInfo? = null
         var teamSynced: Boolean = false
+        var fedExposure: FedExposureSummary? = null
+        var fedExposureSynced: Boolean = false
+        var activeFedTurn: FedActiveTurnSummary? = null
+        var activeFedTurnSynced: Boolean = false
         var hasMore: Boolean = false
         var initialized: Boolean = false
         var pendingQuestion: AgyPendingQuestion? = null
@@ -2610,6 +2614,52 @@ object ChatSessionStore {
                         } else {
                             t
                         }
+                    }
+                    if (changed) {
+                        cachedConversationsByHost[session.hostId] = cached.copy(tabs = updatedTabs)
+                    }
+                }
+            }
+        }
+        if (snap.hasFedExposureField) {
+            val expChanged = session.fedExposure != snap.fedExposure || !session.fedExposureSynced
+            session.fedExposure = snap.fedExposure
+            session.fedExposureSynced = true
+            if (expChanged && !snapCleared && (session.conversationId.isNotBlank() || session.boundPid > 0L)) {
+                val cached = cachedConversationsByHost[session.hostId]
+                if (cached != null) {
+                    val cid = session.conversationId.trim()
+                    val pid = session.boundPid
+                    var changed = false
+                    val updatedTabs = cached.tabs.map { t ->
+                        val match = (cid.isNotEmpty() && t.conversationId == cid) || (pid > 0L && t.wtPid == pid)
+                        if (match && t.fedExposure != snap.fedExposure) {
+                            changed = true
+                            t.copy(fedExposure = snap.fedExposure)
+                        } else t
+                    }
+                    if (changed) {
+                        cachedConversationsByHost[session.hostId] = cached.copy(tabs = updatedTabs)
+                    }
+                }
+            }
+        }
+        if (snap.hasActiveFedTurnField) {
+            val turnChanged = session.activeFedTurn != snap.activeFedTurn || !session.activeFedTurnSynced
+            session.activeFedTurn = snap.activeFedTurn
+            session.activeFedTurnSynced = true
+            if (turnChanged && !snapCleared && (session.conversationId.isNotBlank() || session.boundPid > 0L)) {
+                val cached = cachedConversationsByHost[session.hostId]
+                if (cached != null) {
+                    val cid = session.conversationId.trim()
+                    val pid = session.boundPid
+                    var changed = false
+                    val updatedTabs = cached.tabs.map { t ->
+                        val match = (cid.isNotEmpty() && t.conversationId == cid) || (pid > 0L && t.wtPid == pid)
+                        if (match && t.activeFedTurn != snap.activeFedTurn) {
+                            changed = true
+                            t.copy(activeFedTurn = snap.activeFedTurn)
+                        } else t
                     }
                     if (changed) {
                         cachedConversationsByHost[session.hostId] = cached.copy(tabs = updatedTabs)

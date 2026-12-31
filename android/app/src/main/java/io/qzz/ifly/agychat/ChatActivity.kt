@@ -96,6 +96,11 @@ import io.qzz.ifly.agychat.data.ChatSessionStore
 import io.qzz.ifly.agychat.data.ChatSnapshot
 import io.qzz.ifly.agychat.data.DownloadTask
 import io.qzz.ifly.agychat.data.DownloadTaskStore
+import io.qzz.ifly.agychat.data.FedActiveTurnSummary
+import io.qzz.ifly.agychat.data.FedApiException
+import io.qzz.ifly.agychat.data.FedExposedSessionSummary
+import io.qzz.ifly.agychat.data.FedExposureSummary
+import io.qzz.ifly.agychat.data.FedHostStatusView
 import io.qzz.ifly.agychat.data.OptimisticPrompt
 import io.qzz.ifly.agychat.data.PendingAuthPrompt
 import io.qzz.ifly.agychat.data.ResumeMetaView
@@ -218,6 +223,35 @@ class ChatActivity : AppCompatActivity() {
     private var activeRoleSheet: BottomSheetDialog? = null
     private var activeAliasSheet: BottomSheetDialog? = null
     private var activeBtwSheet: BottomSheetDialog? = null
+
+    private data class FedAlertCardState(
+        val info: FedUiHelper.RecoveryInfo,
+        val pendingCommand: FedUiHelper.DirectCrossHostCommand? = null
+    )
+
+    private data class FedTrackedJob(
+        val reqId: String,
+        val targetHost: String,
+        val targetSession: String,
+        var state: String = "OPEN",
+        var queued: Boolean = false,
+        var resultBody: String = "",
+        var errorCode: String = "",
+        var errorMessage: String = "",
+        var ruleId: String = "",
+        var redactedCount: Int = 0,
+        var redactedCategories: Map<String, Int> = emptyMap(),
+        var expanded: Boolean = false,
+        var polling: Boolean = false,
+        var cancelling: Boolean = false
+    )
+
+    private var fedHostsFetchJob: Job? = null
+    private var fedStage2DebounceJob: Job? = null
+    private var fedStage2FetchingHandle: String = ""
+    private var fedStage2FetchError: String = ""
+    private var activeFedAlert: FedAlertCardState? = null
+    private val activeFedJobs = mutableListOf<FedTrackedJob>()
 
     private val previewFileLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -520,6 +554,44 @@ class ChatActivity : AppCompatActivity() {
         })
 
         binding.btnBack.setOnClickListener { finish() }
+        binding.tvChatFedBadge.setOnClickListener { openFedExposureSheetForCurrentSession() }
+        binding.ivFedTurnIcon.setImageDrawable(
+            FedUiHelper.buildTintedIcon(
+                this,
+                R.drawable.ic_fed_shield,
+                ContextCompat.getColor(this, R.color.fed_amber_text),
+                16f
+            )
+        )
+        binding.btnFedTakeover.background = FedUiHelper.buildPillRippleDrawable(
+            context = this,
+            fillColor = ContextCompat.getColor(this, R.color.fed_red_bg),
+            strokeColor = ContextCompat.getColor(this, R.color.fed_red_border),
+            rippleColor = ContextCompat.getColor(this, R.color.fed_ripple_red),
+            cornerRadiusDp = 999f
+        )
+        val dpInit = resources.displayMetrics.density
+        binding.btnFedTakeover.setPaddingRelative(
+            (10 * dpInit).toInt(), (6 * dpInit).toInt(), (10 * dpInit).toInt(), (6 * dpInit).toInt()
+        )
+        binding.btnFedTakeover.setOnClickListener {
+            val turn = resolveCurrentActiveFedTurn() ?: return@setOnClickListener
+            if (boundPid <= 0L) return@setOnClickListener
+            FedSheetHelper.showFedForceTakeoverConfirm(
+                activity = this,
+                scope = scope,
+                wtPid = boundPid,
+                turn = turn,
+                onDone = {
+                    if (::warmSession.isInitialized) {
+                        warmSession.activeFedTurn = null
+                        warmSession.activeFedTurnSynced = true
+                    }
+                    updateTeamBadgeUi()
+                }
+            )
+        }
+        refreshFedHostsForChat()
         binding.btnChatStateRetry.setOnClickListener { retryInitialChatLoad() }
         binding.btnScrollBottom.setOnClickListener { scrollToBottom() }
         if (!warmSession.initialized) {
@@ -1974,16 +2046,50 @@ class ChatActivity : AppCompatActivity() {
         }
         if (result == null) {
             val cursor = binding.etMessage.selectionStart.takeIf { it >= 0 } ?: raw.length
-            if (SlashCompletionHelper.extractMentionToken(raw, cursor) != null) {
-                val cachedTabs = ChatSessionStore.getCachedConversations(boundHostId)?.tabs.orEmpty()
-                ensureMentionTabsFresh()
-                result = SlashCompletionHelper.resolveSessionMentions(
-                    rawText = raw,
-                    cursorPos = cursor,
-                    currentConvId = conversationId,
-                    currentBoundPid = boundPid,
-                    tabs = cachedTabs
-                )
+            val cachedFed = FedUiHelper.getCachedHosts(boundHostId)
+            val pairedHosts = cachedFed?.hosts.orEmpty()
+            val lockdown = cachedFed?.lockdown == true
+            when (val crossStage = SlashCompletionHelper.detectCrossHostMentionStage(raw, cursor, pairedHosts)) {
+                is SlashCompletionHelper.CrossHostMentionStage.UnpairedSlashToken -> {
+                    // e.g. @types/node -> silently close with zero network requests
+                    cancelFedStage2Fetch()
+                    hideSlashSuggestions()
+                    return
+                }
+                is SlashCompletionHelper.CrossHostMentionStage.Stage2 -> {
+                    if (lockdown) {
+                        cancelFedStage2Fetch()
+                        hideSlashSuggestions()
+                        return
+                    }
+                    val handle = crossStage.host.handle
+                    val cachedRemote = FedUiHelper.getCachedRemoteSessions(boundHostId, handle)
+                    if (cachedRemote == null && fedStage2FetchingHandle != handle) {
+                        triggerFedStage2Fetch(handle)
+                    }
+                    result = SlashCompletionHelper.resolveCrossHostStage2Suggestions(
+                        stage = crossStage,
+                        sessions = cachedRemote,
+                        loading = (cachedRemote == null && fedStage2FetchError.isEmpty()),
+                        errorMsg = if (fedStage2FetchingHandle.isEmpty() || fedStage2FetchingHandle == handle) fedStage2FetchError else ""
+                    )
+                }
+                SlashCompletionHelper.CrossHostMentionStage.None -> {
+                    cancelFedStage2Fetch()
+                    if (SlashCompletionHelper.extractMentionToken(raw, cursor) != null) {
+                        val cachedTabs = ChatSessionStore.getCachedConversations(boundHostId)?.tabs.orEmpty()
+                        ensureMentionTabsFresh()
+                        result = SlashCompletionHelper.resolveDualGroupMentions(
+                            rawText = raw,
+                            cursorPos = cursor,
+                            currentConvId = conversationId,
+                            currentBoundPid = boundPid,
+                            tabs = cachedTabs,
+                            pairedHosts = pairedHosts,
+                            lockdown = lockdown
+                        )
+                    }
+                }
             }
         }
         if (result == null || result.rows.isEmpty()) {
@@ -2019,8 +2125,8 @@ class ChatActivity : AppCompatActivity() {
             container = binding.llSlashSuggestItems,
             rows = result.rows
         ) { picked ->
-            if (!isSlashActionAllowed()) {
-                hideSlashSuggestions()
+            if (picked.isDisabled || !isSlashActionAllowed()) {
+                if (!picked.isDisabled) hideSlashSuggestions()
                 return@renderInlineSuggestions
             }
             if (picked.isRenameAction) {
@@ -2037,14 +2143,22 @@ class ChatActivity : AppCompatActivity() {
                 val s = picked.replaceStart.coerceIn(0, cur.length)
                 val e = picked.replaceEnd.coerceIn(s, cur.length)
                 val hasTrailingSpace = cur.getOrNull(e)?.isWhitespace() == true
-                val insertText = if (hasTrailingSpace) picked.replacementText.trimEnd() else picked.replacementText
+                val insertText = if (hasTrailingSpace && !picked.isCrossHostStage2Trigger) {
+                    picked.replacementText.trimEnd()
+                } else {
+                    picked.replacementText
+                }
                 val updated = cur.substring(0, s) + insertText + cur.substring(e)
                 val newCursor = (s + insertText.length).coerceIn(0, updated.length)
                 slashDismissedText = ""
                 binding.etMessage.setText(updated)
                 binding.etMessage.setSelection(newCursor)
                 binding.etMessage.requestFocus()
-                hideSlashSuggestions()
+                if (!picked.isCrossHostStage2Trigger) {
+                    hideSlashSuggestions()
+                } else {
+                    updateSlashSuggestions()
+                }
                 return@renderInlineSuggestions
             }
             if (!picked.hasNextStage) {
@@ -2146,11 +2260,16 @@ class ChatActivity : AppCompatActivity() {
 
     private fun presentMentionSessionSheet(tabs: List<AgyTabSummary>) {
         if (!isActivityStarted || !isSlashActionAllowed()) return
+        val pairedHosts = FedUiHelper.getCachedHosts(boundHostId)?.hosts.orEmpty()
         val candidates = SlashCompletionHelper.eligibleMentionTabs(
             currentConvId = conversationId,
             currentBoundPid = boundPid,
             tabs = tabs
         )
+        if (pairedHosts.isNotEmpty()) {
+            presentDualTabMentionSheet(candidates, pairedHosts)
+            return
+        }
         if (candidates.isEmpty()) {
             Toast.makeText(this, "当前没有其他活跃的 Agent 会话可 @", Toast.LENGTH_SHORT).show()
             return
@@ -2196,6 +2315,925 @@ class ChatActivity : AppCompatActivity() {
             subtitle = "支持 AGY / Claude / Codex / Pi 等所有活跃会话",
             options = options
         )
+    }
+
+    // =========================================================================
+    // Cross-Host Agent Federation helpers (M3 Android)
+    // =========================================================================
+
+    private fun refreshFedHostsForChat(force: Boolean = false) {
+        if (boundHostId.isBlank()) return
+        if (!force && FedUiHelper.getCachedHosts(boundHostId) != null) return
+        if (fedHostsFetchJob?.isActive == true) return
+        val reqTag = HostTag(boundHostId, boundEpoch)
+        fedHostsFetchJob = scope.launch {
+            try {
+                val payload = withContext(Dispatchers.IO) {
+                    AgyChatApp.instance.api.getFedHosts(reqTag)
+                }
+                if (isFinishing || isDestroyed ||
+                    AgyChatApp.instance.getActiveHostId() != reqTag.hostId ||
+                    AgyChatApp.instance.currentHostEpoch() != reqTag.epoch
+                ) return@launch
+                FedUiHelper.putCachedHosts(boundHostId, payload)
+            } catch (_: Throwable) {
+                // Silent best-effort sync for servers without federation enabled.
+            }
+        }
+    }
+
+    private fun cancelFedStage2Fetch() {
+        fedStage2DebounceJob?.cancel()
+        fedStage2DebounceJob = null
+        fedStage2FetchingHandle = ""
+        fedStage2FetchError = ""
+    }
+
+    private fun resetFedTransientState() {
+        fedHostsFetchJob?.cancel()
+        fedHostsFetchJob = null
+        cancelFedStage2Fetch()
+        activeFedAlert = null
+        activeFedJobs.clear()
+        if (::binding.isInitialized) {
+            binding.llFedAlertSlot.removeAllViews()
+            binding.llFedAlertSlot.visibility = View.GONE
+        }
+    }
+
+    private fun triggerFedStage2Fetch(handle: String) {
+        fedStage2DebounceJob?.cancel()
+        fedStage2FetchingHandle = handle
+        fedStage2FetchError = ""
+        val reqTag = HostTag(boundHostId, boundEpoch)
+        fedStage2DebounceJob = scope.launch {
+            delay(150L) // 150ms debounce per @UI spec
+            if (isFinishing || isDestroyed ||
+                AgyChatApp.instance.getActiveHostId() != reqTag.hostId ||
+                AgyChatApp.instance.currentHostEpoch() != reqTag.epoch
+            ) return@launch
+            try {
+                val sessions = withContext(Dispatchers.IO) {
+                    AgyChatApp.instance.api.getFedHostSessions(handle, reqTag)
+                }
+                if (isFinishing || isDestroyed ||
+                    AgyChatApp.instance.getActiveHostId() != reqTag.hostId ||
+                    AgyChatApp.instance.currentHostEpoch() != reqTag.epoch
+                ) return@launch
+                FedUiHelper.putCachedRemoteSessions(boundHostId, handle, sessions)
+                fedStage2FetchingHandle = ""
+                fedStage2FetchError = ""
+                updateSlashSuggestions()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                fedStage2FetchingHandle = ""
+                if (!isFinishing && !isDestroyed && t !is HostSwitchingException) {
+                    fedStage2FetchError = "查询 @$handle 失败：${t.message ?: "网络不可达"}"
+                    updateSlashSuggestions()
+                }
+            }
+        }
+    }
+
+    private fun resolveCurrentFedExposure(): FedExposureSummary? {
+        if (::warmSession.isInitialized && warmSession.fedExposureSynced) {
+            return warmSession.fedExposure
+        }
+        val tabs = ChatSessionStore.getCachedConversations(boundHostId)?.tabs.orEmpty()
+        val cid = rootConversationId.ifBlank { conversationId }.trim()
+        val tab = tabs.firstOrNull { t ->
+            (cid.isNotEmpty() && t.conversationId == cid) || (boundPid > 0L && t.wtPid == boundPid)
+        }
+        return tab?.fedExposure
+    }
+
+    private fun resolveCurrentActiveFedTurn(): FedActiveTurnSummary? {
+        if (::warmSession.isInitialized && warmSession.activeFedTurnSynced) {
+            return warmSession.activeFedTurn
+        }
+        val tabs = ChatSessionStore.getCachedConversations(boundHostId)?.tabs.orEmpty()
+        val cid = rootConversationId.ifBlank { conversationId }.trim()
+        val tab = tabs.firstOrNull { t ->
+            (cid.isNotEmpty() && t.conversationId == cid) || (boundPid > 0L && t.wtPid == boundPid)
+        }
+        return tab?.activeFedTurn
+    }
+
+    private fun updateFedHeaderUi() {
+        if (!::binding.isInitialized) return
+        val exp = resolveCurrentFedExposure()
+        FedUiHelper.applyFedExposureBadge(binding.tvChatFedBadge, exp, verbose = true)
+        val turn = resolveCurrentActiveFedTurn()
+        if (turn != null) {
+            binding.tvFedTurnText.text = FedUiHelper.formatActiveTurnHeadline(turn)
+            binding.llFedTurnBanner.visibility = View.VISIBLE
+        } else {
+            binding.llFedTurnBanner.visibility = View.GONE
+        }
+    }
+
+    private fun openFedExposureSheetForCurrentSession() {
+        if (activeSessionKind != "main") return
+        val cid = rootConversationId.ifBlank { conversationId }.trim()
+        val sessionKey = when {
+            cid.isNotEmpty() -> "conv:$cid"
+            boundPid > 0L -> "pid:$boundPid"
+            else -> ""
+        }
+        val tabs = ChatSessionStore.getCachedConversations(boundHostId)?.tabs.orEmpty()
+        val activeTab = tabs.firstOrNull { t ->
+            (cid.isNotEmpty() && t.conversationId == cid) || (boundPid > 0L && t.wtPid == boundPid)
+        }
+        val cwd = activeTab?.cwd?.ifBlank { warmSession.contextStats?.cwd.orEmpty() }.orEmpty()
+            .ifBlank { activeTab?.resumeCwd.orEmpty() }
+            .ifBlank { AgyChatApp.instance.api.getCachedResumeMeta(boundHostId, cid)?.resumeCwd.orEmpty() }
+        val alias = resolveCurrentSessionAlias()
+        val displayTitle = if (alias.isNotEmpty()) "@$alias" else binding.tvChatTitle.text?.toString().orEmpty()
+        val pairedHosts = FedUiHelper.getCachedHosts(boundHostId)?.hosts.orEmpty()
+        FedSheetHelper.showFedExposureSheet(
+            activity = this,
+            scope = scope,
+            sessionKey = sessionKey,
+            displayTitle = displayTitle,
+            provider = activeProviderName(),
+            cwd = cwd,
+            existing = resolveCurrentFedExposure(),
+            pairedHosts = pairedHosts,
+            onChanged = { updated ->
+                if (::warmSession.isInitialized) {
+                    warmSession.fedExposure = updated
+                    warmSession.fedExposureSynced = true
+                }
+                updateTeamBadgeUi()
+            },
+            onOpenAudit = {
+                FedSheetHelper.showFedHubSheet(
+                    activity = this,
+                    scope = scope,
+                    initialTab = 1,
+                    onHostsChanged = { updateTeamBadgeUi() }
+                )
+            }
+        )
+    }
+
+    private fun presentDualTabMentionSheet(
+        localCandidates: List<Pair<String, AgyTabSummary>>,
+        pairedHosts: List<FedHostStatusView>
+    ) {
+        val dp = resources.displayMetrics.density
+        val (sheet, root) = ThemeHelper.createStyledSheet(this)
+        root.addView(
+            ThemeHelper.createSheetHeader(
+                this,
+                "@ 提及会话",
+                "切换选择本机活跃会话或已配对主机的已暴露会话"
+            )
+        )
+
+        var tabIdx = 0
+        val tabBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = FedUiHelper.buildColorBox(this@ChatActivity, R.color.bg_input, R.color.border_subtle, 10f)
+            setPadding((3 * dp).toInt(), (3 * dp).toInt(), (3 * dp).toInt(), (3 * dp).toInt())
+        }
+        val tvLocalTab = TextView(this).apply {
+            text = "本机会话 (${localCandidates.size})"
+            textSize = 13f
+            gravity = Gravity.CENTER
+            minHeight = (44 * dp).toInt()
+            isClickable = true
+            isFocusable = true
+        }
+        val tvCrossTab = TextView(this).apply {
+            text = "跨机会话 (${pairedHosts.size} 主机)"
+            textSize = 13f
+            gravity = Gravity.CENTER
+            minHeight = (44 * dp).toInt()
+            isClickable = true
+            isFocusable = true
+        }
+        tabBar.addView(tvLocalTab, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        tabBar.addView(tvCrossTab, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        root.addView(
+            tabBar,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = (10 * dp).toInt()
+            }
+        )
+
+        val localBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val crossBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+
+        if (localCandidates.isEmpty()) {
+            localBox.addView(TextView(this).apply {
+                text = "当前没有其他本机活跃会话"
+                textSize = 13f
+                setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_muted))
+                setPadding((4 * dp).toInt(), (12 * dp).toInt(), (4 * dp).toInt(), (12 * dp).toInt())
+            })
+        } else {
+            for ((code, tab) in localCandidates) {
+                val cleanAlias = tab.alias.trim()
+                val title = tab.title.ifBlank { code.ifBlank { cleanAlias } }
+                val insertToken = cleanAlias.ifEmpty { code }
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setBackgroundResource(R.drawable.bg_option_normal_ripple)
+                    setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        sheet.dismiss()
+                        insertMentionAtCursor(insertToken)
+                    }
+                }
+                card.addView(TextView(this).apply {
+                    text = "@$insertToken  $title"
+                    textSize = 13.5f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_primary))
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                card.addView(TextView(this).apply {
+                    text = "${SlashCompletionHelper.providerDisplayLabel(SlashCompletionHelper.effectiveProvider(tab))} · ${SlashCompletionHelper.sessionStateLabel(tab.runState)}"
+                    textSize = 11.5f
+                    setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_muted))
+                    setPadding(0, (2 * dp).toInt(), 0, 0)
+                })
+                localBox.addView(
+                    card,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = (6 * dp).toInt()
+                    }
+                )
+            }
+        }
+
+        val remoteJobs = mutableListOf<Job>()
+        val reqTag = HostTag(boundHostId, boundEpoch)
+
+        fun renderCrossTab() {
+            crossBox.removeAllViews()
+            for (h in pairedHosts) {
+                val status = FedUiHelper.describeFedHostStatus(h)
+                val (tColor, bColor, brColor) = FedUiHelper.resolveToneColors(this, status.tone)
+                val hostBox = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = FedUiHelper.buildColorBox(this@ChatActivity, R.color.bg_card, R.color.border_subtle, 10f)
+                    setPadding((11 * dp).toInt(), (9 * dp).toInt(), (11 * dp).toInt(), (9 * dp).toInt())
+                }
+                val head = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                head.addView(TextView(this).apply {
+                    text = "@${h.handle}"
+                    textSize = 13.5f
+                    typeface = Typeface.MONOSPACE
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_primary))
+                }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                head.addView(TextView(this).apply {
+                    text = status.label
+                    textSize = 10.5f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(tColor)
+                    background = FedUiHelper.buildPillRippleDrawable(this@ChatActivity, bColor, brColor, Color.TRANSPARENT, 999f)
+                    setPadding((7 * dp).toInt(), (2 * dp).toInt(), (7 * dp).toInt(), (2 * dp).toInt())
+                })
+                hostBox.addView(head)
+
+                val sessListBox = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(0, (6 * dp).toInt(), 0, 0)
+                }
+                hostBox.addView(sessListBox)
+                crossBox.addView(
+                    hostBox,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = (8 * dp).toInt()
+                    }
+                )
+
+                fun populateSessions(list: List<FedExposedSessionSummary>?, errMsg: String = "") {
+                    sessListBox.removeAllViews()
+                    if (errMsg.isNotBlank()) {
+                        sessListBox.addView(TextView(this).apply {
+                            text = errMsg
+                            textSize = 11.5f
+                            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.fed_amber_text))
+                        })
+                        return
+                    }
+                    if (list == null) {
+                        sessListBox.addView(TextView(this).apply {
+                            text = "正在加载已暴露会话…"
+                            textSize = 11.5f
+                            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_muted))
+                        })
+                        return
+                    }
+                    if (list.isEmpty()) {
+                        sessListBox.addView(TextView(this).apply {
+                            text = "暂无已暴露会话（需在对端会话开启跨机接入）"
+                            textSize = 11.5f
+                            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_muted))
+                        })
+                        return
+                    }
+                    for (s in list) {
+                        val seg = s.alias.trim().ifEmpty { s.shortCode.trim().ifEmpty { s.sessionKey.trim() } }
+                        val item = LinearLayout(this).apply {
+                            orientation = LinearLayout.VERTICAL
+                            setBackgroundResource(R.drawable.bg_option_normal_ripple)
+                            setPadding((9 * dp).toInt(), (7 * dp).toInt(), (9 * dp).toInt(), (7 * dp).toInt())
+                            isClickable = true
+                            isFocusable = true
+                            setOnClickListener {
+                                sheet.dismiss()
+                                insertMentionAtCursor("${h.handle}/$seg")
+                            }
+                        }
+                        item.addView(TextView(this).apply {
+                            text = "@${h.handle}/$seg  ${s.title.ifBlank { seg }}"
+                            textSize = 12.5f
+                            setTypeface(typeface, Typeface.BOLD)
+                            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.fed_blue_text))
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                        })
+                        val stLbl = if (s.busy) "运行中" else SlashCompletionHelper.sessionStateLabel(s.runState)
+                        val tierLbl = FedUiHelper.tierShortLabel(s.tier) + if (s.unsafeSoftCli) "(软)" else ""
+                        item.addView(TextView(this).apply {
+                            text = buildString {
+                                if (s.roleBadge.isNotBlank()) append(s.roleBadge).append(" · ")
+                                append(tierLbl).append(" · ").append(stLbl)
+                                if (s.workspaceName.isNotBlank()) append(" · ").append(s.workspaceName)
+                            }
+                            textSize = 11f
+                            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_muted))
+                        })
+                        sessListBox.addView(
+                            item,
+                            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                bottomMargin = (4 * dp).toInt()
+                            }
+                        )
+                    }
+                }
+
+                val cached = FedUiHelper.getCachedRemoteSessions(boundHostId, h.handle)
+                if (cached != null) {
+                    populateSessions(cached)
+                } else {
+                    populateSessions(null)
+                    remoteJobs.add(scope.launch {
+                        try {
+                            val fetched = withContext(Dispatchers.IO) {
+                                AgyChatApp.instance.api.getFedHostSessions(h.handle, reqTag)
+                            }
+                            if (!sheet.isShowing) return@launch
+                            FedUiHelper.putCachedRemoteSessions(boundHostId, h.handle, fetched)
+                            populateSessions(fetched)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (t: Throwable) {
+                            if (sheet.isShowing) populateSessions(null, "获取失败：${t.message ?: "对端离线"}")
+                        }
+                    })
+                }
+            }
+        }
+
+        fun updateTabs() {
+            val selBg = FedUiHelper.buildColorBox(this, R.color.bg_surface, R.color.border_subtle, 8f)
+            if (tabIdx == 0) {
+                tvLocalTab.background = selBg
+                tvLocalTab.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
+                tvLocalTab.setTypeface(null, Typeface.BOLD)
+                tvCrossTab.background = null
+                tvCrossTab.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
+                tvCrossTab.setTypeface(null, Typeface.NORMAL)
+                localBox.visibility = View.VISIBLE
+                crossBox.visibility = View.GONE
+            } else {
+                tvCrossTab.background = selBg
+                tvCrossTab.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
+                tvCrossTab.setTypeface(null, Typeface.BOLD)
+                tvLocalTab.background = null
+                tvLocalTab.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
+                tvLocalTab.setTypeface(null, Typeface.NORMAL)
+                localBox.visibility = View.GONE
+                crossBox.visibility = View.VISIBLE
+                renderCrossTab()
+            }
+        }
+        tvLocalTab.setOnClickListener { if (tabIdx != 0) { tabIdx = 0; updateTabs() } }
+        tvCrossTab.setOnClickListener { if (tabIdx != 1) { tabIdx = 1; updateTabs() } }
+        updateTabs()
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(localBox)
+            addView(crossBox)
+        }
+        val scroll = MaxHeightScrollView(this, (resources.displayMetrics.heightPixels * 0.65f).toInt()).apply {
+            isVerticalScrollBarEnabled = false
+            addView(container)
+        }
+        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        ThemeHelper.applyBottomSheetInsets(root, (18 * dp).toInt(), scroll, 200f)
+        sheet.setContentView(root)
+        sheet.behavior.apply {
+            isFitToContents = true
+            skipCollapsed = true
+            isDraggable = false
+            state = BottomSheetBehavior.STATE_EXPANDED
+        }
+        val lifecycleObserver = object : androidx.lifecycle.DefaultLifecycleObserver {
+            override fun onDestroy(owner: androidx.lifecycle.LifecycleOwner) {
+                remoteJobs.forEach { it.cancel() }
+                if (sheet.isShowing) runCatching { sheet.dismiss() }
+            }
+        }
+        lifecycle.addObserver(lifecycleObserver)
+        sheet.setOnDismissListener {
+            lifecycle.removeObserver(lifecycleObserver)
+            remoteJobs.forEach { it.cancel() }
+        }
+        sheet.show()
+    }
+
+    private fun sendDirectCrossHostMessage(
+        cmd: FedUiHelper.DirectCrossHostCommand,
+        queueIfBusy: Boolean
+    ) {
+        if (isSending) return
+        val reqTag = HostTag(boundHostId, boundEpoch)
+        val targetDisplay = "@${cmd.hostHandle}/${cmd.targetSession}"
+        isSending = true
+        updateActionButton()
+        scope.launch {
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    AgyChatApp.instance.api.sendFedMessage(
+                        host = cmd.hostHandle,
+                        session = cmd.targetSession,
+                        text = cmd.body,
+                        queueIfBusy = queueIfBusy,
+                        sourceWtPid = boundPid,
+                        sourceConversationId = rootConversationId.ifBlank { conversationId },
+                        hostTag = reqTag
+                    )
+                }
+                if (isFinishing || isDestroyed ||
+                    AgyChatApp.instance.getActiveHostId() != reqTag.hostId ||
+                    AgyChatApp.instance.currentHostEpoch() != reqTag.epoch
+                ) return@launch
+                activeFedAlert = null
+                clearInputAndDraft(preserveQuote = false)
+                val tracked = FedTrackedJob(
+                    reqId = res.reqId.ifBlank { "req-${System.currentTimeMillis()}" },
+                    targetHost = cmd.hostHandle,
+                    targetSession = cmd.targetSession,
+                    state = res.state.ifBlank { if (res.queued) "QUEUED" else "OPEN" },
+                    queued = res.queued,
+                    redactedCount = res.redactedCount,
+                    redactedCategories = res.redactionSummary
+                )
+                activeFedJobs.removeAll { it.reqId == tracked.reqId }
+                activeFedJobs.add(0, tracked)
+                if (activeFedJobs.size > 4) {
+                    activeFedJobs.removeAt(activeFedJobs.lastIndex)
+                }
+                renderFedAlertSlot()
+                val toast = if (tracked.queued) {
+                    "已排入 $targetDisplay 队列"
+                } else {
+                    "已发送跨机请求到 $targetDisplay"
+                }
+                Toast.makeText(this@ChatActivity, toast, Toast.LENGTH_SHORT).show()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                if (isFinishing || isDestroyed || t is HostSwitchingException ||
+                    AgyChatApp.instance.getActiveHostId() != reqTag.hostId ||
+                    AgyChatApp.instance.currentHostEpoch() != reqTag.epoch
+                ) return@launch
+                val rec = if (t is FedApiException) {
+                    FedUiHelper.buildFedRecoveryInfo(
+                        httpCode = t.httpCode,
+                        errorCode = t.errorCode,
+                        ruleId = t.ruleId,
+                        runState = t.runState,
+                        targetDisplay = targetDisplay,
+                        rawMessage = t.message
+                    )
+                } else {
+                    FedUiHelper.buildFedRecoveryInfo(
+                        httpCode = 0,
+                        errorCode = "network_error",
+                        targetDisplay = targetDisplay,
+                        rawMessage = t.message ?: "网络连接失败"
+                    )
+                }
+                // Preserve composer draft on any cross-host failure so user can edit and retry.
+                activeFedAlert = FedAlertCardState(
+                    info = rec,
+                    pendingCommand = if (rec.canQueueRetry) cmd else null
+                )
+                renderFedAlertSlot()
+            } finally {
+                isSending = false
+                if (!isFinishing && !isDestroyed) {
+                    updateActionButton()
+                }
+            }
+        }
+    }
+
+    private fun pollFedJob(job: FedTrackedJob) {
+        if (job.polling || job.cancelling) return
+        val reqTag = HostTag(boundHostId, boundEpoch)
+        job.polling = true
+        renderFedAlertSlot()
+        scope.launch {
+            try {
+                val rec = withContext(Dispatchers.IO) {
+                    AgyChatApp.instance.api.getFedReqStatus(job.reqId, reqTag)
+                }
+                if (isFinishing || isDestroyed ||
+                    AgyChatApp.instance.getActiveHostId() != reqTag.hostId ||
+                    AgyChatApp.instance.currentHostEpoch() != reqTag.epoch
+                ) return@launch
+                job.state = rec.state.ifBlank { job.state }
+                job.resultBody = rec.resultBody
+                job.errorCode = rec.errorCode
+                job.ruleId = rec.ruleId
+                val resRedTotal = rec.resultRedactions.values.sum()
+                if (resRedTotal > 0) {
+                    job.redactedCount = resRedTotal
+                    job.redactedCategories = rec.resultRedactions
+                }
+                if (job.resultBody.isNotBlank()) job.expanded = true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                if (!isFinishing && !isDestroyed && t !is HostSwitchingException &&
+                    AgyChatApp.instance.getActiveHostId() == reqTag.hostId &&
+                    AgyChatApp.instance.currentHostEpoch() == reqTag.epoch
+                ) {
+                    Toast.makeText(this@ChatActivity, "刷新失败：${t.message}", Toast.LENGTH_SHORT).show()
+                }
+            } finally {
+                job.polling = false
+                if (!isFinishing && !isDestroyed &&
+                    AgyChatApp.instance.getActiveHostId() == reqTag.hostId &&
+                    AgyChatApp.instance.currentHostEpoch() == reqTag.epoch
+                ) renderFedAlertSlot()
+            }
+        }
+    }
+
+    private fun cancelFedJob(job: FedTrackedJob) {
+        if (job.cancelling) return
+        val reqTag = HostTag(boundHostId, boundEpoch)
+        job.cancelling = true
+        renderFedAlertSlot()
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    AgyChatApp.instance.api.cancelFedReq(job.reqId, reqTag)
+                }
+                if (isFinishing || isDestroyed ||
+                    AgyChatApp.instance.getActiveHostId() != reqTag.hostId ||
+                    AgyChatApp.instance.currentHostEpoch() != reqTag.epoch
+                ) return@launch
+                job.state = "CLOSED"
+                renderFedAlertSlot()
+                Toast.makeText(this@ChatActivity, "已发送取消请求", Toast.LENGTH_SHORT).show()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                if (!isFinishing && !isDestroyed && t !is HostSwitchingException &&
+                    AgyChatApp.instance.getActiveHostId() == reqTag.hostId &&
+                    AgyChatApp.instance.currentHostEpoch() == reqTag.epoch
+                ) {
+                    Toast.makeText(this@ChatActivity, "取消失败：${t.message}", Toast.LENGTH_SHORT).show()
+                }
+            } finally {
+                job.cancelling = false
+                if (!isFinishing && !isDestroyed &&
+                    AgyChatApp.instance.getActiveHostId() == reqTag.hostId &&
+                    AgyChatApp.instance.currentHostEpoch() == reqTag.epoch
+                ) renderFedAlertSlot()
+            }
+        }
+    }
+
+    private fun renderFedAlertSlot() {
+        if (!::binding.isInitialized) return
+        val slot = binding.llFedAlertSlot
+        slot.removeAllViews()
+        val alert = activeFedAlert
+        if (alert == null && activeFedJobs.isEmpty()) {
+            slot.visibility = View.GONE
+            return
+        }
+        val dp = resources.displayMetrics.density
+        slot.visibility = View.VISIBLE
+
+        if (alert != null) {
+            val info = alert.info
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = FedUiHelper.buildColorBox(this@ChatActivity, R.color.fed_amber_bg, R.color.fed_amber_border, 10f)
+                setPadding((11 * dp).toInt(), (9 * dp).toInt(), (11 * dp).toInt(), (9 * dp).toInt())
+            }
+            val top = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val iconColor = ContextCompat.getColor(this, R.color.fed_amber_text)
+            top.addView(ImageView(this).apply {
+                layoutParams = LinearLayout.LayoutParams((15 * dp).toInt(), (15 * dp).toInt())
+                setImageDrawable(FedUiHelper.buildTintedIcon(this@ChatActivity, R.drawable.ic_fed_warn, iconColor, 15f))
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            })
+            top.addView(TextView(this).apply {
+                text = info.title
+                textSize = 12.5f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(iconColor)
+                setPadding((6 * dp).toInt(), 0, (6 * dp).toInt(), 0)
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            top.addView(TextView(this).apply {
+                text = "关闭"
+                textSize = 11.5f
+                gravity = Gravity.CENTER
+                minHeight = (44 * dp).toInt()
+                setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_muted))
+                setPadding((10 * dp).toInt(), (4 * dp).toInt(), (6 * dp).toInt(), (4 * dp).toInt())
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    activeFedAlert = null
+                    renderFedAlertSlot()
+                }
+            })
+            card.addView(top)
+
+            card.addView(TextView(this).apply {
+                text = buildString {
+                    append(info.summary)
+                    if (info.guidance.isNotBlank()) {
+                        append("\n")
+                        append(info.guidance)
+                    }
+                }
+                textSize = 11.5f
+                setLineSpacing(0f, 1.22f)
+                setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_primary))
+                setPadding(0, (4 * dp).toInt(), 0, 0)
+            })
+
+            val actionRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END
+                setPadding(0, (7 * dp).toInt(), 0, 0)
+            }
+            var hasBtn = false
+            if (info.canQueueRetry && alert.pendingCommand != null) {
+                hasBtn = true
+                val cmdToQueue = alert.pendingCommand
+                actionRow.addView(TextView(this).apply {
+                    text = "加入对端队列"
+                    textSize = 12f
+                    setTypeface(typeface, Typeface.BOLD)
+                    gravity = Gravity.CENTER
+                    minHeight = (44 * dp).toInt()
+                    setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.fed_amber_text))
+                    background = FedUiHelper.buildPillRippleDrawable(
+                        this@ChatActivity,
+                        ContextCompat.getColor(this@ChatActivity, R.color.bg_surface),
+                        ContextCompat.getColor(this@ChatActivity, R.color.fed_amber_border),
+                        ContextCompat.getColor(this@ChatActivity, R.color.fed_ripple_amber),
+                        cornerRadiusDp = 999f
+                    )
+                    setPadding((14 * dp).toInt(), (6 * dp).toInt(), (14 * dp).toInt(), (6 * dp).toInt())
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener { sendDirectCrossHostMessage(cmdToQueue, queueIfBusy = true) }
+                })
+            }
+            if (info.copyCommand.isNotBlank()) {
+                hasBtn = true
+                actionRow.addView(TextView(this).apply {
+                    text = "复制 ${info.copyCommand}"
+                    textSize = 12f
+                    gravity = Gravity.CENTER
+                    minHeight = (44 * dp).toInt()
+                    typeface = Typeface.MONOSPACE
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.fed_blue_text))
+                    background = FedUiHelper.buildPillRippleDrawable(
+                        this@ChatActivity,
+                        ContextCompat.getColor(this@ChatActivity, R.color.fed_blue_bg),
+                        ContextCompat.getColor(this@ChatActivity, R.color.fed_blue_border),
+                        ContextCompat.getColor(this@ChatActivity, R.color.fed_ripple_blue),
+                        cornerRadiusDp = 999f
+                    )
+                    setPadding((12 * dp).toInt(), (6 * dp).toInt(), (12 * dp).toInt(), (6 * dp).toInt())
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("fed_cmd", info.copyCommand))
+                        Toast.makeText(this@ChatActivity, "已复制命令", Toast.LENGTH_SHORT).show()
+                    }
+                })
+            }
+            if (hasBtn) card.addView(actionRow)
+            slot.addView(
+                card,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    if (activeFedJobs.isNotEmpty()) bottomMargin = (6 * dp).toInt()
+                }
+            )
+        }
+
+        for ((idx, job) in activeFedJobs.withIndex()) {
+            val st = job.state.uppercase(Locale.ROOT)
+            val isTerminal = FedUiHelper.isReqTerminalState(st)
+            val tone = when (st) {
+                "DONE" -> FedUiHelper.HostStatusTone.GREEN
+                "REJECTED", "TIMED_OUT", "FAILED" -> FedUiHelper.HostStatusTone.AMBER
+                "CLOSED", "CANCELLED" -> FedUiHelper.HostStatusTone.MUTED
+                else -> FedUiHelper.HostStatusTone.BLUE
+            }
+            val (tColor, bColor, brColor) = FedUiHelper.resolveToneColors(this, tone)
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = FedUiHelper.buildColorBox(this@ChatActivity, R.color.bg_card, R.color.border_subtle, 10f)
+                setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
+            }
+            val head = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            head.addView(TextView(this).apply {
+                text = when (st) {
+                    "DONE" -> "已完成"
+                    "REJECTED" -> "已拒绝"
+                    "FAILED" -> "失败"
+                    "TIMED_OUT" -> "已超时"
+                    "CLOSED", "CANCELLED" -> "已取消"
+                    "QUEUED" -> "排队中"
+                    "ACKED" -> "处理中"
+                    else -> "异步已发出"
+                }
+                textSize = 10.5f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(tColor)
+                background = FedUiHelper.buildPillRippleDrawable(this@ChatActivity, bColor, brColor, Color.TRANSPARENT, 999f)
+                setPadding((7 * dp).toInt(), (2 * dp).toInt(), (7 * dp).toInt(), (2 * dp).toInt())
+            })
+            head.addView(TextView(this).apply {
+                text = "@${job.targetHost}/${job.targetSession}"
+                textSize = 12f
+                typeface = Typeface.MONOSPACE
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_primary))
+                setPadding((6 * dp).toInt(), 0, (4 * dp).toInt(), 0)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            head.addView(TextView(this).apply {
+                text = "移除"
+                textSize = 11.5f
+                gravity = Gravity.CENTER
+                minHeight = (44 * dp).toInt()
+                setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_muted))
+                setPadding((8 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt())
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    activeFedJobs.removeAll { it.reqId == job.reqId }
+                    renderFedAlertSlot()
+                }
+            })
+            card.addView(head)
+
+            if (job.redactedCount > 0) {
+                val cats = FedUiHelper.formatRedactedCategories(job.redactedCategories)
+                card.addView(TextView(this).apply {
+                    text = if (cats.isNotEmpty()) "已脱敏 ${job.redactedCount} 处：$cats" else "已脱敏 ${job.redactedCount} 处"
+                    textSize = 11f
+                    setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.fed_blue_text))
+                    setPadding(0, (4 * dp).toInt(), 0, 0)
+                })
+            }
+            if (job.errorCode.isNotBlank() || job.errorMessage.isNotBlank() || job.ruleId.isNotBlank()) {
+                card.addView(TextView(this).apply {
+                    text = buildString {
+                        if (job.ruleId.isNotBlank()) append("规则 ${job.ruleId} · ")
+                        append(job.errorMessage.ifBlank { job.errorCode })
+                    }
+                    textSize = 11.5f
+                    setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.fed_amber_text))
+                    setPadding(0, (4 * dp).toInt(), 0, 0)
+                })
+            }
+            if (job.resultBody.isNotBlank() && job.expanded) {
+                card.addView(TextView(this).apply {
+                    text = job.resultBody
+                    textSize = 12f
+                    setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_primary))
+                    background = FedUiHelper.buildColorBox(this@ChatActivity, R.color.bg_input, R.color.border_subtle, 8f)
+                    setPadding((8 * dp).toInt(), (6 * dp).toInt(), (8 * dp).toInt(), (6 * dp).toInt())
+                    setTextIsSelectable(true)
+                    maxLines = 8
+                    ellipsize = TextUtils.TruncateAt.END
+                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = (5 * dp).toInt()
+                })
+            }
+
+            val bar = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END
+                setPadding(0, (4 * dp).toInt(), 0, 0)
+            }
+            if (!isTerminal) {
+                bar.addView(TextView(this).apply {
+                    text = if (job.polling) "刷新中…" else "拉取状态"
+                    textSize = 12f
+                    gravity = Gravity.CENTER
+                    minHeight = (44 * dp).toInt()
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.fed_blue_text))
+                    setPadding((10 * dp).toInt(), (4 * dp).toInt(), (10 * dp).toInt(), (4 * dp).toInt())
+                    isClickable = !job.polling && !job.cancelling
+                    isFocusable = true
+                    setOnClickListener { pollFedJob(job) }
+                })
+                bar.addView(TextView(this).apply {
+                    text = if (job.cancelling) "取消中…" else "取消"
+                    textSize = 12f
+                    gravity = Gravity.CENTER
+                    minHeight = (44 * dp).toInt()
+                    setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.fed_red_text))
+                    setPadding((10 * dp).toInt(), (4 * dp).toInt(), (6 * dp).toInt(), (4 * dp).toInt())
+                    isClickable = !job.cancelling
+                    isFocusable = true
+                    setOnClickListener { cancelFedJob(job) }
+                })
+            } else if (job.resultBody.isNotBlank()) {
+                bar.addView(TextView(this).apply {
+                    text = if (job.expanded) "折叠结果" else "展开结果"
+                    textSize = 12f
+                    gravity = Gravity.CENTER
+                    minHeight = (44 * dp).toInt()
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.fed_blue_text))
+                    setPadding((10 * dp).toInt(), (4 * dp).toInt(), (10 * dp).toInt(), (4 * dp).toInt())
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        job.expanded = !job.expanded
+                        renderFedAlertSlot()
+                    }
+                })
+                bar.addView(TextView(this).apply {
+                    text = "复制结果"
+                    textSize = 12f
+                    gravity = Gravity.CENTER
+                    minHeight = (44 * dp).toInt()
+                    setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_secondary))
+                    setPadding((10 * dp).toInt(), (4 * dp).toInt(), (6 * dp).toInt(), (4 * dp).toInt())
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("fed_result", job.resultBody))
+                        Toast.makeText(this@ChatActivity, "已复制脱敏结果", Toast.LENGTH_SHORT).show()
+                    }
+                })
+            }
+            if (bar.childCount > 0) card.addView(bar)
+            slot.addView(
+                card,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    if (idx < activeFedJobs.lastIndex) bottomMargin = (6 * dp).toInt()
+                }
+            )
+        }
     }
 
     private fun insertMentionAtCursor(code: String) {
@@ -3218,6 +4256,7 @@ class ChatActivity : AppCompatActivity() {
         activeAliasSheet = null
         runCatching { activeBtwSheet?.dismiss() }
         activeBtwSheet = null
+        resetFedTransientState()
         if (forceResetBlank || newConvId.isBlank()) {
             BtwSheetHelper.clearPidCache(boundHostId, boundPid)
         }
@@ -3321,6 +4360,9 @@ class ChatActivity : AppCompatActivity() {
         }
         teamRefreshJob?.cancel()
         teamRefreshJob = null
+        fedHostsFetchJob?.cancel()
+        fedHostsFetchJob = null
+        cancelFedStage2Fetch()
         headerBadgeTickerJob?.cancel()
         headerBadgeTickerJob = null
         cancelInitialHttpFallback()
@@ -3374,6 +4416,7 @@ class ChatActivity : AppCompatActivity() {
         slashCatalogJob?.cancel()
         mentionTabsFetchJob?.cancel()
         teamRefreshJob?.cancel()
+        resetFedTransientState()
         cancelInitialHttpFallback()
         initialLoadJob?.cancel()
         initialLoadJob = null
@@ -4910,6 +5953,7 @@ class ChatActivity : AppCompatActivity() {
         activeAliasSheet = null
         runCatching { activeBtwSheet?.dismiss() }
         activeBtwSheet = null
+        resetFedTransientState()
 
         // Persist current session's scroll position and (for main session) unsent draft without breaking its tab binding.
         if (activeSessionKind == "main") {
@@ -5452,6 +6496,8 @@ class ChatActivity : AppCompatActivity() {
         updateAliasBadgeUi()
         if (activeSessionKind != "main") {
             currentTeamInfo = null
+            binding.tvChatFedBadge.visibility = View.GONE
+            binding.llFedTurnBanner.visibility = View.GONE
             binding.tvChatTaskBadge.visibility = View.GONE
             binding.tvChatTimerBadge.visibility = View.GONE
             binding.tvChatTeamBadge.visibility = View.GONE
@@ -5459,6 +6505,7 @@ class ChatActivity : AppCompatActivity() {
             syncHeaderBadgeTicker(false)
             return
         }
+        updateFedHeaderUi()
         val activeTasks = resolveActiveTasksForHeader()
         if (activeTasks.isNotEmpty()) {
             binding.tvChatTaskBadge.visibility = View.VISIBLE
@@ -5491,6 +6538,7 @@ class ChatActivity : AppCompatActivity() {
             binding.tvChatTeamBadge.visibility = View.GONE
         }
         val anyChipVisible = binding.tvChatAliasBadge.visibility == View.VISIBLE ||
+            binding.tvChatFedBadge.visibility == View.VISIBLE ||
             binding.tvChatTaskBadge.visibility == View.VISIBLE ||
             binding.tvChatTimerBadge.visibility == View.VISIBLE ||
             binding.tvChatTeamBadge.visibility == View.VISIBLE
@@ -5813,6 +6861,17 @@ class ChatActivity : AppCompatActivity() {
                 hideSlashSuggestions()
                 openBtwSheet(btwQuestion)
                 return
+            }
+            if (activeSessionKind == "main" && warmSession.pendingQuote == null) {
+                val pairedHosts = FedUiHelper.getCachedHosts(boundHostId)?.hosts.orEmpty()
+                val directFed = FedUiHelper.parseDirectCrossHostCommand(text, pairedHosts)
+                if (directFed != null) {
+                    lastSendOrStopActionAtMs = android.os.SystemClock.elapsedRealtime()
+                    binding.btnSend.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    hideSlashSuggestions()
+                    sendDirectCrossHostMessage(directFed, queueIfBusy = false)
+                    return
+                }
             }
         }
         if (boundPid <= 0L) {
@@ -7322,6 +8381,37 @@ class ChatActivity : AppCompatActivity() {
                     subtitle = "设置全局唯一 @别名、自定义会话标题或 AI 自动总结"
                 ) { showEditTitleSheet(focusAlias = false) }
             )
+            val curFedExp = resolveCurrentFedExposure()
+            sessionItems.add(
+                GlobalMoreSheetHelper.MenuItem.Action(
+                    title = "跨机接入设置",
+                    value = if (curFedExp != null) {
+                        "${FedUiHelper.tierShortLabel(curFedExp.tier)} · ${FedUiHelper.formatFedExposureRemaining(curFedExp.expiresAtMs, curFedExp.sessionLifetime)}"
+                    } else {
+                        "未暴露"
+                    },
+                    subtitle = "控制是否允许已配对电脑跨机接入本会话（默认零暴露）"
+                ) { openFedExposureSheetForCurrentSession() }
+            )
+            val cachedFedHub = FedUiHelper.getCachedHosts(boundHostId)
+            sessionItems.add(
+                GlobalMoreSheetHelper.MenuItem.Action(
+                    title = "跨主机协同与互信",
+                    value = when {
+                        cachedFedHub?.lockdown == true -> "已急停"
+                        cachedFedHub != null && cachedFedHub.hosts.isNotEmpty() -> "${cachedFedHub.hosts.size} 台主机"
+                        else -> "管理"
+                    },
+                    subtitle = "查看已配对主机状态、一键全局急停与跨机审计日志",
+                    isDangerous = cachedFedHub?.lockdown == true
+                ) {
+                    FedSheetHelper.showFedHubSheet(
+                        activity = this@ChatActivity,
+                        scope = scope,
+                        onHostsChanged = { updateTeamBadgeUi() }
+                    )
+                }
+            )
         }
         sessionItems.add(
             GlobalMoreSheetHelper.MenuItem.Action(
@@ -8285,12 +9375,33 @@ class ChatMessageAdapter(
         ) {
             val parsed = ChatQuoteHelper.extractAll(item.content)
             bindImageStrip(parsed.imagePaths, scope, hostTag, onPreviewImage)
-            val cleanText = parsed.bodyText
+            val rawCleanText = parsed.bodyText
+            val inboundFed = FedUiHelper.parseInboundFedMessage(rawCleanText)
+            val cleanText = inboundFed?.body ?: rawCleanText
             val displayText = if (parsed.isVoice && cleanText.isNotEmpty()) "🎙️ $cleanText" else cleanText
+            if (inboundFed != null) {
+                val ctx = b.root.context
+                val isCtrl = inboundFed.tier.equals("controlled_task", ignoreCase = true)
+                val tColor = ContextCompat.getColor(ctx, if (isCtrl) R.color.fed_amber_text else R.color.fed_blue_text)
+                val bgRes = if (isCtrl) R.color.fed_amber_bg else R.color.fed_blue_bg
+                val brRes = if (isCtrl) R.color.fed_amber_border else R.color.fed_blue_border
+                b.llUserFedHeader.background = FedUiHelper.buildColorBox(ctx, bgRes, brRes, 7f)
+                b.ivUserFedIcon.setImageDrawable(FedUiHelper.buildTintedIcon(ctx, R.drawable.ic_fed_globe, tColor, 12f))
+                b.tvUserFedHeader.setTextColor(tColor)
+                val fromStr = buildString {
+                    append("跨机入站 · @").append(inboundFed.fromHost)
+                    if (inboundFed.fromSession.isNotBlank()) append("/").append(inboundFed.fromSession)
+                    append(" · ").append(FedUiHelper.tierShortLabel(inboundFed.tier))
+                }
+                b.tvUserFedHeader.text = fromStr
+                b.llUserFedHeader.visibility = View.VISIBLE
+            } else {
+                b.llUserFedHeader.visibility = View.GONE
+            }
             bindQuoteAndLocalPaths(
                 quote = parsed.quote,
                 localPaths = parsed.localPaths,
-                hasBodyText = displayText.isNotEmpty(),
+                hasBodyText = displayText.isNotEmpty() || inboundFed != null,
                 onJumpToQuoteSeq = onJumpToQuoteSeq,
                 onCopyLocalPath = onCopyLocalPath
             )
@@ -8338,6 +9449,7 @@ class ChatMessageAdapter(
             onCopyLocalPath: (LocalPathRef) -> Unit,
             onOptimisticClick: (OptimisticPrompt) -> Unit
         ) {
+            b.llUserFedHeader.visibility = View.GONE
             val parsed = ChatQuoteHelper.extractAll(opt.text)
             bindImageStrip(parsed.imagePaths, scope, hostTag, onPreviewImage)
             val cleanText = parsed.bodyText

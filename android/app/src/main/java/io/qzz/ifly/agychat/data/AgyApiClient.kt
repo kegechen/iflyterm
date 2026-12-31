@@ -2533,4 +2533,255 @@ class AgyApiClient(
         }
         return base
     }
+
+    // =========================================================================
+    // Cross-Host Agent Federation APIs (/api/fed/*)
+    // =========================================================================
+
+    private fun executeFedRequest(req: Request): String {
+        client.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (resp.isSuccessful) {
+                return body
+            }
+            val parsed = runCatching { JSONObject(body) }.getOrNull()
+            val errCode = parsed?.optString("code", "")?.trim()
+                ?.ifEmpty { parsed.optString("error_code", "").trim() }
+                ?.ifEmpty { parsed.optString("error", "").trim() }
+                .orEmpty()
+            val ruleId = parsed?.optString("rule_id", "")?.trim().orEmpty()
+            val runState = parsed?.optString("run_state", "")?.trim().orEmpty()
+            val msg = parsed?.optString("message", "")?.trim()
+                ?.ifEmpty { parsed.optString("error", "").trim() }
+                ?.ifEmpty { "HTTP ${resp.code}" }
+                ?: "HTTP ${resp.code}: ${body.take(160)}"
+            throw FedApiException(
+                httpCode = resp.code,
+                errorCode = errCode,
+                ruleId = ruleId,
+                runState = runState,
+                rawBody = body,
+                message = msg
+            )
+        }
+    }
+
+    fun getFedHosts(hostTag: HostTag = hostTagProvider()): FedHostsPayload {
+        val base = requireBaseUrl()
+        val req = newReq("$base/api/fed/hosts", hostTag).get().build()
+        return AgyJsonParser.parseFedHostsPayload(executeFedRequest(req))
+    }
+
+    fun renameFedHost(
+        hostHandleOrFp: String,
+        newHandle: String,
+        hostTag: HostTag = hostTagProvider()
+    ) {
+        val base = requireBaseUrl()
+        val payload = JSONObject().apply {
+            put("host", hostHandleOrFp.trim())
+            put("new_handle", newHandle.trim())
+        }
+        val req = newReq("$base/api/fed/hosts/alias", hostTag)
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        executeFedRequest(req)
+    }
+
+    fun revokeFedHost(
+        hostHandleOrFp: String,
+        hostTag: HostTag = hostTagProvider()
+    ) {
+        val base = requireBaseUrl()
+        val payload = JSONObject().apply {
+            put("host", hostHandleOrFp.trim())
+        }
+        val req = newReq("$base/api/fed/hosts/revoke", hostTag)
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        executeFedRequest(req)
+    }
+
+    fun setFedLockdown(
+        enabled: Boolean,
+        reason: String = if (enabled) "manual_android_killswitch" else "",
+        hostTag: HostTag = hostTagProvider()
+    ): Boolean {
+        val base = requireBaseUrl()
+        val payload = JSONObject().apply {
+            put("lockdown", enabled)
+            if (reason.isNotBlank()) put("reason", reason.trim())
+        }
+        val req = newReq("$base/api/fed/lockdown", hostTag)
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        val raw = executeFedRequest(req)
+        return runCatching {
+            val obj = JSONObject(raw)
+            obj.optJSONObject("config")?.optBoolean("lockdown", enabled)
+                ?: obj.optBoolean("lockdown", enabled)
+        }.getOrDefault(enabled)
+    }
+
+    fun getFedHostSessions(
+        handle: String,
+        hostTag: HostTag = hostTagProvider()
+    ): List<FedExposedSessionSummary> {
+        val base = requireBaseUrl()
+        val seg = URLEncoder.encode(handle.trim(), "UTF-8").replace("+", "%20")
+        val req = newReq("$base/api/fed/hosts/$seg/sessions", hostTag)
+            .get()
+            .build()
+        return AgyJsonParser.parseFedExposedSessions(executeFedRequest(req))
+    }
+
+    fun saveFedExposure(
+        sessionKey: String,
+        tier: String,
+        expiresAtMs: Long,
+        sessionLifetime: Boolean = false,
+        allowedRoots: List<String> = emptyList(),
+        allowedPrincipals: List<String> = emptyList(),
+        unsafeSoftCli: Boolean = false,
+        hostTag: HostTag = hostTagProvider()
+    ): FedExposureSummary? {
+        val base = requireBaseUrl()
+        val payload = JSONObject().apply {
+            put("session_key", sessionKey.trim())
+            put("tier", tier.trim())
+            if (expiresAtMs > 0L) put("expires_at_ms", expiresAtMs)
+            put("session_lifetime", sessionLifetime)
+            val rootsArr = JSONArray()
+            allowedRoots.forEach { r ->
+                val t = r.trim()
+                if (t.isNotEmpty()) rootsArr.put(t)
+            }
+            put("allowed_roots", rootsArr)
+            val principalsArr = JSONArray()
+            allowedPrincipals.forEach { p ->
+                val t = p.trim().lowercase(java.util.Locale.ROOT)
+                if (t.isNotEmpty()) principalsArr.put(t)
+            }
+            put("allowed_principals", principalsArr)
+            if (unsafeSoftCli) put("unsafe_soft_cli", true)
+        }
+        val req = newReq("$base/api/fed/exposures", hostTag)
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        val raw = executeFedRequest(req)
+        val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+        return AgyJsonParser.parseFedExposureSummary(obj.optJSONObject("exposure") ?: obj.optJSONObject("grant") ?: obj)
+    }
+
+    fun revokeFedExposure(
+        grantIdOrSessionKey: String,
+        hostTag: HostTag = hostTagProvider()
+    ) {
+        val base = requireBaseUrl()
+        val seg = URLEncoder.encode(grantIdOrSessionKey.trim(), "UTF-8").replace("+", "%20")
+        val req = newReq("$base/api/fed/exposures/$seg", hostTag)
+            .delete()
+            .build()
+        executeFedRequest(req)
+    }
+
+    fun forceTakeoverFedTurn(
+        wtPid: Long,
+        hostTag: HostTag = hostTagProvider()
+    ) {
+        val base = requireBaseUrl()
+        val req = newReq("$base/api/fed/turns/$wtPid/takeover", hostTag)
+            .post("{}".toRequestBody(jsonMedia))
+            .build()
+        executeFedRequest(req)
+    }
+
+    fun sendFedMessage(
+        host: String,
+        session: String,
+        text: String,
+        queueIfBusy: Boolean = false,
+        sourceWtPid: Long = 0L,
+        sourceConversationId: String = "",
+        tier: String = "",
+        kind: String = "req",
+        hostTag: HostTag = hostTagProvider()
+    ): FedSendResult {
+        val base = requireBaseUrl()
+        val cleanConv = sourceConversationId.trim()
+        val sourceSession = when {
+            cleanConv.startsWith("conv:") || cleanConv.startsWith("pid:") -> cleanConv
+            cleanConv.isNotEmpty() -> "conv:$cleanConv"
+            else -> ""
+        }
+        val payload = JSONObject().apply {
+            put("host", host.trim())
+            put("session", session.trim())
+            put("text", text)
+            if (kind.isNotBlank()) put("kind", kind.trim())
+            if (tier.isNotBlank()) put("tier", tier.trim())
+            if (queueIfBusy) put("queue_if_busy", true)
+            if (sourceWtPid > 0L) put("source_wt_pid", sourceWtPid)
+            if (sourceSession.isNotEmpty()) put("source_session", sourceSession)
+        }
+        val req = newReq("$base/api/fed/send", hostTag)
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        return AgyJsonParser.parseFedSendResult(executeFedRequest(req))
+    }
+
+    fun getFedReqStatus(
+        reqId: String,
+        hostTag: HostTag = hostTagProvider()
+    ): FedReqRecord {
+        val base = requireBaseUrl()
+        val seg = URLEncoder.encode(reqId.trim(), "UTF-8").replace("+", "%20")
+        val req = newReq("$base/api/fed/reqs/$seg", hostTag)
+            .get()
+            .build()
+        return AgyJsonParser.parseFedReqRecord(executeFedRequest(req))
+    }
+
+    fun cancelFedReq(
+        reqId: String,
+        hostTag: HostTag = hostTagProvider()
+    ) {
+        val base = requireBaseUrl()
+        val seg = URLEncoder.encode(reqId.trim(), "UTF-8").replace("+", "%20")
+        val req = newReq("$base/api/fed/reqs/$seg/cancel", hostTag)
+            .post("{}".toRequestBody(jsonMedia))
+            .build()
+        executeFedRequest(req)
+    }
+
+    fun getFedAudit(
+        host: String = "",
+        decision: String = "",
+        direction: String = "",
+        reqId: String = "",
+        tail: Int = 50,
+        hostTag: HostTag = hostTagProvider()
+    ): FedAuditPayload {
+        val base = requireBaseUrl()
+        val params = mutableListOf<String>()
+        if (host.isNotBlank()) params.add("host=${URLEncoder.encode(host.trim(), "UTF-8")}")
+        if (decision.isNotBlank()) params.add("decision=${URLEncoder.encode(decision.trim(), "UTF-8")}")
+        if (direction.isNotBlank()) params.add("direction=${URLEncoder.encode(direction.trim(), "UTF-8")}")
+        if (reqId.isNotBlank()) params.add("req_id=${URLEncoder.encode(reqId.trim(), "UTF-8")}")
+        if (tail > 0) params.add("tail=$tail")
+        val qs = if (params.isEmpty()) "" else "?" + params.joinToString("&")
+        val req = newReq("$base/api/fed/audit$qs", hostTag)
+            .get()
+            .build()
+        return AgyJsonParser.parseFedAuditPayload(executeFedRequest(req))
+    }
 }
+
+class FedApiException(
+    val httpCode: Int,
+    val errorCode: String,
+    val ruleId: String = "",
+    val runState: String = "",
+    val rawBody: String = "",
+    override val message: String = "HTTP $httpCode"
+) : IOException(message)

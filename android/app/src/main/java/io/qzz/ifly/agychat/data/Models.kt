@@ -237,6 +237,8 @@ data class AgyTabSummary(
     val alias: String = "",
     val mentionLabel: String = "",
     val role: SessionRoleSummary? = null,
+    val fedExposure: FedExposureSummary? = null,
+    val activeFedTurn: FedActiveTurnSummary? = null,
     val resumeCwd: String = "",
     val resumeCwdSource: String = "",
     val resumeCmd: String = "",
@@ -275,6 +277,8 @@ data class AgyConversationSummary(
     val draftUpdatedAt: Long = 0L,
     val alias: String = "",
     val role: SessionRoleSummary? = null,
+    val fedExposure: FedExposureSummary? = null,
+    val activeFedTurn: FedActiveTurnSummary? = null,
     val resumeCwd: String = "",
     val resumeCwdSource: String = "",
     val resumeCmd: String = "",
@@ -763,6 +767,10 @@ data class ChatSnapshot(
     val role: SessionRoleSummary? = null,
     val hasTeamField: Boolean = false,
     val team: SessionTeamInfo? = null,
+    val hasFedExposureField: Boolean = false,
+    val fedExposure: FedExposureSummary? = null,
+    val hasActiveFedTurnField: Boolean = false,
+    val activeFedTurn: FedActiveTurnSummary? = null,
     val hasResumeMetaFields: Boolean = false,
     val resumeCwd: String = "",
     val resumeCwdSource: String = "",
@@ -882,6 +890,8 @@ object AgyJsonParser {
                     alias = o.optString("alias", "").trim(),
                     mentionLabel = o.optString("mention_label", "").trim(),
                     role = parseSessionRoleSummary(o.optJSONObject("role")),
+                    fedExposure = parseFedExposureSummary(o.optJSONObject("fed_exposure")),
+                    activeFedTurn = parseFedActiveTurnSummary(o.optJSONObject("active_fed_turn")),
                     resumeCwd = rMeta.resumeCwd,
                     resumeCwdSource = rMeta.resumeCwdSource,
                     resumeCmd = rMeta.resumeCmd,
@@ -1383,6 +1393,14 @@ object AgyJsonParser {
         val parsedRole = if (hasRoleField && !root.isNull("role")) parseSessionRoleSummary(root.optJSONObject("role")) else null
         val hasTeamField = root.has("team")
         val parsedTeam = if (hasTeamField && !root.isNull("team")) root.optJSONObject("team")?.let { parseSessionTeam(it) } else null
+        val hasFedExposureField = root.has("fed_exposure")
+        val parsedFedExposure = if (hasFedExposureField && !root.isNull("fed_exposure")) {
+            parseFedExposureSummary(root.optJSONObject("fed_exposure"))
+        } else null
+        val hasActiveFedTurnField = root.has("active_fed_turn")
+        val parsedActiveFedTurn = if (hasActiveFedTurnField && !root.isNull("active_fed_turn")) {
+            parseFedActiveTurnSummary(root.optJSONObject("active_fed_turn"))
+        } else null
         val resumeMetaObj = when {
             hasResumeMetaKeys(root) -> root
             hasResumeMetaKeys(root.optJSONObject("meta")) -> root.optJSONObject("meta")
@@ -1424,6 +1442,10 @@ object AgyJsonParser {
             role = parsedRole,
             hasTeamField = hasTeamField,
             team = parsedTeam,
+            hasFedExposureField = hasFedExposureField,
+            fedExposure = parsedFedExposure,
+            hasActiveFedTurnField = hasActiveFedTurnField,
+            activeFedTurn = parsedActiveFedTurn,
             hasResumeMetaFields = hasResumeMetaFields,
             resumeCwd = parsedResumeMeta.resumeCwd,
             resumeCwdSource = parsedResumeMeta.resumeCwdSource,
@@ -1885,4 +1907,348 @@ object AgyJsonParser {
             modelId = root.optString("model_id", "").trim()
         )
     }
+
+    private fun parseStringList(arr: JSONArray?): List<String> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val out = ArrayList<String>(arr.length())
+        for (i in 0 until arr.length()) {
+            val s = arr.optString(i, "").trim()
+            if (s.isNotEmpty()) out.add(s)
+        }
+        return out
+    }
+
+    private fun parseStringIntMap(obj: JSONObject?): Map<String, Int> {
+        if (obj == null) return emptyMap()
+        val out = LinkedHashMap<String, Int>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next().trim()
+            if (k.isNotEmpty()) {
+                val v = obj.optInt(k, 0)
+                if (v > 0) out[k] = v
+            }
+        }
+        return out
+    }
+
+    fun parseFedExposureSummary(o: JSONObject?): FedExposureSummary? {
+        if (o == null) return null
+        val active = if (o.has("active")) o.optBoolean("active", true) else true
+        if (!active) return null
+        val grantId = o.optString("grant_id", "").trim()
+        val tier = o.optString("tier", "").trim()
+        val sessionKey = o.optString("session_key", "").trim()
+        if (tier.isEmpty() && sessionKey.isEmpty() && grantId.isEmpty()) return null
+        val soft = o.optBoolean("unsafe_soft_cli", false) || o.optBoolean("soft_cli", false)
+        return FedExposureSummary(
+            grantId = grantId,
+            active = active,
+            sessionKey = sessionKey,
+            tier = tier.ifEmpty { "read_only" },
+            expiresAtMs = o.optLong("expires_at_ms", 0L),
+            sessionLifetime = o.optBoolean("session_lifetime", false),
+            unsafeSoftCli = soft,
+            allowedRoots = parseStringList(o.optJSONArray("allowed_roots")),
+            allowedPrincipals = parseStringList(o.optJSONArray("allowed_principals"))
+        )
+    }
+
+    fun parseFedActiveTurnSummary(o: JSONObject?): FedActiveTurnSummary? {
+        if (o == null) return null
+        val reqId = o.optString("req_id", "").trim()
+        val fromHost = o.optString("from_host_handle", "").trim()
+        if (reqId.isEmpty() && fromHost.isEmpty()) return null
+        return FedActiveTurnSummary(
+            reqId = reqId,
+            fromHostHandle = fromHost,
+            fromSession = o.optString("from_session", "").trim(),
+            tier = o.optString("tier", "read_only").trim().ifEmpty { "read_only" },
+            startedAtMs = o.optLong("started_at_ms", 0L),
+            doneSent = o.optBoolean("done_sent", false)
+        )
+    }
+
+    fun parseFedHostsPayload(raw: String): FedHostsPayload {
+        val root = JSONObject(raw)
+        val arr = root.optJSONArray("hosts") ?: JSONArray()
+        val hosts = ArrayList<FedHostStatusView>(arr.length())
+        for (i in 0 until arr.length()) {
+            val h = arr.optJSONObject(i) ?: continue
+            val handle = h.optString("handle", "").trim()
+            val fp = h.optString("host_fp", "").trim().lowercase(java.util.Locale.ROOT)
+            val fpShort = h.optString("host_fp_short", "").trim().ifEmpty { fp.take(8) }
+            val rawPrincipal = h.optString("principal_id", "").trim().lowercase(java.util.Locale.ROOT)
+            val principalId = when {
+                rawPrincipal.startsWith("host:") && rawPrincipal.length == 69 -> rawPrincipal
+                fp.length == 64 -> "host:$fp"
+                else -> ""
+            }
+            if (handle.isEmpty() && fpShort.isEmpty()) continue
+            hosts.add(
+                FedHostStatusView(
+                    hostFp = fp,
+                    hostFpShort = fpShort,
+                    principalId = principalId,
+                    handle = handle,
+                    nodeId = h.optString("node_id", "").trim(),
+                    hostLabel = h.optString("host_label", "").trim(),
+                    os = h.optString("os", "").trim(),
+                    reachable = h.optString("reachable", "offline").trim().ifEmpty { "offline" },
+                    transport = h.optString("transport", "idle").trim().ifEmpty { "idle" },
+                    rttMs = h.optLong("rtt_ms", 0L),
+                    circuitCooldownSec = h.optInt("circuit_cooldown_sec", 0),
+                    exposedSessionsCount = h.optInt("exposed_sessions_count", 0),
+                    lastSeenMs = h.optLong("last_seen_ms", 0L),
+                    pairedAtMs = h.optLong("paired_at_ms", 0L)
+                )
+            )
+        }
+        return FedHostsPayload(
+            lockdown = root.optBoolean("lockdown", false),
+            lockdownAtMs = root.optLong("lockdown_at_ms", 0L),
+            lockdownReason = root.optString("lockdown_reason", "").trim(),
+            selfHostLabel = root.optString("self_host_label", "").trim()
+                .ifEmpty { root.optString("local_handle", "").trim() },
+            selfNodeId = root.optString("self_node_id", "").trim()
+                .ifEmpty { root.optString("local_node_id", "").trim() },
+            hosts = hosts
+        )
+    }
+
+    fun parseFedExposedSessions(raw: String): List<FedExposedSessionSummary> {
+        val root = JSONObject(raw)
+        val arr = root.optJSONArray("sessions") ?: JSONArray()
+        val out = ArrayList<FedExposedSessionSummary>(arr.length())
+        for (i in 0 until arr.length()) {
+            val s = arr.optJSONObject(i) ?: continue
+            val key = s.optString("session_key", "").trim()
+            val alias = s.optString("alias", "").trim()
+            val shortCode = s.optString("short_code", "").trim()
+                .ifEmpty { s.optString("short_id", "").trim() }
+            if (key.isEmpty() && alias.isEmpty() && shortCode.isEmpty()) continue
+            val busy = s.optBoolean("busy", false)
+            val runState = s.optString("run_state", "").trim()
+                .ifEmpty { if (busy) "running" else "idle" }
+            out.add(
+                FedExposedSessionSummary(
+                    sessionKey = key,
+                    alias = alias,
+                    shortCode = shortCode,
+                    title = s.optString("title", "").trim(),
+                    workspaceName = s.optString("workspace_name", "").trim(),
+                    roleBadge = s.optString("role_badge", "").trim(),
+                    provider = s.optString("provider", "").trim(),
+                    tier = s.optString("tier", "read_only").trim().ifEmpty { "read_only" },
+                    unsafeSoftCli = s.optBoolean("unsafe_soft_cli", false),
+                    busy = busy,
+                    runState = runState,
+                    expiresAtMs = s.optLong("expires_at_ms", 0L)
+                )
+            )
+        }
+        return out
+    }
+
+    fun parseFedSendResult(raw: String): FedSendResult {
+        val root = JSONObject(raw)
+        val redactions = parseStringIntMap(
+            root.optJSONObject("redaction_summary") ?: root.optJSONObject("redacted_categories")
+        )
+        val totalRedacted = redactions.values.sum()
+        return FedSendResult(
+            ok = root.optBoolean("ok", true),
+            reqId = root.optString("req_id", "").trim(),
+            state = root.optString("state", "OPEN").trim().ifEmpty { "OPEN" },
+            eventSeq = root.optLong("event_seq", 0L),
+            queued = root.optBoolean("queued", false),
+            transport = root.optString("transport", "").trim(),
+            privacyDecision = root.optString("privacy_decision", "").trim(),
+            redactedCount = totalRedacted,
+            redactionSummary = redactions,
+            ruleIds = parseStringList(root.optJSONArray("rule_ids"))
+        )
+    }
+
+    fun parseFedReqRecord(raw: String): FedReqRecord {
+        val root = JSONObject(raw)
+        val recObj = root.optJSONObject("req") ?: root.optJSONObject("record") ?: root
+        val resRedactions = parseStringIntMap(
+            recObj.optJSONObject("result_redactions") ?: recObj.optJSONObject("redacted_categories")
+        )
+        return FedReqRecord(
+            reqId = recObj.optString("req_id", "").trim(),
+            traceId = recObj.optString("trace_id", "").trim(),
+            state = recObj.optString("state", "OPEN").trim().ifEmpty { "OPEN" },
+            eventSeq = recObj.optLong("event_seq", 0L),
+            principalId = recObj.optString("principal_id", "").trim(),
+            peerHandle = recObj.optString("peer_handle", "").trim(),
+            targetSession = recObj.optString("target_session", "").trim(),
+            tier = recObj.optString("tier", "").trim(),
+            hopCount = recObj.optInt("hop_count", 0),
+            maxHops = recObj.optInt("max_hops", 3),
+            createdAtMs = recObj.optLong("created_at_ms", 0L),
+            updatedAtMs = recObj.optLong("updated_at_ms", 0L),
+            expiresAtMs = recObj.optLong("expires_at_ms", 0L),
+            resultBody = recObj.optString("result_body", ""),
+            resultRedactions = resRedactions,
+            resultExpiresMs = recObj.optLong("result_expires_ms", 0L),
+            errorCode = recObj.optString("error_code", "").trim(),
+            ruleId = recObj.optString("rule_id", "").trim()
+        )
+    }
+
+    fun parseFedAuditPayload(raw: String): FedAuditPayload {
+        val root = JSONObject(raw)
+        val arr = root.optJSONArray("entries") ?: JSONArray()
+        val entries = ArrayList<FedAuditEntry>(arr.length())
+        for (i in 0 until arr.length()) {
+            val e = arr.optJSONObject(i) ?: continue
+            val redactions = parseStringIntMap(e.optJSONObject("redactions"))
+            entries.add(
+                FedAuditEntry(
+                    tsMs = e.optLong("ts", e.optLong("ts_ms", 0L)),
+                    direction = e.optString("direction", "").trim(),
+                    reqId = e.optString("req_id", "").trim(),
+                    msgId = e.optString("msg_id", "").trim(),
+                    traceId = e.optString("trace_id", "").trim(),
+                    hop = e.optInt("hop", 0),
+                    maxHops = e.optInt("max_hops", 3),
+                    peerKind = e.optString("peer_kind", "").trim(),
+                    peerHostFpShort = e.optString("peer_host_fp_short", "").trim(),
+                    peerHandle = e.optString("peer_handle", "").trim(),
+                    decision = e.optString("decision", "").trim(),
+                    ruleIds = parseStringList(e.optJSONArray("rule_ids")),
+                    redactions = redactions,
+                    payloadSha256Prefix = e.optString("payload_sha256_prefix", "").trim(),
+                    sanitizedPreview = e.optString("sanitized_preview", ""),
+                    transport = e.optString("transport", "").trim(),
+                    latencyMs = e.optLong("latency_ms", 0L),
+                    errorCode = e.optString("error_code", "").trim()
+                )
+            )
+        }
+        return FedAuditPayload(entries = entries)
+    }
 }
+
+data class FedExposureSummary(
+    val grantId: String = "",
+    val active: Boolean = true,
+    val sessionKey: String = "",
+    val tier: String = "read_only",
+    val expiresAtMs: Long = 0L,
+    val sessionLifetime: Boolean = false,
+    val unsafeSoftCli: Boolean = false,
+    val allowedRoots: List<String> = emptyList(),
+    val allowedPrincipals: List<String> = emptyList()
+)
+
+data class FedActiveTurnSummary(
+    val reqId: String = "",
+    val fromHostHandle: String = "",
+    val fromSession: String = "",
+    val tier: String = "read_only",
+    val startedAtMs: Long = 0L,
+    val doneSent: Boolean = false
+)
+
+data class FedHostStatusView(
+    val hostFp: String = "",
+    val hostFpShort: String = "",
+    val principalId: String = "",
+    val handle: String = "",
+    val nodeId: String = "",
+    val hostLabel: String = "",
+    val os: String = "",
+    val reachable: String = "offline", // online | offline | circuit_open
+    val transport: String = "idle", // p2p_lan | p2p_wan | relay | idle
+    val rttMs: Long = 0L,
+    val circuitCooldownSec: Int = 0,
+    val exposedSessionsCount: Int = 0,
+    val lastSeenMs: Long = 0L,
+    val pairedAtMs: Long = 0L
+)
+
+data class FedHostsPayload(
+    val lockdown: Boolean = false,
+    val lockdownAtMs: Long = 0L,
+    val lockdownReason: String = "",
+    val selfHostLabel: String = "",
+    val selfNodeId: String = "",
+    val hosts: List<FedHostStatusView> = emptyList()
+)
+
+data class FedExposedSessionSummary(
+    val sessionKey: String = "",
+    val alias: String = "",
+    val shortCode: String = "",
+    val title: String = "",
+    val workspaceName: String = "",
+    val roleBadge: String = "",
+    val provider: String = "",
+    val tier: String = "read_only",
+    val unsafeSoftCli: Boolean = false,
+    val busy: Boolean = false,
+    val runState: String = "idle",
+    val expiresAtMs: Long = 0L
+)
+
+data class FedSendResult(
+    val ok: Boolean = true,
+    val reqId: String = "",
+    val state: String = "OPEN",
+    val eventSeq: Long = 0L,
+    val queued: Boolean = false,
+    val transport: String = "",
+    val privacyDecision: String = "",
+    val redactedCount: Int = 0,
+    val redactionSummary: Map<String, Int> = emptyMap(),
+    val ruleIds: List<String> = emptyList()
+)
+
+data class FedReqRecord(
+    val reqId: String = "",
+    val traceId: String = "",
+    val state: String = "OPEN",
+    val eventSeq: Long = 0L,
+    val principalId: String = "",
+    val peerHandle: String = "",
+    val targetSession: String = "",
+    val tier: String = "",
+    val hopCount: Int = 0,
+    val maxHops: Int = 3,
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L,
+    val expiresAtMs: Long = 0L,
+    val resultBody: String = "",
+    val resultRedactions: Map<String, Int> = emptyMap(),
+    val resultExpiresMs: Long = 0L,
+    val errorCode: String = "",
+    val ruleId: String = ""
+)
+
+data class FedAuditEntry(
+    val tsMs: Long = 0L,
+    val direction: String = "",
+    val reqId: String = "",
+    val msgId: String = "",
+    val traceId: String = "",
+    val hop: Int = 0,
+    val maxHops: Int = 3,
+    val peerKind: String = "",
+    val peerHostFpShort: String = "",
+    val peerHandle: String = "",
+    val decision: String = "", // ALLOW | MASK | BLOCK | REJECT
+    val ruleIds: List<String> = emptyList(),
+    val redactions: Map<String, Int> = emptyMap(),
+    val payloadSha256Prefix: String = "",
+    val sanitizedPreview: String = "",
+    val transport: String = "",
+    val latencyMs: Long = 0L,
+    val errorCode: String = ""
+)
+
+data class FedAuditPayload(
+    val entries: List<FedAuditEntry> = emptyList()
+)

@@ -58,6 +58,51 @@
         </LinearLayout>
 
         <FrameLayout
+            android:id="@+id/btnFedLockdownPill"
+            android:layout_width="wrap_content"
+            android:layout_height="42dp"
+            android:clickable="true"
+            android:contentDescription="跨机全局急停已激活，点击管理"
+            android:focusable="true"
+            android:paddingStart="2dp"
+            android:paddingEnd="2dp"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:id="@+id/llFedLockdownPillInner"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center_vertical"
+                android:duplicateParentState="true"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingStart="7dp"
+                android:paddingTop="3.5dp"
+                android:paddingEnd="8dp"
+                android:paddingBottom="3.5dp">
+
+                <ImageView
+                    android:layout_width="11dp"
+                    android:layout_height="11dp"
+                    android:layout_marginEnd="3dp"
+                    android:importantForAccessibility="no"
+                    android:src="@drawable/ic_fed_warn"
+                    app:tint="@color/fed_lockdown_text" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:includeFontPadding="false"
+                    android:maxLines="1"
+                    android:singleLine="true"
+                    android:text="跨机急停"
+                    android:textColor="@color/fed_lockdown_text"
+                    android:textSize="10.5sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+        </FrameLayout>
+
+        <FrameLayout
             android:id="@+id/btnTransportBoost"
             android:layout_width="wrap_content"
             android:layout_height="42dp"

@@ -17,6 +17,8 @@ import androidx.lifecycle.LifecycleOwner
 import io.qzz.ifly.agychat.data.AgySlashArgOption
 import io.qzz.ifly.agychat.data.AgySlashCommand
 import io.qzz.ifly.agychat.data.AgyTabSummary
+import io.qzz.ifly.agychat.data.FedExposedSessionSummary
+import io.qzz.ifly.agychat.data.FedHostStatusView
 import io.qzz.ifly.agychat.data.SessionStateHelper
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -217,8 +219,217 @@ object SlashCompletionHelper {
         val hasNextStage: Boolean = false,
         val isRenameAction: Boolean = false,
         val replaceStart: Int = -1,
-        val replaceEnd: Int = -1
+        val replaceEnd: Int = -1,
+        val isSectionHeader: Boolean = false,
+        val isCrossHostStage2Trigger: Boolean = false,
+        val isDisabled: Boolean = false,
+        val isDangerHeader: Boolean = false
     )
+
+    sealed class CrossHostMentionStage {
+        data object None : CrossHostMentionStage()
+        /** Input contains `@seg1/...` where `seg1` is NOT a locally paired host (e.g. `@types/node`) -> silently close with zero network calls. */
+        data object UnpairedSlashToken : CrossHostMentionStage()
+        data class Stage2(
+            val token: MentionToken,
+            val host: FedHostStatusView,
+            val sessionQuery: String
+        ) : CrossHostMentionStage()
+    }
+
+    /**
+     * Checks whether the active `@` token is in Stage 2 (`@<paired_host>/<sessionQuery>`).
+     * Strictly matches only locally paired host handles (zero false positive on `@types/node`).
+     */
+    fun detectCrossHostMentionStage(
+        rawText: String,
+        cursorPos: Int,
+        pairedHosts: List<FedHostStatusView>
+    ): CrossHostMentionStage {
+        val tok = extractMentionToken(rawText, cursorPos) ?: return CrossHostMentionStage.None
+        if (tok.hasHashPrefix) return CrossHostMentionStage.None
+        val rawAfter = rawText.substring(tok.atIndex + 1, tok.endIndex)
+        val slash = rawAfter.indexOf('/')
+        if (slash < 0) return CrossHostMentionStage.None
+        val seg1 = rawAfter.substring(0, slash)
+        val matched = FedUiHelper.matchPairedCrossHost(seg1, pairedHosts)
+            ?: return CrossHostMentionStage.UnpairedSlashToken
+        val sessionQ = rawAfter.substring(slash + 1).lowercase(Locale.ROOT)
+        return CrossHostMentionStage.Stage2(
+            token = tok,
+            host = matched,
+            sessionQuery = sessionQ
+        )
+    }
+
+    /**
+     * Dual-group Stage 1 "@" mention resolver:
+     * Group 1: Local active sessions (always prioritized)
+     * Group 2: Locally paired cross-host peers (only when [pairedHosts] is non-empty)
+     */
+    fun resolveDualGroupMentions(
+        rawText: String,
+        cursorPos: Int,
+        currentConvId: String,
+        currentBoundPid: Long,
+        tabs: List<AgyTabSummary>,
+        pairedHosts: List<FedHostStatusView>,
+        lockdown: Boolean = false
+    ): SuggestionResult? {
+        val token = extractMentionToken(rawText, cursorPos) ?: return null
+        val localRes = resolveSessionMentions(rawText, cursorPos, currentConvId, currentBoundPid, tabs)
+        val localRows = localRes?.rows.orEmpty()
+
+        val hostRows = if (!token.hasHashPrefix && pairedHosts.isNotEmpty()) {
+            val q = token.query
+            pairedHosts.filter { h ->
+                val hl = h.handle.trim().lowercase(Locale.ROOT)
+                q.isEmpty() || hl.startsWith(q) || hl.contains(q)
+            }.take(6).map { h ->
+                val desc = FedUiHelper.describeFedHostStatus(h)
+                SuggestionRow(
+                    primary = "@${h.handle}/",
+                    badge = if (lockdown) "急停中" else desc.transportBadge.ifBlank { desc.label },
+                    title = if (lockdown) "跨机已急停（不可派发）" else "跨主机 · ${desc.label}",
+                    description = if (lockdown) "全局急停生效中，请先在「跨主机协同与互信」解除急停" else "选择后展开 @${h.handle} 已暴露会话 · ${desc.detail}",
+                    replacementText = if (lockdown) "" else "@${h.handle}/",
+                    hasNextStage = !lockdown,
+                    replaceStart = token.atIndex,
+                    replaceEnd = token.endIndex,
+                    isCrossHostStage2Trigger = !lockdown,
+                    isDisabled = lockdown
+                )
+            }
+        } else {
+            emptyList()
+        }
+
+        if (localRows.isEmpty() && hostRows.isEmpty()) return null
+        if (hostRows.isEmpty()) return localRes
+
+        val combined = mutableListOf<SuggestionRow>()
+        if (localRows.isNotEmpty()) {
+            combined.add(
+                SuggestionRow(
+                    primary = "本机会话 (${localRows.size})",
+                    badge = "",
+                    title = "",
+                    description = "",
+                    replacementText = "",
+                    isSectionHeader = true
+                )
+            )
+            combined.addAll(localRows)
+        }
+        combined.add(
+            SuggestionRow(
+                primary = if (lockdown) "跨机主机 · 急停生效中（已禁发）" else "跨机主机 · 已配对 (${hostRows.size})",
+                badge = "",
+                title = "",
+                description = "",
+                replacementText = "",
+                isSectionHeader = true,
+                isDangerHeader = lockdown
+            )
+        )
+        combined.addAll(hostRows)
+
+        val header = if (token.query.isEmpty()) {
+            "提及本机会话或跨主机（${localRows.size} 本机 · ${hostRows.size} 跨机）"
+        } else {
+            "@ 匹配 \"${token.query}\"（${localRows.size} 本机 · ${hostRows.size} 跨机）"
+        }
+        return SuggestionResult(headerTitle = header, rows = combined)
+    }
+
+    /**
+     * Stage 2 resolver for `@<paired_host>/<sessionQuery>` using remote exposed sessions.
+     */
+    fun resolveCrossHostStage2Suggestions(
+        stage: CrossHostMentionStage.Stage2,
+        sessions: List<FedExposedSessionSummary>?,
+        loading: Boolean = false,
+        errorMsg: String = ""
+    ): SuggestionResult {
+        val hostHandle = stage.host.handle
+        val header = "跨机 · @$hostHandle 已暴露会话"
+        if (loading && sessions == null) {
+            return SuggestionResult(
+                headerTitle = "$header（正在查询…）",
+                rows = listOf(
+                    SuggestionRow(
+                        primary = "正在向 @$hostHandle 查询已暴露会话…",
+                        badge = "",
+                        title = "",
+                        description = "",
+                        replacementText = "",
+                        isSectionHeader = true
+                    )
+                )
+            )
+        }
+        if (errorMsg.isNotBlank() && sessions.isNullOrEmpty()) {
+            return SuggestionResult(
+                headerTitle = "$header（查询失败）",
+                rows = listOf(
+                    SuggestionRow(
+                        primary = errorMsg,
+                        badge = "",
+                        title = "",
+                        description = "",
+                        replacementText = "",
+                        isSectionHeader = true
+                    )
+                )
+            )
+        }
+        val list = sessions.orEmpty()
+        val q = stage.sessionQuery
+        val filtered = list.filter { s ->
+            if (q.isEmpty()) return@filter true
+            s.alias.lowercase(Locale.ROOT).contains(q) ||
+                s.shortCode.lowercase(Locale.ROOT).contains(q) ||
+                s.title.lowercase(Locale.ROOT).contains(q) ||
+                s.workspaceName.lowercase(Locale.ROOT).contains(q) ||
+                s.sessionKey.lowercase(Locale.ROOT).contains(q)
+        }.take(8)
+
+        if (filtered.isEmpty()) {
+            return SuggestionResult(
+                headerTitle = header,
+                rows = listOf(
+                    SuggestionRow(
+                        primary = if (list.isEmpty()) "@$hostHandle 当前没有已开启跨机暴露的会话" else "未匹配到符合 \"$q\" 的远端会话",
+                        badge = "",
+                        title = "",
+                        description = "",
+                        replacementText = "",
+                        isSectionHeader = true
+                    )
+                )
+            )
+        }
+        val rows = filtered.map { s ->
+            val seg = s.alias.trim().ifEmpty { s.shortCode.trim().ifEmpty { s.sessionKey.trim() } }
+            val tierLabel = FedUiHelper.tierShortLabel(s.tier) + if (s.unsafeSoftCli) "(软)" else ""
+            val stateLabel = if (s.busy) "运行中" else sessionStateLabel(s.runState)
+            val descParts = mutableListOf<String>()
+            if (s.roleBadge.isNotBlank()) descParts.add(s.roleBadge)
+            if (s.workspaceName.isNotBlank()) descParts.add(s.workspaceName)
+            descParts.add(FedUiHelper.tierFullLabel(s.tier))
+            SuggestionRow(
+                primary = "@$hostHandle/$seg",
+                badge = "$tierLabel · $stateLabel",
+                title = s.title.ifBlank { seg },
+                description = descParts.joinToString(" · "),
+                replacementText = "@$hostHandle/$seg ",
+                hasNextStage = false,
+                replaceStart = stage.token.atIndex,
+                replaceEnd = stage.token.endIndex
+            )
+        }
+        return SuggestionResult(headerTitle = "$header (${rows.size})", rows = rows)
+    }
 
     data class MentionToken(
         val atIndex: Int,
@@ -713,13 +924,31 @@ object SlashCompletionHelper {
         container.removeAllViews()
         val dp = activity.resources.displayMetrics.density
         for (row in rows) {
+            if (row.isSectionHeader) {
+                container.addView(TextView(activity).apply {
+                    text = row.primary
+                    textSize = 11f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(
+                        ContextCompat.getColor(
+                            activity,
+                            if (row.isDangerHeader) R.color.fed_red_text else R.color.text_muted
+                        )
+                    )
+                    setPadding((4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt(), (3 * dp).toInt())
+                })
+                continue
+            }
             val item = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
                 setBackgroundResource(R.drawable.bg_option_normal_ripple)
                 setPadding((10 * dp).toInt(), (7 * dp).toInt(), (10 * dp).toInt(), (7 * dp).toInt())
-                isClickable = true
-                isFocusable = true
-                setOnClickListener { onPick(row) }
+                isClickable = !row.isDisabled
+                isFocusable = !row.isDisabled
+                alpha = if (row.isDisabled) 0.55f else 1f
+                if (!row.isDisabled) {
+                    setOnClickListener { onPick(row) }
+                }
             }
 
             val topRow = LinearLayout(activity).apply {

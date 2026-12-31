@@ -79,4 +79,26 @@
     <color name="skeleton_base">#253042</color>
     <color name="skeleton_highlight">#314056</color>
     <color name="bg_empty_icon">#1E293B</color>
+
+    <!-- Cross-Host Agent Federation Palette (WCAG 2.1 AA Dark) -->
+    <color name="fed_blue_text">#93C5FD</color>
+    <color name="fed_blue_bg">#243B82F6</color>
+    <color name="fed_blue_border">#6660A5FA</color>
+    <color name="fed_amber_text">#FCD34D</color>
+    <color name="fed_amber_bg">#24F59E0B</color>
+    <color name="fed_amber_border">#66F59E0B</color>
+    <color name="fed_red_text">#FCA5A5</color>
+    <color name="fed_red_bg">#29EF4444</color>
+    <color name="fed_red_border">#73F87171</color>
+    <color name="fed_l1_text">#6EE7B7</color>
+    <color name="fed_l1_bg">#2410B981</color>
+    <color name="fed_l1_border">#6634D399</color>
+    <color name="fed_green_text">#86EFAC</color>
+    <color name="fed_green_bg">#2422C55E</color>
+    <color name="fed_green_border">#664ADE80</color>
+    <color name="fed_lockdown_bg">#DC2626</color>
+    <color name="fed_lockdown_text">#FFFFFF</color>
+    <color name="fed_ripple_blue">#3393C5FD</color>
+    <color name="fed_ripple_amber">#33FCD34D</color>
+    <color name="fed_ripple_red">#33FCA5A5</color>
 </resources>

@@ -187,6 +187,26 @@
                         android:visibility="gone" />
 
                     <TextView
+                        android:id="@+id/tvChatFedBadge"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="6dp"
+                        android:clickable="true"
+                        android:ellipsize="end"
+                        android:focusable="true"
+                        android:fontFeatureSettings="tnum"
+                        android:gravity="center_vertical"
+                        android:includeFontPadding="false"
+                        android:maxLines="1"
+                        android:paddingStart="7dp"
+                        android:paddingTop="2dp"
+                        android:paddingEnd="7dp"
+                        android:paddingBottom="2dp"
+                        android:textSize="10.5sp"
+                        android:textStyle="bold"
+                        android:visibility="gone" />
+
+                    <TextView
                         android:id="@+id/tvChatTaskBadge"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
@@ -411,6 +431,59 @@
             android:text="✕"
             android:textColor="@color/text_secondary"
             android:textSize="15sp" />
+    </LinearLayout>
+
+    <!-- R2: Active Cross-Host Controlled Turn Guard Banner (visible only when active_fed_turn != null) -->
+    <LinearLayout
+        android:id="@+id/llFedTurnBanner"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="@color/fed_amber_bg"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="12dp"
+        android:paddingTop="6dp"
+        android:paddingEnd="8dp"
+        android:paddingBottom="6dp"
+        android:visibility="gone">
+
+        <ImageView
+            android:id="@+id/ivFedTurnIcon"
+            android:layout_width="16dp"
+            android:layout_height="16dp"
+            android:layout_marginEnd="7dp"
+            android:importantForAccessibility="no"
+            android:src="@drawable/ic_fed_shield" />
+
+        <TextView
+            android:id="@+id/tvFedTurnText"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:maxLines="2"
+            android:text="正在受控响应跨机请求"
+            android:textColor="@color/fed_amber_text"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/btnFedTakeover"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:minHeight="44dp"
+            android:paddingStart="12dp"
+            android:paddingTop="8dp"
+            android:paddingEnd="12dp"
+            android:paddingBottom="8dp"
+            android:text="强制终止并接管"
+            android:textColor="@color/fed_red_text"
+            android:textSize="11.5sp"
+            android:textStyle="bold" />
     </LinearLayout>
 
     <!-- Chat Messages -->
@@ -1193,6 +1266,15 @@
         android:paddingEnd="10dp"
         android:paddingTop="6dp"
         android:paddingBottom="8dp">
+
+        <!-- Cross-host recovery alert & async job status cards (409 / PRIV_* / Pull Job) -->
+        <LinearLayout
+            android:id="@+id/llFedAlertSlot"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="6dp"
+            android:orientation="vertical"
+            android:visibility="gone" />
 
         <LinearLayout
             android:id="@+id/cardComposer"

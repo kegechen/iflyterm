@@ -178,6 +178,8 @@ class MainActivity : AppCompatActivity() {
     private val dismissingStateKeys = mutableSetOf<String>()
     private var attentionReviewCycleIdx: Int = -1
     private var attentionErrorCycleIdx: Int = -1
+    private var fedHostsFetchJob: Job? = null
+    private var lastFedHostsFetchMs: Long = 0L
     private val orderStabilizer = ConversationOrderStabilizer()
 
     private val hostSwitchListener = object : HostSwitchListener {
@@ -185,6 +187,10 @@ class MainActivity : AppCompatActivity() {
             if (isFinishing || isDestroyed) return
             fetchJob?.cancel()
             fetchJob = null
+            fedHostsFetchJob?.cancel()
+            fedHostsFetchJob = null
+            lastFedHostsFetchMs = 0L
+            updateFedLockdownPill(false)
             pendingSkeletonCaptureRunnable?.let { binding.rvConversations.removeCallbacks(it) }
             pendingSkeletonCaptureRunnable = null
             pendingSkeletonFadeRunnable?.let { binding.rvConversations.removeCallbacks(it) }
@@ -403,6 +409,9 @@ class MainActivity : AppCompatActivity() {
                 is ListRow.HistoryRow -> openSessionAliasSheetForHistory(row.conv, focusAlias = true)
                 else -> Unit
             }
+        },
+        onFedClick = { tab ->
+            openFedExposureForTab(tab)
         }
     )
 
@@ -497,6 +506,22 @@ class MainActivity : AppCompatActivity() {
             retryConnection(showToastOnError = true)
         }
         binding.btnHostSwitcher.setOnClickListener { showHostManagerSheet() }
+        binding.llFedLockdownPillInner.background = FedUiHelper.buildPillRippleDrawable(
+            context = this,
+            fillColor = ContextCompat.getColor(this, R.color.fed_lockdown_bg),
+            strokeColor = android.graphics.Color.TRANSPARENT,
+            rippleColor = ContextCompat.getColor(this, R.color.fed_ripple_red),
+            cornerRadiusDp = 999f,
+            strokeWidthDp = 0f
+        )
+        binding.btnFedLockdownPill.setOnClickListener {
+            FedSheetHelper.showFedHubSheet(
+                activity = this,
+                scope = scope,
+                onHostsChanged = { payload -> updateFedLockdownPill(payload.lockdown) }
+            )
+        }
+        updateFedLockdownPill(FedUiHelper.getCachedHosts(app.getActiveHostId())?.lockdown == true)
         binding.btnTransportBoost.setOnClickListener { showNetworkStatusSheet() }
         binding.btnNetworkSignal.setOnClickListener { showNetworkStatusSheet() }
         binding.btnAuthSettings.setOnClickListener {
@@ -553,6 +578,26 @@ class MainActivity : AppCompatActivity() {
             ) { showHostManagerSheet() }
         )
         if (active != null) {
+            val cachedFed = FedUiHelper.getCachedHosts(active.id)
+            val fedValue = when {
+                cachedFed?.lockdown == true -> "已急停"
+                cachedFed != null && cachedFed.hosts.isNotEmpty() -> "${cachedFed.hosts.size} 台主机"
+                else -> "未配对"
+            }
+            hostItems.add(
+                GlobalMoreSheetHelper.MenuItem.Action(
+                    title = "跨主机协同与互信",
+                    value = fedValue,
+                    subtitle = "管理已配对电脑、全局急停开关与跨机审计日志",
+                    isDangerous = cachedFed?.lockdown == true
+                ) {
+                    FedSheetHelper.showFedHubSheet(
+                        activity = this@MainActivity,
+                        scope = scope,
+                        onHostsChanged = { payload -> updateFedLockdownPill(payload.lockdown) }
+                    )
+                }
+            )
             hostItems.add(
                 GlobalMoreSheetHelper.MenuItem.Action(
                     title = "当前主机连接设置",
@@ -2985,6 +3030,7 @@ class MainActivity : AppCompatActivity() {
                 // Render payload BEFORE refreshStatusUi so HomeContentMode never flashes empty for 1 frame.
                 renderPayload(payload, fromLiveFetch = true)
                 refreshStatusUi()
+                refreshFedHostsSilent()
                 SessionNotifier.onTabsPolled(this@MainActivity, reqHostId, reqEpoch, payload.tabs)
                 DiagSyncAgent.ensureConnected(app, "conv_loaded")
             } catch (t: Throwable) {
@@ -3024,6 +3070,76 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    private fun updateFedLockdownPill(lockdown: Boolean) {
+        if (!::binding.isInitialized || isFinishing || isDestroyed) return
+        binding.btnFedLockdownPill.visibility = if (lockdown) View.VISIBLE else View.GONE
+    }
+
+    private fun refreshFedHostsSilent(force: Boolean = false) {
+        val app = AgyChatApp.instance
+        val reqHostId = app.getActiveHostId()
+        val reqEpoch = app.currentHostEpoch()
+        if (reqHostId.isBlank()) {
+            updateFedLockdownPill(false)
+            return
+        }
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (!force && lastFedHostsFetchMs > 0L && now - lastFedHostsFetchMs < 20_000L) {
+            updateFedLockdownPill(FedUiHelper.getCachedHosts(reqHostId)?.lockdown == true)
+            return
+        }
+        if (fedHostsFetchJob?.isActive == true) return
+        lastFedHostsFetchMs = now
+        fedHostsFetchJob = scope.launch {
+            try {
+                val payload = withContext(Dispatchers.IO) {
+                    app.api.getFedHosts(HostTag(reqHostId, reqEpoch))
+                }
+                if (isFinishing || isDestroyed ||
+                    app.getActiveHostId() != reqHostId ||
+                    app.currentHostEpoch() != reqEpoch
+                ) {
+                    return@launch
+                }
+                FedUiHelper.putCachedHosts(reqHostId, payload)
+                updateFedLockdownPill(payload.lockdown)
+            } catch (_: Throwable) {
+                // Silent best-effort sync: older servers without /api/fed/hosts stay silent.
+            }
+        }
+    }
+
+    private fun openFedExposureForTab(tab: AgyTabSummary) {
+        val sessionKey = when {
+            tab.conversationId.isNotBlank() -> "conv:${tab.conversationId.trim()}"
+            tab.wtPid > 0L -> "pid:${tab.wtPid}"
+            else -> ""
+        }
+        val displayTitle = tab.alias.trim().takeIf { it.isNotEmpty() }?.let { "@$it" }
+            ?: tab.title.ifBlank { "终端会话 (PID ${tab.wtPid})" }
+        val app = AgyChatApp.instance
+        val pairedHosts = FedUiHelper.getCachedHosts(app.getActiveHostId())?.hosts.orEmpty()
+        FedSheetHelper.showFedExposureSheet(
+            activity = this,
+            scope = scope,
+            sessionKey = sessionKey,
+            displayTitle = displayTitle,
+            provider = SlashCompletionHelper.effectiveProvider(tab),
+            cwd = tab.cwd,
+            existing = tab.fedExposure,
+            pairedHosts = pairedHosts,
+            onChanged = { loadConversations(showErrors = false, force = true) },
+            onOpenAudit = {
+                FedSheetHelper.showFedHubSheet(
+                    activity = this,
+                    scope = scope,
+                    initialTab = 1,
+                    onHostsChanged = { payload -> updateFedLockdownPill(payload.lockdown) }
+                )
+            }
+        )
     }
 
     private fun clearServerSearchState(resetSupported: Boolean = false) {
@@ -5841,7 +5957,8 @@ class ConversationListAdapter(
     private val onOpenTasks: (AgyTabSummary) -> Unit,
     private val onOpenTimers: (AgyTabSummary) -> Unit,
     private val onRoleClick: (ListRow) -> Unit,
-    private val onAliasClick: (ListRow) -> Unit
+    private val onAliasClick: (ListRow) -> Unit,
+    private val onFedClick: (AgyTabSummary) -> Unit
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
     private var rows: List<ListRow> = emptyList()
@@ -6042,6 +6159,10 @@ class ConversationListAdapter(
                 onAliasClick = {
                     closeOpenSwipe(animate = true)
                     onAliasClick(row)
+                },
+                onFedClick = {
+                    closeOpenSwipe(animate = true)
+                    onFedClick(row.tab)
                 },
                 click = {
                     if (openedSwipeKey != null) {
@@ -6300,6 +6421,11 @@ class ConversationListAdapter(
             b.tvAliasShortCode.visibility = View.GONE
             b.tvAliasShortCode.text = ""
 
+            b.tvFedBadge.visibility = View.GONE
+            b.tvFedBadge.text = ""
+            b.tvFedBadge.contentDescription = null
+            b.tvFedBadge.setOnClickListener(null)
+
             b.tvTimerBadge.visibility = View.GONE
             b.tvTimerBadge.text = ""
             b.tvTimerBadge.contentDescription = null
@@ -6422,6 +6548,7 @@ class ConversationListAdapter(
             onOpenTimers: () -> Unit,
             onRoleClick: () -> Unit,
             onAliasClick: () -> Unit,
+            onFedClick: () -> Unit,
             click: () -> Unit,
             longClick: () -> Unit
         ) {
@@ -6496,6 +6623,7 @@ class ConversationListAdapter(
             val inlineTaskInStateBar = showReasonBar && !canDismiss && activeTasks.isNotEmpty() && !inlineTimerInStateBar
             val showRoleChip = tab.hasAgy && role != null
             val showAliasChip = alias.isNotEmpty()
+            val showFedChip = tab.fedExposure != null
             val showTimerChip = activeTimers.isNotEmpty() && !inlineTimerInStateBar
             val showTaskChip = activeTasks.isNotEmpty() && !inlineTaskInStateBar
             val showTeamChip = team != null && team.memberCount >= 2
@@ -6532,6 +6660,16 @@ class ConversationListAdapter(
                 b.viewAliasDivider.visibility = View.GONE
                 b.tvAliasShortCode.visibility = View.GONE
                 b.tvAliasShortCode.text = ""
+            }
+
+            if (showFedChip) {
+                FedUiHelper.applyFedExposureBadge(b.tvFedBadge, tab.fedExposure, verbose = false)
+                b.tvFedBadge.setOnClickListener { onFedClick() }
+            } else {
+                b.tvFedBadge.visibility = View.GONE
+                b.tvFedBadge.text = ""
+                b.tvFedBadge.contentDescription = null
+                b.tvFedBadge.setOnClickListener(null)
             }
 
             if (showTimerChip) {
@@ -6574,7 +6712,7 @@ class ConversationListAdapter(
             }
 
             b.flowCardChips.visibility = if (
-                showRoleChip || showAliasChip || showTimerChip || showTaskChip || showTeamChip
+                showRoleChip || showAliasChip || showFedChip || showTimerChip || showTaskChip || showTeamChip
             ) View.VISIBLE else View.GONE
 
             // Pure bottom meta: [#shortCode (only when no alias) · ] relativeTime · cwd
