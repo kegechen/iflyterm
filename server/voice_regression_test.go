@@ -632,6 +632,9 @@ func TestVoiceRegressionGreetingAndCrossCallMemory(t *testing.T) {
 		!strings.Contains(startResp.Greeting, "草稿") || startResp.MemoryCount < 1 {
 		t.Fatalf("unexpected greeting/memory_count: %+v", startResp)
 	}
+	if strings.Contains(startResp.Greeting, "幂等") || strings.Contains(startResp.Greeting, "pay.go") {
+		t.Fatalf("privacy-safe greeting must not recite sensitive draft body aloud: %q", startResp.Greeting)
+	}
 
 	// P1-1: Clearing the live draft must stop ghost draft announcements in subsequent greetings.
 	liveDraftFor22388 = ""
@@ -680,5 +683,211 @@ func TestVoiceRegressionGreetingAndCrossCallMemory(t *testing.T) {
 	sysPrompt := parsedReq.Messages[0].Content
 	if !strings.Contains(sysPrompt, "recent_call_memories") || !strings.Contains(sysPrompt, "pay.go") {
 		t.Fatalf("LLM system prompt missing cross-call memory: %s", truncateRunes(sysPrompt, 500))
+	}
+
+	// Opening greeting must NEVER recite "上次我们聊到" or hangup commands like "退下吧".
+	if isTrivialVoiceUtteranceForMemory("好，你退下吧") != true {
+		t.Fatalf("expected '好，你退下吧' filtered as trivial hangup utterance")
+	}
+	topicOnlyGreeting, _ := h.vc.buildWarmSessionGreeting("9527", 77777)
+	if strings.Contains(topicOnlyGreeting, "上次我们聊到") || strings.Contains(topicOnlyGreeting, "退下") {
+		t.Fatalf("greeting must not recite previous chat topic or hangup text: %q", topicOnlyGreeting)
+	}
+}
+
+// TestVoiceRegressionHangupNoDoubleFarewell verifies that when step-0 streams a spoken farewell
+// AND calls end_voice_call in the same turn, the server short-circuits immediately without a
+// second LLM round-trip so the farewell is spoken strictly ONCE.
+func TestVoiceRegressionHangupNoDoubleFarewell(t *testing.T) {
+	llmCalls := 0
+	h := newVoiceRegressionHarness(t, func(step int, body string, w http.ResponseWriter) {
+		llmCalls++
+		argsBytes, _ := json.Marshal(map[string]any{
+			"reason":        "user_requested",
+			"farewell_text": "好的，那我先退下了，有事随时喊我。",
+		})
+		chunk := map[string]any{
+			"choices": []any{
+				map[string]any{
+					"index": 0,
+					"delta": map[string]any{
+						"content": "好的，那我先退下了，有事随时喊我。",
+						"tool_calls": []any{
+							map[string]any{
+								"index": 0,
+								"id":    "call_hangup_once",
+								"type":  "function",
+								"function": map[string]any{
+									"name":      "end_voice_call",
+									"arguments": string(argsBytes),
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+		b, _ := json.Marshal(chunk)
+		fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", b)
+	})
+
+	spoken, _, _ := h.sendVoiceTurnAndSynthesize("vs_reg_hangup_once", "t_h1", "好，你退下吧")
+	if llmCalls != 1 {
+		t.Fatalf("expected end_voice_call short-circuit with 1 LLM call, got %d", llmCalls)
+	}
+	if cnt := strings.Count(spoken, "退下了"); cnt != 1 {
+		t.Fatalf("expected farewell spoken strictly once, got count=%d spoken=%q", cnt, spoken)
+	}
+
+	// Short prefix ("好的，") + end_voice_call must append deduplicated farewell (never cut off at "好的，", P1-2).
+	prefixCalls := 0
+	h2 := newVoiceRegressionHarness(t, func(step int, body string, w http.ResponseWriter) {
+		prefixCalls++
+		argsBytes, _ := json.Marshal(map[string]any{
+			"reason":        "user_requested",
+			"farewell_text": "好的，那我先退下了，有事随时喊我。",
+		})
+		chunk := map[string]any{
+			"choices": []any{
+				map[string]any{
+					"index": 0,
+					"delta": map[string]any{
+						"content": "好的，",
+						"tool_calls": []any{
+							map[string]any{
+								"index": 0,
+								"id":    "call_hangup_prefix",
+								"type":  "function",
+								"function": map[string]any{
+									"name":      "end_voice_call",
+									"arguments": string(argsBytes),
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+		b, _ := json.Marshal(chunk)
+		fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", b)
+	})
+	spoken2, _, _ := h2.sendVoiceTurnAndSynthesize("vs_reg_hangup_prefix", "t_h2", "挂了吧")
+	if prefixCalls != 1 {
+		t.Fatalf("expected 1 LLM call for short-prefix hangup, got %d", prefixCalls)
+	}
+	if !strings.Contains(spoken2, "先退下了") || strings.Contains(spoken2, "好的，好的") {
+		t.Fatalf("expected deduplicated complete farewell after short prefix, got %q", spoken2)
+	}
+}
+
+// TestVoiceRegressionHollowDraftSendShellReplaced verifies that if the LLM tries to dispatch
+// a hollow meta-instruction ("把当前会话输入框里未发送的草稿内容原样发出去。"), the server
+// deterministically substitutes the real live draft body (or blocks dispatch if draft is empty).
+func TestVoiceRegressionHollowDraftSendShellReplaced(t *testing.T) {
+	liveDraft := "刚才我让他退下，他说了两次告别语。"
+	h := newVoiceRegressionHarness(t, func(step int, body string, w http.ResponseWriter) {
+		argsBytes, _ := json.Marshal(map[string]any{
+			"wt_pid":            22388,
+			"structured_prompt": "把当前会话输入框里未发送的草稿内容原样发出去。",
+			"summary":           "发送当前草稿内容",
+			"read_only_query":   false,
+		})
+		chunk := map[string]any{
+			"choices": []any{
+				map[string]any{
+					"index": 0,
+					"delta": map[string]any{
+						"tool_calls": []any{
+							map[string]any{
+								"index": 0,
+								"id":    "call_hollow_draft",
+								"type":  "function",
+								"function": map[string]any{
+									"name":      "propose_dispatch_to_agent",
+									"arguments": string(argsBytes),
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+		b, _ := json.Marshal(chunk)
+		fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", b)
+	})
+	h.vc.getInputDraftFn = func(convID string, wtPID uint32) ServerSessionDraft {
+		return ServerSessionDraft{Text: liveDraft, UpdatedAt: time.Now().UnixMilli()}
+	}
+
+	// 1. Live draft exists: hollow shell is deterministically replaced with the real draft text,
+	// and stale hollow summary is regenerated from the real draft body (P1-1b).
+	_, draft, _ := h.vc.toolProposeDispatchWithPolicy(
+		context.Background(), "vs_hollow", 22388,
+		"把当前会话输入框里未发送的草稿内容原样发出去。", "发草稿", false,
+	)
+	if draft == nil {
+		t.Fatalf("expected pending draft with substituted body")
+	}
+	if draft.Prompt != liveDraft {
+		t.Fatalf("expected hollow shell replaced with %q, got %q", liveDraft, draft.Prompt)
+	}
+	if !strings.Contains(draft.Summary, "退下") {
+		t.Fatalf("expected stale hollow summary regenerated from live draft, got %q", draft.Summary)
+	}
+
+	// 1b. read_only_query=true on a write-containing live draft still downgrades safely to confirmation.
+	liveDraft = "帮我把登录模块代码重构并提交到远端"
+	outRO, draftRO, autoRO := h.vc.toolProposeDispatchWithPolicy(
+		context.Background(), "vs_hollow_ro", 22388,
+		"把当前会话输入框里未发送的草稿内容原样发出去。", "发草稿", true,
+	)
+	if autoRO != nil || draftRO == nil || draftRO.Prompt != liveDraft || !strings.Contains(outRO, "downgraded_to_confirmation") {
+		t.Fatalf("write-containing substituted draft must downgrade to confirmation, got auto=%v draft=%+v out=%s", autoRO, draftRO, outRO)
+	}
+
+	// 1c. Normal dev tasks mentioning draft/inputbox + send MUST NOT false-positive as hollow shell (P1-1a).
+	for _, devTask := range []string{
+		"修复输入框发送按钮重复触发的 bug",
+		"帮我排查草稿发送失败的问题",
+		"优化草稿发送逻辑",
+	} {
+		if isHollowSendDraftShell(devTask) {
+			t.Fatalf("normal dev task falsely classified as hollow draft shell: %q", devTask)
+		}
+		_, devDraft, _ := h.vc.toolProposeDispatchWithPolicy(
+			context.Background(), "vs_dev_task", 22388, devTask, devTask, false,
+		)
+		if devDraft == nil || devDraft.Prompt != devTask {
+			t.Fatalf("dev task prompt unexpectedly altered: want=%q got=%+v", devTask, devDraft)
+		}
+	}
+
+	// 2. Live draft empty: hollow shell is rejected rather than dispatched to main session.
+	liveDraft = ""
+	outEmpty, draftEmpty, autoEmpty := h.vc.toolProposeDispatchWithPolicy(
+		context.Background(), "vs_hollow_empty", 22388,
+		"把当前会话输入框里未发送的草稿内容原样发出去。", "发送草稿", false,
+	)
+	if draftEmpty != nil || autoEmpty != nil || !strings.Contains(outEmpty, "草稿为空") {
+		t.Fatalf("expected hollow shell rejected when draft empty, got out=%s draft=%v auto=%v", outEmpty, draftEmpty, autoEmpty)
+	}
+
+	// 3. Busy target session should NOT ask "主会话正在忙，你看先排队发吗？" — queue is automatic.
+	h.vc.listTabsFn = func() []AgyTabSummary {
+		return []AgyTabSummary{{
+			WTPID:          22388,
+			ConversationID: "conv-reg-1",
+			Provider:       "agy",
+			Title:          "语音分支",
+			Cwd:            "C:\\workspace\\demo",
+			RunState:       stateRunning,
+		}}
+	}
+	outBusy, draftBusy, _ := h.vc.toolProposeDispatchWithPolicy(
+		context.Background(), "vs_busy_no_ask", 22388,
+		"给设置页加一个主题开关", "给设置页加主题开关", false,
+	)
+	if draftBusy == nil || strings.Contains(outBusy, "先排队发吗") || strings.Contains(outBusy, "要排队发吗") {
+		t.Fatalf("busy target prompt must not ask whether to queue: %s", outBusy)
 	}
 }

@@ -18,7 +18,6 @@ const (
 	voiceMemoryMaxEntries     = 6
 	voiceMemoryPromptEntries  = 3
 	voiceMemoryGreetingMaxAge = 48 * time.Hour
-	voiceMemoryTopicMaxAge    = 24 * time.Hour
 )
 
 // voiceCallMemoryEntry stores a compact, redacted summary of one completed voice call
@@ -101,8 +100,12 @@ func isTrivialVoiceUtteranceForMemory(text string) bool {
 	if isExplicitVoiceSendConfirmation(t) || isPendingDraftVoiceConfirm(t) {
 		return true
 	}
-	for _, bye := range []string{"挂了吧", "挂断", "先聊到这", "先这样吧", "拜拜", "再见", "没事了"} {
-		if strings.Contains(t, bye) && utf8.RuneCountInString(t) <= 10 {
+	for _, bye := range []string{
+		"挂了吧", "挂断", "先聊到这", "先这样吧", "拜拜", "再见", "没事了",
+		"退下", "下线", "结束通话", "先忙", "歇着", "不聊了", "不用了",
+		"没啥事", "没有事", "收工", "解散", "跪安",
+	} {
+		if strings.Contains(t, bye) && utf8.RuneCountInString(t) <= 14 {
 			return true
 		}
 	}
@@ -126,7 +129,12 @@ func (vc *voiceConciergeManager) snapshotSessionMemoryLocked(s *voiceSession, ac
 			}
 		} else if m.Role == "assistant" && lastOutcome == "" {
 			cleaned := sanitizeVoiceMemoryText(m.Content, 60)
-			if cleaned != "" && !strings.Contains(cleaned, "下次见") && !strings.Contains(cleaned, "一路顺风") {
+			if cleaned != "" &&
+				!strings.Contains(cleaned, "下次见") &&
+				!strings.Contains(cleaned, "一路顺风") &&
+				!strings.Contains(cleaned, "退下了") &&
+				!strings.Contains(cleaned, "有事随时喊我") &&
+				!strings.Contains(cleaned, "有事随时叫我") {
 				lastOutcome = cleaned
 			}
 		}
@@ -350,12 +358,10 @@ func (vc *voiceConciergeManager) buildWarmSessionGreeting(assistantName string, 
 	age := now.Sub(time.UnixMilli(picked.EndedAtMs))
 	if age >= 0 && age <= voiceMemoryGreetingMaxAge && picked.PendingDraft != "" &&
 		(focusWTPID == 0 || vc.hasLiveUnsentDraftForPID(focusWTPID)) {
-		candidate = fmt.Sprintf("%s，我是%s。上次还有个「%s」的需求存在草稿里，今天要先接着处理，还是聊点别的？",
-			greetPrefix, displayName, picked.PendingDraft)
-	} else if age >= 0 && age <= voiceMemoryTopicMaxAge && picked.LastUserTopic != "" {
-		topic := truncateRunes(picked.LastUserTopic, 22)
-		candidate = fmt.Sprintf("%s，我是%s。上次我们聊到「%s」，今天有什么可以帮你的？",
-			greetPrefix, displayName, topic)
+		// Privacy-safe greeting: remind that an unsent draft exists without reciting
+		// potentially sensitive draft content aloud on speaker.
+		candidate = fmt.Sprintf("%s，我是%s。上次还有一条未发出的草稿，今天要先接着处理，还是聊点别的？",
+			greetPrefix, displayName)
 	}
 	// Defense-in-depth (P0-2): never let interpolated memory text accidentally satisfy
 	// looksLikeAssistantAskedToSend on Turn 0.

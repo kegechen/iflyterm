@@ -1214,7 +1214,7 @@ func TestVoiceDirectMainModeRefinementAndFastBroadcast(t *testing.T) {
 	var bBusy bytes.Buffer
 	_, _ = bBusy.ReadFrom(busyResp.Body)
 	_ = busyResp.Body.Close()
-	if !strings.Contains(bBusy.String(), "待发队列") {
+	if !strings.Contains(bBusy.String(), "已经排队发送") {
 		t.Fatalf("expected busy queued spoken ack, got: %s", bBusy.String())
 	}
 
