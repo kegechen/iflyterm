@@ -286,15 +286,18 @@ func isAgentClientRequest(r *http.Request) bool {
 }
 
 // hasValidBrowserAuthCookie reports whether r carries a valid desktop browser session auth cookie
-// (wt_mirror_token as set by web.go, or wt_auth). When uiNonces holds the active daemon webToken,
-// the cookie value is verified with constant-time comparison.
+// (wt_mirror_token as set by web.go, or wt_auth).
+// Strictly Fail-Closed (P0-4): returns false whenever uiNonces or expected webToken is empty
+// (NEVER accepts an arbitrary non-empty cookie when expected == "").
+// Note: this helper is ONLY for non-privileged UX classification when NO active security lock
+// exists; it MUST NOT be used by isVerifiedHumanBrowserOrMobile for lock bypass or lock clearing.
 func hasValidBrowserAuthCookie(r *http.Request, uiNonces *fedUINonceManager) bool {
-	if r == nil {
+	if r == nil || uiNonces == nil {
 		return false
 	}
-	expected := ""
-	if uiNonces != nil {
-		expected = uiNonces.WebToken()
+	expected := strings.TrimSpace(uiNonces.WebToken())
+	if expected == "" {
+		return false
 	}
 	for _, name := range []string{"wt_mirror_token", "wt_auth"} {
 		c, err := r.Cookie(name)
@@ -305,25 +308,22 @@ func hasValidBrowserAuthCookie(r *http.Request, uiNonces *fedUINonceManager) boo
 		if val == "" {
 			continue
 		}
-		if expected != "" {
-			if subtle.ConstantTimeCompare([]byte(val), []byte(expected)) == 1 {
-				return true
-			}
-			continue
+		if subtle.ConstantTimeCompare([]byte(val), []byte(expected)) == 1 {
+			return true
 		}
-		return true
 	}
 	return false
 }
 
-// isVerifiedHumanBrowserOrMobile reports whether r originates from a human desktop browser
-// (memory-only iflyterm_ui_sid OR valid browser auth cookie wt_mirror_token/wt_auth without
-// Authorization Bearer or X-IFlyTerm-Client), verified mobile mTLS, authorized public WebGateway,
-// or independent PID-bound admin.json CLI.
-// Strictly Fail-Closed: NEVER returns true for Authorization Bearer, X-IFlyTerm-Client, or
-// anonymous cookieless loopback requests (even when uiNonces == nil).
-// High-privilege federation writes use requireFedPrivilegedAuth, which separately requires
-// mobile mTLS, admin.json, or bootstrap-minted iflyterm_ui_sid + live X-IFlyTerm-UI-Nonce.
+// isVerifiedHumanBrowserOrMobile reports whether r originates from a cryptographically or
+// memory-verified human caller that CANNOT be forged by a local process holding only web.json:
+//   - Verified paired mobile mTLS (RelayTransportMobileRelay / RelayTransportMobileP2P)
+//   - Verified public temporary WebGateway session (RelayTransportWeb)
+//   - PID-bound loopback X-IFlyTerm-Admin-Token CLI
+//   - Memory-only HttpOnly `iflyterm_ui_sid` cookie minted via bootstrap ui_ticket (without Authorization or X-IFlyTerm-Client)
+//
+// Strictly Fail-Closed (P0-4): NEVER falls back to static web.json cookies (wt_mirror_token / wt_auth),
+// Authorization Bearer, X-IFlyTerm-Client, or anonymous cookieless loopback requests.
 func isVerifiedHumanBrowserOrMobile(r *http.Request, uiNonces *fedUINonceManager) bool {
 	if r == nil {
 		return false
@@ -343,7 +343,7 @@ func isVerifiedHumanBrowserOrMobile(r *http.Request, uiNonces *fedUINonceManager
 			return true
 		}
 	}
-	return hasValidBrowserAuthCookie(r, uiNonces)
+	return false
 }
 
 // hasAnyActiveVoiceReadOnlyTurn reports whether ANY active (non-expired, live-PID)
@@ -423,21 +423,85 @@ func enforceMissingFedSourceIdentity(r *http.Request, srcWTPID uint32, srcSessio
 	return enforceMissingFedSourceIdentityWithUI(r, nil, srcWTPID, srcSession)
 }
 
+// readActiveNonExpiredFedTurn loads wt_pid_<wtPID>.json and treats expired guard files
+// (ExpiresAtMs > 0 && now > ExpiresAtMs) as inactive so stale/expired controlled_task files
+// can NEVER be borrowed by a confined read_only agent to bypass P0-5 causal guards.
+func readActiveNonExpiredFedTurn(wtPID uint32) (*FedActiveTurnState, error) {
+	st, err := ReadActiveFedTurn(wtPID)
+	if err != nil || st == nil {
+		return nil, err
+	}
+	if st.ExpiresAtMs > 0 && time.Now().UnixMilli() > st.ExpiresAtMs {
+		return nil, nil
+	}
+	return st, nil
+}
+
+// hasActiveNonExpiredFedTurn reports whether at least one non-expired active_fed_turn
+// guard file currently exists under fed-turn-state/ (prevents expired/corrupt leftovers
+// from causing permanent non-human 403 DoS while keeping Fail-Closed defense active).
+func hasActiveNonExpiredFedTurn() bool {
+	entries, err := os.ReadDir(fedTurnStateDir())
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !strings.HasPrefix(name, fedTurnStateFilePrefix) || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		pidStr := strings.TrimSuffix(strings.TrimPrefix(name, fedTurnStateFilePrefix), ".json")
+		n, perr := strconv.ParseUint(pidStr, 10, 32)
+		if perr != nil || n == 0 {
+			continue
+		}
+		if st, _ := readActiveNonExpiredFedTurn(uint32(n)); st != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func enforceMissingFedSourceIdentityWithUI(r *http.Request, uiNonces *fedUINonceManager, srcWTPID uint32, srcSession string) error {
 	if isVerifiedHumanBrowserOrMobile(r, uiNonces) {
 		return nil
 	}
-	if srcWTPID != 0 || strings.TrimSpace(srcSession) != "" {
+	hasActiveFed := hasActiveNonExpiredFedTurn()
+	hasActiveVoice := hasAnyActiveVoiceReadOnlyTurn()
+	if !hasActiveFed && !hasActiveVoice {
 		return nil
 	}
-	if !HasAnyActiveFedTurn() && !hasAnyActiveVoiceReadOnlyTurn() {
-		return nil
+	if srcWTPID == 0 && strings.TrimSpace(srcSession) == "" {
+		return &FedProtoError{
+			HTTPStatus: http.StatusForbidden,
+			Code:       "fed_causal_identity_missing",
+			Message:    "当前主机存在活跃受控/只读轮次，非人类调用禁止匿名省略 source_wt_pid / source_conversation_id",
+		}
 	}
-	return &FedProtoError{
-		HTTPStatus: http.StatusForbidden,
-		Code:       "fed_causal_identity_missing",
-		Message:    "当前主机存在活跃受控/只读轮次，非人类调用禁止匿名省略 source_wt_pid / source_conversation_id",
+	// P0-5 Fail-Closed: while any non-expired active_fed_turn exists on this host, a self-reported
+	// source_wt_pid or source_conversation_id from an unprivileged non-human loopback caller is
+	// untrusted. Reject missing, non-existent, expired, or unlocked PIDs so a confined read_only /
+	// controlled_task agent cannot spoof another PID (or borrow an expired lock) to bypass guards.
+	if hasActiveFed {
+		if srcWTPID == 0 {
+			return &FedProtoError{
+				HTTPStatus: http.StatusForbidden,
+				Code:       "fed_causal_source_unverified",
+				Message:    "当前主机存在活跃跨机受控轮次，禁止非人类调用仅凭 source_conversation_id 绕过源 PID 因果校验",
+			}
+		}
+		if st, err := readActiveNonExpiredFedTurn(srcWTPID); err != nil || st == nil {
+			return &FedProtoError{
+				HTTPStatus: http.StatusForbidden,
+				Code:       "fed_causal_source_unverified",
+				Message:    "当前主机存在活跃跨机受控轮次，拒绝自报无锁、过期或不存在的 source_wt_pid 绕过因果守卫",
+			}
+		}
 	}
+	return nil
 }
 
 // requireFedPrivilegedAuth enforces P0-1, P0-2 & UI R3 on sensitive federation configuration routes (★):
@@ -1197,10 +1261,10 @@ func (e *ExistingTabExecutor) ListExposedSessions(_ context.Context, principal F
 // read_only forwards and hop_count overflow) and builds the propagated FedActiveTurnState
 // WITHOUT persisting it yet so busy-queued or pre-check-dropped messages never pollute targetPID.
 func prepareLocalPeerFedCausalTurn(sourceWTPID, targetWTPID uint32, selfNodeID, sourceConvID string) (*FedActiveTurnState, error) {
-	if sourceWTPID == 0 || targetWTPID == 0 || sourceWTPID == targetWTPID {
+	if sourceWTPID == 0 || targetWTPID == 0 {
 		return nil, nil
 	}
-	srcTurn, err := ReadActiveFedTurn(sourceWTPID)
+	srcTurn, err := readActiveNonExpiredFedTurn(sourceWTPID)
 	if err != nil || srcTurn == nil {
 		return nil, nil
 	}
@@ -1208,9 +1272,11 @@ func prepareLocalPeerFedCausalTurn(sourceWTPID, targetWTPID uint32, selfNodeID, 
 		return nil, &FedProtoError{
 			HTTPStatus: http.StatusForbidden,
 			Code:       FedErrTierDenied,
-			Message:    "当前会话处于跨机 read_only 受控轮次，禁止通过本地 peer send 转发给其他会话",
+			Message:    "当前会话处于跨机 read_only 受控轮次，禁止通过本地 peer send 或队列转发指令",
 		}
 	}
+	// Note (P0-5): Do NOT exempt sourceWTPID == targetWTPID! A controlled_task session queuing
+	// a prompt to itself would otherwise bypass max_hops and drain unlocked after turn completion.
 	nextHop := srcTurn.HopCount + 1
 	maxH := srcTurn.MaxHops
 	if maxH <= 0 || maxH > fedHardMaxHops {
@@ -1825,7 +1891,7 @@ func registerFedControlRoutes(
 		// Causal propagation & read_only outbound restriction when caller is inside an active_fed_turn.
 		var allowedRoots []string
 		if req.SourceWTPID > 0 {
-			if srcTurn, _ := ReadActiveFedTurn(req.SourceWTPID); srcTurn != nil {
+			if srcTurn, _ := readActiveNonExpiredFedTurn(req.SourceWTPID); srcTurn != nil {
 				allowedRoots = srcTurn.AllowedRoots
 				targetPrincipal := "host:" + targetHost.HostFP
 				isReplyToOrigin := (kind == "ack" || kind == "done") &&

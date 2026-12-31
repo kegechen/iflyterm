@@ -274,6 +274,10 @@ func TestPeerSendBusyQueuingAndDrain(t *testing.T) {
 	bgCtx, stopBG := context.WithCancel(t.Context())
 	stopBG()
 	mgr := registerAgyChatRoutes(bgCtx, mux, func(http.ResponseWriter, *http.Request) bool { return true }, getTitle)
+	uiNonces := newFedUINonceManager()
+	uiNonces.SetWebToken("test-browser-tok")
+	uiSID := uiNonces.IssueBrowserSession()
+	mgr.SetUINonces(uiNonces)
 	mgr.setBinding(agyBinding{
 		WTPID:            livePID,
 		ConversationID:   convID,
@@ -430,9 +434,9 @@ func TestPeerSendBusyQueuingAndDrain(t *testing.T) {
 		t.Fatalf("expected hop_limit_exceeded before enqueue, got code=%d resp=%+v", codeHop, respHop)
 	}
 
-	// 2. Human browser send (browser auth cookie, no X-IFlyTerm-Client) and peer steer (mode="steer") MUST NOT be queued even when main is busy.
+	// 2. Verified human browser send (memory-only iflyterm_ui_sid, no X-IFlyTerm-Client) and peer steer (mode="steer") MUST NOT be queued even when main is busy.
 	codeHuman, respHuman := postSend(
-		map[string]string{"Cookie": "wt_mirror_token=test-browser-tok"},
+		map[string]string{"Cookie": fedUISessionCookieName + "=" + uiSID + "; wt_mirror_token=test-browser-tok"},
 		map[string]any{
 			"pid":             livePID,
 			"conversation_id": convID,

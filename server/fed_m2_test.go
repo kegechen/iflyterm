@@ -366,12 +366,18 @@ func TestFedExistingTabExecutorAndStopHookFallback(t *testing.T) {
 	}
 
 	// 2. End-to-end send via host A's /api/fed/send -> delivered to B -> B Stop-hook fallback pushes sanitized DONE back to A!
+	// Note: In this in-process two-host test, host A and host B share IFLYTERM_STATE_DIR, so host A's
+	// human-initiated requests carry host A's memory-only iflyterm_ui_sid to distinguish them from
+	// confined agent processes on host B (P0-4 / P0-5).
 	muxA := http.NewServeMux()
 	allowAll := func(http.ResponseWriter, *http.Request) bool { return true }
-	registerFedControlRoutes(muxA, mgrA, nil, nil, allowAll, newFedUINonceManager(), "", true)
+	uiNoncesA := newFedUINonceManager()
+	uiSIDA := uiNoncesA.IssueBrowserSession()
+	registerFedControlRoutes(muxA, mgrA, nil, nil, allowAll, uiNoncesA, "", true)
 
 	sendBody := `{"target":"@hostb/builder","text":"请检查构建状态","kind":"req","req_id":"REQ-E2E-01","tier":"read_only"}`
 	reqSend := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/fed/send", strings.NewReader(sendBody))
+	reqSend.AddCookie(&http.Cookie{Name: fedUISessionCookieName, Value: uiSIDA})
 	rrSend := httptest.NewRecorder()
 	muxA.ServeHTTP(rrSend, reqSend)
 	if rrSend.Code != http.StatusAccepted {
@@ -403,6 +409,7 @@ func TestFedExistingTabExecutorAndStopHookFallback(t *testing.T) {
 	// 3. Busy check: second request without queue_if_busy MUST return 409 session_busy!
 	sendBusy := `{"target":"@hostb/builder","text":"second task","kind":"req","req_id":"REQ-E2E-02","tier":"read_only","source_wt_pid":1111}`
 	reqBusy := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/fed/send", strings.NewReader(sendBusy))
+	reqBusy.AddCookie(&http.Cookie{Name: fedUISessionCookieName, Value: uiSIDA})
 	rrBusy := httptest.NewRecorder()
 	muxA.ServeHTTP(rrBusy, reqBusy)
 	if rrBusy.Code != http.StatusConflict || !strings.Contains(rrBusy.Body.String(), FedErrSessionBusy) {
@@ -412,6 +419,7 @@ func TestFedExistingTabExecutorAndStopHookFallback(t *testing.T) {
 	// 4. Busy queue: request with queue_if_busy=true is accepted & queued.
 	sendQueued := `{"target":"@hostb/builder","text":"queued task","kind":"req","req_id":"REQ-E2E-03","tier":"read_only","queue_if_busy":true,"source_wt_pid":1111}`
 	reqQueued := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/fed/send", strings.NewReader(sendQueued))
+	reqQueued.AddCookie(&http.Cookie{Name: fedUISessionCookieName, Value: uiSIDA})
 	rrQueued := httptest.NewRecorder()
 	muxA.ServeHTTP(rrQueued, reqQueued)
 	if rrQueued.Code != http.StatusAccepted || !strings.Contains(rrQueued.Body.String(), `"queued":true`) {

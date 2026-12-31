@@ -772,9 +772,12 @@ func TestVoicePhase3_HardReadOnlyLock_IdleGateQueueDeferRollbackAndFiveClearClos
 		t.Fatalf("SessionEnd MUST clear voice-readonly-turn lock!")
 	}
 
-	// Case G: Closure #4 (PUT /api/agy/queue steer_now=true) clears lock!
+	// Case G: Closure #4 (PUT /api/agy/queue steer_now=true) clears lock ONLY for verified human callers (P0-4)!
 	_ = WriteVoiceReadOnlyTurn(VoiceReadOnlyTurnState{WTPID: wtPID, AllowedRoots: []string{workDir}})
 	_, _, _ = mgr.queues.Enqueue(cid, wtPID, "人类插队修复 bug", "q-steer-1")
+	uiNonces := newFedUINonceManager()
+	uiNonces.SetWebToken("test-browser-tok")
+	mgr.SetUINonces(uiNonces)
 	queueSendPromptFn = func(pid uint32, text string, steer bool) error {
 		if st, _ := ReadVoiceReadOnlyTurn(pid); st != nil {
 			t.Errorf("steer_now MUST clear voice-readonly-turn lock BEFORE sending")
@@ -784,7 +787,22 @@ func TestVoicePhase3_HardReadOnlyLock_IdleGateQueueDeferRollbackAndFiveClearClos
 	mux := http.NewServeMux()
 	registerAgyQueueRoutes(mux, mgr, mgr.queues, func(http.ResponseWriter, *http.Request) bool { return true }, nil)
 	steerBody, _ := json.Marshal(map[string]any{"conversation_id": cid, "pid": wtPID, "id": "q-steer-1", "steer_now": true})
+
+	// P0-4 negative check: static wt_mirror_token cookie WITHOUT memory-only iflyterm_ui_sid MUST be blocked 403!
+	spoofSteerReq := httptest.NewRequest(http.MethodPut, "/api/agy/queue", bytes.NewReader(steerBody))
+	spoofSteerReq.AddCookie(&http.Cookie{Name: "wt_mirror_token", Value: "test-browser-tok"})
+	spoofRec := httptest.NewRecorder()
+	mux.ServeHTTP(spoofRec, spoofSteerReq)
+	if spoofRec.Code != http.StatusForbidden {
+		t.Fatalf("P0-4 VIOLATION: static wt_mirror_token steer_now MUST be blocked 403, got %d: %s", spoofRec.Code, spoofRec.Body.String())
+	}
+	if st, _ := ReadVoiceReadOnlyTurn(wtPID); st == nil {
+		t.Fatalf("P0-4 VIOLATION: blocked static cookie steer_now cleared voice-readonly-turn lock!")
+	}
+
+	// Positive check: verified memory-only iflyterm_ui_sid browser session clears lock and succeeds!
 	steerReq := httptest.NewRequest(http.MethodPut, "/api/agy/queue", bytes.NewReader(steerBody))
+	steerReq.AddCookie(&http.Cookie{Name: fedUISessionCookieName, Value: uiNonces.IssueBrowserSession()})
 	steerReq.AddCookie(&http.Cookie{Name: "wt_mirror_token", Value: "test-browser-tok"})
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, steerReq)

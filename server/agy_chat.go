@@ -8995,15 +8995,9 @@ func registerAgyChatRoutes(
 			explicitSrc = strings.TrimSpace(r.Header.Get("X-Source-Conv-Id"))
 		}
 
-		// P0-3 & P0-5: Fail-Closed if a non-human caller (loopback Bearer / peer-cli / cli / mcp)
-		// omits source identity while any active_fed_turn or voice-readonly-turn exists on this host
-		// (applies to BOTH text AND control requests); for text sends also prepare hop_count + guard
-		// tier/roots for controlled_task without persisting until actual PTY delivery.
-		if cerr := enforceMissingFedSourceIdentityWithUI(r, mgr.getUINonces(), req.SourceWTPID, explicitSrc); cerr != nil {
-			http.Error(w, cerr.Error(), http.StatusForbidden)
-			return
-		}
-		var propFedTurn *FedActiveTurnState
+		// P0-3 & P0-5: Resolve source PID from explicitSrc first so genuine controlled_task
+		// relays using source_conversation_id can be validated, then enforce Fail-Closed identity
+		// & anti-spoofing checks before causal propagation (applies to BOTH text AND control).
 		srcPID := req.SourceWTPID
 		if srcPID == 0 && explicitSrc != "" {
 			for _, t := range mgr.listLiveTabsOnly(getCachedTitle) {
@@ -9013,6 +9007,11 @@ func registerAgyChatRoutes(
 				}
 			}
 		}
+		if cerr := enforceMissingFedSourceIdentityWithUI(r, mgr.getUINonces(), srcPID, explicitSrc); cerr != nil {
+			http.Error(w, cerr.Error(), http.StatusForbidden)
+			return
+		}
+		var propFedTurn *FedActiveTurnState
 		selfNodeID := ""
 		if fm := mgr.getFedMgr(); fm != nil && fm.id != nil {
 			selfNodeID = fm.id.NodeID
@@ -9037,7 +9036,7 @@ func registerAgyChatRoutes(
 				http.Error(w, cerr.Error(), status)
 				return
 			}
-			if HasAnyActiveFedTurn() || hasAnyActiveVoiceReadOnlyTurn() {
+			if hasActiveNonExpiredFedTurn() || hasAnyActiveVoiceReadOnlyTurn() {
 				http.Error(w, "当前主机存在活跃受控/只读轮次，禁止非人类调用方发送控制键中断会话", http.StatusForbidden)
 				return
 			}
@@ -9959,7 +9958,7 @@ func registerAgyChatRoutes(
 						emitSendError(req.clientMsgID, "empty_message", "发送内容不能为空")
 						continue
 					}
-					if !wsIsHumanCaller && (HasAnyActiveFedTurn() || hasAnyActiveVoiceReadOnlyTurn()) {
+					if !wsIsHumanCaller && (hasActiveNonExpiredFedTurn() || hasAnyActiveVoiceReadOnlyTurn()) {
 						emitSendError(req.clientMsgID, "fed_causal_identity_missing", "当前主机存在活跃受控/只读轮次，非人类 WS 调用禁止直接写终端")
 						continue
 					}
@@ -9982,6 +9981,7 @@ func registerAgyChatRoutes(
 							return
 						default:
 							emitSendError(req.clientMsgID, "launch_canceled", "会话启动等待已取消，消息未发送")
+							stop()
 							return
 						}
 					}
@@ -10709,6 +10709,66 @@ func (m *agyManager) inspectLocalPeerMainBusy(targetCID string, targetPID uint32
 
 var errPendingAuthPrompt = errors.New("当前终端正在等待安全认证输入，请先完成或取消认证卡片")
 
+// isOverlyBroadWebGatewayRoot reports whether dir is a filesystem/drive root, user-home root,
+// or system-wide container directory that MUST NEVER be exposed as a RelayTransportWeb CWD allowlist
+// root (P1-6: prevents a terminal opened in `~` or `C:\` from exposing the entire home/drive).
+func isOverlyBroadWebGatewayRoot(dir string) bool {
+	checkSingle := func(candidate string) bool {
+		clean := filepath.Clean(strings.TrimSpace(candidate))
+		if clean == "" || clean == "." {
+			return true
+		}
+		// Filesystem root ("/") or Windows drive root ("C:\").
+		if filepath.Dir(clean) == clean {
+			return true
+		}
+		norm := strings.ToLower(strings.TrimRight(filepath.ToSlash(clean), "/"))
+		if norm == "" {
+			return true
+		}
+		// Strip Windows drive prefix (e.g. "c:/users" -> "/users") for cross-platform checks.
+		noDrive := norm
+		if len(norm) >= 2 && norm[1] == ':' {
+			noDrive = norm[2:]
+			if noDrive == "" {
+				return true
+			}
+		}
+		switch noDrive {
+		case "/", "/users", "/home", "/root", "/tmp", "/var", "/etc",
+			"/private/tmp", "/private/var", "/private/etc",
+			"/windows", "/program files", "/program files (x86)", "/programdata":
+			return true
+		}
+		// Check against user home directory roots (both raw and EvalSymlinks-resolved).
+		var homeCandidates []string
+		if h, err := os.UserHomeDir(); err == nil && strings.TrimSpace(h) != "" {
+			homeCandidates = append(homeCandidates, h)
+		}
+		for _, envKey := range []string{"HOME", "USERPROFILE"} {
+			if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
+				homeCandidates = append(homeCandidates, v)
+			}
+		}
+		for _, h := range expandPathWithSymlinks(homeCandidates) {
+			hc := strings.ToLower(strings.TrimRight(filepath.ToSlash(filepath.Clean(h)), "/"))
+			if hc != "" && norm == hc {
+				return true
+			}
+		}
+		return false
+	}
+	if checkSingle(dir) {
+		return true
+	}
+	if resolved, err := filepath.EvalSymlinks(strings.TrimSpace(dir)); err == nil && resolved != "" {
+		if checkSingle(resolved) {
+			return true
+		}
+	}
+	return false
+}
+
 // isPathAllowedForWebGatewayFile checks whether resolvedFilePath (already EvalSymlinks-resolved)
 // lies inside either the uploads directory or an active live session's CWD allowlist.
 func (m *agyManager) isPathAllowedForWebGatewayFile(resolvedFilePath string, getCachedTitle func(uint32) string) bool {
@@ -10722,12 +10782,12 @@ func (m *agyManager) isPathAllowedForWebGatewayFile(resolvedFilePath string, get
 	var rawRoots []string
 	if m != nil {
 		for _, tab := range m.listLiveTabsOnly(getCachedTitle) {
-			if c := strings.TrimSpace(tab.Cwd); c != "" && filepath.IsAbs(c) {
+			if c := strings.TrimSpace(tab.Cwd); c != "" && filepath.IsAbs(c) && !isOverlyBroadWebGatewayRoot(c) {
 				rawRoots = append(rawRoots, c)
 			}
 			if m.sessionMeta != nil {
 				if rec, ok := m.sessionMeta.Get(tab.ConversationID, tab.WTPID); ok {
-					if c := strings.TrimSpace(rec.Cwd); c != "" && filepath.IsAbs(c) {
+					if c := strings.TrimSpace(rec.Cwd); c != "" && filepath.IsAbs(c) && !isOverlyBroadWebGatewayRoot(c) {
 						rawRoots = append(rawRoots, c)
 					}
 				}
@@ -10736,7 +10796,7 @@ func (m *agyManager) isPathAllowedForWebGatewayFile(resolvedFilePath string, get
 	}
 	for _, r := range expandPathWithSymlinks(rawRoots) {
 		rc := filepath.Clean(r)
-		if rc == "" || isBlockedDownloadFile(rc) {
+		if rc == "" || isBlockedDownloadFile(rc) || isOverlyBroadWebGatewayRoot(rc) {
 			continue
 		}
 		if pathWithinDir(cleanTarget, rc) {

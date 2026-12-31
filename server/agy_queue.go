@@ -1573,7 +1573,20 @@ func registerAgyQueueRoutes(mux *http.ServeMux, mgr *agyManager, queues *agyQueu
 				http.Error(w, "invalid json", http.StatusBadRequest)
 				return
 			}
-			if cerr := enforceMissingFedSourceIdentityWithUI(r, mgr.getUINonces(), req.SourceWTPID, req.SourceConversationID); cerr != nil {
+			explicitSrc := strings.TrimSpace(req.SourceConversationID)
+			if explicitSrc == "" {
+				explicitSrc = strings.TrimSpace(r.Header.Get("X-Source-Conv-Id"))
+			}
+			srcPID := req.SourceWTPID
+			if srcPID == 0 && explicitSrc != "" {
+				for _, t := range mgr.listLiveTabsOnly(getCachedTitle) {
+					if strings.EqualFold(strings.TrimSpace(t.ConversationID), explicitSrc) {
+						srcPID = t.WTPID
+						break
+					}
+				}
+			}
+			if cerr := enforceMissingFedSourceIdentityWithUI(r, mgr.getUINonces(), srcPID, explicitSrc); cerr != nil {
 				http.Error(w, cerr.Error(), http.StatusForbidden)
 				return
 			}
@@ -1582,15 +1595,38 @@ func registerAgyQueueRoutes(mux *http.ServeMux, mgr *agyManager, queues *agyQueu
 				http.Error(w, rerr.Error(), http.StatusConflict)
 				return
 			}
+			// P0-5: Full causal guard & hop_count propagation on POST /api/agy/queue so confined
+			// read_only / controlled_task agents cannot bypass /api/agy/send via queuing.
+			var propFedTurn *FedActiveTurnState
+			if !isVerifiedHumanBrowserOrMobile(r, mgr.getUINonces()) {
+				selfNodeID := ""
+				if fm := mgr.getFedMgr(); fm != nil && fm.id != nil {
+					selfNodeID = fm.id.NodeID
+				}
+				var cerr error
+				propFedTurn, cerr = prepareLocalPeerFedCausalTurn(srcPID, bpid, selfNodeID, explicitSrc)
+				if cerr != nil {
+					status := http.StatusForbidden
+					if pe, ok := cerr.(*FedProtoError); ok && pe.HTTPStatus > 0 {
+						status = pe.HTTPStatus
+					}
+					http.Error(w, cerr.Error(), status)
+					return
+				}
+			}
 			var item ServerQueuedPrompt
 			var items []ServerQueuedPrompt
 			var err error
-			isPeerQueueCaller := !verifyLoopbackAdminHeader(r) && (isAgentClientRequest(r) ||
+			// P0-4 unlocked UX boundary: when no active lock exists, ordinary desktop browser
+			// queuing (no X-IFlyTerm-Client, no Authorization Bearer, no source_wt_pid/conv,
+			// no propagated fed turn) keeps PeerQueued=false.
+			isPeerQueueCaller := !verifyLoopbackAdminHeader(r) && (propFedTurn != nil ||
+				isAgentClientRequest(r) ||
 				strings.TrimSpace(r.Header.Get("Authorization")) != "" ||
 				req.SourceWTPID > 0 ||
-				strings.TrimSpace(req.SourceConversationID) != "")
+				explicitSrc != "")
 			if isPeerQueueCaller {
-				item, _, _, err = queues.EnqueuePeerMessage(cid, bpid, req.Text, req.SourceConversationID, nil, nil)
+				item, _, _, err = queues.EnqueuePeerMessage(cid, bpid, req.Text, explicitSrc, nil, propFedTurn)
 				if err == nil {
 					items = queues.List(cid, bpid)
 				}
@@ -1613,22 +1649,45 @@ func registerAgyQueueRoutes(mux *http.ServeMux, mgr *agyManager, queues *agyQueu
 		case http.MethodPut:
 			r.Body = http.MaxBytesReader(w, r.Body, 256*1024)
 			var req struct {
-				PID            uint32 `json:"pid"`
-				ConversationID string `json:"conversation_id"`
-				ID             string `json:"id"`
-				Text           string `json:"text"`
-				SteerNow       bool   `json:"steer_now"`
+				PID                  uint32 `json:"pid"`
+				ConversationID       string `json:"conversation_id"`
+				SourceWTPID          uint32 `json:"source_wt_pid"`
+				SourceConversationID string `json:"source_conversation_id"`
+				ID                   string `json:"id"`
+				Text                 string `json:"text"`
+				SteerNow             bool   `json:"steer_now"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				http.Error(w, "invalid json", http.StatusBadRequest)
 				return
 			}
-			if req.SteerNow {
-				if cerr := enforceMissingFedSourceIdentityWithUI(r, mgr.getUINonces(), 0, ""); cerr != nil {
-					http.Error(w, cerr.Error(), http.StatusForbidden)
-					return
+			putExplicitSrc := strings.TrimSpace(req.SourceConversationID)
+			if putExplicitSrc == "" {
+				putExplicitSrc = strings.TrimSpace(r.Header.Get("X-Source-Conv-Id"))
+			}
+			putSrcPID := req.SourceWTPID
+			if putSrcPID == 0 && putExplicitSrc != "" {
+				for _, t := range mgr.listLiveTabsOnly(getCachedTitle) {
+					if strings.EqualFold(strings.TrimSpace(t.ConversationID), putExplicitSrc) {
+						putSrcPID = t.WTPID
+						break
+					}
 				}
-				steerIsHuman := isVerifiedHumanBrowserOrMobile(r, mgr.getUINonces())
+			}
+			if cerr := enforceMissingFedSourceIdentityWithUI(r, mgr.getUINonces(), putSrcPID, putExplicitSrc); cerr != nil {
+				http.Error(w, cerr.Error(), http.StatusForbidden)
+				return
+			}
+			putIsHuman := isVerifiedHumanBrowserOrMobile(r, mgr.getUINonces())
+			if !putIsHuman && (hasActiveNonExpiredFedTurn() || hasAnyActiveVoiceReadOnlyTurn()) {
+				// P0-5 Fail-Closed: during any active security lock, non-human callers MUST NOT
+				// mutate existing queued prompts (which could hijack PeerQueued=false human items
+				// and launder hop_count/locks) or execute privileged steer_now takeovers.
+				http.Error(w, "当前主机存在活跃受控/只读轮次，禁止非人类调用方修改队列条目或强制插队发送", http.StatusForbidden)
+				return
+			}
+			if req.SteerNow {
+				steerIsHuman := putIsHuman
 				cid, bpid, werr := mgr.resolveWriteTarget(req.ConversationID, req.PID, getCachedTitle)
 				if werr != nil {
 					http.Error(w, werr.Error(), http.StatusConflict)
@@ -1793,6 +1852,11 @@ func registerAgyQueueRoutes(mux *http.ServeMux, mgr *agyManager, queues *agyQueu
 			})
 
 		case http.MethodDelete:
+			if !isVerifiedHumanBrowserOrMobile(r, mgr.getUINonces()) &&
+				(hasActiveNonExpiredFedTurn() || hasAnyActiveVoiceReadOnlyTurn()) {
+				http.Error(w, "当前主机存在活跃受控/只读轮次，禁止非人类调用方删除或清空待发送队列", http.StatusForbidden)
+				return
+			}
 			r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
 			var req struct {
 				PID            uint32 `json:"pid"`

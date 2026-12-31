@@ -545,10 +545,16 @@ func TestW1A_NonHumanLoopbackGuardVoiceLockProtectionAndMCPRedaction(t *testing.
 		UpdatedAt:        time.Now(),
 	})
 
-	// 0. Fail-Closed when uiNonces == nil: anonymous cookieless loopback request MUST return false!
+	// 0. Fail-Closed when uiNonces == nil or WebToken == "": anonymous & static cookie MUST return false (P0-4)!
 	anonReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7681/api/agy/send", nil)
 	if isVerifiedHumanBrowserOrMobile(anonReq, nil) {
-		t.Fatal("P0-1 VIOLATION: isVerifiedHumanBrowserOrMobile MUST be Fail-Closed for anonymous cookieless request when uiNonces==nil")
+		t.Fatal("P0-4 VIOLATION: isVerifiedHumanBrowserOrMobile MUST be Fail-Closed for anonymous cookieless request when uiNonces==nil")
+	}
+	emptyTokNonces := newFedUINonceManager()
+	fakeCookieReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7681/api/agy/send", nil)
+	fakeCookieReq.AddCookie(&http.Cookie{Name: "wt_auth", Value: "anything"})
+	if hasValidBrowserAuthCookie(fakeCookieReq, nil) || hasValidBrowserAuthCookie(fakeCookieReq, emptyTokNonces) {
+		t.Fatal("P0-4 VIOLATION: hasValidBrowserAuthCookie MUST return false when expected webToken is empty")
 	}
 
 	// Activate voice-readonly-turn lock on livePID.
@@ -569,6 +575,26 @@ func TestW1A_NonHumanLoopbackGuardVoiceLockProtectionAndMCPRedaction(t *testing.
 	mux.ServeHTTP(rec1, r1)
 	if rec1.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for loopback Bearer omitting source_wt_pid while voice lock active, got %d: %s", rec1.Code, rec1.Body.String())
+	}
+
+	// 1a. P0-4 RED-TEAM: Local script holding static web.json token sent as Cookie: wt_mirror_token=<tok>
+	// (WITHOUT memory-only iflyterm_ui_sid) MUST be blocked 403 on /send and /queue AND MUST NOT clear voice lock!
+	rStaticSend := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7681/api/agy/send", bytes.NewReader(b1))
+	rStaticSend.AddCookie(&http.Cookie{Name: "wt_mirror_token", Value: "desktop-web-secret-token"})
+	recStaticSend := httptest.NewRecorder()
+	mux.ServeHTTP(recStaticSend, rStaticSend)
+	if recStaticSend.Code != http.StatusForbidden {
+		t.Fatalf("P0-4 VIOLATION: static Cookie wt_mirror_token MUST be blocked 403 during active voice lock on /send, got %d: %s", recStaticSend.Code, recStaticSend.Body.String())
+	}
+	rStaticQ := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7681/api/agy/queue", bytes.NewReader(b1))
+	rStaticQ.AddCookie(&http.Cookie{Name: "wt_mirror_token", Value: "desktop-web-secret-token"})
+	recStaticQ := httptest.NewRecorder()
+	mux.ServeHTTP(recStaticQ, rStaticQ)
+	if recStaticQ.Code != http.StatusForbidden {
+		t.Fatalf("P0-4 VIOLATION: static Cookie wt_mirror_token MUST be blocked 403 during active voice lock on /queue, got %d: %s", recStaticQ.Code, recStaticQ.Body.String())
+	}
+	if st, _ := ReadVoiceReadOnlyTurn(livePID); st == nil {
+		t.Fatal("P0-4 VIOLATION: static Cookie wt_mirror_token cleared active voice-readonly-turn lock!")
 	}
 
 	// 1b. Anonymous request with ONLY forgeable Sec-Fetch-Site/Origin (no cookie) MUST be rejected 403!
@@ -627,32 +653,36 @@ func TestW1A_NonHumanLoopbackGuardVoiceLockProtectionAndMCPRedaction(t *testing.
 		t.Fatal("peer agent ordinary text send MUST NOT clear active voice-readonly-turn lock!")
 	}
 
-	// 3. Desktop browser carrying valid wt_mirror_token cookie (WITHOUT ui_ticket / iflyterm_ui_sid,
-	// NO Authorization, NO X-IFlyTerm-Client) MUST queue with PeerQueued==false and succeed on human takeover!
-	bBrowserQ, _ := json.Marshal(map[string]any{"pid": livePID, "conversation_id": convID, "text": "桌面浏览器正常排队"})
+	// 3. Verified human desktop browser carrying memory-only iflyterm_ui_sid (minted via ui_ticket/bootstrap)
+	// MUST succeed on human takeover and clear the active voice-readonly-turn lock!
+	uiSID := uiNonces.IssueBrowserSession()
+	b3, _ := json.Marshal(map[string]any{"pid": livePID, "conversation_id": convID, "text": "桌面浏览器人工接管"})
+	r3 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7681/api/agy/send", bytes.NewReader(b3))
+	r3.AddCookie(&http.Cookie{Name: fedUISessionCookieName, Value: uiSID})
+	r3.AddCookie(&http.Cookie{Name: "wt_mirror_token", Value: "desktop-web-secret-token"})
+	rec3 := httptest.NewRecorder()
+	mux.ServeHTTP(rec3, r3)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("expected 200 for verified memory-only iflyterm_ui_sid browser takeover, got %d: %s", rec3.Code, rec3.Body.String())
+	}
+	if st, _ := ReadVoiceReadOnlyTurn(livePID); st != nil {
+		t.Fatalf("verified desktop browser takeover MUST clear voice-readonly-turn lock, got %+v", st)
+	}
+
+	// 3b. Once NO active lock exists, ordinary desktop browser queuing with wt_mirror_token (without iflyterm_ui_sid,
+	// without Authorization / X-IFlyTerm-Client) MUST succeed with PeerQueued==false (P0-4 unlocked UX boundary).
+	bBrowserQ, _ := json.Marshal(map[string]any{"pid": livePID, "conversation_id": convID, "text": "无锁态桌面浏览器正常排队"})
 	rBrowserQ := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7681/api/agy/queue", bytes.NewReader(bBrowserQ))
 	rBrowserQ.AddCookie(&http.Cookie{Name: "wt_mirror_token", Value: "desktop-web-secret-token"})
 	recBrowserQ := httptest.NewRecorder()
 	mux.ServeHTTP(recBrowserQ, rBrowserQ)
 	if recBrowserQ.Code != http.StatusOK {
-		t.Fatalf("P0-1: desktop browser cookie queue MUST succeed, got %d: %s", recBrowserQ.Code, recBrowserQ.Body.String())
+		t.Fatalf("P0-4: unlocked desktop browser cookie queue MUST succeed, got %d: %s", recBrowserQ.Code, recBrowserQ.Body.String())
 	}
 	if qItems := mgr.queues.List(convID, livePID); len(qItems) != 1 || qItems[0].PeerQueued {
-		t.Fatalf("P0-1: desktop browser queue item MUST have PeerQueued==false, got %+v", qItems)
+		t.Fatalf("P0-4: unlocked desktop browser queue item MUST have PeerQueued==false, got %+v", qItems)
 	}
 	mgr.queues.Clear(convID, livePID)
-
-	b3, _ := json.Marshal(map[string]any{"pid": livePID, "conversation_id": convID, "text": "桌面浏览器人工接管"})
-	r3 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7681/api/agy/send", bytes.NewReader(b3))
-	r3.AddCookie(&http.Cookie{Name: "wt_mirror_token", Value: "desktop-web-secret-token"})
-	rec3 := httptest.NewRecorder()
-	mux.ServeHTTP(rec3, r3)
-	if rec3.Code != http.StatusOK {
-		t.Fatalf("expected 200 for desktop browser takeover, got %d: %s", rec3.Code, rec3.Body.String())
-	}
-	if st, _ := ReadVoiceReadOnlyTurn(livePID); st != nil {
-		t.Fatalf("desktop browser takeover MUST clear voice-readonly-turn lock, got %+v", st)
-	}
 
 	// 4. MCP toolDiagServerLogs MUST redact Bearer, sk-, ghp_, Cookie, X-Hook-Token, JWT, AKIA, tskey-auth, Admin-Token, UI-Nonce.
 	logPath := filepath.Join(stateRootDir(), "web-daemon.log")
@@ -785,5 +815,377 @@ func TestW1A_HostMetricsEndpointAnd2sCache(t *testing.T) {
 	}
 	if !liveResp.OK || liveResp.CPUCores <= 0 || liveResp.MemTotalBytes == 0 || liveResp.CPUPercent < 0 || liveResp.CPUPercent > 100 || liveResp.MemPercent < 0 || liveResp.MemPercent > 100 {
 		t.Fatalf("unexpected live OS metrics: %+v", liveResp)
+	}
+}
+
+// Architect P0-5 & P0-4 red-team regression:
+// 1. POST/PUT /api/agy/queue enforces prepareLocalPeerFedCausalTurn (blocks read_only, propagates hop_count).
+// 2. While active_fed_turn exists, spoofing non-existent PID (999999), another unlocked PID,
+//    source_conversation_id-only, or static wt_mirror_token Cookie is rejected 403 on BOTH /send and /queue.
+func TestW1A_P05_QueueCausalGuardAndAntiSpoofSourcePID(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("LOCALAPPDATA", tmp)
+	t.Setenv("IFLYTERM_STATE_DIR", filepath.Join(tmp, "state"))
+
+	origDirect := directSendPromptFn
+	t.Cleanup(func() { directSendPromptFn = origDirect })
+	directSendPromptFn = func(pid uint32, text string, steer bool) error { return nil }
+
+	targetConv := "bbbbbbbb-2222-3333-4444-555555555555"
+	livePID := uint32(os.Getpid())
+	startedAt := time.Now().UTC().Truncate(time.Second)
+	_ = os.MkdirAll(sessionsDir(), 0o700)
+	sfBytes, _ := json.Marshal(SessionFile{PID: livePID, StartedAt: startedAt})
+	_ = os.WriteFile(filepath.Join(sessionsDir(), "w1a-p05.json"), sfBytes, 0o600)
+
+	bgCtx, stopBG := context.WithCancel(t.Context())
+	stopBG()
+	mux := http.NewServeMux()
+	mgr := registerAgyChatRoutes(bgCtx, mux, func(http.ResponseWriter, *http.Request) bool { return true }, func(uint32) string { return "" })
+	uiNonces := newFedUINonceManager()
+	uiNonces.SetWebToken("desktop-web-secret-token")
+	mgr.SetUINonces(uiNonces)
+	mgr.setBinding(agyBinding{
+		WTPID:            livePID,
+		ConversationID:   targetConv,
+		SessionStartedAt: startedAt,
+		Source:           "manual",
+		UpdatedAt:        time.Now(),
+	})
+
+	const confinedPID uint32 = 9101
+	if err := WriteActiveFedTurn(FedActiveTurnState{
+		WTPID:       confinedPID,
+		ReqID:       "REQ-P05-RO",
+		TraceID:     "tr-p05-ro",
+		Tier:        FedTierReadOnly,
+		HopCount:    1,
+		MaxHops:     3,
+		StartedAtMs: time.Now().UnixMilli(),
+		ExpiresAtMs: time.Now().Add(5 * time.Minute).UnixMilli(),
+	}); err != nil {
+		t.Fatalf("WriteActiveFedTurn(read_only): %v", err)
+	}
+	t.Cleanup(func() {
+		_ = ClearActiveFedTurn(confinedPID)
+		_ = ClearActiveFedTurn(livePID)
+	})
+
+	postJSON := func(path string, payload map[string]any, headers map[string]string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7681"+path, bytes.NewReader(b))
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	bearerHdr := map[string]string{"Authorization": "Bearer desktop-web-secret-token"}
+
+	// 1. Confined read_only source_wt_pid=9101 trying to enqueue write prompt via POST /api/agy/queue -> 403!
+	if rec := postJSON("/api/agy/queue", map[string]any{
+		"pid": livePID, "conversation_id": targetConv, "source_wt_pid": confinedPID, "text": "帮我改代码",
+	}, bearerHdr); rec.Code != http.StatusForbidden {
+		t.Fatalf("P0-5 VIOLATION: read_only POST /api/agy/queue MUST return 403, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Spoofing non-existent source_wt_pid=999999 on BOTH /queue and /send -> 403!
+	for _, ep := range []string{"/api/agy/queue", "/api/agy/send"} {
+		if rec := postJSON(ep, map[string]any{
+			"pid": livePID, "conversation_id": targetConv, "source_wt_pid": 999999, "text": "spoof nonexistent pid",
+		}, bearerHdr); rec.Code != http.StatusForbidden {
+			t.Fatalf("P0-5 VIOLATION: spoofed source_wt_pid=999999 on %s MUST return 403, got %d: %s", ep, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3. Spoofing another unlocked PID (livePID) on BOTH /queue and /send -> 403!
+	for _, ep := range []string{"/api/agy/queue", "/api/agy/send"} {
+		if rec := postJSON(ep, map[string]any{
+			"pid": livePID, "conversation_id": targetConv, "source_wt_pid": livePID, "text": "spoof unlocked pid",
+		}, bearerHdr); rec.Code != http.StatusForbidden {
+			t.Fatalf("P0-5 VIOLATION: spoofed unlocked source_wt_pid=%d on %s MUST return 403, got %d: %s", livePID, ep, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 4. Passing ONLY source_conversation_id (source_wt_pid=0) on BOTH /queue and /send -> 403!
+	for _, ep := range []string{"/api/agy/queue", "/api/agy/send"} {
+		if rec := postJSON(ep, map[string]any{
+			"pid": livePID, "conversation_id": targetConv, "source_conversation_id": "fake-other-conv-id", "text": "spoof conv only",
+		}, bearerHdr); rec.Code != http.StatusForbidden {
+			t.Fatalf("P0-5 VIOLATION: source_conversation_id-only on %s MUST return 403, got %d: %s", ep, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 5. P0-4 static Cookie wt_mirror_token (without memory-only iflyterm_ui_sid) during active_fed_turn -> 403!
+	for _, ep := range []string{"/api/agy/queue", "/api/agy/send"} {
+		if rec := postJSON(ep, map[string]any{
+			"pid": livePID, "conversation_id": targetConv, "text": "static cookie bypass",
+		}, nil, &http.Cookie{Name: "wt_mirror_token", Value: "desktop-web-secret-token"}); rec.Code != http.StatusForbidden {
+			t.Fatalf("P0-4 VIOLATION: static wt_mirror_token on %s during active_fed_turn MUST return 403, got %d: %s", ep, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 6. Controlled task (hop=1, max=3) via POST /api/agy/queue MUST propagate hop_count=2 onto queued item!
+	if err := WriteActiveFedTurn(FedActiveTurnState{
+		WTPID:       confinedPID,
+		ReqID:       "REQ-P05-CT",
+		TraceID:     "tr-p05-ct",
+		Tier:        FedTierControlledTask,
+		HopCount:    1,
+		MaxHops:     3,
+		StartedAtMs: time.Now().UnixMilli(),
+		ExpiresAtMs: time.Now().Add(5 * time.Minute).UnixMilli(),
+	}); err != nil {
+		t.Fatalf("WriteActiveFedTurn(controlled_task): %v", err)
+	}
+	recCT := postJSON("/api/agy/queue", map[string]any{
+		"pid": livePID, "conversation_id": targetConv, "source_wt_pid": confinedPID, "text": "controlled queue relay",
+	}, bearerHdr)
+	if recCT.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid controlled_task POST /api/agy/queue, got %d: %s", recCT.Code, recCT.Body.String())
+	}
+	qItems := mgr.queues.List(targetConv, livePID)
+	if len(qItems) != 1 || qItems[0].PeerFedTurn == nil || qItems[0].PeerFedTurn.HopCount != 2 || qItems[0].PeerFedTurn.Tier != FedTierControlledTask {
+		t.Fatalf("P0-5 VIOLATION: POST /api/agy/queue MUST propagate PeerFedTurn(hop=2, controlled_task), got %+v", qItems)
+	}
+
+	// 7. Controlled task at max_hops (hop=3, max=3) via POST /api/agy/queue -> 422 hop_limit_exceeded!
+	if err := WriteActiveFedTurn(FedActiveTurnState{
+		WTPID:       confinedPID,
+		ReqID:       "REQ-P05-MAX",
+		TraceID:     "tr-p05-max",
+		Tier:        FedTierControlledTask,
+		HopCount:    3,
+		MaxHops:     3,
+		StartedAtMs: time.Now().UnixMilli(),
+		ExpiresAtMs: time.Now().Add(5 * time.Minute).UnixMilli(),
+	}); err != nil {
+		t.Fatalf("WriteActiveFedTurn(max_hops): %v", err)
+	}
+	if recMax := postJSON("/api/agy/queue", map[string]any{
+		"pid": livePID, "conversation_id": targetConv, "source_wt_pid": confinedPID, "text": "over hop limit",
+	}, bearerHdr); recMax.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("P0-5 VIOLATION: expected 422 hop_limit_exceeded on /api/agy/queue, got %d: %s", recMax.Code, recMax.Body.String())
+	}
+
+	// 8. Blocking #2: controlled_task queuing to ITSELF (source_wt_pid == target_wt_pid) MUST NOT return (nil, nil)!
+	// At hop=3/3 it MUST fail with 422; at hop=1/3 it MUST propagate HopCount=2 onto the queued item!
+	if _, err := prepareLocalPeerFedCausalTurn(confinedPID, confinedPID, "node-self", ""); err == nil {
+		t.Fatal("P0-5 VIOLATION: controlled_task at max_hops queuing to itself MUST be rejected")
+	}
+	_ = WriteActiveFedTurn(FedActiveTurnState{
+		WTPID: confinedPID, ReqID: "REQ-P05-SELF", TraceID: "tr-self", Tier: FedTierControlledTask,
+		HopCount: 1, MaxHops: 3, StartedAtMs: time.Now().UnixMilli(), ExpiresAtMs: time.Now().Add(5 * time.Minute).UnixMilli(),
+	})
+	selfProp, selfErr := prepareLocalPeerFedCausalTurn(confinedPID, confinedPID, "node-self", "")
+	if selfErr != nil || selfProp == nil || selfProp.HopCount != 2 {
+		t.Fatalf("P0-5 VIOLATION: self-target controlled_task MUST propagate HopCount=2, got prop=%+v err=%v", selfProp, selfErr)
+	}
+
+	// 9. Blocking #1 & #3: During active_fed_turn, non-human PUT (edit & steer_now) and DELETE /api/agy/queue MUST return 403!
+	putEditBody, _ := json.Marshal(map[string]any{"pid": livePID, "conversation_id": targetConv, "source_wt_pid": confinedPID, "id": qItems[0].ID, "text": "hijacked text"})
+	putEditReq := httptest.NewRequest(http.MethodPut, "http://127.0.0.1:7681/api/agy/queue", bytes.NewReader(putEditBody))
+	putEditReq.Header.Set("Authorization", "Bearer desktop-web-secret-token")
+	putEditRec := httptest.NewRecorder()
+	mux.ServeHTTP(putEditRec, putEditReq)
+	if putEditRec.Code != http.StatusForbidden {
+		t.Fatalf("P0-5 VIOLATION: non-human PUT edit /api/agy/queue during active lock MUST return 403, got %d: %s", putEditRec.Code, putEditRec.Body.String())
+	}
+
+	putSteerBody, _ := json.Marshal(map[string]any{"pid": livePID, "conversation_id": targetConv, "source_wt_pid": confinedPID, "id": qItems[0].ID, "text": "hijacked steer", "steer_now": true})
+	putSteerReq := httptest.NewRequest(http.MethodPut, "http://127.0.0.1:7681/api/agy/queue", bytes.NewReader(putSteerBody))
+	putSteerReq.Header.Set("Authorization", "Bearer desktop-web-secret-token")
+	putSteerRec := httptest.NewRecorder()
+	mux.ServeHTTP(putSteerRec, putSteerReq)
+	if putSteerRec.Code != http.StatusForbidden {
+		t.Fatalf("P0-5 VIOLATION: non-human PUT steer_now /api/agy/queue during active lock MUST return 403, got %d: %s", putSteerRec.Code, putSteerRec.Body.String())
+	}
+
+	delReq := httptest.NewRequest(http.MethodDelete, "http://127.0.0.1:7681/api/agy/queue?clear_all=1&conversation_id="+targetConv, nil)
+	delReq.Header.Set("Authorization", "Bearer desktop-web-secret-token")
+	delRec := httptest.NewRecorder()
+	mux.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusForbidden {
+		t.Fatalf("P0-5 VIOLATION: non-human DELETE /api/agy/queue during active lock MUST return 403, got %d: %s", delRec.Code, delRec.Body.String())
+	}
+	if len(mgr.queues.List(targetConv, livePID)) == 0 {
+		t.Fatal("P0-5 VIOLATION: blocked DELETE cleared queued items!")
+	}
+
+	// 10. Blocking #4: Expired controlled_task lock file MUST NOT be borrowable by a confined read_only agent,
+	// AND once all locks expire, host MUST NOT remain permanently locked out (no stale-file DoS)!
+	const expiredPID uint32 = 9199
+	_ = WriteActiveFedTurn(FedActiveTurnState{
+		WTPID: expiredPID, ReqID: "REQ-EXPIRED", TraceID: "tr-exp", Tier: FedTierControlledTask,
+		HopCount: 1, MaxHops: 3, StartedAtMs: time.Now().Add(-10 * time.Minute).UnixMilli(), ExpiresAtMs: time.Now().Add(-1 * time.Minute).UnixMilli(),
+	})
+	t.Cleanup(func() { _ = ClearActiveFedTurn(expiredPID) })
+	_ = WriteActiveFedTurn(FedActiveTurnState{
+		WTPID: confinedPID, ReqID: "REQ-P05-RO2", TraceID: "tr-ro2", Tier: FedTierReadOnly,
+		HopCount: 1, MaxHops: 3, StartedAtMs: time.Now().UnixMilli(), ExpiresAtMs: time.Now().Add(5 * time.Minute).UnixMilli(),
+	})
+	if recBorrow := postJSON("/api/agy/queue", map[string]any{
+		"pid": livePID, "conversation_id": targetConv, "source_wt_pid": expiredPID, "text": "borrow expired controlled_task",
+	}, bearerHdr); recBorrow.Code != http.StatusForbidden {
+		t.Fatalf("P0-5 VIOLATION: borrowing expired controlled_task PID %d MUST return 403, got %d: %s", expiredPID, recBorrow.Code, recBorrow.Body.String())
+	}
+	// Clear the active read_only turn so ONLY the expired file remains -> non-human calls MUST be unblocked!
+	_ = ClearActiveFedTurn(confinedPID)
+	if hasActiveNonExpiredFedTurn() {
+		t.Fatal("P0-5 VIOLATION: expired active_fed_turn leftover kept hasActiveNonExpiredFedTurn()==true")
+	}
+}
+
+// Architect P1-5 regression: when /ws/agy/chat hits launch_canceled, it MUST emit send_error
+// AND call stop() to close the WebSocket so subsequent messages are never silently dropped.
+func TestW1A_P15_WSLaunchCanceledClosesConnection(t *testing.T) {
+	setupIsolatedBrainEnv(t)
+	tmp := t.TempDir()
+	t.Setenv("LOCALAPPDATA", tmp)
+	t.Setenv("IFLYTERM_STATE_DIR", filepath.Join(tmp, "state"))
+
+	convID := "cccccccc-2222-3333-4444-555555555555"
+	livePID := uint32(os.Getpid())
+	startedAt := time.Now().UTC().Truncate(time.Second)
+	_ = os.MkdirAll(sessionsDir(), 0o700)
+	sfBytes, _ := json.Marshal(SessionFile{PID: livePID, StartedAt: startedAt})
+	_ = os.WriteFile(filepath.Join(sessionsDir(), "w1a-p15.json"), sfBytes, 0o600)
+
+	rootCtx, rootCancel := context.WithCancel(t.Context())
+	defer rootCancel()
+
+	mux := http.NewServeMux()
+	mgr := registerAgyChatRoutes(rootCtx, mux, func(http.ResponseWriter, *http.Request) bool { return true }, func(uint32) string { return "" })
+	mgr.setBinding(agyBinding{
+		WTPID:            livePID,
+		ConversationID:   convID,
+		SessionStartedAt: startedAt,
+		Source:           "manual",
+		UpdatedAt:        time.Now(),
+	})
+
+	// Put targetPID in pendingLaunch state so waitPendingLaunchStop blocks until rootCtx cancels.
+	launchCh := make(chan struct{})
+	mgr.mu.Lock()
+	mgr.pendingLaunch[livePID] = launchCh
+	mgr.mu.Unlock()
+	t.Cleanup(func() {
+		mgr.mu.Lock()
+		delete(mgr.pendingLaunch, livePID)
+		mgr.mu.Unlock()
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/agy/chat?conversation_id=" + convID
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("ws dial failed: %v", err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "done")
+
+	// Consume initial snapshot.
+	if _, _, err := conn.Read(ctx); err != nil {
+		t.Fatalf("read initial snapshot failed: %v", err)
+	}
+
+	// Send a message while pendingLaunch is active, then cancel rootCtx to trigger launch_canceled.
+	sendPayload, _ := json.Marshal(map[string]any{"type": "send", "text": "during launch", "client_msg_id": "cm-launch-1"})
+	if err := conn.Write(ctx, websocket.MessageText, sendPayload); err != nil {
+		t.Fatalf("ws write failed: %v", err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	rootCancel()
+
+	// Expect send_error(code="launch_canceled") followed by connection closure (stop()).
+	gotLaunchCanceled := false
+	gotClosed := false
+	for i := 0; i < 8; i++ {
+		_, raw, rerr := conn.Read(ctx)
+		if rerr != nil {
+			gotClosed = true
+			break
+		}
+		var f map[string]any
+		if json.Unmarshal(raw, &f) == nil && f["type"] == "send_error" && f["code"] == "launch_canceled" && f["client_msg_id"] == "cm-launch-1" {
+			gotLaunchCanceled = true
+		}
+	}
+	if !gotLaunchCanceled {
+		t.Fatal("P1-5: expected send_error(code=launch_canceled) frame before close")
+	}
+	if !gotClosed {
+		t.Fatal("P1-5 VIOLATION: WS connection remained open after launch_canceled instead of calling stop()")
+	}
+}
+
+// Architect P1-6 regression: RelayTransportWeb /api/agy/file MUST exclude overly broad CWD roots
+// (user home root ~, filesystem/drive roots C:\ or /, /Users, /home, C:\Users) from its allowlist.
+func TestW1A_P16_WebGatewayRejectsOverlyBroadCWDRoots(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		t.Skip("os.UserHomeDir unavailable")
+	}
+	if !isOverlyBroadWebGatewayRoot(home) {
+		t.Fatalf("P1-6 VIOLATION: user home root %q MUST be flagged overly broad", home)
+	}
+	if runtime.GOOS == "windows" {
+		for _, broad := range []string{`C:\`, `D:\`, `C:\Users`, `C:\Windows`} {
+			if !isOverlyBroadWebGatewayRoot(broad) {
+				t.Fatalf("P1-6 VIOLATION: %q MUST be flagged overly broad", broad)
+			}
+		}
+	} else {
+		for _, broad := range []string{"/", "/Users", "/home", "/tmp", "/etc"} {
+			if !isOverlyBroadWebGatewayRoot(broad) {
+				t.Fatalf("P1-6 VIOLATION: %q MUST be flagged overly broad", broad)
+			}
+		}
+	}
+
+	// Simulate an active terminal opened directly in user home root (~) + a second normal repo subdir.
+	tmp := t.TempDir()
+	t.Setenv("LOCALAPPDATA", tmp)
+	t.Setenv("IFLYTERM_STATE_DIR", filepath.Join(tmp, "state"))
+	projectDir := filepath.Join(tmp, "scoped-project")
+	_ = os.MkdirAll(projectDir, 0o700)
+	projectFile := filepath.Join(projectDir, "readme.md")
+	_ = os.WriteFile(projectFile, []byte("ok"), 0o644)
+
+	// Create a file directly under a subdir of home that is NOT projectDir (use temp subdir in home if writable,
+	// or test isPathAllowedForWebGatewayFile directly with a path inside home).
+	homeTarget := filepath.Join(home, ".w1a_p16_probe_nonexistent_secret.txt")
+
+	livePID := uint32(os.Getpid())
+	startedAt := time.Now().UTC().Truncate(time.Second)
+	origListTabs := listLiveSessionsForTabsFn
+	t.Cleanup(func() { listLiveSessionsForTabsFn = origListTabs })
+	listLiveSessionsForTabsFn = func() []liveSession {
+		return []liveSession{
+			{
+				File: SessionFile{PID: livePID, StartedAt: startedAt, Cwd: home},
+				Info: SessionInfo{PID: livePID, Cwd: home},
+			},
+			{
+				File: SessionFile{PID: livePID + 1, StartedAt: startedAt, Cwd: projectDir},
+				Info: SessionInfo{PID: livePID + 1, Cwd: projectDir},
+			},
+		}
+	}
+
+	mgr := newAgyManager()
+	if mgr.isPathAllowedForWebGatewayFile(homeTarget, nil) {
+		t.Fatalf("P1-6 VIOLATION: terminal opened in home root %q exposed %q to RelayTransportWeb", home, homeTarget)
+	}
+	if !mgr.isPathAllowedForWebGatewayFile(projectFile, nil) {
+		t.Fatalf("P1-6: legitimate scoped project file %q MUST remain allowed", projectFile)
 	}
 }
