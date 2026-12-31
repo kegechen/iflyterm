@@ -57,7 +57,9 @@ object FedUiHelper {
         val fromSession: String,
         val tier: String,
         val reqId: String,
-        val body: String
+        val body: String,
+        val hop: String = "",
+        val trust: String = ""
     )
 
     enum class HostStatusTone {
@@ -65,6 +67,7 @@ object FedUiHelper {
         L1,
         BLUE,
         AMBER,
+        RED,
         MUTED
     }
 
@@ -314,6 +317,8 @@ object FedUiHelper {
         var fromSession = ""
         var tier = ""
         var reqId = ""
+        var hop = ""
+        var trust = ""
         val parts = inner.split("|").map { it.trim() }
         for (p in parts.drop(1)) {
             val eq = p.indexOf('=')
@@ -335,6 +340,8 @@ object FedUiHelper {
                 "session", "from_session" -> fromSession = v
                 "tier" -> tier = v
                 "req", "req_id" -> reqId = v
+                "hop" -> hop = v
+                "trust" -> trust = v
             }
         }
         var body = if (firstNl >= 0) rawText.substring(firstNl + 1).trimStart('\r', '\n') else ""
@@ -350,7 +357,9 @@ object FedUiHelper {
             fromSession = fromSession,
             tier = tier.ifEmpty { "read_only" },
             reqId = reqId,
-            body = body
+            body = body,
+            hop = hop,
+            trust = trust
         )
     }
 
@@ -415,21 +424,30 @@ object FedUiHelper {
     fun formatFedExposureRemaining(
         expiresAtMs: Long,
         sessionLifetime: Boolean,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        compact: Boolean = false
     ): String {
         if (expiresAtMs <= 0L) {
             return if (sessionLifetime) "随会话" else "生效中"
         }
         val diff = expiresAtMs - nowMs
         if (diff <= 0L) return "即将过期"
-        val totalMin = (diff + 59_999L) / 60_000L
-        val hours = totalMin / 60L
-        val mins = totalMin % 60L
-        val base = when {
-            hours >= 1L && mins > 0L -> "${hours}h${mins}m"
-            hours >= 1L -> "${hours}h"
-            else -> "${totalMin.coerceAtLeast(1L)}m"
+        val totalSec = (diff + 999L) / 1000L
+        val base = if (totalSec < 600L) {
+            val mins = totalSec / 60L
+            val secs = totalSec % 60L
+            String.format(Locale.US, "%02d:%02d", mins, secs)
+        } else {
+            val totalMin = (diff + 59_999L) / 60_000L
+            val hours = totalMin / 60L
+            val mins = totalMin % 60L
+            when {
+                hours >= 1L && mins > 0L -> "${hours}h${mins}m"
+                hours >= 1L -> "${hours}h"
+                else -> "${totalMin.coerceAtLeast(1L)}m"
+            }
         }
+        if (compact) return base
         return if (sessionLifetime) "随会话 · 剩 $base" else "剩 $base"
     }
 
@@ -479,12 +497,12 @@ object FedUiHelper {
             val lookupKey = if (rule.isNotEmpty()) rule else code.uppercase(Locale.ROOT)
             val meta = PRIV_RULE_META[lookupKey]
             val title = if (meta != null) "出站已阻断：${meta.first}" else "出站隐私网关已阻断"
-            val guidance = meta?.second ?: "检测到高危敏感内容（规则 ${lookupKey.ifEmpty { "STRICT" }}），严禁跨主机传出。请编辑输入框移除敏感信息后重试。"
+            val guidance = meta?.second ?: "检测到高危敏感内容（规则 ${lookupKey.ifEmpty { "STRICT" }}），已阻止外发。请编辑输入框移除敏感信息后重试。"
             return RecoveryInfo(
                 title = title,
-                summary = if (lookupKey.isNotEmpty()) "命中规则：$lookupKey（strict 不可降级）" else "strict 出站脱敏策略已拦截本次发送",
+                summary = if (lookupKey.isNotEmpty()) "命中规则：$lookupKey（strict 不可降级，已阻止外发）" else "strict 出站脱敏策略已阻止本次外发",
                 guidance = guidance,
-                tone = HostStatusTone.AMBER,
+                tone = HostStatusTone.RED,
                 ruleId = lookupKey,
                 errorCode = code.ifEmpty { "privacy_blocked" }
             )
@@ -516,7 +534,7 @@ object FedUiHelper {
                 title = "跨机协作已处于急停状态",
                 summary = rawMessage.ifBlank { "已开启全局 Kill Switch，所有入站与出站跨主机消息均已熔断。" },
                 guidance = "如需恢复，请在「跨主机协同与互信」面板中手动解除急停。",
-                tone = HostStatusTone.AMBER,
+                tone = HostStatusTone.RED,
                 errorCode = code.ifEmpty { "lockdown_active" }
             )
         }
@@ -600,6 +618,11 @@ object FedUiHelper {
                 ContextCompat.getColor(context, R.color.fed_amber_bg),
                 ContextCompat.getColor(context, R.color.fed_amber_border)
             )
+            HostStatusTone.RED -> Triple(
+                ContextCompat.getColor(context, R.color.fed_red_text),
+                ContextCompat.getColor(context, R.color.fed_red_bg),
+                ContextCompat.getColor(context, R.color.fed_red_border)
+            )
             HostStatusTone.MUTED -> Triple(
                 ContextCompat.getColor(context, R.color.text_muted),
                 ContextCompat.getColor(context, R.color.bg_badge),
@@ -670,13 +693,35 @@ object FedUiHelper {
         nowMs: Long = System.currentTimeMillis()
     ) {
         if (exposure == null || !exposure.active) {
+            tv.setTag(R.id.tvChatFedBadge, null)
             tv.visibility = android.view.View.GONE
             return
         }
         val ctx = tv.context
-        val dp = ctx.resources.displayMetrics.density
         val isControlled = exposure.tier.equals("controlled_task", ignoreCase = true)
         val isSoft = exposure.unsafeSoftCli
+        val tierShort = tierShortLabel(exposure.tier)
+        val remain = formatFedExposureRemaining(exposure.expiresAtMs, exposure.sessionLifetime, nowMs)
+        val compactRemain = formatFedExposureRemaining(exposure.expiresAtMs, exposure.sessionLifetime, nowMs, compact = true)
+        val label = if (verbose) {
+            if (isSoft) "跨机 · $tierShort（软护栏）· $remain" else "跨机 · $tierShort · $remain"
+        } else {
+            if (isSoft) "跨机 · $tierShort · 软 · $compactRemain" else "跨机 · $tierShort · $compactRemain"
+        }
+        val contentDesc = "跨机接入已开启，权限：$tierShort，$remain，点击管理"
+        val styleBucket = if (isSoft) 2 else if (isControlled) 1 else 0
+        val styleKey = "$styleBucket:${ThemeHelper.isNightMode(ctx)}:$verbose"
+        if (tv.visibility == android.view.View.VISIBLE && tv.getTag(R.id.tvChatFedBadge) == styleKey) {
+            if (tv.text?.toString() != label) {
+                tv.text = label
+            }
+            if (tv.contentDescription?.toString() != contentDesc) {
+                tv.contentDescription = contentDesc
+            }
+            return
+        }
+
+        val dp = ctx.resources.displayMetrics.density
         val textColor: Int
         val bgColor: Int
         val borderColor: Int
@@ -701,13 +746,6 @@ object FedUiHelper {
                 rippleColor = ContextCompat.getColor(ctx, R.color.fed_ripple_blue)
             }
         }
-        val tierShort = tierShortLabel(exposure.tier)
-        val remain = formatFedExposureRemaining(exposure.expiresAtMs, exposure.sessionLifetime, nowMs)
-        val label = if (verbose) {
-            if (isSoft) "跨机 · $tierShort（软护栏）· $remain" else "跨机 · $tierShort · $remain"
-        } else {
-            if (isSoft) "跨机 · $tierShort · 软" else "跨机 · $tierShort"
-        }
         val padL = tv.paddingStart.takeIf { it > 0 } ?: (7 * dp).toInt()
         val padT = tv.paddingTop.takeIf { it > 0 } ?: (2 * dp).toInt()
         val padR = tv.paddingEnd.takeIf { it > 0 } ?: (7 * dp).toInt()
@@ -721,11 +759,12 @@ object FedUiHelper {
         tv.setCompoundDrawablesRelative(icon, null, null, null)
         tv.compoundDrawablePadding = (3 * dp).toInt()
         tv.fontFeatureSettings = "tnum"
-        tv.contentDescription = "跨机接入已开启，权限：$tierShort，$remain，点击管理"
+        tv.contentDescription = contentDesc
+        tv.setTag(R.id.tvChatFedBadge, styleKey)
         tv.visibility = android.view.View.VISIBLE
     }
 
-    fun formatActiveTurnHeadline(turn: FedActiveTurnSummary): String {
+    fun formatActiveTurnHeadline(turn: FedActiveTurnSummary, nowMs: Long = System.currentTimeMillis()): String {
         val from = buildString {
             append("@")
             append(turn.fromHostHandle.ifBlank { "peer" })
@@ -735,10 +774,20 @@ object FedUiHelper {
             }
         }
         val tierLabel = tierShortLabel(turn.tier)
+        val reqShort = turn.reqId.trim().take(8)
+        val elapsedStr = if (turn.startedAtMs > 0L) {
+            val sec = ((nowMs - turn.startedAtMs) / 1000L).coerceAtLeast(0L)
+            String.format(Locale.US, "%02d:%02d", sec / 60L, sec % 60L)
+        } else ""
+        val meta = listOfNotNull(
+            reqShort.takeIf { it.isNotEmpty() }?.let { "#$it" },
+            elapsedStr.takeIf { it.isNotEmpty() }
+        ).joinToString(" · ")
+        val metaSuffix = if (meta.isNotEmpty()) " · $meta" else ""
         return if (turn.doneSent) {
-            "受控跨机响应已回传 · 来源 $from（$tierLabel）· 护栏收尾中"
+            "受控跨机响应已回传 · 来源 $from（$tierLabel）$metaSuffix · 护栏收尾中"
         } else {
-            "正在受控响应跨机请求 · 来源 $from（$tierLabel）"
+            "正在受控响应跨机请求 · 来源 $from（$tierLabel）$metaSuffix"
         }
     }
 }

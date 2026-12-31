@@ -412,6 +412,9 @@ class MainActivity : AppCompatActivity() {
         },
         onFedClick = { tab ->
             openFedExposureForTab(tab)
+        },
+        onTeamClick = { tab ->
+            showHomeTeamSquadSheet(tab)
         }
     )
 
@@ -506,14 +509,6 @@ class MainActivity : AppCompatActivity() {
             retryConnection(showToastOnError = true)
         }
         binding.btnHostSwitcher.setOnClickListener { showHostManagerSheet() }
-        binding.llFedLockdownPillInner.background = FedUiHelper.buildPillRippleDrawable(
-            context = this,
-            fillColor = ContextCompat.getColor(this, R.color.fed_lockdown_bg),
-            strokeColor = android.graphics.Color.TRANSPARENT,
-            rippleColor = ContextCompat.getColor(this, R.color.fed_ripple_red),
-            cornerRadiusDp = 999f,
-            strokeWidthDp = 0f
-        )
         binding.btnFedLockdownPill.setOnClickListener {
             FedSheetHelper.showFedHubSheet(
                 activity = this,
@@ -605,21 +600,9 @@ class MainActivity : AppCompatActivity() {
                 ) { showHostEditorSheet(active) }
             )
         }
-        hostItems.add(
-            GlobalMoreSheetHelper.MenuItem.Action(
-                title = "扫码配对新主机",
-                subtitle = "扫描电脑端 iflyterm pair 二维码"
-            ) { launchQrScanner() }
-        )
 
         val dynamicSortEnabled = app.isDynamicConversationSortEnabled()
         val toolItems = buildList {
-            add(
-                GlobalMoreSheetHelper.MenuItem.Action(
-                    title = "新建终端对话",
-                    subtitle = "在当前主机启动新的 AI 终端标签"
-                ) { showNewChatDialog() }
-            )
             if (isAStudioUiAvailable()) {
                 add(
                     GlobalMoreSheetHelper.MenuItem.Action(
@@ -635,14 +618,6 @@ class MainActivity : AppCompatActivity() {
                     }
                 )
             }
-            add(
-                GlobalMoreSheetHelper.MenuItem.Action(
-                    title = "打开原始终端视图",
-                    subtitle = "直达实时 ConPTY Web 终端"
-                ) {
-                    openRawTerminal()
-                }
-            )
             add(
                 GlobalMoreSheetHelper.MenuItem.Action(
                     title = "动态更新会话顺序",
@@ -982,7 +957,8 @@ class MainActivity : AppCompatActivity() {
         val isAStudio = UiFormatHelper.isAStudioSession(tab.provider, tab.conversationId, tab.wtPid)
         val code = UiFormatHelper.shortSessionCode(tab.conversationId)
         val curAlias = tab.alias.trim()
-        val displayTitle = tab.title.ifBlank { if (isAStudio) "AStudio 远程会话" else "PID ${tab.wtPid}" }
+        val displayTitle = UiFormatHelper.cleanDisplayTitle(tab.title)
+            .ifBlank { if (isAStudio) "AStudio 远程会话" else "PID ${tab.wtPid}" }
         val options = buildList {
             if (SessionStateHelper.canDismiss(tab.runState, tab.stateReason)) {
                 add(
@@ -1055,92 +1031,27 @@ class MainActivity : AppCompatActivity() {
                 ThemeHelper.SheetAction(
                     title = if (curAlias.isNotEmpty()) "🏷 名称与别名（@$curAlias）" else "🏷 名称与别名",
                     subtitle = if (curAlias.isNotEmpty()) {
-                        "修改/清除 @$curAlias 别名或自定义会话标题"
+                        "修改/清除 @$curAlias 别名、复制短码或自定义标题"
                     } else {
-                        "设置全局唯一 @别名（用于跨会话提及）或修改标题"
+                        "设置全局唯一 @别名、一键复制短码或修改标题"
                     }
                 ) {
                     openSessionAliasSheetForTab(tab, focusAlias = true)
                 }
             )
-            val activeTasks = tab.activeTasks
-            if (activeTasks.isNotEmpty()) {
+            if (tab.hasAgy) {
+                val exp = tab.fedExposure
+                val fedSubtitle = if (exp != null && exp.active) {
+                    "已开启：${FedUiHelper.tierShortLabel(exp.tier)} · ${FedUiHelper.formatFedExposureRemaining(exp.expiresAtMs, exp.sessionLifetime)}"
+                } else {
+                    "配置是否允许已配对电脑跨机接入此会话（默认零暴露）"
+                }
                 add(
                     ThemeHelper.SheetAction(
-                        title = "🔨 查看活跃后台任务（${activeTasks.size}）",
-                        subtitle = activeTasks.first().let {
-                            listOf(it.label.ifBlank { "后台任务" }, it.stage, it.description).filter { s -> s.isNotBlank() }.joinToString(" · ")
-                        }
+                        title = if (exp != null && exp.active) "跨机接入设置（已开启）" else "跨机接入设置",
+                        subtitle = fedSubtitle
                     ) {
-                        MonitorSheetHelper.showActiveTasksSheet(
-                            context = this@MainActivity,
-                            tasks = activeTasks,
-                            onOpenMonitorTasks = {
-                                MonitorSheetHelper.show(
-                                    context = this@MainActivity,
-                                    scope = scope,
-                                    conversationId = tab.conversationId,
-                                    rootConversationId = tab.conversationId,
-                                    wtPid = tab.wtPid,
-                                    initialTab = MonitorSheetHelper.TAB_TASKS
-                                )
-                            }
-                        )
-                    }
-                )
-            }
-            val activeTimers = tab.activeTimers
-            if (activeTimers.isNotEmpty()) {
-                add(
-                    ThemeHelper.SheetAction(
-                        title = "⏰ 查看活跃定时任务（${activeTimers.size}）",
-                        subtitle = activeTimers.first().description
-                    ) {
-                        MonitorSheetHelper.showActiveTimersSheet(
-                            context = this@MainActivity,
-                            timers = activeTimers,
-                            onOpenMonitorTasks = {
-                                MonitorSheetHelper.show(
-                                    context = this@MainActivity,
-                                    scope = scope,
-                                    conversationId = tab.conversationId,
-                                    rootConversationId = tab.conversationId,
-                                    wtPid = tab.wtPid,
-                                    initialTab = MonitorSheetHelper.TAB_TASKS
-                                )
-                            }
-                        )
-                    }
-                )
-            }
-            val team = tab.team
-            if (team != null && team.memberCount >= 2) {
-                add(
-                    ThemeHelper.SheetAction(
-                        title = "⚡ 查看协同组（${team.memberCount} 会话）",
-                        subtitle = "快速切换到本组的协同会话"
-                    ) {
-                        showHomeTeamSquadSheet(tab)
-                    }
-                )
-            }
-            if (curAlias.isNotEmpty()) {
-                add(
-                    ThemeHelper.SheetAction(
-                        title = "复制会话别名 @$curAlias",
-                        subtitle = "可在其他会话中直接 @$curAlias 提及或协作"
-                    ) {
-                        UiFormatHelper.copySessionAlias(this@MainActivity, curAlias)
-                    }
-                )
-            }
-            if (code.isNotEmpty()) {
-                add(
-                    ThemeHelper.SheetAction(
-                        title = "复制会话编号 $code",
-                        subtitle = "可在其他会话中 @ 提及或指定跨会话协作"
-                    ) {
-                        UiFormatHelper.copySessionCode(this@MainActivity, tab.conversationId)
+                        openFedExposureForTab(tab)
                     }
                 )
             }
@@ -1185,7 +1096,8 @@ class MainActivity : AppCompatActivity() {
                 } ?: return@mapNotNull null
                 val liveAlias = peerTab.alias.trim()
                 val shortCode = m.shortId.ifBlank { UiFormatHelper.shortSessionCode(peerTab.conversationId) }
-                val peerTitle = peerTab.title.ifBlank { m.title.ifBlank { "PID ${peerTab.wtPid}" } }
+                val peerTitle = UiFormatHelper.cleanDisplayTitle(peerTab.title)
+                    .ifBlank { UiFormatHelper.cleanDisplayTitle(m.title).ifBlank { "PID ${peerTab.wtPid}" } }
                 val provLabel = SlashCompletionHelper.providerDisplayLabel(SlashCompletionHelper.effectiveProvider(peerTab))
                 val stateLabel = SlashCompletionHelper.sessionStateLabel(peerTab.runState)
                 val relLabel = if (m.direct) "直接协作" else "同组会话"
@@ -1228,7 +1140,7 @@ class MainActivity : AppCompatActivity() {
                         UiFormatHelper.shortSessionCode(it.conversationId).equals(peerCode, ignoreCase = true)
                 } ?: return@mapNotNull null
                 val liveAlias = peerTab.alias.trim()
-                val peerTitle = peerTab.title.ifBlank { "PID ${peerTab.wtPid}" }
+                val peerTitle = UiFormatHelper.cleanDisplayTitle(peerTab.title).ifBlank { "PID ${peerTab.wtPid}" }
                 val provLabel = SlashCompletionHelper.providerDisplayLabel(SlashCompletionHelper.effectiveProvider(peerTab))
                 val stateLabel = SlashCompletionHelper.sessionStateLabel(peerTab.runState)
                 val relLabel = if (team.directPeers.contains(peerCode)) "直接协作" else "同组会话"
@@ -1619,7 +1531,6 @@ class MainActivity : AppCompatActivity() {
             PopItem(R.drawable.ic_chat_new, "新建对话") { showNewChatDialog() },
             PopItem(R.drawable.ic_terminal, "打开实时终端") { openRawTerminal() },
             PopItem(R.drawable.ic_qr_scan, "扫码添加/批准主机") { launchQrScanner() },
-            PopItem(R.drawable.ic_host_pc, "主机管理与切换") { showHostManagerSheet() },
             PopItem(R.drawable.ic_host_pc, "官方中转名额管理") { RelayAccountHelper.showRelayQuotaManagementDialog(this) }
         )
 
@@ -5958,7 +5869,8 @@ class ConversationListAdapter(
     private val onOpenTimers: (AgyTabSummary) -> Unit,
     private val onRoleClick: (ListRow) -> Unit,
     private val onAliasClick: (ListRow) -> Unit,
-    private val onFedClick: (AgyTabSummary) -> Unit
+    private val onFedClick: (AgyTabSummary) -> Unit,
+    private val onTeamClick: (AgyTabSummary) -> Unit
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
     private var rows: List<ListRow> = emptyList()
@@ -5970,7 +5882,11 @@ class ConversationListAdapter(
     fun findPositionByStableKey(stableKey: String): Int = rows.indexOfFirst { it.stableKey == stableKey }
 
     fun hasActiveDynamicBadges(): Boolean = rows.any { row ->
-        row is ListRow.TabRow && (row.tab.activeTasks.isNotEmpty() || row.tab.activeTimers.isNotEmpty())
+        row is ListRow.TabRow && (
+            row.tab.activeTasks.isNotEmpty() ||
+                row.tab.activeTimers.isNotEmpty() ||
+                row.tab.fedExposure?.active == true
+            )
     }
 
     fun refreshVisibleBadgeTimers() {
@@ -6164,6 +6080,10 @@ class ConversationListAdapter(
                     closeOpenSwipe(animate = true)
                     onFedClick(row.tab)
                 },
+                onTeamClick = {
+                    closeOpenSwipe(animate = true)
+                    onTeamClick(row.tab)
+                },
                 click = {
                     if (openedSwipeKey != null) {
                         closeOpenSwipe(animate = true)
@@ -6315,6 +6235,7 @@ class ConversationListAdapter(
             private set
         private var boundActiveTasks: List<io.qzz.ifly.agychat.data.AgyTaskSummary> = emptyList()
         private var boundActiveTimers: List<io.qzz.ifly.agychat.data.AgyTimerSummary> = emptyList()
+        private var boundFedExposure: io.qzz.ifly.agychat.data.FedExposureSummary? = null
 
         fun captureSkeletonRowSpec(dp: Float, isHistory: Boolean): SkeletonRowSpec {
             val cardPx = b.cardContent.height.takeIf { it > 0 } ?: itemView.height
@@ -6382,6 +6303,10 @@ class ConversationListAdapter(
                     val next = "⏰ $cd$cntSuffix"
                     if (targetTimerView.text.toString() != next) targetTimerView.text = next
                 }
+            }
+            val fedExp = boundFedExposure
+            if (fedExp != null && fedExp.active && b.tvFedBadge.visibility == View.VISIBLE) {
+                FedUiHelper.applyFedExposureBadge(b.tvFedBadge, fedExp, verbose = false, nowMs = nowMs)
             }
         }
 
@@ -6549,6 +6474,7 @@ class ConversationListAdapter(
             onRoleClick: () -> Unit,
             onAliasClick: () -> Unit,
             onFedClick: () -> Unit,
+            onTeamClick: () -> Unit,
             click: () -> Unit,
             longClick: () -> Unit
         ) {
@@ -6704,23 +6630,30 @@ class ConversationListAdapter(
                     verbose = false,
                     labelOverride = row.teamBadgeLabel.ifBlank { null }
                 )
-                b.tvTeamBadge.contentDescription = "协同团队 ${b.tvTeamBadge.text}"
+                b.tvTeamBadge.contentDescription = "协同团队 ${b.tvTeamBadge.text}，点击查看成员"
+                b.tvTeamBadge.isClickable = true
+                b.tvTeamBadge.isFocusable = true
+                b.tvTeamBadge.setOnClickListener { onTeamClick() }
             } else {
                 b.tvTeamBadge.visibility = View.GONE
                 b.tvTeamBadge.text = ""
                 b.tvTeamBadge.contentDescription = null
+                b.tvTeamBadge.setOnClickListener(null)
             }
+
+            boundFedExposure = if (showFedChip) tab.fedExposure else null
 
             b.flowCardChips.visibility = if (
                 showRoleChip || showAliasChip || showFedChip || showTimerChip || showTaskChip || showTeamChip
             ) View.VISIBLE else View.GONE
 
-            // Pure bottom meta: [#shortCode (only when no alias) · ] relativeTime · cwd
+            // Pure bottom meta: [#shortCode (only when no alias) · ] relativeTime · middleTruncated(cwd)
             val showShortCodeInMeta = shortCode.isNotEmpty() && !showAliasChip
+            val displayCwd = if (tab.cwd.isNotBlank()) UiFormatHelper.middleTruncatePath(tab.cwd, 30) else "PID ${tab.wtPid}"
             b.tvMeta.text = buildString {
                 if (showShortCodeInMeta) append("$shortCode · ")
                 if (rel.isNotBlank()) append("$rel · ")
-                append(tab.cwd.ifBlank { "PID ${tab.wtPid}" })
+                append(displayCwd)
             }
 
             if (showReasonBar) {
@@ -6865,11 +6798,12 @@ class ConversationListAdapter(
             val rel = if (conv.lastActiveAt > 0L) formatRelativeTimeMs(conv.lastActiveAt) else formatRelativeTime(conv.updatedAt)
             val timeText = rel.ifBlank { conv.updatedAt.take(16).replace('T', ' ') }
             val showShortCodeInMeta = shortCode.isNotEmpty() && !showAliasChip
+            boundFedExposure = null
             b.tvMeta.text = buildString {
                 if (showShortCodeInMeta) append("$shortCode · ")
                 if (conv.cwd.isNotBlank()) {
                     if (timeText.isNotBlank()) append("$timeText · ")
-                    append(conv.cwd)
+                    append(UiFormatHelper.middleTruncatePath(conv.cwd, 30))
                 } else {
                     append("${conv.messageCount} 条记录")
                     if (timeText.isNotBlank()) append(" · $timeText")

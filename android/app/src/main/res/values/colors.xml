@@ -47,6 +47,11 @@
     <color name="danger_text">#B91C1C</color>
     <color name="danger_fill">#DC2626</color>
     <color name="status_indigo">#6366F1</color>
+    <color name="status_indigo_text">#4F46E5</color>
+    <color name="task_cyan_text">#0E7490</color>
+    <color name="task_cyan_bg">#ECFEFF</color>
+    <color name="task_cyan_border">#A5F3FC</color>
+    <color name="task_cyan_ripple">#240E7490</color>
     <color name="bg_state_bar_review">#14D97706</color>
     <color name="border_state_bar_review">#38D97706</color>
     <color name="bg_state_bar_error">#12DC2626</color>
@@ -96,8 +101,9 @@
     <color name="fed_green_text">#166534</color>
     <color name="fed_green_bg">#F0FDF4</color>
     <color name="fed_green_border">#BBF7D0</color>
-    <color name="fed_lockdown_bg">#B91C1C</color>
+    <color name="fed_lockdown_bg">#DC2626</color>
     <color name="fed_lockdown_text">#FFFFFF</color>
+    <color name="fed_lockdown_banner_text">#991B1B</color>
     <color name="fed_ripple_blue">#261D4ED8</color>
     <color name="fed_ripple_amber">#26B45309</color>
     <color name="fed_ripple_red">#26B91C1C</color>

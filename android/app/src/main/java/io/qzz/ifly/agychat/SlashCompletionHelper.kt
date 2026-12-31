@@ -223,7 +223,9 @@ object SlashCompletionHelper {
         val isSectionHeader: Boolean = false,
         val isCrossHostStage2Trigger: Boolean = false,
         val isDisabled: Boolean = false,
-        val isDangerHeader: Boolean = false
+        val isDangerHeader: Boolean = false,
+        val fedStage2Action: String = "",
+        val fedStage2HostHandle: String = ""
     )
 
     sealed class CrossHostMentionStage {
@@ -353,10 +355,23 @@ object SlashCompletionHelper {
     ): SuggestionResult {
         val hostHandle = stage.host.handle
         val header = "跨机 · @$hostHandle 已暴露会话"
+        val backRow = SuggestionRow(
+            primary = "← 返回 @ 列表",
+            badge = "返回",
+            title = "切换本机会话或其他主机",
+            description = "",
+            replacementText = "@",
+            hasNextStage = true,
+            replaceStart = stage.token.atIndex,
+            replaceEnd = stage.token.endIndex,
+            fedStage2Action = "back",
+            fedStage2HostHandle = hostHandle
+        )
         if (loading && sessions == null) {
             return SuggestionResult(
                 headerTitle = "$header（正在查询…）",
                 rows = listOf(
+                    backRow,
                     SuggestionRow(
                         primary = "正在向 @$hostHandle 查询已暴露会话…",
                         badge = "",
@@ -372,13 +387,15 @@ object SlashCompletionHelper {
             return SuggestionResult(
                 headerTitle = "$header（查询失败）",
                 rows = listOf(
+                    backRow,
                     SuggestionRow(
-                        primary = errorMsg,
-                        badge = "",
-                        title = "",
-                        description = "",
+                        primary = "↻ 重试查询 @$hostHandle",
+                        badge = "重试",
+                        title = errorMsg,
+                        description = "点击立即重新拉取对端已暴露会话",
                         replacementText = "",
-                        isSectionHeader = true
+                        fedStage2Action = "retry",
+                        fedStage2HostHandle = hostHandle
                     )
                 )
             )
@@ -394,10 +411,20 @@ object SlashCompletionHelper {
                 s.sessionKey.lowercase(Locale.ROOT).contains(q)
         }.take(8)
 
+        val refreshRow = SuggestionRow(
+            primary = "↻ 刷新 @$hostHandle 会话",
+            badge = "刷新",
+            title = "实时同步对端暴露列表",
+            description = "",
+            replacementText = "",
+            fedStage2Action = "refresh",
+            fedStage2HostHandle = hostHandle
+        )
         if (filtered.isEmpty()) {
             return SuggestionResult(
                 headerTitle = header,
                 rows = listOf(
+                    backRow,
                     SuggestionRow(
                         primary = if (list.isEmpty()) "@$hostHandle 当前没有已开启跨机暴露的会话" else "未匹配到符合 \"$q\" 的远端会话",
                         badge = "",
@@ -405,30 +432,37 @@ object SlashCompletionHelper {
                         description = "",
                         replacementText = "",
                         isSectionHeader = true
-                    )
+                    ),
+                    refreshRow
                 )
             )
         }
-        val rows = filtered.map { s ->
-            val seg = s.alias.trim().ifEmpty { s.shortCode.trim().ifEmpty { s.sessionKey.trim() } }
-            val tierLabel = FedUiHelper.tierShortLabel(s.tier) + if (s.unsafeSoftCli) "(软)" else ""
-            val stateLabel = if (s.busy) "运行中" else sessionStateLabel(s.runState)
-            val descParts = mutableListOf<String>()
-            if (s.roleBadge.isNotBlank()) descParts.add(s.roleBadge)
-            if (s.workspaceName.isNotBlank()) descParts.add(s.workspaceName)
-            descParts.add(FedUiHelper.tierFullLabel(s.tier))
-            SuggestionRow(
-                primary = "@$hostHandle/$seg",
-                badge = "$tierLabel · $stateLabel",
-                title = s.title.ifBlank { seg },
-                description = descParts.joinToString(" · "),
-                replacementText = "@$hostHandle/$seg ",
-                hasNextStage = false,
-                replaceStart = stage.token.atIndex,
-                replaceEnd = stage.token.endIndex
-            )
+        val rows = buildList {
+            add(backRow)
+            for (s in filtered) {
+                val seg = s.alias.trim().ifEmpty { s.shortCode.trim().ifEmpty { s.sessionKey.trim() } }
+                val tierLabel = FedUiHelper.tierShortLabel(s.tier) + if (s.unsafeSoftCli) "(软)" else ""
+                val stateLabel = if (s.busy) "运行中" else sessionStateLabel(s.runState)
+                val descParts = mutableListOf<String>()
+                if (s.roleBadge.isNotBlank()) descParts.add(s.roleBadge)
+                if (s.workspaceName.isNotBlank()) descParts.add(s.workspaceName)
+                descParts.add(FedUiHelper.tierFullLabel(s.tier))
+                add(
+                    SuggestionRow(
+                        primary = "@$hostHandle/$seg",
+                        badge = "$tierLabel · $stateLabel",
+                        title = s.title.ifBlank { seg },
+                        description = descParts.joinToString(" · "),
+                        replacementText = "@$hostHandle/$seg ",
+                        hasNextStage = false,
+                        replaceStart = stage.token.atIndex,
+                        replaceEnd = stage.token.endIndex
+                    )
+                )
+            }
+            add(refreshRow)
         }
-        return SuggestionResult(headerTitle = "$header (${rows.size})", rows = rows)
+        return SuggestionResult(headerTitle = "$header (${filtered.size})", rows = rows)
     }
 
     data class MentionToken(
@@ -941,8 +975,10 @@ object SlashCompletionHelper {
             }
             val item = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = (48 * dp).toInt()
                 setBackgroundResource(R.drawable.bg_option_normal_ripple)
-                setPadding((10 * dp).toInt(), (7 * dp).toInt(), (10 * dp).toInt(), (7 * dp).toInt())
+                setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
                 isClickable = !row.isDisabled
                 isFocusable = !row.isDisabled
                 alpha = if (row.isDisabled) 0.55f else 1f

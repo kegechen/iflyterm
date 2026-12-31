@@ -86,12 +86,13 @@ object MonitorSheetHelper {
     fun formatCompactSubtitleTelemetry(
         ctx: AgyContextStats?,
         runningTasks: Int,
-        runningSubagents: Int = 0
+        runningSubagents: Int = 0,
+        includeCtx: Boolean = true
     ): String {
         val parts = mutableListOf<String>()
-        if (ctx != null && ctx.contextUsed > 0 && ctx.contextLimit > 0) {
+        if (includeCtx && ctx != null && ctx.contextUsed > 0 && ctx.contextLimit > 0) {
             val pct = String.format(Locale.US, "%.0f%%", ctx.contextPercent.coerceIn(0.0, 100.0))
-            parts.add("Ctx $pct (${formatTokens(ctx.contextUsed)}/${formatTokens(ctx.contextLimit)})")
+            parts.add("Ctx $pct")
         }
         if (runningSubagents > 0) {
             parts.add("${runningSubagents}个子Agent")

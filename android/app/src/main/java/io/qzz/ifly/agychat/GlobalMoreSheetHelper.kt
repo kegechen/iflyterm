@@ -79,6 +79,7 @@ object GlobalMoreSheetHelper {
         includeDownloadsShortcut: Boolean = true,
         includeDiagShortcut: Boolean = true,
         includeUpdateShortcut: Boolean = true,
+        collapseSystemSettings: Boolean = false,
         onServerUpgradeStateChanged: (() -> Unit)? = null
     ) {
         val (sheet, root) = createSettingsSheet(context)
@@ -89,6 +90,32 @@ object GlobalMoreSheetHelper {
             if (g.items.isNotEmpty()) allGroups.add(g)
         }
 
+        if (collapseSystemSettings) {
+            allGroups.add(
+                MenuGroup(
+                    title = "全局设置",
+                    items = listOf(
+                        MenuItem.Action(
+                            title = "全局设置",
+                            value = "外观 / 音效 / 直连 / 关于",
+                            subtitle = "下载管理、主题与语音音效、直连加速、诊断日志与更新"
+                        ) {
+                            show(
+                                context = context,
+                                scope = scope,
+                                pageSubtitle = "全局设置与系统偏好",
+                                pageGroups = emptyList(),
+                                includeDownloadsShortcut = true,
+                                includeDiagShortcut = includeDiagShortcut,
+                                includeUpdateShortcut = includeUpdateShortcut,
+                                collapseSystemSettings = false,
+                                onServerUpgradeStateChanged = onServerUpgradeStateChanged
+                            )
+                        }
+                    )
+                )
+            )
+        } else {
         if (includeDownloadsShortcut) {
             allGroups.add(
                 MenuGroup(
@@ -251,6 +278,7 @@ object GlobalMoreSheetHelper {
             }
         )
         allGroups.add(MenuGroup(title = "系统与关于", items = sysItems))
+        }
 
         val body = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL

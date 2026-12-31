@@ -59,6 +59,36 @@ object UiFormatHelper {
         return cleaned.ifEmpty { s }
     }
 
+    /**
+     * Truncates a single file/directory path in the middle while preserving drive/root prefix
+     * and trailing directory/file segment. Never apply this to composite strings containing relative time.
+     */
+    fun middleTruncatePath(raw: String?, maxLen: Int = 34): String {
+        val s = raw.orEmpty().trim()
+        if (s.isEmpty() || maxLen <= 5 || s.length <= maxLen) return s
+        val sep = if (s.contains('\\') && !s.contains('/')) '\\' else '/'
+        val normalized = s.trimEnd('/', '\\')
+        val parts = normalized.split('/', '\\').filter { it.isNotEmpty() }
+        if (parts.size >= 3) {
+            val hasDrive = normalized.length >= 2 && normalized[1] == ':' && normalized[0].isLetter()
+            val head = when {
+                hasDrive -> normalized.substring(0, 2) + sep
+                normalized.startsWith("/") -> "/" + parts[0]
+                else -> parts[0]
+            }
+            val tail = parts.last()
+            val tail2 = parts[parts.size - 2] + sep + tail
+            val prefix = if (head.endsWith(sep)) head else head + sep
+            val cand2 = "$prefix…$sep$tail2"
+            if (cand2.length <= maxLen) return cand2
+            val cand1 = "$prefix…$sep$tail"
+            if (cand1.length <= maxLen) return cand1
+        }
+        val keepRight = ((maxLen - 1) * 3 / 5).coerceAtLeast(8)
+        val keepLeft = (maxLen - 1 - keepRight).coerceAtLeast(3)
+        return s.substring(0, keepLeft) + "…" + s.substring(s.length - keepRight)
+    }
+
     fun isAStudioSession(
         provider: String = "",
         conversationId: String = "",
@@ -495,10 +525,32 @@ object UiFormatHelper {
         shortCode: String
     ) {
         val cleanAlias = alias.trim().trimStart('@', '#')
-        if (cleanAlias.isEmpty()) return
         val cleanCode = shortCode.trim()
         val ctx = container.context
+        if (cleanAlias.isEmpty()) {
+            if (cleanCode.isEmpty()) {
+                container.visibility = View.GONE
+                return
+            }
+            val dp = ctx.resources.displayMetrics.density
+            val fill = ContextCompat.getColor(ctx, R.color.bg_badge)
+            val stroke = ContextCompat.getColor(ctx, R.color.border_subtle)
+            val ripple = ContextCompat.getColor(ctx, R.color.ripple_alias_chip)
+            container.background = createPillDrawable(dp, fill, stroke, ripple)
+            tvAlias.visibility = View.GONE
+            tvAlias.text = ""
+            divider.visibility = View.GONE
+            tvShortCode.visibility = View.VISIBLE
+            tvShortCode.setTextColor(ContextCompat.getColor(ctx, R.color.text_secondary))
+            tvShortCode.typeface = Typeface.MONOSPACE
+            tvShortCode.fontFeatureSettings = "tnum"
+            tvShortCode.text = cleanCode
+            container.contentDescription = "会话短码 $cleanCode，点击复制"
+            container.visibility = View.VISIBLE
+            return
+        }
         container.setBackgroundResource(R.drawable.bg_alias_chip)
+        tvAlias.visibility = View.VISIBLE
         tvAlias.setTextColor(ContextCompat.getColor(ctx, R.color.accent_blue_text))
         tvAlias.setTypeface(null, Typeface.BOLD)
         tvAlias.fontFeatureSettings = "tnum"
@@ -517,6 +569,7 @@ object UiFormatHelper {
             tvShortCode.text = ""
             container.contentDescription = "会话别名 @$cleanAlias，点击编辑别名"
         }
+        container.visibility = View.VISIBLE
     }
 
     // Mirrors Web `markdown.js` ALIAS_MENTION_RE: highlights `@alias` while skipping emails and file/package paths.
@@ -815,10 +868,10 @@ object UiFormatHelper {
         val primary = tasks.firstOrNull() ?: return
         val ctx = tv.context
         val dp = ctx.resources.displayMetrics.density
-        val accent = ContextCompat.getColor(ctx, R.color.text_transport_boost)
-        val fillColor = ContextCompat.getColor(ctx, R.color.bg_transport_boost)
-        val strokeColor = ContextCompat.getColor(ctx, R.color.border_transport_boost)
-        val rippleColor = ContextCompat.getColor(ctx, R.color.ripple_transport_boost)
+        val accent = ContextCompat.getColor(ctx, R.color.task_cyan_text)
+        val fillColor = ContextCompat.getColor(ctx, R.color.task_cyan_bg)
+        val strokeColor = ContextCompat.getColor(ctx, R.color.task_cyan_border)
+        val rippleColor = ContextCompat.getColor(ctx, R.color.task_cyan_ripple)
         tv.background = createPillDrawable(dp, fillColor, strokeColor, rippleColor)
         tv.setTextColor(accent)
         tv.setTypeface(null, Typeface.BOLD)

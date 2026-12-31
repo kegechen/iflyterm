@@ -139,6 +139,31 @@ object FedSheetHelper {
         }
     }
 
+    private fun makeHorizontalButtonBar(
+        context: Context,
+        leftBtn: View,
+        rightBtn: View,
+        rightWeight: Float = 1.35f,
+        topMarginDp: Float = 12f
+    ): LinearLayout {
+        val dp = context.resources.displayMetrics.density
+        return LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, (topMarginDp * dp).toInt(), 0, 0)
+            addView(
+                leftBtn,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = (10 * dp).toInt()
+                }
+            )
+            addView(
+                rightBtn,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, rightWeight)
+            )
+        }
+    }
+
     private fun makeHeaderWithClose(
         activity: Activity,
         title: String,
@@ -300,6 +325,8 @@ object FedSheetHelper {
             val count = latestPayload.hosts.size
             tabHosts.text = if (count > 0) "已配对主机 ($count)" else "已配对主机"
             val selBg = FedUiHelper.buildColorBox(activity, R.color.bg_surface, R.color.border_subtle, 8f)
+            tabHosts.isSelected = (activeTab == 0)
+            tabAudit.isSelected = (activeTab == 1)
             if (activeTab == 0) {
                 tabHosts.background = selBg
                 tabHosts.setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
@@ -408,16 +435,10 @@ object FedSheetHelper {
                     }
                 }
             }
-            cRoot.addView(btnConfirm, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             val btnCancel = makeActionButton(activity, "取消", outlined = true).apply {
                 setOnClickListener { cSheet.dismiss() }
             }
-            cRoot.addView(
-                btnCancel,
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = (8 * dp).toInt()
-                }
-            )
+            cRoot.addView(makeHorizontalButtonBar(activity, btnCancel, btnConfirm))
             attachLifecycleAndShow(activity, cSheet, cRoot)
         }
 
@@ -507,16 +528,10 @@ object FedSheetHelper {
                     }
                 }
             }
-            rRoot.addView(btnSave, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             val btnCancel = makeActionButton(activity, "取消", outlined = true).apply {
                 setOnClickListener { rSheet.dismiss() }
             }
-            rRoot.addView(
-                btnCancel,
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = (8 * dp).toInt()
-                }
-            )
+            rRoot.addView(makeHorizontalButtonBar(activity, btnCancel, btnSave))
             attachLifecycleAndShow(activity, rSheet, rRoot)
         }
 
@@ -556,16 +571,10 @@ object FedSheetHelper {
                     }
                 }
             }
-            dRoot.addView(btnRevoke, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             val btnCancel = makeActionButton(activity, "取消", outlined = true).apply {
                 setOnClickListener { dSheet.dismiss() }
             }
-            dRoot.addView(
-                btnCancel,
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = (8 * dp).toInt()
-                }
-            )
+            dRoot.addView(makeHorizontalButtonBar(activity, btnCancel, btnRevoke))
             attachLifecycleAndShow(activity, dSheet, dRoot)
         }
 
@@ -947,6 +956,7 @@ object FedSheetHelper {
                         cornerRadiusDp = 999f
                     )
                     setPadding((12 * dp).toInt(), (6 * dp).toInt(), (12 * dp).toInt(), (6 * dp).toInt())
+                    isSelected = isSel
                     isClickable = true
                     isFocusable = true
                     setOnClickListener { onPick(v) }
@@ -1039,22 +1049,42 @@ object FedSheetHelper {
                 }
             )
             auditFilterBox.addView(reqRow)
+            auditFilterBox.addView(TextView(activity).apply {
+                text = "本机留痕：0600 权限 · 14 天滚动清理 · 仅保存脱敏摘要与类别计数"
+                textSize = 11f
+                setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
+                setPadding((2 * dp).toInt(), (6 * dp).toInt(), (2 * dp).toInt(), (2 * dp).toInt())
+            })
 
             auditListBox.removeAllViews()
             if (auditEntries.isEmpty()) {
+                val hasFilter = auditHostFilter.isNotEmpty() || auditDecisionFilter.isNotEmpty() ||
+                    auditDirectionFilter.isNotEmpty() || auditReqIdFilter.isNotEmpty()
                 auditListBox.addView(TextView(activity).apply {
                     text = if (auditLoadedOnce) "暂无符合条件的跨主机审计记录（仅保存脱敏摘要与类别计数）" else "正在加载审计日志..."
                     textSize = 12.5f
                     setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
-                    setPadding((4 * dp).toInt(), (14 * dp).toInt(), (4 * dp).toInt(), (14 * dp).toInt())
+                    setPadding((4 * dp).toInt(), (14 * dp).toInt(), (4 * dp).toInt(), (10 * dp).toInt())
                 })
+                if (auditLoadedOnce && hasFilter) {
+                    auditListBox.addView(makeActionButton(activity, "重置筛选条件", outlined = true).apply {
+                        setOnClickListener {
+                            auditHostFilter = ""
+                            auditDecisionFilter = ""
+                            auditDirectionFilter = ""
+                            auditReqIdFilter = ""
+                            loadAudit(true)
+                        }
+                    })
+                }
             } else {
                 for (entry in auditEntries) {
                     val dec = entry.decision.uppercase(Locale.ROOT)
                     val tone = when (dec) {
                         "ALLOW" -> FedUiHelper.HostStatusTone.GREEN
                         "MASK" -> FedUiHelper.HostStatusTone.BLUE
-                        "BLOCK", "REJECT" -> FedUiHelper.HostStatusTone.AMBER
+                        "BLOCK" -> FedUiHelper.HostStatusTone.RED
+                        "REJECT" -> FedUiHelper.HostStatusTone.AMBER
                         else -> FedUiHelper.HostStatusTone.MUTED
                     }
                     val (tColor, bColor, brColor) = FedUiHelper.resolveToneColors(activity, tone)
@@ -1100,6 +1130,9 @@ object FedSheetHelper {
 
                     val metaParts = mutableListOf<String>()
                     if (entry.reqId.isNotBlank()) metaParts.add(entry.reqId)
+                    if (entry.hop > 0 || entry.maxHops > 0) {
+                        metaParts.add("hop ${entry.hop}/${entry.maxHops.coerceAtLeast(1)}")
+                    }
                     if (entry.transport.isNotBlank()) {
                         val tr = if (entry.latencyMs > 0L) "${entry.transport} ${entry.latencyMs}ms" else entry.transport
                         metaParts.add(tr)
@@ -1118,32 +1151,43 @@ object FedSheetHelper {
                         setPadding(0, (4 * dp).toInt(), 0, 0)
                     })
 
-                    val detailBox = LinearLayout(activity).apply {
-                        orientation = LinearLayout.VERTICAL
-                        visibility = View.GONE
-                        setPadding(0, (6 * dp).toInt(), 0, 0)
-                    }
+                    var tvPreview: TextView? = null
                     if (entry.sanitizedPreview.isNotBlank()) {
-                        detailBox.addView(TextView(activity).apply {
+                        tvPreview = TextView(activity).apply {
                             text = "脱敏摘要：${entry.sanitizedPreview}"
                             textSize = 11.5f
                             maxLines = 2
                             ellipsize = TextUtils.TruncateAt.END
                             setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
-                        })
+                            setPadding(0, (5 * dp).toInt(), 0, 0)
+                        }
+                        card.addView(tvPreview)
                     }
+                    var tvHash: TextView? = null
                     if (entry.payloadSha256Prefix.isNotBlank()) {
-                        detailBox.addView(TextView(activity).apply {
+                        tvHash = TextView(activity).apply {
                             text = "SHA-256: ${entry.payloadSha256Prefix}"
                             textSize = 10.5f
                             typeface = Typeface.MONOSPACE
                             setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
-                            setPadding(0, (3 * dp).toInt(), 0, 0)
-                        })
+                            setPadding(0, (4 * dp).toInt(), 0, 0)
+                            visibility = View.GONE
+                        }
+                        card.addView(tvHash)
                     }
-                    card.addView(detailBox)
+                    var expanded = false
+                    androidx.core.view.ViewCompat.setStateDescription(card, "已折叠，点击展开全文与摘要哈希")
                     card.setOnClickListener {
-                        detailBox.visibility = if (detailBox.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                        expanded = !expanded
+                        tvPreview?.let { tv ->
+                            tv.maxLines = if (expanded) Int.MAX_VALUE else 2
+                            tv.ellipsize = if (expanded) null else TextUtils.TruncateAt.END
+                        }
+                        tvHash?.visibility = if (expanded) View.VISIBLE else View.GONE
+                        androidx.core.view.ViewCompat.setStateDescription(
+                            card,
+                            if (expanded) "已展开全文" else "已折叠，点击展开全文与摘要哈希"
+                        )
                     }
                     auditListBox.addView(
                         card,
@@ -1304,11 +1348,19 @@ object FedSheetHelper {
 
         fun showInlineError(rec: FedUiHelper.RecoveryInfo) {
             errorBox.removeAllViews()
+            val isRed = rec.tone == FedUiHelper.HostStatusTone.RED
+            errorBox.background = FedUiHelper.buildColorBox(
+                activity,
+                if (isRed) R.color.fed_red_bg else R.color.fed_amber_bg,
+                if (isRed) R.color.fed_red_border else R.color.fed_amber_border,
+                10f
+            )
+            val titleColor = ContextCompat.getColor(activity, if (isRed) R.color.fed_red_text else R.color.fed_amber_text)
             errorBox.addView(TextView(activity).apply {
                 text = rec.title
                 textSize = 13f
                 setTypeface(typeface, Typeface.BOLD)
-                setTextColor(ContextCompat.getColor(activity, R.color.fed_amber_text))
+                setTextColor(titleColor)
             })
             errorBox.addView(TextView(activity).apply {
                 text = buildString {
@@ -1354,22 +1406,63 @@ object FedSheetHelper {
             errorBox.visibility = View.VISIBLE
         }
 
+        var saveBtnRef: MaterialButton? = null
+        var renewBtnRef: MaterialButton? = null
+        var revokeBtnRef: MaterialButton? = null
+        var renewMax24Reached = false
+
+        fun updateSaveButtonState() {
+            val canSave = !opInFlight &&
+                allowedRoots.isNotEmpty() &&
+                (!isSoftCli || softCliAcked) &&
+                (allHostsMode || selectedPrincipals.any { it.startsWith("host:") && it.length == 69 })
+            saveBtnRef?.let { btn ->
+                btn.isEnabled = canSave
+                btn.alpha = if (canSave) 1f else 0.45f
+            }
+            renewBtnRef?.let { btn ->
+                val canRenew = !opInFlight && !renewMax24Reached
+                btn.isEnabled = canRenew
+                btn.alpha = if (canRenew) 1f else 0.5f
+            }
+            revokeBtnRef?.let { btn ->
+                btn.isEnabled = !opInFlight
+                btn.alpha = if (!opInFlight) 1f else 0.5f
+            }
+        }
+
         // Active status banner + renew +2h (24h cap disabled) + revoke if already exposed
         if (existing != null) {
+            val statusBgRes = when {
+                existing.unsafeSoftCli -> R.color.fed_red_bg
+                existing.tier.equals("controlled_task", ignoreCase = true) -> R.color.fed_amber_bg
+                else -> R.color.fed_blue_bg
+            }
+            val statusBorderRes = when {
+                existing.unsafeSoftCli -> R.color.fed_red_border
+                existing.tier.equals("controlled_task", ignoreCase = true) -> R.color.fed_amber_border
+                else -> R.color.fed_blue_border
+            }
+            val statusTextRes = when {
+                existing.unsafeSoftCli -> R.color.fed_red_text
+                existing.tier.equals("controlled_task", ignoreCase = true) -> R.color.fed_amber_text
+                else -> R.color.fed_blue_text
+            }
             val statusBox = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
-                background = FedUiHelper.buildColorBox(activity, R.color.fed_blue_bg, R.color.fed_blue_border, 12f)
+                background = FedUiHelper.buildColorBox(activity, statusBgRes, statusBorderRes, 12f)
                 setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
             }
             val nowMs = System.currentTimeMillis()
             val remain = FedUiHelper.formatFedExposureRemaining(existing.expiresAtMs, existing.sessionLifetime, nowMs)
             val max24Reached = existing.expiresAtMs - nowMs >= 23.5 * 3600 * 1000L
+            renewMax24Reached = max24Reached
             statusBox.addView(TextView(activity).apply {
                 text = "已开启跨机接入 · ${FedUiHelper.tierShortLabel(existing.tier)} · $remain"
                 textSize = 13.5f
                 setTypeface(typeface, Typeface.BOLD)
                 fontFeatureSettings = "tnum"
-                setTextColor(ContextCompat.getColor(activity, R.color.fed_blue_text))
+                setTextColor(ContextCompat.getColor(activity, statusTextRes))
             })
             val row = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -1385,7 +1478,7 @@ object FedSheetHelper {
                 setOnClickListener {
                     if (opInFlight || max24Reached || !isValid()) return@setOnClickListener
                     opInFlight = true
-                    isEnabled = false
+                    updateSaveButtonState()
                     saveJob = scope.launch {
                         try {
                             val now = System.currentTimeMillis()
@@ -1410,7 +1503,6 @@ object FedSheetHelper {
                             throw e
                         } catch (t: Throwable) {
                             if (!isValid() || t is HostSwitchingException) return@launch
-                            isEnabled = true
                             val rec = if (t is FedApiException) {
                                 FedUiHelper.buildFedRecoveryInfo(t.httpCode, t.errorCode, t.ruleId, t.runState, rawMessage = t.message)
                             } else {
@@ -1419,6 +1511,7 @@ object FedSheetHelper {
                             showInlineError(rec)
                         } finally {
                             opInFlight = false
+                            if (isValid()) updateSaveButtonState()
                         }
                     }
                 }
@@ -1427,7 +1520,7 @@ object FedSheetHelper {
                 setOnClickListener {
                     if (opInFlight || !isValid()) return@setOnClickListener
                     opInFlight = true
-                    isEnabled = false
+                    updateSaveButtonState()
                     saveJob = scope.launch {
                         try {
                             val revokeKey = existing.grantId.ifBlank { sessionKey }
@@ -1440,14 +1533,16 @@ object FedSheetHelper {
                             throw e
                         } catch (t: Throwable) {
                             if (!isValid() || t is HostSwitchingException) return@launch
-                            isEnabled = true
                             Toast.makeText(activity, "收回失败：${t.message}", Toast.LENGTH_LONG).show()
                         } finally {
                             opInFlight = false
+                            if (isValid()) updateSaveButtonState()
                         }
                     }
                 }
             }
+            renewBtnRef = btnRenew
+            revokeBtnRef = btnRevoke
             row.addView(btnRenew, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             row.addView(
                 btnRevoke,
@@ -1497,7 +1592,10 @@ object FedSheetHelper {
                 minHeight = (44 * dp).toInt()
                 isChecked = softCliAcked
                 setTextColor(ContextCompat.getColor(activity, R.color.fed_red_text))
-                setOnCheckedChangeListener { _, checked -> softCliAcked = checked }
+                setOnCheckedChangeListener { _, checked ->
+                    softCliAcked = checked
+                    updateSaveButtonState()
+                }
             })
             body.addView(
                 warnCard,
@@ -1515,6 +1613,7 @@ object FedSheetHelper {
             for ((key, card, tvTitle) in tierCards) {
                 val sel = key == selectedTier
                 val disabled = key == "controlled_task" && isSoftCli
+                card.isSelected = sel
                 card.alpha = if (disabled) 0.45f else 1f
                 card.background = when {
                     sel && key == "controlled_task" -> FedUiHelper.buildColorBox(activity, R.color.fed_amber_bg, R.color.fed_amber_border, 10f)
@@ -1589,6 +1688,7 @@ object FedSheetHelper {
         fun updateTtlChips() {
             for ((tv, sec) in ttlChips) {
                 val sel = ttlTouched && sec == selectedTtlSec
+                tv.isSelected = sel
                 tv.setTextColor(ContextCompat.getColor(activity, if (sel) R.color.fed_blue_text else R.color.text_secondary))
                 tv.setTypeface(null, if (sel) Typeface.BOLD else Typeface.NORMAL)
                 tv.background = FedUiHelper.buildPillRippleDrawable(
@@ -1735,6 +1835,7 @@ object FedSheetHelper {
                         if (!hasCanonical) return@setOnCheckedChangeListener
                         if (checked) selectedPrincipals.add(principalId)
                         else selectedPrincipals.remove(principalId)
+                        updateSaveButtonState()
                     }
                 }
                 hostPickBox.addView(cb)
@@ -1744,6 +1845,7 @@ object FedSheetHelper {
         fun updateScopeTabs() {
             listOf(btnAllScope to true, btnSelectScope to false).forEach { (tv, isAll) ->
                 val sel = allHostsMode == isAll
+                tv.isSelected = sel
                 tv.text = if (isAll) "全部已配对自有主机" else "仅指定主机"
                 tv.textSize = 12f
                 tv.gravity = Gravity.CENTER
@@ -1764,8 +1866,8 @@ object FedSheetHelper {
             hostPickBox.visibility = if (allHostsMode) View.GONE else View.VISIBLE
         }
 
-        btnAllScope.setOnClickListener { allHostsMode = true; updateScopeTabs() }
-        btnSelectScope.setOnClickListener { allHostsMode = false; updateScopeTabs() }
+        btnAllScope.setOnClickListener { allHostsMode = true; updateScopeTabs(); updateSaveButtonState() }
+        btnSelectScope.setOnClickListener { allHostsMode = false; updateScopeTabs(); updateSaveButtonState() }
         val scopeRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             addView(btnAllScope, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -1824,7 +1926,7 @@ object FedSheetHelper {
         fun executeSave() {
             if (opInFlight || !isValid()) return
             opInFlight = true
-            btnSave.isEnabled = false
+            updateSaveButtonState()
             errorBox.visibility = View.GONE
             val principals = if (allHostsMode) {
                 emptyList()
@@ -1859,7 +1961,6 @@ object FedSheetHelper {
                     throw e
                 } catch (t: Throwable) {
                     if (!isValid() || t is HostSwitchingException) return@launch
-                    btnSave.isEnabled = true
                     val rec = if (t is FedApiException) {
                         FedUiHelper.buildFedRecoveryInfo(t.httpCode, t.errorCode, t.ruleId, t.runState, rawMessage = t.message)
                     } else {
@@ -1868,6 +1969,7 @@ object FedSheetHelper {
                     showInlineError(rec)
                 } finally {
                     opInFlight = false
+                    if (isValid()) updateSaveButtonState()
                 }
             }
         }
@@ -1900,27 +2002,23 @@ object FedSheetHelper {
                             "该 CLI 缺乏 PreToolUse 硬拦截，仅靠系统提示词约束与出站脱敏保护。建议仅在可信自有主机与短期只读排障时开启。"
                         )
                     )
-                    sRoot.addView(makeActionButton(activity, "确认开启只读暴露（软护栏）", danger = true).apply {
+                    val btnSoftConfirm = makeActionButton(activity, "确认开启（软护栏）", danger = true).apply {
                         setOnClickListener {
                             sSheet.dismiss()
                             executeSave()
                         }
-                    }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-                    sRoot.addView(
-                        makeActionButton(activity, "取消", outlined = true).apply {
-                            setOnClickListener { sSheet.dismiss() }
-                        },
-                        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                            topMargin = (8 * dp).toInt()
-                        }
-                    )
+                    }
+                    val btnSoftCancel = makeActionButton(activity, "取消", outlined = true).apply {
+                        setOnClickListener { sSheet.dismiss() }
+                    }
+                    sRoot.addView(makeHorizontalButtonBar(activity, btnSoftCancel, btnSoftConfirm))
                     attachLifecycleAndShow(activity, sSheet, sRoot)
                 } else {
                     executeSave()
                 }
             }
         }
-        body.addView(btnSave, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        saveBtnRef = btnSave
 
         if (onOpenAudit != null) {
             body.addView(
@@ -1931,12 +2029,12 @@ object FedSheetHelper {
                     }
                 },
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = (8 * dp).toInt()
+                    bottomMargin = (4 * dp).toInt()
                 }
             )
         }
 
-        val maxH = (activity.resources.displayMetrics.heightPixels * 0.74f).toInt()
+        val maxH = (activity.resources.displayMetrics.heightPixels * 0.64f).toInt()
         val scroll = MaxHeightScrollView(activity, maxH).apply {
             isVerticalScrollBarEnabled = false
             addView(body)
@@ -1945,6 +2043,22 @@ object FedSheetHelper {
             scroll,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
+
+        // Pinned bottom action bar outside ScrollView (315 P1-N6)
+        root.addView(
+            View(activity).apply {
+                setBackgroundColor(ContextCompat.getColor(activity, R.color.border_subtle))
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (1 * dp).toInt().coerceAtLeast(1)).apply {
+                topMargin = (8 * dp).toInt()
+            }
+        )
+        val btnFooterCancel = makeActionButton(activity, "取消", outlined = true).apply {
+            setOnClickListener { sheet.dismiss() }
+        }
+        root.addView(makeHorizontalButtonBar(activity, btnFooterCancel, btnSave, rightWeight = 1.5f, topMarginDp = 10f))
+        updateSaveButtonState()
+
         ThemeHelper.applyBottomSheetInsets(root, (18 * dp).toInt(), scroll, 220f)
         attachLifecycleAndShow(activity, sheet, root) {
             saveJob?.cancel()
@@ -1960,6 +2074,7 @@ object FedSheetHelper {
                     FedUiHelper.putCachedHosts(hostId, fetched)
                     currentHosts = fetched.hosts
                     rebuildHostPickList()
+                    updateSaveButtonState()
                 } catch (_: Throwable) {
                     // Best-effort refresh
                 }
@@ -2023,15 +2138,10 @@ object FedSheetHelper {
                 }
             }
         }
-        root.addView(btnConfirm, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        root.addView(
-            makeActionButton(activity, "取消", outlined = true).apply {
-                setOnClickListener { sheet.dismiss() }
-            },
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = (8 * dp).toInt()
-            }
-        )
+        val btnCancelTakeover = makeActionButton(activity, "取消", outlined = true).apply {
+            setOnClickListener { sheet.dismiss() }
+        }
+        root.addView(makeHorizontalButtonBar(activity, btnCancelTakeover, btnConfirm))
         attachLifecycleAndShow(activity, sheet, root) { job?.cancel() }
     }
 }

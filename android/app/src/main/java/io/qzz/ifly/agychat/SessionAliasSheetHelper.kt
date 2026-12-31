@@ -143,6 +143,70 @@ object SessionAliasSheetHelper {
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
 
+        // ── Quick Copy Row (@alias / #shortCode) ─────────────────────────────────
+        if (initialAlias.isNotEmpty() || shortCode.isNotEmpty()) {
+            val copyRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, 0, 0, (10 * dp).toInt())
+            }
+            if (initialAlias.isNotEmpty()) {
+                val btnCopyAlias = TextView(activity).apply {
+                    text = "复制 @$initialAlias"
+                    textSize = 12f
+                    setTypeface(typeface, Typeface.BOLD)
+                    gravity = Gravity.CENTER
+                    minHeight = (44 * dp).toInt()
+                    setTextColor(ContextCompat.getColor(activity, R.color.accent_blue_text))
+                    background = FedUiHelper.buildPillRippleDrawable(
+                        context = activity,
+                        fillColor = ContextCompat.getColor(activity, R.color.bg_alias_chip),
+                        strokeColor = ContextCompat.getColor(activity, R.color.border_alias_chip),
+                        rippleColor = ContextCompat.getColor(activity, R.color.ripple_alias_chip),
+                        cornerRadiusDp = 8f
+                    )
+                    setPadding((12 * dp).toInt(), (8 * dp).toInt(), (12 * dp).toInt(), (8 * dp).toInt())
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        UiFormatHelper.copySessionAlias(activity, initialAlias)
+                    }
+                }
+                copyRow.addView(
+                    btnCopyAlias,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        marginEnd = (8 * dp).toInt()
+                    }
+                )
+            }
+            if (shortCode.isNotEmpty()) {
+                val btnCopyShort = TextView(activity).apply {
+                    text = "复制短码 $shortCode"
+                    textSize = 12f
+                    typeface = Typeface.MONOSPACE
+                    setTypeface(typeface, Typeface.BOLD)
+                    gravity = Gravity.CENTER
+                    minHeight = (44 * dp).toInt()
+                    setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
+                    background = FedUiHelper.buildPillRippleDrawable(
+                        context = activity,
+                        fillColor = ContextCompat.getColor(activity, R.color.bg_input),
+                        strokeColor = ContextCompat.getColor(activity, R.color.border_subtle),
+                        rippleColor = ContextCompat.getColor(activity, R.color.ripple_alias_chip),
+                        cornerRadiusDp = 8f
+                    )
+                    setPadding((12 * dp).toInt(), (8 * dp).toInt(), (12 * dp).toInt(), (8 * dp).toInt())
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        UiFormatHelper.copySessionCode(activity, cleanConvId)
+                    }
+                }
+                copyRow.addView(btnCopyShort)
+            }
+            scrollContent.addView(copyRow)
+        }
+
         // ── Section 1: Session Alias ─────────────────────────────────────────────
         val aliasLabelRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL

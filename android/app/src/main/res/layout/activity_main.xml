@@ -44,109 +44,70 @@
                 android:textSize="17sp"
                 android:textStyle="bold" />
 
-            <TextView
-                android:id="@+id/tvAppVersion"
-                android:layout_width="wrap_content"
+            <LinearLayout
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="1dp"
-                android:ellipsize="end"
-                android:maxLines="1"
-                android:singleLine="true"
-                android:text="v0.6.0"
-                android:textColor="@color/text_muted"
-                android:textSize="10.5sp" />
+                android:layout_marginTop="2dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/tvAppVersion"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:ellipsize="end"
+                    android:maxLines="1"
+                    android:singleLine="true"
+                    android:text="v0.6.0"
+                    android:textColor="@color/text_muted"
+                    android:textSize="10.5sp" />
+
+                <FrameLayout
+                    android:id="@+id/btnTransportBoost"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="6dp"
+                    android:clickable="true"
+                    android:contentDescription="局域网加速，点击查看连接状态"
+                    android:focusable="true"
+                    android:visibility="gone">
+
+                    <LinearLayout
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_gravity="center_vertical"
+                        android:background="@drawable/bg_transport_boost_pill"
+                        android:duplicateParentState="true"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal"
+                        android:paddingStart="5dp"
+                        android:paddingTop="1.5dp"
+                        android:paddingEnd="6dp"
+                        android:paddingBottom="1.5dp">
+
+                        <ImageView
+                            android:layout_width="9dp"
+                            android:layout_height="9dp"
+                            android:layout_marginEnd="2dp"
+                            android:importantForAccessibility="no"
+                            android:src="@drawable/ic_bolt"
+                            app:tint="@color/text_transport_boost" />
+
+                        <TextView
+                            android:id="@+id/tvTransportBoost"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:includeFontPadding="false"
+                            android:maxLines="1"
+                            android:singleLine="true"
+                            android:text="局域网加速"
+                            android:textColor="@color/text_transport_boost"
+                            android:textSize="9.5sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
+                </FrameLayout>
+            </LinearLayout>
         </LinearLayout>
-
-        <FrameLayout
-            android:id="@+id/btnFedLockdownPill"
-            android:layout_width="wrap_content"
-            android:layout_height="42dp"
-            android:clickable="true"
-            android:contentDescription="跨机全局急停已激活，点击管理"
-            android:focusable="true"
-            android:paddingStart="2dp"
-            android:paddingEnd="2dp"
-            android:visibility="gone">
-
-            <LinearLayout
-                android:id="@+id/llFedLockdownPillInner"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_gravity="center_vertical"
-                android:duplicateParentState="true"
-                android:gravity="center_vertical"
-                android:orientation="horizontal"
-                android:paddingStart="7dp"
-                android:paddingTop="3.5dp"
-                android:paddingEnd="8dp"
-                android:paddingBottom="3.5dp">
-
-                <ImageView
-                    android:layout_width="11dp"
-                    android:layout_height="11dp"
-                    android:layout_marginEnd="3dp"
-                    android:importantForAccessibility="no"
-                    android:src="@drawable/ic_fed_warn"
-                    app:tint="@color/fed_lockdown_text" />
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:includeFontPadding="false"
-                    android:maxLines="1"
-                    android:singleLine="true"
-                    android:text="跨机急停"
-                    android:textColor="@color/fed_lockdown_text"
-                    android:textSize="10.5sp"
-                    android:textStyle="bold" />
-            </LinearLayout>
-        </FrameLayout>
-
-        <FrameLayout
-            android:id="@+id/btnTransportBoost"
-            android:layout_width="wrap_content"
-            android:layout_height="42dp"
-            android:clickable="true"
-            android:contentDescription="局域网加速，点击查看连接状态"
-            android:focusable="true"
-            android:paddingStart="2dp"
-            android:paddingEnd="0dp"
-            android:visibility="gone">
-
-            <LinearLayout
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_gravity="center_vertical"
-                android:background="@drawable/bg_transport_boost_pill"
-                android:duplicateParentState="true"
-                android:gravity="center_vertical"
-                android:orientation="horizontal"
-                android:paddingStart="6dp"
-                android:paddingTop="3dp"
-                android:paddingEnd="7dp"
-                android:paddingBottom="3dp">
-
-                <ImageView
-                    android:layout_width="10dp"
-                    android:layout_height="10dp"
-                    android:layout_marginEnd="2.5dp"
-                    android:importantForAccessibility="no"
-                    android:src="@drawable/ic_bolt"
-                    app:tint="@color/text_transport_boost" />
-
-                <TextView
-                    android:id="@+id/tvTransportBoost"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:includeFontPadding="false"
-                    android:maxLines="1"
-                    android:singleLine="true"
-                    android:text="局域网加速"
-                    android:textColor="@color/text_transport_boost"
-                    android:textSize="10.5sp"
-                    android:textStyle="bold" />
-            </LinearLayout>
-        </FrameLayout>
 
         <io.qzz.ifly.agychat.NetworkSignalIconView
             android:id="@+id/btnNetworkSignal"
@@ -180,6 +141,56 @@
             android:padding="9dp"
             android:scaleType="centerInside"
             android:src="@drawable/ic_more_vert" />
+    </LinearLayout>
+
+    <!-- Full-Width Cross-Host Kill Switch Banner (never squeezes host title on 360dp screens) -->
+    <LinearLayout
+        android:id="@+id/btnFedLockdownPill"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="@color/fed_red_bg"
+        android:clickable="true"
+        android:contentDescription="跨机全局急停已激活，点击管理"
+        android:focusable="true"
+        android:foreground="?attr/selectableItemBackground"
+        android:gravity="center_vertical"
+        android:minHeight="44dp"
+        android:orientation="horizontal"
+        android:paddingStart="16dp"
+        android:paddingTop="6dp"
+        android:paddingEnd="14dp"
+        android:paddingBottom="6dp"
+        android:visibility="gone">
+
+        <ImageView
+            android:layout_width="14dp"
+            android:layout_height="14dp"
+            android:layout_marginEnd="6dp"
+            android:importantForAccessibility="no"
+            android:src="@drawable/ic_fed_warn"
+            app:tint="@color/fed_lockdown_banner_text" />
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:includeFontPadding="false"
+            android:maxLines="1"
+            android:text="跨机全局急停生效中 · 所有跨主机收发已熔断"
+            android:textColor="@color/fed_lockdown_banner_text"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:includeFontPadding="false"
+            android:text="管理 ›"
+            android:textColor="@color/fed_lockdown_banner_text"
+            android:textSize="12sp"
+            android:textStyle="bold" />
     </LinearLayout>
 
     <!-- Full-Width Spotlight/WeChat Style Search Bar -->

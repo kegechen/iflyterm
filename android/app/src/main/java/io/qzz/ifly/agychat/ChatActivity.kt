@@ -254,6 +254,9 @@ class ChatActivity : AppCompatActivity() {
     private var fedStage2FetchError: String = ""
     private var activeFedAlert: FedAlertCardState? = null
     private val activeFedJobs = mutableListOf<FedTrackedJob>()
+    private var pinnedOverride: Boolean? = null
+    private var isPinToggling: Boolean = false
+    private var pinToggleSeq: Long = 0L
 
     private val previewFileLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -671,8 +674,8 @@ class ChatActivity : AppCompatActivity() {
         binding.ivFedTurnIcon.setImageDrawable(
             FedUiHelper.buildTintedIcon(
                 this,
-                R.drawable.ic_fed_shield,
-                ContextCompat.getColor(this, R.color.fed_amber_text),
+                R.drawable.ic_fed_lock,
+                ContextCompat.getColor(this, R.color.fed_blue_text),
                 16f
             )
         )
@@ -824,15 +827,20 @@ class ChatActivity : AppCompatActivity() {
                 openSessionRoleSheet()
             }
         }
-        binding.tvChatAliasBadge.setOnClickListener {
-            if (activeSessionKind == "main") {
+        binding.llChatAliasChip.setOnClickListener {
+            if (activeSessionKind != "main") return@setOnClickListener
+            val curAlias = resolveCurrentSessionAlias()
+            if (curAlias.isNotEmpty()) {
                 showEditTitleSheet(focusAlias = true)
+            } else {
+                val cid = rootConversationId.ifBlank { conversationId }
+                if (cid.isNotBlank()) {
+                    UiFormatHelper.copySessionCode(this, cid)
+                }
             }
         }
-        binding.tvChatShortCode.setOnClickListener {
-            if (activeSessionKind == "main") {
-                showEditTitleSheet(focusAlias = true)
-            }
+        binding.tvChatCtxBadge.setOnClickListener {
+            openMonitorSheet(MonitorSheetHelper.TAB_CONTEXT)
         }
         binding.btnChatDismissState.setOnClickListener { dismissCurrentSessionState() }
         binding.tvChatTaskBadge.setOnClickListener { showActiveTasksSheet() }
@@ -2252,6 +2260,33 @@ class ChatActivity : AppCompatActivity() {
                 if (!picked.isDisabled) hideSlashSuggestions()
                 return@renderInlineSuggestions
             }
+            if (picked.fedStage2Action.isNotEmpty()) {
+                val targetHandle = picked.fedStage2HostHandle
+                when (picked.fedStage2Action) {
+                    "back" -> {
+                        cancelFedStage2Fetch()
+                        if (picked.replaceStart >= 0 && picked.replaceEnd >= picked.replaceStart) {
+                            val cur = binding.etMessage.text?.toString().orEmpty()
+                            val s = picked.replaceStart.coerceIn(0, cur.length)
+                            val e = picked.replaceEnd.coerceIn(s, cur.length)
+                            val updated = cur.substring(0, s) + "@" + cur.substring(e)
+                            binding.etMessage.setText(updated)
+                            binding.etMessage.setSelection((s + 1).coerceIn(0, updated.length))
+                            binding.etMessage.requestFocus()
+                            updateSlashSuggestions()
+                        }
+                    }
+                    "refresh", "retry" -> {
+                        if (targetHandle.isNotBlank()) {
+                            FedUiHelper.invalidateRemoteSessions(boundHostId, targetHandle)
+                            fedStage2FetchError = ""
+                            triggerFedStage2Fetch(targetHandle)
+                            updateSlashSuggestions()
+                        }
+                    }
+                }
+                return@renderInlineSuggestions
+            }
             if (picked.isRenameAction) {
                 suppressDraftSave = true
                 binding.etMessage.setText("")
@@ -2478,6 +2513,9 @@ class ChatActivity : AppCompatActivity() {
         cancelFedStage2Fetch()
         activeFedAlert = null
         activeFedJobs.clear()
+        pinnedOverride = null
+        isPinToggling = false
+        pinToggleSeq++
         if (::binding.isInitialized) {
             binding.llFedAlertSlot.removeAllViews()
             binding.llFedAlertSlot.visibility = View.GONE
@@ -2545,11 +2583,21 @@ class ChatActivity : AppCompatActivity() {
 
     private fun updateFedHeaderUi() {
         if (!::binding.isInitialized) return
+        val nowMs = System.currentTimeMillis()
         val exp = resolveCurrentFedExposure()
-        FedUiHelper.applyFedExposureBadge(binding.tvChatFedBadge, exp, verbose = true)
+        FedUiHelper.applyFedExposureBadge(binding.tvChatFedBadge, exp, verbose = true, nowMs = nowMs)
         val turn = resolveCurrentActiveFedTurn()
         if (turn != null) {
-            binding.tvFedTurnText.text = FedUiHelper.formatActiveTurnHeadline(turn)
+            val isCtrl = turn.tier.equals("controlled_task", ignoreCase = true)
+            val tone = if (isCtrl) FedUiHelper.HostStatusTone.AMBER else FedUiHelper.HostStatusTone.BLUE
+            val (fgColor, bgColor, _) = FedUiHelper.resolveToneColors(this, tone)
+            binding.llFedTurnBanner.setBackgroundColor(bgColor)
+            binding.ivFedTurnIcon.setImageDrawable(
+                FedUiHelper.buildTintedIcon(this, R.drawable.ic_fed_lock, fgColor, 16f)
+            )
+            binding.tvFedTurnText.setTextColor(fgColor)
+            binding.tvFedTurnText.text = FedUiHelper.formatActiveTurnHeadline(turn, nowMs)
+            binding.btnFedTakeover.text = if (turn.doneSent) "中断并接管" else "强制终止并接管"
             binding.llFedTurnBanner.visibility = View.VISIBLE
         } else {
             binding.llFedTurnBanner.visibility = View.GONE
@@ -2666,6 +2714,8 @@ class ChatActivity : AppCompatActivity() {
                 val insertToken = cleanAlias.ifEmpty { code }
                 val card = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = (48 * dp).toInt()
                     setBackgroundResource(R.drawable.bg_option_normal_ripple)
                     setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
                     isClickable = true
@@ -2703,6 +2753,19 @@ class ChatActivity : AppCompatActivity() {
 
         fun renderCrossTab() {
             crossBox.removeAllViews()
+            val isLockdown = FedUiHelper.getCachedHosts(boundHostId)?.lockdown == true
+            if (isLockdown) {
+                crossBox.addView(TextView(this).apply {
+                    text = "跨机全局急停已激活，当前禁止向任何配对主机派发跨机消息。请先前往「跨主机协同与互信」解除急停。"
+                    textSize = 12f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.fed_red_text))
+                    background = FedUiHelper.buildColorBox(this@ChatActivity, R.color.fed_red_bg, R.color.fed_red_border, 10f)
+                    setPadding((11 * dp).toInt(), (9 * dp).toInt(), (11 * dp).toInt(), (9 * dp).toInt())
+                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = (8 * dp).toInt()
+                })
+            }
             for (h in pairedHosts) {
                 val status = FedUiHelper.describeFedHostStatus(h)
                 val (tColor, bColor, brColor) = FedUiHelper.resolveToneColors(this, status.tone)
@@ -2772,15 +2835,21 @@ class ChatActivity : AppCompatActivity() {
                     }
                     for (s in list) {
                         val seg = s.alias.trim().ifEmpty { s.shortCode.trim().ifEmpty { s.sessionKey.trim() } }
+                        val blockedByLockdown = FedUiHelper.getCachedHosts(boundHostId)?.lockdown == true
                         val item = LinearLayout(this).apply {
                             orientation = LinearLayout.VERTICAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            minimumHeight = (48 * dp).toInt()
                             setBackgroundResource(R.drawable.bg_option_normal_ripple)
-                            setPadding((9 * dp).toInt(), (7 * dp).toInt(), (9 * dp).toInt(), (7 * dp).toInt())
-                            isClickable = true
-                            isFocusable = true
-                            setOnClickListener {
-                                sheet.dismiss()
-                                insertMentionAtCursor("${h.handle}/$seg")
+                            setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
+                            isClickable = !blockedByLockdown
+                            isFocusable = !blockedByLockdown
+                            alpha = if (blockedByLockdown) 0.5f else 1f
+                            if (!blockedByLockdown) {
+                                setOnClickListener {
+                                    sheet.dismiss()
+                                    insertMentionAtCursor("${h.handle}/$seg")
+                                }
                             }
                         }
                         item.addView(TextView(this).apply {
@@ -2836,6 +2905,8 @@ class ChatActivity : AppCompatActivity() {
 
         fun updateTabs() {
             val selBg = FedUiHelper.buildColorBox(this, R.color.bg_surface, R.color.border_subtle, 8f)
+            tvLocalTab.isSelected = (tabIdx == 0)
+            tvCrossTab.isSelected = (tabIdx == 1)
             if (tabIdx == 0) {
                 tvLocalTab.background = selBg
                 tvLocalTab.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
@@ -3074,16 +3145,21 @@ class ChatActivity : AppCompatActivity() {
 
         if (alert != null) {
             val info = alert.info
+            val isRedTone = info.tone == FedUiHelper.HostStatusTone.RED
+            val bgRes = if (isRedTone) R.color.fed_red_bg else R.color.fed_amber_bg
+            val borderRes = if (isRedTone) R.color.fed_red_border else R.color.fed_amber_border
+            val textRes = if (isRedTone) R.color.fed_red_text else R.color.fed_amber_text
+            val rippleRes = if (isRedTone) R.color.fed_ripple_red else R.color.fed_ripple_amber
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                background = FedUiHelper.buildColorBox(this@ChatActivity, R.color.fed_amber_bg, R.color.fed_amber_border, 10f)
+                background = FedUiHelper.buildColorBox(this@ChatActivity, bgRes, borderRes, 10f)
                 setPadding((11 * dp).toInt(), (9 * dp).toInt(), (11 * dp).toInt(), (9 * dp).toInt())
             }
             val top = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            val iconColor = ContextCompat.getColor(this, R.color.fed_amber_text)
+            val iconColor = ContextCompat.getColor(this, textRes)
             top.addView(ImageView(this).apply {
                 layoutParams = LinearLayout.LayoutParams((15 * dp).toInt(), (15 * dp).toInt())
                 setImageDrawable(FedUiHelper.buildTintedIcon(this@ChatActivity, R.drawable.ic_fed_warn, iconColor, 15f))
@@ -3141,18 +3217,71 @@ class ChatActivity : AppCompatActivity() {
                     setTypeface(typeface, Typeface.BOLD)
                     gravity = Gravity.CENTER
                     minHeight = (44 * dp).toInt()
-                    setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.fed_amber_text))
+                    setTextColor(ContextCompat.getColor(this@ChatActivity, textRes))
                     background = FedUiHelper.buildPillRippleDrawable(
                         this@ChatActivity,
                         ContextCompat.getColor(this@ChatActivity, R.color.bg_surface),
-                        ContextCompat.getColor(this@ChatActivity, R.color.fed_amber_border),
-                        ContextCompat.getColor(this@ChatActivity, R.color.fed_ripple_amber),
+                        ContextCompat.getColor(this@ChatActivity, borderRes),
+                        ContextCompat.getColor(this@ChatActivity, rippleRes),
                         cornerRadiusDp = 999f
                     )
                     setPadding((14 * dp).toInt(), (6 * dp).toInt(), (14 * dp).toInt(), (6 * dp).toInt())
                     isClickable = true
                     isFocusable = true
                     setOnClickListener { sendDirectCrossHostMessage(cmdToQueue, queueIfBusy = true) }
+                })
+            }
+            if (info.ruleId.isNotEmpty() || info.errorCode == "privacy_blocked" || info.errorCode == "payload_too_large") {
+                hasBtn = true
+                actionRow.addView(TextView(this).apply {
+                    text = "返回修改"
+                    textSize = 12f
+                    setTypeface(typeface, Typeface.BOLD)
+                    gravity = Gravity.CENTER
+                    minHeight = (44 * dp).toInt()
+                    setTextColor(ContextCompat.getColor(this@ChatActivity, textRes))
+                    background = FedUiHelper.buildPillRippleDrawable(
+                        this@ChatActivity,
+                        ContextCompat.getColor(this@ChatActivity, R.color.bg_surface),
+                        ContextCompat.getColor(this@ChatActivity, borderRes),
+                        ContextCompat.getColor(this@ChatActivity, rippleRes),
+                        cornerRadiusDp = 999f
+                    )
+                    setPadding((14 * dp).toInt(), (6 * dp).toInt(), (14 * dp).toInt(), (6 * dp).toInt())
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        binding.etMessage.requestFocus()
+                        binding.etMessage.setSelection(binding.etMessage.text?.length ?: 0)
+                    }
+                })
+            }
+            if (info.errorCode == "circuit_open" || info.errorCode == "lockdown_active") {
+                hasBtn = true
+                actionRow.addView(TextView(this).apply {
+                    text = "查看主机状态"
+                    textSize = 12f
+                    setTypeface(typeface, Typeface.BOLD)
+                    gravity = Gravity.CENTER
+                    minHeight = (44 * dp).toInt()
+                    setTextColor(ContextCompat.getColor(this@ChatActivity, textRes))
+                    background = FedUiHelper.buildPillRippleDrawable(
+                        this@ChatActivity,
+                        ContextCompat.getColor(this@ChatActivity, R.color.bg_surface),
+                        ContextCompat.getColor(this@ChatActivity, borderRes),
+                        ContextCompat.getColor(this@ChatActivity, rippleRes),
+                        cornerRadiusDp = 999f
+                    )
+                    setPadding((14 * dp).toInt(), (6 * dp).toInt(), (14 * dp).toInt(), (6 * dp).toInt())
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        FedSheetHelper.showFedHubSheet(
+                            activity = this@ChatActivity,
+                            scope = scope,
+                            onHostsChanged = { updateTeamBadgeUi() }
+                        )
+                    }
                 })
             }
             if (info.copyCommand.isNotBlank()) {
@@ -3196,7 +3325,8 @@ class ChatActivity : AppCompatActivity() {
             val isTerminal = FedUiHelper.isReqTerminalState(st)
             val tone = when (st) {
                 "DONE" -> FedUiHelper.HostStatusTone.GREEN
-                "REJECTED", "TIMED_OUT", "FAILED" -> FedUiHelper.HostStatusTone.AMBER
+                "REJECTED", "FAILED" -> FedUiHelper.HostStatusTone.RED
+                "TIMED_OUT" -> FedUiHelper.HostStatusTone.AMBER
                 "CLOSED", "CANCELLED" -> FedUiHelper.HostStatusTone.MUTED
                 else -> FedUiHelper.HostStatusTone.BLUE
             }
@@ -6272,15 +6402,146 @@ class ChatActivity : AppCompatActivity() {
         Toast.makeText(this, toastMsg, Toast.LENGTH_SHORT).show()
     }
 
+    private fun resolveCurrentSessionPinned(): Boolean {
+        if (activeSessionKind != "main") return false
+        pinnedOverride?.let { return it }
+        val cached = ChatSessionStore.getCachedConversations(boundHostId) ?: return false
+        val cid = rootConversationId.trim().ifBlank { conversationId.trim() }
+        val pid = if (boundPid > 0L) boundPid else rootBoundPid
+        val tab = cached.tabs.firstOrNull { t ->
+            (cid.isNotEmpty() && t.conversationId == cid) || (pid > 0L && t.wtPid == pid)
+        }
+        if (tab != null) return tab.pinned
+        if (cid.isNotEmpty()) {
+            val conv = cached.conversations.firstOrNull { it.conversationId == cid }
+            if (conv != null) return conv.pinned
+        }
+        return false
+    }
+
+    private fun syncSessionPinnedToCache(
+        hostId: String,
+        cid: String,
+        pid: Long,
+        pinned: Boolean,
+        pinnedAt: Long
+    ) {
+        val cached = ChatSessionStore.getCachedConversations(hostId) ?: return
+        val effPinnedAt = if (pinned) pinnedAt else 0L
+        var changed = false
+        val nextTabs = cached.tabs.map { t ->
+            val match = (cid.isNotEmpty() && t.conversationId == cid) || (pid > 0L && t.wtPid == pid)
+            if (match && (t.pinned != pinned || t.pinnedAt != effPinnedAt)) {
+                changed = true
+                t.copy(pinned = pinned, pinnedAt = effPinnedAt)
+            } else {
+                t
+            }
+        }
+        val nextConvs = cached.conversations.map { c ->
+            val match = cid.isNotEmpty() && c.conversationId == cid
+            if (match && (c.pinned != pinned || c.pinnedAt != effPinnedAt)) {
+                changed = true
+                c.copy(pinned = pinned, pinnedAt = effPinnedAt)
+            } else {
+                c
+            }
+        }
+        if (changed) {
+            ChatSessionStore.putCachedConversations(hostId, cached.copy(tabs = nextTabs, conversations = nextConvs))
+        }
+    }
+
+    private fun toggleCurrentSessionPin() {
+        if (isFinishing || isDestroyed || activeSessionKind != "main" || isPinToggling) return
+        val cid = rootConversationId.trim().ifBlank { conversationId.trim() }
+        val pid = if (boundPid > 0L) boundPid else rootBoundPid
+        if (cid.isEmpty() && pid <= 0L) return
+        val nextPin = !resolveCurrentSessionPinned()
+        val reqTag = HostTag(boundHostId, boundEpoch)
+        val mySeq = ++pinToggleSeq
+        isPinToggling = true
+        scope.launch {
+            try {
+                val (pinned, pinnedAt) = withContext(Dispatchers.IO) {
+                    AgyChatApp.instance.api.setSessionPinned(cid, pid, nextPin, reqTag)
+                }
+                if (isFinishing || isDestroyed ||
+                    AgyChatApp.instance.getActiveHostId() != reqTag.hostId ||
+                    AgyChatApp.instance.currentHostEpoch() != reqTag.epoch
+                ) return@launch
+                syncSessionPinnedToCache(reqTag.hostId, cid, pid, pinned, pinnedAt)
+                val curCid = rootConversationId.trim().ifBlank { conversationId.trim() }
+                val curPid = if (boundPid > 0L) boundPid else rootBoundPid
+                val sameSession = (cid.isNotEmpty() && curCid == cid) || (cid.isEmpty() && pid > 0L && curPid == pid)
+                if (sameSession && activeSessionKind == "main") {
+                    pinnedOverride = pinned
+                    binding.tvChatPinIcon.visibility = if (pinned) View.VISIBLE else View.GONE
+                }
+                Toast.makeText(this@ChatActivity, if (pinned) "已置顶对话" else "已取消置顶", Toast.LENGTH_SHORT).show()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                if (!isFinishing && !isDestroyed && t !is HostSwitchingException) {
+                    Toast.makeText(this@ChatActivity, "置顶失败：${t.message}", Toast.LENGTH_SHORT).show()
+                }
+            } finally {
+                if (pinToggleSeq == mySeq) {
+                    isPinToggling = false
+                }
+            }
+        }
+    }
+
     private fun updateChatProviderIconUi() {
         val prov = resolveCurrentCliProvider()
-        val iconRes = UiFormatHelper.providerIconRes(prov, conversationId, boundPid)
+        val provKey = UiFormatHelper.normalizeProviderKey(prov, conversationId, boundPid)
+        val iconRes = UiFormatHelper.providerIconRes(provKey, conversationId, boundPid)
         if (iconRes != 0) {
             binding.ivChatProviderIcon.setImageResource(iconRes)
             binding.ivChatProviderIcon.visibility = View.VISIBLE
         } else {
             binding.ivChatProviderIcon.setImageDrawable(null)
             binding.ivChatProviderIcon.visibility = View.GONE
+        }
+        binding.tvChatProviderSubTag.visibility = if (provKey == "agy-desktop") View.VISIBLE else View.GONE
+        binding.tvChatPinIcon.visibility = if (activeSessionKind == "main" && resolveCurrentSessionPinned()) View.VISIBLE else View.GONE
+    }
+
+    private fun applyCompactHeaderStatePill(label: String, tone: FedUiHelper.HostStatusTone) {
+        val (fg, bg, br) = FedUiHelper.resolveToneColors(this, tone)
+        binding.tvChatStatePill.text = label
+        binding.tvChatStatePill.setTextColor(fg)
+        binding.tvChatStatePill.background = FedUiHelper.buildPillRippleDrawable(
+            context = this,
+            fillColor = bg,
+            strokeColor = br,
+            rippleColor = Color.TRANSPARENT,
+            cornerRadiusDp = 999f
+        )
+        binding.tvChatStatePill.visibility = View.VISIBLE
+    }
+
+    private fun applyHeaderCtxBadge() {
+        val ctx = warmSession.contextStats
+        if (ctx != null && ctx.contextUsed > 0 && ctx.contextLimit > 0) {
+            val pct = ctx.contextPercent.coerceIn(0.0, 100.0)
+            val fg = MonitorSheetHelper.resolveContextColor(this, pct)
+            val bg = ContextCompat.getColor(this, R.color.bg_badge)
+            val br = ContextCompat.getColor(this, R.color.border_subtle)
+            val ripple = ContextCompat.getColor(this, R.color.ripple_alias_chip)
+            binding.tvChatCtxBadge.text = String.format(Locale.US, "Ctx %.0f%%", pct)
+            binding.tvChatCtxBadge.setTextColor(fg)
+            binding.tvChatCtxBadge.background = FedUiHelper.buildPillRippleDrawable(
+                context = this,
+                fillColor = bg,
+                strokeColor = br,
+                rippleColor = ripple,
+                cornerRadiusDp = 999f
+            )
+            binding.tvChatCtxBadge.visibility = View.VISIBLE
+        } else {
+            binding.tvChatCtxBadge.visibility = View.GONE
         }
     }
 
@@ -6311,10 +6572,13 @@ class ChatActivity : AppCompatActivity() {
             refreshResumeBarUi()
         }
 
+        val activeTasksForDedup = resolveActiveTasksForHeader()
+        val activeTimersForDedup = resolveActiveTimersForHeader()
         val telemetry = MonitorSheetHelper.formatCompactSubtitleTelemetry(
-            warmSession.contextStats,
-            warmSession.runningTasksCount,
-            warmSession.runningSubagentsCount
+            ctx = warmSession.contextStats,
+            runningTasks = if (activeTasksForDedup.isNotEmpty()) 0 else warmSession.runningTasksCount,
+            runningSubagents = warmSession.runningSubagentsCount,
+            includeCtx = false
         )
         val wsDisconnected = !warmSession.wsConnected && warmSession.lastConnStatusText.isNotBlank()
         val hasRunningSubagents = !isSide && warmSession.runningSubagentsCount > 0
@@ -6340,69 +6604,68 @@ class ChatActivity : AppCompatActivity() {
             (runState == SessionStateHelper.STATE_RUNNING || hasActiveBackground)
         val isHeaderIdleOnline = !wsDisconnected && !isSide && online && !isAttentionState && !isWaitingState && !isHeaderRunning
 
-        val baseStatus = when {
-            wsDisconnected -> "⚠ ${warmSession.lastConnStatusText}"
-            isSide && activeSessionKind == "btw" -> "/btw 旁路"
-            isSide && runState == SessionStateHelper.STATE_RUNNING -> "子 Agent 运行中"
-            isSide -> "子 Agent"
-            runState == SessionStateHelper.STATE_NEEDS_REVIEW -> SessionStateHelper.labelWithReason(runState, stateReason)
-            runState == SessionStateHelper.STATE_ERROR -> SessionStateHelper.labelWithReason(runState, stateReason)
-            !online && hasRunningSubagents && hasRunningTasks -> "子 Agent · 任务运行中"
-            !online && hasRunningSubagents -> "子 Agent 运行中"
-            !online && hasRunningTasks -> "后台任务运行中"
-            !online -> "历史对话"
-            runState == SessionStateHelper.STATE_RUNNING && hasRunningSubagents && hasRunningTasks -> "运行中（子 Agent · 任务）"
-            runState == SessionStateHelper.STATE_RUNNING && hasRunningSubagents -> "运行中（子 Agent）"
-            runState == SessionStateHelper.STATE_RUNNING && hasRunningTasks -> "运行中（后台任务）"
-            runState == SessionStateHelper.STATE_RUNNING -> "运行中"
-            isWaitingState -> SessionStateHelper.labelWithReason(runState, stateReason)
-            else -> SessionStateHelper.label(SessionStateHelper.STATE_IDLE)
-        }
-        val displaySubtitle = if (wsDisconnected) {
-            baseStatus
-        } else if (telemetry.isNotBlank()) {
-            "$baseStatus · $telemetry"
-        } else {
+        val effReason = stateReason.trim().let { r ->
             when {
-                isSide && activeSessionKind == "btw" -> "/btw 旁路对话 · 点击标题切换会话"
-                isSide && runState == SessionStateHelper.STATE_RUNNING -> "子 Agent 运行中..."
-                isSide -> "子 Agent 会话（只读）· 点击标题切换会话"
-                isAttentionState -> baseStatus
-                isWaitingState -> baseStatus
-                !online && hasRunningSubagents -> "子 Agent 仍在后台运行中..."
-                !online && hasRunningTasks -> "后台任务运行中..."
-                !online -> "历史对话（只读）· 点击下方可恢复到终端"
-                runState == SessionStateHelper.STATE_RUNNING && hasRunningSubagents -> "子 Agent 运行中..."
-                runState == SessionStateHelper.STATE_RUNNING && hasRunningTasks -> "后台任务运行中..."
-                runState == SessionStateHelper.STATE_RUNNING -> "运行中..."
-                else -> "空闲 · 实时双向同步"
+                activeTimersForDedup.isNotEmpty() && r.contains("定时等待") -> ""
+                activeTasksForDedup.isNotEmpty() && r.contains("后台任务") -> ""
+                else -> r
             }
         }
-        when {
-            wsDisconnected -> hideChatRunDot()
-            isAttentionState -> {
-                binding.viewChatRunDot.visibility = View.VISIBLE
-                binding.viewChatRunDot.setSessionState(runState)
-            }
-            isHeaderRunning -> {
-                binding.viewChatRunDot.visibility = View.VISIBLE
-                binding.viewChatRunDot.setSessionState(SessionStateHelper.STATE_RUNNING)
-            }
-            isWaitingState -> {
-                binding.viewChatRunDot.visibility = View.VISIBLE
-                binding.viewChatRunDot.setSessionState(SessionStateHelper.STATE_WAITING)
-            }
-            isHeaderIdleOnline -> {
-                binding.viewChatRunDot.visibility = View.VISIBLE
-                binding.viewChatRunDot.setSessionState(SessionStateHelper.STATE_IDLE)
-            }
-            else -> hideChatRunDot()
+        val statePillLabel = when {
+            wsDisconnected -> "重连中"
+            isSide && activeSessionKind == "btw" -> "/btw 旁路"
+            isSide && runState == SessionStateHelper.STATE_RUNNING -> "子Agent 运行"
+            isSide -> "子Agent 只读"
+            runState == SessionStateHelper.STATE_NEEDS_REVIEW -> SessionStateHelper.label(runState)
+            runState == SessionStateHelper.STATE_ERROR -> SessionStateHelper.label(runState)
+            !online && hasActiveBackground -> "后台运行中"
+            !online -> "历史只读"
+            isHeaderRunning -> "运行中"
+            isWaitingState -> "等待中"
+            else -> "空闲"
         }
-        binding.tvChatSubtitle.text = MonitorSheetHelper.buildStyledSubtitle(
-            this,
-            displaySubtitle,
-            warmSession.contextStats
-        )
+        val statePillTone = when {
+            wsDisconnected -> FedUiHelper.HostStatusTone.AMBER
+            !isSide && runState == SessionStateHelper.STATE_NEEDS_REVIEW -> FedUiHelper.HostStatusTone.AMBER
+            !isSide && runState == SessionStateHelper.STATE_ERROR -> FedUiHelper.HostStatusTone.RED
+            isHeaderRunning -> FedUiHelper.HostStatusTone.BLUE
+            isWaitingState -> FedUiHelper.HostStatusTone.BLUE
+            isHeaderIdleOnline -> FedUiHelper.HostStatusTone.GREEN
+            else -> FedUiHelper.HostStatusTone.MUTED
+        }
+        applyCompactHeaderStatePill(statePillLabel, statePillTone)
+        if (isWaitingState && !wsDisconnected) {
+            val indigoFg = ContextCompat.getColor(this, R.color.status_indigo_text)
+            val indigoBg = ContextCompat.getColor(this, R.color.bg_state_bar_waiting)
+            val indigoBr = ContextCompat.getColor(this, R.color.border_state_bar_waiting)
+            binding.tvChatStatePill.setTextColor(indigoFg)
+            binding.tvChatStatePill.background = FedUiHelper.buildPillRippleDrawable(
+                this, indigoBg, indigoBr, Color.TRANSPARENT, cornerRadiusDp = 999f
+            )
+        }
+        applyHeaderCtxBadge()
+
+        val sessionCwd = warmSession.contextStats?.cwd.orEmpty().ifBlank {
+            val tabs = ChatSessionStore.getCachedConversations(boundHostId)?.tabs.orEmpty()
+            val cid = rootConversationId.ifBlank { conversationId }.trim()
+            tabs.firstOrNull { (cid.isNotEmpty() && it.conversationId == cid) || (boundPid > 0L && it.wtPid == boundPid) }?.cwd.orEmpty()
+        }
+        val subMetaParts = mutableListOf<String>()
+        if (wsDisconnected) {
+            subMetaParts.add(warmSession.lastConnStatusText)
+        } else if (isSide) {
+            subMetaParts.add("点击标题切换会话")
+        } else {
+            if (effReason.isNotEmpty()) subMetaParts.add(effReason)
+            if (telemetry.isNotBlank()) subMetaParts.add(telemetry)
+            if (sessionCwd.isNotBlank()) {
+                subMetaParts.add(UiFormatHelper.middleTruncatePath(sessionCwd, 28))
+            } else if (!online && subMetaParts.isEmpty()) {
+                subMetaParts.add("点击下方恢复终端")
+            }
+        }
+        val displaySubtitle = subMetaParts.joinToString(" · ")
+        binding.tvChatSubtitle.text = displaySubtitle
         binding.tvChatSubtitle.setTextColor(
             ContextCompat.getColor(
                 this,
@@ -6410,7 +6673,7 @@ class ChatActivity : AppCompatActivity() {
                     wsDisconnected -> R.color.status_amber_text
                     !isSide && runState == SessionStateHelper.STATE_NEEDS_REVIEW -> R.color.status_amber_text
                     !isSide && runState == SessionStateHelper.STATE_ERROR -> R.color.status_red_text
-                    isWaitingState -> R.color.status_indigo
+                    isWaitingState -> R.color.status_indigo_text
                     isHeaderRunning -> R.color.accent_blue_text
                     else -> R.color.text_secondary
                 }
@@ -6509,8 +6772,7 @@ class ChatActivity : AppCompatActivity() {
 
     private fun hideChatRunDot() {
         if (!::binding.isInitialized) return
-        binding.viewChatRunDot.stopAnimation()
-        binding.viewChatRunDot.visibility = View.GONE
+        binding.tvChatStatePill.visibility = View.GONE
         binding.btnChatDismissState.visibility = View.GONE
     }
 
@@ -6608,10 +6870,26 @@ class ChatActivity : AppCompatActivity() {
         return if (cid.contains(':')) cid.substringBefore(':').trim() else ""
     }
 
+    private fun syncChatChipsBarVisibility() {
+        if (!::binding.isInitialized) return
+        if (activeSessionKind != "main") {
+            binding.hsvChatChips.visibility = View.GONE
+            return
+        }
+        val anyChipVisible = binding.tvChatRoleBadge.visibility == View.VISIBLE ||
+            binding.llChatAliasChip.visibility == View.VISIBLE ||
+            binding.tvChatFedBadge.visibility == View.VISIBLE ||
+            binding.tvChatTaskBadge.visibility == View.VISIBLE ||
+            binding.tvChatTimerBadge.visibility == View.VISIBLE ||
+            binding.tvChatTeamBadge.visibility == View.VISIBLE
+        binding.hsvChatChips.visibility = if (anyChipVisible) View.VISIBLE else View.GONE
+    }
+
     private fun updateRoleBadgeUi() {
         if (!::binding.isInitialized) return
         if (activeSessionKind != "main") {
             binding.tvChatRoleBadge.visibility = View.GONE
+            syncChatChipsBarVisibility()
             return
         }
         val role = resolveCurrentSessionRole()
@@ -6621,6 +6899,7 @@ class ChatActivity : AppCompatActivity() {
         } else {
             binding.tvChatRoleBadge.visibility = View.GONE
         }
+        syncChatChipsBarVisibility()
     }
 
     private fun openSessionRoleSheet() {
@@ -6678,25 +6957,21 @@ class ChatActivity : AppCompatActivity() {
     private fun updateAliasBadgeUi() {
         if (!::binding.isInitialized) return
         if (activeSessionKind != "main") {
-            binding.tvChatAliasBadge.visibility = View.GONE
-            binding.tvChatShortCode.visibility = View.GONE
+            binding.llChatAliasChip.visibility = View.GONE
+            syncChatChipsBarVisibility()
             return
         }
         val alias = resolveCurrentSessionAlias()
-        if (alias.isNotEmpty()) {
-            binding.tvChatAliasBadge.visibility = View.VISIBLE
-            UiFormatHelper.applyAliasBadge(binding.tvChatAliasBadge, alias)
-            val shortCode = UiFormatHelper.shortSessionCode(rootConversationId.ifBlank { conversationId })
-            if (shortCode.isNotEmpty()) {
-                binding.tvChatShortCode.visibility = View.VISIBLE
-                binding.tvChatShortCode.text = shortCode
-            } else {
-                binding.tvChatShortCode.visibility = View.GONE
-            }
-        } else {
-            binding.tvChatAliasBadge.visibility = View.GONE
-            binding.tvChatShortCode.visibility = View.GONE
-        }
+        val shortCode = UiFormatHelper.shortSessionCode(rootConversationId.ifBlank { conversationId })
+        UiFormatHelper.applyAliasCompoundChip(
+            container = binding.llChatAliasChip,
+            tvAlias = binding.tvChatAliasBadge,
+            divider = binding.viewChatAliasDivider,
+            tvShortCode = binding.tvChatShortCode,
+            alias = alias,
+            shortCode = shortCode
+        )
+        syncChatChipsBarVisibility()
     }
 
     private fun updateTeamBadgeUi() {
@@ -6746,13 +7021,9 @@ class ChatActivity : AppCompatActivity() {
             currentTeamInfo = null
             binding.tvChatTeamBadge.visibility = View.GONE
         }
-        val anyChipVisible = binding.tvChatAliasBadge.visibility == View.VISIBLE ||
-            binding.tvChatFedBadge.visibility == View.VISIBLE ||
-            binding.tvChatTaskBadge.visibility == View.VISIBLE ||
-            binding.tvChatTimerBadge.visibility == View.VISIBLE ||
-            binding.tvChatTeamBadge.visibility == View.VISIBLE
-        binding.hsvChatChips.visibility = if (anyChipVisible) View.VISIBLE else View.GONE
-        syncHeaderBadgeTicker(activeTasks.isNotEmpty() || activeTimers.isNotEmpty())
+        syncChatChipsBarVisibility()
+        val hasFedDynamic = (resolveCurrentFedExposure()?.active == true) || (resolveCurrentActiveFedTurn() != null)
+        syncHeaderBadgeTicker(activeTasks.isNotEmpty() || activeTimers.isNotEmpty() || hasFedDynamic)
     }
 
     private fun syncHeaderBadgeTicker(hasDynamic: Boolean) {
@@ -6764,7 +7035,9 @@ class ChatActivity : AppCompatActivity() {
                     if (!isActivityStarted || activeSessionKind != "main" || !::binding.isInitialized) break
                     val tasks = resolveActiveTasksForHeader()
                     val timers = resolveActiveTimersForHeader()
-                    if (tasks.isEmpty() && timers.isEmpty()) break
+                    val fedExp = resolveCurrentFedExposure()
+                    val fedTurn = resolveCurrentActiveFedTurn()
+                    if (tasks.isEmpty() && timers.isEmpty() && (fedExp == null || !fedExp.active) && fedTurn == null) break
                     val nowMs = System.currentTimeMillis()
                     if (tasks.isNotEmpty() && binding.tvChatTaskBadge.visibility == View.VISIBLE) {
                         val primary = tasks[0]
@@ -6786,6 +7059,15 @@ class ChatActivity : AppCompatActivity() {
                         val cntSuffix = if (timers.size > 1) " ×${timers.size}" else ""
                         val next = "⏰ $cd$cntSuffix ▾"
                         if (binding.tvChatTimerBadge.text.toString() != next) binding.tvChatTimerBadge.text = next
+                    }
+                    if (fedExp != null && fedExp.active && binding.tvChatFedBadge.visibility == View.VISIBLE) {
+                        FedUiHelper.applyFedExposureBadge(binding.tvChatFedBadge, fedExp, verbose = true, nowMs = nowMs)
+                    }
+                    if (fedTurn != null && binding.llFedTurnBanner.visibility == View.VISIBLE) {
+                        val nextTurnTxt = FedUiHelper.formatActiveTurnHeadline(fedTurn, nowMs)
+                        if (binding.tvFedTurnText.text.toString() != nextTurnTxt) {
+                            binding.tvFedTurnText.text = nextTurnTxt
+                        }
                     }
                 }
             }
@@ -7558,6 +7840,15 @@ class ChatActivity : AppCompatActivity() {
         // Save-as-default card: ONLY pre-checked when resumeLocked == true; NEVER auto-checked on edits.
         var pendingClearLock = false
         var suppressCheckboxListener = false
+        var submitResumeBtnRef: MaterialButton? = null
+
+        val tvHomeDirWarn = TextView(this).apply {
+            text = "提示：目录留空或指向用户主目录，建议指定具体项目目录以便 Agent 定位代码。"
+            textSize = 11.5f
+            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.status_amber_text))
+            setPadding((4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt(), 0)
+            visibility = View.GONE
+        }
 
         val saveCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -7598,7 +7889,7 @@ class ChatActivity : AppCompatActivity() {
             val cmdProv = inferKnownCliProvider(rawCmd)
             val mismatched = pureShell || (cmdProv != null && cmdProv != targetProvider)
             if (pureShell) {
-                tvCompatWarn.text = "提示：「$rawCmd」是纯 Shell 命令，不可用于或保存为 $targetProvider 恢复命令，服务端将自动改用 $targetProvider。"
+                tvCompatWarn.text = "错误：「$rawCmd」是纯 Shell 命令，不可用于恢复 $targetProvider 对话，请修改为兼容命令。"
                 tvCompatWarn.visibility = View.VISIBLE
                 cbSaveDefault.isEnabled = false
                 if (cbSaveDefault.isChecked) {
@@ -7607,7 +7898,7 @@ class ChatActivity : AppCompatActivity() {
                     suppressCheckboxListener = false
                 }
             } else if (mismatched) {
-                tvCompatWarn.text = "提示：「$rawCmd」属于 $cmdProv，恢复 $targetProvider 对话时服务端将自动改用 $targetProvider。"
+                tvCompatWarn.text = "错误：「$rawCmd」属于 $cmdProv，无法恢复 $targetProvider 对话，请修改为兼容命令。"
                 tvCompatWarn.visibility = View.VISIBLE
                 cbSaveDefault.isEnabled = false
                 if (cbSaveDefault.isChecked) {
@@ -7619,6 +7910,16 @@ class ChatActivity : AppCompatActivity() {
                 tvCompatWarn.visibility = View.GONE
                 cbSaveDefault.isEnabled = true
             }
+            submitResumeBtnRef?.let { btn ->
+                btn.isEnabled = !mismatched
+                btn.alpha = if (mismatched) 0.45f else 1f
+            }
+            val normCwdCheck = rawCwd.trim().trimEnd('\\', '/')
+            val isHomeOrBlankCwd = normCwdCheck.isEmpty() ||
+                normCwdCheck == "~" ||
+                Regex("^[A-Za-z]:\\\\Users\\\\[^\\\\]+$", RegexOption.IGNORE_CASE).matches(normCwdCheck) ||
+                Regex("^/(home|Users)/[^/]+$").matches(normCwdCheck)
+            tvHomeDirWarn.visibility = if (isHomeOrBlankCwd) View.VISIBLE else View.GONE
 
             tvRiskWarn.visibility = if (!mismatched && hasDangerousSkipPermissionsArg(rawArgs)) View.VISIBLE else View.GONE
             val cwdMissing = rawCwd.isNotEmpty() && isResumeCwdMissing(rawCwd)
@@ -7848,6 +8149,7 @@ class ChatActivity : AppCompatActivity() {
         )
         box.addView(tvCompatWarn)
         box.addView(tvRiskWarn)
+        box.addView(tvHomeDirWarn)
         box.addView(
             tvPreview,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -7946,6 +8248,8 @@ class ChatActivity : AppCompatActivity() {
         }
         actions.addView(btnCancel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (10 * dp).toInt() })
         actions.addView(btnResume, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.5f))
+        submitResumeBtnRef = btnResume
+        updateSummaryAndPreview()
         root.addView(actions)
 
         ThemeHelper.applyBottomSheetInsets(
@@ -8533,8 +8837,14 @@ class ChatActivity : AppCompatActivity() {
     private fun showControlsMenu() {
         val groups = mutableListOf<GlobalMoreSheetHelper.MenuGroup>()
 
-        // 1. 当前会话
+        // 1. 当前会话（搜索首位 + 置顶 + 精简去重 ≤10 项，复制别名/短码已内嵌「名称与别名」）
         val sessionItems = mutableListOf<GlobalMoreSheetHelper.MenuItem>()
+        sessionItems.add(
+            GlobalMoreSheetHelper.MenuItem.Action(
+                title = "搜索本会话消息",
+                subtitle = "按关键词检索并快速定位到对应消息"
+            ) { openChatSearch() }
+        )
         val canDismissInMenu = activeSessionKind == "main" && boundPid > 0L &&
             SessionStateHelper.canDismiss(
                 runState,
@@ -8551,29 +8861,20 @@ class ChatActivity : AppCompatActivity() {
             )
         }
         val curAlias = resolveCurrentSessionAlias()
-        if (curAlias.isNotEmpty()) {
+        if (activeSessionKind == "main" && (conversationId.isNotBlank() || boundPid > 0L)) {
+            val isPinned = resolveCurrentSessionPinned()
             sessionItems.add(
                 GlobalMoreSheetHelper.MenuItem.Action(
-                    title = "会话别名",
-                    value = "@$curAlias",
-                    subtitle = "点击复制 @$curAlias，便于跨会话 @ 提及"
-                ) { UiFormatHelper.copySessionAlias(this, curAlias) }
-            )
-        }
-        val shortCode = UiFormatHelper.shortSessionCode(conversationId)
-        if (shortCode.isNotEmpty()) {
-            sessionItems.add(
-                GlobalMoreSheetHelper.MenuItem.Action(
-                    title = "会话编号",
-                    value = shortCode,
-                    subtitle = "点击复制短码，便于跨会话协作与 @ 提及"
-                ) { UiFormatHelper.copySessionCode(this, conversationId) }
+                    title = if (isPinned) "取消置顶对话" else "置顶当前对话",
+                    value = if (isPinned) "已置顶" else "",
+                    subtitle = "将常用会话固定在首页顶部"
+                ) { toggleCurrentSessionPin() }
             )
         }
         if (conversationId.isNotBlank() || rootConversationId.isNotBlank() || boundPid > 0L || rootBoundPid > 0L) {
             sessionItems.add(
                 GlobalMoreSheetHelper.MenuItem.Action(
-                    title = "💬 旁路提问（/btw）",
+                    title = "旁路提问（/btw）",
                     value = "无痕浮层",
                     subtitle = "不打断当前主线，在浮层快速旁路问答并可引用回主框"
                 ) { openBtwSheet("") }
@@ -8595,9 +8896,9 @@ class ChatActivity : AppCompatActivity() {
             )
             sessionItems.add(
                 GlobalMoreSheetHelper.MenuItem.Action(
-                    title = "🏷 名称与别名",
-                    value = if (curAlias.isNotEmpty()) "@$curAlias" else "设置别名/标题",
-                    subtitle = "设置全局唯一 @别名、自定义会话标题或 AI 自动总结"
+                    title = "名称与别名",
+                    value = if (curAlias.isNotEmpty()) "@$curAlias" else "设置 / 复制短码",
+                    subtitle = "编辑全局唯一 @别名、一键复制短码、修改或 AI 总结标题"
                 ) { showEditTitleSheet(focusAlias = false) }
             )
             val curFedExp = resolveCurrentFedExposure()
@@ -8632,19 +8933,6 @@ class ChatActivity : AppCompatActivity() {
                 }
             )
         }
-        sessionItems.add(
-            GlobalMoreSheetHelper.MenuItem.Action(
-                title = "搜索本会话消息",
-                subtitle = "按关键词检索并快速定位到对应消息"
-            ) { openChatSearch() }
-        )
-        sessionItems.add(
-            GlobalMoreSheetHelper.MenuItem.Action(
-                title = "会话与任务监控",
-                value = "会话 / Task / Context",
-                subtitle = "快速切换子 Agent、/btw，查看构建任务与用量"
-            ) { openMonitorSheet() }
-        )
         val isAStudio = isCurrentAStudioSession()
         if (isAStudio && activeSessionKind == "main" && conversationId.isNotBlank()) {
             sessionItems.add(
@@ -8659,14 +8947,6 @@ class ChatActivity : AppCompatActivity() {
                         sessionTitle = binding.tvChatTitle.text?.toString().orEmpty()
                     )
                 }
-            )
-        }
-        if (!isAStudio) {
-            sessionItems.add(
-                GlobalMoreSheetHelper.MenuItem.Action(
-                    title = "切换应用内终端视图",
-                    subtitle = "直达实时 ConPTY 原始终端"
-                ) { openEmbeddedTerminal() }
             )
         }
         val webTarget = AgyChatApp.resolveWebBrowserTarget(AgyChatApp.instance.getActiveHost())
@@ -8693,9 +8973,15 @@ class ChatActivity : AppCompatActivity() {
                 }
             )
         }
+        sessionItems.add(
+            GlobalMoreSheetHelper.MenuItem.Action(
+                title = "下载电脑文件",
+                subtitle = "输入电脑绝对路径直接拉取"
+            ) { showManualDownloadDialog() }
+        )
         groups.add(GlobalMoreSheetHelper.MenuGroup(title = "当前会话", items = sessionItems))
 
-        // 2. 终端控制
+        // 2. 终端控制（保留快捷控制芯片行）
         val ctrlItems = mutableListOf<GlobalMoreSheetHelper.MenuItem>()
         if (rootBoundPid > 0L || boundPid > 0L) {
             val quickKeys = if (isAStudio) {
@@ -8718,25 +9004,6 @@ class ChatActivity : AppCompatActivity() {
             groups.add(GlobalMoreSheetHelper.MenuGroup(title = "终端控制", items = ctrlItems))
         }
 
-        // 3. 文件与下载
-        groups.add(
-            GlobalMoreSheetHelper.MenuGroup(
-                title = "文件与下载",
-                items = listOf(
-                    GlobalMoreSheetHelper.MenuItem.Action(
-                        title = "下载管理",
-                        subtitle = "查看断点下载进度与 Download/iFlyTerm/ 文件"
-                    ) {
-                        startActivity(Intent(this, DownloadManagerActivity::class.java))
-                    },
-                    GlobalMoreSheetHelper.MenuItem.Action(
-                        title = "下载电脑文件",
-                        subtitle = "输入电脑绝对路径直接拉取"
-                    ) { showManualDownloadDialog() }
-                )
-            )
-        )
-
         val subtitle = when (activeSessionKind) {
             "subagent" -> "子 Agent 会话 · 只读同步"
             "btw" -> "/btw 旁路对话 · 只读"
@@ -8747,7 +9014,8 @@ class ChatActivity : AppCompatActivity() {
             scope = scope,
             pageSubtitle = subtitle,
             pageGroups = groups,
-            includeDownloadsShortcut = false
+            includeDownloadsShortcut = false,
+            collapseSystemSettings = true
         )
     }
 }
@@ -9822,13 +10090,32 @@ class ChatMessageAdapter(
                 b.ivUserFedIcon.setImageDrawable(FedUiHelper.buildTintedIcon(ctx, R.drawable.ic_fed_globe, tColor, 12f))
                 b.tvUserFedHeader.setTextColor(tColor)
                 val fromStr = buildString {
-                    append("跨机入站 · @").append(inboundFed.fromHost)
+                    append("来自 @").append(inboundFed.fromHost)
                     if (inboundFed.fromSession.isNotBlank()) append("/").append(inboundFed.fromSession)
                     append(" · ").append(FedUiHelper.tierShortLabel(inboundFed.tier))
+                    if (inboundFed.hop.isNotBlank()) append(" · hop ").append(inboundFed.hop)
                 }
                 b.tvUserFedHeader.text = fromStr
+                b.llUserFedHeader.isClickable = true
+                b.llUserFedHeader.isFocusable = true
+                b.llUserFedHeader.setOnClickListener {
+                    val detailMsg = buildString {
+                        append("来源主机：@").append(inboundFed.fromHost)
+                        if (inboundFed.fromSession.isNotBlank()) append("/").append(inboundFed.fromSession)
+                        append("\n权限档位：").append(FedUiHelper.tierFullLabel(inboundFed.tier))
+                        if (inboundFed.reqId.isNotBlank()) append("\n请求编号：").append(inboundFed.reqId)
+                        if (inboundFed.hop.isNotBlank()) append("\n调用跳数：hop ").append(inboundFed.hop)
+                        if (inboundFed.trust.isNotBlank()) append("\n信任级别：").append(inboundFed.trust)
+                    }
+                    androidx.appcompat.app.AlertDialog.Builder(ctx)
+                        .setTitle("跨机入站消息详情")
+                        .setMessage(detailMsg)
+                        .setPositiveButton("知道了", null)
+                        .show()
+                }
                 b.llUserFedHeader.visibility = View.VISIBLE
             } else {
+                b.llUserFedHeader.setOnClickListener(null)
                 b.llUserFedHeader.visibility = View.GONE
             }
             bindQuoteAndLocalPaths(
@@ -11118,8 +11405,8 @@ class ChatMessageAdapter(
             }
             b.tvToolHeader.text = headerText
             val headerColor = when (status) {
-                "running", "warn" -> R.color.status_amber
-                "error" -> R.color.status_red
+                "running", "warn" -> R.color.status_amber_text
+                "error" -> R.color.status_red_text
                 else -> R.color.text_secondary
             }
             b.tvToolHeader.setTextColor(ContextCompat.getColor(b.root.context, headerColor))
@@ -11224,8 +11511,8 @@ class ChatMessageAdapter(
             }
             b.tvToolHeader.text = summary
             val headerColor = when (effStatus) {
-                "running", "warn" -> R.color.status_amber
-                "error" -> R.color.status_red
+                "running", "warn" -> R.color.status_amber_text
+                "error" -> R.color.status_red_text
                 else -> R.color.text_secondary
             }
             b.tvToolHeader.setTextColor(ContextCompat.getColor(b.root.context, headerColor))

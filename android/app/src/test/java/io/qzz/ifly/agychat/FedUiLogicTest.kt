@@ -111,9 +111,11 @@ class FedUiLogicTest {
                 )
             )
         )
-        assertEquals(1, stage2Res.rows.size)
-        assertEquals("@kylin-arm/builder ", stage2Res.rows[0].replacementText)
-        assertTrue(stage2Res.rows[0].badge.contains("运行中"))
+        assertEquals(3, stage2Res.rows.size)
+        assertEquals("back", stage2Res.rows[0].fedStage2Action)
+        assertEquals("@kylin-arm/builder ", stage2Res.rows[1].replacementText)
+        assertTrue(stage2Res.rows[1].badge.contains("运行中"))
+        assertEquals("refresh", stage2Res.rows[2].fedStage2Action)
     }
 
     @Test
@@ -210,6 +212,8 @@ class FedUiLogicTest {
         assertEquals("builder", parsed.fromSession)
         assertEquals("controlled_task", parsed.tier)
         assertEquals("REQ-A1B2-01", parsed.reqId)
+        assertEquals("1/3", parsed.hop)
+        assertEquals("owned_host", parsed.trust)
         assertEquals("请帮我运行单元测试\n第二行正文", parsed.body)
 
         assertNull(FedUiHelper.parseInboundFedMessage("普通本地消息"))
@@ -223,26 +227,42 @@ class FedUiLogicTest {
 
         val pem = FedUiHelper.buildFedRecoveryInfo(422, "privacy_blocked", ruleId = "PRIV_PEM_PRIVATE_KEY")
         assertFalse(pem.canQueueRetry)
+        assertEquals(FedUiHelper.HostStatusTone.RED, pem.tone)
         assertTrue(pem.title.contains("私钥"))
 
         val ift = FedUiHelper.buildFedRecoveryInfo(422, "privacy_blocked", ruleId = "PRIV_IFLYTERM_SECRET")
+        assertEquals(FedUiHelper.HostStatusTone.RED, ift.tone)
         assertTrue(ift.title.contains("iFlyTerm"))
 
         val enc = FedUiHelper.buildFedRecoveryInfo(422, "privacy_blocked", ruleId = "PRIV_ENCODED_SECRET")
+        assertEquals(FedUiHelper.HostStatusTone.RED, enc.tone)
         assertTrue(enc.title.contains("编码"))
 
         val tooBig = FedUiHelper.buildFedRecoveryInfo(422, "privacy_blocked", ruleId = "PAYLOAD_TOO_LARGE")
+        assertEquals(FedUiHelper.HostStatusTone.RED, tooBig.tone)
         assertTrue(tooBig.title.contains("64 KiB"))
 
         val hook = FedUiHelper.buildFedRecoveryInfo(400, "hook_not_installed")
         assertEquals("iflyterm hook install", hook.copyCommand)
 
         val circuit = FedUiHelper.buildFedRecoveryInfo(503, "circuit_open", targetDisplay = "@kylin/build")
+        assertEquals(FedUiHelper.HostStatusTone.AMBER, circuit.tone)
         assertTrue(circuit.title.contains("熔断"))
         assertFalse(circuit.title.contains("急停"))
 
         val lock = FedUiHelper.buildFedRecoveryInfo(503, "lockdown_active")
+        assertEquals(FedUiHelper.HostStatusTone.RED, lock.tone)
         assertTrue(lock.title.contains("急停"))
+
+        // Compact <10m mm:ss countdown + active_fed_turn req_id/elapsed
+        val now = 1_700_000_000_000L
+        assertEquals("05:00", FedUiHelper.formatFedExposureRemaining(now + 300_000L, false, now, compact = true))
+        val headline = FedUiHelper.formatActiveTurnHeadline(
+            FedActiveTurnSummary(reqId = "req-12345678-abc", fromHostHandle = "lab-win", fromSession = "dev", tier = "read_only", startedAtMs = now - 65_000L),
+            now
+        )
+        assertTrue(headline.contains("#req-1234"))
+        assertTrue(headline.contains("01:05"))
 
         val loop = FedUiHelper.buildFedRecoveryInfo(422, "loop_detected")
         assertTrue(loop.summary.contains("环路"))
