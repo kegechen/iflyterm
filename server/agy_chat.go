@@ -5930,6 +5930,18 @@ func expandPathWithSymlinks(paths []string) []string {
 	return out
 }
 
+// isSafeInlinePreviewImageExt allowlists raster image extensions that may be served with
+// Content-Disposition: inline (with sandbox CSP) for native browser full-resolution viewing.
+// Active/scriptable formats such as .svg, .html, and .xml are intentionally excluded.
+func isSafeInlinePreviewImageExt(ext string) bool {
+	switch strings.ToLower(strings.TrimSpace(ext)) {
+	case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif":
+		return true
+	default:
+		return false
+	}
+}
+
 func isBlockedDownloadFile(absPath string) bool {
 	// Resolve symlinks / junctions / 8.3 short paths when the file exists.
 	candidates := expandPathWithSymlinks([]string{absPath})
@@ -6558,7 +6570,12 @@ func registerAgyChatRoutes(
 		}
 		w.Header().Set("Content-Type", ct)
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename*=UTF-8''%s", url.PathEscape(baseName)))
+		disposition := "attachment"
+		if r.URL.Query().Get("inline") == "1" && isSafeInlinePreviewImageExt(ext) {
+			disposition = "inline"
+			w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox")
+		}
+		w.Header().Set("Content-Disposition", fmt.Sprintf("%s; filename*=UTF-8''%s", disposition, url.PathEscape(baseName)))
 		http.ServeContent(w, r, baseName, fi.ModTime(), f)
 	})
 

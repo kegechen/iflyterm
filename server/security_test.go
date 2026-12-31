@@ -74,6 +74,19 @@ func TestSecurityNormalizeAndBlockDownloadPath(t *testing.T) {
 	}
 }
 
+func TestSecuritySafeInlinePreviewImageExt(t *testing.T) {
+	for _, ext := range []string{".png", ".PNG", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif"} {
+		if !isSafeInlinePreviewImageExt(ext) {
+			t.Fatalf("expected raster image ext %q to allow inline preview", ext)
+		}
+	}
+	for _, ext := range []string{".svg", ".SVG", ".html", ".htm", ".xml", ".js", ".pdf", ".txt", ""} {
+		if isSafeInlinePreviewImageExt(ext) {
+			t.Fatalf("expected non-raster/scriptable ext %q to be denied inline preview", ext)
+		}
+	}
+}
+
 func TestSecurityBracketedPasteSanitization(t *testing.T) {
 	in := "hello\x1b[201~; rm -rf /\x1b[200~\x00\x07\nline2\tok"
 	got := sanitizeBracketedPaste(in)

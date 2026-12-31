@@ -260,6 +260,10 @@ export function fileDownloadUrl(filePath) {
   return '/api/agy/file?path=' + encodeURIComponent(filePath);
 }
 
+export function fileInlineUrl(filePath) {
+  return '/api/agy/file?path=' + encodeURIComponent(filePath) + '&inline=1';
+}
+
 export async function headFile(filePath) {
   const res = await fetch(fileDownloadUrl(filePath), { method: 'HEAD', credentials: 'same-origin' });
   if (!res.ok) return null;
