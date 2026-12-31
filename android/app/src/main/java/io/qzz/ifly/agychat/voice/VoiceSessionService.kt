@@ -42,6 +42,8 @@ import io.qzz.ifly.agychat.R
 import io.qzz.ifly.agychat.data.DiagLogStore
 import io.qzz.ifly.agychat.data.SoundEffectManager
 import io.qzz.ifly.agychat.data.VoiceChatStreamListener
+import io.qzz.ifly.agychat.data.VoiceDraftUpdatedEvent
+import io.qzz.ifly.agychat.data.VoiceFocusStateEvent
 import io.qzz.ifly.agychat.data.VoiceMainReplyEvent
 import io.qzz.ifly.agychat.data.VoicePendingDispatch
 import io.qzz.ifly.agychat.data.VoicePushEventListener
@@ -134,6 +136,7 @@ class VoiceSessionService : Service() {
         val focusConvId: String = "",
         val focusWtPid: Long = 0L,
         val focusTitle: String = "",
+        val focusState: VoiceFocusStateEvent? = null,
         val voiceSessionId: String = "",
         val startedAtMs: Long = 0L,
         val speakerOn: Boolean = true,
@@ -877,6 +880,7 @@ class VoiceSessionService : Service() {
                         focusConvId = focusConvId,
                         focusWtPid = focusWtPid,
                         focusTitle = focusTitle,
+                        focusState = null,
                         voiceSessionId = voiceSessionId,
                         entries = emptyList(),
                         pendingDispatch = null,
@@ -1440,9 +1444,29 @@ class VoiceSessionService : Service() {
                             handleIncomingMainReplyPush(event)
                         }
 
+                        override fun onFocusState(event: VoiceFocusStateEvent) {
+                            if (gen != pushStreamGen.get() || stopping.get() || hangingUp.get() || voiceSessionId != sid) return
+                            if (!VoiceFocusStateHelper.acceptsForFocus(event, focusWtPid)) return
+                            updateState { cur ->
+                                if (cur.focusWtPid != event.wtPid) cur else cur.copy(focusState = event)
+                            }
+                        }
+
+                        override fun onDraftUpdated(event: VoiceDraftUpdatedEvent) {
+                            if (gen != pushStreamGen.get() || stopping.get() || hangingUp.get() || voiceSessionId != sid) return
+                            if (event.wtPid <= 0L || event.wtPid != focusWtPid) return
+                            updateState { cur ->
+                                val next = VoiceFocusStateHelper.applyDraftUpdate(cur.focusState, event, cur.focusWtPid)
+                                if (next === cur.focusState) cur else cur.copy(focusState = next)
+                            }
+                        }
+
                         override fun onError(message: String, httpCode: Int) {
                             if (gen != pushStreamGen.get()) return
                             pushStreamConnected = false
+                            updateState { cur ->
+                                if (cur.focusState == null) cur else cur.copy(focusState = null)
+                            }
                             if (stopping.get() || hangingUp.get() || !_state.value.running || voiceSessionId != sid) return
                             if (httpCode == 404 || httpCode == 405) {
                                 // Older PC daemon without /api/voice/events: fall back cleanly to SessionNotifier.
@@ -1500,6 +1524,9 @@ class VoiceSessionService : Service() {
             pushEventsCall = null
         }
         runCatching { oldCall?.cancel() }
+        updateState { cur ->
+            if (cur.focusState == null) cur else cur.copy(focusState = null)
+        }
     }
 
     private fun handleIncomingMainReplyPush(event: VoiceMainReplyEvent) {

@@ -77,6 +77,7 @@ class VoiceCallActivity : AppCompatActivity() {
     private lateinit var headerTitleText: TextView
     private lateinit var callTimerText: TextView
     private lateinit var focusSessionBadge: TextView
+    private var lastFocusBadgeLevel: VoiceFocusStateHelper.FocusStatusLevel? = null
     private lateinit var voicePickerPill: TextView
 
     private lateinit var orbContainer: LinearLayout
@@ -406,13 +407,14 @@ class VoiceCallActivity : AppCompatActivity() {
         topBar.addView(settingsBtn, LinearLayout.LayoutParams(dp(48), dp(48)))
         rootLayout.addView(topBar)
 
-        // Optional bound conversation pill
+        // Optional bound conversation pill (dynamically styled by 5-tier live focus_state)
         focusSessionBadge = TextView(this).apply {
             textSize = 11.5f
             setTextColor(0xFF6EE7B7.toInt())
             background = pillBg(0x2210B981, dp(14).toFloat(), strokeColor = 0x4410B981)
-            setPadding(dp(12), dp(4), dp(12), dp(4))
-            maxLines = 1
+            setPadding(dp(12), dp(5), dp(12), dp(5))
+            gravity = Gravity.CENTER
+            maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
             visibility = View.GONE
         }
@@ -420,6 +422,8 @@ class VoiceCallActivity : AppCompatActivity() {
             focusSessionBadge,
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
+                marginStart = dp(16)
+                marginEnd = dp(16)
                 bottomMargin = dp(6)
             }
         )
@@ -975,10 +979,24 @@ class VoiceCallActivity : AppCompatActivity() {
 
                 if (st.focusWtPid > 0L) {
                     focusSessionBadge.visibility = View.VISIBLE
-                    val label = st.focusTitle.ifBlank { "会话 #${st.focusWtPid}" }
-                    focusSessionBadge.text = "当前通话会话：$label"
+                    val pres = VoiceFocusStateHelper.formatBadge(
+                        focusTitle = st.focusTitle,
+                        focusWtPid = st.focusWtPid,
+                        state = st.focusState
+                    )
+                    if (lastFocusBadgeLevel != pres.level) {
+                        applyFocusBadgeStyle(pres.level)
+                        lastFocusBadgeLevel = pres.level
+                    }
+                    if (focusSessionBadge.text?.toString() != pres.text) {
+                        focusSessionBadge.text = pres.text
+                    }
+                    if (focusSessionBadge.contentDescription?.toString() != pres.contentDescription) {
+                        focusSessionBadge.contentDescription = pres.contentDescription
+                    }
                 } else {
                     focusSessionBadge.visibility = View.GONE
+                    lastFocusBadgeLevel = null
                 }
 
                 val muted = st.micMuted || st.phase == VoiceSessionService.Phase.PAUSED
@@ -1249,6 +1267,80 @@ class VoiceCallActivity : AppCompatActivity() {
         GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(startColor, endColor)).apply {
             shape = GradientDrawable.OVAL
         }
+
+    private fun applyFocusBadgeStyle(level: VoiceFocusStateHelper.FocusStatusLevel) {
+        val textColor: Int
+        val fillColor: Int
+        val strokeColor: Int
+        val dotColor: Int
+        val showDot: Boolean
+        when (level) {
+            VoiceFocusStateHelper.FocusStatusLevel.NEEDS_REVIEW -> {
+                textColor = 0xFFFCD34D.toInt()
+                fillColor = 0x2EF59E0B
+                strokeColor = 0x80FBBF24.toInt()
+                dotColor = 0xFFFBBF24.toInt()
+                showDot = true
+            }
+            VoiceFocusStateHelper.FocusStatusLevel.ERROR -> {
+                textColor = 0xFFFCA5A5.toInt()
+                fillColor = 0x30EF4444
+                strokeColor = 0x80F87171.toInt()
+                dotColor = 0xFFF87171.toInt()
+                showDot = true
+            }
+            VoiceFocusStateHelper.FocusStatusLevel.MAIN_BUSY -> {
+                textColor = 0xFF93C5FD.toInt()
+                fillColor = 0x2B3B82F6
+                strokeColor = 0x7360A5FA
+                dotColor = 0xFF60A5FA.toInt()
+                showDot = true
+            }
+            VoiceFocusStateHelper.FocusStatusLevel.BACKGROUND_BUSY -> {
+                textColor = 0xFF67E8F9.toInt()
+                fillColor = 0x2906B6D4
+                strokeColor = 0x7322D3EE
+                dotColor = 0xFF22D3EE.toInt()
+                showDot = true
+            }
+            VoiceFocusStateHelper.FocusStatusLevel.WAITING_TIMER -> {
+                textColor = 0xFFC7D2FE.toInt()
+                fillColor = 0x266366F1
+                strokeColor = 0x66818CF8
+                dotColor = 0xFF818CF8.toInt()
+                showDot = true
+            }
+            VoiceFocusStateHelper.FocusStatusLevel.IDLE -> {
+                textColor = 0xFF6EE7B7.toInt()
+                fillColor = 0x2210B981
+                strokeColor = 0x4D34D399
+                dotColor = 0xFF34D399.toInt()
+                showDot = true
+            }
+            VoiceFocusStateHelper.FocusStatusLevel.UNKNOWN -> {
+                textColor = 0xFF6EE7B7.toInt()
+                fillColor = 0x2210B981
+                strokeColor = 0x4410B981
+                dotColor = 0xFF34D399.toInt()
+                showDot = false
+            }
+        }
+        focusSessionBadge.setTextColor(textColor)
+        focusSessionBadge.background = pillBg(fillColor, dp(14).toFloat(), strokeColor = strokeColor)
+        if (showDot) {
+            val dotSize = dp(7)
+            val dot = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(dotColor)
+                setBounds(0, 0, dotSize, dotSize)
+            }
+            focusSessionBadge.setCompoundDrawablesRelative(dot, null, null, null)
+            focusSessionBadge.compoundDrawablePadding = dp(6)
+        } else {
+            focusSessionBadge.setCompoundDrawablesRelative(null, null, null, null)
+            focusSessionBadge.compoundDrawablePadding = 0
+        }
+    }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 }

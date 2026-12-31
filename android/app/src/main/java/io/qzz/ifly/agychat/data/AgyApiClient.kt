@@ -100,9 +100,35 @@ data class VoiceMainReplyEvent(
     val spokenSummary: String
 )
 
+data class VoiceFocusStateEvent(
+    val wtPid: Long,
+    val conversationId: String = "",
+    val effectiveRunState: String = "idle",
+    val mainRunState: String = "idle",
+    val busyKind: String = "idle",
+    val stateReason: String = "",
+    val runningSubagents: Int = 0,
+    val runningBgTasks: Int = 0,
+    val waitingTimers: Int = 0,
+    val hasPendingAuthPrompt: Boolean = false,
+    val pendingQueueCount: Int = 0,
+    val hasDraft: Boolean = false,
+    val summaryCn: String = ""
+)
+
+data class VoiceDraftUpdatedEvent(
+    val wtPid: Long,
+    val conversationId: String = "",
+    val hasDraft: Boolean = true,
+    val draftChars: Int = 0,
+    val mode: String = ""
+)
+
 interface VoicePushEventListener {
     fun onReady() {}
     fun onMainReply(event: VoiceMainReplyEvent) {}
+    fun onFocusState(event: VoiceFocusStateEvent) {}
+    fun onDraftUpdated(event: VoiceDraftUpdatedEvent) {}
     fun onError(message: String, httpCode: Int = 0) {}
 }
 
@@ -2317,6 +2343,50 @@ class AgyApiClient(
                                                     hasDecision = obj.optBoolean("has_decision", false),
                                                     hasMoreDetails = obj.optBoolean("has_more_details", false),
                                                     spokenSummary = summary
+                                                )
+                                            )
+                                        }
+                                    }
+                                    "focus_state" -> {
+                                        runCatching {
+                                            val evPid = obj.optLong("wt_pid", 0L).let { if (it > 0L) it else focusWtPid }
+                                            listener.onFocusState(
+                                                VoiceFocusStateEvent(
+                                                    wtPid = evPid,
+                                                    conversationId = obj.optString("conversation_id", ""),
+                                                    effectiveRunState = obj.optString("effective_run_state", "idle"),
+                                                    mainRunState = obj.optString("main_run_state", "idle"),
+                                                    busyKind = obj.optString("busy_kind", "idle"),
+                                                    stateReason = obj.optString("state_reason", ""),
+                                                    runningSubagents = obj.optInt("running_subagents", 0).coerceAtLeast(0),
+                                                    runningBgTasks = obj.optInt("running_bg_tasks", 0).coerceAtLeast(0),
+                                                    waitingTimers = obj.optInt("waiting_timers", 0).coerceAtLeast(0),
+                                                    hasPendingAuthPrompt = obj.optBoolean("has_pending_auth_prompt", false),
+                                                    pendingQueueCount = obj.optInt("pending_queue_count", 0).coerceAtLeast(0),
+                                                    hasDraft = obj.optBoolean("has_draft", false),
+                                                    summaryCn = obj.optString("summary_cn", "")
+                                                )
+                                            )
+                                        }
+                                    }
+                                    "draft_updated" -> {
+                                        runCatching {
+                                            val evPid = obj.optLong("wt_pid", 0L).let { if (it > 0L) it else focusWtPid }
+                                            val draftChars = obj.optInt("draft_chars", -1)
+                                            val draftText = obj.optString("draft_text", obj.optString("text", ""))
+                                            val hasDraft = when {
+                                                obj.has("has_draft") -> obj.optBoolean("has_draft", true)
+                                                draftChars >= 0 -> draftChars > 0
+                                                obj.has("draft_text") || obj.has("text") -> draftText.isNotBlank()
+                                                else -> true
+                                            }
+                                            listener.onDraftUpdated(
+                                                VoiceDraftUpdatedEvent(
+                                                    wtPid = evPid,
+                                                    conversationId = obj.optString("conversation_id", ""),
+                                                    hasDraft = hasDraft,
+                                                    draftChars = if (draftChars >= 0) draftChars else draftText.length,
+                                                    mode = obj.optString("mode", "")
                                                 )
                                             )
                                         }
