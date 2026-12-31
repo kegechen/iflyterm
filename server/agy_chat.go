@@ -424,10 +424,13 @@ type agyManager struct {
 	transcriptLRUClock   atomic.Int64
 	transcriptSF         convSingleflight[cachedTranscript]
 	subscribers          map[chan struct{}]struct{}
+	eventSubs            map[chan []byte]struct{}
 	onTabCleared         func(uint32)
 	fedMgr               *FedManager
 	fedExec              *ExistingTabExecutor
 	uiNonces             *fedUINonceManager
+	doctor               *doctorEngine
+	roundtables          *roundtableManager
 }
 
 func (m *agyManager) SetUINonces(u *fedUINonceManager) {
@@ -1536,6 +1539,41 @@ func (m *agyManager) subscribe() (chan struct{}, func()) {
 		delete(m.subscribers, ch)
 		m.mu.Unlock()
 	}
+}
+
+func (m *agyManager) subscribeEvents() (chan []byte, func()) {
+	ch := make(chan []byte, 16)
+	m.mu.Lock()
+	if m.eventSubs == nil {
+		m.eventSubs = make(map[chan []byte]struct{})
+	}
+	m.eventSubs[ch] = struct{}{}
+	m.mu.Unlock()
+	return ch, func() {
+		m.mu.Lock()
+		delete(m.eventSubs, ch)
+		m.mu.Unlock()
+	}
+}
+
+// broadcastEvent pushes a structured JSON frame (e.g. roundtable_updated) to all active /ws/agy/chat
+// connections without creating any extra WebSocket endpoints.
+func (m *agyManager) broadcastEvent(ev map[string]any) {
+	if m == nil || len(ev) == 0 {
+		return
+	}
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		return
+	}
+	m.mu.RLock()
+	for ch := range m.eventSubs {
+		select {
+		case ch <- raw:
+		default:
+		}
+	}
+	m.mu.RUnlock()
 }
 
 func sameSessionStart(a, b time.Time) bool {
@@ -8145,6 +8183,18 @@ func registerAgyChatRoutes(
 			return
 		}
 		mgr.updateHookStateWithMetaFullSubagent(req.WTPID, req.AgyPID, req.ConversationID, req.Event, req.NotificationType, req.Cwd, req.LaunchCmd, req.IsSubagent)
+		if !req.IsSubagent && strings.EqualFold(strings.TrimSpace(req.Event), "Stop") && mgr.roundtables != nil {
+			wtPID := req.WTPID
+			convID := req.ConversationID
+			go func() {
+				defer func() {
+					if r := recover(); r != nil {
+						log.Printf("[roundtable] recovered panic in OnSeatStopped(pid=%d): %v", wtPID, r)
+					}
+				}()
+				mgr.roundtables.OnSeatStopped(wtPID, convID)
+			}()
+		}
 		w.WriteHeader(http.StatusNoContent)
 	})
 
@@ -8990,6 +9040,21 @@ func registerAgyChatRoutes(
 			if HasAnyActiveFedTurn() || hasAnyActiveVoiceReadOnlyTurn() {
 				http.Error(w, "当前主机存在活跃受控/只读轮次，禁止非人类调用方发送控制键中断会话", http.StatusForbidden)
 				return
+			}
+		}
+
+		// Collab Roundtable v1 reply capture: recognize BOTH explicit peer envelope (`kind=done, req_id=RT-...`)
+		// AND leading `[DONE RT-<id>-R<n>-S<idx>]` text tags (since peerLeadingTagRe only parses REQ-*),
+		// with strict sender authenticity verification via validated (srcPID, explicitSrc).
+		if req.Control == "" && mgr.roundtables != nil {
+			var rtReqID string
+			if normEnv != nil && normEnv.Kind == "done" && strings.HasPrefix(strings.ToUpper(strings.TrimSpace(normEnv.ReqID)), "RT-") {
+				rtReqID = strings.TrimSpace(normEnv.ReqID)
+			} else if parsedID, ok := parseRoundtableDoneFromText(req.Text); ok {
+				rtReqID = parsedID
+			}
+			if rtReqID != "" {
+				mgr.roundtables.OnPeerReply(rtReqID, req.Text, srcPID, explicitSrc, true)
 			}
 		}
 
@@ -10069,6 +10134,8 @@ func registerAgyChatRoutes(
 
 		notifyCh, unsub := mgr.subscribe()
 		defer unsub()
+		evCh, unsubEv := mgr.subscribeEvents()
+		defer unsubEv()
 
 		var lastSig string
 		var lastSentConvID string
@@ -10525,6 +10592,10 @@ func registerAgyChatRoutes(
 			select {
 			case <-done:
 				return
+			case evPayload := <-evCh:
+				if err := writeWSFrame(wsOpText, evPayload); err != nil {
+					return
+				}
 			case <-notifyCh:
 				if !pushUpdate(false) {
 					return
@@ -10545,6 +10616,14 @@ func registerAgyChatRoutes(
 	registerHostMetricsRoute(mux, checkAuth, func() int {
 		return len(mgr.listLiveTabsOnly(getCachedTitle))
 	})
+
+	// Wave 3 W3-B/W3-C: Doctor Engine (health checks, safe self-healing, redacted bundle)
+	// and Collab Roundtable v1 (controlled multi-model roundtable). Registered here to
+	// avoid contention on server/web.go during parallel development.
+	mgr.doctor = newDoctorEngine(mgr)
+	registerDoctorRoutes(mux, checkAuth, mgr.doctor)
+	mgr.roundtables = newRoundtableManager(stateRootDir(), mgr, getCachedTitle)
+	registerCollabRoundtableRoutes(mux, checkAuth, mgr.roundtables)
 	return mgr
 }
 

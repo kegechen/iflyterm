@@ -87,6 +87,8 @@ func main() {
 		os.Exit(runVersionCLI())
 	case "mcp", "mcp-diag":
 		os.Exit(runMCPServer(os.Args[2:]))
+	case "doctor":
+		os.Exit(runDoctorCLI(os.Args[2:]))
 	case "help", "-h", "--help":
 		printUsage()
 	default:
@@ -125,6 +127,7 @@ func printUsage() {
   iflyterm role list|show|set|clear [...]                                 查询或设置当前/指定会话的角色与写保护策略
   iflyterm alias list|show|set|clear [...]                                查询或设置当前/指定会话的全局唯一别名（@别名）
   iflyterm askpass [提示文案]                                             作为 SSH_ASKPASS/GIT_ASKPASS 桥接手机安全密码输入
+  iflyterm doctor [--fix] [--json] [--bundle <路径>]                      全链路 5 项健康自检、安全自愈与脱敏诊断包导出
   iflyterm upgrade [--check] [--stage-only] [--force] [--no-restart]      检查并升级服务端到最新正式版本
   iflyterm rollback [--no-restart] [--no-freeze]                          回退到升级前自动备份的上一个稳定版本
   iflyterm version | --version | -v                                       查看当前服务端版本与待切换更新
