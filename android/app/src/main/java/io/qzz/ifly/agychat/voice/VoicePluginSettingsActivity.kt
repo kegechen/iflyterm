@@ -25,7 +25,9 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.google.android.material.bottomsheet.BottomSheetDialog
+import com.google.android.material.button.MaterialButton
 import io.qzz.ifly.agychat.AgyChatApp
+import io.qzz.ifly.agychat.MaxHeightScrollView
 import io.qzz.ifly.agychat.R
 import io.qzz.ifly.agychat.ThemeHelper
 import io.qzz.ifly.agychat.data.VoiceConciergeStatus
@@ -81,9 +83,27 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     private var pcStatusError: String = ""
     private var pcStatusLoading: Boolean = true
 
+    private enum class PreviewPlaybackState {
+        IDLE,
+        SYNTHESIZING,
+        PLAYING
+    }
+
+    private class VoiceRowViews(
+        val opt: VoiceModelPluginStore.TtsVoiceOption,
+        val row: LinearLayout,
+        val tvTitle: TextView,
+        val tvBadge: TextView
+    )
+
     private var previewPlayer: MediaPlayer? = null
     private var previewTempFile: File? = null
     private var previewBusy: Boolean = false
+    private var previewJob: Job? = null
+    private var previewGeneration: Long = 0L
+    private var previewingVoiceId: String? = null
+    private var previewFromSheet: Boolean = false
+    private var previewStateListener: ((voiceId: String?, state: PreviewPlaybackState) -> Unit)? = null
     private var activeSheet: BottomSheetDialog? = null
     private var mirrorRaceJob: Job? = null
     private var lastObservedInstalling: Boolean? = null
@@ -139,7 +159,8 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         mirrorRaceJob?.cancel()
         mirrorRaceJob = null
         dismissActiveSheet()
-        releasePreviewPlayer()
+        previewStateListener = null
+        stopVoicePreviewUi()
         scope.cancel()
         super.onDestroy()
     }
@@ -158,11 +179,17 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     }
 
     private fun stopVoicePreviewUi() {
+        previewGeneration += 1L
+        previewJob?.cancel()
+        previewJob = null
         releasePreviewPlayer()
         previewBusy = false
+        previewingVoiceId = null
+        previewFromSheet = false
         if (::btnPreviewPill.isInitialized) {
             btnPreviewPill.text = "试听"
         }
+        previewStateListener?.invoke(null, PreviewPlaybackState.IDLE)
     }
 
     private fun buildTopBar(): LinearLayout {
@@ -814,28 +841,185 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
 
     private fun showVoiceSelectSheet() {
         val options = VoiceModelPluginStore.TTS_VOICE_OPTIONS
-        val curId = VoiceModelPluginStore.getTtsVoice(this)
+        val originalId = VoiceModelPluginStore.getTtsVoice(this)
+        val assistantName = VoiceModelPluginStore.getAssistantName(this)
+        stopVoicePreviewUi()
+
         showTrackedSheet {
-            ThemeHelper.showActionSheet(
-                context = this,
-                title = "选择播报音色",
-                subtitle = "切换后点右侧「试听」即可体验",
-                options = options.map { opt ->
-                    val selected = opt.id == curId
-                    ThemeHelper.SheetAction(
-                        title = if (selected) "✓ ${opt.label}" else opt.label,
-                        onClick = {
-                            stopVoicePreviewUi()
-                            VoiceModelPluginStore.setTtsVoice(this, opt.id)
-                            if (VoiceSessionService.isRunning()) {
-                                VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
-                            }
-                            refreshUi()
-                            Toast.makeText(this, "已切换为 ${opt.shortLabel}", Toast.LENGTH_SHORT).show()
-                        }
+            val (sheet, root) = ThemeHelper.createStyledSheet(this)
+            root.addView(
+                ThemeHelper.createSheetHeader(
+                    this,
+                    title = "选择播报音色",
+                    subtitle = "点选音色即可自动试听，点击「确认」后生效"
+                )
+            )
+
+            var pendingVoiceId = originalId
+            var activePreviewVoiceId: String? = null
+            var activePreviewState = PreviewPlaybackState.IDLE
+
+            val rows = mutableListOf<VoiceRowViews>()
+            val listBox = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+
+            fun renderRows() {
+                for (r in rows) {
+                    val isSelected = r.opt.id == pendingVoiceId
+                    val isThisPreviewing = r.opt.id == activePreviewVoiceId &&
+                        activePreviewState != PreviewPlaybackState.IDLE
+                    r.row.setBackgroundResource(
+                        if (isSelected) R.drawable.bg_option_selected else R.drawable.bg_option_normal
+                    )
+                    r.tvTitle.setTextColor(
+                        colorOf(if (isSelected) R.color.accent_blue else R.color.text_primary)
+                    )
+                    r.tvBadge.text = when {
+                        isThisPreviewing && activePreviewState == PreviewPlaybackState.SYNTHESIZING -> "合成中…"
+                        isThisPreviewing && activePreviewState == PreviewPlaybackState.PLAYING -> "播报中"
+                        isSelected -> "✓"
+                        else -> ""
+                    }
+                    r.tvBadge.setTextColor(
+                        colorOf(if (isThisPreviewing || isSelected) R.color.accent_blue else R.color.text_muted)
                     )
                 }
+            }
+
+            options.forEachIndexed { idx, opt ->
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setBackgroundResource(R.drawable.bg_option_normal)
+                    setPadding(dp(14), dp(12), dp(14), dp(12))
+                    isClickable = true
+                    isFocusable = true
+                }
+                val tvTitle = TextView(this).apply {
+                    text = opt.label
+                    textSize = 14f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(colorOf(R.color.text_primary))
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+                val tvBadge = TextView(this).apply {
+                    textSize = 12f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(colorOf(R.color.accent_blue))
+                    gravity = Gravity.END
+                }
+                row.addView(tvTitle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                row.addView(
+                    tvBadge,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        marginStart = dp(8)
+                    }
+                )
+                row.setOnClickListener {
+                    val sameAndActive = pendingVoiceId == opt.id &&
+                        previewingVoiceId == opt.id &&
+                        (previewBusy || previewPlayer != null)
+                    pendingVoiceId = opt.id
+                    if (sameAndActive) {
+                        stopVoicePreviewUi()
+                    } else {
+                        renderRows()
+                        startVoicePreview(
+                            voiceId = opt.id,
+                            text = "你好，我是你的语音助手$assistantName",
+                            fromSheet = true
+                        )
+                    }
+                }
+                rows.add(VoiceRowViews(opt, row, tvTitle, tvBadge))
+                listBox.addView(
+                    row,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        if (idx > 0) topMargin = dp(8)
+                    }
+                )
+            }
+
+            val sheetListener: (String?, PreviewPlaybackState) -> Unit = { voiceId, st ->
+                if (sheet.isShowing) {
+                    activePreviewVoiceId = voiceId
+                    activePreviewState = st
+                    renderRows()
+                }
+            }
+            previewStateListener = sheetListener
+            renderRows()
+
+            val maxH = (resources.displayMetrics.heightPixels * 0.52f).toInt()
+            root.addView(
+                MaxHeightScrollView(this, maxH).apply {
+                    isVerticalScrollBarEnabled = true
+                    addView(listBox)
+                },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             )
+
+            val btnRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(12), 0, 0)
+            }
+            val btnCancel = MaterialButton(
+                this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+            ).apply {
+                text = "取消"
+                textSize = 13.5f
+                setTextColor(colorOf(R.color.text_secondary))
+                setOnClickListener { sheet.dismiss() }
+            }
+            val btnConfirm = MaterialButton(this).apply {
+                text = "确认"
+                textSize = 13.5f
+                setOnClickListener {
+                    val chosen = options.firstOrNull { it.id == pendingVoiceId }
+                    if (chosen != null && chosen.id != originalId) {
+                        VoiceModelPluginStore.setTtsVoice(this@VoicePluginSettingsActivity, chosen.id)
+                        if (VoiceSessionService.isRunning()) {
+                            VoiceSessionService.sendCommand(
+                                this@VoicePluginSettingsActivity,
+                                VoiceSessionService.ACTION_REFRESH_PREFS
+                            )
+                        }
+                        refreshUi()
+                        Toast.makeText(
+                            this@VoicePluginSettingsActivity,
+                            "已切换为 ${chosen.shortLabel}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    sheet.dismiss()
+                }
+            }
+            btnRow.addView(
+                btnCancel,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(8)
+                }
+            )
+            btnRow.addView(
+                btnConfirm,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f)
+            )
+            root.addView(btnRow)
+
+            sheet.setOnDismissListener {
+                if (previewStateListener === sheetListener) {
+                    previewStateListener = null
+                    stopVoicePreviewUi()
+                }
+                if (activeSheet === sheet) {
+                    activeSheet = null
+                }
+            }
+            sheet.setContentView(root)
+            sheet.show()
+            sheet
         }
     }
 
@@ -1371,38 +1555,63 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     }
 
     private fun toggleVoicePreview() {
-        if (previewPlayer != null) {
-            releasePreviewPlayer()
-            btnPreviewPill.text = "试听"
+        if (!previewFromSheet && (previewPlayer != null || previewBusy)) {
+            stopVoicePreviewUi()
             return
         }
-        if (previewBusy) return
         val name = VoiceModelPluginStore.getAssistantName(this)
         val voiceOpt = VoiceModelPluginStore.getTtsVoiceOption(this)
+        startVoicePreview(
+            voiceId = voiceOpt.id,
+            text = "你好，我是$name，有什么想法直接跟我说就行。",
+            fromSheet = false
+        )
+    }
+
+    private fun startVoicePreview(voiceId: String, text: String, fromSheet: Boolean) {
+        stopVoicePreviewUi()
+        val gen = previewGeneration
         previewBusy = true
-        btnPreviewPill.text = "合成中"
-        scope.launch {
+        previewingVoiceId = voiceId
+        previewFromSheet = fromSheet
+        if (fromSheet) {
+            previewStateListener?.invoke(voiceId, PreviewPlaybackState.SYNTHESIZING)
+        } else if (::btnPreviewPill.isInitialized) {
+            btnPreviewPill.text = "合成中"
+        }
+
+        previewJob = scope.launch {
             val bytes = withContext(Dispatchers.IO) {
                 runCatching {
                     AgyChatApp.instance.api.synthesizeVoiceTts(
-                        text = "你好，我是$name，有什么想法直接跟我说就行。",
-                        voice = voiceOpt.id,
+                        text = text,
+                        voice = voiceId,
                         rate = "+5%"
                     )
                 }
             }
-            if (!isActivityAlive()) return@launch
-            previewBusy = false
+            if (!isActivityAlive() || gen != previewGeneration) return@launch
             bytes.onFailure { e ->
-                btnPreviewPill.text = "试听"
-                Toast.makeText(this@VoicePluginSettingsActivity, "试听失败：${e.message ?: "请检查电脑连接"}", Toast.LENGTH_LONG).show()
+                previewBusy = false
+                previewingVoiceId = null
+                previewFromSheet = false
+                if (fromSheet) {
+                    previewStateListener?.invoke(null, PreviewPlaybackState.IDLE)
+                } else if (::btnPreviewPill.isInitialized) {
+                    btnPreviewPill.text = "试听"
+                }
+                Toast.makeText(
+                    this@VoicePluginSettingsActivity,
+                    "试听失败：${e.message ?: "请检查电脑连接"}",
+                    Toast.LENGTH_LONG
+                ).show()
             }.onSuccess { mp3 ->
                 releasePreviewPlayer()
                 val prepared = withContext(Dispatchers.IO) {
                     var localMp: MediaPlayer? = null
                     var tmpFile: File? = null
                     try {
-                        val f = File(cacheDir, "voice_preview_${System.currentTimeMillis()}.mp3")
+                        val f = File(cacheDir, "voice_preview_${gen}_${System.currentTimeMillis()}.mp3")
                         f.writeBytes(mp3)
                         tmpFile = f
                         val mp = MediaPlayer()
@@ -1429,43 +1638,96 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                         Result.failure(e)
                     }
                 }
-                if (!isActivityAlive()) {
+                if (!isActivityAlive() || gen != previewGeneration) {
                     prepared.onSuccess { (mp, f) ->
                         runCatching { mp.release() }
                         runCatching { f.delete() }
                     }
                     return@launch
                 }
+                previewBusy = false
                 prepared.onFailure { e ->
-                    btnPreviewPill.text = "试听"
-                    Toast.makeText(this@VoicePluginSettingsActivity, "播放失败：${e.message}", Toast.LENGTH_SHORT).show()
+                    previewingVoiceId = null
+                    previewFromSheet = false
+                    if (fromSheet) {
+                        previewStateListener?.invoke(null, PreviewPlaybackState.IDLE)
+                    } else if (::btnPreviewPill.isInitialized) {
+                        btnPreviewPill.text = "试听"
+                    }
+                    Toast.makeText(
+                        this@VoicePluginSettingsActivity,
+                        "播放失败：${e.message}",
+                        Toast.LENGTH_SHORT
+                    ).show()
                 }.onSuccess { (mp, f) ->
                     previewTempFile = f
                     previewPlayer = mp
-                    btnPreviewPill.text = "停止"
+                    if (fromSheet) {
+                        previewStateListener?.invoke(voiceId, PreviewPlaybackState.PLAYING)
+                    } else if (::btnPreviewPill.isInitialized) {
+                        btnPreviewPill.text = "停止"
+                    }
                     mp.setOnCompletionListener {
+                        if (gen != previewGeneration) return@setOnCompletionListener
                         releasePreviewPlayer()
-                        if (isActivityAlive()) btnPreviewPill.text = "试听"
+                        previewingVoiceId = null
+                        previewFromSheet = false
+                        if (isActivityAlive()) {
+                            if (fromSheet) {
+                                previewStateListener?.invoke(null, PreviewPlaybackState.IDLE)
+                            } else if (::btnPreviewPill.isInitialized) {
+                                btnPreviewPill.text = "试听"
+                            }
+                        }
                     }
                     mp.setOnErrorListener { _, _, _ ->
+                        if (gen != previewGeneration) return@setOnErrorListener true
                         releasePreviewPlayer()
-                        if (isActivityAlive()) btnPreviewPill.text = "试听"
+                        previewingVoiceId = null
+                        previewFromSheet = false
+                        if (isActivityAlive()) {
+                            if (fromSheet) {
+                                previewStateListener?.invoke(null, PreviewPlaybackState.IDLE)
+                            } else if (::btnPreviewPill.isInitialized) {
+                                btnPreviewPill.text = "试听"
+                            }
+                        }
                         true
                     }
-                    mp.start()
+                    val started = runCatching { mp.start() }
+                    if (started.isFailure) {
+                        releasePreviewPlayer()
+                        previewingVoiceId = null
+                        previewFromSheet = false
+                        if (isActivityAlive()) {
+                            if (fromSheet) {
+                                previewStateListener?.invoke(null, PreviewPlaybackState.IDLE)
+                            } else if (::btnPreviewPill.isInitialized) {
+                                btnPreviewPill.text = "试听"
+                            }
+                            Toast.makeText(
+                                this@VoicePluginSettingsActivity,
+                                "播放失败：${started.exceptionOrNull()?.message ?: "音频启动失败"}",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
                 }
             }
         }
     }
 
     private fun releasePreviewPlayer() {
-        runCatching {
-            previewPlayer?.let {
-                if (it.isPlaying) it.stop()
-                it.release()
+        val player = previewPlayer
+        previewPlayer = null
+        if (player != null) {
+            runCatching {
+                if (player.isPlaying) player.stop()
+            }
+            runCatching {
+                player.release()
             }
         }
-        previewPlayer = null
         runCatching { previewTempFile?.delete() }
         previewTempFile = null
     }
