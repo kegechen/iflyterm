@@ -721,15 +721,31 @@ func (b *sessionBroker) handleConn(conn net.Conn) {
 		}
 	}()
 
+	// Preserve the exact wire byte-sequence invariant for seq-tracking clients (e.g. web.go):
+	//   - On msgAuthOK: client initializes lastSeq = info.CurrentSeq.
+	//   - On msgOut(p): client advances lastSeq += uint64(len(p)).
+	//   - On msgResync(seq, snap): client sets lastSeq = seq.
+	// Therefore:
+	//   1) When sending an incremental delta (req.LastSeq > 0 && !needResync && len(snap) > 0)
+	//      as msgOut, info.CurrentSeq is set to snapSeq - uint64(len(snap)) (== req.LastSeq) so
+	//      advancing by len(snap) lands precisely on snapSeq with zero double-counting.
+	//   2) When sending an initial/fallback snapshot (req.LastSeq == 0 or needResync) to a
+	//      ResyncCapable client, deliver it via msgResync(snapSeq, snap) so reset prefixes or
+	//      tail-trimming can never desynchronize lastSeq from vtRingBuffer.CurrentSeq().
 	info := b.SnapshotInfo()
-	info.CurrentSeq = snapSeq
+	sendSnapAsResync := len(snap) > 0 && client.resyncCapable && (needResync || req.LastSeq == 0)
+	if len(snap) > 0 && !needResync && req.LastSeq > 0 && uint64(len(snap)) <= snapSeq {
+		info.CurrentSeq = snapSeq - uint64(len(snap))
+	} else {
+		info.CurrentSeq = snapSeq
+	}
 	info.NeedResync = needResync
 	infoBytes, _ := json.Marshal(info)
 	if err := writeFrame(conn, msgAuthOK, infoBytes); err != nil {
 		return
 	}
 	if len(snap) > 0 {
-		if needResync && client.resyncCapable {
+		if sendSnapAsResync {
 			if err := writeResyncPayload(conn, snapSeq, snap); err != nil {
 				return
 			}
@@ -945,7 +961,12 @@ func writeResyncPayload(conn net.Conn, seq uint64, snap []byte) error {
 
 func (b *sessionBroker) runClientWriter(client *remoteClient) {
 	writeAndFlush := func(fr brokerFrame) bool {
-		err := writeFrame(client.conn, fr.typ, fr.data)
+		var err error
+		if fr.typ == msgOut && len(fr.data) > 1024*1024 {
+			err = writeChunkedOut(client.conn, fr.data)
+		} else {
+			err = writeFrame(client.conn, fr.typ, fr.data)
+		}
 		if fr.flushed != nil {
 			close(fr.flushed)
 		}

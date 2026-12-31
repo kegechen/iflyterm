@@ -183,17 +183,27 @@ func TestBrokerAtomicSnapshotRegistrationAndSeqReconnect(t *testing.T) {
 	}
 
 	var received bytes.Buffer
+	trackedSeq := info.CurrentSeq
 	for {
 		typ, data, err := readFrame(conn)
 		if err != nil {
 			t.Fatalf("readFrame: %v", err)
 		}
-		if typ == msgOut {
+		switch typ {
+		case msgOut:
 			received.Write(data)
-		} else if typ == msgPong {
-			break
+			trackedSeq += uint64(len(data))
+		case msgResync:
+			if len(data) < 8 {
+				t.Fatalf("malformed msgResync len=%d", len(data))
+			}
+			trackedSeq = binary.BigEndian.Uint64(data[:8])
+			received.Write(data[8:])
+		case msgPong:
+			goto atomicDone
 		}
 	}
+atomicDone:
 
 	// Verify EVERY single message 001..200 arrived without missing a single line!
 	got := received.String()
@@ -204,8 +214,13 @@ func TestBrokerAtomicSnapshotRegistrationAndSeqReconnect(t *testing.T) {
 		}
 	}
 
-	// Reconnect using LastSeq = currentSeq - len("msg-200\r\n") and verify exact incremental delta.
+	// Verify trackedSeq strictly matches ring.CurrentSeq() with zero drift!
 	curSeq := b.ring.CurrentSeq()
+	if trackedSeq != curSeq {
+		t.Fatalf("wire seq invariant violated: trackedSeq=%d ring.CurrentSeq()=%d", trackedSeq, curSeq)
+	}
+
+	// Reconnect using LastSeq = currentSeq - len("msg-200\r\n") and verify exact incremental delta.
 	lastLine := "msg-200\r\n"
 	deltaSeq := curSeq - uint64(len(lastLine))
 
@@ -230,12 +245,133 @@ func TestBrokerAtomicSnapshotRegistrationAndSeqReconnect(t *testing.T) {
 	}
 	var info2 SessionInfo
 	_ = json.Unmarshal(pay2, &info2)
-	if info2.NeedResync || info2.CurrentSeq != curSeq {
-		t.Fatalf("expected clean incremental reconnect (needResync=false, seq=%d), got needResync=%v seq=%d", curSeq, info2.NeedResync, info2.CurrentSeq)
+	if info2.NeedResync || info2.CurrentSeq != deltaSeq {
+		t.Fatalf("expected clean incremental reconnect (needResync=false, baseSeq=%d), got needResync=%v seq=%d", deltaSeq, info2.NeedResync, info2.CurrentSeq)
 	}
 	ftDelta, payDelta, err := readFrame(conn2)
 	if err != nil || ftDelta != msgOut || string(payDelta) != lastLine {
 		t.Fatalf("expected exact incremental delta %q, got typ=%d data=%q err=%v", lastLine, ftDelta, payDelta, err)
+	}
+	if info2.CurrentSeq+uint64(len(payDelta)) != curSeq {
+		t.Fatalf("incremental reconnect seq invariant mismatch: %d + %d != %d", info2.CurrentSeq, len(payDelta), curSeq)
+	}
+}
+
+func TestBrokerSeqByteOrderInvariantAndLosslessReconnect(t *testing.T) {
+	pty := &fakeBrokerPTY{cols: 120, rows: 30}
+	b := newTestBroker(t, pty)
+
+	// Helper simulating a strict seq-tracking client (matching server/web.go):
+	//   msgAuthOK -> lastSeq = info.CurrentSeq
+	//   msgResync -> lastSeq = bigEndianUint64(p[:8])
+	//   msgOut    -> lastSeq += uint64(len(p))
+	dialAndDrain := func(lastSeq uint64, afterAuth func()) (info SessionInfo, gotSeq uint64, outBytes []byte) {
+		t.Helper()
+		conn, err := net.DialTimeout("tcp", b.ln.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		authBytes, _ := json.Marshal(authRequest{
+			Token:         b.token,
+			Client:        "seq-e2e-client",
+			LastSeq:       lastSeq,
+			ResyncCapable: true,
+		})
+		if err := writeFrame(conn, msgAuth, authBytes); err != nil {
+			t.Fatalf("auth: %v", err)
+		}
+		ft, pay, err := readFrame(conn)
+		if err != nil || ft != msgAuthOK {
+			t.Fatalf("authOK: typ=%d err=%v", ft, err)
+		}
+		if err := json.Unmarshal(pay, &info); err != nil {
+			t.Fatalf("unmarshal info: %v", err)
+		}
+		gotSeq = info.CurrentSeq
+		if afterAuth != nil {
+			afterAuth()
+		}
+		// Read until wire seq reaches the broker's CurrentSeq() (control msgPong preempts
+		// dataSend by design, so ping/pong is not a data-channel barrier).
+		targetSeq := b.ring.CurrentSeq()
+		var buf bytes.Buffer
+		for gotSeq < targetSeq || (lastSeq == 0 && targetSeq > 0 && buf.Len() == 0) {
+			typ, data, err := readFrame(conn)
+			if err != nil {
+				t.Fatalf("readFrame (gotSeq=%d targetSeq=%d): %v", gotSeq, targetSeq, err)
+			}
+			switch typ {
+			case msgOut:
+				buf.Write(data)
+				gotSeq += uint64(len(data))
+			case msgResync:
+				if len(data) < 8 {
+					t.Fatalf("short msgResync: %d", len(data))
+				}
+				gotSeq = binary.BigEndian.Uint64(data[:8])
+				buf.Write(data[8:])
+			}
+		}
+		return info, gotSeq, buf.Bytes()
+	}
+
+	// 1) Empty buffer initial connect: initialSeq=0, stream multiple msgOut chunks (including UTF-8 + stripped DA query).
+	info0, seq1, out1 := dialAndDrain(0, func() {
+		b.Broadcast([]byte("LINE_1\r\n"))
+		b.Broadcast([]byte("LINE_2_\x1b[c中文测试\r\n")) // \x1b[c stripped before ring.Write & msgOut
+		b.Broadcast([]byte("\x1b[32mLINE_3_GREEN\x1b[0m\r\n"))
+	})
+	if info0.CurrentSeq != 0 || info0.NeedResync {
+		t.Fatalf("expected empty connect seq=0 needResync=false, got seq=%d needResync=%v", info0.CurrentSeq, info0.NeedResync)
+	}
+	want1 := "LINE_1\r\nLINE_2_中文测试\r\n\x1b[32mLINE_3_GREEN\x1b[0m\r\n"
+	if string(out1) != want1 {
+		t.Fatalf("batch 1 mismatch: got %q want %q", string(out1), want1)
+	}
+	if seq1 != b.ring.CurrentSeq() {
+		t.Fatalf("batch 1 seq drift: got %d want %d", seq1, b.ring.CurrentSeq())
+	}
+
+	// 2) Disconnect, emit 3 gap chunks, reconnect with LastSeq=seq1 -> ZERO duplicates, ZERO missed bytes.
+	b.Broadcast([]byte("GAP_A\r\n"))
+	b.Broadcast([]byte("GAP_B_你好世界\r\n"))
+	b.Broadcast([]byte("GAP_C\r\n"))
+
+	info2, seq2, out2 := dialAndDrain(seq1, func() {
+		b.Broadcast([]byte("LIVE_AFTER_RECONNECT\r\n"))
+	})
+	if info2.NeedResync {
+		t.Fatalf("expected lossless incremental reconnect (needResync=false), got true")
+	}
+	if info2.CurrentSeq != seq1 {
+		t.Fatalf("incremental reconnect auth info.CurrentSeq=%d, want lastSeq=%d", info2.CurrentSeq, seq1)
+	}
+	want2 := "GAP_A\r\nGAP_B_你好世界\r\nGAP_C\r\nLIVE_AFTER_RECONNECT\r\n"
+	if string(out2) != want2 {
+		t.Fatalf("reconnect delta+live mismatch:\ngot:  %q\nwant: %q", string(out2), want2)
+	}
+	if seq2 != b.ring.CurrentSeq() {
+		t.Fatalf("post-reconnect seq drift: got %d want %d", seq2, b.ring.CurrentSeq())
+	}
+
+	// 3) Second consecutive reconnect with LastSeq=seq2 and non-empty initial connect (LastSeq=0) on populated ring.
+	b.Broadcast([]byte("GAP_D_FINAL\r\n"))
+	info3, seq3, out3 := dialAndDrain(seq2, nil)
+	if info3.NeedResync || string(out3) != "GAP_D_FINAL\r\n" || seq3 != b.ring.CurrentSeq() {
+		t.Fatalf("2nd reconnect failed: needResync=%v out=%q seq=%d ringSeq=%d", info3.NeedResync, string(out3), seq3, b.ring.CurrentSeq())
+	}
+
+	// Fresh client connecting with LastSeq=0 to non-empty ring receives msgResync(snapSeq) with zero seq double-count!
+	_, freshSeq, freshOut := dialAndDrain(0, func() {
+		b.Broadcast([]byte("AFTER_FRESH_SNAP\r\n"))
+	})
+	if freshSeq != b.ring.CurrentSeq() {
+		t.Fatalf("fresh connect on non-empty ring drifted seq: got %d want %d", freshSeq, b.ring.CurrentSeq())
+	}
+	if !bytes.Contains(freshOut, []byte("GAP_D_FINAL\r\n")) || !bytes.Contains(freshOut, []byte("AFTER_FRESH_SNAP\r\n")) {
+		t.Fatalf("fresh connect missing expected content: %q", string(freshOut))
 	}
 }
 

@@ -467,9 +467,9 @@ func runRelayPairCLI(args []string) int {
 	if _, alive := waitLiveAdminInfo(3 * time.Second); !alive {
 		fmt.Fprintln(os.Stderr, "错误：iFlyTerm web 守护进程未运行。")
 		if runtime.GOOS == "windows" {
-			fmt.Fprintln(os.Stderr, "请先启动服务（例如计划任务 iFlyTerm-Web 或 iflyterm web-daemon start --no-auth），再执行 pair --relay。")
+			fmt.Fprintln(os.Stderr, "请先启动服务（例如计划任务 iFlyTerm-Web 或 iflyterm web-daemon start，默认启用 Token 安全鉴权），再执行 pair --relay。")
 		} else {
-			fmt.Fprintln(os.Stderr, "请先启动服务（例如 iflyterm web-daemon start --no-auth 或 systemd/launchd 服务），再执行 pair --relay。")
+			fmt.Fprintln(os.Stderr, "请先启动服务（例如 iflyterm web-daemon start 或 systemd/launchd 服务，默认启用 Token 安全鉴权），再执行 pair --relay。")
 		}
 		return 1
 	}

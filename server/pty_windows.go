@@ -472,10 +472,12 @@ type rawConsoleController struct {
 	rootPID           uint32
 	mouseOn           bool
 	restored          bool
-	altAllowCached    bool
-	altAllowCheckedAt time.Time
-	altProbeInterval  time.Duration
-	altProbeGen       uint64
+	altAllowCached     bool
+	altAllowCheckedAt  time.Time
+	altProbeInterval   time.Duration
+	altProbeBackoffMax time.Duration
+	altFalseStreak     int
+	altProbeGen        uint64
 	altAllowAsync     atomic.Bool
 	altAllowHasSample atomic.Bool
 	altProbeOnce      sync.Once
@@ -577,6 +579,7 @@ func (c *rawConsoleController) SetProcessRootPID(pid uint32) {
 	c.mu.Lock()
 	c.rootPID = pid
 	c.altProbeGen++
+	c.altFalseStreak = 0
 	c.altAllowCached = false
 	c.altAllowCheckedAt = time.Time{}
 	c.altAllowAsync.Store(false)
@@ -610,18 +613,63 @@ func (c *rawConsoleController) triggerAsyncProbeLocked() {
 	}
 }
 
+const (
+	defaultAltMouseBackoffMax        = 4 * time.Second
+	altMouseFalseStreakBeforeBackoff = 2
+)
+
+func (c *rawConsoleController) effectiveProbeIntervalLocked() time.Duration {
+	base := c.probeIntervalLocked()
+	if c.mouseOn || c.altFalseStreak < altMouseFalseStreakBeforeBackoff {
+		return base
+	}
+	maxBackoff := c.altProbeBackoffMax
+	if maxBackoff <= 0 {
+		maxBackoff = base * 8
+		if base >= defaultAltMouseProbeInterval && maxBackoff < defaultAltMouseBackoffMax {
+			maxBackoff = defaultAltMouseBackoffMax
+		}
+	}
+	if maxBackoff < base {
+		maxBackoff = base
+	}
+	shift := c.altFalseStreak - altMouseFalseStreakBeforeBackoff + 1
+	if shift > 3 {
+		shift = 3
+	}
+	dur := base << uint(shift)
+	if dur > maxBackoff || dur <= 0 {
+		dur = maxBackoff
+	}
+	return dur
+}
+
 func (c *rawConsoleController) runAsyncMouseProbeLoop(wakeCh <-chan struct{}, stopCh <-chan struct{}, interval time.Duration) {
 	if interval <= 0 {
 		interval = defaultAltMouseProbeInterval
 	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
 
-	runProbe := func() {
+	resetTimer := func(d time.Duration) {
+		if d <= 0 {
+			d = interval
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(d)
+	}
+
+	runProbe := func() time.Duration {
 		c.mu.Lock()
 		if c.restored || !c.tracker.AltScreen() {
+			next := c.effectiveProbeIntervalLocked()
 			c.mu.Unlock()
-			return
+			return next
 		}
 		gen := c.altProbeGen
 		pid := c.rootPID
@@ -638,12 +686,20 @@ func (c *rawConsoleController) runAsyncMouseProbeLoop(wakeCh <-chan struct{}, st
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if c.restored || c.altProbeGen != gen || !c.tracker.AltScreen() {
-			return
+			return c.effectiveProbeIntervalLocked()
 		}
 		c.altAllowCached = allowed
 		c.altAllowCheckedAt = c.nowLocked()
 		c.altAllowAsync.Store(allowed)
 		c.altAllowHasSample.Store(true)
+
+		if allowed {
+			c.altFalseStreak = 0
+		} else if !c.mouseOn && c.altFalseStreak < 10 {
+			// Non-allowlisted alt-screen TUI stayed mouse-off across probes: back off polling
+			// interval (up to 4s) to eliminate idle 500ms CreateToolhelp32Snapshot CPU burn.
+			c.altFalseStreak++
+		}
 
 		if c.policy == mousePolicyAuto && c.isConsole && c.tracker.AltScreen() && !c.tracker.ExplicitMouse() {
 			if allowed {
@@ -656,12 +712,14 @@ func (c *rawConsoleController) runAsyncMouseProbeLoop(wakeCh <-chan struct{}, st
 				// shell commands do not re-trigger mouse mode until a fresh ?1049h arrives.
 				c.tracker.altScreen = false
 				c.altProbeGen++
+				c.altFalseStreak = 0
 				c.altAllowCached = false
 				c.altAllowCheckedAt = time.Time{}
 				c.altAllowAsync.Store(false)
 				c.altAllowHasSample.Store(false)
 			}
 		}
+		return c.effectiveProbeIntervalLocked()
 	}
 
 	for {
@@ -669,15 +727,18 @@ func (c *rawConsoleController) runAsyncMouseProbeLoop(wakeCh <-chan struct{}, st
 		case <-stopCh:
 			return
 		case <-wakeCh:
-			runProbe()
-		case <-ticker.C:
+			next := runProbe()
+			resetTimer(next)
+		case <-timer.C:
 			c.mu.Lock()
 			shouldPoll := !c.restored && c.isConsole && c.policy == mousePolicyAuto &&
 				c.tracker.AltScreen() && !c.tracker.ExplicitMouse()
+			next := c.effectiveProbeIntervalLocked()
 			c.mu.Unlock()
 			if shouldPoll {
-				runProbe()
+				next = runProbe()
 			}
+			resetTimer(next)
 		}
 	}
 }
@@ -796,6 +857,7 @@ func (c *rawConsoleController) WriteWithMouseSync(chunk []byte) {
 		if prevAlt {
 			c.altProbeGen++
 		}
+		c.altFalseStreak = 0
 		c.altAllowCached = false
 		c.altAllowCheckedAt = time.Time{}
 		c.altAllowAsync.Store(false)
@@ -808,7 +870,10 @@ func (c *rawConsoleController) WriteWithMouseSync(chunk []byte) {
 			// Hot path: NEVER call CreateToolhelp32Snapshot synchronously while holding c.mu.
 			// Read cached atomic decision and asynchronously wake the background probe worker.
 			wantMouse = c.altAllowAsync.Load()
-			if !prevAlt || !c.altAllowHasSample.Load() || c.altAllowCheckedAt.IsZero() || now.Sub(c.altAllowCheckedAt) >= c.probeIntervalLocked() {
+			if !prevAlt {
+				c.altFalseStreak = 0
+			}
+			if !prevAlt || !c.altAllowHasSample.Load() || c.altAllowCheckedAt.IsZero() || now.Sub(c.altAllowCheckedAt) >= c.effectiveProbeIntervalLocked() {
 				c.triggerAsyncProbeLocked()
 			}
 		} else {
@@ -832,6 +897,7 @@ func (c *rawConsoleController) WriteWithMouseSync(chunk []byte) {
 		if c.policy == mousePolicyAuto && nextAlt && !nextExplicit && (!c.useAsyncProbeLocked() || c.altAllowHasSample.Load()) {
 			c.tracker.altScreen = false
 			c.altProbeGen++
+			c.altFalseStreak = 0
 			c.altAllowCached = false
 			c.altAllowCheckedAt = time.Time{}
 			c.altAllowAsync.Store(false)

@@ -169,3 +169,53 @@ func TestRawConsoleAsyncMouseProbeDiscardsStaleResultAfterAltExit(t *testing.T) 
 		t.Fatalf("stale probe must not enable mouseOn outside alt-screen")
 	}
 }
+
+func TestRawConsoleAsyncMouseProbeBackoffOnNonAllowlistedAltScreen(t *testing.T) {
+	var probeCount atomic.Int32
+	ctrl := &rawConsoleController{
+		isConsole:          true,
+		origIn:             uint32(0x01f7),
+		policy:             mousePolicyAuto,
+		altProbeInterval:   25 * time.Millisecond,
+		altProbeBackoffMax: 200 * time.Millisecond,
+		forceAsyncProbe:    true,
+		setModeFn:          func(uint32) {},
+		writeOutFn:         func([]byte) {},
+		allowAltMouseFn: func() bool {
+			probeCount.Add(1)
+			return false
+		},
+	}
+	defer ctrl.Restore()
+
+	// Enter a non-allowlisted alt-screen TUI and stay idle for 320ms.
+	// Without backoff (25ms flat), this would run ~12-13 probes; with backoff (25->25->50->100->200ms),
+	// it must stabilize to <= 6 probes and remain mouse-off.
+	ctrl.WriteWithMouseSync([]byte("\x1b[?1049hNON_MOUSE_TUI"))
+	time.Sleep(320 * time.Millisecond)
+
+	got := probeCount.Load()
+	if got < 2 || got > 6 {
+		t.Fatalf("expected backed-off probe count in [2..6] over 320ms, got %d", got)
+	}
+
+	ctrl.mu.Lock()
+	eff := ctrl.effectiveProbeIntervalLocked()
+	mouseOn := ctrl.mouseOn
+	ctrl.mu.Unlock()
+	if mouseOn {
+		t.Fatalf("mouseOn must remain false for non-allowlisted alt-screen")
+	}
+	if eff <= 25*time.Millisecond {
+		t.Fatalf("expected effectiveProbeIntervalLocked() to back off above 25ms, got %v", eff)
+	}
+
+	// Exiting and re-entering alt-screen resets backoff immediately for fast responsiveness.
+	ctrl.WriteWithMouseSync([]byte("\x1b[?1049l"))
+	ctrl.mu.Lock()
+	resetEff := ctrl.effectiveProbeIntervalLocked()
+	ctrl.mu.Unlock()
+	if resetEff != 25*time.Millisecond {
+		t.Fatalf("expected backoff reset to 25ms on alt-screen exit, got %v", resetEff)
+	}
+}
