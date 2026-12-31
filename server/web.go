@@ -1915,7 +1915,7 @@ const webIndexHTML = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>wt-mirror 终端</title>
 <link rel="stylesheet" href="/assets/xterm/xterm.css">
 <style>
@@ -2110,10 +2110,22 @@ const webIndexHTML = `<!DOCTYPE html>
     background: rgba(248, 113, 113, 0.22);
     border-color: #f87171;
   }
+  .toolbar button.remote-logout-btn:focus-visible,
+  .remote-dialog-actions button:focus-visible,
+  .retry-banner button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
   @media (max-width: 640px) {
     .remote-pill .rw-label { display: none; }
     .remote-pill { padding: 0 7px; }
-    .toolbar button.remote-logout-btn { min-height: 36px; padding: 4px 10px; }
+  }
+  @media (max-width: 767px) {
+    .toolbar button.remote-logout-btn { min-height: 44px; min-width: 44px; padding: 8px 12px; }
+    .remote-dialog-actions button { min-height: 44px; min-width: 44px; padding: 8px 14px; }
+    .retry-banner { flex-wrap: wrap; row-gap: 6px; padding: 8px 10px; }
+    .retry-banner .retry-text { flex: 1 1 200px; white-space: normal; overflow: visible; text-overflow: clip; line-height: 1.45; }
+    .retry-banner button { min-height: 44px; min-width: 44px; padding: 8px 12px; }
   }
   .remote-overlay {
     position: fixed; inset: 0; z-index: 95;
@@ -2404,9 +2416,9 @@ const webIndexHTML = `<!DOCTYPE html>
       <button id="btnSendLine">发送+回车</button>
     </div>
   </div>
-  <div id="remoteConfirmOverlay" class="remote-overlay hidden" role="alertdialog" aria-modal="true">
-    <div class="remote-dialog">
-      <h3>退出中转网页登录？</h3>
+  <div id="remoteConfirmOverlay" class="remote-overlay hidden" role="alertdialog" aria-modal="true" aria-labelledby="remoteConfirmTitle" aria-describedby="remoteConfirmMsg">
+    <div class="remote-dialog" tabindex="-1">
+      <h3 id="remoteConfirmTitle">退出中转网页登录？</h3>
       <p id="remoteConfirmMsg">退出将立即断开中转连接，并自动清理本浏览器上的缓存、Cookie 与本地存储。</p>
       <div class="remote-dialog-actions">
         <button type="button" id="btnRemoteConfirmCancel">取消</button>
@@ -2414,10 +2426,10 @@ const webIndexHTML = `<!DOCTYPE html>
       </div>
     </div>
   </div>
-  <div id="remoteExpiredOverlay" class="remote-overlay hidden" role="alertdialog" aria-modal="true">
-    <div class="remote-dialog" style="text-align:center">
-      <h3>中转网页登录已失效</h3>
-      <p>当前会话可能已过期、长时间无操作自动登出，或已在手机/电脑端下线。本浏览器缓存与凭证已清理。</p>
+  <div id="remoteExpiredOverlay" class="remote-overlay hidden" role="alertdialog" aria-modal="true" aria-labelledby="remoteExpiredTitle" aria-describedby="remoteExpiredDesc">
+    <div class="remote-dialog" style="text-align:center" tabindex="-1">
+      <h3 id="remoteExpiredTitle">中转网页登录已失效</h3>
+      <p id="remoteExpiredDesc">当前会话可能已过期、长时间无操作自动登出，或已在手机/电脑端下线。本浏览器缓存与凭证已清理。</p>
       <div class="remote-dialog-actions">
         <button type="button" id="btnRemoteExpiredLogin" class="primary">返回扫码登录</button>
       </div>
@@ -2587,12 +2599,25 @@ function probeRemoteWebSessionTerminal() {
   return remoteProbePromise;
 }
 
+let remoteConfirmPrevFocus = null;
+function closeRemoteConfirmDialog(restoreBtnFocus) {
+  if (remoteLogoutInFlight) return;
+  if (remoteConfirmOverlay) remoteConfirmOverlay.classList.add('hidden');
+  const prev = remoteConfirmPrevFocus;
+  remoteConfirmPrevFocus = null;
+  if (restoreBtnFocus && prev && typeof prev.focus === 'function' && prev.isConnected) {
+    prev.focus();
+  } else {
+    focusActiveTerm();
+  }
+}
+
 if (btnRemoteExpiredLogin) {
   btnRemoteExpiredLogin.onclick = () => { location.replace('/_web/login?reason=expired'); };
 }
 if (btnRemoteLogout) {
   btnRemoteLogout.onclick = () => {
-    btnRemoteLogout.blur();
+    remoteConfirmPrevFocus = btnRemoteLogout;
     if (!remoteWebSession || remoteLogoutInFlight || !remoteConfirmOverlay) return;
     if (remoteConfirmMsg) {
       remoteConfirmMsg.textContent = '退出将立即断开与「' + remoteWebSession.pcName + '」的中转连接，并自动清理本浏览器上的缓存、Cookie 与本地存储。';
@@ -2602,20 +2627,53 @@ if (btnRemoteLogout) {
   };
 }
 if (btnRemoteConfirmCancel) {
-  btnRemoteConfirmCancel.onclick = () => {
-    if (remoteLogoutInFlight) return;
-    if (remoteConfirmOverlay) remoteConfirmOverlay.classList.add('hidden');
-    focusActiveTerm();
-  };
+  btnRemoteConfirmCancel.onclick = () => closeRemoteConfirmDialog(true);
 }
 if (remoteConfirmOverlay) {
   remoteConfirmOverlay.onclick = e => {
-    if (e.target === remoteConfirmOverlay && !remoteLogoutInFlight) {
-      remoteConfirmOverlay.classList.add('hidden');
-      focusActiveTerm();
-    }
+    if (e.target === remoteConfirmOverlay) closeRemoteConfirmDialog(false);
   };
 }
+window.addEventListener('keydown', e => {
+  if (remoteExpiredOverlay && !remoteExpiredOverlay.classList.contains('hidden')) {
+    if (e.key === 'Tab' || e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (btnRemoteExpiredLogin) btnRemoteExpiredLogin.focus();
+    }
+    return;
+  }
+  if (remoteConfirmOverlay && !remoteConfirmOverlay.classList.contains('hidden')) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!remoteLogoutInFlight) closeRemoteConfirmDialog(true);
+      return;
+    }
+    if (e.key === 'Tab') {
+      const dialog = remoteConfirmOverlay.querySelector('.remote-dialog');
+      const btns = [btnRemoteConfirmCancel, btnRemoteConfirmOk].filter(b => b && !b.disabled);
+      if (btns.length === 0) {
+        e.preventDefault();
+        if (dialog) dialog.focus();
+        return;
+      }
+      const first = btns[0];
+      const last = btns[btns.length - 1];
+      if (e.shiftKey) {
+        if (document.activeElement === first || !remoteConfirmOverlay.contains(document.activeElement)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else {
+        if (document.activeElement === last || !remoteConfirmOverlay.contains(document.activeElement)) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    }
+  }
+}, true);
 if (btnRemoteConfirmOk) {
   btnRemoteConfirmOk.onclick = async () => {
     if (remoteLogoutInFlight) return;
@@ -2623,6 +2681,8 @@ if (btnRemoteConfirmOk) {
     btnRemoteConfirmOk.disabled = true;
     btnRemoteConfirmOk.textContent = '正在退出...';
     if (btnRemoteConfirmCancel) btnRemoteConfirmCancel.disabled = true;
+    const dlg = remoteConfirmOverlay ? remoteConfirmOverlay.querySelector('.remote-dialog') : null;
+    if (dlg) dlg.focus();
     try {
       const res = await remoteFetch('/_web/api/logout', {
         method: 'POST',
@@ -2815,7 +2875,7 @@ function updateRetryBanner() {
   const wasHidden = retryBanner.classList.contains('hidden');
   if (remoteOffline503 && remoteWebSession && !remoteExpired) {
     retryBanner.className = 'retry-banner counting';
-    retryText.textContent = '目标电脑「' + remoteWebSession.pcName + '」暂时离线或正在重连（登录态已保留，不会退出）';
+    retryText.textContent = '目标电脑「' + remoteWebSession.pcName + '」暂时离线或正在重连（每 5 秒自动重连 · 登录态已保留，不会退出）';
     btnRetryNow.style.display = '';
     btnRetryNow.textContent = '立即重试';
     btnRetryCancel.style.display = 'none';

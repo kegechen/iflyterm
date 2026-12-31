@@ -73,19 +73,24 @@ const webLoginPageHTML = `<!doctype html>
   }
 
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  html, body { height: 100%; }
   body {
     min-height: 100vh;
     min-height: 100dvh;
     display: flex;
     flex-direction: column;
     align-items: center;
-    justify-content: center;
     padding: 24px 16px;
     background: var(--bg-page);
     color: var(--text-primary);
     font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", system-ui, -apple-system, sans-serif;
     -webkit-font-smoothing: antialiased;
+  }
+  .page-wrap {
+    width: 100%;
+    margin: auto 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
   }
 
   :focus-visible {
@@ -335,7 +340,15 @@ const webLoginPageHTML = `<!doctype html>
     flex-shrink: 0;
     padding-left: 4px;
   }
+  .code-digits.is-word {
+    font-family: inherit;
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    color: var(--status-green-text);
+  }
   .code-bar.is-muted .code-digits { color: var(--text-muted); }
+  .code-bar.is-muted .code-digits.is-word { color: var(--status-green-text); }
 
   .timer-block {
     display: flex;
@@ -455,14 +468,18 @@ const webLoginPageHTML = `<!doctype html>
     .progress-fill { transition: none; }
   }
 
+  /* Touch & <=767px 44px minimum target size */
+  @media (max-width: 767px), (pointer: coarse) {
+    .theme-btn { width: 44px; height: 44px; }
+    .btn { min-height: 44px; }
+  }
+
   /* Mobile portrait */
   @media (max-width: 599px) {
     body { padding: 16px 12px calc(16px + env(safe-area-inset-bottom)); }
     .card { padding: 18px 16px; }
     .qr-frame { width: min(56vw, 200px); height: min(56vw, 200px); }
     .qr-frame canvas { width: 100%; height: 100%; }
-    .theme-btn { width: 44px; height: 44px; }
-    .btn { min-height: 44px; }
   }
 
   /* Mobile / short-window landscape: auto 2-column layout so QR & confirm code fit on one screen */
@@ -479,11 +496,16 @@ const webLoginPageHTML = `<!doctype html>
     }
     .qr-frame { width: 172px; height: 172px; padding: 12px; }
     .qr-frame canvas { width: 148px; height: 148px; }
+    .qr-overlay { padding: 10px; gap: 6px; }
+    .overlay-badge { width: 32px; height: 32px; }
+    .overlay-badge svg { width: 18px; height: 18px; }
+    .overlay-text { font-size: 12.5px; }
     .card-footer { margin-top: 10px; padding-top: 8px; }
   }
 </style>
 </head>
 <body>
+  <div class="page-wrap">
   <div class="reason-banner" id="reasonBanner" role="status"></div>
 
   <main class="card">
@@ -554,6 +576,7 @@ const webLoginPageHTML = `<!doctype html>
       <div class="custom-hint" id="customGwHint">自建中转需在手机端该主机设置中关联此域名方可扫码</div>
     </footer>
   </main>
+  </div>
 
 <script>
 (function(){
@@ -846,15 +869,22 @@ const webLoginPageHTML = `<!doctype html>
     }, ms + 20);
   }
 
-  function startRateLimitCooldown(sec) {
+  function clearRefreshCooldown() {
+    refreshBlockedUntil = 0;
+    if (!cooldownTimer) $('btnRefresh').disabled = false;
+  }
+
+  function startRateLimitCooldown(sec, isBusy) {
     if (cooldownTimer) clearInterval(cooldownTimer);
-    let left = Math.max(5, sec || 15);
+    let left = Math.max(5, Math.min(120, Math.ceil(Number(sec) || 15)));
     const btn = $('btnRefresh');
     const ovBtn = $('btnOverlayAction');
+    const prefix = isBusy ? '服务繁忙，请 ' : '刷新过于频繁，请 ';
     const tick = () => {
       if (left <= 0) {
         clearInterval(cooldownTimer);
         cooldownTimer = null;
+        refreshBlockedUntil = 0;
         btn.disabled = false;
         ovBtn.disabled = false;
         ovBtn.textContent = '刷新二维码';
@@ -864,7 +894,7 @@ const webLoginPageHTML = `<!doctype html>
       btn.disabled = true;
       ovBtn.disabled = true;
       ovBtn.textContent = left + 's 后重试';
-      setStatus('刷新过于频繁，请 ' + left + 's 后重试', 'warn');
+      setStatus(prefix + left + 's 后重试', 'warn');
       left--;
     };
     tick();
@@ -872,9 +902,11 @@ const webLoginPageHTML = `<!doctype html>
   }
 
   async function doExchange(lid) {
+    $('btnRefresh').disabled = true;
     setStatus('授权成功，正在安全接入目标电脑...', 'ok');
     $('codeBar').className = 'code-bar is-muted';
-    $('confirmCode').textContent = '✓';
+    $('confirmCode').className = 'code-digits is-word';
+    $('confirmCode').textContent = '已验证';
     setOverlay({ scanned: true, tone: 'green', icon: ICON_CHECK, msg: '验证通过，正在接入...' });
     try {
       const resp = await fetch('/_web/api/login/exchange', {
@@ -885,13 +917,18 @@ const webLoginPageHTML = `<!doctype html>
       });
       if (!resp.ok) {
         setStatus('登录换票失败，请刷新二维码重试', 'err');
+        $('confirmCode').className = 'code-digits';
         $('confirmCode').textContent = '--';
+        clearRefreshCooldown();
         setOverlay({ tone: 'red', icon: ICON_ERR, msg: '登录换票失败', btnText: '刷新二维码' });
         return;
       }
       window.location.replace('/');
     } catch (_) {
       setStatus('网络连接中断，恢复后点击重试', 'err');
+      $('confirmCode').className = 'code-digits';
+      $('confirmCode').textContent = '--';
+      clearRefreshCooldown();
       setOverlay({ tone: 'red', icon: ICON_ERR, msg: '网络连接中断', btnText: '重试' });
     }
   }
@@ -907,6 +944,7 @@ const webLoginPageHTML = `<!doctype html>
     $('qrFrame').className = 'qr-frame is-loading';
     setOverlay(null);
     $('codeBar').className = 'code-bar is-muted';
+    $('confirmCode').className = 'code-digits';
     $('confirmCode').textContent = '--';
     $('progressFill').style.width = '100%';
     $('progressFill').classList.remove('warn');
@@ -923,12 +961,23 @@ const webLoginPageHTML = `<!doctype html>
       try { data = await resp.json(); } catch (_) {}
 
       if (resp.status === 429) {
+        const raRaw = resp.headers ? resp.headers.get('Retry-After') : '';
+        const raNum = parseInt(raRaw || '', 10);
+        const waitSec = (Number.isFinite(raNum) && raNum > 0) ? raNum : 15;
+        const isBusy = data && data.code === 'busy';
         $('qrFrame').className = 'qr-frame is-dim';
-        setOverlay({ tone: 'amber', icon: ICON_WARN, msg: '请求过于频繁', btnText: '15s 后重试', btnDisabled: true });
-        startRateLimitCooldown(15);
+        setOverlay({
+          tone: 'amber',
+          icon: ICON_WARN,
+          msg: isBusy ? '服务繁忙' : '请求过于频繁',
+          btnText: waitSec + 's 后重试',
+          btnDisabled: true
+        });
+        startRateLimitCooldown(waitSec, isBusy);
         return;
       }
       if (!resp.ok || !data.ok) {
+        clearRefreshCooldown();
         $('qrFrame').className = 'qr-frame is-dim';
         setStatus('无法初始化登录（' + (data.code || resp.status) + '）', 'err');
         setOverlay({ tone: 'red', icon: ICON_ERR, msg: '初始化失败', btnText: '重试' });
@@ -1010,6 +1059,7 @@ const webLoginPageHTML = `<!doctype html>
         }
       };
     } catch (_) {
+      clearRefreshCooldown();
       $('qrFrame').className = 'qr-frame is-dim';
       setStatus('网络连接中断，恢复后点击重试', 'err');
       setOverlay({ tone: 'red', icon: ICON_ERR, msg: '网络连接中断', btnText: '重试' });

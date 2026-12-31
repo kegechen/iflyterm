@@ -10222,7 +10222,7 @@ btnGlobalMore.onclick = () => {
     ? '（急停生效中）'
     : (store.fed.hosts.length > 0 ? ('（' + store.fed.hosts.length + ' 台已配对）') : '');
   const fedItemHtml = remoteWebState.active
-    ? '<button type="button" class="popover-item" data-pop="fed-hub"><span>跨主机协同与互信' + escapeHtml(fedSub) + '</span><span class="popover-sub-hint">策略修改' + escapeHtml(REMOTE_WEB_RESTRICTED_HINT) + '</span></button>'
+    ? '<button type="button" class="popover-item has-sub-hint" data-pop="fed-hub"><span>跨主机协同与互信' + escapeHtml(fedSub) + '</span><span class="popover-sub-hint">策略修改' + escapeHtml(REMOTE_WEB_RESTRICTED_HINT) + '</span></button>'
     : '<button type="button" class="popover-item" data-pop="fed-hub">跨主机协同与互信' + escapeHtml(fedSub) + '</button>';
   const remoteLogoutHtml = remoteWebState.active
     ? '<div class="popover-sep"></div>'
@@ -12343,6 +12343,30 @@ btnSearchClose.onclick = () => closeInChatSearch();
 // Keyboard shortcuts (strictly isolated: NEVER hijack Ctrl+K/B/F/J when focus is inside xterm!)
 window.addEventListener('keydown', e => {
   if (e.isComposing || e.keyCode === 229) return;
+  if (remoteWebState.expired401) {
+    const goBtn = $('btnRemoteBackToLogin');
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      if (goBtn) goBtn.focus();
+      return;
+    }
+    if (e.key === 'Escape' || e.ctrlKey || e.metaKey || e.altKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (goBtn && remoteExpiredRoot && !remoteExpiredRoot.contains(document.activeElement)) {
+        goBtn.focus();
+      }
+      return;
+    }
+    return;
+  }
+  if (remoteWebState.logoutInFlight) {
+    if (e.key === 'Escape' || e.key === 'Tab' || e.ctrlKey || e.metaKey || e.altKey) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    return;
+  }
   if (lightboxState.open) {
     if (e.key === 'Escape') { e.preventDefault(); closeLightbox(); return; }
     if (e.key === 'Tab' && !lightboxRoot.contains(document.activeElement)) {
@@ -12640,7 +12664,7 @@ function handleRemoteWebExpired() {
     return;
   }
   remoteExpiredRoot.innerHTML = ''
-    + '<div class="remote-expired-card" role="alertdialog" aria-modal="true" aria-labelledby="remoteExpiredTitle" aria-describedby="remoteExpiredDesc">'
+    + '<div class="remote-expired-card" role="alertdialog" aria-modal="true" aria-labelledby="remoteExpiredTitle" aria-describedby="remoteExpiredDesc" tabindex="-1">'
       + '<div class="remote-expired-icon">' + REMOTE_WEB_SVG_ICONS.expiredLock + '</div>'
       + '<h2 class="remote-expired-title" id="remoteExpiredTitle">中转网页登录已失效</h2>'
       + '<p class="remote-expired-desc" id="remoteExpiredDesc">当前会话可能已过期、长时间无操作自动登出，或已在手机/电脑端下线。本浏览器缓存与凭证已清理。</p>'
@@ -12692,6 +12716,28 @@ function triggerRemoteWebLogout() {
       e.preventDefault();
       e.stopPropagation();
       dismissIfIdle();
+      return;
+    }
+    if (e.key === 'Tab') {
+      const focusables = dialog ? getFocusableElements(dialog) : [];
+      if (focusables.length === 0) {
+        e.preventDefault();
+        if (dialog) dialog.focus();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey) {
+        if (document.activeElement === first || !dialog.contains(document.activeElement)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else {
+        if (document.activeElement === last || !dialog.contains(document.activeElement)) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
     }
   };
   confirmRoot.addEventListener('keydown', confirmTrapHandler);
@@ -12704,6 +12750,7 @@ function triggerRemoteWebLogout() {
       btnOk.textContent = '正在退出...';
       if (btnCancel) btnCancel.disabled = true;
       if (btnClose) btnClose.disabled = true;
+      if (dialog) dialog.focus();
       try {
         await logoutRemoteWebSession();
         haltRemoteWebAllBackgroundWork();
@@ -12733,6 +12780,8 @@ if (btnRemoteWebBadge) {
     e.stopPropagation();
     if (!remoteWebState.active || !remoteWebState.session) return;
     openPopover(btnRemoteWebBadge, buildRemoteWebPopoverHtml(remoteWebState.session, escapeHtml), {
+      align: 'left',
+      returnFocusEl: btnRemoteWebBadge,
       menuClass: 'remote-web-popover-menu'
     });
   };

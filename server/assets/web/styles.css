@@ -167,6 +167,10 @@ html, body {
   overflow: hidden;
   -webkit-font-smoothing: antialiased;
 }
+body {
+  display: flex;
+  flex-direction: column;
+}
 
 /* Global Keyboard Accessibility Focus Ring (P0-4) */
 button:focus-visible,
@@ -196,8 +200,8 @@ select:focus-visible {
 /* App Shell */
 .app-shell {
   display: flex;
-  height: 100%;
-  height: 100dvh;
+  flex: 1 1 0;
+  min-height: 0;
   width: 100%;
   overflow: hidden;
 }
@@ -8006,18 +8010,39 @@ span.alias-pill:active { transform: none; }
   font-size: 11.5px;
   color: var(--text-secondary);
 }
+.popover-item:has(.popover-sub-hint),
+.popover-item.has-sub-hint,
+.popover-item.is-restricted-disabled {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
 .popover-item.is-restricted-disabled,
-.btn-secondary.is-restricted-disabled {
-  opacity: 0.62;
+.btn-secondary.is-restricted-disabled,
+.btn-secondary.is-restricted-disabled:disabled {
+  opacity: 1;
+  color: var(--text-secondary);
   cursor: not-allowed;
+}
+.popover-item.is-restricted-disabled {
+  background: transparent;
+}
+.popover-item.is-restricted-disabled:hover {
+  background: transparent;
+}
+.btn-secondary.is-restricted-disabled,
+.btn-secondary.is-restricted-disabled:disabled {
+  background: var(--bg-card-tool);
+  border-color: var(--border-subtle);
 }
 .popover-sub-hint {
   display: block;
-  margin-left: auto;
-  padding-left: 8px;
-  font-size: 10.5px;
+  margin-left: 0;
+  padding-left: 0;
+  font-size: 11px;
+  line-height: 1.35;
   color: var(--text-muted);
-  white-space: nowrap;
+  white-space: normal;
 }
 
 /* 503 PC Offline Non-Blocking Amber Banner (never logs out, never clears draft) */
@@ -8137,6 +8162,18 @@ span.alias-pill:active { transform: none; }
 }
 
 @media (max-width: 767px) {
+  .remote-web-badge {
+    position: relative;
+  }
+  .remote-web-badge::after {
+    content: "";
+    position: absolute;
+    left: -6px;
+    right: -6px;
+    top: -12px;
+    bottom: -12px;
+  }
+  .confirm-card .modal-foot button,
   .remote-web-logout-btn,
   .remote-offline-retry-btn,
   .remote-expired-btn {

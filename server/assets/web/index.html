@@ -19,6 +19,8 @@
 <link rel="modulepreload" href="/assets/web/share.js">
 </head>
 <body>
+<!-- 中转网页 503 目标电脑离线/重连非阻断顶栏横幅（全视图可见，本地模式 hidden 占 0px） -->
+<div class="remote-offline-banner hidden" id="remoteOfflineBanner" role="status" aria-live="polite"></div>
 <div class="app-shell" id="appShell">
   <!-- 左侧边栏：会话列表 -->
   <aside class="sidebar" id="sidebar" aria-label="会话列表">
@@ -112,9 +114,6 @@
         </button>
       </div>
     </header>
-
-    <!-- 中转网页 503 目标电脑离线/重连非阻断横幅 -->
-    <div class="remote-offline-banner hidden" id="remoteOfflineBanner" role="status" aria-live="polite"></div>
 
     <!-- 会话内搜索条 -->
     <div class="chat-search-bar hidden" id="chatSearchBar">
