@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -147,78 +148,288 @@ type cachedMeta struct {
 	summary        AgyConversationSummary
 }
 
+const (
+	headerFingerprintLen      = 256
+	tailFingerprintLen        = 64
+	maxAgyTranscriptLineBytes = 8 * 1024 * 1024
+	maxTranscriptCacheEntries = 24
+)
+
+type fileHeaderFingerprint struct {
+	data [headerFingerprintLen]byte
+	n    int
+}
+
+type fileTailFingerprint struct {
+	data [tailFingerprintLen]byte
+	n    int
+}
+
+func readHeaderFingerprint(f *os.File) (fileHeaderFingerprint, error) {
+	return readHeaderFingerprintUpTo(f, headerFingerprintLen)
+}
+
+func readHeaderFingerprintUpTo(f *os.File, limit int64) (fileHeaderFingerprint, error) {
+	var fp fileHeaderFingerprint
+	if limit <= 0 {
+		return fp, nil
+	}
+	want := headerFingerprintLen
+	if limit < int64(want) {
+		want = int(limit)
+	}
+	n, err := f.ReadAt(fp.data[:want], 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return fp, err
+	}
+	fp.n = n
+	return fp, nil
+}
+
+func headerFingerprintMatches(prev, cur fileHeaderFingerprint) bool {
+	return prev.n > 0 && cur.n >= prev.n && bytes.Equal(prev.data[:prev.n], cur.data[:prev.n])
+}
+
+func readTailFingerprintAt(f *os.File, endOffset int64) (fileTailFingerprint, error) {
+	var fp fileTailFingerprint
+	if endOffset <= 0 {
+		return fp, nil
+	}
+	start := endOffset - tailFingerprintLen
+	want := tailFingerprintLen
+	if start < 0 {
+		want = int(endOffset)
+		start = 0
+	}
+	n, err := f.ReadAt(fp.data[:want], start)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return fp, err
+	}
+	fp.n = n
+	return fp, nil
+}
+
+func tailFingerprintMatchesAt(f *os.File, endOffset int64, prev fileTailFingerprint) bool {
+	if prev.n == 0 || endOffset <= 0 {
+		return false
+	}
+	cur, err := readTailFingerprintAt(f, endOffset)
+	if err != nil {
+		return false
+	}
+	return cur.n == prev.n && bytes.Equal(cur.data[:prev.n], prev.data[:prev.n])
+}
+
+// readBoundedLine reads one line from r, reporting exact raw bytes consumed and whether
+// the line ended with '\n'. Oversized lines (> maxBytes) are drained up to '\n' or EOF
+// without retaining them in memory.
+func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, int64, bool, bool, error) {
+	var buf []byte
+	var rawBytes int64
+	tooLong := false
+	for {
+		frag, err := r.ReadSlice('\n')
+		rawBytes += int64(len(frag))
+		if !tooLong && len(frag) > 0 {
+			if len(buf)+len(frag) > maxBytes {
+				tooLong = true
+				buf = nil
+			} else {
+				buf = append(buf, frag...)
+			}
+		}
+		if err == nil {
+			return buf, rawBytes, true, tooLong, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			return buf, rawBytes, false, tooLong, io.EOF
+		}
+		return buf, rawBytes, false, tooLong, err
+	}
+}
+
+type sfCall[T any] struct {
+	wg       sync.WaitGroup
+	val      T
+	err      error
+	panicked bool
+	panicVal any
+}
+
+// convSingleflight deduplicates concurrent in-flight parses for the same conversation ID.
+// Its zero value is ready to use.
+type convSingleflight[T any] struct {
+	mu sync.Mutex
+	m  map[string]*sfCall[T]
+}
+
+func (g *convSingleflight[T]) Do(key string, fn func() (T, error)) (T, error) {
+	g.mu.Lock()
+	if g.m == nil {
+		g.m = make(map[string]*sfCall[T])
+	}
+	if c, ok := g.m[key]; ok {
+		g.mu.Unlock()
+		c.wg.Wait()
+		if c.panicked {
+			var zero T
+			return zero, fmt.Errorf("singleflight call panicked: %v", c.panicVal)
+		}
+		return c.val, c.err
+	}
+	c := new(sfCall[T])
+	c.wg.Add(1)
+	g.m[key] = c
+	g.mu.Unlock()
+
+	normalReturn := false
+	defer func() {
+		if !normalReturn {
+			c.panicked = true
+			c.panicVal = recover()
+			g.mu.Lock()
+			delete(g.m, key)
+			g.mu.Unlock()
+			c.wg.Done()
+			panic(c.panicVal)
+		}
+		g.mu.Lock()
+		delete(g.m, key)
+		g.mu.Unlock()
+		c.wg.Done()
+	}()
+
+	c.val, c.err = fn()
+	normalReturn = true
+	return c.val, c.err
+}
+
+// nextMonotonicUnixNano returns a real UnixNano timestamp that strictly increases across
+// calls even under coarse OS timer resolution (e.g. Windows tight loops).
+func nextMonotonicUnixNano(clock *atomic.Int64) int64 {
+	now := time.Now().UnixNano()
+	for {
+		prev := clock.Load()
+		next := now
+		if next <= prev {
+			next = prev + 1
+		}
+		if clock.CompareAndSwap(prev, next) {
+			return next
+		}
+	}
+}
+
 type cachedTranscript struct {
-	size           int64
-	modNano        int64
-	fullSize       int64
-	fullModNano    int64
-	hasRunningTool bool
-	items          []AgyChatItem
-	runState       string
-	stateReason    string
-	stateSeq       int
-	lastSeq        int
-	title          string
-	accessed       time.Time
+	size                  int64
+	modNano               int64
+	fullSize              int64
+	fullModNano           int64
+	hasRunningTool        bool
+	items                 []AgyChatItem
+	runState              string
+	rawRunState           string
+	stateReason           string
+	stateSeq              int
+	lastSeq               int
+	title                 string
+	accessed              time.Time
+	accessedUnixNano      *atomic.Int64
+	byteOffset            int64
+	lineNo                int
+	headerFingerprint     fileHeaderFingerprint
+	tailFingerprint       fileTailFingerprint
+	pendingToolIdx        int
+	pendingToolSlot       int
+	isSubagentMode        bool
+	firstStepSeen         bool
+	fullByteOffset        int64
+	fullLineNo            int
+	fullHeaderFingerprint fileHeaderFingerprint
+	fullTailFingerprint   fileTailFingerprint
+	pendingTruncatedRefs  []truncatedStepRef
+	hadHydratedItems      bool
+}
+
+func (c cachedTranscript) effectiveAccessedNano() int64 {
+	var ts int64
+	if c.accessedUnixNano != nil {
+		ts = c.accessedUnixNano.Load()
+	}
+	if !c.accessed.IsZero() {
+		if a := c.accessed.UnixNano(); a > ts {
+			ts = a
+		}
+	}
+	return ts
 }
 
 type agyManager struct {
-	mu                 sync.RWMutex
-	persistMu          sync.Mutex
-	telemetry          *telemetryStore
-	diag               *diagHub
-	teams              *agyTeamTracker
-	authPrompts        *authPromptManager
-	peerState          *peerCollabStore
-	titleGen           *titleSummarizer
-	dismissed          *dismissedStateStore
-	queues             *agyQueueStore
-	drafts             *agyDraftStore
-	roles              *agyRoleStore
-	aliases            *agyAliasStore
-	sessionMeta        *agySessionMetaStore
-	astudio            *astudioManager
-	retryExhaustedByWT map[uint32]bool
-	retrySyncAtByWT    map[uint32]time.Time
-	bindingsByWT       map[uint32]agyBinding        // wt_pid -> binding
-	liveAgentByWT      map[uint32]detectedAgentProc // wt_pid -> cached live agent child process
-	liveAgentSeenPIDs  map[uint32]bool              // live session PIDs covered by liveAgentByWT
-	liveAgentAt        time.Time                    // timestamp of liveAgentByWT snapshot
-	liveTitleByWT      map[uint32]string            // wt_pid -> latest live OSC title
-	liveTitleAtByWT    map[uint32]time.Time         // wt_pid -> timestamp of liveTitleByWT entry
-	customTitles       map[string]string            // convID -> custom or auto-refreshed title
-	cmdCache           map[uint32]string            // agy_pid -> cmdline
-	cmdArgsCache       map[uint32]cachedProcArgs    // agy_pid -> parsed argv + lossless flag
-	cmdCacheAt         time.Time
-	lastFreshScanAt    map[uint32]time.Time
-	lastInputAt        map[uint32]time.Time
-	pendingLaunch      map[uint32]chan struct{}
-	metaCache          map[string]cachedMeta
-	transcriptCache    map[string]cachedTranscript
-	subscribers        map[chan struct{}]struct{}
-	onTabCleared       func(uint32)
+	mu                   sync.RWMutex
+	persistMu            sync.Mutex
+	telemetry            *telemetryStore
+	diag                 *diagHub
+	teams                *agyTeamTracker
+	authPrompts          *authPromptManager
+	peerState            *peerCollabStore
+	titleGen             *titleSummarizer
+	dismissed            *dismissedStateStore
+	queues               *agyQueueStore
+	drafts               *agyDraftStore
+	roles                *agyRoleStore
+	aliases              *agyAliasStore
+	sessionMeta          *agySessionMetaStore
+	astudio              *astudioManager
+	retryExhaustedByWT   map[uint32]bool
+	retrySyncAtByWT      map[uint32]time.Time
+	retryRefreshInFlight map[uint32]bool
+	retryEpochByWT       map[uint32]uint64
+	bindingsByWT         map[uint32]agyBinding        // wt_pid -> binding
+	liveAgentByWT        map[uint32]detectedAgentProc // wt_pid -> cached live agent child process
+	liveAgentSeenPIDs    map[uint32]bool              // live session PIDs covered by liveAgentByWT
+	liveAgentAt          time.Time                    // timestamp of liveAgentByWT snapshot
+	liveTitleByWT        map[uint32]string            // wt_pid -> latest live OSC title
+	liveTitleAtByWT      map[uint32]time.Time         // wt_pid -> timestamp of liveTitleByWT entry
+	customTitles         map[string]string            // convID -> custom or auto-refreshed title
+	cmdCache             map[uint32]string            // agy_pid -> cmdline
+	cmdArgsCache         map[uint32]cachedProcArgs    // agy_pid -> parsed argv + lossless flag
+	cmdCacheAt           time.Time
+	lastFreshScanAt      map[uint32]time.Time
+	lastInputAt          map[uint32]time.Time
+	pendingLaunch        map[uint32]chan struct{}
+	metaCache            map[string]cachedMeta
+	transcriptCache      map[string]cachedTranscript
+	transcriptLRUClock   atomic.Int64
+	transcriptSF         convSingleflight[cachedTranscript]
+	subscribers          map[chan struct{}]struct{}
+	onTabCleared         func(uint32)
 }
 
 func newAgyManager() *agyManager {
 	m := &agyManager{
-		teams:              newAgyTeamTracker(),
-		dismissed:          newDismissedStateStore(maxDismissedStateKeys),
-		retryExhaustedByWT: make(map[uint32]bool),
-		retrySyncAtByWT:    make(map[uint32]time.Time),
-		bindingsByWT:       make(map[uint32]agyBinding),
-		liveAgentByWT:      make(map[uint32]detectedAgentProc),
-		liveAgentSeenPIDs:  make(map[uint32]bool),
-		liveTitleByWT:      make(map[uint32]string),
-		liveTitleAtByWT:    make(map[uint32]time.Time),
-		customTitles:       make(map[string]string),
-		cmdCache:           make(map[uint32]string),
-		cmdArgsCache:       make(map[uint32]cachedProcArgs),
-		lastFreshScanAt:    make(map[uint32]time.Time),
-		lastInputAt:        make(map[uint32]time.Time),
-		pendingLaunch:      make(map[uint32]chan struct{}),
-		metaCache:          make(map[string]cachedMeta),
-		transcriptCache:    make(map[string]cachedTranscript),
-		subscribers:        make(map[chan struct{}]struct{}),
+		teams:                newAgyTeamTracker(),
+		dismissed:            newDismissedStateStore(maxDismissedStateKeys),
+		retryExhaustedByWT:   make(map[uint32]bool),
+		retrySyncAtByWT:      make(map[uint32]time.Time),
+		retryRefreshInFlight: make(map[uint32]bool),
+		retryEpochByWT:       make(map[uint32]uint64),
+		bindingsByWT:         make(map[uint32]agyBinding),
+		liveAgentByWT:        make(map[uint32]detectedAgentProc),
+		liveAgentSeenPIDs:    make(map[uint32]bool),
+		liveTitleByWT:        make(map[uint32]string),
+		liveTitleAtByWT:      make(map[uint32]time.Time),
+		customTitles:         make(map[string]string),
+		cmdCache:             make(map[uint32]string),
+		cmdArgsCache:         make(map[uint32]cachedProcArgs),
+		lastFreshScanAt:      make(map[uint32]time.Time),
+		lastInputAt:          make(map[uint32]time.Time),
+		pendingLaunch:        make(map[uint32]chan struct{}),
+		metaCache:            make(map[string]cachedMeta),
+		transcriptCache:      make(map[string]cachedTranscript),
+		subscribers:          make(map[chan struct{}]struct{}),
 	}
 	m.authPrompts = newAuthPromptManager(m.notify)
 	m.peerState = newPeerCollabStore("")
@@ -329,9 +540,37 @@ func (m *agyManager) syncAutoRetryStates(liveSessions []liveSession) {
 		nextAt[ls.Info.PID] = now
 	}
 	m.mu.Lock()
+	if m.retryEpochByWT == nil {
+		m.retryEpochByWT = make(map[uint32]uint64)
+	}
+	bumped := make(map[uint32]struct{}, len(liveSessions)+len(m.retrySyncAtByWT)+len(m.retryRefreshInFlight))
+	for pid := range m.retryExhaustedByWT {
+		bumped[pid] = struct{}{}
+	}
+	for pid := range m.retrySyncAtByWT {
+		bumped[pid] = struct{}{}
+	}
+	for pid := range m.retryRefreshInFlight {
+		bumped[pid] = struct{}{}
+	}
+	for _, ls := range liveSessions {
+		bumped[ls.Info.PID] = struct{}{}
+	}
+	for pid := range bumped {
+		m.retryEpochByWT[pid]++
+	}
 	m.retryExhaustedByWT = next
 	m.retrySyncAtByWT = nextAt
 	m.mu.Unlock()
+}
+
+func (m *agyManager) clearRetryStateLocked(wtPID uint32) {
+	delete(m.retryExhaustedByWT, wtPID)
+	delete(m.retrySyncAtByWT, wtPID)
+	if m.retryEpochByWT == nil {
+		m.retryEpochByWT = make(map[uint32]uint64)
+	}
+	m.retryEpochByWT[wtPID]++
 }
 
 func (m *agyManager) setRetryExhausted(wtPID uint32, exhausted bool) {
@@ -346,12 +585,16 @@ func (m *agyManager) setRetryExhausted(wtPID uint32, exhausted bool) {
 	if m.retrySyncAtByWT == nil {
 		m.retrySyncAtByWT = make(map[uint32]time.Time)
 	}
+	if m.retryEpochByWT == nil {
+		m.retryEpochByWT = make(map[uint32]uint64)
+	}
 	if exhausted {
 		m.retryExhaustedByWT[wtPID] = true
 	} else {
 		delete(m.retryExhaustedByWT, wtPID)
 	}
 	m.retrySyncAtByWT[wtPID] = now
+	m.retryEpochByWT[wtPID]++
 	m.mu.Unlock()
 }
 
@@ -372,39 +615,127 @@ func loadSessionFileByPID(wtPID uint32) (SessionFile, bool) {
 }
 
 func (m *agyManager) refreshAutoRetryForPID(wtPID uint32) {
+	m.refreshAutoRetryForPIDWithProbe(wtPID, querySessionInfoForRetryFn, false, 0)
+}
+
+func (m *agyManager) refreshAutoRetryForPIDWithProbe(
+	wtPID uint32,
+	probeFn func(SessionFile) (SessionInfo, error),
+	checkEpoch bool,
+	expectedEpoch uint64,
+) bool {
 	if m == nil || wtPID == 0 {
-		return
+		return false
 	}
 	now := time.Now()
 	sf, ok := loadSessionFileByPID(wtPID)
 	if !ok || strings.TrimSpace(sf.Addr) == "" {
 		m.mu.Lock()
-		if m.retrySyncAtByWT == nil {
-			m.retrySyncAtByWT = make(map[uint32]time.Time)
+		if !checkEpoch || m.retryEpochByWT[wtPID] == expectedEpoch {
+			if m.retrySyncAtByWT == nil {
+				m.retrySyncAtByWT = make(map[uint32]time.Time)
+			}
+			m.retrySyncAtByWT[wtPID] = now
+			if !checkEpoch {
+				if m.retryEpochByWT == nil {
+					m.retryEpochByWT = make(map[uint32]uint64)
+				}
+				m.retryEpochByWT[wtPID]++
+			}
 		}
-		m.retrySyncAtByWT[wtPID] = now
 		m.mu.Unlock()
-		return
+		return false
 	}
-	info, err := querySessionInfoForRetryFn(sf)
+	info, err := probeFn(sf)
 	if err != nil {
 		m.mu.Lock()
-		if m.retrySyncAtByWT == nil {
-			m.retrySyncAtByWT = make(map[uint32]time.Time)
+		if !checkEpoch || m.retryEpochByWT[wtPID] == expectedEpoch {
+			if m.retrySyncAtByWT == nil {
+				m.retrySyncAtByWT = make(map[uint32]time.Time)
+			}
+			m.retrySyncAtByWT[wtPID] = now
+			if !checkEpoch {
+				if m.retryEpochByWT == nil {
+					m.retryEpochByWT = make(map[uint32]uint64)
+				}
+				m.retryEpochByWT[wtPID]++
+			}
 		}
-		m.retrySyncAtByWT[wtPID] = now
 		m.mu.Unlock()
-		return
+		return false
 	}
 	ar := info.AutoRetry
 	if ar == nil && !info.AutoRetryCapable {
 		ar = getLegacyRetryState(wtPID)
 	}
 	ex := ar != nil && ar.Status == "exhausted"
-	m.setRetryExhausted(wtPID, ex)
+
+	m.mu.Lock()
+	if checkEpoch && m.retryEpochByWT[wtPID] != expectedEpoch {
+		m.mu.Unlock()
+		return false
+	}
+	if m.retryExhaustedByWT == nil {
+		m.retryExhaustedByWT = make(map[uint32]bool)
+	}
+	if m.retrySyncAtByWT == nil {
+		m.retrySyncAtByWT = make(map[uint32]time.Time)
+	}
+	prevEx := m.retryExhaustedByWT[wtPID]
+	if ex {
+		m.retryExhaustedByWT[wtPID] = true
+	} else {
+		delete(m.retryExhaustedByWT, wtPID)
+	}
+	m.retrySyncAtByWT[wtPID] = time.Now()
+	if !checkEpoch {
+		if m.retryEpochByWT == nil {
+			m.retryEpochByWT = make(map[uint32]uint64)
+		}
+		m.retryEpochByWT[wtPID]++
+	}
+	m.mu.Unlock()
+	return prevEx != ex
+}
+
+func (m *agyManager) triggerAsyncRetryRefresh(wtPID uint32) {
+	if m == nil || wtPID == 0 {
+		return
+	}
+	m.mu.Lock()
+	if m.retryRefreshInFlight == nil {
+		m.retryRefreshInFlight = make(map[uint32]bool)
+	}
+	if m.retryRefreshInFlight[wtPID] {
+		m.mu.Unlock()
+		return
+	}
+	m.retryRefreshInFlight[wtPID] = true
+	epoch := m.retryEpochByWT[wtPID]
+	m.mu.Unlock()
+
+	probeFn := querySessionInfoForRetryFn
+	go func() {
+		defer func() {
+			m.mu.Lock()
+			delete(m.retryRefreshInFlight, wtPID)
+			m.mu.Unlock()
+		}()
+		if m.refreshAutoRetryForPIDWithProbe(wtPID, probeFn, true, epoch) {
+			m.notify()
+		}
+	}()
 }
 
 func (m *agyManager) isRetryExhausted(wtPID uint32) bool {
+	return m.isRetryExhaustedMode(wtPID, false)
+}
+
+func (m *agyManager) isRetryExhaustedNonBlocking(wtPID uint32) bool {
+	return m.isRetryExhaustedMode(wtPID, true)
+}
+
+func (m *agyManager) isRetryExhaustedMode(wtPID uint32, nonBlocking bool) bool {
 	if m == nil || wtPID == 0 {
 		return false
 	}
@@ -417,6 +748,10 @@ func (m *agyManager) isRetryExhausted(wtPID uint32) bool {
 	m.mu.RUnlock()
 
 	if lastSync.IsZero() || time.Since(lastSync) > retryStateSyncTTL {
+		if nonBlocking {
+			m.triggerAsyncRetryRefresh(wtPID)
+			return ex
+		}
 		m.refreshAutoRetryForPID(wtPID)
 		m.mu.RLock()
 		ex = m.retryExhaustedByWT[wtPID]
@@ -480,11 +815,71 @@ func (m *agyManager) resolveUnifiedSessionStateWithSize(
 	runningSubagents int,
 	waitingTimers int,
 ) sessionStateView {
+	return m.resolveUnifiedSessionStateInternal(
+		convID, wtPID, transcriptState, transcriptReason, stateSeq, curFileSize,
+		hookState, hookReason, liveTitle, runningTasks, runningSubagents, waitingTimers, false,
+	)
+}
+
+func (m *agyManager) resolveUnifiedSessionStateNonBlocking(
+	convID string,
+	wtPID uint32,
+	transcriptState string,
+	transcriptReason string,
+	stateSeq int,
+	hookState string,
+	hookReason string,
+	liveTitle string,
+	runningTasks int,
+	runningSubagents int,
+	waitingTimers int,
+) sessionStateView {
+	return m.resolveUnifiedSessionStateInternal(
+		convID, wtPID, transcriptState, transcriptReason, stateSeq, 0,
+		hookState, hookReason, liveTitle, runningTasks, runningSubagents, waitingTimers, true,
+	)
+}
+
+func (m *agyManager) resolveUnifiedSessionStateWithSizeNonBlocking(
+	convID string,
+	wtPID uint32,
+	transcriptState string,
+	transcriptReason string,
+	stateSeq int,
+	curFileSize int64,
+	hookState string,
+	hookReason string,
+	liveTitle string,
+	runningTasks int,
+	runningSubagents int,
+	waitingTimers int,
+) sessionStateView {
+	return m.resolveUnifiedSessionStateInternal(
+		convID, wtPID, transcriptState, transcriptReason, stateSeq, curFileSize,
+		hookState, hookReason, liveTitle, runningTasks, runningSubagents, waitingTimers, true,
+	)
+}
+
+func (m *agyManager) resolveUnifiedSessionStateInternal(
+	convID string,
+	wtPID uint32,
+	transcriptState string,
+	transcriptReason string,
+	stateSeq int,
+	curFileSize int64,
+	hookState string,
+	hookReason string,
+	liveTitle string,
+	runningTasks int,
+	runningSubagents int,
+	waitingTimers int,
+	nonBlockingRetry bool,
+) sessionStateView {
 	var authP *PendingAuthPrompt
 	if m != nil && m.authPrompts != nil && wtPID != 0 {
 		authP = m.authPrompts.GetForWT(wtPID)
 	}
-	retryEx := m.isRetryExhausted(wtPID)
+	retryEx := m.isRetryExhaustedMode(wtPID, nonBlockingRetry)
 	dismissed := false
 	if m != nil && m.dismissed != nil {
 		dismissed = m.dismissed.IsDismissedWithSize(convID, wtPID, stateSeq, curFileSize)
@@ -1538,8 +1933,7 @@ func (m *agyManager) markTabFresh(wtPID uint32, sessionStartedAt time.Time, prov
 	}
 	delete(m.lastFreshScanAt, wtPID)
 	delete(m.lastInputAt, wtPID)
-	delete(m.retryExhaustedByWT, wtPID)
-	delete(m.retrySyncAtByWT, wtPID)
+	m.clearRetryStateLocked(wtPID)
 	onClear := m.onTabCleared
 	m.mu.Unlock()
 	if m.dismissed != nil {
@@ -1617,8 +2011,7 @@ func (m *agyManager) resetTabForNewAgent(
 	m.bindingsByWT[wtPID] = nb
 	delete(m.lastFreshScanAt, wtPID)
 	delete(m.lastInputAt, wtPID)
-	delete(m.retryExhaustedByWT, wtPID)
-	delete(m.retrySyncAtByWT, wtPID)
+	m.clearRetryStateLocked(wtPID)
 	onClear := m.onTabCleared
 	m.mu.Unlock()
 	if m.dismissed != nil {
@@ -1701,8 +2094,7 @@ func (m *agyManager) deleteBindingIfStale(
 	delete(m.bindingsByWT, wtPID)
 	delete(m.lastFreshScanAt, wtPID)
 	delete(m.lastInputAt, wtPID)
-	delete(m.retryExhaustedByWT, wtPID)
-	delete(m.retrySyncAtByWT, wtPID)
+	m.clearRetryStateLocked(wtPID)
 	onClear := m.onTabCleared
 	m.mu.Unlock()
 	if m.dismissed != nil {
@@ -1896,8 +2288,7 @@ func (m *agyManager) markTabCleared(wtPID uint32) {
 	}
 	delete(m.lastFreshScanAt, wtPID)
 	delete(m.lastInputAt, wtPID)
-	delete(m.retryExhaustedByWT, wtPID)
-	delete(m.retrySyncAtByWT, wtPID)
+	m.clearRetryStateLocked(wtPID)
 	onClear := m.onTabCleared
 	m.mu.Unlock()
 	if m.dismissed != nil {
@@ -1964,8 +2355,7 @@ func (m *agyManager) markTabClearedFromHistory(wtPID uint32, expectedConvID stri
 	m.bindingsByWT[wtPID] = cleared
 	delete(m.lastFreshScanAt, wtPID)
 	delete(m.lastInputAt, wtPID)
-	delete(m.retryExhaustedByWT, wtPID)
-	delete(m.retrySyncAtByWT, wtPID)
+	m.clearRetryStateLocked(wtPID)
 	onClear := m.onTabCleared
 	m.mu.Unlock()
 	if m.dismissed != nil {
@@ -2834,132 +3224,276 @@ func extractLeadingStepIndex(chunk []byte) (int, bool) {
 }
 
 type truncatedStepRef struct {
-	itemIdx        int
-	stepIndex      int
-	lineNo         int
-	kind           string // "user" | "planner" | "subagent_sys"
-	isSubagentMode bool
+	itemIdx             int
+	stepIndex           int
+	lineNo              int
+	kind                string // "user" | "planner" | "subagent_sys"
+	isSubagentMode      bool
+	fullScannedFromZero bool
 }
+
+// Test hook invoked whenever parseAgyTranscriptIncremental executes a real parse (incremental vs full).
+var onAgyTranscriptParsedForTest func(convID string, incremental bool)
 
 // hydrateTruncatedStepsFromFull streams transcript_full.jsonl once and restores full untruncated
 // content/thinking ONLY for user-facing steps marked truncated in compact transcript.jsonl.
 // Unmatched lines (such as multi-MB GENERIC tool outputs) are skipped via ReadSlice with zero heap growth.
-func hydrateTruncatedStepsFromFull(fullPath string, items []AgyChatItem, refs []truncatedStepRef, lineToSeq map[int]int) {
+func hydrateTruncatedStepsFromFull(fullPath string, items []AgyChatItem, refs []truncatedStepRef, _ map[int]int) {
+	_, _, _, _, _, _, _ = hydrateTruncatedStepsIncremental(fullPath, items, refs, 0, 0, fileHeaderFingerprint{}, fileTailFingerprint{})
+}
+
+// hydrateTruncatedStepsIncremental restores full untruncated content/thinking for refs from
+// transcript_full.jsonl. When prevOffset > 0 and the file header/tail fingerprints match, it seeks
+// directly to prevOffset and only scans newly appended lines, falling back to a full scan from
+// offset 0 if any ref cannot be found after prevOffset.
+func hydrateTruncatedStepsIncremental(
+	fullPath string,
+	items []AgyChatItem,
+	refs []truncatedStepRef,
+	prevOffset int64,
+	prevLineNo int,
+	prevFP fileHeaderFingerprint,
+	prevTailFP fileTailFingerprint,
+) (unresolved []truncatedStepRef, nextOffset int64, nextLineNo int, nextFP fileHeaderFingerprint, nextTailFP fileTailFingerprint, postSize int64, postModNano int64) {
 	if len(refs) == 0 {
-		return
+		return nil, prevOffset, prevLineNo, prevFP, prevTailFP, 0, 0
 	}
 	f, err := os.Open(fullPath)
 	if err != nil {
-		return
+		cp := make([]truncatedStepRef, len(refs))
+		copy(cp, refs)
+		return cp, prevOffset, prevLineNo, prevFP, prevTailFP, 0, 0
 	}
 	defer f.Close()
 
-	refsBySeq := make(map[int][]truncatedStepRef, len(refs))
-	maxLineBySeq := make(map[int]int, len(refs))
-	for _, r := range refs {
-		refsBySeq[r.stepIndex] = append(refsBySeq[r.stepIndex], r)
-		if r.lineNo > maxLineBySeq[r.stepIndex] {
-			maxLineBySeq[r.stepIndex] = r.lineNo
-		}
+	curFP, err := readHeaderFingerprint(f)
+	if err != nil {
+		cp := make([]truncatedStepRef, len(refs))
+		copy(cp, refs)
+		return cp, prevOffset, prevLineNo, prevFP, prevTailFP, 0, 0
+	}
+	preFi, err := f.Stat()
+	if err != nil {
+		cp := make([]truncatedStepRef, len(refs))
+		copy(cp, refs)
+		return cp, prevOffset, prevLineNo, prevFP, prevTailFP, 0, 0
+	}
+
+	type indexedRef struct {
+		idx int
+		ref truncatedStepRef
 	}
 
 	const maxFullStepBytes = 2 * 1024 * 1024 // 2 MiB per hydrated message safety cap
-	reader := bufio.NewReaderSize(f, 64*1024)
-	lineNo := 0
 
-	for len(refsBySeq) > 0 {
-		lineNo++
-		frag, err := reader.ReadSlice('\n')
-		if err != nil && !errors.Is(err, bufio.ErrBufferFull) && !errors.Is(err, io.EOF) {
-			break
+	scanFull := func(startOffset int64, startLineNo int, activeRefs []truncatedStepRef) ([]truncatedStepRef, int64, int) {
+		if len(activeRefs) == 0 {
+			return nil, startOffset, startLineNo
 		}
-		if len(frag) == 0 && errors.Is(err, io.EOF) {
-			break
+		if _, err := f.Seek(startOffset, io.SeekStart); err != nil {
+			cp := make([]truncatedStepRef, len(activeRefs))
+			copy(cp, activeRefs)
+			return cp, startOffset, startLineNo
 		}
 
-		seq, hasSeq := extractLeadingStepIndex(frag)
-		_, wantBySeq := refsBySeq[seq]
-		_, wantByLine := lineToSeq[lineNo]
-		want := (hasSeq && wantBySeq) || (!hasSeq && wantByLine)
-
-		if !want {
-			// Drain remainder of unwanted line with zero allocation.
-			for errors.Is(err, bufio.ErrBufferFull) {
-				_, err = reader.ReadSlice('\n')
+		refsBySeq := make(map[int][]indexedRef, len(activeRefs))
+		lineToSeq := make(map[int]int, len(activeRefs))
+		maxLineBySeq := make(map[int]int, len(activeRefs))
+		hydrated := make([]bool, len(activeRefs))
+		for i, r := range activeRefs {
+			refsBySeq[r.stepIndex] = append(refsBySeq[r.stepIndex], indexedRef{idx: i, ref: r})
+			if r.lineNo > 0 {
+				lineToSeq[r.lineNo] = r.stepIndex
 			}
-			if errors.Is(err, io.EOF) {
+			if r.lineNo > maxLineBySeq[r.stepIndex] {
+				maxLineBySeq[r.stepIndex] = r.lineNo
+			}
+		}
+
+		reader := bufio.NewReaderSize(f, 64*1024)
+		curOffset := startOffset
+		curLineNo := startLineNo
+
+		for len(refsBySeq) > 0 {
+			frag, rerr := reader.ReadSlice('\n')
+			if rerr != nil && !errors.Is(rerr, bufio.ErrBufferFull) && !errors.Is(rerr, io.EOF) {
 				break
 			}
-			continue
-		}
-
-		// Accumulate full JSON line up to maxFullStepBytes.
-		var buf []byte
-		tooLarge := false
-		if len(frag) > maxFullStepBytes {
-			tooLarge = true
-		} else {
-			buf = append(buf, frag...)
-		}
-		for errors.Is(err, bufio.ErrBufferFull) {
-			frag, err = reader.ReadSlice('\n')
-			if !tooLarge {
-				if len(buf)+len(frag) > maxFullStepBytes {
-					tooLarge = true
-					buf = nil
-				} else {
-					buf = append(buf, frag...)
-				}
+			if len(frag) == 0 && errors.Is(rerr, io.EOF) {
+				break
 			}
-		}
-		if !tooLarge {
-			trimmed := bytes.TrimSpace(buf)
-			if len(trimmed) > 0 {
-				var fullSt rawAgyStep
-				if json.Unmarshal(trimmed, &fullSt) == nil {
-					if matchedRefs, ok := refsBySeq[fullSt.StepIndex]; ok {
-						for _, ref := range matchedRefs {
-							if ref.itemIdx < 0 || ref.itemIdx >= len(items) {
-								continue
-							}
-							switch ref.kind {
-							case "user":
-								if txt, isSum := cleanUserInputContent(fullSt.Content); txt != "" {
-									items[ref.itemIdx].Content = txt
-									if isSum {
-										items[ref.itemIdx].Role = "system"
-									} else {
-										items[ref.itemIdx].Role = "user"
-									}
-								}
-							case "planner":
-								if c := strings.TrimSpace(fullSt.Content); c != "" {
-									items[ref.itemIdx].Content = c
-								}
-								if t := strings.TrimSpace(fullSt.Thinking); t != "" {
-									items[ref.itemIdx].Thinking = truncateRunes(t, 1200)
-								}
-							case "subagent_sys":
-								if ref.isSubagentMode {
-									if body := extractInterAgentMessage(fullSt.Content); body != "" {
-										items[ref.itemIdx].Content = body
-									}
-								}
-							}
-						}
-						if lineNo >= maxLineBySeq[fullSt.StepIndex] {
-							delete(refsBySeq, fullSt.StepIndex)
-						}
+
+			lineBytes := int64(len(frag))
+			nextLine := curLineNo + 1
+
+			seq, hasSeq := extractLeadingStepIndex(frag)
+			_, wantBySeq := refsBySeq[seq]
+			lineSeq, wantByLine := lineToSeq[nextLine]
+			want := (hasSeq && wantBySeq) || (!hasSeq && wantByLine)
+
+			if !want {
+				for errors.Is(rerr, bufio.ErrBufferFull) {
+					frag, rerr = reader.ReadSlice('\n')
+					lineBytes += int64(len(frag))
+				}
+				if rerr == nil {
+					curOffset += lineBytes
+					curLineNo = nextLine
+				}
+				if errors.Is(rerr, io.EOF) {
+					break
+				}
+				continue
+			}
+
+			var buf []byte
+			tooLarge := false
+			if len(frag) > maxFullStepBytes {
+				tooLarge = true
+			} else {
+				buf = append(buf, frag...)
+			}
+			for errors.Is(rerr, bufio.ErrBufferFull) {
+				frag, rerr = reader.ReadSlice('\n')
+				lineBytes += int64(len(frag))
+				if !tooLarge {
+					if len(buf)+len(frag) > maxFullStepBytes {
+						tooLarge = true
+						buf = nil
+					} else {
+						buf = append(buf, frag...)
 					}
 				}
 			}
-		} else if hasSeq && lineNo >= maxLineBySeq[seq] {
-			delete(refsBySeq, seq)
+			if rerr == nil {
+				curOffset += lineBytes
+				curLineNo = nextLine
+			}
+			if !tooLarge {
+				trimmed := bytes.TrimSpace(buf)
+				if len(trimmed) > 0 {
+					var fullSt rawAgyStep
+					if json.Unmarshal(trimmed, &fullSt) == nil {
+						if matchedRefs, ok := refsBySeq[fullSt.StepIndex]; ok {
+							for _, mr := range matchedRefs {
+								ref := mr.ref
+								if ref.itemIdx < 0 || ref.itemIdx >= len(items) {
+									hydrated[mr.idx] = true
+									continue
+								}
+								switch ref.kind {
+								case "user":
+									if txt, isSum := cleanUserInputContent(fullSt.Content); txt != "" {
+										items[ref.itemIdx].Content = txt
+										if isSum {
+											items[ref.itemIdx].Role = "system"
+										} else {
+											items[ref.itemIdx].Role = "user"
+										}
+									}
+								case "planner":
+									if c := strings.TrimSpace(fullSt.Content); c != "" {
+										items[ref.itemIdx].Content = c
+									}
+									if t := strings.TrimSpace(fullSt.Thinking); t != "" {
+										items[ref.itemIdx].Thinking = truncateRunes(t, 1200)
+									}
+								case "subagent_sys":
+									if ref.isSubagentMode {
+										if body := extractInterAgentMessage(fullSt.Content); body != "" {
+											items[ref.itemIdx].Content = body
+										}
+									}
+								}
+								hydrated[mr.idx] = true
+							}
+							if nextLine >= maxLineBySeq[fullSt.StepIndex] {
+								delete(refsBySeq, fullSt.StepIndex)
+							}
+						}
+					}
+				}
+			} else {
+				targetSeq, hasTarget := seq, hasSeq
+				if !hasTarget && wantByLine {
+					targetSeq, hasTarget = lineSeq, true
+				}
+				if hasTarget {
+					if matchedRefs, ok := refsBySeq[targetSeq]; ok {
+						for _, mr := range matchedRefs {
+							hydrated[mr.idx] = true
+						}
+					}
+					if nextLine >= maxLineBySeq[targetSeq] {
+						delete(refsBySeq, targetSeq)
+					}
+				}
+			}
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
 		}
-		if errors.Is(err, io.EOF) {
-			break
+
+		var rem []truncatedStepRef
+		for i, r := range activeRefs {
+			if !hydrated[i] {
+				if startOffset == 0 {
+					r.fullScannedFromZero = true
+				}
+				rem = append(rem, r)
+			}
 		}
+		return rem, curOffset, curLineNo
 	}
+
+	canResumeFull := prevOffset > 0 &&
+		preFi.Size() >= prevOffset &&
+		headerFingerprintMatches(prevFP, curFP) &&
+		tailFingerprintMatchesAt(f, prevOffset, prevTailFP)
+	if canResumeFull {
+		unresolved, nextOffset, nextLineNo = scanFull(prevOffset, prevLineNo, refs)
+		if len(unresolved) > 0 {
+			var alreadyScanned []truncatedStepRef
+			var needFallback []truncatedStepRef
+			for _, r := range unresolved {
+				if r.fullScannedFromZero {
+					alreadyScanned = append(alreadyScanned, r)
+				} else {
+					needFallback = append(needFallback, r)
+				}
+			}
+			if len(needFallback) > 0 {
+				var fbOffset int64
+				var fbLineNo int
+				var fbRem []truncatedStepRef
+				fbRem, fbOffset, fbLineNo = scanFull(0, 0, needFallback)
+				if fbOffset > nextOffset {
+					nextOffset = fbOffset
+					nextLineNo = fbLineNo
+				}
+				unresolved = append(alreadyScanned, fbRem...)
+			} else {
+				unresolved = alreadyScanned
+			}
+		}
+	} else {
+		unresolved, nextOffset, nextLineNo = scanFull(0, 0, refs)
+	}
+
+	if nextOffset > 0 {
+		nextFP, _ = readHeaderFingerprintUpTo(f, nextOffset)
+		nextTailFP, _ = readTailFingerprintAt(f, nextOffset)
+	} else {
+		nextFP = curFP
+	}
+	if postFi, serr := f.Stat(); serr == nil {
+		postSize = postFi.Size()
+		postModNano = postFi.ModTime().UnixNano()
+	} else {
+		postSize = preFi.Size()
+		postModNano = preFi.ModTime().UnixNano()
+	}
+	return unresolved, nextOffset, nextLineNo, nextFP, nextTailFP, postSize, postModNano
 }
 
 type rawAgyToolReq struct {
@@ -3137,6 +3671,305 @@ func truncateRunes(s string, max int) string {
 	return string(r[:max]) + "…"
 }
 
+type agyTranscriptParseState struct {
+	items             []AgyChatItem
+	lastSeq           int
+	rawRunState       string
+	pendingToolIdx    int
+	pendingToolSlot   int
+	firstStepSeen     bool
+	isSubagentMode    bool
+	lineNo            int
+	byteOffset        int64
+	headerFingerprint fileHeaderFingerprint
+}
+
+func newAgyTranscriptParseState() agyTranscriptParseState {
+	return agyTranscriptParseState{
+		rawRunState:    "idle",
+		pendingToolIdx: -1,
+	}
+}
+
+func applyAgyTranscriptStep(state *agyTranscriptParseState, st rawAgyStep, lineNo int) *truncatedStepRef {
+	if !state.firstStepSeen {
+		state.firstStepSeen = true
+		if st.Type == "SYSTEM_MESSAGE" {
+			state.isSubagentMode = true
+		}
+	}
+	if st.StepIndex > state.lastSeq {
+		state.lastSeq = st.StepIndex
+	}
+
+	errDetail := extractRawErrorMessage(st.Error)
+	stStatusUp := strings.ToUpper(strings.TrimSpace(st.Status))
+	switch {
+	case st.Type == "ERROR_MESSAGE" || (st.Type != "GENERIC" && (stStatusUp == "ERROR" || stStatusUp == "FAILED" || errDetail != "")):
+		errText := errDetail
+		if errText == "" {
+			errText = strings.TrimSpace(st.Content)
+		}
+		if errText == "" {
+			errText = "执行出错"
+		}
+		role := "system"
+		if st.Type == "PLANNER_RESPONSE" {
+			role = "assistant"
+		}
+		state.items = append(state.items, AgyChatItem{
+			Seq:       st.StepIndex,
+			ID:        fmt.Sprintf("step-%d", st.StepIndex),
+			Role:      role,
+			Content:   errText,
+			Thinking:  truncateRunes(st.Thinking, 1200),
+			Status:    "error",
+			CreatedAt: st.CreatedAt,
+			Model:     st.Model,
+		})
+		state.pendingToolIdx = -1
+		state.pendingToolSlot = 0
+		state.rawRunState = "error"
+
+	case st.Type == "USER_INPUT" && st.Source == "USER_EXPLICIT":
+		text, isSummary := cleanUserInputContent(st.Content)
+		isTrunc := stepHasTruncatedContent(st)
+		if text == "" {
+			if !isTrunc {
+				return nil
+			}
+			text = strings.TrimSpace(st.Content)
+			if text == "" {
+				return nil
+			}
+		}
+		role := "user"
+		if isSummary {
+			role = "system"
+		}
+		state.items = append(state.items, AgyChatItem{
+			Seq:       st.StepIndex,
+			ID:        fmt.Sprintf("step-%d", st.StepIndex),
+			Role:      role,
+			Content:   text,
+			Status:    "done",
+			CreatedAt: st.CreatedAt,
+		})
+		state.pendingToolIdx = -1
+		state.pendingToolSlot = 0
+		if !isSummary {
+			state.rawRunState = "running"
+		}
+		if isTrunc {
+			return &truncatedStepRef{
+				itemIdx:   len(state.items) - 1,
+				stepIndex: st.StepIndex,
+				lineNo:    lineNo,
+				kind:      "user",
+			}
+		}
+
+	case st.Type == "PLANNER_RESPONSE":
+		status := "done"
+		if strings.EqualFold(st.Status, "RUNNING") {
+			status = "running"
+		}
+		if len(st.ToolCalls) > 0 {
+			tools := make([]AgyChatTool, 0, len(st.ToolCalls))
+			var askQs []AgyQuestion
+			for _, tc := range st.ToolCalls {
+				t := summarizeToolCall(tc)
+				t.Status = "running"
+				tools = append(tools, t)
+				if qs := parseAskQuestionsFromToolCall(tc); len(qs) > 0 {
+					askQs = append(askQs, qs...)
+				}
+			}
+			state.items = append(state.items, AgyChatItem{
+				Seq:       st.StepIndex,
+				ID:        fmt.Sprintf("step-%d", st.StepIndex),
+				Role:      "tool",
+				Content:   strings.TrimSpace(st.Content),
+				Thinking:  truncateRunes(st.Thinking, 1200),
+				Status:    "running",
+				CreatedAt: st.CreatedAt,
+				Model:     st.Model,
+				Tools:     tools,
+				Questions: askQs,
+			})
+			state.pendingToolIdx = len(state.items) - 1
+			state.pendingToolSlot = 0
+			state.rawRunState = "running"
+			if stepHasTruncatedContent(st) {
+				return &truncatedStepRef{
+					itemIdx:   len(state.items) - 1,
+					stepIndex: st.StepIndex,
+					lineNo:    lineNo,
+					kind:      "planner",
+				}
+			}
+		} else if strings.TrimSpace(st.Content) != "" {
+			state.items = append(state.items, AgyChatItem{
+				Seq:       st.StepIndex,
+				ID:        fmt.Sprintf("step-%d", st.StepIndex),
+				Role:      "assistant",
+				Content:   strings.TrimSpace(st.Content),
+				Thinking:  truncateRunes(st.Thinking, 1200),
+				Status:    status,
+				CreatedAt: st.CreatedAt,
+				Model:     st.Model,
+			})
+			state.pendingToolIdx = -1
+			state.pendingToolSlot = 0
+			if status == "running" {
+				state.rawRunState = "running"
+			} else {
+				state.rawRunState = "idle"
+			}
+			if stepHasTruncatedContent(st) {
+				return &truncatedStepRef{
+					itemIdx:   len(state.items) - 1,
+					stepIndex: st.StepIndex,
+					lineNo:    lineNo,
+					kind:      "planner",
+				}
+			}
+		} else if strings.TrimSpace(st.Thinking) != "" || status == "running" {
+			state.rawRunState = "running"
+		}
+
+	case st.Type == "SYSTEM_MESSAGE":
+		// Inside a subagent transcript, render inter-agent [Message] prompts from the parent as user items.
+		var truncRef *truncatedStepRef
+		if state.isSubagentMode {
+			if body := extractInterAgentMessage(st.Content); body != "" {
+				state.items = append(state.items, AgyChatItem{
+					Seq:       st.StepIndex,
+					ID:        fmt.Sprintf("step-%d", st.StepIndex),
+					Role:      "user",
+					Content:   body,
+					Status:    "done",
+					CreatedAt: st.CreatedAt,
+				})
+				if stepHasTruncatedContent(st) {
+					truncRef = &truncatedStepRef{
+						itemIdx:        len(state.items) - 1,
+						stepIndex:      st.StepIndex,
+						lineNo:         lineNo,
+						kind:           "subagent_sys",
+						isSubagentMode: true,
+					}
+				}
+				state.pendingToolIdx = -1
+				state.pendingToolSlot = 0
+			}
+		}
+		// Subagent / background task / timer wakeup starts a fresh thinking turn.
+		state.rawRunState = "running"
+		return truncRef
+
+	case st.Type == "GENERIC" && st.Source == "MODEL":
+		// Fold tool output into the preceding tool card.
+		if state.pendingToolIdx >= 0 && state.pendingToolIdx < len(state.items) {
+			card := &state.items[state.pendingToolIdx]
+			slot := state.pendingToolSlot
+			if slot >= len(card.Tools) {
+				slot = len(card.Tools) - 1
+			}
+			if slot >= 0 {
+				t := &card.Tools[slot]
+				t.OutputPreview = cleanToolOutput(st.Content)
+				t.ExitCode = st.ExitCode
+				if strings.EqualFold(st.Status, "RUNNING") {
+					t.Status = "running"
+				} else if st.ExitCode != nil && *st.ExitCode != 0 {
+					t.Status = "error"
+				} else {
+					t.Status = "done"
+				}
+				state.pendingToolSlot++
+			}
+			// Recompute overall card status.
+			anyRunning := false
+			anyError := false
+			for _, t := range card.Tools {
+				if t.Status == "running" {
+					anyRunning = true
+				}
+				if t.Status == "error" {
+					anyError = true
+				}
+			}
+			switch {
+			case anyRunning:
+				card.Status = "running"
+			case anyError:
+				card.Status = "error"
+			default:
+				card.Status = "done"
+			}
+		}
+		state.rawRunState = "running"
+	}
+	return nil
+}
+
+func scanAgyTranscriptFromReader(r *bufio.Reader, state *agyTranscriptParseState, allowEOFWithoutLF bool) ([]truncatedStepRef, error) {
+	var truncatedRefs []truncatedStepRef
+	for {
+		line, rawBytes, hasNewline, tooLong, err := readBoundedLine(r, maxAgyTranscriptLineBytes)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return truncatedRefs, err
+		}
+		if rawBytes == 0 && errors.Is(err, io.EOF) {
+			break
+		}
+		if hasNewline {
+			state.byteOffset += rawBytes
+			state.lineNo++
+			if !tooLong {
+				trimmed := bytes.TrimSpace(line)
+				if len(trimmed) > 0 {
+					var st rawAgyStep
+					if json.Unmarshal(trimmed, &st) == nil {
+						if ref := applyAgyTranscriptStep(state, st, state.lineNo); ref != nil {
+							truncatedRefs = append(truncatedRefs, *ref)
+						}
+					}
+				}
+			}
+			continue
+		}
+		// Trailing bytes without '\n' at EOF: NEVER advance committed byteOffset or lineNo.
+		if allowEOFWithoutLF && !tooLong {
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 {
+				var st rawAgyStep
+				if json.Unmarshal(trimmed, &st) == nil {
+					if ref := applyAgyTranscriptStep(state, st, state.lineNo+1); ref != nil {
+						truncatedRefs = append(truncatedRefs, *ref)
+					}
+				}
+			}
+		}
+		break
+	}
+	return truncatedRefs, nil
+}
+
+func sanitizeVoiceDirectiveItemInPlace(it *AgyChatItem) {
+	if it == nil || it.Role != "user" || it.Content == "" {
+		return
+	}
+	if clean, ok := stripLeadingVoiceDirective(it.Content); ok {
+		if clean != "" && !strings.HasPrefix(clean, "🎙️") {
+			it.Content = "🎙️ " + clean
+		} else {
+			it.Content = clean
+		}
+	}
+}
+
 // parseAgyTranscript reads transcript.jsonl and returns normalized chat items, runState, and lastSeq.
 func parseAgyTranscript(convID string, limit int) ([]AgyChatItem, string, int, error) {
 	path := agyTranscriptPath(convID)
@@ -3146,271 +3979,315 @@ func parseAgyTranscript(convID string, limit int) ([]AgyChatItem, string, int, e
 	}
 	defer f.Close()
 
-	var items []AgyChatItem
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
-
-	lastSeq := 0
-	runState := "idle"
-	pendingToolIdx := -1
-	pendingToolSlot := 0
-	firstStepSeen := false
-	isSubagentMode := false
-	lineNo := 0
-	var truncatedRefs []truncatedStepRef
-	truncatedLines := make(map[int]int)
-
-	for scanner.Scan() {
-		lineNo++
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-		var st rawAgyStep
-		if err := json.Unmarshal(line, &st); err != nil {
-			continue
-		}
-		if !firstStepSeen {
-			firstStepSeen = true
-			if st.Type == "SYSTEM_MESSAGE" {
-				isSubagentMode = true
-			}
-		}
-		if st.StepIndex > lastSeq {
-			lastSeq = st.StepIndex
-		}
-
-		errDetail := extractRawErrorMessage(st.Error)
-		stStatusUp := strings.ToUpper(strings.TrimSpace(st.Status))
-		switch {
-		case st.Type == "ERROR_MESSAGE" || (st.Type != "GENERIC" && (stStatusUp == "ERROR" || stStatusUp == "FAILED" || errDetail != "")):
-			errText := errDetail
-			if errText == "" {
-				errText = strings.TrimSpace(st.Content)
-			}
-			if errText == "" {
-				errText = "执行出错"
-			}
-			role := "system"
-			if st.Type == "PLANNER_RESPONSE" {
-				role = "assistant"
-			}
-			items = append(items, AgyChatItem{
-				Seq:       st.StepIndex,
-				ID:        fmt.Sprintf("step-%d", st.StepIndex),
-				Role:      role,
-				Content:   errText,
-				Thinking:  truncateRunes(st.Thinking, 1200),
-				Status:    "error",
-				CreatedAt: st.CreatedAt,
-				Model:     st.Model,
-			})
-			pendingToolIdx = -1
-			pendingToolSlot = 0
-			runState = "error"
-
-		case st.Type == "USER_INPUT" && st.Source == "USER_EXPLICIT":
-			text, isSummary := cleanUserInputContent(st.Content)
-			isTrunc := stepHasTruncatedContent(st)
-			if text == "" {
-				if !isTrunc {
-					continue
-				}
-				text = strings.TrimSpace(st.Content)
-				if text == "" {
-					continue
-				}
-			}
-			role := "user"
-			if isSummary {
-				role = "system"
-			}
-			items = append(items, AgyChatItem{
-				Seq:       st.StepIndex,
-				ID:        fmt.Sprintf("step-%d", st.StepIndex),
-				Role:      role,
-				Content:   text,
-				Status:    "done",
-				CreatedAt: st.CreatedAt,
-			})
-			if isTrunc {
-				truncatedRefs = append(truncatedRefs, truncatedStepRef{
-					itemIdx:   len(items) - 1,
-					stepIndex: st.StepIndex,
-					lineNo:    lineNo,
-					kind:      "user",
-				})
-				truncatedLines[lineNo] = st.StepIndex
-			}
-			pendingToolIdx = -1
-			pendingToolSlot = 0
-			if !isSummary {
-				runState = "running"
-			}
-
-		case st.Type == "PLANNER_RESPONSE":
-			status := "done"
-			if strings.EqualFold(st.Status, "RUNNING") {
-				status = "running"
-			}
-			if len(st.ToolCalls) > 0 {
-				tools := make([]AgyChatTool, 0, len(st.ToolCalls))
-				var askQs []AgyQuestion
-				for _, tc := range st.ToolCalls {
-					t := summarizeToolCall(tc)
-					t.Status = "running"
-					tools = append(tools, t)
-					if qs := parseAskQuestionsFromToolCall(tc); len(qs) > 0 {
-						askQs = append(askQs, qs...)
-					}
-				}
-				items = append(items, AgyChatItem{
-					Seq:       st.StepIndex,
-					ID:        fmt.Sprintf("step-%d", st.StepIndex),
-					Role:      "tool",
-					Content:   strings.TrimSpace(st.Content),
-					Thinking:  truncateRunes(st.Thinking, 1200),
-					Status:    "running",
-					CreatedAt: st.CreatedAt,
-					Model:     st.Model,
-					Tools:     tools,
-					Questions: askQs,
-				})
-				if stepHasTruncatedContent(st) {
-					truncatedRefs = append(truncatedRefs, truncatedStepRef{
-						itemIdx:   len(items) - 1,
-						stepIndex: st.StepIndex,
-						lineNo:    lineNo,
-						kind:      "planner",
-					})
-					truncatedLines[lineNo] = st.StepIndex
-				}
-				pendingToolIdx = len(items) - 1
-				pendingToolSlot = 0
-				runState = "running"
-			} else if strings.TrimSpace(st.Content) != "" {
-				items = append(items, AgyChatItem{
-					Seq:       st.StepIndex,
-					ID:        fmt.Sprintf("step-%d", st.StepIndex),
-					Role:      "assistant",
-					Content:   strings.TrimSpace(st.Content),
-					Thinking:  truncateRunes(st.Thinking, 1200),
-					Status:    status,
-					CreatedAt: st.CreatedAt,
-					Model:     st.Model,
-				})
-				if stepHasTruncatedContent(st) {
-					truncatedRefs = append(truncatedRefs, truncatedStepRef{
-						itemIdx:   len(items) - 1,
-						stepIndex: st.StepIndex,
-						lineNo:    lineNo,
-						kind:      "planner",
-					})
-					truncatedLines[lineNo] = st.StepIndex
-				}
-				pendingToolIdx = -1
-				pendingToolSlot = 0
-				if status == "running" {
-					runState = "running"
-				} else {
-					runState = "idle"
-				}
-			} else if strings.TrimSpace(st.Thinking) != "" || status == "running" {
-				runState = "running"
-			}
-
-		case st.Type == "SYSTEM_MESSAGE":
-			// Inside a subagent transcript, render inter-agent [Message] prompts from the parent as user items.
-			if isSubagentMode {
-				if body := extractInterAgentMessage(st.Content); body != "" {
-					items = append(items, AgyChatItem{
-						Seq:       st.StepIndex,
-						ID:        fmt.Sprintf("step-%d", st.StepIndex),
-						Role:      "user",
-						Content:   body,
-						Status:    "done",
-						CreatedAt: st.CreatedAt,
-					})
-					if stepHasTruncatedContent(st) {
-						truncatedRefs = append(truncatedRefs, truncatedStepRef{
-							itemIdx:        len(items) - 1,
-							stepIndex:      st.StepIndex,
-							lineNo:         lineNo,
-							kind:           "subagent_sys",
-							isSubagentMode: true,
-						})
-						truncatedLines[lineNo] = st.StepIndex
-					}
-					pendingToolIdx = -1
-					pendingToolSlot = 0
-				}
-			}
-			// Subagent / background task / timer wakeup starts a fresh thinking turn.
-			runState = "running"
-
-		case st.Type == "GENERIC" && st.Source == "MODEL":
-			// Fold tool output into the preceding tool card.
-			if pendingToolIdx >= 0 && pendingToolIdx < len(items) {
-				card := &items[pendingToolIdx]
-				slot := pendingToolSlot
-				if slot >= len(card.Tools) {
-					slot = len(card.Tools) - 1
-				}
-				if slot >= 0 {
-					t := &card.Tools[slot]
-					t.OutputPreview = cleanToolOutput(st.Content)
-					t.ExitCode = st.ExitCode
-					if strings.EqualFold(st.Status, "RUNNING") {
-						t.Status = "running"
-					} else if st.ExitCode != nil && *st.ExitCode != 0 {
-						t.Status = "error"
-					} else {
-						t.Status = "done"
-					}
-					pendingToolSlot++
-				}
-				// Recompute overall card status.
-				anyRunning := false
-				anyError := false
-				for _, t := range card.Tools {
-					if t.Status == "running" {
-						anyRunning = true
-					}
-					if t.Status == "error" {
-						anyError = true
-					}
-				}
-				switch {
-				case anyRunning:
-					card.Status = "running"
-				case anyError:
-					card.Status = "error"
-				default:
-					card.Status = "done"
-				}
-			}
-			runState = "running"
-		}
-	}
-
-	if err := scanner.Err(); err != nil {
-		return items, runState, lastSeq, err
+	state := newAgyTranscriptParseState()
+	reader := bufio.NewReaderSize(f, 64*1024)
+	truncatedRefs, err := scanAgyTranscriptFromReader(reader, &state, true)
+	if err != nil {
+		return state.items, state.rawRunState, state.lastSeq, err
 	}
 
 	if len(truncatedRefs) > 0 {
-		hydrateTruncatedStepsFromFull(agyFullTranscriptPath(convID), items, truncatedRefs, truncatedLines)
+		hydrateTruncatedStepsFromFull(agyFullTranscriptPath(convID), state.items, truncatedRefs, nil)
 	}
 
+	runState := state.rawRunState
 	// Allow longer silence (up to 10 min) when a tool call is still active (e.g. remote builds);
 	// otherwise mark stale running sessions idle after 5 minutes of inactivity.
 	if info, err := os.Stat(path); err == nil {
-		runState = applyTranscriptIdleCutoff(runState, info.ModTime(), hasActiveRunningTool(items))
+		runState = applyTranscriptIdleCutoff(runState, info.ModTime(), hasActiveRunningTool(state.items))
 	}
 
+	items := state.items
 	if limit > 0 && len(items) > limit {
 		items = items[len(items)-limit:]
 	}
-	return items, runState, lastSeq, nil
+	return items, runState, state.lastSeq, nil
+}
+
+func parseAgyTranscriptIncremental(
+	convID, prov, tp, fullPath string,
+	prev cachedTranscript,
+	hasPrev bool,
+) (cachedTranscript, AgyConversationSummary, error) {
+	f, err := os.Open(tp)
+	if err != nil {
+		return cachedTranscript{}, AgyConversationSummary{}, err
+	}
+	defer f.Close()
+
+	curFP, err := readHeaderFingerprint(f)
+	if err != nil {
+		return cachedTranscript{}, AgyConversationSummary{}, err
+	}
+	preFi, err := f.Stat()
+	if err != nil {
+		return cachedTranscript{}, AgyConversationSummary{}, err
+	}
+
+	var curFullSize, curFullModNano int64
+	if fullPath != "" {
+		if ffi, ferr := os.Stat(fullPath); ferr == nil {
+			curFullSize = ffi.Size()
+			curFullModNano = ffi.ModTime().UnixNano()
+		}
+	}
+
+	canResume := hasPrev &&
+		prev.byteOffset > 0 &&
+		preFi.Size() >= prev.byteOffset &&
+		headerFingerprintMatches(prev.headerFingerprint, curFP) &&
+		tailFingerprintMatchesAt(f, prev.byteOffset, prev.tailFingerprint)
+
+	// If transcript_full.jsonl was truncated or its header/boundary was rewritten after we previously
+	// hydrated items from it, fall back to a full re-parse so hydrated content stays accurate.
+	if canResume && prev.hadHydratedItems && fullPath != "" {
+		if curFullSize < prev.fullByteOffset || curFullSize < prev.fullSize {
+			canResume = false
+		} else if curFullSize > 0 && prev.fullHeaderFingerprint.n > 0 {
+			if ff, ferr := os.Open(fullPath); ferr == nil {
+				fullFP, fperr := readHeaderFingerprint(ff)
+				tailOK := prev.fullByteOffset == 0 || tailFingerprintMatchesAt(ff, prev.fullByteOffset, prev.fullTailFingerprint)
+				_ = ff.Close()
+				if fperr != nil || !headerFingerprintMatches(prev.fullHeaderFingerprint, fullFP) || !tailOK {
+					canResume = false
+				}
+			}
+		}
+	}
+
+	var state agyTranscriptParseState
+	var prevItemLen int
+	var refsToHydrate []truncatedStepRef
+	var prevFullOffset int64
+	var prevFullLineNo int
+	var prevFullFP fileHeaderFingerprint
+	var prevFullTailFP fileTailFingerprint
+	var hadHydrated bool
+	incremental := false
+
+	if canResume {
+		incremental = true
+		state = agyTranscriptParseState{
+			lastSeq:           prev.lastSeq,
+			rawRunState:       prev.rawRunState,
+			pendingToolIdx:    prev.pendingToolIdx,
+			pendingToolSlot:   prev.pendingToolSlot,
+			firstStepSeen:     prev.firstStepSeen,
+			isSubagentMode:    prev.isSubagentMode,
+			lineNo:            prev.lineNo,
+			byteOffset:        prev.byteOffset,
+			headerFingerprint: prev.headerFingerprint,
+		}
+		if state.rawRunState == "" {
+			state.rawRunState = "idle"
+		}
+		prevFullOffset = prev.fullByteOffset
+		prevFullLineNo = prev.fullLineNo
+		prevFullFP = prev.fullHeaderFingerprint
+		prevFullTailFP = prev.fullTailFingerprint
+		hadHydrated = prev.hadHydratedItems
+
+		// Fast path: transcript.jsonl itself did not grow past byteOffset AND there are no
+		// pending truncated refs (e.g. only mtime or unrelated transcript_full.jsonl tail grew).
+		if preFi.Size() == prev.byteOffset && len(prev.pendingTruncatedRefs) == 0 {
+			state.items = prev.items
+			if onAgyTranscriptParsedForTest != nil {
+				onAgyTranscriptParsedForTest(convID, true)
+			}
+			postFi, serr := f.Stat()
+			if serr != nil {
+				postFi = preFi
+			}
+			storedSize := state.byteOffset
+			storedModNano := preFi.ModTime().UnixNano()
+			if postFi.Size() == state.byteOffset {
+				storedModNano = postFi.ModTime().UnixNano()
+			}
+			modTime := postFi.ModTime()
+			runningTool := hasActiveRunningTool(state.items)
+			effectiveRun := applyTranscriptIdleCutoff(state.rawRunState, modTime, runningTool)
+			richRunState, stateReason := deriveRichRunStateWithReason(state.items, effectiveRun, modTime)
+			title, preview := deriveTitleAndPreview(convID, state.items)
+			entry := cachedTranscript{
+				size:                  storedSize,
+				modNano:               storedModNano,
+				fullSize:              curFullSize,
+				fullModNano:           curFullModNano,
+				hasRunningTool:        runningTool,
+				items:                 state.items,
+				runState:              richRunState,
+				rawRunState:           state.rawRunState,
+				stateReason:           stateReason,
+				stateSeq:              state.lastSeq,
+				lastSeq:               state.lastSeq,
+				title:                 title,
+				byteOffset:            state.byteOffset,
+				lineNo:                state.lineNo,
+				headerFingerprint:     prev.headerFingerprint,
+				tailFingerprint:       prev.tailFingerprint,
+				pendingToolIdx:        state.pendingToolIdx,
+				pendingToolSlot:       state.pendingToolSlot,
+				isSubagentMode:        state.isSubagentMode,
+				firstStepSeen:         state.firstStepSeen,
+				fullByteOffset:        prevFullOffset,
+				fullLineNo:            prevFullLineNo,
+				fullHeaderFingerprint: prevFullFP,
+				fullTailFingerprint:   prevFullTailFP,
+				hadHydratedItems:      hadHydrated,
+			}
+			summary := AgyConversationSummary{
+				ConversationID: convID,
+				Provider:       prov,
+				Title:          title,
+				Preview:        preview,
+				UpdatedAt:      modTime.UTC().Format(time.RFC3339),
+				MessageCount:   len(state.items),
+				RunState:       richRunState,
+				StateReason:    stateReason,
+				StateSeq:       state.lastSeq,
+			}
+			return entry, summary, nil
+		}
+
+		// Clone outer items slice (and active pending tool card's Tools slice) so previously
+		// published cachedTranscript snapshots remain 100% immutable for concurrent readers.
+		state.items = make([]AgyChatItem, len(prev.items), len(prev.items)+16)
+		copy(state.items, prev.items)
+		if state.pendingToolIdx >= 0 && state.pendingToolIdx < len(state.items) && len(state.items[state.pendingToolIdx].Tools) > 0 {
+			toolsCopy := make([]AgyChatTool, len(state.items[state.pendingToolIdx].Tools))
+			copy(toolsCopy, state.items[state.pendingToolIdx].Tools)
+			state.items[state.pendingToolIdx].Tools = toolsCopy
+		}
+		prevItemLen = len(state.items)
+		if len(prev.pendingTruncatedRefs) > 0 {
+			refsToHydrate = append(refsToHydrate, prev.pendingTruncatedRefs...)
+		}
+
+		if preFi.Size() > prev.byteOffset {
+			if _, err := f.Seek(prev.byteOffset, io.SeekStart); err != nil {
+				return cachedTranscript{}, AgyConversationSummary{}, err
+			}
+			reader := bufio.NewReaderSize(f, 64*1024)
+			newRefs, serr := scanAgyTranscriptFromReader(reader, &state, false)
+			if serr != nil {
+				return cachedTranscript{}, AgyConversationSummary{}, serr
+			}
+			if len(newRefs) > 0 {
+				refsToHydrate = append(refsToHydrate, newRefs...)
+			}
+		}
+	} else {
+		state = newAgyTranscriptParseState()
+		state.headerFingerprint = curFP
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return cachedTranscript{}, AgyConversationSummary{}, err
+		}
+		reader := bufio.NewReaderSize(f, 64*1024)
+		newRefs, serr := scanAgyTranscriptFromReader(reader, &state, false)
+		if serr != nil {
+			return cachedTranscript{}, AgyConversationSummary{}, serr
+		}
+		refsToHydrate = newRefs
+	}
+
+	if onAgyTranscriptParsedForTest != nil {
+		onAgyTranscriptParsedForTest(convID, incremental)
+	}
+
+	var pendingRefs []truncatedStepRef
+	nextFullOffset := prevFullOffset
+	nextFullLineNo := prevFullLineNo
+	nextFullFP := prevFullFP
+	nextFullTailFP := prevFullTailFP
+	storedFullSize := curFullSize
+	storedFullModNano := curFullModNano
+
+	if len(refsToHydrate) > 0 && fullPath != "" {
+		var postFullSize, postFullModNano int64
+		pendingRefs, nextFullOffset, nextFullLineNo, nextFullFP, nextFullTailFP, postFullSize, postFullModNano =
+			hydrateTruncatedStepsIncremental(fullPath, state.items, refsToHydrate, prevFullOffset, prevFullLineNo, prevFullFP, prevFullTailFP)
+		if len(pendingRefs) < len(refsToHydrate) {
+			hadHydrated = true
+		}
+		if postFullSize > 0 || postFullModNano > 0 {
+			storedFullSize = postFullSize
+			storedFullModNano = postFullModNano
+		}
+	}
+
+	// Sanitize voice directives on newly appended items and any newly hydrated user items.
+	for i := prevItemLen; i < len(state.items); i++ {
+		sanitizeVoiceDirectiveItemInPlace(&state.items[i])
+	}
+	for _, ref := range refsToHydrate {
+		if ref.kind == "user" && ref.itemIdx >= 0 && ref.itemIdx < prevItemLen && ref.itemIdx < len(state.items) {
+			sanitizeVoiceDirectiveItemInPlace(&state.items[ref.itemIdx])
+		}
+	}
+
+	postFi, serr := f.Stat()
+	if serr != nil {
+		postFi = preFi
+	}
+	storedSize := state.byteOffset
+	storedModNano := preFi.ModTime().UnixNano()
+	if postFi.Size() == state.byteOffset {
+		storedModNano = postFi.ModTime().UnixNano()
+	}
+	modTime := postFi.ModTime()
+
+	var committedHeadFP fileHeaderFingerprint
+	var committedTailFP fileTailFingerprint
+	if state.byteOffset > 0 {
+		committedHeadFP, _ = readHeaderFingerprintUpTo(f, state.byteOffset)
+		committedTailFP, _ = readTailFingerprintAt(f, state.byteOffset)
+	}
+
+	runningTool := hasActiveRunningTool(state.items)
+	effectiveRun := applyTranscriptIdleCutoff(state.rawRunState, modTime, runningTool)
+	richRunState, stateReason := deriveRichRunStateWithReason(state.items, effectiveRun, modTime)
+	title, preview := deriveTitleAndPreview(convID, state.items)
+
+	entry := cachedTranscript{
+		size:                  storedSize,
+		modNano:               storedModNano,
+		fullSize:              storedFullSize,
+		fullModNano:           storedFullModNano,
+		hasRunningTool:        runningTool,
+		items:                 state.items,
+		runState:              richRunState,
+		rawRunState:           state.rawRunState,
+		stateReason:           stateReason,
+		stateSeq:              state.lastSeq,
+		lastSeq:               state.lastSeq,
+		title:                 title,
+		byteOffset:            state.byteOffset,
+		lineNo:                state.lineNo,
+		headerFingerprint:     committedHeadFP,
+		tailFingerprint:       committedTailFP,
+		pendingToolIdx:        state.pendingToolIdx,
+		pendingToolSlot:       state.pendingToolSlot,
+		isSubagentMode:        state.isSubagentMode,
+		firstStepSeen:         state.firstStepSeen,
+		fullByteOffset:        nextFullOffset,
+		fullLineNo:            nextFullLineNo,
+		fullHeaderFingerprint: nextFullFP,
+		fullTailFingerprint:   nextFullTailFP,
+		pendingTruncatedRefs:  pendingRefs,
+		hadHydratedItems:      hadHydrated,
+	}
+	summary := AgyConversationSummary{
+		ConversationID: convID,
+		Provider:       prov,
+		Title:          title,
+		Preview:        preview,
+		UpdatedAt:      modTime.UTC().Format(time.RFC3339),
+		MessageCount:   len(state.items),
+		RunState:       richRunState,
+		StateReason:    stateReason,
+		StateSeq:       state.lastSeq,
+	}
+	return entry, summary, nil
 }
 
 func sliceChatItems(all []AgyChatItem, beforeSeq int, limit int) ([]AgyChatItem, bool) {
@@ -3499,10 +4376,12 @@ func (m *agyManager) getParsedTranscript(convID string) (cachedTranscript, error
 	}
 	size := fi.Size()
 	modNano := fi.ModTime().UnixNano()
+	var fullPath string
 	var fullSize, fullModNano int64
 	if isAgyFamilyProvider(prov) {
 		_, rawID := splitConvID(convID)
-		if ffi, ferr := os.Stat(agyFullTranscriptPathForProvider(prov, rawID)); ferr == nil {
+		fullPath = agyFullTranscriptPathForProvider(prov, rawID)
+		if ffi, ferr := os.Stat(fullPath); ferr == nil {
 			fullSize = ffi.Size()
 			fullModNano = ffi.ModTime().UnixNano()
 		}
@@ -3512,72 +4391,136 @@ func (m *agyManager) getParsedTranscript(convID string) (cachedTranscript, error
 	if c, ok := m.transcriptCache[convID]; ok &&
 		c.size == size && c.modNano == modNano &&
 		c.fullSize == fullSize && c.fullModNano == fullModNano {
+		if c.accessedUnixNano != nil {
+			c.accessedUnixNano.Store(nextMonotonicUnixNano(&m.transcriptLRUClock))
+		}
 		c.runState, c.stateReason = applyRichStateCutoff(c.runState, c.stateReason, fi.ModTime(), c.hasRunningTool)
 		m.mu.RUnlock()
 		return c, nil
 	}
 	m.mu.RUnlock()
 
-	items, runState, lastSeq, err := parseTranscriptByConvID(convID, 0)
-	if err != nil {
-		return cachedTranscript{}, err
-	}
-	runningTool := hasActiveRunningTool(items)
-	runState = applyTranscriptIdleCutoff(runState, fi.ModTime(), runningTool)
-	richRunState, stateReason := deriveRichRunStateWithReason(items, runState, fi.ModTime())
-	title, preview := deriveTitleAndPreview(convID, items)
-	entry := cachedTranscript{
-		size:           size,
-		modNano:        modNano,
-		fullSize:       fullSize,
-		fullModNano:    fullModNano,
-		hasRunningTool: runningTool,
-		items:          items,
-		runState:       richRunState,
-		stateReason:    stateReason,
-		stateSeq:       lastSeq,
-		lastSeq:        lastSeq,
-		title:          title,
-		accessed:       time.Now(),
-	}
-	meta := cachedMeta{
-		size:           size,
-		modNano:        modNano,
-		hasRunningTool: runningTool,
-		summary: AgyConversationSummary{
-			ConversationID: convID,
-			Provider:       prov,
-			Title:          title,
-			Preview:        preview,
-			UpdatedAt:      fi.ModTime().UTC().Format(time.RFC3339),
-			MessageCount:   len(items),
-			RunState:       richRunState,
-			StateReason:    stateReason,
-			StateSeq:       lastSeq,
-		},
-	}
-
-	m.mu.Lock()
-	m.transcriptCache[convID] = entry
-	m.metaCache[convID] = meta
-	if len(m.transcriptCache) > 24 {
-		var oldestKey string
-		var oldestTime time.Time
-		for k, v := range m.transcriptCache {
-			if k == convID {
-				continue
-			}
-			if oldestKey == "" || v.accessed.Before(oldestTime) {
-				oldestKey = k
-				oldestTime = v.accessed
+	return m.transcriptSF.Do(convID, func() (cachedTranscript, error) {
+		curFi, serr := os.Stat(tp)
+		if serr != nil {
+			return cachedTranscript{}, serr
+		}
+		curSize := curFi.Size()
+		curModNano := curFi.ModTime().UnixNano()
+		var curFullSize, curFullModNano int64
+		if fullPath != "" {
+			if ffi, ferr := os.Stat(fullPath); ferr == nil {
+				curFullSize = ffi.Size()
+				curFullModNano = ffi.ModTime().UnixNano()
 			}
 		}
-		if oldestKey != "" {
+
+		m.mu.RLock()
+		prev, hasPrev := m.transcriptCache[convID]
+		if hasPrev &&
+			prev.size == curSize && prev.modNano == curModNano &&
+			prev.fullSize == curFullSize && prev.fullModNano == curFullModNano {
+			if prev.accessedUnixNano != nil {
+				prev.accessedUnixNano.Store(nextMonotonicUnixNano(&m.transcriptLRUClock))
+			}
+			prev.runState, prev.stateReason = applyRichStateCutoff(prev.runState, prev.stateReason, curFi.ModTime(), prev.hasRunningTool)
+			m.mu.RUnlock()
+			return prev, nil
+		}
+		m.mu.RUnlock()
+
+		var entry cachedTranscript
+		var meta cachedMeta
+		if isAgyFamilyProvider(prov) {
+			var summary AgyConversationSummary
+			var perr error
+			entry, summary, perr = parseAgyTranscriptIncremental(convID, prov, tp, fullPath, prev, hasPrev)
+			if perr != nil {
+				return cachedTranscript{}, perr
+			}
+			meta = cachedMeta{
+				size:           entry.size,
+				modNano:        entry.modNano,
+				hasRunningTool: entry.hasRunningTool,
+				summary:        summary,
+			}
+		} else {
+			items, runState, lastSeq, perr := parseTranscriptByConvID(convID, 0)
+			if perr != nil {
+				return cachedTranscript{}, perr
+			}
+			runningTool := hasActiveRunningTool(items)
+			runState = applyTranscriptIdleCutoff(runState, curFi.ModTime(), runningTool)
+			richRunState, stateReason := deriveRichRunStateWithReason(items, runState, curFi.ModTime())
+			title, preview := deriveTitleAndPreview(convID, items)
+			entry = cachedTranscript{
+				size:           curSize,
+				modNano:        curModNano,
+				fullSize:       curFullSize,
+				fullModNano:    curFullModNano,
+				hasRunningTool: runningTool,
+				items:          items,
+				runState:       richRunState,
+				rawRunState:    runState,
+				stateReason:    stateReason,
+				stateSeq:       lastSeq,
+				lastSeq:        lastSeq,
+				title:          title,
+			}
+			meta = cachedMeta{
+				size:           curSize,
+				modNano:        curModNano,
+				hasRunningTool: runningTool,
+				summary: AgyConversationSummary{
+					ConversationID: convID,
+					Provider:       prov,
+					Title:          title,
+					Preview:        preview,
+					UpdatedAt:      curFi.ModTime().UTC().Format(time.RFC3339),
+					MessageCount:   len(items),
+					RunState:       richRunState,
+					StateReason:    stateReason,
+					StateSeq:       lastSeq,
+				},
+			}
+		}
+
+		accNano := nextMonotonicUnixNano(&m.transcriptLRUClock)
+		accAtom := new(atomic.Int64)
+		accAtom.Store(accNano)
+		entry.accessed = time.Unix(0, accNano)
+		entry.accessedUnixNano = accAtom
+
+		m.mu.Lock()
+		if m.transcriptCache == nil {
+			m.transcriptCache = make(map[string]cachedTranscript)
+		}
+		if m.metaCache == nil {
+			m.metaCache = make(map[string]cachedMeta)
+		}
+		m.transcriptCache[convID] = entry
+		m.metaCache[convID] = meta
+		for len(m.transcriptCache) > maxTranscriptCacheEntries {
+			var oldestKey string
+			var oldestNano int64
+			for k, v := range m.transcriptCache {
+				if k == convID {
+					continue
+				}
+				ts := v.effectiveAccessedNano()
+				if oldestKey == "" || ts < oldestNano {
+					oldestKey = k
+					oldestNano = ts
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
 			delete(m.transcriptCache, oldestKey)
 		}
-	}
-	m.mu.Unlock()
-	return entry, nil
+		m.mu.Unlock()
+		return entry, nil
+	})
 }
 
 func (m *agyManager) summarizeConversationMetaCached(convID string, fi os.FileInfo) AgyConversationSummary {
@@ -7273,7 +8216,7 @@ func registerAgyChatRoutes(
 		if !isValidConvID(convID) {
 			curDraft := drafts.Get("", boundPID)
 			liveTitle := mgr.liveTitle(boundPID, getCachedTitle)
-			sv := mgr.resolveUnifiedSessionState("", boundPID, stateIdle, "", 0, hookRunState, hookStateReason, liveTitle, 0, 0, 0)
+			sv := mgr.resolveUnifiedSessionStateNonBlocking("", boundPID, stateIdle, "", 0, hookRunState, hookStateReason, liveTitle, 0, 0, 0)
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			resp := map[string]any{
@@ -7317,7 +8260,7 @@ func registerAgyChatRoutes(
 				prov, _ := splitConvID(convID)
 				curDraft := drafts.Get(convID, boundPID)
 				liveTitle := mgr.liveTitle(boundPID, getCachedTitle)
-				sv := mgr.resolveUnifiedSessionState(convID, boundPID, stateIdle, "", 0, hookRunState, hookStateReason, liveTitle, 0, 0, 0)
+				sv := mgr.resolveUnifiedSessionStateNonBlocking(convID, boundPID, stateIdle, "", 0, hookRunState, hookStateReason, liveTitle, 0, 0, 0)
 				w.Header().Set("Content-Type", "application/json; charset=utf-8")
 				w.Header().Set("Cache-Control", "no-store")
 				resp := map[string]any{
@@ -7366,7 +8309,7 @@ func registerAgyChatRoutes(
 		if activeTasks == nil {
 			activeTasks = []AgyTaskSummary{}
 		}
-		sv := mgr.resolveUnifiedSessionStateWithSize(convID, boundPID, parsed.runState, parsed.stateReason, parsed.stateSeq, parsed.size, hookRunState, hookStateReason, liveTitle, runningTasks, runningSubagents, waitingTimers)
+		sv := mgr.resolveUnifiedSessionStateWithSizeNonBlocking(convID, boundPID, parsed.runState, parsed.stateReason, parsed.stateSeq, parsed.size, hookRunState, hookStateReason, liveTitle, runningTasks, runningSubagents, waitingTimers)
 		pageItems, hasMore := sliceChatItemsWithIncludeSeq(parsed.items, beforeSeq, includeSeq, limit)
 		respType := "snapshot"
 		if beforeSeq > 0 {
@@ -8454,11 +9397,11 @@ func registerAgyChatRoutes(
 			rmSig := resumeMetaViewSig(curResumeMeta)
 			pendingAuth := mgr.authPrompts.GetForWT(bpid)
 			authSig := authPromptSig(pendingAuth)
-			retryEx := mgr.isRetryExhausted(bpid)
+			retryEx := mgr.isRetryExhaustedNonBlocking(bpid)
 			draftChanged := curDraft.UpdatedAt != lastDraftAt || len(curDraft.Text) != lastDraftLen || authSig != lastAuthPromptSig || dRev != lastDismissRev || roleSig != lastRoleSig || curAlias != lastAlias || tSig != lastTeamSig || rmSig != lastResumeMetaSig
 			if !isValidConvID(cid) {
 				liveTitle := mgr.liveTitle(bpid, getCachedTitle)
-				sv := mgr.resolveUnifiedSessionState("", bpid, stateIdle, "", 0, hookRun, hookReason, liveTitle, 0, 0, 0)
+				sv := mgr.resolveUnifiedSessionStateNonBlocking("", bpid, stateIdle, "", 0, hookRun, hookReason, liveTitle, 0, 0, 0)
 				if force || !sentInitial || !lastSentEmpty || lastSentConvID != "" || bpid != lastSentBound || qRev != lastQueueRev || draftChanged || sv.State != lastSentRun || sv.Reason != lastSentReason {
 					return sendEmptySnapshot("", "", bpid, curDraft, pendingAuth, curAlias, curRole, nil, curResumeMeta, sv)
 				}
@@ -8557,7 +9500,7 @@ func registerAgyChatRoutes(
 			prov, tp := resolveSessionPath(cid)
 			if tp == "" {
 				liveTitle := mgr.liveTitle(bpid, getCachedTitle)
-				sv := mgr.resolveUnifiedSessionState(cid, bpid, stateIdle, "", 0, hookRun, hookReason, liveTitle, 0, 0, 0)
+				sv := mgr.resolveUnifiedSessionStateNonBlocking(cid, bpid, stateIdle, "", 0, hookRun, hookReason, liveTitle, 0, 0, 0)
 				if bpid != 0 && (force || !sentInitial || !lastSentEmpty || lastSentConvID != cid || bpid != lastSentBound || qRev != lastQueueRev || draftChanged || sv.State != lastSentRun || sv.Reason != lastSentReason) {
 					return sendEmptySnapshot(cid, prov, bpid, curDraft, pendingAuth, curAlias, curRole, curTeam, curResumeMeta, sv)
 				}
@@ -8566,7 +9509,7 @@ func registerAgyChatRoutes(
 			fi, err := os.Stat(tp)
 			if err != nil {
 				liveTitle := mgr.liveTitle(bpid, getCachedTitle)
-				sv := mgr.resolveUnifiedSessionState(cid, bpid, stateIdle, "", 0, hookRun, hookReason, liveTitle, 0, 0, 0)
+				sv := mgr.resolveUnifiedSessionStateNonBlocking(cid, bpid, stateIdle, "", 0, hookRun, hookReason, liveTitle, 0, 0, 0)
 				if bpid != 0 && os.IsNotExist(err) && (force || !sentInitial || !lastSentEmpty || lastSentConvID != cid || bpid != lastSentBound || qRev != lastQueueRev || draftChanged || sv.State != lastSentRun || sv.Reason != lastSentReason) {
 					return sendEmptySnapshot(cid, prov, bpid, curDraft, pendingAuth, curAlias, curRole, curTeam, curResumeMeta, sv)
 				}
@@ -8613,7 +9556,7 @@ func registerAgyChatRoutes(
 			if chatTitle == "" {
 				chatTitle = parsed.title
 			}
-			sv := mgr.resolveUnifiedSessionStateWithSize(cid, bpid, parsed.runState, parsed.stateReason, parsed.stateSeq, parsed.size, hookRun, hookReason, liveTitle, runningTasks, runningSubagents, waitingTimers)
+			sv := mgr.resolveUnifiedSessionStateWithSizeNonBlocking(cid, bpid, parsed.runState, parsed.stateReason, parsed.stateSeq, parsed.size, hookRun, hookReason, liveTitle, runningTasks, runningSubagents, waitingTimers)
 			runState := sv.State
 
 			var outItems []AgyChatItem

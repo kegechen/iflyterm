@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -156,18 +158,58 @@ type cachedSideThreadMeta struct {
 	updatedAt      string
 }
 
-type cachedTelemetry struct {
-	size    int64
-	modNano int64
+const maxTelemetryCacheEntries = 128
+
+// Test hook invoked whenever parseAgyTelemetryIncremental executes a real parse (incremental vs full).
+var onAgyTelemetryParsedForTest func(convID string, incremental bool)
+
+type pendingRunCall struct {
+	summary         string
+	kind            string
+	label           string
+	isDaemon        bool
+	isTimer         bool
+	durationSeconds int
+	cronExpression  string
+	timerCondition  string
+}
+
+type telemetryParseState struct {
+	stats             AgyContextStats
+	meta              agyTranscriptMeta
+	tasksByID         map[string]*AgyBgTask
+	taskOrder         []string
+	pendingRunCalls   []pendingRunCall
+	pendingSubCalls   []pendingSubagentCall
+	lastSampleStep    int
+	byteOffset        int64
+	headerFingerprint fileHeaderFingerprint
+	tailFingerprint   fileTailFingerprint
+}
+
+type telemetryFlightResult struct {
 	ctx     AgyContextStats
 	tasks   []AgyBgTask
 	meta    agyTranscriptMeta
+	modTime time.Time
+}
+
+type cachedTelemetry struct {
+	size             int64
+	modNano          int64
+	ctx              AgyContextStats
+	tasks            []AgyBgTask
+	meta             agyTranscriptMeta
+	state            *telemetryParseState
+	accessedUnixNano *atomic.Int64
 }
 
 type telemetryStore struct {
 	mu             sync.RWMutex
 	byConv         map[string]cachedTelemetry
 	sideByConv     map[string]cachedSideThreadMeta
+	lruClock       atomic.Int64
+	sf             convSingleflight[telemetryFlightResult]
 	extBuildMu     sync.Mutex
 	extBuildsCache []ExternalBuildStatus
 	extBuildsReady bool
@@ -836,6 +878,9 @@ func (ts *telemetryStore) getFullForConversation(convID string) (AgyContextStats
 
 	ts.mu.RLock()
 	if c, ok := ts.byConv[convID]; ok && c.size == size && c.modNano == modNano {
+		if c.accessedUnixNano != nil {
+			c.accessedUnixNano.Store(nextMonotonicUnixNano(&ts.lruClock))
+		}
 		tasksCopy := make([]AgyBgTask, len(c.tasks))
 		copy(tasksCopy, c.tasks)
 		ctxCopy := c.ctx
@@ -846,32 +891,104 @@ func (ts *telemetryStore) getFullForConversation(convID string) (AgyContextStats
 	}
 	ts.mu.RUnlock()
 
-	var ctxStats AgyContextStats
-	var tasks []AgyBgTask
-	var meta agyTranscriptMeta
-	if isAgyFamilyProvider(prov) {
-		ctxStats, tasks, meta = parseFullAgyTelemetry(convID, tp)
-	} else {
-		ctxStats, tasks = parseTelemetryByConvID(convID)
-	}
-	refreshTaskLogStats(tasks, fi.ModTime())
+	res, err := ts.sf.Do(convID, func() (telemetryFlightResult, error) {
+		curFi, serr := os.Stat(tp)
+		if serr != nil {
+			return telemetryFlightResult{}, serr
+		}
+		curSize := curFi.Size()
+		curModNano := curFi.ModTime().UnixNano()
 
-	ts.mu.Lock()
-	if len(ts.byConv) > 128 {
-		ts.byConv = make(map[string]cachedTelemetry)
-	}
-	ts.byConv[convID] = cachedTelemetry{
-		size:    size,
-		modNano: modNano,
-		ctx:     ctxStats,
-		tasks:   tasks,
-		meta:    meta,
-	}
-	ts.mu.Unlock()
+		ts.mu.RLock()
+		prev, hasPrev := ts.byConv[convID]
+		if hasPrev && prev.size == curSize && prev.modNano == curModNano {
+			if prev.accessedUnixNano != nil {
+				prev.accessedUnixNano.Store(nextMonotonicUnixNano(&ts.lruClock))
+			}
+			hit := telemetryFlightResult{
+				ctx:     prev.ctx,
+				tasks:   prev.tasks,
+				meta:    prev.meta,
+				modTime: curFi.ModTime(),
+			}
+			ts.mu.RUnlock()
+			return hit, nil
+		}
+		var prevState *telemetryParseState
+		if hasPrev {
+			prevState = prev.state
+		}
+		ts.mu.RUnlock()
 
-	tasksCopy := make([]AgyBgTask, len(tasks))
-	copy(tasksCopy, tasks)
-	return ctxStats, tasksCopy, cloneTranscriptMeta(meta)
+		var (
+			ctxStats      AgyContextStats
+			tasks         []AgyBgTask
+			meta          agyTranscriptMeta
+			nextState     *telemetryParseState
+			storedSize    = curSize
+			storedModNano = curModNano
+			modTime       = curFi.ModTime()
+		)
+		if isAgyFamilyProvider(prov) {
+			ctxStats, tasks, meta, nextState, storedSize, storedModNano, modTime = parseAgyTelemetryIncremental(convID, tp, prevState)
+		} else {
+			ctxStats, tasks = parseTelemetryByConvID(convID)
+		}
+
+		accAtom := new(atomic.Int64)
+		accAtom.Store(nextMonotonicUnixNano(&ts.lruClock))
+
+		ts.mu.Lock()
+		if ts.byConv == nil {
+			ts.byConv = make(map[string]cachedTelemetry)
+		}
+		ts.byConv[convID] = cachedTelemetry{
+			size:             storedSize,
+			modNano:          storedModNano,
+			ctx:              ctxStats,
+			tasks:            tasks,
+			meta:             meta,
+			state:            nextState,
+			accessedUnixNano: accAtom,
+		}
+		for len(ts.byConv) > maxTelemetryCacheEntries {
+			var oldestKey string
+			var oldestNano int64
+			for k, v := range ts.byConv {
+				if k == convID {
+					continue
+				}
+				var tsNano int64
+				if v.accessedUnixNano != nil {
+					tsNano = v.accessedUnixNano.Load()
+				}
+				if oldestKey == "" || tsNano < oldestNano {
+					oldestKey = k
+					oldestNano = tsNano
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(ts.byConv, oldestKey)
+		}
+		ts.mu.Unlock()
+
+		return telemetryFlightResult{
+			ctx:     ctxStats,
+			tasks:   tasks,
+			meta:    meta,
+			modTime: modTime,
+		}, nil
+	})
+	if err != nil {
+		return AgyContextStats{}, nil, agyTranscriptMeta{}
+	}
+
+	tasksCopy := make([]AgyBgTask, len(res.tasks))
+	copy(tasksCopy, res.tasks)
+	refreshTaskLogStats(tasksCopy, res.modTime)
+	return res.ctx, tasksCopy, cloneTranscriptMeta(res.meta)
 }
 
 func cloneTranscriptMeta(m agyTranscriptMeta) agyTranscriptMeta {
@@ -936,401 +1053,453 @@ func parseKillSubagentIDs(raw any) []string {
 	return nil
 }
 
-func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, agyTranscriptMeta) {
-	prov, rawConvID := splitConvID(convID)
-	var stats AgyContextStats
-	stats.ContextLimit = 1_000_000
-	meta := agyTranscriptMeta{
-		subagents: make(map[string]*parentSubagentRef),
+func newTelemetryParseState() *telemetryParseState {
+	return &telemetryParseState{
+		stats: AgyContextStats{
+			ContextLimit: 1_000_000,
+		},
+		meta: agyTranscriptMeta{
+			subagents: make(map[string]*parentSubagentRef),
+		},
+		tasksByID:      make(map[string]*AgyBgTask),
+		lastSampleStep: -100,
 	}
+}
 
-	f, err := os.Open(path)
-	if err != nil {
-		return stats, nil, meta
+func cloneTelemetryParseState(s *telemetryParseState) *telemetryParseState {
+	if s == nil {
+		return newTelemetryParseState()
 	}
-	defer f.Close()
-
-	tasksByID := make(map[string]*AgyBgTask)
-	var taskOrder []string
-	type pendingRunCall struct {
-		summary         string
-		kind            string
-		label           string
-		isDaemon        bool
-		isTimer         bool
-		durationSeconds int
-		cronExpression  string
-		timerCondition  string
+	out := &telemetryParseState{
+		stats:             s.stats,
+		meta:              cloneTranscriptMeta(s.meta),
+		tasksByID:         make(map[string]*AgyBgTask, len(s.tasksByID)),
+		lastSampleStep:    s.lastSampleStep,
+		byteOffset:        s.byteOffset,
+		headerFingerprint: s.headerFingerprint,
+		tailFingerprint:   s.tailFingerprint,
 	}
-	var pendingRunCalls []pendingRunCall
-	var pendingSubCalls []pendingSubagentCall
+	if out.meta.subagents == nil {
+		out.meta.subagents = make(map[string]*parentSubagentRef)
+	}
+	for k, v := range s.tasksByID {
+		if v == nil {
+			continue
+		}
+		cp := *v
+		if v.ExitCode != nil {
+			ec := *v.ExitCode
+			cp.ExitCode = &ec
+		}
+		out.tasksByID[k] = &cp
+	}
+	if len(s.taskOrder) > 0 {
+		out.taskOrder = make([]string, len(s.taskOrder))
+		copy(out.taskOrder, s.taskOrder)
+	}
+	if len(s.pendingRunCalls) > 0 {
+		out.pendingRunCalls = make([]pendingRunCall, len(s.pendingRunCalls))
+		copy(out.pendingRunCalls, s.pendingRunCalls)
+	}
+	if len(s.pendingSubCalls) > 0 {
+		out.pendingSubCalls = make([]pendingSubagentCall, len(s.pendingSubCalls))
+		copy(out.pendingSubCalls, s.pendingSubCalls)
+	}
+	return out
+}
 
+func applyAgyTelemetryStep(state *telemetryParseState, prov, rawConvID string, st rawTelemetryStep) {
 	ensureSubRef := func(subID string) *parentSubagentRef {
-		if ref, ok := meta.subagents[subID]; ok {
+		if ref, ok := state.meta.subagents[subID]; ok {
 			return ref
 		}
 		ref := &parentSubagentRef{ConversationID: subID}
-		meta.subagents[subID] = ref
-		meta.subOrder = append(meta.subOrder, subID)
+		state.meta.subagents[subID] = ref
+		state.meta.subOrder = append(state.meta.subOrder, subID)
 		return ref
 	}
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
+	state.stats.TotalSteps++
+	if st.StepIndex > state.meta.maxStepIndex {
+		state.meta.maxStepIndex = st.StepIndex
+	}
+	if st.CreatedAt != "" {
+		if ts, err := time.Parse(time.RFC3339, st.CreatedAt); err == nil {
+			if state.meta.firstStepAt.IsZero() || ts.Before(state.meta.firstStepAt) {
+				state.meta.firstStepAt = ts
+			}
+			if ts.After(state.meta.lastStepAt) {
+				state.meta.lastStepAt = ts
+			}
+			if st.Type == "USER_INPUT" || st.StepIndex-state.lastSampleStep >= 15 {
+				state.meta.stepTimes = append(state.meta.stepTimes, stepTimePoint{step: st.StepIndex, at: ts})
+				state.lastSampleStep = st.StepIndex
+			}
+		}
+	}
 
-	lastSampleStep := -100
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
+	switch {
+	case st.Type == "USER_INPUT" && st.Source == "USER_EXPLICIT":
+		state.pendingRunCalls = nil
+		state.pendingSubCalls = nil
+		if strings.Contains(st.Content, "<CONTEXT_SUMMARY>") {
+			state.stats.CompactCount++
+		} else {
+			state.stats.UserTurns++
 		}
-		var st rawTelemetryStep
-		if err := json.Unmarshal(line, &st); err != nil {
-			continue
+	case st.Type == "CHECKPOINT":
+		state.stats.CompactCount++
+	case st.Type == "PLANNER_RESPONSE":
+		state.pendingRunCalls = nil
+		state.pendingSubCalls = nil
+		if st.Model != "" {
+			state.stats.Model = st.Model
 		}
-		stats.TotalSteps++
-		if st.StepIndex > meta.maxStepIndex {
-			meta.maxStepIndex = st.StepIndex
+		if st.InputTokens > 0 || st.CacheReadTokens > 0 {
+			state.stats.InputTokens = st.InputTokens
+			state.stats.CacheReadTokens = st.CacheReadTokens
+			state.stats.OutputTokens = st.OutputTokens
+			state.stats.ContextUsed = st.InputTokens + st.CacheReadTokens
 		}
-		if st.CreatedAt != "" {
-			if ts, err := time.Parse(time.RFC3339, st.CreatedAt); err == nil {
-				if meta.firstStepAt.IsZero() || ts.Before(meta.firstStepAt) {
-					meta.firstStepAt = ts
-				}
-				if ts.After(meta.lastStepAt) {
-					meta.lastStepAt = ts
-				}
-				if st.Type == "USER_INPUT" || st.StepIndex-lastSampleStep >= 15 {
-					meta.stepTimes = append(meta.stepTimes, stepTimePoint{step: st.StepIndex, at: ts})
-					lastSampleStep = st.StepIndex
-				}
-			}
-		}
-
-		switch {
-		case st.Type == "USER_INPUT" && st.Source == "USER_EXPLICIT":
-			pendingRunCalls = nil
-			pendingSubCalls = nil
-			if strings.Contains(st.Content, "<CONTEXT_SUMMARY>") {
-				stats.CompactCount++
-			} else {
-				stats.UserTurns++
-			}
-		case st.Type == "CHECKPOINT":
-			stats.CompactCount++
-		case st.Type == "PLANNER_RESPONSE":
-			pendingRunCalls = nil
-			pendingSubCalls = nil
-			if st.Model != "" {
-				stats.Model = st.Model
-			}
-			if st.InputTokens > 0 || st.CacheReadTokens > 0 {
-				stats.InputTokens = st.InputTokens
-				stats.CacheReadTokens = st.CacheReadTokens
-				stats.OutputTokens = st.OutputTokens
-				stats.ContextUsed = st.InputTokens + st.CacheReadTokens
-			}
-			stats.ToolCallsCount += len(st.ToolCalls)
-			for _, tc := range st.ToolCalls {
-				switch tc.Name {
-				case "run_command":
-					summary := cleanOptionalArgString(tc.Args, "toolSummary")
-					cmdLine := cleanOptionalArgString(tc.Args, "CommandLine")
-					kind, label := classifyBgTaskKind("run_command", cmdLine, summary)
-					isDaemon := false
-					if d, ok := tc.Args["IsDaemon"].(bool); ok {
-						isDaemon = d
-					}
-					pendingRunCalls = append(pendingRunCalls, pendingRunCall{
-						summary:  summary,
-						kind:     kind,
-						label:    label,
-						isDaemon: isDaemon,
-					})
-				case "run_workflow":
-					summary := cleanOptionalArgString(tc.Args, "Description")
-					if summary == "" {
-						summary = "工作流任务"
-					}
-					pendingRunCalls = append(pendingRunCalls, pendingRunCall{
-						summary: summary,
-						kind:    "workflow",
-						label:   "workflow",
-					})
-				case "schedule":
-					summary := cleanOptionalArgString(tc.Args, "Prompt")
-					if summary == "" {
-						summary = "定时任务"
-					}
-					isDaemon := false
-					if d, ok := tc.Args["IsDaemon"].(bool); ok {
-						isDaemon = d
-					}
-					pendingRunCalls = append(pendingRunCalls, pendingRunCall{
-						summary:         summary,
-						isDaemon:        isDaemon,
-						isTimer:         true,
-						durationSeconds: cleanArgInt(tc.Args["DurationSeconds"]),
-						cronExpression:  truncateRunes(cleanOptionalArgString(tc.Args, "CronExpression"), 64),
-						timerCondition:  truncateRunes(cleanOptionalArgString(tc.Args, "TimerCondition"), 64),
-					})
-				case "manage_task":
-					action := strings.ToLower(cleanArgString(tc.Args["Action"]))
-					if action == "kill" {
-						rawTID := cleanArgString(tc.Args["TaskId"])
-						if idx := strings.LastIndex(rawTID, "/"); idx >= 0 {
-							rawTID = rawTID[idx+1:]
-						}
-						if t, ok := tasksByID[rawTID]; ok && t.Status == "running" {
-							t.Status = "done"
-							if st.CreatedAt != "" {
-								t.UpdatedAt = st.CreatedAt
-							}
-						}
-					}
-				case "invoke_subagent":
-					pendingSubCalls = append(pendingSubCalls, pendingSubagentCall{
-						role:      cleanArgString(tc.Args["Role"]),
-						agentType: cleanArgString(tc.Args["TypeName"]),
-						prompt:    cleanArgString(tc.Args["Prompt"]),
-						createdAt: st.CreatedAt,
-					})
-				case "manage_subagents":
-					action := strings.ToLower(cleanArgString(tc.Args["Action"]))
-					if action == "kill_all" {
-						for _, ref := range meta.subagents {
-							ref.Killed = true
-						}
-					} else if action == "kill" {
-						for _, id := range parseKillSubagentIDs(tc.Args["ConversationIds"]) {
-							if ref, ok := meta.subagents[id]; ok {
-								ref.Killed = true
-							}
-						}
-					}
-				}
-			}
-		case st.Type == "GENERIC" && st.Source == "MODEL":
-			if m := bgTaskStartRe.FindStringSubmatch(st.Content); len(m) >= 2 {
-				tid := m[1]
-				if existing, exists := tasksByID[tid]; exists && existing.Status != "running" {
-					continue
-				}
-				fallbackSum := ""
-				kind := ""
-				label := ""
+		state.stats.ToolCallsCount += len(st.ToolCalls)
+		for _, tc := range st.ToolCalls {
+			switch tc.Name {
+			case "run_command":
+				summary := cleanOptionalArgString(tc.Args, "toolSummary")
+				cmdLine := cleanOptionalArgString(tc.Args, "CommandLine")
+				kind, label := classifyBgTaskKind("run_command", cmdLine, summary)
 				isDaemon := false
-				isTimer := false
-				durationSec := 0
-				cronExpr := ""
-				timerCond := ""
-				lowContent := strings.ToLower(st.Content)
-				contentLooksTimer := strings.Contains(lowContent, "timer (") ||
-					strings.Contains(lowContent, "timer:") ||
-					strings.Contains(lowContent, "cron (") ||
-					strings.Contains(lowContent, "cron:") ||
-					strings.Contains(lowContent, "scheduled timer") ||
-					strings.Contains(lowContent, "schedule tool") ||
-					strings.Contains(lowContent, "one-shot timer")
-				if len(pendingRunCalls) > 0 {
-					matchIdx := -1
-					rawDesc := extractTaskDescription(st.Content, "", "")
-					if rawDesc != "" {
-						lowDesc := strings.ToLower(rawDesc)
-						for idx, cand := range pendingRunCalls {
-							if cand.summary == "" {
-								continue
-							}
-							lowSum := strings.ToLower(cand.summary)
-							if lowDesc == lowSum || strings.Contains(lowDesc, lowSum) || strings.Contains(lowSum, lowDesc) {
-								matchIdx = idx
-								break
-							}
-						}
+				if d, ok := tc.Args["IsDaemon"].(bool); ok {
+					isDaemon = d
+				}
+				state.pendingRunCalls = append(state.pendingRunCalls, pendingRunCall{
+					summary:  summary,
+					kind:     kind,
+					label:    label,
+					isDaemon: isDaemon,
+				})
+			case "run_workflow":
+				summary := cleanOptionalArgString(tc.Args, "Description")
+				if summary == "" {
+					summary = "工作流任务"
+				}
+				state.pendingRunCalls = append(state.pendingRunCalls, pendingRunCall{
+					summary: summary,
+					kind:    "workflow",
+					label:   "workflow",
+				})
+			case "schedule":
+				summary := cleanOptionalArgString(tc.Args, "Prompt")
+				if summary == "" {
+					summary = "定时任务"
+				}
+				isDaemon := false
+				if d, ok := tc.Args["IsDaemon"].(bool); ok {
+					isDaemon = d
+				}
+				state.pendingRunCalls = append(state.pendingRunCalls, pendingRunCall{
+					summary:         summary,
+					isDaemon:        isDaemon,
+					isTimer:         true,
+					durationSeconds: cleanArgInt(tc.Args["DurationSeconds"]),
+					cronExpression:  truncateRunes(cleanOptionalArgString(tc.Args, "CronExpression"), 64),
+					timerCondition:  truncateRunes(cleanOptionalArgString(tc.Args, "TimerCondition"), 64),
+				})
+			case "manage_task":
+				action := strings.ToLower(cleanArgString(tc.Args["Action"]))
+				if action == "kill" {
+					rawTID := cleanArgString(tc.Args["TaskId"])
+					if idx := strings.LastIndex(rawTID, "/"); idx >= 0 {
+						rawTID = rawTID[idx+1:]
 					}
-					if matchIdx < 0 && contentLooksTimer {
-						for idx, cand := range pendingRunCalls {
-							if cand.isTimer {
-								matchIdx = idx
-								break
-							}
-						}
-					}
-					if matchIdx < 0 {
-						matchIdx = 0
-					}
-					picked := pendingRunCalls[matchIdx]
-					fallbackSum = picked.summary
-					kind = picked.kind
-					label = picked.label
-					isDaemon = picked.isDaemon
-					isTimer = picked.isTimer
-					durationSec = picked.durationSeconds
-					cronExpr = picked.cronExpression
-					timerCond = picked.timerCondition
-					pendingRunCalls = append(pendingRunCalls[:matchIdx], pendingRunCalls[matchIdx+1:]...)
-				}
-				if !isTimer && contentLooksTimer {
-					isTimer = true
-				}
-				if isTimer {
-					kind = ""
-					label = ""
-					if cronExpr == "" {
-						cronExpr = parseTimerDescCron(st.Content)
-					}
-					if cronExpr == "" && durationSec == 0 {
-						durationSec = parseTimerDescDurationSeconds(st.Content)
-					}
-				}
-				fireAt := ""
-				if isTimer && cronExpr == "" && durationSec > 0 {
-					fireAt = computeTimerFireAt(st.CreatedAt, durationSec)
-				}
-				desc := extractTaskDescription(st.Content, fallbackSum, tid)
-				if !isTimer && kind == "" {
-					kind, label = classifyBgTaskKind("run_command", "", desc)
-				}
-				defaultLogPath := filepath.Join(agyBrainDirForProvider(prov), rawConvID, ".system_generated", "tasks", tid+".log")
-				logPath := defaultLogPath
-				if lm := bgTaskLogRe.FindStringSubmatch(st.Content); len(lm) >= 2 {
-					logPath = resolveSafeTaskLogPath(lm[1], defaultLogPath)
-				}
-				if _, exists := tasksByID[tid]; !exists {
-					taskOrder = append(taskOrder, tid)
-				}
-				tasksByID[tid] = &AgyBgTask{
-					TaskID:          tid,
-					Kind:            kind,
-					Label:           label,
-					Description:     desc,
-					Status:          "running",
-					IsDaemon:        isDaemon,
-					IsTimer:         isTimer,
-					DurationSeconds: durationSec,
-					CronExpression:  cronExpr,
-					TimerCondition:  timerCond,
-					FireAt:          fireAt,
-					LogPath:         logPath,
-					StartedAt:       st.CreatedAt,
-					UpdatedAt:       st.CreatedAt,
-				}
-			} else if sm := subagentCreatedRe.FindStringSubmatch(st.Content); len(sm) >= 2 {
-				subID := sm[1]
-				ref := ensureSubRef(subID)
-				ref.Killed = false
-				if len(pendingSubCalls) > 0 {
-					call := pendingSubCalls[0]
-					pendingSubCalls = pendingSubCalls[1:]
-					if call.role != "" {
-						ref.Role = call.role
-					}
-					if call.agentType != "" {
-						ref.AgentType = call.agentType
-					}
-					if call.prompt != "" {
-						ref.Prompt = call.prompt
-					}
-					if ref.CreatedAt == "" {
-						ref.CreatedAt = call.createdAt
-					}
-				}
-				if st.CreatedAt != "" {
-					ref.UpdatedAt = st.CreatedAt
-				}
-			} else if mm := manageSubagentsArrRe.FindStringSubmatch(st.Content); len(mm) >= 2 {
-				var activeList []struct {
-					Role           string `json:"role"`
-					Type           string `json:"type"`
-					ConversationID string `json:"conversationId"`
-				}
-				if json.Unmarshal([]byte(mm[1]), &activeList) == nil {
-					for _, item := range activeList {
-						if !isValidConvID(item.ConversationID) {
-							continue
-						}
-						ref := ensureSubRef(item.ConversationID)
-						if ref.Role == "" && item.Role != "" {
-							ref.Role = item.Role
-						}
-						if ref.AgentType == "" && item.Type != "" {
-							ref.AgentType = item.Type
-						}
-					}
-				}
-			}
-		case st.Type == "SYSTEM_MESSAGE":
-			msgSender := ""
-			if sm := msgAnySenderRe.FindStringSubmatch(st.Content); len(sm) >= 2 {
-				msgSender = strings.TrimSpace(sm[1])
-			}
-			if m := bgTaskDoneRe.FindStringSubmatch(st.Content); len(m) >= 2 {
-				tid := m[1]
-				if msgSender == "" {
-					msgSender = rawConvID + "/" + tid
-				}
-				t, ok := tasksByID[tid]
-				if !ok {
-					t = &AgyBgTask{
-						TaskID:  tid,
-						LogPath: filepath.Join(agyBrainDirForProvider(prov), rawConvID, ".system_generated", "tasks", tid+".log"),
-					}
-					tasksByID[tid] = t
-					taskOrder = append(taskOrder, tid)
-				}
-				if dm := bgTaskDurRe.FindStringSubmatch(st.Content); len(dm) >= 2 {
-					t.Duration = strings.TrimSpace(dm[1])
-				}
-				status := "done"
-				if em := bgTaskExitRe.FindStringSubmatch(st.Content); len(em) >= 2 {
-					if code, err := strconv.Atoi(em[1]); err == nil {
-						t.ExitCode = &code
-						if code != 0 {
-							status = "failed"
-						}
-					}
-				}
-				t.Status = status
-				t.UpdatedAt = st.CreatedAt
-			} else if sm := bgTaskSenderRe.FindStringSubmatch(st.Content); len(sm) >= 2 {
-				if t, ok := tasksByID[sm[1]]; ok && t.Status == "running" && t.CronExpression == "" {
-					t.Status = "done"
-					t.UpdatedAt = st.CreatedAt
-				}
-			} else if ssm := subagentSenderRe.FindStringSubmatch(st.Content); len(ssm) >= 2 {
-				subID := ssm[1]
-				if subID != rawConvID {
-					ref := ensureSubRef(subID)
-					if body := extractInterAgentMessage(st.Content); body != "" {
-						ref.LastReply = truncateRunes(strings.ReplaceAll(body, "\n", " "), 96)
-					}
-					if st.CreatedAt != "" {
-						ref.UpdatedAt = st.CreatedAt
-					}
-				}
-			}
-			// A one-shot timer with TimerCondition ("any" or matching sender) is silently
-			// cancelled by the runtime when a matching message arrives, without emitting a
-			// separate finished event for the timer task itself.
-			if msgSender != "" {
-				for _, t := range tasksByID {
-					if t == nil || t.Status != "running" || !t.IsTimer || t.CronExpression != "" {
-						continue
-					}
-					if strings.HasSuffix(msgSender, "/"+t.TaskID) {
-						continue
-					}
-					if timerConditionMatchedBySender(t.TimerCondition, msgSender) {
+					if t, ok := state.tasksByID[rawTID]; ok && t.Status == "running" {
 						t.Status = "done"
 						if st.CreatedAt != "" {
 							t.UpdatedAt = st.CreatedAt
 						}
 					}
 				}
+			case "invoke_subagent":
+				state.pendingSubCalls = append(state.pendingSubCalls, pendingSubagentCall{
+					role:      cleanArgString(tc.Args["Role"]),
+					agentType: cleanArgString(tc.Args["TypeName"]),
+					prompt:    cleanArgString(tc.Args["Prompt"]),
+					createdAt: st.CreatedAt,
+				})
+			case "manage_subagents":
+				action := strings.ToLower(cleanArgString(tc.Args["Action"]))
+				if action == "kill_all" {
+					for _, ref := range state.meta.subagents {
+						ref.Killed = true
+					}
+				} else if action == "kill" {
+					for _, id := range parseKillSubagentIDs(tc.Args["ConversationIds"]) {
+						if ref, ok := state.meta.subagents[id]; ok {
+							ref.Killed = true
+						}
+					}
+				}
+			}
+		}
+	case st.Type == "GENERIC" && st.Source == "MODEL":
+		if m := bgTaskStartRe.FindStringSubmatch(st.Content); len(m) >= 2 {
+			tid := m[1]
+			if existing, exists := state.tasksByID[tid]; exists && existing.Status != "running" {
+				return
+			}
+			fallbackSum := ""
+			kind := ""
+			label := ""
+			isDaemon := false
+			isTimer := false
+			durationSec := 0
+			cronExpr := ""
+			timerCond := ""
+			lowContent := strings.ToLower(st.Content)
+			contentLooksTimer := strings.Contains(lowContent, "timer (") ||
+				strings.Contains(lowContent, "timer:") ||
+				strings.Contains(lowContent, "cron (") ||
+				strings.Contains(lowContent, "cron:") ||
+				strings.Contains(lowContent, "scheduled timer") ||
+				strings.Contains(lowContent, "schedule tool") ||
+				strings.Contains(lowContent, "one-shot timer")
+			if len(state.pendingRunCalls) > 0 {
+				matchIdx := -1
+				rawDesc := extractTaskDescription(st.Content, "", "")
+				if rawDesc != "" {
+					lowDesc := strings.ToLower(rawDesc)
+					for idx, cand := range state.pendingRunCalls {
+						if cand.summary == "" {
+							continue
+						}
+						lowSum := strings.ToLower(cand.summary)
+						if lowDesc == lowSum || strings.Contains(lowDesc, lowSum) || strings.Contains(lowSum, lowDesc) {
+							matchIdx = idx
+							break
+						}
+					}
+				}
+				if matchIdx < 0 && contentLooksTimer {
+					for idx, cand := range state.pendingRunCalls {
+						if cand.isTimer {
+							matchIdx = idx
+							break
+						}
+					}
+				}
+				if matchIdx < 0 {
+					matchIdx = 0
+				}
+				picked := state.pendingRunCalls[matchIdx]
+				fallbackSum = picked.summary
+				kind = picked.kind
+				label = picked.label
+				isDaemon = picked.isDaemon
+				isTimer = picked.isTimer
+				durationSec = picked.durationSeconds
+				cronExpr = picked.cronExpression
+				timerCond = picked.timerCondition
+				state.pendingRunCalls = append(state.pendingRunCalls[:matchIdx], state.pendingRunCalls[matchIdx+1:]...)
+			}
+			if !isTimer && contentLooksTimer {
+				isTimer = true
+			}
+			if isTimer {
+				kind = ""
+				label = ""
+				if cronExpr == "" {
+					cronExpr = parseTimerDescCron(st.Content)
+				}
+				if cronExpr == "" && durationSec == 0 {
+					durationSec = parseTimerDescDurationSeconds(st.Content)
+				}
+			}
+			fireAt := ""
+			if isTimer && cronExpr == "" && durationSec > 0 {
+				fireAt = computeTimerFireAt(st.CreatedAt, durationSec)
+			}
+			desc := extractTaskDescription(st.Content, fallbackSum, tid)
+			if !isTimer && kind == "" {
+				kind, label = classifyBgTaskKind("run_command", "", desc)
+			}
+			defaultLogPath := filepath.Join(agyBrainDirForProvider(prov), rawConvID, ".system_generated", "tasks", tid+".log")
+			logPath := defaultLogPath
+			if lm := bgTaskLogRe.FindStringSubmatch(st.Content); len(lm) >= 2 {
+				logPath = resolveSafeTaskLogPath(lm[1], defaultLogPath)
+			}
+			if _, exists := state.tasksByID[tid]; !exists {
+				state.taskOrder = append(state.taskOrder, tid)
+			}
+			state.tasksByID[tid] = &AgyBgTask{
+				TaskID:          tid,
+				Kind:            kind,
+				Label:           label,
+				Description:     desc,
+				Status:          "running",
+				IsDaemon:        isDaemon,
+				IsTimer:         isTimer,
+				DurationSeconds: durationSec,
+				CronExpression:  cronExpr,
+				TimerCondition:  timerCond,
+				FireAt:          fireAt,
+				LogPath:         logPath,
+				StartedAt:       st.CreatedAt,
+				UpdatedAt:       st.CreatedAt,
+			}
+		} else if sm := subagentCreatedRe.FindStringSubmatch(st.Content); len(sm) >= 2 {
+			subID := sm[1]
+			ref := ensureSubRef(subID)
+			ref.Killed = false
+			if len(state.pendingSubCalls) > 0 {
+				call := state.pendingSubCalls[0]
+				state.pendingSubCalls = state.pendingSubCalls[1:]
+				if call.role != "" {
+					ref.Role = call.role
+				}
+				if call.agentType != "" {
+					ref.AgentType = call.agentType
+				}
+				if call.prompt != "" {
+					ref.Prompt = call.prompt
+				}
+				if ref.CreatedAt == "" {
+					ref.CreatedAt = call.createdAt
+				}
+			}
+			if st.CreatedAt != "" {
+				ref.UpdatedAt = st.CreatedAt
+			}
+		} else if mm := manageSubagentsArrRe.FindStringSubmatch(st.Content); len(mm) >= 2 {
+			var activeList []struct {
+				Role           string `json:"role"`
+				Type           string `json:"type"`
+				ConversationID string `json:"conversationId"`
+			}
+			if json.Unmarshal([]byte(mm[1]), &activeList) == nil {
+				for _, item := range activeList {
+					if !isValidConvID(item.ConversationID) {
+						continue
+					}
+					ref := ensureSubRef(item.ConversationID)
+					if ref.Role == "" && item.Role != "" {
+						ref.Role = item.Role
+					}
+					if ref.AgentType == "" && item.Type != "" {
+						ref.AgentType = item.Type
+					}
+				}
+			}
+		}
+	case st.Type == "SYSTEM_MESSAGE":
+		msgSender := ""
+		if sm := msgAnySenderRe.FindStringSubmatch(st.Content); len(sm) >= 2 {
+			msgSender = strings.TrimSpace(sm[1])
+		}
+		if m := bgTaskDoneRe.FindStringSubmatch(st.Content); len(m) >= 2 {
+			tid := m[1]
+			if msgSender == "" {
+				msgSender = rawConvID + "/" + tid
+			}
+			t, ok := state.tasksByID[tid]
+			if !ok {
+				t = &AgyBgTask{
+					TaskID:  tid,
+					LogPath: filepath.Join(agyBrainDirForProvider(prov), rawConvID, ".system_generated", "tasks", tid+".log"),
+				}
+				state.tasksByID[tid] = t
+				state.taskOrder = append(state.taskOrder, tid)
+			}
+			if dm := bgTaskDurRe.FindStringSubmatch(st.Content); len(dm) >= 2 {
+				t.Duration = strings.TrimSpace(dm[1])
+			}
+			status := "done"
+			if em := bgTaskExitRe.FindStringSubmatch(st.Content); len(em) >= 2 {
+				if code, err := strconv.Atoi(em[1]); err == nil {
+					t.ExitCode = &code
+					if code != 0 {
+						status = "failed"
+					}
+				}
+			}
+			t.Status = status
+			t.UpdatedAt = st.CreatedAt
+		} else if sm := bgTaskSenderRe.FindStringSubmatch(st.Content); len(sm) >= 2 {
+			if t, ok := state.tasksByID[sm[1]]; ok && t.Status == "running" && t.CronExpression == "" {
+				t.Status = "done"
+				t.UpdatedAt = st.CreatedAt
+			}
+		} else if ssm := subagentSenderRe.FindStringSubmatch(st.Content); len(ssm) >= 2 {
+			subID := ssm[1]
+			if subID != rawConvID {
+				ref := ensureSubRef(subID)
+				if body := extractInterAgentMessage(st.Content); body != "" {
+					ref.LastReply = truncateRunes(strings.ReplaceAll(body, "\n", " "), 96)
+				}
+				if st.CreatedAt != "" {
+					ref.UpdatedAt = st.CreatedAt
+				}
+			}
+		}
+		// A one-shot timer with TimerCondition ("any" or matching sender) is silently
+		// cancelled by the runtime when a matching message arrives, without emitting a
+		// separate finished event for the timer task itself.
+		if msgSender != "" {
+			for _, t := range state.tasksByID {
+				if t == nil || t.Status != "running" || !t.IsTimer || t.CronExpression != "" {
+					continue
+				}
+				if strings.HasSuffix(msgSender, "/"+t.TaskID) {
+					continue
+				}
+				if timerConditionMatchedBySender(t.TimerCondition, msgSender) {
+					t.Status = "done"
+					if st.CreatedAt != "" {
+						t.UpdatedAt = st.CreatedAt
+					}
+				}
 			}
 		}
 	}
+}
 
+func scanAgyTelemetryFromReader(r *bufio.Reader, state *telemetryParseState, prov, rawConvID string, allowEOFWithoutLF bool) {
+	for {
+		line, rawBytes, hasNewline, tooLong, err := readBoundedLine(r, maxAgyTranscriptLineBytes)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return
+		}
+		if rawBytes == 0 && errors.Is(err, io.EOF) {
+			return
+		}
+		if hasNewline {
+			state.byteOffset += rawBytes
+			if !tooLong {
+				trimmed := bytes.TrimSpace(line)
+				if len(trimmed) > 0 {
+					var st rawTelemetryStep
+					if json.Unmarshal(trimmed, &st) == nil {
+						applyAgyTelemetryStep(state, prov, rawConvID, st)
+					}
+				}
+			}
+			continue
+		}
+		// Trailing bytes without '\n' at EOF: NEVER advance committed byteOffset.
+		if allowEOFWithoutLF && !tooLong {
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 {
+				var st rawTelemetryStep
+				if json.Unmarshal(trimmed, &st) == nil {
+					applyAgyTelemetryStep(state, prov, rawConvID, st)
+				}
+			}
+		}
+		return
+	}
+}
+
+func finalizeTelemetrySnapshot(state *telemetryParseState) (AgyContextStats, []AgyBgTask, agyTranscriptMeta) {
+	stats := state.stats
 	stats.ContextLimit = estimateModelContextLimit(stats.Model)
 	if stats.ContextLimit > 0 && stats.ContextUsed > 0 {
 		stats.ContextPercent = float64(stats.ContextUsed) * 100.0 / float64(stats.ContextLimit)
@@ -1339,15 +1508,20 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 
 	// Build task list: running first, then newest finished (up to 15).
 	var running, finished []AgyBgTask
-	for i := len(taskOrder) - 1; i >= 0; i-- {
-		t := tasksByID[taskOrder[i]]
+	for i := len(state.taskOrder) - 1; i >= 0; i-- {
+		t := state.tasksByID[state.taskOrder[i]]
 		if t == nil {
 			continue
 		}
-		if t.Status == "running" {
-			running = append(running, *t)
+		cp := *t
+		if t.ExitCode != nil {
+			ec := *t.ExitCode
+			cp.ExitCode = &ec
+		}
+		if cp.Status == "running" {
+			running = append(running, cp)
 		} else {
-			finished = append(finished, *t)
+			finished = append(finished, cp)
 		}
 	}
 	out := append(running, finished...)
@@ -1357,7 +1531,92 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 	if len(out) > 15 {
 		out = out[:15]
 	}
-	return stats, out, meta
+	return stats, out, cloneTranscriptMeta(state.meta)
+}
+
+func parseAgyTelemetryIncremental(
+	convID, path string,
+	prev *telemetryParseState,
+) (AgyContextStats, []AgyBgTask, agyTranscriptMeta, *telemetryParseState, int64, int64, time.Time) {
+	prov, rawConvID := splitConvID(convID)
+	f, err := os.Open(path)
+	if err != nil {
+		empty := newTelemetryParseState()
+		stats, tasks, meta := finalizeTelemetrySnapshot(empty)
+		return stats, tasks, meta, nil, 0, 0, time.Time{}
+	}
+	defer f.Close()
+
+	curFP, fpErr := readHeaderFingerprint(f)
+	preFi, stErr := f.Stat()
+	if fpErr != nil || stErr != nil {
+		empty := newTelemetryParseState()
+		stats, tasks, meta := finalizeTelemetrySnapshot(empty)
+		return stats, tasks, meta, nil, 0, 0, time.Time{}
+	}
+
+	canResume := prev != nil &&
+		prev.byteOffset > 0 &&
+		preFi.Size() >= prev.byteOffset &&
+		headerFingerprintMatches(prev.headerFingerprint, curFP) &&
+		tailFingerprintMatchesAt(f, prev.byteOffset, prev.tailFingerprint)
+
+	var state *telemetryParseState
+	incremental := false
+	if canResume {
+		incremental = true
+		state = cloneTelemetryParseState(prev)
+		if preFi.Size() > prev.byteOffset {
+			if _, err := f.Seek(prev.byteOffset, io.SeekStart); err == nil {
+				reader := bufio.NewReaderSize(f, 64*1024)
+				scanAgyTelemetryFromReader(reader, state, prov, rawConvID, false)
+			}
+		}
+	} else {
+		state = newTelemetryParseState()
+		if _, err := f.Seek(0, io.SeekStart); err == nil {
+			reader := bufio.NewReaderSize(f, 64*1024)
+			scanAgyTelemetryFromReader(reader, state, prov, rawConvID, false)
+		}
+	}
+	if state.byteOffset > 0 {
+		state.headerFingerprint, _ = readHeaderFingerprintUpTo(f, state.byteOffset)
+		state.tailFingerprint, _ = readTailFingerprintAt(f, state.byteOffset)
+	} else {
+		state.headerFingerprint = fileHeaderFingerprint{}
+		state.tailFingerprint = fileTailFingerprint{}
+	}
+
+	if onAgyTelemetryParsedForTest != nil {
+		onAgyTelemetryParsedForTest(convID, incremental)
+	}
+
+	postFi, serr := f.Stat()
+	if serr != nil {
+		postFi = preFi
+	}
+	storedSize := state.byteOffset
+	storedModNano := preFi.ModTime().UnixNano()
+	if postFi.Size() == state.byteOffset {
+		storedModNano = postFi.ModTime().UnixNano()
+	}
+
+	stats, tasks, meta := finalizeTelemetrySnapshot(state)
+	return stats, tasks, meta, state, storedSize, storedModNano, postFi.ModTime()
+}
+
+func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, agyTranscriptMeta) {
+	prov, rawConvID := splitConvID(convID)
+	state := newTelemetryParseState()
+	f, err := os.Open(path)
+	if err != nil {
+		return state.stats, nil, state.meta
+	}
+	defer f.Close()
+
+	reader := bufio.NewReaderSize(f, 64*1024)
+	scanAgyTelemetryFromReader(reader, state, prov, rawConvID, true)
+	return finalizeTelemetrySnapshot(state)
 }
 
 // resolveParentConversationID inspects a subagent's leading SYSTEM_MESSAGE to recover its parent conversation UUID.
@@ -1546,7 +1805,7 @@ func matchesBtwToParent(btw cachedSideThreadMeta, parent agyTranscriptMeta) bool
 		return true
 	}
 	// Find closest recorded parent step timestamp near btw.firstStepIndex.
-	bestDiff := int(1<<30)
+	bestDiff := int(1 << 30)
 	var refAt time.Time
 	for _, pt := range parent.stepTimes {
 		diff := pt.step - btw.firstStepIndex

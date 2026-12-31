@@ -39,6 +39,8 @@ function readJsonLS(key, fallback) {
 export const OPTIMISTIC_CLOCK_SKEW_MS = 15000;
 export const OPTIMISTIC_RECONCILE_DELAY_MS = 12000;
 export const OPTIMISTIC_RUNNING_GRACE_MS = 22000;
+export const CHAT_SNAPSHOT_CACHE_MAX = 16;
+export const CHAT_SNAPSHOT_MAX_ITEMS = 25;
 const TRUNCATION_MIN_PREFIX_CHARS = 64;
 const SYMBOL_TOLERANT_MIN_CHARS = 8;
 const UNINITIALIZED_TAIL_WINDOW = 40;
@@ -315,6 +317,118 @@ export function setBoundedMap(map, key, val, limit = 200) {
   map.set(key, val);
 }
 
+function cloneSnapshotItem(item) {
+  if (!item || typeof item !== 'object') return item;
+  const copy = { ...item };
+  if (Array.isArray(item.tools)) {
+    copy.tools = item.tools.map(t => (t && typeof t === 'object' ? { ...t } : t));
+  }
+  if (Array.isArray(item.files)) {
+    copy.files = item.files.map(f => (f && typeof f === 'object' ? { ...f } : f));
+  }
+  if (Array.isArray(item.images)) {
+    copy.images = item.images.slice();
+  }
+  if (Array.isArray(item.attachments)) {
+    copy.attachments = item.attachments.map(a => (a && typeof a === 'object' ? { ...a } : a));
+  }
+  if (Array.isArray(item.questions)) {
+    copy.questions = item.questions.map(q => {
+      if (!q || typeof q !== 'object') return q;
+      const qCopy = { ...q };
+      if (Array.isArray(q.options)) {
+        qCopy.options = q.options.map(opt => (opt && typeof opt === 'object' ? { ...opt } : opt));
+      }
+      return qCopy;
+    });
+  }
+  return copy;
+}
+
+// Save up to the latest screen (25 items) of an initialized conversation into the bounded LRU SWR cache.
+export function saveChatSnapshotCache(store, active, scrollState = null) {
+  if (!store || !(store.chatSnapshotCache instanceof Map)) return false;
+  if (!active || !active.conversationId || !active.initialized) return false;
+  if (!Array.isArray(active.items) || active.items.length === 0) return false;
+
+  const cid = String(active.conversationId);
+  const sliced = active.items.length > CHAT_SNAPSHOT_MAX_ITEMS;
+  const items = (sliced ? active.items.slice(-CHAT_SNAPSHOT_MAX_ITEMS) : active.items).map(cloneSnapshotItem);
+  const entry = {
+    conversationId: cid,
+    items,
+    hasMore: sliced ? true : !!active.hasMore,
+    totalCount: Number(active.totalCount || items.length),
+    title: active.title || '',
+    provider: active.provider || '',
+    cwd: active.cwd || '',
+    context: active.context && typeof active.context === 'object' ? { ...active.context } : null,
+    runState: active.runState || 'idle',
+    stateReason: active.stateReason || '',
+    // When truncated to the trailing 25 items, previous scrollTop belongs to a taller DOM coordinate space;
+    // reset to atBottom=true, scrollTop=0 so re-opening never jumps into an arbitrary mid-offset.
+    atBottom: sliced ? true : (scrollState ? !!scrollState.atBottom : true),
+    scrollTop: sliced ? 0 : (scrollState && Number.isFinite(scrollState.scrollTop) ? Math.max(0, scrollState.scrollTop) : 0),
+    cachedAt: Date.now()
+  };
+
+  const cache = store.chatSnapshotCache;
+  if (cache.has(cid)) cache.delete(cid);
+  while (cache.size >= CHAT_SNAPSHOT_CACHE_MAX) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    cache.delete(oldestKey);
+  }
+  cache.set(cid, entry);
+  return true;
+}
+
+// Read an isolated snapshot from the bounded LRU SWR cache (strict convId match).
+export function getChatSnapshotCache(store, convId) {
+  if (!store || !(store.chatSnapshotCache instanceof Map)) return null;
+  const cid = String(convId || '');
+  if (!cid) return null;
+  const cache = store.chatSnapshotCache;
+  const entry = cache.get(cid);
+  if (!entry || entry.conversationId !== cid || !Array.isArray(entry.items) || entry.items.length === 0) {
+    return null;
+  }
+  // Refresh LRU recency
+  cache.delete(cid);
+  cache.set(cid, entry);
+  return {
+    ...entry,
+    items: entry.items.map(cloneSnapshotItem),
+    context: entry.context && typeof entry.context === 'object' ? { ...entry.context } : null
+  };
+}
+
+export function deleteChatSnapshotCache(store, convId) {
+  if (!store || !(store.chatSnapshotCache instanceof Map)) return false;
+  const cid = String(convId || '');
+  if (!cid) return false;
+  return store.chatSnapshotCache.delete(cid);
+}
+
+export function deleteChatSnapshotCacheByPrefix(store, prefix) {
+  if (!store || !(store.chatSnapshotCache instanceof Map)) return 0;
+  const p = String(prefix || '').toLowerCase();
+  if (!p) return 0;
+  let removed = 0;
+  for (const key of Array.from(store.chatSnapshotCache.keys())) {
+    if (String(key).toLowerCase().startsWith(p)) {
+      store.chatSnapshotCache.delete(key);
+      removed++;
+    }
+  }
+  return removed;
+}
+
+export function clearChatSnapshotCache(store) {
+  if (!store || !(store.chatSnapshotCache instanceof Map)) return;
+  store.chatSnapshotCache.clear();
+}
+
 export function effectiveActivityMs(lastActiveAt, updatedAt) {
   if (lastActiveAt && Number(lastActiveAt) > 0) {
     const n = Number(lastActiveAt);
@@ -422,6 +536,7 @@ export function createInitialStore() {
       astudioAvailable: false
     },
     stabilizer: new ConversationOrderStabilizer(),
+    chatSnapshotCache: new Map(), // convId -> bounded LRU SWR snapshot (max 16)
     tabs: [],
     conversations: [],
     hiddenHistory: new Set(Array.isArray(hiddenArr) ? hiddenArr : []),
@@ -475,6 +590,7 @@ export function createInitialStore() {
       activeTasksLoaded: false,
       wsStatus: 'idle', // idle | connecting | open | closed | error
       initialized: false,
+      snapshotCacheInvalidated: false,
       optimistic: [], // { localId, text, norm, mode, status: 'sending'|'sent'|'unconfirmed'|'failed', createdAt, sentAt, error, baselineLastSeq, baselineKnown, verifying }
       reconciledUserSeqs: new Set(),
       highlightSeq: 0,
@@ -644,6 +760,11 @@ export function mergeChatFrame(active, frame) {
     if (!active.loadedOlder || active.items.length === 0) {
       active.items = incoming.slice();
       active.hasMore = !!frame.has_more;
+    } else if (incoming.length === 0 && Number(frame.total_count || 0) === 0) {
+      // Server confirmed empty session; clear stale cached items instead of keeping ghosts.
+      active.items = [];
+      active.hasMore = false;
+      active.loadedOlder = false;
     } else if (incoming.length > 0) {
       const minIn = incoming[0].seq;
       const bySeq = new Map();

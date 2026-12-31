@@ -64,7 +64,12 @@ import {
   reconcileOptimisticPrompts,
   OPTIMISTIC_RECONCILE_DELAY_MS,
   OPTIMISTIC_RUNNING_GRACE_MS,
-  setBoundedMap
+  setBoundedMap,
+  saveChatSnapshotCache,
+  getChatSnapshotCache,
+  deleteChatSnapshotCache,
+  deleteChatSnapshotCacheByPrefix,
+  clearChatSnapshotCache
 } from './store.js';
 import {
   renderSidebarHtml,
@@ -744,7 +749,34 @@ function exitPureTerminalMode({ keepWorkbench = false } = {}) {
   }
 }
 
+function stashActiveChatSnapshot() {
+  const a = store.active;
+  if (
+    !a ||
+    !a.conversationId ||
+    !a.initialized ||
+    a.snapshotCacheInvalidated ||
+    store.hiddenHistory.has(a.conversationId) ||
+    !Array.isArray(a.items) ||
+    a.items.length === 0
+  ) {
+    return;
+  }
+  const scrollState = chatMessages
+    ? { atBottom: followBottom || isNearBottom(), scrollTop: chatMessages.scrollTop }
+    : { atBottom: true, scrollTop: 0 };
+  saveChatSnapshotCache(store, a, scrollState);
+}
+
+function invalidateAStudioSnapshotCaches() {
+  deleteChatSnapshotCacheByPrefix(store, 'astudio:');
+  if (store.active && String(store.active.conversationId || '').toLowerCase().startsWith('astudio:')) {
+    store.active.snapshotCacheInvalidated = true;
+  }
+}
+
 function leavePureTerminalToWelcome() {
+  stashActiveChatSnapshot();
   closeBtwDrawer();
   stashActivePendingAttachments();
   exitPureTerminalMode();
@@ -780,6 +812,7 @@ function leavePureTerminalToWelcome() {
   cancelOptimisticReconcile();
   retryingOptIds.clear();
   a.initialized = false;
+  a.snapshotCacheInvalidated = false;
   a.optimistic = [];
   if (a.reconciledUserSeqs instanceof Set) a.reconciledUserSeqs.clear();
   a.highlightSeq = 0;
@@ -797,6 +830,7 @@ function leavePureTerminalToWelcome() {
 function openPureTerminal(pid, tabHint = null) {
   const numPid = Number(pid || 0);
   if (numPid <= 0) return;
+  stashActiveChatSnapshot();
   openSessionSeq++;
   closeBtwDrawer();
   cancelPendingDraftSync();
@@ -844,6 +878,7 @@ function openPureTerminal(pid, tabHint = null) {
   cancelOptimisticReconcile();
   retryingOptIds.clear();
   a.initialized = false;
+  a.snapshotCacheInvalidated = false;
   a.optimistic = [];
   if (a.reconciledUserSeqs instanceof Set) a.reconciledUserSeqs.clear();
   a.highlightSeq = 0;
@@ -3102,7 +3137,9 @@ const chatSocket = new ChatSocket({
       hideSelectionQuoteFab();
       if (res.cleared) {
         if (!isSide) openSessionSeq++;
+        store.active.snapshotCacheInvalidated = false;
         if (prevCid) {
+          deleteChatSnapshotCache(store, prevCid);
           store.ui.pendingQuotes.delete('cid:' + prevCid);
           deletePendingAttachmentKey('cid:' + prevCid);
         }
@@ -3121,6 +3158,7 @@ const chatSocket = new ChatSocket({
         renderSidebar();
       } else if (res.convSwitched && !isSide) {
         openSessionSeq++;
+        store.active.snapshotCacheInvalidated = false;
         const prevAttKey = prevCid ? ('cid:' + prevCid) : (prevPid > 0 ? ('pid:' + prevPid) : '');
         stashActivePendingAttachments(prevAttKey);
         restoreActivePendingAttachments();
@@ -3173,6 +3211,20 @@ const chatSocket = new ChatSocket({
       }
     }
 
+    if (res.promoted && store.active.conversationId) {
+      store.active.snapshotCacheInvalidated = false;
+    }
+
+    if (frame.type === 'snapshot' || frame.type === 'tail') {
+      if (store.active.conversationId && store.active.initialized) {
+        if (store.active.items.length > 0) {
+          stashActiveChatSnapshot();
+        } else if (frame.type === 'snapshot') {
+          deleteChatSnapshotCache(store, store.active.conversationId);
+        }
+      }
+    }
+
     const immediate = frame.type === 'snapshot' || res.promoted || res.cleared || res.convSwitched;
     if (res.cleared || res.convSwitched) {
       cancelOptimisticReconcile();
@@ -3187,14 +3239,28 @@ const chatSocket = new ChatSocket({
     // Gap backfill protection if WS tail skipped seqs
     if (res.needsGapBackfill && Date.now() - lastGapBackfillAt > 1500) {
       lastGapBackfillAt = Date.now();
+      const backfillOpenSeq = openSessionSeq;
+      const backfillCid = store.active.conversationId || '';
       fetchChat({
-        conversationId: store.active.conversationId,
+        conversationId: backfillCid,
         pid: isSide ? 0 : store.active.boundPid,
         limit: 60
       }).then(snap => {
-        if (gen !== activeSocketGen || !snap) return;
+        if (
+          gen !== activeSocketGen ||
+          backfillOpenSeq !== openSessionSeq ||
+          (store.active.conversationId || '') !== backfillCid ||
+          !snap
+        ) {
+          return;
+        }
         mergeChatFrame(store.active, { ...snap, type: 'snapshot' });
         syncResumeMetaFromSource(snap, { conversationId: store.active.conversationId, isSide });
+        if (store.active.items.length > 0) {
+          stashActiveChatSnapshot();
+        } else if (backfillCid) {
+          deleteChatSnapshotCache(store, backfillCid);
+        }
         renderMessages({ preserveScroll: !followBottom });
       }).catch(() => {});
     }
@@ -3211,6 +3277,7 @@ async function openConversation({
   rootBoundPid = 0,
   sideLabel = ''
 }) {
+  stashActiveChatSnapshot();
   const openSeq = ++openSessionSeq;
   closeBtwDrawer();
   stashActivePendingAttachments();
@@ -3254,6 +3321,7 @@ async function openConversation({
   cancelOptimisticReconcile();
   retryingOptIds.clear();
   a.initialized = false;
+  a.snapshotCacheInvalidated = false;
   a.optimistic = [];
   if (a.reconciledUserSeqs instanceof Set) a.reconciledUserSeqs.clear();
   a.highlightSeq = Number(includeSeq || 0);
@@ -3317,6 +3385,27 @@ async function openConversation({
     }
   }
 
+  // 0ms SWR snapshot hydration: restore cached last screen immediately on convId hit to skip loading skeleton.
+  // Skip SWR tail hydration when jumping to a specific search hit (includeSeq > 0) so viewport never flashes to tail.
+  let restoredScroll = null;
+  const cachedSnap = (!includeSeq && a.conversationId) ? getChatSnapshotCache(store, a.conversationId) : null;
+  if (cachedSnap && cachedSnap.conversationId === a.conversationId && cachedSnap.items.length > 0) {
+    a.items = cachedSnap.items;
+    a.hasMore = !!cachedSnap.hasMore;
+    a.totalCount = Number(cachedSnap.totalCount || a.items.length);
+    if (!a.title && cachedSnap.title) a.title = cachedSnap.title;
+    if (!a.provider && cachedSnap.provider) a.provider = cachedSnap.provider;
+    if (!a.cwd && cachedSnap.cwd) a.cwd = cachedSnap.cwd;
+    if (cachedSnap.context) a.context = cachedSnap.context;
+    if (!tab && !hist && cachedSnap.runState) {
+      a.runState = cachedSnap.runState;
+      a.stateReason = cachedSnap.stateReason || '';
+    }
+    a.initialized = true;
+    followBottom = !!cachedSnap.atBottom;
+    restoredScroll = { atBottom: !!cachedSnap.atBottom, scrollTop: cachedSnap.scrollTop };
+  }
+
   // Clear local composer & restore server draft if available
   const initialDraft = isSide ? '' : ((tab && tab.draft_text) || (hist && hist.draft_text) || '');
   a.draftText = initialDraft;
@@ -3332,6 +3421,12 @@ async function openConversation({
   renderSidebar();
   renderChatHeader();
   renderMessages();
+  if (restoredScroll && !restoredScroll.atBottom && chatMessages) {
+    const maxTop = Math.max(0, chatMessages.scrollHeight - chatMessages.clientHeight);
+    chatMessages.scrollTop = Math.min(maxTop, Math.max(0, restoredScroll.scrollTop));
+    followBottom = isNearBottom();
+    updateScrollFab(!followBottom);
+  }
   renderPendingCards();
   renderFooterMode();
 
@@ -3406,7 +3501,13 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
     const data = await fetchConversations(tabsOnly);
     if (reqSeq !== convRefreshSeq || !data) return;
     if (data.host_os) store.host.os = data.host_os;
-    if (data.host_name) store.host.name = data.host_name;
+    if (data.host_name) {
+      if (store.host.name && store.host.name !== 'iFlyTerm' && store.host.name !== data.host_name) {
+        clearChatSnapshotCache(store);
+        store.active.snapshotCacheInvalidated = true;
+      }
+      store.host.name = data.host_name;
+    }
     if (data.server_version) store.host.version = data.server_version;
     if (data.local_desktop !== undefined) store.host.localDesktop = !!data.local_desktop;
     if (data.astudio_available !== undefined) store.host.astudioAvailable = !!data.astudio_available;
@@ -4219,6 +4320,10 @@ async function handlePrimaryAction(forceMode = '') {
       danger: true
     });
     if (!ok) return;
+    if (/^\/clear\b/i.test(rawText) && a.conversationId) {
+      deleteChatSnapshotCache(store, a.conversationId);
+      a.snapshotCacheInvalidated = true;
+    }
   }
 
   const isBareInteractive = !hasRichMeta && /^\/(model|resume|config)\s*$/i.test(rawText);
@@ -5327,6 +5432,10 @@ async function runConvCardAction(act, ctx) {
   } else if (act === 'hide-hist' && cid) {
     store.hiddenHistory.add(cid);
     persistHiddenHistory(store);
+    deleteChatSnapshotCache(store, cid);
+    if (store.active.conversationId === cid) {
+      store.active.snapshotCacheInvalidated = true;
+    }
     renderSidebar();
     showToast('已收起该历史对话');
   }
@@ -7938,6 +8047,7 @@ function openAStudioModal({ onAuthenticated = null } = {}) {
                 if (pendingRaw && pendingRaw !== savedTargetId) {
                   try {
                     const selRes = await selectAStudioDevice({ remoteUrl: pendingRaw });
+                    invalidateAStudioSnapshotCaches();
                     if (closed || seq !== pollSeq) return;
                     if (selRes && selRes.target_device_id) {
                       savedTargetId = selRes.target_device_id;
@@ -8006,6 +8116,7 @@ function openAStudioModal({ onAuthenticated = null } = {}) {
                       if (latestRaw && latestRaw !== savedTargetId) {
                         try {
                           await selectAStudioDevice({ remoteUrl: latestRaw });
+                          invalidateAStudioSnapshotCaches();
                         } catch {}
                       }
                       if (closed || seq !== pollSeq) return;
@@ -8108,6 +8219,7 @@ function openAStudioModal({ onAuthenticated = null } = {}) {
               renderSeq++;
               try {
                 await selectAStudioDevice({ deviceId: btn.dataset.astudioDev, name: btn.dataset.astudioName });
+                invalidateAStudioSnapshotCaches();
                 showToast('已切换 AStudio 设备');
                 await renderStatus(false);
                 await refreshConversationsList(false);
@@ -8178,6 +8290,8 @@ function openAStudioModal({ onAuthenticated = null } = {}) {
               outBtn.disabled = true;
               try {
                 await logoutAStudio();
+                clearChatSnapshotCache(store);
+                store.active.snapshotCacheInvalidated = true;
                 showToast('已解除 AStudio 绑定');
                 await renderStatus(false);
                 await refreshConversationsList(false);
