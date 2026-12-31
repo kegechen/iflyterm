@@ -164,11 +164,14 @@ type agyManager struct {
 	mu                 sync.RWMutex
 	persistMu          sync.Mutex
 	telemetry          *telemetryStore
+	diag               *diagHub
 	teams              *agyTeamTracker
 	authPrompts        *authPromptManager
 	peerState          *peerCollabStore
 	titleGen           *titleSummarizer
 	dismissed          *dismissedStateStore
+	queues             *agyQueueStore
+	drafts             *agyDraftStore
 	roles              *agyRoleStore
 	aliases            *agyAliasStore
 	astudio            *astudioManager
@@ -864,6 +867,10 @@ func (m *agyManager) setCustomTitle(convID, title string) string {
 // acknowledgments/follow-ups when a more descriptive prompt exists).
 func summarizeLatestTopicTitle(items []AgyChatItem) string {
 	stripAttachmentLines := func(raw string) string {
+		if stripped, ok := stripLeadingVoiceDirective(raw); ok {
+			raw = stripped
+		}
+		raw = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), "🎙️"))
 		var lines []string
 		for _, ln := range strings.Split(raw, "\n") {
 			t := strings.TrimSpace(ln)
@@ -3363,8 +3370,12 @@ func deriveTitleAndPreview(convID string, items []AgyChatItem) (string, string) 
 	title := convID[:minInt(8, len(convID))]
 	for _, it := range items {
 		if it.Role == "user" && it.Content != "" {
-			title = truncateRunes(strings.ReplaceAll(it.Content, "\n", " "), 44)
-			break
+			clean, _ := stripLeadingVoiceDirective(it.Content)
+			clean = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(strings.ReplaceAll(clean, "\n", " ")), "🎙️"))
+			if clean != "" {
+				title = truncateRunes(clean, 44)
+				break
+			}
 		}
 	}
 	preview := ""
@@ -3372,10 +3383,23 @@ func deriveTitleAndPreview(convID string, items []AgyChatItem) (string, string) 
 		it := items[i]
 		if (it.Role == "assistant" || it.Role == "user") && it.Content != "" {
 			prefix := ""
+			body := it.Content
 			if it.Role == "user" {
-				prefix = "我: "
+				if stripped, ok := stripLeadingVoiceDirective(body); ok {
+					body = stripped
+					prefix = "我: 🎙️ "
+				} else {
+					prefix = "我: "
+				}
 			}
-			preview = truncateRunes(prefix+strings.ReplaceAll(it.Content, "\n", " "), 72)
+			body = strings.TrimSpace(strings.ReplaceAll(body, "\n", " "))
+			if prefix == "我: 🎙️ " && strings.HasPrefix(body, "🎙️") {
+				body = strings.TrimSpace(strings.TrimPrefix(body, "🎙️"))
+			}
+			if body == "" {
+				continue
+			}
+			preview = truncateRunes(prefix+body, 72)
 			break
 		}
 		if it.Role == "tool" && len(it.Tools) > 0 {
@@ -3389,6 +3413,9 @@ func deriveTitleAndPreview(convID string, items []AgyChatItem) (string, string) 
 func (m *agyManager) getParsedTranscript(convID string) (cachedTranscript, error) {
 	if prov, rawID := splitConvID(convID); prov == providerAStudio && m.astudio != nil {
 		ct, _, _, err := m.astudio.GetTranscript(rawID)
+		if err == nil && len(ct.items) > 0 {
+			ct.items = sanitizeVoiceDirectiveItems(ct.items)
+		}
 		return ct, err
 	}
 	prov, tp := resolveSessionPath(convID)
@@ -3950,18 +3977,35 @@ func summarizeConversationMeta(convID string, modTime time.Time) AgyConversation
 	s.MessageCount = len(items)
 	for _, it := range items {
 		if it.Role == "user" && it.Content != "" {
-			s.Title = truncateRunes(strings.ReplaceAll(it.Content, "\n", " "), 44)
-			break
+			clean, _ := stripLeadingVoiceDirective(it.Content)
+			clean = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(strings.ReplaceAll(clean, "\n", " ")), "🎙️"))
+			if clean != "" {
+				s.Title = truncateRunes(clean, 44)
+				break
+			}
 		}
 	}
 	for i := len(items) - 1; i >= 0; i-- {
 		it := items[i]
 		if (it.Role == "assistant" || it.Role == "user") && it.Content != "" {
 			prefix := ""
+			body := it.Content
 			if it.Role == "user" {
-				prefix = "我: "
+				if stripped, ok := stripLeadingVoiceDirective(body); ok {
+					body = stripped
+					prefix = "我: 🎙️ "
+				} else {
+					prefix = "我: "
+				}
 			}
-			s.Preview = truncateRunes(prefix+strings.ReplaceAll(it.Content, "\n", " "), 72)
+			body = strings.TrimSpace(strings.ReplaceAll(body, "\n", " "))
+			if prefix == "我: 🎙️ " && strings.HasPrefix(body, "🎙️") {
+				body = strings.TrimSpace(strings.TrimPrefix(body, "🎙️"))
+			}
+			if body == "" {
+				continue
+			}
+			s.Preview = truncateRunes(prefix+body, 72)
 			break
 		}
 		if it.Role == "tool" && len(it.Tools) > 0 {
@@ -6253,9 +6297,12 @@ func registerAgyChatRoutes(
 	slashCatalog := newSlashCatalogStore()
 	soundPacks := newSoundPackStore()
 	diag := newDiagHub()
+	mgr.diag = diag
 	btwMgr := newBtwManager()
 	queues := newAgyQueueStore("")
+	mgr.queues = queues
 	drafts := newAgyDraftStore("")
+	mgr.drafts = drafts
 	pins := newAgyPinStore("")
 	roles := mgr.roles
 	if roles == nil {
@@ -6270,6 +6317,7 @@ func registerAgyChatRoutes(
 	mgr.setOnTabCleared(func(wtPID uint32) {
 		drafts.ClearByPID(wtPID)
 		pins.ClearByPID(wtPID)
+		queues.ClearActiveByPID(wtPID)
 		// Session role and alias are intentionally preserved across /clear via mgr.roles.InheritOnClear / mgr.aliases.MoveOnClear.
 		if mgr.authPrompts != nil {
 			mgr.authPrompts.Cancel("", wtPID, false, nil)
@@ -7084,6 +7132,7 @@ func registerAgyChatRoutes(
 				"role":                roles.GetSummary("", boundPID),
 				"items":               []AgyChatItem{},
 				"queued_prompts":      queues.List("", boundPID),
+				"queue_status":        queues.BuildStatus("", boundPID, sv.State, sv.Reason, nil),
 				"draft_text":          curDraft.Text,
 				"draft_updated_at":    curDraft.UpdatedAt,
 				"pending_auth_prompt": mgr.authPrompts.GetForWT(boundPID),
@@ -7126,6 +7175,7 @@ func registerAgyChatRoutes(
 					"team":                mgr.computeTeamForSession(convID),
 					"items":               []AgyChatItem{},
 					"queued_prompts":      queues.List(convID, boundPID),
+					"queue_status":        queues.BuildStatus(convID, boundPID, sv.State, sv.Reason, nil),
 					"draft_text":          curDraft.Text,
 					"draft_updated_at":    curDraft.UpdatedAt,
 					"pending_auth_prompt": mgr.authPrompts.GetForWT(boundPID),
@@ -7192,6 +7242,7 @@ func registerAgyChatRoutes(
 			"team":                    mgr.computeTeamForSession(convID),
 			"items":                   pageItems,
 			"queued_prompts":          queues.List(convID, boundPID),
+			"queue_status":            queues.BuildStatus(convID, boundPID, sv.State, sv.Reason, parsed.items),
 			"draft_text":              curDraft.Text,
 			"draft_updated_at":        curDraft.UpdatedAt,
 			"last_seq":                parsed.lastSeq,
@@ -7326,116 +7377,54 @@ func registerAgyChatRoutes(
 			return
 		}
 
-		var peerResv *peerReservation
-		var peerDec PeerGateDecision
-		peerCommitted := false
-		if req.Control == "" && normEnv != nil && mgr.peerState != nil {
-			peerResv, peerDec = mgr.peerState.EvaluateAndReserve(normEnv, targetCID, targetPID, explicitSrc)
-			if !peerDec.Allow {
-				w.Header().Set("Content-Type", "application/json; charset=utf-8")
-				w.Header().Set("Cache-Control", "no-store")
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"ok":              true,
-					"delivered":       false,
-					"dropped":         true,
-					"drop_reason":     peerDec.DropReason,
-					"req_id":          peerDec.ReqID,
-					"state":           peerDec.State,
-					"seq":             peerDec.Seq,
-					"pid":             targetPID,
-					"conversation_id": targetCID,
-				})
-				return
-			}
-			defer func() {
-				if !peerCommitted && peerResv != nil {
-					mgr.peerState.Rollback(peerResv)
+		if req.Control != "" {
+			if targetProv, targetRawID := splitConvID(targetCID); targetProv == providerAStudio && mgr.astudio != nil {
+				if err := mgr.astudio.SendControl(r.Context(), targetRawID, req.Control); err != nil {
+					http.Error(w, sanitizeAStudioErrorText(err.Error()), http.StatusBadGateway)
+					return
 				}
-			}()
+			} else {
+				mgr.recordTabInput(targetPID)
+				if err := sendAgyControl(targetPID, req.Control); err != nil {
+					http.Error(w, err.Error(), http.StatusBadGateway)
+					return
+				}
+			}
+			mgr.dismissed.Clear(targetCID, targetPID)
+			mgr.notify()
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":              true,
+				"delivered":       true,
+				"dropped":         false,
+				"pid":             targetPID,
+				"conversation_id": targetCID,
+			})
+			return
 		}
 
-		var err error
-		if targetProv, targetRawID := splitConvID(targetCID); targetProv == providerAStudio && mgr.astudio != nil {
-			if req.Control != "" {
-				err = mgr.astudio.SendControl(r.Context(), targetRawID, req.Control)
-			} else {
-				totalItems := 0
-				if isValidConvID(targetCID) {
-					if parsed, perr := mgr.getParsedTranscript(targetCID); perr == nil {
-						totalItems = len(parsed.items)
-					}
-				}
-				err = func() error {
-					handle := queues.BeginDirectSend(targetCID, targetPID)
-					delivered := false
-					defer func() {
-						queues.EndDirectSend(handle, totalItems, delivered)
-					}()
-					sendText := appendSessionAliasMappingHint(req.Text, mgr.activeAliasTargets(getCachedTitle))
-					sendText, roleCompatRev := maybePrependSendCompatRole(roles, providerAStudio, targetCID, targetPID, sendText)
-					sendText = maybeAppendAStudioPeerReplyHint(sendText, explicitSrc, normEnv)
-					_, serr := mgr.astudio.SendMessage(r.Context(), targetRawID, "", sendText)
-					delivered = serr == nil
-					if delivered {
-						if roleCompatRev > 0 {
-							roles.MarkSendCompatInjected(targetCID, targetPID, roleCompatRev)
-						}
-						if peerResv != nil {
-							mgr.peerState.Commit(peerResv)
-							peerCommitted = true
-						}
-					}
-					return serr
-				}()
-			}
-			if err != nil {
-				err = errors.New(sanitizeAStudioErrorText(err.Error()))
-			}
-		} else if req.Control != "" {
-			mgr.recordTabInput(targetPID)
-			err = sendAgyControl(targetPID, req.Control)
-		} else {
-			totalItems := 0
-			if isValidConvID(targetCID) {
-				if parsed, perr := mgr.getParsedTranscript(targetCID); perr == nil {
-					totalItems = len(parsed.items)
-				}
-			}
-			err = func() error {
-				handle := queues.BeginDirectSend(targetCID, targetPID)
-				deliveredOrUncertain := false
-				defer func() {
-					queues.EndDirectSend(handle, totalItems, deliveredOrUncertain)
-				}()
-				mgr.recordTabInput(targetPID)
-				steer := strings.EqualFold(strings.TrimSpace(req.Mode), "steer")
-				targetProv := mgr.resolveProviderForTarget(targetCID, targetPID)
-				sendText := appendSessionAliasMappingHint(req.Text, mgr.activeAliasTargets(getCachedTitle))
-				sendText, roleCompatRev := maybePrependSendCompatRole(roles, targetProv, targetCID, targetPID, sendText)
-				serr := directSendPromptFn(targetPID, sendText, steer)
-				deliveredOrUncertain = serr == nil || errors.Is(serr, ErrBrokerAckTimeout)
-				if deliveredOrUncertain && roleCompatRev > 0 {
-					roles.MarkSendCompatInjected(targetCID, targetPID, roleCompatRev)
-				}
-				if deliveredOrUncertain && peerResv != nil {
-					mgr.peerState.Commit(peerResv)
-					peerCommitted = true
-				}
-				if serr == nil && isResetConversationCommand(req.Text) {
-					mgr.markTabCleared(targetPID)
-				}
-				return serr
-			}()
-		}
+		res, err := mgr.dispatchDirectPrompt(r.Context(), targetCID, targetPID, req.Text, req.Mode, explicitSrc, normEnv, getCachedTitle)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
-		if req.Control == "" && req.Text != "" && mgr.teams != nil && isValidConvID(targetCID) {
-			mgr.teams.IngestPromptSignals(targetCID, explicitSrc, req.Text, mgr.activeTabsSnapshotForTeam(), time.Now())
+		if res.Dropped {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":              true,
+				"delivered":       false,
+				"dropped":         true,
+				"drop_reason":     res.DropReason,
+				"req_id":          res.PeerDec.ReqID,
+				"state":           res.PeerDec.State,
+				"seq":             res.PeerDec.Seq,
+				"pid":             targetPID,
+				"conversation_id": targetCID,
+			})
+			return
 		}
-		mgr.dismissed.Clear(targetCID, targetPID)
-		mgr.notify()
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		resp := map[string]any{
@@ -7445,10 +7434,10 @@ func registerAgyChatRoutes(
 			"pid":             targetPID,
 			"conversation_id": targetCID,
 		}
-		if peerDec.ReqID != "" {
-			resp["req_id"] = peerDec.ReqID
-			resp["state"] = peerDec.State
-			resp["seq"] = peerDec.Seq
+		if res.PeerDec.ReqID != "" {
+			resp["req_id"] = res.PeerDec.ReqID
+			resp["state"] = res.PeerDec.State
+			resp["seq"] = res.PeerDec.Seq
 		}
 		_ = json.NewEncoder(w).Encode(resp)
 	})
@@ -7980,8 +7969,12 @@ func registerAgyChatRoutes(
 							}
 							if serr == nil && isResetConversationCommand(req.text) {
 								mgr.markTabCleared(bpid)
-							} else if serr == nil && mgr.teams != nil && isValidConvID(targetCID) {
-								mgr.teams.IngestPromptSignals(targetCID, "", req.text, mgr.activeTabsSnapshotForTeam(), time.Now())
+								queues.ClearActivePrompt(targetCID, bpid)
+							} else if serr == nil {
+								if mgr.teams != nil && isValidConvID(targetCID) {
+									mgr.teams.IngestPromptSignals(targetCID, "", req.text, mgr.activeTabsSnapshotForTeam(), time.Now())
+								}
+								queues.RecordActivePrompt(targetCID, bpid, "", req.text, time.Now().UnixMilli(), "direct")
 							}
 							if serr == nil {
 								mgr.dismissed.Clear(targetCID, bpid)
@@ -8084,6 +8077,7 @@ func registerAgyChatRoutes(
 				"team":                curTeam,
 				"items":               []AgyChatItem{},
 				"queued_prompts":      queues.List(cid, bpid),
+				"queue_status":        queues.BuildStatus(cid, bpid, sv.State, sv.Reason, nil),
 				"draft_text":          curDraft.Text,
 				"draft_updated_at":    curDraft.UpdatedAt,
 				"pending_auth_prompt": pendingAuth,
@@ -8137,6 +8131,9 @@ func registerAgyChatRoutes(
 				parsed, apq, avpid, aerr := mgr.astudio.GetTranscript(rawID)
 				if aerr != nil {
 					return true
+				}
+				if len(parsed.items) > 0 {
+					parsed.items = sanitizeVoiceDirectiveItems(parsed.items)
 				}
 				if avpid > 0 {
 					bpid = avpid
@@ -8295,12 +8292,15 @@ func registerAgyChatRoutes(
 			}
 
 			curQueue := queues.List(cid, bpid)
+			curQueueStatus := queues.BuildStatus(cid, bpid, runState, sv.Reason, parsed.items)
 			rawItems, _ := json.Marshal(outItems)
 			rawQueue, _ := json.Marshal(curQueue)
+			rawQueueStatus, _ := json.Marshal(curQueueStatus)
 			rawDraft, _ := json.Marshal(curDraft)
 			h := sha256.New()
 			_, _ = h.Write(rawItems)
 			_, _ = h.Write(rawQueue)
+			_, _ = h.Write(rawQueueStatus)
 			_, _ = h.Write(rawDraft)
 			sum := h.Sum(nil)
 			curHash := fmt.Sprintf("%s|%d|%s|%s|%d|%d|%s|%d|%d|%d|%s|%s|%s|%s|%s|%s|%x", cid, bpid, runState, sv.Reason, sv.Seq, len(parsed.items), chatTitle, runningTasks, runningSubagents, waitingTimers, timerSig, taskSig, authSig, roleSig, curAlias, tSig, sum)
@@ -8350,6 +8350,7 @@ func registerAgyChatRoutes(
 				"has_more":                hasMore,
 				"items":                   outItems,
 				"queued_prompts":          curQueue,
+				"queue_status":            curQueueStatus,
 				"draft_text":              curDraft.Text,
 				"draft_updated_at":        curDraft.UpdatedAt,
 				"pending_question":        findPendingQuestion(parsed.items),
@@ -8396,4 +8397,136 @@ func registerAgyChatRoutes(
 		}
 	})
 	return mgr
+}
+
+var sendAgyPromptFn = sendAgyPrompt
+
+type dispatchPromptResult struct {
+	Delivered  bool
+	Dropped    bool
+	DropReason string
+	PeerDec    PeerGateDecision
+}
+
+// dispatchDirectPrompt is the shared internal prompt delivery pipeline used by
+// both /api/agy/send and /api/voice/dispatch/confirm so queue synchronization,
+// input tracking, team signal ingestion, dismissal clearing, and notifications
+// remain strictly consistent.
+func (m *agyManager) dispatchDirectPrompt(
+	ctx context.Context,
+	targetCID string,
+	targetPID uint32,
+	text string,
+	mode string,
+	explicitSrc string,
+	normEnv *PeerEnvelope,
+	getCachedTitle func(uint32) string,
+) (dispatchPromptResult, error) {
+	if err := m.waitPendingLaunch(ctx, targetPID); err != nil {
+		return dispatchPromptResult{}, err
+	}
+
+	var peerResv *peerReservation
+	var peerDec PeerGateDecision
+	peerCommitted := false
+	if normEnv != nil && m.peerState != nil {
+		peerResv, peerDec = m.peerState.EvaluateAndReserve(normEnv, targetCID, targetPID, explicitSrc)
+		if !peerDec.Allow {
+			return dispatchPromptResult{
+				Delivered:  false,
+				Dropped:    true,
+				DropReason: peerDec.DropReason,
+				PeerDec:    peerDec,
+			}, nil
+		}
+		defer func() {
+			if !peerCommitted && peerResv != nil {
+				m.peerState.Rollback(peerResv)
+			}
+		}()
+	}
+
+	totalItems := 0
+	if isValidConvID(targetCID) {
+		if parsed, perr := m.getParsedTranscript(targetCID); perr == nil {
+			totalItems = len(parsed.items)
+		}
+	}
+
+	err := func() error {
+		var handle directSendHandle
+		hasHandle := false
+		if m.queues != nil {
+			handle = m.queues.BeginDirectSend(targetCID, targetPID)
+			hasHandle = true
+		}
+		deliveredOrUncertain := false
+		defer func() {
+			if m.queues != nil && hasHandle {
+				m.queues.EndDirectSend(handle, totalItems, deliveredOrUncertain)
+			}
+		}()
+		if targetProv, targetRawID := splitConvID(targetCID); targetProv == providerAStudio && m.astudio != nil {
+			sendText := appendSessionAliasMappingHint(text, resolveActiveAliasTargetsFn(m, getCachedTitle))
+			sendText, roleCompatRev := maybePrependSendCompatRole(m.roles, providerAStudio, targetCID, targetPID, sendText)
+			sendText = maybeAppendAStudioPeerReplyHint(sendText, explicitSrc, normEnv)
+			_, serr := m.astudio.SendMessage(ctx, targetRawID, "", sendText)
+			deliveredOrUncertain = serr == nil
+			if deliveredOrUncertain {
+				if roleCompatRev > 0 && m.roles != nil {
+					m.roles.MarkSendCompatInjected(targetCID, targetPID, roleCompatRev)
+				}
+				if peerResv != nil {
+					m.peerState.Commit(peerResv)
+					peerCommitted = true
+				}
+				if m.queues != nil && strings.TrimSpace(text) != "" {
+					m.queues.RecordActivePrompt(targetCID, targetPID, "", text, time.Now().UnixMilli(), "direct")
+				}
+			}
+			if serr != nil {
+				serr = errors.New(sanitizeAStudioErrorText(serr.Error()))
+			}
+			return serr
+		}
+		m.recordTabInput(targetPID)
+		steer := strings.EqualFold(strings.TrimSpace(mode), "steer")
+		targetProv := m.resolveProviderForTarget(targetCID, targetPID)
+		sendText := appendSessionAliasMappingHint(text, resolveActiveAliasTargetsFn(m, getCachedTitle))
+		sendText, roleCompatRev := maybePrependSendCompatRole(m.roles, targetProv, targetCID, targetPID, sendText)
+		serr := directSendPromptFn(targetPID, sendText, steer)
+		deliveredOrUncertain = serr == nil || errors.Is(serr, ErrBrokerAckTimeout)
+		if deliveredOrUncertain && roleCompatRev > 0 && m.roles != nil {
+			m.roles.MarkSendCompatInjected(targetCID, targetPID, roleCompatRev)
+		}
+		if deliveredOrUncertain && peerResv != nil {
+			m.peerState.Commit(peerResv)
+			peerCommitted = true
+		}
+		if serr == nil && isResetConversationCommand(text) {
+			m.markTabCleared(targetPID)
+			if m.queues != nil {
+				m.queues.ClearActivePrompt(targetCID, targetPID)
+			}
+		} else if deliveredOrUncertain && m.queues != nil && strings.TrimSpace(text) != "" {
+			m.queues.RecordActivePrompt(targetCID, targetPID, "", text, time.Now().UnixMilli(), "direct")
+		}
+		return serr
+	}()
+	if err != nil {
+		return dispatchPromptResult{}, err
+	}
+
+	if text != "" && m.teams != nil && isValidConvID(targetCID) {
+		m.teams.IngestPromptSignals(targetCID, explicitSrc, text, m.activeTabsSnapshotForTeam(), time.Now())
+	}
+	if m.dismissed != nil {
+		m.dismissed.Clear(targetCID, targetPID)
+	}
+	m.notify()
+	return dispatchPromptResult{
+		Delivered: true,
+		Dropped:   false,
+		PeerDec:   peerDec,
+	}, nil
 }

@@ -1,0 +1,47 @@
+package io.qzz.ifly.agychat.voice
+
+import java.io.File
+
+/**
+ * Pure interface separating voice business logic from the underlying on-device ASR/VAD runtime.
+ *
+ * - In voiceBeta POC: backed by lazy-loaded Sherpa-ONNX (16KB-aligned arm64-v8a JNI).
+ * - In standard release: no-op stub with zero native library or model footprint.
+ * - Future evolution: can swap in an AIDL cross-process Plugin APK behind this exact interface.
+ */
+interface VoicePluginEngine {
+
+    data class InstalledModelFiles(
+        val vadModelFile: File,
+        val encoderFile: File,
+        val decoderFile: File,
+        val joinerFile: File,
+        val tokensFile: File,
+        val bpeVocabFile: File? = null,
+        val modelingUnit: String = ""
+    )
+
+    data class FeedResult(
+        val speechDetected: Boolean,
+        val partialText: String,
+        val endpointTriggered: Boolean
+    )
+
+    fun isRuntimeAvailable(): Boolean
+
+    /** Initializes VAD + OnlineRecognizer strictly on demand (never at app startup). */
+    fun initialize(files: InstalledModelFiles, sampleRate: Int = 16000)
+
+    /** Feeds 16kHz mono float PCM samples in [-1.0, 1.0]. */
+    fun feedAudio(samples: FloatArray, sampleRate: Int = 16000): FeedResult
+
+    /** Lightweight VAD check while TTS is speaking to support instant Barge-in. */
+    fun detectSpeechOnly(samples: FloatArray): Boolean
+
+    /** Reads final decoded text and resets the streaming utterance buffer. */
+    fun finishAndResetUtterance(): String
+
+    fun resetUtterance()
+
+    fun release()
+}

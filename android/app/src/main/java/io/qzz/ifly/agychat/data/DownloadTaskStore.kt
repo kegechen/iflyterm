@@ -128,6 +128,15 @@ object DownloadTaskStore {
     @Volatile
     private var initialized = false
 
+    @Volatile
+    private var hostTaskSnapshot: List<DownloadTask> = emptyList()
+
+    private fun refreshHostTaskSnapshotLocked() {
+        hostTaskSnapshot = tasks
+            .filter { it.sourceType == DownloadTask.SOURCE_HOST_FILE }
+            .map { it.copy() }
+    }
+
     fun init(context: Context) {
         if (initialized) return
         synchronized(lock) {
@@ -156,6 +165,7 @@ object DownloadTaskStore {
                 }
             }
             if (changed) saveToPrefsLocked(context.applicationContext)
+            refreshHostTaskSnapshotLocked()
             initialized = true
         }
     }
@@ -201,6 +211,7 @@ object DownloadTaskStore {
     }
 
     private fun notifyListeners() {
+        synchronized(lock) { refreshHostTaskSnapshotLocked() }
         mainHandler.post {
             for (cb in listeners) {
                 runCatching { cb() }
@@ -511,6 +522,9 @@ object DownloadTaskStore {
             if (r.localPath.isNotBlank()) {
                 ApkInspector.invalidateByPath(r.localPath)
             }
+            if (r.publicUri.isNotBlank()) {
+                ApkInspector.invalidateByPublicUri(r.publicUri)
+            }
             if (deleteFile) {
                 if (r.partPath.isNotBlank()) runCatching { File(r.partPath).delete() }
                 if (r.localPath.isNotBlank()) runCatching { File(r.localPath).delete() }
@@ -533,10 +547,23 @@ object DownloadTaskStore {
         notifyListeners()
     }
 
+    internal fun isPublicUriReadable(context: Context, uriStr: String): Boolean {
+        val trimmed = uriStr.trim()
+        if (trimmed.isEmpty()) return false
+        return runCatching {
+            val uri = Uri.parse(trimmed)
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                // statSize is -1 for unknown-length streams and >= 0 for regular MediaStore files;
+                // reject explicitly 0-byte truncated entries.
+                pfd.statSize != 0L
+            } ?: false
+        }.getOrDefault(false)
+    }
+
     fun resolveOpenUri(context: Context, task: DownloadTask): Uri? {
         if (task.localPath.isNotBlank()) {
             val f = File(task.localPath)
-            if (f.isFile) {
+            if (f.isFile && f.length() > 0L) {
                 val fpUri = runCatching {
                     FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f)
                 }.getOrNull()
@@ -547,14 +574,170 @@ object DownloadTaskStore {
         if (task.sourceType == DownloadTask.SOURCE_APP_UPDATE) {
             return null
         }
-        if (task.publicUri.isNotBlank()) {
-            val pubUri = runCatching { Uri.parse(task.publicUri) }.getOrNull() ?: return null
-            val readable = runCatching {
-                context.contentResolver.openAssetFileDescriptor(pubUri, "r")?.use { true } ?: false
-            }.getOrDefault(false)
-            if (readable) return pubUri
+        if (task.publicUri.isNotBlank() && isPublicUriReadable(context, task.publicUri)) {
+            return runCatching { Uri.parse(task.publicUri) }.getOrNull()
         }
         return null
+    }
+
+    fun isLocalFileAvailable(context: Context, task: DownloadTask): Boolean {
+        if (task.status != DownloadTask.STATUS_COMPLETED) return false
+        if (task.localPath.isNotBlank()) {
+            val f = File(task.localPath)
+            if (f.isFile && f.length() > 0L) return true
+        }
+        if (task.sourceType != DownloadTask.SOURCE_APP_UPDATE && task.publicUri.isNotBlank()) {
+            if (isPublicUriReadable(context, task.publicUri)) return true
+        }
+        return false
+    }
+
+    private fun normalizeRemoteMatchPath(raw: String): String {
+        var s = raw.trim().substringBefore('#')
+        if (s.startsWith("file:///", ignoreCase = true)) {
+            s = s.removePrefix("file:///")
+        } else if (s.startsWith("file://", ignoreCase = true)) {
+            s = s.removePrefix("file://")
+        }
+        s = runCatching { URLDecoder.decode(s, "UTF-8") }.getOrDefault(s)
+        s = s.replace('\\', '/')
+        if (s.length >= 3 && s[0] == '/' && s[2] == ':') {
+            s = s.substring(1)
+        }
+        return s.lowercase(Locale.ROOT)
+    }
+
+    enum class OpenTaskResult {
+        OPENED,
+        NEED_INSTALL_PERMISSION,
+        FILE_MISSING,
+        FAILED
+    }
+
+    /**
+     * Checks whether a completed local download task is stale relative to the remote file referenced
+     * by a chat message (same host + same remote path, e.g. rebuilt APK overwriting the same path).
+     *
+     * Priority:
+     * 1. Content/metadata comparison when remote HEAD metadata is available (size / ETag / Last-Modified).
+     *    Any mismatch immediately marks the local copy stale.
+     * 2. Fallback to timestamp comparison when content metadata is unavailable: if local download
+     *    completed BEFORE the chat message was sent, treat the local copy as stale.
+     */
+    fun isCompletedTaskStale(
+        task: DownloadTask,
+        remoteMeta: AgyApiClient.RemoteFileMeta?,
+        messageCreatedAtMs: Long?
+    ): Boolean {
+        if (task.status != DownloadTask.STATUS_COMPLETED) return false
+        var comparedAnyContent = false
+        if (remoteMeta != null && remoteMeta.hasContentIdentity()) {
+            if (remoteMeta.bytes >= 0L && task.totalBytes > 0L) {
+                comparedAnyContent = true
+                if (remoteMeta.bytes != task.totalBytes) return true
+            }
+            if (remoteMeta.etag.isNotBlank() && task.etag.isNotBlank()) {
+                comparedAnyContent = true
+                if (remoteMeta.etag != task.etag) return true
+            }
+            if (remoteMeta.lastModified.isNotBlank() && task.lastModified.isNotBlank()) {
+                comparedAnyContent = true
+                if (remoteMeta.lastModified != task.lastModified) return true
+            }
+            if (comparedAnyContent) {
+                return false
+            }
+        }
+        val msgMs = messageCreatedAtMs ?: return false
+        if (msgMs <= 0L) return false
+        val taskDoneMs = if (task.completedAt > 0L) task.completedAt else task.createdAt
+        return taskDoneMs in 1L until msgMs
+    }
+
+    /**
+     * Lock-free, zero-I/O memory lookup safe for RecyclerView onBindViewHolder on the main thread.
+     */
+    fun peekLatestHostFileTask(hostId: String, remotePath: String): DownloadTask? {
+        val normTarget = normalizeRemoteMatchPath(remotePath)
+        if (normTarget.isEmpty()) return null
+        val snapshot = hostTaskSnapshot
+        if (snapshot.isEmpty()) return null
+        val matched = snapshot.filter { t ->
+            (hostId.isBlank() || t.hostId.isBlank() || t.hostId == hostId) &&
+                normalizeRemoteMatchPath(t.remotePath) == normTarget
+        }
+        matched.firstOrNull { it.status == DownloadTask.STATUS_DOWNLOADING }?.let { return it }
+        return matched
+            .filter { it.status == DownloadTask.STATUS_COMPLETED && (it.localPath.isNotBlank() || it.publicUri.isNotBlank()) }
+            .maxByOrNull { if (it.completedAt > 0L) it.completedAt else it.createdAt }
+    }
+
+    /**
+     * Finds the most relevant host-file download task for [remotePath] on [hostId] with live local file check
+     * (use on explicit user click rather than RecyclerView bind).
+     */
+    fun findLatestHostFileTask(context: Context, hostId: String, remotePath: String): DownloadTask? {
+        init(context)
+        val normTarget = normalizeRemoteMatchPath(remotePath)
+        if (normTarget.isEmpty()) return null
+        val snapshot = synchronized(lock) { tasks.map { it.copy() } }
+        val matched = snapshot.filter { t ->
+            t.sourceType == DownloadTask.SOURCE_HOST_FILE &&
+                (hostId.isBlank() || t.hostId.isBlank() || t.hostId == hostId) &&
+                normalizeRemoteMatchPath(t.remotePath) == normTarget
+        }
+        matched.firstOrNull { it.status == DownloadTask.STATUS_DOWNLOADING }?.let { return it }
+        return matched
+            .filter { it.status == DownloadTask.STATUS_COMPLETED }
+            .sortedByDescending { if (it.completedAt > 0L) it.completedAt else it.createdAt }
+            .firstOrNull { isLocalFileAvailable(context, it) }
+    }
+
+    /**
+     * Launches the system installer (for APK, with unknown-sources permission check) or external viewer
+     * for a completed host-file download task.
+     */
+    fun openDownloadedHostTask(context: Context, task: DownloadTask): OpenTaskResult {
+        if (!isLocalFileAvailable(context, task)) return OpenTaskResult.FILE_MISSING
+        val uri = resolveOpenUri(context, task) ?: return OpenTaskResult.FILE_MISSING
+        val isApk = task.fileName.endsWith(".apk", ignoreCase = true)
+        if (isApk && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !context.packageManager.canRequestPackageInstalls()
+        ) {
+            runCatching {
+                context.startActivity(
+                    Intent(
+                        android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:${context.packageName}")
+                    ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                )
+            }
+            return OpenTaskResult.NEED_INSTALL_PERMISSION
+        }
+        val resolvedMime = when {
+            isApk -> "application/vnd.android.package-archive"
+            task.mimeType.isNotBlank() && task.mimeType != "application/octet-stream" -> task.mimeType
+            else -> "*/*"
+        }
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, resolvedMime)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            context.startActivity(intent)
+            OpenTaskResult.OPENED
+        }.getOrElse {
+            runCatching {
+                val fallback = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, "*/*")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(Intent.createChooser(fallback, "选择打开方式").apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
+                OpenTaskResult.OPENED
+            }.getOrDefault(OpenTaskResult.FAILED)
+        }
     }
 
     private fun startWorker(appCtx: Context, taskId: String) {
@@ -1278,6 +1461,7 @@ object DownloadTaskStore {
                         null
                     )
                     publicUriStr = uri.toString()
+                    ApkInspector.invalidateByPublicUri(publicUriStr)
                 }
             }
         }
@@ -1297,10 +1481,25 @@ object DownloadTaskStore {
             }
         }
         cancelNotification(appCtx, taskId)
-        doneSnap?.let {
-            showCompletedNotification(appCtx, it)
-            showInAppDownloadTip(it, success = true)
-            SoundEffectManager.onDownloadEvent(appCtx, it.hostId, it.id, success = true)
+        doneSnap?.let { done ->
+            if (done.sourceType == DownloadTask.SOURCE_HOST_FILE &&
+                done.hostId.isNotBlank() &&
+                done.remotePath.isNotBlank()
+            ) {
+                val meta = AgyApiClient.RemoteFileMeta(
+                    bytes = done.totalBytes,
+                    etag = done.etag,
+                    lastModified = done.lastModified
+                )
+                if (meta.hasContentIdentity()) {
+                    AgyChatApp.instance.api.updateCachedFileMeta(done.hostId, done.remotePath, meta)
+                } else {
+                    AgyChatApp.instance.api.invalidateCachedFileMeta(done.hostId, done.remotePath)
+                }
+            }
+            showCompletedNotification(appCtx, done)
+            showInAppDownloadTip(done, success = true)
+            SoundEffectManager.onDownloadEvent(appCtx, done.hostId, done.id, success = true)
         }
         notifyListeners()
     }

@@ -1260,19 +1260,26 @@ func parseTranscriptByConvID(convID string, limit int) ([]AgyChatItem, string, i
 	if path == "" {
 		return nil, "idle", 0, os.ErrNotExist
 	}
+	var (
+		items   []AgyChatItem
+		rs      string
+		lastSeq int
+		err     error
+	)
 	switch prov {
 	case providerClaude:
-		items, rs, lastSeq, _, err := parseClaudeJSONL(path, limit)
-		return items, rs, lastSeq, err
+		items, rs, lastSeq, _, err = parseClaudeJSONL(path, limit)
 	case providerCodex:
-		items, rs, lastSeq, _, err := parseCodexJSONL(path, limit)
-		return items, rs, lastSeq, err
+		items, rs, lastSeq, _, err = parseCodexJSONL(path, limit)
 	case providerPi:
-		items, rs, lastSeq, _, err := parsePiJSONL(path, limit)
-		return items, rs, lastSeq, err
+		items, rs, lastSeq, _, err = parsePiJSONL(path, limit)
 	default:
-		return parseAgyTranscript(convID, limit)
+		items, rs, lastSeq, err = parseAgyTranscript(convID, limit)
 	}
+	if err == nil && len(items) > 0 {
+		items = sanitizeVoiceDirectiveItems(items)
+	}
+	return items, rs, lastSeq, err
 }
 
 func parseTelemetryByConvID(convID string) (AgyContextStats, []AgyBgTask) {

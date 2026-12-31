@@ -35,6 +35,9 @@ func main() {
 	if os.Args[1] == "peer" {
 		os.Exit(runPeerCLI(os.Args[2:]))
 	}
+	if os.Args[1] == "voice-bridge" {
+		os.Exit(runVoiceBridgeCLI(os.Args[2:]))
+	}
 	if os.Args[1] == "role" {
 		os.Exit(runRoleCLI(os.Args[2:]))
 	}
@@ -66,6 +69,8 @@ func main() {
 		os.Exit(runAStudioCLI(os.Args[2:]))
 	case "hook":
 		os.Exit(runHookCLI(os.Args[2:]))
+	case "voice":
+		os.Exit(runVoiceCLI(os.Args[2:]))
 	case "upgrade", "update":
 		os.Exit(runUpgradeCLI(os.Args[2:]))
 	case "rollback":
@@ -103,6 +108,7 @@ func printUsage() {
   iflyterm relay status|login|hosts|unbind|transfer|refresh|config        管理官方中转通行证、主机名额或自建中转配置
   iflyterm astudio login|status|devices|select|models|model|new|logout    管理 AStudio 远程控制、模型与角色会话
   iflyterm hook install|uninstall|notify [--port 7681]                    安装、移除或触发 CLI 生命周期 Hook
+  iflyterm voice sources|import|status|perf|memory [...]                  管理语音前厅配置、性能埋点与个人长期记忆备份迁移
   iflyterm peer list|send|status [...]                                    查询同机活跃 Agent 会话并执行跨会话协同通信
   iflyterm role list|show|set|clear [...]                                 查询或设置当前/指定会话的角色与写保护策略
   iflyterm alias list|show|set|clear [...]                                查询或设置当前/指定会话的全局唯一别名（@别名）
@@ -438,6 +444,10 @@ func runWebDaemon(args []string) int {
 		return 0
 
 	case "start":
+		if err := validateNoPlaintextVoiceKeyArg(args[1:]); err != nil {
+			fmt.Fprintf(os.Stderr, "[voice] %v\n", err)
+			return 2
+		}
 		if pid, port, addrs, token, noAuth, allowLAN, ver, alive := readWebInfo(); alive {
 			if ver == "" {
 				ver = currentVersion()

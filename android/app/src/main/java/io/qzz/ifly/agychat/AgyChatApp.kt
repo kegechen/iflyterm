@@ -208,6 +208,9 @@ class AgyChatApp : Application() {
         TsnetBridge.registerNetworkWatcher(this)
         TsnetBridge.setP2PMode(getP2PMode())
         registerForegroundWatcher()
+        if (BuildConfig.IS_VOICE_BETA) {
+            io.qzz.ifly.agychat.voice.GlobalVoiceCallBanner.install(this)
+        }
 
         api = AgyApiClient(
             baseUrlProvider = { resolveBaseUrl() },
@@ -517,6 +520,47 @@ class AgyChatApp : Application() {
         return normalized
     }
 
+    @Volatile
+    private var voiceSessionActive: Boolean = false
+
+    fun setVoiceSessionActive(active: Boolean) {
+        appHandler.post {
+            if (voiceSessionActive == active) return@post
+            voiceSessionActive = active
+            if (active) {
+                appHandler.removeCallbacks(bgPauseRunnable)
+                notifyBridgeForeground(true)
+                DiagSyncAgent.setBackgroundPaused(false)
+            } else if (startedActivities.get() <= 0) {
+                notifyBridgeForeground(false)
+                appHandler.removeCallbacks(bgPauseRunnable)
+                appHandler.postDelayed(bgPauseRunnable, 60_000L)
+            }
+        }
+    }
+
+    fun isVoiceSessionActive(): Boolean = voiceSessionActive
+
+    /**
+     * Releases a server-side voice sub-agent session and clears any unconsumed pending dispatches
+     * on the application-scoped IO coroutine scope so VoiceSessionService.onDestroy() cannot
+     * cancel the cleanup HTTP request in flight (P0-4c).
+     */
+    fun deleteVoiceSessionAsync(voiceSessionId: String, hostTag: HostTag) {
+        val sid = voiceSessionId.trim()
+        if (sid.isEmpty() || hostTag.hostId.isBlank()) return
+        appIoScope.launch {
+            if (getActiveHostId() != hostTag.hostId || currentHostEpoch() != hostTag.epoch) {
+                return@launch
+            }
+            runCatching {
+                api.deleteVoiceSession(sid, hostTag)
+            }.onFailure { err ->
+                DiagLogStore.log("Voice", "deleteVoiceSession($sid) ignored: ${err.message}")
+            }
+        }
+    }
+
     private fun notifyBridgeForeground(foreground: Boolean) {
         if (lastReportedForeground == foreground) return
         lastReportedForeground = foreground
@@ -542,6 +586,12 @@ class AgyChatApp : Application() {
             override fun onActivityStopped(activity: Activity) {
                 if (startedActivities.decrementAndGet() <= 0) {
                     startedActivities.set(0)
+                    if (voiceSessionActive) {
+                        // Keep bridge/relay alive while hands-free voice session runs with screen off.
+                        appHandler.removeCallbacks(bgPauseRunnable)
+                        notifyBridgeForeground(true)
+                        return
+                    }
                     if (!activity.isChangingConfigurations) {
                         notifyBridgeForeground(false)
                     }
@@ -617,6 +667,7 @@ class AgyChatApp : Application() {
         if (text.isEmpty()) return null
         val uri = runCatching { android.net.Uri.parse(text) }.getOrNull() ?: return null
         if (!uri.scheme.equals("iflyterm", ignoreCase = true) &&
+            !uri.scheme.equals("iflyterm-beta", ignoreCase = true) &&
             !uri.scheme.equals("tailterm", ignoreCase = true) &&
             !uri.scheme.equals("agychat", ignoreCase = true)
         ) return null

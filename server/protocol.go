@@ -92,6 +92,10 @@ func randomHexToken(nBytes int) string {
 }
 
 func sessionsDir() string {
+	if envDir := strings.TrimSpace(os.Getenv("IFLYTERM_SESSIONS_DIR")); envDir != "" {
+		_ = os.MkdirAll(envDir, 0700)
+		return envDir
+	}
 	d := filepath.Join(stateRootDir(), "sessions")
 	_ = os.MkdirAll(d, 0700)
 	return d

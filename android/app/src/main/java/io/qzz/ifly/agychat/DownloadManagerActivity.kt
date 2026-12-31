@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Outline
+import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -37,6 +38,7 @@ import io.qzz.ifly.agychat.data.AppUpdateManager
 import io.qzz.ifly.agychat.data.DownloadTask
 import io.qzz.ifly.agychat.data.DownloadTaskStore
 import io.qzz.ifly.agychat.data.HostStore
+import io.qzz.ifly.agychat.data.ReleaseUpdateInfo
 import io.qzz.ifly.agychat.databinding.ActivityDownloadsBinding
 import io.qzz.ifly.agychat.databinding.ItemDownloadTaskBinding
 import kotlinx.coroutines.CancellationException
@@ -58,6 +60,8 @@ class DownloadManagerActivity : AppCompatActivity() {
     private lateinit var adapter: DownloadTaskAdapter
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val inFlightInspectKeys = HashSet<String>()
+    private val fileAvailabilityMap = HashMap<String, Boolean>()
+    private val inFlightAvailabilityKeys = HashSet<String>()
     private var apkDetailSheet: BottomSheetDialog? = null
     private var apkDetailTaskId: String = ""
     private var pendingOpenDetailTaskId: String = ""
@@ -108,7 +112,8 @@ class DownloadManagerActivity : AppCompatActivity() {
             onOpenExternal = { task -> openExternal(task) },
             onOpenApkDetail = { task, info -> openApkDetail(task, info) },
             onOpenReleasePage = { task -> openReleasePage(task) },
-            onDelete = { task -> confirmDelete(task) }
+            onRedownloadDeleted = { task -> handleRedownloadDeleted(task) },
+            onDelete = { task, fileMissing -> confirmDelete(task, fileMissing) }
         )
         binding.rvDownloads.layoutManager = LinearLayoutManager(this)
         binding.rvDownloads.adapter = adapter
@@ -157,13 +162,51 @@ class DownloadManagerActivity : AppCompatActivity() {
         refreshList()
     }
 
+    private fun availabilityKey(task: DownloadTask): String {
+        val pub = if (task.sourceType != DownloadTask.SOURCE_APP_UPDATE) task.publicUri else ""
+        return "${task.id}|${task.localPath}|$pub|${task.completedAt}"
+    }
+
+    private fun markFileMissingAndRefresh(task: DownloadTask) {
+        val key = availabilityKey(task)
+        fileAvailabilityMap[key] = false
+        if (task.localPath.isNotBlank()) {
+            ApkInspector.invalidateByPath(task.localPath)
+        }
+        if (task.sourceType != DownloadTask.SOURCE_APP_UPDATE && task.publicUri.isNotBlank()) {
+            ApkInspector.invalidateByPublicUri(task.publicUri)
+        }
+        refreshList()
+        refreshOpenApkDetailSheetIfNeeded()
+    }
+
     override fun onResume() {
         super.onResume()
         scope.launch {
-            val changed = runCatching { ApkInspector.refreshCachedStates(this@DownloadManagerActivity) }
+            val appCtx = applicationContext
+            val apkChanged = runCatching { ApkInspector.refreshCachedStates(appCtx) }
                 .getOrDefault(false)
+            val completedTasks = DownloadTaskStore.listTasks()
+                .filter { it.status == DownloadTask.STATUS_COMPLETED }
+            val freshAvail = withContext(Dispatchers.IO) {
+                completedTasks.associate { task ->
+                    availabilityKey(task) to DownloadTaskStore.isLocalFileAvailable(appCtx, task)
+                }
+            }
             if (isFinishing || isDestroyed) return@launch
-            if (changed) {
+            var availChanged = false
+            val validKeys = freshAvail.keys
+            val staleKeys = fileAvailabilityMap.keys.filter { it !in validKeys }
+            for (k in staleKeys) {
+                fileAvailabilityMap.remove(k)
+            }
+            for ((k, v) in freshAvail) {
+                if (fileAvailabilityMap[k] != v) {
+                    fileAvailabilityMap[k] = v
+                    availChanged = true
+                }
+            }
+            if (apkChanged || availChanged) {
                 refreshList()
                 refreshOpenApkDetailSheetIfNeeded()
             }
@@ -191,22 +234,61 @@ class DownloadManagerActivity : AppCompatActivity() {
         val list = DownloadTaskStore.listTasks()
         val rows = ArrayList<DownloadRow>(list.size)
         val toInspect = ArrayList<DownloadTask>()
+        val toCheckAvailability = ArrayList<DownloadTask>()
         for (task in list) {
+            val isCompleted = task.status == DownloadTask.STATUS_COMPLETED
+            val availKey = if (isCompleted) availabilityKey(task) else ""
+            val cachedAvail = if (isCompleted) fileAvailabilityMap[availKey] else null
+            if (isCompleted && cachedAvail == null && inFlightAvailabilityKeys.add(availKey)) {
+                toCheckAvailability.add(task)
+            }
+
             if (ApkInspector.isInspectableApkTask(task)) {
                 val key = ApkInspector.memoryCacheKey(task)
                 val cached = ApkInspector.getCached(key)
-                rows.add(DownloadRow(task, cached))
-                if (cached == null && inFlightInspectKeys.add(key)) {
+                val missing = cachedAvail == false || cached?.fileMissing == true
+                rows.add(DownloadRow(task, cached, fileMissing = missing))
+                if (cached == null && cachedAvail != false && inFlightInspectKeys.add(key)) {
                     toInspect.add(task)
                 }
             } else {
-                rows.add(DownloadRow(task, null))
+                val missing = isCompleted && cachedAvail == false
+                rows.add(DownloadRow(task, null, fileMissing = missing))
             }
         }
         adapter.submit(rows)
 
+        if (toCheckAvailability.isNotEmpty()) {
+            val appCtx = applicationContext
+            scope.launch {
+                val results = try {
+                    withContext(Dispatchers.IO) {
+                        toCheckAvailability.associate { task ->
+                            availabilityKey(task) to DownloadTaskStore.isLocalFileAvailable(appCtx, task)
+                        }
+                    }
+                } finally {
+                    for (task in toCheckAvailability) {
+                        inFlightAvailabilityKeys.remove(availabilityKey(task))
+                    }
+                }
+                if (isFinishing || isDestroyed) return@launch
+                var changed = false
+                for ((k, v) in results) {
+                    if (fileAvailabilityMap[k] != v) {
+                        fileAvailabilityMap[k] = v
+                        changed = true
+                    }
+                }
+                if (changed) {
+                    refreshList()
+                }
+            }
+        }
+
         for (task in toInspect) {
             val key = ApkInspector.memoryCacheKey(task)
+            val availKey = availabilityKey(task)
             scope.launch {
                 val inspected = try {
                     ApkInspector.inspect(this@DownloadManagerActivity, task)
@@ -214,6 +296,7 @@ class DownloadManagerActivity : AppCompatActivity() {
                     inFlightInspectKeys.remove(key)
                 }
                 if (!isFinishing && !isDestroyed) {
+                    fileAvailabilityMap[availKey] = !inspected.fileMissing
                     refreshList()
                     if (pendingOpenDetailTaskId == task.id) {
                         pendingOpenDetailTaskId = ""
@@ -294,6 +377,7 @@ class DownloadManagerActivity : AppCompatActivity() {
                 inFlightInspectKeys.remove(key)
             }
             if (isFinishing || isDestroyed) return@launch
+            fileAvailabilityMap[availabilityKey(task)] = !info.fileMissing
             refreshList()
             if (pendingOpenDetailTaskId == task.id) {
                 pendingOpenDetailTaskId = ""
@@ -475,12 +559,13 @@ class DownloadManagerActivity : AppCompatActivity() {
                 shaFailed = false
                 return
             }
-            val nextSig = if (info.filePath.isNotBlank() && info.fileSize > 0L) {
-                "${info.filePath}|${info.fileSize}|${info.lastModified}"
+            val hasSource = info.filePath.isNotBlank() || info.publicUri.isNotBlank()
+            val nextSig = if (!info.fileMissing && hasSource && info.fileSize > 0L) {
+                "${info.filePath}|${info.publicUri}|${info.resolvedFromPublicUri}|${info.fileSize}|${info.lastModified}"
             } else {
                 ""
             }
-            if (!info.valid && info.fileSize <= 0L) {
+            if (info.fileMissing || (!info.valid && info.fileSize <= 0L)) {
                 localShaJob?.cancel()
                 localShaJob = null
                 shaSourceSig = ""
@@ -501,7 +586,9 @@ class DownloadManagerActivity : AppCompatActivity() {
             val job = scope.launch {
                 val sha = try {
                     ApkInspector.computeFileSha256(
+                        context = this@DownloadManagerActivity,
                         filePath = info.filePath,
+                        publicUri = info.publicUri,
                         fileSize = info.fileSize,
                         lastModified = info.lastModified
                     )
@@ -669,7 +756,7 @@ class DownloadManagerActivity : AppCompatActivity() {
             val shaLabel = when {
                 computedFileSha.isNotEmpty() -> ApkInspector.formatCertFingerprintShort(computedFileSha)
                 isUpdate -> "安装时自动校验"
-                !info.valid && info.fileSize <= 0L -> "文件不可用"
+                info.fileMissing || (!info.valid && info.fileSize <= 0L) -> "文件已被删除"
                 shaFailed -> "无法计算"
                 else -> "计算中..."
             }
@@ -777,20 +864,29 @@ class DownloadManagerActivity : AppCompatActivity() {
                     )
                 }
             } else {
-                val missingFile = !info.valid && info.fileSize <= 0L
+                val missingFile = info.fileMissing || (!info.valid && info.fileSize <= 0L)
+                val canRedownload = missingFile && (
+                    (!isUpdate && task.remotePath.isNotBlank()) ||
+                        (isUpdate && task.updateRawUrl.isNotBlank() && task.updateExpectedSha256.trim().length == 64)
+                    )
                 val btnInstall = MaterialButton(this).apply {
                     text = when {
-                        missingFile -> "文件不可用"
+                        canRedownload -> "重新下载"
+                        missingFile -> "文件已删除"
                         !info.valid -> "仍尝试安装"
                         isSelfPackage && (info.comparison == ApkInstallComparison.SIGNATURE_MISMATCH || info.comparison == ApkInstallComparison.DOWNGRADE) ->
                             "仍尝试安装"
                         else -> "立即安装"
                     }
                     textSize = 13f
-                    isEnabled = !missingFile
+                    isEnabled = !missingFile || canRedownload
                     setOnClickListener {
                         sheet.dismiss()
-                        openExternal(task)
+                        if (canRedownload) {
+                            handleRedownloadDeleted(task)
+                        } else {
+                            openExternal(task)
+                        }
                     }
                 }
                 primaryRow.addView(btnInstall, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f).apply { marginEnd = (8 * dp).toInt() })
@@ -885,7 +981,8 @@ class DownloadManagerActivity : AppCompatActivity() {
         }
         val uri = DownloadTaskStore.resolveOpenUri(this, task)
         if (uri == null) {
-            Toast.makeText(this, "本地文件不存在，无法分享", Toast.LENGTH_SHORT).show()
+            markFileMissingAndRefresh(task)
+            Toast.makeText(this, "文件已被删除，无法分享", Toast.LENGTH_SHORT).show()
             return
         }
         val shareIntent = Intent(Intent.ACTION_SEND).apply {
@@ -904,10 +1001,11 @@ class DownloadManagerActivity : AppCompatActivity() {
     private fun openCompletedPrimary(task: DownloadTask) {
         val uri = DownloadTaskStore.resolveOpenUri(this, task)
         if (uri == null) {
-            Toast.makeText(this, "本地文件不存在，可能已被移动或删除", Toast.LENGTH_LONG).show()
+            markFileMissingAndRefresh(task)
+            Toast.makeText(this, "文件已被删除，无法打开", Toast.LENGTH_LONG).show()
             return
         }
-        val canPreview = CodeHighlighter.isPreviewableText(task.fileName) || CodeHighlighter.isImage(task.fileName)
+        val canPreview = CodeHighlighter.isInAppPreviewable(task.fileName)
         if (canPreview) {
             startActivity(Intent(this, FilePreviewActivity::class.java).apply {
                 putExtra(FilePreviewActivity.EXTRA_LOCAL_URI, uri.toString())
@@ -928,8 +1026,9 @@ class DownloadManagerActivity : AppCompatActivity() {
 
     private fun verifyAndInstallAppUpdate(task: DownloadTask) {
         val localFile = if (task.localPath.isNotBlank()) File(task.localPath) else null
-        if (localFile == null || !localFile.isFile) {
-            Toast.makeText(this, "更新安装包已失效，请重新下载", Toast.LENGTH_LONG).show()
+        if (localFile == null || !localFile.isFile || localFile.length() <= 0L) {
+            markFileMissingAndRefresh(task)
+            Toast.makeText(this, "更新安装包已被清理，请重新下载", Toast.LENGTH_LONG).show()
             return
         }
         val expectedSha = task.updateExpectedSha256.trim()
@@ -955,7 +1054,8 @@ class DownloadManagerActivity : AppCompatActivity() {
     private fun launchOpenUri(task: DownloadTask) {
         val uri = DownloadTaskStore.resolveOpenUri(this, task)
         if (uri == null) {
-            Toast.makeText(this, "本地文件不存在", Toast.LENGTH_SHORT).show()
+            markFileMissingAndRefresh(task)
+            Toast.makeText(this, "文件已被删除，无法打开", Toast.LENGTH_SHORT).show()
             return
         }
         val isApk = task.fileName.endsWith(".apk", ignoreCase = true)
@@ -1040,7 +1140,77 @@ class DownloadManagerActivity : AppCompatActivity() {
         DownloadTaskStore.resume(this, task.id)
     }
 
-    private fun confirmDelete(task: DownloadTask) {
+    private fun handleRedownloadDeleted(task: DownloadTask) {
+        if (task.sourceType == DownloadTask.SOURCE_APP_UPDATE) {
+            if (task.updateRawUrl.isBlank() || task.updateExpectedSha256.trim().length != 64) {
+                openReleasePage(task)
+                return
+            }
+            val info = ReleaseUpdateInfo(
+                versionTag = task.updateVersionTag.ifBlank { task.fileName },
+                releaseNotes = "",
+                apkName = task.fileName,
+                apkRawUrl = task.updateRawUrl,
+                apkSizeBytes = task.totalBytes,
+                sha256RawUrl = task.updateSha256Url,
+                expectedSha256 = task.updateExpectedSha256.trim(),
+                releasePageUrl = task.updateReleasePageUrl,
+                checkedVia = "redownload",
+                assetReleaseTag = task.updateAssetReleaseTag
+            )
+            Toast.makeText(this, "正在重新下载 ${task.fileName}...", Toast.LENGTH_SHORT).show()
+            scope.launch(Dispatchers.IO) {
+                DownloadTaskStore.enqueueAppUpdate(applicationContext, info)
+            }
+            return
+        }
+        if (task.remotePath.isBlank()) {
+            Toast.makeText(this, "缺少远端路径，无法重新下载", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val app = AgyChatApp.instance
+        if (task.hostId.isNotBlank() && task.hostId != app.getActiveHostId()) {
+            val targetHost = HostStore.getHost(task.hostId)
+            if (targetHost == null) {
+                Toast.makeText(
+                    this,
+                    "该下载所属的主机「${task.hostName.ifBlank { task.hostId.take(8) }}」已被移除，无法重新下载",
+                    Toast.LENGTH_LONG
+                ).show()
+                return
+            }
+            ThemeHelper.showConfirmSheet(
+                context = this,
+                title = "切换到对应主机重新下载？",
+                message = "该文件属于主机「${targetHost.name}」，当前连接的是「${app.getActiveHostName()}」。切换过去后再点击重新下载即可。",
+                positiveText = "切换过去",
+                onPositive = {
+                    app.switchActiveHost(targetHost.id)
+                    Toast.makeText(this, "已切换到「${targetHost.name}」，待隧道就绪后点重新下载", Toast.LENGTH_LONG).show()
+                }
+            )
+            return
+        }
+        DownloadTaskStore.delete(this, task.id, deleteFile = false)
+        DownloadTaskStore.enqueue(this, task.remotePath, task.fileName, task.totalBytes)
+        Toast.makeText(this, "已重新开始下载 ${task.fileName}", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun confirmDelete(task: DownloadTask, fileMissing: Boolean) {
+        if (fileMissing) {
+            ThemeHelper.showConfirmSheet(
+                context = this,
+                title = "移除下载记录",
+                message = "本地文件已不存在，确定从列表中移除「${task.fileName}」这条记录吗？",
+                positiveText = "移除记录",
+                isDangerous = true,
+                onPositive = {
+                    DownloadTaskStore.delete(this, task.id, deleteFile = false)
+                    Toast.makeText(this, "已移除记录", Toast.LENGTH_SHORT).show()
+                }
+            )
+            return
+        }
         ThemeHelper.showConfirmSheet(
             context = this,
             title = "删除下载项",
@@ -1061,7 +1231,8 @@ class DownloadManagerActivity : AppCompatActivity() {
 
 data class DownloadRow(
     val task: DownloadTask,
-    val apkInfo: ApkInspectResult?
+    val apkInfo: ApkInspectResult?,
+    val fileMissing: Boolean = false
 )
 
 class DownloadTaskAdapter(
@@ -1071,7 +1242,8 @@ class DownloadTaskAdapter(
     private val onOpenExternal: (DownloadTask) -> Unit,
     private val onOpenApkDetail: (DownloadTask, ApkInspectResult?) -> Unit,
     private val onOpenReleasePage: (DownloadTask) -> Unit,
-    private val onDelete: (DownloadTask) -> Unit
+    private val onRedownloadDeleted: (DownloadTask) -> Unit,
+    private val onDelete: (DownloadTask, Boolean) -> Unit
 ) : RecyclerView.Adapter<DownloadTaskAdapter.VH>() {
 
     companion object {
@@ -1106,6 +1278,7 @@ class DownloadTaskAdapter(
                     ot.completedAt == nt.completedAt &&
                     ot.createdAt == nt.createdAt &&
                     ot.activeTierLabel == nt.activeTierLabel &&
+                    o.fileMissing == n.fileMissing &&
                     o.apkInfo?.cacheKey == n.apkInfo?.cacheKey &&
                     o.apkInfo?.inspectVersion == n.apkInfo?.inspectVersion
             }
@@ -1146,6 +1319,7 @@ class DownloadTaskAdapter(
             onOpenExternal = onOpenExternal,
             onOpenApkDetail = onOpenApkDetail,
             onOpenReleasePage = onOpenReleasePage,
+            onRedownloadDeleted = onRedownloadDeleted,
             onDelete = onDelete
         )
     }
@@ -1188,19 +1362,28 @@ class DownloadTaskAdapter(
             onOpenExternal: (DownloadTask) -> Unit,
             onOpenApkDetail: (DownloadTask, ApkInspectResult?) -> Unit,
             onOpenReleasePage: (DownloadTask) -> Unit,
-            onDelete: (DownloadTask) -> Unit
+            onRedownloadDeleted: (DownloadTask) -> Unit,
+            onDelete: (DownloadTask, Boolean) -> Unit
         ) {
             val task = row.task
             val apkInfo = row.apkInfo
+            val isFileMissing = task.status == DownloadTask.STATUS_COMPLETED && row.fileMissing
             val ctx = b.root.context
             val isUpdate = task.sourceType == DownloadTask.SOURCE_APP_UPDATE
             val isApk = task.fileName.endsWith(".apk", ignoreCase = true)
-            val validApk = task.status == DownloadTask.STATUS_COMPLETED && isApk && apkInfo?.valid == true
+            val validApk = !isFileMissing && task.status == DownloadTask.STATUS_COMPLETED && isApk && apkInfo?.valid == true
 
-            // Reset APK-specific visuals unconditionally to avoid recycled ViewHolder leakage.
+            // Reset APK-specific & deleted-record visuals unconditionally to avoid recycled ViewHolder leakage.
             b.ivDlAppIcon.setImageBitmap(null)
             b.ivDlAppIcon.visibility = View.GONE
+            b.ivDlAppIcon.alpha = 1f
             b.tvDlExtBadge.visibility = View.VISIBLE
+            b.tvDlExtBadge.alpha = 1f
+            b.tvDlFileName.paintFlags = b.tvDlFileName.paintFlags and Paint.STRIKE_THRU_TEXT_FLAG.inv()
+            b.tvDlFileName.setTextColor(ContextCompat.getColor(ctx, R.color.text_primary))
+            b.tvDlMeta.setTextColor(ContextCompat.getColor(ctx, R.color.text_secondary))
+            b.btnDlPrimary.visibility = View.VISIBLE
+            b.btnDlDelete.text = "删除"
             b.tvDlApkSummary.visibility = View.GONE
             b.hsvDlApkChips.visibility = View.GONE
             b.hsvDlApkChips.scrollTo(0, 0)
@@ -1222,7 +1405,12 @@ class DownloadTaskAdapter(
                         it.cornerRadius = 9f * dp
                         b.tvDlExtBadge.background = it
                     }
-                badgeBg.setColor(badgeStyle.bgColor)
+                if (isFileMissing) {
+                    badgeBg.setColor(ContextCompat.getColor(ctx, R.color.text_muted))
+                    b.tvDlExtBadge.alpha = 0.45f
+                } else {
+                    badgeBg.setColor(badgeStyle.bgColor)
+                }
             }
 
             val displayLabel = if (validApk && !apkInfo?.appLabel.isNullOrBlank()) {
@@ -1280,71 +1468,109 @@ class DownloadTaskAdapter(
 
                 DownloadTask.STATUS_COMPLETED -> {
                     b.pbDlProgress.visibility = View.GONE
-                    val canPreview = CodeHighlighter.isPreviewableText(task.fileName) || CodeHighlighter.isImage(task.fileName)
-                    if (validApk) {
-                        val validInfo = apkInfo!!
-                        when (validInfo.comparison) {
-                            ApkInstallComparison.SIGNATURE_MISMATCH -> {
-                                b.tvDlBadge.text = "签名冲突"
-                                b.tvDlBadge.setTextColor(ContextCompat.getColor(ctx, R.color.status_red))
+                    val canPreview = CodeHighlighter.isInAppPreviewable(task.fileName)
+                    if (isFileMissing) {
+                        // Chrome-downloads style removed-file visual state.
+                        b.tvDlFileName.paintFlags = b.tvDlFileName.paintFlags or Paint.STRIKE_THRU_TEXT_FLAG
+                        b.tvDlFileName.setTextColor(ContextCompat.getColor(ctx, R.color.text_muted))
+                        b.tvDlBadge.text = "已删除"
+                        b.tvDlBadge.setTextColor(ContextCompat.getColor(ctx, R.color.text_muted))
+                        b.tvDlMeta.text = "${DownloadTaskStore.formatBytes(task.totalBytes)} · 文件已从设备移除"
+                        b.tvDlMeta.setTextColor(ContextCompat.getColor(ctx, R.color.text_muted))
+                        b.btnDlDelete.text = "移除记录"
+
+                        when {
+                            !isUpdate && task.remotePath.isNotBlank() -> {
+                                b.btnDlPrimary.visibility = View.VISIBLE
+                                b.btnDlPrimary.text = "重新下载"
+                                b.btnDlPrimary.setOnClickListener { onRedownloadDeleted(task) }
+                                b.btnDlSecondary.visibility = View.GONE
                             }
-                            ApkInstallComparison.DOWNGRADE -> {
-                                b.tvDlBadge.text = "版本降级"
-                                b.tvDlBadge.setTextColor(ContextCompat.getColor(ctx, R.color.status_amber))
+                            isUpdate && task.updateRawUrl.isNotBlank() && task.updateExpectedSha256.trim().length == 64 -> {
+                                b.btnDlPrimary.visibility = View.VISIBLE
+                                b.btnDlPrimary.text = "重新下载"
+                                b.btnDlPrimary.setOnClickListener { onRedownloadDeleted(task) }
+                                b.btnDlSecondary.visibility = View.VISIBLE
+                                b.btnDlSecondary.text = "Release 页"
+                                b.btnDlSecondary.setOnClickListener { onOpenReleasePage(task) }
+                            }
+                            isUpdate -> {
+                                b.btnDlPrimary.visibility = View.VISIBLE
+                                b.btnDlPrimary.text = "Release 页"
+                                b.btnDlPrimary.setOnClickListener { onOpenReleasePage(task) }
+                                b.btnDlSecondary.visibility = View.GONE
                             }
                             else -> {
-                                b.tvDlBadge.text = validInfo.shortVersionLabel()
-                                b.tvDlBadge.setTextColor(ContextCompat.getColor(ctx, R.color.status_green))
+                                b.btnDlPrimary.visibility = View.GONE
+                                b.btnDlSecondary.visibility = View.GONE
+                            }
+                        }
+                    } else {
+                        if (validApk) {
+                            val validInfo = apkInfo!!
+                            when (validInfo.comparison) {
+                                ApkInstallComparison.SIGNATURE_MISMATCH -> {
+                                    b.tvDlBadge.text = "签名冲突"
+                                    b.tvDlBadge.setTextColor(ContextCompat.getColor(ctx, R.color.status_red))
+                                }
+                                ApkInstallComparison.DOWNGRADE -> {
+                                    b.tvDlBadge.text = "版本降级"
+                                    b.tvDlBadge.setTextColor(ContextCompat.getColor(ctx, R.color.status_amber))
+                                }
+                                else -> {
+                                    b.tvDlBadge.text = validInfo.shortVersionLabel()
+                                    b.tvDlBadge.setTextColor(ContextCompat.getColor(ctx, R.color.status_green))
+                                }
+                            }
+
+                            b.tvDlApkSummary.visibility = View.VISIBLE
+                            b.tvDlApkSummary.text = "${validInfo.versionDisplay()} · ${validInfo.packageName}"
+
+                            bindApkChips(ctx, validInfo)
+
+                            val sizeText = DownloadTaskStore.formatBytes(
+                                if (validInfo.fileSize > 0L) validInfo.fileSize else task.totalBytes
+                            )
+                            b.tvDlMeta.text = if (isUpdate) {
+                                "$sizeText · 已通过 SHA-256 校验 · ${task.fileName}"
+                            } else {
+                                "$sizeText · ${task.fileName}"
+                            }
+
+                            b.root.isClickable = true
+                            b.root.isFocusable = true
+                            b.root.setOnClickListener { onOpenApkDetail(task, validInfo) }
+                        } else {
+                            b.tvDlBadge.text = "已完成"
+                            b.tvDlBadge.setTextColor(ContextCompat.getColor(ctx, R.color.status_green))
+                            b.tvDlMeta.text = when {
+                                isUpdate -> "${DownloadTaskStore.formatBytes(task.totalBytes)} · 已通过 SHA-256 安全校验"
+                                isApk && apkInfo != null && !apkInfo.valid ->
+                                    "${DownloadTaskStore.formatBytes(task.totalBytes)} · ${apkInfo.errorReason.ifBlank { "安装包解析失败" }}"
+                                else -> "${DownloadTaskStore.formatBytes(task.totalBytes)} · 已保存到 Download/iFlyTerm/"
                             }
                         }
 
-                        b.tvDlApkSummary.visibility = View.VISIBLE
-                        b.tvDlApkSummary.text = "${validInfo.versionDisplay()} · ${validInfo.packageName}"
-
-                        bindApkChips(ctx, validInfo)
-
-                        val sizeText = DownloadTaskStore.formatBytes(
-                            if (validInfo.fileSize > 0L) validInfo.fileSize else task.totalBytes
-                        )
-                        b.tvDlMeta.text = if (isUpdate) {
-                            "$sizeText · 已通过 SHA-256 校验 · ${task.fileName}"
-                        } else {
-                            "$sizeText · ${task.fileName}"
+                        b.btnDlPrimary.text = when {
+                            isApk -> "安装"
+                            canPreview -> "预览"
+                            else -> "打开"
                         }
-
-                        b.root.isClickable = true
-                        b.root.isFocusable = true
-                        b.root.setOnClickListener { onOpenApkDetail(task, validInfo) }
-                    } else {
-                        b.tvDlBadge.text = "已完成"
-                        b.tvDlBadge.setTextColor(ContextCompat.getColor(ctx, R.color.status_green))
-                        b.tvDlMeta.text = when {
-                            isUpdate -> "${DownloadTaskStore.formatBytes(task.totalBytes)} · 已通过 SHA-256 安全校验"
-                            isApk && apkInfo != null && !apkInfo.valid ->
-                                "${DownloadTaskStore.formatBytes(task.totalBytes)} · ${apkInfo.errorReason.ifBlank { "安装包解析失败" }}"
-                            else -> "${DownloadTaskStore.formatBytes(task.totalBytes)} · 已保存到 Download/iFlyTerm/"
-                        }
-                    }
-
-                    b.btnDlPrimary.text = when {
-                        isApk -> "安装"
-                        canPreview -> "预览"
-                        else -> "打开"
-                    }
-                    b.btnDlPrimary.setOnClickListener { onPrimaryCompleted(task) }
-                    when {
-                        isApk -> {
-                            b.btnDlSecondary.visibility = View.VISIBLE
-                            b.btnDlSecondary.text = "详情"
-                            b.btnDlSecondary.setOnClickListener { onOpenApkDetail(task, apkInfo) }
-                        }
-                        canPreview -> {
-                            b.btnDlSecondary.visibility = View.VISIBLE
-                            b.btnDlSecondary.text = "其他应用"
-                            b.btnDlSecondary.setOnClickListener { onOpenExternal(task) }
-                        }
-                        else -> {
-                            b.btnDlSecondary.visibility = View.GONE
+                        b.btnDlPrimary.setOnClickListener { onPrimaryCompleted(task) }
+                        when {
+                            isApk -> {
+                                b.btnDlSecondary.visibility = View.VISIBLE
+                                b.btnDlSecondary.text = "详情"
+                                b.btnDlSecondary.setOnClickListener { onOpenApkDetail(task, apkInfo) }
+                            }
+                            canPreview -> {
+                                b.btnDlSecondary.visibility = View.VISIBLE
+                                b.btnDlSecondary.text = "其他应用"
+                                b.btnDlSecondary.setOnClickListener { onOpenExternal(task) }
+                            }
+                            else -> {
+                                b.btnDlSecondary.visibility = View.GONE
+                            }
                         }
                     }
                 }
@@ -1384,7 +1610,7 @@ class DownloadTaskAdapter(
                 }
             }
 
-            b.btnDlDelete.setOnClickListener { onDelete(task) }
+            b.btnDlDelete.setOnClickListener { onDelete(task, isFileMissing) }
         }
 
         private fun bindApkChips(ctx: Context, info: ApkInspectResult) {

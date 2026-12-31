@@ -36,6 +36,85 @@ data class UploadedImageResult(
     val mime: String
 )
 
+data class VoiceConciergeStatus(
+    val enabled: Boolean,
+    val apiBaseHost: String,
+    val model: String,
+    val apiFormat: String = "openai",
+    val provider: String = "",
+    val noKey: Boolean,
+    val activeSessions: Int,
+    val routeMode: String = "",
+    val routeSource: String = "",
+    val perfTraceEnabled: Boolean? = null
+)
+
+data class VoiceAgentProfileInfo(
+    val source: String,
+    val label: String,
+    val apiFormat: String,
+    val model: String,
+    val provider: String,
+    val hostLabel: String,
+    val available: Boolean,
+    val reason: String
+)
+
+data class VoicePendingDispatch(
+    val dispatchId: String,
+    val voiceSessionId: String,
+    val targetWtPid: Long,
+    val targetShortCode: String,
+    val targetConvId: String,
+    val targetTitle: String,
+    val targetCwd: String,
+    val targetState: String,
+    val targetStateReason: String,
+    val prompt: String,
+    val summary: String,
+    val expectedHash: String,
+    val expiresAtMs: Long
+)
+
+data class VoiceConfirmResult(
+    val ok: Boolean,
+    val deliveryMode: String,
+    val targetWtPid: Long,
+    val targetState: String
+)
+
+data class VoiceMainReplyEvent(
+    val messageKey: String,
+    val traceId: String = "",
+    val wtPid: Long,
+    val conversationId: String,
+    val runState: String,
+    val stateReason: String,
+    val fromVoiceDispatch: Boolean,
+    val hasDecision: Boolean,
+    val hasMoreDetails: Boolean,
+    val spokenSummary: String
+)
+
+interface VoicePushEventListener {
+    fun onReady() {}
+    fun onMainReply(event: VoiceMainReplyEvent) {}
+    fun onError(message: String, httpCode: Int = 0) {}
+}
+
+interface VoiceChatStreamListener {
+    fun onFirstResponseByte() {}
+    fun onMeta(voiceSessionId: String, turnId: String, replayed: Boolean) {}
+    fun onEngineInfo(engineMode: String, model: String, routeSource: String) {}
+    fun onToolStatus(tool: String, message: String) {}
+    fun onDelta(text: String) {}
+    fun onPendingDispatch(draft: VoicePendingDispatch) {}
+    fun onAutoDispatched(deliveryMode: String, summary: String, reason: String = "") {}
+    fun onHangup(reason: String, farewell: String) {}
+    fun onDone(fullText: String, deferredToPush: Boolean = false) {}
+    fun onError(message: String) {}
+}
+
 data class BtwTurnMessage(
     val role: String, // "user" | "assistant"
     val content: String
@@ -101,6 +180,26 @@ class AgyApiClient(
             .build()
     }
 
+    // Short-timeout client for best-effort voice perf config sync & report fallback (never stalls reporter queue).
+    private val perfClient: OkHttpClient by lazy {
+        client.newBuilder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .writeTimeout(4, TimeUnit.SECONDS)
+            .callTimeout(5, TimeUnit.SECONDS)
+            .build()
+    }
+
+    // Dedicated long-read SSE client for /api/voice/chat so 45s turns never hit default 30s readTimeout,
+    // while still sharing localAuthInterceptor & dispatcher for HostTag/epoch isolation.
+    private val voiceSseClient: OkHttpClient by lazy {
+        client.newBuilder()
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .callTimeout(0, TimeUnit.MILLISECONDS)
+            .build()
+    }
+
     // Dedicated long-read SSE client sharing dispatcher/auth with `client` (matches server 4s `: ping`).
     private val btwSseClient: OkHttpClient by lazy {
         client.newBuilder()
@@ -110,33 +209,92 @@ class AgyApiClient(
             .build()
     }
 
-    private data class CachedSizeEntry(val bytes: Long, val expiresAtMs: Long)
-    private val fileSizeCache = java.util.concurrent.ConcurrentHashMap<String, CachedSizeEntry>()
-    private val inFlightFileSizes = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<Long>>()
+    data class RemoteFileMeta(
+        val bytes: Long = -1L,
+        val etag: String = "",
+        val lastModified: String = ""
+    ) {
+        fun hasContentIdentity(): Boolean = bytes >= 0L || etag.isNotBlank() || lastModified.isNotBlank()
+    }
 
-    fun getCachedFileSize(hostId: String, remotePath: String): Long? {
+    private data class CachedMetaEntry(
+        val meta: RemoteFileMeta,
+        val fetchedAtMs: Long,
+        val validatedFreshAtMs: Long,
+        val expiresAtMs: Long
+    )
+
+    private data class InFlightMeta(
+        val startedAtMs: Long,
+        val validatedFreshAtMs: Long,
+        val future: java.util.concurrent.CompletableFuture<RemoteFileMeta>
+    )
+
+    private val fileSizeCache = java.util.concurrent.ConcurrentHashMap<String, CachedMetaEntry>()
+    private val inFlightFileSizes = java.util.concurrent.ConcurrentHashMap<String, InFlightMeta>()
+
+    fun getCachedFileMeta(hostId: String, remotePath: String, minFreshAtMs: Long = 0L): RemoteFileMeta? {
         if (hostId.isBlank() || remotePath.isBlank()) return null
         val entry = fileSizeCache["$hostId|$remotePath"] ?: return null
         if (System.currentTimeMillis() > entry.expiresAtMs) {
             return null
         }
-        return entry.bytes
+        if (minFreshAtMs > 0L && entry.validatedFreshAtMs < minFreshAtMs) {
+            return null
+        }
+        return entry.meta
     }
 
-    fun fetchFileSize(remotePath: String, hostTag: HostTag): Long {
-        if (remotePath.isBlank() || hostTag.hostId.isBlank()) return -1L
-        getCachedFileSize(hostTag.hostId, remotePath)?.let { return it }
+    fun updateCachedFileMeta(hostId: String, remotePath: String, meta: RemoteFileMeta) {
+        if (hostId.isBlank() || remotePath.isBlank() || !meta.hasContentIdentity()) return
+        val now = System.currentTimeMillis()
+        val key = "$hostId|$remotePath"
+        fileSizeCache.compute(key) { _, prev ->
+            CachedMetaEntry(
+                meta = meta,
+                fetchedAtMs = maxOf(now, prev?.fetchedAtMs ?: 0L),
+                validatedFreshAtMs = maxOf(now, prev?.validatedFreshAtMs ?: 0L),
+                expiresAtMs = now + 60_000L
+            )
+        }
+    }
 
+    fun invalidateCachedFileMeta(hostId: String, remotePath: String) {
+        if (hostId.isBlank() || remotePath.isBlank()) return
+        fileSizeCache.remove("$hostId|$remotePath")
+    }
+
+    fun getCachedFileSize(hostId: String, remotePath: String): Long? {
+        return getCachedFileMeta(hostId, remotePath)?.bytes
+    }
+
+    fun fetchFileMeta(remotePath: String, hostTag: HostTag, minFreshAtMs: Long = 0L): RemoteFileMeta? {
+        if (remotePath.isBlank() || hostTag.hostId.isBlank()) return null
+        getCachedFileMeta(hostTag.hostId, remotePath, minFreshAtMs)?.let { return it }
+
+        val startedAtMs = System.currentTimeMillis()
+        val reqValidatedFreshAtMs = maxOf(startedAtMs, minFreshAtMs)
         val inFlightKey = "${hostTag.hostId}|${hostTag.epoch}|$remotePath"
-        val myFuture = java.util.concurrent.CompletableFuture<Long>()
-        val existing = inFlightFileSizes.putIfAbsent(inFlightKey, myFuture)
-        if (existing != null) {
-            return runCatching { existing.get(7, TimeUnit.SECONDS) }.getOrDefault(-1L)
+        val myEntry = InFlightMeta(
+            startedAtMs = startedAtMs,
+            validatedFreshAtMs = reqValidatedFreshAtMs,
+            future = java.util.concurrent.CompletableFuture()
+        )
+        while (true) {
+            val existing = inFlightFileSizes.putIfAbsent(inFlightKey, myEntry)
+            if (existing == null) break
+            if (minFreshAtMs <= 0L || existing.validatedFreshAtMs >= minFreshAtMs) {
+                return runCatching { existing.future.get(7, TimeUnit.SECONDS) }.getOrNull()
+            }
+            // Existing in-flight HEAD started before minFreshAtMs; supersede it for newer callers.
+            if (inFlightFileSizes.replace(inFlightKey, existing, myEntry)) {
+                break
+            }
         }
 
-        var resultSize = -1L
+        var resultMeta = RemoteFileMeta()
         try {
-            val base = runCatching { requireBaseUrl() }.getOrNull() ?: return -1L
+            val base = runCatching { requireBaseUrl() }.getOrNull() ?: return null
             val encoded = URLEncoder.encode(remotePath, "UTF-8")
             val req = newReq("$base/api/agy/file?path=$encoded", hostTag)
                 .head()
@@ -149,24 +307,26 @@ class AgyApiClient(
                     when {
                         resp.isSuccessful -> {
                             val parsed = resp.header("Content-Length")?.trim()?.toLongOrNull() ?: -1L
-                            if (parsed >= 0L) {
-                                resultSize = parsed
+                            val etag = resp.header("ETag").orEmpty().trim()
+                            val lastMod = resp.header("Last-Modified").orEmpty().trim()
+                            if (parsed >= 0L || etag.isNotBlank() || lastMod.isNotBlank()) {
+                                resultMeta = RemoteFileMeta(bytes = parsed, etag = etag, lastModified = lastMod)
                                 cacheTtlMs = 60_000L
                             }
                         }
                         resp.code == 403 || resp.code == 404 || resp.code == 400 -> {
-                            resultSize = -1L
+                            resultMeta = RemoteFileMeta(bytes = -1L)
                             cacheTtlMs = 15_000L
                         }
                         else -> {
                             // Transient 5xx or proxy error: do not poison cache
-                            resultSize = -1L
+                            resultMeta = RemoteFileMeta(bytes = -1L)
                         }
                     }
                 }
             } catch (_: Throwable) {
                 // Transient network/cancel error: never poison cache
-                resultSize = -1L
+                resultMeta = RemoteFileMeta(bytes = -1L)
                 cacheTtlMs = 0L
             }
 
@@ -183,17 +343,35 @@ class AgyApiClient(
                         fileSizeCache.clear()
                     }
                 }
-                fileSizeCache["${hostTag.hostId}|$remotePath"] = CachedSizeEntry(resultSize, now + cacheTtlMs)
+                val cacheKey = "${hostTag.hostId}|$remotePath"
+                fileSizeCache.compute(cacheKey) { _, prev ->
+                    if (prev != null && startedAtMs < prev.fetchedAtMs) {
+                        // A newer HEAD or completed download already updated this entry; keep it.
+                        prev
+                    } else {
+                        CachedMetaEntry(
+                            meta = resultMeta,
+                            fetchedAtMs = startedAtMs,
+                            validatedFreshAtMs = maxOf(reqValidatedFreshAtMs, prev?.validatedFreshAtMs ?: 0L),
+                            expiresAtMs = now + cacheTtlMs
+                        )
+                    }
+                }
             }
-            return resultSize
+            return resultMeta
         } finally {
-            inFlightFileSizes.remove(inFlightKey, myFuture)
-            myFuture.complete(resultSize)
+            inFlightFileSizes.remove(inFlightKey, myEntry)
+            myEntry.future.complete(resultMeta)
         }
+    }
+
+    fun fetchFileSize(remotePath: String, hostTag: HostTag): Long {
+        return fetchFileMeta(remotePath, hostTag)?.bytes ?: -1L
     }
 
     fun onHostSwitched() {
         fileSizeCache.clear()
+        inFlightFileSizes.clear()
         headClient.dispatcher.cancelAll()
         client.dispatcher.cancelAll()
         downloadClient.dispatcher.cancelAll()
@@ -1678,6 +1856,549 @@ class AgyApiClient(
             parts.add("include_seq=$includeSeq")
         }
         return parts.joinToString("&")
+    }
+
+    fun fetchVoiceStatus(): VoiceConciergeStatus {
+        val tag = hostTagProvider()
+        val base = requireBaseUrl()
+        val req = newReq("$base/api/voice/status", tag).get().build()
+        val raw = client.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}: ${body.take(200)}")
+            }
+            body
+        }
+        val obj = JSONObject(raw)
+        return VoiceConciergeStatus(
+            enabled = obj.optBoolean("enabled", false),
+            apiBaseHost = obj.optString("api_base_host", ""),
+            model = obj.optString("model", ""),
+            apiFormat = obj.optString("api_format", "openai"),
+            provider = obj.optString("provider", ""),
+            noKey = obj.optBoolean("no_key", false),
+            activeSessions = obj.optInt("active_voice_sessions", 0),
+            routeMode = obj.optString("route_mode", ""),
+            routeSource = obj.optString("route_source", ""),
+            perfTraceEnabled = if (obj.has("perf_trace_enabled")) obj.optBoolean("perf_trace_enabled", false) else null
+        )
+    }
+
+    fun fetchVoiceAgentProfiles(): List<VoiceAgentProfileInfo> {
+        val tag = hostTagProvider()
+        val base = requireBaseUrl()
+        val req = newReq("$base/api/voice/agent-profiles", tag).get().build()
+        val raw = client.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}: ${body.take(200)}")
+            }
+            body
+        }
+        val arr = JSONObject(raw).optJSONArray("profiles") ?: JSONArray()
+        val out = ArrayList<VoiceAgentProfileInfo>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            out.add(
+                VoiceAgentProfileInfo(
+                    source = o.optString("source", ""),
+                    label = o.optString("label", ""),
+                    apiFormat = o.optString("api_format", ""),
+                    model = o.optString("model", ""),
+                    provider = o.optString("provider", ""),
+                    hostLabel = o.optString("host_label", ""),
+                    available = o.optBoolean("available", false),
+                    reason = o.optString("reason", "")
+                )
+            )
+        }
+        return out
+    }
+
+    fun importVoiceConfigFromAgent(source: String = "auto", provider: String = "", model: String = ""): VoiceConciergeStatus {
+        val tag = hostTagProvider()
+        val base = requireBaseUrl()
+        val body = JSONObject().apply {
+            if (source.isNotBlank()) put("source", source)
+            if (provider.isNotBlank()) put("provider", provider)
+            if (model.isNotBlank()) put("model", model)
+        }
+        val raw = postJson("$base/api/voice/import-agent", body, tag)
+        val obj = JSONObject(raw)
+        return VoiceConciergeStatus(
+            enabled = obj.optBoolean("ok", false),
+            apiBaseHost = obj.optString("api_base_host", ""),
+            model = obj.optString("model", ""),
+            apiFormat = obj.optString("api_format", "openai"),
+            provider = obj.optString("provider", ""),
+            noKey = false,
+            activeSessions = 0
+        )
+    }
+
+    fun resetVoiceSession(voiceSessionId: String) {
+        val tag = hostTagProvider()
+        val base = requireBaseUrl()
+        val enc = URLEncoder.encode(voiceSessionId, "UTF-8")
+        val req = newReq("$base/api/voice/session?id=$enc", tag).delete().build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}")
+            }
+        }
+    }
+
+    fun confirmVoiceDispatch(
+        voiceSessionId: String,
+        dispatchId: String,
+        expectedHash: String,
+        enqueueIfBusy: Boolean = false,
+        hostTag: HostTag = hostTagProvider()
+    ): VoiceConfirmResult {
+        val base = requireBaseUrl()
+        val body = JSONObject().apply {
+            put("voice_session_id", voiceSessionId)
+            put("dispatch_id", dispatchId)
+            put("expected_hash", expectedHash)
+            put("enqueue_if_busy", enqueueIfBusy)
+        }
+        val raw = postJson("$base/api/voice/dispatch/confirm", body, hostTag)
+        val obj = JSONObject(raw)
+        return VoiceConfirmResult(
+            ok = obj.optBoolean("ok", false),
+            deliveryMode = obj.optString("delivery_mode", "direct"),
+            targetWtPid = obj.optLong("target_wt_pid", 0L),
+            targetState = obj.optString("target_state", "")
+        )
+    }
+
+    /**
+     * Notifies the PC server that a pending dispatch draft was cancelled by voice/UI so the
+     * in-call RAM memory retains the cancelled requirement for subsequent follow-ups without loss.
+     */
+    fun cancelVoiceDispatch(
+        voiceSessionId: String,
+        dispatchId: String,
+        reason: String = "",
+        hostTag: HostTag = hostTagProvider()
+    ) {
+        val base = requireBaseUrl()
+        val body = JSONObject().apply {
+            put("voice_session_id", voiceSessionId)
+            if (dispatchId.isNotBlank()) put("dispatch_id", dispatchId)
+            if (reason.isNotBlank()) put("reason", reason.take(64))
+        }
+        val req = newReq("$base/api/voice/dispatch/cancel", hostTag)
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        val quickClient = client.newBuilder()
+            .callTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+        quickClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}")
+            }
+        }
+    }
+
+    /**
+     * Synthesizes natural neural speech (MP3 audio bytes) via PC server's POST /api/voice/tts.
+     */
+    fun synthesizeVoiceTts(
+        text: String,
+        voice: String = "zh-CN-XiaoxiaoNeural",
+        rate: String = "+5%",
+        traceId: String = "",
+        onCallCreated: ((Call) -> Unit)? = null
+    ): ByteArray {
+        val tag = hostTagProvider()
+        val base = requireBaseUrl()
+        val body = JSONObject().apply {
+            put("text", text)
+            put("voice", voice)
+            put("rate", rate)
+            if (traceId.isNotBlank()) put("trace_id", traceId)
+        }
+        val reqBuilder = newReq("$base/api/voice/tts", tag)
+            .header("Accept", "audio/mpeg")
+        if (traceId.isNotBlank()) {
+            reqBuilder.header("X-Voice-Trace-Id", traceId)
+        }
+        val req = reqBuilder
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        val call = client.newCall(req)
+        onCallCreated?.invoke(call)
+        call.execute().use { resp ->
+            if (!resp.isSuccessful) {
+                val err = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
+                throw IOException("TTS HTTP ${resp.code}: ${err.take(120)}")
+            }
+            val bytes = resp.body?.bytes() ?: throw IOException("空音频响应")
+            if (bytes.isEmpty()) throw IOException("空音频响应")
+            return bytes
+        }
+    }
+
+    fun setVoicePerfConfig(enabled: Boolean, hostTag: HostTag = hostTagProvider()) {
+        val base = requireBaseUrl()
+        val body = JSONObject().apply { put("enabled", enabled) }
+        val req = newReq("$base/api/diag/voice-perf/config", hostTag)
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        perfClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}")
+            }
+        }
+    }
+
+    fun postVoicePerfReport(payload: JSONObject, hostTag: HostTag = hostTagProvider()) {
+        val base = requireBaseUrl()
+        val req = newReq("$base/api/diag/voice-perf/report", hostTag)
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        perfClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}")
+            }
+        }
+    }
+
+    /**
+     * Pre-allocates a dedicated lightweight voice sub-agent session on the PC daemon when a call starts.
+     */
+    fun startVoiceSession(
+        voiceSessionId: String,
+        focusWtPid: Long = 0L,
+        mode: String = "brainstorm",
+        assistantName: String = "9527",
+        ttsVoice: String = "",
+        ttsVoiceLabel: String = "",
+        engineMode: String = "direct_main",
+        hostTag: HostTag = hostTagProvider()
+    ): JSONObject {
+        val base = requireBaseUrl()
+        val body = JSONObject().apply {
+            put("voice_session_id", voiceSessionId)
+            if (focusWtPid > 0L) put("focus_wt_pid", focusWtPid)
+            put("mode", mode)
+            if (assistantName.isNotBlank()) put("assistant_name", assistantName)
+            if (ttsVoice.isNotBlank()) put("tts_voice", ttsVoice)
+            if (ttsVoiceLabel.isNotBlank()) put("tts_voice_label", ttsVoiceLabel)
+            if (engineMode.isNotBlank()) put("engine_mode", engineMode)
+        }
+        val req = newReq("$base/api/voice/session/start", hostTag)
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}: ${raw.take(160)}")
+            }
+            return runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
+        }
+    }
+
+    /**
+     * Reports live assistant name / TTS voice changes mid-call so the concierge updates its
+     * runtime self-identity context immediately.
+     */
+    fun updateVoiceSessionIdentity(
+        voiceSessionId: String,
+        assistantName: String,
+        ttsVoice: String,
+        ttsVoiceLabel: String,
+        engineMode: String = "",
+        hostTag: HostTag = hostTagProvider()
+    ) {
+        val base = requireBaseUrl()
+        val body = JSONObject().apply {
+            put("voice_session_id", voiceSessionId)
+            if (assistantName.isNotBlank()) put("assistant_name", assistantName)
+            if (ttsVoice.isNotBlank()) put("tts_voice", ttsVoice)
+            if (ttsVoiceLabel.isNotBlank()) put("tts_voice_label", ttsVoiceLabel)
+            if (engineMode.isNotBlank()) put("engine_mode", engineMode)
+        }
+        val req = newReq("$base/api/voice/session/identity", hostTag)
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().use { /* best-effort live identity sync */ }
+    }
+
+    /**
+     * Opens a persistent SSE channel against GET /api/voice/events so the bound main session
+     * actively pushes concise spoken summaries to 9527 whenever a new reply finishes.
+     */
+    fun subscribeVoiceEvents(
+        voiceSessionId: String,
+        focusWtPid: Long,
+        hostTag: HostTag = hostTagProvider(),
+        listener: VoicePushEventListener
+    ): Call {
+        val base = requireBaseUrl()
+        val encSid = URLEncoder.encode(voiceSessionId, "UTF-8")
+        val req = newReq("$base/api/voice/events?session_id=$encSid&focus_wt_pid=$focusWtPid", hostTag)
+            .header("Accept", "text/event-stream")
+            .header("Accept-Encoding", "identity")
+            .get()
+            .build()
+        val call = voiceSseClient.newCall(req)
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (!call.isCanceled()) {
+                    listener.onError(e.message ?: "推送连接断开")
+                }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    if (!resp.isSuccessful) {
+                        listener.onError("HTTP ${resp.code}", resp.code)
+                        return
+                    }
+                    val source = resp.body?.source() ?: run {
+                        listener.onError("空推送流")
+                        return
+                    }
+                    var currentEvent = ""
+                    try {
+                        while (!call.isCanceled() && !source.exhausted()) {
+                            val line = source.readUtf8Line() ?: break
+                            if (line.isEmpty()) {
+                                currentEvent = ""
+                                continue
+                            }
+                            if (line.startsWith(":")) continue
+                            if (line.startsWith("event:")) {
+                                currentEvent = line.removePrefix("event:").trim()
+                                continue
+                            }
+                            if (line.startsWith("data:")) {
+                                val data = line.removePrefix("data:").trim()
+                                val obj = runCatching { JSONObject(data) }.getOrNull() ?: continue
+                                when (currentEvent) {
+                                    "ready" -> listener.onReady()
+                                    "main_reply" -> {
+                                        val summary = obj.optString("spoken_summary", "").trim()
+                                        val key = obj.optString("message_key", "").trim()
+                                        if (summary.isNotEmpty() && key.isNotEmpty()) {
+                                            listener.onMainReply(
+                                                VoiceMainReplyEvent(
+                                                    messageKey = key,
+                                                    traceId = obj.optString("trace_id", ""),
+                                                    wtPid = obj.optLong("wt_pid", focusWtPid),
+                                                    conversationId = obj.optString("conversation_id", ""),
+                                                    runState = obj.optString("run_state", "idle"),
+                                                    stateReason = obj.optString("state_reason", ""),
+                                                    fromVoiceDispatch = obj.optBoolean("from_voice_dispatch", false),
+                                                    hasDecision = obj.optBoolean("has_decision", false),
+                                                    hasMoreDetails = obj.optBoolean("has_more_details", false),
+                                                    spokenSummary = summary
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (!call.isCanceled()) {
+                            listener.onError("推送流已结束")
+                        }
+                    } catch (e: IOException) {
+                        if (!call.isCanceled()) {
+                            listener.onError(e.message ?: "推送流中断")
+                        }
+                    }
+                }
+            }
+        })
+        return call
+    }
+
+    /**
+     * Releases the server-side voice sub-agent session and purges unconsumed dispatches / turn cache.
+     */
+    fun deleteVoiceSession(voiceSessionId: String, hostTag: HostTag) {
+        val base = requireBaseUrl()
+        val encoded = URLEncoder.encode(voiceSessionId, "UTF-8")
+        val req = newReq("$base/api/voice/session?id=$encoded", hostTag)
+            .delete()
+            .build()
+        client.newCall(req).execute().use { /* best-effort cleanup */ }
+    }
+
+    /**
+     * Streams one turn against POST /api/voice/chat over SSE.
+     * Caller receives the OkHttp Call handle so Barge-in / hang-up can cancel upstream immediately.
+     */
+    fun streamVoiceChat(
+        voiceSessionId: String,
+        turnId: String,
+        text: String,
+        focusWtPid: Long = 0L,
+        mode: String = "brainstorm",
+        assistantName: String = "9527",
+        ttsVoice: String = "",
+        ttsVoiceLabel: String = "",
+        engineMode: String = "direct_main",
+        interruptedPrevSpokenText: String = "",
+        interruptedPrevTurnId: String = "",
+        traceId: String = "",
+        hostTag: HostTag = hostTagProvider(),
+        listener: VoiceChatStreamListener
+    ): Call {
+        val base = requireBaseUrl()
+        val body = JSONObject().apply {
+            put("voice_session_id", voiceSessionId)
+            put("turn_id", turnId)
+            if (traceId.isNotBlank()) put("trace_id", traceId)
+            put("text", text)
+            if (focusWtPid > 0L) put("focus_wt_pid", focusWtPid)
+            put("mode", mode)
+            if (assistantName.isNotBlank()) put("assistant_name", assistantName)
+            if (ttsVoice.isNotBlank()) put("tts_voice", ttsVoice)
+            if (ttsVoiceLabel.isNotBlank()) put("tts_voice_label", ttsVoiceLabel)
+            if (engineMode.isNotBlank()) put("engine_mode", engineMode)
+            if (interruptedPrevSpokenText.isNotBlank()) {
+                put("interrupted_prev_spoken", interruptedPrevSpokenText)
+            }
+            if (interruptedPrevTurnId.isNotBlank()) {
+                put("interrupted_prev_turn_id", interruptedPrevTurnId)
+            }
+        }
+        val reqBuilder = newReq("$base/api/voice/chat", hostTag)
+            .header("Accept", "text/event-stream")
+            .header("Accept-Encoding", "identity")
+        if (traceId.isNotBlank()) {
+            reqBuilder.header("X-Voice-Trace-Id", traceId)
+            reqBuilder.header("X-Voice-Turn-Id", turnId)
+        }
+        val req = reqBuilder
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        val call = voiceSseClient.newCall(req)
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (!call.isCanceled()) {
+                    listener.onError(e.message ?: "网络连接中断")
+                }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                listener.onFirstResponseByte()
+                response.use { resp ->
+                    if (!resp.isSuccessful) {
+                        val errBody = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
+                        listener.onError("HTTP ${resp.code}: ${errBody.take(160)}")
+                        return
+                    }
+                    val source = resp.body?.source()
+                    if (source == null) {
+                        listener.onError("空响应流")
+                        return
+                    }
+                    var currentEvent = ""
+                    var sawDone = false
+                    var sawError = false
+                    try {
+                        while (!call.isCanceled() && !source.exhausted()) {
+                            val line = source.readUtf8Line() ?: break
+                            if (line.isEmpty()) {
+                                currentEvent = ""
+                                continue
+                            }
+                            if (line.startsWith(":")) {
+                                // SSE heartbeat (: ping)
+                                continue
+                            }
+                            if (line.startsWith("event:")) {
+                                currentEvent = line.removePrefix("event:").trim()
+                                continue
+                            }
+                            if (line.startsWith("data:")) {
+                                val data = line.removePrefix("data:").trim()
+                                val obj = runCatching { JSONObject(data) }.getOrNull() ?: continue
+                                when (currentEvent) {
+                                    "meta" -> {
+                                        listener.onMeta(
+                                            obj.optString("voice_session_id", voiceSessionId),
+                                            obj.optString("turn_id", turnId),
+                                            obj.optBoolean("replayed", false)
+                                        )
+                                        val eng = obj.optString("engine_mode", "")
+                                        val mod = obj.optString("model", "")
+                                        val src = obj.optString("route_source", "")
+                                        if (eng.isNotEmpty() || mod.isNotEmpty()) {
+                                            listener.onEngineInfo(eng, mod, src)
+                                        }
+                                    }
+                                    "tool_status" -> listener.onToolStatus(
+                                        obj.optString("tool", ""),
+                                        obj.optString("message", "")
+                                    )
+                                    "delta" -> {
+                                        val delta = obj.optString("text", "")
+                                        if (delta.isNotEmpty()) listener.onDelta(delta)
+                                    }
+                                    "pending_dispatch" -> {
+                                        listener.onPendingDispatch(
+                                            VoicePendingDispatch(
+                                                dispatchId = obj.optString("dispatch_id", ""),
+                                                voiceSessionId = obj.optString("voice_session_id", voiceSessionId),
+                                                targetWtPid = obj.optLong("target_wt_pid", 0L),
+                                                targetShortCode = obj.optString("target_short_code", ""),
+                                                targetConvId = obj.optString("target_conv_id", ""),
+                                                targetTitle = obj.optString("target_title", ""),
+                                                targetCwd = obj.optString("target_cwd", ""),
+                                                targetState = obj.optString("target_state", ""),
+                                                targetStateReason = obj.optString("target_state_reason", ""),
+                                                prompt = obj.optString("prompt", ""),
+                                                summary = obj.optString("summary", ""),
+                                                expectedHash = obj.optString("expected_hash", ""),
+                                                expiresAtMs = obj.optLong("expires_at_ms", 0L)
+                                            )
+                                        )
+                                    }
+                                    "auto_dispatched" -> {
+                                        listener.onAutoDispatched(
+                                            obj.optString("delivery_mode", "direct"),
+                                            obj.optString("summary", ""),
+                                            obj.optString("reason", "")
+                                        )
+                                    }
+                                    "hangup" -> {
+                                        listener.onHangup(
+                                            obj.optString("reason", "user_requested"),
+                                            obj.optString("farewell", "")
+                                        )
+                                    }
+                                    "done" -> {
+                                        sawDone = true
+                                        listener.onDone(
+                                            obj.optString("full_text", ""),
+                                            obj.optBoolean("deferred_to_push", false)
+                                        )
+                                    }
+                                    "error" -> {
+                                        sawError = true
+                                        listener.onError(obj.optString("message", "前厅返回错误"))
+                                    }
+                                }
+                            }
+                        }
+                        if (!call.isCanceled() && !sawDone && !sawError) {
+                            listener.onError("SSE 流意外中断（可能发生网络切换），可重试当前轮")
+                        }
+                    } catch (e: IOException) {
+                        if (!call.isCanceled() && !sawDone && !sawError) {
+                            listener.onError("SSE 连接中断: ${e.message ?: "网络波动"}")
+                        }
+                    }
+                }
+            }
+        })
+        return call
     }
 
     private fun requireBaseUrl(): String {

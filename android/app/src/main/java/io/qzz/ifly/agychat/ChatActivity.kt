@@ -9,6 +9,8 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
@@ -19,6 +21,8 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -76,6 +80,9 @@ import io.qzz.ifly.agychat.data.AgyPendingQuestion
 import io.qzz.ifly.agychat.data.AgySessionEntry
 import io.qzz.ifly.agychat.data.AgySlashCommand
 import io.qzz.ifly.agychat.data.AgyTabSummary
+import io.qzz.ifly.agychat.data.ApkInspectResult
+import io.qzz.ifly.agychat.data.ApkInstallComparison
+import io.qzz.ifly.agychat.data.ApkInspector
 import io.qzz.ifly.agychat.data.ChatSessionStore
 import io.qzz.ifly.agychat.data.ChatSnapshot
 import io.qzz.ifly.agychat.data.DownloadTask
@@ -126,6 +133,7 @@ class ChatActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityChatBinding
     private lateinit var markwon: Markwon
+    private lateinit var inlineAudioPlayer: ChatInlineAudioPlayer
     private lateinit var adapter: ChatMessageAdapter
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
@@ -134,6 +142,14 @@ class ChatActivity : AppCompatActivity() {
     private var boundEpoch: Long = 0L
     private var conversationId: String = ""
     private var boundPid: Long = 0L
+
+    internal fun isVoiceCallTargetChat(hostId: String, wtPid: Long, convId: String): Boolean {
+        if (activeSessionKind != "main") return false
+        if (hostId.isNotBlank() && boundHostId.isNotBlank() && hostId != boundHostId) return false
+        if (wtPid > 0L && boundPid > 0L) return wtPid == boundPid
+        if (convId.isNotBlank() && conversationId.isNotBlank()) return convId == conversationId
+        return false
+    }
     private var rootConversationId: String = ""
     private var rootBoundPid: Long = 0L
     private var rootTitle: String = ""
@@ -202,6 +218,24 @@ class ChatActivity : AppCompatActivity() {
             }
         }
     }
+
+    private val voicePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val micOk = grants[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (micOk) {
+            startInlineVoiceCallForCurrentSession()
+        } else {
+            Toast.makeText(this, "需要麦克风权限才能发起语音通话", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private var voiceWaveAnimJob: Job? = null
+    private var lastConsumedVoiceDraftSeq: Long = 0L
+    private var lastInlineMicMuted: Boolean? = null
+    private var lastInlineMicRouteKey: String = ""
+    private var lastInlineSpeakerRoute: Int = -1 // 0=earpiece, 1=speaker, 2=bt, 3=wired
 
     private val pickImagesLauncher = registerForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(4)
@@ -368,14 +402,30 @@ class ChatActivity : AppCompatActivity() {
             })
             .build()
 
+        inlineAudioPlayer = ChatInlineAudioPlayer(this) { HostTag(boundHostId, boundEpoch) }
+        scope.launch {
+            var lastErrorShown = ""
+            inlineAudioPlayer.state.collect { st ->
+                if (isFinishing || isDestroyed) return@collect
+                updateVisibleInlineAudioCards(st)
+                if (st.errorMessage.isNotBlank() && st.errorMessage != lastErrorShown) {
+                    lastErrorShown = st.errorMessage
+                    Toast.makeText(this@ChatActivity, st.errorMessage, Toast.LENGTH_SHORT).show()
+                } else if (st.errorMessage.isBlank()) {
+                    lastErrorShown = ""
+                }
+            }
+        }
+
         adapter = ChatMessageAdapter(
             markwon = markwon,
             scope = scope,
             hostTagProvider = { HostTag(boundHostId, boundEpoch) },
             expandedToolIds = warmSession.expandedToolIds,
             expandedThinkingIds = warmSession.expandedThinkingIds,
-            onDownloadFile = { remotePath -> handleInlineFileTap(remotePath) },
-            onFileLongPress = { remotePath, label -> showInlineFileActionsSheet(remotePath, label) },
+            inlineAudioPlayer = inlineAudioPlayer,
+            onSaveAudioFile = { remotePath, fileName -> showAudioDownloadSheet(remotePath, fileName) },
+            onDownloadFile = { remotePath, msgCreatedAtMs -> confirmAndDownloadFile(remotePath, msgCreatedAtMs) },
             onPreviewImage = { remotePath, galleryPaths ->
                 val name = formatDisplayPath(remotePath).substringAfterLast('\\').substringAfterLast('/').ifBlank { "image.png" }
                 openInAppPreviewRemote(remotePath, name, galleryRemotePaths = galleryPaths)
@@ -452,6 +502,9 @@ class ChatActivity : AppCompatActivity() {
         binding.btnAttachImage.setOnClickListener { openImagePicker() }
         binding.btnSlashCommands.setOnClickListener { showSlashCommandsSheet() }
         binding.btnMentionSession.setOnClickListener { showMentionSessionSheet() }
+        binding.btnVoiceCall.setOnClickListener { openDirectVoiceCall() }
+        setupInlineVoiceCallDock()
+        updateVoiceCallButtonVisibility()
         binding.btnAuthPromptAction.setOnClickListener {
             currentAuthPrompt?.let { prompt ->
                 if (prompt.kind == "tui_confirm") {
@@ -622,6 +675,9 @@ class ChatActivity : AppCompatActivity() {
         })
 
         // Restore per-session unsent draft text before attaching TextWatcher.
+        // Baseline lastConsumedVoiceDraftSeq to current sticky StateFlow seq so opening a fresh
+        // ChatActivity never resurrects a previously cleared/sent voice draft (P1-1).
+        lastConsumedVoiceDraftSeq = io.qzz.ifly.agychat.voice.VoiceSessionService.state.value.handoffDraftSeq
         if (warmSession.draftText.isNotEmpty()) {
             suppressDraftSave = true
             binding.etMessage.setText(warmSession.draftText)
@@ -929,7 +985,7 @@ class ChatActivity : AppCompatActivity() {
 
     private fun showUserMessageMenu(item: AgyChatItem) {
         val parsed = ChatQuoteHelper.extractAll(item.content)
-        val copyText = parsed.bodyText.ifBlank { item.content }
+        val copyText = parsed.bodyText.ifBlank { if (parsed.isVoice) "" else item.content }
         val opts = mutableListOf(
             ThemeHelper.SheetAction("复制内容") { copyToClipboard(copyText) }
         )
@@ -2238,6 +2294,22 @@ class ChatActivity : AppCompatActivity() {
         ViewCompat.requestApplyInsets(binding.rootChat)
     }
 
+    private var downloadCardRefreshPending = false
+    private val downloadCardRefreshRunnable = Runnable {
+        downloadCardRefreshPending = false
+        if (isActivityStarted && !isFinishing && !isDestroyed && ::adapter.isInitialized && adapter.hasAnyBoundFileCards()) {
+            adapter.refreshFileCards()
+        }
+    }
+    private val downloadStoreListener: () -> Unit = {
+        if (!downloadCardRefreshPending && isActivityStarted && !isFinishing && !isDestroyed &&
+            ::adapter.isInitialized && adapter.hasAnyBoundFileCards()
+        ) {
+            downloadCardRefreshPending = true
+            binding.rootChat.postDelayed(downloadCardRefreshRunnable, 450L)
+        }
+    }
+
     override fun onStart() {
         super.onStart()
         val app = AgyChatApp.instance
@@ -2246,8 +2318,11 @@ class ChatActivity : AppCompatActivity() {
             return
         }
         isActivityStarted = true
+        DownloadTaskStore.init(this)
         DownloadTaskStore.addListener(downloadStoreListener)
-        refreshVisibleDownloadWidgets()
+        if (BuildConfig.IS_VOICE_BETA && ::binding.isInitialized) {
+            renderInlineVoiceCallState(io.qzz.ifly.agychat.voice.VoiceSessionService.state.value)
+        }
         SessionNotifier.setActiveChat(boundHostId, conversationId, boundPid)
         app.pokeNetworkAsync()
         ensureSlashCatalogLoaded(forceRefresh = false)
@@ -2283,6 +2358,9 @@ class ChatActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        if (::inlineAudioPlayer.isInitialized) {
+            inlineAudioPlayer.pauseIfPlaying()
+        }
         if (awaitingOAuthReturn) {
             awaitingOAuthPaused = true
         }
@@ -2291,8 +2369,390 @@ class ChatActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        updateVoiceCallButtonVisibility()
+        if (::adapter.isInitialized && adapter.hasAnyBoundFileCards()) {
+            scope.launch {
+                val changed = runCatching { ApkInspector.refreshCachedStates(this@ChatActivity) }
+                    .getOrDefault(false)
+                if (changed && !isFinishing && !isDestroyed && ::adapter.isInitialized) {
+                    adapter.refreshFileCards()
+                }
+            }
+        }
         if (hasWindowFocus()) {
             consumePendingOAuthReturnIfFocused()
+        }
+    }
+
+    private fun setupInlineVoiceCallDock() {
+        if (!BuildConfig.IS_VOICE_BETA) return
+
+        fun ovalBg(color: Int) = android.graphics.drawable.GradientDrawable().apply {
+            shape = android.graphics.drawable.GradientDrawable.OVAL
+            setColor(color)
+        }
+        binding.circleVoiceInlineHangup.background = ovalBg(0xFFEF4444.toInt())
+        binding.circleVoiceInlineMic.background = ovalBg(0xFF334155.toInt())
+        binding.circleVoiceInlineSpeaker.background = ovalBg(0xFF2563EB.toInt())
+
+        binding.btnVoiceInlineMic.setOnClickListener {
+            io.qzz.ifly.agychat.voice.VoiceSessionService.sendCommand(
+                this,
+                io.qzz.ifly.agychat.voice.VoiceSessionService.ACTION_TOGGLE_PAUSE
+            )
+        }
+        binding.btnVoiceInlineMic.setOnLongClickListener {
+            io.qzz.ifly.agychat.voice.VoiceAudioRouteSheet.show(this)
+            true
+        }
+        binding.btnVoiceInlineHangup.setOnClickListener {
+            io.qzz.ifly.agychat.voice.VoiceSessionService.sendCommand(
+                this,
+                io.qzz.ifly.agychat.voice.VoiceSessionService.ACTION_STOP
+            )
+        }
+        binding.btnVoiceInlineSpeaker.setOnClickListener {
+            if (io.qzz.ifly.agychat.voice.VoiceAudioRouteSheet.hasAnyExternalHeadset(this)) {
+                io.qzz.ifly.agychat.voice.VoiceAudioRouteSheet.show(this)
+            } else {
+                io.qzz.ifly.agychat.voice.VoiceSessionService.sendCommand(
+                    this,
+                    io.qzz.ifly.agychat.voice.VoiceSessionService.ACTION_TOGGLE_SPEAKER
+                )
+            }
+        }
+        binding.btnVoiceInlineSpeaker.setOnLongClickListener {
+            io.qzz.ifly.agychat.voice.VoiceAudioRouteSheet.show(this)
+            true
+        }
+        binding.btnVoiceInlineQuickAction.setOnClickListener {
+            io.qzz.ifly.agychat.voice.VoiceSessionService.sendCommand(
+                this,
+                io.qzz.ifly.agychat.voice.VoiceSessionService.ACTION_SEND_NOW
+            )
+        }
+        binding.btnVoiceDispatchConfirm.setOnClickListener {
+            io.qzz.ifly.agychat.voice.VoiceSessionService.sendCommand(
+                this,
+                io.qzz.ifly.agychat.voice.VoiceSessionService.ACTION_CONFIRM_DISPATCH
+            ) {
+                putExtra(io.qzz.ifly.agychat.voice.VoiceSessionService.EXTRA_ENQUEUE_IF_BUSY, true)
+            }
+        }
+        binding.btnVoiceDispatchCancel.setOnClickListener {
+            io.qzz.ifly.agychat.voice.VoiceSessionService.sendCommand(
+                this,
+                io.qzz.ifly.agychat.voice.VoiceSessionService.ACTION_CANCEL_DISPATCH
+            )
+        }
+
+        scope.launch {
+            io.qzz.ifly.agychat.voice.VoiceSessionService.state.collect { st ->
+                if (isFinishing || isDestroyed) return@collect
+                renderInlineVoiceCallState(st)
+            }
+        }
+    }
+
+    private fun renderInlineVoiceCallState(st: io.qzz.ifly.agychat.voice.VoiceSessionService.UiState) {
+        if (!isActivityStarted || isFinishing || isDestroyed) return
+
+        // Consume mid-call hangup draft handoff BEFORE !activeForThisChat returns (P0-5 & Reminder #2).
+        // VoiceSessionService already persisted & merged the draft via ChatSessionStore; here we only
+        // refresh the foreground EditText without re-appending or re-triggering TextWatcher sync.
+        if (st.handoffDraftSeq > lastConsumedVoiceDraftSeq && st.handoffDraftText.isNotEmpty()) {
+            val hostMatches = st.handoffDraftHostId.isNotBlank() &&
+                st.handoffDraftHostId == boundHostId &&
+                st.handoffDraftHostEpoch == boundEpoch
+            val sessionMatches = (st.handoffDraftConvId.isNotBlank() && st.handoffDraftConvId == conversationId) ||
+                (st.handoffDraftPid > 0L && st.handoffDraftPid == boundPid)
+            if (hostMatches && sessionMatches && activeSessionKind == "main") {
+                lastConsumedVoiceDraftSeq = st.handoffDraftSeq
+                val merged = st.handoffDraftText
+                if (binding.etMessage.text?.toString() != merged) {
+                    suppressDraftSave = true
+                    binding.etMessage.setText(merged)
+                    binding.etMessage.setSelection(merged.length)
+                    suppressDraftSave = false
+                }
+                Toast.makeText(this, "已将未发出的语音草稿保存到输入框", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        val activeForThisChat = st.running && isVoiceCallTargetChat(st.boundHostId, st.focusWtPid, st.focusConvId)
+        if (!activeForThisChat) {
+            if (binding.cardInlineVoiceCall.visibility != View.GONE) {
+                binding.cardInlineVoiceCall.visibility = View.GONE
+                binding.cardComposer.visibility = View.VISIBLE
+            }
+            stopVoiceWaveAnimation(muted = false)
+            return
+        }
+
+        if (binding.cardComposer.visibility != View.GONE) {
+            binding.cardComposer.visibility = View.GONE
+            binding.cardInlineVoiceCall.visibility = View.VISIBLE
+        }
+
+        val name = st.assistantName.ifBlank { io.qzz.ifly.agychat.voice.VoiceModelPluginStore.getAssistantName(this) }
+        val muted = st.micMuted || st.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.PAUSED
+        val phaseLabel = when (st.phase) {
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.INITIALIZING -> "正在连接..."
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.LISTENING -> if (muted) "麦已静音（播报正常）" else "聆听中"
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.BUFFERING_SEND -> if (muted) "麦已静音" else "即将发送..."
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.THINKING -> if (muted) "思考中（麦已静音）" else "思考中..."
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.SPEAKING -> if (muted) "讲话中（麦已静音）" else "讲话中"
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.HANGING_UP -> "正在挂断..."
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.PAUSED -> "麦已静音（播报正常）"
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.ERROR -> "异常"
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.IDLE -> "已挂断"
+        }
+        binding.tvVoiceInlineStatus.text = "$name · $phaseLabel"
+
+        val latestEntry = st.entries.lastOrNull()
+        binding.tvVoiceInlineCaption.text = when {
+            st.livePartialText.isNotBlank() -> "你：${st.livePartialText}"
+            latestEntry != null && latestEntry.role == "assistant" -> "$name：${latestEntry.text}"
+            latestEntry != null && latestEntry.role == "user" -> "你：${latestEntry.text}"
+            else -> st.statusHint
+        }
+
+        val quickText = when {
+            st.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.SPEAKING ||
+                st.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.THINKING ->
+                if (muted) "停播" else "打断"
+            st.livePartialText.isNotBlank() && !muted -> "发送"
+            else -> ""
+        }
+        binding.btnVoiceInlineQuickAction.visibility = if (quickText.isNotEmpty()) View.VISIBLE else View.GONE
+        if (quickText.isNotEmpty()) binding.btnVoiceInlineQuickAction.text = quickText
+
+        fun ovalBg(color: Int) = android.graphics.drawable.GradientDrawable().apply {
+            shape = android.graphics.drawable.GradientDrawable.OVAL
+            setColor(color)
+        }
+        val micRouteKey = "$muted:${st.audioInputRoute.name}"
+        if (lastInlineMicMuted != muted || lastInlineMicRouteKey != micRouteKey) {
+            lastInlineMicMuted = muted
+            lastInlineMicRouteKey = micRouteKey
+            binding.circleVoiceInlineMic.background = ovalBg(
+                when {
+                    muted -> 0xFFE2E8F0.toInt()
+                    st.audioInputRoute == io.qzz.ifly.agychat.voice.VoiceSessionService.AudioInputRoute.BLUETOOTH -> 0xFF0EA5E9.toInt()
+                    st.audioInputRoute == io.qzz.ifly.agychat.voice.VoiceSessionService.AudioInputRoute.WIRED -> 0xFF14B8A6.toInt()
+                    else -> 0xFF334155.toInt()
+                }
+            )
+            binding.ivVoiceInlineMic.setImageResource(if (muted) R.drawable.ic_call_mic_off else R.drawable.ic_call_mic_on)
+            binding.tvVoiceInlineMic.text = when {
+                muted -> "麦已静音"
+                st.audioInputRoute == io.qzz.ifly.agychat.voice.VoiceSessionService.AudioInputRoute.BLUETOOTH -> "蓝牙麦"
+                st.audioInputRoute == io.qzz.ifly.agychat.voice.VoiceSessionService.AudioInputRoute.WIRED -> "耳机麦"
+                else -> "麦克风"
+            }
+        }
+
+        val routeCode = when (st.audioOutputRoute) {
+            io.qzz.ifly.agychat.voice.VoiceSessionService.AudioOutputRoute.BLUETOOTH -> 2
+            io.qzz.ifly.agychat.voice.VoiceSessionService.AudioOutputRoute.WIRED -> 3
+            io.qzz.ifly.agychat.voice.VoiceSessionService.AudioOutputRoute.SPEAKER -> 1
+            io.qzz.ifly.agychat.voice.VoiceSessionService.AudioOutputRoute.EARPIECE -> 0
+        }
+        if (lastInlineSpeakerRoute != routeCode) {
+            lastInlineSpeakerRoute = routeCode
+            when (routeCode) {
+                2 -> {
+                    binding.circleVoiceInlineSpeaker.background = ovalBg(0xFF0EA5E9.toInt())
+                    binding.ivVoiceInlineSpeaker.setImageResource(R.drawable.ic_call_speaker_on)
+                    binding.tvVoiceInlineSpeaker.text = "蓝牙耳机"
+                }
+                3 -> {
+                    binding.circleVoiceInlineSpeaker.background = ovalBg(0xFF14B8A6.toInt())
+                    binding.ivVoiceInlineSpeaker.setImageResource(R.drawable.ic_call_speaker_on)
+                    binding.tvVoiceInlineSpeaker.text = "有线耳机"
+                }
+                1 -> {
+                    binding.circleVoiceInlineSpeaker.background = ovalBg(0xFFE2E8F0.toInt())
+                    binding.ivVoiceInlineSpeaker.setImageResource(R.drawable.ic_call_speaker_on)
+                    binding.tvVoiceInlineSpeaker.text = "扬声器"
+                }
+                else -> {
+                    binding.circleVoiceInlineSpeaker.background = ovalBg(0xFF334155.toInt())
+                    binding.ivVoiceInlineSpeaker.setImageResource(R.drawable.ic_call_earpiece)
+                    binding.tvVoiceInlineSpeaker.text = "听筒"
+                }
+            }
+        }
+
+        // Only show pending dispatch card right before dispatching a proposal to this session
+        val d = st.pendingDispatch
+        if (d != null) {
+            binding.cardVoicePendingDispatch.visibility = View.VISIBLE
+            val busyTag = if (d.targetState == "running" || d.targetState == "needs_review") "（忙碌将排队）" else ""
+            binding.tvVoiceDispatchTitle.text = "即将发给当前会话$busyTag"
+            binding.tvVoiceDispatchBody.text = d.summary.ifBlank { d.prompt.take(120) }
+            binding.tvVoiceDispatchHint.text = if (st.revokeCountdownMs > 0L) {
+                "⏳ ${(st.revokeCountdownMs + 999) / 1000} 秒后自动发给电脑，说「取消」撤回"
+            } else {
+                "说「发吧 / 发送」立即派发，说「取消」中止"
+            }
+        } else {
+            binding.cardVoicePendingDispatch.visibility = View.GONE
+        }
+
+        // Drive the centered waveform across 4 well-defined states:
+        // 1. LISTENING / BUFFERING_SEND (with mic perm): live mic amplitude.
+        // 2. SPEAKING (and HANGING_UP while farewell audio plays): same lively wave driven by real TTS output amplitude.
+        // 3. THINKING: calm, low-amplitude slow breathing pulse.
+        // 4. All other / silent / muted states: completely still flat baseline with no active loop.
+        val hasMicPerm = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        val initialWaveMode = resolveVoiceWaveMode(st.phase, hasMicPerm, muted)
+
+        if (initialWaveMode != null) {
+            binding.voiceWaveView.visibility = View.VISIBLE
+            val initialLevel = when (initialWaveMode) {
+                io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.LISTENING ->
+                    io.qzz.ifly.agychat.voice.VoiceSessionService.peekLiveMicLevel()
+                io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.SPEAKING ->
+                    io.qzz.ifly.agychat.voice.VoiceSessionService.peekLivePlaybackLevel()
+                else -> 0f
+            }
+            binding.voiceWaveView.updateAudio(initialLevel, initialWaveMode)
+            if (voiceWaveAnimJob == null || voiceWaveAnimJob?.isActive != true) {
+                var launchedJob: Job? = null
+                launchedJob = scope.launch {
+                    try {
+                        while (isActive && isActivityStarted && !isFinishing && !isDestroyed) {
+                            val cur = io.qzz.ifly.agychat.voice.VoiceSessionService.state.value
+                            val curActive = cur.running && isVoiceCallTargetChat(cur.boundHostId, cur.focusWtPid, cur.focusConvId)
+                            if (!curActive) break
+                            val curPerm = ContextCompat.checkSelfPermission(
+                                this@ChatActivity,
+                                Manifest.permission.RECORD_AUDIO
+                            ) == PackageManager.PERMISSION_GRANTED
+                            val curMuted = cur.micMuted || cur.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.PAUSED
+                            val curMode = resolveVoiceWaveMode(cur.phase, curPerm, curMuted) ?: break
+                            val curLevel = when (curMode) {
+                                io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.LISTENING ->
+                                    io.qzz.ifly.agychat.voice.VoiceSessionService.peekLiveMicLevel()
+                                io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.SPEAKING ->
+                                    io.qzz.ifly.agychat.voice.VoiceSessionService.peekLivePlaybackLevel()
+                                else -> 0f
+                            }
+                            binding.voiceWaveView.updateAudio(curLevel, curMode)
+                            delay(33L)
+                        }
+                    } finally {
+                        if (voiceWaveAnimJob === launchedJob) {
+                            voiceWaveAnimJob = null
+                            if (!isDestroyed && ::binding.isInitialized) {
+                                val cur = io.qzz.ifly.agychat.voice.VoiceSessionService.state.value
+                                val curMuted = cur.micMuted ||
+                                    cur.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.PAUSED ||
+                                    cur.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.ERROR ||
+                                    cur.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.IDLE
+                                binding.voiceWaveView.resetToIdle(muted = curMuted)
+                            }
+                        }
+                    }
+                }
+                voiceWaveAnimJob = launchedJob
+            }
+        } else {
+            val isMutedOrError = !hasMicPerm ||
+                muted ||
+                st.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.ERROR ||
+                st.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.IDLE
+            stopVoiceWaveAnimation(muted = isMutedOrError)
+        }
+    }
+
+    private fun resolveVoiceWaveMode(
+        phase: io.qzz.ifly.agychat.voice.VoiceSessionService.Phase,
+        hasMicPerm: Boolean,
+        micMuted: Boolean
+    ): io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode? {
+        return when (phase) {
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.LISTENING,
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.BUFFERING_SEND ->
+                if (hasMicPerm && !micMuted) io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.LISTENING else null
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.SPEAKING,
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.HANGING_UP ->
+                io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.SPEAKING
+            io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.THINKING ->
+                io.qzz.ifly.agychat.voice.VoiceLevelWaveView.Mode.THINKING
+            else -> null
+        }
+    }
+
+    private fun stopVoiceWaveAnimation(muted: Boolean) {
+        val prev = voiceWaveAnimJob
+        voiceWaveAnimJob = null
+        prev?.cancel()
+        if (::binding.isInitialized) {
+            binding.voiceWaveView.resetToIdle(muted = muted)
+        }
+    }
+
+    private fun updateVoiceCallButtonVisibility() {
+        val visible = BuildConfig.IS_VOICE_BETA &&
+            activeSessionKind == "main" &&
+            boundPid > 0L &&
+            io.qzz.ifly.agychat.voice.VoiceModelPluginStore.hasAnyInstalledPack(this)
+        binding.btnVoiceCall.visibility = if (visible) View.VISIBLE else View.GONE
+        if (visible) {
+            val name = io.qzz.ifly.agychat.voice.VoiceModelPluginStore.getAssistantName(this)
+            binding.btnVoiceCall.contentDescription = "呼叫 $name"
+        }
+        if (BuildConfig.IS_VOICE_BETA) {
+            io.qzz.ifly.agychat.voice.GlobalVoiceCallBanner.refreshFor(this)
+        }
+    }
+
+    private fun openDirectVoiceCall() {
+        if (!BuildConfig.IS_VOICE_BETA ||
+            boundPid <= 0L ||
+            !io.qzz.ifly.agychat.voice.VoiceModelPluginStore.hasAnyInstalledPack(this)
+        ) {
+            return
+        }
+        hideKeyboard()
+        val needed = ArrayList<String>()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.RECORD_AUDIO)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed.add(Manifest.permission.BLUETOOTH_CONNECT)
+        }
+        if (needed.isEmpty()) {
+            startInlineVoiceCallForCurrentSession()
+        } else {
+            voicePermissionLauncher.launch(needed.toTypedArray())
+        }
+    }
+
+    private fun startInlineVoiceCallForCurrentSession() {
+        // Flush any unsent main-session input draft to PC server immediately so the voice assistant can read it.
+        if (activeSessionKind == "main") {
+            ChatSessionStore.saveDraft(warmSession, binding.etMessage.text?.toString().orEmpty(), immediateSync = true)
+        }
+        val title = binding.tvChatTitle.text?.toString().orEmpty()
+        val hostId = boundHostId.ifBlank { AgyChatApp.instance.getActiveHostId() }
+        val epoch = if (boundHostId.isNotBlank()) boundEpoch else AgyChatApp.instance.currentHostEpoch()
+        io.qzz.ifly.agychat.voice.VoiceSessionService.sendCommand(
+            this,
+            io.qzz.ifly.agychat.voice.VoiceSessionService.ACTION_START
+        ) {
+            putExtra(io.qzz.ifly.agychat.voice.VoiceSessionService.EXTRA_HOST_ID, hostId)
+            putExtra(io.qzz.ifly.agychat.voice.VoiceSessionService.EXTRA_HOST_EPOCH, epoch)
+            putExtra(io.qzz.ifly.agychat.voice.VoiceSessionService.EXTRA_FOCUS_CONV_ID, conversationId)
+            putExtra(io.qzz.ifly.agychat.voice.VoiceSessionService.EXTRA_FOCUS_WT_PID, boundPid)
+            putExtra(io.qzz.ifly.agychat.voice.VoiceSessionService.EXTRA_FOCUS_TITLE, title)
         }
     }
 
@@ -2478,7 +2938,12 @@ class ChatActivity : AppCompatActivity() {
 
     override fun onStop() {
         isActivityStarted = false
+        stopVoiceWaveAnimation(muted = false)
         DownloadTaskStore.removeListener(downloadStoreListener)
+        downloadCardRefreshPending = false
+        if (::binding.isInitialized) {
+            binding.rootChat.removeCallbacks(downloadCardRefreshRunnable)
+        }
         teamRefreshJob?.cancel()
         teamRefreshJob = null
         headerBadgeTickerJob?.cancel()
@@ -2504,6 +2969,11 @@ class ChatActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        stopVoiceWaveAnimation(muted = false)
+        io.qzz.ifly.agychat.voice.VoiceAudioRouteSheet.dismissIfShowing()
+        if (::inlineAudioPlayer.isInitialized) {
+            inlineAudioPlayer.release()
+        }
         stopMonitorPulse()
         dismissActiveAuthSheet()
         runCatching { activeCustomResumeSheet?.dismiss() }
@@ -2610,206 +3080,162 @@ class ChatActivity : AppCompatActivity() {
         })
     }
 
-    private val downloadStoreListener: () -> Unit = {
-        refreshVisibleDownloadWidgets()
-    }
-
-    private fun refreshVisibleDownloadWidgets() {
-        if (isFinishing || isDestroyed || !::binding.isInitialized) return
-        val effectiveHostId = boundHostId.ifBlank { AgyChatApp.instance.getActiveHostId() }
-        val tasksByPath = DownloadTaskStore.snapshotByRemotePathForHost(effectiveHostId)
+    private fun updateVisibleInlineAudioCards(st: ChatInlineAudioPlayer.PlaybackState) {
+        if (!::binding.isInitialized) return
         val rv = binding.rvMessages
         for (i in 0 until rv.childCount) {
-            val vh = rv.getChildViewHolder(rv.getChildAt(i)) as? ChatMessageAdapter.AssistantVH
-            vh?.refreshFileDownloadStates(tasksByPath)
-        }
-    }
-
-    private fun handleInlineFileTap(remotePath: String) {
-        if (isFinishing || isDestroyed) return
-        val activeHostId = AgyChatApp.instance.getActiveHostId()
-        if (boundHostId.isNotBlank() && activeHostId != boundHostId) return
-        val effectiveHostId = boundHostId.ifBlank { activeHostId }
-        val task = DownloadTaskStore.findLatestForRemotePath(effectiveHostId, remotePath)
-        if (task == null) {
-            confirmAndDownloadFile(remotePath)
-            return
-        }
-        when (task.status) {
-            DownloadTask.STATUS_DOWNLOADING -> {
-                DownloadTaskStore.pause(this, task.id)
-                Toast.makeText(this, "已暂停下载：${task.fileName}", Toast.LENGTH_SHORT).show()
-            }
-            DownloadTask.STATUS_PAUSED -> {
-                ensureNotificationPermissionIfNeeded()
-                DownloadTaskStore.resume(this, task.id)
-                Toast.makeText(this, "已继续下载：${task.fileName}", Toast.LENGTH_SHORT).show()
-            }
-            DownloadTask.STATUS_FAILED -> {
-                ensureNotificationPermissionIfNeeded()
-                DownloadTaskStore.resume(this, task.id)
-                Toast.makeText(this, "正在断点续传：${task.fileName}", Toast.LENGTH_SHORT).show()
-            }
-            DownloadTask.STATUS_COMPLETED -> {
-                openOrInstallCompletedFile(task, remotePath)
-            }
-            else -> confirmAndDownloadFile(remotePath)
-        }
-    }
-
-    private fun openOrInstallCompletedFile(task: DownloadTask, remotePath: String) {
-        val uri = DownloadTaskStore.resolveOpenUri(this, task)
-        if (uri == null) {
-            Toast.makeText(this, "本地文件不存在，正在重新下载...", Toast.LENGTH_SHORT).show()
-            val effectiveHostId = boundHostId.ifBlank { AgyChatApp.instance.getActiveHostId() }
-            val cachedSize = AgyChatApp.instance.api.getCachedFileSize(effectiveHostId, remotePath)
-                ?.takeIf { it > 0L } ?: -1L
-            startDownloadFile(remotePath, task.fileName, cachedSize)
-            return
-        }
-        val isApk = task.fileName.endsWith(".apk", ignoreCase = true)
-        if (isApk) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
-                Toast.makeText(this, "请先授予「安装未知应用」权限后再次点击安装", Toast.LENGTH_LONG).show()
-                runCatching {
-                    startActivity(
-                        Intent(
-                            android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                            Uri.parse("package:$packageName")
-                        )
-                    )
-                }
-                return
-            }
-            val installIntent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, "application/vnd.android.package-archive")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            runCatching { startActivity(installIntent) }.onFailure {
-                Toast.makeText(this, "无法调起系统安装器：${it.message ?: "请检查权限"}", Toast.LENGTH_LONG).show()
-            }
-            return
-        }
-        val canPreview = CodeHighlighter.isPreviewableText(task.fileName) || CodeHighlighter.isImage(task.fileName)
-        if (canPreview) {
-            startActivity(Intent(this, FilePreviewActivity::class.java).apply {
-                putExtra(FilePreviewActivity.EXTRA_LOCAL_URI, uri.toString())
-                putExtra(FilePreviewActivity.EXTRA_FILE_NAME, task.fileName)
-            })
-            return
-        }
-        val resolvedMime = when {
-            task.mimeType.isNotBlank() && task.mimeType != "application/octet-stream" -> task.mimeType
-            else -> "*/*"
-        }
-        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, resolvedMime)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        try {
-            startActivity(viewIntent)
-        } catch (_: Throwable) {
-            runCatching {
-                startActivity(Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(uri, "*/*")
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-                })
-            }.onFailure {
-                Toast.makeText(this, "未找到可打开此文件的应用，已保存在 Download/iFlyTerm/", Toast.LENGTH_LONG).show()
+            val child = rv.getChildAt(i)
+            val container = child.findViewById<LinearLayout>(R.id.llFileCards) ?: continue
+            for (j in 0 until container.childCount) {
+                val card = container.getChildAt(j)
+                val refs = card.tag as? ChatMessageAdapter.InlineAudioCardRefs ?: continue
+                ChatMessageAdapter.applyInlineAudioCardState(refs, st, this)
             }
         }
     }
 
-    private fun showInlineFileActionsSheet(remotePath: String, fileLabel: String) {
-        if (!isActivityStarted || isFinishing || isDestroyed) return
-        val activeHostId = AgyChatApp.instance.getActiveHostId()
-        if (boundHostId.isNotBlank() && activeHostId != boundHostId) return
-        val effectiveHostId = boundHostId.ifBlank { activeHostId }
-        val task = DownloadTaskStore.findLatestForRemotePath(effectiveHostId, remotePath)
+    private fun showAudioDownloadSheet(remotePath: String, fileName: String) {
         val displayPath = formatDisplayPath(remotePath)
-        val fileName = fileLabel.ifBlank {
-            displayPath.substringAfterLast('\\').substringAfterLast('/').ifBlank { displayPath }
-        }
-        val isApk = (task?.fileName ?: fileName).endsWith(".apk", ignoreCase = true) ||
-            fileName.endsWith(".apk", ignoreCase = true)
-        val cachedSize = AgyChatApp.instance.api.getCachedFileSize(effectiveHostId, remotePath)
-            ?.takeIf { it > 0L } ?: -1L
-
-        val actions = mutableListOf<ThemeHelper.SheetAction>()
-        when (task?.status) {
-            DownloadTask.STATUS_DOWNLOADING -> {
-                actions.add(ThemeHelper.SheetAction("暂停下载", "随时保留断点，再次点击可继续") {
-                    val latest = DownloadTaskStore.findLatestForRemotePath(effectiveHostId, remotePath)
-                    if (latest != null && latest.status == DownloadTask.STATUS_DOWNLOADING) {
-                        DownloadTaskStore.pause(this, latest.id)
-                        Toast.makeText(this, "已暂停下载：${latest.fileName}", Toast.LENGTH_SHORT).show()
+        val app = AgyChatApp.instance
+        val effectiveHostId = boundHostId.ifBlank { app.getActiveHostId() }
+        val cachedSize = app.api.getCachedFileSize(effectiveHostId, remotePath)?.takeIf { it > 0L } ?: -1L
+        val existingTask = DownloadTaskStore.findLatestHostFileTask(this, effectiveHostId, remotePath)
+        if (existingTask != null && existingTask.status == DownloadTask.STATUS_COMPLETED) {
+            ThemeHelper.showConfirmSheet(
+                context = this,
+                title = "音频已保存",
+                subtitle = fileName,
+                message = "该音频已保存在手机 Download/iFlyTerm/ 目录，点击卡片可直接原地播放，也可调外部应用打开或重新下载。",
+                positiveText = "外部应用打开",
+                neutralText = "重新下载",
+                onPositive = {
+                    if (DownloadTaskStore.openDownloadedHostTask(this, existingTask) != DownloadTaskStore.OpenTaskResult.OPENED) {
+                        Toast.makeText(this, "无法外部打开该音频", Toast.LENGTH_SHORT).show()
                     }
-                })
-            }
-            DownloadTask.STATUS_PAUSED, DownloadTask.STATUS_FAILED -> {
-                actions.add(ThemeHelper.SheetAction("继续断点续传", "从上次断点继续下载") {
-                    val latest = DownloadTaskStore.findLatestForRemotePath(effectiveHostId, remotePath)
-                    if (latest != null &&
-                        (latest.status == DownloadTask.STATUS_PAUSED || latest.status == DownloadTask.STATUS_FAILED)
-                    ) {
-                        ensureNotificationPermissionIfNeeded()
-                        DownloadTaskStore.resume(this, latest.id)
-                        Toast.makeText(this, "已继续下载：${latest.fileName}", Toast.LENGTH_SHORT).show()
-                    }
-                })
-            }
-            DownloadTask.STATUS_COMPLETED -> {
-                actions.add(
-                    ThemeHelper.SheetAction(
-                        if (isApk) "安装应用" else "打开文件",
-                        "使用已下载到本地的文件"
-                    ) {
-                        openOrInstallCompletedFile(task, remotePath)
-                    }
-                )
-            }
-            else -> {
-                actions.add(ThemeHelper.SheetAction("立即下载", "保存到手机 Download/iFlyTerm/") {
-                    startDownloadFile(remotePath, fileName, cachedSize)
-                })
-            }
+                },
+                onNeutral = { startDownloadFile(remotePath, fileName, cachedSize) }
+            )
+            return
         }
-        if (task != null && task.status == DownloadTask.STATUS_COMPLETED) {
-            actions.add(ThemeHelper.SheetAction("重新下载", "从电脑重新拉取最新版本") {
-                startDownloadFile(remotePath, fileName, cachedSize)
-            })
-        }
-        actions.add(ThemeHelper.SheetAction("在下载管理中查看", "查看所有下载任务与详情") {
-            startActivity(Intent(this, DownloadManagerActivity::class.java))
-        })
-        actions.add(ThemeHelper.SheetAction("复制电脑路径", displayPath) {
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            cm.setPrimaryClip(ClipData.newPlainText("path", displayPath))
-            Toast.makeText(this, "已复制路径", Toast.LENGTH_SHORT).show()
-        })
-
-        ThemeHelper.showActionSheet(
+        val sizeLine = if (cachedSize > 0L) "文件大小：${DownloadTaskStore.formatBytes(cachedSize)}\n" else ""
+        ThemeHelper.showConfirmSheet(
             context = this,
-            title = fileName,
-            subtitle = displayPath,
-            options = actions
+            title = "保存音频到本地",
+            subtitle = if (cachedSize > 0L) "$fileName · ${DownloadTaskStore.formatBytes(cachedSize)}" else fileName,
+            message = "${sizeLine}电脑路径：$displayPath\n\n将保存到手机 Download/iFlyTerm/ 目录。",
+            positiveText = "保存下载",
+            neutralText = "复制路径",
+            onPositive = { startDownloadFile(remotePath, fileName, cachedSize) },
+            onNeutral = {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("path", displayPath))
+                Toast.makeText(this, "已复制路径", Toast.LENGTH_SHORT).show()
+            }
         )
     }
 
-    private fun confirmAndDownloadFile(remotePath: String) {
+    private fun confirmAndDownloadFile(remotePath: String, messageCreatedAtMs: Long? = null) {
         val displayPath = formatDisplayPath(remotePath)
         val fileName = displayPath.substringAfterLast('\\').substringAfterLast('/').ifBlank { displayPath }
-        val canPreview = CodeHighlighter.isPreviewableText(fileName) || CodeHighlighter.isImage(fileName)
+        val app = AgyChatApp.instance
+        val effectiveHostId = boundHostId.ifBlank { app.getActiveHostId() }
+
+        // Audio files play directly inline in the chat view without opening a separate screen.
+        if (CodeHighlighter.isAudio(fileName)) {
+            inlineAudioPlayer.toggle(remotePath, fileName)
+            return
+        }
+
+        val existingTask = DownloadTaskStore.findLatestHostFileTask(this, effectiveHostId, remotePath)
+        val minFresh = messageCreatedAtMs ?: 0L
+        val cachedMeta = app.api.getCachedFileMeta(effectiveHostId, remotePath, minFreshAtMs = minFresh)
+        val completedStale = existingTask != null &&
+            existingTask.status == DownloadTask.STATUS_COMPLETED &&
+            DownloadTaskStore.isCompletedTaskStale(existingTask, cachedMeta, messageCreatedAtMs)
+
+        val canPreview = CodeHighlighter.isInAppPreviewable(fileName)
         if (canPreview) {
-            // Open previewable images and text/code/Markdown files directly in one tap;
-            // download, share, copy path, and quote actions live right inside FilePreviewActivity.
+            // Only reuse local cached URI when remote freshness is verified and matches;
+            // otherwise stream the latest remote file in FilePreviewActivity.
+            val localUri = if (cachedMeta != null && !completedStale) {
+                existingTask
+                    ?.takeIf { it.status == DownloadTask.STATUS_COMPLETED }
+                    ?.let { DownloadTaskStore.resolveOpenUri(this, it) }
+            } else null
+            if (localUri != null) {
+                startActivity(Intent(this, FilePreviewActivity::class.java).apply {
+                    putExtra(FilePreviewActivity.EXTRA_HOST_ID, effectiveHostId)
+                    putExtra(FilePreviewActivity.EXTRA_REMOTE_PATH, remotePath)
+                    putExtra(FilePreviewActivity.EXTRA_LOCAL_URI, localUri.toString())
+                    putExtra(FilePreviewActivity.EXTRA_FILE_NAME, fileName)
+                    putExtra(FilePreviewActivity.EXTRA_ALLOW_QUOTE, true)
+                })
+                return
+            }
             openInAppPreviewRemote(remotePath, fileName)
             return
         }
 
-        val app = AgyChatApp.instance
-        val effectiveHostId = boundHostId.ifBlank { app.getActiveHostId() }
-        val cachedSize = app.api.getCachedFileSize(effectiveHostId, remotePath)?.takeIf { it > 0L } ?: -1L
+        val cachedSize = cachedMeta?.bytes?.takeIf { it > 0L } ?: -1L
+
+        if (existingTask != null && existingTask.status == DownloadTask.STATUS_DOWNLOADING) {
+            val pct = if (existingTask.totalBytes > 0L) {
+                ((existingTask.downloadedBytes * 100L) / existingTask.totalBytes).toInt().coerceIn(0, 100)
+            } else -1
+            val progText = if (pct >= 0) "$pct%" else DownloadTaskStore.formatBytes(existingTask.downloadedBytes)
+            ThemeHelper.showConfirmSheet(
+                context = this,
+                title = "正在下载文件",
+                subtitle = "$fileName · $progText",
+                message = "该文件正在后台下载中，可前往下载管理查看进度或暂停。",
+                positiveText = "查看下载管理",
+                neutralText = "复制路径",
+                onPositive = {
+                    startActivity(Intent(this, DownloadManagerActivity::class.java))
+                },
+                onNeutral = {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("path", displayPath))
+                    Toast.makeText(this, "已复制路径", Toast.LENGTH_SHORT).show()
+                }
+            )
+            return
+        }
+
+        if (existingTask != null && existingTask.status == DownloadTask.STATUS_COMPLETED) {
+            if (completedStale) {
+                Toast.makeText(this, "检测到文件已更新，正在重新下载...", Toast.LENGTH_SHORT).show()
+                startDownloadFile(remotePath, fileName, cachedSize)
+                return
+            }
+            // When remote metadata wasn't cached yet, verify freshness before offering install/open
+            // so a rebuilt same-path APK is never mistaken for the old local copy.
+            if (cachedMeta == null && effectiveHostId.isNotBlank()) {
+                val reqTag = HostTag(effectiveHostId, boundEpoch)
+                scope.launch {
+                    val freshMeta = withContext(Dispatchers.IO) {
+                        app.api.fetchFileMeta(remotePath, reqTag, minFreshAtMs = minFresh)
+                    }
+                    if (isFinishing || isDestroyed || app.currentHostEpoch() != reqTag.epoch) return@launch
+                    if (DownloadTaskStore.isCompletedTaskStale(existingTask, freshMeta, messageCreatedAtMs)) {
+                        adapter.refreshFileCards()
+                        Toast.makeText(this@ChatActivity, "检测到文件已更新，正在重新下载...", Toast.LENGTH_SHORT).show()
+                        startDownloadFile(remotePath, fileName, freshMeta?.bytes?.takeIf { it > 0L } ?: cachedSize)
+                    } else {
+                        showCompletedDownloadedFileSheet(
+                            existingTask,
+                            remotePath,
+                            fileName,
+                            freshMeta?.bytes?.takeIf { it > 0L } ?: cachedSize
+                        )
+                    }
+                }
+                return
+            }
+            showCompletedDownloadedFileSheet(existingTask, remotePath, fileName, cachedSize)
+            return
+        }
+
         val sizeLine = if (cachedSize > 0L) "文件大小：${DownloadTaskStore.formatBytes(cachedSize)}\n" else ""
 
         ThemeHelper.showConfirmSheet(
@@ -2826,6 +3252,46 @@ class ChatActivity : AppCompatActivity() {
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("path", displayPath))
                 Toast.makeText(this, "已复制路径", Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+
+    private fun showCompletedDownloadedFileSheet(
+        existingTask: DownloadTask,
+        remotePath: String,
+        fileName: String,
+        cachedSize: Long
+    ) {
+        val isApk = fileName.endsWith(".apk", ignoreCase = true)
+        val sizeLabel = when {
+            existingTask.totalBytes > 0L -> DownloadTaskStore.formatBytes(existingTask.totalBytes)
+            cachedSize > 0L -> DownloadTaskStore.formatBytes(cachedSize)
+            else -> ""
+        }
+        ThemeHelper.showConfirmSheet(
+            context = this,
+            title = if (isApk) "安装包已下载" else "文件已下载",
+            subtitle = if (sizeLabel.isNotEmpty()) "$fileName · $sizeLabel" else fileName,
+            message = "该文件已保存在手机 Download/iFlyTerm/ 目录，可直接${if (isApk) "安装" else "打开"}；如果电脑端已重新生成新文件，也可选择重新下载。",
+            positiveText = if (isApk) "立即安装" else "直接打开",
+            neutralText = "重新下载",
+            onPositive = {
+                when (DownloadTaskStore.openDownloadedHostTask(this, existingTask)) {
+                    DownloadTaskStore.OpenTaskResult.OPENED -> Unit
+                    DownloadTaskStore.OpenTaskResult.NEED_INSTALL_PERMISSION -> {
+                        Toast.makeText(this, "请授予「安装未知应用」权限后再次点击安装", Toast.LENGTH_LONG).show()
+                    }
+                    DownloadTaskStore.OpenTaskResult.FILE_MISSING -> {
+                        Toast.makeText(this, "本地文件已被移除，正在重新下载...", Toast.LENGTH_SHORT).show()
+                        startDownloadFile(remotePath, fileName, cachedSize)
+                    }
+                    DownloadTaskStore.OpenTaskResult.FAILED -> {
+                        Toast.makeText(this, "无法直接打开该文件，请到下载管理中查看", Toast.LENGTH_LONG).show()
+                    }
+                }
+            },
+            onNeutral = {
+                startDownloadFile(remotePath, fileName, cachedSize)
             }
         )
     }
@@ -3191,6 +3657,15 @@ class ChatActivity : AppCompatActivity() {
         }
     }
 
+    private fun formatQueueTimeHm(ms: Long): String {
+        if (ms <= 0L) return ""
+        return try {
+            java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(ms))
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
     private fun renderQueuePanel(scrollToNewest: Boolean = false) {
         val queued = warmSession.queuedPrompts
         if (queued.isEmpty() || activeSessionKind != "main") {
@@ -3209,6 +3684,7 @@ class ChatActivity : AppCompatActivity() {
             online -> "待发送队列 (${queued.size} · 本地已持久保存)"
             else -> "待发送队列 (${queued.size} · 本地离线暂存)"
         }
+        binding.tvQueueClear.visibility = View.VISIBLE
         binding.tvQueueToggle.text = if (expanded) "收起 ▾" else "展开 ▸"
 
         if (!expanded) {
@@ -3221,7 +3697,8 @@ class ChatActivity : AppCompatActivity() {
         val renderKey = buildString {
             append("expanded:").append(online).append(':').append(warmSession.serverQueueSupported).append(':')
             for (q in queued) {
-                append(q.id).append(':').append(q.syncedToServer).append(':').append(q.text.hashCode()).append('|')
+                append(q.id).append(':').append(q.syncedToServer).append(':').append(q.createdAt)
+                    .append(':').append(q.text.hashCode()).append('|')
             }
         }
         if (renderKey == lastQueueRenderKey) {
@@ -3238,7 +3715,6 @@ class ChatActivity : AppCompatActivity() {
         container.removeAllViews()
         val dp = resources.displayMetrics.density
 
-        // Cap visible height to 3 rows when >3 items are queued so the list scrolls cleanly inside the tray.
         val maxVisibleRows = 3
         val scrollLp = binding.scrollQueueItems.layoutParams
         val targetH = if (queued.size > maxVisibleRows) {
@@ -3274,6 +3750,9 @@ class ChatActivity : AppCompatActivity() {
                 val prefix = if (!q.syncedToServer && warmSession.serverQueueSupported) "[待同步] " else ""
                 val parsed = ChatQuoteHelper.extractAll(q.text)
                 val summaryText = buildString {
+                    if (parsed.isVoice) {
+                        append("🎙️ ")
+                    }
                     if (parsed.quote != null) {
                         append("[引用 ").append(ChatQuoteHelper.roleLabel(parsed.quote.role)).append("] ")
                     }
@@ -3283,9 +3762,10 @@ class ChatActivity : AppCompatActivity() {
                     if (parsed.localPaths.isNotEmpty()) {
                         append("[路径×").append(parsed.localPaths.size).append("] ")
                     }
-                    append(parsed.bodyText.ifBlank { q.text }.replace('\n', ' '))
+                    append(parsed.bodyText.ifBlank { if (parsed.isVoice) "" else q.text }.replace('\n', ' '))
                 }
-                text = prefix + summaryText
+                val timeSuffix = formatQueueTimeHm(q.createdAt).let { if (it.isNotEmpty()) " · $it" else "" }
+                text = prefix + summaryText + timeSuffix
                 maxLines = 2
                 ellipsize = android.text.TextUtils.TruncateAt.END
                 textSize = 13f
@@ -4135,6 +4615,7 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun updateModeBars() {
+        updateVoiceCallButtonVisibility()
         val isSide = activeSessionKind != "main"
         val online = !isSide && boundPid > 0L
         val isAStudio = isCurrentAStudioSession()
@@ -5970,8 +6451,9 @@ class ChatMessageAdapter(
     private val hostTagProvider: () -> HostTag,
     private var expandedToolIds: MutableSet<String>,
     private var expandedThinkingIds: MutableSet<String>,
-    private val onDownloadFile: (String) -> Unit,
-    private val onFileLongPress: (String, String) -> Unit,
+    private val inlineAudioPlayer: ChatInlineAudioPlayer,
+    private val onSaveAudioFile: (String, String) -> Unit,
+    private val onDownloadFile: (String, Long?) -> Unit,
     private val onPreviewImage: (String, List<String>) -> Unit,
     private val onOpenUrl: (String) -> Unit,
     private val onCopyText: (String) -> Unit,
@@ -5986,6 +6468,69 @@ class ChatMessageAdapter(
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
     private var canQuote: Boolean = false
+
+    data class InlineAudioCardRefs(
+        val key: String,
+        val btnPlay: TextView,
+        val tvStatus: TextView,
+        val progress: ProgressBar,
+        var defaultSubText: String
+    )
+
+    companion object {
+        fun applyInlineAudioCardState(
+            refs: InlineAudioCardRefs,
+            st: ChatInlineAudioPlayer.PlaybackState,
+            ctx: Context
+        ) {
+            val isMine = st.activeKey == refs.key && st.phase != ChatInlineAudioPlayer.Phase.IDLE
+            if (!isMine) {
+                refs.btnPlay.text = "▶"
+                (refs.btnPlay.background as? android.graphics.drawable.GradientDrawable)
+                    ?.setColor(ContextCompat.getColor(ctx, R.color.accent_blue))
+                refs.progress.visibility = View.GONE
+                refs.progress.isIndeterminate = false
+                refs.progress.progress = 0
+                refs.tvStatus.text = refs.defaultSubText
+                refs.tvStatus.setTextColor(ContextCompat.getColor(ctx, R.color.text_muted))
+                return
+            }
+            when (st.phase) {
+                ChatInlineAudioPlayer.Phase.LOADING -> {
+                    refs.btnPlay.text = "…"
+                    (refs.btnPlay.background as? android.graphics.drawable.GradientDrawable)
+                        ?.setColor(ContextCompat.getColor(ctx, R.color.accent_blue))
+                    refs.progress.visibility = View.VISIBLE
+                    refs.progress.isIndeterminate = true
+                    refs.tvStatus.text = "正在加载音频..."
+                    refs.tvStatus.setTextColor(ContextCompat.getColor(ctx, R.color.accent_blue))
+                }
+                ChatInlineAudioPlayer.Phase.PLAYING -> {
+                    refs.btnPlay.text = "❚❚"
+                    (refs.btnPlay.background as? android.graphics.drawable.GradientDrawable)
+                        ?.setColor(ContextCompat.getColor(ctx, R.color.status_green))
+                    refs.progress.visibility = View.VISIBLE
+                    refs.progress.isIndeterminate = false
+                    refs.progress.max = st.durationMs.coerceAtLeast(1)
+                    refs.progress.progress = st.positionMs.coerceIn(0, refs.progress.max)
+                    refs.tvStatus.text = "${ChatInlineAudioPlayer.formatTime(st.positionMs)} / ${ChatInlineAudioPlayer.formatTime(st.durationMs)} · 播放中"
+                    refs.tvStatus.setTextColor(ContextCompat.getColor(ctx, R.color.status_green))
+                }
+                ChatInlineAudioPlayer.Phase.PAUSED -> {
+                    refs.btnPlay.text = "▶"
+                    (refs.btnPlay.background as? android.graphics.drawable.GradientDrawable)
+                        ?.setColor(ContextCompat.getColor(ctx, R.color.accent_blue))
+                    refs.progress.visibility = View.VISIBLE
+                    refs.progress.isIndeterminate = false
+                    refs.progress.max = st.durationMs.coerceAtLeast(1)
+                    refs.progress.progress = st.positionMs.coerceIn(0, refs.progress.max)
+                    refs.tvStatus.text = "${ChatInlineAudioPlayer.formatTime(st.positionMs)} / ${ChatInlineAudioPlayer.formatTime(st.durationMs)} · 点击继续"
+                    refs.tvStatus.setTextColor(ContextCompat.getColor(ctx, R.color.accent_blue))
+                }
+                ChatInlineAudioPlayer.Phase.IDLE -> Unit
+            }
+        }
+    }
 
     fun setCanQuote(enabled: Boolean) {
         if (canQuote != enabled) {
@@ -6037,7 +6582,7 @@ class ChatMessageAdapter(
             val candidate = items[i]
             if (candidate.role == "user") {
                 val parsed = ChatQuoteHelper.extractAll(candidate.content)
-                return parsed.bodyText.ifBlank { candidate.content.trim() }
+                return parsed.bodyText.ifBlank { if (parsed.isVoice) "" else candidate.content.trim() }
             }
         }
         return ""
@@ -6376,6 +6921,16 @@ class ChatMessageAdapter(
         }
     }
 
+    private var boundFileCardSeen = false
+    private var fileCardsVersion: Long = 0L
+
+    fun hasAnyBoundFileCards(): Boolean = boundFileCardSeen
+
+    fun refreshFileCards() {
+        fileCardsVersion += 1L
+        notifyDataSetChanged()
+    }
+
     override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
         var p = position
         if (showHeader) {
@@ -6418,13 +6973,16 @@ class ChatMessageAdapter(
                             expandedSet = expandedThinkingIds,
                             canQuote = canQuote,
                             onDownloadFile = onDownloadFile,
-                            onFileLongPress = onFileLongPress,
                             onPreviewImage = onPreviewImage,
                             onOpenUrl = onOpenUrl,
                             onCopyText = onCopyText,
                             onFreeSelectText = onFreeSelectText,
                             onQuoteItem = onQuoteItem,
-                            onShareReply = onShareReply
+                            onShareReply = onShareReply,
+                            inlineAudioPlayer = inlineAudioPlayer,
+                            onSaveAudioFile = onSaveAudioFile,
+                            fileCardsVersion = fileCardsVersion,
+                            onFileCardBound = { boundFileCardSeen = true }
                         )
                         is ToolVH -> holder.bind(item, expandedToolIds, onCopyText) { t, txt ->
                             onFreeSelectText(t, txt, 0L, "", false)
@@ -6445,14 +7003,6 @@ class ChatMessageAdapter(
                 onCopyLocalPath = onCopyLocalPath,
                 onOptimisticClick = onOptimisticClick
             )
-        }
-    }
-
-    override fun onViewAttachedToWindow(holder: RecyclerView.ViewHolder) {
-        super.onViewAttachedToWindow(holder)
-        if (holder is AssistantVH) {
-            val hostId = hostTagProvider().hostId
-            holder.refreshFileDownloadStates(DownloadTaskStore.snapshotByRemotePathForHost(hostId))
         }
     }
 
@@ -6627,20 +7177,21 @@ class ChatMessageAdapter(
             val parsed = ChatQuoteHelper.extractAll(item.content)
             bindImageStrip(parsed.imagePaths, scope, hostTag, onPreviewImage)
             val cleanText = parsed.bodyText
+            val displayText = if (parsed.isVoice && cleanText.isNotEmpty()) "🎙️ $cleanText" else cleanText
             bindQuoteAndLocalPaths(
                 quote = parsed.quote,
                 localPaths = parsed.localPaths,
-                hasBodyText = cleanText.isNotEmpty(),
+                hasBodyText = displayText.isNotEmpty(),
                 onJumpToQuoteSeq = onJumpToQuoteSeq,
                 onCopyLocalPath = onCopyLocalPath
             )
             b.boxUserBubble.alpha = 1f
             b.tvUserContent.alpha = 1f
-            if (cleanText.isNotEmpty()) {
+            if (displayText.isNotEmpty()) {
                 b.tvUserContent.visibility = View.VISIBLE
                 b.tvUserContent.text = UiFormatHelper.highlightAliasMentions(
                     b.root.context,
-                    cleanText,
+                    displayText,
                     onUserBubble = true
                 )
                 SelectableLinkMovementMethod.applyTo(b.tvUserContent, onOpenUrl)
@@ -6681,10 +7232,11 @@ class ChatMessageAdapter(
             val parsed = ChatQuoteHelper.extractAll(opt.text)
             bindImageStrip(parsed.imagePaths, scope, hostTag, onPreviewImage)
             val cleanText = parsed.bodyText
+            val displayText = if (parsed.isVoice && cleanText.isNotEmpty()) "🎙️ $cleanText" else cleanText
             bindQuoteAndLocalPaths(
                 quote = parsed.quote,
                 localPaths = parsed.localPaths,
-                hasBodyText = cleanText.isNotEmpty(),
+                hasBodyText = displayText.isNotEmpty(),
                 onJumpToQuoteSeq = onJumpToQuoteSeq,
                 onCopyLocalPath = onCopyLocalPath
             )
@@ -6694,11 +7246,11 @@ class ChatMessageAdapter(
                 else -> 0.85f
             }
             b.tvUserContent.alpha = 1f
-            if (cleanText.isNotEmpty()) {
+            if (displayText.isNotEmpty()) {
                 b.tvUserContent.visibility = View.VISIBLE
                 b.tvUserContent.text = UiFormatHelper.highlightAliasMentions(
                     b.root.context,
-                    cleanText,
+                    displayText,
                     onUserBubble = true
                 )
             } else {
@@ -6738,312 +7290,12 @@ class ChatMessageAdapter(
         }
     }
 
-    class InlineDownloadProgressDrawable(
-        private val baseBgColor: Int,
-        private val defaultBorderColor: Int,
-        private val cornerRadiusPx: Float,
-        private val strokeWidthPx: Float,
-        private val accentBlue: Int,
-        private val statusAmber: Int,
-        private val statusGreen: Int,
-        private val statusRed: Int,
-        private val bottomBarHeightPx: Float
-    ) : Drawable() {
-        private var status: String? = null
-        private var progress: Float = 0f
-        private var indeterminate: Boolean = false
-        private var drawableAlpha: Int = 255
-
-        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = strokeWidthPx
-        }
-        private val rectF = RectF()
-        private val strokeRectF = RectF()
-        private val clipPath = Path()
-
-        private fun applyMasterAlpha(color: Int): Int {
-            if (drawableAlpha >= 255) return color
-            val scaled = (Color.alpha(color) * drawableAlpha) / 255
-            return ColorUtils.setAlphaComponent(color, scaled.coerceIn(0, 255))
-        }
-
-        fun updateState(newStatus: String?, newProgress: Float, newIndeterminate: Boolean): Boolean {
-            val clamped = newProgress.coerceIn(0f, 1f)
-            if (status == newStatus &&
-                kotlin.math.abs(progress - clamped) < 0.002f &&
-                indeterminate == newIndeterminate
-            ) {
-                return false
-            }
-            status = newStatus
-            progress = clamped
-            indeterminate = newIndeterminate
-            invalidateSelf()
-            return true
-        }
-
-        override fun onBoundsChange(bounds: Rect) {
-            super.onBoundsChange(bounds)
-            rectF.set(bounds)
-            val halfStroke = strokeWidthPx / 2f
-            strokeRectF.set(
-                bounds.left + halfStroke,
-                bounds.top + halfStroke,
-                bounds.right - halfStroke,
-                bounds.bottom - halfStroke
-            )
-            clipPath.reset()
-            clipPath.addRoundRect(rectF, cornerRadiusPx, cornerRadiusPx, Path.Direction.CW)
-        }
-
-        override fun draw(canvas: Canvas) {
-            val b = bounds
-            if (b.isEmpty) return
-
-            bgPaint.color = applyMasterAlpha(baseBgColor)
-            canvas.drawRoundRect(rectF, cornerRadiusPx, cornerRadiusPx, bgPaint)
-
-            val st = status
-            val w = b.width().toFloat()
-            when (st) {
-                DownloadTask.STATUS_DOWNLOADING -> {
-                    val fillW = if (indeterminate) w else (w * progress).coerceAtLeast(if (progress > 0f) 4f else 0f)
-                    val save = canvas.save()
-                    canvas.clipPath(clipPath)
-                    fillPaint.color = applyMasterAlpha(ColorUtils.setAlphaComponent(accentBlue, if (indeterminate) 28 else 44))
-                    canvas.drawRect(b.left.toFloat(), b.top.toFloat(), b.left + fillW, b.bottom.toFloat(), fillPaint)
-                    if (bottomBarHeightPx > 0f && !indeterminate && fillW > 0f) {
-                        barPaint.color = applyMasterAlpha(accentBlue)
-                        canvas.drawRect(
-                            b.left.toFloat(),
-                            b.bottom - bottomBarHeightPx,
-                            b.left + fillW,
-                            b.bottom.toFloat(),
-                            barPaint
-                        )
-                    }
-                    canvas.restoreToCount(save)
-                    strokePaint.color = applyMasterAlpha(ColorUtils.setAlphaComponent(accentBlue, 115))
-                }
-                DownloadTask.STATUS_PAUSED -> {
-                    val fillW = (w * progress).coerceAtLeast(if (progress > 0f) 4f else 0f)
-                    val save = canvas.save()
-                    canvas.clipPath(clipPath)
-                    fillPaint.color = applyMasterAlpha(ColorUtils.setAlphaComponent(statusAmber, 40))
-                    canvas.drawRect(b.left.toFloat(), b.top.toFloat(), b.left + fillW, b.bottom.toFloat(), fillPaint)
-                    if (bottomBarHeightPx > 0f && fillW > 0f) {
-                        barPaint.color = applyMasterAlpha(statusAmber)
-                        canvas.drawRect(
-                            b.left.toFloat(),
-                            b.bottom - bottomBarHeightPx,
-                            b.left + fillW,
-                            b.bottom.toFloat(),
-                            barPaint
-                        )
-                    }
-                    canvas.restoreToCount(save)
-                    strokePaint.color = applyMasterAlpha(ColorUtils.setAlphaComponent(statusAmber, 120))
-                }
-                DownloadTask.STATUS_COMPLETED -> {
-                    val save = canvas.save()
-                    canvas.clipPath(clipPath)
-                    fillPaint.color = applyMasterAlpha(ColorUtils.setAlphaComponent(statusGreen, 30))
-                    canvas.drawRect(rectF, fillPaint)
-                    canvas.restoreToCount(save)
-                    strokePaint.color = applyMasterAlpha(ColorUtils.setAlphaComponent(statusGreen, 115))
-                }
-                DownloadTask.STATUS_FAILED -> {
-                    val save = canvas.save()
-                    canvas.clipPath(clipPath)
-                    fillPaint.color = applyMasterAlpha(ColorUtils.setAlphaComponent(statusRed, 28))
-                    canvas.drawRect(rectF, fillPaint)
-                    canvas.restoreToCount(save)
-                    strokePaint.color = applyMasterAlpha(ColorUtils.setAlphaComponent(statusRed, 120))
-                }
-                else -> {
-                    strokePaint.color = applyMasterAlpha(defaultBorderColor)
-                }
-            }
-            val innerRadius = (cornerRadiusPx - strokeWidthPx / 2f).coerceAtLeast(0f)
-            canvas.drawRoundRect(strokeRectF, innerRadius, innerRadius, strokePaint)
-        }
-
-        override fun setAlpha(alpha: Int) {
-            drawableAlpha = alpha.coerceIn(0, 255)
-            invalidateSelf()
-        }
-
-        override fun setColorFilter(colorFilter: ColorFilter?) {
-            bgPaint.colorFilter = colorFilter
-            fillPaint.colorFilter = colorFilter
-            barPaint.colorFilter = colorFilter
-            strokePaint.colorFilter = colorFilter
-            invalidateSelf()
-        }
-
-        @Deprecated("Deprecated in Java")
-        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
-    }
-
     class AssistantVH(private val b: ItemChatAssistantBinding) : RecyclerView.ViewHolder(b.root) {
         private var boundContentKey: String = ""
-
-        private class InlineFileDownloadWidget(
-            val remotePath: String,
-            val normRemotePath: String,
-            val label: String,
-            val isApk: Boolean,
-            val isCard: Boolean,
-            val bgDrawable: InlineDownloadProgressDrawable,
-            val tvSub: TextView? = null,
-            val ivAction: ImageView? = null,
-            val chipView: TextView? = null,
-            var defaultSubText: String = "",
-            var activeTaskStatus: String? = null,
-            var renderedStyleStatus: String? = STYLE_UNINIT,
-            var lastRenderedText: String = "",
-            var lastRenderSig: String = ""
-        ) {
-            companion object {
-                const val STYLE_UNINIT = "__uninit__"
-            }
-        }
-
-        private val boundFileWidgets = mutableListOf<InlineFileDownloadWidget>()
-
-        fun refreshFileDownloadStates(tasksByPath: Map<String, DownloadTask>) {
-            if (boundFileWidgets.isEmpty()) return
-            val ctx = b.root.context
-            val dp = ctx.resources.displayMetrics.density
-            val chipIconPx = (15 * dp).toInt()
-            val accentBlue = ContextCompat.getColor(ctx, R.color.accent_blue)
-            val statusAmber = ContextCompat.getColor(ctx, R.color.status_amber)
-            val statusGreen = ContextCompat.getColor(ctx, R.color.status_green)
-            val statusRed = ContextCompat.getColor(ctx, R.color.status_red)
-            val textMuted = ContextCompat.getColor(ctx, R.color.text_muted)
-
-            for (w in boundFileWidgets) {
-                val task = tasksByPath[w.normRemotePath]
-                val status = task?.status
-                val total = task?.totalBytes ?: -1L
-                val downloaded = task?.downloadedBytes ?: 0L
-                val speed = task?.speedBps ?: 0L
-                val pct = if (total > 0L) ((downloaded * 100L) / total).toInt().coerceIn(0, 100) else -1
-                val progress = when {
-                    status == DownloadTask.STATUS_COMPLETED -> 1f
-                    total > 0L -> (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f)
-                    else -> 0f
-                }
-                val indeterminate = status == DownloadTask.STATUS_DOWNLOADING && total <= 0L
-                val sig = if (task == null) {
-                    "none|${w.defaultSubText}"
-                } else {
-                    "$status|$pct|$downloaded|$total|$speed"
-                }
-                if (sig == w.lastRenderSig) continue
-                w.lastRenderSig = sig
-                w.activeTaskStatus = status
-                w.bgDrawable.updateState(status, progress, indeterminate)
-
-                val styleChanged = w.renderedStyleStatus != status
-                w.renderedStyleStatus = status
-
-                if (w.isCard) {
-                    val tvSub = w.tvSub ?: continue
-                    val ivAction = w.ivAction ?: continue
-                    val nextSub = when (status) {
-                        DownloadTask.STATUS_DOWNLOADING -> buildString {
-                            if (pct >= 0) {
-                                append("下载中 $pct%")
-                                append(" · ${DownloadTaskStore.formatBytes(downloaded)} / ${DownloadTaskStore.formatBytes(total)}")
-                            } else {
-                                append("下载中")
-                                if (downloaded > 0L) append(" · ${DownloadTaskStore.formatBytes(downloaded)}")
-                            }
-                            if (speed > 0L) append(" · ${DownloadTaskStore.formatBytes(speed)}/s")
-                            append(" · 点击暂停")
-                        }
-                        DownloadTask.STATUS_PAUSED -> buildString {
-                            append("已暂停")
-                            if (pct >= 0) {
-                                append(" $pct%")
-                                append(" · ${DownloadTaskStore.formatBytes(downloaded)} / ${DownloadTaskStore.formatBytes(total)}")
-                            } else if (downloaded > 0L) {
-                                append(" · ${DownloadTaskStore.formatBytes(downloaded)}")
-                            }
-                            append(" · 点击继续")
-                        }
-                        DownloadTask.STATUS_COMPLETED -> {
-                            val sizeBytes = when {
-                                total > 0L -> total
-                                downloaded > 0L -> downloaded
-                                else -> 0L
-                            }
-                            val doneAction = if (w.isApk) "点击安装" else "点击打开"
-                            if (sizeBytes > 0L) {
-                                "${DownloadTaskStore.formatBytes(sizeBytes)} · 已下载 · $doneAction"
-                            } else {
-                                "已下载 · $doneAction"
-                            }
-                        }
-                        DownloadTask.STATUS_FAILED -> "下载失败 · 点击断点重试"
-                        else -> w.defaultSubText
-                    }
-                    if (w.lastRenderedText != nextSub) {
-                        w.lastRenderedText = nextSub
-                        tvSub.text = nextSub
-                    }
-                    if (styleChanged) {
-                        val (subColor, iconRes, iconTint) = when (status) {
-                            DownloadTask.STATUS_DOWNLOADING -> Triple(accentBlue, R.drawable.ic_pause, accentBlue)
-                            DownloadTask.STATUS_PAUSED -> Triple(statusAmber, R.drawable.ic_play_arrow, statusAmber)
-                            DownloadTask.STATUS_COMPLETED -> Triple(statusGreen, R.drawable.ic_check, statusGreen)
-                            DownloadTask.STATUS_FAILED -> Triple(statusRed, R.drawable.ic_refresh, statusRed)
-                            else -> Triple(textMuted, R.drawable.ic_download, accentBlue)
-                        }
-                        tvSub.setTextColor(subColor)
-                        ivAction.setImageResource(iconRes)
-                        ivAction.setColorFilter(iconTint)
-                    }
-                } else {
-                    val chip = w.chipView ?: continue
-                    val nextText = when (status) {
-                        DownloadTask.STATUS_DOWNLOADING -> when {
-                            pct >= 0 -> "${w.label} · $pct%"
-                            downloaded > 0L -> "${w.label} · ${DownloadTaskStore.formatBytes(downloaded)}"
-                            else -> "${w.label} · 下载中"
-                        }
-                        DownloadTask.STATUS_PAUSED -> if (pct >= 0) "${w.label} · 已暂停 $pct%" else "${w.label} · 已暂停"
-                        DownloadTask.STATUS_COMPLETED -> if (w.isApk) "${w.label} · 安装" else "${w.label} · 已下载"
-                        DownloadTask.STATUS_FAILED -> "${w.label} · 重试"
-                        else -> w.label
-                    }
-                    if (w.lastRenderedText != nextText) {
-                        w.lastRenderedText = nextText
-                        chip.text = nextText
-                    }
-                    if (styleChanged) {
-                        val (iconRes, tintColor) = when (status) {
-                            DownloadTask.STATUS_DOWNLOADING -> R.drawable.ic_pause to accentBlue
-                            DownloadTask.STATUS_PAUSED -> R.drawable.ic_play_arrow to statusAmber
-                            DownloadTask.STATUS_COMPLETED -> R.drawable.ic_check to statusGreen
-                            DownloadTask.STATUS_FAILED -> R.drawable.ic_refresh to statusRed
-                            else -> R.drawable.ic_download to accentBlue
-                        }
-                        chip.setTextColor(tintColor)
-                        val iconDrawable = ContextCompat.getDrawable(ctx, iconRes)?.mutate()?.apply {
-                            setTint(tintColor)
-                            setBounds(0, 0, chipIconPx, chipIconPx)
-                        }
-                        chip.setCompoundDrawables(iconDrawable, null, null, null)
-                    }
-                }
-            }
-        }
+        private var boundFileCardsVersion: Long = -1L
+        private var fileCardsBindSeq: Long = 0L
+        private var boundCardRefs: List<ChatFileExtractor.FileRef> = emptyList()
+        private var boundMessageImagePaths: List<String> = emptyList()
 
         private fun bindThinking(
             item: AgyChatItem,
@@ -7080,14 +7332,17 @@ class ChatMessageAdapter(
             hostTag: HostTag,
             expandedSet: MutableSet<String>,
             canQuote: Boolean,
-            onDownloadFile: (String) -> Unit,
-            onFileLongPress: (String, String) -> Unit,
+            onDownloadFile: (String, Long?) -> Unit,
             onPreviewImage: (String, List<String>) -> Unit,
             onOpenUrl: (String) -> Unit,
             onCopyText: (String) -> Unit,
             onFreeSelectText: (String, String, Long, String, Boolean) -> Unit,
             onQuoteItem: (AgyChatItem) -> Unit,
-            onShareReply: (AgyChatItem) -> Unit
+            onShareReply: (AgyChatItem) -> Unit,
+            inlineAudioPlayer: ChatInlineAudioPlayer,
+            onSaveAudioFile: (String, String) -> Unit,
+            fileCardsVersion: Long = 0L,
+            onFileCardBound: () -> Unit = {}
         ) {
             bindThinking(item, expandedSet, onCopyText)
             b.tvAssistantTime.text = UiFormatHelper.parseIsoUtcMillis(item.createdAt)
@@ -7103,53 +7358,79 @@ class ChatMessageAdapter(
             b.btnShareReply.setOnClickListener { onShareReply(item) }
 
             val contentKey = "${hostTag.hostId}:${item.id}:${item.content.length}:${item.content.hashCode()}"
-            if (contentKey == boundContentKey) {
-                refreshFileDownloadStates(DownloadTaskStore.snapshotByRemotePathForHost(hostTag.hostId))
+            val contentChanged = contentKey != boundContentKey
+            if (!contentChanged && (boundCardRefs.isEmpty() || boundFileCardsVersion == fileCardsVersion)) {
                 return
             }
-            boundContentKey = contentKey
-            boundFileWidgets.clear()
 
             val ctx = b.root.context
             val dp = ctx.resources.displayMetrics.density
-            val fileRefs = ChatFileExtractor.extract(item.content)
-            val messageImagePaths = fileRefs
-                .filter { CodeHighlighter.isImage(it.label) || CodeHighlighter.isImage(it.remotePath) }
-                .map { it.remotePath }
-                .distinct()
-            fun normalizePathKey(raw: String): String {
-                var s = raw.trim().substringBefore('#')
-                if (s.startsWith("file://", ignoreCase = true)) {
-                    s = s.substring(7)
-                    s = runCatching { URLDecoder.decode(s, "UTF-8") }.getOrDefault(s)
-                    if (s.length >= 3 && s[0] == '/' && s[2] == ':') {
-                        s = s.substring(1)
-                    }
-                }
-                return s.replace('\\', '/')
+            val itemCreatedAtMs = UiFormatHelper.parseIsoUtcMillis(item.createdAt)
+            val cardRefs: List<ChatFileExtractor.FileRef>
+            val chipRefs: List<ChatFileExtractor.FileRef>
+            val messageImagePaths: List<String>
+
+            if (contentChanged) {
+                boundContentKey = contentKey
+                val fileRefs = ChatFileExtractor.extract(item.content)
+                cardRefs = fileRefs.filter { it.tier == 0 }
+                chipRefs = fileRefs.filter { it.tier > 0 }
+                messageImagePaths = fileRefs
+                    .filter { CodeHighlighter.isImage(it.label) || CodeHighlighter.isImage(it.remotePath) }
+                    .map { it.remotePath }
+                    .distinct()
+                boundCardRefs = cardRefs
+                boundMessageImagePaths = messageImagePaths
+            } else {
+                cardRefs = boundCardRefs
+                chipRefs = emptyList()
+                messageImagePaths = boundMessageImagePaths
             }
-            val scopedOpenUrl: (String) -> Unit = { url ->
-                if (messageImagePaths.size > 1) {
-                    val trimmed = url.trim()
-                    val key = normalizePathKey(trimmed)
-                    val matched = messageImagePaths.firstOrNull { path ->
-                        path == trimmed || normalizePathKey(path).equals(key, ignoreCase = true)
+
+            val onRefClick: (ChatFileExtractor.FileRef) -> Unit = { ref ->
+                if (messageImagePaths.size > 1 &&
+                    (CodeHighlighter.isImage(ref.label) || CodeHighlighter.isImage(ref.remotePath))
+                ) {
+                    onPreviewImage(ref.remotePath, messageImagePaths)
+                } else {
+                    onDownloadFile(ref.remotePath, itemCreatedAtMs)
+                }
+            }
+
+            if (contentChanged) {
+                fun normalizePathKey(raw: String): String {
+                    var s = raw.trim().substringBefore('#')
+                    if (s.startsWith("file://", ignoreCase = true)) {
+                        s = s.substring(7)
+                        s = runCatching { URLDecoder.decode(s, "UTF-8") }.getOrDefault(s)
+                        if (s.length >= 3 && s[0] == '/' && s[2] == ':') {
+                            s = s.substring(1)
+                        }
                     }
-                    if (matched != null) {
-                        onPreviewImage(matched, messageImagePaths)
+                    return s.replace('\\', '/')
+                }
+                val scopedOpenUrl: (String) -> Unit = { url ->
+                    if (messageImagePaths.size > 1) {
+                        val trimmed = url.trim()
+                        val key = normalizePathKey(trimmed)
+                        val matched = messageImagePaths.firstOrNull { path ->
+                            path == trimmed || normalizePathKey(path).equals(key, ignoreCase = true)
+                        }
+                        if (matched != null) {
+                            onPreviewImage(matched, messageImagePaths)
+                        } else {
+                            onOpenUrl(url)
+                        }
                     } else {
                         onOpenUrl(url)
                     }
-                } else {
-                    onOpenUrl(url)
                 }
-            }
-            val segments = MarkdownRichSegmenter.splitSegments(item.content)
-            b.llAssistantBlocks.removeAllViews()
-            b.scrollCodeChips.visibility = View.GONE
+                val segments = MarkdownRichSegmenter.splitSegments(item.content)
+                b.llAssistantBlocks.removeAllViews()
+                b.scrollCodeChips.visibility = View.GONE
 
-            if (segments.size == 1 && segments[0] is MarkdownRichSegmenter.Segment.Prose) {
-                b.llAssistantBlocks.visibility = View.GONE
+                if (segments.size == 1 && segments[0] is MarkdownRichSegmenter.Segment.Prose) {
+                    b.llAssistantBlocks.visibility = View.GONE
                 b.tvAssistantContent.visibility = View.VISIBLE
                 b.tvAssistantContent.highlightColor = ContextCompat.getColor(ctx, R.color.text_highlight)
                 markwon.setMarkdown(b.tvAssistantContent, item.content)
@@ -7294,67 +7575,289 @@ class ChatMessageAdapter(
                     }
                 }
             }
-
-            val cardRefs = fileRefs.filter { it.tier == 0 }
-            val chipRefs = fileRefs.filter { it.tier > 0 }
-            val tasksByPath = DownloadTaskStore.snapshotByRemotePathForHost(hostTag.hostId)
-            val cardBaseBg = ContextCompat.getColor(ctx, R.color.bg_card_tool)
-            val chipBaseBg = ContextCompat.getColor(ctx, R.color.bg_input)
-            val borderSubtle = ContextCompat.getColor(ctx, R.color.border_subtle)
-            val accentBlue = ContextCompat.getColor(ctx, R.color.accent_blue)
-            val statusAmber = ContextCompat.getColor(ctx, R.color.status_amber)
-            val statusGreen = ContextCompat.getColor(ctx, R.color.status_green)
-            val statusRed = ContextCompat.getColor(ctx, R.color.status_red)
-
-            val onRefClick: (ChatFileExtractor.FileRef) -> Unit = { ref ->
-                val existingTask = DownloadTaskStore.findLatestForRemotePath(hostTag.hostId, ref.remotePath)
-                if (existingTask != null) {
-                    onDownloadFile(ref.remotePath)
-                } else if (messageImagePaths.size > 1 &&
-                    (CodeHighlighter.isImage(ref.label) || CodeHighlighter.isImage(ref.remotePath))
-                ) {
-                    onPreviewImage(ref.remotePath, messageImagePaths)
-                } else {
-                    onDownloadFile(ref.remotePath)
-                }
             }
+
+            boundFileCardsVersion = fileCardsVersion
+            val expectedCardSeq = ++fileCardsBindSeq
 
             b.llFileCards.removeAllViews()
             if (cardRefs.isEmpty()) {
                 b.llFileCards.visibility = View.GONE
             } else {
+                onFileCardBound()
                 b.llFileCards.visibility = View.VISIBLE
                 val app = AgyChatApp.instance
                 for ((cardIdx, ref) in cardRefs.withIndex()) {
-                    val badgeStyle = UiFormatHelper.fileBadgeStyle(ref.label)
-                    val canPreview = CodeHighlighter.isPreviewableText(ref.label) || CodeHighlighter.isImage(ref.label)
-                    val actionHint = if (canPreview) "点击预览或下载" else "点击下载"
-                    val cardBgDrawable = InlineDownloadProgressDrawable(
-                        baseBgColor = cardBaseBg,
-                        defaultBorderColor = borderSubtle,
-                        cornerRadiusPx = 12f * dp,
-                        strokeWidthPx = 1f * dp,
-                        accentBlue = accentBlue,
-                        statusAmber = statusAmber,
-                        statusGreen = statusGreen,
-                        statusRed = statusRed,
-                        bottomBarHeightPx = 2.5f * dp
-                    )
+                    val isAudioFile = CodeHighlighter.isAudio(ref.label)
+                    if (isAudioFile) {
+                        val audioKey = ChatInlineAudioPlayer.buildKey(hostTag.hostId, ref.remotePath)
+                        val cachedSize = app.api.getCachedFileSize(hostTag.hostId, ref.remotePath)
+                        val defaultSub = when {
+                            cachedSize != null && cachedSize > 0L -> "${DownloadTaskStore.formatBytes(cachedSize)} · 点击原地播放"
+                            cachedSize != null || hostTag.hostId.isBlank() -> "点击原地播放"
+                            else -> "获取大小中... · 点击原地播放"
+                        }
 
+                        val card = LinearLayout(ctx).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = android.view.Gravity.CENTER_VERTICAL
+                            setBackgroundResource(R.drawable.bg_tool_card)
+                            setPadding((10 * dp).toInt(), (9 * dp).toInt(), (10 * dp).toInt(), (9 * dp).toInt())
+                            isClickable = true
+                            isFocusable = true
+                            setOnClickListener { inlineAudioPlayer.toggle(ref.remotePath, ref.label) }
+                        }
+
+                        val btnPlay = TextView(ctx).apply {
+                            text = "▶"
+                            textSize = 13f
+                            setTypeface(typeface, android.graphics.Typeface.BOLD)
+                            setTextColor(android.graphics.Color.WHITE)
+                            gravity = android.view.Gravity.CENTER
+                            background = android.graphics.drawable.GradientDrawable().apply {
+                                shape = android.graphics.drawable.GradientDrawable.OVAL
+                                setColor(ContextCompat.getColor(ctx, R.color.accent_blue))
+                            }
+                        }
+                        card.addView(
+                            btnPlay,
+                            LinearLayout.LayoutParams((36 * dp).toInt(), (36 * dp).toInt()).apply {
+                                marginEnd = (10 * dp).toInt()
+                            }
+                        )
+
+                        val infoCol = LinearLayout(ctx).apply {
+                            orientation = LinearLayout.VERTICAL
+                        }
+                        val tvName = TextView(ctx).apply {
+                            text = ref.label
+                            textSize = 13.5f
+                            setTypeface(typeface, android.graphics.Typeface.BOLD)
+                            setTextColor(ContextCompat.getColor(ctx, R.color.text_primary))
+                            maxLines = 1
+                            ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+                        }
+                        val pbAudio = ProgressBar(ctx, null, android.R.attr.progressBarStyleHorizontal).apply {
+                            max = 100
+                            progress = 0
+                            visibility = View.GONE
+                            progressDrawable.setTint(ContextCompat.getColor(ctx, R.color.status_green))
+                        }
+                        val tvSub = TextView(ctx).apply {
+                            text = defaultSub
+                            textSize = 11.5f
+                            setTextColor(ContextCompat.getColor(ctx, R.color.text_muted))
+                            maxLines = 1
+                            ellipsize = android.text.TextUtils.TruncateAt.END
+                            setPadding(0, (2 * dp).toInt(), 0, 0)
+                            tag = "${hostTag.hostId}|${ref.remotePath}"
+                        }
+                        infoCol.addView(tvName)
+                        infoCol.addView(
+                            pbAudio,
+                            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (3 * dp).toInt()).apply {
+                                topMargin = (5 * dp).toInt()
+                                bottomMargin = (2 * dp).toInt()
+                            }
+                        )
+                        infoCol.addView(tvSub)
+                        card.addView(infoCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+                        val ivSave = ImageView(ctx).apply {
+                            setImageResource(R.drawable.ic_download)
+                            setColorFilter(ContextCompat.getColor(ctx, R.color.text_secondary))
+                            setBackgroundResource(R.drawable.bg_pill)
+                            setPadding((7 * dp).toInt(), (7 * dp).toInt(), (7 * dp).toInt(), (7 * dp).toInt())
+                            contentDescription = "保存音频"
+                            setOnClickListener { onSaveAudioFile(ref.remotePath, ref.label) }
+                        }
+                        card.addView(
+                            ivSave,
+                            LinearLayout.LayoutParams((32 * dp).toInt(), (32 * dp).toInt()).apply {
+                                marginStart = (8 * dp).toInt()
+                            }
+                        )
+
+                        val audioRefs = InlineAudioCardRefs(audioKey, btnPlay, tvSub, pbAudio, defaultSub)
+                        card.tag = audioRefs
+                        applyInlineAudioCardState(audioRefs, inlineAudioPlayer.state.value, ctx)
+
+                        b.llFileCards.addView(
+                            card,
+                            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                if (cardIdx > 0) topMargin = (6 * dp).toInt()
+                            }
+                        )
+
+                        if (cachedSize == null && hostTag.hostId.isNotBlank()) {
+                            val expectedTag = "${hostTag.hostId}|${ref.remotePath}"
+                            val expectedKey = contentKey
+                            scope.launch {
+                                val bytes = withContext(Dispatchers.IO) {
+                                    app.api.fetchFileSize(ref.remotePath, hostTag)
+                                }
+                                if (boundContentKey == expectedKey &&
+                                    fileCardsBindSeq == expectedCardSeq &&
+                                    card.parent === b.llFileCards &&
+                                    tvSub.tag == expectedTag &&
+                                    app.currentHostEpoch() == hostTag.epoch
+                                ) {
+                                    audioRefs.defaultSubText = if (bytes > 0L) {
+                                        "${DownloadTaskStore.formatBytes(bytes)} · 点击原地播放"
+                                    } else {
+                                        "点击原地播放"
+                                    }
+                                    applyInlineAudioCardState(audioRefs, inlineAudioPlayer.state.value, ctx)
+                                }
+                            }
+                        }
+                        continue
+                    }
+
+                    val badgeStyle = UiFormatHelper.fileBadgeStyle(ref.label)
+                    val isAudioOrVideo = CodeHighlighter.isAudio(ref.label) || CodeHighlighter.isVideo(ref.label)
+                    val canPreview = CodeHighlighter.isInAppPreviewable(ref.label)
+                    val isApk = ref.label.endsWith(".apk", ignoreCase = true)
+                    val existingTask = DownloadTaskStore.peekLatestHostFileTask(hostTag.hostId, ref.remotePath)
+                    val isDownloading = existingTask?.status == DownloadTask.STATUS_DOWNLOADING
+                    val isPaused = existingTask?.status == DownloadTask.STATUS_PAUSED && existingTask.downloadedBytes > 0L
+                    val isCompletedTask = existingTask?.status == DownloadTask.STATUS_COMPLETED
+                    val minFreshAt = itemCreatedAtMs ?: 0L
+                    val cachedMeta = app.api.getCachedFileMeta(hostTag.hostId, ref.remotePath, minFreshAtMs = minFreshAt)
+                    val cachedSize = cachedMeta?.bytes
+                    var isStaleUpdate = isCompletedTask && existingTask != null &&
+                        DownloadTaskStore.isCompletedTaskStale(existingTask, cachedMeta, itemCreatedAtMs)
+                    var isDownloaded = isCompletedTask && !isStaleUpdate
+
+                    val taskDownloadedBytes = (existingTask?.downloadedBytes ?: 0L).coerceAtLeast(0L)
+                    val taskTotalBytes = when {
+                        (existingTask?.totalBytes ?: -1L) > 0L -> existingTask!!.totalBytes
+                        cachedSize != null && cachedSize > 0L -> cachedSize
+                        else -> -1L
+                    }
+                    val taskProgressFraction = if (taskTotalBytes > 0L) {
+                        (taskDownloadedBytes.toFloat() / taskTotalBytes.toFloat()).coerceIn(0f, 1f)
+                    } else 0f
+                    val taskProgressPct = if (taskTotalBytes > 0L) {
+                        ((taskDownloadedBytes * 100L) / taskTotalBytes).toInt().coerceIn(0, 100)
+                    } else -1
+
+                    fun buildDownloadSubtext(
+                        downloadedBytes: Long = taskDownloadedBytes,
+                        totalOverride: Long = taskTotalBytes,
+                        speedBps: Long = (existingTask?.speedBps ?: 0L).coerceAtLeast(0L)
+                    ): String {
+                        val dl = downloadedBytes.coerceAtLeast(0L)
+                        val spd = speedBps.coerceAtLeast(0L)
+                        return if (isPaused) {
+                            when {
+                                totalOverride > 0L ->
+                                    "已暂停 · ${DownloadTaskStore.formatBytes(dl)} / ${DownloadTaskStore.formatBytes(totalOverride)}"
+                                dl > 0L ->
+                                    "已暂停 · ${DownloadTaskStore.formatBytes(dl)}"
+                                else -> "已暂停 · 点击继续"
+                            }
+                        } else {
+                            buildString {
+                                when {
+                                    totalOverride > 0L -> {
+                                        append(DownloadTaskStore.formatBytes(dl))
+                                        append(" / ")
+                                        append(DownloadTaskStore.formatBytes(totalOverride))
+                                        if (spd > 0L) {
+                                            append(" · ")
+                                            append(DownloadTaskStore.formatBytes(spd))
+                                            append("/s")
+                                        } else if (dl == 0L) {
+                                            append(" · 连接中")
+                                        }
+                                    }
+                                    dl > 0L -> {
+                                        append("已下载 ")
+                                        append(DownloadTaskStore.formatBytes(dl))
+                                        if (spd > 0L) {
+                                            append(" · ")
+                                            append(DownloadTaskStore.formatBytes(spd))
+                                            append("/s")
+                                        }
+                                    }
+                                    else -> append("正在连接...")
+                                }
+                            }
+                        }
+                    }
+
+                    fun buildActionHint(downloaded: Boolean, stale: Boolean): String = when {
+                        isDownloading || isPaused -> buildDownloadSubtext()
+                        stale -> "文件已更新，点击下载"
+                        downloaded && isApk -> "已下载 · 点击安装"
+                        downloaded -> "已下载 · 点击打开"
+                        isAudioOrVideo -> "点击播放或下载"
+                        canPreview -> "点击预览或下载"
+                        else -> "点击下载"
+                    }
+                    val actionHint = buildActionHint(isDownloaded, isStaleUpdate)
+
+                    val isNight = (ctx.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                        Configuration.UI_MODE_NIGHT_YES
+                    val pausedTextColor = if (isNight) {
+                        ContextCompat.getColor(ctx, R.color.status_amber)
+                    } else {
+                        Color.parseColor("#B45309")
+                    }
+
+                    var cardProgressDrawable: RoundedProgressCardDrawable? = null
                     val card = LinearLayout(ctx).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = android.view.Gravity.CENTER_VERTICAL
-                        background = cardBgDrawable
+                        if (isDownloading || isPaused) {
+                            val baseColor = ContextCompat.getColor(ctx, R.color.bg_card_tool)
+                            val borderBase = ContextCompat.getColor(ctx, R.color.border_subtle)
+                            val toneColor = ContextCompat.getColor(
+                                ctx,
+                                if (isPaused) R.color.status_amber else R.color.accent_blue
+                            )
+                            val fillAlpha = when {
+                                isPaused && isNight -> 52
+                                isPaused -> 46
+                                isNight -> 58
+                                else -> 46
+                            }
+                            val strokeAlpha = if (isNight) 96 else 80
+                            val fillColor = ColorUtils.compositeColors(
+                                ColorUtils.setAlphaComponent(toneColor, fillAlpha),
+                                baseColor
+                            )
+                            val strokeColor = ColorUtils.compositeColors(
+                                ColorUtils.setAlphaComponent(toneColor, strokeAlpha),
+                                borderBase
+                            )
+                            val drawable = RoundedProgressCardDrawable(
+                                baseColor = baseColor,
+                                fillColor = fillColor,
+                                strokeColor = strokeColor,
+                                cornerRadiusPx = 12f * dp,
+                                strokeWidthPx = 1f * dp,
+                                initialProgress = taskProgressFraction
+                            )
+                            cardProgressDrawable = drawable
+                            val rippleColor = ColorUtils.setAlphaComponent(toneColor, if (isNight) 44 else 32)
+                            val rippleMask = GradientDrawable().apply {
+                                shape = GradientDrawable.RECTANGLE
+                                cornerRadius = 12f * dp
+                                setColor(Color.WHITE)
+                            }
+                            background = RippleDrawable(ColorStateList.valueOf(rippleColor), drawable, rippleMask)
+                        } else {
+                            setBackgroundResource(R.drawable.bg_tool_card)
+                        }
                         setPadding((10 * dp).toInt(), (9 * dp).toInt(), (10 * dp).toInt(), (9 * dp).toInt())
                         isClickable = true
                         isFocusable = true
                         setOnClickListener { onRefClick(ref) }
-                        setOnLongClickListener {
-                            onFileLongPress(ref.remotePath, ref.label)
-                            true
-                        }
                     }
 
+                    val iconBox = FrameLayout(ctx)
                     val tvExt = TextView(ctx).apply {
                         text = badgeStyle.label
                         textSize = 10f
@@ -7367,8 +7870,14 @@ class ChatMessageAdapter(
                             setColor(badgeStyle.bgColor)
                         }
                     }
+                    val ivApkIcon = ImageView(ctx).apply {
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                        visibility = View.GONE
+                    }
+                    iconBox.addView(tvExt, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+                    iconBox.addView(ivApkIcon, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
                     card.addView(
-                        tvExt,
+                        iconBox,
                         LinearLayout.LayoutParams((36 * dp).toInt(), (36 * dp).toInt()).apply {
                             marginEnd = (10 * dp).toInt()
                         }
@@ -7385,37 +7894,218 @@ class ChatMessageAdapter(
                         maxLines = 1
                         ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
                     }
-                    val cachedSize = app.api.getCachedFileSize(hostTag.hostId, ref.remotePath)
-                    val initialSubText = when {
-                        cachedSize != null && cachedSize > 0L -> "${DownloadTaskStore.formatBytes(cachedSize)} · $actionHint"
-                        cachedSize != null || hostTag.hostId.isBlank() -> actionHint
-                        else -> "获取大小中... · $actionHint"
-                    }
                     val tvSub = TextView(ctx).apply {
-                        text = initialSubText
+                        text = when {
+                            isDownloading || isPaused -> actionHint
+                            cachedSize != null && cachedSize > 0L -> "${DownloadTaskStore.formatBytes(cachedSize)} · $actionHint"
+                            isDownloaded && (existingTask?.totalBytes ?: -1L) > 0L ->
+                                "${DownloadTaskStore.formatBytes(existingTask!!.totalBytes)} · $actionHint"
+                            cachedSize != null || hostTag.hostId.isBlank() -> actionHint
+                            else -> "获取大小中... · $actionHint"
+                        }
                         textSize = 11.5f
-                        setTextColor(ContextCompat.getColor(ctx, R.color.text_muted))
+                        setTextColor(
+                            when {
+                                isPaused -> pausedTextColor
+                                isDownloading -> ContextCompat.getColor(ctx, R.color.text_secondary)
+                                isStaleUpdate -> ContextCompat.getColor(ctx, R.color.status_amber)
+                                isDownloaded -> ContextCompat.getColor(ctx, R.color.status_green)
+                                else -> ContextCompat.getColor(ctx, R.color.text_muted)
+                            }
+                        )
+                        if (isDownloading || isPaused) {
+                            fontFeatureSettings = "tnum"
+                        }
                         maxLines = 1
                         ellipsize = android.text.TextUtils.TruncateAt.END
                         setPadding(0, (2 * dp).toInt(), 0, 0)
                         tag = "${hostTag.hostId}|${ref.remotePath}"
                     }
+                    val tvApkPkg = TextView(ctx).apply {
+                        textSize = 10.5f
+                        setTextColor(ContextCompat.getColor(ctx, R.color.text_muted))
+                        maxLines = 1
+                        ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+                        visibility = View.GONE
+                    }
                     infoCol.addView(tvName)
                     infoCol.addView(tvSub)
+                    infoCol.addView(tvApkPkg)
                     card.addView(infoCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
-                    val ivAction = ImageView(ctx).apply {
-                        setImageResource(R.drawable.ic_download)
-                        setColorFilter(accentBlue)
-                        setBackgroundResource(R.drawable.bg_pill)
-                        setPadding((7 * dp).toInt(), (7 * dp).toInt(), (7 * dp).toInt(), (7 * dp).toInt())
-                    }
-                    card.addView(
-                        ivAction,
-                        LinearLayout.LayoutParams((32 * dp).toInt(), (32 * dp).toInt()).apply {
-                            marginStart = (8 * dp).toInt()
+                    var apkInspected = false
+                    fun applyApkInspectToCard(info: ApkInspectResult) {
+                        if (!info.valid || isStaleUpdate) return
+                        apkInspected = true
+                        info.iconBitmap?.let { bmp ->
+                            if (!bmp.isRecycled) {
+                                ivApkIcon.setImageBitmap(bmp)
+                                ivApkIcon.visibility = View.VISIBLE
+                                tvExt.visibility = View.GONE
+                            }
                         }
-                    )
+                        val label = info.appLabel.ifBlank { ref.label }
+                        tvName.text = "$label · ${info.versionDisplay()}"
+                        val cmpLabel = when (info.comparison) {
+                            ApkInstallComparison.UPGRADE -> "可覆盖升级"
+                            ApkInstallComparison.SAME_VERSION -> "同版本重装"
+                            ApkInstallComparison.DOWNGRADE -> "版本降级"
+                            ApkInstallComparison.SIGNATURE_MISMATCH -> "⚠ 签名不一致"
+                            ApkInstallComparison.NOT_INSTALLED -> "未安装"
+                        }
+                        val sz = if (info.fileSize > 0L) DownloadTaskStore.formatBytes(info.fileSize) else ""
+                        tvSub.text = listOfNotNull(
+                            sz.takeIf { it.isNotEmpty() },
+                            cmpLabel
+                        ).joinToString(" · ")
+                        tvSub.setTextColor(
+                            ContextCompat.getColor(
+                                ctx,
+                                if (info.comparison == ApkInstallComparison.SIGNATURE_MISMATCH) R.color.status_amber else R.color.status_green
+                            )
+                        )
+                        if (info.packageName.isNotBlank()) {
+                            tvApkPkg.text = info.packageName
+                            tvApkPkg.visibility = View.VISIBLE
+                        }
+                    }
+
+                    val triggerApkInspectIfNeeded: () -> Unit = {
+                        if (isDownloaded && isApk && existingTask != null && ApkInspector.isInspectableApkTask(existingTask)) {
+                            val inspectKey = ApkInspector.memoryCacheKey(existingTask)
+                            val cachedApk = ApkInspector.getCached(inspectKey)
+                            if (cachedApk != null) {
+                                applyApkInspectToCard(cachedApk)
+                            } else {
+                                val expectedTag = "${hostTag.hostId}|${ref.remotePath}"
+                                val expectedKey = contentKey
+                                scope.launch {
+                                    val inspected = ApkInspector.inspect(ctx, existingTask)
+                                    if (boundContentKey == expectedKey &&
+                                        fileCardsBindSeq == expectedCardSeq &&
+                                        card.parent === b.llFileCards &&
+                                        tvSub.tag == expectedTag &&
+                                        app.currentHostEpoch() == hostTag.epoch &&
+                                        isDownloaded && !isStaleUpdate
+                                    ) {
+                                        applyApkInspectToCard(inspected)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    val bindDownloadedDirectOpen: (TextView) -> Unit = { btn ->
+                        btn.setOnClickListener {
+                            if (isStaleUpdate || existingTask == null) {
+                                onRefClick(ref)
+                                return@setOnClickListener
+                            }
+                            // Guard against stale same-path APK before launching installer directly.
+                            val latestMeta = app.api.getCachedFileMeta(hostTag.hostId, ref.remotePath, minFreshAtMs = minFreshAt)
+                            if (latestMeta == null ||
+                                DownloadTaskStore.isCompletedTaskStale(existingTask, latestMeta, itemCreatedAtMs)
+                            ) {
+                                onRefClick(ref)
+                                return@setOnClickListener
+                            }
+                            when (DownloadTaskStore.openDownloadedHostTask(ctx, existingTask)) {
+                                DownloadTaskStore.OpenTaskResult.OPENED -> Unit
+                                DownloadTaskStore.OpenTaskResult.NEED_INSTALL_PERMISSION -> {
+                                    Toast.makeText(ctx, "请授予「安装未知应用」权限后再次点击安装", Toast.LENGTH_LONG).show()
+                                }
+                                DownloadTaskStore.OpenTaskResult.FILE_MISSING -> {
+                                    Toast.makeText(ctx, "本地文件已被移除，请重新下载", Toast.LENGTH_SHORT).show()
+                                    onRefClick(ref)
+                                }
+                                DownloadTaskStore.OpenTaskResult.FAILED -> {
+                                    Toast.makeText(ctx, "无法直接打开该文件", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        }
+                    }
+
+                    triggerApkInspectIfNeeded()
+
+                    var actionPillView: TextView? = null
+                    if (isDownloaded || isStaleUpdate || isDownloading || isPaused || canPreview) {
+                        val pillLabel = when {
+                            isDownloading -> if (taskProgressPct >= 0) "$taskProgressPct%" else "下载中"
+                            isPaused -> if (taskProgressPct >= 0) "\u25B8 $taskProgressPct%" else "继续"
+                            isStaleUpdate && canPreview -> if (isAudioOrVideo) "播放" else "预览"
+                            isStaleUpdate -> "下载"
+                            isDownloaded && isApk -> "安装"
+                            isDownloaded -> "打开"
+                            isAudioOrVideo -> "播放"
+                            else -> "预览"
+                        }
+                        val pillColor = when {
+                            isPaused -> pausedTextColor
+                            isStaleUpdate -> ContextCompat.getColor(ctx, R.color.status_amber)
+                            isDownloaded -> ContextCompat.getColor(ctx, R.color.status_green)
+                            else -> ContextCompat.getColor(ctx, R.color.accent_blue)
+                        }
+                        val tvAction = TextView(ctx).apply {
+                            text = pillLabel
+                            textSize = 11.5f
+                            setTypeface(typeface, android.graphics.Typeface.BOLD)
+                            setTextColor(pillColor)
+                            if (isDownloading || isPaused) {
+                                val toneColor = ContextCompat.getColor(
+                                    ctx,
+                                    if (isPaused) R.color.status_amber else R.color.accent_blue
+                                )
+                                val surfaceBg = ContextCompat.getColor(
+                                    ctx,
+                                    if (isNight) R.color.bg_root else R.color.bg_surface
+                                )
+                                val pillStroke = ColorUtils.setAlphaComponent(toneColor, if (isNight) 110 else 96)
+                                val pillShape = GradientDrawable().apply {
+                                    shape = GradientDrawable.RECTANGLE
+                                    cornerRadius = 20f * dp
+                                    setColor(surfaceBg)
+                                    setStroke((1 * dp).toInt().coerceAtLeast(1), pillStroke)
+                                }
+                                val pillRipple = ColorUtils.setAlphaComponent(toneColor, if (isNight) 48 else 36)
+                                background = RippleDrawable(ColorStateList.valueOf(pillRipple), pillShape, null)
+                                gravity = android.view.Gravity.CENTER
+                                minWidth = (52 * dp).toInt()
+                                fontFeatureSettings = "tnum"
+                            } else {
+                                setBackgroundResource(R.drawable.bg_pill)
+                            }
+                            setPadding((10 * dp).toInt(), (5 * dp).toInt(), (10 * dp).toInt(), (5 * dp).toInt())
+                            when {
+                                isStaleUpdate || isPaused -> setOnClickListener { onRefClick(ref) }
+                                isDownloaded && existingTask != null && !canPreview -> bindDownloadedDirectOpen(this)
+                                isDownloading -> {
+                                    setOnClickListener {
+                                        ctx.startActivity(Intent(ctx, DownloadManagerActivity::class.java))
+                                    }
+                                }
+                            }
+                        }
+                        actionPillView = tvAction
+                        card.addView(
+                            tvAction,
+                            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                marginStart = (8 * dp).toInt()
+                            }
+                        )
+                    } else {
+                        val ivAction = ImageView(ctx).apply {
+                            setImageResource(R.drawable.ic_download)
+                            setColorFilter(ContextCompat.getColor(ctx, R.color.accent_blue))
+                            setBackgroundResource(R.drawable.bg_pill)
+                            setPadding((7 * dp).toInt(), (7 * dp).toInt(), (7 * dp).toInt(), (7 * dp).toInt())
+                        }
+                        card.addView(
+                            ivAction,
+                            LinearLayout.LayoutParams((32 * dp).toInt(), (32 * dp).toInt()).apply {
+                                marginStart = (8 * dp).toInt()
+                            }
+                        )
+                    }
 
                     b.llFileCards.addView(
                         card,
@@ -7424,40 +8114,100 @@ class ChatMessageAdapter(
                         }
                     )
 
-                    val widget = InlineFileDownloadWidget(
-                        remotePath = ref.remotePath,
-                        normRemotePath = DownloadTaskStore.normalizeRemotePathKey(ref.remotePath),
-                        label = ref.label,
-                        isApk = ref.label.endsWith(".apk", ignoreCase = true) || ref.remotePath.substringBefore('#').endsWith(".apk", ignoreCase = true),
-                        isCard = true,
-                        bgDrawable = cardBgDrawable,
-                        tvSub = tvSub,
-                        ivAction = ivAction,
-                        defaultSubText = initialSubText
-                    )
-                    boundFileWidgets.add(widget)
-
-                    if (cachedSize == null && hostTag.hostId.isNotBlank()) {
+                    if (cachedMeta == null && hostTag.hostId.isNotBlank()) {
                         val expectedTag = "${hostTag.hostId}|${ref.remotePath}"
                         val expectedKey = contentKey
                         scope.launch {
-                            val bytes = withContext(Dispatchers.IO) {
-                                app.api.fetchFileSize(ref.remotePath, hostTag)
+                            val freshMeta = withContext(Dispatchers.IO) {
+                                app.api.fetchFileMeta(ref.remotePath, hostTag, minFreshAtMs = minFreshAt)
                             }
                             if (boundContentKey == expectedKey &&
+                                fileCardsBindSeq == expectedCardSeq &&
+                                card.parent === b.llFileCards &&
                                 tvSub.tag == expectedTag &&
                                 app.currentHostEpoch() == hostTag.epoch
                             ) {
-                                val resolvedDefault = if (bytes > 0L) {
-                                    "${DownloadTaskStore.formatBytes(bytes)} · $actionHint"
-                                } else {
-                                    actionHint
+                                val latestTask = DownloadTaskStore.peekLatestHostFileTask(hostTag.hostId, ref.remotePath)
+                                if (latestTask?.status != existingTask?.status) {
+                                    return@launch
                                 }
-                                widget.defaultSubText = resolvedDefault
-                                if (widget.activeTaskStatus == null) {
-                                    widget.lastRenderSig = "none|$resolvedDefault"
-                                    widget.lastRenderedText = resolvedDefault
-                                    tvSub.text = resolvedDefault
+                                val bytes = freshMeta?.bytes ?: -1L
+                                if (isCompletedTask && existingTask != null &&
+                                    latestTask?.id == existingTask.id &&
+                                    DownloadTaskStore.isCompletedTaskStale(existingTask, freshMeta, itemCreatedAtMs)
+                                ) {
+                                    isStaleUpdate = true
+                                    isDownloaded = false
+                                    apkInspected = false
+                                    ivApkIcon.visibility = View.GONE
+                                    tvExt.visibility = View.VISIBLE
+                                    tvName.text = ref.label
+                                    tvApkPkg.visibility = View.GONE
+                                    val updatedHint = buildActionHint(downloaded = false, stale = true)
+                                    tvSub.text = if (bytes > 0L) {
+                                        "${DownloadTaskStore.formatBytes(bytes)} · $updatedHint"
+                                    } else {
+                                        updatedHint
+                                    }
+                                    tvSub.setTextColor(ContextCompat.getColor(ctx, R.color.status_amber))
+                                    actionPillView?.apply {
+                                        text = if (canPreview) {
+                                            if (isAudioOrVideo) "播放" else "预览"
+                                        } else "下载"
+                                        setTextColor(ContextCompat.getColor(ctx, R.color.status_amber))
+                                        setOnClickListener { onRefClick(ref) }
+                                    }
+                                } else if (isCompletedTask && existingTask != null &&
+                                    latestTask?.id == existingTask.id &&
+                                    isStaleUpdate
+                                ) {
+                                    // HEAD confirmed remote content matches local copy; revert timestamp-fallback stale state.
+                                    isStaleUpdate = false
+                                    isDownloaded = true
+                                    val freshHint = buildActionHint(downloaded = true, stale = false)
+                                    val displayBytes = if (bytes > 0L) bytes else existingTask.totalBytes
+                                    tvSub.text = if (displayBytes > 0L) {
+                                        "${DownloadTaskStore.formatBytes(displayBytes)} · $freshHint"
+                                    } else {
+                                        freshHint
+                                    }
+                                    tvSub.setTextColor(ContextCompat.getColor(ctx, R.color.status_green))
+                                    actionPillView?.apply {
+                                        text = if (isApk) "安装" else "打开"
+                                        setTextColor(ContextCompat.getColor(ctx, R.color.status_green))
+                                        if (!canPreview) {
+                                            bindDownloadedDirectOpen(this)
+                                        } else {
+                                            setOnClickListener { onRefClick(ref) }
+                                        }
+                                    }
+                                    triggerApkInspectIfNeeded()
+                                } else if ((isDownloading || isPaused) && latestTask != null) {
+                                    val liveDl = latestTask.downloadedBytes.coerceAtLeast(0L)
+                                    val liveTotal = when {
+                                        latestTask.totalBytes > 0L -> latestTask.totalBytes
+                                        bytes > 0L -> bytes
+                                        else -> -1L
+                                    }
+                                    val liveSpeed = latestTask.speedBps.coerceAtLeast(0L)
+                                    if (liveTotal > 0L) {
+                                        tvSub.text = buildDownloadSubtext(
+                                            downloadedBytes = liveDl,
+                                            totalOverride = liveTotal,
+                                            speedBps = liveSpeed
+                                        )
+                                        val frac = (liveDl.toFloat() / liveTotal.toFloat()).coerceIn(0f, 1f)
+                                        val pct = ((liveDl * 100L) / liveTotal).toInt().coerceIn(0, 100)
+                                        cardProgressDrawable?.setProgressFraction(frac)
+                                        actionPillView?.text = if (isPaused) "\u25B8 $pct%" else "$pct%"
+                                    }
+                                } else if (!apkInspected && !isDownloading && !isPaused) {
+                                    val hintNow = buildActionHint(isDownloaded, isStaleUpdate)
+                                    tvSub.text = if (bytes > 0L) {
+                                        "${DownloadTaskStore.formatBytes(bytes)} · $hintNow"
+                                    } else {
+                                        hintNow
+                                    }
                                 }
                             }
                         }
@@ -7465,65 +8215,35 @@ class ChatMessageAdapter(
                 }
             }
 
-            b.llFileChips.removeAllViews()
-            if (chipRefs.isEmpty()) {
-                b.scrollFileChips.visibility = View.GONE
-            } else {
-                b.scrollFileChips.visibility = View.VISIBLE
-                for (ref in chipRefs) {
-                    val chipBgDrawable = InlineDownloadProgressDrawable(
-                        baseBgColor = chipBaseBg,
-                        defaultBorderColor = borderSubtle,
-                        cornerRadiusPx = 20f * dp,
-                        strokeWidthPx = 1f * dp,
-                        accentBlue = accentBlue,
-                        statusAmber = statusAmber,
-                        statusGreen = statusGreen,
-                        statusRed = statusRed,
-                        bottomBarHeightPx = 2f * dp
-                    )
-                    val chipIconPx = (15 * dp).toInt()
-                    val chip = TextView(ctx).apply {
-                        text = ref.label
-                        textSize = 12f
-                        setTextColor(accentBlue)
-                        background = chipBgDrawable
-                        val dlIcon = ContextCompat.getDrawable(ctx, R.drawable.ic_download)?.mutate()?.apply {
-                            setTint(accentBlue)
-                            setBounds(0, 0, chipIconPx, chipIconPx)
+            if (contentChanged) {
+                b.llFileChips.removeAllViews()
+                if (chipRefs.isEmpty()) {
+                    b.scrollFileChips.visibility = View.GONE
+                } else {
+                    b.scrollFileChips.visibility = View.VISIBLE
+                    for (ref in chipRefs) {
+                        val chip = TextView(ctx).apply {
+                            text = ref.label
+                            textSize = 12f
+                            setTextColor(ContextCompat.getColor(ctx, R.color.accent_blue))
+                            setBackgroundResource(R.drawable.bg_pill)
+                            setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_download, 0, 0, 0)
+                            compoundDrawablePadding = (5 * dp).toInt()
+                            setPadding((10 * dp).toInt(), (5 * dp).toInt(), (12 * dp).toInt(), (5 * dp).toInt())
+                            isClickable = true
+                            isFocusable = true
+                            setOnClickListener { onRefClick(ref) }
                         }
-                        setCompoundDrawables(dlIcon, null, null, null)
-                        compoundDrawablePadding = (5 * dp).toInt()
-                        setPadding((10 * dp).toInt(), (5 * dp).toInt(), (12 * dp).toInt(), (5 * dp).toInt())
-                        isClickable = true
-                        isFocusable = true
-                        setOnClickListener { onRefClick(ref) }
-                        setOnLongClickListener {
-                            onFileLongPress(ref.remotePath, ref.label)
-                            true
+                        val lp = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply {
+                            marginEnd = (8 * dp).toInt()
                         }
+                        b.llFileChips.addView(chip, lp)
                     }
-                    val lp = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply {
-                        marginEnd = (8 * dp).toInt()
-                    }
-                    b.llFileChips.addView(chip, lp)
-                    boundFileWidgets.add(
-                        InlineFileDownloadWidget(
-                            remotePath = ref.remotePath,
-                            normRemotePath = DownloadTaskStore.normalizeRemotePathKey(ref.remotePath),
-                            label = ref.label,
-                            isApk = ref.label.endsWith(".apk", ignoreCase = true) || ref.remotePath.substringBefore('#').endsWith(".apk", ignoreCase = true),
-                            isCard = false,
-                            bgDrawable = chipBgDrawable,
-                            chipView = chip
-                        )
-                    )
                 }
             }
-            refreshFileDownloadStates(tasksByPath)
         }
     }
 
@@ -7744,6 +8464,93 @@ class ChatMessageAdapter(
             b.llToolFooter.setOnClickListener(toggleClick)
             b.btnToolCollapseBottom.setOnClickListener(toggleClick)
         }
+    }
+
+    private class RoundedProgressCardDrawable(
+        baseColor: Int,
+        fillColor: Int,
+        strokeColor: Int,
+        private val cornerRadiusPx: Float,
+        private val strokeWidthPx: Float,
+        initialProgress: Float
+    ) : Drawable() {
+        private val basePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = baseColor
+        }
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = fillColor
+        }
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = strokeColor
+            strokeWidth = strokeWidthPx
+        }
+        private val rectF = RectF()
+        private val clipPath = Path()
+        private var progressFraction: Float = sanitizeProgress(initialProgress)
+
+        private fun sanitizeProgress(value: Float): Float =
+            if (value.isNaN()) 0f else value.coerceIn(0f, 1f)
+
+        fun setProgressFraction(fraction: Float) {
+            val clamped = sanitizeProgress(fraction)
+            if (clamped != progressFraction) {
+                progressFraction = clamped
+                invalidateSelf()
+            }
+        }
+
+        override fun onBoundsChange(bounds: Rect) {
+            super.onBoundsChange(bounds)
+            val halfStroke = strokeWidthPx / 2f
+            rectF.set(
+                bounds.left + halfStroke,
+                bounds.top + halfStroke,
+                bounds.right - halfStroke,
+                bounds.bottom - halfStroke
+            )
+            clipPath.reset()
+            if (rectF.width() > 0f && rectF.height() > 0f) {
+                clipPath.addRoundRect(rectF, cornerRadiusPx, cornerRadiusPx, Path.Direction.CW)
+            }
+        }
+
+        override fun draw(canvas: Canvas) {
+            if (bounds.isEmpty || rectF.width() <= 0f || rectF.height() <= 0f) return
+            canvas.drawPath(clipPath, basePaint)
+            if (progressFraction > 0f) {
+                val fillRight = rectF.left + rectF.width() * progressFraction
+                val saveCount = canvas.save()
+                try {
+                    canvas.clipPath(clipPath)
+                    canvas.drawRect(rectF.left, rectF.top, fillRight, rectF.bottom, fillPaint)
+                } finally {
+                    canvas.restoreToCount(saveCount)
+                }
+            }
+            if (strokeWidthPx > 0f) {
+                canvas.drawPath(clipPath, strokePaint)
+            }
+        }
+
+        override fun setAlpha(alpha: Int) {
+            basePaint.alpha = alpha
+            fillPaint.alpha = alpha
+            strokePaint.alpha = alpha
+            invalidateSelf()
+        }
+
+        override fun setColorFilter(colorFilter: ColorFilter?) {
+            basePaint.colorFilter = colorFilter
+            fillPaint.colorFilter = colorFilter
+            strokePaint.colorFilter = colorFilter
+            invalidateSelf()
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
     }
 }
 

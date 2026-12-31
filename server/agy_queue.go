@@ -30,6 +30,69 @@ type ServerQueuedPrompt struct {
 	CreatedAt int64  `json:"created_at"` // Unix milliseconds
 }
 
+// QueueStatusItem describes either the currently executing prompt or a pending queued prompt
+// with a concise summary and explicit submission timestamp (never inferred from assistant digests).
+type QueueStatusItem struct {
+	ID           string `json:"id,omitempty"`
+	Position     int    `json:"position,omitempty"`         // 1-based position for pending items
+	Summary      string `json:"summary"`                    // Concise single-line summary
+	SubmittedAt  int64  `json:"submitted_at,omitempty"`     // Unix milliseconds
+	SubmittedISO string `json:"submitted_at_iso,omitempty"` // RFC3339 timestamp
+	DispatchedAt int64  `json:"dispatched_at,omitempty"`    // Unix milliseconds (for in_progress)
+	Source       string `json:"source,omitempty"`           // "queue" | "direct" | "transcript"
+	wtPID        uint32 // internal binding for ClearActiveByPID
+}
+
+// SessionQueueStatus provides authoritative queue + in-progress status alongside the existing 5-state model.
+type SessionQueueStatus struct {
+	RunState          string            `json:"run_state"`
+	StateReason       string            `json:"state_reason,omitempty"`
+	PendingCount      int               `json:"pending_count"`
+	TotalPendingCount int               `json:"total_pending_count,omitempty"`
+	Truncated         bool              `json:"truncated,omitempty"`
+	InProgress        *QueueStatusItem  `json:"in_progress"`
+	PendingItems      []QueueStatusItem `json:"pending_items"`
+}
+
+func summarizeQueuePromptText(raw string, maxRunes int) string {
+	if stripped, ok := stripLeadingVoiceDirective(raw); ok {
+		raw = stripped
+	}
+	s := strings.Join(strings.Fields(strings.TrimSpace(raw)), " ")
+	if s == "" {
+		return ""
+	}
+	if maxRunes <= 0 {
+		maxRunes = 80
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes-1]) + "…"
+}
+
+func formatQueueUnixMsISO(ms int64) string {
+	if ms <= 0 {
+		return ""
+	}
+	return time.UnixMilli(ms).Format(time.RFC3339)
+}
+
+func parseQueueISOMillis(iso string) int64 {
+	s := strings.TrimSpace(iso)
+	if s == "" {
+		return 0
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UnixMilli()
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.UnixMilli()
+	}
+	return 0
+}
+
 type queueDispatchTracker struct {
 	at         time.Time
 	totalItems int
@@ -45,6 +108,7 @@ type agyQueueStore struct {
 	mu          sync.Mutex
 	path        string
 	queues      map[string][]ServerQueuedPrompt
+	active      map[string]QueueStatusItem
 	rev         uint64
 	dispatch    map[string]queueDispatchTracker
 	inFlight    map[string]int
@@ -62,6 +126,7 @@ func newAgyQueueStore(path string) *agyQueueStore {
 	s := &agyQueueStore{
 		path:        path,
 		queues:      make(map[string][]ServerQueuedPrompt),
+		active:      make(map[string]QueueStatusItem),
 		dispatch:    make(map[string]queueDispatchTracker),
 		inFlight:    make(map[string]int),
 		inFlightPID: make(map[uint32]int),
@@ -200,6 +265,12 @@ func (s *agyQueueStore) migratePidToConvLocked(convID string, wtPID uint32) {
 		}
 		s.dispatch[convKey] = existingTr
 		delete(s.dispatch, pidKey)
+	}
+	if act, ok := s.active[pidKey]; ok {
+		if existingAct, exists := s.active[convKey]; !exists || act.DispatchedAt >= existingAct.DispatchedAt {
+			s.active[convKey] = act
+		}
+		delete(s.active, pidKey)
 	}
 	if len(pidItems) == 0 {
 		return
@@ -475,6 +546,180 @@ func (s *agyQueueStore) Clear(convID string, wtPID uint32) {
 	}
 }
 
+// RecordActivePrompt records the prompt just dispatched into a live session (via queue drain,
+// steer, or direct send) so queue status queries report the exact in-progress item and submit
+// timestamp without inferring from assistant task digests.
+func (s *agyQueueStore) RecordActivePrompt(convID string, wtPID uint32, id, text string, submittedAtMs int64, source string) {
+	summary := summarizeQueuePromptText(text, 80)
+	if summary == "" {
+		return
+	}
+	nowMs := time.Now().UnixMilli()
+	if submittedAtMs <= 0 {
+		submittedAtMs = nowMs
+	}
+	if strings.TrimSpace(source) == "" {
+		source = "direct"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.migratePidToConvLocked(convID, wtPID)
+	key := queueSessionKey(convID, wtPID)
+	if key == "" {
+		return
+	}
+	if s.active == nil {
+		s.active = make(map[string]QueueStatusItem)
+	}
+	s.active[key] = QueueStatusItem{
+		ID:           strings.TrimSpace(id),
+		Summary:      summary,
+		SubmittedAt:  submittedAtMs,
+		SubmittedISO: formatQueueUnixMsISO(submittedAtMs),
+		DispatchedAt: nowMs,
+		Source:       source,
+		wtPID:        wtPID,
+	}
+	s.rev++
+}
+
+func (s *agyQueueStore) ClearActivePrompt(convID string, wtPID uint32) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.migratePidToConvLocked(convID, wtPID)
+	key := queueSessionKey(convID, wtPID)
+	changed := false
+	if key != "" {
+		if _, ok := s.active[key]; ok {
+			delete(s.active, key)
+			changed = true
+		}
+	}
+	if wtPID != 0 {
+		for k, act := range s.active {
+			if act.wtPID == wtPID {
+				delete(s.active, k)
+				changed = true
+			}
+		}
+	}
+	if changed {
+		s.rev++
+	}
+}
+
+func (s *agyQueueStore) ClearActiveByPID(wtPID uint32) {
+	if wtPID == 0 {
+		return
+	}
+	s.ClearActivePrompt("", wtPID)
+}
+
+func findLastTranscriptUserPrompt(items []AgyChatItem) *QueueStatusItem {
+	for i := len(items) - 1; i >= 0; i-- {
+		it := items[i]
+		if it.Role != "user" {
+			continue
+		}
+		summary := summarizeQueuePromptText(it.Content, 80)
+		if summary == "" {
+			continue
+		}
+		tsMs := parseQueueISOMillis(it.CreatedAt)
+		iso := strings.TrimSpace(it.CreatedAt)
+		if iso == "" && tsMs > 0 {
+			iso = formatQueueUnixMsISO(tsMs)
+		}
+		return &QueueStatusItem{
+			ID:           fmt.Sprintf("turn:%d", it.Seq),
+			Summary:      summary,
+			SubmittedAt:  tsMs,
+			SubmittedISO: iso,
+			Source:       "transcript",
+		}
+	}
+	return nil
+}
+
+// BuildStatus returns an authoritative snapshot of pending queued items and the currently
+// executing prompt aligned with the existing 5-state model. It NEVER infers queue status
+// from assistant summaries and strictly returns InProgress == nil when idle or error.
+func (s *agyQueueStore) BuildStatus(
+	convID string,
+	wtPID uint32,
+	runState string,
+	stateReason string,
+	transcriptItems []AgyChatItem,
+) SessionQueueStatus {
+	normState := normalizeVoiceFiveState(runState)
+	s.mu.Lock()
+	s.migratePidToConvLocked(convID, wtPID)
+	key := queueSessionKey(convID, wtPID)
+	var rawPending []ServerQueuedPrompt
+	var trackedActive QueueStatusItem
+	hasTrackedActive := false
+	if key != "" {
+		if items := s.queues[key]; len(items) > 0 {
+			rawPending = make([]ServerQueuedPrompt, len(items))
+			copy(rawPending, items)
+		}
+		if act, ok := s.active[key]; ok && act.Summary != "" {
+			trackedActive = act
+			hasTrackedActive = true
+		}
+		if normState == stateIdle && hasTrackedActive {
+			if time.Now().UnixMilli()-trackedActive.DispatchedAt >= queueDispatchCooldown.Milliseconds() {
+				delete(s.active, key)
+				s.rev++
+			}
+		}
+	}
+	s.mu.Unlock()
+
+	pending := make([]QueueStatusItem, 0, len(rawPending))
+	for idx, it := range rawPending {
+		pending = append(pending, QueueStatusItem{
+			ID:           it.ID,
+			Position:     idx + 1,
+			Summary:      summarizeQueuePromptText(it.Text, 80),
+			SubmittedAt:  it.CreatedAt,
+			SubmittedISO: formatQueueUnixMsISO(it.CreatedAt),
+			Source:       "queue",
+		})
+	}
+
+	var inProg *QueueStatusItem
+	if normState == stateRunning || normState == stateNeedsReview || normState == stateWaiting {
+		fromTranscript := findLastTranscriptUserPrompt(transcriptItems)
+		switch {
+		case hasTrackedActive && fromTranscript != nil:
+			// Prefer newer local terminal user turn if transcript timestamp is >=2s after our tracked dispatch.
+			if fromTranscript.SubmittedAt > 0 && trackedActive.DispatchedAt > 0 &&
+				fromTranscript.SubmittedAt-trackedActive.DispatchedAt >= 2000 {
+				inProg = fromTranscript
+			} else {
+				cp := trackedActive
+				inProg = &cp
+			}
+		case hasTrackedActive:
+			cp := trackedActive
+			inProg = &cp
+		case fromTranscript != nil:
+			inProg = fromTranscript
+		}
+	}
+
+	return SessionQueueStatus{
+		RunState:          normState,
+		StateReason:       strings.TrimSpace(stateReason),
+		PendingCount:      len(pending),
+		TotalPendingCount: len(pending),
+		Truncated:         false,
+		InProgress:        inProg,
+		PendingItems:      pending,
+	}
+}
+
 func (s *agyQueueStore) snapshotKeys() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -710,8 +955,12 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 
 		if prov, _ := splitConvID(cid); prov != providerAStudio && isResetConversationCommand(head.Text) {
 			mgr.markTabCleared(bpid)
-		} else if mgr.teams != nil && isValidConvID(cid) {
-			mgr.teams.IngestPromptSignals(cid, "", head.Text, mgr.activeTabsSnapshotForTeam(), time.Now())
+			s.ClearActivePrompt(cid, bpid)
+		} else {
+			if mgr.teams != nil && isValidConvID(cid) {
+				mgr.teams.IngestPromptSignals(cid, "", head.Text, mgr.activeTabsSnapshotForTeam(), time.Now())
+			}
+			s.RecordActivePrompt(cid, bpid, head.ID, head.Text, head.CreatedAt, "queue")
 		}
 		s.mu.Lock()
 		s.dispatch[key] = queueDispatchTracker{
@@ -796,11 +1045,54 @@ func registerAgyQueueRoutes(mux *http.ServeMux, mgr *agyManager, queues *agyQueu
 			}
 			cid, bpid, _ := resolveQueueSession(convID, reqPID, false)
 			items := queues.List(cid, bpid)
+
+			runState := stateIdle
+			stateReason := ""
+			var transcriptItems []AgyChatItem
+			if bpid != 0 {
+				_, _, hookRun := mgr.resolveBindingFast(cid, int(bpid), getCachedTitle)
+				_, hookReason := mgr.hookStateReasonForBinding(bpid, cid)
+				liveTitle := mgr.liveTitle(bpid, getCachedTitle)
+				tState := stateIdle
+				tReason := ""
+				tSeq := 0
+				var tSize int64
+				if isValidConvID(cid) {
+					if parsed, perr := mgr.getParsedTranscript(cid); perr == nil {
+						transcriptItems = parsed.items
+						tState = parsed.runState
+						tReason = parsed.stateReason
+						tSeq = parsed.stateSeq
+						tSize = parsed.size
+					}
+				}
+				rt, rs, wt := 0, 0, 0
+				if mgr.telemetry != nil && isValidConvID(cid) {
+					rt, rs, wt = mgr.telemetry.getActivityCountsWithTimers(cid)
+				}
+				sv := mgr.resolveUnifiedSessionStateWithSize(cid, bpid, tState, tReason, tSeq, tSize, hookRun, hookReason, liveTitle, rt, rs, wt)
+				runState = sv.State
+				stateReason = sv.Reason
+			} else if isValidConvID(cid) {
+				if parsed, perr := mgr.getParsedTranscript(cid); perr == nil {
+					transcriptItems = parsed.items
+					runState = parsed.runState
+					stateReason = parsed.stateReason
+				}
+			}
+			qStatus := queues.BuildStatus(cid, bpid, runState, stateReason, transcriptItems)
+
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"ok":              true,
 				"conversation_id": cid,
 				"bound_pid":       bpid,
 				"queued_prompts":  items,
+				"queue_status":    qStatus,
+				"run_state":       qStatus.RunState,
+				"state_reason":    qStatus.StateReason,
+				"pending_count":   qStatus.PendingCount,
+				"in_progress":     qStatus.InProgress,
+				"pending_items":   qStatus.PendingItems,
 			})
 
 		case http.MethodPost:
@@ -916,8 +1208,16 @@ func registerAgyQueueRoutes(mux *http.ServeMux, mgr *agyManager, queues *agyQueu
 				}
 				if prov, _ := splitConvID(cid); prov != providerAStudio && isResetConversationCommand(promptText) {
 					mgr.markTabCleared(bpid)
-				} else if mgr.teams != nil && isValidConvID(cid) {
-					mgr.teams.IngestPromptSignals(cid, "", promptText, mgr.activeTabsSnapshotForTeam(), time.Now())
+					queues.ClearActivePrompt(cid, bpid)
+				} else {
+					if mgr.teams != nil && isValidConvID(cid) {
+						mgr.teams.IngestPromptSignals(cid, "", promptText, mgr.activeTabsSnapshotForTeam(), time.Now())
+					}
+					subAt := removed.CreatedAt
+					if subAt <= 0 {
+						subAt = time.Now().UnixMilli()
+					}
+					queues.RecordActivePrompt(cid, bpid, removed.ID, promptText, subAt, "queue")
 				}
 				mgr.notify()
 				_ = json.NewEncoder(w).Encode(map[string]any{

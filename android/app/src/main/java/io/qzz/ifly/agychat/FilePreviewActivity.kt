@@ -5,19 +5,33 @@ import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.pdf.PdfRenderer
+import android.media.AudioAttributes
+import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.ParcelFileDescriptor
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.MimeTypeMap
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.MediaController
 import android.widget.ProgressBar
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -73,6 +87,10 @@ class FilePreviewActivity : AppCompatActivity() {
         private const val MAX_GALLERY_PREFETCH_DISTANCE = 1
         private const val MAX_TEXT_PREVIEW_BYTES = 1024 * 1024 // 1 MB cap for smooth mobile rendering
         private const val MAX_IMAGE_PREVIEW_BYTES = 12 * 1024 * 1024 // 12 MB cap for safe image decoding
+        private const val MAX_AUDIO_PREVIEW_BYTES = 50 * 1024 * 1024 // 50 MB cap for audio preview
+        private const val MAX_VIDEO_PREVIEW_BYTES = 80 * 1024 * 1024 // 80 MB cap for video preview
+        private const val MAX_PDF_PREVIEW_BYTES = 40 * 1024 * 1024 // 40 MB cap for PDF preview
+        private const val MAX_PDF_PREVIEW_PAGES = 40
         private const val MAX_SINGLE_IMAGE_EDGE_PX = 2560
         private const val MAX_GALLERY_IMAGE_EDGE_PX = 2048
         private const val MAX_GALLERY_IMAGE_PIXELS = 4_200_000
@@ -134,6 +152,21 @@ class FilePreviewActivity : AppCompatActivity() {
     private var isMarkdownFile: Boolean = false
     private var showMarkdownRendered: Boolean = true
     private var highlightedCache: CharSequence? = null
+
+    // Rich media (audio / video / PDF) preview state
+    private var mediaPreviewTempFile: File? = null
+    private var mediaPreviewByteSize: Long = -1L
+    private var audioPlayer: MediaPlayer? = null
+    private var audioProgressJob: Job? = null
+    private var audioUserSeeking: Boolean = false
+    private var pdfPfd: ParcelFileDescriptor? = null
+    private var pdfRenderer: PdfRenderer? = null
+    private val pdfMutex = Mutex()
+    private val pdfPageBitmaps = Collections.synchronizedMap(object : LinkedHashMap<Int, Bitmap>(6, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Bitmap>?): Boolean {
+            return size > 6
+        }
+    })
 
     // Strictly closed-allowlist image gallery (never scans directories or MediaStore).
     private var galleryItems: List<GalleryItem> = emptyList()
@@ -238,7 +271,7 @@ class FilePreviewActivity : AppCompatActivity() {
                             (trimmed.startsWith("/") && !trimmed.startsWith("//"))
                         ) {
                             val nextName = trimmed.substringBefore('#').substringAfterLast('/').substringAfterLast('\\')
-                            if (CodeHighlighter.isPreviewableText(nextName) || CodeHighlighter.isImage(nextName)) {
+                            if (CodeHighlighter.isInAppPreviewable(nextName)) {
                                 startActivity(Intent(view.context, FilePreviewActivity::class.java).apply {
                                     putExtra(EXTRA_HOST_ID, boundHostId)
                                     putExtra(EXTRA_REMOTE_PATH, trimmed)
@@ -287,7 +320,43 @@ class FilePreviewActivity : AppCompatActivity() {
         }
     }
 
+    override fun onPause() {
+        super.onPause()
+        runCatching {
+            if (audioPlayer?.isPlaying == true) {
+                audioPlayer?.pause()
+                binding.btnAudioPlayPause.text = "播放"
+            }
+        }
+        runCatching {
+            if (binding.videoPreviewView.isPlaying) {
+                binding.videoPreviewView.pause()
+            }
+        }
+    }
+
     override fun onDestroy() {
+        audioProgressJob?.cancel()
+        audioProgressJob = null
+        runCatching {
+            audioPlayer?.let { mp ->
+                if (mp.isPlaying) mp.stop()
+                mp.release()
+            }
+        }
+        audioPlayer = null
+        runCatching {
+            binding.videoPreviewView.setMediaController(null)
+            binding.videoPreviewView.stopPlayback()
+        }
+        val rendererToClose = pdfRenderer
+        val pfdToClose = pdfPfd
+        pdfRenderer = null
+        pdfPfd = null
+        runCatching { binding.rvPdfPages.adapter = null }
+        synchronized(pdfPageBitmaps) {
+            pdfPageBitmaps.clear()
+        }
         galleryLoadJobs.values.forEach { it.cancel() }
         galleryLoadJobs.clear()
         galleryStates.clear()
@@ -296,14 +365,18 @@ class FilePreviewActivity : AppCompatActivity() {
             previewTempFiles.clear()
             copy
         }
-        if (filesToDelete.isNotEmpty()) {
+        AgyChatApp.instance.removeHostSwitchListener(hostSwitchListener)
+        scope.cancel()
+        if (rendererToClose != null || pfdToClose != null || filesToDelete.isNotEmpty()) {
             previewCleanupScope.launch {
+                pdfMutex.withLock {
+                    runCatching { rendererToClose?.close() }
+                    runCatching { pfdToClose?.close() }
+                }
                 filesToDelete.forEach { f -> runCatching { f.delete() } }
             }
         }
-        AgyChatApp.instance.removeHostSwitchListener(hostSwitchListener)
         super.onDestroy()
-        scope.cancel()
     }
 
     private fun extractDisplayNameFromPath(path: String): String {
@@ -795,6 +868,25 @@ class FilePreviewActivity : AppCompatActivity() {
                 val isImg = forceImage ||
                     CodeHighlighter.isImage(fileName) ||
                     localMime.startsWith("image/", ignoreCase = true)
+                val isAudio = !isImg && (CodeHighlighter.isAudio(fileName) ||
+                    localMime.startsWith("audio/", ignoreCase = true))
+                val isVideo = !isImg && !isAudio && (CodeHighlighter.isVideo(fileName) ||
+                    localMime.startsWith("video/", ignoreCase = true))
+                val isPdf = !isImg && !isAudio && !isVideo && (CodeHighlighter.isPdf(fileName) ||
+                    localMime.equals("application/pdf", ignoreCase = true))
+
+                if (isAudio) {
+                    loadAudioPreview()
+                    return@launch
+                }
+                if (isVideo) {
+                    loadVideoPreview()
+                    return@launch
+                }
+                if (isPdf) {
+                    loadPdfPreview()
+                    return@launch
+                }
 
                 if (isImg && localUriStr.isNotBlank()) {
                     val uri = Uri.parse(localUriStr)
@@ -971,6 +1063,336 @@ class FilePreviewActivity : AppCompatActivity() {
             cancelHandle?.dispose()
         }
         return written to truncated
+    }
+
+    private suspend fun downloadSourceToTempFile(maxBytes: Int, suffix: String): TempFileDownloadResult {
+        val tmpDir = File(cacheDir, PREVIEW_TMP_DIR).apply { mkdirs() }
+        val safeSuffix = suffix.filter { it.isLetterOrDigit() }.lowercase(Locale.ROOT).ifBlank { "bin" }
+        val tmpFile = File(tmpDir, "media_${UUID.randomUUID().toString().replace("-", "")}.$safeSuffix")
+        previewTempFiles.add(tmpFile)
+        try {
+            if (localUriStr.isNotBlank()) {
+                val uri = Uri.parse(localUriStr)
+                var written = 0L
+                var truncated = false
+                contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(tmpFile).use { fos ->
+                        val buf = ByteArray(32 * 1024)
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            val remaining = maxBytes.toLong() - written
+                            if (n > remaining) {
+                                if (remaining > 0) {
+                                    fos.write(buf, 0, remaining.toInt())
+                                    written += remaining
+                                }
+                                truncated = true
+                                break
+                            }
+                            fos.write(buf, 0, n)
+                            written += n
+                        }
+                    }
+                } ?: throw IOException("无法读取本地文件")
+                return TempFileDownloadResult(tmpFile, written, truncated)
+            }
+            if (remotePath.isNotBlank()) {
+                val (written, truncated) = FileOutputStream(tmpFile).use { fos ->
+                    downloadRemoteCappedToStream(remotePath, maxBytes, fos)
+                }
+                return TempFileDownloadResult(tmpFile, written, truncated)
+            }
+            throw IOException("未指定文件路径")
+        } catch (t: Throwable) {
+            previewTempFiles.remove(tmpFile)
+            runCatching { tmpFile.delete() }
+            throw t
+        }
+    }
+
+    private fun formatMediaDuration(ms: Int): String {
+        val totalSec = (ms / 1000).coerceAtLeast(0)
+        val min = totalSec / 60
+        val sec = totalSec % 60
+        return String.format(Locale.US, "%02d:%02d", min, sec)
+    }
+
+    private suspend fun loadAudioPreview() {
+        binding.tvLoadingHint.text = "正在加载音频..."
+        val ext = CodeHighlighter.extOf(fileName).ifBlank { "mp3" }
+        val res = withContext(Dispatchers.IO) { downloadSourceToTempFile(MAX_AUDIO_PREVIEW_BYTES, ext) }
+        if (res.truncated) {
+            throw IOException("音频体积超过 50 MB，请点击右上角下载后用系统播放器收听")
+        }
+        mediaPreviewTempFile = res.file
+        mediaPreviewByteSize = res.byteSize
+
+        val preparedMp = withContext(Dispatchers.IO) {
+            var localMp: MediaPlayer? = null
+            try {
+                val mp = MediaPlayer()
+                localMp = mp
+                mp.apply {
+                    setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build()
+                    )
+                    setDataSource(res.file.absolutePath)
+                    prepare()
+                }
+                currentCoroutineContext().ensureActive()
+                mp
+            } catch (t: Throwable) {
+                runCatching { localMp?.release() }
+                throw t
+            }
+        }
+        if (isFinishing || isDestroyed) {
+            runCatching { preparedMp.release() }
+            return
+        }
+        audioPlayer = preparedMp
+        val durationMs = preparedMp.duration.coerceAtLeast(0)
+
+        binding.viewPreviewLoading.visibility = View.GONE
+        binding.btnPreviewCopy.visibility = View.GONE
+        binding.btnToggleMode.visibility = View.GONE
+        binding.audioPreviewContainer.visibility = View.VISIBLE
+        binding.tvAudioFileName.text = fileName
+        binding.tvAudioTotalTime.text = formatMediaDuration(durationMs)
+        binding.tvAudioCurrentTime.text = "00:00"
+        binding.seekAudio.max = durationMs.coerceAtLeast(1)
+        binding.seekAudio.progress = 0
+        binding.tvPreviewMeta.text = "${ext.uppercase(Locale.ROOT)} · ${formatMediaDuration(durationMs)} · ${formatSize(res.byteSize)}"
+
+        preparedMp.setOnCompletionListener {
+            binding.btnAudioPlayPause.text = "重新播放"
+            binding.seekAudio.progress = binding.seekAudio.max
+            binding.tvAudioCurrentTime.text = formatMediaDuration(durationMs)
+        }
+        preparedMp.setOnErrorListener { _, _, _ ->
+            Toast.makeText(this, "音频播放失败，可尝试下载后用系统播放器打开", Toast.LENGTH_SHORT).show()
+            binding.btnAudioPlayPause.text = "播放"
+            true
+        }
+
+        binding.seekAudio.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (fromUser) {
+                    binding.tvAudioCurrentTime.text = formatMediaDuration(progress)
+                }
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {
+                audioUserSeeking = true
+            }
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                audioUserSeeking = false
+                runCatching { audioPlayer?.seekTo(seekBar?.progress ?: 0) }
+            }
+        })
+
+        binding.btnAudioPlayPause.setOnClickListener {
+            val mp = audioPlayer ?: return@setOnClickListener
+            runCatching {
+                if (mp.isPlaying) {
+                    mp.pause()
+                    binding.btnAudioPlayPause.text = "播放"
+                } else {
+                    mp.start()
+                    binding.btnAudioPlayPause.text = "暂停"
+                }
+            }.onFailure {
+                binding.btnAudioPlayPause.text = "播放"
+                Toast.makeText(this, "音频播放器状态异常，请重新打开预览", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        // Auto-start playback for 1-tap audio listening experience
+        preparedMp.start()
+        binding.btnAudioPlayPause.text = "暂停"
+
+        audioProgressJob?.cancel()
+        audioProgressJob = scope.launch {
+            while (isActive) {
+                val mp = audioPlayer ?: break
+                if (!audioUserSeeking && runCatching { mp.isPlaying }.getOrDefault(false)) {
+                    val pos = runCatching { mp.currentPosition }.getOrDefault(0).coerceIn(0, binding.seekAudio.max)
+                    binding.seekAudio.progress = pos
+                    binding.tvAudioCurrentTime.text = formatMediaDuration(pos)
+                }
+                delay(250L)
+            }
+        }
+    }
+
+    private suspend fun loadVideoPreview() {
+        binding.tvLoadingHint.text = "正在加载视频..."
+        val ext = CodeHighlighter.extOf(fileName).ifBlank { "mp4" }
+        val res = withContext(Dispatchers.IO) { downloadSourceToTempFile(MAX_VIDEO_PREVIEW_BYTES, ext) }
+        if (res.truncated) {
+            throw IOException("视频体积超过 80 MB，请点击右上角下载后用系统播放器观看")
+        }
+        mediaPreviewTempFile = res.file
+        mediaPreviewByteSize = res.byteSize
+
+        binding.viewPreviewLoading.visibility = View.GONE
+        binding.btnPreviewCopy.visibility = View.GONE
+        binding.btnToggleMode.visibility = View.GONE
+        binding.videoPreviewContainer.visibility = View.VISIBLE
+        binding.tvPreviewMeta.text = "${ext.uppercase(Locale.ROOT)} · ${formatSize(res.byteSize)}"
+
+        val controller = MediaController(this)
+        controller.setAnchorView(binding.videoPreviewView)
+        binding.videoPreviewView.setMediaController(controller)
+        binding.videoPreviewView.setOnPreparedListener { mp ->
+            val dur = mp.duration.coerceAtLeast(0)
+            val w = mp.videoWidth
+            val h = mp.videoHeight
+            val dim = if (w > 0 && h > 0) "${w}×${h} · " else ""
+            binding.tvPreviewMeta.text = "${ext.uppercase(Locale.ROOT)} · $dim${formatMediaDuration(dur)} · ${formatSize(res.byteSize)}"
+            binding.videoPreviewView.start()
+        }
+        binding.videoPreviewView.setOnErrorListener { _, _, _ ->
+            Toast.makeText(this, "当前视频编码暂不支持内置播放，请点击右上角下载或分享后用系统播放器打开", Toast.LENGTH_LONG).show()
+            true
+        }
+        binding.videoPreviewView.setVideoPath(res.file.absolutePath)
+    }
+
+    private suspend fun loadPdfPreview() {
+        binding.tvLoadingHint.text = "正在加载 PDF 文档..."
+        val res = withContext(Dispatchers.IO) { downloadSourceToTempFile(MAX_PDF_PREVIEW_BYTES, "pdf") }
+        if (res.truncated) {
+            throw IOException("PDF 体积超过 40 MB，请点击右上角下载后使用系统文档应用查看")
+        }
+        mediaPreviewTempFile = res.file
+        mediaPreviewByteSize = res.byteSize
+
+        val (pfd, renderer, totalPages) = withContext(Dispatchers.IO) {
+            var localFd: ParcelFileDescriptor? = null
+            var localRenderer: PdfRenderer? = null
+            try {
+                val fd = ParcelFileDescriptor.open(res.file, ParcelFileDescriptor.MODE_READ_ONLY)
+                localFd = fd
+                val r = PdfRenderer(fd)
+                localRenderer = r
+                val count = r.pageCount
+                currentCoroutineContext().ensureActive()
+                Triple(fd, r, count)
+            } catch (t: Throwable) {
+                runCatching { localRenderer?.close() }
+                runCatching { localFd?.close() }
+                throw t
+            }
+        }
+        if (isFinishing || isDestroyed) {
+            runCatching { renderer.close() }
+            runCatching { pfd.close() }
+            return
+        }
+        pdfPfd = pfd
+        pdfRenderer = renderer
+        val shownPages = totalPages.coerceAtMost(MAX_PDF_PREVIEW_PAGES)
+
+        binding.viewPreviewLoading.visibility = View.GONE
+        binding.btnPreviewCopy.visibility = View.GONE
+        binding.btnToggleMode.visibility = View.GONE
+        binding.pdfPreviewContainer.visibility = View.VISIBLE
+        binding.tvPreviewMeta.text = buildString {
+            append("PDF · 共 $totalPages 页 · ${formatSize(res.byteSize)}")
+            if (totalPages > MAX_PDF_PREVIEW_PAGES) append("（预览前 $MAX_PDF_PREVIEW_PAGES 页）")
+        }
+
+        val targetWidth = resources.displayMetrics.widthPixels.coerceIn(720, 1440)
+        class PdfPageHolder(
+            root: LinearLayout,
+            val img: ImageView,
+            val label: TextView
+        ) : RecyclerView.ViewHolder(root) {
+            var renderJob: Job? = null
+        }
+
+        binding.rvPdfPages.layoutManager = LinearLayoutManager(this)
+        binding.rvPdfPages.adapter = object : RecyclerView.Adapter<PdfPageHolder>() {
+            override fun getItemCount(): Int = shownPages
+            override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): PdfPageHolder {
+                val dp = resources.displayMetrics.density
+                val box = LinearLayout(parent.context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = RecyclerView.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = (12 * dp).toInt() }
+                }
+                val img = ImageView(parent.context).apply {
+                    id = View.generateViewId()
+                    adjustViewBounds = true
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    setBackgroundColor(Color.WHITE)
+                    minimumHeight = (220 * dp).toInt()
+                }
+                val label = TextView(parent.context).apply {
+                    id = View.generateViewId()
+                    gravity = Gravity.CENTER
+                    textSize = 11.5f
+                    setTextColor(ContextCompat.getColor(parent.context, R.color.text_muted))
+                    setPadding(0, (4 * dp).toInt(), 0, 0)
+                }
+                box.addView(img, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                box.addView(label, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                return PdfPageHolder(box, img, label)
+            }
+
+            override fun onBindViewHolder(holder: PdfPageHolder, position: Int) {
+                holder.renderJob?.cancel()
+                holder.renderJob = null
+                holder.label.text = "第 ${position + 1} / $totalPages 页"
+                holder.img.tag = position
+                val cached = synchronized(pdfPageBitmaps) { pdfPageBitmaps[position] }
+                if (cached != null && !cached.isRecycled) {
+                    holder.img.setImageBitmap(cached)
+                    return
+                }
+                holder.img.setImageDrawable(null)
+                holder.renderJob = scope.launch {
+                    val bmp = withContext(Dispatchers.IO) {
+                        pdfMutex.withLock {
+                            if (!isActive) return@withLock null
+                            val hit = synchronized(pdfPageBitmaps) { pdfPageBitmaps[position] }
+                            if (hit != null && !hit.isRecycled) return@withLock hit
+                            val r = pdfRenderer ?: return@withLock null
+                            if (position !in 0 until r.pageCount) return@withLock null
+                            r.openPage(position).use { page ->
+                                if (!isActive) return@withLock null
+                                val scale = targetWidth.toFloat() / page.width.coerceAtLeast(1)
+                                val h = (page.height * scale).toInt().coerceIn(200, 3200)
+                                val b = Bitmap.createBitmap(targetWidth, h, Bitmap.Config.ARGB_8888)
+                                Canvas(b).drawColor(Color.WHITE)
+                                page.render(b, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                b
+                            }
+                        }
+                    }
+                    if (bmp != null && !isFinishing && !isDestroyed) {
+                        synchronized(pdfPageBitmaps) { pdfPageBitmaps[position] = bmp }
+                        if (holder.img.tag == position) {
+                            holder.img.setImageBitmap(bmp)
+                        }
+                    }
+                }
+            }
+
+            override fun onViewRecycled(holder: PdfPageHolder) {
+                holder.renderJob?.cancel()
+                holder.renderJob = null
+                holder.img.setImageDrawable(null)
+                super.onViewRecycled(holder)
+            }
+        }
     }
 
     private suspend fun downloadRemoteImageToTempFile(
@@ -1189,8 +1611,8 @@ class FilePreviewActivity : AppCompatActivity() {
             localUriStr = localUriStr,
             loadedBytes = loadedBytes,
             loadedTruncated = loadedTruncated,
-            tempFile = null,
-            knownByteSize = loadedBytes?.size?.toLong() ?: -1L
+            tempFile = mediaPreviewTempFile,
+            knownByteSize = if (mediaPreviewByteSize >= 0L) mediaPreviewByteSize else (loadedBytes?.size?.toLong() ?: -1L)
         )
     }
 

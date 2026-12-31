@@ -12,8 +12,10 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import io.qzz.ifly.agychat.AgyChatApp
+import io.qzz.ifly.agychat.BuildConfig
 import io.qzz.ifly.agychat.MainActivity
 import io.qzz.ifly.agychat.R
+import io.qzz.ifly.agychat.voice.VoiceSessionService
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -200,6 +202,19 @@ object SessionNotifier {
             SoundEffectManager.onSessionEvent(appCtx, resolvedHostId, sKey, pushedSoundCat)
         }
 
+        // Proactively announce bound session milestones over downlink TTS even when uplink mic is muted.
+        if (BuildConfig.IS_VOICE_BETA && VoiceSessionService.isRunning()) {
+            VoiceSessionService.announceBoundSessionEvent(
+                context = appCtx,
+                hostId = resolvedHostId,
+                wtPid = wtPid,
+                conversationId = conversationId,
+                event = event,
+                title = title,
+                stateReason = stateReason
+            )
+        }
+
         // Suppress notification ONLY if user is actively viewing this exact (hostId, session).
         val viewingSame = synchronized(activeChatLock) {
             resolvedHostId == activeHostId && (
@@ -230,7 +245,8 @@ object SessionNotifier {
 
         val cleanTitle = title.trim().ifBlank { "终端会话 #$wtPid" }
         val cleanReason = stateReason.trim()
-        val hostPrefix = if (resolvedHostName.isNotBlank()) "[$resolvedHostName] " else ""
+        val betaPrefix = if (io.qzz.ifly.agychat.BuildConfig.IS_VOICE_BETA) "[Beta] " else ""
+        val hostPrefix = betaPrefix + if (resolvedHostName.isNotBlank()) "[$resolvedHostName] " else ""
         val (notifTitle, fallbackBody) = when (event) {
             "needs_review" -> {
                 val head = if (cleanReason.isNotEmpty()) "✋ 待确认 · $cleanReason" else "✋ 待确认"

@@ -1734,6 +1734,20 @@ input[type="search"]::-webkit-search-decoration {
   white-space: pre-wrap;
   word-break: break-word;
 }
+.msg-voice-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: inherit;
+  opacity: 0.82;
+  background: rgba(128, 128, 128, 0.18);
+}
 .msg-quote-block {
   display: flex;
   flex-direction: column;
@@ -2550,6 +2564,12 @@ input[type="search"]::-webkit-search-decoration {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.queue-item-time {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
 }
 
 /* Suggest Tray (/ & @) */

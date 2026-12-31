@@ -342,6 +342,10 @@ func buildTitleSummaryPrompt(items []AgyChatItem, currentTitle string) string {
 // compactMessageForTitleSummary strips attachment paths and collapses fenced code blocks
 // (including arbitrary info strings and unclosed streaming fences) using an O(N) line state machine.
 func compactMessageForTitleSummary(raw string, maxRunes int) string {
+	if stripped, ok := stripLeadingVoiceDirective(raw); ok {
+		raw = stripped
+	}
+	raw = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), "🎙️"))
 	if strings.TrimSpace(raw) == "" {
 		return ""
 	}

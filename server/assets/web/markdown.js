@@ -147,10 +147,55 @@ function collapseLongFencedCodeBlocks(text) {
   return out.join('\n');
 }
 
+// Strip leading hidden voice-mode directive protocol block (`[语音模式指令]...[/语音模式指令]`)
+// as well as legacy direct-main voice headers so Web UI only renders the user's spoken words.
+export function stripLeadingVoiceDirective(raw) {
+  const s = String(raw == null ? '' : raw).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const trimmed = s.replace(/^[ \t\n]+/, '');
+  if (trimmed.startsWith('[语音模式指令]')) {
+    const rest = trimmed.slice('[语音模式指令]'.length);
+    const endIdx = rest.indexOf('[/语音模式指令]');
+    if (endIdx >= 0) {
+      return {
+        isVoice: true,
+        text: rest.slice(endIdx + '[/语音模式指令]'.length).replace(/^[ \t\n]+/, '')
+      };
+    }
+  }
+  if (trimmed.startsWith('[语音通话・需求整理模式续接：') || trimmed.startsWith('[语音通话需求整理模式续接：')) {
+    const closeIdx = trimmed.indexOf(']');
+    if (closeIdx >= 0) {
+      return {
+        isVoice: true,
+        text: trimmed.slice(closeIdx + 1).replace(/^[ \t\n]+/, '')
+      };
+    }
+  }
+  if (trimmed.startsWith('[语音通话・需求整理模式 |') || trimmed.startsWith('[语音通话需求整理模式 |')) {
+    const markerIdx = trimmed.indexOf('\n用户语音：');
+    if (markerIdx >= 0) {
+      return {
+        isVoice: true,
+        text: trimmed.slice(markerIdx + '\n用户语音：'.length).replace(/^[ \t\n]+/, '')
+      };
+    }
+  }
+  if (trimmed.startsWith('[语音通话模式进行中：')) {
+    const closeIdx = trimmed.indexOf(']');
+    if (closeIdx >= 0) {
+      return {
+        isVoice: true,
+        text: trimmed.slice(closeIdx + 1).replace(/^[ \t\n]+/, '')
+      };
+    }
+  }
+  return { isVoice: false, text: s };
+}
+
 // Sanitize a message or user selection into a clean, bounded quote excerpt
 // (anti-nesting, base64 cleanup, long fenced code folding, max 10 lines / 600 chars).
 export function sanitizeQuoteExcerpt(raw, isSelection = false) {
-  let s = String(raw == null ? '' : raw).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  let s = stripLeadingVoiceDirective(raw).text;
 
   // Strip nested quote blocks to prevent quote-inside-quote loops.
   const nestedQuoteRe = /\[引用消息[^\]]*\][\s\S]*?\[\/引用消息\]\s*/g;
@@ -243,7 +288,9 @@ export function buildQuotedPrompt(quote, bodyText) {
 // Accepts new ASCII `|` separator, legacy `·`/`•`/`-` separators, and whitespace-only headers
 // (produced when Windows ConPTY / CLI paste layers drop `·` U+00B7).
 export function parseUserMessageMeta(content) {
-  let raw = String(content == null ? '' : content).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const voiceStripped = stripLeadingVoiceDirective(content);
+  const isVoice = voiceStripped.isVoice;
+  let raw = voiceStripped.text;
   let quote = null;
 
   const quoteRe = /^\s*\[引用消息(?:[ \t]*#(\d+))?(?:(?:[ \t]*[·•|\-][ \t]*|[ \t]+)([^\s·•|\-\]][^\r\n\]]*?))?(?:[ \t]*[·•|\-])?[ \t]*\][ \t]*\n([\s\S]*?)\n[ \t]*\[\/引用消息\][ \t]*(?:\n)*/;
@@ -309,6 +356,7 @@ export function parseUserMessageMeta(content) {
   }
 
   return {
+    isVoice,
     quote,
     images,
     localPaths,

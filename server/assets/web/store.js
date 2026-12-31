@@ -583,6 +583,11 @@ export function mergeChatFrame(active, frame) {
   }
   if (frame.total_count !== undefined) active.totalCount = Number(frame.total_count || 0);
   if (Array.isArray(frame.queued_prompts)) active.queuedPrompts = frame.queued_prompts;
+  if (frame.queue_status !== undefined) {
+    active.queueStatus = frame.queue_status || null;
+  } else if (cleared) {
+    active.queueStatus = null;
+  }
   if (frame.draft_text !== undefined) {
     const incomingAt = Number(frame.draft_updated_at || 0);
     if (incomingAt >= (active.draftUpdatedAt || 0) || frame.type === 'snapshot' || cleared || (prevCid && nextCid && prevCid !== nextCid)) {

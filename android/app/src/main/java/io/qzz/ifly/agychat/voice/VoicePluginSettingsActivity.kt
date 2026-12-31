@@ -1,0 +1,1798 @@
+package io.qzz.ifly.agychat.voice
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.res.ColorStateList
+import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
+import android.media.AudioAttributes
+import android.media.MediaPlayer
+import android.os.Bundle
+import android.text.TextUtils
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import android.widget.ImageButton
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import com.google.android.material.bottomsheet.BottomSheetDialog
+import com.google.android.material.button.MaterialButton
+import io.qzz.ifly.agychat.AgyChatApp
+import io.qzz.ifly.agychat.MaxHeightScrollView
+import io.qzz.ifly.agychat.R
+import io.qzz.ifly.agychat.ThemeHelper
+import io.qzz.ifly.agychat.data.VoiceConciergeStatus
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.Locale
+
+/**
+ * Clean, grouped settings page for the on-demand voice plugin.
+ * Strictly uses ThemeHelper bottom sheets (zero native AlertDialog) and adapts to DayNight themes.
+ */
+class VoicePluginSettingsActivity : AppCompatActivity() {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    // Hero status card views
+    private lateinit var heroIconBg: FrameLayout
+    private lateinit var heroIcon: ImageView
+    private lateinit var heroTitle: TextView
+    private lateinit var heroSub: TextView
+    private lateinit var heroBadge: TextView
+    private lateinit var progressContainer: LinearLayout
+    private lateinit var progressLabel: TextView
+    private lateinit var progressBar: ProgressBar
+
+    // Grouped setting value views
+    private lateinit var valAssistantName: TextView
+    private lateinit var valVoiceName: TextView
+    private lateinit var btnPreviewPill: TextView
+    private lateinit var valEouSilence: TextView
+    private lateinit var valBargeIn: TextView
+    private lateinit var valMutedSpeechReminder: TextView
+    private lateinit var valNavFilter: TextView
+    private lateinit var valPerfTrace: TextView
+    private lateinit var valMirrorHost: TextView
+    private lateinit var valEngineMode: TextView
+    private lateinit var valPcRoute: TextView
+    private lateinit var packsContainer: LinearLayout
+    private lateinit var uninstallCard: LinearLayout
+    private lateinit var tvUninstallLabel: TextView
+
+    private var cachedPcStatus: VoiceConciergeStatus? = null
+    private var pcStatusError: String = ""
+    private var pcStatusLoading: Boolean = true
+
+    private enum class PreviewPlaybackState {
+        IDLE,
+        SYNTHESIZING,
+        PLAYING
+    }
+
+    private class VoiceRowViews(
+        val opt: VoiceModelPluginStore.TtsVoiceOption,
+        val row: LinearLayout,
+        val tvTitle: TextView,
+        val tvBadge: TextView
+    )
+
+    private var previewPlayer: MediaPlayer? = null
+    private var previewTempFile: File? = null
+    private var previewBusy: Boolean = false
+    private var previewJob: Job? = null
+    private var previewGeneration: Long = 0L
+    private var previewingVoiceId: String? = null
+    private var previewFromSheet: Boolean = false
+    private var previewStateListener: ((voiceId: String?, state: PreviewPlaybackState) -> Unit)? = null
+    private var activeSheet: BottomSheetDialog? = null
+    private var mirrorRaceJob: Job? = null
+    private var lastObservedInstalling: Boolean? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        ThemeHelper.applySystemBars(this)
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            fitsSystemWindows = true
+            setBackgroundColor(colorOf(R.color.bg_root))
+        }
+
+        root.addView(buildTopBar())
+
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(28))
+        }
+
+        content.addView(buildHeroCard())
+        content.addView(sectionHeader("语音与交互"))
+        content.addView(buildVoicePrefsGroup())
+        content.addView(sectionHeader("离线语音模型"))
+        content.addView(buildModelsGroup())
+        content.addView(sectionHeader("电脑端模型"))
+        content.addView(buildPcRouteGroup())
+        content.addView(buildUninstallCard())
+
+        val scroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(content)
+        }
+        root.addView(
+            scroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        )
+
+        setContentView(root)
+
+        refreshUi()
+        refreshPcStatus()
+        observeInstallState()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        stopVoicePreviewUi()
+    }
+
+    override fun onDestroy() {
+        mirrorRaceJob?.cancel()
+        mirrorRaceJob = null
+        dismissActiveSheet()
+        previewStateListener = null
+        stopVoicePreviewUi()
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    private fun isActivityAlive(): Boolean = !isFinishing && !isDestroyed
+
+    private fun dismissActiveSheet() {
+        runCatching { activeSheet?.dismiss() }
+        activeSheet = null
+    }
+
+    private fun showTrackedSheet(factory: () -> BottomSheetDialog) {
+        if (!isActivityAlive()) return
+        dismissActiveSheet()
+        activeSheet = factory()
+    }
+
+    private fun stopVoicePreviewUi() {
+        previewGeneration += 1L
+        previewJob?.cancel()
+        previewJob = null
+        releasePreviewPlayer()
+        previewBusy = false
+        previewingVoiceId = null
+        previewFromSheet = false
+        if (::btnPreviewPill.isInitialized) {
+            btnPreviewPill.text = "试听"
+        }
+        previewStateListener?.invoke(null, PreviewPlaybackState.IDLE)
+    }
+
+    private fun buildTopBar(): LinearLayout {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(colorOf(R.color.bg_surface))
+            setPadding(dp(6), dp(6), dp(8), dp(6))
+        }
+
+        val btnBack = ImageButton(this).apply {
+            setImageResource(R.drawable.ic_arrow_back)
+            setColorFilter(colorOf(R.color.icon_primary))
+            background = selectableBorderlessDrawable()
+            contentDescription = "返回"
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            setOnClickListener { finish() }
+        }
+        bar.addView(btnBack, LinearLayout.LayoutParams(dp(44), dp(44)))
+
+        val tvTitle = TextView(this).apply {
+            text = "语音助手"
+            textSize = 17f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(colorOf(R.color.text_primary))
+            setPadding(dp(4), 0, 0, 0)
+        }
+        bar.addView(tvTitle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        val btnRefresh = ImageButton(this).apply {
+            setImageResource(R.drawable.ic_refresh)
+            setColorFilter(colorOf(R.color.icon_secondary))
+            background = selectableBorderlessDrawable()
+            contentDescription = "刷新状态"
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            setOnClickListener {
+                refreshPcStatus(showToast = true)
+            }
+        }
+        bar.addView(btnRefresh, LinearLayout.LayoutParams(dp(44), dp(44)))
+
+        val wrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(bar)
+            addView(dividerLine())
+        }
+        return wrapper
+    }
+
+    private fun buildHeroCard(): LinearLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.bg_settings_group)
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+        }
+
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        heroIconBg = FrameLayout(this).apply {
+            background = roundedRect(colorOf(R.color.bg_empty_icon), dp(12).toFloat())
+        }
+        heroIcon = ImageView(this).apply {
+            setImageResource(R.drawable.ic_voice_call)
+            setColorFilter(colorOf(R.color.accent_blue))
+        }
+        heroIconBg.addView(
+            heroIcon,
+            FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
+        )
+        topRow.addView(heroIconBg, LinearLayout.LayoutParams(dp(42), dp(42)).apply {
+            marginEnd = dp(12)
+        })
+
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        heroTitle = TextView(this).apply {
+            textSize = 15.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(colorOf(R.color.text_primary))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        heroSub = TextView(this).apply {
+            textSize = 12f
+            setTextColor(colorOf(R.color.text_secondary))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(3), 0, 0)
+        }
+        textCol.addView(heroTitle)
+        textCol.addView(heroSub)
+        topRow.addView(textCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        heroBadge = TextView(this).apply {
+            textSize = 11.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+        }
+        topRow.addView(heroBadge, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            marginStart = dp(8)
+        })
+        card.addView(topRow)
+
+        progressContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(0, dp(12), 0, 0)
+        }
+        progressLabel = TextView(this).apply {
+            textSize = 12f
+            setTextColor(colorOf(R.color.text_secondary))
+        }
+        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+        }
+        progressContainer.addView(progressLabel)
+        progressContainer.addView(
+            progressBar,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(6)).apply {
+                topMargin = dp(6)
+            }
+        )
+        card.addView(progressContainer)
+
+        card.layoutParams = lp(top = 6)
+        return card
+    }
+
+    private fun buildVoicePrefsGroup(): LinearLayout {
+        val group = settingsGroupContainer()
+
+        // Row 1: Assistant Name
+        val (nameRow, nameVal) = buildSettingRow("助手称呼", "9527") { showRenameSheet() }
+        valAssistantName = nameVal
+        group.addView(nameRow)
+        group.addView(insetDivider())
+
+        // Row 2: TTS Voice + inline preview pill
+        val voiceRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = selectableRectDrawable()
+            isClickable = true
+            isFocusable = true
+            setPadding(dp(14), dp(13), dp(14), dp(13))
+            setOnClickListener { showVoiceSelectSheet() }
+        }
+        voiceRow.addView(TextView(this).apply {
+            text = "播报音色"
+            textSize = 14.5f
+            setTextColor(colorOf(R.color.text_primary))
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        valVoiceName = TextView(this).apply {
+            textSize = 13.5f
+            setTextColor(colorOf(R.color.text_secondary))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        voiceRow.addView(valVoiceName, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            marginEnd = dp(8)
+        })
+
+        btnPreviewPill = TextView(this).apply {
+            text = "试听"
+            textSize = 12f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(colorOf(R.color.accent_blue))
+            setBackgroundResource(R.drawable.bg_pill)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { toggleVoicePreview() }
+        }
+        voiceRow.addView(btnPreviewPill)
+        group.addView(voiceRow)
+        group.addView(insetDivider())
+
+        // Row 3: EOU silence tolerance
+        val (eouRow, eouVal) = buildSettingRow("说话停顿", "1.3 秒") { showEouSilenceSheet() }
+        valEouSilence = eouVal
+        group.addView(eouRow)
+        group.addView(insetDivider())
+
+        // Row 4: Full-duplex auto barge-in sensitivity & manual fallback switch
+        val (bargeRow, bargeVal) = buildSettingRow("说话自动打断", "开启 · 均衡") { showBargeInSettingsSheet() }
+        valBargeIn = bargeVal
+        group.addView(bargeRow)
+        group.addView(insetDivider())
+
+        // Row 4b: Soft-mute speech attempt reminder switch
+        val (mutedRemRow, mutedRemVal) = buildSettingRow("静音时开口提醒", "已开启（软静音开口提醒）") {
+            showMutedSpeechReminderSheet()
+        }
+        valMutedSpeechReminder = mutedRemVal
+        group.addView(mutedRemRow)
+        group.addView(insetDivider())
+
+        // Row 5: Driving navigation broadcast interference filter
+        val (navRow, navVal) = buildSettingRow("驾驶防干扰", "智能过滤导航（推荐）") { showNavFilterSheet() }
+        valNavFilter = navVal
+        group.addView(navRow)
+        group.addView(insetDivider())
+
+        // Row 6: End-to-end voice performance trace toggle (zero overhead when off)
+        val (perfRow, perfVal) = buildSettingRow("性能耗时埋点", "已关闭（零开销）") { showPerfTraceSheet() }
+        valPerfTrace = perfVal
+        group.addView(perfRow)
+
+        return group
+    }
+
+    private fun buildModelsGroup(): LinearLayout {
+        val group = settingsGroupContainer()
+
+        packsContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        group.addView(packsContainer)
+        group.addView(insetDivider())
+
+        val (mirrorRow, mirrorVal) = buildSettingRow("镜像源列表", "自动竞速") { showMirrorSheet() }
+        valMirrorHost = mirrorVal
+        group.addView(mirrorRow)
+
+        return group
+    }
+
+    private fun buildPcRouteGroup(): LinearLayout {
+        val group = settingsGroupContainer()
+        val (engineRow, engineVal) = buildSettingRow("对话模式", "主会话直通（默认）") { showEngineModeSheet() }
+        valEngineMode = engineVal
+        group.addView(engineRow)
+        group.addView(insetDivider())
+        val (routeRow, routeVal) = buildSettingRow("模型来源", "检测中") { showPcRouteSheet() }
+        valPcRoute = routeVal
+        group.addView(routeRow)
+        return group
+    }
+
+    private fun buildUninstallCard(): LinearLayout {
+        uninstallCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.bg_settings_group)
+            visibility = View.GONE
+            layoutParams = lp(top = 18)
+        }
+        tvUninstallLabel = TextView(this).apply {
+            text = "清理离线模型"
+            textSize = 14f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(colorOf(R.color.status_red))
+            gravity = Gravity.CENTER
+            background = selectableRectDrawable()
+            isClickable = true
+            isFocusable = true
+            setPadding(dp(14), dp(13), dp(14), dp(13))
+            setOnClickListener { confirmUninstallAll() }
+        }
+        uninstallCard.addView(
+            tvUninstallLabel,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        return uninstallCard
+    }
+
+    private fun sectionHeader(title: String): TextView = TextView(this).apply {
+        text = title
+        textSize = 12f
+        setTypeface(typeface, Typeface.BOLD)
+        setTextColor(colorOf(R.color.text_muted))
+        setPadding(dp(4), dp(18), dp(4), dp(6))
+    }
+
+    private fun settingsGroupContainer(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setBackgroundResource(R.drawable.bg_settings_group)
+    }
+
+    private fun buildSettingRow(
+        label: String,
+        initialValue: String,
+        onClick: () -> Unit
+    ): Pair<LinearLayout, TextView> {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = selectableRectDrawable()
+            isClickable = true
+            isFocusable = true
+            setPadding(dp(14), dp(13), dp(14), dp(13))
+            setOnClickListener { onClick() }
+        }
+        val tvLabel = TextView(this).apply {
+            text = label
+            textSize = 14.5f
+            setTextColor(colorOf(R.color.text_primary))
+        }
+        val tvValue = TextView(this).apply {
+            text = initialValue
+            textSize = 13.5f
+            setTextColor(colorOf(R.color.text_secondary))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.END
+        }
+        val tvArrow = TextView(this).apply {
+            text = "›"
+            textSize = 17f
+            setTextColor(colorOf(R.color.text_muted))
+            setPadding(dp(6), 0, 0, 0)
+        }
+        row.addView(tvLabel, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            marginEnd = dp(12)
+        })
+        row.addView(tvValue, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(tvArrow)
+        return row to tvValue
+    }
+
+    private fun dividerLine(): View = View(this).apply {
+        setBackgroundColor(colorOf(R.color.border_subtle))
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1)
+    }
+
+    private fun insetDivider(): View = View(this).apply {
+        setBackgroundColor(colorOf(R.color.border_subtle))
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1).apply {
+            marginStart = dp(14)
+        }
+    }
+
+    private fun refreshUi() {
+        val assistantName = VoiceModelPluginStore.getAssistantName(this)
+        val voiceOpt = VoiceModelPluginStore.getTtsVoiceOption(this)
+        val activeId = VoiceModelPluginStore.getActivePackId(this)
+        val installedIds = VoiceModelPluginStore.installedPackIds(this)
+        val hasInstalled = VoiceModelPluginStore.hasAnyInstalledPack(this)
+        val diskMB = VoiceModelPluginStore.totalDiskUsageBytes(this) / (1024.0 * 1024.0)
+        val eouMs = VoiceModelPluginStore.getEouSilenceMs(this)
+        val silenceSec = eouMs / 1000.0
+        val installing = VoiceModelPluginStore.installState.value.active
+
+        // Hero card
+        val pc = cachedPcStatus
+        heroTitle.text = if (hasInstalled) {
+            "$assistantName · 语音通话已启用"
+        } else {
+            "$assistantName · 尚未安装离线模型"
+        }
+        heroSub.text = when {
+            installing -> "正在下载并校验离线模型..."
+            pcStatusLoading -> "正在检查电脑端连接..."
+            pc != null && pc.enabled -> {
+                if (pc.routeMode == "external") {
+                    "自定义外部模型 · ${shortModelLabel(pc.model)}"
+                } else {
+                    "按会话自动分配轻量前厅 · 默认 ${shortModelLabel(pc.model)}"
+                }
+            }
+            pc != null -> "电脑端未配置模型，点下方「模型来源」选择"
+            pcStatusError.isNotBlank() -> "未连接电脑 · 仍可管理离线模型"
+            else -> "安装后会话输入框旁自动出现通话按钮"
+        }
+        val ready = hasInstalled && (pc == null || pc.enabled)
+        heroBadge.text = when {
+            installing -> "下载中"
+            hasInstalled -> "已就绪"
+            else -> "未安装"
+        }
+        val badgeColor = when {
+            installing -> colorOf(R.color.accent_blue)
+            ready -> colorOf(R.color.status_green)
+            hasInstalled -> colorOf(R.color.status_amber)
+            else -> colorOf(R.color.text_muted)
+        }
+        heroBadge.setTextColor(badgeColor)
+        heroBadge.background = roundedRect(withAlpha(badgeColor, 26), dp(99).toFloat())
+        heroIcon.setColorFilter(if (hasInstalled) colorOf(R.color.status_green) else colorOf(R.color.accent_blue))
+
+        // Grouped values
+        valAssistantName.text = assistantName
+        valVoiceName.text = voiceOpt.shortLabel
+        valEouSilence.text = if (eouMs % 100L == 0L) {
+            String.format(Locale.US, "%.1f 秒", silenceSec)
+        } else {
+            String.format(Locale.US, "%.2f 秒", silenceSec)
+        }
+        valBargeIn.text = VoiceModelPluginStore.getBargeInSummary(this)
+        valMutedSpeechReminder.text = VoiceModelPluginStore.getMutedSpeechReminderSummary(this)
+        valNavFilter.text = VoiceModelPluginStore.getNavFilterSummary(this)
+        valPerfTrace.text = VoiceModelPluginStore.getPerfTraceSummary(this)
+
+        valMirrorHost.text = VoiceModelPluginStore.getMirrorListSummary(this)
+        valEngineMode.text = VoiceModelPluginStore.getEngineModeShortLabel(this)
+
+        val isDirectMain = VoiceModelPluginStore.getEngineMode(this) == VoiceModelPluginStore.ENGINE_DIRECT_MAIN
+        valPcRoute.text = when {
+            isDirectMain -> "主会话直通（无需额外模型）"
+            pcStatusLoading -> "检测中"
+            pc != null && pc.enabled -> {
+                if (pc.routeMode == "external") {
+                    "外部 · ${shortModelLabel(pc.model)}"
+                } else {
+                    "自动 · 按会话分配"
+                }
+            }
+            pc != null -> "未配置"
+            else -> "未连接"
+        }
+
+        // Model rows
+        packsContainer.removeAllViews()
+        VoiceModelPluginStore.BUILTIN_PACKS.forEachIndexed { idx, pack ->
+            if (idx > 0) packsContainer.addView(insetDivider())
+            val isInst = pack.id in installedIds
+            val isAct = pack.id == activeId && isInst
+
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = selectableRectDrawable()
+                isClickable = !installing
+                isFocusable = !installing
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                setOnClickListener {
+                    if (installing) return@setOnClickListener
+                    onModelRowClicked(pack, isInst, isAct)
+                }
+            }
+
+            val leftCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            leftCol.addView(TextView(this).apply {
+                text = pack.displayName
+                textSize = 14.5f
+                setTextColor(colorOf(R.color.text_primary))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            leftCol.addView(TextView(this).apply {
+                text = if (isInst) {
+                    "约 ${pack.totalSizeMB} MB · 覆盖更新保留"
+                } else {
+                    "约 ${pack.totalSizeMB} MB · 端侧离线听写"
+                }
+                textSize = 12f
+                setTextColor(colorOf(R.color.text_secondary))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, dp(2), 0, 0)
+            })
+            row.addView(leftCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(10)
+            })
+
+            val pillText = when {
+                installing && VoiceModelPluginStore.installState.value.packId == pack.id -> "下载中"
+                isAct -> "已安装"
+                isInst -> "启用"
+                else -> "下载"
+            }
+            val pillColor = when {
+                isAct -> colorOf(R.color.status_green)
+                else -> colorOf(R.color.accent_blue)
+            }
+            val pill = TextView(this).apply {
+                text = pillText
+                textSize = 12f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(pillColor)
+                background = roundedRect(withAlpha(pillColor, 24), dp(99).toFloat())
+                setPadding(dp(12), dp(5), dp(12), dp(5))
+            }
+            row.addView(pill)
+            packsContainer.addView(row)
+        }
+
+        // Uninstall danger row
+        if (hasInstalled || diskMB > 0.1) {
+            uninstallCard.visibility = View.VISIBLE
+            tvUninstallLabel.text = String.format(Locale.US, "清理离线模型 (%.1f MB)", diskMB)
+        } else {
+            uninstallCard.visibility = View.GONE
+        }
+    }
+
+    private fun shortModelLabel(raw: String): String {
+        val clean = raw.trim()
+        if (clean.isEmpty()) return "默认模型"
+        return clean.substringAfterLast('/').take(26)
+    }
+
+    private fun onModelRowClicked(
+        pack: VoiceModelPluginStore.VoiceModelPack,
+        isInstalled: Boolean,
+        isActive: Boolean
+    ) {
+        when {
+            isInstalled && !isActive -> {
+                VoiceModelPluginStore.setActivePackId(this, pack.id)
+                refreshUi()
+                Toast.makeText(this, "已切换为 ${pack.displayName}", Toast.LENGTH_SHORT).show()
+            }
+            isActive -> {
+                showTrackedSheet {
+                    ThemeHelper.showActionSheet(
+                        context = this,
+                        title = pack.displayName,
+                        subtitle = "当前已启用 · 约 ${pack.totalSizeMB} MB",
+                        options = listOf(
+                            ThemeHelper.SheetAction(
+                                title = "重新校验并修复模型",
+                                subtitle = "仅在识别异常时重新下载校验",
+                                onClick = { ensurePrivacyConsentThenInstall(pack) }
+                            )
+                        )
+                    )
+                }
+            }
+            else -> ensurePrivacyConsentThenInstall(pack)
+        }
+    }
+
+    private fun observeInstallState() {
+        scope.launch {
+            VoiceModelPluginStore.installState.collectLatest { st ->
+                if (!isActivityAlive()) return@collectLatest
+                val stateTransition = lastObservedInstalling != st.active
+                lastObservedInstalling = st.active
+                if (st.active) {
+                    progressContainer.visibility = View.VISIBLE
+                    if (st.bytesTotal > 0L) {
+                        progressBar.isIndeterminate = false
+                        val pct = ((st.bytesDone * 100L) / st.bytesTotal).toInt().coerceIn(0, 100)
+                        progressBar.progress = pct
+                        val doneMB = st.bytesDone / (1024.0 * 1024.0)
+                        val totMB = st.bytesTotal / (1024.0 * 1024.0)
+                        progressLabel.text = String.format(Locale.US, "%s · %d%% (%.1f / %.1f MB)", st.stage, pct, doneMB, totMB)
+                    } else {
+                        progressBar.isIndeterminate = true
+                        progressLabel.text = st.stage.ifBlank { "准备下载..." }
+                    }
+                    if (stateTransition) refreshUi()
+                } else {
+                    progressContainer.visibility = View.GONE
+                    if (st.completedPackId.isNotEmpty()) {
+                        VoiceModelPluginStore.clearInstallFeedback()
+                        Toast.makeText(this@VoicePluginSettingsActivity, "离线模型已就绪，进入会话即可语音通话", Toast.LENGTH_LONG).show()
+                    } else if (st.errorMessage.isNotEmpty()) {
+                        val errMsg = st.errorMessage
+                        VoiceModelPluginStore.clearInstallFeedback()
+                        if (isActivityAlive()) {
+                            showTrackedSheet {
+                                ThemeHelper.showConfirmSheet(
+                                    context = this@VoicePluginSettingsActivity,
+                                    title = "模型下载未完成",
+                                    message = errMsg,
+                                    positiveText = "知道了",
+                                    negativeText = null,
+                                    onPositive = {}
+                                )
+                            }
+                        }
+                    }
+                    if (stateTransition || st.completedPackId.isNotEmpty() || st.errorMessage.isNotEmpty()) {
+                        refreshUi()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun refreshPcStatus(showToast: Boolean = false) {
+        pcStatusLoading = true
+        refreshUi()
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching { AgyChatApp.instance.api.fetchVoiceStatus() }
+            }
+            if (!isActivityAlive()) return@launch
+            pcStatusLoading = false
+            res.onSuccess { st ->
+                cachedPcStatus = st
+                pcStatusError = ""
+                // Sync PC CLI/MCP perf toggle with local store unless user has an unsynced offline toggle.
+                if (VoiceModelPluginStore.isPerfTraceDirty(this@VoicePluginSettingsActivity)) {
+                    val localOn = VoiceModelPluginStore.isPerfTraceEnabled(this@VoicePluginSettingsActivity)
+                    VoiceTurnPerfTracker.syncConfigAsync(applicationContext, localOn)
+                } else if (st.perfTraceEnabled != null &&
+                    st.perfTraceEnabled != VoiceModelPluginStore.isPerfTraceEnabled(this@VoicePluginSettingsActivity)
+                ) {
+                    VoiceModelPluginStore.setPerfTraceEnabled(
+                        this@VoicePluginSettingsActivity,
+                        st.perfTraceEnabled,
+                        markDirty = false
+                    )
+                    if (VoiceSessionService.isRunning()) {
+                        VoiceSessionService.sendCommand(this@VoicePluginSettingsActivity, VoiceSessionService.ACTION_REFRESH_PREFS)
+                    }
+                }
+                if (showToast) {
+                    Toast.makeText(this@VoicePluginSettingsActivity, "状态已刷新", Toast.LENGTH_SHORT).show()
+                }
+            }.onFailure { e ->
+                cachedPcStatus = null
+                pcStatusError = e.message ?: "未连接"
+                if (showToast) {
+                    Toast.makeText(this@VoicePluginSettingsActivity, "暂未连接到电脑端", Toast.LENGTH_SHORT).show()
+                }
+            }
+            refreshUi()
+        }
+    }
+
+    private fun showRenameSheet() {
+        val current = VoiceModelPluginStore.getAssistantName(this)
+        showTrackedSheet {
+            ThemeHelper.showInputSheet(
+                context = this,
+                title = "修改助手称呼",
+                subtitle = "留空则恢复默认「${VoiceModelPluginStore.DEFAULT_ASSISTANT_NAME}」",
+                fields = listOf(
+                    ThemeHelper.SheetInputField(
+                        label = "称呼（最多 16 字）",
+                        hint = VoiceModelPluginStore.DEFAULT_ASSISTANT_NAME,
+                        initialValue = current,
+                        singleLine = true
+                    )
+                ),
+                positiveText = "保存",
+                onSubmit = { vals ->
+                    val raw = vals.firstOrNull().orEmpty()
+                    VoiceModelPluginStore.setAssistantName(this, raw)
+                    if (VoiceSessionService.isRunning()) {
+                        VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
+                    }
+                    refreshUi()
+                    Toast.makeText(this, "已设为：${VoiceModelPluginStore.getAssistantName(this)}", Toast.LENGTH_SHORT).show()
+                }
+            )
+        }
+    }
+
+    private fun showVoiceSelectSheet() {
+        val options = VoiceModelPluginStore.TTS_VOICE_OPTIONS
+        val originalId = VoiceModelPluginStore.getTtsVoice(this)
+        val assistantName = VoiceModelPluginStore.getAssistantName(this)
+        stopVoicePreviewUi()
+
+        showTrackedSheet {
+            val (sheet, root) = ThemeHelper.createStyledSheet(this)
+            root.addView(
+                ThemeHelper.createSheetHeader(
+                    this,
+                    title = "选择播报音色",
+                    subtitle = "点选音色即可自动试听，点击「确认」后生效"
+                )
+            )
+
+            var pendingVoiceId = originalId
+            var activePreviewVoiceId: String? = null
+            var activePreviewState = PreviewPlaybackState.IDLE
+            val isNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                Configuration.UI_MODE_NIGHT_YES
+            val badgeAccentColor = if (isNight) {
+                Color.parseColor("#93C5FD")
+            } else {
+                Color.parseColor("#1D4ED8")
+            }
+            val rowRippleColor = withAlpha(colorOf(R.color.accent_blue), if (isNight) 44 else 32)
+            fun makeOptionBackground(selected: Boolean): RippleDrawable {
+                val content = ContextCompat.getDrawable(
+                    this,
+                    if (selected) R.drawable.bg_option_selected else R.drawable.bg_option_normal
+                )?.mutate()
+                val mask = roundedRect(Color.WHITE, dp(10).toFloat())
+                return RippleDrawable(ColorStateList.valueOf(rowRippleColor), content, mask)
+            }
+
+            val rows = mutableListOf<VoiceRowViews>()
+            val listBox = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            var btnConfirmRef: MaterialButton? = null
+
+            fun renderRows() {
+                for (r in rows) {
+                    val isSelected = r.opt.id == pendingVoiceId
+                    val isOriginal = r.opt.id == originalId
+                    val isThisPreviewing = r.opt.id == activePreviewVoiceId &&
+                        activePreviewState != PreviewPlaybackState.IDLE
+                    if (r.row.tag != isSelected) {
+                        r.row.tag = isSelected
+                        r.row.background = makeOptionBackground(isSelected)
+                    }
+                    r.tvTitle.setTextColor(colorOf(R.color.text_primary))
+                    r.tvBadge.text = when {
+                        isThisPreviewing && activePreviewState == PreviewPlaybackState.SYNTHESIZING -> "合成中…"
+                        isThisPreviewing && activePreviewState == PreviewPlaybackState.PLAYING -> "\u25A0 播报中"
+                        isSelected -> "✓"
+                        isOriginal -> "当前"
+                        else -> ""
+                    }
+                    r.tvBadge.setTextColor(
+                        if (isThisPreviewing || isSelected) badgeAccentColor else colorOf(R.color.text_muted)
+                    )
+                }
+                val hasChanged = pendingVoiceId != originalId
+                btnConfirmRef?.apply {
+                    isEnabled = hasChanged
+                    alpha = if (hasChanged) 1f else 0.5f
+                }
+            }
+
+            options.forEachIndexed { idx, opt ->
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = dp(48)
+                    val initialSelected = opt.id == pendingVoiceId
+                    tag = initialSelected
+                    background = makeOptionBackground(initialSelected)
+                    setPadding(dp(14), dp(12), dp(14), dp(12))
+                    isClickable = true
+                    isFocusable = true
+                }
+                val tvTitle = TextView(this).apply {
+                    text = opt.label
+                    textSize = 14f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(colorOf(R.color.text_primary))
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+                val tvBadge = TextView(this).apply {
+                    textSize = 12f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(badgeAccentColor)
+                    gravity = Gravity.END
+                }
+                row.addView(tvTitle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                row.addView(
+                    tvBadge,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        marginStart = dp(8)
+                    }
+                )
+                row.setOnClickListener {
+                    val sameAndActive = pendingVoiceId == opt.id &&
+                        previewingVoiceId == opt.id &&
+                        (previewBusy || previewPlayer != null)
+                    pendingVoiceId = opt.id
+                    if (sameAndActive) {
+                        stopVoicePreviewUi()
+                    } else {
+                        renderRows()
+                        startVoicePreview(
+                            voiceId = opt.id,
+                            text = "你好，我是你的语音助手$assistantName",
+                            fromSheet = true
+                        )
+                    }
+                }
+                rows.add(VoiceRowViews(opt, row, tvTitle, tvBadge))
+                listBox.addView(
+                    row,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        if (idx > 0) topMargin = dp(8)
+                    }
+                )
+            }
+
+            val sheetListener: (String?, PreviewPlaybackState) -> Unit = { voiceId, st ->
+                if (sheet.isShowing) {
+                    activePreviewVoiceId = voiceId
+                    activePreviewState = st
+                    renderRows()
+                }
+            }
+            previewStateListener = sheetListener
+
+            val maxH = (resources.displayMetrics.heightPixels * 0.52f).toInt()
+            root.addView(
+                MaxHeightScrollView(this, maxH).apply {
+                    isVerticalScrollBarEnabled = true
+                    addView(listBox)
+                },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            )
+
+            val btnRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(12), 0, 0)
+            }
+            val btnCancel = MaterialButton(
+                this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+            ).apply {
+                text = "取消"
+                textSize = 13.5f
+                setTextColor(colorOf(R.color.text_secondary))
+                setOnClickListener { sheet.dismiss() }
+            }
+            val btnConfirm = MaterialButton(this).apply {
+                text = "确认"
+                textSize = 13.5f
+                setOnClickListener {
+                    val chosen = options.firstOrNull { it.id == pendingVoiceId }
+                    if (chosen != null && chosen.id != originalId) {
+                        VoiceModelPluginStore.setTtsVoice(this@VoicePluginSettingsActivity, chosen.id)
+                        if (VoiceSessionService.isRunning()) {
+                            VoiceSessionService.sendCommand(
+                                this@VoicePluginSettingsActivity,
+                                VoiceSessionService.ACTION_REFRESH_PREFS
+                            )
+                        }
+                        refreshUi()
+                        Toast.makeText(
+                            this@VoicePluginSettingsActivity,
+                            "已切换为 ${chosen.shortLabel}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    sheet.dismiss()
+                }
+            }
+            btnConfirmRef = btnConfirm
+            renderRows()
+            btnRow.addView(
+                btnCancel,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(8)
+                }
+            )
+            btnRow.addView(
+                btnConfirm,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f)
+            )
+            root.addView(btnRow)
+
+            sheet.setOnDismissListener {
+                if (previewStateListener === sheetListener) {
+                    previewStateListener = null
+                    stopVoicePreviewUi()
+                }
+                if (activeSheet === sheet) {
+                    activeSheet = null
+                }
+            }
+            sheet.setContentView(root)
+            sheet.show()
+            sheet
+        }
+    }
+
+    private fun showEouSilenceSheet() {
+        val cur = VoiceModelPluginStore.getEouSilenceMs(this)
+        val presets = listOf(
+            650L to ("0.65 秒 · 极速响应" to "短句快问快答，说完即发"),
+            850L to ("0.85 秒 · 流畅推荐" to "自然对话默认节奏，兼顾防截断"),
+            1400L to ("1.4 秒 · 边想边说" to "思考停顿时不易抢发"),
+            2200L to ("2.2 秒 · 深度思考" to "适合长段架构讨论")
+        )
+        showTrackedSheet {
+            ThemeHelper.showActionSheet(
+                context = this,
+                title = "说话停顿时长",
+                subtitle = "停顿超过该时长后自动提交本句话",
+                options = presets.map { (ms, pair) ->
+                    val selected = kotlin.math.abs(cur - ms) < 150L
+                    ThemeHelper.SheetAction(
+                        title = if (selected) "✓ ${pair.first}" else pair.first,
+                        subtitle = pair.second,
+                        onClick = {
+                            VoiceModelPluginStore.setEouSilenceMs(this, ms)
+                            refreshUi()
+                        }
+                    )
+                }
+            )
+        }
+    }
+
+    private fun showBargeInSettingsSheet() {
+        val enabled = VoiceModelPluginStore.isAutoBargeInEnabled(this)
+        val curSens = VoiceModelPluginStore.getBargeInSensitivity(this)
+        data class BargeChoice(val enable: Boolean, val sens: String, val title: String, val sub: String)
+        val choices = listOf(
+            BargeChoice(
+                true,
+                VoiceModelPluginStore.BARGE_IN_SENS_SENSITIVE,
+                "开启 · 灵敏",
+                "响应约 160–240ms，轻声开口即可打断，适合耳机或安静环境"
+            ),
+            BargeChoice(
+                true,
+                VoiceModelPluginStore.BARGE_IN_SENS_BALANCED,
+                "开启 · 均衡（推荐）",
+                "响应约 200–280ms，兼顾打断速度与外放硬件回声防自激"
+            ),
+            BargeChoice(
+                true,
+                VoiceModelPluginStore.BARGE_IN_SENS_CONSERVATIVE,
+                "开启 · 防误触",
+                "响应约 280–400ms，抬高双讲门限，适合车载或嘈杂外放"
+            ),
+            BargeChoice(
+                false,
+                curSens,
+                "关闭（退回手动打断）",
+                "降级模式：播报期间不自动检测插话，需点击「打断」按钮"
+            )
+        )
+        showTrackedSheet {
+            ThemeHelper.showActionSheet(
+                context = this,
+                title = "说话自动打断",
+                subtitle = "助手播报时检测到你开口自动停止播报；可按环境调节灵敏度或降级为手动打断",
+                options = choices.map { ch ->
+                    val selected = if (ch.enable) (enabled && curSens == ch.sens) else !enabled
+                    ThemeHelper.SheetAction(
+                        title = if (selected) "✓ ${ch.title}" else ch.title,
+                        subtitle = ch.sub,
+                        onClick = {
+                            VoiceModelPluginStore.setAutoBargeInEnabled(this, ch.enable)
+                            if (ch.enable) {
+                                VoiceModelPluginStore.setBargeInSensitivity(this, ch.sens)
+                            }
+                            if (VoiceSessionService.isRunning()) {
+                                VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
+                            }
+                            refreshUi()
+                            Toast.makeText(
+                                this,
+                                "说话自动打断：${VoiceModelPluginStore.getBargeInSummary(this)}",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    )
+                }
+            )
+        }
+    }
+
+    private fun showMutedSpeechReminderSheet() {
+        val enabled = VoiceModelPluginStore.isMutedSpeechReminderEnabled(this)
+        val choices = listOf(
+            true to ("开启（推荐 · 软静音开口提醒）" to "关闭麦克风期间仅做本地能量+VAD 探活（不转写、不上传），检测到开口说话时提醒你打开麦克风"),
+            false to ("关闭（静音期间静默）" to "关闭麦克风期间完全跳过本地探活，不再提示打开麦克风（零额外开销）")
+        )
+        showTrackedSheet {
+            ThemeHelper.showActionSheet(
+                context = this,
+                title = "静音时开口提醒",
+                subtitle = "关闭麦克风后仍会播报主会话新消息；开启后检测到你尝试说话会提醒「你没开麦克风，请打开麦克风交流」（绝不自动开麦）",
+                options = choices.map { (on, pair) ->
+                    val selected = enabled == on
+                    ThemeHelper.SheetAction(
+                        title = if (selected) "✓ ${pair.first}" else pair.first,
+                        subtitle = pair.second,
+                        onClick = {
+                            VoiceModelPluginStore.setMutedSpeechReminderEnabled(this, on)
+                            if (VoiceSessionService.isRunning()) {
+                                VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
+                            }
+                            refreshUi()
+                            Toast.makeText(
+                                this,
+                                "静音时开口提醒：${VoiceModelPluginStore.getMutedSpeechReminderSummary(this)}",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    )
+                }
+            )
+        }
+    }
+
+    private fun showPerfTraceSheet() {
+        val enabled = VoiceModelPluginStore.isPerfTraceEnabled(this)
+        val choices = listOf(
+            true to ("开启全链路耗时埋点" to "按 trace_id 串起收音、ASR、网络、服务端与 TTS 播报耗时，脱敏不含语音与正文"),
+            false to ("关闭（默认 · 零开销）" to "不采集、不上报任何性能指标，不影响通话延迟")
+        )
+        showTrackedSheet {
+            ThemeHelper.showActionSheet(
+                context = this,
+                title = "语音性能耗时埋点",
+                subtitle = "通过现有诊断通道自动汇聚落盘，可在电脑端执行 iflyterm voice perf report 分析瓶颈",
+                options = choices.map { (on, pair) ->
+                    val selected = enabled == on
+                    ThemeHelper.SheetAction(
+                        title = if (selected) "✓ ${pair.first}" else pair.first,
+                        subtitle = pair.second,
+                        onClick = {
+                            VoiceModelPluginStore.setPerfTraceEnabled(this, on, markDirty = true)
+                            if (VoiceSessionService.isRunning()) {
+                                VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
+                            }
+                            refreshUi()
+                            VoiceTurnPerfTracker.syncConfigAsync(applicationContext, on)
+                            Toast.makeText(
+                                this,
+                                if (on) "已开启语音性能埋点" else "已关闭语音性能埋点（零开销）",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    )
+                }
+            )
+        }
+    }
+
+    private fun showNavFilterSheet() {
+        val cur = VoiceModelPluginStore.getNavFilterMode(this)
+        val assistantName = VoiceModelPluginStore.getAssistantName(this)
+        val options = listOf(
+            Triple(
+                VoiceModelPluginStore.NAV_FILTER_SMART,
+                "智能过滤导航播报（推荐）",
+                "自动拦截「前方多少米左转/限速/测速/拥堵」等车机与手机导航播报，正常聊天直说无需喊名字"
+            ),
+            Triple(
+                VoiceModelPluginStore.NAV_FILTER_WAKE_WORD,
+                "驾驶严控（仅响应含「$assistantName」或控制词）",
+                "除导航外同时屏蔽副驾闲聊与电台；需带称呼开口，发吧/取消/挂了吧仍可直接响应"
+            ),
+            Triple(
+                VoiceModelPluginStore.NAV_FILTER_OFF,
+                "关闭过滤",
+                "所有识别文本直接发送给语音助手"
+            )
+        )
+        showTrackedSheet {
+            ThemeHelper.showActionSheet(
+                context = this,
+                title = "驾驶导航语音过滤",
+                subtitle = "不影响端侧实时识别；仅在提交闸门拦截车机或手机导航干扰",
+                options = options.map { (mode, title, sub) ->
+                    ThemeHelper.SheetAction(
+                        title = if (mode == cur) "✓ $title" else title,
+                        subtitle = sub,
+                        onClick = {
+                            VoiceModelPluginStore.setNavFilterMode(this, mode)
+                            if (VoiceSessionService.isRunning()) {
+                                VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
+                            }
+                            refreshUi()
+                            Toast.makeText(
+                                this,
+                                "驾驶防干扰：${VoiceModelPluginStore.getNavFilterSummary(this)}",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    )
+                }
+            )
+        }
+    }
+
+    private fun showMirrorSheet() {
+        val options = VoiceModelPluginStore.allMirrorOptions(this)
+        val raceMap = VoiceModelPluginStore.getLastRaceResultMap()
+        val fastestUrl = raceMap.values.filter { it.ok }.minByOrNull { it.latencyMs }?.option?.url
+
+        val actions = ArrayList<ThemeHelper.SheetAction>(options.size + 2)
+        for (opt in options) {
+            val race = raceMap[opt.url]
+            val speedTag = when {
+                race == null -> ""
+                race.ok && opt.url == fastestUrl -> " · ⚡ 最快 ${race.latencyMs}ms"
+                race.ok -> " · ${race.latencyMs}ms"
+                else -> " · ${race.error.ifBlank { "不可用" }}"
+            }
+            actions.add(
+                ThemeHelper.SheetAction(
+                    title = opt.name + speedTag,
+                    subtitle = if (opt.isCustom) "${opt.url}（点击修改或删除）" else opt.subtitle,
+                    onClick = {
+                        if (opt.isCustom) {
+                            showSingleCustomMirrorActionSheet(opt)
+                        } else {
+                            Toast.makeText(this, "内置镜像源，下载模型前自动参与竞速", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                )
+            )
+        }
+
+        actions.add(
+            ThemeHelper.SheetAction(
+                title = "⚡ 立即竞速测速",
+                subtitle = "并发测试以上全部 ${options.size} 个镜像源的实际下载速度",
+                onClick = { runMirrorSpeedTest() }
+            )
+        )
+
+        actions.add(
+            ThemeHelper.SheetAction(
+                title = "＋ 添加自定义镜像源",
+                subtitle = "加入竞速测试列表，下载前自动比速",
+                onClick = { showAddOrEditCustomMirrorSheet(editOldUrl = null) }
+            )
+        )
+
+        showTrackedSheet {
+            ThemeHelper.showActionSheet(
+                context = this,
+                title = "镜像源列表",
+                subtitle = "下载离线模型前自动竞速，优先从最快节点下载并校验 SHA-256",
+                options = actions
+            )
+        }
+    }
+
+    private fun runMirrorSpeedTest() {
+        if (mirrorRaceJob?.isActive == true) {
+            Toast.makeText(this, "正在测速中，请稍候...", Toast.LENGTH_SHORT).show()
+            return
+        }
+        Toast.makeText(this, "正在并发测速，请稍候...", Toast.LENGTH_SHORT).show()
+        mirrorRaceJob = scope.launch {
+            val results = try {
+                VoiceModelPluginStore.raceMirrors(this@VoicePluginSettingsActivity, forceFresh = true)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            if (!isActivityAlive()) return@launch
+            refreshUi()
+            val winner = results.firstOrNull { it.ok }
+            if (winner != null) {
+                Toast.makeText(
+                    this@VoicePluginSettingsActivity,
+                    "测速完成：最快 ${winner.option.shortName} (${winner.latencyMs}ms)",
+                    Toast.LENGTH_SHORT
+                ).show()
+            } else {
+                Toast.makeText(this@VoicePluginSettingsActivity, "测速未检测到可用节点，请检查网络", Toast.LENGTH_LONG).show()
+            }
+            if (activeSheet?.isShowing != true) {
+                showMirrorSheet()
+            }
+        }
+    }
+
+    private fun showAddOrEditCustomMirrorSheet(editOldUrl: String?) {
+        val isEdit = !editOldUrl.isNullOrBlank()
+        showTrackedSheet {
+            ThemeHelper.showInputSheet(
+                context = this,
+                title = if (isEdit) "修改自定义镜像源" else "添加自定义镜像源",
+                subtitle = "请输入 https:// 开头的 GitHub 文件加速前缀，将自动加入下载竞速列表",
+                fields = listOf(
+                    ThemeHelper.SheetInputField(
+                        label = "HTTPS 镜像源地址",
+                        hint = "https://your-mirror.example.com/",
+                        initialValue = editOldUrl.orEmpty(),
+                        singleLine = true
+                    )
+                ),
+                positiveText = if (isEdit) "保存修改" else "加入列表",
+                onSubmit = { vals ->
+                    runCatching {
+                        val saved = VoiceModelPluginStore.addOrUpdateCustomMirror(
+                            context = this,
+                            newRaw = vals.firstOrNull().orEmpty(),
+                            replaceOldUrl = editOldUrl
+                        )
+                        refreshUi()
+                        Toast.makeText(
+                            this,
+                            "已加入竞速列表：${saved.removePrefix("https://").trimEnd('/')}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }.onFailure {
+                        Toast.makeText(this, it.message ?: "镜像源地址无效", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            )
+        }
+    }
+
+    private fun showSingleCustomMirrorActionSheet(opt: VoiceModelPluginStore.MirrorSourceOption) {
+        showTrackedSheet {
+            ThemeHelper.showActionSheet(
+                context = this,
+                title = opt.shortName,
+                subtitle = opt.url,
+                options = listOf(
+                    ThemeHelper.SheetAction(
+                        title = "修改镜像源地址",
+                        subtitle = "编辑后自动参与下载竞速",
+                        onClick = { showAddOrEditCustomMirrorSheet(editOldUrl = opt.url) }
+                    ),
+                    ThemeHelper.SheetAction(
+                        title = "从列表删除",
+                        subtitle = "移除该自定义镜像源",
+                        isDangerous = true,
+                        onClick = {
+                            VoiceModelPluginStore.removeCustomMirror(this, opt.url)
+                            refreshUi()
+                            Toast.makeText(this, "已删除自定义镜像源", Toast.LENGTH_SHORT).show()
+                        }
+                    )
+                )
+            )
+        }
+    }
+
+    private fun showEngineModeSheet() {
+        val cur = VoiceModelPluginStore.getEngineMode(this)
+        val isDirect = cur == VoiceModelPluginStore.ENGINE_DIRECT_MAIN
+        val isLight = cur == VoiceModelPluginStore.ENGINE_LIGHT_HTTP
+        showTrackedSheet {
+            ThemeHelper.showActionSheet(
+                context = this,
+                title = "选择语音对话模式",
+                subtitle = "默认主会话直通（零传话损耗、无需额外模型）；偶尔省额度或极速闲聊可切轻量前厅",
+                options = listOf(
+                    ThemeHelper.SheetAction(
+                        title = if (isDirect) "✓ 主会话直通 · 需求整理模式（默认）" else "主会话直通 · 需求整理模式（默认）",
+                        subtitle = "直接发给当前主会话：100% 完整上下文、先口头理需求不动手、确认后派子 Agent 后台开整、回复自动口语播报",
+                        onClick = {
+                            VoiceModelPluginStore.setEngineMode(this, VoiceModelPluginStore.ENGINE_DIRECT_MAIN)
+                            VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
+                            refreshUi()
+                            Toast.makeText(this, "已切换为主会话直通（需求整理模式）", Toast.LENGTH_SHORT).show()
+                        }
+                    ),
+                    ThemeHelper.SheetAction(
+                        title = if (isLight) "✓ 轻量前厅 · 省额度极速闲聊" else "轻量前厅 · 省额度极速闲聊",
+                        subtitle = "走独立轻量模型 1~2 秒快速响应、物理只读省主模型额度，确认后再派单给主会话",
+                        onClick = {
+                            VoiceModelPluginStore.setEngineMode(this, VoiceModelPluginStore.ENGINE_LIGHT_HTTP)
+                            VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
+                            refreshUi()
+                            Toast.makeText(this, "已切换为轻量前厅（省额度 / 极速闲聊）", Toast.LENGTH_SHORT).show()
+                        }
+                    )
+                )
+            )
+        }
+    }
+
+    private fun showPcRouteSheet() {
+        val st = cachedPcStatus
+        val sub = when {
+            st != null && st.enabled && st.routeMode == "external" ->
+                "当前已锁定外部模型：${shortModelLabel(st.model)}（所有会话共用）"
+            st != null && st.enabled -> {
+                val fallbackSrc = st.routeSource.removePrefix("agent:").ifBlank { st.provider }
+                val fallbackDesc = if (fallbackSrc.isNotBlank()) {
+                    "$fallbackSrc · ${shortModelLabel(st.model)}"
+                } else {
+                    shortModelLabel(st.model)
+                }
+                "通话时按当前会话自动分配轻量前厅（默认兜底：$fallbackDesc）。Claude / Pi / Codex 优先用各自轻量模型，agy 自动复用本机最快轻源。"
+            }
+            else -> "通话时按当前会话自动分配前厅，无需单独配置"
+        }
+        showTrackedSheet {
+            ThemeHelper.showActionSheet(
+                context = this,
+                title = "电脑端模型路由",
+                subtitle = sub,
+                options = listOf(
+                    ThemeHelper.SheetAction(
+                        title = "指定默认模型源",
+                        subtitle = "扫描本机 pi / Claude / Codex 轻量配置",
+                        onClick = { scanAndPickAgentProfile() }
+                    ),
+                    ThemeHelper.SheetAction(
+                        title = "复制电脑端启动命令",
+                        subtitle = "iflyterm web --voice-from-agent auto",
+                        onClick = {
+                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("iflyterm-voice-cmd", "iflyterm web --voice-from-agent auto"))
+                            Toast.makeText(this, "已复制命令", Toast.LENGTH_SHORT).show()
+                        }
+                    )
+                )
+            )
+        }
+    }
+
+    private fun scanAndPickAgentProfile() {
+        Toast.makeText(this, "正在扫描电脑端可用模型...", Toast.LENGTH_SHORT).show()
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching { AgyChatApp.instance.api.fetchVoiceAgentProfiles() }
+            }
+            if (!isActivityAlive()) return@launch
+            res.onFailure { e ->
+                Toast.makeText(this@VoicePluginSettingsActivity, "扫描失败：${e.message ?: "请检查电脑连接"}", Toast.LENGTH_LONG).show()
+            }.onSuccess { profiles ->
+                val available = profiles.filter { it.available }
+                if (available.isEmpty()) {
+                    val reasons = profiles.joinToString("\n") { "• ${it.label}：${it.reason}" }
+                    showTrackedSheet {
+                        ThemeHelper.showConfirmSheet(
+                            context = this@VoicePluginSettingsActivity,
+                            title = "未发现可用模型源",
+                            message = reasons.ifBlank { "电脑端暂未检测到 pi / Claude / Codex 配置。" },
+                            positiveText = "知道了",
+                            negativeText = null,
+                            onPositive = {}
+                        )
+                    }
+                    return@onSuccess
+                }
+                showTrackedSheet {
+                    ThemeHelper.showActionSheet(
+                        context = this@VoicePluginSettingsActivity,
+                        title = "选择电脑端模型源",
+                        subtitle = "仅在电脑本地生效，密钥不回传手机",
+                        options = available.map { p ->
+                            ThemeHelper.SheetAction(
+                                title = p.label,
+                                subtitle = "${shortModelLabel(p.model)} · ${p.hostLabel}",
+                                onClick = { triggerImportFromAgent(p.source) }
+                            )
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    private fun triggerImportFromAgent(source: String) {
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { AgyChatApp.instance.api.importVoiceConfigFromAgent(source = source) }
+            }
+            if (!isActivityAlive()) return@launch
+            result.onSuccess {
+                Toast.makeText(this@VoicePluginSettingsActivity, "已切换为 $source 模型源", Toast.LENGTH_SHORT).show()
+                refreshPcStatus()
+            }.onFailure { e ->
+                Toast.makeText(this@VoicePluginSettingsActivity, "切换失败：${e.message ?: "请检查电脑连接"}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun ensurePrivacyConsentThenInstall(pack: VoiceModelPluginStore.VoiceModelPack) {
+        if (VoiceModelPluginStore.isPrivacyAccepted(this)) {
+            VoiceModelPluginStore.startBackgroundInstall(this, pack)
+            return
+        }
+        showTrackedSheet {
+            ThemeHelper.showConfirmSheet(
+                context = this,
+                title = "语音识别隐私说明",
+                message = "语音录音全程在手机端离线识别，原始音频不会上传；仅转写文字经加密通道发往你的电脑端模型整理与回复。",
+                positiveText = "开始下载 (~${pack.totalSizeMB} MB)",
+                negativeText = "取消",
+                onPositive = {
+                    VoiceModelPluginStore.setPrivacyAccepted(this, true)
+                    VoiceModelPluginStore.startBackgroundInstall(this, pack)
+                }
+            )
+        }
+    }
+
+    private fun confirmUninstallAll() {
+        showTrackedSheet {
+            ThemeHelper.showConfirmSheet(
+                context = this,
+                title = "清理离线模型",
+                message = "将删除本地下载的语音模型文件并释放空间，聊天输入框的通话按钮将暂时隐藏，随时可重新下载。",
+                positiveText = "确认清理",
+                negativeText = "取消",
+                isDangerous = true,
+                onPositive = {
+                    stopVoicePreviewUi()
+                    VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_STOP)
+                    VoiceModelPluginStore.cancelBackgroundInstall()
+                    VoiceModelPluginStore.uninstallAll(this)
+                    refreshUi()
+                    Toast.makeText(this, "已清理全部离线模型", Toast.LENGTH_SHORT).show()
+                }
+            )
+        }
+    }
+
+    private fun toggleVoicePreview() {
+        if (!previewFromSheet && (previewPlayer != null || previewBusy)) {
+            stopVoicePreviewUi()
+            return
+        }
+        val name = VoiceModelPluginStore.getAssistantName(this)
+        val voiceOpt = VoiceModelPluginStore.getTtsVoiceOption(this)
+        startVoicePreview(
+            voiceId = voiceOpt.id,
+            text = "你好，我是$name，有什么想法直接跟我说就行。",
+            fromSheet = false
+        )
+    }
+
+    private fun startVoicePreview(voiceId: String, text: String, fromSheet: Boolean) {
+        stopVoicePreviewUi()
+        val gen = previewGeneration
+        previewBusy = true
+        previewingVoiceId = voiceId
+        previewFromSheet = fromSheet
+        if (fromSheet) {
+            previewStateListener?.invoke(voiceId, PreviewPlaybackState.SYNTHESIZING)
+        } else if (::btnPreviewPill.isInitialized) {
+            btnPreviewPill.text = "合成中"
+        }
+
+        previewJob = scope.launch {
+            val bytes = withContext(Dispatchers.IO) {
+                runCatching {
+                    AgyChatApp.instance.api.synthesizeVoiceTts(
+                        text = text,
+                        voice = voiceId,
+                        rate = "+5%"
+                    )
+                }
+            }
+            if (!isActivityAlive() || gen != previewGeneration) return@launch
+            bytes.onFailure { e ->
+                previewBusy = false
+                previewingVoiceId = null
+                previewFromSheet = false
+                if (fromSheet) {
+                    previewStateListener?.invoke(null, PreviewPlaybackState.IDLE)
+                } else if (::btnPreviewPill.isInitialized) {
+                    btnPreviewPill.text = "试听"
+                }
+                Toast.makeText(
+                    this@VoicePluginSettingsActivity,
+                    "试听失败：${e.message ?: "请检查电脑连接"}",
+                    Toast.LENGTH_LONG
+                ).show()
+            }.onSuccess { mp3 ->
+                releasePreviewPlayer()
+                val prepared = withContext(Dispatchers.IO) {
+                    var localMp: MediaPlayer? = null
+                    var tmpFile: File? = null
+                    try {
+                        val f = File(cacheDir, "voice_preview_${gen}_${System.currentTimeMillis()}.mp3")
+                        f.writeBytes(mp3)
+                        tmpFile = f
+                        val mp = MediaPlayer()
+                        localMp = mp
+                        mp.apply {
+                            setAudioAttributes(
+                                AudioAttributes.Builder()
+                                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                    .build()
+                            )
+                            setDataSource(f.absolutePath)
+                            prepare()
+                        }
+                        currentCoroutineContext().ensureActive()
+                        Result.success(Pair(mp, f))
+                    } catch (ce: CancellationException) {
+                        runCatching { localMp?.release() }
+                        runCatching { tmpFile?.delete() }
+                        throw ce
+                    } catch (e: Throwable) {
+                        runCatching { localMp?.release() }
+                        runCatching { tmpFile?.delete() }
+                        Result.failure(e)
+                    }
+                }
+                if (!isActivityAlive() || gen != previewGeneration) {
+                    prepared.onSuccess { (mp, f) ->
+                        runCatching { mp.release() }
+                        runCatching { f.delete() }
+                    }
+                    return@launch
+                }
+                previewBusy = false
+                prepared.onFailure { e ->
+                    previewingVoiceId = null
+                    previewFromSheet = false
+                    if (fromSheet) {
+                        previewStateListener?.invoke(null, PreviewPlaybackState.IDLE)
+                    } else if (::btnPreviewPill.isInitialized) {
+                        btnPreviewPill.text = "试听"
+                    }
+                    Toast.makeText(
+                        this@VoicePluginSettingsActivity,
+                        "播放失败：${e.message}",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }.onSuccess { (mp, f) ->
+                    previewTempFile = f
+                    previewPlayer = mp
+                    if (fromSheet) {
+                        previewStateListener?.invoke(voiceId, PreviewPlaybackState.PLAYING)
+                    } else if (::btnPreviewPill.isInitialized) {
+                        btnPreviewPill.text = "停止"
+                    }
+                    mp.setOnCompletionListener {
+                        if (gen != previewGeneration) return@setOnCompletionListener
+                        releasePreviewPlayer()
+                        previewingVoiceId = null
+                        previewFromSheet = false
+                        if (isActivityAlive()) {
+                            if (fromSheet) {
+                                previewStateListener?.invoke(null, PreviewPlaybackState.IDLE)
+                            } else if (::btnPreviewPill.isInitialized) {
+                                btnPreviewPill.text = "试听"
+                            }
+                        }
+                    }
+                    mp.setOnErrorListener { _, _, _ ->
+                        if (gen != previewGeneration) return@setOnErrorListener true
+                        releasePreviewPlayer()
+                        previewingVoiceId = null
+                        previewFromSheet = false
+                        if (isActivityAlive()) {
+                            if (fromSheet) {
+                                previewStateListener?.invoke(null, PreviewPlaybackState.IDLE)
+                            } else if (::btnPreviewPill.isInitialized) {
+                                btnPreviewPill.text = "试听"
+                            }
+                        }
+                        true
+                    }
+                    val started = runCatching { mp.start() }
+                    if (started.isFailure) {
+                        releasePreviewPlayer()
+                        previewingVoiceId = null
+                        previewFromSheet = false
+                        if (isActivityAlive()) {
+                            if (fromSheet) {
+                                previewStateListener?.invoke(null, PreviewPlaybackState.IDLE)
+                            } else if (::btnPreviewPill.isInitialized) {
+                                btnPreviewPill.text = "试听"
+                            }
+                            Toast.makeText(
+                                this@VoicePluginSettingsActivity,
+                                "播放失败：${started.exceptionOrNull()?.message ?: "音频启动失败"}",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun releasePreviewPlayer() {
+        val player = previewPlayer
+        previewPlayer = null
+        if (player != null) {
+            runCatching {
+                if (player.isPlaying) player.stop()
+            }
+            runCatching {
+                player.release()
+            }
+        }
+        runCatching { previewTempFile?.delete() }
+        previewTempFile = null
+    }
+
+    private fun colorOf(resId: Int): Int = ContextCompat.getColor(this, resId)
+
+    private fun withAlpha(color: Int, alpha: Int): Int =
+        Color.argb(alpha.coerceIn(0, 255), Color.red(color), Color.green(color), Color.blue(color))
+
+    private fun roundedRect(fillColor: Int, radiusPx: Float): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radiusPx
+            setColor(fillColor)
+        }
+
+    private fun selectableRectDrawable(): android.graphics.drawable.Drawable? {
+        val tv = TypedValue()
+        return if (theme.resolveAttribute(android.R.attr.selectableItemBackground, tv, true) && tv.resourceId != 0) {
+            ContextCompat.getDrawable(this, tv.resourceId)
+        } else null
+    }
+
+    private fun selectableBorderlessDrawable(): android.graphics.drawable.Drawable? {
+        val tv = TypedValue()
+        return if (theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, tv, true) && tv.resourceId != 0) {
+            ContextCompat.getDrawable(this, tv.resourceId)
+        } else null
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun lp(top: Int = 0, bottom: Int = 0) =
+        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(top)
+            bottomMargin = dp(bottom)
+        }
+}

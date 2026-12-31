@@ -625,6 +625,24 @@ data class MonitorPayload(
     val serverTime: String
 )
 
+data class QueueStatusItem(
+    val id: String = "",
+    val position: Int = 0,
+    val summary: String = "",
+    val submittedAt: Long = 0L,
+    val submittedIso: String = "",
+    val dispatchedAt: Long = 0L,
+    val source: String = ""
+)
+
+data class SessionQueueStatus(
+    val runState: String = "idle",
+    val stateReason: String = "",
+    val pendingCount: Int = 0,
+    val inProgress: QueueStatusItem? = null,
+    val pendingItems: List<QueueStatusItem> = emptyList()
+)
+
 data class ChatSnapshot(
     val type: String, // snapshot | tail | page
     val conversationId: String,
@@ -648,6 +666,7 @@ data class ChatSnapshot(
     val hasActiveTasks: Boolean = false,
     val activeTasks: List<AgyTaskSummary> = emptyList(),
     val queuedPrompts: List<QueuedPrompt>? = null,
+    val queueStatus: SessionQueueStatus? = null,
     val hasServerDraft: Boolean = false,
     val draftText: String = "",
     val draftUpdatedAt: Long = 0L,
@@ -1162,6 +1181,7 @@ object AgyJsonParser {
         } else {
             null
         }
+        val queueStatus = parseQueueStatus(root.optJSONObject("queue_status"))
 
         val hasServerDraft = root.has("draft_text") && !root.isNull("draft_text")
         val serverDraftText = if (hasServerDraft) root.optString("draft_text", "") else ""
@@ -1204,6 +1224,7 @@ object AgyJsonParser {
             hasActiveTasks = hasActiveTasks,
             activeTasks = activeTasks,
             queuedPrompts = queuedPrompts,
+            queueStatus = queueStatus,
             hasServerDraft = hasServerDraft,
             draftText = serverDraftText,
             draftUpdatedAt = serverDraftUpdatedAt,
@@ -1213,6 +1234,40 @@ object AgyJsonParser {
             role = parsedRole,
             hasTeamField = hasTeamField,
             team = parsedTeam
+        )
+    }
+
+    fun parseQueueStatusItem(o: JSONObject?): QueueStatusItem? {
+        if (o == null) return null
+        val summary = o.optString("summary", "").trim()
+        if (summary.isEmpty()) return null
+        return QueueStatusItem(
+            id = o.optString("id", ""),
+            position = o.optInt("position", 0),
+            summary = summary,
+            submittedAt = o.optLong("submitted_at", 0L),
+            submittedIso = o.optString("submitted_at_iso", ""),
+            dispatchedAt = o.optLong("dispatched_at", 0L),
+            source = o.optString("source", "")
+        )
+    }
+
+    fun parseQueueStatus(o: JSONObject?): SessionQueueStatus? {
+        if (o == null) return null
+        val inProg = parseQueueStatusItem(o.optJSONObject("in_progress"))
+        val pending = mutableListOf<QueueStatusItem>()
+        val arr = o.optJSONArray("pending_items")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                parseQueueStatusItem(arr.optJSONObject(i))?.let { pending.add(it) }
+            }
+        }
+        return SessionQueueStatus(
+            runState = o.optString("run_state", "idle"),
+            stateReason = o.optString("state_reason", ""),
+            pendingCount = o.optInt("pending_count", pending.size),
+            inProgress = inProg,
+            pendingItems = pending
         )
     }
 

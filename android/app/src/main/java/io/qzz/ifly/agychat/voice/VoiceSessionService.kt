@@ -1,0 +1,4243 @@
+package io.qzz.ifly.agychat.voice
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioFormat
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaPlayer
+import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
+import android.media.audiofx.Visualizer
+import android.os.Build
+import android.os.Bundle
+import android.os.IBinder
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import io.qzz.ifly.agychat.AgyChatApp
+import io.qzz.ifly.agychat.BuildConfig
+import io.qzz.ifly.agychat.MainActivity
+import io.qzz.ifly.agychat.R
+import io.qzz.ifly.agychat.data.DiagLogStore
+import io.qzz.ifly.agychat.data.SoundEffectManager
+import io.qzz.ifly.agychat.data.VoiceChatStreamListener
+import io.qzz.ifly.agychat.data.VoiceMainReplyEvent
+import io.qzz.ifly.agychat.data.VoicePendingDispatch
+import io.qzz.ifly.agychat.data.VoicePushEventListener
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.getAndUpdate
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
+import java.io.File
+import java.nio.ByteOrder
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Foreground microphone service powering hands-free / walking / direct-call voice sessions.
+ *
+ * Key invariants:
+ * - Started ONLY from foreground UI after RECORD_AUDIO permission is granted (Android 15 compliant).
+ * - Keeps AgyChatApp bridge alive during screen-off via setVoiceSessionActive(true).
+ * - Suppresses SoundEffectManager during active calls to prevent AudioFocus collisions.
+ * - Uses 3-layer anti-early-send EOU + Barge-in interruption + 4s-pinged SSE + turn_id retry.
+ * - Natural speech playback powered by Microsoft Edge Neural TTS via PC server (/api/voice/tts)
+ *   with pipelined sentence pre-fetching, instant Barge-in stop, and Android TTS fallback.
+ * - Never auto-confirms dispatches; hands-free voice confirmation enforces multi-char short-code
+ *   matching + 3s revocable countdown.
+ */
+class VoiceSessionService : Service() {
+
+    enum class Phase {
+        IDLE,
+        INITIALIZING,
+        LISTENING,
+        BUFFERING_SEND,
+        THINKING,
+        SPEAKING,
+        HANGING_UP,
+        PAUSED,
+        ERROR
+    }
+
+    enum class AudioOutputRoute {
+        BLUETOOTH,
+        WIRED,
+        SPEAKER,
+        EARPIECE
+    }
+
+    enum class AudioInputRoute {
+        BLUETOOTH,
+        WIRED,
+        PHONE_MIC
+    }
+
+    data class TranscriptEntry(
+        val id: String,
+        val role: String, // "user" | "assistant" | "system"
+        val text: String,
+        val timestampMs: Long = System.currentTimeMillis(),
+        val isGreeting: Boolean = false
+    )
+
+    data class UiState(
+        val running: Boolean = false,
+        val phase: Phase = Phase.IDLE,
+        val mode: String = "brainstorm", // "brainstorm" | "handsfree"
+        val assistantName: String = VoiceModelPluginStore.DEFAULT_ASSISTANT_NAME,
+        val ttsVoiceLabel: String = "女声·晓晓",
+        val boundHostId: String = "",
+        val focusConvId: String = "",
+        val focusWtPid: Long = 0L,
+        val focusTitle: String = "",
+        val voiceSessionId: String = "",
+        val startedAtMs: Long = 0L,
+        val speakerOn: Boolean = true,
+        val micMuted: Boolean = false,
+        val mutedSpeechHintVisible: Boolean = false,
+        val micLevel: Float = 0f,
+        val livePartialText: String = "",
+        val statusHint: String = "未启动",
+        val commitBufferProgress: Float = 0f, // 0..1 during 1.8s anti-early-send countdown
+        val bluetoothScoActive: Boolean = false,
+        val audioOutputRoute: AudioOutputRoute = AudioOutputRoute.SPEAKER,
+        val audioInputRoute: AudioInputRoute = AudioInputRoute.PHONE_MIC,
+        val bluetoothHeadsetAvailable: Boolean = false,
+        val bluetoothHeadsetName: String = "",
+        val wiredHeadsetAvailable: Boolean = false,
+        val wiredHeadsetHasMic: Boolean = false,
+        val entries: List<TranscriptEntry> = emptyList(),
+        val pendingDispatch: VoicePendingDispatch? = null,
+        val revokeCountdownMs: Long = 0L,
+        val lastFailedTurnText: String = "",
+        val lastFailedTurnId: String = "",
+        val handoffDraftSeq: Long = 0L,
+        val handoffDraftHostId: String = "",
+        val handoffDraftHostEpoch: Long = 0L,
+        val handoffDraftConvId: String = "",
+        val handoffDraftPid: Long = 0L,
+        val handoffDraftText: String = ""
+    )
+
+    private data class TtsQueueItem(
+        val gen: Long,
+        val text: String,
+        val voiceId: String,
+        val audioDeferred: Deferred<ByteArray?>,
+        val activeCall: AtomicReference<Call?>,
+        val perf: VoiceTurnPerfTracker? = null
+    )
+
+    private data class UtterancePerfSnapshot(
+        val captureStartMono: Long,
+        val captureEndMono: Long,
+        val asrStartMono: Long,
+        val asrEndMono: Long,
+        val asrCpuMs: Long,
+        val asrFinalizeMs: Long,
+        val commitMono: Long
+    )
+
+    companion object {
+        private const val CHANNEL_ID = "iflyterm_voice_session"
+        private const val NOTIF_ID = 4901
+
+        const val ACTION_START = "io.qzz.ifly.agychat.voice.START"
+        const val ACTION_STOP = "io.qzz.ifly.agychat.voice.STOP"
+        const val ACTION_TOGGLE_PAUSE = "io.qzz.ifly.agychat.voice.TOGGLE_PAUSE"
+        const val ACTION_UNMUTE_MIC = "io.qzz.ifly.agychat.voice.UNMUTE_MIC"
+        const val ACTION_TOGGLE_SPEAKER = "io.qzz.ifly.agychat.voice.TOGGLE_SPEAKER"
+        const val ACTION_SET_AUDIO_OUTPUT = "io.qzz.ifly.agychat.voice.SET_AUDIO_OUTPUT"
+        const val ACTION_SET_AUDIO_INPUT = "io.qzz.ifly.agychat.voice.SET_AUDIO_INPUT"
+        const val ACTION_SEND_NOW = "io.qzz.ifly.agychat.voice.SEND_NOW"
+        const val ACTION_REFRESH_PREFS = "io.qzz.ifly.agychat.voice.REFRESH_PREFS"
+        const val ACTION_CONFIRM_DISPATCH = "io.qzz.ifly.agychat.voice.CONFIRM_DISPATCH"
+        const val ACTION_CANCEL_DISPATCH = "io.qzz.ifly.agychat.voice.CANCEL_DISPATCH"
+        const val ACTION_RETRY_FAILED_TURN = "io.qzz.ifly.agychat.voice.RETRY_FAILED"
+        const val ACTION_HARDWARE_DOUBLE_TAP = "io.qzz.ifly.agychat.voice.HW_DOUBLE_TAP"
+        const val ACTION_ANNOUNCE_EVENT = "io.qzz.ifly.agychat.voice.ANNOUNCE_EVENT"
+        const val EXTRA_MODE = "mode"
+        const val EXTRA_HOST_ID = "host_id"
+        const val EXTRA_HOST_EPOCH = "host_epoch"
+        const val EXTRA_FOCUS_CONV_ID = "focus_conv_id"
+        const val EXTRA_FOCUS_WT_PID = "focus_wt_pid"
+        const val EXTRA_FOCUS_TITLE = "focus_title"
+        const val EXTRA_ENQUEUE_IF_BUSY = "enqueue_if_busy"
+        const val EXTRA_ANNOUNCE_TEXT = "announce_text"
+        const val EXTRA_AUDIO_ROUTE = "audio_route"
+        const val ROUTE_BLUETOOTH = "bluetooth"
+        const val ROUTE_WIRED = "wired"
+        const val ROUTE_SPEAKER = "speaker"
+        const val ROUTE_EARPIECE = "earpiece"
+        const val ROUTE_PHONE_MIC = "phone_mic"
+        private const val PLAYBACK_ENVELOPE_BUCKET_MS = 33
+        private const val BARGE_IN_PREROLL_FRAMES = 10 // 10 * 40ms = 400ms pre-roll
+        private const val SPEAKER_AEC_CONVERGENCE_MS = 400L
+        private const val IDLE_AUTO_STOP_MS = 15L * 60_000L // auto-hangup after 15m of zero speech/activity when mic is active
+        private const val IDLE_AUTO_STOP_MUTED_MS = 60L * 60_000L // extend to 60m in muted listen-only mode (resets on every incoming push)
+
+        // Soft-mute speech attempt detection & anti-nagging reminder constants (local VAD-only, zero ASR/upload)
+        private const val MUTED_SPEECH_PROMPT_TEXT = "你没开麦克风，请打开麦克风交流。"
+        private const val MUTED_SPEECH_BANNER_HINT = "你没开麦克风，请打开麦克风交流"
+        private const val MUTED_SPEECH_REQUIRED_FRAMES_PRIVATE = 13 // ~520ms @ 40ms
+        private const val MUTED_SPEECH_REQUIRED_FRAMES_SPEAKER = 15 // ~600ms @ 40ms
+        private const val MUTED_SPEECH_MIN_LEVEL_PRIVATE = 0.14f
+        private const val MUTED_SPEECH_MIN_LEVEL_SPEAKER = 0.24f
+        private const val MUTED_SPEECH_VOICE_COOLDOWN_MS = 30_000L
+        private const val MUTED_SPEECH_UI_COOLDOWN_MS = 6_000L
+        private const val MUTED_SPEECH_MAX_VOICE_REMINDERS_PER_MUTE = 2
+        private const val MUTED_SPEECH_BANNER_AUTO_HIDE_MS = 10_000L
+
+        private val _state = MutableStateFlow(UiState())
+        val state: StateFlow<UiState> = _state
+        private val handoffDraftSeqCounter = AtomicLong(0L)
+        private val announceDedupLock = Any()
+        private var lastAnnouncedKey: String = ""
+        private var lastAnnouncedAtMs: Long = 0L
+
+        fun announceBoundSessionEvent(
+            context: Context,
+            hostId: String,
+            wtPid: Long,
+            conversationId: String,
+            event: String,
+            title: String = "",
+            stateReason: String = ""
+        ) {
+            val st = _state.value
+            if (!st.running) return
+            if (st.boundHostId.isBlank() || hostId != st.boundHostId) return
+            val matchPid = st.focusWtPid > 0L && wtPid > 0L && st.focusWtPid == wtPid
+            val matchConv = st.focusConvId.isNotBlank() && conversationId.isNotBlank() && st.focusConvId == conversationId
+            if (!matchPid && !matchConv) return
+
+            val key = "$hostId:$wtPid:$conversationId:$event"
+            val now = System.currentTimeMillis()
+            synchronized(announceDedupLock) {
+                if (key == lastAnnouncedKey && now - lastAnnouncedAtMs < 15_000L) return
+                lastAnnouncedKey = key
+                lastAnnouncedAtMs = now
+            }
+
+            val cleanReason = stateReason.replace(Regex("\\s+"), " ").trim()
+            val spoken = when (event) {
+                "completed" -> "当前会话刚刚完成了这一轮任务，随时可以问我结果。"
+                "needs_review" -> if (cleanReason.isNotBlank()) {
+                    "当前会话需要你拍板确认，原因是：${cleanReason.take(36)}。"
+                } else {
+                    "当前会话正在等你确认拍板，需要我帮你看看吗？"
+                }
+                "error" -> "当前会话执行遇到了一点异常，需要我帮你查一下吗？"
+                else -> return
+            }
+            sendCommand(context, ACTION_ANNOUNCE_EVENT) {
+                putExtra(EXTRA_ANNOUNCE_TEXT, spoken)
+            }
+        }
+
+        // High-frequency local microphone level channel (0f..1f) strictly decoupled from PC turns.
+        private val liveMicLevelBits = AtomicInteger(0)
+        private val liveMicLevelAtMs = AtomicLong(0L)
+
+        // High-frequency TTS playback output level channel (0f..1f) driven by real playback audio.
+        private val livePlaybackLevelBits = AtomicInteger(0)
+        private val livePlaybackLevelAtMs = AtomicLong(0L)
+
+        fun peekLiveMicLevel(): Float {
+            val ts = liveMicLevelAtMs.get()
+            if (ts <= 0L || System.currentTimeMillis() - ts > 320L) return 0f
+            val v = java.lang.Float.intBitsToFloat(liveMicLevelBits.get())
+            return if (v.isFinite()) v.coerceIn(0f, 1f) else 0f
+        }
+
+        private fun publishLiveMicLevel(level: Float) {
+            val clamped = if (level.isFinite()) level.coerceIn(0f, 1f) else 0f
+            liveMicLevelBits.set(java.lang.Float.floatToRawIntBits(clamped))
+            liveMicLevelAtMs.set(if (clamped > 0f) System.currentTimeMillis() else 0L)
+        }
+
+        fun peekLivePlaybackLevel(): Float {
+            val ts = livePlaybackLevelAtMs.get()
+            if (ts <= 0L || System.currentTimeMillis() - ts > 350L) return 0f
+            val v = java.lang.Float.intBitsToFloat(livePlaybackLevelBits.get())
+            return if (v.isFinite()) v.coerceIn(0f, 1f) else 0f
+        }
+
+        private fun publishLivePlaybackLevel(level: Float) {
+            val clamped = if (level.isFinite()) level.coerceIn(0f, 1f) else 0f
+            livePlaybackLevelBits.set(java.lang.Float.floatToRawIntBits(clamped))
+            livePlaybackLevelAtMs.set(if (clamped > 0f) System.currentTimeMillis() else 0L)
+        }
+
+        private fun normalizeAudioRmsPeak(rms: Float, peak: Float): Float {
+            val effective = maxOf(rms, peak * 0.45f)
+            val db = (20.0 * kotlin.math.log10(effective.coerceAtLeast(1e-5f).toDouble())).toFloat()
+            val linearDb = ((db + 50f) / 36f).coerceIn(0f, 1f)
+            return if (linearDb <= 0.04f) {
+                0f
+            } else {
+                Math.pow(linearDb.toDouble(), 1.15).toFloat().coerceIn(0f, 1f)
+            }
+        }
+
+        fun isRunning(): Boolean = _state.value.running
+
+        fun sendCommand(context: Context, action: String, extras: (Intent.() -> Unit)? = null) {
+            if (action == ACTION_START) {
+                val micGranted = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!micGranted) {
+                    publishLiveMicLevel(0f)
+                    _state.update {
+                        it.copy(
+                            running = false,
+                            phase = Phase.ERROR,
+                            micLevel = 0f,
+                            statusHint = "缺少麦克风权限，无法启动语音通话"
+                        )
+                    }
+                    return
+                }
+            }
+            val intent = Intent(context, VoiceSessionService::class.java).apply {
+                this.action = action
+                extras?.invoke(this)
+            }
+            if (action == ACTION_START) {
+                runCatching { ContextCompat.startForegroundService(context, intent) }
+                    .onFailure { DiagLogStore.log("Voice", "startForegroundService($action) failed: ${it.message}") }
+            } else if (_state.value.running) {
+                runCatching { context.startService(intent) }
+                    .onFailure { DiagLogStore.log("Voice", "startService($action) ignored: ${it.message}") }
+            }
+        }
+    }
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var initJob: Job? = null
+    private var identitySyncJob: Job? = null
+    private var ttsWorkerJob: Job? = null
+    private var engine: VoicePluginEngine? = null
+    @Volatile
+    private var audioRecord: AudioRecord? = null
+    private var aec: AcousticEchoCanceler? = null
+    private var ns: NoiseSuppressor? = null
+    private var audioThread: Thread? = null
+    private val recording = AtomicBoolean(false)
+    private val stopping = AtomicBoolean(false)
+    private val hangingUp = AtomicBoolean(false)
+    private var hangupWatchdogJob: Job? = null
+    private var idleWatchdogJob: Job? = null
+    private val mutedBannerHideJobRef = AtomicReference<Job?>(null)
+    @Volatile
+    private var pendingCancelSyncJob: Job? = null
+    @Volatile
+    private var lastVoiceActivityAtMs: Long = 0L
+
+    @Volatile
+    private var remindedPendingDispatchId: String = ""
+    @Volatile
+    private var lastSyncedVoiceId: String = ""
+    private var lastSyncedEngineMode: String = ""
+    @Volatile
+    private var autoBargeInEnabled: Boolean = true
+    @Volatile
+    private var bargeInSensitivity: String = VoiceModelPluginStore.BARGE_IN_SENS_BALANCED
+    @Volatile
+    private var mutedSpeechReminderEnabled: Boolean = true
+    @Volatile
+    private var navFilterMode: String = VoiceModelPluginStore.NAV_FILTER_SMART
+    @Volatile
+    private var perfTraceEnabled: Boolean = false
+    @Volatile
+    private var micMutedFlag: Boolean = false
+    @Volatile
+    private var hangupRequestedByServer: Boolean = false
+    @Volatile
+    private var hangupServerFarewell: String = ""
+
+    // Soft-mute speech-attempt reminder state (audio thread resets via mutedSpeechResetPending;
+    // cooldowns & counters use atomics so UI/serviceScope and audio thread never race).
+    private val mutedSpeechResetPending = AtomicBoolean(false)
+    private val mutedSpeechVoiceCount = AtomicInteger(0)
+    private val mutedSpeechLastVoiceAtMs = AtomicLong(0L)
+    private val mutedSpeechLastUiAtMs = AtomicLong(0L)
+    private val mutedReminderPlaying = AtomicBoolean(false)
+
+    // Privacy-safe E2E performance tracking state (unused / zero-alloc when perfTraceEnabled == false)
+    // Audio-thread-owned utterance counters; cross-thread resets signal via utterancePerfResetPending.
+    private var utteranceCaptureStartMono: Long = 0L
+    private var utteranceCaptureEndMono: Long = 0L
+    private var utteranceAsrStartMono: Long = 0L
+    private var utteranceAsrCpuNs: Long = 0L
+    private val utterancePerfResetPending = AtomicBoolean(false)
+    private val activeTurnPerfRef = AtomicReference<VoiceTurnPerfTracker?>(null)
+    private val pendingPushPerfByTrace = ConcurrentHashMap<String, VoiceTurnPerfTracker>()
+
+    private fun resetUtterancePerfCounters() {
+        utterancePerfResetPending.set(true)
+    }
+
+    private fun putPendingPushPerf(tracker: VoiceTurnPerfTracker) {
+        val nowMono = android.os.SystemClock.elapsedRealtime()
+        val ttlMs = 180_000L
+        val it = pendingPushPerfByTrace.entries.iterator()
+        while (it.hasNext()) {
+            val entry = it.next()
+            if (nowMono - entry.value.createdAtMono > ttlMs) {
+                it.remove()
+                entry.value.markError("push", "push_wait_timeout")
+                entry.value.finishAndReport("timeout")
+            }
+        }
+        while (pendingPushPerfByTrace.size >= 16) {
+            val oldest = pendingPushPerfByTrace.entries.minByOrNull { it.value.createdAtMono } ?: break
+            if (pendingPushPerfByTrace.remove(oldest.key, oldest.value)) {
+                oldest.value.markError("push", "push_queue_evicted")
+                oldest.value.finishAndReport("cancelled")
+            }
+        }
+        pendingPushPerfByTrace[tracker.traceId] = tracker
+    }
+
+    private fun syncPerfToggleWithHostResponse(resp: org.json.JSONObject?, hostTag: io.qzz.ifly.agychat.HostTag) {
+        val localOn = VoiceModelPluginStore.isPerfTraceEnabled(this)
+        val dirty = VoiceModelPluginStore.isPerfTraceDirty(this)
+        val hasServerFlag = resp != null && resp.has("perf_trace_enabled")
+        val serverOn = if (hasServerFlag) resp!!.optBoolean("perf_trace_enabled", false) else null
+        when {
+            dirty || (localOn && serverOn == false) -> {
+                perfTraceEnabled = localOn
+                VoiceTurnPerfTracker.syncConfigAsync(applicationContext, localOn, hostTag)
+            }
+            serverOn != null && serverOn != localOn -> {
+                // Local is clean and server has a newer CLI/MCP toggle (serverOn == true while localOn == false).
+                perfTraceEnabled = serverOn
+                VoiceModelPluginStore.setPerfTraceEnabled(this, serverOn, markDirty = false)
+            }
+        }
+    }
+
+    // Natural neural TTS pipeline + system TTS fallback
+    private val ttsLock = Any()
+    private val playerLock = Any()
+    private val bargeInLock = Any()
+    private val audioLifecycleLock = Any()
+    private val ttsPrefetchSemaphore = Semaphore(2)
+    private var ttsChannel = Channel<TtsQueueItem>(Channel.UNLIMITED)
+    private val inFlightTtsItems = ConcurrentHashMap.newKeySet<TtsQueueItem>()
+    private var activePlayer: MediaPlayer? = null
+    private var activePlayerDone: CompletableDeferred<Boolean>? = null
+    private val ttsSeq = AtomicLong(0L)
+    @Volatile
+    private var playbackStartedAtMs: Long = 0L
+    @Volatile
+    private var currentAssistantEntryId: String = ""
+    @Volatile
+    private var currentAssistantTurnId: String = ""
+    @Volatile
+    private var currentAssistantPlayedText: String = ""
+    @Volatile
+    private var pendingInterruptedSpokenText: String = ""
+    @Volatile
+    private var pendingInterruptedTurnId: String = ""
+
+    private var tts: TextToSpeech? = null
+    private val ttsReady = AtomicBoolean(false)
+    private val fallbackUtteranceWaiters = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
+
+    private val ttsPendingUtterances = AtomicInteger(0)
+    private val ttsGeneration = AtomicLong(0L)
+    private val confirmingDispatchId = AtomicReference<String?>(null)
+    private val sseTurnDone = AtomicBoolean(true)
+    private val sentenceChunker = SpokenSentenceChunker()
+
+    private var audioManager: AudioManager? = null
+    private var focusRequest: AudioFocusRequest? = null
+    private var scoReceiverRegistered = false
+    private var commDeviceListener: Any? = null
+    private var audioDeviceCallback: AudioDeviceCallback? = null
+
+    @Volatile
+    private var audioFocusLost: Boolean = false
+
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_LOSS,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                // System phone call or higher-priority audio took focus: release MODE_IN_COMMUNICATION
+                // and stop current TTS playback so phone calls are never disrupted.
+                audioFocusLost = true
+                stopPlaybackOnly()
+                audioManager?.let { am ->
+                    runCatching {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            am.clearCommunicationDevice()
+                        }
+                        am.mode = AudioManager.MODE_NORMAL
+                    }
+                }
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                audioFocusLost = false
+                if (_state.value.running && !stopping.get() && !hangingUp.get()) {
+                    applyAudioOutputRoute()
+                    drainNextPendingPushIfIdle()
+                }
+            }
+        }
+    }
+
+    @Volatile
+    private var activeSseCall: Call? = null
+    private val pushStreamLock = Any()
+    private val pushStreamGen = AtomicLong(0L)
+    @Volatile
+    private var pushEventsCall: Call? = null
+    private var pushReconnectJob: Job? = null
+    @Volatile
+    private var pushStreamConnected: Boolean = false
+    private val pushQueueLock = Any()
+    private var pushBroadcastInFlight: Boolean = false
+    private val announcedPushKeys = LinkedHashSet<String>()
+    private val pendingPushQueue = ArrayDeque<VoiceMainReplyEvent>()
+    private var revokeCountdownJob: Job? = null
+    private var voiceSessionId: String = "v_" + UUID.randomUUID().toString().replace("-", "").take(12)
+    private var currentMode: String = "brainstorm"
+    @Volatile
+    private var boundHostId: String = ""
+    @Volatile
+    private var boundHostEpoch: Long = 0L
+    @Volatile
+    private var focusConvId: String = ""
+    @Volatile
+    private var focusWtPid: Long = 0L
+    @Volatile
+    private var focusTitle: String = ""
+
+    // EOU tracking accessed on audio thread
+    @Volatile
+    private var lastSpeechAtMs: Long = 0L
+    @Volatile
+    private var bufferStartedAtMs: Long = 0L
+    @Volatile
+    private var echoGuardUntilMs: Long = 0L
+    @Volatile
+    private var latestPartial: String = ""
+    @Volatile
+    private var forceSendRequested: Boolean = false
+    @Volatile
+    private var revokeListeningArmed: Boolean = false
+    private var bargeInSpeechFrames: Int = 0
+
+    @Volatile
+    private var desiredOutputRoute: AudioOutputRoute = AudioOutputRoute.SPEAKER
+    @Volatile
+    private var desiredInputRoute: AudioInputRoute = AudioInputRoute.PHONE_MIC
+    @Volatile
+    private var usingLegacyScoFallback: Boolean = false
+    private var legacyScoTimeoutJob: Job? = null
+    private val knownBtDeviceIds = HashSet<Int>()
+    private val knownWiredDeviceIds = HashSet<Int>()
+
+    private val scoReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED) return
+            val st = intent.getIntExtra(AudioManager.EXTRA_SCO_AUDIO_STATE, -1)
+            val connected = st == AudioManager.SCO_AUDIO_STATE_CONNECTED
+            val am = audioManager ?: return
+            if (st == AudioManager.SCO_AUDIO_STATE_DISCONNECTED) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val commType = runCatching { am.communicationDevice?.type }.getOrNull()
+                    if (commType == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || commType == AudioDeviceInfo.TYPE_BLE_HEADSET) {
+                        // Modern API 31+ communication device owns the Bluetooth route; ignore stale/sticky SCO disconnect.
+                        return
+                    }
+                }
+                refreshAvailableAudioDevices(am)
+                if (desiredOutputRoute == AudioOutputRoute.BLUETOOTH || desiredInputRoute == AudioInputRoute.BLUETOOTH) {
+                    // Bluetooth SCO dropped or rejected while BT was requested: fall back cleanly to wired/speaker + phone mic.
+                    val btStillAvail = _state.value.bluetoothHeadsetAvailable
+                    if (!btStillAvail || usingLegacyScoFallback) {
+                        usingLegacyScoFallback = false
+                        legacyScoTimeoutJob?.cancel()
+                        legacyScoTimeoutJob = null
+                        desiredOutputRoute = if (_state.value.wiredHeadsetAvailable) AudioOutputRoute.WIRED else AudioOutputRoute.SPEAKER
+                        desiredInputRoute = if (_state.value.wiredHeadsetHasMic) AudioInputRoute.WIRED else AudioInputRoute.PHONE_MIC
+                        if (_state.value.running && !stopping.get()) {
+                            applyAudioRoutes(desiredOutputRoute, desiredInputRoute, announceHint = false)
+                        }
+                    } else {
+                        updateState { it.copy(bluetoothScoActive = false) }
+                    }
+                } else {
+                    updateState { it.copy(bluetoothScoActive = false) }
+                    if (_state.value.running && !stopping.get()) {
+                        runCatching { am.isBluetoothScoOn = false }
+                    }
+                }
+                return
+            }
+            if (connected && _state.value.running && !stopping.get()) {
+                legacyScoTimeoutJob?.cancel()
+                legacyScoTimeoutJob = null
+                refreshAvailableAudioDevices(am)
+                if (desiredOutputRoute == AudioOutputRoute.BLUETOOTH || desiredInputRoute == AudioInputRoute.BLUETOOTH) {
+                    updateState {
+                        it.copy(
+                            bluetoothScoActive = true,
+                            speakerOn = false,
+                            audioOutputRoute = AudioOutputRoute.BLUETOOTH,
+                            audioInputRoute = desiredInputRoute
+                        )
+                    }
+                    synchronized(audioLifecycleLock) {
+                        if (!stopping.get() && _state.value.running) {
+                            applyPreferredMicInput(am, desiredInputRoute)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        currentMode = VoiceModelPluginStore.getDefaultMode(this)
+        lastSyncedVoiceId = VoiceModelPluginStore.getTtsVoice(this)
+        lastSyncedEngineMode = VoiceModelPluginStore.getEngineMode(this)
+        autoBargeInEnabled = VoiceModelPluginStore.isAutoBargeInEnabled(this)
+        bargeInSensitivity = VoiceModelPluginStore.getBargeInSensitivity(this)
+        mutedSpeechReminderEnabled = VoiceModelPluginStore.isMutedSpeechReminderEnabled(this)
+        navFilterMode = VoiceModelPluginStore.getNavFilterMode(this)
+        perfTraceEnabled = VoiceModelPluginStore.isPerfTraceEnabled(this)
+        initSystemTtsFallback()
+        startTtsPlaybackWorker()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_START -> handleStart(
+                requestedMode = intent.getStringExtra(EXTRA_MODE),
+                requestedHostId = intent.getStringExtra(EXTRA_HOST_ID).orEmpty(),
+                requestedHostEpoch = intent.getLongExtra(EXTRA_HOST_EPOCH, -1L),
+                requestedFocusConvId = intent.getStringExtra(EXTRA_FOCUS_CONV_ID).orEmpty(),
+                requestedFocusPid = intent.getLongExtra(EXTRA_FOCUS_WT_PID, 0L),
+                requestedFocusTitle = intent.getStringExtra(EXTRA_FOCUS_TITLE).orEmpty()
+            )
+            ACTION_STOP -> stopSessionAndSelf()
+            ACTION_TOGGLE_PAUSE -> handleTogglePause()
+            ACTION_UNMUTE_MIC -> handleUnmuteMicOnly()
+            ACTION_TOGGLE_SPEAKER -> handleToggleSpeaker()
+            ACTION_SET_AUDIO_OUTPUT -> handleSetAudioOutput(intent.getStringExtra(EXTRA_AUDIO_ROUTE).orEmpty())
+            ACTION_SET_AUDIO_INPUT -> handleSetAudioInput(intent.getStringExtra(EXTRA_AUDIO_ROUTE).orEmpty())
+            ACTION_SEND_NOW -> handleManualSendNow()
+            ACTION_REFRESH_PREFS -> {
+                val name = VoiceModelPluginStore.getAssistantName(this)
+                val voiceOpt = VoiceModelPluginStore.getTtsVoiceOption(this)
+                val engineMode = VoiceModelPluginStore.getEngineMode(this)
+                autoBargeInEnabled = VoiceModelPluginStore.isAutoBargeInEnabled(this)
+                bargeInSensitivity = VoiceModelPluginStore.getBargeInSensitivity(this)
+                val newMutedReminderOn = VoiceModelPluginStore.isMutedSpeechReminderEnabled(this)
+                mutedSpeechReminderEnabled = newMutedReminderOn
+                if (!newMutedReminderOn) {
+                    resetMutedSpeechReminderState(hideBanner = true)
+                }
+                navFilterMode = VoiceModelPluginStore.getNavFilterMode(this)
+                val newPerfOn = VoiceModelPluginStore.isPerfTraceEnabled(this)
+                perfTraceEnabled = newPerfOn
+                if (!newPerfOn) {
+                    activeTurnPerfRef.getAndSet(null)?.discardWithoutReporting()
+                    pendingPushPerfByTrace.values.forEach { it.discardWithoutReporting() }
+                    pendingPushPerfByTrace.clear()
+                    resetUtterancePerfCounters()
+                }
+                val cur = _state.value
+                val identityChanged = cur.assistantName != name ||
+                    lastSyncedVoiceId != voiceOpt.id ||
+                    cur.ttsVoiceLabel != voiceOpt.shortLabel
+                val modeChanged = lastSyncedEngineMode != engineMode
+                if (identityChanged || modeChanged) {
+                    lastSyncedVoiceId = voiceOpt.id
+                    lastSyncedEngineMode = engineMode
+                    val modeLabel = VoiceModelPluginStore.getEngineModeShortLabel(this)
+                    val nextHint = when {
+                        modeChanged && !identityChanged -> "已切换对话模式：$modeLabel"
+                        modeChanged -> "已更新设置：$name · $modeLabel"
+                        else -> "已更新设置：$name · ${voiceOpt.shortLabel}"
+                    }
+                    updateState {
+                        it.copy(
+                            assistantName = name,
+                            ttsVoiceLabel = voiceOpt.shortLabel,
+                            statusHint = nextHint
+                        )
+                    }
+                    updateNotification(
+                        if (micMutedFlag) "麦已静音 · 持续播报主会话新回复" else "聆听中 · 麦克风收音中"
+                    )
+                    val sidNow = voiceSessionId
+                    val hId = boundHostId
+                    val hEpoch = boundHostEpoch
+                    if (cur.running && sidNow.isNotBlank() && hId.isNotBlank()) {
+                        // Latest-wins: cancel any in-flight identity sync so older switches cannot overwrite newer ones.
+                        identitySyncJob?.cancel()
+                        identitySyncJob = serviceScope.launch(Dispatchers.IO) {
+                            runCatching {
+                                AgyChatApp.instance.api.updateVoiceSessionIdentity(
+                                    voiceSessionId = sidNow,
+                                    assistantName = name,
+                                    ttsVoice = voiceOpt.id,
+                                    ttsVoiceLabel = voiceOpt.shortLabel,
+                                    engineMode = engineMode,
+                                    hostTag = io.qzz.ifly.agychat.HostTag(hId, hEpoch)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            ACTION_CONFIRM_DISPATCH -> {
+                val enqueue = intent.getBooleanExtra(EXTRA_ENQUEUE_IF_BUSY, true)
+                confirmPendingDispatchNow(enqueue)
+            }
+            ACTION_CANCEL_DISPATCH -> {
+                cancelPendingDispatch("已取消派发草稿")
+                drainNextPendingPushIfIdle()
+            }
+            ACTION_RETRY_FAILED_TURN -> retryLastFailedTurn()
+            ACTION_HARDWARE_DOUBLE_TAP -> handleHardwareDoubleTap()
+            ACTION_ANNOUNCE_EVENT -> {
+                val spoken = intent.getStringExtra(EXTRA_ANNOUNCE_TEXT).orEmpty().trim()
+                if (spoken.isNotEmpty()) {
+                    handleAnnounceEvent(spoken)
+                }
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun handleStart(
+        requestedMode: String?,
+        requestedHostId: String,
+        requestedHostEpoch: Long,
+        requestedFocusConvId: String,
+        requestedFocusPid: Long,
+        requestedFocusTitle: String
+    ) {
+        if (!hasRecordAudioPermission()) {
+            updateState {
+                it.copy(
+                    running = false,
+                    phase = Phase.ERROR,
+                    statusHint = "缺少麦克风权限，无法启动语音通话"
+                )
+            }
+            stopSelf()
+            return
+        }
+        val app = AgyChatApp.instance
+        val effHostId = requestedHostId.ifBlank { app.getActiveHostId() }
+        val effHostEpoch = if (requestedHostEpoch >= 0L) requestedHostEpoch else app.currentHostEpoch()
+
+        if (requestedMode != null) {
+            currentMode = if (requestedMode == "handsfree") "handsfree" else "brainstorm"
+        }
+        val switchedSession = (requestedFocusPid > 0L && requestedFocusPid != focusWtPid) ||
+            (effHostId.isNotBlank() && boundHostId.isNotBlank() && effHostId != boundHostId)
+        boundHostId = effHostId
+        boundHostEpoch = effHostEpoch
+        if (requestedFocusConvId.isNotBlank() || switchedSession) {
+            focusConvId = requestedFocusConvId.trim()
+        }
+        if (requestedFocusPid > 0L) {
+            focusWtPid = requestedFocusPid
+            focusTitle = requestedFocusTitle.trim()
+        }
+        if (switchedSession) {
+            voiceSessionId = "v_" + UUID.randomUUID().toString().replace("-", "").take(12)
+            remindedPendingDispatchId = ""
+        }
+        hangingUp.set(false)
+        audioFocusLost = false
+        hangupRequestedByServer = false
+        hangupServerFarewell = ""
+        hangupWatchdogJob?.cancel()
+        hangupWatchdogJob = null
+        if (switchedSession || !_state.value.running) {
+            pendingCancelSyncJob?.cancel()
+            pendingCancelSyncJob = null
+        }
+
+        val assistantName = VoiceModelPluginStore.getAssistantName(this)
+        val voiceOpt = VoiceModelPluginStore.getTtsVoiceOption(this)
+        lastSyncedVoiceId = voiceOpt.id
+        lastSyncedEngineMode = VoiceModelPluginStore.getEngineMode(this)
+        autoBargeInEnabled = VoiceModelPluginStore.isAutoBargeInEnabled(this)
+        bargeInSensitivity = VoiceModelPluginStore.getBargeInSensitivity(this)
+        mutedSpeechReminderEnabled = VoiceModelPluginStore.isMutedSpeechReminderEnabled(this)
+        navFilterMode = VoiceModelPluginStore.getNavFilterMode(this)
+        perfTraceEnabled = VoiceModelPluginStore.isPerfTraceEnabled(this)
+        lastVoiceActivityAtMs = System.currentTimeMillis()
+        if (switchedSession || !_state.value.running) {
+            resetMutedSpeechReminderState(hideBanner = true)
+        }
+
+        val notif = buildNotification("正在连接 $assistantName...")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
+
+        if (_state.value.running) {
+            if (switchedSession) {
+                stopVoicePushStream()
+                interruptPlaybackAndUpstream()
+                cancelRevokeCountdown()
+                resetAssistantTurnTracking(clearPendingInterrupted = true)
+                activeTurnPerfRef.getAndSet(null)?.finishAndReport("cancelled")
+                pendingPushPerfByTrace.values.forEach { it.finishAndReport("cancelled") }
+                pendingPushPerfByTrace.clear()
+                resetUtterancePerfCounters()
+                synchronized(pushQueueLock) {
+                    pushBroadcastInFlight = false
+                    announcedPushKeys.clear()
+                    pendingPushQueue.clear()
+                }
+                updateState {
+                    it.copy(
+                        assistantName = assistantName,
+                        ttsVoiceLabel = voiceOpt.shortLabel,
+                        boundHostId = boundHostId,
+                        focusConvId = focusConvId,
+                        focusWtPid = focusWtPid,
+                        focusTitle = focusTitle,
+                        voiceSessionId = voiceSessionId,
+                        entries = emptyList(),
+                        pendingDispatch = null,
+                        revokeCountdownMs = 0L,
+                        phase = Phase.LISTENING,
+                        statusHint = "已切换到会话：${focusTitle.ifBlank { "#$focusWtPid" }}"
+                    )
+                }
+                val startTag = io.qzz.ifly.agychat.HostTag(boundHostId, boundHostEpoch)
+                val engineMode = VoiceModelPluginStore.getEngineMode(this@VoiceSessionService)
+                serviceScope.launch {
+                    val resp = runCatching {
+                        app.api.startVoiceSession(
+                            voiceSessionId = voiceSessionId,
+                            focusWtPid = focusWtPid,
+                            mode = currentMode,
+                            assistantName = assistantName,
+                            ttsVoice = voiceOpt.id,
+                            ttsVoiceLabel = voiceOpt.shortLabel,
+                            engineMode = engineMode,
+                            hostTag = startTag
+                        )
+                    }.getOrNull()
+                    syncPerfToggleWithHostResponse(resp, startTag)
+                    if (_state.value.running && !stopping.get() && !hangingUp.get()) {
+                        startVoicePushStream()
+                    }
+                }
+            } else {
+                updateState {
+                    it.copy(
+                        assistantName = assistantName,
+                        ttsVoiceLabel = voiceOpt.shortLabel,
+                        boundHostId = boundHostId,
+                        focusConvId = focusConvId,
+                        focusWtPid = focusWtPid,
+                        focusTitle = focusTitle
+                    )
+                }
+            }
+            return
+        }
+        stopping.set(false)
+        micMutedFlag = false
+        resetAssistantTurnTracking(clearPendingInterrupted = true)
+
+        app.setVoiceSessionActive(true)
+        SoundEffectManager.setVoiceCallSuppressed(true)
+        updateState { prev ->
+            UiState(
+                running = true,
+                phase = Phase.INITIALIZING,
+                mode = currentMode,
+                assistantName = assistantName,
+                ttsVoiceLabel = voiceOpt.shortLabel,
+                boundHostId = boundHostId,
+                focusConvId = focusConvId,
+                focusWtPid = focusWtPid,
+                focusTitle = focusTitle,
+                voiceSessionId = voiceSessionId,
+                startedAtMs = System.currentTimeMillis(),
+                speakerOn = true,
+                statusHint = "正在唤醒 $assistantName...",
+                handoffDraftSeq = prev.handoffDraftSeq,
+                handoffDraftHostId = prev.handoffDraftHostId,
+                handoffDraftHostEpoch = prev.handoffDraftHostEpoch,
+                handoffDraftConvId = prev.handoffDraftConvId,
+                handoffDraftPid = prev.handoffDraftPid,
+                handoffDraftText = prev.handoffDraftText
+            )
+        }
+
+        initJob?.cancel()
+        initJob = serviceScope.launch {
+            var created: VoicePluginEngine? = null
+            try {
+                if (!VoicePluginProvider.isSupportedInBuild()) {
+                    throw IllegalStateException("当前构建不含语音插件运行时")
+                }
+                val packId = VoiceModelPluginStore.getActivePackId(this@VoiceSessionService)
+                val files = VoiceModelPluginStore.resolveInstalledFiles(this@VoiceSessionService, packId)
+                    ?: throw IllegalStateException("尚未安装端侧语音模型包，请先在插件设置中下载")
+
+                val eng = VoicePluginProvider.createEngine()
+                eng.initialize(files, 16000)
+                created = eng
+                if (!isActive || !_state.value.running || stopping.get()) {
+                    eng.release()
+                    return@launch
+                }
+                engine = eng
+
+                val startTag = io.qzz.ifly.agychat.HostTag(boundHostId, boundHostEpoch)
+                val engineMode = VoiceModelPluginStore.getEngineMode(this@VoiceSessionService)
+                var serverGreeting = ""
+                val statusHint = runCatching {
+                    val resp = app.api.startVoiceSession(
+                        voiceSessionId = voiceSessionId,
+                        focusWtPid = focusWtPid,
+                        mode = currentMode,
+                        assistantName = assistantName,
+                        ttsVoice = voiceOpt.id,
+                        ttsVoiceLabel = voiceOpt.shortLabel,
+                        engineMode = engineMode,
+                        hostTag = startTag
+                    )
+                    syncPerfToggleWithHostResponse(resp, startTag)
+                    serverGreeting = if (resp.isNull("greeting")) "" else resp.optString("greeting", "").trim().take(120)
+                    val bootstrapped = resp.optBoolean("subagent_bootstrapped", false)
+                    val respEngine = resp.optString("engine_mode", engineMode).trim()
+                    val assignedModel = resp.optString("model", "").trim()
+                    when {
+                        respEngine == VoiceModelPluginStore.ENGINE_DIRECT_MAIN ->
+                            "主会话直通已就绪（需求整理模式），请直接说话"
+                        bootstrapped -> "$assistantName 已就绪（已唤醒 agy 子代理，请直接说话）"
+                        assignedModel.isNotEmpty() -> "$assistantName 已就绪 ($assignedModel)，请直接说话"
+                        else -> "$assistantName 已就绪，请直接说话"
+                    }
+                }.getOrElse {
+                    if (engineMode == VoiceModelPluginStore.ENGINE_DIRECT_MAIN) {
+                        "主会话直通已就绪，请直接说话"
+                    } else {
+                        runCatching {
+                            val st = app.api.fetchVoiceStatus()
+                            if (!st.enabled) {
+                                "PC 端未检测到轻量模型源，可切换为「主会话直通」或配置轻量模型"
+                            } else {
+                                "$assistantName 已就绪 (${st.model})，请直接说话"
+                            }
+                        }.getOrElse { "聆听中（等待连接电脑端）" }
+                    }
+                }
+
+                val startedAudio = synchronized(audioLifecycleLock) {
+                    if (!isActive || !_state.value.running || stopping.get()) {
+                        false
+                    } else {
+                        setupBluetoothAudioIfConnected()
+                        startAudioCaptureLoop()
+                        true
+                    }
+                }
+                if (!startedAudio) {
+                    return@launch
+                }
+                startIdleBatteryWatchdog()
+                updateState {
+                    it.copy(
+                        phase = Phase.LISTENING,
+                        statusHint = statusHint
+                    )
+                }
+                updateNotification("聆听中 · 麦克风收音中")
+                startVoicePushStream()
+                val curSt = _state.value
+                val pushInFlight = synchronized(pushQueueLock) { pushBroadcastInFlight || pendingPushQueue.isNotEmpty() }
+                if (curSt.running && curSt.phase == Phase.LISTENING &&
+                    !micMutedFlag && !audioFocusLost && !stopping.get() && !hangingUp.get() &&
+                    latestPartial.isBlank() && !pushInFlight
+                ) {
+                    val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+                    val greeting = serverGreeting.ifBlank {
+                        VoiceTurnController.buildWarmGreeting(assistantName, hour)
+                    }
+                    if (greeting.isNotBlank()) {
+                        appendEntry("assistant", greeting, isGreeting = true)
+                        updateState { st ->
+                            if (st.phase == Phase.LISTENING) {
+                                st.copy(phase = Phase.SPEAKING, statusHint = statusHint)
+                            } else {
+                                st
+                            }
+                        }
+                        if (!speakQuickPrompt(greeting)) {
+                            if (!stopping.get() && !hangingUp.get() && _state.value.phase == Phase.SPEAKING) {
+                                updateState { it.copy(phase = Phase.LISTENING, statusHint = statusHint) }
+                            }
+                            drainNextPendingPushIfIdle()
+                        }
+                    } else {
+                        drainNextPendingPushIfIdle()
+                    }
+                } else {
+                    drainNextPendingPushIfIdle()
+                }
+            } catch (t: Throwable) {
+                if (!isActive || stopping.get()) {
+                    runCatching { created?.release() }
+                    return@launch
+                }
+                runCatching { created?.release() }
+                appendEntry("system", "初始化失败：${t.message ?: "未知错误"}")
+                updateState {
+                    it.copy(
+                        phase = Phase.ERROR,
+                        statusHint = "启动失败：${t.message ?: "请检查模型包"}"
+                    )
+                }
+                delay(1500)
+                stopSessionAndSelf()
+            }
+        }
+    }
+
+    private fun resetMutedSpeechReminderState(hideBanner: Boolean) {
+        mutedBannerHideJobRef.getAndSet(null)?.cancel()
+        mutedSpeechResetPending.set(true)
+        mutedSpeechVoiceCount.set(0)
+        mutedSpeechLastVoiceAtMs.set(0L)
+        mutedSpeechLastUiAtMs.set(0L)
+        if (hideBanner && _state.value.mutedSpeechHintVisible) {
+            updateState { it.copy(mutedSpeechHintVisible = false) }
+        }
+    }
+
+    private fun handleUnmuteMicOnly() {
+        if (hangingUp.get() || stopping.get() || !_state.value.running || !micMutedFlag) return
+        handleTogglePause()
+    }
+
+    private fun handleTogglePause() {
+        if (hangingUp.get() || stopping.get() || !_state.value.running) return
+        lastVoiceActivityAtMs = System.currentTimeMillis()
+        // Decoupled uplink-only microphone mute: muting ONLY stops ASR/barge-in uplink,
+        // NEVER interrupts ongoing downlink TTS playback or prevents proactive announcements.
+        val nextMuted = !micMutedFlag
+        if (nextMuted) {
+            micMutedFlag = true
+            resetMutedSpeechReminderState(hideBanner = false)
+            publishLiveMicLevel(0f)
+            bargeInSpeechFrames = 0
+            engine?.resetUtterance()
+            resetUtterancePerfCounters()
+            latestPartial = ""
+            bufferStartedAtMs = 0L
+            val curPhase = _state.value.phase
+            val nextPhase = if (curPhase == Phase.BUFFERING_SEND || curPhase == Phase.PAUSED) Phase.LISTENING else curPhase
+            val hint = when (nextPhase) {
+                Phase.SPEAKING -> "讲话中（麦已静音）"
+                Phase.THINKING -> "思考中（麦已静音）"
+                else -> "麦已静音 · 持续播报主会话新回复"
+            }
+            updateState {
+                it.copy(
+                    phase = nextPhase,
+                    micMuted = true,
+                    mutedSpeechHintVisible = false,
+                    micLevel = 0f,
+                    livePartialText = "",
+                    commitBufferProgress = 0f,
+                    statusHint = hint
+                )
+            }
+            updateNotification(hint)
+            if (nextPhase == Phase.LISTENING) {
+                drainNextPendingPushIfIdle()
+            }
+        } else {
+            // Strict unmute ordering (P1-2): stop any active reminder TTS + arm 250ms echo guard,
+            // flush Silero VAD/ASR buffers & counters, update state, and flip micMutedFlag=false LAST
+            // so audioThread never feeds stale mute-period VAD state or reminder tail audio into ASR.
+            val interruptedMutedReminder = mutedReminderPlaying.compareAndSet(true, false)
+            if (interruptedMutedReminder) {
+                stopPlaybackOnly()
+                echoGuardUntilMs = maxOf(echoGuardUntilMs, System.currentTimeMillis() + 250L)
+            }
+            resetMutedSpeechReminderState(hideBanner = false)
+            engine?.resetUtterance()
+            resetUtterancePerfCounters()
+            latestPartial = ""
+            bufferStartedAtMs = 0L
+            val curPhase = _state.value.phase
+            val nextPhase = if (curPhase == Phase.PAUSED || interruptedMutedReminder) Phase.LISTENING else curPhase
+            val hint = when (nextPhase) {
+                Phase.SPEAKING -> "播报中..."
+                Phase.THINKING -> "思考中..."
+                else -> "麦克风已打开，请说"
+            }
+            updateState {
+                it.copy(
+                    phase = nextPhase,
+                    micMuted = false,
+                    mutedSpeechHintVisible = false,
+                    livePartialText = "",
+                    commitBufferProgress = 0f,
+                    statusHint = hint
+                )
+            }
+            micMutedFlag = false
+            updateNotification(if (nextPhase == Phase.LISTENING) "聆听中 · 麦克风收音中" else hint)
+            if (interruptedMutedReminder && nextPhase == Phase.LISTENING) {
+                drainNextPendingPushIfIdle()
+            }
+        }
+    }
+
+    /**
+     * Triggered when soft-mute local VAD detects sustained human speech while the mic is muted.
+     * Shows a one-tap unmute banner + notification update, and speaks a polite reminder within
+     * anti-nagging cooldown and per-mute cap without EVER auto-unmuting the microphone.
+     */
+    private fun onMutedSpeechAttemptDetected() {
+        val snap = _state.value
+        if (!snap.running || !micMutedFlag || !mutedSpeechReminderEnabled ||
+            stopping.get() || hangingUp.get() || snap.phase != Phase.LISTENING
+        ) {
+            return
+        }
+        val now = System.currentTimeMillis()
+
+        // 1) Visual banner + notification hint (6s re-pulse cooldown, only while running & muted & LISTENING).
+        val lastUi = mutedSpeechLastUiAtMs.get()
+        if (now - lastUi >= MUTED_SPEECH_UI_COOLDOWN_MS && mutedSpeechLastUiAtMs.compareAndSet(lastUi, now)) {
+            var uiUpdated = false
+            updateState { cur ->
+                if (!cur.running || !cur.micMuted || cur.phase != Phase.LISTENING) {
+                    cur
+                } else {
+                    uiUpdated = true
+                    cur.copy(
+                        mutedSpeechHintVisible = true,
+                        statusHint = MUTED_SPEECH_BANNER_HINT
+                    )
+                }
+            }
+            if (uiUpdated) {
+                updateNotification("你没开麦克风 · 点此恢复麦克风")
+                val hideJob = serviceScope.launch {
+                    delay(MUTED_SPEECH_BANNER_AUTO_HIDE_MS)
+                    if (micMutedFlag && !stopping.get() && !hangingUp.get()) {
+                        var restoredListening = false
+                        updateState { cur ->
+                            if (!cur.running || !cur.micMuted) {
+                                cur
+                            } else {
+                                val restoreHint = if (cur.phase == Phase.LISTENING) {
+                                    restoredListening = true
+                                    "麦已静音 · 持续播报主会话新回复"
+                                } else {
+                                    cur.statusHint
+                                }
+                                cur.copy(
+                                    mutedSpeechHintVisible = false,
+                                    statusHint = restoreHint
+                                )
+                            }
+                        }
+                        if (restoredListening) {
+                            updateNotification("麦已静音 · 持续播报主会话新回复")
+                        }
+                    }
+                }
+                mutedBannerHideJobRef.getAndSet(hideJob)?.cancel()
+            }
+        }
+
+        // 2) Spoken reminder (30s cooldown, max 2 per mute cycle, never interrupts main-session replies).
+        val prevCount = mutedSpeechVoiceCount.get()
+        val lastVoice = mutedSpeechLastVoiceAtMs.get()
+        if (prevCount >= MUTED_SPEECH_MAX_VOICE_REMINDERS_PER_MUTE ||
+            now - lastVoice < MUTED_SPEECH_VOICE_COOLDOWN_MS
+        ) {
+            return
+        }
+        serviceScope.launch {
+            // Atomically verify all gates & transition LISTENING -> SPEAKING under pushQueueLock (P1-3b)
+            // so we can never speak over an unmuted user or clobber a concurrent main_reply push.
+            var transitioned = false
+            synchronized(pushQueueLock) {
+                val nowCheck = System.currentTimeMillis()
+                val cur = _state.value
+                val c = mutedSpeechVoiceCount.get()
+                val lv = mutedSpeechLastVoiceAtMs.get()
+                if (cur.running && micMutedFlag && mutedSpeechReminderEnabled &&
+                    !stopping.get() && !hangingUp.get() && !audioFocusLost &&
+                    cur.phase == Phase.LISTENING &&
+                    !pushBroadcastInFlight && pendingPushQueue.isEmpty() &&
+                    nowCheck >= echoGuardUntilMs &&
+                    c < MUTED_SPEECH_MAX_VOICE_REMINDERS_PER_MUTE &&
+                    nowCheck - lv >= MUTED_SPEECH_VOICE_COOLDOWN_MS
+                ) {
+                    updateState { st ->
+                        if (!st.running || !st.micMuted || st.phase != Phase.LISTENING ||
+                            stopping.get() || hangingUp.get()
+                        ) {
+                            st
+                        } else {
+                            transitioned = true
+                            st.copy(
+                                phase = Phase.SPEAKING,
+                                mutedSpeechHintVisible = true,
+                                statusHint = MUTED_SPEECH_BANNER_HINT
+                            )
+                        }
+                    }
+                    if (transitioned) {
+                        mutedReminderPlaying.set(true)
+                        mutedSpeechLastVoiceAtMs.set(nowCheck)
+                        mutedSpeechVoiceCount.incrementAndGet()
+                    }
+                }
+            }
+            if (!transitioned) return@launch
+            val queued = speakQuickPrompt(MUTED_SPEECH_PROMPT_TEXT)
+            DiagLogStore.log(
+                "Voice",
+                "muted speech reminder spoken=#${mutedSpeechVoiceCount.get()} queued=$queued"
+            )
+            if (!queued) {
+                mutedReminderPlaying.set(false)
+                mutedSpeechVoiceCount.updateAndGet { (it - 1).coerceAtLeast(0) }
+                if (!stopping.get() && !hangingUp.get() && _state.value.phase == Phase.SPEAKING) {
+                    updateState {
+                        it.copy(
+                            phase = Phase.LISTENING,
+                            statusHint = if (it.micMuted) MUTED_SPEECH_BANNER_HINT else "聆听中..."
+                        )
+                    }
+                    drainNextPendingPushIfIdle()
+                }
+            }
+        }
+    }
+
+    private fun handleAnnounceEvent(spoken: String) {
+        if (hangingUp.get() || stopping.get() || !_state.value.running || audioFocusLost) return
+        // When the PC server's active /api/voice/events push channel is connected, it delivers
+        // rich 2-3 sentence spoken summaries directly; skip generic canned SessionNotifier lines to avoid double-speaking.
+        if (pushStreamConnected) return
+        val cur = _state.value.phase
+        // Never interrupt an active dialogue turn OR cut off the user mid-utterance;
+        // proactively speak when idle/listening (including when uplink mic is muted!).
+        if (cur != Phase.LISTENING && cur != Phase.PAUSED) return
+        if (!micMutedFlag && latestPartial.isNotBlank()) return
+        lastVoiceActivityAtMs = System.currentTimeMillis()
+        appendEntry("assistant", spoken)
+        updateState {
+            it.copy(
+                phase = Phase.SPEAKING,
+                statusHint = if (micMutedFlag) "主动汇报（麦已静音）" else "主动汇报中..."
+            )
+        }
+        updateNotification(if (micMutedFlag) "主动汇报（麦已静音）" else "主动汇报中...")
+        speakQuickPrompt(spoken)
+    }
+
+    private fun startVoicePushStream(backoffMs: Long = 0L) {
+        val sid = voiceSessionId
+        val pid = focusWtPid
+        val hId = boundHostId
+        val hEpoch = boundHostEpoch
+        if (sid.isBlank() || pid <= 0L || hId.isBlank() || stopping.get() || hangingUp.get()) return
+        val gen = pushStreamGen.incrementAndGet()
+        synchronized(pushStreamLock) {
+            pushReconnectJob?.cancel()
+            pushReconnectJob = null
+            runCatching { pushEventsCall?.cancel() }
+            pushEventsCall = null
+            pushStreamConnected = false
+        }
+        val job = serviceScope.launch(Dispatchers.IO) {
+            if (backoffMs > 0L) delay(backoffMs)
+            if (!isActive || gen != pushStreamGen.get() || stopping.get() || hangingUp.get() || !_state.value.running) return@launch
+            if (voiceSessionId != sid || focusWtPid != pid || boundHostId != hId) return@launch
+            val tag = io.qzz.ifly.agychat.HostTag(hId, hEpoch)
+            val everConnected = AtomicBoolean(false)
+            val call = runCatching {
+                AgyChatApp.instance.api.subscribeVoiceEvents(
+                    voiceSessionId = sid,
+                    focusWtPid = pid,
+                    hostTag = tag,
+                    listener = object : VoicePushEventListener {
+                        override fun onReady() {
+                            if (gen != pushStreamGen.get() || stopping.get() || hangingUp.get() || voiceSessionId != sid) return
+                            everConnected.set(true)
+                            pushStreamConnected = true
+                            DiagLogStore.log("Voice", "active push stream connected sid=$sid pid=$pid")
+                        }
+
+                        override fun onMainReply(event: VoiceMainReplyEvent) {
+                            if (gen != pushStreamGen.get() || stopping.get() || hangingUp.get() || voiceSessionId != sid) return
+                            handleIncomingMainReplyPush(event)
+                        }
+
+                        override fun onError(message: String, httpCode: Int) {
+                            if (gen != pushStreamGen.get()) return
+                            pushStreamConnected = false
+                            if (stopping.get() || hangingUp.get() || !_state.value.running || voiceSessionId != sid) return
+                            if (httpCode == 404 || httpCode == 405) {
+                                // Older PC daemon without /api/voice/events: fall back cleanly to SessionNotifier.
+                                DiagLogStore.log("Voice", "active push endpoint unavailable (HTTP $httpCode), using fallback")
+                                return
+                            }
+                            val nextDelay = when {
+                                everConnected.get() || backoffMs <= 0L -> 2000L
+                                backoffMs < 5000L -> 5000L
+                                else -> 10_000L
+                            }
+                            DiagLogStore.log("Voice", "push stream closed ($message), reconnecting in ${nextDelay}ms")
+                            startVoicePushStream(backoffMs = nextDelay)
+                        }
+                    }
+                )
+            }.getOrNull()
+            val shouldCancelOrphan = synchronized(pushStreamLock) {
+                if (gen != pushStreamGen.get() || stopping.get() || hangingUp.get() || !_state.value.running) {
+                    true
+                } else {
+                    pushEventsCall = call
+                    false
+                }
+            }
+            if (shouldCancelOrphan) {
+                runCatching { call?.cancel() }
+            } else if (call == null && gen == pushStreamGen.get() && !stopping.get() && !hangingUp.get() && _state.value.running) {
+                val nextDelay = when {
+                    backoffMs <= 0L -> 2000L
+                    backoffMs < 5000L -> 5000L
+                    else -> 10_000L
+                }
+                DiagLogStore.log("Voice", "push stream subscribe returned null, retrying in ${nextDelay}ms")
+                startVoicePushStream(backoffMs = nextDelay)
+            }
+        }
+        synchronized(pushStreamLock) {
+            if (gen == pushStreamGen.get()) {
+                pushReconnectJob = job
+            } else {
+                job.cancel()
+            }
+        }
+    }
+
+    private fun stopVoicePushStream() {
+        pushStreamGen.incrementAndGet()
+        val oldCall: Call?
+        synchronized(pushStreamLock) {
+            pushStreamConnected = false
+            pushReconnectJob?.cancel()
+            pushReconnectJob = null
+            oldCall = pushEventsCall
+            pushEventsCall = null
+        }
+        runCatching { oldCall?.cancel() }
+    }
+
+    private fun handleIncomingMainReplyPush(event: VoiceMainReplyEvent) {
+        val shouldSpeakNow = synchronized(pushQueueLock) {
+            if (event.messageKey in announcedPushKeys) {
+                return
+            }
+            while (announcedPushKeys.size >= 64) {
+                val oldest = announcedPushKeys.iterator()
+                if (oldest.hasNext()) {
+                    oldest.next()
+                    oldest.remove()
+                } else {
+                    break
+                }
+            }
+            announcedPushKeys.add(event.messageKey)
+            val st = _state.value
+            val idle = st.running &&
+                !stopping.get() &&
+                !hangingUp.get() &&
+                !audioFocusLost &&
+                !pushBroadcastInFlight &&
+                (st.phase == Phase.LISTENING || st.phase == Phase.PAUSED) &&
+                (micMutedFlag || latestPartial.isBlank())
+            if (!idle) {
+                if (pendingPushQueue.size >= 4) pendingPushQueue.removeFirst()
+                pendingPushQueue.addLast(event)
+                false
+            } else {
+                // Atomically reserve playback slot under pushQueueLock to prevent TOCTOU double-broadcast.
+                pushBroadcastInFlight = true
+                true
+            }
+        }
+        if (shouldSpeakNow) {
+            speakMainReplyPush(event)
+        }
+    }
+
+    private fun drainNextPendingPushIfIdle(): Boolean {
+        val next = synchronized(pushQueueLock) {
+            val st = _state.value
+            val idle = st.running &&
+                !stopping.get() &&
+                !hangingUp.get() &&
+                !audioFocusLost &&
+                !pushBroadcastInFlight &&
+                (st.phase == Phase.LISTENING || st.phase == Phase.PAUSED) &&
+                (micMutedFlag || latestPartial.isBlank())
+            if (!idle || pendingPushQueue.isEmpty()) {
+                null
+            } else {
+                pushBroadcastInFlight = true
+                pendingPushQueue.removeFirst()
+            }
+        } ?: return false
+        speakMainReplyPush(next)
+        return true
+    }
+
+    private fun clearPushBroadcastInFlight() {
+        synchronized(pushQueueLock) {
+            pushBroadcastInFlight = false
+        }
+    }
+
+    private fun speakMainReplyPush(event: VoiceMainReplyEvent) {
+        val removedPushPerf = if (event.traceId.isNotBlank()) {
+            pendingPushPerfByTrace.remove(event.traceId)
+        } else {
+            null
+        }
+        if (hangingUp.get() || stopping.get() || !_state.value.running || audioFocusLost) {
+            removedPushPerf?.finishAndReport("cancelled")
+            clearPushBroadcastInFlight()
+            return
+        }
+        val summary = event.spokenSummary.trim()
+        if (summary.isEmpty()) {
+            removedPushPerf?.finishAndReport("cancelled")
+            clearPushBroadcastInFlight()
+            return
+        }
+        lastVoiceActivityAtMs = System.currentTimeMillis()
+        val entryId = "push_${event.messageKey.takeLast(12)}"
+        val pushPerf = if (perfTraceEnabled && removedPushPerf != null) {
+            removedPushPerf.also {
+                it.markPushReceived(summary.length)
+                activeTurnPerfRef.getAndSet(it)?.finishAndReport("interrupted")
+            }
+        } else {
+            removedPushPerf?.discardWithoutReporting()
+            null
+        }
+        DiagLogStore.log(
+            "Voice",
+            "broadcasting main_reply key=${event.messageKey} pid=${event.wtPid} fromDispatch=${event.fromVoiceDispatch} decision=${event.hasDecision} chars=${summary.length}"
+        )
+        stopPlaybackOnly(preservePushSlot = true)
+        synchronized(bargeInLock) {
+            currentAssistantEntryId = entryId
+            currentAssistantTurnId = "" // Do not overwrite previous user-initiated turn_id on barge-in.
+            currentAssistantPlayedText = ""
+        }
+        upsertAssistantEntry(entryId, "📢 $summary")
+        val assistantName = _state.value.assistantName.ifBlank { VoiceModelPluginStore.getAssistantName(this) }
+        val speakHint = when {
+            micMutedFlag -> "$assistantName 汇报主会话（麦已静音）"
+            event.hasDecision -> "$assistantName 汇报待拍板事项（开口可打断）"
+            else -> "$assistantName 汇报主会话进展（开口可打断）"
+        }
+        updateState {
+            it.copy(
+                phase = Phase.SPEAKING,
+                statusHint = speakHint
+            )
+        }
+        updateNotification(if (micMutedFlag) "汇报中（麦已静音）" else "$assistantName 汇报主会话进展...")
+
+        val gen = synchronized(ttsLock) {
+            sseTurnDone.set(true)
+            ttsGeneration.get()
+        }
+        val chunker = SpokenSentenceChunker()
+        val chunks = ArrayList<String>()
+        chunks.addAll(chunker.push(summary))
+        val tail = chunker.flush()
+        if (tail.isNotEmpty()) chunks.add(tail)
+        var enqueuedAny = false
+        for (c in chunks) {
+            if (enqueueTtsSentence(c, gen, perf = pushPerf)) enqueuedAny = true
+        }
+        if (!enqueuedAny) {
+            pushPerf?.finishAndReport("ok")
+            enterListeningAfterTurn()
+        }
+    }
+
+    private fun startIdleBatteryWatchdog() {
+        idleWatchdogJob?.cancel()
+        idleWatchdogJob = serviceScope.launch {
+            while (isActive && !stopping.get() && !hangingUp.get()) {
+                delay(30_000L)
+                if (stopping.get() || hangingUp.get()) break
+                val st = _state.value
+                if (!st.running) break
+                val idleEligible = st.phase == Phase.LISTENING || st.phase == Phase.PAUSED
+                if (idleEligible && lastVoiceActivityAtMs > 0L) {
+                    val nowMs = System.currentTimeMillis()
+                    val idleMs = nowMs - lastVoiceActivityAtMs
+                    // Gentle one-time reminder (~90s) if a non-expired requirement draft has been left unanswered.
+                    val pending = st.pendingDispatch
+                    val pushInFlight = synchronized(pushQueueLock) { pushBroadcastInFlight }
+                    if (st.phase == Phase.LISTENING && !micMutedFlag && !audioFocusLost &&
+                        latestPartial.isBlank() && st.livePartialText.isBlank() &&
+                        st.revokeCountdownMs == 0L && confirmingDispatchId.get() == null && !pushInFlight &&
+                        pending != null &&
+                        (pending.expiresAtMs <= 0L || nowMs < pending.expiresAtMs) &&
+                        idleMs >= 90_000L &&
+                        remindedPendingDispatchId != pending.dispatchId
+                    ) {
+                        remindedPendingDispatchId = pending.dispatchId
+                        val reminder = VoiceTurnController.buildPendingDraftIdleReminder(pending.summary)
+                        appendEntry("assistant", reminder)
+                        // Switch to SPEAKING before enqueueing so speaker AEC/barge-in gate protects
+                        // against self-capture, without refreshing lastVoiceActivityAtMs (preserves 15m auto-stop).
+                        updateState {
+                            it.copy(
+                                phase = Phase.SPEAKING,
+                                statusHint = "提醒待确认需求..."
+                            )
+                        }
+                        if (!speakQuickPrompt(reminder)) {
+                            updateState {
+                                it.copy(
+                                    phase = Phase.LISTENING,
+                                    statusHint = "聆听中..."
+                                )
+                            }
+                        }
+                        continue
+                    }
+                    val limitMs = if (micMutedFlag) IDLE_AUTO_STOP_MUTED_MS else IDLE_AUTO_STOP_MS
+                    if (idleMs >= limitMs) {
+                        DiagLogStore.log("Voice", "idle timeout (${idleMs / 1000}s, muted=$micMutedFlag), auto-stopping voice call to save battery")
+                        val timeoutMsg = if (micMutedFlag) {
+                            "静音收听已连续 60 分钟无新回复，已自动挂断省电"
+                        } else {
+                            "已连续 15 分钟无语音交互，已自动挂断省电"
+                        }
+                        appendEntry("system", timeoutMsg)
+                        stopSessionAndSelf()
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    private fun handleToggleSpeaker() {
+        lastVoiceActivityAtMs = System.currentTimeMillis()
+        val am = audioManager ?: return
+        refreshAvailableAudioDevices(am)
+        val st = _state.value
+        val nextOutput = when {
+            st.bluetoothHeadsetAvailable -> when (st.audioOutputRoute) {
+                AudioOutputRoute.BLUETOOTH -> AudioOutputRoute.SPEAKER
+                AudioOutputRoute.SPEAKER -> AudioOutputRoute.EARPIECE
+                else -> AudioOutputRoute.BLUETOOTH
+            }
+            st.wiredHeadsetAvailable -> when (st.audioOutputRoute) {
+                AudioOutputRoute.WIRED -> AudioOutputRoute.SPEAKER
+                else -> AudioOutputRoute.WIRED
+            }
+            else -> if (st.audioOutputRoute == AudioOutputRoute.SPEAKER) {
+                AudioOutputRoute.EARPIECE
+            } else {
+                AudioOutputRoute.SPEAKER
+            }
+        }
+        val nextInput = when (nextOutput) {
+            AudioOutputRoute.BLUETOOTH -> AudioInputRoute.BLUETOOTH
+            AudioOutputRoute.WIRED -> if (st.wiredHeadsetHasMic) AudioInputRoute.WIRED else AudioInputRoute.PHONE_MIC
+            AudioOutputRoute.SPEAKER, AudioOutputRoute.EARPIECE ->
+                if (desiredInputRoute == AudioInputRoute.BLUETOOTH) AudioInputRoute.PHONE_MIC else desiredInputRoute
+        }
+        applyAudioRoutes(nextOutput, nextInput, announceHint = true)
+    }
+
+    private fun handleSetAudioOutput(routeKey: String) {
+        lastVoiceActivityAtMs = System.currentTimeMillis()
+        val am = audioManager ?: return
+        refreshAvailableAudioDevices(am)
+        val st = _state.value
+        val targetOut = when (routeKey) {
+            ROUTE_BLUETOOTH -> if (st.bluetoothHeadsetAvailable) AudioOutputRoute.BLUETOOTH else return
+            ROUTE_WIRED -> if (st.wiredHeadsetAvailable) AudioOutputRoute.WIRED else return
+            ROUTE_EARPIECE -> AudioOutputRoute.EARPIECE
+            else -> AudioOutputRoute.SPEAKER
+        }
+        val targetIn = when (targetOut) {
+            AudioOutputRoute.BLUETOOTH -> {
+                // Keep PHONE_MIC if user already explicitly chose phone mic; otherwise auto-pair BT mic too.
+                if (desiredInputRoute == AudioInputRoute.PHONE_MIC && st.audioOutputRoute == AudioOutputRoute.BLUETOOTH) {
+                    AudioInputRoute.PHONE_MIC
+                } else {
+                    AudioInputRoute.BLUETOOTH
+                }
+            }
+            AudioOutputRoute.WIRED -> {
+                if (st.wiredHeadsetHasMic && desiredInputRoute != AudioInputRoute.PHONE_MIC) {
+                    AudioInputRoute.WIRED
+                } else {
+                    AudioInputRoute.PHONE_MIC
+                }
+            }
+            AudioOutputRoute.SPEAKER, AudioOutputRoute.EARPIECE -> {
+                // Leaving Bluetooth SCO disables BT HFP mic on Android; fall back mic to wired/phone cleanly.
+                if (desiredInputRoute == AudioInputRoute.BLUETOOTH) {
+                    if (st.wiredHeadsetHasMic) AudioInputRoute.WIRED else AudioInputRoute.PHONE_MIC
+                } else {
+                    desiredInputRoute
+                }
+            }
+        }
+        applyAudioRoutes(targetOut, targetIn, announceHint = true)
+    }
+
+    private fun handleSetAudioInput(routeKey: String) {
+        lastVoiceActivityAtMs = System.currentTimeMillis()
+        val am = audioManager ?: return
+        refreshAvailableAudioDevices(am)
+        val st = _state.value
+        val targetIn = when (routeKey) {
+            ROUTE_BLUETOOTH -> if (st.bluetoothHeadsetAvailable) AudioInputRoute.BLUETOOTH else return
+            ROUTE_WIRED -> if (st.wiredHeadsetHasMic) AudioInputRoute.WIRED else return
+            else -> AudioInputRoute.PHONE_MIC
+        }
+        // On Android HFP/BLE, using the Bluetooth headset microphone requires activating the
+        // Bluetooth communication device (which simultaneously routes call output to the Bluetooth headset).
+        val targetOut = if (targetIn == AudioInputRoute.BLUETOOTH) {
+            AudioOutputRoute.BLUETOOTH
+        } else {
+            desiredOutputRoute
+        }
+        applyAudioRoutes(targetOut, targetIn, announceHint = true)
+    }
+
+    private fun applyAudioOutputRoute() {
+        applyAudioRoutes(desiredOutputRoute, desiredInputRoute, announceHint = false)
+    }
+
+    private fun applyAudioRoutes(
+        targetOutput: AudioOutputRoute,
+        targetInput: AudioInputRoute,
+        announceHint: Boolean
+    ) {
+        val am = audioManager ?: return
+        refreshAvailableAudioDevices(am)
+        val stNow = _state.value
+
+        var effOut = targetOutput
+        if (effOut == AudioOutputRoute.BLUETOOTH && !stNow.bluetoothHeadsetAvailable) {
+            effOut = if (stNow.wiredHeadsetAvailable) AudioOutputRoute.WIRED else AudioOutputRoute.SPEAKER
+        } else if (effOut == AudioOutputRoute.WIRED && !stNow.wiredHeadsetAvailable) {
+            effOut = AudioOutputRoute.SPEAKER
+        }
+
+        var effIn = targetInput
+        if (effIn == AudioInputRoute.BLUETOOTH && !stNow.bluetoothHeadsetAvailable) {
+            effIn = if (stNow.wiredHeadsetHasMic) AudioInputRoute.WIRED else AudioInputRoute.PHONE_MIC
+        } else if (effIn == AudioInputRoute.WIRED && !stNow.wiredHeadsetHasMic) {
+            effIn = AudioInputRoute.PHONE_MIC
+        }
+        // Enforce HFP duplex invariant: BT mic requires BT comm link.
+        if (effIn == AudioInputRoute.BLUETOOTH) {
+            effOut = AudioOutputRoute.BLUETOOTH
+        }
+
+        desiredOutputRoute = effOut
+        desiredInputRoute = effIn
+
+        var btRouted = false
+        var appliedInputType = -1
+        var legacyScoPending = false
+        synchronized(audioLifecycleLock) {
+            if (stopping.get() || !_state.value.running) return
+            legacyScoTimeoutJob?.cancel()
+            legacyScoTimeoutJob = null
+            usingLegacyScoFallback = false
+            runCatching {
+                // Always stay in MODE_IN_COMMUNICATION during a voice call so Android HAL hardware
+                // AcousticEchoCanceler and Bluetooth HFP/BLE communication routing work cleanly.
+                am.mode = AudioManager.MODE_IN_COMMUNICATION
+
+                if (effOut == AudioOutputRoute.BLUETOOTH) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val btDev = findBluetoothCommDevice(am)
+                        if (btDev != null) {
+                            @Suppress("DEPRECATION")
+                            am.isSpeakerphoneOn = false
+                            btRouted = runCatching { am.setCommunicationDevice(btDev) }.getOrDefault(false)
+                        }
+                    }
+                    if (!btRouted) {
+                        val canLegacySco = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+                        if (canLegacySco && am.isBluetoothScoAvailableOffCall && hasConnectedBluetoothScoHeadset(am)) {
+                            runCatching {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                    am.clearCommunicationDevice()
+                                }
+                                @Suppress("DEPRECATION")
+                                am.isSpeakerphoneOn = false
+                                am.startBluetoothSco()
+                                am.isBluetoothScoOn = true
+                                usingLegacyScoFallback = true
+                                legacyScoPending = true
+                                btRouted = true
+                            }
+                        }
+                    }
+                    if (!btRouted) {
+                        // Fallback gracefully if BT headset refused communication link.
+                        effOut = if (stNow.wiredHeadsetAvailable) AudioOutputRoute.WIRED else AudioOutputRoute.SPEAKER
+                        effIn = if (effIn == AudioInputRoute.BLUETOOTH) {
+                            if (stNow.wiredHeadsetHasMic) AudioInputRoute.WIRED else AudioInputRoute.PHONE_MIC
+                        } else effIn
+                        desiredOutputRoute = effOut
+                        desiredInputRoute = effIn
+                    }
+                }
+
+                if (effOut != AudioOutputRoute.BLUETOOTH) {
+                    runCatching {
+                        am.isBluetoothScoOn = false
+                        am.stopBluetoothSco()
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val avail = runCatching { am.availableCommunicationDevices }.getOrDefault(emptyList())
+                        val targetDev = when (effOut) {
+                            AudioOutputRoute.WIRED -> avail.firstOrNull {
+                                it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                                    it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                            }
+                            AudioOutputRoute.SPEAKER -> avail.firstOrNull {
+                                it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                            }
+                            AudioOutputRoute.EARPIECE -> avail.firstOrNull {
+                                it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                            }
+                            AudioOutputRoute.BLUETOOTH -> null
+                        }
+                        if (targetDev != null) {
+                            runCatching { am.setCommunicationDevice(targetDev) }
+                        } else {
+                            runCatching { am.clearCommunicationDevice() }
+                        }
+                        @Suppress("DEPRECATION")
+                        am.isSpeakerphoneOn = (effOut == AudioOutputRoute.SPEAKER)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        am.isSpeakerphoneOn = (effOut == AudioOutputRoute.SPEAKER)
+                    }
+                }
+            }
+            appliedInputType = applyPreferredMicInput(am, effIn)
+            if (legacyScoPending) {
+                legacyScoTimeoutJob = serviceScope.launch {
+                    delay(3000L)
+                    if (!stopping.get() && _state.value.running && usingLegacyScoFallback) {
+                        usingLegacyScoFallback = false
+                        val fbOut = if (_state.value.wiredHeadsetAvailable) AudioOutputRoute.WIRED else AudioOutputRoute.SPEAKER
+                        val fbIn = if (_state.value.wiredHeadsetHasMic) AudioInputRoute.WIRED else AudioInputRoute.PHONE_MIC
+                        applyAudioRoutes(fbOut, fbIn, announceHint = false)
+                    }
+                }
+            }
+        }
+        val btLabel = stNow.bluetoothHeadsetName.ifBlank { "蓝牙耳机" }
+        val hint = if (announceHint) {
+            val outText = when (effOut) {
+                AudioOutputRoute.BLUETOOTH -> btLabel
+                AudioOutputRoute.WIRED -> "有线耳机"
+                AudioOutputRoute.SPEAKER -> "扬声器"
+                AudioOutputRoute.EARPIECE -> "手机听筒"
+            }
+            val inText = when (effIn) {
+                AudioInputRoute.BLUETOOTH -> "蓝牙耳机麦"
+                AudioInputRoute.WIRED -> "有线耳机麦"
+                AudioInputRoute.PHONE_MIC -> "手机麦克风"
+            }
+            "已切换：输出 $outText · 麦克风 $inText"
+        } else {
+            null
+        }
+        DiagLogStore.log(
+            "Voice",
+            "audioRoute out=$effOut in=$effIn btRouted=$btRouted btAvail=${stNow.bluetoothHeadsetAvailable} wiredAvail=${stNow.wiredHeadsetAvailable} recPref=$appliedInputType"
+        )
+        updateState {
+            it.copy(
+                bluetoothScoActive = btRouted,
+                speakerOn = (effOut == AudioOutputRoute.SPEAKER),
+                audioOutputRoute = effOut,
+                audioInputRoute = effIn,
+                statusHint = hint ?: it.statusHint
+            )
+        }
+    }
+
+    private fun applyPreferredMicInput(am: AudioManager, inputRoute: AudioInputRoute): Int {
+        val rec = audioRecord ?: return -1
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return -1
+        val inputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_INPUTS) }.getOrNull().orEmpty()
+        val preferred: AudioDeviceInfo? = when (inputRoute) {
+            AudioInputRoute.BLUETOOTH -> inputs.firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && it.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+            }
+            AudioInputRoute.WIRED -> inputs.firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                    it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+            }
+            AudioInputRoute.PHONE_MIC -> inputs.firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC
+            }
+        }
+        runCatching { rec.preferredDevice = preferred }
+        return preferred?.type ?: -1
+    }
+
+    private fun findBluetoothCommDevice(am: AudioManager): AudioDeviceInfo? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null
+        val avail = runCatching { am.availableCommunicationDevices }.getOrDefault(emptyList())
+        return avail.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+            ?: avail.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLE_HEADSET }
+    }
+
+    private fun refreshAvailableAudioDevices(am: AudioManager) {
+        var btAvail = false
+        var btName = ""
+        var wiredAvail = false
+        var wiredHasMic = false
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val commDevs = runCatching { am.availableCommunicationDevices }.getOrDefault(emptyList())
+            val btComm = commDevs.firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+            }
+            if (btComm != null) {
+                btAvail = true
+                btName = btComm.productName?.toString()?.trim().orEmpty().take(24)
+            }
+            if (commDevs.any {
+                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                        it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                        it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                }
+            ) {
+                wiredAvail = true
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val outputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull().orEmpty()
+            val btOut = outputs.firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && it.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+            }
+            if (btOut != null) {
+                btAvail = true
+                if (btName.isBlank()) {
+                    btName = btOut.productName?.toString()?.trim().orEmpty().take(24)
+                }
+            }
+            if (outputs.any {
+                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                        it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                        it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                }
+            ) {
+                wiredAvail = true
+            }
+            val inputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_INPUTS) }.getOrNull().orEmpty()
+            wiredHasMic = inputs.any {
+                it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET || it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+            }
+        }
+        updateState {
+            it.copy(
+                bluetoothHeadsetAvailable = btAvail,
+                bluetoothHeadsetName = btName,
+                wiredHeadsetAvailable = wiredAvail,
+                wiredHeadsetHasMic = wiredHasMic
+            )
+        }
+    }
+
+    private fun hasWiredHeadsetConnected(am: AudioManager): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val devices = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull() ?: return false
+            return devices.any { dev ->
+                dev.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                    dev.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                    dev.type == AudioDeviceInfo.TYPE_USB_HEADSET
+            }
+        }
+        return false
+    }
+
+    private fun resetAssistantTurnTracking(clearPendingInterrupted: Boolean) {
+        synchronized(bargeInLock) {
+            currentAssistantEntryId = ""
+            currentAssistantTurnId = ""
+            currentAssistantPlayedText = ""
+            playbackStartedAtMs = 0L
+            if (clearPendingInterrupted) {
+                pendingInterruptedSpokenText = ""
+                pendingInterruptedTurnId = ""
+            }
+        }
+    }
+
+    private fun isHardwareAecActive(): Boolean {
+        val a = aec ?: return false
+        return runCatching { a.enabled }.getOrDefault(false)
+    }
+
+    private fun handleManualSendNow() {
+        if (hangingUp.get() || stopping.get()) return
+        lastVoiceActivityAtMs = System.currentTimeMillis()
+        val cur = _state.value.phase
+        if (cur == Phase.SPEAKING || cur == Phase.THINKING) {
+            val stopHint = if (micMutedFlag) "已停止播报（麦仍静音）" else "已打断，请说"
+            serviceScope.launch(Dispatchers.IO) {
+                performBargeIn(
+                    source = "manual",
+                    preRoll = emptyList(),
+                    eng = engine,
+                    resetHint = stopHint
+                )
+            }
+            return
+        }
+        if (micMutedFlag || cur == Phase.PAUSED) {
+            return
+        }
+        if (latestPartial.isNotBlank()) {
+            forceSendRequested = true
+        }
+    }
+
+    private fun performBargeIn(
+        source: String,
+        preRoll: List<FloatArray>,
+        eng: VoicePluginEngine?,
+        resetHint: String = "已打断，继续听你说..."
+    ) {
+        synchronized(bargeInLock) {
+            if (hangingUp.get() || stopping.get()) return
+            val prevPhase = _state.value.phase
+            if (prevPhase != Phase.SPEAKING && prevPhase != Phase.THINKING) return
+            activeTurnPerfRef.getAndSet(null)?.finishAndReport("barge_in")
+            resetUtterancePerfCounters()
+            DiagLogStore.log(
+                "Voice",
+                "bargeIn source=$source prevPhase=$prevPhase preRollFrames=${preRoll.size} aec=${isHardwareAecActive()}"
+            )
+            interruptPlaybackAndUpstream()
+
+            // Annotate the interrupted assistant reply in local transcript & queue server annotation for next turn.
+            // Quick system receipts (currentAssistantTurnId == "") never corrupt prior completed assistant turns.
+            val interruptedEntryId = currentAssistantEntryId
+            val interruptedTurnId = currentAssistantTurnId
+            val playedSoFar = currentAssistantPlayedText.trim()
+            currentAssistantEntryId = ""
+            currentAssistantTurnId = ""
+            currentAssistantPlayedText = ""
+            if (interruptedEntryId.isNotBlank()) {
+                markAssistantEntryInterrupted(interruptedEntryId, playedSoFar)
+            }
+            if (interruptedTurnId.isNotBlank()) {
+                pendingInterruptedTurnId = interruptedTurnId
+                pendingInterruptedSpokenText = when {
+                    playedSoFar.isNotEmpty() -> playedSoFar.take(180)
+                    prevPhase == Phase.THINKING -> "[思考阶段被打断]"
+                    else -> "[播报初期被打断]"
+                }
+            }
+
+            eng?.resetUtterance()
+            latestPartial = ""
+            bufferStartedAtMs = 0L
+            // Zero echo guard on deliberate user barge-in so opening words are captured immediately.
+            echoGuardUntilMs = 0L
+            val nowMs = System.currentTimeMillis()
+            lastSpeechAtMs = nowMs
+            lastVoiceActivityAtMs = nowMs
+
+            // Replay short clean pre-roll frames (headset or hardware-AEC active) only if uplink mic is active.
+            var recoveredPartial = ""
+            if (!micMutedFlag && eng != null && preRoll.isNotEmpty()) {
+                for (frame in preRoll) {
+                    val res = eng.feedAudio(frame, 16000)
+                    if (res.partialText.isNotBlank()) {
+                        recoveredPartial = res.partialText
+                    }
+                }
+            }
+            if (recoveredPartial.isNotBlank()) {
+                latestPartial = recoveredPartial
+            }
+
+            updateState {
+                it.copy(
+                    phase = Phase.LISTENING,
+                    livePartialText = recoveredPartial,
+                    commitBufferProgress = 0f,
+                    statusHint = if (micMutedFlag) "已停止播报（麦仍静音）" else resetHint
+                )
+            }
+            updateNotification(if (micMutedFlag) "麦已静音 · 播报正常" else "聆听中 · 麦克风收音中")
+        }
+    }
+
+    private fun markAssistantEntryInterrupted(entryId: String, playedSoFar: String) {
+        updateState { st ->
+            val idx = st.entries.indexOfLast { it.id == entryId }
+            if (idx < 0) return@updateState st
+            val old = st.entries[idx]
+            if (old.text.endsWith("[已打断]")) return@updateState st
+            val displayBase = if (playedSoFar.isNotBlank() && playedSoFar.length < old.text.length) {
+                playedSoFar
+            } else {
+                old.text.trimEnd()
+            }
+            val annotated = if (displayBase.isBlank()) "[已打断]" else "$displayBase [已打断]"
+            val list = st.entries.toMutableList()
+            list[idx] = old.copy(text = annotated)
+            st.copy(entries = list)
+        }
+    }
+
+    private fun handleHardwareDoubleTap() {
+        if (hangingUp.get() || stopping.get()) return
+        lastVoiceActivityAtMs = System.currentTimeMillis()
+        val pending = _state.value.pendingDispatch ?: return
+        if (_state.value.revokeCountdownMs > 0L) {
+            cancelPendingDispatch("已通过按键中止派发")
+            return
+        }
+        startHandsfreeRevokeCountdown(pending)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startAudioCaptureLoop() {
+        val sampleRate = 16000
+        val minBuf = AudioRecord.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(3200)
+        val rec = AudioRecord(
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+            minBuf * 2
+        )
+        if (rec.state != AudioRecord.STATE_INITIALIZED) {
+            rec.release()
+            throw IllegalStateException("麦克风初始化失败")
+        }
+        if (AcousticEchoCanceler.isAvailable()) {
+            aec = runCatching { AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true } }.getOrNull()
+        }
+        if (NoiseSuppressor.isAvailable()) {
+            ns = runCatching { NoiseSuppressor.create(rec.audioSessionId)?.apply { enabled = true } }.getOrNull()
+        }
+        audioRecord = rec
+        audioManager?.let { applyPreferredMicInput(it, desiredInputRoute) }
+        recording.set(true)
+        rec.startRecording()
+
+        val t = Thread({
+            val shortBuf = ShortArray(640) // 40ms @ 16kHz (~25Hz low-latency local level & ASR feed)
+            val floatBuf = FloatArray(640)
+            val preRollBuf = ArrayDeque<FloatArray>(BARGE_IN_PREROLL_FRAMES + 2)
+            var mutedSpeechFrames = 0
+            try {
+                while (recording.get()) {
+                    val read = try {
+                        rec.read(shortBuf, 0, shortBuf.size)
+                    } catch (_: Throwable) {
+                        -1
+                    }
+                    if (read <= 0) {
+                        publishLiveMicLevel(0f)
+                        if (read < 0) {
+                            runCatching { Thread.sleep(20L) }
+                        }
+                        continue
+                    }
+                    val phase = _state.value.phase
+                    if (hangingUp.get() ||
+                        phase == Phase.HANGING_UP ||
+                        phase == Phase.PAUSED ||
+                        phase == Phase.ERROR ||
+                        phase == Phase.INITIALIZING ||
+                        phase == Phase.IDLE
+                    ) {
+                        bargeInSpeechFrames = 0
+                        mutedSpeechFrames = 0
+                        preRollBuf.clear()
+                        publishLiveMicLevel(0f)
+                        continue
+                    }
+                    if (mutedSpeechResetPending.getAndSet(false)) {
+                        mutedSpeechFrames = 0
+                    }
+                    if (micMutedFlag) {
+                        bargeInSpeechFrames = 0
+                        preRollBuf.clear()
+                        publishLiveMicLevel(0f)
+                        // Soft-mute local VAD-only probe: never runs ASR, never stores/uploads audio,
+                        // and stays zero-overhead when mutedSpeechReminderEnabled == false or while speaking.
+                        if (!mutedSpeechReminderEnabled ||
+                            phase != Phase.LISTENING ||
+                            audioFocusLost ||
+                            System.currentTimeMillis() < echoGuardUntilMs
+                        ) {
+                            mutedSpeechFrames = 0
+                            continue
+                        }
+                        val pushBusy = synchronized(pushQueueLock) {
+                            pushBroadcastInFlight || pendingPushQueue.isNotEmpty()
+                        }
+                        if (pushBusy) {
+                            mutedSpeechFrames = 0
+                            continue
+                        }
+                        val engMuted = engine
+                        if (engMuted == null) {
+                            mutedSpeechFrames = 0
+                            continue
+                        }
+                        var mSumSq = 0.0
+                        var mPeak = 0f
+                        for (i in 0 until read) {
+                            val v = shortBuf[i] / 32768.0f
+                            floatBuf[i] = v
+                            val av = kotlin.math.abs(v)
+                            if (av > mPeak) mPeak = av
+                            mSumSq += (v * v).toDouble()
+                        }
+                        val mRms = kotlin.math.sqrt(mSumSq / read.coerceAtLeast(1)).toFloat()
+                        val mLevel = normalizeAudioRmsPeak(mRms, mPeak)
+                        val privateRoute = hasPrivateHeadsetConnected() || !_state.value.speakerOn
+                        val minLevel = if (privateRoute) MUTED_SPEECH_MIN_LEVEL_PRIVATE else MUTED_SPEECH_MIN_LEVEL_SPEAKER
+                        val reqFrames = if (privateRoute) MUTED_SPEECH_REQUIRED_FRAMES_PRIVATE else MUTED_SPEECH_REQUIRED_FRAMES_SPEAKER
+                        val mSamples = if (read == floatBuf.size) floatBuf else floatBuf.copyOf(read)
+                        val speechDetected = mLevel >= minLevel && engMuted.detectSpeechOnly(mSamples)
+                        if (speechDetected) {
+                            mutedSpeechFrames++
+                            if (mutedSpeechFrames >= reqFrames) {
+                                mutedSpeechFrames = 0
+                                onMutedSpeechAttemptDetected()
+                            }
+                        } else if (mutedSpeechFrames > 0) {
+                            mutedSpeechFrames = (mutedSpeechFrames - 1).coerceAtLeast(0)
+                        }
+                        continue
+                    }
+                    mutedSpeechFrames = 0
+                    var sumSq = 0.0
+                    var peak = 0f
+                    for (i in 0 until read) {
+                        val v = shortBuf[i] / 32768.0f
+                        floatBuf[i] = v
+                        val av = kotlin.math.abs(v)
+                        if (av > peak) peak = av
+                        sumSq += (v * v).toDouble()
+                    }
+                    val rms = kotlin.math.sqrt(sumSq / read.coerceAtLeast(1)).toFloat()
+                    // Blend RMS and transient peak on a logarithmic dBFS scale (-50..-14 dBFS -> 0..1)
+                    // so normal speech under VoIP AEC/NS visibly drives the waveform while quiet room noise settles to 0.
+                    val normLevel = normalizeAudioRmsPeak(rms, peak)
+                    val samples = if (read == floatBuf.size) floatBuf else floatBuf.copyOf(read)
+                    val eng = engine
+                    if (eng == null) {
+                        publishLiveMicLevel(0f)
+                        continue
+                    }
+
+                    if (phase == Phase.SPEAKING) {
+                        publishLiveMicLevel(0f)
+                        if (!autoBargeInEnabled) {
+                            bargeInSpeechFrames = 0
+                            preRollBuf.clear()
+                            continue
+                        }
+                        val nowMs = System.currentTimeMillis()
+                        val privateRoute = hasPrivateHeadsetConnected() || !_state.value.speakerOn
+                        val aecActive = isHardwareAecActive()
+                        val playbackLevel = peekLivePlaybackLevel()
+
+                        // Tiered anti-self-trigger barge-in gate:
+                        // - Tier 1 (Headset / BT / Earpiece): no acoustic speaker loop -> fast ~200ms trigger.
+                        // - Tier 2 (Loudspeaker + Hardware AEC): 400ms AEC convergence grace + playback-relative double-talk threshold (~280ms).
+                        // - Tier 3 (Loudspeaker without Hardware AEC): degraded high double-talk threshold (~400ms) + manual button fallback.
+                        val inConvergenceGrace = !privateRoute &&
+                            playbackStartedAtMs > 0L &&
+                            (nowMs - playbackStartedAtMs) < SPEAKER_AEC_CONVERGENCE_MS
+                        if (inConvergenceGrace) {
+                            bargeInSpeechFrames = 0
+                            preRollBuf.clear()
+                            continue
+                        }
+
+                        val (baseMicLevel, baseFrames, allowPreRoll) = when {
+                            privateRoute -> Triple(0.12f, 5, true)
+                            aecActive -> {
+                                val thresh = if (playbackLevel < 0.08f) {
+                                    0.18f
+                                } else {
+                                    maxOf(0.28f, playbackLevel * 0.48f)
+                                }
+                                Triple(thresh, if (playbackLevel < 0.08f) 6 else 7, true)
+                            }
+                            else -> {
+                                val thresh = maxOf(0.50f, playbackLevel * 0.85f)
+                                Triple(thresh, 10, false)
+                            }
+                        }
+                        val tuning = VoiceModelPluginStore.getBargeInThresholdTuning(bargeInSensitivity)
+                        val minMicLevel = (baseMicLevel * tuning.levelScale).coerceIn(0.08f, 0.82f)
+                        val requiredFrames = (baseFrames + tuning.frameDelta).coerceIn(3, 14)
+
+                        val energyQualified = normLevel >= minMicLevel
+                        val speechDetected = energyQualified && eng.detectSpeechOnly(samples)
+                        if (speechDetected) {
+                            if (allowPreRoll) {
+                                if (preRollBuf.size >= BARGE_IN_PREROLL_FRAMES) {
+                                    preRollBuf.removeFirst()
+                                }
+                                preRollBuf.addLast(samples.copyOf())
+                            }
+                            bargeInSpeechFrames++
+                            if (bargeInSpeechFrames >= requiredFrames) {
+                                val replay = if (allowPreRoll) preRollBuf.toList() else emptyList()
+                                val tier = when {
+                                    privateRoute -> "auto_headset_earpiece"
+                                    aecActive -> "auto_speaker_aec"
+                                    else -> "auto_speaker_no_aec"
+                                }
+                                bargeInSpeechFrames = 0
+                                preRollBuf.clear()
+                                performBargeIn(source = tier, preRoll = replay, eng = eng)
+                            }
+                        } else {
+                            if (bargeInSpeechFrames > 0) {
+                                bargeInSpeechFrames = (bargeInSpeechFrames - 1).coerceAtLeast(0)
+                            }
+                            if (bargeInSpeechFrames == 0) {
+                                preRollBuf.clear()
+                            }
+                        }
+                        continue
+                    }
+                    bargeInSpeechFrames = 0
+                    preRollBuf.clear()
+
+                    if (phase == Phase.THINKING) {
+                        publishLiveMicLevel(0f)
+                        continue
+                    }
+
+                    // Ignore trailing loudspeaker reverberation right after playback stops.
+                    if (System.currentTimeMillis() < echoGuardUntilMs) {
+                        publishLiveMicLevel(0f)
+                        continue
+                    }
+
+                    publishLiveMicLevel(normLevel)
+
+                    if (utterancePerfResetPending.getAndSet(false)) {
+                        utteranceCaptureStartMono = 0L
+                        utteranceCaptureEndMono = 0L
+                        utteranceAsrStartMono = 0L
+                        utteranceAsrCpuNs = 0L
+                    }
+                    val feedStartNs = if (perfTraceEnabled) System.nanoTime() else 0L
+                    val feed = eng.feedAudio(samples, sampleRate)
+                    val now = System.currentTimeMillis()
+                    val textChanged = feed.partialText != latestPartial && feed.partialText.isNotEmpty()
+                    if (perfTraceEnabled) {
+                        val feedCostNs = (System.nanoTime() - feedStartNs).coerceAtLeast(0L)
+                        if (feed.speechDetected || textChanged) {
+                            val nowMono = android.os.SystemClock.elapsedRealtime()
+                            if (utteranceCaptureStartMono == 0L) {
+                                utteranceCaptureStartMono = nowMono
+                                utteranceAsrStartMono = nowMono
+                            }
+                            utteranceCaptureEndMono = nowMono
+                        }
+                        if (feed.speechDetected || feed.partialText.isNotBlank()) {
+                            utteranceAsrCpuNs += feedCostNs
+                        }
+                    }
+                    if (feed.speechDetected || feed.partialText.isNotBlank()) {
+                        lastVoiceActivityAtMs = now
+                    }
+
+                    // During 3s dispatch revoke countdown (ONLY after prompt TTS finishes so echo cannot self-cancel).
+                    if (revokeListeningArmed && _state.value.revokeCountdownMs > 0L) {
+                        val curName = _state.value.assistantName
+                        if (VoiceTurnController.matchesHangupCommand(feed.partialText, curName)) {
+                            eng.resetUtterance()
+                            latestPartial = ""
+                            initiateLocalFastHangup()
+                            continue
+                        }
+                        if (VoiceTurnController.matchesCancelCommand(feed.partialText)) {
+                            eng.resetUtterance()
+                            latestPartial = ""
+                            cancelPendingDispatch("已语音中止派发")
+                            speakQuickPrompt("已中止派发。")
+                            continue
+                        }
+                    }
+
+                    if (feed.speechDetected || textChanged) {
+                        lastSpeechAtMs = now
+                        if (bufferStartedAtMs != 0L) {
+                            bufferStartedAtMs = 0L
+                            updateState {
+                                it.copy(
+                                    phase = Phase.LISTENING,
+                                    commitBufferProgress = 0f,
+                                    statusHint = "继续聆听中..."
+                                )
+                            }
+                        }
+                    }
+                    if (feed.partialText.isNotEmpty()) {
+                        latestPartial = feed.partialText
+                        updateState { it.copy(livePartialText = feed.partialText) }
+                    }
+
+                    if (micMutedFlag) {
+                        latestPartial = ""
+                        bufferStartedAtMs = 0L
+                        continue
+                    }
+
+                    val manualTail = currentMode == "brainstorm" && VoiceTurnController.hasManualSendTail(latestPartial)
+                    if ((forceSendRequested || manualTail) && latestPartial.isNotBlank()) {
+                        forceSendRequested = false
+                        if (!micMutedFlag) {
+                            commitCurrentUtterance(eng)
+                        }
+                        continue
+                    }
+
+                    if (latestPartial.isNotBlank() && lastSpeechAtMs > 0L) {
+                        val baseSilence = VoiceModelPluginStore.getEouSilenceMs(this@VoiceSessionService)
+                        val pendingNow = _state.value.pendingDispatch
+                        val hasPending = (pendingNow != null && (pendingNow.expiresAtMs <= 0L || now <= pendingNow.expiresAtMs)) ||
+                            lastAssistantAskedToSend()
+                        val needSilence = VoiceTurnController.requiredSilenceBeforeBufferMs(baseSilence, latestPartial, hasPending)
+                        val needBuffer = VoiceTurnController.requiredCommitBufferMs(latestPartial, hasPending)
+                        val silentFor = now - lastSpeechAtMs
+                        if (silentFor >= needSilence && !micMutedFlag) {
+                            if (bufferStartedAtMs == 0L) {
+                                bufferStartedAtMs = now
+                            }
+                            val elapsedBuf = now - bufferStartedAtMs
+                            val progress = (elapsedBuf.toFloat() / needBuffer).coerceIn(0f, 1f)
+                            updateState {
+                                it.copy(
+                                    phase = Phase.BUFFERING_SEND,
+                                    commitBufferProgress = progress,
+                                    statusHint = "即将发送（继续说话可接上）..."
+                                )
+                            }
+                            if (elapsedBuf >= needBuffer && !micMutedFlag) {
+                                commitCurrentUtterance(eng)
+                            }
+                        }
+                    }
+                }
+            } finally {
+                publishLiveMicLevel(0f)
+            }
+        }, "iflyterm-voice-audio")
+        t.start()
+        audioThread = t
+    }
+
+    private fun commitCurrentUtterance(eng: VoicePluginEngine) {
+        if (hangingUp.get() || stopping.get() || micMutedFlag) return
+        publishLiveMicLevel(0f)
+        val perfOn = perfTraceEnabled
+        val finalizeStartNs = if (perfOn) System.nanoTime() else 0L
+        val finalText = eng.finishAndResetUtterance().ifBlank { latestPartial }.trim()
+        val perfSnap = if (perfOn) {
+            val nowMono = android.os.SystemClock.elapsedRealtime()
+            val finMs = ((System.nanoTime() - finalizeStartNs) / 1_000_000L).coerceAtLeast(0L)
+            val cpuMs = (utteranceAsrCpuNs / 1_000_000L) + finMs
+            val snap = UtterancePerfSnapshot(
+                captureStartMono = utteranceCaptureStartMono,
+                captureEndMono = utteranceCaptureEndMono,
+                asrStartMono = utteranceAsrStartMono,
+                asrEndMono = nowMono,
+                asrCpuMs = cpuMs,
+                asrFinalizeMs = finMs,
+                commitMono = nowMono
+            )
+            utteranceCaptureStartMono = 0L
+            utteranceCaptureEndMono = 0L
+            utteranceAsrStartMono = 0L
+            utteranceAsrCpuNs = 0L
+            snap
+        } else {
+            null
+        }
+        latestPartial = ""
+        bufferStartedAtMs = 0L
+        lastSpeechAtMs = 0L
+        updateState { it.copy(livePartialText = "", commitBufferProgress = 0f) }
+        if (finalText.isEmpty()) {
+            if (!hangingUp.get()) {
+                updateState { it.copy(phase = Phase.LISTENING) }
+            }
+            drainNextPendingPushIfIdle()
+            return
+        }
+
+        // Highest priority: strict anchored local hangup command (P1-3).
+        // Even if a pendingDispatch exists, hang up gracefully and save pendingDispatch.prompt to draft
+        // without ever sending the hangup command to the LLM.
+        val assistantName = _state.value.assistantName.ifBlank { VoiceModelPluginStore.getAssistantName(this) }
+        if (VoiceTurnController.matchesHangupCommand(finalText, assistantName)) {
+            appendEntry("user", finalText)
+            initiateLocalFastHangup()
+            return
+        }
+
+        // Immediate stop-broadcast fast path ("打断" / "别念了" / "停"): stop playback & in-flight SSE cleanly without sending noise to LLM.
+        if (VoiceTurnController.matchesStopSpeakingCommand(finalText, assistantName)) {
+            activeTurnPerfRef.getAndSet(null)?.finishAndReport("barge_in")
+            interruptPlaybackAndUpstream()
+            resetAssistantTurnTracking(clearPendingInterrupted = false)
+            updateState {
+                it.copy(
+                    phase = Phase.LISTENING,
+                    statusHint = if (micMutedFlag) "麦已静音 · 已停止播报" else "已停止播报"
+                )
+            }
+            updateNotification(if (micMutedFlag) "麦已静音 · 播报正常" else "聆听中 · 已停止播报")
+            return
+        }
+
+        // Pure voice dispatch confirmation/cancel whenever a NON-EXPIRED pending draft exists
+        // (no screen tap or short-code memorization required during a voice call!).
+        val rawPending = _state.value.pendingDispatch
+        val pending = if (rawPending != null && rawPending.expiresAtMs > 0L && System.currentTimeMillis() > rawPending.expiresAtMs) {
+            updateState { it.copy(pendingDispatch = null, revokeCountdownMs = 0L) }
+            null
+        } else {
+            rawPending
+        }
+        val askedToSend = lastAssistantAskedToSend()
+        if (pending != null) {
+            if (VoiceTurnController.matchesCancelCommand(finalText)) {
+                appendEntry("user", finalText)
+                cancelPendingDispatch("已语音取消派发")
+                speakQuickPrompt("好的，已经取消了。")
+                return
+            }
+            if (VoiceTurnController.matchesNaturalVoiceDispatchConfirm(finalText)) {
+                appendEntry("user", finalText)
+                // User already reviewed the draft and gave an explicit send command: dispatch immediately without extra nagging.
+                confirmPendingDispatchNow(enqueueIfBusy = true)
+                return
+            }
+        } else if (!askedToSend &&
+            VoiceModelPluginStore.getEngineMode(this) != VoiceModelPluginStore.ENGINE_DIRECT_MAIN &&
+            VoiceTurnController.matchesSingleCharPendingConfirm(finalText)
+        ) {
+            // Guard against race where pendingDispatch expired (and assistant did NOT just ask "要发吗")
+            // right before bare single-char "发" committed (concierge mode only).
+            updateState {
+                it.copy(
+                    phase = Phase.LISTENING,
+                    statusHint = "当前没有待确认的派发草稿"
+                )
+            }
+            drainNextPendingPushIfIdle()
+            return
+        }
+
+        // Driving navigation & ambient interference gate (does not alter on-device streaming ASR).
+        val navMode = navFilterMode
+        if (navMode != VoiceModelPluginStore.NAV_FILTER_OFF &&
+            VoiceTurnController.isLikelyNavigationPrompt(finalText, assistantName)
+        ) {
+            DiagLogStore.log("Voice", "filtered navigation prompt: ${finalText.take(40)}")
+            updateState { it.copy(phase = Phase.LISTENING, statusHint = "已过滤导航播报") }
+            drainNextPendingPushIfIdle()
+            return
+        }
+        if (navMode == VoiceModelPluginStore.NAV_FILTER_WAKE_WORD &&
+            !VoiceTurnController.passesDrivingWakeWordGate(finalText, assistantName, pending != null || askedToSend)
+        ) {
+            DiagLogStore.log("Voice", "driving wake-word gate ignored: ${finalText.take(40)}")
+            updateState { it.copy(phase = Phase.LISTENING, statusHint = "驾驶严控：请带「$assistantName」开口") }
+            drainNextPendingPushIfIdle()
+            return
+        }
+
+        val turnId = "t_" + UUID.randomUUID().toString().replace("-", "").take(10)
+        appendEntry("user", finalText)
+        sendTurnToConcierge(finalText, turnId, allowAutoRetry = true, perfSnap = perfSnap, askedToSendBeforeTurn = askedToSend)
+    }
+
+    private fun lastAssistantAskedToSend(): Boolean {
+        val nowMs = System.currentTimeMillis()
+        val entries = _state.value.entries
+        for (i in entries.indices.reversed()) {
+            val e = entries[i]
+            if (e.role == "user") {
+                return false
+            }
+            if (e.role == "system") {
+                val t = e.text
+                if (t.contains("✅") || t.contains("⚡") || t.contains("⚠") ||
+                    t.contains("取消") || t.contains("中止") ||
+                    t.contains("派发未完成") || t.contains("请求失败")
+                ) {
+                    return false
+                }
+                continue
+            }
+            if (e.role == "assistant" && e.text.isNotBlank()) {
+                if (e.isGreeting || e.id.startsWith("greeting_")) {
+                    return false
+                }
+                val t = e.text.trim()
+                if (t.startsWith("📢") || t.contains("[已打断]")) {
+                    return false
+                }
+                if (e.timestampMs <= 0L || nowMs - e.timestampMs > 5 * 60 * 1000L || e.timestampMs > nowMs + 60_000L) {
+                    return false
+                }
+                return VoiceTurnController.looksLikeAssistantAskedToSend(t)
+            }
+        }
+        return false
+    }
+
+    private fun initiateLocalFastHangup() {
+        // Atomically enter HANGING_UP, immediately cancel any 3s dispatch countdown & disable mic/barge-in (P0-4).
+        if (!hangingUp.compareAndSet(false, true)) return
+        activeTurnPerfRef.getAndSet(null)?.finishAndReport("hangup")
+        cancelRevokeCountdown()
+        publishLiveMicLevel(0f)
+        interruptPlaybackAndUpstream()
+
+        val cur = _state.value
+        val nowMs = System.currentTimeMillis()
+        val activePending = cur.pendingDispatch?.takeIf {
+            it.prompt.isNotBlank() && (it.expiresAtMs <= 0L || nowMs < it.expiresAtMs)
+        }
+        val recentUserTexts = cur.entries.filter { it.role == "user" }.map { it.text }
+        val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+        val farewell = VoiceTurnController.buildWarmFarewell(
+            mode = currentMode,
+            bluetoothScoActive = cur.bluetoothScoActive,
+            recentTexts = recentUserTexts,
+            hourOfDay = hour,
+            hasPendingDraft = activePending != null,
+            pendingDraftSummary = activePending?.summary.orEmpty()
+        )
+        appendEntry("assistant", farewell)
+        updateState {
+            it.copy(
+                phase = Phase.HANGING_UP,
+                revokeCountdownMs = 0L,
+                statusHint = farewell
+            )
+        }
+        updateNotification("正在挂断...")
+
+        val gen = synchronized(ttsLock) {
+            sseTurnDone.set(true)
+            ttsGeneration.get()
+        }
+        scheduleHangupWatchdog(if (activePending != null) 8500L else 6000L)
+        val enqueued = enqueueTtsSentence(farewell, gen, edgeTimeoutMs = 1500L)
+        if (!enqueued) {
+            stopSessionAndSelf()
+        }
+    }
+
+    private fun scheduleHangupWatchdog(timeoutMs: Long) {
+        hangupWatchdogJob?.cancel()
+        hangupWatchdogJob = serviceScope.launch {
+            delay(timeoutMs)
+            if (hangingUp.get() && !stopping.get()) {
+                DiagLogStore.log("Voice", "hangup farewell watchdog reached (${timeoutMs}ms), stopping call")
+                stopSessionAndSelf()
+            }
+        }
+    }
+
+    private fun sendTurnToConcierge(
+        text: String,
+        turnId: String,
+        allowAutoRetry: Boolean,
+        perfSnap: UtterancePerfSnapshot? = null,
+        askedToSendBeforeTurn: Boolean = false
+    ) {
+        publishLiveMicLevel(0f)
+        interruptPlaybackAndUpstream()
+        sentenceChunker.clear()
+        val turnGen = ttsGeneration.get()
+        sseTurnDone.set(false)
+        hangupRequestedByServer = false
+        hangupServerFarewell = ""
+        val assistantName = VoiceModelPluginStore.getAssistantName(this)
+        updateState {
+            it.copy(
+                phase = Phase.THINKING,
+                assistantName = assistantName,
+                statusHint = "$assistantName 思考中...",
+                lastFailedTurnText = "",
+                lastFailedTurnId = ""
+            )
+        }
+        updateNotification("$assistantName 思考中...")
+
+        val assistantEntryId = "a_$turnId"
+        val (interruptedPrev, interruptedPrevTurn) = synchronized(bargeInLock) {
+            currentAssistantEntryId = assistantEntryId
+            currentAssistantTurnId = turnId
+            currentAssistantPlayedText = ""
+            val prevText = pendingInterruptedSpokenText
+            val prevTid = pendingInterruptedTurnId
+            pendingInterruptedSpokenText = ""
+            pendingInterruptedTurnId = ""
+            Pair(prevText, prevTid)
+        }
+        val accumulated = StringBuilder()
+        // Any unambiguous explicit send command ("确认发送", "没问题，确认发送", "直接发吧", etc.)
+        // immediately executes without asking for confirmation again ONLY when prior assistant context exists.
+        val askedToSend = askedToSendBeforeTurn
+        val hasPriorAssistantContext = _state.value.pendingDispatch != null ||
+            _state.value.entries.any {
+                it.role == "assistant" &&
+                    !it.isGreeting &&
+                    !it.id.startsWith("greeting_") &&
+                    it.text.isNotBlank() &&
+                    !it.text.trimStart().startsWith("📢")
+            }
+        val explicitSendByUser = (hasPriorAssistantContext && VoiceTurnController.hasExplicitVoiceSendCommand(text)) ||
+            (askedToSend && VoiceTurnController.matchesNaturalVoiceDispatchConfirm(text))
+        val autoConfirmedThisTurn = AtomicBoolean(false)
+        lastVoiceActivityAtMs = System.currentTimeMillis()
+        val speakingHint = when {
+            !autoBargeInEnabled -> "$assistantName 播报中（点「打断」可插话）"
+            hasPrivateHeadsetConnected() || !_state.value.speakerOn || isHardwareAecActive() ->
+                "$assistantName 播报中（开口可直接打断）"
+            else -> "$assistantName 播报中（开口或点打断可插话）"
+        }
+        DiagLogStore.log(
+            "Voice",
+            "sendTurn id=$turnId pid=$focusWtPid chars=${text.length} explicitSend=$explicitSendByUser interruptedPrev=${interruptedPrev.isNotEmpty()} headset=${hasPrivateHeadsetConnected()} aec=${isHardwareAecActive()}"
+        )
+
+        val engineMode = VoiceModelPluginStore.getEngineMode(this)
+        val voiceOpt = VoiceModelPluginStore.getTtsVoiceOption(this)
+        val boundTag = io.qzz.ifly.agychat.HostTag(boundHostId, boundHostEpoch)
+        val turnPerf = if (perfTraceEnabled) {
+            val routeTag = when (_state.value.audioOutputRoute) {
+                AudioOutputRoute.BLUETOOTH -> "bluetooth"
+                AudioOutputRoute.WIRED -> "headset"
+                AudioOutputRoute.EARPIECE -> "earpiece"
+                AudioOutputRoute.SPEAKER -> "speaker"
+            }
+            VoiceTurnPerfTracker(
+                traceId = VoiceTurnPerfTracker.newTraceId(),
+                turnId = turnId,
+                voiceSessionId = voiceSessionId,
+                engineMode = engineMode,
+                audioRoute = routeTag,
+                hostTag = boundTag,
+                appVersion = DiagLogStore.getVersionLabel(this),
+                deviceLabel = DiagLogStore.getDeviceLabel()
+            ).also { tracker ->
+                if (perfSnap != null) {
+                    tracker.setCaptureAndAsrMetrics(
+                        captureStartMonoMs = perfSnap.captureStartMono,
+                        captureEndMonoMs = perfSnap.captureEndMono,
+                        asrStartMonoMs = perfSnap.asrStartMono,
+                        asrEndMonoMs = perfSnap.asrEndMono,
+                        asrCpuMs = perfSnap.asrCpuMs,
+                        asrFinalizeDurationMs = perfSnap.asrFinalizeMs,
+                        asrCharCount = text.length,
+                        commitMonoMs = perfSnap.commitMono
+                    )
+                }
+                activeTurnPerfRef.getAndSet(tracker)?.finishAndReport("cancelled")
+            }
+        } else {
+            null
+        }
+        val startStreamCall: () -> Call = {
+            turnPerf?.markNetRequestStart()
+            AgyChatApp.instance.api.streamVoiceChat(
+                voiceSessionId = voiceSessionId,
+                turnId = turnId,
+                text = text,
+                focusWtPid = focusWtPid,
+                mode = currentMode,
+                assistantName = assistantName,
+                ttsVoice = voiceOpt.id,
+                ttsVoiceLabel = voiceOpt.shortLabel,
+                engineMode = engineMode,
+                interruptedPrevSpokenText = interruptedPrev,
+                interruptedPrevTurnId = interruptedPrevTurn,
+                traceId = turnPerf?.traceId.orEmpty(),
+                hostTag = boundTag,
+                listener = object : VoiceChatStreamListener {
+                override fun onFirstResponseByte() {
+                    turnPerf?.markNetFirstByte()
+                }
+
+                override fun onEngineInfo(engineMode: String, model: String, routeSource: String) {
+                    if (turnGen != ttsGeneration.get() || stopping.get() || autoConfirmedThisTurn.get()) return
+                    turnPerf?.markEngineInfo(engineMode, model, routeSource)
+                    DiagLogStore.log("Voice", "engine=$engineMode model=$model src=$routeSource")
+                    val tag = when (engineMode) {
+                        VoiceModelPluginStore.ENGINE_DIRECT_MAIN -> "主会话直通"
+                        VoiceModelPluginStore.ENGINE_AGY_SUBAGENT -> "agy 子代理"
+                        "agy_subagent_fallback_http" -> "轻量前厅兜底"
+                        else -> ""
+                    }
+                    if (tag.isNotEmpty() && _state.value.phase == Phase.THINKING) {
+                        updateState { it.copy(statusHint = "$assistantName ($tag) 思考中...") }
+                    }
+                }
+
+                override fun onToolStatus(tool: String, message: String) {
+                    if (turnGen != ttsGeneration.get() || stopping.get() || autoConfirmedThisTurn.get()) return
+                    DiagLogStore.log("Voice", "tool=$tool msg=$message")
+                    updateState { it.copy(statusHint = message.ifBlank { "正在查询电脑状态..." }) }
+                }
+
+                override fun onDelta(delta: String) {
+                    if (turnGen != ttsGeneration.get() || stopping.get() || autoConfirmedThisTurn.get()) return
+                    turnPerf?.markNetFirstDelta()
+                    val isHangingUp = hangingUp.get() || hangupRequestedByServer
+                    accumulated.append(delta)
+                    upsertAssistantEntry(assistantEntryId, accumulated.toString())
+                    val sentences = sentenceChunker.push(delta)
+                    if (sentences.isNotEmpty()) {
+                        var enqueuedAny = false
+                        val edgeCap = if (isHangingUp) 1500L else 0L
+                        for (s in sentences) {
+                            if (enqueueTtsSentence(s, turnGen, edgeTimeoutMs = edgeCap, perf = turnPerf)) enqueuedAny = true
+                        }
+                        if (enqueuedAny && turnGen == ttsGeneration.get() && !stopping.get() && !isHangingUp) {
+                            val liveHint = if (micMutedFlag) "$assistantName 讲话中（麦已静音）" else speakingHint
+                            updateState { it.copy(phase = Phase.SPEAKING, statusHint = liveHint) }
+                            updateNotification(if (micMutedFlag) "讲话中（麦已静音）" else "$assistantName 播报中...")
+                        }
+                    }
+                }
+
+                override fun onPendingDispatch(draft: VoicePendingDispatch) {
+                    if (turnGen != ttsGeneration.get() || stopping.get() || hangingUp.get()) return
+                    DiagLogStore.log("Voice", "pending_dispatch id=${draft.dispatchId} pid=${draft.targetWtPid} autoConfirm=$explicitSendByUser")
+                    updateState { it.copy(pendingDispatch = draft) }
+                    if (explicitSendByUser && autoConfirmedThisTurn.compareAndSet(false, true)) {
+                        turnPerf?.finishAndReport("ok")
+                        turnPerf?.let { activeTurnPerfRef.compareAndSet(it, null) }
+                        interruptPlaybackAndUpstream()
+                        confirmPendingDispatchNow(enqueueIfBusy = true)
+                    }
+                }
+
+                override fun onAutoDispatched(deliveryMode: String, summary: String, reason: String) {
+                    if (turnGen != ttsGeneration.get() || stopping.get() || hangingUp.get()) return
+                    if (reason == "user_confirmed") {
+                        cancelRevokeCountdown()
+                        updateState { it.copy(pendingDispatch = null, revokeCountdownMs = 0L) }
+                    }
+                    val modeTag = if (deliveryMode == "queued") "已排入待发队列" else "已直接发给主会话"
+                    val desc = summary.ifBlank { if (reason == "user_confirmed") "已确认派发任务" else "只读查询指令" }
+                    DiagLogStore.log("Voice", "auto_dispatched reason=$reason mode=$deliveryMode summary=$desc")
+                    val label = if (reason == "user_confirmed") {
+                        "✅ 已确认直发（$modeTag）：$desc"
+                    } else {
+                        "⚡ 免确认只读直发（$modeTag）：$desc"
+                    }
+                    appendEntry("system", label)
+                }
+
+                override fun onHangup(reason: String, farewell: String) {
+                    if (turnGen != ttsGeneration.get() || stopping.get() || autoConfirmedThisTurn.get()) return
+                    DiagLogStore.log("Voice", "server hangup reason=$reason")
+                    cancelRevokeCountdown()
+                    publishLiveMicLevel(0f)
+                    hangupRequestedByServer = true
+                    hangupServerFarewell = farewell.trim()
+                    hangingUp.set(true)
+                    updateState {
+                        it.copy(
+                            phase = Phase.HANGING_UP,
+                            revokeCountdownMs = 0L,
+                            statusHint = farewell.ifBlank { "正在挂断..." }
+                        )
+                    }
+                    updateNotification("正在挂断...")
+                    scheduleHangupWatchdog(if (farewell.length > 24 || _state.value.pendingDispatch != null) 8500L else 6000L)
+                }
+
+                override fun onDone(fullText: String, deferredToPush: Boolean) {
+                    if (turnGen != ttsGeneration.get() || stopping.get() || autoConfirmedThisTurn.get()) return
+                    turnPerf?.markNetDone(deferredToPush, fullText.length)
+                    val isHangingUp = hangingUp.get() || hangupRequestedByServer
+                    val tail = sentenceChunker.flush()
+                    if (tail.isNotEmpty()) {
+                        val enq = enqueueTtsSentence(
+                            tail,
+                            turnGen,
+                            edgeTimeoutMs = if (isHangingUp) 1500L else 0L,
+                            perf = turnPerf
+                        )
+                        if (enq && turnGen == ttsGeneration.get() && !stopping.get() && !isHangingUp) {
+                            val liveHint = if (micMutedFlag) "$assistantName 讲话中（麦已静音）" else speakingHint
+                            updateState { it.copy(phase = Phase.SPEAKING, statusHint = liveHint) }
+                        }
+                    } else if (isHangingUp && accumulated.isEmpty() && hangupServerFarewell.isNotBlank()) {
+                        enqueueTtsSentence(hangupServerFarewell, turnGen, edgeTimeoutMs = 1500L, perf = turnPerf)
+                    }
+                    if (fullText.isNotBlank()) {
+                        upsertAssistantEntry(assistantEntryId, fullText)
+                    }
+                    DiagLogStore.log("Voice", "onDone chars=${fullText.length} pendingTts=${ttsPendingUtterances.get()} hangup=$isHangingUp deferred=$deferredToPush")
+                    val allPlaybackDone = synchronized(ttsLock) {
+                        if (turnGen != ttsGeneration.get() || stopping.get()) {
+                            false
+                        } else {
+                            sseTurnDone.set(true)
+                            ttsPendingUtterances.get() <= 0
+                        }
+                    }
+                    if (allPlaybackDone) {
+                        if (isHangingUp) {
+                            turnPerf?.finishAndReport("hangup")
+                            stopSessionAndSelf()
+                        } else {
+                            if (deferredToPush && turnPerf != null) {
+                                // Direct-main mode (both idle & queued): hold tracker until main_reply push finishes TTS playback.
+                                putPendingPushPerf(turnPerf)
+                                activeTurnPerfRef.compareAndSet(turnPerf, null)
+                            } else {
+                                turnPerf?.finishAndReport("ok")
+                                activeTurnPerfRef.compareAndSet(turnPerf, null)
+                            }
+                            val idleHint = if (deferredToPush && fullText.isBlank()) {
+                                if (micMutedFlag) "已发给主会话，回复后自动播报（麦已静音）" else "已发给主会话，回复后自动播报"
+                            } else {
+                                null
+                            }
+                            enterListeningAfterTurn(customIdleHint = idleHint)
+                        }
+                    }
+                }
+
+                override fun onError(message: String) {
+                    if (turnGen != ttsGeneration.get() || stopping.get() || autoConfirmedThisTurn.get()) return
+                    if (hangingUp.get()) {
+                        turnPerf?.finishAndReport("hangup")
+                        stopSessionAndSelf()
+                        return
+                    }
+                    DiagLogStore.log("Voice", "sse onError: $message")
+                    sseTurnDone.set(true)
+                    val shouldRetry = allowAutoRetry &&
+                        accumulated.isEmpty() &&
+                        (message.contains("中断") || message.contains("波动"))
+                    if (shouldRetry) {
+                        // Discard failed-attempt tracker silently so retry produces a single clean perf record.
+                        turnPerf?.discardWithoutReporting()
+                        turnPerf?.let { activeTurnPerfRef.compareAndSet(it, null) }
+                        serviceScope.launch {
+                            delay(600)
+                            if (_state.value.running && turnGen == ttsGeneration.get()) {
+                                sendTurnToConcierge(text, turnId, allowAutoRetry = false, perfSnap = perfSnap)
+                            }
+                        }
+                        return
+                    }
+                    if (turnPerf != null) {
+                        val httpMatch = Regex("HTTP\\s+(\\d{3})", RegexOption.IGNORE_CASE).find(message)
+                        val errKind = when {
+                            httpMatch != null -> "http_${httpMatch.groupValues[1]}"
+                            message.contains("超时") || message.contains("timeout", ignoreCase = true) -> "net_timeout"
+                            else -> "sse_error"
+                        }
+                        turnPerf.markError("network", errKind)
+                        turnPerf.finishAndReport()
+                        activeTurnPerfRef.compareAndSet(turnPerf, null)
+                    }
+                    appendEntry("system", "请求失败：$message")
+                    updateState {
+                        it.copy(
+                            phase = Phase.LISTENING,
+                            statusHint = "请求失败，可点击重试或重新说话",
+                            lastFailedTurnText = text,
+                            lastFailedTurnId = turnId
+                        )
+                    }
+                    speakQuickPrompt("刚才网络波动了，请再说一次。")
+                }
+            }
+            )
+        }
+        // Coordinate activeSseCall assignment with interruptPlaybackAndUpstream under ttsLock (P1-1).
+        fun launchStreamForTurn() {
+            val canStart = synchronized(ttsLock) {
+                turnGen == ttsGeneration.get() && !stopping.get() && !hangingUp.get()
+            }
+            if (!canStart) return
+            val createdCall = startStreamCall()
+            val stale = synchronized(ttsLock) {
+                if (turnGen != ttsGeneration.get() || stopping.get() || hangingUp.get()) {
+                    true
+                } else {
+                    activeSseCall = createdCall
+                    false
+                }
+            }
+            if (stale) {
+                runCatching { createdCall.cancel() }
+            }
+        }
+        val cancelJob = pendingCancelSyncJob
+        if (cancelJob != null && cancelJob.isActive) {
+            serviceScope.launch(Dispatchers.IO) {
+                withTimeoutOrNull(400L) { cancelJob.join() }
+                launchStreamForTurn()
+            }
+        } else {
+            launchStreamForTurn()
+        }
+    }
+
+    private fun retryLastFailedTurn() {
+        if (hangingUp.get() || stopping.get()) return
+        lastVoiceActivityAtMs = System.currentTimeMillis()
+        val text = _state.value.lastFailedTurnText
+        val turnId = _state.value.lastFailedTurnId.ifBlank { "t_" + UUID.randomUUID().toString().take(8) }
+        if (text.isNotBlank()) {
+            sendTurnToConcierge(text, turnId, allowAutoRetry = false)
+        }
+    }
+
+    private fun startHandsfreeRevokeCountdown(draft: VoicePendingDispatch) {
+        cancelRevokeCountdown()
+        revokeListeningArmed = false
+        // Avoid speaking any cancel keyword in TTS AND wait 450ms tail guard before arming mic cancel.
+        speakQuickPrompt("好的，三秒后发给电脑执行。")
+        revokeCountdownJob = serviceScope.launch {
+            var waited = 0L
+            while (ttsPendingUtterances.get() > 0 && waited < 4500L) {
+                delay(100)
+                waited += 100
+            }
+            delay(450L)
+            engine?.resetUtterance()
+            latestPartial = ""
+            revokeListeningArmed = true
+            var left = VoiceTurnController.DISPATCH_REVOKE_COUNTDOWN_MS
+            while (left > 0L) {
+                updateState { it.copy(revokeCountdownMs = left, statusHint = "派发倒计时 ${((left + 999) / 1000)} 秒，说「取消」可撤回") }
+                delay(200)
+                left -= 200
+            }
+            revokeListeningArmed = false
+            updateState { it.copy(revokeCountdownMs = 0L) }
+            val current = _state.value.pendingDispatch
+            if (current != null && current.dispatchId == draft.dispatchId) {
+                confirmPendingDispatchNow(enqueueIfBusy = true)
+            }
+        }
+    }
+
+    private fun confirmPendingDispatchNow(enqueueIfBusy: Boolean) {
+        if (hangingUp.get() || stopping.get()) return
+        lastVoiceActivityAtMs = System.currentTimeMillis()
+        cancelRevokeCountdown()
+        val draft = _state.value.pendingDispatch ?: return
+        if (!confirmingDispatchId.compareAndSet(null, draft.dispatchId)) return
+        updateState { it.copy(statusHint = "正在确认派发到 #${draft.targetShortCode}...") }
+        val boundTag = io.qzz.ifly.agychat.HostTag(boundHostId, boundHostEpoch)
+        serviceScope.launch {
+            try {
+                val res = AgyChatApp.instance.api.confirmVoiceDispatch(
+                    voiceSessionId = draft.voiceSessionId,
+                    dispatchId = draft.dispatchId,
+                    expectedHash = draft.expectedHash,
+                    enqueueIfBusy = enqueueIfBusy,
+                    hostTag = boundTag
+                )
+                if (hangingUp.get() || stopping.get()) return@launch
+                val msg = if (res.deliveryMode == "queued") {
+                    "已加入 #${draft.targetShortCode} 的待发队列"
+                } else {
+                    "已发送给 #${draft.targetShortCode} 执行"
+                }
+                val spokenReceipt = if (res.deliveryMode == "queued") {
+                    "好的，已加入待发队列。"
+                } else {
+                    "好的，已经发过去了。"
+                }
+                appendEntry("system", "✅ $msg")
+                updateState {
+                    it.copy(
+                        pendingDispatch = null,
+                        revokeCountdownMs = 0L,
+                        phase = Phase.SPEAKING,
+                        statusHint = msg
+                    )
+                }
+                speakQuickPrompt(spokenReceipt)
+            } catch (t: Throwable) {
+                if (hangingUp.get() || stopping.get()) return@launch
+                val err = t.message ?: "派发失败"
+                appendEntry("system", "⚠ 派发未完成：$err")
+                updateState {
+                    it.copy(
+                        pendingDispatch = null,
+                        revokeCountdownMs = 0L,
+                        phase = Phase.SPEAKING,
+                        statusHint = "派发失败：$err"
+                    )
+                }
+                speakQuickPrompt("派发失败，请稍后查看。")
+            } finally {
+                confirmingDispatchId.compareAndSet(draft.dispatchId, null)
+            }
+        }
+    }
+
+    private fun cancelPendingDispatch(reason: String) {
+        lastVoiceActivityAtMs = System.currentTimeMillis()
+        cancelRevokeCountdown()
+        // Atomically claim pendingDispatch once so concurrent cancel paths cannot double-sync (P1-2b).
+        val cancelledDraft = _state.getAndUpdate {
+            it.copy(
+                pendingDispatch = null,
+                revokeCountdownMs = 0L,
+                phase = Phase.LISTENING,
+                statusHint = reason
+            )
+        }.pendingDispatch
+        appendEntry("system", reason)
+        if (cancelledDraft != null) {
+            val sid = cancelledDraft.voiceSessionId.ifBlank { voiceSessionId }
+            val did = cancelledDraft.dispatchId
+            val boundTag = io.qzz.ifly.agychat.HostTag(boundHostId, boundHostEpoch)
+            if (sid.isNotBlank()) {
+                pendingCancelSyncJob?.cancel()
+                var launchedJob: Job? = null
+                launchedJob = serviceScope.launch(Dispatchers.IO) {
+                    try {
+                        runCatching {
+                            AgyChatApp.instance.api.cancelVoiceDispatch(
+                                voiceSessionId = sid,
+                                dispatchId = did,
+                                reason = reason,
+                                hostTag = boundTag
+                            )
+                        }.onFailure {
+                            DiagLogStore.log("Voice", "cancelVoiceDispatch sync failed: ${it.message}")
+                        }
+                    } finally {
+                        if (pendingCancelSyncJob === launchedJob) {
+                            pendingCancelSyncJob = null
+                        }
+                    }
+                }
+                pendingCancelSyncJob = launchedJob
+            }
+        }
+    }
+
+    private fun cancelRevokeCountdown() {
+        revokeListeningArmed = false
+        revokeCountdownJob?.cancel()
+        revokeCountdownJob = null
+    }
+
+    // --- Natural Neural TTS Playback Pipeline (Edge Neural TTS primary + System TTS fallback) ---
+
+    private fun startTtsPlaybackWorker() {
+        ttsWorkerJob?.cancel()
+        ttsWorkerJob = serviceScope.launch(Dispatchers.IO) {
+            for (item in ttsChannel) {
+                try {
+                    if (item.gen != ttsGeneration.get() || stopping.get()) {
+                        item.audioDeferred.cancel()
+                        runCatching { item.activeCall.get()?.cancel() }
+                        continue
+                    }
+                    val mp3Bytes = runCatching { item.audioDeferred.await() }.getOrNull()
+                    if (item.gen != ttsGeneration.get() || stopping.get()) {
+                        continue
+                    }
+                    requestTransientDuckAudioFocus()
+                    // Track sentences that actually started playing so barge-in can annotate the exact cutoff.
+                    synchronized(bargeInLock) {
+                        if (item.gen == ttsGeneration.get() && currentAssistantEntryId.isNotBlank()) {
+                            val prev = currentAssistantPlayedText
+                            currentAssistantPlayedText = if (prev.isBlank()) item.text else "$prev ${item.text}"
+                        }
+                    }
+                    val playedNeural = if (mp3Bytes != null && mp3Bytes.isNotEmpty()) {
+                        DiagLogStore.log("Voice", "playMP3 bytes=${mp3Bytes.size} chars=${item.text.length}")
+                        val ok = playMp3BytesSuspending(mp3Bytes, item.gen) {
+                            item.perf?.markPlayStart("edge")
+                        }
+                        if (ok) item.perf?.markPlayEnd()
+                        ok
+                    } else {
+                        DiagLogStore.log("Voice", "TTS empty/failed, falling back to system TTS chars=${item.text.length}")
+                        false
+                    }
+                    if (!playedNeural && item.gen == ttsGeneration.get() && !stopping.get()) {
+                        item.perf?.markTtsSynthEnd("system", 0)
+                        item.perf?.markPlayStart("system")
+                        playSystemTtsFallbackSuspending(item.text, item.gen)
+                        item.perf?.markPlayEnd()
+                    }
+                } catch (_: Throwable) {
+                    // Best-effort single sentence playback; keep worker loop alive.
+                } finally {
+                    inFlightTtsItems.remove(item)
+                    val finishedAll = synchronized(ttsLock) {
+                        if (item.gen == ttsGeneration.get()) {
+                            val left = ttsPendingUtterances.decrementAndGet().coerceAtLeast(0)
+                            left == 0
+                        } else {
+                            false
+                        }
+                    }
+                    if (finishedAll) {
+                        releaseAudioFocus()
+                        if (hangingUp.get() || _state.value.phase == Phase.HANGING_UP) {
+                            if (sseTurnDone.get() && !stopping.get()) {
+                                item.perf?.finishAndReport("hangup")
+                                stopSessionAndSelf()
+                            }
+                        } else if (sseTurnDone.get() && _state.value.phase == Phase.SPEAKING) {
+                            val perfItem = item.perf
+                            if (perfItem != null && perfItem.isDeferredWaitingPush()) {
+                                // Direct-main queued ack finished speaking; hold tracker until main_reply push arrives.
+                                putPendingPushPerf(perfItem)
+                                activeTurnPerfRef.compareAndSet(perfItem, null)
+                            } else {
+                                perfItem?.finishAndReport("ok")
+                                perfItem?.let { activeTurnPerfRef.compareAndSet(it, null) }
+                            }
+                            enterListeningAfterTurn()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun playMp3BytesSuspending(
+        mp3Bytes: ByteArray,
+        gen: Long,
+        onActualPlayStart: (() -> Unit)? = null
+    ): Boolean {
+        val tmpFile = File(cacheDir, "voice_tts_${gen}_${ttsSeq.incrementAndGet()}.mp3")
+        val done = CompletableDeferred<Boolean>()
+        var localPlayer: MediaPlayer? = null
+        var published = false
+        var samplerJob: Job? = null
+        var fallbackVisualizer: Visualizer? = null
+        return try {
+            val envelope = withContext(Dispatchers.IO) {
+                tmpFile.writeBytes(mp3Bytes)
+                extractMp3AmplitudeEnvelope(tmpFile)
+            }
+            if (gen != ttsGeneration.get() || stopping.get()) {
+                return true
+            }
+            // Always use USAGE_VOICE_COMMUNICATION during voice calls so Android HAL hardware AEC
+            // cancels playback echo from the microphone even on phone loudspeaker.
+            val mp = MediaPlayer()
+            localPlayer = mp
+            mp.apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                setDataSource(tmpFile.absolutePath)
+                setOnCompletionListener { done.complete(true) }
+                setOnErrorListener { _, _, _ ->
+                    done.complete(false)
+                    true
+                }
+                prepare()
+            }
+            val audioSessionId = runCatching { mp.audioSessionId }.getOrDefault(0)
+            val started = synchronized(playerLock) {
+                if (gen != ttsGeneration.get() || stopping.get()) {
+                    false
+                } else {
+                    activePlayer = mp
+                    activePlayerDone = done
+                    published = true
+                    playbackStartedAtMs = System.currentTimeMillis()
+                    onActualPlayStart?.invoke()
+                    mp.start()
+                    true
+                }
+            }
+            if (!started) {
+                return true
+            }
+            if (envelope != null && envelope.isNotEmpty()) {
+                samplerJob = serviceScope.launch {
+                    try {
+                        while (isActive && !done.isCompleted && gen == ttsGeneration.get() && !stopping.get()) {
+                            val posMs = synchronized(playerLock) {
+                                if (activePlayer === mp) {
+                                    runCatching { if (mp.isPlaying) mp.currentPosition else -1 }.getOrDefault(-1)
+                                } else {
+                                    -1
+                                }
+                            }
+                            if (posMs < 0) {
+                                publishLivePlaybackLevel(0f)
+                                if (synchronized(playerLock) { activePlayer !== mp }) break
+                            } else {
+                                val idx = (posMs / PLAYBACK_ENVELOPE_BUCKET_MS).coerceIn(0, envelope.lastIndex)
+                                publishLivePlaybackLevel(envelope[idx])
+                            }
+                            delay(PLAYBACK_ENVELOPE_BUCKET_MS.toLong())
+                        }
+                    } finally {
+                        publishLivePlaybackLevel(0f)
+                    }
+                }
+            } else if (audioSessionId > 0) {
+                fallbackVisualizer = attachVisualizerLevelSampler(audioSessionId)
+            }
+            val result = withTimeoutOrNull(35_000L) { done.await() }
+            result ?: false
+        } catch (_: Throwable) {
+            false
+        } finally {
+            samplerJob?.cancel()
+            releaseVisualizerSafely(fallbackVisualizer)
+            publishLivePlaybackLevel(0f)
+            val toRelease = synchronized(playerLock) {
+                val lp = localPlayer
+                when {
+                    lp == null -> null
+                    !published -> lp
+                    activePlayer === lp -> {
+                        activePlayer = null
+                        activePlayerDone = null
+                        lp
+                    }
+                    else -> null
+                }
+            }
+            toRelease?.let { mp ->
+                runCatching {
+                    if (mp.isPlaying) mp.stop()
+                }
+                runCatching { mp.release() }
+            }
+            runCatching { tmpFile.delete() }
+        }
+    }
+
+    private suspend fun playSystemTtsFallbackSuspending(text: String, gen: Long) {
+        val engineTts = tts ?: return
+        if (!ttsReady.get() || text.isBlank() || gen != ttsGeneration.get() || stopping.get()) return
+        val id = "$gen:fb_${ttsSeq.incrementAndGet()}"
+        val waiter = CompletableDeferred<Unit>()
+        fallbackUtteranceWaiters[id] = waiter
+        var vis: Visualizer? = null
+        try {
+            if (gen != ttsGeneration.get() || stopping.get()) return
+            vis = attachVisualizerLevelSampler(0)
+            val params = Bundle().apply {
+                putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_VOICE_CALL)
+            }
+            playbackStartedAtMs = System.currentTimeMillis()
+            val rc = engineTts.speak(text, TextToSpeech.QUEUE_FLUSH, params, id)
+            if (rc == TextToSpeech.SUCCESS) {
+                withTimeoutOrNull(25_000L) { waiter.await() }
+            }
+        } finally {
+            fallbackUtteranceWaiters.remove(id)
+            releaseVisualizerSafely(vis)
+            publishLivePlaybackLevel(0f)
+        }
+    }
+
+    /**
+     * Decodes a short TTS MP3 file into 33ms-bucket normalized PCM output amplitudes (0..1)
+     * so the speaking waveform accurately follows real TTS audio energy across all ROMs & audio routes.
+     */
+    private fun extractMp3AmplitudeEnvelope(file: File): FloatArray? {
+        var extractor: MediaExtractor? = null
+        var codec: MediaCodec? = null
+        return runCatching {
+            val ex = MediaExtractor()
+            extractor = ex
+            ex.setDataSource(file.absolutePath)
+            var trackIndex = -1
+            var format: MediaFormat? = null
+            for (i in 0 until ex.trackCount) {
+                val fmt = ex.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("audio/")) {
+                    trackIndex = i
+                    format = fmt
+                    break
+                }
+            }
+            if (trackIndex < 0 || format == null) return@runCatching null
+            ex.selectTrack(trackIndex)
+            val mime = format.getString(MediaFormat.KEY_MIME) ?: return@runCatching null
+            var sampleRate = runCatching { format.getInteger(MediaFormat.KEY_SAMPLE_RATE) }.getOrDefault(24000).coerceAtLeast(8000)
+            var channels = runCatching { format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) }.getOrDefault(1).coerceIn(1, 2)
+
+            val mc = MediaCodec.createDecoderByType(mime)
+            codec = mc
+            mc.configure(format, null, null, 0)
+            mc.start()
+
+            var bucketSampleTarget = ((sampleRate * channels * PLAYBACK_ENVELOPE_BUCKET_MS) / 1000).coerceAtLeast(128)
+            val buckets = ArrayList<Float>(128)
+            val bufInfo = MediaCodec.BufferInfo()
+            var sawInputEos = false
+            var sawOutputEos = false
+            var sumSq = 0.0
+            var peak = 0f
+            var count = 0
+            val deadlineMs = System.currentTimeMillis() + 350L
+
+            while (!sawOutputEos && buckets.size < 1500 && System.currentTimeMillis() < deadlineMs) {
+                if (!sawInputEos) {
+                    val inIdx = mc.dequeueInputBuffer(5_000L)
+                    if (inIdx >= 0) {
+                        val inBuf = mc.getInputBuffer(inIdx)
+                        if (inBuf != null) {
+                            val sampleSize = ex.readSampleData(inBuf, 0)
+                            if (sampleSize < 0) {
+                                mc.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                sawInputEos = true
+                            } else {
+                                mc.queueInputBuffer(inIdx, 0, sampleSize, ex.sampleTime, 0)
+                                ex.advance()
+                            }
+                        }
+                    }
+                }
+                val outIdx = mc.dequeueOutputBuffer(bufInfo, 5_000L)
+                if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    val outFmt = mc.outputFormat
+                    sampleRate = runCatching { outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) }.getOrDefault(sampleRate).coerceAtLeast(8000)
+                    channels = runCatching { outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) }.getOrDefault(channels).coerceIn(1, 2)
+                    bucketSampleTarget = ((sampleRate * channels * PLAYBACK_ENVELOPE_BUCKET_MS) / 1000).coerceAtLeast(128)
+                } else if (outIdx >= 0) {
+                    val outBuf = mc.getOutputBuffer(outIdx)
+                    if (outBuf != null && bufInfo.size > 0 && bufInfo.offset >= 0 &&
+                        bufInfo.offset + bufInfo.size <= outBuf.capacity()
+                    ) {
+                        val slice = outBuf.duplicate().apply {
+                            clear()
+                            limit(bufInfo.offset + bufInfo.size)
+                            position(bufInfo.offset)
+                            order(ByteOrder.LITTLE_ENDIAN)
+                        }
+                        val shortView = slice.asShortBuffer()
+                        val remaining = shortView.remaining()
+                        for (i in 0 until remaining) {
+                            val v = shortView.get() / 32768.0f
+                            val av = kotlin.math.abs(v)
+                            if (av > peak) peak = av
+                            sumSq += (v * v).toDouble()
+                            count++
+                            if (count >= bucketSampleTarget) {
+                                val rms = kotlin.math.sqrt(sumSq / count).toFloat()
+                                buckets.add(normalizeAudioRmsPeak(rms, peak))
+                                sumSq = 0.0
+                                peak = 0f
+                                count = 0
+                                if (buckets.size >= 1500) break
+                            }
+                        }
+                    }
+                    mc.releaseOutputBuffer(outIdx, false)
+                    if ((bufInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                        sawOutputEos = true
+                    }
+                }
+            }
+            if (!sawOutputEos && buckets.size < 1500) {
+                // Timed out before full decode: return null to fall back cleanly to live Visualizer.
+                return@runCatching null
+            }
+            if (count > 0 && buckets.size < 1500) {
+                val rms = kotlin.math.sqrt(sumSq / count).toFloat()
+                buckets.add(normalizeAudioRmsPeak(rms, peak))
+            }
+            if (buckets.isEmpty()) null else buckets.toFloatArray()
+        }.getOrNull().also {
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+            runCatching { extractor?.release() }
+        }
+    }
+
+    private fun attachVisualizerLevelSampler(audioSessionId: Int): Visualizer? {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            return null
+        }
+        var vis: Visualizer? = null
+        return try {
+            val created = Visualizer(audioSessionId)
+            vis = created
+            val range = Visualizer.getCaptureSizeRange()
+            val targetSize = 256.coerceIn(range[0], range[1])
+            created.captureSize = targetSize
+            val rate = Visualizer.getMaxCaptureRate().coerceAtMost(20_000)
+            created.setDataCaptureListener(
+                object : Visualizer.OnDataCaptureListener {
+                    override fun onWaveFormDataCapture(visualizer: Visualizer?, waveform: ByteArray?, samplingRate: Int) {
+                        if (waveform == null || waveform.isEmpty()) return
+                        var sumSq = 0.0
+                        var peak = 0f
+                        for (b in waveform) {
+                            val centered = ((b.toInt() and 0xFF) - 128) / 128.0f
+                            val av = kotlin.math.abs(centered)
+                            if (av > peak) peak = av
+                            sumSq += (centered * centered).toDouble()
+                        }
+                        val rms = kotlin.math.sqrt(sumSq / waveform.size).toFloat()
+                        publishLivePlaybackLevel(normalizeAudioRmsPeak(rms, peak))
+                    }
+
+                    override fun onFftDataCapture(visualizer: Visualizer?, fft: ByteArray?, samplingRate: Int) = Unit
+                },
+                rate,
+                true,
+                false
+            )
+            created.enabled = true
+            created
+        } catch (_: Throwable) {
+            releaseVisualizerSafely(vis)
+            null
+        }
+    }
+
+    private fun releaseVisualizerSafely(vis: Visualizer?) {
+        if (vis == null) return
+        runCatching { vis.enabled = false }
+        runCatching { vis.release() }
+    }
+
+    private fun initSystemTtsFallback() {
+        tts = TextToSpeech(this) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                tts?.language = Locale.SIMPLIFIED_CHINESE
+                tts?.setSpeechRate(1.08f)
+                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) = Unit
+                    override fun onDone(utteranceId: String?) {
+                        utteranceId?.let { fallbackUtteranceWaiters.remove(it)?.complete(Unit) }
+                    }
+                    override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                        utteranceId?.let { fallbackUtteranceWaiters.remove(it)?.complete(Unit) }
+                    }
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        utteranceId?.let { fallbackUtteranceWaiters.remove(it)?.complete(Unit) }
+                    }
+                })
+                ttsReady.set(true)
+            }
+        }
+    }
+
+    private fun enterListeningAfterTurn(customIdleHint: String? = null) {
+        if (hangingUp.get() || stopping.get() || _state.value.phase == Phase.HANGING_UP) {
+            clearPushBroadcastInFlight()
+            return
+        }
+        val wasMutedReminder = mutedReminderPlaying.getAndSet(false)
+        publishLivePlaybackLevel(0f)
+        engine?.resetUtterance()
+        resetUtterancePerfCounters()
+        latestPartial = ""
+        bufferStartedAtMs = 0L
+        resetAssistantTurnTracking(clearPendingInterrupted = false)
+        if (!wasMutedReminder) {
+            lastVoiceActivityAtMs = System.currentTimeMillis()
+        }
+        echoGuardUntilMs = System.currentTimeMillis() + 450L
+        clearPushBroadcastInFlight()
+        val keepMutedBanner = micMutedFlag && _state.value.mutedSpeechHintVisible
+        val resolvedHint = when {
+            !customIdleHint.isNullOrBlank() -> customIdleHint
+            keepMutedBanner -> MUTED_SPEECH_BANNER_HINT
+            micMutedFlag -> "麦已静音 · 持续播报主会话新回复"
+            else -> "聆听中..."
+        }
+        updateState {
+            it.copy(
+                phase = Phase.LISTENING,
+                livePartialText = "",
+                commitBufferProgress = 0f,
+                statusHint = resolvedHint
+            )
+        }
+        if (drainNextPendingPushIfIdle()) {
+            return
+        }
+        DiagLogStore.log("Voice", "enterListeningAfterTurn micMuted=$micMutedFlag")
+        updateNotification(
+            when {
+                keepMutedBanner -> "你没开麦克风 · 点此恢复麦克风"
+                micMutedFlag -> "麦已静音 · 持续播报主会话新回复"
+                else -> "聆听中 · 麦克风收音中"
+            }
+        )
+    }
+
+    private fun enqueueTtsSentence(
+        sentence: String,
+        expectedGen: Long,
+        edgeTimeoutMs: Long = 0L,
+        perf: VoiceTurnPerfTracker? = null
+    ): Boolean {
+        val clean = VoiceTurnController.dedupSpokenText(sentence)
+        if (clean.isEmpty() || stopping.get()) return false
+        val voiceId = VoiceModelPluginStore.getTtsVoice(this)
+        val callRef = AtomicReference<Call?>(null)
+        val traceIdForTts = perf?.traceId.orEmpty()
+        synchronized(ttsLock) {
+            if (expectedGen != ttsGeneration.get() || stopping.get()) return false
+            perf?.markTtsSynthStart()
+            val deferred = serviceScope.async(Dispatchers.IO) {
+                ttsPrefetchSemaphore.withPermit {
+                    if (expectedGen != ttsGeneration.get() || stopping.get()) return@withPermit null
+                    if (edgeTimeoutMs > 0L) {
+                        // Fast farewell timeout: fall back to instant system TTS if Edge TTS exceeds 1.5s (P1-3).
+                        val bytes = withTimeoutOrNull(edgeTimeoutMs) {
+                            runCatching {
+                                AgyChatApp.instance.api.synthesizeVoiceTts(
+                                    text = clean,
+                                    voice = voiceId,
+                                    rate = "+5%",
+                                    traceId = traceIdForTts,
+                                    onCallCreated = { c ->
+                                        callRef.set(c)
+                                        if (expectedGen != ttsGeneration.get() || stopping.get()) {
+                                            runCatching { c.cancel() }
+                                        }
+                                    }
+                                )
+                            }.getOrNull()
+                        }
+                        if (bytes == null) {
+                            runCatching { callRef.get()?.cancel() }
+                        } else {
+                            perf?.markTtsSynthEnd("edge", bytes.size)
+                        }
+                        return@withPermit bytes
+                    }
+                    var lastErr: Throwable? = null
+                    for (attempt in 1..2) {
+                        if (expectedGen != ttsGeneration.get() || stopping.get()) return@withPermit null
+                        val t0 = System.currentTimeMillis()
+                        val res = runCatching {
+                            AgyChatApp.instance.api.synthesizeVoiceTts(
+                                text = clean,
+                                voice = voiceId,
+                                rate = "+5%",
+                                traceId = traceIdForTts,
+                                onCallCreated = { c ->
+                                    callRef.set(c)
+                                    if (expectedGen != ttsGeneration.get() || stopping.get()) {
+                                        runCatching { c.cancel() }
+                                    }
+                                }
+                            )
+                        }
+                        if (res.isSuccess) {
+                            val bytes = res.getOrNull()
+                            if (bytes != null && bytes.isNotEmpty()) {
+                                perf?.markTtsSynthEnd("edge", bytes.size)
+                            }
+                            DiagLogStore.log("Voice", "TTS ok try=$attempt ${bytes?.size ?: 0}B in ${System.currentTimeMillis() - t0}ms")
+                            return@withPermit bytes
+                        }
+                        lastErr = res.exceptionOrNull()
+                        DiagLogStore.log("Voice", "TTS err try=$attempt: ${lastErr?.message?.take(100)}")
+                        if (attempt < 2) delay(300L)
+                    }
+                    // Recoverable fallback to system TTS: do not poison turn status with error_stage;
+                    // tts_provider="system"/"mixed" captures the fallback cleanly.
+                    null
+                }
+            }
+            val item = TtsQueueItem(expectedGen, clean, voiceId, deferred, callRef, perf)
+            inFlightTtsItems.add(item)
+            ttsPendingUtterances.incrementAndGet()
+            ttsChannel.trySend(item)
+            return true
+        }
+    }
+
+    private fun speakQuickPrompt(text: String): Boolean {
+        val clean = text.trim()
+        if (clean.isEmpty() || stopping.get()) return false
+        resetAssistantTurnTracking(clearPendingInterrupted = false)
+        stopPlaybackOnly()
+        val gen = synchronized(ttsLock) {
+            sseTurnDone.set(true)
+            ttsGeneration.get()
+        }
+        return enqueueTtsSentence(clean, gen)
+    }
+
+    private fun stopPlaybackOnly(preservePushSlot: Boolean = false) {
+        if (!preservePushSlot) {
+            clearPushBroadcastInFlight()
+        }
+        val staleItems = ArrayList<TtsQueueItem>()
+        synchronized(ttsLock) {
+            ttsGeneration.incrementAndGet()
+            ttsPendingUtterances.set(0)
+            while (true) {
+                val stale = ttsChannel.tryReceive().getOrNull() ?: break
+                staleItems.add(stale)
+                inFlightTtsItems.remove(stale)
+            }
+            for (item in inFlightTtsItems.toList()) {
+                staleItems.add(item)
+                inFlightTtsItems.remove(item)
+            }
+        }
+        for (stale in staleItems) {
+            stale.audioDeferred.cancel()
+            runCatching { stale.activeCall.get()?.cancel() }
+        }
+        val (ownedPlayer, ownedDone) = synchronized(playerLock) {
+            val mp = activePlayer
+            val done = activePlayerDone
+            activePlayer = null
+            activePlayerDone = null
+            Pair(mp, done)
+        }
+        ownedPlayer?.let { mp ->
+            runCatching {
+                if (mp.isPlaying) mp.stop()
+            }
+            runCatching { mp.release() }
+        }
+        ownedDone?.complete(true)
+        for ((k, w) in fallbackUtteranceWaiters.entries.toList()) {
+            fallbackUtteranceWaiters.remove(k)
+            w.complete(Unit)
+        }
+        runCatching { tts?.stop() }
+        playbackStartedAtMs = 0L
+        publishLivePlaybackLevel(0f)
+        releaseAudioFocus()
+    }
+
+    private fun interruptPlaybackAndUpstream() {
+        val prevCall = synchronized(ttsLock) {
+            ttsGeneration.incrementAndGet()
+            val c = activeSseCall
+            activeSseCall = null
+            c
+        }
+        runCatching { prevCall?.cancel() }
+        sseTurnDone.set(true)
+        sentenceChunker.clear()
+        stopPlaybackOnly()
+    }
+
+    private fun hasPrivateHeadsetConnected(): Boolean {
+        val st = _state.value
+        return st.audioOutputRoute == AudioOutputRoute.BLUETOOTH ||
+            st.audioOutputRoute == AudioOutputRoute.WIRED ||
+            st.audioOutputRoute == AudioOutputRoute.EARPIECE ||
+            st.bluetoothScoActive
+    }
+
+    private fun hasConnectedBluetoothScoHeadset(am: AudioManager): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (findBluetoothCommDevice(am) != null) return true
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val devices = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull() ?: return false
+            return devices.any { dev ->
+                dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+            }
+        }
+        return false
+    }
+
+    private fun setupBluetoothAudioIfConnected() {
+        val am = audioManager ?: return
+        if (!scoReceiverRegistered) {
+            runCatching {
+                registerReceiver(scoReceiver, IntentFilter(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED))
+                scoReceiverRegistered = true
+            }
+        }
+        registerAudioDeviceWatchers(am)
+        // Enter communication mode before querying availableCommunicationDevices so Android exposes BT HFP/BLE endpoints.
+        runCatching { am.mode = AudioManager.MODE_IN_COMMUNICATION }
+        refreshAvailableAudioDevices(am)
+        val st = _state.value
+        val initOut = when {
+            st.bluetoothHeadsetAvailable -> AudioOutputRoute.BLUETOOTH
+            st.wiredHeadsetAvailable -> AudioOutputRoute.WIRED
+            st.speakerOn -> AudioOutputRoute.SPEAKER
+            else -> AudioOutputRoute.EARPIECE
+        }
+        val initIn = when (initOut) {
+            AudioOutputRoute.BLUETOOTH -> AudioInputRoute.BLUETOOTH
+            AudioOutputRoute.WIRED -> if (st.wiredHeadsetHasMic) AudioInputRoute.WIRED else AudioInputRoute.PHONE_MIC
+            else -> AudioInputRoute.PHONE_MIC
+        }
+        applyAudioRoutes(initOut, initIn, announceHint = false)
+    }
+
+    private fun registerAudioDeviceWatchers(am: AudioManager) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (commDeviceListener == null) {
+                val listener = AudioManager.OnCommunicationDeviceChangedListener { dev ->
+                    if (stopping.get() || !_state.value.running) return@OnCommunicationDeviceChangedListener
+                    refreshAvailableAudioDevices(am)
+                    val isBt = dev?.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                        dev?.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                    val wasBt = _state.value.bluetoothScoActive
+                    if (wasBt != isBt) {
+                        updateState { it.copy(bluetoothScoActive = isBt) }
+                        if (wasBt && !isBt && desiredOutputRoute == AudioOutputRoute.BLUETOOTH && !_state.value.bluetoothHeadsetAvailable) {
+                            // BLE / BT headset disconnected mid-call: restore wired/speaker route & phone mic cleanly.
+                            val fbOut = if (_state.value.wiredHeadsetAvailable) AudioOutputRoute.WIRED else AudioOutputRoute.SPEAKER
+                            val fbIn = if (_state.value.wiredHeadsetHasMic) AudioInputRoute.WIRED else AudioInputRoute.PHONE_MIC
+                            applyAudioRoutes(fbOut, fbIn, announceHint = true)
+                        }
+                    }
+                }
+                runCatching {
+                    am.addOnCommunicationDeviceChangedListener(mainExecutor, listener)
+                    commDeviceListener = listener
+                }
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && audioDeviceCallback == null) {
+            // Seed currently attached external headset IDs BEFORE registering AudioDeviceCallback so
+            // Android's initial sticky onAudioDevicesAdded replay and BT profile churn never clobber
+            // the user's chosen route or initial ready hint (P1-1).
+            synchronized(knownBtDeviceIds) {
+                knownBtDeviceIds.clear()
+                knownWiredDeviceIds.clear()
+                val existing = runCatching { am.getDevices(AudioManager.GET_DEVICES_ALL) }.getOrNull().orEmpty()
+                for (dev in existing) {
+                    if (dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+                    ) {
+                        knownBtDeviceIds.add(dev.id)
+                    } else if (dev.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                        dev.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                        dev.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                    ) {
+                        knownWiredDeviceIds.add(dev.id)
+                    }
+                }
+            }
+            val cb = object : AudioDeviceCallback() {
+                override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+                    if (stopping.get() || !_state.value.running || removedDevices.isNullOrEmpty()) return
+                    var btRemoved = false
+                    var wiredRemoved = false
+                    synchronized(knownBtDeviceIds) {
+                        for (dev in removedDevices) {
+                            if (dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+                            ) {
+                                knownBtDeviceIds.remove(dev.id)
+                                btRemoved = true
+                            } else if (dev.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                                dev.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                                dev.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                            ) {
+                                knownWiredDeviceIds.remove(dev.id)
+                                wiredRemoved = true
+                            }
+                        }
+                    }
+                    refreshAvailableAudioDevices(am)
+                    if (btRemoved && !_state.value.bluetoothHeadsetAvailable &&
+                        (desiredOutputRoute == AudioOutputRoute.BLUETOOTH || desiredInputRoute == AudioInputRoute.BLUETOOTH)
+                    ) {
+                        val fbOut = if (_state.value.wiredHeadsetAvailable) AudioOutputRoute.WIRED else AudioOutputRoute.SPEAKER
+                        val fbIn = if (_state.value.wiredHeadsetHasMic) AudioInputRoute.WIRED else AudioInputRoute.PHONE_MIC
+                        applyAudioRoutes(fbOut, fbIn, announceHint = true)
+                    } else if (wiredRemoved && !_state.value.wiredHeadsetAvailable &&
+                        (desiredOutputRoute == AudioOutputRoute.WIRED || desiredInputRoute == AudioInputRoute.WIRED)
+                    ) {
+                        val fbOut = if (_state.value.bluetoothHeadsetAvailable) AudioOutputRoute.BLUETOOTH else AudioOutputRoute.SPEAKER
+                        val fbIn = if (fbOut == AudioOutputRoute.BLUETOOTH) AudioInputRoute.BLUETOOTH else AudioInputRoute.PHONE_MIC
+                        applyAudioRoutes(fbOut, fbIn, announceHint = true)
+                    }
+                }
+
+                override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+                    if (stopping.get() || !_state.value.running || addedDevices.isNullOrEmpty()) return
+                    var brandNewBt = false
+                    var brandNewWired = false
+                    synchronized(knownBtDeviceIds) {
+                        for (dev in addedDevices) {
+                            if (dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+                            ) {
+                                if (knownBtDeviceIds.add(dev.id)) {
+                                    brandNewBt = true
+                                }
+                            } else if (dev.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                                dev.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                                dev.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                            ) {
+                                if (knownWiredDeviceIds.add(dev.id)) {
+                                    brandNewWired = true
+                                }
+                            }
+                        }
+                    }
+                    refreshAvailableAudioDevices(am)
+                    if (brandNewBt && _state.value.bluetoothHeadsetAvailable) {
+                        // Automatically switch both output & mic only when a genuinely new Bluetooth headset connects.
+                        applyAudioRoutes(AudioOutputRoute.BLUETOOTH, AudioInputRoute.BLUETOOTH, announceHint = true)
+                    } else if (brandNewWired && _state.value.wiredHeadsetAvailable && desiredOutputRoute != AudioOutputRoute.BLUETOOTH) {
+                        val nextIn = if (_state.value.wiredHeadsetHasMic) AudioInputRoute.WIRED else AudioInputRoute.PHONE_MIC
+                        applyAudioRoutes(AudioOutputRoute.WIRED, nextIn, announceHint = true)
+                    }
+                }
+            }
+            runCatching {
+                am.registerAudioDeviceCallback(cb, null)
+                audioDeviceCallback = cb
+            }
+        }
+    }
+
+    private fun teardownBluetoothAudio() {
+        val am = audioManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            (commDeviceListener as? AudioManager.OnCommunicationDeviceChangedListener)?.let { l ->
+                runCatching { am.removeOnCommunicationDeviceChangedListener(l) }
+            }
+            commDeviceListener = null
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            audioDeviceCallback?.let { cb ->
+                runCatching { am.unregisterAudioDeviceCallback(cb) }
+            }
+            audioDeviceCallback = null
+        }
+        runCatching {
+            am.isBluetoothScoOn = false
+            am.stopBluetoothSco()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                am.clearCommunicationDevice()
+            }
+            @Suppress("DEPRECATION")
+            am.isSpeakerphoneOn = false
+            am.mode = AudioManager.MODE_NORMAL
+        }
+        if (scoReceiverRegistered) {
+            runCatching { unregisterReceiver(scoReceiver) }
+            scoReceiverRegistered = false
+        }
+    }
+
+    private fun requestTransientDuckAudioFocus() {
+        val am = audioManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (focusRequest == null) {
+                focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .setOnAudioFocusChangeListener(audioFocusListener)
+                    .build()
+            }
+            focusRequest?.let { runCatching { am.requestAudioFocus(it) } }
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching {
+                am.requestAudioFocus(
+                    audioFocusListener,
+                    AudioManager.STREAM_VOICE_CALL,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+                )
+            }
+        }
+    }
+
+    private fun releaseAudioFocus() {
+        val am = audioManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            focusRequest?.let { runCatching { am.abandonAudioFocusRequest(it) } }
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching { am.abandonAudioFocus(audioFocusListener) }
+        }
+    }
+
+    private fun stopSessionAndSelf() {
+        if (!stopping.compareAndSet(false, true)) return
+        hangingUp.set(true)
+        activeTurnPerfRef.getAndSet(null)?.finishAndReport("hangup")
+        pendingPushPerfByTrace.values.forEach { it.finishAndReport("hangup") }
+        pendingPushPerfByTrace.clear()
+        micMutedFlag = false
+        mutedReminderPlaying.set(false)
+        resetMutedSpeechReminderState(hideBanner = false)
+        remindedPendingDispatchId = ""
+        hangupWatchdogJob?.cancel()
+        hangupWatchdogJob = null
+        pendingCancelSyncJob?.cancel()
+        pendingCancelSyncJob = null
+        idleWatchdogJob?.cancel()
+        idleWatchdogJob = null
+        identitySyncJob?.cancel()
+        identitySyncJob = null
+        stopVoicePushStream()
+        synchronized(pushQueueLock) {
+            announcedPushKeys.clear()
+            pendingPushQueue.clear()
+        }
+        initJob?.cancel()
+        initJob = null
+        recording.set(false)
+        publishLiveMicLevel(0f)
+        cancelRevokeCountdown()
+        interruptPlaybackAndUpstream()
+        resetAssistantTurnTracking(clearPendingInterrupted = true)
+
+        // Snapshot unsent draft BEFORE clearing UiState (Reminder #1 & P0-5):
+        // Priority 1: unconfirmed pendingDispatch.prompt; Priority 2: half-spoken livePartialText (excluding hangup phrase).
+        val snapBeforeStop = _state.value
+        val assistantName = snapBeforeStop.assistantName.ifBlank { VoiceModelPluginStore.getAssistantName(this) }
+        val pendingPrompt = snapBeforeStop.pendingDispatch?.prompt?.trim().orEmpty()
+        val rawPartial = snapBeforeStop.livePartialText.trim().ifBlank { latestPartial.trim() }
+        val usablePartial = if (rawPartial.isNotEmpty() && !VoiceTurnController.matchesHangupCommand(rawPartial, assistantName)) {
+            rawPartial
+        } else ""
+        val unsentDraft = pendingPrompt.ifBlank { usablePartial }
+        latestPartial = ""
+
+        val snapHostId = boundHostId
+        val snapHostEpoch = boundHostEpoch
+        val snapConvId = focusConvId
+        val snapPid = focusWtPid
+        val snapVoiceSid = voiceSessionId
+
+        // Persist directly into ChatSessionStore so lock-screen / notification hangup never drops drafts (P0-5).
+        val mergedDraft = if (unsentDraft.isNotEmpty() && snapHostId.isNotBlank()) {
+            io.qzz.ifly.agychat.data.ChatSessionStore.appendAndSaveVoiceDraft(
+                hostId = snapHostId,
+                hostEpoch = snapHostEpoch,
+                conversationId = snapConvId,
+                wtPid = snapPid,
+                voiceText = unsentDraft
+            )
+        } else null
+
+        // Schedule server session cleanup on application-scoped IO scope so onDestroy() cannot cancel it (P0-4c).
+        if (snapVoiceSid.isNotBlank() && snapHostId.isNotBlank()) {
+            AgyChatApp.instance.deleteVoiceSessionAsync(
+                snapVoiceSid,
+                io.qzz.ifly.agychat.HostTag(snapHostId, snapHostEpoch)
+            )
+        }
+
+        // Synchronize teardown with initJob audio startup under audioLifecycleLock so a concurrent
+        // initJob can never re-enter MODE_IN_COMMUNICATION or start an orphan AudioRecord (P0-1).
+        val (rec, t, aecToRel, nsToRel, eng) = synchronized(audioLifecycleLock) {
+            val r = audioRecord
+            audioRecord = null
+            val th = audioThread
+            audioThread = null
+            val a = aec
+            aec = null
+            val n = ns
+            ns = null
+            val e = engine
+            engine = null
+            runCatching { r?.stop() }
+            teardownBluetoothAudio()
+            Tuple5(r, th, a, n, e)
+        }
+        runCatching { t?.join(1500) }
+        runCatching { rec?.release() }
+        runCatching { aecToRel?.release() }
+        runCatching { nsToRel?.release() }
+        runCatching { eng?.release() }
+        SoundEffectManager.setVoiceCallSuppressed(false)
+        AgyChatApp.instance.setVoiceSessionActive(false)
+        legacyScoTimeoutJob?.cancel()
+        legacyScoTimeoutJob = null
+        usingLegacyScoFallback = false
+        desiredOutputRoute = AudioOutputRoute.SPEAKER
+        desiredInputRoute = AudioInputRoute.PHONE_MIC
+        synchronized(knownBtDeviceIds) {
+            knownBtDeviceIds.clear()
+            knownWiredDeviceIds.clear()
+        }
+        val nextDraftSeq = if (!mergedDraft.isNullOrEmpty()) handoffDraftSeqCounter.incrementAndGet() else 0L
+        updateState { prev ->
+            prev.copy(
+                running = false,
+                phase = Phase.IDLE,
+                boundHostId = "",
+                focusConvId = "",
+                micMuted = false,
+                mutedSpeechHintVisible = false,
+                micLevel = 0f,
+                livePartialText = "",
+                commitBufferProgress = 0f,
+                bluetoothScoActive = false,
+                audioOutputRoute = AudioOutputRoute.SPEAKER,
+                audioInputRoute = AudioInputRoute.PHONE_MIC,
+                bluetoothHeadsetAvailable = false,
+                bluetoothHeadsetName = "",
+                wiredHeadsetAvailable = false,
+                wiredHeadsetHasMic = false,
+                pendingDispatch = null,
+                revokeCountdownMs = 0L,
+                statusHint = "已结束通话",
+                handoffDraftSeq = if (nextDraftSeq > 0L) nextDraftSeq else prev.handoffDraftSeq,
+                handoffDraftHostId = if (nextDraftSeq > 0L) snapHostId else prev.handoffDraftHostId,
+                handoffDraftHostEpoch = if (nextDraftSeq > 0L) snapHostEpoch else prev.handoffDraftHostEpoch,
+                handoffDraftConvId = if (nextDraftSeq > 0L) snapConvId else prev.handoffDraftConvId,
+                handoffDraftPid = if (nextDraftSeq > 0L) snapPid else prev.handoffDraftPid,
+                handoffDraftText = if (nextDraftSeq > 0L) mergedDraft.orEmpty() else prev.handoffDraftText
+            )
+        }
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        stopSessionAndSelf()
+        ttsWorkerJob?.cancel()
+        ttsChannel.close()
+        runCatching { tts?.shutdown() }
+        tts = null
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun hasRecordAudioPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    private fun appendEntry(role: String, text: String, isGreeting: Boolean = false) {
+        updateState { st ->
+            val id = if (isGreeting) "greeting_" + UUID.randomUUID().toString() else UUID.randomUUID().toString()
+            val list = (st.entries + TranscriptEntry(id, role, text, isGreeting = isGreeting)).takeLast(40)
+            st.copy(entries = list)
+        }
+    }
+
+    private fun upsertAssistantEntry(id: String, text: String) {
+        updateState { st ->
+            val idx = st.entries.indexOfLast { it.id == id }
+            val next = if (idx >= 0) {
+                st.entries.toMutableList().apply { this[idx] = this[idx].copy(text = text) }
+            } else {
+                (st.entries + TranscriptEntry(id, "assistant", text)).takeLast(40)
+            }
+            st.copy(entries = next)
+        }
+    }
+
+    private fun updateState(transform: (UiState) -> UiState) {
+        _state.update(transform)
+    }
+
+    private fun ensureNotifChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            if (nm.getNotificationChannel(CHANNEL_ID) != null) return
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_ID,
+                    "语音通话",
+                    NotificationManager.IMPORTANCE_LOW
+                )
+            )
+        }
+    }
+
+    private fun buildNotification(subtitle: String): Notification {
+        ensureNotifChannel()
+        val openIntent = if (focusWtPid > 0L || focusConvId.isNotBlank()) {
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(MainActivity.EXTRA_ROUTE_HOST_ID, boundHostId)
+                putExtra(MainActivity.EXTRA_ROUTE_CONV_ID, focusConvId)
+                putExtra(MainActivity.EXTRA_ROUTE_WT_PID, focusWtPid)
+                putExtra(MainActivity.EXTRA_ROUTE_TITLE, focusTitle)
+            }
+        } else {
+            Intent(this, VoiceCallActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+        }
+        val openPi = PendingIntent.getActivity(
+            this,
+            1,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val isPaused = _state.value.micMuted || _state.value.phase == Phase.PAUSED
+        val pauseLabel = if (isPaused) "恢复麦克风" else "静音麦克风"
+        val togglePausePi = PendingIntent.getService(
+            this,
+            3,
+            Intent(this, VoiceSessionService::class.java).apply {
+                action = if (isPaused) ACTION_UNMUTE_MIC else ACTION_TOGGLE_PAUSE
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val stopPi = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, VoiceSessionService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val titlePrefix = if (BuildConfig.IS_VOICE_BETA) "[Beta] " else ""
+        val assistantName = VoiceModelPluginStore.getAssistantName(this)
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_terminal)
+            .setContentTitle("${titlePrefix}$assistantName 语音通话")
+            .setContentText(subtitle)
+            .setOngoing(true)
+            .setContentIntent(openPi)
+            .addAction(0, pauseLabel, togglePausePi)
+            .addAction(0, "挂断", stopPi)
+            .build()
+    }
+
+    private data class Tuple5<A, B, C, D, E>(val a: A, val b: B, val c: C, val d: D, val e: E)
+
+    private fun updateNotification(subtitle: String) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        runCatching { nm.notify(NOTIF_ID, buildNotification(subtitle)) }
+    }
+}

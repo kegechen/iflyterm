@@ -7,16 +7,23 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.Drawable
+import android.net.Uri
 import android.os.Build
+import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.util.LruCache
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipFile
 import kotlin.coroutines.coroutineContext
@@ -32,6 +39,9 @@ enum class ApkInstallComparison {
 data class ApkInspectResult(
     val cacheKey: String,
     val filePath: String,
+    val publicUri: String = "",
+    val resolvedFromPublicUri: Boolean = false,
+    val fileMissing: Boolean = false,
     val fileSize: Long,
     val lastModified: Long,
     val valid: Boolean,
@@ -103,6 +113,12 @@ data class ApkInspectResult(
     }
 }
 
+private data class PublicUriMeta(
+    val readable: Boolean,
+    val size: Long,
+    val lastModifiedMs: Long
+)
+
 private data class SignerExtract(
     val sha256List: List<String>,
     val hasMultipleSigners: Boolean
@@ -119,6 +135,9 @@ object ApkInspector {
     private const val MAX_CACHE_ENTRIES = 24
     private const val MAX_ZIP_ENTRIES = 50_000
     private const val MAX_ICON_PX = 144
+    private const val MAX_PUBLIC_APK_STAGE_BYTES = 512L * 1024L * 1024L
+    private const val STALE_STAGE_MAX_AGE_MS = 10L * 60L * 1000L
+    private const val STAGE_DIR_NAME = "apk_inspect_tmp"
 
     private val KNOWN_ABIS = setOf(
         "arm64-v8a",
@@ -177,6 +196,7 @@ object ApkInspector {
 
     private val versionCounter = AtomicLong(1L)
     private val invalidationGen = AtomicLong(0L)
+    private val cleanedStaleStageOnce = AtomicBoolean(false)
     private val cacheLock = Any()
     private val inspectCache = LruCache<String, ApkInspectResult>(MAX_CACHE_ENTRIES)
     private val sha256Cache = LruCache<String, String>(MAX_CACHE_ENTRIES)
@@ -184,12 +204,14 @@ object ApkInspector {
     fun isInspectableApkTask(task: DownloadTask): Boolean {
         return task.status == DownloadTask.STATUS_COMPLETED &&
             task.fileName.endsWith(".apk", ignoreCase = true) &&
-            task.localPath.isNotBlank()
+            (task.localPath.isNotBlank() ||
+                (task.sourceType != DownloadTask.SOURCE_APP_UPDATE && task.publicUri.isNotBlank()))
     }
 
     /** Pure in-memory key safe to compute on the main thread during RecyclerView binding. */
     fun memoryCacheKey(task: DownloadTask): String {
-        return "${task.id}|${task.localPath}|${task.totalBytes}|${task.completedAt}"
+        val effectivePublicUri = if (task.sourceType != DownloadTask.SOURCE_APP_UPDATE) task.publicUri else ""
+        return "${task.id}|${task.localPath}|$effectivePublicUri|${task.totalBytes}|${task.completedAt}"
     }
 
     fun getCached(cacheKey: String): ApkInspectResult? = synchronized(cacheLock) {
@@ -221,14 +243,37 @@ object ApkInspector {
         }
     }
 
+    fun invalidateByPublicUri(publicUri: String) {
+        val norm = publicUri.trim()
+        if (norm.isEmpty()) return
+        invalidationGen.incrementAndGet()
+        synchronized(cacheLock) {
+            val inspectSnap = inspectCache.snapshot()
+            for ((k, v) in inspectSnap) {
+                if (v.publicUri == norm) {
+                    inspectCache.remove(k)
+                }
+            }
+            val shaPrefix = "uri|$norm|"
+            val shaSnap = sha256Cache.snapshot()
+            for (k in shaSnap.keys) {
+                if (k.startsWith(shaPrefix)) {
+                    sha256Cache.remove(k)
+                }
+            }
+        }
+    }
+
     suspend fun inspect(context: Context, task: DownloadTask): ApkInspectResult {
         val key = memoryCacheKey(task)
         getCached(key)?.let { return it }
         val appCtx = context.applicationContext
+        // App self-update APKs must NEVER fall back to world-writable public MediaStore URIs.
+        val effectivePublicUri = if (task.sourceType != DownloadTask.SOURCE_APP_UPDATE) task.publicUri.trim() else ""
         return withContext(inspectDispatcher) {
             getCached(key)?.let { return@withContext it }
             val startGen = invalidationGen.get()
-            val result = inspectBlocking(appCtx, key, task.localPath)
+            val result = inspectOnIo(appCtx, key, task.localPath.trim(), effectivePublicUri)
             synchronized(cacheLock) {
                 if (invalidationGen.get() == startGen) {
                     inspectCache.put(key, result)
@@ -240,7 +285,8 @@ object ApkInspector {
 
     /**
      * Runs on bounded IO dispatcher (e.g. from DownloadManagerActivity.onResume):
-     * - Evicts cached entries whose underlying local file changed on disk (size/mtime) or vanished;
+     * - Evicts cached entries whose underlying local file or publicUri changed or switched sources;
+     * - Marks entries missing only when BOTH localPath and publicUri (for non-app-update tasks) are unavailable;
      * - Refreshes installed version & signature comparison for valid cached APKs without
      *   re-parsing the APK archive or re-decoding icons.
      * Returns true if any cached entry changed or was evicted.
@@ -254,11 +300,56 @@ object ApkInspector {
             val pm = appCtx.packageManager
             for ((key, entry) in snap) {
                 coroutineContext.ensureActive()
-                val f = File(entry.filePath)
-                if (!f.isFile) {
-                    if (entry.valid) {
+                val localFile = if (entry.filePath.isNotBlank()) File(entry.filePath) else null
+                val localAvailable = localFile != null && localFile.isFile && localFile.length() > 0L
+
+                if (localAvailable) {
+                    val curSize = localFile!!.length()
+                    val curMtime = localFile.lastModified()
+                    if (entry.resolvedFromPublicUri ||
+                        entry.fileMissing ||
+                        curSize != entry.fileSize ||
+                        curMtime != entry.lastModified
+                    ) {
+                        invalidationGen.incrementAndGet()
+                        synchronized(cacheLock) { inspectCache.remove(key) }
+                        invalidateShaForEntry(entry.filePath, entry.publicUri)
+                        anyChanged = true
+                        continue
+                    }
+                } else if (entry.publicUri.isNotBlank()) {
+                    val pubMeta = probePublicUriMeta(appCtx, entry.publicUri)
+                    if (!pubMeta.readable) {
+                        if (!entry.fileMissing || entry.valid) {
+                            val next = entry.copy(
+                                valid = false,
+                                fileMissing = true,
+                                fileSize = 0L,
+                                lastModified = 0L,
+                                errorReason = "本地安装包不存在，可能已被移动或删除",
+                                iconBitmap = null,
+                                inspectVersion = versionCounter.incrementAndGet()
+                            )
+                            synchronized(cacheLock) { inspectCache.put(key, next) }
+                            invalidateShaForEntry(entry.filePath, entry.publicUri)
+                            anyChanged = true
+                        }
+                        continue
+                    }
+                    val sizeChanged = pubMeta.size > 0L && entry.fileSize > 0L && pubMeta.size != entry.fileSize
+                    val mtimeChanged = pubMeta.lastModifiedMs > 0L && entry.lastModified > 0L && pubMeta.lastModifiedMs != entry.lastModified
+                    if (!entry.resolvedFromPublicUri || entry.fileMissing || sizeChanged || mtimeChanged) {
+                        invalidationGen.incrementAndGet()
+                        synchronized(cacheLock) { inspectCache.remove(key) }
+                        invalidateShaForEntry(entry.filePath, entry.publicUri)
+                        anyChanged = true
+                        continue
+                    }
+                } else {
+                    if (!entry.fileMissing || entry.valid) {
                         val next = entry.copy(
                             valid = false,
+                            fileMissing = true,
                             fileSize = 0L,
                             lastModified = 0L,
                             errorReason = "本地安装包不存在，可能已被移动或删除",
@@ -266,21 +357,12 @@ object ApkInspector {
                             inspectVersion = versionCounter.incrementAndGet()
                         )
                         synchronized(cacheLock) { inspectCache.put(key, next) }
-                        invalidateShaForPath(entry.filePath)
+                        invalidateShaForEntry(entry.filePath, entry.publicUri)
                         anyChanged = true
                     }
                     continue
                 }
-                val curSize = f.length()
-                val curMtime = f.lastModified()
-                if (curSize != entry.fileSize || curMtime != entry.lastModified) {
-                    // Underlying file changed on disk: evict so next bind re-inspects cleanly.
-                    invalidationGen.incrementAndGet()
-                    synchronized(cacheLock) { inspectCache.remove(key) }
-                    invalidateShaForPath(entry.filePath)
-                    anyChanged = true
-                    continue
-                }
+
                 if (!entry.valid || entry.packageName.isBlank()) continue
                 val (instVerName, instVerCode, cmp) = compareWithInstalled(
                     pm = pm,
@@ -308,35 +390,68 @@ object ApkInspector {
     }
 
     /**
-     * Cancellable 64KB streaming SHA-256 calculation cached by "filePath|fileSize|lastModified".
+     * Cancellable 64KB streaming SHA-256 calculation supporting both localPath and publicUri fallback
+     * (caller must pass blank publicUri for SOURCE_APP_UPDATE tasks).
      */
-    suspend fun computeFileSha256(filePath: String, fileSize: Long, lastModified: Long): String {
-        val shaKey = "$filePath|$fileSize|$lastModified"
-        synchronized(cacheLock) { sha256Cache.get(shaKey) }?.let { return it }
+    suspend fun computeFileSha256(
+        context: Context,
+        filePath: String,
+        publicUri: String = "",
+        fileSize: Long,
+        lastModified: Long
+    ): String {
+        val normPath = filePath.trim()
+        val normUri = publicUri.trim()
+        val appCtx = context.applicationContext
         return withContext(inspectDispatcher) {
-            synchronized(cacheLock) { sha256Cache.get(shaKey) }?.let { return@withContext it }
-            val file = File(filePath)
-            if (!file.isFile) return@withContext ""
-            val actualSize = file.length()
-            val actualMtime = file.lastModified()
-            val actualKey = "$filePath|$actualSize|$actualMtime"
-            synchronized(cacheLock) { sha256Cache.get(actualKey) }?.let { return@withContext it }
+            val file = if (normPath.isNotBlank()) File(normPath) else null
+            if (file != null && file.isFile && file.length() > 0L) {
+                val actualSize = file.length()
+                val actualMtime = file.lastModified()
+                val actualKey = "$normPath|$actualSize|$actualMtime"
+                synchronized(cacheLock) { sha256Cache.get(actualKey) }?.let { return@withContext it }
 
-            val digest = MessageDigest.getInstance("SHA-256")
-            val buf = ByteArray(64 * 1024)
-            FileInputStream(file).use { input ->
-                while (true) {
-                    coroutineContext.ensureActive()
-                    val n = input.read(buf)
-                    if (n <= 0) break
-                    digest.update(buf, 0, n)
+                val digest = MessageDigest.getInstance("SHA-256")
+                val buf = ByteArray(64 * 1024)
+                FileInputStream(file).use { input ->
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        digest.update(buf, 0, n)
+                    }
                 }
+                val hex = bytesToUpperHex(digest.digest())
+                synchronized(cacheLock) { sha256Cache.put(actualKey, hex) }
+                return@withContext hex
             }
-            val hex = bytesToUpperHex(digest.digest())
-            synchronized(cacheLock) {
-                sha256Cache.put(actualKey, hex)
+
+            if (normUri.isNotBlank()) {
+                val pubMeta = probePublicUriMeta(appCtx, normUri)
+                if (!pubMeta.readable) return@withContext ""
+                val keySize = if (pubMeta.size > 0L) pubMeta.size else fileSize
+                val keyMtime = if (pubMeta.lastModifiedMs > 0L) pubMeta.lastModifiedMs else lastModified
+                val uriKey = "uri|$normUri|$keySize|$keyMtime"
+                synchronized(cacheLock) { sha256Cache.get(uriKey) }?.let { return@withContext it }
+
+                val digest = MessageDigest.getInstance("SHA-256")
+                val buf = ByteArray(64 * 1024)
+                val uri = Uri.parse(normUri)
+                val stream = appCtx.contentResolver.openInputStream(uri) ?: return@withContext ""
+                stream.use { input ->
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        digest.update(buf, 0, n)
+                    }
+                }
+                val hex = bytesToUpperHex(digest.digest())
+                synchronized(cacheLock) { sha256Cache.put(uriKey, hex) }
+                return@withContext hex
             }
-            hex
+
+            ""
         }
     }
 
@@ -354,31 +469,239 @@ object ApkInspector {
         return "${clean.take(8)}:${clean.substring(8, 16)}…${clean.takeLast(8)}"
     }
 
-    private fun invalidateShaForPath(filePath: String) {
-        val prefix = "$filePath|"
+    private fun invalidateShaForEntry(filePath: String, publicUri: String) {
+        val pathPrefix = if (filePath.isNotBlank()) "$filePath|" else ""
+        val uriPrefix = if (publicUri.isNotBlank()) "uri|$publicUri|" else ""
+        if (pathPrefix.isEmpty() && uriPrefix.isEmpty()) return
         synchronized(cacheLock) {
             val snap = sha256Cache.snapshot()
             for (k in snap.keys) {
-                if (k.startsWith(prefix)) sha256Cache.remove(k)
+                if ((pathPrefix.isNotEmpty() && k.startsWith(pathPrefix)) ||
+                    (uriPrefix.isNotEmpty() && k.startsWith(uriPrefix))
+                ) {
+                    sha256Cache.remove(k)
+                }
             }
         }
     }
 
-    private fun inspectBlocking(appCtx: Context, cacheKey: String, localPath: String): ApkInspectResult {
-        val file = File(localPath)
-        if (!file.isFile) {
-            return ApkInspectResult(
+    private fun probePublicUriMeta(appCtx: Context, publicUriStr: String): PublicUriMeta {
+        val trimmed = publicUriStr.trim()
+        if (trimmed.isEmpty()) return PublicUriMeta(readable = false, size = 0L, lastModifiedMs = 0L)
+        return runCatching {
+            val uri = Uri.parse(trimmed)
+            var statSize = -1L
+            val readable = appCtx.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                statSize = pfd.statSize
+                statSize != 0L
+            } ?: false
+            if (!readable) {
+                return@runCatching PublicUriMeta(readable = false, size = 0L, lastModifiedMs = 0L)
+            }
+            var queriedSize = -1L
+            var queriedMtimeMs = 0L
+            runCatching {
+                val projection = arrayOf(OpenableColumns.SIZE, MediaStore.MediaColumns.DATE_MODIFIED)
+                appCtx.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                            queriedSize = cursor.getLong(sizeIdx)
+                        }
+                        val mtimeIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
+                        if (mtimeIdx >= 0 && !cursor.isNull(mtimeIdx)) {
+                            val sec = cursor.getLong(mtimeIdx)
+                            if (sec > 0L) queriedMtimeMs = sec * 1000L
+                        }
+                    }
+                }
+            }
+            val finalSize = when {
+                queriedSize > 0L -> queriedSize
+                statSize > 0L -> statSize
+                else -> 0L
+            }
+            PublicUriMeta(readable = true, size = finalSize, lastModifiedMs = queriedMtimeMs)
+        }.getOrDefault(PublicUriMeta(readable = false, size = 0L, lastModifiedMs = 0L))
+    }
+
+    private fun cleanupStaleStageFilesIfNeeded(stageDir: File) {
+        if (!cleanedStaleStageOnce.compareAndSet(false, true)) return
+        val cutoff = System.currentTimeMillis() - STALE_STAGE_MAX_AGE_MS
+        runCatching {
+            stageDir.listFiles()?.forEach { f ->
+                if (f.isFile && f.lastModified() < cutoff) {
+                    f.delete()
+                }
+            }
+        }
+    }
+
+    private suspend fun inspectOnIo(
+        appCtx: Context,
+        cacheKey: String,
+        localPath: String,
+        publicUri: String
+    ): ApkInspectResult {
+        val localFile = if (localPath.isNotBlank()) File(localPath) else null
+        if (localFile != null && localFile.isFile && localFile.length() > 0L) {
+            return parseApkFile(
+                appCtx = appCtx,
                 cacheKey = cacheKey,
                 filePath = localPath,
-                fileSize = 0L,
-                lastModified = 0L,
-                valid = false,
-                errorReason = "本地安装包不存在，可能已被移动或删除",
-                inspectVersion = versionCounter.incrementAndGet()
+                publicUri = publicUri,
+                resolvedFromPublicUri = false,
+                apkFile = localFile,
+                reportedSize = localFile.length(),
+                reportedMtime = localFile.lastModified()
             )
         }
-        val fileSize = file.length()
-        val lastModified = file.lastModified()
+
+        if (publicUri.isNotBlank()) {
+            val pubMeta = probePublicUriMeta(appCtx, publicUri)
+            if (!pubMeta.readable) {
+                return ApkInspectResult(
+                    cacheKey = cacheKey,
+                    filePath = localPath,
+                    publicUri = publicUri,
+                    resolvedFromPublicUri = false,
+                    fileMissing = true,
+                    fileSize = 0L,
+                    lastModified = 0L,
+                    valid = false,
+                    errorReason = "本地安装包不存在，可能已被移动或删除",
+                    inspectVersion = versionCounter.incrementAndGet()
+                )
+            }
+            if (pubMeta.size > MAX_PUBLIC_APK_STAGE_BYTES) {
+                return ApkInspectResult(
+                    cacheKey = cacheKey,
+                    filePath = localPath,
+                    publicUri = publicUri,
+                    resolvedFromPublicUri = true,
+                    fileMissing = false,
+                    fileSize = pubMeta.size,
+                    lastModified = pubMeta.lastModifiedMs,
+                    valid = false,
+                    errorReason = "安装包体积过大，暂不支持详情解析",
+                    inspectVersion = versionCounter.incrementAndGet()
+                )
+            }
+
+            val stageDir = File(appCtx.cacheDir, STAGE_DIR_NAME).apply { mkdirs() }
+            cleanupStaleStageFilesIfNeeded(stageDir)
+            val tmpFile = File(stageDir, "inspect_${UUID.randomUUID()}.apk")
+            try {
+                var copiedBytes = 0L
+                val uri = Uri.parse(publicUri)
+                val input = appCtx.contentResolver.openInputStream(uri)
+                    ?: return ApkInspectResult(
+                        cacheKey = cacheKey,
+                        filePath = localPath,
+                        publicUri = publicUri,
+                        resolvedFromPublicUri = false,
+                        fileMissing = true,
+                        fileSize = 0L,
+                        lastModified = 0L,
+                        valid = false,
+                        errorReason = "本地安装包不存在，可能已被移动或删除",
+                        inspectVersion = versionCounter.incrementAndGet()
+                    )
+                input.use { src ->
+                    FileOutputStream(tmpFile).use { dst ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            coroutineContext.ensureActive()
+                            val n = src.read(buf)
+                            if (n <= 0) break
+                            copiedBytes += n
+                            if (copiedBytes > MAX_PUBLIC_APK_STAGE_BYTES) {
+                                return ApkInspectResult(
+                                    cacheKey = cacheKey,
+                                    filePath = localPath,
+                                    publicUri = publicUri,
+                                    resolvedFromPublicUri = true,
+                                    fileMissing = false,
+                                    fileSize = copiedBytes,
+                                    lastModified = pubMeta.lastModifiedMs,
+                                    valid = false,
+                                    errorReason = "安装包体积过大，暂不支持详情解析",
+                                    inspectVersion = versionCounter.incrementAndGet()
+                                )
+                            }
+                            dst.write(buf, 0, n)
+                        }
+                    }
+                }
+                if (copiedBytes <= 0L) {
+                    return ApkInspectResult(
+                        cacheKey = cacheKey,
+                        filePath = localPath,
+                        publicUri = publicUri,
+                        resolvedFromPublicUri = false,
+                        fileMissing = true,
+                        fileSize = 0L,
+                        lastModified = 0L,
+                        valid = false,
+                        errorReason = "本地安装包不存在，可能已被移动或删除",
+                        inspectVersion = versionCounter.incrementAndGet()
+                    )
+                }
+                return parseApkFile(
+                    appCtx = appCtx,
+                    cacheKey = cacheKey,
+                    filePath = localPath,
+                    publicUri = publicUri,
+                    resolvedFromPublicUri = true,
+                    apkFile = tmpFile,
+                    reportedSize = if (pubMeta.size > 0L) pubMeta.size else copiedBytes,
+                    reportedMtime = pubMeta.lastModifiedMs
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                return ApkInspectResult(
+                    cacheKey = cacheKey,
+                    filePath = localPath,
+                    publicUri = publicUri,
+                    resolvedFromPublicUri = true,
+                    fileMissing = false,
+                    fileSize = pubMeta.size,
+                    lastModified = pubMeta.lastModifiedMs,
+                    valid = false,
+                    errorReason = "安装包解析失败：${t.message?.take(60) ?: t.javaClass.simpleName}",
+                    inspectVersion = versionCounter.incrementAndGet()
+                )
+            } finally {
+                runCatching { tmpFile.delete() }
+            }
+        }
+
+        return ApkInspectResult(
+            cacheKey = cacheKey,
+            filePath = localPath,
+            publicUri = publicUri,
+            resolvedFromPublicUri = false,
+            fileMissing = true,
+            fileSize = 0L,
+            lastModified = 0L,
+            valid = false,
+            errorReason = "本地安装包不存在，可能已被移动或删除",
+            inspectVersion = versionCounter.incrementAndGet()
+        )
+    }
+
+    private fun parseApkFile(
+        appCtx: Context,
+        cacheKey: String,
+        filePath: String,
+        publicUri: String,
+        resolvedFromPublicUri: Boolean,
+        apkFile: File,
+        reportedSize: Long,
+        reportedMtime: Long
+    ): ApkInspectResult {
+        val archivePath = apkFile.absolutePath
         val pm = appCtx.packageManager
 
         return try {
@@ -389,14 +712,17 @@ object ApkInspector {
                     @Suppress("DEPRECATION")
                     PackageManager.GET_SIGNATURES
                 }
-            val pkgInfo = getArchivePackageInfoCompat(pm, localPath, baseFlags)
+            val pkgInfo = getArchivePackageInfoCompat(pm, archivePath, baseFlags)
             val appInfo = pkgInfo?.applicationInfo
             if (pkgInfo == null || appInfo == null || pkgInfo.packageName.isNullOrBlank()) {
                 return ApkInspectResult(
                     cacheKey = cacheKey,
-                    filePath = localPath,
-                    fileSize = fileSize,
-                    lastModified = lastModified,
+                    filePath = filePath,
+                    publicUri = publicUri,
+                    resolvedFromPublicUri = resolvedFromPublicUri,
+                    fileMissing = false,
+                    fileSize = reportedSize,
+                    lastModified = reportedMtime,
                     valid = false,
                     errorReason = "无法解析安装包清单，文件可能已损坏或不完整",
                     inspectVersion = versionCounter.incrementAndGet()
@@ -404,8 +730,8 @@ object ApkInspector {
             }
 
             // Required for PackageManager to resolve real label & icon from an uninstalled archive.
-            appInfo.sourceDir = localPath
-            appInfo.publicSourceDir = localPath
+            appInfo.sourceDir = archivePath
+            appInfo.publicSourceDir = archivePath
 
             val packageName = pkgInfo.packageName.orEmpty().trim()
             val label = runCatching {
@@ -429,7 +755,7 @@ object ApkInspector {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && signerExtract.sha256List.isEmpty()) {
                 @Suppress("DEPRECATION")
                 val legacyInfo = runCatching {
-                    getArchivePackageInfoCompat(pm, localPath, PackageManager.GET_SIGNATURES)
+                    getArchivePackageInfoCompat(pm, archivePath, PackageManager.GET_SIGNATURES)
                 }.getOrNull()
                 if (legacyInfo != null) {
                     val legacyExtract = extractLegacySigners(legacyInfo)
@@ -446,7 +772,7 @@ object ApkInspector {
                 rasterizeDrawableSquare(drawable, targetPx)
             }.getOrNull()
 
-            val abis = extractAbisSafely(file)
+            val abis = extractAbisSafely(apkFile)
             val supportedAbis = Build.SUPPORTED_ABIS.toSet()
             val abiCompatible = abis.isEmpty() || abis.any { it in supportedAbis }
             val sdkCompatible = minSdk <= 0 || Build.VERSION.SDK_INT >= minSdk
@@ -461,9 +787,12 @@ object ApkInspector {
 
             ApkInspectResult(
                 cacheKey = cacheKey,
-                filePath = localPath,
-                fileSize = fileSize,
-                lastModified = lastModified,
+                filePath = filePath,
+                publicUri = publicUri,
+                resolvedFromPublicUri = resolvedFromPublicUri,
+                fileMissing = false,
+                fileSize = reportedSize,
+                lastModified = reportedMtime,
                 valid = true,
                 appLabel = label,
                 packageName = packageName,
@@ -487,9 +816,12 @@ object ApkInspector {
         } catch (t: Throwable) {
             ApkInspectResult(
                 cacheKey = cacheKey,
-                filePath = localPath,
-                fileSize = fileSize,
-                lastModified = lastModified,
+                filePath = filePath,
+                publicUri = publicUri,
+                resolvedFromPublicUri = resolvedFromPublicUri,
+                fileMissing = false,
+                fileSize = reportedSize,
+                lastModified = reportedMtime,
                 valid = false,
                 errorReason = "安装包解析失败：${t.message?.take(60) ?: t.javaClass.simpleName}",
                 inspectVersion = versionCounter.incrementAndGet()

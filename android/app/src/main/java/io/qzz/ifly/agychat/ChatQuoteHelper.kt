@@ -34,7 +34,8 @@ data class LocalPathRef(
 data class ParsedUserMessage(
     val quote: PendingQuote?,
     val localPaths: List<LocalPathRef>,
-    val remainingText: String
+    val remainingText: String,
+    val isVoice: Boolean = false
 )
 
 /**
@@ -45,7 +46,8 @@ data class ParsedUserMessageFull(
     val imagePaths: List<String>,
     val localPaths: List<LocalPathRef>,
     val bodyText: String,
-    val remainingWithoutQuote: String
+    val remainingWithoutQuote: String,
+    val isVoice: Boolean = false
 )
 
 /**
@@ -214,21 +216,68 @@ object ChatQuoteHelper {
         return "$quoteBlock$sep$trimmedBody"
     }
 
+    private const val VOICE_DIRECTIVE_OPEN = "[语音模式指令]"
+    private const val VOICE_DIRECTIVE_CLOSE = "[/语音模式指令]"
+
     /**
-     * Strips ONLY the leading `[引用消息]...[/引用消息]` block while preserving all `[附图路径: ...]`,
-     * `[本地路径: ...]`, `[本地目录: ...]` headers and user body text verbatim for re-editing.
+     * Strips a leading hidden `[语音模式指令]...[/语音模式指令]` protocol block (and legacy
+     * unbracketed direct-main voice headers) so Android bubbles, quotes, queue rows, and edit
+     * refills only expose the user's actual spoken words.
+     */
+    fun stripLeadingVoiceDirective(content: String): Pair<Boolean, String> {
+        if (content.isEmpty()) return false to ""
+        val normalized = content.replace("\r\n", "\n").replace("\r", "\n")
+        val trimmed = normalized.trimStart(' ', '\t', '\n')
+        if (trimmed.startsWith(VOICE_DIRECTIVE_OPEN)) {
+            val rest = trimmed.substring(VOICE_DIRECTIVE_OPEN.length)
+            val endIdx = rest.indexOf(VOICE_DIRECTIVE_CLOSE)
+            if (endIdx >= 0) {
+                val after = rest.substring(endIdx + VOICE_DIRECTIVE_CLOSE.length).trimStart(' ', '\t', '\n')
+                return true to after
+            }
+        }
+        if (trimmed.startsWith("[语音通话・需求整理模式续接：") || trimmed.startsWith("[语音通话需求整理模式续接：")) {
+            val closeIdx = trimmed.indexOf(']')
+            if (closeIdx >= 0) {
+                return true to trimmed.substring(closeIdx + 1).trimStart(' ', '\t', '\n')
+            }
+        }
+        if (trimmed.startsWith("[语音通话・需求整理模式 |") || trimmed.startsWith("[语音通话需求整理模式 |")) {
+            val marker = "\n用户语音："
+            val markerIdx = trimmed.indexOf(marker)
+            if (markerIdx >= 0) {
+                return true to trimmed.substring(markerIdx + marker.length).trimStart(' ', '\t', '\n')
+            }
+        }
+        if (trimmed.startsWith("[语音通话模式进行中：")) {
+            val closeIdx = trimmed.indexOf(']')
+            if (closeIdx >= 0) {
+                return true to trimmed.substring(closeIdx + 1).trimStart(' ', '\t', '\n')
+            }
+        }
+        return false to normalized
+    }
+
+    /**
+     * Strips ONLY the leading `[引用消息]...[/引用消息]` block (and hidden voice directive block)
+     * while preserving all `[附图路径: ...]`, `[本地路径: ...]`, `[本地目录: ...]` headers and user body text verbatim for re-editing.
      */
     fun extractLeadingQuoteForEdit(content: String): Pair<PendingQuote?, String> {
-        if (content.isEmpty() || !content.contains("[引用消息")) {
+        if (content.isEmpty()) {
             return null to content
         }
-        val normalized = content.replace("\r\n", "\n").replace("\r", "\n")
+        val (hadVoice, strippedVoice) = stripLeadingVoiceDirective(content)
+        val base = if (hadVoice) strippedVoice else content
+        if (!base.contains("[引用消息")) {
+            return null to base
+        }
+        val normalized = base.replace("\r\n", "\n").replace("\r", "\n")
         val lines = normalized.split('\n')
         var idx = 0
         while (idx < lines.size && lines[idx].isBlank()) {
             idx++
         }
-        val extracted = extractLeadingQuoteBlock(lines, idx) ?: return null to content
+        val extracted = extractLeadingQuoteBlock(lines, idx) ?: return null to base
         var tailIdx = extracted.nextIndex
         while (tailIdx < lines.size && lines[tailIdx].isBlank()) {
             tailIdx++
@@ -286,14 +335,14 @@ object ChatQuoteHelper {
      */
     fun parseUserMessagePrefix(content: String): ParsedUserMessage {
         if (content.isEmpty()) {
-            return ParsedUserMessage(null, emptyList(), "")
+            return ParsedUserMessage(null, emptyList(), "", isVoice = false)
         }
-        if (!content.contains("[引用消息") && !content.contains("[本地路径:") && !content.contains("[本地目录:")) {
-            return ParsedUserMessage(null, emptyList(), content)
+        val (isVoice, afterVoice) = stripLeadingVoiceDirective(content)
+        if (!isVoice && !afterVoice.contains("[引用消息") && !afterVoice.contains("[本地路径:") && !afterVoice.contains("[本地目录:")) {
+            return ParsedUserMessage(null, emptyList(), content, isVoice = false)
         }
 
-        val normalized = content.replace("\r\n", "\n").replace("\r", "\n")
-        val lines = normalized.split('\n')
+        val lines = afterVoice.split('\n')
         var idx = 0
 
         // Skip leading blank lines.
@@ -339,8 +388,8 @@ object ChatQuoteHelper {
             break
         }
 
-        if (parsedQuote == null && localPaths.isEmpty()) {
-            return ParsedUserMessage(null, emptyList(), content)
+        if (!isVoice && parsedQuote == null && localPaths.isEmpty()) {
+            return ParsedUserMessage(null, emptyList(), content, isVoice = false)
         }
 
         val tailText = if (idx < lines.size) {
@@ -360,7 +409,8 @@ object ChatQuoteHelper {
         return ParsedUserMessage(
             quote = parsedQuote,
             localPaths = localPaths,
-            remainingText = remaining
+            remainingText = remaining,
+            isVoice = isVoice
         )
     }
 
@@ -376,7 +426,8 @@ object ChatQuoteHelper {
             imagePaths = imagePaths,
             localPaths = prefix.localPaths,
             bodyText = cleanBodyText,
-            remainingWithoutQuote = stripTrailingAliasMappingFooter(prefix.remainingText)
+            remainingWithoutQuote = stripTrailingAliasMappingFooter(prefix.remainingText),
+            isVoice = prefix.isVoice
         )
     }
 
@@ -398,7 +449,8 @@ object ChatQuoteHelper {
     )
 
     private fun stripNestedProtocolHeaders(unified: String): StrippedHeaders {
-        val lines = unified.split('\n')
+        val (_, withoutVoice) = stripLeadingVoiceDirective(unified)
+        val lines = withoutVoice.split('\n')
         val kept = mutableListOf<String>()
         val fallbackHints = mutableListOf<String>()
         var i = 0

@@ -952,6 +952,11 @@ func runWebServer(args []string) (exitCode int) {
 	allowLAN := false
 	cliRelayURL := ""
 	cliRelayTokenFile := ""
+	var voiceFlags VoiceCLIFlags
+	if err := validateNoPlaintextVoiceKeyArg(args); err != nil {
+		fmt.Fprintf(os.Stderr, "[voice] %v\n", err)
+		return 2
+	}
 	allowedHosts := make(map[string]bool)
 	addAllowedHosts := func(raw string) {
 		for _, part := range strings.Split(raw, ",") {
@@ -1000,7 +1005,47 @@ func runWebServer(args []string) (exitCode int) {
 				cliRelayTokenFile = strings.TrimSpace(args[i+1])
 				i++
 			}
+		case "--voice-api-base":
+			if i+1 < len(args) {
+				voiceFlags.APIBase = strings.TrimSpace(args[i+1])
+				i++
+			}
+		case "--voice-model":
+			if i+1 < len(args) {
+				voiceFlags.Model = strings.TrimSpace(args[i+1])
+				i++
+			}
+		case "--voice-api-key-file":
+			if i+1 < len(args) {
+				voiceFlags.APIKeyFile = strings.TrimSpace(args[i+1])
+				i++
+			}
+		case "--voice-config":
+			if i+1 < len(args) {
+				voiceFlags.ConfigPath = strings.TrimSpace(args[i+1])
+				i++
+			}
+		case "--voice-no-key":
+			voiceFlags.NoKey = true
+		case "--voice-from-pi":
+			voiceFlags.FromPi = true
+		case "--voice-from-agent":
+			if i+1 < len(args) {
+				voiceFlags.FromAgent = strings.TrimSpace(args[i+1])
+				i++
+			}
+		case "--voice-pi-provider":
+			if i+1 < len(args) {
+				voiceFlags.PiProvider = strings.TrimSpace(args[i+1])
+				i++
+			}
 		}
+	}
+
+	voiceCfg, voiceCfgErr := loadVoiceConfig(voiceFlags, os.Getenv)
+	if voiceCfgErr != nil {
+		fmt.Fprintf(os.Stderr, "[voice] 配置错误: %v\n", voiceCfgErr)
+		return 2
 	}
 
 	token := ""
@@ -1587,6 +1632,11 @@ func runWebServer(args []string) (exitCode int) {
 	defer stopSignals()
 
 	agyMgr = registerAgyChatRoutes(rootCtx, mux, checkAuth, getCachedTitle)
+	voiceMgr := newVoiceConciergeManager(voiceCfg, agyMgr, getCachedTitle)
+	voiceMgr.EnableAutoAgentRouting()
+	voiceMgr.SetLocalLoopbackURL(fmt.Sprintf("http://127.0.0.1:%d", port))
+	defer voiceMgr.CloseAllSubagentBridges()
+	voiceMgr.registerRoutes(mux, checkAuth)
 	startAutoUpdateLoop(rootCtx)
 
 	var addrs []string
@@ -1625,7 +1675,7 @@ func runWebServer(args []string) (exitCode int) {
 		return 1
 	}
 
-	if agyMgr != nil && agyMgr.authPrompts != nil {
+	{
 		var listenPorts []uint16
 		for _, ln := range listeners {
 			if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok && tcpAddr.Port > 0 && tcpAddr.Port < 65536 {
@@ -1635,7 +1685,12 @@ func runWebServer(args []string) (exitCode int) {
 		if port > 0 && port < 65536 {
 			listenPorts = append(listenPorts, uint16(port))
 		}
-		agyMgr.authPrompts.SetListenPorts(listenPorts)
+		if agyMgr != nil && agyMgr.authPrompts != nil {
+			agyMgr.authPrompts.SetListenPorts(listenPorts)
+		}
+		if voiceMgr != nil {
+			voiceMgr.SetBlockedLoopbackPorts(listenPorts...)
+		}
 	}
 
 	// Write PID/URL info for status and seamless upgrade restart.

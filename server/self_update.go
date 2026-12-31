@@ -162,7 +162,12 @@ func currentVersion() string {
 
 func isDevVersion(v string) bool {
 	s := strings.ToLower(strings.TrimSpace(v))
-	return s == "" || s == "dev" || strings.HasPrefix(s, "dev-")
+	return s == "" ||
+		s == "dev" ||
+		strings.HasPrefix(s, "dev-") ||
+		strings.Contains(s, "voicebeta") ||
+		strings.Contains(s, "-voice") ||
+		strings.Contains(s, "+voice")
 }
 
 func isSafeReleaseTag(tag string) bool {
@@ -2761,16 +2766,25 @@ func displayDaemonVersion(ver string) string {
 }
 
 // isWebDaemonVersionStale reports whether a running web daemon's version lags behind
-// the installed disk binary version. Non-SemVer / bare dev disk builds never trigger restarts,
+// the installed disk binary version. Non-SemVer / dev / voicebeta disk builds never trigger restarts,
 // and a daemon already running the same or a newer version is never considered stale.
 func isWebDaemonVersionStale(runningVer, binaryVer string) bool {
 	bin := strings.TrimSpace(binaryVer)
+	if isDevVersion(bin) {
+		return false
+	}
 	if _, ok := parseSemver(bin); !ok {
 		return false
 	}
 	run := strings.TrimSpace(runningVer)
-	if run == "" || isDevVersion(run) {
+	if normalizeVersionKey(run) == normalizeVersionKey(bin) {
+		return false
+	}
+	if run == "" {
 		return true
+	}
+	if _, ok := parseSemver(run); !ok {
+		return isDevVersion(run)
 	}
 	return isNewerSemver(bin, run)
 }
