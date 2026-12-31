@@ -251,7 +251,38 @@ iflyterm voice status            # 查看当前语音前厅状态（不回显密
 
 ---
 
-## 四、常见问题
+## 四、本地终端附着与无损断开（`iflyterm attach` / `detach`）
+
+除了通过浏览器 Web 与手机 App 远程操控外，你也可以直接在电脑桌面终端（或 SSH 登录到 Linux/macOS 开发机后）实时接管任意后台无头会话（`iflyterm run --headless`）或已托管的终端会话，并且随时**无损断开（detach）**——断开后原会话与里面运行中的 `agy` / `claude` / `codex` / `pi` 均保持后台运行不受影响。
+
+### 1. 查看与附着会话
+
+```powershell
+iflyterm list                              # 列出当前所有活跃托管终端（含 PID、标题、尺寸与目录）
+iflyterm attach                            # 交互选择会话并实时附着（简写: iflyterm a）
+iflyterm attach <PID|编号|关键字>          # 精准附着到指定会话
+iflyterm attach <PID> -r                   # 只读模式附着（仅观察输出，不发送键盘输入）
+iflyterm attach <PID> -s                   # 同步当前窗口尺寸到目标会话（断开时自动恢复原尺寸）
+```
+
+> **提示**：在 Web 端会话卡片菜单点击「**在桌面显示**」会在 Windows Terminal 新标签页自动执行 `iflyterm attach --sync-size <PID>`；关闭该附着标签页等同于安全 detach，不会终止后台会话。
+
+### 2. 无损断开（Detach）与附着快捷键
+
+| 操作方式 | 说明 |
+| --- | --- |
+| **`Ctrl + ]` 再按 `d`**（大小写均可） | **推荐快捷键**：在任意场景（包括 `agy` / `vim` 等全屏 TUI 内部）立即无损断开，同时恢复原终端尺寸（兼容原始 `0x1d` 与 Kitty/CSI-u 增强键盘协议） |
+| **`Ctrl + ]` 再按 `r`** | 在只读模式与交互模式之间实时切换 |
+| **`Ctrl + ]` 再按 `s`** | 实时切换是否将本窗口尺寸同步到目标会话（取消或断开时自动恢复原尺寸） |
+| **`Ctrl + ]` 再按 `Ctrl + ]`** | 向远端会话发送一个字面 `Ctrl+]` 控制字符 |
+| **`iflyterm detach`**（简写 `d`） | **显式命令断开**：在已附着的普通 Shell 提示符下直接运行，或在**任意另开终端**执行 `iflyterm detach [PID\|关键字\|--all]` 立即断开对应会话的本地 `attach` 连接（默认保留 Web/手机端连接；加 `--all-clients` 可一并断开） |
+
+> **为什么在 `agy` 输入框里直接打 `iflyterm detach` 不会断开？**
+> 当附着目标正在运行 `agy`、`claude`、`vim` 等交互式 TUI 时，所有键盘输入都会直接送给该 TUI 程序而非 Shell（与 `tmux` / `screen` / `docker attach` 原理相同）。此时请使用 **`Ctrl + ]` 再按 `d`**，或直接关闭「在桌面显示」标签页，或在另一个终端里运行 `iflyterm detach <PID>`。
+
+---
+
+## 五、常见问题
 
 **Q1：卸载或重装手机 App 会丢对话记录或草稿吗？**
 不会丢失对话记录、会话角色以及已同步的会话草稿——所有历史对话、终端进程和会话元数据均保存在电脑端，重装后重新配对即可恢复（仅手机本地连接配置与未发出的本地队列会在卸载时清除；正常覆盖升级不会清除任何配置）。

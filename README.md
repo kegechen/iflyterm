@@ -115,6 +115,11 @@ From the Android app, tap **More Menu → Continue in Browser (在浏览器中�
 ## Quick CLI Reference
 
 ```bash
+# Live Terminal Attach & Detach (background/headless sessions stay alive on detach)
+iflyterm list                          # List live mirrored & headless terminal sessions
+iflyterm attach [idx|PID|kw] [-r] [-s] # Attach interactively (Ctrl+] then d to detach; r readonly; s sync-size)
+iflyterm detach [PID|kw|--all]         # Explicitly detach local attach viewer(s) without stopping the session
+
 # Session Role & Cross-Session Peer IPC (support <pid|short_id>)
 iflyterm role list|show|set|append|clear [...]
 iflyterm peer list|send|status|req [...]
