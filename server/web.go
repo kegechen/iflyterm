@@ -2394,16 +2394,6 @@ const webIndexHTML = `<!DOCTYPE html>
     .remote-pill .rw-label { display: none; }
     .remote-pill { padding: 0 7px; }
   }
-  @media (max-width: 767px) {
-    .mobile-tabbar select { min-height: 44px; height: 44px; }
-    .mobile-tabbar button { min-width: 44px; min-height: 44px; width: 44px; height: 44px; }
-    .toolbar button { min-height: 44px; min-width: 44px; padding: 6px 10px; }
-    .toolbar button.remote-logout-btn { min-height: 44px; min-width: 44px; padding: 8px 12px; }
-    .remote-dialog-actions button { min-height: 44px; min-width: 44px; padding: 8px 14px; }
-    .retry-banner { flex-wrap: wrap; row-gap: 6px; padding: 8px 10px; }
-    .retry-banner .retry-text { flex: 1 1 200px; white-space: normal; overflow: visible; text-overflow: clip; line-height: 1.45; }
-    .retry-banner button { min-height: 44px; min-width: 44px; padding: 8px 12px; }
-  }
   .remote-overlay {
     position: fixed; inset: 0; z-index: 95;
     display: flex; align-items: center; justify-content: center;
@@ -2499,6 +2489,16 @@ const webIndexHTML = `<!DOCTYPE html>
     flex-shrink: 0;
   }
   .retry-banner button:hover { background: rgba(255, 255, 255, 0.18); }
+  @media (max-width: 767px) {
+    .mobile-tabbar select { min-height: 44px; height: 44px; }
+    .mobile-tabbar button { min-width: 44px; min-height: 44px; width: 44px; height: 44px; }
+    .toolbar button { min-height: 44px; min-width: 44px; padding: 6px 10px; }
+    .toolbar button.remote-logout-btn { min-height: 44px; min-width: 44px; padding: 8px 12px; }
+    .remote-dialog-actions button { min-height: 44px; min-width: 44px; padding: 8px 14px; }
+    .retry-banner { flex-wrap: wrap; row-gap: 6px; padding: 8px 10px; }
+    .retry-banner .retry-text { flex: 1 1 200px; white-space: normal; overflow: visible; text-overflow: clip; line-height: 1.45; }
+    .retry-banner button { min-height: 44px; min-width: 44px; padding: 8px 12px; }
+  }
 
   /* Terminal Container + Crisp Underline & Font Fixes */
   #termWrap {

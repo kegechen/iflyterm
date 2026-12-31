@@ -438,7 +438,7 @@ export class MonitorPanelController {
       }
     }
     if (forceLoading && !this.data) {
-      this.mountEl.innerHTML = '<div class="empty-hint">正在加载「' + escapeHtml(cleanDisplayTitle(t.title) || shortConvId(t.conversationId) || ('PID ' + t.boundPid)) + '」监控数据...</div>';
+      this.mountEl.innerHTML = '<div class="empty-hint">正在加载「' + escapeHtml(cleanDisplayTitle(t.title) || shortConvId(t.conversationId) || ('PID ' + t.boundPid)) + '」任务数据...</div>';
     }
     if (includeRbuild) {
       this.loadingBuilds = true;

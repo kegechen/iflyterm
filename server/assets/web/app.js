@@ -14389,13 +14389,15 @@ if (btnVoiceDictate) {
       } else {
         // Cancels both cancelled/slid-up PTT holds and in-flight async getUserMedia before phase reaches 'recording'.
         voiceDictationCtrl.cancel();
-        if (wasCancelPreview && savedDraft !== null && composerInput && composerInput.value !== savedDraft) {
+        let restoredDraft = false;
+        if (shouldCancel && savedDraft !== null && composerInput && composerInput.value !== savedDraft) {
           composerInput.value = savedDraft;
           autoGrowComposer();
           updateComposerButtons();
           scheduleDraftSync();
+          restoredDraft = true;
         }
-        if (wasCancelPreview) showToast('已取消本次语音并恢复草稿');
+        if (wasCancelPreview || restoredDraft) showToast('已取消本次语音并恢复草稿');
       }
       armSuppressClickReset();
     }

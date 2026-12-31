@@ -9360,7 +9360,7 @@ span.alias-pill:active { transform: none; }
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  touch-action: manipulation;
+  touch-action: none;
   user-select: none;
   -webkit-user-select: none;
 }
@@ -11570,16 +11570,19 @@ span.alias-pill:active { transform: none; }
     flex-wrap: nowrap;
   }
   .composer-left::-webkit-scrollbar { display: none; }
+  .composer-left .tool-icon-btn {
+    flex-shrink: 0;
+  }
   .voice-dictate-btn {
     position: relative;
     min-width: 30px;
     width: 30px;
-    min-height: 36px;
+    min-height: 44px;
   }
   .voice-dictate-btn::after {
     content: '';
     position: absolute;
-    inset: -7px;
+    inset: 0 -7px;
   }
   .voice-polish-card {
     max-height: min(54vh, 360px);
