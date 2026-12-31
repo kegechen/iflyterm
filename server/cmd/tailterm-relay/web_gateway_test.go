@@ -550,10 +550,28 @@ func TestWebLoginStateMachineAndRedTeamDefenses(t *testing.T) {
 		t.Fatalf("expected 400 on expires_at > 7d, got %d", rTooLong.StatusCode)
 	}
 
-	// 7. Red-team: /init per-IP rate limit (5/min -> 6th gets 429).
-	for i := 0; i < 5; i++ {
-		_, _, _, _ = initFromIP("198.51.100.99")
+	// 7. Red-team: /init per-IP concurrent pending cap (4) AND per-IP rate limit (5/min -> 6th gets 429).
+	var rateTestLIDs []string
+	for i := 0; i < 4; i++ {
+		lid, _, _, _ := initFromIP("198.51.100.99")
+		rateTestLIDs = append(rateTestLIDs, lid)
 	}
+	// 5th concurrent unfinished pending login from same IP hits MaxPendingLoginsPerIP (4).
+	reqPending5, _ := http.NewRequest(http.MethodPost, gwTS.URL+"/_web/api/login/init", nil)
+	reqPending5.Host = webHost
+	reqPending5.Header.Set("Origin", "https://"+webHost)
+	reqPending5.Header.Set("Sec-Fetch-Site", "same-origin")
+	reqPending5.RemoteAddr = "198.51.100.99:22221"
+	recPending5 := httptest.NewRecorder()
+	srv.WebGateway().ServeHTTP(recPending5, reqPending5)
+	if recPending5.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on 5th concurrent pending /init for same IP, got %d", recPending5.Code)
+	}
+	// Free 1 pending slot (simulating completion/expiry), then 5th init within 1 min succeeds, 6th hits 5/min rate limit.
+	srv.WebGateway().loginMu.Lock()
+	delete(srv.WebGateway().pendingLogins, rateTestLIDs[0])
+	srv.WebGateway().loginMu.Unlock()
+	// Note: recPending5 consumed the 5th per-minute rate slot before hitting pending cap, so the next call hits 5/min rate limit.
 	req6, _ := http.NewRequest(http.MethodPost, gwTS.URL+"/_web/api/login/init", nil)
 	req6.Host = webHost
 	req6.Header.Set("Origin", "https://"+webHost)
@@ -1633,11 +1651,18 @@ func TestReviewFixHardeningGuards(t *testing.T) {
 	now := nowFn()
 	gw.loginMu.Lock()
 	for i := 0; i < maxWebInitIPEntries; i++ {
-		gw.initIPWindows[fmt.Sprintf("203.0.%d.%d", i/256, i%256)] = []time.Time{now}
+		gw.initIPWindows[fmt.Sprintf("203.0.%d.%d", i/256, i%256)] = []time.Time{now.Add(-time.Duration(maxWebInitIPEntries-i) * time.Millisecond)}
 	}
 	gw.loginMu.Unlock()
-	if gw.allowLoginInitIP("198.51.100.250", now) {
-		t.Fatal("expected allowLoginInitIP to fail-closed when initIPWindows is saturated")
+	if !gw.allowLoginInitIP("198.51.100.250", now) {
+		t.Fatal("expected allowLoginInitIP to evict least-recently-active IP instead of global fail-closed lockout")
+	}
+	gw.loginMu.Lock()
+	sizeAfter := len(gw.initIPWindows)
+	_, oldestStillPresent := gw.initIPWindows["203.0.0.0"]
+	gw.loginMu.Unlock()
+	if sizeAfter > maxWebInitIPEntries || oldestStillPresent {
+		t.Fatalf("expected bounded LRU eviction (size=%d<=%d, oldestPresent=%v)", sizeAfter, maxWebInitIPEntries, oldestStillPresent)
 	}
 }
 

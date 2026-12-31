@@ -2,19 +2,50 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"time"
 )
 
-// isAllowedAdminListenAddr restricts the admin dashboard strictly to loopback,
-// RFC1918 private LAN, or Tailscale CGNAT (100.64.0.0/10) addresses so it can
-// never be accidentally exposed to the public internet.
-func isAllowedAdminListenAddr(addr string) bool {
+var (
+	adminTokenFile = flag.String("admin-token-file", "", "Path to newline-separated bearer token file (>=16 chars); required when --admin-listen binds a non-loopback address")
+
+	adminActiveTokensMu sync.RWMutex
+	adminActiveTokens   []string
+)
+
+// isAdminLoopbackAddr reports whether addr is an explicit loopback host:port (127.0.0.1, ::1, localhost).
+func isAdminLoopbackAddr(addr string) bool {
+	s := strings.TrimSpace(addr)
+	if s == "" {
+		return false
+	}
+	host, port, err := net.SplitHostPort(s)
+	if err != nil || strings.TrimSpace(port) == "" || host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	return ip.Unmap().IsLoopback()
+}
+
+// isPrivateOrLoopbackAdminAddr checks whether addr is strictly loopback, RFC1918 private LAN,
+// or Tailscale CGNAT (100.64.0.0/10).
+func isPrivateOrLoopbackAdminAddr(addr string) bool {
 	s := strings.TrimSpace(addr)
 	if s == "" {
 		return false
@@ -50,6 +81,71 @@ func isAllowedAdminListenAddr(addr string) bool {
 		}
 	}
 	return false
+}
+
+// validateAdminListenConfig enforces Fail-Closed startup protection:
+// - Public / wildcard / malformed listen addresses are always rejected.
+// - Non-loopback private/Tailscale listen addresses REQUIRE a valid --admin-token-file.
+// - Loopback listen addresses keep backward compatibility without --admin-token-file,
+//   and still enforce Bearer auth if --admin-token-file is explicitly configured.
+func validateAdminListenConfig(addr, tokenFilePath string) ([]string, error) {
+	if !isPrivateOrLoopbackAdminAddr(addr) {
+		return nil, fmt.Errorf("--admin-listen %q must be a loopback, RFC1918 LAN, or Tailscale (100.64.0.0/10) address", addr)
+	}
+	tf := strings.TrimSpace(tokenFilePath)
+	if tf == "" {
+		if !isAdminLoopbackAddr(addr) {
+			return nil, fmt.Errorf("--admin-listen %q binds a non-loopback address and requires --admin-token-file (fail-closed)", addr)
+		}
+		return nil, nil
+	}
+	toks, err := loadTokensFromFile(tf)
+	if err != nil {
+		return nil, fmt.Errorf("load --admin-token-file %q failed: %w", tf, err)
+	}
+	if len(toks) == 0 {
+		return nil, errors.New("--admin-token-file contains no valid token")
+	}
+	return toks, nil
+}
+
+func setActiveAdminTokens(toks []string) {
+	adminActiveTokensMu.Lock()
+	if len(toks) == 0 {
+		adminActiveTokens = nil
+	} else {
+		adminActiveTokens = append([]string(nil), toks...)
+	}
+	adminActiveTokensMu.Unlock()
+}
+
+func getActiveAdminTokens() []string {
+	adminActiveTokensMu.RLock()
+	defer adminActiveTokensMu.RUnlock()
+	if len(adminActiveTokens) == 0 {
+		return nil
+	}
+	return append([]string(nil), adminActiveTokens...)
+}
+
+// isAllowedAdminListenAddr restricts the admin dashboard strictly to loopback,
+// RFC1918 private LAN, or Tailscale CGNAT (100.64.0.0/10) addresses AND fails closed
+// when binding a non-loopback address without a valid --admin-token-file.
+func isAllowedAdminListenAddr(addr string) bool {
+	tf := ""
+	if adminTokenFile != nil {
+		tf = strings.TrimSpace(*adminTokenFile)
+	}
+	toks, err := validateAdminListenConfig(addr, tf)
+	if err != nil {
+		if flag.Parsed() {
+			fmt.Fprintf(os.Stderr, "[iflyterm-relay] FATAL: %v\n", err)
+		}
+		setActiveAdminTokens(nil)
+		return false
+	}
+	setActiveAdminTokens(toks)
+	return true
 }
 
 type trendPoint struct {
@@ -141,7 +237,28 @@ type adminStatsResponse struct {
 	Trend []trendPoint `json:"trend"`
 }
 
+func matchAdminBearerToken(authHeader string, tokens []string) bool {
+	raw := strings.TrimSpace(authHeader)
+	if len(raw) < len("Bearer ")+1 || !strings.EqualFold(raw[:len("Bearer ")], "Bearer ") {
+		return false
+	}
+	got := strings.TrimSpace(raw[len("Bearer "):])
+	if got == "" {
+		return false
+	}
+	for _, want := range tokens {
+		if len(got) == len(want) && subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
 func newAdminHandler(srv *RelayServer, sampler *trendSampler) http.Handler {
+	return newAdminHandlerWithTokens(srv, sampler, getActiveAdminTokens())
+}
+
+func newAdminHandlerWithTokens(srv *RelayServer, sampler *trendSampler, tokens []string) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -189,7 +306,20 @@ func newAdminHandler(srv *RelayServer, sampler *trendSampler) http.Handler {
 		_, _ = w.Write([]byte(adminDashboardHTML))
 	})
 
-	return mux
+	if len(tokens) == 0 {
+		return mux
+	}
+	toksCopy := append([]string(nil), tokens...)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !matchAdminBearerToken(r.Header.Get("Authorization"), toksCopy) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="iflyterm-admin"`)
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 const adminDashboardHTML = `<!doctype html>

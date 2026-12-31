@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
@@ -59,6 +60,7 @@ type pendingLogin struct {
 	confirmChoices []string
 	state          loginState
 	browserUA      string
+	clientIP       string
 	ipMasked       string
 	region         string
 	createdAt      time.Time
@@ -138,6 +140,19 @@ func summarizeBrowserUA(ua string) string {
 
 const maxWebInitIPEntries = 4096
 
+func (gw *WebGateway) countPendingLoginsForIPLocked(ip string) int {
+	if ip == "" {
+		return 0
+	}
+	n := 0
+	for _, pl := range gw.pendingLogins {
+		if pl.clientIP == ip {
+			n++
+		}
+	}
+	return n
+}
+
 func (gw *WebGateway) allowLoginInitIP(ip string, now time.Time) bool {
 	gw.loginMu.Lock()
 	defer gw.loginMu.Unlock()
@@ -152,13 +167,29 @@ func (gw *WebGateway) allowLoginInitIP(ip string, now time.Time) bool {
 			}
 			if len(kept) == 0 {
 				delete(gw.initIPWindows, k)
-			} else {
-				gw.initIPWindows[k] = kept
+				continue
 			}
+			gw.initIPWindows[k] = kept
 		}
-		if len(gw.initIPWindows) >= maxWebInitIPEntries {
-			// Fail-closed when IP tracking map is saturated with active entries.
-			return false
+		for len(gw.initIPWindows) >= maxWebInitIPEntries {
+			// Bounded LRU eviction: evict least-recently-active IP instead of fail-closed global lockout.
+			var lruIP string
+			var lruLast time.Time
+			for k, times := range gw.initIPWindows {
+				if len(times) == 0 {
+					delete(gw.initIPWindows, k)
+					continue
+				}
+				lastActive := times[len(times)-1]
+				if lruIP == "" || lastActive.Before(lruLast) {
+					lruIP = k
+					lruLast = lastActive
+				}
+			}
+			if lruIP == "" {
+				break
+			}
+			delete(gw.initIPWindows, lruIP)
 		}
 	}
 	kept := prev[:0]
@@ -221,9 +252,16 @@ func (gw *WebGateway) handleLoginInit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Pre-check global pendingLogins capacity BEFORE spending Ed25519/X.509 CPU!
+	// Pre-check per-IP and global pendingLogins capacity BEFORE spending Ed25519/X.509 CPU!
 	gw.loginMu.Lock()
 	gw.pruneExpiredLoginsLocked(now)
+	if gw.srv.cfg.MaxPendingLoginsPerIP > 0 && gw.countPendingLoginsForIPLocked(clientIP) >= gw.srv.cfg.MaxPendingLoginsPerIP {
+		gw.loginMu.Unlock()
+		gw.srv.totalRateLimited.Add(1)
+		w.Header().Set("Retry-After", "15")
+		writeWebJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "code": "too_many_pending_logins"})
+		return
+	}
 	if len(gw.pendingLogins) >= gw.srv.cfg.MaxPendingLogins {
 		gw.loginMu.Unlock()
 		gw.srv.totalRateLimited.Add(1)
@@ -272,6 +310,7 @@ func (gw *WebGateway) handleLoginInit(w http.ResponseWriter, r *http.Request) {
 		confirmChoices: choices,
 		state:          loginStatePending,
 		browserUA:      summarizeBrowserUA(r.Header.Get("User-Agent")),
+		clientIP:       clientIP,
 		ipMasked:       maskClientIP(clientIP),
 		region:         region,
 		createdAt:      now,
@@ -281,6 +320,13 @@ func (gw *WebGateway) handleLoginInit(w http.ResponseWriter, r *http.Request) {
 
 	gw.loginMu.Lock()
 	gw.pruneExpiredLoginsLocked(now)
+	if gw.srv.cfg.MaxPendingLoginsPerIP > 0 && gw.countPendingLoginsForIPLocked(clientIP) >= gw.srv.cfg.MaxPendingLoginsPerIP {
+		gw.loginMu.Unlock()
+		gw.srv.totalRateLimited.Add(1)
+		w.Header().Set("Retry-After", "15")
+		writeWebJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "code": "too_many_pending_logins"})
+		return
+	}
 	if len(gw.pendingLogins) >= gw.srv.cfg.MaxPendingLogins {
 		gw.loginMu.Unlock()
 		gw.srv.totalRateLimited.Add(1)
@@ -803,14 +849,17 @@ func (gw *WebGateway) handleLoginExchange(w http.ResponseWriter, r *http.Request
 	s := gw.srv
 	var replaced *WebGatewaySession
 	var expiredSessions []*WebGatewaySession
+	var evictedSessions []*WebGatewaySession
 	s.stateMu.Lock()
 	if gw.isSessionRevokedLocked(ws, now) {
 		s.stateMu.Unlock()
 		writeWebJSON(w, http.StatusForbidden, map[string]any{"ok": false, "code": "revoked"})
 		return
 	}
-	// Count live web sessions & enforce MaxWebSessions / PublicMaxWebSessions cap.
+	// Prune expired sessions, count live sessions, and collect same-owner sessions for per-user FIFO cap.
 	publicCount := 0
+	var sameIDSession *WebGatewaySession
+	var ownerSessions []*WebGatewaySession
 	for sid, existing := range s.webSessions {
 		if existing.isExpired(now) {
 			delete(s.webSessions, sid)
@@ -823,15 +872,68 @@ func (gw *WebGateway) handleLoginExchange(w http.ResponseWriter, r *http.Request
 		if existing.OwnerTier == relayproto.TierFree {
 			publicCount++
 		}
+		if existing.WebSessionID == ws.WebSessionID {
+			sameIDSession = existing
+			continue
+		}
+		if ws.OwnerSub != "" && s.sameOwner(existing.OwnerSub, ws.OwnerSub) {
+			ownerSessions = append(ownerSessions, existing)
+		}
 	}
-	if len(s.webSessions) >= s.cfg.MaxWebSessions ||
-		(ws.OwnerTier == relayproto.TierFree && publicCount >= s.cfg.PublicMaxWebSessions) {
+
+	perUserCap := s.cfg.MaxWebSessionsPerVIPUser
+	if ws.OwnerTier == relayproto.TierFree {
+		perUserCap = s.cfg.MaxWebSessionsPerFreeUser
+	}
+	var plannedEvictions []*WebGatewaySession
+	evictedPublic := 0
+	if perUserCap > 0 && len(ownerSessions) >= perUserCap {
+		sort.Slice(ownerSessions, func(i, j int) bool {
+			if !ownerSessions[i].CreatedAt.Equal(ownerSessions[j].CreatedAt) {
+				return ownerSessions[i].CreatedAt.Before(ownerSessions[j].CreatedAt)
+			}
+			return ownerSessions[i].WebSID < ownerSessions[j].WebSID
+		})
+		needEvict := len(ownerSessions) - perUserCap + 1
+		plannedEvictions = ownerSessions[:needEvict]
+		for _, ev := range plannedEvictions {
+			if ev.OwnerTier == relayproto.TierFree {
+				evictedPublic++
+			}
+		}
+	}
+
+	sameIDTotal := 0
+	sameIDPublic := 0
+	if sameIDSession != nil {
+		sameIDTotal = 1
+		if sameIDSession.OwnerTier == relayproto.TierFree {
+			sameIDPublic = 1
+		}
+	}
+	addPublic := 0
+	if ws.OwnerTier == relayproto.TierFree {
+		addPublic = 1
+	}
+	projectedTotal := len(s.webSessions) - sameIDTotal - len(plannedEvictions) + 1
+	projectedPublic := publicCount - sameIDPublic - evictedPublic + addPublic
+	if projectedTotal > s.cfg.MaxWebSessions ||
+		(ws.OwnerTier == relayproto.TierFree && projectedPublic > s.cfg.PublicMaxWebSessions) {
 		s.stateMu.Unlock()
 		for _, e := range expiredSessions {
 			e.closeAll()
 		}
 		writeWebJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "code": "max_web_sessions"})
 		return
+	}
+
+	// Commit per-user FIFO evictions and same-ID replacement atomically before inserting new session.
+	for _, ev := range plannedEvictions {
+		delete(s.webSessions, ev.WebSID)
+		if s.webSessionsByID[ev.WebSessionID] == ev {
+			delete(s.webSessionsByID, ev.WebSessionID)
+		}
+		evictedSessions = append(evictedSessions, ev)
 	}
 	if old := s.webSessionsByID[ws.WebSessionID]; old != nil {
 		delete(s.webSessions, old.WebSID)
@@ -842,6 +944,9 @@ func (gw *WebGateway) handleLoginExchange(w http.ResponseWriter, r *http.Request
 	s.stateMu.Unlock()
 
 	for _, e := range expiredSessions {
+		e.closeAll()
+	}
+	for _, e := range evictedSessions {
 		e.closeAll()
 	}
 	if replaced != nil {

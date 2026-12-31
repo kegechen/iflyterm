@@ -4,28 +4,60 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
 
 func TestIsAllowedAdminListenAddr(t *testing.T) {
-	allowed := []string{
+	origTF := *adminTokenFile
+	defer func() {
+		*adminTokenFile = origTF
+		setActiveAdminTokens(nil)
+	}()
+
+	// 1. Without --admin-token-file: ONLY loopback addresses are allowed (backward compatible);
+	// non-loopback LAN/Tailscale addresses MUST fail closed!
+	*adminTokenFile = ""
+	loopbackAllowed := []string{
 		"127.0.0.1:18446",
 		"[::1]:18446",
 		"localhost:18446",
+	}
+	for _, addr := range loopbackAllowed {
+		if !isAllowedAdminListenAddr(addr) {
+			t.Fatalf("expected loopback admin addr %q to be allowed without token file", addr)
+		}
+	}
+	nonLoopbackPrivate := []string{
 		"100.64.0.1:18446",
 		"100.127.255.254:18446",
 		"192.168.1.20:18446",
 		"10.0.0.5:18446",
 		"172.16.8.9:18446",
 	}
-	for _, addr := range allowed {
-		if !isAllowedAdminListenAddr(addr) {
-			t.Fatalf("expected private/loopback/tailscale admin addr %q to be allowed", addr)
+	for _, addr := range nonLoopbackPrivate {
+		if isAllowedAdminListenAddr(addr) {
+			t.Fatalf("expected non-loopback admin addr %q without --admin-token-file to be REJECTED (fail-closed)", addr)
 		}
 	}
 
+	// 2. With valid --admin-token-file: loopback, LAN, and Tailscale addresses are allowed.
+	tokPath := filepath.Join(t.TempDir(), "admin.token")
+	const validTok = "admin-secret-token-1234567890"
+	if err := os.WriteFile(tokPath, []byte(validTok+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	*adminTokenFile = tokPath
+	for _, addr := range append(loopbackAllowed, nonLoopbackPrivate...) {
+		if !isAllowedAdminListenAddr(addr) {
+			t.Fatalf("expected private/loopback/tailscale admin addr %q with valid --admin-token-file to be allowed", addr)
+		}
+	}
+
+	// 3. Public/wildcard/invalid addresses are ALWAYS rejected, even with --admin-token-file.
 	rejected := []string{
 		"",
 		":18446",
@@ -42,6 +74,14 @@ func TestIsAllowedAdminListenAddr(t *testing.T) {
 			t.Fatalf("expected public/wildcard/invalid admin addr %q to be rejected", addr)
 		}
 	}
+
+	// 4. Non-existent or empty token file must fail closed.
+	*adminTokenFile = filepath.Join(t.TempDir(), "missing.token")
+	if isAllowedAdminListenAddr("192.168.1.20:18446") {
+		t.Fatal("expected missing --admin-token-file to fail closed")
+	}
+	*adminTokenFile = ""
+	setActiveAdminTokens(nil)
 }
 
 func TestAdminDashboardEndpointsAndStats(t *testing.T) {

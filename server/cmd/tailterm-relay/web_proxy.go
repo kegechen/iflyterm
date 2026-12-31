@@ -587,6 +587,8 @@ func isBrowserHTMLNavigation(r *http.Request) bool {
 	return strings.Contains(r.Header.Get("Accept"), "text/html") && !strings.HasPrefix(p, "/api/") && !strings.HasPrefix(p, "/ws")
 }
 
+const defaultMaxWebProxyBodyBytes = 4 << 20 // 4 MiB default body limit for non-upload proxy routes
+
 func (gw *WebGateway) handleProxy(w http.ResponseWriter, r *http.Request) {
 	// 1. Edge 404 denylist FIRST (never leaks existence or touches PC tunnel).
 	if isWebProxyBlockedRoute(r) {
@@ -615,6 +617,15 @@ func (gw *WebGateway) handleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 3b. Lightweight per-session / per-IP QPS rate limit for HTTP/SSE proxy traffic.
+	clientIP := gw.srv.extractClientIP(r)
+	if !gw.srv.checkWebProxyRate(ws.WebSID, clientIP, false, now) {
+		gw.srv.totalRateLimited.Add(1)
+		w.Header().Set("Retry-After", "1")
+		writeWebJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "code": "rate_limited"})
+		return
+	}
+
 	// 4. Write-method CSRF + Origin + Sec-Fetch-Site enforcement.
 	isSafeMethod := r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions
 	if !isSafeMethod {
@@ -629,10 +640,20 @@ func (gw *WebGateway) handleProxy(w http.ResponseWriter, r *http.Request) {
 		ws.touchUserActivity(now)
 	}
 
-	// 6. Enforce 16 MiB body cap on /api/agy/upload before forwarding.
+	// 6. Enforce request body cap before forwarding (16 MiB for /api/agy/upload, 4 MiB default).
 	cleanPath := path.Clean("/" + r.URL.Path)
-	if cleanPath == "/api/agy/upload" && r.Body != nil {
-		r.Body = http.MaxBytesReader(w, r.Body, maxWebUploadBodyBytes)
+	bodyLimit := int64(defaultMaxWebProxyBodyBytes)
+	bodyTooLargeCode := "body_too_large"
+	if cleanPath == "/api/agy/upload" {
+		bodyLimit = maxWebUploadBodyBytes
+		bodyTooLargeCode = "upload_too_large"
+	}
+	if r.ContentLength > bodyLimit {
+		writeWebJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"ok": false, "code": bodyTooLargeCode})
+		return
+	}
+	if r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, bodyLimit)
 	}
 
 	// 7. Singleflight ensureTunnel BEFORE opening stream or consuming r.Body!
@@ -734,7 +755,7 @@ func (gw *WebGateway) handleProxy(w http.ResponseWriter, r *http.Request) {
 			}
 			var maxBytesErr *http.MaxBytesError
 			if errors.As(perr, &maxBytesErr) {
-				writeWebJSON(rw, http.StatusRequestEntityTooLarge, map[string]any{"ok": false, "code": "upload_too_large"})
+				writeWebJSON(rw, http.StatusRequestEntityTooLarge, map[string]any{"ok": false, "code": bodyTooLargeCode})
 				return
 			}
 			writeWebJSON(rw, http.StatusServiceUnavailable, map[string]any{"ok": false, "code": "upstream_error"})
@@ -762,6 +783,14 @@ func (gw *WebGateway) handleProxyWS(w http.ResponseWriter, r *http.Request, ws *
 	cleanPath := path.Clean("/" + r.URL.Path)
 	if cleanPath != "/ws" && cleanPath != "/ws/agy/chat" {
 		http.NotFound(w, r)
+		return
+	}
+	// Separate WebSocket handshake rate limit (isolated from HTTP polling/static loads).
+	clientIP := gw.srv.extractClientIP(r)
+	if !gw.srv.checkWebProxyRate(ws.WebSID, clientIP, true, gw.srv.nowFn()) {
+		gw.srv.totalRateLimited.Add(1)
+		w.Header().Set("Retry-After", "1")
+		writeWebJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "code": "rate_limited"})
 		return
 	}
 	// Strict CSWSH defense: verify Origin == https://<WebPublicHost> + Sec-Fetch-Site == same-origin.

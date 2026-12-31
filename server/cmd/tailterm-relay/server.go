@@ -70,13 +70,24 @@ type ServerConfig struct {
 	MaxSessionsPerUser       int
 	MaxPendingPerNode        int
 	MaxPendingPerIP          int
-	MaxWebSessions           int
-	PublicMaxWebSessions     int
-	MaxWebTunnelsPerFreeUser int
-	MaxPendingLogins         int
-	MaxStreamsPerWebSession  int
-	MaxWSPerWebSession       int
-	WebTunnelIdleTimeout     time.Duration
+	MaxWebSessions            int
+	PublicMaxWebSessions      int
+	MaxWebSessionsPerFreeUser int
+	MaxWebSessionsPerVIPUser  int
+	MaxWebTunnelsPerFreeUser  int
+	MaxPendingLogins          int
+	MaxPendingLoginsPerIP     int
+	MaxStreamsPerWebSession   int
+	MaxWSPerWebSession        int
+	WebProxyRatePerSec        float64
+	WebProxyRateBurst         float64
+	WebProxyWSRatePerSec      float64
+	WebProxyWSRateBurst       float64
+	FreeBandwidthBytesPerSec  int64 // 0 -> default 2 MiB/s; < 0 disables
+	FreeBandwidthBurstBytes   int64 // 0 -> default 2 * rate
+	VIPBandwidthBytesPerSec   int64 // 0 -> default 20 MiB/s; < 0 disables
+	VIPBandwidthBurstBytes    int64 // 0 -> default 2 * rate
+	WebTunnelIdleTimeout      time.Duration
 	WebLoginTTL              time.Duration
 	PendingTimeout           time.Duration
 	IdleTimeout              time.Duration
@@ -167,17 +178,56 @@ func (c *ServerConfig) applyDefaults() {
 	if c.PublicMaxWebSessions > c.MaxWebSessions {
 		c.PublicMaxWebSessions = c.MaxWebSessions
 	}
+	if c.MaxWebSessionsPerFreeUser <= 0 {
+		c.MaxWebSessionsPerFreeUser = 2
+	}
+	if c.MaxWebSessionsPerVIPUser <= 0 {
+		c.MaxWebSessionsPerVIPUser = 10
+	}
 	if c.MaxWebTunnelsPerFreeUser <= 0 {
 		c.MaxWebTunnelsPerFreeUser = 2
 	}
 	if c.MaxPendingLogins <= 0 {
 		c.MaxPendingLogins = 128
 	}
+	if c.MaxPendingLoginsPerIP <= 0 {
+		c.MaxPendingLoginsPerIP = 4
+	}
 	if c.MaxStreamsPerWebSession <= 0 {
 		c.MaxStreamsPerWebSession = 32
 	}
 	if c.MaxWSPerWebSession <= 0 {
 		c.MaxWSPerWebSession = 8
+	}
+	if c.WebProxyRatePerSec <= 0 {
+		c.WebProxyRatePerSec = 30.0
+	}
+	if c.WebProxyRateBurst <= 0 {
+		c.WebProxyRateBurst = 60.0
+	}
+	if c.WebProxyWSRatePerSec <= 0 {
+		c.WebProxyWSRatePerSec = 5.0
+	}
+	if c.WebProxyWSRateBurst <= 0 {
+		c.WebProxyWSRateBurst = 15.0
+	}
+	if c.FreeBandwidthBytesPerSec == 0 {
+		c.FreeBandwidthBytesPerSec = 2 << 20 // 2 MiB/s default for Free tier
+	}
+	if c.FreeBandwidthBurstBytes <= 0 && c.FreeBandwidthBytesPerSec > 0 {
+		c.FreeBandwidthBurstBytes = c.FreeBandwidthBytesPerSec * 2
+		if c.FreeBandwidthBurstBytes < 32*1024 {
+			c.FreeBandwidthBurstBytes = 32 * 1024
+		}
+	}
+	if c.VIPBandwidthBytesPerSec == 0 {
+		c.VIPBandwidthBytesPerSec = 20 << 20 // 20 MiB/s default for VIP tier
+	}
+	if c.VIPBandwidthBurstBytes <= 0 && c.VIPBandwidthBytesPerSec > 0 {
+		c.VIPBandwidthBurstBytes = c.VIPBandwidthBytesPerSec * 2
+		if c.VIPBandwidthBurstBytes < 64*1024 {
+			c.VIPBandwidthBurstBytes = 64 * 1024
+		}
 	}
 	if c.WebTunnelIdleTimeout <= 0 {
 		c.WebTunnelIdleTimeout = 90 * time.Second
@@ -478,6 +528,55 @@ type pendingSession struct {
 	done         bool
 }
 
+type proxyRateBucket struct {
+	tokens   float64
+	lastRef  time.Time
+	lastSeen time.Time
+}
+
+type bwTokenBucket struct {
+	mu       sync.Mutex
+	rate     float64 // bytes/sec
+	burst    float64 // max burst bytes
+	tokens   float64
+	lastRef  time.Time
+	lastSeen time.Time
+}
+
+func (b *bwTokenBucket) wait(ctx context.Context, n int, nowFn func() time.Time) error {
+	if n <= 0 || b == nil || b.rate <= 0 {
+		return nil
+	}
+	b.mu.Lock()
+	now := nowFn()
+	elapsed := now.Sub(b.lastRef).Seconds()
+	if elapsed > 0 {
+		b.tokens += elapsed * b.rate
+		if b.tokens > b.burst {
+			b.tokens = b.burst
+		}
+		b.lastRef = now
+	}
+	b.lastSeen = now
+	b.tokens -= float64(n)
+	var waitDur time.Duration
+	if b.tokens < 0 {
+		waitDur = time.Duration((-b.tokens / b.rate) * float64(time.Second))
+	}
+	b.mu.Unlock()
+	if waitDur <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(waitDur)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 // RelayServer implements the zero-trust iFlyTerm Rendezvous relay with dual-mode edge auth,
 // VIP/Free pool isolation, 3-host quota enforcement, active unbind kick, and revocation sync.
 type RelayServer struct {
@@ -505,6 +604,15 @@ type RelayServer struct {
 	// Per-free-sub rate limiter (bounded, never penalizes IP on excess)
 	subMu       sync.Mutex
 	subLimiters map[string]*subLimiter
+
+	// Per-session / per-IP Web proxy QPS & WS handshake limiters (bounded LRU eviction)
+	webProxyRateMu      sync.Mutex
+	webProxyHTTPBuckets map[string]*proxyRateBucket
+	webProxyWSBuckets   map[string]*proxyRateBucket
+
+	// Per-OwnerSub egress bandwidth token buckets for bridgePair (bounded)
+	bwMu       sync.Mutex
+	bwLimiters map[string]*bwTokenBucket
 
 	// Node registry + session quota state + BindingStore (all mutated under stateMu)
 	stateMu          sync.Mutex
@@ -589,9 +697,12 @@ func NewRelayServer(cfg ServerConfig) *RelayServer {
 			lastRef:  now,
 			lastSeen: now,
 		},
-		verifiedCerts: newCertLRUCache(defaultCertCacheSize),
-		ipBuckets:     make(map[string]*ipBucket),
-		subLimiters:   make(map[string]*subLimiter),
+		verifiedCerts:       newCertLRUCache(defaultCertCacheSize),
+		ipBuckets:           make(map[string]*ipBucket),
+		subLimiters:         make(map[string]*subLimiter),
+		webProxyHTTPBuckets: make(map[string]*proxyRateBucket),
+		webProxyWSBuckets:   make(map[string]*proxyRateBucket),
+		bwLimiters:          make(map[string]*bwTokenBucket),
 		globalFallback: ipBucket{
 			tokens:   cfg.RateBurst * 4,
 			lastRef:  now,
@@ -2637,6 +2748,152 @@ func sendCtrlAndClose(ws *websocket.Conn, msg relayproto.ControlMsg, code websoc
 	_ = ws.Close(code, reason)
 }
 
+const maxWebProxyRateEntries = 4096
+
+func consumeProxyRateBucketLocked(m map[string]*proxyRateBucket, key string, rate, burst float64, now time.Time) bool {
+	if key == "" || rate <= 0 || burst <= 0 {
+		return true
+	}
+	b, ok := m[key]
+	if !ok {
+		if len(m) >= maxWebProxyRateEntries {
+			// Evict stale entries first, then least-recently-seen entry (never fail-closed).
+			var oldestKey string
+			var oldestSeen time.Time
+			for k, ent := range m {
+				if now.Sub(ent.lastSeen) > 5*time.Minute {
+					delete(m, k)
+					continue
+				}
+				if oldestKey == "" || ent.lastSeen.Before(oldestSeen) {
+					oldestKey = k
+					oldestSeen = ent.lastSeen
+				}
+			}
+			if len(m) >= maxWebProxyRateEntries && oldestKey != "" {
+				delete(m, oldestKey)
+			}
+		}
+		b = &proxyRateBucket{
+			tokens:   burst,
+			lastRef:  now,
+			lastSeen: now,
+		}
+		m[key] = b
+	}
+	elapsed := now.Sub(b.lastRef).Seconds()
+	if elapsed > 0 {
+		b.tokens += elapsed * rate
+		if b.tokens > burst {
+			b.tokens = burst
+		}
+		b.lastRef = now
+	}
+	b.lastSeen = now
+	if b.tokens < 1.0 {
+		return false
+	}
+	b.tokens -= 1.0
+	return true
+}
+
+// checkWebProxyRate enforces lightweight per-session and per-IP token-bucket QPS limits
+// for WebGateway proxy traffic. Per-IP allowance is 2x per-session so NAT peers aren't penalized,
+// and WebSocket handshakes use a dedicated bucket isolated from HTTP polling/static assets.
+func (s *RelayServer) checkWebProxyRate(webSID, clientIP string, isWS bool, now time.Time) bool {
+	s.webProxyRateMu.Lock()
+	defer s.webProxyRateMu.Unlock()
+
+	var m map[string]*proxyRateBucket
+	var rate, burst float64
+	if isWS {
+		m = s.webProxyWSBuckets
+		rate = s.cfg.WebProxyWSRatePerSec
+		burst = s.cfg.WebProxyWSRateBurst
+	} else {
+		m = s.webProxyHTTPBuckets
+		rate = s.cfg.WebProxyRatePerSec
+		burst = s.cfg.WebProxyRateBurst
+	}
+	if webSID != "" {
+		if !consumeProxyRateBucketLocked(m, "s:"+webSID, rate, burst, now) {
+			return false
+		}
+	}
+	if clientIP != "" {
+		if !consumeProxyRateBucketLocked(m, "ip:"+clientIP, rate*2, burst*2, now) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *RelayServer) getOrCreateBandwidthBucket(ownerSub, poolTier string) *bwTokenBucket {
+	var rateBytes, burstBytes int64
+	if poolTier == relayproto.TierFree {
+		rateBytes = s.cfg.FreeBandwidthBytesPerSec
+		burstBytes = s.cfg.FreeBandwidthBurstBytes
+	} else {
+		rateBytes = s.cfg.VIPBandwidthBytesPerSec
+		burstBytes = s.cfg.VIPBandwidthBurstBytes
+	}
+	if rateBytes <= 0 {
+		return nil
+	}
+	if burstBytes <= 0 {
+		burstBytes = rateBytes * 2
+	}
+	key := strings.TrimSpace(ownerSub)
+	if key == "" {
+		key = "anon:" + poolTier
+	}
+	key = poolTier + ":" + key
+
+	now := s.nowFn()
+	s.bwMu.Lock()
+	defer s.bwMu.Unlock()
+	if b, ok := s.bwLimiters[key]; ok {
+		return b
+	}
+	if len(s.bwLimiters) >= defaultSubLimiterMax {
+		var oldestKey string
+		var oldestSeen time.Time
+		for k, ent := range s.bwLimiters {
+			ent.mu.Lock()
+			ls := ent.lastSeen
+			ent.mu.Unlock()
+			if now.Sub(ls) > 10*time.Minute {
+				delete(s.bwLimiters, k)
+				continue
+			}
+			if oldestKey == "" || ls.Before(oldestSeen) {
+				oldestKey = k
+				oldestSeen = ls
+			}
+		}
+		if len(s.bwLimiters) >= defaultSubLimiterMax && oldestKey != "" {
+			delete(s.bwLimiters, oldestKey)
+		}
+	}
+	b := &bwTokenBucket{
+		rate:     float64(rateBytes),
+		burst:    float64(burstBytes),
+		tokens:   float64(burstBytes),
+		lastRef:  now,
+		lastSeen: now,
+	}
+	s.bwLimiters[key] = b
+	return b
+}
+
+func (s *RelayServer) waitBandwidth(ctx context.Context, ownerSub, poolTier string, n int) error {
+	b := s.getOrCreateBandwidthBucket(ownerSub, poolTier)
+	if b == nil {
+		return nil
+	}
+	return b.wait(ctx, n, s.nowFn)
+}
+
 func (s *RelayServer) bridgePair(ab *activeBridge) {
 	defer s.releaseBridge(ab)
 
@@ -2700,6 +2957,9 @@ func (s *RelayServer) bridgePair(ab *activeBridge) {
 		for {
 			n, rerr := src.Read(buf)
 			if n > 0 {
+				if err := s.waitBandwidth(ab.ctx, ab.ownerSub, ab.poolTier, n); err != nil {
+					break
+				}
 				if _, werr := dst.Write(buf[:n]); werr != nil {
 					break
 				}
