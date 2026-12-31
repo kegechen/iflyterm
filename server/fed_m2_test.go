@@ -1050,3 +1050,84 @@ func TestFedClearRevokesExposureAndIsolatesMobileDevices(t *testing.T) {
 		t.Fatalf("expected /clear to revoke session exposure automatically")
 	}
 }
+
+func TestFedHostStatusViewsAndPrincipalNormalization(t *testing.T) {
+	relay := newInMemFedRelay(t)
+	mgr, _, _ := newTestFedNode(t, relay, "host-princ", nil)
+
+	fp1 := strings.Repeat("a", 64)
+	fp2 := strings.Repeat("b", 64)
+	if _, err := mgr.Store().UpsertPairedHost(&PairedHost{
+		HostFP: fp1, NodeID: "11112222333344445555666677778888", HostLabel: "Kylin Arm",
+	}, "kylin"); err != nil {
+		t.Fatalf("UpsertPairedHost kylin: %v", err)
+	}
+	if _, err := mgr.Store().UpsertPairedHost(&PairedHost{
+		HostFP: fp2, NodeID: "99990000111122223333444455556666", HostLabel: "Lab Win",
+	}, "labwin"); err != nil {
+		t.Fatalf("UpsertPairedHost labwin: %v", err)
+	}
+
+	// 1. HostStatusViews must expose full 64-hex host_fp and canonical principal_id ("host:<64-hex>").
+	views := mgr.HostStatusViews(map[string]bool{"11112222333344445555666677778888": true})
+	if len(views) != 2 {
+		t.Fatalf("expected 2 host views, got %d", len(views))
+	}
+	byHandle := map[string]FedHostStatusView{}
+	for _, v := range views {
+		byHandle[v.Handle] = v
+	}
+	if byHandle["kylin"].HostFP != fp1 || byHandle["kylin"].PrincipalID != "host:"+fp1 {
+		t.Fatalf("kylin host view missing full host_fp/principal_id: %+v", byHandle["kylin"])
+	}
+	if byHandle["labwin"].HostFP != fp2 || byHandle["labwin"].PrincipalID != "host:"+fp2 {
+		t.Fatalf("labwin host view missing full host_fp/principal_id: %+v", byHandle["labwin"])
+	}
+
+	// 2. prepareAndValidateExposureGrant normalizes @handle, bare handle, and canonical host:<fp>,
+	//    and verifies AllowsPrincipal actually accepts the paired host.
+	workDir := t.TempDir()
+	g := &FedExposureGrant{
+		SessionKey:        "conv:test-princ-1",
+		Tier:              FedTierReadOnly,
+		CLIProvider:       "codex",
+		UnsafeSoftCLI:     true,
+		AllowedRoots:      []string{workDir},
+		AllowedPrincipals: []string{"@kylin", "labwin", "host:" + fp1},
+	}
+	if err := prepareAndValidateExposureGrant(mgr.Store(), nil, g); err != nil {
+		t.Fatalf("prepareAndValidateExposureGrant valid principals failed: %v", err)
+	}
+	if len(g.AllowedPrincipals) != 2 || g.AllowedPrincipals[0] != "host:"+fp1 || g.AllowedPrincipals[1] != "host:"+fp2 {
+		t.Fatalf("unexpected normalized principals: %+v", g.AllowedPrincipals)
+	}
+	saved, err := mgr.Store().SetExposure(g)
+	if err != nil {
+		t.Fatalf("SetExposure: %v", err)
+	}
+	now := time.Now()
+	if !saved.AllowsPrincipal(FedPrincipal{Kind: FedPrincipalOwnedHost, PeerFP: fp1, PrincipalID: "host:" + fp1}, now) {
+		t.Fatalf("expected AllowsPrincipal to permit normalized @kylin")
+	}
+	if saved.AllowsPrincipal(FedPrincipal{Kind: FedPrincipalOwnedHost, PeerFP: strings.Repeat("c", 64), PrincipalID: "host:" + strings.Repeat("c", 64)}, now) {
+		t.Fatalf("expected AllowsPrincipal to deny unlisted host")
+	}
+
+	// 3. Fail-Closed 400 invalid_principal on unknown/unpaired principal handle.
+	badGrant := &FedExposureGrant{
+		SessionKey:        "conv:test-princ-bad",
+		Tier:              FedTierReadOnly,
+		CLIProvider:       "codex",
+		UnsafeSoftCLI:     true,
+		AllowedRoots:      []string{workDir},
+		AllowedPrincipals: []string{"@nonexistent-host"},
+	}
+	perr := prepareAndValidateExposureGrant(mgr.Store(), nil, badGrant)
+	if perr == nil {
+		t.Fatalf("expected invalid_principal error for unknown handle")
+	}
+	fe, ok := perr.(*FedProtoError)
+	if !ok || fe.HTTPStatus != http.StatusBadRequest || fe.Code != "invalid_principal" {
+		t.Fatalf("expected 400 invalid_principal, got %T: %+v", perr, perr)
+	}
+}

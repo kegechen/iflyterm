@@ -1086,12 +1086,13 @@ func formatSessionRefForWire(raw string) string {
 	return "alias:" + s
 }
 
-// prepareAndValidateExposureGrant enforces P1-2 before persisting an exposure grant:
+// prepareAndValidateExposureGrant enforces P1-2 & M3-FIX principal normalization before persisting an exposure grant:
 //   - Requires target active session to exist on this host (when exec is wired)
 //   - Determines CLIProvider authoritatively from live tab (never trusts client-supplied provider)
 //   - Verifies hard-hook CLI (agy/claude) actually has enabled iFlyTerm PreToolUse hook installed
 //   - Requires non-empty AllowedRoots (auto-derived from tab.Cwd when omitted)
-func prepareAndValidateExposureGrant(exec *ExistingTabExecutor, grant *FedExposureGrant) error {
+//   - Normalizes AllowedPrincipals (@handle / handle / raw 64-hex -> "host:<64-lower-hex>") and fails closed on unknown principals
+func prepareAndValidateExposureGrant(store *FedStore, exec *ExistingTabExecutor, grant *FedExposureGrant) error {
 	if grant == nil || strings.TrimSpace(grant.SessionKey) == "" {
 		return &FedProtoError{HTTPStatus: http.StatusBadRequest, Code: FedErrBadRequest, Message: "缺少目标会话标识 session_key"}
 	}
@@ -1120,6 +1121,53 @@ func prepareAndValidateExposureGrant(exec *ExistingTabExecutor, grant *FedExposu
 	}
 	if len(grant.AllowedRoots) == 0 {
 		return &FedProtoError{HTTPStatus: http.StatusBadRequest, Code: "invalid_allowed_roots", Message: "必须明确指定非空工作区目录围栏 allowed_roots"}
+	}
+	if len(grant.AllowedPrincipals) > 0 {
+		seen := make(map[string]bool, len(grant.AllowedPrincipals))
+		normalized := make([]string, 0, len(grant.AllowedPrincipals))
+		for _, raw := range grant.AllowedPrincipals {
+			item := strings.TrimSpace(raw)
+			if item == "" {
+				continue
+			}
+			low := strings.ToLower(item)
+			var canon string
+			switch {
+			case strings.HasPrefix(low, "host:") && relayproto.IsLowerHex(strings.TrimPrefix(low, "host:"), 64):
+				canon = low
+			case relayproto.IsLowerHex(low, 64):
+				canon = "host:" + low
+			default:
+				if store == nil {
+					return &FedProtoError{
+						HTTPStatus: http.StatusBadRequest,
+						Code:       "invalid_principal",
+						Message:    fmt.Sprintf("无效的授权主体 %q：必须为 host:<64位指纹> 或已配对主机别名", item),
+					}
+				}
+				h, err := store.ResolveHost(item)
+				if err != nil || h == nil || !relayproto.IsLowerHex(h.HostFP, 64) {
+					return &FedProtoError{
+						HTTPStatus: http.StatusBadRequest,
+						Code:       "invalid_principal",
+						Message:    fmt.Sprintf("无效的授权主体 %q：未找到对应已配对主机", item),
+					}
+				}
+				canon = "host:" + strings.ToLower(h.HostFP)
+			}
+			if !seen[canon] {
+				seen[canon] = true
+				normalized = append(normalized, canon)
+			}
+		}
+		if len(normalized) == 0 {
+			return &FedProtoError{
+				HTTPStatus: http.StatusBadRequest,
+				Code:       "invalid_principal",
+				Message:    "指定的授权主机列表无效，请重新选择已配对主机",
+			}
+		}
+		grant.AllowedPrincipals = normalized
 	}
 	return nil
 }
@@ -1309,7 +1357,7 @@ func registerFedControlRoutes(
 				writeFedJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "code": FedErrBadRequest, "message": "无效暴露策略 JSON"})
 				return
 			}
-			if perr := prepareAndValidateExposureGrant(exec, &grant); perr != nil {
+			if perr := prepareAndValidateExposureGrant(fedMgr.Store(), exec, &grant); perr != nil {
 				status := http.StatusBadRequest
 				code := FedErrBadRequest
 				msg := perr.Error()
@@ -1905,7 +1953,7 @@ func registerFedAdminRoutes(mux *http.ServeMux, auth func(http.HandlerFunc) http
 				writeAdminJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid json"})
 				return
 			}
-			if perr := prepareAndValidateExposureGrant(exec, &grant); perr != nil {
+			if perr := prepareAndValidateExposureGrant(fedMgr.Store(), exec, &grant); perr != nil {
 				status := http.StatusBadRequest
 				code := FedErrBadRequest
 				msg := perr.Error()

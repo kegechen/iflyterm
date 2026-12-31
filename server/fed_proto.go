@@ -400,7 +400,9 @@ type FedHelloResponse struct {
 type FedHostStatusView struct {
 	Handle               string `json:"handle"`
 	NodeID               string `json:"node_id"`
+	HostFP               string `json:"host_fp"`
 	HostFPShort          string `json:"host_fp_short"`
+	PrincipalID          string `json:"principal_id"`
 	HostLabel            string `json:"host_label"`
 	OS                   string `json:"os,omitempty"`
 	Reachable            string `json:"reachable"` // "online" | "offline" | "circuit_open"

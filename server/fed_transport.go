@@ -905,7 +905,9 @@ func (m *FedManager) HostStatusViews(onlineNodes map[string]bool) []FedHostStatu
 		out = append(out, FedHostStatusView{
 			Handle:             h.Handle,
 			NodeID:             h.NodeID,
+			HostFP:             h.HostFP,
 			HostFPShort:        fpShort,
+			PrincipalID:        "host:" + h.HostFP,
 			HostLabel:          h.HostLabel,
 			OS:                 h.OS,
 			Reachable:          reachable,
