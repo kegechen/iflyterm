@@ -25,11 +25,15 @@ const (
 
 // ServerQueuedPrompt represents a queued follow-up prompt stored persistently on the host PC.
 type ServerQueuedPrompt struct {
-	ID           string   `json:"id"`
-	Text         string   `json:"text"`
-	CreatedAt    int64    `json:"created_at"` // Unix milliseconds
-	ReadOnlyLock bool     `json:"read_only_lock,omitempty"`
-	AllowedRoots []string `json:"allowed_roots,omitempty"`
+	ID             string              `json:"id"`
+	Text           string              `json:"text"`
+	CreatedAt      int64               `json:"created_at"` // Unix milliseconds
+	ReadOnlyLock   bool                `json:"read_only_lock,omitempty"`
+	AllowedRoots   []string            `json:"allowed_roots,omitempty"`
+	PeerQueued     bool                `json:"peer_queued,omitempty"`
+	PeerSourceConv string              `json:"peer_source_conv,omitempty"`
+	PeerEnvelope   *PeerEnvelope       `json:"peer_envelope,omitempty"`
+	PeerFedTurn    *FedActiveTurnState `json:"peer_fed_turn,omitempty"`
 }
 
 // QueueStatusItem describes either the currently executing prompt or a pending queued prompt
@@ -300,6 +304,44 @@ func (s *agyQueueStore) migratePidToConvLocked(convID string, wtPID uint32) {
 	s.persistLocked()
 }
 
+// HasPendingOrRecentDispatch reports whether the target session currently has pending queued items,
+// an active in-flight dispatch, or is still inside the post-dispatch cooldown window.
+// Used by same-host peer busy detection so newly arriving non-steer peer messages preserve FIFO
+// ordering behind queued items and never collide with a just-dispatched PTY write.
+func (s *agyQueueStore) HasPendingOrRecentDispatch(convID string, wtPID uint32) bool {
+	if s == nil {
+		return false
+	}
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if wtPID != 0 && s.inFlightPID[wtPID] > 0 {
+		return true
+	}
+	checkKey := func(k string) bool {
+		if k == "" {
+			return false
+		}
+		if len(s.queues[k]) > 0 {
+			return true
+		}
+		if s.inFlight[k] > 0 {
+			return true
+		}
+		if tr, ok := s.dispatch[k]; ok && !tr.at.IsZero() && now.Sub(tr.at) < queueDispatchCooldown {
+			return true
+		}
+		return false
+	}
+	if isValidConvID(convID) && checkKey("conv:"+strings.TrimSpace(convID)) {
+		return true
+	}
+	if wtPID != 0 && checkKey("pid:"+strconv.FormatUint(uint64(wtPID), 10)) {
+		return true
+	}
+	return false
+}
+
 // CountReadOnly returns the number of pending queued prompts purely from RAM (zero mutation / zero disk I/O).
 func (s *agyQueueStore) CountReadOnly(convID string, wtPID uint32) int {
 	if s == nil {
@@ -455,6 +497,85 @@ func (s *agyQueueStore) EnqueueWithOptions(convID string, wtPID uint32, text, cl
 	out := make([]ServerQueuedPrompt, len(cur))
 	copy(out, cur)
 	return item, out, nil
+}
+
+// EnqueuePeerMessage queues a same-host peer collaboration prompt when the target main session
+// is currently busy (MainRunState != idle, auth prompt, pending question, or launching).
+// Returns (item, position1Based, duplicateReqInQueue, err).
+func (s *agyQueueStore) EnqueuePeerMessage(
+	convID string,
+	wtPID uint32,
+	text string,
+	sourceConv string,
+	env *PeerEnvelope,
+	fedTurn *FedActiveTurnState,
+) (ServerQueuedPrompt, int, bool, error) {
+	cleaned := strings.TrimRight(sanitizeBracketedPaste(text), "\n")
+	if strings.TrimSpace(cleaned) == "" {
+		return ServerQueuedPrompt{}, 0, false, errors.New("消息内容为空")
+	}
+	if len(cleaned) > maxQueueItemTextBytes {
+		return ServerQueuedPrompt{}, 0, false, errors.New("消息内容超过最大长度限制")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.migratePidToConvLocked(convID, wtPID)
+	key := queueSessionKey(convID, wtPID)
+	if key == "" {
+		return ServerQueuedPrompt{}, 0, false, errors.New("缺少有效的 conversation_id 或 pid")
+	}
+
+	id := ""
+	if env != nil && strings.TrimSpace(env.MsgID) != "" {
+		id = "peer:" + strings.TrimSpace(env.MsgID)
+	}
+	if id == "" || len(id) > 80 {
+		id = "peer:" + randomHexToken(8)
+	}
+
+	cur := s.queues[key]
+	for idx, it := range cur {
+		if it.ID == id {
+			return it, idx + 1, false, nil
+		}
+		if env != nil && env.ReqID != "" && env.Kind == "req" &&
+			it.PeerEnvelope != nil && it.PeerEnvelope.ReqID == env.ReqID && it.PeerEnvelope.Kind == "req" {
+			return ServerQueuedPrompt{}, 0, true, nil
+		}
+	}
+	if len(cur) >= maxQueueItemsPerSession {
+		return ServerQueuedPrompt{}, 0, false, fmt.Errorf("待发送队列已满（最多 %d 条）", maxQueueItemsPerSession)
+	}
+
+	var envCopy *PeerEnvelope
+	if env != nil {
+		cp := *env
+		envCopy = &cp
+	}
+	var fedCopy *FedActiveTurnState
+	if fedTurn != nil {
+		cp := *fedTurn
+		cp.AllowedRoots = append([]string(nil), fedTurn.AllowedRoots...)
+		cp.VisitedChain = append([]string(nil), fedTurn.VisitedChain...)
+		fedCopy = &cp
+	}
+	item := ServerQueuedPrompt{
+		ID:             id,
+		Text:           cleaned,
+		CreatedAt:      time.Now().UnixMilli(),
+		PeerQueued:     true,
+		PeerSourceConv: strings.TrimSpace(sourceConv),
+		PeerEnvelope:   envCopy,
+		PeerFedTurn:    fedCopy,
+	}
+	cur = append(cur, item)
+	s.queues[key] = cur
+	s.rev++
+	s.persistLocked()
+	s.poke()
+
+	return item, len(cur), false, nil
 }
 
 func (s *agyQueueStore) Update(convID string, wtPID uint32, id, text string) ([]ServerQueuedPrompt, error) {
@@ -991,8 +1112,29 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 			rt, rs, wt = mgr.telemetry.getActivityCountsWithTimers(cid)
 		}
 		sv := mgr.resolveUnifiedSessionStateWithSize(cid, bpid, transcriptState, transcriptReason, stateSeq, transcriptSize, hookRun, hookReason, liveTitle, rt, rs, wt)
-		// Only auto-drain when genuinely idle; never send during running / needs_review / error / waiting.
-		if sv.State != stateIdle {
+		s.mu.Lock()
+		headIsPeerQueued := len(s.queues[key]) > 0 && s.queues[key][0].PeerQueued
+		headNeedsReadOnlyLock := len(s.queues[key]) > 0 && s.queues[key][0].ReadOnlyLock
+		s.mu.Unlock()
+
+		// For normal user/voice queued prompts, wait until the whole session (including subagents) is idle.
+		// For same-host peer queued prompts, drain as soon as the main session itself is genuinely idle
+		// (or merely timer-waiting) even if background subagents/timers are still running — unless an active
+		// voice read-only lock is still protecting those background subagents/tasks.
+		if headIsPeerQueued {
+			mainSt := sv.MainState
+			if mainSt == "" {
+				mainSt = sv.State
+			}
+			if mainSt != stateIdle && mainSt != stateWaiting {
+				continue
+			}
+			if (rs > 0 || rt > 0) && bpid != 0 {
+				if roTurn, _ := ReadVoiceReadOnlyTurn(bpid); roTurn != nil {
+					continue
+				}
+			}
+		} else if sv.State != stateIdle {
 			continue
 		}
 		// Blank tab / not-yet-written transcript: also respect queueDispatchGrace to avoid double-sending.
@@ -1009,9 +1151,6 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 		// Phase 3 hard read-only lock gate (performed OUTSIDE s.mu to prevent lock-order inversion
 		// with fedTurnStateMu / OS store lock): ReadOnlyLock items require COMPLETE idleness
 		// (main_run_state=="idle" && running_subagents==0 && running_bg_tasks==0 && no active fed-turn).
-		s.mu.Lock()
-		headNeedsReadOnlyLock := len(s.queues[key]) > 0 && s.queues[key][0].ReadOnlyLock
-		s.mu.Unlock()
 		if headNeedsReadOnlyLock {
 			if sv.MainState != stateIdle || rs != 0 || rt != 0 || isActiveFedTurnPresent(bpid) {
 				continue
@@ -1040,6 +1179,11 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 			s.mu.Unlock()
 			continue
 		}
+		// If head switched from PeerQueued to a normal prompt while only MainState (not overall State) was idle, defer.
+		if !cur[0].PeerQueued && headIsPeerQueued && sv.State != stateIdle {
+			s.mu.Unlock()
+			continue
+		}
 		head := cur[0]
 		rest := cur[1:]
 		if len(rest) == 0 {
@@ -1061,35 +1205,78 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 		s.persistLocked()
 		s.mu.Unlock()
 
+		releaseInFlightLocked := func() {
+			if s.inFlight[key] <= 1 {
+				delete(s.inFlight, key)
+			} else {
+				s.inFlight[key]--
+			}
+			if bpid != 0 {
+				if s.inFlightPID[bpid] <= 1 {
+					delete(s.inFlightPID, bpid)
+				} else {
+					s.inFlightPID[bpid]--
+				}
+			}
+		}
+
 		var sendErr error
 		lockWritten := false
+		fedTurnWritten := false
+		peerDroppedOnDrain := false
+		peerRequeueOnDrain := false
+		var peerResv *peerReservation
+		peerCommitted := false
 		func() {
 			defer func() {
-				s.mu.Lock()
-				if s.inFlight[key] <= 1 {
-					delete(s.inFlight, key)
-				} else {
-					s.inFlight[key]--
+				if !peerCommitted && peerResv != nil && mgr.peerState != nil {
+					mgr.peerState.Rollback(peerResv)
 				}
-				if bpid != 0 {
-					if s.inFlightPID[bpid] <= 1 {
-						delete(s.inFlightPID, bpid)
-					} else {
-						s.inFlightPID[bpid]--
-					}
-				}
-				s.mu.Unlock()
 			}()
+
+			// Re-evaluate peer envelope right before PTY write: if a subagent already completed
+			// (DONE/CLOSED) this req_id or TTL expired while queued, drop silently without waking main.
+			// Transient in_flight_duplicate (another frame for the same req_id is mid-write) MUST NOT
+			// drop the item — restore to front with a short backoff instead.
+			if head.PeerEnvelope != nil && mgr.peerState != nil {
+				var dec PeerGateDecision
+				peerResv, dec = mgr.peerState.EvaluateAndReserve(head.PeerEnvelope, cid, bpid, head.PeerSourceConv)
+				if !dec.Allow {
+					if dec.DropReason == "in_flight_duplicate" {
+						peerRequeueOnDrain = true
+					} else {
+						peerDroppedOnDrain = true
+					}
+					return
+				}
+			}
+
 			if prov, rawID := splitConvID(cid); prov == providerAStudio && mgr.astudio != nil {
 				sendText := appendSessionAliasMappingHint(head.Text, resolveActiveAliasTargetsFn(mgr, getCachedTitle))
 				sendText, roleCompatRev := maybePrependSendCompatRole(mgr.roles, providerAStudio, cid, bpid, sendText)
+				sendText = maybeAppendAStudioPeerReplyHint(sendText, head.PeerSourceConv, head.PeerEnvelope)
 				sendCtx, sendCancel := context.WithTimeout(context.Background(), 30*time.Second)
 				_, sendErr = mgr.astudio.SendMessage(sendCtx, rawID, "", sendText)
 				sendCancel()
-				if sendErr == nil && roleCompatRev > 0 && mgr.roles != nil {
-					mgr.roles.MarkSendCompatInjected(cid, bpid, roleCompatRev)
+				if sendErr == nil {
+					if roleCompatRev > 0 && mgr.roles != nil {
+						mgr.roles.MarkSendCompatInjected(cid, bpid, roleCompatRev)
+					}
+					if peerResv != nil && mgr.peerState != nil {
+						mgr.peerState.Commit(peerResv)
+						peerCommitted = true
+					}
 				}
 			} else {
+				if head.PeerFedTurn != nil {
+					ft := *head.PeerFedTurn
+					ft.WTPID = bpid
+					if werr := WriteActiveFedTurn(ft); werr != nil {
+						sendErr = werr
+						return
+					}
+					fedTurnWritten = true
+				}
 				if head.ReadOnlyLock {
 					roots := cleanVoiceAllowedRoots(head.AllowedRoots)
 					if len(roots) == 0 && mgr.sessionMeta != nil {
@@ -1115,13 +1302,67 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 					_ = ClearVoiceReadOnlyTurn(bpid)
 				}
 				mgr.recordTabInput(bpid)
+				targetProv := mgr.resolveProviderForTarget(cid, bpid)
 				sendText := appendSessionAliasMappingHint(head.Text, resolveActiveAliasTargetsFn(mgr, getCachedTitle))
+				sendText, roleCompatRev := maybePrependSendCompatRole(mgr.roles, targetProv, cid, bpid, sendText)
 				sendErr = queueSendPromptFn(bpid, sendText, false)
+				deliveredOrUncertain := sendErr == nil || errors.Is(sendErr, ErrBrokerAckTimeout)
+				if deliveredOrUncertain && roleCompatRev > 0 && mgr.roles != nil {
+					mgr.roles.MarkSendCompatInjected(cid, bpid, roleCompatRev)
+				}
+				if deliveredOrUncertain && peerResv != nil && mgr.peerState != nil {
+					mgr.peerState.Commit(peerResv)
+					peerCommitted = true
+				}
 				if sendErr != nil && lockWritten && !errors.Is(sendErr, ErrBrokerAckTimeout) {
 					_ = ClearVoiceReadOnlyTurn(bpid)
 				}
+				if sendErr != nil && fedTurnWritten && !errors.Is(sendErr, ErrBrokerAckTimeout) {
+					_ = ClearActiveFedTurn(bpid)
+				}
 			}
 		}()
+
+		if peerRequeueOnDrain {
+			s.mu.Lock()
+			existing := s.queues[key]
+			dup := false
+			for _, it := range existing {
+				if it.ID == head.ID {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				again := make([]ServerQueuedPrompt, 0, len(existing)+1)
+				again = append(again, head)
+				again = append(again, existing...)
+				if len(again) > maxQueueItemsPerSession {
+					again = again[:maxQueueItemsPerSession]
+				}
+				s.queues[key] = again
+			}
+			s.dispatch[key] = queueDispatchTracker{
+				at:         curTr.at,
+				totalItems: curTr.totalItems,
+				backoffEnd: time.Now().Add(300 * time.Millisecond),
+			}
+			s.rev++
+			s.persistLocked()
+			releaseInFlightLocked()
+			s.mu.Unlock()
+			mgr.notify()
+			continue
+		}
+
+		if peerDroppedOnDrain {
+			s.mu.Lock()
+			releaseInFlightLocked()
+			s.mu.Unlock()
+			s.poke()
+			mgr.notify()
+			continue
+		}
 
 		if sendErr != nil {
 			s.mu.Lock()
@@ -1160,6 +1401,7 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 				s.rev++
 				s.persistLocked()
 			}
+			releaseInFlightLocked()
 			s.mu.Unlock()
 			mgr.notify()
 			continue
@@ -1170,7 +1412,7 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 			s.ClearActivePrompt(cid, bpid)
 		} else {
 			if mgr.teams != nil && isValidConvID(cid) {
-				mgr.teams.IngestPromptSignals(cid, "", head.Text, mgr.activeTabsSnapshotForTeam(), time.Now())
+				mgr.teams.IngestPromptSignals(cid, head.PeerSourceConv, head.Text, mgr.activeTabsSnapshotForTeam(), time.Now())
 			}
 			s.RecordActivePrompt(cid, bpid, head.ID, head.Text, head.CreatedAt, "queue")
 		}
@@ -1179,6 +1421,7 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 			at:         time.Now(),
 			totalItems: curTotalItems,
 		}
+		releaseInFlightLocked()
 		s.mu.Unlock()
 		dispatched++
 		mgr.notify()
@@ -1187,9 +1430,15 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 }
 
 func (s *agyQueueStore) StartDrainLoop(ctx context.Context, mgr *agyManager, getCachedTitle func(uint32) string) {
+	if ctx.Err() != nil {
+		return
+	}
 	notifyCh, unsub := mgr.subscribe()
 	go func() {
 		defer unsub()
+		if ctx.Err() != nil {
+			return
+		}
 		ticker := time.NewTicker(1200 * time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -1397,23 +1646,75 @@ func registerAgyQueueRoutes(mux *http.ServeMux, mgr *agyManager, queues *agyQueu
 						totalItems = len(parsed.items)
 					}
 				}
+				var peerResv *peerReservation
+				peerCommitted := false
+				if found && removed.PeerEnvelope != nil && mgr.peerState != nil {
+					var dec PeerGateDecision
+					peerResv, dec = mgr.peerState.EvaluateAndReserve(removed.PeerEnvelope, cid, bpid, removed.PeerSourceConv)
+					if !dec.Allow {
+						if dec.DropReason == "in_flight_duplicate" {
+							queues.ReinsertFront(cid, bpid, removed)
+							http.Error(w, "同 req_id 正在发送中，请稍后重试", http.StatusConflict)
+							return
+						}
+						mgr.notify()
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"ok":              true,
+							"dropped":         true,
+							"drop_reason":     dec.DropReason,
+							"conversation_id": cid,
+							"bound_pid":       bpid,
+							"queued_prompts":  remaining,
+						})
+						return
+					}
+				}
+				defer func() {
+					if !peerCommitted && peerResv != nil && mgr.peerState != nil {
+						mgr.peerState.Rollback(peerResv)
+					}
+				}()
 				var sendErr error
+				var roleCompatRev uint64
+				fedTurnWritten := false
 				if prov, rawID := splitConvID(cid); prov == providerAStudio && mgr.astudio != nil {
 					sendText := appendSessionAliasMappingHint(promptText, resolveActiveAliasTargetsFn(mgr, getCachedTitle))
-					sendText, roleCompatRev := maybePrependSendCompatRole(mgr.roles, providerAStudio, cid, bpid, sendText)
+					sendText, roleCompatRev = maybePrependSendCompatRole(mgr.roles, providerAStudio, cid, bpid, sendText)
 					_, sendErr = mgr.astudio.SendMessage(r.Context(), rawID, "", sendText)
 					if sendErr == nil && roleCompatRev > 0 && mgr.roles != nil {
 						mgr.roles.MarkSendCompatInjected(cid, bpid, roleCompatRev)
 					}
 				} else {
+					if found && removed.PeerFedTurn != nil {
+						ft := *removed.PeerFedTurn
+						ft.WTPID = bpid
+						if werr := WriteActiveFedTurn(ft); werr != nil {
+							queues.ReinsertFront(cid, bpid, removed)
+							http.Error(w, werr.Error(), http.StatusInternalServerError)
+							return
+						}
+						fedTurnWritten = true
+					}
 					// Human steer_now takeover (closure point #4): clear any active voice read-only lock before sending.
 					_ = ClearVoiceReadOnlyTurn(bpid)
 					mgr.recordTabInput(bpid)
+					targetProv := mgr.resolveProviderForTarget(cid, bpid)
 					sendText := appendSessionAliasMappingHint(promptText, resolveActiveAliasTargetsFn(mgr, getCachedTitle))
+					sendText, roleCompatRev = maybePrependSendCompatRole(mgr.roles, targetProv, cid, bpid, sendText)
 					sendErr = queueSendPromptFn(bpid, sendText, true)
+					if (sendErr == nil || errors.Is(sendErr, ErrBrokerAckTimeout)) && roleCompatRev > 0 && mgr.roles != nil {
+						mgr.roles.MarkSendCompatInjected(cid, bpid, roleCompatRev)
+					}
 				}
 				deliveredOrUncertain = sendErr == nil || errors.Is(sendErr, ErrBrokerAckTimeout)
+				if deliveredOrUncertain && peerResv != nil && mgr.peerState != nil {
+					mgr.peerState.Commit(peerResv)
+					peerCommitted = true
+				}
 				if sendErr != nil {
+					if fedTurnWritten && !errors.Is(sendErr, ErrBrokerAckTimeout) {
+						_ = ClearActiveFedTurn(bpid)
+					}
 					if found && !errors.Is(sendErr, ErrBrokerAckTimeout) {
 						queues.ReinsertFront(cid, bpid, removed)
 					}
@@ -1425,7 +1726,7 @@ func registerAgyQueueRoutes(mux *http.ServeMux, mgr *agyManager, queues *agyQueu
 					queues.ClearActivePrompt(cid, bpid)
 				} else {
 					if mgr.teams != nil && isValidConvID(cid) {
-						mgr.teams.IngestPromptSignals(cid, "", promptText, mgr.activeTabsSnapshotForTeam(), time.Now())
+						mgr.teams.IngestPromptSignals(cid, removed.PeerSourceConv, promptText, mgr.activeTabsSnapshotForTeam(), time.Now())
 					}
 					subAt := removed.CreatedAt
 					if subAt <= 0 {

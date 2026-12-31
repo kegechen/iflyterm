@@ -967,19 +967,19 @@ func (e *ExistingTabExecutor) ListExposedSessions(_ context.Context, principal F
 
 // --- Local Peer Send Causal Guard & Hop Propagation (P0-5) ---
 
-// enforceLocalPeerFedCausalGuard blocks local peer sends from a read_only active_fed_turn
-// and propagates incremented hop_count + guard tier/roots when a controlled_task session
-// forwards a message to another local session (prevents hop_count laundering).
-func enforceLocalPeerFedCausalGuard(sourceWTPID, targetWTPID uint32, selfNodeID, sourceConvID string) error {
+// prepareLocalPeerFedCausalTurn validates local peer sends from an active_fed_turn (blocking
+// read_only forwards and hop_count overflow) and builds the propagated FedActiveTurnState
+// WITHOUT persisting it yet so busy-queued or pre-check-dropped messages never pollute targetPID.
+func prepareLocalPeerFedCausalTurn(sourceWTPID, targetWTPID uint32, selfNodeID, sourceConvID string) (*FedActiveTurnState, error) {
 	if sourceWTPID == 0 || targetWTPID == 0 || sourceWTPID == targetWTPID {
-		return nil
+		return nil, nil
 	}
 	srcTurn, err := ReadActiveFedTurn(sourceWTPID)
 	if err != nil || srcTurn == nil {
-		return nil
+		return nil, nil
 	}
 	if srcTurn.Tier == FedTierReadOnly {
-		return &FedProtoError{
+		return nil, &FedProtoError{
 			HTTPStatus: http.StatusForbidden,
 			Code:       FedErrTierDenied,
 			Message:    "当前会话处于跨机 read_only 受控轮次，禁止通过本地 peer send 转发给其他会话",
@@ -991,7 +991,7 @@ func enforceLocalPeerFedCausalGuard(sourceWTPID, targetWTPID uint32, selfNodeID,
 		maxH = fedDefaultMaxHops
 	}
 	if nextHop > maxH {
-		return &FedProtoError{
+		return nil, &FedProtoError{
 			HTTPStatus: http.StatusUnprocessableEntity,
 			Code:       FedErrHopLimitExceeded,
 			Message:    fmt.Sprintf("本地接力转发跨机跳数超限 (%d/%d)", nextHop, maxH),
@@ -1012,7 +1012,18 @@ func enforceLocalPeerFedCausalGuard(sourceWTPID, targetWTPID uint32, selfNodeID,
 	propagated.MaxHops = maxH
 	propagated.VisitedChain = chain
 	propagated.DoneSent = false
-	return WriteActiveFedTurn(propagated)
+	return &propagated, nil
+}
+
+// enforceLocalPeerFedCausalGuard blocks local peer sends from a read_only active_fed_turn
+// and propagates incremented hop_count + guard tier/roots when a controlled_task session
+// forwards a message to another local session (prevents hop_count laundering).
+func enforceLocalPeerFedCausalGuard(sourceWTPID, targetWTPID uint32, selfNodeID, sourceConvID string) error {
+	propagated, err := prepareLocalPeerFedCausalTurn(sourceWTPID, targetWTPID, selfNodeID, sourceConvID)
+	if err != nil || propagated == nil {
+		return err
+	}
+	return WriteActiveFedTurn(*propagated)
 }
 
 // --- Tab Decoration Helper (R2 + §7.4) ---

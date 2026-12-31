@@ -24,6 +24,8 @@ const (
 	peerMaxTrackedReqs   = 512
 	peerMaxSeenMsgIDs    = 2048
 	peerMaxIDFieldLen    = 64
+	peerDefaultMaxHops   = 3
+	peerMaxAllowedHops   = 8
 	peerStateStateOpen   = "OPEN"
 	peerStateStateAcked  = "ACKED"
 	peerStateStateDone   = "DONE"
@@ -34,57 +36,73 @@ var (
 	peerValidReqIDRe = regexp.MustCompile(`^[A-Z0-9][A-Z0-9_-]{1,63}$`)
 	peerValidMsgIDRe = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,64}$`)
 	// Anchored at the start of the remaining first-line prefix; supports optional `@HH:MM` timestamp inside brackets.
-	peerLeadingTagRe = regexp.MustCompile(`^(?i)\s*\[(?:(ACK|PING|DONE)\s+(REQ-[A-Za-z0-9][A-Za-z0-9_-]{1,59})|(REQ-[A-Za-z0-9][A-Za-z0-9_-]{1,59}))(?:\s+@[^\]\r\n]+)?\]`)
+	peerLeadingTagRe = regexp.MustCompile(`^(?i)\s*\[(?:(ACK|PING|PROGRESS|DONE)\s+(REQ-[A-Za-z0-9][A-Za-z0-9_-]{1,59})|(REQ-[A-Za-z0-9][A-Za-z0-9_-]{1,59}))(?:\s+@[^\]\r\n]+)?\]`)
 )
 
 // PeerEnvelope carries optional structured collaboration metadata for idempotent,
-// TTL-bounded, state-machine-gated inter-session messaging.
+// TTL-bounded, hop-guarded, state-machine-gated inter-session messaging.
 type PeerEnvelope struct {
-	MsgID       string `json:"msg_id,omitempty"`
-	ReqID       string `json:"req_id,omitempty"`
-	Kind        string `json:"kind,omitempty"` // "req" | "ack" | "ping" | "done" | "note"
-	CreatedAtMs int64  `json:"created_at_ms,omitempty"`
-	TTLSec      int    `json:"ttl_sec,omitempty"`
-	Seq         uint64 `json:"seq,omitempty"`
+	MsgID         string `json:"msg_id,omitempty"`
+	ReqID         string `json:"req_id,omitempty"`
+	Kind          string `json:"kind,omitempty"` // "req" | "ack" | "ping" | "progress" | "done" | "note"
+	CreatedAtMs   int64  `json:"created_at_ms,omitempty"`
+	TTLSec        int    `json:"ttl_sec,omitempty"`
+	Seq           uint64 `json:"seq,omitempty"`
+	HopCount      int    `json:"hop_count,omitempty"`
+	MaxHops       int    `json:"max_hops,omitempty"`
+	ViaSubagent   bool   `json:"via_subagent,omitempty"`
+	SourceAgentID string `json:"source_agent_id,omitempty"`
 }
 
 // PeerReqRecord tracks the durable lifecycle state of one cross-session request ID.
 type PeerReqRecord struct {
-	ReqID       string `json:"req_id"`
-	State       string `json:"state"` // "OPEN" | "ACKED" | "DONE" | "CLOSED"
-	LastKind    string `json:"last_kind,omitempty"`
-	LastMsgID   string `json:"last_msg_id,omitempty"`
-	Seq         uint64 `json:"seq"`
-	SourceConv  string `json:"source_conversation_id,omitempty"`
-	TargetConv  string `json:"target_conversation_id,omitempty"`
-	TargetPID   uint32 `json:"target_pid,omitempty"`
-	CreatedAtMs int64  `json:"created_at_ms"`
-	UpdatedAtMs int64  `json:"updated_at_ms"`
-	LastPingMs  int64  `json:"last_ping_ms,omitempty"`
+	ReqID         string `json:"req_id"`
+	State         string `json:"state"` // "OPEN" | "ACKED" | "DONE" | "CLOSED"
+	LastKind      string `json:"last_kind,omitempty"`
+	LastMsgID     string `json:"last_msg_id,omitempty"`
+	Seq           uint64 `json:"seq"`
+	SourceConv    string `json:"source_conversation_id,omitempty"`
+	TargetConv    string `json:"target_conversation_id,omitempty"`
+	TargetPID     uint32 `json:"target_pid,omitempty"`
+	HopCount      int    `json:"hop_count,omitempty"`
+	MaxHops       int    `json:"max_hops,omitempty"`
+	ViaSubagent   bool   `json:"via_subagent,omitempty"`
+	SourceAgentID string `json:"source_agent_id,omitempty"`
+	CreatedAtMs   int64  `json:"created_at_ms"`
+	UpdatedAtMs   int64  `json:"updated_at_ms"`
+	LastPingMs    int64  `json:"last_ping_ms,omitempty"`
 }
 
 // PeerGateDecision describes whether an inbound peer message should be delivered to the target PTY.
 type PeerGateDecision struct {
-	Allow      bool   `json:"allow"`
-	Dropped    bool   `json:"dropped"`
-	DropReason string `json:"drop_reason,omitempty"`
-	ReqID      string `json:"req_id,omitempty"`
-	State      string `json:"state,omitempty"`
-	Seq        uint64 `json:"seq,omitempty"`
+	Allow         bool   `json:"allow"`
+	Dropped       bool   `json:"dropped"`
+	DropReason    string `json:"drop_reason,omitempty"`
+	ReqID         string `json:"req_id,omitempty"`
+	State         string `json:"state,omitempty"`
+	Seq           uint64 `json:"seq,omitempty"`
+	HopCount      int    `json:"hop_count,omitempty"`
+	MaxHops       int    `json:"max_hops,omitempty"`
+	ViaSubagent   bool   `json:"via_subagent,omitempty"`
+	SourceAgentID string `json:"source_agent_id,omitempty"`
 }
 
 type peerReservation struct {
-	msgID      string
-	reqID      string
-	kind       string
-	nextState  string
-	nextSeq    uint64
-	isPing     bool
-	sourceConv string
-	targetConv string
-	targetPID  uint32
-	nowMs      int64
-	finalized  bool
+	msgID         string
+	reqID         string
+	kind          string
+	nextState     string
+	nextSeq       uint64
+	isPing        bool
+	hopCount      int
+	maxHops       int
+	viaSubagent   bool
+	sourceAgentID string
+	sourceConv    string
+	targetConv    string
+	targetPID     uint32
+	nowMs         int64
+	finalized     bool
 }
 
 type peerCollabDiskState struct {
@@ -257,7 +275,7 @@ func peerKindPrecedence(kind string) int {
 	switch kind {
 	case "req":
 		return 1
-	case "ping":
+	case "ping", "progress":
 		return 2
 	case "ack":
 		return 3
@@ -330,6 +348,7 @@ func normalizeAndValidatePeerEnvelope(explicit *PeerEnvelope, text string, nowMs
 	env.MsgID = strings.TrimSpace(env.MsgID)
 	env.ReqID = strings.ToUpper(strings.TrimSpace(env.ReqID))
 	env.Kind = strings.ToLower(strings.TrimSpace(env.Kind))
+	env.SourceAgentID = strings.TrimSpace(env.SourceAgentID)
 
 	if env.MsgID != "" {
 		if len(env.MsgID) > peerMaxIDFieldLen || !peerValidMsgIDRe.MatchString(env.MsgID) {
@@ -341,8 +360,13 @@ func normalizeAndValidatePeerEnvelope(explicit *PeerEnvelope, text string, nowMs
 			return nil, errors.New("invalid envelope req_id")
 		}
 	}
+	if env.SourceAgentID != "" {
+		if len(env.SourceAgentID) > peerMaxIDFieldLen || !peerValidMsgIDRe.MatchString(env.SourceAgentID) {
+			return nil, errors.New("invalid envelope source_agent_id")
+		}
+	}
 	switch env.Kind {
-	case "", "req", "ack", "ping", "done", "note":
+	case "", "req", "ack", "ping", "progress", "done", "note":
 	default:
 		return nil, fmt.Errorf("invalid envelope kind: %s", env.Kind)
 	}
@@ -351,6 +375,12 @@ func normalizeAndValidatePeerEnvelope(explicit *PeerEnvelope, text string, nowMs
 	}
 	if env.CreatedAtMs < 0 {
 		return nil, errors.New("invalid envelope created_at_ms")
+	}
+	if env.HopCount < 0 {
+		return nil, errors.New("invalid envelope hop_count")
+	}
+	if env.MaxHops < 0 || env.MaxHops > peerMaxAllowedHops {
+		return nil, fmt.Errorf("invalid envelope max_hops (allowed 0..%d)", peerMaxAllowedHops)
 	}
 
 	// If caller supplied an envelope carrying msg_id/created_at_ms without explicit req_id/kind,
@@ -382,14 +412,42 @@ func normalizeAndValidatePeerEnvelope(explicit *PeerEnvelope, text string, nowMs
 		env.TTLSec = peerMaxTTLSec
 	}
 
-	if env.MsgID == "" && env.ReqID == "" {
+	if env.MsgID == "" && env.ReqID == "" && env.HopCount == 0 && env.MaxHops == 0 && !env.ViaSubagent && env.SourceAgentID == "" {
 		return nil, nil
 	}
 	return &env, nil
 }
 
-// EvaluateAndReserve checks msg_id idempotency, TTL freshness, and req_id state-machine
-// legality, reserving in-flight ownership without holding the lock across PTY writes.
+// ValidateForQueue performs a read-only pre-check before placing a peer message into the
+// persistent wait queue. It enforces msg_id dedup, TTL, hop_count limit, and req_id state
+// legality WITHOUT mutating seenMsgIDs, in-flight sets, or PeerReqRecord.State (so queued
+// delivery never preempts ACKED and never triggers duplicate_msg_id on drain).
+func (s *peerCollabStore) ValidateForQueue(env *PeerEnvelope) PeerGateDecision {
+	if s == nil || env == nil {
+		return PeerGateDecision{Allow: true}
+	}
+	nowMs := s.now().UnixMilli()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneLocked(nowMs)
+	_, dec := s.evaluateLocked(env, "", 0, "", nowMs, false)
+	if dec.Allow {
+		// Preserve current durable state in queue acknowledgement (never preempt ACKED/OPEN).
+		if env.ReqID != "" {
+			if rec := s.reqs[env.ReqID]; rec != nil {
+				dec.State = rec.State
+				dec.Seq = rec.Seq
+			} else {
+				dec.State = ""
+				dec.Seq = 0
+			}
+		}
+	}
+	return dec
+}
+
+// EvaluateAndReserve checks msg_id idempotency, TTL freshness, hop_count loop guard, and req_id
+// state-machine legality, reserving in-flight ownership without holding the lock across PTY writes.
 func (s *peerCollabStore) EvaluateAndReserve(
 	env *PeerEnvelope,
 	targetConv string,
@@ -399,14 +457,22 @@ func (s *peerCollabStore) EvaluateAndReserve(
 	if s == nil || env == nil {
 		return nil, PeerGateDecision{Allow: true}
 	}
-	now := s.now()
-	nowMs := now.UnixMilli()
-
+	nowMs := s.now().UnixMilli()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pruneLocked(nowMs)
+	return s.evaluateLocked(env, targetConv, targetPID, sourceConv, nowMs, true)
+}
 
-	// 1. In-flight concurrency guard.
+func (s *peerCollabStore) evaluateLocked(
+	env *PeerEnvelope,
+	targetConv string,
+	targetPID uint32,
+	sourceConv string,
+	nowMs int64,
+	reserve bool,
+) (*peerReservation, PeerGateDecision) {
+	// 1. In-flight & seen msg_id concurrency guard.
 	if env.MsgID != "" {
 		if _, busy := s.inFlightMsgIDs[env.MsgID]; busy {
 			return nil, PeerGateDecision{Allow: false, Dropped: true, DropReason: "in_flight_duplicate", ReqID: env.ReqID}
@@ -468,17 +534,51 @@ func (s *peerCollabStore) EvaluateAndReserve(
 		}
 	}
 
-	resv := &peerReservation{
-		msgID:      env.MsgID,
-		reqID:      env.ReqID,
-		kind:       env.Kind,
-		sourceConv: strings.TrimSpace(sourceConv),
-		targetConv: strings.TrimSpace(targetConv),
-		targetPID:  targetPID,
-		nowMs:      nowMs,
+	// 3. Same-host hop_count loop circuit breaker (ONLY for causal kind="req", never blocking ack/progress/done/note/ping).
+	effHopCount := env.HopCount
+	effMaxHops := env.MaxHops
+	if env.Kind == "req" {
+		if effMaxHops <= 0 {
+			effMaxHops = peerDefaultMaxHops
+		}
+		if env.HopCount >= effMaxHops {
+			var curState string
+			var curSeq uint64
+			if rec := s.reqs[env.ReqID]; rec != nil {
+				curState = rec.State
+				curSeq = rec.Seq
+			}
+			return nil, PeerGateDecision{
+				Allow:         false,
+				Dropped:       true,
+				DropReason:    "hop_limit_exceeded",
+				ReqID:         env.ReqID,
+				State:         curState,
+				Seq:           curSeq,
+				HopCount:      env.HopCount,
+				MaxHops:       effMaxHops,
+				ViaSubagent:   env.ViaSubagent,
+				SourceAgentID: env.SourceAgentID,
+			}
+		}
+		effHopCount = env.HopCount + 1
 	}
 
-	// 3. State-machine gating for protocol kinds (note only participates in msg_id + TTL checks).
+	resv := &peerReservation{
+		msgID:         env.MsgID,
+		reqID:         env.ReqID,
+		kind:          env.Kind,
+		hopCount:      effHopCount,
+		maxHops:       effMaxHops,
+		viaSubagent:   env.ViaSubagent,
+		sourceAgentID: env.SourceAgentID,
+		sourceConv:    strings.TrimSpace(sourceConv),
+		targetConv:    strings.TrimSpace(targetConv),
+		targetPID:     targetPID,
+		nowMs:         nowMs,
+	}
+
+	// 4. State-machine gating for protocol kinds (note only participates in msg_id + TTL checks).
 	if env.ReqID != "" && env.Kind != "note" {
 		rec := s.reqs[env.ReqID]
 		curState := ""
@@ -489,12 +589,16 @@ func (s *peerCollabStore) EvaluateAndReserve(
 		}
 		drop := func(reason string) (*peerReservation, PeerGateDecision) {
 			return nil, PeerGateDecision{
-				Allow:      false,
-				Dropped:    true,
-				DropReason: reason,
-				ReqID:      env.ReqID,
-				State:      curState,
-				Seq:        curSeq,
+				Allow:         false,
+				Dropped:       true,
+				DropReason:    reason,
+				ReqID:         env.ReqID,
+				State:         curState,
+				Seq:           curSeq,
+				HopCount:      env.HopCount,
+				MaxHops:       effMaxHops,
+				ViaSubagent:   env.ViaSubagent,
+				SourceAgentID: env.SourceAgentID,
 			}
 		}
 
@@ -529,22 +633,38 @@ func (s *peerCollabStore) EvaluateAndReserve(
 				resv.nextState = curState
 			}
 			resv.isPing = true
+		case "progress":
+			// Non-terminal progress update: never promotes to DONE and never preempts ACKED.
+			if curState == "" {
+				resv.nextState = peerStateStateOpen
+			} else {
+				resv.nextState = curState
+			}
 		case "done":
 			resv.nextState = peerStateStateDone
 		}
 		resv.nextSeq = curSeq + 1
-		s.inFlightReqIDs[env.ReqID] = struct{}{}
+		if reserve {
+			s.inFlightReqIDs[env.ReqID] = struct{}{}
+		}
 	}
 
-	if env.MsgID != "" {
+	if reserve && env.MsgID != "" {
 		s.inFlightMsgIDs[env.MsgID] = struct{}{}
+	}
+	if !reserve {
+		resv = nil
 	}
 
 	return resv, PeerGateDecision{
-		Allow: true,
-		ReqID: resv.reqID,
-		State: resv.nextState,
-		Seq:   resv.nextSeq,
+		Allow:         true,
+		ReqID:         env.ReqID,
+		State:         func() string { if resv != nil { return resv.nextState }; return "" }(),
+		Seq:           func() uint64 { if resv != nil { return resv.nextSeq }; return 0 }(),
+		HopCount:      effHopCount,
+		MaxHops:       effMaxHops,
+		ViaSubagent:   env.ViaSubagent,
+		SourceAgentID: env.SourceAgentID,
 	}
 }
 
@@ -610,6 +730,20 @@ func (s *peerCollabStore) Commit(resv *peerReservation) {
 		}
 		if resv.targetPID != 0 {
 			rec.TargetPID = resv.targetPID
+		}
+		if resv.kind == "req" {
+			if resv.hopCount > rec.HopCount {
+				rec.HopCount = resv.hopCount
+			}
+			if resv.maxHops > 0 {
+				rec.MaxHops = resv.maxHops
+			}
+		}
+		if resv.viaSubagent {
+			rec.ViaSubagent = true
+		}
+		if resv.sourceAgentID != "" {
+			rec.SourceAgentID = resv.sourceAgentID
 		}
 		if resv.nowMs > rec.UpdatedAtMs {
 			rec.UpdatedAtMs = resv.nowMs

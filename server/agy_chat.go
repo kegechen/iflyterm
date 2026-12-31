@@ -8847,7 +8847,9 @@ func registerAgyChatRoutes(
 
 		// P0-3 & P0-5: Fail-Closed if an agent client (peer-cli/cli/mcp) omits source identity
 		// while any active_fed_turn exists on this host; block local peer send from read_only
-		// active_fed_turn, and propagate hop_count + guard tier/roots for controlled_task.
+		// active_fed_turn, and prepare hop_count + guard tier/roots for controlled_task without
+		// persisting to disk until actual PTY delivery (or queue drain).
+		var propFedTurn *FedActiveTurnState
 		if req.Control == "" {
 			if cerr := enforceMissingFedSourceIdentity(r, req.SourceWTPID, explicitSrc); cerr != nil {
 				http.Error(w, cerr.Error(), http.StatusForbidden)
@@ -8866,13 +8868,127 @@ func registerAgyChatRoutes(
 			if fm := mgr.getFedMgr(); fm != nil && fm.id != nil {
 				selfNodeID = fm.id.NodeID
 			}
-			if cerr := enforceLocalPeerFedCausalGuard(srcPID, targetPID, selfNodeID, explicitSrc); cerr != nil {
+			var cerr error
+			propFedTurn, cerr = prepareLocalPeerFedCausalTurn(srcPID, targetPID, selfNodeID, explicitSrc)
+			if cerr != nil {
 				status := http.StatusForbidden
 				if pe, ok := cerr.(*FedProtoError); ok && pe.HTTPStatus > 0 {
 					status = pe.HTTPStatus
 				}
 				http.Error(w, cerr.Error(), status)
 				return
+			}
+		}
+
+		// Same-host peer client busy queuing: ONLY for peer-cli requests (non-control, non-steer, non-reset, local PTY),
+		// checked BEFORE waitPendingLaunch so a launching target returns immediate QUEUED instead of blocking.
+		// Queues when the target main session itself is busy (MainRunState != idle, auth prompt,
+		// pending ask_question, or pending launch) and returns an immediate transport-level QUEUED
+		// receipt without preempting PeerReqRecord.State (ACKED) or clearing voice read-only locks.
+		clientHdr := strings.ToLower(strings.TrimSpace(r.Header.Get(peerClientHeaderKey)))
+		isPeerClient := clientHdr == peerClientHeaderVal || clientHdr == "peer-cli"
+		isSteerMode := strings.EqualFold(strings.TrimSpace(req.Mode), "steer")
+		if req.Control == "" && isPeerClient && !isSteerMode && !isResetConversationCommand(req.Text) && mgr.queues != nil {
+			targetProv, _ := splitConvID(targetCID)
+			if targetProv != providerAStudio {
+				if busy, mainState := mgr.inspectLocalPeerMainBusy(targetCID, targetPID, getCachedTitle); busy {
+					if normEnv != nil && mgr.peerState != nil {
+						preDec := mgr.peerState.ValidateForQueue(normEnv)
+						if !preDec.Allow {
+							w.Header().Set("Content-Type", "application/json; charset=utf-8")
+							w.Header().Set("Cache-Control", "no-store")
+							resp := map[string]any{
+								"ok":              true,
+								"delivered":       false,
+								"queued":          false,
+								"dropped":         true,
+								"drop_reason":     preDec.DropReason,
+								"req_id":          preDec.ReqID,
+								"state":           preDec.State,
+								"seq":             preDec.Seq,
+								"pid":             targetPID,
+								"conversation_id": targetCID,
+							}
+							if preDec.HopCount > 0 || preDec.MaxHops > 0 {
+								resp["hop_count"] = preDec.HopCount
+								resp["max_hops"] = preDec.MaxHops
+							}
+							if preDec.ViaSubagent {
+								resp["via_subagent"] = true
+							}
+							if preDec.SourceAgentID != "" {
+								resp["source_agent_id"] = preDec.SourceAgentID
+							}
+							_ = json.NewEncoder(w).Encode(resp)
+							return
+						}
+					}
+					qItem, qPos, dupInQueue, qerr := mgr.queues.EnqueuePeerMessage(targetCID, targetPID, req.Text, explicitSrc, normEnv, propFedTurn)
+					if qerr != nil {
+						http.Error(w, qerr.Error(), http.StatusBadRequest)
+						return
+					}
+					if dupInQueue {
+						w.Header().Set("Content-Type", "application/json; charset=utf-8")
+						w.Header().Set("Cache-Control", "no-store")
+						resp := map[string]any{
+							"ok":              true,
+							"delivered":       false,
+							"queued":          false,
+							"dropped":         true,
+							"drop_reason":     "duplicate_req",
+							"pid":             targetPID,
+							"conversation_id": targetCID,
+						}
+						if normEnv != nil {
+							resp["req_id"] = normEnv.ReqID
+						}
+						_ = json.NewEncoder(w).Encode(resp)
+						return
+					}
+					mgr.notify()
+					w.Header().Set("Content-Type", "application/json; charset=utf-8")
+					w.Header().Set("Cache-Control", "no-store")
+					resp := map[string]any{
+						"ok":                true,
+						"delivered":         false,
+						"queued":            true,
+						"delivery_state":    "QUEUED",
+						"queue_id":          qItem.ID,
+						"queue_position":    qPos,
+						"target_main_state": mainState,
+						"dropped":           false,
+						"pid":               targetPID,
+						"conversation_id":   targetCID,
+					}
+					if normEnv != nil {
+						if normEnv.ReqID != "" {
+							resp["req_id"] = normEnv.ReqID
+							if mgr.peerState != nil {
+								if rec, ok := mgr.peerState.Get(normEnv.ReqID); ok && rec != nil {
+									resp["state"] = rec.State
+									resp["seq"] = rec.Seq
+								}
+							}
+						}
+						if normEnv.ViaSubagent {
+							resp["via_subagent"] = true
+						}
+						if normEnv.SourceAgentID != "" {
+							resp["source_agent_id"] = normEnv.SourceAgentID
+						}
+						if normEnv.Kind == "req" {
+							effMax := normEnv.MaxHops
+							if effMax <= 0 {
+								effMax = peerDefaultMaxHops
+							}
+							resp["hop_count"] = normEnv.HopCount + 1
+							resp["max_hops"] = effMax
+						}
+					}
+					_ = json.NewEncoder(w).Encode(resp)
+					return
+				}
 			}
 		}
 
@@ -8912,7 +9028,7 @@ func registerAgyChatRoutes(
 
 		// Phase 3 closure point #3: manual HTTP /api/agy/send human takeover releases any active voice read-only lock.
 		_ = ClearVoiceReadOnlyTurn(targetPID)
-		res, err := mgr.dispatchDirectPrompt(r.Context(), targetCID, targetPID, req.Text, req.Mode, explicitSrc, normEnv, getCachedTitle)
+		res, err := mgr.dispatchDirectPromptWithFedTurn(r.Context(), targetCID, targetPID, req.Text, req.Mode, explicitSrc, normEnv, propFedTurn, getCachedTitle)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
@@ -8920,7 +9036,7 @@ func registerAgyChatRoutes(
 		if res.Dropped {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			resp := map[string]any{
 				"ok":              true,
 				"delivered":       false,
 				"dropped":         true,
@@ -8930,7 +9046,18 @@ func registerAgyChatRoutes(
 				"seq":             res.PeerDec.Seq,
 				"pid":             targetPID,
 				"conversation_id": targetCID,
-			})
+			}
+			if res.PeerDec.HopCount > 0 || res.PeerDec.MaxHops > 0 {
+				resp["hop_count"] = res.PeerDec.HopCount
+				resp["max_hops"] = res.PeerDec.MaxHops
+			}
+			if res.PeerDec.ViaSubagent {
+				resp["via_subagent"] = true
+			}
+			if res.PeerDec.SourceAgentID != "" {
+				resp["source_agent_id"] = res.PeerDec.SourceAgentID
+			}
+			_ = json.NewEncoder(w).Encode(resp)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -8946,6 +9073,16 @@ func registerAgyChatRoutes(
 			resp["req_id"] = res.PeerDec.ReqID
 			resp["state"] = res.PeerDec.State
 			resp["seq"] = res.PeerDec.Seq
+		}
+		if res.PeerDec.HopCount > 0 || res.PeerDec.MaxHops > 0 {
+			resp["hop_count"] = res.PeerDec.HopCount
+			resp["max_hops"] = res.PeerDec.MaxHops
+		}
+		if res.PeerDec.ViaSubagent {
+			resp["via_subagent"] = true
+		}
+		if res.PeerDec.SourceAgentID != "" {
+			resp["source_agent_id"] = res.PeerDec.SourceAgentID
 		}
 		_ = json.NewEncoder(w).Encode(resp)
 	})
@@ -10151,6 +10288,77 @@ var (
 	}
 )
 
+// inspectLocalPeerMainBusy reports whether the target main session itself is busy and should
+// queue an inbound same-host peer collaboration message instead of writing directly to the PTY.
+// Only checks native MainRunState (never misclassifies an idle main session that merely has
+// background subagents/timers running) plus hard interactive blockers (launch/auth/ask_question).
+func (m *agyManager) inspectLocalPeerMainBusy(targetCID string, targetPID uint32, getCachedTitle func(uint32) string) (bool, string) {
+	if m == nil || targetPID == 0 {
+		return false, stateIdle
+	}
+	if m.hasPendingLaunch(targetPID) {
+		return true, "launching"
+	}
+	if m.authPrompts != nil && m.authPrompts.GetForWT(targetPID) != nil {
+		return true, "auth_prompt"
+	}
+
+	cid, bpid, hookRun := m.resolveBindingFast(targetCID, int(targetPID), getCachedTitle)
+	if bpid == 0 {
+		bpid = targetPID
+	}
+	if bpid != targetPID {
+		if m.hasPendingLaunch(bpid) {
+			return true, "launching"
+		}
+		if m.authPrompts != nil && m.authPrompts.GetForWT(bpid) != nil {
+			return true, "auth_prompt"
+		}
+	}
+	if cid == "" {
+		cid = targetCID
+	}
+	liveTitle := m.liveTitle(bpid, getCachedTitle)
+	_, hookReason := m.hookStateReasonForBinding(bpid, cid)
+
+	transcriptState := stateIdle
+	transcriptReason := ""
+	stateSeq := 0
+	var transcriptSize int64
+	if isValidConvID(cid) {
+		if parsed, err := m.getParsedTranscript(cid); err == nil {
+			transcriptState = parsed.runState
+			transcriptReason = parsed.stateReason
+			stateSeq = parsed.stateSeq
+			transcriptSize = parsed.size
+			if findPendingQuestion(parsed.items) != nil {
+				return true, "pending_question"
+			}
+		}
+	}
+	rt, rs, wt := 0, 0, 0
+	if m.telemetry != nil && isValidConvID(cid) {
+		rt, rs, wt = m.telemetry.getActivityCountsWithTimers(cid)
+	}
+	sv := m.resolveUnifiedSessionStateWithSizeNonBlocking(
+		cid, bpid,
+		transcriptState, transcriptReason, stateSeq, transcriptSize,
+		hookRun, hookReason, liveTitle,
+		rt, rs, wt,
+	)
+	mainSt := sv.MainState
+	if mainSt == "" {
+		mainSt = sv.State
+	}
+	if mainSt != "" && mainSt != stateIdle && mainSt != stateWaiting {
+		return true, mainSt
+	}
+	if m.queues != nil && m.queues.HasPendingOrRecentDispatch(cid, bpid) {
+		return true, "queue_draining"
+	}
+	return false, stateIdle
+}
+
 type dispatchPromptResult struct {
 	Delivered  bool
 	Dropped    bool
@@ -10170,6 +10378,20 @@ func (m *agyManager) dispatchDirectPrompt(
 	mode string,
 	explicitSrc string,
 	normEnv *PeerEnvelope,
+	getCachedTitle func(uint32) string,
+) (dispatchPromptResult, error) {
+	return m.dispatchDirectPromptWithFedTurn(ctx, targetCID, targetPID, text, mode, explicitSrc, normEnv, nil, getCachedTitle)
+}
+
+func (m *agyManager) dispatchDirectPromptWithFedTurn(
+	ctx context.Context,
+	targetCID string,
+	targetPID uint32,
+	text string,
+	mode string,
+	explicitSrc string,
+	normEnv *PeerEnvelope,
+	propFedTurn *FedActiveTurnState,
 	getCachedTitle func(uint32) string,
 ) (dispatchPromptResult, error) {
 	if err := m.waitPendingLaunch(ctx, targetPID); err != nil {
@@ -10239,6 +10461,15 @@ func (m *agyManager) dispatchDirectPrompt(
 			}
 			return serr
 		}
+		fedTurnWritten := false
+		if propFedTurn != nil {
+			ft := *propFedTurn
+			ft.WTPID = targetPID
+			if werr := WriteActiveFedTurn(ft); werr != nil {
+				return werr
+			}
+			fedTurnWritten = true
+		}
 		m.recordTabInput(targetPID)
 		steer := strings.EqualFold(strings.TrimSpace(mode), "steer")
 		targetProv := m.resolveProviderForTarget(targetCID, targetPID)
@@ -10246,6 +10477,9 @@ func (m *agyManager) dispatchDirectPrompt(
 		sendText, roleCompatRev := maybePrependSendCompatRole(m.roles, targetProv, targetCID, targetPID, sendText)
 		serr := directSendPromptFn(targetPID, sendText, steer)
 		deliveredOrUncertain = serr == nil || errors.Is(serr, ErrBrokerAckTimeout)
+		if serr != nil && fedTurnWritten && !errors.Is(serr, ErrBrokerAckTimeout) {
+			_ = ClearActiveFedTurn(targetPID)
+		}
 		if deliveredOrUncertain && roleCompatRev > 0 && m.roles != nil {
 			m.roles.MarkSendCompatInjected(targetCID, targetPID, roleCompatRev)
 		}

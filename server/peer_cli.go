@@ -181,13 +181,22 @@ func fetchPeerTabs(baseURL, token string, tabsOnly bool, timeout time.Duration) 
 }
 
 type peerSendResponse struct {
-	OK         bool   `json:"ok"`
-	Delivered  bool   `json:"delivered"`
-	Dropped    bool   `json:"dropped"`
-	DropReason string `json:"drop_reason"`
-	ReqID      string `json:"req_id"`
-	State      string `json:"state"`
-	Seq        uint64 `json:"seq"`
+	OK              bool   `json:"ok"`
+	Delivered       bool   `json:"delivered"`
+	Queued          bool   `json:"queued"`
+	DeliveryState   string `json:"delivery_state"`
+	QueueID         string `json:"queue_id"`
+	QueuePosition   int    `json:"queue_position"`
+	TargetMainState string `json:"target_main_state"`
+	Dropped         bool   `json:"dropped"`
+	DropReason      string `json:"drop_reason"`
+	ReqID           string `json:"req_id"`
+	State           string `json:"state"`
+	Seq             uint64 `json:"seq"`
+	HopCount        int    `json:"hop_count"`
+	MaxHops         int    `json:"max_hops"`
+	ViaSubagent     bool   `json:"via_subagent"`
+	SourceAgentID   string `json:"source_agent_id"`
 }
 
 func sendPeerMessageHTTP(baseURL, token string, targetPID uint32, targetConvID, sourceConvID, text string, env *PeerEnvelope, timeout time.Duration) (peerSendResponse, error) {
@@ -246,7 +255,7 @@ func sendPeerMessageHTTP(baseURL, token string, targetPID uint32, targetConvID, 
 		// Backward compatibility with older daemons that omit delivered/dropped fields.
 		return peerSendResponse{OK: true, Delivered: true}, nil
 	}
-	if !out.Dropped && !out.Delivered {
+	if !out.Dropped && !out.Delivered && !out.Queued {
 		out.Delivered = out.OK
 	}
 	return out, nil
@@ -520,7 +529,7 @@ func filterSameWorktreePeers(tabs []AgyTabSummary, worktreeRoot string, selfPID 
 func printPeerUsage() {
 	fmt.Println(`用法:
   iflyterm peer list [--same-repo] [--remote <host>|--all-hosts] [--json]                   列出活跃 Agent 会话（支持跨主机远端已暴露会话）
-  iflyterm peer send [--req <id>] [--kind req|ack|ping|done|note] [--tier read_only|controlled_task] [--queue-if-busy] [--ttl <秒>] [--msg-id <id>] [--stdin] [--allow-self] <pid|alias|short_id|@host/target> "<消息>"
+  iflyterm peer send [--req <id>] [--kind req|ack|ping|progress|done|note] [--hop <n>] [--max-hops <n>] [--via-subagent] [--source-agent <id>] [--tier read_only|controlled_task] [--queue-if-busy] [--ttl <秒>] [--msg-id <id>] [--stdin] [--allow-self] <pid|alias|short_id|@host/target> "<消息>"
                                                                                             向同机或跨主机目标会话发送结构化协同消息
   iflyterm peer status <pid|alias|short_id|@host/target> [--json]                           查询同机或远端已暴露会话当前运行状态
   iflyterm peer req status <req_id> [--remote <host>] [--json]                              查询协同请求状态机当前状态（支持跨主机查询）
@@ -530,17 +539,21 @@ func printPeerUsage() {
 }
 
 type peerSendOptions struct {
-	Selector    string
-	Msg         string
-	UseStdin    bool
-	AllowSelf   bool
-	ShowHelp    bool
-	ReqID       string
-	Kind        string
-	Tier        string
-	QueueIfBusy bool
-	TTLSec      int
-	MsgID       string
+	Selector      string
+	Msg           string
+	UseStdin      bool
+	AllowSelf     bool
+	ShowHelp      bool
+	ReqID         string
+	Kind          string
+	Tier          string
+	QueueIfBusy   bool
+	TTLSec        int
+	MsgID         string
+	HopCount      int
+	MaxHops       int
+	ViaSubagent   bool
+	SourceAgentID string
 }
 
 func parsePeerSendArgs(args []string) (peerSendOptions, error) {
@@ -597,6 +610,35 @@ func parsePeerSendArgs(args []string) (peerSendOptions, error) {
 			}
 			opts.MsgID = strings.TrimSpace(args[i+1])
 			i += 2
+		case "--hop":
+			if i+1 >= len(args) {
+				return opts, errors.New("--hop 缺少参数值")
+			}
+			v, err := strconv.Atoi(strings.TrimSpace(args[i+1]))
+			if err != nil || v < 0 {
+				return opts, fmt.Errorf("无效的 --hop 参数: %s", args[i+1])
+			}
+			opts.HopCount = v
+			i += 2
+		case "--max-hops":
+			if i+1 >= len(args) {
+				return opts, errors.New("--max-hops 缺少参数值")
+			}
+			v, err := strconv.Atoi(strings.TrimSpace(args[i+1]))
+			if err != nil || v < 1 || v > peerMaxAllowedHops {
+				return opts, fmt.Errorf("无效的 --max-hops 参数: %s（允许 1..%d）", args[i+1], peerMaxAllowedHops)
+			}
+			opts.MaxHops = v
+			i += 2
+		case "--via-subagent":
+			opts.ViaSubagent = true
+			i++
+		case "--source-agent":
+			if i+1 >= len(args) {
+				return opts, errors.New("--source-agent 缺少参数值")
+			}
+			opts.SourceAgentID = strings.TrimSpace(args[i+1])
+			i += 2
 		case "-h", "--help":
 			opts.ShowHelp = true
 			return opts, nil
@@ -609,7 +651,7 @@ func parsePeerSendArgs(args []string) (peerSendOptions, error) {
 	}
 positional:
 	if i >= len(args) {
-		return opts, errors.New("用法: iflyterm peer send [--req <id>] [--kind req|ack|ping|done|note] [--ttl <秒>] [--stdin] [--allow-self] <pid|short_id> \"<消息>\"")
+		return opts, errors.New("用法: iflyterm peer send [--req <id>] [--kind req|ack|progress|ping|done|note] [--hop <n>] [--max-hops <n>] [--via-subagent] [--source-agent <id>] [--ttl <秒>] [--stdin] [--allow-self] <pid|short_id> \"<消息>\"")
 	}
 	opts.Selector = args[i]
 	rest := args[i+1:]
@@ -935,11 +977,15 @@ func runPeerCLI(args []string) int {
 			msgID = newPeerMsgID()
 		}
 		envInput := &PeerEnvelope{
-			MsgID:       msgID,
-			ReqID:       opts.ReqID,
-			Kind:        opts.Kind,
-			CreatedAtMs: now.UnixMilli(),
-			TTLSec:      opts.TTLSec,
+			MsgID:         msgID,
+			ReqID:         opts.ReqID,
+			Kind:          opts.Kind,
+			CreatedAtMs:   now.UnixMilli(),
+			TTLSec:        opts.TTLSec,
+			HopCount:      opts.HopCount,
+			MaxHops:       opts.MaxHops,
+			ViaSubagent:   opts.ViaSubagent,
+			SourceAgentID: opts.SourceAgentID,
 		}
 		normEnv, envErr := normalizeAndValidatePeerEnvelope(envInput, cleanMsg, now.UnixMilli())
 		if envErr != nil {
@@ -981,16 +1027,40 @@ func runPeerCLI(args []string) int {
 			fmt.Fprintln(os.Stderr, err.Error())
 			return 1
 		}
+		metaSuffix := ""
+		if sendResp.ViaSubagent {
+			metaSuffix += " via_subagent=true"
+		}
+		if sendResp.HopCount > 0 && sendResp.MaxHops > 0 {
+			metaSuffix += fmt.Sprintf(" hop=%d/%d", sendResp.HopCount, sendResp.MaxHops)
+		}
 		if sendResp.Dropped {
-			fmt.Printf("ok delivered=false dropped=true reason=%s req_id=%s state=%s seq=%d\n",
-				sendResp.DropReason, sendResp.ReqID, sendResp.State, sendResp.Seq)
+			fmt.Printf("ok delivered=false dropped=true reason=%s req_id=%s state=%s seq=%d%s\n",
+				sendResp.DropReason, sendResp.ReqID, sendResp.State, sendResp.Seq, metaSuffix)
+			return 0
+		}
+		if sendResp.Queued {
+			deliveryState := sendResp.DeliveryState
+			if deliveryState == "" {
+				deliveryState = "QUEUED"
+			}
+			if sendResp.ReqID != "" && sendResp.State != "" {
+				fmt.Printf("ok delivered=false queued=true delivery_state=%s target_main_state=%s queue_pos=%d wt_pid=%d short=#%s req_id=%s state=%s seq=%d%s\n",
+					deliveryState, sendResp.TargetMainState, sendResp.QueuePosition, target.WTPID, peerShortCode(target.ConversationID), sendResp.ReqID, sendResp.State, sendResp.Seq, metaSuffix)
+			} else if sendResp.ReqID != "" {
+				fmt.Printf("ok delivered=false queued=true delivery_state=%s target_main_state=%s queue_pos=%d wt_pid=%d short=#%s req_id=%s%s\n",
+					deliveryState, sendResp.TargetMainState, sendResp.QueuePosition, target.WTPID, peerShortCode(target.ConversationID), sendResp.ReqID, metaSuffix)
+			} else {
+				fmt.Printf("ok delivered=false queued=true delivery_state=%s target_main_state=%s queue_pos=%d wt_pid=%d short=#%s%s\n",
+					deliveryState, sendResp.TargetMainState, sendResp.QueuePosition, target.WTPID, peerShortCode(target.ConversationID), metaSuffix)
+			}
 			return 0
 		}
 		if sendResp.ReqID != "" {
-			fmt.Printf("ok delivered=true wt_pid=%d short=#%s req_id=%s state=%s seq=%d\n",
-				target.WTPID, peerShortCode(target.ConversationID), sendResp.ReqID, sendResp.State, sendResp.Seq)
+			fmt.Printf("ok delivered=true wt_pid=%d short=#%s req_id=%s state=%s seq=%d%s\n",
+				target.WTPID, peerShortCode(target.ConversationID), sendResp.ReqID, sendResp.State, sendResp.Seq, metaSuffix)
 		} else {
-			fmt.Printf("ok wt_pid=%d short=#%s\n", target.WTPID, peerShortCode(target.ConversationID))
+			fmt.Printf("ok wt_pid=%d short=#%s%s\n", target.WTPID, peerShortCode(target.ConversationID), metaSuffix)
 		}
 		return 0
 
