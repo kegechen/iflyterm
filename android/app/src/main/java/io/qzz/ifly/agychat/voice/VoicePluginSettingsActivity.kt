@@ -517,7 +517,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
 
     private fun buildPcRouteGroup(): LinearLayout {
         val group = settingsGroupContainer()
-        val (engineRow, engineVal) = buildSettingRow("对话模式", "主会话直通（默认）") { showEngineModeSheet() }
+        val (engineRow, engineVal) = buildSettingRow("对话模式", "轻量前厅（默认）") { showEngineModeSheet() }
         valEngineMode = engineVal
         group.addView(engineRow)
         group.addView(insetDivider())
@@ -1520,26 +1520,26 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
             ThemeHelper.showActionSheet(
                 context = this,
                 title = "选择语音对话模式",
-                subtitle = "默认主会话直通（零传话损耗、无需额外模型）；偶尔省额度或极速闲聊可切轻量前厅",
+                subtitle = "默认走轻量前厅（先讨论整理、省主模型额度、确认再派单）；需要直接对话主会话时可切直通",
                 options = listOf(
                     ThemeHelper.SheetAction(
-                        title = if (isDirect) "✓ 主会话直通 · 需求整理模式（默认）" else "主会话直通 · 需求整理模式（默认）",
+                        title = if (isLight) "✓ 轻量前厅 · 省额度极速闲聊（默认）" else "轻量前厅 · 省额度极速闲聊（默认）",
+                        subtitle = "走独立轻量模型 1~2 秒快速响应、物理只读省主模型额度，确认后再派单给主会话",
+                        onClick = {
+                            VoiceModelPluginStore.setEngineMode(this, VoiceModelPluginStore.ENGINE_LIGHT_HTTP)
+                            VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
+                            refreshUi()
+                            Toast.makeText(this, "已切换为轻量前厅（默认）", Toast.LENGTH_SHORT).show()
+                        }
+                    ),
+                    ThemeHelper.SheetAction(
+                        title = if (isDirect) "✓ 主会话直通 · 需求整理模式" else "主会话直通 · 需求整理模式",
                         subtitle = "直接发给当前主会话：100% 完整上下文、先口头理需求不动手、确认后派子 Agent 后台开整、回复自动口语播报",
                         onClick = {
                             VoiceModelPluginStore.setEngineMode(this, VoiceModelPluginStore.ENGINE_DIRECT_MAIN)
                             VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
                             refreshUi()
                             Toast.makeText(this, "已切换为主会话直通（需求整理模式）", Toast.LENGTH_SHORT).show()
-                        }
-                    ),
-                    ThemeHelper.SheetAction(
-                        title = if (isLight) "✓ 轻量前厅 · 省额度极速闲聊" else "轻量前厅 · 省额度极速闲聊",
-                        subtitle = "走独立轻量模型 1~2 秒快速响应、物理只读省主模型额度，确认后再派单给主会话",
-                        onClick = {
-                            VoiceModelPluginStore.setEngineMode(this, VoiceModelPluginStore.ENGINE_LIGHT_HTTP)
-                            VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
-                            refreshUi()
-                            Toast.makeText(this, "已切换为轻量前厅（省额度 / 极速闲聊）", Toast.LENGTH_SHORT).show()
                         }
                     )
                 )

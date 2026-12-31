@@ -2191,7 +2191,7 @@ class AgyApiClient(
         assistantName: String = "9527",
         ttsVoice: String = "",
         ttsVoiceLabel: String = "",
-        engineMode: String = "direct_main",
+        engineMode: String = "light_http",
         hostTag: HostTag = hostTagProvider()
     ): JSONObject {
         val base = requireBaseUrl()
@@ -2357,7 +2357,7 @@ class AgyApiClient(
         assistantName: String = "9527",
         ttsVoice: String = "",
         ttsVoiceLabel: String = "",
-        engineMode: String = "direct_main",
+        engineMode: String = "light_http",
         interruptedPrevSpokenText: String = "",
         interruptedPrevTurnId: String = "",
         traceId: String = "",

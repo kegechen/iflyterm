@@ -866,28 +866,28 @@ object VoiceModelPluginStore {
     }
 
     fun getEngineMode(context: Context): String {
-        val raw = prefs(context).getString(KEY_ENGINE_MODE, ENGINE_DIRECT_MAIN)?.trim().orEmpty()
+        val raw = prefs(context).getString(KEY_ENGINE_MODE, ENGINE_LIGHT_HTTP)?.trim().orEmpty()
         return when {
-            raw.equals(ENGINE_LIGHT_HTTP, ignoreCase = true) -> ENGINE_LIGHT_HTTP
+            raw.equals(ENGINE_DIRECT_MAIN, ignoreCase = true) -> ENGINE_DIRECT_MAIN
             raw.equals(ENGINE_AGY_SUBAGENT, ignoreCase = true) -> ENGINE_AGY_SUBAGENT
-            else -> ENGINE_DIRECT_MAIN
+            else -> ENGINE_LIGHT_HTTP
         }
     }
 
     fun setEngineMode(context: Context, mode: String) {
         val norm = when {
-            mode.equals(ENGINE_LIGHT_HTTP, ignoreCase = true) -> ENGINE_LIGHT_HTTP
+            mode.equals(ENGINE_DIRECT_MAIN, ignoreCase = true) -> ENGINE_DIRECT_MAIN
             mode.equals(ENGINE_AGY_SUBAGENT, ignoreCase = true) -> ENGINE_AGY_SUBAGENT
-            else -> ENGINE_DIRECT_MAIN
+            else -> ENGINE_LIGHT_HTTP
         }
         prefs(context).edit().putString(KEY_ENGINE_MODE, norm).apply()
     }
 
     fun getEngineModeShortLabel(context: Context): String {
         return when (getEngineMode(context)) {
-            ENGINE_LIGHT_HTTP -> "轻量前厅（省额度）"
+            ENGINE_DIRECT_MAIN -> "主会话直通"
             ENGINE_AGY_SUBAGENT -> "agy 子代理"
-            else -> "主会话直通（默认）"
+            else -> "轻量前厅（默认）"
         }
     }
 
