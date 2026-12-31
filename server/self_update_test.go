@@ -3,6 +3,7 @@ package main
 import (
 	"archive/tar"
 	"archive/zip"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/ed25519"
@@ -11,6 +12,8 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1599,6 +1602,271 @@ func TestDownloadArchiveLowSpeedStallAndHeaderFailover(t *testing.T) {
 		}
 		if fastHits.Load() != beforeHits {
 			t.Fatalf("expected 0 tier requests on pre-canceled context, got %d", fastHits.Load()-beforeHits)
+		}
+	})
+}
+
+func TestStaleWebDaemonVersionAndSync(t *testing.T) {
+	t.Run("isWebDaemonVersionStale", func(t *testing.T) {
+		cases := []struct {
+			running string
+			binary  string
+			want    bool
+		}{
+			{"v0.5.3", "v1.0.1", true},
+			{"", "v1.0.1", true},
+			{"dev", "v1.0.1", true},
+			{"dev-5170008", "v1.0.1", true},
+			{"0.8.0-dev", "v0.8.0", true},
+			{"v1.0.1-rc.1", "v1.0.1", true},
+			{"v1.0.1-voice", "v1.0.1", true},
+			{"v1.0.1", "v1.0.1", false},
+			{"1.0.1", "v1.0.1", false},
+			{"v1.0.1-voice", "v1.0.1-voice", false},
+			{"v0.8.0", "0.8.0-dev", false},
+			{"v1.0.1", "v1.0.1-voice", false},
+			{"v1.0.2", "v1.0.1", false},
+			{"v0.5.3", "dev", false},
+			{"v0.5.3", "dev-5170008", false},
+			{"", "custom", false},
+			{"dev", "nightly", false},
+			{"v0.5.3", "", false},
+		}
+		for _, tc := range cases {
+			if got := isWebDaemonVersionStale(tc.running, tc.binary); got != tc.want {
+				t.Fatalf("isWebDaemonVersionStale(%q, %q) = %v, want %v", tc.running, tc.binary, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("shouldRestartWebDaemonOnAutoApply", func(t *testing.T) {
+		for _, skip := range []string{"web", "WEB", "web-daemon", "caddy"} {
+			if shouldRestartWebDaemonOnAutoApply(skip) {
+				t.Fatalf("expected %q to skip auto-apply web restart", skip)
+			}
+		}
+		for _, allow := range []string{"run", "list", "relay", "pair", "url"} {
+			if !shouldRestartWebDaemonOnAutoApply(allow) {
+				t.Fatalf("expected %q to allow auto-apply web restart", allow)
+			}
+		}
+	})
+
+	t.Run("readRunningWebDaemonInfo_parses_version", func(t *testing.T) {
+		tmp := t.TempDir()
+		t.Setenv("IFLYTERM_STATE_DIR", tmp)
+		pid := uint32(os.Getpid())
+		raw, _ := json.Marshal(map[string]any{
+			"pid":     pid,
+			"port":    7681,
+			"version": "v0.5.3",
+		})
+		if err := os.WriteFile(filepath.Join(tmp, "web.json"), raw, 0600); err != nil {
+			t.Fatalf("write web.json: %v", err)
+		}
+		info, alive := readRunningWebDaemonInfo()
+		if !alive || info.PID != pid || info.Version != "v0.5.3" {
+			t.Fatalf("unexpected readRunningWebDaemonInfo: alive=%v info=%+v", alive, info)
+		}
+		if !isWebDaemonVersionStale(info.Version, "v1.0.1") {
+			t.Fatalf("expected v0.5.3 daemon stale against v1.0.1 binary")
+		}
+	})
+
+	t.Run("syncStaleWebDaemonIfNeeded_skips_up_to_date_and_self", func(t *testing.T) {
+		restarted := false
+		deps := staleWebDaemonDeps{
+			selfPID: 999,
+			readInfo: func() (savedWebDaemonInfo, bool) {
+				return savedWebDaemonInfo{PID: 100, Version: "v1.0.1"}, true
+			},
+			restart: func(string, io.Writer) (bool, bool, savedWebDaemonInfo, bool) {
+				restarted = true
+				return true, true, savedWebDaemonInfo{}, false
+			},
+		}
+		res := syncStaleWebDaemonIfNeeded("/bin/iflyterm", "v1.0.1", &bytes.Buffer{}, deps)
+		if res.attempted || restarted {
+			t.Fatalf("up-to-date daemon must not restart: %+v", res)
+		}
+
+		deps.readInfo = func() (savedWebDaemonInfo, bool) {
+			return savedWebDaemonInfo{PID: 999, Version: "v0.5.3"}, true
+		}
+		res = syncStaleWebDaemonIfNeeded("/bin/iflyterm", "v1.0.1", &bytes.Buffer{}, deps)
+		if res.attempted || restarted {
+			t.Fatalf("self PID must not restart: %+v", res)
+		}
+	})
+
+	t.Run("syncStaleWebDaemonIfNeeded_restarts_stale_to_new_pid", func(t *testing.T) {
+		curPID := uint32(100)
+		curVer := "v0.5.3"
+		var buf bytes.Buffer
+		deps := staleWebDaemonDeps{
+			selfPID: 999,
+			readInfo: func() (savedWebDaemonInfo, bool) {
+				return savedWebDaemonInfo{PID: curPID, Version: curVer}, true
+			},
+			restart: func(_ string, out io.Writer) (bool, bool, savedWebDaemonInfo, bool) {
+				prev := savedWebDaemonInfo{PID: curPID, Version: curVer}
+				curPID = 200
+				curVer = "v1.0.1"
+				_, _ = io.WriteString(out, "restarted\n")
+				return true, true, prev, true
+			},
+		}
+		res := syncStaleWebDaemonIfNeeded("/bin/iflyterm", "v1.0.1", &buf, deps)
+		if !res.attempted || !res.succeeded || res.rolledBack || res.prevVersion != "v0.5.3" {
+			t.Fatalf("expected stale daemon sync success, got %+v", res)
+		}
+		if !strings.Contains(buf.String(), "v0.5.3") || !strings.Contains(buf.String(), "v1.0.1") {
+			t.Fatalf("expected progress log on provided writer, got %q", buf.String())
+		}
+	})
+
+	t.Run("syncStaleWebDaemonIfNeeded_not_attempted_when_exited_before_restart", func(t *testing.T) {
+		deps := staleWebDaemonDeps{
+			selfPID: 999,
+			readInfo: func() (savedWebDaemonInfo, bool) {
+				return savedWebDaemonInfo{PID: 100, Version: "v0.5.3"}, true
+			},
+			restart: func(string, io.Writer) (bool, bool, savedWebDaemonInfo, bool) {
+				return false, false, savedWebDaemonInfo{}, false
+			},
+		}
+		res := syncStaleWebDaemonIfNeeded("/bin/iflyterm", "v1.0.1", &bytes.Buffer{}, deps)
+		if res.attempted || res.succeeded {
+			t.Fatalf("expected attempted=false when daemon exited before restart, got %+v", res)
+		}
+	})
+
+	t.Run("syncStaleWebDaemonIfNeeded_fails_when_old_pid_stuck_or_new_died_or_still_stale", func(t *testing.T) {
+		// 1. Old PID stuck
+		deps := staleWebDaemonDeps{
+			selfPID: 999,
+			readInfo: func() (savedWebDaemonInfo, bool) {
+				return savedWebDaemonInfo{PID: 100, Version: "v0.5.3"}, true
+			},
+			restart: func(string, io.Writer) (bool, bool, savedWebDaemonInfo, bool) {
+				return true, true, savedWebDaemonInfo{PID: 100, Version: "v0.5.3"}, false
+			},
+		}
+		res := syncStaleWebDaemonIfNeeded("/bin/iflyterm", "v1.0.1", &bytes.Buffer{}, deps)
+		if !res.attempted || res.succeeded || res.errMsg == "" {
+			t.Fatalf("expected failure when old PID never exited, got %+v", res)
+		}
+
+		// 2. New daemon died immediately after restart (!stillAlive)
+		alive := true
+		deps.readInfo = func() (savedWebDaemonInfo, bool) {
+			if !alive {
+				return savedWebDaemonInfo{}, false
+			}
+			return savedWebDaemonInfo{PID: 100, Version: "v0.5.3"}, true
+		}
+		deps.restart = func(string, io.Writer) (bool, bool, savedWebDaemonInfo, bool) {
+			alive = false
+			return true, true, savedWebDaemonInfo{PID: 100, Version: "v0.5.3"}, true
+		}
+		res = syncStaleWebDaemonIfNeeded("/bin/iflyterm", "v1.0.1", &bytes.Buffer{}, deps)
+		if !res.attempted || res.succeeded || res.errMsg == "" {
+			t.Fatalf("expected failure when restarted daemon is not alive, got %+v", res)
+		}
+
+		// 3. New PID came up but service unit pointed to old binary (still v0.5.3)
+		curPID := uint32(100)
+		deps.readInfo = func() (savedWebDaemonInfo, bool) {
+			return savedWebDaemonInfo{PID: curPID, Version: "v0.5.3"}, true
+		}
+		deps.restart = func(string, io.Writer) (bool, bool, savedWebDaemonInfo, bool) {
+			prev := savedWebDaemonInfo{PID: curPID, Version: "v0.5.3"}
+			curPID = 201
+			return true, true, prev, true
+		}
+		res = syncStaleWebDaemonIfNeeded("/bin/iflyterm", "v1.0.1", &bytes.Buffer{}, deps)
+		if !res.attempted || res.succeeded || !strings.Contains(res.errMsg, "v0.5.3") {
+			t.Fatalf("expected stale-version failure when service unit launches old binary, got %+v", res)
+		}
+	})
+
+	t.Run("syncStaleWebDaemonIfNeeded_does_not_rollback_or_freeze_when_disallowed", func(t *testing.T) {
+		rollbackCalled := false
+		deps := staleWebDaemonDeps{
+			selfPID:       999,
+			allowRollback: false,
+			readInfo: func() (savedWebDaemonInfo, bool) {
+				return savedWebDaemonInfo{PID: 100, Version: "v0.5.3"}, true
+			},
+			restart: func(string, io.Writer) (bool, bool, savedWebDaemonInfo, bool) {
+				return true, false, savedWebDaemonInfo{PID: 100, Version: "v0.5.3"}, true
+			},
+			rollback: func(string, string, string) (string, error) {
+				rollbackCalled = true
+				return "v0.5.3", nil
+			},
+		}
+		res := syncStaleWebDaemonIfNeeded("/bin/iflyterm", "v1.0.1", &bytes.Buffer{}, deps)
+		if !res.attempted || res.succeeded || res.rolledBack || rollbackCalled || res.errMsg == "" {
+			t.Fatalf("expected failure without rollback/freeze when allowRollback=false, got %+v rollbackCalled=%v", res, rollbackCalled)
+		}
+	})
+
+	t.Run("syncStaleWebDaemonIfNeeded_rolls_back_on_start_failure_when_allowed", func(t *testing.T) {
+		fallbackCalled := false
+		deps := staleWebDaemonDeps{
+			selfPID:       999,
+			allowRollback: true,
+			readInfo: func() (savedWebDaemonInfo, bool) {
+				return savedWebDaemonInfo{PID: 100, Version: "v0.5.3"}, true
+			},
+			restart: func(string, io.Writer) (bool, bool, savedWebDaemonInfo, bool) {
+				return true, false, savedWebDaemonInfo{PID: 100, Version: "v0.5.3"}, true
+			},
+			rollback: func(_, badVer, _ string) (string, error) {
+				if badVer != "v1.0.1" {
+					t.Fatalf("expected rollback of v1.0.1, got %q", badVer)
+				}
+				return "v0.5.3", nil
+			},
+			restartAfter: func(_ string, prev savedWebDaemonInfo, managed bool, _ io.Writer) {
+				if prev.PID != 100 || !managed {
+					t.Fatalf("unexpected fallback args: prev=%+v managed=%v", prev, managed)
+				}
+				fallbackCalled = true
+			},
+		}
+		res := syncStaleWebDaemonIfNeeded("/bin/iflyterm", "v1.0.1", &bytes.Buffer{}, deps)
+		if !res.attempted || res.succeeded || !res.rolledBack || !fallbackCalled {
+			t.Fatalf("expected rollback + fallback restore, got %+v fallback=%v", res, fallbackCalled)
+		}
+	})
+
+	t.Run("syncStaleWebDaemonIfNeeded_reports_error_when_rollback_unavailable", func(t *testing.T) {
+		deps := staleWebDaemonDeps{
+			selfPID:       999,
+			allowRollback: true,
+			readInfo: func() (savedWebDaemonInfo, bool) {
+				return savedWebDaemonInfo{PID: 100, Version: "v0.5.3"}, true
+			},
+			restart: func(string, io.Writer) (bool, bool, savedWebDaemonInfo, bool) {
+				return true, false, savedWebDaemonInfo{PID: 100, Version: "v0.5.3"}, false
+			},
+			rollback: func(string, string, string) (string, error) {
+				return "", errors.New("no LKG")
+			},
+		}
+		res := syncStaleWebDaemonIfNeeded("/bin/iflyterm", "v1.0.1", &bytes.Buffer{}, deps)
+		if !res.attempted || res.succeeded || res.rolledBack || !strings.Contains(res.errMsg, "no LKG") {
+			t.Fatalf("expected failure without rollback, got %+v", res)
+		}
+	})
+
+	t.Run("hasActivePendingTrialWithLKG_false_without_trial_or_lkg", func(t *testing.T) {
+		tmp := t.TempDir()
+		t.Setenv("IFLYTERM_STATE_DIR", tmp)
+		if hasActivePendingTrialWithLKG("v1.0.1") {
+			t.Fatalf("expected false when no guard state / LKG exists")
 		}
 	})
 }

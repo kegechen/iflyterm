@@ -2241,6 +2241,14 @@ func maybeApplyStagedUpdateAndReexec(args []string) {
 
 	cmdName := strings.ToLower(strings.TrimSpace(args[1]))
 	fmt.Fprintf(os.Stderr, "[iFlyTerm] 已自动升级: %s -> %s（已备份 %s 支持自动回退）\n", curVer, meta.Version, curVer)
+	if shouldRestartWebDaemonOnAutoApply(cmdName) {
+		deps := defaultStaleWebDaemonDeps()
+		deps.allowRollback = true
+		if res := syncStaleWebDaemonIfNeeded(targetExe, meta.Version, os.Stderr, deps); res.attempted && res.rolledBack {
+			// New web daemon failed health-check and auto-rolled back to LKG; continue this CLI command on known-good curVer.
+			return
+		}
+	}
 	startTime := time.Now()
 	code, childPID, started := reexecSupervisedChild(targetExe, args, updateReexecGuardEnv, func(pid uint32) {
 		registerTrialBootPID(meta.Version, pid, cmdName)
@@ -2549,13 +2557,14 @@ func runUpgradeCLI(args []string) int {
 	curVer := currentVersion()
 	remoteTriggered := os.Getenv(remoteUpgradeTriggerEnv) == "1"
 	remoteStartedAt := time.Now().UTC()
+	remoteFromVer := curVer
 	recordRemoteState := func(state, targetVer, errMsg string) {
 		if !remoteTriggered {
 			return
 		}
 		st := remoteUpgradeState{
 			State:         state,
-			FromVersion:   curVer,
+			FromVersion:   remoteFromVer,
 			TargetVersion: targetVer,
 			Error:         truncateRemoteUpgradeErr(errMsg),
 			PID:           uint32(os.Getpid()),
@@ -2583,6 +2592,9 @@ func runUpgradeCLI(args []string) int {
 
 	rel, err := fetchLatestServerRelease(ctx, tiers)
 	if err != nil {
+		if info, alive := readRunningWebDaemonInfo(); alive && info.PID != uint32(os.Getpid()) && isWebDaemonVersionStale(info.Version, curVer) {
+			fmt.Fprintf(os.Stderr, "提示: 本机磁盘已是 %s，但后台 web 守护进程仍运行旧版本 (%s)，可执行 `iflyterm web-daemon stop && iflyterm web-daemon start`（或重启系统托管服务）立即生效。\n", curVer, displayDaemonVersion(info.Version))
+		}
 		recordRemoteState("failed", "", fmt.Sprintf("检查更新失败: %v", err))
 		fmt.Fprintf(os.Stderr, "检查更新失败: %v\n", err)
 		return 1
@@ -2596,6 +2608,35 @@ func runUpgradeCLI(args []string) int {
 
 	needsUpgrade := force || isDevVersion(curVer) || isNewerSemver(rel.VersionTag, curVer)
 	if !needsUpgrade {
+		if info, alive := readRunningWebDaemonInfo(); alive && info.PID != uint32(os.Getpid()) && isWebDaemonVersionStale(info.Version, curVer) {
+			if strings.TrimSpace(info.Version) != "" {
+				remoteFromVer = strings.TrimSpace(info.Version)
+			}
+			if checkOnly || stageOnly || noRestart {
+				recordRemoteState("up_to_date", curVer, "")
+				fmt.Printf("当前磁盘版本已是最新 (%s)，但后台 web 守护进程仍运行旧版本 (%s)；运行 `iflyterm upgrade` 或 `iflyterm web-daemon stop && iflyterm web-daemon start` 可立即重启生效。\n", curVer, displayDaemonVersion(info.Version))
+				return 0
+			}
+			targetExe, exeErr := resolveCurrentExecutable()
+			if exeErr != nil {
+				recordRemoteState("failed", curVer, fmt.Sprintf("无法定位当前可执行文件: %v", exeErr))
+				fmt.Fprintf(os.Stderr, "无法定位当前可执行文件: %v\n", exeErr)
+				return 1
+			}
+			recordRemoteState("running", curVer, "")
+			deps := defaultStaleWebDaemonDeps()
+			deps.allowRollback = hasActivePendingTrialWithLKG(curVer)
+			res := syncStaleWebDaemonIfNeeded(targetExe, curVer, os.Stdout, deps)
+			if res.attempted {
+				if !res.succeeded {
+					recordRemoteState("failed", curVer, res.errMsg)
+					return 1
+				}
+				recordRemoteState("succeeded", curVer, "")
+				fmt.Printf("已完成守护进程版本切换: %s -> %s\n", displayDaemonVersion(res.prevVersion), curVer)
+				return 0
+			}
+		}
 		recordRemoteState("up_to_date", rel.VersionTag, "")
 		fmt.Printf("当前已是最新版本 (%s)。\n", rel.VersionTag)
 		return 0
@@ -2708,6 +2749,136 @@ type savedWebDaemonInfo struct {
 	NoAuth   bool     `json:"no_auth"`
 	AllowLAN bool     `json:"allow_lan"`
 	Args     []string `json:"args"`
+	Version  string   `json:"version"`
+}
+
+func displayDaemonVersion(ver string) string {
+	v := strings.TrimSpace(ver)
+	if v == "" {
+		return "未知旧版"
+	}
+	return v
+}
+
+// isWebDaemonVersionStale reports whether a running web daemon's version lags behind
+// the installed disk binary version. Non-SemVer / bare dev disk builds never trigger restarts,
+// and a daemon already running the same or a newer version is never considered stale.
+func isWebDaemonVersionStale(runningVer, binaryVer string) bool {
+	bin := strings.TrimSpace(binaryVer)
+	if _, ok := parseSemver(bin); !ok {
+		return false
+	}
+	run := strings.TrimSpace(runningVer)
+	if run == "" || isDevVersion(run) {
+		return true
+	}
+	return isNewerSemver(bin, run)
+}
+
+func hasActivePendingTrialWithLKG(version string) bool {
+	st := loadGuardState()
+	if st.PendingTrial == nil || normalizeVersionKey(st.PendingTrial.Version) != normalizeVersionKey(version) {
+		return false
+	}
+	lkg, ok := loadLKGMeta()
+	if !ok {
+		return false
+	}
+	return verifyLKGBinary(lkg)
+}
+
+func shouldRestartWebDaemonOnAutoApply(cmdName string) bool {
+	switch strings.ToLower(strings.TrimSpace(cmdName)) {
+	case "web", "web-daemon", "caddy":
+		return false
+	default:
+		return true
+	}
+}
+
+type staleWebDaemonDeps struct {
+	selfPID       uint32
+	allowRollback bool
+	readInfo      func() (savedWebDaemonInfo, bool)
+	restart       func(targetExe string, out io.Writer) (wasRunning bool, startedOK bool, prevInfo savedWebDaemonInfo, managedBySvc bool)
+	rollback      func(targetExe, badVersion, reason string) (string, error)
+	restartAfter  func(targetExe string, prevInfo savedWebDaemonInfo, managedBySvc bool, out io.Writer)
+}
+
+func defaultStaleWebDaemonDeps() staleWebDaemonDeps {
+	return staleWebDaemonDeps{
+		selfPID:       uint32(os.Getpid()),
+		allowRollback: false,
+		readInfo:      readRunningWebDaemonInfo,
+		restart:       restartWebDaemonIfRunningTo,
+		rollback:      rollbackAndFreezeNow,
+		restartAfter:  restartWebDaemonWithFallbackTo,
+	}
+}
+
+type staleWebDaemonSyncResult struct {
+	attempted   bool
+	succeeded   bool
+	rolledBack  bool
+	prevVersion string
+	errMsg      string
+}
+
+// syncStaleWebDaemonIfNeeded restarts a running web daemon when its reported version in web.json
+// is older than binaryVer (e.g. after startup auto-apply swapped the binary on disk without
+// restarting the background service). Messages are written to out (use os.Stderr for CLI
+// startup paths so --json commands keep stdout clean).
+func syncStaleWebDaemonIfNeeded(targetExe, binaryVer string, out io.Writer, deps staleWebDaemonDeps) staleWebDaemonSyncResult {
+	if out == nil {
+		out = os.Stdout
+	}
+	info, alive := deps.readInfo()
+	if !alive || info.PID == 0 || info.PID == deps.selfPID || !isWebDaemonVersionStale(info.Version, binaryVer) {
+		return staleWebDaemonSyncResult{}
+	}
+	fmt.Fprintf(out, "检测到后台 web 守护进程仍运行旧版本 (%s)，正在无缝重启以切换至 %s...\n", displayDaemonVersion(info.Version), binaryVer)
+	wasRunning, startedOK, prevInfo, managedBySvc := deps.restart(targetExe, out)
+	if !wasRunning {
+		return staleWebDaemonSyncResult{}
+	}
+	res := staleWebDaemonSyncResult{
+		attempted:   true,
+		prevVersion: info.Version,
+	}
+	if !startedOK {
+		if deps.allowRollback && deps.rollback != nil {
+			fmt.Fprintf(os.Stderr, "[警告] 新版 %s web 守护进程启动失败，正在尝试自动冻结并回退至稳定版本...\n", binaryVer)
+			if rolledTo, rbErr := deps.rollback(targetExe, binaryVer, "升级后 web 守护进程未能健康启动"); rbErr == nil {
+				res.rolledBack = true
+				res.errMsg = fmt.Sprintf("升级 %s 启动失败，已自动回退至 %s", binaryVer, rolledTo)
+				fmt.Fprintf(os.Stderr, "[iFlyTerm] 已自动回退至 %s 并冻结 %s，正在重新拉起 web 服务...\n", rolledTo, binaryVer)
+				if deps.restartAfter != nil {
+					deps.restartAfter(targetExe, prevInfo, managedBySvc, out)
+				}
+				return res
+			} else {
+				res.errMsg = fmt.Sprintf("重启新版 web 守护进程失败且无法回退: %v", rbErr)
+				fmt.Fprintf(os.Stderr, "[警告] %s（请检查 web.log 或运行 iflyterm web-daemon stop && iflyterm web-daemon start）\n", res.errMsg)
+				return res
+			}
+		}
+		res.errMsg = fmt.Sprintf("重启新版 %s web 守护进程超时或失败，请检查 web.log 或运行 iflyterm web-daemon stop && iflyterm web-daemon start", binaryVer)
+		fmt.Fprintf(os.Stderr, "[警告] %s。\n", res.errMsg)
+		return res
+	}
+	curInfo, stillAlive := deps.readInfo()
+	if !stillAlive || (prevInfo.PID != 0 && curInfo.PID == prevInfo.PID) {
+		res.errMsg = "磁盘已是最新版本，但旧 web 服务未能自动切换，请手动重启 web 服务"
+		fmt.Fprintf(os.Stderr, "[警告] %s。\n", res.errMsg)
+		return res
+	}
+	if isWebDaemonVersionStale(curInfo.Version, binaryVer) {
+		res.errMsg = fmt.Sprintf("web 守护进程已重启 (PID=%d) 但运行版本仍为旧版 (%s)，请检查系统服务配置指向的可执行文件路径", curInfo.PID, displayDaemonVersion(curInfo.Version))
+		fmt.Fprintf(os.Stderr, "[警告] %s。\n", res.errMsg)
+		return res
+	}
+	res.succeeded = true
+	return res
 }
 
 func readRunningWebDaemonInfo() (savedWebDaemonInfo, bool) {
@@ -2777,17 +2948,24 @@ func waitForNewWebDaemon(oldPID uint32, timeout time.Duration) (uint32, bool) {
 }
 
 func restartWebDaemonIfRunning(targetExe string) (wasRunning bool, startedOK bool, prevInfo savedWebDaemonInfo, managedBySvc bool) {
+	return restartWebDaemonIfRunningTo(targetExe, os.Stdout)
+}
+
+func restartWebDaemonIfRunningTo(targetExe string, out io.Writer) (wasRunning bool, startedOK bool, prevInfo savedWebDaemonInfo, managedBySvc bool) {
+	if out == nil {
+		out = os.Stdout
+	}
 	info, running := readRunningWebDaemonInfo()
 	if !running {
 		return false, false, info, false
 	}
-	fmt.Printf("检测到 web 守护进程正在运行 (PID=%d)，正在无缝重启以应用新版本（不影响活跃终端页签）...\n", info.PID)
+	fmt.Fprintf(out, "检测到 web 守护进程正在运行 (PID=%d)，正在无缝重启以应用新版本（不影响活跃终端页签）...\n", info.PID)
 
 	// On Unix (macOS LaunchAgent with KeepAlive=true / Linux systemd --user), if the running PID
 	// is owned by the system service manager, restart directly via the manager to avoid stop+kickstart races.
 	if handled, desc := restartRunningManagedWebServiceDirect(info.PID, targetExe); handled {
 		if newPID, ok := waitForNewWebDaemon(info.PID, 6*time.Second); ok {
-			fmt.Printf("已通过 %s 重启新版 web 守护进程 (PID=%d)。\n", desc, newPID)
+			fmt.Fprintf(out, "已通过 %s 重启新版 web 守护进程 (PID=%d)。\n", desc, newPID)
 			return true, true, info, true
 		}
 		fmt.Fprintf(os.Stderr, "[警告] 已通过 %s 触发重启，但未在 6s 内检测到新版 web 守护进程就绪。\n", desc)
@@ -2803,7 +2981,7 @@ func restartWebDaemonIfRunning(targetExe string) (wasRunning bool, startedOK boo
 
 	if restarted, desc := startManagedWebServiceAfterStop(targetExe); restarted {
 		if newPID, ok := waitForNewWebDaemon(info.PID, 6*time.Second); ok {
-			fmt.Printf("已通过 %s 重新拉起新版 web 守护进程 (PID=%d)。\n", desc, newPID)
+			fmt.Fprintf(out, "已通过 %s 重新拉起新版 web 守护进程 (PID=%d)。\n", desc, newPID)
 			return true, true, info, true
 		}
 		// Do not blindly spawn an unmanaged orphan process when a managed service already failed to come up.
@@ -2817,7 +2995,7 @@ func restartWebDaemonIfRunning(targetExe string) (wasRunning bool, startedOK boo
 		return true, false, info, false
 	}
 	if newPID, ok := waitForNewWebDaemon(info.PID, 5*time.Second); ok {
-		fmt.Printf("新版 web 守护进程已启动 (PID=%d)。\n", newPID)
+		fmt.Fprintf(out, "新版 web 守护进程已启动 (PID=%d)。\n", newPID)
 		return true, true, info, false
 	}
 	fmt.Fprintln(os.Stderr, "[警告] 未在超时内检测到新版 web 守护进程就绪。")
@@ -2825,6 +3003,13 @@ func restartWebDaemonIfRunning(targetExe string) (wasRunning bool, startedOK boo
 }
 
 func restartWebDaemonWithFallback(targetExe string, prevInfo savedWebDaemonInfo, managedBySvc bool) {
+	restartWebDaemonWithFallbackTo(targetExe, prevInfo, managedBySvc, os.Stdout)
+}
+
+func restartWebDaemonWithFallbackTo(targetExe string, prevInfo savedWebDaemonInfo, managedBySvc bool, out io.Writer) {
+	if out == nil {
+		out = os.Stdout
+	}
 	// Ensure any lingering failed new daemon process is stopped before restarting LKG.
 	if curInfo, alive := readRunningWebDaemonInfo(); alive && curInfo.PID != 0 {
 		_ = stopRunningWebDaemon(curInfo.PID)
@@ -2833,7 +3018,7 @@ func restartWebDaemonWithFallback(targetExe string, prevInfo savedWebDaemonInfo,
 	}
 	if restarted, desc := startManagedWebServiceAfterStop(targetExe); restarted {
 		if newPID, ok := waitForNewWebDaemon(0, 6*time.Second); ok {
-			fmt.Printf("已通过 %s 重新拉起回退版本 web 守护进程 (PID=%d)。\n", desc, newPID)
+			fmt.Fprintf(out, "已通过 %s 重新拉起回退版本 web 守护进程 (PID=%d)。\n", desc, newPID)
 			return
 		}
 		if managedBySvc {
@@ -2847,6 +3032,6 @@ func restartWebDaemonWithFallback(targetExe string, prevInfo savedWebDaemonInfo,
 		return
 	}
 	if newPID, ok := waitForNewWebDaemon(0, 5*time.Second); ok {
-		fmt.Printf("回退版本 web 守护进程已恢复运行 (PID=%d)。\n", newPID)
+		fmt.Fprintf(out, "回退版本 web 守护进程已恢复运行 (PID=%d)。\n", newPID)
 	}
 }
