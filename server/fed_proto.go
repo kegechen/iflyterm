@@ -77,26 +77,32 @@ const (
 	FedErrUnauthorized               = "unauthorized"
 	FedErrBadRequest                 = "bad_request"
 	FedErrNotFound                   = "not_found"
+	FedErrActionHashMismatch         = "action_hash_mismatch"
+	FedErrTurnInactive               = "turn_inactive"
+	FedErrPeerFPMismatch             = "peer_fp_mismatch"
+	FedErrPeerNodeMismatch           = "peer_node_mismatch"
+	FedErrTargetFPMismatch           = "target_fp_mismatch"
 
 	// Protocol bounds.
-	fedDefaultMaxHops       = 3
-	fedHardMaxHops          = 5
-	fedDefaultTTLSec        = 900
-	fedHardMaxTTLSec        = 3600
-	fedTTLClockSkewMs       = 5000
-	fedMaxTraceFanout       = 10
-	fedMaxResultBodyBytes   = 32 * 1024
-	fedResultBodyTTL        = 24 * time.Hour
-	fedMaxTrackedReqs       = 512
-	fedMaxSeenMsgIDs        = 2048
-	fedMaxTrackedTraces     = 2048
-	fedMaxRateBuckets       = 2048
-	fedRateBucketIdleTTL    = 10 * time.Minute
-	fedRateLimitQPM         = 10
-	fedRateLimitBurst       = 3
-	fedCBFailureThreshold   = 3
-	fedCBDefaultCooldown    = 30 * time.Second
-	fedTurnStateFilePrefix  = "wt_pid_"
+	fedDefaultMaxHops           = 3
+	fedHardMaxHops              = 5
+	fedDefaultTTLSec            = 900
+	fedHardMaxTTLSec            = 3600
+	fedTTLClockSkewMs           = 5000
+	fedMaxTraceFanout           = 10
+	fedMaxResultBodyBytes       = 32 * 1024
+	fedResultBodyTTL            = 24 * time.Hour
+	fedMaxTrackedReqs           = 512
+	fedMaxSeenMsgIDs            = 2048
+	fedMaxTrackedTraces         = 2048
+	fedMaxRateBuckets           = 2048
+	fedRateBucketIdleTTL        = 10 * time.Minute
+	fedRateLimitQPM             = 10
+	fedRateLimitBurst           = 3
+	fedCBFailureThreshold       = 3
+	fedCBDefaultCooldown        = 30 * time.Second
+	fedTurnStateFilePrefix      = "wt_pid_"
+	fedApprovalTicketFilePrefix = "ticket_"
 )
 
 // Federation asynchronous request states (§5.3).
@@ -758,20 +764,24 @@ func MarkActiveFedTurnDoneSent(wtPID uint32, reqID string) error {
 	})
 }
 
-// ClearActiveFedTurn removes wt_pid_<wtPID>.json ONLY on deterministic idle termination (Stop / SIGINT / timeout).
+// ClearActiveFedTurn removes wt_pid_<wtPID>.json and synchronously purges all pending
+// M3.5 approvals and unconsumed pre-approval tickets for wtPID on deterministic idle termination.
 func ClearActiveFedTurn(wtPID uint32) error {
 	if wtPID == 0 {
 		return nil
 	}
 	fedTurnStateMu.Lock()
-	defer fedTurnStateMu.Unlock()
-	return withRelayStoreLock(func() error {
-		err := os.Remove(fedTurnStateFilePath(wtPID))
-		if os.IsNotExist(err) {
+	err := withRelayStoreLock(func() error {
+		clearFedApprovalTicketsInDirLocked(stateRootDir(), wtPID)
+		rmErr := os.Remove(fedTurnStateFilePath(wtPID))
+		if os.IsNotExist(rmErr) {
 			return nil
 		}
-		return err
+		return rmErr
 	})
+	fedTurnStateMu.Unlock()
+	notifyFedTurnCleared(wtPID)
+	return err
 }
 
 // HasAnyActiveFedTurn reports whether ANY wt_pid_<N>.json guard file currently exists

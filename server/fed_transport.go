@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -204,18 +205,21 @@ func (a *inFlightFedP2PAttempt) closeResources() {
 }
 
 type activeFedPairing struct {
-	code        string
-	createdAt   time.Time
-	expiresAt   time.Time
-	attempts    int
-	maxAttempts int
-	lastAttempt time.Time
-	inFlight    bool
-	consumed    bool
-	locked      bool
-	pairedHost  *PairedHost
-	doneCh      chan struct{}
-	closeOnce   sync.Once
+	code               string
+	expectedPeerNodeID string
+	expectedPeerFP     string
+	peerLabel          string
+	createdAt          time.Time
+	expiresAt          time.Time
+	attempts           int
+	maxAttempts        int
+	lastAttempt        time.Time
+	inFlight           bool
+	consumed           bool
+	locked             bool
+	pairedHost         *PairedHost
+	doneCh             chan struct{}
+	closeOnce          sync.Once
 }
 
 func (p *activeFedPairing) finish() {
@@ -376,6 +380,7 @@ type FedManager struct {
 	audit           *FedAuditLogger
 	cb              *FedCircuitBreaker
 	executor        FedSessionExecutor
+	approvalMgr     *fedApprovalManager
 	sessionResolver func(rawRef string) string // Normalizes alias:/short: -> conv:<cid>/pid:<n> before loop/grant checks
 	hostLabel       string
 	fedChanLn       *chanListener
@@ -656,7 +661,12 @@ func (m *FedManager) Stop() {
 	m.authMu.Lock()
 	m.stopped = true
 	m.fedSessionEpoch++
+	am := m.approvalMgr
+	m.approvalMgr = nil
 	m.authMu.Unlock()
+	if am != nil {
+		am.Close()
+	}
 
 	m.closeAllFedSessions("federation manager stopped")
 	_ = m.fedChanLn.Close()
@@ -664,6 +674,23 @@ func (m *FedManager) Stop() {
 	if m.outerHTTPClient != nil {
 		m.outerHTTPClient.CloseIdleConnections()
 	}
+}
+
+func (m *FedManager) setApprovalManager(am *fedApprovalManager) {
+	m.authMu.Lock()
+	old := m.approvalMgr
+	m.approvalMgr = am
+	m.authMu.Unlock()
+	if old != nil && old != am {
+		old.Close()
+	}
+}
+
+// ApprovalManager returns the attached M3.5 fedApprovalManager (if registered).
+func (m *FedManager) ApprovalManager() *fedApprovalManager {
+	m.authMu.Lock()
+	defer m.authMu.Unlock()
+	return m.approvalMgr
 }
 
 // CloseAllOnRelaySwitch is called when RelayManager stops or switches account/URL.
@@ -1126,6 +1153,16 @@ func (m *FedManager) HandleIncomingFedPairConn(parentCtx context.Context, tlsCon
 		writeResp(FedPairResp{OK: false, ErrorCode: "expired", Message: "配对码已过期"})
 		return
 	}
+	if ps.expectedPeerFP != "" && subtle.ConstantTimeCompare([]byte(strings.ToLower(peerFP)), []byte(ps.expectedPeerFP)) != 1 {
+		m.authMu.Unlock()
+		writeResp(FedPairResp{OK: false, ErrorCode: FedErrPeerFPMismatch, Message: "对端 TLS 证书指纹与手机钉扎指纹不匹配"})
+		return
+	}
+	if ps.expectedPeerNodeID != "" && !strings.EqualFold(req.HostNodeID, ps.expectedPeerNodeID) {
+		m.authMu.Unlock()
+		writeResp(FedPairResp{OK: false, ErrorCode: FedErrPeerNodeMismatch, Message: "对端 node_id 与手机钉扎节点不匹配"})
+		return
+	}
 	if !ps.lastAttempt.IsZero() && now.Sub(ps.lastAttempt) < time.Second {
 		m.authMu.Unlock()
 		writeResp(FedPairResp{OK: false, ErrorCode: "rate_limited", Message: "尝试过于频繁，请稍后重试"})
@@ -1149,6 +1186,7 @@ func (m *FedManager) HandleIncomingFedPairConn(parentCtx context.Context, tlsCon
 		writeResp(FedPairResp{OK: false, ErrorCode: errCode, Message: errMsg})
 		return
 	}
+	pinnedLabel := ps.peerLabel
 	ps.inFlight = true
 	m.authMu.Unlock()
 
@@ -1158,11 +1196,15 @@ func (m *FedManager) HandleIncomingFedPairConn(parentCtx context.Context, tlsCon
 		m.authMu.Unlock()
 	}()
 
+	hostLabel := strings.TrimSpace(req.HostLabel)
+	if hostLabel == "" {
+		hostLabel = pinnedLabel
+	}
 	cfg, _ := m.currentRelayConfig()
 	saved, serr := m.store.UpsertPairedHost(&PairedHost{
 		HostFP:     peerFP,
 		NodeID:     req.HostNodeID,
-		HostLabel:  req.HostLabel,
+		HostLabel:  hostLabel,
 		OS:         req.OS,
 		ProtoCaps:  req.ProtoCaps,
 		RelayURL:   cfg.EffectiveRelayURL(),

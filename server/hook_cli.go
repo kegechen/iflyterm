@@ -1590,7 +1590,7 @@ func maybeEnforceFedTurnGuardForDir(w io.Writer, cliKind, event, stateDir string
 		return false
 	}
 
-	// Tier 2: controlled_task — workspace fence + dangerous shell blocking (P0-2).
+	// Tier 2: controlled_task — workspace fence + safe command prefix allowlist + M3.5 two-phase pre-approval (P0-2, M3.5).
 	if turn.Tier == FedTierControlledTask {
 		for _, p := range info.ToolTargetPaths {
 			if !isPathWithinFedAllowedRoots(p, info.Cwd, turn.AllowedRoots) {
@@ -1604,7 +1604,7 @@ func maybeEnforceFedTurnGuardForDir(w io.Writer, cliKind, event, stateDir string
 				return true
 			}
 			// P0-2c: Validate Shell execution working directory is inside AllowedRoots.
-			if strings.TrimSpace(info.Cwd) != "" && !isPathWithinFedAllowedRoots(info.Cwd, "", turn.AllowedRoots) {
+			if len(turn.AllowedRoots) == 0 || (strings.TrimSpace(info.Cwd) != "" && !isPathWithinFedAllowedRoots(info.Cwd, "", turn.AllowedRoots)) {
 				writeHookDenyJSON(w, cliKind, "[iFlyTerm 跨机护栏] controlled_task 档位禁止在工作区目录围栏之外执行 Shell 命令。")
 				return true
 			}
@@ -1613,6 +1613,29 @@ func maybeEnforceFedTurnGuardForDir(w io.Writer, cliKind, event, stateDir string
 				writeHookDenyJSON(w, cliKind, "[iFlyTerm 跨机护栏] controlled_task 档位已拦截高危 Shell 命令（强推/强制删除/系统服务修改/外传或编码执行）。")
 				return true
 			}
+			// M3.5 3.1A: Direct pass-through ONLY for metacharacter-free allowlisted dev commands inside AllowedRoots.
+			if isFedSafeControlledShellCommand(info.ToolCommand, info.Cwd, stateDir, turn.AllowedRoots) {
+				return false
+			}
+			// M3.5 3.1B: Two-phase non-blocking action_hash pre-approval flow.
+			actionHash := ComputeFedApprovalActionHash(
+				turn.ReqID,
+				wtPID,
+				normTool,
+				canonicalFedApprovalCwd(info.Cwd),
+				canonicalFedApprovalTarget(info.ToolCommand, info.ToolTargetPaths, info.Cwd),
+			)
+			// Phase 3: Check & atomically consume a valid single-use pre-approved ticket.
+			if consumeFedApprovalTicketFromDir(stateDir, wtPID, turn.ReqID, actionHash, time.Now()) {
+				return false
+			}
+			// Phase 1: Register pending approval with local daemon (<250ms timeout) and immediately DENY.
+			if approvalID, ok := requestFedPendingApprovalFromDir(stateDir, wtPID, turn, normTool, info.Cwd, info.ToolCommand, actionHash); ok {
+				writeHookDenyJSON(w, cliKind, fmt.Sprintf("[iFlyTerm 跨机审批] 命令未在自动白名单内，已提交机主人工审批（approval_id=%s）。请暂停并等待机主批准后重试完全一致的命令。", approvalID))
+				return true
+			}
+			writeHookDenyJSON(w, cliKind, "[iFlyTerm 跨机审批] 命令未在自动白名单内，提交机主人工审批失败（本机守护未就绪），按 Fail-Closed 策略拒绝执行。")
+			return true
 		}
 		return false
 	}

@@ -455,6 +455,11 @@ func requireFedPrivilegedAuth(
 	webToken string,
 	noAuth bool,
 ) bool {
+	// Channel 1b: Independent PID-bound admin.json CLI control plane auth on direct loopback
+	// (strictly verifies loopback IP, no relay, no Origin/proxy/agent headers, and live daemon PID).
+	if verifyLoopbackAdminHeader(r) {
+		return true
+	}
 	if !checkAuth(w, r) {
 		return false
 	}
@@ -477,11 +482,6 @@ func requireFedPrivilegedAuth(
 			"message": "手机设备未授权或已被吊销",
 		})
 		return false
-	}
-
-	// Channel 1b: Independent admin.json CLI control plane auth on direct loopback.
-	if verifyLoopbackAdminHeader(r) {
-		return true
 	}
 
 	// Channel 2: Reject ordinary loopback Bearer token / CLI / MCP headers on privileged write routes (P0-1, P0-2).
@@ -2072,6 +2072,9 @@ func registerFedControlRoutes(
 		}
 		writeFedJSON(w, http.StatusOK, map[string]any{"ok": true, "entries": entries})
 	})
+
+	// M3.5: controlled_task two-phase pre-approval routes + mobile mTLS dual-host_fp bridged pairing routes.
+	registerFedM35Routes(mux, fedMgr, exec, relayMgr, checkAuth, privAuth)
 }
 
 // --- Admin Plane Routes (/admin/fed/* on isolated RelayAdminServer 127.0.0.1:0, §7.2 A) ---
