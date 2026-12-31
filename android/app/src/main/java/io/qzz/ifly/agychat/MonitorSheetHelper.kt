@@ -42,6 +42,63 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
 
+/**
+ * Pure-JVM pagination helpers for MonitorSheetHelper (sessions & background tasks lazy loading).
+ * Matches server GET /api/agy/monitor contract (default 5, step +10, hard cap 200).
+ */
+object MonitorPaginationLogic {
+    const val DEFAULT_LIMIT = 5
+    const val PAGE_STEP = 10
+    const val MAX_LIMIT = 200
+
+    fun nextLimit(currentLimit: Int): Int {
+        val base = currentLimit.coerceAtLeast(DEFAULT_LIMIT)
+        return (base + PAGE_STEP).coerceAtMost(MAX_LIMIT)
+    }
+
+    /**
+     * Guards against double-tap re-entrancy or redundant requests once MAX_LIMIT is already shown.
+     */
+    fun canRequestLoadMore(
+        hasMore: Boolean,
+        isLoadingAny: Boolean,
+        currentLimit: Int,
+        shown: Int
+    ): Boolean {
+        if (!hasMore || isLoadingAny) return false
+        val next = nextLimit(currentLimit)
+        return !(next == currentLimit && shown >= MAX_LIMIT)
+    }
+
+    fun remainingCount(total: Int, shown: Int): Int {
+        val cappedTotal = minOf(total.coerceAtLeast(0), MAX_LIMIT)
+        val safeShown = shown.coerceAtLeast(0)
+        return (cappedTotal - safeShown).coerceAtLeast(1)
+    }
+
+    fun formatLoadMoreSessionsLabel(total: Int, shown: Int, isLoading: Boolean): String {
+        if (isLoading) return "加载中…"
+        return "加载更多历史会话（还有 ${remainingCount(total, shown)} 条）"
+    }
+
+    fun formatLoadMoreTasksLabel(total: Int, shown: Int, isLoading: Boolean): String {
+        if (isLoading) return "加载中…"
+        return "加载更多历史任务（还有 ${remainingCount(total, shown)} 条）"
+    }
+
+    /**
+     * Concise progress subtitle when completed history is partially displayed.
+     * Returns empty string for legacy servers that omit history totals or when all history is visible.
+     */
+    fun formatHistoryProgressHint(total: Int, shown: Int, hasMore: Boolean): String {
+        val safeTotal = total.coerceAtLeast(0)
+        val safeShown = shown.coerceAtLeast(0)
+        if (safeTotal <= 0) return ""
+        if (!hasMore && safeShown >= safeTotal) return ""
+        return "已完成（已显示 $safeShown / 共 $safeTotal）"
+    }
+}
+
 object MonitorSheetHelper {
 
     const val TAB_SESSIONS = 0
@@ -461,6 +518,10 @@ object MonitorSheetHelper {
         var latestPayload: MonitorPayload? = null
         var lastRbuildLoaded = false
         var isLoadingBuilds = false
+        var subagentHistoryLimit = MonitorPaginationLogic.DEFAULT_LIMIT
+        var taskHistoryLimit = MonitorPaginationLogic.DEFAULT_LIMIT
+        var isLoadingMoreSessions = false
+        var isLoadingMoreTasks = false
         var reqSerial = 0
         var fetchJob: Job? = null
 
@@ -480,7 +541,40 @@ object MonitorSheetHelper {
             bar.updateTabTitle(TAB_CONTEXT, "Context$ctxPct")
         }
 
-        lateinit var loadData: (Boolean) -> Unit
+        lateinit var loadData: (Boolean, String?, Int?) -> Unit
+        lateinit var renderCurrentTab: () -> Unit
+
+        fun requestLoadMoreSessions() {
+            val current = latestPayload ?: return
+            if (!MonitorPaginationLogic.canRequestLoadMore(
+                    hasMore = current.subagentsHistoryHasMore,
+                    isLoadingAny = isLoadingMoreSessions || isLoadingMoreTasks,
+                    currentLimit = subagentHistoryLimit,
+                    shown = current.subagentsHistoryShown
+                )
+            ) return
+            val prevLimit = subagentHistoryLimit
+            subagentHistoryLimit = MonitorPaginationLogic.nextLimit(prevLimit)
+            isLoadingMoreSessions = true
+            renderCurrentTab()
+            loadData(false, "sessions", prevLimit)
+        }
+
+        fun requestLoadMoreTasks() {
+            val current = latestPayload ?: return
+            if (!MonitorPaginationLogic.canRequestLoadMore(
+                    hasMore = current.tasksHistoryHasMore,
+                    isLoadingAny = isLoadingMoreSessions || isLoadingMoreTasks,
+                    currentLimit = taskHistoryLimit,
+                    shown = current.tasksHistoryShown
+                )
+            ) return
+            val prevLimit = taskHistoryLimit
+            taskHistoryLimit = MonitorPaginationLogic.nextLimit(prevLimit)
+            isLoadingMoreTasks = true
+            renderCurrentTab()
+            loadData(false, "tasks", prevLimit)
+        }
 
         fun addLoadingHint(container: LinearLayout) {
             container.addView(TextView(context).apply {
@@ -491,7 +585,7 @@ object MonitorSheetHelper {
             })
         }
 
-        fun renderCurrentTab() {
+        renderCurrentTab = {
             updateTabStyles()
             sessionsBody.removeAllViews()
             tasksBody.removeAllViews()
@@ -509,71 +603,91 @@ object MonitorSheetHelper {
                 } else {
                     addLoadingHint(tasksBody)
                 }
-                return
-            }
+            } else {
+                val onOpenLog: (AgyBgTask) -> Unit = { task ->
+                    if (task.logPath.isBlank()) {
+                        Toast.makeText(context, "该任务暂无日志文件", Toast.LENGTH_SHORT).show()
+                    } else {
+                        context.startActivity(
+                            Intent(context, FilePreviewActivity::class.java).apply {
+                                putExtra(FilePreviewActivity.EXTRA_HOST_ID, openedHostId)
+                                putExtra(FilePreviewActivity.EXTRA_REMOTE_PATH, task.logPath)
+                                putExtra(FilePreviewActivity.EXTRA_FILE_NAME, "${task.taskId}.log")
+                            }
+                        )
+                    }
+                }
 
-            val onOpenLog: (AgyBgTask) -> Unit = { task ->
-                if (task.logPath.isBlank()) {
-                    Toast.makeText(context, "该任务暂无日志文件", Toast.LENGTH_SHORT).show()
+                if (hasSessionContext) {
+                    val activeId = conversationId.ifBlank { payload.conversationId }
+                    renderSessionsTab(
+                        context = context,
+                        parent = sessionsBody,
+                        payload = payload,
+                        activeConversationId = activeId,
+                        loadingMore = isLoadingMoreSessions,
+                        anyLoadingMore = isLoadingMoreSessions || isLoadingMoreTasks,
+                        onSelect = { entry ->
+                            dialog.dismiss()
+                            onSelectSession?.invoke(entry)
+                        },
+                        onLoadMore = { requestLoadMoreSessions() }
+                    )
+                    renderTasksCard(
+                        context = context,
+                        parent = tasksBody,
+                        payload = payload,
+                        loadingMore = isLoadingMoreTasks,
+                        anyLoadingMore = isLoadingMoreSessions || isLoadingMoreTasks,
+                        onOpenLog = onOpenLog,
+                        onLoadMore = { requestLoadMoreTasks() }
+                    )
+                    renderBuildsCard(
+                        context = context,
+                        parent = tasksBody,
+                        payload = payload,
+                        rbuildQueried = lastRbuildLoaded,
+                        loadingBuilds = isLoadingBuilds,
+                        onQueryRbuild = { loadData(true, null, null) }
+                    )
+                    renderContextTab(
+                        context = context,
+                        parent = contextBody,
+                        ctx = payload.context,
+                        activeConvId = conversationId.ifBlank { payload.conversationId },
+                        rootConvId = rootConversationId.ifBlank { payload.rootConversationId },
+                        sessions = payload.sessions
+                    )
                 } else {
-                    context.startActivity(
-                        Intent(context, FilePreviewActivity::class.java).apply {
-                            putExtra(FilePreviewActivity.EXTRA_HOST_ID, openedHostId)
-                            putExtra(FilePreviewActivity.EXTRA_REMOTE_PATH, task.logPath)
-                            putExtra(FilePreviewActivity.EXTRA_FILE_NAME, "${task.taskId}.log")
-                        }
+                    renderBuildsCard(
+                        context = context,
+                        parent = tasksBody,
+                        payload = payload,
+                        rbuildQueried = lastRbuildLoaded,
+                        loadingBuilds = isLoadingBuilds,
+                        onQueryRbuild = { loadData(true, null, null) }
                     )
                 }
             }
-
-            if (hasSessionContext) {
-                val activeId = conversationId.ifBlank { payload.conversationId }
-                renderSessionsTab(
-                    context = context,
-                    parent = sessionsBody,
-                    payload = payload,
-                    activeConversationId = activeId,
-                    onSelect = { entry ->
-                        dialog.dismiss()
-                        onSelectSession?.invoke(entry)
-                    }
-                )
-                renderTasksCard(context, tasksBody, payload.tasks, onOpenLog)
-                renderBuildsCard(
-                    context = context,
-                    parent = tasksBody,
-                    payload = payload,
-                    rbuildQueried = lastRbuildLoaded,
-                    loadingBuilds = isLoadingBuilds,
-                    onQueryRbuild = { loadData(true) }
-                )
-                renderContextTab(
-                    context = context,
-                    parent = contextBody,
-                    ctx = payload.context,
-                    activeConvId = conversationId.ifBlank { payload.conversationId },
-                    rootConvId = rootConversationId.ifBlank { payload.rootConversationId },
-                    sessions = payload.sessions
-                )
-            } else {
-                renderBuildsCard(
-                    context = context,
-                    parent = tasksBody,
-                    payload = payload,
-                    rbuildQueried = lastRbuildLoaded,
-                    loadingBuilds = isLoadingBuilds,
-                    onQueryRbuild = { loadData(true) }
-                )
-            }
         }
 
-        loadData = { includeRbuild ->
+        loadData = { includeRbuild, loadMoreTarget, rollbackLimit ->
             val mySerial = ++reqSerial
             fetchJob?.cancel()
+            val hadLoadingMore = isLoadingMoreSessions || isLoadingMoreTasks
             isLoadingBuilds = includeRbuild
-            tvStatus.text = if (includeRbuild) "正在查询会话与构建工具状态 (rbuild / winbuild)..." else "正在刷新实时状态..."
+            isLoadingMoreSessions = loadMoreTarget == "sessions"
+            isLoadingMoreTasks = loadMoreTarget == "tasks"
+            val reqSubagentLimit = subagentHistoryLimit
+            val reqTaskLimit = taskHistoryLimit
+            tvStatus.text = when {
+                loadMoreTarget == "sessions" -> "正在加载更多历史会话..."
+                loadMoreTarget == "tasks" -> "正在加载更多历史任务..."
+                includeRbuild -> "正在查询会话与构建工具状态 (rbuild / winbuild)..."
+                else -> "正在刷新实时状态..."
+            }
             btnRefresh.isEnabled = false
-            if (latestPayload != null && activeTab == TAB_TASKS && includeRbuild) {
+            if (latestPayload != null && ((activeTab == TAB_TASKS && includeRbuild) || (hadLoadingMore && loadMoreTarget == null))) {
                 renderCurrentTab()
             }
             val reqTag = HostTag(openedHostId, openedEpoch)
@@ -585,7 +699,9 @@ object MonitorSheetHelper {
                             rootConversationId = rootConversationId,
                             wtPid = wtPid,
                             includeRbuild = includeRbuild,
-                            hostTag = reqTag
+                            hostTag = reqTag,
+                            subagentHistoryLimit = reqSubagentLimit,
+                            taskHistoryLimit = reqTaskLimit
                         )
                     }
                     if (!dialog.isShowing || app.currentHostEpoch() != openedEpoch || mySerial != reqSerial) {
@@ -595,6 +711,8 @@ object MonitorSheetHelper {
                         lastRbuildLoaded = true
                         isLoadingBuilds = false
                     }
+                    isLoadingMoreSessions = false
+                    isLoadingMoreTasks = false
                     // Preserve previously loaded external build statuses on lightweight refreshes.
                     val merged = if (!includeRbuild && latestPayload != null &&
                         payload.externalBuilds.isEmpty() && payload.rbuildStatus.isBlank()
@@ -613,12 +731,20 @@ object MonitorSheetHelper {
                     throw e
                 } catch (t: Throwable) {
                     if (!dialog.isShowing || mySerial != reqSerial) return@launch
+                    if (rollbackLimit != null) {
+                        if (loadMoreTarget == "sessions") subagentHistoryLimit = rollbackLimit
+                        if (loadMoreTarget == "tasks") taskHistoryLimit = rollbackLimit
+                    }
                     isLoadingBuilds = false
+                    isLoadingMoreSessions = false
+                    isLoadingMoreTasks = false
                     tvStatus.text = "获取失败: ${t.message}"
                     if (latestPayload != null) renderCurrentTab()
                 } finally {
                     if (mySerial == reqSerial) {
                         isLoadingBuilds = false
+                        isLoadingMoreSessions = false
+                        isLoadingMoreTasks = false
                         btnRefresh.isEnabled = true
                     }
                 }
@@ -629,13 +755,13 @@ object MonitorSheetHelper {
             if (activeTab != idx) {
                 activeTab = idx
                 if (activeTab == TAB_TASKS && !lastRbuildLoaded && !isLoadingBuilds) {
-                    loadData(true)
+                    loadData(true, null, null)
                 }
             }
         }
 
         btnRefresh.setOnClickListener {
-            loadData(activeTab == TAB_TASKS || lastRbuildLoaded)
+            loadData(activeTab == TAB_TASKS || lastRbuildLoaded, null, null)
         }
 
         updateTabStyles()
@@ -675,7 +801,53 @@ object MonitorSheetHelper {
         }
         dialog.show()
 
-        loadData(activeTab == TAB_TASKS)
+        loadData(activeTab == TAB_TASKS, null, null)
+    }
+
+    private fun makeLoadMoreButton(
+        context: Context,
+        label: String,
+        isLoading: Boolean,
+        enabled: Boolean,
+        onClick: () -> Unit
+    ): TextView {
+        val dp = context.resources.displayMetrics.density
+        val textColor = ContextCompat.getColor(context, R.color.fed_blue_text)
+        val bgColor = ContextCompat.getColor(context, R.color.fed_blue_bg)
+        val borderColor = ContextCompat.getColor(context, R.color.fed_blue_border)
+        val rippleColor = ContextCompat.getColor(context, R.color.fed_ripple_blue)
+        return TextView(context).apply {
+            text = label
+            textSize = 12.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(textColor)
+            gravity = Gravity.CENTER
+            minHeight = (44 * dp).toInt()
+            minimumHeight = (44 * dp).toInt()
+            background = FedUiHelper.buildPillRippleDrawable(
+                context = context,
+                fillColor = bgColor,
+                strokeColor = borderColor,
+                rippleColor = rippleColor,
+                cornerRadiusDp = 999f
+            )
+            setPadding(
+                (18 * dp).toInt(),
+                (10 * dp).toInt(),
+                (18 * dp).toInt(),
+                (10 * dp).toInt()
+            )
+            isEnabled = enabled && !isLoading
+            isClickable = enabled && !isLoading
+            isFocusable = enabled && !isLoading
+            alpha = if (isLoading || !enabled) 0.55f else 1f
+            contentDescription = label
+            setOnClickListener {
+                if (!isLoading && enabled) {
+                    onClick()
+                }
+            }
+        }
     }
 
     private fun makeSectionCard(context: Context): LinearLayout {
@@ -703,7 +875,10 @@ object MonitorSheetHelper {
         parent: LinearLayout,
         payload: MonitorPayload,
         activeConversationId: String,
-        onSelect: (AgySessionEntry) -> Unit
+        loadingMore: Boolean,
+        anyLoadingMore: Boolean,
+        onSelect: (AgySessionEntry) -> Unit,
+        onLoadMore: () -> Unit
     ) {
         val dp = context.resources.displayMetrics.density
         val sessions = if (payload.sessions.isNotEmpty()) {
@@ -736,7 +911,24 @@ object MonitorSheetHelper {
         } else {
             "会话切换 · ${summaryBits.joinToString(" · ")}"
         }
-        card.addView(makeSectionTitle(context, headerTitle))
+        val historyHint = MonitorPaginationLogic.formatHistoryProgressHint(
+            total = payload.subagentsHistoryTotal,
+            shown = payload.subagentsHistoryShown,
+            hasMore = payload.subagentsHistoryHasMore
+        )
+        card.addView(makeSectionTitle(context, headerTitle).apply {
+            if (historyHint.isNotBlank()) {
+                setPadding(0, 0, 0, (2 * dp).toInt())
+            }
+        })
+        if (historyHint.isNotBlank()) {
+            card.addView(TextView(context).apply {
+                text = historyHint
+                textSize = 11.5f
+                setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                setPadding(0, 0, 0, (8 * dp).toInt())
+            })
+        }
 
         if (sessions.isEmpty()) {
             card.addView(TextView(context).apply {
@@ -860,7 +1052,32 @@ object MonitorSheetHelper {
                 )
             }
 
-            if (subCount == 0 && btwCount == 0) {
+            if (payload.subagentsHistoryHasMore) {
+                val btnLoadMore = makeLoadMoreButton(
+                    context = context,
+                    label = MonitorPaginationLogic.formatLoadMoreSessionsLabel(
+                        total = payload.subagentsHistoryTotal,
+                        shown = payload.subagentsHistoryShown,
+                        isLoading = loadingMore
+                    ),
+                    isLoading = loadingMore,
+                    enabled = !anyLoadingMore,
+                    onClick = onLoadMore
+                )
+                card.addView(
+                    btnLoadMore,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        gravity = Gravity.CENTER_HORIZONTAL
+                        topMargin = (4 * dp).toInt()
+                        bottomMargin = (2 * dp).toInt()
+                    }
+                )
+            }
+
+            if (subCount == 0 && btwCount == 0 && !payload.subagentsHistoryHasMore) {
                 card.addView(TextView(context).apply {
                     text = "提示：使用 /btw 旁路提问或触发子 Agent 后，分支会话会自动出现在此处，点击即可像终端上下键一样快速切换。"
                     textSize = 11.5f
@@ -1064,18 +1281,45 @@ object MonitorSheetHelper {
     private fun renderTasksCard(
         context: Context,
         parent: LinearLayout,
-        tasks: List<AgyBgTask>,
-        onOpenLog: (AgyBgTask) -> Unit
+        payload: MonitorPayload,
+        loadingMore: Boolean,
+        anyLoadingMore: Boolean,
+        onOpenLog: (AgyBgTask) -> Unit,
+        onLoadMore: () -> Unit
     ) {
+        val tasks = payload.tasks
         val dp = context.resources.displayMetrics.density
         val card = makeSectionCard(context)
         val runningCnt = tasks.count { it.status == "running" }
+        val historyHint = MonitorPaginationLogic.formatHistoryProgressHint(
+            total = payload.tasksHistoryTotal,
+            shown = payload.tasksHistoryShown,
+            hasMore = payload.tasksHistoryHasMore
+        )
         val headerText = if (runningCnt > 0) {
-            "后台 Shell / 工作流 Task（${runningCnt} 运行中 / 共 ${tasks.size}）"
+            if (historyHint.isNotBlank()) {
+                "后台 Shell / 工作流 Task（${runningCnt} 运行中）"
+            } else {
+                "后台 Shell / 工作流 Task（${runningCnt} 运行中 / 共 ${tasks.size}）"
+            }
+        } else if (historyHint.isNotBlank()) {
+            "后台 Shell / 工作流 Task"
         } else {
             "后台 Shell / 工作流 Task（最近 ${tasks.size} 条）"
         }
-        card.addView(makeSectionTitle(context, headerText))
+        card.addView(makeSectionTitle(context, headerText).apply {
+            if (historyHint.isNotBlank()) {
+                setPadding(0, 0, 0, (2 * dp).toInt())
+            }
+        })
+        if (historyHint.isNotBlank()) {
+            card.addView(TextView(context).apply {
+                text = historyHint
+                textSize = 11.5f
+                setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                setPadding(0, 0, 0, (8 * dp).toInt())
+            })
+        }
 
         if (tasks.isEmpty()) {
             card.addView(TextView(context).apply {
@@ -1174,6 +1418,31 @@ object MonitorSheetHelper {
                     }
                 )
             }
+        }
+
+        if (payload.tasksHistoryHasMore) {
+            val btnLoadMore = makeLoadMoreButton(
+                context = context,
+                label = MonitorPaginationLogic.formatLoadMoreTasksLabel(
+                    total = payload.tasksHistoryTotal,
+                    shown = payload.tasksHistoryShown,
+                    isLoading = loadingMore
+                ),
+                isLoading = loadingMore,
+                enabled = !anyLoadingMore,
+                onClick = onLoadMore
+            )
+            card.addView(
+                btnLoadMore,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    topMargin = (4 * dp).toInt()
+                    bottomMargin = (2 * dp).toInt()
+                }
+            )
         }
 
         parent.addView(

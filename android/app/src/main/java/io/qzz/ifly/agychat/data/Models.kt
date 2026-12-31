@@ -713,7 +713,15 @@ data class MonitorPayload(
     val localBuilds: List<LocalBuildProc>,
     val externalBuilds: List<ExternalBuildStatus> = emptyList(),
     val rbuildStatus: String,
-    val serverTime: String
+    val serverTime: String,
+    val subagentsHistoryTotal: Int = 0,
+    val subagentsHistoryShown: Int = 0,
+    val subagentsHistoryHasMore: Boolean = false,
+    val subagentsHistoryLimit: Int = 0,
+    val tasksHistoryTotal: Int = 0,
+    val tasksHistoryShown: Int = 0,
+    val tasksHistoryHasMore: Boolean = false,
+    val tasksHistoryLimit: Int = 0
 )
 
 data class QueueStatusItem(
@@ -1698,7 +1706,15 @@ object AgyJsonParser {
             localBuilds = builds,
             externalBuilds = extBuilds,
             rbuildStatus = root.optString("rbuild_status", ""),
-            serverTime = root.optString("server_time", "")
+            serverTime = root.optString("server_time", ""),
+            subagentsHistoryTotal = root.optInt("subagents_history_total", 0).coerceAtLeast(0),
+            subagentsHistoryShown = root.optInt("subagents_history_shown", 0).coerceAtLeast(0),
+            subagentsHistoryHasMore = root.optBoolean("subagents_history_has_more", false),
+            subagentsHistoryLimit = root.optInt("subagents_history_limit", 0).coerceAtLeast(0),
+            tasksHistoryTotal = root.optInt("tasks_history_total", 0).coerceAtLeast(0),
+            tasksHistoryShown = root.optInt("tasks_history_shown", 0).coerceAtLeast(0),
+            tasksHistoryHasMore = root.optBoolean("tasks_history_has_more", false),
+            tasksHistoryLimit = root.optInt("tasks_history_limit", 0).coerceAtLeast(0)
         )
     }
 

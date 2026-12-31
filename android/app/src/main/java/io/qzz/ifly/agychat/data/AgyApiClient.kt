@@ -587,23 +587,19 @@ class AgyApiClient(
         rootConversationId: String = "",
         wtPid: Long = 0L,
         includeRbuild: Boolean = false,
-        hostTag: HostTag
+        hostTag: HostTag,
+        subagentHistoryLimit: Int? = null,
+        taskHistoryLimit: Int? = null
     ): MonitorPayload {
         val base = requireBaseUrl()
-        val parts = mutableListOf<String>()
-        if (conversationId.isNotBlank()) {
-            parts.add("conversation_id=${URLEncoder.encode(conversationId, "UTF-8")}")
-        }
-        if (rootConversationId.isNotBlank()) {
-            parts.add("root_conversation_id=${URLEncoder.encode(rootConversationId, "UTF-8")}")
-        }
-        if (wtPid > 0L) {
-            parts.add("pid=$wtPid")
-        }
-        if (includeRbuild) {
-            parts.add("include_rbuild=1")
-        }
-        val qs = if (parts.isEmpty()) "" else "?" + parts.joinToString("&")
+        val qs = buildMonitorQuery(
+            conversationId = conversationId,
+            rootConversationId = rootConversationId,
+            wtPid = wtPid,
+            includeRbuild = includeRbuild,
+            subagentHistoryLimit = subagentHistoryLimit,
+            taskHistoryLimit = taskHistoryLimit
+        )
         val req = newReq("$base/api/agy/monitor$qs", hostTag).get().build()
         client.newCall(req).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
@@ -2855,3 +2851,33 @@ class FedApiException(
     val rawBody: String = "",
     override val message: String = "HTTP $httpCode"
 ) : IOException(message)
+
+internal fun buildMonitorQuery(
+    conversationId: String = "",
+    rootConversationId: String = "",
+    wtPid: Long = 0L,
+    includeRbuild: Boolean = false,
+    subagentHistoryLimit: Int? = null,
+    taskHistoryLimit: Int? = null
+): String {
+    val parts = mutableListOf<String>()
+    if (conversationId.isNotBlank()) {
+        parts.add("conversation_id=${URLEncoder.encode(conversationId, "UTF-8")}")
+    }
+    if (rootConversationId.isNotBlank()) {
+        parts.add("root_conversation_id=${URLEncoder.encode(rootConversationId, "UTF-8")}")
+    }
+    if (wtPid > 0L) {
+        parts.add("pid=$wtPid")
+    }
+    if (includeRbuild) {
+        parts.add("include_rbuild=1")
+    }
+    if (subagentHistoryLimit != null && subagentHistoryLimit > 0) {
+        parts.add("subagent_history_limit=${subagentHistoryLimit.coerceIn(1, 200)}")
+    }
+    if (taskHistoryLimit != null && taskHistoryLimit > 0) {
+        parts.add("task_history_limit=${taskHistoryLimit.coerceIn(1, 200)}")
+    }
+    return if (parts.isEmpty()) "" else "?" + parts.joinToString("&")
+}
