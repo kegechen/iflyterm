@@ -138,6 +138,7 @@ class VoiceSessionService : Service() {
         val startedAtMs: Long = 0L,
         val speakerOn: Boolean = true,
         val micMuted: Boolean = false,
+        val mutedSpeechHintVisible: Boolean = false,
         val micLevel: Float = 0f,
         val livePartialText: String = "",
         val statusHint: String = "未启动",
@@ -188,6 +189,7 @@ class VoiceSessionService : Service() {
         const val ACTION_START = "io.qzz.ifly.agychat.voice.START"
         const val ACTION_STOP = "io.qzz.ifly.agychat.voice.STOP"
         const val ACTION_TOGGLE_PAUSE = "io.qzz.ifly.agychat.voice.TOGGLE_PAUSE"
+        const val ACTION_UNMUTE_MIC = "io.qzz.ifly.agychat.voice.UNMUTE_MIC"
         const val ACTION_TOGGLE_SPEAKER = "io.qzz.ifly.agychat.voice.TOGGLE_SPEAKER"
         const val ACTION_SET_AUDIO_OUTPUT = "io.qzz.ifly.agychat.voice.SET_AUDIO_OUTPUT"
         const val ACTION_SET_AUDIO_INPUT = "io.qzz.ifly.agychat.voice.SET_AUDIO_INPUT"
@@ -217,6 +219,18 @@ class VoiceSessionService : Service() {
         private const val SPEAKER_AEC_CONVERGENCE_MS = 400L
         private const val IDLE_AUTO_STOP_MS = 15L * 60_000L // auto-hangup after 15m of zero speech/activity when mic is active
         private const val IDLE_AUTO_STOP_MUTED_MS = 60L * 60_000L // extend to 60m in muted listen-only mode (resets on every incoming push)
+
+        // Soft-mute speech attempt detection & anti-nagging reminder constants (local VAD-only, zero ASR/upload)
+        private const val MUTED_SPEECH_PROMPT_TEXT = "你没开麦克风，请打开麦克风交流。"
+        private const val MUTED_SPEECH_BANNER_HINT = "你没开麦克风，请打开麦克风交流"
+        private const val MUTED_SPEECH_REQUIRED_FRAMES_PRIVATE = 13 // ~520ms @ 40ms
+        private const val MUTED_SPEECH_REQUIRED_FRAMES_SPEAKER = 15 // ~600ms @ 40ms
+        private const val MUTED_SPEECH_MIN_LEVEL_PRIVATE = 0.14f
+        private const val MUTED_SPEECH_MIN_LEVEL_SPEAKER = 0.24f
+        private const val MUTED_SPEECH_VOICE_COOLDOWN_MS = 30_000L
+        private const val MUTED_SPEECH_UI_COOLDOWN_MS = 6_000L
+        private const val MUTED_SPEECH_MAX_VOICE_REMINDERS_PER_MUTE = 2
+        private const val MUTED_SPEECH_BANNER_AUTO_HIDE_MS = 10_000L
 
         private val _state = MutableStateFlow(UiState())
         val state: StateFlow<UiState> = _state
@@ -360,6 +374,7 @@ class VoiceSessionService : Service() {
     private val hangingUp = AtomicBoolean(false)
     private var hangupWatchdogJob: Job? = null
     private var idleWatchdogJob: Job? = null
+    private val mutedBannerHideJobRef = AtomicReference<Job?>(null)
     @Volatile
     private var pendingCancelSyncJob: Job? = null
     @Volatile
@@ -375,6 +390,8 @@ class VoiceSessionService : Service() {
     @Volatile
     private var bargeInSensitivity: String = VoiceModelPluginStore.BARGE_IN_SENS_BALANCED
     @Volatile
+    private var mutedSpeechReminderEnabled: Boolean = true
+    @Volatile
     private var navFilterMode: String = VoiceModelPluginStore.NAV_FILTER_SMART
     @Volatile
     private var perfTraceEnabled: Boolean = false
@@ -384,6 +401,14 @@ class VoiceSessionService : Service() {
     private var hangupRequestedByServer: Boolean = false
     @Volatile
     private var hangupServerFarewell: String = ""
+
+    // Soft-mute speech-attempt reminder state (audio thread resets via mutedSpeechResetPending;
+    // cooldowns & counters use atomics so UI/serviceScope and audio thread never race).
+    private val mutedSpeechResetPending = AtomicBoolean(false)
+    private val mutedSpeechVoiceCount = AtomicInteger(0)
+    private val mutedSpeechLastVoiceAtMs = AtomicLong(0L)
+    private val mutedSpeechLastUiAtMs = AtomicLong(0L)
+    private val mutedReminderPlaying = AtomicBoolean(false)
 
     // Privacy-safe E2E performance tracking state (unused / zero-alloc when perfTraceEnabled == false)
     // Audio-thread-owned utterance counters; cross-thread resets signal via utterancePerfResetPending.
@@ -632,6 +657,7 @@ class VoiceSessionService : Service() {
         lastSyncedEngineMode = VoiceModelPluginStore.getEngineMode(this)
         autoBargeInEnabled = VoiceModelPluginStore.isAutoBargeInEnabled(this)
         bargeInSensitivity = VoiceModelPluginStore.getBargeInSensitivity(this)
+        mutedSpeechReminderEnabled = VoiceModelPluginStore.isMutedSpeechReminderEnabled(this)
         navFilterMode = VoiceModelPluginStore.getNavFilterMode(this)
         perfTraceEnabled = VoiceModelPluginStore.isPerfTraceEnabled(this)
         initSystemTtsFallback()
@@ -650,6 +676,7 @@ class VoiceSessionService : Service() {
             )
             ACTION_STOP -> stopSessionAndSelf()
             ACTION_TOGGLE_PAUSE -> handleTogglePause()
+            ACTION_UNMUTE_MIC -> handleUnmuteMicOnly()
             ACTION_TOGGLE_SPEAKER -> handleToggleSpeaker()
             ACTION_SET_AUDIO_OUTPUT -> handleSetAudioOutput(intent.getStringExtra(EXTRA_AUDIO_ROUTE).orEmpty())
             ACTION_SET_AUDIO_INPUT -> handleSetAudioInput(intent.getStringExtra(EXTRA_AUDIO_ROUTE).orEmpty())
@@ -660,6 +687,11 @@ class VoiceSessionService : Service() {
                 val engineMode = VoiceModelPluginStore.getEngineMode(this)
                 autoBargeInEnabled = VoiceModelPluginStore.isAutoBargeInEnabled(this)
                 bargeInSensitivity = VoiceModelPluginStore.getBargeInSensitivity(this)
+                val newMutedReminderOn = VoiceModelPluginStore.isMutedSpeechReminderEnabled(this)
+                mutedSpeechReminderEnabled = newMutedReminderOn
+                if (!newMutedReminderOn) {
+                    resetMutedSpeechReminderState(hideBanner = true)
+                }
                 navFilterMode = VoiceModelPluginStore.getNavFilterMode(this)
                 val newPerfOn = VoiceModelPluginStore.isPerfTraceEnabled(this)
                 perfTraceEnabled = newPerfOn
@@ -792,9 +824,13 @@ class VoiceSessionService : Service() {
         lastSyncedEngineMode = VoiceModelPluginStore.getEngineMode(this)
         autoBargeInEnabled = VoiceModelPluginStore.isAutoBargeInEnabled(this)
         bargeInSensitivity = VoiceModelPluginStore.getBargeInSensitivity(this)
+        mutedSpeechReminderEnabled = VoiceModelPluginStore.isMutedSpeechReminderEnabled(this)
         navFilterMode = VoiceModelPluginStore.getNavFilterMode(this)
         perfTraceEnabled = VoiceModelPluginStore.isPerfTraceEnabled(this)
         lastVoiceActivityAtMs = System.currentTimeMillis()
+        if (switchedSession || !_state.value.running) {
+            resetMutedSpeechReminderState(hideBanner = true)
+        }
 
         val notif = buildNotification("正在连接 $assistantName...")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -1030,14 +1066,31 @@ class VoiceSessionService : Service() {
         }
     }
 
+    private fun resetMutedSpeechReminderState(hideBanner: Boolean) {
+        mutedBannerHideJobRef.getAndSet(null)?.cancel()
+        mutedSpeechResetPending.set(true)
+        mutedSpeechVoiceCount.set(0)
+        mutedSpeechLastVoiceAtMs.set(0L)
+        mutedSpeechLastUiAtMs.set(0L)
+        if (hideBanner && _state.value.mutedSpeechHintVisible) {
+            updateState { it.copy(mutedSpeechHintVisible = false) }
+        }
+    }
+
+    private fun handleUnmuteMicOnly() {
+        if (hangingUp.get() || stopping.get() || !_state.value.running || !micMutedFlag) return
+        handleTogglePause()
+    }
+
     private fun handleTogglePause() {
-        if (hangingUp.get() || stopping.get()) return
+        if (hangingUp.get() || stopping.get() || !_state.value.running) return
         lastVoiceActivityAtMs = System.currentTimeMillis()
-        // Decoupled uplink-only microphone mute: muting ONLY stops mic capture/ASR/barge-in,
+        // Decoupled uplink-only microphone mute: muting ONLY stops ASR/barge-in uplink,
         // NEVER interrupts ongoing downlink TTS playback or prevents proactive announcements.
         val nextMuted = !micMutedFlag
-        micMutedFlag = nextMuted
         if (nextMuted) {
+            micMutedFlag = true
+            resetMutedSpeechReminderState(hideBanner = false)
             publishLiveMicLevel(0f)
             bargeInSpeechFrames = 0
             engine?.resetUtterance()
@@ -1055,6 +1108,7 @@ class VoiceSessionService : Service() {
                 it.copy(
                     phase = nextPhase,
                     micMuted = true,
+                    mutedSpeechHintVisible = false,
                     micLevel = 0f,
                     livePartialText = "",
                     commitBufferProgress = 0f,
@@ -1066,27 +1120,169 @@ class VoiceSessionService : Service() {
                 drainNextPendingPushIfIdle()
             }
         } else {
+            // Strict unmute ordering (P1-2): stop any active reminder TTS + arm 250ms echo guard,
+            // flush Silero VAD/ASR buffers & counters, update state, and flip micMutedFlag=false LAST
+            // so audioThread never feeds stale mute-period VAD state or reminder tail audio into ASR.
+            val interruptedMutedReminder = mutedReminderPlaying.compareAndSet(true, false)
+            if (interruptedMutedReminder) {
+                stopPlaybackOnly()
+                echoGuardUntilMs = maxOf(echoGuardUntilMs, System.currentTimeMillis() + 250L)
+            }
+            resetMutedSpeechReminderState(hideBanner = false)
             engine?.resetUtterance()
             resetUtterancePerfCounters()
             latestPartial = ""
             bufferStartedAtMs = 0L
             val curPhase = _state.value.phase
-            val nextPhase = if (curPhase == Phase.PAUSED) Phase.LISTENING else curPhase
+            val nextPhase = if (curPhase == Phase.PAUSED || interruptedMutedReminder) Phase.LISTENING else curPhase
             val hint = when (nextPhase) {
                 Phase.SPEAKING -> "播报中..."
                 Phase.THINKING -> "思考中..."
-                else -> "已恢复麦克风收音"
+                else -> "麦克风已打开，请说"
             }
             updateState {
                 it.copy(
                     phase = nextPhase,
                     micMuted = false,
+                    mutedSpeechHintVisible = false,
                     livePartialText = "",
                     commitBufferProgress = 0f,
                     statusHint = hint
                 )
             }
+            micMutedFlag = false
             updateNotification(if (nextPhase == Phase.LISTENING) "聆听中 · 麦克风收音中" else hint)
+            if (interruptedMutedReminder && nextPhase == Phase.LISTENING) {
+                drainNextPendingPushIfIdle()
+            }
+        }
+    }
+
+    /**
+     * Triggered when soft-mute local VAD detects sustained human speech while the mic is muted.
+     * Shows a one-tap unmute banner + notification update, and speaks a polite reminder within
+     * anti-nagging cooldown and per-mute cap without EVER auto-unmuting the microphone.
+     */
+    private fun onMutedSpeechAttemptDetected() {
+        val snap = _state.value
+        if (!snap.running || !micMutedFlag || !mutedSpeechReminderEnabled ||
+            stopping.get() || hangingUp.get() || snap.phase != Phase.LISTENING
+        ) {
+            return
+        }
+        val now = System.currentTimeMillis()
+
+        // 1) Visual banner + notification hint (6s re-pulse cooldown, only while running & muted & LISTENING).
+        val lastUi = mutedSpeechLastUiAtMs.get()
+        if (now - lastUi >= MUTED_SPEECH_UI_COOLDOWN_MS && mutedSpeechLastUiAtMs.compareAndSet(lastUi, now)) {
+            var uiUpdated = false
+            updateState { cur ->
+                if (!cur.running || !cur.micMuted || cur.phase != Phase.LISTENING) {
+                    cur
+                } else {
+                    uiUpdated = true
+                    cur.copy(
+                        mutedSpeechHintVisible = true,
+                        statusHint = MUTED_SPEECH_BANNER_HINT
+                    )
+                }
+            }
+            if (uiUpdated) {
+                updateNotification("你没开麦克风 · 点此恢复麦克风")
+                val hideJob = serviceScope.launch {
+                    delay(MUTED_SPEECH_BANNER_AUTO_HIDE_MS)
+                    if (micMutedFlag && !stopping.get() && !hangingUp.get()) {
+                        var restoredListening = false
+                        updateState { cur ->
+                            if (!cur.running || !cur.micMuted) {
+                                cur
+                            } else {
+                                val restoreHint = if (cur.phase == Phase.LISTENING) {
+                                    restoredListening = true
+                                    "麦已静音 · 持续播报主会话新回复"
+                                } else {
+                                    cur.statusHint
+                                }
+                                cur.copy(
+                                    mutedSpeechHintVisible = false,
+                                    statusHint = restoreHint
+                                )
+                            }
+                        }
+                        if (restoredListening) {
+                            updateNotification("麦已静音 · 持续播报主会话新回复")
+                        }
+                    }
+                }
+                mutedBannerHideJobRef.getAndSet(hideJob)?.cancel()
+            }
+        }
+
+        // 2) Spoken reminder (30s cooldown, max 2 per mute cycle, never interrupts main-session replies).
+        val prevCount = mutedSpeechVoiceCount.get()
+        val lastVoice = mutedSpeechLastVoiceAtMs.get()
+        if (prevCount >= MUTED_SPEECH_MAX_VOICE_REMINDERS_PER_MUTE ||
+            now - lastVoice < MUTED_SPEECH_VOICE_COOLDOWN_MS
+        ) {
+            return
+        }
+        serviceScope.launch {
+            // Atomically verify all gates & transition LISTENING -> SPEAKING under pushQueueLock (P1-3b)
+            // so we can never speak over an unmuted user or clobber a concurrent main_reply push.
+            var transitioned = false
+            synchronized(pushQueueLock) {
+                val nowCheck = System.currentTimeMillis()
+                val cur = _state.value
+                val c = mutedSpeechVoiceCount.get()
+                val lv = mutedSpeechLastVoiceAtMs.get()
+                if (cur.running && micMutedFlag && mutedSpeechReminderEnabled &&
+                    !stopping.get() && !hangingUp.get() && !audioFocusLost &&
+                    cur.phase == Phase.LISTENING &&
+                    !pushBroadcastInFlight && pendingPushQueue.isEmpty() &&
+                    nowCheck >= echoGuardUntilMs &&
+                    c < MUTED_SPEECH_MAX_VOICE_REMINDERS_PER_MUTE &&
+                    nowCheck - lv >= MUTED_SPEECH_VOICE_COOLDOWN_MS
+                ) {
+                    updateState { st ->
+                        if (!st.running || !st.micMuted || st.phase != Phase.LISTENING ||
+                            stopping.get() || hangingUp.get()
+                        ) {
+                            st
+                        } else {
+                            transitioned = true
+                            st.copy(
+                                phase = Phase.SPEAKING,
+                                mutedSpeechHintVisible = true,
+                                statusHint = MUTED_SPEECH_BANNER_HINT
+                            )
+                        }
+                    }
+                    if (transitioned) {
+                        mutedReminderPlaying.set(true)
+                        mutedSpeechLastVoiceAtMs.set(nowCheck)
+                        mutedSpeechVoiceCount.incrementAndGet()
+                    }
+                }
+            }
+            if (!transitioned) return@launch
+            val queued = speakQuickPrompt(MUTED_SPEECH_PROMPT_TEXT)
+            DiagLogStore.log(
+                "Voice",
+                "muted speech reminder spoken=#${mutedSpeechVoiceCount.get()} queued=$queued"
+            )
+            if (!queued) {
+                mutedReminderPlaying.set(false)
+                mutedSpeechVoiceCount.updateAndGet { (it - 1).coerceAtLeast(0) }
+                if (!stopping.get() && !hangingUp.get() && _state.value.phase == Phase.SPEAKING) {
+                    updateState {
+                        it.copy(
+                            phase = Phase.LISTENING,
+                            statusHint = if (it.micMuted) MUTED_SPEECH_BANNER_HINT else "聆听中..."
+                        )
+                    }
+                    drainNextPendingPushIfIdle()
+                }
+            }
         }
     }
 
@@ -1940,6 +2136,7 @@ class VoiceSessionService : Service() {
             val shortBuf = ShortArray(640) // 40ms @ 16kHz (~25Hz low-latency local level & ASR feed)
             val floatBuf = FloatArray(640)
             val preRollBuf = ArrayDeque<FloatArray>(BARGE_IN_PREROLL_FRAMES + 2)
+            var mutedSpeechFrames = 0
             try {
                 while (recording.get()) {
                     val read = try {
@@ -1956,7 +2153,6 @@ class VoiceSessionService : Service() {
                     }
                     val phase = _state.value.phase
                     if (hangingUp.get() ||
-                        micMutedFlag ||
                         phase == Phase.HANGING_UP ||
                         phase == Phase.PAUSED ||
                         phase == Phase.ERROR ||
@@ -1964,10 +2160,68 @@ class VoiceSessionService : Service() {
                         phase == Phase.IDLE
                     ) {
                         bargeInSpeechFrames = 0
+                        mutedSpeechFrames = 0
                         preRollBuf.clear()
                         publishLiveMicLevel(0f)
                         continue
                     }
+                    if (mutedSpeechResetPending.getAndSet(false)) {
+                        mutedSpeechFrames = 0
+                    }
+                    if (micMutedFlag) {
+                        bargeInSpeechFrames = 0
+                        preRollBuf.clear()
+                        publishLiveMicLevel(0f)
+                        // Soft-mute local VAD-only probe: never runs ASR, never stores/uploads audio,
+                        // and stays zero-overhead when mutedSpeechReminderEnabled == false or while speaking.
+                        if (!mutedSpeechReminderEnabled ||
+                            phase != Phase.LISTENING ||
+                            audioFocusLost ||
+                            System.currentTimeMillis() < echoGuardUntilMs
+                        ) {
+                            mutedSpeechFrames = 0
+                            continue
+                        }
+                        val pushBusy = synchronized(pushQueueLock) {
+                            pushBroadcastInFlight || pendingPushQueue.isNotEmpty()
+                        }
+                        if (pushBusy) {
+                            mutedSpeechFrames = 0
+                            continue
+                        }
+                        val engMuted = engine
+                        if (engMuted == null) {
+                            mutedSpeechFrames = 0
+                            continue
+                        }
+                        var mSumSq = 0.0
+                        var mPeak = 0f
+                        for (i in 0 until read) {
+                            val v = shortBuf[i] / 32768.0f
+                            floatBuf[i] = v
+                            val av = kotlin.math.abs(v)
+                            if (av > mPeak) mPeak = av
+                            mSumSq += (v * v).toDouble()
+                        }
+                        val mRms = kotlin.math.sqrt(mSumSq / read.coerceAtLeast(1)).toFloat()
+                        val mLevel = normalizeAudioRmsPeak(mRms, mPeak)
+                        val privateRoute = hasPrivateHeadsetConnected() || !_state.value.speakerOn
+                        val minLevel = if (privateRoute) MUTED_SPEECH_MIN_LEVEL_PRIVATE else MUTED_SPEECH_MIN_LEVEL_SPEAKER
+                        val reqFrames = if (privateRoute) MUTED_SPEECH_REQUIRED_FRAMES_PRIVATE else MUTED_SPEECH_REQUIRED_FRAMES_SPEAKER
+                        val mSamples = if (read == floatBuf.size) floatBuf else floatBuf.copyOf(read)
+                        val speechDetected = mLevel >= minLevel && engMuted.detectSpeechOnly(mSamples)
+                        if (speechDetected) {
+                            mutedSpeechFrames++
+                            if (mutedSpeechFrames >= reqFrames) {
+                                mutedSpeechFrames = 0
+                                onMutedSpeechAttemptDetected()
+                            }
+                        } else if (mutedSpeechFrames > 0) {
+                            mutedSpeechFrames = (mutedSpeechFrames - 1).coerceAtLeast(0)
+                        }
+                        continue
+                    }
+                    mutedSpeechFrames = 0
                     var sumSq = 0.0
                     var peak = 0f
                     for (i in 0 until read) {
@@ -3310,17 +3564,22 @@ class VoiceSessionService : Service() {
             clearPushBroadcastInFlight()
             return
         }
+        val wasMutedReminder = mutedReminderPlaying.getAndSet(false)
         publishLivePlaybackLevel(0f)
         engine?.resetUtterance()
         resetUtterancePerfCounters()
         latestPartial = ""
         bufferStartedAtMs = 0L
         resetAssistantTurnTracking(clearPendingInterrupted = false)
-        lastVoiceActivityAtMs = System.currentTimeMillis()
+        if (!wasMutedReminder) {
+            lastVoiceActivityAtMs = System.currentTimeMillis()
+        }
         echoGuardUntilMs = System.currentTimeMillis() + 450L
         clearPushBroadcastInFlight()
+        val keepMutedBanner = micMutedFlag && _state.value.mutedSpeechHintVisible
         val resolvedHint = when {
             !customIdleHint.isNullOrBlank() -> customIdleHint
+            keepMutedBanner -> MUTED_SPEECH_BANNER_HINT
             micMutedFlag -> "麦已静音 · 持续播报主会话新回复"
             else -> "聆听中..."
         }
@@ -3336,7 +3595,13 @@ class VoiceSessionService : Service() {
             return
         }
         DiagLogStore.log("Voice", "enterListeningAfterTurn micMuted=$micMutedFlag")
-        updateNotification(if (micMutedFlag) "麦已静音 · 持续播报主会话新回复" else "聆听中 · 麦克风收音中")
+        updateNotification(
+            when {
+                keepMutedBanner -> "你没开麦克风 · 点此恢复麦克风"
+                micMutedFlag -> "麦已静音 · 持续播报主会话新回复"
+                else -> "聆听中 · 麦克风收音中"
+            }
+        )
     }
 
     private fun enqueueTtsSentence(
@@ -3740,6 +4005,8 @@ class VoiceSessionService : Service() {
         pendingPushPerfByTrace.values.forEach { it.finishAndReport("hangup") }
         pendingPushPerfByTrace.clear()
         micMutedFlag = false
+        mutedReminderPlaying.set(false)
+        resetMutedSpeechReminderState(hideBanner = false)
         remindedPendingDispatchId = ""
         hangupWatchdogJob?.cancel()
         hangupWatchdogJob = null
@@ -3840,6 +4107,7 @@ class VoiceSessionService : Service() {
                 boundHostId = "",
                 focusConvId = "",
                 micMuted = false,
+                mutedSpeechHintVisible = false,
                 micLevel = 0f,
                 livePartialText = "",
                 commitBufferProgress = 0f,
@@ -3937,10 +4205,14 @@ class VoiceSessionService : Service() {
             openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val isPaused = _state.value.micMuted || _state.value.phase == Phase.PAUSED
+        val pauseLabel = if (isPaused) "恢复麦克风" else "静音麦克风"
         val togglePausePi = PendingIntent.getService(
             this,
             3,
-            Intent(this, VoiceSessionService::class.java).apply { action = ACTION_TOGGLE_PAUSE },
+            Intent(this, VoiceSessionService::class.java).apply {
+                action = if (isPaused) ACTION_UNMUTE_MIC else ACTION_TOGGLE_PAUSE
+            },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val stopPi = PendingIntent.getService(
@@ -3951,8 +4223,6 @@ class VoiceSessionService : Service() {
         )
         val titlePrefix = if (BuildConfig.IS_VOICE_BETA) "[Beta] " else ""
         val assistantName = VoiceModelPluginStore.getAssistantName(this)
-        val isPaused = _state.value.micMuted || _state.value.phase == Phase.PAUSED
-        val pauseLabel = if (isPaused) "恢复麦克风" else "静音麦克风"
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_terminal)
             .setContentTitle("${titlePrefix}$assistantName 语音通话")

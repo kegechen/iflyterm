@@ -67,6 +67,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     private lateinit var btnPreviewPill: TextView
     private lateinit var valEouSilence: TextView
     private lateinit var valBargeIn: TextView
+    private lateinit var valMutedSpeechReminder: TextView
     private lateinit var valNavFilter: TextView
     private lateinit var valPerfTrace: TextView
     private lateinit var valMirrorHost: TextView
@@ -356,6 +357,14 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         group.addView(bargeRow)
         group.addView(insetDivider())
 
+        // Row 4b: Soft-mute speech attempt reminder switch
+        val (mutedRemRow, mutedRemVal) = buildSettingRow("静音时开口提醒", "已开启（软静音开口提醒）") {
+            showMutedSpeechReminderSheet()
+        }
+        valMutedSpeechReminder = mutedRemVal
+        group.addView(mutedRemRow)
+        group.addView(insetDivider())
+
         // Row 5: Driving navigation broadcast interference filter
         val (navRow, navVal) = buildSettingRow("驾驶防干扰", "智能过滤导航（推荐）") { showNavFilterSheet() }
         valNavFilter = navVal
@@ -547,6 +556,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
             String.format(Locale.US, "%.2f 秒", silenceSec)
         }
         valBargeIn.text = VoiceModelPluginStore.getBargeInSummary(this)
+        valMutedSpeechReminder.text = VoiceModelPluginStore.getMutedSpeechReminderSummary(this)
         valNavFilter.text = VoiceModelPluginStore.getNavFilterSummary(this)
         valPerfTrace.text = VoiceModelPluginStore.getPerfTraceSummary(this)
 
@@ -909,6 +919,40 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                             Toast.makeText(
                                 this,
                                 "说话自动打断：${VoiceModelPluginStore.getBargeInSummary(this)}",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    )
+                }
+            )
+        }
+    }
+
+    private fun showMutedSpeechReminderSheet() {
+        val enabled = VoiceModelPluginStore.isMutedSpeechReminderEnabled(this)
+        val choices = listOf(
+            true to ("开启（推荐 · 软静音开口提醒）" to "关闭麦克风期间仅做本地能量+VAD 探活（不转写、不上传），检测到开口说话时提醒你打开麦克风"),
+            false to ("关闭（静音期间静默）" to "关闭麦克风期间完全跳过本地探活，不再提示打开麦克风（零额外开销）")
+        )
+        showTrackedSheet {
+            ThemeHelper.showActionSheet(
+                context = this,
+                title = "静音时开口提醒",
+                subtitle = "关闭麦克风后仍会播报主会话新消息；开启后检测到你尝试说话会提醒「你没开麦克风，请打开麦克风交流」（绝不自动开麦）",
+                options = choices.map { (on, pair) ->
+                    val selected = enabled == on
+                    ThemeHelper.SheetAction(
+                        title = if (selected) "✓ ${pair.first}" else pair.first,
+                        subtitle = pair.second,
+                        onClick = {
+                            VoiceModelPluginStore.setMutedSpeechReminderEnabled(this, on)
+                            if (VoiceSessionService.isRunning()) {
+                                VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
+                            }
+                            refreshUi()
+                            Toast.makeText(
+                                this,
+                                "静音时开口提醒：${VoiceModelPluginStore.getMutedSpeechReminderSummary(this)}",
                                 Toast.LENGTH_SHORT
                             ).show()
                         }

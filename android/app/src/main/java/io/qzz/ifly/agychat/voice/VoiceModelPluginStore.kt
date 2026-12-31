@@ -66,6 +66,7 @@ object VoiceModelPluginStore {
     private const val KEY_ENGINE_MODE = "voice_engine_mode_v2"
     private const val KEY_AUTO_BARGE_IN_ENABLED = "auto_barge_in_enabled"
     private const val KEY_BARGE_IN_SENSITIVITY = "barge_in_sensitivity"
+    private const val KEY_MUTED_SPEECH_REMINDER_ENABLED = "muted_speech_reminder_enabled"
     private const val KEY_NAV_FILTER_MODE = "nav_filter_mode"
     private const val KEY_PERF_TRACE_ENABLED = "voice_perf_trace_enabled"
     private const val KEY_PERF_TRACE_DIRTY = "voice_perf_trace_dirty"
@@ -823,6 +824,16 @@ object VoiceModelPluginStore {
         BARGE_IN_SENS_CONSERVATIVE -> BargeInTuning(levelScale = 1.25f, frameDelta = 2)
         else -> BargeInTuning(levelScale = 1.00f, frameDelta = 0)
     }
+
+    fun isMutedSpeechReminderEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_MUTED_SPEECH_REMINDER_ENABLED, true)
+
+    fun setMutedSpeechReminderEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_MUTED_SPEECH_REMINDER_ENABLED, enabled).apply()
+    }
+
+    fun getMutedSpeechReminderSummary(context: Context): String =
+        if (isMutedSpeechReminderEnabled(context)) "已开启（软静音开口提醒）" else "已关闭"
 
     fun getNavFilterMode(context: Context): String {
         val raw = prefs(context).getString(KEY_NAV_FILTER_MODE, NAV_FILTER_SMART)?.trim().orEmpty()

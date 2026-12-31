@@ -86,6 +86,8 @@ class VoiceCallActivity : AppCompatActivity() {
     private lateinit var commitBufferBar: ProgressBar
 
     private lateinit var dispatchCard: LinearLayout
+    private lateinit var mutedSpeechBanner: LinearLayout
+    private lateinit var mutedSpeechBannerBtn: TextView
     private lateinit var dispatchTitle: TextView
     private lateinit var dispatchBody: TextView
     private lateinit var dispatchCountdownText: TextView
@@ -420,6 +422,38 @@ class VoiceCallActivity : AppCompatActivity() {
         orbContainer.addView(statusLineText)
         rootLayout.addView(orbContainer)
 
+        // --- 2b. Soft-Mute Speech Reminder Banner (one-tap idempotent unmute recovery) ---
+        mutedSpeechBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            background = pillBg(0x2EF59E0B, dp(14).toFloat(), strokeColor = 0x80FBBF24.toInt())
+            setPadding(dp(14), dp(10), dp(10), dp(10))
+        }
+        val mutedSpeechText = TextView(this).apply {
+            text = "你没开麦克风，请打开麦克风交流"
+            textSize = 13f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(0xFFFEF3C7.toInt())
+        }
+        mutedSpeechBannerBtn = createActionChip("打开麦克风", 0xFF10B981.toInt(), Color.WHITE) {
+            VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_UNMUTE_MIC)
+        }
+        mutedSpeechBanner.addView(
+            mutedSpeechText,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(10) }
+        )
+        mutedSpeechBanner.addView(
+            mutedSpeechBannerBtn,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        )
+        rootLayout.addView(
+            mutedSpeechBanner,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(dp(16), 0, dp(16), dp(8))
+            }
+        )
+
         // --- 3. Pending Dispatch Confirmation Card (hidden unless a draft exists) ---
         dispatchCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -739,8 +773,14 @@ class VoiceCallActivity : AppCompatActivity() {
                 }
                 updateOrbAnimation(orbPhase)
                 statusLineText.text = st.statusHint
+                mutedSpeechBanner.visibility = if (st.micMuted && st.mutedSpeechHintVisible) View.VISIBLE else View.GONE
 
                 // Live caption + anti-early-send bar
+                liveCaptionText.hint = if (muted) {
+                    "麦克风已静音（仍会播报新消息）"
+                } else {
+                    "直接开口说话，停顿思考不会打断..."
+                }
                 liveCaptionText.text = st.livePartialText
                 commitBufferBar.progress = (st.commitBufferProgress * 100f).toInt().coerceIn(0, 100)
                 val showRetry = st.lastFailedTurnText.isNotBlank()
