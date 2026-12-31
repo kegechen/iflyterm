@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -164,9 +166,12 @@ func TestDoctorFixWhitelistBackupsConfirmAndTempWeb(t *testing.T) {
 	var relayReloadCalled atomic.Int32
 	var reinstallCalled atomic.Int32
 
-	eng := newDoctorEngine(nil)
+	mgr := newAgyManager()
+	mgr.SetUINonces(newFedUINonceManager())
+	eng := newDoctorEngine(mgr)
 	eng.stateDirFn = func() string { return stateDir }
 	eng.binDirFn = func() string { return binDir }
+	eng.hasActiveLockFn = func() bool { return false }
 	eng.restartSvcFn = func(targetExe string) (bool, string) {
 		restartCalled.Add(1)
 		return true, "scheduled-task"
@@ -250,8 +255,21 @@ func TestDoctorFixWhitelistBackupsConfirmAndTempWeb(t *testing.T) {
 		}
 	}
 
-	// 4. restart_daemon_task without confirm_high_impact -> 400 confirm_required.
-	rec = postFix(`{"action_ids":["restart_daemon_task"],"confirm_high_impact":false}`, false)
+	// 4. restart_daemon_task with verified human auth but confirm_high_impact=false -> 400 confirm_required.
+	postHumanFix := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/doctor/fix", strings.NewReader(body))
+		ctx := context.WithValue(req.Context(), relayDeviceCtxKey, RelayAuthContext{
+			Transport:      RelayTransportMobileRelay,
+			MobileDeviceID: "phone-1",
+			MobileDeviceFP: "fp-phone-1",
+		})
+		req = req.WithContext(ctx)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec = postHumanFix(`{"action_ids":["restart_daemon_task"],"confirm_high_impact":false}`)
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "confirm_required") {
 		t.Fatalf("expected 400 confirm_required, got code=%d body=%s", rec.Code, rec.Body.String())
 	}
@@ -298,25 +316,70 @@ func TestDoctorFixWhitelistBackupsConfirmAndTempWeb(t *testing.T) {
 		}
 	}
 
-	// 7. restart_daemon_task on local/mTLS with confirm_high_impact=true -> 200 and calls managed service hook.
-	// P2-2: Agent/CLI caller carrying X-IFlyTerm-Client MUST be rejected with 403 forbidden_for_agent_client.
-	agentReq := httptest.NewRequest(http.MethodPost, "/api/doctor/fix", strings.NewReader(`{"action_ids":["restart_daemon_task"],"confirm_high_impact":true}`))
-	agentReq.Header.Set(peerClientHeaderKey, peerClientHeaderVal)
-	agentRec := httptest.NewRecorder()
-	mux.ServeHTTP(agentRec, agentReq)
-	if agentRec.Code != http.StatusForbidden || !strings.Contains(agentRec.Body.String(), "forbidden_for_agent_client") {
-		t.Fatalf("expected 403 forbidden_for_agent_client for agent restart_daemon_task, got %d %s", agentRec.Code, agentRec.Body.String())
+	// 7. W3-P0-2: Confirm-level restart_daemon_task MUST reject non-human callers (bare loopback,
+	// static Bearer token, static wt_auth cookie, AND X-IFlyTerm-Client) with 403 forbidden_human_auth_required,
+	// AND reject even verified human callers while an active security lock is held.
+	for name, buildReq := range map[string]func() *http.Request{
+		"bare_loopback": func() *http.Request {
+			return httptest.NewRequest(http.MethodPost, "/api/doctor/fix", strings.NewReader(`{"action_ids":["restart_daemon_task"],"confirm_high_impact":true}`))
+		},
+		"bearer_token_agent_without_client_header": func() *http.Request {
+			r := httptest.NewRequest(http.MethodPost, "/api/doctor/fix", strings.NewReader(`{"action_ids":["restart_daemon_task"],"confirm_high_impact":true}`))
+			r.Header.Set("Authorization", "Bearer web_json_token_from_disk")
+			return r
+		},
+		"static_wt_auth_cookie": func() *http.Request {
+			r := httptest.NewRequest(http.MethodPost, "/api/doctor/fix", strings.NewReader(`{"action_ids":["restart_daemon_task"],"confirm_high_impact":true}`))
+			r.AddCookie(&http.Cookie{Name: "wt_auth", Value: "static-cookie"})
+			return r
+		},
+		"agent_client_header": func() *http.Request {
+			r := httptest.NewRequest(http.MethodPost, "/api/doctor/fix", strings.NewReader(`{"action_ids":["restart_daemon_task"],"confirm_high_impact":true}`))
+			r.Header.Set(peerClientHeaderKey, peerClientHeaderVal)
+			return r
+		},
+	} {
+		recDeny := httptest.NewRecorder()
+		mux.ServeHTTP(recDeny, buildReq())
+		if recDeny.Code != http.StatusForbidden || !strings.Contains(recDeny.Body.String(), "forbidden_human_auth_required") {
+			t.Fatalf("%s: expected 403 forbidden_human_auth_required, got %d %s", name, recDeny.Code, recDeny.Body.String())
+		}
 	}
 	if restartCalled.Load() != 0 {
-		t.Fatalf("restartSvcFn must not run for agent client")
+		t.Fatalf("restartSvcFn must not run for unverified callers")
 	}
 
-	rec = postFix(`{"action_ids":["restart_daemon_task"],"confirm_high_impact":true}`, false)
+	// Active lock guard blocks restart_daemon_task even for verified human mTLS.
+	eng.hasActiveLockFn = func() bool { return true }
+	recLock := postHumanFix(`{"action_ids":["restart_daemon_task"],"confirm_high_impact":true}`)
+	if recLock.Code != http.StatusForbidden || !strings.Contains(recLock.Body.String(), "forbidden_during_active_lock") {
+		t.Fatalf("expected 403 forbidden_during_active_lock when lock active, got %d %s", recLock.Code, recLock.Body.String())
+	}
+	if restartCalled.Load() != 0 {
+		t.Fatalf("restartSvcFn must not run while active lock is held")
+	}
+	eng.hasActiveLockFn = func() bool { return false }
+
+	// Verified human mTLS with confirm_high_impact=true -> 200 OK.
+	rec = postHumanFix(`{"action_ids":["restart_daemon_task"],"confirm_high_impact":true}`)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("expected restart_daemon_task to succeed with confirm, got code=%d body=%s", rec.Code, rec.Body.String())
+		t.Fatalf("expected restart_daemon_task to succeed with verified human mTLS + confirm, got code=%d body=%s", rec.Code, rec.Body.String())
 	}
 	if restartCalled.Load() != 1 {
 		t.Fatalf("expected restartSvcFn invoked once, got %d", restartCalled.Load())
+	}
+
+	// Verified human browser memory session (iflyterm_ui_sid issued via uiNonces) -> 200 OK.
+	uiSID := mgr.getUINonces().IssueBrowserSession()
+	uiReq := httptest.NewRequest(http.MethodPost, "/api/doctor/fix", strings.NewReader(`{"action_ids":["restart_daemon_task"],"confirm_high_impact":true}`))
+	uiReq.AddCookie(&http.Cookie{Name: fedUISessionCookieName, Value: uiSID})
+	uiRec := httptest.NewRecorder()
+	mux.ServeHTTP(uiRec, uiReq)
+	if uiRec.Code != http.StatusOK {
+		t.Fatalf("expected verified ui_sid browser session to succeed, got %d %s", uiRec.Code, uiRec.Body.String())
+	}
+	if restartCalled.Load() != 2 {
+		t.Fatalf("expected restartSvcFn invoked twice, got %d", restartCalled.Load())
 	}
 
 	// 8. all_safe executes all 5 safe actions and returns fresh 5-item report.
@@ -364,10 +427,14 @@ func TestDoctorBundleRedactionAndSizeCap(t *testing.T) {
 	fakeIP1 := "192.168.42.88"
 	fakeIP2 := "100.64.12.34"
 
-	// Build an oversized >100KB daemon log containing all synthetic red-team secrets at the tail.
+	// Build an oversized >100KB daemon log with filler BEFORE the tail so all synthetic red-team
+	// secrets AND the multiline fakePrivKey sit strictly inside the final 64KB / 50-line window (W3-P0-1).
 	var logBuf bytes.Buffer
 	for i := 0; i < 400; i++ {
 		logBuf.WriteString("2026-04-20 INFO normal_heartbeat_line padding_padding_padding_padding_padding_padding_padding_padding_padding_padding_padding_padding\n")
+	}
+	for i := 0; i < 30; i++ {
+		logBuf.WriteString("ERROR filler_line_" + strings.Repeat("Z", 3000) + "\n")
 	}
 	logBuf.WriteString("ERROR leaked passport=" + fakePassport + "\n")
 	logBuf.WriteString("ERROR leaked sk=" + fakeSk + " ghp=" + fakeGhp + " auth=" + fakeBearer + "\n")
@@ -375,9 +442,7 @@ func TestDoctorBundleRedactionAndSizeCap(t *testing.T) {
 	logBuf.WriteString("ERROR leaked web=" + localWebToken + " admin=" + localAdminToken + " relay=" + localRelayToken + " voice=" + localVoiceKey + " stt=" + localVoiceSTTKey + "\n")
 	logBuf.WriteString("ERROR leaked paths=" + fakeWinPath + " bare=" + fakeWinBare + " " + fakeMacPath + " url=" + fakeURLTok + " ips=" + fakeIP1 + " " + fakeIP2 + "\n")
 	logBuf.WriteString(fakePrivKey + "\n")
-	for i := 0; i < 30; i++ {
-		logBuf.WriteString("ERROR filler_line_" + strings.Repeat("Z", 3000) + "\n")
-	}
+	logBuf.WriteString("2026-04-20 INFO tail_sentinel_after_privkey\n")
 	if err := os.WriteFile(filepath.Join(stateDir, "web-daemon.log"), logBuf.Bytes(), 0o600); err != nil {
 		t.Fatalf("write daemon log: %v", err)
 	}
@@ -428,6 +493,8 @@ func TestDoctorBundleRedactionAndSizeCap(t *testing.T) {
 		localVoiceSTTKey,
 		fakePrivKeyBody,
 		"BEGIN RSA PRIVATE KEY",
+		"END RSA PRIVATE KEY",
+		"PRIVATE KEY",
 		`C:\Users\alice`,
 		`C:\\Users\\alice`,
 		`/Users/bob`,
@@ -454,8 +521,29 @@ func TestDoctorBundleRedactionAndSizeCap(t *testing.T) {
 		if !utf8.ValidString(body) {
 			t.Fatalf("bundle (%s) truncated mid-UTF8 rune", format)
 		}
-		if format == "json" && !json.Valid([]byte(body)) {
-			t.Fatalf("JSON bundle is NOT valid JSON after redaction/truncation!")
+		if format == "json" {
+			if !json.Valid([]byte(body)) {
+				t.Fatalf("JSON bundle is NOT valid JSON after redaction/truncation!")
+			}
+			var parsedBundle struct {
+				RecentLogLines []string `json:"recent_log_lines"`
+			}
+			if err := json.Unmarshal([]byte(body), &parsedBundle); err != nil {
+				t.Fatalf("unmarshal json bundle: %v", err)
+			}
+			foundRedactedPrivKey := false
+			foundTailSentinel := false
+			for _, ln := range parsedBundle.RecentLogLines {
+				if strings.Contains(ln, "[REDACTED_PRIVATE_KEY]") {
+					foundRedactedPrivKey = true
+				}
+				if strings.Contains(ln, "tail_sentinel_after_privkey") {
+					foundTailSentinel = true
+				}
+			}
+			if !foundRedactedPrivKey || !foundTailSentinel {
+				t.Fatalf("expected tail PEM block to enter recent_log_lines and be redacted as [REDACTED_PRIVATE_KEY], got lines=%v", parsedBundle.RecentLogLines)
+			}
 		}
 		if format == "text" && !strings.Contains(body, "[Config Switches]") {
 			t.Fatalf("text bundle missing [Config Switches] section")
@@ -496,5 +584,75 @@ func TestDoctorLocalLoopbackGuard(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir, "admin.json"), []byte(`{"addr":"192.168.1.99:9999","token":"secret_tok_123456"}`), 0o600)
 	if _, err := queryLocalRelayAdminStatus(context.Background(), dir); err == nil || !strings.Contains(err.Error(), "loopback") {
 		t.Fatalf("expected loopback rejection error, got %v", err)
+	}
+}
+
+// W3-P0-2 regression: Windows restart_daemon_task MUST NEVER synchronously execute schtasks /End
+// inside web-daemon (which would self-kill permanently offline); it spawns a detached breakaway
+// helper or fails closed with manual Start-ScheduledTask guidance.
+func TestDoctorRestartDaemonTaskDetachedNoSyncSelfKill(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows scheduled-task detached restart test")
+	}
+	exe, err := os.Executable()
+	if err != nil || exe == "" {
+		t.Fatalf("os.Executable failed: %v", err)
+	}
+
+	origQuery := winSchtasksQueryOutputFn
+	origEnd := winSchtasksEndFn
+	origRun := winSchtasksRunFn
+	defer func() {
+		winSchtasksQueryOutputFn = origQuery
+		winSchtasksEndFn = origEnd
+		winSchtasksRunFn = origRun
+	}()
+
+	var syncEndCalls atomic.Int32
+	winSchtasksQueryOutputFn = func(_ context.Context, taskName string) (string, error) {
+		if taskName == "wt-mirror-web" {
+			return `<Task><Settings><Enabled>true</Enabled></Settings><Actions><Exec><Command>` + exe + `</Command><Arguments>web</Arguments></Exec></Actions></Task>`, nil
+		}
+		return "", errors.New("not found")
+	}
+	winSchtasksEndFn = func(_ context.Context, taskName string) error {
+		syncEndCalls.Add(1)
+		return errors.New("SECURITY/AVAILABILITY VIOLATION: synchronous schtasks /End must never be called from doctor")
+	}
+	winSchtasksRunFn = func(_ context.Context, taskName string) error {
+		syncEndCalls.Add(1)
+		return nil
+	}
+
+	eng := newDoctorEngine(nil)
+	eng.stateDirFn = func() string { return t.TempDir() }
+	eng.binDirFn = func() string { return t.TempDir() }
+
+	var detachedTask string
+	eng.winDetachedRestartFn = func(taskName string) error {
+		detachedTask = taskName
+		return nil
+	}
+	msg, rerr := eng.executeRestartDaemonTask(context.Background())
+	if rerr != nil {
+		t.Fatalf("expected detached restart to succeed, got err=%v", rerr)
+	}
+	if detachedTask != "wt-mirror-web" || !strings.Contains(msg, "wt-mirror-web") {
+		t.Fatalf("unexpected detached restart result: task=%q msg=%q", detachedTask, msg)
+	}
+	if syncEndCalls.Load() != 0 {
+		t.Fatalf("SECURITY/AVAILABILITY VIOLATION: synchronous schtasks /End or /Run was called (%d)", syncEndCalls.Load())
+	}
+
+	// Restricted Job Object failure MUST fail closed with Start-ScheduledTask guidance and NEVER self-kill.
+	eng.winDetachedRestartFn = func(taskName string) error {
+		return errors.New("access denied by restricted job object")
+	}
+	_, failErr := eng.executeRestartDaemonTask(context.Background())
+	if failErr == nil || !strings.Contains(failErr.Error(), "Start-ScheduledTask -TaskName 'wt-mirror-web'") {
+		t.Fatalf("expected explicit manual Start-ScheduledTask guidance on breakaway failure, got %v", failErr)
+	}
+	if syncEndCalls.Load() != 0 {
+		t.Fatalf("synchronous schtasks /End must NEVER be used as fallback (%d)", syncEndCalls.Load())
 	}
 }

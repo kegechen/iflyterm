@@ -9,13 +9,16 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -116,16 +119,19 @@ type doctorEngine struct {
 	ttsOK        bool
 	ttsDetail    string
 
-	mgr            *agyManager
-	stateDirFn     func() string
-	binDirFn       func() string
-	customChecks   map[string]func(ctx context.Context) DoctorCheckItem
-	customFixes    map[string]func(ctx context.Context) (string, error)
-	restartSvcFn   func(targetExe string) (bool, string)
-	reinstallFn    func(ctx context.Context) error
-	relayReloadFn  func(ctx context.Context) error
-	nowFn          func() time.Time
-	voicePerfStore *voicePerfStore
+	mgr                  *agyManager
+	stateDirFn           func() string
+	binDirFn             func() string
+	customChecks         map[string]func(ctx context.Context) DoctorCheckItem
+	customFixes          map[string]func(ctx context.Context) (string, error)
+	restartSvcFn         func(targetExe string) (bool, string)
+	winDetachedRestartFn func(taskName string) error
+	hasActiveLockFn      func() bool
+	verifyHumanAuthFn    func(r *http.Request) bool
+	reinstallFn          func(ctx context.Context) error
+	relayReloadFn        func(ctx context.Context) error
+	nowFn                func() time.Time
+	voicePerfStore       *voicePerfStore
 }
 
 func newDoctorEngine(mgr *agyManager) *doctorEngine {
@@ -141,7 +147,6 @@ func newDoctorEngine(mgr *agyManager) *doctorEngine {
 		mgr:            mgr,
 		stateDirFn:     stateRootDir,
 		binDirFn:       defaultDoctorBinDir,
-		restartSvcFn:   webDaemonStartManagedSvcFn,
 		voicePerfStore: vp,
 		nowFn:          time.Now,
 	}
@@ -417,7 +422,7 @@ func (e *doctorEngine) checkDaemonRuntime(ctx context.Context) DoctorCheckItem {
 	}
 
 	lkgCount := 0
-	if _, err := os.Stat(lkgMetaPathReadOnly()); err == nil {
+	if _, err := os.Stat(filepath.Join(stDir, "updates", lkgMetaFileName)); err == nil {
 		lkgCount = 1
 	}
 	staleOld := countStaleBackupFiles(binDir)
@@ -462,7 +467,7 @@ func (e *doctorEngine) checkNetworkRelay(ctx context.Context) DoctorCheckItem {
 		Metrics: map[string]any{},
 	}
 
-	cfg, err := loadRelayConfig()
+	cfg, err := loadRelayConfigFromDir(e.stateDir())
 	if err != nil {
 		item.Status = doctorStatusWarn
 		item.Summary = "读取中转配置失败"
@@ -764,7 +769,11 @@ func (e *doctorEngine) runFixAction(ctx context.Context, actionID string) (strin
 			}
 			return "已重装 agy/claude Hook 并更新路径", nil
 		}
-		if code := runHookCLI([]string{"install"}); code != 0 {
+		hookArgs := []string{"install"}
+		if webInfo, ok := discoverLocalWebInfoFromDir(e.stateDir()); ok && webInfo.Port > 0 && webInfo.Port < 65536 {
+			hookArgs = append(hookArgs, "--port", strconv.Itoa(webInfo.Port))
+		}
+		if code := runHookCLI(hookArgs); code != 0 {
 			return "", fmt.Errorf("Hook 安装返回错误码 %d", code)
 		}
 		return "已重装 agy/claude Hook 并更新路径", nil
@@ -780,40 +789,187 @@ func (e *doctorEngine) runFixAction(ctx context.Context, actionID string) (strin
 		return fmt.Sprintf("已清理 %d 个已退出或损坏的僵尸会话文件", n), nil
 
 	case doctorFixRestartDaemonTask:
-		fn := e.restartSvcFn
-		if fn == nil {
-			fn = webDaemonStartManagedSvcFn
-		}
-		exe, _ := os.Executable()
-		ok, desc := fn(exe)
-		if !ok {
-			return "", errors.New("未检测到已注册的系统计划任务或托管服务，请手动通过系统服务重启")
-		}
-		return fmt.Sprintf("已通过系统托管服务触发守护重启（%s）", desc), nil
+		return e.executeRestartDaemonTask(ctx)
 
 	default:
 		return "", fmt.Errorf("不支持的修复动作: %s", actionID)
 	}
 }
 
+func (e *doctorEngine) hasActiveLock() bool {
+	if e != nil && e.hasActiveLockFn != nil {
+		return e.hasActiveLockFn()
+	}
+	return HasAnyActiveFedTurn() || hasAnyActiveVoiceReadOnlyTurn()
+}
+
+func (e *doctorEngine) verifyHumanAuth(r *http.Request) bool {
+	if e != nil && e.verifyHumanAuthFn != nil {
+		return e.verifyHumanAuthFn(r)
+	}
+	var uiNonces *fedUINonceManager
+	if e != nil && e.mgr != nil {
+		uiNonces = e.mgr.getUINonces()
+	}
+	return isVerifiedHumanBrowserOrMobile(r, uiNonces)
+}
+
+func configureStrictWindowsBreakawayCmd(cmd *exec.Cmd) bool {
+	if cmd == nil || runtime.GOOS != "windows" {
+		return false
+	}
+	attr := &syscall.SysProcAttr{}
+	v := reflect.ValueOf(attr).Elem()
+	hideField := v.FieldByName("HideWindow")
+	flagsField := v.FieldByName("CreationFlags")
+	if !hideField.IsValid() || !hideField.CanSet() || !flagsField.IsValid() || !flagsField.CanSet() {
+		return false
+	}
+	const (
+		winCreateBreakawayFromJob = uint64(0x01000000)
+		winCreateNewProcessGroup  = uint64(0x00000200)
+		winCreateNoWindow         = uint64(0x08000000)
+	)
+	hideField.SetBool(true)
+	flagsField.SetUint(winCreateBreakawayFromJob | winCreateNewProcessGroup | winCreateNoWindow)
+	cmd.SysProcAttr = attr
+	return true
+}
+
+func queryWinScheduledTaskXML(ctx context.Context, taskName string) (string, error) {
+	if winSchtasksQueryOutputFn != nil {
+		return winSchtasksQueryOutputFn(ctx, taskName)
+	}
+	schtasksPath := "schtasks.exe"
+	if sysRoot := strings.TrimSpace(os.Getenv("SystemRoot")); sysRoot != "" {
+		cand := filepath.Join(sysRoot, "System32", "schtasks.exe")
+		if _, err := os.Stat(cand); err == nil {
+			schtasksPath = cand
+		}
+	}
+	cmd := exec.CommandContext(ctx, schtasksPath, "/Query", "/TN", taskName, "/XML")
+	configureHiddenCmd(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	return decodePossibleUTF16Text(out), nil
+}
+
+func findMatchingWinDaemonScheduledTask(ctx context.Context, targetExe string) string {
+	if normalizeWindowsPathForMatch(targetExe) == "" {
+		return ""
+	}
+	for _, taskName := range []string{"wt-mirror-web", "iFlyTerm-Web", "TailTerm-Web"} {
+		qCtx, qCancel := context.WithTimeout(ctx, 3*time.Second)
+		taskDef, err := queryWinScheduledTaskXML(qCtx, taskName)
+		qCancel()
+		if err != nil {
+			continue
+		}
+		if scheduledTaskMatchesTargetExe(taskDef, targetExe) {
+			return taskName
+		}
+	}
+	return ""
+}
+
+func defaultWinSpawnDetachedTaskRestart(taskName string) error {
+	// Only allow fixed whitelisted task names so cmd /c arguments are never user-controlled.
+	switch taskName {
+	case "wt-mirror-web", "iFlyTerm-Web", "TailTerm-Web":
+	default:
+		return fmt.Errorf("拒绝重启未列入白名单的计划任务: %s", taskName)
+	}
+	cmdExe := "cmd.exe"
+	schtasksExe := "schtasks.exe"
+	if sysRoot := strings.TrimSpace(os.Getenv("SystemRoot")); sysRoot != "" {
+		if cand := filepath.Join(sysRoot, "System32", "cmd.exe"); fileSizeOrZero(cand) > 0 {
+			cmdExe = cand
+		}
+		if cand := filepath.Join(sysRoot, "System32", "schtasks.exe"); fileSizeOrZero(cand) > 0 {
+			schtasksExe = cand
+		}
+	}
+	// Wait ~1s so HTTP 200 flushes back to client, then end & re-run the scheduled task from
+	// a strictly detached breakaway helper process (NEVER synchronously inside web-daemon!).
+	script := fmt.Sprintf(`ping -n 2 127.0.0.1 >nul & "%s" /End /TN %s >nul 2>&1 & ping -n 2 127.0.0.1 >nul & "%s" /Run /TN %s >nul 2>&1`,
+		schtasksExe, taskName, schtasksExe, taskName)
+	cmd := exec.Command(cmdExe, "/c", script)
+	if !configureStrictWindowsBreakawayCmd(cmd) {
+		return errors.New("无法配置 Windows CREATE_BREAKAWAY_FROM_JOB 进程属性")
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	if cmd.Process != nil {
+		_ = cmd.Process.Release()
+	}
+	return nil
+}
+
+func (e *doctorEngine) executeRestartDaemonTask(ctx context.Context) (string, error) {
+	exe, _ := os.Executable()
+	if e.restartSvcFn != nil {
+		ok, desc := e.restartSvcFn(exe)
+		if !ok {
+			return "", errors.New("未检测到已注册的系统计划任务或托管服务，请手动通过系统服务重启")
+		}
+		return fmt.Sprintf("已通过系统托管服务触发守护重启（%s）", desc), nil
+	}
+	if runtime.GOOS == "windows" {
+		taskName := findMatchingWinDaemonScheduledTask(ctx, exe)
+		if taskName == "" {
+			return "", errors.New("未检测到指向当前可执行文件的已启用 Windows 计划任务，请手动执行 Start-ScheduledTask -TaskName 'wt-mirror-web'")
+		}
+		spawnFn := e.winDetachedRestartFn
+		if spawnFn == nil {
+			spawnFn = defaultWinSpawnDetachedTaskRestart
+		}
+		if err := spawnFn(taskName); err != nil {
+			return "", fmt.Errorf("当前进程受 Windows Job Object 限制，无法脱离启动重启辅助进程 (%v)；已拒绝同步停止以防守护永久离线，请在本机手动执行 Start-ScheduledTask -TaskName '%s'", err, taskName)
+		}
+		return fmt.Sprintf("已通过脱离辅助进程调度系统计划任务平滑重启（Windows ScheduledTask: %s，约 1s 后生效）", taskName), nil
+	}
+
+	// Non-Windows (Linux systemd / macOS launchd): when invoked inside the running web-daemon
+	// process itself, delay slightly in a detached goroutine so HTTP 200 completes first.
+	if webInfo, ok := discoverLocalWebInfoFromDir(e.stateDir()); ok && webInfo.PID == uint32(os.Getpid()) {
+		go func(target string) {
+			time.Sleep(800 * time.Millisecond)
+			_, _ = webDaemonStartManagedSvcFn(target)
+		}(exe)
+		return "已调度系统托管服务在约 1s 后平滑重启守护进程", nil
+	}
+	ok, desc := webDaemonStartManagedSvcFn(exe)
+	if !ok {
+		return "", errors.New("未检测到已注册的系统计划任务或托管服务，请手动通过系统服务重启")
+	}
+	return fmt.Sprintf("已通过系统托管服务触发守护重启（%s）", desc), nil
+}
+
 // --- Redacted Diagnostic Bundle ---
 
 var (
-	doctorPassportRe   = regexp.MustCompile(`\bift1\.[A-Za-z0-9._-]{8,}\b`)
-	doctorPrivKeyBlkRe = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	doctorURLTokenRe   = regexp.MustCompile(`(?i)([?&](?:token|api_key|apikey|access_token|secret|auth|authorization)=)[^&\s"'#]+`)
-	doctorWinUserDirRe = regexp.MustCompile(`(?i)[A-Z]:(?:\\\\|\\|/)Users(?:\\\\|\\|/)[^\\/\s"'<>|]+(?:(?:\\\\|\\|/))?`)
-	doctorMacUserDirRe = regexp.MustCompile(`/Users/[^/\s"']+/?`)
-	doctorLinUserDirRe = regexp.MustCompile(`/home/[^/\s"']+/?`)
-	doctorPrivIP10Re   = regexp.MustCompile(`\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b`)
-	doctorPrivIP172Re  = regexp.MustCompile(`\b172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}\b`)
-	doctorPrivIP192Re  = regexp.MustCompile(`\b192\.168\.\d{1,3}\.\d{1,3}\b`)
-	doctorPrivIP100Re  = regexp.MustCompile(`\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b`)
+	doctorPassportRe             = regexp.MustCompile(`\bift1\.[A-Za-z0-9._-]{8,}\b`)
+	doctorPrivKeyBlkRe           = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	doctorPrivKeyUnclosedBeginRe = regexp.MustCompile(`(?m)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\n(?:[A-Za-z0-9+/=]{16,}|[A-Za-z-]+:[^\n]*))*`)
+	doctorPrivKeyOrphanEndRe     = regexp.MustCompile(`(?m)(?:(?:^[A-Za-z0-9+/=]{16,}\n)+)?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	doctorURLTokenRe             = regexp.MustCompile(`(?i)([?&](?:token|api_key|apikey|access_token|secret|auth|authorization)=)[^&\s"'#]+`)
+	doctorWinUserDirRe           = regexp.MustCompile(`(?i)[A-Z]:(?:\\\\|\\|/)Users(?:\\\\|\\|/)[^\\/\s"'<>|]+(?:(?:\\\\|\\|/))?`)
+	doctorMacUserDirRe           = regexp.MustCompile(`/Users/[^/\s"']+/?`)
+	doctorLinUserDirRe           = regexp.MustCompile(`/home/[^/\s"']+/?`)
+	doctorPrivIP10Re             = regexp.MustCompile(`\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b`)
+	doctorPrivIP172Re            = regexp.MustCompile(`\b172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}\b`)
+	doctorPrivIP192Re            = regexp.MustCompile(`\b192\.168\.\d{1,3}\.\d{1,3}\b`)
+	doctorPrivIP100Re            = regexp.MustCompile(`\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b`)
 )
 
 // redactDoctorText runs the multi-layer redaction pipeline without byte truncation.
 func redactDoctorText(raw string, extraSecrets []string) string {
 	s := doctorPrivKeyBlkRe.ReplaceAllString(raw, "[REDACTED_PRIVATE_KEY]")
+	s = doctorPrivKeyUnclosedBeginRe.ReplaceAllString(s, "[REDACTED_PRIVATE_KEY]")
+	s = doctorPrivKeyOrphanEndRe.ReplaceAllString(s, "[REDACTED_PRIVATE_KEY]")
 	s = doctorPassportRe.ReplaceAllString(s, "[REDACTED_PASSPORT]")
 	s = doctorURLTokenRe.ReplaceAllString(s, "${1}[REDACTED]")
 	s = scrubVoiceToolOutput(s)
@@ -916,11 +1072,15 @@ func (e *doctorEngine) collectLocalSecretTokens() []string {
 func (e *doctorEngine) BuildBundle(ctx context.Context, format string) (string, string) {
 	report := e.Run(ctx, false)
 	stDir := e.stateDir()
+	secrets := e.collectLocalSecretTokens()
 
-	// Last 50 lines of web-daemon.log (error/warn summary).
+	// Last 50 lines of web-daemon.log: MUST run full-block multiline redactDoctorText BEFORE
+	// splitting by newline so multiline PEM private key blocks are completely scrubbed!
 	var recentLogs []string
 	if raw, err := readFileTail(filepath.Join(stDir, "web-daemon.log"), 64*1024); err == nil {
-		lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+		normalized := strings.ReplaceAll(string(raw), "\r\n", "\n")
+		redactedWhole := redactDoctorText(normalized, secrets)
+		lines := strings.Split(redactedWhole, "\n")
 		for _, ln := range lines {
 			t := strings.TrimSpace(ln)
 			if t != "" {
@@ -955,13 +1115,11 @@ func (e *doctorEngine) BuildBundle(ctx context.Context, format string) (string, 
 		}
 	}
 
-	relayCfg, _ := loadRelayConfig()
+	relayCfg, _ := loadRelayConfigFromDir(stDir)
 	switches := map[string]any{
 		"relay_configured": relayCfg.Enabled || strings.TrimSpace(relayCfg.RelayToken) != "" || strings.TrimSpace(relayCfg.RelayURL) != "",
 		"relay_enabled":    relayCfg.Enabled,
 	}
-
-	secrets := e.collectLocalSecretTokens()
 
 	cleanReport := redactDoctorReportCopy(report, secrets)
 
@@ -1083,20 +1241,49 @@ func registerDoctorRoutes(
 		if ra, ok := RelayAuthFromContext(r.Context()); ok && (ra.IsWebGateway() || ra.Transport == RelayTransportWeb) {
 			isTempWeb = true
 		}
-		// P2-2: Reject Agent/CLI callers (carrying X-IFlyTerm-Client) from executing high-impact confirm actions.
-		if strings.TrimSpace(r.Header.Get(peerClientHeaderKey)) != "" {
-			for _, rawAct := range req.ActionIDs {
-				if risk, ok := doctorActionRisk(strings.TrimSpace(rawAct)); ok && risk == doctorRiskConfirm {
-					w.Header().Set("Content-Type", "application/json; charset=utf-8")
-					w.Header().Set("Cache-Control", "no-store")
-					w.WriteHeader(http.StatusForbidden)
-					_ = json.NewEncoder(w).Encode(map[string]any{
-						"ok":    false,
-						"code":  "forbidden_for_agent_client",
-						"error": "高影响守护重启仅允许人类用户通过 Web/移动端或本机 CLI 触发，禁止 Agent 会话代调",
-					})
-					return
-				}
+		hasConfirmAction := false
+		for _, rawAct := range req.ActionIDs {
+			if risk, ok := doctorActionRisk(strings.TrimSpace(rawAct)); ok && risk == doctorRiskConfirm {
+				hasConfirmAction = true
+				break
+			}
+		}
+		if hasConfirmAction {
+			if isTempWeb {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-store")
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":    false,
+					"code":  "forbidden_in_temp_web",
+					"error": "公网临时网页会话禁止执行高影响守护重启",
+				})
+				return
+			}
+			// W3-P0-2: Confirm-level actions (restart_daemon_task) MUST pass strict verified-human
+			// authentication (paired mobile mTLS, PID-bound loopback admin token, or ui_ticket
+			// browser session cookie) AND must NOT run while an active fed/voice lock is held.
+			if !engine.verifyHumanAuth(r) {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-store")
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":    false,
+					"code":  "forbidden_human_auth_required",
+					"error": "高影响守护重启仅允许经验证的人类客户端（配对手机 mTLS / 浏览器管理会话 / 本机管理令牌）触发，禁止普通 Bearer Token 或 Agent 会话代调",
+				})
+				return
+			}
+			if engine.hasActiveLock() {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-store")
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":    false,
+					"code":  "forbidden_during_active_lock",
+					"error": "当前主机存在活跃跨机协作或语音只读安全锁，禁止在任务执行期间重启守护",
+				})
+				return
 			}
 		}
 		resp, status, errCode, errMsg := engine.Fix(r.Context(), req, isTempWeb)
@@ -1547,6 +1734,21 @@ func isDoctorLoopbackAddr(addr string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+func loadRelayConfigFromDir(stateDir string) (RelayConfig, error) {
+	var cfg RelayConfig
+	raw, err := os.ReadFile(filepath.Join(stateDir, "relay-config.json"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return cfg, nil
+		}
+		return cfg, err
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return RelayConfig{}, err
+	}
+	return cfg, nil
 }
 
 func queryLocalRelayAdminStatus(ctx context.Context, stateDir string) (map[string]any, error) {

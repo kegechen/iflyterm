@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -37,6 +38,8 @@ const (
 	roundtableHardMaxRounds      = 3
 	roundtableMinSeats           = 2
 	roundtableMaxSeats           = 5
+	roundtableTempWebMaxSeats    = 2
+	roundtableTempWebMaxRounds   = 1
 	roundtableDefaultTimeoutSec  = 180
 	roundtableMinTimeoutSec      = 60
 	roundtableMaxTimeoutSec      = 300
@@ -137,6 +140,7 @@ type roundtableDeliverResult struct {
 
 type roundtableManager struct {
 	mu             sync.Mutex
+	persistMu      sync.Mutex
 	path           string
 	mgr            *agyManager
 	getCachedTitle func(uint32) string
@@ -144,13 +148,24 @@ type roundtableManager struct {
 	roundCancels   map[string]context.CancelFunc
 
 	// Injectable hooks for deterministic unit tests (default to real implementations).
-	nowFn         func() time.Time
-	listTabsFn    func() []AgyTabSummary
-	isAliveFn     func(uint32) bool
-	deliverSeatFn func(ctx context.Context, seat RoundtableSeat, reqID, prompt string, env *PeerEnvelope) roundtableDeliverResult
-	sendCtrlCFn   func(wtPID uint32) error
-	summarizeFn   func(ctx context.Context, rt *CollabRoundtable) (*RoundtableSummaryCard, error)
-	broadcastFn   func(event map[string]any)
+	nowFn           func() time.Time
+	listTabsFn      func() []AgyTabSummary
+	isAliveFn       func(uint32) bool
+	getTranscriptFn func(convID string) (cachedTranscript, error)
+	deliverSeatFn   func(ctx context.Context, seat RoundtableSeat, reqID, prompt string, env *PeerEnvelope) roundtableDeliverResult
+	sendCtrlCFn     func(wtPID uint32) error
+	summarizeFn     func(ctx context.Context, rt *CollabRoundtable) (*RoundtableSummaryCard, error)
+	broadcastFn     func(event map[string]any)
+}
+
+func (m *roundtableManager) getParsedTranscript(convID string) (cachedTranscript, error) {
+	if m != nil && m.getTranscriptFn != nil {
+		return m.getTranscriptFn(convID)
+	}
+	if m == nil || m.mgr == nil {
+		return cachedTranscript{}, errors.New("agy manager unavailable")
+	}
+	return m.mgr.getParsedTranscript(convID)
 }
 
 func newRoundtableManager(stateDir string, mgr *agyManager, getCachedTitle func(uint32) string) *roundtableManager {
@@ -221,7 +236,9 @@ func (m *roundtableManager) loadLocked() {
 	}
 }
 
-func (m *roundtableManager) persistLocked() {
+// snapshotForPersistLocked builds a deep-copied slice for lock-free disk serialization.
+// Caller MUST hold m.mu; NEVER perform disk I/O while holding m.mu.
+func (m *roundtableManager) snapshotForPersistLocked() []*CollabRoundtable {
 	list := make([]*CollabRoundtable, 0, len(m.items))
 	for _, rt := range m.items {
 		if rt != nil {
@@ -242,6 +259,26 @@ func (m *roundtableManager) persistLocked() {
 		}
 		list = keep
 	}
+	snaps := make([]*CollabRoundtable, 0, len(list))
+	for _, rt := range list {
+		snaps = append(snaps, cloneRoundtable(rt))
+	}
+	return snaps
+}
+
+// persist writes the latest roundtable state to disk under persistMu (lock order: persistMu -> m.mu)
+// so atomicWriteFile NEVER runs while holding m.mu and concurrent writes never overwrite newer state.
+func (m *roundtableManager) persist() {
+	if m == nil || strings.TrimSpace(m.path) == "" {
+		return
+	}
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+
+	m.mu.Lock()
+	list := m.snapshotForPersistLocked()
+	m.mu.Unlock()
+
 	disk := struct {
 		Roundtables []*CollabRoundtable `json:"roundtables"`
 	}{Roundtables: list}
@@ -405,8 +442,8 @@ func (m *roundtableManager) resolveSeats(selectors []string) ([]RoundtableSeat, 
 			sc = "#" + sc
 		}
 		baseline := 0
-		if m.mgr != nil && isValidConvID(target.ConversationID) {
-			if parsed, perr := m.mgr.getParsedTranscript(target.ConversationID); perr == nil {
+		if isValidConvID(target.ConversationID) {
+			if parsed, perr := m.getParsedTranscript(target.ConversationID); perr == nil {
 				baseline = len(parsed.items)
 			}
 		}
@@ -499,14 +536,14 @@ func (m *roundtableManager) removeQueuedPromptByReqID(seat RoundtableSeat, reqID
 
 func (m *roundtableManager) snapshotBaselinesOutsideLock(seats []RoundtableSeat) map[string]int {
 	out := make(map[string]int, len(seats))
-	if m.mgr == nil {
+	if m == nil || (m.mgr == nil && m.getTranscriptFn == nil) {
 		return out
 	}
 	for _, s := range seats {
 		if s.HostHandle != "" || !isValidConvID(s.ConversationID) {
 			continue
 		}
-		if parsed, perr := m.mgr.getParsedTranscript(s.ConversationID); perr == nil {
+		if parsed, perr := m.getParsedTranscript(s.ConversationID); perr == nil {
 			out[s.SeatID] = len(parsed.items)
 		}
 	}
@@ -543,7 +580,7 @@ func (m *roundtableManager) fanOutRoundLocked(ctx context.Context, rt *CollabRou
 			ReqID:       reqID,
 			Kind:        "req",
 			HopCount:    1,
-			MaxHops:     peerDefaultMaxHops,
+			MaxHops:     1,
 			CreatedAtMs: nowMs,
 			TTLSec:      rt.RoundTimeoutSec + 60,
 		}
@@ -555,7 +592,6 @@ func (m *roundtableManager) fanOutRoundLocked(ctx context.Context, rt *CollabRou
 			env:    env,
 		})
 	}
-	m.persistLocked()
 
 	deliverFn := m.deliverSeatFn
 	if deliverFn == nil {
@@ -692,6 +728,7 @@ func (m *roundtableManager) Create(ctx context.Context, req createRoundtableRequ
 	snap := cloneRoundtable(rt)
 	m.mu.Unlock()
 
+	m.persist()
 	m.emitUpdate(snap)
 	return snap, http.StatusCreated, "", ""
 }
@@ -727,9 +764,6 @@ func (m *roundtableManager) evaluateTimeoutsLocked(rt *CollabRoundtable) bool {
 			rt.UpdatedAtMs = nowMs
 		}
 	}
-	if changed {
-		m.persistLocked()
-	}
 	return changed
 }
 
@@ -748,11 +782,67 @@ type harvestedSeatReply struct {
 	totalItems int
 }
 
+// extractRoundtableSeatReply strictly harvests only an assistant reply belonging to reqID:
+//  1. If a user prompt containing reqID appears at/after baseline, harvest the latest finished
+//     assistant item strictly AFTER that user prompt (prevents harvesting unrelated Stop replies
+//     from a busy seat that just finished a prior task before its queued roundtable prompt ran).
+//  2. Otherwise, ONLY accept a finished assistant item at/after baseline whose content explicitly
+//     carries reqID.
+func extractRoundtableSeatReply(items []AgyChatItem, baseline int, reqID string, runState string) (string, bool) {
+	if baseline < 0 {
+		baseline = 0
+	}
+	if len(items) <= baseline {
+		return "", false
+	}
+	upperReqID := strings.ToUpper(strings.TrimSpace(reqID))
+	if upperReqID == "" {
+		return "", false
+	}
+
+	promptIdx := -1
+	for j := len(items) - 1; j >= baseline; j-- {
+		it := items[j]
+		if it.Role == "user" && strings.Contains(strings.ToUpper(it.Content), upperReqID) {
+			promptIdx = j
+			break
+		}
+	}
+
+	lastAssist := ""
+	if promptIdx >= baseline {
+		for j := len(items) - 1; j > promptIdx; j-- {
+			it := items[j]
+			if it.Role == "assistant" && it.Status != "running" && strings.TrimSpace(it.Content) != "" {
+				lastAssist = strings.TrimSpace(it.Content)
+				break
+			}
+		}
+	} else {
+		for j := len(items) - 1; j >= baseline; j-- {
+			it := items[j]
+			if it.Role == "assistant" && it.Status != "running" &&
+				strings.TrimSpace(it.Content) != "" &&
+				strings.Contains(strings.ToUpper(it.Content), upperReqID) {
+				lastAssist = strings.TrimSpace(it.Content)
+				break
+			}
+		}
+	}
+	if lastAssist == "" {
+		return "", false
+	}
+	if runState == stateRunning && !strings.Contains(strings.ToUpper(lastAssist), upperReqID) {
+		return "", false
+	}
+	return lastAssist, true
+}
+
 // collectTranscriptReplies inspects thinking seats OUTSIDE m.mu (avoiding disk I/O under lock),
-// then briefly re-locks to idempotently commit harvested replies, trigger AutoAdvance if eligible,
-// and return updated snapshots for broadcast.
+// then briefly re-locks to idempotently commit harvested replies, triggers AutoAdvance (refreshing
+// fresh per-seat BaselineItems outside m.mu) if eligible, and persists outside m.mu.
 func (m *roundtableManager) collectTranscriptReplies(filterRTIDs map[string]bool) []*CollabRoundtable {
-	if m == nil || m.mgr == nil {
+	if m == nil || (m.mgr == nil && m.getTranscriptFn == nil) {
 		return nil
 	}
 	m.mu.Lock()
@@ -787,22 +877,12 @@ func (m *roundtableManager) collectTranscriptReplies(filterRTIDs map[string]bool
 	// Perform transcript parsing completely outside m.mu.
 	var harvested []harvestedSeatReply
 	for _, c := range cands {
-		parsed, err := m.mgr.getParsedTranscript(c.convID)
+		parsed, err := m.getParsedTranscript(c.convID)
 		if err != nil || len(parsed.items) <= c.baselineItems {
 			continue
 		}
-		lastAssist := ""
-		for j := len(parsed.items) - 1; j >= c.baselineItems; j-- {
-			it := parsed.items[j]
-			if it.Role == "assistant" && it.Status != "running" && strings.TrimSpace(it.Content) != "" {
-				lastAssist = strings.TrimSpace(it.Content)
-				break
-			}
-		}
-		if lastAssist == "" {
-			continue
-		}
-		if parsed.runState == stateRunning && !strings.Contains(strings.ToUpper(lastAssist), strings.ToUpper(c.lastReqID)) {
+		lastAssist, ok := extractRoundtableSeatReply(parsed.items, c.baselineItems, c.lastReqID, parsed.runState)
+		if !ok {
 			continue
 		}
 		harvested = append(harvested, harvestedSeatReply{
@@ -813,6 +893,11 @@ func (m *roundtableManager) collectTranscriptReplies(filterRTIDs map[string]bool
 	}
 	if len(harvested) == 0 {
 		return nil
+	}
+
+	type autoAdvanceCandidate struct {
+		rtID  string
+		round int
 	}
 
 	m.mu.Lock()
@@ -870,16 +955,36 @@ func (m *roundtableManager) collectTranscriptReplies(filterRTIDs map[string]bool
 	}
 
 	var updated []*CollabRoundtable
+	var toAdvance []autoAdvanceCandidate
+	updatedIndex := make(map[string]int, len(changedIDs))
 	for rtID := range changedIDs {
 		rt := m.items[rtID]
 		if rt == nil {
 			continue
 		}
-		m.maybeAutoAdvanceLocked(rt)
-		m.persistLocked()
+		if m.canAutoAdvanceLocked(rt) {
+			toAdvance = append(toAdvance, autoAdvanceCandidate{rtID: rtID, round: rt.CurrentRound})
+		}
+		updatedIndex[rtID] = len(updated)
 		updated = append(updated, cloneRoundtable(rt))
 	}
 	m.mu.Unlock()
+
+	if len(changedIDs) > 0 && len(toAdvance) == 0 {
+		m.persist()
+	}
+	advancedAny := false
+	for _, adv := range toAdvance {
+		if advSnap, ok := m.tryAutoAdvance(adv.rtID, adv.round); ok && advSnap != nil {
+			advancedAny = true
+			if idx, exists := updatedIndex[adv.rtID]; exists {
+				updated[idx] = advSnap
+			}
+		}
+	}
+	if len(changedIDs) > 0 && len(toAdvance) > 0 && !advancedAny {
+		m.persist()
+	}
 	return updated
 }
 
@@ -915,7 +1020,7 @@ func (m *roundtableManager) OnSeatStopped(wtPID uint32, convID string) {
 	}
 }
 
-func (m *roundtableManager) maybeAutoAdvanceLocked(rt *CollabRoundtable) bool {
+func (m *roundtableManager) canAutoAdvanceLocked(rt *CollabRoundtable) bool {
 	if rt == nil || !rt.AutoAdvance || rt.Status != roundtableStatusRunning || rt.CurrentRound >= rt.MaxRounds {
 		return false
 	}
@@ -927,9 +1032,36 @@ func (m *roundtableManager) maybeAutoAdvanceLocked(rt *CollabRoundtable) bool {
 			return false
 		}
 	}
-	prevCtx := buildPrevRoundSummaryContext(rt, rt.CurrentRound)
-	m.fanOutRoundLocked(context.Background(), rt, rt.CurrentRound+1, prevCtx, nil)
 	return true
+}
+
+// tryAutoAdvance refreshes each seat's transcript BaselineItems OUTSIDE m.mu before advancing
+// to expectedRound+1 so R1 replies can NEVER be re-harvested as R2 replies.
+func (m *roundtableManager) tryAutoAdvance(rtID string, expectedRound int) (*CollabRoundtable, bool) {
+	m.mu.Lock()
+	rt := m.items[rtID]
+	if !m.canAutoAdvanceLocked(rt) || rt.CurrentRound != expectedRound {
+		m.mu.Unlock()
+		return nil, false
+	}
+	seatsCopy := append([]RoundtableSeat(nil), rt.Seats...)
+	m.mu.Unlock()
+
+	baselines := m.snapshotBaselinesOutsideLock(seatsCopy)
+
+	m.mu.Lock()
+	rt = m.items[rtID]
+	if !m.canAutoAdvanceLocked(rt) || rt.CurrentRound != expectedRound {
+		m.mu.Unlock()
+		return nil, false
+	}
+	prevCtx := buildPrevRoundSummaryContext(rt, rt.CurrentRound)
+	m.fanOutRoundLocked(context.Background(), rt, rt.CurrentRound+1, prevCtx, baselines)
+	snap := cloneRoundtable(rt)
+	m.mu.Unlock()
+
+	m.persist()
+	return snap, true
 }
 
 // OnPeerReply records a seat reply arriving via peer send (`[DONE RT-<id>-R<n>-S<idx>] ...`).
@@ -1005,10 +1137,20 @@ func (m *roundtableManager) RecordSeatReply(rtID string, round int, seatID, reqI
 	rt.Seats[idx].State = roundtableSeatReplied
 	rt.Seats[idx].ReplyCount++
 	rt.UpdatedAtMs = nowMs
-	m.maybeAutoAdvanceLocked(rt)
-	m.persistLocked()
+	shouldAdvance := m.canAutoAdvanceLocked(rt)
+	curRound := rt.CurrentRound
 	snap := cloneRoundtable(rt)
 	m.mu.Unlock()
+
+	if shouldAdvance {
+		if advSnap, ok := m.tryAutoAdvance(rtID, curRound); ok && advSnap != nil {
+			snap = advSnap
+		} else {
+			m.persist()
+		}
+	} else {
+		m.persist()
+	}
 
 	m.emitUpdate(snap)
 	return true
@@ -1024,11 +1166,13 @@ func (m *roundtableManager) List(activeOnly bool, limit int) []*CollabRoundtable
 	var updated []*CollabRoundtable
 	updated = append(updated, harvestedSnaps...)
 	list := make([]*CollabRoundtable, 0, len(m.items))
+	timeoutChanged := false
 	for _, rt := range m.items {
 		if rt == nil {
 			continue
 		}
 		if m.evaluateTimeoutsLocked(rt) {
+			timeoutChanged = true
 			updated = append(updated, cloneRoundtable(rt))
 		}
 		if activeOnly && rt.Status != roundtableStatusRunning && rt.Status != roundtableStatusConverging {
@@ -1038,6 +1182,9 @@ func (m *roundtableManager) List(activeOnly bool, limit int) []*CollabRoundtable
 	}
 	m.mu.Unlock()
 
+	if timeoutChanged {
+		m.persist()
+	}
 	for _, u := range updated {
 		m.emitUpdate(u)
 	}
@@ -1061,11 +1208,15 @@ func (m *roundtableManager) Get(id string) (*CollabRoundtable, bool) {
 		return nil, false
 	}
 	changed := len(harvested) > 0
-	if m.evaluateTimeoutsLocked(rt) {
+	timeoutChanged := m.evaluateTimeoutsLocked(rt)
+	if timeoutChanged {
 		changed = true
 	}
 	snap := cloneRoundtable(rt)
 	m.mu.Unlock()
+	if timeoutChanged {
+		m.persist()
+	}
 	if changed {
 		m.emitUpdate(snap)
 	}
@@ -1104,14 +1255,20 @@ func (m *roundtableManager) NextRound(ctx context.Context, id string) (*CollabRo
 		m.mu.Unlock()
 		return nil, http.StatusNotFound, "not_found", "未找到指定圆桌会话"
 	}
-	m.evaluateTimeoutsLocked(rt)
+	timeoutChanged := m.evaluateTimeoutsLocked(rt)
 	if rt.Status != roundtableStatusRunning {
 		st := rt.Status
 		m.mu.Unlock()
+		if timeoutChanged {
+			m.persist()
+		}
 		return nil, http.StatusConflict, "invalid_state", fmt.Sprintf("当前圆桌状态为 %s，无法推进下一轮", st)
 	}
 	if rt.CurrentRound >= rt.MaxRounds {
 		m.mu.Unlock()
+		if timeoutChanged {
+			m.persist()
+		}
 		return nil, http.StatusConflict, "max_rounds_reached", fmt.Sprintf("已达到最大轮次上限 (%d/%d)，请调用 /converge 收敛", rt.CurrentRound, rt.MaxRounds)
 	}
 	prevCtx := buildPrevRoundSummaryContext(rt, rt.CurrentRound)
@@ -1119,8 +1276,55 @@ func (m *roundtableManager) NextRound(ctx context.Context, id string) (*CollabRo
 	snap := cloneRoundtable(rt)
 	m.mu.Unlock()
 
+	m.persist()
 	m.emitUpdate(snap)
 	return snap, http.StatusOK, "", ""
+}
+
+func collectBlockedLoopbackPortsForRoundtable(stateDir string) []uint16 {
+	seen := make(map[uint16]bool)
+	addPort := func(p int) {
+		if p > 0 && p <= 65535 {
+			seen[uint16(p)] = true
+		}
+	}
+	addDir := func(dir string) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			return
+		}
+		if info, ok := discoverLocalWebInfoFromDir(dir); ok {
+			addPort(info.Port)
+		}
+		if raw, err := os.ReadFile(filepath.Join(dir, "web.json")); err == nil {
+			var w struct {
+				Port int `json:"port"`
+			}
+			if json.Unmarshal(raw, &w) == nil {
+				addPort(w.Port)
+			}
+		}
+		if raw, err := os.ReadFile(filepath.Join(dir, "admin.json")); err == nil {
+			var ai adminInfoFile
+			if json.Unmarshal(raw, &ai) == nil && ai.Addr != "" {
+				if _, pStr, err := net.SplitHostPort(ai.Addr); err == nil {
+					if p, err := strconv.Atoi(pStr); err == nil {
+						addPort(p)
+					}
+				}
+			}
+		}
+	}
+	addDir(stateDir)
+	addDir(stateRootDir())
+	if info, alive := readRunningWebDaemonInfo(); alive {
+		addPort(info.Port)
+	}
+	ports := make([]uint16, 0, len(seen))
+	for p := range seen {
+		ports = append(ports, p)
+	}
+	return ports
 }
 
 func (m *roundtableManager) defaultSummarizeWithLLM(ctx context.Context, rt *CollabRoundtable) (*RoundtableSummaryCard, error) {
@@ -1143,9 +1347,10 @@ func (m *roundtableManager) defaultSummarizeWithLLM(ctx context.Context, rt *Col
 	}
 	sumCtx, cancel := context.WithTimeout(ctx, roundtableConvergeLLMTimeout)
 	defer cancel()
-	// P0-1: Use newVoiceConciergeManager(cfg, nil, nil) so we inherit buildUpstreamClient()'s
-	// Proxy:nil, no-redirect, and SSRF IP/loopback port protections without leaking draft listeners.
+	// P0-1 & W3-P1-3: Use newVoiceConciergeManager(cfg, nil, nil) with explicit SetBlockedLoopbackPorts
+	// so we inherit Proxy:nil, no-redirect, SSRF IP filtering, AND block local daemon/relay ports.
 	vc := newVoiceConciergeManager(cfg, nil, nil)
+	vc.SetBlockedLoopbackPorts(collectBlockedLoopbackPortsForRoundtable(filepath.Dir(m.path))...)
 	if vc.httpClient != nil {
 		defer vc.httpClient.CloseIdleConnections()
 	}
@@ -1229,6 +1434,33 @@ func buildRuleFallbackSummaryCard(rt *CollabRoundtable) *RoundtableSummaryCard {
 	return card
 }
 
+func (m *roundtableManager) cancelQueuedRoundtablePrompts(seats []RoundtableSeat, prefix string) int {
+	if m == nil || m.mgr == nil || m.mgr.queues == nil || strings.TrimSpace(prefix) == "" {
+		return 0
+	}
+	cancelledQueued := 0
+	upperPrefix := strings.ToUpper(prefix)
+	for _, seat := range seats {
+		if seat.HostHandle != "" {
+			continue
+		}
+		for _, qItem := range m.mgr.queues.List(seat.ConversationID, seat.WTPID) {
+			matches := false
+			if qItem.PeerEnvelope != nil && strings.HasPrefix(strings.ToUpper(qItem.PeerEnvelope.ReqID), upperPrefix) {
+				matches = true
+			} else if strings.Contains(strings.ToUpper(qItem.Text), "["+upperPrefix) {
+				matches = true
+			}
+			if matches {
+				if _, removed, _ := m.mgr.queues.Remove(seat.ConversationID, seat.WTPID, qItem.ID); removed {
+					cancelledQueued++
+				}
+			}
+		}
+	}
+	return cancelledQueued
+}
+
 func (m *roundtableManager) Converge(ctx context.Context, id string) (*CollabRoundtable, int, string, string) {
 	rtID := strings.TrimSpace(id)
 	_ = m.collectTranscriptReplies(map[string]bool{rtID: true})
@@ -1259,10 +1491,14 @@ func (m *roundtableManager) Converge(ctx context.Context, id string) (*CollabRou
 	}
 	rt.Status = roundtableStatusConverging
 	rt.UpdatedAtMs = m.now().UnixMilli()
+	seatsCopy := append([]RoundtableSeat(nil), rt.Seats...)
+	prefix := roundtableReqPrefix(rt.RoundtableID)
 	snapForLLM := cloneRoundtable(rt)
-	m.persistLocked()
 	m.mu.Unlock()
 
+	// W3-P1-3: Purge any unsent queued roundtable prompts immediately when entering CONVERGING.
+	m.cancelQueuedRoundtablePrompts(seatsCopy, prefix)
+	m.persist()
 	m.emitUpdate(snapForLLM)
 
 	sumFn := m.summarizeFn
@@ -1304,10 +1540,10 @@ func (m *roundtableManager) Converge(ctx context.Context, id string) (*CollabRou
 		Content:     sanitizeRoundtableContent(summaryText),
 		CreatedAtMs: nowMs,
 	})
-	m.persistLocked()
 	finalSnap := cloneRoundtable(rt)
 	m.mu.Unlock()
 
+	m.persist()
 	m.emitUpdate(finalSnap)
 	return finalSnap, http.StatusOK, "", ""
 }
@@ -1344,32 +1580,13 @@ func (m *roundtableManager) Stop(id string, sendCtrlC bool) (*CollabRoundtable, 
 	})
 	seatsCopy := append([]RoundtableSeat(nil), rt.Seats...)
 	prefix := roundtableReqPrefix(rt.RoundtableID)
-	m.persistLocked()
 	snap := cloneRoundtable(rt)
 	m.mu.Unlock()
 
+	m.persist()
+
 	// Cancel any unsent queued roundtable prompts matching this roundtable's req_id prefix.
-	cancelledQueued := 0
-	if m.mgr != nil && m.mgr.queues != nil {
-		for _, seat := range seatsCopy {
-			if seat.HostHandle != "" {
-				continue
-			}
-			for _, qItem := range m.mgr.queues.List(seat.ConversationID, seat.WTPID) {
-				matches := false
-				if qItem.PeerEnvelope != nil && strings.HasPrefix(strings.ToUpper(qItem.PeerEnvelope.ReqID), prefix) {
-					matches = true
-				} else if strings.Contains(strings.ToUpper(qItem.Text), "["+prefix) {
-					matches = true
-				}
-				if matches {
-					if _, removed, _ := m.mgr.queues.Remove(seat.ConversationID, seat.WTPID, qItem.ID); removed {
-						cancelledQueued++
-					}
-				}
-			}
-		}
-	}
+	cancelledQueued := m.cancelQueuedRoundtablePrompts(seatsCopy, prefix)
 
 	ctrlCSent := 0
 	if sendCtrlC && m.sendCtrlCFn != nil {
@@ -1386,8 +1603,16 @@ func (m *roundtableManager) Stop(id string, sendCtrlC bool) (*CollabRoundtable, 
 
 // --- HTTP Routes ---
 
+func isTempWebGatewayRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	ra, ok := RelayAuthFromContext(r.Context())
+	return ok && (ra.IsWebGateway() || ra.Transport == RelayTransportWeb)
+}
+
 // enforceRoundtableActiveLockGuard blocks non-human loopback Bearer/Agent callers from
-// creating, advancing, or Ctrl+C-stopping roundtables while an active_fed_turn or
+// creating, advancing, converging, or Ctrl+C-stopping roundtables while an active_fed_turn or
 // voice-readonly-turn lock is held on this host (P2-1).
 func enforceRoundtableActiveLockGuard(r *http.Request, mgr *agyManager) (int, string, string) {
 	if !HasAnyActiveFedTurn() && !hasAnyActiveVoiceReadOnlyTurn() {
@@ -1443,6 +1668,19 @@ func registerCollabRoundtableRoutes(
 				writeRTJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "code": "invalid_json", "error": "无效的 JSON 请求体"})
 				return
 			}
+			if isTempWebGatewayRequest(r) {
+				if len(req.Selectors) > roundtableTempWebMaxSeats || req.MaxRounds > roundtableTempWebMaxRounds || req.AutoAdvance {
+					writeRTJSON(w, http.StatusForbidden, map[string]any{
+						"ok":    false,
+						"code":  "forbidden_in_temp_web",
+						"error": "公网临时网页会话禁止 3 席及以上大扇出、多轮或自动推进圆桌（最多允许 2 席单轮）",
+					})
+					return
+				}
+				if req.MaxRounds == 0 {
+					req.MaxRounds = roundtableTempWebMaxRounds
+				}
+			}
 			rt, status, errCode, errMsg := rtMgr.Create(r.Context(), req)
 			if errCode != "" {
 				writeRTJSON(w, status, map[string]any{"ok": false, "code": errCode, "error": errMsg})
@@ -1493,6 +1731,20 @@ func registerCollabRoundtableRoutes(
 					writeRTJSON(w, st, map[string]any{"ok": false, "code": code, "error": msg})
 					return
 				}
+				if isTempWebGatewayRequest(r) {
+					rtMgr.mu.Lock()
+					existingRT := rtMgr.items[rtID]
+					tooManySeats := existingRT != nil && len(existingRT.Seats) > roundtableTempWebMaxSeats
+					rtMgr.mu.Unlock()
+					if tooManySeats {
+						writeRTJSON(w, http.StatusForbidden, map[string]any{
+							"ok":    false,
+							"code":  "forbidden_in_temp_web",
+							"error": "公网临时网页会话禁止推进 3 席及以上圆桌的大扇出",
+						})
+						return
+					}
+				}
 				rt, status, errCode, errMsg := rtMgr.NextRound(r.Context(), rtID)
 				if errCode != "" {
 					writeRTJSON(w, status, map[string]any{"ok": false, "code": errCode, "error": errMsg})
@@ -1501,6 +1753,10 @@ func registerCollabRoundtableRoutes(
 				writeRTJSON(w, status, map[string]any{"ok": true, "roundtable": rt})
 				return
 			case "converge":
+				if st, code, msg := enforceRoundtableActiveLockGuard(r, rtMgr.mgr); code != "" {
+					writeRTJSON(w, st, map[string]any{"ok": false, "code": code, "error": msg})
+					return
+				}
 				rt, status, errCode, errMsg := rtMgr.Converge(r.Context(), rtID)
 				if errCode != "" {
 					writeRTJSON(w, status, map[string]any{"ok": false, "code": errCode, "error": errMsg})
@@ -1516,6 +1772,14 @@ func registerCollabRoundtableRoutes(
 				r.Body = http.MaxBytesReader(w, r.Body, 4*1024)
 				var req stopRoundtableRequest
 				_ = json.NewDecoder(r.Body).Decode(&req)
+				if isTempWebGatewayRequest(r) && req.SendCtrlC {
+					writeRTJSON(w, http.StatusForbidden, map[string]any{
+						"ok":    false,
+						"code":  "forbidden_in_temp_web",
+						"error": "公网临时网页会话禁止群发 Ctrl+C 中断终端，请使用不带 send_ctrl_c 的软急停",
+					})
+					return
+				}
 				rt, cancelledQ, ctrlCSent, status, errCode, errMsg := rtMgr.Stop(rtID, req.SendCtrlC)
 				if errCode != "" {
 					writeRTJSON(w, status, map[string]any{"ok": false, "code": errCode, "error": errMsg})

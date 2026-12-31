@@ -23,6 +23,7 @@ func newTestRoundtableHarness(t *testing.T) (*roundtableManager, *agyManager, *h
 	mgr := &agyManager{
 		queues: newAgyQueueStore(filepath.Join(dir, "queues.json")),
 	}
+	mgr.SetUINonces(newFedUINonceManager())
 	rtMgr := newRoundtableManager(dir, mgr, nil)
 	rtMgr.nowFn = func() time.Time {
 		clockMu.Lock()
@@ -201,8 +202,8 @@ func TestRoundtableRound1FanOutBusyQueuePeerReplyAndPersist(t *testing.T) {
 		if !ok {
 			t.Fatalf("seat %s not dispatched", s.SeatID)
 		}
-		if dc.env == nil || dc.env.HopCount != 1 {
-			t.Fatalf("expected HopCount=1 for seat %s, got %+v", s.SeatID, dc.env)
+		if dc.env == nil || dc.env.HopCount != 1 || dc.env.MaxHops != 1 {
+			t.Fatalf("expected HopCount=1 and MaxHops=1 for seat %s, got %+v", s.SeatID, dc.env)
 		}
 		if !strings.Contains(dc.prompt, "只读评审") || !strings.Contains(dc.prompt, "严禁修改") {
 			t.Fatalf("expected read-only review wrapper prompt for seat %s, got %q", s.SeatID, dc.prompt)
@@ -634,12 +635,241 @@ func TestRoundtableActiveLockBlocksNonHumanAgent(t *testing.T) {
 		t.Fatalf("expected 403 forbidden_during_active_lock for Bearer agent, got %d %s", rec.Code, rec.Body.String())
 	}
 
-	// Verified human browser cookie session (wt_auth, no Bearer, no X-IFlyTerm-Client) MUST succeed.
+	// Verified human browser memory session cookie (iflyterm_ui_sid issued via uiNonces) MUST succeed.
+	uiSID := rtMgr.mgr.getUINonces().IssueBrowserSession()
 	humanReq := httptest.NewRequest(http.MethodPost, "/api/collab/roundtables", strings.NewReader(`{"topic":"锁期人类测试","selectors":["@架构师","@小二"]}`))
-	humanReq.AddCookie(&http.Cookie{Name: "wt_auth", Value: "valid-session"})
+	humanReq.AddCookie(&http.Cookie{Name: fedUISessionCookieName, Value: uiSID})
 	humanRec := httptest.NewRecorder()
 	mux.ServeHTTP(humanRec, humanReq)
 	if humanRec.Code != http.StatusCreated {
-		t.Fatalf("expected verified human browser cookie to succeed (201), got %d %s", humanRec.Code, humanRec.Body.String())
+		t.Fatalf("expected verified human iflyterm_ui_sid cookie to succeed (201), got %d %s", humanRec.Code, humanRec.Body.String())
+	}
+	var created struct {
+		Roundtable CollabRoundtable `json:"roundtable"`
+	}
+	_ = json.Unmarshal(humanRec.Body.Bytes(), &created)
+
+	// W3-P1-3: /converge MUST also enforce active lock guard for non-human Bearer callers.
+	convAgentReq := httptest.NewRequest(http.MethodPost, "/api/collab/roundtables/"+created.Roundtable.RoundtableID+"/converge", nil)
+	convAgentReq.Header.Set("Authorization", "Bearer fake_static_bearer_token")
+	convAgentRec := httptest.NewRecorder()
+	mux.ServeHTTP(convAgentRec, convAgentReq)
+	if convAgentRec.Code != http.StatusForbidden || !strings.Contains(convAgentRec.Body.String(), "forbidden_during_active_lock") {
+		t.Fatalf("expected 403 forbidden_during_active_lock for Bearer agent on /converge, got %d %s", convAgentRec.Code, convAgentRec.Body.String())
+	}
+}
+
+// W3-P1-1 regression:
+// 1. Busy seat finishing an unrelated task (Stop hook) MUST NOT be harvested into the roundtable.
+// 2. AutoAdvance R1->R2 refreshes per-seat BaselineItems outside m.mu and NEVER re-harvests R1 replies as R2.
+func TestRoundtableStopIgnoresUnrelatedAndAutoAdvanceNoR1Bleed(t *testing.T) {
+	rtMgr, _, _, _ := newTestRoundtableHarness(t)
+
+	var trMu sync.Mutex
+	transcripts := make(map[string]cachedTranscript)
+	rtMgr.getTranscriptFn = func(convID string) (cachedTranscript, error) {
+		trMu.Lock()
+		defer trMu.Unlock()
+		ct, ok := transcripts[convID]
+		if !ok {
+			return cachedTranscript{}, os.ErrNotExist
+		}
+		return ct, nil
+	}
+	setTranscript := func(convID string, items []AgyChatItem, runState string) {
+		trMu.Lock()
+		transcripts[convID] = cachedTranscript{
+			items:    items,
+			runState: runState,
+		}
+		trMu.Unlock()
+	}
+
+	c1 := "11111111-1111-1111-1111-111111111111"
+	c2 := "22222222-2222-2222-2222-222222222222"
+	setTranscript(c1, []AgyChatItem{
+		{Seq: 1, Role: "user", Content: "手头的旧任务", Status: "done"},
+		{Seq: 2, Role: "assistant", Content: "正在处理旧任务", Status: "running"},
+	}, stateRunning)
+	setTranscript(c2, []AgyChatItem{
+		{Seq: 1, Role: "user", Content: "历史对话", Status: "done"},
+		{Seq: 2, Role: "assistant", Content: "历史完成", Status: "done"},
+	}, stateIdle)
+
+	r2Dispatched := make(chan string, 4)
+	rtMgr.deliverSeatFn = func(ctx context.Context, seat RoundtableSeat, reqID, prompt string, env *PeerEnvelope) roundtableDeliverResult {
+		if strings.Contains(reqID, "-R2-") {
+			r2Dispatched <- reqID
+		}
+		return roundtableDeliverResult{Delivered: true}
+	}
+
+	rt, status, errCode, _ := rtMgr.Create(context.Background(), createRoundtableRequest{
+		Topic:       "防无关 Stop 误收与防 R1 串轮测试",
+		Selectors:   []string{"@架构师", "@小二"},
+		MaxRounds:   2,
+		AutoAdvance: true,
+	})
+	if status != http.StatusCreated || errCode != "" {
+		t.Fatalf("create failed: %d %s", status, errCode)
+	}
+	req1R1 := rt.Seats[0].LastReqID
+	req2R1 := rt.Seats[1].LastReqID
+
+	// Step 1: Seat 1 finishes its UNRELATED task and emits Stop -> MUST NOT be harvested!
+	setTranscript(c1, []AgyChatItem{
+		{Seq: 1, Role: "user", Content: "手头的旧任务", Status: "done"},
+		{Seq: 2, Role: "assistant", Content: "正在处理旧任务", Status: "done"},
+		{Seq: 3, Role: "assistant", Content: "手头的无关任务已经全部完成！", Status: "done"},
+	}, stateIdle)
+	rtMgr.OnSeatStopped(rt.Seats[0].WTPID, c1)
+
+	gotAfterUnrelated, _ := rtMgr.Get(rt.RoundtableID)
+	if gotAfterUnrelated.Seats[0].State != roundtableSeatThinking || len(gotAfterUnrelated.Messages) != 1 {
+		t.Fatalf("W3-P1-1 VIOLATION: unrelated Stop reply was harvested! seat=%+v msgs=%+v", gotAfterUnrelated.Seats[0], gotAfterUnrelated.Messages)
+	}
+
+	// Step 2: Seat 1 & Seat 2 receive their actual R1 user prompts and produce R1 assistant replies.
+	setTranscript(c1, []AgyChatItem{
+		{Seq: 1, Role: "user", Content: "手头的旧任务", Status: "done"},
+		{Seq: 2, Role: "assistant", Content: "正在处理旧任务", Status: "done"},
+		{Seq: 3, Role: "assistant", Content: "手头的无关任务已经全部完成！", Status: "done"},
+		{Seq: 4, Role: "user", Content: "[" + req1R1 + "] 圆桌议题", Status: "done"},
+		{Seq: 5, Role: "assistant", Content: "架构师 R1 独立意见", Status: "done"},
+	}, stateIdle)
+	setTranscript(c2, []AgyChatItem{
+		{Seq: 1, Role: "user", Content: "历史对话", Status: "done"},
+		{Seq: 2, Role: "assistant", Content: "历史完成", Status: "done"},
+		{Seq: 3, Role: "user", Content: "[" + req2R1 + "] 圆桌议题", Status: "done"},
+		{Seq: 4, Role: "assistant", Content: "小二 R1 独立意见", Status: "done"},
+	}, stateIdle)
+	rtMgr.OnSeatStopped(rt.Seats[0].WTPID, c1)
+	rtMgr.OnSeatStopped(rt.Seats[1].WTPID, c2)
+
+	for i := 0; i < 2; i++ {
+		select {
+		case <-r2Dispatched:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("expected auto_advance to dispatch Round 2 (%d/2)", i)
+		}
+	}
+
+	// Step 3: Now in Round 2 with transcripts UNCHANGED (still ending with R1 replies).
+	// Calling Get / OnSeatStopped MUST NOT re-harvest R1 replies as R2!
+	rtMgr.OnSeatStopped(rt.Seats[0].WTPID, c1)
+	rtMgr.OnSeatStopped(rt.Seats[1].WTPID, c2)
+	gotR2, _ := rtMgr.Get(rt.RoundtableID)
+	if gotR2.CurrentRound != 2 {
+		t.Fatalf("expected CurrentRound=2, got %d", gotR2.CurrentRound)
+	}
+	for _, s := range gotR2.Seats {
+		if s.State != roundtableSeatThinking || s.ReplyCount != 1 {
+			t.Fatalf("W3-P1-1 VIOLATION: R1 reply bled into R2 for seat %s: %+v", s.SeatID, s)
+		}
+	}
+	if len(gotR2.Messages) != 3 { // 1 topic + 2 R1 opinions, ZERO R2 rebuttals
+		t.Fatalf("expected exactly 3 messages (no R1->R2 bleed), got %d: %+v", len(gotR2.Messages), gotR2.Messages)
+	}
+}
+
+// W3-P1-3 regression: /converge purges unsent queued roundtable prompts, RelayTransportWeb blocks
+// large fan-out / auto_advance / send_ctrl_c, and collectBlockedLoopbackPortsForRoundtable captures daemon ports.
+func TestRoundtableConvergePurgesQueueTempWebAndBlockedPorts(t *testing.T) {
+	rtMgr, mgr, mux, _ := newTestRoundtableHarness(t)
+	rtMgr.deliverSeatFn = func(ctx context.Context, seat RoundtableSeat, reqID, prompt string, env *PeerEnvelope) roundtableDeliverResult {
+		return roundtableDeliverResult{Delivered: true}
+	}
+	rtMgr.summarizeFn = func(ctx context.Context, rt *CollabRoundtable) (*RoundtableSummaryCard, error) {
+		return &RoundtableSummaryCard{
+			Consensus:             []string{"一致通过"},
+			Divergences:           []RoundtableDivergence{},
+			DecisionsNeeded:       []string{"无"},
+			RecommendedNextAction: "收尾",
+			GeneratedBy:           "voice_llm",
+		}, nil
+	}
+
+	// 1. /converge clears queued roundtable prompts while preserving unrelated prompts.
+	rt, st, _, _ := rtMgr.Create(context.Background(), createRoundtableRequest{
+		Topic:     "收敛清队列测试",
+		Selectors: []string{"@架构师", "@小二"},
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create failed: %d", st)
+	}
+	prefix := roundtableReqPrefix(rt.RoundtableID)
+	_, _, _, _ = mgr.queues.EnqueuePeerMessage(rt.Seats[0].ConversationID, rt.Seats[0].WTPID, "pending rt", "", &PeerEnvelope{ReqID: prefix + "R1-S1", Kind: "req"}, nil)
+	_, _, _, _ = mgr.queues.EnqueuePeerMessage(rt.Seats[0].ConversationID, rt.Seats[0].WTPID, "keep other", "", &PeerEnvelope{ReqID: "REQ-KEEP-01", Kind: "req"}, nil)
+
+	_, convSt, _, _ := rtMgr.Converge(context.Background(), rt.RoundtableID)
+	if convSt != http.StatusOK {
+		t.Fatalf("Converge failed: %d", convSt)
+	}
+	rem := mgr.queues.List(rt.Seats[0].ConversationID, rt.Seats[0].WTPID)
+	if len(rem) != 1 || rem[0].PeerEnvelope == nil || rem[0].PeerEnvelope.ReqID != "REQ-KEEP-01" {
+		t.Fatalf("expected /converge to purge only roundtable queued prompts, remaining=%+v", rem)
+	}
+
+	// 2. RelayTransportWeb restrictions (403 forbidden_in_temp_web).
+	withTempWeb := func(r *http.Request) *http.Request {
+		return r.WithContext(context.WithValue(r.Context(), relayDeviceCtxKey, RelayAuthContext{
+			Transport:    RelayTransportWeb,
+			WebSessionID: "web-temp-1",
+			GatewayFP:    "gw-fp-1",
+		}))
+	}
+
+	// 2a. 3-seat fan-out in temp web -> 403 forbidden_in_temp_web.
+	rBig := withTempWeb(httptest.NewRequest(http.MethodPost, "/api/collab/roundtables", strings.NewReader(`{"topic":"大扇出","selectors":["@架构师","@小二","@小喽喽"]}`)))
+	wBig := httptest.NewRecorder()
+	mux.ServeHTTP(wBig, rBig)
+	if wBig.Code != http.StatusForbidden || !strings.Contains(wBig.Body.String(), "forbidden_in_temp_web") {
+		t.Fatalf("expected 403 forbidden_in_temp_web for 3-seat fan-out in temp web, got %d %s", wBig.Code, wBig.Body.String())
+	}
+
+	// 2b. auto_advance=true in temp web -> 403 forbidden_in_temp_web.
+	rAuto := withTempWeb(httptest.NewRequest(http.MethodPost, "/api/collab/roundtables", strings.NewReader(`{"topic":"自动推进","selectors":["@架构师","@小二"],"auto_advance":true}`)))
+	wAuto := httptest.NewRecorder()
+	mux.ServeHTTP(wAuto, rAuto)
+	if wAuto.Code != http.StatusForbidden || !strings.Contains(wAuto.Body.String(), "forbidden_in_temp_web") {
+		t.Fatalf("expected 403 forbidden_in_temp_web for auto_advance in temp web, got %d %s", wAuto.Code, wAuto.Body.String())
+	}
+
+	// 2c. 2-seat single-round in temp web succeeds; /stop with send_ctrl_c=true is blocked (403); soft /stop succeeds.
+	rOK := withTempWeb(httptest.NewRequest(http.MethodPost, "/api/collab/roundtables", strings.NewReader(`{"topic":"双席单轮","selectors":["@架构师","@小二"]}`)))
+	wOK := httptest.NewRecorder()
+	mux.ServeHTTP(wOK, rOK)
+	if wOK.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for 2-seat single-round in temp web, got %d %s", wOK.Code, wOK.Body.String())
+	}
+	var tempRT struct {
+		Roundtable CollabRoundtable `json:"roundtable"`
+	}
+	_ = json.Unmarshal(wOK.Body.Bytes(), &tempRT)
+
+	rCtrlC := withTempWeb(httptest.NewRequest(http.MethodPost, "/api/collab/roundtables/"+tempRT.Roundtable.RoundtableID+"/stop", strings.NewReader(`{"send_ctrl_c":true}`)))
+	wCtrlC := httptest.NewRecorder()
+	mux.ServeHTTP(wCtrlC, rCtrlC)
+	if wCtrlC.Code != http.StatusForbidden || !strings.Contains(wCtrlC.Body.String(), "forbidden_in_temp_web") {
+		t.Fatalf("expected 403 forbidden_in_temp_web for send_ctrl_c in temp web, got %d %s", wCtrlC.Code, wCtrlC.Body.String())
+	}
+	rSoftStop := withTempWeb(httptest.NewRequest(http.MethodPost, "/api/collab/roundtables/"+tempRT.Roundtable.RoundtableID+"/stop", strings.NewReader(`{"send_ctrl_c":false}`)))
+	wSoftStop := httptest.NewRecorder()
+	mux.ServeHTTP(wSoftStop, rSoftStop)
+	if wSoftStop.Code != http.StatusOK {
+		t.Fatalf("expected soft stop in temp web to succeed, got %d %s", wSoftStop.Code, wSoftStop.Body.String())
+	}
+
+	// 3. collectBlockedLoopbackPortsForRoundtable captures local web.json & admin.json ports.
+	stDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(stDir, "web.json"), []byte(`{"pid":1,"port":17681,"token":"tok"}`), 0o600)
+	_ = os.WriteFile(filepath.Join(stDir, "admin.json"), []byte(`{"addr":"127.0.0.1:17682","token":"adm"}`), 0o600)
+	ports := collectBlockedLoopbackPortsForRoundtable(stDir)
+	portSet := make(map[uint16]bool, len(ports))
+	for _, p := range ports {
+		portSet[p] = true
+	}
+	if !portSet[17681] || !portSet[17682] {
+		t.Fatalf("expected blocked loopback ports to include 17681 & 17682, got %v", ports)
 	}
 }
