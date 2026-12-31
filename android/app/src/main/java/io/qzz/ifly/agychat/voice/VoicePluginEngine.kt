@@ -18,7 +18,9 @@ interface VoicePluginEngine {
         val joinerFile: File,
         val tokensFile: File,
         val bpeVocabFile: File? = null,
-        val modelingUnit: String = ""
+        val modelingUnit: String = "",
+        val hotwordsFile: File? = null,
+        val hotwordsScore: Float = 1.5f
     )
 
     data class FeedResult(
@@ -42,6 +44,12 @@ interface VoicePluginEngine {
     fun finishAndResetUtterance(): String
 
     fun resetUtterance()
+
+    /**
+     * Incrementally reloads hotwords into an initialized recognizer (switching to modified_beam_search)
+     * without tearing down VAD. Returns true if updated successfully.
+     */
+    fun updateHotwords(hotwordsFile: File?, hotwordsScore: Float = 1.5f): Boolean = false
 
     fun release()
 }

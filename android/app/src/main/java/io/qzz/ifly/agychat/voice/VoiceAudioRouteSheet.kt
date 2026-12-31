@@ -58,7 +58,8 @@ object VoiceAudioRouteSheet {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             val outs = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull().orEmpty()
             return outs.any {
-                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
                     (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && it.type == AudioDeviceInfo.TYPE_BLE_HEADSET) ||
                     it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
                     it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
@@ -260,11 +261,24 @@ object VoiceAudioRouteSheet {
         addSectionTitle("扬声器输出（听声音）", topMarginDp = 0)
         if (btAvail) {
             addOptionRow(
-                title = "蓝牙耳机 · $btDisplay",
-                desc = "通过蓝牙耳机播放助手语音",
-                selected = st.audioOutputRoute == VoiceSessionService.AudioOutputRoute.BLUETOOTH,
+                title = "蓝牙高音质听播 · 手机麦（推荐）",
+                desc = "A2DP 清晰立体声播报 + 手机机身麦克风收音，彻底摆脱 HFP 电话糊音",
+                selected = st.bluetoothA2dpMode && st.audioOutputRoute == VoiceSessionService.AudioOutputRoute.BLUETOOTH,
+                accentColor = 0xFF34D399.toInt()
+            ) {
+                VoiceSessionService.sendCommand(context, VoiceSessionService.ACTION_SET_BT_A2DP_DECOUPLED) {
+                    putExtra(VoiceSessionService.EXTRA_ENABLED, true)
+                }
+            }
+            addOptionRow(
+                title = "蓝牙耳机全通道 · $btDisplay",
+                desc = "通过蓝牙耳机播放与收音（HFP 通话模式）",
+                selected = !st.bluetoothA2dpMode && st.audioOutputRoute == VoiceSessionService.AudioOutputRoute.BLUETOOTH,
                 accentColor = 0xFF38BDF8.toInt()
             ) {
+                VoiceSessionService.sendCommand(context, VoiceSessionService.ACTION_SET_BT_A2DP_DECOUPLED) {
+                    putExtra(VoiceSessionService.EXTRA_ENABLED, false)
+                }
                 VoiceSessionService.sendCommand(context, VoiceSessionService.ACTION_SET_AUDIO_OUTPUT) {
                     putExtra(VoiceSessionService.EXTRA_AUDIO_ROUTE, VoiceSessionService.ROUTE_BLUETOOTH)
                 }
@@ -374,7 +388,10 @@ object VoiceAudioRouteSheet {
         }
         dialog.setContentView(root)
         activeDialogRef = WeakReference(dialog)
-        dialog.show()
+        if (!ThemeHelper.safeShowSheet(context, dialog)) {
+            activeDialogRef = null
+            return null
+        }
         return dialog
     }
 }

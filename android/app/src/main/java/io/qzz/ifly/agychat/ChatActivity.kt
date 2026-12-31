@@ -216,6 +216,17 @@ class ChatActivity : AppCompatActivity() {
     private var lastMonitorActiveCount: Int = -1
     private var currentTeamInfo: SessionTeamInfo? = null
     private var floatingNavDock: ChatFloatingNavDockHelper? = null
+    private var composerVoiceController: io.qzz.ifly.agychat.voice.ComposerVoiceController? = null
+    private var lastVoiceUndoNotifiedForSession: Boolean = false
+    private val dictationMicPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            composerVoiceController?.onMicPermissionGranted()
+        } else {
+            composerVoiceController?.onMicPermissionDenied()
+        }
+    }
     private var cachedProtoCtxHostId: String = ""
     private var cachedProtoCtxActiveCid: String = ""
     private var cachedProtoCtxSelfAlias: String = ""
@@ -746,6 +757,7 @@ class ChatActivity : AppCompatActivity() {
         binding.btnMentionSession.setOnClickListener { showMentionSessionSheet() }
         binding.btnVoiceCall.setOnClickListener { openDirectVoiceCall() }
         setupInlineVoiceCallDock()
+        setupComposerVoiceController()
         updateVoiceCallButtonVisibility()
         binding.btnAuthPromptAction.setOnClickListener {
             currentAuthPrompt?.let { prompt ->
@@ -963,6 +975,25 @@ class ChatActivity : AppCompatActivity() {
         }
         restorePendingImagesFromWarmSession()
 
+        binding.etMessage.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEND &&
+                composerVoiceController?.isDictating() == true
+            ) {
+                true
+            } else {
+                false
+            }
+        }
+        binding.etMessage.setOnKeyListener { _, keyCode, event ->
+            if (keyCode == android.view.KeyEvent.KEYCODE_ENTER &&
+                composerVoiceController?.isDictating() == true
+            ) {
+                event?.action == android.view.KeyEvent.ACTION_DOWN || event?.action == android.view.KeyEvent.ACTION_UP
+            } else {
+                false
+            }
+        }
+
         binding.etMessage.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
@@ -971,6 +1002,7 @@ class ChatActivity : AppCompatActivity() {
                 if (!suppressDraftSave && activeSessionKind == "main") {
                     ChatSessionStore.saveDraft(warmSession, cur)
                 }
+                composerVoiceController?.onComposerTextChanged(cur)
                 if (slashDismissedText.isNotEmpty() && cur != slashDismissedText) {
                     slashDismissedText = ""
                 }
@@ -4205,6 +4237,19 @@ class ChatActivity : AppCompatActivity() {
                 io.qzz.ifly.agychat.voice.VoiceSessionService.ACTION_SEND_NOW
             )
         }
+        binding.btnVoiceDispatchToInput.setOnClickListener {
+            val pending = io.qzz.ifly.agychat.voice.VoiceSessionService.state.value.pendingDispatch
+            if (pending != null) {
+                io.qzz.ifly.agychat.voice.VoiceSessionService.sendCommand(
+                    this,
+                    io.qzz.ifly.agychat.voice.VoiceSessionService.ACTION_SAVE_DISPATCH_TO_DRAFT
+                ) {
+                    putExtra(io.qzz.ifly.agychat.voice.VoiceSessionService.EXTRA_PROMPT_TEXT, pending.prompt)
+                }
+                binding.cardInlineVoiceCall.visibility = View.GONE
+                binding.cardComposer.visibility = View.VISIBLE
+            }
+        }
         binding.btnVoiceDispatchConfirm.setOnClickListener {
             io.qzz.ifly.agychat.voice.VoiceSessionService.sendCommand(
                 this,
@@ -4251,6 +4296,14 @@ class ChatActivity : AppCompatActivity() {
                 }
                 Toast.makeText(this, "已将未发出的语音草稿保存到输入框", Toast.LENGTH_SHORT).show()
             }
+        }
+        if (st.draftUndoAvailable && !lastVoiceUndoNotifiedForSession &&
+            isVoiceCallTargetChat(st.boundHostId, st.focusWtPid, st.focusConvId)
+        ) {
+            lastVoiceUndoNotifiedForSession = true
+            composerVoiceController?.onServerDraftUpdated(true)
+        } else if (!st.draftUndoAvailable) {
+            lastVoiceUndoNotifiedForSession = false
         }
 
         val activeForThisChat = st.running && isVoiceCallTargetChat(st.boundHostId, st.focusWtPid, st.focusConvId)
@@ -4372,7 +4425,7 @@ class ChatActivity : AppCompatActivity() {
             binding.tvVoiceDispatchTitle.text = "即将发给当前会话$busyTag"
             binding.tvVoiceDispatchBody.text = d.summary.ifBlank { d.prompt.take(120) }
             binding.tvVoiceDispatchHint.text = if (st.revokeCountdownMs > 0L) {
-                "⏳ ${(st.revokeCountdownMs + 999) / 1000} 秒后自动发给电脑，说「取消」撤回"
+                "${(st.revokeCountdownMs + 999) / 1000} 秒后自动发给电脑，说「取消」撤回"
             } else {
                 "说「发吧 / 发送」立即派发，说「取消」中止"
             }
@@ -4630,6 +4683,7 @@ class ChatActivity : AppCompatActivity() {
         runCatching { activeBtwSheet?.dismiss() }
         activeBtwSheet = null
         resetFedTransientState()
+        composerVoiceController?.onSessionSwitched()
         if (forceResetBlank || newConvId.isBlank()) {
             BtwSheetHelper.clearPidCache(boundHostId, boundPid)
         }
@@ -4722,8 +4776,56 @@ class ChatActivity : AppCompatActivity() {
         Toast.makeText(this, toastText, Toast.LENGTH_SHORT).show()
     }
 
+    private fun setupComposerVoiceController() {
+        composerVoiceController?.dispose()
+        composerVoiceController = io.qzz.ifly.agychat.voice.ComposerVoiceController(
+            activity = this,
+            scope = scope,
+            etMessage = binding.etMessage,
+            btnVoiceDictate = binding.btnVoiceDictate,
+            btnPolishDraft = binding.btnPolishDraft,
+            barDictation = binding.barVoiceDictation,
+            barPolishPreview = binding.barVoicePolishPreview,
+            barDraftUndo = binding.barDraftUndo,
+            requestMicPermission = {
+                dictationMicPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            },
+            hostTagProvider = { HostTag(boundHostId, boundEpoch) },
+            focusWtPidProvider = { boundPid },
+            conversationIdProvider = { conversationId.ifBlank { rootConversationId } },
+            canSendDirectProvider = { activeSessionKind == "main" && boundPid > 0L },
+            onDictationActiveChanged = {
+                updateActionButton()
+            },
+            onReplaceDraftText = { newText ->
+                suppressDraftSave = true
+                binding.etMessage.setText(newText)
+                binding.etMessage.setSelection(newText.length)
+                suppressDraftSave = false
+                if (activeSessionKind == "main") {
+                    ChatSessionStore.saveDraft(warmSession, newText)
+                }
+                updateActionButton()
+            },
+            onDirectSendText = { finalText ->
+                if (finalText.isBlank()) return@ComposerVoiceController
+                if (boundPid <= 0L) {
+                    Toast.makeText(this, "当前对话未绑定活跃终端，已保留到输入框", Toast.LENGTH_SHORT).show()
+                    return@ComposerVoiceController
+                }
+                if (ChatStateDecoupler.shouldAutoEnqueue(mainRunState, runState)) {
+                    enqueueText(finalText, clearInput = true)
+                } else {
+                    dispatchTextNow(finalText, steer = false, clearInput = true)
+                }
+            }
+        )
+        composerVoiceController?.refreshCapabilities(force = true)
+    }
+
     override fun onStop() {
         isActivityStarted = false
+        composerVoiceController?.onPauseOrStop()
         stopVoiceWaveAnimation(muted = false)
         DownloadTaskStore.removeListener(downloadStoreListener)
         downloadCardRefreshPending = false
@@ -4764,6 +4866,8 @@ class ChatActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        composerVoiceController?.dispose()
+        composerVoiceController = null
         stopVoiceWaveAnimation(muted = false)
         io.qzz.ifly.agychat.voice.VoiceAudioRouteSheet.dismissIfShowing()
         if (::inlineAudioPlayer.isInitialized) {
@@ -6342,6 +6446,7 @@ class ChatActivity : AppCompatActivity() {
         runCatching { activeBtwSheet?.dismiss() }
         activeBtwSheet = null
         resetFedTransientState()
+        composerVoiceController?.onSessionSwitched()
 
         // Persist current session's scroll position and (for main session) unsent draft without breaking its tab binding.
         if (activeSessionKind == "main") {
@@ -7315,9 +7420,10 @@ class ChatActivity : AppCompatActivity() {
         val hasText = binding.etMessage.text.toString().trim().isNotEmpty()
         val hasImages = pendingImageUris.isNotEmpty()
         val isImportingImages = inFlightPastedImages > 0
+        val isDictating = composerVoiceController?.isDictating() == true
         val hasPayload = hasText || hasImages
         val isMainRunning = ChatStateDecoupler.isMainSessionRunning(mainRunState, runState)
-        val isStopMode = ChatStateDecoupler.shouldShowStopButton(
+        val isStopMode = !isDictating && ChatStateDecoupler.shouldShowStopButton(
             mainRunState = mainRunState,
             aggregateRunState = runState,
             hasPayload = hasPayload,
@@ -7349,7 +7455,7 @@ class ChatActivity : AppCompatActivity() {
         }
 
         when {
-            isSending || isImportingImages -> {
+            isSending || isImportingImages || isDictating -> {
                 binding.btnSend.isEnabled = false
                 binding.btnSend.setImageResource(R.drawable.ic_send_up)
                 binding.btnSend.imageTintList = android.content.res.ColorStateList.valueOf(
@@ -7357,7 +7463,11 @@ class ChatActivity : AppCompatActivity() {
                 )
                 binding.btnSend.alpha = 1f
                 binding.btnSend.setBackgroundResource(R.drawable.bg_circle_disabled)
-                binding.btnSend.contentDescription = if (isSending) "发送中" else "正在读取图片"
+                binding.btnSend.contentDescription = when {
+                    isDictating -> "语音听写中"
+                    isSending -> "发送中"
+                    else -> "正在读取图片"
+                }
             }
             isStopMode -> {
                 binding.btnSend.isEnabled = true
@@ -7392,6 +7502,9 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun onPrimaryActionClicked() {
+        if (composerVoiceController?.isDictating() == true) {
+            return
+        }
         if (inFlightPastedImages > 0) {
             Toast.makeText(this, "正在读取图片，请稍候", Toast.LENGTH_SHORT).show()
             return

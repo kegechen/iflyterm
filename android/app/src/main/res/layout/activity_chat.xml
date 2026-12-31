@@ -1462,6 +1462,42 @@
                     android:orientation="horizontal" />
             </HorizontalScrollView>
 
+            <!-- Wave 2: Live Voice Dictation Bar (44dp compact, mutually exclusive with polish preview) -->
+            <LinearLayout
+                android:id="@+id/barVoiceDictation"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="10dp"
+                android:layout_marginTop="4dp"
+                android:layout_marginEnd="10dp"
+                android:layout_marginBottom="2dp"
+                android:orientation="horizontal"
+                android:visibility="gone" />
+
+            <!-- Wave 2: AI Polish Requirement Preview Bar (structured/concise toggle + diff + 3 actions) -->
+            <LinearLayout
+                android:id="@+id/barVoicePolishPreview"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="10dp"
+                android:layout_marginTop="4dp"
+                android:layout_marginEnd="10dp"
+                android:layout_marginBottom="2dp"
+                android:orientation="vertical"
+                android:visibility="gone" />
+
+            <!-- Wave 2: Single-step Draft Undo Bar (local polish snapshot + server /api/agy/draft/undo) -->
+            <LinearLayout
+                android:id="@+id/barDraftUndo"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="10dp"
+                android:layout_marginTop="4dp"
+                android:layout_marginEnd="10dp"
+                android:layout_marginBottom="2dp"
+                android:orientation="horizontal"
+                android:visibility="gone" />
+
             <androidx.appcompat.widget.AppCompatEditText
                 android:id="@+id/etMessage"
                 android:layout_width="match_parent"
@@ -1536,8 +1572,35 @@
                             android:padding="7dp"
                             android:scaleType="centerInside"
                             android:src="@drawable/ic_mention_at" />
+
+                        <TextView
+                            android:id="@+id/btnPolishDraft"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="4dp"
+                            android:clickable="true"
+                            android:contentDescription="AI 一键整理需求"
+                            android:focusable="true"
+                            android:gravity="center_vertical"
+                            android:maxLines="1"
+                            android:text="整理需求"
+                            android:textSize="12sp"
+                            android:textStyle="bold"
+                            android:visibility="gone" />
                     </LinearLayout>
                 </HorizontalScrollView>
+
+                <ImageButton
+                    android:id="@+id/btnVoiceDictate"
+                    android:layout_width="44dp"
+                    android:layout_height="44dp"
+                    android:layout_marginStart="2dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="语音听写（点击切换，按住长说，上滑取消）"
+                    android:padding="10dp"
+                    android:scaleType="centerInside"
+                    android:src="@drawable/ic_voice_mic"
+                    android:visibility="gone" />
 
                 <ImageButton
                     android:id="@+id/btnVoiceCall"
@@ -1636,6 +1699,23 @@
                         android:textSize="11sp" />
 
                     <TextView
+                        android:id="@+id/btnVoiceDispatchToInput"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="6dp"
+                        android:background="@drawable/bg_pill_ripple"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:minHeight="44dp"
+                        android:paddingStart="10dp"
+                        android:paddingEnd="10dp"
+                        android:text="送入输入框"
+                        android:textColor="@color/accent_blue_text"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+
+                    <TextView
                         android:id="@+id/btnVoiceDispatchConfirm"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
@@ -1643,13 +1723,13 @@
                         android:background="@drawable/bg_pill_ripple"
                         android:clickable="true"
                         android:focusable="true"
+                        android:gravity="center"
+                        android:minHeight="44dp"
                         android:paddingStart="10dp"
-                        android:paddingTop="4dp"
                         android:paddingEnd="10dp"
-                        android:paddingBottom="4dp"
                         android:text="发给电脑"
                         android:textColor="@color/status_green_text"
-                        android:textSize="11.5sp"
+                        android:textSize="12sp"
                         android:textStyle="bold" />
 
                     <TextView
@@ -1660,13 +1740,13 @@
                         android:background="@drawable/bg_pill_ripple"
                         android:clickable="true"
                         android:focusable="true"
+                        android:gravity="center"
+                        android:minHeight="44dp"
                         android:paddingStart="10dp"
-                        android:paddingTop="4dp"
                         android:paddingEnd="10dp"
-                        android:paddingBottom="4dp"
                         android:text="取消"
                         android:textColor="@color/text_secondary"
-                        android:textSize="11.5sp" />
+                        android:textSize="12sp" />
                 </LinearLayout>
             </LinearLayout>
 

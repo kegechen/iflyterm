@@ -70,6 +70,11 @@ object VoiceModelPluginStore {
     private const val KEY_NAV_FILTER_MODE = "nav_filter_mode"
     private const val KEY_PERF_TRACE_ENABLED = "voice_perf_trace_enabled"
     private const val KEY_PERF_TRACE_DIRTY = "voice_perf_trace_dirty"
+    private const val KEY_FREE_THINKING_MODE = "voice_free_thinking_mode"
+    private const val KEY_FREE_THINKING_SILENCE_MS = "voice_free_thinking_silence_ms"
+    private const val KEY_BT_A2DP_DECOUPLED = "voice_bt_a2dp_decoupled"
+    private const val KEY_DRIVING_BLIND_MODE = "voice_driving_blind_mode"
+    private const val KEY_HOTWORDS_HASH_PREFIX = "voice_hotwords_hash_"
 
     const val DEFAULT_ASSISTANT_NAME = "9527"
     const val DEFAULT_TTS_VOICE = "zh-CN-XiaoxiaoNeural"
@@ -1418,5 +1423,94 @@ object VoiceModelPluginStore {
     private fun isSafePackId(id: String): Boolean {
         val s = id.trim()
         return s.isNotEmpty() && s.length <= 64 && s.all { it.isLetterOrDigit() || it == '-' || it == '_' }
+    }
+
+    // =========================================================================
+    // Wave 2 Preferences: Free-Thinking EOU, Bluetooth A2DP Decoupling, Driving Mode, Hotwords Cache
+    // =========================================================================
+
+    fun isFreeThinkingMode(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_FREE_THINKING_MODE, true)
+
+    fun setFreeThinkingMode(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_FREE_THINKING_MODE, enabled).apply()
+    }
+
+    fun getFreeThinkingSilenceMs(context: Context): Long {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getLong(KEY_FREE_THINKING_SILENCE_MS, VoiceWave2Logic.FREE_THINKING_DEFAULT_MS)
+        return VoiceWave2Logic.clampFreeThinkingSilenceMs(raw)
+    }
+
+    fun setFreeThinkingSilenceMs(context: Context, ms: Long) {
+        val clamped = VoiceWave2Logic.clampFreeThinkingSilenceMs(ms)
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putLong(KEY_FREE_THINKING_SILENCE_MS, clamped).apply()
+    }
+
+    fun isBluetoothA2dpDecoupled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_BT_A2DP_DECOUPLED, false)
+
+    fun setBluetoothA2dpDecoupled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_BT_A2DP_DECOUPLED, enabled).apply()
+    }
+
+    fun isDrivingBlindMode(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_DRIVING_BLIND_MODE, false)
+
+    fun setDrivingBlindMode(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_DRIVING_BLIND_MODE, enabled).apply()
+    }
+
+    private fun safeHostKey(hostId: String): String {
+        val clean = hostId.trim().replace(Regex("[^a-zA-Z0-9_-]"), "_").take(48)
+        return clean.ifEmpty { "default" }
+    }
+
+    fun getCachedHotwordsHash(context: Context, hostId: String): String =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_HOTWORDS_HASH_PREFIX + safeHostKey(hostId), "").orEmpty()
+
+    fun getCachedHotwordsFile(context: Context, hostId: String): File? {
+        val dir = File(context.filesDir, "voice_hotwords")
+        val f = File(dir, "hw_${safeHostKey(hostId)}.txt")
+        return f.takeIf { it.isFile && it.length() > 0L }
+    }
+
+    /**
+     * Atomically saves updated hotwords file when [versionHash] differs from cached hash.
+     * Returns the updated [File] if changed, or null if unchanged / empty.
+     */
+    fun saveHotwordsIfChanged(
+        context: Context,
+        hostId: String,
+        versionHash: String,
+        items: List<VoiceWave2Logic.HotwordItem>
+    ): File? {
+        val prevHash = getCachedHotwordsHash(context, hostId)
+        if (!VoiceWave2Logic.shouldReloadHotwords(prevHash, versionHash, items)) return null
+        val content = VoiceWave2Logic.formatSherpaHotwordsFile(items)
+        if (content.isBlank()) return null
+        val dir = File(context.filesDir, "voice_hotwords")
+        if (!dir.exists()) dir.mkdirs()
+        val key = safeHostKey(hostId)
+        val tmp = File(dir, "hw_${key}.tmp")
+        val dst = File(dir, "hw_${key}.txt")
+        return runCatching {
+            tmp.writeText(content, Charsets.UTF_8)
+            if (!tmp.renameTo(dst)) {
+                dst.writeText(content, Charsets.UTF_8)
+                tmp.delete()
+            }
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().putString(KEY_HOTWORDS_HASH_PREFIX + key, versionHash.trim()).apply()
+            dst
+        }.getOrNull()
     }
 }

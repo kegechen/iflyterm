@@ -28,10 +28,68 @@ private class SherpaVoicePluginEngine : VoicePluginEngine {
     private var vad: Vad? = null
     private var recognizer: OnlineRecognizer? = null
     private var stream: OnlineStream? = null
+    private var lastFiles: VoicePluginEngine.InstalledModelFiles? = null
+    private var lastSampleRate: Int = 16000
     private var vadWindowBuffer = FloatArray(0)
     private val vadWindowSize = 512
 
     override fun isRuntimeAvailable(): Boolean = true
+
+    private fun buildRecognizer(
+        files: VoicePluginEngine.InstalledModelFiles,
+        sampleRate: Int,
+        hotwordsFile: java.io.File?,
+        hotwordsScore: Float
+    ): OnlineRecognizer {
+        val transducerCfg = OnlineTransducerModelConfig(
+            encoder = files.encoderFile.absolutePath,
+            decoder = files.decoderFile.absolutePath,
+            joiner = files.joinerFile.absolutePath
+        )
+        val modelCfg = OnlineModelConfig(
+            transducer = transducerCfg,
+            tokens = files.tokensFile.absolutePath,
+            numThreads = 2,
+            debug = false,
+            provider = "cpu",
+            modelType = "zipformer2",
+            modelingUnit = files.modelingUnit,
+            bpeVocab = files.bpeVocabFile?.absolutePath.orEmpty()
+        )
+        val endpointCfg = EndpointConfig(
+            rule1 = EndpointRule(mustContainNonSilence = false, minTrailingSilence = 4.5f, minUtteranceLength = 0.0f),
+            rule2 = EndpointRule(mustContainNonSilence = true, minTrailingSilence = 2.8f, minUtteranceLength = 0.0f),
+            rule3 = EndpointRule(mustContainNonSilence = false, minTrailingSilence = 0.0f, minUtteranceLength = 35.0f)
+        )
+        val validHotwords = hotwordsFile?.takeIf { it.isFile && it.length() > 0L }
+        val canUseBeamSearch = validHotwords != null &&
+            files.tokensFile.isFile && files.tokensFile.length() > 0L &&
+            (!files.modelingUnit.contains("bpe", ignoreCase = true) || files.bpeVocabFile?.isFile == true)
+        if (canUseBeamSearch && validHotwords != null) {
+            val beamAttempt = runCatching {
+                val recCfg = OnlineRecognizerConfig(
+                    featConfig = FeatureConfig(sampleRate = sampleRate, featureDim = 80),
+                    modelConfig = modelCfg,
+                    endpointConfig = endpointCfg,
+                    enableEndpoint = false,
+                    decodingMethod = "modified_beam_search",
+                    maxActivePaths = 4,
+                    hotwordsFile = validHotwords.absolutePath,
+                    hotwordsScore = hotwordsScore.coerceIn(0.5f, 5.0f)
+                )
+                OnlineRecognizer(assetManager = null, config = recCfg)
+            }.getOrNull()
+            if (beamAttempt != null) return beamAttempt
+        }
+        val fallbackCfg = OnlineRecognizerConfig(
+            featConfig = FeatureConfig(sampleRate = sampleRate, featureDim = 80),
+            modelConfig = modelCfg,
+            endpointConfig = endpointCfg,
+            enableEndpoint = false, // We control EOU with our 3-layer anti-early-send logic
+            decodingMethod = "greedy_search"
+        )
+        return OnlineRecognizer(assetManager = null, config = fallbackCfg)
+    }
 
     override fun initialize(files: VoicePluginEngine.InstalledModelFiles, sampleRate: Int) {
         synchronized(lock) {
@@ -53,41 +111,37 @@ private class SherpaVoicePluginEngine : VoicePluginEngine {
                 debug = false
             )
             val createdVad = Vad(assetManager = null, config = vadCfg)
-
-            val transducerCfg = OnlineTransducerModelConfig(
-                encoder = files.encoderFile.absolutePath,
-                decoder = files.decoderFile.absolutePath,
-                joiner = files.joinerFile.absolutePath
-            )
-            val modelCfg = OnlineModelConfig(
-                transducer = transducerCfg,
-                tokens = files.tokensFile.absolutePath,
-                numThreads = 2,
-                debug = false,
-                provider = "cpu",
-                modelType = "zipformer2",
-                modelingUnit = files.modelingUnit,
-                bpeVocab = files.bpeVocabFile?.absolutePath.orEmpty()
-            )
-            val endpointCfg = EndpointConfig(
-                rule1 = EndpointRule(mustContainNonSilence = false, minTrailingSilence = 4.5f, minUtteranceLength = 0.0f),
-                rule2 = EndpointRule(mustContainNonSilence = true, minTrailingSilence = 2.8f, minUtteranceLength = 0.0f),
-                rule3 = EndpointRule(mustContainNonSilence = false, minTrailingSilence = 0.0f, minUtteranceLength = 35.0f)
-            )
-            val recCfg = OnlineRecognizerConfig(
-                featConfig = FeatureConfig(sampleRate = sampleRate, featureDim = 80),
-                modelConfig = modelCfg,
-                endpointConfig = endpointCfg,
-                enableEndpoint = false, // We control EOU with our 3-layer anti-early-send logic
-                decodingMethod = "greedy_search"
-            )
-            val createdRec = OnlineRecognizer(assetManager = null, config = recCfg)
+            val createdRec = buildRecognizer(files, sampleRate, files.hotwordsFile, files.hotwordsScore)
             val createdStream = createdRec.createStream()
 
             vad = createdVad
             recognizer = createdRec
             stream = createdStream
+            lastFiles = files
+            lastSampleRate = sampleRate
             vadWindowBuffer = FloatArray(0)
+        }
+    }
+
+    override fun updateHotwords(hotwordsFile: java.io.File?, hotwordsScore: Float): Boolean {
+        synchronized(lock) {
+            val files = lastFiles ?: return false
+            if (recognizer == null) return false
+            val newRec = runCatching {
+                buildRecognizer(files, lastSampleRate, hotwordsFile, hotwordsScore)
+            }.getOrNull() ?: return false
+            val newStream = runCatching { newRec.createStream() }.getOrElse {
+                runCatching { newRec.release() }
+                return false
+            }
+            val oldStream = stream
+            val oldRec = recognizer
+            recognizer = newRec
+            stream = newStream
+            lastFiles = files.copy(hotwordsFile = hotwordsFile, hotwordsScore = hotwordsScore)
+            runCatching { oldStream?.release() }
+            runCatching { oldRec?.release() }
+            return true
         }
     }
 

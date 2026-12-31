@@ -51,7 +51,10 @@ data class VoiceConciergeStatus(
     val hasKey: Boolean = false,
     val apiBaseDisplay: String = "",
     val gatewayReachable: Boolean = true,
-    val hint: String = ""
+    val hint: String = "",
+    val sttEnabled: Boolean = false,
+    val sttProvider: String = "",
+    val polishEnabled: Boolean = false
 )
 
 data class VoiceAgentProfileInfo(
@@ -101,6 +104,28 @@ data class VoiceMainReplyEvent(
     val spokenSummary: String
 )
 
+data class VoiceAuthOption(
+    val key: String,
+    val label: String,
+    val style: String = ""
+)
+
+data class VoicePendingAuthSummary(
+    val promptId: String,
+    val kind: String,
+    val title: String,
+    val voiceApprovable: Boolean,
+    val options: List<VoiceAuthOption> = emptyList()
+)
+
+data class VoicePendingQuestionSummary(
+    val questionHash: String,
+    val count: Int = 1,
+    val firstQuestion: String = "",
+    val isMultiSelect: Boolean = false,
+    val options: List<String> = emptyList()
+)
+
 data class VoiceFocusStateEvent(
     val wtPid: Long,
     val conversationId: String = "",
@@ -114,7 +139,9 @@ data class VoiceFocusStateEvent(
     val hasPendingAuthPrompt: Boolean = false,
     val pendingQueueCount: Int = 0,
     val hasDraft: Boolean = false,
-    val summaryCn: String = ""
+    val summaryCn: String = "",
+    val pendingAuthSummary: VoicePendingAuthSummary? = null,
+    val pendingQuestionSummary: VoicePendingQuestionSummary? = null
 )
 
 data class VoiceDraftUpdatedEvent(
@@ -122,15 +149,66 @@ data class VoiceDraftUpdatedEvent(
     val conversationId: String = "",
     val hasDraft: Boolean = true,
     val draftChars: Int = 0,
-    val mode: String = ""
+    val mode: String = "",
+    val undoAvailable: Boolean = false
 )
+
+sealed class VoicePolishFetchResult {
+    data class Ok(
+        val polishedText: String,
+        val style: String,
+        val correctedTerms: List<String>,
+        val latencyMs: Long,
+        val model: String
+    ) : VoicePolishFetchResult()
+
+    data class Err(
+        val httpCode: Int,
+        val code: String,
+        val message: String,
+        val retryAfterSec: Int = 0
+    ) : VoicePolishFetchResult()
+}
+
+sealed class VoiceSttFetchResult {
+    data class Ok(
+        val text: String,
+        val language: String,
+        val latencyMs: Long
+    ) : VoiceSttFetchResult()
+
+    data class Err(
+        val httpCode: Int,
+        val code: String,
+        val message: String
+    ) : VoiceSttFetchResult()
+}
+
+data class VoiceHotwordsPayload(
+    val versionHash: String,
+    val ttlSec: Int,
+    val items: List<io.qzz.ifly.agychat.voice.VoiceWave2Logic.HotwordItem>
+)
+
+sealed class DraftUndoFetchResult {
+    data class Ok(
+        val conversationId: String,
+        val boundPid: Long,
+        val draftText: String,
+        val draftChars: Int,
+        val draftUpdatedAt: Long
+    ) : DraftUndoFetchResult()
+
+    data object NoUndoSnapshot : DraftUndoFetchResult()
+    data class Err(val message: String) : DraftUndoFetchResult()
+}
 
 interface VoicePushEventListener {
     fun onReady() {}
     fun onMainReply(event: VoiceMainReplyEvent) {}
     fun onFocusState(event: VoiceFocusStateEvent) {}
     fun onDraftUpdated(event: VoiceDraftUpdatedEvent) {}
-    fun onError(message: String, httpCode: Int = 0) {}
+    fun onError(message: String, httpCode: Int = 0, errorCode: String = "") {}
 }
 
 interface VoiceChatStreamListener {
@@ -1333,7 +1411,8 @@ class AgyApiClient(
         wtPid: Long,
         conversationId: String,
         answers: List<AgyAnswerItem>,
-        hostTag: HostTag
+        hostTag: HostTag,
+        questionHash: String = ""
     ) {
         val base = requireBaseUrl()
         val arr = JSONArray()
@@ -1352,6 +1431,7 @@ class AgyApiClient(
             put("pid", wtPid)
             put("conversation_id", conversationId)
             put("answers", arr)
+            if (questionHash.isNotBlank()) put("question_hash", questionHash)
         }
         postJson("$base/api/agy/answer", payload, hostTag)
     }
@@ -2058,8 +2138,301 @@ class AgyApiClient(
             hasKey = obj.optBoolean("has_key", false),
             apiBaseDisplay = obj.optString("api_base_display", ""),
             gatewayReachable = obj.optBoolean("gateway_reachable", true),
-            hint = obj.optString("hint", "")
+            hint = obj.optString("hint", ""),
+            sttEnabled = obj.optBoolean("stt_enabled", false),
+            sttProvider = obj.optString("stt_provider", ""),
+            polishEnabled = obj.optBoolean("polish_enabled", false)
         )
+    }
+
+    /**
+     * `POST /api/voice/polish` — zero-tool text refinement for chat composer (12s timeout, truly cancellable).
+     */
+    suspend fun polishDraftText(
+        rawText: String,
+        wtPid: Long,
+        conversationId: String,
+        style: String = "structured",
+        currentDraft: String = "",
+        hostTag: HostTag = hostTagProvider()
+    ): VoicePolishFetchResult {
+        val base = try {
+            requireBaseUrl()
+        } catch (t: Throwable) {
+            return VoicePolishFetchResult.Err(0, "disconnected", t.message ?: "未连接主机")
+        }
+        val payload = JSONObject().apply {
+            put("raw_text", rawText)
+            if (wtPid > 0L) put("wt_pid", wtPid)
+            if (conversationId.isNotBlank()) put("conversation_id", conversationId)
+            put("style", style.ifBlank { "structured" })
+            if (currentDraft.isNotBlank()) put("current_draft", currentDraft)
+        }
+        val polishClient = client.newBuilder()
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .writeTimeout(12, TimeUnit.SECONDS)
+            .callTimeout(12, TimeUnit.SECONDS)
+            .build()
+        val req = newReq("$base/api/voice/polish", hostTag)
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        val call = polishClient.newCall(req)
+        return suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation { runCatching { call.cancel() } }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (!cont.isActive) return
+                    if (e is HostSwitchingException) {
+                        cont.resumeWithException(e)
+                        return
+                    }
+                    val isTimeout = e is java.io.InterruptedIOException
+                    cont.resume(
+                        VoicePolishFetchResult.Err(
+                            httpCode = if (isTimeout) 504 else 0,
+                            code = if (isTimeout) "upstream_timeout" else "network_error",
+                            message = e.message?.take(120) ?: "网络连接异常"
+                        )
+                    )
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val result = try {
+                        response.use { resp ->
+                            val raw = resp.body?.string().orEmpty()
+                            val obj = runCatching { JSONObject(raw) }.getOrNull()
+                            if (!resp.isSuccessful || obj == null || !obj.optBoolean("ok", true)) {
+                                VoicePolishFetchResult.Err(
+                                    httpCode = resp.code,
+                                    code = obj?.optString("code", "").orEmpty(),
+                                    message = obj?.optString("error", "").orEmpty().ifBlank { "HTTP ${resp.code}" },
+                                    retryAfterSec = obj?.optInt("retry_after_sec", 0) ?: 0
+                                )
+                            } else {
+                                val terms = mutableListOf<String>()
+                                val arr = obj.optJSONArray("corrected_terms")
+                                if (arr != null) {
+                                    for (i in 0 until arr.length()) {
+                                        val s = arr.optString(i, "").trim()
+                                        if (s.isNotEmpty()) terms.add(s)
+                                    }
+                                }
+                                VoicePolishFetchResult.Ok(
+                                    polishedText = obj.optString("polished_text", "").trim(),
+                                    style = obj.optString("style", style),
+                                    correctedTerms = terms,
+                                    latencyMs = obj.optLong("latency_ms", 0L),
+                                    model = obj.optString("model", "")
+                                )
+                            }
+                        }
+                    } catch (e: HostSwitchingException) {
+                        if (cont.isActive) cont.resumeWithException(e)
+                        return
+                    } catch (t: Throwable) {
+                        VoicePolishFetchResult.Err(0, "parse_error", t.message?.take(120) ?: "解析响应失败")
+                    }
+                    if (cont.isActive) cont.resume(result)
+                }
+            })
+        }
+    }
+
+    /**
+     * `POST /api/voice/stt` — optional server STT proxy (<=5MiB, 15s timeout, truly cancellable).
+     */
+    suspend fun transcribeAudioViaServer(
+        audioBytes: ByteArray,
+        fileName: String = "dictation.wav",
+        mimeType: String = "audio/wav",
+        language: String = "zh",
+        focusWtPid: Long = 0L,
+        hostTag: HostTag = hostTagProvider()
+    ): VoiceSttFetchResult {
+        if (audioBytes.isEmpty()) {
+            return VoiceSttFetchResult.Err(400, "empty_audio", "未采集到有效音频")
+        }
+        if (audioBytes.size > io.qzz.ifly.agychat.voice.VoiceWave2Logic.CLOUD_STT_MAX_BYTES) {
+            return VoiceSttFetchResult.Err(413, "audio_too_large", "音频超出 5MiB 上限")
+        }
+        val base = try {
+            requireBaseUrl()
+        } catch (t: Throwable) {
+            return VoiceSttFetchResult.Err(0, "disconnected", t.message ?: "未连接主机")
+        }
+        val mpBuilder = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("audio", fileName, audioBytes.toRequestBody(mimeType.toMediaType()))
+            .addFormDataPart("language", language.ifBlank { "zh" })
+        if (focusWtPid > 0L) {
+            mpBuilder.addFormDataPart("focus_wt_pid", focusWtPid.toString())
+        }
+        val sttClient = client.newBuilder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(15, TimeUnit.SECONDS)
+            .build()
+        val req = newReq("$base/api/voice/stt", hostTag)
+            .post(mpBuilder.build())
+            .build()
+        val call = sttClient.newCall(req)
+        return suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation { runCatching { call.cancel() } }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (!cont.isActive) return
+                    if (e is HostSwitchingException) {
+                        cont.resumeWithException(e)
+                        return
+                    }
+                    val isTimeout = e is java.io.InterruptedIOException
+                    cont.resume(
+                        VoiceSttFetchResult.Err(
+                            httpCode = if (isTimeout) 504 else 0,
+                            code = if (isTimeout) "timeout" else "network_error",
+                            message = if (isTimeout) "语音转写超时（15s），请重试" else (e.message?.take(100) ?: "网络异常")
+                        )
+                    )
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val result = try {
+                        response.use { resp ->
+                            val raw = resp.body?.string().orEmpty()
+                            val obj = runCatching { JSONObject(raw) }.getOrNull()
+                            if (!resp.isSuccessful || obj == null || !obj.optBoolean("ok", true)) {
+                                VoiceSttFetchResult.Err(
+                                    httpCode = resp.code,
+                                    code = obj?.optString("code", "").orEmpty(),
+                                    message = obj?.optString("error", "").orEmpty().ifBlank { "HTTP ${resp.code}" }
+                                )
+                            } else {
+                                VoiceSttFetchResult.Ok(
+                                    text = obj.optString("text", "").trim(),
+                                    language = obj.optString("language", language),
+                                    latencyMs = obj.optLong("latency_ms", 0L)
+                                )
+                            }
+                        }
+                    } catch (e: HostSwitchingException) {
+                        if (cont.isActive) cont.resumeWithException(e)
+                        return
+                    } catch (t: Throwable) {
+                        VoiceSttFetchResult.Err(0, "parse_error", t.message?.take(100) ?: "转写结果解析失败")
+                    }
+                    if (cont.isActive) cont.resume(result)
+                }
+            })
+        }
+    }
+
+    /**
+     * `GET /api/voice/hotwords?focus_wt_pid=...&limit=50` — fetches dynamic project hotwords.
+     */
+    fun fetchVoiceHotwords(
+        focusWtPid: Long = 0L,
+        limit: Int = 50,
+        hostTag: HostTag = hostTagProvider()
+    ): VoiceHotwordsPayload? {
+        val base = runCatching { requireBaseUrl() }.getOrNull() ?: return null
+        val safeLimit = limit.coerceIn(1, 60)
+        val qs = buildString {
+            append("?limit=").append(safeLimit)
+            if (focusWtPid > 0L) append("&focus_wt_pid=").append(focusWtPid)
+        }
+        val req = newReq("$base/api/voice/hotwords$qs", hostTag).get().build()
+        val hwClient = client.newBuilder()
+            .callTimeout(5, TimeUnit.SECONDS)
+            .build()
+        return hwClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return@use null
+            val obj = runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull() ?: return@use null
+            if (!obj.optBoolean("ok", true)) return@use null
+            val arr = obj.optJSONArray("hotwords") ?: JSONArray()
+            val items = ArrayList<io.qzz.ifly.agychat.voice.VoiceWave2Logic.HotwordItem>(arr.length())
+            for (i in 0 until arr.length()) {
+                val ho = arr.optJSONObject(i) ?: continue
+                val txt = ho.optString("text", "").trim()
+                if (txt.isEmpty()) continue
+                val score = ho.optDouble("score", 1.5).toFloat()
+                items.add(io.qzz.ifly.agychat.voice.VoiceWave2Logic.HotwordItem(txt, score))
+            }
+            VoiceHotwordsPayload(
+                versionHash = obj.optString("version_hash", "").trim(),
+                ttlSec = obj.optInt("ttl_sec", 60),
+                items = items
+            )
+        }
+    }
+
+    /**
+     * `POST /api/agy/draft/undo` — consumes single-step 10m TTL server draft undo snapshot.
+     */
+    suspend fun undoSessionDraft(
+        wtPid: Long,
+        conversationId: String,
+        hostTag: HostTag = hostTagProvider()
+    ): DraftUndoFetchResult {
+        val base = try {
+            requireBaseUrl()
+        } catch (t: Throwable) {
+            return DraftUndoFetchResult.Err(t.message ?: "未连接主机")
+        }
+        val payload = JSONObject().apply {
+            if (wtPid > 0L) put("pid", wtPid)
+            if (conversationId.isNotBlank()) put("conversation_id", conversationId)
+        }
+        val undoClient = client.newBuilder()
+            .callTimeout(8, TimeUnit.SECONDS)
+            .build()
+        val req = newReq("$base/api/agy/draft/undo", hostTag)
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        val call = undoClient.newCall(req)
+        return suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation { runCatching { call.cancel() } }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (!cont.isActive) return
+                    if (e is HostSwitchingException) {
+                        cont.resumeWithException(e)
+                        return
+                    }
+                    cont.resume(DraftUndoFetchResult.Err(e.message?.take(100) ?: "撤销草稿失败"))
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val res = try {
+                        response.use { resp ->
+                            val raw = resp.body?.string().orEmpty()
+                            val obj = runCatching { JSONObject(raw) }.getOrNull()
+                            val code = obj?.optString("code", "").orEmpty()
+                            if (resp.code == 404 || code == "no_undo_snapshot") {
+                                DraftUndoFetchResult.NoUndoSnapshot
+                            } else if (!resp.isSuccessful || obj == null || !obj.optBoolean("ok", true)) {
+                                DraftUndoFetchResult.Err(obj?.optString("error", "").orEmpty().ifBlank { "HTTP ${resp.code}" })
+                            } else {
+                                DraftUndoFetchResult.Ok(
+                                    conversationId = obj.optString("conversation_id", conversationId),
+                                    boundPid = obj.optLong("bound_pid", wtPid),
+                                    draftText = obj.optString("draft_text", ""),
+                                    draftChars = obj.optInt("draft_chars", 0),
+                                    draftUpdatedAt = obj.optLong("draft_updated_at", System.currentTimeMillis())
+                                )
+                            }
+                        }
+                    } catch (e: HostSwitchingException) {
+                        if (cont.isActive) cont.resumeWithException(e)
+                        return
+                    } catch (t: Throwable) {
+                        DraftUndoFetchResult.Err(t.message?.take(100) ?: "撤销响应解析失败")
+                    }
+                    if (cont.isActive) cont.resume(res)
+                }
+            })
+        }
     }
 
     fun fetchVoiceAgentProfiles(): List<VoiceAgentProfileInfo> {
@@ -2385,7 +2758,9 @@ class AgyApiClient(
             override fun onResponse(call: Call, response: Response) {
                 response.use { resp ->
                     if (!resp.isSuccessful) {
-                        listener.onError("HTTP ${resp.code}", resp.code)
+                        val errBody = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
+                        val errCode = runCatching { JSONObject(errBody).optString("code", "").trim() }.getOrDefault("")
+                        listener.onError("HTTP ${resp.code}", resp.code, errCode)
                         return
                     }
                     val source = resp.body?.source() ?: run {
@@ -2433,6 +2808,58 @@ class AgyApiClient(
                                     "focus_state" -> {
                                         runCatching {
                                             val evPid = obj.optLong("wt_pid", 0L).let { if (it > 0L) it else focusWtPid }
+                                            val authObj = obj.optJSONObject("pending_auth_summary")
+                                            val pendingAuth = authObj?.let { ao ->
+                                                val pId = ao.optString("prompt_id", "").trim()
+                                                if (pId.isEmpty()) null else {
+                                                    val opts = mutableListOf<VoiceAuthOption>()
+                                                    val optArr = ao.optJSONArray("options")
+                                                    if (optArr != null) {
+                                                        for (i in 0 until optArr.length()) {
+                                                            val oo = optArr.optJSONObject(i) ?: continue
+                                                            val k = oo.optString("key", "").trim()
+                                                            if (k.isNotEmpty()) {
+                                                                opts.add(
+                                                                    VoiceAuthOption(
+                                                                        key = k,
+                                                                        label = oo.optString("label", k),
+                                                                        style = oo.optString("style", "")
+                                                                    )
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                    VoicePendingAuthSummary(
+                                                        promptId = pId,
+                                                        kind = ao.optString("kind", ""),
+                                                        title = ao.optString("title", ""),
+                                                        voiceApprovable = ao.optBoolean("voice_approvable", false),
+                                                        options = opts
+                                                    )
+                                                }
+                                            }
+                                            val qObj = obj.optJSONObject("pending_question_summary")
+                                            val pendingQuestion = qObj?.let { qo ->
+                                                val qHash = qo.optString("question_hash", "").trim()
+                                                val firstQ = qo.optString("first_question", "").trim()
+                                                if (qHash.isEmpty() && firstQ.isEmpty()) null else {
+                                                    val opts = mutableListOf<String>()
+                                                    val optArr = qo.optJSONArray("options")
+                                                    if (optArr != null) {
+                                                        for (i in 0 until optArr.length()) {
+                                                            val s = optArr.optString(i, "").trim()
+                                                            if (s.isNotEmpty()) opts.add(s)
+                                                        }
+                                                    }
+                                                    VoicePendingQuestionSummary(
+                                                        questionHash = qHash,
+                                                        count = qo.optInt("count", 1).coerceAtLeast(1),
+                                                        firstQuestion = firstQ,
+                                                        isMultiSelect = qo.optBoolean("is_multi_select", false),
+                                                        options = opts
+                                                    )
+                                                }
+                                            }
                                             listener.onFocusState(
                                                 VoiceFocusStateEvent(
                                                     wtPid = evPid,
@@ -2444,10 +2871,12 @@ class AgyApiClient(
                                                     runningSubagents = obj.optInt("running_subagents", 0).coerceAtLeast(0),
                                                     runningBgTasks = obj.optInt("running_bg_tasks", 0).coerceAtLeast(0),
                                                     waitingTimers = obj.optInt("waiting_timers", 0).coerceAtLeast(0),
-                                                    hasPendingAuthPrompt = obj.optBoolean("has_pending_auth_prompt", false),
+                                                    hasPendingAuthPrompt = obj.optBoolean("has_pending_auth_prompt", pendingAuth != null),
                                                     pendingQueueCount = obj.optInt("pending_queue_count", 0).coerceAtLeast(0),
                                                     hasDraft = obj.optBoolean("has_draft", false),
-                                                    summaryCn = obj.optString("summary_cn", "")
+                                                    summaryCn = obj.optString("summary_cn", ""),
+                                                    pendingAuthSummary = pendingAuth,
+                                                    pendingQuestionSummary = pendingQuestion
                                                 )
                                             )
                                         }
@@ -2469,7 +2898,8 @@ class AgyApiClient(
                                                     conversationId = obj.optString("conversation_id", ""),
                                                     hasDraft = hasDraft,
                                                     draftChars = if (draftChars >= 0) draftChars else draftText.length,
-                                                    mode = obj.optString("mode", "")
+                                                    mode = obj.optString("mode", ""),
+                                                    undoAvailable = obj.optBoolean("undo_available", false)
                                                 )
                                             )
                                         }

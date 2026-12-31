@@ -23,8 +23,12 @@ import android.media.AudioRecord
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.media.MediaMetadata
 import android.media.MediaPlayer
 import android.media.MediaRecorder
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
+import android.view.KeyEvent
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.media.audiofx.Visualizer
@@ -147,6 +151,12 @@ class VoiceSessionService : Service() {
         val statusHint: String = "未启动",
         val commitBufferProgress: Float = 0f, // 0..1 during 1.8s anti-early-send countdown
         val bluetoothScoActive: Boolean = false,
+        val bluetoothA2dpMode: Boolean = false,
+        val freeThinkingMode: Boolean = true,
+        val pttHolding: Boolean = false,
+        val sseReconnecting: Boolean = false,
+        val offlineFallbackActive: Boolean = false,
+        val draftUndoAvailable: Boolean = false,
         val audioOutputRoute: AudioOutputRoute = AudioOutputRoute.SPEAKER,
         val audioInputRoute: AudioInputRoute = AudioInputRoute.PHONE_MIC,
         val bluetoothHeadsetAvailable: Boolean = false,
@@ -203,6 +213,15 @@ class VoiceSessionService : Service() {
         const val ACTION_RETRY_FAILED_TURN = "io.qzz.ifly.agychat.voice.RETRY_FAILED"
         const val ACTION_HARDWARE_DOUBLE_TAP = "io.qzz.ifly.agychat.voice.HW_DOUBLE_TAP"
         const val ACTION_ANNOUNCE_EVENT = "io.qzz.ifly.agychat.voice.ANNOUNCE_EVENT"
+        const val ACTION_PTT_HOLD_START = "io.qzz.ifly.agychat.voice.PTT_HOLD_START"
+        const val ACTION_PTT_HOLD_END = "io.qzz.ifly.agychat.voice.PTT_HOLD_END"
+        const val ACTION_SET_BT_A2DP_DECOUPLED = "io.qzz.ifly.agychat.voice.SET_BT_A2DP"
+        const val ACTION_SET_FREE_THINKING_MODE = "io.qzz.ifly.agychat.voice.SET_FREE_THINKING"
+        const val ACTION_PAUSE_DISPATCH_COUNTDOWN = "io.qzz.ifly.agychat.voice.PAUSE_DISPATCH_COUNTDOWN"
+        const val ACTION_UPDATE_DISPATCH_PROMPT = "io.qzz.ifly.agychat.voice.UPDATE_DISPATCH_PROMPT"
+        const val ACTION_SAVE_DISPATCH_TO_DRAFT = "io.qzz.ifly.agychat.voice.SAVE_DISPATCH_TO_DRAFT"
+        const val EXTRA_ENABLED = "enabled"
+        const val EXTRA_PROMPT_TEXT = "prompt_text"
         const val EXTRA_MODE = "mode"
         const val EXTRA_HOST_ID = "host_id"
         const val EXTRA_HOST_EPOCH = "host_epoch"
@@ -509,6 +528,7 @@ class VoiceSessionService : Service() {
 
     private var audioManager: AudioManager? = null
     private var focusRequest: AudioFocusRequest? = null
+    private var focusRequestUsage: Int = -1
     private var scoReceiverRegistered = false
     private var commDeviceListener: Any? = null
     private var audioDeviceCallback: AudioDeviceCallback? = null
@@ -557,6 +577,16 @@ class VoiceSessionService : Service() {
     private val announcedPushKeys = LinkedHashSet<String>()
     private val pendingPushQueue = ArrayDeque<VoiceMainReplyEvent>()
     private var revokeCountdownJob: Job? = null
+    private var hotwordsRefreshJob: Job? = null
+    private var mediaSession: MediaSession? = null
+    @Volatile
+    private var pttHoldingFlag: Boolean = false
+    private var pttWatchdogJob: Job? = null
+    @Volatile
+    private var freeThinkingModeFlag: Boolean = true
+    @Volatile
+    private var btA2dpDecoupledFlag: Boolean = false
+    private val sse404RebuildAttempts = AtomicInteger(0)
     private var voiceSessionId: String = "v_" + UUID.randomUUID().toString().replace("-", "").take(12)
     private var currentMode: String = "brainstorm"
     @Volatile
@@ -678,6 +708,8 @@ class VoiceSessionService : Service() {
         mutedSpeechReminderEnabled = VoiceModelPluginStore.isMutedSpeechReminderEnabled(this)
         navFilterMode = VoiceModelPluginStore.getNavFilterMode(this)
         perfTraceEnabled = VoiceModelPluginStore.isPerfTraceEnabled(this)
+        freeThinkingModeFlag = VoiceModelPluginStore.isFreeThinkingMode(this)
+        btA2dpDecoupledFlag = VoiceModelPluginStore.isBluetoothA2dpDecoupled(this)
         initSystemTtsFallback()
         startTtsPlaybackWorker()
     }
@@ -698,6 +730,13 @@ class VoiceSessionService : Service() {
             ACTION_TOGGLE_SPEAKER -> handleToggleSpeaker()
             ACTION_SET_AUDIO_OUTPUT -> handleSetAudioOutput(intent.getStringExtra(EXTRA_AUDIO_ROUTE).orEmpty())
             ACTION_SET_AUDIO_INPUT -> handleSetAudioInput(intent.getStringExtra(EXTRA_AUDIO_ROUTE).orEmpty())
+            ACTION_SET_BT_A2DP_DECOUPLED -> handleSetBtA2dpDecoupled(intent.getBooleanExtra(EXTRA_ENABLED, false))
+            ACTION_SET_FREE_THINKING_MODE -> handleSetFreeThinkingMode(intent.getBooleanExtra(EXTRA_ENABLED, true))
+            ACTION_PTT_HOLD_START -> handlePttHoldStart()
+            ACTION_PTT_HOLD_END -> handlePttHoldEnd()
+            ACTION_PAUSE_DISPATCH_COUNTDOWN -> handlePauseDispatchCountdown()
+            ACTION_UPDATE_DISPATCH_PROMPT -> handleUpdateDispatchPrompt(intent.getStringExtra(EXTRA_PROMPT_TEXT).orEmpty())
+            ACTION_SAVE_DISPATCH_TO_DRAFT -> handleSaveDispatchToDraft(intent.getStringExtra(EXTRA_PROMPT_TEXT).orEmpty())
             ACTION_SEND_NOW -> handleManualSendNow()
             ACTION_REFRESH_PREFS -> {
                 val name = VoiceModelPluginStore.getAssistantName(this)
@@ -766,7 +805,19 @@ class VoiceSessionService : Service() {
             }
             ACTION_CONFIRM_DISPATCH -> {
                 val enqueue = intent.getBooleanExtra(EXTRA_ENQUEUE_IF_BUSY, true)
-                confirmPendingDispatchNow(enqueue)
+                val overridePrompt = intent.getStringExtra(EXTRA_PROMPT_TEXT).orEmpty().trim()
+                if (overridePrompt.isNotEmpty()) {
+                    if (VoiceWave2Logic.isForbiddenResetCommand(overridePrompt)) {
+                        updateState {
+                            it.copy(statusHint = "安全策略禁止通过语音派发重置类指令（/clear、/reset、/new）")
+                        }
+                    } else {
+                        handleUpdateDispatchPrompt(overridePrompt)
+                        confirmPendingDispatchNow(enqueue)
+                    }
+                } else {
+                    confirmPendingDispatchNow(enqueue)
+                }
             }
             ACTION_CANCEL_DISPATCH -> {
                 cancelPendingDispatch("已取消派发草稿")
@@ -961,8 +1012,10 @@ class VoiceSessionService : Service() {
                     throw IllegalStateException("当前构建不含语音插件运行时")
                 }
                 val packId = VoiceModelPluginStore.getActivePackId(this@VoiceSessionService)
-                val files = VoiceModelPluginStore.resolveInstalledFiles(this@VoiceSessionService, packId)
+                val rawFiles = VoiceModelPluginStore.resolveInstalledFiles(this@VoiceSessionService, packId)
                     ?: throw IllegalStateException("尚未安装端侧语音模型包，请先在插件设置中下载")
+                val cachedHotwords = VoiceModelPluginStore.getCachedHotwordsFile(this@VoiceSessionService, boundHostId)
+                val files = rawFiles.copy(hotwordsFile = cachedHotwords)
 
                 val eng = VoicePluginProvider.createEngine()
                 eng.initialize(files, 16000)
@@ -972,6 +1025,20 @@ class VoiceSessionService : Service() {
                     return@launch
                 }
                 engine = eng
+                setupMediaSession()
+                sse404RebuildAttempts.set(0)
+                freeThinkingModeFlag = VoiceModelPluginStore.isFreeThinkingMode(this@VoiceSessionService)
+                btA2dpDecoupledFlag = VoiceModelPluginStore.isBluetoothA2dpDecoupled(this@VoiceSessionService)
+                updateState {
+                    it.copy(
+                        freeThinkingMode = freeThinkingModeFlag,
+                        bluetoothA2dpMode = btA2dpDecoupledFlag && it.audioOutputRoute == AudioOutputRoute.BLUETOOTH,
+                        sseReconnecting = false,
+                        offlineFallbackActive = false,
+                        pttHolding = false
+                    )
+                }
+                refreshHotwordsAsync(boundHostId, focusWtPid, io.qzz.ifly.agychat.HostTag(boundHostId, boundHostEpoch))
 
                 val startTag = io.qzz.ifly.agychat.HostTag(boundHostId, boundHostEpoch)
                 val engineMode = VoiceModelPluginStore.getEngineMode(this@VoiceSessionService)
@@ -1436,6 +1503,10 @@ class VoiceSessionService : Service() {
                             if (gen != pushStreamGen.get() || stopping.get() || hangingUp.get() || voiceSessionId != sid) return
                             everConnected.set(true)
                             pushStreamConnected = true
+                            sse404RebuildAttempts.set(0)
+                            updateState {
+                                it.copy(sseReconnecting = false, offlineFallbackActive = false)
+                            }
                             DiagLogStore.log("Voice", "active push stream connected sid=$sid pid=$pid")
                         }
 
@@ -1450,6 +1521,7 @@ class VoiceSessionService : Service() {
                             updateState { cur ->
                                 if (cur.focusWtPid != event.wtPid) cur else cur.copy(focusState = event)
                             }
+                            syncMediaSessionState()
                         }
 
                         override fun onDraftUpdated(event: VoiceDraftUpdatedEvent) {
@@ -1457,11 +1529,14 @@ class VoiceSessionService : Service() {
                             if (event.wtPid <= 0L || event.wtPid != focusWtPid) return
                             updateState { cur ->
                                 val next = VoiceFocusStateHelper.applyDraftUpdate(cur.focusState, event, cur.focusWtPid)
-                                if (next === cur.focusState) cur else cur.copy(focusState = next)
+                                cur.copy(
+                                    focusState = next,
+                                    draftUndoAvailable = event.undoAvailable || (event.mode == "revise")
+                                )
                             }
                         }
 
-                        override fun onError(message: String, httpCode: Int) {
+                        override fun onError(message: String, httpCode: Int, errorCode: String) {
                             if (gen != pushStreamGen.get()) return
                             pushStreamConnected = false
                             updateState { cur ->
@@ -1469,8 +1544,20 @@ class VoiceSessionService : Service() {
                             }
                             if (stopping.get() || hangingUp.get() || !_state.value.running || voiceSessionId != sid) return
                             if (httpCode == 404 || httpCode == 405) {
-                                // Older PC daemon without /api/voice/events: fall back cleanly to SessionNotifier.
-                                DiagLogStore.log("Voice", "active push endpoint unavailable (HTTP $httpCode), using fallback")
+                                val attempt = sse404RebuildAttempts.get()
+                                val decision = VoiceWave2Logic.evaluateSse404Recovery(httpCode, errorCode, attempt)
+                                if (decision.shouldRebuildSession) {
+                                    sse404RebuildAttempts.incrementAndGet()
+                                    updateState { it.copy(sseReconnecting = true, statusHint = "语音通道重连中…") }
+                                    DiagLogStore.log(
+                                        "Voice",
+                                        "push SSE 404 voice_session_not_found -> rebuilding session in ${decision.delayMs}ms (attempt=${attempt + 1})"
+                                    )
+                                    rebuildVoiceSessionAndReconnectSse(decision.delayMs)
+                                    return
+                                }
+                                updateState { it.copy(sseReconnecting = false) }
+                                DiagLogStore.log("Voice", "active push endpoint unavailable (HTTP $httpCode code=$errorCode), using fallback")
                                 return
                             }
                             val nextDelay = when {
@@ -1478,6 +1565,7 @@ class VoiceSessionService : Service() {
                                 backoffMs < 5000L -> 5000L
                                 else -> 10_000L
                             }
+                            updateState { it.copy(sseReconnecting = true, offlineFallbackActive = (httpCode == 0)) }
                             DiagLogStore.log("Voice", "push stream closed ($message), reconnecting in ${nextDelay}ms")
                             startVoicePushStream(backoffMs = nextDelay)
                         }
@@ -1509,6 +1597,317 @@ class VoiceSessionService : Service() {
                 pushReconnectJob = job
             } else {
                 job.cancel()
+            }
+        }
+    }
+
+    private fun rebuildVoiceSessionAndReconnectSse(delayMs: Long) {
+        val gen = pushStreamGen.incrementAndGet()
+        synchronized(pushStreamLock) {
+            pushReconnectJob?.cancel()
+            pushReconnectJob = null
+            runCatching { pushEventsCall?.cancel() }
+            pushEventsCall = null
+            pushStreamConnected = false
+        }
+        val hId = boundHostId
+        val hEpoch = boundHostEpoch
+        val pid = focusWtPid
+        val job = serviceScope.launch(Dispatchers.IO) {
+            if (delayMs > 0L) delay(delayMs)
+            if (!isActive || gen != pushStreamGen.get() || stopping.get() || hangingUp.get() || !_state.value.running) return@launch
+            if (boundHostId != hId || boundHostEpoch != hEpoch) return@launch
+            val newSid = "v_" + UUID.randomUUID().toString().replace("-", "").take(12)
+            val app = AgyChatApp.instance
+            val tag = io.qzz.ifly.agychat.HostTag(hId, hEpoch)
+            val name = VoiceModelPluginStore.getAssistantName(this@VoiceSessionService)
+            val voiceOpt = VoiceModelPluginStore.getTtsVoiceOption(this@VoiceSessionService)
+            val engineMode = VoiceModelPluginStore.getEngineMode(this@VoiceSessionService)
+            val rebuilt = runCatching {
+                app.api.startVoiceSession(
+                    voiceSessionId = newSid,
+                    focusWtPid = pid,
+                    mode = currentMode,
+                    assistantName = name,
+                    ttsVoice = voiceOpt.id,
+                    ttsVoiceLabel = voiceOpt.shortLabel,
+                    engineMode = engineMode,
+                    hostTag = tag
+                )
+                true
+            }.getOrDefault(false)
+            if (!isActive || gen != pushStreamGen.get() || stopping.get() || hangingUp.get() || !_state.value.running) return@launch
+            if (rebuilt) {
+                voiceSessionId = newSid
+                updateState { it.copy(voiceSessionId = newSid, sseReconnecting = false, offlineFallbackActive = false) }
+                startVoicePushStream(backoffMs = 0L)
+            } else {
+                val attempt = sse404RebuildAttempts.get()
+                val nextDecision = VoiceWave2Logic.evaluateSse404Recovery(404, "voice_session_not_found", attempt)
+                if (nextDecision.shouldRebuildSession) {
+                    sse404RebuildAttempts.incrementAndGet()
+                    rebuildVoiceSessionAndReconnectSse(nextDecision.delayMs)
+                } else {
+                    updateState { it.copy(sseReconnecting = false, offlineFallbackActive = true) }
+                }
+            }
+        }
+        synchronized(pushStreamLock) {
+            if (gen == pushStreamGen.get()) pushReconnectJob = job else job.cancel()
+        }
+    }
+
+    private fun refreshHotwordsAsync(hostId: String, pid: Long, tag: io.qzz.ifly.agychat.HostTag) {
+        if (!VoicePluginProvider.isSupportedInBuild()) return
+        hotwordsRefreshJob?.cancel()
+        hotwordsRefreshJob = serviceScope.launch(Dispatchers.IO) {
+            val payload = runCatching {
+                AgyChatApp.instance.api.fetchVoiceHotwords(focusWtPid = pid, limit = 50, hostTag = tag)
+            }.getOrNull() ?: return@launch
+            if (!isActive || stopping.get() || !_state.value.running || boundHostId != hostId) return@launch
+            val updatedFile = VoiceModelPluginStore.saveHotwordsIfChanged(
+                context = this@VoiceSessionService,
+                hostId = hostId,
+                versionHash = payload.versionHash,
+                items = payload.items
+            )
+            if (updatedFile != null) {
+                val ok = runCatching { engine?.updateHotwords(updatedFile, 1.5f) == true }.getOrDefault(false)
+                DiagLogStore.log("Voice", "hotwords refreshed hash=${payload.versionHash} count=${payload.items.size} reloaded=$ok")
+            }
+        }
+    }
+
+    private fun setupMediaSession() {
+        releaseMediaSession()
+        runCatching {
+            val ms = MediaSession(this, "iFlyTermVoiceCall")
+            ms.setCallback(object : MediaSession.Callback() {
+                override fun onPlay() {
+                    if (micMutedFlag) handleUnmuteMicOnly() else handleTogglePause()
+                }
+
+                override fun onPause() {
+                    if (_state.value.phase == Phase.SPEAKING) {
+                        handleManualSendNow()
+                    } else {
+                        handleTogglePause()
+                    }
+                }
+
+                override fun onStop() {
+                    stopSessionAndSelf()
+                }
+
+                override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
+                    @Suppress("DEPRECATION")
+                    val ev = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+                    } else {
+                        mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
+                    }
+                    if (ev != null && ev.action == KeyEvent.ACTION_DOWN && ev.repeatCount == 0) {
+                        when (ev.keyCode) {
+                            KeyEvent.KEYCODE_HEADSETHOOK, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                                if (_state.value.phase == Phase.SPEAKING) {
+                                    handleManualSendNow()
+                                } else {
+                                    handleTogglePause()
+                                }
+                                return true
+                            }
+                            KeyEvent.KEYCODE_MEDIA_STOP -> {
+                                stopSessionAndSelf()
+                                return true
+                            }
+                        }
+                    }
+                    return super.onMediaButtonEvent(mediaButtonIntent)
+                }
+            })
+            ms.isActive = true
+            mediaSession = ms
+            syncMediaSessionState()
+        }
+    }
+
+    private fun syncMediaSessionState() {
+        val ms = mediaSession ?: return
+        val st = _state.value
+        val pbState = when {
+            !st.running -> PlaybackState.STATE_STOPPED
+            st.micMuted || st.phase == Phase.PAUSED -> PlaybackState.STATE_PAUSED
+            else -> PlaybackState.STATE_PLAYING
+        }
+        val statusLabel = when {
+            st.focusState?.pendingAuthSummary != null -> "待审批确认"
+            st.focusState?.pendingQuestionSummary != null -> "待回答选择题"
+            st.pttHolding -> "长说收音中"
+            st.micMuted -> "已静音"
+            st.phase == Phase.SPEAKING -> "播报中"
+            else -> "拾音中"
+        }
+        runCatching {
+            ms.setMetadata(
+                MediaMetadata.Builder()
+                    .putString(MediaMetadata.METADATA_KEY_TITLE, "iFlyTerm 语音 · $statusLabel")
+                    .putString(MediaMetadata.METADATA_KEY_ARTIST, st.focusTitle.ifBlank { st.assistantName })
+                    .build()
+            )
+            ms.setPlaybackState(
+                PlaybackState.Builder()
+                    .setActions(
+                        PlaybackState.ACTION_PLAY or
+                            PlaybackState.ACTION_PAUSE or
+                            PlaybackState.ACTION_PLAY_PAUSE or
+                            PlaybackState.ACTION_STOP
+                    )
+                    .setState(pbState, PlaybackState.PLAYBACK_POSITION_UNKNOWN, 1.0f)
+                    .build()
+            )
+        }
+    }
+
+    private fun releaseMediaSession() {
+        val ms = mediaSession ?: return
+        mediaSession = null
+        runCatching { ms.isActive = false }
+        runCatching { ms.release() }
+    }
+
+    private fun handleSetBtA2dpDecoupled(enabled: Boolean) {
+        btA2dpDecoupledFlag = enabled
+        VoiceModelPluginStore.setBluetoothA2dpDecoupled(this, enabled)
+        val st = _state.value
+        if (enabled && st.bluetoothHeadsetAvailable) {
+            applyAudioRoutes(AudioOutputRoute.BLUETOOTH, AudioInputRoute.PHONE_MIC, announceHint = true)
+        } else {
+            applyAudioRoutes(desiredOutputRoute, desiredInputRoute, announceHint = true)
+        }
+    }
+
+    private fun handleSetFreeThinkingMode(enabled: Boolean) {
+        freeThinkingModeFlag = enabled
+        VoiceModelPluginStore.setFreeThinkingMode(this, enabled)
+        updateState {
+            it.copy(
+                freeThinkingMode = enabled,
+                statusHint = if (enabled) "已开启自由思考长停顿防早切" else "已切回标准停顿切分"
+            )
+        }
+    }
+
+    private fun handlePttHoldStart() {
+        lastVoiceActivityAtMs = System.currentTimeMillis()
+        if (!_state.value.running || stopping.get()) return
+        if (micMutedFlag) {
+            handleUnmuteMicOnly()
+        }
+        pttHoldingFlag = true
+        pttWatchdogJob?.cancel()
+        pttWatchdogJob = serviceScope.launch {
+            delay(120_000L)
+            if (pttHoldingFlag && !stopping.get()) {
+                DiagLogStore.log("Voice", "ptt watchdog auto-released after 120s")
+                handlePttHoldEnd()
+            }
+        }
+        updateState {
+            it.copy(
+                pttHolding = true,
+                commitBufferProgress = 0f,
+                statusHint = "正在长说（松手立即发送）…"
+            )
+        }
+        syncMediaSessionState()
+    }
+
+    private fun handlePttHoldEnd() {
+        lastVoiceActivityAtMs = System.currentTimeMillis()
+        pttWatchdogJob?.cancel()
+        pttWatchdogJob = null
+        if (!pttHoldingFlag) return
+        pttHoldingFlag = false
+        updateState { it.copy(pttHolding = false) }
+        if (_state.value.livePartialText.isNotBlank() && !micMutedFlag) {
+            forceSendRequested = true
+        }
+        syncMediaSessionState()
+    }
+
+    private fun handlePauseDispatchCountdown() {
+        if (_state.value.pendingDispatch == null) return
+        cancelRevokeCountdown()
+        updateState {
+            it.copy(
+                revokeCountdownMs = 0L,
+                statusHint = "自动派发倒计时已暂停，可编辑微调或存入草稿"
+            )
+        }
+    }
+
+    private fun handleUpdateDispatchPrompt(newPrompt: String) {
+        val clean = newPrompt.trim()
+        val curDispatch = _state.value.pendingDispatch ?: return
+        if (clean.isEmpty()) return
+        if (VoiceWave2Logic.isForbiddenResetCommand(clean)) {
+            updateState {
+                it.copy(statusHint = "安全策略禁止将待派发指令修改为重置类命令（/clear、/reset、/new）")
+            }
+            return
+        }
+        cancelRevokeCountdown()
+        val updated = curDispatch.copy(
+            prompt = clean,
+            summary = clean.take(120)
+        )
+        updateState {
+            it.copy(
+                pendingDispatch = updated,
+                revokeCountdownMs = 0L,
+                statusHint = "已更新待派发内容"
+            )
+        }
+    }
+
+    private fun handleSaveDispatchToDraft(overrideText: String) {
+        val curDispatch = _state.value.pendingDispatch
+        val draftText = overrideText.trim().ifEmpty { curDispatch?.prompt?.trim().orEmpty() }
+        if (draftText.isEmpty()) return
+        if (VoiceWave2Logic.isForbiddenResetCommand(draftText)) {
+            updateState {
+                it.copy(statusHint = "安全策略禁止将重置类指令（/clear、/reset、/new）写入草稿箱")
+            }
+            return
+        }
+        cancelRevokeCountdown()
+        val targetConvId = curDispatch?.targetConvId?.ifBlank { focusConvId } ?: focusConvId
+        val targetPid = curDispatch?.targetWtPid?.takeIf { it > 0L } ?: focusWtPid
+        val hostId = boundHostId
+        val hostEpoch = boundHostEpoch
+        val nextSeq = System.currentTimeMillis()
+        updateState {
+            it.copy(
+                pendingDispatch = null,
+                revokeCountdownMs = 0L,
+                handoffDraftSeq = nextSeq,
+                handoffDraftHostId = hostId,
+                handoffDraftHostEpoch = hostEpoch,
+                handoffDraftConvId = targetConvId,
+                handoffDraftPid = targetPid,
+                handoffDraftText = draftText,
+                statusHint = "已存入输入框草稿，可随时编辑或发送"
+            )
+        }
+        serviceScope.launch(Dispatchers.IO) {
+            runCatching {
+                val tag = io.qzz.ifly.agychat.HostTag(hostId, hostEpoch)
+                AgyChatApp.instance.api.saveServerDraft(
+                    wtPid = targetPid,
+                    conversationId = targetConvId,
+                    text = draftText,
+                    hostTag = tag
+                )
             }
         }
     }
@@ -1634,7 +2033,7 @@ class VoiceSessionService : Service() {
             currentAssistantTurnId = "" // Do not overwrite previous user-initiated turn_id on barge-in.
             currentAssistantPlayedText = ""
         }
-        upsertAssistantEntry(entryId, "📢 $summary")
+        upsertAssistantEntry(entryId, "[播报] $summary")
         val assistantName = _state.value.assistantName.ifBlank { VoiceModelPluginStore.getAssistantName(this) }
         val speakHint = when {
             micMutedFlag -> "$assistantName 汇报主会话（麦已静音）"
@@ -1839,14 +2238,19 @@ class VoiceSessionService : Service() {
         }
 
         var effIn = targetInput
-        if (effIn == AudioInputRoute.BLUETOOTH && !stNow.bluetoothHeadsetAvailable) {
-            effIn = if (stNow.wiredHeadsetHasMic) AudioInputRoute.WIRED else AudioInputRoute.PHONE_MIC
-        } else if (effIn == AudioInputRoute.WIRED && !stNow.wiredHeadsetHasMic) {
+        val useBtA2dpDecoupled = btA2dpDecoupledFlag && effOut == AudioOutputRoute.BLUETOOTH && stNow.bluetoothHeadsetAvailable
+        if (useBtA2dpDecoupled) {
             effIn = AudioInputRoute.PHONE_MIC
-        }
-        // Enforce HFP duplex invariant: BT mic requires BT comm link.
-        if (effIn == AudioInputRoute.BLUETOOTH) {
-            effOut = AudioOutputRoute.BLUETOOTH
+        } else {
+            if (effIn == AudioInputRoute.BLUETOOTH && !stNow.bluetoothHeadsetAvailable) {
+                effIn = if (stNow.wiredHeadsetHasMic) AudioInputRoute.WIRED else AudioInputRoute.PHONE_MIC
+            } else if (effIn == AudioInputRoute.WIRED && !stNow.wiredHeadsetHasMic) {
+                effIn = AudioInputRoute.PHONE_MIC
+            }
+            // Enforce HFP duplex invariant: BT mic requires BT comm link.
+            if (effIn == AudioInputRoute.BLUETOOTH) {
+                effOut = AudioOutputRoute.BLUETOOTH
+            }
         }
 
         desiredOutputRoute = effOut
@@ -1861,11 +2265,24 @@ class VoiceSessionService : Service() {
             legacyScoTimeoutJob = null
             usingLegacyScoFallback = false
             runCatching {
-                // Always stay in MODE_IN_COMMUNICATION during a voice call so Android HAL hardware
-                // AcousticEchoCanceler and Bluetooth HFP/BLE communication routing work cleanly.
-                am.mode = AudioManager.MODE_IN_COMMUNICATION
+                if (useBtA2dpDecoupled) {
+                    // Bluetooth A2DP high-fidelity output + phone built-in mic decoupling (avoids low-bitrate HFP SCO).
+                    am.isBluetoothScoOn = false
+                    am.stopBluetoothSco()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        am.clearCommunicationDevice()
+                    }
+                    @Suppress("DEPRECATION")
+                    am.isSpeakerphoneOn = false
+                    am.mode = AudioManager.MODE_NORMAL
+                    btRouted = true
+                } else {
+                    // Always stay in MODE_IN_COMMUNICATION during a voice call so Android HAL hardware
+                    // AcousticEchoCanceler and Bluetooth HFP/BLE communication routing work cleanly.
+                    am.mode = AudioManager.MODE_IN_COMMUNICATION
+                }
 
-                if (effOut == AudioOutputRoute.BLUETOOTH) {
+                if (effOut == AudioOutputRoute.BLUETOOTH && !useBtA2dpDecoupled) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                         val btDev = findBluetoothCommDevice(am)
                         if (btDev != null) {
@@ -1973,7 +2390,8 @@ class VoiceSessionService : Service() {
         )
         updateState {
             it.copy(
-                bluetoothScoActive = btRouted,
+                bluetoothScoActive = btRouted && !useBtA2dpDecoupled,
+                bluetoothA2dpMode = useBtA2dpDecoupled,
                 speakerOn = (effOut == AudioOutputRoute.SPEAKER),
                 audioOutputRoute = effOut,
                 audioInputRoute = effIn,
@@ -2037,7 +2455,8 @@ class VoiceSessionService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             val outputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull().orEmpty()
             val btOut = outputs.firstOrNull {
-                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
                     (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && it.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
             }
             if (btOut != null) {
@@ -2565,12 +2984,28 @@ class VoiceSessionService : Service() {
                         continue
                     }
 
+                    if (pttHoldingFlag) {
+                        // PTT hold mode: suspend all EOU splitting until user releases hold.
+                        bufferStartedAtMs = 0L
+                        continue
+                    }
+
                     if (latestPartial.isNotBlank() && lastSpeechAtMs > 0L) {
-                        val baseSilence = VoiceModelPluginStore.getEouSilenceMs(this@VoiceSessionService)
+                        val freeThinking = freeThinkingModeFlag
+                        val baseSilence = if (freeThinking) {
+                            VoiceModelPluginStore.getFreeThinkingSilenceMs(this@VoiceSessionService)
+                        } else {
+                            VoiceModelPluginStore.getEouSilenceMs(this@VoiceSessionService)
+                        }
                         val pendingNow = _state.value.pendingDispatch
                         val hasPending = (pendingNow != null && (pendingNow.expiresAtMs <= 0L || now <= pendingNow.expiresAtMs)) ||
                             lastAssistantAskedToSend()
-                        val needSilence = VoiceTurnController.requiredSilenceBeforeBufferMs(baseSilence, latestPartial, hasPending)
+                        val needSilence = VoiceTurnController.requiredSilenceBeforeBufferMs(
+                            baseSilenceMs = baseSilence,
+                            partialText = latestPartial,
+                            hasPendingDispatch = hasPending,
+                            freeThinkingMode = freeThinking
+                        )
                         val needBuffer = VoiceTurnController.requiredCommitBufferMs(latestPartial, hasPending)
                         val silentFor = now - lastSpeechAtMs
                         if (silentFor >= needSilence && !micMutedFlag) {
@@ -2847,7 +3282,8 @@ class VoiceSessionService : Service() {
             }
             if (e.role == "system") {
                 val t = e.text
-                if (t.contains("✅") || t.contains("⚡") || t.contains("⚠") ||
+                if (t.startsWith("[已确认]") || t.startsWith("[只读直发]") ||
+                    t.startsWith("[已派发]") || t.startsWith("[警告]") ||
                     t.contains("取消") || t.contains("中止") ||
                     t.contains("派发未完成") || t.contains("请求失败")
                 ) {
@@ -2860,7 +3296,7 @@ class VoiceSessionService : Service() {
                     return false
                 }
                 val t = e.text.trim()
-                if (t.startsWith("📢") || t.contains("[已打断]")) {
+                if (t.startsWith("[播报]") || t.contains("[已打断]")) {
                     return false
                 }
                 if (e.timestampMs <= 0L || nowMs - e.timestampMs > 5 * 60 * 1000L || e.timestampMs > nowMs + 60_000L) {
@@ -2975,7 +3411,7 @@ class VoiceSessionService : Service() {
                     !it.isGreeting &&
                     !it.id.startsWith("greeting_") &&
                     it.text.isNotBlank() &&
-                    !it.text.trimStart().startsWith("📢")
+                    !it.text.trimStart().startsWith("[播报]")
             }
         val explicitSendByUser = (hasPriorAssistantContext && VoiceTurnController.hasExplicitVoiceSendCommand(text)) ||
             (askedToSend && VoiceTurnController.matchesNaturalVoiceDispatchConfirm(text))
@@ -3121,9 +3557,9 @@ class VoiceSessionService : Service() {
                     val desc = summary.ifBlank { if (reason == "user_confirmed") "已确认派发任务" else "只读查询指令" }
                     DiagLogStore.log("Voice", "auto_dispatched reason=$reason mode=$deliveryMode summary=$desc")
                     val label = if (reason == "user_confirmed") {
-                        "✅ 已确认直发（$modeTag）：$desc"
+                        "[已确认] 已确认直发（$modeTag）：$desc"
                     } else {
-                        "⚡ 免确认只读直发（$modeTag）：$desc"
+                        "[只读直发] 免确认只读直发（$modeTag）：$desc"
                     }
                     appendEntry("system", label)
                 }
@@ -3321,6 +3757,16 @@ class VoiceSessionService : Service() {
         lastVoiceActivityAtMs = System.currentTimeMillis()
         cancelRevokeCountdown()
         val draft = _state.value.pendingDispatch ?: return false
+        if (VoiceWave2Logic.isForbiddenResetCommand(draft.prompt)) {
+            updateState {
+                it.copy(
+                    pendingDispatch = null,
+                    revokeCountdownMs = 0L,
+                    statusHint = "安全策略禁止通过语音派发重置类指令（/clear、/reset、/new）"
+                )
+            }
+            return false
+        }
         if (!confirmingDispatchId.compareAndSet(null, draft.dispatchId)) return false
         updateState { it.copy(statusHint = "正在确认派发到 #${draft.targetShortCode}...") }
         val boundTag = io.qzz.ifly.agychat.HostTag(boundHostId, boundHostEpoch)
@@ -3344,7 +3790,7 @@ class VoiceSessionService : Service() {
                 } else {
                     "好的，已经发过去了。"
                 }
-                appendEntry("system", "✅ $msg")
+                appendEntry("system", "[已派发] $msg")
                 updateState {
                     it.copy(
                         pendingDispatch = null,
@@ -3357,7 +3803,7 @@ class VoiceSessionService : Service() {
             } catch (t: Throwable) {
                 if (hangingUp.get() || stopping.get()) return@launch
                 val err = t.message ?: "派发失败"
-                appendEntry("system", "⚠ 派发未完成：$err")
+                appendEntry("system", "[警告] 派发未完成：$err")
                 updateState {
                     it.copy(
                         pendingDispatch = null,
@@ -3521,14 +3967,14 @@ class VoiceSessionService : Service() {
             if (gen != ttsGeneration.get() || stopping.get()) {
                 return true
             }
-            // Always use USAGE_VOICE_COMMUNICATION during voice calls so Android HAL hardware AEC
-            // cancels playback echo from the microphone even on phone loudspeaker.
+            // Use USAGE_MEDIA in Bluetooth A2DP decoupled mode so audio routes cleanly through A2DP
+            // instead of silent/unrouted HFP voice-call stream; use USAGE_VOICE_COMMUNICATION otherwise for HAL AEC.
             val mp = MediaPlayer()
             localPlayer = mp
             mp.apply {
                 setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setUsage(currentPlaybackAudioUsage())
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )
@@ -3625,8 +4071,22 @@ class VoiceSessionService : Service() {
         try {
             if (gen != ttsGeneration.get() || stopping.get()) return
             vis = attachVisualizerLevelSampler(0)
+            val usage = currentPlaybackAudioUsage()
+            val stream = if (usage == AudioAttributes.USAGE_MEDIA) {
+                AudioManager.STREAM_MUSIC
+            } else {
+                AudioManager.STREAM_VOICE_CALL
+            }
+            runCatching {
+                engineTts.setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(usage)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+            }
             val params = Bundle().apply {
-                putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_VOICE_CALL)
+                putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, stream)
             }
             playbackStartedAtMs = System.currentTimeMillis()
             val rc = engineTts.speak(text, TextToSpeech.QUEUE_FLUSH, params, id)
@@ -4237,14 +4697,24 @@ class VoiceSessionService : Service() {
         }
     }
 
+    private fun currentPlaybackAudioUsage(): Int =
+        if (btA2dpDecoupledFlag && _state.value.bluetoothA2dpMode) {
+            AudioAttributes.USAGE_MEDIA
+        } else {
+            AudioAttributes.USAGE_VOICE_COMMUNICATION
+        }
+
     private fun requestTransientDuckAudioFocus() {
         val am = audioManager ?: return
+        val desiredUsage = currentPlaybackAudioUsage()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            if (focusRequest == null) {
+            if (focusRequest == null || focusRequestUsage != desiredUsage) {
+                focusRequest?.let { runCatching { am.abandonAudioFocusRequest(it) } }
+                focusRequestUsage = desiredUsage
                 focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
                     .setAudioAttributes(
                         AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                            .setUsage(desiredUsage)
                             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                             .build()
                     )
@@ -4253,11 +4723,16 @@ class VoiceSessionService : Service() {
             }
             focusRequest?.let { runCatching { am.requestAudioFocus(it) } }
         } else {
+            val stream = if (desiredUsage == AudioAttributes.USAGE_MEDIA) {
+                AudioManager.STREAM_MUSIC
+            } else {
+                AudioManager.STREAM_VOICE_CALL
+            }
             @Suppress("DEPRECATION")
             runCatching {
                 am.requestAudioFocus(
                     audioFocusListener,
-                    AudioManager.STREAM_VOICE_CALL,
+                    stream,
                     AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
                 )
             }
@@ -4294,6 +4769,12 @@ class VoiceSessionService : Service() {
         idleWatchdogJob = null
         identitySyncJob?.cancel()
         identitySyncJob = null
+        hotwordsRefreshJob?.cancel()
+        hotwordsRefreshJob = null
+        pttWatchdogJob?.cancel()
+        pttWatchdogJob = null
+        pttHoldingFlag = false
+        releaseMediaSession()
         stopVoicePushStream()
         synchronized(pushQueueLock) {
             announcedPushKeys.clear()
@@ -4427,6 +4908,7 @@ class VoiceSessionService : Service() {
 
     override fun onDestroy() {
         stopSessionAndSelf()
+        releaseMediaSession()
         ttsWorkerJob?.cancel()
         ttsChannel.close()
         runCatching { tts?.shutdown() }

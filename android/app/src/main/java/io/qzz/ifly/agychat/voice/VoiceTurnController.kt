@@ -108,9 +108,15 @@ object VoiceTurnController {
     /**
      * Returns true when the current partial utterance looks syntactically unfinished
      * (e.g., ends with a conjunction/filler or is an incomplete fragment), so we extend silence wait.
-     * Terminal punctuation from Zipformer-punct and common complete short replies do NOT incur penalty.
+     * Terminal punctuation from Zipformer-punct and common complete short replies do NOT incur penalty,
+     * EXCEPT in [freeThinkingMode] where a trailing period ('。') does NOT short-circuit the extension
+     * window so thoughtful pauses are never prematurely cut.
      */
-    fun looksIncomplete(rawText: String, hasPendingDispatch: Boolean = false): Boolean {
+    fun looksIncomplete(
+        rawText: String,
+        hasPendingDispatch: Boolean = false,
+        freeThinkingMode: Boolean = false
+    ): Boolean {
         val text = rawText.trim()
         if (text.isEmpty()) return true
         if (isFastVoiceCommand(text, hasPendingDispatch)) {
@@ -120,14 +126,18 @@ object VoiceTurnController {
         if (norm in COMPLETE_SHORT_REPLIES) return false
         val effectiveLen = text.count { !it.isWhitespace() && it !in "，。！？、,.!?;；" }
         if (effectiveLen < 2) return true
-        // Zipformer-punct explicitly emitted terminal punctuation -> utterance is complete.
+        // Zipformer-punct explicitly emitted terminal punctuation -> utterance is complete,
+        // unless freeThinkingMode is active and the trailing mark is a period ('。' / '.').
         val lastChar = text.last()
-        if (effectiveLen >= 3 && (lastChar == '。' || lastChar == '？' || lastChar == '！' || lastChar == '?' || lastChar == '!')) {
+        val isQuestionOrExclam = lastChar == '？' || lastChar == '！' || lastChar == '?' || lastChar == '!'
+        val isPeriod = lastChar == '。' || lastChar == '.'
+        if (effectiveLen >= 3 && (isQuestionOrExclam || (isPeriod && !freeThinkingMode))) {
             return false
         }
         if (effectiveLen < 3) return true
-        val lower = text.lowercase(Locale.US)
-        return INCOMPLETE_TAILS.any { lower.endsWith(it) }
+        val trimmedForTail = if (freeThinkingMode && isPeriod) text.trimEnd('。', '.') else text
+        val lower = trimmedForTail.lowercase(Locale.US)
+        return INCOMPLETE_TAILS.any { lower.endsWith(it) } || (freeThinkingMode && isPeriod)
     }
 
     /**
@@ -147,13 +157,22 @@ object VoiceTurnController {
     fun requiredSilenceBeforeBufferMs(
         baseSilenceMs: Long,
         partialText: String,
-        hasPendingDispatch: Boolean = false
+        hasPendingDispatch: Boolean = false,
+        freeThinkingMode: Boolean = false
     ): Long {
         if (isFastVoiceCommand(partialText, hasPendingDispatch)) {
             return FAST_COMMAND_SILENCE_MS
         }
-        val clamped = baseSilenceMs.coerceIn(550L, 4500L)
-        return if (looksIncomplete(partialText, hasPendingDispatch)) clamped + INCOMPLETE_EXTENSION_MS else clamped
+        val clamped = if (freeThinkingMode) {
+            VoiceWave2Logic.clampFreeThinkingSilenceMs(baseSilenceMs)
+        } else {
+            baseSilenceMs.coerceIn(550L, 4500L)
+        }
+        return if (looksIncomplete(partialText, hasPendingDispatch, freeThinkingMode)) {
+            clamped + INCOMPLETE_EXTENSION_MS
+        } else {
+            clamped
+        }
     }
 
     fun requiredCommitBufferMs(partialText: String, hasPendingDispatch: Boolean = false): Long =
