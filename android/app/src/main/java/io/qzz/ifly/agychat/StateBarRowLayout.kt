@@ -34,14 +34,20 @@ class StateBarRowLayout @JvmOverloads constructor(
                     if (child.visibility == GONE) continue
                     val lp = child.layoutParams as? MarginLayoutParams
                     if (lp is LayoutParams && lp.weight > 0f && lp.width == 0) continue
-                    val wSpec = MeasureSpec.makeMeasureSpec(availW, MeasureSpec.AT_MOST)
-                    val hSpec = if (hMode == MeasureSpec.UNSPECIFIED) {
-                        MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+                    val childW = lp?.width ?: LayoutParams.WRAP_CONTENT
+                    val wSpec = if (childW >= 0) {
+                        MeasureSpec.makeMeasureSpec(childW.coerceAtMost(availW), MeasureSpec.EXACTLY)
                     } else {
-                        getChildMeasureSpec(
+                        MeasureSpec.makeMeasureSpec(availW, MeasureSpec.AT_MOST)
+                    }
+                    val childH = lp?.height ?: LayoutParams.WRAP_CONTENT
+                    val hSpec = when {
+                        childH >= 0 -> MeasureSpec.makeMeasureSpec(childH, MeasureSpec.EXACTLY)
+                        hMode == MeasureSpec.UNSPECIFIED -> MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+                        else -> getChildMeasureSpec(
                             heightMeasureSpec,
                             paddingTop + paddingBottom + (lp?.topMargin ?: 0) + (lp?.bottomMargin ?: 0),
-                            lp?.height ?: LayoutParams.WRAP_CONTENT
+                            childH
                         )
                     }
                     child.measure(wSpec, hSpec)

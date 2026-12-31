@@ -8,7 +8,7 @@
     android:layout_marginEnd="12dp"
     android:layout_marginBottom="4dp">
 
-    <!-- Left-side action revealed on right-swipe ("✓ 完成" / "↩ 恢复") -->
+    <!-- Left-side action revealed on right-swipe ("✓ 完成" / "📌 置顶") -->
     <LinearLayout
         android:id="@+id/btnSwipeAction"
         android:layout_width="82dp"
@@ -41,7 +41,7 @@
             android:textStyle="bold" />
     </LinearLayout>
 
-    <!-- Foreground conversation card -->
+    <!-- Foreground conversation card (Plan A+: clean title row + unified flow chips + state bar + 2-line preview + pure meta) -->
     <LinearLayout
         android:id="@+id/cardContent"
         android:layout_width="match_parent"
@@ -52,27 +52,12 @@
         android:orientation="vertical"
         android:padding="12dp">
 
+        <!-- Row 1: Pure title row [Provider (+Desktop)] [Title (weight=1)] [Pin] [5-state pill] -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:gravity="center_vertical"
             android:orientation="horizontal">
-
-            <io.qzz.ifly.agychat.StatusDotView
-                android:id="@+id/viewDot"
-                android:layout_width="14dp"
-                android:layout_height="14dp"
-                android:layout_marginEnd="5dp" />
-
-            <TextView
-                android:id="@+id/tvPinIcon"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginEnd="3dp"
-                android:includeFontPadding="false"
-                android:text="📌"
-                android:textSize="13sp"
-                android:visibility="gone" />
 
             <ImageView
                 android:id="@+id/ivProviderIcon"
@@ -96,24 +81,6 @@
                 android:visibility="gone" />
 
             <TextView
-                android:id="@+id/tvRoleBadge"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginEnd="5dp"
-                android:clickable="true"
-                android:ellipsize="end"
-                android:focusable="true"
-                android:includeFontPadding="false"
-                android:maxLines="1"
-                android:maxWidth="88dp"
-                android:paddingStart="6dp"
-                android:paddingTop="2dp"
-                android:paddingEnd="6dp"
-                android:paddingBottom="2dp"
-                android:textSize="10.5sp"
-                android:visibility="gone" />
-
-            <TextView
                 android:id="@+id/tvTitle"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
@@ -125,22 +92,178 @@
                 android:textSize="15sp"
                 android:textStyle="bold" />
 
+            <TextView
+                android:id="@+id/tvPinIcon"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:contentDescription="已置顶"
+                android:includeFontPadding="false"
+                android:text="📌"
+                android:textSize="12.5sp"
+                android:visibility="gone" />
+
             <io.qzz.ifly.agychat.RunningOrbitBadgeView
                 android:id="@+id/tvBadge"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginStart="8dp"
+                android:layout_marginStart="6dp"
                 android:maxLines="1"
                 android:text="空闲"
                 android:textColor="@color/status_green_text"
                 android:textSize="11sp" />
         </LinearLayout>
 
+        <!-- Row 2: Unified flow-wrapping chip zone (visible only when >= 1 chip is visible; strict order: Role -> @Alias|#Code -> Timer -> Task -> Team) -->
+        <io.qzz.ifly.agychat.FlowChipLayout
+            android:id="@+id/flowCardChips"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:visibility="gone">
+
+            <!-- 1. Role chip (12-color Morandi palette + optional 🔒 write-guard) -->
+            <TextView
+                android:id="@+id/tvRoleBadge"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:clickable="true"
+                android:ellipsize="end"
+                android:focusable="true"
+                android:fontFeatureSettings="tnum"
+                android:gravity="center_vertical"
+                android:includeFontPadding="false"
+                android:maxLines="1"
+                android:minHeight="20dp"
+                android:paddingStart="7dp"
+                android:paddingTop="2dp"
+                android:paddingEnd="7dp"
+                android:paddingBottom="2dp"
+                android:textSize="10.5sp"
+                android:visibility="gone" />
+
+            <!-- 2. Compound "@alias | #code" chip (shown only when alias exists) -->
+            <io.qzz.ifly.agychat.StateBarRowLayout
+                android:id="@+id/llAliasChip"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_alias_chip"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center_vertical"
+                android:minHeight="20dp"
+                android:orientation="horizontal"
+                android:paddingStart="7dp"
+                android:paddingTop="2dp"
+                android:paddingEnd="7dp"
+                android:paddingBottom="2dp"
+                android:visibility="gone">
+
+                <TextView
+                    android:id="@+id/tvAliasText"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:ellipsize="end"
+                    android:fontFeatureSettings="tnum"
+                    android:importantForAccessibility="no"
+                    android:includeFontPadding="false"
+                    android:maxLines="1"
+                    android:textColor="@color/accent_blue_text"
+                    android:textSize="10.5sp"
+                    android:textStyle="bold" />
+
+                <View
+                    android:id="@+id/viewAliasDivider"
+                    android:layout_width="1dp"
+                    android:layout_height="10dp"
+                    android:layout_marginStart="5dp"
+                    android:layout_marginEnd="5dp"
+                    android:background="@color/divider_alias_chip"
+                    android:importantForAccessibility="no"
+                    android:visibility="gone" />
+
+                <TextView
+                    android:id="@+id/tvAliasShortCode"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:fontFamily="monospace"
+                    android:fontFeatureSettings="tnum"
+                    android:importantForAccessibility="no"
+                    android:includeFontPadding="false"
+                    android:maxLines="1"
+                    android:textColor="@color/text_muted"
+                    android:textSize="10sp"
+                    android:visibility="gone" />
+            </io.qzz.ifly.agychat.StateBarRowLayout>
+
+            <!-- 3a. Timer countdown chip (deduped against stateBar inline timer) -->
+            <TextView
+                android:id="@+id/tvTimerBadge"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:clickable="true"
+                android:ellipsize="end"
+                android:focusable="true"
+                android:fontFeatureSettings="tnum"
+                android:gravity="center_vertical"
+                android:includeFontPadding="false"
+                android:maxLines="1"
+                android:maxWidth="160dp"
+                android:minHeight="20dp"
+                android:paddingStart="7dp"
+                android:paddingTop="2dp"
+                android:paddingEnd="7dp"
+                android:paddingBottom="2dp"
+                android:textSize="10.5sp"
+                android:visibility="gone" />
+
+            <!-- 3b. Background build/task chip (deduped against stateBar inline task) -->
+            <TextView
+                android:id="@+id/tvTaskBadge"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:clickable="true"
+                android:ellipsize="end"
+                android:focusable="true"
+                android:fontFeatureSettings="tnum"
+                android:gravity="center_vertical"
+                android:includeFontPadding="false"
+                android:maxLines="1"
+                android:maxWidth="196dp"
+                android:minHeight="20dp"
+                android:paddingStart="7dp"
+                android:paddingTop="2dp"
+                android:paddingEnd="7dp"
+                android:paddingBottom="2dp"
+                android:textSize="10.5sp"
+                android:visibility="gone" />
+
+            <!-- 3c. Collaboration team chip -->
+            <TextView
+                android:id="@+id/tvTeamBadge"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:ellipsize="end"
+                android:fontFeatureSettings="tnum"
+                android:gravity="center_vertical"
+                android:includeFontPadding="false"
+                android:maxLines="1"
+                android:maxWidth="180dp"
+                android:minHeight="20dp"
+                android:paddingStart="7dp"
+                android:paddingTop="2dp"
+                android:paddingEnd="7dp"
+                android:paddingBottom="2dp"
+                android:textSize="10.5sp"
+                android:visibility="gone" />
+        </io.qzz.ifly.agychat.FlowChipLayout>
+
+        <!-- Row 3: State reason bar (needs_review / error / waiting + inline timer/task + dismiss button) -->
         <io.qzz.ifly.agychat.StateBarRowLayout
             android:id="@+id/llStateReasonBar"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="5dp"
+            android:layout_marginTop="6dp"
             android:background="@drawable/bg_state_bar_review"
             android:gravity="center_vertical"
             android:orientation="horizontal"
@@ -169,6 +292,7 @@
                 android:clickable="true"
                 android:ellipsize="end"
                 android:focusable="true"
+                android:fontFeatureSettings="tnum"
                 android:includeFontPadding="false"
                 android:maxLines="1"
                 android:maxWidth="120dp"
@@ -187,6 +311,7 @@
                 android:clickable="true"
                 android:ellipsize="end"
                 android:focusable="true"
+                android:fontFeatureSettings="tnum"
                 android:includeFontPadding="false"
                 android:maxLines="1"
                 android:maxWidth="145dp"
@@ -223,111 +348,29 @@
                 android:visibility="gone" />
         </io.qzz.ifly.agychat.StateBarRowLayout>
 
+        <!-- Row 4: 2-line message preview (including [草稿] prefix) -->
         <TextView
             android:id="@+id/tvPreview"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="5dp"
+            android:layout_marginTop="6dp"
             android:ellipsize="end"
             android:maxLines="2"
             android:text="最近消息预览..."
             android:textColor="@color/text_secondary"
             android:textSize="13sp" />
 
-        <LinearLayout
-            android:id="@+id/llCardChips"
+        <!-- Row 5: Pure bottom meta line: [#shortCode (only when no alias) · ] relativeTime · cwd -->
+        <TextView
+            android:id="@+id/tvMeta"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="5dp"
-            android:gravity="center_vertical"
-            android:orientation="horizontal"
-            android:visibility="gone">
-
-            <TextView
-                android:id="@+id/tvTaskBadge"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginEnd="6dp"
-                android:clickable="true"
-                android:ellipsize="end"
-                android:focusable="true"
-                android:includeFontPadding="false"
-                android:maxLines="1"
-                android:maxWidth="190dp"
-                android:paddingStart="6dp"
-                android:paddingTop="2dp"
-                android:paddingEnd="6dp"
-                android:paddingBottom="2dp"
-                android:textSize="10.5sp"
-                android:visibility="gone" />
-
-            <TextView
-                android:id="@+id/tvTimerBadge"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:clickable="true"
-                android:ellipsize="end"
-                android:focusable="true"
-                android:includeFontPadding="false"
-                android:maxLines="1"
-                android:maxWidth="150dp"
-                android:paddingStart="6dp"
-                android:paddingTop="2dp"
-                android:paddingEnd="6dp"
-                android:paddingBottom="2dp"
-                android:textSize="10.5sp"
-                android:visibility="gone" />
-        </LinearLayout>
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="5dp"
-            android:gravity="center_vertical"
-            android:orientation="horizontal">
-
-            <TextView
-                android:id="@+id/tvAliasBadge"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginEnd="6dp"
-                android:clickable="true"
-                android:ellipsize="end"
-                android:focusable="true"
-                android:includeFontPadding="false"
-                android:maxLines="1"
-                android:maxWidth="116dp"
-                android:paddingStart="6dp"
-                android:paddingTop="2dp"
-                android:paddingEnd="6dp"
-                android:paddingBottom="2dp"
-                android:textSize="10.5sp"
-                android:visibility="gone" />
-
-            <TextView
-                android:id="@+id/tvTeamBadge"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginEnd="6dp"
-                android:includeFontPadding="false"
-                android:maxLines="1"
-                android:paddingStart="6dp"
-                android:paddingTop="2dp"
-                android:paddingEnd="6dp"
-                android:paddingBottom="2dp"
-                android:textSize="10.5sp"
-                android:visibility="gone" />
-
-            <TextView
-                android:id="@+id/tvMeta"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:ellipsize="end"
-                android:maxLines="1"
-                android:text="PID 12345 · workspace"
-                android:textColor="@color/text_muted"
-                android:textSize="11sp" />
-        </LinearLayout>
+            android:layout_marginTop="6dp"
+            android:ellipsize="end"
+            android:fontFeatureSettings="tnum"
+            android:maxLines="1"
+            android:text="PID 12345 · workspace"
+            android:textColor="@color/text_muted"
+            android:textSize="11sp" />
     </LinearLayout>
 </io.qzz.ifly.agychat.SwipeRevealRowLayout>

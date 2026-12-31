@@ -60,6 +60,12 @@
     <color name="text_transport_boost">#34D399</color>
     <color name="ripple_transport_boost">#3334D399</color>
 
+    <!-- Session Card Compound Alias + ShortCode Pill -->
+    <color name="bg_alias_chip">#243B82F6</color>
+    <color name="border_alias_chip">#6660A5FA</color>
+    <color name="divider_alias_chip">#5960A5FA</color>
+    <color name="ripple_alias_chip">#3360A5FA</color>
+
     <!-- Chat Quote & Local Path Pill Palette -->
     <color name="bg_quote_preview">#253247</color>
     <color name="border_quote_preview">#334663</color>

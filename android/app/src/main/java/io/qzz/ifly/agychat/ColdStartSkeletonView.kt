@@ -328,15 +328,16 @@ class ColdStartSkeletonView @JvmOverloads constructor(
         canvas.drawPath(cardPath, cardFillPaint)
         canvas.drawPath(cardPath, cardStrokePaint)
 
-        // Row 1: status dot + title + right status badge (both active & history cards have these)
+        // Row 1: provider icon + title + right status badge (Plan A+: no redundant left status dot)
         val pad = 12f * dp
         val row1Y = top + pad + 2f * dp
         val titleH = 13.5f * dp
-        val dotR = 5.5f * dp
-        canvas.drawCircle(innerLeft + dotR, row1Y + titleH / 2f, dotR, shimmerPaint)
-        val titleLeft = innerLeft + dotR * 2f + 7f * dp
+        val iconSize = 13f * dp
+        barRect.set(innerLeft, row1Y + (titleH - iconSize) / 2f, innerLeft + iconSize, row1Y + (titleH + iconSize) / 2f)
+        canvas.drawRoundRect(barRect, 3.5f * dp, 3.5f * dp, shimmerPaint)
+        val titleLeft = innerLeft + iconSize + 6f * dp
 
-        val pillW = (if (spec.isHistory) 34f else 44f) * dp
+        val pillW = (if (spec.isHistory) 34f else 46f) * dp
         val pillH = 16f * dp
         val pillTop = row1Y - 1.2f * dp
         barRect.set(innerRight - pillW, pillTop, innerRight, pillTop + pillH)
@@ -357,7 +358,24 @@ class ColdStartSkeletonView @JvmOverloads constructor(
 
         var curY = row1Y + titleH + 6f * dp
 
-        // Optional state reason bar (e.g. "等待中 · 定时等待 [⏰ 02:06]")
+        // Row 2 (optional): unified FlowChipLayout placeholder below title row
+        if (spec.hasChipRow) {
+            val chipH = 18f * dp
+            if (curY + chipH <= middleLimitY) {
+                val chip1W = (54f * dp).coerceAtMost(innerW * 0.35f)
+                barRect.set(innerLeft, curY, innerLeft + chip1W, curY + chipH)
+                canvas.drawRoundRect(barRect, chipH / 2f, chipH / 2f, shimmerPaint)
+                val chip2Left = innerLeft + chip1W + 5f * dp
+                val chip2W = (76f * dp).coerceAtMost((innerRight - chip2Left).coerceAtLeast(0f))
+                if (chip2W >= 24f * dp) {
+                    barRect.set(chip2Left, curY, chip2Left + chip2W, curY + chipH)
+                    canvas.drawRoundRect(barRect, chipH / 2f, chipH / 2f, shimmerPaint)
+                }
+                curY += chipH + 6f * dp
+            }
+        }
+
+        // Row 3 (optional): state reason bar (e.g. "等待中 · 定时等待 [⏰ 02:06]")
         if (spec.hasStateBar) {
             val barH = 22f * dp
             if (curY + barH <= middleLimitY) {
@@ -369,7 +387,7 @@ class ColdStartSkeletonView @JvmOverloads constructor(
             }
         }
 
-        // Preview line 1 (and optional line 2)
+        // Row 4: Preview line 1 (and optional line 2)
         val previewH = 10.5f * dp
         val p1Frac = PREVIEW_FRACTIONS[cardIndex % PREVIEW_FRACTIONS.size]
         if (curY + previewH <= middleLimitY) {
@@ -382,34 +400,14 @@ class ColdStartSkeletonView @JvmOverloads constructor(
             val line2W = innerW * (0.48f + ((cardIndex + 1) % 3) * 0.14f).coerceAtMost(0.80f)
             barRect.set(innerLeft, curY, innerLeft + line2W, curY + previewH)
             canvas.drawRoundRect(barRect, 5f * dp, 5f * dp, shimmerPaint)
-            curY += previewH + 5f * dp
         }
 
-        // Optional fallback chip row (e.g. running rbuild / background timer)
-        if (spec.hasChipRow) {
-            val chipH = 15f * dp
-            if (curY + chipH <= middleLimitY) {
-                val chipW = (74f * dp).coerceAtMost(innerW * 0.45f)
-                barRect.set(innerLeft, curY, innerLeft + chipW, curY + chipH)
-                canvas.drawRoundRect(barRect, chipH / 2f, chipH / 2f, shimmerPaint)
-            }
-        }
-
-        // Bottom meta row (optional Team pill + meta text)
-        var metaLeft = innerLeft
-        if (spec.hasTeam) {
-            val teamW = 46f * dp
-            val teamH = 14f * dp
-            val teamTop = metaY - (teamH - metaH) / 2f
-            barRect.set(metaLeft, teamTop, metaLeft + teamW, teamTop + teamH)
-            canvas.drawRoundRect(barRect, teamH / 2f, teamH / 2f, shimmerPaint)
-            metaLeft += teamW + 6f * dp
-        }
-        val availMetaW = (innerRight - metaLeft).coerceAtLeast(0f)
+        // Row 5: Pure bottom meta row
+        val availMetaW = innerW.coerceAtLeast(0f)
         if (availMetaW > 1f) {
             val minMetaW = (28f * dp).coerceAtMost(availMetaW)
             val metaW = (availMetaW * spec.metaFrac).coerceIn(minMetaW, availMetaW)
-            barRect.set(metaLeft, metaY, metaLeft + metaW, metaY + metaH)
+            barRect.set(innerLeft, metaY, innerLeft + metaW, metaY + metaH)
             canvas.drawRoundRect(barRect, 4.5f * dp, 4.5f * dp, shimmerPaint)
         }
     }
@@ -450,25 +448,25 @@ class ColdStartSkeletonView @JvmOverloads constructor(
 
         val row1Y = top + 13f * dp
         val titleH = 13f * dp
-        var titleLeft = innerLeft
-        if (!isHistory) {
-            // Status dot placeholder
-            val dotR = 5.5f * dp
-            canvas.drawCircle(innerLeft + dotR, row1Y + titleH / 2f, dotR, shimmerPaint)
-            titleLeft = innerLeft + dotR * 2f + 7f * dp
+        val iconSize = 13f * dp
+        barRect.set(innerLeft, row1Y + (titleH - iconSize) / 2f, innerLeft + iconSize, row1Y + (titleH + iconSize) / 2f)
+        canvas.drawRoundRect(barRect, 3.5f * dp, 3.5f * dp, shimmerPaint)
+        val titleLeft = innerLeft + iconSize + 6f * dp
 
-            // Right status capsule placeholder
-            val pillW = 42f * dp
-            val pillH = 16f * dp
-            val pillTop = row1Y - 1.5f * dp
-            barRect.set(innerRight - pillW, pillTop, innerRight, pillTop + pillH)
-            canvas.drawRoundRect(barRect, pillH / 2f, pillH / 2f, shimmerPaint)
+        // Right status capsule placeholder
+        val pillW = (if (isHistory) 34f else 46f) * dp
+        val pillH = 16f * dp
+        val pillTop = row1Y - 1.5f * dp
+        barRect.set(innerRight - pillW, pillTop, innerRight, pillTop + pillH)
+        canvas.drawRoundRect(barRect, pillH / 2f, pillH / 2f, shimmerPaint)
+
+        val maxTitleW = (innerRight - titleLeft - pillW - 10f * dp).coerceAtLeast(0f)
+        if (maxTitleW > 1f) {
+            val minTitleW = (36f * dp).coerceAtMost(maxTitleW)
+            val titleW = (innerW * titleFrac).coerceIn(minTitleW, maxTitleW)
+            barRect.set(titleLeft, row1Y, titleLeft + titleW, row1Y + titleH)
+            canvas.drawRoundRect(barRect, 6f * dp, 6f * dp, shimmerPaint)
         }
-
-        val maxTitleW = (innerRight - titleLeft - (if (isHistory) 0f else 54f * dp)).coerceAtLeast(36f * dp)
-        val titleW = (innerW * titleFrac).coerceAtMost(maxTitleW)
-        barRect.set(titleLeft, row1Y, titleLeft + titleW, row1Y + titleH)
-        canvas.drawRoundRect(barRect, 6f * dp, 6f * dp, shimmerPaint)
 
         // Preview line
         val row2Y = row1Y + titleH + 10f * dp

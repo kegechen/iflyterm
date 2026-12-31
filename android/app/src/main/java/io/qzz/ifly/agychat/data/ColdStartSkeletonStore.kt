@@ -100,8 +100,8 @@ object ColdStartSkeletonStore {
                         isHistory = row.isHistory,
                         hasStateBar = !row.isHistory && row.hasStateBar,
                         previewLines = row.previewLines.coerceIn(1, 2),
-                        hasChipRow = !row.isHistory && row.hasChipRow,
-                        hasTeam = !row.isHistory && row.hasTeam,
+                        hasChipRow = row.hasChipRow,
+                        hasTeam = false,
                         titleFrac = quantizeFrac(row.titleFrac, 0.25f, 0.85f),
                         metaFrac = quantizeFrac(row.metaFrac, 0.25f, 0.80f)
                     )

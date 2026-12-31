@@ -3,12 +3,14 @@ package io.qzz.ifly.agychat
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.text.Spannable
 import android.text.SpannableString
 import android.text.SpannableStringBuilder
@@ -19,9 +21,11 @@ import android.text.style.RelativeSizeSpan
 import android.text.style.StyleSpan
 import android.text.style.TypefaceSpan
 import android.text.style.URLSpan
+import android.view.View
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.ColorUtils
 import io.qzz.ifly.agychat.data.AgyTabSummary
 import io.qzz.ifly.agychat.data.AgyTaskSummary
 import io.qzz.ifly.agychat.data.AgyTimerSummary
@@ -439,25 +443,80 @@ object UiFormatHelper {
         return s to null
     }
 
-    /** Styles a compact clickable blue `@alias` pill matching the light/dark design spec. */
+    private fun createPillDrawable(
+        dp: Float,
+        fillColor: Int,
+        strokeColor: Int,
+        rippleColor: Int? = null
+    ): Drawable {
+        val content = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 999f * dp
+            setColor(fillColor)
+            setStroke((1f * dp).toInt().coerceAtLeast(1), strokeColor)
+        }
+        if (rippleColor == null) return content
+        val mask = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 999f * dp
+            setColor(Color.WHITE)
+        }
+        return RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask)
+    }
+
+    /** Styles a compact clickable blue `@alias` pill matching the light/dark WCAG AA spec. */
     fun applyAliasBadge(tv: TextView, alias: String) {
         val clean = alias.trim().trimStart('@', '#')
         if (clean.isEmpty()) return
         val ctx = tv.context
         val dp = ctx.resources.displayMetrics.density
-        val night = ThemeHelper.isNightMode(ctx)
-        val fg = Color.parseColor(if (night) "#60A5FA" else "#2563EB")
-        val fill = Color.parseColor(if (night) "#1E3A5F" else "#EFF6FF")
-        val stroke = if (night) Color.argb(140, 59, 130, 246) else Color.parseColor("#BFDBFE")
-        tv.background = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = 999f * dp
-            setColor(fill)
-            setStroke((1f * dp).toInt().coerceAtLeast(1), stroke)
-        }
+        val fg = ContextCompat.getColor(ctx, R.color.accent_blue_text)
+        val fill = ContextCompat.getColor(ctx, R.color.bg_alias_chip)
+        val stroke = ContextCompat.getColor(ctx, R.color.border_alias_chip)
+        val ripple = ContextCompat.getColor(ctx, R.color.ripple_alias_chip)
+        tv.background = createPillDrawable(dp, fill, stroke, ripple)
         tv.setTextColor(fg)
         tv.setTypeface(null, Typeface.BOLD)
+        tv.fontFeatureSettings = "tnum"
         tv.text = "@$clean"
+    }
+
+    /**
+     * Styles the Plan A+ compound `@alias | #code` chip inside a conversation card's FlowChipLayout.
+     * Shows bold `accent_blue_text` `@alias`, an optional 1dp vertical divider, and monospaced
+     * `text_muted` `#code` (hidden cleanly when [shortCode] is empty).
+     */
+    fun applyAliasCompoundChip(
+        container: View,
+        tvAlias: TextView,
+        divider: View,
+        tvShortCode: TextView,
+        alias: String,
+        shortCode: String
+    ) {
+        val cleanAlias = alias.trim().trimStart('@', '#')
+        if (cleanAlias.isEmpty()) return
+        val cleanCode = shortCode.trim()
+        val ctx = container.context
+        container.setBackgroundResource(R.drawable.bg_alias_chip)
+        tvAlias.setTextColor(ContextCompat.getColor(ctx, R.color.accent_blue_text))
+        tvAlias.setTypeface(null, Typeface.BOLD)
+        tvAlias.fontFeatureSettings = "tnum"
+        tvAlias.text = "@$cleanAlias"
+        if (cleanCode.isNotEmpty()) {
+            divider.visibility = View.VISIBLE
+            tvShortCode.visibility = View.VISIBLE
+            tvShortCode.setTextColor(ContextCompat.getColor(ctx, R.color.text_muted))
+            tvShortCode.typeface = Typeface.MONOSPACE
+            tvShortCode.fontFeatureSettings = "tnum"
+            tvShortCode.text = cleanCode
+            container.contentDescription = "会话别名 @$cleanAlias，短码 $cleanCode，点击编辑别名"
+        } else {
+            divider.visibility = View.GONE
+            tvShortCode.visibility = View.GONE
+            tvShortCode.text = ""
+            container.contentDescription = "会话别名 @$cleanAlias，点击编辑别名"
+        }
     }
 
     // Mirrors Web `markdown.js` ALIAS_MENTION_RE: highlights `@alias` while skipping emails and file/package paths.
@@ -686,15 +745,10 @@ object UiFormatHelper {
         val accent = teamAccentColor(ctx, team.colorIndex)
         val fillColor = Color.argb(if (night) 46 else 30, Color.red(accent), Color.green(accent), Color.blue(accent))
         val strokeColor = Color.argb(if (night) 120 else 95, Color.red(accent), Color.green(accent), Color.blue(accent))
-        val bg = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = 999f * dp
-            setColor(fillColor)
-            setStroke((1f * dp).toInt().coerceAtLeast(1), strokeColor)
-        }
-        tv.background = bg
+        tv.background = createPillDrawable(dp, fillColor, strokeColor)
         tv.setTextColor(accent)
         tv.setTypeface(null, Typeface.BOLD)
+        tv.fontFeatureSettings = "tnum"
         tv.text = labelOverride?.takeIf { it.isNotBlank() }
             ?: formatTeamCompactLabel(team, verbose = verbose, activeTabs = activeTabs)
     }
@@ -761,18 +815,14 @@ object UiFormatHelper {
         val primary = tasks.firstOrNull() ?: return
         val ctx = tv.context
         val dp = ctx.resources.displayMetrics.density
-        val night = ThemeHelper.isNightMode(ctx)
-        val accent = Color.parseColor(if (night) "#60A5FA" else "#2563EB")
-        val fillColor = Color.argb(if (night) 46 else 28, Color.red(accent), Color.green(accent), Color.blue(accent))
-        val strokeColor = Color.argb(if (night) 128 else 102, Color.red(accent), Color.green(accent), Color.blue(accent))
-        tv.background = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = 999f * dp
-            setColor(fillColor)
-            setStroke((1f * dp).toInt().coerceAtLeast(1), strokeColor)
-        }
+        val accent = ContextCompat.getColor(ctx, R.color.text_transport_boost)
+        val fillColor = ContextCompat.getColor(ctx, R.color.bg_transport_boost)
+        val strokeColor = ContextCompat.getColor(ctx, R.color.border_transport_boost)
+        val rippleColor = ContextCompat.getColor(ctx, R.color.ripple_transport_boost)
+        tv.background = createPillDrawable(dp, fillColor, strokeColor, rippleColor)
         tv.setTextColor(accent)
         tv.setTypeface(null, Typeface.BOLD)
+        tv.fontFeatureSettings = "tnum"
         val (icon, label) = taskKindIconAndLabel(primary.kind, primary.label)
         val elapsed = formatTaskElapsed(primary.startedAt)
         val cntSuffix = if (tasks.size > 1) " ×${tasks.size}" else ""
@@ -798,17 +848,15 @@ object UiFormatHelper {
         val ctx = tv.context
         val dp = ctx.resources.displayMetrics.density
         val night = ThemeHelper.isNightMode(ctx)
-        val accent = Color.parseColor(if (night) "#818CF8" else "#4F46E5")
-        val fillColor = Color.argb(if (night) 46 else 28, Color.red(accent), Color.green(accent), Color.blue(accent))
-        val strokeColor = Color.argb(if (night) 128 else 102, Color.red(accent), Color.green(accent), Color.blue(accent))
-        tv.background = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = 999f * dp
-            setColor(fillColor)
-            setStroke((1f * dp).toInt().coerceAtLeast(1), strokeColor)
-        }
+        val accent = Color.parseColor(if (night) "#A5B4FC" else "#4338CA")
+        val tintBase = ContextCompat.getColor(ctx, R.color.status_indigo)
+        val fillColor = Color.argb(if (night) 46 else 28, Color.red(tintBase), Color.green(tintBase), Color.blue(tintBase))
+        val strokeColor = Color.argb(if (night) 128 else 102, Color.red(tintBase), Color.green(tintBase), Color.blue(tintBase))
+        val rippleColor = ColorUtils.setAlphaComponent(accent, if (night) 52 else 36)
+        tv.background = createPillDrawable(dp, fillColor, strokeColor, rippleColor)
         tv.setTextColor(accent)
         tv.setTypeface(null, Typeface.BOLD)
+        tv.fontFeatureSettings = "tnum"
         val cd = formatTimerCountdown(primary)
         val cntSuffix = if (timers.size > 1) " ×${timers.size}" else ""
         tv.text = if (verbose) "⏰ $cd$cntSuffix ▾" else "⏰ $cd$cntSuffix"
@@ -913,22 +961,19 @@ object UiFormatHelper {
         return buildString {
             if (isGuard) append("🔒 ")
             append(base)
-            if (role.hasExtraConstraints) append(" •")
         }
     }
 
     fun applyRoleBadge(tv: TextView, role: SessionRoleSummary) {
         val ctx = tv.context
         val dp = ctx.resources.displayMetrics.density
+        val night = ThemeHelper.isNightMode(ctx)
         val resolved = resolveRoleColor(ctx, role.color)
-        tv.background = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = 999f * dp
-            setColor(resolved.bg)
-            setStroke((1f * dp).toInt().coerceAtLeast(1), resolved.border)
-        }
+        val ripple = ColorUtils.setAlphaComponent(resolved.fg, if (night) 52 else 36)
+        tv.background = createPillDrawable(dp, resolved.bg, resolved.border, ripple)
         tv.setTextColor(resolved.fg)
         tv.setTypeface(null, Typeface.BOLD)
+        tv.fontFeatureSettings = "tnum"
         tv.text = formatRoleBadgeLabel(role)
     }
 }

@@ -6201,11 +6201,8 @@ class ConversationListAdapter(
             val heightDp = (if (rawHeightDp.isFinite()) rawHeightDp else 96f).coerceIn(56f, 220f).roundToInt().toFloat()
             val hasStateBar = !isHistory && b.llStateReasonBar.visibility == View.VISIBLE
             val previewLines = b.tvPreview.lineCount.coerceIn(1, 2)
-            val hasChipRow = !isHistory && b.llCardChips.visibility == View.VISIBLE
-            val hasTeam = !isHistory && (
-                b.tvTeamBadge.visibility == View.VISIBLE ||
-                    b.tvAliasBadge.visibility == View.VISIBLE
-                )
+            val hasChipRow = b.flowCardChips.visibility == View.VISIBLE
+            val hasTeam = false
             val titleAvail = b.tvTitle.width
             val rawTitleFrac = if (titleAvail > 0) {
                 b.tvTitle.paint.measureText(b.tvTitle.text?.toString().orEmpty()) / titleAvail.toFloat()
@@ -6277,17 +6274,55 @@ class ConversationListAdapter(
 
         fun stopAnimations() {
             b.tvBadge.stopAnimation()
-            b.viewDot.stopAnimation()
             b.cardContent.animate().cancel()
             b.cardContent.alpha = 1f
             b.cardContent.scaleX = 1f
             b.cardContent.scaleY = 1f
             b.llStateReasonBar.animate().cancel()
             b.llStateReasonBar.alpha = 1f
-            b.tvAliasBadge.visibility = View.GONE
-            b.tvAliasBadge.setOnClickListener(null)
+            boundActiveTasks = emptyList()
+            boundActiveTimers = emptyList()
+            resetAllChipViews()
+        }
+
+        private fun resetAllChipViews() {
+            b.flowCardChips.visibility = View.GONE
             b.tvRoleBadge.visibility = View.GONE
+            b.tvRoleBadge.text = ""
+            b.tvRoleBadge.contentDescription = null
             b.tvRoleBadge.setOnClickListener(null)
+
+            b.llAliasChip.visibility = View.GONE
+            b.llAliasChip.contentDescription = null
+            b.llAliasChip.setOnClickListener(null)
+            b.tvAliasText.text = ""
+            b.viewAliasDivider.visibility = View.GONE
+            b.tvAliasShortCode.visibility = View.GONE
+            b.tvAliasShortCode.text = ""
+
+            b.tvTimerBadge.visibility = View.GONE
+            b.tvTimerBadge.text = ""
+            b.tvTimerBadge.contentDescription = null
+            b.tvTimerBadge.setOnClickListener(null)
+
+            b.tvTaskBadge.visibility = View.GONE
+            b.tvTaskBadge.text = ""
+            b.tvTaskBadge.contentDescription = null
+            b.tvTaskBadge.setOnClickListener(null)
+
+            b.tvTeamBadge.visibility = View.GONE
+            b.tvTeamBadge.text = ""
+            b.tvTeamBadge.contentDescription = null
+
+            b.tvStateTimerBadge.visibility = View.GONE
+            b.tvStateTimerBadge.text = ""
+            b.tvStateTimerBadge.contentDescription = null
+            b.tvStateTimerBadge.setOnClickListener(null)
+
+            b.tvStateTaskBadge.visibility = View.GONE
+            b.tvStateTaskBadge.text = ""
+            b.tvStateTaskBadge.contentDescription = null
+            b.tvStateTaskBadge.setOnClickListener(null)
         }
 
         fun flashAttentionHighlight(targetState: String) {
@@ -6342,15 +6377,6 @@ class ConversationListAdapter(
                 b.tvProviderSubTag.visibility = View.GONE
             }
             b.tvTitle.text = UiFormatHelper.cleanDisplayTitle(rawTitle)
-        }
-
-        private fun applyResponsiveRoleBadgeMaxWidth() {
-            val dm = b.root.resources.displayMetrics
-            val screenWidthDp = dm.widthPixels / dm.density
-            val hasCrowdedTopChips = b.tvPinIcon.visibility == View.VISIBLE &&
-                b.tvProviderSubTag.visibility == View.VISIBLE
-            val maxDp = if (screenWidthDp <= 380f || hasCrowdedTopChips) 64f else 88f
-            b.tvRoleBadge.maxWidth = (maxDp * dm.density).toInt()
         }
 
         private fun buildHighlightedSnippet(hit: AgySearchHit, query: String): CharSequence {
@@ -6446,50 +6472,12 @@ class ConversationListAdapter(
             val activeTimers = tab.activeTimers
             boundActiveTasks = activeTasks
             boundActiveTimers = activeTimers
-            val alias = tab.alias.trim()
-            if (alias.isNotEmpty()) {
-                b.tvAliasBadge.visibility = View.VISIBLE
-                UiFormatHelper.applyAliasBadge(b.tvAliasBadge, alias)
-                b.tvAliasBadge.setOnClickListener { onAliasClick() }
-            } else {
-                b.tvAliasBadge.visibility = View.GONE
-                b.tvAliasBadge.setOnClickListener(null)
-            }
+            val alias = tab.alias.trim().trimStart('@', '#')
             val role = tab.role
-            if (tab.hasAgy && role != null) {
-                b.tvRoleBadge.visibility = View.VISIBLE
-                applyResponsiveRoleBadgeMaxWidth()
-                UiFormatHelper.applyRoleBadge(b.tvRoleBadge, role)
-                b.tvRoleBadge.setOnClickListener { onRoleClick() }
-            } else {
-                b.tvRoleBadge.visibility = View.GONE
-                b.tvRoleBadge.setOnClickListener(null)
-            }
             val team = tab.team
-            if (team != null && team.memberCount >= 2) {
-                b.tvTeamBadge.visibility = View.VISIBLE
-                UiFormatHelper.applyTeamBadge(
-                    tv = b.tvTeamBadge,
-                    team = team,
-                    verbose = false,
-                    labelOverride = row.teamBadgeLabel.ifBlank { null }
-                )
-            } else {
-                b.tvTeamBadge.visibility = View.GONE
-            }
-            b.tvMeta.text = buildString {
-                if (shortCode.isNotEmpty()) append("$shortCode · ")
-                if (rel.isNotBlank()) append("$rel · ")
-                append(tab.cwd.ifBlank { "PID ${tab.wtPid}" })
-            }
             val ctx = b.root.context
             val isFiveState = SessionStateHelper.isFiveStateTab(tab.hasAgy, tab.runState)
             b.tvBadge.setSessionState(
-                runState = tab.runState,
-                hasAgy = tab.hasAgy,
-                isHistory = false
-            )
-            b.viewDot.setSessionState(
                 runState = tab.runState,
                 hasAgy = tab.hasAgy,
                 isHistory = false
@@ -6503,29 +6491,99 @@ class ConversationListAdapter(
                     tab.runState == SessionStateHelper.STATE_WAITING) &&
                 (reason.isNotEmpty() || canDismiss)
             // Place at most one inline badge right after the state reason (e.g. "等待中 · 定时等待 [⏰ 02:06]")
-            // when the state bar has no dismiss button, eliminating the redundant extra chip row.
+            // when the state bar has no dismiss button, avoiding duplicate display in FlowChipLayout.
             val inlineTimerInStateBar = showReasonBar && !canDismiss && activeTimers.isNotEmpty()
             val inlineTaskInStateBar = showReasonBar && !canDismiss && activeTasks.isNotEmpty() && !inlineTimerInStateBar
-            val showTaskInChipRow = activeTasks.isNotEmpty() && !inlineTaskInStateBar
-            val showTimerInChipRow = activeTimers.isNotEmpty() && !inlineTimerInStateBar
+            val showRoleChip = tab.hasAgy && role != null
+            val showAliasChip = alias.isNotEmpty()
+            val showTimerChip = activeTimers.isNotEmpty() && !inlineTimerInStateBar
+            val showTaskChip = activeTasks.isNotEmpty() && !inlineTaskInStateBar
+            val showTeamChip = team != null && team.memberCount >= 2
 
-            if (showTaskInChipRow) {
-                b.tvTaskBadge.visibility = View.VISIBLE
-                UiFormatHelper.applyTaskBadge(b.tvTaskBadge, activeTasks, verbose = false)
-                b.tvTaskBadge.setOnClickListener { onOpenTasks() }
+            // Unified FlowChipLayout (strict order: 1. Role -> 2. @Alias|#Code -> 3. Timer / Task / Team)
+            if (showRoleChip) {
+                b.tvRoleBadge.visibility = View.VISIBLE
+                UiFormatHelper.applyRoleBadge(b.tvRoleBadge, role!!)
+                b.tvRoleBadge.contentDescription = "会话角色 ${b.tvRoleBadge.text}，点击编辑角色"
+                b.tvRoleBadge.setOnClickListener { onRoleClick() }
             } else {
-                b.tvTaskBadge.visibility = View.GONE
-                b.tvTaskBadge.setOnClickListener(null)
+                b.tvRoleBadge.visibility = View.GONE
+                b.tvRoleBadge.text = ""
+                b.tvRoleBadge.contentDescription = null
+                b.tvRoleBadge.setOnClickListener(null)
             }
-            if (showTimerInChipRow) {
+
+            if (showAliasChip) {
+                b.llAliasChip.visibility = View.VISIBLE
+                UiFormatHelper.applyAliasCompoundChip(
+                    container = b.llAliasChip,
+                    tvAlias = b.tvAliasText,
+                    divider = b.viewAliasDivider,
+                    tvShortCode = b.tvAliasShortCode,
+                    alias = alias,
+                    shortCode = shortCode
+                )
+                b.llAliasChip.setOnClickListener { onAliasClick() }
+            } else {
+                b.llAliasChip.visibility = View.GONE
+                b.llAliasChip.contentDescription = null
+                b.llAliasChip.setOnClickListener(null)
+                b.tvAliasText.text = ""
+                b.viewAliasDivider.visibility = View.GONE
+                b.tvAliasShortCode.visibility = View.GONE
+                b.tvAliasShortCode.text = ""
+            }
+
+            if (showTimerChip) {
                 b.tvTimerBadge.visibility = View.VISIBLE
                 UiFormatHelper.applyTimerBadge(b.tvTimerBadge, activeTimers, verbose = false)
+                b.tvTimerBadge.contentDescription = "定时任务 ${b.tvTimerBadge.text}，点击查看"
                 b.tvTimerBadge.setOnClickListener { onOpenTimers() }
             } else {
                 b.tvTimerBadge.visibility = View.GONE
+                b.tvTimerBadge.text = ""
+                b.tvTimerBadge.contentDescription = null
                 b.tvTimerBadge.setOnClickListener(null)
             }
-            b.llCardChips.visibility = if (showTaskInChipRow || showTimerInChipRow) View.VISIBLE else View.GONE
+
+            if (showTaskChip) {
+                b.tvTaskBadge.visibility = View.VISIBLE
+                UiFormatHelper.applyTaskBadge(b.tvTaskBadge, activeTasks, verbose = false)
+                b.tvTaskBadge.contentDescription = "后台任务 ${b.tvTaskBadge.text}，点击查看"
+                b.tvTaskBadge.setOnClickListener { onOpenTasks() }
+            } else {
+                b.tvTaskBadge.visibility = View.GONE
+                b.tvTaskBadge.text = ""
+                b.tvTaskBadge.contentDescription = null
+                b.tvTaskBadge.setOnClickListener(null)
+            }
+
+            if (showTeamChip) {
+                b.tvTeamBadge.visibility = View.VISIBLE
+                UiFormatHelper.applyTeamBadge(
+                    tv = b.tvTeamBadge,
+                    team = team!!,
+                    verbose = false,
+                    labelOverride = row.teamBadgeLabel.ifBlank { null }
+                )
+                b.tvTeamBadge.contentDescription = "协同团队 ${b.tvTeamBadge.text}"
+            } else {
+                b.tvTeamBadge.visibility = View.GONE
+                b.tvTeamBadge.text = ""
+                b.tvTeamBadge.contentDescription = null
+            }
+
+            b.flowCardChips.visibility = if (
+                showRoleChip || showAliasChip || showTimerChip || showTaskChip || showTeamChip
+            ) View.VISIBLE else View.GONE
+
+            // Pure bottom meta: [#shortCode (only when no alias) · ] relativeTime · cwd
+            val showShortCodeInMeta = shortCode.isNotEmpty() && !showAliasChip
+            b.tvMeta.text = buildString {
+                if (showShortCodeInMeta) append("$shortCode · ")
+                if (rel.isNotBlank()) append("$rel · ")
+                append(tab.cwd.ifBlank { "PID ${tab.wtPid}" })
+            }
 
             if (showReasonBar) {
                 b.llStateReasonBar.visibility = View.VISIBLE
@@ -6540,17 +6598,23 @@ class ConversationListAdapter(
                 if (inlineTimerInStateBar) {
                     b.tvStateTimerBadge.visibility = View.VISIBLE
                     UiFormatHelper.applyTimerBadge(b.tvStateTimerBadge, activeTimers, verbose = false)
+                    b.tvStateTimerBadge.contentDescription = "定时任务 ${b.tvStateTimerBadge.text}，点击查看"
                     b.tvStateTimerBadge.setOnClickListener { onOpenTimers() }
                 } else {
                     b.tvStateTimerBadge.visibility = View.GONE
+                    b.tvStateTimerBadge.text = ""
+                    b.tvStateTimerBadge.contentDescription = null
                     b.tvStateTimerBadge.setOnClickListener(null)
                 }
                 if (inlineTaskInStateBar) {
                     b.tvStateTaskBadge.visibility = View.VISIBLE
                     UiFormatHelper.applyTaskBadge(b.tvStateTaskBadge, activeTasks, verbose = false)
+                    b.tvStateTaskBadge.contentDescription = "后台任务 ${b.tvStateTaskBadge.text}，点击查看"
                     b.tvStateTaskBadge.setOnClickListener { onOpenTasks() }
                 } else {
                     b.tvStateTaskBadge.visibility = View.GONE
+                    b.tvStateTaskBadge.text = ""
+                    b.tvStateTaskBadge.contentDescription = null
                     b.tvStateTaskBadge.setOnClickListener(null)
                 }
                 if (canDismiss) {
@@ -6568,8 +6632,12 @@ class ConversationListAdapter(
             } else {
                 b.llStateReasonBar.visibility = View.GONE
                 b.tvStateTimerBadge.visibility = View.GONE
+                b.tvStateTimerBadge.text = ""
+                b.tvStateTimerBadge.contentDescription = null
                 b.tvStateTimerBadge.setOnClickListener(null)
                 b.tvStateTaskBadge.visibility = View.GONE
+                b.tvStateTaskBadge.text = ""
+                b.tvStateTaskBadge.contentDescription = null
                 b.tvStateTaskBadge.setOnClickListener(null)
                 b.btnCardDismissState.visibility = View.GONE
                 b.btnCardDismissState.setOnClickListener(null)
@@ -6618,35 +6686,34 @@ class ConversationListAdapter(
             )
             boundActiveTasks = emptyList()
             boundActiveTimers = emptyList()
-            b.llCardChips.visibility = View.GONE
-            b.tvTaskBadge.visibility = View.GONE
-            b.tvTaskBadge.setOnClickListener(null)
-            b.tvTimerBadge.visibility = View.GONE
-            b.tvTimerBadge.setOnClickListener(null)
-            b.tvStateTimerBadge.visibility = View.GONE
-            b.tvStateTimerBadge.setOnClickListener(null)
-            b.tvStateTaskBadge.visibility = View.GONE
-            b.tvStateTaskBadge.setOnClickListener(null)
-            val alias = conv.alias.trim()
-            if (alias.isNotEmpty()) {
-                b.tvAliasBadge.visibility = View.VISIBLE
-                UiFormatHelper.applyAliasBadge(b.tvAliasBadge, alias)
-                b.tvAliasBadge.setOnClickListener { onAliasClick() }
-            } else {
-                b.tvAliasBadge.visibility = View.GONE
-                b.tvAliasBadge.setOnClickListener(null)
-            }
+            resetAllChipViews()
+
+            val shortCode = UiFormatHelper.shortSessionCode(conv.conversationId)
+            val alias = conv.alias.trim().trimStart('@', '#')
             val role = conv.role
-            if (role != null) {
+            val showRoleChip = role != null
+            val showAliasChip = alias.isNotEmpty()
+
+            if (showRoleChip) {
                 b.tvRoleBadge.visibility = View.VISIBLE
-                applyResponsiveRoleBadgeMaxWidth()
-                UiFormatHelper.applyRoleBadge(b.tvRoleBadge, role)
+                UiFormatHelper.applyRoleBadge(b.tvRoleBadge, role!!)
+                b.tvRoleBadge.contentDescription = "会话角色 ${b.tvRoleBadge.text}，点击编辑角色"
                 b.tvRoleBadge.setOnClickListener { onRoleClick() }
-            } else {
-                b.tvRoleBadge.visibility = View.GONE
-                b.tvRoleBadge.setOnClickListener(null)
             }
-            b.tvTeamBadge.visibility = View.GONE
+            if (showAliasChip) {
+                b.llAliasChip.visibility = View.VISIBLE
+                UiFormatHelper.applyAliasCompoundChip(
+                    container = b.llAliasChip,
+                    tvAlias = b.tvAliasText,
+                    divider = b.viewAliasDivider,
+                    tvShortCode = b.tvAliasShortCode,
+                    alias = alias,
+                    shortCode = shortCode
+                )
+                b.llAliasChip.setOnClickListener { onAliasClick() }
+            }
+            b.flowCardChips.visibility = if (showRoleChip || showAliasChip) View.VISIBLE else View.GONE
+
             if (row.searchHit != null && row.searchHit.snippet.isNotBlank()) {
                 b.tvPreview.text = buildHighlightedSnippet(row.searchHit, row.searchHighlightQuery)
             } else if (row.draftPreview.isNotEmpty()) {
@@ -6658,20 +6725,24 @@ class ConversationListAdapter(
                 b.tvPreview.text = conv.preview.ifBlank { "${conv.messageCount} 条记录" }
             }
             val rel = if (conv.lastActiveAt > 0L) formatRelativeTimeMs(conv.lastActiveAt) else formatRelativeTime(conv.updatedAt)
-            val shortCode = UiFormatHelper.shortSessionCode(conv.conversationId)
-            val codePrefix = if (shortCode.isNotEmpty()) "$shortCode · " else ""
-            b.tvMeta.text = "${codePrefix}${conv.messageCount} 条记录 · ${rel.ifBlank { conv.updatedAt.take(16).replace('T', ' ') }}"
+            val timeText = rel.ifBlank { conv.updatedAt.take(16).replace('T', ' ') }
+            val showShortCodeInMeta = shortCode.isNotEmpty() && !showAliasChip
+            b.tvMeta.text = buildString {
+                if (showShortCodeInMeta) append("$shortCode · ")
+                if (conv.cwd.isNotBlank()) {
+                    if (timeText.isNotBlank()) append("$timeText · ")
+                    append(conv.cwd)
+                } else {
+                    append("${conv.messageCount} 条记录")
+                    if (timeText.isNotBlank()) append(" · $timeText")
+                }
+            }
             b.llStateReasonBar.visibility = View.GONE
             b.btnCardDismissState.visibility = View.GONE
             b.btnCardDismissState.setOnClickListener(null)
             b.tvBadge.setSessionState(
                 runState = SessionStateHelper.STATE_IDLE,
                 label = "历史",
-                hasAgy = false,
-                isHistory = true
-            )
-            b.viewDot.setSessionState(
-                runState = SessionStateHelper.STATE_IDLE,
                 hasAgy = false,
                 isHistory = true
             )
