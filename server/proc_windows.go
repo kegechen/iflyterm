@@ -58,12 +58,42 @@ func queryProcessCommandLineNative(pid uint32) string {
 	return ""
 }
 
+// parseWindowsCommandLineArgv parses a raw Windows command line losslessly via shell32 CommandLineToArgvW.
+func parseWindowsCommandLineArgv(cmdLine string) ([]string, bool) {
+	s := strings.TrimSpace(cmdLine)
+	if s == "" {
+		return nil, true
+	}
+	ptr, err := windows.UTF16PtrFromString(s)
+	if err != nil {
+		return splitCmdLineTokens(s), true
+	}
+	var argc int32
+	argv, err := windows.CommandLineToArgv(ptr, &argc)
+	if err != nil || argv == nil || argc <= 0 {
+		return splitCmdLineTokens(s), true
+	}
+	defer windows.LocalFree(windows.Handle(unsafe.Pointer(argv)))
+	n := int(argc)
+	if n > len(argv) {
+		n = len(argv)
+	}
+	out := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		if argv[i] == nil {
+			continue
+		}
+		out = append(out, windows.UTF16PtrToString(&argv[i][0]))
+	}
+	return out, true
+}
+
 func queryProcessCommandArgsNative(pid uint32) ([]string, bool) {
 	cl := queryProcessCommandLineNative(pid)
 	if strings.TrimSpace(cl) == "" {
 		return nil, true
 	}
-	return splitCmdLineTokens(cl), true
+	return parseWindowsCommandLineArgv(cl)
 }
 
 func queryProcessNameNative(pid uint32) string {

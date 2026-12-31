@@ -30,14 +30,14 @@ const (
 )
 
 var (
-	hookConvIDCamelFallbackRe     = regexp.MustCompile(`"conversationId"\s*:\s*"([^"\\]+)"`)
-	hookConvIDFallbackRe          = regexp.MustCompile(`"conversation_id"\s*:\s*"([^"\\]+)"`)
-	hookSessionIDFallbackRe       = regexp.MustCompile(`"session_id"\s*:\s*"([^"\\]+)"`)
-	hookToolNameFallbackRe        = regexp.MustCompile(`"(?:tool_name|toolName)"\s*:\s*"([^"\\]+)"`)
-	hookTargetPathFallbackRe      = regexp.MustCompile(`"(?:TargetFile|target_file|file_path|filePath|Path|path|notebook_path|notebookPath|AbsolutePath|absolute_path)"\s*:\s*"((?:[^"\\]|\\.)+)"`)
-	hookAgentIDFallbackRe         = regexp.MustCompile(`"(?:agent_id|agentId)"\s*:\s*"([^"\\]+)"`)
-	hookTranscriptPathFallbackRe  = regexp.MustCompile(`"(?:transcript_path|transcriptPath)"\s*:\s*"((?:[^"\\]|\\.)+)"`)
-	hookCurrentPIDFn              = func() uint32 { return uint32(os.Getpid()) }
+	hookConvIDCamelFallbackRe    = regexp.MustCompile(`"conversationId"\s*:\s*"([^"\\]+)"`)
+	hookConvIDFallbackRe         = regexp.MustCompile(`"conversation_id"\s*:\s*"([^"\\]+)"`)
+	hookSessionIDFallbackRe      = regexp.MustCompile(`"session_id"\s*:\s*"([^"\\]+)"`)
+	hookToolNameFallbackRe       = regexp.MustCompile(`"(?:tool_name|toolName)"\s*:\s*"([^"\\]+)"`)
+	hookTargetPathFallbackRe     = regexp.MustCompile(`"(?:TargetFile|target_file|file_path|filePath|Path|path|notebook_path|notebookPath|AbsolutePath|absolute_path)"\s*:\s*"((?:[^"\\]|\\.)+)"`)
+	hookAgentIDFallbackRe        = regexp.MustCompile(`"(?:agent_id|agentId)"\s*:\s*"([^"\\]+)"`)
+	hookTranscriptPathFallbackRe = regexp.MustCompile(`"(?:transcript_path|transcriptPath)"\s*:\s*"((?:[^"\\]|\\.)+)"`)
+	hookCurrentPIDFn             = func() uint32 { return uint32(os.Getpid()) }
 )
 
 // runHookCLI installs, removes, or triggers Antigravity / Claude CLI lifecycle hooks.
@@ -246,14 +246,19 @@ func runHookNotify(args []string) int {
 		if raw, err := os.ReadFile(tokPath); err == nil {
 			hookTok = strings.TrimSpace(string(raw))
 		}
-		_ = postHookNotificationWithMeta(
+		hookCwd, hookLaunchCmd := extractHookSessionMeta(cliKind, convID, info)
+		_ = postHookNotificationPayload(
 			fmt.Sprintf("http://127.0.0.1:%d/api/agy/hook", notifyPort),
 			hookTok,
-			wtPID,
-			uint32(os.Getpid()),
-			convID,
-			event,
-			info.NotificationType,
+			hookNotifyPayload{
+				WTPID:            wtPID,
+				AgyPID:           uint32(os.Getpid()),
+				ConvID:           convID,
+				Event:            event,
+				NotificationType: info.NotificationType,
+				Cwd:              hookCwd,
+				LaunchCmd:        hookLaunchCmd,
+			},
 		)
 	}
 
@@ -1169,19 +1174,70 @@ func emitWorkspacePeerNoticeIfChanged(
 	}
 }
 
+type hookNotifyPayload struct {
+	WTPID            uint32
+	AgyPID           uint32
+	ConvID           string
+	Event            string
+	NotificationType string
+	Cwd              string
+	LaunchCmd        string
+}
+
+func extractHookSessionMeta(cliKind, convID string, info hookStdinInfo) (cwd, launchCmd string) {
+	if isSubagentHookInvocation(cliKind, convID, info) {
+		return "", ""
+	}
+	rawCwd := strings.TrimSpace(info.Cwd)
+	if rawCwd == "" {
+		rawCwd = strings.TrimSpace(info.WorkspacePath)
+	}
+	if rawCwd == "" {
+		if wd, err := os.Getwd(); err == nil {
+			rawCwd = wd
+		}
+	}
+	cwd = sanitizeStoredCwd(rawCwd)
+	if rawLC := strings.TrimSpace(os.Getenv("IFLYTERM_LAUNCH_CMD")); rawLC != "" && len(rawLC) <= maxHookLaunchCmdLen {
+		launchCmd = rawLC
+	}
+	return cwd, launchCmd
+}
+
 func postHookNotification(endpoint, hookTok string, wtPID, agyPID uint32, convID, event string) error {
-	return postHookNotificationWithMeta(endpoint, hookTok, wtPID, agyPID, convID, event, "")
+	return postHookNotificationPayload(endpoint, hookTok, hookNotifyPayload{
+		WTPID:  wtPID,
+		AgyPID: agyPID,
+		ConvID: convID,
+		Event:  event,
+	})
 }
 
 func postHookNotificationWithMeta(endpoint, hookTok string, wtPID, agyPID uint32, convID, event, notificationType string) error {
+	return postHookNotificationPayload(endpoint, hookTok, hookNotifyPayload{
+		WTPID:            wtPID,
+		AgyPID:           agyPID,
+		ConvID:           convID,
+		Event:            event,
+		NotificationType: notificationType,
+	})
+}
+
+func postHookNotificationPayload(endpoint, hookTok string, p hookNotifyPayload) error {
 	payload := map[string]any{
-		"wt_pid":          wtPID,
-		"agy_pid":         agyPID,
-		"conversation_id": convID,
-		"event":           event,
+		"wt_pid":          p.WTPID,
+		"agy_pid":         p.AgyPID,
+		"conversation_id": p.ConvID,
+		"event":           p.Event,
 	}
-	if nt := strings.TrimSpace(notificationType); nt != "" {
+	if nt := strings.TrimSpace(p.NotificationType); nt != "" {
 		payload["notification_type"] = nt
+	}
+	if cwd := sanitizeStoredCwd(p.Cwd); cwd != "" {
+		payload["cwd"] = cwd
+	}
+	if lc := strings.TrimSpace(p.LaunchCmd); lc != "" && len(lc) <= maxHookLaunchCmdLen {
+		payload["launch_cmd"] = lc
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {

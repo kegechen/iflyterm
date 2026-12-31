@@ -95,6 +95,7 @@ type AgyTabSummary struct {
 	ActiveTasks    []AgyTaskSummary    `json:"active_tasks,omitempty"`
 	DraftText      string              `json:"draft_text,omitempty"`
 	DraftUpdatedAt int64               `json:"draft_updated_at,omitempty"`
+	ResumeMetaView
 }
 
 // AgyConversationSummary describes a conversation found across Agy / Claude / Codex / pi.
@@ -119,6 +120,7 @@ type AgyConversationSummary struct {
 	ActiveTasks    []AgyTaskSummary    `json:"active_tasks,omitempty"`
 	DraftText      string              `json:"draft_text,omitempty"`
 	DraftUpdatedAt int64               `json:"draft_updated_at,omitempty"`
+	ResumeMetaView
 }
 
 type agyBinding struct {
@@ -174,6 +176,7 @@ type agyManager struct {
 	drafts             *agyDraftStore
 	roles              *agyRoleStore
 	aliases            *agyAliasStore
+	sessionMeta        *agySessionMetaStore
 	astudio            *astudioManager
 	retryExhaustedByWT map[uint32]bool
 	retrySyncAtByWT    map[uint32]time.Time
@@ -182,10 +185,10 @@ type agyManager struct {
 	liveAgentSeenPIDs  map[uint32]bool              // live session PIDs covered by liveAgentByWT
 	liveAgentAt        time.Time                    // timestamp of liveAgentByWT snapshot
 	liveTitleByWT      map[uint32]string            // wt_pid -> latest live OSC title
-	liveTitleAtByWT    map[uint32]time.Time      // wt_pid -> timestamp of liveTitleByWT entry
-	customTitles       map[string]string         // convID -> custom or auto-refreshed title
-	cmdCache           map[uint32]string         // agy_pid -> cmdline
-	cmdArgsCache       map[uint32]cachedProcArgs // agy_pid -> parsed argv + lossless flag
+	liveTitleAtByWT    map[uint32]time.Time         // wt_pid -> timestamp of liveTitleByWT entry
+	customTitles       map[string]string            // convID -> custom or auto-refreshed title
+	cmdCache           map[uint32]string            // agy_pid -> cmdline
+	cmdArgsCache       map[uint32]cachedProcArgs    // agy_pid -> parsed argv + lossless flag
 	cmdCacheAt         time.Time
 	lastFreshScanAt    map[uint32]time.Time
 	lastInputAt        map[uint32]time.Time
@@ -222,6 +225,7 @@ func newAgyManager() *agyManager {
 	m.titleGen = newTitleSummarizer()
 	m.roles = newAgyRoleStore("")
 	m.aliases = newAgyAliasStore("")
+	m.sessionMeta = newAgySessionMetaStore("")
 	m.loadBindings()
 	m.loadCustomTitles()
 	return m
@@ -1249,6 +1253,9 @@ func (m *agyManager) setBinding(b agyBinding) {
 	if m.aliases != nil {
 		m.aliases.MigratePIDToConv(b.ConversationID, b.WTPID)
 	}
+	if m.sessionMeta != nil {
+		m.sessionMeta.MigratePIDToConv(b.ConversationID, b.WTPID, b.Provider)
+	}
 	m.persistBindings()
 	m.notify()
 }
@@ -1310,6 +1317,9 @@ func (m *agyManager) bindIfStillCleared(wtPID uint32, expectedClearedAt time.Tim
 	if m.aliases != nil {
 		m.aliases.MigratePIDToConv(b.ConversationID, wtPID)
 	}
+	if m.sessionMeta != nil {
+		m.sessionMeta.MigratePIDToConv(b.ConversationID, wtPID, b.Provider)
+	}
 	m.persistBindings()
 	m.notify()
 	return true
@@ -1355,6 +1365,9 @@ func (m *agyManager) bindIfUnbound(wtPID uint32, b agyBinding) bool {
 	}
 	if m.aliases != nil {
 		m.aliases.MigratePIDToConv(b.ConversationID, wtPID)
+	}
+	if m.sessionMeta != nil {
+		m.sessionMeta.MigratePIDToConv(b.ConversationID, wtPID, b.Provider)
 	}
 	m.persistBindings()
 	m.notify()
@@ -1442,6 +1455,9 @@ func (m *agyManager) bindCmdlineIfAllowed(
 	}
 	if m.aliases != nil {
 		m.aliases.MigratePIDToConv(b.ConversationID, wtPID)
+	}
+	if m.sessionMeta != nil {
+		m.sessionMeta.MigratePIDToConv(b.ConversationID, wtPID, b.Provider)
 	}
 	m.persistBindings()
 	m.notify()
@@ -1613,6 +1629,9 @@ func (m *agyManager) resetTabForNewAgent(
 	}
 	if m.aliases != nil {
 		m.aliases.MoveOnClear(prevConvID, wtPID)
+	}
+	if m.sessionMeta != nil {
+		m.sessionMeta.ClearPIDLaunch(wtPID)
 	}
 	if onClear != nil {
 		onClear(wtPID)
@@ -1890,6 +1909,9 @@ func (m *agyManager) markTabCleared(wtPID uint32) {
 	if m.aliases != nil {
 		m.aliases.MoveOnClear(activePrevConv, wtPID)
 	}
+	if m.sessionMeta != nil && isValidConvID(activePrevConv) {
+		m.sessionMeta.CloneForClear(activePrevConv, wtPID, prov)
+	}
 	if onClear != nil {
 		onClear(wtPID)
 	}
@@ -1954,6 +1976,9 @@ func (m *agyManager) markTabClearedFromHistory(wtPID uint32, expectedConvID stri
 	}
 	if m.aliases != nil {
 		m.aliases.MoveOnClear(expectedConvID, wtPID)
+	}
+	if m.sessionMeta != nil {
+		m.sessionMeta.CloneForClear(expectedConvID, wtPID, prov)
 	}
 	if onClear != nil {
 		onClear(wtPID)
@@ -2363,6 +2388,10 @@ var (
 )
 
 func (m *agyManager) updateHookStateWithMeta(wtPID, agyPID uint32, convID, event, notificationType string) {
+	m.updateHookStateWithMetaFull(wtPID, agyPID, convID, event, notificationType, "", "")
+}
+
+func (m *agyManager) updateHookStateWithMetaFull(wtPID, agyPID uint32, convID, event, notificationType, hookCwd, hookLaunchCmd string) {
 	var agentPID uint32
 	if agyPID != 0 {
 		foundWT, foundAgent := resolveHookAncestorsFn(agyPID)
@@ -2592,6 +2621,7 @@ func (m *agyManager) updateHookStateWithMeta(wtPID, agyPID uint32, convID, event
 		if isSessionStart && sameSession && !prev.Cleared && isValidConvID(prev.ConversationID) && prev.ConversationID != convID {
 			inheritFromConv = prev.ConversationID
 		}
+		effectiveAgentPID := nb.AgentPID
 		m.bindingsByWT[wtPID] = nb
 		delete(m.lastFreshScanAt, wtPID)
 		m.mu.Unlock()
@@ -2610,6 +2640,47 @@ func (m *agyManager) updateHookStateWithMeta(wtPID, agyPID uint32, convID, event
 				m.aliases.MoveToConvIfUnset(inheritFromConv, convID, wtPID)
 			}
 			m.aliases.MigratePIDToConv(convID, wtPID)
+		}
+		if m.sessionMeta != nil {
+			if inheritFromConv != "" {
+				m.sessionMeta.CloneToConvIfUnset(inheritFromConv, convID, prov)
+			}
+			m.sessionMeta.MigratePIDToConv(convID, wtPID, prov)
+			nowMs := now.UnixMilli()
+			// P2-3: merge hookCwd + Launch (env or proc_tree) into a single atomic Upsert to reduce disk writes.
+			upd := SessionMetaUpdate{
+				Provider: prov,
+			}
+			if cleanCwd := sanitizeStoredCwd(hookCwd); cleanCwd != "" {
+				upd.Cwd = cleanCwd
+				upd.CwdSource = cwdSourceHook
+				upd.CwdUpdatedAt = nowMs
+			}
+			if rawLC := strings.TrimSpace(hookLaunchCmd); rawLC != "" && len(rawLC) <= maxHookLaunchCmdLen {
+				if envCmd, envArgs, ok := parseRawLaunchCommandForSource(prov, launchSourceEnv, rawLC); ok {
+					upd.LaunchCmd = envCmd
+					upd.LaunchArgs = envArgs
+					upd.LaunchSource = launchSourceEnv
+					upd.LaunchUpdatedAt = nowMs
+					upd.HasLaunch = true
+				}
+			}
+			if !upd.HasLaunch && effectiveAgentPID != 0 &&
+				!m.sessionMeta.HasLaunchAtOrAbove(convID, wtPID, launchSourceProcTree) &&
+				!m.sessionMeta.IsProcTreeNegCached(wtPID, effectiveAgentPID, nowMs) {
+				if ptCmd, ptArgs, ok := captureLaunchFromProcTree(effectiveAgentPID, wtPID, prov); ok {
+					upd.LaunchCmd = ptCmd
+					upd.LaunchArgs = ptArgs
+					upd.LaunchSource = launchSourceProcTree
+					upd.LaunchUpdatedAt = nowMs
+					upd.HasLaunch = true
+				} else {
+					m.sessionMeta.MarkProcTreeNegCached(wtPID, effectiveAgentPID, nowMs)
+				}
+			}
+			if upd.Cwd != "" || upd.HasLaunch {
+				m.sessionMeta.Upsert(convID, wtPID, upd)
+			}
 		}
 		m.persistBindings()
 		m.notify()
@@ -4024,7 +4095,7 @@ func minInt(a, b int) int {
 }
 
 func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string) ([]AgyTabSummary, []AgyConversationSummary) {
-	liveSessions := listLiveSessions()
+	liveSessions := listLiveSessionsFn()
 	m.syncAutoRetryStates(liveSessions)
 	m.mu.RLock()
 	preferredAgentByWT := make(map[uint32]uint32, len(m.bindingsByWT))
@@ -4044,13 +4115,21 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 	convModByID := make(map[string]time.Time, len(discovered))
 	convPathByID := make(map[string]string, len(discovered))
 	convInfoByID := make(map[string]os.FileInfo, len(discovered))
+	transcriptCwdByID := make(map[string]string, len(discovered))
 	for _, d := range discovered {
 		c := m.summarizeConversationMetaCached(d.ConvID, d.Info)
 		c.Provider = d.Provider
 		if d.Cwd != "" {
 			c.Cwd = d.Cwd
+			if !isAgyFamilyProvider(d.Provider) {
+				transcriptCwdByID[d.ConvID] = d.Cwd
+			}
 		} else if knownCwd := lookupSessionCwd(d.ConvID); knownCwd != "" {
 			c.Cwd = knownCwd
+		} else if m.sessionMeta != nil {
+			if rec, ok := m.sessionMeta.Get(d.ConvID, 0); ok && rec.Cwd != "" {
+				c.Cwd = rec.Cwd
+			}
 		}
 		convs = append(convs, c)
 		convModByID[d.ConvID] = d.Info.ModTime()
@@ -4841,6 +4920,57 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 		}
 		if len(aconvs) > 0 {
 			convs = append(convs, aconvs...)
+		}
+	}
+
+	if m.sessionMeta != nil {
+		nowMetaMs := time.Now().UnixMilli()
+		for i := range tabs {
+			if tabs[i].Provider == providerAStudio {
+				continue
+			}
+			if tabs[i].ConversationID != "" {
+				upd := SessionMetaUpdate{Provider: tabs[i].Provider}
+				if tabs[i].Cwd != "" {
+					upd.Cwd = tabs[i].Cwd
+					upd.CwdSource = cwdSourceTab
+					upd.CwdUpdatedAt = nowMetaMs
+				}
+				if tabs[i].AgyPID != 0 &&
+					!m.sessionMeta.HasLaunchAtOrAbove(tabs[i].ConversationID, tabs[i].WTPID, launchSourceProcTree) &&
+					!m.sessionMeta.IsProcTreeNegCached(tabs[i].WTPID, tabs[i].AgyPID, nowMetaMs) {
+					if ptCmd, ptArgs, ok := captureLaunchFromProcTree(tabs[i].AgyPID, tabs[i].WTPID, tabs[i].Provider); ok {
+						upd.LaunchCmd = ptCmd
+						upd.LaunchArgs = ptArgs
+						upd.LaunchSource = launchSourceProcTree
+						upd.LaunchUpdatedAt = nowMetaMs
+						upd.HasLaunch = true
+					} else {
+						m.sessionMeta.MarkProcTreeNegCached(tabs[i].WTPID, tabs[i].AgyPID, nowMetaMs)
+					}
+				}
+				if upd.Cwd != "" || upd.HasLaunch {
+					m.sessionMeta.Upsert(tabs[i].ConversationID, tabs[i].WTPID, upd)
+				}
+			}
+			tabs[i].ResumeMetaView = m.sessionMeta.BuildResumeMetaView(tabs[i].ConversationID, tabs[i].WTPID, tabs[i].Cwd, cwdSourceTab)
+		}
+		for i := range convs {
+			if convs[i].Provider == providerAStudio {
+				continue
+			}
+			if convs[i].Cwd == "" {
+				if rec, ok := m.sessionMeta.Get(convs[i].ConversationID, convs[i].BoundPID); ok && rec.Cwd != "" {
+					convs[i].Cwd = rec.Cwd
+				}
+			}
+			// P2-1: only pass genuine transcript CWD as cwdSourceTranscript so tab/api CWDs are never promoted.
+			trCwd := transcriptCwdByID[convs[i].ConversationID]
+			trSrc := ""
+			if trCwd != "" {
+				trSrc = cwdSourceTranscript
+			}
+			convs[i].ResumeMetaView = m.sessionMeta.BuildResumeMetaView(convs[i].ConversationID, convs[i].BoundPID, trCwd, trSrc)
 		}
 	}
 
@@ -6633,12 +6763,14 @@ func registerAgyChatRoutes(
 			ConversationID   string `json:"conversation_id"`
 			Event            string `json:"event"`
 			NotificationType string `json:"notification_type"`
+			Cwd              string `json:"cwd"`
+			LaunchCmd        string `json:"launch_cmd"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "invalid json", http.StatusBadRequest)
 			return
 		}
-		mgr.updateHookStateWithMeta(req.WTPID, req.AgyPID, req.ConversationID, req.Event, req.NotificationType)
+		mgr.updateHookStateWithMetaFull(req.WTPID, req.AgyPID, req.ConversationID, req.Event, req.NotificationType, req.Cwd, req.LaunchCmd)
 		w.WriteHeader(http.StatusNoContent)
 	})
 
@@ -6980,6 +7112,9 @@ func registerAgyChatRoutes(
 			for i := range tabs {
 				tabs[i].Alias = aliases.Get(tabs[i].ConversationID, tabs[i].WTPID)
 				tabs[i].Role = roles.GetSummary(tabs[i].ConversationID, tabs[i].WTPID)
+				if mgr.sessionMeta != nil {
+					tabs[i].ResumeMetaView = mgr.sessionMeta.BuildResumeMetaView(tabs[i].ConversationID, tabs[i].WTPID, tabs[i].Cwd, cwdSourceTab)
+				}
 			}
 			assignBlankTabMentionLabels(tabs)
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -7020,6 +7155,9 @@ func registerAgyChatRoutes(
 		pins.PruneDeadPIDs(livePIDs)
 		roles.PruneDeadPIDs(livePIDs)
 		aliases.PruneDeadPIDs(livePIDs)
+		if mgr.sessionMeta != nil {
+			mgr.sessionMeta.PruneDeadPIDs(livePIDs)
+		}
 		for i := range tabs {
 			d := drafts.Get(tabs[i].ConversationID, tabs[i].WTPID)
 			if d.Text != "" {
@@ -7162,6 +7300,9 @@ func registerAgyChatRoutes(
 			if sv.Reason != "" {
 				resp["state_reason"] = sv.Reason
 			}
+			if mgr.sessionMeta != nil {
+				applyResumeMetaToMap(resp, mgr.sessionMeta.BuildResumeMetaView("", boundPID, "", ""))
+			}
 			_ = json.NewEncoder(w).Encode(resp)
 			return
 		}
@@ -7205,6 +7346,9 @@ func registerAgyChatRoutes(
 				}
 				if sv.Reason != "" {
 					resp["state_reason"] = sv.Reason
+				}
+				if mgr.sessionMeta != nil {
+					applyResumeMetaToMap(resp, mgr.sessionMeta.BuildResumeMetaView(convID, boundPID, lookupSessionCwd(convID), cwdSourceTranscript))
 				}
 				_ = json.NewEncoder(w).Encode(resp)
 				return
@@ -7275,6 +7419,9 @@ func registerAgyChatRoutes(
 		}
 		if sv.Reason != "" {
 			resp["state_reason"] = sv.Reason
+		}
+		if mgr.sessionMeta != nil {
+			applyResumeMetaToMap(resp, mgr.sessionMeta.BuildResumeMetaView(convID, boundPID, lookupSessionCwd(convID), cwdSourceTranscript))
 		}
 		_ = json.NewEncoder(w).Encode(resp)
 	})
@@ -7660,10 +7807,46 @@ func registerAgyChatRoutes(
 			http.Error(w, "invalid json", http.StatusBadRequest)
 			return
 		}
+		reqCmdTrim := strings.TrimSpace(req.Command)
+		reqArgsTrim := strings.TrimSpace(req.Args)
+		if hasUnsafeRawExplicitInput(reqCmdTrim, reqArgsTrim) {
+			http.Error(w, "启动命令或参数包含不允许的控制字符或 Shell 元字符", http.StatusBadRequest)
+			return
+		}
 		launchCmd, lerr := buildAgyLaunchCommand(req.Command, req.Args, "")
 		if lerr != nil {
 			http.Error(w, lerr.Error(), http.StatusBadRequest)
 			return
+		}
+		// P1-5: Fail-closed pre-validation of explicit non-shell launch command BEFORE spawning a new tab.
+		isPlainShellTab := false
+		if reqCmdTrim != "" && reqArgsTrim == "" && !strings.ContainsAny(reqCmdTrim, " \t") {
+			switch stripExeSuffix(reqCmdTrim) {
+			case "pwsh", "powershell", "bash", "zsh", "sh", "fish":
+				isPlainShellTab = true
+			}
+		}
+		var (
+			newSafeCmd  string
+			newSafeArgs []string
+			newProv     string
+		)
+		if !isPlainShellTab {
+			cmdTok, argToks := splitCommandAndExtraArgs(reqCmdTrim, reqArgsTrim)
+			if cmdTok == "" {
+				cmdTok, argToks = splitCommandAndExtraArgs(launchCmd, "")
+			}
+			newProv = inferLaunchProvider(cmdTok)
+			if hasForbiddenCodexSubcommand(newProv, argToks) {
+				http.Error(w, "Codex 模式禁止非交互子命令", http.StatusBadRequest)
+				return
+			}
+			var serr error
+			newSafeCmd, newSafeArgs, serr = sanitizeAndValidateLaunchSpec(newProv, launchSourceAPI, cmdTok, argToks)
+			if serr != nil {
+				http.Error(w, serr.Error(), http.StatusBadRequest)
+				return
+			}
 		}
 		hasInitialAlias := strings.TrimSpace(req.Alias) != ""
 		var activeAliasOwnersSnapshot []aliasActiveOwner
@@ -7694,12 +7877,52 @@ func registerAgyChatRoutes(
 				return
 			}
 		}
-		info, err := spawnNewTab(req.Cwd)
+		info, err := spawnNewTabFn(req.Cwd)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		mgr.markTabFresh(info.PID, info.StartedAt, inferLaunchProvider(launchCmd))
+		launchProv := newProv
+		if launchProv == "" {
+			launchProv = inferLaunchProvider(launchCmd)
+		}
+		effectiveCmd := reqCmdTrim
+		if effectiveCmd == "" {
+			effectiveCmd = launchCmd
+		}
+		needLaunch := !isRedundantShellLaunch(effectiveCmd, req.Args, info.Shell)
+		if needLaunch && !isPlainShellTab {
+			formatted, ferr := formatSafeLaunchCommand(info.Shell, newSafeCmd, newSafeArgs)
+			if ferr != nil {
+				http.Error(w, ferr.Error(), http.StatusBadRequest)
+				return
+			}
+			launchCmd = formatted
+		}
+		mgr.markTabFresh(info.PID, info.StartedAt, launchProv)
+		if mgr.sessionMeta != nil {
+			nowMs := time.Now().UnixMilli()
+			upd := SessionMetaUpdate{Provider: launchProv}
+			effCwd := sanitizeTabCwd(req.Cwd)
+			if effCwd == "" {
+				effCwd = info.Cwd
+			}
+			if effCwd != "" {
+				upd.Cwd = effCwd
+				upd.CwdSource = cwdSourceAPI
+				upd.CwdUpdatedAt = nowMs
+			}
+			if needLaunch && !isPlainShellTab && newSafeCmd != "" {
+				upd.LaunchCmd = newSafeCmd
+				upd.LaunchArgs = stripSessionAndEphemeralArgs(launchProv, newSafeArgs)
+				upd.LaunchSource = launchSourceAPI
+				upd.LaunchUpdatedAt = nowMs
+				upd.HasLaunch = true
+			}
+			if upd.Cwd != "" || upd.HasLaunch {
+				mgr.sessionMeta.Upsert("", info.PID, upd)
+			}
+		}
 		initialAlias := ""
 		initialAliasTransferred := ""
 		if hasInitialAlias {
@@ -7720,12 +7943,8 @@ func registerAgyChatRoutes(
 		}
 		// Avoid spawning a redundant nested shell (e.g. running `pwsh` inside a fresh pwsh tab)
 		// and inject CLI launch commands asynchronously so the HTTP response returns immediately.
-		effectiveCmd := strings.TrimSpace(req.Command)
-		if effectiveCmd == "" {
-			effectiveCmd = launchCmd
-		}
-		if !isRedundantShellLaunch(effectiveCmd, req.Args, info.Shell) {
-			mgr.startLaunchCommandAsync(rootCtx, info.PID, launchCmd)
+		if needLaunch {
+			dispatchLaunchCommandFn(mgr, rootCtx, info.PID, launchCmd)
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
@@ -7759,10 +7978,14 @@ func registerAgyChatRoutes(
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
 		var req struct {
-			ConversationID string `json:"conversation_id"`
-			Cwd            string `json:"cwd"`
-			Command        string `json:"command"`
-			Args           string `json:"args"`
+			ConversationID  string `json:"conversation_id"`
+			Cwd             string `json:"cwd"`
+			Command         string `json:"command"`
+			Args            string `json:"args"`
+			FallbackCommand string `json:"fallback_command"`
+			FallbackArgs    string `json:"fallback_args"`
+			SaveAsDefault   bool   `json:"save_as_default"`
+			ClearDefault    bool   `json:"clear_default"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !isValidConvID(req.ConversationID) {
 			http.Error(w, "invalid conversation_id", http.StatusBadRequest)
@@ -7783,11 +8006,6 @@ func registerAgyChatRoutes(
 			})
 			return
 		}
-		launchCmd, lerr := buildAgyLaunchCommand(req.Command, req.Args, req.ConversationID)
-		if lerr != nil {
-			http.Error(w, lerr.Error(), http.StatusBadRequest)
-			return
-		}
 		prov, rawID := splitConvID(req.ConversationID)
 		effectiveConvID := req.ConversationID
 		effectiveProv := prov
@@ -7795,18 +8013,104 @@ func registerAgyChatRoutes(
 			effectiveConvID = rawID
 			effectiveProv = providerAgy
 		}
-		// If already bound to a live tab, return it before doing disk sync or cache invalidation.
+
+		wantClear := req.ClearDefault
+		wantSave := req.SaveAsDefault && !wantClear
+
+		// Resolve and validate launch spec & CWD purely in memory (zero disk mutation yet).
+		resolvedCmd, resolvedArgs, replaySrc, usedExplicitLaunch, lerr := resolveResumeLaunchSpec(
+			mgr.sessionMeta, effectiveConvID, effectiveProv,
+			req.Command, req.Args, req.FallbackCommand, req.FallbackArgs,
+			wantSave, wantClear,
+		)
+		if lerr != nil {
+			http.Error(w, lerr.Error(), http.StatusBadRequest)
+			return
+		}
+
+		spawnCwd, origCwd, cwdFallback := resolveResumeSpawnCwdWithMeta(mgr.sessionMeta, effectiveConvID, req.ConversationID, req.Cwd, wantClear)
+		explicitValidCwd := sanitizeTabCwd(req.Cwd)
+		nowMs := time.Now().UnixMilli()
+
+		persistResumeMeta := func(extraFallbackCwd string) bool {
+			if mgr.sessionMeta == nil {
+				return false
+			}
+			mutated := false
+			if wantClear {
+				if mgr.sessionMeta.ClearManualLock(effectiveConvID) {
+					mutated = true
+				}
+				return mutated
+			}
+			if wantSave {
+				lockCwd := explicitValidCwd
+				if lockCwd == "" {
+					lockCwd = spawnCwd
+				}
+				if lockCwd == "" {
+					lockCwd = sanitizeStoredCwd(extraFallbackCwd)
+				}
+				upd := SessionMetaUpdate{
+					Provider:        effectiveProv,
+					LaunchCmd:       resolvedCmd,
+					LaunchArgs:      resolvedArgs,
+					LaunchSource:    launchSourceManual,
+					LaunchUpdatedAt: nowMs,
+					HasLaunch:       true,
+				}
+				if lockCwd != "" {
+					upd.Cwd = lockCwd
+					upd.CwdSource = cwdSourceManual
+					upd.CwdUpdatedAt = nowMs
+				}
+				if mgr.sessionMeta.Upsert(effectiveConvID, 0, upd) {
+					mutated = true
+				}
+				return mutated
+			}
+			upd := SessionMetaUpdate{Provider: effectiveProv}
+			if explicitValidCwd != "" {
+				upd.Cwd = explicitValidCwd
+				upd.CwdSource = cwdSourceAPI
+				upd.CwdUpdatedAt = nowMs
+			}
+			if usedExplicitLaunch {
+				upd.LaunchCmd = resolvedCmd
+				upd.LaunchArgs = resolvedArgs
+				upd.LaunchSource = launchSourceAPI
+				upd.LaunchUpdatedAt = nowMs
+				upd.HasLaunch = true
+			}
+			if upd.Cwd != "" || upd.HasLaunch {
+				if mgr.sessionMeta.Upsert(effectiveConvID, 0, upd) {
+					mutated = true
+				}
+			}
+			return mutated
+		}
+
+		// If already bound to a live tab (reused: true), apply clear_default / save_as_default first (P1-4),
+		// then return the latest resume_* fields.
 		tabs, _ := mgr.listConversationsAndTabs(getCachedTitle)
 		for _, t := range tabs {
 			if (t.ConversationID == effectiveConvID || t.ConversationID == req.ConversationID) && t.HasAgy {
-				w.Header().Set("Content-Type", "application/json; charset=utf-8")
-				_ = json.NewEncoder(w).Encode(map[string]any{
+				if persistResumeMeta(t.Cwd) || wantClear {
+					mgr.notify()
+				}
+				resp := map[string]any{
 					"ok":              true,
 					"wt_pid":          t.WTPID,
 					"conversation_id": t.ConversationID,
 					"cwd":             t.Cwd,
 					"reused":          true,
-				})
+				}
+				if mgr.sessionMeta != nil {
+					applyResumeMetaToMap(resp, mgr.sessionMeta.BuildResumeMetaView(t.ConversationID, t.WTPID, t.Cwd, cwdSourceTab))
+				}
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-store")
+				_ = json.NewEncoder(w).Encode(resp)
 				return
 			}
 		}
@@ -7818,15 +8122,18 @@ func registerAgyChatRoutes(
 			invalidateDiscoverCache()
 		}
 
-		spawnCwd, origCwd, cwdFallback := resolveResumeSpawnCwd(effectiveConvID, req.Cwd)
-		if spawnCwd == "" && origCwd == "" && effectiveConvID != req.ConversationID {
-			spawnCwd, origCwd, cwdFallback = resolveResumeSpawnCwd(req.ConversationID, req.Cwd)
-		}
-		info, err := spawnNewTab(spawnCwd)
+		info, err := spawnNewTabFn(spawnCwd)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		launchCmd, ferr := buildSafeResumeCommand(info.Shell, effectiveProv, rawID, replaySrc, resolvedCmd, resolvedArgs)
+		if ferr != nil {
+			http.Error(w, ferr.Error(), http.StatusBadRequest)
+			return
+		}
+		// P1-3: Persist sessionMeta ONLY after buildSafeResumeCommand succeeds so failed spawns/validations never leave stale locks.
+		persistResumeMeta(info.Cwd)
 		mgr.setBinding(agyBinding{
 			WTPID:            info.PID,
 			SessionStartedAt: info.StartedAt,
@@ -7835,7 +8142,7 @@ func registerAgyChatRoutes(
 			Source:           "manual",
 			UpdatedAt:        time.Now(),
 		})
-		mgr.startLaunchCommandAsync(rootCtx, info.PID, launchCmd)
+		dispatchLaunchCommandFn(mgr, rootCtx, info.PID, launchCmd)
 
 		resp := map[string]any{
 			"ok":              true,
@@ -7850,6 +8157,9 @@ func registerAgyChatRoutes(
 			if origCwd != "" {
 				resp["orig_cwd"] = origCwd
 			}
+		}
+		if mgr.sessionMeta != nil {
+			applyResumeMetaToMap(resp, mgr.sessionMeta.BuildResumeMetaView(effectiveConvID, info.PID, info.Cwd, cwdSourceTab))
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
@@ -8048,6 +8358,7 @@ func registerAgyChatRoutes(
 		var lastRoleSig string
 		var lastAlias string
 		var lastTeamSig string
+		var lastResumeMetaSig string
 		var sentInitial bool
 		var lastTotalCount int
 
@@ -8058,12 +8369,13 @@ func registerAgyChatRoutes(
 			return p.PromptID + ":" + p.EchoState
 		}
 
-		sendEmptySnapshot := func(cid, prov string, bpid uint32, curDraft ServerSessionDraft, pendingAuth *PendingAuthPrompt, curAlias string, curRole *SessionRoleSummary, curTeam *SessionTeamInfo, sv sessionStateView) bool {
+		sendEmptySnapshot := func(cid, prov string, bpid uint32, curDraft ServerSessionDraft, pendingAuth *PendingAuthPrompt, curAlias string, curRole *SessionRoleSummary, curTeam *SessionTeamInfo, curResumeMeta ResumeMetaView, sv sessionStateView) bool {
 			qRev := queues.Revision()
 			dRev := mgr.dismissed.Revision()
 			authSig := authPromptSig(pendingAuth)
 			rSig := roleSummarySig(curRole)
 			tSig := teamInfoSig(curTeam)
+			rmSig := resumeMetaViewSig(curResumeMeta)
 			lastSig = ""
 			lastSentConvID = cid
 			lastSentEmpty = true
@@ -8079,6 +8391,7 @@ func registerAgyChatRoutes(
 			lastRoleSig = rSig
 			lastAlias = curAlias
 			lastTeamSig = tSig
+			lastResumeMetaSig = rmSig
 			lastTotalCount = 0
 			sentInitial = true
 			frame := map[string]any{
@@ -8107,6 +8420,7 @@ func registerAgyChatRoutes(
 			if sv.Reason != "" {
 				frame["state_reason"] = sv.Reason
 			}
+			applyResumeMetaToMap(frame, curResumeMeta)
 			payload, _ := json.Marshal(frame)
 			return ws.WriteFrame(wsOpText, payload) == nil
 		}
@@ -8125,15 +8439,28 @@ func registerAgyChatRoutes(
 			roleSig := roleSummarySig(curRole)
 			curTeam := mgr.computeTeamForSession(cid)
 			tSig := teamInfoSig(curTeam)
+			var curResumeMeta ResumeMetaView
+			if mgr.sessionMeta != nil {
+				fbCwd := ""
+				fbSrc := ""
+				if isValidConvID(cid) {
+					fbCwd = lookupSessionCwd(cid)
+					if fbCwd != "" {
+						fbSrc = cwdSourceTranscript
+					}
+				}
+				curResumeMeta = mgr.sessionMeta.BuildResumeMetaView(cid, bpid, fbCwd, fbSrc)
+			}
+			rmSig := resumeMetaViewSig(curResumeMeta)
 			pendingAuth := mgr.authPrompts.GetForWT(bpid)
 			authSig := authPromptSig(pendingAuth)
 			retryEx := mgr.isRetryExhausted(bpid)
-			draftChanged := curDraft.UpdatedAt != lastDraftAt || len(curDraft.Text) != lastDraftLen || authSig != lastAuthPromptSig || dRev != lastDismissRev || roleSig != lastRoleSig || curAlias != lastAlias || tSig != lastTeamSig
+			draftChanged := curDraft.UpdatedAt != lastDraftAt || len(curDraft.Text) != lastDraftLen || authSig != lastAuthPromptSig || dRev != lastDismissRev || roleSig != lastRoleSig || curAlias != lastAlias || tSig != lastTeamSig || rmSig != lastResumeMetaSig
 			if !isValidConvID(cid) {
 				liveTitle := mgr.liveTitle(bpid, getCachedTitle)
 				sv := mgr.resolveUnifiedSessionState("", bpid, stateIdle, "", 0, hookRun, hookReason, liveTitle, 0, 0, 0)
 				if force || !sentInitial || !lastSentEmpty || lastSentConvID != "" || bpid != lastSentBound || qRev != lastQueueRev || draftChanged || sv.State != lastSentRun || sv.Reason != lastSentReason {
-					return sendEmptySnapshot("", "", bpid, curDraft, pendingAuth, curAlias, curRole, nil, sv)
+					return sendEmptySnapshot("", "", bpid, curDraft, pendingAuth, curAlias, curRole, nil, curResumeMeta, sv)
 				}
 				return true
 			}
@@ -8232,7 +8559,7 @@ func registerAgyChatRoutes(
 				liveTitle := mgr.liveTitle(bpid, getCachedTitle)
 				sv := mgr.resolveUnifiedSessionState(cid, bpid, stateIdle, "", 0, hookRun, hookReason, liveTitle, 0, 0, 0)
 				if bpid != 0 && (force || !sentInitial || !lastSentEmpty || lastSentConvID != cid || bpid != lastSentBound || qRev != lastQueueRev || draftChanged || sv.State != lastSentRun || sv.Reason != lastSentReason) {
-					return sendEmptySnapshot(cid, prov, bpid, curDraft, pendingAuth, curAlias, curRole, curTeam, sv)
+					return sendEmptySnapshot(cid, prov, bpid, curDraft, pendingAuth, curAlias, curRole, curTeam, curResumeMeta, sv)
 				}
 				return true
 			}
@@ -8241,7 +8568,7 @@ func registerAgyChatRoutes(
 				liveTitle := mgr.liveTitle(bpid, getCachedTitle)
 				sv := mgr.resolveUnifiedSessionState(cid, bpid, stateIdle, "", 0, hookRun, hookReason, liveTitle, 0, 0, 0)
 				if bpid != 0 && os.IsNotExist(err) && (force || !sentInitial || !lastSentEmpty || lastSentConvID != cid || bpid != lastSentBound || qRev != lastQueueRev || draftChanged || sv.State != lastSentRun || sv.Reason != lastSentReason) {
-					return sendEmptySnapshot(cid, prov, bpid, curDraft, pendingAuth, curAlias, curRole, curTeam, sv)
+					return sendEmptySnapshot(cid, prov, bpid, curDraft, pendingAuth, curAlias, curRole, curTeam, curResumeMeta, sv)
 				}
 				return true
 			}
@@ -8272,7 +8599,7 @@ func registerAgyChatRoutes(
 			}
 			timerSig := activeTimersSig(activeTimers)
 			taskSig := activeTasksSig(activeTasks)
-			sig := fmt.Sprintf("%s:%d:%d:%d:%s:%s:%d:%d:%d:%d:%d:%d:%d:%s:%s:%t:%s:%s:%s:%s:%s:%s", cid, fi.Size(), fi.ModTime().UnixNano(), fullSigSize, titleHint, customTitle, qRev, dRev, curDraft.UpdatedAt, len(curDraft.Text), runningTasks, runningSubagents, waitingTimers, timerSig, taskSig, retryEx, authSig, hookRun, hookReason, roleSig, curAlias, tSig)
+			sig := fmt.Sprintf("%s:%d:%d:%d:%s:%s:%d:%d:%d:%d:%d:%d:%d:%s:%s:%t:%s:%s:%s:%s:%s:%s:%s", cid, fi.Size(), fi.ModTime().UnixNano(), fullSigSize, titleHint, customTitle, qRev, dRev, curDraft.UpdatedAt, len(curDraft.Text), runningTasks, runningSubagents, waitingTimers, timerSig, taskSig, retryEx, authSig, hookRun, hookReason, roleSig, curAlias, tSig, rmSig)
 			mayHaveTimedOut := (lastSentRun == stateRunning && time.Since(fi.ModTime()) > runningThinkingIdleCutoff) ||
 				((lastSentRun == stateNeedsReview || lastSentRun == stateError || lastSentRun == stateWaiting) && time.Since(fi.ModTime()) > richStateStaleCutoff)
 			if !force && !convSwitched && !mayHaveTimedOut && sig == lastSig && bpid == lastSentBound && (hookRun == "" || hookRun == lastSentRun) {
@@ -8320,7 +8647,7 @@ func registerAgyChatRoutes(
 			_, _ = h.Write(rawQueueStatus)
 			_, _ = h.Write(rawDraft)
 			sum := h.Sum(nil)
-			curHash := fmt.Sprintf("%s|%d|%s|%s|%d|%d|%s|%d|%d|%d|%s|%s|%s|%s|%s|%s|%x", cid, bpid, runState, sv.Reason, sv.Seq, len(parsed.items), chatTitle, runningTasks, runningSubagents, waitingTimers, timerSig, taskSig, authSig, roleSig, curAlias, tSig, sum)
+			curHash := fmt.Sprintf("%s|%d|%s|%s|%d|%d|%s|%d|%d|%d|%s|%s|%s|%s|%s|%s|%s|%x", cid, bpid, runState, sv.Reason, sv.Seq, len(parsed.items), chatTitle, runningTasks, runningSubagents, waitingTimers, timerSig, taskSig, authSig, roleSig, curAlias, tSig, rmSig, sum)
 			if !force && !convSwitched && sentInitial && curHash == lastTailHash && runState == lastSentRun && sv.Reason == lastSentReason && bpid == lastSentBound {
 				lastSig = sig
 				lastQueueRev = qRev
@@ -8331,6 +8658,7 @@ func registerAgyChatRoutes(
 				lastRoleSig = roleSig
 				lastAlias = curAlias
 				lastTeamSig = tSig
+				lastResumeMetaSig = rmSig
 				return true
 			}
 			lastSig = sig
@@ -8348,6 +8676,7 @@ func registerAgyChatRoutes(
 			lastRoleSig = roleSig
 			lastAlias = curAlias
 			lastTeamSig = tSig
+			lastResumeMetaSig = rmSig
 			lastTotalCount = len(parsed.items)
 			sentInitial = true
 
@@ -8381,6 +8710,7 @@ func registerAgyChatRoutes(
 			if sv.Reason != "" {
 				frame["state_reason"] = sv.Reason
 			}
+			applyResumeMetaToMap(frame, curResumeMeta)
 			payload, _ := json.Marshal(frame)
 			return ws.WriteFrame(wsOpText, payload) == nil
 		}
@@ -8416,7 +8746,14 @@ func registerAgyChatRoutes(
 	return mgr
 }
 
-var sendAgyPromptFn = sendAgyPrompt
+var (
+	sendAgyPromptFn         = sendAgyPrompt
+	spawnNewTabFn           = spawnNewTab
+	listLiveSessionsFn      = listLiveSessions
+	dispatchLaunchCommandFn = func(m *agyManager, ctx context.Context, wtPID uint32, launchCmd string) {
+		m.startLaunchCommandAsync(ctx, wtPID, launchCmd)
+	}
+)
 
 type dispatchPromptResult struct {
 	Delivered  bool

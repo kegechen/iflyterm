@@ -757,7 +757,7 @@ func classifyAgentFromCmd(procName, cmdLine string) string {
 	base := stripExeSuffix(procName)
 	lowerCmd := strings.ReplaceAll(strings.ToLower(cmdLine), "\\", "/")
 	switch base {
-	case "agy":
+	case "agy", "agx", "agxy":
 		return providerAgy
 	case "claude":
 		return providerClaude
@@ -789,14 +789,20 @@ func classifyAgentFromCmd(procName, cmdLine string) string {
 		return providerPi
 	}
 	if strings.Contains(lowerCmd, "/antigravity-cli/bin/") ||
-		strings.Contains(lowerCmd, "/bin/agy") {
+		strings.Contains(lowerCmd, "/bin/agy") ||
+		strings.Contains(lowerCmd, "/bin/agx") ||
+		strings.Contains(lowerCmd, "/bin/agxy") ||
+		strings.Contains(lowerCmd, "/agx.mjs") ||
+		strings.Contains(lowerCmd, "/agx.js") ||
+		strings.Contains(lowerCmd, "/agxy.") {
 		return providerAgy
 	}
 	return ""
 }
 
 // splitCmdLineTokens splits a Windows/POSIX command line into argument tokens while preserving
-// quoted paths and Windows backslashes (only escaping \" inside double quotes).
+// quoted paths and Windows CRT consecutive-backslash escaping before double quotes
+// (2n backslashes + " emits n backslashes and toggles quote; 2n+1 backslashes + " emits n backslashes + literal ").
 func splitCmdLineTokens(cmdLine string) []string {
 	var out []string
 	var cur strings.Builder
@@ -805,9 +811,28 @@ func splitCmdLineTokens(cmdLine string) []string {
 	for i := 0; i < len(cmdLine); i++ {
 		ch := cmdLine[i]
 		if quote != 0 {
-			if ch == '\\' && quote == '"' && i+1 < len(cmdLine) && cmdLine[i+1] == '"' {
-				cur.WriteByte('"')
-				i++
+			if ch == '\\' && quote == '"' {
+				j := i
+				for j < len(cmdLine) && cmdLine[j] == '\\' {
+					j++
+				}
+				bsCount := j - i
+				if j < len(cmdLine) && cmdLine[j] == '"' {
+					for k := 0; k < bsCount/2; k++ {
+						cur.WriteByte('\\')
+					}
+					if bsCount%2 == 1 {
+						cur.WriteByte('"')
+					} else {
+						quote = 0
+					}
+					i = j
+					continue
+				}
+				for k := 0; k < bsCount; k++ {
+					cur.WriteByte('\\')
+				}
+				i = j - 1
 				continue
 			}
 			if ch == quote {
@@ -815,6 +840,32 @@ func splitCmdLineTokens(cmdLine string) []string {
 				continue
 			}
 			cur.WriteByte(ch)
+			continue
+		}
+		if ch == '\\' {
+			j := i
+			for j < len(cmdLine) && cmdLine[j] == '\\' {
+				j++
+			}
+			bsCount := j - i
+			if j < len(cmdLine) && cmdLine[j] == '"' {
+				for k := 0; k < bsCount/2; k++ {
+					cur.WriteByte('\\')
+				}
+				inTok = true
+				if bsCount%2 == 1 {
+					cur.WriteByte('"')
+				} else {
+					quote = '"'
+				}
+				i = j
+				continue
+			}
+			for k := 0; k < bsCount; k++ {
+				cur.WriteByte('\\')
+			}
+			inTok = true
+			i = j - 1
 			continue
 		}
 		switch ch {
@@ -1043,7 +1094,7 @@ func selectPrimaryAgentCandidate(cands []agentProcCandidate, preferredPID uint32
 
 func isDirectAgentBinary(procName string) bool {
 	switch stripExeSuffix(procName) {
-	case "agy", "claude", "codex", "pi":
+	case "agy", "agx", "agxy", "claude", "codex", "pi":
 		return true
 	}
 	return false
@@ -1051,7 +1102,7 @@ func isDirectAgentBinary(procName string) bool {
 
 func isAgentCandidateProc(procName string) bool {
 	switch stripExeSuffix(procName) {
-	case "agy", "claude", "codex", "pi",
+	case "agy", "agx", "agxy", "claude", "codex", "pi",
 		"node", "bun", "deno", "python", "python3":
 		return true
 	}
