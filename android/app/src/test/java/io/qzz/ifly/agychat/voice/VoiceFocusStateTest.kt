@@ -188,4 +188,18 @@ class VoiceFocusStateTest {
         )
         assertNull(stillNull)
     }
+
+    @Test
+    fun unknownBusyKindWithRunningEffectiveState_fallsBackToMainBusy() {
+        val state = VoiceFocusStateEvent(
+            wtPid = 1006L,
+            effectiveRunState = "running",
+            mainRunState = "",
+            busyKind = "future_unknown_kind"
+        )
+        assertEquals(VoiceFocusStateHelper.FocusStatusLevel.MAIN_BUSY, VoiceFocusStateHelper.resolveLevel(state))
+        val pres = VoiceFocusStateHelper.formatBadge("未来版本", 1006L, state)
+        assertEquals(VoiceFocusStateHelper.FocusStatusLevel.MAIN_BUSY, pres.level)
+        assertTrue(pres.text.contains("主会话处理中"))
+    }
 }

@@ -128,6 +128,7 @@ class MainActivity : AppCompatActivity() {
     private var activeRoleSheet: com.google.android.material.bottomsheet.BottomSheetDialog? = null
     private var activeAliasSheet: com.google.android.material.bottomsheet.BottomSheetDialog? = null
     private var isQrScanInFlight: Boolean = false
+    private val cachedWebSessionCounts = java.util.concurrent.ConcurrentHashMap<String, Int>()
     private var currentContentMode: HomeContentMode = HomeContentMode.SKELETON_LOADING
     private var skeletonFadeSeq: Long = 0L
     private var isSkeletonFadingOut: Boolean = false
@@ -258,11 +259,20 @@ class MainActivity : AppCompatActivity() {
             RelayAccountHelper.handleAuthorizeQrCode(this, authUserCode)
             return@registerForActivityResult
         }
+        // Support scanning a remote web QR login code (`iflyterm://web-login?...`) with zero-packet whitelist check.
+        if (WebLoginSheetHelper.handleScannedWebLoginQr(
+                activity = this,
+                rawQr = raw,
+                onRescan = { launchQrScanner() }
+            )
+        ) {
+            return@registerForActivityResult
+        }
         val parsed = AgyChatApp.instance.parsePairUri(raw)
         if (parsed == null) {
             Toast.makeText(
                 this,
-                "未识别到有效的 iFlyTerm 配对或授权二维码（请在电脑运行 iflyterm pair --relay）",
+                "未识别到有效的 iFlyTerm 配对、授权或网页登录二维码（请在电脑运行 iflyterm pair --relay）",
                 Toast.LENGTH_LONG
             ).show()
             return@registerForActivityResult
@@ -274,7 +284,7 @@ class MainActivity : AppCompatActivity() {
         val opts = ScanOptions().apply {
             setCaptureActivity(QrScanActivity::class.java)
             setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-            setPrompt("对准电脑终端显示的配对二维码")
+            setPrompt("对准电脑终端配对码或网页登录二维码")
             setBeepEnabled(false)
             setOrientationLocked(true)
             setBarcodeImageEnabled(false)
@@ -592,6 +602,18 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
             )
+            if (active.mode == ConnectionMode.RELAY && active.hasRelayConfigured()) {
+                val cachedWebCount = cachedWebSessionCounts[active.id]
+                hostItems.add(
+                    GlobalMoreSheetHelper.MenuItem.Action(
+                        title = "已授权网页会话",
+                        value = if (cachedWebCount != null && cachedWebCount > 0) "$cachedWebCount 个活跃" else "管理",
+                        subtitle = "管理当前电脑的公网网页登录与一键下线"
+                    ) {
+                        openWebSessionsForHost(active)
+                    }
+                )
+            }
             hostItems.add(
                 GlobalMoreSheetHelper.MenuItem.Action(
                     title = "当前主机连接设置",
@@ -1529,7 +1551,7 @@ class MainActivity : AppCompatActivity() {
         val items = listOf(
             PopItem(R.drawable.ic_chat_new, "新建对话") { showNewChatDialog() },
             PopItem(R.drawable.ic_terminal, "打开实时终端") { openRawTerminal() },
-            PopItem(R.drawable.ic_qr_scan, "扫码添加/批准主机") { launchQrScanner() },
+            PopItem(R.drawable.ic_qr_scan, "扫一扫（配对 / 网页登录）") { launchQrScanner() },
             PopItem(R.drawable.ic_host_pc, "官方中转名额管理") { RelayAccountHelper.showRelayQuotaManagementDialog(this) }
         )
 
@@ -4221,6 +4243,56 @@ class MainActivity : AppCompatActivity() {
                 }
                 infoCol.addView(tvName)
                 infoCol.addView(tvSub)
+                if (h.mode == ConnectionMode.RELAY && h.hasRelayConfigured()) {
+                    val webCount = cachedWebSessionCounts[h.id] ?: 0
+                    val hasActiveWeb = webCount > 0
+                    val pillText = if (hasActiveWeb) "网页 $webCount" else "网页会话"
+                    val pillFg = ContextCompat.getColor(
+                        this@MainActivity,
+                        if (hasActiveWeb) R.color.fed_blue_text else R.color.text_secondary
+                    )
+                    val pillBg = ContextCompat.getColor(
+                        this@MainActivity,
+                        if (hasActiveWeb) R.color.fed_blue_bg else R.color.bg_input
+                    )
+                    val pillBorder = ContextCompat.getColor(
+                        this@MainActivity,
+                        if (hasActiveWeb) R.color.fed_blue_border else R.color.border_subtle
+                    )
+                    val pillRipple = ContextCompat.getColor(this@MainActivity, R.color.fed_ripple_blue)
+                    val btnWebSessions = TextView(this@MainActivity).apply {
+                        text = pillText
+                        textSize = 11f
+                        setTypeface(typeface, if (hasActiveWeb) Typeface.BOLD else Typeface.NORMAL)
+                        setTextColor(pillFg)
+                        gravity = Gravity.CENTER
+                        minHeight = (44 * dp).toInt()
+                        isClickable = true
+                        isFocusable = true
+                        contentDescription = "管理 ${h.name} 的已授权网页会话"
+                        val visualBg = FedUiHelper.buildPillRippleDrawable(
+                            this@MainActivity,
+                            pillBg,
+                            pillBorder,
+                            pillRipple,
+                            cornerRadiusDp = 999f
+                        )
+                        val insetV = (7 * dp).toInt()
+                        background = android.graphics.drawable.InsetDrawable(visualBg, 0, insetV, 0, insetV)
+                        setPaddingRelative((10 * dp).toInt(), 0, (10 * dp).toInt(), 0)
+                        setOnClickListener {
+                            sheet.dismiss()
+                            openWebSessionsForHost(h)
+                        }
+                    }
+                    infoCol.addView(
+                        btnWebSessions,
+                        LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            (44 * dp).toInt()
+                        )
+                    )
+                }
                 if (upSt.kind == ServerUpgradeManager.StatusKind.WARNING_OUTDATED) {
                     infoCol.addView(TextView(this).apply {
                         text = "⚠ 服务端 ${upSt.currentVersion} · ${upSt.shortLabel}"
@@ -4298,6 +4370,7 @@ class MainActivity : AppCompatActivity() {
                     isFocusable = true
                     setOnClickListener {
                         RelayAccountHelper.confirmDeleteHostWithUnbind(this@MainActivity, h) {
+                            cachedWebSessionCounts.remove(h.id)
                             clearSkeletonBlueprint(h.id)
                             sheet.dismiss()
                             updateHostHeaderUi()
@@ -5449,6 +5522,20 @@ class MainActivity : AppCompatActivity() {
     // Single-Host Editor / Add Host Sheet
     // =========================================================================
 
+    private fun openWebSessionsForHost(host: HostProfile) {
+        if (host.mode != ConnectionMode.RELAY || !host.hasRelayConfigured()) {
+            Toast.makeText(this, "仅公网加密中转（RELAY）主机支持公网网页会话管理", Toast.LENGTH_SHORT).show()
+            return
+        }
+        WebLoginSheetHelper.showWebSessionsSheet(
+            activity = this,
+            host = host,
+            onSessionsChanged = { count ->
+                cachedWebSessionCounts[host.id] = count
+            }
+        )
+    }
+
     private fun showHostEditorSheet(editingHost: HostProfile?) {
         val app = AgyChatApp.instance
         val isEditingCurrent = editingHost != null && editingHost.id == app.getActiveHostId()
@@ -5494,6 +5581,65 @@ class MainActivity : AppCompatActivity() {
                 setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
             }
             box.addView(tvState)
+        }
+
+        if (editingHost != null && editingHost.mode == ConnectionMode.RELAY && editingHost.hasRelayConfigured()) {
+            val cachedWebCount = cachedWebSessionCounts[editingHost.id] ?: 0
+            val webSessionsCard = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = (52 * dp).toInt()
+                setBackgroundResource(R.drawable.bg_option_normal_ripple)
+                setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+                isClickable = true
+                isFocusable = true
+                contentDescription = "管理 ${editingHost.name} 的已授权网页会话"
+                setOnClickListener {
+                    sheet.dismiss()
+                    openWebSessionsForHost(editingHost)
+                }
+            }
+            webSessionsCard.addView(
+                ImageView(this).apply {
+                    setImageResource(R.drawable.ic_fed_shield)
+                    setColorFilter(ContextCompat.getColor(this@MainActivity, R.color.accent_blue_text))
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                },
+                LinearLayout.LayoutParams((18 * dp).toInt(), (18 * dp).toInt()).apply {
+                    marginEnd = (10 * dp).toInt()
+                }
+            )
+            val webInfoCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            webInfoCol.addView(TextView(this).apply {
+                text = "管理已授权网页会话"
+                textSize = 13.5f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
+            })
+            webInfoCol.addView(TextView(this).apply {
+                text = if (cachedWebCount > 0) {
+                    "当前已知 $cachedWebCount 个活跃网页会话 · 点击查看或下线"
+                } else {
+                    "查看该电脑的公网网页登录会话并支持一键下线"
+                }
+                textSize = 11.5f
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
+                setPadding(0, (2 * dp).toInt(), 0, 0)
+            })
+            webSessionsCard.addView(webInfoCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            webSessionsCard.addView(TextView(this).apply {
+                text = "管理 ›"
+                textSize = 12.5f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_blue_text))
+                setPadding((8 * dp).toInt(), 0, 0, 0)
+            })
+            box.addView(
+                webSessionsCard,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = if (isEditingCurrent && st != null) (10 * dp).toInt() else (2 * dp).toInt()
+                }
+            )
         }
 
         val quickRow = LinearLayout(this).apply {

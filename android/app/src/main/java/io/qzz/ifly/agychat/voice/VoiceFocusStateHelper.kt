@@ -86,6 +86,10 @@ object VoiceFocusStateHelper {
         if (busy == "waiting_timer" || state.waitingTimers > 0 || main == "waiting" || eff == "waiting") {
             return FocusStatusLevel.WAITING_TIMER
         }
+        // Fallback: unknown busy_kind with effective_run_state == "running" (aligned with Go computeVoiceBusyKind)
+        if (eff == "running") {
+            return FocusStatusLevel.MAIN_BUSY
+        }
         // Tier 6: idle
         return FocusStatusLevel.IDLE
     }

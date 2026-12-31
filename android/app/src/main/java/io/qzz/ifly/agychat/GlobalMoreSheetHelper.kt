@@ -177,6 +177,38 @@ object GlobalMoreSheetHelper {
         val sysItems = mutableListOf<MenuItem>()
         val app = AgyChatApp.instance
         val activeHostId = app.getActiveHostId()
+        val hasWebSessionsInPageGroups = pageGroups.any { g ->
+            g.items.any { it is MenuItem.Action && it.title == "已授权网页会话" }
+        }
+        if (!hasWebSessionsInPageGroups) {
+            val activeHost = app.getActiveHost()
+            val isRelayReady = activeHost != null &&
+                activeHost.mode == ConnectionMode.RELAY &&
+                activeHost.hasRelayConfigured()
+            sysItems.add(
+                MenuItem.Action(
+                    title = "已授权网页会话",
+                    value = when {
+                        activeHost == null -> "未配置"
+                        !isRelayReady -> "仅中转模式"
+                        else -> activeHost.name
+                    },
+                    subtitle = if (isRelayReady) {
+                        "查看并管理当前电脑的公网网页登录会话与一键下线"
+                    } else {
+                        "仅公网加密中转（RELAY）主机支持公网扫码网页登录"
+                    }
+                ) {
+                    if (activeHost == null) {
+                        Toast.makeText(context, "当前尚未配置主机，请先扫码配对电脑", Toast.LENGTH_SHORT).show()
+                    } else if (!isRelayReady) {
+                        Toast.makeText(context, "当前主机不是公网中转模式，暂不支持公网网页会话管理", Toast.LENGTH_SHORT).show()
+                    } else {
+                        WebLoginSheetHelper.showWebSessionsSheet(context, activeHost)
+                    }
+                }
+            )
+        }
         sysItems.add(
             MenuItem.Action(
                 title = "直连加速策略",
