@@ -857,7 +857,7 @@ func relativizeAllowedRoots(text string, allowedRoots []string) string {
 			continue
 		}
 		cleaned := filepath.Clean(r)
-		slash := filepath.ToSlash(cleaned)
+		slash := strings.ReplaceAll(filepath.ToSlash(cleaned), `\`, "/")
 		backslash := strings.ReplaceAll(slash, "/", `\`)
 		isWin := len(slash) >= 2 && slash[1] == ':'
 		for _, v := range []string{slash, backslash} {

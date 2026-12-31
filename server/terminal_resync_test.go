@@ -177,17 +177,21 @@ func TestBrokerAtomicSnapshotRegistrationAndSeqReconnect(t *testing.T) {
 	}
 
 	wg.Wait()
-	// Send ping barrier to flush all queued msgOut frames.
-	if err := writeFrame(conn, msgPing, []byte("done")); err != nil {
-		t.Fatalf("ping: %v", err)
-	}
+	// Note: msgPing/msgPong rides the strict high-priority ctrlSend channel and can
+	// legitimately overtake queued msgOut frames on dataSend. Drain frames until the
+	// client's trackedSeq catches up to the post-broadcast ring CurrentSeq().
+	targetSeq := b.ring.CurrentSeq()
 
 	var received bytes.Buffer
 	trackedSeq := info.CurrentSeq
-	for {
+	// When info.CurrentSeq > 0, broker delivers the initial snapshot as a msgResync frame
+	// immediately after msgAuthOK with seq == info.CurrentSeq; always consume that frame
+	// even if all 200 broadcasts completed before client registration (info.CurrentSeq == targetSeq).
+	gotInitSnap := info.CurrentSeq == 0
+	for !gotInitSnap || trackedSeq < targetSeq {
 		typ, data, err := readFrame(conn)
 		if err != nil {
-			t.Fatalf("readFrame: %v", err)
+			t.Fatalf("readFrame (gotInitSnap=%v trackedSeq=%d targetSeq=%d): %v", gotInitSnap, trackedSeq, targetSeq, err)
 		}
 		switch typ {
 		case msgOut:
@@ -197,13 +201,13 @@ func TestBrokerAtomicSnapshotRegistrationAndSeqReconnect(t *testing.T) {
 			if len(data) < 8 {
 				t.Fatalf("malformed msgResync len=%d", len(data))
 			}
+			// msgResync delivers a complete clean screen snapshot up to seq.
+			gotInitSnap = true
+			received.Reset()
 			trackedSeq = binary.BigEndian.Uint64(data[:8])
 			received.Write(data[8:])
-		case msgPong:
-			goto atomicDone
 		}
 	}
-atomicDone:
 
 	// Verify EVERY single message 001..200 arrived without missing a single line!
 	got := received.String()

@@ -615,7 +615,9 @@ jobs:
             VER="dev-${GIT_SHA::7}"
           fi
           if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
-            gradle assembleStandardRelease assembleVoiceBetaRelease --no-daemon --stacktrace
+            gradle assembleStandardRelease assembleVoiceBetaRelease --no-daemon --max-workers=1 --stacktrace \
+              -Dorg.gradle.jvmargs="-Xmx4096m -Dfile.encoding=UTF-8" \
+              -Dkotlin.daemon.jvmargs="-Xmx4096m"
             STD_SRC="app/build/outputs/apk/standard/release/app-standard-release.apk"
             BETA_SRC="app/build/outputs/apk/voiceBeta/release/app-voiceBeta-release.apk"
             STD_OUT="dist/iFlyTerm-${VER}-arm64-release.apk"
@@ -625,7 +627,9 @@ jobs:
             "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$STD_OUT"
             "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$BETA_OUT"
           else
-            gradle assembleStandardRelease assembleVoiceBetaRelease assembleStandardDebug --no-daemon --stacktrace
+            gradle assembleStandardRelease assembleVoiceBetaRelease assembleStandardDebug --no-daemon --max-workers=1 --stacktrace \
+              -Dorg.gradle.jvmargs="-Xmx4096m -Dfile.encoding=UTF-8" \
+              -Dkotlin.daemon.jvmargs="-Xmx4096m"
             cp app/build/outputs/apk/standard/release/app-standard-release-unsigned.apk "dist/iFlyTerm-${VER}-arm64-release-unsigned.apk"
             cp app/build/outputs/apk/voiceBeta/release/app-voiceBeta-release-unsigned.apk "dist/iFlyTerm-${VER}-beta-arm64-release-unsigned.apk"
             cp app/build/outputs/apk/standard/debug/app-standard-debug.apk "dist/iFlyTerm-${VER}-arm64-debug.apk"

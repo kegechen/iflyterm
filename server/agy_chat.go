@@ -7572,13 +7572,26 @@ func isBlockedDownloadFile(absPath string) bool {
 // sensitive CLI/agent/OS configuration root (case-insensitive across Windows/Unix).
 func hasSensitiveConfigAncestorDir(p string) bool {
 	dir := filepath.Dir(filepath.Clean(p))
-	norm := strings.ToLower(filepath.ToSlash(dir))
+	norm := strings.ToLower(strings.ReplaceAll(filepath.ToSlash(dir), `\`, "/"))
+	inWinAppDataTemp := strings.Contains(norm, "/appdata/local/temp/") || strings.HasSuffix(norm, "/appdata/local/temp")
+	if !inWinAppDataTemp {
+		if tmp := strings.TrimSpace(os.TempDir()); tmp != "" && pathWithinDir(p, tmp) {
+			inWinAppDataTemp = true
+		}
+	}
 	for _, seg := range strings.Split(norm, "/") {
 		switch seg {
 		case ".claude", ".codex", ".pi", ".gemini", ".config",
 			".wt-mirror", ".iflyterm", "iflyterm", "wt-mirror",
-			"appdata", "localappdata", "application support":
+			"application support":
 			return true
+		case "appdata", "localappdata":
+			// Windows temp directories (e.g. C:\Users\...\AppData\Local\Temp) live under AppData;
+			// do not treat arbitrary temp repos there as sensitive CLI config roots unless a
+			// specific CLI/app config segment above is also present.
+			if !inWinAppDataTemp {
+				return true
+			}
 		}
 	}
 	for _, envDir := range []string{stateRootDirReadOnly(), os.Getenv("XDG_CONFIG_HOME"), os.Getenv("XDG_STATE_HOME")} {
