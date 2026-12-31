@@ -656,3 +656,64 @@ func TestDoctorRestartDaemonTaskDetachedNoSyncSelfKill(t *testing.T) {
 		t.Fatalf("synchronous schtasks /End must NEVER be used as fallback (%d)", syncEndCalls.Load())
 	}
 }
+
+// W3-P1-WIN & W1-P1-EXP regression:
+// 1. Detached Windows task restart uses PowerShell -Command with single-quoted System32 paths
+//    and ZERO double quotes (preventing Go syscall.EscapeArg from breaking cmd.exe /c).
+// 2. Expired active_fed_turn files do NOT block doctorEngine.hasActiveLock().
+func TestDoctorWinDetachedTaskRestartCmdBuildAndEscaping(t *testing.T) {
+	for _, task := range []string{"wt-mirror-web", "iFlyTerm-Web", "TailTerm-Web"} {
+		psExe, args, err := buildWinDetachedTaskRestartCmd(task, `C:\Windows`)
+		if err != nil {
+			t.Fatalf("expected whitelisted task %q to build cleanly, got err=%v", task, err)
+		}
+		if psExe != `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe` {
+			t.Fatalf("unexpected powershell path: %q", psExe)
+		}
+		if len(args) != 6 || args[0] != "-NoProfile" || args[1] != "-NonInteractive" ||
+			args[2] != "-WindowStyle" || args[3] != "Hidden" || args[4] != "-Command" {
+			t.Fatalf("unexpected powershell args: %+v", args)
+		}
+		script := args[5]
+		if strings.Contains(script, `"`) {
+			t.Fatalf("W3-P1-WIN VIOLATION: script must contain zero double quotes to avoid Windows EscapeArg breakage: %q", script)
+		}
+		wantEnd := `& 'C:\Windows\System32\schtasks.exe' /End /TN '` + task + `'`
+		wantRun := `& 'C:\Windows\System32\schtasks.exe' /Run /TN '` + task + `'`
+		if !strings.HasPrefix(script, "Start-Sleep -Seconds 1;") ||
+			!strings.Contains(script, wantEnd) ||
+			!strings.Contains(script, wantRun) {
+			t.Fatalf("unexpected PowerShell restart script: %q", script)
+		}
+	}
+
+	// Non-whitelisted task names & poisoned SystemRoot MUST be rejected.
+	for _, badTask := range []string{"", "evil-task", "wt-mirror-web; calc.exe", "wt-mirror-web' & calc"} {
+		if _, _, err := buildWinDetachedTaskRestartCmd(badTask, `C:\Windows`); err == nil {
+			t.Fatalf("SECURITY VIOLATION: non-whitelisted task %q must be rejected", badTask)
+		}
+	}
+	for _, badRoot := range []string{"", `C:\Win'dows`, `C:\Win"dows`, "C:\\Win\ndows", `C:\Win;calc`} {
+		if _, _, err := buildWinDetachedTaskRestartCmd("wt-mirror-web", badRoot); err == nil {
+			t.Fatalf("SECURITY VIOLATION: poisoned SystemRoot %q must be rejected", badRoot)
+		}
+	}
+
+	// W1-P1-EXP: expired active_fed_turn file must NOT make doctorEngine.hasActiveLock() return true.
+	tmpState := t.TempDir()
+	t.Setenv("WT_MIRROR_STATE_DIR", tmpState)
+	t.Setenv("IFLYTERM_STATE_DIR", tmpState)
+	if err := WriteActiveFedTurn(FedActiveTurnState{
+		WTPID:       uint32(os.Getpid()),
+		ReqID:       "REQ-EXP-DOC",
+		Tier:        FedTierReadOnly,
+		StartedAtMs: time.Now().Add(-10 * time.Minute).UnixMilli(),
+		ExpiresAtMs: time.Now().Add(-5 * time.Minute).UnixMilli(),
+	}); err != nil {
+		t.Fatalf("seed expired fed turn: %v", err)
+	}
+	eng := newDoctorEngine(nil)
+	if eng.hasActiveLock() {
+		t.Fatal("W1-P1-EXP VIOLATION: expired active_fed_turn caused doctorEngine.hasActiveLock() == true")
+	}
+}

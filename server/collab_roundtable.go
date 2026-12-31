@@ -1615,7 +1615,7 @@ func isTempWebGatewayRequest(r *http.Request) bool {
 // creating, advancing, converging, or Ctrl+C-stopping roundtables while an active_fed_turn or
 // voice-readonly-turn lock is held on this host (P2-1).
 func enforceRoundtableActiveLockGuard(r *http.Request, mgr *agyManager) (int, string, string) {
-	if !HasAnyActiveFedTurn() && !hasAnyActiveVoiceReadOnlyTurn() {
+	if !hasActiveNonExpiredFedTurn() && !hasAnyActiveVoiceReadOnlyTurn() {
 		return 0, "", ""
 	}
 	var uiNonces *fedUINonceManager

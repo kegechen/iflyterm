@@ -1663,3 +1663,142 @@ func TestVoiceWave2_18_P2MultipartHeadroomTabInputAndConfirmPhrases(t *testing.T
 		}
 	}
 }
+
+// 19. W2-P1-HANGUP regression: when approve_session_auth / answer_session_question returns a
+// critical receipt in the SAME tool step as end_voice_call, the hangup branch MUST emit the
+// deterministic correction receipt AND cancel hangup whenever status == need_voice_confirm.
+func TestVoiceWave2_19_HangupWithCriticalReceiptCancelsOrEmits(t *testing.T) {
+	convID := "3e11242d-77f2-4f42-8af6-cd1377bcfdd3"
+	qs := []AgyQuestion{{
+		Question: "是否删除旧数据并强推？",
+		Options:  []string{"确认删除并强推", "取消"},
+	}}
+	qHash := computeQuestionHash(convID, &AgyPendingQuestion{Seq: 70, Questions: qs})
+
+	cases := []struct {
+		name           string
+		toolName       string
+		toolArgs       string
+		prematureDelta string
+		setup          func(vc *voiceConciergeManager)
+		wantSubstr     string
+		wantHangup     bool
+	}{
+		{
+			name:           "auth_need_voice_confirm_cancels_hangup",
+			toolName:       "approve_session_auth",
+			toolArgs:       `{"wt_pid":36860,"prompt_id":"ap_h1","option_key":"trust"}`,
+			prematureDelta: "好的，已经帮你批准了，先挂了。",
+			wantSubstr:     "等一下，该权限操作需要你二次口头确认",
+			wantHangup:     false,
+			setup: func(vc *voiceConciergeManager) {
+				vc.authPromptGetFn = func(wtPID uint32) *PendingAuthPrompt {
+					return &PendingAuthPrompt{
+						PromptID: "ap_h1", WTPID: wtPID, Kind: "tui_confirm", Title: "信任目录 iflyterm？",
+						Options: []PendingAuthOption{{Key: "trust", Label: "信任此目录"}},
+					}
+				}
+			},
+		},
+		{
+			name:           "auth_blocked_high_risk_emits_before_hangup",
+			toolName:       "approve_session_auth",
+			toolArgs:       `{"wt_pid":36860,"prompt_id":"ap_h2","option_key":"trust"}`,
+			prematureDelta: "好的，批准了，拜拜。",
+			wantSubstr:     "等一下，该弹窗涉及高危操作",
+			wantHangup:     true,
+			setup: func(vc *voiceConciergeManager) {
+				vc.authPromptGetFn = func(wtPID uint32) *PendingAuthPrompt {
+					return &PendingAuthPrompt{
+						PromptID: "ap_h2", WTPID: wtPID, Kind: "tui_confirm", Title: "执行 rm -rf ./build？",
+						Options: []PendingAuthOption{{Key: "trust", Label: "允许"}},
+					}
+				}
+			},
+		},
+		{
+			name:           "question_need_voice_confirm_cancels_hangup",
+			toolName:       "answer_session_question",
+			toolArgs:       fmt.Sprintf(`{"wt_pid":36860,"question_hash":%q,"answers":[{"question_index":0,"selected_options":["1"]}]}`, qHash),
+			prematureDelta: "好的，已经选好了，再见。",
+			wantSubstr:     "等一下，这个回答涉及高危内容或自定义文本",
+			wantHangup:     false,
+			setup: func(vc *voiceConciergeManager) {
+				vc.getTranscriptFn = func(cid string) (cachedTranscript, error) {
+					return cachedTranscript{items: []AgyChatItem{{Seq: 70, Role: "tool", Status: "running", Questions: qs}}}, nil
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				flusher, _ := w.(http.Flusher)
+				c1, _ := json.Marshal(map[string]any{
+					"choices": []map[string]any{{"delta": map[string]any{"content": tc.prematureDelta}}},
+				})
+				c2, _ := json.Marshal(map[string]any{
+					"choices": []map[string]any{{
+						"delta": map[string]any{
+							"tool_calls": []map[string]any{
+								{
+									"index": 0, "id": "call_act", "type": "function",
+									"function": map[string]any{"name": tc.toolName, "arguments": tc.toolArgs},
+								},
+								{
+									"index": 1, "id": "call_bye", "type": "function",
+									"function": map[string]any{"name": "end_voice_call", "arguments": `{"farewell":"好的，有需要随时叫我。"}`},
+								},
+							},
+						},
+					}},
+				})
+				fmt.Fprintf(w, "data: %s\n\ndata: %s\n\ndata: [DONE]\n\n", c1, c2)
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}))
+			defer up.Close()
+
+			_, vc, mux := newWave2TestManager(t, VoiceConfig{
+				Enabled:          true,
+				Mode:             "external",
+				ExternalOverride: true,
+				APIBase:          up.URL,
+				APIBaseHost:      "local-gateway",
+				Model:            "deepseek-chat",
+				APIFormat:        "openai",
+				APIKey:           "sk-test-hangup-key",
+			})
+			vc.listTabsFn = func() []AgyTabSummary {
+				return []AgyTabSummary{{WTPID: 36860, ConversationID: convID, Alias: "老A", RunState: "needs_review"}}
+			}
+			if tc.setup != nil {
+				tc.setup(vc)
+			}
+
+			bodyBytes, _ := json.Marshal(map[string]any{
+				"voice_session_id": "vs_" + tc.name,
+				"focus_wt_pid":     36860,
+				"text":             "帮我处理完就挂断吧",
+			})
+			req := httptest.NewRequest(http.MethodPost, "/api/voice/chat", bytes.NewReader(bodyBytes))
+			req.Header.Set("Content-Type", "application/json")
+			rr := httptest.NewRecorder()
+			mux.ServeHTTP(rr, req)
+			if rr.Code != http.StatusOK {
+				t.Fatalf("expected 200 SSE, got %d: %s", rr.Code, rr.Body.String())
+			}
+			rawSSE := rr.Body.String()
+			if !strings.Contains(rawSSE, tc.wantSubstr) {
+				t.Fatalf("expected critical receipt %q in SSE stream, got:\n%s", tc.wantSubstr, rawSSE)
+			}
+			hasHangup := strings.Contains(rawSSE, "event: hangup")
+			if hasHangup != tc.wantHangup {
+				t.Fatalf("hangup mismatch: got hasHangup=%v, want %v; SSE:\n%s", hasHangup, tc.wantHangup, rawSSE)
+			}
+		})
+	}
+}

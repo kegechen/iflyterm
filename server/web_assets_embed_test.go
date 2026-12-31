@@ -229,3 +229,38 @@ func TestWebSeqTrackerAndResyncDataB64(t *testing.T) {
 		t.Fatalf("data_b64 mismatch: got %x, want %x", decoded, rawBytes)
 	}
 }
+
+// W1-P1-SEQ regression: legacy snapshot collection accumulates snapRawBytes BEFORE advancing
+// seqTracker so the 200ms ticker cannot race ahead of writeSanitizedOut and single-frame
+// snapshots NEVER drop their first seq update.
+func TestWebLegacySnapshotSeqDeferredUntilAfterWrite(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	tr := newWebSeqTracker(1000, 200*time.Millisecond)
+	tr.nowFn = func() time.Time { return now }
+
+	// Simulate collecting a single-frame legacy snapshot over >200ms without advancing seqTracker yet.
+	snapRawBytes := 0
+	snapRawBytes += 4096
+	now = now.Add(350 * time.Millisecond)
+
+	// Background 200ms ticker fires during collection -> MUST NOT emit any premature seq!
+	if seq, due := tr.FlushDue(); due {
+		t.Fatalf("W1-P1-SEQ VIOLATION: background ticker emitted premature seq=%d before writeSanitizedOut", seq)
+	}
+
+	// After writeSanitizedOut completes, commitLegacySnapshotSeq advances and emits initial seq=5096.
+	var emitted []uint64
+	if err := commitLegacySnapshotSeq(tr, snapRawBytes, func(seq uint64) error {
+		emitted = append(emitted, seq)
+		return nil
+	}); err != nil {
+		t.Fatalf("commitLegacySnapshotSeq failed: %v", err)
+	}
+	if len(emitted) != 1 || emitted[0] != 5096 {
+		t.Fatalf("expected single initial seq=5096 after single-frame snapshot write, got %v", emitted)
+	}
+	// No duplicate FlushDue right after commit.
+	if seq, due := tr.FlushDue(); due {
+		t.Fatalf("unexpected duplicate FlushDue seq=%d after commitLegacySnapshotSeq", seq)
+	}
+}

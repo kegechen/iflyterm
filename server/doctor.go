@@ -800,7 +800,7 @@ func (e *doctorEngine) hasActiveLock() bool {
 	if e != nil && e.hasActiveLockFn != nil {
 		return e.hasActiveLockFn()
 	}
-	return HasAnyActiveFedTurn() || hasAnyActiveVoiceReadOnlyTurn()
+	return hasActiveNonExpiredFedTurn() || hasAnyActiveVoiceReadOnlyTurn()
 }
 
 func (e *doctorEngine) verifyHumanAuth(r *http.Request) bool {
@@ -874,28 +874,50 @@ func findMatchingWinDaemonScheduledTask(ctx context.Context, targetExe string) s
 	return ""
 }
 
-func defaultWinSpawnDetachedTaskRestart(taskName string) error {
-	// Only allow fixed whitelisted task names so cmd /c arguments are never user-controlled.
+// buildWinDetachedTaskRestartCmd builds a safe PowerShell -Command invocation using only
+// single-quoted System32 absolute paths and whitelisted task names (zero double quotes, so Go's
+// Windows syscall.EscapeArg NEVER breaks cmd.exe /c quoting with \"...\").
+func buildWinDetachedTaskRestartCmd(taskName string, sysRoot string) (string, []string, error) {
 	switch taskName {
 	case "wt-mirror-web", "iFlyTerm-Web", "TailTerm-Web":
 	default:
-		return fmt.Errorf("拒绝重启未列入白名单的计划任务: %s", taskName)
+		return "", nil, fmt.Errorf("拒绝重启未列入白名单的计划任务: %s", taskName)
 	}
-	cmdExe := "cmd.exe"
-	schtasksExe := "schtasks.exe"
-	if sysRoot := strings.TrimSpace(os.Getenv("SystemRoot")); sysRoot != "" {
-		if cand := filepath.Join(sysRoot, "System32", "cmd.exe"); fileSizeOrZero(cand) > 0 {
-			cmdExe = cand
+	root := strings.TrimSpace(sysRoot)
+	if root == "" {
+		return "", nil, errors.New("未设置 SystemRoot 环境变量，无法定位 System32 绝对路径")
+	}
+	for _, r := range root {
+		if r < 0x20 || r == 0x7f || r == '\'' || r == '"' || r == '`' || r == ';' || r == '$' || r == '|' || r == '&' {
+			return "", nil, errors.New("SystemRoot 包含非法字符，已拒绝构造计划任务重启命令")
 		}
-		if cand := filepath.Join(sysRoot, "System32", "schtasks.exe"); fileSizeOrZero(cand) > 0 {
-			schtasksExe = cand
-		}
+	}
+	psExe := root + `\System32\WindowsPowerShell\v1.0\powershell.exe`
+	schtasksExe := root + `\System32\schtasks.exe`
+	script := fmt.Sprintf(
+		"Start-Sleep -Seconds 1; & '%s' /End /TN '%s' *> $null; Start-Sleep -Seconds 1; & '%s' /Run /TN '%s' *> $null",
+		schtasksExe, taskName, schtasksExe, taskName,
+	)
+	args := []string{"-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script}
+	return psExe, args, nil
+}
+
+func defaultWinSpawnDetachedTaskRestart(taskName string) error {
+	sysRoot := strings.TrimSpace(os.Getenv("SystemRoot"))
+	psExe, psArgs, err := buildWinDetachedTaskRestartCmd(taskName, sysRoot)
+	if err != nil {
+		return err
+	}
+	if fileSizeOrZero(psExe) <= 0 {
+		return fmt.Errorf("未找到系统 PowerShell 可执行文件: %s", psExe)
+	}
+	schtasksExe := filepath.Join(sysRoot, "System32", "schtasks.exe")
+	if fileSizeOrZero(schtasksExe) <= 0 {
+		return fmt.Errorf("未找到系统 schtasks 可执行文件: %s", schtasksExe)
 	}
 	// Wait ~1s so HTTP 200 flushes back to client, then end & re-run the scheduled task from
 	// a strictly detached breakaway helper process (NEVER synchronously inside web-daemon!).
-	script := fmt.Sprintf(`ping -n 2 127.0.0.1 >nul & "%s" /End /TN %s >nul 2>&1 & ping -n 2 127.0.0.1 >nul & "%s" /Run /TN %s >nul 2>&1`,
-		schtasksExe, taskName, schtasksExe, taskName)
-	cmd := exec.Command(cmdExe, "/c", script)
+	cmd := exec.Command(psExe, psArgs...)
 	if !configureStrictWindowsBreakawayCmd(cmd) {
 		return errors.New("无法配置 Windows CREATE_BREAKAWAY_FROM_JOB 进程属性")
 	}

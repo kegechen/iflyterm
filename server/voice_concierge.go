@@ -3441,6 +3441,42 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 		// without burning a second LLM round-trip (which previously caused the model to repeat its
 		// step-0 farewell a second time and added ~6s latency before hanging up).
 		if pendingHangup != nil {
+			// W2-P1-HANGUP: If a critical auth/question receipt (e.g. need_voice_confirm or
+			// blocked_high_risk) was produced in the same turn as end_voice_call, NEVER swallow it.
+			// For need_voice_confirm, cancel hangup so the voice call stays open for Stage 2 confirmation.
+			if pendingCriticalReceipt != nil && !pendingCriticalReceipt.Emitted {
+				pendingCriticalReceipt.Emitted = true
+				receipt := pendingCriticalReceipt.Receipt
+				if !emittedAnyDelta {
+					span.MarkFirstToken()
+					emittedAnyDelta = true
+					finalSpoken.WriteString(receipt)
+					sw.writeEvent("delta", map[string]any{"text": receipt})
+				} else {
+					corrected := "等一下，" + receipt
+					if finalSpoken.Len() > 0 {
+						finalSpoken.WriteString(" ")
+					}
+					finalSpoken.WriteString(corrected)
+					sw.writeEvent("delta", map[string]any{"text": corrected})
+				}
+				if pendingCriticalReceipt.Status == "need_voice_confirm" {
+					pendingHangup = nil
+					spoken := strings.TrimSpace(finalSpoken.String())
+					vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
+					if req.TurnID != "" {
+						vc.putTurnCacheWithAuto(req.VoiceSessionID, req.TurnID, spoken, nil, nil, nil)
+					}
+					span.MarkStreamDone(utf8.RuneCountInString(spoken))
+					sw.writeEvent("done", map[string]any{
+						"voice_session_id": req.VoiceSessionID,
+						"turn_id":          req.TurnID,
+						"full_text":        spoken,
+					})
+					return
+				}
+			}
+
 			appendSpokenBridge := func(chunk string) {
 				chunk = strings.TrimSpace(chunk)
 				if chunk == "" {

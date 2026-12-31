@@ -558,6 +558,35 @@ func handleOpenSessionInDesktopTerminal(
 	})
 }
 
+func buildUITicketStrippedRedirectTarget(r *http.Request) (string, bool) {
+	if r == nil || r.Method != http.MethodGet || r.URL == nil {
+		return "", false
+	}
+	basePath, ok := canonicalWebDocPath(r.URL.Path)
+	if !ok {
+		return "", false
+	}
+	q := r.URL.Query()
+	if strings.TrimSpace(q.Get("ui_ticket")) == "" {
+		return "", false
+	}
+	q.Del("ui_ticket")
+	if enc := q.Encode(); enc != "" {
+		return basePath + "?" + enc, true
+	}
+	return basePath, true
+}
+
+func isBrowserHTMLNavigation(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Mode")), "navigate") {
+		return true
+	}
+	return strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html")
+}
+
 func serveWebChatHTML(w http.ResponseWriter) {
 	serveWebChatHTMLWithNonce(w, nil, nil)
 }
@@ -570,10 +599,20 @@ func serveWebChatHTMLWithNonce(w http.ResponseWriter, r *http.Request, uiNonces 
 	}
 	ver := url.QueryEscape(currentVersion())
 	html := strings.ReplaceAll(string(raw), "{{ASSET_VER}}", ver)
-	// P0-1: NEVER issue a privileged browser session or inject uiNonce to Bearer/CLI/MCP callers
-	// or non-navigation requests using web-token; NEVER echo uiNonce in HTTP response headers.
+	// P0-1 & W1-P1-BOOT: NEVER issue a privileged browser session or inject uiNonce to Bearer/CLI/MCP callers;
+	// NEVER echo uiNonce in HTTP response headers. On browser HTML navigations redeeming `?ui_ticket=`,
+	// 302-strip ui_ticket from the URL immediately after setting iflyterm_ui_sid to prevent Referer/history leaks.
 	if uiNonces != nil && r != nil {
-		if uiNonce := uiNonces.IssueOrVerifyForBrowserHTML(w, r); uiNonce != "" {
+		redeemed, uiNonce := uiNonces.RedeemOrVerifyForBrowserHTML(w, r)
+		if redeemed && isBrowserHTMLNavigation(r) {
+			if target, ok := buildUITicketStrippedRedirectTarget(r); ok {
+				w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+				w.Header().Set("Referrer-Policy", "no-referrer")
+				http.Redirect(w, r, target, http.StatusFound)
+				return
+			}
+		}
+		if uiNonce != "" {
 			metaTag := fmt.Sprintf(`<meta name="iflyterm-ui-nonce" content="%s">`, uiNonce)
 			if idx := strings.Index(html, "</head>"); idx >= 0 {
 				html = html[:idx] + metaTag + "\n" + html[idx:]
@@ -581,6 +620,7 @@ func serveWebChatHTMLWithNonce(w http.ResponseWriter, r *http.Request, uiNonces 
 		}
 	}
 	w.Header().Set("Content-Security-Policy", webChatCSP)
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
 	_, _ = w.Write([]byte(html))
@@ -1728,6 +1768,7 @@ func runWebServer(args []string) (exitCode int) {
 				const snapBarrier = "snap_end"
 				const maxCollectBytes = 9 * 1024 * 1024
 				var snapBuf []byte
+				var snapRawBytes int
 				var pendingRetry []byte
 				if err := sendBroker(msgPing, []byte(snapBarrier)); err == nil {
 					for {
@@ -1753,7 +1794,7 @@ func runWebServer(args []string) (exitCode int) {
 						case msgOut:
 							if len(p) > 0 {
 								osc.Feed(p)
-								seqTracker.Advance(len(p))
+								snapRawBytes += len(p)
 								snapBuf = append(snapBuf, p...)
 								if len(snapBuf) >= maxCollectBytes {
 									goto snapDone
@@ -1776,11 +1817,12 @@ func runWebServer(args []string) (exitCode int) {
 					if err := writeSanitizedOut(snapBuf); err != nil {
 						return
 					}
-					if seq, due := seqTracker.FlushDue(); due {
-						if err := emitSeqWS(seq); err != nil {
-							return
-						}
-					}
+				}
+				// W1-P1-SEQ: Advance seq strictly AFTER writeSanitizedOut finishes so the 200ms
+				// background ticker never races ahead of snapshot output and single-frame snapshots
+				// always emit their initial seq cleanly.
+				if err := commitLegacySnapshotSeq(seqTracker, snapRawBytes, emitSeqWS); err != nil {
+					return
 				}
 				if len(pendingRetry) > 0 {
 					var st AutoRetryState
@@ -1921,12 +1963,18 @@ func runWebServer(args []string) (exitCode int) {
 	})
 
 	fedUINonces := newFedUINonceManager()
+	if strings.TrimSpace(token) != "" {
+		fedUINonces.SetWebToken(token)
+	}
 	registerWebPageRoutesWithNonce(mux, checkAuth, fedUINonces)
 
 	rootCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 
 	agyMgr = registerAgyChatRoutes(rootCtx, mux, checkAuth, getCachedTitle)
+	if agyMgr != nil {
+		agyMgr.SetUINonces(fedUINonces)
+	}
 	voiceMgr := newVoiceConciergeManager(voiceCfg, agyMgr, getCachedTitle)
 	voiceMgr.SetConfigPath(voiceFlags.ConfigPath)
 	voiceMgr.EnableAutoAgentRouting()
@@ -5569,6 +5617,24 @@ func (t *webSeqTracker) FlushDue() (uint64, bool) {
 	t.lastSentSeq = t.curSeq
 	t.lastSentAt = t.nowFn()
 	return t.curSeq, true
+}
+
+// commitLegacySnapshotSeq advances seqTracker by the accumulated raw legacy snapshot byte count
+// after writeSanitizedOut has flushed, and emits the updated seq frame immediately.
+func commitLegacySnapshotSeq(seqTracker *webSeqTracker, snapRawBytes int, emitSeqWS func(uint64) error) error {
+	if seqTracker == nil || snapRawBytes <= 0 {
+		return nil
+	}
+	if seq, shouldEmit := seqTracker.Advance(snapRawBytes); shouldEmit {
+		if emitSeqWS != nil {
+			return emitSeqWS(seq)
+		}
+		return nil
+	}
+	if seq, due := seqTracker.FlushDue(); due && emitSeqWS != nil {
+		return emitSeqWS(seq)
+	}
+	return nil
 }
 
 func buildWSResyncFrameJSON(seq uint64, clean []byte) ([]byte, error) {

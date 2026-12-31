@@ -246,35 +246,45 @@ func (m *fedUINonceManager) VerifyBrowserSession(sid string) bool {
 //     mobile mTLS POST /api/fed/ui-session/bootstrap) to mint `iflyterm_ui_sid` HttpOnly cookie
 //   - NEVER self-mints `iflyterm_ui_sid` solely from forgeable `Sec-Fetch-Mode: navigate` + web.json token.
 func (m *fedUINonceManager) IssueOrVerifyForBrowserHTML(w http.ResponseWriter, r *http.Request) string {
+	_, nonce := m.RedeemOrVerifyForBrowserHTML(w, r)
+	return nonce
+}
+
+// RedeemOrVerifyForBrowserHTML works like IssueOrVerifyForBrowserHTML and also reports
+// whether a single-use `?ui_ticket=` was freshly redeemed on this request so browser HTML
+// navigations can 302-strip `ui_ticket` from the address bar (preventing history/Referer leaks).
+func (m *fedUINonceManager) RedeemOrVerifyForBrowserHTML(w http.ResponseWriter, r *http.Request) (redeemed bool, nonce string) {
 	if m == nil || r == nil {
-		return ""
+		return false, ""
 	}
 	// Never serve local browser memory session or UI nonce over any relay/P2P/web-gateway tunnel.
 	if _, isRelay := RelayAuthFromContext(r.Context()); isRelay {
-		return ""
+		return false, ""
 	}
 	if strings.TrimSpace(r.Header.Get("Authorization")) != "" ||
 		strings.TrimSpace(r.Header.Get(peerClientHeaderKey)) != "" {
-		return ""
+		return false, ""
 	}
 	if c, err := r.Cookie(fedUISessionCookieName); err == nil && m.VerifyBrowserSession(c.Value) {
-		return m.Nonce()
+		return false, m.Nonce()
 	}
 	if r.URL != nil {
 		if ticket := strings.TrimSpace(r.URL.Query().Get("ui_ticket")); ticket != "" && m.RedeemBootstrapTicket(ticket) {
 			if sid := m.IssueBrowserSession(); sid != "" {
+				isSecure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 				http.SetCookie(w, &http.Cookie{
 					Name:     fedUISessionCookieName,
 					Value:    sid,
 					Path:     "/",
 					HttpOnly: true,
+					Secure:   isSecure,
 					SameSite: http.SameSiteStrictMode,
 				})
-				return m.Nonce()
+				return true, m.Nonce()
 			}
 		}
 	}
-	return ""
+	return false, ""
 }
 
 func isAgentClientRequest(r *http.Request) bool {

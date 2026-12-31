@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type webAccessURL struct {
@@ -73,6 +75,110 @@ func validateExternalWebURL(raw string) error {
 		return fmt.Errorf("url missing host")
 	}
 	return nil
+}
+
+// appendUITicketToURL appends a single-use ui_ticket query parameter to a valid HTTP(S) URL.
+func appendUITicketToURL(rawURL, ticket string) string {
+	ticket = strings.TrimSpace(ticket)
+	if ticket == "" || strings.TrimSpace(rawURL) == "" {
+		return rawURL
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	q := u.Query()
+	q.Set("ui_ticket", ticket)
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+func isValidBootstrapUITicket(ticket string) bool {
+	if len(ticket) < 16 || len(ticket) > 256 {
+		return false
+	}
+	for _, r := range ticket {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// requestLocalUITicketBootstrap silently requests a single-use browser ui_ticket from the local
+// web daemon's POST /api/fed/ui-session/bootstrap endpoint using admin.json's X-IFlyTerm-Admin-Token.
+// On any error (missing admin.json, mismatched PID, daemon unreachable, non-200), returns "" so
+// `iflyterm url` cleanly falls back to the base URL without blocking the user.
+func requestLocalUITicketBootstrap(stateDir string, webPort int, daemonPID uint32, client *http.Client) string {
+	if webPort <= 0 || webPort > 65535 {
+		return ""
+	}
+	dir := strings.TrimSpace(stateDir)
+	if dir == "" {
+		dir = stateRootDir()
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "admin.json"))
+	if err != nil {
+		return ""
+	}
+	var adm adminInfoFile
+	if json.Unmarshal(raw, &adm) != nil {
+		return ""
+	}
+	admToken := strings.TrimSpace(adm.Token)
+	if len(admToken) < 16 {
+		return ""
+	}
+	if daemonPID > 0 && adm.PID > 0 && adm.PID != daemonPID {
+		return ""
+	}
+	hc := client
+	if hc == nil {
+		var closeHC func()
+		hc, closeHC = doctorLocalHTTPClient(1200 * time.Millisecond)
+		defer closeHC()
+	}
+	endpoint := fmt.Sprintf("http://127.0.0.1:%d/api/fed/ui-session/bootstrap", webPort)
+	req, err := http.NewRequest(http.MethodPost, endpoint, nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("X-IFlyTerm-Admin-Token", admToken)
+	resp, err := hc.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	var doc struct {
+		OK       bool   `json:"ok"`
+		UITicket string `json:"ui_ticket"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4*1024)).Decode(&doc); err != nil || !doc.OK {
+		return ""
+	}
+	ticket := strings.TrimSpace(doc.UITicket)
+	if !isValidBootstrapUITicket(ticket) {
+		return ""
+	}
+	return ticket
+}
+
+func attachUITicketToLocalURLs(urls []webAccessURL, ticket string) []webAccessURL {
+	if strings.TrimSpace(ticket) == "" {
+		return urls
+	}
+	out := make([]webAccessURL, len(urls))
+	copy(out, urls)
+	for i := range out {
+		if out[i].Scope == "local" && out[i].Reachable {
+			out[i].URL = appendUITicketToURL(out[i].URL, ticket)
+			break
+		}
+	}
+	return out
 }
 
 func formatSingleWebURL(host string, port int, opts webURLBuildOpts) string {
@@ -498,6 +604,14 @@ func runWebURLCLI(args []string) int {
 		PID:          targetPID,
 		NoToken:      noToken,
 	})
+	// W1-P1-BOOT: When opening or printing non-redacted local chat URL, silently bootstrap a
+	// single-use ui_ticket via local admin.json so the desktop browser establishes a verified
+	// iflyterm_ui_sid session automatically (falls back cleanly to the plain URL if unavailable).
+	if !terminalMode && !redacted {
+		if ticket := requestLocalUITicketBootstrap(stateRootDir(), info.Port, info.PID, nil); ticket != "" {
+			urls = attachUITicketToLocalURLs(urls, ticket)
+		}
+	}
 
 	modeStr := "chat"
 	if terminalMode {
@@ -548,6 +662,11 @@ func runWebURLCLI(args []string) int {
 		if !ok {
 			fmt.Fprintln(os.Stderr, "错误：未找到可直接访问的浏览器地址（若仅绑定局域网 IP，请确认已开启 --allow-lan）。")
 			return 1
+		}
+		if !terminalMode && chosen.Scope == "local" && !strings.Contains(chosen.URL, "ui_ticket=") {
+			if ticket := requestLocalUITicketBootstrap(stateRootDir(), info.Port, info.PID, nil); ticket != "" {
+				chosen.URL = appendUITicketToURL(chosen.URL, ticket)
+			}
 		}
 		if err := validateExternalWebURL(chosen.URL); err != nil {
 			fmt.Fprintf(os.Stderr, "错误：目标 URL 校验失败: %v\n", err)

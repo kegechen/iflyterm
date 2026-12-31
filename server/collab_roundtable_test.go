@@ -657,6 +657,26 @@ func TestRoundtableActiveLockBlocksNonHumanAgent(t *testing.T) {
 	if convAgentRec.Code != http.StatusForbidden || !strings.Contains(convAgentRec.Body.String(), "forbidden_during_active_lock") {
 		t.Fatalf("expected 403 forbidden_during_active_lock for Bearer agent on /converge, got %d %s", convAgentRec.Code, convAgentRec.Body.String())
 	}
+
+	// W1-P1-EXP: once voice lock is cleared and only an EXPIRED active_fed_turn remains,
+	// Bearer caller MUST NOT be falsely blocked by stale expired fed turn leftovers.
+	_ = os.RemoveAll(voiceTurnStateDirFor(tmpHome))
+	if err := WriteActiveFedTurn(FedActiveTurnState{
+		WTPID:       uint32(os.Getpid()),
+		ReqID:       "REQ-EXP-RT",
+		Tier:        FedTierReadOnly,
+		StartedAtMs: time.Now().Add(-10 * time.Minute).UnixMilli(),
+		ExpiresAtMs: time.Now().Add(-5 * time.Minute).UnixMilli(),
+	}); err != nil {
+		t.Fatalf("seed expired fed turn: %v", err)
+	}
+	reqExp := httptest.NewRequest(http.MethodPost, "/api/collab/roundtables", strings.NewReader(`{"topic":"过期联邦锁不应阻塞","selectors":["@架构师","@小二"]}`))
+	reqExp.Header.Set("Authorization", "Bearer fake_static_bearer_token")
+	recExp := httptest.NewRecorder()
+	mux.ServeHTTP(recExp, reqExp)
+	if recExp.Code != http.StatusCreated {
+		t.Fatalf("W1-P1-EXP VIOLATION: expired active_fed_turn blocked roundtable create: %d %s", recExp.Code, recExp.Body.String())
+	}
 }
 
 // W3-P1-1 regression:
