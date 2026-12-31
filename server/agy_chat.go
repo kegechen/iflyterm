@@ -7827,6 +7827,8 @@ func registerAgyChatRoutes(
 		rootParam := strings.TrimSpace(r.URL.Query().Get("root_conversation_id"))
 		pidNum, _ := strconv.Atoi(r.URL.Query().Get("pid"))
 		includeRbuild := r.URL.Query().Get("include_rbuild") == "1"
+		subagentHistoryLimit := parseMonitorHistoryLimit(r.URL.Query().Get("subagent_history_limit"))
+		taskHistoryLimit := parseMonitorHistoryLimit(r.URL.Query().Get("task_history_limit"))
 
 		var rootCID string
 		var bpid uint32
@@ -7856,13 +7858,16 @@ func registerAgyChatRoutes(
 			activeCID = convID
 		}
 
-		sessions, subCount, btwCount := telemetry.discoverSessionFamily(mgr, rootCID, bpid, getCachedTitle)
+		sessionPage := telemetry.discoverSessionFamilyPaginated(mgr, rootCID, bpid, getCachedTitle, subagentHistoryLimit)
+		sessions := sessionPage.Entries
+		subCount := sessionPage.SubagentCount
+		btwCount := sessionPage.BtwCount
 		ctxStats, activeTasks := telemetry.getForConversation(activeCID)
-		bgTasks := activeTasks
+		mergedTasks := activeTasks
 		if rootCID != "" && rootCID != activeCID {
 			_, rootTasks := telemetry.getForConversation(rootCID)
-			if len(bgTasks) == 0 {
-				bgTasks = rootTasks
+			if len(mergedTasks) == 0 {
+				mergedTasks = rootTasks
 			} else if len(rootTasks) > 0 {
 				taskKey := func(cid string, t AgyBgTask) string {
 					if t.LogPath != "" {
@@ -7870,30 +7875,21 @@ func registerAgyChatRoutes(
 					}
 					return cid + "/" + t.TaskID
 				}
-				seen := make(map[string]bool, len(bgTasks))
-				for _, t := range bgTasks {
+				seen := make(map[string]bool, len(mergedTasks))
+				for _, t := range mergedTasks {
 					seen[taskKey(activeCID, t)] = true
 				}
 				for _, t := range rootTasks {
 					k := taskKey(rootCID, t)
 					if !seen[k] {
 						seen[k] = true
-						bgTasks = append(bgTasks, t)
+						mergedTasks = append(mergedTasks, t)
 					}
-				}
-				sort.SliceStable(bgTasks, func(i, j int) bool {
-					ri := bgTasks[i].Status == "running"
-					rj := bgTasks[j].Status == "running"
-					return ri && !rj
-				})
-				if len(bgTasks) > 15 {
-					bgTasks = bgTasks[:15]
 				}
 			}
 		}
-		if bgTasks == nil {
-			bgTasks = []AgyBgTask{}
-		}
+		tasksPage := telemetry.paginateMonitorTasks(mergedTasks, taskHistoryLimit)
+		bgTasks := tasksPage.Tasks
 		ctxStats.SubagentCount = subCount
 		ctxStats.BtwCount = btwCount
 		for _, se := range sessions {
@@ -7905,6 +7901,9 @@ func registerAgyChatRoutes(
 		if ctxStats.ActiveTitle == "" && activeCID != "" {
 			if ct := mgr.getCustomTitle(activeCID); ct != "" {
 				ctxStats.ActiveTitle = ct
+			} else if activeCID != rootCID {
+				// P2-4: Fallback lookup when viewing an older historical subagent outside the current limit window.
+				ctxStats.ActiveTitle = telemetry.resolveSideThreadTitle(rootCID, activeCID)
 			}
 		}
 		if bpid != 0 {
@@ -7926,16 +7925,24 @@ func registerAgyChatRoutes(
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"conversation_id":      activeCID,
-			"root_conversation_id": rootCID,
-			"bound_pid":            bpid,
-			"sessions":             sessions,
-			"context":              ctxStats,
-			"tasks":                bgTasks,
-			"local_builds":         localBuilds,
-			"external_builds":      extBuilds,
-			"rbuild_status":        rbuildText,
-			"server_time":          time.Now().UTC().Format(time.RFC3339),
+			"conversation_id":            activeCID,
+			"root_conversation_id":       rootCID,
+			"bound_pid":                  bpid,
+			"sessions":                   sessions,
+			"subagents_history_total":    sessionPage.HistoryTotal,
+			"subagents_history_shown":    sessionPage.HistoryShown,
+			"subagents_history_has_more": sessionPage.HistoryHasMore,
+			"subagents_history_limit":    sessionPage.HistoryLimit,
+			"context":                    ctxStats,
+			"tasks":                      bgTasks,
+			"tasks_history_total":        tasksPage.HistoryTotal,
+			"tasks_history_shown":        tasksPage.HistoryShown,
+			"tasks_history_has_more":     tasksPage.HistoryHasMore,
+			"tasks_history_limit":        tasksPage.HistoryLimit,
+			"local_builds":               localBuilds,
+			"external_builds":            extBuilds,
+			"rbuild_status":              rbuildText,
+			"server_time":                time.Now().UTC().Format(time.RFC3339),
 		})
 	})
 

@@ -158,10 +158,35 @@ type cachedSideThreadMeta struct {
 	updatedAt      string
 }
 
-const maxTelemetryCacheEntries = 128
+type cachedSideHeader struct {
+	size           int64
+	modNano        int64
+	kind           string // "subagent" | "btw" | "main"
+	parentConvID   string
+	firstStepIndex int
+	firstStepAt    time.Time
+	title          string
+	updatedAt      string
+}
 
-// Test hook invoked whenever parseAgyTelemetryIncremental executes a real parse (incremental vs full).
-var onAgyTelemetryParsedForTest func(convID string, incremental bool)
+const (
+	maxTelemetryCacheEntries   = 128
+	defaultMonitorHistoryLimit = 5
+	maxMonitorHistoryLimit     = 200
+	sideThreadRunningCutoff    = 3 * time.Minute
+)
+
+type cachedFinishedTaskLogStat struct {
+	logBytes  int64
+	updatedAt string
+}
+
+// Test hooks invoked when real full parses / finished task log stats execute on disk.
+var (
+	onAgyTelemetryParsedForTest  func(convID string, incremental bool)
+	onSideThreadFullParseForTest atomic.Pointer[func(string)]
+	onFinishedTaskLogStatForTest atomic.Pointer[func(string)]
+)
 
 type pendingRunCall struct {
 	summary         string
@@ -205,23 +230,27 @@ type cachedTelemetry struct {
 }
 
 type telemetryStore struct {
-	mu                  sync.RWMutex
-	byConv              map[string]cachedTelemetry
-	sideByConv          map[string]cachedSideThreadMeta
-	lruClock            atomic.Int64
-	sf                  convSingleflight[telemetryFlightResult]
-	extBuildMu          sync.Mutex
-	extBuildsCache      []ExternalBuildStatus
-	extBuildsReady      bool
-	extBuildsRefreshing bool
-	rbuildCache         string
-	rbuildAt            time.Time
+	mu                     sync.RWMutex
+	byConv                 map[string]cachedTelemetry
+	sideByConv             map[string]cachedSideThreadMeta
+	sideHeaderByConv       map[string]cachedSideHeader
+	finishedTaskLogByPath  map[string]cachedFinishedTaskLogStat
+	lruClock               atomic.Int64
+	sf                     convSingleflight[telemetryFlightResult]
+	extBuildMu             sync.Mutex
+	extBuildsCache         []ExternalBuildStatus
+	extBuildsReady         bool
+	extBuildsRefreshing    bool
+	rbuildCache            string
+	rbuildAt               time.Time
 }
 
 func newTelemetryStore() *telemetryStore {
 	return &telemetryStore{
-		byConv:     make(map[string]cachedTelemetry),
-		sideByConv: make(map[string]cachedSideThreadMeta),
+		byConv:                make(map[string]cachedTelemetry),
+		sideByConv:            make(map[string]cachedSideThreadMeta),
+		sideHeaderByConv:      make(map[string]cachedSideHeader),
+		finishedTaskLogByPath: make(map[string]cachedFinishedTaskLogStat),
 	}
 }
 
@@ -1507,7 +1536,7 @@ func finalizeTelemetrySnapshot(state *telemetryParseState) (AgyContextStats, []A
 		stats.CacheHitPercent = float64(stats.CacheReadTokens) * 100.0 / float64(stats.ContextUsed)
 	}
 
-	// Build task list: running first, then newest finished (up to 15).
+	// Build task list: ALL active tasks first, then newest finished (up to maxMonitorHistoryLimit).
 	var running, finished []AgyBgTask
 	for i := len(state.taskOrder) - 1; i >= 0; i-- {
 		t := state.tasksByID[state.taskOrder[i]]
@@ -1519,18 +1548,18 @@ func finalizeTelemetrySnapshot(state *telemetryParseState) (AgyContextStats, []A
 			ec := *t.ExitCode
 			cp.ExitCode = &ec
 		}
-		if cp.Status == "running" {
+		if isBgTaskActiveStatus(cp.Status) {
 			running = append(running, cp)
 		} else {
 			finished = append(finished, cp)
 		}
 	}
+	if len(finished) > maxMonitorHistoryLimit {
+		finished = finished[:maxMonitorHistoryLimit]
+	}
 	out := append(running, finished...)
 	if out == nil {
 		out = []AgyBgTask{}
-	}
-	if len(out) > 15 {
-		out = out[:15]
 	}
 	return stats, out, cloneTranscriptMeta(state.meta)
 }
@@ -1654,6 +1683,160 @@ func resolveParentConversationID(convID string) string {
 	return ""
 }
 
+// parseMonitorHistoryLimit parses optional query parameters subagent_history_limit / task_history_limit:
+// - "" -> defaultMonitorHistoryLimit (5)
+// - "0" | "-1" | "all" -> 0 (return all history, bounded by maxMonitorHistoryLimit)
+// - "1".."200" -> explicit limit (>200 clamped to 200)
+// - invalid / other negative -> safely fallback to defaultMonitorHistoryLimit (5)
+func parseMonitorHistoryLimit(raw string) int {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return defaultMonitorHistoryLimit
+	}
+	if strings.EqualFold(s, "all") || s == "0" || s == "-1" {
+		return 0
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 1 {
+		return defaultMonitorHistoryLimit
+	}
+	if n > maxMonitorHistoryLimit {
+		return maxMonitorHistoryLimit
+	}
+	return n
+}
+
+func isSessionActiveStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "running", "waiting", "needs_review", "pending":
+		return true
+	default:
+		return false
+	}
+}
+
+func isBgTaskActiveStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "running", "waiting", "needs_review", "pending":
+		return true
+	default:
+		return false
+	}
+}
+
+// peekSideThreadHeader reads ONLY the first non-empty JSONL line of a side-thread transcript
+// (with RAM caching) to classify kind/parentConvID/firstStep without full-scanning multi-MB history files.
+func (ts *telemetryStore) peekSideThreadHeader(convID string, fi os.FileInfo) cachedSideHeader {
+	prov, rawID := splitConvID(convID)
+	size := fi.Size()
+	modNano := fi.ModTime().UnixNano()
+	cacheKey := formatConvID(prov, rawID)
+
+	ts.mu.RLock()
+	if c, ok := ts.sideByConv[cacheKey]; ok && c.size == size && c.modNano == modNano {
+		ts.mu.RUnlock()
+		return cachedSideHeader{
+			size:           c.size,
+			modNano:        c.modNano,
+			kind:           c.kind,
+			parentConvID:   c.parentConvID,
+			firstStepIndex: c.firstStepIndex,
+			firstStepAt:    c.firstStepAt,
+			title:          c.title,
+			updatedAt:      c.updatedAt,
+		}
+	}
+	if h, ok := ts.sideHeaderByConv[cacheKey]; ok && h.size == size && h.modNano == modNano {
+		ts.mu.RUnlock()
+		return h
+	}
+	ts.mu.RUnlock()
+
+	hdr := cachedSideHeader{
+		size:      size,
+		modNano:   modNano,
+		kind:      "main",
+		updatedAt: fi.ModTime().UTC().Format(time.RFC3339),
+	}
+
+	tp := agyTranscriptPathForProvider(prov, rawID)
+	f, err := os.Open(tp)
+	if err != nil {
+		return hdr
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
+	firstParsed := false
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var st rawTelemetryStep
+		if err := json.Unmarshal(line, &st); err != nil {
+			continue
+		}
+		firstParsed = true
+		hdr.firstStepIndex = st.StepIndex
+		if st.CreatedAt != "" {
+			if t, err := time.Parse(time.RFC3339, st.CreatedAt); err == nil {
+				hdr.firstStepAt = t
+			}
+		}
+		switch {
+		case st.Type == "SYSTEM_MESSAGE":
+			hdr.kind = "subagent"
+			if m := subagentSenderRe.FindStringSubmatch(st.Content); len(m) >= 2 && m[1] != rawID {
+				hdr.parentConvID = m[1]
+			}
+			if body := extractInterAgentMessage(st.Content); body != "" {
+				hdr.title = firstMeaningfulLine(body, 40)
+			}
+		case st.Type == "USER_INPUT" && st.Source == "USER_EXPLICIT" && st.StepIndex > 0:
+			hdr.kind = "btw"
+			if text, _ := cleanUserInputContent(st.Content); text != "" {
+				hdr.title = firstMeaningfulLine(text, 44)
+			}
+		default:
+			hdr.kind = "main"
+		}
+		break
+	}
+	// P2-3: Never poison the header or full cache with "main" on scanner errors (e.g., bufio.ErrTooLong)
+	// or empty/unparseable transient files.
+	if !firstParsed || scanner.Err() != nil {
+		return hdr
+	}
+
+	ts.mu.Lock()
+	if ts.sideHeaderByConv == nil {
+		ts.sideHeaderByConv = make(map[string]cachedSideHeader)
+	}
+	if len(ts.sideHeaderByConv) > 512 {
+		ts.sideHeaderByConv = make(map[string]cachedSideHeader)
+	}
+	ts.sideHeaderByConv[cacheKey] = hdr
+	if hdr.kind == "main" {
+		if ts.sideByConv == nil {
+			ts.sideByConv = make(map[string]cachedSideThreadMeta)
+		}
+		if len(ts.sideByConv) > 512 {
+			ts.sideByConv = make(map[string]cachedSideThreadMeta)
+		}
+		ts.sideByConv[cacheKey] = cachedSideThreadMeta{
+			size:      size,
+			modNano:   modNano,
+			kind:      "main",
+			runState:  "idle",
+			updatedAt: hdr.updatedAt,
+		}
+	}
+	ts.mu.Unlock()
+	return hdr
+}
+
 func (ts *telemetryStore) inspectSideThreadMeta(convID string, fi os.FileInfo) cachedSideThreadMeta {
 	prov, rawID := splitConvID(convID)
 	size := fi.Size()
@@ -1663,12 +1846,16 @@ func (ts *telemetryStore) inspectSideThreadMeta(convID string, fi os.FileInfo) c
 	ts.mu.RLock()
 	if c, ok := ts.sideByConv[cacheKey]; ok && c.size == size && c.modNano == modNano {
 		ts.mu.RUnlock()
-		if c.runState == "running" && time.Since(fi.ModTime()) > 3*time.Minute {
+		if c.runState == "running" && time.Since(fi.ModTime()) > sideThreadRunningCutoff {
 			c.runState = "idle"
 		}
 		return c
 	}
 	ts.mu.RUnlock()
+
+	if hookPtr := onSideThreadFullParseForTest.Load(); hookPtr != nil && *hookPtr != nil {
+		(*hookPtr)(cacheKey)
+	}
 
 	meta := cachedSideThreadMeta{
 		size:      size,
@@ -1759,7 +1946,7 @@ func (ts *telemetryStore) inspectSideThreadMeta(convID string, fi os.FileInfo) c
 		}
 	}
 
-	if meta.runState == "running" && time.Since(fi.ModTime()) > 3*time.Minute {
+	if meta.runState == "running" && time.Since(fi.ModTime()) > sideThreadRunningCutoff {
 		meta.runState = "idle"
 	}
 
@@ -1828,19 +2015,58 @@ func matchesBtwToParent(btw cachedSideThreadMeta, parent agyTranscriptMeta) bool
 	return true
 }
 
+type sessionFamilyPageResult struct {
+	Entries        []AgySessionEntry
+	SubagentCount  int
+	BtwCount       int
+	HistoryTotal   int
+	HistoryShown   int
+	HistoryHasMore bool
+	HistoryLimit   int
+}
+
+func matchesBtwHeaderToParent(kind string, firstStepIndex int, firstStepAt time.Time, parent agyTranscriptMeta) bool {
+	return matchesBtwToParent(cachedSideThreadMeta{
+		kind:           kind,
+		firstStepIndex: firstStepIndex,
+		firstStepAt:    firstStepAt,
+	}, parent)
+}
+
 func (ts *telemetryStore) discoverSessionFamily(
 	mgr *agyManager,
 	rootCID string,
 	boundPID uint32,
 	getCachedTitle func(uint32) string,
 ) (entries []AgySessionEntry, subCount int, btwCount int) {
+	page := ts.discoverSessionFamilyPaginated(mgr, rootCID, boundPID, getCachedTitle, 0)
+	return page.Entries, page.SubagentCount, page.BtwCount
+}
+
+// discoverSessionFamilyPaginated discovers the session family (main + active side threads + paginated
+// historical subagents/btw) while performing TRUE server-side I/O skipping:
+//   - All active/running side threads are ALWAYS parsed and returned in full.
+//   - Terminal historical side threads (>3min old or killed) are ranked by lightweight ModTime/metadata FIRST;
+//     ONLY the top `historyLimit` (default 5; 0 = all up to 200) historical items undergo full transcript.jsonl
+//     parsing via inspectSideThreadMeta, skipping heavy disk reads for all truncated historical entries.
+func (ts *telemetryStore) discoverSessionFamilyPaginated(
+	mgr *agyManager,
+	rootCID string,
+	boundPID uint32,
+	getCachedTitle func(uint32) string,
+	historyLimit int,
+) sessionFamilyPageResult {
+	res := sessionFamilyPageResult{
+		Entries:      []AgySessionEntry{},
+		HistoryLimit: historyLimit,
+	}
 	if !isValidConvID(rootCID) {
-		return []AgySessionEntry{}, 0, 0
+		return res
 	}
 	prov, rawRootID := splitConvID(rootCID)
 	rootStats, _, rootMeta := ts.getFullForConversation(rootCID)
 
-	// Build main session entry (always first).
+	// Build main session entry (always first, never counted in history pagination).
 	mainTitle := mgr.getCustomTitle(rootCID)
 	mainPreview := ""
 	mainStatus := "idle"
@@ -1880,174 +2106,333 @@ func (ts *telemetryStore) discoverSessionFamily(
 	}
 
 	if !isAgyFamilyProvider(prov) || rawRootID == "" {
-		return []AgySessionEntry{mainEntry}, 0, 0
+		res.Entries = []AgySessionEntry{mainEntry}
+		return res
 	}
 
-	// Scan recent brain directories to locate direct child subagents & /btw side threads.
+	type sideCand struct {
+		rawID      string
+		fullCID    string
+		kind       string // "subagent" | "btw"
+		ref        *parentSubagentRef
+		fi         os.FileInfo
+		hasFile    bool
+		hdr        cachedSideHeader
+		side       cachedSideThreadMeta
+		fullParsed bool
+		status     string
+		updatedAt  string
+		sortNano   int64
+	}
+
+	parseTimeNano := func(s string) int64 {
+		if s == "" {
+			return 0
+		}
+		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+			return t.UnixNano()
+		}
+		if t, err := time.Parse(time.RFC3339, s); err == nil {
+			return t.UnixNano()
+		}
+		return 0
+	}
+
+	buildEntryFromCand := func(c *sideCand) AgySessionEntry {
+		if !c.fullParsed && c.hasFile {
+			c.side = ts.inspectSideThreadMeta(c.fullCID, c.fi)
+			c.fullParsed = true
+		}
+		if c.kind == "btw" {
+			title := c.side.title
+			if title == "" {
+				title = c.hdr.title
+			}
+			if title == "" {
+				title = "/btw 旁路提问"
+			}
+			status := c.status
+			if status == "" {
+				status = "done"
+				if c.fullParsed && isSessionActiveStatus(c.side.runState) {
+					status = c.side.runState
+				}
+			}
+			updated := c.side.updatedAt
+			if updated == "" {
+				updated = c.updatedAt
+			}
+			return AgySessionEntry{
+				ConversationID: c.fullCID,
+				Kind:           "btw",
+				Title:          title,
+				Status:         status,
+				Preview:        c.side.preview,
+				Model:          c.side.model,
+				StepCount:      c.side.stepCount,
+				UpdatedAt:      updated,
+			}
+		}
+
+		// Subagent entry
+		var role, agentType, refPrompt, refLastReply, refUpdated string
+		if c.ref != nil {
+			role = c.ref.Role
+			agentType = c.ref.AgentType
+			refPrompt = c.ref.Prompt
+			refLastReply = c.ref.LastReply
+			refUpdated = c.ref.UpdatedAt
+		}
+		title := role
+		if title == "" {
+			title = c.side.title
+		}
+		if title == "" {
+			title = c.hdr.title
+		}
+		if title == "" && refPrompt != "" {
+			title = firstMeaningfulLine(refPrompt, 40)
+		}
+		if title == "" {
+			title = "子 Agent " + c.rawID[:minInt(8, len(c.rawID))]
+		}
+		status := c.status
+		if status == "" {
+			status = "done"
+			switch {
+			case c.ref != nil && c.ref.Killed:
+				status = "killed"
+			case c.fullParsed && isSessionActiveStatus(c.side.runState):
+				status = c.side.runState
+			}
+		}
+		preview := c.side.preview
+		if preview == "" {
+			preview = refLastReply
+		}
+		if preview == "" && refPrompt != "" {
+			preview = firstMeaningfulLine(refPrompt, 80)
+		}
+		updated := c.side.updatedAt
+		if updated == "" {
+			updated = c.updatedAt
+		}
+		if updated == "" {
+			updated = refUpdated
+		}
+		return AgySessionEntry{
+			ConversationID: c.fullCID,
+			Kind:           "subagent",
+			Title:          title,
+			Role:           role,
+			AgentType:      agentType,
+			Status:         status,
+			Preview:        preview,
+			Model:          c.side.model,
+			StepCount:      c.side.stepCount,
+			UpdatedAt:      updated,
+		}
+	}
+
+	now := time.Now()
+	seenIDs := make(map[string]bool)
+	var activeCands []*sideCand
+	var historyCands []*sideCand
+
+	// 1. Inspect subagents referenced in parent transcript:
+	//    ONLY recently modified (<= 3min) non-killed subagents need upfront full parse to check if running;
+	//    older/killed ones defer full transcript parsing until after history pagination!
+	for _, subID := range rootMeta.subOrder {
+		ref := rootMeta.subagents[subID]
+		if ref == nil || subID == rawRootID || seenIDs[subID] {
+			continue
+		}
+		seenIDs[subID] = true
+		fullCID := formatConvID(prov, subID)
+		c := &sideCand{
+			rawID:   subID,
+			fullCID: fullCID,
+			kind:    "subagent",
+			ref:     ref,
+		}
+		if fi, err := os.Stat(agyTranscriptPathForProvider(prov, subID)); err == nil && !fi.IsDir() {
+			c.fi = fi
+			c.hasFile = true
+			c.updatedAt = fi.ModTime().UTC().Format(time.RFC3339)
+			c.sortNano = fi.ModTime().UnixNano()
+		} else {
+			c.updatedAt = ref.UpdatedAt
+			c.sortNano = parseTimeNano(ref.UpdatedAt)
+		}
+
+		res.SubagentCount++
+		if ref.Killed {
+			c.status = "killed"
+			historyCands = append(historyCands, c)
+			continue
+		}
+		if c.hasFile && now.Sub(c.fi.ModTime()) <= sideThreadRunningCutoff {
+			c.side = ts.inspectSideThreadMeta(fullCID, c.fi)
+			c.fullParsed = true
+			if isSessionActiveStatus(c.side.runState) {
+				c.status = c.side.runState
+				activeCands = append(activeCands, c)
+				continue
+			}
+		}
+		c.status = "done"
+		historyCands = append(historyCands, c)
+	}
+
+	// 2. Scan recent brain directories using lightweight 1-line header peek (NEVER full-scan unrelated or truncated dirs).
 	brainRoot := agyBrainDirForProvider(prov)
 	type dirCand struct {
 		id string
 		fi os.FileInfo
 	}
-	var cands []dirCand
+	var dirCands []dirCand
 	if dirEntries, err := os.ReadDir(brainRoot); err == nil {
 		for _, de := range dirEntries {
 			if !de.IsDir() {
 				continue
 			}
 			id := de.Name()
-			if id == rawRootID || !validConvIDRe.MatchString(id) {
+			if id == rawRootID || seenIDs[id] || !validConvIDRe.MatchString(id) {
 				continue
 			}
 			fi, err := os.Stat(agyTranscriptPathForProvider(prov, id))
 			if err != nil || fi.IsDir() {
 				continue
 			}
-			cands = append(cands, dirCand{id: id, fi: fi})
+			dirCands = append(dirCands, dirCand{id: id, fi: fi})
 		}
 	}
-	sort.Slice(cands, func(i, j int) bool {
-		return cands[i].fi.ModTime().After(cands[j].fi.ModTime())
+	sort.Slice(dirCands, func(i, j int) bool {
+		return dirCands[i].fi.ModTime().After(dirCands[j].fi.ModTime())
 	})
-	if len(cands) > 100 {
-		cands = cands[:100]
+	if len(dirCands) > 100 {
+		dirCands = dirCands[:100]
 	}
 
-	sideEntriesByID := make(map[string]AgySessionEntry)
-
-	// 1. Add all subagents referenced in the parent transcript first.
-	for _, subID := range rootMeta.subOrder {
-		ref := rootMeta.subagents[subID]
-		if ref == nil || subID == rawRootID {
+	for _, dc := range dirCands {
+		if seenIDs[dc.id] {
 			continue
 		}
-		var side cachedSideThreadMeta
-		hasFile := false
-		if fi, err := os.Stat(agyTranscriptPathForProvider(prov, subID)); err == nil && !fi.IsDir() {
-			side = ts.inspectSideThreadMeta(formatConvID(prov, subID), fi)
-			hasFile = true
-		}
-		title := ref.Role
-		if title == "" {
-			title = side.title
-		}
-		if title == "" && ref.Prompt != "" {
-			title = firstMeaningfulLine(ref.Prompt, 40)
-		}
-		if title == "" {
-			title = "子 Agent " + subID[:minInt(8, len(subID))]
-		}
-		status := "done"
-		switch {
-		case ref.Killed:
-			status = "killed"
-		case hasFile && side.runState == "running":
-			status = "running"
-		}
-		preview := side.preview
-		if preview == "" {
-			preview = ref.LastReply
-		}
-		if preview == "" && ref.Prompt != "" {
-			preview = firstMeaningfulLine(ref.Prompt, 80)
-		}
-		updated := side.updatedAt
-		if updated == "" {
-			updated = ref.UpdatedAt
-		}
-		sideEntriesByID[subID] = AgySessionEntry{
-			ConversationID: formatConvID(prov, subID),
-			Kind:           "subagent",
-			Title:          title,
-			Role:           ref.Role,
-			AgentType:      ref.AgentType,
-			Status:         status,
-			Preview:        preview,
-			Model:          side.model,
-			StepCount:      side.stepCount,
-			UpdatedAt:      updated,
-		}
-	}
-
-	// 2. Scan recent brain dirs to discover any additional child subagents (e.g. post-compaction) and /btw forks.
-	for _, c := range cands {
-		if _, exists := sideEntriesByID[c.id]; exists {
-			continue
-		}
-		side := ts.inspectSideThreadMeta(formatConvID(prov, c.id), c.fi)
-		switch side.kind {
+		fullCID := formatConvID(prov, dc.id)
+		hdr := ts.peekSideThreadHeader(fullCID, dc.fi)
+		var kind string
+		switch hdr.kind {
 		case "subagent":
-			if side.parentConvID != rawRootID {
+			if hdr.parentConvID != rawRootID {
 				continue
 			}
-			title := side.title
-			if title == "" {
-				title = "子 Agent " + c.id[:minInt(8, len(c.id))]
-			}
-			status := "done"
-			if side.runState == "running" {
-				status = "running"
-			}
-			sideEntriesByID[c.id] = AgySessionEntry{
-				ConversationID: formatConvID(prov, c.id),
-				Kind:           "subagent",
-				Title:          title,
-				Status:         status,
-				Preview:        side.preview,
-				Model:          side.model,
-				StepCount:      side.stepCount,
-				UpdatedAt:      side.updatedAt,
-			}
+			kind = "subagent"
+			res.SubagentCount++
 		case "btw":
-			if !matchesBtwToParent(side, rootMeta) {
+			if !matchesBtwHeaderToParent(hdr.kind, hdr.firstStepIndex, hdr.firstStepAt, rootMeta) {
 				continue
 			}
-			title := side.title
-			if title == "" {
-				title = "/btw 旁路提问"
-			}
-			status := "done"
-			if side.runState == "running" {
-				status = "running"
-			}
-			sideEntriesByID[c.id] = AgySessionEntry{
-				ConversationID: formatConvID(prov, c.id),
-				Kind:           "btw",
-				Title:          title,
-				Status:         status,
-				Preview:        side.preview,
-				Model:          side.model,
-				StepCount:      side.stepCount,
-				UpdatedAt:      side.updatedAt,
+			kind = "btw"
+			res.BtwCount++
+		default:
+			continue
+		}
+		seenIDs[dc.id] = true
+		c := &sideCand{
+			rawID:     dc.id,
+			fullCID:   fullCID,
+			kind:      kind,
+			fi:        dc.fi,
+			hasFile:   true,
+			hdr:       hdr,
+			updatedAt: dc.fi.ModTime().UTC().Format(time.RFC3339),
+			sortNano:  dc.fi.ModTime().UnixNano(),
+		}
+		if now.Sub(dc.fi.ModTime()) <= sideThreadRunningCutoff {
+			c.side = ts.inspectSideThreadMeta(fullCID, dc.fi)
+			c.fullParsed = true
+			if isSessionActiveStatus(c.side.runState) {
+				c.status = c.side.runState
+				activeCands = append(activeCands, c)
+				continue
 			}
 		}
+		c.status = "done"
+		historyCands = append(historyCands, c)
 	}
 
-	sides := make([]AgySessionEntry, 0, len(sideEntriesByID))
-	for _, e := range sideEntriesByID {
-		if e.Kind == "subagent" {
-			subCount++
-		} else if e.Kind == "btw" {
-			btwCount++
+	sort.SliceStable(activeCands, func(i, j int) bool {
+		if activeCands[i].sortNano != activeCands[j].sortNano {
+			return activeCands[i].sortNano > activeCands[j].sortNano
 		}
-		sides = append(sides, e)
-	}
-	sort.Slice(sides, func(i, j int) bool {
-		ri := sides[i].Status == "running"
-		rj := sides[j].Status == "running"
-		if ri != rj {
-			return ri
-		}
-		return sides[i].UpdatedAt > sides[j].UpdatedAt
+		return activeCands[i].updatedAt > activeCands[j].updatedAt
 	})
-	if len(sides) > 24 {
-		sides = sides[:24]
-	}
+	sort.SliceStable(historyCands, func(i, j int) bool {
+		if historyCands[i].sortNano != historyCands[j].sortNano {
+			return historyCands[i].sortNano > historyCands[j].sortNano
+		}
+		return historyCands[i].updatedAt > historyCands[j].updatedAt
+	})
 
-	out := make([]AgySessionEntry, 0, 1+len(sides))
+	res.HistoryTotal = len(historyCands)
+	maxLoadable := res.HistoryTotal
+	if maxLoadable > maxMonitorHistoryLimit {
+		maxLoadable = maxMonitorHistoryLimit
+	}
+	effectiveCap := maxLoadable
+	if historyLimit > 0 && historyLimit < effectiveCap {
+		effectiveCap = historyLimit
+	}
+	selectedHistory := historyCands[:effectiveCap]
+	res.HistoryShown = len(selectedHistory)
+	// P1-2: Once all loadable items (up to maxMonitorHistoryLimit) are shown, or when caller asked
+	// for "all"/0/-1 (historyLimit==0), report has_more=false so UI never loops on "load more".
+	res.HistoryHasMore = historyLimit > 0 && res.HistoryShown < maxLoadable
+
+	out := make([]AgySessionEntry, 0, 1+len(activeCands)+len(selectedHistory))
 	out = append(out, mainEntry)
-	out = append(out, sides...)
-	return out, subCount, btwCount
+	for _, c := range activeCands {
+		out = append(out, buildEntryFromCand(c))
+	}
+	// Heavy transcript.jsonl parsing happens ONLY for the selected top-N historical entries!
+	for _, c := range selectedHistory {
+		out = append(out, buildEntryFromCand(c))
+	}
+	res.Entries = out
+	return res
+}
+
+// resolveSideThreadTitle looks up a concise title for an active subagent/btw thread that fell
+// outside the current paginated history window (P2-4). Uses rootMeta + lightweight 1-line header peek.
+func (ts *telemetryStore) resolveSideThreadTitle(rootCID, activeCID string) string {
+	if ts == nil || !isValidConvID(activeCID) {
+		return ""
+	}
+	prov, rawActiveID := splitConvID(activeCID)
+	if !isAgyFamilyProvider(prov) || rawActiveID == "" {
+		return ""
+	}
+	if isValidConvID(rootCID) {
+		_, _, rootMeta := ts.getFullForConversation(rootCID)
+		if ref := rootMeta.subagents[rawActiveID]; ref != nil {
+			if strings.TrimSpace(ref.Role) != "" {
+				return strings.TrimSpace(ref.Role)
+			}
+			if strings.TrimSpace(ref.Prompt) != "" {
+				return firstMeaningfulLine(ref.Prompt, 40)
+			}
+		}
+	}
+	if fi, err := os.Stat(agyTranscriptPathForProvider(prov, rawActiveID)); err == nil && !fi.IsDir() {
+		hdr := ts.peekSideThreadHeader(activeCID, fi)
+		if strings.TrimSpace(hdr.title) != "" {
+			return strings.TrimSpace(hdr.title)
+		}
+		if hdr.kind == "btw" {
+			return "/btw 旁路提问"
+		}
+	}
+	return "子 Agent " + rawActiveID[:minInt(8, len(rawActiveID))]
 }
 
 const staleBgTaskCutoff = 10 * time.Minute
@@ -2056,6 +2441,12 @@ const oneShotTimerExpiryGrace = 15 * time.Second
 func refreshTaskLogStats(tasks []AgyBgTask, transcriptMod time.Time) {
 	now := time.Now()
 	for i := range tasks {
+		// Skip os.Stat I/O for already-finished historical tasks during fast telemetry polling;
+		// finished task log sizes are populated lazily ONLY for the paginated shown slice.
+		if !isBgTaskActiveStatus(tasks[i].Status) {
+			tasks[i].Stage = ""
+			continue
+		}
 		var startedAt time.Time
 		var lastTouch time.Time
 		if tasks[i].StartedAt != "" {
@@ -2068,7 +2459,7 @@ func refreshTaskLogStats(tasks []AgyBgTask, transcriptMod time.Time) {
 			}
 		}
 		var logModNano int64
-		if tasks[i].LogPath != "" && (tasks[i].Status == "running" || tasks[i].LogBytes == 0) {
+		if tasks[i].LogPath != "" {
 			if fi, err := os.Stat(tasks[i].LogPath); err == nil {
 				tasks[i].LogBytes = fi.Size()
 				logModNano = fi.ModTime().UnixNano()
@@ -2122,12 +2513,130 @@ func refreshTaskLogStats(tasks []AgyBgTask, transcriptMod time.Time) {
 			tasks[i].Stage = ""
 		}
 	}
-	// Keep genuinely running tasks at top after stale-status cleanup.
+	// Keep genuinely active tasks at top after stale-status cleanup.
 	sort.SliceStable(tasks, func(i, j int) bool {
-		ri := tasks[i].Status == "running"
-		rj := tasks[j].Status == "running"
+		ri := isBgTaskActiveStatus(tasks[i].Status)
+		rj := isBgTaskActiveStatus(tasks[j].Status)
 		return ri && !rj
 	})
+}
+
+type monitorTasksPageResult struct {
+	Tasks          []AgyBgTask
+	HistoryTotal   int
+	HistoryShown   int
+	HistoryHasMore bool
+	HistoryLimit   int
+}
+
+func taskRecencyTimeNano(t AgyBgTask) int64 {
+	for _, s := range []string{t.UpdatedAt, t.StartedAt} {
+		if s == "" {
+			continue
+		}
+		if parsed, err := time.Parse(time.RFC3339Nano, s); err == nil {
+			return parsed.UnixNano()
+		}
+		if parsed, err := time.Parse(time.RFC3339, s); err == nil {
+			return parsed.UnixNano()
+		}
+	}
+	return 0
+}
+
+// paginateMonitorTasks keeps 100% of active/running tasks, sorts terminal historical tasks by latest
+// timestamp descending, slices history to `historyLimit` (default 5; 0 = all up to 200), and ONLY
+// performs cached lazy log-file os.Stat enrichment on the selected shown historical tasks.
+func (ts *telemetryStore) paginateMonitorTasks(tasks []AgyBgTask, historyLimit int) monitorTasksPageResult {
+	res := monitorTasksPageResult{
+		Tasks:        []AgyBgTask{},
+		HistoryLimit: historyLimit,
+	}
+	if len(tasks) == 0 {
+		return res
+	}
+	var active []AgyBgTask
+	var history []AgyBgTask
+	for _, t := range tasks {
+		if isBgTaskActiveStatus(t.Status) {
+			active = append(active, t)
+		} else {
+			history = append(history, t)
+		}
+	}
+	sort.SliceStable(history, func(i, j int) bool {
+		ti := taskRecencyTimeNano(history[i])
+		tj := taskRecencyTimeNano(history[j])
+		if ti != tj {
+			return ti > tj
+		}
+		return false
+	})
+
+	res.HistoryTotal = len(history)
+	maxLoadable := res.HistoryTotal
+	if maxLoadable > maxMonitorHistoryLimit {
+		maxLoadable = maxMonitorHistoryLimit
+	}
+	effectiveCap := maxLoadable
+	if historyLimit > 0 && historyLimit < effectiveCap {
+		effectiveCap = historyLimit
+	}
+	selectedHistory := make([]AgyBgTask, effectiveCap)
+	copy(selectedHistory, history[:effectiveCap])
+
+	// Lazy log stat ONLY for the shown historical tasks, backed by a bounded RAM cache (P2-2)
+	// so repeated polling after expanding 50..200 historical tasks does not repeatedly stat disk.
+	for i := range selectedHistory {
+		if selectedHistory[i].LogPath != "" && selectedHistory[i].LogBytes == 0 {
+			logKey := strings.ToLower(filepath.Clean(selectedHistory[i].LogPath))
+			if ts != nil {
+				ts.mu.RLock()
+				cached, ok := ts.finishedTaskLogByPath[logKey]
+				ts.mu.RUnlock()
+				if ok {
+					selectedHistory[i].LogBytes = cached.logBytes
+					if selectedHistory[i].UpdatedAt == "" && cached.updatedAt != "" {
+						selectedHistory[i].UpdatedAt = cached.updatedAt
+					}
+					continue
+				}
+			}
+			if hookPtr := onFinishedTaskLogStatForTest.Load(); hookPtr != nil && *hookPtr != nil {
+				(*hookPtr)(selectedHistory[i].TaskID)
+			}
+			if fi, err := os.Stat(selectedHistory[i].LogPath); err == nil {
+				logBytes := fi.Size()
+				modStr := fi.ModTime().UTC().Format(time.RFC3339)
+				selectedHistory[i].LogBytes = logBytes
+				if selectedHistory[i].UpdatedAt == "" {
+					selectedHistory[i].UpdatedAt = modStr
+				}
+				if ts != nil {
+					ts.mu.Lock()
+					if ts.finishedTaskLogByPath == nil {
+						ts.finishedTaskLogByPath = make(map[string]cachedFinishedTaskLogStat)
+					}
+					if len(ts.finishedTaskLogByPath) > 512 {
+						ts.finishedTaskLogByPath = make(map[string]cachedFinishedTaskLogStat)
+					}
+					ts.finishedTaskLogByPath[logKey] = cachedFinishedTaskLogStat{
+						logBytes:  logBytes,
+						updatedAt: modStr,
+					}
+					ts.mu.Unlock()
+				}
+			}
+		}
+	}
+
+	res.HistoryShown = len(selectedHistory)
+	res.HistoryHasMore = historyLimit > 0 && res.HistoryShown < maxLoadable
+	out := make([]AgyBgTask, 0, len(active)+len(selectedHistory))
+	out = append(out, active...)
+	out = append(out, selectedHistory...)
+	res.Tasks = out
+	return res
 }
 
 func extractActiveTimers(tasks []AgyBgTask) []AgyTimerSummary {
@@ -2277,6 +2786,9 @@ func (ts *telemetryStore) countRunningSubagentsFromMeta(prov, rawRootID string, 
 		}
 		fi, err := os.Stat(agyTranscriptPathForProvider(prov, subID))
 		if err != nil || fi.IsDir() {
+			continue
+		}
+		if time.Since(fi.ModTime()) > sideThreadRunningCutoff {
 			continue
 		}
 		side := ts.inspectSideThreadMeta(formatConvID(prov, subID), fi)
