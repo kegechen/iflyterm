@@ -189,6 +189,7 @@ class VoiceCallActivity : AppCompatActivity() {
     private var drivingBlindMode: Boolean = false
     private var dismissedUndoBanner: Boolean = false
     private var renderedDecisionKey: String = ""
+    private var dismissedDecisionKey: String = ""
     private var lastAnnouncedDecisionKey: String = ""
     private var decisionSubmitting: Boolean = false
     private val selectedQuestionIndices = LinkedHashSet<Int>()
@@ -1501,7 +1502,7 @@ class VoiceCallActivity : AppCompatActivity() {
         when {
             st.pttHolding -> {
                 drivingPttBtn.text = "正在长说，松手发送"
-                drivingPttBtn.background = pillRippleBg(0xFF059669.toInt(), dp(18).toFloat(), strokeColor = 0xFF6EE7B7.toInt())
+                drivingPttBtn.background = pillRippleBg(0xFF047857.toInt(), dp(18).toFloat(), strokeColor = 0xFF6EE7B7.toInt())
                 drivingPttBtn.setTextColor(Color.WHITE)
                 drivingPttBtn.contentDescription = "正在按住长说，松手立即发送"
             }
@@ -1650,7 +1651,8 @@ class VoiceCallActivity : AppCompatActivity() {
             else -> ""
         }
         if (key.isEmpty()) {
-            if (renderedDecisionKey.isNotEmpty()) {
+            dismissedDecisionKey = ""
+            if (renderedDecisionKey.isNotEmpty() || decisionCardScroll.visibility == View.VISIBLE) {
                 renderedDecisionKey = ""
                 decisionSubmitting = false
                 selectedQuestionIndices.clear()
@@ -1660,10 +1662,18 @@ class VoiceCallActivity : AppCompatActivity() {
             }
             return
         }
+        if (key == dismissedDecisionKey) {
+            if (decisionCardScroll.visibility != View.GONE) {
+                decisionCardScroll.visibility = View.GONE
+                applyDrivingModeLayout(st)
+            }
+            return
+        }
         if (key == renderedDecisionKey) {
             decisionCardScroll.visibility = View.VISIBLE
             return
         }
+        dismissedDecisionKey = ""
         renderedDecisionKey = key
         decisionSubmitting = false
         selectedQuestionIndices.clear()
@@ -1801,11 +1811,25 @@ class VoiceCallActivity : AppCompatActivity() {
         decisionCardContainer.addView(card)
     }
 
+    private fun setDecisionCardControlsEnabled(root: View, enabled: Boolean) {
+        if (root.isClickable) {
+            root.isEnabled = enabled
+            root.alpha = if (enabled) 1f else 0.55f
+        }
+        if (root is android.view.ViewGroup) {
+            for (i in 0 until root.childCount) {
+                setDecisionCardControlsEnabled(root.getChildAt(i), enabled)
+            }
+        }
+    }
+
     private fun submitAuthDecision(st: VoiceSessionService.UiState, promptId: String, optionKey: String, anchor: View) {
         if (decisionSubmitting || optionKey.isBlank()) return
         decisionSubmitting = true
-        anchor.isEnabled = false
-        anchor.alpha = 0.6f
+        val submittedKey = renderedDecisionKey
+        val origLabel = (anchor as? TextView)?.text?.toString()
+        setDecisionCardControlsEnabled(decisionCardContainer, false)
+        if (anchor is TextView) anchor.text = "提交中…"
         val app = AgyChatApp.instance
         val tag = HostTag(app.getActiveHostId(), app.currentHostEpoch())
         val reqPid = st.focusWtPid
@@ -1836,18 +1860,18 @@ class VoiceCallActivity : AppCompatActivity() {
             res.onSuccess { authRes ->
                 if (authRes.ok) {
                     Toast.makeText(this@VoiceCallActivity, "已提交确认结果", Toast.LENGTH_SHORT).show()
-                    renderedDecisionKey = ""
+                    dismissedDecisionKey = submittedKey
                     decisionCardContainer.removeAllViews()
                     decisionCardScroll.visibility = View.GONE
                     applyDrivingModeLayout(latestUiState)
                 } else {
-                    anchor.isEnabled = true
-                    anchor.alpha = 1f
+                    setDecisionCardControlsEnabled(decisionCardContainer, true)
+                    if (anchor is TextView && origLabel != null) anchor.text = origLabel
                     Toast.makeText(this@VoiceCallActivity, "确认已变更或提交失败：${authRes.error.ifBlank { authRes.code }}", Toast.LENGTH_SHORT).show()
                 }
             }.onFailure { err ->
-                anchor.isEnabled = true
-                anchor.alpha = 1f
+                setDecisionCardControlsEnabled(decisionCardContainer, true)
+                if (anchor is TextView && origLabel != null) anchor.text = origLabel
                 Toast.makeText(this@VoiceCallActivity, "提交失败：${err.message ?: "网络异常"}", Toast.LENGTH_SHORT).show()
             }
         }
@@ -2010,7 +2034,10 @@ class VoiceCallActivity : AppCompatActivity() {
     ) {
         if (decisionSubmitting || indices.isEmpty()) return
         decisionSubmitting = true
-        anchor.isEnabled = false
+        val submittedKey = renderedDecisionKey
+        val origLabel = (anchor as? TextView)?.text?.toString()
+        setDecisionCardControlsEnabled(decisionCardContainer, false)
+        if (anchor is TextView) anchor.text = "提交中…"
         val app = AgyChatApp.instance
         val tag = HostTag(app.getActiveHostId(), app.currentHostEpoch())
         val reqPid = st.focusWtPid
@@ -2044,16 +2071,20 @@ class VoiceCallActivity : AppCompatActivity() {
                     "已提交回答"
                 }
                 Toast.makeText(this@VoiceCallActivity, okMsg, Toast.LENGTH_SHORT).show()
-                renderedDecisionKey = ""
+                dismissedDecisionKey = submittedKey
                 selectedQuestionIndices.clear()
                 decisionCardContainer.removeAllViews()
                 decisionCardScroll.visibility = View.GONE
                 applyDrivingModeLayout(latestUiState)
             }.onFailure { err ->
-                anchor.isEnabled = true
+                setDecisionCardControlsEnabled(decisionCardContainer, true)
+                if (anchor is TextView && origLabel != null) anchor.text = origLabel
+                if (!q.isMultiSelect && anchor is LinearLayout) {
+                    anchor.background = pillRippleBg(0xFF1C2940.toInt(), dp(14).toFloat(), strokeColor = 0xFF2D405E.toInt())
+                }
                 val msg = err.message.orEmpty()
                 if (msg.contains("question_expired", ignoreCase = true) || msg.contains("409")) {
-                    renderedDecisionKey = ""
+                    dismissedDecisionKey = submittedKey
                     decisionCardContainer.removeAllViews()
                     decisionCardScroll.visibility = View.GONE
                     applyDrivingModeLayout(latestUiState)

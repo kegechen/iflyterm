@@ -153,6 +153,8 @@ class MainActivity : AppCompatActivity() {
     private var latestPayload: ConversationsPayload? = null
     private var selectedRoleFilterKey: String = ""
     private var lastRoleFilterSig: String = ""
+    private var selectedAttentionFilter: Wave3AndroidLogic.AttentionFilterMode = Wave3AndroidLogic.AttentionFilterMode.NONE
+    private var lastAttentionStripSig: String = ""
     private var searchQuery: String = ""
     private var searchJob: Job? = null
     private var isServerSearching: Boolean = false
@@ -196,9 +198,12 @@ class MainActivity : AppCompatActivity() {
             lastFedHostsFetchMs = 0L
             selectedRoleFilterKey = ""
             lastRoleFilterSig = ""
+            selectedAttentionFilter = Wave3AndroidLogic.AttentionFilterMode.NONE
+            lastAttentionStripSig = ""
             if (::binding.isInitialized) {
                 binding.barRoleFilter.visibility = View.GONE
                 binding.barRoleFilter.removeAllViews()
+                binding.llAttentionStrip.removeAllViews()
             }
             updateFedLockdownPill(false)
             pendingSkeletonCaptureRunnable?.let { binding.rvConversations.removeCallbacks(it) }
@@ -544,8 +549,6 @@ class MainActivity : AppCompatActivity() {
         binding.btnOpenAuthUrl.setOnClickListener { openAuthInBrowser() }
         binding.btnAddMenu.setOnClickListener { showAddPopoverMenu(it) }
         binding.btnMainMore.setOnClickListener { showMainMoreMenu() }
-        binding.btnAttnReview.setOnClickListener { jumpToNextAttentionSession(SessionStateHelper.STATE_NEEDS_REVIEW) }
-        binding.btnAttnError.setOnClickListener { jumpToNextAttentionSession(SessionStateHelper.STATE_ERROR) }
 
         binding.btnSearchClear.setOnClickListener {
             binding.etSearch.setText("")
@@ -597,6 +600,18 @@ class MainActivity : AppCompatActivity() {
                 cachedFed != null && cachedFed.hosts.isNotEmpty() -> "${cachedFed.hosts.size} 台主机"
                 else -> "未配对"
             }
+            hostItems.add(
+                GlobalMoreSheetHelper.MenuItem.Action(
+                    title = "多模型圆桌讨论",
+                    subtitle = "2~5 席受控只读评审或头脑风暴，随时急停与一键采纳共识"
+                ) {
+                    Wave3RoundtableSheetHelper.showRoundtableHubSheet(
+                        activity = this@MainActivity,
+                        scope = scope,
+                        activeTabs = latestPayload?.tabs.orEmpty()
+                    )
+                }
+            )
             hostItems.add(
                 GlobalMoreSheetHelper.MenuItem.Action(
                     title = "跨主机协同与互信",
@@ -695,7 +710,33 @@ class MainActivity : AppCompatActivity() {
         if (active == null) {
             binding.tvHostSwitcher.text = "iFlyTerm · 添加主机 ▾"
             binding.tvAppVersion.text = appVersionLabel
+            binding.viewCrossHostAttentionDot.visibility = View.GONE
+            binding.btnHostSwitcher.contentDescription = "添加或切换主机"
         } else {
+            // W3-A: Cross-host attention dot (zero extra polling; reads only in-memory cached payloads)
+            val allHosts = app.listHosts()
+            val cachedByHost = HashMap<String, ConversationsPayload>()
+            for (h in allHosts) {
+                if (h.id != active.id) {
+                    ChatSessionStore.getCachedConversations(h.id)?.let { cachedByHost[h.id] = it }
+                }
+            }
+            val crossAttn = Wave3AndroidLogic.computeCrossHostAttention(active.id, cachedByHost)
+            if (crossAttn.hasAny) {
+                val dp = resources.displayMetrics.density
+                val dotColor = Color.parseColor(if (crossAttn.hasError) "#DC2626" else "#D97706")
+                val strokeColor = ContextCompat.getColor(this, R.color.bg_surface)
+                binding.viewCrossHostAttentionDot.background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(dotColor)
+                    setStroke((1.5f * dp).toInt().coerceAtLeast(1), strokeColor)
+                }
+                binding.viewCrossHostAttentionDot.visibility = View.VISIBLE
+                binding.btnHostSwitcher.contentDescription = "当前主机 ${active.name}，另有 ${crossAttn.hostCount} 台主机有待处理项，点击切换主机"
+            } else {
+                binding.viewCrossHostAttentionDot.visibility = View.GONE
+                binding.btnHostSwitcher.contentDescription = "当前主机 ${active.name}，点击切换主机"
+            }
             val osTag = if (active.osHint.isNotBlank()) "[${active.osBadge()}] " else ""
             val health = app.getServerHealth(active.id)
             val upgradeStatus = ServerUpgradeManager.getHostStatus(active.id, health)
@@ -3173,16 +3214,63 @@ class MainActivity : AppCompatActivity() {
             binding.barRoleFilter.removeAllViews()
             return
         }
-        val screenWidthDp = resources.configuration.screenWidthDp
-        val maxVisible = when {
-            screenWidthDp >= 440 -> 4
-            screenWidthDp >= 370 -> 3
-            else -> 2
+        val dp = resources.displayMetrics.density
+        val availW = (binding.barRoleFilter.width - binding.barRoleFilter.paddingLeft - binding.barRoleFilter.paddingRight)
+            .takeIf { it > (120 * dp).toInt() }
+            ?: (resources.displayMetrics.widthPixels - (28 * dp).toInt()).coerceAtLeast((240 * dp).toInt())
+        if (binding.barRoleFilter.tag != "role_filter_layout_bound") {
+            binding.barRoleFilter.tag = "role_filter_layout_bound"
+            binding.barRoleFilter.addOnLayoutChangeListener { v, left, _, right, _, oldLeft, _, oldRight, _ ->
+                if ((right - left) != (oldRight - oldLeft) && (right - left) > 0) {
+                    v.post {
+                        if (!isFinishing && !isDestroyed) {
+                            latestPayload?.let { renderRoleFilterBar(it) }
+                        }
+                    }
+                }
+            }
         }
+        val gapPx = (6 * dp).toInt()
+        val chipMaxW = ((availW - gapPx) / 2).coerceIn((68 * dp).toInt(), (116 * dp).toInt())
+        val measurePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = android.util.TypedValue.applyDimension(
+                android.util.TypedValue.COMPLEX_UNIT_SP,
+                12f,
+                resources.displayMetrics
+            )
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val allChipW = (measurePaint.measureText("全部") + 24f * dp).toInt()
+        val chipPadExtra = (22f * dp).toInt()
+        // Measure how many role chips fit cleanly on one row without ever clipping "+N ▾" off-screen (P0-A2).
+        val activeEntry = if (selectedRoleFilterKey.isNotEmpty()) entries.firstOrNull { it.key == selectedRoleFilterKey } else null
+        val orderedForFit = if (activeEntry != null) {
+            listOf(activeEntry) + entries.filter { it.key != activeEntry.key }
+        } else {
+            entries
+        }
+        var maxVisible = 0
+        for (candidateCount in orderedForFit.size downTo 1) {
+            val overflowCount = orderedForFit.size - candidateCount
+            val moreW = if (overflowCount > 0) {
+                gapPx + (measurePaint.measureText("+$overflowCount ▾") + 22f * dp).toInt()
+            } else 0
+            var usedW = allChipW + moreW
+            for (i in 0 until candidateCount) {
+                val e = orderedForFit[i]
+                val rawW = (measurePaint.measureText("${e.badge} ${e.count}") + chipPadExtra).toInt()
+                usedW += gapPx + rawW.coerceAtMost(chipMaxW)
+            }
+            if (usedW <= availW) {
+                maxVisible = candidateCount
+                break
+            }
+        }
+        maxVisible = maxVisible.coerceAtLeast(1)
         val packed = RoleFilterLogic.packSingleRow(entries, selectedRoleFilterKey, maxVisible)
         selectedRoleFilterKey = packed.resolvedActiveKey
         val sig = buildString {
-            append(selectedRoleFilterKey).append('|').append(maxVisible).append('|')
+            append(selectedRoleFilterKey).append('|').append(maxVisible).append('|').append(chipMaxW).append('|')
             append(ThemeHelper.isNightMode(this@MainActivity)).append('|')
             for (e in entries) {
                 append(e.key).append(':').append(e.badge).append(':').append(e.color).append(':').append(e.count).append(';')
@@ -3193,9 +3281,7 @@ class MainActivity : AppCompatActivity() {
         lastRoleFilterSig = sig
         binding.barRoleFilter.removeAllViews()
 
-        val dp = resources.displayMetrics.density
         val night = ThemeHelper.isNightMode(this)
-        val gapPx = (6 * dp).toInt()
         val accentBlue = ContextCompat.getColor(this, R.color.accent_blue)
         val pillBg = ContextCompat.getColor(this, R.color.bg_badge)
         val borderSubtle = ContextCompat.getColor(this, R.color.border_subtle)
@@ -3264,7 +3350,7 @@ class MainActivity : AppCompatActivity() {
                 setTypeface(null, Typeface.BOLD)
                 maxLines = 1
                 ellipsize = android.text.TextUtils.TruncateAt.END
-                maxWidth = (118 * dp).toInt()
+                maxWidth = chipMaxW
                 gravity = Gravity.CENTER
                 minHeight = (44 * dp).toInt()
                 if (active) {
@@ -3364,6 +3450,9 @@ class MainActivity : AppCompatActivity() {
         latestPayload = payload
         renderRoleFilterBar(payload)
         val activeRoleKey = selectedRoleFilterKey
+        val attnCounts = Wave3AndroidLogic.computeAttentionCounts(payload.tabs)
+        selectedAttentionFilter = Wave3AndroidLogic.resolveActiveAttentionFilter(selectedAttentionFilter, attnCounts)
+        val activeAttentionFilter = selectedAttentionFilter
         val hostId = AgyChatApp.instance.getActiveHostId()
         val dynamicSort = AgyChatApp.instance.isDynamicConversationSortEnabled()
         orderStabilizer.syncAnchors(
@@ -3380,6 +3469,7 @@ class MainActivity : AppCompatActivity() {
         val tabComparator = orderStabilizer.tabComparator(dynamicSort, ::effectiveActivityMs)
         val chatTabs = payload.tabs.filter { t ->
             if (!RoleFilterLogic.matchesRoleFilter(t.role, activeRoleKey)) return@filter false
+            if (!Wave3AndroidLogic.matchesAttentionFilter(t, activeAttentionFilter)) return@filter false
             val code = UiFormatHelper.shortSessionCode(t.conversationId)
             val contentHit = hasServerHits && (
                 (t.conversationId.isNotBlank() && serverSearchHitsByConvId.containsKey(t.conversationId)) ||
@@ -3469,15 +3559,19 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        val otherTabs = payload.tabs.filter { t ->
-            if (!RoleFilterLogic.matchesRoleFilter(t.role, activeRoleKey)) return@filter false
-            !t.hasAgy && (q.isEmpty() ||
-                matchesAliasQuery(t.alias, q) ||
-                t.title.lowercase(Locale.ROOT).contains(q) ||
-                t.cwd.lowercase(Locale.ROOT).contains(q) ||
-                t.stateReason.lowercase(Locale.ROOT).contains(q) ||
-                matchesRoleQuery(t.role, q))
-        }.sortedWith(tabComparator)
+        val otherTabs = if (activeAttentionFilter != Wave3AndroidLogic.AttentionFilterMode.NONE) {
+            emptyList()
+        } else {
+            payload.tabs.filter { t ->
+                if (!RoleFilterLogic.matchesRoleFilter(t.role, activeRoleKey)) return@filter false
+                !t.hasAgy && (q.isEmpty() ||
+                    matchesAliasQuery(t.alias, q) ||
+                    t.title.lowercase(Locale.ROOT).contains(q) ||
+                    t.cwd.lowercase(Locale.ROOT).contains(q) ||
+                    t.stateReason.lowercase(Locale.ROOT).contains(q) ||
+                    matchesRoleQuery(t.role, q))
+            }.sortedWith(tabComparator)
+        }
         if (otherTabs.isNotEmpty()) {
             rows.add(ListRow.Header("other_tabs", "其他活跃终端（右滑置顶 · 长按更多）"))
             otherTabs.forEach { t ->
@@ -3485,7 +3579,13 @@ class MainActivity : AppCompatActivity() {
                 rows.add(ListRow.TabRow(t, "", isDismissingState = dismissing))
             }
         }
-        val allUnboundHistory = if (q.isEmpty() && activeRoleKey.isEmpty()) allUnboundHistoryRaw.filter { !isFoldedAStudioConv(it) } else allUnboundHistoryRaw
+        val allUnboundHistory = if (activeAttentionFilter != Wave3AndroidLogic.AttentionFilterMode.NONE) {
+            emptyList()
+        } else if (q.isEmpty() && activeRoleKey.isEmpty()) {
+            allUnboundHistoryRaw.filter { !isFoldedAStudioConv(it) }
+        } else {
+            allUnboundHistoryRaw
+        }
         val unboundById = allUnboundHistory.associateBy { it.conversationId }
         val history: List<AgyConversationSummary> = if (q.isEmpty()) {
             allUnboundHistory
@@ -3635,17 +3735,18 @@ class MainActivity : AppCompatActivity() {
                     binding.etSearch.requestFocus()
                 }
             )
-        } else if (activeRoleKey.isNotEmpty()) {
+        } else if (activeRoleKey.isNotEmpty() || activeAttentionFilter != Wave3AndroidLogic.AttentionFilterMode.NONE) {
             renderHomeContentMode(
                 mode = HomeContentMode.EMPTY_SEARCH,
-                title = "当前角色下暂无会话",
-                subtitle = "该角色筛选条件下没有匹配的活跃终端或历史对话",
+                title = "当前筛选无匹配会话",
+                subtitle = "当前角色或状态筛选条件下没有匹配的会话",
                 visualType = EmptyVisualType.ICON,
                 iconRes = R.drawable.ic_search,
                 iconTintRes = R.color.text_muted,
-                secondaryText = "显示全部角色",
+                secondaryText = "清空筛选",
                 onSecondary = {
                     selectedRoleFilterKey = ""
+                    selectedAttentionFilter = Wave3AndroidLogic.AttentionFilterMode.NONE
                     latestPayload?.let { renderPayload(it) }
                 }
             )
@@ -3882,83 +3983,154 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateAttentionSummaryBar(payload: ConversationsPayload) {
-        var reviewCount = 0
-        var errorCount = 0
-        for (t in payload.tabs) {
-            if (!SessionStateHelper.isFiveStateTab(t.hasAgy, t.runState)) continue
-            when (t.runState) {
-                SessionStateHelper.STATE_NEEDS_REVIEW -> reviewCount++
-                SessionStateHelper.STATE_ERROR -> errorCount++
-            }
-        }
-        if (reviewCount == 0 && errorCount == 0) {
+        val counts = Wave3AndroidLogic.computeAttentionCounts(payload.tabs)
+        if (counts.isEmpty) {
+            selectedAttentionFilter = Wave3AndroidLogic.AttentionFilterMode.NONE
+            lastAttentionStripSig = ""
             binding.barAttentionSummary.visibility = View.GONE
-            binding.btnAttnReview.visibility = View.GONE
-            binding.btnAttnError.visibility = View.GONE
-            attentionReviewCycleIdx = -1
-            attentionErrorCycleIdx = -1
+            binding.llAttentionStrip.removeAllViews()
             return
         }
+        val night = ThemeHelper.isNightMode(this)
+        val sig = "${counts.urgent}|${counts.running}|${counts.error}|${selectedAttentionFilter.wireKey}|$night"
         binding.barAttentionSummary.visibility = View.VISIBLE
-        if (reviewCount > 0) {
-            binding.btnAttnReview.visibility = View.VISIBLE
-            binding.btnAttnReview.setSessionState(
-                runState = SessionStateHelper.STATE_NEEDS_REVIEW,
-                label = "待确认 $reviewCount"
+        if (sig == lastAttentionStripSig && binding.llAttentionStrip.childCount > 0) return
+        lastAttentionStripSig = sig
+        binding.llAttentionStrip.removeAllViews()
+
+        val dp = resources.displayMetrics.density
+        val insetV = (5 * dp).toInt()
+        val padV = (9 * dp).toInt()
+        val gapPx = (6 * dp).toInt()
+        val rippleBlue = ContextCompat.getColor(this, R.color.fed_ripple_blue)
+
+        fun addAttentionPill(
+            mode: Wave3AndroidLogic.AttentionFilterMode,
+            label: String,
+            fgColor: Int,
+            bgColor: Int,
+            activeBgColor: Int,
+            activeFgColor: Int
+        ) {
+            val active = selectedAttentionFilter == mode
+            val fill = if (active) activeBgColor else bgColor
+            val fg = if (active) activeFgColor else fgColor
+            val content = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 999f * dp
+                setColor(fill)
+                if (!active) {
+                    setStroke((1 * dp).toInt().coerceAtLeast(1), androidx.core.graphics.ColorUtils.setAlphaComponent(fgColor, if (night) 76 else 52))
+                }
+            }
+            val mask = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 999f * dp
+                setColor(Color.WHITE)
+            }
+            val ripple = android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(rippleBlue),
+                content,
+                mask
             )
-        } else {
-            binding.btnAttnReview.visibility = View.GONE
-            attentionReviewCycleIdx = -1
-        }
-        if (errorCount > 0) {
-            binding.btnAttnError.visibility = View.VISIBLE
-            binding.btnAttnError.setSessionState(
-                runState = SessionStateHelper.STATE_ERROR,
-                label = "出错 $errorCount"
+            val tv = TextView(this).apply {
+                text = label
+                textSize = 12f
+                fontFeatureSettings = "tnum"
+                setTypeface(null, Typeface.BOLD)
+                maxLines = 1
+                gravity = Gravity.CENTER
+                minHeight = (44 * dp).toInt()
+                setTextColor(fg)
+                background = android.graphics.drawable.InsetDrawable(ripple, 0, insetV, 0, insetV)
+                setPadding((11 * dp).toInt(), padV, (11 * dp).toInt(), padV)
+                isClickable = true
+                isFocusable = true
+                contentDescription = if (active) "已筛选$label，点击取消筛选" else "点击筛选$label"
+                setOnClickListener {
+                    selectedAttentionFilter = if (selectedAttentionFilter == mode) {
+                        Wave3AndroidLogic.AttentionFilterMode.NONE
+                    } else {
+                        mode
+                    }
+                    latestPayload?.let { renderPayload(it) }
+                }
+            }
+            binding.llAttentionStrip.addView(
+                tv,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = gapPx
+                }
             )
-        } else {
-            binding.btnAttnError.visibility = View.GONE
-            attentionErrorCycleIdx = -1
         }
-    }
 
-    private fun jumpToNextAttentionSession(targetState: String) {
-        if (targetState != SessionStateHelper.STATE_NEEDS_REVIEW && targetState != SessionStateHelper.STATE_ERROR) return
-        adapter.closeOpenSwipe(animate = false)
-        // Clear active search & role filters so the target card is guaranteed to be visible in static order.
-        if (searchQuery.isNotEmpty()) {
-            binding.etSearch.setText("")
+        if (counts.urgent > 0) {
+            addAttentionPill(
+                mode = Wave3AndroidLogic.AttentionFilterMode.URGENT,
+                label = "待处理 ${counts.urgent}",
+                fgColor = Color.parseColor(if (night) "#FBBF24" else "#92400E"),
+                bgColor = Color.parseColor(if (night) "#24F59E0B" else "#FFFBEB"),
+                activeBgColor = Color.parseColor(if (night) "#FBBF24" else "#92400E"),
+                activeFgColor = if (night) Color.parseColor("#0F172A") else Color.WHITE
+            )
         }
-        if (selectedRoleFilterKey.isNotEmpty()) {
-            selectedRoleFilterKey = ""
-            latestPayload?.let { renderPayload(it) }
+        if (counts.running > 0) {
+            addAttentionPill(
+                mode = Wave3AndroidLogic.AttentionFilterMode.RUNNING,
+                label = "运行中 ${counts.running}",
+                fgColor = Color.parseColor(if (night) "#A5B4FC" else "#4338CA"),
+                bgColor = Color.parseColor(if (night) "#246366F1" else "#EEF2FF"),
+                activeBgColor = Color.parseColor(if (night) "#A5B4FC" else "#4338CA"),
+                activeFgColor = if (night) Color.parseColor("#0F172A") else Color.WHITE
+            )
         }
-        val currentRows = adapter.currentRows()
-        val matching = currentRows.filterIsInstance<ListRow.TabRow>().filter { row ->
-            SessionStateHelper.isFiveStateTab(row.tab.hasAgy, row.tab.runState) &&
-                row.tab.runState == targetState
+        if (counts.error > 0) {
+            addAttentionPill(
+                mode = Wave3AndroidLogic.AttentionFilterMode.ERROR,
+                label = "异常 ${counts.error}",
+                fgColor = Color.parseColor(if (night) "#FCA5A5" else "#B91C1C"),
+                bgColor = Color.parseColor(if (night) "#29EF4444" else "#FEF2F2"),
+                activeBgColor = Color.parseColor(if (night) "#FCA5A5" else "#B91C1C"),
+                activeFgColor = if (night) Color.parseColor("#0F172A") else Color.WHITE
+            )
         }
-        if (matching.isEmpty()) return
-
-        val nextIdx = if (targetState == SessionStateHelper.STATE_NEEDS_REVIEW) {
-            attentionReviewCycleIdx = (attentionReviewCycleIdx + 1) % matching.size
-            attentionReviewCycleIdx
-        } else {
-            attentionErrorCycleIdx = (attentionErrorCycleIdx + 1) % matching.size
-            attentionErrorCycleIdx
-        }
-        val targetRow = matching[nextIdx]
-        val targetPos = adapter.findPositionByStableKey(targetRow.stableKey)
-        if (targetPos < 0) return
-
-        val lm = binding.rvConversations.layoutManager as? LinearLayoutManager ?: return
-        val topOffset = (16 * resources.displayMetrics.density).toInt()
-        lm.scrollToPositionWithOffset(targetPos, topOffset)
-        binding.rvConversations.post {
-            if (isFinishing || isDestroyed) return@post
-            val vh = binding.rvConversations.findViewHolderForAdapterPosition(targetPos) as? ConversationListAdapter.ItemVH
-                ?: return@post
-            vh.flashAttentionHighlight(targetState)
+        if (selectedAttentionFilter != Wave3AndroidLogic.AttentionFilterMode.NONE) {
+            val clearFg = Color.parseColor(if (night) "#CBD5E1" else "#334155")
+            val clearBg = Color.parseColor(if (night) "#1E293B" else "#F1F5F9")
+            val content = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 999f * dp
+                setColor(clearBg)
+            }
+            val mask = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 999f * dp
+                setColor(Color.WHITE)
+            }
+            val ripple = android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(rippleBlue),
+                content,
+                mask
+            )
+            val btnClear = TextView(this).apply {
+                text = "× 清除"
+                textSize = 12f
+                setTypeface(null, Typeface.BOLD)
+                maxLines = 1
+                gravity = Gravity.CENTER
+                minHeight = (44 * dp).toInt()
+                setTextColor(clearFg)
+                background = android.graphics.drawable.InsetDrawable(ripple, 0, insetV, 0, insetV)
+                setPadding((10 * dp).toInt(), padV, (10 * dp).toInt(), padV)
+                isClickable = true
+                isFocusable = true
+                contentDescription = "清除状态筛选"
+                setOnClickListener {
+                    selectedAttentionFilter = Wave3AndroidLogic.AttentionFilterMode.NONE
+                    latestPayload?.let { renderPayload(it) }
+                }
+            }
+            binding.llAttentionStrip.addView(btnClear)
         }
     }
 
@@ -4641,6 +4813,56 @@ class MainActivity : AppCompatActivity() {
             )
         )
 
+        // W3-C: [单 Agent | 圆桌讨论] top segmented switch
+        val launchModeTrack = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = GradientDrawable().apply {
+                cornerRadius = 10f * dp
+                setColor(ContextCompat.getColor(this@MainActivity, R.color.bg_badge))
+                setStroke((1 * dp).toInt().coerceAtLeast(1), ContextCompat.getColor(this@MainActivity, R.color.border_subtle))
+            }
+            setPadding((3 * dp).toInt(), (3 * dp).toInt(), (3 * dp).toInt(), (3 * dp).toInt())
+        }
+        val tabSingleAgent = TextView(this).apply {
+            text = "单 Agent 对话"
+            textSize = 12.5f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            minHeight = (44 * dp).toInt()
+            setTextColor(Color.WHITE)
+            background = GradientDrawable().apply {
+                cornerRadius = 8f * dp
+                setColor(ContextCompat.getColor(this@MainActivity, R.color.accent_blue))
+            }
+        }
+        val tabRoundtable = TextView(this).apply {
+            text = "圆桌讨论（2~5 席）"
+            textSize = 12.5f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            minHeight = (44 * dp).toInt()
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                hideKeyboard(root)
+                sheet.dismiss()
+                Wave3RoundtableSheetHelper.showCreateRoundtableSheet(
+                    activity = this@MainActivity,
+                    scope = scope,
+                    activeTabs = latestPayload?.tabs.orEmpty()
+                )
+            }
+        }
+        launchModeTrack.addView(tabSingleAgent, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (3 * dp).toInt() })
+        launchModeTrack.addView(tabRoundtable, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        root.addView(
+            launchModeTrack,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = (8 * dp).toInt()
+            }
+        )
+
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, (4 * dp).toInt(), 0, (4 * dp).toInt())
@@ -5282,6 +5504,8 @@ class MainActivity : AppCompatActivity() {
         roleQuickWrap.addView(ThemeHelper.createFieldLabel(this, "初始角色（可选，创建后自动绑定）"))
         val roleQuickScroll = android.widget.HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
+            isHorizontalFadingEdgeEnabled = true
+            setFadingEdgeLength((24 * dp).toInt())
         }
         val roleQuickRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -5496,12 +5720,8 @@ class MainActivity : AppCompatActivity() {
                 val args = etArgs.text.toString().trim()
                 val cwd = etCwd.text.toString().trim().ifEmpty { AgyChatApp.DEFAULT_LAUNCH_CWD }
                 app.saveLaunchDefaults(cmd, args, cwd)
-                val lowCmdCheck = cmd.lowercase(Locale.US)
-                val initRoleForNewTab = if (lowCmdCheck in setOf(
-                        "pwsh", "pwsh.exe", "powershell", "powershell.exe",
-                        "cmd", "cmd.exe", "zsh", "bash", "sh", "fish"
-                    )
-                ) null else selectedInitialRole
+                val isPlainShell = RoleFilterLogic.isPlainShellCommand(cmd)
+                val initRoleForNewTab = if (isPlainShell) null else selectedInitialRole
                 sheet.dismiss()
                 scope.launch {
                     try {
@@ -5529,11 +5749,6 @@ class MainActivity : AppCompatActivity() {
                         }
                         Toast.makeText(this@MainActivity, "已创建终端标签 PID=$pid", Toast.LENGTH_SHORT).show()
                         loadConversations(showErrors = false)
-                        val lowCmd = cmd.lowercase(Locale.US)
-                        val isPlainShell = lowCmd in setOf(
-                            "pwsh", "pwsh.exe", "powershell", "powershell.exe",
-                            "cmd", "cmd.exe", "zsh", "bash", "sh", "fish"
-                        )
                         val intent = if (!isPlainShell) {
                             Intent(this@MainActivity, ChatActivity::class.java).apply {
                                 putExtra(ChatActivity.EXTRA_HOST_ID, reqTag.hostId)

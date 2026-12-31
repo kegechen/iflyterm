@@ -1348,7 +1348,7 @@ object MonitorSheetHelper {
                         tLabel to ContextCompat.getColor(context, R.color.status_indigo)
                     }
                     t.status == "running" -> {
-                        val stageLabel = if (t.stage.isNotBlank()) "⏳ ${t.stage}" else "⏳ 运行中"
+                        val stageLabel = if (t.stage.isNotBlank()) "● ${t.stage}" else "● 运行中"
                         stageLabel to ContextCompat.getColor(context, R.color.accent_blue)
                     }
                     t.status == "failed" -> "✗ 失败(${t.exitCode ?: -1})" to ContextCompat.getColor(context, R.color.status_red)
@@ -1366,7 +1366,7 @@ object MonitorSheetHelper {
                 }
                 val descPrefix = if (!t.isTimer && t.label.isNotBlank()) {
                     val (icon, lbl) = UiFormatHelper.taskKindIconAndLabel(t.kind, t.label)
-                    "$icon [$lbl] "
+                    if (icon.isNotBlank()) "$icon [$lbl] " else "[$lbl] "
                 } else ""
                 val tvDesc = TextView(context).apply {
                     text = descPrefix + t.description.ifBlank { t.taskId }
@@ -1588,7 +1588,7 @@ object MonitorSheetHelper {
 
         val (stLabel, stColor) = when (eb.status) {
             "ok" -> "● 在线" to ContextCompat.getColor(context, R.color.status_green)
-            "timeout" -> "⏳ 超时" to ContextCompat.getColor(context, R.color.status_amber)
+            "timeout" -> "● 超时" to ContextCompat.getColor(context, R.color.status_amber)
             else -> "○ 离线/不可达" to ContextCompat.getColor(context, R.color.text_muted)
         }
         row.addView(TextView(context).apply {

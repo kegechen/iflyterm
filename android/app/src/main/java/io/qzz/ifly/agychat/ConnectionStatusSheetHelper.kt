@@ -114,10 +114,11 @@ object ConnectionStatusSheetHelper {
         MetricLoadTier.CRITICAL -> Color.parseColor(if (night) "#F87171" else "#B91C1C")
     }
 
-    private fun metricBarColor(tier: MetricLoadTier): Int = when (tier) {
-        MetricLoadTier.NORMAL -> Color.parseColor("#3B82F6")
-        MetricLoadTier.WARN -> Color.parseColor("#F59E0B")
-        MetricLoadTier.CRITICAL -> Color.parseColor("#EF4444")
+    private fun metricBarColor(tier: MetricLoadTier, night: Boolean): Int = when (tier) {
+        // WCAG 1.4.11 (>= 3.0:1 against #E2E8F0 light track and #334155 dark track)
+        MetricLoadTier.NORMAL -> Color.parseColor(if (night) "#60A5FA" else "#2563EB")
+        MetricLoadTier.WARN -> Color.parseColor(if (night) "#FBBF24" else "#B45309")
+        MetricLoadTier.CRITICAL -> Color.parseColor(if (night) "#F87171" else "#DC2626")
     }
 
     fun show(
@@ -147,6 +148,7 @@ object ConnectionStatusSheetHelper {
         sheet.behavior.isDraggable = false
 
         var metricsJob: Job? = null
+        var p2pRefreshJob: Job? = null
         var skeletonAnim: ObjectAnimator? = null
         var lastManualRefreshAtMs = 0L
         var isMetricsLoading = false
@@ -162,6 +164,8 @@ object ConnectionStatusSheetHelper {
             sheetClosed = true
             metricsJob?.cancel()
             metricsJob = null
+            p2pRefreshJob?.cancel()
+            p2pRefreshJob = null
             stopSkeletonAnim()
             onSheetDismissed(sheet)
         }
@@ -367,6 +371,8 @@ object ConnectionStatusSheetHelper {
             }
         )
 
+        var renderStatusAndDetailsRef: (() -> Unit)? = null
+
         // =========================================================================
         // Layer 3: Compact 3-Segment P2P Strategy (RELAY only) + Collapsible Technical Details
         // =========================================================================
@@ -484,6 +490,18 @@ object ConnectionStatusSheetHelper {
                             Toast.LENGTH_SHORT
                         ).show()
                         onP2PModeChanged()
+                        p2pRefreshJob?.cancel()
+                        p2pRefreshJob = scope.launch {
+                            kotlinx.coroutines.delay(350L)
+                            if (!sheetClosed &&
+                                !activity.isFinishing &&
+                                !activity.isDestroyed &&
+                                app.currentHostEpoch() == reqTag.epoch &&
+                                app.getActiveHostId() == reqTag.hostId
+                            ) {
+                                renderStatusAndDetailsRef?.invoke()
+                            }
+                        }
                     }
                 }
                 segViews.add(modeVal to tvSeg)
@@ -747,12 +765,12 @@ object ConnectionStatusSheetHelper {
                         effectiveRtt <= 0 -> Triple("在线", accentColor, ColorUtils.setAlphaComponent(accentColor, if (night) 42 else 26))
                         effectiveRtt < 120 -> Triple(
                             "信号优 · ${effectiveRtt}ms",
-                            Color.parseColor(if (night) "#4ADE80" else "#15803D"),
+                            Color.parseColor(if (night) "#4ADE80" else "#166534"),
                             ColorUtils.setAlphaComponent(Color.parseColor("#22C55E"), if (night) 42 else 26)
                         )
                         effectiveRtt < 350 -> Triple(
                             "信号中 · ${effectiveRtt}ms",
-                            Color.parseColor(if (night) "#FBBF24" else "#B45309"),
+                            Color.parseColor(if (night) "#FBBF24" else "#92400E"),
                             ColorUtils.setAlphaComponent(Color.parseColor("#F59E0B"), if (night) 42 else 26)
                         )
                         else -> Triple(
@@ -869,6 +887,7 @@ object ConnectionStatusSheetHelper {
             }
             detailsBody.addView(btnDiagRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
+        renderStatusAndDetailsRef = ::renderStatusAndDetails
 
         // =========================================================================
         // Helper: Render Layer 2 Host Metrics 4 States (disconnected / loading / loaded / error)
@@ -876,7 +895,7 @@ object ConnectionStatusSheetHelper {
         fun buildGaugeColumn(label: String, percent: Double, subtitle: String): LinearLayout {
             val tier = HostMetricsHelper.loadTier(percent)
             val valColor = metricValueColor(tier, night)
-            val barColor = metricBarColor(tier)
+            val barColor = metricBarColor(tier, night)
             val trackColor = Color.parseColor(if (night) "#334155" else "#E2E8F0")
 
             return LinearLayout(activity).apply {
@@ -964,8 +983,9 @@ object ConnectionStatusSheetHelper {
             stopSkeletonAnim()
             isMetricsLoading = true
             btnMetricsRefresh.visibility = View.VISIBLE
+            btnMetricsRefresh.text = "获取中…"
             btnMetricsRefresh.isEnabled = false
-            btnMetricsRefresh.alpha = 0.45f
+            btnMetricsRefresh.alpha = 0.55f
             metricsBodyContainer.removeAllViews()
 
             val skelColor = Color.parseColor(if (night) "#334155" else "#E2E8F0")
@@ -1024,6 +1044,7 @@ object ConnectionStatusSheetHelper {
             stopSkeletonAnim()
             isMetricsLoading = false
             btnMetricsRefresh.visibility = View.VISIBLE
+            btnMetricsRefresh.text = "刷新"
             btnMetricsRefresh.isEnabled = true
             btnMetricsRefresh.alpha = 1f
             metricsBodyContainer.removeAllViews()
@@ -1074,6 +1095,7 @@ object ConnectionStatusSheetHelper {
             stopSkeletonAnim()
             isMetricsLoading = false
             btnMetricsRefresh.visibility = if (isLegacyUnsupported) View.GONE else View.VISIBLE
+            btnMetricsRefresh.text = "刷新"
             btnMetricsRefresh.isEnabled = true
             btnMetricsRefresh.alpha = 1f
             metricsBodyContainer.removeAllViews()
@@ -1206,6 +1228,32 @@ object ConnectionStatusSheetHelper {
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f)
         )
         body.addView(footerRow)
+
+        // W3-B DoctorEngine 5-Item Health Self-Check & Auto-Fix entry
+        val btnDoctorCheck = MaterialButton(
+            activity,
+            null,
+            com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = "运行全面自检与自愈"
+            textSize = 13f
+            minHeight = (44 * dp).toInt()
+            insetTop = 0
+            insetBottom = 0
+            setIconResource(R.drawable.ic_doctor_shield)
+            iconSize = (16 * dp).toInt()
+            iconPadding = (6 * dp).toInt()
+            setOnClickListener {
+                sheet.dismiss()
+                Wave3DoctorSheetHelper.show(activity, scope, initialRefresh = true)
+            }
+        }
+        body.addView(
+            btnDoctorCheck,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (8 * dp).toInt()
+            }
+        )
 
         if (isErrorMode) {
             val quickLinks = LinearLayout(activity).apply {

@@ -311,6 +311,7 @@ class ChatActivity : AppCompatActivity() {
 
     private var voiceWaveAnimJob: Job? = null
     private var lastConsumedVoiceDraftSeq: Long = 0L
+    private var inlineVoiceComposerEditMode: Boolean = false
     private var lastInlineMicMuted: Boolean? = null
     private var lastInlineMicRouteKey: String = ""
     private var lastInlineSpeakerRoute: Int = -1 // 0=earpiece, 1=speaker, 2=bt, 3=wired
@@ -2672,8 +2673,16 @@ class ChatActivity : AppCompatActivity() {
             binding.tvFedTurnText.text = FedUiHelper.formatActiveTurnHeadline(turn, nowMs)
             binding.btnFedTakeover.text = if (turn.doneSent) "中断并接管" else "强制终止并接管"
             binding.llFedTurnBanner.visibility = View.VISIBLE
+            binding.tvFedTurnText.setOnClickListener {
+                FedSheetHelper.showFedApprovalsSheet(
+                    activity = this,
+                    scope = scope,
+                    filterWtPid = boundPid
+                )
+            }
         } else {
             binding.llFedTurnBanner.visibility = View.GONE
+            binding.tvFedTurnText.setOnClickListener(null)
         }
     }
 
@@ -4161,6 +4170,7 @@ class ChatActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        composerVoiceController?.onPauseOrStop()
         if (::inlineAudioPlayer.isInitialized) {
             inlineAudioPlayer.pauseIfPlaying()
         }
@@ -4237,9 +4247,15 @@ class ChatActivity : AppCompatActivity() {
                 io.qzz.ifly.agychat.voice.VoiceSessionService.ACTION_SEND_NOW
             )
         }
+        binding.btnReturnToInlineVoice.setOnClickListener {
+            inlineVoiceComposerEditMode = false
+            binding.barReturnToInlineVoice.visibility = View.GONE
+            renderInlineVoiceCallState(io.qzz.ifly.agychat.voice.VoiceSessionService.state.value)
+        }
         binding.btnVoiceDispatchToInput.setOnClickListener {
             val pending = io.qzz.ifly.agychat.voice.VoiceSessionService.state.value.pendingDispatch
             if (pending != null) {
+                inlineVoiceComposerEditMode = true
                 io.qzz.ifly.agychat.voice.VoiceSessionService.sendCommand(
                     this,
                     io.qzz.ifly.agychat.voice.VoiceSessionService.ACTION_SAVE_DISPATCH_TO_DRAFT
@@ -4248,6 +4264,8 @@ class ChatActivity : AppCompatActivity() {
                 }
                 binding.cardInlineVoiceCall.visibility = View.GONE
                 binding.cardComposer.visibility = View.VISIBLE
+                binding.barReturnToInlineVoice.visibility = View.VISIBLE
+                binding.etMessage.requestFocus()
             }
         }
         binding.btnVoiceDispatchConfirm.setOnClickListener {
@@ -4308,6 +4326,8 @@ class ChatActivity : AppCompatActivity() {
 
         val activeForThisChat = st.running && isVoiceCallTargetChat(st.boundHostId, st.focusWtPid, st.focusConvId)
         if (!activeForThisChat) {
+            inlineVoiceComposerEditMode = false
+            binding.barReturnToInlineVoice.visibility = View.GONE
             if (binding.cardInlineVoiceCall.visibility != View.GONE) {
                 binding.cardInlineVoiceCall.visibility = View.GONE
                 binding.cardComposer.visibility = View.VISIBLE
@@ -4316,6 +4336,18 @@ class ChatActivity : AppCompatActivity() {
             return
         }
 
+        if (inlineVoiceComposerEditMode) {
+            if (binding.cardInlineVoiceCall.visibility != View.GONE) {
+                binding.cardInlineVoiceCall.visibility = View.GONE
+            }
+            if (binding.cardComposer.visibility != View.VISIBLE) {
+                binding.cardComposer.visibility = View.VISIBLE
+            }
+            binding.barReturnToInlineVoice.visibility = View.VISIBLE
+            return
+        }
+
+        binding.barReturnToInlineVoice.visibility = View.GONE
         if (binding.cardComposer.visibility != View.GONE) {
             binding.cardComposer.visibility = View.GONE
             binding.cardInlineVoiceCall.visibility = View.VISIBLE
@@ -4683,6 +4715,8 @@ class ChatActivity : AppCompatActivity() {
         runCatching { activeBtwSheet?.dismiss() }
         activeBtwSheet = null
         resetFedTransientState()
+        inlineVoiceComposerEditMode = false
+        binding.barReturnToInlineVoice.visibility = View.GONE
         composerVoiceController?.onSessionSwitched()
         if (forceResetBlank || newConvId.isBlank()) {
             BtwSheetHelper.clearPidCache(boundHostId, boundPid)
@@ -6446,6 +6480,8 @@ class ChatActivity : AppCompatActivity() {
         runCatching { activeBtwSheet?.dismiss() }
         activeBtwSheet = null
         resetFedTransientState()
+        inlineVoiceComposerEditMode = false
+        binding.barReturnToInlineVoice.visibility = View.GONE
         composerVoiceController?.onSessionSwitched()
 
         // Persist current session's scroll position and (for main session) unsent draft without breaking its tab binding.
@@ -7442,9 +7478,9 @@ class ChatActivity : AppCompatActivity() {
         binding.etMessage.isEnabled = !isSending
         renderPendingImagesPanel()
 
-        // Show direct Alt+M steer button right next to Send when main session is busy and user has text or images.
+        // Show direct Alt+M steer button right next to Send when main session is busy and user has text or images (blocked while dictating).
         binding.btnSteerSend.visibility =
-            if (isMainRunning && hasPayload && boundPid > 0L && !isSending && !isImportingImages) View.VISIBLE else View.GONE
+            if (isMainRunning && hasPayload && boundPid > 0L && !isSending && !isImportingImages && !isDictating) View.VISIBLE else View.GONE
         binding.etMessage.hint = when {
             isSending -> "发送中…"
             isImportingImages -> "正在读取图片…"
@@ -7566,6 +7602,9 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun onSteerSendClicked() {
+        if (composerVoiceController?.isDictating() == true) {
+            return
+        }
         if (inFlightPastedImages > 0) {
             Toast.makeText(this, "正在读取图片，请稍候", Toast.LENGTH_SHORT).show()
             return
@@ -10606,6 +10645,14 @@ class ChatMessageAdapter(
     }
 
     class AssistantVH(private val b: ItemChatAssistantBinding) : RecyclerView.ViewHolder(b.root) {
+        companion object {
+            private val thinkingStartMsById = object : LinkedHashMap<String, Long>(64, 0.75f, true) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean = size > 256
+            }
+            private val thinkingEndMsById = object : LinkedHashMap<String, Long>(64, 0.75f, true) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean = size > 256
+            }
+        }
         private var boundItemId: String = ""
         private var boundContentKey: String = ""
         private var boundFileCardsVersion: Long = -1L
@@ -10664,26 +10711,55 @@ class ChatMessageAdapter(
         ) {
             if (item.thinking.isNotBlank()) {
                 val open = expandedSet.contains(item.id)
-                b.boxThinking.visibility = View.VISIBLE
-                b.tvThinkingToggle.text = if (open) "深度思考 · 点击收起 ▴" else "深度思考 · 点击展开 ▾"
-                b.tvThinkingBody.visibility = if (open) View.VISIBLE else View.GONE
-                b.llThinkingFooter.visibility = if (open) View.VISIBLE else View.GONE
-                if (open) {
-                    if (!b.tvThinkingBody.hasSelection()) {
-                        b.tvThinkingBody.text = item.thinking
-                        SelectableLinkMovementMethod.ensureSelectable(b.tvThinkingBody)
-                    }
-                    selectionController.attach(
-                        tv = b.tvThinkingBody,
-                        meta = SelectionHostMeta(
-                            hostId = "think:${item.id}",
-                            kind = SelectionHostKind.THINKING,
-                            item = item
-                        ),
-                        onActionModeDestroyed = { flushPendingContentIfIdle() }
-                    )
+                val nowMs = System.currentTimeMillis()
+                val isStreamingThinking = (item.status == "running" || item.status == "streaming") && item.content.isBlank()
+                val startMs = thinkingStartMsById.getOrPut(item.id) { nowMs }
+                val endMs = if (isStreamingThinking) {
+                    nowMs
                 } else {
-                    selectionController.detach(b.tvThinkingBody)
+                    thinkingEndMsById.getOrPut(item.id) { nowMs }
+                }
+                val elapsedSec = ((endMs - startMs) / 1000L).coerceAtLeast(0L)
+                val summaryPrefix = Wave3AndroidLogic.formatThinkingSummary(elapsedSec, isStreamingThinking)
+                b.boxThinking.visibility = View.VISIBLE
+                when {
+                    open -> {
+                        b.tvThinkingToggle.text = "$summaryPrefix · 收起 ▴"
+                        b.tvThinkingBody.visibility = View.VISIBLE
+                        b.tvThinkingBody.maxLines = Integer.MAX_VALUE
+                        b.tvThinkingBody.ellipsize = null
+                        b.llThinkingFooter.visibility = View.VISIBLE
+                        if (!b.tvThinkingBody.hasSelection()) {
+                            b.tvThinkingBody.text = item.thinking
+                            SelectableLinkMovementMethod.ensureSelectable(b.tvThinkingBody)
+                        }
+                        selectionController.attach(
+                            tv = b.tvThinkingBody,
+                            meta = SelectionHostMeta(
+                                hostId = "think:${item.id}",
+                                kind = SelectionHostKind.THINKING,
+                                item = item
+                            ),
+                            onActionModeDestroyed = { flushPendingContentIfIdle() }
+                        )
+                    }
+                    isStreamingThinking -> {
+                        // W3-D: 3-line live peek while thinking streams (never pushes content off-screen)
+                        b.tvThinkingToggle.text = "$summaryPrefix · 展开全文 ▾"
+                        b.tvThinkingBody.visibility = View.VISIBLE
+                        b.tvThinkingBody.maxLines = 3
+                        b.tvThinkingBody.ellipsize = android.text.TextUtils.TruncateAt.START
+                        b.tvThinkingBody.text = item.thinking.trim()
+                        b.llThinkingFooter.visibility = View.GONE
+                        selectionController.detach(b.tvThinkingBody)
+                    }
+                    else -> {
+                        // W3-D: Auto-collapse to 1-line summary bar with duration once thinking finishes
+                        b.tvThinkingToggle.text = "$summaryPrefix · 展开 ▾"
+                        b.tvThinkingBody.visibility = View.GONE
+                        b.llThinkingFooter.visibility = View.GONE
+                        selectionController.detach(b.tvThinkingBody)
+                    }
                 }
                 val toggleThinking = View.OnClickListener {
                     if (expandedSet.contains(item.id)) expandedSet.remove(item.id) else expandedSet.add(item.id)
@@ -12214,42 +12290,47 @@ class ChatMessageAdapter(
                 else -> "done"
             }
             val icon = when (status) {
-                "running" -> "⏳"
+                "running" -> "●"
                 "warn" -> "⚠\uFE0E"
                 "error" -> "✗"
                 else -> "✓"
             }
+            val catSummary = Wave3AndroidLogic.summarizeToolGroup(
+                tools = allTools,
+                fallbackCount = totalTools,
+                fallbackFailed = if (allTools.isEmpty()) errorCount else 0
+            )
             val headerText = when (status) {
                 "running" -> {
                     val activeName = runningTool?.name.orEmpty()
-                    val detail = extractToolDetail(runningTool, 42)
+                    val detail = extractToolDetail(runningTool, 36)
                     when {
                         activeName.isNotBlank() && detail.isNotBlank() ->
-                            "$icon 调用了 $totalTools 个工具 · 正在执行: $activeName · $detail"
+                            "$icon ${catSummary.categoryText} · 执行中: $activeName · $detail"
                         activeName.isNotBlank() ->
-                            "$icon 调用了 $totalTools 个工具 · 正在执行: $activeName"
-                        else -> "$icon 调用了 $totalTools 个工具 · 执行中"
+                            "$icon ${catSummary.categoryText} · 执行中: $activeName"
+                        else -> "$icon ${catSummary.categoryText} · 执行中"
                     }
                 }
                 "warn", "error" -> {
                     val errName = errorTool?.name.orEmpty()
-                    val detail = extractToolDetail(errorTool, 48)
-                    val prefix = if (status == "warn") "${errorCount} 项出错" else "全部出错 ($errorCount)"
+                    val detail = extractToolDetail(errorTool, 42)
+                    val prefix = "${errorCount} 项失败"
                     when {
                         errName.isNotBlank() && detail.isNotBlank() ->
-                            "$icon 调用了 $totalTools 个工具 · $prefix: $errName · $detail"
+                            "$icon ${catSummary.categoryText} · $prefix: $errName · $detail"
                         errName.isNotBlank() ->
-                            "$icon 调用了 $totalTools 个工具 · $prefix: $errName"
-                        else -> "$icon 调用了 $totalTools 个工具 · $prefix"
+                            "$icon ${catSummary.categoryText} · $prefix: $errName"
+                        else -> "$icon ${catSummary.categoryText} · $prefix"
                     }
                 }
-                else -> "$icon 调用了 $totalTools 个工具"
+                else -> "$icon ${catSummary.categoryText} · 全部成功"
             }
             b.tvToolHeader.text = headerText
             val headerColor = when (status) {
                 "running", "warn" -> R.color.status_amber_text
                 "error" -> R.color.status_red_text
-                else -> R.color.text_secondary
+                else -> R.color.status_green_text
             }
             b.tvToolHeader.setTextColor(ContextCompat.getColor(b.root.context, headerColor))
 
@@ -12264,7 +12345,15 @@ class ChatMessageAdapter(
                 val ctx = b.root.context
                 val inf = LayoutInflater.from(ctx)
                 val dp = ctx.resources.displayMetrics.density
-                for (subItem in groupItems) {
+                // W3-D: Surface failed tool items first on expand so errors are immediately visible.
+                val orderedChildren = if (errorCount > 0) {
+                    val failedItems = groupItems.filter { it.status == "error" || it.tools.any { t -> t.status == "error" } }
+                    val restItems = groupItems.filterNot { it.status == "error" || it.tools.any { t -> t.status == "error" } }
+                    failedItems + restItems
+                } else {
+                    groupItems
+                }
+                for (subItem in orderedChildren) {
                     val subBinding = ItemChatToolBinding.inflate(inf, b.llToolGroupChildren, false)
                     subBinding.root.setPadding(0, (3 * dp).toInt(), 0, (3 * dp).toInt())
                     ToolVH(subBinding).bind(subItem, expandedSet, onCopyText, onFreeSelectText)
@@ -12312,7 +12401,7 @@ class ChatMessageAdapter(
                 else -> "done"
             }
             val icon = when (effStatus) {
-                "running" -> "⏳"
+                "running" -> "●"
                 "warn" -> "⚠\uFE0E"
                 "error" -> "✗"
                 else -> "✓"

@@ -1,6 +1,7 @@
 package io.qzz.ifly.agychat.voice
 
 import android.Manifest
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
@@ -10,6 +11,7 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.InsetDrawable
+import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.RippleDrawable
 import android.net.Uri
 import android.os.Handler
@@ -23,6 +25,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -84,7 +87,10 @@ class ComposerVoiceController(
     private var polishJob: Job? = null
     private var undoJob: Job? = null
     private var polishCooldownUntilMs: Long = 0L
+    private var polishCooldownEndRunnable: Runnable? = null
     private var justDictatedChars: Int = 0
+    private var polishPulseActive: Boolean = false
+    private var polishPulseAnimator: ValueAnimator? = null
     private var polishPulseEndRunnable: Runnable? = null
 
     // Dictation insertion tracking (inserts at cursor without clobbering existing draft)
@@ -183,6 +189,11 @@ class ComposerVoiceController(
 
     fun onComposerTextChanged(text: String) {
         if (!engine.isRunning()) {
+            val trimmedLen = text.trim().let { it.codePointCount(0, it.length) }
+            if (trimmedLen < VoiceWave2Logic.POLISH_POST_DICTATION_MIN_CHARS) {
+                justDictatedChars = 0
+                stopPolishGuidePulse()
+            }
             updateVisibility()
         }
     }
@@ -190,12 +201,22 @@ class ComposerVoiceController(
     fun onServerDraftUpdated(undoAvailable: Boolean) {
         serverUndoAvailable = undoAvailable
         if (undoAvailable) {
+            localUndoPreviousText = null
             showUndoBar("已更新草稿")
         }
     }
 
     fun onSessionSwitched() {
         sessionEpoch++
+        polishPulseEndRunnable?.let { mainHandler.removeCallbacks(it) }
+        polishPulseEndRunnable = null
+        polishCooldownEndRunnable?.let { mainHandler.removeCallbacks(it) }
+        polishCooldownEndRunnable = null
+        pttPressRunnable?.let { mainHandler.removeCallbacks(it) }
+        pttPressRunnable = null
+        stopPolishGuidePulse()
+        pttModeActive = false
+        dictationCancelArmed = false
         engine.cancel()
         polishJob?.cancel()
         polishJob = null
@@ -205,6 +226,8 @@ class ComposerVoiceController(
         justDictatedChars = 0
         localUndoPreviousText = null
         serverUndoAvailable = false
+        btnVoiceDictate.imageTintList = ColorStateList.valueOf(ContextCompat.getColor(activity, R.color.icon_secondary))
+        btnUndoAction.isEnabled = true
         barDictation.visibility = View.GONE
         barPolishPreview.visibility = View.GONE
         barDraftUndo.visibility = View.GONE
@@ -226,7 +249,12 @@ class ComposerVoiceController(
 
     fun dispose() {
         polishPulseEndRunnable?.let { mainHandler.removeCallbacks(it) }
+        polishPulseEndRunnable = null
+        polishCooldownEndRunnable?.let { mainHandler.removeCallbacks(it) }
+        polishCooldownEndRunnable = null
         pttPressRunnable?.let { mainHandler.removeCallbacks(it) }
+        pttPressRunnable = null
+        stopPolishGuidePulse()
         statusFetchJob?.cancel()
         polishJob?.cancel()
         undoJob?.cancel()
@@ -280,20 +308,43 @@ class ComposerVoiceController(
         return RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask)
     }
 
-    private fun styleToolbarControls() {
+    private fun applyPolishPillStyle(highlighted: Boolean, pulseAlpha: Float = 1f) {
         val night = ThemeHelper.isNightMode(activity)
         val fg = Color.parseColor(if (night) "#A5B4FC" else "#4F46E5")
-        val bg = Color.parseColor(if (night) "#266366F1" else "#EEF2FF")
-        val border = Color.parseColor(if (night) "#312E81" else "#C7D2FE")
+        val bg = Color.parseColor(
+            if (highlighted) (if (night) "#3D6366F1" else "#E0E7FF")
+            else (if (night) "#266366F1" else "#EEF2FF")
+        )
+        val baseBorder = Color.parseColor(
+            if (highlighted) (if (night) "#818CF8" else "#4F46E5")
+            else (if (night) "#312E81" else "#C7D2FE")
+        )
+        val border = if (highlighted) {
+            val alphaInt = (pulseAlpha.coerceIn(0.45f, 1f) * 255f).toInt()
+            Color.argb(alphaInt, Color.red(baseBorder), Color.green(baseBorder), Color.blue(baseBorder))
+        } else baseBorder
+        val strokeDp = if (highlighted) 2f else 1f
         val ripple = ContextCompat.getColor(activity, R.color.fed_ripple_blue)
         val insetV = (4 * dp).toInt()
         btnPolishDraft.minHeight = (44 * dp).toInt()
-        btnPolishDraft.background = InsetDrawable(createOpaqueRipple(bg, border, 1f, 999f, ripple), 0, insetV, 0, insetV)
+        btnPolishDraft.background = InsetDrawable(createOpaqueRipple(bg, border, strokeDp, 999f, ripple), 0, insetV, 0, insetV)
         btnPolishDraft.setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
         btnPolishDraft.setTextColor(fg)
         UiFormatHelper.applyTintedChipStartIcon(btnPolishDraft, R.drawable.ic_voice_polish, fg, sizeDp = 13f, gapDp = 4f)
+    }
 
+    private fun styleToolbarControls() {
+        applyPolishPillStyle(highlighted = false)
         btnVoiceDictate.imageTintList = ColorStateList.valueOf(ContextCompat.getColor(activity, R.color.icon_secondary))
+    }
+
+    private fun stopPolishGuidePulse() {
+        polishPulseAnimator?.cancel()
+        polishPulseAnimator = null
+        if (polishPulseActive) {
+            polishPulseActive = false
+            applyPolishPillStyle(highlighted = false)
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -313,7 +364,17 @@ class ComposerVoiceController(
             startPolishRequest(rawText = raw, style = "structured", currentDraft = "")
         }
 
-        // Supports BOTH single-tap Toggle AND press-and-hold PTT (>=220ms) with swipe-up cancel (>48dp)
+        // TalkBack / accessibility click handler + single-tap Toggle target
+        btnVoiceDictate.setOnClickListener { v ->
+            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            if (engine.isRunning()) {
+                engine.finish()
+            } else {
+                ensureMicPermissionAndStart(ptt = false)
+            }
+        }
+
+        // Supports BOTH single-tap Toggle (delegating to performClick) AND press-and-hold PTT (>=220ms) with swipe-up cancel (>48dp)
         btnVoiceDictate.setOnTouchListener { v, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
@@ -358,13 +419,8 @@ class ComposerVoiceController(
                             }
                         }
                     } else if (event.actionMasked == MotionEvent.ACTION_UP && abs(event.rawY - pttStartRawY) < 24 * dp) {
-                        // Quick tap: toggle recording on/off
-                        v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                        if (engine.isRunning()) {
-                            engine.finish()
-                        } else {
-                            ensureMicPermissionAndStart(ptt = false)
-                        }
+                        // Quick tap: delegate to OnClickListener for TalkBack consistency
+                        v.performClick()
                     }
                     true
                 }
@@ -449,7 +505,10 @@ class ComposerVoiceController(
 
                 override fun onPartial(text: String) {
                     if (isStaleContext()) return
-                    tvDictPreview.text = text
+                    if (!dictationCancelArmed) {
+                        tvDictPreview.ellipsize = TextUtils.TruncateAt.START
+                        tvDictPreview.text = text
+                    }
                     applyDictationTextIntoComposer(text)
                 }
 
@@ -497,6 +556,7 @@ class ComposerVoiceController(
                     onDictationActiveChanged(false)
                     if (canRetry && engine.hasRetryableServerAudio()) {
                         barDictation.visibility = View.VISIBLE
+                        tvDictPreview.ellipsize = TextUtils.TruncateAt.END
                         tvDictPreview.text = message
                         btnDictDone.visibility = View.VISIBLE
                         btnDictDone.text = "重试"
@@ -504,7 +564,10 @@ class ComposerVoiceController(
                             if (!isStaleContext()) engine.retryLastServerStt(this)
                         }
                         btnDictCancel.text = "关闭"
-                        btnDictCancel.setOnClickListener { barDictation.visibility = View.GONE }
+                        btnDictCancel.setOnClickListener {
+                            engine.cancel()
+                            barDictation.visibility = View.GONE
+                        }
                     } else {
                         barDictation.visibility = View.GONE
                         Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
@@ -547,19 +610,48 @@ class ComposerVoiceController(
 
     private fun schedulePolishGuidePulse() {
         polishPulseEndRunnable?.let { mainHandler.removeCallbacks(it) }
+        stopPolishGuidePulse()
         if (!serverPolishEnabled || justDictatedChars < VoiceWave2Logic.POLISH_POST_DICTATION_MIN_CHARS) return
+        polishPulseActive = true
+        if (ValueAnimator.areAnimatorsEnabled()) {
+            applyPolishPillStyle(highlighted = true, pulseAlpha = 1f)
+            polishPulseAnimator = ValueAnimator.ofFloat(0.45f, 1f).apply {
+                duration = 550L
+                repeatMode = ValueAnimator.REVERSE
+                repeatCount = ValueAnimator.INFINITE
+                addUpdateListener { anim ->
+                    if (!polishPulseActive || activity.isFinishing || activity.isDestroyed) return@addUpdateListener
+                    applyPolishPillStyle(highlighted = true, pulseAlpha = anim.animatedValue as Float)
+                }
+                start()
+            }
+        } else {
+            // Reduced-motion fallback: static bold indigo border for 3s
+            applyPolishPillStyle(highlighted = true, pulseAlpha = 1f)
+        }
+        // Only ends the 3s pulse highlight; keeps justDictatedChars so 10-14 char post-dictation pill stays visible until cleared/sent/polished!
         val r = Runnable {
-            justDictatedChars = 0
+            polishPulseEndRunnable = null
+            stopPolishGuidePulse()
             updateVisibility()
         }
         polishPulseEndRunnable = r
-        mainHandler.postDelayed(r, 3200L)
+        mainHandler.postDelayed(r, 3_000L)
     }
 
     private fun showPermissionDeniedInlineBar() {
+        val night = ThemeHelper.isNightMode(activity)
+        barPolishPreview.visibility = View.GONE
+        applyDictationBarNormalTheme()
         barDictation.visibility = View.VISIBLE
         tvDictTimer.text = "无权限"
         tvDictSourceBadge.text = "麦克风"
+        tvDictSourceBadge.setTextColor(Color.parseColor(if (night) "#F87171" else "#B91C1C"))
+        tvDictSourceBadge.background = GradientDrawable().apply {
+            cornerRadius = 999f * dp
+            setColor(Color.parseColor(if (night) "#29EF4444" else "#FEE2E2"))
+        }
+        tvDictPreview.ellipsize = TextUtils.TruncateAt.END
         tvDictPreview.text = "需要麦克风权限以使用语音听写"
         btnDictDone.visibility = View.VISIBLE
         btnDictDone.text = "去开启"
@@ -587,6 +679,8 @@ class ComposerVoiceController(
 
     private fun startPolishRequest(rawText: String, style: String, currentDraft: String) {
         if (isPolishing) return
+        stopPolishGuidePulse()
+        justDictatedChars = 0
         polishJob?.cancel()
         isPolishing = true
         currentPolishRaw = rawText
@@ -640,6 +734,15 @@ class ComposerVoiceController(
                             Toast.makeText(activity, pres.message, Toast.LENGTH_SHORT).show()
                         } else if (pres.cooldownSec > 0) {
                             polishCooldownUntilMs = SystemClock.elapsedRealtime() + pres.cooldownSec * 1000L
+                            polishCooldownEndRunnable?.let { mainHandler.removeCallbacks(it) }
+                            val r = Runnable {
+                                polishCooldownEndRunnable = null
+                                if (!activity.isFinishing && !activity.isDestroyed) {
+                                    updateVisibility()
+                                }
+                            }
+                            polishCooldownEndRunnable = r
+                            mainHandler.postDelayed(r, pres.cooldownSec * 1000L + 50L)
                             barPolishPreview.visibility = View.GONE
                             Toast.makeText(activity, pres.message, Toast.LENGTH_SHORT).show()
                         } else if (pres.retryable) {
@@ -675,6 +778,9 @@ class ComposerVoiceController(
     private fun renderPolishLoading(style: String) {
         barPolishPreview.visibility = View.VISIBLE
         syncPolishStylePills(style)
+        btnStyleStructured.visibility = View.GONE
+        btnStyleConcise.visibility = View.GONE
+        btnToggleOriginal.visibility = View.GONE
         tvPolishTitle.text = "正在整理需求…"
         tvPolishTerms.visibility = View.GONE
         tvPolishOriginal.visibility = View.GONE
@@ -697,6 +803,9 @@ class ComposerVoiceController(
     private fun renderPolishReady() {
         barPolishPreview.visibility = View.VISIBLE
         syncPolishStylePills(currentPolishStyle)
+        btnStyleStructured.visibility = View.VISIBLE
+        btnStyleConcise.visibility = View.VISIBLE
+        btnToggleOriginal.visibility = View.VISIBLE
         tvPolishTitle.text = "已整理"
         if (currentPolishTerms.isNotEmpty()) {
             tvPolishTerms.text = "已校准术语：${currentPolishTerms.joinToString("、")}"
@@ -739,6 +848,9 @@ class ComposerVoiceController(
 
     private fun renderPolishError(errMsg: String) {
         barPolishPreview.visibility = View.VISIBLE
+        btnStyleStructured.visibility = View.GONE
+        btnStyleConcise.visibility = View.GONE
+        btnToggleOriginal.visibility = View.GONE
         tvPolishTitle.text = "整理未完成"
         tvPolishTerms.visibility = View.GONE
         tvPolishOriginal.visibility = View.GONE
@@ -936,16 +1048,34 @@ class ComposerVoiceController(
 
         barPolishPreview.removeAllViews()
         barPolishPreview.orientation = LinearLayout.VERTICAL
-        barPolishPreview.background = GradientDrawable().apply {
+        val baseCard = GradientDrawable().apply {
             cornerRadius = 10f * dp
             setColor(cardBg)
             setStroke((1 * dp).toInt().coerceAtLeast(1), cardBorder)
         }
-        barPolishPreview.setPadding((10 * dp).toInt(), (6 * dp).toInt(), (8 * dp).toInt(), (6 * dp).toInt())
+        val accentStripe = GradientDrawable().apply {
+            cornerRadii = floatArrayOf(10f * dp, 10f * dp, 0f, 0f, 0f, 0f, 10f * dp, 10f * dp)
+            setColor(Color.parseColor(if (night) "#818CF8" else "#4F46E5"))
+        }
+        val stripeW = (3 * dp).toInt().coerceAtLeast(3)
+        barPolishPreview.background = LayerDrawable(arrayOf(baseCard, accentStripe)).apply {
+            setLayerWidth(1, stripeW)
+            setLayerGravity(1, Gravity.START or Gravity.FILL_VERTICAL)
+        }
+        barPolishPreview.setPadding((12 * dp).toInt(), (6 * dp).toInt(), (8 * dp).toInt(), (6 * dp).toInt())
 
         val topRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+        }
+        val leftHeaderRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val leftHeaderScroll = HorizontalScrollView(activity).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(leftHeaderRow)
         }
         tvPolishTitle = TextView(activity).apply {
             text = "已整理"
@@ -989,7 +1119,9 @@ class ComposerVoiceController(
                 createOpaqueRipple(Color.TRANSPARENT, cornerRadiusDp = 8f, rippleColor = ripple),
                 0, toggleInsetV, 0, toggleInsetV
             )
-            setPadding((8 * dp).toInt(), (9 * dp).toInt(), (6 * dp).toInt(), (9 * dp).toInt())
+            val compact = activity.resources.configuration.screenWidthDp < 380
+            val togglePadH = ((if (compact) 4 else 8) * dp).toInt()
+            setPadding(togglePadH, (9 * dp).toInt(), (4 * dp).toInt(), (9 * dp).toInt())
             isClickable = true
             isFocusable = true
             setOnClickListener {
@@ -1016,10 +1148,10 @@ class ComposerVoiceController(
                 updateVisibility()
             }
         }
-        topRow.addView(tvPolishTitle, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (8 * dp).toInt() })
-        topRow.addView(btnStyleStructured, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (4 * dp).toInt() })
-        topRow.addView(btnStyleConcise, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (6 * dp).toInt() })
-        topRow.addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
+        leftHeaderRow.addView(tvPolishTitle, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (6 * dp).toInt() })
+        leftHeaderRow.addView(btnStyleStructured, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (4 * dp).toInt() })
+        leftHeaderRow.addView(btnStyleConcise, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (4 * dp).toInt() })
+        topRow.addView(leftHeaderScroll, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (4 * dp).toInt() })
         topRow.addView(btnToggleOriginal)
         topRow.addView(btnPolishClose)
         barPolishPreview.addView(topRow)
@@ -1139,6 +1271,7 @@ class ComposerVoiceController(
             gravity = Gravity.CENTER
             minWidth = (44 * dp).toInt()
             minHeight = (44 * dp).toInt()
+            contentDescription = "关闭撤销提示"
             background = createOpaqueRipple(Color.TRANSPARENT, cornerRadiusDp = 8f, rippleColor = ripple)
             isClickable = true
             isFocusable = true

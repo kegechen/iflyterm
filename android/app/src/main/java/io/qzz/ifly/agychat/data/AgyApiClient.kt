@@ -3358,6 +3358,469 @@ class AgyApiClient(
             .build()
         return AgyJsonParser.parseFedAuditPayload(executeFedRequest(req))
     }
+
+    // =========================================================================
+    // Wave 3: DoctorEngine (W3-B)
+    // =========================================================================
+
+    fun fetchDoctorReport(
+        refresh: Boolean = false,
+        hostTag: HostTag = hostTagProvider()
+    ): io.qzz.ifly.agychat.Wave3AndroidLogic.DoctorReport {
+        val base = requireBaseUrl()
+        val qs = if (refresh) "?refresh=1" else ""
+        val doctorClient = client.newBuilder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .callTimeout(8, TimeUnit.SECONDS)
+            .build()
+        val req = newReq("$base/api/doctor$qs", hostTag).get().build()
+        doctorClient.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                val obj = runCatching { JSONObject(raw) }.getOrNull()
+                val errMsg = obj?.optString("error", "").orEmpty().ifBlank { "HTTP ${resp.code}" }
+                throw IOException(errMsg)
+            }
+            val obj = JSONObject(raw)
+            return parseDoctorReportJson(obj)
+        }
+    }
+
+    fun runDoctorFix(
+        actionIds: List<String>,
+        confirmHighImpact: Boolean = false,
+        hostTag: HostTag = hostTagProvider()
+    ): io.qzz.ifly.agychat.Wave3AndroidLogic.DoctorFixResponse {
+        val base = requireBaseUrl()
+        val arr = JSONArray()
+        actionIds.forEach { if (it.isNotBlank()) arr.put(it) }
+        val payload = JSONObject().apply {
+            put("action_ids", arr)
+            put("confirm_high_impact", confirmHighImpact)
+        }
+        val fixClient = client.newBuilder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .callTimeout(15, TimeUnit.SECONDS)
+            .build()
+        val req = newReq("$base/api/doctor/fix", hostTag)
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        fixClient.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val obj = runCatching { JSONObject(raw) }.getOrNull()
+            if (!resp.isSuccessful || obj == null) {
+                val code = obj?.optString("code", "").orEmpty()
+                val msg = obj?.optString("error", "").orEmpty().ifBlank { "HTTP ${resp.code}" }
+                throw IOException(if (code.isNotBlank()) "$code: $msg" else msg)
+            }
+            val results = mutableListOf<io.qzz.ifly.agychat.Wave3AndroidLogic.DoctorFixActionResult>()
+            val rArr = obj.optJSONArray("results")
+            if (rArr != null) {
+                for (i in 0 until rArr.length()) {
+                    val item = rArr.optJSONObject(i) ?: continue
+                    results.add(
+                        io.qzz.ifly.agychat.Wave3AndroidLogic.DoctorFixActionResult(
+                            actionId = item.optString("action_id", ""),
+                            ok = item.optBoolean("ok", false),
+                            message = item.optString("message", "")
+                        )
+                    )
+                }
+            }
+            val reportObj = obj.optJSONObject("report")
+            return io.qzz.ifly.agychat.Wave3AndroidLogic.DoctorFixResponse(
+                ok = obj.optBoolean("ok", true),
+                results = results,
+                report = reportObj?.let { parseDoctorReportJson(it) }
+            )
+        }
+    }
+
+    fun fetchDoctorBundleText(hostTag: HostTag = hostTagProvider()): String {
+        val base = requireBaseUrl()
+        val bundleClient = client.newBuilder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .callTimeout(10, TimeUnit.SECONDS)
+            .build()
+        val req = newReq("$base/api/doctor/bundle?format=text", hostTag).get().build()
+        bundleClient.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                val obj = runCatching { JSONObject(raw) }.getOrNull()
+                throw IOException(obj?.optString("error", "").orEmpty().ifBlank { "HTTP ${resp.code}" })
+            }
+            if (raw.trimStart().startsWith("{")) {
+                val obj = runCatching { JSONObject(raw) }.getOrNull()
+                val text = obj?.optString("bundle", "").orEmpty()
+                    .ifBlank { obj?.optString("text", "").orEmpty() }
+                if (text.isNotBlank()) return text
+            }
+            return raw
+        }
+    }
+
+    private fun parseDoctorReportJson(obj: JSONObject): io.qzz.ifly.agychat.Wave3AndroidLogic.DoctorReport {
+        val checks = mutableListOf<io.qzz.ifly.agychat.Wave3AndroidLogic.DoctorCheckItem>()
+        val arr = obj.optJSONArray("checks")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val c = arr.optJSONObject(i) ?: continue
+                checks.add(
+                    io.qzz.ifly.agychat.Wave3AndroidLogic.DoctorCheckItem(
+                        id = c.optString("id", ""),
+                        title = c.optString("title", ""),
+                        status = c.optString("status", "ok"),
+                        summary = c.optString("summary", ""),
+                        detail = c.optString("detail", ""),
+                        fixable = c.optBoolean("fixable", false),
+                        fixActionId = c.optString("fix_action_id", ""),
+                        fixLabel = c.optString("fix_label", ""),
+                        fixRisk = c.optString("fix_risk", "safe"),
+                        durationMs = c.optLong("duration_ms", 0L)
+                    )
+                )
+            }
+        }
+        return io.qzz.ifly.agychat.Wave3AndroidLogic.DoctorReport(
+            overallStatus = obj.optString("overall_status", "ok"),
+            generatedAtMs = obj.optLong("generated_at_ms", 0L),
+            appVersion = obj.optString("app_version", ""),
+            os = obj.optString("os", ""),
+            arch = obj.optString("arch", ""),
+            durationMs = obj.optLong("duration_ms", 0L),
+            checks = checks
+        )
+    }
+
+    // =========================================================================
+    // Wave 3: CollabRoundtable v1 (W3-C)
+    // =========================================================================
+
+    fun listRoundtables(
+        activeOnly: Boolean = false,
+        limit: Int = 20,
+        hostTag: HostTag = hostTagProvider()
+    ): List<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableRecord> {
+        val base = requireBaseUrl()
+        val qs = buildString {
+            append("?limit=").append(limit.coerceIn(1, 50))
+            if (activeOnly) append("&active=1")
+        }
+        val req = newReq("$base/api/collab/roundtables$qs", hostTag).get().build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (resp.code == 404 || resp.code == 405) return emptyList()
+            if (!resp.isSuccessful) {
+                val obj = runCatching { JSONObject(raw) }.getOrNull()
+                throw IOException(obj?.optString("error", "").orEmpty().ifBlank { "HTTP ${resp.code}" })
+            }
+            val obj = JSONObject(raw)
+            val arr = obj.optJSONArray("roundtables") ?: obj.optJSONArray("items") ?: return emptyList()
+            val out = mutableListOf<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableRecord>()
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                out.add(parseRoundtableJson(item))
+            }
+            return out
+        }
+    }
+
+    fun getRoundtable(
+        roundtableId: String,
+        hostTag: HostTag = hostTagProvider()
+    ): io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableRecord {
+        val base = requireBaseUrl()
+        val safeId = URLEncoder.encode(roundtableId.trim(), "UTF-8")
+        val req = newReq("$base/api/collab/roundtables/$safeId", hostTag).get().build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                val obj = runCatching { JSONObject(raw) }.getOrNull()
+                throw IOException(obj?.optString("error", "").orEmpty().ifBlank { "HTTP ${resp.code}" })
+            }
+            val obj = JSONObject(raw)
+            return parseRoundtableJson(obj.optJSONObject("roundtable") ?: obj)
+        }
+    }
+
+    fun createRoundtable(
+        topic: String,
+        selectors: List<String>,
+        mode: String = "review",
+        maxRounds: Int = 2,
+        autoAdvance: Boolean = false,
+        roundTimeoutSec: Int = 180,
+        hostTag: HostTag = hostTagProvider()
+    ): io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableRecord {
+        val base = requireBaseUrl()
+        val selArr = JSONArray()
+        selectors.forEach { if (it.isNotBlank()) selArr.put(it.trim()) }
+        val payload = JSONObject().apply {
+            put("topic", topic.trim())
+            put("selectors", selArr)
+            put("mode", if (mode == "brainstorm") "brainstorm" else "review")
+            put("max_rounds", maxRounds.coerceIn(1, 3))
+            put("auto_advance", autoAdvance)
+            put("round_timeout_sec", roundTimeoutSec.coerceIn(60, 300))
+        }
+        val req = newReq("$base/api/collab/roundtables", hostTag)
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val obj = runCatching { JSONObject(raw) }.getOrNull()
+            if (!resp.isSuccessful || obj == null) {
+                throw IOException(obj?.optString("error", "").orEmpty().ifBlank { "HTTP ${resp.code}" })
+            }
+            return parseRoundtableJson(obj.optJSONObject("roundtable") ?: obj)
+        }
+    }
+
+    fun advanceRoundtableNext(
+        roundtableId: String,
+        hostTag: HostTag = hostTagProvider()
+    ): io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableRecord {
+        val base = requireBaseUrl()
+        val safeId = URLEncoder.encode(roundtableId.trim(), "UTF-8")
+        val req = newReq("$base/api/collab/roundtables/$safeId/next", hostTag)
+            .post("{}".toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val obj = runCatching { JSONObject(raw) }.getOrNull()
+            if (!resp.isSuccessful || obj == null) {
+                throw IOException(obj?.optString("error", "").orEmpty().ifBlank { "HTTP ${resp.code}" })
+            }
+            return parseRoundtableJson(obj.optJSONObject("roundtable") ?: obj)
+        }
+    }
+
+    fun convergeRoundtable(
+        roundtableId: String,
+        hostTag: HostTag = hostTagProvider()
+    ): io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableRecord {
+        val base = requireBaseUrl()
+        val safeId = URLEncoder.encode(roundtableId.trim(), "UTF-8")
+        val convergeClient = client.newBuilder()
+            .readTimeout(20, TimeUnit.SECONDS)
+            .callTimeout(25, TimeUnit.SECONDS)
+            .build()
+        val req = newReq("$base/api/collab/roundtables/$safeId/converge", hostTag)
+            .post("{}".toRequestBody(jsonMedia))
+            .build()
+        convergeClient.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val obj = runCatching { JSONObject(raw) }.getOrNull()
+            if (!resp.isSuccessful || obj == null) {
+                throw IOException(obj?.optString("error", "").orEmpty().ifBlank { "HTTP ${resp.code}" })
+            }
+            return parseRoundtableJson(obj.optJSONObject("roundtable") ?: obj)
+        }
+    }
+
+    fun stopRoundtable(
+        roundtableId: String,
+        sendCtrlC: Boolean = false,
+        hostTag: HostTag = hostTagProvider()
+    ): io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableRecord {
+        val base = requireBaseUrl()
+        val safeId = URLEncoder.encode(roundtableId.trim(), "UTF-8")
+        val payload = JSONObject().apply { put("send_ctrl_c", sendCtrlC) }
+        val req = newReq("$base/api/collab/roundtables/$safeId/stop", hostTag)
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val obj = runCatching { JSONObject(raw) }.getOrNull()
+            if (!resp.isSuccessful || obj == null) {
+                throw IOException(obj?.optString("error", "").orEmpty().ifBlank { "HTTP ${resp.code}" })
+            }
+            return parseRoundtableJson(obj.optJSONObject("roundtable") ?: obj)
+        }
+    }
+
+    private fun parseRoundtableJson(obj: JSONObject): io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableRecord {
+        val seats = mutableListOf<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableSeat>()
+        val sArr = obj.optJSONArray("seats")
+        if (sArr != null) {
+            for (i in 0 until sArr.length()) {
+                val s = sArr.optJSONObject(i) ?: continue
+                seats.add(
+                    io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableSeat(
+                        seatId = s.optString("seat_id", ""),
+                        wtPid = s.optLong("wt_pid", 0L),
+                        conversationId = s.optString("conversation_id", ""),
+                        shortCode = s.optString("short_code", ""),
+                        alias = s.optString("alias", ""),
+                        roleBadge = s.optString("role_badge", ""),
+                        colorSlot = s.optString("color_slot", "slate"),
+                        provider = s.optString("provider", ""),
+                        hostHandle = s.optString("host_handle", ""),
+                        state = s.optString("state", "pending"),
+                        lastReqId = s.optString("last_req_id", ""),
+                        replyCount = s.optInt("reply_count", 0)
+                    )
+                )
+            }
+        }
+        val messages = mutableListOf<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableMessage>()
+        val mArr = obj.optJSONArray("messages")
+        if (mArr != null) {
+            for (i in 0 until mArr.length()) {
+                val m = mArr.optJSONObject(i) ?: continue
+                messages.add(
+                    io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableMessage(
+                        msgId = m.optString("msg_id", ""),
+                        round = m.optInt("round", 1),
+                        seatId = m.optString("seat_id", ""),
+                        alias = m.optString("alias", ""),
+                        roleBadge = m.optString("role_badge", ""),
+                        colorSlot = m.optString("color_slot", "slate"),
+                        kind = m.optString("kind", "opinion"),
+                        content = m.optString("content", ""),
+                        reqId = m.optString("req_id", ""),
+                        createdAtMs = m.optLong("created_at_ms", 0L)
+                    )
+                )
+            }
+        }
+        val sumObj = obj.optJSONObject("summary_card")
+        val summaryCard = sumObj?.let { sc ->
+            val consensus = mutableListOf<String>()
+            sc.optJSONArray("consensus")?.let { arr ->
+                for (i in 0 until arr.length()) arr.optString(i, "").trim().takeIf { it.isNotEmpty() }?.let(consensus::add)
+            }
+            val decisions = mutableListOf<String>()
+            sc.optJSONArray("decisions_needed")?.let { arr ->
+                for (i in 0 until arr.length()) arr.optString(i, "").trim().takeIf { it.isNotEmpty() }?.let(decisions::add)
+            }
+            val divs = mutableListOf<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableDivergence>()
+            sc.optJSONArray("divergences")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val d = arr.optJSONObject(i) ?: continue
+                    val posList = mutableListOf<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtablePosition>()
+                    d.optJSONArray("positions")?.let { pArr ->
+                        for (j in 0 until pArr.length()) {
+                            val p = pArr.optJSONObject(j) ?: continue
+                            posList.add(
+                                io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtablePosition(
+                                    seat = p.optString("seat", ""),
+                                    colorSlot = p.optString("color_slot", "slate"),
+                                    stance = p.optString("stance", "")
+                                )
+                            )
+                        }
+                    }
+                    divs.add(
+                        io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableDivergence(
+                            point = d.optString("point", ""),
+                            positions = posList
+                        )
+                    )
+                }
+            }
+            io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableSummaryCard(
+                consensus = consensus,
+                divergences = divs,
+                decisionsNeeded = decisions,
+                recommendedNextAction = sc.optString("recommended_next_action", ""),
+                generatedBy = sc.optString("generated_by", "")
+            )
+        }
+        return io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableRecord(
+            roundtableId = obj.optString("roundtable_id", ""),
+            topic = obj.optString("topic", ""),
+            mode = obj.optString("mode", "review"),
+            status = obj.optString("status", "RUNNING"),
+            currentRound = obj.optInt("current_round", 1),
+            maxRounds = obj.optInt("max_rounds", 2),
+            autoAdvance = obj.optBoolean("auto_advance", false),
+            roundTimeoutSec = obj.optInt("round_timeout_sec", 180),
+            roundDeadlineMs = obj.optLong("round_deadline_ms", 0L),
+            createdAtMs = obj.optLong("created_at_ms", 0L),
+            updatedAtMs = obj.optLong("updated_at_ms", 0L),
+            seats = seats,
+            messages = messages,
+            summaryCard = summaryCard
+        )
+    }
+
+    // =========================================================================
+    // Wave 3: Federation M3.5 One-Shot Approval Tickets (W3-D)
+    // =========================================================================
+
+    fun fetchFedApprovals(
+        hostTag: HostTag = hostTagProvider()
+    ): List<io.qzz.ifly.agychat.Wave3AndroidLogic.FedPendingApprovalItem> {
+        val base = requireBaseUrl()
+        val fastClient = client.newBuilder().callTimeout(6, TimeUnit.SECONDS).build()
+        val req = newReq("$base/api/fed/approvals", hostTag).get().build()
+        fastClient.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (resp.code == 404 || resp.code == 405) return emptyList()
+            if (!resp.isSuccessful) return emptyList()
+            val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return emptyList()
+            val arr = obj.optJSONArray("approvals") ?: obj.optJSONArray("items") ?: return emptyList()
+            val out = mutableListOf<io.qzz.ifly.agychat.Wave3AndroidLogic.FedPendingApprovalItem>()
+            for (i in 0 until arr.length()) {
+                val a = arr.optJSONObject(i) ?: continue
+                val id = a.optString("approval_id", "").trim()
+                if (id.isEmpty()) continue
+                out.add(
+                    io.qzz.ifly.agychat.Wave3AndroidLogic.FedPendingApprovalItem(
+                        approvalId = id,
+                        commandPreview = a.optString("command_preview", ""),
+                        fromHostHandle = a.optString("from_host_handle", ""),
+                        reqId = a.optString("req_id", ""),
+                        wtPid = a.optLong("wt_pid", 0L),
+                        actionHash = a.optString("action_hash", ""),
+                        expiresAtMs = a.optLong("expires_at_ms", 0L)
+                    )
+                )
+            }
+            return out
+        }
+    }
+
+    fun decideFedApproval(
+        approvalId: String,
+        decision: String, // "approve" | "deny"
+        expectedActionHash: String,
+        hostTag: HostTag = hostTagProvider()
+    ): io.qzz.ifly.agychat.Wave3AndroidLogic.FedApprovalDecideResult {
+        val base = requireBaseUrl()
+        val safeId = URLEncoder.encode(approvalId.trim(), "UTF-8")
+        val payload = JSONObject().apply {
+            put("decision", decision)
+            put("expected_action_hash", expectedActionHash)
+        }
+        val req = newReq("$base/api/fed/approvals/$safeId/decide", hostTag)
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val obj = runCatching { JSONObject(raw) }.getOrNull()
+            if (resp.isSuccessful && (obj == null || obj.optBoolean("ok", true))) {
+                return io.qzz.ifly.agychat.Wave3AndroidLogic.FedApprovalDecideResult(
+                    ok = true,
+                    httpCode = resp.code,
+                    message = obj?.optString("message", "").orEmpty(),
+                    ticketTtlSec = obj?.optInt("ticket_ttl_sec", 120) ?: 120
+                )
+            }
+            return io.qzz.ifly.agychat.Wave3AndroidLogic.FedApprovalDecideResult(
+                ok = false,
+                httpCode = resp.code,
+                code = obj?.optString("code", "").orEmpty(),
+                message = obj?.optString("message", "").orEmpty()
+                    .ifBlank { obj?.optString("error", "").orEmpty() }
+                    .ifBlank { "HTTP ${resp.code}" }
+            )
+        }
+    }
 }
 
 class FedApiException(

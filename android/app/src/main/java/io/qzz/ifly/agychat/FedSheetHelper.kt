@@ -33,6 +33,10 @@ import io.qzz.ifly.agychat.data.FedAuditEntry
 import io.qzz.ifly.agychat.data.FedExposureSummary
 import io.qzz.ifly.agychat.data.FedHostStatusView
 import io.qzz.ifly.agychat.data.FedHostsPayload
+import io.qzz.ifly.agychat.data.HostProfile
+import io.qzz.ifly.agychat.data.HostStore
+import io.qzz.ifly.agychat.tsnet.TsnetBridge
+import org.json.JSONObject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -85,7 +89,7 @@ object FedSheetHelper {
             owner?.lifecycle?.removeObserver(observer)
             onDismissCleanup?.invoke()
         }
-        sheet.show()
+        ThemeHelper.safeShowSheet(activity, sheet)
     }
 
     private fun copyText(context: Context, label: String, text: String, toastMsg: String) {
@@ -863,7 +867,55 @@ object FedSheetHelper {
                 }
             }
 
-            // 3. Pure CLI 2-step Pairing Guide (Phase 1 strict boundary: no mobile-bridged host pairing)
+            // 2b. Wave 3 M3.5: One-Shot Approval Tickets shortcut + Phone mTLS Dual-Fingerprint Bridge Pairing
+            val m35Card = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                background = FedUiHelper.buildColorBox(activity, R.color.bg_card, R.color.border_subtle, 12f)
+                setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+            }
+            val approvalsBtn = makeActionButton(activity, "查看跨机待审批票据（M3.5）", outlined = true).apply {
+                setOnClickListener {
+                    showFedApprovalsSheet(activity, scope)
+                }
+            }
+            m35Card.addView(approvalsBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+            val allHosts = app.listHosts()
+            if (Wave3AndroidLogic.canShowMobileBridgePairing(allHosts)) {
+                val bridgeBtn = makeActionButton(activity, "用本机一键互配两台电脑（免抄配对码）", outlined = false).apply {
+                    backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#2563EB"))
+                    setTextColor(Color.WHITE)
+                    setIconResource(R.drawable.ic_fed_bridge)
+                    iconSize = (18 * dp).toInt()
+                    iconPadding = (8 * dp).toInt()
+                    setOnClickListener {
+                        showMobileBridgePairSheet(activity, scope) {
+                            refreshHosts()
+                        }
+                    }
+                }
+                m35Card.addView(
+                    bridgeBtn,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        topMargin = (8 * dp).toInt()
+                    }
+                )
+                m35Card.addView(TextView(activity).apply {
+                    text = "手机通过 mTLS 交叉校验双方指纹，安全完成两台已绑电脑一键互信"
+                    textSize = 11.5f
+                    setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
+                    setPadding((2 * dp).toInt(), (6 * dp).toInt(), (2 * dp).toInt(), 0)
+                })
+            }
+            hostsPane.addView(
+                m35Card,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = (4 * dp).toInt()
+                    bottomMargin = (8 * dp).toInt()
+                }
+            )
+
+            // 3. Pure CLI 2-step Pairing Guide (fallback for non-Relay / LAN hosts)
             val pairCard = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
                 background = FedUiHelper.buildColorBox(activity, R.color.bg_card, R.color.border_subtle, 12f)
@@ -2215,5 +2267,578 @@ object FedSheetHelper {
         }
         if (isSoftCli && currentSoftCliAcked != initialSoftCliAcked) return true
         return false
+    }
+
+    // =========================================================================
+    // Wave 3 W3-D: Federation M3.5 One-Shot Approval Ticket Sheet
+    // =========================================================================
+
+    fun showFedApprovalsSheet(
+        activity: Activity,
+        scope: CoroutineScope,
+        filterWtPid: Long = 0L,
+        onDecided: (() -> Unit)? = null
+    ) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        val app = AgyChatApp.instance
+        val activeHost = app.getActiveHost() ?: return
+        val reqTag = HostTag(activeHost.id, app.currentHostEpoch())
+        val dp = activity.resources.displayMetrics.density
+        val (sheet, root) = ThemeHelper.createStyledSheet(activity)
+
+        var closed = false
+        var loadJob: Job? = null
+        var decideJob: Job? = null
+
+        root.addView(
+            ThemeHelper.createSheetHeader(
+                activity,
+                "跨机命令审批票据",
+                "controlled_task 非白名单命令须经机主逐次签发 120s 一次性票据"
+            )
+        )
+
+        val listBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        listBox.addView(TextView(activity).apply {
+            text = "正在加载待审批票据…"
+            textSize = 13f
+            setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
+            setPadding((4 * dp).toInt(), (10 * dp).toInt(), (4 * dp).toInt(), (10 * dp).toInt())
+        })
+        val scroll = MaxHeightScrollView(activity, (activity.resources.displayMetrics.heightPixels * 0.62f).toInt()).apply {
+            isVerticalScrollBarEnabled = true
+            addView(listBox)
+        }
+        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        fun isAlive(): Boolean =
+            !closed && !activity.isFinishing && !activity.isDestroyed &&
+                app.currentHostEpoch() == reqTag.epoch && app.getActiveHostId() == reqTag.hostId
+
+        lateinit var loadApprovals: () -> Unit
+
+        fun submitDecision(item: Wave3AndroidLogic.FedPendingApprovalItem, decision: String, statusTv: TextView, btnDeny: View, btnApprove: View) {
+            decideJob?.cancel()
+            btnDeny.isEnabled = false
+            btnApprove.isEnabled = false
+            statusTv.visibility = View.VISIBLE
+            statusTv.text = if (decision == "approve") "正在签发一次性票据…" else "正在拒绝该请求…"
+            decideJob = scope.launch {
+                try {
+                    val res = withContext(Dispatchers.IO) {
+                        app.api.decideFedApproval(item.approvalId, decision, item.actionHash, reqTag)
+                    }
+                    if (!isAlive()) return@launch
+                    if (res.ok) {
+                        statusTv.setTextColor(ContextCompat.getColor(activity, R.color.status_green_text))
+                        statusTv.text = if (decision == "approve") {
+                            "已签发一次性票据（${res.ticketTtlSec}s 有效），等待远端重试完全一致命令"
+                        } else {
+                            "已拒绝该跨机命令执行"
+                        }
+                        onDecided?.invoke()
+                        loadApprovals()
+                    } else {
+                        btnDeny.isEnabled = true
+                        btnApprove.isEnabled = true
+                        val friendly = if (res.httpCode == 403 && res.code == "forbidden_loopback_token") {
+                            "安全策略禁止普通本地令牌自审批，请通过手机 mTLS 通道批复"
+                        } else {
+                            "操作失败：${res.message.ifBlank { res.code }}"
+                        }
+                        statusTv.setTextColor(ContextCompat.getColor(activity, R.color.status_red_text))
+                        statusTv.text = friendly
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    if (isAlive() && t !is HostSwitchingException) {
+                        btnDeny.isEnabled = true
+                        btnApprove.isEnabled = true
+                        statusTv.setTextColor(ContextCompat.getColor(activity, R.color.status_red_text))
+                        statusTv.text = "请求异常：${t.message}"
+                    }
+                }
+            }
+        }
+
+        loadApprovals = {
+            loadJob?.cancel()
+            loadJob = scope.launch {
+                try {
+                    val raw = withContext(Dispatchers.IO) { app.api.fetchFedApprovals(reqTag) }
+                    if (!isAlive()) return@launch
+                    val filtered = if (filterWtPid > 0L) raw.filter { it.wtPid == filterWtPid } else raw
+                    val items = if (filtered.isNotEmpty()) filtered else raw
+                    listBox.removeAllViews()
+                    if (items.isEmpty()) {
+                        listBox.addView(TextView(activity).apply {
+                            text = "当前没有待审批的跨机命令票据。"
+                            textSize = 13f
+                            setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
+                            setPadding((6 * dp).toInt(), (14 * dp).toInt(), (6 * dp).toInt(), (14 * dp).toInt())
+                        })
+                        return@launch
+                    }
+                    val nowMs = System.currentTimeMillis()
+                    for (item in items) {
+                        val card = LinearLayout(activity).apply {
+                            orientation = LinearLayout.VERTICAL
+                            background = FedUiHelper.buildColorBox(activity, R.color.bg_card, R.color.fed_amber_border, 12f)
+                            setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (12 * dp).toInt())
+                        }
+                        val metaRow = LinearLayout(activity).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                        }
+                        val fromLabel = item.fromHostHandle.ifBlank { "远端主机" }
+                        metaRow.addView(TextView(activity).apply {
+                            text = "@$fromLabel · ${item.reqId.ifBlank { item.approvalId }}"
+                            textSize = 12.5f
+                            setTypeface(null, Typeface.BOLD)
+                            setTextColor(ContextCompat.getColor(activity, R.color.fed_amber_text))
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                        val cd = Wave3AndroidLogic.formatApprovalCountdown(item.expiresAtMs, nowMs)
+                        if (cd.isNotEmpty()) {
+                            metaRow.addView(TextView(activity).apply {
+                                text = cd
+                                textSize = 11.5f
+                                fontFeatureSettings = "tnum"
+                                setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
+                            })
+                        }
+                        card.addView(metaRow)
+
+                        var cmdExpanded = false
+                        val cmdTv = TextView(activity).apply {
+                            text = item.commandPreview.ifBlank { "(无命令预览)" }
+                            textSize = 12.5f
+                            typeface = Typeface.MONOSPACE
+                            maxLines = 4
+                            ellipsize = TextUtils.TruncateAt.END
+                            setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
+                            background = FedUiHelper.buildColorBox(activity, R.color.bg_input, R.color.border_subtle, 8f)
+                            setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
+                            setOnClickListener {
+                                cmdExpanded = !cmdExpanded
+                                maxLines = if (cmdExpanded) 30 else 4
+                            }
+                        }
+                        card.addView(cmdTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            topMargin = (6 * dp).toInt()
+                            bottomMargin = (6 * dp).toInt()
+                        })
+                        card.addView(TextView(activity).apply {
+                            text = "action_hash: ${Wave3AndroidLogic.formatShortFingerprint(item.actionHash)} · PID ${item.wtPid}"
+                            textSize = 11f
+                            typeface = Typeface.MONOSPACE
+                            setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
+                        })
+
+                        val statusTv = TextView(activity).apply {
+                            textSize = 12f
+                            setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
+                            setPadding(0, (6 * dp).toInt(), 0, 0)
+                            visibility = View.GONE
+                        }
+                        card.addView(statusTv)
+
+                        val btnDeny = makeActionButton(activity, "拒绝", outlined = false, danger = true).apply {
+                            backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#B91C1C"))
+                            setTextColor(Color.WHITE)
+                        }
+                        val btnApprove = makeActionButton(activity, "批准此单次执行", outlined = false).apply {
+                            backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#047857"))
+                            setTextColor(Color.WHITE)
+                        }
+                        btnDeny.setOnClickListener { submitDecision(item, "deny", statusTv, btnDeny, btnApprove) }
+                        btnApprove.setOnClickListener { submitDecision(item, "approve", statusTv, btnDeny, btnApprove) }
+
+                        card.addView(makeHorizontalButtonBar(activity, btnDeny, btnApprove, rightWeight = 1.4f, topMarginDp = 10f))
+                        listBox.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            bottomMargin = (10 * dp).toInt()
+                        })
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    if (isAlive() && t !is HostSwitchingException) {
+                        listBox.removeAllViews()
+                        listBox.addView(TextView(activity).apply {
+                            text = "加载待审批票据失败：${t.message}"
+                            textSize = 12.5f
+                            setTextColor(ContextCompat.getColor(activity, R.color.status_red_text))
+                        })
+                    }
+                }
+            }
+        }
+
+        attachLifecycleAndShow(activity, sheet, root) {
+            closed = true
+            loadJob?.cancel()
+            decideJob?.cancel()
+        }
+        loadApprovals()
+    }
+
+    // =========================================================================
+    // Wave 3 W3-D: Phone mTLS Dual-Fingerprint One-Tap Bridge Pairing
+    // =========================================================================
+
+    fun showMobileBridgePairSheet(
+        activity: Activity,
+        scope: CoroutineScope,
+        onPaired: () -> Unit
+    ) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        val app = AgyChatApp.instance
+        val eligible = Wave3AndroidLogic.eligibleMobileBridgeHosts(app.listHosts())
+        if (eligible.size < 2) {
+            Toast.makeText(activity, "需要至少 2 台已绑定的公网中转电脑才可使用一键互配", Toast.LENGTH_LONG).show()
+            return
+        }
+        val activeHostId = app.getActiveHostId()
+        var hostA: HostProfile = eligible.firstOrNull { it.id == activeHostId } ?: eligible[0]
+        var hostB: HostProfile = eligible.firstOrNull { it.id != hostA.id } ?: eligible[1]
+
+        val dp = activity.resources.displayMetrics.density
+        val (sheet, root) = ThemeHelper.createStyledSheet(activity)
+
+        var closed = false
+        var opJob: Job? = null
+
+        root.addView(
+            ThemeHelper.createSheetHeader(
+                activity,
+                "手机一键互配两台电脑",
+                "手机作为 mTLS 离线见证人，交叉钉扎双方真实指纹并完成互信"
+            )
+        )
+
+        val stageHost = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = MaxHeightScrollView(activity, (activity.resources.displayMetrics.heightPixels * 0.65f).toInt()).apply {
+            isVerticalScrollBarEnabled = true
+            addView(stageHost)
+        }
+        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        lateinit var renderStep1: () -> Unit
+        lateinit var renderStep2Confirm: (Wave3AndroidLogic.MobileBridgeInviteResult, String) -> Unit
+
+        fun renderStep1Impl() {
+            stageHost.removeAllViews()
+            stageHost.addView(ThemeHelper.createFieldLabel(activity, "主机 A（接受方 · 发起连接）"))
+            val tvHostA = TextView(activity).apply {
+                text = "${hostA.name}  (指纹 ${Wave3AndroidLogic.formatShortFingerprint(hostA.relayPcFp)}) ▾"
+                textSize = 13.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
+                background = FedUiHelper.buildColorBox(activity, R.color.bg_card, R.color.border_subtle, 10f)
+                minHeight = (48 * dp).toInt()
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    ThemeHelper.showActionSheet(
+                        context = activity,
+                        title = "选择主机 A",
+                        options = eligible.map { candidate ->
+                            ThemeHelper.SheetAction(
+                                title = candidate.name,
+                                subtitle = "指纹 ${Wave3AndroidLogic.formatShortFingerprint(candidate.relayPcFp)}"
+                            ) {
+                                hostA = candidate
+                                if (hostB.id == hostA.id) {
+                                    hostB = eligible.first { it.id != hostA.id }
+                                }
+                                renderStep1()
+                            }
+                        }
+                    )
+                }
+            }
+            stageHost.addView(tvHostA, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = (10 * dp).toInt()
+            })
+
+            stageHost.addView(ThemeHelper.createFieldLabel(activity, "主机 B（被配对目标 · 生成定向邀请）"))
+            val otherCandidates = eligible.filter { it.id != hostA.id }
+            val tvHostB = TextView(activity).apply {
+                text = "${hostB.name}  (指纹 ${Wave3AndroidLogic.formatShortFingerprint(hostB.relayPcFp)}) ▾"
+                textSize = 13.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
+                background = FedUiHelper.buildColorBox(activity, R.color.bg_card, R.color.border_subtle, 10f)
+                minHeight = (48 * dp).toInt()
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    ThemeHelper.showActionSheet(
+                        context = activity,
+                        title = "选择目标主机 B",
+                        options = otherCandidates.map { candidate ->
+                            ThemeHelper.SheetAction(
+                                title = candidate.name,
+                                subtitle = "指纹 ${Wave3AndroidLogic.formatShortFingerprint(candidate.relayPcFp)}"
+                            ) {
+                                hostB = candidate
+                                renderStep1()
+                            }
+                        }
+                    )
+                }
+            }
+            stageHost.addView(tvHostB, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = (10 * dp).toInt()
+            })
+
+            stageHost.addView(ThemeHelper.createFieldLabel(activity, "主机 B 的跨机短名（handle，用于 @handle/alias）"))
+            val etHandle = ThemeHelper.createStyledEditText(
+                activity,
+                "例如 dev-pc 或 mac-mini",
+                Wave3AndroidLogic.sanitizeHostHandleSuggestion(hostB.name, hostB.relayNodeId)
+            )
+            stageHost.addView(etHandle, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = (8 * dp).toInt()
+            })
+
+            val tvErr = TextView(activity).apply {
+                textSize = 12f
+                setTextColor(ContextCompat.getColor(activity, R.color.status_red_text))
+                visibility = View.GONE
+            }
+            stageHost.addView(tvErr)
+
+            val btnCancel = makeActionButton(activity, "取消", outlined = true).apply {
+                setOnClickListener { sheet.dismiss() }
+            }
+            val btnStep1 = makeActionButton(activity, "下一步：核对双指纹").apply {
+                backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#2563EB"))
+                setTextColor(Color.WHITE)
+            }
+            btnStep1.setOnClickListener {
+                val handle = etHandle.text?.toString().orEmpty().trim().lowercase(Locale.ROOT)
+                if (handle.length < 2 || !Regex("^[a-z0-9][a-z0-9_-]{1,23}$").matches(handle)) {
+                    tvErr.text = "短名须为 2~24 位小写字母、数字、- 或 _"
+                    tvErr.visibility = View.VISIBLE
+                    return@setOnClickListener
+                }
+                if (hostA.relayUrl.trim() != hostB.relayUrl.trim()) {
+                    tvErr.text = "两台电脑的中转网关不一致，无法通过手机桥接互配"
+                    tvErr.visibility = View.VISIBLE
+                    return@setOnClickListener
+                }
+                tvErr.visibility = View.GONE
+                btnStep1.isEnabled = false
+                btnStep1.text = "正在请求主机 B 定向邀请…"
+                val stateDir = app.getRelayStateDir().absolutePath
+                val tokenB = HostStore.resolveEffectiveRelayToken(hostB, stateDir)
+                if (tokenB.isBlank()) {
+                    btnStep1.isEnabled = true
+                    btnStep1.text = "下一步：核对双指纹"
+                    tvErr.text = "未找到主机 B（${hostB.name}）的有效中转凭据"
+                    tvErr.visibility = View.VISIBLE
+                    return@setOnClickListener
+                }
+                val inviteBody = JSONObject().apply {
+                    put("expected_peer_node_id", hostA.relayNodeId)
+                    put("expected_peer_fp", hostA.relayPcFp)
+                    put("peer_label", hostA.name)
+                }.toString()
+                val activeEpoch = app.currentHostEpoch()
+                opJob?.cancel()
+                opJob = scope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        TsnetBridge.webPCRequest(
+                            stateDir = stateDir,
+                            relayUrl = hostB.relayUrl,
+                            nodeId = hostB.relayNodeId,
+                            pcFp = hostB.relayPcFp,
+                            relayToken = tokenB,
+                            method = "POST",
+                            path = "/api/fed/pair/mobile-invite",
+                            bodyJson = inviteBody,
+                            activeEpoch = activeEpoch
+                        )
+                    }
+                    if (closed || activity.isFinishing || activity.isDestroyed) return@launch
+                    val bodyObj = runCatching { JSONObject(res.body) }.getOrNull()
+                    val pairUri = bodyObj?.optString("pair_uri", "").orEmpty().trim()
+                    val returnedHostFp = bodyObj?.optString("host_fp", "").orEmpty().trim()
+                    val hostFp = returnedHostFp.ifBlank { hostB.relayPcFp }
+                    val hostNodeId = bodyObj?.optString("host_node_id", "").orEmpty().trim().ifBlank { hostB.relayNodeId }
+                    val expMs = bodyObj?.optLong("expires_at_ms", 0L) ?: 0L
+                    val fpMismatch = returnedHostFp.isNotBlank() &&
+                        hostB.relayPcFp.isNotBlank() &&
+                        !returnedHostFp.equals(hostB.relayPcFp, ignoreCase = true)
+                    if (fpMismatch) {
+                        btnStep1.isEnabled = true
+                        btnStep1.text = "下一步：核对双指纹"
+                        tvErr.text = "安全拒绝：主机 B 返回的公钥指纹与本机已钉扎指纹不一致，已中止互配。"
+                        tvErr.visibility = View.VISIBLE
+                    } else if (!res.ok || pairUri.isBlank()) {
+                        val errDetail = bodyObj?.optString("message", "").orEmpty()
+                            .ifBlank { bodyObj?.optString("error", "").orEmpty() }
+                            .ifBlank { res.error }
+                            .ifBlank { res.code }
+                            .ifBlank { "HTTP ${res.status}" }
+                        btnStep1.isEnabled = true
+                        btnStep1.text = "下一步：核对双指纹"
+                        tvErr.text = "主机 B 邀请失败：$errDetail"
+                        tvErr.visibility = View.VISIBLE
+                    } else {
+                        renderStep2Confirm(
+                            Wave3AndroidLogic.MobileBridgeInviteResult(
+                                ok = true,
+                                pairUri = pairUri,
+                                hostNodeId = hostNodeId,
+                                hostFp = hostFp,
+                                expiresAtMs = expMs
+                            ),
+                            handle
+                        )
+                    }
+                }
+            }
+            stageHost.addView(makeHorizontalButtonBar(activity, btnCancel, btnStep1, rightWeight = 1.4f, topMarginDp = 12f))
+        }
+
+        renderStep2Confirm = { invite, targetHandle ->
+            stageHost.removeAllViews()
+            val fpBox = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = FedUiHelper.buildColorBox(activity, R.color.bg_card, R.color.fed_blue_border, 12f)
+                setPadding((12 * dp).toInt(), (12 * dp).toInt(), (12 * dp).toInt(), (12 * dp).toInt())
+            }
+            fun makeHostFpCol(roleTitle: String, name: String, fp: String): LinearLayout = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                addView(TextView(activity).apply {
+                    text = roleTitle
+                    textSize = 11f
+                    setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
+                })
+                addView(TextView(activity).apply {
+                    text = name
+                    textSize = 13.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(0, (3 * dp).toInt(), 0, (4 * dp).toInt())
+                })
+                addView(TextView(activity).apply {
+                    text = Wave3AndroidLogic.formatShortFingerprint(fp)
+                    textSize = 14f
+                    typeface = Typeface.MONOSPACE
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(ContextCompat.getColor(activity, R.color.fed_blue_text))
+                    background = FedUiHelper.buildColorBox(activity, R.color.fed_blue_bg, Color.TRANSPARENT, 6f)
+                    setPadding((8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
+                })
+            }
+            fpBox.addView(makeHostFpCol("主机 A", hostA.name, hostA.relayPcFp), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            fpBox.addView(
+                makeIconView(activity, R.drawable.ic_fed_bridge, ContextCompat.getColor(activity, R.color.fed_blue_text), 20f),
+                LinearLayout.LayoutParams((20 * dp).toInt(), (20 * dp).toInt()).apply {
+                    marginStart = (6 * dp).toInt()
+                    marginEnd = (6 * dp).toInt()
+                }
+            )
+            fpBox.addView(makeHostFpCol("主机 B (@$targetHandle)", hostB.name, invite.hostFp), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            stageHost.addView(fpBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = (10 * dp).toInt()
+            })
+
+            stageHost.addView(TextView(activity).apply {
+                text = "请核对以上两台电脑的名称与 8 位公钥指纹。点击确认后，主机 A 将以 ALPNFedPair 密码学通道直连主机 B 完成互信落盘（邀请 180 秒有效）。"
+                textSize = 12f
+                setLineSpacing(0f, 1.3f)
+                setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
+            })
+
+            val tvErr2 = TextView(activity).apply {
+                textSize = 12f
+                setTextColor(ContextCompat.getColor(activity, R.color.status_red_text))
+                setPadding(0, (6 * dp).toInt(), 0, 0)
+                visibility = View.GONE
+            }
+            stageHost.addView(tvErr2)
+
+            val btnBack = makeActionButton(activity, "返回重选", outlined = true).apply {
+                setOnClickListener { renderStep1() }
+            }
+            val btnConfirm = makeActionButton(activity, "核对指纹并建立互信").apply {
+                backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#2563EB"))
+                setTextColor(Color.WHITE)
+            }
+            btnConfirm.setOnClickListener {
+                val stateDir = app.getRelayStateDir().absolutePath
+                val tokenA = HostStore.resolveEffectiveRelayToken(hostA, stateDir)
+                if (tokenA.isBlank()) {
+                    tvErr2.text = "未找到主机 A（${hostA.name}）的有效中转凭据"
+                    tvErr2.visibility = View.VISIBLE
+                    return@setOnClickListener
+                }
+                tvErr2.visibility = View.GONE
+                btnConfirm.isEnabled = false
+                btnConfirm.text = "正在建立双向互信…"
+                val acceptBody = JSONObject().apply {
+                    put("pair_uri", invite.pairUri)
+                    put("expected_target_fp", invite.hostFp)
+                    put("target_handle", targetHandle)
+                }.toString()
+                val activeEpoch = app.currentHostEpoch()
+                opJob?.cancel()
+                opJob = scope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        TsnetBridge.webPCRequest(
+                            stateDir = stateDir,
+                            relayUrl = hostA.relayUrl,
+                            nodeId = hostA.relayNodeId,
+                            pcFp = hostA.relayPcFp,
+                            relayToken = tokenA,
+                            method = "POST",
+                            path = "/api/fed/pair/mobile-accept",
+                            bodyJson = acceptBody,
+                            activeEpoch = activeEpoch
+                        )
+                    }
+                    if (closed || activity.isFinishing || activity.isDestroyed) return@launch
+                    if (!res.ok) {
+                        val acceptObj = runCatching { JSONObject(res.body) }.getOrNull()
+                        val errDetail = acceptObj?.optString("message", "").orEmpty()
+                            .ifBlank { acceptObj?.optString("error", "").orEmpty() }
+                            .ifBlank { res.error }
+                            .ifBlank { res.code }
+                            .ifBlank { "HTTP ${res.status}" }
+                        btnConfirm.isEnabled = true
+                        btnConfirm.text = "核对指纹并建立互信"
+                        tvErr2.text = "建立互信失败：$errDetail"
+                        tvErr2.visibility = View.VISIBLE
+                    } else {
+                        Toast.makeText(activity, "互配成功：${hostA.name} ↔ ${hostB.name} (@$targetHandle)", Toast.LENGTH_LONG).show()
+                        sheet.dismiss()
+                        onPaired()
+                    }
+                }
+            }
+            stageHost.addView(makeHorizontalButtonBar(activity, btnBack, btnConfirm, rightWeight = 1.5f, topMarginDp = 12f))
+        }
+
+        renderStep1 = ::renderStep1Impl
+        renderStep1()
+
+        attachLifecycleAndShow(activity, sheet, root) {
+            closed = true
+            opJob?.cancel()
+        }
     }
 }

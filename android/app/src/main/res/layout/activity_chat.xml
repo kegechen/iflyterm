@@ -1462,6 +1462,51 @@
                     android:orientation="horizontal" />
             </HorizontalScrollView>
 
+            <!-- Wave 2: Temporary return-to-voice-call bar when user tapped "送入输入框" during an inline call (P1-V2) -->
+            <LinearLayout
+                android:id="@+id/barReturnToInlineVoice"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="10dp"
+                android:layout_marginTop="4dp"
+                android:layout_marginEnd="10dp"
+                android:layout_marginBottom="2dp"
+                android:background="@drawable/bg_tool_card"
+                android:gravity="center_vertical"
+                android:minHeight="44dp"
+                android:orientation="horizontal"
+                android:paddingStart="10dp"
+                android:paddingEnd="6dp"
+                android:visibility="gone">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:ellipsize="end"
+                    android:maxLines="1"
+                    android:text="语音通话进行中 · 正在编辑草稿"
+                    android:textColor="@color/accent_blue_text"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/btnReturnToInlineVoice"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:background="@drawable/bg_pill_ripple"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:minHeight="44dp"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="12dp"
+                    android:text="返回通话"
+                    android:textColor="@color/accent_blue_text"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
             <!-- Wave 2: Live Voice Dictation Bar (44dp compact, mutually exclusive with polish preview) -->
             <LinearLayout
                 android:id="@+id/barVoiceDictation"
@@ -1682,6 +1727,15 @@
                     android:textColor="@color/text_primary"
                     android:textSize="12.5sp" />
 
+                <TextView
+                    android:id="@+id/tvVoiceDispatchHint"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="说「确认发送」立即派发，说「取消」中止"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="11.5sp" />
+
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -1690,26 +1744,17 @@
                     android:orientation="horizontal">
 
                     <TextView
-                        android:id="@+id/tvVoiceDispatchHint"
+                        android:id="@+id/btnVoiceDispatchToInput"
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:text="说「确认发送」立即派发，说「取消」中止"
-                        android:textColor="@color/text_secondary"
-                        android:textSize="11sp" />
-
-                    <TextView
-                        android:id="@+id/btnVoiceDispatchToInput"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="6dp"
+                        android:layout_weight="1.15"
                         android:background="@drawable/bg_pill_ripple"
                         android:clickable="true"
                         android:focusable="true"
                         android:gravity="center"
                         android:minHeight="44dp"
-                        android:paddingStart="10dp"
-                        android:paddingEnd="10dp"
+                        android:paddingStart="6dp"
+                        android:paddingEnd="6dp"
                         android:text="送入输入框"
                         android:textColor="@color/accent_blue_text"
                         android:textSize="12sp"
@@ -1717,16 +1762,17 @@
 
                     <TextView
                         android:id="@+id/btnVoiceDispatchConfirm"
-                        android:layout_width="wrap_content"
+                        android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_marginStart="6dp"
+                        android:layout_weight="1.1"
                         android:background="@drawable/bg_pill_ripple"
                         android:clickable="true"
                         android:focusable="true"
                         android:gravity="center"
                         android:minHeight="44dp"
-                        android:paddingStart="10dp"
-                        android:paddingEnd="10dp"
+                        android:paddingStart="6dp"
+                        android:paddingEnd="6dp"
                         android:text="发给电脑"
                         android:textColor="@color/status_green_text"
                         android:textSize="12sp"
@@ -1734,16 +1780,17 @@
 
                     <TextView
                         android:id="@+id/btnVoiceDispatchCancel"
-                        android:layout_width="wrap_content"
+                        android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_marginStart="6dp"
+                        android:layout_weight="0.85"
                         android:background="@drawable/bg_pill_ripple"
                         android:clickable="true"
                         android:focusable="true"
                         android:gravity="center"
                         android:minHeight="44dp"
-                        android:paddingStart="10dp"
-                        android:paddingEnd="10dp"
+                        android:paddingStart="6dp"
+                        android:paddingEnd="6dp"
                         android:text="取消"
                         android:textColor="@color/text_secondary"
                         android:textSize="12sp" />

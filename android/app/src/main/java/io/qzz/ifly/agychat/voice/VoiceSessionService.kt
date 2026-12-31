@@ -257,6 +257,7 @@ class VoiceSessionService : Service() {
         private val _state = MutableStateFlow(UiState())
         val state: StateFlow<UiState> = _state
         private val handoffDraftSeqCounter = AtomicLong(0L)
+        private val hasOfflineRecordedDraft = AtomicBoolean(false)
         private val announceDedupLock = Any()
         private var lastAnnouncedKey: String = ""
         private var lastAnnouncedAtMs: Long = 0L
@@ -1504,8 +1505,16 @@ class VoiceSessionService : Service() {
                             everConnected.set(true)
                             pushStreamConnected = true
                             sse404RebuildAttempts.set(0)
+                            val hadOfflineDraft = hasOfflineRecordedDraft.getAndSet(false)
                             updateState {
-                                it.copy(sseReconnecting = false, offlineFallbackActive = false)
+                                it.copy(
+                                    sseReconnecting = false,
+                                    offlineFallbackActive = false,
+                                    statusHint = if (hadOfflineDraft) "已恢复连接 · 离线口述已存入草稿" else it.statusHint
+                                )
+                            }
+                            if (hadOfflineDraft) {
+                                appendEntry("system", "网络已恢复，离线口述内容已保存至当前会话草稿，可随时编辑或发送")
                             }
                             DiagLogStore.log("Voice", "active push stream connected sid=$sid pid=$pid")
                         }
@@ -1885,7 +1894,18 @@ class VoiceSessionService : Service() {
         val targetPid = curDispatch?.targetWtPid?.takeIf { it > 0L } ?: focusWtPid
         val hostId = boundHostId
         val hostEpoch = boundHostEpoch
-        val nextSeq = System.currentTimeMillis()
+        val persistedText = if (hostId.isNotBlank()) {
+            io.qzz.ifly.agychat.data.ChatSessionStore.appendAndSaveVoiceDraft(
+                hostId = hostId,
+                hostEpoch = hostEpoch,
+                conversationId = targetConvId,
+                wtPid = targetPid,
+                voiceText = draftText
+            ) ?: draftText
+        } else {
+            draftText
+        }
+        val nextSeq = handoffDraftSeqCounter.incrementAndGet()
         updateState {
             it.copy(
                 pendingDispatch = null,
@@ -1895,7 +1915,7 @@ class VoiceSessionService : Service() {
                 handoffDraftHostEpoch = hostEpoch,
                 handoffDraftConvId = targetConvId,
                 handoffDraftPid = targetPid,
-                handoffDraftText = draftText,
+                handoffDraftText = persistedText,
                 statusHint = "已存入输入框草稿，可随时编辑或发送"
             )
         }
@@ -3269,7 +3289,48 @@ class VoiceSessionService : Service() {
 
         val turnId = "t_" + UUID.randomUUID().toString().replace("-", "").take(10)
         appendEntry("user", finalText)
+        if (_state.value.offlineFallbackActive) {
+            persistOfflineUtteranceToLocalDraft(finalText)
+            return
+        }
         sendTurnToConcierge(finalText, turnId, allowAutoRetry = true, perfSnap = perfSnap, askedToSendBeforeTurn = askedToSend)
+    }
+
+    private fun persistOfflineUtteranceToLocalDraft(spokenText: String) {
+        val clean = spokenText.trim()
+        if (clean.isEmpty()) return
+        val hostId = boundHostId
+        val hostEpoch = boundHostEpoch
+        val targetConvId = focusConvId
+        val targetPid = focusWtPid
+        val merged = if (hostId.isNotBlank()) {
+            io.qzz.ifly.agychat.data.ChatSessionStore.appendAndSaveVoiceDraft(
+                hostId = hostId,
+                hostEpoch = hostEpoch,
+                conversationId = targetConvId,
+                wtPid = targetPid,
+                voiceText = clean
+            ) ?: clean
+        } else {
+            clean
+        }
+        hasOfflineRecordedDraft.set(true)
+        val nextSeq = handoffDraftSeqCounter.incrementAndGet()
+        appendEntry("system", "断网本地记录：已追加保存到会话草稿")
+        updateState {
+            it.copy(
+                phase = Phase.LISTENING,
+                offlineFallbackActive = true,
+                statusHint = "断网 · 已记录到本地草稿，可继续口述",
+                handoffDraftSeq = nextSeq,
+                handoffDraftHostId = hostId,
+                handoffDraftHostEpoch = hostEpoch,
+                handoffDraftConvId = targetConvId,
+                handoffDraftPid = targetPid,
+                handoffDraftText = merged
+            )
+        }
+        updateNotification("断网本地记录中 · 已保存草稿")
     }
 
     private fun lastAssistantAskedToSend(): Boolean {
@@ -3667,6 +3728,10 @@ class VoiceSessionService : Service() {
                         turnPerf.markError(presentation.perfStage, presentation.perfKind)
                         turnPerf.finishAndReport()
                         activeTurnPerfRef.compareAndSet(turnPerf, null)
+                    }
+                    if (presentation.retryableTransport) {
+                        persistOfflineUtteranceToLocalDraft(text)
+                        return
                     }
                     appendEntry("system", "请求失败：$message")
                     updateState {
@@ -4845,6 +4910,7 @@ class VoiceSessionService : Service() {
         lastSpeechAtMs = 0L
         bufferStartedAtMs = 0L
         forceSendRequested = false
+        hasOfflineRecordedDraft.set(false)
 
         // Persist directly into ChatSessionStore so lock-screen / notification hangup never drops drafts (P0-5).
         val mergedDraft = if (unsentDraft.isNotEmpty() && snapHostId.isNotBlank()) {

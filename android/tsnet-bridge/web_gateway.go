@@ -33,6 +33,8 @@ const (
 	pcWebSessionPathGrant  = "/_iflyterm/web-session/grant"
 	pcWebSessionPathList   = "/_iflyterm/web-session/list"
 	pcWebSessionPathRevoke = "/_iflyterm/web-session/revoke"
+	pcFedPairMobileInvite  = "/api/fed/pair/mobile-invite"
+	pcFedPairMobileAccept  = "/api/fed/pair/mobile-accept"
 
 	maxWebGatewayReqBytes  = 64 * 1024
 	maxWebGatewayRespBytes = 256 * 1024
@@ -56,7 +58,8 @@ func isAllowedWebGatewayPath(p string) bool {
 
 func isAllowedPCWebSessionPath(p string) bool {
 	switch p {
-	case pcWebSessionPathGrant, pcWebSessionPathList, pcWebSessionPathRevoke:
+	case pcWebSessionPathGrant, pcWebSessionPathList, pcWebSessionPathRevoke,
+		pcFedPairMobileInvite, pcFedPairMobileAccept:
 		return true
 	default:
 		return false

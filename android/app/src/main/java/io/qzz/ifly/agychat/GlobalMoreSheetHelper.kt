@@ -67,7 +67,8 @@ object GlobalMoreSheetHelper {
         data object ThemeSelector : MenuItem()
 
         data class QuickKeyChips(
-            val keys: List<Pair<String, () -> Unit>>
+            val keys: List<Pair<String, () -> Unit>>,
+            val title: String = "终端快捷键"
         ) : MenuItem()
     }
 
@@ -215,6 +216,14 @@ object GlobalMoreSheetHelper {
             )
         }
         if (includeDiagShortcut) {
+            sysItems.add(
+                MenuItem.Action(
+                    title = "系统健康自检与自愈",
+                    subtitle = "一键巡检 5 项核心链路、自动修复安全问题并导出脱敏诊断包"
+                ) {
+                    Wave3DoctorSheetHelper.show(context, scope, initialRefresh = true)
+                }
+            )
             sysItems.add(
                 MenuItem.Action(
                     title = "连接诊断日志",
@@ -1534,7 +1543,7 @@ object GlobalMoreSheetHelper {
                         setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
                     }
                     wrap.addView(TextView(context).apply {
-                        text = "终端快捷键"
+                        text = item.title
                         textSize = 12.5f
                         setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
                         setPadding((2 * dp).toInt(), 0, 0, (6 * dp).toInt())
@@ -1545,14 +1554,15 @@ object GlobalMoreSheetHelper {
                     item.keys.forEachIndexed { kIdx, (label, action) ->
                         val chip = TextView(context).apply {
                             text = label
-                            textSize = 11.5f
+                            textSize = 12f
                             maxLines = 1
                             isSingleLine = true
                             ellipsize = TextUtils.TruncateAt.END
                             gravity = Gravity.CENTER
+                            minHeight = (44 * dp).toInt()
                             setTextColor(ContextCompat.getColor(context, R.color.text_primary))
                             setBackgroundResource(R.drawable.bg_pill)
-                            setPadding((4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt())
+                            setPadding((6 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt(), (10 * dp).toInt())
                             isClickable = true
                             isFocusable = true
                             setOnClickListener {

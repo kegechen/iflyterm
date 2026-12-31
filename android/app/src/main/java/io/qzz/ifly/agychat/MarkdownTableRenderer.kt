@@ -293,7 +293,14 @@ object MarkdownTableRenderer {
         }
 
         val btnToggleMode = makeActionChip(if (cardMode) "表格视图" else "卡片视图")
-        val btnFullscreen = if (allowFullscreen) makeActionChip("全屏") else null
+        val btnFullscreen = if (allowFullscreen) {
+            makeActionChip("全屏").apply {
+                minHeight = (44 * dp).toInt()
+                val icon = FedUiHelper.buildTintedIcon(context, R.drawable.ic_table_expand, ContextCompat.getColor(context, R.color.accent_blue_text), 13f)
+                setCompoundDrawablesRelative(icon, null, null, null)
+                compoundDrawablePadding = (4 * dp).toInt()
+            }
+        } else null
         val btnCopy = makeActionChip("复制")
 
         headerBar.addView(btnToggleMode)
@@ -658,53 +665,20 @@ object MarkdownTableRenderer {
         markwon: Markwon,
         onOpenUrl: (String) -> Unit,
         onCopyMarkdown: (String) -> Unit,
-        initialCardMode: Boolean
+        @Suppress("UNUSED_PARAMETER") initialCardMode: Boolean
     ) {
-        val dp = context.resources.displayMetrics.density
-        val (sheet, root) = ThemeHelper.createStyledSheet(context)
-        root.addView(
-            ThemeHelper.createSheetHeader(
-                context,
-                "表格详情 (${table.headers.size}列 × ${table.rows.size}行)",
-                "支持横向/纵向滚动、切换卡片视图，长按单元格可复制"
-            )
-        )
-
-        val tableCard = createTableCard(
-            context = context,
+        val act = generateSequence(context) { (it as? android.content.ContextWrapper)?.baseContext }
+            .filterIsInstance<android.app.Activity>()
+            .firstOrNull()
+        if (act != null && (act.isFinishing || act.isDestroyed)) return
+        val dialog = Wave3TableFullscreenDialog(
+            hostContext = context,
             table = table,
             markwon = markwon,
             onOpenUrl = onOpenUrl,
-            onCopyMarkdown = onCopyMarkdown,
-            allowFullscreen = false,
-            initialCardMode = initialCardMode
+            onCopyMarkdown = onCopyMarkdown
         )
-        val maxH = (context.resources.displayMetrics.heightPixels * 0.72f).toInt()
-        val scroll = MaxHeightScrollView(context, maxH).apply {
-            isVerticalScrollBarEnabled = true
-            addView(tableCard)
-        }
-        root.addView(
-            scroll,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        )
-
-        val btnClose = MaterialButton(
-            context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
-        ).apply {
-            text = "关闭"
-            textSize = 13f
-            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
-            setOnClickListener { sheet.dismiss() }
-        }
-        root.addView(
-            btnClose,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = (10 * dp).toInt()
-            }
-        )
-        sheet.setContentView(root)
-        sheet.show()
+        ThemeHelper.safeShowSheet(context, dialog)
     }
 
     private val bareUrlRe = Regex("""https?://[^\s<>)\]"'，。；：、！？）】》]+""")
@@ -713,7 +687,7 @@ object MarkdownTableRenderer {
      * Renders inline Markdown and bare https:// links inside a table cell WITHOUT enabling
      * text selection focus, so horizontal scrolling and single-cell long-press copy work smoothly.
      */
-    private fun bindCellTextWithLinks(
+    internal fun bindCellTextWithLinks(
         tv: TextView,
         rawText: String,
         markwon: Markwon,
