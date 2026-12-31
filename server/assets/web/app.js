@@ -176,6 +176,12 @@ import {
 import { InlineTerminalController } from './inline_term.js';
 import { FilePreviewController, MonitorPanelController, openCommandPalette, contextUsageLevel } from './workbench.js';
 import { openShareModal } from './share.js';
+import {
+  ROLE_PROMPT_MAX_RUNES,
+  ROLE_EXTRA_MAX_RUNES,
+  validateRoleTextLimits,
+  formatRoleLimitExceededMessage
+} from './role_validation.js';
 
 const store = createInitialStore();
 const fileSizeCache = new Map();
@@ -8291,20 +8297,22 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
     + '<label class="field-label" id="rolePromptLabel" for="rolePromptInput">角色职责与红线</label>'
     + '<span class="role-field-meta">'
     + '<button type="button" class="role-clear-mini hidden" id="btnResetRolePrompt">恢复默认</button>'
-    + '<span id="rolePromptCount">0/1200</span>'
+    + '<span id="rolePromptCount">0/' + ROLE_PROMPT_MAX_RUNES + '</span>'
     + '</span>'
     + '</div>'
-    + '<textarea class="field-textarea role-prompt-textarea" id="rolePromptInput" maxlength="1200" rows="4" placeholder="描述该会话的核心职责、工作边界与禁止事项..."></textarea>'
+    + '<textarea class="field-textarea role-prompt-textarea" id="rolePromptInput" rows="4" placeholder="描述该会话的核心职责、工作边界与禁止事项..."></textarea>'
+    + '<div class="role-field-err hidden" id="rolePromptErr" role="alert"></div>'
     + '</div>'
     + '<div class="field-group">'
     + '<div class="role-field-head">'
     + '<label class="field-label" for="roleExtraInput">临时附加约束（可选）</label>'
     + '<span class="role-field-meta">'
     + '<button type="button" class="role-clear-mini hidden" id="btnClearRoleExtra">清空</button>'
-    + '<span id="roleExtraCount">0/800</span>'
+    + '<span id="roleExtraCount">0/' + ROLE_EXTRA_MAX_RUNES + '</span>'
     + '</span>'
     + '</div>'
-    + '<textarea class="field-textarea" id="roleExtraInput" maxlength="800" rows="2" placeholder="如：今天只审不推代码；优先派子 Agent 实施"></textarea>'
+    + '<textarea class="field-textarea" id="roleExtraInput" rows="2" placeholder="如：今天只审不推代码；优先派子 Agent 实施"></textarea>'
+    + '<div class="role-field-err hidden" id="roleExtraErr" role="alert"></div>'
     + '</div>'
     + '<div class="role-guard-box" id="roleGuardBox">'
     + '<div class="role-guard-info">'
@@ -8341,9 +8349,11 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
       const promptLabel = $('rolePromptLabel');
       const promptInput = $('rolePromptInput');
       const promptCount = $('rolePromptCount');
+      const promptErr = $('rolePromptErr');
       const btnResetPrompt = $('btnResetRolePrompt');
       const extraInput = $('roleExtraInput');
       const extraCount = $('roleExtraCount');
+      const extraErr = $('roleExtraErr');
       const btnClearExtra = $('btnClearRoleExtra');
       const guardBox = $('roleGuardBox');
       const guardDesc = $('roleGuardDesc');
@@ -8379,11 +8389,23 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
         if (activeComposingEl !== badgeInput && badgeInput.value !== state.badge) badgeInput.value = state.badge;
         badgeCount.textContent = runeCount(state.badge) + '/12';
 
+        const limits = validateRoleTextLimits(state.prompt, state.extraConstraints);
+        const hasLimitErr = !limits.ok;
+
         promptLabel.textContent = isCustom ? '角色职责与红线（必填）' : '角色职责与红线';
         if (activeComposingEl !== promptInput && promptInput.value !== state.prompt) {
           promptInput.value = state.prompt;
         }
-        promptCount.textContent = runeCount(state.prompt) + '/1200';
+        promptCount.textContent = limits.prompt.counterText;
+        promptCount.classList.toggle('is-over-limit', limits.prompt.over);
+        promptInput.classList.toggle('is-over-limit', limits.prompt.over);
+        promptInput.setAttribute('aria-invalid', limits.prompt.over ? 'true' : 'false');
+        if (promptErr) {
+          promptErr.textContent = limits.prompt.errorText;
+          promptErr.classList.toggle('hidden', !limits.prompt.over);
+          if (limits.prompt.over) promptInput.setAttribute('aria-describedby', 'rolePromptErr');
+          else promptInput.removeAttribute('aria-describedby');
+        }
         const defaultPrompt = String((curPreset && curPreset.prompt) || '').trim();
         const canResetPrompt = !isCustom && state.prompt.trim() !== defaultPrompt;
         btnResetPrompt.classList.toggle('hidden', !canResetPrompt);
@@ -8391,7 +8413,16 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
         if (activeComposingEl !== extraInput && extraInput.value !== state.extraConstraints) {
           extraInput.value = state.extraConstraints;
         }
-        extraCount.textContent = runeCount(state.extraConstraints) + '/800';
+        extraCount.textContent = limits.extra.counterText;
+        extraCount.classList.toggle('is-over-limit', limits.extra.over);
+        extraInput.classList.toggle('is-over-limit', limits.extra.over);
+        extraInput.setAttribute('aria-invalid', limits.extra.over ? 'true' : 'false');
+        if (extraErr) {
+          extraErr.textContent = limits.extra.errorText;
+          extraErr.classList.toggle('hidden', !limits.extra.over);
+          if (limits.extra.over) extraInput.setAttribute('aria-describedby', 'roleExtraErr');
+          else extraInput.removeAttribute('aria-describedby');
+        }
         btnClearExtra.classList.toggle('hidden', !state.extraConstraints.trim());
 
         guardBox.classList.toggle('disabled', !supportsGuard);
@@ -8408,7 +8439,8 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
           errBarEl.classList.toggle('hidden', !state.loadDetailError);
           if (errTxtEl && state.loadDetailError) errTxtEl.textContent = state.loadDetailError;
         }
-        btnSave.disabled = state.saving || state.loadingDetail || Boolean(state.loadDetailError);
+        btnSave.disabled = state.saving || state.loadingDetail || Boolean(state.loadDetailError) || hasLimitErr;
+        btnSave.title = hasLimitErr && limits.firstViolation ? limits.firstViolation.errorText : '';
         if (!state.saving) {
           btnSave.textContent = state.loadingDetail ? '加载中...' : (state.loadDetailError ? '请先重试加载' : '保存生效');
         }
@@ -8427,7 +8459,8 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
 
       const setSaving = busy => {
         state.saving = busy;
-        btnSave.disabled = busy || state.loadingDetail || Boolean(state.loadDetailError);
+        const limitInvalid = !validateRoleTextLimits(state.prompt, state.extraConstraints).ok;
+        btnSave.disabled = busy || state.loadingDetail || Boolean(state.loadDetailError) || limitInvalid;
         btnCancel.disabled = busy;
         btnClearRole.disabled = busy;
       };
@@ -8490,7 +8523,7 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
       };
       const applyPromptInput = () => {
         state.dirtyFields.add('prompt');
-        state.prompt = truncateRunes(promptInput.value, 1200);
+        state.prompt = promptInput.value;
         if (state.roleId === 'custom') {
           customPromptDraft = state.prompt;
         }
@@ -8498,7 +8531,7 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
       };
       const applyExtraInput = () => {
         state.dirtyFields.add('extraConstraints');
-        state.extraConstraints = truncateRunes(extraInput.value, 800);
+        state.extraConstraints = extraInput.value;
         state.hasExtraHint = !!state.extraConstraints.trim();
         syncUi();
       };
@@ -8521,7 +8554,7 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
       btnResetPrompt.onclick = () => {
         const curPreset = findPreset(state.roleId);
         if (!curPreset || curPreset.role_id === 'custom') return;
-        state.prompt = truncateRunes(curPreset.prompt || '', 1200);
+        state.prompt = curPreset.prompt || '';
         savedPresetPrompts.delete(curPreset.role_id);
         state.dirtyFields.add('prompt');
         syncUi();
@@ -8542,6 +8575,8 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
 
       const submitSave = async () => {
         if (state.saving || state.loadingDetail || state.loadDetailError) return;
+        if (promptInput && state.prompt !== promptInput.value) state.prompt = promptInput.value;
+        if (extraInput && state.extraConstraints !== extraInput.value) state.extraConstraints = extraInput.value;
         const curPreset = findPreset(state.roleId) || defaultPreset;
         const badge = state.badge.trim();
         if (!badge) {
@@ -8552,9 +8587,16 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
         const isCustom = state.roleId === 'custom';
         const promptVal = state.prompt.trim();
         const extraVal = state.extraConstraints.trim();
-        if (!promptVal) {
+        const limits = validateRoleTextLimits(state.prompt, state.extraConstraints);
+        if (!promptVal || limits.prompt.count === 0) {
           showToast('请填写角色职责与红线（内置预设可点恢复默认）');
           promptInput.focus();
+          return;
+        }
+        if (!limits.ok && limits.firstViolation) {
+          syncUi();
+          showToast(limits.firstViolation.errorText);
+          (limits.firstViolation.field === 'prompt' ? promptInput : extraInput).focus();
           return;
         }
         const supportsGuard = curPreset ? curPreset.supports_guard_write !== false : true;
@@ -8591,11 +8633,39 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
           syncSessionRoleState({ conversationId, pid, summary });
           showToast('角色已生效：' + badge);
         } catch (err) {
+          const limitData = err && err.data && err.data.code === 'role_limit_exceeded' ? err.data : null;
           if (isSameModalOpen()) {
             setSaving(false);
             btnSave.textContent = '保存生效';
+            if (limitData) {
+              const isPromptField = limitData.field === 'prompt';
+              const targetErrEl = isPromptField ? promptErr : extraErr;
+              const targetErrId = isPromptField ? 'rolePromptErr' : 'roleExtraErr';
+              const targetInput = isPromptField ? promptInput : extraInput;
+              const targetCount = isPromptField ? promptCount : extraCount;
+              const limitMsg = formatRoleLimitExceededMessage(limitData);
+              if (targetErrEl) {
+                targetErrEl.textContent = limitMsg;
+                targetErrEl.classList.remove('hidden');
+              }
+              if (targetCount) {
+                const maxR = Number(limitData.max_runes || (isPromptField ? ROLE_PROMPT_MAX_RUNES : ROLE_EXTRA_MAX_RUNES));
+                const attR = Number(limitData.attempted_runes || 0);
+                const ovR = Number(limitData.overflow_runes || Math.max(0, attR - maxR));
+                if (attR > maxR) {
+                  targetCount.textContent = attR + '/' + maxR + '（超出 ' + ovR + ' 字）';
+                }
+                targetCount.classList.add('is-over-limit');
+              }
+              if (targetInput) {
+                targetInput.classList.add('is-over-limit');
+                targetInput.setAttribute('aria-invalid', 'true');
+                targetInput.setAttribute('aria-describedby', targetErrId);
+                targetInput.focus();
+              }
+            }
           }
-          showToast('保存角色失败：' + err.message);
+          showToast(limitData ? formatRoleLimitExceededMessage(limitData) : ('保存角色失败：' + err.message));
         }
       };
 
@@ -8620,6 +8690,7 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
       };
 
       const onKeySave = e => {
+        if (e.isComposing || e.keyCode === 229) return;
         if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
           e.preventDefault();
           submitSave();
@@ -8643,12 +8714,9 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
           if (full) {
             const matchedPreset = findPreset(full.role_id);
             const resolvedRoleId = matchedPreset ? matchedPreset.role_id : (full.role_id || 'custom');
-            const resolvedPrompt = truncateRunes(
-              (typeof full.prompt === 'string' && full.prompt.trim())
-                ? full.prompt
-                : ((matchedPreset && matchedPreset.prompt) || ''),
-              1200
-            );
+            const resolvedPrompt = (typeof full.prompt === 'string' && full.prompt.trim())
+              ? full.prompt
+              : ((matchedPreset && matchedPreset.prompt) || '');
             if (resolvedRoleId === 'custom') {
               if (!customPromptDraft) customPromptDraft = resolvedPrompt;
             } else if (resolvedPrompt && resolvedPrompt.trim() !== String((matchedPreset && matchedPreset.prompt) || '').trim()) {
@@ -8672,7 +8740,7 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
               state.prompt = resolvedPrompt;
             }
             if (!state.dirtyFields.has('extraConstraints')) {
-              state.extraConstraints = truncateRunes(full.extra_constraints || '', 800);
+              state.extraConstraints = typeof full.extra_constraints === 'string' ? full.extra_constraints : '';
               state.hasExtraHint = !!state.extraConstraints.trim();
             }
             if (!state.dirtyFields.has('enforcement')) {
