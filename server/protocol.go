@@ -37,6 +37,8 @@ const (
 	msgSecretIn    byte = 15
 	msgSecretResp  byte = 16
 	msgSizeNotify  byte = 17
+	msgDetachReq   byte = 18
+	msgDetachResp  byte = 19
 
 	maxFrameSize = 4 * 1024 * 1024
 )
@@ -54,17 +56,18 @@ type SessionFile struct {
 }
 
 type SessionInfo struct {
-	PID          uint32    `json:"pid"`
-	ChildPID     uint32    `json:"child_pid"`
-	Addr         string    `json:"addr"`
-	Title        string    `json:"title"`
-	Shell        string    `json:"shell"`
-	Foreground   string    `json:"foreground"`
-	Cwd          string    `json:"cwd"`
-	Cols         uint16    `json:"cols"`
-	Rows         uint16    `json:"rows"`
-	Headless     bool      `json:"headless,omitempty"`
+	PID              uint32          `json:"pid"`
+	ChildPID         uint32          `json:"child_pid"`
+	Addr             string          `json:"addr"`
+	Title            string          `json:"title"`
+	Shell            string          `json:"shell"`
+	Foreground       string          `json:"foreground"`
+	Cwd              string          `json:"cwd"`
+	Cols             uint16          `json:"cols"`
+	Rows             uint16          `json:"rows"`
+	Headless         bool            `json:"headless,omitempty"`
 	Viewers          int             `json:"viewers"`
+	AttachViewers    int             `json:"attach_viewers,omitempty"`
 	StartedAt        time.Time       `json:"started_at"`
 	LastActivity     time.Time       `json:"last_activity"`
 	AutoRetryCapable bool            `json:"auto_retry_capable,omitempty"`
@@ -81,6 +84,17 @@ type authRequest struct {
 	NoOut        bool   `json:"no_out,omitempty"`
 	MaxSnapBytes int    `json:"max_snap_bytes,omitempty"`
 	Client       string `json:"client"`
+}
+
+type detachRequest struct {
+	Token      string `json:"token"`
+	AllClients bool   `json:"all_clients,omitempty"`
+}
+
+type detachResponse struct {
+	OK       bool   `json:"ok"`
+	Detached int    `json:"detached"`
+	Error    string `json:"error,omitempty"`
 }
 
 func randomHexToken(nBytes int) string {

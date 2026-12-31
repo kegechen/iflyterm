@@ -430,6 +430,12 @@ func (b *sessionBroker) SnapshotInfo() SessionInfo {
 	cols, rows := b.pty.Size()
 	b.mu.Lock()
 	viewers := len(b.clients)
+	attachViewers := 0
+	for c := range b.clients {
+		if c.clientID == "ssh-attach" {
+			attachViewers++
+		}
+	}
 	lastAct := b.lastActivity
 	b.mu.Unlock()
 
@@ -466,6 +472,7 @@ func (b *sessionBroker) SnapshotInfo() SessionInfo {
 		Rows:             rows,
 		Headless:         b.headless,
 		Viewers:          viewers,
+		AttachViewers:    attachViewers,
 		StartedAt:        b.startedAt,
 		LastActivity:     lastAct,
 		AutoRetryCapable: true,
@@ -552,6 +559,33 @@ func (b *sessionBroker) handleConn(conn net.Conn) {
 		}
 		infoBytes, _ := json.Marshal(b.SnapshotInfo())
 		_ = writeFrame(conn, msgInfoResp, infoBytes)
+		return
+	}
+
+	if typ == msgDetachReq {
+		var dreq detachRequest
+		if err := json.Unmarshal(payload, &dreq); err != nil {
+			_ = writeFrame(conn, msgAuthErr, []byte("bad detach payload"))
+			return
+		}
+		if subtle.ConstantTimeCompare([]byte(dreq.Token), []byte(b.token)) != 1 {
+			_ = writeFrame(conn, msgAuthErr, []byte("invalid token"))
+			return
+		}
+		b.mu.Lock()
+		var toClose []*remoteClient
+		for c := range b.clients {
+			if dreq.AllClients || c.clientID == "ssh-attach" {
+				toClose = append(toClose, c)
+				delete(b.clients, c)
+			}
+		}
+		b.mu.Unlock()
+		for _, c := range toClose {
+			c.close()
+		}
+		respBytes, _ := json.Marshal(detachResponse{OK: true, Detached: len(toClose)})
+		_ = writeFrame(conn, msgDetachResp, respBytes)
 		return
 	}
 

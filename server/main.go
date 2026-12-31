@@ -53,6 +53,8 @@ func main() {
 		printSessionList(listLiveSessions())
 	case "attach", "a":
 		os.Exit(runAttach(os.Args[2:]))
+	case "detach", "d":
+		os.Exit(runDetach(os.Args[2:]))
 	case "web":
 		os.Exit(runWebServer(os.Args[2:]))
 	case "web-daemon":
@@ -99,6 +101,7 @@ func printUsage() {
   iflyterm run [--headless] [--title <名>] [--cwd <目录>] [--] [命令...]  启动镜像 Shell（默认 %s）
   iflyterm list                                                           列出当前活跃终端会话
   iflyterm attach [编号|PID|关键字] [-r] [-s]                             附着到指定会话实时交互（Ctrl+] 后按 d 断开）
+  iflyterm detach [PID|关键字|--all] [--all-clients]                      断开本地附着连接（原会话继续在后台运行）
   iflyterm web [--port 7681] [--bind <ip>] [--no-auth] [--allow-lan]      前台启动 Web 与移动端服务
   iflyterm web-daemon start|stop|status [--bind <ip>] [--no-auth] [--allow-lan] 后台启停 Web 与移动端守护服务
   iflyterm url [--open] [--terminal] [--current|--pid <pid>] [--no-token] [--json] 输出或打开浏览器对话模式链接

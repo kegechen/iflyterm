@@ -344,6 +344,404 @@ func printSessionList(sessions []liveSession) {
 	}
 }
 
+type attachEscapeActionKind int
+
+const (
+	attachActionSend attachEscapeActionKind = iota
+	attachActionDetach
+	attachActionToggleReadOnly
+	attachActionToggleSyncSize
+)
+
+type attachEscapeAction struct {
+	Kind attachEscapeActionKind
+	Data []byte
+}
+
+var ctrlRightBracketCSISeqs = [][]byte{
+	[]byte("\x1b[93;5u"),    // Kitty / CSI-u Ctrl+]
+	[]byte("\x1b[29;5u"),    // Alternate CSI-u Ctrl+]
+	[]byte("\x1b[27;5;93~"), // xterm modifyOtherKeys Ctrl+]
+}
+
+// attachEscapeParser decodes local Ctrl+] escape commands (raw 0x1d as well as CSI-u /
+// modifyOtherKeys encodings of Ctrl+]) without adding latency to bare Escape keypresses.
+type attachEscapeParser struct {
+	escPending bool
+	csiBuf     []byte
+}
+
+func isCtrlBracketCSIPrefix(buf []byte) bool {
+	for _, seq := range ctrlRightBracketCSISeqs {
+		if len(buf) <= len(seq) && string(seq[:len(buf)]) == string(buf) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCtrlBracketCSIExact(buf []byte) bool {
+	for _, seq := range ctrlRightBracketCSISeqs {
+		if len(buf) == len(seq) && string(seq) == string(buf) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *attachEscapeParser) Feed(chunk []byte) []attachEscapeAction {
+	if len(chunk) == 0 {
+		return nil
+	}
+	var actions []attachEscapeAction
+	var out []byte
+	flushOut := func() {
+		if len(out) > 0 {
+			cp := append([]byte(nil), out...)
+			actions = append(actions, attachEscapeAction{Kind: attachActionSend, Data: cp})
+			out = out[:0]
+		}
+	}
+	handleEscapeCmd := func(ch byte) (stop bool) {
+		p.escPending = false
+		switch ch {
+		case 'd', 'D':
+			flushOut()
+			actions = append(actions, attachEscapeAction{Kind: attachActionDetach})
+			return true
+		case 'r', 'R':
+			flushOut()
+			actions = append(actions, attachEscapeAction{Kind: attachActionToggleReadOnly})
+		case 's', 'S':
+			flushOut()
+			actions = append(actions, attachEscapeAction{Kind: attachActionToggleSyncSize})
+		case 0x1d:
+			out = append(out, 0x1d)
+		default:
+			out = append(out, 0x1d, ch)
+		}
+		return false
+	}
+
+	i := 0
+	for i < len(chunk) {
+		if len(p.csiBuf) > 0 {
+			cand := make([]byte, len(p.csiBuf)+1)
+			copy(cand, p.csiBuf)
+			cand[len(p.csiBuf)] = chunk[i]
+			if isCtrlBracketCSIExact(cand) {
+				p.csiBuf = p.csiBuf[:0]
+				i++
+				if p.escPending {
+					p.escPending = false
+					out = append(out, 0x1d)
+				} else {
+					p.escPending = true
+				}
+				continue
+			}
+			if isCtrlBracketCSIPrefix(cand) {
+				p.csiBuf = cand
+				i++
+				continue
+			}
+			// Not a Ctrl+] CSI sequence: flush only the previously buffered CSI prefix without
+			// consuming chunk[i], so a trailing 0x1d or new ESC[ right after Alt+[ still works.
+			buf := append([]byte(nil), p.csiBuf...)
+			p.csiBuf = p.csiBuf[:0]
+			if p.escPending {
+				p.escPending = false
+				out = append(out, 0x1d)
+			}
+			out = append(out, buf...)
+			continue
+		}
+
+		ch := chunk[i]
+		// Only begin buffering an enhanced-keyboard Ctrl+] sequence when "\x1b[" is actually seen
+		// in this chunk so a standalone Escape keypress (1-byte 0x1b) is forwarded with zero lag.
+		if ch == 0x1b && i+1 < len(chunk) && chunk[i+1] == '[' {
+			p.csiBuf = append(p.csiBuf[:0], 0x1b, '[')
+			i += 2
+			continue
+		}
+
+		i++
+		if p.escPending {
+			if handleEscapeCmd(ch) {
+				return actions
+			}
+			continue
+		}
+		if ch == 0x1d {
+			p.escPending = true
+			continue
+		}
+		out = append(out, ch)
+	}
+	flushOut()
+	return actions
+}
+
+func printAttachUsage() {
+	fmt.Print(`用法: iflyterm attach [编号|PID|关键字] [选项]
+
+将当前终端实时附着到后台/托管会话（断开时不会终止原会话）。
+
+选项:
+  -r, --readonly    以只读模式附着（仅观察输出，不发送键盘输入）
+  -s, --sync-size   同步当前窗口尺寸到目标会话（断开时自动恢复原尺寸）
+  -h, --help        显示本帮助
+
+附着后的快捷键（先按 Ctrl+] 松开再按对应字母）:
+  Ctrl+] d          无损断开（原会话继续在后台运行）
+  Ctrl+] r          切换只读 / 交互模式
+  Ctrl+] s          切换是否同步终端尺寸
+  Ctrl+] Ctrl+]     向会话发送字面 Ctrl+] 控制符
+
+显式命令断开:
+  iflyterm detach [PID|关键字|--all]   在附着 Shell 提示符下或另开终端断开本地附着连接
+`)
+}
+
+func printDetachUsage() {
+	fmt.Print(`用法: iflyterm detach [PID|关键字] [选项]
+
+显式断开指定会话（或当前会话）的本地 attach 附着连接，原会话继续在后台运行并自动恢复原终端尺寸。
+
+选项:
+  -a, --all          断开所有活跃会话的本地 attach 连接
+      --all-clients  同时断开 Web/手机端终端观看连接（默认仅断开 CLI attach 连接）
+  -h, --help         显示本帮助
+
+提示:
+  - 在已 attach 的普通 Shell 提示符下可直接运行: iflyterm detach
+  - 在 TUI（如 agy / vim）内部无法输入 Shell 命令时，请按 Ctrl+] 再按 d，或在另开终端运行: iflyterm detach <PID>
+`)
+}
+
+func detachSessionClients(sf SessionFile, allClients bool) (int, error) {
+	conn, err := net.DialTimeout("tcp", sf.Addr, 1500*time.Millisecond)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+	payload, _ := json.Marshal(detachRequest{
+		Token:      sf.Token,
+		AllClients: allClients,
+	})
+	if err := writeFrame(conn, msgDetachReq, payload); err != nil {
+		return 0, err
+	}
+	typ, respBytes, err := readFrame(conn)
+	if err != nil {
+		return 0, err
+	}
+	if typ == msgAuthErr {
+		msg := strings.TrimSpace(string(respBytes))
+		if msg == "expected auth" {
+			return 0, fmt.Errorf("会话 PID=%d 由旧版服务启动，暂不支持远程 detach 指令；请在附着窗口按 Ctrl+] 再按 d 或关闭附着标签页断开", sf.PID)
+		}
+		return 0, fmt.Errorf("认证失败: %s", msg)
+	}
+	if typ != msgDetachResp {
+		return 0, fmt.Errorf("意外响应帧 %d", typ)
+	}
+	var resp detachResponse
+	if err := json.Unmarshal(respBytes, &resp); err != nil {
+		return 0, err
+	}
+	if !resp.OK {
+		return 0, fmt.Errorf("%s", resp.Error)
+	}
+	return resp.Detached, nil
+}
+
+func runDetach(args []string) int {
+	detachAll := false
+	allClients := false
+	target := ""
+
+	for _, a := range args {
+		switch a {
+		case "-h", "--help":
+			printDetachUsage()
+			return 0
+		case "-a", "--all":
+			detachAll = true
+		case "--all-clients":
+			allClients = true
+		default:
+			if strings.HasPrefix(a, "-") {
+				fmt.Fprintf(os.Stderr, "未知选项: %s\n", a)
+				printDetachUsage()
+				return 2
+			}
+			if target == "" {
+				target = a
+			}
+		}
+	}
+
+	if detachAll && target != "" {
+		fmt.Fprintf(os.Stderr, "参数冲突: --all 不能与指定目标 %q 同时使用。\n", target)
+		printDetachUsage()
+		return 2
+	}
+
+	rawSessions := listRawLiveSessions()
+	procs := snapshotProcesses()
+	selfWTPID := detectCurrentHostingWTPID(rawSessions, procs)
+	sessions := filterAttachViewerSessionsWithProcs(rawSessions, procs, isAttachProcessCached)
+	if len(sessions) == 0 {
+		fmt.Println("当前没有运行中的托管终端会话。")
+		return 0
+	}
+
+	viewerDesc := "本地附着 (attach) 连接"
+	if allClients {
+		viewerDesc = "观看者连接"
+	}
+	hasTargetViewers := func(s liveSession) bool {
+		if allClients {
+			return s.Info.Viewers > 0
+		}
+		return s.Info.AttachViewers > 0
+	}
+
+	if detachAll {
+		totalDetached := 0
+		affected := 0
+		var firstErr error
+		for _, s := range sessions {
+			if !hasTargetViewers(s) {
+				continue
+			}
+			n, err := detachSessionClients(s.File, allClients)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "[WARN] PID=%d 断开失败: %v\n", s.Info.PID, err)
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			if n > 0 {
+				affected++
+				totalDetached += n
+				fmt.Printf("[OK] 已断开 PID=%d (%s) 的 %d 个%s（原会话保持运行）\n", s.Info.PID, s.Info.Title, n, viewerDesc)
+			}
+		}
+		if affected == 0 && firstErr == nil {
+			fmt.Printf("当前没有活跃的%s。\n", viewerDesc)
+			return 0
+		}
+		if affected == 0 && firstErr != nil {
+			return 1
+		}
+		fmt.Printf("完成：共断开 %d 个会话上的 %d 个连接。\n", affected, totalDetached)
+		return 0
+	}
+
+	var chosen *liveSession
+	if target != "" {
+		if num, err := strconv.Atoi(target); err == nil {
+			for i := range sessions {
+				if int(sessions[i].Info.PID) == num {
+					chosen = &sessions[i]
+					break
+				}
+			}
+			if chosen == nil && num >= 1 && num <= len(sessions) {
+				chosen = &sessions[num-1]
+			}
+		} else {
+			low := strings.ToLower(target)
+			for i := range sessions {
+				if strings.Contains(strings.ToLower(sessions[i].Info.Title), low) ||
+					strings.Contains(strings.ToLower(sessions[i].Info.Foreground), low) ||
+					strings.Contains(strings.ToLower(sessions[i].Info.Cwd), low) {
+					chosen = &sessions[i]
+					break
+				}
+			}
+		}
+		if chosen == nil {
+			fmt.Printf("未找到匹配的会话: %s\n", target)
+			printSessionList(sessions)
+			return 1
+		}
+	} else {
+		// 1. If executed right inside an attached shell, detach its own attach clients directly.
+		// Also include Viewers > 0 so older brokers lacking AttachViewers still receive msgDetachReq
+		// and return the actionable upgrade/shortcut hint instead of claiming "none".
+		if selfWTPID != 0 {
+			for i := range sessions {
+				if sessions[i].Info.PID == selfWTPID && (hasTargetViewers(sessions[i]) || sessions[i].Info.Viewers > 0) {
+					chosen = &sessions[i]
+					break
+				}
+			}
+		}
+		// 2. Otherwise inspect sessions that currently have active attach viewers.
+		if chosen == nil {
+			var attached []liveSession
+			for _, s := range sessions {
+				if hasTargetViewers(s) {
+					attached = append(attached, s)
+				}
+			}
+			if len(attached) == 0 {
+				fmt.Printf("当前没有活跃的%s。\n", viewerDesc)
+				return 0
+			}
+			if len(attached) == 1 {
+				chosen = &attached[0]
+			} else {
+				printSessionList(attached)
+				fmt.Print("\n请输入要断开附着的会话编号 (直接回车选 1, a 全部断开, q 取消): ")
+				reader := bufio.NewReader(os.Stdin)
+				line, _ := reader.ReadString('\n')
+				line = strings.TrimSpace(line)
+				if strings.EqualFold(line, "q") {
+					return 0
+				}
+				if strings.EqualFold(line, "a") {
+					return runDetach(append([]string{"--all"}, func() []string {
+						if allClients {
+							return []string{"--all-clients"}
+						}
+						return nil
+					}()...))
+				}
+				idx := 1
+				if line != "" {
+					n, err := strconv.Atoi(line)
+					if err != nil || n < 1 || n > len(attached) {
+						fmt.Println("无效编号。")
+						return 1
+					}
+					idx = n
+				}
+				chosen = &attached[idx-1]
+			}
+		}
+	}
+
+	n, err := detachSessionClients(chosen.File, allClients)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "断开附着连接失败: %v\n", err)
+		return 1
+	}
+	if n == 0 {
+		fmt.Printf("PID=%d (%s) 当前没有活跃的%s。\n", chosen.Info.PID, chosen.Info.Title, viewerDesc)
+		return 0
+	}
+	fmt.Printf("[OK] 已断开 PID=%d (%s) 的 %d 个%s（原会话继续在后台运行）。\n", chosen.Info.PID, chosen.Info.Title, n, viewerDesc)
+	return 0
+}
+
 func runAttach(args []string) int {
 	readOnly := false
 	syncSize := false
@@ -351,6 +749,9 @@ func runAttach(args []string) int {
 
 	for _, a := range args {
 		switch a {
+		case "-h", "--help":
+			printAttachUsage()
+			return 0
 		case "--readonly", "-r":
 			readOnly = true
 		case "--sync-size", "-s":
@@ -463,8 +864,8 @@ func runAttach(args []string) int {
 	if readOnly {
 		modeText = "只读"
 	}
-	fmt.Printf("\x1b[2J\x1b[H\x1b[90m[wt-mirror] 已连接 PID=%d (%s) | 模式:%s | 快捷键: Ctrl+] 再按 d断开 / r切换只读 / s切换同步尺寸\x1b[0m\r\n",
-		chosen.Info.PID, chosen.Info.Foreground, modeText)
+	fmt.Printf("\x1b[2J\x1b[H\x1b[90m[iFlyTerm] 已附着 PID=%d (%s) | 模式:%s | 断开: Ctrl+] 再按 d（或另开终端运行 iflyterm detach %d） | 只读: Ctrl+] r | 同步尺寸: Ctrl+] s\x1b[0m\r\n",
+		chosen.Info.PID, chosen.Info.Foreground, modeText, chosen.Info.PID)
 
 	done := make(chan struct{})
 	readerDone := make(chan struct{})
@@ -592,59 +993,46 @@ func runAttach(args []string) int {
 		}
 	}()
 
-	// Writer: local stdin -> broker (with Ctrl+] remote-only escape prefix).
-	escPending := false
+	// Writer: local stdin -> broker (with Ctrl+] remote-only escape prefix, supporting raw 0x1d & CSI-u).
+	var escParser attachEscapeParser
 	for {
 		select {
 		case <-done:
 			return 0
 		case chMsg := <-stdinCh:
 			if len(chMsg.data) > 0 {
-				var toSend []byte
-				for _, ch := range chMsg.data {
-					if escPending {
-						escPending = false
-						switch ch {
-						case 'd', 'D':
-							finish()
-							return 0
-						case 'r', 'R':
-							readOnly = !readOnly
-							var flag byte
-							if readOnly {
-								flag = 1
-								consoleCtrl.WriteStdout([]byte("\r\n\x1b[93m[iFlyTerm] 已切换为只读模式\x1b[0m\r\n"))
-							} else {
-								consoleCtrl.WriteStdout([]byte("\r\n\x1b[92m[iFlyTerm] 已切换为交互模式\x1b[0m\r\n"))
-							}
-							_ = sendFrame(msgSetMode, []byte{flag})
-						case 's', 'S':
-							nextSync := !syncSizeAtomic.Load()
-							syncSizeAtomic.Store(nextSync)
-							if nextSync {
-								sendCurrentSize()
-								consoleCtrl.WriteStdout([]byte("\r\n\x1b[96m[iFlyTerm] 已接管终端尺寸（断开自动恢复）\x1b[0m\r\n"))
-							} else {
-								_ = sendFrame(msgRestoreSize, nil)
-								consoleCtrl.WriteStdout([]byte("\r\n\x1b[96m[iFlyTerm] 已恢复远端终端原尺寸\x1b[0m\r\n"))
-							}
-						case 0x1d:
-							toSend = append(toSend, 0x1d)
-						default:
-							toSend = append(toSend, 0x1d, ch)
-						}
-						continue
-					}
-					if ch == 0x1d {
-						escPending = true
-						continue
-					}
-					toSend = append(toSend, ch)
-				}
-				if len(toSend) > 0 && !readOnly {
-					if werr := sendFrame(msgIn, toSend); werr != nil {
+				for _, act := range escParser.Feed(chMsg.data) {
+					switch act.Kind {
+					case attachActionDetach:
 						finish()
 						return 0
+					case attachActionToggleReadOnly:
+						readOnly = !readOnly
+						var flag byte
+						if readOnly {
+							flag = 1
+							consoleCtrl.WriteStdout([]byte("\r\n\x1b[93m[iFlyTerm] 已切换为只读模式\x1b[0m\r\n"))
+						} else {
+							consoleCtrl.WriteStdout([]byte("\r\n\x1b[92m[iFlyTerm] 已切换为交互模式\x1b[0m\r\n"))
+						}
+						_ = sendFrame(msgSetMode, []byte{flag})
+					case attachActionToggleSyncSize:
+						nextSync := !syncSizeAtomic.Load()
+						syncSizeAtomic.Store(nextSync)
+						if nextSync {
+							sendCurrentSize()
+							consoleCtrl.WriteStdout([]byte("\r\n\x1b[96m[iFlyTerm] 已接管终端尺寸（断开自动恢复）\x1b[0m\r\n"))
+						} else {
+							_ = sendFrame(msgRestoreSize, nil)
+							consoleCtrl.WriteStdout([]byte("\r\n\x1b[96m[iFlyTerm] 已恢复远端终端原尺寸\x1b[0m\r\n"))
+						}
+					case attachActionSend:
+						if len(act.Data) > 0 && !readOnly {
+							if werr := sendFrame(msgIn, act.Data); werr != nil {
+								finish()
+								return 0
+							}
+						}
 					}
 				}
 			}
