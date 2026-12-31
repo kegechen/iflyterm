@@ -288,9 +288,105 @@ object SlashCompletionHelper {
 
     fun sessionStateLabel(runState: String): String = SessionStateHelper.label(runState)
 
+    private val genericShellTitles = setOf(
+        "pwsh", "powershell", "windows powershell", "cmd", "command prompt",
+        "bash", "zsh", "sh", "fish", "dash", "ksh", "tcsh",
+        "wt", "windows terminal", "mintty", "terminal"
+    )
+
+    private val reservedAliasWords = setOf(
+        "all", "self", "here", "everyone", "list", "set", "show", "get", "clear"
+    )
+
+    private val spinnerPrefixChars = "⟳↻⏳🔄⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⠁⠂⠐⠈⠠⠄◐◓◑◒✶✻✽✢"
+
+    private fun isAStudioVirtualPid(pid: Long): Boolean = pid in 0x7F000000L..0x7FFFFFFFL
+
+    private fun stripLeadingSpinners(raw: String): String {
+        var s = raw.trim()
+        while (s.isNotEmpty() && spinnerPrefixChars.indexOf(s[0]) >= 0) {
+            s = s.substring(1).trimStart()
+        }
+        return s
+    }
+
+    private fun isGenericBlankTitle(raw: String): Boolean {
+        var s = stripLeadingSpinners(raw).lowercase(Locale.ROOT)
+        if (s.startsWith("administrator:")) s = s.removePrefix("administrator:").trim()
+        if (s.startsWith("管理员:")) s = s.removePrefix("管理员:").trim()
+        s = s.trimStart('-')
+        if (s.isEmpty()) return true
+        val trimmedPath = s.trimEnd('/', '\\')
+        val base = trimmedPath.substringAfterLast('/').substringAfterLast('\\')
+        val noExe = base.removeSuffix(".exe")
+        return noExe in genericShellTitles || s.removeSuffix(".exe") in genericShellTitles
+    }
+
+    private fun sanitizeFallbackMentionLabel(raw: String): String {
+        var s = stripLeadingSpinners(raw)
+        if (s.isEmpty()) return ""
+        val looksPath = (s.length >= 3 && s[0].isLetter() && s[1] == ':' && (s[2] == '\\' || s[2] == '/')) ||
+            s.startsWith("/") || s.startsWith("~/") || s.contains('\\')
+        if (looksPath) {
+            val cleanPath = s.trimEnd('/', '\\')
+            val lastSep = maxOf(cleanPath.lastIndexOf('/'), cleanPath.lastIndexOf('\\'))
+            if (lastSep >= 0 && lastSep + 1 < cleanPath.length) {
+                s = cleanPath.substring(lastSep + 1)
+            }
+        }
+        val sb = StringBuilder()
+        var pendingSep = false
+        var lastAscii = false
+        for (ch in s) {
+            val isAllowed = ch.isLetterOrDigit() || ch == '_' || ch == '-'
+            if (isAllowed) {
+                if (pendingSep && sb.isNotEmpty() && lastAscii && ch.code < 0x80 &&
+                    sb[sb.length - 1] != '-' && sb[sb.length - 1] != '_'
+                ) {
+                    if (sb.length + 2 > 16) break
+                    sb.append('-')
+                } else if (sb.length >= 16) {
+                    break
+                }
+                sb.append(ch)
+                pendingSep = false
+                lastAscii = ch.code < 0x80
+                if (sb.length >= 16) break
+            } else if (sb.isNotEmpty()) {
+                pendingSep = true
+            }
+        }
+        val res = sb.toString().trim('-', '_')
+        if (res.isEmpty()) return ""
+        if (res.lowercase(Locale.ROOT) in reservedAliasWords) return ""
+        if (res.all { it.isDigit() }) return ""
+        if (res.length == 4 && res.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return ""
+        return res
+    }
+
+    fun blankTabMentionLabel(tab: AgyTabSummary): String {
+        val serverLabel = tab.mentionLabel.trim()
+        if (serverLabel.isNotEmpty()) return serverLabel
+        val title = stripLeadingSpinners(tab.title)
+        if (!isGenericBlankTitle(title)) {
+            val fromTitle = sanitizeFallbackMentionLabel(title)
+            if (fromTitle.isNotEmpty()) return fromTitle
+        }
+        val fromCwd = sanitizeFallbackMentionLabel(tab.cwd)
+        if (fromCwd.isNotEmpty()) return fromCwd
+        return when (effectiveProvider(tab).lowercase(Locale.ROOT)) {
+            "agy", "antigravity", "agy-desktop" -> "AGY"
+            "claude" -> "Claude"
+            "codex" -> "Codex"
+            "pi" -> "Pi"
+            else -> "新会话"
+        }
+    }
+
     /**
      * Returns all other active AI Agent tabs (AGY / Claude / Codex / Pi) eligible for "@" mention,
-     * sorted by urgency (needs_review -> error -> running -> waiting -> idle) and PID.
+     * including brand-new unprompted Agent tabs (identified by title-derived mentionLabel rather
+     * than raw PID), sorted by urgency (needs_review -> error -> running -> waiting -> idle) and PID.
      */
     fun eligibleMentionTabs(
         currentConvId: String,
@@ -298,11 +394,22 @@ object SlashCompletionHelper {
         tabs: List<AgyTabSummary>
     ): List<Pair<String, AgyTabSummary>> {
         return tabs.mapNotNull { tab ->
-            if (!tab.hasAgy || tab.conversationId.isBlank()) return@mapNotNull null
+            if (!tab.hasAgy) return@mapNotNull null
+            if (tab.conversationId.isBlank()) {
+                if (tab.wtPid <= 0L || isAStudioVirtualPid(tab.wtPid) ||
+                    effectiveProvider(tab).equals("astudio", ignoreCase = true)
+                ) {
+                    return@mapNotNull null
+                }
+            }
             if (currentConvId.isNotBlank() && tab.conversationId == currentConvId) return@mapNotNull null
             if (currentBoundPid > 0L && tab.wtPid == currentBoundPid) return@mapNotNull null
-            val code = UiFormatHelper.shortSessionCode(tab.conversationId)
-            if (code.isEmpty()) return@mapNotNull null
+            val code = when {
+                tab.conversationId.isNotBlank() -> UiFormatHelper.shortSessionCode(tab.conversationId)
+                tab.alias.isNotBlank() -> ""
+                else -> blankTabMentionLabel(tab)
+            }
+            if (code.isEmpty() && tab.alias.isBlank()) return@mapNotNull null
             code to tab
         }.sortedWith(
             compareBy<Pair<String, AgyTabSummary>>(
@@ -314,8 +421,8 @@ object SlashCompletionHelper {
 
     /**
      * Resolves real-time "@" active-session mention suggestions across all supported AI Agent CLIs
-     * (AGY / Claude / Codex / Pi / AStudio), prioritizing `tab.alias` at Tier-0 and inserting
-     * `@alias ` when present (falling back to `@#xxxx `).
+     * (AGY / Claude / Codex / Pi / AStudio), prioritizing `tab.alias` and blank-tab title mention
+     * labels at Tier-0 and inserting `@alias `, `@#xxxx `, or `@<mentionLabel> `.
      */
     fun resolveSessionMentions(
         rawText: String,
@@ -327,6 +434,7 @@ object SlashCompletionHelper {
         val token = extractMentionToken(rawText, cursorPos) ?: return null
         val q = token.query
         val candidates = eligibleMentionTabs(currentConvId, currentBoundPid, tabs).mapNotNull { (code, tab) ->
+            val isBlankTab = tab.conversationId.isBlank()
             val cleanAlias = tab.alias.trim()
             val aliasLower = cleanAlias.lowercase(Locale.ROOT)
             val bareCode = code.removePrefix("#").lowercase(Locale.ROOT)
@@ -337,12 +445,18 @@ object SlashCompletionHelper {
             val provLower = effProv.lowercase(Locale.ROOT)
             val provLabelLower = providerDisplayLabel(effProv).lowercase(Locale.ROOT)
             val matchTier = when {
-                q.isEmpty() -> if (cleanAlias.isNotEmpty()) 0 else 1
+                q.isEmpty() -> when {
+                    cleanAlias.isNotEmpty() -> 0
+                    !isBlankTab -> 1
+                    else -> 2
+                }
                 !token.hasHashPrefix && aliasLower.isNotEmpty() && aliasLower.startsWith(q) -> 0
-                token.hasHashPrefix && bareCode.startsWith(q) -> 0
+                !token.hasHashPrefix && isBlankTab && cleanAlias.isEmpty() && bareCode.isNotEmpty() && bareCode.startsWith(q) -> 0
+                token.hasHashPrefix && !isBlankTab && bareCode.startsWith(q) -> 0
                 !token.hasHashPrefix && aliasLower.isNotEmpty() && aliasLower.contains(q) -> 1
-                bareCode.startsWith(q) -> 1
-                bareCode.contains(q) -> 2
+                !token.hasHashPrefix && isBlankTab && cleanAlias.isEmpty() && bareCode.isNotEmpty() && bareCode.contains(q) -> 1
+                !isBlankTab && bareCode.startsWith(q) -> 1
+                !isBlankTab && bareCode.contains(q) -> 2
                 provLower.startsWith(q) || provLabelLower.startsWith(q) -> 2
                 roleLower.isNotEmpty() && roleLower.contains(q) -> 2
                 titleLower.contains(q) -> 3
@@ -357,12 +471,18 @@ object SlashCompletionHelper {
 
         if (candidates.isEmpty()) return null
         val rows = candidates.map { (_, code, tab) ->
+            val isBlankTab = tab.conversationId.isBlank()
             val cleanAlias = tab.alias.trim()
             val roleBadge = tab.role?.badge?.trim().orEmpty()
-            val statusLabel = sessionStateLabel(tab.runState)
-            val badge = roleBadge.ifEmpty { statusLabel }
+            val statusLabel = if (isBlankTab && (tab.runState.isBlank() || tab.runState == "idle")) {
+                "待首轮对话"
+            } else {
+                sessionStateLabel(tab.runState)
+            }
+            val badge = roleBadge.ifEmpty { if (isBlankTab) "待对话" else statusLabel }
             val agentLabel = providerDisplayLabel(effectiveProvider(tab))
-            val fallbackTitle = tab.cwd.substringAfterLast('\\').substringAfterLast('/').ifBlank { "PID ${tab.wtPid}" }
+            val fallbackTitle = tab.cwd.substringAfterLast('\\').substringAfterLast('/')
+                .ifBlank { code.removePrefix("#").ifBlank { cleanAlias.ifBlank { "新对话" } } }
             val title = tab.title.ifBlank { fallbackTitle }
             val reason = tab.stateReason.trim()
             val desc = buildString {
@@ -373,7 +493,11 @@ object SlashCompletionHelper {
                 if (tab.cwd.isNotBlank()) append(" · ${tab.cwd}")
             }
             val primaryLabel = if (cleanAlias.isNotEmpty()) {
-                if (code.isNotEmpty()) "@$cleanAlias · $code" else "@$cleanAlias"
+                when {
+                    isBlankTab -> "@$cleanAlias · 待对话"
+                    code.isNotEmpty() -> "@$cleanAlias · $code"
+                    else -> "@$cleanAlias"
+                }
             } else {
                 "@$code"
             }
@@ -390,7 +514,7 @@ object SlashCompletionHelper {
             )
         }
         val header = if (q.isEmpty()) {
-            "提及活跃会话（匹配别名 / #短码 · ${rows.size}）"
+            "提及活跃会话（匹配别名 / #短码 / 标题 · ${rows.size}）"
         } else {
             "@ 匹配 \"$q\" (${rows.size})"
         }

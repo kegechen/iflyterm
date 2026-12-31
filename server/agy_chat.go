@@ -87,6 +87,7 @@ type AgyTabSummary struct {
 	Pinned         bool                `json:"pinned,omitempty"`
 	PinnedAt       int64               `json:"pinned_at,omitempty"`
 	Alias          string              `json:"alias,omitempty"`
+	MentionLabel   string              `json:"mention_label,omitempty"`
 	Role           *SessionRoleSummary `json:"role,omitempty"`
 	Team           *SessionTeamInfo    `json:"team,omitempty"`
 	ActiveTimers   []AgyTimerSummary   `json:"active_timers,omitempty"`
@@ -175,8 +176,11 @@ type agyManager struct {
 	astudio            *astudioManager
 	retryExhaustedByWT map[uint32]bool
 	retrySyncAtByWT    map[uint32]time.Time
-	bindingsByWT       map[uint32]agyBinding     // wt_pid -> binding
-	liveTitleByWT      map[uint32]string         // wt_pid -> latest live OSC title
+	bindingsByWT       map[uint32]agyBinding        // wt_pid -> binding
+	liveAgentByWT      map[uint32]detectedAgentProc // wt_pid -> cached live agent child process
+	liveAgentSeenPIDs  map[uint32]bool              // live session PIDs covered by liveAgentByWT
+	liveAgentAt        time.Time                    // timestamp of liveAgentByWT snapshot
+	liveTitleByWT      map[uint32]string            // wt_pid -> latest live OSC title
 	liveTitleAtByWT    map[uint32]time.Time      // wt_pid -> timestamp of liveTitleByWT entry
 	customTitles       map[string]string         // convID -> custom or auto-refreshed title
 	cmdCache           map[uint32]string         // agy_pid -> cmdline
@@ -198,6 +202,8 @@ func newAgyManager() *agyManager {
 		retryExhaustedByWT: make(map[uint32]bool),
 		retrySyncAtByWT:    make(map[uint32]time.Time),
 		bindingsByWT:       make(map[uint32]agyBinding),
+		liveAgentByWT:      make(map[uint32]detectedAgentProc),
+		liveAgentSeenPIDs:  make(map[uint32]bool),
 		liveTitleByWT:      make(map[uint32]string),
 		liveTitleAtByWT:    make(map[uint32]time.Time),
 		customTitles:       make(map[string]string),
@@ -4028,6 +4034,7 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 	}
 	m.mu.RUnlock()
 	agentByWT := m.mapAgentPIDsToWT(liveSessions, preferredAgentByWT)
+	m.updateLiveAgentCache(liveSessions, agentByWT)
 
 	// Scan recent conversations across all supported providers (agy, claude, codex, pi).
 	discovered := discoverAllSessions(60)
@@ -4854,6 +4861,8 @@ func (m *agyManager) listLiveTabsOnly(getCachedTitle func(uint32) string) []AgyT
 	}
 	m.mu.RUnlock()
 
+	agentByWT := m.detectLiveAgentsFast(liveSessions, bindings)
+
 	tabs := make([]AgyTabSummary, 0, len(liveSessions))
 	for _, ls := range liveSessions {
 		b, hasBind := bindings[ls.Info.PID]
@@ -4878,6 +4887,13 @@ func (m *agyManager) listLiveTabsOnly(getCachedTitle func(uint32) string) []AgyT
 			hasAgy = true
 			if b.RunState != "" {
 				hookRunState, hookStateReason = freshHookRunStateWithReason(b.RunState, b.StateReason, b.UpdatedAt)
+			}
+		} else if ap, ok := agentByWT[ls.Info.PID]; ok && ap.PID != 0 && isProcessAlive(ap.PID) {
+			hasAgy = true
+			agyPID = ap.PID
+			prov = ap.Provider
+			if hasBind && b.Cleared && sameSessionStart(b.SessionStartedAt, ls.Info.StartedAt) {
+				bindSrc = b.Source
 			}
 		}
 		liveT := m.liveTitle(ls.Info.PID, getCachedTitle)
@@ -6901,6 +6917,7 @@ func registerAgyChatRoutes(
 				tabs[i].Alias = aliases.Get(tabs[i].ConversationID, tabs[i].WTPID)
 				tabs[i].Role = roles.GetSummary(tabs[i].ConversationID, tabs[i].WTPID)
 			}
+			assignBlankTabMentionLabels(tabs)
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -6919,6 +6936,7 @@ func registerAgyChatRoutes(
 			}
 			tabs[i].Alias = aliases.Get(tabs[i].ConversationID, tabs[i].WTPID)
 		}
+		assignBlankTabMentionLabels(tabs)
 		if mgr.teams != nil {
 			nowTeam := time.Now()
 			mgr.teams.HydrateColdActiveTabs(tabs, func(cid string) []AgyChatItem {

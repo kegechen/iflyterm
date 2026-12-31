@@ -568,7 +568,7 @@ export function renderSidebarHtml(store) {
 
     const aliasText = !isTermOnly ? String(item.alias || '').trim() : '';
     const aliasHtml = aliasText ? renderAliasPillHtml(aliasText, { clickable: true }) : '';
-    const roleHtml = !isTermOnly ? renderRolePillHtml(item.role, { clickable: true }) : '';
+    const roleHtml = !isTermOnly ? renderRolePillHtml(item.role, { clickable: true, extraClass: 'conv-title-role' }) : '';
     const teamHtml = renderTeamPillHtml(item.team, aliasByConvId);
     const taskHtml = !isHistory ? renderTaskPillHtml(item.active_tasks) : '';
     const timerHtml = !isHistory ? renderTimerPillHtml(item.active_timers) : '';
@@ -648,14 +648,19 @@ export function renderSidebarHtml(store) {
       + hitSeqAttr + '>'
       + '<div class="conv-top">'
       + '<span class="status-dot ' + badge.cls + '" aria-hidden="true"></span>'
-      + '<div class="conv-title">' + escapeHtml(pinPrefix) + providerBadgeHtml(item.provider) + escapeHtml(rawTitle) + '</div>'
+      + '<div class="conv-title">'
+      + (pinPrefix ? '<span class="conv-pin-icon" aria-hidden="true">' + escapeHtml(pinPrefix.trim()) + '</span>' : '')
+      + providerBadgeHtml(item.provider)
+      + roleHtml
+      + '<span class="conv-title-text">' + escapeHtml(rawTitle) + '</span>'
+      + '</div>'
       + '<span class="status-badge ' + badge.cls + '" title="' + escapeHtml(badgeTitle) + '">'
       + (badge.isFiveState ? '<span class="badge-dot" aria-hidden="true"></span>' : '')
       + '<span>' + escapeHtml(badge.label) + '</span></span>'
       + '</div>'
       + stateBarHtml
       + '<div class="conv-preview">' + previewHtml + '</div>'
-      + '<div class="conv-meta">' + aliasHtml + shortCodeHtml + roleHtml + metaTaskHtml + metaTimerHtml + teamHtml + '<span class="conv-meta-text">' + escapeHtml(metaParts.join(' · ')) + '</span>'
+      + '<div class="conv-meta">' + aliasHtml + shortCodeHtml + metaTaskHtml + metaTimerHtml + teamHtml + '<span class="conv-meta-text">' + escapeHtml(metaParts.join(' · ')) + '</span>'
       + '<button type="button" class="conv-menu-btn" data-card-act="menu" title="更多操作（也可右键卡片）" aria-label="更多操作">⋯</button>'
       + '</div>'
       + '</div>';

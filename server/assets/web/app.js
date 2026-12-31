@@ -347,9 +347,17 @@ function syncSessionAliasState({
     }
   }
 
+  let blankAliasChanged = false;
   for (const t of store.tabs) {
     if ((conversationId && t.conversation_id === conversationId) || (normPid > 0 && Number(t.wt_pid || 0) === normPid)) {
       t.alias = nextAlias;
+      if (!t.conversation_id) {
+        if (nextAlias) {
+          t.mention_label = '';
+        } else {
+          blankAliasChanged = true;
+        }
+      }
     }
   }
   for (const c of store.conversations) {
@@ -369,6 +377,9 @@ function syncSessionAliasState({
   }
   renderSidebar();
   if (!pureTermMode) renderChatHeader();
+  if (blankAliasChanged) {
+    refreshConversationsList(false, { tabsOnly: true });
+  }
 }
 
 // DOM refs
@@ -2523,6 +2534,7 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
           team: nt.team !== undefined ? nt.team : prev.team,
           role: nt.role !== undefined ? nt.role : prev.role,
           alias: nt.alias || '',
+          mention_label: nt.mention_label || '',
           active_timers: nt.active_timers !== undefined ? nt.active_timers : prev.active_timers,
           active_tasks: nt.active_tasks !== undefined ? nt.active_tasks : prev.active_tasks,
           preview: nt.preview || prev.preview || '',
@@ -3503,28 +3515,119 @@ async function populateAtSuggest(query) {
     return;
   }
 
-  // Active agent sessions prioritized by alias match > shortId match > title match, then urgency
+  // Active agent sessions prioritized by alias/mentionLabel match > shortId match > title match, then urgency.
+  // Brand-new unprompted live Agent tabs (has_agy && !conversation_id) are included via their
+  // title-derived mention_label (never raw PIDs).
   const rank = { needs_review: 0, error: 1, running: 2, waiting: 3, idle: 4 };
   const rawQ = String(query || '').trim().toLowerCase();
   const cleanQ = rawQ.replace(/^[@#]+/, '');
+  const activeCid = String(store.active.rootConversationId || store.active.conversationId || '');
+  const activePid = Number(store.active.rootBoundPid || store.active.boundPid || 0);
+  const RESERVED_ALIASES = new Set(['all', 'self', 'here', 'everyone', 'list', 'set', 'show', 'get', 'clear']);
+  const GENERIC_SHELL_TITLES = new Set([
+    'pwsh', 'powershell', 'windows powershell', 'cmd', 'command prompt',
+    'bash', 'zsh', 'sh', 'fish', 'dash', 'ksh', 'tcsh',
+    'wt', 'windows terminal', 'mintty', 'terminal'
+  ]);
+
+  const isAStudioVirtualPid = pid => pid >= 0x7F000000 && pid <= 0x7FFFFFFF;
+
+  const isGenericBlankTitle = raw => {
+    let s = cleanDisplayTitle(raw || '').toLowerCase()
+      .replace(/^(administrator|管理员):\s*/i, '')
+      .trim()
+      .replace(/^-+/, '');
+    if (!s) return true;
+    const base = s.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || s;
+    const noExe = base.replace(/\.exe$/i, '');
+    return GENERIC_SHELL_TITLES.has(noExe) || GENERIC_SHELL_TITLES.has(s.replace(/\.exe$/i, ''));
+  };
+
+  const fallbackBlankMentionLabel = t => {
+    const provMap = { agy: 'AGY', antigravity: 'AGY', 'agy-desktop': 'AGY', claude: 'Claude', codex: 'Codex', pi: 'Pi' };
+    const cleanRaw = raw => {
+      let s = cleanDisplayTitle(raw || '');
+      if (!s) return '';
+      if (/^[a-zA-Z]:[\\/]/.test(s) || s.startsWith('/') || s.startsWith('~/') || s.includes('\\')) {
+        const parts = s.replace(/[\\/]+$/, '').split(/[\\/]/);
+        s = parts[parts.length - 1] || s;
+      }
+      const out = [];
+      let pendingSep = false;
+      let lastAscii = false;
+      for (const ch of s) {
+        const isAllowed = /[\p{L}\p{N}_-]/u.test(ch);
+        if (isAllowed) {
+          const isAscii = ch.codePointAt(0) < 0x80;
+          if (pendingSep && out.length > 0 && lastAscii && isAscii && out[out.length - 1] !== '-' && out[out.length - 1] !== '_') {
+            if (out.length + 2 > 16) break;
+            out.push('-');
+          } else if (out.length >= 16) {
+            break;
+          }
+          out.push(ch);
+          pendingSep = false;
+          lastAscii = isAscii;
+          if (out.length >= 16) break;
+        } else if (out.length > 0) {
+          pendingSep = true;
+        }
+      }
+      const norm = out.join('').replace(/^[-_]+|[-_]+$/g, '');
+      if (!norm || /^\d+$/.test(norm) || /^[0-9a-f]{4}$/i.test(norm) || RESERVED_ALIASES.has(norm.toLowerCase())) {
+        return '';
+      }
+      return norm;
+    };
+    if (!isGenericBlankTitle(t.title)) {
+      const fromTitle = cleanRaw(t.title);
+      if (fromTitle) return fromTitle;
+    }
+    const fromCwd = cleanRaw(t.cwd);
+    if (fromCwd) return fromCwd;
+    return provMap[String(t.provider || '').toLowerCase()] || '新会话';
+  };
+
+  const getBlankMentionLabel = t => {
+    if (t.conversation_id || String(t.alias || '').trim()) return '';
+    return String(t.mention_label || '').trim() || fallbackBlankMentionLabel(t);
+  };
 
   const matchScore = t => {
     const aliasLow = String(t.alias || '').trim().toLowerCase();
+    const mentionLow = getBlankMentionLabel(t).toLowerCase();
     const sc = shortConvId(t.conversation_id).toLowerCase();
     const scBare = sc.replace(/^#/, '');
     const titleLow = String(t.title || '').toLowerCase();
+    const cwdLow = String(t.cwd || '').toLowerCase();
     if (!cleanQ) {
-      return aliasLow ? 0 : 1;
+      if (aliasLow) return 0;
+      return t.conversation_id ? 1 : 2;
     }
     if (aliasLow && (aliasLow === cleanQ || aliasLow.startsWith(cleanQ))) return 0;
+    if (mentionLow && !rawQ.startsWith('#') && (mentionLow === cleanQ || mentionLow.startsWith(cleanQ))) return 0;
     if (aliasLow && aliasLow.includes(cleanQ)) return 1;
-    if (sc.includes(rawQ) || scBare.includes(cleanQ)) return 2;
+    if (mentionLow && !rawQ.startsWith('#') && mentionLow.includes(cleanQ)) return 1;
+    if (sc && (sc.includes(rawQ) || scBare.includes(cleanQ))) return 2;
     if (titleLow.includes(cleanQ)) return 3;
+    if (cwdLow.includes(cleanQ)) return 4;
     return -1;
   };
 
   const candidates = store.tabs
-    .filter(t => t.has_agy && t.conversation_id && t.conversation_id !== store.active.conversationId)
+    .filter(t => {
+      if (!t.has_agy) return false;
+      const cid = String(t.conversation_id || '');
+      const pid = Number(t.wt_pid || 0);
+      if (!cid) {
+        if (pid <= 0 || isAStudioVirtualPid(pid) || String(t.provider || '').toLowerCase() === 'astudio') {
+          return false;
+        }
+      }
+      if (cid && activeCid && cid === activeCid) return false;
+      if (activePid > 0 && pid > 0 && pid === activePid) return false;
+      return true;
+    })
     .map(t => ({ tab: t, score: matchScore(t) }))
     .filter(x => x.score >= 0)
     .sort((a, b) => {
@@ -3537,20 +3640,29 @@ async function populateAtSuggest(query) {
   suggestState.emptyText = '当前无其他活跃 Agent 会话';
   suggestState.activeIndex = 0;
   suggestState.items = candidates.map(t => {
+    const isBlank = !t.conversation_id;
     const sc = shortConvId(t.conversation_id);
     const alias = String(t.alias || '').trim();
-    const title = cleanDisplayTitle(t.title) || '会话';
+    const mentionLabel = isBlank ? getBlankMentionLabel(t) : '';
+    const title = cleanDisplayTitle(t.title) || mentionLabel || '新对话';
+    const shortId = sc || (alias ? '待对话' : ('@' + mentionLabel));
+    const desc = isBlank
+      ? ('待首轮对话' + (t.cwd ? (' · ' + t.cwd) : ''))
+      : (t.cwd || ('PID ' + t.wt_pid));
+    const insert = alias
+      ? ('@' + alias + ' ')
+      : (sc ? ('@' + sc + ' ') : ('@' + mentionLabel + ' '));
     return {
       kind: 'session',
       alias,
-      shortId: sc,
+      shortId,
       title,
       role: t.role || null,
       runState: t.run_state || 'idle',
-      label: (alias ? ('@' + alias + ' · ') : '') + sc + ' · ' + title,
-      desc: t.cwd || ('PID ' + t.wt_pid),
-      badge: t.run_state || 'idle',
-      insert: alias ? ('@' + alias + ' ') : ('@' + sc + ' ')
+      label: (alias ? ('@' + alias + ' · ') : '') + shortId + ' · ' + title,
+      desc,
+      badge: isBlank ? '待对话' : (t.run_state || 'idle'),
+      insert
     };
   });
   renderSuggest();
