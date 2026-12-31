@@ -73,6 +73,17 @@ import {
   exportSequencePngBlob
 } from './sequence_diagram.js';
 import {
+  NAV_DOCK_IDLE_FADE_MS,
+  NAV_JUMP_BADGE_HOLD_MS,
+  NAV_JUMP_TOP_OFFSET_PX,
+  parseAgentProtocolMessage,
+  loadNavDockSide,
+  saveNavDockSide,
+  computeUserMessageNavState,
+  formatUserJumpBadge,
+  shouldHandleNavShortcut
+} from './agent_protocol.js';
+import {
   describeFedHostStatus,
   matchPairedCrossHost,
   parseDirectCrossHostCommand,
@@ -513,6 +524,13 @@ const btnSearchClose = $('btnSearchClose');
 
 const chatBodyEl = $('chatBody');
 const chatMessages = $('chatMessages');
+const chatNavDock = $('chatNavDock');
+const chatNavDropHint = $('chatNavDropHint');
+const chatNavJumpBadge = $('chatNavJumpBadge');
+const chatNavUserPill = $('chatNavUserPill');
+const btnNavUserPrev = $('btnNavUserPrev');
+const btnNavUserNext = $('btnNavUserNext');
+const btnNavDockFlip = $('btnNavDockFlip');
 const btnScrollBottom = $('btnScrollBottom');
 const selectionActionBar = $('selectionActionBar');
 const btnSelectionQuote = $('btnSelectionQuote');
@@ -1289,19 +1307,322 @@ function scrollToBottom() {
   updateScrollFab(false);
 }
 
-function updateScrollFab(visible) {
+function scheduleNavDockIdleFade() {
   if (fabIdleTimer) { clearTimeout(fabIdleTimer); fabIdleTimer = null; }
-  if (!visible) {
-    btnScrollBottom.classList.remove('visible', 'idle-dim');
+  if (!chatNavDock || chatNavDock.classList.contains('hidden') || navDockInteracting) return;
+  fabIdleTimer = setTimeout(() => {
+    fabIdleTimer = null;
+    if (chatNavDock && !chatNavDock.classList.contains('hidden') && !navDockInteracting) {
+      chatNavDock.classList.add('idle-dim');
+    }
+  }, NAV_DOCK_IDLE_FADE_MS);
+}
+
+function updateScrollFab(visible, { skipUserNavSync = false } = {}) {
+  if (fabIdleTimer) { clearTimeout(fabIdleTimer); fabIdleTimer = null; }
+  const showBottom = Boolean(visible);
+  if (btnScrollBottom) {
+    btnScrollBottom.classList.toggle('visible', showBottom);
+    btnScrollBottom.classList.toggle('hidden', !showBottom);
+  }
+  const showUserNav = skipUserNavSync
+    ? Boolean(chatNavUserPill && !chatNavUserPill.classList.contains('hidden'))
+    : syncUserMessageNavPill();
+  const anyVisible = showBottom || showUserNav;
+  if (!chatNavDock) return;
+  if (!anyVisible) {
+    chatNavDock.classList.add('hidden');
+    chatNavDock.classList.remove('idle-dim');
     return;
   }
-  btnScrollBottom.classList.add('visible');
-  btnScrollBottom.classList.remove('idle-dim');
-  fabIdleTimer = setTimeout(() => {
-    if (btnScrollBottom.classList.contains('visible')) {
-      btnScrollBottom.classList.add('idle-dim');
+  chatNavDock.classList.remove('hidden', 'idle-dim');
+  scheduleNavDockIdleFade();
+}
+
+// --- Unified Floating Chat Nav Dock (User Message Jump + Left/Right Flip, §2) ---
+
+let navDockSide = loadNavDockSide();
+let navDockInteracting = false;
+let navJumpBadgeTimer = null;
+let navPulseTimer = null;
+let navPulseTargetEl = null;
+let navJumpTargetTop = 0;
+let navJumpPendingUntil = 0;
+
+function prefersReducedMotion() {
+  return typeof window !== 'undefined'
+    && typeof window.matchMedia === 'function'
+    && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+function collectVisibleUserOffsets() {
+  if (!chatMessages) return [];
+  const rows = chatMessages.querySelectorAll('.msg-row.user');
+  if (!rows.length) return [];
+  const boxTop = chatMessages.getBoundingClientRect().top;
+  const baseScroll = chatMessages.scrollTop;
+  const list = [];
+  for (let i = 0; i < rows.length; i++) {
+    const el = rows[i];
+    const top = Math.round(el.getBoundingClientRect().top - boxTop + baseScroll);
+    list.push({ index: i, top, el });
+  }
+  return list;
+}
+
+function isNextUserJumpBlockedByBottom(navState, effectiveScrollTop, maxScrollTop) {
+  if (!navState || !navState.canJumpNext || !navState.nextTarget) return false;
+  return effectiveScrollTop >= maxScrollTop - 4
+    && (navState.nextTarget.top - NAV_JUMP_TOP_OFFSET_PX) >= maxScrollTop - 4;
+}
+
+function syncUserMessageNavPill() {
+  if (!chatNavUserPill || !chatMessages) return false;
+  const maxScrollTop = Math.max(0, chatMessages.scrollHeight - chatMessages.clientHeight);
+  const scrollable = maxScrollTop > 64;
+  const offsets = collectVisibleUserOffsets();
+  const effectiveScrollTop = Date.now() < navJumpPendingUntil ? navJumpTargetTop : chatMessages.scrollTop;
+  const navState = computeUserMessageNavState(offsets, effectiveScrollTop);
+  const showUserNav = scrollable && navState.showUserNav;
+  chatNavUserPill.classList.toggle('hidden', !showUserNav);
+  if (showUserNav) {
+    const canNext = navState.canJumpNext && !isNextUserJumpBlockedByBottom(navState, effectiveScrollTop, maxScrollTop);
+    if (btnNavUserPrev) {
+      btnNavUserPrev.disabled = !navState.canJumpPrev;
+      btnNavUserPrev.setAttribute('aria-disabled', navState.canJumpPrev ? 'false' : 'true');
     }
-  }, 1800);
+    if (btnNavUserNext) {
+      btnNavUserNext.disabled = !canNext;
+      btnNavUserNext.setAttribute('aria-disabled', canNext ? 'false' : 'true');
+    }
+  }
+  return showUserNav;
+}
+
+function showNavJumpBadge(label) {
+  if (!chatNavJumpBadge || !label) return;
+  if (navJumpBadgeTimer) { clearTimeout(navJumpBadgeTimer); navJumpBadgeTimer = null; }
+  chatNavJumpBadge.textContent = label;
+  chatNavJumpBadge.classList.remove('hidden');
+  chatNavJumpBadge.classList.add('visible');
+  navJumpBadgeTimer = setTimeout(() => {
+    navJumpBadgeTimer = null;
+    if (chatNavJumpBadge) {
+      chatNavJumpBadge.classList.remove('visible');
+      chatNavJumpBadge.classList.add('hidden');
+    }
+  }, NAV_JUMP_BADGE_HOLD_MS);
+}
+
+function pulseJumpedUserBubble(rowEl) {
+  if (navPulseTimer) { clearTimeout(navPulseTimer); navPulseTimer = null; }
+  if (navPulseTargetEl) {
+    navPulseTargetEl.classList.remove('jump-user-pulse');
+    navPulseTargetEl = null;
+  }
+  if (!rowEl) return;
+  navPulseTargetEl = rowEl;
+  // Force reflow so rapid consecutive jumps restart the 1.2s outline pulse cleanly
+  void rowEl.offsetWidth;
+  rowEl.classList.add('jump-user-pulse');
+  navPulseTimer = setTimeout(() => {
+    navPulseTimer = null;
+    if (navPulseTargetEl) {
+      navPulseTargetEl.classList.remove('jump-user-pulse');
+      navPulseTargetEl = null;
+    }
+  }, 1200);
+}
+
+function jumpUserMessage(direction) {
+  if (!chatMessages) return;
+  const maxScrollTop = Math.max(0, chatMessages.scrollHeight - chatMessages.clientHeight);
+  const offsets = collectVisibleUserOffsets();
+  const baseTop = Date.now() < navJumpPendingUntil ? navJumpTargetTop : chatMessages.scrollTop;
+  const navState = computeUserMessageNavState(offsets, baseTop);
+  if (!navState.showUserNav) return;
+  const nextBlockedAtBottom = direction > 0 && isNextUserJumpBlockedByBottom(navState, baseTop, maxScrollTop);
+  const target = direction < 0 ? navState.prevTarget : (nextBlockedAtBottom ? null : navState.nextTarget);
+  if (!target || !target.el) {
+    if (direction < 0 && navState.total > 0) {
+      showNavJumpBadge('已到当前最早 (1/' + navState.total + ')');
+    }
+    updateScrollFab(!isNearBottom());
+    return;
+  }
+  const destTop = Math.min(maxScrollTop, Math.max(0, target.top - NAV_JUMP_TOP_OFFSET_PX));
+  const reduced = prefersReducedMotion();
+  navJumpTargetTop = destTop;
+  navJumpPendingUntil = reduced ? 0 : (Date.now() + 450);
+  chatMessages.scrollTo({
+    top: destTop,
+    behavior: reduced ? 'auto' : 'smooth'
+  });
+  showNavJumpBadge(formatUserJumpBadge(target.ordinal, navState.total));
+  pulseJumpedUserBubble(target.el);
+  if (btnNavUserPrev) {
+    const canPrev = target.ordinal > 1;
+    btnNavUserPrev.disabled = !canPrev;
+    btnNavUserPrev.setAttribute('aria-disabled', canPrev ? 'false' : 'true');
+  }
+  if (btnNavUserNext) {
+    const hasMoreNext = target.ordinal < navState.total;
+    const nextAfter = hasMoreNext ? offsets[target.ordinal] : null;
+    const blockedAfter = Boolean(
+      nextAfter
+      && destTop >= maxScrollTop - 4
+      && (nextAfter.top - NAV_JUMP_TOP_OFFSET_PX) >= maxScrollTop - 4
+    );
+    const canNext = hasMoreNext && !blockedAfter;
+    btnNavUserNext.disabled = !canNext;
+    btnNavUserNext.setAttribute('aria-disabled', canNext ? 'false' : 'true');
+  }
+  updateScrollFab(!isNearBottom(), { skipUserNavSync: true });
+}
+
+function applyNavDockSide(side, { animate = false, announce = false } = {}) {
+  const prevRect = (animate && chatNavDock && !chatNavDock.classList.contains('hidden'))
+    ? chatNavDock.getBoundingClientRect()
+    : null;
+  navDockSide = saveNavDockSide(side);
+  if (chatNavDock) {
+    chatNavDock.classList.toggle('dock-left', navDockSide === 'left');
+    chatNavDock.classList.toggle('dock-right', navDockSide === 'right');
+    chatNavDock.dataset.dockSide = navDockSide;
+  }
+  if (chatNavDropHint) {
+    chatNavDropHint.classList.toggle('dock-left', navDockSide === 'right');
+    chatNavDropHint.classList.toggle('dock-right', navDockSide === 'left');
+  }
+  if (btnNavDockFlip) {
+    const flipLabel = navDockSide === 'right' ? '切换悬浮导航到左侧' : '切换悬浮导航到右侧';
+    btnNavDockFlip.title = flipLabel;
+    btnNavDockFlip.setAttribute('aria-label', flipLabel);
+  }
+  if (prevRect && chatNavDock && !prefersReducedMotion()) {
+    const nextRect = chatNavDock.getBoundingClientRect();
+    const dx = prevRect.left - nextRect.left;
+    if (Math.abs(dx) > 4) {
+      chatNavDock.style.transition = 'none';
+      chatNavDock.style.transform = 'translateX(' + Math.round(dx) + 'px)';
+      void chatNavDock.offsetWidth;
+      chatNavDock.style.transition = 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease';
+      chatNavDock.style.transform = 'translateX(0)';
+      setTimeout(() => {
+        if (chatNavDock) {
+          chatNavDock.style.transition = '';
+          chatNavDock.style.transform = '';
+        }
+      }, 240);
+    }
+  }
+  if (announce) {
+    showToast(navDockSide === 'left' ? '悬浮导航已切换至左侧停靠' : '悬浮导航已切换至右侧停靠');
+  }
+}
+
+function flipNavDockSide(announce = false) {
+  applyNavDockSide(navDockSide === 'right' ? 'left' : 'right', { animate: true, announce });
+}
+
+function initFloatingNavDock() {
+  applyNavDockSide(navDockSide, { animate: false, announce: false });
+  if (btnNavUserPrev) btnNavUserPrev.onclick = () => jumpUserMessage(-1);
+  if (btnNavUserNext) btnNavUserNext.onclick = () => jumpUserMessage(+1);
+  if (btnNavDockFlip) btnNavDockFlip.onclick = () => flipNavDockSide(true);
+  if (!chatNavDock) return;
+
+  const setInteracting = active => {
+    navDockInteracting = active;
+    if (active) {
+      if (fabIdleTimer) { clearTimeout(fabIdleTimer); fabIdleTimer = null; }
+      chatNavDock.classList.remove('idle-dim');
+    } else {
+      scheduleNavDockIdleFade();
+    }
+  };
+  chatNavDock.addEventListener('pointerenter', () => setInteracting(true));
+  chatNavDock.addEventListener('pointerleave', () => {
+    if (!chatNavDock.contains(document.activeElement)) setInteracting(false);
+  });
+  chatNavDock.addEventListener('focusin', () => setInteracting(true));
+  chatNavDock.addEventListener('focusout', () => {
+    setTimeout(() => {
+      if (chatNavDock && !chatNavDock.contains(document.activeElement) && !chatNavDock.matches(':hover')) {
+        setInteracting(false);
+      }
+    }, 0);
+  });
+
+  chatNavDock.addEventListener('contextmenu', e => {
+    e.preventDefault();
+    flipNavDockSide(true);
+  });
+
+  // Strict horizontal swipe on dock (Y axis locked; threshold |dx|>28 && |dx|>|dy|*1.5 toward opposite edge)
+  let swipeDown = false;
+  let swipeActive = false;
+  let swipeCrossed = false;
+  let swipeStartX = 0;
+  let swipeStartY = 0;
+  let swipePointerId = null;
+  let suppressDockClickUntil = 0;
+
+  chatNavDock.addEventListener('click', e => {
+    if (Date.now() < suppressDockClickUntil) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
+
+  chatNavDock.addEventListener('pointerdown', e => {
+    if (e.button !== 0) return;
+    swipeDown = true;
+    swipeActive = false;
+    swipeCrossed = false;
+    swipeStartX = e.clientX;
+    swipeStartY = e.clientY;
+    swipePointerId = e.pointerId;
+  });
+  chatNavDock.addEventListener('pointermove', e => {
+    if (!swipeDown || e.pointerId !== swipePointerId) return;
+    const dx = e.clientX - swipeStartX;
+    const dy = e.clientY - swipeStartY;
+    const towardOpposite = (navDockSide === 'right' && dx < 0) || (navDockSide === 'left' && dx > 0);
+    if (!swipeActive && Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) * 1.5 && towardOpposite) {
+      swipeActive = true;
+      try { chatNavDock.setPointerCapture(e.pointerId); } catch {}
+    }
+    if (swipeActive) {
+      const clamped = Math.max(-48, Math.min(48, dx));
+      chatNavDock.style.transform = 'translateX(' + Math.round(clamped) + 'px)';
+      const crossed = Math.abs(dx) > 28 && towardOpposite;
+      if (crossed !== swipeCrossed) {
+        swipeCrossed = crossed;
+        if (chatNavDropHint) chatNavDropHint.classList.toggle('hidden', !crossed);
+      }
+    }
+  });
+  const endDockSwipe = e => {
+    if (!swipeDown || (swipePointerId !== null && e.pointerId !== swipePointerId)) return;
+    const wasSwiping = swipeActive;
+    const shouldFlip = swipeActive && swipeCrossed && e.type === 'pointerup';
+    swipeDown = false;
+    swipeActive = false;
+    swipeCrossed = false;
+    swipePointerId = null;
+    if (wasSwiping) {
+      suppressDockClickUntil = Date.now() + 300;
+    }
+    if (chatNavDropHint) chatNavDropHint.classList.add('hidden');
+    chatNavDock.style.transform = '';
+    try { chatNavDock.releasePointerCapture(e.pointerId); } catch {}
+    if (shouldFlip) {
+      flipNavDockSide(true);
+    }
+  };
+  chatNavDock.addEventListener('pointerup', endDockSwipe);
+  chatNavDock.addEventListener('pointercancel', endDockSwipe);
 }
 
 // Renderers
@@ -3236,6 +3557,7 @@ const chatSocket = new ChatSocket({
     if (res.cleared || res.convSwitched) {
       closeBtwDrawer();
       store.ui.expandedThinkings.clear();
+      if (store.ui.expandedProtocols) store.ui.expandedProtocols.clear();
       store.ui.expandedTools.clear();
       store.ui.expandedToolFullOutput.clear();
       store.ui.planStepsCollapsed = false;
@@ -3397,6 +3719,7 @@ async function openConversation({
   closePopover();
   hideSelectionQuoteFab();
   store.ui.expandedThinkings.clear();
+  if (store.ui.expandedProtocols) store.ui.expandedProtocols.clear();
   store.ui.expandedTools.clear();
   store.ui.expandedToolFullOutput.clear();
   closeInChatSearch({ skipRender: true });
@@ -6469,6 +6792,9 @@ function refreshSequenceCardsTheme() {
     lightboxState.seqIsDark = isDark;
     updateSequenceLightboxSvg();
   }
+  if (chatMessages && chatMessages.querySelector('.peer-proto-card')) {
+    renderMessages({ preserveScroll: true });
+  }
 }
 
 function downloadSequenceBlob(blob, filename) {
@@ -9295,7 +9621,8 @@ function openSettingsModal() {
 const MAX_SEARCH_MARKS = 1500;
 const MAX_SEARCH_AUTO_EXPAND_TOOLS = 25;
 const MAX_SEARCH_AUTO_EXPAND_FULL_OUT = 10;
-const SEARCH_SKIP_SELECTOR = 'script, style, textarea, input, mark, svg, .md-seq-header, .md-seq-expand-bar, .msg-footer-bar, .tool-group-footer, .thinking-actions, .load-more-row, .time-divider, .thinking-toggle, .tool-group-header, .md-code-head, .md-table-head, .file-card-actions, .opt-status, button.mini-btn';
+const MAX_SEARCH_AUTO_EXPAND_PROTOCOLS = 25;
+const SEARCH_SKIP_SELECTOR = 'script, style, textarea, input, mark, svg, [hidden], .peer-proto-footnotes:not([open]), .md-seq-header, .md-seq-expand-bar, .peer-proto-header, .peer-proto-footer, .msg-footer-bar, .tool-group-footer, .thinking-actions, .load-more-row, .time-divider, .thinking-toggle, .tool-group-header, .md-code-head, .md-table-head, .file-card-actions, .opt-status, button.mini-btn';
 
 let activeSearchTerms = [];
 let activeSearchMarks = [];
@@ -9400,6 +9727,8 @@ function expandContainersForChatSearch(terms, { preferredSeq = 0 } = {}) {
   const fullOutLookback = Math.max(100, ...lowerTerms.map(t => t.length));
   let expandedGroupsCount = 0;
   let expandedFullOutCount = 0;
+  let expandedProtocolsCount = 0;
+  if (!store.ui.expandedProtocols) store.ui.expandedProtocols = new Set();
 
   const processEntry = (entry, forceExpand) => {
     if (entry.kind === 'tool_group') {
@@ -9441,6 +9770,28 @@ function expandContainersForChatSearch(terms, { preferredSeq = 0 } = {}) {
       const it = entry.item;
       if (it.thinking && textMatchesAnyLowerTerm(it.thinking, lowerTerms)) {
         store.ui.expandedThinkings.add('th_' + it.seq);
+      }
+      if (it.role === 'user' && it.content && (forceExpand || textMatchesAnyLowerTerm(it.content, lowerTerms))) {
+        const protoKey = 'proto_' + it.seq;
+        if (!store.ui.expandedProtocols.has(protoKey) && (forceExpand || expandedProtocolsCount < MAX_SEARCH_AUTO_EXPAND_PROTOCOLS)) {
+          const parsedMeta = parseUserMessageMeta(it.content);
+          if (parsedMeta.localPaths.length === 0) {
+            const proto = parseAgentProtocolMessage({
+              role: 'user',
+              text: parsedMeta.cleanText,
+              meta: {
+                isVoice: parsedMeta.isVoice,
+                images: parsedMeta.images,
+                hasQuote: Boolean(parsedMeta.quote),
+                quoteText: parsedMeta.quote || ''
+              }
+            });
+            if (proto) {
+              store.ui.expandedProtocols.add(protoKey);
+              expandedProtocolsCount++;
+            }
+          }
+        }
       }
     }
   };
@@ -10759,6 +11110,54 @@ chatMessages.onclick = async e => {
     return;
   }
 
+  const protoHeaderBtn = e.target.closest('.peer-proto-header, .peer-proto-collapse-btn');
+  if (protoHeaderBtn) {
+    const row = protoHeaderBtn.closest('.peer-proto-row');
+    const protoKey = row && row.dataset ? row.dataset.protoKey : '';
+    if (protoKey) {
+      const prevScrollTop = chatMessages.scrollTop;
+      const prevRowTop = row.getBoundingClientRect().top;
+      if (!store.ui.expandedProtocols) store.ui.expandedProtocols = new Set();
+      if (protoHeaderBtn.classList.contains('peer-proto-collapse-btn')) {
+        store.ui.expandedProtocols.delete(protoKey);
+      } else if (store.ui.expandedProtocols.has(protoKey)) {
+        store.ui.expandedProtocols.delete(protoKey);
+      } else {
+        store.ui.expandedProtocols.add(protoKey);
+      }
+      followBottom = false;
+      renderMessages({ preserveScroll: false });
+      const updatedRow = chatMessages.querySelector('.peer-proto-row[data-proto-key="' + protoKey + '"]');
+      if (updatedRow) {
+        const delta = Math.round(updatedRow.getBoundingClientRect().top - prevRowTop);
+        chatMessages.scrollTop = Math.max(0, chatMessages.scrollTop + delta);
+      } else {
+        chatMessages.scrollTop = prevScrollTop;
+      }
+      followBottom = isNearBottom();
+      updateScrollFab(!followBottom);
+    }
+    return;
+  }
+
+  const protoCopyRawBtn = e.target.closest('.peer-proto-copy-raw');
+  if (protoCopyRawBtn) {
+    const row = protoCopyRawBtn.closest('.peer-proto-row');
+    const seq = Number(row && row.dataset ? row.dataset.seq : 0);
+    const it = seq > 0 ? (store.active.items || []).find(x => x.seq === seq) : null;
+    if (it && it.content) {
+      copyText(it.content, '已复制协议原文', protoCopyRawBtn);
+    }
+    return;
+  }
+
+  const protoPathPill = e.target.closest('.peer-proto-path-pill[data-copy-path]');
+  if (protoPathPill) {
+    const p = protoPathPill.getAttribute('data-copy-path') || '';
+    if (p) copyText(p, '已复制路径', protoPathPill);
+    return;
+  }
+
   const seqTabBtn = e.target.closest('.md-seq-tab[data-seq-tab]');
   if (seqTabBtn) {
     const card = seqTabBtn.closest('.md-seq-card');
@@ -11976,6 +12375,18 @@ window.addEventListener('keydown', e => {
   if (isFocusInTerminal()) return;
   if (confirmRoot && !confirmRoot.classList.contains('hidden')) return;
   if (!modalRoot.classList.contains('hidden')) return;
+  const activeEl = document.activeElement;
+  const activeTag = activeEl && activeEl.tagName ? activeEl.tagName.toUpperCase() : '';
+  const inEditableInput = activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT' || !!(activeEl && activeEl.isContentEditable);
+  if (!inEditableInput && !pureTermMode && shouldHandleNavShortcut(e, {
+    inTerminal: false,
+    modalOpen: false,
+    lightboxOpen: lightboxState.open
+  })) {
+    e.preventDefault();
+    jumpUserMessage(e.key === 'ArrowUp' ? -1 : +1);
+    return;
+  }
   if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === 'm') {
     if (!pureTermMode && store.active.boundPid > 0) {
       if (btnSteerSend && !btnSteerSend.classList.contains('hidden') && !btnSteerSend.disabled) {
@@ -12032,7 +12443,10 @@ if (chatMessages) {
 let seqShadowResizeTimer = null;
 window.addEventListener('resize', () => {
   if (seqShadowResizeTimer) clearTimeout(seqShadowResizeTimer);
-  seqShadowResizeTimer = setTimeout(syncAllSequenceCards, 120);
+  seqShadowResizeTimer = setTimeout(() => {
+    syncAllSequenceCards();
+    updateScrollFab(!isNearBottom());
+  }, 120);
 });
 
 document.addEventListener('visibilitychange', () => {
@@ -12352,6 +12766,7 @@ async function initRemoteWebSession() {
 applyTheme(store.prefs.theme);
 initResizers();
 initRoleFilterObserver();
+initFloatingNavDock();
 updateComposerButtons();
 initRemoteWebSession()
   .catch(() => {})

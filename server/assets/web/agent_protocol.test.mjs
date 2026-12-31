@@ -18,6 +18,8 @@ import {
   shouldHandleNavShortcut,
   renderFloatingNavDockHtml
 } from './agent_protocol.js';
+import { SELECTION_NOISE_SELECTOR } from './markdown.js';
+import { buildMessageNodeSpecs } from './components.js';
 
 test('strictly identifies first-line anchored Agent protocol messages and never mis-folds human chat', () => {
   const ctx = {
@@ -278,4 +280,86 @@ test('user message navigation skips folded protocol cards, calculates counts/bou
   assert.ok(dockHtml.includes('dock-left'));
   assert.ok(dockHtml.includes('Alt+↑'));
   assert.equal(Object.keys(AGENT_PROTOCOL_THEMES).length, 6);
+});
+
+test('Stage 2B integration: SELECTION_NOISE_SELECTOR and buildMessageNodeSpecs protocol folding', () => {
+  assert.ok(SELECTION_NOISE_SELECTOR.includes('.peer-proto-header'));
+  assert.ok(SELECTION_NOISE_SELECTOR.includes('.peer-proto-footer'));
+  assert.ok(SELECTION_NOISE_SELECTOR.includes('.peer-proto-footnotes summary'));
+
+  const baseStore = {
+    conversations: [
+      { conversation_id: '3e11242d-77f2-4f42-8af6-cd1377bcfdd3', alias: '老A' },
+      { conversation_id: '60b8af96-249c-4ff6-930c-5b7bd7cda477', alias: '小喽喽' }
+    ],
+    tabs: [],
+    ui: {
+      expandedProtocols: new Set(),
+      expandedTools: new Set(),
+      expandedThinking: new Set()
+    },
+    active: {
+      conversationId: '60b8af96-249c-4ff6-930c-5b7bd7cda477',
+      boundPid: 14232,
+      initialized: true,
+      hasMore: false,
+      loadingMore: false,
+      team: null,
+      optimistic: [],
+      items: [
+        { seq: 1, role: 'user', content: '请帮我排查样式问题' },
+        {
+          seq: 2,
+          role: 'user',
+          content: '[REQ-3e11-331] 请接入聊天阅读与导航 3 合 1。\n[iFlyTerm 别名映射: @老A => #3e11 (wt_pid=36860)]'
+        },
+        {
+          seq: 3,
+          role: 'user',
+          content: '我刚才看了 [REQ-3e11-331]，顺便问下需求细节\n[iFlyTerm 别名映射: @老A => #3e11]'
+        },
+        {
+          seq: 4,
+          role: 'user',
+          content: '[DONE REQ-3e11-331] 复审结论 PASS\n【验证结果】\n1. 全绿'
+        },
+        {
+          seq: 5,
+          role: 'user',
+          content: '[本地路径: /workspace/demo/app.js]\n[REQ-3e11-999] 带附件不折叠'
+        }
+      ]
+    }
+  };
+
+  const specCollapsed = buildMessageNodeSpecs(baseStore, new Map());
+  const htmlByKey = new Map(specCollapsed.nodes.map(n => [n.key, n.renderHtml()]));
+
+  // seq 1, 3, 5 must stay regular .msg-row.user bubbles (never mis-folded; seq 5 verifies localPaths > 0 guard)
+  assert.ok(htmlByKey.get('seq_1').includes('class="msg-row user"'));
+  assert.ok(htmlByKey.get('seq_3').includes('class="msg-row user"'));
+  assert.ok(htmlByKey.get('seq_5').includes('class="msg-row user"'));
+  assert.ok(htmlByKey.get('seq_5').includes('user-local-path-pill'));
+
+  // seq 2 ([REQ-3e11-331]) & seq 4 ([DONE REQ-3e11-331]) fold into .msg-row.peer-proto-row (NOT .msg-row.user)
+  const reqHtml = htmlByKey.get('seq_2');
+  assert.ok(reqHtml.includes('class="msg-row peer-proto-row"'));
+  assert.equal(reqHtml.includes('class="msg-row user"'), false);
+  assert.ok(reqHtml.includes('data-proto-key="proto_2"'));
+  assert.ok(reqHtml.includes('收到来自 @老A 的请求'));
+  assert.ok(reqHtml.includes('#F4F8FB'));
+  assert.equal(reqHtml.includes('is-expanded'), false);
+
+  const doneHtml = htmlByKey.get('seq_4');
+  assert.ok(doneHtml.includes('class="msg-row peer-proto-row"'));
+  assert.ok(doneHtml.includes('PASS'));
+  assert.ok(doneHtml.includes('#F3FAF7'));
+
+  // Persisting user expansion across incremental WS re-renders
+  baseStore.ui.expandedProtocols.add('proto_2');
+  const specExpanded = buildMessageNodeSpecs(baseStore, new Map());
+  const reqNode2 = specExpanded.nodes.find(n => n.key === 'seq_2');
+  const reqHtmlExpanded = reqNode2.renderHtml();
+  assert.ok(reqHtmlExpanded.includes('is-expanded'));
+  assert.ok(reqHtmlExpanded.includes('aria-expanded="true"'));
 });

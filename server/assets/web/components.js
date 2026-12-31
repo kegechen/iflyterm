@@ -19,6 +19,10 @@ import {
 import { fileDownloadUrl } from './api.js';
 import { setBoundedMap, isAStudioItem } from './store.js';
 import {
+  parseAgentProtocolMessage,
+  renderAgentProtocolCardHtml
+} from './agent_protocol.js';
+import {
   renderFedExposurePillHtml,
   parseInboundFedMessage,
   renderInboundFedHeaderHtml,
@@ -1205,6 +1209,30 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
     }
   }
 
+  const selfShortCode = shortConvId(active.conversationId || '');
+  const protoAliasMap = new Map();
+  const putProtoAlias = (cid, alias) => {
+    const clean = String(alias || '').trim();
+    if (!cid || !clean) return;
+    const sc = shortConvId(cid);
+    if (sc) protoAliasMap.set(sc, clean);
+  };
+  for (const c of (store.conversations || [])) {
+    if (c && c.conversation_id) putProtoAlias(c.conversation_id, c.alias);
+  }
+  for (const t of (store.tabs || [])) {
+    if (t && t.conversation_id) putProtoAlias(t.conversation_id, t.alias);
+  }
+  if (active.team && Array.isArray(active.team.peers)) {
+    for (const p of active.team.peers) {
+      if (p && p.conversation_id && p.alias) putProtoAlias(p.conversation_id, p.alias);
+    }
+  }
+  const isDocDark = typeof document !== 'undefined'
+    && document.documentElement
+    && document.documentElement.getAttribute('data-theme') === 'dark';
+  const expandedProtos = (store.ui && store.ui.expandedProtocols) || null;
+
   const entries = buildDisplayEntries(active.items);
   for (const entry of entries) {
     if (entry.kind === 'divider') {
@@ -1229,12 +1257,44 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
     const clock = formatShortClock(it.created_at);
 
     if (it.role === 'user') {
+      const parsedMeta = parseUserMessageMeta(it.content);
+      const proto = parsedMeta.localPaths.length === 0
+        ? parseAgentProtocolMessage(
+            {
+              role: 'user',
+              text: parsedMeta.cleanText,
+              meta: {
+                isVoice: parsedMeta.isVoice,
+                images: parsedMeta.images,
+                hasQuote: Boolean(parsedMeta.quote),
+                quoteText: parsedMeta.quote || ''
+              }
+            },
+            { selfShortCode, aliasMap: protoAliasMap }
+          )
+        : null;
+      if (proto) {
+        const protoKey = 'proto_' + it.seq;
+        const isExpanded = !!(expandedProtos && expandedProtos.has(protoKey));
+        const sig = 'p|' + it.seq + '|' + (isDocDark ? 'D' : 'L') + '|' + (isExpanded ? '1' : '0')
+          + '|' + (isHit ? '1' : '0') + '|' + proto.senderAlias + '|' + fastTextSig(it.content);
+        nodes.push({
+          key: 'seq_' + it.seq,
+          sig,
+          renderHtml: () => '<div class="msg-row peer-proto-row' + (isHit ? ' highlight-hit' : '')
+            + '" data-seq="' + it.seq + '" data-proto-key="' + protoKey + '">'
+            + renderAgentProtocolCardHtml(proto, { isDark: isDocDark, expanded: isExpanded })
+            + '</div>'
+        });
+        continue;
+      }
+
       const sig = 'u|' + it.seq + '|' + clock + '|' + (isHit ? '1' : '0') + '|' + fastTextSig(it.content);
       nodes.push({
         key: 'seq_' + it.seq,
         sig,
         renderHtml: () => {
-          const { isVoice, quote, images, localPaths, cleanText } = parseUserMessageMeta(it.content);
+          const { isVoice, quote, images, localPaths, cleanText } = parsedMeta;
           let imgHtml = '';
           if (images.length > 0) {
             imgHtml = '<div class="user-img-strip">'

@@ -11,6 +11,7 @@
 <link rel="modulepreload" href="/assets/web/store.js">
 <link rel="modulepreload" href="/assets/web/markdown.js">
 <link rel="modulepreload" href="/assets/web/sequence_diagram.js">
+<link rel="modulepreload" href="/assets/web/agent_protocol.js">
 <link rel="modulepreload" href="/assets/web/components.js">
 <link rel="modulepreload" href="/assets/web/fed.js">
 <link rel="modulepreload" href="/assets/web/workbench.js">
@@ -135,9 +136,27 @@
           <div class="welcome-desc">在左侧选择一个活跃会话或历史对话，或点击左上角 + 新建对话</div>
         </div>
       </div>
-      <button type="button" class="scroll-bottom-fab" id="btnScrollBottom" title="回到底部" aria-label="回到底部">
-        <svg viewBox="0 0 24 24"><path d="M20 12l-1.41-1.41L13 16.17V4h-2v12.17l-5.58-5.59L4 12l8 8 8-8z"/></svg>
-      </button>
+      <div class="chat-nav-drop-hint hidden" id="chatNavDropHint" aria-hidden="true"></div>
+      <div class="chat-nav-dock dock-right hidden" id="chatNavDock" data-dock-side="right">
+        <div class="chat-nav-jump-badge hidden" id="chatNavJumpBadge" role="status" aria-live="polite"></div>
+        <div class="chat-nav-user-pill hidden" id="chatNavUserPill" role="group" aria-label="我的消息导航">
+          <button type="button" class="chat-nav-btn" id="btnNavUserPrev" title="上一条我的消息 (Alt+↑)" aria-label="上一条我的消息">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 14.5L12 9l5.5 5.5"/></svg>
+          </button>
+          <span class="chat-nav-anchor" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8.5" r="3.5"/><path d="M5.5 19.5c0-3.3 2.9-5.5 6.5-5.5s6.5 2.2 6.5 5.5"/></svg>
+          </span>
+          <button type="button" class="chat-nav-btn" id="btnNavUserNext" title="下一条我的消息 (Alt+↓)" aria-label="下一条我的消息">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 9.5L12 15l5.5-5.5"/></svg>
+          </button>
+        </div>
+        <button type="button" class="chat-nav-bottom-btn" id="btnScrollBottom" title="回到底部" aria-label="回到底部">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4.5v10.5"/><path d="M7.5 10.5L12 15l4.5-4.5"/><path d="M6 19.5h12"/></svg>
+        </button>
+        <button type="button" class="chat-nav-flip-btn" id="btnNavDockFlip" title="切换悬浮导航到左侧" aria-label="切换悬浮导航到左侧">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 8l-4 4 4 4"/><path d="M17 8l4 4-4 4"/><path d="M3 12h18"/></svg>
+        </button>
+      </div>
       <div class="selection-action-bar hidden" id="selectionActionBar" role="toolbar" aria-label="选中文本操作">
         <button type="button" class="selection-action-btn" id="btnSelectionQuote" title="引用选中内容">❝ 引用</button>
         <span class="selection-action-sep" id="selectionActionSep" aria-hidden="true"></span>
