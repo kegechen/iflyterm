@@ -631,9 +631,9 @@ func TestRelayManagerStatusRecordsSTUNServerAndNATType(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "http://"+p2p.SignalHost+p2p.SignalPath, bytes.NewReader(body))
 	req.Host = p2p.SignalHost
 	req = withRelayCtx(req, RelayAuthContext{
-		DeviceID:  dev.DeviceID,
-		DeviceFP:  dev.DeviceFP,
-		Transport: RelayTransportRelay,
+		MobileDeviceID: dev.DeviceID,
+		MobileDeviceFP: dev.DeviceFP,
+		Transport:      RelayTransportMobileRelay,
 	})
 	rec := httptest.NewRecorder()
 	relayHandler.ServeHTTP(rec, req)

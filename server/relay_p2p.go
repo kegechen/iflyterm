@@ -289,22 +289,36 @@ func (m *RelayManager) filterClientP2PTargets(cands []p2p.Candidate, mode p2p.Mo
 	return p2p.TargetsFromCandidates(allowed), peerSrflx, hasPeerLAN
 }
 
-// wrapRelayP2PSignalHandler wraps relayHTTP.Handler (and NEVER the shared local/Tailscale/LAN srv)
-// so /_iflyterm/p2p/* signaling endpoints are physically unreachable on non-relay listeners.
-func wrapRelayP2PSignalHandler(relayMgr *RelayManager, next http.Handler) http.Handler {
+// wrapRelayInternalHandler wraps relayHTTP.Handler (and NEVER the shared local/Tailscale/LAN srv)
+// so /_iflyterm/* internal signaling endpoints are physically unreachable on non-relay listeners,
+// and enforces Fail-Closed 403 defense-in-depth for temporary RelayTransportWeb sessions on
+// all high-risk routes (§4.4) before dispatching to the business mux.
+func wrapRelayInternalHandler(relayMgr *RelayManager, next http.Handler) http.Handler {
 	if next == nil {
 		next = http.NotFoundHandler()
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Defense-in-depth: block temporary public Web gateway sessions on ALL §4.4 high-risk
+		// routes (including /_iflyterm/*) with Fail-Closed 403 before entering mux or handlers.
+		if ra, ok := RelayAuthFromContext(r.Context()); ok && ra.IsWebGateway() {
+			if isWebGatewayBlockedPCRoute(r) {
+				w.Header().Set("X-Content-Type-Options", "nosniff")
+				w.Header().Set("Cache-Control", "no-store")
+				http.Error(w, "Forbidden: route not permitted for web gateway session", http.StatusForbidden)
+				return
+			}
+		}
+
 		rawPath := ""
 		if r.URL != nil {
 			rawPath = r.URL.Path
 		}
-		cleaned := path.Clean(rawPath)
+		lowerRaw := strings.ToLower(rawPath)
+		cleaned := strings.ToLower(path.Clean("/" + rawPath))
 		inNamespace := rawPath == p2p.SignalPath ||
 			rawPath == p2p.PingPath ||
-			rawPath == "/_iflyterm" ||
-			strings.HasPrefix(rawPath, p2pSignalNamespacePrefix) ||
+			lowerRaw == "/_iflyterm" ||
+			strings.HasPrefix(lowerRaw, p2pSignalNamespacePrefix) ||
 			cleaned == "/_iflyterm" ||
 			strings.HasPrefix(cleaned, p2pSignalNamespacePrefix)
 		if !inNamespace {
@@ -323,13 +337,19 @@ func wrapRelayP2PSignalHandler(relayMgr *RelayManager, next http.Handler) http.H
 			handleRelayP2PNegotiate(relayMgr, w, r)
 		case p2p.PingPath:
 			handleRelayP2PPing(relayMgr, w, r)
+		case webSessionPathGrant:
+			handleRelayWebSessionGrant(relayMgr, w, r)
+		case webSessionPathList:
+			handleRelayWebSessionList(relayMgr, w, r)
+		case webSessionPathRevoke:
+			handleRelayWebSessionRevoke(relayMgr, w, r)
 		default:
 			http.NotFound(w, r)
 		}
 	})
 }
 
-func validateP2PSignalRequest(relayMgr *RelayManager, w http.ResponseWriter, r *http.Request) (RelayAuthContext, bool) {
+func validateMobileInternalRequest(relayMgr *RelayManager, w http.ResponseWriter, r *http.Request) (RelayAuthContext, bool) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-store")
 
@@ -338,7 +358,7 @@ func validateP2PSignalRequest(relayMgr *RelayManager, w http.ResponseWriter, r *
 		return RelayAuthContext{}, false
 	}
 	auth, ok := RelayAuthFromContext(r.Context())
-	if !ok || auth.DeviceFP == "" || !relayMgr.IsDeviceAuthorized(auth.DeviceFP) {
+	if !ok || !auth.IsMobileMTLS() || !relayMgr.IsDeviceAuthorized(auth.MobileDeviceFP) {
 		http.Error(w, "Forbidden: unauthorized relay device", http.StatusForbidden)
 		return RelayAuthContext{}, false
 	}
@@ -360,7 +380,7 @@ func writeP2PJSON(w http.ResponseWriter, status int, payload any) {
 }
 
 func handleRelayP2PPing(relayMgr *RelayManager, w http.ResponseWriter, r *http.Request) {
-	auth, ok := validateP2PSignalRequest(relayMgr, w, r)
+	auth, ok := validateMobileInternalRequest(relayMgr, w, r)
 	if !ok {
 		return
 	}
@@ -368,18 +388,18 @@ func handleRelayP2PPing(relayMgr *RelayManager, w http.ResponseWriter, r *http.R
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if auth.Transport != RelayTransportP2P {
+	if auth.Transport != RelayTransportMobileP2P {
 		http.Error(w, "Forbidden: ping requires p2p transport", http.StatusForbidden)
 		return
 	}
 	writeP2PJSON(w, http.StatusOK, map[string]any{
 		"ok":        true,
-		"transport": RelayTransportP2P,
+		"transport": "p2p",
 	})
 }
 
 func handleRelayP2PNegotiate(relayMgr *RelayManager, w http.ResponseWriter, r *http.Request) {
-	auth, ok := validateP2PSignalRequest(relayMgr, w, r)
+	auth, ok := validateMobileInternalRequest(relayMgr, w, r)
 	if !ok {
 		return
 	}
@@ -387,7 +407,7 @@ func handleRelayP2PNegotiate(relayMgr *RelayManager, w http.ResponseWriter, r *h
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if auth.Transport != RelayTransportRelay {
+	if auth.Transport != RelayTransportMobileRelay {
 		writeP2PJSON(w, http.StatusConflict, p2p.NegotiateResponse{
 			OK:        false,
 			ProtoVer:  p2p.ProtoVersion,
@@ -469,7 +489,7 @@ func handleRelayP2PNegotiate(relayMgr *RelayManager, w http.ResponseWriter, r *h
 		return
 	}
 
-	status, resp := relayMgr.handleP2PNegotiate(r.Context(), auth.DeviceFP, auth.DeviceID, &req)
+	status, resp := relayMgr.handleP2PNegotiate(r.Context(), auth.MobileDeviceFP, auth.MobileDeviceID, &req)
 	writeP2PJSON(w, status, resp)
 }
 
@@ -889,10 +909,10 @@ func (m *RelayManager) serveP2PSession(sessCtx context.Context, sess *activeP2PS
 			return
 		}
 		rc := &relayStreamConn{
-			Conn:      p2p.NewQUICStreamConn(sess.qConn, stream),
-			deviceID:  sess.deviceID,
-			deviceFP:  sess.deviceFP,
-			transport: RelayTransportP2P,
+			Conn:           p2p.NewQUICStreamConn(sess.qConn, stream),
+			transport:      RelayTransportMobileP2P,
+			mobileDeviceID: sess.deviceID,
+			mobileDeviceFP: sess.deviceFP,
 		}
 		if !m.chanLn.Enqueue(rc) {
 			return

@@ -87,6 +87,8 @@ func startRelayAdminServerWithFed(mgr *RelayManager, fedMgr *FedManager, fedExec
 	mux.HandleFunc("/admin/relay/pair/status", as.auth(as.handlePairStatus))
 	mux.HandleFunc("/admin/relay/devices", as.auth(as.handleDevices))
 	mux.HandleFunc("/admin/relay/devices/revoke", as.auth(as.handleRevoke))
+	mux.HandleFunc("/admin/web-sessions/list", as.auth(as.handleWebSessionsList))
+	mux.HandleFunc("/admin/web-sessions/revoke", as.auth(as.handleWebSessionsRevoke))
 	mux.HandleFunc("/admin/shutdown", as.auth(as.handleShutdown))
 	if fedMgr != nil {
 		registerFedAdminRoutes(mux, as.auth, fedMgr, fedExec)
@@ -383,6 +385,68 @@ func (as *RelayAdminServer) handleRevoke(w http.ResponseWriter, r *http.Request)
 	writeAdminJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,
 		"device": dev,
+	})
+}
+
+func (as *RelayAdminServer) handleWebSessionsList(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "GET only", http.StatusMethodNotAllowed)
+		return
+	}
+	includeAll := r.URL.Query().Get("all") == "1" || strings.EqualFold(r.URL.Query().Get("all"), "true")
+	writeAdminJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"sessions": as.mgr.ListWebSessions(includeAll),
+		"path":     webSessionsPath(),
+	})
+}
+
+func (as *RelayAdminServer) handleWebSessionsRevoke(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		ID           string `json:"id"`
+		WebSessionID string `json:"web_session_id"`
+		All          bool   `json:"all"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&req); err != nil {
+		writeAdminJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+		return
+	}
+	if req.All {
+		count, err := as.mgr.RevokeAllWebSessions()
+		if err != nil {
+			writeAdminJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeAdminJSON(w, http.StatusOK, map[string]any{
+			"ok":            true,
+			"revoked_count": count,
+		})
+		return
+	}
+	target := strings.TrimSpace(req.WebSessionID)
+	if target == "" {
+		target = strings.TrimSpace(req.ID)
+	}
+	if target == "" {
+		writeAdminJSON(w, http.StatusBadRequest, map[string]any{"error": "missing web_session_id or all=true"})
+		return
+	}
+	count, err := as.mgr.RevokeWebSession(target)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, errWebSessionNotFound) {
+			status = http.StatusNotFound
+		}
+		writeAdminJSON(w, status, map[string]any{"error": err.Error()})
+		return
+	}
+	writeAdminJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"revoked_count": count,
 	})
 }
 

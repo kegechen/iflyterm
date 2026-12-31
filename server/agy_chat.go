@@ -7218,7 +7218,10 @@ func isBlockedDownloadFile(absPath string) bool {
 		base := strings.ToLower(baseName)
 		switch base {
 		case "web-token", "hook-token", "admin.json", "web.json",
-			"relay-config.json", "authorized_devices.json",
+			"relay-config.json", "authorized_devices.json", "web_sessions.json",
+			"voice.json", "fed_hosts.json", "fed_exposures.json",
+			"paired_hosts.json", "fed-exposures.json", "fed-config.json",
+			"fed-audit.jsonl", "fed-reqs-state.json",
 			"relay-identity.key", "relay-identity.crt",
 			"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
 			"authorized_keys", "known_hosts",

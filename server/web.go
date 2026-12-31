@@ -759,13 +759,15 @@ func isAllowedHost(hostHeader string, extraAllowed map[string]bool) bool {
 }
 
 // isRemoteOrMobileClient distinguishes mobile app / remote relay / LAN clients from a
-// local desktop web browser tab so local desktop browsing never hijacks GIT_ASKPASS/SSH_ASKPASS.
+// local desktop web browser tab or public web gateway session so neither local browsing nor
+// idle remote web tabs ever hijack desktop GIT_ASKPASS/SSH_ASKPASS prompts (P1-1).
 func isRemoteOrMobileClient(r *http.Request) bool {
 	if r == nil {
 		return false
 	}
-	if _, isRelay := RelayAuthFromContext(r.Context()); isRelay {
-		return true
+	if ra, isRelay := RelayAuthFromContext(r.Context()); isRelay {
+		// Strictly exclude RelayTransportWeb (and unknown transports) from TouchMobileActivity().
+		return ra.IsMobileMTLS()
 	}
 	if r.URL != nil && r.URL.Query().Get("embed") == "1" {
 		return true
@@ -882,15 +884,34 @@ func newWebCheckAuth(token string, noAuth, allowLAN bool, allowedHosts map[strin
 			return false
 		}
 		if ra, ok := RelayAuthFromContext(r.Context()); ok {
-			if relayMgr == nil || !relayMgr.IsDeviceAuthorized(ra.DeviceFP) {
-				http.Error(w, "Forbidden: relay device revoked", http.StatusForbidden)
-				return false
+			if ra.IsMobileMTLS() {
+				if relayMgr == nil || !relayMgr.IsDeviceAuthorized(ra.MobileDeviceFP) {
+					http.Error(w, "Forbidden: relay device revoked", http.StatusForbidden)
+					return false
+				}
+				if !isSameOrigin(r) {
+					http.Error(w, "Forbidden: cross-origin blocked", http.StatusForbidden)
+					return false
+				}
+				return true
 			}
-			if !isSameOrigin(r) {
-				http.Error(w, "Forbidden: cross-origin blocked", http.StatusForbidden)
-				return false
+			if ra.IsWebGateway() {
+				if relayMgr == nil || !relayMgr.IsWebSessionAuthorized(ra.WebSessionID, ra.GatewayFP) {
+					http.Error(w, "Forbidden: web session expired or revoked", http.StatusForbidden)
+					return false
+				}
+				if isWebGatewayBlockedPCRoute(r) {
+					http.Error(w, "Forbidden: route not permitted for web gateway session", http.StatusForbidden)
+					return false
+				}
+				if !isSameOrigin(r) {
+					http.Error(w, "Forbidden: cross-origin blocked", http.StatusForbidden)
+					return false
+				}
+				return true
 			}
-			return true
+			http.Error(w, "Forbidden: unknown relay transport", http.StatusForbidden)
+			return false
 		}
 		if !isTrustedRequestWithLAN(r, allowLAN) {
 			if allowLAN {
@@ -1812,7 +1833,7 @@ func runWebServer(args []string) (exitCode int) {
 		}
 
 		relayHTTP = &http.Server{
-			Handler:           wrapRelayP2PSignalHandler(relayMgr, securedHandler),
+			Handler:           wrapRelayInternalHandler(relayMgr, securedHandler),
 			BaseContext:       baseCtxFn,
 			ConnContext:       InjectRelayConnContext,
 			ReadHeaderTimeout: 10 * time.Second,

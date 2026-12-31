@@ -96,6 +96,10 @@ func relayAdminInfoPath() string {
 	return filepath.Join(stateRootDir(), "admin.json")
 }
 
+func webSessionsPath() string {
+	return filepath.Join(stateRootDir(), "web_sessions.json")
+}
+
 func loadOrCreatePCIdentity() (*relayproto.Identity, error) {
 	var id *relayproto.Identity
 	err := withRelayStoreLock(func() error {
@@ -255,7 +259,11 @@ func revokeDeviceOffline(idOrFP string) (*AuthorizedDevice, error) {
 		if target == nil {
 			return fmt.Errorf("device not found: %s", idOrFP)
 		}
-		return saveAuthorizedDevicesMapLocked(m)
+		if err := saveAuthorizedDevicesMapLocked(m); err != nil {
+			return err
+		}
+		// Cascade-revoke any web sessions issued by this revoked mobile device.
+		return revokeWebSessionsByDeviceOfflineLocked(target.DeviceFP, time.Now().UTC())
 	})
 	return target, err
 }

@@ -91,9 +91,9 @@ func TestLocalPathIsDirectLoopbackDesktopRequest(t *testing.T) {
 	t.Run("deny_relay_context", func(t *testing.T) {
 		req := newDirectLocalRequest(http.MethodPost, "http://127.0.0.1:8765/api/local/stat-paths", `{}`)
 		ctx := context.WithValue(req.Context(), relayDeviceCtxKey, RelayAuthContext{
-			DeviceID:  "dev-1",
-			DeviceFP:  "fp-1",
-			Transport: RelayTransportRelay,
+			MobileDeviceID: "dev-1",
+			MobileDeviceFP: "fp-1",
+			Transport:      RelayTransportMobileRelay,
 		})
 		req = req.WithContext(ctx)
 		if isDirectLoopbackDesktopRequest(req) {
@@ -162,7 +162,10 @@ func TestLocalPathEndpointMethodAndContentTypeGuards(t *testing.T) {
 
 		t.Run("relay_ctx_"+ep, func(t *testing.T) {
 			req := newDirectLocalRequest(http.MethodPost, "http://127.0.0.1:8765"+ep, `{}`)
-			ctx := context.WithValue(req.Context(), relayDeviceCtxKey, RelayAuthContext{DeviceFP: "fp-test"})
+			ctx := context.WithValue(req.Context(), relayDeviceCtxKey, RelayAuthContext{
+				MobileDeviceFP: "fp-test",
+				Transport:      RelayTransportMobileRelay,
+			})
 			req = req.WithContext(ctx)
 			rec := httptest.NewRecorder()
 			mux.ServeHTTP(rec, req)

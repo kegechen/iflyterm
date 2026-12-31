@@ -312,7 +312,7 @@ func TestRelayEndToEndSecurityAndDataPlane(t *testing.T) {
 	mux := http.NewServeMux()
 	checkAuth := func(w http.ResponseWriter, r *http.Request) bool {
 		if ra, ok := RelayAuthFromContext(r.Context()); ok {
-			if !mgr.IsDeviceAuthorized(ra.DeviceFP) {
+			if !ra.IsMobileMTLS() || !mgr.IsDeviceAuthorized(ra.MobileDeviceFP) {
 				http.Error(w, "revoked", http.StatusForbidden)
 				return false
 			}
@@ -326,7 +326,7 @@ func TestRelayEndToEndSecurityAndDataPlane(t *testing.T) {
 			return
 		}
 		ra, _ := RelayAuthFromContext(r.Context())
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "device_id": ra.DeviceID})
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "device_id": ra.MobileDeviceID})
 	})
 	mux.HandleFunc("/api/file", func(w http.ResponseWriter, r *http.Request) {
 		if !checkAuth(w, r) {

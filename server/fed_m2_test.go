@@ -173,7 +173,7 @@ func TestFedPrivilegedAuthGuard(t *testing.T) {
 
 	// 6. Verified mobile mTLS tunnel -> 200 OK without UI nonce or browser cookies.
 	req6 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7681/api/fed/lockdown", strings.NewReader(`{"lockdown":false}`))
-	req6 = req6.WithContext(context.WithValue(req6.Context(), relayDeviceCtxKey, RelayAuthContext{DeviceFP: authorizedDeviceFP, Transport: "relay"}))
+	req6 = req6.WithContext(context.WithValue(req6.Context(), relayDeviceCtxKey, RelayAuthContext{MobileDeviceFP: authorizedDeviceFP, Transport: RelayTransportMobileRelay}))
 	rr6 := doReq(req6)
 	if rr6.Code != http.StatusOK {
 		t.Fatalf("expected 200 for authorized mobile mTLS, got %d: %s", rr6.Code, rr6.Body.String())
@@ -181,10 +181,26 @@ func TestFedPrivilegedAuthGuard(t *testing.T) {
 
 	// 7. Unauthorized mobile mTLS device -> 403.
 	req7 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7681/api/fed/lockdown", strings.NewReader(`{"lockdown":true}`))
-	req7 = req7.WithContext(context.WithValue(req7.Context(), relayDeviceCtxKey, RelayAuthContext{DeviceFP: "revoked-fp", Transport: "relay"}))
+	req7 = req7.WithContext(context.WithValue(req7.Context(), relayDeviceCtxKey, RelayAuthContext{MobileDeviceFP: "revoked-fp", Transport: RelayTransportMobileRelay}))
 	rr7 := doReq(req7)
 	if rr7.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for unauthorized mobile device, got %d: %s", rr7.Code, rr7.Body.String())
+	}
+
+	// 8. P0-1: Public Web gateway session MUST be rejected with 403 (never fall through to local browser channel!).
+	req8 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7681/api/fed/lockdown", strings.NewReader(`{"lockdown":true}`))
+	req8.AddCookie(&http.Cookie{Name: "wt_mirror_token", Value: webToken})
+	req8.AddCookie(uiSidCookie)
+	req8.Header.Set("Origin", "http://127.0.0.1:7681")
+	req8.Header.Set(fedUINonceHeader, extractedNonce)
+	req8 = req8.WithContext(context.WithValue(req8.Context(), relayDeviceCtxKey, RelayAuthContext{
+		Transport:    RelayTransportWeb,
+		WebSessionID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		GatewayFP:    strings.Repeat("b", 64),
+	}))
+	rr8 := doReq(req8)
+	if rr8.Code != http.StatusForbidden {
+		t.Fatalf("P0-1 VIOLATION: expected 403 for RelayTransportWeb on /api/fed/lockdown, got %d: %s", rr8.Code, rr8.Body.String())
 	}
 }
 

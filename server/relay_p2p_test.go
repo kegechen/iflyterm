@@ -196,7 +196,7 @@ func newTestRelayHTTPStack(t *testing.T, mgr *RelayManager) (securedHandler http
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"ok":        true,
-			"device_id": ra.DeviceID,
+			"device_id": ra.MobileDeviceID,
 			"transport": ra.Transport,
 		})
 	})
@@ -212,7 +212,7 @@ func newTestRelayHTTPStack(t *testing.T, mgr *RelayManager) (securedHandler http
 	})
 
 	secured := withSecurityHeaders(mux)
-	wrapped := wrapRelayP2PSignalHandler(mgr, secured)
+	wrapped := wrapRelayInternalHandler(mgr, secured)
 	srv := &http.Server{
 		Handler:           wrapped,
 		ConnContext:       InjectRelayConnContext,
@@ -276,9 +276,9 @@ func establishTestP2PClient(
 	httpReq := httptest.NewRequest(http.MethodPost, "http://"+p2p.SignalHost+p2p.SignalPath, bytes.NewReader(reqBody))
 	httpReq.Host = p2p.SignalHost
 	httpReq = withRelayCtx(httpReq, RelayAuthContext{
-		DeviceID:  dev.DeviceID,
-		DeviceFP:  dev.DeviceFP,
-		Transport: RelayTransportRelay,
+		MobileDeviceID: dev.DeviceID,
+		MobileDeviceFP: dev.DeviceFP,
+		Transport:      RelayTransportMobileRelay,
 	})
 	rec := httptest.NewRecorder()
 	relayHandler.ServeHTTP(rec, httpReq)
@@ -393,8 +393,8 @@ func TestRelayP2PWrapperIsolationAndValidation(t *testing.T) {
 
 	validReq := makeTestNegotiateReq(t, clientCandIP, 54321)
 	validBody, _ := json.Marshal(validReq)
-	relayAuth := RelayAuthContext{DeviceID: dev.DeviceID, DeviceFP: dev.DeviceFP, Transport: RelayTransportRelay}
-	p2pAuth := RelayAuthContext{DeviceID: dev.DeviceID, DeviceFP: dev.DeviceFP, Transport: RelayTransportP2P}
+	relayAuth := RelayAuthContext{MobileDeviceID: dev.DeviceID, MobileDeviceFP: dev.DeviceFP, Transport: RelayTransportMobileRelay}
+	p2pAuth := RelayAuthContext{MobileDeviceID: dev.DeviceID, MobileDeviceFP: dev.DeviceFP, Transport: RelayTransportMobileP2P}
 
 	// 1. Shared securedHandler (local/Tailscale/LAN srv) MUST return 404 for /_iflyterm/p2p/*
 	for _, tc := range []struct {
@@ -446,7 +446,7 @@ func TestRelayP2PWrapperIsolationAndValidation(t *testing.T) {
 	{
 		req := httptest.NewRequest(http.MethodPost, "http://"+p2p.SignalHost+p2p.SignalPath, bytes.NewReader(validBody))
 		req.Host = p2p.SignalHost
-		req = withRelayCtx(req, RelayAuthContext{DeviceID: "dev_fake", DeviceFP: strings.Repeat("a", 64), Transport: RelayTransportRelay})
+		req = withRelayCtx(req, RelayAuthContext{MobileDeviceID: "dev_fake", MobileDeviceFP: strings.Repeat("a", 64), Transport: RelayTransportMobileRelay})
 		rec := httptest.NewRecorder()
 		relayHandler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusForbidden {
@@ -517,7 +517,7 @@ func TestRelayP2PWrapperIsolationAndValidation(t *testing.T) {
 		if err := json.Unmarshal(rec2.Body.Bytes(), &pingResp); err != nil {
 			t.Fatalf("unmarshal ping resp: %v", err)
 		}
-		if pingResp["ok"] != true || pingResp["transport"] != RelayTransportP2P {
+		if pingResp["ok"] != true || pingResp["transport"] != "p2p" {
 			t.Fatalf("unexpected ping body: %+v", pingResp)
 		}
 	}
@@ -665,7 +665,7 @@ func TestRelayP2PEndToEndNegotiatePunchQUICAndHTTP(t *testing.T) {
 	if err := json.Unmarshal(pingBody, &pingJSON); err != nil {
 		t.Fatalf("unmarshal ping JSON: %v", err)
 	}
-	if pingJSON["ok"] != true || pingJSON["transport"] != RelayTransportP2P {
+	if pingJSON["ok"] != true || pingJSON["transport"] != "p2p" {
 		t.Fatalf("unexpected ping payload: %+v", pingJSON)
 	}
 
@@ -687,7 +687,7 @@ func TestRelayP2PEndToEndNegotiatePunchQUICAndHTTP(t *testing.T) {
 	if err := json.Unmarshal(bizBody, &bizJSON); err != nil {
 		t.Fatalf("unmarshal biz JSON: %v", err)
 	}
-	if bizJSON["ok"] != true || bizJSON["device_id"] != dev.DeviceID || bizJSON["transport"] != RelayTransportP2P {
+	if bizJSON["ok"] != true || bizJSON["device_id"] != dev.DeviceID || bizJSON["transport"] != string(RelayTransportMobileP2P) {
 		t.Fatalf("unexpected biz response: %+v", bizJSON)
 	}
 
@@ -736,9 +736,9 @@ func TestRelayP2PRejectsUnauthorizedAndWrongCert(t *testing.T) {
 	httpReq := httptest.NewRequest(http.MethodPost, "http://"+p2p.SignalHost+p2p.SignalPath, bytes.NewReader(reqBody))
 	httpReq.Host = p2p.SignalHost
 	httpReq = withRelayCtx(httpReq, RelayAuthContext{
-		DeviceID:  devA.DeviceID,
-		DeviceFP:  devA.DeviceFP,
-		Transport: RelayTransportRelay,
+		MobileDeviceID: devA.DeviceID,
+		MobileDeviceFP: devA.DeviceFP,
+		Transport:      RelayTransportMobileRelay,
 	})
 	rec := httptest.NewRecorder()
 	relayHandler.ServeHTTP(rec, httpReq)
@@ -815,7 +815,7 @@ func TestRelayP2PRevokeAndStopTerminateInFlightAndActive(t *testing.T) {
 		body, _ := json.Marshal(negReq)
 		req := httptest.NewRequest(http.MethodPost, "http://"+p2p.SignalHost+p2p.SignalPath, bytes.NewReader(body))
 		req.Host = p2p.SignalHost
-		req = withRelayCtx(req, RelayAuthContext{DeviceID: dev.DeviceID, DeviceFP: dev.DeviceFP, Transport: RelayTransportRelay})
+		req = withRelayCtx(req, RelayAuthContext{MobileDeviceID: dev.DeviceID, MobileDeviceFP: dev.DeviceFP, Transport: RelayTransportMobileRelay})
 		rec := httptest.NewRecorder()
 		relayHandler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
@@ -896,7 +896,7 @@ func TestRelayP2PRevokeAndStopTerminateInFlightAndActive(t *testing.T) {
 		body, _ := json.Marshal(negReq)
 		req := httptest.NewRequest(http.MethodPost, "http://"+p2p.SignalHost+p2p.SignalPath, bytes.NewReader(body))
 		req.Host = p2p.SignalHost
-		req = withRelayCtx(req, RelayAuthContext{DeviceID: dev2.DeviceID, DeviceFP: dev2.DeviceFP, Transport: RelayTransportRelay})
+		req = withRelayCtx(req, RelayAuthContext{MobileDeviceID: dev2.DeviceID, MobileDeviceFP: dev2.DeviceFP, Transport: RelayTransportMobileRelay})
 		rec := httptest.NewRecorder()
 		relayHandler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
@@ -952,7 +952,7 @@ func TestRelayP2PPunchTimeoutQuotaAndReplacement(t *testing.T) {
 		body, _ := json.Marshal(negReq)
 		req := httptest.NewRequest(http.MethodPost, "http://"+p2p.SignalHost+p2p.SignalPath, bytes.NewReader(body))
 		req.Host = p2p.SignalHost
-		req = withRelayCtx(req, RelayAuthContext{DeviceID: dev.DeviceID, DeviceFP: dev.DeviceFP, Transport: RelayTransportRelay})
+		req = withRelayCtx(req, RelayAuthContext{MobileDeviceID: dev.DeviceID, MobileDeviceFP: dev.DeviceFP, Transport: RelayTransportMobileRelay})
 		rec := httptest.NewRecorder()
 		relayHandler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
@@ -993,7 +993,7 @@ func TestRelayP2PPunchTimeoutQuotaAndReplacement(t *testing.T) {
 			body, _ := json.Marshal(negReq)
 			req := httptest.NewRequest(http.MethodPost, "http://"+p2p.SignalHost+p2p.SignalPath, bytes.NewReader(body))
 			req.Host = p2p.SignalHost
-			req = withRelayCtx(req, RelayAuthContext{DeviceID: dev.DeviceID, DeviceFP: dev.DeviceFP, Transport: RelayTransportRelay})
+			req = withRelayCtx(req, RelayAuthContext{MobileDeviceID: dev.DeviceID, MobileDeviceFP: dev.DeviceFP, Transport: RelayTransportMobileRelay})
 			rec := httptest.NewRecorder()
 			relayHandler.ServeHTTP(rec, req)
 			var resp p2p.NegotiateResponse
@@ -1033,7 +1033,7 @@ func TestRelayP2PPunchTimeoutQuotaAndReplacement(t *testing.T) {
 		body, _ := json.Marshal(negReq)
 		req := httptest.NewRequest(http.MethodPost, "http://"+p2p.SignalHost+p2p.SignalPath, bytes.NewReader(body))
 		req.Host = p2p.SignalHost
-		req = withRelayCtx(req, RelayAuthContext{DeviceID: dev3.DeviceID, DeviceFP: dev3.DeviceFP, Transport: RelayTransportRelay})
+		req = withRelayCtx(req, RelayAuthContext{MobileDeviceID: dev3.DeviceID, MobileDeviceFP: dev3.DeviceFP, Transport: RelayTransportMobileRelay})
 		rec := httptest.NewRecorder()
 		relayHandler2.ServeHTTP(rec, req)
 		var resp p2p.NegotiateResponse
@@ -1135,9 +1135,9 @@ func TestRelayP2PServerKeepRespondingUntilQUICAccept(t *testing.T) {
 	httpReq := httptest.NewRequest(http.MethodPost, "http://"+p2p.SignalHost+p2p.SignalPath, bytes.NewReader(reqBody))
 	httpReq.Host = p2p.SignalHost
 	httpReq = withRelayCtx(httpReq, RelayAuthContext{
-		DeviceID:  dev.DeviceID,
-		DeviceFP:  dev.DeviceFP,
-		Transport: RelayTransportRelay,
+		MobileDeviceID: dev.DeviceID,
+		MobileDeviceFP: dev.DeviceFP,
+		Transport:      RelayTransportMobileRelay,
 	})
 	rec := httptest.NewRecorder()
 	relayHandler.ServeHTTP(rec, httpReq)
@@ -1259,9 +1259,9 @@ func TestRelayP2PNilIdentityFailsCleanly(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "http://"+p2p.SignalHost+p2p.SignalPath, bytes.NewReader(body))
 	req.Host = p2p.SignalHost
 	req = withRelayCtx(req, RelayAuthContext{
-		DeviceID:  dev.DeviceID,
-		DeviceFP:  dev.DeviceFP,
-		Transport: RelayTransportRelay,
+		MobileDeviceID: dev.DeviceID,
+		MobileDeviceFP: dev.DeviceFP,
+		Transport:      RelayTransportMobileRelay,
 	})
 	rec := httptest.NewRecorder()
 	relayHandler.ServeHTTP(rec, req)
@@ -1382,9 +1382,9 @@ func TestRelayP2PPhase2AutoModeSTUNSrflxPunchAndQUIC(t *testing.T) {
 	httpReq := httptest.NewRequest(http.MethodPost, "http://"+p2p.SignalHost+p2p.SignalPath, bytes.NewReader(body))
 	httpReq.Host = p2p.SignalHost
 	httpReq = withRelayCtx(httpReq, RelayAuthContext{
-		DeviceID:  dev.DeviceID,
-		DeviceFP:  dev.DeviceFP,
-		Transport: RelayTransportRelay,
+		MobileDeviceID: dev.DeviceID,
+		MobileDeviceFP: dev.DeviceFP,
+		Transport:      RelayTransportMobileRelay,
 	})
 	rec := httptest.NewRecorder()
 	relayHandler.ServeHTTP(rec, httpReq)
@@ -1524,9 +1524,9 @@ func TestRelayP2PPhase2LANOnlyEmitsZeroSTUNAndStripsSrflx(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "http://"+p2p.SignalHost+p2p.SignalPath, bytes.NewReader(body))
 		req.Host = p2p.SignalHost
 		req = withRelayCtx(req, RelayAuthContext{
-			DeviceID:  dev.DeviceID,
-			DeviceFP:  dev.DeviceFP,
-			Transport: RelayTransportRelay,
+			MobileDeviceID: dev.DeviceID,
+			MobileDeviceFP: dev.DeviceFP,
+			Transport:      RelayTransportMobileRelay,
 		})
 		rec := httptest.NewRecorder()
 		relayHandler.ServeHTTP(rec, req)
@@ -1604,9 +1604,9 @@ func TestRelayP2PPhase2STUNTimeoutFailOpenToLAN(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "http://"+p2p.SignalHost+p2p.SignalPath, bytes.NewReader(body))
 	req.Host = p2p.SignalHost
 	req = withRelayCtx(req, RelayAuthContext{
-		DeviceID:  dev.DeviceID,
-		DeviceFP:  dev.DeviceFP,
-		Transport: RelayTransportRelay,
+		MobileDeviceID: dev.DeviceID,
+		MobileDeviceFP: dev.DeviceFP,
+		Transport:      RelayTransportMobileRelay,
 	})
 	rec := httptest.NewRecorder()
 	relayHandler.ServeHTTP(rec, req)
@@ -1742,7 +1742,7 @@ func TestRelayP2PPhase2SymmetricNATFastFailAndSameEgressBypass(t *testing.T) {
 		body, _ := json.Marshal(negReq)
 		req := httptest.NewRequest(http.MethodPost, "http://"+p2p.SignalHost+p2p.SignalPath, bytes.NewReader(body))
 		req.Host = p2p.SignalHost
-		req = withRelayCtx(req, RelayAuthContext{DeviceID: dev.DeviceID, DeviceFP: dev.DeviceFP, Transport: RelayTransportRelay})
+		req = withRelayCtx(req, RelayAuthContext{MobileDeviceID: dev.DeviceID, MobileDeviceFP: dev.DeviceFP, Transport: RelayTransportMobileRelay})
 		rec := httptest.NewRecorder()
 		relayHandler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
@@ -1777,7 +1777,7 @@ func TestRelayP2PPhase2SymmetricNATFastFailAndSameEgressBypass(t *testing.T) {
 		body, _ := json.Marshal(negReq)
 		req := httptest.NewRequest(http.MethodPost, "http://"+p2p.SignalHost+p2p.SignalPath, bytes.NewReader(body))
 		req.Host = p2p.SignalHost
-		req = withRelayCtx(req, RelayAuthContext{DeviceID: dev.DeviceID, DeviceFP: dev.DeviceFP, Transport: RelayTransportRelay})
+		req = withRelayCtx(req, RelayAuthContext{MobileDeviceID: dev.DeviceID, MobileDeviceFP: dev.DeviceFP, Transport: RelayTransportMobileRelay})
 		rec := httptest.NewRecorder()
 		relayHandler.ServeHTTP(rec, req)
 		var resp p2p.NegotiateResponse
@@ -1809,7 +1809,7 @@ func TestRelayP2PPhase2SymmetricNATFastFailAndSameEgressBypass(t *testing.T) {
 		body, _ := json.Marshal(negReq)
 		req := httptest.NewRequest(http.MethodPost, "http://"+p2p.SignalHost+p2p.SignalPath, bytes.NewReader(body))
 		req.Host = p2p.SignalHost
-		req = withRelayCtx(req, RelayAuthContext{DeviceID: dev.DeviceID, DeviceFP: dev.DeviceFP, Transport: RelayTransportRelay})
+		req = withRelayCtx(req, RelayAuthContext{MobileDeviceID: dev.DeviceID, MobileDeviceFP: dev.DeviceFP, Transport: RelayTransportMobileRelay})
 		rec := httptest.NewRecorder()
 		relayHandler.ServeHTTP(rec, req)
 		var resp p2p.NegotiateResponse
@@ -1846,7 +1846,7 @@ func TestRelayP2PPhase2BoundPhysicalIPCandidatePriority(t *testing.T) {
 	body, _ := json.Marshal(negReq)
 	req := httptest.NewRequest(http.MethodPost, "http://"+p2p.SignalHost+p2p.SignalPath, bytes.NewReader(body))
 	req.Host = p2p.SignalHost
-	req = withRelayCtx(req, RelayAuthContext{DeviceID: dev.DeviceID, DeviceFP: dev.DeviceFP, Transport: RelayTransportRelay})
+	req = withRelayCtx(req, RelayAuthContext{MobileDeviceID: dev.DeviceID, MobileDeviceFP: dev.DeviceFP, Transport: RelayTransportMobileRelay})
 	rec := httptest.NewRecorder()
 	relayHandler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -1935,9 +1935,9 @@ func TestRelayP2PPhase2ConcurrentSlowSTUNProbingQuotaAndDedup(t *testing.T) {
 				req := httptest.NewRequest(http.MethodPost, "http://"+p2p.SignalHost+p2p.SignalPath, bytes.NewReader(body))
 				req.Host = p2p.SignalHost
 				req = withRelayCtx(req, RelayAuthContext{
-					DeviceID:  devs[idx].DeviceID,
-					DeviceFP:  devs[idx].DeviceFP,
-					Transport: RelayTransportRelay,
+					MobileDeviceID: devs[idx].DeviceID,
+					MobileDeviceFP: devs[idx].DeviceFP,
+					Transport:      RelayTransportMobileRelay,
 				})
 				rec := httptest.NewRecorder()
 				relayHandler.ServeHTTP(rec, req)
@@ -2009,7 +2009,7 @@ func TestRelayP2PPhase2ConcurrentSlowSTUNProbingQuotaAndDedup(t *testing.T) {
 			body, _ := json.Marshal(negReq)
 			req := httptest.NewRequest(http.MethodPost, "http://"+p2p.SignalHost+p2p.SignalPath, bytes.NewReader(body))
 			req.Host = p2p.SignalHost
-			req = withRelayCtx(req, RelayAuthContext{DeviceID: dev.DeviceID, DeviceFP: dev.DeviceFP, Transport: RelayTransportRelay})
+			req = withRelayCtx(req, RelayAuthContext{MobileDeviceID: dev.DeviceID, MobileDeviceFP: dev.DeviceFP, Transport: RelayTransportMobileRelay})
 			rec := httptest.NewRecorder()
 			relayHandler.ServeHTTP(rec, req)
 		}()
@@ -2029,7 +2029,7 @@ func TestRelayP2PPhase2ConcurrentSlowSTUNProbingQuotaAndDedup(t *testing.T) {
 		body2, _ := json.Marshal(negReq2)
 		req2 := httptest.NewRequest(http.MethodPost, "http://"+p2p.SignalHost+p2p.SignalPath, bytes.NewReader(body2))
 		req2.Host = p2p.SignalHost
-		req2 = withRelayCtx(req2, RelayAuthContext{DeviceID: dev.DeviceID, DeviceFP: dev.DeviceFP, Transport: RelayTransportRelay})
+		req2 = withRelayCtx(req2, RelayAuthContext{MobileDeviceID: dev.DeviceID, MobileDeviceFP: dev.DeviceFP, Transport: RelayTransportMobileRelay})
 		rec2 := httptest.NewRecorder()
 		relayHandler.ServeHTTP(rec2, req2)
 		var resp2 p2p.NegotiateResponse

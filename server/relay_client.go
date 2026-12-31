@@ -26,51 +26,83 @@ import (
 	"wt-mirror/internal/relayproto"
 )
 
+// RelayTransportKind strongly differentiates mobile mTLS transports from Web gateway tunnels
+// so a web session can NEVER implicitly satisfy mobile-only authorization checks (P0-1).
+type RelayTransportKind string
+
 const (
-	RelayTransportRelay = "relay"
-	RelayTransportP2P   = "p2p"
+	RelayTransportMobileRelay RelayTransportKind = "mobile_relay"
+	RelayTransportMobileP2P   RelayTransportKind = "mobile_p2p"
+	RelayTransportWeb         RelayTransportKind = "web_gateway"
 )
 
 type relayDeviceCtxKeyType struct{}
 
 var relayDeviceCtxKey = relayDeviceCtxKeyType{}
 
-// RelayAuthContext is injected via ConnContext into requests arriving through a verified mTLS Relay or P2P stream.
+// RelayAuthContext is injected via ConnContext into requests arriving through a verified
+// mTLS Relay, P2P, or Web gateway stream. Mobile and Web fields are strictly disjoint.
 type RelayAuthContext struct {
-	DeviceID  string
-	DeviceFP  string
-	Transport string
+	Transport      RelayTransportKind
+	MobileDeviceID string // Only populated for RelayTransportMobileRelay / RelayTransportMobileP2P
+	MobileDeviceFP string // Only populated for RelayTransportMobileRelay / RelayTransportMobileP2P
+	WebSessionID   string // Only populated for RelayTransportWeb
+	GatewayFP      string // Only populated for RelayTransportWeb
 }
 
-// relayStreamAddr implements net.Addr for streams arriving from Relay or P2P.
+// IsMobileMTLS returns true iff the request arrived over a verified paired mobile mTLS tunnel.
+func (a RelayAuthContext) IsMobileMTLS() bool {
+	return (a.Transport == RelayTransportMobileRelay || a.Transport == RelayTransportMobileP2P) && a.MobileDeviceFP != ""
+}
+
+// IsWebGateway returns true iff the request arrived over a verified temporary web gateway mTLS tunnel.
+func (a RelayAuthContext) IsWebGateway() bool {
+	return a.Transport == RelayTransportWeb && a.WebSessionID != "" && a.GatewayFP != ""
+}
+
+// relayStreamAddr implements net.Addr for streams arriving from Relay, P2P, or Web gateway.
 type relayStreamAddr struct {
-	deviceID  string
-	transport string
+	peerID    string
+	transport RelayTransportKind
 }
 
 func (a relayStreamAddr) Network() string {
-	if a.transport == RelayTransportP2P {
+	switch a.transport {
+	case RelayTransportMobileP2P:
 		return "p2p-mtls"
+	case RelayTransportWeb:
+		return "web-mtls"
+	default:
+		return "relay-mtls"
 	}
-	return "relay-mtls"
 }
 
 func (a relayStreamAddr) String() string {
-	if a.transport == RelayTransportP2P {
-		return "p2p://" + a.deviceID
+	switch a.transport {
+	case RelayTransportMobileP2P:
+		return "p2p://" + a.peerID
+	case RelayTransportWeb:
+		return "web://" + a.peerID
+	default:
+		return "relay://" + a.peerID
 	}
-	return "relay://" + a.deviceID
 }
 
 type relayStreamConn struct {
 	net.Conn
-	deviceID  string
-	deviceFP  string
-	transport string
+	transport      RelayTransportKind
+	mobileDeviceID string
+	mobileDeviceFP string
+	webSessionID   string
+	gatewayFP      string
 }
 
 func (c *relayStreamConn) RemoteAddr() net.Addr {
-	return relayStreamAddr{deviceID: c.deviceID, transport: c.transport}
+	peerID := c.mobileDeviceID
+	if c.transport == RelayTransportWeb {
+		peerID = c.webSessionID
+	}
+	return relayStreamAddr{peerID: peerID, transport: c.transport}
 }
 
 // chanListener is a panic-safe net.Listener fed by accepted yamux streams.
@@ -117,7 +149,7 @@ func (l *chanListener) Close() error {
 }
 
 func (l *chanListener) Addr() net.Addr {
-	return relayStreamAddr{deviceID: "listener"}
+	return relayStreamAddr{peerID: "listener", transport: RelayTransportMobileRelay}
 }
 
 type activeRelaySession struct {
@@ -217,6 +249,7 @@ type RelayStatusSnapshot struct {
 	PCFP            string    `json:"pc_fp"`
 	ActiveSessions    int       `json:"active_sessions"`
 	ActiveP2PSessions int       `json:"active_p2p_sessions,omitempty"`
+	ActiveWebSessions int       `json:"active_web_sessions,omitempty"`
 	P2PMode           string    `json:"p2p_mode,omitempty"`
 	P2PNATType        string    `json:"p2p_nat_type,omitempty"`
 	P2PSTUNServer     string    `json:"p2p_stun_server,omitempty"`
@@ -266,6 +299,7 @@ type RelayManager struct {
 	maxTotal        int
 	maxPerDev       int
 	maxPairCon      int
+	maxWebTotal     int
 	p2pMaxTotal            int
 	p2pMaxInFlight         int
 	p2pCooldown            time.Duration
@@ -288,6 +322,10 @@ type RelayManager struct {
 	devices           map[string]*AuthorizedDevice // keyed by DeviceFP
 	activeSessions    map[string]map[*activeRelaySession]struct{}
 	activeTotal       int
+	webSessions       map[string]*WebSession // keyed by WebSessionID
+	webSessionsByGWFP map[string]string      // GatewayFP -> WebSessionID
+	activeWebSessions map[string]map[*activeWebSession]struct{}
+	activeWebTotal    int // Strictly decoupled from activeTotal (never blocks pendingControlRefresh or mobile quota)
 	activeP2PSessions map[string]*activeP2PSession   // keyed by DeviceFP (max 1 per device, decoupled from Relay maxPerDev)
 	inFlightP2P       map[string]*inFlightP2PAttempt // keyed by attemptID
 	p2pLastNegotiate  map[string]time.Time           // keyed by DeviceFP
@@ -328,13 +366,24 @@ func NewRelayManager(id *relayproto.Identity, outerTLS *tls.Config) (*RelayManag
 		}
 	}
 	var devs map[string]*AuthorizedDevice
+	var webSess map[string]*WebSession
 	err := withRelayStoreLock(func() error {
 		var lerr error
 		devs, lerr = loadAuthorizedDevicesMapLocked()
+		if lerr != nil {
+			return lerr
+		}
+		webSess, lerr = loadWebSessionsMapLocked()
 		return lerr
 	})
 	if err != nil {
 		return nil, err
+	}
+	webByFP := make(map[string]string, len(webSess))
+	for sid, ws := range webSess {
+		if ws != nil && !ws.Revoked && relayproto.IsLowerHex(ws.GatewayFP, 64) {
+			webByFP[ws.GatewayFP] = sid
+		}
 	}
 	host, _ := os.Hostname()
 	host = relayproto.SanitizeMetadata(host, 64)
@@ -364,12 +413,16 @@ func NewRelayManager(id *relayproto.Identity, outerTLS *tls.Config) (*RelayManag
 		maxTotal:          16,
 		maxPerDev:         2,
 		maxPairCon:        4,
+		maxWebTotal:       defaultMaxWebTotal,
 		p2pMaxTotal:       defaultP2PMaxTotal,
 		p2pMaxInFlight:    defaultP2PMaxInFlight,
 		p2pCooldown:       defaultP2PCooldown,
 		p2pPunchTimeout:   defaultP2PPunchTimeout,
 		devices:           devs,
 		activeSessions:    make(map[string]map[*activeRelaySession]struct{}),
+		webSessions:       webSess,
+		webSessionsByGWFP: webByFP,
+		activeWebSessions: make(map[string]map[*activeWebSession]struct{}),
 		activeP2PSessions: make(map[string]*activeP2PSession),
 		inFlightP2P:       make(map[string]*inFlightP2PAttempt),
 		p2pLastNegotiate:  make(map[string]time.Time),
@@ -678,6 +731,15 @@ func (m *RelayManager) closeAllActiveSessions() {
 	}
 	m.activeTotal = 0
 
+	var webToClose []*activeWebSession
+	for sid, set := range m.activeWebSessions {
+		for ws := range set {
+			webToClose = append(webToClose, ws)
+		}
+		delete(m.activeWebSessions, sid)
+	}
+	m.activeWebTotal = 0
+
 	var p2pSessions []*activeP2PSession
 	for fp, ps := range m.activeP2PSessions {
 		p2pSessions = append(p2pSessions, ps)
@@ -695,6 +757,9 @@ func (m *RelayManager) closeAllActiveSessions() {
 
 	for _, s := range toClose {
 		s.closeAll()
+	}
+	for _, ws := range webToClose {
+		ws.closeAll()
 	}
 	for _, att := range p2pAttempts {
 		att.abortAndWait()
@@ -732,6 +797,7 @@ func (m *RelayManager) Status() RelayStatusSnapshot {
 	m.authMu.Lock()
 	snap.ActiveSessions = m.activeTotal
 	snap.ActiveP2PSessions = len(m.activeP2PSessions)
+	snap.ActiveWebSessions = m.activeWebTotal
 	if snap.P2PMode != string(p2p.ModeOff) {
 		snap.P2PNATType = m.p2pLastNATType
 		snap.P2PSTUNServer = m.p2pLastSTUNServer
@@ -869,14 +935,16 @@ func (m *RelayManager) RevokeDevice(idOrFP string) (*AuthorizedDevice, error) {
 
 	var target *AuthorizedDevice
 	var toClose []*activeRelaySession
+	var webToClose []*activeWebSession
 	var p2pToClose *activeP2PSession
 	var p2pAttempts []*inFlightP2PAttempt
 
 	m.authMu.Lock()
+	now := m.now().UTC()
 	for _, d := range m.devices {
 		if strings.EqualFold(d.DeviceID, q) || d.DeviceFP == q || (len(q) >= 8 && strings.HasPrefix(d.DeviceFP, q)) {
 			d.Revoked = true
-			d.RevokedAt = time.Now().UTC()
+			d.RevokedAt = now
 			cp := *d
 			target = &cp
 			break
@@ -887,16 +955,37 @@ func (m *RelayManager) RevokeDevice(idOrFP string) (*AuthorizedDevice, error) {
 		return nil, fmt.Errorf("device not found: %s", idOrFP)
 	}
 
+	// Cascade-revoke all WebSessions issued by this mobile device inside authMu.
+	webChanged := false
+	var revokedWebIDs []string
+	for sid, ws := range m.webSessions {
+		if ws != nil && ws.IssuedByDeviceFP == target.DeviceFP && !ws.Revoked {
+			ws.Revoked = true
+			ws.RevokedAt = now
+			if m.webSessionsByGWFP[ws.GatewayFP] == sid {
+				delete(m.webSessionsByGWFP, ws.GatewayFP)
+			}
+			revokedWebIDs = append(revokedWebIDs, sid)
+			webChanged = true
+		}
+	}
+
 	// Persist under unified OS lock while holding authMu (single-writer guarantee).
 	saveErr := withRelayStoreLock(func() error {
-		return saveAuthorizedDevicesMapLocked(m.devices)
+		if err := saveAuthorizedDevicesMapLocked(m.devices); err != nil {
+			return err
+		}
+		if webChanged {
+			return saveWebSessionsMapLocked(m.webSessions)
+		}
+		return nil
 	})
 	if saveErr != nil {
 		m.authMu.Unlock()
 		return nil, saveErr
 	}
 
-	// Detach every active session (Relay + P2P + in-flight P2P punch) for this device_fp inside authMu (eliminates TOCTOU).
+	// Detach every active session (Relay + Web + P2P + in-flight P2P punch) for this device_fp inside authMu (eliminates TOCTOU).
 	if set := m.activeSessions[target.DeviceFP]; len(set) > 0 {
 		for s := range set {
 			toClose = append(toClose, s)
@@ -906,6 +995,18 @@ func (m *RelayManager) RevokeDevice(idOrFP string) (*AuthorizedDevice, error) {
 			m.activeTotal = 0
 		}
 		delete(m.activeSessions, target.DeviceFP)
+	}
+	for _, sid := range revokedWebIDs {
+		if set := m.activeWebSessions[sid]; len(set) > 0 {
+			for aws := range set {
+				webToClose = append(webToClose, aws)
+			}
+			m.activeWebTotal -= len(set)
+			if m.activeWebTotal < 0 {
+				m.activeWebTotal = 0
+			}
+			delete(m.activeWebSessions, sid)
+		}
 	}
 	if ps := m.activeP2PSessions[target.DeviceFP]; ps != nil {
 		p2pToClose = ps
@@ -922,6 +1023,9 @@ func (m *RelayManager) RevokeDevice(idOrFP string) (*AuthorizedDevice, error) {
 
 	for _, s := range toClose {
 		s.closeAll()
+	}
+	for _, aws := range webToClose {
+		aws.closeAll()
 	}
 	for _, att := range p2pAttempts {
 		att.abortAndWait()
@@ -1548,8 +1652,9 @@ func (m *RelayManager) handleIncomingSession(parentCtx context.Context, cfg Rela
 
 	var peerFP string
 	var peerDevID string
+	var peerWebSessionID string
 	fedMgr := m.getFedManager()
-	nextProtos := []string{relayproto.ALPNMux, relayproto.ALPNPair}
+	nextProtos := []string{relayproto.ALPNMux, relayproto.ALPNPair, relayproto.ALPNWeb}
 	if fedMgr != nil {
 		nextProtos = append(nextProtos, ALPNFedMux, ALPNFedPair)
 	}
@@ -1586,6 +1691,16 @@ func (m *RelayManager) handleIncomingSession(parentCtx context.Context, cfg Rela
 					return errors.New("no active pairing session")
 				}
 				peerFP = fp
+				return nil
+			case relayproto.ALPNWeb:
+				m.authMu.Lock()
+				sess := m.authorizedWebSessionByGWFPLocked(fp, m.now())
+				m.authMu.Unlock()
+				if sess == nil {
+					return errors.New("web session not authorized, expired, or revoked")
+				}
+				peerFP = fp
+				peerWebSessionID = sess.WebSessionID
 				return nil
 			case ALPNFedMux:
 				if fedMgr == nil {
@@ -1630,6 +1745,9 @@ func (m *RelayManager) handleIncomingSession(parentCtx context.Context, cfg Rela
 		return
 	case relayproto.ALPNMux:
 		m.handleMuxConn(tlsConn, ws, connCancel, peerFP, peerDevID, expectedEpoch)
+		return
+	case relayproto.ALPNWeb:
+		m.handleWebMuxConn(tlsConn, ws, connCancel, peerFP, peerWebSessionID, expectedEpoch)
 		return
 	case ALPNFedPair:
 		if fedMgr != nil {
@@ -1960,10 +2078,10 @@ func (m *RelayManager) handleMuxConn(tlsConn *tls.Conn, ws *websocket.Conn, canc
 			return
 		}
 		rc := &relayStreamConn{
-			Conn:      stream,
-			deviceID:  as.deviceID,
-			deviceFP:  deviceFP,
-			transport: RelayTransportRelay,
+			Conn:           stream,
+			transport:      RelayTransportMobileRelay,
+			mobileDeviceID: as.deviceID,
+			mobileDeviceFP: deviceFP,
 		}
 		if !m.chanLn.Enqueue(rc) {
 			return
@@ -1971,7 +2089,7 @@ func (m *RelayManager) handleMuxConn(tlsConn *tls.Conn, ws *websocket.Conn, canc
 	}
 }
 
-// RelayAuthFromContext extracts verified RelayAuthContext if the request arrived via Relay mTLS.
+// RelayAuthFromContext extracts verified RelayAuthContext if the request arrived via Relay, P2P, or Web gateway mTLS.
 func RelayAuthFromContext(ctx context.Context) (RelayAuthContext, bool) {
 	v, ok := ctx.Value(relayDeviceCtxKey).(RelayAuthContext)
 	return v, ok
@@ -1980,14 +2098,21 @@ func RelayAuthFromContext(ctx context.Context) (RelayAuthContext, bool) {
 // InjectRelayConnContext is used as http.Server.ConnContext on relayHttpSrv.
 func InjectRelayConnContext(ctx context.Context, c net.Conn) context.Context {
 	if rc, ok := c.(*relayStreamConn); ok {
+		if rc.transport == RelayTransportWeb {
+			return context.WithValue(ctx, relayDeviceCtxKey, RelayAuthContext{
+				Transport:    RelayTransportWeb,
+				WebSessionID: rc.webSessionID,
+				GatewayFP:    rc.gatewayFP,
+			})
+		}
 		tr := rc.transport
 		if tr == "" {
-			tr = RelayTransportRelay
+			tr = RelayTransportMobileRelay
 		}
 		return context.WithValue(ctx, relayDeviceCtxKey, RelayAuthContext{
-			DeviceID:  rc.deviceID,
-			DeviceFP:  rc.deviceFP,
-			Transport: tr,
+			Transport:      tr,
+			MobileDeviceID: rc.mobileDeviceID,
+			MobileDeviceFP: rc.mobileDeviceFP,
 		})
 	}
 	return ctx

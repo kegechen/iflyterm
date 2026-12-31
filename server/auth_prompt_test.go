@@ -411,7 +411,7 @@ func TestAuthPromptHTTPRoutes(t *testing.T) {
 	reqRelay := httptest.NewRequest(http.MethodPost, "/api/agy/internal/auth-event", strings.NewReader(`{"wt_pid":123,"action":"clear"}`))
 	reqRelay.RemoteAddr = "127.0.0.1:54321"
 	reqRelay.Header.Set("X-Hook-Token", hookTok)
-	reqRelay = reqRelay.WithContext(context.WithValue(reqRelay.Context(), relayDeviceCtxKey, RelayAuthContext{DeviceID: "dev-test"}))
+	reqRelay = reqRelay.WithContext(context.WithValue(reqRelay.Context(), relayDeviceCtxKey, RelayAuthContext{MobileDeviceID: "dev-test", MobileDeviceFP: "fp-test", Transport: RelayTransportMobileRelay}))
 	recRelay := httptest.NewRecorder()
 	mux.ServeHTTP(recRelay, reqRelay)
 	if recRelay.Code != http.StatusForbidden {

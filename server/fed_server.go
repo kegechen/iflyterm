@@ -163,6 +163,10 @@ func (m *fedUINonceManager) IssueOrVerifyForBrowserHTML(w http.ResponseWriter, r
 	if m == nil || r == nil {
 		return ""
 	}
+	// Never issue local browser memory session or UI nonce over any relay/P2P/web-gateway tunnel.
+	if _, isRelay := RelayAuthFromContext(r.Context()); isRelay {
+		return ""
+	}
 	if strings.TrimSpace(r.Header.Get("Authorization")) != "" ||
 		strings.TrimSpace(r.Header.Get(peerClientHeaderKey)) != "" {
 		return ""
@@ -233,9 +237,17 @@ func requireFedPrivilegedAuth(
 	if !checkAuth(w, r) {
 		return false
 	}
-	// Channel 1: Verified mobile mTLS tunnel (strictly mobile ALPN, never federation ALPN).
+	// Channel 1: Verified mobile mTLS tunnel (strictly IsMobileMTLS; NEVER allow WebGateway or fall through).
 	if ra, ok := RelayAuthFromContext(r.Context()); ok {
-		if relayMgr != nil && relayMgr.IsDeviceAuthorized(ra.DeviceFP) {
+		if ra.IsWebGateway() {
+			writeFedJSON(w, http.StatusForbidden, map[string]any{
+				"ok":      false,
+				"code":    FedErrUnauthorized,
+				"message": "公网网页会话禁止访问跨主机联邦提权接口",
+			})
+			return false
+		}
+		if ra.IsMobileMTLS() && relayMgr != nil && relayMgr.IsDeviceAuthorized(ra.MobileDeviceFP) {
 			return true
 		}
 		writeFedJSON(w, http.StatusForbidden, map[string]any{
