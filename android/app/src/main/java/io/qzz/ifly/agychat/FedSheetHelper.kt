@@ -1322,6 +1322,12 @@ object FedSheetHelper {
         }
         val allowedRoots = existing?.allowedRoots?.takeIf { it.isNotEmpty() } ?: listOfNotNull(cwd.trim().takeIf { it.isNotEmpty() })
         var softCliAcked = existing?.unsafeSoftCli == true
+        val initialTier = selectedTier
+        val initialSessionLifetime = sessionLifetime
+        val initialAllHostsMode = allHostsMode
+        val initialPrincipals = selectedPrincipals.toSet()
+        val initialAllowedRoots = allowedRoots.toList()
+        val initialSoftCliAcked = softCliAcked
         var saveJob: Job? = null
         var hostsLoadJob: Job? = null
         var opInFlight = false
@@ -1412,7 +1418,29 @@ object FedSheetHelper {
         var renewMax24Reached = false
 
         fun updateSaveButtonState() {
+            val isDirty = if (existing == null) {
+                true
+            } else {
+                isExposurePolicyDirty(
+                    initialTier = initialTier,
+                    currentTier = selectedTier,
+                    ttlTouched = ttlTouched,
+                    existingExpired = existing.expiresAtMs <= System.currentTimeMillis(),
+                    initialSessionLifetime = initialSessionLifetime,
+                    currentSessionLifetime = sessionLifetime,
+                    initialAllowedRoots = initialAllowedRoots,
+                    currentAllowedRoots = allowedRoots,
+                    initialAllHostsMode = initialAllHostsMode,
+                    currentAllHostsMode = allHostsMode,
+                    initialPrincipals = initialPrincipals,
+                    currentPrincipals = selectedPrincipals,
+                    isSoftCli = isSoftCli,
+                    initialSoftCliAcked = initialSoftCliAcked,
+                    currentSoftCliAcked = softCliAcked
+                )
+            }
             val canSave = !opInFlight &&
+                isDirty &&
                 allowedRoots.isNotEmpty() &&
                 (!isSoftCli || softCliAcked) &&
                 (allHostsMode || selectedPrincipals.any { it.startsWith("host:") && it.length == 69 })
@@ -1652,6 +1680,7 @@ object FedSheetHelper {
                     setOnClickListener {
                         selectedTier = key
                         updateTierCards()
+                        updateSaveButtonState()
                     }
                 }
             }
@@ -1713,6 +1742,7 @@ object FedSheetHelper {
                     selectedTtlSec = sec
                     ttlTouched = true
                     updateTtlChips()
+                    updateSaveButtonState()
                 }
             }
             ttlChips.add(tv to sec)
@@ -1749,7 +1779,10 @@ object FedSheetHelper {
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         lifeRow.addView(MaterialSwitch(activity).apply {
             isChecked = sessionLifetime
-            setOnCheckedChangeListener { _, checked -> sessionLifetime = checked }
+            setOnCheckedChangeListener { _, checked ->
+                sessionLifetime = checked
+                updateSaveButtonState()
+            }
         })
         body.addView(lifeRow)
 
@@ -2143,5 +2176,44 @@ object FedSheetHelper {
         }
         root.addView(makeHorizontalButtonBar(activity, btnCancelTakeover, btnConfirm))
         attachLifecycleAndShow(activity, sheet, root) { job?.cancel() }
+    }
+
+    internal fun isExposurePolicyDirty(
+        initialTier: String,
+        currentTier: String,
+        ttlTouched: Boolean,
+        existingExpired: Boolean,
+        initialSessionLifetime: Boolean,
+        currentSessionLifetime: Boolean,
+        initialAllowedRoots: List<String>,
+        currentAllowedRoots: List<String>,
+        initialAllHostsMode: Boolean,
+        currentAllHostsMode: Boolean,
+        initialPrincipals: Set<String>,
+        currentPrincipals: Set<String>,
+        isSoftCli: Boolean,
+        initialSoftCliAcked: Boolean,
+        currentSoftCliAcked: Boolean
+    ): Boolean {
+        if (currentTier != initialTier) return true
+        if (ttlTouched || existingExpired) return true
+        if (currentSessionLifetime != initialSessionLifetime) return true
+        if (currentAllowedRoots != initialAllowedRoots) return true
+        if (currentAllHostsMode != initialAllHostsMode) return true
+        if (!currentAllHostsMode) {
+            val canonicalCurrent = currentPrincipals
+                .asSequence()
+                .map { it.trim().lowercase(Locale.ROOT) }
+                .filter { it.startsWith("host:") && it.length == 69 }
+                .toSet()
+            val canonicalInitial = initialPrincipals
+                .asSequence()
+                .map { it.trim().lowercase(Locale.ROOT) }
+                .filter { it.startsWith("host:") && it.length == 69 }
+                .toSet()
+            if (canonicalCurrent != canonicalInitial) return true
+        }
+        if (isSoftCli && currentSoftCliAcked != initialSoftCliAcked) return true
+        return false
     }
 }

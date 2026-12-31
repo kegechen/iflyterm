@@ -318,4 +318,177 @@ class FedUiLogicTest {
         assertNull(FedUiHelper.getCachedRemoteSessions(hostId, "kylin-arm", nowMs = 12_000L))
         FedUiHelper.clearHostCache(hostId)
     }
+
+    @Test
+    fun isExposurePolicyDirty_tracksAllEditFieldsAndIgnoresUnchangedState() {
+        val fpA = "host:" + "a".repeat(64)
+        val fpB = "host:" + "b".repeat(64)
+        val roots = listOf("D:/work/repo")
+
+        // Unchanged existing policy => NOT dirty
+        assertFalse(
+            FedSheetHelper.isExposurePolicyDirty(
+                initialTier = "read_only",
+                currentTier = "read_only",
+                ttlTouched = false,
+                existingExpired = false,
+                initialSessionLifetime = true,
+                currentSessionLifetime = true,
+                initialAllowedRoots = roots,
+                currentAllowedRoots = roots,
+                initialAllHostsMode = true,
+                currentAllHostsMode = true,
+                initialPrincipals = emptySet(),
+                currentPrincipals = setOf(fpA), // ignored when allHostsMode == true
+                isSoftCli = false,
+                initialSoftCliAcked = false,
+                currentSoftCliAcked = false
+            )
+        )
+
+        // Changing tier => dirty
+        assertTrue(
+            FedSheetHelper.isExposurePolicyDirty(
+                initialTier = "read_only",
+                currentTier = "controlled_task",
+                ttlTouched = false,
+                existingExpired = false,
+                initialSessionLifetime = true,
+                currentSessionLifetime = true,
+                initialAllowedRoots = roots,
+                currentAllowedRoots = roots,
+                initialAllHostsMode = true,
+                currentAllHostsMode = true,
+                initialPrincipals = emptySet(),
+                currentPrincipals = emptySet(),
+                isSoftCli = false,
+                initialSoftCliAcked = false,
+                currentSoftCliAcked = false
+            )
+        )
+
+        // Touching TTL chip => dirty
+        assertTrue(
+            FedSheetHelper.isExposurePolicyDirty(
+                initialTier = "read_only",
+                currentTier = "read_only",
+                ttlTouched = true,
+                existingExpired = false,
+                initialSessionLifetime = true,
+                currentSessionLifetime = true,
+                initialAllowedRoots = roots,
+                currentAllowedRoots = roots,
+                initialAllHostsMode = true,
+                currentAllHostsMode = true,
+                initialPrincipals = emptySet(),
+                currentPrincipals = emptySet(),
+                isSoftCli = false,
+                initialSoftCliAcked = false,
+                currentSoftCliAcked = false
+            )
+        )
+
+        // Toggling sessionLifetime => dirty
+        assertTrue(
+            FedSheetHelper.isExposurePolicyDirty(
+                initialTier = "read_only",
+                currentTier = "read_only",
+                ttlTouched = false,
+                existingExpired = false,
+                initialSessionLifetime = true,
+                currentSessionLifetime = false,
+                initialAllowedRoots = roots,
+                currentAllowedRoots = roots,
+                initialAllHostsMode = true,
+                currentAllHostsMode = true,
+                initialPrincipals = emptySet(),
+                currentPrincipals = emptySet(),
+                isSoftCli = false,
+                initialSoftCliAcked = false,
+                currentSoftCliAcked = false
+            )
+        )
+
+        // Changing allowed principals in specific-host mode => dirty; reverting => clean
+        assertTrue(
+            FedSheetHelper.isExposurePolicyDirty(
+                initialTier = "read_only",
+                currentTier = "read_only",
+                ttlTouched = false,
+                existingExpired = false,
+                initialSessionLifetime = true,
+                currentSessionLifetime = true,
+                initialAllowedRoots = roots,
+                currentAllowedRoots = roots,
+                initialAllHostsMode = false,
+                currentAllHostsMode = false,
+                initialPrincipals = setOf(fpA),
+                currentPrincipals = setOf(fpA, fpB),
+                isSoftCli = false,
+                initialSoftCliAcked = false,
+                currentSoftCliAcked = false
+            )
+        )
+        assertFalse(
+            FedSheetHelper.isExposurePolicyDirty(
+                initialTier = "read_only",
+                currentTier = "read_only",
+                ttlTouched = false,
+                existingExpired = false,
+                initialSessionLifetime = true,
+                currentSessionLifetime = true,
+                initialAllowedRoots = roots,
+                currentAllowedRoots = roots,
+                initialAllHostsMode = false,
+                currentAllHostsMode = false,
+                initialPrincipals = setOf(fpA),
+                currentPrincipals = setOf(fpA),
+                isSoftCli = false,
+                initialSoftCliAcked = false,
+                currentSoftCliAcked = false
+            )
+        )
+
+        // Changing allowedRoots => dirty
+        assertTrue(
+            FedSheetHelper.isExposurePolicyDirty(
+                initialTier = "read_only",
+                currentTier = "read_only",
+                ttlTouched = false,
+                existingExpired = false,
+                initialSessionLifetime = true,
+                currentSessionLifetime = true,
+                initialAllowedRoots = roots,
+                currentAllowedRoots = listOf("D:/work/other"),
+                initialAllHostsMode = true,
+                currentAllHostsMode = true,
+                initialPrincipals = emptySet(),
+                currentPrincipals = emptySet(),
+                isSoftCli = false,
+                initialSoftCliAcked = false,
+                currentSoftCliAcked = false
+            )
+        )
+
+        // Changing soft-CLI ack => dirty
+        assertTrue(
+            FedSheetHelper.isExposurePolicyDirty(
+                initialTier = "read_only",
+                currentTier = "read_only",
+                ttlTouched = false,
+                existingExpired = false,
+                initialSessionLifetime = true,
+                currentSessionLifetime = true,
+                initialAllowedRoots = roots,
+                currentAllowedRoots = roots,
+                initialAllHostsMode = true,
+                currentAllHostsMode = true,
+                initialPrincipals = emptySet(),
+                currentPrincipals = emptySet(),
+                isSoftCli = true,
+                initialSoftCliAcked = false,
+                currentSoftCliAcked = true
+            )
+        )
+    }
 }

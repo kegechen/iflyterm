@@ -517,7 +517,6 @@ class MainActivity : AppCompatActivity() {
             )
         }
         updateFedLockdownPill(FedUiHelper.getCachedHosts(app.getActiveHostId())?.lockdown == true)
-        binding.btnTransportBoost.setOnClickListener { showNetworkStatusSheet() }
         binding.btnNetworkSignal.setOnClickListener { showNetworkStatusSheet() }
         binding.btnAuthSettings.setOnClickListener {
             val active = app.getActiveHost()
@@ -1029,7 +1028,7 @@ class MainActivity : AppCompatActivity() {
             }
             add(
                 ThemeHelper.SheetAction(
-                    title = if (curAlias.isNotEmpty()) "🏷 名称与别名（@$curAlias）" else "🏷 名称与别名",
+                    title = if (curAlias.isNotEmpty()) "名称与别名（@$curAlias）" else "名称与别名",
                     subtitle = if (curAlias.isNotEmpty()) {
                         "修改/清除 @$curAlias 别名、复制短码或自定义标题"
                     } else {
@@ -2820,9 +2819,9 @@ class MainActivity : AppCompatActivity() {
             binding.tvTransportBoost.text = label
         }
         binding.btnTransportBoost.contentDescription = if (st.p2pRttMs > 0L) {
-            "$label (${st.p2pRttMs}ms)，点击查看连接状态"
+            "$label (${st.p2pRttMs}ms)"
         } else {
-            "$label，点击查看连接状态"
+            label
         }
         if (binding.btnTransportBoost.visibility != View.VISIBLE) {
             binding.btnTransportBoost.visibility = View.VISIBLE
@@ -3170,7 +3169,8 @@ class MainActivity : AppCompatActivity() {
         adapter.closeOpenSwipe(animate = true)
         val code = UiFormatHelper.shortSessionCode(conv.conversationId)
         val curAlias = conv.alias.trim()
-        val displayTitle = conv.title.ifBlank { conv.conversationId.substringAfter(':').take(8) }
+        val displayTitle = UiFormatHelper.cleanDisplayTitle(conv.title)
+            .ifBlank { conv.conversationId.substringAfter(':').take(8) }
         val curHostId = AgyChatApp.instance.getActiveHostId()
         val isAStudio = UiFormatHelper.isAStudioSession(conv.provider, conv.conversationId, conv.boundPid)
         val isFoldedAStudio = searchQuery.isEmpty() && isFoldedAStudioConversation(conv, curHostId)
@@ -3243,7 +3243,7 @@ class MainActivity : AppCompatActivity() {
             )
             add(
                 ThemeHelper.SheetAction(
-                    title = if (curAlias.isNotEmpty()) "🏷 名称与别名（@$curAlias）" else "🏷 名称与别名",
+                    title = if (curAlias.isNotEmpty()) "名称与别名（@$curAlias）" else "名称与别名",
                     subtitle = if (curAlias.isNotEmpty()) {
                         "修改/清除 @$curAlias 别名或自定义历史对话标题"
                     } else {

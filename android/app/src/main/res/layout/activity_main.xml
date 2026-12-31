@@ -67,9 +67,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginStart="6dp"
-                    android:clickable="true"
-                    android:contentDescription="局域网加速，点击查看连接状态"
-                    android:focusable="true"
+                    android:contentDescription="局域网加速"
                     android:visibility="gone">
 
                     <LinearLayout
@@ -77,7 +75,6 @@
                         android:layout_height="wrap_content"
                         android:layout_gravity="center_vertical"
                         android:background="@drawable/bg_transport_boost_pill"
-                        android:duplicateParentState="true"
                         android:gravity="center_vertical"
                         android:orientation="horizontal"
                         android:paddingStart="5dp"

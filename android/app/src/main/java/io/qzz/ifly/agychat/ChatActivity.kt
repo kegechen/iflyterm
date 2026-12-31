@@ -2765,6 +2765,7 @@ class ChatActivity : AppCompatActivity() {
                 }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     bottomMargin = (8 * dp).toInt()
                 })
+                return
             }
             for (h in pairedHosts) {
                 val status = FedUiHelper.describeFedHostStatus(h)
@@ -3208,10 +3209,23 @@ class ChatActivity : AppCompatActivity() {
                 setPadding(0, (7 * dp).toInt(), 0, 0)
             }
             var hasBtn = false
-            if (info.canQueueRetry && alert.pendingCommand != null) {
+            fun addRecoveryActionBtn(btn: View) {
+                if (actionRow.childCount > 0) {
+                    val prev = actionRow.getChildAt(actionRow.childCount - 1)
+                    (prev.layoutParams as? LinearLayout.LayoutParams)?.marginEnd = (8 * dp).toInt()
+                }
+                actionRow.addView(
+                    btn,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                )
                 hasBtn = true
+            }
+            if (info.canQueueRetry && alert.pendingCommand != null) {
                 val cmdToQueue = alert.pendingCommand
-                actionRow.addView(TextView(this).apply {
+                addRecoveryActionBtn(TextView(this).apply {
                     text = "加入对端队列"
                     textSize = 12f
                     setTypeface(typeface, Typeface.BOLD)
@@ -3232,8 +3246,7 @@ class ChatActivity : AppCompatActivity() {
                 })
             }
             if (info.ruleId.isNotEmpty() || info.errorCode == "privacy_blocked" || info.errorCode == "payload_too_large") {
-                hasBtn = true
-                actionRow.addView(TextView(this).apply {
+                addRecoveryActionBtn(TextView(this).apply {
                     text = "返回修改"
                     textSize = 12f
                     setTypeface(typeface, Typeface.BOLD)
@@ -3257,8 +3270,7 @@ class ChatActivity : AppCompatActivity() {
                 })
             }
             if (info.errorCode == "circuit_open" || info.errorCode == "lockdown_active") {
-                hasBtn = true
-                actionRow.addView(TextView(this).apply {
+                addRecoveryActionBtn(TextView(this).apply {
                     text = "查看主机状态"
                     textSize = 12f
                     setTypeface(typeface, Typeface.BOLD)
@@ -3285,8 +3297,7 @@ class ChatActivity : AppCompatActivity() {
                 })
             }
             if (info.copyCommand.isNotBlank()) {
-                hasBtn = true
-                actionRow.addView(TextView(this).apply {
+                addRecoveryActionBtn(TextView(this).apply {
                     text = "复制 ${info.copyCommand}"
                     textSize = 12f
                     gravity = Gravity.CENTER
@@ -8837,7 +8848,7 @@ class ChatActivity : AppCompatActivity() {
     private fun showControlsMenu() {
         val groups = mutableListOf<GlobalMoreSheetHelper.MenuGroup>()
 
-        // 1. 当前会话（搜索首位 + 置顶 + 精简去重 ≤10 项，复制别名/短码已内嵌「名称与别名」）
+        // 1. 当前会话（搜索首位 + 置顶 + 精简去重，含终端控制与全局设置总数严格 ≤10 项）
         val sessionItems = mutableListOf<GlobalMoreSheetHelper.MenuItem>()
         sessionItems.add(
             GlobalMoreSheetHelper.MenuItem.Action(
@@ -8845,21 +8856,6 @@ class ChatActivity : AppCompatActivity() {
                 subtitle = "按关键词检索并快速定位到对应消息"
             ) { openChatSearch() }
         )
-        val canDismissInMenu = activeSessionKind == "main" && boundPid > 0L &&
-            SessionStateHelper.canDismiss(
-                runState,
-                stateReason,
-                hasPendingAuthPrompt = (currentAuthPrompt != null || warmSession.pendingAuthPrompt != null)
-            )
-        if (canDismissInMenu) {
-            sessionItems.add(
-                GlobalMoreSheetHelper.MenuItem.Action(
-                    title = "标为空闲",
-                    value = SessionStateHelper.labelWithReason(runState, stateReason),
-                    subtitle = "已确认或无需处理，将当前会话标记为空闲"
-                ) { dismissCurrentSessionState() }
-            )
-        }
         val curAlias = resolveCurrentSessionAlias()
         if (activeSessionKind == "main" && (conversationId.isNotBlank() || boundPid > 0L)) {
             val isPinned = resolveCurrentSessionPinned()
@@ -8913,25 +8909,6 @@ class ChatActivity : AppCompatActivity() {
                     subtitle = "控制是否允许已配对电脑跨机接入本会话（默认零暴露）"
                 ) { openFedExposureSheetForCurrentSession() }
             )
-            val cachedFedHub = FedUiHelper.getCachedHosts(boundHostId)
-            sessionItems.add(
-                GlobalMoreSheetHelper.MenuItem.Action(
-                    title = "跨主机协同与互信",
-                    value = when {
-                        cachedFedHub?.lockdown == true -> "已急停"
-                        cachedFedHub != null && cachedFedHub.hosts.isNotEmpty() -> "${cachedFedHub.hosts.size} 台主机"
-                        else -> "管理"
-                    },
-                    subtitle = "查看已配对主机状态、一键全局急停与跨机审计日志",
-                    isDangerous = cachedFedHub?.lockdown == true
-                ) {
-                    FedSheetHelper.showFedHubSheet(
-                        activity = this@ChatActivity,
-                        scope = scope,
-                        onHostsChanged = { updateTeamBadgeUi() }
-                    )
-                }
-            )
         }
         val isAStudio = isCurrentAStudioSession()
         if (isAStudio && activeSessionKind == "main" && conversationId.isNotBlank()) {
@@ -8945,30 +8922,6 @@ class ChatActivity : AppCompatActivity() {
                         scope = scope,
                         conversationId = conversationId,
                         sessionTitle = binding.tvChatTitle.text?.toString().orEmpty()
-                    )
-                }
-            )
-        }
-        val webTarget = AgyChatApp.resolveWebBrowserTarget(AgyChatApp.instance.getActiveHost())
-        if (webTarget != null) {
-            val targetConv = if (activeSessionKind == "main") conversationId else rootConversationId
-            val targetPid = if (boundPid > 0L) boundPid else rootBoundPid
-            sessionItems.add(
-                GlobalMoreSheetHelper.MenuItem.Action(
-                    title = "在浏览器中继续对话",
-                    value = if (webTarget.requiresSystemTailscale) "复制 / 浏览" else "大屏接力",
-                    subtitle = if (webTarget.requiresSystemTailscale) {
-                        "复制链接到已连 Tailscale 的电脑或平板浏览器"
-                    } else {
-                        webTarget.baseUrl
-                    }
-                ) {
-                    GlobalMoreSheetHelper.showWebBrowserContinueSheet(
-                        context = this,
-                        target = webTarget,
-                        conversationId = targetConv,
-                        wtPid = targetPid,
-                        preferTerminal = false
                     )
                 }
             )
