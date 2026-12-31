@@ -565,9 +565,7 @@ object BtwSheetHelper {
                 streaming -> {
                     btnSendOrStop.isEnabled = true
                     btnSendOrStop.setImageResource(R.drawable.ic_stop_square)
-                    btnSendOrStop.imageTintList = ColorStateList.valueOf(
-                        ContextCompat.getColor(activity, R.color.icon_stop)
-                    )
+                    btnSendOrStop.imageTintList = ColorStateList.valueOf(Color.WHITE)
                     btnSendOrStop.setBackgroundResource(R.drawable.bg_circle_stop)
                     btnSendOrStop.contentDescription = "停止生成"
                 }

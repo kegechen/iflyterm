@@ -5963,7 +5963,7 @@ class ConversationListAdapter(
                     }
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setBackgroundResource(R.drawable.bg_bubble_assistant)
+                    setBackgroundResource(R.drawable.bg_card_clickable)
                     setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
                     isClickable = true
                     isFocusable = true
@@ -6341,7 +6341,16 @@ class ConversationListAdapter(
                 b.ivProviderIcon.visibility = View.GONE
                 b.tvProviderSubTag.visibility = View.GONE
             }
-            b.tvTitle.text = rawTitle
+            b.tvTitle.text = UiFormatHelper.cleanDisplayTitle(rawTitle)
+        }
+
+        private fun applyResponsiveRoleBadgeMaxWidth() {
+            val dm = b.root.resources.displayMetrics
+            val screenWidthDp = dm.widthPixels / dm.density
+            val hasCrowdedTopChips = b.tvPinIcon.visibility == View.VISIBLE &&
+                b.tvProviderSubTag.visibility == View.VISIBLE
+            val maxDp = if (screenWidthDp <= 380f || hasCrowdedTopChips) 64f else 88f
+            b.tvRoleBadge.maxWidth = (maxDp * dm.density).toInt()
         }
 
         private fun buildHighlightedSnippet(hit: AgySearchHit, query: String): CharSequence {
@@ -6449,6 +6458,7 @@ class ConversationListAdapter(
             val role = tab.role
             if (tab.hasAgy && role != null) {
                 b.tvRoleBadge.visibility = View.VISIBLE
+                applyResponsiveRoleBadgeMaxWidth()
                 UiFormatHelper.applyRoleBadge(b.tvRoleBadge, role)
                 b.tvRoleBadge.setOnClickListener { onRoleClick() }
             } else {
@@ -6629,6 +6639,7 @@ class ConversationListAdapter(
             val role = conv.role
             if (role != null) {
                 b.tvRoleBadge.visibility = View.VISIBLE
+                applyResponsiveRoleBadgeMaxWidth()
                 UiFormatHelper.applyRoleBadge(b.tvRoleBadge, role)
                 b.tvRoleBadge.setOnClickListener { onRoleClick() }
             } else {

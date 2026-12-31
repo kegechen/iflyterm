@@ -42,6 +42,19 @@ object UiFormatHelper {
     private const val ASTUDIO_VIRTUAL_PID_MIN = 0x7F000000L
     private const val ASTUDIO_VIRTUAL_PID_MAX = 0x7FFFFFFFL
 
+    private val LEADING_CLI_SPINNER_RE = Regex("^[⟳↻⏳🔄⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⠁⠂⠐⠈⠠⠄◐◓◑◒✶✻✽✢]+\\s*")
+
+    /**
+     * Strips static CLI terminal-title spinner prefixes (aligned 1:1 with Web cleanDisplayTitle)
+     * so cards and headers don't display a frozen loading glyph next to real status indicators.
+     */
+    fun cleanDisplayTitle(raw: String?): String {
+        val s = raw.orEmpty().trim()
+        if (s.isEmpty()) return ""
+        val cleaned = s.replaceFirst(LEADING_CLI_SPINNER_RE, "").trim()
+        return cleaned.ifEmpty { s }
+    }
+
     fun isAStudioSession(
         provider: String = "",
         conversationId: String = "",

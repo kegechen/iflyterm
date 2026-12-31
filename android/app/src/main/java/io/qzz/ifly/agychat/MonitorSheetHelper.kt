@@ -681,7 +681,7 @@ object MonitorSheetHelper {
         val dp = context.resources.displayMetrics.density
         return LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundResource(R.drawable.bg_bubble_assistant)
+            setBackgroundResource(R.drawable.bg_card_surface)
             setPadding((14 * dp).toInt(), (12 * dp).toInt(), (14 * dp).toInt(), (12 * dp).toInt())
         }
     }

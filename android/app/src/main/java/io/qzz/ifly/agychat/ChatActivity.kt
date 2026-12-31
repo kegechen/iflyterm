@@ -266,6 +266,7 @@ class ChatActivity : AppCompatActivity() {
     private var activeQuestionKey: String = ""
     private var initialLoadError: String = ""
     private var initialLoadJob: Job? = null
+    private var lastStopClickAtMs: Long = 0L
     private var currentPendingQuestion: AgyPendingQuestion? = null
     private val questionStates = mutableListOf<QuestionDraftState>()
     private var currentAuthPrompt: PendingAuthPrompt? = null
@@ -319,7 +320,7 @@ class ChatActivity : AppCompatActivity() {
         rootConversationId = conversationId
         rootBoundPid = boundPid
         cwd = intent.getStringExtra(EXTRA_CWD).orEmpty()
-        val initTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "终端对话" }
+        val initTitle = UiFormatHelper.cleanDisplayTitle(intent.getStringExtra(EXTRA_TITLE)).ifBlank { "终端对话" }
         pendingInitialSearchQuery = intent.getStringExtra(EXTRA_INITIAL_SEARCH_QUERY).orEmpty().trim()
         pendingJumpSeq = intent.getIntExtra(EXTRA_JUMP_SEQ, -1)
         rootTitle = initTitle
@@ -1892,7 +1893,7 @@ class ChatActivity : AppCompatActivity() {
                 if (warmSession === targetSession) {
                     targetSession.title = display
                     rootTitle = display
-                    binding.tvChatTitle.text = display
+                    binding.tvChatTitle.text = UiFormatHelper.cleanDisplayTitle(display).ifBlank { display }
                 }
             },
             onDismiss = {
@@ -2128,6 +2129,7 @@ class ChatActivity : AppCompatActivity() {
             if (!isSending) {
                 val btnDel = TextView(this).apply {
                     text = "×"
+                    contentDescription = "移除此图片"
                     textSize = 12f
                     gravity = Gravity.CENTER
                     setTextColor(Color.WHITE)
@@ -2401,7 +2403,7 @@ class ChatActivity : AppCompatActivity() {
         activeSessionKind = "main"
         activeSideTitle = ""
         SessionNotifier.setActiveChat(boundHostId, conversationId, boundPid)
-        val displayTitle = newTitle.ifBlank {
+        val displayTitle = UiFormatHelper.cleanDisplayTitle(newTitle).ifBlank {
             if (newConvId.isBlank()) "新对话" else newConvId.substringAfter(':').take(8)
         }
         rootTitle = displayTitle
@@ -3052,8 +3054,9 @@ class ChatActivity : AppCompatActivity() {
                 SessionNotifier.setActiveChat(boundHostId, conversationId, boundPid)
             }
             if (warmSession.title.isNotBlank()) {
-                rootTitle = warmSession.title
-                binding.tvChatTitle.text = warmSession.title
+                val cleanTitle = UiFormatHelper.cleanDisplayTitle(warmSession.title).ifBlank { warmSession.title }
+                rootTitle = cleanTitle
+                binding.tvChatTitle.text = cleanTitle
             }
             if (warmSession.pendingRemoteDraftSync && !warmSession.draftDirty) {
                 warmSession.pendingRemoteDraftSync = false
@@ -3068,7 +3071,7 @@ class ChatActivity : AppCompatActivity() {
             }
         } else {
             if (activeSideTitle.isNotBlank()) {
-                binding.tvChatTitle.text = activeSideTitle
+                binding.tvChatTitle.text = UiFormatHelper.cleanDisplayTitle(activeSideTitle).ifBlank { activeSideTitle }
             }
         }
         runState = warmSession.runState
@@ -4054,7 +4057,7 @@ class ChatActivity : AppCompatActivity() {
         } else {
             activeSessionKind = entry.kind.ifBlank { "subagent" }
             val prefix = if (activeSessionKind == "btw") "/btw" else "子Agent"
-            val baseName = entry.title.ifBlank { entry.conversationId.take(8) }
+            val baseName = UiFormatHelper.cleanDisplayTitle(entry.title).ifBlank { entry.conversationId.take(8) }
             displayTitle = "$prefix · $baseName"
             activeSideTitle = displayTitle
             conversationId = entry.conversationId
@@ -4064,7 +4067,7 @@ class ChatActivity : AppCompatActivity() {
 
         warmSession = nextSession
         updateTeamBadgeUi()
-        binding.tvChatTitle.text = displayTitle
+        binding.tvChatTitle.text = UiFormatHelper.cleanDisplayTitle(displayTitle).ifBlank { displayTitle }
         SessionNotifier.setActiveChat(boundHostId, conversationId, boundPid)
 
         suppressDraftSave = true
@@ -4855,9 +4858,7 @@ class ChatActivity : AppCompatActivity() {
             isStopMode -> {
                 binding.btnSend.isEnabled = true
                 binding.btnSend.setImageResource(R.drawable.ic_stop_square)
-                binding.btnSend.imageTintList = android.content.res.ColorStateList.valueOf(
-                    ContextCompat.getColor(this, R.color.icon_stop)
-                )
+                binding.btnSend.imageTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
                 binding.btnSend.alpha = 1f
                 binding.btnSend.setBackgroundResource(R.drawable.bg_circle_stop)
                 binding.btnSend.contentDescription = "停止生成"
@@ -4894,6 +4895,9 @@ class ChatActivity : AppCompatActivity() {
         val text = binding.etMessage.text.toString().trim()
         val hasImages = pendingImageUris.isNotEmpty()
         if (runState == "running" && text.isEmpty() && !hasImages) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (now - lastStopClickAtMs < 500L) return
+            lastStopClickAtMs = now
             binding.btnSend.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
             sendControl("ctrl_c", "已停止当前任务")
             return
@@ -7049,7 +7053,7 @@ class ChatMessageAdapter(
             if (item.thinking.isNotBlank()) {
                 val open = expandedSet.contains(item.id)
                 b.boxThinking.visibility = View.VISIBLE
-                b.tvThinkingToggle.text = if (open) "深度思考 · 点击收起 ▾" else "深度思考 · 点击展开 ▸"
+                b.tvThinkingToggle.text = if (open) "深度思考 · 点击收起 ▴" else "深度思考 · 点击展开 ▾"
                 b.tvThinkingBody.visibility = if (open) View.VISIBLE else View.GONE
                 b.llThinkingFooter.visibility = if (open) View.VISIBLE else View.GONE
                 if (open) {

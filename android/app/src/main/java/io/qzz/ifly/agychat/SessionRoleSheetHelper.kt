@@ -26,7 +26,7 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
-import com.google.android.material.switchmaterial.SwitchMaterial
+import com.google.android.material.materialswitch.MaterialSwitch
 import io.qzz.ifly.agychat.data.ChatSessionStore
 import io.qzz.ifly.agychat.data.SessionRoleDetail
 import io.qzz.ifly.agychat.data.SessionRolePreset
@@ -483,7 +483,7 @@ object SessionRoleSheetHelper {
             setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
             setPadding(0, (2 * dp).toInt(), 0, 0)
         })
-        val swGuardWrite = SwitchMaterial(activity).apply {
+        val swGuardWrite = MaterialSwitch(activity).apply {
             isChecked = guardWriteEnabled
         }
         guardCard.addView(
