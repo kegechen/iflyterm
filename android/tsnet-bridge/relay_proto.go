@@ -293,6 +293,11 @@ func relayBuildConnectURL(baseURL, purpose string) (string, string, error) {
 		u.Scheme = "wss"
 	case "https":
 		u.Scheme = "wss"
+	case "ws", "http":
+		if !relayAllowLoopbackForTest || !relayIsLoopbackHost(u.Hostname()) {
+			return "", "", fmt.Errorf("中转地址必须使用 wss://（收到 %q）", u.Scheme)
+		}
+		u.Scheme = "ws"
 	default:
 		return "", "", fmt.Errorf("中转地址必须使用 wss://（收到 %q）", u.Scheme)
 	}

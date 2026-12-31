@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/kegechen/iflyterm/p2p"
 	_ "golang.org/x/crypto/x509roots/fallback"
@@ -623,6 +624,84 @@ func relay_signed_auth_post(cAuthBaseURL, cPath, cBodyJSON, cPassport *C.char) *
 	out := performSignedAuthPost(ctx, C.GoString(cAuthBaseURL), C.GoString(cPath), C.GoString(cBodyJSON), C.GoString(cPassport), nil)
 	b, _ := json.Marshal(out)
 	return C.CString(string(b))
+}
+
+//export tsnet_free_string
+func tsnet_free_string(s *C.char) {
+	if s != nil {
+		C.free(unsafe.Pointer(s))
+	}
+}
+
+//export tsnet_web_gateway_post
+func tsnet_web_gateway_post(cGatewayBaseURL, cPath, cBodyJSON, cRelayToken *C.char) *C.char {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	out := performWebGatewayPost(
+		ctx,
+		C.GoString(cGatewayBaseURL),
+		C.GoString(cPath),
+		C.GoString(cBodyJSON),
+		C.GoString(cRelayToken),
+		nil,
+	)
+	b, _ := json.Marshal(out)
+	return C.CString(string(b))
+}
+
+func callBridgeWebPCRequest(req webPCRequest) *C.char {
+	var activeMgr *relayTunnelManager
+	bridgeMu.Lock()
+	if bridgeRelay != nil && matchActiveRelayManager(
+		bridgeStatus.Mode,
+		bridgeStatus.RelayURL,
+		bridgeStatus.NodeID,
+		bridgeStatus.PCFP,
+		bridgeStatus.Epoch,
+		req.RelayURL,
+		req.NodeID,
+		req.PCFP,
+		req.ActiveEpoch,
+	) {
+		activeMgr = bridgeRelay
+	}
+	bridgeMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
+	defer cancel()
+	out := performWebPCRequest(ctx, activeMgr, req, nil)
+	b, _ := json.Marshal(out)
+	return C.CString(string(b))
+}
+
+//export tsnet_web_pc_request
+func tsnet_web_pc_request(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cMethod, cPath, cBodyJSON *C.char, cActiveEpoch C.longlong) *C.char {
+	return callBridgeWebPCRequest(webPCRequest{
+		StateDir:    strings.TrimSpace(C.GoString(cStateDir)),
+		RelayURL:    strings.TrimSpace(C.GoString(cRelayURL)),
+		NodeID:      strings.ToLower(strings.TrimSpace(C.GoString(cNodeID))),
+		PCFP:        strings.ToLower(strings.TrimSpace(C.GoString(cPCFP))),
+		RelayToken:  strings.TrimSpace(C.GoString(cRelayToken)),
+		Method:      strings.TrimSpace(C.GoString(cMethod)),
+		Path:        strings.TrimSpace(C.GoString(cPath)),
+		BodyJSON:    C.GoString(cBodyJSON),
+		ActiveEpoch: int64(cActiveEpoch),
+	})
+}
+
+//export tsnet_web_grant_pc
+func tsnet_web_grant_pc(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cBodyJSON *C.char, cActiveEpoch C.longlong) *C.char {
+	return callBridgeWebPCRequest(webPCRequest{
+		StateDir:    strings.TrimSpace(C.GoString(cStateDir)),
+		RelayURL:    strings.TrimSpace(C.GoString(cRelayURL)),
+		NodeID:      strings.ToLower(strings.TrimSpace(C.GoString(cNodeID))),
+		PCFP:        strings.ToLower(strings.TrimSpace(C.GoString(cPCFP))),
+		RelayToken:  strings.TrimSpace(C.GoString(cRelayToken)),
+		Method:      http.MethodPost,
+		Path:        pcWebSessionPathGrant,
+		BodyJSON:    C.GoString(cBodyJSON),
+		ActiveEpoch: int64(cActiveEpoch),
+	})
 }
 
 //export relay_parse_passport

@@ -969,6 +969,7 @@ func dialRelayDataSocket(parentCtx context.Context, stateDir, relayURL, relayTok
 	ws, resp, err := websocket.Dial(dialCtx, wsURL, opts)
 	dialCancel()
 	if err != nil {
+		tr.CloseIdleConnections()
 		if resp != nil && resp.StatusCode == http.StatusNotFound {
 			return nil, nil, nil, "edge_auth", errors.New("中转服务器拒绝连接（请检查中转地址或通行证状态）")
 		}

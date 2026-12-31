@@ -10,6 +10,10 @@ extern char* relay_sync_directory(const char* stateDir, const char* dirUrl);
 extern char* relay_unbind(const char* relayUrl, const char* relayToken, const char* nodeId);
 extern char* relay_list_bindings(const char* relayUrl, const char* relayToken);
 extern char* relay_signed_auth_post(const char* authBaseUrl, const char* path, const char* bodyJson, const char* passport);
+extern char* tsnet_web_gateway_post(const char* gatewayBaseUrl, const char* path, const char* bodyJson, const char* relayToken);
+extern char* tsnet_web_pc_request(const char* stateDir, const char* relayUrl, const char* nodeId, const char* pcFp, const char* relayToken, const char* method, const char* path, const char* bodyJson, long long activeEpoch);
+extern char* tsnet_web_grant_pc(const char* stateDir, const char* relayUrl, const char* nodeId, const char* pcFp, const char* relayToken, const char* bodyJson, long long activeEpoch);
+extern void tsnet_free_string(char* s);
 extern char* relay_parse_passport(const char* token, const char* stateDir, const char* relayUrl, const char* nodeId);
 extern void relay_cancel_pair(void);
 extern void relay_reset_identity(const char* stateDir);
@@ -216,6 +220,76 @@ Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeSignedAuthPostBytes(
     relStr(env, jBodyJson, bodyJson);
     relStr(env, jPassport, passport);
     return toUtf8BytesAndFree(env, raw, "{\"ok\":false,\"status\":0,\"error\":\"null response\"}");
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeWebGatewayPostBytes(
+    JNIEnv* env, jobject thiz, jstring jGatewayBaseUrl, jstring jPath, jstring jBodyJson, jstring jRelayToken) {
+    const char* gatewayBaseUrl = getStr(env, jGatewayBaseUrl);
+    const char* path = getStr(env, jPath);
+    const char* bodyJson = getStr(env, jBodyJson);
+    const char* relayToken = getStr(env, jRelayToken);
+    char* raw = NULL;
+    if (!(*env)->ExceptionCheck(env)) {
+        raw = tsnet_web_gateway_post(gatewayBaseUrl, path, bodyJson, relayToken);
+    }
+    relStr(env, jGatewayBaseUrl, gatewayBaseUrl);
+    relStr(env, jPath, path);
+    relStr(env, jBodyJson, bodyJson);
+    relStr(env, jRelayToken, relayToken);
+    return toUtf8BytesAndFree(env, raw, "{\"ok\":false,\"status\":0,\"body\":\"\",\"error\":\"null response\"}");
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeWebPCRequestBytes(
+    JNIEnv* env, jobject thiz,
+    jstring jStateDir, jstring jRelayUrl, jstring jNodeId, jstring jPcFp, jstring jRelayToken,
+    jstring jMethod, jstring jPath, jstring jBodyJson, jlong jActiveEpoch) {
+    const char* stateDir = getStr(env, jStateDir);
+    const char* relayUrl = getStr(env, jRelayUrl);
+    const char* nodeId = getStr(env, jNodeId);
+    const char* pcFp = getStr(env, jPcFp);
+    const char* relayToken = getStr(env, jRelayToken);
+    const char* method = getStr(env, jMethod);
+    const char* path = getStr(env, jPath);
+    const char* bodyJson = getStr(env, jBodyJson);
+    char* raw = NULL;
+    if (!(*env)->ExceptionCheck(env)) {
+        raw = tsnet_web_pc_request(stateDir, relayUrl, nodeId, pcFp, relayToken, method, path, bodyJson, (long long)jActiveEpoch);
+    }
+    relStr(env, jStateDir, stateDir);
+    relStr(env, jRelayUrl, relayUrl);
+    relStr(env, jNodeId, nodeId);
+    relStr(env, jPcFp, pcFp);
+    relStr(env, jRelayToken, relayToken);
+    relStr(env, jMethod, method);
+    relStr(env, jPath, path);
+    relStr(env, jBodyJson, bodyJson);
+    return toUtf8BytesAndFree(env, raw, "{\"ok\":false,\"status\":0,\"body\":\"\",\"error\":\"null response\"}");
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeWebGrantPCBytes(
+    JNIEnv* env, jobject thiz,
+    jstring jStateDir, jstring jRelayUrl, jstring jNodeId, jstring jPcFp, jstring jRelayToken,
+    jstring jBodyJson, jlong jActiveEpoch) {
+    const char* stateDir = getStr(env, jStateDir);
+    const char* relayUrl = getStr(env, jRelayUrl);
+    const char* nodeId = getStr(env, jNodeId);
+    const char* pcFp = getStr(env, jPcFp);
+    const char* relayToken = getStr(env, jRelayToken);
+    const char* bodyJson = getStr(env, jBodyJson);
+    char* raw = NULL;
+    if (!(*env)->ExceptionCheck(env)) {
+        raw = tsnet_web_grant_pc(stateDir, relayUrl, nodeId, pcFp, relayToken, bodyJson, (long long)jActiveEpoch);
+    }
+    relStr(env, jStateDir, stateDir);
+    relStr(env, jRelayUrl, relayUrl);
+    relStr(env, jNodeId, nodeId);
+    relStr(env, jPcFp, pcFp);
+    relStr(env, jRelayToken, relayToken);
+    relStr(env, jBodyJson, bodyJson);
+    return toUtf8BytesAndFree(env, raw, "{\"ok\":false,\"status\":0,\"body\":\"\",\"error\":\"null response\"}");
 }
 
 JNIEXPORT jbyteArray JNICALL
