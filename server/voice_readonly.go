@@ -27,9 +27,14 @@ const (
 	voiceFSScanTimeout         = 1500 * time.Millisecond
 	voiceFSScanMaxFileBytes    = 512 * 1024
 	voiceFindFilesMaxResults   = 30
-	voiceGrepMaxResults        = 20
-	voiceGrepMaxOutputBytes    = 6 * 1024
-	voiceBuildColdTimeout      = 2500 * time.Millisecond
+	voiceGrepMaxResults         = 20
+	voiceGrepMaxOutputBytes     = 6 * 1024
+	voiceBuildColdTimeout       = 2500 * time.Millisecond
+	voiceSaveDraftMaxBytes      = 4 * 1024
+	voiceMaxSaveDraftPerTurn    = 1
+	voiceDraftReplaceConfirmTTL = 2 * time.Minute
+	voiceMaxTurnToolOutputBytes = 28 * 1024
+	voiceMaxDraftUndoEntries    = 32
 )
 
 var (
@@ -1978,4 +1983,572 @@ func (vc *voiceConciergeManager) buildFocusStateEvent(focusWTPID uint32) (*voice
 		ev.RunningSubagents, ev.RunningBgTasks, ev.WaitingTimers, ev.HasPendingAuthPrompt,
 		ev.PendingQueueCount, ev.HasDraft, ev.SummaryCN)
 	return ev, sig
+}
+
+// ============================================================================
+// Phase 2: save_to_input_draft (Soft Draft Persistence + Overwrite Gate + SSE)
+// ============================================================================
+
+type voiceSaveToInputDraftArgs struct {
+	TargetSession string `json:"target_session,omitempty"`
+	WTPID         uint32 `json:"wt_pid,omitempty"`
+	Text          string `json:"text"`
+	Mode          string `json:"mode,omitempty"` // "append" (default) | "replace"
+}
+
+type voiceDraftUpdatedEvent struct {
+	WTPID          uint32 `json:"wt_pid"`
+	ConversationID string `json:"conversation_id,omitempty"`
+	Mode           string `json:"mode"` // "append" | "replace"
+	DraftChars     int    `json:"draft_chars"`
+	Preview        string `json:"preview"`
+	UpdatedAtMs    int64  `json:"updated_at_ms"`
+}
+
+type voiceDraftUndoSnapshot struct {
+	WTPID             uint32 `json:"wt_pid"`
+	ConversationID    string `json:"conversation_id,omitempty"`
+	PreviousText      string `json:"previous_text"`
+	PreviousUpdatedAt int64  `json:"previous_updated_at"`
+	ReplacedAtMs      int64  `json:"replaced_at_ms"`
+}
+
+type voicePendingDraftReplace struct {
+	TargetWTPID  uint32
+	TargetConvID string
+	ExpiresAt    time.Time
+}
+
+type voiceSaveDraftResult struct {
+	OutJSON              string
+	Status               string // "draft_saved" | "need_replace_confirm" | "error"
+	TargetWTPID          uint32
+	TargetSpokenName     string
+	ExistingDraftPreview string
+	ErrorMessage         string
+	DraftEvent           *voiceDraftUpdatedEvent
+	CountedAction        bool // true when save_to_input_draft completed a valid call (saved or need_replace_confirm)
+}
+
+type voiceTurnActionState struct {
+	proposesUsed   int
+	saveDraftsUsed int
+}
+
+var (
+	voiceDraftOverwriteNegatedPhrases = []string{
+		"不要覆盖", "别覆盖", "不用覆盖", "不覆盖", "勿覆盖",
+		"不要替换", "别替换", "不用替换", "不替换",
+		"不要重写", "别重写", "不用重写", "不重写",
+		"不要换掉", "别换掉", "不用换掉", "不换掉",
+		"不要重新写", "别重新写", "不用重新写", "不重新写",
+		"don't replace", "do not replace", "dont replace", "not replace",
+		"don't overwrite", "do not overwrite",
+	}
+	voiceDraftOverwriteExplicitPhrases = []string{
+		"覆盖", "替换", "重写", "换掉", "重新写", "全部改写", "整段替换",
+		"overwrite", "replace",
+	}
+	voiceDraftReplaceNegateGuards = []string{
+		"不要", "别", "不用", "不行", "不对", "不能", "算了", "取消", "不覆盖", "不替换", "先不", "暂不",
+		"追加", "拼在后面", "接在后面", "加在后面", "保留原", "留着原",
+		"吗", "呢", "?", "？", "么", "是不是", "要不要", "能不能", "可不可以",
+		"cancel", "no", "not", "append",
+	}
+	voiceDraftReplaceAffirmTokens = []string{
+		"覆盖", "覆盖吧", "覆盖掉", "直接覆盖", "确认覆盖", "就覆盖",
+		"替换", "替换吧", "替换掉", "直接替换", "确认替换",
+		"重写", "重写吧", "重新写", "换掉", "换掉吧",
+		"确认", "确定", "可以", "可以的", "好的", "好", "好吧", "行", "行吧", "嗯", "嗯好", "对", "是的", "没问题", "同意", "ok", "yes",
+	}
+)
+
+// hasExplicitVoiceDraftOverwriteIntent checks the user's raw utterance for explicit overwrite intent,
+// rejecting negated phrases ("不要覆盖"/"别替换") and questions ("要覆盖吗？").
+func hasExplicitVoiceDraftOverwriteIntent(userText string) bool {
+	raw := strings.TrimSpace(userText)
+	if raw == "" {
+		return false
+	}
+	low := strings.ToLower(raw)
+	for _, neg := range voiceDraftOverwriteNegatedPhrases {
+		if strings.Contains(low, neg) {
+			return false
+		}
+	}
+	if strings.ContainsAny(raw, "?？") || strings.Contains(raw, "覆盖吗") || strings.Contains(raw, "替换吗") || strings.Contains(raw, "重写吗") {
+		return false
+	}
+	for _, kw := range voiceDraftOverwriteExplicitPhrases {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// isVoiceDraftReplaceConfirm checks whether the user's current utterance explicitly confirms
+// a pending overwrite confirmation from the prior turn.
+func isVoiceDraftReplaceConfirm(userText string) bool {
+	raw := strings.TrimSpace(userText)
+	if raw == "" || utf8.RuneCountInString(raw) > 32 {
+		return false
+	}
+	if hasExplicitVoiceDraftOverwriteIntent(raw) {
+		return true
+	}
+	low := strings.ToLower(raw)
+	for _, guard := range voiceDraftReplaceNegateGuards {
+		if strings.Contains(low, guard) {
+			return false
+		}
+	}
+	norm := strings.NewReplacer(
+		" ", "", "\t", "", "\n", "", "\r", "",
+		"，", "", "。", "", "！", "", "!", "", "、", "", "：", "", ":", "", "；", "", ";", "", ",", "", ".", "",
+	).Replace(low)
+	if norm == "" {
+		return false
+	}
+	for _, tok := range voiceDraftReplaceAffirmTokens {
+		if norm == tok {
+			return true
+		}
+	}
+	return false
+}
+
+func (vc *voiceConciergeManager) clearPendingDraftReplaceIfNotConfirm(sid, userText string) {
+	if vc == nil || sid == "" {
+		return
+	}
+	if isVoiceDraftReplaceConfirm(userText) {
+		return
+	}
+	vc.mu.Lock()
+	if s, ok := vc.sessions[sid]; ok && s != nil && s.PendingDraftReplace != nil {
+		s.PendingDraftReplace = nil
+	}
+	vc.mu.Unlock()
+}
+
+func (vc *voiceConciergeManager) hasActivePendingDraftReplace(sid string) bool {
+	if vc == nil || sid == "" {
+		return false
+	}
+	now := vc.now()
+	vc.mu.Lock()
+	defer vc.mu.Unlock()
+	s, ok := vc.sessions[sid]
+	if !ok || s == nil || s.PendingDraftReplace == nil {
+		return false
+	}
+	if now.After(s.PendingDraftReplace.ExpiresAt) {
+		s.PendingDraftReplace = nil
+		return false
+	}
+	return true
+}
+
+func (vc *voiceConciergeManager) getLastDraftUndoSnapshot(convID string, wtPID uint32) (voiceDraftUndoSnapshot, bool) {
+	if vc == nil {
+		return voiceDraftUndoSnapshot{}, false
+	}
+	key := queueSessionKey(convID, wtPID)
+	if key == "" {
+		return voiceDraftUndoSnapshot{}, false
+	}
+	vc.mu.Lock()
+	defer vc.mu.Unlock()
+	snap, ok := vc.draftUndoByKey[key]
+	if !ok && wtPID > 0 {
+		snap, ok = vc.draftUndoByKey[queueSessionKey("", wtPID)]
+	}
+	return snap, ok
+}
+
+func (vc *voiceConciergeManager) recordDraftUndoSnapshot(convID string, wtPID uint32, prev ServerSessionDraft) {
+	if vc == nil || strings.TrimSpace(prev.Text) == "" {
+		return
+	}
+	key := queueSessionKey(convID, wtPID)
+	if key == "" {
+		return
+	}
+	nowMs := vc.now().UnixMilli()
+	vc.mu.Lock()
+	if vc.draftUndoByKey == nil {
+		vc.draftUndoByKey = make(map[string]voiceDraftUndoSnapshot)
+	}
+	vc.draftUndoByKey[key] = voiceDraftUndoSnapshot{
+		WTPID:             wtPID,
+		ConversationID:    strings.TrimSpace(convID),
+		PreviousText:      prev.Text,
+		PreviousUpdatedAt: prev.UpdatedAt,
+		ReplacedAtMs:      nowMs,
+	}
+	if len(vc.draftUndoByKey) > voiceMaxDraftUndoEntries {
+		var oldestKey string
+		var oldestAt int64
+		for k, v := range vc.draftUndoByKey {
+			if k == key {
+				continue
+			}
+			if oldestKey == "" || v.ReplacedAtMs < oldestAt {
+				oldestKey = k
+				oldestAt = v.ReplacedAtMs
+			}
+		}
+		if oldestKey != "" {
+			delete(vc.draftUndoByKey, oldestKey)
+		}
+	}
+	vc.mu.Unlock()
+}
+
+func (vc *voiceConciergeManager) emitDraftUpdatedEvent(sid string, ev voiceDraftUpdatedEvent) {
+	if vc == nil {
+		return
+	}
+	vc.mu.Lock()
+	var targets []chan voiceDraftUpdatedEvent
+	if sid != "" {
+		if s, ok := vc.sessions[sid]; ok && s != nil && s.draftEventsCh != nil {
+			targets = append(targets, s.draftEventsCh)
+		}
+	}
+	// Also deliver to any other active SSE listener focused on the same wt_pid.
+	for id, s := range vc.sessions {
+		if id == sid || s == nil || s.draftEventsCh == nil {
+			continue
+		}
+		if ev.WTPID != 0 && s.TargetWTPID == ev.WTPID {
+			targets = append(targets, s.draftEventsCh)
+		}
+	}
+	vc.mu.Unlock()
+	for _, ch := range targets {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+}
+
+func (vc *voiceConciergeManager) setInputDraft(convID string, wtPID uint32, text string) (ServerSessionDraft, error) {
+	if vc == nil {
+		return ServerSessionDraft{}, errors.New("语音服务不可用")
+	}
+	if vc.setInputDraftFn != nil {
+		return vc.setInputDraftFn(convID, wtPID, text)
+	}
+	if vc.mgr == nil || vc.mgr.drafts == nil {
+		return ServerSessionDraft{}, errors.New("草稿存储服务不可用")
+	}
+	d, changed, err := vc.mgr.drafts.Set(convID, wtPID, text)
+	if err != nil {
+		return ServerSessionDraft{}, err
+	}
+	if changed {
+		vc.mgr.notify()
+	}
+	return d, nil
+}
+
+// resolveExactLiveDraftTarget strictly resolves target_session / wt_pid / focusWTPID against
+// fresh live tabs WITHOUT step-5 fuzzy title/directory substring matching, and verifies liveness.
+func (vc *voiceConciergeManager) resolveExactLiveDraftTarget(
+	ctx context.Context,
+	wtPID uint32,
+	targetSession string,
+) (AgyTabSummary, string) {
+	meta := voiceTurnMetaFromContext(ctx)
+	tabs := vc.listActiveTabsFresh()
+	if len(tabs) == 0 {
+		return AgyTabSummary{}, "当前没有存活的活跃会话，未写入草稿"
+	}
+
+	var tab AgyTabSummary
+	var found bool
+	if strings.TrimSpace(targetSession) != "" {
+		var errMsg string
+		tab, found, errMsg = resolveVoiceTargetSessionExact(tabs, targetSession)
+		if errMsg != "" {
+			return AgyTabSummary{}, errMsg
+		}
+	} else {
+		pidToUse := wtPID
+		if pidToUse == 0 {
+			pidToUse = meta.FocusWTPID
+		}
+		if pidToUse == 0 {
+			return AgyTabSummary{}, "缺少目标会话标识，请指定当前焦点会话或精确的 wt_pid/别名/短码"
+		}
+		for _, t := range tabs {
+			if t.WTPID == pidToUse {
+				tab = t
+				found = true
+				break
+			}
+		}
+	}
+	if !found {
+		return AgyTabSummary{}, "目标会话未找到或已关闭，未写入草稿"
+	}
+	// Production liveness verification (skipped only when listTabsFn test seam is injected).
+	if vc.listTabsFn == nil && tab.WTPID > 0 && !isProcessAlive(tab.WTPID) {
+		return AgyTabSummary{}, fmt.Sprintf("目标会话 wt_pid=%d 已退出，未写入草稿", tab.WTPID)
+	}
+	return tab, ""
+}
+
+// clearPendingDispatchesForDraftWrite removes all unconsumed pending dispatches for this voice
+// session so saying "可以/好的" after saving a draft can never trigger a stale dispatch.
+func (vc *voiceConciergeManager) clearPendingDispatchesForDraftWrite(sid string) {
+	if vc == nil || sid == "" {
+		return
+	}
+	now := vc.now()
+	vc.mu.Lock()
+	for k, d := range vc.dispatches {
+		if d != nil && d.VoiceSessionID == sid && !d.Consumed {
+			d.Consumed = true
+			delete(vc.dispatches, k)
+		}
+	}
+	if s, ok := vc.sessions[sid]; ok && s != nil {
+		s.LastDispatchResolvedAt = now
+		s.UpdatedAt = now
+	}
+	vc.mu.Unlock()
+}
+
+// executeSaveToInputDraft is the single authoritative implementation shared by BOTH
+// the `save_to_input_draft` LLM tool and `voice-bridge reply` `save_draft_*` fields.
+// Strictly preserves lock order: never holds vc.mu across listActiveTabsFresh / agyDraftStore / notify.
+func (vc *voiceConciergeManager) executeSaveToInputDraft(
+	ctx context.Context,
+	voiceSessionID string,
+	args voiceSaveToInputDraftArgs,
+) voiceSaveDraftResult {
+	fail := func(msg string) voiceSaveDraftResult {
+		return voiceSaveDraftResult{
+			OutJSON:      marshalToolJSON(map[string]any{"ok": false, "status": "error", "error": msg}),
+			Status:       "error",
+			ErrorMessage: msg,
+		}
+	}
+
+	rawText := strings.TrimSpace(args.Text)
+	if rawText == "" {
+		return fail("草稿内容不能为空，已拒绝清空或写入空草稿")
+	}
+	if containsForbiddenVoiceResetCommand(rawText) {
+		return fail("安全策略禁止将重置类指令（/clear、/reset、/new）写入草稿箱")
+	}
+	if len(rawText) > voiceSaveDraftMaxBytes {
+		return fail(fmt.Sprintf("草稿内容超过 %d KB 上限，请精简后再保存", voiceSaveDraftMaxBytes/1024))
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(args.Mode))
+	if mode == "" {
+		mode = "append"
+	}
+	if mode != "append" && mode != "replace" {
+		return fail("mode 仅支持 append 或 replace")
+	}
+
+	tab, errMsg := vc.resolveExactLiveDraftTarget(ctx, args.WTPID, args.TargetSession)
+	if errMsg != "" {
+		return fail(errMsg)
+	}
+
+	// Read existing draft purely from RAM (zero disk write, outside vc.mu).
+	existingDraft := vc.getInputDraftReadOnly(tab.ConversationID, tab.WTPID)
+	existingText := strings.TrimSpace(existingDraft.Text)
+
+	// Always clear stale pendingDispatch when the user enters draft-saving flow so a follow-up
+	// "可以/好的" never accidentally fires an outdated propose_dispatch_to_agent.
+	vc.clearPendingDispatchesForDraftWrite(voiceSessionID)
+
+	meta := voiceTurnMetaFromContext(ctx)
+	finalText := rawText
+	effectiveMode := mode
+	undoSaved := false
+
+	if existingText != "" {
+		if mode == "append" {
+			finalText = existingText + "\n\n" + rawText
+			if len(finalText) > maxDraftTextBytes {
+				return fail(fmt.Sprintf("追加后草稿总长超过 %d KB 上限，请先整理精简", maxDraftTextBytes/1024))
+			}
+		} else {
+			// Deterministic server-side overwrite gate: NEVER blindly trust LLM's mode="replace".
+			allowReplace := hasExplicitVoiceDraftOverwriteIntent(meta.UserText)
+			if !allowReplace && voiceSessionID != "" {
+				now := vc.now()
+				vc.mu.Lock()
+				if s, ok := vc.sessions[voiceSessionID]; ok && s != nil && s.PendingDraftReplace != nil {
+					p := s.PendingDraftReplace
+					if !now.After(p.ExpiresAt) && p.TargetWTPID == tab.WTPID && p.TargetConvID == tab.ConversationID &&
+						isVoiceDraftReplaceConfirm(meta.UserText) {
+						allowReplace = true
+					}
+				}
+				vc.mu.Unlock()
+			}
+			if !allowReplace {
+				// Record pending replace confirmation for this exact target & session (2m TTL).
+				if voiceSessionID != "" {
+					now := vc.now()
+					vc.mu.Lock()
+					s, ok := vc.sessions[voiceSessionID]
+					if !ok {
+						if len(vc.sessions) >= voiceMaxSessions {
+							vc.evictOldestSessionLocked()
+						}
+						s = &voiceSession{ID: voiceSessionID, TargetWTPID: tab.WTPID}
+						vc.sessions[voiceSessionID] = s
+					}
+					s.PendingDraftReplace = &voicePendingDraftReplace{
+						TargetWTPID:  tab.WTPID,
+						TargetConvID: tab.ConversationID,
+						ExpiresAt:    now.Add(voiceDraftReplaceConfirmTTL),
+					}
+					s.UpdatedAt = now
+					vc.mu.Unlock()
+				}
+				existingPreview := truncateRunes(scrubVoiceToolOutput(cleanSpokenText(existingText)), 120)
+				outJSON := marshalToolJSON(map[string]any{
+					"ok":                     false,
+					"status":                 "need_replace_confirm",
+					"wt_pid":                 tab.WTPID,
+					"conversation_id":        tab.ConversationID,
+					"existing_draft_chars":   utf8.RuneCountInString(existingText),
+					"existing_draft_preview": existingPreview,
+					"instruction":            "目标会话已有非空草稿，服务端拒绝未经用户明确确认直接覆盖。请先简短口语告知现有草稿内容摘要，询问用户是要追加在后面还是直接覆盖，绝不要问要发吗。",
+				})
+				return voiceSaveDraftResult{
+					OutJSON:              outJSON,
+					Status:               "need_replace_confirm",
+					TargetWTPID:          tab.WTPID,
+					TargetSpokenName:     voiceTabSpokenName(tab),
+					ExistingDraftPreview: existingPreview,
+					CountedAction:        true,
+				}
+			}
+			// Overwrite authorized: keep 1 in-memory undo snapshot before replacing.
+			vc.recordDraftUndoSnapshot(tab.ConversationID, tab.WTPID, existingDraft)
+			undoSaved = true
+		}
+	}
+
+	savedDraft, err := vc.setInputDraft(tab.ConversationID, tab.WTPID, finalText)
+	if err != nil {
+		return fail("写入草稿失败: " + scrubVoiceToolOutput(err.Error()))
+	}
+
+	// Clear any pending replace confirmation and record in-call memory under vc.mu.
+	if voiceSessionID != "" {
+		now := vc.now()
+		vc.mu.Lock()
+		s, ok := vc.sessions[voiceSessionID]
+		if !ok {
+			if len(vc.sessions) >= voiceMaxSessions {
+				vc.evictOldestSessionLocked()
+			}
+			s = &voiceSession{ID: voiceSessionID, TargetWTPID: tab.WTPID}
+			vc.sessions[voiceSessionID] = s
+		}
+		s.PendingDraftReplace = nil
+		s.LastDispatchResolvedAt = now
+		reason := "已追加存入输入框草稿"
+		if effectiveMode == "replace" {
+			reason = "已覆盖存入输入框草稿"
+		}
+		vc.recordInCallRequirementLocked(s, "", "draft_saved", truncateRunes(rawText, 80), rawText, reason)
+		vc.mu.Unlock()
+	}
+
+	vc.invalidateFocusSnapshot(tab.WTPID)
+
+	preview := truncateRunes(scrubVoiceToolOutput(cleanSpokenText(savedDraft.Text)), 120)
+	draftChars := utf8.RuneCountInString(strings.TrimSpace(savedDraft.Text))
+	ev := &voiceDraftUpdatedEvent{
+		WTPID:          tab.WTPID,
+		ConversationID: tab.ConversationID,
+		Mode:           effectiveMode,
+		DraftChars:     draftChars,
+		Preview:        preview,
+		UpdatedAtMs:    savedDraft.UpdatedAt,
+	}
+	vc.emitDraftUpdatedEvent(voiceSessionID, *ev)
+
+	outJSON := marshalToolJSON(map[string]any{
+		"ok":              true,
+		"status":          "draft_saved",
+		"wt_pid":          tab.WTPID,
+		"conversation_id": tab.ConversationID,
+		"mode":            effectiveMode,
+		"draft_chars":     draftChars,
+		"preview":         preview,
+		"undo_available":  undoSaved,
+		"instruction":     "已成功存入输入框草稿箱。请简短口语回复「已经帮你存进输入框草稿了，随时可以接着改或让我发」，绝不要反问「要发吗」或「确认发送吗」。",
+	})
+	return voiceSaveDraftResult{
+		OutJSON:          outJSON,
+		Status:           "draft_saved",
+		TargetWTPID:      tab.WTPID,
+		TargetSpokenName: voiceTabSpokenName(tab),
+		DraftEvent:       ev,
+		CountedAction:    true,
+	}
+}
+
+// applyTurnToolOutputBudget enforces the per-turn 28KB cumulative tool output ceiling.
+// When remaining budget is exhausted, it deterministically truncates the tail on a valid UTF-8
+// boundary and appends a clear hint instructing the model to summarize for the user.
+func applyTurnToolOutputBudget(outJSON string, usedBytes *int, limitBytes int) string {
+	if usedBytes == nil || limitBytes <= 0 {
+		return outJSON
+	}
+	rem := limitBytes - *usedBytes
+	if rem <= 0 {
+		return marshalToolJSON(map[string]any{
+			"truncated":       true,
+			"budget_exceeded": true,
+			"hint":            "本轮工具返回累计已达 28KB 上限，请直接基于已获取信息做简短口语总结，勿继续调工具。",
+		})
+	}
+	if len(outJSON) <= rem {
+		*usedBytes += len(outJSON)
+		return outJSON
+	}
+	const overheadReserve = 240
+	keepBytes := rem - overheadReserve
+	if keepBytes < 0 {
+		keepBytes = 0
+	}
+	if keepBytes > len(outJSON) {
+		keepBytes = len(outJSON)
+	}
+	build := func(n int) string {
+		partial := ""
+		if n > 0 {
+			partial = string(trimIncompleteTrailingUTF8([]byte(outJSON[:n])))
+		}
+		return marshalToolJSON(map[string]any{
+			"truncated":       true,
+			"budget_exceeded": true,
+			"partial_output":  partial,
+			"hint":            "本轮工具返回累计已达 28KB 上限，尾部内容已截断，请先基于当前信息做简短口语总结。",
+		})
+	}
+	res := build(keepBytes)
+	for len(res) > rem && keepBytes > 0 {
+		keepBytes /= 2
+		res = build(keepBytes)
+	}
+	*usedBytes = limitBytes
+	return res
 }

@@ -240,6 +240,64 @@ func resolveVoiceTargetSessionByName(tabs []AgyTabSummary, rawQuery string) (Agy
 	return AgyTabSummary{}, false, fmt.Sprintf("未在当前活跃会话中找到「%s」（当前活跃会话：%s），未向当前主会话发送，请确认目标会话名称", q, formatVoiceActiveSessionChoices(tabs))
 }
 
+// resolveVoiceTargetSessionExact strictly matches ONLY exact wt_pid, exact short_code (or >=4-char
+// conversation_id prefix), or exact Alias/MentionLabel. It intentionally omits fuzzy title/project/role
+// substring matching so draft writes (save_to_input_draft) can never land in the wrong session.
+func resolveVoiceTargetSessionExact(tabs []AgyTabSummary, rawQuery string) (AgyTabSummary, bool, string) {
+	q := strings.TrimSpace(rawQuery)
+	if q == "" {
+		return AgyTabSummary{}, false, ""
+	}
+	norm := normalizeVoiceSessionQueryToken(q)
+	if norm == "" {
+		return AgyTabSummary{}, false, fmt.Sprintf("无法识别精确目标会话「%s」，请提供准确的别名、短码或 wt_pid", q)
+	}
+
+	// 1. Exact numeric wt_pid match.
+	if pidVal, err := strconv.ParseUint(norm, 10, 32); err == nil && pidVal > 0 {
+		for _, t := range tabs {
+			if t.WTPID == uint32(pidVal) {
+				return t, true, ""
+			}
+		}
+		return AgyTabSummary{}, false, fmt.Sprintf("未找到 wt_pid=%d 的存活活跃会话，未写入草稿", pidVal)
+	}
+
+	// 2. Exact short_code / conversation_id prefix (>=4 chars).
+	var shortMatches []AgyTabSummary
+	for _, t := range tabs {
+		sc := strings.ToLower(strings.TrimSpace(voiceShortCode(t.ConversationID, t.WTPID)))
+		cid := strings.ToLower(strings.TrimSpace(t.ConversationID))
+		if (sc != "" && sc == norm) || (len(norm) >= 4 && cid != "" && strings.HasPrefix(cid, norm)) {
+			shortMatches = append(shortMatches, t)
+		}
+	}
+	if len(shortMatches) == 1 {
+		return shortMatches[0], true, ""
+	}
+	if len(shortMatches) > 1 {
+		return AgyTabSummary{}, false, fmt.Sprintf("短码「%s」匹配到多个活跃会话：%s，请明确指定完整短码或 wt_pid", q, formatVoiceActiveSessionChoices(shortMatches))
+	}
+
+	// 3. Exact Alias or MentionLabel match (case-insensitive, '@' stripped).
+	var aliasMatches []AgyTabSummary
+	for _, t := range tabs {
+		a := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(t.Alias, "@")))
+		m := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(t.MentionLabel, "@")))
+		if (a != "" && a == norm) || (m != "" && m == norm) {
+			aliasMatches = append(aliasMatches, t)
+		}
+	}
+	if len(aliasMatches) == 1 {
+		return aliasMatches[0], true, ""
+	}
+	if len(aliasMatches) > 1 {
+		return AgyTabSummary{}, false, fmt.Sprintf("别名「%s」匹配到多个活跃会话：%s，请说明具体短码", q, formatVoiceActiveSessionChoices(aliasMatches))
+	}
+
+	return AgyTabSummary{}, false, fmt.Sprintf("未精确匹配到活跃会话「%s」（写草稿仅支持当前焦点会话、精确 wt_pid、精确短码或精确别名，禁止模糊标题匹配；当前活跃会话：%s）", q, formatVoiceActiveSessionChoices(tabs))
+}
+
 var (
 	reVoiceUtteranceDirectedVerb  = regexp.MustCompile(`(?:帮我)?(?:发消息给|传话给|带话给|派发给|发给|转给|派给)\s*@?`)
 	reVoiceUtteranceAtMention     = regexp.MustCompile(`(?:^|[\s,，。；;：:（(「])@([^\s,，。；;：:！!？?、)）」]{1,24})`)

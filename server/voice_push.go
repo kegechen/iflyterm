@@ -159,6 +159,7 @@ func (vc *voiceConciergeManager) handleVoiceEvents(w http.ResponseWriter, r *htt
 	// Reject unknown/expired voice sessions with 404 (aligned with /api/voice/session/identity)
 	// so invalid or stale reconnects can never evict active calls or resurrect closed sessions.
 	stopCh := make(chan struct{})
+	draftEventsCh := make(chan voiceDraftUpdatedEvent, 8)
 	var prevStop chan struct{}
 	needSeed := false
 	vc.mu.Lock()
@@ -172,6 +173,7 @@ func (vc *voiceConciergeManager) handleVoiceEvents(w http.ResponseWriter, r *htt
 	s.TargetWTPID = focusPID
 	prevStop = s.eventsStopCh
 	s.eventsStopCh = stopCh
+	s.draftEventsCh = draftEventsCh
 	needSeed = !s.WatermarkSeeded || s.WatermarkWTPID != focusPID
 	s.UpdatedAt = vc.now()
 	vc.mu.Unlock()
@@ -185,8 +187,13 @@ func (vc *voiceConciergeManager) handleVoiceEvents(w http.ResponseWriter, r *htt
 
 	defer func() {
 		vc.mu.Lock()
-		if cur, ok := vc.sessions[sid]; ok && cur.eventsStopCh == stopCh {
-			cur.eventsStopCh = nil
+		if cur, ok := vc.sessions[sid]; ok {
+			if cur.eventsStopCh == stopCh {
+				cur.eventsStopCh = nil
+			}
+			if cur.draftEventsCh == draftEventsCh {
+				cur.draftEventsCh = nil
+			}
 		}
 		vc.mu.Unlock()
 	}()
@@ -362,6 +369,13 @@ func (vc *voiceConciergeManager) handleVoiceEvents(w http.ResponseWriter, r *htt
 		select {
 		case <-watchCtx.Done():
 			return
+		case dev := <-draftEventsCh:
+			if !sw.writeEvent("draft_updated", dev) {
+				return
+			}
+			if !pushFocusState(false) {
+				return
+			}
 		case <-focusFlushCh:
 			focusFlushTimer = nil
 			focusFlushCh = nil
