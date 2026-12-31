@@ -45,3 +45,11 @@ func startDetachedHiddenCmd(build func(flags uint32) *exec.Cmd) (*exec.Cmd, erro
 	}
 	return cmd, nil
 }
+
+func startDetachedDaemonProcess(build func() *exec.Cmd) (*exec.Cmd, error) {
+	return startDetachedHiddenCmd(func(flags uint32) *exec.Cmd {
+		c := build()
+		configureDetachedDaemonCmdWithFlags(c, flags)
+		return c
+	})
+}

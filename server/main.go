@@ -475,19 +475,21 @@ func runWebDaemon(args []string) int {
 			return 1
 		}
 		subArgs := append([]string{"web"}, args[1:]...)
-		cmd := exec.Command(exe, subArgs...)
-		configureDetachedDaemonCmd(cmd)
-		logFile, err := os.OpenFile(filepath.Join(stateRootDir(), "web.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
-		if err == nil {
-			cmd.Stdout = logFile
-			cmd.Stderr = logFile
-		}
-		if err := cmd.Start(); err != nil {
-			fmt.Fprintf(os.Stderr, "后台启动失败: %v\n", err)
-			return 1
-		}
+		logFile, _ := os.OpenFile(filepath.Join(stateRootDir(), "web.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+		cmd, err := startDetachedDaemonProcess(func() *exec.Cmd {
+			c := exec.Command(exe, subArgs...)
+			if logFile != nil {
+				c.Stdout = logFile
+				c.Stderr = logFile
+			}
+			return c
+		})
 		if logFile != nil {
 			_ = logFile.Close()
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "后台启动失败: %v\n", err)
+			return 1
 		}
 		// Wait briefly for web.json to appear.
 		for i := 0; i < 30; i++ {

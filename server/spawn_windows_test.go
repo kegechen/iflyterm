@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -173,4 +174,37 @@ func TestHandleOpenSessionInDesktopTerminal(t *testing.T) {
 			t.Fatalf("unexpected response: %+v", resp)
 		}
 	})
+}
+
+func TestConPTYJobObjectAllowsBreakaway(t *testing.T) {
+	job, err := createConPTYJobObject()
+	if err != nil {
+		t.Fatalf("createConPTYJobObject: %v", err)
+	}
+	defer windows.CloseHandle(job)
+
+	var got windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	var retLen uint32
+	if err := windows.QueryInformationJobObject(
+		job,
+		windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&got)),
+		uint32(unsafe.Sizeof(got)),
+		&retLen,
+	); err != nil {
+		t.Fatalf("QueryInformationJobObject: %v", err)
+	}
+	flags := got.BasicLimitInformation.LimitFlags
+	if flags&windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE == 0 {
+		t.Fatalf("expected JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE to be set, got flags=0x%x", flags)
+	}
+	if flags&windows.JOB_OBJECT_LIMIT_BREAKAWAY_OK == 0 {
+		t.Fatalf("expected JOB_OBJECT_LIMIT_BREAKAWAY_OK to be set, got flags=0x%x", flags)
+	}
+	if flags&windows.JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK != 0 {
+		t.Fatalf("expected JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK to remain unset, got flags=0x%x", flags)
+	}
+	if retLen != uint32(unsafe.Sizeof(got)) {
+		t.Fatalf("unexpected QueryInformationJobObject retLen=%d, want %d", retLen, unsafe.Sizeof(got))
+	}
 }

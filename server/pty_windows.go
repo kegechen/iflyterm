@@ -169,17 +169,11 @@ func startConPTY(cmdline string, cwd string, cols, rows uint16) (*conPTY, error)
 		return fail(fmt.Errorf("CreateProcess(%s): %w", cmdline, err))
 	}
 
-	job, jerr := windows.CreateJobObject(nil, nil)
+	job, jerr := createConPTYJobObject()
 	if jerr == nil {
-		var limit windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
-		limit.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-		if _, serr := windows.SetInformationJobObject(
-			job,
-			windows.JobObjectExtendedLimitInformation,
-			uintptr(unsafe.Pointer(&limit)),
-			uint32(unsafe.Sizeof(limit)),
-		); serr == nil {
-			_ = windows.AssignProcessToJobObject(job, pi.Process)
+		if aerr := windows.AssignProcessToJobObject(job, pi.Process); aerr != nil {
+			_ = windows.CloseHandle(job)
+			job = 0
 		}
 	}
 
@@ -204,6 +198,31 @@ func startConPTY(cmdline string, cwd string, cols, rows uint16) (*conPTY, error)
 		cols:    cols,
 		rows:    rows,
 	}, nil
+}
+
+// conPTYJobLimitFlags terminates ordinary terminal descendants (pwsh, agy, node, etc.) when the
+// terminal closes while still allowing detached background daemons and headless sessions launched
+// with CREATE_BREAKAWAY_FROM_JOB (startDetachedHiddenCmd) to escape the tab's Job Object so closing
+// one terminal tab can never cascade-kill unrelated background sessions.
+const conPTYJobLimitFlags = uint32(windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | windows.JOB_OBJECT_LIMIT_BREAKAWAY_OK)
+
+func createConPTYJobObject() (windows.Handle, error) {
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return 0, err
+	}
+	var limit windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	limit.BasicLimitInformation.LimitFlags = conPTYJobLimitFlags
+	if _, err := windows.SetInformationJobObject(
+		job,
+		windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&limit)),
+		uint32(unsafe.Sizeof(limit)),
+	); err != nil {
+		_ = windows.CloseHandle(job)
+		return 0, err
+	}
+	return job, nil
 }
 
 func (p *conPTY) Read(buf []byte) (int, error) {

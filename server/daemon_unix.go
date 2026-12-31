@@ -16,3 +16,12 @@ func configureDetachedDaemonCmd(cmd *exec.Cmd) {
 		Setsid: true,
 	}
 }
+
+func startDetachedDaemonProcess(build func() *exec.Cmd) (*exec.Cmd, error) {
+	cmd := build()
+	configureDetachedDaemonCmd(cmd)
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return cmd, nil
+}
