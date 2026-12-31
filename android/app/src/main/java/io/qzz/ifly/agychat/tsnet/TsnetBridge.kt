@@ -132,6 +132,24 @@ data class RelayDirectorySyncResult(
     val error: String = ""
 )
 
+data class WebGatewayPostResult(
+    val ok: Boolean,
+    val status: Int = 0,
+    val body: String = "",
+    val code: String = "",
+    val error: String = ""
+)
+
+data class WebPCRequestResult(
+    val ok: Boolean,
+    val status: Int = 0,
+    val body: String = "",
+    val code: String = "",
+    val error: String = "",
+    val reusedActive: Boolean = false,
+    val transport: String = ""
+)
+
 object TsnetBridge {
     @Volatile
     var loaded: Boolean = false
@@ -191,6 +209,27 @@ object TsnetBridge {
     external fun nativeRelayUnbindBytes(relayUrl: String, relayToken: String, nodeId: String): ByteArray
     external fun nativeRelayListBindingsBytes(relayUrl: String, relayToken: String): ByteArray
     external fun nativeSignedAuthPostBytes(authBaseUrl: String, path: String, bodyJson: String, passport: String): ByteArray
+    external fun nativeWebGatewayPostBytes(gatewayBaseUrl: String, path: String, bodyJson: String, relayToken: String): ByteArray
+    external fun nativeWebPCRequestBytes(
+        stateDir: String,
+        relayUrl: String,
+        nodeId: String,
+        pcFp: String,
+        relayToken: String,
+        method: String,
+        path: String,
+        bodyJson: String,
+        activeEpoch: Long
+    ): ByteArray
+    external fun nativeWebGrantPCBytes(
+        stateDir: String,
+        relayUrl: String,
+        nodeId: String,
+        pcFp: String,
+        relayToken: String,
+        bodyJson: String,
+        activeEpoch: Long
+    ): ByteArray
     external fun nativeParsePassportBytes(token: String, stateDir: String, relayUrl: String, nodeId: String): ByteArray
 
     external fun nativeCancelPair()
@@ -339,6 +378,96 @@ object TsnetBridge {
                 error = obj.optString("error", "")
             )
         }.getOrElse { SignedAuthPostResult(ok = false, error = it.message ?: "signed auth post exception") }
+    }
+
+    fun webGatewayPost(
+        gatewayBaseUrl: String,
+        path: String,
+        bodyJson: String,
+        relayToken: String
+    ): WebGatewayPostResult {
+        if (!loaded) {
+            return WebGatewayPostResult(ok = false, code = "bridge_unloaded", error = "libtsnetbridge.so 未加载")
+        }
+        return runCatching {
+            val raw = String(nativeWebGatewayPostBytes(gatewayBaseUrl, path, bodyJson, relayToken), Charsets.UTF_8)
+            val obj = JSONObject(raw)
+            WebGatewayPostResult(
+                ok = obj.optBoolean("ok", false),
+                status = obj.optInt("status", 0),
+                body = obj.optString("body", ""),
+                code = obj.optString("code", ""),
+                error = obj.optString("error", "")
+            )
+        }.getOrElse {
+            WebGatewayPostResult(ok = false, code = "bridge_exception", error = it.message ?: "web gateway post exception")
+        }
+    }
+
+    fun webPCRequest(
+        stateDir: String,
+        relayUrl: String,
+        nodeId: String,
+        pcFp: String,
+        relayToken: String,
+        method: String,
+        path: String,
+        bodyJson: String = "",
+        activeEpoch: Long = 0L
+    ): WebPCRequestResult {
+        if (!loaded) {
+            return WebPCRequestResult(ok = false, code = "bridge_unloaded", error = "libtsnetbridge.so 未加载")
+        }
+        return runCatching {
+            val raw = String(
+                nativeWebPCRequestBytes(stateDir, relayUrl, nodeId, pcFp, relayToken, method, path, bodyJson, activeEpoch),
+                Charsets.UTF_8
+            )
+            val obj = JSONObject(raw)
+            WebPCRequestResult(
+                ok = obj.optBoolean("ok", false),
+                status = obj.optInt("status", 0),
+                body = obj.optString("body", ""),
+                code = obj.optString("code", ""),
+                error = obj.optString("error", ""),
+                reusedActive = obj.optBoolean("reused_active", false),
+                transport = obj.optString("transport", "")
+            )
+        }.getOrElse {
+            WebPCRequestResult(ok = false, code = "bridge_exception", error = it.message ?: "web pc request exception")
+        }
+    }
+
+    fun webGrantPC(
+        stateDir: String,
+        relayUrl: String,
+        nodeId: String,
+        pcFp: String,
+        relayToken: String,
+        bodyJson: String,
+        activeEpoch: Long = 0L
+    ): WebPCRequestResult {
+        if (!loaded) {
+            return WebPCRequestResult(ok = false, code = "bridge_unloaded", error = "libtsnetbridge.so 未加载")
+        }
+        return runCatching {
+            val raw = String(
+                nativeWebGrantPCBytes(stateDir, relayUrl, nodeId, pcFp, relayToken, bodyJson, activeEpoch),
+                Charsets.UTF_8
+            )
+            val obj = JSONObject(raw)
+            WebPCRequestResult(
+                ok = obj.optBoolean("ok", false),
+                status = obj.optInt("status", 0),
+                body = obj.optString("body", ""),
+                code = obj.optString("code", ""),
+                error = obj.optString("error", ""),
+                reusedActive = obj.optBoolean("reused_active", false),
+                transport = obj.optString("transport", "")
+            )
+        }.getOrElse {
+            WebPCRequestResult(ok = false, code = "bridge_exception", error = it.message ?: "web grant pc exception")
+        }
     }
 
     fun parsePassport(token: String, stateDir: String, relayUrl: String = "", nodeId: String = ""): PassportMetaResult {
