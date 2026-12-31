@@ -738,18 +738,19 @@ input[type="search"]::-webkit-search-decoration {
   color: #0F172A;
 }
 
-/* Role Pill (sidebar card meta & chat header & modal preview) */
+/* Role Pill (sidebar card pill zone & chat header & modal preview) */
 .role-pill {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  height: 18px;
-  max-width: 112px;
-  padding: 0 6px;
+  height: 20px;
+  max-width: 132px;
+  padding: 0 7px;
   border-radius: 999px;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 700;
   line-height: 1;
+  font-variant-numeric: tabular-nums;
   color: var(--role-fg);
   background: var(--role-bg);
   border: 1px solid var(--role-border);
@@ -770,18 +771,9 @@ input[type="search"]::-webkit-search-decoration {
   min-width: 0;
 }
 .role-pill-lock {
-  font-size: 9.5px;
+  font-size: 10px;
   line-height: 1;
   flex-shrink: 0;
-}
-.role-pill-extra {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: currentColor;
-  opacity: 0.9;
-  flex-shrink: 0;
-  box-shadow: 0 0 0 1.5px var(--role-bg);
 }
 
 /* Chat Header Role Button (empty "+ 角色" or active role pill) */
@@ -941,7 +933,8 @@ input[type="search"]::-webkit-search-decoration {
 .conv-top {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
+  min-width: 0;
 }
 .status-dot {
   width: 8px;
@@ -1014,7 +1007,9 @@ input[type="search"]::-webkit-search-decoration {
 }
 .conv-pin-icon {
   flex-shrink: 0;
+  font-size: 12px;
   line-height: 1;
+  user-select: none;
 }
 .conv-title-text {
   flex: 1;
@@ -1031,9 +1026,48 @@ input[type="search"]::-webkit-search-decoration {
   margin-right: 0;
   flex-shrink: 0;
 }
-.conv-title-role {
-  flex-shrink: 1;
-  max-width: 88px;
+
+/* Unified flow-wrapping pill zone (Plan A+: Role -> @Alias|#Short -> Timer/Task/Team) */
+.conv-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-top: 6px;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+.conv-pills > * {
+  max-width: 100%;
+  min-width: 0;
+}
+.conv-pills .role-pill,
+.conv-pills .alias-pill,
+.conv-pills .timer-pill,
+.conv-pills .task-pill,
+.conv-pills .team-pill {
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+.conv-pills .role-pill {
+  max-width: 136px;
+}
+.conv-pills .alias-pill {
+  max-width: 100%;
+}
+.conv-pills .alias-pill-text {
+  max-width: 132px;
+}
+.conv-pills .role-pill:focus-visible,
+.conv-pills .alias-pill:focus-visible,
+.conv-pills .timer-pill:focus-visible,
+.conv-pills .task-pill:focus-visible {
+  outline: 2px solid var(--accent-blue-text);
+  outline-offset: 1px;
 }
 .prov-tag { font-weight: 700; margin-right: 3px; }
 .prov-icon {
@@ -1420,62 +1454,109 @@ input[type="search"]::-webkit-search-decoration {
   flex: 1;
   min-width: 0;
 }
+.pill-icon {
+  flex-shrink: 0;
+  line-height: 1;
+}
 .team-pill {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  padding: 0 6px;
-  height: 18px;
+  padding: 0 7px;
+  height: 20px;
+  max-width: 100%;
+  min-width: 0;
   border-radius: 999px;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
   border: 1px solid currentColor;
+  border-color: color-mix(in srgb, currentColor 38%, transparent);
   flex-shrink: 0;
+}
+.team-pill-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 .task-pill {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  padding: 0 6px;
-  height: 18px;
+  padding: 0 7px;
+  height: 20px;
+  max-width: 100%;
+  min-width: 0;
   border-radius: 999px;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
+  line-height: 1;
   font-variant-numeric: tabular-nums;
-  border: 1px solid rgba(59, 130, 246, 0.45);
-  background: rgba(59, 130, 246, 0.12);
-  color: var(--accent-blue-text);
+  border: 1px solid rgba(14, 116, 144, 0.34);
+  background: var(--team-bg-4);
+  color: var(--team-color-4);
   cursor: pointer;
   flex-shrink: 0;
   transition: background 0.12s, border-color 0.12s;
 }
 .task-pill:hover {
-  background: rgba(59, 130, 246, 0.22);
-  border-color: var(--accent-blue-text);
+  background: rgba(14, 116, 144, 0.19);
+  border-color: var(--team-color-4);
 }
-.task-pill-cd { opacity: 0.9; }
+[data-theme="dark"] .task-pill {
+  border-color: rgba(34, 211, 238, 0.38);
+}
+[data-theme="dark"] .task-pill:hover {
+  background: rgba(34, 211, 238, 0.24);
+  border-color: var(--team-color-4);
+}
+.task-pill-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.task-pill-cd { opacity: 0.9; flex-shrink: 0; }
 .timer-pill {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  padding: 0 6px;
-  height: 18px;
+  padding: 0 7px;
+  height: 20px;
+  max-width: 100%;
+  min-width: 0;
   border-radius: 999px;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
+  line-height: 1;
   font-variant-numeric: tabular-nums;
-  border: 1px solid rgba(99, 102, 241, 0.45);
-  background: rgba(99, 102, 241, 0.12);
+  border: 1px solid rgba(99, 102, 241, 0.38);
+  background: rgba(99, 102, 241, 0.11);
   color: var(--status-indigo-text);
   cursor: pointer;
   flex-shrink: 0;
   transition: background 0.12s, border-color 0.12s;
 }
 .timer-pill:hover {
-  background: rgba(99, 102, 241, 0.22);
+  background: rgba(99, 102, 241, 0.20);
   border-color: var(--status-indigo-text);
 }
-.timer-pill-cnt { opacity: 0.85; font-size: 10px; }
+[data-theme="dark"] .timer-pill {
+  color: #A5B4FC;
+  background: rgba(129, 140, 248, 0.16);
+  border-color: rgba(129, 140, 248, 0.42);
+}
+[data-theme="dark"] .timer-pill:hover {
+  background: rgba(129, 140, 248, 0.25);
+  border-color: #A5B4FC;
+}
+.timer-pill-cd {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.timer-pill-cnt { opacity: 0.85; font-size: 10px; flex-shrink: 0; }
 
 .conv-menu-btn {
   width: 22px;
@@ -4579,39 +4660,40 @@ mark.search-mark.current {
   }
 }
 
-/* Session Alias Pill, Inline Mention & Two-in-One Name+Alias Modal */
+/* Session Alias Pill (supports merged "@alias | #short"), Inline Mention & Two-in-One Name+Alias Modal */
 .alias-pill {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-  height: 18px;
-  max-width: 118px;
+  gap: 4px;
+  height: 20px;
+  max-width: 100%;
   padding: 0 7px;
   border-radius: 999px;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 700;
   line-height: 1;
-  color: #1D4ED8;
-  background: rgba(37, 99, 235, 0.11);
-  border: 1px solid rgba(37, 99, 235, 0.30);
+  font-variant-numeric: tabular-nums;
+  color: var(--accent-blue-text);
+  background: rgba(37, 99, 235, 0.10);
+  border: 1px solid rgba(37, 99, 235, 0.28);
   flex-shrink: 0;
   min-width: 0;
   cursor: pointer;
   transition: background 0.12s, border-color 0.12s, transform 0.1s;
 }
 .alias-pill:hover {
-  background: rgba(37, 99, 235, 0.19);
-  border-color: #2563EB;
+  background: rgba(37, 99, 235, 0.18);
+  border-color: var(--accent-blue-text);
 }
 .alias-pill:active { transform: scale(0.97); }
 [data-theme="dark"] .alias-pill {
-  color: #93C5FD;
-  background: rgba(59, 130, 246, 0.18);
-  border-color: rgba(96, 165, 250, 0.42);
+  color: var(--accent-blue-text);
+  background: rgba(59, 130, 246, 0.17);
+  border-color: rgba(96, 165, 250, 0.38);
 }
 [data-theme="dark"] .alias-pill:hover {
-  background: rgba(59, 130, 246, 0.28);
-  border-color: #93C5FD;
+  background: rgba(59, 130, 246, 0.26);
+  border-color: var(--accent-blue-text);
 }
 span.alias-pill { cursor: default; }
 span.alias-pill:active { transform: none; }
@@ -4620,6 +4702,34 @@ span.alias-pill:active { transform: none; }
   text-overflow: ellipsis;
   white-space: nowrap;
   min-width: 0;
+  font-weight: 700;
+}
+.alias-pill-sep {
+  width: 1px;
+  height: 10px;
+  background: rgba(37, 99, 235, 0.28);
+  flex-shrink: 0;
+}
+[data-theme="dark"] .alias-pill-sep {
+  background: rgba(96, 165, 250, 0.34);
+}
+.alias-pill-code {
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+[data-theme="dark"] .alias-pill-code {
+  color: var(--text-secondary);
+}
+[data-theme="dark"] .conv-card.selected .alias-pill-code {
+  color: #CBD5E1;
+}
+.popover-item .alias-pill {
+  max-width: 132px;
 }
 .conv-short-code,
 .header-short-code,
@@ -5207,6 +5317,8 @@ span.alias-pill:active { transform: none; }
   .ctx-bar-fill,
   .conv-card,
   .role-pill,
+  .alias-pill,
+  .timer-pill,
   .task-pill { transition: none !important; }
 }
 
@@ -5303,11 +5415,11 @@ span.alias-pill:active { transform: none; }
   }
   .role-header-btn { height: 20px; padding: 0 6px; font-size: 10.5px; max-width: 108px; }
   .role-header-btn.role-pill { height: 20px; padding: 0 6px; font-size: 10.5px; max-width: 110px; }
-  .role-pill { max-width: 96px; }
-  .conv-title-role { max-width: 78px; }
+  .role-pill,
+  .conv-pills .role-pill { max-width: 120px; }
   .alias-header-btn, .alias-header-btn.alias-pill { height: 20px; padding: 0 6px; font-size: 10.5px; max-width: 106px; }
   .header-short-code { display: none; }
-  .alias-pill { max-width: 94px; }
+  .conv-pills .alias-pill-text { max-width: 116px; }
   .alias-input-row { flex-wrap: wrap; }
   .modal-root, .confirm-root { padding: 10px; }
   .modal-head { padding: 11px 12px; }
@@ -5379,7 +5491,8 @@ span.alias-pill:active { transform: none; }
 
 @media (max-width: 400px) {
   .role-header-btn, .role-header-btn.role-pill { max-width: 88px; }
-  .role-pill { max-width: 82px; }
-  .conv-title-role { max-width: 68px; }
+  .role-pill,
+  .conv-pills .role-pill { max-width: 104px; }
+  .conv-pills .alias-pill-text { max-width: 96px; }
   .role-badge-color-row { gap: 8px; }
 }

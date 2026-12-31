@@ -236,8 +236,8 @@ function renderTaskPillHtml(tasks) {
   const cntHtml = tasks.length > 1 ? ('<span class="timer-pill-cnt">×' + tasks.length + '</span>') : '';
   const tipParts = [meta.label, primary.stage, primary.description].filter(Boolean);
   return '<button type="button" class="task-pill" data-card-act="tasks" title="' + escapeHtml(tipParts.join(' · ') || '点击查看活跃后台任务') + '">'
-    + '<span aria-hidden="true">' + meta.icon + '</span>'
-    + '<span>' + escapeHtml(meta.label) + '</span>'
+    + '<span class="pill-icon" aria-hidden="true">' + meta.icon + '</span>'
+    + '<span class="task-pill-label">' + escapeHtml(meta.label) + '</span>'
     + (elapsed ? ('<span class="task-pill-cd"' + elapsedAttr + '>' + escapeHtml(elapsed) + '</span>') : '')
     + cntHtml
     + '</button>';
@@ -250,7 +250,7 @@ function renderTimerPillHtml(timers) {
   const fireAttr = (!primary.cron_expression && primary.fire_at) ? (' data-timer-fire-at="' + escapeHtml(primary.fire_at) + '"') : '';
   const cntHtml = timers.length > 1 ? ('<span class="timer-pill-cnt">×' + timers.length + '</span>') : '';
   return '<button type="button" class="timer-pill" data-card-act="timers" title="点击查看定时任务与倒计时">'
-    + '<span aria-hidden="true">⏰</span>'
+    + '<span class="pill-icon" aria-hidden="true">⏰</span>'
     + '<span class="timer-pill-cd"' + fireAttr + '>' + escapeHtml(label) + '</span>'
     + cntHtml
     + '</button>';
@@ -309,8 +309,11 @@ export function renderTeamPillHtml(team, aliasByConvId = null) {
   const first = peers.length ? resolvePeerLabel(peers[0], aliasByConvId, team) : '';
   const extra = peers.length > 1 ? ' +' + (peers.length - 1) : '';
   const vars = teamColorVars(team.color_index);
-  return '<span class="team-pill" style="color:' + vars.color + ';background:' + vars.bg + '">⚡ '
-    + escapeHtml(first || ('×' + team.member_count)) + escapeHtml(extra) + '</span>';
+  const label = (first || ('×' + team.member_count)) + extra;
+  return '<span class="team-pill" style="color:' + vars.color + ';background:' + vars.bg + '" title="' + escapeHtml('协同团队 · ' + label) + '">'
+    + '<span class="pill-icon" aria-hidden="true">⚡</span>'
+    + '<span class="team-pill-text">' + escapeHtml(label) + '</span>'
+    + '</span>';
 }
 
 export const ROLE_COLORS = [
@@ -376,10 +379,8 @@ export function renderRolePillInnerHtml(role) {
   const text = roleBadgeText(role);
   if (!text) return '';
   const hasLock = role.enforcement === 'guard_write';
-  const hasExtra = !!role.has_extra_constraints;
   return (hasLock ? '<span class="role-pill-lock" aria-hidden="true" title="写代码硬拦截">🔒</span>' : '')
-    + '<span class="role-pill-text">' + escapeHtml(text) + '</span>'
-    + (hasExtra ? '<span class="role-pill-extra" aria-hidden="true" title="含临时附加约束"></span>' : '');
+    + '<span class="role-pill-text">' + escapeHtml(text) + '</span>';
 }
 
 export function renderRolePillHtml(role, { clickable = true, extraClass = '' } = {}) {
@@ -396,17 +397,23 @@ export function renderRolePillHtml(role, { clickable = true, extraClass = '' } =
   return '<span class="' + cls + '" title="' + escapeHtml(tip) + '">' + inner + '</span>';
 }
 
-export function renderAliasPillHtml(alias, { clickable = true, extraClass = '' } = {}) {
+export function renderAliasPillHtml(alias, { shortCode = '', clickable = true, extraClass = '' } = {}) {
   const clean = String(alias || '').trim();
   if (!clean) return '';
-  const cls = 'alias-pill' + (extraClass ? (' ' + escapeHtml(extraClass)) : '');
+  const code = String(shortCode || '').trim();
+  const cls = 'alias-pill' + (code ? ' alias-pill-merged' : '') + (extraClass ? (' ' + escapeHtml(extraClass)) : '');
   const label = '@' + clean;
+  const inner = '<span class="alias-pill-text">' + escapeHtml(label) + '</span>'
+    + (code
+      ? ('<span class="alias-pill-sep" aria-hidden="true"></span>'
+        + '<span class="alias-pill-code">' + escapeHtml(code) + '</span>')
+      : '');
+  const desc = '会话别名 ' + label + (code ? (' (' + code + ')') : '');
   if (clickable) {
-    return '<button type="button" class="' + cls + '" data-card-act="alias" title="' + escapeHtml('会话别名 ' + label + ' · 点击修改名称与别名') + '">'
-      + '<span class="alias-pill-text">' + escapeHtml(label) + '</span></button>';
+    return '<button type="button" class="' + cls + '" data-card-act="alias" title="' + escapeHtml(desc + ' · 点击修改名称与别名') + '">'
+      + inner + '</button>';
   }
-  return '<span class="' + cls + '" title="' + escapeHtml('会话别名 ' + label) + '">'
-    + '<span class="alias-pill-text">' + escapeHtml(label) + '</span></span>';
+  return '<span class="' + cls + '" title="' + escapeHtml(desc) + '">' + inner + '</span>';
 }
 
 export function collectRoleFilterEntries(store) {
@@ -697,12 +704,12 @@ export function renderSidebarHtml(store) {
     const stateSeq = Number(item.state_seq || 0);
     const canDismiss = !isHistory && item.run_state === 'needs_review' && !isHardBlockStateReason(stateReason);
     const hit = cid ? hitByConv.get(cid) : null;
-    const pinPrefix = item.pinned ? '📌 ' : '';
     const rawTitle = cleanDisplayTitle(item.title) || (isTermOnly ? ('终端 #' + pid) : (shortConvId(cid) || '新对话'));
 
+    const short = shortConvId(cid);
     const aliasText = !isTermOnly ? String(item.alias || '').trim() : '';
-    const aliasHtml = aliasText ? renderAliasPillHtml(aliasText, { clickable: true }) : '';
-    const roleHtml = !isTermOnly ? renderRolePillHtml(item.role, { clickable: true, extraClass: 'conv-title-role' }) : '';
+    const aliasHtml = aliasText ? renderAliasPillHtml(aliasText, { shortCode: short, clickable: true }) : '';
+    const roleHtml = !isTermOnly ? renderRolePillHtml(item.role, { clickable: true }) : '';
     const teamHtml = renderTeamPillHtml(item.team, aliasByConvId);
     const taskHtml = !isHistory ? renderTaskPillHtml(item.active_tasks) : '';
     const timerHtml = !isHistory ? renderTimerPillHtml(item.active_timers) : '';
@@ -714,6 +721,11 @@ export function renderSidebarHtml(store) {
     const inlineTaskInStateBar = showStateBar && !canDismiss && Boolean(taskHtml) && !inlineTimerInStateBar;
     const metaTaskHtml = inlineTaskInStateBar ? '' : taskHtml;
     const metaTimerHtml = inlineTimerInStateBar ? '' : timerHtml;
+
+    const pillItems = [roleHtml, aliasHtml, metaTimerHtml, metaTaskHtml, teamHtml].filter(Boolean);
+    const pillsBarHtml = pillItems.length > 0
+      ? '<div class="conv-pills">' + pillItems.join('') + '</div>'
+      : '';
 
     let stateBarHtml = '';
     if (showStateBar) {
@@ -758,16 +770,13 @@ export function renderSidebarHtml(store) {
       previewHtml = escapeHtml(isHistory ? ((item.message_count || 0) + ' 条记录') : (isTermOnly ? (item.cwd || '点击进入终端') : '点击进入实时对话...'));
     }
 
-    const short = shortConvId(cid);
-    const shortCodeHtml = (aliasHtml && short)
-      ? '<span class="conv-short-code">' + escapeHtml(short) + '</span>'
-      : '';
     const relTime = formatRelativeTime(item.last_active_at || item.updated_at);
     const metaParts = [];
     if (short && !aliasHtml) metaParts.push(short);
     if (isHistory && item.message_count > 0) metaParts.push(item.message_count + ' 条');
     if (relTime) metaParts.push(relTime);
     if (!isHistory) metaParts.push(item.cwd || ('PID ' + pid));
+    const metaText = metaParts.join(' · ');
 
     const hitSeqAttr = hit && hit.best_seq ? ' data-include-seq="' + Number(hit.best_seq) + '"' : '';
 
@@ -782,20 +791,20 @@ export function renderSidebarHtml(store) {
       + ' data-state-seq="' + stateSeq + '"'
       + hitSeqAttr + '>'
       + '<div class="conv-top">'
-      + '<span class="status-dot ' + badge.cls + '" aria-hidden="true"></span>'
       + '<div class="conv-title">'
-      + (pinPrefix ? '<span class="conv-pin-icon" aria-hidden="true">' + escapeHtml(pinPrefix.trim()) + '</span>' : '')
       + providerBadgeHtml(item.provider)
-      + roleHtml
       + '<span class="conv-title-text">' + escapeHtml(rawTitle) + '</span>'
       + '</div>'
+      + (item.pinned ? '<span class="conv-pin-icon" role="img" aria-label="已置顶" title="已置顶">📌</span>' : '')
       + '<span class="status-badge ' + badge.cls + '" title="' + escapeHtml(badgeTitle) + '">'
       + (badge.isFiveState ? '<span class="badge-dot" aria-hidden="true"></span>' : '')
       + '<span>' + escapeHtml(badge.label) + '</span></span>'
       + '</div>'
+      + pillsBarHtml
       + stateBarHtml
       + '<div class="conv-preview">' + previewHtml + '</div>'
-      + '<div class="conv-meta">' + aliasHtml + shortCodeHtml + metaTaskHtml + metaTimerHtml + teamHtml + '<span class="conv-meta-text">' + escapeHtml(metaParts.join(' · ')) + '</span>'
+      + '<div class="conv-meta">'
+      + '<span class="conv-meta-text" title="' + escapeHtml(metaText) + '">' + escapeHtml(metaText) + '</span>'
       + '<button type="button" class="conv-menu-btn" data-card-act="menu" title="更多操作（也可右键卡片）" aria-label="更多操作">⋯</button>'
       + '</div>'
       + '</div>';
