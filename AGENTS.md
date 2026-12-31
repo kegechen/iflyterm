@@ -29,13 +29,16 @@ When you want to ship a server/Web/script/doc release without releasing a new An
    - Older Android users (`< vA.B.C`) still upgrade cleanly to `vA.B.C`.
    - Desktop users running `iflyterm upgrade` (or one-click remote upgrade from Android) upgrade to the new server `vX.Y.Z`.
 
-### 2. Full Dual-End Release (When Releasing a New Android APK)
+### 2. Full Dual-End Release (When Releasing New Android APKs)
 
 When you are ready to ship accumulated `android/` changes together with the server:
 
-1. Bump `versionCode` (increment by 1) and `versionName` (`"X.Y.Z"`) in `android/app/build.gradle.kts` to match the tag `vX.Y.Z`.
+1. In `android/app/build.gradle.kts`, bump both flavors using the **even/odd `versionCode` convention** (same `applicationId = "io.qzz.ifly.term"` so users can switch between Standard and Beta in-place without losing paired hosts or hitting Android downgrade blocks):
+   - `defaultConfig` (`standard`): even `versionCode` (e.g. `46`, `+2` per dual-end release) and `versionName = "X.Y.Z"`.
+   - `productFlavors.voiceBeta` (`voiceBeta`): odd `versionCode = standard + 1` (e.g. `47`) and `versionName = "X.Y.Z-beta"`.
 2. Commit and push to `main`, then tag `vX.Y.Z` and push the tag.
-3. CI sees `versionName == vX.Y.Z`, rebuilds `libtsnetbridge.so` (NDK) and the signed Release APK, and publishes all server + Android artifacts together.
+3. CI verifies both `standard` (`X.Y.Z`) and `voiceBeta` (`X.Y.Z-beta`, `beta_code > std_code`), fetches & SHA-256/16KB-verifies the `sherpa-onnx` AAR, rebuilds `libtsnetbridge.so` (NDK) and both signed Release APKs (`iFlyTerm-vX.Y.Z-arm64-release.apk` and `iFlyTerm-vX.Y.Z-beta-arm64-release.apk`), and publishes all server + Android artifacts together.
+   - Server-only releases carry forward both verified APKs from the previous stable release automatically.
 
 ### 3. Manual Workflow Dispatch Override
 

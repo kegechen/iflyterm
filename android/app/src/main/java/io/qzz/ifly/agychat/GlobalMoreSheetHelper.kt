@@ -24,6 +24,7 @@ import androidx.lifecycle.LifecycleOwner
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.materialswitch.MaterialSwitch
 import io.qzz.ifly.agychat.data.AppUpdateManager
 import io.qzz.ifly.agychat.data.AutoRetryConfig
 import io.qzz.ifly.agychat.data.ServerUpgradeManager
@@ -182,7 +183,17 @@ object GlobalMoreSheetHelper {
                 }
             )
         }
-        if (includeUpdateShortcut && !BuildConfig.IS_VOICE_BETA) {
+        val betaChannelOn = AppUpdateManager.isBetaChannelEnabled(context)
+        sysItems.add(
+            MenuItem.Action(
+                title = "实验功能",
+                value = if (betaChannelOn) "体验版渠道" else "标准版",
+                subtitle = "开启 Beta 体验版更新渠道，原地升级体验离线语音插件等新能力"
+            ) {
+                showExperimentalFeaturesSheet(context, scope)
+            }
+        )
+        if (includeUpdateShortcut) {
             sysItems.add(
                 MenuItem.Action(
                     title = "检查应用更新",
@@ -756,6 +767,174 @@ object GlobalMoreSheetHelper {
         }
     }
 
+    fun showExperimentalFeaturesSheet(
+        context: Activity,
+        scope: CoroutineScope
+    ) {
+        if (context.isFinishing || context.isDestroyed) return
+        val dp = context.resources.displayMetrics.density
+        val (sheet, root) = createSettingsSheet(context)
+        val currentEdition = if (BuildConfig.IS_VOICE_BETA) {
+            "当前运行：体验版 v${BuildConfig.VERSION_NAME}"
+        } else {
+            "当前运行：标准正式版 v${BuildConfig.VERSION_NAME}"
+        }
+        root.addView(
+            ThemeHelper.createSheetHeader(
+                context,
+                "实验功能",
+                currentEdition
+            )
+        )
+
+        val content = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, (4 * dp).toInt(), 0, (4 * dp).toInt())
+        }
+
+        // Info card explaining in-place dual-channel upgrade
+        val infoCard = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((14 * dp).toInt(), (12 * dp).toInt(), (14 * dp).toInt(), (12 * dp).toInt())
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(ContextCompat.getColor(context, R.color.bg_card))
+                cornerRadius = 12 * dp
+                setStroke((1 * dp).toInt().coerceAtLeast(1), ContextCompat.getColor(context, R.color.border_subtle))
+            }
+        }
+        infoCard.addView(TextView(context).apply {
+            text = "什么是体验版（Beta）？"
+            textSize = 13.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+        })
+        infoCard.addView(TextView(context).apply {
+            text = "• 提前体验离线流式语音插件、语音通话与最新实验特性\n" +
+                "• 使用独立蓝青渐变色图标与 vX.Y.Z-beta 版本号区分\n" +
+                "• 与正式版同包名同签名，原地升级完整保留已绑定主机与设置"
+            textSize = 12.5f
+            setLineSpacing(3 * dp, 1f)
+            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            setPadding(0, (6 * dp).toInt(), 0, 0)
+        })
+        content.addView(
+            infoCard,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = (12 * dp).toInt()
+            }
+        )
+
+        // Toggle row for Beta channel
+        val toggleRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((14 * dp).toInt(), (12 * dp).toInt(), (12 * dp).toInt(), (12 * dp).toInt())
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(ContextCompat.getColor(context, R.color.bg_card))
+                cornerRadius = 12 * dp
+                setStroke((1 * dp).toInt().coerceAtLeast(1), ContextCompat.getColor(context, R.color.border_subtle))
+            }
+        }
+        val toggleTextCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val tvToggleTitle = TextView(context).apply {
+            text = "体验版（Beta）更新渠道"
+            textSize = 14.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+        }
+        val tvToggleSub = TextView(context).apply {
+            textSize = 12f
+            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            setPadding(0, (3 * dp).toInt(), 0, 0)
+        }
+        toggleTextCol.addView(tvToggleTitle)
+        toggleTextCol.addView(tvToggleSub)
+        toggleRow.addView(
+            toggleTextCol,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = (10 * dp).toInt()
+            }
+        )
+
+        val swBeta = MaterialSwitch(context).apply {
+            isChecked = AppUpdateManager.isBetaChannelEnabled(context)
+            contentDescription = "体验版更新渠道开关"
+        }
+        toggleRow.addView(swBeta)
+        content.addView(
+            toggleRow,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = (12 * dp).toInt()
+            }
+        )
+
+        val btnCheckNow = MaterialButton(context).apply {
+            textSize = 14f
+        }
+        val btnClose = MaterialButton(
+            context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = "关闭"
+            textSize = 13.5f
+            setOnClickListener { sheet.dismiss() }
+        }
+
+        fun syncChannelUi(enabled: Boolean) {
+            tvToggleSub.text = when {
+                enabled && !BuildConfig.IS_VOICE_BETA ->
+                    "已开启：点击下方按钮即可原地升级到体验版并解锁语音插件"
+                enabled && BuildConfig.IS_VOICE_BETA ->
+                    "已开启：后续将自动接收最新体验版（vX.Y.Z-beta）更新"
+                !enabled && BuildConfig.IS_VOICE_BETA ->
+                    "已关闭：下个正式版发布时将自动原地切回标准轻量版"
+                else ->
+                    "未开启：当前仅接收标准正式版更新（不含语音 SDK，体积更小）"
+            }
+            btnCheckNow.text = when {
+                enabled && !BuildConfig.IS_VOICE_BETA -> "立即检查并升级体验版"
+                enabled -> "检查最新体验版更新"
+                else -> "检查正式版更新"
+            }
+        }
+
+        syncChannelUi(swBeta.isChecked)
+        toggleRow.setOnClickListener {
+            swBeta.toggle()
+        }
+        swBeta.setOnCheckedChangeListener { _, isChecked ->
+            AppUpdateManager.setBetaChannelEnabled(context, isChecked)
+            syncChannelUi(isChecked)
+        }
+        btnCheckNow.setOnClickListener {
+            sheet.dismiss()
+            AppUpdateManager.checkAndPromptIfNeeded(context, scope, manual = true)
+        }
+
+        content.addView(
+            btnCheckNow,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = (8 * dp).toInt()
+            }
+        )
+        content.addView(
+            btnClose,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
+        val maxH = (context.resources.displayMetrics.heightPixels * 0.72f).toInt()
+        val scroll = MaxHeightScrollView(context, maxH).apply {
+            isVerticalScrollBarEnabled = false
+            addView(content)
+        }
+        root.addView(
+            scroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        attachLifecycleAndShow(context, sheet, root)
+    }
+
     fun showAboutSheet(
         context: Activity,
         scope: CoroutineScope,
@@ -771,12 +950,12 @@ object GlobalMoreSheetHelper {
             setPadding(0, (6 * dp).toInt(), 0, (14 * dp).toInt())
         }
         val icon = ImageView(context).apply {
-            setImageResource(R.drawable.ic_launcher_legacy)
+            setImageResource(R.mipmap.ic_launcher)
             scaleType = ImageView.ScaleType.FIT_CENTER
         }
         hero.addView(icon, LinearLayout.LayoutParams((56 * dp).toInt(), (56 * dp).toInt()))
         hero.addView(TextView(context).apply {
-            text = "iFlyTerm"
+            text = if (BuildConfig.IS_VOICE_BETA) "iFlyTerm Beta" else "iFlyTerm"
             textSize = 18.5f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(ContextCompat.getColor(context, R.color.text_primary))
@@ -974,16 +1153,22 @@ object GlobalMoreSheetHelper {
                 group = MenuGroup(
                     title = "项目与版本",
                     items = buildList {
-                        if (!BuildConfig.IS_VOICE_BETA) {
-                            add(
-                                MenuItem.Action(
-                                    title = "检查新版本",
-                                    value = "v${BuildConfig.VERSION_NAME}"
-                                ) {
-                                    AppUpdateManager.checkAndPromptIfNeeded(context, scope, manual = true)
-                                }
-                            )
-                        }
+                        add(
+                            MenuItem.Action(
+                                title = "检查新版本",
+                                value = "v${BuildConfig.VERSION_NAME}"
+                            ) {
+                                AppUpdateManager.checkAndPromptIfNeeded(context, scope, manual = true)
+                            }
+                        )
+                        add(
+                            MenuItem.Action(
+                                title = "实验功能",
+                                value = if (AppUpdateManager.isBetaChannelEnabled(context)) "体验版渠道" else "标准版"
+                            ) {
+                                showExperimentalFeaturesSheet(context, scope)
+                            }
+                        )
                         add(
                             MenuItem.Action(
                                 title = "官方网站",

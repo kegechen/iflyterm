@@ -531,9 +531,7 @@ class MainActivity : AppCompatActivity() {
             handlePairIntent(intent)
             handleNotificationRoute(intent)
         }
-        if (!BuildConfig.IS_VOICE_BETA) {
-            AppUpdateManager.checkAndPromptIfNeeded(this, scope, manual = false)
-        }
+        AppUpdateManager.checkAndPromptIfNeeded(this, scope, manual = false)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -4479,7 +4477,6 @@ class MainActivity : AppCompatActivity() {
         ).apply {
             text = "检查更新"
             textSize = 12.5f
-            visibility = if (BuildConfig.IS_VOICE_BETA) View.GONE else View.VISIBLE
             setOnClickListener {
                 sheet.dismiss()
                 AppUpdateManager.checkAndPromptIfNeeded(this@MainActivity, scope, manual = true)

@@ -33,6 +33,7 @@ jobs:
       build_android: ${{ steps.detect.outputs.build_android }}
       reuse_apk_tag: ${{ steps.detect.outputs.reuse_apk_tag }}
       reuse_apk_name: ${{ steps.detect.outputs.reuse_apk_name }}
+      reuse_beta_apk_name: ${{ steps.detect.outputs.reuse_beta_apk_name }}
       reuse_apk_version: ${{ steps.detect.outputs.reuse_apk_version }}
       is_prerelease: ${{ steps.detect.outputs.is_prerelease }}
     steps:
@@ -64,7 +65,25 @@ jobs:
             echo "reuse_apk_tag=$2" >> "$GITHUB_OUTPUT"
             echo "reuse_apk_name=$3" >> "$GITHUB_OUTPUT"
             echo "reuse_apk_version=$4" >> "$GITHUB_OUTPUT"
+            echo "reuse_beta_apk_name=${5:-}" >> "$GITHUB_OUTPUT"
             echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+          }
+
+          verify_dual_flavor_gradle_versions() {
+            local expected_base="$1"
+            local expected_beta="${expected_base#v}-beta"
+            local std_code beta_code beta_ver_raw
+            std_code=$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p; T; q' android/app/build.gradle.kts)
+            beta_code=$(awk '/create\("voiceBeta"\)/{f=1; next} f && /^[[:space:]]*\}/{exit} f && /^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*[0-9]+/{sub(/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*/, ""); sub(/[^0-9].*/, ""); print; exit}' android/app/build.gradle.kts)
+            beta_ver_raw=$(awk '/create\("voiceBeta"\)/{f=1; next} f && /^[[:space:]]*\}/{exit} f && /^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"[^"]+"/{sub(/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"/, ""); sub(/".*/, ""); print; exit}' android/app/build.gradle.kts)
+            if [ "$beta_ver_raw" != "$expected_beta" ]; then
+              echo "ERROR: voiceBeta versionName ($beta_ver_raw) != expected $expected_beta for tag $expected_base." >&2
+              exit 1
+            fi
+            if [ -z "$std_code" ] || [ -z "$beta_code" ] || (( std_code % 2 != 0 || beta_code != std_code + 1 )); then
+              echo "ERROR: even/odd versionCode invariant violated (standard=$std_code must be even, voiceBeta=$beta_code must equal standard+1)." >&2
+              exit 1
+            fi
           }
 
           # Manual override for workflow_dispatch
@@ -78,8 +97,9 @@ jobs:
                   echo "ERROR: cannot force Android tag release $REF_NAME when android/app/build.gradle.kts versionName ($GRADLE_VER) != $REF_BASE." >&2
                   exit 1
                 fi
+                verify_dual_flavor_gradle_versions "$REF_BASE"
               fi
-              emit_outputs "true" "" "" ""
+              emit_outputs "true" "" "" "" ""
               echo "Dispatch requested forced Android build."
               exit 0
             elif [ "$DISPATCH_ANDROID" = "skip" ]; then
@@ -130,13 +150,15 @@ jobs:
                 PREV_APK=$(printf '%s' "$ASSETS_JSON" | jq -r \
                   '[.assets[]?.name | select(test("^iFlyTerm-v[0-9]+\\.[0-9]+\\.[0-9]+-arm64-release\\.apk$"))][0] // ""' 2>/dev/null || true)
                 PREV_APK_VER=$(printf '%s' "$PREV_APK" | sed -nE 's/^iFlyTerm-(v[0-9]+\.[0-9]+\.[0-9]+)-arm64-release\.apk$/\1/p')
+                PREV_BETA_APK=$(printf '%s' "$ASSETS_JSON" | jq -r --arg ver "$PREV_APK_VER" \
+                  '[.assets[]?.name | select(. == ("iFlyTerm-" + $ver + "-beta-arm64-release.apk"))][0] // ""' 2>/dev/null || true)
                 HAS_SUMS=$(printf '%s' "$ASSETS_JSON" | jq -r \
                   '[.assets[]?.name | select(. == "SHA256SUMS.txt")] | length' 2>/dev/null || echo 0)
                 HAS_SIG=$(printf '%s' "$ASSETS_JSON" | jq -r \
                   '[.assets[]?.name | select(. == "SHA256SUMS.txt.sig")] | length' 2>/dev/null || echo 0)
                 if [ -n "$PREV_APK" ] && [ -n "$PREV_APK_VER" ] && [ "$GRADLE_VER" = "$PREV_APK_VER" ] && [ "$HAS_SUMS" -ge 1 ] && [ "$HAS_SIG" -ge 1 ]; then
-                  emit_outputs "false" "$PREV_TAG" "$PREV_APK" "$PREV_APK_VER"
-                  echo "android/app/build.gradle.kts versionName ($GRADLE_VER) matches carried APK $PREV_APK_VER (!= $REF_BASE) -> server-only release, skipping Android build and carrying forward $PREV_APK from $PREV_TAG."
+                  emit_outputs "false" "$PREV_TAG" "$PREV_APK" "$PREV_APK_VER" "$PREV_BETA_APK"
+                  echo "android/app/build.gradle.kts versionName ($GRADLE_VER) matches carried APK $PREV_APK_VER (!= $REF_BASE) -> server-only release, skipping Android build and carrying forward $PREV_APK (beta=${PREV_BETA_APK:-none}) from $PREV_TAG."
                   exit 0
                 fi
               fi
@@ -144,8 +166,9 @@ jobs:
               exit 1
             fi
 
-            echo "android/app/build.gradle.kts versionName ($GRADLE_VER) matches release tag $REF_BASE -> building Android APK."
-            emit_outputs "true" "" "" ""
+            verify_dual_flavor_gradle_versions "$REF_BASE"
+            echo "android/app/build.gradle.kts versionName ($GRADLE_VER) & voiceBeta (${REF_BASE#v}-beta) match release tag $REF_BASE -> building Standard + Beta Android APKs."
+            emit_outputs "true" "" "" "" ""
             exit 0
           fi
 
@@ -470,6 +493,70 @@ jobs:
           fi
           echo "Total verified 16KB-aligned arm64-v8a .so files: $CHECKED_FILES"
 
+      - name: Cache Sherpa-ONNX AAR (voiceBeta flavor)
+        uses: actions/cache@v4
+        with:
+          path: android/app/libs/sherpa-onnx-static-link-onnxruntime-1.13.8.aar
+          key: sherpa-onnx-aar-1.13.8-0dca55c15b73ddfe
+
+      - name: Ensure & verify Sherpa-ONNX AAR (SHA-256 & 16KB ELF alignment)
+        run: |
+          set -euo pipefail
+          AAR_NAME="sherpa-onnx-static-link-onnxruntime-1.13.8.aar"
+          AAR_SHA256="0dca55c15b73ddfe1e36a9f969b413ec357f94984344a51278595e29aa05fbd8"
+          AAR_PATH="android/app/libs/${AAR_NAME}"
+          mkdir -p android/app/libs
+          if [ -f "$AAR_PATH" ]; then
+            ACTUAL=$(sha256sum "$AAR_PATH" | awk '{print tolower($1)}')
+            if [ "$ACTUAL" != "$AAR_SHA256" ]; then
+              echo "Cached AAR SHA-256 mismatch ($ACTUAL != $AAR_SHA256), re-downloading..."
+              rm -f "$AAR_PATH"
+            fi
+          fi
+          if [ ! -f "$AAR_PATH" ]; then
+            curl -fL --retry 3 --connect-timeout 15 --max-time 300 \
+              "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/${AAR_NAME}" \
+              -o "${AAR_PATH}.tmp"
+            ACTUAL=$(sha256sum "${AAR_PATH}.tmp" | awk '{print tolower($1)}')
+            if [ "$ACTUAL" != "$AAR_SHA256" ]; then
+              echo "ERROR: SHA-256 mismatch for ${AAR_NAME} (got=$ACTUAL want=$AAR_SHA256)" >&2
+              rm -f "${AAR_PATH}.tmp"
+              exit 1
+            fi
+            mv -f "${AAR_PATH}.tmp" "$AAR_PATH"
+          fi
+          echo "Verified ${AAR_PATH} (sha256=${AAR_SHA256})."
+          TMP_AAR=$(mktemp -d)
+          trap 'rm -rf "$TMP_AAR"' EXIT
+          unzip -q -o "$AAR_PATH" "jni/arm64-v8a/*.so" -d "$TMP_AAR"
+          SO_CHECKED=0
+          for SO_PATH in "$TMP_AAR"/jni/arm64-v8a/*.so; do
+            [ -f "$SO_PATH" ] || continue
+            LOAD_ALIGNS=$(readelf -lW "$SO_PATH" | awk '$1 == "LOAD" { print $NF }')
+            if [ -z "$LOAD_ALIGNS" ]; then
+              echo "ERROR: no PT_LOAD segments in $SO_PATH" >&2
+              exit 1
+            fi
+            while IFS= read -r align; do
+              [ -z "$align" ] && continue
+              if [[ ! "$align" =~ ^(0x[0-9a-fA-F]+|[0-9]+)$ ]]; then
+                echo "ERROR: unparseable PT_LOAD Align value in $SO_PATH: $align" >&2
+                exit 1
+              fi
+              VAL=$((align))
+              if (( VAL < 16384 )); then
+                echo "ERROR: $SO_PATH PT_LOAD Align=$align ($VAL) < 16384" >&2
+                exit 1
+              fi
+            done <<< "$LOAD_ALIGNS"
+            SO_CHECKED=$((SO_CHECKED + 1))
+          done
+          if (( SO_CHECKED == 0 )); then
+            echo "ERROR: no arm64-v8a .so found inside ${AAR_NAME}" >&2
+            exit 1
+          fi
+          echo "Verified ${SO_CHECKED} 16KB-aligned arm64-v8a .so files inside ${AAR_NAME}."
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -497,7 +584,7 @@ jobs:
             echo "Release signing secrets not set; building unsigned release + debug APK."
           fi
 
-      - name: Build Android APK
+      - name: Build Android APKs (Standard + Beta)
         working-directory: android
         env:
           REF_NAME: ${{ github.ref_name }}
@@ -509,14 +596,19 @@ jobs:
             VER="dev-${GIT_SHA::7}"
           fi
           if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
-            gradle assembleStandardRelease --no-daemon --stacktrace
-            APK_SRC="app/build/outputs/apk/standard/release/app-standard-release.apk"
-            APK_OUT="dist/iFlyTerm-${VER}-arm64-release.apk"
-            cp "$APK_SRC" "$APK_OUT"
-            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$APK_OUT"
+            gradle assembleStandardRelease assembleVoiceBetaRelease --no-daemon --stacktrace
+            STD_SRC="app/build/outputs/apk/standard/release/app-standard-release.apk"
+            BETA_SRC="app/build/outputs/apk/voiceBeta/release/app-voiceBeta-release.apk"
+            STD_OUT="dist/iFlyTerm-${VER}-arm64-release.apk"
+            BETA_OUT="dist/iFlyTerm-${VER}-beta-arm64-release.apk"
+            cp "$STD_SRC" "$STD_OUT"
+            cp "$BETA_SRC" "$BETA_OUT"
+            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$STD_OUT"
+            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$BETA_OUT"
           else
-            gradle assembleStandardRelease assembleStandardDebug --no-daemon --stacktrace
+            gradle assembleStandardRelease assembleVoiceBetaRelease assembleStandardDebug --no-daemon --stacktrace
             cp app/build/outputs/apk/standard/release/app-standard-release-unsigned.apk "dist/iFlyTerm-${VER}-arm64-release-unsigned.apk"
+            cp app/build/outputs/apk/voiceBeta/release/app-voiceBeta-release-unsigned.apk "dist/iFlyTerm-${VER}-beta-arm64-release-unsigned.apk"
             cp app/build/outputs/apk/standard/debug/app-standard-debug.apk "dist/iFlyTerm-${VER}-arm64-debug.apk"
           fi
           ls -lh dist/
@@ -570,6 +662,7 @@ jobs:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
           PREV_TAG: ${{ needs.plan.outputs.reuse_apk_tag }}
           PREV_APK: ${{ needs.plan.outputs.reuse_apk_name }}
+          PREV_BETA_APK: ${{ needs.plan.outputs.reuse_beta_apk_name }}
         run: |
           set -euo pipefail
           if [ -z "$PREV_TAG" ] || [ -z "$PREV_APK" ]; then
@@ -578,34 +671,46 @@ jobs:
           fi
           TMP_PREV=$(mktemp -d)
           trap 'rm -rf "$TMP_PREV"' EXIT
-          gh release download "$PREV_TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --pattern "$PREV_APK" \
-            --pattern "SHA256SUMS.txt" \
-            --pattern "SHA256SUMS.txt.sig" \
+          DL_ARGS=(
+            --repo "$GITHUB_REPOSITORY"
+            --pattern "$PREV_APK"
+            --pattern "SHA256SUMS.txt"
+            --pattern "SHA256SUMS.txt.sig"
             --dir "$TMP_PREV"
+          )
+          if [ -n "$PREV_BETA_APK" ]; then
+            DL_ARGS+=(--pattern "$PREV_BETA_APK")
+          fi
+          gh release download "$PREV_TAG" "${DL_ARGS[@]}"
 
           # Verify previous release SHA256SUMS.txt Ed25519 signature BEFORE trusting any checksum (fail-closed)
           (cd server && go run ./cmd/sign-release -verify "$TMP_PREV/SHA256SUMS.txt" "$TMP_PREV/SHA256SUMS.txt.sig")
 
-          # Verify carried-forward APK integrity against the signed SHA256SUMS.txt (fail-closed)
-          EXPECTED_SHA=$(awk -v f="$PREV_APK" '{
-            sub(/\r$/, "");
-            name=$2; sub(/^\*/, "", name);
-            if (name == f) { print tolower($1); exit }
-          }' "$TMP_PREV/SHA256SUMS.txt")
-          if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]]; then
-            echo "ERROR: valid SHA-256 for $PREV_APK not found in signed $PREV_TAG SHA256SUMS.txt" >&2
-            exit 1
-          fi
-          ACTUAL_SHA=$(sha256sum "$TMP_PREV/$PREV_APK" | awk '{print tolower($1)}')
-          if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
-            echo "ERROR: SHA-256 mismatch for carried-forward $PREV_APK ($ACTUAL_SHA != $EXPECTED_SHA)" >&2
-            exit 1
-          fi
+          verify_and_copy_apk() {
+            local apk_name="$1"
+            local expected_sha actual_sha
+            expected_sha=$(awk -v f="$apk_name" '{
+              sub(/\r$/, "");
+              name=$2; sub(/^\*/, "", name);
+              if (name == f) { print tolower($1); exit }
+            }' "$TMP_PREV/SHA256SUMS.txt")
+            if [[ ! "$expected_sha" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "ERROR: valid SHA-256 for $apk_name not found in signed $PREV_TAG SHA256SUMS.txt" >&2
+              exit 1
+            fi
+            actual_sha=$(sha256sum "$TMP_PREV/$apk_name" | awk '{print tolower($1)}')
+            if [ "$actual_sha" != "$expected_sha" ]; then
+              echo "ERROR: SHA-256 mismatch for carried-forward $apk_name ($actual_sha != $expected_sha)" >&2
+              exit 1
+            fi
+            cp "$TMP_PREV/$apk_name" "release-files/$apk_name"
+            echo "Verified Ed25519 signature and carried forward $apk_name (sha256=$actual_sha) from $PREV_TAG."
+          }
 
-          cp "$TMP_PREV/$PREV_APK" "release-files/$PREV_APK"
-          echo "Verified Ed25519 signature and carried forward $PREV_APK (sha256=$ACTUAL_SHA) from $PREV_TAG."
+          verify_and_copy_apk "$PREV_APK"
+          if [ -n "$PREV_BETA_APK" ]; then
+            verify_and_copy_apk "$PREV_BETA_APK"
+          fi
 
       - name: Prepare release notes header
         id: notes
@@ -613,11 +718,17 @@ jobs:
           BUILD_ANDROID: ${{ needs.plan.outputs.build_android }}
           PREV_TAG: ${{ needs.plan.outputs.reuse_apk_tag }}
           PREV_APK: ${{ needs.plan.outputs.reuse_apk_name }}
+          PREV_BETA_APK: ${{ needs.plan.outputs.reuse_beta_apk_name }}
           APK_VER: ${{ needs.plan.outputs.reuse_apk_version }}
         run: |
           if [ "$BUILD_ANDROID" != "true" ] && [ -n "$PREV_TAG" ] && [ -n "$PREV_APK" ] && [ -n "$APK_VER" ]; then
-            printf '> **Server-only release**: Android version remains `%s`, so signed `%s` is carried forward from `%s` unchanged. Existing `%s` Android users do not need to reinstall.\n' \
-              "$APK_VER" "$PREV_APK" "$PREV_TAG" "$APK_VER" > release-body.md
+            if [ -n "$PREV_BETA_APK" ]; then
+              printf '> **Server-only release**: Android version remains `%s`, so signed `%s` and `%s` are carried forward from `%s` unchanged. Existing `%s` Android users do not need to reinstall.\n' \
+                "$APK_VER" "$PREV_APK" "$PREV_BETA_APK" "$PREV_TAG" "$APK_VER" > release-body.md
+            else
+              printf '> **Server-only release**: Android version remains `%s`, so signed `%s` is carried forward from `%s` unchanged. Existing `%s` Android users do not need to reinstall.\n' \
+                "$APK_VER" "$PREV_APK" "$PREV_TAG" "$APK_VER" > release-body.md
+            fi
           else
             : > release-body.md
           fi
