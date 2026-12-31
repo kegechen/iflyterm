@@ -1828,11 +1828,19 @@ func parseClaudeJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyCo
 					}
 				case "tool_use":
 					sum, prev := summarizeGenericToolInput(b.Name, b.Input)
+					var planSteps []AgyPlanStep
+					if len(b.Input) > 0 && (strings.EqualFold(b.Name, "TodoWrite") || strings.EqualFold(b.Name, "todo_write") || strings.EqualFold(b.Name, "update_steps")) {
+						if steps := parsePlanStepsFromToolCall(rawAgyToolReq{Name: b.Name, Args: b.Input}); len(steps) > 0 {
+							planSteps = steps
+							sum, prev = formatPlanStepsSummaryAndPreview(steps)
+						}
+					}
 					tools = append(tools, AgyChatTool{
 						Name:        b.Name,
 						Summary:     sum,
 						ArgsPreview: prev,
 						Status:      "running",
+						PlanSteps:   planSteps,
 					})
 					toolIDs = append(toolIDs, b.ID)
 				}

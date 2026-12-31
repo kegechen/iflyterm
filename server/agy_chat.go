@@ -32,12 +32,19 @@ import (
 
 // AgyChatTool represents one tool call and its folded result inside a chat item.
 type AgyChatTool struct {
-	Name          string `json:"name"`
-	Summary       string `json:"summary,omitempty"`
-	ArgsPreview   string `json:"args_preview,omitempty"`
-	OutputPreview string `json:"output_preview,omitempty"`
-	ExitCode      *int   `json:"exit_code,omitempty"`
-	Status        string `json:"status"` // "running" | "done" | "error"
+	Name          string        `json:"name"`
+	Summary       string        `json:"summary,omitempty"`
+	ArgsPreview   string        `json:"args_preview,omitempty"`
+	OutputPreview string        `json:"output_preview,omitempty"`
+	ExitCode      *int          `json:"exit_code,omitempty"`
+	Status        string        `json:"status"` // "running" | "done" | "error"
+	PlanSteps     []AgyPlanStep `json:"-"`
+}
+
+// AgyPlanStep represents one checklist step from agy `update_steps` or Claude `TodoWrite`.
+type AgyPlanStep struct {
+	Title  string `json:"title"`
+	Status string `json:"status"` // "pending" | "in_progress" | "done" | "skipped" | "failed"
 }
 
 // AgyQuestion represents one structured question inside an ask_question tool call.
@@ -334,6 +341,7 @@ type cachedTranscript struct {
 	fullModNano           int64
 	hasRunningTool        bool
 	items                 []AgyChatItem
+	planSteps             []AgyPlanStep
 	runState              string
 	rawRunState           string
 	stateReason           string
@@ -3678,12 +3686,189 @@ func findPendingQuestion(items []AgyChatItem) *AgyPendingQuestion {
 	return nil
 }
 
+func parsePlanStepsFromRaw(rawVal any) []AgyPlanStep {
+	if rawVal == nil {
+		return nil
+	}
+	var jsonBytes []byte
+	switch v := rawVal.(type) {
+	case string:
+		s := strings.TrimSpace(v)
+		if len(s) > 0 && s[0] == '"' {
+			var unq string
+			if json.Unmarshal([]byte(s), &unq) == nil {
+				s = unq
+			}
+		}
+		jsonBytes = []byte(strings.TrimSpace(s))
+	default:
+		jsonBytes, _ = json.Marshal(v)
+	}
+	if len(jsonBytes) == 0 || jsonBytes[0] != '[' {
+		return nil
+	}
+	var rawSteps []struct {
+		Title      string `json:"title"`
+		Content    string `json:"content"`
+		ActiveForm string `json:"activeForm"`
+		Status     string `json:"status"`
+	}
+	if err := json.Unmarshal(jsonBytes, &rawSteps); err != nil {
+		return nil
+	}
+	const maxPlanSteps = 20
+	initCap := len(rawSteps)
+	if initCap > maxPlanSteps {
+		initCap = maxPlanSteps
+	}
+	out := make([]AgyPlanStep, 0, initCap)
+	for _, rs := range rawSteps {
+		title := strings.TrimSpace(rs.Title)
+		if title == "" {
+			title = strings.TrimSpace(rs.Content)
+		}
+		if title == "" {
+			title = strings.TrimSpace(rs.ActiveForm)
+		}
+		if title == "" {
+			continue
+		}
+		out = append(out, AgyPlanStep{
+			Title:  truncateRunes(title, 140),
+			Status: normalizePlanStepStatus(rs.Status),
+		})
+		if len(out) >= maxPlanSteps {
+			break
+		}
+	}
+	return out
+}
+
+func normalizePlanStepStatus(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "done", "completed", "complete", "finished":
+		return "done"
+	case "in_progress", "running", "active":
+		return "in_progress"
+	case "skipped", "cancelled", "canceled":
+		return "skipped"
+	case "failed", "error":
+		return "failed"
+	default:
+		return "pending"
+	}
+}
+
+func parsePlanStepsFromToolCall(tc rawAgyToolReq) []AgyPlanStep {
+	if len(tc.Args) == 0 {
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(tc.Name)) {
+	case "update_steps":
+		return parsePlanStepsFromRaw(tc.Args["steps"])
+	case "todowrite", "todo_write":
+		return parsePlanStepsFromRaw(tc.Args["todos"])
+	default:
+		return nil
+	}
+}
+
+func allPlanStepsTerminal(steps []AgyPlanStep) bool {
+	if len(steps) == 0 {
+		return true
+	}
+	for _, st := range steps {
+		if st.Status != "done" && st.Status != "skipped" {
+			return false
+		}
+	}
+	return true
+}
+
+func clonePlanSteps(steps []AgyPlanStep) []AgyPlanStep {
+	if len(steps) == 0 {
+		return nil
+	}
+	out := make([]AgyPlanStep, len(steps))
+	copy(out, steps)
+	return out
+}
+
+func planStepsForClient(steps []AgyPlanStep, runState string) []AgyPlanStep {
+	if len(steps) == 0 {
+		return []AgyPlanStep{}
+	}
+	if runState != stateRunning && allPlanStepsTerminal(steps) {
+		return []AgyPlanStep{}
+	}
+	return clonePlanSteps(steps)
+}
+
+func derivePlanStepsFromItems(items []AgyChatItem) []AgyPlanStep {
+	var latest []AgyPlanStep
+	for _, it := range items {
+		if it.Role == "user" {
+			if len(latest) > 0 && allPlanStepsTerminal(latest) {
+				latest = nil
+			}
+			continue
+		}
+		if it.Role == "tool" {
+			for _, t := range it.Tools {
+				if len(t.PlanSteps) > 0 {
+					latest = clonePlanSteps(t.PlanSteps)
+				}
+			}
+		}
+	}
+	return latest
+}
+
+func formatPlanStepsSummaryAndPreview(steps []AgyPlanStep) (string, string) {
+	if len(steps) == 0 {
+		return "", ""
+	}
+	done := 0
+	activeTitle := ""
+	lines := make([]string, 0, len(steps))
+	for _, s := range steps {
+		var icon string
+		switch s.Status {
+		case "done":
+			done++
+			icon = "✓"
+		case "in_progress":
+			icon = "●"
+			if activeTitle == "" {
+				activeTitle = s.Title
+			}
+		case "failed":
+			icon = "✕"
+		case "skipped":
+			icon = "–"
+		default:
+			icon = "○"
+		}
+		lines = append(lines, icon+" "+s.Title)
+	}
+	summary := fmt.Sprintf("%d/%d steps", done, len(steps))
+	if activeTitle != "" {
+		summary += " · " + truncateRunes(activeTitle, 64)
+	}
+	return summary, truncateRunes(strings.Join(lines, "\n"), 900)
+}
+
 func summarizeToolCall(tc rawAgyToolReq) AgyChatTool {
 	t := AgyChatTool{
 		Name:   tc.Name,
 		Status: "done",
 	}
 	if len(tc.Args) == 0 {
+		return t
+	}
+	if steps := parsePlanStepsFromToolCall(tc); len(steps) > 0 {
+		t.PlanSteps = steps
+		t.Summary, t.ArgsPreview = formatPlanStepsSummaryAndPreview(steps)
 		return t
 	}
 	if qs := parseAskQuestionsFromToolCall(tc); len(qs) > 0 {
@@ -3766,6 +3951,7 @@ func truncateRunes(s string, max int) string {
 
 type agyTranscriptParseState struct {
 	items             []AgyChatItem
+	planSteps         []AgyPlanStep
 	lastSeq           int
 	rawRunState       string
 	pendingToolIdx    int
@@ -3852,6 +4038,9 @@ func applyAgyTranscriptStep(state *agyTranscriptParseState, st rawAgyStep, lineN
 		state.pendingToolSlot = 0
 		if !isSummary {
 			state.rawRunState = "running"
+			if len(state.planSteps) > 0 && allPlanStepsTerminal(state.planSteps) {
+				state.planSteps = nil
+			}
 		}
 		if isTrunc {
 			return &truncatedStepRef{
@@ -3874,6 +4063,9 @@ func applyAgyTranscriptStep(state *agyTranscriptParseState, st rawAgyStep, lineN
 				t := summarizeToolCall(tc)
 				t.Status = "running"
 				tools = append(tools, t)
+				if len(t.PlanSteps) > 0 {
+					state.planSteps = clonePlanSteps(t.PlanSteps)
+				}
 				if qs := parseAskQuestionsFromToolCall(tc); len(qs) > 0 {
 					askQs = append(askQs, qs...)
 				}
@@ -3955,6 +4147,9 @@ func applyAgyTranscriptStep(state *agyTranscriptParseState, st rawAgyStep, lineN
 				}
 				state.pendingToolIdx = -1
 				state.pendingToolSlot = 0
+				if len(state.planSteps) > 0 && allPlanStepsTerminal(state.planSteps) {
+					state.planSteps = nil
+				}
 			}
 		}
 		// Subagent / background task / timer wakeup starts a fresh thinking turn.
@@ -4161,6 +4356,7 @@ func parseAgyTranscriptIncremental(
 	if canResume {
 		incremental = true
 		state = agyTranscriptParseState{
+			planSteps:         clonePlanSteps(prev.planSteps),
 			lastSeq:           prev.lastSeq,
 			rawRunState:       prev.rawRunState,
 			pendingToolIdx:    prev.pendingToolIdx,
@@ -4208,6 +4404,7 @@ func parseAgyTranscriptIncremental(
 				fullModNano:           curFullModNano,
 				hasRunningTool:        runningTool,
 				items:                 state.items,
+				planSteps:             clonePlanSteps(state.planSteps),
 				runState:              richRunState,
 				rawRunState:           state.rawRunState,
 				stateReason:           stateReason,
@@ -4348,6 +4545,7 @@ func parseAgyTranscriptIncremental(
 		fullModNano:           storedFullModNano,
 		hasRunningTool:        runningTool,
 		items:                 state.items,
+		planSteps:             clonePlanSteps(state.planSteps),
 		runState:              richRunState,
 		rawRunState:           state.rawRunState,
 		stateReason:           stateReason,
@@ -4553,6 +4751,7 @@ func (m *agyManager) getParsedTranscript(convID string) (cachedTranscript, error
 				fullModNano:    curFullModNano,
 				hasRunningTool: runningTool,
 				items:          items,
+				planSteps:      derivePlanStepsFromItems(items),
 				runState:       richRunState,
 				rawRunState:    runState,
 				stateReason:    stateReason,
@@ -8385,6 +8584,7 @@ func registerAgyChatRoutes(
 					"running_tasks_count": 0,
 					"active_timers":       []AgyTimerSummary{},
 					"active_tasks":        []AgyTaskSummary{},
+					"plan_steps":          []AgyPlanStep{},
 				}
 				if sv.Reason != "" {
 					resp["state_reason"] = sv.Reason
@@ -8458,6 +8658,7 @@ func registerAgyChatRoutes(
 			"running_subagents_count": runningSubagents,
 			"active_timers":           activeTimers,
 			"active_tasks":            activeTasks,
+			"plan_steps":              planStepsForClient(parsed.planSteps, sv.State),
 		}
 		if sv.Reason != "" {
 			resp["state_reason"] = sv.Reason
@@ -9519,6 +9720,7 @@ func registerAgyChatRoutes(
 				"running_tasks_count": 0,
 				"active_timers":       []AgyTimerSummary{},
 				"active_tasks":        []AgyTaskSummary{},
+				"plan_steps":          []AgyPlanStep{},
 			}
 			if sv.Reason != "" {
 				frame["state_reason"] = sv.Reason
@@ -9660,6 +9862,7 @@ func registerAgyChatRoutes(
 					"running_subagents_count": 0,
 					"active_timers":           []AgyTimerSummary{},
 					"active_tasks":            []AgyTaskSummary{},
+					"plan_steps":              planStepsForClient(parsed.planSteps, parsed.runState),
 				}
 				if parsed.stateReason != "" {
 					frame["state_reason"] = parsed.stateReason
@@ -9750,15 +9953,18 @@ func registerAgyChatRoutes(
 
 			curQueue := queues.List(cid, bpid)
 			curQueueStatus := queues.BuildStatus(cid, bpid, runState, sv.Reason, parsed.items)
+			activePlanSteps := planStepsForClient(parsed.planSteps, runState)
 			rawItems, _ := json.Marshal(outItems)
 			rawQueue, _ := json.Marshal(curQueue)
 			rawQueueStatus, _ := json.Marshal(curQueueStatus)
 			rawDraft, _ := json.Marshal(curDraft)
+			rawPlanSteps, _ := json.Marshal(activePlanSteps)
 			h := sha256.New()
 			_, _ = h.Write(rawItems)
 			_, _ = h.Write(rawQueue)
 			_, _ = h.Write(rawQueueStatus)
 			_, _ = h.Write(rawDraft)
+			_, _ = h.Write(rawPlanSteps)
 			sum := h.Sum(nil)
 			curHash := fmt.Sprintf("%s|%d|%s|%s|%d|%d|%s|%d|%d|%d|%s|%s|%s|%s|%s|%s|%s|%s|%x", cid, bpid, runState, sv.Reason, sv.Seq, len(parsed.items), chatTitle, runningTasks, runningSubagents, waitingTimers, timerSig, taskSig, authSig, roleSig, curAlias, tSig, rmSig, fedSig, sum)
 			if !force && !convSwitched && sentInitial && curHash == lastTailHash && runState == lastSentRun && sv.Reason == lastSentReason && bpid == lastSentBound {
@@ -9821,6 +10027,7 @@ func registerAgyChatRoutes(
 				"running_subagents_count": runningSubagents,
 				"active_timers":           activeTimers,
 				"active_tasks":            activeTasks,
+				"plan_steps":              activePlanSteps,
 			}
 			// Always emit fed_exposure & active_fed_turn (including null) so frontend clears badges/banners on revoke/stop (P2-2).
 			frame["fed_exposure"] = curFedExp

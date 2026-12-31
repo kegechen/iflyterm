@@ -2213,3 +2213,131 @@ func TestNestedCLIHookCannotHijackLiveParentTab(t *testing.T) {
 		t.Fatalf("peer-forwarded PermissionRequest must clear peer tab dismissed state")
 	}
 }
+
+func TestPlanStepsIncrementalAndClientVisibility(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("IFLYTERM_STATE_DIR", "")
+	t.Setenv("WT_MIRROR_STATE_DIR", "")
+	t.Setenv("LOCALAPPDATA", tmp)
+	t.Setenv("XDG_STATE_HOME", tmp)
+	t.Setenv("USERPROFILE", tmp)
+	t.Setenv("HOME", tmp)
+
+	convID := "33333333-3333-4333-8333-333333333333"
+	tp := agyTranscriptPath(convID)
+	if err := os.MkdirAll(filepath.Dir(tp), 0700); err != nil {
+		t.Fatal(err)
+	}
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+
+	// Step 1: initial user input + update_steps (JSON string args like real agy transcript.jsonl)
+	lines1 := strings.Join([]string{
+		fmt.Sprintf(`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":%q,"content":"实现联邦 UI"}`, nowISO),
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"update_steps","args":{"steps":"[{\"status\":\"done\",\"title\":\"实现 Web 端\"},{\"status\":\"in_progress\",\"title\":\"补齐单测并跑远端 rbuild 验证\"},{\"status\":\"pending\",\"title\":\"汇报老 A\"}]"}}]}`, nowISO),
+	}, "\n") + "\n"
+	if err := os.WriteFile(tp, []byte(lines1), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := newAgyManager()
+	ct1, err := mgr.getParsedTranscript(convID)
+	if err != nil {
+		t.Fatalf("getParsedTranscript #1 failed: %v", err)
+	}
+	if len(ct1.planSteps) != 3 {
+		t.Fatalf("expected 3 plan steps, got %+v", ct1.planSteps)
+	}
+	if ct1.planSteps[0].Status != "done" || ct1.planSteps[1].Status != "in_progress" || ct1.planSteps[2].Status != "pending" {
+		t.Fatalf("unexpected step statuses: %+v", ct1.planSteps)
+	}
+	if len(ct1.items) < 2 || len(ct1.items[1].Tools) != 1 || !strings.Contains(ct1.items[1].Tools[0].Summary, "1/3 steps") {
+		t.Fatalf("expected summarized update_steps tool card, got %+v", ct1.items)
+	}
+	// Incomplete steps remain visible even if session is idle/waiting.
+	if got := planStepsForClient(ct1.planSteps, stateIdle); len(got) != 3 {
+		t.Fatalf("expected incomplete steps kept visible when idle, got %+v", got)
+	}
+
+	// Step 2: incremental append marks all steps done while still running, then assistant replies (idle).
+	f, err := os.OpenFile(tp, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines2 := strings.Join([]string{
+		fmt.Sprintf(`{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"update_steps","args":{"steps":[{"status":"done","title":"实现 Web 端"},{"status":"done","title":"补齐单测并跑远端 rbuild 验证"},{"status":"done","title":"汇报老 A"}]}}]}`, nowISO),
+		fmt.Sprintf(`{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"全部完成了"}`, nowISO),
+	}, "\n") + "\n"
+	if _, err := f.WriteString(lines2); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	ct2, err := mgr.getParsedTranscript(convID)
+	if err != nil {
+		t.Fatalf("getParsedTranscript #2 failed: %v", err)
+	}
+	if len(ct2.planSteps) != 3 || !allPlanStepsTerminal(ct2.planSteps) {
+		t.Fatalf("expected 3 terminal plan steps after incremental parse, got %+v", ct2.planSteps)
+	}
+	if got := planStepsForClient(ct2.planSteps, stateRunning); len(got) != 3 {
+		t.Fatalf("expected all-done steps still shown while running, got %+v", got)
+	}
+	if got := planStepsForClient(ct2.planSteps, stateIdle); len(got) != 0 {
+		t.Fatalf("expected all-done steps hidden once idle, got %+v", got)
+	}
+
+	// Step 3: next USER_INPUT clears previously completed checklist so next running turn starts clean.
+	f, err = os.OpenFile(tp, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(fmt.Sprintf(`{"step_index":4,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":%q,"content":"下一件事"}`+"\n", nowISO)); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	ct3, err := mgr.getParsedTranscript(convID)
+	if err != nil {
+		t.Fatalf("getParsedTranscript #3 failed: %v", err)
+	}
+	if len(ct3.planSteps) != 0 {
+		t.Fatalf("expected completed plan steps cleared on next user turn, got %+v", ct3.planSteps)
+	}
+
+	// Step 4: Claude TodoWrite end-to-end JSONL parse + derivePlanStepsFromItems check.
+	clPath := filepath.Join(tmp, "claude_todo.jsonl")
+	clJSONL := strings.Join([]string{
+		fmt.Sprintf(`{"type":"user","timestamp":%q,"message":{"role":"user","content":"run checks"}}`, nowISO),
+		fmt.Sprintf(`{"type":"assistant","timestamp":%q,"message":{"role":"assistant","model":"claude-sonnet-4","content":[{"type":"tool_use","id":"tu1","name":"TodoWrite","input":{"todos":[{"content":"Step A","status":"completed"},{"content":"Step B","status":"in_progress"},{"content":"Step C","status":"failed"}]}}]}}`, nowISO),
+	}, "\n") + "\n"
+	if err := os.WriteFile(clPath, []byte(clJSONL), 0600); err != nil {
+		t.Fatal(err)
+	}
+	clItems, _, _, _, err := parseClaudeJSONL(clPath, 0)
+	if err != nil {
+		t.Fatalf("parseClaudeJSONL failed: %v", err)
+	}
+	clSteps := derivePlanStepsFromItems(clItems)
+	if len(clSteps) != 3 || clSteps[0].Status != "done" || clSteps[1].Status != "in_progress" || clSteps[2].Status != "failed" {
+		t.Fatalf("unexpected Claude TodoWrite steps: %+v", clSteps)
+	}
+	// Failed step stays visible when idle.
+	if got := planStepsForClient(clSteps, stateIdle); len(got) != 3 {
+		t.Fatalf("expected failed step kept visible when idle, got %+v", got)
+	}
+
+	// Step 5: Double-encoded JSON string with `\/` and UTF-16 surrogate emoji, >20 cap, and >140 rune truncation.
+	dblEncoded := `"[\n{\"title\":\"a\/b \uD83D\uDE80 ` + strings.Repeat("字", 150) + `\",\"status\":\"in_progress\"}\n]"`
+	parsedDbl := parsePlanStepsFromRaw(dblEncoded)
+	if len(parsedDbl) != 1 || !strings.HasPrefix(parsedDbl[0].Title, "a/b 🚀 ") || len([]rune(parsedDbl[0].Title)) != 141 || !strings.HasSuffix(parsedDbl[0].Title, "…") {
+		t.Fatalf("unexpected double-encoded step parse: %+v (runes=%d)", parsedDbl, len([]rune(parsedDbl[0].Title)))
+	}
+	many := make([]map[string]any, 25)
+	for i := range many {
+		many[i] = map[string]any{"title": fmt.Sprintf("step %d", i), "status": "pending"}
+	}
+	if got := parsePlanStepsFromRaw(many); len(got) != 20 {
+		t.Fatalf("expected max 20 steps cap, got %d", len(got))
+	}
+}
