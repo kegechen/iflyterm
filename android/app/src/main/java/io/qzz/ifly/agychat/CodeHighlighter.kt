@@ -126,6 +126,45 @@ object CodeHighlighter {
         return sb
     }
 
+    /**
+     * Lightweight syntax highlighter for short inline code previews (no line numbers).
+     */
+    fun highlightSnippet(raw: String, langHint: String, isNight: Boolean = true): CharSequence {
+        if (raw.isEmpty()) return raw
+        val pal = if (isNight) DARK_PALETTE else LIGHT_PALETTE
+        val ext = when (langHint.trim().lowercase(Locale.ROOT)) {
+            "kotlin", "kt" -> "kt"
+            "javascript", "js" -> "js"
+            "typescript", "ts" -> "ts"
+            "python", "py" -> "py"
+            "golang", "go" -> "go"
+            "rust", "rs" -> "rs"
+            "bash", "sh", "zsh", "shell" -> "sh"
+            "powershell", "pwsh", "ps1" -> "ps1"
+            "yaml", "yml" -> "yml"
+            "json", "jsonc" -> "json"
+            "xml", "html" -> "xml"
+            "c++", "cpp" -> "cpp"
+            "c#", "cs", "csharp" -> "cs"
+            else -> langHint.trim().lowercase(Locale.ROOT)
+        }
+        val normalized = raw.replace("\r\n", "\n")
+        val lines = normalized.split('\n')
+        val sb = SpannableStringBuilder()
+        for (i in lines.indices) {
+            val lineStart = sb.length
+            val line = lines[i]
+            sb.append(line)
+            if (line.isNotEmpty()) {
+                applyLineHighlight(sb, lineStart, line, ext, pal)
+            }
+            if (i < lines.lastIndex) {
+                sb.append('\n')
+            }
+        }
+        return sb
+    }
+
     private fun applyLineHighlight(sb: SpannableStringBuilder, offset: Int, line: String, ext: String, pal: Palette) {
         when (ext) {
             "json", "jsonl" -> highlightJsonLine(sb, offset, line, pal)

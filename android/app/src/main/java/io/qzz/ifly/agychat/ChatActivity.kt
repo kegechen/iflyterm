@@ -207,6 +207,13 @@ class ChatActivity : AppCompatActivity() {
     private var lastMonitorActiveCount: Int = -1
     private var currentTeamInfo: SessionTeamInfo? = null
     private var isResumingConversation: Boolean = false
+    private data class ResumeCwdProbeEntry(
+        val exists: Boolean,
+        val failed: Boolean,
+        val atElapsedMs: Long
+    )
+    private val resumeCwdExistsCache = LruCache<String, ResumeCwdProbeEntry>(64)
+    private val resumeCwdProbeInFlight = mutableSetOf<String>()
     private var activeCustomResumeSheet: BottomSheetDialog? = null
     private var activeRoleSheet: BottomSheetDialog? = null
     private var activeAliasSheet: BottomSheetDialog? = null
@@ -803,6 +810,8 @@ class ChatActivity : AppCompatActivity() {
         )
         val insetV = (4 * dp).toInt()
         binding.btnSelShareCard.background = InsetDrawable(sharePill, 0, insetV, 0, insetV)
+        // Restore horizontal padding after assigning InsetDrawable (setBackground overwrites view padding).
+        binding.btnSelShareCard.setPaddingRelative((12 * dp).toInt(), insetV, (12 * dp).toInt(), insetV)
 
         // Enforce strict focus isolation on container + all children so clicks never clear TextView selection
         val nonFocusableViews = arrayOf<View>(
@@ -1053,7 +1062,7 @@ class ChatActivity : AppCompatActivity() {
                     setStroke((1 * dp).toInt().coerceAtLeast(1), ContextCompat.getColor(this@ChatActivity, R.color.border_alias_chip))
                 }
                 btnQuote?.text = "引用选中"
-                btnShare.text = "↗ 分享选中"
+                btnShare.text = "↗\uFE0E 分享选中"
                 btnCopy.text = "复制选中"
                 btnQuote?.let { styleButton(it, primary = false) }
                 styleButton(btnShare, primary = true)
@@ -6125,13 +6134,13 @@ class ChatActivity : AppCompatActivity() {
             setPadding(0, (2 * dp).toInt(), 0, (4 * dp).toInt())
         }
 
-        // Top config summary bar: [3-state source badge] [description] [恢复系统默认] + draft hint
+        // Top config summary bar: 2-row layout prevents description truncation on 360dp screens
         val summaryCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundResource(R.drawable.bg_tool_card)
             setPadding((10 * dp).toInt(), (9 * dp).toInt(), (10 * dp).toInt(), (9 * dp).toInt())
         }
-        val summaryRow = LinearLayout(this).apply {
+        val summaryTopRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
@@ -6141,7 +6150,7 @@ class ChatActivity : AppCompatActivity() {
             includeFontPadding = false
             maxLines = 1
             gravity = Gravity.CENTER_VERTICAL
-            compoundDrawablePadding = (3 * dp).toInt()
+            compoundDrawablePadding = (4 * dp).toInt()
             setPadding((7 * dp).toInt(), (3 * dp).toInt(), (7 * dp).toInt(), (3 * dp).toInt())
         }
         val tvSummaryDesc = TextView(this).apply {
@@ -6165,26 +6174,28 @@ class ChatActivity : AppCompatActivity() {
             isFocusable = true
             visibility = View.GONE
         }
-        summaryRow.addView(
+        summaryTopRow.addView(
             tvSummaryBadge,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                marginEnd = (7 * dp).toInt()
-            }
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
-        summaryRow.addView(
-            tvSummaryDesc,
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = (6 * dp).toInt()
-            }
+        summaryTopRow.addView(
+            View(this),
+            LinearLayout.LayoutParams(0, 1, 1f)
         )
-        summaryRow.addView(
+        summaryTopRow.addView(
             btnResetDefault,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
-        summaryCard.addView(summaryRow)
+        summaryCard.addView(summaryTopRow)
+        summaryCard.addView(
+            tvSummaryDesc,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (6 * dp).toInt()
+            }
+        )
 
         val tvDraftResetHint = TextView(this).apply {
-            text = "草稿态：点「恢复对话」后将携带 clear_default 清除锁定，点取消零副作用"
+            text = "草稿态：点「恢复对话」后将解除默认锁定并按系统默认恢复，点取消零副作用"
             textSize = 11f
             setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.status_amber_text))
             setBackgroundResource(R.drawable.bg_resume_badge_amber)
@@ -6257,6 +6268,14 @@ class ChatActivity : AppCompatActivity() {
             setPadding((4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt(), 0)
             visibility = View.GONE
         }
+        val tvCwdMissingWarn = TextView(this).apply {
+            text = "提示：目录不存在，将回退默认目录恢复。"
+            textSize = 11.5f
+            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.status_amber_text))
+            setBackgroundResource(R.drawable.bg_resume_badge_amber)
+            setPadding((9 * dp).toInt(), (5 * dp).toInt(), (9 * dp).toInt(), (5 * dp).toInt())
+            visibility = View.GONE
+        }
 
         // Save-as-default card: ONLY pre-checked when resumeLocked == true; NEVER auto-checked on edits.
         var pendingClearLock = false
@@ -6324,6 +6343,16 @@ class ChatActivity : AppCompatActivity() {
             }
 
             tvRiskWarn.visibility = if (!mismatched && hasDangerousSkipPermissionsArg(rawArgs)) View.VISIBLE else View.GONE
+            val cwdMissing = rawCwd.isNotEmpty() && isResumeCwdMissing(rawCwd)
+            tvCwdMissingWarn.visibility = if (cwdMissing) View.VISIBLE else View.GONE
+            if (rawCwd.isNotEmpty()) {
+                probeResumeCwdExists(rawCwd) {
+                    if (sheet.isShowing && !isFinishing && !isDestroyed) {
+                        val latestCwd = etCwd.text.toString().trim()
+                        tvCwdMissingWarn.visibility = if (latestCwd.isNotEmpty() && isResumeCwdMissing(latestCwd)) View.VISIBLE else View.GONE
+                    }
+                }
+            }
 
             val isDirtyFromInit = rawCmd != prefillCmd ||
                 rawArgs != prefillArgs ||
@@ -6418,7 +6447,7 @@ class ChatActivity : AppCompatActivity() {
                 textSize = 12.5f
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
-                minHeight = (42 * dp).toInt()
+                minHeight = (44 * dp).toInt()
                 gravity = Gravity.CENTER
                 setPadding((14 * dp).toInt(), (8 * dp).toInt(), (14 * dp).toInt(), (8 * dp).toInt())
                 isClickable = true
@@ -6456,7 +6485,7 @@ class ChatActivity : AppCompatActivity() {
                     textSize = 12f
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
-                    minHeight = (40 * dp).toInt()
+                    minHeight = (44 * dp).toInt()
                     gravity = Gravity.CENTER
                     setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.accent_blue_text))
                     setBackgroundResource(R.drawable.bg_pill_ripple)
@@ -6493,25 +6522,20 @@ class ChatActivity : AppCompatActivity() {
         etArgs.addTextChangedListener(watcher)
         etCwd.addTextChangedListener(watcher)
 
-        box.addView(ThemeHelper.createFieldLabel(this, "启动命令 & 附加参数（可选）"))
-        val cmdArgsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        cmdArgsRow.addView(
-            etCmd,
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f).apply {
-                marginEnd = (8 * dp).toInt()
-            }
-        )
-        cmdArgsRow.addView(
-            etArgs,
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.35f)
-        )
-        box.addView(cmdArgsRow)
+        box.addView(ThemeHelper.createFieldLabel(this, "启动命令"))
+        box.addView(etCmd, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        box.addView(ThemeHelper.createFieldLabel(this, "附加参数（可选）"))
+        box.addView(etArgs, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         box.addView(ThemeHelper.createFieldLabel(this, "工作目录"))
-        box.addView(etCwd)
+        box.addView(etCwd, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        box.addView(
+            tvCwdMissingWarn,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (6 * dp).toInt()
+            }
+        )
 
         val extraQuick = if (origSessionCwd.isNotBlank()) listOf("原会话目录" to origSessionCwd) else emptyList()
         val completer = PathCompletionHelper(
@@ -6520,7 +6544,16 @@ class ChatActivity : AppCompatActivity() {
             editText = etCwd,
             mode = "dir",
             hostTag = HostTag(boundHostId, boundEpoch),
-            extraQuickPaths = extraQuick
+            extraQuickPaths = extraQuick,
+            onPayloadLoaded = { payload ->
+                val typed = etCwd.text.toString().trim()
+                if (typed.isNotEmpty() && isAbsoluteHostPath(typed)) {
+                    val exists = sameNormalizedDir(payload.baseDir, typed)
+                    cacheResumeCwdProbeResult(typed, exists = exists, failed = false)
+                    tvCwdMissingWarn.visibility = if (!exists) View.VISIBLE else View.GONE
+                    refreshResumeBarUi()
+                }
+            }
         )
         box.addView(
             completer.container,
@@ -6565,7 +6598,7 @@ class ChatActivity : AppCompatActivity() {
             textSize = 13.5f
             insetTop = 0
             insetBottom = 0
-            minHeight = (46 * dp).toInt()
+            minHeight = (48 * dp).toInt()
             setOnClickListener {
                 hideKeyboard()
                 sheet.dismiss()
@@ -6576,7 +6609,7 @@ class ChatActivity : AppCompatActivity() {
             textSize = 13.5f
             insetTop = 0
             insetBottom = 0
-            minHeight = (46 * dp).toInt()
+            minHeight = (48 * dp).toInt()
             setOnClickListener {
                 hideKeyboard()
                 sheet.dismiss()
@@ -6664,16 +6697,122 @@ class ChatActivity : AppCompatActivity() {
                 tv.setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.bg_resume_ic_lock, 0, 0, 0)
             }
             "auto" -> {
-                tv.text = "● 自动识别"
+                val dp = resources.displayMetrics.density
+                val dotPx = (6 * dp).toInt().coerceAtLeast(4)
+                val dot = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(ContextCompat.getColor(this@ChatActivity, R.color.status_green_text))
+                    setBounds(0, 0, dotPx, dotPx)
+                }
+                tv.text = "自动识别"
                 tv.setBackgroundResource(R.drawable.bg_resume_badge_auto)
                 tv.setTextColor(ContextCompat.getColor(this, R.color.status_green_text))
-                tv.setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, 0, 0)
+                tv.setCompoundDrawablesRelative(dot, null, null, null)
             }
             else -> {
                 tv.text = "系统默认"
                 tv.setBackgroundResource(R.drawable.bg_resume_badge_default)
                 tv.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
                 tv.setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, 0, 0)
+            }
+        }
+    }
+
+    private fun isAbsoluteHostPath(path: String): Boolean {
+        val t = path.trim()
+        return t.startsWith("/") || Regex("^[A-Za-z]:[/\\\\]").containsMatchIn(t)
+    }
+
+    private fun normalizeComparableDir(dirPath: String): String {
+        var s = dirPath.trim()
+        if (s.isEmpty()) return ""
+        s = s.replace('\\', '/')
+        val isWinDrive = Regex("^[A-Za-z]:/").containsMatchIn(s) || Regex("^[A-Za-z]:$").matches(s)
+        while (s.length > 1 && s.endsWith('/')) {
+            if (isWinDrive && s.length == 3 && s[1] == ':') break
+            s = s.dropLast(1)
+        }
+        if (isWinDrive) {
+            if (s.length == 2 && s[1] == ':') s += "/"
+            s = s.lowercase(Locale.US)
+        }
+        return s
+    }
+
+    private fun sameNormalizedDir(a: String, b: String): Boolean {
+        val na = normalizeComparableDir(a)
+        val nb = normalizeComparableDir(b)
+        return na.isNotEmpty() && na == nb
+    }
+
+    private fun cacheResumeCwdProbeResult(dirPath: String, exists: Boolean, failed: Boolean) {
+        val norm = normalizeComparableDir(dirPath)
+        if (norm.isEmpty()) return
+        resumeCwdExistsCache.put(
+            "$boundHostId::$norm",
+            ResumeCwdProbeEntry(exists = exists, failed = failed, atElapsedMs = SystemClock.elapsedRealtime())
+        )
+    }
+
+    private fun markResumeCwdMissing(dirPath: String) {
+        cacheResumeCwdProbeResult(dirPath, exists = false, failed = false)
+    }
+
+    private fun isResumeCwdMissing(dirPath: String): Boolean {
+        val norm = normalizeComparableDir(dirPath)
+        if (norm.isEmpty()) return false
+        val entry = resumeCwdExistsCache.get("$boundHostId::$norm") ?: return false
+        val age = SystemClock.elapsedRealtime() - entry.atElapsedMs
+        return !entry.failed && age in 0L until 30_000L && !entry.exists
+    }
+
+    private fun probeResumeCwdExists(dirPath: String, onResolved: (() -> Unit)? = null) {
+        val trimmed = dirPath.trim()
+        if (trimmed.isEmpty() || !isAbsoluteHostPath(trimmed)) return
+        val norm = normalizeComparableDir(trimmed)
+        if (norm.isEmpty()) return
+        val cacheKey = "$boundHostId::$norm"
+        val cached = resumeCwdExistsCache.get(cacheKey)
+        val now = SystemClock.elapsedRealtime()
+        if (cached != null) {
+            val ttl = if (cached.failed) 10_000L else 30_000L
+            if (now - cached.atElapsedMs in 0L until ttl) return
+        }
+        if (!resumeCwdProbeInFlight.add(cacheKey)) return
+
+        var queryPath = trimmed.trimEnd('/', '\\')
+        if (Regex("^[A-Za-z]:$").matches(queryPath)) queryPath += "\\"
+        if (queryPath.isEmpty()) queryPath = "/"
+
+        val reqTag = HostTag(boundHostId, boundEpoch)
+        scope.launch {
+            try {
+                val payload = withContext(Dispatchers.IO) {
+                    AgyChatApp.instance.api.completeHostPath(
+                        query = queryPath,
+                        mode = "dir",
+                        limit = 1,
+                        hostTag = reqTag
+                    )
+                }
+                if (isFinishing || isDestroyed || AgyChatApp.instance.currentHostEpoch() != boundEpoch) return@launch
+                val exists = sameNormalizedDir(payload.baseDir, queryPath)
+                resumeCwdExistsCache.put(
+                    cacheKey,
+                    ResumeCwdProbeEntry(exists = exists, failed = false, atElapsedMs = SystemClock.elapsedRealtime())
+                )
+                refreshResumeBarUi()
+                onResolved?.invoke()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                if (isFinishing || isDestroyed || AgyChatApp.instance.currentHostEpoch() != boundEpoch) return@launch
+                resumeCwdExistsCache.put(
+                    cacheKey,
+                    ResumeCwdProbeEntry(exists = true, failed = true, atElapsedMs = SystemClock.elapsedRealtime())
+                )
+            } finally {
+                resumeCwdProbeInFlight.remove(cacheKey)
             }
         }
     }
@@ -6742,9 +6881,9 @@ class ChatActivity : AppCompatActivity() {
     private fun hasDangerousSkipPermissionsArg(args: String): Boolean {
         if (args.isBlank()) return false
         val lower = args.lowercase(Locale.US)
-        return lower.contains("--dangerously-skip-permissions") ||
-            lower.contains("--dangerously-bypass-approvals-and-sandbox") ||
-            Regex("(?:^|\\s)--yolo(?:\\s|$)").containsMatchIn(lower)
+        return Regex(
+            """(?:^|\s)(?:--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|--yolo|--full-auto|--approval-mode(?:=|\s+)never|--ask-for-approval(?:=|\s+)never|-a\s+never|--sandbox(?:=|\s+)danger-full-access)(?:\s|$)"""
+        ).containsMatchIn(lower)
     }
 
     private fun compactShortDirForToast(path: String): String {
@@ -6879,10 +7018,31 @@ class ChatActivity : AppCompatActivity() {
             val cmdDisplay = if (effectiveArgs.isBlank()) effectiveCmd else "$effectiveCmd $effectiveArgs"
             val effectiveCwd = resolveSessionEffectiveCwd(conversationId, meta)
 
-            applyResumeSourceBadge(binding.tvResumeSourceBadge, meta.badgeState())
+            val badgeState = meta.badgeState()
+            applyResumeSourceBadge(binding.tvResumeSourceBadge, badgeState)
             binding.tvResumeCmdPreview.text = cmdDisplay
             binding.tvResumeCwdPreview.text = effectiveCwd.ifBlank { "默认工作目录（自动识别）" }
-            binding.tvResumeRiskHint.visibility = if (hasDangerousSkipPermissionsArg(effectiveArgs)) View.VISIBLE else View.GONE
+            val hasRisk = hasDangerousSkipPermissionsArg(effectiveArgs)
+            binding.tvResumeRiskHint.visibility = if (hasRisk) View.VISIBLE else View.GONE
+            if (effectiveCwd.isNotBlank()) {
+                probeResumeCwdExists(effectiveCwd)
+            }
+            val cwdMissing = effectiveCwd.isNotBlank() && isResumeCwdMissing(effectiveCwd)
+            binding.tvResumeCwdMissingHint.visibility = if (cwdMissing) View.VISIBLE else View.GONE
+
+            val sourceLabel = when (badgeState) {
+                "locked" -> "已锁定"
+                "auto" -> "自动识别"
+                else -> "系统默认"
+            }
+            binding.cardResumeMetaPreview.contentDescription = buildString {
+                append("恢复配置：").append(sourceLabel)
+                append("，命令：").append(cmdDisplay)
+                append("，目录：").append(effectiveCwd.ifBlank { "默认工作目录" })
+                if (hasRisk) append("，含跳过权限确认模式")
+                if (cwdMissing) append("，目录不存在，将回退默认")
+                append("，点按自定义恢复")
+            }
             binding.cardResumeMetaPreview.isEnabled = !isResumingConversation
             binding.cardResumeMetaPreview.alpha = if (isResumingConversation) 0.6f else 1f
         }
@@ -7050,6 +7210,9 @@ class ChatActivity : AppCompatActivity() {
                     } else if (rootConversationId == targetConv) {
                         rootBoundPid = pid
                     }
+                }
+                if (res.cwdFallback && res.origCwd.isNotBlank()) {
+                    markResumeCwdMissing(res.origCwd)
                 }
                 val toastText = when {
                     res.cwdFallback && res.origCwd.isNotBlank() ->
@@ -8043,7 +8206,7 @@ class ChatMessageAdapter(
 
             if (quote != null) {
                 b.boxUserQuote.visibility = View.VISIBLE
-                val arrow = if (quote.seq > 0L) " ↗" else ""
+                val arrow = if (quote.seq > 0L) " ↗\uFE0E" else ""
                 b.tvUserQuoteHeader.text = "回复 ${ChatQuoteHelper.roleLabel(quote.role)}$arrow"
                 b.tvUserQuoteBody.text = quote.excerpt
                 b.boxUserQuote.isClickable = quote.seq > 0L

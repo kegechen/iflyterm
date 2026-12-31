@@ -819,7 +819,7 @@
             android:minHeight="44dp"
             android:paddingStart="12dp"
             android:paddingEnd="12dp"
-            android:text="↗ 分享卡片"
+            android:text="↗&#xFE0E; 分享卡片"
             android:textColor="@android:color/white"
             android:textSize="12.5sp"
             android:textStyle="bold" />
@@ -853,7 +853,7 @@
         android:paddingBottom="10dp"
         android:visibility="gone">
 
-        <!-- Compact 46dp Resume Config Echo Card (tap to open Custom Resume Sheet) -->
+        <!-- Compact Resume Config Echo Card (tap to open Custom Resume Sheet) -->
         <LinearLayout
             android:id="@+id/cardResumeMetaPreview"
             android:layout_width="match_parent"
@@ -861,7 +861,6 @@
             android:layout_marginBottom="8dp"
             android:background="@drawable/bg_resume_echo_card"
             android:clickable="true"
-            android:contentDescription="查看或修改恢复命令与工作目录"
             android:focusable="true"
             android:gravity="center_vertical"
             android:minHeight="46dp"
@@ -929,6 +928,7 @@
                         android:layout_height="13dp"
                         android:layout_marginEnd="5dp"
                         android:contentDescription="@null"
+                        android:importantForAccessibility="no"
                         android:scaleType="fitCenter"
                         android:src="@drawable/bg_resume_ic_folder" />
 
@@ -961,12 +961,31 @@
                         android:textStyle="bold"
                         android:visibility="gone" />
                 </LinearLayout>
+
+                <TextView
+                    android:id="@+id/tvResumeCwdMissingHint"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:background="@drawable/bg_resume_badge_amber"
+                    android:includeFontPadding="false"
+                    android:maxLines="1"
+                    android:paddingStart="6dp"
+                    android:paddingTop="1.5dp"
+                    android:paddingEnd="6dp"
+                    android:paddingBottom="1.5dp"
+                    android:text="目录不存在，将回退默认"
+                    android:textColor="@color/status_amber_text"
+                    android:textSize="10sp"
+                    android:textStyle="bold"
+                    android:visibility="gone" />
             </LinearLayout>
 
             <TextView
                 android:id="@+id/tvResumeEchoChevron"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
+                android:importantForAccessibility="no"
                 android:includeFontPadding="false"
                 android:paddingStart="8dp"
                 android:text="›"
@@ -991,7 +1010,7 @@
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
                 android:maxLines="1"
-                android:minHeight="44dp"
+                android:minHeight="48dp"
                 android:paddingStart="10dp"
                 android:paddingEnd="10dp"
                 android:text="自定义恢复"
@@ -1006,7 +1025,7 @@
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
                 android:maxLines="1"
-                android:minHeight="44dp"
+                android:minHeight="48dp"
                 android:paddingStart="12dp"
                 android:paddingEnd="12dp"
                 android:text="一键恢复对话"

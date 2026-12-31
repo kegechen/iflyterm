@@ -17,6 +17,7 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
 import android.graphics.drawable.RippleDrawable
 import android.media.MediaScannerConnection
 import android.net.Uri
@@ -423,7 +424,7 @@ object MessageShareHelper {
             visibility = View.GONE
         }
         val tvSecretWarn = TextView(activity).apply {
-            text = "⚠ 检测到可能含密钥/Token，建议先脱敏再分享"
+            text = "⚠\uFE0E 检测到可能含密钥/Token，建议先脱敏再分享"
             textSize = 12f
             setTextColor(if (isNightUi) Color.parseColor("#FCD34D") else Color.parseColor("#B45309"))
         }
@@ -432,11 +433,15 @@ object MessageShareHelper {
             textSize = 11.5f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(if (isNightUi) Color.parseColor("#FEF3C7") else Color.parseColor("#92400E"))
-            background = GradientDrawable().apply {
+            val pill = GradientDrawable().apply {
                 setColor(if (isNightUi) Color.argb(72, 245, 158, 11) else Color.argb(45, 217, 119, 6))
                 cornerRadius = 8f * dp
             }
-            setPadding((9 * dp).toInt(), (4 * dp).toInt(), (9 * dp).toInt(), (4 * dp).toInt())
+            val insetV = (6 * dp).toInt()
+            background = InsetDrawable(pill, 0, insetV, 0, insetV)
+            minHeight = (44 * dp).toInt()
+            gravity = Gravity.CENTER
+            setPaddingRelative((10 * dp).toInt(), insetV, (10 * dp).toInt(), insetV)
             isClickable = true
             isFocusable = true
         }
@@ -2705,17 +2710,28 @@ object MessageShareHelper {
             val tvCheck: TextView,
             val tvType: TextView,
             val tvEditedBadge: TextView,
-            val btnSplitList: TextView,
-            val btnSecretAction: TextView,
             val btnEdit: TextView,
             val tvRestoreHint: TextView,
-            val bodyContainer: LinearLayout
+            val bodyContainer: LinearLayout,
+            val subActionBar: LinearLayout,
+            val btnSplitList: TextView,
+            val btnSecretAction: TextView
         ) : RecyclerView.ViewHolder(card)
+
+        private fun applyPillTouchBackground(tv: TextView, bgColor: Int) {
+            val pill = GradientDrawable().apply {
+                setColor(bgColor)
+                cornerRadius = 8f * dp
+            }
+            val insetV = (7 * dp).toInt()
+            tv.background = InsetDrawable(pill, 0, insetV, 0, insetV)
+            tv.setPaddingRelative((10 * dp).toInt(), insetV, (10 * dp).toInt(), insetV)
+        }
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): BlockVH {
             val card = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding((11 * dp).toInt(), (9 * dp).toInt(), (11 * dp).toInt(), (9 * dp).toInt())
+                setPadding((11 * dp).toInt(), (6 * dp).toInt(), (11 * dp).toInt(), (8 * dp).toInt())
                 layoutParams = RecyclerView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
@@ -2724,23 +2740,24 @@ object MessageShareHelper {
                 }
             }
 
+            // Compact 360dp-safe header: ONLY tvCheck(44dp) + tvType(weight=1) + tvEditedBadge + btnEdit/tvRestoreHint
             val header = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
 
             val tvCheck = TextView(context).apply {
-                textSize = 17f
+                textSize = 18f
                 setTypeface(typeface, Typeface.BOLD)
                 gravity = Gravity.CENTER
-                minWidth = (32 * dp).toInt()
-                minHeight = (36 * dp).toInt()
+                minWidth = (44 * dp).toInt()
+                minHeight = (44 * dp).toInt()
                 isClickable = true
                 isFocusable = true
             }
 
             val tvType = TextView(context).apply {
-                textSize = 12f
+                textSize = 12.5f
                 setTypeface(typeface, Typeface.BOLD)
                 setTextColor(textPrimary)
                 maxLines = 1
@@ -2762,7 +2779,10 @@ object MessageShareHelper {
             val titleWrap = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                addView(tvType, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                addView(
+                    tvType,
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                )
                 addView(
                     tvEditedBadge,
                     LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -2771,71 +2791,76 @@ object MessageShareHelper {
                 )
             }
 
-            fun makeHeaderChip(textCol: Int, bgCol: Int): TextView = TextView(context).apply {
-                textSize = 11f
+            fun makeTouchChip(textCol: Int, bgCol: Int): TextView = TextView(context).apply {
+                textSize = 11.5f
                 setTypeface(typeface, Typeface.BOLD)
                 setTextColor(textCol)
-                background = GradientDrawable().apply {
-                    setColor(bgCol)
-                    cornerRadius = 7f * dp
-                }
-                setPadding((8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
-                minHeight = (28 * dp).toInt()
+                minHeight = (44 * dp).toInt()
                 gravity = Gravity.CENTER
                 isClickable = true
                 isFocusable = true
+                applyPillTouchBackground(this, bgCol)
             }
 
-            val btnSplitList = makeHeaderChip(accentBlueText, bgOptionSelected).apply {
-                visibility = View.GONE
-            }
-            val btnSecretAction = makeHeaderChip(amberText, amberBg).apply {
-                visibility = View.GONE
-            }
-            val btnEdit = makeHeaderChip(textSecondary, bgCardTool).apply {
+            val btnEdit = makeTouchChip(textSecondary, bgCardTool).apply {
                 text = "编辑"
             }
             val tvRestoreHint = TextView(context).apply {
                 text = "点卡恢复"
-                textSize = 11f
+                textSize = 11.5f
+                setTypeface(typeface, Typeface.BOLD)
                 setTextColor(accentBlueText)
-                setPadding((6 * dp).toInt(), (4 * dp).toInt(), (2 * dp).toInt(), (4 * dp).toInt())
+                gravity = Gravity.CENTER
+                minHeight = (44 * dp).toInt()
+                setPadding((8 * dp).toInt(), 0, (4 * dp).toInt(), 0)
                 visibility = View.GONE
             }
 
-            header.addView(tvCheck, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                marginEnd = (4 * dp).toInt()
-            })
+            header.addView(tvCheck, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             header.addView(titleWrap, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = (4 * dp).toInt()
-            })
-            header.addView(btnSplitList, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                marginEnd = (5 * dp).toInt()
-            })
-            header.addView(btnSecretAction, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                marginEnd = (5 * dp).toInt()
+                marginEnd = (6 * dp).toInt()
             })
             header.addView(btnEdit)
             header.addView(tvRestoreHint)
 
             val bodyContainer = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding((4 * dp).toInt(), (5 * dp).toInt(), (2 * dp).toInt(), (2 * dp).toInt())
+                setPadding((4 * dp).toInt(), (2 * dp).toInt(), (2 * dp).toInt(), (2 * dp).toInt())
             }
+
+            // Secondary action row below body for list split-select & per-block redaction (prevents 360dp header crowding)
+            val subActionBar = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding((4 * dp).toInt(), (2 * dp).toInt(), 0, 0)
+                visibility = View.GONE
+            }
+            val btnSplitList = makeTouchChip(accentBlueText, bgOptionSelected).apply {
+                visibility = View.GONE
+            }
+            val btnSecretAction = makeTouchChip(amberText, amberBg).apply {
+                visibility = View.GONE
+            }
+            subActionBar.addView(btnSplitList, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = (8 * dp).toInt()
+            })
+            subActionBar.addView(btnSecretAction)
 
             card.addView(header, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             card.addView(bodyContainer, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            card.addView(subActionBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
             return BlockVH(
                 card = card,
                 tvCheck = tvCheck,
                 tvType = tvType,
                 tvEditedBadge = tvEditedBadge,
-                btnSplitList = btnSplitList,
-                btnSecretAction = btnSecretAction,
                 btnEdit = btnEdit,
                 tvRestoreHint = tvRestoreHint,
-                bodyContainer = bodyContainer
+                bodyContainer = bodyContainer,
+                subActionBar = subActionBar,
+                btnSplitList = btnSplitList,
+                btnSecretAction = btnSecretAction
             )
         }
 
@@ -2844,27 +2869,36 @@ object MessageShareHelper {
             val tri = block.selectionState()
             val isSelected = tri != SelectionTriState.UNCHECKED
 
-            // Card container styling: crisp blue border when selected, 0.48 faded when excluded
+            // Card container styling: crisp blue border when selected; fade ONLY bodyContainer when excluded
+            // so the top header & "点卡恢复" CTA retain full contrast.
             holder.card.background = GradientDrawable().apply {
                 setColor(if (isSelected) bgCard else bgCardTool)
                 cornerRadius = 12f * dp
                 val strokeW = if (isSelected) (1.5f * dp).toInt().coerceAtLeast(2) else (1 * dp).toInt().coerceAtLeast(1)
                 setStroke(strokeW, if (isSelected) accentBlue else borderSubtle)
             }
-            holder.card.alpha = if (isSelected) 1f else 0.48f
+            holder.card.alpha = 1f
+            holder.bodyContainer.alpha = if (isSelected) 1f else 0.48f
 
             holder.tvCheck.text = when (tri) {
-                SelectionTriState.CHECKED -> "☑"
+                SelectionTriState.CHECKED -> "☑\uFE0E"
                 SelectionTriState.INDETERMINATE -> "⊟"
-                SelectionTriState.UNCHECKED -> "☐"
+                SelectionTriState.UNCHECKED -> "☐\uFE0E"
             }
-            holder.tvCheck.setTextColor(if (isSelected) accentBlue else textMuted)
+            // Use accentBlueText (WCAG AA 6.55:1 in dark mode) instead of raw accentBlue (3.05:1).
+            holder.tvCheck.setTextColor(if (isSelected) accentBlueText else textMuted)
+            val stateDesc = when (tri) {
+                SelectionTriState.CHECKED -> "已选中"
+                SelectionTriState.INDETERMINATE -> "部分选中"
+                SelectionTriState.UNCHECKED -> "未选中"
+            }
+            holder.tvCheck.contentDescription = "${blockTypeLabel(block)}，$stateDesc，点按切换选中状态"
 
             holder.tvType.text = if (isSelected) blockTypeLabel(block) else "${blockTypeLabel(block)} · 已排除"
-            holder.tvType.setTextColor(if (isSelected) textPrimary else textMuted)
+            holder.tvType.setTextColor(if (isSelected) textPrimary else textSecondary)
             holder.tvEditedBadge.visibility = if (block.edited && isSelected) View.VISIBLE else View.GONE
 
-            // Toggle selection when tapping checkbox; tapping an excluded card restores it immediately
+            // Tapping checkbox OR card toggles selection in both directions (unselect or restore).
             val toggleWholeBlock = View.OnClickListener {
                 val pos = holder.bindingAdapterPosition
                 if (pos == RecyclerView.NO_POSITION || pos >= blocks.size) return@OnClickListener
@@ -2875,22 +2909,15 @@ object MessageShareHelper {
                 onBlockSelectionChanged()
             }
             holder.tvCheck.setOnClickListener(toggleWholeBlock)
-            holder.card.setOnClickListener {
-                val pos = holder.bindingAdapterPosition
-                if (pos == RecyclerView.NO_POSITION || pos >= blocks.size) return@setOnClickListener
-                val target = blocks[pos]
-                if (target.selectionState() == SelectionTriState.UNCHECKED) {
-                    target.setBlockSelected(true)
-                    notifyItemChanged(pos)
-                    onBlockSelectionChanged()
-                }
-            }
+            holder.card.setOnClickListener(toggleWholeBlock)
 
-            // List split-select toggle
+            // Secondary action row: list split-select & per-block redact/undo
+            var showSubActions = false
             if (isSelected && block.type == ShareBlockType.LIST && block.items.isNotEmpty()) {
+                showSubActions = true
                 val splitOpen = expandedListSplitIds.contains(block.id)
                 holder.btnSplitList.visibility = View.VISIBLE
-                holder.btnSplitList.text = if (splitOpen) "收起子项 ▴" else "拆分勾选 ▾"
+                holder.btnSplitList.text = if (splitOpen) "收起子项 ▴\uFE0E" else "拆分勾选 ▾\uFE0E"
                 holder.btnSplitList.setOnClickListener {
                     val pos = holder.bindingAdapterPosition
                     if (pos == RecyclerView.NO_POSITION || pos >= blocks.size) return@setOnClickListener
@@ -2903,13 +2930,14 @@ object MessageShareHelper {
                 holder.btnSplitList.setOnClickListener(null)
             }
 
-            // Per-block redact / undo chip
             val hasSecret = blockContainsSecret(block)
             if (isSelected && block.isRedacted) {
+                showSubActions = true
                 holder.btnSecretAction.visibility = View.VISIBLE
                 holder.btnSecretAction.text = "✓ 已脱敏 · 撤销"
                 holder.btnSecretAction.setTextColor(greenText)
-                (holder.btnSecretAction.background as? GradientDrawable)?.setColor(
+                applyPillTouchBackground(
+                    holder.btnSecretAction,
                     if (isNightUi) Color.argb(44, 34, 197, 94) else Color.parseColor("#DCFCE7")
                 )
                 holder.btnSecretAction.setOnClickListener {
@@ -2919,10 +2947,11 @@ object MessageShareHelper {
                     }
                 }
             } else if (isSelected && hasSecret) {
+                showSubActions = true
                 holder.btnSecretAction.visibility = View.VISIBLE
-                holder.btnSecretAction.text = "⚠ 脱敏"
+                holder.btnSecretAction.text = "⚠\uFE0E 脱敏此块"
                 holder.btnSecretAction.setTextColor(amberText)
-                (holder.btnSecretAction.background as? GradientDrawable)?.setColor(amberBg)
+                applyPillTouchBackground(holder.btnSecretAction, amberBg)
                 holder.btnSecretAction.setOnClickListener {
                     val pos = holder.bindingAdapterPosition
                     if (pos != RecyclerView.NO_POSITION && pos < blocks.size) {
@@ -2933,6 +2962,7 @@ object MessageShareHelper {
                 holder.btnSecretAction.visibility = View.GONE
                 holder.btnSecretAction.setOnClickListener(null)
             }
+            holder.subActionBar.visibility = if (showSubActions) View.VISIBLE else View.GONE
 
             // Single-block overlay edit button
             if (isSelected && block.type != ShareBlockType.HR) {
@@ -3022,12 +3052,12 @@ object MessageShareHelper {
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             )
             if (isLong) {
-                holder.bodyContainer.addView(makeExpandToggle(holder, block.id, expanded, "展开全文 ▾", "收起 ▴"))
+                holder.bodyContainer.addView(makeExpandToggle(holder, block.id, expanded, "展开全文 ▾\uFE0E", "收起 ▴\uFE0E"))
             }
         }
 
         private fun bindCodeBody(holder: BlockVH, block: ShareBlock) {
-            // Slice first 8 lines BEFORE setting text so 500+ line code blocks never drop frames.
+            // Slice first 8 lines BEFORE highlighting/rendering so 500+ line code blocks never drop frames.
             val allLines = block.code.split('\n')
             val totalLines = allLines.size
             val expanded = expandedBodyIds.contains(block.id)
@@ -3051,8 +3081,13 @@ object MessageShareHelper {
                     }
                 }
             }
+            val highlightedCode: CharSequence = if (displayCode.isEmpty()) {
+                "(空代码块)"
+            } else {
+                CodeHighlighter.highlightSnippet(displayCode, block.lang, isNightUi)
+            }
             val tvCode = TextView(context).apply {
-                text = displayCode.ifEmpty { "(空代码块)" }
+                text = highlightedCode
                 typeface = Typeface.MONOSPACE
                 textSize = 11.5f
                 setTextColor(textCodeBlock)
@@ -3070,7 +3105,7 @@ object MessageShareHelper {
             )
             if (totalLines > collapsedLimit) {
                 holder.bodyContainer.addView(
-                    makeExpandToggle(holder, block.id, expanded, "展开代码（共 $totalLines 行）▾", "收起代码 ▴")
+                    makeExpandToggle(holder, block.id, expanded, "展开代码（共 $totalLines 行）▾\uFE0E", "收起代码 ▴\uFE0E")
                 )
             }
         }
@@ -3152,13 +3187,20 @@ object MessageShareHelper {
             for (idx in 0 until limit) {
                 val item = block.items[idx]
                 val indentPx = (item.indent.coerceIn(0, 4) * 14 * dp).toInt()
+                val taskPrefix = when (item.taskState) {
+                    TaskItemState.CHECKED -> "[✓] "
+                    TaskItemState.UNCHECKED -> "[ ] "
+                    TaskItemState.NONE -> ""
+                }
+                val itemLabel = if (item.ordered) "${item.marker} $taskPrefix${item.text}" else "$taskPrefix${item.text}"
                 val row = LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    minimumHeight = (36 * dp).toInt()
-                    setPadding(indentPx, (4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt())
+                    minimumHeight = (44 * dp).toInt()
+                    setPadding(indentPx, (6 * dp).toInt(), (4 * dp).toInt(), (6 * dp).toInt())
                     isClickable = true
                     isFocusable = true
+                    contentDescription = "列表项 ${idx + 1}，${if (item.selected) "已选中" else "未选中"}，${itemLabel.replace('\n', ' ').take(80)}，点按切换"
                     setOnClickListener {
                         val pos = holder.bindingAdapterPosition
                         if (pos == RecyclerView.NO_POSITION || pos >= blocks.size) return@setOnClickListener
@@ -3168,23 +3210,19 @@ object MessageShareHelper {
                     }
                 }
                 val tvBox = TextView(context).apply {
-                    text = if (item.selected) "☑" else "☐"
-                    textSize = 15f
-                    setTextColor(if (item.selected) accentBlue else textMuted)
-                    setPadding(0, 0, (7 * dp).toInt(), 0)
+                    text = if (item.selected) "☑\uFE0E" else "☐\uFE0E"
+                    textSize = 16f
+                    setTextColor(if (item.selected) accentBlueText else textMuted)
+                    setPadding(0, 0, (8 * dp).toInt(), 0)
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                 }
-                val taskPrefix = when (item.taskState) {
-                    TaskItemState.CHECKED -> "[✓] "
-                    TaskItemState.UNCHECKED -> "[ ] "
-                    TaskItemState.NONE -> ""
-                }
-                val itemLabel = if (item.ordered) "${item.marker} $taskPrefix${item.text}" else "$taskPrefix${item.text}"
                 val tvText = TextView(context).apply {
                     text = itemLabel.replace('\n', ' ').take(240)
                     textSize = 13f
                     setTextColor(if (item.selected) textPrimary else textMuted)
                     maxLines = 2
                     ellipsize = TextUtils.TruncateAt.END
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                     if (!item.selected) {
                         paintFlags = paintFlags or Paint.STRIKE_THRU_TEXT_FLAG
                         alpha = 0.65f
@@ -3200,11 +3238,13 @@ object MessageShareHelper {
 
             if (!showAll) {
                 val tvMore = TextView(context).apply {
-                    text = "展开剩余 ${total - limit} 项 ▾"
+                    text = "展开剩余 ${total - limit} 项 ▾\uFE0E"
                     textSize = 12f
                     setTypeface(typeface, Typeface.BOLD)
                     setTextColor(accentBlueText)
-                    setPadding((4 * dp).toInt(), (6 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
+                    minHeight = (44 * dp).toInt()
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding((4 * dp).toInt(), 0, (8 * dp).toInt(), 0)
                     isClickable = true
                     isFocusable = true
                     setOnClickListener {
@@ -3230,7 +3270,9 @@ object MessageShareHelper {
             textSize = 11.5f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(accentBlueText)
-            setPadding(0, (5 * dp).toInt(), (8 * dp).toInt(), (2 * dp).toInt())
+            minHeight = (44 * dp).toInt()
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, (10 * dp).toInt(), 0)
             isClickable = true
             isFocusable = true
             setOnClickListener {
@@ -3370,7 +3412,9 @@ object MessageShareHelper {
             textSize = 11.5f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(ContextCompat.getColor(activity, R.color.accent_blue_text))
-            setPadding((7 * dp).toInt(), (5 * dp).toInt(), (7 * dp).toInt(), (5 * dp).toInt())
+            minHeight = (44 * dp).toInt()
+            gravity = Gravity.CENTER
+            setPadding((6 * dp).toInt(), 0, (6 * dp).toInt(), 0)
             isClickable = true
             isFocusable = true
         }
@@ -3397,7 +3441,7 @@ object MessageShareHelper {
                     if (isNightUi) Color.argb(120, 251, 191, 36) else Color.parseColor("#F59E0B")
                 )
             }
-            setPadding((10 * dp).toInt(), (7 * dp).toInt(), (8 * dp).toInt(), (7 * dp).toInt())
+            setPadding((10 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
             visibility = View.GONE
         }
         val tvEditorSecretWarn = TextView(activity).apply {
@@ -3409,11 +3453,15 @@ object MessageShareHelper {
             textSize = 11.5f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(if (isNightUi) Color.parseColor("#FEF3C7") else Color.parseColor("#92400E"))
-            background = GradientDrawable().apply {
+            val pill = GradientDrawable().apply {
                 setColor(if (isNightUi) Color.argb(72, 245, 158, 11) else Color.argb(45, 217, 119, 6))
                 cornerRadius = 8f * dp
             }
-            setPadding((9 * dp).toInt(), (4 * dp).toInt(), (9 * dp).toInt(), (4 * dp).toInt())
+            val insetV = (6 * dp).toInt()
+            background = InsetDrawable(pill, 0, insetV, 0, insetV)
+            minHeight = (44 * dp).toInt()
+            gravity = Gravity.CENTER
+            setPaddingRelative((10 * dp).toInt(), insetV, (10 * dp).toInt(), insetV)
             isClickable = true
             isFocusable = true
         }
@@ -3485,12 +3533,20 @@ object MessageShareHelper {
         ).apply {
             text = if (isSelectionMode) "恢复整条回复" else "恢复全文"
             textSize = 13f
-            minHeight = (46 * dp).toInt()
+            insetTop = 0
+            insetBottom = 0
+            minHeight = (48 * dp).toInt()
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         }
         val btnApply = MaterialButton(activity).apply {
             text = "应用到卡片"
             textSize = 13.5f
-            minHeight = (46 * dp).toInt()
+            insetTop = 0
+            insetBottom = 0
+            minHeight = (48 * dp).toInt()
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         }
         footerRow.addView(btnReset, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (8 * dp).toInt() })
         footerRow.addView(btnApply, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.45f))
@@ -3549,9 +3605,8 @@ object MessageShareHelper {
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            minHeight = (36 * dp).toInt()
-            setPadding((16 * dp).toInt(), (6 * dp).toInt(), (16 * dp).toInt(), (6 * dp).toInt())
-            background = RippleDrawable(
+            minHeight = (44 * dp).toInt()
+            val saveRipple = RippleDrawable(
                 ColorStateList.valueOf(Color.argb(60, 255, 255, 255)),
                 GradientDrawable().apply {
                     setColor(accentBlueColor)
@@ -3559,6 +3614,9 @@ object MessageShareHelper {
                 },
                 null
             )
+            val insetV = (4 * dp).toInt()
+            background = InsetDrawable(saveRipple, 0, insetV, 0, insetV)
+            setPaddingRelative((16 * dp).toInt(), insetV, (16 * dp).toInt(), insetV)
             isClickable = true
             isFocusable = true
         }
@@ -3581,11 +3639,11 @@ object MessageShareHelper {
                     if (isNightUi) Color.argb(120, 251, 191, 36) else Color.parseColor("#F59E0B")
                 )
             }
-            setPadding((10 * dp).toInt(), (7 * dp).toInt(), (8 * dp).toInt(), (7 * dp).toInt())
+            setPadding((10 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
             visibility = View.GONE
         }
         val tvOverlaySecret = TextView(activity).apply {
-            text = "⚠ 此块含敏感凭据，建议脱敏"
+            text = "⚠\uFE0E 此块含敏感凭据，建议脱敏"
             textSize = 11.5f
             setTextColor(if (isNightUi) Color.parseColor("#FCD34D") else Color.parseColor("#B45309"))
         }
@@ -3594,11 +3652,15 @@ object MessageShareHelper {
             textSize = 11.5f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(if (isNightUi) Color.parseColor("#FEF3C7") else Color.parseColor("#92400E"))
-            background = GradientDrawable().apply {
+            val pill = GradientDrawable().apply {
                 setColor(if (isNightUi) Color.argb(72, 245, 158, 11) else Color.argb(45, 217, 119, 6))
                 cornerRadius = 8f * dp
             }
-            setPadding((9 * dp).toInt(), (4 * dp).toInt(), (9 * dp).toInt(), (4 * dp).toInt())
+            val insetV = (6 * dp).toInt()
+            background = InsetDrawable(pill, 0, insetV, 0, insetV)
+            minHeight = (44 * dp).toInt()
+            gravity = Gravity.CENTER
+            setPaddingRelative((10 * dp).toInt(), insetV, (10 * dp).toInt(), insetV)
             isClickable = true
             isFocusable = true
         }
@@ -3721,7 +3783,7 @@ object MessageShareHelper {
 
             val secretBlockCount = blocks.count { it.selectionState() != SelectionTriState.UNCHECKED && blockContainsSecret(it) }
             if (secretBlockCount > 0) {
-                tvEditorSecretWarn.text = "⚠ 检测到 $secretBlockCount 块含敏感凭据，可一键原地脱敏"
+                tvEditorSecretWarn.text = "⚠\uFE0E 检测到 $secretBlockCount 块含敏感凭据，可一键原地脱敏"
                 editorSecretBanner.visibility = View.VISIBLE
             } else {
                 editorSecretBanner.visibility = View.GONE
