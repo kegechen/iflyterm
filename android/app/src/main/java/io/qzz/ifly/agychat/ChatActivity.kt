@@ -29,8 +29,11 @@ import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.text.Editable
+import android.text.SpannableStringBuilder
+import android.text.Spanned
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.util.LruCache
 import android.view.ActionMode
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -278,6 +281,15 @@ class ChatActivity : AppCompatActivity() {
                 binding.tvChatSubtitle.text = text
                 binding.tvChatSubtitle.setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.status_amber_text))
                 updateChatStateOverlay(connectionHint = text)
+                // If WS failed before delivering the initial snapshot, promote HTTP fallback immediately.
+                val wsFailed = text.contains("断开") || text.contains("失败") ||
+                    text.contains("重置") || text.contains("重试")
+                if (wsFailed && isActivityStarted && !warmSession.initialized &&
+                    jumpBackfillJob == null && initialLoadJob?.isActive != true
+                ) {
+                    cancelInitialHttpFallback()
+                    fetchInitialChatForCurrentSession()
+                }
             } else {
                 updateModeBars()
             }
@@ -309,6 +321,7 @@ class ChatActivity : AppCompatActivity() {
     private var activeQuestionKey: String = ""
     private var initialLoadError: String = ""
     private var initialLoadJob: Job? = null
+    private var initialHttpFallbackJob: Job? = null
     private var lastSendOrStopActionAtMs: Long = 0L
     private var currentPendingQuestion: AgyPendingQuestion? = null
     private val questionStates = mutableListOf<QuestionDraftState>()
@@ -1887,6 +1900,23 @@ class ChatActivity : AppCompatActivity() {
         if (!force && now - lastMentionTabsFetchMs < 15_000L) {
             return
         }
+        // Reuse home screen's fresh conversations cache (<= 15s) instead of firing a duplicate
+        // GET /api/agy/conversations immediately upon entering ChatActivity.
+        if (!force && ChatSessionStore.hasFreshCachedConversations(boundHostId, 15_000L)) {
+            val updatedAtElapsed = ChatSessionStore.getCachedConversationsUpdatedAtElapsedMs(boundHostId)
+            val ageMs = if (updatedAtElapsed > 0L) {
+                (SystemClock.elapsedRealtime() - updatedAtElapsed).coerceIn(0L, 15_000L)
+            } else {
+                0L
+            }
+            lastMentionTabsFetchMs = now - ageMs
+            updateTeamBadgeUi()
+            if (pendingOpenMentionSheet) {
+                pendingOpenMentionSheet = false
+                presentMentionSessionSheet(ChatSessionStore.getCachedConversations(boundHostId)?.tabs.orEmpty())
+            }
+            return
+        }
         val app = AgyChatApp.instance
         if (app.getActiveHostId() != boundHostId || app.currentHostEpoch() != boundEpoch) return
         val reqTag = HostTag(boundHostId, boundEpoch)
@@ -2667,7 +2697,7 @@ class ChatActivity : AppCompatActivity() {
         if (!warmSession.initialized && jumpBackfillJob == null) {
             initialLoadError = ""
             updateChatStateOverlay()
-            fetchInitialChatForCurrentSession()
+            scheduleInitialHttpFallback()
         } else {
             syncFromWarmSession(isIncremental = true)
         }
@@ -3185,6 +3215,9 @@ class ChatActivity : AppCompatActivity() {
         if (warmSession.handedOffTo == null) {
             ChatSessionStore.saveDraft(warmSession, binding.etMessage.text.toString(), immediateSync = true)
         }
+        cancelInitialHttpFallback()
+        initialLoadJob?.cancel()
+        initialLoadJob = null
         ChatSessionStore.releaseTabBinding(warmSession, sessionListener)
 
         conversationId = newConvId
@@ -3259,7 +3292,7 @@ class ChatActivity : AppCompatActivity() {
             updateModeBars()
             renderQueuePanel()
             updateChatStateOverlay()
-            fetchInitialChatForCurrentSession()
+            scheduleInitialHttpFallback()
         }
         updateTeamBadgeUi()
         if (newConvId.isNotBlank() && boundPid > 0L) {
@@ -3281,6 +3314,9 @@ class ChatActivity : AppCompatActivity() {
         teamRefreshJob = null
         headerBadgeTickerJob?.cancel()
         headerBadgeTickerJob = null
+        cancelInitialHttpFallback()
+        initialLoadJob?.cancel()
+        initialLoadJob = null
         stopMonitorPulse()
         SessionNotifier.clearActiveChat(boundHostId, conversationId, boundPid)
         if (::warmSession.isInitialized && ::binding.isInitialized) {
@@ -3329,6 +3365,9 @@ class ChatActivity : AppCompatActivity() {
         slashCatalogJob?.cancel()
         mentionTabsFetchJob?.cancel()
         teamRefreshJob?.cancel()
+        cancelInitialHttpFallback()
+        initialLoadJob?.cancel()
+        initialLoadJob = null
         AgyChatApp.instance.removeHostSwitchListener(hostSwitchListener)
         if (::warmSession.isInitialized) {
             ChatSessionStore.detach(warmSession, sessionListener)
@@ -3841,6 +3880,11 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun syncFromWarmSession(isIncremental: Boolean, restoringFromCache: Boolean = false) {
+        if (warmSession.initialized) {
+            cancelInitialHttpFallback()
+            initialLoadJob?.cancel()
+            initialLoadJob = null
+        }
         if (warmSession.conversationId != conversationId) {
             conversationId = warmSession.conversationId
             if (activeSessionKind == "main") {
@@ -3914,11 +3958,36 @@ class ChatActivity : AppCompatActivity() {
         updateChatStateOverlay()
     }
 
+    private fun cancelInitialHttpFallback() {
+        initialHttpFallbackJob?.cancel()
+        initialHttpFallbackJob = null
+    }
+
+    private fun scheduleInitialHttpFallback(delayMs: Long = 2_500L) {
+        val targetSession = warmSession
+        cancelInitialHttpFallback()
+        initialHttpFallbackJob = scope.launch {
+            if (delayMs > 0L) {
+                delay(delayMs)
+            }
+            if (!isFinishing && !isDestroyed && isActivityStarted &&
+                warmSession === targetSession &&
+                !targetSession.initialized &&
+                jumpBackfillJob == null &&
+                initialLoadJob?.isActive != true &&
+                AgyChatApp.instance.currentHostEpoch() == boundEpoch
+            ) {
+                fetchInitialChatForCurrentSession()
+            }
+        }
+    }
+
     private fun fetchInitialChatForCurrentSession() {
         val targetSession = warmSession
         val targetConv = conversationId
         val targetPid = boundPid
         val reqTag = HostTag(boundHostId, boundEpoch)
+        cancelInitialHttpFallback()
         initialLoadJob?.cancel()
         initialLoadJob = scope.launch {
             try {
@@ -4847,6 +4916,9 @@ class ChatActivity : AppCompatActivity() {
             warmSession.savedTopOffset = curLm.findViewByPosition(firstPos)?.top ?: 0
             warmSession.savedAtBottom = !userScrolledUp
         }
+        cancelInitialHttpFallback()
+        initialLoadJob?.cancel()
+        initialLoadJob = null
         ChatSessionStore.detach(warmSession, sessionListener)
 
         val nextSession: ChatSessionStore.WarmSession
@@ -4932,7 +5004,7 @@ class ChatActivity : AppCompatActivity() {
             updateModeBars()
             renderQueuePanel()
             updateChatStateOverlay()
-            fetchInitialChatForCurrentSession()
+            scheduleInitialHttpFallback()
         }
         val toastMsg = if (targetIsMain) "已切回主会话" else "已切换到 $displayTitle"
         Toast.makeText(this, toastMsg, Toast.LENGTH_SHORT).show()
@@ -7309,6 +7381,8 @@ class ChatMessageAdapter(
 
     companion object {
         private const val INLINE_AUDIO_PLAYING_GREEN_FILL = 0xFF15803D.toInt()
+        private const val MARKDOWN_LRU_CAPACITY = 64
+        private const val MAX_CACHEABLE_MARKDOWN_CHARS = 32_768
 
         fun applyInlineAudioCardState(
             refs: InlineAudioCardRefs,
@@ -7759,6 +7833,33 @@ class ChatMessageAdapter(
     private var boundFileCardSeen = false
     private var fileCardsVersion: Long = 0L
 
+    // Per-Activity bounded caches (recreated on theme change & GC'd on Activity destroy)
+    private val segmentCache = LruCache<String, List<MarkdownRichSegmenter.Segment>>(MARKDOWN_LRU_CAPACITY)
+    private val proseSpannedCache = LruCache<String, Spanned>(MARKDOWN_LRU_CAPACITY)
+
+    private fun cachedSplitSegments(markdown: String): List<MarkdownRichSegmenter.Segment> {
+        if (markdown.length > MAX_CACHEABLE_MARKDOWN_CHARS) {
+            return MarkdownRichSegmenter.splitSegments(markdown)
+        }
+        segmentCache.get(markdown)?.let { return it }
+        val parsed = MarkdownRichSegmenter.splitSegments(markdown)
+        segmentCache.put(markdown, parsed)
+        return parsed
+    }
+
+    private fun applyCachedMarkdown(tv: TextView, prose: String) {
+        if (prose.length > MAX_CACHEABLE_MARKDOWN_CHARS) {
+            markwon.setMarkdown(tv, prose)
+            return
+        }
+        val cached = proseSpannedCache.get(prose) ?: markwon.toMarkdown(prose).also {
+            proseSpannedCache.put(prose, it)
+        }
+        // Always wrap cached Spanned in a fresh SpannableStringBuilder copy so two TextViews
+        // never share a mutable Spannable (preventing selection & span crosstalk).
+        markwon.setParsedMarkdown(tv, SpannableStringBuilder(cached))
+    }
+
     fun hasAnyBoundFileCards(): Boolean = boundFileCardSeen
 
     fun refreshFileCards() {
@@ -7803,6 +7904,8 @@ class ChatMessageAdapter(
                         is AssistantVH -> holder.bind(
                             item = item,
                             markwon = markwon,
+                            segmentSplitter = ::cachedSplitSegments,
+                            markdownApplier = ::applyCachedMarkdown,
                             scope = scope,
                             hostTag = hostTagProvider(),
                             expandedSet = expandedThinkingIds,
@@ -8230,6 +8333,8 @@ class ChatMessageAdapter(
         fun bind(
             item: AgyChatItem,
             markwon: Markwon,
+            segmentSplitter: (String) -> List<MarkdownRichSegmenter.Segment>,
+            markdownApplier: (TextView, String) -> Unit,
             scope: CoroutineScope,
             hostTag: HostTag,
             expandedSet: MutableSet<String>,
@@ -8253,6 +8358,8 @@ class ChatMessageAdapter(
                     bind(
                         item = item,
                         markwon = markwon,
+                        segmentSplitter = segmentSplitter,
+                        markdownApplier = markdownApplier,
                         scope = scope,
                         hostTag = hostTag,
                         expandedSet = expandedSet,
@@ -8360,7 +8467,7 @@ class ChatMessageAdapter(
                         onOpenUrl(url)
                     }
                 }
-                val segments = MarkdownRichSegmenter.splitSegments(item.content)
+                val segments = segmentSplitter(item.content)
                 detachSelectionViewsInTree(b.llAssistantBlocks, selectionController)
                 b.llAssistantBlocks.removeAllViews()
                 b.scrollCodeChips.visibility = View.GONE
@@ -8369,7 +8476,7 @@ class ChatMessageAdapter(
                     b.llAssistantBlocks.visibility = View.GONE
                     b.tvAssistantContent.visibility = View.VISIBLE
                     b.tvAssistantContent.highlightColor = ContextCompat.getColor(ctx, R.color.text_highlight)
-                    markwon.setMarkdown(b.tvAssistantContent, item.content)
+                    markdownApplier(b.tvAssistantContent, item.content)
                     UiFormatHelper.applyAliasMentionSpans(b.tvAssistantContent, onUserBubble = false)
                     SelectableLinkMovementMethod.applyTo(b.tvAssistantContent, scopedOpenUrl)
                     selectionController.attach(
@@ -8395,7 +8502,7 @@ class ChatMessageAdapter(
                                     setLineSpacing(0f, 1.3f)
                                     setTextIsSelectable(true)
                                 }
-                                markwon.setMarkdown(tv, seg.markdown)
+                                markdownApplier(tv, seg.markdown)
                                 UiFormatHelper.applyAliasMentionSpans(tv, onUserBubble = false)
                                 SelectableLinkMovementMethod.applyTo(tv, scopedOpenUrl)
                                 selectionController.attach(

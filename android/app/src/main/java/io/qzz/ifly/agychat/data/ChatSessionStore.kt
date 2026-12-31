@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import io.qzz.ifly.agychat.AgyChatApp
 import io.qzz.ifly.agychat.HostTag
 import io.qzz.ifly.agychat.PendingQuote
@@ -307,6 +308,7 @@ object ChatSessionStore {
 
     private val draftUnsupportedHostEpochs = ConcurrentHashMap<String, Long>()
     private val cachedConversationsByHost = ConcurrentHashMap<String, ConversationsPayload>()
+    private val cachedConversationsUpdatedAtByHost = ConcurrentHashMap<String, Long>()
     private val hiddenHistoryLock = Any()
     private val hiddenHistoryByHost = HashMap<String, LinkedHashSet<String>>()
 
@@ -454,9 +456,30 @@ object ChatSessionStore {
         return cachedConversationsByHost[hostId]
     }
 
+    fun getCachedConversationsUpdatedAtElapsedMs(
+        hostId: String = AgyChatApp.instance.getActiveHostId()
+    ): Long {
+        if (hostId.isBlank()) return 0L
+        return cachedConversationsUpdatedAtByHost[hostId] ?: 0L
+    }
+
+    fun hasFreshCachedConversations(
+        hostId: String = AgyChatApp.instance.getActiveHostId(),
+        maxAgeMs: Long = 15_000L
+    ): Boolean {
+        if (hostId.isBlank()) return false
+        val payload = cachedConversationsByHost[hostId] ?: return false
+        if (payload.tabs.isEmpty() && payload.conversations.isEmpty()) return false
+        val updatedAt = cachedConversationsUpdatedAtByHost[hostId] ?: return false
+        if (updatedAt <= 0L) return false
+        val ageMs = SystemClock.elapsedRealtime() - updatedAt
+        return ageMs in 0L until maxAgeMs
+    }
+
     fun putCachedConversations(hostId: String, payload: ConversationsPayload) {
         if (hostId.isBlank()) return
         cachedConversationsByHost[hostId] = payload
+        cachedConversationsUpdatedAtByHost[hostId] = SystemClock.elapsedRealtime()
         val tabByConvId = HashMap<String, AgyTabSummary>(payload.tabs.size)
         val tabByPid = HashMap<Long, AgyTabSummary>(payload.tabs.size)
         for (t in payload.tabs) {
@@ -808,6 +831,7 @@ object ChatSessionStore {
     fun clearHostCache(hostId: String) {
         if (hostId.isBlank()) return
         cachedConversationsByHost.remove(hostId)
+        cachedConversationsUpdatedAtByHost.remove(hostId)
         val toClose = mutableListOf<WarmSession>()
         synchronized(sessionsLock) {
             val it = sessions.entries.iterator()

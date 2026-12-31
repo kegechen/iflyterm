@@ -239,6 +239,8 @@ object MarkdownRichSegmenter {
  * - Styled fullscreen bottom-sheet viewer + single-cell long-press copy & raw Markdown copy
  */
 object MarkdownTableRenderer {
+    private const val INITIAL_INLINE_ROW_LIMIT = 15
+
     fun createTableCard(
         context: Context,
         table: MarkdownRichSegmenter.Segment.Table,
@@ -246,7 +248,8 @@ object MarkdownTableRenderer {
         onOpenUrl: (String) -> Unit,
         onCopyMarkdown: (String) -> Unit,
         allowFullscreen: Boolean = true,
-        initialCardMode: Boolean = false
+        initialCardMode: Boolean = false,
+        collapseLargeTable: Boolean = allowFullscreen
     ): LinearLayout {
         val dp = context.resources.displayMetrics.density
         val card = LinearLayout(context).apply {
@@ -258,6 +261,8 @@ object MarkdownTableRenderer {
         val rowCount = table.rows.size
         val isWide = colCount >= 4
         var cardMode = initialCardMode
+        var rowsExpanded = !collapseLargeTable || rowCount <= INITIAL_INLINE_ROW_LIMIT
+        var appendRemainingRows: (() -> Unit)? = null
 
         // Top toolbar
         val headerBar = LinearLayout(context).apply {
@@ -312,6 +317,42 @@ object MarkdownTableRenderer {
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
 
+        // Bottom lazy-expand bar for large tables (> 15 rows) to avoid synchronous main-thread jank
+        val expandBar = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setBackgroundColor(ContextCompat.getColor(context, R.color.bg_code_header))
+            visibility = View.GONE
+        }
+        expandBar.addView(
+            View(context).apply {
+                setBackgroundColor(ContextCompat.getColor(context, R.color.border_subtle))
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (1 * dp).toInt().coerceAtLeast(1))
+        )
+        val btnExpandRows = TextView(context).apply {
+            textSize = 12f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(ContextCompat.getColor(context, R.color.accent_blue_text))
+            setBackgroundResource(R.drawable.bg_option_selected_ripple)
+            gravity = Gravity.CENTER
+            minHeight = (36 * dp).toInt()
+            setPadding((16 * dp).toInt(), (6 * dp).toInt(), (16 * dp).toInt(), (6 * dp).toInt())
+            isClickable = true
+            isFocusable = true
+        }
+        expandBar.addView(
+            btnExpandRows,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (7 * dp).toInt()
+                bottomMargin = (7 * dp).toInt()
+            }
+        )
+        card.addView(
+            expandBar,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
         fun renderBody() {
             bodySlot.removeAllViews()
             tvMeta.text = if (isWide && !cardMode) {
@@ -320,10 +361,30 @@ object MarkdownTableRenderer {
                 "表格 · ${colCount}列×${rowCount}行"
             }
             btnToggleMode.text = if (cardMode) "表格视图" else "卡片视图"
-            if (cardMode) {
-                bodySlot.addView(buildCardListView(context, table, markwon, onOpenUrl))
+            val limit = if (rowsExpanded) rowCount else INITIAL_INLINE_ROW_LIMIT
+            val (view, appender) = if (cardMode) {
+                buildCardListView(context, table, markwon, onOpenUrl, limit)
             } else {
-                bodySlot.addView(buildHorizontalGridView(context, table, markwon, onOpenUrl))
+                buildHorizontalGridView(context, table, markwon, onOpenUrl, limit)
+            }
+            appendRemainingRows = appender
+            bodySlot.addView(view)
+            val remaining = rowCount - limit
+            if (!rowsExpanded && remaining > 0 && appender != null) {
+                btnExpandRows.text = "展开剩余 $remaining 行 ▾"
+                expandBar.visibility = View.VISIBLE
+            } else {
+                expandBar.visibility = View.GONE
+            }
+        }
+
+        btnExpandRows.setOnClickListener {
+            if (!rowsExpanded) {
+                rowsExpanded = true
+                expandBar.visibility = View.GONE
+                val appender = appendRemainingRows
+                appendRemainingRows = null
+                appender?.invoke()
             }
         }
 
@@ -387,8 +448,9 @@ object MarkdownTableRenderer {
         context: Context,
         table: MarkdownRichSegmenter.Segment.Table,
         markwon: Markwon,
-        onOpenUrl: (String) -> Unit
-    ): View {
+        onOpenUrl: (String) -> Unit,
+        initialRowLimit: Int
+    ): Pair<View, (() -> Unit)?> {
         val dp = context.resources.displayMetrics.density
         val isNight = ThemeHelper.isNightMode(context)
         val colWidths = computeColumnWidthsPx(context, table)
@@ -464,11 +526,22 @@ object MarkdownTableRenderer {
         }
 
         addRow(table.headers, isHeader = true, rowIndex = 0)
-        table.rows.forEachIndexed { idx, rowCells ->
-            addRow(rowCells, isHeader = false, rowIndex = idx)
+        val initialCount = minOf(table.rows.size, initialRowLimit)
+        for (idx in 0 until initialCount) {
+            addRow(table.rows[idx], isHeader = false, rowIndex = idx)
         }
 
-        return HorizontalScrollView(context).apply {
+        val appender: (() -> Unit)? = if (initialCount < table.rows.size) {
+            {
+                for (idx in initialCount until table.rows.size) {
+                    addRow(table.rows[idx], isHeader = false, rowIndex = idx)
+                }
+            }
+        } else {
+            null
+        }
+
+        val scrollView = HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = true
             isScrollbarFadingEnabled = false
             overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
@@ -477,14 +550,16 @@ object MarkdownTableRenderer {
                 ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             )
         }
+        return scrollView to appender
     }
 
     private fun buildCardListView(
         context: Context,
         table: MarkdownRichSegmenter.Segment.Table,
         markwon: Markwon,
-        onOpenUrl: (String) -> Unit
-    ): View {
+        onOpenUrl: (String) -> Unit,
+        initialRowLimit: Int
+    ): Pair<View, (() -> Unit)?> {
         val dp = context.resources.displayMetrics.density
         val list = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -500,10 +575,10 @@ object MarkdownTableRenderer {
                 textSize = 12.5f
                 setTextColor(labelColor)
             })
-            return list
+            return list to null
         }
 
-        table.rows.forEachIndexed { rowIdx, row ->
+        fun addCardRow(rowIdx: Int, row: List<String>) {
             val itemCard = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 setBackgroundResource(R.drawable.bg_option_normal)
@@ -559,7 +634,22 @@ object MarkdownTableRenderer {
                 }
             )
         }
-        return list
+
+        val initialCount = minOf(table.rows.size, initialRowLimit)
+        for (rowIdx in 0 until initialCount) {
+            addCardRow(rowIdx, table.rows[rowIdx])
+        }
+
+        val appender: (() -> Unit)? = if (initialCount < table.rows.size) {
+            {
+                for (rowIdx in initialCount until table.rows.size) {
+                    addCardRow(rowIdx, table.rows[rowIdx])
+                }
+            }
+        } else {
+            null
+        }
+        return list to appender
     }
 
     private fun showFullscreenTableSheet(
