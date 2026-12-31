@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
@@ -15,6 +16,7 @@ import android.os.Bundle
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.TouchDelegate
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -27,6 +29,9 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
 import io.qzz.ifly.agychat.AgyChatApp
@@ -113,15 +118,18 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
         ThemeHelper.applySystemBars(this)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            fitsSystemWindows = true
             setBackgroundColor(colorOf(R.color.bg_root))
         }
 
-        root.addView(buildTopBar())
+        val (topBarWrapper, topBarInner) = buildTopBar()
+        root.addView(topBarWrapper)
 
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -146,7 +154,40 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         )
 
+        val baseBarLeft = topBarInner.paddingLeft
+        val baseBarTop = topBarInner.paddingTop
+        val baseBarRight = topBarInner.paddingRight
+        val baseBarBottom = topBarInner.paddingBottom
+        val baseContentLeft = content.paddingLeft
+        val baseContentTop = content.paddingTop
+        val baseContentRight = content.paddingRight
+        val baseContentBottom = content.paddingBottom
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+            val topBars = insets.getInsets(
+                WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val navBars = insets.getInsets(
+                WindowInsetsCompat.Type.navigationBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val sideLeft = maxOf(topBars.left, navBars.left)
+            val sideRight = maxOf(topBars.right, navBars.right)
+            topBarInner.setPadding(
+                baseBarLeft + sideLeft,
+                baseBarTop + topBars.top,
+                baseBarRight + sideRight,
+                baseBarBottom
+            )
+            content.setPadding(
+                baseContentLeft + sideLeft,
+                baseContentTop,
+                baseContentRight + sideRight,
+                baseContentBottom + navBars.bottom
+            )
+            WindowInsetsCompat.CONSUMED
+        }
+
         setContentView(root)
+        ViewCompat.requestApplyInsets(root)
 
         refreshUi()
         refreshPcStatus()
@@ -195,23 +236,24 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         previewStateListener?.invoke(null, PreviewPlaybackState.IDLE)
     }
 
-    private fun buildTopBar(): LinearLayout {
+    private fun buildTopBar(): Pair<LinearLayout, LinearLayout> {
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(colorOf(R.color.bg_surface))
-            setPadding(dp(6), dp(6), dp(8), dp(6))
+            setPadding(dp(4), dp(4), dp(4), dp(4))
         }
 
         val btnBack = ImageButton(this).apply {
             setImageResource(R.drawable.ic_arrow_back)
             setColorFilter(colorOf(R.color.icon_primary))
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
             background = selectableBorderlessDrawable()
             contentDescription = "返回"
-            setPadding(dp(10), dp(10), dp(10), dp(10))
+            setPadding(dp(12), dp(12), dp(12), dp(12))
             setOnClickListener { finish() }
         }
-        bar.addView(btnBack, LinearLayout.LayoutParams(dp(44), dp(44)))
+        bar.addView(btnBack, LinearLayout.LayoutParams(dp(48), dp(48)))
 
         val tvTitle = TextView(this).apply {
             text = "语音助手"
@@ -225,21 +267,22 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         val btnRefresh = ImageButton(this).apply {
             setImageResource(R.drawable.ic_refresh)
             setColorFilter(colorOf(R.color.icon_secondary))
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
             background = selectableBorderlessDrawable()
             contentDescription = "刷新状态"
-            setPadding(dp(10), dp(10), dp(10), dp(10))
+            setPadding(dp(12), dp(12), dp(12), dp(12))
             setOnClickListener {
                 refreshPcStatus(showToast = true)
             }
         }
-        bar.addView(btnRefresh, LinearLayout.LayoutParams(dp(44), dp(44)))
+        bar.addView(btnRefresh, LinearLayout.LayoutParams(dp(48), dp(48)))
 
         val wrapper = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(bar)
             addView(dividerLine())
         }
-        return wrapper
+        return wrapper to bar
     }
 
     private fun buildHeroCard(): LinearLayout {
@@ -293,6 +336,8 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         heroBadge = TextView(this).apply {
             textSize = 11.5f
             setTypeface(typeface, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             setPadding(dp(10), dp(4), dp(10), dp(4))
         }
         topRow.addView(heroBadge, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -334,20 +379,22 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         group.addView(nameRow)
         group.addView(insetDivider())
 
-        // Row 2: TTS Voice + inline preview pill
+        // Row 2: TTS Voice + inline preview pill (expanded 48dp hit box prevents accidental row selection)
         val voiceRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(48)
             background = selectableRectDrawable()
             isClickable = true
             isFocusable = true
-            setPadding(dp(14), dp(13), dp(14), dp(13))
+            setPadding(dp(14), dp(4), dp(6), dp(4))
             setOnClickListener { showVoiceSelectSheet() }
         }
         voiceRow.addView(TextView(this).apply {
             text = "播报音色"
             textSize = 14.5f
             setTextColor(colorOf(R.color.text_primary))
+            setPadding(0, dp(9), 0, dp(9))
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
         valVoiceName = TextView(this).apply {
@@ -355,23 +402,52 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
             setTextColor(colorOf(R.color.text_secondary))
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(9), 0, dp(9))
         }
         voiceRow.addView(valVoiceName, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            marginEnd = dp(8)
+            marginEnd = dp(4)
         })
 
         btnPreviewPill = TextView(this).apply {
             text = "试听"
             textSize = 12f
             setTypeface(typeface, Typeface.BOLD)
-            setTextColor(colorOf(R.color.accent_blue))
-            setBackgroundResource(R.drawable.bg_pill)
-            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setTextColor(colorOf(R.color.accent_blue_text))
+            setBackgroundResource(R.drawable.bg_pill_ripple)
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            contentDescription = "试听当前播报音色"
+            setPadding(dp(12), dp(6), dp(12), dp(6))
             isClickable = true
             isFocusable = true
             setOnClickListener { toggleVoicePreview() }
         }
-        voiceRow.addView(btnPreviewPill)
+        val previewHitBox = FrameLayout(this).apply {
+            minimumWidth = dp(48)
+            minimumHeight = dp(48)
+            setPadding(dp(6), dp(4), dp(8), dp(4))
+            isClickable = true
+            isFocusable = false
+            setOnClickListener { btnPreviewPill.performClick() }
+            addView(
+                btnPreviewPill,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.CENTER
+                )
+            )
+            addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                if (v.width > 0 && v.height > 0) {
+                    v.touchDelegate = TouchDelegate(Rect(0, 0, v.width, v.height), btnPreviewPill)
+                }
+            }
+        }
+        voiceRow.addView(
+            previewHitBox,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
         group.addView(voiceRow)
         group.addView(insetDivider())
 
@@ -448,7 +524,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
             text = "清理离线模型"
             textSize = 14f
             setTypeface(typeface, Typeface.BOLD)
-            setTextColor(colorOf(R.color.status_red))
+            setTextColor(colorOf(R.color.danger_text))
             gravity = Gravity.CENTER
             background = selectableRectDrawable()
             isClickable = true
@@ -567,14 +643,20 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
             hasInstalled -> "已就绪"
             else -> "未安装"
         }
-        val badgeColor = when {
+        val badgeTextColor = when {
+            installing -> colorOf(R.color.accent_blue_text)
+            ready -> colorOf(R.color.status_green_text)
+            hasInstalled -> colorOf(R.color.status_amber_text)
+            else -> colorOf(R.color.text_muted)
+        }
+        val badgeTintColor = when {
             installing -> colorOf(R.color.accent_blue)
             ready -> colorOf(R.color.status_green)
             hasInstalled -> colorOf(R.color.status_amber)
             else -> colorOf(R.color.text_muted)
         }
-        heroBadge.setTextColor(badgeColor)
-        heroBadge.background = roundedRect(withAlpha(badgeColor, 26), dp(99).toFloat())
+        heroBadge.setTextColor(badgeTextColor)
+        heroBadge.background = roundedRect(withAlpha(badgeTintColor, 24), dp(99).toFloat())
         heroIcon.setColorFilter(if (hasInstalled) colorOf(R.color.status_green) else colorOf(R.color.accent_blue))
 
         // Grouped values
@@ -660,7 +742,11 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                 isInst -> "启用"
                 else -> "下载"
             }
-            val pillColor = when {
+            val pillTextColor = when {
+                isAct -> colorOf(R.color.status_green_text)
+                else -> colorOf(R.color.accent_blue_text)
+            }
+            val pillTintColor = when {
                 isAct -> colorOf(R.color.status_green)
                 else -> colorOf(R.color.accent_blue)
             }
@@ -668,8 +754,10 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                 text = pillText
                 textSize = 12f
                 setTypeface(typeface, Typeface.BOLD)
-                setTextColor(pillColor)
-                background = roundedRect(withAlpha(pillColor, 24), dp(99).toFloat())
+                setTextColor(pillTextColor)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                background = roundedRect(withAlpha(pillTintColor, 24), dp(99).toFloat())
                 setPadding(dp(12), dp(5), dp(12), dp(5))
             }
             row.addView(pill)
@@ -863,11 +951,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
             var activePreviewState = PreviewPlaybackState.IDLE
             val isNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
                 Configuration.UI_MODE_NIGHT_YES
-            val badgeAccentColor = if (isNight) {
-                Color.parseColor("#93C5FD")
-            } else {
-                Color.parseColor("#1D4ED8")
-            }
+            val badgeAccentColor = colorOf(R.color.accent_blue_text)
             val rowRippleColor = withAlpha(colorOf(R.color.accent_blue), if (isNight) 44 else 32)
             fun makeOptionBackground(selected: Boolean): RippleDrawable {
                 val content = ContextCompat.getDrawable(

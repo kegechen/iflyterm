@@ -3,9 +3,11 @@ package io.qzz.ifly.agychat.voice
 import android.app.Activity
 import android.app.Application
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.os.Bundle
 import android.text.TextUtils
 import android.util.TypedValue
@@ -149,7 +151,7 @@ object GlobalVoiceCallBanner {
             val card = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(10), dp(8), dp(8), dp(8))
+                setPadding(dp(12), dp(8), dp(10), dp(8))
                 isClickable = true
                 isFocusable = true
                 if (!useInlineTopSlot) {
@@ -187,34 +189,37 @@ object GlobalVoiceCallBanner {
             textCol.addView(title)
             textCol.addView(subtitle)
             card.addView(textCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(6)
+                marginEnd = dp(8)
             })
 
             val muteBtn = ImageButton(activity).apply {
                 setImageResource(R.drawable.ic_call_mic_on)
                 scaleType = ImageView.ScaleType.CENTER_INSIDE
-                setPadding(dp(8), dp(8), dp(8), dp(8))
+                setPadding(dp(11), dp(11), dp(11), dp(11))
                 contentDescription = "静音或恢复麦克风"
                 setOnClickListener {
                     VoiceSessionService.sendCommand(activity, VoiceSessionService.ACTION_TOGGLE_PAUSE)
                 }
             }
-            card.addView(muteBtn, LinearLayout.LayoutParams(dp(34), dp(34)).apply {
-                marginEnd = dp(6)
+            card.addView(muteBtn, LinearLayout.LayoutParams(dp(44), dp(44)).apply {
+                marginEnd = dp(12)
             })
 
             val hangupBtn = ImageButton(activity).apply {
                 setImageResource(R.drawable.ic_call_hangup)
                 setColorFilter(Color.WHITE)
                 scaleType = ImageView.ScaleType.CENTER_INSIDE
-                setPadding(dp(8), dp(8), dp(8), dp(8))
-                background = circleDrawable(ContextCompat.getColor(activity, R.color.status_red))
+                setPadding(dp(11), dp(11), dp(11), dp(11))
+                background = circleRippleDrawable(
+                    ContextCompat.getColor(activity, R.color.status_red),
+                    Color.argb(68, 255, 255, 255)
+                )
                 contentDescription = "挂断语音通话"
                 setOnClickListener {
                     VoiceSessionService.sendCommand(activity, VoiceSessionService.ACTION_STOP)
                 }
             }
-            card.addView(hangupBtn, LinearLayout.LayoutParams(dp(34), dp(34)))
+            card.addView(hangupBtn, LinearLayout.LayoutParams(dp(44), dp(44)))
 
             wrapper.addView(
                 card,
@@ -241,8 +246,17 @@ object GlobalVoiceCallBanner {
                 )
                 content.addView(wrapper, lp)
                 ViewCompat.setOnApplyWindowInsetsListener(wrapper) { v, insets ->
-                    val navBottom = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
-                    v.setPadding(dp(12), dp(6), dp(12), navBottom + dp(12))
+                    val safeBars = insets.getInsets(
+                        WindowInsetsCompat.Type.navigationBars() or WindowInsetsCompat.Type.displayCutout()
+                    )
+                    val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+                    val extraBottom = maxOf(safeBars.bottom, imeBottom)
+                    v.setPadding(
+                        dp(12) + safeBars.left,
+                        dp(6),
+                        dp(12) + safeBars.right,
+                        extraBottom + dp(12)
+                    )
                     insets
                 }
                 ViewCompat.requestApplyInsets(wrapper)
@@ -283,12 +297,22 @@ object GlobalVoiceCallBanner {
 
             if (lastAccent != accent) {
                 lastAccent = accent
-                cardView?.background = GradientDrawable().apply {
+                val contentBg = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
                     cornerRadius = dp(12).toFloat()
                     setColor(blendAlpha(accent, 22))
                     setStroke(dp(1), blendAlpha(accent, 88))
                 }
+                val maskBg = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(12).toFloat()
+                    setColor(Color.WHITE)
+                }
+                cardView?.background = RippleDrawable(
+                    ColorStateList.valueOf(blendAlpha(accent, 42)),
+                    contentBg,
+                    maskBg
+                )
             }
 
             if (lastMuted != muted) {
@@ -296,13 +320,20 @@ object GlobalVoiceCallBanner {
                 btnMute?.apply {
                     setImageResource(if (muted) R.drawable.ic_call_mic_off else R.drawable.ic_call_mic_on)
                     setColorFilter(
-                        if (muted) ContextCompat.getColor(activity, R.color.status_amber)
+                        if (muted) ContextCompat.getColor(activity, R.color.status_amber_text)
                         else ContextCompat.getColor(activity, R.color.icon_primary)
                     )
-                    background = circleDrawable(
-                        if (muted) blendAlpha(ContextCompat.getColor(activity, R.color.status_amber), 38)
-                        else ContextCompat.getColor(activity, R.color.bg_surface)
-                    )
+                    val fillColor = if (muted) {
+                        blendAlpha(ContextCompat.getColor(activity, R.color.status_amber), 38)
+                    } else {
+                        ContextCompat.getColor(activity, R.color.bg_surface)
+                    }
+                    val rippleColor = if (muted) {
+                        blendAlpha(ContextCompat.getColor(activity, R.color.status_amber), 68)
+                    } else {
+                        blendAlpha(ContextCompat.getColor(activity, R.color.text_primary), 36)
+                    }
+                    background = circleRippleDrawable(fillColor, rippleColor)
                     contentDescription = if (muted) "恢复麦克风收音" else "静音麦克风（保留播报）"
                 }
             }
@@ -335,7 +366,7 @@ object GlobalVoiceCallBanner {
             when {
                 st.pendingDispatch != null -> {
                     subView.text = "⚡ 有待确认派发指令 · 点此返回对话"
-                    subView.setTextColor(ContextCompat.getColor(activity, R.color.status_amber))
+                    subView.setTextColor(ContextCompat.getColor(activity, R.color.status_amber_text))
                 }
                 muted && st.phase != VoiceSessionService.Phase.SPEAKING -> {
                     val target = st.focusTitle.ifBlank { "当前会话" }
@@ -428,9 +459,16 @@ object GlobalVoiceCallBanner {
             activity.resources.displayMetrics
         ).toInt()
 
-        private fun circleDrawable(color: Int): GradientDrawable = GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setColor(color)
+        private fun circleRippleDrawable(fillColor: Int, rippleColor: Int): RippleDrawable {
+            val content = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(fillColor)
+            }
+            val mask = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.WHITE)
+            }
+            return RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask)
         }
 
         private fun blendAlpha(color: Int, alpha: Int): Int = Color.argb(

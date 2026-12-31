@@ -2,19 +2,24 @@ package io.qzz.ifly.agychat.voice
 
 import android.app.Activity
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
 import android.view.Gravity
 import android.view.View
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
+import androidx.core.view.WindowInsetsControllerCompat
+import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
+import io.qzz.ifly.agychat.MaxHeightScrollView
 import io.qzz.ifly.agychat.R
+import io.qzz.ifly.agychat.ThemeHelper
 import java.lang.ref.WeakReference
 
 /**
@@ -146,11 +151,18 @@ object VoiceAudioRouteSheet {
                 gravity = Gravity.CENTER_VERTICAL
                 isClickable = true
                 isFocusable = true
-                background = GradientDrawable().apply {
-                    setColor(if (selected) 0xFF172554.toInt() else 0xFF1E293B.toInt())
-                    cornerRadius = dp(14).toFloat()
-                    setStroke(dp(1), if (selected) accentColor else 0xFF334155.toInt())
-                }
+                background = RippleDrawable(
+                    ColorStateList.valueOf(0x33FFFFFF),
+                    GradientDrawable().apply {
+                        setColor(if (selected) 0xFF172554.toInt() else 0xFF1E293B.toInt())
+                        cornerRadius = dp(14).toFloat()
+                        setStroke(dp(1), if (selected) accentColor else 0xFF334155.toInt())
+                    },
+                    GradientDrawable().apply {
+                        setColor(Color.WHITE)
+                        cornerRadius = dp(14).toFloat()
+                    }
+                )
                 setPadding(dp(14), dp(12), dp(14), dp(12))
                 setOnClickListener {
                     onClick()
@@ -328,7 +340,8 @@ object VoiceAudioRouteSheet {
             }
         }
 
-        val scrollView = ScrollView(context).apply {
+        val maxScrollH = (context.resources.displayMetrics.heightPixels * 0.62f).toInt()
+        val scrollView = MaxHeightScrollView(context, maxScrollH).apply {
             isVerticalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
             addView(scrollContent)
@@ -337,7 +350,23 @@ object VoiceAudioRouteSheet {
             scrollView,
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         )
+        ThemeHelper.applyBottomSheetInsets(root, dp(26), scrollView = scrollView)
 
+        dialog.setOnShowListener {
+            val bs = dialog.findViewById<View>(com.google.android.material.R.id.design_bottom_sheet)
+            if (bs != null) {
+                bs.setBackgroundColor(Color.TRANSPARENT)
+                BottomSheetBehavior.from(bs).apply {
+                    peekHeight = context.resources.displayMetrics.heightPixels
+                    isFitToContents = true
+                    skipCollapsed = true
+                    state = BottomSheetBehavior.STATE_EXPANDED
+                }
+            }
+            dialog.window?.let { win ->
+                WindowInsetsControllerCompat(win, win.decorView).isAppearanceLightNavigationBars = false
+            }
+        }
         dialog.setOnDismissListener {
             if (activeDialogRef?.get() === dialog) {
                 activeDialogRef = null

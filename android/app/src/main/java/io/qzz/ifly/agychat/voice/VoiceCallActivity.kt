@@ -6,17 +6,23 @@ import android.animation.PropertyValuesHolder
 import android.animation.ValueAnimator
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.widget.FrameLayout
+import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -25,6 +31,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -72,12 +79,17 @@ class VoiceCallActivity : AppCompatActivity() {
     private lateinit var focusSessionBadge: TextView
     private lateinit var voicePickerPill: TextView
 
+    private lateinit var orbContainer: LinearLayout
+    private lateinit var orbStack: FrameLayout
     private lateinit var orbOuterGlow: View
     private lateinit var orbInnerCircle: FrameLayout
     private lateinit var orbCenterText: TextView
     private lateinit var statusLineText: TextView
     private var orbAnimator: ObjectAnimator? = null
     private var lastOrbPhase: VoiceSessionService.Phase? = null
+
+    private lateinit var permissionDeniedCard: LinearLayout
+    private lateinit var permissionRetryBtn: TextView
 
     private lateinit var transcriptScroll: ScrollView
     private lateinit var transcriptContainer: LinearLayout
@@ -103,6 +115,7 @@ class VoiceCallActivity : AppCompatActivity() {
     private lateinit var micBtnIcon: ImageView
     private lateinit var micBtnLabel: TextView
     private lateinit var hangupBtnCircle: FrameLayout
+    private lateinit var hangupBtnIcon: ImageView
     private lateinit var hangupBtnLabel: TextView
     private lateinit var speakerBtnCircle: FrameLayout
     private lateinit var speakerBtnIcon: ImageView
@@ -117,6 +130,15 @@ class VoiceCallActivity : AppCompatActivity() {
     private var pendingFocusWtPid: Long = 0L
     private var pendingFocusTitle: String = ""
     private var activeSheet: BottomSheetDialog? = null
+    private var micPermissionDenied: Boolean = false
+    private var compactOrbApplied: Boolean? = null
+    private var lastInsetsTop: Int = 0
+    private var lastInsetsBottom: Int = 0
+    private var baseTopBarTopPad: Int = 0
+    private var baseBottomDockBottomPad: Int = 0
+
+    private val darkIconTint = 0xFF0F172A.toInt()
+    private val lightIconTint = Color.WHITE
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -124,8 +146,13 @@ class VoiceCallActivity : AppCompatActivity() {
         val micOk = grants[Manifest.permission.RECORD_AUDIO] == true ||
             ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (micOk) {
+            micPermissionDenied = false
+            permissionDeniedCard.visibility = View.GONE
+            liveCaptionCard.visibility = View.VISIBLE
             startVoiceServiceIfReady()
         } else {
+            micPermissionDenied = true
+            renderMicPermissionDeniedState()
             Toast.makeText(this, "需要麦克风权限才能发起语音通话", Toast.LENGTH_LONG).show()
         }
     }
@@ -169,6 +196,17 @@ class VoiceCallActivity : AppCompatActivity() {
         headerTitleText.text = name
         orbCenterText.text = name.take(4)
         voicePickerPill.text = "${voiceOpt.shortLabel} ▾"
+        voicePickerPill.contentDescription = "切换播报音色，当前${voiceOpt.shortLabel}"
+        if (micPermissionDenied &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        ) {
+            micPermissionDenied = false
+            permissionDeniedCard.visibility = View.GONE
+            liveCaptionCard.visibility = View.VISIBLE
+            if (!VoiceSessionService.isRunning()) {
+                startVoiceServiceIfReady()
+            }
+        }
         if (VoiceSessionService.isRunning()) {
             VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
         }
@@ -271,6 +309,7 @@ class VoiceCallActivity : AppCompatActivity() {
                     onClick = {
                         VoiceModelPluginStore.setTtsVoice(this, opt.id)
                         voicePickerPill.text = "${opt.shortLabel} ▾"
+                        voicePickerPill.contentDescription = "切换播报音色，当前${opt.shortLabel}"
                         if (VoiceSessionService.isRunning()) {
                             VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
                         }
@@ -297,18 +336,18 @@ class VoiceCallActivity : AppCompatActivity() {
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(12), dp(16), dp(8))
+            setPadding(dp(12), dp(8), dp(12), dp(6))
         }
-        val minimizeBtn = TextView(this).apply {
-            text = "⌄"
-            textSize = 22f
-            setTextColor(0xFFE2E8F0.toInt())
-            gravity = Gravity.CENTER
-            background = pillBg(0x1FFFFFFF, dp(20).toFloat())
+        val minimizeBtn = ImageButton(this).apply {
+            setImageResource(R.drawable.ic_voice_chevron_down)
+            setColorFilter(0xFFE2E8F0.toInt())
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            background = circleRippleBg(0x1FFFFFFF, 0x44FFFFFF)
             contentDescription = "收起后台继续通话"
             setOnClickListener { finish() }
         }
-        topBar.addView(minimizeBtn, LinearLayout.LayoutParams(dp(40), dp(40)))
+        topBar.addView(minimizeBtn, LinearLayout.LayoutParams(dp(48), dp(48)))
 
         val titleCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -338,16 +377,24 @@ class VoiceCallActivity : AppCompatActivity() {
             text = "${voiceOpt.shortLabel} ▾"
             textSize = 11.5f
             setTextColor(0xFFE2E8F0.toInt())
-            background = pillBg(0x1FFFFFFF, dp(16).toFloat())
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            maxWidth = dp(116)
+            minHeight = dp(36)
+            background = pillRippleBg(0x1FFFFFFF, dp(18).toFloat())
+            contentDescription = "切换播报音色，当前${voiceOpt.shortLabel}"
             setPadding(dp(10), dp(6), dp(10), dp(6))
+            isClickable = true
+            isFocusable = true
             setOnClickListener { showQuickVoicePicker() }
         }
-        val settingsBtn = TextView(this).apply {
-            text = "⚙"
-            textSize = 17f
-            setTextColor(0xFFE2E8F0.toInt())
-            gravity = Gravity.CENTER
-            background = pillBg(0x1FFFFFFF, dp(18).toFloat())
+        val settingsBtn = ImageButton(this).apply {
+            setImageResource(R.drawable.ic_voice_settings)
+            setColorFilter(0xFFE2E8F0.toInt())
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            background = circleRippleBg(0x1FFFFFFF, 0x44FFFFFF)
             contentDescription = "语音设置"
             setOnClickListener {
                 startActivity(Intent(this@VoiceCallActivity, VoicePluginSettingsActivity::class.java))
@@ -356,7 +403,7 @@ class VoiceCallActivity : AppCompatActivity() {
         topBar.addView(voicePickerPill, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
             marginEnd = dp(6)
         })
-        topBar.addView(settingsBtn, LinearLayout.LayoutParams(dp(36), dp(36)))
+        topBar.addView(settingsBtn, LinearLayout.LayoutParams(dp(48), dp(48)))
         rootLayout.addView(topBar)
 
         // Optional bound conversation pill
@@ -378,23 +425,26 @@ class VoiceCallActivity : AppCompatActivity() {
         )
 
         // --- 2. Compact Animated Voice Orb + Status Line (Doubao-style) ---
-        val orbContainer = LinearLayout(this).apply {
+        orbContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             setPadding(0, dp(4), 0, dp(8))
         }
-        val orbStack = FrameLayout(this).apply {
+        orbStack = FrameLayout(this).apply {
             isClickable = true
             isFocusable = true
+            foreground = circleRippleBg(Color.TRANSPARENT, 0x33FFFFFF)
+            contentDescription = "语音通话球，点击立即发送当前语音"
             setOnClickListener {
                 if (!VoiceSessionService.isRunning()) {
-                    requestPermissionsAndStart()
+                    retryMicPermissionOrStart()
                 } else {
                     VoiceSessionService.sendCommand(this@VoiceCallActivity, VoiceSessionService.ACTION_SEND_NOW)
                 }
             }
         }
         orbOuterGlow = View(this).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             background = circleGradient(0x4438BDF8, 0x0538BDF8)
         }
         orbInnerCircle = FrameLayout(this).apply {
@@ -422,6 +472,50 @@ class VoiceCallActivity : AppCompatActivity() {
         orbContainer.addView(statusLineText)
         rootLayout.addView(orbContainer)
 
+        // --- 2a. Mic Permission Denied Recovery Card ---
+        permissionDeniedCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            background = pillBg(0x28EF4444, dp(16).toFloat(), strokeColor = 0x66F87171)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        permissionDeniedCard.addView(TextView(this).apply {
+            text = "未获得麦克风权限"
+            textSize = 14f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(0xFFFECACA.toInt())
+        })
+        permissionDeniedCard.addView(TextView(this).apply {
+            text = "语音通话需要访问麦克风，当前未授权因此无法建立连接。请重新授权、前往系统设置开启，或返回上一页。"
+            textSize = 12.5f
+            setTextColor(0xFFF8FAFC.toInt())
+            setLineSpacing(0f, 1.28f)
+            setPadding(0, dp(4), 0, dp(10))
+        })
+        val permBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        permissionRetryBtn = createActionChip("重新授权", 0xFF047857.toInt(), Color.WHITE) {
+            retryMicPermissionOrStart()
+        }
+        val permSettingsBtn = createActionChip("系统设置", 0x33FFFFFF, Color.WHITE) {
+            openAppPermissionSettings()
+        }
+        val permBackBtn = createActionChip("返回", 0x26EF4444, 0xFFFECACA.toInt()) {
+            finish()
+        }
+        permBtnRow.addView(permissionRetryBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+        permBtnRow.addView(permSettingsBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+        permBtnRow.addView(permBackBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        permissionDeniedCard.addView(permBtnRow)
+        rootLayout.addView(
+            permissionDeniedCard,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(dp(16), 0, dp(16), dp(8))
+            }
+        )
+
         // --- 2b. Soft-Mute Speech Reminder Banner (one-tap idempotent unmute recovery) ---
         mutedSpeechBanner = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -436,7 +530,7 @@ class VoiceCallActivity : AppCompatActivity() {
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(0xFFFEF3C7.toInt())
         }
-        mutedSpeechBannerBtn = createActionChip("打开麦克风", 0xFF10B981.toInt(), Color.WHITE) {
+        mutedSpeechBannerBtn = createActionChip("打开麦克风", 0xFF047857.toInt(), Color.WHITE) {
             VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_UNMUTE_MIC)
         }
         mutedSpeechBanner.addView(
@@ -480,7 +574,7 @@ class VoiceCallActivity : AppCompatActivity() {
             setPadding(0, 0, 0, dp(6))
         }
         val dispatchBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        dispatchConfirmBtn = createActionChip("确认派发", 0xFF10B981.toInt(), Color.WHITE) {
+        dispatchConfirmBtn = createActionChip("确认派发", 0xFF047857.toInt(), Color.WHITE) {
             VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_CONFIRM_DISPATCH) {
                 putExtra(VoiceSessionService.EXTRA_ENQUEUE_IF_BUSY, true)
             }
@@ -527,7 +621,7 @@ class VoiceCallActivity : AppCompatActivity() {
         liveCaptionText = TextView(this).apply {
             textSize = 14.5f
             setTextColor(0xFFF1F5F9.toInt())
-            setHintTextColor(0xFF64748B.toInt())
+            setHintTextColor(0xFF94A3B8.toInt())
             hint = "直接开口说话，停顿思考不会打断..."
         }
         commitBufferBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
@@ -575,9 +669,10 @@ class VoiceCallActivity : AppCompatActivity() {
         // Left: Mic Mute / Unmute
         val micCol = createDockColumn()
         micBtnCircle = FrameLayout(this).apply {
-            background = circleBg(0x29FFFFFF)
+            background = circleRippleBg(0x29FFFFFF, 0x44FFFFFF)
             isClickable = true
             isFocusable = true
+            contentDescription = "静音麦克风，长按切换音频路由"
             setOnClickListener {
                 VoiceSessionService.sendCommand(this@VoiceCallActivity, VoiceSessionService.ACTION_TOGGLE_PAUSE)
             }
@@ -588,7 +683,9 @@ class VoiceCallActivity : AppCompatActivity() {
         }
         micBtnIcon = ImageView(this).apply {
             setImageResource(R.drawable.ic_call_mic_on)
+            setColorFilter(lightIconTint)
             scaleType = ImageView.ScaleType.CENTER_INSIDE
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         micBtnCircle.addView(micBtnIcon, FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER))
         micBtnLabel = createDockLabel("麦克风已开")
@@ -598,24 +695,27 @@ class VoiceCallActivity : AppCompatActivity() {
         // Center: Red Hang Up (or Re-dial when idle)
         val hangupCol = createDockColumn()
         hangupBtnCircle = FrameLayout(this).apply {
-            background = circleBg(0xFFEF4444.toInt())
+            background = circleRippleBg(0xFFDC2626.toInt(), 0x44FFFFFF)
             elevation = dp(6).toFloat()
             isClickable = true
             isFocusable = true
+            contentDescription = "挂断语音通话"
             setOnClickListener {
                 if (!VoiceSessionService.isRunning()) {
-                    requestPermissionsAndStart()
+                    retryMicPermissionOrStart()
                 } else {
                     VoiceSessionService.sendCommand(this@VoiceCallActivity, VoiceSessionService.ACTION_STOP)
                     finish()
                 }
             }
         }
-        val hangupIcon = ImageView(this).apply {
+        hangupBtnIcon = ImageView(this).apply {
             setImageResource(R.drawable.ic_call_hangup)
+            setColorFilter(lightIconTint)
             scaleType = ImageView.ScaleType.CENTER_INSIDE
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
-        hangupBtnCircle.addView(hangupIcon, FrameLayout.LayoutParams(dp(32), dp(32), Gravity.CENTER))
+        hangupBtnCircle.addView(hangupBtnIcon, FrameLayout.LayoutParams(dp(32), dp(32), Gravity.CENTER))
         hangupBtnLabel = createDockLabel("挂断")
         hangupCol.addView(hangupBtnCircle, LinearLayout.LayoutParams(dp(72), dp(72)))
         hangupCol.addView(hangupBtnLabel, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) })
@@ -623,9 +723,10 @@ class VoiceCallActivity : AppCompatActivity() {
         // Right: Speaker / Earpiece Toggle
         val speakerCol = createDockColumn()
         speakerBtnCircle = FrameLayout(this).apply {
-            background = circleBg(Color.WHITE)
+            background = circleRippleBg(Color.WHITE, 0x330F172A)
             isClickable = true
             isFocusable = true
+            contentDescription = "当前扬声器已开，点击切换扬声器或音频路由，长按打开音频路由选择"
             setOnClickListener {
                 if (VoiceAudioRouteSheet.hasAnyExternalHeadset(this@VoiceCallActivity)) {
                     VoiceAudioRouteSheet.show(this@VoiceCallActivity)
@@ -640,7 +741,9 @@ class VoiceCallActivity : AppCompatActivity() {
         }
         speakerBtnIcon = ImageView(this).apply {
             setImageResource(R.drawable.ic_call_speaker_on)
+            setColorFilter(darkIconTint)
             scaleType = ImageView.ScaleType.CENTER_INSIDE
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         speakerBtnCircle.addView(speakerBtnIcon, FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER))
         speakerBtnLabel = createDockLabel("扬声器已开")
@@ -652,18 +755,120 @@ class VoiceCallActivity : AppCompatActivity() {
         bottomDock.addView(speakerCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         rootLayout.addView(bottomDock)
 
-        // Apply edge-to-edge insets cleanly
-        val baseTopPad = topBar.paddingTop
-        val baseBottomPad = bottomDock.paddingBottom
+        // Apply edge-to-edge insets cleanly (including landscape left/right system bars & display cutouts)
+        baseTopBarTopPad = topBar.paddingTop
+        baseBottomDockBottomPad = bottomDock.paddingBottom
         ViewCompat.setOnApplyWindowInsetsListener(rootLayout) { _, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
-            topBar.setPadding(topBar.paddingLeft, baseTopPad + bars.top, topBar.paddingRight, topBar.paddingBottom)
-            bottomDock.setPadding(bottomDock.paddingLeft, bottomDock.paddingTop, bottomDock.paddingRight, baseBottomPad + bars.bottom)
+            lastInsetsTop = bars.top
+            lastInsetsBottom = bars.bottom
+            rootLayout.setPadding(bars.left, 0, bars.right, 0)
+            topBar.setPadding(topBar.paddingLeft, baseTopBarTopPad + bars.top, topBar.paddingRight, topBar.paddingBottom)
+            bottomDock.setPadding(bottomDock.paddingLeft, bottomDock.paddingTop, bottomDock.paddingRight, baseBottomDockBottomPad + bars.bottom)
+            applyResponsiveOrbSizing()
             WindowInsetsCompat.CONSUMED
+        }
+        rootLayout.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
+            if ((bottom - top) != (oldBottom - oldTop)) {
+                applyResponsiveOrbSizing()
+            }
         }
 
         setContentView(rootLayout)
+        applyResponsiveOrbSizing()
         ViewCompat.requestApplyInsets(rootLayout)
+    }
+
+    private fun retryMicPermissionOrStart() {
+        val micGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        if (micGranted) {
+            micPermissionDenied = false
+            permissionDeniedCard.visibility = View.GONE
+            liveCaptionCard.visibility = View.VISIBLE
+            requestPermissionsAndStart()
+            return
+        }
+        if (micPermissionDenied && !ActivityCompat.shouldShowRequestPermissionRationale(this, Manifest.permission.RECORD_AUDIO)) {
+            openAppPermissionSettings()
+        } else {
+            requestPermissionsAndStart()
+        }
+    }
+
+    private fun openAppPermissionSettings() {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.fromParts("package", packageName, null)
+        }
+        runCatching { startActivity(intent) }.onFailure {
+            Toast.makeText(this, "无法打开系统应用设置，请手动开启麦克风权限", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun renderMicPermissionDeniedState() {
+        callTimerText.text = "需要麦克风权限"
+        statusLineText.text = "麦克风权限被拒绝，无法发起语音通话"
+        updateOrbAnimation(VoiceSessionService.Phase.ERROR)
+        permissionDeniedCard.visibility = View.VISIBLE
+        liveCaptionCard.visibility = View.GONE
+        val canRePrompt = ActivityCompat.shouldShowRequestPermissionRationale(this, Manifest.permission.RECORD_AUDIO)
+        permissionRetryBtn.text = if (canRePrompt) "重新授权" else "前往授权"
+        permissionRetryBtn.contentDescription = permissionRetryBtn.text
+        orbStack.contentDescription = "未获得麦克风权限，点击重新申请权限"
+        hangupBtnCircle.background = circleRippleBg(0xFF047857.toInt(), 0x44FFFFFF)
+        hangupBtnIcon.setColorFilter(lightIconTint)
+        hangupBtnLabel.text = "重新授权"
+        hangupBtnCircle.contentDescription = "重新请求麦克风权限并开始通话"
+    }
+
+    private fun applyResponsiveOrbSizing() {
+        val totalH = if (rootLayout.height > 0) rootLayout.height else resources.displayMetrics.heightPixels
+        val availH = (totalH - lastInsetsTop - lastInsetsBottom).coerceAtLeast(0)
+        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val compact = isLandscape || availH < dp(520)
+        if (compactOrbApplied == compact) return
+        compactOrbApplied = compact
+
+        val stackPx = dp(if (compact) 64 else 96)
+        val glowPx = dp(if (compact) 60 else 92)
+        val innerPx = dp(if (compact) 46 else 64)
+        val sideBtnPx = dp(if (compact) 52 else 62)
+        val mainBtnPx = dp(if (compact) 58 else 72)
+
+        orbContainer.setPadding(0, dp(if (compact) 0 else 4), 0, dp(if (compact) 2 else 8))
+        orbStack.layoutParams = (orbStack.layoutParams as LinearLayout.LayoutParams).apply {
+            width = stackPx
+            height = stackPx
+        }
+        orbOuterGlow.layoutParams = (orbOuterGlow.layoutParams as FrameLayout.LayoutParams).apply {
+            width = glowPx
+            height = glowPx
+        }
+        orbInnerCircle.layoutParams = (orbInnerCircle.layoutParams as FrameLayout.LayoutParams).apply {
+            width = innerPx
+            height = innerPx
+        }
+        orbCenterText.textSize = if (compact) 13f else 16f
+
+        micBtnCircle.layoutParams = (micBtnCircle.layoutParams as LinearLayout.LayoutParams).apply {
+            width = sideBtnPx
+            height = sideBtnPx
+        }
+        hangupBtnCircle.layoutParams = (hangupBtnCircle.layoutParams as LinearLayout.LayoutParams).apply {
+            width = mainBtnPx
+            height = mainBtnPx
+        }
+        speakerBtnCircle.layoutParams = (speakerBtnCircle.layoutParams as LinearLayout.LayoutParams).apply {
+            width = sideBtnPx
+            height = sideBtnPx
+        }
+        baseBottomDockBottomPad = dp(if (compact) 10 else 26)
+        bottomDock.setPadding(
+            bottomDock.paddingLeft,
+            bottomDock.paddingTop,
+            bottomDock.paddingRight,
+            baseBottomDockBottomPad + lastInsetsBottom
+        )
     }
 
     private fun startCallTimerTicker() {
@@ -689,7 +894,11 @@ class VoiceCallActivity : AppCompatActivity() {
                     }
                     callTimerText.text = String.format(Locale.US, "%s · %02d:%02d", phaseTag, mm, ss)
                 } else {
-                    callTimerText.text = if (st.phase == VoiceSessionService.Phase.ERROR) "连接异常" else "未在通话"
+                    callTimerText.text = when {
+                        micPermissionDenied -> "需要麦克风权限"
+                        st.phase == VoiceSessionService.Phase.ERROR -> "连接异常"
+                        else -> "未在通话"
+                    }
                 }
                 delay(1000L)
             }
@@ -755,6 +964,13 @@ class VoiceCallActivity : AppCompatActivity() {
                 orbCenterText.text = activeName.take(4)
                 if (st.ttsVoiceLabel.isNotBlank()) {
                     voicePickerPill.text = "${st.ttsVoiceLabel} ▾"
+                    voicePickerPill.contentDescription = "切换播报音色，当前${st.ttsVoiceLabel}"
+                }
+
+                if (st.running && micPermissionDenied) {
+                    micPermissionDenied = false
+                    permissionDeniedCard.visibility = View.GONE
+                    liveCaptionCard.visibility = View.VISIBLE
                 }
 
                 if (st.focusWtPid > 0L) {
@@ -766,13 +982,22 @@ class VoiceCallActivity : AppCompatActivity() {
                 }
 
                 val muted = st.micMuted || st.phase == VoiceSessionService.Phase.PAUSED
-                val orbPhase = if (muted && (st.phase == VoiceSessionService.Phase.LISTENING || st.phase == VoiceSessionService.Phase.BUFFERING_SEND)) {
-                    VoiceSessionService.Phase.PAUSED
+                if (micPermissionDenied && !st.running) {
+                    renderMicPermissionDeniedState()
                 } else {
-                    st.phase
+                    val orbPhase = if (muted && (st.phase == VoiceSessionService.Phase.LISTENING || st.phase == VoiceSessionService.Phase.BUFFERING_SEND)) {
+                        VoiceSessionService.Phase.PAUSED
+                    } else {
+                        st.phase
+                    }
+                    updateOrbAnimation(orbPhase)
+                    statusLineText.text = st.statusHint
+                    orbStack.contentDescription = if (st.running) {
+                        "语音通话球，点击立即发送当前语音"
+                    } else {
+                        "语音通话球，点击重新开始通话"
+                    }
                 }
-                updateOrbAnimation(orbPhase)
-                statusLineText.text = st.statusHint
                 mutedSpeechBanner.visibility = if (st.micMuted && st.mutedSpeechHintVisible) View.VISIBLE else View.GONE
 
                 // Live caption + anti-early-send bar
@@ -800,53 +1025,84 @@ class VoiceCallActivity : AppCompatActivity() {
                 quickInterruptPill.visibility = if (showInterrupt) View.VISIBLE else View.GONE
                 ctxRow.visibility = if (showRetry || showInterrupt) View.VISIBLE else View.GONE
 
-                // Bottom 3-button visual states (WeChat / Doubao style)
-                micBtnCircle.background = circleBg(
-                    when {
-                        muted -> Color.WHITE
-                        st.audioInputRoute == VoiceSessionService.AudioInputRoute.BLUETOOTH -> 0xFF38BDF8.toInt()
-                        st.audioInputRoute == VoiceSessionService.AudioInputRoute.WIRED -> 0xFF14B8A6.toInt()
-                        else -> 0x29FFFFFF
+                // Bottom 3-button visual states (contrast-safe icon tint paired with light/dark circle fills)
+                val micCircleColor: Int
+                val micIsLightFill: Boolean
+                when {
+                    muted -> {
+                        micCircleColor = Color.WHITE
+                        micIsLightFill = true
                     }
+                    st.audioInputRoute == VoiceSessionService.AudioInputRoute.BLUETOOTH -> {
+                        micCircleColor = 0xFF38BDF8.toInt()
+                        micIsLightFill = true
+                    }
+                    st.audioInputRoute == VoiceSessionService.AudioInputRoute.WIRED -> {
+                        micCircleColor = 0xFF14B8A6.toInt()
+                        micIsLightFill = true
+                    }
+                    else -> {
+                        micCircleColor = 0x29FFFFFF
+                        micIsLightFill = false
+                    }
+                }
+                micBtnCircle.background = circleRippleBg(
+                    micCircleColor,
+                    if (micIsLightFill) 0x330F172A else 0x44FFFFFF
                 )
                 micBtnIcon.setImageResource(if (muted) R.drawable.ic_call_mic_off else R.drawable.ic_call_mic_on)
+                micBtnIcon.setColorFilter(if (micIsLightFill) darkIconTint else lightIconTint)
                 micBtnLabel.text = when {
                     muted -> "麦已静音"
                     st.audioInputRoute == VoiceSessionService.AudioInputRoute.BLUETOOTH -> "蓝牙耳机麦"
                     st.audioInputRoute == VoiceSessionService.AudioInputRoute.WIRED -> "有线耳机麦"
                     else -> "麦克风已开"
                 }
+                micBtnCircle.contentDescription = if (muted) {
+                    "当前${micBtnLabel.text}，点击恢复麦克风收音，长按切换音频路由"
+                } else {
+                    "当前${micBtnLabel.text}，点击静音麦克风，长按切换音频路由"
+                }
 
                 if (!st.running) {
-                    hangupBtnCircle.background = circleBg(0xFF10B981.toInt())
-                    hangupBtnLabel.text = "重拨"
+                    hangupBtnCircle.background = circleRippleBg(0xFF047857.toInt(), 0x44FFFFFF)
+                    hangupBtnIcon.setColorFilter(lightIconTint)
+                    hangupBtnLabel.text = if (micPermissionDenied) "重新授权" else "重拨"
+                    hangupBtnCircle.contentDescription = if (micPermissionDenied) "重新请求麦克风权限并开始通话" else "重新发起语音通话"
                 } else {
-                    hangupBtnCircle.background = circleBg(0xFFEF4444.toInt())
+                    hangupBtnCircle.background = circleRippleBg(0xFFDC2626.toInt(), 0x44FFFFFF)
+                    hangupBtnIcon.setColorFilter(lightIconTint)
                     hangupBtnLabel.text = "挂断"
+                    hangupBtnCircle.contentDescription = "挂断语音通话"
                 }
 
                 when (st.audioOutputRoute) {
                     VoiceSessionService.AudioOutputRoute.BLUETOOTH -> {
-                        speakerBtnCircle.background = circleBg(0xFF38BDF8.toInt())
+                        speakerBtnCircle.background = circleRippleBg(0xFF38BDF8.toInt(), 0x330F172A)
                         speakerBtnIcon.setImageResource(R.drawable.ic_call_speaker_on)
+                        speakerBtnIcon.setColorFilter(darkIconTint)
                         speakerBtnLabel.text = "蓝牙耳机"
                     }
                     VoiceSessionService.AudioOutputRoute.WIRED -> {
-                        speakerBtnCircle.background = circleBg(0xFF14B8A6.toInt())
+                        speakerBtnCircle.background = circleRippleBg(0xFF14B8A6.toInt(), 0x330F172A)
                         speakerBtnIcon.setImageResource(R.drawable.ic_call_speaker_on)
+                        speakerBtnIcon.setColorFilter(darkIconTint)
                         speakerBtnLabel.text = "有线耳机"
                     }
                     VoiceSessionService.AudioOutputRoute.SPEAKER -> {
-                        speakerBtnCircle.background = circleBg(Color.WHITE)
+                        speakerBtnCircle.background = circleRippleBg(Color.WHITE, 0x330F172A)
                         speakerBtnIcon.setImageResource(R.drawable.ic_call_speaker_on)
+                        speakerBtnIcon.setColorFilter(darkIconTint)
                         speakerBtnLabel.text = "扬声器已开"
                     }
                     VoiceSessionService.AudioOutputRoute.EARPIECE -> {
-                        speakerBtnCircle.background = circleBg(0x29FFFFFF)
+                        speakerBtnCircle.background = circleRippleBg(0x29FFFFFF, 0x44FFFFFF)
                         speakerBtnIcon.setImageResource(R.drawable.ic_call_earpiece)
+                        speakerBtnIcon.setColorFilter(lightIconTint)
                         speakerBtnLabel.text = "听筒"
                     }
                 }
+                speakerBtnCircle.contentDescription = "当前${speakerBtnLabel.text}，点击切换扬声器或音频路由，长按打开音频路由选择"
 
                 // Pending dispatch confirmation card (voice-first: say "确认发送 / 发过去吧" or "取消")
                 val d = st.pendingDispatch
@@ -877,7 +1133,7 @@ class VoiceCallActivity : AppCompatActivity() {
                             text = "你可以直接聊想法、问电脑上的会话进度，\n或者聊完让 $activeName 总结好发给电脑执行。"
                             textSize = 14f
                             setLineSpacing(0f, 1.4f)
-                            setTextColor(0xFF64748B.toInt())
+                            setTextColor(0xFF94A3B8.toInt())
                             gravity = Gravity.CENTER
                             setPadding(dp(12), dp(28), dp(12), dp(12))
                         })
@@ -949,8 +1205,12 @@ class VoiceCallActivity : AppCompatActivity() {
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(textColor)
             gravity = Gravity.CENTER
-            background = pillBg(bgColor, dp(16).toFloat())
-            setPadding(dp(14), dp(7), dp(14), dp(7))
+            minHeight = dp(36)
+            isClickable = true
+            isFocusable = true
+            contentDescription = text
+            background = pillRippleBg(bgColor, dp(18).toFloat())
+            setPadding(dp(14), dp(8), dp(14), dp(8))
             setOnClickListener { onClick() }
         }
 
@@ -962,9 +1222,27 @@ class VoiceCallActivity : AppCompatActivity() {
             if (strokeColor != 0) setStroke(dp(1), strokeColor)
         }
 
-    private fun circleBg(fillColor: Int): GradientDrawable = GradientDrawable().apply {
-        shape = GradientDrawable.OVAL
-        setColor(fillColor)
+    private fun pillRippleBg(
+        fillColor: Int,
+        radiusPx: Float,
+        strokeColor: Int = 0,
+        rippleColor: Int = 0x38FFFFFF
+    ): RippleDrawable {
+        val content = pillBg(fillColor, radiusPx, strokeColor)
+        val mask = pillBg(Color.WHITE, radiusPx)
+        return RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask)
+    }
+
+    private fun circleRippleBg(fillColor: Int, rippleColor: Int): RippleDrawable {
+        val content = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(fillColor)
+        }
+        val mask = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.WHITE)
+        }
+        return RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask)
     }
 
     private fun circleGradient(startColor: Int, endColor: Int): GradientDrawable =
