@@ -238,6 +238,20 @@ export class FilePreviewController {
       + '</div></div>';
 
     this.mountEl.innerHTML = headFinal + bodyHtml;
+    if (isMd && this.mdRenderMode) {
+      requestAnimationFrame(() => {
+        if (!this.mountEl) return;
+        this.mountEl.querySelectorAll('.md-seq-viewport').forEach(vp => {
+          const stage = vp.closest('.md-seq-stage');
+          if (!stage) return;
+          const canScroll = vp.scrollWidth > vp.clientWidth + 2;
+          const left = stage.querySelector('.md-seq-shadow-left');
+          const right = stage.querySelector('.md-seq-shadow-right');
+          if (left) left.classList.toggle('visible', canScroll && vp.scrollLeft > 2);
+          if (right) right.classList.toggle('visible', canScroll && (vp.scrollLeft + vp.clientWidth < vp.scrollWidth - 2));
+        });
+      });
+    }
     if (usePlainPre) {
       const preEl = this.mountEl.querySelector('#previewPlainPre');
       if (preEl) preEl.textContent = this.currentText;

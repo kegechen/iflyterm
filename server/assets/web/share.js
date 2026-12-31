@@ -1410,9 +1410,9 @@ function buildCardLayout(ctx, payload, options, palette) {
               yBottom: top + boxH,
               draw(c) {
                 fillRoundRect(c, contentX, top, contentW, boxH, 10);
-                c.fillStyle = palette.isDark ? '#0E1525' : '#FAFCFF';
+                c.fillStyle = palette.cardBg;
                 c.fill();
-                c.strokeStyle = palette.codeBorder;
+                c.strokeStyle = palette.cardBorder;
                 c.lineWidth = 1;
                 c.stroke();
 
@@ -2577,6 +2577,7 @@ export function openShareModal({
       const hasRedactedUndo = blk.beforeRedactRaw !== undefined;
 
       let bodyHtml = '';
+      const isSeqBlock = blk.type === 'code' && isSequenceDiagramBlock(blk.lang, blk.code);
       if (isEditing) {
         bodyHtml = '<div class="share-block-edit-wrap">'
           + '<textarea class="share-block-editor" data-blk-editor="' + escapeHtml(blk.id) + '" rows="6" spellcheck="false">'
@@ -2629,7 +2630,9 @@ export function openShareModal({
       const collapseBarHtml = (!isEditing && meta.collapsible)
         ? '<div class="share-block-foot">'
           + '<button type="button" class="mini-btn share-block-expand-btn" data-blk-expand="' + escapeHtml(blk.id) + '">'
-          + (isCollapsed ? ('展开全部 ' + meta.lineCount + ' 行 ▾') : '收起 ▴')
+          + (isCollapsed
+            ? (isSeqBlock ? '展开完整时序图 ▾\uFE0E' : ('展开全部 ' + meta.lineCount + ' 行 ▾'))
+            : '收起 ▴\uFE0E')
           + '</button></div>'
         : '';
 

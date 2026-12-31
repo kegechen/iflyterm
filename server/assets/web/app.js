@@ -5578,6 +5578,7 @@ function renderBtwDrawer() {
     if (btwAutoScroll) {
       msgEl.scrollTop = msgEl.scrollHeight;
     }
+    requestAnimationFrame(() => syncAllSequenceCards(msgEl));
   }
   syncBtwFooterControls();
 }
@@ -6745,9 +6746,72 @@ function syncSequenceScrollShadows(viewport) {
   if (right) right.classList.toggle('visible', canScroll && (viewport.scrollLeft + viewport.clientWidth < viewport.scrollWidth - 2));
 }
 
-function syncAllSequenceCards() {
-  if (!chatMessages) return;
-  chatMessages.querySelectorAll('.md-seq-viewport').forEach(vp => syncSequenceScrollShadows(vp));
+function syncAllSequenceCards(root = document) {
+  if (!root || typeof root.querySelectorAll !== 'function') return;
+  root.querySelectorAll('.md-seq-viewport').forEach(vp => syncSequenceScrollShadows(vp));
+}
+
+function handleSequenceCardClick(e) {
+  const targetEl = e && e.target;
+  if (!targetEl || typeof targetEl.closest !== 'function') return false;
+
+  const seqTabBtn = targetEl.closest('.md-seq-tab[data-seq-tab]');
+  if (seqTabBtn) {
+    const card = seqTabBtn.closest('.md-seq-card');
+    const target = seqTabBtn.getAttribute('data-seq-tab');
+    if (card && target) {
+      card.setAttribute('data-seq-view', target);
+      card.querySelectorAll('.md-seq-tab[data-seq-tab]').forEach(b => {
+        const act = b === seqTabBtn;
+        b.classList.toggle('active', act);
+        b.setAttribute('aria-selected', act ? 'true' : 'false');
+      });
+      const stageEl = card.querySelector('.md-seq-stage');
+      const srcWrap = card.querySelector('.md-seq-source-wrap');
+      if (stageEl) stageEl.hidden = target !== 'diagram';
+      if (srcWrap) srcWrap.hidden = target !== 'source';
+      if (target === 'diagram') {
+        const vp = card.querySelector('.md-seq-viewport');
+        if (vp) syncSequenceScrollShadows(vp);
+      }
+    }
+    return true;
+  }
+
+  const seqCopyBtn = targetEl.closest('.md-seq-copy-btn');
+  if (seqCopyBtn) {
+    const card = seqCopyBtn.closest('.md-seq-card');
+    const src = card ? (card.getAttribute('data-mermaid-src') || '') : '';
+    if (src) copyText(src, '已复制时序图源码', seqCopyBtn);
+    return true;
+  }
+
+  const seqExpandBtn = targetEl.closest('.md-seq-expand-bar');
+  if (seqExpandBtn) {
+    const card = seqExpandBtn.closest('.md-seq-card');
+    const vp = card && card.querySelector('.md-seq-viewport');
+    if (card && vp) {
+      const expanded = seqExpandBtn.getAttribute('data-seq-expanded') === 'true';
+      const next = !expanded;
+      const steps = card.getAttribute('data-seq-steps') || '';
+      seqExpandBtn.setAttribute('data-seq-expanded', next ? 'true' : 'false');
+      card.classList.toggle('is-collapsed', !next);
+      vp.style.maxHeight = next ? 'none' : '460px';
+      seqExpandBtn.textContent = next ? '收起 ▴\uFE0E' : ('展开完整时序图（共 ' + steps + ' 步） ▾\uFE0E');
+      syncSequenceScrollShadows(vp);
+    }
+    return true;
+  }
+
+  const seqFsBtn = targetEl.closest('.md-seq-fullscreen-btn');
+  if (seqFsBtn) {
+    const card = seqFsBtn.closest('.md-seq-card');
+    const src = card ? (card.getAttribute('data-mermaid-src') || '') : '';
+    if (src) openSequenceLightbox(src, seqFsBtn);
+    return true;
+  }
+
+  return false;
 }
 
 function makeResponsiveVectorSvg(svgHtml) {
@@ -6775,19 +6839,17 @@ function updateSequenceLightboxSvg() {
 
 function refreshSequenceCardsTheme() {
   const isDark = isCurrentDocDark();
-  if (chatMessages) {
-    chatMessages.querySelectorAll('.md-seq-card[data-seq-state="ready"]').forEach(card => {
-      const src = card.getAttribute('data-mermaid-src') || '';
-      const host = card.querySelector('.md-seq-svg-host');
-      if (!src || !host) return;
-      const parsed = parseSequenceDiagram(src, { closed: true });
-      if (!parsed.ok) return;
-      const layout = layoutSequenceDiagram(parsed.diagram);
-      host.innerHTML = renderSequenceDiagramSvg(layout, { isDark });
-      const vp = card.querySelector('.md-seq-viewport');
-      if (vp) syncSequenceScrollShadows(vp);
-    });
-  }
+  document.querySelectorAll('.md-seq-card[data-seq-state="ready"]').forEach(card => {
+    const src = card.getAttribute('data-mermaid-src') || '';
+    const host = card.querySelector('.md-seq-svg-host');
+    if (!src || !host) return;
+    const parsed = parseSequenceDiagram(src, { closed: true });
+    if (!parsed.ok) return;
+    const layout = layoutSequenceDiagram(parsed.diagram);
+    host.innerHTML = renderSequenceDiagramSvg(layout, { isDark });
+    const vp = card.querySelector('.md-seq-viewport');
+    if (vp) syncSequenceScrollShadows(vp);
+  });
   if (lightboxState.open && lightboxState.kind === 'sequence' && !lightboxState.seqThemeManual) {
     lightboxState.seqIsDark = isDark;
     updateSequenceLightboxSvg();
@@ -6976,10 +7038,42 @@ function openSequenceLightbox(source, triggerEl = null) {
     }
   });
 
-  // Pointer drag panning (defer setPointerCapture until 4px move to protect dblclick)
+  // Pointer drag panning + two-finger pinch zoom (defer setPointerCapture until 4px move to protect dblclick)
+  const activePointers = new Map();
+  let pinchBaseDist = 0;
+  let pinchBaseScale = 1;
+  let wasPinching = false;
+
+  const getPinchMetrics = () => {
+    const pts = Array.from(activePointers.values());
+    if (pts.length < 2) return null;
+    const dx = pts[1].x - pts[0].x;
+    const dy = pts[1].y - pts[0].y;
+    return {
+      dist: Math.hypot(dx, dy),
+      midX: (pts[0].x + pts[1].x) * 0.5,
+      midY: (pts[0].y + pts[1].y) * 0.5
+    };
+  };
+
   stage.addEventListener('pointerdown', e => {
     if (e.button !== 0 || lightboxState.seqView !== 'diagram') return;
     if (e.target !== stage && !frame.contains(e.target)) return;
+    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (activePointers.size >= 2) {
+      const m = getPinchMetrics();
+      if (m && m.dist > 4) {
+        pinchBaseDist = m.dist;
+        pinchBaseScale = lightboxState.scale;
+        wasPinching = true;
+        lightboxState.dragging = false;
+        lightboxState.dragDownOnStage = false;
+      }
+      try { stage.setPointerCapture(e.pointerId); } catch {}
+      applyLightboxTransform();
+      return;
+    }
+    wasPinching = false;
     lightboxState.dragging = true;
     lightboxState.dragMoved = false;
     lightboxState.dragDownOnStage = (e.target === stage);
@@ -6990,6 +7084,17 @@ function openSequenceLightbox(source, triggerEl = null) {
     applyLightboxTransform();
   });
   stage.addEventListener('pointermove', e => {
+    if (activePointers.has(e.pointerId)) {
+      activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    }
+    if (activePointers.size >= 2 && pinchBaseDist > 4 && lightboxState.seqView === 'diagram') {
+      const m = getPinchMetrics();
+      if (m && m.dist > 4) {
+        const nextScale = pinchBaseScale * (m.dist / pinchBaseDist);
+        setLightboxZoom(nextScale, m.midX, m.midY);
+      }
+      return;
+    }
     if (!lightboxState.dragging) return;
     const dx = e.clientX - lightboxState.dragStartX;
     const dy = e.clientY - lightboxState.dragStartY;
@@ -7004,19 +7109,42 @@ function openSequenceLightbox(source, triggerEl = null) {
     }
   });
   const endSeqDrag = e => {
+    activePointers.delete(e.pointerId);
+    try { stage.releasePointerCapture(e.pointerId); } catch {}
+    if (wasPinching) {
+      if (activePointers.size < 2) {
+        pinchBaseDist = 0;
+        if (activePointers.size === 0) wasPinching = false;
+      }
+      lightboxState.dragging = false;
+      lightboxState.dragDownOnStage = false;
+      applyLightboxTransform();
+      return;
+    }
     if (!lightboxState.dragging) return;
     const wasMoved = lightboxState.dragMoved;
     const downOnStage = lightboxState.dragDownOnStage;
     lightboxState.dragging = false;
     lightboxState.dragDownOnStage = false;
-    try { stage.releasePointerCapture(e.pointerId); } catch {}
     applyLightboxTransform();
     if (!wasMoved && downOnStage && lightboxState.scale <= 1.01) {
       closeLightbox();
     }
   };
+  const cancelSeqDrag = e => {
+    activePointers.delete(e.pointerId);
+    try { stage.releasePointerCapture(e.pointerId); } catch {}
+    if (activePointers.size < 2) {
+      pinchBaseDist = 0;
+      if (activePointers.size === 0) wasPinching = false;
+    }
+    lightboxState.dragging = false;
+    lightboxState.dragMoved = false;
+    lightboxState.dragDownOnStage = false;
+    applyLightboxTransform();
+  };
   stage.addEventListener('pointerup', endSeqDrag);
-  stage.addEventListener('pointercancel', endSeqDrag);
+  stage.addEventListener('pointercancel', cancelSeqDrag);
 }
 
 function isAStudioUiAvailable() {
@@ -11158,59 +11286,8 @@ chatMessages.onclick = async e => {
     return;
   }
 
-  const seqTabBtn = e.target.closest('.md-seq-tab[data-seq-tab]');
-  if (seqTabBtn) {
-    const card = seqTabBtn.closest('.md-seq-card');
-    const target = seqTabBtn.getAttribute('data-seq-tab');
-    if (card && target) {
-      card.setAttribute('data-seq-view', target);
-      card.querySelectorAll('.md-seq-tab[data-seq-tab]').forEach(b => {
-        const act = b === seqTabBtn;
-        b.classList.toggle('active', act);
-        b.setAttribute('aria-selected', act ? 'true' : 'false');
-      });
-      const stageEl = card.querySelector('.md-seq-stage');
-      const srcWrap = card.querySelector('.md-seq-source-wrap');
-      if (stageEl) stageEl.hidden = target !== 'diagram';
-      if (srcWrap) srcWrap.hidden = target !== 'source';
-      if (target === 'diagram') {
-        const vp = card.querySelector('.md-seq-viewport');
-        if (vp) syncSequenceScrollShadows(vp);
-      }
-    }
-    return;
-  }
-
-  const seqCopyBtn = e.target.closest('.md-seq-copy-btn');
-  if (seqCopyBtn) {
-    const card = seqCopyBtn.closest('.md-seq-card');
-    const src = card ? (card.getAttribute('data-mermaid-src') || '') : '';
-    if (src) copyText(src, '已复制时序图源码', seqCopyBtn);
-    return;
-  }
-
-  const seqExpandBtn = e.target.closest('.md-seq-expand-bar');
-  if (seqExpandBtn) {
-    const card = seqExpandBtn.closest('.md-seq-card');
-    const vp = card && card.querySelector('.md-seq-viewport');
-    if (card && vp) {
-      const expanded = seqExpandBtn.getAttribute('data-seq-expanded') === 'true';
-      const next = !expanded;
-      const steps = card.getAttribute('data-seq-steps') || '';
-      seqExpandBtn.setAttribute('data-seq-expanded', next ? 'true' : 'false');
-      card.classList.toggle('is-collapsed', !next);
-      vp.style.maxHeight = next ? 'none' : '460px';
-      seqExpandBtn.textContent = next ? '收起 ▴\uFE0E' : ('展开完整时序图（共 ' + steps + ' 步） ▾\uFE0E');
-      syncSequenceScrollShadows(vp);
-    }
-    return;
-  }
-
-  const seqFsBtn = e.target.closest('.md-seq-fullscreen-btn');
-  if (seqFsBtn) {
-    const card = seqFsBtn.closest('.md-seq-card');
-    const src = card ? (card.getAttribute('data-mermaid-src') || '') : '';
-    if (src) openSequenceLightbox(src, seqFsBtn);
+  // .md-seq-* interactions are delegated globally on document (covers #chatMessages, #btwMessages, and workbench .md preview)
+  if (e.target.closest('.md-seq-tab[data-seq-tab], .md-seq-copy-btn, .md-seq-expand-bar, .md-seq-fullscreen-btn')) {
     return;
   }
 
@@ -12456,14 +12533,16 @@ if (window.matchMedia) {
   });
 }
 
-// Dynamic scroll shadows for inline sequenceDiagram viewports (captured scroll + resize)
-if (chatMessages) {
-  chatMessages.addEventListener('scroll', e => {
-    if (e.target && e.target.classList && e.target.classList.contains('md-seq-viewport')) {
-      syncSequenceScrollShadows(e.target);
-    }
-  }, { capture: true, passive: true });
-}
+// Global delegated interactions & scroll shadows for all inline sequenceDiagram cards
+// (covers #chatMessages, #btwMessages drawer, and workbench .md preview)
+document.addEventListener('click', e => {
+  handleSequenceCardClick(e);
+});
+document.addEventListener('scroll', e => {
+  if (e.target && e.target.classList && e.target.classList.contains('md-seq-viewport')) {
+    syncSequenceScrollShadows(e.target);
+  }
+}, { capture: true, passive: true });
 let seqShadowResizeTimer = null;
 window.addEventListener('resize', () => {
   if (seqShadowResizeTimer) clearTimeout(seqShadowResizeTimer);

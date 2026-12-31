@@ -186,6 +186,9 @@ select:focus-visible {
   outline: 2px solid var(--accent-blue-text);
   outline-offset: -2px;
 }
+.lightbox-root :focus-visible {
+  outline-color: #60A5FA;
+}
 
 .hidden { display: none !important; }
 .mobile-only { display: none; }
@@ -8212,8 +8215,17 @@ span.alias-pill:active { transform: none; }
   font-size: 12px;
   color: var(--text-primary);
   overflow: hidden;
+}
+.md-seq-title > strong,
+.md-seq-meta-full,
+.md-seq-meta-compact {
+  min-width: 0;
+  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.md-seq-title > strong {
+  flex: 0 1 auto;
 }
 .md-seq-icon {
   flex-shrink: 0;
@@ -8476,7 +8488,10 @@ span.alias-pill:active { transform: none; }
   .md-seq-tab,
   .md-seq-copy-btn,
   .md-seq-fullscreen-btn {
-    min-height: 36px;
+    min-height: 44px;
+  }
+  .md-seq-copy-btn {
+    padding: 0 10px;
   }
   .md-seq-expand-bar {
     min-height: 44px;
@@ -8491,6 +8506,15 @@ span.alias-pill:active { transform: none; }
   .md-seq-fullscreen-btn {
     min-width: 44px;
     min-height: 44px;
+  }
+}
+@media (max-width: 420px) {
+  .md-seq-header {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+  .md-seq-actions {
+    margin-left: auto;
   }
 }
 
