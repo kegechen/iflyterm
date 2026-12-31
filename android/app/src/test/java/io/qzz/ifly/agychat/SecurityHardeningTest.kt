@@ -230,6 +230,13 @@ class SecurityHardeningTest {
         val rSpacedCookie = DiagLogStore.redact("Cookie : sid=abc123")
         assertEquals("Cookie: ***", rSpacedCookie)
 
+        // JSON "cookie": "..." and AWS temporary credential ASIA... must be redacted (Part A P2)
+        val rJsonCookie = DiagLogStore.redact("""{"cookie": "iflyterm_ui_sid=secret999", "ok": true}""")
+        assertFalse(rJsonCookie.contains("secret999"))
+        val rAwsTemp = DiagLogStore.redact("temp=ASIAIOSFODNN7EXAMPLE done")
+        assertFalse(rAwsTemp.contains("IOSFODNN7EXAMPLE"))
+        assertTrue(rAwsTemp.contains("ASIA***"))
+
         // Case-sensitive prefixes (eyJ / AKIA / AIza) must not false-positive on lowercase words
         val benignLower = "normal word akia0123456789abcdef and aiza1234567890abcdefghijk1234567890"
         assertEquals(benignLower, DiagLogStore.redact(benignLower))
@@ -244,6 +251,9 @@ class SecurityHardeningTest {
         val state = TerminalStickyModifierState(doubleTapWindowMs = 400L)
 
         // Single tap Ctrl -> ARMED -> applies to 'c' -> '\u0003' -> auto-releases to OFF
+        assertEquals(0, TerminalStickyModifierState.Mode.OFF.wireLevel)
+        assertEquals(1, TerminalStickyModifierState.Mode.ARMED.wireLevel)
+        assertEquals(2, TerminalStickyModifierState.Mode.LOCKED.wireLevel)
         assertEquals(TerminalStickyModifierState.Mode.ARMED, state.tapCtrl(1000L))
         val ctrlC = state.applyToInput("c")
         assertEquals("\u0003", ctrlC.output)

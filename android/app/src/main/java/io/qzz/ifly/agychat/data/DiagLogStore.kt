@@ -48,7 +48,7 @@ object DiagLogStore {
         override fun initialValue(): SimpleDateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", Locale.US)
     }
     private val secretRe = Regex(
-        """(ift1(?:\.|%2e)[A-Za-z0-9_-]+(?:\.|%2e)[A-Za-z0-9_-]+(?:(?:\.|%2e)[A-Za-z0-9_-]+)?|(?-i:eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})|\bsk-(?:proj-|ant-[A-Za-z0-9_-]+-)?[A-Za-z0-9_-]{16,}\b|\b(?-i:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})\b|\b(?:Set-Cookie|Cookie)\s*:\s*[^\r\n]+|tskey-auth-[A-Za-z0-9_-]+|(?:Bearer|Basic)\s+[A-Za-z0-9._+/=-]+|([?&#](?:code|state|rt|pt|exchange|passport|pair_ticket|transfer_code|nonce|mobile_nonce|local_token|id_token|refresh_token|access_token|token)=)[^&#\s"']+|(?:%3f|%26|%23)(?:code|state|id_token|refresh_token|access_token|token)%3d(?:%(?:0[0-9bce-f]|1[0-9a-f]|2[14589a-f]|[3-9a-f][0-9a-f])|[A-Za-z0-9._~-])+|X-TailTerm-Local-Token:\s*[^\s]+|X-TT-Cert:\s*[^\s]+|X-TT-Sig:\s*[^\s]+|\b(?:IFT|TR)-[0-9A-Za-z-]{8,}\b|(?:(?:[A-Za-z0-9_]*_)?(?:relay_token|relayToken|relay_passport|relayPassport|passport|pair_ticket|pairTicket|transfer_code|transferCode|exchange|device_code|deviceCode|access_token|accessToken|id_token|idToken|refresh_token|refreshToken|code_verifier|codeVerifier|mobile_nonce|mobileNonce|user_seed|userSeed|tt_local_token|localToken|admin_token|adminToken|wt_mirror_token|pair_code|pairCode|auth_key|authKey|callback_url|callbackUrl|passphrase|passcode|verification_code|verificationCode|auth_code|authCode|clientSecret|api[_-]?key|apiKey|password|secret|token)|(?:[A-Za-z0-9_]*_|\b)(?:pin|otp|totp|hotp|2fa|mfa|pat))\b"?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&"',}]+))""",
+        """(ift1(?:\.|%2e)[A-Za-z0-9_-]+(?:\.|%2e)[A-Za-z0-9_-]+(?:(?:\.|%2e)[A-Za-z0-9_-]+)?|(?-i:eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})|\bsk-(?:proj-|ant-[A-Za-z0-9_-]+-)?[A-Za-z0-9_-]{16,}\b|\b(?-i:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})\b|"?(?:Set-Cookie|Cookie)"?\s*:\s*(?:"(?:\\.|[^"\\])*"|[^\r\n]+)|tskey-auth-[A-Za-z0-9_-]+|(?:Bearer|Basic)\s+[A-Za-z0-9._+/=-]+|([?&#](?:code|state|rt|pt|exchange|passport|pair_ticket|transfer_code|nonce|mobile_nonce|local_token|id_token|refresh_token|access_token|token)=)[^&#\s"']+|(?:%3f|%26|%23)(?:code|state|id_token|refresh_token|access_token|token)%3d(?:%(?:0[0-9bce-f]|1[0-9a-f]|2[14589a-f]|[3-9a-f][0-9a-f])|[A-Za-z0-9._~-])+|X-TailTerm-Local-Token:\s*[^\s]+|X-TT-Cert:\s*[^\s]+|X-TT-Sig:\s*[^\s]+|\b(?:IFT|TR)-[0-9A-Za-z-]{8,}\b|(?:(?:[A-Za-z0-9_]*_)?(?:relay_token|relayToken|relay_passport|relayPassport|passport|pair_ticket|pairTicket|transfer_code|transferCode|exchange|device_code|deviceCode|access_token|accessToken|id_token|idToken|refresh_token|refreshToken|code_verifier|codeVerifier|mobile_nonce|mobileNonce|user_seed|userSeed|tt_local_token|localToken|admin_token|adminToken|wt_mirror_token|pair_code|pairCode|auth_key|authKey|callback_url|callbackUrl|passphrase|passcode|verification_code|verificationCode|auth_code|authCode|clientSecret|api[_-]?key|apiKey|password|secret|token|cookie|set_cookie|setCookie)|(?:[A-Za-z0-9_]*_|\b)(?:pin|otp|totp|hotp|2fa|mfa|pat))\b"?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&"',}]+))""",
         RegexOption.IGNORE_CASE
     )
 
@@ -185,9 +185,12 @@ object DiagLogStore {
                 low.startsWith("ghp_") || low.startsWith("gho_") || low.startsWith("ghu_") ||
                     low.startsWith("ghs_") || low.startsWith("ghr_") || low.startsWith("github_pat_") -> "gh_***"
                 low.startsWith("akia") -> "AKIA***"
+                low.startsWith("asia") -> "ASIA***"
                 low.startsWith("aiza") -> "AIza***"
-                low.startsWith("set-cookie") && low.substringBefore(':').trim() == "set-cookie" -> "Set-Cookie: ***"
-                low.startsWith("cookie") && low.substringBefore(':').trim() == "cookie" -> "Cookie: ***"
+                low.trimStart('"').startsWith("set-cookie") && low.trimStart('"').substringBefore(':').trimEnd('"').trim() == "set-cookie" ->
+                    if (v.startsWith("\"")) "\"set-cookie\": \"***\"" else "Set-Cookie: ***"
+                low.trimStart('"').startsWith("cookie") && low.trimStart('"').substringBefore(':').trimEnd('"').trim() == "cookie" ->
+                    if (v.startsWith("\"")) "\"cookie\": \"***\"" else "Cookie: ***"
                 low.startsWith("bearer ") -> "Bearer ***"
                 low.startsWith("basic ") -> "Basic ***"
                 low.startsWith("tskey-auth-") -> "tskey-auth-***"

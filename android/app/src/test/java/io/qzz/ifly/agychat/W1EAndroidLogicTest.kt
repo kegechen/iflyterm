@@ -92,10 +92,10 @@ class W1EAndroidLogicTest {
     @Test
     fun hostMetricsLoadTiersFollowWcagThresholds() {
         assertEquals(MetricLoadTier.NORMAL, HostMetricsHelper.loadTier(0.0))
-        assertEquals(MetricLoadTier.NORMAL, HostMetricsHelper.loadTier(59.9))
-        assertEquals(MetricLoadTier.WARN, HostMetricsHelper.loadTier(60.0))
-        assertEquals(MetricLoadTier.WARN, HostMetricsHelper.loadTier(84.9))
-        assertEquals(MetricLoadTier.CRITICAL, HostMetricsHelper.loadTier(85.0))
+        assertEquals(MetricLoadTier.NORMAL, HostMetricsHelper.loadTier(79.9))
+        assertEquals(MetricLoadTier.WARN, HostMetricsHelper.loadTier(80.0))
+        assertEquals(MetricLoadTier.WARN, HostMetricsHelper.loadTier(91.9))
+        assertEquals(MetricLoadTier.CRITICAL, HostMetricsHelper.loadTier(92.0))
         assertEquals(MetricLoadTier.CRITICAL, HostMetricsHelper.loadTier(100.0))
         assertEquals(MetricLoadTier.NORMAL, HostMetricsHelper.loadTier(-1.0))
     }

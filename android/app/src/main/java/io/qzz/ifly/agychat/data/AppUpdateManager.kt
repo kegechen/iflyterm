@@ -422,10 +422,10 @@ object AppUpdateManager {
 
         // 1. Primary channel (zero GitHub API rate limit): SHA256SUMS.txt + SHA256SUMS.txt.sig
         //    with mandatory Fail-Closed Ed25519 verification against the embedded release public key.
-        //    All tiers (including custom_gh_proxy acceleration) are eligible here ONLY because every
-        //    byte of SHA256SUMS.txt is cryptographically authenticated by Ed25519.
+        //    SECURITY (P1-7): Only traverse trustedTiers for latest-release discovery so an untrusted
+        //    custom proxy cannot replay an older legitimately signed SHA256SUMS.txt to freeze updates.
         val sumsRawUrl = "https://github.com/$REPO_SLUG/releases/latest/download/SHA256SUMS.txt"
-        for (tier in allTiers) {
+        for (tier in trustedTiers) {
             when (val res = fetchVerifiedSha256Sums(tier, sumsRawUrl, ua)) {
                 is VerifiedSumsResult.Failure -> {
                     if (res.rateLimited) hitRateLimit = true

@@ -36,7 +36,7 @@ object CodeHighlighter {
     )
 
     private val LIGHT_PALETTE = Palette(
-        comment = 0xFF6E7781.toInt(),
+        comment = 0xFF57606A.toInt(),
         string = 0xFF0A3069.toInt(),
         keyword = 0xFFCF222E.toInt(),
         type = 0xFF953800.toInt(),
@@ -44,7 +44,7 @@ object CodeHighlighter {
         key = 0xFF116329.toInt(),
         lineNum = 0xFF8C959F.toInt(),
         logErr = 0xFFCF222E.toInt(),
-        logWarn = 0xFF9A6700.toInt()
+        logWarn = 0xFF8A5600.toInt()
     )
 
     private val textExts = setOf(

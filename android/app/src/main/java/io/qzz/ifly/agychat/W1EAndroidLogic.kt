@@ -70,9 +70,9 @@ object ChatStateDecoupler {
 }
 
 enum class MetricLoadTier {
-    NORMAL,   // < 60%
-    WARN,     // 60% .. < 85%
-    CRITICAL  // >= 85%
+    NORMAL,   // < 80%
+    WARN,     // 80% .. < 92%
+    CRITICAL  // >= 92%
 }
 
 data class HostMetrics(
@@ -101,8 +101,8 @@ object HostMetricsHelper {
     fun loadTier(percent: Double): MetricLoadTier {
         if (percent.isNaN() || percent < 0.0) return MetricLoadTier.NORMAL
         return when {
-            percent >= 85.0 -> MetricLoadTier.CRITICAL
-            percent >= 60.0 -> MetricLoadTier.WARN
+            percent >= 92.0 -> MetricLoadTier.CRITICAL
+            percent >= 80.0 -> MetricLoadTier.WARN
             else -> MetricLoadTier.NORMAL
         }
     }

@@ -103,20 +103,20 @@ object RelayAccountStore {
         return File(dir, "passports.json")
     }
 
-    private fun loadLocked(ctx: Context) {
+    private fun loadLocked(ctx: Context): Boolean {
         accounts.clear()
         primarySub = ""
         renewSeed = ""
         loadFailedDueToStoreError = false
         val f = storeFile(ctx)
-        if (!f.exists()) return
-        try {
-            val rawText = SecureFileStore.readTextWithAutoMigrate(f) ?: return
-            if (rawText.isBlank()) return
+        if (!f.exists()) return true
+        return try {
+            val rawText = SecureFileStore.readTextWithAutoMigrate(f) ?: return true
+            if (rawText.isBlank()) return true
             val root = JSONObject(rawText)
             primarySub = root.optString("primary_sub", "").trim()
             renewSeed = root.optString("renew_seed", "").trim()
-            val obj = root.optJSONObject("accounts") ?: return
+            val obj = root.optJSONObject("accounts") ?: return true
             val keys = obj.keys()
             while (keys.hasNext()) {
                 val sub = keys.next().trim()
@@ -137,11 +137,13 @@ object RelayAccountStore {
             if (primarySub.isEmpty() || !accounts.containsKey(primarySub)) {
                 primarySub = accounts.keys.firstOrNull().orEmpty()
             }
+            true
         } catch (t: Throwable) {
             // Preserve the existing ciphertext passports.json on disk: never allow background
             // operations (such as renewSeed generation) to overwrite it with an empty account map.
             loadFailedDueToStoreError = true
             DiagLogStore.log("RelayAccountStore", "load passports.json failed (preserving disk file): ${t.message}")
+            false
         }
     }
 
@@ -231,16 +233,21 @@ object RelayAccountStore {
 
     fun upsertAccount(entry: RelayAccountEntry, makePrimaryIfEmpty: Boolean = true): RelayAccountEntry = synchronized(lock) {
         if (loadFailedDueToStoreError) {
-            // Try reloading once before writing so previously saved accounts are preserved if Keystore recovered.
-            appContext?.let { loadLocked(it) }
-            loadFailedDueToStoreError = false
+            // SECURITY (P1-8): Only clear loadFailedDueToStoreError when reloading previously encrypted
+            // passports succeeds; if Keystore is still failing, keep existing disk ciphertext intact.
+            val reloaded = appContext?.let { loadLocked(it) } ?: false
+            if (reloaded) {
+                loadFailedDueToStoreError = false
+            }
         }
         accounts[entry.sub] = entry
         backoffUntilSec.remove(entry.sub)
         if (primarySub.isBlank() && makePrimaryIfEmpty) {
             primarySub = entry.sub
         }
-        persistLocked()
+        if (!loadFailedDueToStoreError) {
+            persistLocked()
+        }
         entry
     }
 

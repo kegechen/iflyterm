@@ -181,38 +181,58 @@ object SecureFileStore {
         if (kekOverride != null) {
             return openEnvelope(raw, kekOverride)
         }
-        val firstKek = getOrCreateKeystoreKek(forceRefresh = false)
+        // SECURITY (P0-6): Decryption MUST ONLY read an existing Keystore KEK and NEVER call generateKey()
+        // which would overwrite the alias and permanently destroy all encrypted credentials on disk.
+        val firstKek = getExistingKeystoreKek(forceRefresh = false)
             ?: throw IOException("Android Keystore KEK unavailable for decrypting $fileName")
         return try {
             openEnvelope(raw, firstKek)
         } catch (firstErr: Throwable) {
-            val refreshedKek = getOrCreateKeystoreKek(forceRefresh = true) ?: throw firstErr
+            val refreshedKek = getExistingKeystoreKek(forceRefresh = true) ?: throw firstErr
             openEnvelope(raw, refreshedKek)
         }
     }
 
-    private fun sealEnvelopeWithRetry(plainBytes: ByteArray, kekOverride: SecretKey?, fileName: String): ByteArray? {
+    private fun sealEnvelopeWithRetry(
+        plainBytes: ByteArray,
+        kekOverride: SecretKey?,
+        targetFile: File
+    ): Pair<ByteArray, SecretKey>? {
+        val fileName = targetFile.name
         if (kekOverride != null) {
-            return runCatching { sealEnvelope(plainBytes, kekOverride) }.onFailure { err ->
+            val sealed = runCatching { sealEnvelope(plainBytes, kekOverride) }.onFailure { err ->
                 runCatching { DiagLogStore.log("SecureFileStore", "envelope seal failed for $fileName: ${err.message}") }
-            }.getOrNull()
+            }.getOrNull() ?: return null
+            return sealed to kekOverride
         }
-        val firstKek = getOrCreateKeystoreKek(forceRefresh = false)
+        val allowCreate = !hasExistingEncryptedFile(targetFile)
+        val firstKek = getOrCreateKeystoreKekForEncrypt(allowCreate = allowCreate, forceRefresh = false)
         if (firstKek != null) {
             val firstSealed = runCatching { sealEnvelope(plainBytes, firstKek) }.getOrNull()
-            if (firstSealed != null) return firstSealed
+            if (firstSealed != null) return firstSealed to firstKek
         }
         // Clear cached Keystore handle once and retry on transient Keystore invalidation.
-        val retryKek = getOrCreateKeystoreKek(forceRefresh = true)
+        val retryKek = getOrCreateKeystoreKekForEncrypt(allowCreate = allowCreate, forceRefresh = true)
         if (retryKek != null) {
             val retrySealed = runCatching { sealEnvelope(plainBytes, retryKek) }.onFailure { err ->
                 runCatching { DiagLogStore.log("SecureFileStore", "envelope seal retry failed for $fileName: ${err.message}") }
             }.getOrNull()
-            if (retrySealed != null) return retrySealed
+            if (retrySealed != null) return retrySealed to retryKek
         } else {
             runCatching { DiagLogStore.log("SecureFileStore", "Android Keystore KEK unavailable for encrypting $fileName; refusing cleartext write") }
         }
         return null
+    }
+
+    private fun hasExistingEncryptedFile(file: File): Boolean {
+        if (!file.exists() || !file.isFile) return false
+        return runCatching {
+            val head = ByteArray(MAGIC_PREFIX_BYTES.size)
+            file.inputStream().use { ins ->
+                val n = ins.read(head)
+                n == MAGIC_PREFIX_BYTES.size && isEncryptedEnvelope(head)
+            }
+        }.getOrDefault(true) // Fail-Closed on I/O error: do not risk overwriting KEK
     }
 
     private fun writeTextAtomic0600Locked(
@@ -221,7 +241,13 @@ object SecureFileStore {
         kekOverride: SecretKey? = null
     ): Boolean {
         val plainBytes = plaintext.toByteArray(Charsets.UTF_8)
-        val sealed = sealEnvelopeWithRetry(plainBytes, kekOverride, file.name) ?: return false
+        val (sealed, usedKek) = sealEnvelopeWithRetry(plainBytes, kekOverride, file) ?: return false
+        // Round-trip verification (P1-9): prove ciphertext decrypts back to exact plaintext before replacing disk file.
+        val verified = runCatching { openEnvelope(sealed, usedKek) }.getOrNull()
+        if (verified == null || !verified.contentEquals(plainBytes)) {
+            runCatching { DiagLogStore.log("SecureFileStore", "envelope round-trip verification failed for ${file.name}; aborting write") }
+            return false
+        }
         return writeBytesAtomic0600(file, sealed)
     }
 
@@ -241,15 +267,10 @@ object SecureFileStore {
                 fos.flush()
                 runCatching { fos.fd.sync() }
             }
+            // Fail-Closed (P1-9): never fall back to non-atomic FileOutputStream truncation on target file.
             if (!tmp.renameTo(file)) {
-                file.createNewFile()
-                runCatching { Os.chmod(file.absolutePath, 0b110_000_000) }
-                FileOutputStream(file).use { fos ->
-                    fos.write(bytes)
-                    fos.flush()
-                    runCatching { fos.fd.sync() }
-                }
-                tmp.delete()
+                runCatching { DiagLogStore.log("SecureFileStore", "atomic renameTo failed for ${file.name}; preserving original file") }
+                return false
             }
             tmp = null
             true
@@ -261,7 +282,10 @@ object SecureFileStore {
         }
     }
 
-    private fun getOrCreateKeystoreKek(forceRefresh: Boolean = false): SecretKey? {
+    /**
+     * Read-only lookup for an existing Android Keystore KEK. Never generates or overwrites a key.
+     */
+    private fun getExistingKeystoreKek(forceRefresh: Boolean = false): SecretKey? {
         if (!forceRefresh) {
             cachedKek?.let { return it }
         }
@@ -271,6 +295,22 @@ object SecureFileStore {
             } else {
                 cachedKek?.let { return it }
             }
+            return runCatching {
+                val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+                val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
+                if (existing != null) {
+                    cachedKek = existing
+                }
+                existing
+            }.getOrNull()
+        }
+    }
+
+    private fun getOrCreateKeystoreKekForEncrypt(allowCreate: Boolean, forceRefresh: Boolean = false): SecretKey? {
+        getExistingKeystoreKek(forceRefresh)?.let { return it }
+        if (!allowCreate) return null
+        synchronized(keyLock) {
+            cachedKek?.let { return it }
             return runCatching {
                 val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
                 val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey

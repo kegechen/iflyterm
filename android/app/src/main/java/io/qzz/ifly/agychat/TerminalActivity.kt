@@ -64,10 +64,10 @@ class TerminalStickyModifierState(
         const val DOUBLE_TAP_LOCK_WINDOW_MS = 400L
     }
 
-    enum class Mode(val wireName: String) {
-        OFF("off"),
-        ARMED("armed"),
-        LOCKED("locked")
+    enum class Mode(val wireName: String, val wireLevel: Int) {
+        OFF("off", 0),
+        ARMED("armed", 1),
+        LOCKED("locked", 2)
     }
 
     data class ApplyResult(
@@ -412,6 +412,7 @@ class TerminalActivity : AppCompatActivity() {
         val screenSecure = ThemeHelper.isPrivacyScreenSecureEnabled(AgyChatApp.instance.prefs)
         val termItems = mutableListOf<GlobalMoreSheetHelper.MenuItem>(
             GlobalMoreSheetHelper.MenuItem.QuickKeyChips(
+                title = "字号调节",
                 keys = listOf(
                     "A- 减小" to { updateTermFontSize(currentTermFontSize - 1, showToast = true) },
                     "${currentTermFontSize}px 重置" to { updateTermFontSize(DEFAULT_TERM_FONT_SIZE, showToast = true) },
@@ -833,12 +834,18 @@ class TerminalActivity : AppCompatActivity() {
 
     private fun updateTermFontSize(targetPx: Int, showToast: Boolean) {
         val clamped = targetPx.coerceIn(MIN_TERM_FONT_SIZE, MAX_TERM_FONT_SIZE)
-        if (clamped == currentTermFontSize && !showToast) {
+        if (clamped == currentTermFontSize && targetPx != currentTermFontSize) {
             Toast.makeText(
                 this,
                 if (targetPx < MIN_TERM_FONT_SIZE) "已达最小字号 ${MIN_TERM_FONT_SIZE}px" else "已达最大字号 ${MAX_TERM_FONT_SIZE}px",
                 Toast.LENGTH_SHORT
             ).show()
+            return
+        }
+        if (clamped == currentTermFontSize) {
+            if (showToast) {
+                Toast.makeText(this, "当前已是 ${clamped}px", Toast.LENGTH_SHORT).show()
+            }
             return
         }
         currentTermFontSize = clamped
@@ -881,9 +888,10 @@ class TerminalActivity : AppCompatActivity() {
 
     private fun syncStickyModifiersToWebView() {
         if (!::binding.isInitialized || webViewDestroyed || isFinishing || isDestroyed) return
-        val ctrlName = stickyMods.ctrl.wireName
-        val altName = stickyMods.alt.wireName
-        val js = "(function(){window.__iflyStickyMods={ctrl:'$ctrlName',alt:'$altName'};if(typeof window.__iflyTermSetStickyMods==='function'){window.__iflyTermSetStickyMods('$ctrlName','$altName');}else if(typeof window.wtMirrorSetStickyMods==='function'){window.wtMirrorSetStickyMods('$ctrlName','$altName');}})();"
+        val ctrlLevel = stickyMods.ctrl.wireLevel
+        val altLevel = stickyMods.alt.wireLevel
+        // SECURITY/PROTOCOL (P0-7 / P0-A1): Pass numeric 0/1/2 matching web.go normalizeStickyLevel.
+        val js = "(function(){window.__iflyStickyMods={ctrl:$ctrlLevel,alt:$altLevel};if(typeof window.__iflyTermSetStickyMods==='function'){window.__iflyTermSetStickyMods($ctrlLevel,$altLevel);}else if(typeof window.wtMirrorSetStickyMods==='function'){window.wtMirrorSetStickyMods($ctrlLevel,$altLevel);}})();"
         runCatching {
             binding.webViewTerminal.evaluateJavascript(js, null)
         }

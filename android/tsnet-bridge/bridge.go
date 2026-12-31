@@ -62,7 +62,7 @@ var (
 	pairCancel context.CancelFunc
 
 	closingTsnetMu    sync.Mutex
-	closingTsnetByDir = make(map[string]chan struct{})
+	closingTsnetByDir = make(map[string]map[chan struct{}]struct{})
 )
 
 func truncateUTF8Runes(s string, maxRunes int) string {
@@ -331,7 +331,11 @@ func waitClosingTsnetDir(stateDir string, maxWait time.Duration) {
 	defer deadline.Stop()
 	for {
 		closingTsnetMu.Lock()
-		ch := closingTsnetByDir[key]
+		var ch chan struct{}
+		for c := range closingTsnetByDir[key] {
+			ch = c
+			break
+		}
 		closingTsnetMu.Unlock()
 		if ch == nil {
 			return
@@ -368,7 +372,10 @@ func closeHandlesAsync(h engineHandles, reason string) {
 		if dirKey != "" {
 			dirDone = make(chan struct{})
 			closingTsnetMu.Lock()
-			closingTsnetByDir[dirKey] = dirDone
+			if closingTsnetByDir[dirKey] == nil {
+				closingTsnetByDir[dirKey] = make(map[chan struct{}]struct{})
+			}
+			closingTsnetByDir[dirKey][dirDone] = struct{}{}
 			closingTsnetMu.Unlock()
 		}
 	}
@@ -378,8 +385,11 @@ func closeHandlesAsync(h engineHandles, reason string) {
 			defer func() {
 				if dirDone != nil {
 					closingTsnetMu.Lock()
-					if closingTsnetByDir[dirKey] == dirDone {
-						delete(closingTsnetByDir, dirKey)
+					if set := closingTsnetByDir[dirKey]; set != nil {
+						delete(set, dirDone)
+						if len(set) == 0 {
+							delete(closingTsnetByDir, dirKey)
+						}
 					}
 					closingTsnetMu.Unlock()
 					close(dirDone)
