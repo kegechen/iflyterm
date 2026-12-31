@@ -575,7 +575,7 @@ func toolDiagStatus(baseURL string) string {
 	} else {
 		sb.WriteString(out + "\n")
 	}
-	return sb.String()
+	return redactDiagOutput(sb.String())
 }
 
 func toolPullAndroidDiag(baseURL, action string, maxChars int, onlyErrors bool) (string, bool) {
@@ -659,6 +659,22 @@ func formatDiagReport(report string, maxChars int, onlyErrors bool) string {
 	return report
 }
 
+var (
+	diagJWTRe          = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
+	diagAWSKeyRe       = regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)
+	diagTSAuthKeyRe    = regexp.MustCompile(`\btskey-auth-[A-Za-z0-9_-]+\b`)
+	diagAdminHeaderRe  = regexp.MustCompile(`(?i)(X-IFlyTerm-(?:Admin-Token|UI-Nonce)\s*[:=]\s*)([^\s"',;]+)`)
+)
+
+func redactDiagOutput(raw string) string {
+	s := redactSearchSnippet(raw)
+	s = diagJWTRe.ReplaceAllString(s, "[REDACTED_JWT]")
+	s = diagAWSKeyRe.ReplaceAllString(s, "[REDACTED_AWS_KEY]")
+	s = diagTSAuthKeyRe.ReplaceAllString(s, "[REDACTED_TSKEY]")
+	s = diagAdminHeaderRe.ReplaceAllString(s, "${1}[REDACTED]")
+	return s
+}
+
 func toolDiagServerLogs(baseURL string, tailLines int) string {
 	var sb strings.Builder
 	sb.WriteString("=== 1. 活跃终端会话 (/api/sessions) ===\n")
@@ -691,7 +707,7 @@ func toolDiagServerLogs(baseURL string, tailLines int) string {
 			sb.WriteString(strings.Join(lines, "\n") + "\n")
 		}
 	}
-	return sb.String()
+	return redactDiagOutput(sb.String())
 }
 
 func readFileTail(path string, maxBytes int64) ([]byte, error) {

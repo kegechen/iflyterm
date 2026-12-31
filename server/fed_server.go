@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -24,6 +25,8 @@ const (
 	fedUISessionCookieName = "iflyterm_ui_sid"
 	fedUISessionMaxEntries = 128
 	fedUISessionTTL        = 24 * time.Hour
+	fedUIBootstrapTTL      = 60 * time.Second
+	fedUIBootstrapMax      = 32
 	fedMaxBusyQueueSize    = 4
 )
 
@@ -60,9 +63,30 @@ func fedExposureSummaryFromGrant(g *FedExposureGrant, now time.Time) *FedExposur
 // Neither is ever persisted to disk, so same-UID processes reading web.json cannot forge
 // privileged browser requests (P0-1, P0-2, R3).
 type fedUINonceManager struct {
-	mu         sync.RWMutex
-	nonce      string
-	uiSessions map[string]time.Time
+	mu               sync.RWMutex
+	nonce            string
+	webToken         string
+	uiSessions       map[string]time.Time
+	bootstrapTickets map[string]time.Time
+}
+
+func (m *fedUINonceManager) SetWebToken(tok string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.webToken = strings.TrimSpace(tok)
+	m.mu.Unlock()
+}
+
+func (m *fedUINonceManager) WebToken() string {
+	if m == nil {
+		return ""
+	}
+	m.mu.RLock()
+	tok := m.webToken
+	m.mu.RUnlock()
+	return tok
 }
 
 func newFedUINonceManager() *fedUINonceManager {
@@ -71,9 +95,70 @@ func newFedUINonceManager() *fedUINonceManager {
 		n = randomHexToken(32)
 	}
 	return &fedUINonceManager{
-		nonce:      n,
-		uiSessions: make(map[string]time.Time),
+		nonce:            n,
+		uiSessions:       make(map[string]time.Time),
+		bootstrapTickets: make(map[string]time.Time),
 	}
+}
+
+// IssueBootstrapTicket mints a single-use, short-lived (60s) memory-only ticket that may be
+// redeemed once on GET /chat?ui_ticket=<ticket> to establish a memory-only iflyterm_ui_sid
+// browser session without relying on static web.json tokens or forgeable Sec-Fetch-Mode headers.
+func (m *fedUINonceManager) IssueBootstrapTicket() string {
+	if m == nil {
+		return ""
+	}
+	ticket, err := relayproto.RandomHex(32)
+	if err != nil {
+		ticket = randomHexToken(32)
+	}
+	now := time.Now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.bootstrapTickets == nil {
+		m.bootstrapTickets = make(map[string]time.Time)
+	}
+	for k, ts := range m.bootstrapTickets {
+		if now.Sub(ts) > fedUIBootstrapTTL {
+			delete(m.bootstrapTickets, k)
+		}
+	}
+	for len(m.bootstrapTickets) >= fedUIBootstrapMax {
+		var oldestK string
+		var oldestT time.Time
+		for k, ts := range m.bootstrapTickets {
+			if oldestK == "" || ts.Before(oldestT) {
+				oldestK = k
+				oldestT = ts
+			}
+		}
+		if oldestK == "" {
+			break
+		}
+		delete(m.bootstrapTickets, oldestK)
+	}
+	m.bootstrapTickets[ticket] = now
+	return ticket
+}
+
+// RedeemBootstrapTicket atomically consumes a single-use bootstrap ticket if unexpired.
+func (m *fedUINonceManager) RedeemBootstrapTicket(ticket string) bool {
+	if m == nil {
+		return false
+	}
+	ticket = strings.TrimSpace(ticket)
+	if len(ticket) < 32 {
+		return false
+	}
+	now := time.Now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ts, ok := m.bootstrapTickets[ticket]
+	if !ok {
+		return false
+	}
+	delete(m.bootstrapTickets, ticket)
+	return now.Sub(ts) <= fedUIBootstrapTTL
 }
 
 func (m *fedUINonceManager) Nonce() string {
@@ -153,17 +238,18 @@ func (m *fedUINonceManager) VerifyBrowserSession(sid string) bool {
 	return ok && now.Sub(ts) <= fedUISessionTTL
 }
 
-// IssueOrVerifyForBrowserHTML decides whether GET / or GET /chat may receive the in-memory UI nonce
-// and a memory-only HttpOnly `iflyterm_ui_sid` cookie (P0-1):
+// IssueOrVerifyForBrowserHTML decides whether GET / or GET /chat may receive the in-memory UI nonce (P0-1):
 //   - Refuses any request carrying Authorization (Bearer/etc.) or X-IFlyTerm-Client
-//   - Allows requests with an already-verified memory `iflyterm_ui_sid` cookie
-//   - Allows genuine browser top-level navigation (`Sec-Fetch-Mode: navigate`) and mints `iflyterm_ui_sid`
-//   - Refuses non-navigation programmatic fetches using web.json `wt_mirror_token`
+//   - Refuses any relay/P2P/web-gateway tunnel request
+//   - Returns the memory-only UI nonce for an already-established, verified `iflyterm_ui_sid` cookie
+//   - Or redeems a single-use memory-only `?ui_ticket=<ticket>` (issued only via admin.json or
+//     mobile mTLS POST /api/fed/ui-session/bootstrap) to mint `iflyterm_ui_sid` HttpOnly cookie
+//   - NEVER self-mints `iflyterm_ui_sid` solely from forgeable `Sec-Fetch-Mode: navigate` + web.json token.
 func (m *fedUINonceManager) IssueOrVerifyForBrowserHTML(w http.ResponseWriter, r *http.Request) string {
 	if m == nil || r == nil {
 		return ""
 	}
-	// Never issue local browser memory session or UI nonce over any relay/P2P/web-gateway tunnel.
+	// Never serve local browser memory session or UI nonce over any relay/P2P/web-gateway tunnel.
 	if _, isRelay := RelayAuthFromContext(r.Context()); isRelay {
 		return ""
 	}
@@ -174,21 +260,21 @@ func (m *fedUINonceManager) IssueOrVerifyForBrowserHTML(w http.ResponseWriter, r
 	if c, err := r.Cookie(fedUISessionCookieName); err == nil && m.VerifyBrowserSession(c.Value) {
 		return m.Nonce()
 	}
-	if !strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Mode")), "navigate") {
-		return ""
+	if r.URL != nil {
+		if ticket := strings.TrimSpace(r.URL.Query().Get("ui_ticket")); ticket != "" && m.RedeemBootstrapTicket(ticket) {
+			if sid := m.IssueBrowserSession(); sid != "" {
+				http.SetCookie(w, &http.Cookie{
+					Name:     fedUISessionCookieName,
+					Value:    sid,
+					Path:     "/",
+					HttpOnly: true,
+					SameSite: http.SameSiteStrictMode,
+				})
+				return m.Nonce()
+			}
+		}
 	}
-	sid := m.IssueBrowserSession()
-	if sid == "" {
-		return ""
-	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     fedUISessionCookieName,
-		Value:    sid,
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteStrictMode,
-	})
-	return m.Nonce()
+	return ""
 }
 
 func isAgentClientRequest(r *http.Request) bool {
@@ -199,23 +285,158 @@ func isAgentClientRequest(r *http.Request) bool {
 	return v == peerClientHeaderVal || v == "peer-cli" || v == "mcp"
 }
 
+// hasValidBrowserAuthCookie reports whether r carries a valid desktop browser session auth cookie
+// (wt_mirror_token as set by web.go, or wt_auth). When uiNonces holds the active daemon webToken,
+// the cookie value is verified with constant-time comparison.
+func hasValidBrowserAuthCookie(r *http.Request, uiNonces *fedUINonceManager) bool {
+	if r == nil {
+		return false
+	}
+	expected := ""
+	if uiNonces != nil {
+		expected = uiNonces.WebToken()
+	}
+	for _, name := range []string{"wt_mirror_token", "wt_auth"} {
+		c, err := r.Cookie(name)
+		if err != nil {
+			continue
+		}
+		val := strings.TrimSpace(c.Value)
+		if val == "" {
+			continue
+		}
+		if expected != "" {
+			if subtle.ConstantTimeCompare([]byte(val), []byte(expected)) == 1 {
+				return true
+			}
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// isVerifiedHumanBrowserOrMobile reports whether r originates from a human desktop browser
+// (memory-only iflyterm_ui_sid OR valid browser auth cookie wt_mirror_token/wt_auth without
+// Authorization Bearer or X-IFlyTerm-Client), verified mobile mTLS, authorized public WebGateway,
+// or independent PID-bound admin.json CLI.
+// Strictly Fail-Closed: NEVER returns true for Authorization Bearer, X-IFlyTerm-Client, or
+// anonymous cookieless loopback requests (even when uiNonces == nil).
+// High-privilege federation writes use requireFedPrivilegedAuth, which separately requires
+// mobile mTLS, admin.json, or bootstrap-minted iflyterm_ui_sid + live X-IFlyTerm-UI-Nonce.
+func isVerifiedHumanBrowserOrMobile(r *http.Request, uiNonces *fedUINonceManager) bool {
+	if r == nil {
+		return false
+	}
+	if ra, ok := RelayAuthFromContext(r.Context()); ok {
+		return ra.IsMobileMTLS() || ra.IsWebGateway()
+	}
+	if verifyLoopbackAdminHeader(r) {
+		return true
+	}
+	if strings.TrimSpace(r.Header.Get("Authorization")) != "" ||
+		strings.TrimSpace(r.Header.Get(peerClientHeaderKey)) != "" {
+		return false
+	}
+	if uiNonces != nil {
+		if c, err := r.Cookie(fedUISessionCookieName); err == nil && uiNonces.VerifyBrowserSession(c.Value) {
+			return true
+		}
+	}
+	return hasValidBrowserAuthCookie(r, uiNonces)
+}
+
+// hasAnyActiveVoiceReadOnlyTurn reports whether ANY active (non-expired, live-PID)
+// voice-turn-state guard file currently exists on this host.
+func hasAnyActiveVoiceReadOnlyTurn() bool {
+	dir := voiceTurnStateDirFor(stateRootDir())
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !strings.HasPrefix(name, voiceTurnStateFilePrefix) || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		pidStr := strings.TrimSuffix(strings.TrimPrefix(name, voiceTurnStateFilePrefix), ".json")
+		n, perr := strconv.ParseUint(pidStr, 10, 32)
+		if perr != nil || n == 0 {
+			continue
+		}
+		if st, _ := ReadVoiceReadOnlyTurn(uint32(n)); st != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// verifyLoopbackAdminHeader validates an independent admin.json CLI bearer token passed via
+// X-IFlyTerm-Admin-Token on a direct loopback request (no Origin, no relay, no agent client header,
+// and bound strictly to the current live daemon PID).
+func verifyLoopbackAdminHeader(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if _, isRelay := RelayAuthFromContext(r.Context()); isRelay {
+		return false
+	}
+	if strings.TrimSpace(r.Header.Get("Origin")) != "" ||
+		strings.TrimSpace(r.Header.Get("X-Forwarded-For")) != "" ||
+		strings.TrimSpace(r.Header.Get(peerClientHeaderKey)) != "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return false
+	}
+	got := strings.TrimSpace(r.Header.Get("X-IFlyTerm-Admin-Token"))
+	if len(got) < 16 {
+		return false
+	}
+	raw, err := os.ReadFile(relayAdminInfoPath())
+	if err != nil {
+		return false
+	}
+	var info adminInfoFile
+	if json.Unmarshal(raw, &info) != nil || len(strings.TrimSpace(info.Token)) < 16 {
+		return false
+	}
+	if info.PID == 0 || info.PID != uint32(os.Getpid()) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(strings.TrimSpace(info.Token))) == 1
+}
+
 // enforceMissingFedSourceIdentity implements P0-3 Fail-Closed defense:
-// when any active_fed_turn guard exists on this host, agent callers (cli/peer-cli/mcp)
-// MUST provide source_wt_pid or source_conversation_id; omitting both is rejected with 403.
+// when any active_fed_turn or voice-readonly-turn guard exists on this host, any non-human
+// loopback Bearer / CLI / MCP / script caller MUST provide source_wt_pid or source_conversation_id;
+// omitting both (including by omitting X-IFlyTerm-Client) is rejected with 403.
 func enforceMissingFedSourceIdentity(r *http.Request, srcWTPID uint32, srcSession string) error {
-	if !isAgentClientRequest(r) {
+	return enforceMissingFedSourceIdentityWithUI(r, nil, srcWTPID, srcSession)
+}
+
+func enforceMissingFedSourceIdentityWithUI(r *http.Request, uiNonces *fedUINonceManager, srcWTPID uint32, srcSession string) error {
+	if isVerifiedHumanBrowserOrMobile(r, uiNonces) {
 		return nil
 	}
 	if srcWTPID != 0 || strings.TrimSpace(srcSession) != "" {
 		return nil
 	}
-	if !HasAnyActiveFedTurn() {
+	if !HasAnyActiveFedTurn() && !hasAnyActiveVoiceReadOnlyTurn() {
 		return nil
 	}
 	return &FedProtoError{
 		HTTPStatus: http.StatusForbidden,
 		Code:       "fed_causal_identity_missing",
-		Message:    "当前主机存在活跃跨机受控轮次，禁止匿名省略 source_wt_pid / source_conversation_id 发起协同请求",
+		Message:    "当前主机存在活跃受控/只读轮次，非人类调用禁止匿名省略 source_wt_pid / source_conversation_id",
 	}
 }
 
@@ -256,6 +477,11 @@ func requireFedPrivilegedAuth(
 			"message": "手机设备未授权或已被吊销",
 		})
 		return false
+	}
+
+	// Channel 1b: Independent admin.json CLI control plane auth on direct loopback.
+	if verifyLoopbackAdminHeader(r) {
+		return true
 	}
 
 	// Channel 2: Reject ordinary loopback Bearer token / CLI / MCP headers on privileged write routes (P0-1, P0-2).
@@ -1202,6 +1428,51 @@ func registerFedControlRoutes(
 		return requireFedPrivilegedAuth(w, r, checkAuth, relayMgr, uiNonces, webToken, noAuth)
 	}
 
+	if uiNonces != nil && strings.TrimSpace(webToken) != "" {
+		uiNonces.SetWebToken(webToken)
+	}
+	if exec != nil && exec.agyMgr != nil && uiNonces != nil {
+		exec.agyMgr.SetUINonces(uiNonces)
+	}
+
+	// POST /api/fed/ui-session/bootstrap: mint a single-use short-lived (60s) memory-only
+	// browser bootstrap ticket ONLY when authenticated by verified mobile mTLS or independent
+	// admin.json CLI (never reachable with static web.json Bearer/Cookie alone).
+	mux.HandleFunc("/api/fed/ui-session/bootstrap", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST only", http.StatusMethodNotAllowed)
+			return
+		}
+		allowed := false
+		if verifyLoopbackAdminHeader(r) {
+			allowed = true
+		} else if ra, ok := RelayAuthFromContext(r.Context()); ok && ra.IsMobileMTLS() && relayMgr != nil && relayMgr.IsDeviceAuthorized(ra.MobileDeviceFP) {
+			allowed = true
+		}
+		if !allowed {
+			writeFedJSON(w, http.StatusForbidden, map[string]any{
+				"ok":      false,
+				"code":    FedErrForbiddenLoopbackToken,
+				"message": "仅允许本机 admin.json 管理面或已授权手机 mTLS 签发浏览器特权会话票据",
+			})
+			return
+		}
+		if uiNonces == nil {
+			writeFedJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"ok":      false,
+				"code":    "internal_error",
+				"message": "UI 会话管理器未初始化",
+			})
+			return
+		}
+		ticket := uiNonces.IssueBootstrapTicket()
+		writeFedJSON(w, http.StatusOK, map[string]any{
+			"ok":             true,
+			"ui_ticket":      ticket,
+			"expires_in_sec": int(fedUIBootstrapTTL.Seconds()),
+		})
+	})
+
 	// GET /api/fed/hosts (UI R1: reachable + transport + circuit_cooldown_sec + lockdown)
 	mux.HandleFunc("/api/fed/hosts", func(w http.ResponseWriter, r *http.Request) {
 		if !checkAuth(w, r) {
@@ -1481,8 +1752,8 @@ func registerFedControlRoutes(
 			writeFedJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "code": FedErrBadRequest, "message": "无效跨机发送 JSON"})
 			return
 		}
-		// P0-3: Fail-Closed when agent caller omits source_wt_pid/source_session while any active_fed_turn exists.
-		if cerr := enforceMissingFedSourceIdentity(r, req.SourceWTPID, req.SourceSession); cerr != nil {
+		// P0-3: Fail-Closed when non-human loopback/agent caller omits source_wt_pid/source_session while any active guard exists.
+		if cerr := enforceMissingFedSourceIdentityWithUI(r, uiNonces, req.SourceWTPID, req.SourceSession); cerr != nil {
 			code, msg := SanitizeErrorForRemote(cerr, "fed_causal_identity_missing")
 			writeFedJSON(w, http.StatusForbidden, map[string]any{"ok": false, "code": code, "message": msg})
 			return

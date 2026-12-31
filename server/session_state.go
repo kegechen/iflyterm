@@ -616,11 +616,17 @@ func detectNaturalLanguageNeedsReview(raw string) bool {
 // ============================================================================
 
 func promoteRunStateForActivityWithTimers(runState, reason string, runningTasks, runningSubagents, waitingTimers int) (string, string) {
-	if runState != stateIdle {
+	if runState != stateIdle && runState != stateWaiting {
 		return runState, reason
 	}
 	if runningTasks > 0 || runningSubagents > 0 {
 		return stateRunning, ""
+	}
+	if runState == stateWaiting {
+		if reason == "" {
+			reason = reasonTimerWaiting
+		}
+		return stateWaiting, reason
 	}
 	if waitingTimers > 0 {
 		return stateWaiting, reasonTimerWaiting
@@ -768,6 +774,13 @@ func resolveSessionState(in sessionStateInputs) sessionStateView {
 	}
 	mainSt, mainR := resolveEffectiveRunStateWithReason(baseTState, baseTReason, hState, hReason, in.LiveTitle)
 	st, r := promoteRunStateForActivityWithTimers(mainSt, mainR, in.RunningTasks, in.RunningSubagents, in.WaitingTimers)
+	// Background schedule/cron timers must NEVER pollute MainState: when the main session
+	// itself is not running/error/needs_review, keep MainState=stateIdle while aggregate State
+	// reflects waiting/running background activity.
+	effectiveMainSt := mainSt
+	if effectiveMainSt == stateWaiting {
+		effectiveMainSt = stateIdle
+	}
 
 	if st == stateIdle && isNLDecision {
 		return sessionStateView{
@@ -777,7 +790,7 @@ func resolveSessionState(in sessionStateInputs) sessionStateView {
 			MainState: stateNeedsReview,
 		}
 	}
-	return sessionStateView{State: st, Reason: r, Seq: in.StateSeq, MainState: mainSt}
+	return sessionStateView{State: st, Reason: r, Seq: in.StateSeq, MainState: effectiveMainSt}
 }
 
 func nonDecisionState(st, reason string) string {

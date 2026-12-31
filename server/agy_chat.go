@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime"
 	"net"
 	"net/http"
@@ -426,6 +427,26 @@ type agyManager struct {
 	onTabCleared         func(uint32)
 	fedMgr               *FedManager
 	fedExec              *ExistingTabExecutor
+	uiNonces             *fedUINonceManager
+}
+
+func (m *agyManager) SetUINonces(u *fedUINonceManager) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.uiNonces = u
+	m.mu.Unlock()
+}
+
+func (m *agyManager) getUINonces() *fedUINonceManager {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	u := m.uiNonces
+	m.mu.RUnlock()
+	return u
 }
 
 func (m *agyManager) SetFederation(fedMgr *FedManager, fedExec *ExistingTabExecutor) {
@@ -764,6 +785,9 @@ func (m *agyManager) triggerAsyncRetryRefresh(wtPID uint32) {
 	probeFn := querySessionInfoForRetryFn
 	go func() {
 		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[agy] recovered panic in triggerAsyncRetryRefresh(pid=%d): %v", wtPID, r)
+			}
 			m.mu.Lock()
 			delete(m.retryRefreshInFlight, wtPID)
 			m.mu.Unlock()
@@ -1488,21 +1512,7 @@ func (m *agyManager) persistBindings() {
 	if err != nil {
 		return
 	}
-	target := m.bindingsFile()
-	dir := filepath.Dir(target)
-	if tmp, err := os.CreateTemp(dir, "agy-bindings-*.tmp"); err == nil {
-		tmpName := tmp.Name()
-		_, werr := tmp.Write(data)
-		cerr := tmp.Close()
-		if werr == nil && cerr == nil {
-			_ = os.Chmod(tmpName, 0600)
-			if rerr := os.Rename(tmpName, target); rerr == nil {
-				return
-			}
-		}
-		_ = os.Remove(tmpName)
-	}
-	_ = os.WriteFile(target, data, 0600)
+	_ = atomicWriteFile(m.bindingsFile(), append(data, '\n'))
 }
 
 func (m *agyManager) notify() {
@@ -6816,7 +6826,12 @@ func sendStepsToBrokerAddr(addr, token string, steps ...brokerWriteStep) error {
 	readerStop := make(chan struct{})
 	readerDone := make(chan struct{})
 	go func() {
-		defer close(readerDone)
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[agy] recovered panic in broker pong reader: %v", r)
+			}
+			close(readerDone)
+		}()
 		for {
 			ft, fp, rerr := readFrame(conn)
 			if rerr != nil {
@@ -7382,6 +7397,10 @@ func isBlockedDownloadFile(absPath string) bool {
 		rawBlockedDirs = append(rawBlockedDirs,
 			filepath.Join(home, ".wt-mirror"),
 			filepath.Join(home, ".iflyterm"),
+			filepath.Join(home, ".claude"),
+			filepath.Join(home, ".codex"),
+			filepath.Join(home, ".pi"),
+			filepath.Join(home, ".gemini"),
 			filepath.Join(home, ".ssh"),
 			filepath.Join(home, ".aws"),
 			filepath.Join(home, ".kube"),
@@ -7478,6 +7497,7 @@ func isBlockedDownloadFile(absPath string) bool {
 			"voice.json", "fed_hosts.json", "fed_exposures.json",
 			"paired_hosts.json", "fed-exposures.json", "fed-config.json",
 			"fed-audit.jsonl", "fed-reqs-state.json",
+			".credentials.json",
 			"relay-identity.key", "relay-identity.crt",
 			"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
 			"authorized_keys", "known_hosts",
@@ -7486,6 +7506,14 @@ func isBlockedDownloadFile(absPath string) bool {
 			"shadow", "sudoers",
 			".env", ".env.local", ".env.production", ".env.development":
 			return true
+		}
+		// Sensitive CLI/provider config filenames are blocked ONLY when an ancestor path segment
+		// belongs to a sensitive config root (e.g. .claude/.codex/.pi/.gemini/.config/AppData),
+		// avoiding false positives on legitimate repository files like .vscode/settings.json or src/models.json.
+		if base == "settings.json" || base == "auth.json" || base == "models.json" {
+			if hasSensitiveConfigAncestorDir(p) {
+				return true
+			}
 		}
 		if strings.HasPrefix(base, ".env.") ||
 			strings.HasPrefix(base, "id_rsa") ||
@@ -7496,6 +7524,27 @@ func isBlockedDownloadFile(absPath string) bool {
 		ext := strings.ToLower(filepath.Ext(base))
 		switch ext {
 		case ".key", ".pem", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ppk":
+			return true
+		}
+	}
+	return false
+}
+
+// hasSensitiveConfigAncestorDir reports whether any ancestor directory segment of p belongs to a
+// sensitive CLI/agent/OS configuration root (case-insensitive across Windows/Unix).
+func hasSensitiveConfigAncestorDir(p string) bool {
+	dir := filepath.Dir(filepath.Clean(p))
+	norm := strings.ToLower(filepath.ToSlash(dir))
+	for _, seg := range strings.Split(norm, "/") {
+		switch seg {
+		case ".claude", ".codex", ".pi", ".gemini", ".config",
+			".wt-mirror", ".iflyterm", "iflyterm", "wt-mirror",
+			"appdata", "localappdata", "application support":
+			return true
+		}
+	}
+	for _, envDir := range []string{stateRootDirReadOnly(), os.Getenv("XDG_CONFIG_HOME"), os.Getenv("XDG_STATE_HOME")} {
+		if c := strings.TrimSpace(envDir); c != "" && pathWithinDir(p, c) {
 			return true
 		}
 	}
@@ -7643,6 +7692,9 @@ func (m *agyManager) startLaunchCommandAsync(ctx context.Context, wtPID uint32, 
 
 	go func() {
 		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[agy] recovered panic in startLaunchCommandAsync(pid=%d): %v", wtPID, r)
+			}
 			m.mu.Lock()
 			if m.pendingLaunch[wtPID] == done {
 				delete(m.pendingLaunch, wtPID)
@@ -7961,12 +8013,30 @@ func registerAgyChatRoutes(
 			return
 		}
 		openPath := absPath
-		if resolved, rerr := filepath.EvalSymlinks(absPath); rerr == nil && resolved != "" {
-			openPath = resolved
+		resolvedPath, evalErr := filepath.EvalSymlinks(absPath)
+		if evalErr == nil && resolvedPath != "" {
+			openPath = filepath.Clean(resolvedPath)
 		}
 		if isBlockedDownloadFile(absPath) || isBlockedDownloadFile(openPath) {
 			http.Error(w, "禁止下载敏感凭证文件", http.StatusForbidden)
 			return
+		}
+		// Public Web Gateway (RelayTransportWeb) Fail-Closed file read sandbox:
+		// strictly confine /api/agy/file to active session CWD allowlist and uploads directory
+		// after realpath (EvalSymlinks) resolution + sensitive file filtering.
+		if ra, ok := RelayAuthFromContext(r.Context()); ok && (ra.IsWebGateway() || ra.Transport == RelayTransportWeb) {
+			if evalErr != nil || resolvedPath == "" {
+				if os.IsNotExist(evalErr) {
+					http.Error(w, "文件不存在: "+filepath.Base(absPath), http.StatusNotFound)
+					return
+				}
+				http.Error(w, "公网网页会话禁止访问无法解析真实路径的文件", http.StatusForbidden)
+				return
+			}
+			if !mgr.isPathAllowedForWebGatewayFile(openPath, getCachedTitle) {
+				http.Error(w, "公网网页会话仅允许读取活跃会话工作区或上传目录内的文件", http.StatusForbidden)
+				return
+			}
 		}
 		fi, err := os.Lstat(openPath)
 		if err != nil {
@@ -8580,6 +8650,11 @@ func registerAgyChatRoutes(
 			curDraft := drafts.Get("", boundPID)
 			liveTitle := mgr.liveTitle(boundPID, getCachedTitle)
 			sv := mgr.resolveUnifiedSessionStateNonBlocking("", boundPID, stateIdle, "", 0, hookRunState, hookStateReason, liveTitle, 0, 0, 0)
+			mainRunState := sv.MainState
+			if mainRunState == "" {
+				mainRunState = sv.State
+			}
+			pendingAuth := mgr.authPrompts.GetForWT(boundPID)
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			resp := map[string]any{
@@ -8588,6 +8663,11 @@ func registerAgyChatRoutes(
 				"title":               "新对话",
 				"bound_pid":           boundPID,
 				"run_state":           sv.State,
+				"main_run_state":      mainRunState,
+				"running_subagents":   0,
+				"running_tasks":       0,
+				"waiting_timers":      0,
+				"has_pending_auth":    pendingAuth != nil,
 				"state_seq":           sv.Seq,
 				"alias":               aliases.Get("", boundPID),
 				"role":                roles.GetSummary("", boundPID),
@@ -8596,7 +8676,7 @@ func registerAgyChatRoutes(
 				"queue_status":        queues.BuildStatus("", boundPID, sv.State, sv.Reason, nil),
 				"draft_text":          curDraft.Text,
 				"draft_updated_at":    curDraft.UpdatedAt,
-				"pending_auth_prompt": mgr.authPrompts.GetForWT(boundPID),
+				"pending_auth_prompt": pendingAuth,
 				"last_seq":            0,
 				"total_count":         0,
 				"has_more":            false,
@@ -8624,6 +8704,11 @@ func registerAgyChatRoutes(
 				curDraft := drafts.Get(convID, boundPID)
 				liveTitle := mgr.liveTitle(boundPID, getCachedTitle)
 				sv := mgr.resolveUnifiedSessionStateNonBlocking(convID, boundPID, stateIdle, "", 0, hookRunState, hookStateReason, liveTitle, 0, 0, 0)
+				mainRunState := sv.MainState
+				if mainRunState == "" {
+					mainRunState = sv.State
+				}
+				pendingAuth := mgr.authPrompts.GetForWT(boundPID)
 				w.Header().Set("Content-Type", "application/json; charset=utf-8")
 				w.Header().Set("Cache-Control", "no-store")
 				resp := map[string]any{
@@ -8633,6 +8718,11 @@ func registerAgyChatRoutes(
 					"title":               "新对话",
 					"bound_pid":           boundPID,
 					"run_state":           sv.State,
+					"main_run_state":      mainRunState,
+					"running_subagents":   0,
+					"running_tasks":       0,
+					"waiting_timers":      0,
+					"has_pending_auth":    pendingAuth != nil,
 					"state_seq":           sv.Seq,
 					"alias":               aliases.Get(convID, boundPID),
 					"role":                roles.GetSummary(convID, boundPID),
@@ -8642,7 +8732,7 @@ func registerAgyChatRoutes(
 					"queue_status":        queues.BuildStatus(convID, boundPID, sv.State, sv.Reason, nil),
 					"draft_text":          curDraft.Text,
 					"draft_updated_at":    curDraft.UpdatedAt,
-					"pending_auth_prompt": mgr.authPrompts.GetForWT(boundPID),
+					"pending_auth_prompt": pendingAuth,
 					"last_seq":            0,
 					"total_count":         0,
 					"has_more":            false,
@@ -8697,6 +8787,11 @@ func registerAgyChatRoutes(
 		if chatTitle == "" {
 			chatTitle = parsed.title
 		}
+		mainRunState := sv.MainState
+		if mainRunState == "" {
+			mainRunState = sv.State
+		}
+		pendingAuth := mgr.authPrompts.GetForWT(boundPID)
 		resp := map[string]any{
 			"type":                    respType,
 			"conversation_id":         convID,
@@ -8704,6 +8799,11 @@ func registerAgyChatRoutes(
 			"title":                   chatTitle,
 			"bound_pid":               boundPID,
 			"run_state":               sv.State,
+			"main_run_state":          mainRunState,
+			"running_subagents":       runningSubagents,
+			"running_tasks":           runningTasks,
+			"waiting_timers":          waitingTimers,
+			"has_pending_auth":        pendingAuth != nil,
 			"state_seq":               sv.Seq,
 			"alias":                   aliases.Get(convID, boundPID),
 			"role":                    roles.GetSummary(convID, boundPID),
@@ -8717,7 +8817,7 @@ func registerAgyChatRoutes(
 			"total_count":             len(parsed.items),
 			"has_more":                hasMore,
 			"pending_question":        pendingQ,
-			"pending_auth_prompt":     mgr.authPrompts.GetForWT(boundPID),
+			"pending_auth_prompt":     pendingAuth,
 			"context":                 ctxStats,
 			"running_tasks_count":     runningTasks,
 			"running_subagents_count": runningSubagents,
@@ -8845,29 +8945,29 @@ func registerAgyChatRoutes(
 			explicitSrc = strings.TrimSpace(r.Header.Get("X-Source-Conv-Id"))
 		}
 
-		// P0-3 & P0-5: Fail-Closed if an agent client (peer-cli/cli/mcp) omits source identity
-		// while any active_fed_turn exists on this host; block local peer send from read_only
-		// active_fed_turn, and prepare hop_count + guard tier/roots for controlled_task without
-		// persisting to disk until actual PTY delivery (or queue drain).
+		// P0-3 & P0-5: Fail-Closed if a non-human caller (loopback Bearer / peer-cli / cli / mcp)
+		// omits source identity while any active_fed_turn or voice-readonly-turn exists on this host
+		// (applies to BOTH text AND control requests); for text sends also prepare hop_count + guard
+		// tier/roots for controlled_task without persisting until actual PTY delivery.
+		if cerr := enforceMissingFedSourceIdentityWithUI(r, mgr.getUINonces(), req.SourceWTPID, explicitSrc); cerr != nil {
+			http.Error(w, cerr.Error(), http.StatusForbidden)
+			return
+		}
 		var propFedTurn *FedActiveTurnState
-		if req.Control == "" {
-			if cerr := enforceMissingFedSourceIdentity(r, req.SourceWTPID, explicitSrc); cerr != nil {
-				http.Error(w, cerr.Error(), http.StatusForbidden)
-				return
-			}
-			srcPID := req.SourceWTPID
-			if srcPID == 0 && explicitSrc != "" {
-				for _, t := range mgr.listLiveTabsOnly(getCachedTitle) {
-					if strings.EqualFold(strings.TrimSpace(t.ConversationID), explicitSrc) {
-						srcPID = t.WTPID
-						break
-					}
+		srcPID := req.SourceWTPID
+		if srcPID == 0 && explicitSrc != "" {
+			for _, t := range mgr.listLiveTabsOnly(getCachedTitle) {
+				if strings.EqualFold(strings.TrimSpace(t.ConversationID), explicitSrc) {
+					srcPID = t.WTPID
+					break
 				}
 			}
-			selfNodeID := ""
-			if fm := mgr.getFedMgr(); fm != nil && fm.id != nil {
-				selfNodeID = fm.id.NodeID
-			}
+		}
+		selfNodeID := ""
+		if fm := mgr.getFedMgr(); fm != nil && fm.id != nil {
+			selfNodeID = fm.id.NodeID
+		}
+		if req.Control == "" {
 			var cerr error
 			propFedTurn, cerr = prepareLocalPeerFedCausalTurn(srcPID, targetPID, selfNodeID, explicitSrc)
 			if cerr != nil {
@@ -8876,6 +8976,19 @@ func registerAgyChatRoutes(
 					status = pe.HTTPStatus
 				}
 				http.Error(w, cerr.Error(), status)
+				return
+			}
+		} else if !isVerifiedHumanBrowserOrMobile(r, mgr.getUINonces()) {
+			if _, cerr := prepareLocalPeerFedCausalTurn(srcPID, targetPID, selfNodeID, explicitSrc); cerr != nil {
+				status := http.StatusForbidden
+				if pe, ok := cerr.(*FedProtoError); ok && pe.HTTPStatus > 0 {
+					status = pe.HTTPStatus
+				}
+				http.Error(w, cerr.Error(), status)
+				return
+			}
+			if HasAnyActiveFedTurn() || hasAnyActiveVoiceReadOnlyTurn() {
+				http.Error(w, "当前主机存在活跃受控/只读轮次，禁止非人类调用方发送控制键中断会话", http.StatusForbidden)
 				return
 			}
 		}
@@ -8998,8 +9111,9 @@ func registerAgyChatRoutes(
 		}
 
 		if req.Control != "" {
-			// Phase 3 closure point #3 (Ctrl-C / control takeover): release any active voice read-only lock.
-			_ = ClearVoiceReadOnlyTurn(targetPID)
+			// Phase 3 closure point #3 (hardened): ONLY verified human callers may clear an active
+			// voice read-only lock via control takeover, and only after control delivery succeeds.
+			isHumanControl := isVerifiedHumanBrowserOrMobile(r, mgr.getUINonces())
 			if targetProv, targetRawID := splitConvID(targetCID); targetProv == providerAStudio && mgr.astudio != nil {
 				if err := mgr.astudio.SendControl(r.Context(), targetRawID, req.Control); err != nil {
 					http.Error(w, sanitizeAStudioErrorText(err.Error()), http.StatusBadGateway)
@@ -9011,6 +9125,9 @@ func registerAgyChatRoutes(
 					http.Error(w, err.Error(), http.StatusBadGateway)
 					return
 				}
+			}
+			if isHumanControl {
+				_ = ClearVoiceReadOnlyTurn(targetPID)
 			}
 			mgr.dismissed.Clear(targetCID, targetPID)
 			mgr.notify()
@@ -9026,10 +9143,28 @@ func registerAgyChatRoutes(
 			return
 		}
 
-		// Phase 3 closure point #3: manual HTTP /api/agy/send human takeover releases any active voice read-only lock.
-		_ = ClearVoiceReadOnlyTurn(targetPID)
+		// Phase 3 closure point #3 (hardened): ONLY verified human callers (mobile mTLS, admin.json,
+		// or verified human browser UI session) may clear an active voice read-only lock via ordinary
+		// text send, and NEVER if blocked by an active authPrompt.
+		if isVerifiedHumanBrowserOrMobile(r, mgr.getUINonces()) &&
+			(mgr.authPrompts == nil || mgr.authPrompts.GetForWT(targetPID) == nil) {
+			_ = ClearVoiceReadOnlyTurn(targetPID)
+		}
 		res, err := mgr.dispatchDirectPromptWithFedTurn(r.Context(), targetCID, targetPID, req.Text, req.Mode, explicitSrc, normEnv, propFedTurn, getCachedTitle)
 		if err != nil {
+			if errors.Is(err, errPendingAuthPrompt) {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-store")
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":              false,
+					"code":            "pending_auth_prompt",
+					"error":           err.Error(),
+					"pid":             targetPID,
+					"conversation_id": targetCID,
+				})
+				return
+			}
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
@@ -9650,6 +9785,11 @@ func registerAgyChatRoutes(
 
 	// Real-time WebSocket stream for a single agy conversation (initial tail + lightweight delta updates).
 	mux.HandleFunc("/ws/agy/chat", func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				log.Printf("[agy-ws] recovered panic in /ws/agy/chat: %v", rec)
+			}
+		}()
 		if !checkAuth(w, r) {
 			return
 		}
@@ -9678,12 +9818,50 @@ func registerAgyChatRoutes(
 		}
 
 		isRemoteClient := isRemoteOrMobileClient(r)
+		wsIsHumanCaller := isVerifiedHumanBrowserOrMobile(r, mgr.getUINonces())
 		ws, err := upgradeWebSocket(w, r)
 		if err != nil {
 			return
 		}
 		defer ws.Close()
 		ws.SetReadIdleTimeout(70 * time.Second)
+
+		var wsWriteMu sync.Mutex
+		writeWSFrame := func(op byte, payload []byte) error {
+			wsWriteMu.Lock()
+			defer wsWriteMu.Unlock()
+			return ws.WriteFrame(op, payload)
+		}
+		writeWSJSON := func(v any) error {
+			payload, merr := json.Marshal(v)
+			if merr != nil {
+				return merr
+			}
+			return writeWSFrame(wsOpText, payload)
+		}
+		emitSendAck := func(clientMsgID string, queued bool, pid uint32, cid string) {
+			ack := map[string]any{
+				"type":            "send_ack",
+				"queued":          queued,
+				"pid":             pid,
+				"conversation_id": cid,
+			}
+			if clientMsgID != "" {
+				ack["client_msg_id"] = clientMsgID
+			}
+			_ = writeWSJSON(ack)
+		}
+		emitSendError := func(clientMsgID, code, errMsg string) {
+			er := map[string]any{
+				"type":  "send_error",
+				"code":  code,
+				"error": errMsg,
+			}
+			if clientMsgID != "" {
+				er["client_msg_id"] = clientMsgID
+			}
+			_ = writeWSJSON(er)
+		}
 
 		done := make(chan struct{})
 		var once sync.Once
@@ -9695,31 +9873,60 @@ func registerAgyChatRoutes(
 		}
 
 		type wsSendReq struct {
-			text    string
-			control string
-			mode    string
+			text        string
+			control     string
+			mode        string
+			clientMsgID string
 		}
 		wsSendCh := make(chan wsSendReq, 16)
 		go func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					log.Printf("[agy-ws] recovered panic in send worker: %v", rec)
+				}
+			}()
 			for {
 				select {
 				case <-done:
 					return
 				case req := <-wsSendCh:
+					if req.control == "" && strings.TrimSpace(req.text) == "" {
+						emitSendError(req.clientMsgID, "empty_message", "发送内容不能为空")
+						continue
+					}
+					if !wsIsHumanCaller && (HasAnyActiveFedTurn() || hasAnyActiveVoiceReadOnlyTurn()) {
+						emitSendError(req.clientMsgID, "fed_causal_identity_missing", "当前主机存在活跃受控/只读轮次，非人类 WS 调用禁止直接写终端")
+						continue
+					}
 					var reqPID uint32
 					if pidNum > 0 {
 						reqPID = uint32(pidNum)
 					}
 					targetCID, bpid, werr := mgr.resolveWriteTarget(convID, reqPID, getCachedTitle)
 					if werr != nil || bpid == 0 {
+						msg := "目标终端不可用或未绑定"
+						if werr != nil {
+							msg = werr.Error()
+						}
+						emitSendError(req.clientMsgID, "target_unavailable", msg)
 						continue
 					}
 					if !mgr.waitPendingLaunchStop(done, rootCtx, bpid) {
-						return
+						select {
+						case <-done:
+							return
+						default:
+							emitSendError(req.clientMsgID, "launch_canceled", "会话启动等待已取消，消息未发送")
+							return
+						}
 					}
 					if targetProv, targetRawID := splitConvID(targetCID); targetProv == providerAStudio && mgr.astudio != nil {
 						if req.control != "" {
-							_ = mgr.astudio.SendControl(rootCtx, targetRawID, req.control)
+							if serr := mgr.astudio.SendControl(rootCtx, targetRawID, req.control); serr != nil {
+								emitSendError(req.clientMsgID, "send_failed", sanitizeAStudioErrorText(serr.Error()))
+							} else {
+								emitSendAck(req.clientMsgID, false, bpid, targetCID)
+							}
 						} else if req.text != "" {
 							totalItems := 0
 							if isValidConvID(targetCID) {
@@ -9727,6 +9934,7 @@ func registerAgyChatRoutes(
 									totalItems = len(parsed.items)
 								}
 							}
+							var sendErr error
 							func() {
 								handle := queues.BeginDirectSend(targetCID, bpid)
 								delivered := false
@@ -9735,7 +9943,8 @@ func registerAgyChatRoutes(
 								}()
 								sendText := appendSessionAliasMappingHint(req.text, mgr.activeAliasTargets(getCachedTitle))
 								sendText, roleCompatRev := maybePrependSendCompatRole(roles, providerAStudio, targetCID, bpid, sendText)
-								if _, serr := mgr.astudio.SendMessage(rootCtx, targetRawID, "", sendText); serr == nil {
+								_, sendErr = mgr.astudio.SendMessage(rootCtx, targetRawID, "", sendText)
+								if sendErr == nil {
 									delivered = true
 									if roleCompatRev > 0 {
 										roles.MarkSendCompatInjected(targetCID, bpid, roleCompatRev)
@@ -9746,22 +9955,40 @@ func registerAgyChatRoutes(
 									mgr.dismissed.Clear(targetCID, bpid)
 								}
 							}()
+							if sendErr != nil {
+								emitSendError(req.clientMsgID, "send_failed", sanitizeAStudioErrorText(sendErr.Error()))
+							} else {
+								emitSendAck(req.clientMsgID, false, bpid, targetCID)
+							}
 						}
 						mgr.notify()
 						continue
 					}
 					if req.control != "" {
-						_ = ClearVoiceReadOnlyTurn(bpid)
 						mgr.recordTabInput(bpid)
-						_ = sendAgyControl(bpid, req.control)
+						if serr := sendAgyControl(bpid, req.control); serr != nil {
+							emitSendError(req.clientMsgID, "send_failed", serr.Error())
+						} else {
+							if wsIsHumanCaller {
+								_ = ClearVoiceReadOnlyTurn(bpid)
+							}
+							emitSendAck(req.clientMsgID, false, bpid, targetCID)
+						}
 					} else if req.text != "" {
-						_ = ClearVoiceReadOnlyTurn(bpid)
+						if mgr.authPrompts != nil && mgr.authPrompts.GetForWT(bpid) != nil {
+							emitSendError(req.clientMsgID, "pending_auth_prompt", errPendingAuthPrompt.Error())
+							continue
+						}
+						if wsIsHumanCaller {
+							_ = ClearVoiceReadOnlyTurn(bpid)
+						}
 						totalItems := 0
 						if isValidConvID(targetCID) {
 							if parsed, perr := mgr.getParsedTranscript(targetCID); perr == nil {
 								totalItems = len(parsed.items)
 							}
 						}
+						var sendErr error
 						func() {
 							handle := queues.BeginDirectSend(targetCID, bpid)
 							deliveredOrUncertain := false
@@ -9772,24 +9999,29 @@ func registerAgyChatRoutes(
 							targetProv := mgr.resolveProviderForTarget(targetCID, bpid)
 							sendText := appendSessionAliasMappingHint(req.text, mgr.activeAliasTargets(getCachedTitle))
 							sendText, roleCompatRev := maybePrependSendCompatRole(roles, targetProv, targetCID, bpid, sendText)
-							serr := directSendPromptFn(bpid, sendText, strings.EqualFold(req.mode, "steer"))
-							deliveredOrUncertain = serr == nil || errors.Is(serr, ErrBrokerAckTimeout)
+							sendErr = directSendPromptFn(bpid, sendText, strings.EqualFold(req.mode, "steer"))
+							deliveredOrUncertain = sendErr == nil || errors.Is(sendErr, ErrBrokerAckTimeout)
 							if deliveredOrUncertain && roleCompatRev > 0 {
 								roles.MarkSendCompatInjected(targetCID, bpid, roleCompatRev)
 							}
-							if serr == nil && isResetConversationCommand(req.text) {
+							if sendErr == nil && isResetConversationCommand(req.text) {
 								mgr.markTabCleared(bpid)
 								queues.ClearActivePrompt(targetCID, bpid)
-							} else if serr == nil {
+							} else if sendErr == nil {
 								if mgr.teams != nil && isValidConvID(targetCID) {
 									mgr.teams.IngestPromptSignals(targetCID, "", req.text, mgr.activeTabsSnapshotForTeam(), time.Now())
 								}
 								queues.RecordActivePrompt(targetCID, bpid, "", req.text, time.Now().UnixMilli(), "direct")
 							}
-							if serr == nil {
+							if sendErr == nil {
 								mgr.dismissed.Clear(targetCID, bpid)
 							}
 						}()
+						if sendErr != nil {
+							emitSendError(req.clientMsgID, "send_failed", sendErr.Error())
+						} else {
+							emitSendAck(req.clientMsgID, false, bpid, targetCID)
+						}
 					}
 					mgr.notify()
 				}
@@ -9798,7 +10030,12 @@ func registerAgyChatRoutes(
 
 		// Read loop: allow sending chat messages/controls over WS too, and detect client close.
 		go func() {
-			defer stop()
+			defer func() {
+				if rec := recover(); rec != nil {
+					log.Printf("[agy-ws] recovered panic in read loop: %v", rec)
+				}
+				stop()
+			}()
 			for {
 				op, data, err := ws.ReadFrame()
 				if err != nil {
@@ -9806,17 +10043,24 @@ func registerAgyChatRoutes(
 				}
 				if op == wsOpText && len(data) > 0 {
 					var msg struct {
-						Type    string `json:"type"`
-						Text    string `json:"text"`
-						Control string `json:"control"`
-						Mode    string `json:"mode"`
+						Type        string `json:"type"`
+						Text        string `json:"text"`
+						Control     string `json:"control"`
+						Mode        string `json:"mode"`
+						ClientMsgID string `json:"client_msg_id"`
 					}
 					if json.Unmarshal(data, &msg) == nil && msg.Type == "send" {
 						select {
-						case wsSendCh <- wsSendReq{text: msg.Text, control: msg.Control, mode: msg.Mode}:
+						case wsSendCh <- wsSendReq{
+							text:        msg.Text,
+							control:     msg.Control,
+							mode:        msg.Mode,
+							clientMsgID: strings.TrimSpace(msg.ClientMsgID),
+						}:
 						case <-done:
 							return
 						default:
+							emitSendError(strings.TrimSpace(msg.ClientMsgID), "send_queue_full", "发送队列已满，请稍后重试")
 						}
 					}
 				}
@@ -9906,6 +10150,10 @@ func registerAgyChatRoutes(
 			lastResumeMetaSig = rmSig
 			lastTotalCount = 0
 			sentInitial = true
+			mainRunState := sv.MainState
+			if mainRunState == "" {
+				mainRunState = sv.State
+			}
 			frame := map[string]any{
 				"type":                "snapshot",
 				"conversation_id":     cid,
@@ -9913,6 +10161,11 @@ func registerAgyChatRoutes(
 				"title":               "新对话",
 				"bound_pid":           bpid,
 				"run_state":           sv.State,
+				"main_run_state":      mainRunState,
+				"running_subagents":   0,
+				"running_tasks":       0,
+				"waiting_timers":      0,
+				"has_pending_auth":    pendingAuth != nil,
 				"state_seq":           sv.Seq,
 				"alias":               curAlias,
 				"role":                curRole,
@@ -9943,8 +10196,7 @@ func registerAgyChatRoutes(
 				}
 			}
 			applyResumeMetaToMap(frame, curResumeMeta)
-			payload, _ := json.Marshal(frame)
-			return ws.WriteFrame(wsOpText, payload) == nil
+			return writeWSJSON(frame) == nil
 		}
 
 		pushUpdate := func(force bool) bool {
@@ -10053,6 +10305,11 @@ func registerAgyChatRoutes(
 					"title":                   chatTitle,
 					"bound_pid":               bpid,
 					"run_state":               parsed.runState,
+					"main_run_state":          parsed.runState,
+					"running_subagents":       0,
+					"running_tasks":           0,
+					"waiting_timers":          0,
+					"has_pending_auth":        false,
 					"state_seq":               parsed.stateSeq,
 					"alias":                   curAlias,
 					"role":                    curRole,
@@ -10075,8 +10332,7 @@ func registerAgyChatRoutes(
 				if parsed.stateReason != "" {
 					frame["state_reason"] = parsed.stateReason
 				}
-				payload, _ := json.Marshal(frame)
-				return ws.WriteFrame(wsOpText, payload) == nil
+				return writeWSJSON(frame) == nil
 			}
 			prov, tp := resolveSessionPath(cid)
 			if tp == "" {
@@ -10139,6 +10395,10 @@ func registerAgyChatRoutes(
 			}
 			sv := mgr.resolveUnifiedSessionStateWithSizeNonBlocking(cid, bpid, parsed.runState, parsed.stateReason, parsed.stateSeq, parsed.size, hookRun, hookReason, liveTitle, runningTasks, runningSubagents, waitingTimers)
 			runState := sv.State
+			mainRunState := sv.MainState
+			if mainRunState == "" {
+				mainRunState = sv.State
+			}
 
 			var outItems []AgyChatItem
 			var hasMore bool
@@ -10174,7 +10434,7 @@ func registerAgyChatRoutes(
 			_, _ = h.Write(rawDraft)
 			_, _ = h.Write(rawPlanSteps)
 			sum := h.Sum(nil)
-			curHash := fmt.Sprintf("%s|%d|%s|%s|%d|%d|%s|%d|%d|%d|%s|%s|%s|%s|%s|%s|%s|%s|%x", cid, bpid, runState, sv.Reason, sv.Seq, len(parsed.items), chatTitle, runningTasks, runningSubagents, waitingTimers, timerSig, taskSig, authSig, roleSig, curAlias, tSig, rmSig, fedSig, sum)
+			curHash := fmt.Sprintf("%s|%d|%s|%s|%s|%d|%d|%s|%d|%d|%d|%s|%s|%s|%s|%s|%s|%s|%s|%x", cid, bpid, runState, mainRunState, sv.Reason, sv.Seq, len(parsed.items), chatTitle, runningTasks, runningSubagents, waitingTimers, timerSig, taskSig, authSig, roleSig, curAlias, tSig, rmSig, fedSig, sum)
 			if !force && !convSwitched && sentInitial && curHash == lastTailHash && runState == lastSentRun && sv.Reason == lastSentReason && bpid == lastSentBound {
 				lastSig = sig
 				lastQueueRev = qRev
@@ -10216,6 +10476,11 @@ func registerAgyChatRoutes(
 				"title":                   chatTitle,
 				"bound_pid":               bpid,
 				"run_state":               runState,
+				"main_run_state":          mainRunState,
+				"running_subagents":       runningSubagents,
+				"running_tasks":           runningTasks,
+				"waiting_timers":          waitingTimers,
+				"has_pending_auth":        pendingAuth != nil,
 				"state_seq":               sv.Seq,
 				"alias":                   curAlias,
 				"role":                    curRole,
@@ -10244,8 +10509,7 @@ func registerAgyChatRoutes(
 				frame["state_reason"] = sv.Reason
 			}
 			applyResumeMetaToMap(frame, curResumeMeta)
-			payload, _ := json.Marshal(frame)
-			return ws.WriteFrame(wsOpText, payload) == nil
+			return writeWSJSON(frame) == nil
 		}
 
 		if !pushUpdate(true) {
@@ -10270,11 +10534,16 @@ func registerAgyChatRoutes(
 					return
 				}
 			case <-pingTick.C:
-				if err := ws.WriteFrame(wsOpPing, []byte("ka")); err != nil {
+				if err := writeWSFrame(wsOpPing, []byte("ka")); err != nil {
 					return
 				}
 			}
 		}
+	})
+
+	// On-demand host CPU/memory/uptime metrics API (zero background polling; registered here to avoid server/web.go contention).
+	registerHostMetricsRoute(mux, checkAuth, func() int {
+		return len(mgr.listLiveTabsOnly(getCachedTitle))
 	})
 	return mgr
 }
@@ -10359,6 +10628,45 @@ func (m *agyManager) inspectLocalPeerMainBusy(targetCID string, targetPID uint32
 	return false, stateIdle
 }
 
+var errPendingAuthPrompt = errors.New("当前终端正在等待安全认证输入，请先完成或取消认证卡片")
+
+// isPathAllowedForWebGatewayFile checks whether resolvedFilePath (already EvalSymlinks-resolved)
+// lies inside either the uploads directory or an active live session's CWD allowlist.
+func (m *agyManager) isPathAllowedForWebGatewayFile(resolvedFilePath string, getCachedTitle func(uint32) string) bool {
+	if strings.TrimSpace(resolvedFilePath) == "" {
+		return false
+	}
+	cleanTarget := filepath.Clean(resolvedFilePath)
+	if isUploadedImageFile(cleanTarget) {
+		return true
+	}
+	var rawRoots []string
+	if m != nil {
+		for _, tab := range m.listLiveTabsOnly(getCachedTitle) {
+			if c := strings.TrimSpace(tab.Cwd); c != "" && filepath.IsAbs(c) {
+				rawRoots = append(rawRoots, c)
+			}
+			if m.sessionMeta != nil {
+				if rec, ok := m.sessionMeta.Get(tab.ConversationID, tab.WTPID); ok {
+					if c := strings.TrimSpace(rec.Cwd); c != "" && filepath.IsAbs(c) {
+						rawRoots = append(rawRoots, c)
+					}
+				}
+			}
+		}
+	}
+	for _, r := range expandPathWithSymlinks(rawRoots) {
+		rc := filepath.Clean(r)
+		if rc == "" || isBlockedDownloadFile(rc) {
+			continue
+		}
+		if pathWithinDir(cleanTarget, rc) {
+			return true
+		}
+	}
+	return false
+}
+
 type dispatchPromptResult struct {
 	Delivered  bool
 	Dropped    bool
@@ -10396,6 +10704,11 @@ func (m *agyManager) dispatchDirectPromptWithFedTurn(
 ) (dispatchPromptResult, error) {
 	if err := m.waitPendingLaunch(ctx, targetPID); err != nil {
 		return dispatchPromptResult{}, err
+	}
+	// Hard authPrompt gate: block direct PTY text injection while an interactive password/confirm
+	// auth prompt is active (prevents accidental password-box overwrite or \r auto-confirmation).
+	if targetProv, _ := splitConvID(targetCID); targetProv != providerAStudio && m.authPrompts != nil && m.authPrompts.GetForWT(targetPID) != nil {
+		return dispatchPromptResult{}, errPendingAuthPrompt
 	}
 
 	var peerResv *peerReservation

@@ -212,6 +212,9 @@ func completeHostPath(rawQuery, mode string, limit int) (fsCompleteResponse, boo
 	if !filepath.IsAbs(dirToRead) {
 		return resp, true
 	}
+	if isBlockedDownloadFile(dirToRead) {
+		return resp, true
+	}
 
 	baseWithSep := dirToRead
 	if !strings.HasSuffix(baseWithSep, sep) {
@@ -239,10 +242,14 @@ func completeHostPath(rawQuery, mode string, limit int) (fsCompleteResponse, boo
 		if lowPrefix != "" && !strings.HasPrefix(strings.ToLower(name), lowPrefix) {
 			continue
 		}
+		fullPath := filepath.Join(dirToRead, name)
+		if isBlockedDownloadFile(fullPath) {
+			continue
+		}
 		isDir := de.IsDir()
 		var size int64
 		if !isDir && de.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 {
-			if fi, serr := os.Stat(filepath.Join(dirToRead, name)); serr == nil {
+			if fi, serr := os.Stat(fullPath); serr == nil {
 				isDir = fi.IsDir()
 				if !isDir {
 					size = fi.Size()
@@ -257,7 +264,6 @@ func completeHostPath(rawQuery, mode string, limit int) (fsCompleteResponse, boo
 				size = fi.Size()
 			}
 		}
-		fullPath := filepath.Join(dirToRead, name)
 		matches = append(matches, fsCompleteEntry{
 			Name:  name,
 			Path:  fullPath,

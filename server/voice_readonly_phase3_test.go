@@ -784,8 +784,10 @@ func TestVoicePhase3_HardReadOnlyLock_IdleGateQueueDeferRollbackAndFiveClearClos
 	mux := http.NewServeMux()
 	registerAgyQueueRoutes(mux, mgr, mgr.queues, func(http.ResponseWriter, *http.Request) bool { return true }, nil)
 	steerBody, _ := json.Marshal(map[string]any{"conversation_id": cid, "pid": wtPID, "id": "q-steer-1", "steer_now": true})
+	steerReq := httptest.NewRequest(http.MethodPut, "/api/agy/queue", bytes.NewReader(steerBody))
+	steerReq.AddCookie(&http.Cookie{Name: "wt_mirror_token", Value: "test-browser-tok"})
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/agy/queue", bytes.NewReader(steerBody)))
+	mux.ServeHTTP(rec, steerReq)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("steer_now returned %d: %s", rec.Code, rec.Body.String())
 	}

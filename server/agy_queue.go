@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -1117,25 +1118,22 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 		headNeedsReadOnlyLock := len(s.queues[key]) > 0 && s.queues[key][0].ReadOnlyLock
 		s.mu.Unlock()
 
-		// For normal user/voice queued prompts, wait until the whole session (including subagents) is idle.
-		// For same-host peer queued prompts, drain as soon as the main session itself is genuinely idle
-		// (or merely timer-waiting) even if background subagents/timers are still running — unless an active
-		// voice read-only lock is still protecting those background subagents/tasks.
-		if headIsPeerQueued {
-			mainSt := sv.MainState
-			if mainSt == "" {
-				mainSt = sv.State
-			}
-			if mainSt != stateIdle && mainSt != stateWaiting {
+		// Non-ReadOnlyLock queued prompts (both normal user queue items and same-host peer queue items)
+		// drain as soon as the main session itself is genuinely idle (MainState == stateIdle), even when
+		// background subagents or timers are still active — unless an active voice read-only lock is still
+		// protecting running background subagents/tasks.
+		// ReadOnlyLock items still strictly require complete idleness (checked below).
+		mainSt := sv.MainState
+		if mainSt == "" {
+			mainSt = sv.State
+		}
+		if mainSt != stateIdle {
+			continue
+		}
+		if (rs > 0 || rt > 0) && bpid != 0 {
+			if roTurn, _ := ReadVoiceReadOnlyTurn(bpid); roTurn != nil {
 				continue
 			}
-			if (rs > 0 || rt > 0) && bpid != 0 {
-				if roTurn, _ := ReadVoiceReadOnlyTurn(bpid); roTurn != nil {
-					continue
-				}
-			}
-		} else if sv.State != stateIdle {
-			continue
 		}
 		// Blank tab / not-yet-written transcript: also respect queueDispatchGrace to avoid double-sending.
 		if !hasTranscript && !tr.at.IsZero() && now.Sub(tr.at) < queueDispatchGrace {
@@ -1179,11 +1177,7 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 			s.mu.Unlock()
 			continue
 		}
-		// If head switched from PeerQueued to a normal prompt while only MainState (not overall State) was idle, defer.
-		if !cur[0].PeerQueued && headIsPeerQueued && sv.State != stateIdle {
-			s.mu.Unlock()
-			continue
-		}
+		_ = headIsPeerQueued
 		head := cur[0]
 		rest := cur[1:]
 		if len(rest) == 0 {
@@ -1297,8 +1291,9 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 						return
 					}
 					lockWritten = true
-				} else {
-					// Normal write queued prompt: ensure any stale voice read-only lock is cleared.
+				} else if !head.PeerQueued {
+					// Normal human-queued write prompt: clear any stale voice read-only lock.
+					// Peer-queued agent prompts MUST NEVER strip an active voice read-only lock.
 					_ = ClearVoiceReadOnlyTurn(bpid)
 				}
 				mgr.recordTabInput(bpid)
@@ -1439,6 +1434,14 @@ func (s *agyQueueStore) StartDrainLoop(ctx context.Context, mgr *agyManager, get
 		if ctx.Err() != nil {
 			return
 		}
+		safeDrain := func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("[agy-queue] recovered panic in DrainOnce: %v", r)
+				}
+			}()
+			s.DrainOnce(mgr, getCachedTitle)
+		}
 		ticker := time.NewTicker(1200 * time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -1446,11 +1449,11 @@ func (s *agyQueueStore) StartDrainLoop(ctx context.Context, mgr *agyManager, get
 			case <-ctx.Done():
 				return
 			case <-s.pokeCh:
-				s.DrainOnce(mgr, getCachedTitle)
+				safeDrain()
 			case <-notifyCh:
-				s.DrainOnce(mgr, getCachedTitle)
+				safeDrain()
 			case <-ticker.C:
-				s.DrainOnce(mgr, getCachedTitle)
+				safeDrain()
 			}
 		}
 	}()
@@ -1559,13 +1562,19 @@ func registerAgyQueueRoutes(mux *http.ServeMux, mgr *agyManager, queues *agyQueu
 		case http.MethodPost:
 			r.Body = http.MaxBytesReader(w, r.Body, 256*1024)
 			var req struct {
-				PID            uint32 `json:"pid"`
-				ConversationID string `json:"conversation_id"`
-				Text           string `json:"text"`
-				ID             string `json:"id"`
+				PID                  uint32 `json:"pid"`
+				ConversationID       string `json:"conversation_id"`
+				SourceWTPID          uint32 `json:"source_wt_pid"`
+				SourceConversationID string `json:"source_conversation_id"`
+				Text                 string `json:"text"`
+				ID                   string `json:"id"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				http.Error(w, "invalid json", http.StatusBadRequest)
+				return
+			}
+			if cerr := enforceMissingFedSourceIdentityWithUI(r, mgr.getUINonces(), req.SourceWTPID, req.SourceConversationID); cerr != nil {
+				http.Error(w, cerr.Error(), http.StatusForbidden)
 				return
 			}
 			cid, bpid, rerr := resolveQueueSession(req.ConversationID, req.PID, true)
@@ -1573,7 +1582,21 @@ func registerAgyQueueRoutes(mux *http.ServeMux, mgr *agyManager, queues *agyQueu
 				http.Error(w, rerr.Error(), http.StatusConflict)
 				return
 			}
-			item, items, err := queues.Enqueue(cid, bpid, req.Text, req.ID)
+			var item ServerQueuedPrompt
+			var items []ServerQueuedPrompt
+			var err error
+			isPeerQueueCaller := !verifyLoopbackAdminHeader(r) && (isAgentClientRequest(r) ||
+				strings.TrimSpace(r.Header.Get("Authorization")) != "" ||
+				req.SourceWTPID > 0 ||
+				strings.TrimSpace(req.SourceConversationID) != "")
+			if isPeerQueueCaller {
+				item, _, _, err = queues.EnqueuePeerMessage(cid, bpid, req.Text, req.SourceConversationID, nil, nil)
+				if err == nil {
+					items = queues.List(cid, bpid)
+				}
+			} else {
+				item, items, err = queues.Enqueue(cid, bpid, req.Text, req.ID)
+			}
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
@@ -1601,6 +1624,11 @@ func registerAgyQueueRoutes(mux *http.ServeMux, mgr *agyManager, queues *agyQueu
 				return
 			}
 			if req.SteerNow {
+				if cerr := enforceMissingFedSourceIdentityWithUI(r, mgr.getUINonces(), 0, ""); cerr != nil {
+					http.Error(w, cerr.Error(), http.StatusForbidden)
+					return
+				}
+				steerIsHuman := isVerifiedHumanBrowserOrMobile(r, mgr.getUINonces())
 				cid, bpid, werr := mgr.resolveWriteTarget(req.ConversationID, req.PID, getCachedTitle)
 				if werr != nil {
 					http.Error(w, werr.Error(), http.StatusConflict)
@@ -1695,8 +1723,11 @@ func registerAgyQueueRoutes(mux *http.ServeMux, mgr *agyManager, queues *agyQueu
 						}
 						fedTurnWritten = true
 					}
-					// Human steer_now takeover (closure point #4): clear any active voice read-only lock before sending.
-					_ = ClearVoiceReadOnlyTurn(bpid)
+					// Human steer_now takeover (closure point #4): ONLY verified human callers may clear
+					// an active voice read-only lock before sending.
+					if steerIsHuman {
+						_ = ClearVoiceReadOnlyTurn(bpid)
+					}
 					mgr.recordTabInput(bpid)
 					targetProv := mgr.resolveProviderForTarget(cid, bpid)
 					sendText := appendSessionAliasMappingHint(promptText, resolveActiveAliasTargetsFn(mgr, getCachedTitle))

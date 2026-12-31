@@ -81,30 +81,75 @@ func TestFedPrivilegedAuthGuard(t *testing.T) {
 		}
 	}
 
-	// P0-1c: Real browser navigation (Sec-Fetch-Mode: navigate + wt_mirror_token cookie) receives memory-only
-	// HttpOnly `iflyterm_ui_sid` cookie + <meta name="iflyterm-ui-nonce"> (and NO response header).
+	// P0-1c (W1-A hardened): Forged `Sec-Fetch-Mode: navigate` + static web.json `wt_mirror_token` cookie
+	// MUST NOT self-mint `iflyterm_ui_sid` or inject `<meta name="iflyterm-ui-nonce">`!
 	chatNav := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7681/chat", nil)
 	chatNav.AddCookie(&http.Cookie{Name: "wt_mirror_token", Value: webToken})
 	chatNav.Header.Set("Sec-Fetch-Mode", "navigate")
 	rrChatNav := doReq(chatNav)
-	if rrChatNav.Header().Get(fedUINonceHeader) != "" {
+	if rrChatNav.Header().Get(fedUINonceHeader) != "" || strings.Contains(rrChatNav.Body.String(), "iflyterm-ui-nonce") {
+		t.Fatalf("P0-1 VIOLATION: forged Sec-Fetch-Mode: navigate + wt_mirror_token cookie received uiNonce!")
+	}
+	for _, c := range rrChatNav.Result().Cookies() {
+		if c.Name == fedUISessionCookieName {
+			t.Fatalf("P0-1 VIOLATION: forged Sec-Fetch-Mode: navigate self-minted iflyterm_ui_sid cookie!")
+		}
+	}
+
+	// P0-1d: Production bootstrap flow: ONLY mobile mTLS or live admin.json may mint a single-use
+	// ui_ticket via POST /api/fed/ui-session/bootstrap; redeeming it once on GET /chat?ui_ticket=...
+	// establishes memory-only HttpOnly `iflyterm_ui_sid` cookie + `<meta name="iflyterm-ui-nonce">`,
+	// and replaying the same ticket fails closed.
+	bootFail := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7681/api/fed/ui-session/bootstrap", nil)
+	bootFail.Header.Set("Authorization", "Bearer "+webToken)
+	if rr := doReq(bootFail); rr.Code != http.StatusForbidden {
+		t.Fatalf("P0-1 VIOLATION: webToken Bearer allowed to bootstrap UI session: %d %s", rr.Code, rr.Body.String())
+	}
+	bootMobile := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7681/api/fed/ui-session/bootstrap", nil)
+	bootMobile = bootMobile.WithContext(context.WithValue(bootMobile.Context(), relayDeviceCtxKey, RelayAuthContext{
+		MobileDeviceFP: authorizedDeviceFP,
+		Transport:      RelayTransportMobileRelay,
+	}))
+	rrBoot := doReq(bootMobile)
+	if rrBoot.Code != http.StatusOK {
+		t.Fatalf("expected 200 on authorized mobile bootstrap, got %d: %s", rrBoot.Code, rrBoot.Body.String())
+	}
+	ticketRe := regexp.MustCompile(`"ui_ticket"\s*:\s*"([0-9a-f]+)"`)
+	tm := ticketRe.FindStringSubmatch(rrBoot.Body.String())
+	if len(tm) != 2 || len(tm[1]) < 32 {
+		t.Fatalf("expected ui_ticket in bootstrap response, got %s", rrBoot.Body.String())
+	}
+	ticket := tm[1]
+
+	chatRedeem := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7681/chat?ui_ticket="+ticket, nil)
+	chatRedeem.AddCookie(&http.Cookie{Name: "wt_mirror_token", Value: webToken})
+	rrChatEst := doReq(chatRedeem)
+	if rrChatEst.Header().Get(fedUINonceHeader) != "" {
 		t.Fatalf("P0-1 VIOLATION: uiNonce must NOT be echoed in HTTP response header")
 	}
 	var uiSidCookie *http.Cookie
-	for _, c := range rrChatNav.Result().Cookies() {
+	for _, c := range rrChatEst.Result().Cookies() {
 		if c.Name == fedUISessionCookieName {
 			uiSidCookie = c
 		}
 	}
 	if uiSidCookie == nil || !uiSidCookie.HttpOnly || len(uiSidCookie.Value) < 32 {
-		t.Fatalf("expected HttpOnly memory-only iflyterm_ui_sid cookie on browser nav, got %+v", uiSidCookie)
+		t.Fatalf("expected HttpOnly iflyterm_ui_sid cookie from bootstrap ticket redeem, got %+v", uiSidCookie)
 	}
 	metaRe := regexp.MustCompile(`<meta name="iflyterm-ui-nonce" content="([0-9a-f]+)">`)
-	m := metaRe.FindStringSubmatch(rrChatNav.Body.String())
+	m := metaRe.FindStringSubmatch(rrChatEst.Body.String())
 	if len(m) != 2 || m[1] == "" {
-		t.Fatalf("expected <meta name=\"iflyterm-ui-nonce\"> injected in browser HTML")
+		t.Fatalf("expected <meta name=\"iflyterm-ui-nonce\"> injected on ticket redeem")
 	}
 	extractedNonce := m[1]
+
+	// Replaying the consumed single-use ticket MUST NOT mint a cookie or inject uiNonce!
+	chatReplay := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7681/chat?ui_ticket="+ticket, nil)
+	chatReplay.AddCookie(&http.Cookie{Name: "wt_mirror_token", Value: webToken})
+	rrReplay := doReq(chatReplay)
+	if strings.Contains(rrReplay.Body.String(), "iflyterm-ui-nonce") || len(rrReplay.Result().Cookies()) > 0 {
+		t.Fatalf("P0-1 VIOLATION: replayed single-use ui_ticket minted session/nonce!")
+	}
 
 	// 1. Ordinary loopback Bearer token MUST be rejected with 403 forbidden_loopback_token (P0-1, P0-2).
 	req1 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7681/api/fed/lockdown", strings.NewReader(`{"lockdown":true}`))
@@ -356,7 +401,7 @@ func TestFedExistingTabExecutorAndStopHookFallback(t *testing.T) {
 	}
 
 	// 3. Busy check: second request without queue_if_busy MUST return 409 session_busy!
-	sendBusy := `{"target":"@hostb/builder","text":"second task","kind":"req","req_id":"REQ-E2E-02","tier":"read_only"}`
+	sendBusy := `{"target":"@hostb/builder","text":"second task","kind":"req","req_id":"REQ-E2E-02","tier":"read_only","source_wt_pid":1111}`
 	reqBusy := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/fed/send", strings.NewReader(sendBusy))
 	rrBusy := httptest.NewRecorder()
 	muxA.ServeHTTP(rrBusy, reqBusy)
@@ -365,7 +410,7 @@ func TestFedExistingTabExecutorAndStopHookFallback(t *testing.T) {
 	}
 
 	// 4. Busy queue: request with queue_if_busy=true is accepted & queued.
-	sendQueued := `{"target":"@hostb/builder","text":"queued task","kind":"req","req_id":"REQ-E2E-03","tier":"read_only","queue_if_busy":true}`
+	sendQueued := `{"target":"@hostb/builder","text":"queued task","kind":"req","req_id":"REQ-E2E-03","tier":"read_only","queue_if_busy":true,"source_wt_pid":1111}`
 	reqQueued := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/fed/send", strings.NewReader(sendQueued))
 	rrQueued := httptest.NewRecorder()
 	muxA.ServeHTTP(rrQueued, reqQueued)

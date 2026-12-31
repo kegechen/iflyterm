@@ -348,9 +348,10 @@ func TestPeerSendBusyQueuingAndDrain(t *testing.T) {
 	code2, resp2 := postSend(
 		map[string]string{peerClientHeaderKey: peerClientHeaderVal},
 		map[string]any{
-			"pid":             livePID,
-			"conversation_id": convID,
-			"text":            "[PROGRESS REQ-BUSY-01] 正在跑单测",
+			"pid":                    livePID,
+			"conversation_id":        convID,
+			"source_conversation_id": "src-peer-conv",
+			"text":                   "[PROGRESS REQ-BUSY-01] 正在跑单测",
 			"envelope": map[string]any{
 				"msg_id":        "msg-q-prog-1",
 				"req_id":        "REQ-BUSY-01",
@@ -368,9 +369,10 @@ func TestPeerSendBusyQueuingAndDrain(t *testing.T) {
 	codeReq, respReq := postSend(
 		map[string]string{peerClientHeaderKey: "peer-cli"},
 		map[string]any{
-			"pid":             livePID,
-			"conversation_id": convID,
-			"text":            "[REQ-NEW-01] 请评审",
+			"pid":                    livePID,
+			"conversation_id":        convID,
+			"source_conversation_id": "src-peer-conv",
+			"text":                   "[REQ-NEW-01] 请评审",
 			"envelope": map[string]any{
 				"msg_id":        "msg-q-req-1",
 				"req_id":        "REQ-NEW-01",
@@ -388,9 +390,10 @@ func TestPeerSendBusyQueuingAndDrain(t *testing.T) {
 	codeDupReq, respDupReq := postSend(
 		map[string]string{peerClientHeaderKey: peerClientHeaderVal},
 		map[string]any{
-			"pid":             livePID,
-			"conversation_id": convID,
-			"text":            "[REQ-NEW-01] 请评审重试",
+			"pid":                    livePID,
+			"conversation_id":        convID,
+			"source_conversation_id": "src-peer-conv",
+			"text":                   "[REQ-NEW-01] 请评审重试",
 			"envelope": map[string]any{
 				"msg_id":        "msg-q-req-2",
 				"req_id":        "REQ-NEW-01",
@@ -408,9 +411,10 @@ func TestPeerSendBusyQueuingAndDrain(t *testing.T) {
 	codeHop, respHop := postSend(
 		map[string]string{peerClientHeaderKey: peerClientHeaderVal},
 		map[string]any{
-			"pid":             livePID,
-			"conversation_id": convID,
-			"text":            "[REQ-LOOP-01] loop",
+			"pid":                    livePID,
+			"conversation_id":        convID,
+			"source_conversation_id": "src-peer-conv",
+			"text":                   "[REQ-LOOP-01] loop",
 			"envelope": map[string]any{
 				"msg_id":        "msg-q-loop",
 				"req_id":        "REQ-LOOP-01",
@@ -426,9 +430,9 @@ func TestPeerSendBusyQueuingAndDrain(t *testing.T) {
 		t.Fatalf("expected hop_limit_exceeded before enqueue, got code=%d resp=%+v", codeHop, respHop)
 	}
 
-	// 2. Human send (no X-IFlyTerm-Client) and peer steer (mode="steer") MUST NOT be queued even when main is busy.
+	// 2. Human browser send (browser auth cookie, no X-IFlyTerm-Client) and peer steer (mode="steer") MUST NOT be queued even when main is busy.
 	codeHuman, respHuman := postSend(
-		nil,
+		map[string]string{"Cookie": "wt_mirror_token=test-browser-tok"},
 		map[string]any{
 			"pid":             livePID,
 			"conversation_id": convID,
@@ -441,10 +445,11 @@ func TestPeerSendBusyQueuingAndDrain(t *testing.T) {
 	codeSteer, respSteer := postSend(
 		map[string]string{peerClientHeaderKey: peerClientHeaderVal},
 		map[string]any{
-			"pid":             livePID,
-			"conversation_id": convID,
-			"mode":            "steer",
-			"text":            "紧急插队",
+			"pid":                    livePID,
+			"conversation_id":        convID,
+			"source_conversation_id": "src-peer-conv",
+			"mode":                   "steer",
+			"text":                   "紧急插队",
 		},
 	)
 	if codeSteer != http.StatusOK || respSteer["delivered"] != true || respSteer["queued"] == true {
@@ -462,9 +467,10 @@ func TestPeerSendBusyQueuingAndDrain(t *testing.T) {
 	codeLaunch, respLaunch := postSend(
 		map[string]string{peerClientHeaderKey: peerClientHeaderVal},
 		map[string]any{
-			"pid":             livePID,
-			"conversation_id": convID,
-			"text":            "[NOTE] launch check",
+			"pid":                    livePID,
+			"conversation_id":        convID,
+			"source_conversation_id": "src-peer-conv",
+			"text":                   "[NOTE] launch check",
 			"envelope": map[string]any{
 				"msg_id":        "msg-q-launch",
 				"kind":          "note",
