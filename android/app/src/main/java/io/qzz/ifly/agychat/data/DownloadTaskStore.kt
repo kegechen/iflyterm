@@ -216,19 +216,87 @@ object DownloadTaskStore {
         tasks.count { it.status == DownloadTask.STATUS_DOWNLOADING }
     }
 
+    fun normalizeRemotePathKey(remotePath: String): String {
+        var s = remotePath.trim().substringBefore('#')
+        if (s.startsWith("file://", ignoreCase = true)) {
+            s = s.substring(7)
+            s = runCatching { URLDecoder.decode(s, "UTF-8") }.getOrDefault(s)
+            if (s.length >= 3 && s[0] == '/' && s[2] == ':') {
+                s = s.substring(1)
+            }
+        }
+        s = s.replace('\\', '/')
+        if (s.length >= 3 && s[0].isLetter() && s[1] == ':' && s[2] == '/') {
+            s = s.lowercase(Locale.ROOT)
+        }
+        return s
+    }
+
+    /**
+     * Pure in-memory lookup (zero disk I/O) returning the active downloading task for (hostId, remotePath)
+     * if one exists, otherwise the most recent task in [tasks] (newest-first).
+     * Fail-closed when [hostId] is blank to guarantee strict multi-host isolation.
+     */
+    fun findLatestForRemotePath(hostId: String, remotePath: String): DownloadTask? {
+        if (hostId.isBlank()) return null
+        val normKey = normalizeRemotePathKey(remotePath)
+        if (normKey.isEmpty()) return null
+        return synchronized(lock) {
+            var newestMatch: DownloadTask? = null
+            for (t in tasks) {
+                if (t.sourceType != DownloadTask.SOURCE_HOST_FILE) continue
+                if (t.hostId != hostId) continue
+                if (normalizeRemotePathKey(t.remotePath) != normKey) continue
+                if (t.status == DownloadTask.STATUS_DOWNLOADING) {
+                    return@synchronized t.copy()
+                }
+                if (newestMatch == null) {
+                    newestMatch = t
+                }
+            }
+            newestMatch?.copy()
+        }
+    }
+
+    /**
+     * Returns a single-lock in-memory map of normalized remotePath -> best DownloadTask for [hostId],
+     * prioritizing any active downloading task over the newest historical task.
+     * Fail-closed when [hostId] is blank.
+     */
+    fun snapshotByRemotePathForHost(hostId: String): Map<String, DownloadTask> {
+        if (hostId.isBlank()) return emptyMap()
+        return synchronized(lock) {
+            val bestByKey = HashMap<String, DownloadTask>()
+            for (t in tasks) {
+                if (t.sourceType != DownloadTask.SOURCE_HOST_FILE) continue
+                if (t.hostId != hostId) continue
+                val key = normalizeRemotePathKey(t.remotePath)
+                if (key.isEmpty()) continue
+                val existing = bestByKey[key]
+                if (existing == null ||
+                    (t.status == DownloadTask.STATUS_DOWNLOADING && existing.status != DownloadTask.STATUS_DOWNLOADING)
+                ) {
+                    bestByKey[key] = t.copy()
+                }
+            }
+            bestByKey
+        }
+    }
+
     fun enqueue(context: Context, remotePath: String, suggestedName: String, knownTotalBytes: Long = -1L): DownloadTask {
         val appCtx = context.applicationContext
         init(appCtx)
 
         val activeHost = AgyChatApp.instance.getActiveHost()
         val activeHostId = activeHost?.id.orEmpty()
-        // Reuse an in-progress, paused, or failed task for the exact same (hostId, remotePath)
+        val normPath = normalizeRemotePathKey(remotePath)
+        // Reuse an in-progress, paused, or failed task for the exact same (hostId, normalized remotePath)
         // so re-tapping a failed file link resumes its .part breakpoint instead of creating duplicates.
         val reusable: DownloadTask? = synchronized(lock) {
             tasks.find {
                 it.sourceType == DownloadTask.SOURCE_HOST_FILE &&
                     it.hostId == activeHostId &&
-                    it.remotePath == remotePath &&
+                    normalizeRemotePathKey(it.remotePath) == normPath &&
                     it.status != DownloadTask.STATUS_COMPLETED
             }?.copy()
         }
@@ -468,8 +536,11 @@ object DownloadTaskStore {
     fun resolveOpenUri(context: Context, task: DownloadTask): Uri? {
         if (task.localPath.isNotBlank()) {
             val f = File(task.localPath)
-            if (f.exists()) {
-                return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f)
+            if (f.isFile) {
+                val fpUri = runCatching {
+                    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f)
+                }.getOrNull()
+                if (fpUri != null) return fpUri
             }
         }
         // App updates must NEVER fall back to world-writable public MediaStore URIs.
@@ -477,7 +548,11 @@ object DownloadTaskStore {
             return null
         }
         if (task.publicUri.isNotBlank()) {
-            return Uri.parse(task.publicUri)
+            val pubUri = runCatching { Uri.parse(task.publicUri) }.getOrNull() ?: return null
+            val readable = runCatching {
+                context.contentResolver.openAssetFileDescriptor(pubUri, "r")?.use { true } ?: false
+            }.getOrDefault(false)
+            if (readable) return pubUri
         }
         return null
     }

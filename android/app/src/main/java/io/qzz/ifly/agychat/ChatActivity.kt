@@ -9,9 +9,16 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -39,6 +46,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.ColorUtils
 import androidx.core.view.ContentInfoCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -67,6 +75,7 @@ import io.qzz.ifly.agychat.data.AgySlashCommand
 import io.qzz.ifly.agychat.data.AgyTabSummary
 import io.qzz.ifly.agychat.data.ChatSessionStore
 import io.qzz.ifly.agychat.data.ChatSnapshot
+import io.qzz.ifly.agychat.data.DownloadTask
 import io.qzz.ifly.agychat.data.DownloadTaskStore
 import io.qzz.ifly.agychat.data.OptimisticPrompt
 import io.qzz.ifly.agychat.data.PendingAuthPrompt
@@ -358,7 +367,8 @@ class ChatActivity : AppCompatActivity() {
             hostTagProvider = { HostTag(boundHostId, boundEpoch) },
             expandedToolIds = warmSession.expandedToolIds,
             expandedThinkingIds = warmSession.expandedThinkingIds,
-            onDownloadFile = { remotePath -> confirmAndDownloadFile(remotePath) },
+            onDownloadFile = { remotePath -> handleInlineFileTap(remotePath) },
+            onFileLongPress = { remotePath, label -> showInlineFileActionsSheet(remotePath, label) },
             onPreviewImage = { remotePath, galleryPaths ->
                 val name = formatDisplayPath(remotePath).substringAfterLast('\\').substringAfterLast('/').ifBlank { "image.png" }
                 openInAppPreviewRemote(remotePath, name, galleryRemotePaths = galleryPaths)
@@ -2215,6 +2225,8 @@ class ChatActivity : AppCompatActivity() {
             return
         }
         isActivityStarted = true
+        DownloadTaskStore.addListener(downloadStoreListener)
+        refreshVisibleDownloadWidgets()
         SessionNotifier.setActiveChat(boundHostId, conversationId, boundPid)
         app.pokeNetworkAsync()
         ensureSlashCatalogLoaded(forceRefresh = false)
@@ -2485,6 +2497,7 @@ class ChatActivity : AppCompatActivity() {
 
     override fun onStop() {
         isActivityStarted = false
+        DownloadTaskStore.removeListener(downloadStoreListener)
         teamRefreshJob?.cancel()
         teamRefreshJob = null
         headerBadgeTickerJob?.cancel()
@@ -2614,6 +2627,192 @@ class ChatActivity : AppCompatActivity() {
             }
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         })
+    }
+
+    private val downloadStoreListener: () -> Unit = {
+        refreshVisibleDownloadWidgets()
+    }
+
+    private fun refreshVisibleDownloadWidgets() {
+        if (isFinishing || isDestroyed || !::binding.isInitialized) return
+        val effectiveHostId = boundHostId.ifBlank { AgyChatApp.instance.getActiveHostId() }
+        val tasksByPath = DownloadTaskStore.snapshotByRemotePathForHost(effectiveHostId)
+        val rv = binding.rvMessages
+        for (i in 0 until rv.childCount) {
+            val vh = rv.getChildViewHolder(rv.getChildAt(i)) as? ChatMessageAdapter.AssistantVH
+            vh?.refreshFileDownloadStates(tasksByPath)
+        }
+    }
+
+    private fun handleInlineFileTap(remotePath: String) {
+        if (isFinishing || isDestroyed) return
+        val activeHostId = AgyChatApp.instance.getActiveHostId()
+        if (boundHostId.isNotBlank() && activeHostId != boundHostId) return
+        val effectiveHostId = boundHostId.ifBlank { activeHostId }
+        val task = DownloadTaskStore.findLatestForRemotePath(effectiveHostId, remotePath)
+        if (task == null) {
+            confirmAndDownloadFile(remotePath)
+            return
+        }
+        when (task.status) {
+            DownloadTask.STATUS_DOWNLOADING -> {
+                DownloadTaskStore.pause(this, task.id)
+                Toast.makeText(this, "已暂停下载：${task.fileName}", Toast.LENGTH_SHORT).show()
+            }
+            DownloadTask.STATUS_PAUSED -> {
+                ensureNotificationPermissionIfNeeded()
+                DownloadTaskStore.resume(this, task.id)
+                Toast.makeText(this, "已继续下载：${task.fileName}", Toast.LENGTH_SHORT).show()
+            }
+            DownloadTask.STATUS_FAILED -> {
+                ensureNotificationPermissionIfNeeded()
+                DownloadTaskStore.resume(this, task.id)
+                Toast.makeText(this, "正在断点续传：${task.fileName}", Toast.LENGTH_SHORT).show()
+            }
+            DownloadTask.STATUS_COMPLETED -> {
+                openOrInstallCompletedFile(task, remotePath)
+            }
+            else -> confirmAndDownloadFile(remotePath)
+        }
+    }
+
+    private fun openOrInstallCompletedFile(task: DownloadTask, remotePath: String) {
+        val uri = DownloadTaskStore.resolveOpenUri(this, task)
+        if (uri == null) {
+            Toast.makeText(this, "本地文件不存在，正在重新下载...", Toast.LENGTH_SHORT).show()
+            val effectiveHostId = boundHostId.ifBlank { AgyChatApp.instance.getActiveHostId() }
+            val cachedSize = AgyChatApp.instance.api.getCachedFileSize(effectiveHostId, remotePath)
+                ?.takeIf { it > 0L } ?: -1L
+            startDownloadFile(remotePath, task.fileName, cachedSize)
+            return
+        }
+        val isApk = task.fileName.endsWith(".apk", ignoreCase = true)
+        if (isApk) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+                Toast.makeText(this, "请先授予「安装未知应用」权限后再次点击安装", Toast.LENGTH_LONG).show()
+                runCatching {
+                    startActivity(
+                        Intent(
+                            android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.parse("package:$packageName")
+                        )
+                    )
+                }
+                return
+            }
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { startActivity(installIntent) }.onFailure {
+                Toast.makeText(this, "无法调起系统安装器：${it.message ?: "请检查权限"}", Toast.LENGTH_LONG).show()
+            }
+            return
+        }
+        val canPreview = CodeHighlighter.isPreviewableText(task.fileName) || CodeHighlighter.isImage(task.fileName)
+        if (canPreview) {
+            startActivity(Intent(this, FilePreviewActivity::class.java).apply {
+                putExtra(FilePreviewActivity.EXTRA_LOCAL_URI, uri.toString())
+                putExtra(FilePreviewActivity.EXTRA_FILE_NAME, task.fileName)
+            })
+            return
+        }
+        val resolvedMime = when {
+            task.mimeType.isNotBlank() && task.mimeType != "application/octet-stream" -> task.mimeType
+            else -> "*/*"
+        }
+        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, resolvedMime)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            startActivity(viewIntent)
+        } catch (_: Throwable) {
+            runCatching {
+                startActivity(Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, "*/*")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
+            }.onFailure {
+                Toast.makeText(this, "未找到可打开此文件的应用，已保存在 Download/iFlyTerm/", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun showInlineFileActionsSheet(remotePath: String, fileLabel: String) {
+        if (!isActivityStarted || isFinishing || isDestroyed) return
+        val activeHostId = AgyChatApp.instance.getActiveHostId()
+        if (boundHostId.isNotBlank() && activeHostId != boundHostId) return
+        val effectiveHostId = boundHostId.ifBlank { activeHostId }
+        val task = DownloadTaskStore.findLatestForRemotePath(effectiveHostId, remotePath)
+        val displayPath = formatDisplayPath(remotePath)
+        val fileName = fileLabel.ifBlank {
+            displayPath.substringAfterLast('\\').substringAfterLast('/').ifBlank { displayPath }
+        }
+        val isApk = (task?.fileName ?: fileName).endsWith(".apk", ignoreCase = true) ||
+            fileName.endsWith(".apk", ignoreCase = true)
+        val cachedSize = AgyChatApp.instance.api.getCachedFileSize(effectiveHostId, remotePath)
+            ?.takeIf { it > 0L } ?: -1L
+
+        val actions = mutableListOf<ThemeHelper.SheetAction>()
+        when (task?.status) {
+            DownloadTask.STATUS_DOWNLOADING -> {
+                actions.add(ThemeHelper.SheetAction("暂停下载", "随时保留断点，再次点击可继续") {
+                    val latest = DownloadTaskStore.findLatestForRemotePath(effectiveHostId, remotePath)
+                    if (latest != null && latest.status == DownloadTask.STATUS_DOWNLOADING) {
+                        DownloadTaskStore.pause(this, latest.id)
+                        Toast.makeText(this, "已暂停下载：${latest.fileName}", Toast.LENGTH_SHORT).show()
+                    }
+                })
+            }
+            DownloadTask.STATUS_PAUSED, DownloadTask.STATUS_FAILED -> {
+                actions.add(ThemeHelper.SheetAction("继续断点续传", "从上次断点继续下载") {
+                    val latest = DownloadTaskStore.findLatestForRemotePath(effectiveHostId, remotePath)
+                    if (latest != null &&
+                        (latest.status == DownloadTask.STATUS_PAUSED || latest.status == DownloadTask.STATUS_FAILED)
+                    ) {
+                        ensureNotificationPermissionIfNeeded()
+                        DownloadTaskStore.resume(this, latest.id)
+                        Toast.makeText(this, "已继续下载：${latest.fileName}", Toast.LENGTH_SHORT).show()
+                    }
+                })
+            }
+            DownloadTask.STATUS_COMPLETED -> {
+                actions.add(
+                    ThemeHelper.SheetAction(
+                        if (isApk) "安装应用" else "打开文件",
+                        "使用已下载到本地的文件"
+                    ) {
+                        openOrInstallCompletedFile(task, remotePath)
+                    }
+                )
+            }
+            else -> {
+                actions.add(ThemeHelper.SheetAction("立即下载", "保存到手机 Download/iFlyTerm/") {
+                    startDownloadFile(remotePath, fileName, cachedSize)
+                })
+            }
+        }
+        if (task != null && task.status == DownloadTask.STATUS_COMPLETED) {
+            actions.add(ThemeHelper.SheetAction("重新下载", "从电脑重新拉取最新版本") {
+                startDownloadFile(remotePath, fileName, cachedSize)
+            })
+        }
+        actions.add(ThemeHelper.SheetAction("在下载管理中查看", "查看所有下载任务与详情") {
+            startActivity(Intent(this, DownloadManagerActivity::class.java))
+        })
+        actions.add(ThemeHelper.SheetAction("复制电脑路径", displayPath) {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("path", displayPath))
+            Toast.makeText(this, "已复制路径", Toast.LENGTH_SHORT).show()
+        })
+
+        ThemeHelper.showActionSheet(
+            context = this,
+            title = fileName,
+            subtitle = displayPath,
+            options = actions
+        )
     }
 
     private fun confirmAndDownloadFile(remotePath: String) {
@@ -5682,6 +5881,7 @@ class ChatMessageAdapter(
     private var expandedToolIds: MutableSet<String>,
     private var expandedThinkingIds: MutableSet<String>,
     private val onDownloadFile: (String) -> Unit,
+    private val onFileLongPress: (String, String) -> Unit,
     private val onPreviewImage: (String, List<String>) -> Unit,
     private val onOpenUrl: (String) -> Unit,
     private val onCopyText: (String) -> Unit,
@@ -6128,6 +6328,7 @@ class ChatMessageAdapter(
                             expandedSet = expandedThinkingIds,
                             canQuote = canQuote,
                             onDownloadFile = onDownloadFile,
+                            onFileLongPress = onFileLongPress,
                             onPreviewImage = onPreviewImage,
                             onOpenUrl = onOpenUrl,
                             onCopyText = onCopyText,
@@ -6154,6 +6355,14 @@ class ChatMessageAdapter(
                 onCopyLocalPath = onCopyLocalPath,
                 onOptimisticClick = onOptimisticClick
             )
+        }
+    }
+
+    override fun onViewAttachedToWindow(holder: RecyclerView.ViewHolder) {
+        super.onViewAttachedToWindow(holder)
+        if (holder is AssistantVH) {
+            val hostId = hostTagProvider().hostId
+            holder.refreshFileDownloadStates(DownloadTaskStore.snapshotByRemotePathForHost(hostId))
         }
     }
 
@@ -6439,8 +6648,312 @@ class ChatMessageAdapter(
         }
     }
 
+    class InlineDownloadProgressDrawable(
+        private val baseBgColor: Int,
+        private val defaultBorderColor: Int,
+        private val cornerRadiusPx: Float,
+        private val strokeWidthPx: Float,
+        private val accentBlue: Int,
+        private val statusAmber: Int,
+        private val statusGreen: Int,
+        private val statusRed: Int,
+        private val bottomBarHeightPx: Float
+    ) : Drawable() {
+        private var status: String? = null
+        private var progress: Float = 0f
+        private var indeterminate: Boolean = false
+        private var drawableAlpha: Int = 255
+
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = strokeWidthPx
+        }
+        private val rectF = RectF()
+        private val strokeRectF = RectF()
+        private val clipPath = Path()
+
+        private fun applyMasterAlpha(color: Int): Int {
+            if (drawableAlpha >= 255) return color
+            val scaled = (Color.alpha(color) * drawableAlpha) / 255
+            return ColorUtils.setAlphaComponent(color, scaled.coerceIn(0, 255))
+        }
+
+        fun updateState(newStatus: String?, newProgress: Float, newIndeterminate: Boolean): Boolean {
+            val clamped = newProgress.coerceIn(0f, 1f)
+            if (status == newStatus &&
+                kotlin.math.abs(progress - clamped) < 0.002f &&
+                indeterminate == newIndeterminate
+            ) {
+                return false
+            }
+            status = newStatus
+            progress = clamped
+            indeterminate = newIndeterminate
+            invalidateSelf()
+            return true
+        }
+
+        override fun onBoundsChange(bounds: Rect) {
+            super.onBoundsChange(bounds)
+            rectF.set(bounds)
+            val halfStroke = strokeWidthPx / 2f
+            strokeRectF.set(
+                bounds.left + halfStroke,
+                bounds.top + halfStroke,
+                bounds.right - halfStroke,
+                bounds.bottom - halfStroke
+            )
+            clipPath.reset()
+            clipPath.addRoundRect(rectF, cornerRadiusPx, cornerRadiusPx, Path.Direction.CW)
+        }
+
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            if (b.isEmpty) return
+
+            bgPaint.color = applyMasterAlpha(baseBgColor)
+            canvas.drawRoundRect(rectF, cornerRadiusPx, cornerRadiusPx, bgPaint)
+
+            val st = status
+            val w = b.width().toFloat()
+            when (st) {
+                DownloadTask.STATUS_DOWNLOADING -> {
+                    val fillW = if (indeterminate) w else (w * progress).coerceAtLeast(if (progress > 0f) 4f else 0f)
+                    val save = canvas.save()
+                    canvas.clipPath(clipPath)
+                    fillPaint.color = applyMasterAlpha(ColorUtils.setAlphaComponent(accentBlue, if (indeterminate) 28 else 44))
+                    canvas.drawRect(b.left.toFloat(), b.top.toFloat(), b.left + fillW, b.bottom.toFloat(), fillPaint)
+                    if (bottomBarHeightPx > 0f && !indeterminate && fillW > 0f) {
+                        barPaint.color = applyMasterAlpha(accentBlue)
+                        canvas.drawRect(
+                            b.left.toFloat(),
+                            b.bottom - bottomBarHeightPx,
+                            b.left + fillW,
+                            b.bottom.toFloat(),
+                            barPaint
+                        )
+                    }
+                    canvas.restoreToCount(save)
+                    strokePaint.color = applyMasterAlpha(ColorUtils.setAlphaComponent(accentBlue, 115))
+                }
+                DownloadTask.STATUS_PAUSED -> {
+                    val fillW = (w * progress).coerceAtLeast(if (progress > 0f) 4f else 0f)
+                    val save = canvas.save()
+                    canvas.clipPath(clipPath)
+                    fillPaint.color = applyMasterAlpha(ColorUtils.setAlphaComponent(statusAmber, 40))
+                    canvas.drawRect(b.left.toFloat(), b.top.toFloat(), b.left + fillW, b.bottom.toFloat(), fillPaint)
+                    if (bottomBarHeightPx > 0f && fillW > 0f) {
+                        barPaint.color = applyMasterAlpha(statusAmber)
+                        canvas.drawRect(
+                            b.left.toFloat(),
+                            b.bottom - bottomBarHeightPx,
+                            b.left + fillW,
+                            b.bottom.toFloat(),
+                            barPaint
+                        )
+                    }
+                    canvas.restoreToCount(save)
+                    strokePaint.color = applyMasterAlpha(ColorUtils.setAlphaComponent(statusAmber, 120))
+                }
+                DownloadTask.STATUS_COMPLETED -> {
+                    val save = canvas.save()
+                    canvas.clipPath(clipPath)
+                    fillPaint.color = applyMasterAlpha(ColorUtils.setAlphaComponent(statusGreen, 30))
+                    canvas.drawRect(rectF, fillPaint)
+                    canvas.restoreToCount(save)
+                    strokePaint.color = applyMasterAlpha(ColorUtils.setAlphaComponent(statusGreen, 115))
+                }
+                DownloadTask.STATUS_FAILED -> {
+                    val save = canvas.save()
+                    canvas.clipPath(clipPath)
+                    fillPaint.color = applyMasterAlpha(ColorUtils.setAlphaComponent(statusRed, 28))
+                    canvas.drawRect(rectF, fillPaint)
+                    canvas.restoreToCount(save)
+                    strokePaint.color = applyMasterAlpha(ColorUtils.setAlphaComponent(statusRed, 120))
+                }
+                else -> {
+                    strokePaint.color = applyMasterAlpha(defaultBorderColor)
+                }
+            }
+            val innerRadius = (cornerRadiusPx - strokeWidthPx / 2f).coerceAtLeast(0f)
+            canvas.drawRoundRect(strokeRectF, innerRadius, innerRadius, strokePaint)
+        }
+
+        override fun setAlpha(alpha: Int) {
+            drawableAlpha = alpha.coerceIn(0, 255)
+            invalidateSelf()
+        }
+
+        override fun setColorFilter(colorFilter: ColorFilter?) {
+            bgPaint.colorFilter = colorFilter
+            fillPaint.colorFilter = colorFilter
+            barPaint.colorFilter = colorFilter
+            strokePaint.colorFilter = colorFilter
+            invalidateSelf()
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+    }
+
     class AssistantVH(private val b: ItemChatAssistantBinding) : RecyclerView.ViewHolder(b.root) {
         private var boundContentKey: String = ""
+
+        private class InlineFileDownloadWidget(
+            val remotePath: String,
+            val normRemotePath: String,
+            val label: String,
+            val isApk: Boolean,
+            val isCard: Boolean,
+            val bgDrawable: InlineDownloadProgressDrawable,
+            val tvSub: TextView? = null,
+            val ivAction: ImageView? = null,
+            val chipView: TextView? = null,
+            var defaultSubText: String = "",
+            var activeTaskStatus: String? = null,
+            var renderedStyleStatus: String? = STYLE_UNINIT,
+            var lastRenderedText: String = "",
+            var lastRenderSig: String = ""
+        ) {
+            companion object {
+                const val STYLE_UNINIT = "__uninit__"
+            }
+        }
+
+        private val boundFileWidgets = mutableListOf<InlineFileDownloadWidget>()
+
+        fun refreshFileDownloadStates(tasksByPath: Map<String, DownloadTask>) {
+            if (boundFileWidgets.isEmpty()) return
+            val ctx = b.root.context
+            val dp = ctx.resources.displayMetrics.density
+            val chipIconPx = (15 * dp).toInt()
+            val accentBlue = ContextCompat.getColor(ctx, R.color.accent_blue)
+            val statusAmber = ContextCompat.getColor(ctx, R.color.status_amber)
+            val statusGreen = ContextCompat.getColor(ctx, R.color.status_green)
+            val statusRed = ContextCompat.getColor(ctx, R.color.status_red)
+            val textMuted = ContextCompat.getColor(ctx, R.color.text_muted)
+
+            for (w in boundFileWidgets) {
+                val task = tasksByPath[w.normRemotePath]
+                val status = task?.status
+                val total = task?.totalBytes ?: -1L
+                val downloaded = task?.downloadedBytes ?: 0L
+                val speed = task?.speedBps ?: 0L
+                val pct = if (total > 0L) ((downloaded * 100L) / total).toInt().coerceIn(0, 100) else -1
+                val progress = when {
+                    status == DownloadTask.STATUS_COMPLETED -> 1f
+                    total > 0L -> (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                    else -> 0f
+                }
+                val indeterminate = status == DownloadTask.STATUS_DOWNLOADING && total <= 0L
+                val sig = if (task == null) {
+                    "none|${w.defaultSubText}"
+                } else {
+                    "$status|$pct|$downloaded|$total|$speed"
+                }
+                if (sig == w.lastRenderSig) continue
+                w.lastRenderSig = sig
+                w.activeTaskStatus = status
+                w.bgDrawable.updateState(status, progress, indeterminate)
+
+                val styleChanged = w.renderedStyleStatus != status
+                w.renderedStyleStatus = status
+
+                if (w.isCard) {
+                    val tvSub = w.tvSub ?: continue
+                    val ivAction = w.ivAction ?: continue
+                    val nextSub = when (status) {
+                        DownloadTask.STATUS_DOWNLOADING -> buildString {
+                            if (pct >= 0) {
+                                append("下载中 $pct%")
+                                append(" · ${DownloadTaskStore.formatBytes(downloaded)} / ${DownloadTaskStore.formatBytes(total)}")
+                            } else {
+                                append("下载中")
+                                if (downloaded > 0L) append(" · ${DownloadTaskStore.formatBytes(downloaded)}")
+                            }
+                            if (speed > 0L) append(" · ${DownloadTaskStore.formatBytes(speed)}/s")
+                            append(" · 点击暂停")
+                        }
+                        DownloadTask.STATUS_PAUSED -> buildString {
+                            append("已暂停")
+                            if (pct >= 0) {
+                                append(" $pct%")
+                                append(" · ${DownloadTaskStore.formatBytes(downloaded)} / ${DownloadTaskStore.formatBytes(total)}")
+                            } else if (downloaded > 0L) {
+                                append(" · ${DownloadTaskStore.formatBytes(downloaded)}")
+                            }
+                            append(" · 点击继续")
+                        }
+                        DownloadTask.STATUS_COMPLETED -> {
+                            val sizeBytes = when {
+                                total > 0L -> total
+                                downloaded > 0L -> downloaded
+                                else -> 0L
+                            }
+                            val doneAction = if (w.isApk) "点击安装" else "点击打开"
+                            if (sizeBytes > 0L) {
+                                "${DownloadTaskStore.formatBytes(sizeBytes)} · 已下载 · $doneAction"
+                            } else {
+                                "已下载 · $doneAction"
+                            }
+                        }
+                        DownloadTask.STATUS_FAILED -> "下载失败 · 点击断点重试"
+                        else -> w.defaultSubText
+                    }
+                    if (w.lastRenderedText != nextSub) {
+                        w.lastRenderedText = nextSub
+                        tvSub.text = nextSub
+                    }
+                    if (styleChanged) {
+                        val (subColor, iconRes, iconTint) = when (status) {
+                            DownloadTask.STATUS_DOWNLOADING -> Triple(accentBlue, R.drawable.ic_pause, accentBlue)
+                            DownloadTask.STATUS_PAUSED -> Triple(statusAmber, R.drawable.ic_play_arrow, statusAmber)
+                            DownloadTask.STATUS_COMPLETED -> Triple(statusGreen, R.drawable.ic_check, statusGreen)
+                            DownloadTask.STATUS_FAILED -> Triple(statusRed, R.drawable.ic_refresh, statusRed)
+                            else -> Triple(textMuted, R.drawable.ic_download, accentBlue)
+                        }
+                        tvSub.setTextColor(subColor)
+                        ivAction.setImageResource(iconRes)
+                        ivAction.setColorFilter(iconTint)
+                    }
+                } else {
+                    val chip = w.chipView ?: continue
+                    val nextText = when (status) {
+                        DownloadTask.STATUS_DOWNLOADING -> when {
+                            pct >= 0 -> "${w.label} · $pct%"
+                            downloaded > 0L -> "${w.label} · ${DownloadTaskStore.formatBytes(downloaded)}"
+                            else -> "${w.label} · 下载中"
+                        }
+                        DownloadTask.STATUS_PAUSED -> if (pct >= 0) "${w.label} · 已暂停 $pct%" else "${w.label} · 已暂停"
+                        DownloadTask.STATUS_COMPLETED -> if (w.isApk) "${w.label} · 安装" else "${w.label} · 已下载"
+                        DownloadTask.STATUS_FAILED -> "${w.label} · 重试"
+                        else -> w.label
+                    }
+                    if (w.lastRenderedText != nextText) {
+                        w.lastRenderedText = nextText
+                        chip.text = nextText
+                    }
+                    if (styleChanged) {
+                        val (iconRes, tintColor) = when (status) {
+                            DownloadTask.STATUS_DOWNLOADING -> R.drawable.ic_pause to accentBlue
+                            DownloadTask.STATUS_PAUSED -> R.drawable.ic_play_arrow to statusAmber
+                            DownloadTask.STATUS_COMPLETED -> R.drawable.ic_check to statusGreen
+                            DownloadTask.STATUS_FAILED -> R.drawable.ic_refresh to statusRed
+                            else -> R.drawable.ic_download to accentBlue
+                        }
+                        chip.setTextColor(tintColor)
+                        val iconDrawable = ContextCompat.getDrawable(ctx, iconRes)?.mutate()?.apply {
+                            setTint(tintColor)
+                            setBounds(0, 0, chipIconPx, chipIconPx)
+                        }
+                        chip.setCompoundDrawables(iconDrawable, null, null, null)
+                    }
+                }
+            }
+        }
 
         private fun bindThinking(
             item: AgyChatItem,
@@ -6478,6 +6991,7 @@ class ChatMessageAdapter(
             expandedSet: MutableSet<String>,
             canQuote: Boolean,
             onDownloadFile: (String) -> Unit,
+            onFileLongPress: (String, String) -> Unit,
             onPreviewImage: (String, List<String>) -> Unit,
             onOpenUrl: (String) -> Unit,
             onCopyText: (String) -> Unit,
@@ -6500,9 +7014,11 @@ class ChatMessageAdapter(
 
             val contentKey = "${hostTag.hostId}:${item.id}:${item.content.length}:${item.content.hashCode()}"
             if (contentKey == boundContentKey) {
+                refreshFileDownloadStates(DownloadTaskStore.snapshotByRemotePathForHost(hostTag.hostId))
                 return
             }
             boundContentKey = contentKey
+            boundFileWidgets.clear()
 
             val ctx = b.root.context
             val dp = ctx.resources.displayMetrics.density
@@ -6672,8 +7188,20 @@ class ChatMessageAdapter(
 
             val cardRefs = fileRefs.filter { it.tier == 0 }
             val chipRefs = fileRefs.filter { it.tier > 0 }
+            val tasksByPath = DownloadTaskStore.snapshotByRemotePathForHost(hostTag.hostId)
+            val cardBaseBg = ContextCompat.getColor(ctx, R.color.bg_card_tool)
+            val chipBaseBg = ContextCompat.getColor(ctx, R.color.bg_input)
+            val borderSubtle = ContextCompat.getColor(ctx, R.color.border_subtle)
+            val accentBlue = ContextCompat.getColor(ctx, R.color.accent_blue)
+            val statusAmber = ContextCompat.getColor(ctx, R.color.status_amber)
+            val statusGreen = ContextCompat.getColor(ctx, R.color.status_green)
+            val statusRed = ContextCompat.getColor(ctx, R.color.status_red)
+
             val onRefClick: (ChatFileExtractor.FileRef) -> Unit = { ref ->
-                if (messageImagePaths.size > 1 &&
+                val existingTask = DownloadTaskStore.findLatestForRemotePath(hostTag.hostId, ref.remotePath)
+                if (existingTask != null) {
+                    onDownloadFile(ref.remotePath)
+                } else if (messageImagePaths.size > 1 &&
                     (CodeHighlighter.isImage(ref.label) || CodeHighlighter.isImage(ref.remotePath))
                 ) {
                     onPreviewImage(ref.remotePath, messageImagePaths)
@@ -6692,15 +7220,30 @@ class ChatMessageAdapter(
                     val badgeStyle = UiFormatHelper.fileBadgeStyle(ref.label)
                     val canPreview = CodeHighlighter.isPreviewableText(ref.label) || CodeHighlighter.isImage(ref.label)
                     val actionHint = if (canPreview) "点击预览或下载" else "点击下载"
+                    val cardBgDrawable = InlineDownloadProgressDrawable(
+                        baseBgColor = cardBaseBg,
+                        defaultBorderColor = borderSubtle,
+                        cornerRadiusPx = 12f * dp,
+                        strokeWidthPx = 1f * dp,
+                        accentBlue = accentBlue,
+                        statusAmber = statusAmber,
+                        statusGreen = statusGreen,
+                        statusRed = statusRed,
+                        bottomBarHeightPx = 2.5f * dp
+                    )
 
                     val card = LinearLayout(ctx).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = android.view.Gravity.CENTER_VERTICAL
-                        setBackgroundResource(R.drawable.bg_tool_card)
+                        background = cardBgDrawable
                         setPadding((10 * dp).toInt(), (9 * dp).toInt(), (10 * dp).toInt(), (9 * dp).toInt())
                         isClickable = true
                         isFocusable = true
                         setOnClickListener { onRefClick(ref) }
+                        setOnLongClickListener {
+                            onFileLongPress(ref.remotePath, ref.label)
+                            true
+                        }
                     }
 
                     val tvExt = TextView(ctx).apply {
@@ -6734,12 +7277,13 @@ class ChatMessageAdapter(
                         ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
                     }
                     val cachedSize = app.api.getCachedFileSize(hostTag.hostId, ref.remotePath)
+                    val initialSubText = when {
+                        cachedSize != null && cachedSize > 0L -> "${DownloadTaskStore.formatBytes(cachedSize)} · $actionHint"
+                        cachedSize != null || hostTag.hostId.isBlank() -> actionHint
+                        else -> "获取大小中... · $actionHint"
+                    }
                     val tvSub = TextView(ctx).apply {
-                        text = when {
-                            cachedSize != null && cachedSize > 0L -> "${DownloadTaskStore.formatBytes(cachedSize)} · $actionHint"
-                            cachedSize != null || hostTag.hostId.isBlank() -> actionHint
-                            else -> "获取大小中... · $actionHint"
-                        }
+                        text = initialSubText
                         textSize = 11.5f
                         setTextColor(ContextCompat.getColor(ctx, R.color.text_muted))
                         maxLines = 1
@@ -6753,7 +7297,7 @@ class ChatMessageAdapter(
 
                     val ivAction = ImageView(ctx).apply {
                         setImageResource(R.drawable.ic_download)
-                        setColorFilter(ContextCompat.getColor(ctx, R.color.accent_blue))
+                        setColorFilter(accentBlue)
                         setBackgroundResource(R.drawable.bg_pill)
                         setPadding((7 * dp).toInt(), (7 * dp).toInt(), (7 * dp).toInt(), (7 * dp).toInt())
                     }
@@ -6771,6 +7315,19 @@ class ChatMessageAdapter(
                         }
                     )
 
+                    val widget = InlineFileDownloadWidget(
+                        remotePath = ref.remotePath,
+                        normRemotePath = DownloadTaskStore.normalizeRemotePathKey(ref.remotePath),
+                        label = ref.label,
+                        isApk = ref.label.endsWith(".apk", ignoreCase = true) || ref.remotePath.substringBefore('#').endsWith(".apk", ignoreCase = true),
+                        isCard = true,
+                        bgDrawable = cardBgDrawable,
+                        tvSub = tvSub,
+                        ivAction = ivAction,
+                        defaultSubText = initialSubText
+                    )
+                    boundFileWidgets.add(widget)
+
                     if (cachedSize == null && hostTag.hostId.isNotBlank()) {
                         val expectedTag = "${hostTag.hostId}|${ref.remotePath}"
                         val expectedKey = contentKey
@@ -6782,10 +7339,16 @@ class ChatMessageAdapter(
                                 tvSub.tag == expectedTag &&
                                 app.currentHostEpoch() == hostTag.epoch
                             ) {
-                                tvSub.text = if (bytes > 0L) {
+                                val resolvedDefault = if (bytes > 0L) {
                                     "${DownloadTaskStore.formatBytes(bytes)} · $actionHint"
                                 } else {
                                     actionHint
+                                }
+                                widget.defaultSubText = resolvedDefault
+                                if (widget.activeTaskStatus == null) {
+                                    widget.lastRenderSig = "none|$resolvedDefault"
+                                    widget.lastRenderedText = resolvedDefault
+                                    tvSub.text = resolvedDefault
                                 }
                             }
                         }
@@ -6799,17 +7362,37 @@ class ChatMessageAdapter(
             } else {
                 b.scrollFileChips.visibility = View.VISIBLE
                 for (ref in chipRefs) {
+                    val chipBgDrawable = InlineDownloadProgressDrawable(
+                        baseBgColor = chipBaseBg,
+                        defaultBorderColor = borderSubtle,
+                        cornerRadiusPx = 20f * dp,
+                        strokeWidthPx = 1f * dp,
+                        accentBlue = accentBlue,
+                        statusAmber = statusAmber,
+                        statusGreen = statusGreen,
+                        statusRed = statusRed,
+                        bottomBarHeightPx = 2f * dp
+                    )
+                    val chipIconPx = (15 * dp).toInt()
                     val chip = TextView(ctx).apply {
                         text = ref.label
                         textSize = 12f
-                        setTextColor(ContextCompat.getColor(ctx, R.color.accent_blue))
-                        setBackgroundResource(R.drawable.bg_pill)
-                        setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_download, 0, 0, 0)
+                        setTextColor(accentBlue)
+                        background = chipBgDrawable
+                        val dlIcon = ContextCompat.getDrawable(ctx, R.drawable.ic_download)?.mutate()?.apply {
+                            setTint(accentBlue)
+                            setBounds(0, 0, chipIconPx, chipIconPx)
+                        }
+                        setCompoundDrawables(dlIcon, null, null, null)
                         compoundDrawablePadding = (5 * dp).toInt()
                         setPadding((10 * dp).toInt(), (5 * dp).toInt(), (12 * dp).toInt(), (5 * dp).toInt())
                         isClickable = true
                         isFocusable = true
                         setOnClickListener { onRefClick(ref) }
+                        setOnLongClickListener {
+                            onFileLongPress(ref.remotePath, ref.label)
+                            true
+                        }
                     }
                     val lp = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -6818,8 +7401,20 @@ class ChatMessageAdapter(
                         marginEnd = (8 * dp).toInt()
                     }
                     b.llFileChips.addView(chip, lp)
+                    boundFileWidgets.add(
+                        InlineFileDownloadWidget(
+                            remotePath = ref.remotePath,
+                            normRemotePath = DownloadTaskStore.normalizeRemotePathKey(ref.remotePath),
+                            label = ref.label,
+                            isApk = ref.label.endsWith(".apk", ignoreCase = true) || ref.remotePath.substringBefore('#').endsWith(".apk", ignoreCase = true),
+                            isCard = false,
+                            bgDrawable = chipBgDrawable,
+                            chipView = chip
+                        )
+                    )
                 }
             }
+            refreshFileDownloadStates(tasksByPath)
         }
     }
 
