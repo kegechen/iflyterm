@@ -34,6 +34,7 @@ import (
 const (
 	ALPNMux  = "tailterm-mux/1"
 	ALPNPair = "tailterm-pair/1"
+	ALPNWeb  = "tailterm-web/1"
 
 	PathPC       = "/v1/pc"
 	PathConnect  = "/v1/connect"
@@ -56,6 +57,8 @@ const (
 	PassportSignPrefix    = "iflyterm-passport-v1\x00"
 	EdgeV2SignPrefix      = "iflyterm-edge-v2"
 	AuthV1SignPrefix      = "iflyterm-auth-v1"
+	WebGrantSignPrefix    = "iflyterm-web-grant-v1"
+	WebHMACV1SignPrefix   = "iflyterm-web-hmac-v1"
 	RevocationsSignPrefix = "iflyterm-revocations-v1\x00"
 	DirectorySignPrefix   = "iflyterm-directory-v1\x00"
 
@@ -160,6 +163,20 @@ func DeriveNodeID(pub ed25519.PublicKey) string {
 func CertSPKIFP(cert *x509.Certificate) string {
 	sum := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
 	return hex.EncodeToString(sum[:])
+}
+
+// DeriveEd25519SPKIFP derives the 64-char lowercase hex SHA-256(SPKI DER) directly from a
+// 32-byte Ed25519 public key using standard library x509.MarshalPKIXPublicKey.
+func DeriveEd25519SPKIFP(pub ed25519.PublicKey) (string, error) {
+	if len(pub) != ed25519.PublicKeySize {
+		return "", errors.New("invalid ed25519 public key length")
+	}
+	spkiDER, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(spkiDER)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // GenerateIdentity creates a new Ed25519 identity with NotBefore backdated 24h and 128-bit SerialNumber.
@@ -419,6 +436,144 @@ func BuildRegSignMessageV2(canonicalHost, nodeID, nonce string, serverTS int64, 
 		rf = "1"
 	}
 	return []byte(RelayRegPrefixV2 + "\n" + CanonicalHost(canonicalHost) + "\n" + PathPC + "\n" + nodeID + "\n" + nonce + "\n" + strconv.FormatInt(serverTS, 10) + "\n" + rf)
+}
+
+// BuildWebGrantSignMessage builds the domain-bound message signed by the PC's Ed25519 identity key
+// when authorizing a temporary web gateway session.
+func BuildWebGrantSignMessage(gatewayHost, nodeID, pcFP, loginID, webSessionID, gwFP string, expiresAt int64) ([]byte, error) {
+	if !isValidCanonicalHost(gatewayHost) {
+		return nil, errors.New("invalid gatewayHost")
+	}
+	if !IsLowerHex(nodeID, 32) {
+		return nil, errors.New("invalid nodeID")
+	}
+	if !IsLowerHex(pcFP, 64) {
+		return nil, errors.New("invalid pcFP")
+	}
+	if !IsLowerHex(loginID, 32) {
+		return nil, errors.New("invalid loginID")
+	}
+	if !IsLowerHex(webSessionID, 32) {
+		return nil, errors.New("invalid webSessionID")
+	}
+	if !IsLowerHex(gwFP, 64) {
+		return nil, errors.New("invalid gwFP")
+	}
+	if expiresAt <= 0 {
+		return nil, errors.New("invalid expiresAt")
+	}
+	msg := WebGrantSignPrefix + "\n" +
+		CanonicalHost(gatewayHost) + "\n" +
+		nodeID + "\n" +
+		pcFP + "\n" +
+		loginID + "\n" +
+		webSessionID + "\n" +
+		gwFP + "\n" +
+		strconv.FormatInt(expiresAt, 10)
+	return []byte(msg), nil
+}
+
+// SignWebGrant signs a PC web-session grant receipt and returns its 128-char lowercase hex signature.
+func SignWebGrant(priv ed25519.PrivateKey, gatewayHost, nodeID, pcFP, loginID, webSessionID, gwFP string, expiresAt int64) (string, error) {
+	if len(priv) != ed25519.PrivateKeySize {
+		return "", errors.New("invalid ed25519 private key")
+	}
+	msg, err := BuildWebGrantSignMessage(gatewayHost, nodeID, pcFP, loginID, webSessionID, gwFP, expiresAt)
+	if err != nil {
+		return "", err
+	}
+	sig := ed25519.Sign(priv, msg)
+	return hex.EncodeToString(sig), nil
+}
+
+// VerifyWebGrantSig verifies a 128-char lowercase hex Ed25519 PC web-session grant receipt.
+func VerifyWebGrantSig(pub ed25519.PublicKey, gotSigHex, gatewayHost, nodeID, pcFP, loginID, webSessionID, gwFP string, expiresAt int64) bool {
+	if len(pub) != ed25519.PublicKeySize || !IsLowerHex(gotSigHex, 128) {
+		return false
+	}
+	msg, err := BuildWebGrantSignMessage(gatewayHost, nodeID, pcFP, loginID, webSessionID, gwFP, expiresAt)
+	if err != nil {
+		return false
+	}
+	sigBytes, err := hex.DecodeString(gotSigHex)
+	if err != nil || len(sigBytes) != ed25519.SignatureSize {
+		return false
+	}
+	return ed25519.Verify(pub, msg, sigBytes)
+}
+
+// WebHMACV1CanonicalString constructs the body-bound canonical string for Mode 1 static VIP HMAC
+// requests from mobile to the Web gateway.
+func WebHMACV1CanonicalString(canonicalHost, method, path string, rawBody []byte, ts int64, nonce string) string {
+	sum := sha256.Sum256(rawBody)
+	return WebHMACV1SignPrefix + "\n" +
+		CanonicalHost(canonicalHost) + "\n" +
+		strings.ToUpper(method) + "\n" +
+		path + "\n" +
+		hex.EncodeToString(sum[:]) + "\n" +
+		strconv.FormatInt(ts, 10) + "\n" +
+		nonce
+}
+
+// ComputeWebHMACV1Sig computes the 64-char lowercase hex body-bound HMAC-SHA256 for Mode 1 Web gateway calls.
+func ComputeWebHMACV1Sig(token, canonicalHost, method, path string, rawBody []byte, ts int64, nonce string) string {
+	mac := hmac.New(sha256.New, []byte(token))
+	mac.Write([]byte(WebHMACV1CanonicalString(canonicalHost, method, path, rawBody, ts, nonce)))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyWebHMACV1Sig verifies a 64-char lowercase hex body-bound HMAC-SHA256 against any active token in constant time.
+func VerifyWebHMACV1Sig(tokens []string, gotSigHex, canonicalHost, method, path string, rawBody []byte, ts int64, nonce string) bool {
+	if !IsLowerHex(gotSigHex, 64) || !isValidCanonicalHost(canonicalHost) {
+		return false
+	}
+	if strings.ContainsAny(method+path+nonce, "\r\n\x00") {
+		return false
+	}
+	gotBytes, err := hex.DecodeString(gotSigHex)
+	if err != nil {
+		return false
+	}
+	canon := []byte(WebHMACV1CanonicalString(canonicalHost, method, path, rawBody, ts, nonce))
+	matched := false
+	for _, tok := range tokens {
+		if tok == "" {
+			continue
+		}
+		mac := hmac.New(sha256.New, []byte(tok))
+		mac.Write(canon)
+		if hmac.Equal(gotBytes, mac.Sum(nil)) {
+			matched = true
+		}
+	}
+	return matched
+}
+
+// SignWebGatewayHeaders populates body-bound X-TT-* headers for mobile -> Web gateway API calls.
+// Mode 2 (ift1 passport) uses AuthV1; Mode 1 (static VIP token) uses iflyterm-web-hmac-v1.
+func SignWebGatewayHeaders(hdr http.Header, token, canonicalHost, method, path string, rawBody []byte, now time.Time) error {
+	tok := strings.TrimSpace(token)
+	if tok == "" {
+		return errors.New("empty relay token")
+	}
+	if IsPassportToken(tok) {
+		return SignAuthHeaders(hdr, tok, canonicalHost, method, path, rawBody, now)
+	}
+	if !isValidCanonicalHost(canonicalHost) {
+		return errors.New("invalid canonicalHost")
+	}
+	if strings.ContainsAny(method+path, "\r\n\x00") {
+		return errors.New("invalid method or path")
+	}
+	nonce, err := RandomHex(16)
+	if err != nil {
+		return err
+	}
+	ts := now.Unix()
+	hdr.Set(HeaderTs, strconv.FormatInt(ts, 10))
+	hdr.Set(HeaderNonce, nonce)
+	hdr.Set(HeaderSig, ComputeWebHMACV1Sig(tok, canonicalHost, method, path, rawBody, ts, nonce))
+	return nil
 }
 
 // ComputePairProof computes hex(HMAC-SHA256(raw16(code), "tailterm-pair-proof-v1\0"||cb||raw32(pcFP)||raw32(deviceFP))).

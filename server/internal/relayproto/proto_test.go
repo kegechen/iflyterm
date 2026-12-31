@@ -141,3 +141,84 @@ func TestBuildRelayWSURL(t *testing.T) {
 		t.Fatalf("expected loopback ws:// to be allowed for local tests, got: %v", err)
 	}
 }
+
+func TestWebGatewayCryptoPrimitives(t *testing.T) {
+	if ALPNMux != "tailterm-mux/1" || ALPNPair != "tailterm-pair/1" || ALPNWeb != "tailterm-web/1" {
+		t.Fatalf("unexpected ALPN constants: mux=%q pair=%q web=%q", ALPNMux, ALPNPair, ALPNWeb)
+	}
+
+	// 1. DeriveEd25519SPKIFP must match CertSPKIFP byte-for-byte via x509.MarshalPKIXPublicKey.
+	id, err := GenerateIdentity("pc-test")
+	if err != nil {
+		t.Fatalf("GenerateIdentity: %v", err)
+	}
+	derivedFP, err := DeriveEd25519SPKIFP(id.PublicKey)
+	if err != nil {
+		t.Fatalf("DeriveEd25519SPKIFP: %v", err)
+	}
+	if derivedFP != id.SPKIFP {
+		t.Fatalf("DeriveEd25519SPKIFP=%q != CertSPKIFP=%q", derivedFP, id.SPKIFP)
+	}
+	if _, err := DeriveEd25519SPKIFP(ed25519.PublicKey([]byte("short"))); err == nil {
+		t.Fatal("expected error for invalid ed25519 public key length")
+	}
+
+	// 2. WebGrant Ed25519 receipt sign/verify & tamper rejection.
+	gwID, err := GenerateIdentity("gw-test")
+	if err != nil {
+		t.Fatalf("GenerateIdentity gw: %v", err)
+	}
+	loginID := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	webSessID := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	exp := time.Now().Unix() + 3600
+	msg, err := BuildWebGrantSignMessage("App.Ifly.Qzz.IO:443", id.NodeID, id.SPKIFP, loginID, webSessID, gwID.SPKIFP, exp)
+	if err != nil {
+		t.Fatalf("BuildWebGrantSignMessage: %v", err)
+	}
+	wantPrefix := "iflyterm-web-grant-v1\napp.ifly.qzz.io\n"
+	if !bytes.HasPrefix(msg, []byte(wantPrefix)) {
+		t.Fatalf("unexpected grant message prefix: %q", string(msg))
+	}
+	sigHex, err := SignWebGrant(id.PrivateKey, "app.ifly.qzz.io", id.NodeID, id.SPKIFP, loginID, webSessID, gwID.SPKIFP, exp)
+	if err != nil {
+		t.Fatalf("SignWebGrant: %v", err)
+	}
+	if !VerifyWebGrantSig(id.PublicKey, sigHex, "APP.IFLY.QZZ.IO:443", id.NodeID, id.SPKIFP, loginID, webSessID, gwID.SPKIFP, exp) {
+		t.Fatal("VerifyWebGrantSig failed for valid receipt")
+	}
+	// Tampering any bound field or pubkey must fail.
+	if VerifyWebGrantSig(id.PublicKey, sigHex, "evil.ifly.qzz.io", id.NodeID, id.SPKIFP, loginID, webSessID, gwID.SPKIFP, exp) {
+		t.Fatal("VerifyWebGrantSig accepted tampered gateway_host")
+	}
+	if VerifyWebGrantSig(id.PublicKey, sigHex, "app.ifly.qzz.io", id.NodeID, gwID.SPKIFP, loginID, webSessID, gwID.SPKIFP, exp) {
+		t.Fatal("VerifyWebGrantSig accepted tampered pc_fp")
+	}
+	if VerifyWebGrantSig(id.PublicKey, sigHex, "app.ifly.qzz.io", id.NodeID, id.SPKIFP, loginID, webSessID, gwID.SPKIFP, exp+1) {
+		t.Fatal("VerifyWebGrantSig accepted tampered expires_at")
+	}
+	if VerifyWebGrantSig(gwID.PublicKey, sigHex, "app.ifly.qzz.io", id.NodeID, id.SPKIFP, loginID, webSessID, gwID.SPKIFP, exp) {
+		t.Fatal("VerifyWebGrantSig accepted wrong pubkey")
+	}
+
+	// 3. Mode 1 body-bound HMAC (iflyterm-web-hmac-v1) tamper rejection.
+	tok := "0123456789abcdef0123456789abcdef"
+	body := []byte(`{"lid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","selected_code":"42"}`)
+	ts := int64(1735190000)
+	nonce := "cccccccccccccccccccccccccccccccc"
+	hmacSig := ComputeWebHMACV1Sig(tok, "app.ifly.qzz.io:443", "POST", "/_web/api/login/approve", body, ts, nonce)
+	if !VerifyWebHMACV1Sig([]string{"wrong", tok}, hmacSig, "APP.IFLY.QZZ.IO", "POST", "/_web/api/login/approve", body, ts, nonce) {
+		t.Fatal("VerifyWebHMACV1Sig failed for valid body-bound request")
+	}
+	// Body tampering must fail immediately.
+	tamperedBody := []byte(`{"lid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","selected_code":"99"}`)
+	if VerifyWebHMACV1Sig([]string{tok}, hmacSig, "app.ifly.qzz.io", "POST", "/_web/api/login/approve", tamperedBody, ts, nonce) {
+		t.Fatal("VerifyWebHMACV1Sig accepted tampered body")
+	}
+	// Host or path tampering must fail.
+	if VerifyWebHMACV1Sig([]string{tok}, hmacSig, "other.example.com", "POST", "/_web/api/login/approve", body, ts, nonce) {
+		t.Fatal("VerifyWebHMACV1Sig accepted tampered host")
+	}
+	if VerifyWebHMACV1Sig([]string{tok}, hmacSig, "app.ifly.qzz.io", "POST", "/_web/api/login/reject", body, ts, nonce) {
+		t.Fatal("VerifyWebHMACV1Sig accepted tampered path")
+	}
+}

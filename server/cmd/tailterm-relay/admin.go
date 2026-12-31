@@ -479,6 +479,7 @@ async function loadStats() {
       + '<span>系统内存: <strong>' + Number(d.sys_mem_mb || 0).toFixed(1) + ' MB</strong></span>'
       + '<span>GC 次数: <strong>' + Number(d.num_gc || 0) + '</strong></span>'
       + '<span>已绑免费用户: <strong>' + Number(d.bound_free_users || 0) + '</strong></span>'
+      + '<span>网页会话/隧道: <strong>' + Number(d.web_sessions || 0) + ' / ' + Number(d.web_active_tunnels || 0) + '</strong></span>'
       + '<span>吊销列表: ' + revTxt + '</span>'
       + '<span>目录版本: <strong>#' + Number(tr.directory_serial || 0) + '</strong></span>'
       + '<span>鉴权模式: <strong>' + (d.anonymous_mode ? '匿名开放' : (tr.issuer_key_count > 0 ? '双模(VIP+ift1)' : 'HMAC 令牌')) + '</strong></span>';

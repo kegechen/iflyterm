@@ -47,6 +47,7 @@ const (
 // ServerConfig holds all runtime parameters and resource guardrails for iflyterm-relay.
 type ServerConfig struct {
 	PublicHost               string
+	WebPublicHost            string
 	AllowAnonymous           bool // immutable after startup
 	Tokens                   []string
 	StaticVIPOwnerSub        string
@@ -69,6 +70,14 @@ type ServerConfig struct {
 	MaxSessionsPerUser       int
 	MaxPendingPerNode        int
 	MaxPendingPerIP          int
+	MaxWebSessions           int
+	PublicMaxWebSessions     int
+	MaxWebTunnelsPerFreeUser int
+	MaxPendingLogins         int
+	MaxStreamsPerWebSession  int
+	MaxWSPerWebSession       int
+	WebTunnelIdleTimeout     time.Duration
+	WebLoginTTL              time.Duration
 	PendingTimeout           time.Duration
 	IdleTimeout              time.Duration
 	HandshakeTimeout         time.Duration
@@ -144,6 +153,37 @@ func (c *ServerConfig) applyDefaults() {
 	}
 	if c.MaxPendingPerIP <= 0 {
 		c.MaxPendingPerIP = 2
+	}
+	if c.MaxWebSessions <= 0 {
+		c.MaxWebSessions = 16
+	}
+	if c.PublicMaxWebSessions <= 0 {
+		if c.MaxWebSessions >= 16 {
+			c.PublicMaxWebSessions = 10
+		} else {
+			c.PublicMaxWebSessions = c.MaxWebSessions
+		}
+	}
+	if c.PublicMaxWebSessions > c.MaxWebSessions {
+		c.PublicMaxWebSessions = c.MaxWebSessions
+	}
+	if c.MaxWebTunnelsPerFreeUser <= 0 {
+		c.MaxWebTunnelsPerFreeUser = 2
+	}
+	if c.MaxPendingLogins <= 0 {
+		c.MaxPendingLogins = 128
+	}
+	if c.MaxStreamsPerWebSession <= 0 {
+		c.MaxStreamsPerWebSession = 32
+	}
+	if c.MaxWSPerWebSession <= 0 {
+		c.MaxWSPerWebSession = 8
+	}
+	if c.WebTunnelIdleTimeout <= 0 {
+		c.WebTunnelIdleTimeout = 90 * time.Second
+	}
+	if c.WebLoginTTL <= 0 {
+		c.WebLoginTTL = 120 * time.Second
 	}
 	if c.PendingTimeout <= 0 {
 		c.PendingTimeout = 6 * time.Second
@@ -378,6 +418,7 @@ func (c *certLRUCache) Clear() {
 
 type pcControlNode struct {
 	nodeID    string
+	pubKey    ed25519.PublicKey
 	clientIP  string
 	ownerSub  string
 	ownerTier string
@@ -418,20 +459,23 @@ type pendingReady struct {
 }
 
 type pendingSession struct {
-	sessionID string
-	nodeID    string
-	clientIP  string
-	ownerSub  string
-	ownerTier string
-	mobileKid string
-	mobileJTI string
-	mobileIAT int64
-	mobileExp int64
-	mobileWS  *websocket.Conn
-	readyCh   chan pendingReady
-	timer     *time.Timer
-	claimed   bool
-	done      bool
+	sessionID    string
+	nodeID       string
+	clientIP     string
+	ownerSub     string
+	ownerTier    string
+	mobileKid    string
+	mobileJTI    string
+	mobileIAT    int64
+	mobileExp    int64
+	mobileWS     *websocket.Conn
+	readyCh      chan pendingReady
+	isWeb        bool
+	webSessionID string
+	webReadyCh   chan webPendingReady
+	timer        *time.Timer
+	claimed      bool
+	done         bool
 }
 
 // RelayServer implements the zero-trust iFlyTerm Rendezvous relay with dual-mode edge auth,
@@ -463,26 +507,36 @@ type RelayServer struct {
 	subLimiters map[string]*subLimiter
 
 	// Node registry + session quota state + BindingStore (all mutated under stateMu)
-	stateMu        sync.Mutex
-	bindings       *LocalFileBindingStore
-	nodes          map[string]*pcControlNode
-	freeIPNodes    map[string]int
-	publicNodes    int
-	nodeActive     map[string]int
-	nodePending    map[string]int
-	userSessions   map[string]int // active + pending per sub
-	pending        map[string]*pendingSession
-	activeBridges  map[string]map[string]*activeBridge
-	ipPending      map[string]int
-	totalActive    int
-	totalPending   int
-	publicActive   int
-	publicPending  int
-	peakNodes      int
-	peakSessions   int
-	seenDayKey     string
-	seenToday      map[string]struct{}
-	seen7d         map[string]time.Time
+	stateMu          sync.Mutex
+	bindings         *LocalFileBindingStore
+	nodes            map[string]*pcControlNode
+	freeIPNodes      map[string]int
+	publicNodes      int
+	nodeActive       map[string]int
+	nodePending      map[string]int
+	userSessions     map[string]int // active + pending per sub
+	pending          map[string]*pendingSession
+	activeBridges    map[string]map[string]*activeBridge
+	activeWebTunnels map[string]map[string]*activeWebTunnel
+	webSessions      map[string]*WebGatewaySession // webSID -> session
+	webSessionsByID  map[string]*WebGatewaySession // webSessionID -> session
+	userWebTunnels   map[string]int                // active + pending web tunnels per sub
+	ipPending        map[string]int
+	totalActive      int
+	totalPending     int
+	publicActive     int
+	publicPending    int
+	webActive        int
+	webPending       int
+	publicWebActive  int
+	publicWebPending int
+	peakNodes        int
+	peakSessions     int
+	seenDayKey       string
+	seenToday        map[string]struct{}
+	seen7d           map[string]time.Time
+
+	webGateway *WebGateway
 
 	// Background GC lifecycle
 	bgCancel context.CancelFunc
@@ -543,15 +597,19 @@ func NewRelayServer(cfg ServerConfig) *RelayServer {
 			lastRef:  now,
 			lastSeen: now,
 		},
-		bindings:      bStore,
-		nodes:         make(map[string]*pcControlNode),
-		freeIPNodes:   make(map[string]int),
-		nodeActive:    make(map[string]int),
-		nodePending:   make(map[string]int),
-		userSessions:  make(map[string]int),
-		pending:       make(map[string]*pendingSession),
-		activeBridges: make(map[string]map[string]*activeBridge),
-		ipPending:     make(map[string]int),
+		bindings:         bStore,
+		nodes:            make(map[string]*pcControlNode),
+		freeIPNodes:      make(map[string]int),
+		nodeActive:       make(map[string]int),
+		nodePending:      make(map[string]int),
+		userSessions:     make(map[string]int),
+		pending:          make(map[string]*pendingSession),
+		activeBridges:    make(map[string]map[string]*activeBridge),
+		activeWebTunnels: make(map[string]map[string]*activeWebTunnel),
+		webSessions:      make(map[string]*WebGatewaySession),
+		webSessionsByID:  make(map[string]*WebGatewaySession),
+		userWebTunnels:   make(map[string]int),
+		ipPending:        make(map[string]int),
 		seenDayKey:    now.Format("2006-01-02"),
 		seenToday:     make(map[string]struct{}),
 		seen7d:        make(map[string]time.Time),
@@ -585,7 +643,13 @@ func NewRelayServer(cfg ServerConfig) *RelayServer {
 		OnRevocationChg:   s.onTrustUpdated,
 	})
 
+	s.webGateway = newWebGateway(s)
 	return s
+}
+
+// WebGateway returns the in-process Web gateway HTTP handler sharing stateMu with RelayServer.
+func (s *RelayServer) WebGateway() *WebGateway {
+	return s.webGateway
 }
 
 // StartBackground starts TrustManager sync and hourly binding GC.
@@ -619,6 +683,9 @@ func (s *RelayServer) FlushState() {
 	if s.bgCancel != nil {
 		s.bgCancel()
 		s.bgWg.Wait()
+	}
+	if s.webGateway != nil {
+		s.webGateway.Close()
 	}
 	s.trust.Stop()
 	if err := s.bindings.Close(); err != nil {
@@ -745,6 +812,8 @@ type RelayDashboardSnapshot struct {
 	PublicMaxNodes    int                 `json:"public_max_nodes"`
 	PeakNodes         int                 `json:"peak_nodes"`
 	ActiveSessions    int                 `json:"active_sessions"`
+	WebSessions       int                 `json:"web_sessions,omitempty"`
+	WebActiveTunnels  int                 `json:"web_active_tunnels,omitempty"`
 	PublicSessions    int                 `json:"public_sessions"`
 	PendingSessions   int                 `json:"pending_sessions"`
 	MaxSessions       int                 `json:"max_sessions"`
@@ -811,6 +880,8 @@ func (s *RelayServer) DashboardSnapshot() RelayDashboardSnapshot {
 		PublicMaxNodes:    s.cfg.PublicMaxNodes,
 		PeakNodes:         s.peakNodes,
 		ActiveSessions:    s.totalActive,
+		WebSessions:       len(s.webSessions),
+		WebActiveTunnels:  s.webActive,
 		PublicSessions:    s.publicActive + s.publicPending,
 		PendingSessions:   s.totalPending,
 		MaxSessions:       s.cfg.MaxSessions,
@@ -1554,6 +1625,7 @@ func (s *RelayServer) handlePCControl(w http.ResponseWriter, r *http.Request, he
 	connCtx, connCancel := context.WithCancel(context.Background())
 	node := &pcControlNode{
 		nodeID:    headerNodeID,
+		pubKey:    append(ed25519.PublicKey(nil), pubRaw...),
 		clientIP:  clientIP,
 		ownerSub:  caller.Sub,
 		ownerTier: caller.Tier,
@@ -1572,6 +1644,8 @@ func (s *RelayServer) handlePCControl(w http.ResponseWriter, r *http.Request, he
 	// Atomic admission checks FIRST, then evict old owner / commit node & binding under stateMu.
 	var replaced *pcControlNode
 	var oldOwnerBridges []*activeBridge
+	var oldOwnerWebTunnels []*activeWebTunnel
+	var oldOwnerWebSessions []*WebGatewaySession
 	var flushNewVersion uint64
 	var scheduleFlush bool
 
@@ -1675,7 +1749,7 @@ func (s *RelayServer) handlePCControl(w http.ResponseWriter, r *http.Request, he
 		}
 		if !s.sameOwner(existing.ownerSub, caller.Sub) {
 			s.cfg.Logger.Printf("[AUDIT] node %s owner changed from %s to %s", headerNodeID[:12], existing.ownerSub, caller.Sub)
-			oldOwnerBridges = s.detachSessionsForNodeLocked(headerNodeID, existing.ownerSub)
+			oldOwnerBridges, oldOwnerWebTunnels, oldOwnerWebSessions = s.detachSessionsForNodeLocked(headerNodeID, existing.ownerSub)
 		}
 	}
 	s.nodes[headerNodeID] = node
@@ -1695,7 +1769,13 @@ func (s *RelayServer) handlePCControl(w http.ResponseWriter, r *http.Request, he
 		s.bindings.ScheduleFlush()
 	}
 	for _, ab := range oldOwnerBridges {
-		ab.closeNow()
+		s.releaseBridge(ab)
+	}
+	for _, wt := range oldOwnerWebTunnels {
+		s.releaseWebTunnel(wt)
+	}
+	for _, wsess := range oldOwnerWebSessions {
+		wsess.closeAll()
 	}
 	if replaced != nil {
 		closeControlAsync(replaced, relayproto.ControlMsg{}, relayproto.CloseReplaced, "replaced")
@@ -1815,10 +1895,16 @@ func (s *RelayServer) detachExpiredNode(node *pcControlNode) {
 			s.decFreeIPNodeLocked(node.clientIP)
 		}
 	}
-	bridges := s.detachSessionsForNodeLocked(node.nodeID, node.ownerSub)
+	bridges, webTunnels, webSessions := s.detachSessionsForNodeLocked(node.nodeID, node.ownerSub)
 	s.stateMu.Unlock()
 	for _, ab := range bridges {
 		s.releaseBridge(ab)
+	}
+	for _, wt := range webTunnels {
+		s.releaseWebTunnel(wt)
+	}
+	for _, wsess := range webSessions {
+		wsess.closeAll()
 	}
 }
 
@@ -2005,6 +2091,17 @@ func (s *RelayServer) decNodeActiveLocked(nodeID string) {
 	}
 }
 
+func (s *RelayServer) decUserWebTunnelLocked(sub string) {
+	if sub == "" {
+		return
+	}
+	if n := s.userWebTunnels[sub]; n <= 1 {
+		delete(s.userWebTunnels, sub)
+	} else {
+		s.userWebTunnels[sub] = n - 1
+	}
+}
+
 func (s *RelayServer) expirePendingLocked(ps *pendingSession) {
 	if ps.claimed || ps.done {
 		return
@@ -2023,6 +2120,21 @@ func (s *RelayServer) expirePendingLocked(ps *pendingSession) {
 			s.publicPending--
 		}
 		s.decUserSessionLocked(ps.ownerSub)
+	}
+	if ps.isWeb {
+		if s.webPending > 0 {
+			s.webPending--
+		}
+		if ps.ownerTier == relayproto.TierFree {
+			if s.publicWebPending > 0 {
+				s.publicWebPending--
+			}
+			s.decUserWebTunnelLocked(ps.ownerSub)
+		}
+		if ps.webReadyCh != nil {
+			close(ps.webReadyCh)
+		}
+		return
 	}
 	s.decIPPendingLocked(ps.clientIP)
 	close(ps.readyCh)
@@ -2114,6 +2226,48 @@ func (s *RelayServer) handlePCData(w http.ResponseWriter, r *http.Request, heade
 	if s.totalActive > s.peakSessions {
 		s.peakSessions = s.totalActive
 	}
+	if ps.isWeb {
+		if s.webPending > 0 {
+			s.webPending--
+		}
+		s.webActive++
+		if ps.ownerTier == relayproto.TierFree {
+			if s.publicWebPending > 0 {
+				s.publicWebPending--
+			}
+			s.publicWebActive++
+		}
+		tunnelCtx, tunnelCancel := context.WithCancel(context.Background())
+		wt := &activeWebTunnel{
+			tunnelID:     sessionID,
+			webSessionID: ps.webSessionID,
+			nodeID:       headerNodeID,
+			ownerSub:     ps.ownerSub,
+			poolTier:     ps.ownerTier,
+			pcKid:        caller.Kid,
+			pcJTI:        caller.JTI,
+			pcIAT:        caller.CertIAT,
+			mobileKid:    ps.mobileKid,
+			mobileJTI:    ps.mobileJTI,
+			mobileIAT:    ps.mobileIAT,
+			minCertExp:   minPositiveInt64(caller.CertEXP, ps.mobileExp),
+			ctx:          tunnelCtx,
+			cancel:       tunnelCancel,
+			pcWS:         ws,
+		}
+		wt.lastStreamClosedAt.Store(now.UnixNano())
+		wm := s.activeWebTunnels[headerNodeID]
+		if wm == nil {
+			wm = make(map[string]*activeWebTunnel)
+			s.activeWebTunnels[headerNodeID] = wm
+		}
+		wm[sessionID] = wt
+		s.stateMu.Unlock()
+
+		ps.webReadyCh <- webPendingReady{pcWS: ws, tunnel: wt}
+		return
+	}
+
 	s.decIPPendingLocked(ps.clientIP)
 
 	sessionCtx, sessionCancel := context.WithCancel(context.Background())
@@ -2184,9 +2338,10 @@ func (s *RelayServer) releaseBridge(ab *activeBridge) {
 	})
 }
 
-// detachSessionsForNodeLocked expires matching pending sessions and collects matching active bridges.
+// detachSessionsForNodeLocked expires matching pending sessions, collects matching active bridges
+// & active web tunnels, and removes matching web gateway sessions for the node.
 // Caller MUST hold stateMu.
-func (s *RelayServer) detachSessionsForNodeLocked(nodeID, expectedSub string) []*activeBridge {
+func (s *RelayServer) detachSessionsForNodeLocked(nodeID, expectedSub string) ([]*activeBridge, []*activeWebTunnel, []*WebGatewaySession) {
 	for _, ps := range s.pending {
 		if ps.nodeID == nodeID && (expectedSub == "" || s.sameOwner(ps.ownerSub, expectedSub)) {
 			s.expirePendingLocked(ps)
@@ -2200,12 +2355,30 @@ func (s *RelayServer) detachSessionsForNodeLocked(nodeID, expectedSub string) []
 			}
 		}
 	}
-	return toClose
+	var webTunnels []*activeWebTunnel
+	if wm := s.activeWebTunnels[nodeID]; wm != nil {
+		for _, wt := range wm {
+			if expectedSub == "" || s.sameOwner(wt.ownerSub, expectedSub) {
+				webTunnels = append(webTunnels, wt)
+			}
+		}
+	}
+	var webSessions []*WebGatewaySession
+	for sid, wsess := range s.webSessions {
+		if wsess.NodeID == nodeID && (expectedSub == "" || s.sameOwner(wsess.OwnerSub, expectedSub)) {
+			delete(s.webSessions, sid)
+			if s.webSessionsByID[wsess.WebSessionID] == wsess {
+				delete(s.webSessionsByID, wsess.WebSessionID)
+			}
+			webSessions = append(webSessions, wsess)
+		}
+	}
+	return toClose, webTunnels, webSessions
 }
 
-// kickNodeLocked detaches an online node + its pending & active sessions if owner matches.
+// kickNodeLocked detaches an online node + its pending, active bridges, web tunnels & web sessions if owner matches.
 // Caller MUST hold stateMu.
-func (s *RelayServer) kickNodeLocked(nodeID, expectedSub string) (*pcControlNode, []*activeBridge) {
+func (s *RelayServer) kickNodeLocked(nodeID, expectedSub string) (*pcControlNode, []*activeBridge, []*activeWebTunnel, []*WebGatewaySession) {
 	var kickedNode *pcControlNode
 	if n := s.nodes[nodeID]; n != nil && (expectedSub == "" || s.sameOwner(n.ownerSub, expectedSub)) {
 		kickedNode = n
@@ -2217,8 +2390,8 @@ func (s *RelayServer) kickNodeLocked(nodeID, expectedSub string) (*pcControlNode
 			s.decFreeIPNodeLocked(n.clientIP)
 		}
 	}
-	bridges := s.detachSessionsForNodeLocked(nodeID, expectedSub)
-	return kickedNode, bridges
+	bridges, webTunnels, webSessions := s.detachSessionsForNodeLocked(nodeID, expectedSub)
+	return kickedNode, bridges, webTunnels, webSessions
 }
 
 func (s *RelayServer) isCallerRevokedLocked(caller *authIdentity) bool {
@@ -2231,11 +2404,14 @@ func (s *RelayServer) isCallerRevokedLocked(caller *authIdentity) bool {
 	return s.trust.IsKidRevoked(caller.Kid) || s.trust.IsRevoked(caller.Sub, caller.JTI, caller.CertIAT)
 }
 
-// kickRevoked disconnects all online control nodes, pending slots, and active bridges
-// matching any revoked kid, sub, jti (both pcJTI and mobileJTI), or certIAT <= sub_revoked_before.
+// kickRevoked disconnects all online control nodes, pending slots, active bridges,
+// active web tunnels, and web gateway sessions matching any revoked kid, sub, jti
+// (both pcJTI and mobileJTI), or certIAT <= sub_revoked_before.
 func (s *RelayServer) kickRevoked() {
 	var kickedNodes []*pcControlNode
 	var kickedBridges []*activeBridge
+	var kickedWebTunnels []*activeWebTunnel
+	var kickedWebSessions []*WebGatewaySession
 
 	s.stateMu.Lock()
 	for id, n := range s.nodes {
@@ -2271,6 +2447,28 @@ func (s *RelayServer) kickRevoked() {
 			}
 		}
 	}
+	for _, wm := range s.activeWebTunnels {
+		for _, wt := range wm {
+			revPC := wt.pcJTI != "" && (s.trust.IsKidRevoked(wt.pcKid) || s.trust.IsRevoked(wt.ownerSub, wt.pcJTI, wt.pcIAT))
+			revMob := wt.mobileJTI != "" && (s.trust.IsKidRevoked(wt.mobileKid) || s.trust.IsRevoked(wt.ownerSub, wt.mobileJTI, wt.mobileIAT))
+			revSub := (wt.pcJTI != "" || wt.mobileJTI != "") && s.trust.IsRevoked(wt.ownerSub, "", 0)
+			if revPC || revMob || revSub {
+				kickedWebTunnels = append(kickedWebTunnels, wt)
+			}
+		}
+	}
+	for sid, wsess := range s.webSessions {
+		revPC := wsess.PCJTI != "" && (s.trust.IsKidRevoked(wsess.PCKid) || s.trust.IsRevoked(wsess.OwnerSub, wsess.PCJTI, wsess.PCIAT))
+		revMob := wsess.MobileJTI != "" && (s.trust.IsKidRevoked(wsess.MobileKid) || s.trust.IsRevoked(wsess.OwnerSub, wsess.MobileJTI, wsess.MobileIAT))
+		revSub := (wsess.PCJTI != "" || wsess.MobileJTI != "") && s.trust.IsRevoked(wsess.OwnerSub, "", 0)
+		if revPC || revMob || revSub {
+			delete(s.webSessions, sid)
+			if s.webSessionsByID[wsess.WebSessionID] == wsess {
+				delete(s.webSessionsByID, wsess.WebSessionID)
+			}
+			kickedWebSessions = append(kickedWebSessions, wsess)
+		}
+	}
 	s.stateMu.Unlock()
 
 	for _, n := range kickedNodes {
@@ -2278,6 +2476,12 @@ func (s *RelayServer) kickRevoked() {
 	}
 	for _, ab := range kickedBridges {
 		s.releaseBridge(ab)
+	}
+	for _, wt := range kickedWebTunnels {
+		s.releaseWebTunnel(wt)
+	}
+	for _, wsess := range kickedWebSessions {
+		wsess.closeAll()
 	}
 }
 
@@ -2316,7 +2520,7 @@ func (s *RelayServer) handleUnbind(w http.ResponseWriter, nodeID string, caller 
 		wasBound, flushVersion = s.bindings.UnbindNode(caller.Sub, nodeID, now)
 	}
 	// Always kick matching online control node & active sessions (covers BOTH Free and VIP!).
-	kickedNode, kickedBridges := s.kickNodeLocked(nodeID, caller.Sub)
+	kickedNode, kickedBridges, kickedWebTunnels, kickedWebSessions := s.kickNodeLocked(nodeID, caller.Sub)
 	s.stateMu.Unlock()
 
 	if kickedNode != nil {
@@ -2328,6 +2532,12 @@ func (s *RelayServer) handleUnbind(w http.ResponseWriter, nodeID string, caller 
 	}
 	for _, ab := range kickedBridges {
 		s.releaseBridge(ab)
+	}
+	for _, wt := range kickedWebTunnels {
+		s.releaseWebTunnel(wt)
+	}
+	for _, wsess := range kickedWebSessions {
+		wsess.closeAll()
 	}
 	if wasBound {
 		if err := s.bindings.FlushSync(flushVersion); err != nil {
@@ -2349,7 +2559,7 @@ func (s *RelayServer) handleUnbind(w http.ResponseWriter, nodeID string, caller 
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"ok":              true,
 		"was_bound":       wasBound,
-		"kicked_sessions": len(kickedBridges),
+		"kicked_sessions": len(kickedBridges) + len(kickedWebTunnels),
 	})
 }
 

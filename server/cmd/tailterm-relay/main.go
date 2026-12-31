@@ -156,6 +156,11 @@ func main() {
 		idleTimeout              = flag.Duration("idle-timeout", 90*time.Second, "Data bridge idle timeout")
 		bindingTTL               = flag.Duration("binding-ttl", 720*time.Hour, "Inactive free host binding expiry TTL")
 		adminListen              = flag.String("admin-listen", "", "Optional private admin dashboard listen address (loopback / LAN / Tailscale IP only)")
+		webListen                = flag.String("web-listen", "", "Optional Web gateway listen address (e.g. 127.0.0.1:18447 behind Caddy)")
+		webPublicHost            = flag.String("web-public-host", "", "Canonical public hostname[:port] for the Web gateway (e.g. app.ifly.qzz.io)")
+		maxWebTCPConns           = flag.Int("max-web-tcp-conns", 128, "Max global concurrent TCP connections on --web-listen")
+		maxWebSessions           = flag.Int("max-web-sessions", 16, "Max global concurrent Web gateway sessions")
+		publicMaxWebSessions     = flag.Int("public-max-web-sessions", 10, "Max concurrent Web gateway sessions for Free tier")
 	)
 	flag.Parse()
 
@@ -163,6 +168,9 @@ func main() {
 
 	if strings.TrimSpace(*publicHost) == "" && (!isLoopbackListenAddr(*listenAddr) || strings.TrimSpace(*trustedProxyCIDRs) != "") {
 		logger.Fatalf("FATAL: --public-host is required when listening on non-loopback address %q or behind trusted proxies", *listenAddr)
+	}
+	if strings.TrimSpace(*webListen) != "" && strings.TrimSpace(*webPublicHost) == "" {
+		logger.Fatalf("FATAL: --web-public-host is required when --web-listen is enabled")
 	}
 
 	var tokens []string
@@ -214,6 +222,7 @@ func main() {
 
 	srv := NewRelayServer(ServerConfig{
 		PublicHost:               strings.TrimSpace(*publicHost),
+		WebPublicHost:            strings.TrimSpace(*webPublicHost),
 		AllowAnonymous:           *allowAnonymous,
 		Tokens:                   tokens,
 		StaticVIPOwnerSub:        strings.TrimSpace(*staticVIPOwnerSub),
@@ -236,6 +245,8 @@ func main() {
 		MaxSessionsPerUser:       *maxSessionsPerUser,
 		MaxPendingPerNode:        *maxPendingPerNode,
 		MaxPendingPerIP:          *maxPendingPerIP,
+		MaxWebSessions:           *maxWebSessions,
+		PublicMaxWebSessions:     *publicMaxWebSessions,
 		PendingTimeout:           *pendingTimeout,
 		IdleTimeout:              *idleTimeout,
 		BindingTTL:               *bindingTTL,
@@ -298,6 +309,28 @@ func main() {
 			logger.Printf("admin dashboard listening on http://%s (private only)", adminLn.Addr().String())
 			if err := adminSrv.Serve(adminLn); err != nil && err != http.ErrServerClosed {
 				logger.Printf("[WARN] admin dashboard stopped: %v", err)
+			}
+		}()
+	}
+
+	var webSrv *http.Server
+	if addr := strings.TrimSpace(*webListen); addr != "" {
+		webRawLn, werr := net.Listen("tcp", addr)
+		if werr != nil {
+			logger.Fatalf("FATAL: listen web gateway %s: %v", addr, werr)
+		}
+		webLimLn := newLimitedListener(webRawLn, *maxWebTCPConns, *maxTCPPerIP, cidrs)
+		webSrv = &http.Server{
+			Handler:           srv.WebGateway(),
+			ReadHeaderTimeout: 5 * time.Second,
+			IdleTimeout:       60 * time.Second,
+			MaxHeaderBytes:    16 * 1024,
+		}
+		go func() {
+			logger.Printf("web gateway listening on http://%s (public_host=%q, max_tcp=%d, max_web_sessions=%d/%d)",
+				webRawLn.Addr().String(), strings.TrimSpace(*webPublicHost), *maxWebTCPConns, *publicMaxWebSessions, *maxWebSessions)
+			if err := webSrv.Serve(webLimLn); err != nil && err != http.ErrServerClosed {
+				logger.Printf("[WARN] web gateway stopped: %v", err)
 			}
 		}()
 	}
@@ -375,6 +408,15 @@ func main() {
 					ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 					defer cancel()
 					_ = adminSrv.Shutdown(ctx)
+				}()
+			}
+			if webSrv != nil {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					_ = webSrv.Shutdown(ctx)
 				}()
 			}
 			wg.Wait()
