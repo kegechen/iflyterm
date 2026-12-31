@@ -696,12 +696,36 @@ input[type="search"]::-webkit-search-decoration {
 .conv-title {
   flex: 1;
   min-width: 0;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  gap: 5px;
   font-size: 13.5px;
   font-weight: 600;
   color: var(--text-primary);
+}
+.conv-pin-icon {
+  flex-shrink: 0;
+  line-height: 1;
+}
+.conv-title-text {
+  flex: 1;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.conv-title .prov-icon {
+  margin-right: 0;
+  vertical-align: middle;
+}
+.conv-title .prov-sub-tag {
+  margin-right: 0;
+  flex-shrink: 0;
+}
+.conv-title-role {
+  flex-shrink: 1;
+  max-width: 88px;
 }
 .prov-tag { font-weight: 700; margin-right: 3px; }
 .prov-icon {
@@ -4693,6 +4717,7 @@ span.alias-pill:active { transform: none; }
   .role-header-btn { height: 20px; padding: 0 6px; font-size: 10.5px; max-width: 108px; }
   .role-header-btn.role-pill { height: 20px; padding: 0 6px; font-size: 10.5px; max-width: 110px; }
   .role-pill { max-width: 96px; }
+  .conv-title-role { max-width: 78px; }
   .alias-header-btn, .alias-header-btn.alias-pill { height: 20px; padding: 0 6px; font-size: 10.5px; max-width: 106px; }
   .header-short-code { display: none; }
   .alias-pill { max-width: 94px; }
@@ -4717,5 +4742,6 @@ span.alias-pill:active { transform: none; }
 @media (max-width: 400px) {
   .role-header-btn, .role-header-btn.role-pill { max-width: 88px; }
   .role-pill { max-width: 82px; }
+  .conv-title-role { max-width: 68px; }
   .role-badge-color-row { gap: 8px; }
 }

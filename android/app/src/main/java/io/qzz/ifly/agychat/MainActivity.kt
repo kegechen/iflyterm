@@ -6168,7 +6168,6 @@ class ConversationListAdapter(
             val hasChipRow = !isHistory && b.llCardChips.visibility == View.VISIBLE
             val hasTeam = !isHistory && (
                 b.tvTeamBadge.visibility == View.VISIBLE ||
-                    b.tvRoleBadge.visibility == View.VISIBLE ||
                     b.tvAliasBadge.visibility == View.VISIBLE
                 )
             val titleAvail = b.tvTitle.width
@@ -6276,22 +6275,37 @@ class ConversationListAdapter(
             }
         }
 
-        private fun formatTitleWithProvider(
+        private fun bindTitleHeader(
+            showProvider: Boolean,
             provider: String,
             rawTitle: String,
             conversationId: String = "",
             wtPid: Long = 0L,
             pinned: Boolean = false
-        ): CharSequence {
-            return UiFormatHelper.formatTitleWithProviderIcon(
-                context = b.root.context,
-                provider = provider,
-                rawTitle = rawTitle,
-                conversationId = conversationId,
-                wtPid = wtPid,
-                pinned = pinned,
-                iconDp = 15f
-            )
+        ) {
+            b.tvPinIcon.visibility = if (pinned) View.VISIBLE else View.GONE
+            if (showProvider) {
+                val key = UiFormatHelper.normalizeProviderKey(provider, conversationId, wtPid)
+                val iconRes = UiFormatHelper.providerIconRes(key, conversationId, wtPid)
+                if (iconRes != 0) {
+                    b.ivProviderIcon.setImageResource(iconRes)
+                    b.ivProviderIcon.visibility = View.VISIBLE
+                } else {
+                    b.ivProviderIcon.visibility = View.GONE
+                }
+                if (key == "agy-desktop") {
+                    b.tvProviderSubTag.setTextColor(
+                        Color.parseColor(if (ThemeHelper.isNightMode(b.root.context)) "#38BDF8" else "#0369A1")
+                    )
+                    b.tvProviderSubTag.visibility = View.VISIBLE
+                } else {
+                    b.tvProviderSubTag.visibility = View.GONE
+                }
+            } else {
+                b.ivProviderIcon.visibility = View.GONE
+                b.tvProviderSubTag.visibility = View.GONE
+            }
+            b.tvTitle.text = rawTitle
         }
 
         private fun buildHighlightedSnippet(hit: AgySearchHit, query: String): CharSequence {
@@ -6361,11 +6375,14 @@ class ConversationListAdapter(
             b.btnSwipeAction.setOnClickListener { onSwipeAction() }
 
             val baseTitle = tab.title.ifBlank { "终端会话 (PID ${tab.wtPid})" }
-            b.tvTitle.text = if (tab.hasAgy) {
-                formatTitleWithProvider(tab.provider, baseTitle, tab.conversationId, tab.wtPid, pinned = tab.pinned)
-            } else {
-                if (tab.pinned) "📌 $baseTitle" else baseTitle
-            }
+            bindTitleHeader(
+                showProvider = tab.hasAgy,
+                provider = tab.provider,
+                rawTitle = baseTitle,
+                conversationId = tab.conversationId,
+                wtPid = tab.wtPid,
+                pinned = tab.pinned
+            )
             if (row.searchHit != null && row.searchHit.snippet.isNotBlank()) {
                 b.tvPreview.text = buildHighlightedSnippet(row.searchHit, row.searchHighlightQuery)
             } else if (row.draftPreview.isNotEmpty()) {
@@ -6394,7 +6411,7 @@ class ConversationListAdapter(
                 b.tvAliasBadge.setOnClickListener(null)
             }
             val role = tab.role
-            if (role != null) {
+            if (tab.hasAgy && role != null) {
                 b.tvRoleBadge.visibility = View.VISIBLE
                 UiFormatHelper.applyRoleBadge(b.tvRoleBadge, role)
                 b.tvRoleBadge.setOnClickListener { onRoleClick() }
@@ -6545,7 +6562,14 @@ class ConversationListAdapter(
             b.btnSwipeAction.setOnClickListener { onSwipeAction() }
 
             val baseTitle = conv.title.ifBlank { conv.conversationId.substringAfter(':').take(8) }
-            b.tvTitle.text = formatTitleWithProvider(conv.provider, baseTitle, conv.conversationId, conv.boundPid, pinned = conv.pinned)
+            bindTitleHeader(
+                showProvider = true,
+                provider = conv.provider,
+                rawTitle = baseTitle,
+                conversationId = conv.conversationId,
+                wtPid = conv.boundPid,
+                pinned = conv.pinned
+            )
             boundActiveTasks = emptyList()
             boundActiveTimers = emptyList()
             b.llCardChips.visibility = View.GONE
