@@ -31,7 +31,7 @@ import (
 //go:embed assets/xterm/xterm.js.gz assets/xterm/xterm.css assets/xterm/addon-fit.js assets/xterm/addon-webgl.js.gz
 var xtermFS embed.FS
 
-//go:embed assets/web/index.html assets/web/theme.js assets/web/styles.css assets/web/api.js assets/web/markdown.js assets/web/store.js assets/web/components.js assets/web/inline_term.js assets/web/workbench.js assets/web/share.js assets/web/role_validation.js assets/web/app.js assets/web/icons/*.svg
+//go:embed assets/web/index.html assets/web/theme.js assets/web/styles.css assets/web/api.js assets/web/remote_web.js assets/web/markdown.js assets/web/sequence_diagram.js assets/web/agent_protocol.js assets/web/store.js assets/web/components.js assets/web/fed.js assets/web/inline_term.js assets/web/workbench.js assets/web/share.js assets/web/role_validation.js assets/web/app.js assets/web/icons/*.svg
 var webChatFS embed.FS
 
 const (
@@ -42,28 +42,45 @@ const (
 // webChatAssetTypes defines an explicit allowlist and fixed Content-Type for /assets/web/*
 // so ES Modules never break on Windows registries that map .js to text/plain under nosniff.
 var webChatAssetTypes = map[string]string{
-	"theme.js":          "application/javascript; charset=utf-8",
-	"styles.css":        "text/css; charset=utf-8",
-	"api.js":            "application/javascript; charset=utf-8",
-	"markdown.js":       "application/javascript; charset=utf-8",
-	"store.js":          "application/javascript; charset=utf-8",
-	"components.js":     "application/javascript; charset=utf-8",
-	"inline_term.js":    "application/javascript; charset=utf-8",
-	"workbench.js":      "application/javascript; charset=utf-8",
-	"share.js":           "application/javascript; charset=utf-8",
-	"role_validation.js": "application/javascript; charset=utf-8",
-	"app.js":             "application/javascript; charset=utf-8",
-	"icons/claude.svg":  "image/svg+xml; charset=utf-8",
-	"icons/codex.svg":   "image/svg+xml; charset=utf-8",
-	"icons/agy.svg":     "image/svg+xml; charset=utf-8",
-	"icons/astudio.svg": "image/svg+xml; charset=utf-8",
-	"icons/pi.svg":      "image/svg+xml; charset=utf-8",
+	"theme.js":            "application/javascript; charset=utf-8",
+	"styles.css":          "text/css; charset=utf-8",
+	"api.js":              "application/javascript; charset=utf-8",
+	"remote_web.js":       "application/javascript; charset=utf-8",
+	"markdown.js":         "application/javascript; charset=utf-8",
+	"sequence_diagram.js": "application/javascript; charset=utf-8",
+	"agent_protocol.js":   "application/javascript; charset=utf-8",
+	"store.js":            "application/javascript; charset=utf-8",
+	"components.js":       "application/javascript; charset=utf-8",
+	"fed.js":              "application/javascript; charset=utf-8",
+	"inline_term.js":      "application/javascript; charset=utf-8",
+	"workbench.js":        "application/javascript; charset=utf-8",
+	"share.js":            "application/javascript; charset=utf-8",
+	"role_validation.js":  "application/javascript; charset=utf-8",
+	"app.js":              "application/javascript; charset=utf-8",
+	"icons/claude.svg":    "image/svg+xml; charset=utf-8",
+	"icons/codex.svg":     "image/svg+xml; charset=utf-8",
+	"icons/agy.svg":       "image/svg+xml; charset=utf-8",
+	"icons/astudio.svg":   "image/svg+xml; charset=utf-8",
+	"icons/pi.svg":        "image/svg+xml; charset=utf-8",
 }
+
+const (
+	maxWebHTTPConns       = 512
+	webAuthFailWindow     = 60 * time.Second
+	webAuthFailSoftThresh = 10
+	webAuthFailHardThresh = 30
+	webAuthFailMaxEntries = 512
+)
+
+var (
+	webDaemonStartNano = time.Now().UnixNano()
+	lazyGzipCache      sync.Map // cacheKey (string) -> []byte
+)
 
 type preparedStaticAsset struct {
 	contentType string
 	raw         []byte
-	gz          []byte
+	gz          []byte // non-nil only when source asset was already embedded as .gz
 	etag        string
 }
 
@@ -82,7 +99,7 @@ func computeTruncatedWeakETag(raw []byte) string {
 
 func compressGzipBytes(raw []byte) []byte {
 	var buf bytes.Buffer
-	zw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	zw, err := gzip.NewWriterLevel(&buf, gzip.DefaultCompression)
 	if err != nil {
 		return nil
 	}
@@ -94,6 +111,31 @@ func compressGzipBytes(raw []byte) []byte {
 		return nil
 	}
 	return buf.Bytes()
+}
+
+func lazyGzipForAsset(asset preparedStaticAsset) []byte {
+	if len(asset.gz) > 0 {
+		return asset.gz
+	}
+	if len(asset.raw) == 0 {
+		return nil
+	}
+	key := asset.etag
+	if key != "" {
+		if cached, ok := lazyGzipCache.Load(key); ok {
+			if b, ok := cached.([]byte); ok && len(b) > 0 {
+				return b
+			}
+		}
+	}
+	gz := compressGzipBytes(asset.raw)
+	if len(gz) > 0 && key != "" {
+		actual, _ := lazyGzipCache.LoadOrStore(key, gz)
+		if b, ok := actual.([]byte); ok && len(b) > 0 {
+			return b
+		}
+	}
+	return gz
 }
 
 func decompressGzipBytes(gz []byte) ([]byte, error) {
@@ -113,10 +155,10 @@ func ensureWebChatAssetCache() map[string]preparedStaticAsset {
 			if err != nil {
 				continue
 			}
+			// Do NOT pre-compress at startup; gzip is lazily computed & cached on first gzip request.
 			m[name] = preparedStaticAsset{
 				contentType: ct,
 				raw:         raw,
-				gz:          compressGzipBytes(raw),
 				etag:        computeTruncatedWeakETag(raw),
 			}
 		}
@@ -153,7 +195,6 @@ func ensureXtermAssetCache() map[string]preparedStaticAsset {
 				}
 			} else {
 				raw = data
-				gz = compressGzipBytes(data)
 			}
 			m[sp.route] = preparedStaticAsset{
 				contentType: sp.contentType,
@@ -165,6 +206,138 @@ func ensureXtermAssetCache() map[string]preparedStaticAsset {
 		xtermAssets = m
 	})
 	return xtermAssets
+}
+
+// limitedListener caps active simultaneous TCP connections to protect the local HTTP server
+// against connection exhaustion without adding external dependencies.
+type limitedListener struct {
+	net.Listener
+	sem       chan struct{}
+	closeOnce sync.Once
+	done      chan struct{}
+}
+
+func newLimitedListener(ln net.Listener, maxConns int) net.Listener {
+	if ln == nil || maxConns <= 0 {
+		return ln
+	}
+	return &limitedListener{
+		Listener: ln,
+		sem:      make(chan struct{}, maxConns),
+		done:     make(chan struct{}),
+	}
+}
+
+func (l *limitedListener) Accept() (net.Conn, error) {
+	select {
+	case l.sem <- struct{}{}:
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		<-l.sem
+		return nil, err
+	}
+	return &limitedConn{Conn: conn, release: func() { <-l.sem }}, nil
+}
+
+func (l *limitedListener) Close() error {
+	l.closeOnce.Do(func() { close(l.done) })
+	return l.Listener.Close()
+}
+
+type limitedConn struct {
+	net.Conn
+	once    sync.Once
+	release func()
+}
+
+func (c *limitedConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.release)
+	return err
+}
+
+type authFailBucket struct {
+	fails     int
+	windowEnd time.Time
+}
+
+// webAuthFailLimiter applies lightweight per-IP backoff after repeated consecutive 401 failures
+// without affecting normal authenticated requests.
+type webAuthFailLimiter struct {
+	mu      sync.Mutex
+	buckets map[string]authFailBucket
+	nowFn   func() time.Time
+}
+
+func newWebAuthFailLimiter() *webAuthFailLimiter {
+	return &webAuthFailLimiter{
+		buckets: make(map[string]authFailBucket),
+		nowFn:   time.Now,
+	}
+}
+
+func clientIPKeyFromRequest(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err != nil {
+		host = strings.TrimSpace(r.RemoteAddr)
+	}
+	return strings.Trim(host, "[]")
+}
+
+func (l *webAuthFailLimiter) RecordSuccess(ip string) {
+	if l == nil || ip == "" {
+		return
+	}
+	l.mu.Lock()
+	delete(l.buckets, ip)
+	l.mu.Unlock()
+}
+
+// RecordFailure records a failed auth attempt for ip and returns (backoffDelay, hardBlocked).
+func (l *webAuthFailLimiter) RecordFailure(ip string) (time.Duration, bool) {
+	if l == nil || ip == "" {
+		return 0, false
+	}
+	now := l.nowFn()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.buckets) >= webAuthFailMaxEntries {
+		for k, b := range l.buckets {
+			if now.After(b.windowEnd) {
+				delete(l.buckets, k)
+			}
+		}
+		if len(l.buckets) >= webAuthFailMaxEntries {
+			for k := range l.buckets {
+				delete(l.buckets, k)
+				break
+			}
+		}
+	}
+	b := l.buckets[ip]
+	if now.After(b.windowEnd) {
+		b = authFailBucket{fails: 0, windowEnd: now.Add(webAuthFailWindow)}
+	}
+	b.fails++
+	b.windowEnd = now.Add(webAuthFailWindow)
+	l.buckets[ip] = b
+	if b.fails >= webAuthFailHardThresh {
+		return 0, true
+	}
+	if b.fails >= webAuthFailSoftThresh {
+		delay := time.Duration(b.fails-webAuthFailSoftThresh+1) * 150 * time.Millisecond
+		if delay > 1500*time.Millisecond {
+			delay = 1500 * time.Millisecond
+		}
+		return delay, false
+	}
+	return 0, false
 }
 
 func acceptsGzip(r *http.Request) bool {
@@ -241,9 +414,11 @@ func servePreparedStaticAsset(w http.ResponseWriter, r *http.Request, asset prep
 		return
 	}
 	payload := asset.raw
-	if acceptsGzip(r) && len(asset.gz) > 0 {
-		w.Header().Set("Content-Encoding", "gzip")
-		payload = asset.gz
+	if acceptsGzip(r) {
+		if gz := lazyGzipForAsset(asset); len(gz) > 0 {
+			w.Header().Set("Content-Encoding", "gzip")
+			payload = gz
+		}
 	}
 	w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
 	if r.Method == http.MethodHead {
@@ -879,6 +1054,7 @@ func resolveSpawnCwd(cwd string) string {
 }
 
 func newWebCheckAuth(token string, noAuth, allowLAN bool, allowedHosts map[string]bool, relayMgr *RelayManager) func(http.ResponseWriter, *http.Request) bool {
+	failLimiter := newWebAuthFailLimiter()
 	return func(w http.ResponseWriter, r *http.Request) bool {
 		if !isSafeFetchMetadata(r) {
 			http.Error(w, "Forbidden: unsafe cross-site or embedded fetch blocked", http.StatusForbidden)
@@ -933,8 +1109,10 @@ func newWebCheckAuth(token string, noAuth, allowLAN bool, allowedHosts map[strin
 			}
 			return true
 		}
+		clientIP := clientIPKeyFromRequest(r)
 		if q := r.URL.Query().Get("token"); q != "" {
 			if subtle.ConstantTimeCompare([]byte(q), []byte(token)) == 1 {
+				failLimiter.RecordSuccess(clientIP)
 				isSecure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 				http.SetCookie(w, &http.Cookie{
 					Name:     "wt_mirror_token",
@@ -955,12 +1133,27 @@ func newWebCheckAuth(token string, noAuth, allowLAN bool, allowedHosts map[strin
 		}
 		if c, err := r.Cookie("wt_mirror_token"); err == nil {
 			if subtle.ConstantTimeCompare([]byte(c.Value), []byte(token)) == 1 {
+				failLimiter.RecordSuccess(clientIP)
 				return true
 			}
 		}
 		if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
 			if subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(auth, "Bearer ")), []byte(token)) == 1 {
+				failLimiter.RecordSuccess(clientIP)
 				return true
+			}
+		}
+		if delay, hardBlocked := failLimiter.RecordFailure(clientIP); hardBlocked {
+			w.Header().Set("Retry-After", "5")
+			http.Error(w, "Too Many Requests: repeated authentication failures", http.StatusTooManyRequests)
+			return false
+		} else if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-timer.C:
+			case <-r.Context().Done():
+				timer.Stop()
+				return false
 			}
 		}
 		http.Error(w, "Unauthorized: append ?token=<web-token> to URL", http.StatusUnauthorized)
@@ -1314,6 +1507,7 @@ func runWebServer(args []string) (exitCode int) {
 		}
 		readOnly := r.URL.Query().Get("readonly") == "1"
 		noSnap := r.URL.Query().Get("nosnap") == "1"
+		lastSeq, _ := strconv.ParseUint(r.URL.Query().Get("last_seq"), 10, 64)
 		snapKB, _ := strconv.Atoi(r.URL.Query().Get("snap_kb"))
 		maxSnapBytes := 0
 		if snapKB > 0 {
@@ -1356,11 +1550,13 @@ func runWebServer(args []string) (exitCode int) {
 		defer bconn.Close()
 
 		authPayload, _ := json.Marshal(authRequest{
-			Token:        chosen.File.Token,
-			ReadOnly:     readOnly,
-			NoSnap:       noSnap,
-			MaxSnapBytes: maxSnapBytes,
-			Client:       "web",
+			Token:         chosen.File.Token,
+			ReadOnly:      readOnly,
+			NoSnap:        noSnap,
+			MaxSnapBytes:  maxSnapBytes,
+			LastSeq:       lastSeq,
+			ResyncCapable: true,
+			Client:        "web",
 		})
 		if err := writeFrame(bconn, msgAuth, authPayload); err != nil {
 			return
@@ -1567,6 +1763,24 @@ func runWebServer(args []string) (exitCode int) {
 					if err := writeSanitizedOut(p); err != nil {
 						return
 					}
+				} else if t == msgResync && len(p) >= 8 {
+					seq := binary.BigEndian.Uint64(p[:8])
+					vtRaw := p[8:]
+					if len(vtRaw) > 0 {
+						osc.Feed(vtRaw)
+						emitTitle()
+					}
+					clean := linkSan.Filter(vtRaw)
+					resyncMsg, merr := json.Marshal(map[string]any{
+						"type": "resync",
+						"seq":  seq,
+						"data": string(clean),
+					})
+					if merr == nil {
+						if err := ws.WriteFrame(wsOpText, resyncMsg); err != nil {
+							return
+						}
+					}
 				} else if t == msgRetryState && len(p) > 0 {
 					var st AutoRetryState
 					if json.Unmarshal(p, &st) == nil {
@@ -1703,7 +1917,7 @@ func runWebServer(args []string) (exitCode int) {
 			fmt.Fprintf(os.Stderr, "监听 %s 失败: %v\n", a, err)
 			continue
 		}
-		listeners = append(listeners, ln)
+		listeners = append(listeners, newLimitedListener(ln, maxWebHTTPConns))
 		boundAddrs = append(boundAddrs, a)
 	}
 	if len(listeners) == 0 {
@@ -1735,17 +1949,20 @@ func runWebServer(args []string) (exitCode int) {
 		}
 	}
 
-	// Write PID/URL info for status and seamless upgrade restart.
+	// Write PID/URL/identity info strictly AFTER net.Listen succeeds so updaters can verify
+	// role & proc_start_nano (anti-PID-reuse) and probe /api/health immediately.
 	myPID := os.Getpid()
 	webInfo := map[string]any{
-		"pid":       myPID,
-		"port":      port,
-		"addrs":     boundAddrs,
-		"token":     token,
-		"no_auth":   noAuth,
-		"allow_lan": allowLAN,
-		"args":      args,
-		"version":   currentVersion(),
+		"pid":             myPID,
+		"role":            "web-daemon",
+		"proc_start_nano": webDaemonStartNano,
+		"port":            port,
+		"addrs":           boundAddrs,
+		"token":           token,
+		"no_auth":         noAuth,
+		"allow_lan":       allowLAN,
+		"args":            args,
+		"version":         currentVersion(),
 	}
 	webJSONPath := filepath.Join(stateRootDir(), "web.json")
 	if b, err := json.MarshalIndent(webInfo, "", "  "); err == nil {
@@ -2076,6 +2293,15 @@ const webIndexHTML = `<!DOCTYPE html>
   body.embed-mode #btnChatMode,
   body.embed-mode #remoteWebPill,
   body.embed-mode #btnRemoteLogout { display: none !important; }
+  body.native-chrome .tabbar,
+  body.native-chrome .mobile-tabbar,
+  body.native-chrome .toolbar,
+  body.native-chrome .mobilebar { display: none !important; }
+  .toolbar .tb-svg {
+    width: 13px; height: 13px; vertical-align: -2px; margin-right: 3px;
+    fill: none; stroke: currentColor; stroke-width: 1.9;
+    stroke-linecap: round; stroke-linejoin: round;
+  }
 
   /* Remote Web Gateway toolbar pill, logout button & overlays */
   .remote-pill {
@@ -2349,15 +2575,71 @@ const webIndexHTML = `<!DOCTYPE html>
     pointer-events: none;
   }
 
-  /* Mobile Quick Bar (collapsible on desktop) */
+  /* Mobile Quick Bar (collapsible on desktop, 44dp swipeable sticky aux bar) */
   .mobilebar {
     display: flex; flex-direction: column; gap: 5px;
-    padding: 6px 8px; background: var(--tabbar-bg);
+    padding: 5px 8px calc(6px + env(safe-area-inset-bottom, 0px));
+    background: var(--tabbar-bg);
     border-top: 1px solid var(--border);
+    flex-shrink: 0;
   }
   .mobilebar.hidden { display: none; }
-  .keyrow { display: flex; gap: 5px; overflow-x: auto; }
-  .keyrow button { flex: 0 0 auto; padding: 5px 10px; font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px; }
+  .keyrow-wrap {
+    position: relative;
+    overflow: hidden;
+  }
+  .keyrow-wrap::before,
+  .keyrow-wrap::after {
+    content: "";
+    position: absolute;
+    top: 0; bottom: 0;
+    width: 16px;
+    pointer-events: none;
+    z-index: 2;
+  }
+  .keyrow-wrap::before {
+    left: 0;
+    background: linear-gradient(to right, var(--tabbar-bg), transparent);
+  }
+  .keyrow-wrap::after {
+    right: 0;
+    background: linear-gradient(to left, var(--tabbar-bg), transparent);
+  }
+  .keyrow {
+    display: flex; align-items: center; gap: 5px;
+    min-height: 44px;
+    padding: 2px 6px;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    scroll-snap-type: x proximity;
+  }
+  .keyrow::-webkit-scrollbar { height: 0; width: 0; }
+  .keyrow button {
+    flex: 0 0 auto;
+    min-height: 36px; min-width: 36px;
+    padding: 5px 11px;
+    border-radius: 7px;
+    font-family: "Cascadia Mono", Consolas, monospace;
+    font-size: 12px;
+    touch-action: manipulation;
+    scroll-snap-align: start;
+    transition: background 0.12s, border-color 0.12s, color 0.12s;
+  }
+  body.mobile-mode .keyrow button {
+    min-height: 44px; min-width: 44px;
+  }
+  .keyrow button.mod-once {
+    background: rgba(56, 189, 248, 0.22);
+    border-color: #38bdf8;
+    color: #e0f2fe;
+  }
+  .keyrow button.mod-locked {
+    background: #0284c7;
+    border-color: #38bdf8;
+    color: #ffffff;
+    box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.55);
+  }
   .imerow { display: flex; gap: 6px; }
   .imerow input { flex: 1; min-width: 0; padding: 5px 8px; }
 </style>
@@ -2372,7 +2654,7 @@ const webIndexHTML = `<!DOCTYPE html>
     <button id="btnMobileCloseTab" class="close-btn" title="关闭当前标签">×</button>
   </div>
   <div class="toolbar">
-    <button id="btnChatMode" title="切换到对话模式">💬 对话</button>
+    <button id="btnChatMode" title="切换到对话模式"><svg class="tb-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>对话</button>
     <span class="meta" id="metaInfo">加载会话中...</span>
     <span class="spacer"></span>
     <span id="remoteWebPill" class="remote-pill hidden" title="中转网页模式"></span>
@@ -2380,10 +2662,11 @@ const webIndexHTML = `<!DOCTYPE html>
     <span id="status">未连接</span>
     <button id="btnRefresh" title="刷新标签列表">刷新</button>
     <button id="btnRO" title="切换只读/交互">交互中</button>
-    <button id="btnOpenDesktop" class="hidden" title="在电脑桌面终端（Windows Terminal）打开新标签并实时附着查看此后台会话（关闭标签不中断后台会话）">🖥 桌面显示</button>
+    <button id="btnOpenDesktop" class="hidden" title="在电脑桌面终端（Windows Terminal）打开新标签并实时附着查看此后台会话（关闭标签不中断后台会话）"><svg class="tb-svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>桌面显示</button>
     <button id="btnFitMode" title="默认锁定电脑原始宽度防止电脑端布局错乱，点击可切换适配本屏">电脑宽</button>
     <button id="btnFontDec" title="缩小字号">A-</button>
     <button id="btnFontInc" title="放大字号">A+</button>
+    <button id="btnRefit" title="重绘并重新适配当前终端画面">重绘</button>
     <button id="btnToggleKeys" title="显示/隐藏底部快捷按键条">键盘条</button>
   </div>
   <div id="retryBanner" class="retry-banner hidden">
@@ -2398,18 +2681,26 @@ const webIndexHTML = `<!DOCTYPE html>
     </button>
   </div>
   <div class="mobilebar" id="mobilebar">
-    <div class="keyrow">
-      <button data-seq="&#x1b;">Esc</button>
-      <button data-seq="&#x09;">Tab</button>
-      <button data-seq="&#x03;">Ctrl+C</button>
-      <button data-seq="&#x1b;m">Alt+M</button>
-      <button data-seq="&#x04;">Ctrl+D</button>
-      <button data-seq="&#x0c;">Ctrl+L</button>
-      <button data-seq="&#x1b;[A">↑</button>
-      <button data-seq="&#x1b;[B">↓</button>
-      <button data-seq="&#x1b;[D">←</button>
-      <button data-seq="&#x1b;[C">→</button>
-      <button data-seq="&#x0d;">Enter</button>
+    <div class="keyrow-wrap">
+      <div class="keyrow" id="auxKeyRow" role="toolbar" aria-label="终端快捷按键">
+        <button type="button" data-mod="ctrl" title="单击组合下一键自动释放，双击锁定">Ctrl</button>
+        <button type="button" data-mod="alt" title="单击组合下一键自动释放，双击锁定">Alt</button>
+        <button type="button" data-seq="&#x1b;">Esc</button>
+        <button type="button" data-seq="&#x09;">Tab</button>
+        <button type="button" data-seq="&#x1b;[A" aria-label="上">↑</button>
+        <button type="button" data-seq="&#x1b;[B" aria-label="下">↓</button>
+        <button type="button" data-seq="&#x1b;[D" aria-label="左">←</button>
+        <button type="button" data-seq="&#x1b;[C" aria-label="右">→</button>
+        <button type="button" data-seq="&#x1b;[5~">PgUp</button>
+        <button type="button" data-seq="&#x1b;[6~">PgDn</button>
+        <button type="button" data-seq="&#x1b;[H">Home</button>
+        <button type="button" data-seq="&#x1b;[F">End</button>
+        <button type="button" data-action="paste" title="粘贴剪贴板内容到终端">粘贴</button>
+        <button type="button" data-seq="/">/</button>
+        <button type="button" data-seq="-">-</button>
+        <button type="button" data-seq="|">|</button>
+        <button type="button" data-seq="&#x0d;">Enter</button>
+      </div>
     </div>
     <div class="imerow">
       <input id="imeInput" type="text" placeholder="手机中文/长指令输入，回车发送..." autocomplete="off">
@@ -2726,8 +3017,12 @@ if (btnRemoteConfirmOk) {
 const urlParams = new URLSearchParams(location.search);
 const initialPidParam = urlParams.get('pid') || '';
 const isEmbedded = urlParams.get('embed') === '1';
+const isNativeChrome = urlParams.get('native_chrome') === '1';
 if (isEmbedded) {
   document.body.classList.add('embed-mode');
+}
+if (isNativeChrome) {
+  document.body.classList.add('native-chrome');
 }
 if (btnChatMode) {
   btnChatMode.onclick = () => {
@@ -2737,12 +3032,12 @@ if (btnChatMode) {
     location.href = pid ? ('/?pid=' + encodeURIComponent(String(pid))) : '/';
   };
 }
-const isMobile = isEmbedded || window.innerWidth < 720;
+const isMobile = isEmbedded || isNativeChrome || window.innerWidth < 720;
 function syncMobileLayoutClass() {
-  document.body.classList.toggle('mobile-mode', isEmbedded || window.innerWidth < 720);
+  document.body.classList.toggle('mobile-mode', isEmbedded || isNativeChrome || window.innerWidth < 720);
 }
 syncMobileLayoutClass();
-if (!isMobile) {
+if (!isMobile || isNativeChrome) {
   mobilebar.classList.add('hidden');
 } else {
   btnToggleKeys.classList.add('active');
@@ -2750,7 +3045,119 @@ if (!isMobile) {
 
 const termWrap = document.getElementById('termWrap');
 
-let fontSize = isEmbedded ? 11 : (isMobile ? 12 : 14);
+const LS_TERM_FONT_SIZE = 'ifly_term_font_size_v1';
+function loadPersistedFontSize() {
+  try {
+    const raw = Number(localStorage.getItem(LS_TERM_FONT_SIZE));
+    if (Number.isFinite(raw) && raw >= 7 && raw <= 24) return Math.round(raw);
+  } catch {}
+  return isEmbedded ? 11 : (isMobile ? 12 : 14);
+}
+let fontSize = loadPersistedFontSize();
+function setTermFontSize(nextPx, { persist = true, debounceMs = 0 } = {}) {
+  const clamped = Math.max(7, Math.min(24, Math.round(Number(nextPx) || fontSize)));
+  if (clamped === fontSize) return fontSize;
+  fontSize = clamped;
+  if (persist) {
+    try { localStorage.setItem(LS_TERM_FONT_SIZE, String(fontSize)); } catch {}
+  }
+  for (const p of tabPanes.values()) {
+    p.term.options.fontSize = fontSize;
+  }
+  if (debounceMs > 0) {
+    applyResize(false, 1500, debounceMs);
+  } else {
+    applyResize(false);
+  }
+  return fontSize;
+}
+function refitActivePane() {
+  const p = activePane();
+  if (!p) return false;
+  try {
+    // Clear any stuck DEC 2026 synchronized-output state locally before full canvas refresh.
+    p.term.write('\x1b[?2026l\x1b[0m');
+  } catch {}
+  applyResize(true, 1500, 0);
+  try { p.term.refresh(0, Math.max(0, p.term.rows - 1)); } catch {}
+  return true;
+}
+window.__iflyTermSetFontSize = px => setTermFontSize(px, { persist: true, debounceMs: 0 });
+window.__iflyTermRefit = () => refitActivePane();
+
+// Sticky Ctrl/Alt modifier state: 0=off, 1=once (auto-release), 2=locked
+const stickyMods = { ctrl: 0, alt: 0 };
+const stickyLastTap = { ctrl: 0, alt: 0 };
+function normalizeStickyLevel(v) {
+  if (v === true) return 1;
+  if (!v) return 0;
+  const n = Math.trunc(Number(v));
+  return n >= 2 ? 2 : (n === 1 ? 1 : 0);
+}
+function syncStickyModButtons() {
+  document.querySelectorAll('.keyrow button[data-mod]').forEach(btn => {
+    const mod = btn.dataset.mod;
+    const st = stickyMods[mod] || 0;
+    btn.classList.toggle('mod-once', st === 1);
+    btn.classList.toggle('mod-locked', st === 2);
+    btn.setAttribute('aria-pressed', st > 0 ? 'true' : 'false');
+  });
+}
+window.__iflyTermSetStickyMods = function(ctrl, alt) {
+  stickyMods.ctrl = normalizeStickyLevel(ctrl);
+  stickyMods.alt = normalizeStickyLevel(alt);
+  syncStickyModButtons();
+};
+function clearOneShotStickyMods() {
+  let changed = false;
+  if (stickyMods.ctrl === 1) { stickyMods.ctrl = 0; changed = true; }
+  if (stickyMods.alt === 1) { stickyMods.alt = 0; changed = true; }
+  if (changed) {
+    syncStickyModButtons();
+    try { window.AndroidTermBridge && window.AndroidTermBridge.onStickyConsumed && window.AndroidTermBridge.onStickyConsumed(); } catch(_) {}
+  }
+}
+function applyStickyModifiers(str) {
+  const ctrlOn = stickyMods.ctrl > 0;
+  const altOn = stickyMods.alt > 0;
+  if (!ctrlOn && !altOn) return str;
+  let out = String(str || '');
+  if (!out) return out;
+  // CSI cursor / nav keys (e.g. \x1b[A, \x1b[5~, \x1b[H)
+  const modCode = 1 + (altOn ? 2 : 0) + (ctrlOn ? 4 : 0);
+  if (/^\x1b\[([ABCDHF])$/.test(out)) {
+    out = '\x1b[1;' + modCode + out.slice(2);
+  } else if (/^\x1b\[(\d+)~$/.test(out)) {
+    out = out.slice(0, -1) + ';' + modCode + '~';
+  } else if (out.length === 1) {
+    let ch = out;
+    if (ctrlOn) {
+      const code = ch.charCodeAt(0);
+      if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122)) {
+        ch = String.fromCharCode(code & 0x1f);
+      } else if (ch === '@' || ch === ' ') {
+        ch = '\x00';
+      } else if (ch === '[') {
+        ch = '\x1b';
+      } else if (ch === '\\') {
+        ch = '\x1c';
+      } else if (ch === ']') {
+        ch = '\x1d';
+      } else if (ch === '^') {
+        ch = '\x1e';
+      } else if (ch === '_') {
+        ch = '\x1f';
+      } else if (ch === '?') {
+        ch = '\x7f';
+      }
+    }
+    out = altOn ? ('\x1b' + ch) : ch;
+  } else if (altOn && !out.startsWith('\x1b')) {
+    out = '\x1b' + out;
+  }
+  clearOneShotStickyMods();
+  return out;
+}
 const termTheme = {
   background: '#0c0c0c',
   foreground: '#e6edf3',
@@ -2886,7 +3293,18 @@ function updateRetryBanner() {
   }
   btnRetryCancel.style.display = '';
   if (btnRetryDisable) btnRetryDisable.style.display = '';
+  const pActive = activePane();
   if (!st || !st.status || st.status === 'idle') {
+    if (pActive && pActive.reconnectAttempt > 0 && (!pActive.ws || pActive.ws.readyState !== WebSocket.OPEN)) {
+      retryBanner.className = 'retry-banner retrying';
+      retryText.textContent = '终端连接已断开，正在自动重连（第 ' + pActive.reconnectAttempt + ' 次）...';
+      btnRetryNow.style.display = '';
+      btnRetryNow.textContent = '立即重连';
+      btnRetryCancel.style.display = 'none';
+      if (btnRetryDisable) btnRetryDisable.style.display = 'none';
+      if (wasHidden) scheduleResize();
+      return;
+    }
     retryBanner.className = 'retry-banner hidden';
     if (!wasHidden) scheduleResize();
     return;
@@ -2895,7 +3313,7 @@ function updateRetryBanner() {
   const att = st.attempt || 1;
   if (st.status === 'counting') {
     retryBanner.className = 'retry-banner counting';
-    retryText.textContent = '⏳ 检测到 agy 请求失败，将在 ' + (st.remaining_sec || 0) + 's 后自动重试（第 ' + att + '/' + maxA + ' 次，按键可取消）';
+    retryText.textContent = '检测到 agy 请求失败，将在 ' + (st.remaining_sec || 0) + 's 后自动重试（第 ' + att + '/' + maxA + ' 次，按键可取消）';
     btnRetryNow.style.display = '';
     btnRetryNow.textContent = '立即重试';
     btnRetryCancel.textContent = '取消';
@@ -2906,7 +3324,7 @@ function updateRetryBanner() {
     btnRetryCancel.textContent = '隐藏';
   } else if (st.status === 'exhausted') {
     retryBanner.className = 'retry-banner exhausted';
-    retryText.textContent = '⚠ agy 请求连续失败，自动重试 ' + att + '/' + maxA + ' 次仍未恢复，已停止自动重试';
+    retryText.textContent = 'agy 请求连续失败，自动重试 ' + att + '/' + maxA + ' 次仍未恢复，已停止自动重试';
     btnRetryNow.style.display = '';
     btnRetryNow.textContent = '手动再试';
     btnRetryCancel.textContent = '关闭';
@@ -3019,6 +3437,8 @@ function getOrCreatePane(pid) {
     hostCols: (initSess && initSess.cols > 0) ? initSess.cols : 0,
     hostRows: (initSess && initSess.rows > 0) ? initSess.rows : 0,
     fitLocalWidth: null, // null=auto (false for desktop tabs to protect PC layout, true for headless)
+    userFitPref: null, // preserves explicit user choice (true/false) across reconnects
+    lastSeq: 0, // tracks latest protocol sequence number for lossless reconnect / resync
     followBottom: true,
     isResizing: false,
     isAutoScrolling: false,
@@ -3831,8 +4251,11 @@ function getOrCreatePane(pid) {
   // injects duplicate replies into the local PTY stdin alongside the host terminal.
   const termAutoReplyRe = /\x1b\[\??[0-9;]*\$y|\x1b\[[?>=][0-9;]*c|\x1b\[\??[0-9]+;[0-9]+R|\x1b\[\?[0-9]+u|\x1bP[^\x1b]*\x1b\\|\x1b\](?:4;\d+|1[0-9]);rgb:[^\x07\x1b]*(?:\x07|\x1b\\)/g;
   term.onData(data => {
-    const cleaned = data.indexOf('\x1b') >= 0 ? data.replace(termAutoReplyRe, '') : data;
+    let cleaned = data.indexOf('\x1b') >= 0 ? data.replace(termAutoReplyRe, '') : data;
     if (!cleaned) return;
+    if (stickyMods.ctrl > 0 || stickyMods.alt > 0) {
+      cleaned = applyStickyModifiers(cleaned);
+    }
     pane.followBottom = true;
     scrollPaneToBottom();
     if (String(currentPid) === pid) {
@@ -3873,6 +4296,49 @@ function disposePane(pid) {
   try { p.term.dispose(); } catch {}
   p.el.remove();
 }
+
+// Two-finger pinch-to-zoom font size on terminal stage (debounced fit)
+let pinchState = null;
+function touchPairDist(t1, t2) {
+  const dx = t1.clientX - t2.clientX;
+  const dy = t1.clientY - t2.clientY;
+  return Math.hypot(dx, dy);
+}
+termWrap.addEventListener('touchstart', e => {
+  if (e.touches && e.touches.length === 2) {
+    const d = touchPairDist(e.touches[0], e.touches[1]);
+    if (d > 12) {
+      pinchState = { startDist: d, startFontSize: fontSize, moved: false };
+    }
+  } else {
+    pinchState = null;
+  }
+}, { capture: true, passive: true });
+termWrap.addEventListener('touchmove', e => {
+  if (!pinchState || !e.touches || e.touches.length !== 2) return;
+  const d = touchPairDist(e.touches[0], e.touches[1]);
+  if (d <= 0) return;
+  const ratio = d / pinchState.startDist;
+  const nextPx = Math.max(7, Math.min(24, Math.round(pinchState.startFontSize * ratio)));
+  pinchState.moved = true;
+  e.preventDefault();
+  if (nextPx !== fontSize) {
+    setTermFontSize(nextPx, { persist: false, debounceMs: 120 });
+  }
+}, { capture: true, passive: false });
+function finishPinchZoom() {
+  if (!pinchState) return;
+  const wasMoved = pinchState.moved;
+  pinchState = null;
+  if (wasMoved) {
+    try { localStorage.setItem(LS_TERM_FONT_SIZE, String(fontSize)); } catch {}
+    applyResize(true, 1500, 0);
+  }
+}
+termWrap.addEventListener('touchend', e => {
+  if (!e.touches || e.touches.length < 2) finishPinchZoom();
+}, { capture: true, passive: true });
+termWrap.addEventListener('touchcancel', finishPinchZoom, { capture: true, passive: true });
 
 // Click/tap anywhere in terminal container restores focus unless user selected text or dragged to scroll.
 let termPointerDownPos = null;
@@ -4001,7 +4467,7 @@ function renderTabs() {
         const opt = document.createElement('option');
         opt.value = String(s.pid);
         const rst = retryStates[String(s.pid)];
-        const prefix = (rst && rst.status === 'counting') ? '⏳ ' : (rst && rst.status === 'exhausted') ? '⚠ ' : '● ';
+        const prefix = (rst && rst.status === 'counting') ? '[等待] ' : (rst && rst.status === 'exhausted') ? '[!] ' : '● ';
         opt.textContent = prefix + displayTitle(s) + ' (#' + s.pid + ')';
         if (String(s.pid) === String(currentPid)) opt.selected = true;
         mobileTabSelect.appendChild(opt);
@@ -4281,11 +4747,20 @@ function switchTab(pid) {
 function scheduleReconnect(pane) {
   if (pane.reconnectTimer) { clearTimeout(pane.reconnectTimer); pane.reconnectTimer = null; }
   if (remoteExpired || !tabPanes.has(pane.pid)) return;
-  const delay = Math.min(1000 * Math.pow(2, pane.reconnectAttempt), 5000);
+  if (document.hidden) {
+    setPaneStatus(pane, '已暂停（切回标签自动重连）', 'warn');
+    return;
+  }
+  const delay = Math.min(1000 * Math.pow(2, pane.reconnectAttempt), 15000);
   pane.reconnectAttempt++;
   setPaneStatus(pane, '重连中...', 'warn');
+  if (String(currentPid) === pane.pid) updateRetryBanner();
   pane.reconnectTimer = setTimeout(() => {
     pane.reconnectTimer = null;
+    if (document.hidden) {
+      setPaneStatus(pane, '已暂停（切回标签自动重连）', 'warn');
+      return;
+    }
     if (!remoteExpired && tabPanes.has(pane.pid) && (!pane.ws || pane.ws.readyState === WebSocket.CLOSED)) {
       connectPane(pane, pane.hasLoaded);
     }
@@ -4303,16 +4778,19 @@ function connectPane(pane, keepScrollback = false) {
   pane.infoReceived = false;
   if (pane.ptyResizeTimer) { clearTimeout(pane.ptyResizeTimer); pane.ptyResizeTimer = null; }
   if (pane.fitLocalWidth !== null && !pane.hostHeadless) {
-    // Reconnecting a desktop tab always returns to host-locked mode so we never re-shrink
-    // a PC terminal that was reclaimed while disconnected.
-    pane.fitLocalWidth = false;
+    // Preserve user's explicit fit-width choice across reconnects; default to host-locked when unset.
+    pane.fitLocalWidth = pane.userFitPref !== null ? pane.userFitPref : false;
     pane.lastCols = 0;
     pane.lastRows = 0;
   }
-  if (!keepScrollback) {
+  const useDeltaSeq = keepScrollback && pane.lastSeq > 0;
+  if (!useDeltaSeq) {
     if (pane.stopTouchMomentum) pane.stopTouchMomentum(false);
     pane.term.reset();
-    pane.reconnectAttempt = 0;
+    if (!keepScrollback) {
+      pane.reconnectAttempt = 0;
+      pane.lastSeq = 0;
+    }
     pane.followBottom = true;
     pane.stickBottomUntil = Date.now() + 900;
     pane.lastCols = 0;
@@ -4320,7 +4798,9 @@ function connectPane(pane, keepScrollback = false) {
   }
   setPaneStatus(pane, keepScrollback ? '重连中...' : '连接中...', 'warn');
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const snapParam = keepScrollback ? '&nosnap=1' : ('&snap_kb=' + (isMobile ? '256' : '1536'));
+  const snapParam = useDeltaSeq
+    ? ('&last_seq=' + encodeURIComponent(String(pane.lastSeq)))
+    : ('&snap_kb=' + (isMobile ? '256' : (keepScrollback ? '512' : '1536')));
   const url = proto + '//' + location.host + '/ws?pid=' + encodeURIComponent(pane.pid)
     + '&readonly=' + (readOnly ? '1' : '0')
     + snapParam;
@@ -4336,6 +4816,7 @@ function connectPane(pane, keepScrollback = false) {
     if (remoteOffline503) setRemoteOffline503(false);
     setPaneStatus(pane, readOnly ? '● 只读中' : '● 已连接', readOnly ? 'warn' : 'ok');
     if (String(currentPid) === pane.pid) {
+      updateRetryBanner();
       // Wait for initial 'info' frame before deciding whether to send PTY resize so desktop tabs
       // are never shrunk before we know hostHeadless/hostCols/hostRows.
       if (pane.infoReceived) {
@@ -4353,14 +4834,21 @@ function connectPane(pane, keepScrollback = false) {
     } else if (typeof ev.data === 'string') {
       try {
         const msg = JSON.parse(ev.data);
+        if (typeof msg.seq === 'number' && msg.seq > pane.lastSeq) {
+          pane.lastSeq = msg.seq;
+        }
         if (msg.type === 'info' && msg.data) {
           altMouseCapableByPid[String(msg.data.pid)] = !!msg.data.alt_mouse_capable;
           pane.infoReceived = true;
           pane.hostHeadless = !!msg.data.headless;
           if (msg.data.cols > 0) pane.hostCols = msg.data.cols;
           if (msg.data.rows > 0) pane.hostRows = msg.data.rows;
+          const infoSeq = Number(msg.data.current_seq || msg.data.last_seq || msg.data.seq || 0);
+          if (Number.isFinite(infoSeq) && infoSeq > pane.lastSeq) pane.lastSeq = infoSeq;
           if (pane.fitLocalWidth === null) {
-            pane.fitLocalWidth = pane.hostHeadless;
+            pane.fitLocalWidth = pane.hostHeadless ? true : (pane.userFitPref !== null ? pane.userFitPref : false);
+          } else if (!pane.hostHeadless && pane.userFitPref !== null) {
+            pane.fitLocalWidth = pane.userFitPref;
           }
           if (String(currentPid) === pane.pid) {
             applyResize(!isHostWidthLocked(pane));
@@ -4379,6 +4867,18 @@ function connectPane(pane, keepScrollback = false) {
           }
           if (msg.data.auto_retry) {
             applyRetryState(msg.data.pid, msg.data.auto_retry);
+          }
+        } else if (msg.type === 'resync') {
+          const rSeq = Number(msg.seq || msg.last_seq || 0);
+          if (Number.isFinite(rSeq) && rSeq > 0) pane.lastSeq = rSeq;
+          pane.term.reset();
+          pane.term.write('\x1b[?2026l\x1b[0m');
+          if (typeof msg.data === 'string' && msg.data) {
+            pane.term.write(msg.data);
+          }
+        } else if (msg.type === 'seq') {
+          if (typeof msg.last_seq === 'number' && msg.last_seq > pane.lastSeq) {
+            pane.lastSeq = msg.last_seq;
           }
         } else if (msg.type === 'size' && msg.cols > 0 && msg.rows > 0) {
           pane.hostCols = msg.cols;
@@ -4631,6 +5131,10 @@ btnRetryNow.onclick = () => {
   }
   const p = activePane();
   if (!p) return;
+  if ((!retryStates[p.pid] || retryStates[p.pid].status === 'idle') && (!p.ws || p.ws.readyState !== WebSocket.OPEN)) {
+    connectPane(p, p.hasLoaded);
+    return;
+  }
   if (readOnly) {
     setPaneStatus(p, '只读中（点「只读中」恢复输入）', 'warn');
     return;
@@ -4811,6 +5315,7 @@ btnFitMode.onclick = () => {
     return;
   }
   p.fitLocalWidth = nextFitLocal;
+  p.userFitPref = nextFitLocal;
   if (!nextFitLocal) {
     p.lastCols = 0;
     p.lastRows = 0;
@@ -4826,18 +5331,22 @@ btnFitMode.onclick = () => {
 };
 document.getElementById('btnFontDec').onclick = e => {
   e.currentTarget.blur();
-  fontSize = Math.max(7, fontSize - 1);
-  for (const p of tabPanes.values()) p.term.options.fontSize = fontSize;
-  applyResize();
+  setTermFontSize(fontSize - 1, { persist: true, debounceMs: 0 });
   if (!isMobile) focusActiveTerm();
 };
 document.getElementById('btnFontInc').onclick = e => {
   e.currentTarget.blur();
-  fontSize = Math.min(24, fontSize + 1);
-  for (const p of tabPanes.values()) p.term.options.fontSize = fontSize;
-  applyResize();
+  setTermFontSize(fontSize + 1, { persist: true, debounceMs: 0 });
   if (!isMobile) focusActiveTerm();
 };
+const btnRefit = document.getElementById('btnRefit');
+if (btnRefit) {
+  btnRefit.onclick = e => {
+    e.currentTarget.blur();
+    refitActivePane();
+    if (!isMobile) focusActiveTerm();
+  };
+}
 btnToggleKeys.onclick = () => {
   btnToggleKeys.blur();
   const hidden = mobilebar.classList.toggle('hidden');
@@ -4847,7 +5356,48 @@ btnToggleKeys.onclick = () => {
 };
 
 document.querySelectorAll('.keyrow button').forEach(btn => {
-  btn.onclick = () => { btn.blur(); sendBytes(enc.encode(btn.dataset.seq)); focusActiveTerm(); };
+  btn.onclick = async () => {
+    btn.blur();
+    const mod = btn.dataset.mod;
+    if (mod === 'ctrl' || mod === 'alt') {
+      const now = Date.now();
+      const prev = stickyMods[mod] || 0;
+      if (prev === 0) {
+        stickyMods[mod] = 1;
+      } else if (prev === 1) {
+        stickyMods[mod] = (now - (stickyLastTap[mod] || 0) <= 450) ? 2 : 0;
+      } else {
+        stickyMods[mod] = 0;
+      }
+      stickyLastTap[mod] = now;
+      syncStickyModButtons();
+      focusActiveTerm();
+      return;
+    }
+    if (btn.dataset.action === 'paste') {
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+          const clip = await navigator.clipboard.readText();
+          if (clip) {
+            sendBytes(enc.encode(clip));
+            focusActiveTerm();
+            return;
+          }
+        }
+      } catch {}
+      if (imeInput) {
+        imeInput.focus();
+        setStatus('请长按下方输入框粘贴发送', 'warn');
+      }
+      return;
+    }
+    const seq = btn.dataset.seq;
+    if (seq !== undefined) {
+      const out = applyStickyModifiers(seq);
+      sendBytes(enc.encode(out));
+      focusActiveTerm();
+    }
+  };
 });
 document.getElementById('btnSendText').onclick = e => {
   e.currentTarget.blur();

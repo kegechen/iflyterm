@@ -1,0 +1,175 @@
+package main
+
+import (
+	"compress/gzip"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestWebChatAllJSAssetsEmbedded(t *testing.T) {
+	entries, err := os.ReadDir(filepath.Join("assets", "web"))
+	if err != nil {
+		t.Fatalf("read assets/web dir: %v", err)
+	}
+	cache := ensureWebChatAssetCache()
+	jsCount := 0
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if !strings.HasSuffix(name, ".js") || strings.Contains(name, ".test.") {
+			continue
+		}
+		jsCount++
+		if ct, ok := webChatAssetTypes[name]; !ok || !strings.Contains(ct, "javascript") {
+			t.Errorf("assets/web/%s missing or invalid in webChatAssetTypes (got %q, ok=%v)", name, ct, ok)
+		}
+		asset, ok := cache[name]
+		if !ok {
+			t.Errorf("assets/web/%s missing from embedded webChatAssets cache (check //go:embed in server/web.go)", name)
+			continue
+		}
+		if len(asset.raw) == 0 {
+			t.Errorf("assets/web/%s embedded with empty content", name)
+		}
+		if asset.etag == "" {
+			t.Errorf("assets/web/%s missing ETag", name)
+		}
+		// Ensure startup did NOT eagerly pre-compress Web Chat JS assets.
+		if len(asset.gz) != 0 {
+			t.Errorf("assets/web/%s should use lazy gzip caching instead of eager pre-compression", name)
+		}
+	}
+	if jsCount < 14 {
+		t.Fatalf("expected at least 14 JS assets in assets/web, got %d", jsCount)
+	}
+}
+
+func TestLazyGzipAssetServing(t *testing.T) {
+	asset, ok := ensureWebChatAssetCache()["app.js"]
+	if !ok {
+		t.Fatal("app.js missing from webChatAssets")
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/assets/web/app.js", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	servePreparedStaticAsset(rec, req, asset, "no-cache")
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	if rec.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected Content-Encoding: gzip, got %q", rec.Header().Get("Content-Encoding"))
+	}
+	zr, err := gzip.NewReader(rec.Body)
+	if err != nil {
+		t.Fatalf("gzip.NewReader failed: %v", err)
+	}
+	defer zr.Close()
+	decoded, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatalf("read gunzip body: %v", err)
+	}
+	if string(decoded) != string(asset.raw) {
+		t.Fatalf("gunzipped content mismatch: got %d bytes, want %d bytes", len(decoded), len(asset.raw))
+	}
+	if _, cached := lazyGzipCache.Load(asset.etag); !cached {
+		t.Fatal("expected lazy gzip output cached in lazyGzipCache")
+	}
+}
+
+func TestLimitedListenerEnforcesCap(t *testing.T) {
+	base, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	ln := newLimitedListener(base, 2)
+	defer ln.Close()
+
+	acceptCh := make(chan net.Conn, 4)
+	go func() {
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			acceptCh <- c
+		}
+	}()
+
+	c1, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatalf("dial 1: %v", err)
+	}
+	defer c1.Close()
+	s1 := <-acceptCh
+
+	c2, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatalf("dial 2: %v", err)
+	}
+	defer c2.Close()
+	s2 := <-acceptCh
+
+	c3, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatalf("dial 3: %v", err)
+	}
+	defer c3.Close()
+
+	select {
+	case s3 := <-acceptCh:
+		s3.Close()
+		t.Fatal("expected 3rd connection to wait while cap=2 is full")
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	_ = s1.Close()
+	select {
+	case s3 := <-acceptCh:
+		_ = s3.Close()
+	case <-time.After(time.Second):
+		t.Fatal("expected 3rd connection to be accepted after closing 1st server conn")
+	}
+	_ = s2.Close()
+}
+
+func TestWebAuthFailLimiterBackoff(t *testing.T) {
+	now := time.Now()
+	lim := newWebAuthFailLimiter()
+	lim.nowFn = func() time.Time { return now }
+
+	for i := 1; i < webAuthFailSoftThresh; i++ {
+		delay, blocked := lim.RecordFailure("100.64.0.9")
+		if delay != 0 || blocked {
+			t.Fatalf("attempt %d should have zero delay & not blocked, got delay=%v blocked=%v", i, delay, blocked)
+		}
+	}
+	delay, blocked := lim.RecordFailure("100.64.0.9")
+	if delay <= 0 || blocked {
+		t.Fatalf("attempt %d should apply soft backoff, got delay=%v blocked=%v", webAuthFailSoftThresh, delay, blocked)
+	}
+	// Success clears counter immediately.
+	lim.RecordSuccess("100.64.0.9")
+	delay, blocked = lim.RecordFailure("100.64.0.9")
+	if delay != 0 || blocked {
+		t.Fatalf("expected counter cleared after RecordSuccess, got delay=%v blocked=%v", delay, blocked)
+	}
+	// Reaching hard threshold returns 429 hard block.
+	for i := 2; i < webAuthFailHardThresh; i++ {
+		_, _ = lim.RecordFailure("100.64.0.9")
+	}
+	_, blocked = lim.RecordFailure("100.64.0.9")
+	if !blocked {
+		t.Fatalf("expected hard block at attempt %d", webAuthFailHardThresh)
+	}
+}
