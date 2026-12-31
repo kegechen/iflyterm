@@ -751,7 +751,11 @@ function Invoke-TailscaleSetupFlow([string]$exePath, [bool]$interactive) {
 
 function Invoke-LanSetupFlow([string]$exePath, [bool]$interactive) {
     Write-Step "配置方式：局域网直连（同 Wi-Fi，免账号免中转）"
-    Write-Warn "安全提示：局域网直连采用免密私网访问，仅建议在家庭或可信私有 Wi-Fi 使用，请勿在公共/公司/校园开放 Wi-Fi 开启。"
+    if ($NoAuth) {
+        Write-Warn "安全提示：已指定 -NoAuth（免密私网访问），仅建议在家庭或可信私有 Wi-Fi 使用，请勿在公共/公司/校园开放 Wi-Fi 开启。"
+    } else {
+        Write-Warn "安全提示：局域网直连默认启用 Token 鉴权并仅放行私网，仍建议仅在家庭或可信私有 Wi-Fi 使用，请勿在公共/公司/校园开放 Wi-Fi 开启。"
+    }
     $cands = @(Get-LocalLanCandidates -exePath $exePath -targetPort $Port)
     $selectedIp = ''
     if ($cands.Count -eq 1) {

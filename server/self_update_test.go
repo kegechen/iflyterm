@@ -2134,15 +2134,69 @@ func TestWebDaemonPIDIdentityAndStopProtection(t *testing.T) {
 		t.Fatalf("legacy web.json without proc_start_nano/role must remain compatible, alive=%v info=%+v", alive, info)
 	}
 
-	// 5. stopRunningWebDaemon failure MUST cause restartWebDaemonIfRunningForVersionTo to return startedOK=false (never fake true!).
+	// 5. stopRunningWebDaemon failure MUST set stopFailed=true & startedOK=false, and syncStaleWebDaemonIfNeeded
+	// MUST NOT freeze/rollback the never-launched new version!
 	webDaemonRestartDirectFn = func(uint32, string) (bool, string) { return false, "" }
 	webDaemonTerminateFn = func(pid uint32) error {
 		termCalled.Add(1)
 		return errors.New("access denied")
 	}
-	wasRunning, startedOK, prevInfo, _ := restartWebDaemonIfRunningForVersionTo("C:\\iflyterm.exe", "v1.2.0", &bytes.Buffer{})
-	if !wasRunning || startedOK || prevInfo.PID != recycledPID {
-		t.Fatalf("stop failure MUST return wasRunning=true, startedOK=false; got wasRunning=%v startedOK=%v prev=%+v", wasRunning, startedOK, prevInfo)
+	outcome := restartWebDaemonForVersionWithStatus("C:\\iflyterm.exe", "v1.2.0", &bytes.Buffer{})
+	if !outcome.wasRunning || outcome.startedOK || !outcome.stopFailed || outcome.prevInfo.PID != recycledPID {
+		t.Fatalf("stop failure MUST return wasRunning=true, startedOK=false, stopFailed=true; got %+v", outcome)
+	}
+	rollbackCalled := false
+	syncRes := syncStaleWebDaemonIfNeeded("C:\\iflyterm.exe", "v1.2.0", &bytes.Buffer{}, staleWebDaemonDeps{
+		selfPID:       999,
+		allowRollback: true,
+		readInfo: func() (savedWebDaemonInfo, bool) {
+			return savedWebDaemonInfo{PID: recycledPID, Version: "v1.0.0"}, true
+		},
+		restartDetailed: func(string, string, io.Writer) webDaemonRestartOutcome {
+			return outcome
+		},
+		rollback: func(string, string, string) (string, error) {
+			rollbackCalled = true
+			return "v1.0.0", nil
+		},
+	})
+	if !syncRes.attempted || syncRes.succeeded || syncRes.rolledBack || !syncRes.stopFailed || rollbackCalled {
+		t.Fatalf("stop failure MUST NOT freeze/rollback new version: res=%+v rollbackCalled=%v", syncRes, rollbackCalled)
+	}
+}
+
+func TestIsWebDaemonCommandArgsFlagParsing(t *testing.T) {
+	accepted := [][]string{
+		{"C:\\Users\\demo\\AppData\\Local\\iFlyTerm\\iflyterm.exe", "web", "--port", "7681"},
+		{"iflyterm.exe", "-p", "7681", "web"},
+		{"iflyterm.exe", "--bind", "127.0.0.1", "--port=7681", "web"},
+		{"wt-mirror.exe", "web-daemon", "start", "--port", "7681"},
+		{"wt-mirror.exe", "web-daemon", "--port", "7681", "start"},
+		{"wt-mirror.exe", "web-daemon", "--port=7681", "--bind", "0.0.0.0", "start"},
+		{"wt-mirror.exe", "--config", "C:\\cfg\\my.json", "web-daemon", "-p", "7681", "start"},
+	}
+	for _, args := range accepted {
+		if !isWebDaemonCommandArgs(args) {
+			t.Fatalf("expected web daemon command %v to be accepted", args)
+		}
+	}
+
+	rejected := [][]string{
+		{"wt-mirror.exe", "--title", "web", "run", "pwsh.exe"},
+		{"wt-mirror.exe", "-t", "web", "run"},
+		{"iflyterm.exe", "--config", "web", "mcp"},
+		{"iflyterm.exe", "--port", "7681", "run", "--", "echo", "web"},
+		{"iflyterm.exe", "--", "web"},
+		{"wt-mirror.exe", "web-daemon", "--port", "7681", "stop"},
+		{"wt-mirror.exe", "web-daemon", "--port", "7681", "status"},
+		{"wt-mirror.exe", "web-daemon", "--port", "7681"},
+		{"wt-mirror.exe", "run", "web-daemon", "start"},
+		{"notepad.exe", "web-daemon", "start"},
+	}
+	for _, args := range rejected {
+		if isWebDaemonCommandArgs(args) {
+			t.Fatalf("expected non-web command %v to be strictly rejected", args)
+		}
 	}
 }
 
@@ -2280,15 +2334,50 @@ func TestWaitForNewWebDaemonVersionAndHealthStability(t *testing.T) {
 		t.Fatal("expected defaultProbeWebDaemonHealth to probe explicit info.Addrs even when 127.0.0.1:<Port> is unreachable")
 	}
 
-	// 5. Windows-specific scheduled task /End-before-/Run, TailTerm-Web fallback, & Job Object strictness.
+	// 5. Cross-platform scheduledTaskMatchesTargetExe & Windows scheduled task targetExe/disabled matching.
+	enabledXML := `<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2">
+  <Settings><Enabled>true</Enabled></Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>C:\Windows\System32\conhost.exe</Command>
+      <Arguments>--headless -- "C:\Program Files\iFlyTerm\iflyterm.exe" web --port 7681</Arguments>
+    </Exec>
+  </Actions>
+</Task>`
+	disabledXML := strings.ReplaceAll(enabledXML, "<Enabled>true</Enabled>", "<Enabled>false</Enabled>")
+	wrongPathXML := strings.ReplaceAll(enabledXML, `C:\Program Files\iFlyTerm\iflyterm.exe`, `D:\Legacy\iflyterm.exe`)
+	prefixOnlyXML := strings.ReplaceAll(enabledXML, `iflyterm.exe`, `iflyterm.exe.old`)
+
+	if !scheduledTaskMatchesTargetExe(enabledXML, `c:/Program Files/iFlyTerm/iflyterm.exe`) {
+		t.Fatal("expected enabled XML with matching targetExe (case/slash insensitive) to match")
+	}
+	if scheduledTaskMatchesTargetExe(disabledXML, `C:\Program Files\iFlyTerm\iflyterm.exe`) {
+		t.Fatal("expected disabled Scheduled Task XML to be rejected")
+	}
+	if scheduledTaskMatchesTargetExe(wrongPathXML, `C:\Program Files\iFlyTerm\iflyterm.exe`) {
+		t.Fatal("expected Scheduled Task pointing to different binary path to be rejected")
+	}
+	if scheduledTaskMatchesTargetExe(prefixOnlyXML, `C:\Program Files\iFlyTerm\iflyterm.exe`) {
+		t.Fatal("expected prefix-only path iflyterm.exe.old NOT to match iflyterm.exe")
+	}
+	listEnabled := "Status: Ready\nScheduled Task State: Enabled\nTask To Run: C:\\Windows\\System32\\conhost.exe --headless -- \"C:\\App\\iflyterm.exe\" web\n"
+	listDisabled := "Status: Disabled\nScheduled Task State: Disabled\nTask To Run: \"C:\\App\\iflyterm.exe\" web\n"
+	if !scheduledTaskMatchesTargetExe(listEnabled, `C:\App\iflyterm.exe`) {
+		t.Fatal("expected enabled /FO LIST output to match targetExe")
+	}
+	if scheduledTaskMatchesTargetExe(listDisabled, `C:\App\iflyterm.exe`) {
+		t.Fatal("expected disabled /FO LIST output to be rejected")
+	}
+
 	if runtime.GOOS == "windows" {
-		origQ := winSchtasksQueryFn
+		origQOut := winSchtasksQueryOutputFn
 		origE := winSchtasksEndFn
 		origR := winSchtasksRunFn
 		origWait := winSchtasksEndWait
 		origSpawn := winSpawnDetachedStartFn
 		defer func() {
-			winSchtasksQueryFn = origQ
+			winSchtasksQueryOutputFn = origQOut
 			winSchtasksEndFn = origE
 			winSchtasksRunFn = origR
 			winSchtasksEndWait = origWait
@@ -2296,12 +2385,20 @@ func TestWaitForNewWebDaemonVersionAndHealthStability(t *testing.T) {
 		}()
 		winSchtasksEndWait = 5 * time.Millisecond
 
+		targetBin := `C:\Program Files\iFlyTerm\iflyterm.exe`
 		var events []string
-		winSchtasksQueryFn = func(_ context.Context, name string) error {
-			if name == "wt-mirror-web" {
-				return nil
+		// wt-mirror-web is disabled, iFlyTerm-Web points to wrong binary, TailTerm-Web matches enabled targetExe -> ONLY TailTerm-Web runs!
+		winSchtasksQueryOutputFn = func(_ context.Context, name string) (string, error) {
+			switch name {
+			case "wt-mirror-web":
+				return disabledXML, nil
+			case "iFlyTerm-Web":
+				return wrongPathXML, nil
+			case "TailTerm-Web":
+				return enabledXML, nil
+			default:
+				return "", errors.New("not found")
 			}
-			return errors.New("not found")
 		}
 		winSchtasksEndFn = func(_ context.Context, name string) error {
 			events = append(events, "end:"+name)
@@ -2311,22 +2408,19 @@ func TestWaitForNewWebDaemonVersionAndHealthStability(t *testing.T) {
 			events = append(events, "run:"+name)
 			return nil
 		}
-		ok, desc := startManagedWebServiceAfterStop("C:\\iflyterm.exe")
-		if !ok || !strings.Contains(desc, "wt-mirror-web") || len(events) != 2 || events[0] != "end:wt-mirror-web" || events[1] != "run:wt-mirror-web" {
-			t.Fatalf("expected /End before /Run on wt-mirror-web, got ok=%v desc=%q events=%v", ok, desc, events)
+		ok, desc := startManagedWebServiceAfterStop(targetBin)
+		if !ok || !strings.Contains(desc, "TailTerm-Web") || len(events) != 2 || events[0] != "end:TailTerm-Web" || events[1] != "run:TailTerm-Web" {
+			t.Fatalf("expected disabled/mismatched tasks skipped and TailTerm-Web started with /End->/Run, got ok=%v desc=%q events=%v", ok, desc, events)
 		}
 
-		// Legacy TailTerm-Web fallback when wt-mirror-web and iFlyTerm-Web are absent.
+		// When NO scheduled task matches targetExe, startManagedWebServiceAfterStop MUST return false.
 		events = nil
-		winSchtasksQueryFn = func(_ context.Context, name string) error {
-			if name == "TailTerm-Web" {
-				return nil
-			}
-			return errors.New("not found")
+		winSchtasksQueryOutputFn = func(_ context.Context, name string) (string, error) {
+			return wrongPathXML, nil
 		}
-		ok, desc = startManagedWebServiceAfterStop("C:\\iflyterm.exe")
-		if !ok || !strings.Contains(desc, "TailTerm-Web") || len(events) != 2 || events[0] != "end:TailTerm-Web" || events[1] != "run:TailTerm-Web" {
-			t.Fatalf("expected TailTerm-Web fallback with /End before /Run, got ok=%v desc=%q events=%v", ok, desc, events)
+		ok, desc = startManagedWebServiceAfterStop(targetBin)
+		if ok || desc != "" || len(events) != 0 {
+			t.Fatalf("expected false when no task matches targetExe, got ok=%v desc=%q events=%v", ok, desc, events)
 		}
 
 		// Restricted Job Object: spawnDetachedWebStart MUST NOT silently fall back without breakaway.

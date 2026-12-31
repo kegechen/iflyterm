@@ -236,12 +236,17 @@ func TestDirectAndTailscalePairGuidanceNoAuthDeprecated(t *testing.T) {
 		{
 			name: "not_running",
 			ws:   runningWebStatus{Running: false},
-			want: "iflyterm web-daemon start --bind 192.168.1.88 --port 7681",
+			want: "iflyterm web-daemon start --bind 192.168.1.88 --port 7681 --allow-lan",
 		},
 		{
 			name: "loopback_only_with_token_auth",
-			ws:   runningWebStatus{Running: true, Addrs: []string{"127.0.0.1:7681"}, NoAuth: false},
-			want: "iflyterm web-daemon stop && iflyterm web-daemon start --bind 192.168.1.88 --port 7681",
+			ws:   runningWebStatus{Running: true, Addrs: []string{"127.0.0.1:7681"}, NoAuth: false, AllowLAN: false},
+			want: "iflyterm web-daemon stop && iflyterm web-daemon start --bind 192.168.1.88 --port 7681 --allow-lan",
+		},
+		{
+			name: "lan_bound_without_allow_lan_warns_to_enable_allow_lan",
+			ws:   runningWebStatus{Running: true, Addrs: []string{"192.168.1.88:7681"}, NoAuth: false, AllowLAN: false},
+			want: "iflyterm web-daemon stop && iflyterm web-daemon start --bind 192.168.1.88 --port 7681 --allow-lan",
 		},
 		{
 			name: "running_with_no_auth_warns_to_switch_back",
@@ -255,15 +260,15 @@ func TestDirectAndTailscalePairGuidanceNoAuthDeprecated(t *testing.T) {
 		if strings.Contains(joined, "--no-auth") {
 			t.Fatalf("%s: direct pair guidance must NOT recommend --no-auth, got:\n%s", tc.name, joined)
 		}
-		if strings.Contains(joined, "--allow-lan") {
-			t.Fatalf("%s: direct pair guidance must NOT recommend --no-auth --allow-lan, got:\n%s", tc.name, joined)
+		if !strings.Contains(joined, "--allow-lan") {
+			t.Fatalf("%s: direct pair guidance MUST include --allow-lan (with default Token auth), got:\n%s", tc.name, joined)
 		}
 		if !strings.Contains(joined, tc.want) {
 			t.Fatalf("%s: expected guidance to contain %q, got:\n%s", tc.name, tc.want, joined)
 		}
 	}
 
-	// Token-authenticated LAN server should produce zero warnings!
+	// Token-authenticated LAN server with --allow-lan should produce zero warnings!
 	secureWarns := formatDirectPairWarnings(info, runningWebStatus{
 		Running:  true,
 		Addrs:    []string{"192.168.1.88:7681"},
@@ -271,7 +276,7 @@ func TestDirectAndTailscalePairGuidanceNoAuthDeprecated(t *testing.T) {
 		AllowLAN: true,
 	})
 	if len(secureWarns) != 0 {
-		t.Fatalf("expected zero warnings for Token-authenticated direct server, got: %v", secureWarns)
+		t.Fatalf("expected zero warnings for Token-authenticated direct server with --allow-lan, got: %v", secureWarns)
 	}
 
 	// Tailscale pairing guidance must also never recommend --no-auth.

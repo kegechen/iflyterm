@@ -10,8 +10,10 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -29,6 +31,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf16"
 )
 
 var (
@@ -2055,12 +2058,149 @@ var (
 	renameFileFn = os.Rename
 
 	// Testable Windows scheduled task & detached start hooks (used by self_update_windows.go).
-	winSchtasksQueryFn      func(ctx context.Context, taskName string) error
-	winSchtasksEndFn        func(ctx context.Context, taskName string) error
-	winSchtasksRunFn        func(ctx context.Context, taskName string) error
-	winSchtasksEndWait      = 150 * time.Millisecond
-	winSpawnDetachedStartFn func(targetExe string, webArgs []string, flags uint32) error
+	winSchtasksQueryOutputFn func(ctx context.Context, taskName string) (string, error)
+	winSchtasksEndFn         func(ctx context.Context, taskName string) error
+	winSchtasksRunFn         func(ctx context.Context, taskName string) error
+	winSchtasksEndWait       = 150 * time.Millisecond
+	winSpawnDetachedStartFn  func(targetExe string, webArgs []string, flags uint32) error
 )
+
+func decodePossibleUTF16Text(raw []byte) string {
+	if len(raw) >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+		u16 := make([]uint16, (len(raw)-2)/2)
+		for i := range u16 {
+			u16[i] = binary.LittleEndian.Uint16(raw[2+i*2 : 4+i*2])
+		}
+		return string(utf16.Decode(u16))
+	}
+	if len(raw) >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
+		u16 := make([]uint16, (len(raw)-2)/2)
+		for i := range u16 {
+			u16[i] = binary.BigEndian.Uint16(raw[2+i*2 : 4+i*2])
+		}
+		return string(utf16.Decode(u16))
+	}
+	return string(raw)
+}
+
+func normalizeWindowsPathForMatch(p string) string {
+	s := strings.TrimSpace(p)
+	s = strings.Trim(s, `"'`)
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "/", `\`)
+	// Collapse repeated backslashes while preserving leading UNC \\ if present.
+	isUNC := strings.HasPrefix(s, `\\`)
+	for strings.Contains(s, `\\`) {
+		s = strings.ReplaceAll(s, `\\`, `\`)
+	}
+	if isUNC {
+		s = `\` + s
+	}
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
+func actionContainsTargetExe(action, normTarget string) bool {
+	if normTarget == "" {
+		return false
+	}
+	normAction := normalizeWindowsPathForMatch(action)
+	if normAction == "" {
+		return false
+	}
+	idx := 0
+	for {
+		pos := strings.Index(normAction[idx:], normTarget)
+		if pos < 0 {
+			return false
+		}
+		start := idx + pos
+		end := start + len(normTarget)
+		leftOK := start == 0 || normAction[start-1] == ' ' || normAction[start-1] == '\t' || normAction[start-1] == '"' || normAction[start-1] == '\''
+		rightOK := end == len(normAction) || normAction[end] == ' ' || normAction[end] == '\t' || normAction[end] == '"' || normAction[end] == '\''
+		if leftOK && rightOK {
+			return true
+		}
+		idx = start + 1
+	}
+}
+
+// scheduledTaskMatchesTargetExe verifies that a Windows Scheduled Task definition
+// (from `schtasks /Query /TN <name> /XML` or `/FO LIST /V`) is enabled (not Disabled)
+// and that its Exec action references targetExe (case-insensitive, normalized separators).
+func scheduledTaskMatchesTargetExe(rawOutput, targetExe string) bool {
+	normTarget := normalizeWindowsPathForMatch(targetExe)
+	if normTarget == "" {
+		return false
+	}
+	text := strings.TrimSpace(rawOutput)
+	if text == "" {
+		return false
+	}
+
+	// Path 1: Locale-independent Task Scheduler XML (`schtasks /Query /TN <name> /XML`).
+	if strings.Contains(text, "<Task") {
+		type xmlExec struct {
+			Command   string `xml:"Command"`
+			Arguments string `xml:"Arguments"`
+		}
+		type xmlTask struct {
+			Settings struct {
+				Enabled *bool `xml:"Enabled"`
+			} `xml:"Settings"`
+			Actions struct {
+				Execs []xmlExec `xml:"Exec"`
+			} `xml:"Actions"`
+		}
+		// Strip XML declaration encoding attribute if UTF-16 was already decoded to UTF-8 string.
+		xmlBody := text
+		if strings.HasPrefix(xmlBody, "<?xml") {
+			if endDecl := strings.Index(xmlBody, "?>"); endDecl >= 0 {
+				xmlBody = strings.TrimSpace(xmlBody[endDecl+2:])
+			}
+		}
+		var parsed xmlTask
+		if err := xml.Unmarshal([]byte(xmlBody), &parsed); err != nil {
+			return false
+		}
+		if parsed.Settings.Enabled != nil && !*parsed.Settings.Enabled {
+			return false
+		}
+		for _, ex := range parsed.Actions.Execs {
+			combined := strings.TrimSpace(ex.Command + " " + ex.Arguments)
+			if actionContainsTargetExe(ex.Command, normTarget) || actionContainsTargetExe(combined, normTarget) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Path 2: `/FO LIST /V` text format (English or Chinese locale).
+	taskToRun := ""
+	for _, rawLine := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		colon := strings.IndexAny(line, ":：")
+		if colon <= 0 {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(line[:colon]))
+		val := strings.TrimSpace(line[colon+1:])
+		lowVal := strings.ToLower(val)
+		switch key {
+		case "status", "scheduled task state", "状态", "计划任务状态":
+			if lowVal == "disabled" || strings.Contains(val, "已禁用") || strings.Contains(val, "禁用") {
+				return false
+			}
+		case "task to run", "要运行的任务":
+			taskToRun = val
+		}
+	}
+	return actionContainsTargetExe(taskToRun, normTarget)
+}
 
 func renameWithRetry(oldPath, newPath string) error {
 	return renameWithRetryDelays(oldPath, newPath, runtime.GOOS == "windows")
@@ -2905,14 +3045,22 @@ func runUpgradeCLI(args []string) int {
 	fmt.Printf("已替换可执行文件: %s (%s -> %s，已自动备份 %s 作为回退版本)\n", targetExe, curVer, rel.VersionTag, curVer)
 
 	if !noRestart {
-		wasRunning, startedOK, prevInfo, managedBySvc := restartWebDaemonIfRunningForVersion(targetExe, rel.VersionTag)
-		if wasRunning && !startedOK {
+		outcome := restartWebDaemonForVersionWithStatus(targetExe, rel.VersionTag, os.Stdout)
+		if outcome.wasRunning && outcome.stopFailed {
+			msg := fmt.Sprintf("新版本 %s 已安装，但停止旧 web 守护进程 (PID=%d) 失败 (%v)；未启动新版亦未冻结 %s，请手动重启 web 服务或系统计划任务",
+				rel.VersionTag, outcome.prevInfo.PID, outcome.stopErr, rel.VersionTag)
+			recordRemoteState("failed", rel.VersionTag, msg)
+			fmt.Fprintf(os.Stderr, "[警告] %s。\n", msg)
+			return 1
+		}
+		if outcome.wasRunning && !outcome.startedOK {
 			fmt.Fprintf(os.Stderr, "[警告] 新版 %s web 守护进程启动失败，正在自动冻结并回退至稳定版本...\n", rel.VersionTag)
 			if rolledTo, rbErr := rollbackAndFreezeNow(targetExe, rel.VersionTag, "升级后 web 守护进程未能健康启动"); rbErr == nil {
 				recordRemoteState("failed", rel.VersionTag, fmt.Sprintf("升级 %s 启动失败，已自动回退至 %s", rel.VersionTag, rolledTo))
 				fmt.Fprintf(os.Stderr, "[iFlyTerm] 已自动回退至 %s 并冻结 %s，正在重新拉起 web 服务...\n", rolledTo, rel.VersionTag)
+				prevInfo := outcome.prevInfo
 				prevInfo.Version = rolledTo
-				restartWebDaemonWithFallback(targetExe, prevInfo, managedBySvc)
+				restartWebDaemonWithFallback(targetExe, prevInfo, outcome.managedBySvc)
 				return 1
 			} else {
 				recordRemoteState("failed", rel.VersionTag, fmt.Sprintf("升级启动失败且回退异常: %v", rbErr))
@@ -2920,8 +3068,8 @@ func runUpgradeCLI(args []string) int {
 				return 1
 			}
 		}
-		if wasRunning && prevInfo.PID != 0 {
-			if curInfo, alive := readRunningWebDaemonInfo(); alive && curInfo.PID == prevInfo.PID {
+		if outcome.wasRunning && outcome.prevInfo.PID != 0 {
+			if curInfo, alive := readRunningWebDaemonInfo(); alive && curInfo.PID == outcome.prevInfo.PID {
 				recordRemoteState("failed", rel.VersionTag, "新版本已安装，但旧 web 服务未能自动重启，请手动重启 web 服务")
 				fmt.Printf("已安装新版本 %s，请手动重启旧 web 服务以生效。\n", rel.VersionTag)
 				return 0
@@ -2999,12 +3147,22 @@ func shouldRestartWebDaemonOnAutoApply(cmdName string) bool {
 	}
 }
 
+type webDaemonRestartOutcome struct {
+	wasRunning   bool
+	startedOK    bool
+	stopFailed   bool
+	stopErr      error
+	prevInfo     savedWebDaemonInfo
+	managedBySvc bool
+}
+
 type staleWebDaemonDeps struct {
 	selfPID           uint32
 	allowRollback     bool
 	readInfo          func() (savedWebDaemonInfo, bool)
 	restart           func(targetExe string, out io.Writer) (wasRunning bool, startedOK bool, prevInfo savedWebDaemonInfo, managedBySvc bool)
 	restartForVersion func(targetExe, expectedVersion string, out io.Writer) (wasRunning bool, startedOK bool, prevInfo savedWebDaemonInfo, managedBySvc bool)
+	restartDetailed   func(targetExe, expectedVersion string, out io.Writer) webDaemonRestartOutcome
 	rollback          func(targetExe, badVersion, reason string) (string, error)
 	restartAfter      func(targetExe string, prevInfo savedWebDaemonInfo, managedBySvc bool, out io.Writer)
 }
@@ -3016,6 +3174,7 @@ func defaultStaleWebDaemonDeps() staleWebDaemonDeps {
 		readInfo:          readRunningWebDaemonInfo,
 		restart:           restartWebDaemonIfRunningTo,
 		restartForVersion: restartWebDaemonIfRunningForVersionTo,
+		restartDetailed:   restartWebDaemonForVersionWithStatus,
 		rollback:          rollbackAndFreezeNow,
 		restartAfter:      restartWebDaemonWithFallbackTo,
 	}
@@ -3025,6 +3184,7 @@ type staleWebDaemonSyncResult struct {
 	attempted   bool
 	succeeded   bool
 	rolledBack  bool
+	stopFailed  bool
 	prevVersion string
 	errMsg      string
 }
@@ -3042,25 +3202,30 @@ func syncStaleWebDaemonIfNeeded(targetExe, binaryVer string, out io.Writer, deps
 		return staleWebDaemonSyncResult{}
 	}
 	fmt.Fprintf(out, "检测到后台 web 守护进程仍运行旧版本 (%s)，正在无缝重启以切换至 %s...\n", displayDaemonVersion(info.Version), binaryVer)
-	var (
-		wasRunning   bool
-		startedOK    bool
-		prevInfo     savedWebDaemonInfo
-		managedBySvc bool
-	)
-	if deps.restartForVersion != nil {
-		wasRunning, startedOK, prevInfo, managedBySvc = deps.restartForVersion(targetExe, binaryVer, out)
-	} else {
-		wasRunning, startedOK, prevInfo, managedBySvc = deps.restart(targetExe, out)
+	var outcome webDaemonRestartOutcome
+	switch {
+	case deps.restartDetailed != nil:
+		outcome = deps.restartDetailed(targetExe, binaryVer, out)
+	case deps.restartForVersion != nil:
+		outcome.wasRunning, outcome.startedOK, outcome.prevInfo, outcome.managedBySvc = deps.restartForVersion(targetExe, binaryVer, out)
+	default:
+		outcome.wasRunning, outcome.startedOK, outcome.prevInfo, outcome.managedBySvc = deps.restart(targetExe, out)
 	}
-	if !wasRunning {
+	if !outcome.wasRunning {
 		return staleWebDaemonSyncResult{}
 	}
 	res := staleWebDaemonSyncResult{
 		attempted:   true,
 		prevVersion: info.Version,
 	}
-	if !startedOK {
+	if outcome.stopFailed {
+		res.stopFailed = true
+		res.errMsg = fmt.Sprintf("停止旧 web 守护进程 (PID=%d) 失败 (%v)，未启动新版亦未冻结 %s，请手动重启 web 服务或系统计划任务",
+			outcome.prevInfo.PID, outcome.stopErr, binaryVer)
+		fmt.Fprintf(os.Stderr, "[警告] %s。\n", res.errMsg)
+		return res
+	}
+	if !outcome.startedOK {
 		if deps.allowRollback && deps.rollback != nil {
 			fmt.Fprintf(os.Stderr, "[警告] 新版 %s web 守护进程启动失败，正在尝试自动冻结并回退至稳定版本...\n", binaryVer)
 			if rolledTo, rbErr := deps.rollback(targetExe, binaryVer, "升级后 web 守护进程未能健康启动"); rbErr == nil {
@@ -3068,8 +3233,9 @@ func syncStaleWebDaemonIfNeeded(targetExe, binaryVer string, out io.Writer, deps
 				res.errMsg = fmt.Sprintf("升级 %s 启动失败，已自动回退至 %s", binaryVer, rolledTo)
 				fmt.Fprintf(os.Stderr, "[iFlyTerm] 已自动回退至 %s 并冻结 %s，正在重新拉起 web 服务...\n", rolledTo, binaryVer)
 				if deps.restartAfter != nil {
+					prevInfo := outcome.prevInfo
 					prevInfo.Version = rolledTo
-					deps.restartAfter(targetExe, prevInfo, managedBySvc, out)
+					deps.restartAfter(targetExe, prevInfo, outcome.managedBySvc, out)
 				}
 				return res
 			} else {
@@ -3083,7 +3249,7 @@ func syncStaleWebDaemonIfNeeded(targetExe, binaryVer string, out io.Writer, deps
 		return res
 	}
 	curInfo, stillAlive := deps.readInfo()
-	if !stillAlive || (prevInfo.PID != 0 && curInfo.PID == prevInfo.PID) {
+	if !stillAlive || (outcome.prevInfo.PID != 0 && curInfo.PID == outcome.prevInfo.PID) {
 		res.errMsg = "磁盘已是最新版本，但旧 web 服务未能自动切换，请手动重启 web 服务"
 		fmt.Fprintf(os.Stderr, "[警告] %s。\n", res.errMsg)
 		return res
@@ -3128,10 +3294,53 @@ func isIFlyTermBinaryName(base string) bool {
 	return strings.Contains(b, "iflyterm") || strings.Contains(b, "wt-mirror") || strings.Contains(b, "tailterm")
 }
 
+func webDaemonFlagTakesValue(tok string) bool {
+	if strings.Contains(tok, "=") {
+		return false
+	}
+	switch tok {
+	case "-p", "--port",
+		"-b", "--bind",
+		"-t", "--title",
+		"-c", "--config",
+		"-o", "--out", "--output",
+		"--cwd", "--dir", "--workdir",
+		"--state-dir", "--log", "--log-file",
+		"--token", "--token-file",
+		"--relay-url", "--relay-token", "--relay-token-file",
+		"--allowed-hosts", "--ip", "--host", "--invite", "--ttl",
+		"--proxy", "--profile", "--shell", "--name", "--role", "--pid",
+		"--voice-provider", "--voice-model", "--voice-url", "--voice-key-file":
+		return true
+	default:
+		return false
+	}
+}
+
+func nextWebDaemonPositionalArg(args []string, startIdx int) (val string, idx int, ok bool) {
+	for i := startIdx; i < len(args); i++ {
+		tok := strings.ToLower(strings.TrimSpace(args[i]))
+		if tok == "" {
+			continue
+		}
+		if tok == "--" {
+			return "", -1, false
+		}
+		if strings.HasPrefix(tok, "-") {
+			if webDaemonFlagTakesValue(tok) && i+1 < len(args) {
+				i++
+			}
+			continue
+		}
+		return tok, i, true
+	}
+	return "", -1, false
+}
+
 // isWebDaemonCommandArgs verifies that argv belongs to an iFlyTerm/wt-mirror web daemon
-// process (`web` or `web-daemon start`) and strictly rejects `run`, `mcp`, `mcp-diag`,
-// short-lived `web-daemon stop/status`, or unrelated processes (even if "web" appears later
-// in user shell arguments).
+// process (`web` or `web-daemon start`) while properly skipping value-taking flags
+// (e.g. `--port 7681`, `--title web`, `--config path`, `--flag=val`) so `web-daemon --port 7681 start`
+// is accepted and `wt-mirror --title web run` is strictly rejected.
 func isWebDaemonCommandArgs(args []string) bool {
 	if len(args) < 2 {
 		return false
@@ -3140,32 +3349,16 @@ func isWebDaemonCommandArgs(args []string) bool {
 	if !isIFlyTermBinaryName(base) {
 		return false
 	}
-	subcmd := ""
-	subcmdIdx := -1
-	for i := 1; i < len(args); i++ {
-		tok := strings.ToLower(strings.TrimSpace(args[i]))
-		if tok == "" {
-			continue
-		}
-		if strings.HasPrefix(tok, "-") {
-			continue
-		}
-		subcmd = tok
-		subcmdIdx = i
-		break
+	subcmd, subcmdIdx, ok := nextWebDaemonPositionalArg(args, 1)
+	if !ok {
+		return false
 	}
 	switch subcmd {
 	case "web":
 		return true
 	case "web-daemon":
-		for i := subcmdIdx + 1; i < len(args); i++ {
-			tok := strings.ToLower(strings.TrimSpace(args[i]))
-			if tok == "" || strings.HasPrefix(tok, "-") {
-				continue
-			}
-			return tok == "start"
-		}
-		return false
+		action, _, aok := nextWebDaemonPositionalArg(args, subcmdIdx+1)
+		return aok && action == "start"
 	case "run", "mcp", "mcp-diag":
 		return false
 	default:
@@ -3460,12 +3653,17 @@ func restartWebDaemonIfRunningTo(targetExe string, out io.Writer) (wasRunning bo
 }
 
 func restartWebDaemonIfRunningForVersionTo(targetExe, expectedVersion string, out io.Writer) (wasRunning bool, startedOK bool, prevInfo savedWebDaemonInfo, managedBySvc bool) {
+	res := restartWebDaemonForVersionWithStatus(targetExe, expectedVersion, out)
+	return res.wasRunning, res.startedOK, res.prevInfo, res.managedBySvc
+}
+
+func restartWebDaemonForVersionWithStatus(targetExe, expectedVersion string, out io.Writer) webDaemonRestartOutcome {
 	if out == nil {
 		out = os.Stdout
 	}
 	info, running := readRunningWebDaemonInfo()
 	if !running {
-		return false, false, info, false
+		return webDaemonRestartOutcome{prevInfo: info}
 	}
 	fmt.Fprintf(out, "检测到 web 守护进程正在运行 (PID=%d)，正在无缝重启以应用新版本（不影响活跃终端页签）...\n", info.PID)
 
@@ -3474,15 +3672,15 @@ func restartWebDaemonIfRunningForVersionTo(targetExe, expectedVersion string, ou
 	if handled, desc := webDaemonRestartDirectFn(info.PID, targetExe); handled {
 		if newPID, ok := waitForNewWebDaemon(info.PID, expectedVersion, webDaemonStartTimeout); ok {
 			fmt.Fprintf(out, "已通过 %s 重启新版 web 守护进程 (PID=%d)。\n", desc, newPID)
-			return true, true, info, true
+			return webDaemonRestartOutcome{wasRunning: true, startedOK: true, prevInfo: info, managedBySvc: true}
 		}
 		fmt.Fprintf(os.Stderr, "[警告] 已通过 %s 触发重启，但未在 %v 内通过版本与健康稳定性校验。\n", desc, webDaemonStartTimeout)
-		return true, false, info, true
+		return webDaemonRestartOutcome{wasRunning: true, startedOK: false, prevInfo: info, managedBySvc: true}
 	}
 
 	if err := stopRunningWebDaemon(info); err != nil {
 		fmt.Fprintf(os.Stderr, "[警告] 停止旧 web 守护进程 (PID=%d) 失败: %v\n", info.PID, err)
-		return true, false, info, false
+		return webDaemonRestartOutcome{wasRunning: true, startedOK: false, stopFailed: true, stopErr: err, prevInfo: info}
 	}
 	_ = os.Remove(filepath.Join(stateRootDirReadOnly(), "web.json"))
 	_ = os.Remove(relayAdminInfoPath())
@@ -3490,24 +3688,24 @@ func restartWebDaemonIfRunningForVersionTo(targetExe, expectedVersion string, ou
 	if restarted, desc := webDaemonStartManagedSvcFn(targetExe); restarted {
 		if newPID, ok := waitForNewWebDaemon(info.PID, expectedVersion, webDaemonStartTimeout); ok {
 			fmt.Fprintf(out, "已通过 %s 重新拉起新版 web 守护进程 (PID=%d)。\n", desc, newPID)
-			return true, true, info, true
+			return webDaemonRestartOutcome{wasRunning: true, startedOK: true, prevInfo: info, managedBySvc: true}
 		}
 		// Do not blindly spawn an unmanaged orphan process when a managed service already failed to come up.
 		fmt.Fprintf(os.Stderr, "[警告] 已通过 %s 启动，但未在 %v 内通过版本与健康稳定性校验。\n", desc, webDaemonStartTimeout)
-		return true, false, info, true
+		return webDaemonRestartOutcome{wasRunning: true, startedOK: false, prevInfo: info, managedBySvc: true}
 	}
 
 	restartArgs := append([]string{"start"}, buildWebRestartArgs(info)...)
 	if err := webDaemonSpawnDetachedFn(targetExe, restartArgs); err != nil {
 		fmt.Fprintf(os.Stderr, "[警告] 自动重启 web 守护进程失败: %v\n", err)
-		return true, false, info, false
+		return webDaemonRestartOutcome{wasRunning: true, startedOK: false, prevInfo: info}
 	}
 	if newPID, ok := waitForNewWebDaemon(info.PID, expectedVersion, webDaemonStartTimeout); ok {
 		fmt.Fprintf(out, "新版 web 守护进程已启动并通过健康校验 (PID=%d)。\n", newPID)
-		return true, true, info, false
+		return webDaemonRestartOutcome{wasRunning: true, startedOK: true, prevInfo: info}
 	}
 	fmt.Fprintf(os.Stderr, "[警告] 未在 %v 内检测到新版 web 守护进程通过健康稳定性校验。\n", webDaemonStartTimeout)
-	return true, false, info, false
+	return webDaemonRestartOutcome{wasRunning: true, startedOK: false, prevInfo: info}
 }
 
 func restartWebDaemonWithFallback(targetExe string, prevInfo savedWebDaemonInfo, managedBySvc bool) {

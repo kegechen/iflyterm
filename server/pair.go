@@ -540,18 +540,18 @@ func directPairSecureStartCmd(selectedIP string, port int) string {
 	if bind == "" {
 		bind = "127.0.0.1"
 	}
-	return fmt.Sprintf("iflyterm web-daemon start --bind %s --port %d", bind, port)
+	return fmt.Sprintf("iflyterm web-daemon start --bind %s --port %d --allow-lan", bind, port)
 }
 
 func formatDirectPairWarnings(info directPairInfo, ws runningWebStatus) []string {
 	startCmd := directPairSecureStartCmd(info.SelectedIP, info.Port)
 	var out []string
 	if !ws.Running {
-		out = append(out, fmt.Sprintf("[警告] 未检测到运行中的 iFlyTerm Web 服务，请先以默认 Token 鉴权模式启动：\n  %s\n（启动后运行 iflyterm url 获取带 Token 的安全直连链接；跨网推荐使用端到端加密中转：iflyterm pair --relay --wait）", startCmd))
+		out = append(out, fmt.Sprintf("[警告] 未检测到运行中的 iFlyTerm Web 服务，请先以默认 Token 鉴权 + 私网直连模式启动：\n  %s\n（启动后运行 iflyterm url 获取带 Token 的安全直连链接；跨网推荐使用端到端加密中转：iflyterm pair --relay --wait）", startCmd))
 		return out
 	}
-	if isListeningLoopbackOnly(ws.Addrs) {
-		out = append(out, fmt.Sprintf("[警告] 当前服务仅监听本机 127.0.0.1，局域网设备无法直连；请以默认 Token 鉴权模式重启并绑定局域网地址：\n  iflyterm web-daemon stop && %s\n（重启后运行 iflyterm url 获取带 Token 的安全链接）", startCmd))
+	if !ws.AllowLAN || isListeningLoopbackOnly(ws.Addrs) {
+		out = append(out, fmt.Sprintf("[警告] 当前服务未开启局域网监听或 --allow-lan（局域网设备带 Token 也会返回 403/无法连接）；请以默认 Token 鉴权模式重启：\n  iflyterm web-daemon stop && %s\n（重启后运行 iflyterm url 获取带 Token 的安全链接）", startCmd))
 	}
 	if ws.NoAuth {
 		out = append(out, fmt.Sprintf("[安全提示] 当前服务关闭了 Token 鉴权（裸奔风险），建议切换回默认 Token 鉴权安全直连配置：\n  iflyterm web-daemon stop && %s", startCmd))

@@ -142,10 +142,15 @@ func restartRunningManagedWebServiceDirect(oldPID uint32, targetExe string) (boo
 	return false, ""
 }
 
-func defaultWinSchtasksQuery(ctx context.Context, taskName string) error {
-	cmd := exec.CommandContext(ctx, "schtasks.exe", "/Query", "/TN", taskName)
+func defaultWinSchtasksQueryOutput(ctx context.Context, taskName string) (string, error) {
+	// Use /XML for locale-independent, untruncated Enabled + Exec Command/Arguments inspection.
+	cmd := exec.CommandContext(ctx, "schtasks.exe", "/Query", "/TN", taskName, "/XML")
 	configureHiddenCmd(cmd)
-	return cmd.Run()
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	return decodePossibleUTF16Text(out), nil
 }
 
 func defaultWinSchtasksEnd(ctx context.Context, taskName string) error {
@@ -161,10 +166,12 @@ func defaultWinSchtasksRun(ctx context.Context, taskName string) error {
 }
 
 func startManagedWebServiceAfterStop(targetExe string) (bool, string) {
-	_ = targetExe
-	queryFn := winSchtasksQueryFn
-	if queryFn == nil {
-		queryFn = defaultWinSchtasksQuery
+	if normalizeWindowsPathForMatch(targetExe) == "" {
+		return false, ""
+	}
+	queryOutFn := winSchtasksQueryOutputFn
+	if queryOutFn == nil {
+		queryOutFn = defaultWinSchtasksQueryOutput
 	}
 	endFn := winSchtasksEndFn
 	if endFn == nil {
@@ -176,9 +183,14 @@ func startManagedWebServiceAfterStop(targetExe string) (bool, string) {
 	}
 	for _, taskName := range []string{"wt-mirror-web", "iFlyTerm-Web", "TailTerm-Web"} {
 		qCtx, qCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		qErr := queryFn(qCtx, taskName)
+		taskDef, qErr := queryOutFn(qCtx, taskName)
 		qCancel()
 		if qErr != nil {
+			continue
+		}
+		// Only run an enabled Scheduled Task whose action actually points to targetExe;
+		// prevents multi-version installs from launching a stale/unrelated binary or disabled task.
+		if !scheduledTaskMatchesTargetExe(taskDef, targetExe) {
 			continue
 		}
 		// Clear lingering conhost.exe wrapper / Running / delayed-restart state so

@@ -350,6 +350,40 @@ func TestWebProxyBodyLimitAndQPSRateLimiting(t *testing.T) {
 		t.Fatalf("expected 5MiB upload to succeed under 16MiB upload cap, got %d body=%s", respUp.StatusCode, string(bodyUp))
 	}
 
+	// 3b. P1-3: /api/voice/stt allows 5 MiB audio upload (<= 6 MiB cap) and rejects > 6 MiB with 413!
+	reqSTT5, _ := http.NewRequest(http.MethodPost, gwTS.URL+"/api/voice/stt", bytes.NewReader(fiveMiB))
+	reqSTT5.Host = webHost
+	reqSTT5.Header.Set("Origin", origin)
+	reqSTT5.Header.Set("Sec-Fetch-Site", "same-origin")
+	reqSTT5.Header.Set(headerWebCSRF, sess.csrfToken)
+	reqSTT5.AddCookie(sess.sessionCok)
+	respSTT5, err := http.DefaultClient.Do(reqSTT5)
+	if err != nil {
+		t.Fatalf("POST 5MiB /api/voice/stt: %v", err)
+	}
+	bodySTT5, _ := io.ReadAll(respSTT5.Body)
+	_ = respSTT5.Body.Close()
+	if respSTT5.StatusCode != http.StatusOK || !strings.Contains(string(bodySTT5), `"bytes":5242880`) {
+		t.Fatalf("expected 5MiB /api/voice/stt to succeed under 6MiB cap, got %d body=%s", respSTT5.StatusCode, string(bodySTT5))
+	}
+
+	overSTT := bytes.Repeat([]byte("V"), maxWebVoiceSTTBodyBytes+1024)
+	reqSTTBig, _ := http.NewRequest(http.MethodPost, gwTS.URL+"/api/voice/stt", bytes.NewReader(overSTT))
+	reqSTTBig.Host = webHost
+	reqSTTBig.Header.Set("Origin", origin)
+	reqSTTBig.Header.Set("Sec-Fetch-Site", "same-origin")
+	reqSTTBig.Header.Set(headerWebCSRF, sess.csrfToken)
+	reqSTTBig.AddCookie(sess.sessionCok)
+	respSTTBig, err := http.DefaultClient.Do(reqSTTBig)
+	if err != nil {
+		t.Fatalf("POST >6MiB /api/voice/stt: %v", err)
+	}
+	bodySTTBig, _ := io.ReadAll(respSTTBig.Body)
+	_ = respSTTBig.Body.Close()
+	if respSTTBig.StatusCode != http.StatusRequestEntityTooLarge || !strings.Contains(string(bodySTTBig), "body_too_large") {
+		t.Fatalf("expected 413 body_too_large for >6MiB /api/voice/stt, got %d body=%s", respSTTBig.StatusCode, string(bodySTTBig))
+	}
+
 	// 4. Separate WebSocket handshake bucket (burst=2): 3rd WS handshake gets 429 WITHOUT starving HTTP!
 	for i := 0; i < 3; i++ {
 		wsReq := httptest.NewRequest(http.MethodGet, "https://"+webHost+"/ws", nil)
@@ -534,5 +568,105 @@ func TestAdminNonLoopbackFailClosedAndBearerAuth(t *testing.T) {
 	handler.ServeHTTP(recOK, reqOK)
 	if recOK.Code != http.StatusOK {
 		t.Fatalf("expected 200 with valid Bearer token, got %d", recOK.Code)
+	}
+}
+
+// TestWebGatewayTunnelBandwidthRateLimit verifies P0-3: WebGateway tunnels established via
+// dialTunnelOnce are also governed by per-OwnerSub split up/down bandwidth token buckets.
+func TestWebGatewayTunnelBandwidthRateLimit(t *testing.T) {
+	const (
+		relayHost = "relay.test.local"
+		webHost   = "app.test.local"
+		token     = "0123456789abcdef0123456789abcdef"
+	)
+	now := time.Now().Truncate(time.Second)
+
+	srv := NewRelayServer(ServerConfig{
+		PublicHost:              relayHost,
+		WebPublicHost:           webHost,
+		Tokens:                  []string{token},
+		VIPBandwidthBytesPerSec: 64 * 1024, // 64 KiB/s
+		VIPBandwidthBurstBytes:  32 * 1024, // 32 KiB burst
+	})
+	defer srv.FlushState()
+
+	relayTS := httptest.NewServer(srv)
+	defer relayTS.Close()
+	gwTS := httptest.NewServer(srv.WebGateway())
+	defer gwTS.Close()
+
+	payload := bytes.Repeat([]byte("D"), 96*1024)
+	pcID, _ := relayproto.GenerateIdentity("pc-web-bw")
+	pcHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	})
+	fakePC := startFakeWebPCWithClock(t, relayTS.URL, relayHost, token, pcID, pcHandler, func() time.Time { return now })
+	defer fakePC.close()
+
+	sess := performFullWebLogin(t, gwTS.URL, webHost, token, pcID, "PC-Web-BW", true, 1800, now)
+
+	start := time.Now()
+	req, _ := http.NewRequest(http.MethodGet, gwTS.URL+"/api/download-test", nil)
+	req.Host = webHost
+	req.AddCookie(sess.sessionCok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/download-test: %v", err)
+	}
+	got, rerr := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	elapsed := time.Since(start)
+	if rerr != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("unexpected download response: status=%d err=%v", resp.StatusCode, rerr)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("downloaded payload mismatch: got %d bytes, want %d", len(got), len(payload))
+	}
+	if elapsed < 550*time.Millisecond {
+		t.Fatalf("expected WebGateway 96KiB download over 64KiB/s (32KiB burst) to be throttled (>=550ms), took only %v", elapsed)
+	}
+}
+
+// TestBandwidthBucketSplitDirectionsAndCancelRefund verifies P1-4:
+// 1. Up and down directions use independent buckets so heavy download never starves uplink control.
+// 2. Context cancellation during wait refunds unconsumed debt so sibling connections are not penalized.
+func TestBandwidthBucketSplitDirectionsAndCancelRefund(t *testing.T) {
+	srv := NewRelayServer(ServerConfig{
+		PublicHost:               "relay.test.local",
+		AllowAnonymous:           true,
+		FreeBandwidthBytesPerSec: 32 * 1024, // 32 KiB/s
+		FreeBandwidthBurstBytes:  16 * 1024, // 16 KiB burst
+	})
+	defer srv.FlushState()
+
+	// 1. Consume full downlink burst + put downlink in brief debt (4 KiB over -> ~125ms).
+	// Simultaneously, an uplink control frame (1 KiB) MUST pass immediately (< 50ms) because buckets are split!
+	if err := srv.waitBandwidth(context.Background(), "gh:50001", relayproto.TierFree, bwDirDown, 16*1024); err != nil {
+		t.Fatalf("initial down burst failed: %v", err)
+	}
+	upStart := time.Now()
+	if err := srv.waitBandwidth(context.Background(), "gh:50001", relayproto.TierFree, bwDirUp, 1024); err != nil {
+		t.Fatalf("uplink wait failed: %v", err)
+	}
+	if upElapsed := time.Since(upStart); upElapsed > 100*time.Millisecond {
+		t.Fatalf("heavy downlink must NOT starve independent uplink bucket, took %v", upElapsed)
+	}
+
+	// 2. Canceled huge request (1 MiB -> ~32s debt!) MUST refund debt immediately on ctx cancellation
+	// so the next 4 KiB request on the SAME OwnerSub + direction completes immediately!
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	err := srv.waitBandwidth(cancelCtx, "gh:50002", relayproto.TierFree, bwDirDown, 1<<20)
+	if err == nil {
+		t.Fatal("expected huge 1MiB wait under 20ms deadline to be canceled")
+	}
+
+	nextStart := time.Now()
+	if err := srv.waitBandwidth(context.Background(), "gh:50002", relayproto.TierFree, bwDirDown, 4*1024); err != nil {
+		t.Fatalf("subsequent wait after canceled transfer failed: %v", err)
+	}
+	if nextElapsed := time.Since(nextStart); nextElapsed > 150*time.Millisecond {
+		t.Fatalf("canceled transfer debt was NOT refunded; subsequent 4KiB transfer waited %v", nextElapsed)
 	}
 }

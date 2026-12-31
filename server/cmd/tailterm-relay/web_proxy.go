@@ -64,6 +64,36 @@ func (c *tlsErrorSniffConn) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// bwLimitedWebConn wraps the WebGateway's TLS+yamux underlying net.Conn so public browser
+// traffic (HTTP/SSE/uploads/downloads/WebSockets) shares the exact same per-OwnerSub split
+// up/down bandwidth token buckets as direct mobile bridgePair tunnels.
+type bwLimitedWebConn struct {
+	net.Conn
+	ctx      context.Context
+	srv      *RelayServer
+	ownerSub string
+	poolTier string
+}
+
+func (c *bwLimitedWebConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		if werr := c.srv.waitBandwidth(c.ctx, c.ownerSub, c.poolTier, bwDirDown, n); werr != nil {
+			return n, werr
+		}
+	}
+	return n, err
+}
+
+func (c *bwLimitedWebConn) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		if werr := c.srv.waitBandwidth(c.ctx, c.ownerSub, c.poolTier, bwDirUp, len(p)); werr != nil {
+			return 0, werr
+		}
+	}
+	return c.Conn.Write(p)
+}
+
 type trackedWebStream struct {
 	net.Conn
 	wt        *activeWebTunnel
@@ -395,7 +425,14 @@ func (ws *WebGatewaySession) dialTunnelOnce() (*activeWebTunnel, error) {
 	_ = tlsConn.SetDeadline(time.Time{})
 
 	sniffConn := &tlsErrorSniffConn{Conn: tlsConn, wt: wt}
-	yamuxSess, err := yamux.Client(sniffConn, relayproto.DefaultYamuxConfig())
+	bwConn := &bwLimitedWebConn{
+		Conn:     sniffConn,
+		ctx:      wt.ctx,
+		srv:      s,
+		ownerSub: ws.OwnerSub,
+		poolTier: ws.OwnerTier,
+	}
+	yamuxSess, err := yamux.Client(bwConn, relayproto.DefaultYamuxConfig())
 	if err != nil {
 		_ = tlsConn.Close()
 		s.releaseWebTunnel(wt)
@@ -587,7 +624,10 @@ func isBrowserHTMLNavigation(r *http.Request) bool {
 	return strings.Contains(r.Header.Get("Accept"), "text/html") && !strings.HasPrefix(p, "/api/") && !strings.HasPrefix(p, "/ws")
 }
 
-const defaultMaxWebProxyBodyBytes = 4 << 20 // 4 MiB default body limit for non-upload proxy routes
+const (
+	defaultMaxWebProxyBodyBytes = 4 << 20 // 4 MiB default body limit for non-upload proxy routes
+	maxWebVoiceSTTBodyBytes     = 6 << 20 // 6 MiB body limit for /api/voice/stt audio uploads
+)
 
 func (gw *WebGateway) handleProxy(w http.ResponseWriter, r *http.Request) {
 	// 1. Edge 404 denylist FIRST (never leaks existence or touches PC tunnel).
@@ -640,13 +680,17 @@ func (gw *WebGateway) handleProxy(w http.ResponseWriter, r *http.Request) {
 		ws.touchUserActivity(now)
 	}
 
-	// 6. Enforce request body cap before forwarding (16 MiB for /api/agy/upload, 4 MiB default).
+	// 6. Enforce request body cap before forwarding (16 MiB upload, 6 MiB voice STT, 4 MiB default).
 	cleanPath := path.Clean("/" + r.URL.Path)
 	bodyLimit := int64(defaultMaxWebProxyBodyBytes)
 	bodyTooLargeCode := "body_too_large"
-	if cleanPath == "/api/agy/upload" {
+	switch cleanPath {
+	case "/api/agy/upload":
 		bodyLimit = maxWebUploadBodyBytes
 		bodyTooLargeCode = "upload_too_large"
+	case "/api/voice/stt":
+		bodyLimit = maxWebVoiceSTTBodyBytes
+		bodyTooLargeCode = "body_too_large"
 	}
 	if r.ContentLength > bodyLimit {
 		writeWebJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"ok": false, "code": bodyTooLargeCode})

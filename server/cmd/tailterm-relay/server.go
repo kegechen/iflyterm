@@ -543,6 +543,11 @@ type bwTokenBucket struct {
 	lastSeen time.Time
 }
 
+const (
+	bwDirUp   = "up"
+	bwDirDown = "down"
+)
+
 func (b *bwTokenBucket) wait(ctx context.Context, n int, nowFn func() time.Time) error {
 	if n <= 0 || b == nil || b.rate <= 0 {
 		return nil
@@ -571,6 +576,21 @@ func (b *bwTokenBucket) wait(ctx context.Context, n int, nowFn func() time.Time)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
+		// Refund unconsumed pre-deducted debt so a canceled request does not penalize
+		// other live connections sharing the same OwnerSub bucket.
+		b.mu.Lock()
+		spentSec := nowFn().Sub(now).Seconds()
+		if spentSec < 0 {
+			spentSec = 0
+		}
+		refund := float64(n) - spentSec*b.rate
+		if refund > 0 {
+			b.tokens += refund
+			if b.tokens > b.burst {
+				b.tokens = b.burst
+			}
+		}
+		b.mu.Unlock()
 		return ctx.Err()
 	case <-timer.C:
 		return nil
@@ -2828,7 +2848,7 @@ func (s *RelayServer) checkWebProxyRate(webSID, clientIP string, isWS bool, now 
 	return true
 }
 
-func (s *RelayServer) getOrCreateBandwidthBucket(ownerSub, poolTier string) *bwTokenBucket {
+func (s *RelayServer) getOrCreateBandwidthBucket(ownerSub, poolTier, dir string) *bwTokenBucket {
 	var rateBytes, burstBytes int64
 	if poolTier == relayproto.TierFree {
 		rateBytes = s.cfg.FreeBandwidthBytesPerSec
@@ -2843,11 +2863,14 @@ func (s *RelayServer) getOrCreateBandwidthBucket(ownerSub, poolTier string) *bwT
 	if burstBytes <= 0 {
 		burstBytes = rateBytes * 2
 	}
-	key := strings.TrimSpace(ownerSub)
-	if key == "" {
-		key = "anon:" + poolTier
+	if dir == "" {
+		dir = bwDirDown
 	}
-	key = poolTier + ":" + key
+	ownerKey := strings.TrimSpace(ownerSub)
+	if ownerKey == "" {
+		ownerKey = "anon:" + poolTier
+	}
+	key := poolTier + ":" + dir + ":" + ownerKey
 
 	now := s.nowFn()
 	s.bwMu.Lock()
@@ -2886,8 +2909,8 @@ func (s *RelayServer) getOrCreateBandwidthBucket(ownerSub, poolTier string) *bwT
 	return b
 }
 
-func (s *RelayServer) waitBandwidth(ctx context.Context, ownerSub, poolTier string, n int) error {
-	b := s.getOrCreateBandwidthBucket(ownerSub, poolTier)
+func (s *RelayServer) waitBandwidth(ctx context.Context, ownerSub, poolTier, dir string, n int) error {
+	b := s.getOrCreateBandwidthBucket(ownerSub, poolTier, dir)
 	if b == nil {
 		return nil
 	}
@@ -2950,14 +2973,16 @@ func (s *RelayServer) bridgePair(ab *activeBridge) {
 		}
 	}()
 
-	copyDir := func(dst, src net.Conn) {
+	copyDir := func(dst, src net.Conn, dir string) {
 		bufPtr := s.bufPool.Get().(*[]byte)
 		defer s.bufPool.Put(bufPtr)
 		buf := *bufPtr
 		for {
 			n, rerr := src.Read(buf)
 			if n > 0 {
-				if err := s.waitBandwidth(ab.ctx, ab.ownerSub, ab.poolTier, n); err != nil {
+				// Refresh lastActive BEFORE pacing so sustained throttled transfers never trip IdleTimeout.
+				lastActive.Store(s.nowFn().UnixNano())
+				if err := s.waitBandwidth(ab.ctx, ab.ownerSub, ab.poolTier, dir, n); err != nil {
 					break
 				}
 				if _, werr := dst.Write(buf[:n]); werr != nil {
@@ -2977,11 +3002,11 @@ func (s *RelayServer) bridgePair(ab *activeBridge) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		copyDir(pConn, mConn)
+		copyDir(pConn, mConn, bwDirUp)
 	}()
 	go func() {
 		defer wg.Done()
-		copyDir(mConn, pConn)
+		copyDir(mConn, pConn, bwDirDown)
 	}()
 	wg.Wait()
 	ab.cancel()
