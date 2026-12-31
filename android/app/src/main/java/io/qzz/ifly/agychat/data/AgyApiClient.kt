@@ -1973,6 +1973,35 @@ class AgyApiClient(
     }
 
     /**
+     * Notifies the PC server that a pending dispatch draft was cancelled by voice/UI so the
+     * in-call RAM memory retains the cancelled requirement for subsequent follow-ups without loss.
+     */
+    fun cancelVoiceDispatch(
+        voiceSessionId: String,
+        dispatchId: String,
+        reason: String = "",
+        hostTag: HostTag = hostTagProvider()
+    ) {
+        val base = requireBaseUrl()
+        val body = JSONObject().apply {
+            put("voice_session_id", voiceSessionId)
+            if (dispatchId.isNotBlank()) put("dispatch_id", dispatchId)
+            if (reason.isNotBlank()) put("reason", reason.take(64))
+        }
+        val req = newReq("$base/api/voice/dispatch/cancel", hostTag)
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        val quickClient = client.newBuilder()
+            .callTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+        quickClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}")
+            }
+        }
+    }
+
+    /**
      * Synthesizes natural neural speech (MP3 audio bytes) via PC server's POST /api/voice/tts.
      */
     fun synthesizeVoiceTts(

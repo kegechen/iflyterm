@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // voiceRegressionHarness simulates end-to-end voice turns with mocked voice input,
@@ -889,5 +890,230 @@ func TestVoiceRegressionHollowDraftSendShellReplaced(t *testing.T) {
 	)
 	if draftBusy == nil || strings.Contains(outBusy, "先排队发吗") || strings.Contains(outBusy, "要排队发吗") {
 		t.Fatalf("busy target prompt must not ask whether to queue: %s", outBusy)
+	}
+}
+
+// TestVoiceRegressionInCallMemoryCancelConfirmAndRedaction verifies that within a single call:
+// 1) Cancelled, expired, and confirmed/dispatched requirements are all retained in RAM (no disk write);
+// 2) Follow-up turns receive complete redacted in_call_memory + conversation history so the assistant
+//    never loses context after cancellation;
+// 3) Secrets, local paths, and PII (phone, email, ID card, bank card) are scrubbed while preserving
+//    normal technical numbers (PID/port/version);
+// 4) Cross-session cancel is rejected (403) and DELETE /api/voice/session frees RAM cleanly.
+func TestVoiceRegressionInCallMemoryCancelConfirmAndRedaction(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 31, 9, 0, 0, 0, time.Local)
+	h := newVoiceRegressionHarness(t, func(callNum int, body string, w http.ResponseWriter) {
+		switch callNum {
+		case 1:
+			argsBytes, _ := json.Marshal(map[string]any{
+				"wt_pid":            22388,
+				"structured_prompt": `给订单模块 22388 端口 7681 v1.0.1 加上限流，联系 13812345678 / alice@example.com，证件 110101199001011234，卡号 6222021234567890123，文件 C:\Users\secret\order.go，密钥 sk-1234567890abcdefghij`,
+				"summary":           "给订单模块加限流 13812345678 sk-1234567890abcdefghij",
+				"read_only_query":   false,
+			})
+			chunk := map[string]any{
+				"choices": []any{
+					map[string]any{
+						"index": 0,
+						"delta": map[string]any{
+							"tool_calls": []any{
+								map[string]any{
+									"index": 0,
+									"id":    "call_mem_1",
+									"type":  "function",
+									"function": map[string]any{
+										"name":      "propose_dispatch_to_agent",
+										"arguments": string(argsBytes),
+									},
+								},
+							},
+						},
+					},
+				},
+			}
+			b, _ := json.Marshal(chunk)
+			fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", b)
+		default:
+			writeSSETextDeltas(w, "好的，接着刚才取消的订单限流需求继续改。")
+		}
+	})
+	h.vc.nowFn = func() time.Time { return fixedNow }
+
+	mux := http.NewServeMux()
+	h.vc.registerRoutes(mux, func(w http.ResponseWriter, r *http.Request) bool { return true })
+
+	sid := "vs_incall_mem_1"
+	// Turn 1: User proposes requirement with PII & secrets -> creates pending draft
+	_, _, hasPending := h.sendVoiceTurnAndSynthesize(
+		sid, "t_im_1",
+		"帮我给订单模块加限流，手机号 13812345678，邮箱 alice@example.com，密钥 sk-1234567890abcdefghij",
+	)
+	if !hasPending {
+		t.Fatalf("expected pending dispatch draft on turn 1")
+	}
+
+	// Find created dispatch ID
+	h.vc.mu.Lock()
+	var draftID string
+	for id, d := range h.vc.dispatches {
+		if d != nil && d.VoiceSessionID == sid {
+			draftID = id
+		}
+	}
+	h.vc.mu.Unlock()
+	if draftID == "" {
+		t.Fatalf("expected pending draft stored in vc.dispatches")
+	}
+
+	// Invalid voice_session_id ("../bad") must fail closed with 400 (never fall back to "default", P0-1a).
+	invalidSIDRec := httptest.NewRecorder()
+	mux.ServeHTTP(invalidSIDRec, httptest.NewRequest(http.MethodPost, "/api/voice/dispatch/cancel",
+		strings.NewReader(fmt.Sprintf(`{"voice_session_id":"../bad","dispatch_id":%q}`, draftID))))
+	if invalidSIDRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid voice_session_id, got %d", invalidSIDRec.Code)
+	}
+
+	// Cross-session cancel must be rejected with 403
+	badCancelRec := httptest.NewRecorder()
+	mux.ServeHTTP(badCancelRec, httptest.NewRequest(http.MethodPost, "/api/voice/dispatch/cancel",
+		strings.NewReader(fmt.Sprintf(`{"voice_session_id":"vs_other","dispatch_id":%q}`, draftID))))
+	if badCancelRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-session cancel, got %d", badCancelRec.Code)
+	}
+
+	// User cancels pending draft via POST /api/voice/dispatch/cancel
+	cancelRec := httptest.NewRecorder()
+	mux.ServeHTTP(cancelRec, httptest.NewRequest(http.MethodPost, "/api/voice/dispatch/cancel",
+		strings.NewReader(fmt.Sprintf(`{"voice_session_id":%q,"dispatch_id":%q,"reason":"已语音取消派发"}`, sid, draftID))))
+	if cancelRec.Code != http.StatusOK || !strings.Contains(cancelRec.Body.String(), `"cancelled":true`) {
+		t.Fatalf("expected cancel ok, got %d %s", cancelRec.Code, cancelRec.Body.String())
+	}
+	if h.vc.lastAssistantAskedToSend(sid) {
+		t.Fatalf("cancel must invalidate lastAssistantAskedToSend")
+	}
+
+	// Repeated cancel on already-cancelled dispatch_id must be idempotent (cancelled:false, no dup turn, P0-1c).
+	msgCountAfterFirstCancel := len(h.vc.snapshotSessionMessages(sid))
+	dupCancelRec := httptest.NewRecorder()
+	mux.ServeHTTP(dupCancelRec, httptest.NewRequest(http.MethodPost, "/api/voice/dispatch/cancel",
+		strings.NewReader(fmt.Sprintf(`{"voice_session_id":%q,"dispatch_id":%q}`, sid, draftID))))
+	if dupCancelRec.Code != http.StatusOK || !strings.Contains(dupCancelRec.Body.String(), `"cancelled":false`) {
+		t.Fatalf("expected idempotent duplicate cancel false, got %d %s", dupCancelRec.Code, dupCancelRec.Body.String())
+	}
+	if gotMsgs := len(h.vc.snapshotSessionMessages(sid)); gotMsgs != msgCountAfterFirstCancel {
+		t.Fatalf("duplicate cancel must not append extra turns: before=%d after=%d", msgCountAfterFirstCancel, gotMsgs)
+	}
+
+	// Turn 2: User follows up about the cancelled requirement -> verify LLM receives in_call_memory
+	// with status=cancelled + redacted history and ZERO leaked PII/secrets.
+	h.sendVoiceTurnAndSynthesize(sid, "t_im_2", "刚才取消的那个需求，我想改一下阈值再发")
+	h.mu.Lock()
+	rawLLM := h.lastLLMReq
+	h.mu.Unlock()
+
+	var parsed struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(rawLLM), &parsed); err != nil || len(parsed.Messages) < 4 {
+		t.Fatalf("expected system + full history messages, got err=%v count=%d", err, len(parsed.Messages))
+	}
+	fullJoined := rawLLM
+	for _, secret := range []string{
+		"13812345678", "alice@example.com", "110101199001011234",
+		"6222021234567890123", "sk-1234567890abcdefghij", `C:\Users\secret`,
+	} {
+		if strings.Contains(fullJoined, secret) {
+			t.Fatalf("PII or secret leaked into in-call memory / LLM prompt: %q", secret)
+		}
+	}
+	sysPrompt := parsed.Messages[0].Content
+	for _, want := range []string{"in_call_memory", `"status":"cancelled"`, "订单模块", "22388", "7681", "v1.0.1"} {
+		if !strings.Contains(sysPrompt, want) {
+			t.Fatalf("expected follow-up system prompt to contain %q, got:\n%s", want, sysPrompt)
+		}
+	}
+
+	// Verify expired pending draft transitions to expired_unconfirmed (never vanishes from RAM)
+	_, draft2, _ := h.vc.toolProposeDispatchWithPolicy(
+		context.Background(), sid, 22388, "给支付网关增加熔断保护", "支付网关熔断保护", false,
+	)
+	if draft2 == nil {
+		t.Fatalf("expected draft2 created")
+	}
+	fixedNow = fixedNow.Add(voiceDispatchTTL + time.Minute)
+	inCallAfterExpire := h.vc.buildInCallMemoryPromptJSON(sid)
+	if !strings.Contains(inCallAfterExpire, `"status":"expired_unconfirmed"`) || !strings.Contains(inCallAfterExpire, "熔断保护") {
+		t.Fatalf("expected expired draft preserved as expired_unconfirmed, got: %s", inCallAfterExpire)
+	}
+
+	// Verify confirmed dispatch via /api/voice/dispatch/confirm records dispatched in RAM & history
+	_, draft3, _ := h.vc.toolProposeDispatchWithPolicy(
+		context.Background(), sid, 22388, "给库存服务补重试逻辑", "库存服务补重试", false,
+	)
+	if draft3 == nil {
+		t.Fatalf("expected draft3 created")
+	}
+	confBody, _ := json.Marshal(map[string]any{
+		"voice_session_id": sid,
+		"dispatch_id":      draft3.DispatchID,
+		"expected_hash":    draft3.ExpectedHash,
+		"enqueue_if_busy":  true,
+	})
+	confRec := httptest.NewRecorder()
+	mux.ServeHTTP(confRec, httptest.NewRequest(http.MethodPost, "/api/voice/dispatch/confirm", bytes.NewReader(confBody)))
+	if confRec.Code != http.StatusOK {
+		t.Fatalf("confirm failed: %d %s", confRec.Code, confRec.Body.String())
+	}
+	if h.vc.lastAssistantAskedToSend(sid) {
+		t.Fatalf("confirm must keep lastAssistantAskedToSend false")
+	}
+	inCallAfterConfirm := h.vc.buildInCallMemoryPromptJSON(sid)
+	if !strings.Contains(inCallAfterConfirm, `"status":"dispatched"`) || !strings.Contains(inCallAfterConfirm, "库存服务补重试") {
+		t.Fatalf("expected confirmed dispatch recorded in RAM in_call_memory, got: %s", inCallAfterConfirm)
+	}
+
+	// Cancelling an already-dispatched draft must NOT overwrite dispatched -> cancelled or append fake turn (P0-1b).
+	msgCountAfterConfirm := len(h.vc.snapshotSessionMessages(sid))
+	cancelDispatchedRec := httptest.NewRecorder()
+	mux.ServeHTTP(cancelDispatchedRec, httptest.NewRequest(http.MethodPost, "/api/voice/dispatch/cancel",
+		strings.NewReader(fmt.Sprintf(`{"voice_session_id":%q,"dispatch_id":%q}`, sid, draft3.DispatchID))))
+	if cancelDispatchedRec.Code != http.StatusOK || !strings.Contains(cancelDispatchedRec.Body.String(), `"cancelled":false`) {
+		t.Fatalf("expected cancel on dispatched draft to return cancelled:false, got %d %s", cancelDispatchedRec.Code, cancelDispatchedRec.Body.String())
+	}
+	if got := h.vc.buildInCallMemoryPromptJSON(sid); !strings.Contains(got, `"status":"dispatched"`) {
+		t.Fatalf("cancel on dispatched draft corrupted status: %s", got)
+	}
+	if gotMsgs := len(h.vc.snapshotSessionMessages(sid)); gotMsgs != msgCountAfterConfirm {
+		t.Fatalf("cancel on dispatched draft must not append fake turn: before=%d after=%d", msgCountAfterConfirm, gotMsgs)
+	}
+
+	// Verify hyphenated/spaced CN phone numbers are also scrubbed (P2).
+	if scrubbed := scrubVoiceInCallMemoryText("联系 138-1234-5678 或 139 8765 4321", 200); strings.Contains(scrubbed, "138-1234-5678") || strings.Contains(scrubbed, "139 8765 4321") {
+		t.Fatalf("expected hyphen/space CN phone scrubbed, got %q", scrubbed)
+	}
+
+	// Verify > voiceMaxHistoryTurns archives earlier user turns cleanly within budget
+	for i := 0; i < voiceMaxHistoryTurns+5; i++ {
+		h.vc.appendSessionTurn(sid, fmt.Sprintf("第%02d轮补充讨论缓存失效策略与兜底细节", i), "收到，已记下。")
+	}
+	budgetedInCall := h.vc.buildInCallMemoryPromptJSON(sid)
+	if utf8.RuneCountInString(budgetedInCall) > voiceInCallMemoryMaxPromptRunes {
+		t.Fatalf("in_call_memory exceeded rune budget %d: got %d", voiceInCallMemoryMaxPromptRunes, utf8.RuneCountInString(budgetedInCall))
+	}
+	if !strings.Contains(budgetedInCall, "earlier_turn_notes") {
+		t.Fatalf("expected evicted early turns preserved in earlier_turn_notes: %s", budgetedInCall)
+	}
+
+	// Verify DELETE /api/voice/session frees in-call RAM memory cleanly
+	delRec := httptest.NewRecorder()
+	mux.ServeHTTP(delRec, httptest.NewRequest(http.MethodDelete, "/api/voice/session?id="+sid, nil))
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("delete session failed: %d", delRec.Code)
+	}
+	if got := h.vc.buildInCallMemoryPromptJSON(sid); got != "" {
+		t.Fatalf("expected RAM in-call memory freed after hangup, still got: %s", got)
 	}
 }

@@ -57,6 +57,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -359,6 +360,8 @@ class VoiceSessionService : Service() {
     private val hangingUp = AtomicBoolean(false)
     private var hangupWatchdogJob: Job? = null
     private var idleWatchdogJob: Job? = null
+    @Volatile
+    private var pendingCancelSyncJob: Job? = null
     @Volatile
     private var lastVoiceActivityAtMs: Long = 0L
 
@@ -778,6 +781,10 @@ class VoiceSessionService : Service() {
         hangupServerFarewell = ""
         hangupWatchdogJob?.cancel()
         hangupWatchdogJob = null
+        if (switchedSession || !_state.value.running) {
+            pendingCancelSyncJob?.cancel()
+            pendingCancelSyncJob = null
+        }
 
         val assistantName = VoiceModelPluginStore.getAssistantName(this)
         val voiceOpt = VoiceModelPluginStore.getTtsVoiceOption(this)
@@ -2499,27 +2506,28 @@ class VoiceSessionService : Service() {
                         commitMonoMs = perfSnap.commitMono
                     )
                 }
-                tracker.markNetRequestStart()
                 activeTurnPerfRef.getAndSet(tracker)?.finishAndReport("cancelled")
             }
         } else {
             null
         }
-        activeSseCall = AgyChatApp.instance.api.streamVoiceChat(
-            voiceSessionId = voiceSessionId,
-            turnId = turnId,
-            text = text,
-            focusWtPid = focusWtPid,
-            mode = currentMode,
-            assistantName = assistantName,
-            ttsVoice = voiceOpt.id,
-            ttsVoiceLabel = voiceOpt.shortLabel,
-            engineMode = engineMode,
-            interruptedPrevSpokenText = interruptedPrev,
-            interruptedPrevTurnId = interruptedPrevTurn,
-            traceId = turnPerf?.traceId.orEmpty(),
-            hostTag = boundTag,
-            listener = object : VoiceChatStreamListener {
+        val startStreamCall: () -> Call = {
+            turnPerf?.markNetRequestStart()
+            AgyChatApp.instance.api.streamVoiceChat(
+                voiceSessionId = voiceSessionId,
+                turnId = turnId,
+                text = text,
+                focusWtPid = focusWtPid,
+                mode = currentMode,
+                assistantName = assistantName,
+                ttsVoice = voiceOpt.id,
+                ttsVoiceLabel = voiceOpt.shortLabel,
+                engineMode = engineMode,
+                interruptedPrevSpokenText = interruptedPrev,
+                interruptedPrevTurnId = interruptedPrevTurn,
+                traceId = turnPerf?.traceId.orEmpty(),
+                hostTag = boundTag,
+                listener = object : VoiceChatStreamListener {
                 override fun onFirstResponseByte() {
                     turnPerf?.markNetFirstByte()
                 }
@@ -2715,7 +2723,36 @@ class VoiceSessionService : Service() {
                     speakQuickPrompt("刚才网络波动了，请再说一次。")
                 }
             }
-        )
+            )
+        }
+        // Coordinate activeSseCall assignment with interruptPlaybackAndUpstream under ttsLock (P1-1).
+        fun launchStreamForTurn() {
+            val canStart = synchronized(ttsLock) {
+                turnGen == ttsGeneration.get() && !stopping.get() && !hangingUp.get()
+            }
+            if (!canStart) return
+            val createdCall = startStreamCall()
+            val stale = synchronized(ttsLock) {
+                if (turnGen != ttsGeneration.get() || stopping.get() || hangingUp.get()) {
+                    true
+                } else {
+                    activeSseCall = createdCall
+                    false
+                }
+            }
+            if (stale) {
+                runCatching { createdCall.cancel() }
+            }
+        }
+        val cancelJob = pendingCancelSyncJob
+        if (cancelJob != null && cancelJob.isActive) {
+            serviceScope.launch(Dispatchers.IO) {
+                withTimeoutOrNull(400L) { cancelJob.join() }
+                launchStreamForTurn()
+            }
+        } else {
+            launchStreamForTurn()
+        }
     }
 
     private fun retryLastFailedTurn() {
@@ -2818,15 +2855,44 @@ class VoiceSessionService : Service() {
     private fun cancelPendingDispatch(reason: String) {
         lastVoiceActivityAtMs = System.currentTimeMillis()
         cancelRevokeCountdown()
-        updateState {
+        // Atomically claim pendingDispatch once so concurrent cancel paths cannot double-sync (P1-2b).
+        val cancelledDraft = _state.getAndUpdate {
             it.copy(
                 pendingDispatch = null,
                 revokeCountdownMs = 0L,
                 phase = Phase.LISTENING,
                 statusHint = reason
             )
-        }
+        }.pendingDispatch
         appendEntry("system", reason)
+        if (cancelledDraft != null) {
+            val sid = cancelledDraft.voiceSessionId.ifBlank { voiceSessionId }
+            val did = cancelledDraft.dispatchId
+            val boundTag = io.qzz.ifly.agychat.HostTag(boundHostId, boundHostEpoch)
+            if (sid.isNotBlank()) {
+                pendingCancelSyncJob?.cancel()
+                var launchedJob: Job? = null
+                launchedJob = serviceScope.launch(Dispatchers.IO) {
+                    try {
+                        runCatching {
+                            AgyChatApp.instance.api.cancelVoiceDispatch(
+                                voiceSessionId = sid,
+                                dispatchId = did,
+                                reason = reason,
+                                hostTag = boundTag
+                            )
+                        }.onFailure {
+                            DiagLogStore.log("Voice", "cancelVoiceDispatch sync failed: ${it.message}")
+                        }
+                    } finally {
+                        if (pendingCancelSyncJob === launchedJob) {
+                            pendingCancelSyncJob = null
+                        }
+                    }
+                }
+                pendingCancelSyncJob = launchedJob
+            }
+        }
     }
 
     private fun cancelRevokeCountdown() {
@@ -3417,8 +3483,13 @@ class VoiceSessionService : Service() {
     }
 
     private fun interruptPlaybackAndUpstream() {
-        runCatching { activeSseCall?.cancel() }
-        activeSseCall = null
+        val prevCall = synchronized(ttsLock) {
+            ttsGeneration.incrementAndGet()
+            val c = activeSseCall
+            activeSseCall = null
+            c
+        }
+        runCatching { prevCall?.cancel() }
         sseTurnDone.set(true)
         sentenceChunker.clear()
         stopPlaybackOnly()
@@ -3672,6 +3743,8 @@ class VoiceSessionService : Service() {
         remindedPendingDispatchId = ""
         hangupWatchdogJob?.cancel()
         hangupWatchdogJob = null
+        pendingCancelSyncJob?.cancel()
+        pendingCancelSyncJob = null
         idleWatchdogJob?.cancel()
         idleWatchdogJob = null
         identitySyncJob?.cancel()
