@@ -2288,7 +2288,17 @@ object FedSheetHelper {
 
         var closed = false
         var loadJob: Job? = null
-        var decideJob: Job? = null
+        var countdownJob: Job? = null
+        val inFlightIds = HashSet<String>()
+        val activeDecideJobs = HashMap<String, Job>()
+        data class ApprovalCountdownRow(
+            val approvalId: String,
+            val expiresAtMs: Long,
+            val tvCountdown: TextView,
+            val btnDeny: View,
+            val btnApprove: View
+        )
+        val countdownRows = ArrayList<ApprovalCountdownRow>()
 
         root.addView(
             ThemeHelper.createSheetHeader(
@@ -2318,12 +2328,14 @@ object FedSheetHelper {
         lateinit var loadApprovals: () -> Unit
 
         fun submitDecision(item: Wave3AndroidLogic.FedPendingApprovalItem, decision: String, statusTv: TextView, btnDeny: View, btnApprove: View) {
-            decideJob?.cancel()
+            if (!inFlightIds.add(item.approvalId)) return
             btnDeny.isEnabled = false
             btnApprove.isEnabled = false
+            btnDeny.alpha = 0.55f
+            btnApprove.alpha = 0.55f
             statusTv.visibility = View.VISIBLE
             statusTv.text = if (decision == "approve") "正在签发一次性票据…" else "正在拒绝该请求…"
-            decideJob = scope.launch {
+            val job = scope.launch {
                 try {
                     val res = withContext(Dispatchers.IO) {
                         app.api.decideFedApproval(item.approvalId, decision, item.actionHash, reqTag)
@@ -2341,6 +2353,8 @@ object FedSheetHelper {
                     } else {
                         btnDeny.isEnabled = true
                         btnApprove.isEnabled = true
+                        btnDeny.alpha = 1f
+                        btnApprove.alpha = 1f
                         val friendly = if (res.httpCode == 403 && res.code == "forbidden_loopback_token") {
                             "安全策略禁止普通本地令牌自审批，请通过手机 mTLS 通道批复"
                         } else {
@@ -2355,15 +2369,23 @@ object FedSheetHelper {
                     if (isAlive() && t !is HostSwitchingException) {
                         btnDeny.isEnabled = true
                         btnApprove.isEnabled = true
+                        btnDeny.alpha = 1f
+                        btnApprove.alpha = 1f
                         statusTv.setTextColor(ContextCompat.getColor(activity, R.color.status_red_text))
                         statusTv.text = "请求异常：${t.message}"
                     }
+                } finally {
+                    inFlightIds.remove(item.approvalId)
+                    activeDecideJobs.remove(item.approvalId)
                 }
             }
+            activeDecideJobs[item.approvalId] = job
         }
 
         loadApprovals = {
             loadJob?.cancel()
+            countdownJob?.cancel()
+            countdownJob = null
             loadJob = scope.launch {
                 try {
                     val raw = withContext(Dispatchers.IO) { app.api.fetchFedApprovals(reqTag) }
@@ -2371,6 +2393,7 @@ object FedSheetHelper {
                     val filtered = if (filterWtPid > 0L) raw.filter { it.wtPid == filterWtPid } else raw
                     val items = if (filtered.isNotEmpty()) filtered else raw
                     listBox.removeAllViews()
+                    countdownRows.clear()
                     if (items.isEmpty()) {
                         listBox.addView(TextView(activity).apply {
                             text = "当前没有待审批的跨机命令票据。"
@@ -2401,14 +2424,14 @@ object FedSheetHelper {
                             ellipsize = TextUtils.TruncateAt.END
                         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
                         val cd = Wave3AndroidLogic.formatApprovalCountdown(item.expiresAtMs, nowMs)
-                        if (cd.isNotEmpty()) {
-                            metaRow.addView(TextView(activity).apply {
-                                text = cd
-                                textSize = 11.5f
-                                fontFeatureSettings = "tnum"
-                                setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
-                            })
+                        val tvCd = TextView(activity).apply {
+                            text = cd
+                            textSize = 11.5f
+                            fontFeatureSettings = "tnum"
+                            setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
+                            visibility = if (cd.isNotEmpty()) View.VISIBLE else View.GONE
                         }
+                        metaRow.addView(tvCd)
                         card.addView(metaRow)
 
                         var cmdExpanded = false
@@ -2456,10 +2479,45 @@ object FedSheetHelper {
                         btnDeny.setOnClickListener { submitDecision(item, "deny", statusTv, btnDeny, btnApprove) }
                         btnApprove.setOnClickListener { submitDecision(item, "approve", statusTv, btnDeny, btnApprove) }
 
+                        val expiredNow = item.expiresAtMs > 0L && item.expiresAtMs <= nowMs
+                        val busyNow = item.approvalId in inFlightIds
+                        if (expiredNow || busyNow) {
+                            btnDeny.isEnabled = false
+                            btnApprove.isEnabled = false
+                            btnDeny.alpha = 0.5f
+                            btnApprove.alpha = 0.5f
+                        }
+                        if (item.expiresAtMs > 0L) {
+                            countdownRows.add(ApprovalCountdownRow(item.approvalId, item.expiresAtMs, tvCd, btnDeny, btnApprove))
+                        }
+
                         card.addView(makeHorizontalButtonBar(activity, btnDeny, btnApprove, rightWeight = 1.4f, topMarginDp = 10f))
                         listBox.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                             bottomMargin = (10 * dp).toInt()
                         })
+                    }
+                    if (countdownRows.isNotEmpty()) {
+                        countdownJob = scope.launch {
+                            while (isAlive()) {
+                                val tNow = System.currentTimeMillis()
+                                var anyPending = false
+                                for (row in countdownRows) {
+                                    val txt = Wave3AndroidLogic.formatApprovalCountdown(row.expiresAtMs, tNow)
+                                    row.tvCountdown.text = txt
+                                    row.tvCountdown.visibility = if (txt.isNotEmpty()) View.VISIBLE else View.GONE
+                                    if (row.expiresAtMs <= tNow) {
+                                        row.btnDeny.isEnabled = false
+                                        row.btnApprove.isEnabled = false
+                                        row.btnDeny.alpha = 0.5f
+                                        row.btnApprove.alpha = 0.5f
+                                    } else {
+                                        anyPending = true
+                                    }
+                                }
+                                if (!anyPending) break
+                                kotlinx.coroutines.delay(1_000L)
+                            }
+                        }
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -2479,7 +2537,10 @@ object FedSheetHelper {
         attachLifecycleAndShow(activity, sheet, root) {
             closed = true
             loadJob?.cancel()
-            decideJob?.cancel()
+            countdownJob?.cancel()
+            activeDecideJobs.values.forEach { it.cancel() }
+            activeDecideJobs.clear()
+            inFlightIds.clear()
         }
         loadApprovals()
     }
@@ -2671,18 +2732,18 @@ object FedSheetHelper {
                     val bodyObj = runCatching { JSONObject(res.body) }.getOrNull()
                     val pairUri = bodyObj?.optString("pair_uri", "").orEmpty().trim()
                     val returnedHostFp = bodyObj?.optString("host_fp", "").orEmpty().trim()
-                    val hostFp = returnedHostFp.ifBlank { hostB.relayPcFp }
+                    val pinnedB = hostB.relayPcFp.trim()
                     val hostNodeId = bodyObj?.optString("host_node_id", "").orEmpty().trim().ifBlank { hostB.relayNodeId }
                     val expMs = bodyObj?.optLong("expires_at_ms", 0L) ?: 0L
-                    val fpMismatch = returnedHostFp.isNotBlank() &&
-                        hostB.relayPcFp.isNotBlank() &&
-                        !returnedHostFp.equals(hostB.relayPcFp, ignoreCase = true)
-                    if (fpMismatch) {
-                        btnStep1.isEnabled = true
-                        btnStep1.text = "下一步：核对双指纹"
-                        tvErr.text = "安全拒绝：主机 B 返回的公钥指纹与本机已钉扎指纹不一致，已中止互配。"
-                        tvErr.visibility = View.VISIBLE
-                    } else if (!res.ok || pairUri.isBlank()) {
+                    // SECURITY (Fail-Closed): Host B MUST return a non-empty host_fp matching the locally pinned
+                    // fingerprint using constant-time comparison; never silently fall back to local hostB.relayPcFp.
+                    val fpValid = returnedHostFp.isNotBlank() &&
+                        pinnedB.isNotBlank() &&
+                        java.security.MessageDigest.isEqual(
+                            returnedHostFp.lowercase(java.util.Locale.US).toByteArray(Charsets.UTF_8),
+                            pinnedB.lowercase(java.util.Locale.US).toByteArray(Charsets.UTF_8)
+                        )
+                    if (!res.ok || pairUri.isBlank()) {
                         val errDetail = bodyObj?.optString("message", "").orEmpty()
                             .ifBlank { bodyObj?.optString("error", "").orEmpty() }
                             .ifBlank { res.error }
@@ -2692,13 +2753,22 @@ object FedSheetHelper {
                         btnStep1.text = "下一步：核对双指纹"
                         tvErr.text = "主机 B 邀请失败：$errDetail"
                         tvErr.visibility = View.VISIBLE
+                    } else if (!fpValid) {
+                        btnStep1.isEnabled = true
+                        btnStep1.text = "下一步：核对双指纹"
+                        tvErr.text = if (returnedHostFp.isBlank()) {
+                            "安全拒绝：主机 B 未返回有效公钥指纹，已中止互配。"
+                        } else {
+                            "安全拒绝：主机 B 返回的公钥指纹与本机已钉扎指纹不一致，已中止互配。"
+                        }
+                        tvErr.visibility = View.VISIBLE
                     } else {
                         renderStep2Confirm(
                             Wave3AndroidLogic.MobileBridgeInviteResult(
                                 ok = true,
                                 pairUri = pairUri,
                                 hostNodeId = hostNodeId,
-                                hostFp = hostFp,
+                                hostFp = returnedHostFp,
                                 expiresAtMs = expMs
                             ),
                             handle
@@ -2788,6 +2858,7 @@ object FedSheetHelper {
                     return@setOnClickListener
                 }
                 tvErr2.visibility = View.GONE
+                btnBack.isEnabled = false
                 btnConfirm.isEnabled = false
                 btnConfirm.text = "正在建立双向互信…"
                 val acceptBody = JSONObject().apply {
@@ -2819,6 +2890,7 @@ object FedSheetHelper {
                             .ifBlank { res.error }
                             .ifBlank { res.code }
                             .ifBlank { "HTTP ${res.status}" }
+                        btnBack.isEnabled = true
                         btnConfirm.isEnabled = true
                         btnConfirm.text = "核对指纹并建立互信"
                         tvErr2.text = "建立互信失败：$errDetail"

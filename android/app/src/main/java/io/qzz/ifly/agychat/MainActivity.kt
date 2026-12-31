@@ -533,6 +533,16 @@ class MainActivity : AppCompatActivity() {
             retryConnection(showToastOnError = true)
         }
         binding.btnHostSwitcher.setOnClickListener { showHostManagerSheet() }
+        binding.btnHostSwitcher.addOnLayoutChangeListener { v, left, _, right, _, oldLeft, _, oldRight, _ ->
+            val w = right - left
+            if (w > 0 && w != (oldRight - oldLeft)) {
+                val d = resources.displayMetrics.density
+                val maxTitleW = (w - v.paddingStart - v.paddingEnd - (18 * d).toInt()).coerceAtLeast((80 * d).toInt())
+                if (binding.tvHostSwitcher.maxWidth != maxTitleW) {
+                    binding.tvHostSwitcher.maxWidth = maxTitleW
+                }
+            }
+        }
         binding.btnFedLockdownPill.setOnClickListener {
             FedSheetHelper.showFedHubSheet(
                 activity = this,
@@ -1835,7 +1845,10 @@ class MainActivity : AppCompatActivity() {
         currentContentMode = mode
         val showSearch = mode != HomeContentMode.WELCOME_SETUP && mode != HomeContentMode.PAIRING
         binding.barSearch.visibility = if (showSearch) View.VISIBLE else View.GONE
-        if (mode != HomeContentMode.LIST) {
+        if (mode != HomeContentMode.LIST &&
+            mode != HomeContentMode.EMPTY_SEARCH &&
+            mode != HomeContentMode.SEARCHING_REMOTE
+        ) {
             binding.barAttentionSummary.visibility = View.GONE
         }
 
@@ -3510,12 +3523,15 @@ class MainActivity : AppCompatActivity() {
                 !c.pinned &&
                 (c.conversationId.isBlank() || c.conversationId !in promotedAStudioIds)
 
-        val primaryChatTabs = if (q.isEmpty() && activeRoleKey.isEmpty()) chatTabs.filter { !isFoldedAStudioTab(it) } else chatTabs
-        val foldedAStudioTabs = if (q.isEmpty() && activeRoleKey.isEmpty()) chatTabs.filter { isFoldedAStudioTab(it) } else emptyList()
+        val allowFoldAStudio = q.isEmpty() &&
+            activeRoleKey.isEmpty() &&
+            activeAttentionFilter == Wave3AndroidLogic.AttentionFilterMode.NONE
+        val primaryChatTabs = if (allowFoldAStudio) chatTabs.filter { !isFoldedAStudioTab(it) } else chatTabs
+        val foldedAStudioTabs = if (allowFoldAStudio) chatTabs.filter { isFoldedAStudioTab(it) } else emptyList()
         val allUnboundHistoryRaw = sortedUnboundHistory(payload).filter { c ->
             RoleFilterLogic.matchesRoleFilter(c.role, activeRoleKey)
         }
-        val foldedAStudioHist = if (q.isEmpty() && activeRoleKey.isEmpty()) allUnboundHistoryRaw.filter { isFoldedAStudioConv(it) } else emptyList()
+        val foldedAStudioHist = if (allowFoldAStudio) allUnboundHistoryRaw.filter { isFoldedAStudioConv(it) } else emptyList()
         val totalFoldedAStudio = foldedAStudioTabs.size + foldedAStudioHist.size
 
         if (primaryChatTabs.isNotEmpty()) {
@@ -3559,19 +3575,17 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        val otherTabs = if (activeAttentionFilter != Wave3AndroidLogic.AttentionFilterMode.NONE) {
-            emptyList()
-        } else {
-            payload.tabs.filter { t ->
-                if (!RoleFilterLogic.matchesRoleFilter(t.role, activeRoleKey)) return@filter false
-                !t.hasAgy && (q.isEmpty() ||
-                    matchesAliasQuery(t.alias, q) ||
-                    t.title.lowercase(Locale.ROOT).contains(q) ||
-                    t.cwd.lowercase(Locale.ROOT).contains(q) ||
-                    t.stateReason.lowercase(Locale.ROOT).contains(q) ||
-                    matchesRoleQuery(t.role, q))
-            }.sortedWith(tabComparator)
-        }
+        val otherTabs = payload.tabs.filter { t ->
+            if (t.hasAgy) return@filter false
+            if (!Wave3AndroidLogic.matchesAttentionFilter(t, activeAttentionFilter)) return@filter false
+            if (!RoleFilterLogic.matchesRoleFilter(t.role, activeRoleKey)) return@filter false
+            q.isEmpty() ||
+                matchesAliasQuery(t.alias, q) ||
+                t.title.lowercase(Locale.ROOT).contains(q) ||
+                t.cwd.lowercase(Locale.ROOT).contains(q) ||
+                t.stateReason.lowercase(Locale.ROOT).contains(q) ||
+                matchesRoleQuery(t.role, q)
+        }.sortedWith(tabComparator)
         if (otherTabs.isNotEmpty()) {
             rows.add(ListRow.Header("other_tabs", "其他活跃终端（右滑置顶 · 长按更多）"))
             otherTabs.forEach { t ->
@@ -4324,6 +4338,53 @@ class MainActivity : AppCompatActivity() {
                 }
                 infoCol.addView(tvName)
                 infoCol.addView(tvSub)
+                if (!isCurrent) {
+                    val otherCached = ChatSessionStore.getCachedConversations(h.id)
+                    if (otherCached != null) {
+                        val otherAtt = Wave3AndroidLogic.computeAttentionCounts(otherCached.tabs)
+                        if (otherAtt.error > 0 || otherAtt.urgent > 0) {
+                            val isNightAtt = ThemeHelper.isNightMode(this@MainActivity)
+                            val attRow = LinearLayout(this).apply {
+                                orientation = LinearLayout.HORIZONTAL
+                                gravity = Gravity.CENTER_VERTICAL
+                                setPadding(0, (4 * dp).toInt(), 0, 0)
+                            }
+                            fun makeAttPill(label: String, fgHex: String, bgHex: String): TextView = TextView(this).apply {
+                                text = label
+                                textSize = 11f
+                                setTypeface(null, Typeface.BOLD)
+                                setTextColor(Color.parseColor(fgHex))
+                                background = android.graphics.drawable.GradientDrawable().apply {
+                                    cornerRadius = 999f * dp
+                                    setColor(Color.parseColor(bgHex))
+                                }
+                                setPadding((7 * dp).toInt(), (2 * dp).toInt(), (7 * dp).toInt(), (2 * dp).toInt())
+                            }
+                            if (otherAtt.error > 0) {
+                                attRow.addView(
+                                    makeAttPill(
+                                        "异常 ${otherAtt.error}",
+                                        if (isNightAtt) "#FCA5A5" else "#B91C1C",
+                                        if (isNightAtt) "#29EF4444" else "#FEF2F2"
+                                    ),
+                                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                        marginEnd = (6 * dp).toInt()
+                                    }
+                                )
+                            }
+                            if (otherAtt.urgent > 0) {
+                                attRow.addView(
+                                    makeAttPill(
+                                        "待处理 ${otherAtt.urgent}",
+                                        if (isNightAtt) "#FBBF24" else "#92400E",
+                                        if (isNightAtt) "#24F59E0B" else "#FFFBEB"
+                                    )
+                                )
+                            }
+                            infoCol.addView(attRow)
+                        }
+                    }
+                }
                 val webCount = cachedWebSessionCounts[h.id] ?: 0
                 if (h.mode == ConnectionMode.RELAY && h.hasRelayConfigured() && webCount > 0) {
                     val isNightUi = ThemeHelper.isNightMode(this@MainActivity)

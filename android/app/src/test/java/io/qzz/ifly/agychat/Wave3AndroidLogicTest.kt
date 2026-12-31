@@ -98,6 +98,14 @@ class Wave3AndroidLogicTest {
             )
         )
         assertEquals(2, Wave3AndroidLogic.countSafeFixable(report))
+        val unknownRiskReport = Wave3AndroidLogic.DoctorReport(
+            overallStatus = "warn",
+            durationMs = 100L,
+            checks = listOf(
+                Wave3AndroidLogic.DoctorCheckItem("x", "未知风险项", "warn", "待定", fixable = true, fixActionId = "act_x", fixRisk = "destructive")
+            )
+        )
+        assertEquals(0, Wave3AndroidLogic.countSafeFixable(unknownRiskReport))
         val summary = Wave3AndroidLogic.summarizeDoctorReport(report)
         assertTrue(summary.contains("2 项正常"))
         assertTrue(summary.contains("3 项异常"))

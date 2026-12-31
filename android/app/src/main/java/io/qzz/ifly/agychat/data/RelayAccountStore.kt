@@ -257,8 +257,9 @@ object RelayAccountStore {
         if (primarySub == sub) {
             primarySub = accounts.keys.firstOrNull().orEmpty()
         }
-        if (removed || !loadFailedDueToStoreError) {
-            loadFailedDueToStoreError = false
+        // SECURITY: Never clear loadFailedDueToStoreError or overwrite unreadable disk ciphertext
+        // when removing an in-memory-only account during a Keystore transient outage.
+        if (!loadFailedDueToStoreError && removed) {
             persistLocked()
         }
     }

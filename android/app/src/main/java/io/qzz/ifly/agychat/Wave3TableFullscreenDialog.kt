@@ -50,12 +50,29 @@ class Wave3TableFullscreenDialog(
     private var scaleAccum: Float = 1f
     private var lastPinchRenderMs: Long = 0L
     private var renderGridRef: (() -> Unit)? = null
+    private var pinchCancelledChildren: Boolean = false
+    private var bodyHScrollRef: HorizontalScrollView? = null
+    private var headerHScrollRef: HorizontalScrollView? = null
+    private var bodyVScrollRef: ScrollView? = null
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         val sd = scaleDetector
-        if (sd != null && ev.pointerCount >= 2) {
+        if (sd != null) {
             sd.onTouchEvent(ev)
-            if (sd.isInProgress) return true
+            if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
+                val wasPinching = pinchCancelledChildren
+                pinchCancelledChildren = false
+                if (wasPinching) return true
+            } else if (sd.isInProgress || ev.pointerCount >= 2) {
+                if (!pinchCancelledChildren) {
+                    pinchCancelledChildren = true
+                    val cancelEv = MotionEvent.obtain(ev)
+                    cancelEv.action = MotionEvent.ACTION_CANCEL
+                    super.dispatchTouchEvent(cancelEv)
+                    cancelEv.recycle()
+                }
+                return true
+            }
         }
         return super.dispatchTouchEvent(ev)
     }
@@ -135,7 +152,7 @@ class Wave3TableFullscreenDialog(
             onCopyMarkdown(table.rawMarkdown)
         }
 
-        topBar.addView(btnClose, LinearLayout.LayoutParams((44 * dp).toInt(), (44 * dp).toInt()))
+        topBar.addView(btnClose, LinearLayout.LayoutParams((48 * dp).toInt(), (48 * dp).toInt()))
         topBar.addView(tvTitle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         topBar.addView(btnZoomOut, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (4 * dp).toInt() })
         topBar.addView(btnZoomIn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (4 * dp).toInt() })
@@ -149,6 +166,13 @@ class Wave3TableFullscreenDialog(
         root.addView(gridHost, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         renderGrid = {
+            val prevHScroll = bodyHScrollRef
+            val prevVScroll = bodyVScrollRef
+            val prevMaxX = prevHScroll?.let { hs -> (hs.getChildAt(0)?.width ?: 0) - hs.width }?.coerceAtLeast(0) ?: 0
+            val prevMaxY = prevVScroll?.let { vs -> (vs.getChildAt(0)?.height ?: 0) - vs.height }?.coerceAtLeast(0) ?: 0
+            val ratioX = if (prevMaxX > 0 && prevHScroll != null) (prevHScroll.scrollX.toFloat() / prevMaxX).coerceIn(0f, 1f) else 0f
+            val ratioY = if (prevMaxY > 0 && prevVScroll != null) (prevVScroll.scrollY.toFloat() / prevMaxY).coerceIn(0f, 1f) else 0f
+
             gridHost.removeAllViews()
             val colCount = table.headers.size
             val colWidths = IntArray(colCount) { c ->
@@ -247,12 +271,26 @@ class Wave3TableFullscreenDialog(
                 isVerticalScrollBarEnabled = true
                 addView(bodyHScroll)
             }
+            headerHScrollRef = headerHScroll
+            bodyHScrollRef = bodyHScroll
+            bodyVScrollRef = bodyVScroll
             gridHost.addView(headerHScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             gridHost.addView(
                 View(hostContext).apply { setBackgroundColor(borderColor) },
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dividerPx)
             )
             gridHost.addView(bodyVScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+            if (ratioX > 0f || ratioY > 0f) {
+                bodyHScroll.post {
+                    val newMaxX = ((bodyHScroll.getChildAt(0)?.width ?: 0) - bodyHScroll.width).coerceAtLeast(0)
+                    val newMaxY = ((bodyVScroll.getChildAt(0)?.height ?: 0) - bodyVScroll.height).coerceAtLeast(0)
+                    val targetX = (ratioX * newMaxX).toInt()
+                    val targetY = (ratioY * newMaxY).toInt()
+                    headerHScroll.scrollTo(targetX, 0)
+                    bodyHScroll.scrollTo(targetX, 0)
+                    bodyVScroll.scrollTo(0, targetY)
+                }
+            }
         }
 
         renderGridRef = renderGrid

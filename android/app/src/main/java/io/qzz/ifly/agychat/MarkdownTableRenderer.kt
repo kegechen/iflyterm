@@ -280,14 +280,19 @@ object MarkdownTableRenderer {
             textSize = 11f
             setTextColor(ContextCompat.getColor(context, R.color.text_muted))
             maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
         }
         headerBar.addView(tvMeta, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
+        val actionAccentColor = ContextCompat.getColor(context, R.color.accent_blue_text)
         fun makeActionChip(label: String): TextView = TextView(context).apply {
             text = label
             textSize = 11.5f
-            setTextColor(ContextCompat.getColor(context, R.color.accent_blue))
-            setPadding((8 * dp).toInt(), (3 * dp).toInt(), (8 * dp).toInt(), (3 * dp).toInt())
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(actionAccentColor)
+            gravity = Gravity.CENTER_VERTICAL
+            minHeight = (44 * dp).toInt()
+            setPadding((8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
             isClickable = true
             isFocusable = true
         }
@@ -295,8 +300,7 @@ object MarkdownTableRenderer {
         val btnToggleMode = makeActionChip(if (cardMode) "表格视图" else "卡片视图")
         val btnFullscreen = if (allowFullscreen) {
             makeActionChip("全屏").apply {
-                minHeight = (44 * dp).toInt()
-                val icon = FedUiHelper.buildTintedIcon(context, R.drawable.ic_table_expand, ContextCompat.getColor(context, R.color.accent_blue_text), 13f)
+                val icon = FedUiHelper.buildTintedIcon(context, R.drawable.ic_table_expand, actionAccentColor, 13f)
                 setCompoundDrawablesRelative(icon, null, null, null)
                 compoundDrawablePadding = (4 * dp).toInt()
             }

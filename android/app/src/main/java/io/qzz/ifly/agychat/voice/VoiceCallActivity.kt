@@ -1444,7 +1444,7 @@ class VoiceCallActivity : AppCompatActivity() {
     }
 
     private fun applyDrivingModeLayout(st: VoiceSessionService.UiState) {
-        val hasDecision = VoiceWave2Logic.hasActiveDecisionCard(st.focusState)
+        val hasDecision = decisionCardScroll.visibility == View.VISIBLE
         drivingModeBtn.background = circleRippleBg(
             if (drivingBlindMode) 0xFF1D4ED8.toInt() else 0x1FFFFFFF,
             0x44FFFFFF

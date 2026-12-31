@@ -1925,7 +1925,7 @@ class VoiceSessionService : Service() {
                 AgyChatApp.instance.api.saveServerDraft(
                     wtPid = targetPid,
                     conversationId = targetConvId,
-                    text = draftText,
+                    text = persistedText,
                     hostTag = tag
                 )
             }

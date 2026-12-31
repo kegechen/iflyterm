@@ -105,8 +105,9 @@ object Wave3RoundtableSheetHelper {
             textSize = 15f
             setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
             gravity = Gravity.CENTER
-            minWidth = (44 * dp).toInt()
+            minWidth = (48 * dp).toInt()
             minHeight = (48 * dp).toInt()
+            contentDescription = "关闭"
             background = rippleBg(activity, dp, Color.TRANSPARENT, Color.TRANSPARENT, 10f)
             isClickable = true
             isFocusable = true
@@ -292,6 +293,7 @@ object Wave3RoundtableSheetHelper {
         val roundViews = mutableListOf<Pair<Int, TextView>>()
         val insetV = (5 * dp).toInt()
         val accentBlue = ContextCompat.getColor(activity, R.color.accent_blue)
+        val accentBlueText = ContextCompat.getColor(activity, R.color.accent_blue_text)
         val pillBg = ContextCompat.getColor(activity, R.color.bg_badge)
         val borderSubtle = ContextCompat.getColor(activity, R.color.border_subtle)
         val textSec = ContextCompat.getColor(activity, R.color.text_secondary)
@@ -320,6 +322,7 @@ object Wave3RoundtableSheetHelper {
             val tv = TextView(activity).apply {
                 text = mLabel
                 textSize = 12f
+                maxLines = 1
                 setTypeface(null, Typeface.BOLD)
                 gravity = Gravity.CENTER
                 minHeight = (44 * dp).toInt()
@@ -335,11 +338,11 @@ object Wave3RoundtableSheetHelper {
                 marginEnd = (6 * dp).toInt()
             })
         }
-        configRow.addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
         for (r in 1..3) {
             val tv = TextView(activity).apply {
                 text = "${r} 轮"
                 textSize = 12f
+                maxLines = 1
                 setTypeface(null, Typeface.BOLD)
                 gravity = Gravity.CENTER
                 minHeight = (44 * dp).toInt()
@@ -356,8 +359,14 @@ object Wave3RoundtableSheetHelper {
             })
         }
         refreshConfigPills()
+        val configScroll = HorizontalScrollView(activity).apply {
+            isHorizontalScrollBarEnabled = false
+            isHorizontalFadingEdgeEnabled = true
+            setFadingEdgeLength((14 * dp).toInt())
+            addView(configRow)
+        }
         body.addView(ThemeHelper.createFieldLabel(activity, "讨论模式与轮次硬上限（最多 3 轮）"))
-        body.addView(configRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+        body.addView(configScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = (8 * dp).toInt()
         })
 
@@ -385,11 +394,11 @@ object Wave3RoundtableSheetHelper {
                         activity,
                         dp,
                         if (chosen) ContextCompat.getColor(activity, R.color.bg_option_selected) else ContextCompat.getColor(activity, R.color.bg_card),
-                        if (chosen) accentBlue else borderSubtle,
+                        if (chosen) accentBlueText else borderSubtle,
                         10f
                     )
-                    checkTv.text = if (chosen) "✓ 已选" else "选择"
-                    checkTv.setTextColor(if (chosen) accentBlue else textSec)
+                    checkTv.text = if (chosen) "✓\uFE0E 已选" else "选择"
+                    checkTv.setTextColor(if (chosen) accentBlueText else textSec)
                 }
             }
             for (tab in liveAgyTabs) {
@@ -579,8 +588,9 @@ object Wave3RoundtableSheetHelper {
             textSize = 15f
             setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
             gravity = Gravity.CENTER
-            minWidth = (44 * dp).toInt()
-            minHeight = (44 * dp).toInt()
+            minWidth = (48 * dp).toInt()
+            minHeight = (48 * dp).toInt()
+            contentDescription = "关闭"
             background = rippleBg(activity, dp, Color.TRANSPARENT, Color.TRANSPARENT, 8f)
             isClickable = true
             isFocusable = true
@@ -620,6 +630,7 @@ object Wave3RoundtableSheetHelper {
         }
         val tvRoundPill = TextView(activity).apply {
             textSize = 11.5f
+            maxLines = 1
             fontFeatureSettings = "tnum"
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor(if (night) "#A5B4FC" else "#4338CA"))
@@ -630,6 +641,7 @@ object Wave3RoundtableSheetHelper {
         val btnNextRound = TextView(activity).apply {
             text = "下一轮"
             textSize = 12f
+            maxLines = 1
             setTypeface(null, Typeface.BOLD)
             gravity = Gravity.CENTER
             minHeight = (44 * dp).toInt()
@@ -645,6 +657,7 @@ object Wave3RoundtableSheetHelper {
         val btnConverge = TextView(activity).apply {
             text = "总结共识"
             textSize = 12f
+            maxLines = 1
             setTypeface(null, Typeface.BOLD)
             gravity = Gravity.CENTER
             minHeight = (44 * dp).toInt()
@@ -660,6 +673,7 @@ object Wave3RoundtableSheetHelper {
         val btnStopAll = TextView(activity).apply {
             text = "暂停全员"
             textSize = 12f
+            maxLines = 1
             setTypeface(null, Typeface.BOLD)
             gravity = Gravity.CENTER
             minHeight = (44 * dp).toInt()
@@ -669,14 +683,27 @@ object Wave3RoundtableSheetHelper {
                 0, insetV, 0, insetV
             )
             setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
+            val stopIcon = FedUiHelper.buildTintedIcon(activity, R.drawable.ic_roundtable_stop, Color.WHITE, 13f)
+            setCompoundDrawablesRelative(stopIcon, null, null, null)
+            compoundDrawablePadding = (4 * dp).toInt()
             isClickable = true
             isFocusable = true
             contentDescription = "立即暂停全员圆桌讨论"
         }
-        ctrlRow.addView(tvRoundPill)
-        ctrlRow.addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
-        ctrlRow.addView(btnNextRound, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (6 * dp).toInt() })
-        ctrlRow.addView(btnConverge, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (6 * dp).toInt() })
+        val ctrlLeftRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        ctrlLeftRow.addView(tvRoundPill, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (6 * dp).toInt() })
+        ctrlLeftRow.addView(btnNextRound, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (6 * dp).toInt() })
+        ctrlLeftRow.addView(btnConverge, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (4 * dp).toInt() })
+        val ctrlLeftScroll = HorizontalScrollView(activity).apply {
+            isHorizontalScrollBarEnabled = false
+            isHorizontalFadingEdgeEnabled = true
+            setFadingEdgeLength((14 * dp).toInt())
+            addView(ctrlLeftRow)
+        }
+        ctrlRow.addView(ctrlLeftScroll, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (6 * dp).toInt() })
         ctrlRow.addView(btnStopAll)
         seatStripWrap.addView(ctrlRow)
         root.addView(
@@ -762,7 +789,7 @@ object Wave3RoundtableSheetHelper {
             for (seat in rt.seats) {
                 val rc = UiFormatHelper.resolveRoleColor(activity, seat.colorSlot)
                 val stateMark = when (seat.state) {
-                    "replied" -> "✓ "
+                    "replied" -> "✓\uFE0E "
                     "thinking" -> "● "
                     "timed_out" -> "- "
                     "stopped" -> "× "

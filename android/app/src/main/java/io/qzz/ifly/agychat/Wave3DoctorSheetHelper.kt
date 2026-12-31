@@ -186,16 +186,17 @@ object Wave3DoctorSheetHelper {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, (12 * dp).toInt(), 0, 0)
         }
-        val btnCopyBundle = MaterialButton(
-            activity,
-            null,
-            com.google.android.material.R.attr.materialButtonOutlinedStyle
-        ).apply {
+        val btnCopyBundle = MaterialButton(activity).apply {
             text = "复制脱敏诊断包"
             textSize = 13f
             minHeight = (48 * dp).toInt()
             insetTop = 0
             insetBottom = 0
+            setPadding((10 * dp).toInt(), 0, (10 * dp).toInt(), 0)
+            backgroundTintList = ColorStateList.valueOf(Color.parseColor(if (night) "#1E293B" else "#E8EEF6"))
+            setTextColor(Color.parseColor(if (night) "#E2E8F0" else "#1E293B"))
+            strokeColor = ColorStateList.valueOf(ContextCompat.getColor(activity, R.color.border_subtle))
+            strokeWidth = (1 * dp).toInt().coerceAtLeast(1)
         }
         val btnFixAllSafe = MaterialButton(activity).apply {
             text = "一键自愈安全项"
@@ -203,6 +204,7 @@ object Wave3DoctorSheetHelper {
             minHeight = (48 * dp).toInt()
             insetTop = 0
             insetBottom = 0
+            setPadding((10 * dp).toInt(), 0, (10 * dp).toInt(), 0)
             backgroundTintList = ColorStateList.valueOf(Color.parseColor("#2563EB"))
             setTextColor(Color.WHITE)
             isEnabled = false
@@ -216,10 +218,20 @@ object Wave3DoctorSheetHelper {
             !closed && !activity.isFinishing && !activity.isDestroyed &&
                 app.currentHostEpoch() == reqTag.epoch && app.getActiveHostId() == reqTag.hostId
 
+        var isBusy = false
+        val rowFixButtons = mutableListOf<TextView>()
         lateinit var renderReport: (Wave3AndroidLogic.DoctorReport) -> Unit
         lateinit var executeFix: (List<String>, Boolean) -> Unit
 
+        fun setRowFixButtonsEnabled(enabled: Boolean) {
+            for (btn in rowFixButtons) {
+                btn.isEnabled = enabled
+                btn.alpha = if (enabled) 1f else 0.5f
+            }
+        }
+
         fun renderLoading(msg: String) {
+            isBusy = true
             summarySpinner.visibility = View.VISIBLE
             summaryIcon.visibility = View.GONE
             summaryText.text = msg
@@ -233,9 +245,11 @@ object Wave3DoctorSheetHelper {
             btnRefresh.alpha = 0.5f
             btnFixAllSafe.isEnabled = false
             btnFixAllSafe.alpha = 0.5f
+            setRowFixButtonsEnabled(false)
         }
 
         fun renderError(errMsg: String) {
+            isBusy = false
             summarySpinner.visibility = View.GONE
             summaryIcon.visibility = View.VISIBLE
             val failFg = Color.parseColor(if (night) "#FCA5A5" else "#B91C1C")
@@ -246,6 +260,7 @@ object Wave3DoctorSheetHelper {
             summaryBanner.background = boxBg(failBg, Color.TRANSPARENT, 10f)
             btnRefresh.isEnabled = true
             btnRefresh.alpha = 1f
+            rowFixButtons.clear()
             checksContainer.removeAllViews()
             checksContainer.addView(TextView(activity).apply {
                 text = "若电脑端版本较旧尚未支持 /api/doctor，请先升级电脑端 iFlyTerm，或点击「连接诊断日志」查看本地隧道日志。"
@@ -257,6 +272,7 @@ object Wave3DoctorSheetHelper {
         }
 
         renderReport = { report ->
+            isBusy = false
             lastReport = report
             summarySpinner.visibility = View.GONE
             summaryIcon.visibility = View.VISIBLE
@@ -287,10 +303,16 @@ object Wave3DoctorSheetHelper {
             summaryBanner.background = boxBg(bannerBg, Color.TRANSPARENT, 10f)
 
             val safeFixCount = Wave3AndroidLogic.countSafeFixable(report)
-            btnFixAllSafe.text = if (safeFixCount > 0) "一键自愈安全项（$safeFixCount）" else "安全项均健康"
+            val hasAnyIssue = report.checks.any { it.status != "ok" }
+            btnFixAllSafe.text = when {
+                safeFixCount > 0 -> "一键自愈安全项（$safeFixCount）"
+                hasAnyIssue -> "无安全自动修复项"
+                else -> "安全项均健康"
+            }
             btnFixAllSafe.isEnabled = safeFixCount > 0
             btnFixAllSafe.alpha = if (safeFixCount > 0) 1f else 0.5f
 
+            rowFixButtons.clear()
             checksContainer.removeAllViews()
             val cardBg = ContextCompat.getColor(activity, R.color.bg_card)
             val border = ContextCompat.getColor(activity, R.color.border_subtle)
@@ -304,6 +326,7 @@ object Wave3DoctorSheetHelper {
                     "warn" -> R.drawable.ic_doctor_warn to Color.parseColor(if (night) "#FBBF24" else "#92400E")
                     else -> R.drawable.ic_doctor_pass to Color.parseColor(if (night) "#4ADE80" else "#166534")
                 }
+                val hasFixBtn = item.fixable && item.status != "ok" && item.fixActionId.isNotBlank()
                 val rowCard = LinearLayout(activity).apply {
                     orientation = LinearLayout.VERTICAL
                     background = boxBg(cardBg, border, 10f)
@@ -313,8 +336,8 @@ object Wave3DoctorSheetHelper {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     minimumHeight = (56 * dp).toInt()
-                    isClickable = true
-                    isFocusable = true
+                    isClickable = !hasFixBtn
+                    isFocusable = !hasFixBtn
                 }
                 val ivStatus = ImageView(activity).apply {
                     setImageDrawable(FedUiHelper.buildTintedIcon(activity, stIconRes, stFg, 20f))
@@ -350,8 +373,9 @@ object Wave3DoctorSheetHelper {
                     visibility = if (expandedIds.contains(item.id)) View.VISIBLE else View.GONE
                 }
 
-                if (item.fixable && item.status != "ok" && item.fixActionId.isNotBlank()) {
-                    val isConfirm = item.fixRisk == "confirm"
+                if (hasFixBtn) {
+                    // Fail-closed allowlist: only explicit fixRisk == "safe" bypasses confirm dialog.
+                    val isConfirm = item.fixRisk != "safe"
                     val btnFill = if (isConfirm) Color.parseColor("#B45309") else Color.parseColor("#2563EB")
                     val btnFix = TextView(activity).apply {
                         text = item.fixLabel.ifBlank { "一键修复" }
@@ -359,6 +383,9 @@ object Wave3DoctorSheetHelper {
                         setTypeface(null, Typeface.BOLD)
                         setTextColor(Color.WHITE)
                         gravity = Gravity.CENTER
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                        maxWidth = (128 * dp).toInt()
                         minHeight = (44 * dp).toInt()
                         val insetV = (5 * dp).toInt()
                         background = InsetDrawable(rippleBg(btnFill, Color.TRANSPARENT, 8f), 0, insetV, 0, insetV)
@@ -366,6 +393,7 @@ object Wave3DoctorSheetHelper {
                         isClickable = true
                         isFocusable = true
                         setOnClickListener {
+                            if (isBusy) return@setOnClickListener
                             if (isConfirm) {
                                 ThemeHelper.showConfirmSheet(
                                     context = activity,
@@ -381,9 +409,11 @@ object Wave3DoctorSheetHelper {
                             }
                         }
                     }
+                    rowFixButtons.add(btnFix)
                     topRow.addView(btnFix)
                     textCol.isClickable = true
                     textCol.isFocusable = true
+                    textCol.contentDescription = "${item.title}，${item.summary}，点击展开或收起技术详情"
                     textCol.setOnClickListener {
                         if (expandedIds.contains(item.id)) {
                             expandedIds.remove(item.id)
@@ -426,7 +456,8 @@ object Wave3DoctorSheetHelper {
             }
         }
 
-        fun loadDoctor(refresh: Boolean) {
+        fun loadDoctor(refresh: Boolean, force: Boolean = false) {
+            if (isBusy && !force) return
             activeJob?.cancel()
             renderLoading("正在巡检 5 项核心链路…")
             activeJob = scope.launch {
@@ -444,32 +475,34 @@ object Wave3DoctorSheetHelper {
         }
 
         executeFix = { actionIds, confirmHighImpact ->
-            activeJob?.cancel()
-            renderLoading("正在执行安全自愈修复…")
-            activeJob = scope.launch {
-                try {
-                    val res = withContext(Dispatchers.IO) {
-                        app.api.runDoctorFix(actionIds, confirmHighImpact, reqTag)
+            if (!isBusy) {
+                activeJob?.cancel()
+                renderLoading(if (confirmHighImpact) "正在执行高影响修复…" else "正在执行安全自愈修复…")
+                activeJob = scope.launch {
+                    try {
+                        val res = withContext(Dispatchers.IO) {
+                            app.api.runDoctorFix(actionIds, confirmHighImpact, reqTag)
+                        }
+                        if (!isAlive()) return@launch
+                        val okCount = res.results.count { it.ok }
+                        val msgSummary = res.results.joinToString("；") { it.message.ifBlank { it.actionId } }
+                        Toast.makeText(
+                            activity,
+                            if (msgSummary.isNotBlank()) msgSummary.take(80) else "已完成 $okCount 项修复",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        if (res.report != null) {
+                            renderReport(res.report)
+                        } else {
+                            loadDoctor(refresh = true, force = true)
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        if (t is HostSwitchingException || !isAlive()) return@launch
+                        Toast.makeText(activity, "修复失败：${t.message}", Toast.LENGTH_LONG).show()
+                        lastReport?.let { renderReport(it) } ?: renderError(t.message ?: "修复失败")
                     }
-                    if (!isAlive()) return@launch
-                    val okCount = res.results.count { it.ok }
-                    val msgSummary = res.results.joinToString("；") { it.message.ifBlank { it.actionId } }
-                    Toast.makeText(
-                        activity,
-                        if (msgSummary.isNotBlank()) msgSummary.take(80) else "已完成 $okCount 项修复",
-                        Toast.LENGTH_LONG
-                    ).show()
-                    if (res.report != null) {
-                        renderReport(res.report)
-                    } else {
-                        loadDoctor(refresh = true)
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (t: Throwable) {
-                    if (t is HostSwitchingException || !isAlive()) return@launch
-                    Toast.makeText(activity, "修复失败：${t.message}", Toast.LENGTH_LONG).show()
-                    lastReport?.let { renderReport(it) } ?: renderError(t.message ?: "修复失败")
                 }
             }
         }

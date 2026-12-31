@@ -149,7 +149,7 @@ object Wave3AndroidLogic {
     )
 
     fun countSafeFixable(report: DoctorReport): Int =
-        report.checks.count { it.status != "ok" && it.fixable && it.fixRisk != "confirm" && it.fixActionId.isNotBlank() }
+        report.checks.count { it.status != "ok" && it.fixable && it.fixRisk == "safe" && it.fixActionId.isNotBlank() }
 
     fun summarizeDoctorReport(report: DoctorReport): String {
         val total = report.checks.size

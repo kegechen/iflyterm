@@ -38,6 +38,9 @@
                 android:layout_height="wrap_content"
                 android:clickable="true"
                 android:focusable="true"
+                android:fontFeatureSettings="tnum"
+                android:gravity="center_vertical"
+                android:minHeight="36dp"
                 android:text="深度思考 · 点击展开 ▾"
                 android:textColor="@color/text_secondary"
                 android:textSize="12sp" />

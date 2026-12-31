@@ -10728,6 +10728,7 @@ class ChatMessageAdapter(
                         b.tvThinkingBody.visibility = View.VISIBLE
                         b.tvThinkingBody.maxLines = Integer.MAX_VALUE
                         b.tvThinkingBody.ellipsize = null
+                        b.tvThinkingBody.setTextIsSelectable(true)
                         b.llThinkingFooter.visibility = View.VISIBLE
                         if (!b.tvThinkingBody.hasSelection()) {
                             b.tvThinkingBody.text = item.thinking
@@ -10744,12 +10745,20 @@ class ChatMessageAdapter(
                         )
                     }
                     isStreamingThinking -> {
-                        // W3-D: 3-line live peek while thinking streams (never pushes content off-screen)
+                        // W3-D: 3-line live tail peek while thinking streams (Android ignores TruncateAt.START on multi-line TextView)
                         b.tvThinkingToggle.text = "$summaryPrefix · 展开全文 ▾"
                         b.tvThinkingBody.visibility = View.VISIBLE
+                        b.tvThinkingBody.setTextIsSelectable(false)
                         b.tvThinkingBody.maxLines = 3
-                        b.tvThinkingBody.ellipsize = android.text.TextUtils.TruncateAt.START
-                        b.tvThinkingBody.text = item.thinking.trim()
+                        b.tvThinkingBody.ellipsize = android.text.TextUtils.TruncateAt.END
+                        val rawTrim = item.thinking.trim()
+                        val rawLines = rawTrim.lines().filter { it.isNotBlank() }
+                        val tailPeek = when {
+                            rawLines.size > 3 -> "…" + rawLines.takeLast(3).joinToString("\n")
+                            rawTrim.length > 160 -> "…" + rawTrim.takeLast(158)
+                            else -> rawTrim
+                        }
+                        b.tvThinkingBody.text = tailPeek
                         b.llThinkingFooter.visibility = View.GONE
                         selectionController.detach(b.tvThinkingBody)
                     }
@@ -12306,33 +12315,42 @@ class ChatMessageAdapter(
                     val detail = extractToolDetail(runningTool, 36)
                     when {
                         activeName.isNotBlank() && detail.isNotBlank() ->
-                            "$icon ${catSummary.categoryText} · 执行中: $activeName · $detail"
+                            "$icon ${catSummary.categoryText} · $activeName · $detail"
                         activeName.isNotBlank() ->
-                            "$icon ${catSummary.categoryText} · 执行中: $activeName"
-                        else -> "$icon ${catSummary.categoryText} · 执行中"
+                            "$icon ${catSummary.categoryText} · $activeName"
+                        else -> "$icon ${catSummary.categoryText}"
                     }
                 }
                 "warn", "error" -> {
                     val errName = errorTool?.name.orEmpty()
                     val detail = extractToolDetail(errorTool, 42)
-                    val prefix = "${errorCount} 项失败"
                     when {
                         errName.isNotBlank() && detail.isNotBlank() ->
-                            "$icon ${catSummary.categoryText} · $prefix: $errName · $detail"
+                            "$icon ${catSummary.categoryText} · $errName · $detail"
                         errName.isNotBlank() ->
-                            "$icon ${catSummary.categoryText} · $prefix: $errName"
-                        else -> "$icon ${catSummary.categoryText} · $prefix"
+                            "$icon ${catSummary.categoryText} · $errName"
+                        else -> "$icon ${catSummary.categoryText}"
                     }
                 }
-                else -> "$icon ${catSummary.categoryText} · 全部成功"
+                else -> "$icon ${catSummary.categoryText}"
             }
             b.tvToolHeader.text = headerText
-            val headerColor = when (status) {
-                "running", "warn" -> R.color.status_amber_text
-                "error" -> R.color.status_red_text
-                else -> R.color.status_green_text
+            val ctx = b.root.context
+            val isNightTool = ThemeHelper.isNightMode(ctx)
+            val dpTool = ctx.resources.displayMetrics.density
+            b.tvToolHeader.setTextColor(ContextCompat.getColor(ctx, R.color.text_primary))
+            val (badgeLabel, badgeFgHex, badgeBgHex) = when (status) {
+                "running" -> Triple("执行中", if (isNightTool) "#FBBF24" else "#92400E", if (isNightTool) "#24F59E0B" else "#FFFBEB")
+                "warn", "error" -> Triple("${errorCount} 项失败", if (isNightTool) "#FCA5A5" else "#B91C1C", if (isNightTool) "#29EF4444" else "#FEF2F2")
+                else -> Triple("全部成功", if (isNightTool) "#4ADE80" else "#166534", if (isNightTool) "#2422C55E" else "#F0FDF4")
             }
-            b.tvToolHeader.setTextColor(ContextCompat.getColor(b.root.context, headerColor))
+            b.tvToolStatusBadge.visibility = View.VISIBLE
+            b.tvToolStatusBadge.text = badgeLabel
+            b.tvToolStatusBadge.setTextColor(Color.parseColor(badgeFgHex))
+            b.tvToolStatusBadge.background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = 999f * dpTool
+                setColor(Color.parseColor(badgeBgHex))
+            }
 
             val open = expandedSet.contains(groupKey)
             b.tvToolExpandHint.text = if (open) "收起 ▴" else "展开 ▾"
@@ -12381,6 +12399,7 @@ class ChatMessageAdapter(
         ) {
             b.llToolGroupChildren.visibility = View.GONE
             b.llToolGroupChildren.removeAllViews()
+            b.tvToolStatusBadge.visibility = View.GONE
             b.btnToolCopyAll.visibility = View.VISIBLE
             b.btnToolSelectText.visibility = View.VISIBLE
             b.btnToolCollapseBottom.text = "收起 ▴"
@@ -12459,7 +12478,7 @@ class ChatMessageAdapter(
                 if (item.thinking.isNotBlank()) {
                     sb.append("[思考] ").append(item.thinking).append("\n\n")
                 }
-                item.tools.forEachIndexed { idx, t ->
+                Wave3AndroidLogic.orderToolsFailedFirst(item.tools).forEachIndexed { idx, t ->
                     if (idx > 0) sb.append("\n────────────────\n")
                     sb.append("• ").append(t.name)
                     if (t.exitCode != null) sb.append(" (exit=").append(t.exitCode).append(")")

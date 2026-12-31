@@ -1230,6 +1230,7 @@ object ConnectionStatusSheetHelper {
         body.addView(footerRow)
 
         // W3-B DoctorEngine 5-Item Health Self-Check & Auto-Fix entry
+        val doctorAccentFg = ContextCompat.getColor(activity, R.color.accent_blue_text)
         val btnDoctorCheck = MaterialButton(
             activity,
             null,
@@ -1240,7 +1241,9 @@ object ConnectionStatusSheetHelper {
             minHeight = (44 * dp).toInt()
             insetTop = 0
             insetBottom = 0
+            setTextColor(doctorAccentFg)
             setIconResource(R.drawable.ic_doctor_shield)
+            iconTint = ColorStateList.valueOf(doctorAccentFg)
             iconSize = (16 * dp).toInt()
             iconPadding = (6 * dp).toInt()
             setOnClickListener {
