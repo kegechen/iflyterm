@@ -113,7 +113,17 @@ type authPromptManager struct {
 	listenPorts      map[uint16]bool
 	lastMobileSeenAt time.Time
 	onChange         func()
+	extraOnChange    []func()
 	nowFn            func() time.Time
+}
+
+func (m *authPromptManager) AddOnChangeListener(fn func()) {
+	if m == nil || fn == nil {
+		return
+	}
+	m.mu.Lock()
+	m.extraOnChange = append(m.extraOnChange, fn)
+	m.mu.Unlock()
 }
 
 func newAuthPromptManager(onChange func()) *authPromptManager {
@@ -196,6 +206,17 @@ func (m *authPromptManager) now() time.Time {
 func (m *authPromptManager) notifyChange() {
 	if m.onChange != nil {
 		m.onChange()
+	}
+	m.mu.Lock()
+	if len(m.extraOnChange) == 0 {
+		m.mu.Unlock()
+		return
+	}
+	extras := make([]func(), len(m.extraOnChange))
+	copy(extras, m.extraOnChange)
+	m.mu.Unlock()
+	for _, fn := range extras {
+		fn()
 	}
 }
 

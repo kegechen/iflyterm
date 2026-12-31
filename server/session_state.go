@@ -40,9 +40,10 @@ const (
 
 // sessionStateView is the normalized output of the unified 5-state resolver.
 type sessionStateView struct {
-	State  string
-	Reason string
-	Seq    int
+	State     string
+	Reason    string
+	Seq       int
+	MainState string // pre-activity-promotion state of the main session itself
 }
 
 func authPromptStateReason(p *PendingAuthPrompt) string {
@@ -708,9 +709,10 @@ func resolveSessionState(in sessionStateInputs) sessionStateView {
 	// 1. Hard blocking auth / TUI confirmation prompt always takes top precedence and is never dismissed.
 	if in.AuthPrompt != nil {
 		return sessionStateView{
-			State:  stateNeedsReview,
-			Reason: authPromptStateReason(in.AuthPrompt),
-			Seq:    in.StateSeq,
+			State:     stateNeedsReview,
+			Reason:    authPromptStateReason(in.AuthPrompt),
+			Seq:       in.StateSeq,
+			MainState: stateNeedsReview,
 		}
 	}
 
@@ -734,7 +736,7 @@ func resolveSessionState(in sessionStateInputs) sessionStateView {
 	isStructuredReview := (tState == stateNeedsReview && tReason != reasonDecisionPending) || hState == stateNeedsReview
 	if isStructuredReview {
 		st, r := resolveEffectiveRunStateWithReason(tState, tReason, hState, hReason, in.LiveTitle)
-		return sessionStateView{State: st, Reason: r, Seq: in.StateSeq}
+		return sessionStateView{State: st, Reason: r, Seq: in.StateSeq, MainState: st}
 	}
 
 	// 3. Auto-retry exhausted promotes non-running sessions to error ("重试耗尽").
@@ -747,9 +749,10 @@ func resolveSessionState(in sessionStateInputs) sessionStateView {
 		effCheck, _ = promoteRunStateForActivityWithTimers(effCheck, "", in.RunningTasks, in.RunningSubagents, 0)
 		if effCheck != stateRunning {
 			return sessionStateView{
-				State:  stateError,
-				Reason: reasonRetryExhausted,
-				Seq:    in.StateSeq,
+				State:     stateError,
+				Reason:    reasonRetryExhausted,
+				Seq:       in.StateSeq,
+				MainState: stateError,
 			}
 		}
 	}
@@ -763,17 +766,18 @@ func resolveSessionState(in sessionStateInputs) sessionStateView {
 		baseTState = stateIdle
 		baseTReason = ""
 	}
-	st, r := resolveEffectiveRunStateWithReason(baseTState, baseTReason, hState, hReason, in.LiveTitle)
-	st, r = promoteRunStateForActivityWithTimers(st, r, in.RunningTasks, in.RunningSubagents, in.WaitingTimers)
+	mainSt, mainR := resolveEffectiveRunStateWithReason(baseTState, baseTReason, hState, hReason, in.LiveTitle)
+	st, r := promoteRunStateForActivityWithTimers(mainSt, mainR, in.RunningTasks, in.RunningSubagents, in.WaitingTimers)
 
 	if st == stateIdle && isNLDecision {
 		return sessionStateView{
-			State:  stateNeedsReview,
-			Reason: reasonDecisionPending,
-			Seq:    in.StateSeq,
+			State:     stateNeedsReview,
+			Reason:    reasonDecisionPending,
+			Seq:       in.StateSeq,
+			MainState: stateNeedsReview,
 		}
 	}
-	return sessionStateView{State: st, Reason: r, Seq: in.StateSeq}
+	return sessionStateView{State: st, Reason: r, Seq: in.StateSeq, MainState: mainSt}
 }
 
 func nonDecisionState(st, reason string) string {

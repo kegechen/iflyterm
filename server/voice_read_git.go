@@ -200,10 +200,10 @@ func runReadOnlyGitCmd(ctx context.Context, cwd string, gitArgs ...string) (stri
 		if errText == "" {
 			errText = err.Error()
 		}
-		return "", stdout.truncated, fmt.Errorf("git 查询失败: %s", truncateRunes(scrubSensitiveTokens(errText), 180))
+		return "", stdout.truncated, fmt.Errorf("git 查询失败: %s", truncateRunes(scrubVoiceToolOutput(errText), 180))
 	}
 	outBytes := trimIncompleteTrailingUTF8(stdout.buf.Bytes())
-	return scrubSensitiveTokens(strings.TrimSpace(string(outBytes))), stdout.truncated, nil
+	return scrubVoiceToolOutput(strings.TrimSpace(string(outBytes))), stdout.truncated, nil
 }
 
 func (vc *voiceConciergeManager) toolReadProjectGit(ctx context.Context, args voiceReadGitArgs) string {

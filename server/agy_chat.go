@@ -86,8 +86,14 @@ type AgyTabSummary struct {
 	Cwd            string              `json:"cwd"`
 	ConversationID string              `json:"conversation_id,omitempty"`
 	BindSource     string              `json:"bind_source,omitempty"` // "hook" | "manual" | "cmdline" | "auto"
-	RunState       string              `json:"run_state"`             // "needs_review" | "error" | "running" | "waiting" | "idle"
-	StateReason    string              `json:"state_reason,omitempty"`
+	RunState          string              `json:"run_state"`             // "needs_review" | "error" | "running" | "waiting" | "idle"
+	MainRunState      string              `json:"main_run_state,omitempty"`
+	RunningSubagents  int                 `json:"running_subagents,omitempty"`
+	RunningTasks      int                 `json:"running_tasks,omitempty"`
+	WaitingTimers     int                 `json:"waiting_timers,omitempty"`
+	HasPendingAuth    bool                `json:"has_pending_auth,omitempty"`
+	PendingQueueCount int                 `json:"pending_queue_count,omitempty"`
+	StateReason       string              `json:"state_reason,omitempty"`
 	StateSeq       int                 `json:"state_seq,omitempty"`
 	Preview        string              `json:"preview,omitempty"`
 	UpdatedAt      string              `json:"updated_at,omitempty"`
@@ -6053,6 +6059,13 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 					rt, rs, wt,
 				)
 				tabs[i].RunState = sv.State
+				tabs[i].MainRunState = sv.MainState
+				if tabs[i].MainRunState == "" {
+					tabs[i].MainRunState = sv.State
+				}
+				tabs[i].RunningSubagents = rs
+				tabs[i].RunningTasks = rt
+				tabs[i].WaitingTimers = wt
 				tabs[i].StateReason = sv.Reason
 				tabs[i].StateSeq = sv.Seq
 				tabs[i].ActiveTimers = activeTimers
@@ -6087,6 +6100,10 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 					0, 0, 0,
 				)
 				tabs[i].RunState = sv.State
+				tabs[i].MainRunState = sv.MainState
+				if tabs[i].MainRunState == "" {
+					tabs[i].MainRunState = sv.State
+				}
 				tabs[i].StateReason = sv.Reason
 				if ct := titleOverrides[cid]; ct != "" {
 					tabs[i].Title = ct
@@ -6106,7 +6123,17 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 				0, 0, 0,
 			)
 			tabs[i].RunState = sv.State
+			tabs[i].MainRunState = sv.MainState
+			if tabs[i].MainRunState == "" {
+				tabs[i].MainRunState = sv.State
+			}
 			tabs[i].StateReason = sv.Reason
+		}
+		if m.authPrompts != nil && tabs[i].WTPID != 0 {
+			tabs[i].HasPendingAuth = m.authPrompts.GetForWT(tabs[i].WTPID) != nil
+		}
+		if m.queues != nil {
+			tabs[i].PendingQueueCount = m.queues.CountReadOnly(tabs[i].ConversationID, tabs[i].WTPID)
 		}
 		var inputMs int64
 		if tIn, ok := inputSnapshot[tabs[i].WTPID]; ok && !tIn.IsZero() {
@@ -6226,8 +6253,10 @@ func (m *agyManager) listLiveTabsLightweight(getCachedTitle func(uint32) string)
 	return m.listLiveTabsInternal(getCachedTitle, false)
 }
 
+var listLiveSessionsForTabsFn = listLiveSessions
+
 func (m *agyManager) listLiveTabsInternal(getCachedTitle func(uint32) string, includeActivity bool) []AgyTabSummary {
-	liveSessions := listLiveSessions()
+	liveSessions := listLiveSessionsForTabsFn()
 	m.syncAutoRetryStates(liveSessions)
 	m.mu.RLock()
 	bindings := make(map[uint32]agyBinding, len(m.bindingsByWT))
@@ -6328,23 +6357,38 @@ func (m *agyManager) listLiveTabsInternal(getCachedTitle func(uint32) string, in
 		if !ls.Info.StartedAt.IsZero() {
 			startedMs = ls.Info.StartedAt.UnixMilli()
 		}
+		mainRunState := sv.MainState
+		if mainRunState == "" {
+			mainRunState = sv.State
+		}
+		hasPendingAuth := m.authPrompts != nil && ls.Info.PID != 0 && m.authPrompts.GetForWT(ls.Info.PID) != nil
+		pendingQueueCount := 0
+		if m.queues != nil {
+			pendingQueueCount = m.queues.CountReadOnly(convID, ls.Info.PID)
+		}
 		tabs = append(tabs, AgyTabSummary{
-			WTPID:          ls.Info.PID,
-			AgyPID:         agyPID,
-			HasAgy:         hasAgy,
-			Headless:       ls.Info.Headless,
-			Provider:       prov,
-			Title:          title,
-			Cwd:            cwd,
-			ConversationID: convID,
-			BindSource:     bindSrc,
-			RunState:       sv.State,
-			StateReason:    sv.Reason,
-			StateSeq:       sv.Seq,
-			ActiveTimers:   activeTimers,
-			ActiveTasks:    activeTasks,
-			StartedAt:      startedMs,
-			LastActiveAt:   ls.Info.LastActivity.UnixMilli(),
+			WTPID:             ls.Info.PID,
+			AgyPID:            agyPID,
+			HasAgy:            hasAgy,
+			Headless:          ls.Info.Headless,
+			Provider:          prov,
+			Title:             title,
+			Cwd:               cwd,
+			ConversationID:    convID,
+			BindSource:        bindSrc,
+			RunState:          sv.State,
+			MainRunState:      mainRunState,
+			RunningSubagents:  rs,
+			RunningTasks:      rt,
+			WaitingTimers:     wt,
+			HasPendingAuth:    hasPendingAuth,
+			PendingQueueCount: pendingQueueCount,
+			StateReason:       sv.Reason,
+			StateSeq:          sv.Seq,
+			ActiveTimers:      activeTimers,
+			ActiveTasks:       activeTasks,
+			StartedAt:         startedMs,
+			LastActiveAt:      ls.Info.LastActivity.UnixMilli(),
 		})
 	}
 	if m.astudio != nil {

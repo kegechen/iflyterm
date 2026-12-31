@@ -298,6 +298,85 @@ func (s *agyQueueStore) migratePidToConvLocked(convID string, wtPID uint32) {
 	s.persistLocked()
 }
 
+// CountReadOnly returns the number of pending queued prompts purely from RAM (zero mutation / zero disk I/O).
+func (s *agyQueueStore) CountReadOnly(convID string, wtPID uint32) int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if isValidConvID(convID) && wtPID > 0 {
+		convItems := s.queues["conv:"+strings.TrimSpace(convID)]
+		pidItems := s.queues["pid:"+strconv.FormatUint(uint64(wtPID), 10)]
+		if len(pidItems) == 0 {
+			return len(convItems)
+		}
+		if len(convItems) == 0 {
+			return len(pidItems)
+		}
+		seen := make(map[string]struct{}, len(convItems)+len(pidItems))
+		for _, it := range convItems {
+			seen[it.ID] = struct{}{}
+		}
+		for _, it := range pidItems {
+			seen[it.ID] = struct{}{}
+		}
+		return len(seen)
+	}
+	key := queueSessionKey(convID, wtPID)
+	if key == "" {
+		return 0
+	}
+	return len(s.queues[key])
+}
+
+// ListReadOnly returns pending queued prompts purely from RAM without triggering migration or disk persistence.
+func (s *agyQueueStore) ListReadOnly(convID string, wtPID uint32) []ServerQueuedPrompt {
+	if s == nil {
+		return []ServerQueuedPrompt{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if isValidConvID(convID) && wtPID > 0 {
+		convItems := s.queues["conv:"+strings.TrimSpace(convID)]
+		pidItems := s.queues["pid:"+strconv.FormatUint(uint64(wtPID), 10)]
+		if len(pidItems) == 0 {
+			out := make([]ServerQueuedPrompt, len(convItems))
+			copy(out, convItems)
+			return out
+		}
+		if len(convItems) == 0 {
+			out := make([]ServerQueuedPrompt, len(pidItems))
+			copy(out, pidItems)
+			return out
+		}
+		seen := make(map[string]struct{}, len(convItems))
+		for _, it := range convItems {
+			seen[it.ID] = struct{}{}
+		}
+		out := make([]ServerQueuedPrompt, 0, len(convItems)+len(pidItems))
+		for _, it := range pidItems {
+			if _, ok := seen[it.ID]; !ok {
+				seen[it.ID] = struct{}{}
+				out = append(out, it)
+			}
+		}
+		out = append(out, convItems...)
+		return out
+	}
+	key := queueSessionKey(convID, wtPID)
+	if key == "" {
+		return []ServerQueuedPrompt{}
+	}
+	items := s.queues[key]
+	if len(items) == 0 {
+		return []ServerQueuedPrompt{}
+	}
+	out := make([]ServerQueuedPrompt, len(items))
+	copy(out, items)
+	return out
+}
+
 func (s *agyQueueStore) List(convID string, wtPID uint32) []ServerQueuedPrompt {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -694,6 +773,81 @@ func (s *agyQueueStore) BuildStatus(
 		switch {
 		case hasTrackedActive && fromTranscript != nil:
 			// Prefer newer local terminal user turn if transcript timestamp is >=2s after our tracked dispatch.
+			if fromTranscript.SubmittedAt > 0 && trackedActive.DispatchedAt > 0 &&
+				fromTranscript.SubmittedAt-trackedActive.DispatchedAt >= 2000 {
+				inProg = fromTranscript
+			} else {
+				cp := trackedActive
+				inProg = &cp
+			}
+		case hasTrackedActive:
+			cp := trackedActive
+			inProg = &cp
+		case fromTranscript != nil:
+			inProg = fromTranscript
+		}
+	}
+
+	return SessionQueueStatus{
+		RunState:          normState,
+		StateReason:       strings.TrimSpace(stateReason),
+		PendingCount:      len(pending),
+		TotalPendingCount: len(pending),
+		Truncated:         false,
+		InProgress:        inProg,
+		PendingItems:      pending,
+	}
+}
+
+// BuildStatusReadOnly builds the same authoritative queue status as BuildStatus purely in RAM
+// without migrating pid->conv, deleting active entries, or persisting to disk.
+func (s *agyQueueStore) BuildStatusReadOnly(
+	convID string,
+	wtPID uint32,
+	runState string,
+	stateReason string,
+	transcriptItems []AgyChatItem,
+) SessionQueueStatus {
+	normState := normalizeVoiceFiveState(runState)
+	rawPending := s.ListReadOnly(convID, wtPID)
+	var trackedActive QueueStatusItem
+	hasTrackedActive := false
+	if s != nil {
+		s.mu.Lock()
+		if isValidConvID(convID) {
+			if act, ok := s.active["conv:"+strings.TrimSpace(convID)]; ok && act.Summary != "" {
+				trackedActive = act
+				hasTrackedActive = true
+			}
+		}
+		if wtPID > 0 {
+			if act, ok := s.active["pid:"+strconv.FormatUint(uint64(wtPID), 10)]; ok && act.Summary != "" {
+				if !hasTrackedActive || act.DispatchedAt >= trackedActive.DispatchedAt {
+					trackedActive = act
+					hasTrackedActive = true
+				}
+			}
+		}
+		s.mu.Unlock()
+	}
+
+	pending := make([]QueueStatusItem, 0, len(rawPending))
+	for idx, it := range rawPending {
+		pending = append(pending, QueueStatusItem{
+			ID:           it.ID,
+			Position:     idx + 1,
+			Summary:      summarizeQueuePromptText(it.Text, 80),
+			SubmittedAt:  it.CreatedAt,
+			SubmittedISO: formatQueueUnixMsISO(it.CreatedAt),
+			Source:       "queue",
+		})
+	}
+
+	var inProg *QueueStatusItem
+	if normState == stateRunning || normState == stateNeedsReview || normState == stateWaiting {
+		fromTranscript := findLastTranscriptUserPrompt(transcriptItems)
+		switch {
+		case hasTrackedActive && fromTranscript != nil:
 			if fromTranscript.SubmittedAt > 0 && trackedActive.DispatchedAt > 0 &&
 				fromTranscript.SubmittedAt-trackedActive.DispatchedAt >= 2000 {
 				inProg = fromTranscript

@@ -290,14 +290,8 @@ func (vc *voiceConciergeManager) hasLiveUnsentDraftForPID(focusWTPID uint32) boo
 	if tab, ok := vc.findTabByPID(focusWTPID); ok {
 		convID = tab.ConversationID
 	}
-	if vc.getInputDraftFn != nil {
-		if strings.TrimSpace(vc.getInputDraftFn(convID, focusWTPID).Text) != "" {
-			return true
-		}
-	} else if vc.mgr != nil && vc.mgr.drafts != nil {
-		if strings.TrimSpace(vc.mgr.drafts.Get(convID, focusWTPID).Text) != "" {
-			return true
-		}
+	if vc.hasDraftReadOnly(convID, focusWTPID) {
+		return true
 	}
 	now := vc.now()
 	vc.mu.Lock()

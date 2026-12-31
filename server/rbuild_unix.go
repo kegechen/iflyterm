@@ -6,14 +6,19 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"time"
 )
 
 func runExternalBuildCmd(ctx context.Context, exePath string, args ...string) ([]byte, error) {
+	var cmd *exec.Cmd
 	if fi, err := os.Stat(exePath); err == nil && fi.Mode()&0111 != 0 {
-		return exec.CommandContext(ctx, exePath, args...).CombinedOutput()
+		cmd = exec.CommandContext(ctx, exePath, args...)
+	} else {
+		fullArgs := append([]string{exePath}, args...)
+		cmd = exec.CommandContext(ctx, "/bin/sh", fullArgs...)
 	}
-	fullArgs := append([]string{exePath}, args...)
-	return exec.CommandContext(ctx, "/bin/sh", fullArgs...).CombinedOutput()
+	cmd.WaitDelay = 500 * time.Millisecond
+	return cmd.CombinedOutput()
 }
 
 func runBuildStatusScript(ctx context.Context, scriptPath string) ([]byte, error) {

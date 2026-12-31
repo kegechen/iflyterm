@@ -205,16 +205,17 @@ type cachedTelemetry struct {
 }
 
 type telemetryStore struct {
-	mu             sync.RWMutex
-	byConv         map[string]cachedTelemetry
-	sideByConv     map[string]cachedSideThreadMeta
-	lruClock       atomic.Int64
-	sf             convSingleflight[telemetryFlightResult]
-	extBuildMu     sync.Mutex
-	extBuildsCache []ExternalBuildStatus
-	extBuildsReady bool
-	rbuildCache    string
-	rbuildAt       time.Time
+	mu                  sync.RWMutex
+	byConv              map[string]cachedTelemetry
+	sideByConv          map[string]cachedSideThreadMeta
+	lruClock            atomic.Int64
+	sf                  convSingleflight[telemetryFlightResult]
+	extBuildMu          sync.Mutex
+	extBuildsCache      []ExternalBuildStatus
+	extBuildsReady      bool
+	extBuildsRefreshing bool
+	rbuildCache         string
+	rbuildAt            time.Time
 }
 
 func newTelemetryStore() *telemetryStore {
@@ -2312,6 +2313,116 @@ func (ts *telemetryStore) getActivityCounts(convID string) (int, int) {
 	return rt, rs
 }
 
+// getCachedContextPercentReadOnly reads the cached context window percentage purely from RAM
+// without parsing disk files or blocking on singleflight.
+func (ts *telemetryStore) getCachedContextPercentReadOnly(convID string) (int, bool) {
+	if ts == nil || !isValidConvID(convID) {
+		return 0, false
+	}
+	ts.mu.RLock()
+	ent, ok := ts.byConv[convID]
+	ts.mu.RUnlock()
+	if !ok || ent.ctx.ContextLimit <= 0 {
+		return 0, false
+	}
+	pct := int(math.Round(ent.ctx.ContextPercent))
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	return pct, true
+}
+
+// voiceSubagentSnapshot is a lightweight summary of one direct subagent from rootMeta.subOrder.
+type voiceSubagentSnapshot struct {
+	ConversationID string `json:"conversation_id"`
+	ShortCode      string `json:"short_code"`
+	Role           string `json:"role,omitempty"`
+	Status         string `json:"status"` // "running" | "done" | "killed"
+	Preview        string `json:"preview,omitempty"`
+	UpdatedAt      string `json:"updated_at,omitempty"`
+}
+
+// getDirectSubagentsFromMeta reads ONLY rootMeta.subOrder (never scans brain directories),
+// returning up to maxCount subagents prioritized by running first then recency.
+func (ts *telemetryStore) getDirectSubagentsFromMeta(convID string, maxCount int) ([]voiceSubagentSnapshot, int) {
+	if ts == nil || !isValidConvID(convID) {
+		return nil, 0
+	}
+	prov, rawRootID := splitConvID(convID)
+	if !isAgyFamilyProvider(prov) || rawRootID == "" {
+		return nil, 0
+	}
+	if maxCount <= 0 {
+		maxCount = 6
+	}
+	_, _, rootMeta := ts.getFullForConversation(convID)
+	if len(rootMeta.subOrder) == 0 {
+		return []voiceSubagentSnapshot{}, 0
+	}
+	all := make([]voiceSubagentSnapshot, 0, len(rootMeta.subOrder))
+	runningCount := 0
+	for _, subID := range rootMeta.subOrder {
+		ref := rootMeta.subagents[subID]
+		if ref == nil || subID == rawRootID {
+			continue
+		}
+		var side cachedSideThreadMeta
+		hasFile := false
+		if fi, err := os.Stat(agyTranscriptPathForProvider(prov, subID)); err == nil && !fi.IsDir() {
+			side = ts.inspectSideThreadMeta(formatConvID(prov, subID), fi)
+			hasFile = true
+		}
+		status := "done"
+		switch {
+		case ref.Killed:
+			status = "killed"
+		case hasFile && side.runState == stateRunning:
+			status = stateRunning
+			runningCount++
+		}
+		role := strings.TrimSpace(ref.Role)
+		if role == "" {
+			role = strings.TrimSpace(side.title)
+		}
+		if role == "" && ref.Prompt != "" {
+			role = firstMeaningfulLine(ref.Prompt, 40)
+		}
+		preview := strings.TrimSpace(side.preview)
+		if preview == "" {
+			preview = strings.TrimSpace(ref.LastReply)
+		}
+		updated := side.updatedAt
+		if updated == "" {
+			updated = ref.UpdatedAt
+		}
+		fullCID := formatConvID(prov, subID)
+		all = append(all, voiceSubagentSnapshot{
+			ConversationID: fullCID,
+			ShortCode:      voiceShortCode(fullCID, 0),
+			Role:           role,
+			Status:         status,
+			Preview:        preview,
+			UpdatedAt:      updated,
+		})
+	}
+	// Prioritize running subagents first, then most recent order (reverse subOrder).
+	sort.SliceStable(all, func(i, j int) bool {
+		ri := all[i].Status == stateRunning
+		rj := all[j].Status == stateRunning
+		if ri != rj {
+			return ri
+		}
+		return all[i].UpdatedAt > all[j].UpdatedAt
+	})
+	if len(all) > maxCount {
+		all = all[:maxCount]
+	}
+	return all, runningCount
+}
+
 // getActivityCountsWithTimers returns active non-daemon/non-timer running tasks, running subagents,
 // and active waiting schedule timers with zero work for non-agy providers.
 func (ts *telemetryStore) getActivityCountsWithTimers(convID string) (int, int, int) {
@@ -2451,54 +2562,40 @@ func classifyExternalBuildStatus(out string, err error, ctxErr error) string {
 	return "ok"
 }
 
-func (ts *telemetryStore) getExternalBuildStatuses() ([]ExternalBuildStatus, string) {
-	ts.mu.RLock()
-	if ts.extBuildsReady && time.Since(ts.rbuildAt) < 20*time.Second {
-		listCopy := make([]ExternalBuildStatus, len(ts.extBuildsCache))
-		copy(listCopy, ts.extBuildsCache)
-		legacy := ts.rbuildCache
-		ts.mu.RUnlock()
-		return listCopy, legacy
+var (
+	discoverExternalBuildTargetsFn = discoverExternalBuildTargets
+	runExternalBuildCmdFn          = runExternalBuildCmd
+)
+
+const (
+	extBuildCacheFreshTTL = 20 * time.Second
+	extBuildCacheSWRTTL   = 2 * time.Minute
+)
+
+func (ts *telemetryStore) queryExternalBuilds(ctx context.Context, perTargetTimeout time.Duration) ([]ExternalBuildStatus, string) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	ts.mu.RUnlock()
-
-	ts.extBuildMu.Lock()
-	defer ts.extBuildMu.Unlock()
-
-	ts.mu.RLock()
-	if ts.extBuildsReady && time.Since(ts.rbuildAt) < 20*time.Second {
-		listCopy := make([]ExternalBuildStatus, len(ts.extBuildsCache))
-		copy(listCopy, ts.extBuildsCache)
-		legacy := ts.rbuildCache
-		ts.mu.RUnlock()
-		return listCopy, legacy
+	if perTargetTimeout <= 0 {
+		perTargetTimeout = 10 * time.Second
 	}
-	ts.mu.RUnlock()
-
-	targets := discoverExternalBuildTargets()
+	targets := discoverExternalBuildTargetsFn()
 	if len(targets) == 0 {
-		ts.mu.Lock()
-		ts.extBuildsCache = []ExternalBuildStatus{}
-		ts.rbuildCache = ""
-		ts.rbuildAt = time.Now()
-		ts.extBuildsReady = true
-		ts.mu.Unlock()
 		return []ExternalBuildStatus{}, ""
 	}
-
 	results := make([]ExternalBuildStatus, len(targets))
 	var wg sync.WaitGroup
 	for i, tgt := range targets {
 		wg.Add(1)
 		go func(idx int, t buildToolTarget) {
 			defer wg.Done()
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			runCtx, cancel := context.WithTimeout(ctx, perTargetTimeout)
 			defer cancel()
-			raw, err := runExternalBuildCmd(ctx, t.path, "status")
+			raw, err := runExternalBuildCmdFn(runCtx, t.path, "status")
 			out := strings.TrimSpace(string(raw))
-			status := classifyExternalBuildStatus(out, err, ctx.Err())
+			status := classifyExternalBuildStatus(out, err, runCtx.Err())
 			if status == "timeout" && out == "" {
-				out = "查询超时 (10s)"
+				out = fmt.Sprintf("查询超时 (%s)", perTargetTimeout.Round(100*time.Millisecond))
 			} else if err != nil && out == "" {
 				out = fmt.Sprintf("查询失败: %v", err)
 			}
@@ -2518,6 +2615,119 @@ func (ts *telemetryStore) getExternalBuildStatuses() ([]ExternalBuildStatus, str
 		}
 	}
 	legacy := truncateRunes(strings.Join(combined, "\n\n"), 2000)
+	return results, legacy
+}
+
+func (ts *telemetryStore) refreshExternalBuildStatusesAsync() {
+	defer func() {
+		_ = recover()
+		ts.mu.Lock()
+		ts.extBuildsRefreshing = false
+		ts.mu.Unlock()
+	}()
+	ts.extBuildMu.Lock()
+	defer ts.extBuildMu.Unlock()
+	ts.mu.RLock()
+	fresh := ts.extBuildsReady && time.Since(ts.rbuildAt) < extBuildCacheFreshTTL
+	ts.mu.RUnlock()
+	if fresh {
+		return
+	}
+	results, legacy := ts.queryExternalBuilds(context.Background(), 10*time.Second)
+	hasTimeout := false
+	for _, r := range results {
+		if r.Status == "timeout" {
+			hasTimeout = true
+			break
+		}
+	}
+	if !hasTimeout {
+		ts.mu.Lock()
+		ts.extBuildsCache = results
+		ts.rbuildCache = legacy
+		ts.rbuildAt = time.Now()
+		ts.extBuildsReady = true
+		ts.mu.Unlock()
+	}
+}
+
+// getExternalBuildStatusesSWR implements Stale-While-Revalidate for voice tool queries:
+// - Cache hit within 2min: returns immediately in 0ms (triggers async background refresh if >=20s old).
+// - Cold start / expired: queries concurrently bounded by min(ctx, coldTimeout) (default 2.5s).
+// - Never caches timeout results so a transient 2.5s cold timeout never poisons the shared cache.
+func (ts *telemetryStore) getExternalBuildStatusesSWR(ctx context.Context, coldTimeout time.Duration) ([]ExternalBuildStatus, bool) {
+	if ts == nil {
+		return []ExternalBuildStatus{}, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if coldTimeout <= 0 {
+		coldTimeout = 2500 * time.Millisecond
+	}
+
+	ts.mu.Lock()
+	if ts.extBuildsReady && time.Since(ts.rbuildAt) < extBuildCacheSWRTTL {
+		listCopy := make([]ExternalBuildStatus, len(ts.extBuildsCache))
+		copy(listCopy, ts.extBuildsCache)
+		needRefresh := time.Since(ts.rbuildAt) >= extBuildCacheFreshTTL && !ts.extBuildsRefreshing
+		if needRefresh {
+			ts.extBuildsRefreshing = true
+		}
+		ts.mu.Unlock()
+		if needRefresh {
+			go ts.refreshExternalBuildStatusesAsync()
+		}
+		return listCopy, true
+	}
+	ts.mu.Unlock()
+
+	results, legacy := ts.queryExternalBuilds(ctx, coldTimeout)
+	hasTimeout := false
+	for _, r := range results {
+		if r.Status == "timeout" {
+			hasTimeout = true
+			break
+		}
+	}
+	if ctx.Err() == nil && !hasTimeout {
+		ts.mu.Lock()
+		ts.extBuildsCache = results
+		ts.rbuildCache = legacy
+		ts.rbuildAt = time.Now()
+		ts.extBuildsReady = true
+		ts.mu.Unlock()
+	}
+	listCopy := make([]ExternalBuildStatus, len(results))
+	copy(listCopy, results)
+	return listCopy, false
+}
+
+func (ts *telemetryStore) getExternalBuildStatuses() ([]ExternalBuildStatus, string) {
+	ts.mu.RLock()
+	if ts.extBuildsReady && time.Since(ts.rbuildAt) < extBuildCacheFreshTTL {
+		listCopy := make([]ExternalBuildStatus, len(ts.extBuildsCache))
+		copy(listCopy, ts.extBuildsCache)
+		legacy := ts.rbuildCache
+		ts.mu.RUnlock()
+		return listCopy, legacy
+	}
+	ts.mu.RUnlock()
+
+	ts.extBuildMu.Lock()
+	defer ts.extBuildMu.Unlock()
+
+	ts.mu.RLock()
+	if ts.extBuildsReady && time.Since(ts.rbuildAt) < extBuildCacheFreshTTL {
+		listCopy := make([]ExternalBuildStatus, len(ts.extBuildsCache))
+		copy(listCopy, ts.extBuildsCache)
+		legacy := ts.rbuildCache
+		ts.mu.RUnlock()
+		return listCopy, legacy
+	}
+	ts.mu.RUnlock()
+
+	results, legacy := ts.queryExternalBuilds(context.Background(), 10*time.Second)
 
 	ts.mu.Lock()
 	ts.extBuildsCache = results

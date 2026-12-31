@@ -26,10 +26,37 @@ type ServerSessionDraft struct {
 }
 
 type agyDraftStore struct {
-	mu     sync.Mutex
-	path   string
-	drafts map[string]ServerSessionDraft
-	rev    uint64
+	mu          sync.Mutex
+	path        string
+	drafts      map[string]ServerSessionDraft
+	rev         uint64
+	onListeners []func(convID string, wtPID uint32)
+}
+
+func (s *agyDraftStore) AddOnChangeListener(fn func(convID string, wtPID uint32)) {
+	if s == nil || fn == nil {
+		return
+	}
+	s.mu.Lock()
+	s.onListeners = append(s.onListeners, fn)
+	s.mu.Unlock()
+}
+
+func (s *agyDraftStore) notifyChangeListeners(convID string, wtPID uint32) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if len(s.onListeners) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	listeners := make([]func(convID string, wtPID uint32), len(s.onListeners))
+	copy(listeners, s.onListeners)
+	s.mu.Unlock()
+	for _, fn := range listeners {
+		fn(convID, wtPID)
+	}
 }
 
 func newAgyDraftStore(path string) *agyDraftStore {
@@ -141,6 +168,59 @@ func (s *agyDraftStore) migratePIDToConvLocked(convID string, wtPID uint32) bool
 	return true
 }
 
+// GetReadOnly returns the effective draft for a conversation or live tab purely from RAM
+// without triggering migratePIDToConvLocked, map mutation, or disk persistence.
+func (s *agyDraftStore) GetReadOnly(convID string, wtPID uint32) ServerSessionDraft {
+	if s == nil {
+		return ServerSessionDraft{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if isValidConvID(convID) && wtPID > 0 {
+		convKey := "conv:" + strings.TrimSpace(convID)
+		pidKey := "pid:" + strconv.FormatUint(uint64(wtPID), 10)
+		convDraft, hasConv := s.drafts[convKey]
+		pidDraft, hasPID := s.drafts[pidKey]
+		if hasPID && pidDraft.Text != "" && (!hasConv || convDraft.Text == "" || pidDraft.UpdatedAt > convDraft.UpdatedAt) {
+			return pidDraft
+		}
+		if hasConv {
+			return convDraft
+		}
+		if hasPID {
+			return pidDraft
+		}
+		return ServerSessionDraft{}
+	}
+	if key := queueSessionKey(convID, wtPID); key != "" {
+		if d, ok := s.drafts[key]; ok {
+			return d
+		}
+	}
+	return ServerSessionDraft{}
+}
+
+// HasNonEmpty checks purely in RAM (zero mutation, zero disk writes) whether a non-empty draft exists.
+func (s *agyDraftStore) HasNonEmpty(convID string, wtPID uint32) bool {
+	return strings.TrimSpace(s.GetReadOnly(convID, wtPID).Text) != ""
+}
+
+// SnapshotNonEmpty returns a copy of all non-empty drafts purely from RAM with zero disk I/O.
+func (s *agyDraftStore) SnapshotNonEmpty() map[string]ServerSessionDraft {
+	out := make(map[string]ServerSessionDraft)
+	if s == nil {
+		return out
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, d := range s.drafts {
+		if strings.TrimSpace(d.Text) != "" {
+			out[k] = d
+		}
+	}
+	return out
+}
+
 // Get returns the persisted draft (or clear tombstone with UpdatedAt > 0) for a conversation
 // or live blank tab, migrating pid->conv automatically when both are supplied.
 func (s *agyDraftStore) Get(convID string, wtPID uint32) ServerSessionDraft {
@@ -171,7 +251,6 @@ func (s *agyDraftStore) Set(convID string, wtPID uint32, text string) (ServerSes
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	cur, hasCur := s.drafts[key]
 	var pidKey string
@@ -184,9 +263,11 @@ func (s *agyDraftStore) Set(convID string, wtPID uint32, text string) (ServerSes
 
 	// No-op clear when nothing is stored or already cleared (avoid disk write and WS churn).
 	if text == "" && !hasPID && (!hasCur || cur.Text == "") {
+		s.mu.Unlock()
 		return cur, false, nil
 	}
 	if text != "" && !hasPID && hasCur && cur.Text == text {
+		s.mu.Unlock()
 		return cur, false, nil
 	}
 
@@ -208,6 +289,8 @@ func (s *agyDraftStore) Set(convID string, wtPID uint32, text string) (ServerSes
 	s.drafts[key] = out
 	s.rev++
 	s.persistLocked()
+	s.mu.Unlock()
+	s.notifyChangeListeners(convID, wtPID)
 	return out, true, nil
 }
 
@@ -218,9 +301,9 @@ func (s *agyDraftStore) ClearByPID(wtPID uint32) {
 	}
 	pidKey := "pid:" + strconv.FormatUint(uint64(wtPID), 10)
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	cur, ok := s.drafts[pidKey]
 	if !ok || cur.Text == "" {
+		s.mu.Unlock()
 		return
 	}
 	ts := time.Now().UnixMilli()
@@ -230,6 +313,8 @@ func (s *agyDraftStore) ClearByPID(wtPID uint32) {
 	s.drafts[pidKey] = ServerSessionDraft{Text: "", UpdatedAt: ts}
 	s.rev++
 	s.persistLocked()
+	s.mu.Unlock()
+	s.notifyChangeListeners("", wtPID)
 }
 
 // resolveDraftTarget validates reqConvID and avoids pairing a stale reqPID from a

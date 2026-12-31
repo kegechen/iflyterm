@@ -94,6 +94,9 @@ type voiceServerPerf struct {
 	ReqReceivedMs        int64  `json:"req_received_ms,omitempty"`
 	AuthMs               int64  `json:"auth_ms,omitempty"`
 	RouteMs              int64  `json:"route_ms,omitempty"`
+	HasSnapshot          bool   `json:"has_snapshot,omitempty"`
+	SnapshotMs           int64  `json:"snapshot_ms,omitempty"`
+	ToolExecMs           int64  `json:"tool_exec_ms,omitempty"`
 	UpstreamStartMs      int64  `json:"upstream_start_ms,omitempty"`
 	UpstreamEndMs        int64  `json:"upstream_end_ms,omitempty"`
 	UpstreamMs           int64  `json:"upstream_ms,omitempty"`
@@ -573,6 +576,8 @@ func clampVoicePerfRecordValues(rec *voicePerfRecord) {
 		sv := rec.Server
 		sv.AuthMs = clampDurationMs(sv.AuthMs)
 		sv.RouteMs = clampDurationMs(sv.RouteMs)
+		sv.SnapshotMs = clampDurationMs(sv.SnapshotMs)
+		sv.ToolExecMs = clampDurationMs(sv.ToolExecMs)
 		sv.UpstreamMs = clampDurationMs(sv.UpstreamMs)
 		sv.FirstTokenMs = clampDurationMs(sv.FirstTokenMs)
 		sv.UpstreamFirstTokenMs = clampDurationMs(sv.UpstreamFirstTokenMs)
@@ -617,13 +622,18 @@ type voiceServerSpan struct {
 	model          string
 	routeSource    string
 
-	startedAt       time.Time
-	reqReceivedMs   int64
-	authEndAt       time.Time
-	routeEndAt      time.Time
-	upstreamStartAt time.Time
-	upstreamEndAt   time.Time
-	firstTokenAt    time.Time
+	startedAt          time.Time
+	reqReceivedMs      int64
+	authEndAt          time.Time
+	routeEndAt         time.Time
+	hasSnapshot        bool
+	snapshotMs         int64
+	toolExecMs         int64
+	upstreamStartAt    time.Time
+	curUpstreamStartAt time.Time
+	upstreamEndAt      time.Time
+	upstreamAccumMs    int64
+	firstTokenAt       time.Time
 	streamDoneAt    time.Time
 	toolCallsCount  int
 	fallbackCount   int
@@ -714,14 +724,37 @@ func (sp *voiceServerSpan) MarkRouteDone(engineMode, model, routeSource string) 
 	}
 }
 
+func (sp *voiceServerSpan) RecordSnapshotDuration(d time.Duration) {
+	if sp == nil || d < 0 {
+		return
+	}
+	sp.mu.Lock()
+	sp.hasSnapshot = true
+	sp.snapshotMs += d.Milliseconds()
+	sp.mu.Unlock()
+}
+
+func (sp *voiceServerSpan) RecordToolExecDuration(d time.Duration) {
+	if sp == nil || d < 0 {
+		return
+	}
+	sp.mu.Lock()
+	sp.toolExecMs += d.Milliseconds()
+	sp.mu.Unlock()
+}
+
 func (sp *voiceServerSpan) MarkUpstreamStart() {
 	if sp == nil {
 		return
 	}
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
+	now := time.Now()
 	if sp.upstreamStartAt.IsZero() {
-		sp.upstreamStartAt = time.Now()
+		sp.upstreamStartAt = now
+	}
+	if sp.curUpstreamStartAt.IsZero() {
+		sp.curUpstreamStartAt = now
 	}
 }
 
@@ -742,7 +775,14 @@ func (sp *voiceServerSpan) MarkUpstreamEnd() {
 	}
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
-	sp.upstreamEndAt = time.Now()
+	now := time.Now()
+	sp.upstreamEndAt = now
+	if !sp.curUpstreamStartAt.IsZero() {
+		if d := now.Sub(sp.curUpstreamStartAt).Milliseconds(); d > 0 {
+			sp.upstreamAccumMs += d
+		}
+		sp.curUpstreamStartAt = time.Time{}
+	}
 }
 
 func (sp *voiceServerSpan) MarkStreamDone(replyChars int) {
@@ -814,6 +854,9 @@ func (sp *voiceServerSpan) Finish() {
 	srv := &voiceServerPerf{
 		ReqReceivedMs:  sp.reqReceivedMs,
 		RespEndMs:      now.UnixMilli(),
+		HasSnapshot:    sp.hasSnapshot,
+		SnapshotMs:     clampDurationMs(sp.snapshotMs),
+		ToolExecMs:     clampDurationMs(sp.toolExecMs),
 		ServerTotalMs:  clampDurationMs(now.Sub(sp.startedAt).Milliseconds()),
 		ToolCallsCount: clampCountInt(sp.toolCallsCount, voicePerfMaxCount),
 		FallbackCount:  clampCountInt(sp.fallbackCount, voicePerfMaxCount),
@@ -838,7 +881,13 @@ func (sp *voiceServerSpan) Finish() {
 			end = now
 		}
 		srv.UpstreamEndMs = end.UnixMilli()
-		srv.UpstreamMs = clampDurationMs(end.Sub(sp.upstreamStartAt).Milliseconds())
+		accum := sp.upstreamAccumMs
+		if !sp.curUpstreamStartAt.IsZero() {
+			if d := now.Sub(sp.curUpstreamStartAt).Milliseconds(); d > 0 {
+				accum += d
+			}
+		}
+		srv.UpstreamMs = clampDurationMs(accum)
 	}
 	if !sp.firstTokenAt.IsZero() {
 		srv.FirstTokenMs = clampDurationMs(sp.firstTokenAt.Sub(sp.startedAt).Milliseconds())
@@ -1173,6 +1222,13 @@ func mergeVoiceServerPerf(dst, src *voiceServerPerf) {
 	if src.RouteMs > 0 {
 		dst.RouteMs = src.RouteMs
 	}
+	if src.HasSnapshot || src.SnapshotMs > 0 {
+		dst.HasSnapshot = true
+		dst.SnapshotMs = src.SnapshotMs
+	}
+	if src.ToolExecMs > 0 {
+		dst.ToolExecMs = src.ToolExecMs
+	}
 	if src.UpstreamStartMs > 0 {
 		dst.UpstreamStartMs = src.UpstreamStartMs
 	}
@@ -1444,6 +1500,18 @@ func (s *voicePerfStore) Analyze(opts voicePerfQueryOpts) voicePerfAnalysis {
 			}
 			return 0, false
 		}},
+		{key: "server_snapshot_ms", label: "焦点快照构建", waitStage: true, extractFunc: func(r voicePerfRecord) (int64, bool) {
+			if r.Server != nil && (r.Server.HasSnapshot || r.Server.SnapshotMs > 0) {
+				return r.Server.SnapshotMs, true
+			}
+			return 0, false
+		}},
+		{key: "server_tool_exec_ms", label: "只读工具执行", waitStage: true, extractFunc: func(r voicePerfRecord) (int64, bool) {
+			if r.Server != nil && (r.Server.ToolExecMs > 0 || r.Server.ToolCallsCount > 0) {
+				return r.Server.ToolExecMs, true
+			}
+			return 0, false
+		}},
 		{key: "server_first_token_ms", label: "服务端首字/首包", waitStage: true, extractFunc: func(r voicePerfRecord) (int64, bool) {
 			if r.Server != nil && r.Server.FirstTokenMs > 0 {
 				return r.Server.FirstTokenMs, true
@@ -1710,8 +1778,8 @@ func formatVoicePerfTextReport(a voicePerfAnalysis) string {
 		}
 		if r.Server != nil {
 			sv := r.Server
-			fmt.Fprintf(&b, "  [服务端] 鉴权=%dms 路由=%dms 首字=%dms 上游=%dms 流式完成=%dms 主会话等待=%dms 摘要=%dms TTS=%dms(%d次/%dB) 服务端总=%dms\n",
-				sv.AuthMs, sv.RouteMs, sv.FirstTokenMs, sv.UpstreamMs, sv.StreamDoneMs,
+			fmt.Fprintf(&b, "  [服务端] 鉴权=%dms 路由=%dms 快照=%dms 工具=%dms 首字=%dms 上游=%dms 流式完成=%dms 主会话等待=%dms 摘要=%dms TTS=%dms(%d次/%dB) 服务端总=%dms\n",
+				sv.AuthMs, sv.RouteMs, sv.SnapshotMs, sv.ToolExecMs, sv.FirstTokenMs, sv.UpstreamMs, sv.StreamDoneMs,
 				sv.MainSessionWaitMs, sv.SummaryLlmMs, sv.TtsTotalMs, sv.TtsCalls, sv.TtsBytes, sv.ServerTotalMs)
 		}
 	}

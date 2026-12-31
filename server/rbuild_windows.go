@@ -6,6 +6,7 @@ import (
 	"context"
 	"os/exec"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
@@ -23,6 +24,7 @@ func runExternalBuildCmd(ctx context.Context, exePath string, args ...string) ([
 		cmd = exec.CommandContext(ctx, exePath, args...)
 	}
 	cmd.SysProcAttr = &windows.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
+	cmd.WaitDelay = 500 * time.Millisecond
 	return cmd.CombinedOutput()
 }
 

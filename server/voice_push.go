@@ -268,7 +268,78 @@ func (vc *voiceConciergeManager) handleVoiceEvents(w http.ResponseWriter, r *htt
 	pollTicker := time.NewTicker(pollInterval)
 	defer pollTicker.Stop()
 
+	focusThrottle := vc.focusStateThrottle
+	if focusThrottle <= 0 {
+		focusThrottle = 300 * time.Millisecond
+	}
+	var (
+		lastFocusSig    string
+		lastFocusSentAt time.Time
+		pendingFocusEv  *voiceFocusStateEvent
+		pendingFocusSig string
+		focusFlushTimer *time.Timer
+		focusFlushCh    <-chan time.Time
+	)
+	stopFocusFlushTimer := func() {
+		if focusFlushTimer != nil {
+			if !focusFlushTimer.Stop() {
+				select {
+				case <-focusFlushTimer.C:
+				default:
+				}
+			}
+			focusFlushTimer = nil
+			focusFlushCh = nil
+		}
+	}
+	defer stopFocusFlushTimer()
+
+	pushFocusState := func(forceFlush bool) bool {
+		if forceFlush && pendingFocusEv != nil && pendingFocusSig != lastFocusSig {
+			if watchCtx.Err() != nil || !sw.writeEvent("focus_state", pendingFocusEv) {
+				return false
+			}
+			lastFocusSig = pendingFocusSig
+			lastFocusSentAt = vc.now()
+			pendingFocusEv = nil
+			pendingFocusSig = ""
+			return true
+		}
+		ev, sig := vc.buildFocusStateEvent(focusPID)
+		if ev == nil || sig == "" || sig == lastFocusSig {
+			return watchCtx.Err() == nil
+		}
+		now := vc.now()
+		urgent := ev.HasPendingAuthPrompt || ev.BusyKind == stateNeedsReview || ev.BusyKind == stateError
+		if lastFocusSentAt.IsZero() || urgent || now.Sub(lastFocusSentAt) >= focusThrottle {
+			stopFocusFlushTimer()
+			pendingFocusEv = nil
+			pendingFocusSig = ""
+			if watchCtx.Err() != nil || !sw.writeEvent("focus_state", ev) {
+				return false
+			}
+			lastFocusSig = sig
+			lastFocusSentAt = now
+			return true
+		}
+		// Within throttle window: coalesce to latest state and flush at trailing edge.
+		pendingFocusEv = ev
+		pendingFocusSig = sig
+		if focusFlushTimer == nil {
+			rem := focusThrottle - now.Sub(lastFocusSentAt)
+			if rem < 10*time.Millisecond {
+				rem = 10 * time.Millisecond
+			}
+			focusFlushTimer = time.NewTimer(rem)
+			focusFlushCh = focusFlushTimer.C
+		}
+		return watchCtx.Err() == nil
+	}
+
 	checkAndPush := func() bool {
+		if !pushFocusState(false) {
+			return false
+		}
 		ev, commit, rollback := vc.prepareNewMainSessionReply(watchCtx, sid, focusPID)
 		if ev == nil {
 			return watchCtx.Err() == nil
@@ -291,6 +362,12 @@ func (vc *voiceConciergeManager) handleVoiceEvents(w http.ResponseWriter, r *htt
 		select {
 		case <-watchCtx.Done():
 			return
+		case <-focusFlushCh:
+			focusFlushTimer = nil
+			focusFlushCh = nil
+			if !pushFocusState(true) {
+				return
+			}
 		case <-mgrNotifyCh:
 			if !checkAndPush() {
 				return
