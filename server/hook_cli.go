@@ -1259,6 +1259,31 @@ func verifyHardHookInstalledDefault(provider string) error {
 	}
 }
 
+// isFedUnsafeRootOrDriveRelativePath detects root-relative or drive-relative paths that
+// filepath.IsAbs() reports as false on Windows yet resolve outside cwd at runtime
+// (e.g. "/c/Users/...", "\other", "C:rel", "\\server\share").
+func isFedUnsafeRootOrDriveRelativePath(raw string) bool {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return false
+	}
+	// Drive-relative path without separator after colon (e.g. "C:rel", "c:foo", "C:").
+	if len(p) >= 2 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':' {
+		if len(p) == 2 || (p[2] != '/' && p[2] != '\\') {
+			return true
+		}
+	}
+	// Leading backslash (e.g. "\other" drive-root-relative or "\\server\share" UNC).
+	if strings.HasPrefix(p, `\`) {
+		return true
+	}
+	// Leading '/' on Windows where filepath.IsAbs() is false yet Git Bash/MSYS/WinAPI resolve to root.
+	if strings.HasPrefix(p, "/") && !filepath.IsAbs(p) {
+		return true
+	}
+	return false
+}
+
 // resolvePathWithAncestorSymlinks converts rawPath (resolved against cwd if relative) to a
 // clean absolute path, resolving symlinks on the target OR its nearest existing ancestor so
 // creating a new file inside a symlinked directory cannot escape AllowedRoots or hit stateDir (P0-2).
@@ -1266,6 +1291,10 @@ func resolvePathWithAncestorSymlinks(rawPath, cwd string) string {
 	p := strings.TrimSpace(rawPath)
 	if p == "" {
 		return ""
+	}
+	if isFedUnsafeRootOrDriveRelativePath(p) {
+		// Never join root-relative/drive-relative paths onto cwd; return unjoined so containment fails closed.
+		return p
 	}
 	if !filepath.IsAbs(p) && strings.TrimSpace(cwd) != "" {
 		p = filepath.Join(cwd, p)
@@ -1398,7 +1427,7 @@ func isPathWithinFedAllowedRoots(rawPath, cwd string, allowedRoots []string) boo
 		return false
 	}
 	p := strings.TrimSpace(rawPath)
-	if p == "" {
+	if p == "" || isFedUnsafeRootOrDriveRelativePath(p) {
 		return false
 	}
 	effCwd := strings.TrimSpace(cwd)
@@ -1603,9 +1632,15 @@ func maybeEnforceFedTurnGuardForDir(w io.Writer, cliKind, event, stateDir string
 				writeHookDenyJSON(w, cliKind, "[iFlyTerm 跨机护栏] 无法提取 Shell 命令行，按 Fail-Closed 策略拒绝执行。")
 				return true
 			}
-			// P0-2c: Validate Shell execution working directory is inside AllowedRoots.
-			if len(turn.AllowedRoots) == 0 || (strings.TrimSpace(info.Cwd) != "" && !isPathWithinFedAllowedRoots(info.Cwd, "", turn.AllowedRoots)) {
-				writeHookDenyJSON(w, cliKind, "[iFlyTerm 跨机护栏] controlled_task 档位禁止在工作区目录围栏之外执行 Shell 命令。")
+			// P0-2c & M35-P1-2: Resolve effective Cwd; empty info.Cwd MUST NOT bypass AllowedRoots (Fail-Closed).
+			effShellCwd := strings.TrimSpace(info.Cwd)
+			if effShellCwd == "" {
+				if wd, werr := os.Getwd(); werr == nil {
+					effShellCwd = strings.TrimSpace(wd)
+				}
+			}
+			if len(turn.AllowedRoots) == 0 || effShellCwd == "" || !isPathWithinFedAllowedRoots(effShellCwd, "", turn.AllowedRoots) {
+				writeHookDenyJSON(w, cliKind, "[iFlyTerm 跨机护栏] controlled_task 档位缺少合法工作目录或当前目录位于工作区目录围栏之外，禁止执行 Shell 命令。")
 				return true
 			}
 			unquoted := normalizeShellCmdForFedGuard(info.ToolCommand)
@@ -1613,24 +1648,24 @@ func maybeEnforceFedTurnGuardForDir(w io.Writer, cliKind, event, stateDir string
 				writeHookDenyJSON(w, cliKind, "[iFlyTerm 跨机护栏] controlled_task 档位已拦截高危 Shell 命令（强推/强制删除/系统服务修改/外传或编码执行）。")
 				return true
 			}
-			// M3.5 3.1A: Direct pass-through ONLY for metacharacter-free allowlisted dev commands inside AllowedRoots.
-			if isFedSafeControlledShellCommand(info.ToolCommand, info.Cwd, stateDir, turn.AllowedRoots) {
+			// M35 3.1A: Direct pass-through ONLY for metacharacter-free allowlisted dev commands inside AllowedRoots.
+			if isFedSafeControlledShellCommand(info.ToolCommand, effShellCwd, stateDir, turn.AllowedRoots) {
 				return false
 			}
-			// M3.5 3.1B: Two-phase non-blocking action_hash pre-approval flow.
+			// M35 3.1B: Two-phase non-blocking action_hash pre-approval flow.
 			actionHash := ComputeFedApprovalActionHash(
 				turn.ReqID,
 				wtPID,
 				normTool,
-				canonicalFedApprovalCwd(info.Cwd),
-				canonicalFedApprovalTarget(info.ToolCommand, info.ToolTargetPaths, info.Cwd),
+				canonicalFedApprovalCwd(effShellCwd),
+				canonicalFedApprovalTarget(info.ToolCommand, info.ToolTargetPaths, effShellCwd),
 			)
 			// Phase 3: Check & atomically consume a valid single-use pre-approved ticket.
 			if consumeFedApprovalTicketFromDir(stateDir, wtPID, turn.ReqID, actionHash, time.Now()) {
 				return false
 			}
 			// Phase 1: Register pending approval with local daemon (<250ms timeout) and immediately DENY.
-			if approvalID, ok := requestFedPendingApprovalFromDir(stateDir, wtPID, turn, normTool, info.Cwd, info.ToolCommand, actionHash); ok {
+			if approvalID, ok := requestFedPendingApprovalFromDir(stateDir, wtPID, turn, normTool, effShellCwd, info.ToolCommand, actionHash); ok {
 				writeHookDenyJSON(w, cliKind, fmt.Sprintf("[iFlyTerm 跨机审批] 命令未在自动白名单内，已提交机主人工审批（approval_id=%s）。请暂停并等待机主批准后重试完全一致的命令。", approvalID))
 				return true
 			}

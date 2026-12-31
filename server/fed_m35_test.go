@@ -281,6 +281,46 @@ func TestFedM35ControlledTaskWhitelistAndPhase1Pending(t *testing.T) {
 		"go test -exec=sh ./...",
 		"go build -toolexec=sh ./...",
 		"rg --pre=sh foo .",
+		// M35-P0-1 backslash escape bypass regression cases:
+		`go test -e\xec=sh ./...`,
+		`rg --p\re=sh foo .`,
+		`npm test --script-\shell=sh`,
+		`go test \-exec sh ./...`,
+		`git branch \-D main`,
+		`rg . .e\nv`,
+		// M35-P0-2 Windows root-relative & drive-relative paths + dangerous findstr switches:
+		"ls /c/Users/alice/secret",
+		`ls \other`,
+		"ls C:rel",
+		"ls c:foo",
+		"findstr /g:/etc/passwd main .",
+		"findstr /f:list.txt main .",
+		"findstr /d:/tmp main .",
+		// M35-P0-3 newly sealed dangerous execution flags:
+		"go vet -vettool=/bin/sh ./...",
+		"winbuild go vet -vettool=/bin/sh ./...",
+		"go build -ldflags=-extld=sh ./...",
+		`go build -ldflags "-extld=sh" ./...`,
+		"go build -gccgoflags=-fplugin=evil.so ./...",
+		"go build -compiler=gccgo ./...",
+		"go build -pkgdir=/tmp/pkg ./...",
+		"go build -o out.bin ./...",
+		"npm test --onload-script=evil.js",
+		"npm test --shell=sh",
+		"npm test --node-options=--require=./evil.js",
+		"pytest --pyargs evil_pkg",
+		"pytest --confcutdir=/tmp",
+		// M35-P1-1 bare sensitive filenames & symlink-following flags:
+		"rg . .env",
+		"rg . .env.local",
+		"grep . priv.key",
+		"ls cert.pem",
+		"rg -L foo .",
+		"rg -Ln foo .",
+		"rg --follow foo .",
+		"grep -R foo .",
+		"grep -Rn foo .",
+		"grep --dereference-recursive foo .",
 	}
 	approvalIDRe := regexp.MustCompile(`approval_id=(fa_[0-9a-f]{8})`)
 	for _, cmd := range nonSafeCmds {
@@ -368,6 +408,31 @@ func TestFedM35ControlledTaskWhitelistAndPhase1Pending(t *testing.T) {
 	}
 	if redirectHits != 0 {
 		t.Fatalf("P0-2: HTTP client followed redirect (hits=%d)!", redirectHits)
+	}
+
+	// 7. M35-P1-1: Bare in-workspace symlink pointing outside AllowedRoots MUST NOT pass allowlist!
+	symOutside := filepath.Join(env.workRoot, "symlink_to_outside")
+	if serr := os.Symlink(env.outsideDir, symOutside); serr == nil {
+		if denied, _ := runHook("ls symlink_to_outside"); !denied {
+			t.Fatalf("M35-P1-1 VIOLATION: bare symlink %s pointing outside AllowedRoots was allowed!", symOutside)
+		}
+		if denied, _ := runHook("rg foo symlink_to_outside"); !denied {
+			t.Fatalf("M35-P1-1 VIOLATION: rg on bare symlink %s pointing outside AllowedRoots was allowed!", symOutside)
+		}
+	}
+
+	// 8. M35-P1-2: Empty info.Cwd MUST Fail-Closed DENY (never silently default to allowedRoots[0])!
+	var emptyCwdBuf bytes.Buffer
+	if denied := maybeEnforceFedTurnGuardForDir(&emptyCwdBuf, "agy", "PreToolUse", env.stateDir, wtPID, hookStdinInfo{
+		ParsedJSON:  true,
+		ToolName:    "run_command",
+		ToolCommand: "git status",
+		Cwd:         "",
+	}); !denied {
+		t.Fatalf("M35-P1-2 VIOLATION: empty info.Cwd in controlled_task Shell bypassed AllowedRoots!")
+	}
+	if isFedSafeControlledShellCommand("git status", "", env.stateDir, []string{env.workRoot}) {
+		t.Fatalf("M35-P1-2 VIOLATION: isFedSafeControlledShellCommand defaulted empty cwd to allowedRoots[0]!")
 	}
 }
 

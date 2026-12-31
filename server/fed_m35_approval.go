@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -278,8 +279,8 @@ func validateFedSafeCommandPathArg(cand, effCwd, stateDir string, allowedRoots [
 	if c == "" {
 		return true
 	}
-	// Never permit home-dir tilde expansion or UNC network paths in auto-pass-through commands.
-	if strings.HasPrefix(c, "~") || strings.HasPrefix(c, `\\`) || strings.HasPrefix(c, "//") {
+	// Never permit home-dir tilde expansion, UNC network paths, or root/drive-relative escapes (M35-P0-2).
+	if strings.HasPrefix(c, "~") || strings.HasPrefix(c, `\\`) || strings.HasPrefix(c, "//") || isFedUnsafeRootOrDriveRelativePath(c) {
 		return false
 	}
 	// Normalize Go recursive package pattern ("./..." or "pkg/...") to its base directory for containment check.
@@ -297,22 +298,119 @@ func validateFedSafeCommandPathArg(cand, effCwd, stateDir string, allowedRoots [
 	return isPathWithinFedAllowedRoots(checkPath, effCwd, allowedRoots)
 }
 
+// validateFedBareFileOrSymlinkToken enforces M35-P1-1 on positional tokens of search/list/read
+// commands so bare sensitive filenames (e.g. `.env`, `priv.key`) and in-workspace symlinks
+// pointing outside AllowedRoots (e.g. `ls symlink_to_passwd`) can never bypass the fence.
+func validateFedBareFileOrSymlinkToken(tok, effCwd, stateDir string, allowedRoots []string) bool {
+	t := strings.TrimSpace(tok)
+	if t == "" {
+		return true
+	}
+	low := strings.ToLower(t)
+	if strings.HasPrefix(low, ".env") {
+		return false
+	}
+	if isFedForbiddenPath(t, effCwd, stateDir) {
+		return false
+	}
+	cand := filepath.Join(effCwd, t)
+	if fi, err := os.Lstat(cand); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			linkTgt, rerr := os.Readlink(cand)
+			if rerr != nil || strings.TrimSpace(linkTgt) == "" {
+				return false
+			}
+			if isFedUnsafeRootOrDriveRelativePath(linkTgt) ||
+				isFedForbiddenPath(linkTgt, effCwd, stateDir) ||
+				!isPathWithinFedAllowedRoots(linkTgt, effCwd, allowedRoots) {
+				return false
+			}
+		}
+		if isFedForbiddenPath(cand, effCwd, stateDir) || !isPathWithinFedAllowedRoots(cand, effCwd, allowedRoots) {
+			return false
+		}
+	}
+	return true
+}
+
+// validateFedBackslashArg implements M35-P0-1 for non-flag tokens containing '\':
+//   - Non-Windows: unconditionally rejected (POSIX escape).
+//   - Windows: rejects leading/trailing '\', '\\', '\-', '-\', '\=', '=\', disguised flags,
+//     and checks both the Windows relative path and POSIX-unescaped form against AllowedRoots & forbidden paths.
+func validateFedBackslashArg(tok, effCwd, stateDir string, allowedRoots []string) bool {
+	if !strings.Contains(tok, `\`) {
+		return true
+	}
+	if runtime.GOOS != "windows" {
+		return false
+	}
+	if strings.HasPrefix(tok, `\`) || strings.HasSuffix(tok, `\`) ||
+		strings.Contains(tok, `\\`) || strings.Contains(tok, `\-`) ||
+		strings.Contains(tok, `-\`) || strings.Contains(tok, `\=`) ||
+		strings.Contains(tok, `=\`) {
+		return false
+	}
+	// Guard against Git Bash / POSIX unescaping turning a benign-looking token into a flag or sensitive file (e.g. `.e\nv`).
+	unesc := strings.ReplaceAll(tok, `\`, "")
+	if strings.HasPrefix(unesc, "-") || strings.HasPrefix(strings.ToLower(unesc), ".env") || isFedForbiddenPath(unesc, effCwd, stateDir) {
+		return false
+	}
+	return validateFedSafeCommandPathArg(tok, effCwd, stateDir, allowedRoots)
+}
+
+func normalizeFedFlagName(tok string) (flagName string, isFlag bool) {
+	t := strings.TrimSpace(tok)
+	if !strings.HasPrefix(t, "-") {
+		return "", false
+	}
+	s := strings.TrimPrefix(t, "-")
+	s = strings.TrimPrefix(s, "-")
+	if eq := strings.IndexByte(s, '='); eq >= 0 {
+		s = s[:eq]
+	}
+	return strings.ToLower(s), true
+}
+
 func hasDisallowedFedGoFlags(args []string) bool {
 	for _, a := range args {
-		lowA := strings.ToLower(strings.TrimSpace(a))
-		if lowA == "-exec" || lowA == "--exec" || strings.HasPrefix(lowA, "-exec=") || strings.HasPrefix(lowA, "--exec=") ||
-			lowA == "-toolexec" || lowA == "--toolexec" || strings.HasPrefix(lowA, "-toolexec=") || strings.HasPrefix(lowA, "--toolexec=") ||
-			lowA == "-overlay" || lowA == "--overlay" || strings.HasPrefix(lowA, "-overlay=") || strings.HasPrefix(lowA, "--overlay=") ||
-			lowA == "-modfile" || lowA == "--modfile" || strings.HasPrefix(lowA, "-modfile=") || strings.HasPrefix(lowA, "--modfile=") {
+		if strings.Contains(a, `\`) && strings.HasPrefix(strings.TrimSpace(a), "-") {
+			return true
+		}
+		name, ok := normalizeFedFlagName(a)
+		if !ok {
+			continue
+		}
+		switch name {
+		case "exec", "toolexec", "overlay", "modfile",
+			"vettool", "ldflags", "extld", "gccgoflags", "compiler", "pkgdir", "o":
 			return true
 		}
 	}
 	return false
 }
 
+func isAllowedFedFindstrSwitch(tok string) bool {
+	switch strings.ToLower(strings.TrimSpace(tok)) {
+	case "/s", "/i", "/n", "/m":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasDisallowedShortFlagRune(tok string, forbidden rune) bool {
+	if !strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "--") || strings.Contains(tok, "=") {
+		return false
+	}
+	return strings.ContainsRune(tok[1:], forbidden)
+}
+
 func isAllowedFedGitBranchArgs(args []string) bool {
 	expectVal := false
 	for _, a := range args {
+		if strings.Contains(a, `\`) {
+			return false
+		}
 		if expectVal {
 			expectVal = false
 			if strings.HasPrefix(a, "-") {
@@ -351,9 +449,10 @@ func isAllowedFedGitBranchArgs(args []string) bool {
 // isFedSafeControlledShellCommand implements M3.5 3.1A strict safe command prefix allowlist.
 // Returns true ONLY when:
 //  1. Command contains ZERO shell chaining/redirection/subshell/env-expansion/NUL metacharacters (;, |, &, `, >, <, \r, \n, $, %, \x00)
-//  2. Command is NOT an inline script interpreter invocation (python -c, node -e, pwsh -c, bash -c, sh -c, etc.)
-//  3. First token (+ required subcommand) hits the hardened safe dev allowlist without dangerous executor/config flags
-//  4. Cwd and all path-like arguments stay strictly inside allowedRoots and outside forbidden paths (including blocking attached short-flag paths).
+//  2. Command contains ZERO POSIX backslash escape sequences on command/subcommand/flags
+//  3. Command is NOT an inline script interpreter invocation (python -c, node -e, pwsh -c, bash -c, sh -c, etc.)
+//  4. First token (+ required subcommand) hits the hardened safe dev allowlist without dangerous executor/config/symlink flags
+//  5. Effective Cwd and all path/bare-file/symlink arguments stay strictly inside allowedRoots and outside forbidden paths.
 func isFedSafeControlledShellCommand(rawCmd, cwd, stateDir string, allowedRoots []string) bool {
 	cmd := strings.TrimSpace(rawCmd)
 	if cmd == "" || len(allowedRoots) == 0 {
@@ -363,13 +462,17 @@ func isFedSafeControlledShellCommand(rawCmd, cwd, stateDir string, allowedRoots 
 	if strings.ContainsAny(cmd, ";|&`><\r\n$%\x00") {
 		return false
 	}
+	// M35-P0-1: Reject POSIX backslash escapes before whitespace or quotes.
+	if strings.Contains(cmd, `\ `) || strings.Contains(cmd, "\\\t") || strings.Contains(cmd, `\"`) || strings.Contains(cmd, `\'`) {
+		return false
+	}
 
 	tokens, ok := tokenizeFedShellCommand(cmd)
 	if !ok || len(tokens) == 0 {
 		return false
 	}
 
-	// Disallow path-qualified executable names (e.g. /tmp/git or ./go) in auto-pass-through.
+	// Disallow path-qualified or backslash-escaped executable names (e.g. /tmp/git, ./go, g\o) in auto-pass-through.
 	rawFirst := strings.TrimSpace(tokens[0])
 	if rawFirst == "" || strings.ContainsAny(rawFirst, `/\`) {
 		return false
@@ -381,9 +484,10 @@ func isFedSafeControlledShellCommand(rawCmd, cwd, stateDir string, allowedRoots 
 
 	// Verify command prefix hits safe dev allowlist.
 	argStartIdx := 1
+	checkBareFileTokens := false
 	switch cmd0 {
 	case "git":
-		if len(tokens) < 2 {
+		if len(tokens) < 2 || strings.Contains(tokens[1], `\`) {
 			return false
 		}
 		sub := strings.ToLower(tokens[1])
@@ -412,7 +516,7 @@ func isFedSafeControlledShellCommand(rawCmd, cwd, stateDir string, allowedRoots 
 		}
 
 	case "go":
-		if len(tokens) < 2 {
+		if len(tokens) < 2 || strings.Contains(tokens[1], `\`) {
 			return false
 		}
 		sub := strings.ToLower(tokens[1])
@@ -428,7 +532,7 @@ func isFedSafeControlledShellCommand(rawCmd, cwd, stateDir string, allowedRoots 
 
 	case "winbuild":
 		// Strictly allow ONLY `winbuild go test|build|vet|list` (NEVER `winbuild exec`!).
-		if len(tokens) < 3 || strings.ToLower(tokens[1]) != "go" {
+		if len(tokens) < 3 || strings.Contains(tokens[1], `\`) || strings.Contains(tokens[2], `\`) || strings.ToLower(tokens[1]) != "go" {
 			return false
 		}
 		sub := strings.ToLower(tokens[2])
@@ -451,7 +555,7 @@ func isFedSafeControlledShellCommand(rawCmd, cwd, stateDir string, allowedRoots 
 
 	case "rbuild":
 		// Strictly allow ONLY explicit read-only/test subcommands (NEVER `exec`/`ssh`).
-		if len(tokens) < 2 {
+		if len(tokens) < 2 || strings.Contains(tokens[1], `\`) {
 			return false
 		}
 		switch strings.ToLower(tokens[1]) {
@@ -471,21 +575,23 @@ func isFedSafeControlledShellCommand(rawCmd, cwd, stateDir string, allowedRoots 
 				lowA == "--override-ini" || strings.HasPrefix(lowA, "--override-ini=") ||
 				lowA == "-p" || strings.HasPrefix(lowA, "-p=") || (len(lowA) > 2 && strings.HasPrefix(lowA, "-p") && !strings.HasPrefix(lowA, "--")) ||
 				lowA == "--rootdir" || strings.HasPrefix(lowA, "--rootdir=") ||
+				lowA == "--confcutdir" || strings.HasPrefix(lowA, "--confcutdir=") ||
 				lowA == "--basetemp" || strings.HasPrefix(lowA, "--basetemp=") ||
 				lowA == "--junitxml" || strings.HasPrefix(lowA, "--junitxml=") ||
-				lowA == "--junit-xml" || strings.HasPrefix(lowA, "--junit-xml=") {
+				lowA == "--junit-xml" || strings.HasPrefix(lowA, "--junit-xml=") ||
+				lowA == "--pyargs" || strings.HasPrefix(lowA, "--pyargs=") {
 				return false
 			}
 		}
 
 	case "npm":
-		if len(tokens) < 2 {
+		if len(tokens) < 2 || strings.Contains(tokens[1], `\`) {
 			return false
 		}
 		sub1 := strings.ToLower(tokens[1])
 		if sub1 == "test" {
 			argStartIdx = 2
-		} else if sub1 == "run" && len(tokens) >= 3 {
+		} else if sub1 == "run" && len(tokens) >= 3 && !strings.Contains(tokens[2], `\`) {
 			sub2 := strings.ToLower(tokens[2])
 			if sub2 != "test" && sub2 != "build" {
 				return false
@@ -495,18 +601,20 @@ func isFedSafeControlledShellCommand(rawCmd, cwd, stateDir string, allowedRoots 
 			return false
 		}
 		for _, a := range tokens[argStartIdx:] {
-			lowA := strings.ToLower(a)
-			if lowA == "--script-shell" || strings.HasPrefix(lowA, "--script-shell=") ||
-				lowA == "--userconfig" || strings.HasPrefix(lowA, "--userconfig=") ||
-				lowA == "--globalconfig" || strings.HasPrefix(lowA, "--globalconfig=") ||
-				lowA == "--prefix" || strings.HasPrefix(lowA, "--prefix=") ||
-				lowA == "--cache" || strings.HasPrefix(lowA, "--cache=") {
+			name, ok := normalizeFedFlagName(a)
+			if !ok {
+				continue
+			}
+			switch name {
+			case "script-shell", "shell", "onload-script", "node-options",
+				"userconfig", "globalconfig", "prefix", "cache",
+				"init-module", "local-prefix", "browser", "editor", "viewer", "c":
 				return false
 			}
 		}
 
 	case "cargo":
-		if len(tokens) < 2 {
+		if len(tokens) < 2 || strings.Contains(tokens[1], `\`) {
 			return false
 		}
 		sub := strings.ToLower(tokens[1])
@@ -526,11 +634,23 @@ func isFedSafeControlledShellCommand(rawCmd, cwd, stateDir string, allowedRoots 
 
 	case "ls", "dir", "rg", "grep", "findstr":
 		argStartIdx = 1
+		checkBareFileTokens = true
 		if cmd0 == "rg" {
 			for _, a := range tokens[1:] {
 				lowA := strings.ToLower(a)
 				if lowA == "--pre" || strings.HasPrefix(lowA, "--pre=") ||
-					lowA == "--pre-glob" || strings.HasPrefix(lowA, "--pre-glob=") {
+					lowA == "--pre-glob" || strings.HasPrefix(lowA, "--pre-glob=") ||
+					lowA == "--follow" || strings.HasPrefix(lowA, "--follow=") ||
+					hasDisallowedShortFlagRune(a, 'L') {
+					return false
+				}
+			}
+		}
+		if cmd0 == "grep" {
+			for _, a := range tokens[1:] {
+				lowA := strings.ToLower(a)
+				if lowA == "--dereference-recursive" || strings.HasPrefix(lowA, "--dereference-recursive=") ||
+					hasDisallowedShortFlagRune(a, 'R') {
 					return false
 				}
 			}
@@ -540,26 +660,39 @@ func isFedSafeControlledShellCommand(rawCmd, cwd, stateDir string, allowedRoots 
 		return false
 	}
 
-	// Validate working directory and every path argument against AllowedRoots.
+	// M35-P1-2: Resolve effective working directory strictly without defaulting to allowedRoots[0] (Fail-Closed).
 	effCwd := strings.TrimSpace(cwd)
-	if effCwd != "" {
-		if !isPathWithinFedAllowedRoots(effCwd, "", allowedRoots) {
-			return false
+	if effCwd == "" {
+		if wd, err := os.Getwd(); err == nil {
+			effCwd = strings.TrimSpace(wd)
 		}
-	} else {
-		effCwd = allowedRoots[0]
+	}
+	if effCwd == "" || !isPathWithinFedAllowedRoots(effCwd, "", allowedRoots) {
+		return false
 	}
 
 	expectPathNext := false
 	for _, tok := range tokens[argStartIdx:] {
 		if expectPathNext {
 			expectPathNext = false
-			if !validateFedSafeCommandPathArg(tok, effCwd, stateDir, allowedRoots) {
+			if !validateFedBackslashArg(tok, effCwd, stateDir, allowedRoots) ||
+				!validateFedSafeCommandPathArg(tok, effCwd, stateDir, allowedRoots) {
 				return false
 			}
 			continue
 		}
+		// M35-P0-2: findstr read-only switch allowlist (/s, /i, /n, /m) — reject /g:, /f:, /d:, etc.
+		if cmd0 == "findstr" && strings.HasPrefix(tok, "/") {
+			if isAllowedFedFindstrSwitch(tok) {
+				continue
+			}
+			return false
+		}
 		if strings.HasPrefix(tok, "-") {
+			// M35-P0-1: Strictly forbid ANY backslash inside any flag token (with or without '=').
+			if strings.Contains(tok, `\`) {
+				return false
+			}
 			if eq := strings.IndexByte(tok, '='); eq > 0 && eq < len(tok)-1 {
 				val := tok[eq+1:]
 				flagName := tok[:eq]
@@ -579,8 +712,18 @@ func isFedSafeControlledShellCommand(rawCmd, cwd, stateDir string, allowedRoots 
 			}
 			continue
 		}
+		if strings.Contains(tok, `\`) {
+			if !validateFedBackslashArg(tok, effCwd, stateDir, allowedRoots) {
+				return false
+			}
+		}
 		if isFedPathLikeArg(tok) {
 			if !validateFedSafeCommandPathArg(tok, effCwd, stateDir, allowedRoots) {
+				return false
+			}
+		} else if checkBareFileTokens {
+			// M35-P1-1: Validate bare filenames & in-workspace symlinks for search/list commands.
+			if !validateFedBareFileOrSymlinkToken(tok, effCwd, stateDir, allowedRoots) {
 				return false
 			}
 		}
