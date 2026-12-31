@@ -1537,7 +1537,7 @@ class MainActivity : AppCompatActivity() {
         val dp = resources.displayMetrics.density
         val margin = (12 * dp).toInt()
         val rootW = anchor.rootView.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
-        val popupW = (188 * dp).toInt().coerceAtMost((rootW - margin * 2).coerceAtLeast((136 * dp).toInt()))
+        val popupW = (220 * dp).toInt().coerceAtMost((rootW - margin * 2).coerceAtLeast((136 * dp).toInt()))
 
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -4243,33 +4243,27 @@ class MainActivity : AppCompatActivity() {
                 }
                 infoCol.addView(tvName)
                 infoCol.addView(tvSub)
-                if (h.mode == ConnectionMode.RELAY && h.hasRelayConfigured()) {
-                    val webCount = cachedWebSessionCounts[h.id] ?: 0
-                    val hasActiveWeb = webCount > 0
-                    val pillText = if (hasActiveWeb) "网页 $webCount" else "网页会话"
-                    val pillFg = ContextCompat.getColor(
-                        this@MainActivity,
-                        if (hasActiveWeb) R.color.fed_blue_text else R.color.text_secondary
-                    )
+                val webCount = cachedWebSessionCounts[h.id] ?: 0
+                if (h.mode == ConnectionMode.RELAY && h.hasRelayConfigured() && webCount > 0) {
+                    val isNightUi = ThemeHelper.isNightMode(this@MainActivity)
+                    val pillFg = ContextCompat.getColor(this@MainActivity, R.color.fed_blue_text)
+                    // Opaque pill fill ensures >= 6.0:1 contrast even over bg_option_selected in dark mode (P1-N2)
                     val pillBg = ContextCompat.getColor(
                         this@MainActivity,
-                        if (hasActiveWeb) R.color.fed_blue_bg else R.color.bg_input
+                        if (isNightUi) R.color.bg_card_tool else R.color.fed_blue_bg
                     )
-                    val pillBorder = ContextCompat.getColor(
-                        this@MainActivity,
-                        if (hasActiveWeb) R.color.fed_blue_border else R.color.border_subtle
-                    )
+                    val pillBorder = ContextCompat.getColor(this@MainActivity, R.color.fed_blue_border)
                     val pillRipple = ContextCompat.getColor(this@MainActivity, R.color.fed_ripple_blue)
                     val btnWebSessions = TextView(this@MainActivity).apply {
-                        text = pillText
+                        text = "网页 $webCount"
                         textSize = 11f
-                        setTypeface(typeface, if (hasActiveWeb) Typeface.BOLD else Typeface.NORMAL)
+                        setTypeface(typeface, Typeface.BOLD)
                         setTextColor(pillFg)
                         gravity = Gravity.CENTER
                         minHeight = (44 * dp).toInt()
                         isClickable = true
                         isFocusable = true
-                        contentDescription = "管理 ${h.name} 的已授权网页会话"
+                        contentDescription = "管理 ${h.name} 的 $webCount 个已授权网页会话"
                         val visualBg = FedUiHelper.buildPillRippleDrawable(
                             this@MainActivity,
                             pillBg,
@@ -4279,7 +4273,7 @@ class MainActivity : AppCompatActivity() {
                         )
                         val insetV = (7 * dp).toInt()
                         background = android.graphics.drawable.InsetDrawable(visualBg, 0, insetV, 0, insetV)
-                        setPaddingRelative((10 * dp).toInt(), 0, (10 * dp).toInt(), 0)
+                        setPaddingRelative((10 * dp).toInt(), insetV, (10 * dp).toInt(), insetV)
                         setOnClickListener {
                             sheet.dismiss()
                             openWebSessionsForHost(h)
@@ -4289,7 +4283,7 @@ class MainActivity : AppCompatActivity() {
                         btnWebSessions,
                         LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.WRAP_CONTENT,
-                            (44 * dp).toInt()
+                            ViewGroup.LayoutParams.WRAP_CONTENT
                         )
                     )
                 }

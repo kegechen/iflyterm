@@ -1,5 +1,7 @@
 package io.qzz.ifly.agychat
 
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
@@ -1144,6 +1146,10 @@ object WebLoginSheetHelper {
 
         fun showErrorResultView(title: String, detail: String, allowRescan: Boolean = true) {
             stopCountdown()
+            closeBtn.isEnabled = true
+            closeBtn.alpha = 1f
+            sheet.setCancelable(true)
+            sheet.setCanceledOnTouchOutside(true)
             bodyHost.removeAllViews()
             val card = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
@@ -1439,13 +1445,14 @@ object WebLoginSheetHelper {
             }
 
             // 3. Login mode & duration (default TEMP_2H; TRUST expands 44dp [24小时] / [7天] pills)
+            val isDark = ThemeHelper.isNightMode(activity)
             bodyHost.addView(createSectionTitle(activity, dp, "登录模式与有效期"))
 
             val tempRadioDot = TextView(activity)
             val trustRadioDot = TextView(activity)
             val trustDurationRow = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
-                setPadding(0, (8 * dp).toInt(), 0, 0)
+                setPadding((12 * dp).toInt(), 0, (12 * dp).toInt(), (10 * dp).toInt())
                 visibility = View.GONE
             }
             val pill24h = createDurationPill(activity, dp, "24 小时")
@@ -1477,18 +1484,26 @@ object WebLoginSheetHelper {
                 setTypeface(typeface, Typeface.BOLD)
                 setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
             })
-            tempCard.addView(tempTop)
-            tempCard.addView(TextView(activity).apply {
+            val tempSubTv = TextView(activity).apply {
                 text = "2 小时有效 · 无操作 30 分钟自动登出 · 关闭浏览器即清"
                 textSize = 11.5f
                 setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
                 setPadding((22 * dp).toInt(), (3 * dp).toInt(), 0, 0)
-            })
+            }
+            tempCard.addView(tempTop)
+            tempCard.addView(tempSubTv)
 
+            // Non-clickable outer frame to avoid nested clickables with pill24h / pill7d (P1-N4)
             val trustCard = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
-                minimumHeight = (54 * dp).toInt()
+                isClickable = false
+                isFocusable = false
+            }
+            val trustHeaderBtn = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                minimumHeight = (52 * dp).toInt()
                 setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+                background = createRoundMaskRipple(activity, dp, 10f, Color.TRANSPARENT)
                 isClickable = true
                 isFocusable = true
             }
@@ -1507,25 +1522,31 @@ object WebLoginSheetHelper {
                 setTypeface(typeface, Typeface.BOLD)
                 setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
             })
-            trustCard.addView(trustTop)
-            trustCard.addView(TextView(activity).apply {
+            val trustSubTv = TextView(activity).apply {
                 text = "适合家用自有电脑 · 无操作 2 小时自动登出"
                 textSize = 11.5f
                 setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
                 setPadding((22 * dp).toInt(), (3 * dp).toInt(), 0, 0)
-            })
-            trustCard.addView(trustDurationRow)
+            }
+            trustHeaderBtn.addView(trustTop)
+            trustHeaderBtn.addView(trustSubTv)
+            trustCard.addView(trustHeaderBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            trustCard.addView(trustDurationRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
             fun refreshModeUi() {
                 val isTemp = selectedPreset == WebLoginModePreset.TEMP_2H
                 val activeAccent = ContextCompat.getColor(activity, R.color.accent_blue_text)
                 val muted = ContextCompat.getColor(activity, R.color.text_muted)
+                val defaultSubColor = ContextCompat.getColor(activity, R.color.text_secondary)
+                val darkSelectedSubColor = Color.parseColor("#CBD5E1")
                 tempRadioDot.text = if (isTemp) "◉\uFE0E" else "○\uFE0E"
                 tempRadioDot.setTextColor(if (isTemp) activeAccent else muted)
                 trustRadioDot.text = if (!isTemp) "◉\uFE0E" else "○\uFE0E"
                 trustRadioDot.setTextColor(if (!isTemp) activeAccent else muted)
                 tempCard.setBackgroundResource(if (isTemp) R.drawable.bg_option_selected_ripple else R.drawable.bg_option_normal_ripple)
-                trustCard.setBackgroundResource(if (!isTemp) R.drawable.bg_option_selected_ripple else R.drawable.bg_option_normal_ripple)
+                trustCard.setBackgroundResource(if (!isTemp) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
+                tempSubTv.setTextColor(if (isDark && isTemp) darkSelectedSubColor else defaultSubColor)
+                trustSubTv.setTextColor(if (isDark && !isTemp) darkSelectedSubColor else defaultSubColor)
                 trustDurationRow.visibility = if (isTemp) View.GONE else View.VISIBLE
 
                 styleDurationPill(activity, dp, pill24h, trustSubDuration == WebLoginModePreset.TRUST_24H)
@@ -1537,7 +1558,7 @@ object WebLoginSheetHelper {
                 selectedPreset = WebLoginModePreset.TEMP_2H
                 refreshModeUi()
             }
-            trustCard.setOnClickListener {
+            trustHeaderBtn.setOnClickListener {
                 if (inFlight.get() || isExpired) return@setOnClickListener
                 selectedPreset = trustSubDuration
                 refreshModeUi()
@@ -1562,7 +1583,6 @@ object WebLoginSheetHelper {
             })
 
             // 4. Amber anti-phishing warning bar (§1.1 & §4.2)
-            val isDark = ThemeHelper.isNightMode(activity)
             val warnBg = if (isDark) Color.argb(41, 245, 158, 11) else Color.parseColor("#FFFBEB")
             val warnBorder = ContextCompat.getColor(activity, R.color.border_state_bar_review)
             val warnFg = if (isDark) Color.parseColor("#FBBF24") else Color.parseColor("#92400E")
@@ -1619,15 +1639,15 @@ object WebLoginSheetHelper {
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(0, (12 * dp).toInt(), 0, 0)
             }
-            val codeButtons = ArrayList<TextView>(3)
+            val codeButtons = ArrayList<Triple<LinearLayout, TextView, ProgressBar>>(3)
             val rejectBtn = createCoreButton(activity, dp, "拒绝此次登录", primary = false) {}
 
-            fun setAllInteractiveControlsEnabled(enabled: Boolean, activeCodeBtn: TextView? = null) {
+            fun setAllInteractiveControlsEnabled(enabled: Boolean, activeCodeBtn: LinearLayout? = null) {
                 closeBtn.isEnabled = enabled
                 closeBtn.alpha = if (enabled) 1f else 0.4f
                 tempCard.isEnabled = enabled
                 tempCard.alpha = if (enabled) 1f else 0.55f
-                trustCard.isEnabled = enabled
+                trustHeaderBtn.isEnabled = enabled
                 trustCard.alpha = if (enabled) 1f else 0.55f
                 pill24h.isEnabled = enabled
                 pill7d.isEnabled = enabled
@@ -1637,20 +1657,22 @@ object WebLoginSheetHelper {
                 }
                 rejectBtn.isEnabled = enabled
                 rejectBtn.alpha = if (enabled) 1f else 0.45f
-                for (btn in codeButtons) {
+                for ((btn, tv, spinner) in codeButtons) {
                     btn.isEnabled = enabled
                     if (btn === activeCodeBtn) {
                         btn.alpha = 1f
-                        btn.setTextColor(Color.WHITE)
                         btn.background = createRoundedBox(
                             Color.parseColor("#2563EB"),
                             Color.parseColor("#2563EB"),
                             12f * dp,
                             dp
                         )
-                        btn.textSize = 14f
-                        btn.text = "授权中…"
+                        spinner.visibility = View.VISIBLE
+                        tv.setTextColor(Color.WHITE)
+                        tv.textSize = 13.5f
+                        tv.text = "授权中…"
                     } else {
+                        spinner.visibility = View.GONE
                         btn.alpha = if (enabled) 1f else 0.45f
                     }
                 }
@@ -1660,18 +1682,34 @@ object WebLoginSheetHelper {
                 val btnBg = if (isDark) Color.parseColor("#151D2A") else Color.parseColor("#F1F5F9")
                 val btnFg = if (isDark) Color.parseColor("#F0F4F8") else Color.parseColor("#0F172A")
                 val btnStroke = ContextCompat.getColor(activity, R.color.border_subtle)
-                val codeBtn = TextView(activity).apply {
+                val spinner = ProgressBar(activity, null, android.R.attr.progressBarStyleSmall).apply {
+                    isIndeterminate = true
+                    indeterminateTintList = ColorStateList.valueOf(Color.WHITE)
+                    visibility = View.GONE
+                }
+                val codeTv = TextView(activity).apply {
                     text = code
                     textSize = 22f
                     typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
                     fontFeatureSettings = "tnum"
                     setTextColor(btnFg)
                     gravity = Gravity.CENTER
+                }
+                val codeBtn = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER
                     minimumHeight = (56 * dp).toInt()
                     isClickable = true
                     isFocusable = true
                     contentDescription = "选择核对码 $code 并立即授权网页登录"
                     background = createRoundMaskRipple(activity, dp, 12f, btnBg, btnStroke)
+                    addView(
+                        spinner,
+                        LinearLayout.LayoutParams((16 * dp).toInt(), (16 * dp).toInt()).apply {
+                            marginEnd = (6 * dp).toInt()
+                        }
+                    )
+                    addView(codeTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
                 }
                 codeBtn.setOnClickListener {
                     if (inFlight.get() || isExpired) return@setOnClickListener
@@ -1788,7 +1826,7 @@ object WebLoginSheetHelper {
                         }
                     }
                 }
-                codeButtons.add(codeBtn)
+                codeButtons.add(Triple(codeBtn, codeTv, spinner))
                 codeRow.addView(
                     codeBtn,
                     LinearLayout.LayoutParams(0, (56 * dp).toInt(), 1f).apply {
@@ -1941,16 +1979,24 @@ object WebLoginSheetHelper {
         val (sheet, root) = ThemeHelper.createStyledSheet(activity)
         configureNonDraggableExpandedSheet(sheet)
 
+        var skeletonPulseAnim: ObjectAnimator? = null
+        fun stopSkeletonPulse() {
+            skeletonPulseAnim?.cancel()
+            skeletonPulseAnim = null
+        }
+
         val lifecycleOwner = findLifecycleOwner(activity)
         val lifecycleObserver = object : DefaultLifecycleObserver {
             override fun onDestroy(owner: LifecycleOwner) {
                 disposed.set(true)
+                stopSkeletonPulse()
                 if (sheet.isShowing) runCatching { sheet.dismiss() }
             }
         }
         lifecycleOwner?.lifecycle?.addObserver(lifecycleObserver)
         sheet.setOnDismissListener {
             disposed.set(true)
+            stopSkeletonPulse()
             lifecycleOwner?.lifecycle?.removeObserver(lifecycleObserver)
         }
 
@@ -1997,7 +2043,9 @@ object WebLoginSheetHelper {
             contentDescription = "关闭已授权网页会话弹窗"
             minimumWidth = (48 * dp).toInt()
             minimumHeight = (48 * dp).toInt()
-            setOnClickListener { sheet.dismiss() }
+            setOnClickListener {
+                if (!inFlight.get()) sheet.dismiss()
+            }
         }
         headerRow.addView(refreshBtn, LinearLayout.LayoutParams((48 * dp).toInt(), (48 * dp).toInt()))
         headerRow.addView(closeBtn, LinearLayout.LayoutParams((48 * dp).toInt(), (48 * dp).toInt()))
@@ -2027,10 +2075,24 @@ object WebLoginSheetHelper {
         fun activeEpochForHost(): Long =
             if (host.id == app.getActiveHostId()) app.currentHostEpoch() else -1L
 
+        fun setSessionOpBusy(busy: Boolean, lockDismiss: Boolean = false) {
+            refreshBtn.isEnabled = !busy
+            refreshBtn.alpha = if (busy) 0.4f else 1f
+            closeBtn.isEnabled = !busy
+            closeBtn.alpha = if (busy) 0.4f else 1f
+            revokeAllBtn.isEnabled = !busy
+            if (lockDismiss || !busy) {
+                sheet.setCancelable(!busy)
+                sheet.setCanceledOnTouchOutside(!busy)
+            }
+        }
+
         fun renderSkeleton() {
+            stopSkeletonPulse()
             listContainer.removeAllViews()
             revokeAllBtn.visibility = View.GONE
             val skelColor = ContextCompat.getColor(activity, R.color.skeleton_base)
+            val skelWrap = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
             repeat(2) { idx ->
                 val card = LinearLayout(activity).apply {
                     orientation = LinearLayout.VERTICAL
@@ -2054,16 +2116,24 @@ object WebLoginSheetHelper {
                     View(activity).apply { background = createRoundedBox(skelColor, Color.TRANSPARENT, 4f * dp, dp) },
                     LinearLayout.LayoutParams((120 * dp).toInt(), (11 * dp).toInt()).apply { topMargin = (10 * dp).toInt() }
                 )
-                listContainer.addView(
+                skelWrap.addView(
                     card,
                     LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                         if (idx > 0) topMargin = (8 * dp).toInt()
                     }
                 )
             }
+            listContainer.addView(skelWrap, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            skeletonPulseAnim = ObjectAnimator.ofFloat(skelWrap, View.ALPHA, 1f, 0.45f).apply {
+                duration = 700L
+                repeatMode = ValueAnimator.REVERSE
+                repeatCount = ValueAnimator.INFINITE
+                start()
+            }
         }
 
         fun renderOfflineError(errMsg: String) {
+            stopSkeletonPulse()
             listContainer.removeAllViews()
             revokeAllBtn.visibility = View.GONE
             val card = LinearLayout(activity).apply {
@@ -2107,10 +2177,7 @@ object WebLoginSheetHelper {
                 return
             }
             inFlight.set(true)
-            sheet.setCancelable(false)
-            sheet.setCanceledOnTouchOutside(false)
-            refreshBtn.isEnabled = false
-            revokeAllBtn.isEnabled = false
+            setSessionOpBusy(true, lockDismiss = true)
             ioExecutor.execute {
                 val res = try {
                     TsnetBridge.webPCRequest(
@@ -2130,10 +2197,7 @@ object WebLoginSheetHelper {
                 mainHandler.post {
                     inFlight.set(false)
                     if (disposed.get() || !isActivityAlive(activity) || !sheet.isShowing) return@post
-                    sheet.setCancelable(true)
-                    sheet.setCanceledOnTouchOutside(true)
-                    refreshBtn.isEnabled = true
-                    revokeAllBtn.isEnabled = true
+                    setSessionOpBusy(false)
                     if (res.ok) {
                         currentSessions.removeAll { it.webSessionId == item.webSessionId }
                         onSessionsChanged?.invoke(currentSessions.size)
@@ -2155,10 +2219,7 @@ object WebLoginSheetHelper {
                 return
             }
             inFlight.set(true)
-            sheet.setCancelable(false)
-            sheet.setCanceledOnTouchOutside(false)
-            refreshBtn.isEnabled = false
-            revokeAllBtn.isEnabled = false
+            setSessionOpBusy(true, lockDismiss = true)
             revokeAllBtn.text = "正在全部下线…"
             ioExecutor.execute {
                 val res = try {
@@ -2179,10 +2240,7 @@ object WebLoginSheetHelper {
                 mainHandler.post {
                     inFlight.set(false)
                     if (disposed.get() || !isActivityAlive(activity) || !sheet.isShowing) return@post
-                    sheet.setCancelable(true)
-                    sheet.setCanceledOnTouchOutside(true)
-                    refreshBtn.isEnabled = true
-                    revokeAllBtn.isEnabled = true
+                    setSessionOpBusy(false)
                     if (res.ok) {
                         currentSessions.clear()
                         onSessionsChanged?.invoke(0)
@@ -2198,6 +2256,7 @@ object WebLoginSheetHelper {
         }
 
         renderList = {
+            stopSkeletonPulse()
             listContainer.removeAllViews()
             if (currentSessions.isEmpty()) {
                 revokeAllBtn.visibility = View.GONE
@@ -2394,7 +2453,7 @@ object WebLoginSheetHelper {
                     renderOfflineError("未找到该主机的有效中转凭据，请检查中转账号或主机配置。")
                 } else {
                     inFlight.set(true)
-                    refreshBtn.isEnabled = false
+                    setSessionOpBusy(true, lockDismiss = false)
                     renderSkeleton()
                     ioExecutor.execute {
                         val (items, errMsg) = try {
@@ -2416,7 +2475,7 @@ object WebLoginSheetHelper {
                         mainHandler.post {
                             inFlight.set(false)
                             if (disposed.get() || !isActivityAlive(activity) || !sheet.isShowing) return@post
-                            refreshBtn.isEnabled = true
+                            setSessionOpBusy(false)
                             if (errMsg != null) {
                                 renderOfflineError(errMsg)
                             } else {
