@@ -3,9 +3,12 @@ package io.qzz.ifly.agychat.voice
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.os.Bundle
@@ -858,32 +861,55 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
             var pendingVoiceId = originalId
             var activePreviewVoiceId: String? = null
             var activePreviewState = PreviewPlaybackState.IDLE
+            val isNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                Configuration.UI_MODE_NIGHT_YES
+            val badgeAccentColor = if (isNight) {
+                Color.parseColor("#93C5FD")
+            } else {
+                Color.parseColor("#1D4ED8")
+            }
+            val rowRippleColor = withAlpha(colorOf(R.color.accent_blue), if (isNight) 44 else 32)
+            fun makeOptionBackground(selected: Boolean): RippleDrawable {
+                val content = ContextCompat.getDrawable(
+                    this,
+                    if (selected) R.drawable.bg_option_selected else R.drawable.bg_option_normal
+                )?.mutate()
+                val mask = roundedRect(Color.WHITE, dp(10).toFloat())
+                return RippleDrawable(ColorStateList.valueOf(rowRippleColor), content, mask)
+            }
 
             val rows = mutableListOf<VoiceRowViews>()
             val listBox = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
             }
+            var btnConfirmRef: MaterialButton? = null
 
             fun renderRows() {
                 for (r in rows) {
                     val isSelected = r.opt.id == pendingVoiceId
+                    val isOriginal = r.opt.id == originalId
                     val isThisPreviewing = r.opt.id == activePreviewVoiceId &&
                         activePreviewState != PreviewPlaybackState.IDLE
-                    r.row.setBackgroundResource(
-                        if (isSelected) R.drawable.bg_option_selected else R.drawable.bg_option_normal
-                    )
-                    r.tvTitle.setTextColor(
-                        colorOf(if (isSelected) R.color.accent_blue else R.color.text_primary)
-                    )
+                    if (r.row.tag != isSelected) {
+                        r.row.tag = isSelected
+                        r.row.background = makeOptionBackground(isSelected)
+                    }
+                    r.tvTitle.setTextColor(colorOf(R.color.text_primary))
                     r.tvBadge.text = when {
                         isThisPreviewing && activePreviewState == PreviewPlaybackState.SYNTHESIZING -> "合成中…"
-                        isThisPreviewing && activePreviewState == PreviewPlaybackState.PLAYING -> "播报中"
+                        isThisPreviewing && activePreviewState == PreviewPlaybackState.PLAYING -> "\u25A0 播报中"
                         isSelected -> "✓"
+                        isOriginal -> "当前"
                         else -> ""
                     }
                     r.tvBadge.setTextColor(
-                        colorOf(if (isThisPreviewing || isSelected) R.color.accent_blue else R.color.text_muted)
+                        if (isThisPreviewing || isSelected) badgeAccentColor else colorOf(R.color.text_muted)
                     )
+                }
+                val hasChanged = pendingVoiceId != originalId
+                btnConfirmRef?.apply {
+                    isEnabled = hasChanged
+                    alpha = if (hasChanged) 1f else 0.5f
                 }
             }
 
@@ -891,7 +917,10 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                 val row = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setBackgroundResource(R.drawable.bg_option_normal)
+                    minimumHeight = dp(48)
+                    val initialSelected = opt.id == pendingVoiceId
+                    tag = initialSelected
+                    background = makeOptionBackground(initialSelected)
                     setPadding(dp(14), dp(12), dp(14), dp(12))
                     isClickable = true
                     isFocusable = true
@@ -907,7 +936,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                 val tvBadge = TextView(this).apply {
                     textSize = 12f
                     setTypeface(typeface, Typeface.BOLD)
-                    setTextColor(colorOf(R.color.accent_blue))
+                    setTextColor(badgeAccentColor)
                     gravity = Gravity.END
                 }
                 row.addView(tvTitle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -950,7 +979,6 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                 }
             }
             previewStateListener = sheetListener
-            renderRows()
 
             val maxH = (resources.displayMetrics.heightPixels * 0.52f).toInt()
             root.addView(
@@ -996,6 +1024,8 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                     sheet.dismiss()
                 }
             }
+            btnConfirmRef = btnConfirm
+            renderRows()
             btnRow.addView(
                 btnCancel,
                 LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
