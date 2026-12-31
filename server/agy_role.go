@@ -159,12 +159,22 @@ type roleAppendResult struct {
 }
 
 var (
-	roleColorWhitelist = []string{"amber", "indigo", "emerald", "sky", "slate"}
-	roleColorSet       = map[string]bool{
+	roleColorWhitelist = []string{
+		"coral", "amber", "sage", "emerald", "teal", "sky",
+		"indigo", "violet", "plum", "rose", "stone", "slate",
+	}
+	roleColorSet = map[string]bool{
+		"coral":   true,
 		"amber":   true,
-		"indigo":  true,
+		"sage":    true,
 		"emerald": true,
+		"teal":    true,
 		"sky":     true,
+		"indigo":  true,
+		"violet":  true,
+		"plum":    true,
+		"rose":    true,
+		"stone":   true,
 		"slate":   true,
 	}
 	roleCLISupport = map[string]string{
@@ -477,6 +487,7 @@ func (s *agyRoleStore) loadLocked() {
 		if r.Badge = sanitizeRoleSingleLine(r.Badge); r.Badge == "" {
 			r.Badge = preset.Badge
 		}
+		r.Color = strings.ToLower(strings.TrimSpace(r.Color))
 		if !roleColorSet[r.Color] {
 			r.Color = preset.Color
 		}

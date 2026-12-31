@@ -333,8 +333,12 @@ func TestAgyRoleHTTPPresetsCRUDAuthAndStalePIDProtection(t *testing.T) {
 	if err := json.Unmarshal(recPresets.Body.Bytes(), &presetsResp); err != nil {
 		t.Fatal(err)
 	}
-	if !presetsResp.OK || len(presetsResp.Presets) != 5 || len(presetsResp.Colors) != 5 {
+	if !presetsResp.OK || len(presetsResp.Presets) != 5 || len(presetsResp.Colors) != 12 {
 		t.Fatalf("unexpected presets response: %+v", presetsResp)
+	}
+	wantColors := []string{"coral", "amber", "sage", "emerald", "teal", "sky", "indigo", "violet", "plum", "rose", "stone", "slate"}
+	if strings.Join(presetsResp.Colors, ",") != strings.Join(wantColors, ",") {
+		t.Fatalf("unexpected presets colors: got=%v want=%v", presetsResp.Colors, wantColors)
 	}
 	if presetsResp.Presets[0].RoleID != "coordinator" || presetsResp.Presets[0].Badge != "话事人" {
 		t.Fatalf("expected first preset coordinator with badge 话事人, got %+v", presetsResp.Presets[0])
@@ -1370,5 +1374,193 @@ func TestRoleCLIAppendGetPatchStdinAncestorAndGuardWriteShellAllow(t *testing.T)
 	if switched.RoleID != "reviewer" || switched.Name != "独立评审官" || switched.Badge != "评审官" ||
 		switched.Color != "indigo" || switched.ExtraConstraints != "保留红线" {
 		t.Fatalf("unexpected switched role metadata: %+v", switched)
+	}
+}
+
+func TestAgyRoleMorandi12ColorsValidationPersistenceAndHTTP(t *testing.T) {
+	wantColors := []string{
+		"coral", "amber", "sage", "emerald", "teal", "sky",
+		"indigo", "violet", "plum", "rose", "stone", "slate",
+	}
+
+	// 1. Whitelist and set must match the exact 12 Morandi color keys (including legacy 5 keys).
+	if len(roleColorWhitelist) != len(wantColors) || len(roleColorSet) != len(wantColors) {
+		t.Fatalf("color whitelist/set size mismatch: whitelist=%d set=%d want=%d",
+			len(roleColorWhitelist), len(roleColorSet), len(wantColors))
+	}
+	for i, c := range wantColors {
+		if roleColorWhitelist[i] != c || !roleColorSet[c] {
+			t.Fatalf("color[%d] mismatch: whitelist=%q inSet=%v want=%q", i, roleColorWhitelist[i], roleColorSet[c], c)
+		}
+	}
+
+	// 2. Built-in presets keep their backward-compatible default colors when color is omitted.
+	presetDefaults := map[string]string{
+		"coordinator": "amber",
+		"architect":   "indigo",
+		"reviewer":    "emerald",
+		"engineer":    "sky",
+		"custom":      "slate",
+	}
+	for roleID, wantDefault := range presetDefaults {
+		in := SessionRoleInput{RoleID: roleID}
+		if roleID == "custom" {
+			in.Prompt = "自定义提示词"
+		}
+		built, err := validateAndBuildSessionRole(in)
+		if err != nil {
+			t.Fatalf("default color for preset %q failed: %v", roleID, err)
+		}
+		if built.Color != wantDefault {
+			t.Fatalf("preset %q default color mismatch: got=%q want=%q", roleID, built.Color, wantDefault)
+		}
+	}
+
+	// 3. Store Set/Get/GetSummary + disk reload cover all 12 colors including whitespace/case normalization.
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "morandi-roles.json")
+	store := newAgyRoleStore(storePath)
+
+	for i, c := range wantColors {
+		cid := fmt.Sprintf("12c0%04d-1111-4111-8111-111111111111", i+1)
+		rawColor := c
+		if i%2 == 0 {
+			rawColor = "  " + strings.ToUpper(c) + "\t"
+		}
+		saved, err := store.Set(cid, 0, SessionRoleInput{
+			RoleID: "coordinator",
+			Color:  rawColor,
+		})
+		if err != nil {
+			t.Fatalf("store.Set color %q (raw=%q) failed: %v", c, rawColor, err)
+		}
+		if saved.Color != c {
+			t.Fatalf("store.Set normalized color mismatch: got=%q want=%q", saved.Color, c)
+		}
+		got, ok := store.Get(cid, 0)
+		if !ok || got.Color != c {
+			t.Fatalf("store.Get color %q mismatch: ok=%v got=%+v", c, ok, got)
+		}
+		sum := store.GetSummary(cid, 0)
+		if sum == nil || sum.Color != c {
+			t.Fatalf("store.GetSummary color %q mismatch: sum=%+v", c, sum)
+		}
+	}
+
+	reloaded := newAgyRoleStore(storePath)
+	for i, c := range wantColors {
+		cid := fmt.Sprintf("12c0%04d-1111-4111-8111-111111111111", i+1)
+		got, ok := reloaded.Get(cid, 0)
+		if !ok || got.Color != c {
+			t.Fatalf("reloaded color %q mismatch: ok=%v got=%+v", c, ok, got)
+		}
+	}
+
+	// 4. Disk load normalizes mixed-case valid colors and falls back to preset color on invalid colors.
+	diskPath := filepath.Join(dir, "disk-norm-roles.json")
+	diskPayload := agyRolesDisk{
+		NextRev: 2,
+		Roles: map[string]SessionRole{
+			"conv:22220001-1111-4111-8111-111111111111": {
+				RoleID:      "architect",
+				Name:        "架构师",
+				Badge:       "架构师",
+				Color:       "  PlUm ",
+				Enforcement: roleEnforcementPrompt,
+				Rev:         1,
+				UpdatedAt:   time.Now().UnixMilli(),
+			},
+			"conv:22220002-1111-4111-8111-111111111111": {
+				RoleID:      "reviewer",
+				Name:        "独立评审官",
+				Badge:       "评审官",
+				Color:       "invalid_neon",
+				Enforcement: roleEnforcementPrompt,
+				Rev:         2,
+				UpdatedAt:   time.Now().UnixMilli(),
+			},
+		},
+	}
+	rawDisk, err := json.Marshal(diskPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(diskPath, rawDisk, 0600); err != nil {
+		t.Fatal(err)
+	}
+	normStore := newAgyRoleStore(diskPath)
+	if r, ok := normStore.Get("22220001-1111-4111-8111-111111111111", 0); !ok || r.Color != "plum" {
+		t.Fatalf("expected disk color '  PlUm ' normalized to 'plum', got ok=%v role=%+v", ok, r)
+	}
+	if r, ok := normStore.Get("22220002-1111-4111-8111-111111111111", 0); !ok || r.Color != "emerald" {
+		t.Fatalf("expected invalid disk color fallback to reviewer default 'emerald', got ok=%v role=%+v", ok, r)
+	}
+
+	// 5. HTTP POST/GET /api/agy/role + Patch + CLI list --json for all 12 colors, and reject invalid color names.
+	t.Setenv("IFLYTERM_STATE_DIR", t.TempDir())
+	mux := http.NewServeMux()
+	registerAgyChatRoutes(t.Context(), mux, nil, func(uint32) string { return "" })
+
+	const httpConv = "33330001-1111-4111-8111-111111111111"
+	for i, c := range wantColors {
+		body := fmt.Sprintf(`{"conversation_id":%q,"role_id":"coordinator","color":%q}`, httpConv, c)
+		if i > 0 {
+			body = fmt.Sprintf(`{"conversation_id":%q,"patch":true,"color":%q}`, httpConv, " "+strings.ToUpper(c)+" ")
+		}
+		recPost := httptest.NewRecorder()
+		mux.ServeHTTP(recPost, httptest.NewRequest(http.MethodPost, "/api/agy/role", strings.NewReader(body)))
+		if recPost.Code != http.StatusOK {
+			t.Fatalf("POST /api/agy/role color=%q failed: code=%d body=%s", c, recPost.Code, recPost.Body.String())
+		}
+
+		recGet := httptest.NewRecorder()
+		mux.ServeHTTP(recGet, httptest.NewRequest(http.MethodGet, "/api/agy/role?conversation_id="+httpConv, nil))
+		if recGet.Code != http.StatusOK {
+			t.Fatalf("GET /api/agy/role color=%q failed: code=%d body=%s", c, recGet.Code, recGet.Body.String())
+		}
+		var getResp struct {
+			OK      bool                `json:"ok"`
+			Role    *SessionRole        `json:"role"`
+			Summary *SessionRoleSummary `json:"summary"`
+		}
+		if err := json.Unmarshal(recGet.Body.Bytes(), &getResp); err != nil || !getResp.OK ||
+			getResp.Role == nil || getResp.Role.Color != c || getResp.Summary == nil || getResp.Summary.Color != c {
+			t.Fatalf("GET /api/agy/role color=%q mismatch: body=%s", c, recGet.Body.String())
+		}
+	}
+
+	invalidColors := []string{"neon", "red", "blue", "gray", "#c47d6e", "coral2", "cyan", "pink"}
+	for _, bad := range invalidColors {
+		if _, err := validateAndBuildSessionRole(SessionRoleInput{RoleID: "coordinator", Color: bad}); err == nil {
+			t.Fatalf("validateAndBuildSessionRole expected error for invalid color %q", bad)
+		} else if !strings.Contains(err.Error(), "coral") || !strings.Contains(err.Error(), "stone") {
+			t.Fatalf("expected invalid color error to list updated 12 colors, got %q", err.Error())
+		}
+
+		badCopy := bad
+		if _, err := store.Patch("12c00001-1111-4111-8111-111111111111", 0, SessionRolePatch{Color: &badCopy}); err == nil {
+			t.Fatalf("store.Patch expected error for invalid color %q", bad)
+		}
+
+		recBad := httptest.NewRecorder()
+		mux.ServeHTTP(recBad, httptest.NewRequest(http.MethodPost, "/api/agy/role",
+			strings.NewReader(fmt.Sprintf(`{"conversation_id":%q,"role_id":"coordinator","color":%q}`, httpConv, bad))))
+		if recBad.Code != http.StatusBadRequest {
+			t.Fatalf("POST /api/agy/role invalid color %q expected 400, got %d body=%s", bad, recBad.Code, recBad.Body.String())
+		}
+	}
+
+	var listJSONOut, listErr bytes.Buffer
+	if code := runRoleCLIWithIO([]string{"list", "--json"}, &listJSONOut, &listErr); code != 0 {
+		t.Fatalf("role list --json failed: code=%d stderr=%s", code, listErr.String())
+	}
+	var cliList struct {
+		Colors []string `json:"colors"`
+	}
+	if err := json.Unmarshal(listJSONOut.Bytes(), &cliList); err != nil {
+		t.Fatalf("unmarshal role list --json failed: %v", err)
+	}
+	if strings.Join(cliList.Colors, ",") != strings.Join(wantColors, ",") {
+		t.Fatalf("role list --json colors mismatch: got=%v want=%v", cliList.Colors, wantColors)
 	}
 }
