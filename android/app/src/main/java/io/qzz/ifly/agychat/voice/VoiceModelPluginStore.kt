@@ -865,30 +865,33 @@ object VoiceModelPluginStore {
         prefs(context).edit().putString(KEY_DEFAULT_MODE, norm).apply()
     }
 
-    fun getEngineMode(context: Context): String {
-        val raw = prefs(context).getString(KEY_ENGINE_MODE, ENGINE_LIGHT_HTTP)?.trim().orEmpty()
+    internal fun normalizeEngineMode(raw: String?): String {
+        val norm = raw?.trim().orEmpty()
         return when {
-            raw.equals(ENGINE_DIRECT_MAIN, ignoreCase = true) -> ENGINE_DIRECT_MAIN
-            raw.equals(ENGINE_AGY_SUBAGENT, ignoreCase = true) -> ENGINE_AGY_SUBAGENT
+            norm.equals(ENGINE_DIRECT_MAIN, ignoreCase = true) -> ENGINE_DIRECT_MAIN
+            norm.equals(ENGINE_AGY_SUBAGENT, ignoreCase = true) -> ENGINE_AGY_SUBAGENT
             else -> ENGINE_LIGHT_HTTP
         }
     }
 
-    fun setEngineMode(context: Context, mode: String) {
-        val norm = when {
-            mode.equals(ENGINE_DIRECT_MAIN, ignoreCase = true) -> ENGINE_DIRECT_MAIN
-            mode.equals(ENGINE_AGY_SUBAGENT, ignoreCase = true) -> ENGINE_AGY_SUBAGENT
-            else -> ENGINE_LIGHT_HTTP
-        }
-        prefs(context).edit().putString(KEY_ENGINE_MODE, norm).apply()
-    }
-
-    fun getEngineModeShortLabel(context: Context): String {
-        return when (getEngineMode(context)) {
+    internal fun engineModeShortLabel(mode: String): String {
+        return when (normalizeEngineMode(mode)) {
             ENGINE_DIRECT_MAIN -> "主会话直通"
             ENGINE_AGY_SUBAGENT -> "agy 子代理"
             else -> "轻量前厅（默认）"
         }
+    }
+
+    fun getEngineMode(context: Context): String {
+        return normalizeEngineMode(prefs(context).getString(KEY_ENGINE_MODE, ENGINE_LIGHT_HTTP))
+    }
+
+    fun setEngineMode(context: Context, mode: String) {
+        prefs(context).edit().putString(KEY_ENGINE_MODE, normalizeEngineMode(mode)).apply()
+    }
+
+    fun getEngineModeShortLabel(context: Context): String {
+        return engineModeShortLabel(getEngineMode(context))
     }
 
     fun getActivePackId(context: Context): String =

@@ -2050,7 +2050,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 	}
 	engineMode := vc.resolveEffectiveEngineMode(req.VoiceSessionID, req.EngineMode)
 
-	// Direct-to-main-session mode (default): bypasses any separate lightweight concierge LLM layer.
+	// Direct-to-main-session mode (optional; light_http is default): bypasses any separate lightweight concierge LLM layer.
 	// Sends spoken text straight into the bound main session with a compact requirements-refinement
 	// mode instruction, and relies on GET /api/voice/events to broadcast the main session's reply.
 	if engineMode == voiceEngineDirectMain {
