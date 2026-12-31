@@ -18,7 +18,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -630,18 +629,76 @@ func TestStagedVerificationInstallAndLock(t *testing.T) {
 		t.Fatalf("installed binary content mismatch: err=%v got=%q", err, string(gotBytes))
 	}
 
-	// Leftover .old backup cleanup on Windows (and user .bak files are preserved).
-	if runtime.GOOS == "windows" {
-		leftover := targetExe + ".old.20261227-080000"
-		userBak := targetExe + ".bak.manual"
-		_ = os.WriteFile(leftover, []byte("old"), 0600)
-		_ = os.WriteFile(userBak, []byte("bak"), 0600)
-		cleanupOldBackupBinaries(targetExe)
-		if _, err := os.Stat(leftover); !os.IsNotExist(err) {
-			t.Fatalf("expected leftover .old backup to be cleaned up")
+	// Backup retention pruning: keep at most the single newest .old/.prev per executable,
+	// prune older backups across both wt-mirror.exe & iflyterm.exe, skip dirs/symlinks,
+	// preserve user .bak and non-backup names, and isolate third-party executables.
+	{
+		pruneDir := t.TempDir()
+		wtExe := filepath.Join(pruneDir, "wt-mirror.exe")
+		ifExe := filepath.Join(pruneDir, "iflyterm.exe")
+		_ = os.WriteFile(wtExe, []byte("cur-wt"), 0600)
+		_ = os.WriteFile(ifExe, []byte("cur-if"), 0600)
+
+		t1 := time.Now().Add(-3 * time.Hour)
+		t2 := time.Now().Add(-2 * time.Hour)
+		t3 := time.Now().Add(-1 * time.Hour)
+		mkFile := func(name string, mod time.Time) string {
+			p := filepath.Join(pruneDir, name)
+			_ = os.WriteFile(p, []byte(name), 0600)
+			_ = os.Chtimes(p, mod, mod)
+			return p
 		}
-		if _, err := os.Stat(userBak); err != nil {
-			t.Fatalf("user .bak file must NOT be deleted by updater")
+
+		wtOld1 := mkFile("wt-mirror.exe.old", t1)
+		wtPrev2 := mkFile("WT-MIRROR.EXE.PREV-20261228", t2)
+		wtOldTieA := mkFile("wt-mirror.exe.old.20261231-230001", t3)
+		wtOldTieB := mkFile("wt-mirror.exe.old.20261231-230002", t3)
+		wtUserBak := mkFile("wt-mirror.exe.bak.manual", t1)
+		wtNonBak1 := mkFile("wt-mirror.exe.preview", t1)
+		wtNonBak2 := mkFile("wt-mirror.exe.oldconfig", t1)
+		wtOldDir := filepath.Join(pruneDir, "wt-mirror.exe.old.dir")
+		_ = os.Mkdir(wtOldDir, 0700)
+
+		// Symlink with newer mtime must neither be deleted nor consume the keepLatest=1 slot.
+		wtOldLink := filepath.Join(pruneDir, "wt-mirror.exe.old.99999999")
+		linkCreated := os.Symlink(wtUserBak, wtOldLink) == nil
+
+		ifPrev1 := mkFile("iflyterm.exe.prev", t1)
+		ifOld2 := mkFile("iflyterm.exe.old.20261231-230000", t3)
+
+		// Unrelated executable backups must NOT be touched when pruning wt-mirror.exe.
+		otherOld1 := mkFile("custom.exe.old.1", t1)
+		otherOld2 := mkFile("custom.exe.old.2", t2)
+
+		pruneOldBackupBinariesInDir(pruneDir, "wt-mirror.exe", 1)
+
+		for _, shouldRemove := range []string{wtOld1, wtPrev2, wtOldTieA, ifPrev1} {
+			if _, err := os.Stat(shouldRemove); !os.IsNotExist(err) {
+				t.Fatalf("expected older backup %s to be pruned", filepath.Base(shouldRemove))
+			}
+		}
+		for _, shouldKeep := range []string{
+			wtExe, ifExe, wtOldTieB, ifOld2,
+			wtUserBak, wtNonBak1, wtNonBak2, wtOldDir,
+			otherOld1, otherOld2,
+		} {
+			if _, err := os.Stat(shouldKeep); err != nil {
+				t.Fatalf("expected %s to be preserved: %v", filepath.Base(shouldKeep), err)
+			}
+		}
+		if linkCreated {
+			if _, err := os.Lstat(wtOldLink); err != nil {
+				t.Fatalf("expected symlink %s to be untouched: %v", filepath.Base(wtOldLink), err)
+			}
+		}
+
+		// Pruning a third-party executable only affects its own backups.
+		pruneOldBackupBinariesInDir(pruneDir, "custom.exe", 1)
+		if _, err := os.Stat(otherOld1); !os.IsNotExist(err) {
+			t.Fatalf("expected custom.exe.old.1 to be pruned")
+		}
+		if _, err := os.Stat(otherOld2); err != nil {
+			t.Fatalf("expected custom.exe.old.2 to be preserved: %v", err)
 		}
 	}
 

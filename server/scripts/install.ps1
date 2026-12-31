@@ -926,6 +926,19 @@ try {
             Copy-Item $resolvedBinaryPath $installedExe -Force
         }
 
+        # Automatically prune older .old/.prev backup binaries (keep at most the single newest previous version per exe).
+        foreach ($exeBase in @('iflyterm.exe', 'wt-mirror.exe')) {
+            $esc = [regex]::Escape($exeBase)
+            $backups = @(Get-ChildItem -LiteralPath $InstallDir -File -ErrorAction SilentlyContinue | Where-Object {
+                (-not ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) -and ($_.Name -imatch "^${esc}\.(old|prev)([.-].*)?$")
+            } | Sort-Object LastWriteTimeUtc, Name -Descending)
+            if ($backups.Count -gt 1) {
+                foreach ($stale in ($backups | Select-Object -Skip 1)) {
+                    Remove-Item -LiteralPath $stale.FullName -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+
         # Copy companion scripts (uninstall.ps1 / install.ps1) into InstallDir\scripts so one-liner users can always uninstall cleanly.
         $srcScriptsDir = ''
         if ($downloadedBundleDir -and (Test-Path (Join-Path $downloadedBundleDir 'scripts'))) {

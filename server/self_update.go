@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -2125,8 +2126,9 @@ func swapTempBinaryOverTarget(tmpPath, targetExe string) error {
 		_ = renameWithRetry(backupPath, targetExe)
 		return fmt.Errorf("替换可执行文件失败（已回滚）: %w", err)
 	}
-	// Best-effort cleanup of the old file (succeeds if not locked by other running tabs).
-	_ = os.Remove(backupPath)
+	// Keep the just-swapped backupPath as the single previous-version backup and
+	// prune all older `.old*` / `.prev*` backups for this executable (and companion binary).
+	cleanupOldBackupBinaries(targetExe)
 	return nil
 }
 
@@ -2144,23 +2146,91 @@ func installBinaryOverTarget(stagedBin, expectedSHA256, targetExe string) error 
 	return nil
 }
 
-// cleanupOldBackupBinaries removes leftover `.old.*` files created by previous Windows upgrades.
+// cleanupOldBackupBinaries prunes leftover `.old*` / `.prev*` backup binaries created by
+// previous Windows upgrades/hot-deploys, retaining at most the single newest backup per
+// managed executable (`wt-mirror.exe`, `iflyterm.exe`, or targetExe) while preserving
+// user manual `.bak*` files.
 func cleanupOldBackupBinaries(targetExe string) {
 	if runtime.GOOS != "windows" || targetExe == "" {
 		return
 	}
-	dir := filepath.Dir(targetExe)
-	prefix := strings.ToLower(filepath.Base(targetExe) + ".old.")
+	pruneOldBackupBinariesInDir(filepath.Dir(targetExe), filepath.Base(targetExe), 1)
+}
+
+func managedBackupTargetBases(baseName string) []string {
+	b := strings.TrimSpace(baseName)
+	if b == "" {
+		return nil
+	}
+	out := []string{b}
+	addIfMissing := func(name string) {
+		for _, existing := range out {
+			if strings.EqualFold(existing, name) {
+				return
+			}
+		}
+		out = append(out, name)
+	}
+	if strings.EqualFold(b, "wt-mirror.exe") || strings.EqualFold(b, "iflyterm.exe") {
+		addIfMissing("wt-mirror.exe")
+		addIfMissing("iflyterm.exe")
+	}
+	return out
+}
+
+func isManagedBackupFileName(fileName, exeBase string) bool {
+	lower := strings.ToLower(fileName)
+	base := strings.ToLower(exeBase)
+	if lower == "" || base == "" || lower == base {
+		return false
+	}
+	for _, tag := range []string{".old", ".prev"} {
+		prefix := base + tag
+		if lower == prefix || strings.HasPrefix(lower, prefix+".") || strings.HasPrefix(lower, prefix+"-") {
+			return true
+		}
+	}
+	return false
+}
+
+func pruneOldBackupBinariesInDir(dir, targetBase string, keepLatest int) {
+	if dir == "" || targetBase == "" {
+		return
+	}
+	if keepLatest < 0 {
+		keepLatest = 0
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
-	for _, e := range entries {
-		if e.IsDir() {
+	type backupCandidate struct {
+		name    string
+		modNano int64
+	}
+	for _, base := range managedBackupTargetBases(targetBase) {
+		var matches []backupCandidate
+		for _, e := range entries {
+			if !e.Type().IsRegular() || !isManagedBackupFileName(e.Name(), base) {
+				continue
+			}
+			fi, ferr := e.Info()
+			if ferr != nil || !fi.Mode().IsRegular() {
+				continue
+			}
+			matches = append(matches, backupCandidate{name: e.Name(), modNano: fi.ModTime().UnixNano()})
+		}
+		if len(matches) <= keepLatest {
 			continue
 		}
-		if strings.HasPrefix(strings.ToLower(e.Name()), prefix) {
-			_ = os.Remove(filepath.Join(dir, e.Name()))
+		sort.Slice(matches, func(i, j int) bool {
+			if matches[i].modNano != matches[j].modNano {
+				return matches[i].modNano > matches[j].modNano
+			}
+			return strings.ToLower(matches[i].name) > strings.ToLower(matches[j].name)
+		})
+		for _, old := range matches[keepLatest:] {
+			_ = os.Remove(filepath.Join(dir, old.name))
 		}
 	}
 }
@@ -2286,21 +2356,38 @@ func maybeApplyStagedUpdateAndReexec(args []string) {
 // startAutoUpdateLoop runs inside the long-lived `web` daemon to periodically check GitHub Releases
 // and silently stage verified updates for automatic switching on next startup.
 func startAutoUpdateLoop(ctx context.Context) {
-	if runtime.GOOS == "windows" && loadGuardState().PendingTrial == nil {
-		if targetExe, err := resolveCurrentExecutable(); err == nil {
-			cleanupOldBackupBinaries(targetExe)
+	cleanupBackupsIfStable := func(guardSt updateGuardState) {
+		if runtime.GOOS == "windows" && guardSt.PendingTrial == nil {
+			if targetExe, err := resolveCurrentExecutable(); err == nil {
+				cleanupOldBackupBinaries(targetExe)
+			}
 		}
 	}
+	cleanupBackupsIfStable(loadGuardState())
 	enabled, forceOnDev := isAutoUpdateEnabled()
-	if !enabled {
-		return
-	}
-	if isDevVersion(currentVersion()) && !forceOnDev {
+	if !enabled || (isDevVersion(currentVersion()) && !forceOnDev) {
+		// Even when auto-update is disabled or on local/dev builds, periodically prune
+		// unlocked old `.old*`/`.prev*` backups on Windows once older tabs exit.
+		if runtime.GOOS == "windows" {
+			go func() {
+				ticker := time.NewTicker(updateCheckInterval)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-ticker.C:
+						cleanupBackupsIfStable(loadGuardState())
+					}
+				}
+			}()
+		}
 		return
 	}
 
 	runOnce := func() {
 		guardSt := loadGuardState()
+		cleanupBackupsIfStable(guardSt)
 		if !guardSt.AutoUpdatePausedUntil.IsZero() && time.Now().UTC().Before(guardSt.AutoUpdatePausedUntil) {
 			return
 		}
