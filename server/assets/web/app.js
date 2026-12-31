@@ -2043,6 +2043,7 @@ function renderFooterMode() {
   if (a.boundPid <= 0) {
     composerWrap.classList.add('hidden');
     barResume.classList.remove('hidden');
+    renderResumeBar();
   } else {
     barResume.classList.add('hidden');
     composerWrap.classList.remove('hidden');
@@ -2052,6 +2053,504 @@ function renderFooterMode() {
   renderAttachStrip();
   syncLocalDesktopUi();
   updateComposerButtons();
+}
+
+// =========================================================================
+// Module A: Session Resume Metadata (CWD + Launch Command/Args) Helpers & Bar
+// =========================================================================
+
+const RESUME_SOURCE_LABELS = {
+  manual: '手动锁定（已保存为该会话默认）',
+  hook: 'CLI Hook 上报',
+  transcript: '会话记录（Transcript）解析',
+  api: '上次启动/恢复 API 参数',
+  env: '环境变量（IFLYTERM_LAUNCH_CMD）',
+  proc_tree: '原终端进程树识别',
+  tab: '终端工作目录（OSC 9;9）',
+  '': '系统默认'
+};
+
+const RESUME_CWD_PROBE_TTL_MS = 30000;
+const RESUME_CWD_PROBE_ERR_BACKOFF_MS = 10000;
+const MAX_RESUME_CWD_CACHE = 128;
+const resumeCwdExistsCache = new Map(); // normPath -> { exists: boolean, failed?: boolean, at: number }
+const resumeCwdProbeInFlight = new Set();
+let resumeNowSubmitting = false;
+
+function containsSensitiveLaunchSecret(rawText = '') {
+  const s = String(rawText || '');
+  if (!s) return false;
+  if (/(?:^|[^a-z0-9])(api[_-]?key|token|secret|passwd|password|auth(?:orization)?|credential|cookie|private[_-]?key)\s*[:=]/i.test(s)) {
+    return true;
+  }
+  return /(?:\bsk-|\bghp_|\bgho_|\bgithub_pat_|\bAIza|\bAKIA[0-9A-Z]{16}\b|\bASIA[0-9A-Z]{16}\b|\bxox[baprs]-|\bglpat-|\bhf_|\bnpm_|\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,})/.test(s)
+    || /\b(?:Bearer\s+\S{6,}|Basic\s+[A-Za-z0-9+/=]{8,})/i.test(s);
+}
+
+function normalizeResumeProvider(provider = '', conversationId = '') {
+  const p = String(provider || '').trim().toLowerCase();
+  if (p === 'agy-desktop' || p === 'agy') return 'agy';
+  if (p === 'claude' || p === 'codex' || p === 'pi' || p === 'astudio') return p;
+  const cid = String(conversationId || '').trim().toLowerCase();
+  if (cid.startsWith('claude:')) return 'claude';
+  if (cid.startsWith('codex:')) return 'codex';
+  if (cid.startsWith('pi:')) return 'pi';
+  if (cid.startsWith('astudio:')) return 'astudio';
+  if (cid.startsWith('agy-desktop:')) return 'agy';
+  return 'agy';
+}
+
+function defaultCmdForResumeProvider(provider) {
+  switch (normalizeResumeProvider(provider)) {
+    case 'claude': return 'claude';
+    case 'codex': return 'codex';
+    case 'pi': return 'pi';
+    default: return 'agy';
+  }
+}
+
+function getResumePresetsForProvider(provider) {
+  switch (normalizeResumeProvider(provider)) {
+    case 'claude': return ['claude'];
+    case 'codex': return ['codex'];
+    case 'pi': return ['pi'];
+    default: return ['agy', 'agxy', 'agx'];
+  }
+}
+
+function inferLaunchProviderFromCmd(rawCmd = '') {
+  const trimmed = String(rawCmd || '').trim();
+  if (!trimmed) return '';
+  const firstToken = trimmed.split(/\s+/)[0].replace(/^["']|["']$/g, '');
+  const base = firstToken
+    .replace(/^.*[/\\]/, '')
+    .replace(/\.(?:exe|cmd|bat|ps1|mjs|cjs|js)$/i, '')
+    .toLowerCase();
+  if (!base) return '';
+  if (base === 'agy' || base === 'agx' || base === 'agxy' || base === 'antigravity') return 'agy';
+  if (base === 'claude') return 'claude';
+  if (base === 'codex') return 'codex';
+  if (base === 'pi') return 'pi';
+  if (base === 'astudio') return 'astudio';
+  if (PURE_SHELLS.has(base)) return 'shell';
+  return '';
+}
+
+function isLaunchCmdCompatibleWithProvider(rawCmd = '', targetProvider = 'agy') {
+  const trimmed = String(rawCmd || '').trim();
+  if (!trimmed) return true;
+  const inferred = inferLaunchProviderFromCmd(trimmed);
+  if (inferred === 'shell' || inferred === 'astudio') return false;
+  if (inferred && inferred !== normalizeResumeProvider(targetProvider)) return false;
+  return true;
+}
+
+function stripConvIdPrefix(conversationId = '') {
+  const cid = String(conversationId || '').trim();
+  const idx = cid.indexOf(':');
+  if (idx > 0) {
+    const prefix = cid.slice(0, idx).toLowerCase();
+    if (prefix === 'claude' || prefix === 'codex' || prefix === 'pi' || prefix === 'agy-desktop' || prefix === 'astudio') {
+      return cid.slice(idx + 1);
+    }
+  }
+  return cid;
+}
+
+function buildResumePreviewCommand(targetProvider, conversationId, command, args) {
+  const prov = normalizeResumeProvider(targetProvider, conversationId);
+  const rawId = stripConvIdPrefix(conversationId) || '<session>';
+  const baseCmd = String(command || '').trim() || defaultCmdForResumeProvider(prov);
+  const extraArgs = String(args || '').trim();
+  let full = extraArgs ? (baseCmd + ' ' + extraArgs) : baseCmd;
+  const low = ' ' + full.toLowerCase() + ' ';
+  if (prov === 'claude') {
+    if (!low.includes(' --resume') && !low.includes(' -r ')) {
+      full += ' --resume ' + rawId;
+    }
+  } else if (prov === 'codex') {
+    if (!low.includes(' resume ')) {
+      full += ' resume ' + rawId;
+    }
+  } else if (prov === 'pi') {
+    if (!low.includes(' --session')) {
+      full += ' --session ' + rawId;
+    }
+  } else {
+    if (!low.includes(' --conversation') && !low.includes(' --resume') && !low.includes(' -r ')) {
+      full += ' --conversation ' + rawId;
+    }
+  }
+  return full;
+}
+
+function hasSkipPermissionsFlag(command = '', args = '') {
+  const combined = (String(command || '') + ' ' + String(args || '')).toLowerCase();
+  return /(?:^|\s)(?:--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|--yolo|--full-auto|--approval-mode(?:=|\s+)never|--ask-for-approval(?:=|\s+)never|-a\s+never|--sandbox(?:=|\s+)danger-full-access)(?:\s|$)/.test(combined);
+}
+
+function normalizeComparableDir(dirPath = '') {
+  let s = String(dirPath || '').trim();
+  if (!s) return '';
+  s = s.replace(/\\/g, '/');
+  if (s.length > 1 && !/^[a-zA-Z]:\/$/.test(s)) {
+    s = s.replace(/\/+$/, '');
+  }
+  if (/^[a-zA-Z]:/.test(s)) s = s.toLowerCase();
+  return s;
+}
+
+function sameNormalizedDir(a = '', b = '') {
+  const na = normalizeComparableDir(a);
+  const nb = normalizeComparableDir(b);
+  return !!na && na === nb;
+}
+
+function middleTruncatePath(pathStr = '', maxLen = 46) {
+  const raw = String(pathStr || '').trim();
+  if (!raw || raw.length <= maxLen) return raw;
+  const sep = raw.includes('\\') ? '\\' : '/';
+  const parts = raw.split(/[/\\]+/).filter(Boolean);
+  if (parts.length >= 3) {
+    const isWinAbs = /^[a-zA-Z]:/.test(raw);
+    const prefix = isWinAbs ? (parts[0] + sep + parts[1]) : ((raw.startsWith('/') ? '/' : '') + parts[0]);
+    const tail = parts[parts.length - 1];
+    const candidate = prefix + sep + '...' + sep + tail;
+    if (candidate.length <= maxLen + 6) return candidate;
+  }
+  const headLen = Math.max(10, Math.floor((maxLen - 3) * 0.45));
+  const tailLen = Math.max(10, maxLen - 3 - headLen);
+  return raw.slice(0, headLen) + '...' + raw.slice(raw.length - tailLen);
+}
+
+function extractResumeMeta(obj) {
+  if (!obj || typeof obj !== 'object') return null;
+  const src = (obj.meta && typeof obj.meta === 'object') ? { ...obj.meta, ...obj } : obj;
+  const hasAny =
+    src.resume_cwd !== undefined ||
+    src.resume_cwd_source !== undefined ||
+    src.resume_cmd !== undefined ||
+    src.resume_args !== undefined ||
+    src.resume_args_list !== undefined ||
+    src.resume_cmd_source !== undefined ||
+    src.resume_locked !== undefined ||
+    src.resume_cwd_exists !== undefined ||
+    src.resume_cwd_missing !== undefined;
+  if (!hasAny) return null;
+  const argsList = Array.isArray(src.resume_args_list)
+    ? src.resume_args_list.map(x => String(x || '')).filter(Boolean)
+    : null;
+  const argsStr = src.resume_args !== undefined
+    ? String(src.resume_args || '').trim()
+    : (argsList ? argsList.join(' ').trim() : '');
+  const cwdSource = String(src.resume_cwd_source || '').trim();
+  const cmdSource = String(src.resume_cmd_source || '').trim();
+  const locked = src.resume_locked !== undefined
+    ? !!src.resume_locked
+    : (cwdSource === 'manual' || cmdSource === 'manual');
+  return {
+    resume_cwd: String(src.resume_cwd || '').trim(),
+    resume_cwd_source: cwdSource,
+    resume_cmd: String(src.resume_cmd || '').trim(),
+    resume_args: argsStr,
+    resume_args_list: argsList || (argsStr ? argsStr.split(/\s+/).filter(Boolean) : []),
+    resume_cmd_source: cmdSource,
+    resume_locked: locked,
+    resume_cwd_missing: src.resume_cwd_missing === true || src.resume_cwd_exists === false,
+    resume_cwd_exists_known: src.resume_cwd_missing !== undefined || src.resume_cwd_exists !== undefined
+  };
+}
+
+function applyResumeMetaToRecord(rec, meta) {
+  if (!rec || !meta) return;
+  rec.resume_cwd = meta.resume_cwd;
+  rec.resume_cwd_source = meta.resume_cwd_source;
+  rec.resume_cmd = meta.resume_cmd;
+  rec.resume_args = meta.resume_args;
+  rec.resume_args_list = meta.resume_args_list;
+  rec.resume_cmd_source = meta.resume_cmd_source;
+  rec.resume_locked = meta.resume_locked;
+  if (meta.resume_cwd_exists_known) {
+    rec.resume_cwd_missing = meta.resume_cwd_missing;
+    rec.resume_cwd_exists = !meta.resume_cwd_missing;
+  }
+  if (meta.resume_cwd && !rec.cwd) {
+    rec.cwd = meta.resume_cwd;
+  }
+}
+
+function clearResumeMetaOnRecord(rec) {
+  if (!rec) return;
+  delete rec.resume_cwd;
+  delete rec.resume_cwd_source;
+  delete rec.resume_cmd;
+  delete rec.resume_args;
+  delete rec.resume_args_list;
+  delete rec.resume_cmd_source;
+  delete rec.resume_locked;
+}
+
+function syncResumeMetaFromSource(sourceObj, { conversationId = '', isSide = false, allowEmptyClear = false } = {}) {
+  if (isSide) return;
+  const meta = extractResumeMeta(sourceObj);
+  const cid = conversationId || (sourceObj && sourceObj.conversation_id) || store.active.conversationId || '';
+  if (!meta) {
+    if (!allowEmptyClear) return;
+    if (cid && store.active.conversationId === cid && !store.active.rootConversationId) {
+      store.active.resumeMeta = null;
+    }
+    if (cid) {
+      const conv = store.conversations.find(c => c.conversation_id === cid);
+      if (conv) clearResumeMetaOnRecord(conv);
+      const tab = store.tabs.find(t => t.conversation_id === cid);
+      if (tab) clearResumeMetaOnRecord(tab);
+    }
+    return;
+  }
+  if (cid && store.active.conversationId === cid && !store.active.rootConversationId) {
+    store.active.resumeMeta = meta;
+    if (meta.resume_cwd && !store.active.cwd) {
+      store.active.cwd = meta.resume_cwd;
+    }
+  }
+  if (cid) {
+    const conv = store.conversations.find(c => c.conversation_id === cid);
+    if (conv) applyResumeMetaToRecord(conv, meta);
+    const tab = store.tabs.find(t => t.conversation_id === cid);
+    if (tab) applyResumeMetaToRecord(tab, meta);
+  }
+}
+
+function getResumeMetaForConversation(conversationId = '') {
+  const cid = conversationId || store.active.conversationId || '';
+  if (cid && cid === store.active.conversationId && store.active.resumeMeta) {
+    return store.active.resumeMeta;
+  }
+  const tab = cid ? store.tabs.find(t => t.conversation_id === cid) : null;
+  const fromTab = extractResumeMeta(tab);
+  if (fromTab) return fromTab;
+  const hist = cid ? store.conversations.find(c => c.conversation_id === cid) : null;
+  const fromHist = extractResumeMeta(hist);
+  if (fromHist) return fromHist;
+  return {
+    resume_cwd: (tab && tab.cwd) || (hist && hist.cwd) || (cid === store.active.conversationId ? store.active.cwd : '') || '',
+    resume_cwd_source: '',
+    resume_cmd: '',
+    resume_args: '',
+    resume_args_list: [],
+    resume_cmd_source: '',
+    resume_locked: false,
+    resume_cwd_missing: false,
+    resume_cwd_exists_known: false
+  };
+}
+
+function findCompatibleFallbackLaunch(targetProvider) {
+  const prov = normalizeResumeProvider(targetProvider);
+  const list = Array.isArray(store.recentLaunches) ? store.recentLaunches : [];
+  for (const item of list) {
+    if (!item || !item.command) continue;
+    if (isLaunchCmdCompatibleWithProvider(item.command, prov)) {
+      return { command: String(item.command).trim(), args: String(item.args || '').trim() };
+    }
+  }
+  return { command: '', args: '' };
+}
+
+function resolveResumeSourceBadge(meta) {
+  const locked = !!(meta && (meta.resume_locked || meta.resume_cmd_source === 'manual' || meta.resume_cwd_source === 'manual'));
+  if (locked) {
+    return { kind: 'locked', label: '已锁定' };
+  }
+  const hasAuto = !!(meta && (meta.resume_cmd_source || meta.resume_cwd_source));
+  if (hasAuto) {
+    return { kind: 'auto', label: '自动识别' };
+  }
+  return { kind: 'default', label: '系统默认' };
+}
+
+function describeFineResumeSource(src) {
+  const key = String(src || '').trim().toLowerCase();
+  return RESUME_SOURCE_LABELS[key] || (key ? ('来源：' + key) : RESUME_SOURCE_LABELS['']);
+}
+
+function buildResumeSourceTooltip(meta) {
+  const cmdSrc = describeFineResumeSource(meta && meta.resume_cmd_source);
+  const cwdSrc = describeFineResumeSource(meta && meta.resume_cwd_source);
+  return '命令来源：' + cmdSrc + ' · 目录来源：' + cwdSrc;
+}
+
+function renderResumeSourceBadgeHtml(kind, label, tooltip = '') {
+  const cls = kind === 'locked' ? 'is-locked' : (kind === 'auto' ? 'is-auto' : 'is-default');
+  let iconHtml = '';
+  if (kind === 'locked') {
+    iconHtml = '<svg class="resume-lock-svg" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">'
+      + '<path fill="currentColor" d="M11.5 7H11V5a3 3 0 0 0-6 0v2h-.5A1.5 1.5 0 0 0 3 8.5v4A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5v-4A1.5 1.5 0 0 0 11.5 7zM6.5 5a1.5 1.5 0 0 1 3 0v2h-3V5z"/>'
+      + '</svg>';
+  } else if (kind === 'auto') {
+    iconHtml = '<span class="resume-auto-dot" aria-hidden="true"></span>';
+  }
+  return '<span class="resume-source-badge ' + cls + '" title="' + escapeHtml(tooltip || label) + '">'
+    + iconHtml + '<span>' + escapeHtml(label) + '</span></span>';
+}
+
+function markResumeCwdMissing(dirPath) {
+  const norm = normalizeComparableDir(dirPath);
+  if (!norm) return;
+  setBoundedMap(resumeCwdExistsCache, norm, { exists: false, failed: false, at: Date.now() }, MAX_RESUME_CWD_CACHE);
+}
+
+function isResumeCwdMissing(dirPath, meta = null) {
+  if (meta && meta.resume_cwd_exists_known) {
+    return !!meta.resume_cwd_missing;
+  }
+  const norm = normalizeComparableDir(dirPath);
+  if (!norm) return false;
+  const cached = resumeCwdExistsCache.get(norm);
+  if (cached && !cached.failed && (Date.now() - cached.at) < RESUME_CWD_PROBE_TTL_MS) {
+    return !cached.exists;
+  }
+  return false;
+}
+
+function probeResumeCwdExists(dirPath, meta = null) {
+  if (!dirPath) return;
+  if (meta && meta.resume_cwd_exists_known) return;
+  const trimmed = String(dirPath || '').trim();
+  const isAbs = /^[a-zA-Z]:[/\\]/.test(trimmed) || trimmed.startsWith('/');
+  if (!isAbs) return;
+  const norm = normalizeComparableDir(trimmed);
+  if (!norm) return;
+  const cached = resumeCwdExistsCache.get(norm);
+  if (cached) {
+    const ttl = cached.failed ? RESUME_CWD_PROBE_ERR_BACKOFF_MS : RESUME_CWD_PROBE_TTL_MS;
+    if ((Date.now() - cached.at) < ttl) return;
+  }
+  if (resumeCwdProbeInFlight.has(norm)) return;
+  resumeCwdProbeInFlight.add(norm);
+
+  let queryPath = trimmed.replace(/[/\\]+$/, '');
+  if (/^[a-zA-Z]:$/.test(queryPath)) queryPath += '\\';
+  if (!queryPath) queryPath = '/';
+
+  completeFsPath(queryPath, 'dir', 1)
+    .then(resp => {
+      if (!resp) return;
+      const baseDir = String(resp.base_dir || '');
+      const exists = sameNormalizedDir(baseDir, queryPath);
+      setBoundedMap(resumeCwdExistsCache, norm, { exists, failed: false, at: Date.now() }, MAX_RESUME_CWD_CACHE);
+      if (!barResume.classList.contains('hidden')) {
+        renderResumeBar();
+      }
+    })
+    .catch(() => {
+      setBoundedMap(resumeCwdExistsCache, norm, { exists: true, failed: true, at: Date.now() }, MAX_RESUME_CWD_CACHE);
+    })
+    .finally(() => {
+      resumeCwdProbeInFlight.delete(norm);
+    });
+}
+
+function handleResumeResponseFeedback(resp, { fallbackCid = '', savedOrCleared = false, cleared = false } = {}) {
+  if (!resp) return;
+  const nextCid = resp.conversation_id || fallbackCid || '';
+  syncResumeMetaFromSource(resp, { conversationId: nextCid, isSide: false, allowEmptyClear: cleared });
+  if (resp.cwd_fallback) {
+    if (resp.orig_cwd) markResumeCwdMissing(resp.orig_cwd);
+    const origText = resp.orig_cwd ? ('（' + middleTruncatePath(resp.orig_cwd, 34) + '）') : '';
+    const fbDir = resp.cwd ? ('：' + middleTruncatePath(resp.cwd, 34)) : '';
+    showToast('原目录不存在' + origText + '，已回退默认目录' + fbDir, 3800);
+    return;
+  }
+  if (resp.reused) {
+    showToast(savedOrCleared ? '已更新恢复配置并切换到活跃会话' : '已切换到活跃会话');
+    return;
+  }
+  showToast('正在恢复对话...');
+}
+
+function renderResumeBar() {
+  const a = store.active;
+  const cid = a.conversationId || '';
+  const infoEl = barResume.querySelector('.mode-bar-text');
+  if (!infoEl) return;
+
+  barResume.classList.add('resume-bar');
+  infoEl.classList.add('resume-bar-info');
+
+  const isAStudio = isAStudioItem({ provider: a.provider, conversation_id: cid });
+  if (isAStudio) {
+    const sig = 'astudio|' + cid + '|' + (resumeNowSubmitting ? 1 : 0);
+    if (barResume.dataset.renderSig === sig) return;
+    barResume.dataset.renderSig = sig;
+    btnResumeCustom.classList.add('hidden');
+    btnResumeNow.disabled = resumeNowSubmitting;
+    btnResumeNow.textContent = resumeNowSubmitting ? '恢复中…' : '一键恢复 (AStudio)';
+    infoEl.innerHTML = '<div class="resume-bar-row-cmd">'
+      + '<span class="resume-astudio-hint">当前为 AStudio 历史会话，点击一键恢复重新载入并继续对话</span>'
+      + '</div>';
+    return;
+  }
+
+  btnResumeCustom.classList.remove('hidden');
+  const prov = normalizeResumeProvider(a.provider, cid);
+  const meta = getResumeMetaForConversation(cid);
+  const memCmd = meta.resume_cmd || '';
+  const memArgs = meta.resume_args || '';
+  const fb = findCompatibleFallbackLaunch(prov);
+  const defaultCmd = defaultCmdForResumeProvider(prov);
+  const displayCmd = memCmd || fb.command || defaultCmd;
+  const displayArgs = memCmd ? memArgs : (fb.command ? fb.args : '');
+  const fullCmdText = displayArgs ? (displayCmd + ' ' + displayArgs) : displayCmd;
+  const displayCwd = meta.resume_cwd || a.cwd || '';
+
+  const cwdMissing = isResumeCwdMissing(displayCwd, meta);
+  const skipPerm = hasSkipPermissionsFlag(displayCmd, displayArgs);
+  const badge = resolveResumeSourceBadge(meta);
+  const badgeTip = buildResumeSourceTooltip(meta);
+  const btnCmdLabel = memCmd || fb.command || '';
+  const btnLabel = resumeNowSubmitting
+    ? '恢复中…'
+    : (btnCmdLabel ? ('一键恢复 (' + btnCmdLabel + ')') : '一键恢复');
+
+  const sig = [
+    cid, prov, badge.kind, badgeTip, fullCmdText,
+    skipPerm ? 1 : 0, displayCwd, cwdMissing ? 1 : 0,
+    btnLabel, resumeNowSubmitting ? 1 : 0
+  ].join('|');
+  if (barResume.dataset.renderSig === sig) return;
+  barResume.dataset.renderSig = sig;
+  probeResumeCwdExists(displayCwd, meta);
+
+  btnResumeNow.disabled = resumeNowSubmitting;
+  btnResumeNow.textContent = btnLabel;
+  btnResumeCustom.disabled = resumeNowSubmitting;
+
+  const dirSvg = '<svg class="resume-dir-svg" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">'
+    + '<path fill="currentColor" d="M1.75 3A1.75 1.75 0 0 0 0 4.75v7.5C0 13.216.784 14 1.75 14h12.5A1.75 1.75 0 0 0 16 12.25v-6.5A1.75 1.75 0 0 0 14.25 4H7.5a.25.25 0 0 1-.2-.1l-.9-1.2C6.07 2.26 5.55 2 5 2H1.75z"/>'
+    + '</svg>';
+
+  const cmdRowHtml = '<div class="resume-bar-row-cmd">'
+    + renderResumeSourceBadgeHtml(badge.kind, badge.label, badgeTip)
+    + '<code class="resume-cmd-pill" title="' + escapeHtml(fullCmdText) + '">' + escapeHtml(fullCmdText) + '</code>'
+    + (skipPerm
+      ? '<span class="resume-warn-pill" title="启动参数包含跳过权限确认标志，恢复后工具审批可能自动放行">跳过权限模式</span>'
+      : '')
+    + '</div>';
+
+  const cwdText = displayCwd ? middleTruncatePath(displayCwd, 48) : '默认工作目录';
+  const cwdTitle = displayCwd || '服务端默认工作目录';
+  const cwdRowHtml = '<div class="resume-bar-row-cwd">'
+    + dirSvg
+    + '<span class="resume-cwd-text' + (displayCwd ? '' : ' is-placeholder') + '" title="' + escapeHtml(cwdTitle) + '">'
+    + escapeHtml(cwdText)
+    + '</span>'
+    + (cwdMissing
+      ? '<span class="resume-warn-pill" title="原工作目录已不存在，一键恢复将自动回退到系统默认目录">目录不存在，将回退默认</span>'
+      : '')
+    + '</div>';
+
+  infoEl.innerHTML = cmdRowHtml + cwdRowHtml;
 }
 
 function activeQuoteSessionKey() {
@@ -2490,6 +2989,14 @@ const chatSocket = new ChatSocket({
     const prevDraftUpdatedAt = Number(store.active.draftUpdatedAt || 0);
     const res = mergeChatFrame(store.active, frame);
     const isSide = !!store.active.rootConversationId;
+    if (res.cleared || res.convSwitched) {
+      store.active.resumeMeta = null;
+    }
+    syncResumeMetaFromSource(frame, {
+      conversationId: store.active.conversationId,
+      isSide,
+      allowEmptyClear: frame.type === 'snapshot' || frame.type === 'tail'
+    });
 
     // Sync active main session's real-time 5-state, active timers, active tasks, role & alias back into store.tabs
     // so sidebar badges, top attention bar, and browser tab title update immediately without waiting for poll.
@@ -2682,6 +3189,7 @@ const chatSocket = new ChatSocket({
       }).then(snap => {
         if (gen !== activeSocketGen || !snap) return;
         mergeChatFrame(store.active, { ...snap, type: 'snapshot' });
+        syncResumeMetaFromSource(snap, { conversationId: store.active.conversationId, isSide });
         renderMessages({ preserveScroll: !followBottom });
       }).catch(() => {});
     }
@@ -2759,6 +3267,7 @@ async function openConversation({
     a.title = sideLabel || shortConvId(conversationId) || '子会话';
     a.provider = (rootTab && rootTab.provider) || '';
     a.cwd = (rootTab && rootTab.cwd) || '';
+    a.resumeMeta = null;
     a.runState = 'idle';
     a.stateReason = '';
     a.stateSeq = 0;
@@ -2770,7 +3279,8 @@ async function openConversation({
     if (tab) {
       a.title = tab.title || '新对话';
       a.provider = tab.provider || '';
-      a.cwd = tab.cwd || '';
+      a.cwd = tab.cwd || tab.resume_cwd || (hist && (hist.resume_cwd || hist.cwd)) || '';
+      a.resumeMeta = extractResumeMeta(tab) || extractResumeMeta(hist) || null;
       a.runState = tab.run_state || 'idle';
       a.stateReason = tab.state_reason || '';
       a.stateSeq = Number(tab.state_seq || 0);
@@ -2781,7 +3291,8 @@ async function openConversation({
     } else if (hist) {
       a.title = hist.title || shortConvId(conversationId) || '历史对话';
       a.provider = hist.provider || '';
-      a.cwd = '';
+      a.cwd = hist.resume_cwd || hist.cwd || '';
+      a.resumeMeta = extractResumeMeta(hist) || null;
       a.runState = hist.run_state || 'idle';
       a.stateReason = hist.state_reason || '';
       a.stateSeq = Number(hist.state_seq || 0);
@@ -2792,6 +3303,7 @@ async function openConversation({
       a.title = shortConvId(conversationId) || '新对话';
       a.provider = '';
       a.cwd = '';
+      a.resumeMeta = null;
       a.runState = 'idle';
       a.stateReason = '';
       a.stateSeq = 0;
@@ -2835,6 +3347,8 @@ async function openConversation({
       if (openSeq !== openSessionSeq) return;
       if (snap) {
         mergeChatFrame(store.active, { ...snap, type: 'page' });
+        syncResumeMetaFromSource(snap, { conversationId: store.active.conversationId, isSide });
+        if (!isSide && store.active.boundPid <= 0) renderResumeBar();
         store.active.loadedOlder = true;
         if (!activatePendingSearchIfReady()) {
           expandToolGroupContainingSeq(includeSeq);
@@ -2917,6 +3431,7 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
           (nt.run_state === 'idle' || !nt.run_state) &&
           Number(prev.state_seq || 0) > 0 &&
           (prev.run_state === 'running' || prev.run_state === 'needs_review' || prev.run_state === 'error' || prev.run_state === 'waiting');
+        const useFreshResumeMeta = serverHydratedTabs || !!extractResumeMeta(nt);
         return {
           ...nt,
           run_state: preserveTranscriptState ? prev.run_state : nt.run_state,
@@ -2933,7 +3448,14 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
           preview: nt.preview || prev.preview || '',
           updated_at: nt.updated_at || prev.updated_at || '',
           draft_text: nt.draft_text !== undefined ? nt.draft_text : prev.draft_text,
-          draft_updated_at: nt.draft_updated_at !== undefined ? nt.draft_updated_at : prev.draft_updated_at
+          draft_updated_at: nt.draft_updated_at !== undefined ? nt.draft_updated_at : prev.draft_updated_at,
+          resume_cwd: useFreshResumeMeta ? nt.resume_cwd : prev.resume_cwd,
+          resume_cwd_source: useFreshResumeMeta ? nt.resume_cwd_source : prev.resume_cwd_source,
+          resume_cmd: useFreshResumeMeta ? nt.resume_cmd : prev.resume_cmd,
+          resume_args: useFreshResumeMeta ? nt.resume_args : prev.resume_args,
+          resume_args_list: useFreshResumeMeta ? nt.resume_args_list : prev.resume_args_list,
+          resume_cmd_source: useFreshResumeMeta ? nt.resume_cmd_source : prev.resume_cmd_source,
+          resume_locked: useFreshResumeMeta ? !!nt.resume_locked : !!prev.resume_locked
         };
       });
     } else {
@@ -2968,19 +3490,24 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
           (lookupPid > 0 && x.wt_pid === lookupPid)
         );
         if (t) {
-          store.active.cwd = t.cwd || store.active.cwd;
+          store.active.cwd = t.cwd || t.resume_cwd || store.active.cwd;
           store.active.team = store.active.rootConversationId ? null : (t.team || null);
           if (!store.active.rootConversationId && (!tabsOnly || t.role !== undefined)) {
             store.active.role = t.role || null;
           }
           if (!store.active.rootConversationId) {
             store.active.alias = String(t.alias || '').trim();
+            const rm = extractResumeMeta(t);
+            if (!tabsOnly || !!data.tabs_state_hydrated) store.active.resumeMeta = rm || null;
+            else if (rm) store.active.resumeMeta = rm;
           }
         } else if (!store.active.rootConversationId && lookupCid && !tabsOnly) {
           const hist = store.conversations.find(c => c.conversation_id === lookupCid);
           if (hist) {
             store.active.role = hist.role || null;
             store.active.alias = String(hist.alias || '').trim();
+            store.active.cwd = hist.resume_cwd || hist.cwd || '';
+            store.active.resumeMeta = extractResumeMeta(hist) || null;
           }
         }
       }
@@ -2988,7 +3515,12 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
     sidebarLoadedOnce = true;
     renderHostHeader();
     renderSidebar();
-    if (!pureTermMode) renderChatHeader();
+    if (!pureTermMode) {
+      renderChatHeader();
+      if (store.active.conversationId && store.active.boundPid <= 0 && !store.active.rootConversationId) {
+        renderResumeBar();
+      }
+    }
     if (activeTimerPopoverKey) {
       const popTab = store.tabs.find(t =>
         (activeTimerPopoverKey.cid && t.conversation_id === activeTimerPopoverKey.cid) ||
@@ -4912,7 +5444,7 @@ function closeModal() {
   }
 }
 
-function openModal({ title, bodyHtml, footHtml = '', wide = false, onMount = null }) {
+function openModal({ title, subtitle = '', bodyHtml, footHtml = '', wide = false, cardClass = '', footClass = '', onMount = null }) {
   const wasHidden = modalRoot.classList.contains('hidden');
   const savedPrev = wasHidden ? document.activeElement : modalPrevFocusEl;
   if (typeof modalRoot._shareClose === 'function' || modalTrapHandler) {
@@ -4920,11 +5452,20 @@ function openModal({ title, bodyHtml, footHtml = '', wide = false, onMount = nul
     closeModal();
   }
   modalPrevFocusEl = savedPrev;
-  modalRoot.innerHTML = '<div class="modal-card' + (wide ? ' wide' : '') + '" role="dialog" aria-modal="true" aria-labelledby="modalTitleText" tabindex="-1">'
-    + '<div class="modal-head"><span id="modalTitleText">' + escapeHtml(title) + '</span>'
+  const cardClasses = ['modal-card'];
+  if (wide) cardClasses.push('wide');
+  if (cardClass) cardClasses.push(cardClass);
+  const footClasses = ['modal-foot'];
+  if (footClass) footClasses.push(footClass);
+  const headTitleHtml = subtitle
+    ? '<div class="modal-head-stack"><span id="modalTitleText">' + escapeHtml(title) + '</span>'
+      + '<span class="modal-head-sub">' + escapeHtml(subtitle) + '</span></div>'
+    : '<span id="modalTitleText">' + escapeHtml(title) + '</span>';
+  modalRoot.innerHTML = '<div class="' + cardClasses.join(' ') + '" role="dialog" aria-modal="true" aria-labelledby="modalTitleText" tabindex="-1">'
+    + '<div class="modal-head">' + headTitleHtml
     + '<button type="button" class="mini-btn" id="btnCloseModal" aria-label="关闭弹窗">×</button></div>'
     + '<div class="modal-body">' + bodyHtml + '</div>'
-    + (footHtml ? '<div class="modal-foot">' + footHtml + '</div>' : '')
+    + (footHtml ? '<div class="' + footClasses.join(' ') + '">' + footHtml + '</div>' : '')
     + '</div>';
   modalRoot.classList.remove('hidden');
   $('btnCloseModal').onclick = closeModal;
@@ -5512,8 +6053,472 @@ function isAStudioUiAvailable() {
   return (store.tabs || []).some(isAStudioItem) || (store.conversations || []).some(isAStudioItem);
 }
 
+// Custom Resume Modal (Module A: per-session CWD & launch command/args memory)
+function openCustomResumeModal({ conversationId = '', defaultCwd = '' } = {}) {
+  const cid = String(conversationId || store.active.conversationId || '').trim();
+  if (!cid) return;
+  const tab = store.tabs.find(t => t.conversation_id === cid) || null;
+  const hist = store.conversations.find(c => c.conversation_id === cid) || null;
+  const rawProv = (tab && tab.provider) || (hist && hist.provider) || (cid === store.active.conversationId ? store.active.provider : '') || '';
+  if (isAStudioItem({ provider: rawProv, conversation_id: cid })) return;
+
+  const targetProv = normalizeResumeProvider(rawProv, cid);
+  const defaultProvCmd = defaultCmdForResumeProvider(targetProv);
+  const meta = getResumeMetaForConversation(cid);
+  const initialLocked = !!(meta && (meta.resume_locked || meta.resume_cmd_source === 'manual' || meta.resume_cwd_source === 'manual'));
+  const origSessionCwd = (meta && meta.resume_cwd) || (tab && tab.cwd) || (hist && hist.cwd) || (cid === store.active.conversationId ? store.active.cwd : '') || '';
+  const nonLockedHistCwd = (hist && hist.cwd && !sameNormalizedDir(hist.cwd, meta && meta.resume_cwd)) ? hist.cwd : '';
+  const compatFallback = findCompatibleFallbackLaunch(targetProv);
+
+  const hasServerCmd = !!(meta && meta.resume_cmd);
+  const initCmd = hasServerCmd
+    ? meta.resume_cmd
+    : (compatFallback.command || defaultProvCmd);
+  const initArgs = hasServerCmd
+    ? (meta.resume_args || '')
+    : (compatFallback.command ? compatFallback.args : '');
+  const initCwd = String(defaultCwd || origSessionCwd || '').trim();
+
+  const presets = getResumePresetsForProvider(targetProv);
+  const PRESET_ICONS = {
+    agy: '/assets/web/icons/agy.svg',
+    agxy: '/assets/web/icons/agy.svg',
+    agx: '/assets/web/icons/agy.svg',
+    claude: '/assets/web/icons/claude.svg',
+    codex: '/assets/web/icons/codex.svg',
+    pi: '/assets/web/icons/pi.svg'
+  };
+  const presetSet = new Set(presets.map(p => p.toLowerCase()));
+  const compatRecent = (Array.isArray(store.recentLaunches) ? store.recentLaunches : [])
+    .filter(r => r && r.command && isLaunchCmdCompatibleWithProvider(r.command, targetProv))
+    .filter(r => {
+      const cmdLow = String(r.command || '').trim().toLowerCase();
+      const argsTrim = String(r.args || '').trim();
+      return !(presetSet.has(cmdLow) && !argsTrim);
+    })
+    .slice(0, 3);
+
+  const renderPresetChip = p => {
+    const iconSrc = Object.prototype.hasOwnProperty.call(PRESET_ICONS, p) ? PRESET_ICONS[p] : '';
+    const iconHtml = iconSrc
+      ? '<img class="prov-icon chip-prov-icon" src="' + iconSrc + '" alt="" aria-hidden="true" width="14" height="14" decoding="async">'
+      : '';
+    return '<button type="button" class="chip-btn resume-preset-chip" data-preset="' + escapeHtml(p) + '" aria-pressed="false">'
+      + iconHtml
+      + '<span>' + escapeHtml(p) + '</span>'
+      + '<span class="resume-chip-check" aria-hidden="true">✓</span>'
+      + '</button>';
+  };
+
+  const recentChipsHtml = compatRecent.map((r, i) => {
+    const label = r.command + (r.args ? (' ' + r.args) : '');
+    return '<button type="button" class="chip-btn resume-recent-chip" data-recent-idx="' + i + '" title="' + escapeHtml(label) + '">'
+      + '最近: ' + escapeHtml(label) + '</button>';
+  }).join('');
+
+  const bodyHtml = ''
+    + '<div class="resume-summary-bar" id="resumeSummaryBar">'
+    + '<div class="resume-summary-left" id="resumeSummaryLeft"></div>'
+    + '<button type="button" class="btn-reset-default hidden" id="btnResetResumeDefault" title="还原为自动识别或系统默认配置（提交后清除锁定）">恢复系统默认</button>'
+    + '</div>'
+    + '<div class="field-group">'
+    + '<label class="field-label">快捷恢复命令（已按 Provider: ' + escapeHtml(targetProv) + ' 过滤兼容项）</label>'
+    + '<div class="chip-row" id="launchPresetRow">'
+    + presets.map(renderPresetChip).join('')
+    + recentChipsHtml
+    + '</div>'
+    + '</div>'
+    + '<div class="resume-cmd-fields">'
+    + '<div class="field-group resume-cmd-col"><label class="field-label" for="launchCmdInput">启动命令</label>'
+    + '<input class="field-input mono-input" id="launchCmdInput" value="' + escapeHtml(initCmd) + '" autocomplete="off" spellcheck="false"></div>'
+    + '<div class="field-group resume-args-col"><label class="field-label" for="launchArgsInput">附加参数（可选）</label>'
+    + '<input class="field-input mono-input" id="launchArgsInput" value="' + escapeHtml(initArgs) + '" placeholder="如 --model ... 或 --dangerously-skip-permissions" autocomplete="off" spellcheck="false"></div>'
+    + '</div>'
+    + '<div class="field-group">'
+    + '<label class="field-label" for="launchCwdInput">工作目录</label>'
+    + '<input class="field-input mono-input" id="launchCwdInput" value="' + escapeHtml(initCwd) + '" placeholder="输入或点选电脑目录..." autocomplete="off" spellcheck="false">'
+    + '<div class="chip-row" id="launchQuickDirs" style="margin-top:4px"></div>'
+    + '<div class="resume-risk-note hidden" id="launchCwdMissingWarn">⚠ 当前记录的工作目录可能已不存在，可点选其他目录或恢复默认。</div>'
+    + '<div class="fs-list" id="launchFsList"><div class="empty-hint" style="padding:10px">加载目录中...</div></div>'
+    + '</div>'
+    + '<label class="resume-lock-card" id="resumeLockCard" for="launchSaveDefaultChk">'
+    + '<input type="checkbox" id="launchSaveDefaultChk"' + (initialLocked ? ' checked' : '') + ' aria-describedby="launchSaveDefaultHint">'
+    + '<span class="resume-lock-copy">'
+    + '<span class="resume-lock-title">保存为该会话默认（下次一键恢复沿用此目录与命令）</span>'
+    + '<span class="resume-lock-hint" id="launchSaveDefaultHint">临时修改不自动勾选防误锁；仅会话原为「已锁定」时默认勾选</span>'
+    + '</span>'
+    + '</label>'
+    + '<div class="auth-warn hidden" id="launchConflictWarn" role="alert"></div>'
+    + '<div class="auth-warn hidden" id="launchHomeWarn">⚠ 当前工作目录为用户主目录，启动 claude / codex 可能会触发目录信任提示。</div>'
+    + '<div class="resume-risk-note hidden" id="launchSkipPermWarn">⚠ 已启用跳过权限确认参数，恢复后将自动跳过工具审批确认。</div>'
+    + '<div class="cmd-preview-box resume-cmd-preview" id="launchCmdPreview" aria-label="恢复命令实时预览"></div>';
+
+  const footHtml = ''
+    + '<span class="resume-draft-pill hidden" id="launchDraftClearHint" role="status">草稿态：点「恢复对话」后提交带 clear_default</span>'
+    + '<div class="resume-foot-actions">'
+    + '<button type="button" class="btn-secondary" id="btnCancelLaunch">取消</button>'
+    + '<button type="button" class="btn-primary" id="btnConfirmLaunch">恢复对话</button>'
+    + '</div>';
+
+  openModal({
+    title: '自定义恢复对话',
+    subtitle: '为当前 ' + targetProv + ' 会话指定工作目录与启动参数',
+    bodyHtml,
+    footHtml,
+    cardClass: 'resume-modal-card',
+    footClass: 'resume-modal-foot',
+    onMount() {
+      const cmdInput = $('launchCmdInput');
+      const argsInput = $('launchArgsInput');
+      const cwdInput = $('launchCwdInput');
+      const fsList = $('launchFsList');
+      const quickDirs = $('launchQuickDirs');
+      const summaryLeft = $('resumeSummaryLeft');
+      const resetBtn = $('btnResetResumeDefault');
+      const lockCard = $('resumeLockCard');
+      const saveDefaultChk = $('launchSaveDefaultChk');
+      const conflictWarn = $('launchConflictWarn');
+      const homeWarn = $('launchHomeWarn');
+      const skipPermWarn = $('launchSkipPermWarn');
+      const cwdMissingWarn = $('launchCwdMissingWarn');
+      const draftClearHint = $('launchDraftClearHint');
+      const preview = $('launchCmdPreview');
+      const confirmBtn = $('btnConfirmLaunch');
+
+      let fsTimer = null;
+      let homeDir = '';
+      let serverDefaultCwd = '';
+      let modalClosed = false;
+      let fsLoadSeq = 0;
+      let submitting = false;
+      let pendingClearLock = false;
+      let editedAfterReset = false;
+
+      const prevClose = modalRoot._shareClose;
+      modalRoot._shareClose = () => {
+        modalClosed = true;
+        if (fsTimer) { clearTimeout(fsTimer); fsTimer = null; }
+        if (typeof prevClose === 'function') prevClose();
+      };
+
+      const computeResetTarget = () => {
+        const hasAutoCmd = !!(meta && meta.resume_cmd && meta.resume_cmd_source && meta.resume_cmd_source !== 'manual');
+        const hasAutoCwd = !!(meta && meta.resume_cwd && meta.resume_cwd_source && meta.resume_cwd_source !== 'manual');
+        const cmd = hasAutoCmd ? meta.resume_cmd : defaultProvCmd;
+        const args = hasAutoCmd ? (meta.resume_args || '') : '';
+        const cwd = hasAutoCwd ? meta.resume_cwd : (nonLockedHistCwd || serverDefaultCwd || '');
+        const badgeKind = (hasAutoCmd || hasAutoCwd) ? 'auto' : 'default';
+        return { cmd, args, cwd, badgeKind };
+      };
+
+      const isFormDirty = () => {
+        const curCmd = cmdInput.value.trim();
+        const curArgs = argsInput.value.trim();
+        const curCwd = cwdInput.value.trim();
+        if (curCmd !== initCmd) return true;
+        if (curArgs !== initArgs) return true;
+        if (normalizeComparableDir(curCwd) !== normalizeComparableDir(initCwd)) return true;
+        return false;
+      };
+
+      const renderSummaryAndDraftState = isConflict => {
+        const origBadge = resolveResumeSourceBadge(meta);
+        const origTooltip = buildResumeSourceTooltip(meta);
+        const resetTarget = computeResetTarget();
+
+        let badgeKind = origBadge.kind;
+        let badgeLabel = origBadge.label;
+        let badgeTip = origTooltip;
+        let summaryDesc = '';
+
+        if (pendingClearLock) {
+          badgeKind = resetTarget.badgeKind;
+          badgeLabel = badgeKind === 'auto' ? '自动识别' : '系统默认';
+          badgeTip = '已切为还原默认草稿态，点击「恢复对话」提交 clear_default 后生效';
+          summaryDesc = editedAfterReset
+            ? '已标记清除旧锁定；本次将使用当前表单参数恢复'
+            : '已还原为默认配置，点击「恢复对话」后清除锁定';
+        } else if (origBadge.kind === 'locked') {
+          summaryDesc = '当前使用该会话保存的专属恢复配置';
+        } else if (origBadge.kind === 'auto') {
+          summaryDesc = '自动识别自原终端会话配置';
+        } else {
+          summaryDesc = '当前使用 ' + targetProv + ' 系统默认配置';
+        }
+
+        if (summaryLeft) {
+          summaryLeft.innerHTML = renderResumeSourceBadgeHtml(badgeKind, badgeLabel, badgeTip)
+            + '<span class="resume-summary-desc">' + escapeHtml(summaryDesc) + '</span>';
+        }
+
+        const dirty = isFormDirty();
+        const showReset = !pendingClearLock
+          ? (initialLocked || dirty)
+          : editedAfterReset;
+        if (resetBtn) {
+          resetBtn.classList.toggle('hidden', !showReset && !pendingClearLock);
+          if (pendingClearLock && !editedAfterReset) {
+            resetBtn.disabled = true;
+            resetBtn.textContent = '已还原默认';
+          } else {
+            resetBtn.disabled = submitting;
+            resetBtn.textContent = '恢复系统默认';
+          }
+        }
+
+        if (draftClearHint) {
+          draftClearHint.classList.toggle('hidden', !pendingClearLock);
+        }
+
+        if (saveDefaultChk && lockCard) {
+          saveDefaultChk.disabled = submitting || isConflict;
+          if (isConflict && saveDefaultChk.checked) {
+            saveDefaultChk.checked = false;
+          }
+          lockCard.classList.toggle('is-disabled', isConflict);
+        }
+      };
+
+      const renderQuickDirChips = (resp = null) => {
+        const curCwd = cwdInput.value.trim();
+        const qChips = [];
+        if (origSessionCwd) {
+          qChips.push({ label: '原会话目录', path: origSessionCwd, isOrig: true });
+        }
+        if (resp && resp.parent_dir) qChips.push({ label: '↑ 上级', path: resp.parent_dir });
+        if (resp && resp.default_cwd) qChips.push({ label: '默认目录', path: resp.default_cwd });
+        if (resp && resp.home_dir) qChips.push({ label: '主目录 ~', path: resp.home_dir });
+
+        quickDirs.innerHTML = qChips.map(x => {
+          const isAct = sameNormalizedDir(curCwd, x.path);
+          const cls = 'chip-btn' + (x.isOrig ? ' orig-dir-chip' : '') + (isAct ? ' active' : '');
+          return '<button type="button" class="' + cls + '" data-qdir="' + escapeHtml(x.path) + '" title="' + escapeHtml(x.path) + '" aria-pressed="' + (isAct ? 'true' : 'false') + '">'
+            + escapeHtml(x.label) + '</button>';
+        }).join('');
+        quickDirs.querySelectorAll('[data-qdir]').forEach(b => {
+          b.onclick = () => {
+            if (submitting) return;
+            cwdInput.value = b.dataset.qdir;
+            if (pendingClearLock) editedAfterReset = true;
+            updatePreview();
+            loadDirs(b.dataset.qdir);
+          };
+        });
+      };
+
+      let lastFsResp = null;
+
+      const updatePreview = () => {
+        const rawCmd = cmdInput.value.trim();
+        const effectiveCmd = rawCmd || defaultProvCmd;
+        const lowCmd = effectiveCmd.toLowerCase();
+        const extraArgs = argsInput.value.trim();
+        const curCwd = cwdInput.value.trim();
+
+        const presetRow = $('launchPresetRow');
+        if (presetRow) {
+          presetRow.querySelectorAll('[data-preset]').forEach(btn => {
+            const matched = btn.dataset.preset.toLowerCase() === lowCmd;
+            btn.classList.toggle('active', matched);
+            btn.setAttribute('aria-pressed', matched ? 'true' : 'false');
+          });
+        }
+
+        const isConflict = !!rawCmd && !isLaunchCmdCompatibleWithProvider(rawCmd, targetProv);
+        if (conflictWarn) {
+          if (isConflict) {
+            const inferred = inferLaunchProviderFromCmd(rawCmd);
+            conflictWarn.textContent = inferred === 'shell'
+              ? '⚠ 恢复对话需要兼容 ' + targetProv + ' 的启动命令，不能直接使用纯 Shell（' + rawCmd + '）。'
+              : '⚠ 启动命令 "' + rawCmd + '" 与当前 ' + targetProv + ' 会话不兼容，不可保存为该会话默认。';
+            conflictWarn.classList.remove('hidden');
+          } else {
+            conflictWarn.classList.add('hidden');
+          }
+        }
+
+        const isHome = !!(homeDir && curCwd && sameNormalizedDir(curCwd, homeDir));
+        if (homeWarn) {
+          homeWarn.classList.toggle('hidden', !((targetProv === 'claude' || targetProv === 'codex') && isHome));
+        }
+
+        if (skipPermWarn) {
+          skipPermWarn.classList.toggle('hidden', !hasSkipPermissionsFlag(effectiveCmd, extraArgs));
+        }
+
+        if (cwdMissingWarn) {
+          const curMissing = !!curCwd && isResumeCwdMissing(curCwd, sameNormalizedDir(curCwd, meta && meta.resume_cwd) ? meta : null);
+          cwdMissingWarn.classList.toggle('hidden', !curMissing);
+        }
+
+        if (confirmBtn && !submitting) {
+          confirmBtn.textContent = '恢复对话';
+          confirmBtn.disabled = isConflict;
+        }
+
+        renderSummaryAndDraftState(isConflict);
+        renderQuickDirChips(lastFsResp);
+
+        const previewDir = curCwd || '(系统默认目录)';
+        const fullCmd = buildResumePreviewCommand(targetProv, cid, effectiveCmd, extraArgs);
+        preview.innerHTML = '<div class="resume-preview-head">[恢复 ' + escapeHtml(shortConvId(cid)) + '] ' + escapeHtml(previewDir) + '</div>'
+          + '<div class="resume-preview-cmd">&gt; ' + escapeHtml(fullCmd) + '</div>';
+      };
+
+      const loadDirs = async q => {
+        const myFsSeq = ++fsLoadSeq;
+        try {
+          const resp = await completeFsPath(q, 'dir', 30);
+          if (!resp || modalClosed || myFsSeq !== fsLoadSeq) return;
+          lastFsResp = resp;
+          homeDir = resp.home_dir || homeDir;
+          serverDefaultCwd = resp.default_cwd || serverDefaultCwd;
+          const entries = resp.entries || [];
+          fsList.innerHTML = entries.length
+            ? entries.map(e => '<button type="button" class="fs-row" data-dir="' + escapeHtml(e.path) + '"><span title="' + escapeHtml(e.name) + '">📁 ' + escapeHtml(e.name) + '</span><span style="color:var(--text-muted);font-size:11px" title="' + escapeHtml(e.path) + '">' + escapeHtml(e.path) + '</span></button>').join('')
+            : '<div class="empty-hint" style="padding:10px">无匹配子目录</div>';
+          fsList.querySelectorAll('[data-dir]').forEach(row => {
+            row.onclick = () => {
+              if (submitting) return;
+              cwdInput.value = row.dataset.dir;
+              if (pendingClearLock) editedAfterReset = true;
+              updatePreview();
+              loadDirs(row.dataset.dir);
+            };
+          });
+          updatePreview();
+        } catch {
+          if (!modalClosed && myFsSeq === fsLoadSeq) {
+            fsList.innerHTML = '<div class="empty-hint" style="padding:10px">目录补全暂不可用</div>';
+          }
+        }
+      };
+
+      $('launchPresetRow').querySelectorAll('[data-preset]').forEach(btn => {
+        btn.onclick = () => {
+          if (submitting) return;
+          cmdInput.value = btn.dataset.preset;
+          if (pendingClearLock) editedAfterReset = true;
+          updatePreview();
+        };
+      });
+      $('launchPresetRow').querySelectorAll('[data-recent-idx]').forEach(btn => {
+        btn.onclick = () => {
+          if (submitting) return;
+          const item = compatRecent[Number(btn.dataset.recentIdx)];
+          if (!item) return;
+          cmdInput.value = item.command || '';
+          argsInput.value = item.args || '';
+          if (pendingClearLock) editedAfterReset = true;
+          updatePreview();
+        };
+      });
+
+      if (resetBtn) {
+        resetBtn.onclick = () => {
+          if (submitting) return;
+          const target = computeResetTarget();
+          pendingClearLock = true;
+          editedAfterReset = false;
+          if (saveDefaultChk) saveDefaultChk.checked = false;
+          cmdInput.value = target.cmd;
+          argsInput.value = target.args;
+          cwdInput.value = target.cwd;
+          updatePreview();
+          loadDirs(cwdInput.value.trim());
+        };
+      }
+
+      if (saveDefaultChk) {
+        saveDefaultChk.onchange = () => {
+          if (saveDefaultChk.checked) {
+            pendingClearLock = false;
+            editedAfterReset = false;
+          }
+          updatePreview();
+        };
+      }
+
+      cmdInput.oninput = () => {
+        if (pendingClearLock) editedAfterReset = true;
+        updatePreview();
+      };
+      argsInput.oninput = () => {
+        if (pendingClearLock) editedAfterReset = true;
+        updatePreview();
+      };
+      cwdInput.oninput = () => {
+        if (pendingClearLock) editedAfterReset = true;
+        updatePreview();
+        if (fsTimer) clearTimeout(fsTimer);
+        fsTimer = setTimeout(() => loadDirs(cwdInput.value.trim()), 200);
+      };
+
+      $('btnCancelLaunch').onclick = closeModal;
+      confirmBtn.onclick = async () => {
+        if (submitting) return;
+        const command = cmdInput.value.trim();
+        const args = argsInput.value.trim();
+        const cwd = cwdInput.value.trim();
+        if (command && !isLaunchCmdCompatibleWithProvider(command, targetProv)) {
+          showToast('当前启动命令与 ' + targetProv + ' 会话不兼容，请修改后再恢复');
+          return;
+        }
+        const clearDefault = pendingClearLock;
+        const saveAsDefault = !clearDefault && !!(saveDefaultChk && saveDefaultChk.checked && !saveDefaultChk.disabled);
+        const useClearedServerDefaults = clearDefault && !editedAfterReset;
+
+        submitting = true;
+        confirmBtn.disabled = true;
+        confirmBtn.textContent = '恢复中…';
+        if (resetBtn) resetBtn.disabled = true;
+        if (saveDefaultChk) saveDefaultChk.disabled = true;
+
+        try {
+          const resp = await resumeChat({
+            conversationId: cid,
+            cwd: useClearedServerDefaults ? '' : cwd,
+            command: useClearedServerDefaults ? '' : command,
+            args: useClearedServerDefaults ? '' : args,
+            fallbackCommand: clearDefault ? '' : compatFallback.command,
+            fallbackArgs: clearDefault ? '' : compatFallback.args,
+            saveAsDefault,
+            clearDefault
+          });
+          if (!useClearedServerDefaults) {
+            const recCmd = String((resp && resp.resume_cmd) || command || '').trim();
+            const recArgs = String((resp && resp.resume_cmd) ? (resp.resume_args || '') : args).trim();
+            if (recCmd && !containsSensitiveLaunchSecret(recCmd + ' ' + recArgs)) {
+              recordRecentLaunch(store, recCmd, recArgs);
+            }
+          }
+          if (!modalClosed) closeModal();
+          handleResumeResponseFeedback(resp, {
+            fallbackCid: cid,
+            savedOrCleared: saveAsDefault || clearDefault,
+            cleared: clearDefault
+          });
+          await refreshConversationsList(false);
+          const nextCid = (resp && resp.conversation_id) || cid;
+          await openConversation({ conversationId: nextCid, pid: (resp && resp.wt_pid) || 0 });
+        } catch (e) {
+          submitting = false;
+          if (!modalClosed) updatePreview();
+          showToast('恢复失败：' + e.message);
+        }
+      };
+
+      updatePreview();
+      loadDirs(cwdInput.value.trim());
+    }
+  });
+}
+
 // New Chat / Custom Resume Modal with /api/fs/complete?mode=dir and unified AStudio creation
 function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '', defaultPreset = '' } = {}) {
+  if (isResume) {
+    return openCustomResumeModal({ conversationId, defaultCwd });
+  }
   const isWin = (store.host.os || '').toLowerCase() === 'windows';
   const normDefault = String(defaultPreset || '').trim().toLowerCase();
   const showAStudio = !isResume && (isAStudioUiAvailable() || normDefault === 'astudio');
@@ -9610,24 +10615,42 @@ suggestTray.onclick = e => {
 // Resume buttons
 btnResumeNow.onclick = async () => {
   const cid = store.active.conversationId;
-  if (!cid) return;
-  btnResumeNow.disabled = true;
+  if (!cid || resumeNowSubmitting) return;
+  const prov = normalizeResumeProvider(store.active.provider, cid);
+  const isAStudio = isAStudioItem({ provider: store.active.provider, conversation_id: cid });
+  const fb = isAStudio ? { command: '', args: '' } : findCompatibleFallbackLaunch(prov);
+  resumeNowSubmitting = true;
+  renderResumeBar();
   try {
-    const resp = await resumeChat({ conversationId: cid });
-    showToast(resp.reused ? '已切换到活跃会话' : '正在恢复对话...');
+    const resp = await resumeChat({
+      conversationId: cid,
+      cwd: '',
+      command: '',
+      args: '',
+      fallbackCommand: fb.command,
+      fallbackArgs: fb.args
+    });
+    handleResumeResponseFeedback(resp, { fallbackCid: cid });
     await refreshConversationsList(false);
     const nextCid = (resp && resp.conversation_id) || cid;
-    await openConversation({ conversationId: nextCid, pid: resp.wt_pid || 0 });
+    await openConversation({ conversationId: nextCid, pid: (resp && resp.wt_pid) || 0 });
   } catch (e) {
     showToast('恢复失败：' + e.message);
   } finally {
-    btnResumeNow.disabled = false;
+    resumeNowSubmitting = false;
+    if (!barResume.classList.contains('hidden')) {
+      renderResumeBar();
+    } else {
+      btnResumeNow.disabled = false;
+      btnResumeCustom.disabled = false;
+    }
   }
 };
 btnResumeCustom.onclick = () => {
-  if (store.active.conversationId) {
-    openLaunchModal({ isResume: true, conversationId: store.active.conversationId });
-  }
+  const cid = store.active.conversationId;
+  if (!cid || resumeNowSubmitting) return;
+  if (isAStudioItem({ provider: store.active.provider, conversation_id: cid })) return;
+  openLaunchModal({ isResume: true, conversationId: cid });
 };
 
 // Composer events

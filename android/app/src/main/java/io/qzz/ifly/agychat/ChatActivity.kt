@@ -89,6 +89,7 @@ import io.qzz.ifly.agychat.data.DownloadTask
 import io.qzz.ifly.agychat.data.DownloadTaskStore
 import io.qzz.ifly.agychat.data.OptimisticPrompt
 import io.qzz.ifly.agychat.data.PendingAuthPrompt
+import io.qzz.ifly.agychat.data.ResumeMetaView
 import io.qzz.ifly.agychat.data.SessionNotifier
 import io.qzz.ifly.agychat.data.SessionRoleSummary
 import io.qzz.ifly.agychat.data.SessionStateHelper
@@ -552,6 +553,11 @@ class ChatActivity : AppCompatActivity() {
                 true
             } else false
         }
+        binding.cardResumeMetaPreview.setOnClickListener {
+            if (!isResumingConversation && !isCurrentAStudioSession()) {
+                showCustomResumeDialog()
+            }
+        }
         binding.btnResumeCustom.setOnClickListener {
             if (!isResumingConversation && !isCurrentAStudioSession()) {
                 showCustomResumeDialog()
@@ -559,9 +565,27 @@ class ChatActivity : AppCompatActivity() {
         }
         binding.btnResumeConv.setOnClickListener {
             if (isResumingConversation) return@setOnClickListener
-            val (defaultCmd, defaultArgs) = resolveOneTapResumeLaunch(conversationId)
-            // Pass empty cwd on 1-tap resume so server authoritatively restores the session's original directory.
-            resumeConversation(defaultCmd, defaultArgs, "")
+            val targetConvId = conversationId.trim()
+            val isAStudio = isCurrentAStudioSession()
+            val (fbCmd, fbArgs) = if (isAStudio) "" to "" else resolveLocalFallbackResumeLaunch(targetConvId)
+            val displayLabel = if (isAStudio) {
+                "AStudio"
+            } else {
+                val meta = resolveSessionResumeMeta(targetConvId)
+                val prov = resumeProviderForConversation(targetConvId)
+                compactResumeCmdLabel(meta.resumeCmd.ifBlank { fbCmd }, prov)
+            }
+            // Send empty cwd/command/args with fallback_* so server-remembered session meta is never shadowed.
+            resumeConversation(
+                command = "",
+                args = "",
+                targetCwd = "",
+                fallbackCommand = fbCmd,
+                fallbackArgs = fbArgs,
+                saveAsDefault = false,
+                clearDefault = false,
+                displayCmdHint = displayLabel
+            )
         }
         binding.btnResumeConv.setOnLongClickListener {
             if (!isResumingConversation && !isCurrentAStudioSession()) {
@@ -5667,27 +5691,141 @@ class ChatActivity : AppCompatActivity() {
         val app = AgyChatApp.instance
         val dp = resources.displayMetrics.density
         val targetProvider = resumeProviderForConversation(targetConvId)
+        val serverMeta = resolveSessionResumeMeta(targetConvId)
+        val wasServerLocked = serverMeta.resumeLocked || serverMeta.badgeState() == "locked"
+        val initialBadgeState = serverMeta.badgeState()
+        val origSessionCwd = resolveSessionEffectiveCwd(targetConvId, serverMeta)
+
+        val (prefillCmd, prefillArgs) = resolveCustomResumePrefill(targetConvId, serverMeta)
+        val prefillCwd = origSessionCwd
+
+        // Draft target values when user clicks "恢复系统默认" (preserve non-manual dimension on single-dimension locks).
+        val cmdManuallyLocked = serverMeta.resumeCmdSource.equals("manual", ignoreCase = true)
+        val cwdManuallyLocked = serverMeta.resumeCwdSource.equals("manual", ignoreCase = true)
+        val resetCmd = if (!cmdManuallyLocked && serverMeta.resumeCmd.isNotBlank() &&
+            isResumeCommandCompatible(targetProvider, serverMeta.resumeCmd)
+        ) {
+            serverMeta.resumeCmd
+        } else {
+            targetProvider
+        }
+        val resetArgs = if (!cmdManuallyLocked && serverMeta.resumeCmd.isNotBlank() &&
+            isResumeCommandCompatible(targetProvider, serverMeta.resumeCmd)
+        ) {
+            serverMeta.effectiveArgs()
+        } else {
+            ""
+        }
+        val resetCwd = if (!cwdManuallyLocked) origSessionCwd else ""
+
         val (sheet, root) = ThemeHelper.createStyledSheet(this)
         activeCustomResumeSheet = sheet
         root.addView(
             ThemeHelper.createSheetHeader(
                 this,
                 "自定义恢复对话",
-                "指定在目标主机终端恢复该 $targetProvider 对话的命令与工作目录"
+                "指定在目标主机恢复 $targetProvider 对话的目录与参数"
             )
         )
 
-        val (prefillCmd, prefillArgs) = resolveCustomResumePrefill(targetConvId)
-        val etCmd = ThemeHelper.createStyledEditText(this, "例如 agxy / agy / claude / codex / pi", prefillCmd)
-        val etArgs = ThemeHelper.createStyledEditText(this, "例如 --model ...", prefillArgs)
-        val etCwd = ThemeHelper.createStyledEditText(this, "留空将自动使用原会话目录", cwd)
+        val etCmd = ThemeHelper.createStyledEditText(this, "例如 agxy / agy / claude / codex / pi", prefillCmd).apply {
+            typeface = Typeface.MONOSPACE
+            minHeight = (44 * dp).toInt()
+        }
+        val etArgs = ThemeHelper.createStyledEditText(this, "例如 --model ...", prefillArgs).apply {
+            typeface = Typeface.MONOSPACE
+            minHeight = (44 * dp).toInt()
+        }
+        val etCwd = ThemeHelper.createStyledEditText(this, "留空将按自动识别/系统默认恢复", prefillCwd).apply {
+            typeface = Typeface.MONOSPACE
+            minHeight = (44 * dp).toInt()
+        }
 
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, (4 * dp).toInt(), 0, (4 * dp).toInt())
+            setPadding(0, (2 * dp).toInt(), 0, (4 * dp).toInt())
         }
 
-        // Quick command presets compatible with the current conversation provider (mirrors Web resume UX).
+        // Top config summary bar: [3-state source badge] [description] [恢复系统默认] + draft hint
+        val summaryCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.bg_tool_card)
+            setPadding((10 * dp).toInt(), (9 * dp).toInt(), (10 * dp).toInt(), (9 * dp).toInt())
+        }
+        val summaryRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val tvSummaryBadge = TextView(this).apply {
+            textSize = 10.5f
+            setTypeface(typeface, Typeface.BOLD)
+            includeFontPadding = false
+            maxLines = 1
+            gravity = Gravity.CENTER_VERTICAL
+            compoundDrawablePadding = (3 * dp).toInt()
+            setPadding((7 * dp).toInt(), (3 * dp).toInt(), (7 * dp).toInt(), (3 * dp).toInt())
+        }
+        val tvSummaryDesc = TextView(this).apply {
+            textSize = 12f
+            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_secondary))
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val btnResetDefault = TextView(this).apply {
+            text = "恢复系统默认"
+            textSize = 11.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.accent_blue_text))
+            setBackgroundResource(R.drawable.bg_resume_reset_btn)
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            maxLines = 1
+            minHeight = (44 * dp).toInt()
+            setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+            isClickable = true
+            isFocusable = true
+            visibility = View.GONE
+        }
+        summaryRow.addView(
+            tvSummaryBadge,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = (7 * dp).toInt()
+            }
+        )
+        summaryRow.addView(
+            tvSummaryDesc,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = (6 * dp).toInt()
+            }
+        )
+        summaryRow.addView(
+            btnResetDefault,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        summaryCard.addView(summaryRow)
+
+        val tvDraftResetHint = TextView(this).apply {
+            text = "草稿态：点「恢复对话」后将携带 clear_default 清除锁定，点取消零副作用"
+            textSize = 11f
+            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.status_amber_text))
+            setBackgroundResource(R.drawable.bg_resume_badge_amber)
+            setPadding((9 * dp).toInt(), (4 * dp).toInt(), (9 * dp).toInt(), (4 * dp).toInt())
+            visibility = View.GONE
+        }
+        summaryCard.addView(
+            tvDraftResetHint,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (7 * dp).toInt()
+            }
+        )
+        box.addView(
+            summaryCard,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = (4 * dp).toInt()
+            }
+        )
+
+        // Quick command presets strictly filtered by current provider (Agy includes agy/agxy/agx).
         val quickCmds = LinkedHashSet<String>().apply {
             when (targetProvider) {
                 "agy" -> {
@@ -5697,7 +5835,7 @@ class ChatActivity : AppCompatActivity() {
                 }
                 else -> add(targetProvider)
             }
-            if (prefillCmd.isNotBlank()) {
+            if (prefillCmd.isNotBlank() && isResumeCommandCompatible(targetProvider, prefillCmd)) {
                 add(prefillCmd)
             }
         }.toList()
@@ -5707,74 +5845,203 @@ class ChatActivity : AppCompatActivity() {
             val cur = etCmd.text.toString().trim()
             for ((tv, cmdVal) in chipViews) {
                 val selected = cur.equals(cmdVal, ignoreCase = false)
+                tv.text = if (selected) "$cmdVal ✓" else cmdVal
                 tv.setBackgroundResource(if (selected) R.drawable.bg_option_selected_ripple else R.drawable.bg_option_normal_ripple)
                 tv.setTextColor(
                     ContextCompat.getColor(
                         this@ChatActivity,
-                        if (selected) R.color.accent_blue else R.color.text_secondary
+                        if (selected) R.color.accent_blue_text else R.color.text_secondary
                     )
                 )
+                tv.setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
             }
         }
 
         val tvPreview = TextView(this).apply {
             textSize = 12f
-            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.accent_blue))
-            setBackgroundResource(R.drawable.bg_tool_card)
+            typeface = Typeface.MONOSPACE
+            setLineSpacing(0f, 1.32f)
+            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_primary))
+            setBackgroundResource(R.drawable.bg_code_card)
             setPadding((12 * dp).toInt(), (9 * dp).toInt(), (12 * dp).toInt(), (9 * dp).toInt())
         }
         val tvCompatWarn = TextView(this).apply {
             textSize = 11.5f
-            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.status_amber))
+            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.status_amber_text))
             setPadding((4 * dp).toInt(), (6 * dp).toInt(), (4 * dp).toInt(), 0)
             visibility = View.GONE
         }
-        val cbSaveDefault = MaterialCheckBox(this).apply {
-            text = "设为 $targetProvider 历史对话默认一键恢复命令"
-            textSize = 12.5f
-            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_primary))
-            isChecked = false
+        val tvRiskWarn = TextView(this).apply {
+            text = "提示：包含跳过权限确认参数，请确认目标工作目录安全。"
+            textSize = 11.5f
+            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.status_amber_text))
+            setPadding((4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt(), 0)
+            visibility = View.GONE
         }
 
-        fun updatePreview() {
+        // Save-as-default card: ONLY pre-checked when resumeLocked == true; NEVER auto-checked on edits.
+        var pendingClearLock = false
+        var suppressCheckboxListener = false
+
+        val saveCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.bg_tool_card)
+            setPadding((10 * dp).toInt(), (6 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
+        }
+        val cbSaveDefault = MaterialCheckBox(this).apply {
+            text = "保存为该会话默认"
+            textSize = 13f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_primary))
+            minHeight = (36 * dp).toInt()
+            isChecked = wasServerLocked
+        }
+        val tvSaveDefaultHint = TextView(this).apply {
+            text = if (wasServerLocked) {
+                "原已锁定态默认勾选；点「恢复系统默认」将取消勾选并清除锁定"
+            } else {
+                "临时修改不自动勾选防误锁；仅会话原为「已锁定」时默认勾选"
+            }
+            textSize = 11.5f
+            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_secondary))
+            setPadding((32 * dp).toInt(), 0, (4 * dp).toInt(), 0)
+        }
+        saveCard.addView(cbSaveDefault)
+        saveCard.addView(tvSaveDefaultHint)
+        saveCard.setOnClickListener {
+            if (cbSaveDefault.isEnabled) {
+                cbSaveDefault.toggle()
+            }
+        }
+
+        fun updateSummaryAndPreview() {
             val rawCmd = etCmd.text.toString().trim()
             val rawArgs = etArgs.text.toString().trim()
             val rawCwd = etCwd.text.toString().trim()
+            val pureShell = isPureShellCommand(rawCmd)
             val cmdProv = inferKnownCliProvider(rawCmd)
-            val mismatched = cmdProv != null && cmdProv != targetProvider
-            if (mismatched) {
+            val mismatched = pureShell || (cmdProv != null && cmdProv != targetProvider)
+            if (pureShell) {
+                tvCompatWarn.text = "提示：「$rawCmd」是纯 Shell 命令，不可用于或保存为 $targetProvider 恢复命令，服务端将自动改用 $targetProvider。"
+                tvCompatWarn.visibility = View.VISIBLE
+                cbSaveDefault.isEnabled = false
+                if (cbSaveDefault.isChecked) {
+                    suppressCheckboxListener = true
+                    cbSaveDefault.isChecked = false
+                    suppressCheckboxListener = false
+                }
+            } else if (mismatched) {
                 tvCompatWarn.text = "提示：「$rawCmd」属于 $cmdProv，恢复 $targetProvider 对话时服务端将自动改用 $targetProvider。"
                 tvCompatWarn.visibility = View.VISIBLE
                 cbSaveDefault.isEnabled = false
-                if (cbSaveDefault.isChecked) cbSaveDefault.isChecked = false
+                if (cbSaveDefault.isChecked) {
+                    suppressCheckboxListener = true
+                    cbSaveDefault.isChecked = false
+                    suppressCheckboxListener = false
+                }
             } else {
                 tvCompatWarn.visibility = View.GONE
                 cbSaveDefault.isEnabled = true
             }
+
+            tvRiskWarn.visibility = if (!mismatched && hasDangerousSkipPermissionsArg(rawArgs)) View.VISIBLE else View.GONE
+
+            val isDirtyFromInit = rawCmd != prefillCmd ||
+                rawArgs != prefillArgs ||
+                rawCwd != prefillCwd ||
+                cbSaveDefault.isChecked != wasServerLocked
+            val isDirtyFromReset = rawCmd != resetCmd || rawArgs != resetArgs || rawCwd != resetCwd
+            val effectivePendingClear = wasServerLocked && pendingClearLock
+
+            // Draft-mode "恢复系统默认" visibility: visible when originally locked or form is dirty.
+            val showResetBtn = if (effectivePendingClear) {
+                isDirtyFromReset
+            } else {
+                wasServerLocked || isDirtyFromInit
+            }
+            btnResetDefault.visibility = if (showResetBtn) View.VISIBLE else View.GONE
+            tvDraftResetHint.visibility = if (effectivePendingClear) View.VISIBLE else View.GONE
+
+            when {
+                effectivePendingClear -> {
+                    val hasRemainingAuto = (!cmdManuallyLocked && serverMeta.resumeCmdSource.isNotBlank()) ||
+                        (!cwdManuallyLocked && serverMeta.resumeCwdSource.isNotBlank())
+                    applyResumeSourceBadge(tvSummaryBadge, if (hasRemainingAuto) "auto" else "default")
+                    tvSummaryDesc.text = "已还原默认，点击「恢复对话」后清除锁定"
+                }
+                cbSaveDefault.isChecked -> {
+                    applyResumeSourceBadge(tvSummaryBadge, "locked")
+                    tvSummaryDesc.text = if (wasServerLocked) {
+                        "使用本会话锁定配置"
+                    } else {
+                        "本次恢复后将锁定为本会话默认"
+                    }
+                }
+                wasServerLocked -> {
+                    applyResumeSourceBadge(tvSummaryBadge, "locked")
+                    tvSummaryDesc.text = "当前已锁定（本次为临时覆盖，不修改锁定）"
+                }
+                initialBadgeState == "auto" -> {
+                    applyResumeSourceBadge(tvSummaryBadge, "auto")
+                    tvSummaryDesc.text = "已自动识别原会话目录与启动参数"
+                }
+                else -> {
+                    applyResumeSourceBadge(tvSummaryBadge, "default")
+                    tvSummaryDesc.text = "使用当前主机 $targetProvider 系统默认配置"
+                }
+            }
+
             val effectiveCmd = if (rawCmd.isEmpty() || mismatched) targetProvider else rawCmd
             val effectiveArgs = if (mismatched) "" else rawArgs
             val previewCmd = buildResumePreviewCommand(targetConvId, effectiveCmd, effectiveArgs)
-            val dirLabel = rawCwd.ifEmpty { "(原会话目录)" }
+            val dirLabel = rawCwd.ifEmpty {
+                if (effectivePendingClear) "(自动识别 / 系统默认目录)" else "(原会话目录)"
+            }
             val shortCode = UiFormatHelper.shortSessionCode(targetConvId)
             val prefix = if (shortCode.isNotEmpty()) "[恢复 $shortCode] " else ""
             tvPreview.text = "${prefix}$dirLabel\n> $previewCmd"
         }
 
+        cbSaveDefault.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressCheckboxListener) return@setOnCheckedChangeListener
+            if (isChecked) {
+                pendingClearLock = false
+            }
+            updateSummaryAndPreview()
+        }
+
+        btnResetDefault.setOnClickListener {
+            pendingClearLock = wasServerLocked
+            suppressCheckboxListener = true
+            cbSaveDefault.isChecked = false
+            suppressCheckboxListener = false
+            etCmd.setText(resetCmd)
+            etCmd.setSelection(resetCmd.length)
+            etArgs.setText(resetArgs)
+            etArgs.setSelection(resetArgs.length)
+            etCwd.setText(resetCwd)
+            etCwd.setSelection(resetCwd.length)
+            refreshPresetChips()
+            updateSummaryAndPreview()
+        }
+
         box.addView(ThemeHelper.createFieldLabel(this, "快捷恢复命令"))
-        val presetScroll = android.widget.HorizontalScrollView(this).apply {
+        val presetScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
         }
         val presetRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, (2 * dp).toInt(), 0, (8 * dp).toInt())
+            setPadding(0, (2 * dp).toInt(), 0, (6 * dp).toInt())
         }
         for (cmdVal in quickCmds) {
             val chip = TextView(this).apply {
                 text = cmdVal
                 textSize = 12.5f
                 maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.END
-                setPadding((12 * dp).toInt(), (6 * dp).toInt(), (12 * dp).toInt(), (6 * dp).toInt())
+                ellipsize = TextUtils.TruncateAt.END
+                minHeight = (42 * dp).toInt()
+                gravity = Gravity.CENTER
+                setPadding((14 * dp).toInt(), (8 * dp).toInt(), (14 * dp).toInt(), (8 * dp).toInt())
                 isClickable = true
                 isFocusable = true
                 setOnClickListener {
@@ -5797,22 +6064,24 @@ class ChatActivity : AppCompatActivity() {
             .filter { isResumeCommandCompatible(targetProvider, it.command) }
         if (recentPresets.isNotEmpty()) {
             box.addView(ThemeHelper.createFieldLabel(this, "最近常用命令组合"))
-            val scrollPresets = android.widget.HorizontalScrollView(this).apply {
+            val scrollPresets = HorizontalScrollView(this).apply {
                 isHorizontalScrollBarEnabled = false
             }
             val rowPresets = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
-                setPadding(0, (2 * dp).toInt(), 0, (8 * dp).toInt())
+                setPadding(0, (2 * dp).toInt(), 0, (6 * dp).toInt())
             }
             for (rp in recentPresets) {
                 val chip = TextView(this).apply {
                     text = rp.displayLabel()
                     textSize = 12f
                     maxLines = 1
-                    ellipsize = android.text.TextUtils.TruncateAt.END
-                    setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.accent_blue))
-                    setBackgroundResource(R.drawable.bg_pill)
-                    setPadding((10 * dp).toInt(), (5 * dp).toInt(), (10 * dp).toInt(), (5 * dp).toInt())
+                    ellipsize = TextUtils.TruncateAt.END
+                    minHeight = (40 * dp).toInt()
+                    gravity = Gravity.CENTER
+                    setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.accent_blue_text))
+                    setBackgroundResource(R.drawable.bg_pill_ripple)
+                    setPadding((12 * dp).toInt(), (8 * dp).toInt(), (12 * dp).toInt(), (8 * dp).toInt())
                     isClickable = true
                     isFocusable = true
                     setOnClickListener {
@@ -5838,21 +6107,34 @@ class ChatActivity : AppCompatActivity() {
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(s: Editable?) {
                 refreshPresetChips()
-                updatePreview()
+                updateSummaryAndPreview()
             }
         }
         etCmd.addTextChangedListener(watcher)
         etArgs.addTextChangedListener(watcher)
         etCwd.addTextChangedListener(watcher)
 
-        box.addView(ThemeHelper.createFieldLabel(this, "启动命令"))
-        box.addView(etCmd)
-        box.addView(ThemeHelper.createFieldLabel(this, "附加参数（可选）"))
-        box.addView(etArgs)
-        box.addView(ThemeHelper.createFieldLabel(this, "工作目录（输入或点击下方目录补全）"))
+        box.addView(ThemeHelper.createFieldLabel(this, "启动命令 & 附加参数（可选）"))
+        val cmdArgsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        cmdArgsRow.addView(
+            etCmd,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f).apply {
+                marginEnd = (8 * dp).toInt()
+            }
+        )
+        cmdArgsRow.addView(
+            etArgs,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.35f)
+        )
+        box.addView(cmdArgsRow)
+
+        box.addView(ThemeHelper.createFieldLabel(this, "工作目录"))
         box.addView(etCwd)
 
-        val extraQuick = if (cwd.isNotBlank()) listOf("原会话目录" to cwd) else emptyList()
+        val extraQuick = if (origSessionCwd.isNotBlank()) listOf("原会话目录" to origSessionCwd) else emptyList()
         val completer = PathCompletionHelper(
             context = this,
             scope = scope,
@@ -5869,12 +6151,13 @@ class ChatActivity : AppCompatActivity() {
         )
 
         box.addView(
-            cbSaveDefault,
+            saveCard,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = (8 * dp).toInt()
+                topMargin = (10 * dp).toInt()
             }
         )
         box.addView(tvCompatWarn)
+        box.addView(tvRiskWarn)
         box.addView(
             tvPreview,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -5883,14 +6166,14 @@ class ChatActivity : AppCompatActivity() {
         )
 
         refreshPresetChips()
-        updatePreview()
+        updateSummaryAndPreview()
 
-        val scroll = androidx.core.widget.NestedScrollView(this).apply {
+        val bodyMaxH = (resources.displayMetrics.heightPixels * 0.64f).toInt()
+        val bodyScroll = MaxHeightScrollView(this, bodyMaxH).apply {
             isVerticalScrollBarEnabled = false
-            isNestedScrollingEnabled = true
             addView(box)
         }
-        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        root.addView(bodyScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         val actions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -5901,6 +6184,9 @@ class ChatActivity : AppCompatActivity() {
         ).apply {
             text = "取消"
             textSize = 13.5f
+            insetTop = 0
+            insetBottom = 0
+            minHeight = (46 * dp).toInt()
             setOnClickListener {
                 hideKeyboard()
                 sheet.dismiss()
@@ -5909,6 +6195,9 @@ class ChatActivity : AppCompatActivity() {
         val btnResume = MaterialButton(this).apply {
             text = "恢复对话"
             textSize = 13.5f
+            insetTop = 0
+            insetBottom = 0
+            minHeight = (46 * dp).toInt()
             setOnClickListener {
                 hideKeyboard()
                 sheet.dismiss()
@@ -5921,6 +6210,29 @@ class ChatActivity : AppCompatActivity() {
                 val rawArgs = etArgs.text.toString().trim()
                 val targetCwd = etCwd.text.toString().trim()
                 val compatible = isResumeCommandCompatible(targetProvider, rawCmd)
+                val shouldClearDefault = wasServerLocked && pendingClearLock
+                val shouldSaveAsDefault = !shouldClearDefault && compatible && cbSaveDefault.isChecked
+                val untouchedAfterReset = shouldClearDefault &&
+                    rawCmd == resetCmd &&
+                    rawArgs == resetArgs &&
+                    targetCwd == resetCwd
+
+                if (untouchedAfterReset) {
+                    val (fbCmd, fbArgs) = resolveLocalFallbackResumeLaunch(targetConvId)
+                    resumeConversation(
+                        command = "",
+                        args = "",
+                        targetCwd = "",
+                        fallbackCommand = fbCmd,
+                        fallbackArgs = fbArgs,
+                        saveAsDefault = false,
+                        clearDefault = true,
+                        displayCmdHint = compactResumeCmdLabel(resetCmd, targetProvider),
+                        recordRecentPresetOnSuccess = false
+                    )
+                    return@setOnClickListener
+                }
+
                 val effectiveCmd = if (compatible) {
                     rawCmd
                 } else if (targetProvider == "agy") {
@@ -5929,19 +6241,29 @@ class ChatActivity : AppCompatActivity() {
                     targetProvider
                 }
                 val effectiveArgs = if (compatible) rawArgs else ""
-                if (compatible) {
-                    // Record preset for quick reuse without overwriting the host's global default launch command.
-                    app.recordRecentLaunchPreset(rawCmd, rawArgs, boundHostId)
-                    if (cbSaveDefault.isChecked) {
-                        app.saveResumeDefaultPreset(targetProvider, rawCmd, rawArgs, boundHostId)
-                    }
-                }
-                resumeConversation(effectiveCmd, effectiveArgs, targetCwd)
+                resumeConversation(
+                    command = effectiveCmd,
+                    args = effectiveArgs,
+                    targetCwd = targetCwd,
+                    fallbackCommand = "",
+                    fallbackArgs = "",
+                    saveAsDefault = shouldSaveAsDefault,
+                    clearDefault = shouldClearDefault,
+                    displayCmdHint = compactResumeCmdLabel(effectiveCmd, targetProvider),
+                    recordRecentPresetOnSuccess = compatible
+                )
             }
         }
         actions.addView(btnCancel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (10 * dp).toInt() })
         actions.addView(btnResume, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.5f))
         root.addView(actions)
+
+        ThemeHelper.applyBottomSheetInsets(
+            root = root,
+            baseBottomPaddingPx = (18 * dp).toInt(),
+            scrollView = bodyScroll,
+            imeScrollReserveDp = 175f
+        )
 
         sheet.setContentView(root)
         sheet.setOnDismissListener {
@@ -5952,6 +6274,104 @@ class ChatActivity : AppCompatActivity() {
             hideKeyboard()
         }
         sheet.show()
+    }
+
+    private fun applyResumeSourceBadge(tv: TextView, state: String) {
+        when (state) {
+            "locked" -> {
+                tv.text = "已锁定"
+                tv.setBackgroundResource(R.drawable.bg_resume_badge_locked)
+                tv.setTextColor(ContextCompat.getColor(this, R.color.accent_blue_text))
+                tv.setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.bg_resume_ic_lock, 0, 0, 0)
+            }
+            "auto" -> {
+                tv.text = "● 自动识别"
+                tv.setBackgroundResource(R.drawable.bg_resume_badge_auto)
+                tv.setTextColor(ContextCompat.getColor(this, R.color.status_green_text))
+                tv.setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, 0, 0)
+            }
+            else -> {
+                tv.text = "系统默认"
+                tv.setBackgroundResource(R.drawable.bg_resume_badge_default)
+                tv.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
+                tv.setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, 0, 0)
+            }
+        }
+    }
+
+    private fun resolveSessionResumeMeta(convId: String): ResumeMetaView {
+        val cleanId = convId.trim()
+        if (cleanId.isEmpty()) return ResumeMetaView()
+        AgyChatApp.instance.api.getCachedResumeMeta(boundHostId, cleanId)?.let { return it }
+        val cached = ChatSessionStore.getCachedConversations(boundHostId) ?: return ResumeMetaView()
+        val rawId = if (cleanId.startsWith("agy-desktop:")) cleanId.removePrefix("agy-desktop:") else cleanId
+        val matchedConv = cached.conversations.firstOrNull { c ->
+            c.conversationId == cleanId ||
+                (c.conversationId.startsWith("agy-desktop:") && c.conversationId.removePrefix("agy-desktop:") == rawId) ||
+                c.conversationId == rawId
+        }
+        if (matchedConv != null && matchedConv.resumeMeta().hasAny()) {
+            return matchedConv.resumeMeta()
+        }
+        val matchedTab = cached.tabs.firstOrNull { t ->
+            t.conversationId == cleanId ||
+                (t.conversationId.startsWith("agy-desktop:") && t.conversationId.removePrefix("agy-desktop:") == rawId) ||
+                t.conversationId == rawId
+        }
+        if (matchedTab != null && matchedTab.resumeMeta().hasAny()) {
+            return matchedTab.resumeMeta()
+        }
+        return ResumeMetaView()
+    }
+
+    private fun resolveSessionEffectiveCwd(convId: String, meta: ResumeMetaView): String {
+        if (meta.resumeCwd.isNotBlank()) return meta.resumeCwd.trim()
+        if (cwd.isNotBlank()) return cwd.trim()
+        val ctxCwd = warmSession.contextStats?.cwd.orEmpty().trim()
+        if (ctxCwd.isNotEmpty()) return ctxCwd
+        val cleanId = convId.trim()
+        if (cleanId.isEmpty()) return ""
+        val rawId = if (cleanId.startsWith("agy-desktop:")) cleanId.removePrefix("agy-desktop:") else cleanId
+        val cached = ChatSessionStore.getCachedConversations(boundHostId) ?: return ""
+        val matchedConv = cached.conversations.firstOrNull { c ->
+            c.conversationId == cleanId ||
+                (c.conversationId.startsWith("agy-desktop:") && c.conversationId.removePrefix("agy-desktop:") == rawId) ||
+                c.conversationId == rawId
+        }
+        if (matchedConv != null && matchedConv.cwd.isNotBlank()) return matchedConv.cwd.trim()
+        val matchedTab = cached.tabs.firstOrNull { t ->
+            t.conversationId == cleanId ||
+                (t.conversationId.startsWith("agy-desktop:") && t.conversationId.removePrefix("agy-desktop:") == rawId) ||
+                t.conversationId == rawId
+        }
+        if (matchedTab != null && matchedTab.cwd.isNotBlank()) return matchedTab.cwd.trim()
+        return ""
+    }
+
+    private fun containsSensitiveLaunchCredential(raw: String): Boolean {
+        val text = raw.trim()
+        if (text.isEmpty()) return false
+        val sensitiveKeyPattern = Regex(
+            "(?i)(?:^|[^a-z0-9])(api[_-]?key|token|secret|passwd|password|auth(?:orization)?|credential|cookie|private[_-]?key)(?:\\s*[:=]|\\b)"
+        )
+        val sensitiveValuePattern = Regex(
+            "(?:(?i)\\b(?:Bearer|Basic)\\s+\\S+|\\bsk-|\\bghp_|\\bgho_|\\bgithub_pat_|\\bAIza|\\bAKIA|\\bASIA|\\bxox[baprs]?-|\\bglpat-|\\bhf_|\\bnpm_|\\beyJ[A-Za-z0-9_-]{6,})"
+        )
+        return sensitiveKeyPattern.containsMatchIn(text) || sensitiveValuePattern.containsMatchIn(text)
+    }
+
+    private fun hasDangerousSkipPermissionsArg(args: String): Boolean {
+        if (args.isBlank()) return false
+        val lower = args.lowercase(Locale.US)
+        return lower.contains("--dangerously-skip-permissions") ||
+            lower.contains("--dangerously-bypass-approvals-and-sandbox") ||
+            Regex("(?:^|\\s)--yolo(?:\\s|$)").containsMatchIn(lower)
+    }
+
+    private fun compactShortDirForToast(path: String): String {
+        val clean = path.trim()
+        if (clean.length <= 42) return clean
+        return clean.take(14) + "…" + clean.takeLast(24)
     }
 
     private fun resumeProviderForConversation(convId: String): String {
@@ -5993,9 +6413,9 @@ class ChatActivity : AppCompatActivity() {
         }
     }
 
-    private fun inferKnownCliProvider(command: String): String? {
+    private fun normalizeLaunchBinName(command: String): String {
         val firstToken = extractFirstLaunchToken(command)
-        if (firstToken.isEmpty()) return null
+        if (firstToken.isEmpty()) return ""
         val baseWithExt = firstToken.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
         var bin = baseWithExt.lowercase(Locale.US)
         for (ext in listOf(".exe", ".cmd", ".bat", ".ps1", ".mjs", ".js")) {
@@ -6003,6 +6423,17 @@ class ChatActivity : AppCompatActivity() {
                 bin = bin.removeSuffix(ext)
             }
         }
+        return bin
+    }
+
+    private fun isPureShellCommand(command: String): Boolean {
+        val bin = normalizeLaunchBinName(command)
+        return bin in setOf("pwsh", "powershell", "cmd", "bash", "sh", "zsh", "fish")
+    }
+
+    private fun inferKnownCliProvider(command: String): String? {
+        val bin = normalizeLaunchBinName(command)
+        if (bin.isEmpty()) return null
         return when {
             bin == "agy" || bin == "agx" || bin == "agxy" || bin.startsWith("antigravity") -> "agy"
             bin == "claude" || bin == "claude-code" -> "claude"
@@ -6015,6 +6446,7 @@ class ChatActivity : AppCompatActivity() {
     private fun isResumeCommandCompatible(targetProvider: String, command: String): Boolean {
         val trimmed = command.trim()
         if (trimmed.isEmpty()) return false
+        if (isPureShellCommand(trimmed)) return false
         val prov = inferKnownCliProvider(trimmed)
         return prov == null || prov == targetProvider
     }
@@ -6050,6 +6482,32 @@ class ChatActivity : AppCompatActivity() {
         if (isFinishing || isDestroyed) return
         val isAStudio = isCurrentAStudioSession()
         binding.btnResumeCustom.visibility = if (isAStudio) View.GONE else View.VISIBLE
+        val showEchoCard = !isAStudio && conversationId.isNotBlank()
+        binding.cardResumeMetaPreview.visibility = if (showEchoCard) View.VISIBLE else View.GONE
+
+        if (showEchoCard) {
+            val targetProvider = resumeProviderForConversation(conversationId)
+            val meta = resolveSessionResumeMeta(conversationId)
+            val (fbCmd, fbArgs) = resolveLocalFallbackResumeLaunch(conversationId)
+            val effectiveCmd = meta.resumeCmd.ifBlank { fbCmd.ifBlank { targetProvider } }
+            val effectiveArgs = if (meta.resumeCmd.isNotBlank()) {
+                meta.effectiveArgs()
+            } else if (fbCmd.isNotBlank()) {
+                fbArgs
+            } else {
+                ""
+            }
+            val cmdDisplay = if (effectiveArgs.isBlank()) effectiveCmd else "$effectiveCmd $effectiveArgs"
+            val effectiveCwd = resolveSessionEffectiveCwd(conversationId, meta)
+
+            applyResumeSourceBadge(binding.tvResumeSourceBadge, meta.badgeState())
+            binding.tvResumeCmdPreview.text = cmdDisplay
+            binding.tvResumeCwdPreview.text = effectiveCwd.ifBlank { "默认工作目录（自动识别）" }
+            binding.tvResumeRiskHint.visibility = if (hasDangerousSkipPermissionsArg(effectiveArgs)) View.VISIBLE else View.GONE
+            binding.cardResumeMetaPreview.isEnabled = !isResumingConversation
+            binding.cardResumeMetaPreview.alpha = if (isResumingConversation) 0.6f else 1f
+        }
+
         if (isResumingConversation) {
             binding.btnResumeConv.isEnabled = false
             binding.btnResumeCustom.isEnabled = false
@@ -6061,13 +6519,18 @@ class ChatActivity : AppCompatActivity() {
             binding.btnResumeConv.text = "一键恢复对话"
             return
         }
+        if (isAStudio) {
+            binding.btnResumeConv.text = "一键恢复 (AStudio)"
+            return
+        }
         val targetProvider = resumeProviderForConversation(conversationId)
-        val (oneTapCmd, _) = resolveOneTapResumeLaunch(conversationId)
-        val label = compactResumeCmdLabel(oneTapCmd, targetProvider)
+        val meta = resolveSessionResumeMeta(conversationId)
+        val (fbCmd, _) = resolveLocalFallbackResumeLaunch(conversationId)
+        val label = compactResumeCmdLabel(meta.resumeCmd.ifBlank { fbCmd }, targetProvider)
         binding.btnResumeConv.text = "一键恢复 ($label)"
     }
 
-    private fun resolveOneTapResumeLaunch(convId: String): Pair<String, String> {
+    private fun resolveLocalFallbackResumeLaunch(convId: String): Pair<String, String> {
         val targetProvider = resumeProviderForConversation(convId)
         val app = AgyChatApp.instance
         val resumeDefault = app.getResumeDefaultPreset(targetProvider, boundHostId)
@@ -6081,57 +6544,94 @@ class ChatActivity : AppCompatActivity() {
             return if (savedProv == targetProvider) {
                 savedCmd to savedArgs
             } else {
-                targetProvider to ""
+                "" to ""
             }
         }
         if (savedCmd.isEmpty() || (savedProv != null && savedProv != "agy")) {
-            // Global default points to another CLI (e.g. pi/claude/codex); pass empty command & args
-            // so the server launches via its authoritative agy default command without foreign flags.
             return "" to ""
         }
         return savedCmd to savedArgs
     }
 
-    private fun resolveCustomResumePrefill(convId: String): Pair<String, String> {
+    private fun resolveCustomResumePrefill(convId: String, serverMeta: ResumeMetaView): Pair<String, String> {
         val targetProvider = resumeProviderForConversation(convId)
-        val app = AgyChatApp.instance
-        val resumeDefault = app.getResumeDefaultPreset(targetProvider, boundHostId)
-        if (resumeDefault != null && isResumeCommandCompatible(targetProvider, resumeDefault.command)) {
-            return resumeDefault.command to resumeDefault.args
+        if (serverMeta.resumeCmd.isNotBlank() && isResumeCommandCompatible(targetProvider, serverMeta.resumeCmd)) {
+            return serverMeta.resumeCmd to serverMeta.effectiveArgs()
         }
-        val savedCmd = app.getLaunchCommand(boundHostId).trim()
-        val savedProv = inferKnownCliProvider(savedCmd)
-        val compatible = when (targetProvider) {
-            "agy" -> savedCmd.isNotEmpty() && (savedProv == null || savedProv == "agy")
-            else -> savedProv == targetProvider
+        val (fbCmd, fbArgs) = resolveLocalFallbackResumeLaunch(convId)
+        if (fbCmd.isNotBlank()) {
+            return fbCmd to fbArgs
         }
-        return if (compatible) {
-            savedCmd to app.getLaunchArgs(boundHostId).trim()
-        } else {
-            targetProvider to ""
-        }
+        return targetProvider to ""
     }
 
-    private fun resumeConversation(command: String, args: String, targetCwd: String) {
+    private fun resumeConversation(
+        command: String,
+        args: String,
+        targetCwd: String,
+        fallbackCommand: String = "",
+        fallbackArgs: String = "",
+        saveAsDefault: Boolean = false,
+        clearDefault: Boolean = false,
+        displayCmdHint: String = "",
+        recordRecentPresetOnSuccess: Boolean = false
+    ) {
         if (conversationId.isBlank() || isResumingConversation) return
         val targetConv = conversationId
         val targetSession = warmSession
-        val displayCmd = compactResumeCmdLabel(command, resumeProviderForConversation(targetConv))
+        val displayCmd = displayCmdHint.ifBlank {
+            compactResumeCmdLabel(command.ifBlank { fallbackCommand }, resumeProviderForConversation(targetConv))
+        }
         isResumingConversation = true
         binding.btnResumeConv.isEnabled = false
         binding.btnResumeCustom.isEnabled = false
+        binding.cardResumeMetaPreview.isEnabled = false
+        binding.cardResumeMetaPreview.alpha = 0.6f
         binding.btnResumeConv.text = "正在恢复 ($displayCmd)..."
         val reqTag = HostTag(boundHostId, boundEpoch)
         scope.launch {
             try {
                 val res = withContext(Dispatchers.IO) {
-                    AgyChatApp.instance.api.resumeConversation(targetConv, targetCwd, command, args, hostTag = reqTag)
+                    AgyChatApp.instance.api.resumeConversation(
+                        conversationId = targetConv,
+                        cwd = targetCwd,
+                        command = command,
+                        args = args,
+                        fallbackCommand = fallbackCommand,
+                        fallbackArgs = fallbackArgs,
+                        saveAsDefault = saveAsDefault,
+                        clearDefault = clearDefault,
+                        hostTag = reqTag
+                    )
                 }
                 if (isFinishing || isDestroyed || AgyChatApp.instance.currentHostEpoch() != boundEpoch) return@launch
+                if (recordRecentPresetOnSuccess) {
+                    val prov = resumeProviderForConversation(targetConv)
+                    val serverCmd = res.resumeCmd.trim()
+                    val recCmd = if (serverCmd.isNotEmpty() && isResumeCommandCompatible(prov, serverCmd)) {
+                        serverCmd
+                    } else {
+                        command.trim()
+                    }
+                    val recArgs = if (serverCmd.isNotEmpty() && isResumeCommandCompatible(prov, serverCmd)) {
+                        res.resumeMeta().effectiveArgs()
+                    } else {
+                        args.trim()
+                    }
+                    if (recCmd.isNotEmpty() &&
+                        isResumeCommandCompatible(prov, recCmd) &&
+                        !containsSensitiveLaunchCredential(recCmd) &&
+                        !containsSensitiveLaunchCredential(recArgs)
+                    ) {
+                        AgyChatApp.instance.recordRecentLaunchPreset(recCmd, recArgs, boundHostId)
+                    }
+                }
                 val pid = res.wtPid
                 val resolvedConvId = res.conversationId.trim().ifBlank { targetConv }
                 if (res.cwd.isNotBlank()) {
                     cwd = res.cwd
+                } else if (res.resumeCwd.isNotBlank()) {
+                    cwd = res.resumeCwd
                 } else if (targetCwd.isNotBlank()) {
                     cwd = targetCwd
                 }
@@ -6172,15 +6672,23 @@ class ChatActivity : AppCompatActivity() {
                         rootBoundPid = pid
                     }
                 }
-                if (res.cwdFallback) {
-                    Toast.makeText(
-                        this@ChatActivity,
-                        "原目录已不存在，已降级到默认目录恢复 (PID $pid)",
-                        Toast.LENGTH_LONG
-                    ).show()
-                } else {
-                    Toast.makeText(this@ChatActivity, "已在电脑终端恢复 (PID $pid)", Toast.LENGTH_SHORT).show()
+                val toastText = when {
+                    res.cwdFallback && res.origCwd.isNotBlank() ->
+                        "原目录不存在（${compactShortDirForToast(res.origCwd)}），已回退到默认目录恢复 (PID $pid)"
+                    res.cwdFallback ->
+                        "原目录已不存在，已降级到默认目录恢复 (PID $pid)"
+                    clearDefault ->
+                        "已清除锁定并恢复 (PID $pid)"
+                    saveAsDefault ->
+                        "已保存为该会话默认并恢复 (PID $pid)"
+                    else ->
+                        "已在电脑终端恢复 (PID $pid)"
                 }
+                Toast.makeText(
+                    this@ChatActivity,
+                    toastText,
+                    if (res.cwdFallback) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
+                ).show()
                 if (shouldForceReconnect) {
                     ChatSessionStore.forceReconnect(targetSession, pageSize)
                 }

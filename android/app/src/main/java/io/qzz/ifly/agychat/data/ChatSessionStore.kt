@@ -2534,6 +2534,12 @@ object ChatSessionStore {
         if (snap.title.isNotBlank()) {
             session.title = snap.title
         }
+        if (!snapCleared && (snap.type == "snapshot" || snap.type == "tail")) {
+            val rmCid = session.conversationId.trim()
+            if (rmCid.isNotEmpty() && !rmCid.startsWith("astudio:") && session.hostId == AgyChatApp.instance.getActiveHostId()) {
+                AgyChatApp.instance.api.putCachedResumeMeta(session.hostId, rmCid, snap.resumeMeta())
+            }
+        }
         if (snap.hasAliasField) {
             val aliasChanged = session.alias != snap.alias || !session.aliasSynced
             session.alias = snap.alias

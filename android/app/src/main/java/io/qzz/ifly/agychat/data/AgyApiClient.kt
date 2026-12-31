@@ -234,6 +234,34 @@ class AgyApiClient(
 
     private val fileSizeCache = java.util.concurrent.ConcurrentHashMap<String, CachedMetaEntry>()
     private val inFlightFileSizes = java.util.concurrent.ConcurrentHashMap<String, InFlightMeta>()
+    private val resumeMetaCache = java.util.concurrent.ConcurrentHashMap<String, ResumeMetaView>()
+
+    private fun canonicalResumeMetaConvId(conversationId: String): String {
+        val clean = conversationId.trim()
+        return if (clean.startsWith("agy-desktop:")) clean.removePrefix("agy-desktop:") else clean
+    }
+
+    fun getCachedResumeMeta(hostId: String, conversationId: String): ResumeMetaView? {
+        val cleanHost = hostId.trim()
+        val canon = canonicalResumeMetaConvId(conversationId)
+        if (cleanHost.isEmpty() || canon.isEmpty()) return null
+        return resumeMetaCache["$cleanHost::$canon"]
+    }
+
+    fun putCachedResumeMeta(hostId: String, conversationId: String, meta: ResumeMetaView) {
+        val cleanHost = hostId.trim()
+        val canon = canonicalResumeMetaConvId(conversationId)
+        if (cleanHost.isEmpty() || canon.isEmpty()) return
+        if (resumeMetaCache.size > 512) {
+            resumeMetaCache.clear()
+        }
+        resumeMetaCache["$cleanHost::$canon"] = meta
+    }
+
+    private fun isHostTagCurrent(hostTag: HostTag): Boolean {
+        val cur = hostTagProvider()
+        return cur.hostId == hostTag.hostId && cur.epoch == hostTag.epoch
+    }
 
     fun getCachedFileMeta(hostId: String, remotePath: String, minFreshAtMs: Long = 0L): RemoteFileMeta? {
         if (hostId.isBlank() || remotePath.isBlank()) return null
@@ -374,6 +402,7 @@ class AgyApiClient(
     fun onHostSwitched() {
         fileSizeCache.clear()
         inFlightFileSizes.clear()
+        resumeMetaCache.clear()
         headClient.dispatcher.cancelAll()
         client.dispatcher.cancelAll()
         downloadClient.dispatcher.cancelAll()
@@ -462,7 +491,20 @@ class AgyApiClient(
             if (!resp.isSuccessful) {
                 throw IOException("HTTP ${resp.code}: ${body.take(160)}")
             }
-            return AgyJsonParser.parseConversations(body)
+            val payload = AgyJsonParser.parseConversations(body)
+            if (isHostTagCurrent(hostTag)) {
+                for (c in payload.conversations) {
+                    if (c.conversationId.isNotBlank()) {
+                        putCachedResumeMeta(hostTag.hostId, c.conversationId, c.resumeMeta())
+                    }
+                }
+                for (t in payload.tabs) {
+                    if (t.conversationId.isNotBlank() && t.resumeMeta().hasAny()) {
+                        putCachedResumeMeta(hostTag.hostId, t.conversationId, t.resumeMeta())
+                    }
+                }
+            }
+            return payload
         }
     }
 
@@ -560,7 +602,14 @@ class AgyApiClient(
             if (!resp.isSuccessful) {
                 throw IOException("HTTP ${resp.code}: ${body.take(160)}")
             }
-            return AgyJsonParser.parseChatSnapshot(body)
+            val snap = AgyJsonParser.parseChatSnapshot(body)
+            val resolvedCid = snap.conversationId.ifBlank { conversationId }.trim()
+            if (resolvedCid.isNotEmpty() && isHostTagCurrent(hostTag)) {
+                if (snap.hasResumeMetaFields || (beforeSeq == 0 && snap.type == "snapshot")) {
+                    putCachedResumeMeta(hostTag.hostId, resolvedCid, snap.resumeMeta())
+                }
+            }
+            return snap
         }
     }
 
@@ -1350,25 +1399,38 @@ class AgyApiClient(
         cwd: String,
         command: String = "",
         args: String = "",
+        fallbackCommand: String = "",
+        fallbackArgs: String = "",
+        saveAsDefault: Boolean = false,
+        clearDefault: Boolean = false,
         hostTag: HostTag
     ): ResumeConversationResult {
         val base = requireBaseUrl()
         val payload = JSONObject().apply {
             put("conversation_id", conversationId)
             put("cwd", cwd)
-            if (command.isNotBlank()) put("command", command)
-            if (args.isNotBlank()) put("args", args)
+            put("command", command)
+            put("args", args)
+            if (fallbackCommand.isNotBlank()) put("fallback_command", fallbackCommand)
+            if (fallbackArgs.isNotBlank()) put("fallback_args", fallbackArgs)
+            if (clearDefault) {
+                put("clear_default", true)
+            } else if (saveAsDefault) {
+                put("save_as_default", true)
+            }
         }
         val resp = postJson("$base/api/agy/resume", payload, hostTag)
-        val obj = JSONObject(resp)
-        return ResumeConversationResult(
-            wtPid = obj.optLong("wt_pid", 0),
-            conversationId = obj.optString("conversation_id", ""),
-            cwd = obj.optString("cwd", ""),
-            cwdFallback = obj.optBoolean("cwd_fallback", false),
-            origCwd = obj.optString("orig_cwd", ""),
-            reused = obj.optBoolean("reused", false)
-        )
+        val result = AgyJsonParser.parseResumeConversationResult(resp)
+        val resolvedCid = result.conversationId.trim().ifBlank { conversationId.trim() }
+        if (resolvedCid.isNotEmpty() && isHostTagCurrent(hostTag)) {
+            putCachedResumeMeta(hostTag.hostId, resolvedCid, result.resumeMeta())
+            val reqCanon = canonicalResumeMetaConvId(conversationId)
+            val resCanon = canonicalResumeMetaConvId(resolvedCid)
+            if (reqCanon.isNotEmpty() && reqCanon != resCanon) {
+                putCachedResumeMeta(hostTag.hostId, reqCanon, result.resumeMeta())
+            }
+        }
+        return result
     }
 
     fun bindConversation(wtPid: Long, conversationId: String, hostTag: HostTag) {

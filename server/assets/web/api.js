@@ -98,12 +98,47 @@ export function createNewChat({
 }
 export const createNewSession = createNewChat;
 
-export function resumeChat({ conversationId, cwd = '', command = '', args = '' }) {
+export function resumeChat({
+  conversationId,
+  cwd = '',
+  command = '',
+  args = '',
+  fallbackCommand,
+  fallbackArgs,
+  saveAsDefault,
+  clearDefault,
+  fallback_command,
+  fallback_args,
+  save_as_default,
+  clear_default
+} = {}) {
+  const body = {
+    conversation_id: conversationId,
+    cwd: cwd || '',
+    command: command || '',
+    args: args || ''
+  };
+  const hasFallbackCmd = fallbackCommand !== undefined || fallback_command !== undefined;
+  const hasFallbackArgs = fallbackArgs !== undefined || fallback_args !== undefined;
+  if (hasFallbackCmd) {
+    body.fallback_command = String(fallbackCommand ?? fallback_command ?? '');
+  }
+  if (hasFallbackArgs) {
+    body.fallback_args = String(fallbackArgs ?? fallback_args ?? '');
+  }
+  const shouldClear = Boolean(clearDefault || clear_default);
+  const shouldSave = Boolean(saveAsDefault || save_as_default);
+  if (shouldClear) {
+    body.clear_default = true;
+  } else if (shouldSave) {
+    body.save_as_default = true;
+  }
   return requestJson('/api/agy/resume', {
     method: 'POST',
-    body: JSON.stringify({ conversation_id: conversationId, cwd, command, args })
+    body: JSON.stringify(body)
   });
 }
+export const resumeConversation = resumeChat;
 
 export function closeSession(pid) {
   return requestJson('/api/sessions?pid=' + encodeURIComponent(String(pid)), { method: 'DELETE' });

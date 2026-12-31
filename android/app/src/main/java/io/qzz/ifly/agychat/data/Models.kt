@@ -175,6 +175,42 @@ data class AgyTaskSummary(
     val logBytes: Long = 0L
 )
 
+data class ResumeMetaView(
+    val resumeCwd: String = "",
+    val resumeCwdSource: String = "", // "manual"|"hook"|"transcript"|"api"|"tab"|""
+    val resumeCmd: String = "",
+    val resumeArgs: String = "",
+    val resumeArgsList: List<String> = emptyList(),
+    val resumeCmdSource: String = "", // "manual"|"api"|"env"|"proc_tree"|""
+    val resumeLocked: Boolean = false
+) {
+    fun hasAny(): Boolean =
+        resumeCwd.isNotBlank() ||
+            resumeCwdSource.isNotBlank() ||
+            resumeCmd.isNotBlank() ||
+            resumeArgs.isNotBlank() ||
+            resumeArgsList.isNotEmpty() ||
+            resumeCmdSource.isNotBlank() ||
+            resumeLocked
+
+    fun effectiveArgs(): String =
+        resumeArgs.trim().ifEmpty { resumeArgsList.joinToString(" ").trim() }
+
+    /**
+     * Unified 3-state badge mapping:
+     * - "locked": manual lock on CWD or launch command
+     * - "auto": auto-detected via hook / transcript / api / env / proc_tree / tab
+     * - "default": system/provider default (no recorded source)
+     */
+    fun badgeState(): String = when {
+        resumeLocked ||
+            resumeCwdSource.equals("manual", ignoreCase = true) ||
+            resumeCmdSource.equals("manual", ignoreCase = true) -> "locked"
+        resumeCwdSource.isNotBlank() || resumeCmdSource.isNotBlank() -> "auto"
+        else -> "default"
+    }
+}
+
 data class AgyTabSummary(
     val wtPid: Long,
     val agyPid: Long,
@@ -200,8 +236,25 @@ data class AgyTabSummary(
     val draftUpdatedAt: Long = 0L,
     val alias: String = "",
     val mentionLabel: String = "",
-    val role: SessionRoleSummary? = null
-)
+    val role: SessionRoleSummary? = null,
+    val resumeCwd: String = "",
+    val resumeCwdSource: String = "",
+    val resumeCmd: String = "",
+    val resumeArgs: String = "",
+    val resumeArgsList: List<String> = emptyList(),
+    val resumeCmdSource: String = "",
+    val resumeLocked: Boolean = false
+) {
+    fun resumeMeta(): ResumeMetaView = ResumeMetaView(
+        resumeCwd = resumeCwd,
+        resumeCwdSource = resumeCwdSource,
+        resumeCmd = resumeCmd,
+        resumeArgs = resumeArgs,
+        resumeArgsList = resumeArgsList,
+        resumeCmdSource = resumeCmdSource,
+        resumeLocked = resumeLocked
+    )
+}
 
 data class AgyConversationSummary(
     val conversationId: String,
@@ -221,8 +274,25 @@ data class AgyConversationSummary(
     val draftText: String = "",
     val draftUpdatedAt: Long = 0L,
     val alias: String = "",
-    val role: SessionRoleSummary? = null
-)
+    val role: SessionRoleSummary? = null,
+    val resumeCwd: String = "",
+    val resumeCwdSource: String = "",
+    val resumeCmd: String = "",
+    val resumeArgs: String = "",
+    val resumeArgsList: List<String> = emptyList(),
+    val resumeCmdSource: String = "",
+    val resumeLocked: Boolean = false
+) {
+    fun resumeMeta(): ResumeMetaView = ResumeMetaView(
+        resumeCwd = resumeCwd,
+        resumeCwdSource = resumeCwdSource,
+        resumeCmd = resumeCmd,
+        resumeArgs = resumeArgs,
+        resumeArgsList = resumeArgsList,
+        resumeCmdSource = resumeCmdSource,
+        resumeLocked = resumeLocked
+    )
+}
 
 data class ResumeConversationResult(
     val wtPid: Long,
@@ -230,8 +300,25 @@ data class ResumeConversationResult(
     val cwd: String = "",
     val cwdFallback: Boolean = false,
     val origCwd: String = "",
-    val reused: Boolean = false
-)
+    val reused: Boolean = false,
+    val resumeCwd: String = "",
+    val resumeCwdSource: String = "",
+    val resumeCmd: String = "",
+    val resumeArgs: String = "",
+    val resumeArgsList: List<String> = emptyList(),
+    val resumeCmdSource: String = "",
+    val resumeLocked: Boolean = false
+) {
+    fun resumeMeta(): ResumeMetaView = ResumeMetaView(
+        resumeCwd = resumeCwd,
+        resumeCwdSource = resumeCwdSource,
+        resumeCmd = resumeCmd,
+        resumeArgs = resumeArgs,
+        resumeArgsList = resumeArgsList,
+        resumeCmdSource = resumeCmdSource,
+        resumeLocked = resumeLocked
+    )
+}
 
 data class AutoRetryConfig(
     val enabled: Boolean = true,
@@ -675,10 +762,90 @@ data class ChatSnapshot(
     val hasRoleField: Boolean = false,
     val role: SessionRoleSummary? = null,
     val hasTeamField: Boolean = false,
-    val team: SessionTeamInfo? = null
-)
+    val team: SessionTeamInfo? = null,
+    val hasResumeMetaFields: Boolean = false,
+    val resumeCwd: String = "",
+    val resumeCwdSource: String = "",
+    val resumeCmd: String = "",
+    val resumeArgs: String = "",
+    val resumeArgsList: List<String> = emptyList(),
+    val resumeCmdSource: String = "",
+    val resumeLocked: Boolean = false
+) {
+    fun resumeMeta(): ResumeMetaView = ResumeMetaView(
+        resumeCwd = resumeCwd,
+        resumeCwdSource = resumeCwdSource,
+        resumeCmd = resumeCmd,
+        resumeArgs = resumeArgs,
+        resumeArgsList = resumeArgsList,
+        resumeCmdSource = resumeCmdSource,
+        resumeLocked = resumeLocked
+    )
+}
 
 object AgyJsonParser {
+    fun hasResumeMetaKeys(o: JSONObject?): Boolean {
+        if (o == null) return false
+        return o.has("resume_cwd") ||
+            o.has("resume_cwd_source") ||
+            o.has("resume_cmd") ||
+            o.has("resume_args") ||
+            o.has("resume_args_list") ||
+            o.has("resume_cmd_source") ||
+            o.has("resume_locked")
+    }
+
+    fun parseResumeMeta(o: JSONObject?): ResumeMetaView {
+        if (o == null) return ResumeMetaView()
+        val argsArr = o.optJSONArray("resume_args_list")
+        val argsList = if (argsArr != null && argsArr.length() > 0) {
+            ArrayList<String>(argsArr.length()).apply {
+                for (i in 0 until argsArr.length()) {
+                    val item = argsArr.optString(i, "").trim()
+                    if (item.isNotEmpty()) add(item)
+                }
+            }
+        } else {
+            emptyList()
+        }
+        val rawArgs = o.optString("resume_args", "").trim()
+        val cwdSource = o.optString("resume_cwd_source", "").trim()
+        val cmdSource = o.optString("resume_cmd_source", "").trim()
+        val locked = o.optBoolean("resume_locked", false) ||
+            cwdSource.equals("manual", ignoreCase = true) ||
+            cmdSource.equals("manual", ignoreCase = true)
+        return ResumeMetaView(
+            resumeCwd = o.optString("resume_cwd", "").trim(),
+            resumeCwdSource = cwdSource,
+            resumeCmd = o.optString("resume_cmd", "").trim(),
+            resumeArgs = rawArgs.ifEmpty { argsList.joinToString(" ").trim() },
+            resumeArgsList = argsList,
+            resumeCmdSource = cmdSource,
+            resumeLocked = locked
+        )
+    }
+
+    fun parseResumeConversationResult(raw: String): ResumeConversationResult {
+        val obj = JSONObject(raw)
+        val metaObj = if (hasResumeMetaKeys(obj)) obj else obj.optJSONObject("meta")
+        val meta = parseResumeMeta(metaObj)
+        return ResumeConversationResult(
+            wtPid = obj.optLong("wt_pid", 0),
+            conversationId = obj.optString("conversation_id", ""),
+            cwd = obj.optString("cwd", ""),
+            cwdFallback = obj.optBoolean("cwd_fallback", false),
+            origCwd = obj.optString("orig_cwd", ""),
+            reused = obj.optBoolean("reused", false),
+            resumeCwd = meta.resumeCwd,
+            resumeCwdSource = meta.resumeCwdSource,
+            resumeCmd = meta.resumeCmd,
+            resumeArgs = meta.resumeArgs,
+            resumeArgsList = meta.resumeArgsList,
+            resumeCmdSource = meta.resumeCmdSource,
+            resumeLocked = meta.resumeLocked
+        )
+    }
+
     fun parseConversations(raw: String): ConversationsPayload {
         val root = JSONObject(raw)
         val tabs = mutableListOf<AgyTabSummary>()
@@ -687,6 +854,7 @@ object AgyJsonParser {
             val o = tArr.getJSONObject(i)
             val teamObj = o.optJSONObject("team")
             val teamInfo = teamObj?.let { parseSessionTeam(it) }
+            val rMeta = parseResumeMeta(o)
             tabs.add(
                 AgyTabSummary(
                     wtPid = o.optLong("wt_pid", 0),
@@ -713,7 +881,14 @@ object AgyJsonParser {
                     draftUpdatedAt = o.optLong("draft_updated_at", 0L),
                     alias = o.optString("alias", "").trim(),
                     mentionLabel = o.optString("mention_label", "").trim(),
-                    role = parseSessionRoleSummary(o.optJSONObject("role"))
+                    role = parseSessionRoleSummary(o.optJSONObject("role")),
+                    resumeCwd = rMeta.resumeCwd,
+                    resumeCwdSource = rMeta.resumeCwdSource,
+                    resumeCmd = rMeta.resumeCmd,
+                    resumeArgs = rMeta.resumeArgs,
+                    resumeArgsList = rMeta.resumeArgsList,
+                    resumeCmdSource = rMeta.resumeCmdSource,
+                    resumeLocked = rMeta.resumeLocked
                 )
             )
         }
@@ -721,6 +896,7 @@ object AgyJsonParser {
         val cArr = root.optJSONArray("conversations") ?: JSONArray()
         for (i in 0 until cArr.length()) {
             val o = cArr.getJSONObject(i)
+            val rMeta = parseResumeMeta(o)
             convs.add(
                 AgyConversationSummary(
                     conversationId = o.optString("conversation_id", ""),
@@ -740,7 +916,14 @@ object AgyJsonParser {
                     draftText = o.optString("draft_text", ""),
                     draftUpdatedAt = o.optLong("draft_updated_at", 0L),
                     alias = o.optString("alias", "").trim(),
-                    role = parseSessionRoleSummary(o.optJSONObject("role"))
+                    role = parseSessionRoleSummary(o.optJSONObject("role")),
+                    resumeCwd = rMeta.resumeCwd,
+                    resumeCwdSource = rMeta.resumeCwdSource,
+                    resumeCmd = rMeta.resumeCmd,
+                    resumeArgs = rMeta.resumeArgs,
+                    resumeArgsList = rMeta.resumeArgsList,
+                    resumeCmdSource = rMeta.resumeCmdSource,
+                    resumeLocked = rMeta.resumeLocked
                 )
             )
         }
@@ -1200,6 +1383,13 @@ object AgyJsonParser {
         val parsedRole = if (hasRoleField && !root.isNull("role")) parseSessionRoleSummary(root.optJSONObject("role")) else null
         val hasTeamField = root.has("team")
         val parsedTeam = if (hasTeamField && !root.isNull("team")) root.optJSONObject("team")?.let { parseSessionTeam(it) } else null
+        val resumeMetaObj = when {
+            hasResumeMetaKeys(root) -> root
+            hasResumeMetaKeys(root.optJSONObject("meta")) -> root.optJSONObject("meta")
+            else -> null
+        }
+        val hasResumeMetaFields = resumeMetaObj != null
+        val parsedResumeMeta = parseResumeMeta(resumeMetaObj)
 
         return ChatSnapshot(
             type = root.optString("type", "snapshot"),
@@ -1233,7 +1423,15 @@ object AgyJsonParser {
             hasRoleField = hasRoleField,
             role = parsedRole,
             hasTeamField = hasTeamField,
-            team = parsedTeam
+            team = parsedTeam,
+            hasResumeMetaFields = hasResumeMetaFields,
+            resumeCwd = parsedResumeMeta.resumeCwd,
+            resumeCwdSource = parsedResumeMeta.resumeCwdSource,
+            resumeCmd = parsedResumeMeta.resumeCmd,
+            resumeArgs = parsedResumeMeta.resumeArgs,
+            resumeArgsList = parsedResumeMeta.resumeArgsList,
+            resumeCmdSource = parsedResumeMeta.resumeCmdSource,
+            resumeLocked = parsedResumeMeta.resumeLocked
         )
     }
 

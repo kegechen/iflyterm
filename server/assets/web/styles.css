@@ -5504,3 +5504,449 @@ span.alias-pill:active { transform: none; }
   .conv-pills .alias-pill-text { max-width: 96px; }
   .role-badge-color-row { gap: 8px; }
 }
+
+/* =========================================================================
+   Module A: Session Resume Bar (#barResume) & Custom Resume Modal
+   ========================================================================= */
+.mode-bar.resume-bar {
+  align-items: center;
+  padding: 10px 14px;
+  gap: 10px 14px;
+  border-radius: 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-sm);
+}
+
+.resume-bar-info {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.resume-bar-row-cmd,
+.resume-bar-row-cwd {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+
+.resume-source-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.resume-source-badge.is-locked {
+  background: rgba(37, 99, 235, 0.10);
+  border-color: rgba(37, 99, 235, 0.30);
+  color: var(--accent-blue-text);
+}
+
+.resume-source-badge.is-auto {
+  background: rgba(22, 163, 74, 0.10);
+  border-color: rgba(22, 163, 74, 0.30);
+  color: var(--status-green-text);
+}
+
+.resume-source-badge.is-default {
+  background: var(--bg-badge);
+  border-color: var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+[data-theme="dark"] .resume-source-badge.is-locked {
+  background: rgba(59, 130, 246, 0.18);
+  border-color: rgba(96, 165, 250, 0.38);
+  color: var(--accent-blue-text);
+}
+
+[data-theme="dark"] .resume-source-badge.is-auto {
+  background: rgba(34, 197, 94, 0.16);
+  border-color: rgba(74, 222, 128, 0.35);
+  color: var(--status-green-text);
+}
+
+.resume-lock-svg {
+  flex-shrink: 0;
+}
+
+.resume-auto-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--status-green);
+  flex-shrink: 0;
+}
+
+.resume-cmd-pill {
+  display: inline-block;
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--bg-card-tool);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.resume-warn-pill {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(217, 119, 6, 0.11);
+  border: 1px solid rgba(217, 119, 6, 0.32);
+  color: #92400E;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+[data-theme="dark"] .resume-warn-pill {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(251, 191, 36, 0.35);
+  color: var(--status-amber-text);
+}
+
+.resume-dir-svg {
+  flex-shrink: 0;
+  color: var(--status-amber);
+}
+
+.resume-cwd-text {
+  min-width: 0;
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 12px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.resume-cwd-text.is-placeholder {
+  font-family: inherit;
+  color: var(--text-muted);
+}
+
+.resume-astudio-hint {
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+/* Custom Resume Modal */
+.modal-card.resume-modal-card {
+  max-width: 580px;
+  border-radius: 16px;
+}
+
+.modal-head-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.modal-head-sub {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+.resume-summary-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: var(--bg-card-tool);
+  border: 1px solid var(--border-subtle);
+}
+
+.resume-summary-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 220px;
+  flex-wrap: wrap;
+}
+
+.resume-summary-desc {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.btn-reset-default {
+  flex-shrink: 0;
+  padding: 5px 11px;
+  border-radius: 8px;
+  border: 1px solid rgba(37, 99, 235, 0.30);
+  background: rgba(37, 99, 235, 0.08);
+  color: var(--accent-blue-text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.btn-reset-default:hover:not(:disabled) {
+  background: rgba(37, 99, 235, 0.15);
+  border-color: var(--accent-blue-text);
+}
+
+.btn-reset-default:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 2px;
+}
+
+.btn-reset-default:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+[data-theme="dark"] .btn-reset-default {
+  border-color: rgba(96, 165, 250, 0.38);
+  background: rgba(59, 130, 246, 0.16);
+}
+
+[data-theme="dark"] .btn-reset-default:hover:not(:disabled) {
+  background: rgba(59, 130, 246, 0.24);
+}
+
+.resume-preset-chip .resume-chip-check {
+  display: none;
+  font-size: 11px;
+  font-weight: 700;
+  margin-left: 2px;
+}
+
+.resume-preset-chip.active .resume-chip-check {
+  display: inline;
+}
+
+.resume-recent-chip {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 11.5px;
+}
+
+.resume-cmd-fields {
+  display: flex;
+  gap: 8px;
+}
+
+.resume-cmd-col {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.resume-args-col {
+  flex: 1.45 1 0;
+  min-width: 0;
+}
+
+.field-input.mono-input {
+  font-family: "Cascadia Mono", Consolas, monospace;
+}
+
+.chip-btn.orig-dir-chip.active {
+  background: var(--accent-blue);
+  border-color: var(--accent-blue);
+  color: #FFFFFF;
+}
+
+.resume-lock-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-card-tool);
+  border: 1px solid var(--border-subtle);
+  cursor: pointer;
+  user-select: none;
+}
+
+.resume-lock-card:hover:not(.is-disabled) {
+  border-color: var(--accent-blue-text);
+}
+
+.resume-lock-card.is-disabled {
+  opacity: 0.58;
+  cursor: not-allowed;
+}
+
+.resume-lock-card input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  margin: 2px 0 0;
+  accent-color: var(--accent-blue);
+  flex-shrink: 0;
+  cursor: inherit;
+}
+
+.resume-lock-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.resume-lock-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.resume-lock-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.resume-risk-note {
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: rgba(217, 119, 6, 0.10);
+  border: 1px solid rgba(217, 119, 6, 0.30);
+  color: #92400E;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+[data-theme="dark"] .resume-risk-note {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(251, 191, 36, 0.32);
+  color: var(--status-amber-text);
+}
+
+.resume-cmd-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.resume-preview-head {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.resume-preview-cmd {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-code-block);
+}
+
+.modal-foot.resume-modal-foot {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+
+.resume-foot-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.resume-draft-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: rgba(217, 119, 6, 0.11);
+  border: 1px solid rgba(217, 119, 6, 0.32);
+  color: #92400E;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+[data-theme="dark"] .resume-draft-pill {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(251, 191, 36, 0.35);
+  color: var(--status-amber-text);
+}
+
+@media (max-width: 767px) {
+  .mode-bar.resume-bar {
+    flex-direction: column;
+    align-items: stretch;
+    padding: 10px 12px;
+    gap: 8px;
+  }
+  .resume-bar-info {
+    flex: 0 0 auto;
+  }
+  .resume-bar-row-cmd,
+  .resume-bar-row-cwd {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+  .mode-bar.resume-bar .mode-bar-actions {
+    width: 100%;
+    display: flex;
+    gap: 8px;
+  }
+  .mode-bar.resume-bar #btnResumeCustom {
+    flex: 1 1 0;
+    min-height: 44px;
+  }
+  .mode-bar.resume-bar #btnResumeNow {
+    flex: 1.4 1 0;
+    min-height: 44px;
+  }
+  .resume-cmd-fields {
+    flex-direction: column;
+    gap: 10px;
+  }
+  .resume-summary-bar {
+    padding: 8px 10px;
+  }
+  .btn-reset-default {
+    min-height: 44px;
+  }
+  .modal-foot.resume-modal-foot {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .resume-foot-actions {
+    margin-left: 0;
+    width: 100%;
+  }
+  .resume-foot-actions > button {
+    flex: 1 1 0;
+    min-height: 44px;
+  }
+}
