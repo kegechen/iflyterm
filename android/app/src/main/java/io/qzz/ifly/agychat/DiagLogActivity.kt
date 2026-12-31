@@ -12,6 +12,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.google.android.material.bottomsheet.BottomSheetDialog
 import io.qzz.ifly.agychat.data.DiagLogStore
 import io.qzz.ifly.agychat.databinding.ActivityDiagLogBinding
 import kotlinx.coroutines.CoroutineScope
@@ -29,6 +30,7 @@ class DiagLogActivity : AppCompatActivity() {
     private lateinit var binding: ActivityDiagLogBinding
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var currentReport: String = ""
+    private var activeConfirmSheet: BottomSheetDialog? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -62,11 +64,7 @@ class DiagLogActivity : AppCompatActivity() {
 
         binding.btnDiagBack.setOnClickListener { finish() }
         binding.btnDiagRefresh.setOnClickListener { refreshReport() }
-        binding.btnDiagClear.setOnClickListener {
-            DiagLogStore.clear()
-            refreshReport()
-            Toast.makeText(this, "已清空日志", Toast.LENGTH_SHORT).show()
-        }
+        binding.btnDiagClear.setOnClickListener { confirmClearLogs() }
         binding.btnDiagMore.setOnClickListener {
             GlobalMoreSheetHelper.show(
                 context = this,
@@ -83,9 +81,7 @@ class DiagLogActivity : AppCompatActivity() {
                                 title = "清空日志",
                                 isDangerous = true
                             ) {
-                                DiagLogStore.clear()
-                                refreshReport()
-                                Toast.makeText(this, "已清空日志", Toast.LENGTH_SHORT).show()
+                                confirmClearLogs()
                             }
                         )
                     )
@@ -106,7 +102,32 @@ class DiagLogActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        runCatching { activeConfirmSheet?.dismiss() }
+        activeConfirmSheet = null
         scope.cancel()
+    }
+
+    private fun confirmClearLogs() {
+        if (isFinishing || isDestroyed) return
+        runCatching { activeConfirmSheet?.dismiss() }
+        activeConfirmSheet = ThemeHelper.showConfirmSheet(
+            context = this,
+            title = "清空诊断日志？",
+            message = "将清除当前设备上已采集的所有本地连接诊断记录，清空后无法恢复。",
+            positiveText = "确认清空",
+            negativeText = "取消",
+            isDangerous = true,
+            onPositive = {
+                activeConfirmSheet = null
+                if (!isFinishing && !isDestroyed) {
+                    DiagLogStore.clear()
+                    refreshReport()
+                    Toast.makeText(this, "已清空日志", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onNegative = { activeConfirmSheet = null },
+            onCancel = { activeConfirmSheet = null }
+        )
     }
 
     private fun refreshReport() {

@@ -715,7 +715,7 @@ object SlashCompletionHelper {
         for (row in rows) {
             val item = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
-                setBackgroundResource(R.drawable.bg_option_normal)
+                setBackgroundResource(R.drawable.bg_option_normal_ripple)
                 setPadding((10 * dp).toInt(), (7 * dp).toInt(), (10 * dp).toInt(), (7 * dp).toInt())
                 isClickable = true
                 isFocusable = true
@@ -852,7 +852,7 @@ object SlashCompletionHelper {
                 for (cmd in items) {
                     val row = LinearLayout(activity).apply {
                         orientation = LinearLayout.VERTICAL
-                        setBackgroundResource(R.drawable.bg_option_normal)
+                        setBackgroundResource(R.drawable.bg_option_normal_ripple)
                         setPadding((12 * dp).toInt(), (9 * dp).toInt(), (12 * dp).toInt(), (9 * dp).toInt())
                         isClickable = true
                         isFocusable = true

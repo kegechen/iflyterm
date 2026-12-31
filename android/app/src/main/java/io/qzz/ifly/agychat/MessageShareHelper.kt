@@ -482,7 +482,7 @@ object MessageShareHelper {
         root.addView(chipScroll)
 
         fun styleChip(tv: TextView, selected: Boolean) {
-            tv.setBackgroundResource(if (selected) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
+            tv.setBackgroundResource(if (selected) R.drawable.bg_option_selected_ripple else R.drawable.bg_option_normal_ripple)
             tv.setTextColor(
                 ContextCompat.getColor(
                     activity,
@@ -2663,7 +2663,7 @@ object MessageShareHelper {
             val mutedColor = ContextCompat.getColor(activity, R.color.text_muted)
             for ((blk, card, tvCheck) in rowViews) {
                 val checked = blk.id in selectedIds
-                card.setBackgroundResource(if (checked) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
+                card.setBackgroundResource(if (checked) R.drawable.bg_option_selected_ripple else R.drawable.bg_option_normal_ripple)
                 tvCheck.text = if (checked) "✓" else "○"
                 tvCheck.setTextColor(if (checked) accentColor else mutedColor)
             }
@@ -2765,11 +2765,11 @@ object MessageShareHelper {
         }
 
         fun updateModeUi() {
-            val accent = ContextCompat.getColor(activity, R.color.accent_blue)
+            val accent = ContextCompat.getColor(activity, R.color.accent_blue_text)
             val secondary = ContextCompat.getColor(activity, R.color.text_secondary)
-            tabBlocks.setBackgroundResource(if (!isEditTextMode) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
+            tabBlocks.setBackgroundResource(if (!isEditTextMode) R.drawable.bg_option_selected_ripple else R.drawable.bg_option_normal_ripple)
             tabBlocks.setTextColor(if (!isEditTextMode) accent else secondary)
-            tabEditor.setBackgroundResource(if (isEditTextMode) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
+            tabEditor.setBackgroundResource(if (isEditTextMode) R.drawable.bg_option_selected_ripple else R.drawable.bg_option_normal_ripple)
             tabEditor.setTextColor(if (isEditTextMode) accent else secondary)
             blocksPanel.visibility = if (!isEditTextMode) View.VISIBLE else View.GONE
             editorPanel.visibility = if (isEditTextMode) View.VISIBLE else View.GONE

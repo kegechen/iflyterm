@@ -781,21 +781,45 @@ object BtwSheetHelper {
         }
 
         // Wire controls
+        var activeConfirmDialog: BottomSheetDialog? = null
+        fun dismissConfirmDialog() {
+            val dlg = activeConfirmDialog
+            activeConfirmDialog = null
+            if (dlg != null && dlg.isShowing) {
+                runCatching { dlg.dismiss() }
+            }
+        }
         btnClose.setOnClickListener {
             hideIme()
             dialog.dismiss()
         }
         btnClear.setOnClickListener {
-            stopActiveStream(fromUserStop = false)
-            synchronized(cacheLock) {
-                cache.messages.clear()
-                cache.mode = ""
-                cache.engine = ""
-                cache.fallbackReason = ""
-            }
-            updateModeHeaderUi()
-            syncListFull(scrollBottom = false)
-            Toast.makeText(activity, "已清空旁路问答记录", Toast.LENGTH_SHORT).show()
+            if (!isContextStillValid()) return@setOnClickListener
+            dismissConfirmDialog()
+            activeConfirmDialog = ThemeHelper.showConfirmSheet(
+                context = activity,
+                title = "清空旁路问答记录？",
+                message = "将清除当前会话的旁路问答上下文；如果正在生成回复也会立即停止。",
+                positiveText = "确认清空",
+                negativeText = "取消",
+                isDangerous = true,
+                onPositive = {
+                    activeConfirmDialog = null
+                    if (!isContextStillValid()) return@showConfirmSheet
+                    stopActiveStream(fromUserStop = false)
+                    synchronized(cacheLock) {
+                        cache.messages.clear()
+                        cache.mode = ""
+                        cache.engine = ""
+                        cache.fallbackReason = ""
+                    }
+                    updateModeHeaderUi()
+                    syncListFull(scrollBottom = false)
+                    Toast.makeText(activity, "已清空旁路问答记录", Toast.LENGTH_SHORT).show()
+                },
+                onNegative = { activeConfirmDialog = null },
+                onCancel = { activeConfirmDialog = null }
+            )
         }
         btnSendOrStop.setOnClickListener {
             if (activeCallRef.get() != null) {
@@ -883,6 +907,7 @@ object BtwSheetHelper {
 
         cleanup = {
             if (sheetAlive.compareAndSet(true, false)) {
+                dismissConfirmDialog()
                 cancelPendingRender()
                 activeStreamGen++
                 val call = activeCallRef.getAndSet(null)

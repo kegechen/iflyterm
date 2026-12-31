@@ -331,10 +331,6 @@ object SessionRoleSheetHelper {
         badgeLabelRow.addView(tvBadgeCounter)
         body.addView(badgeLabelRow)
 
-        val badgeAndColorRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
         val etBadge = ThemeHelper.createStyledEditText(
             activity,
             "最多 $MAX_BADGE_LEN 字，如：话事人",
@@ -342,21 +338,45 @@ object SessionRoleSheetHelper {
         ).apply {
             filters = arrayOf(InputFilter.LengthFilter(MAX_BADGE_LEN))
         }
+        body.addView(
+            etBadge,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
+        val colorRowWrap = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((2 * dp).toInt(), (8 * dp).toInt(), 0, 0)
+        }
+        colorRowWrap.addView(
+            TextView(activity).apply {
+                text = "徽标颜色"
+                textSize = 12f
+                setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = (2 * dp).toInt()
+            }
+        )
         val colorRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        badgeAndColorRow.addView(
-            etBadge,
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = (10 * dp).toInt()
-            }
+        val colorScroll = android.widget.HorizontalScrollView(activity).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            addView(
+                colorRow,
+                FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            )
+        }
+        colorRowWrap.addView(
+            colorScroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
-        badgeAndColorRow.addView(
-            colorRow,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        body.addView(
+            colorRowWrap,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
-        body.addView(badgeAndColorRow)
 
         // Editable base prompt section (always visible for both built-in presets and custom roles)
         val promptSection = LinearLayout(activity).apply {
@@ -632,19 +652,22 @@ object SessionRoleSheetHelper {
 
         fun renderColorSwatches() {
             colorRow.removeAllViews()
-            val dotSize = (24 * dp).toInt()
-            val innerSize = (18 * dp).toInt()
+            val touchSize = (48 * dp).toInt()
+            val ringSize = (26 * dp).toInt()
+            val innerSize = (20 * dp).toInt()
             val night = ThemeHelper.isNightMode(activity)
-            colors.forEachIndexed { idx, colorKey ->
+            val rippleAttr = android.util.TypedValue()
+            val hasRipple = activity.theme.resolveAttribute(
+                android.R.attr.selectableItemBackgroundBorderless,
+                rippleAttr,
+                true
+            )
+            colors.forEach { colorKey ->
                 val selected = colorKey.equals(selectedColor, ignoreCase = true)
                 val swatchColor = UiFormatHelper.roleSwatchColor(colorKey)
-                val ring = FrameLayout(activity).apply {
-                    background = GradientDrawable().apply {
-                        shape = GradientDrawable.OVAL
-                        setColor(Color.TRANSPARENT)
-                        if (selected) {
-                            setStroke((2f * dp).toInt().coerceAtLeast(2), swatchColor)
-                        }
+                val touchTarget = FrameLayout(activity).apply {
+                    if (hasRipple) {
+                        setBackgroundResource(rippleAttr.resourceId)
                     }
                     contentDescription = "颜色 $colorKey"
                     isClickable = true
@@ -655,6 +678,15 @@ object SessionRoleSheetHelper {
                         selectedColor = colorKey
                         renderColorSwatches()
                         updatePreviewBadge()
+                    }
+                }
+                val ring = FrameLayout(activity).apply {
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(Color.TRANSPARENT)
+                        if (selected) {
+                            setStroke((2f * dp).toInt().coerceAtLeast(2), swatchColor)
+                        }
                     }
                 }
                 val dot = TextView(activity).apply {
@@ -668,7 +700,7 @@ object SessionRoleSheetHelper {
                     }
                     gravity = Gravity.CENTER
                     text = if (selected) "✓" else ""
-                    textSize = 10f
+                    textSize = 10.5f
                     setTypeface(null, Typeface.BOLD)
                     setTextColor(Color.WHITE)
                     includeFontPadding = false
@@ -677,11 +709,13 @@ object SessionRoleSheetHelper {
                     dot,
                     FrameLayout.LayoutParams(innerSize, innerSize, Gravity.CENTER)
                 )
-                colorRow.addView(
+                touchTarget.addView(
                     ring,
-                    LinearLayout.LayoutParams(dotSize, dotSize).apply {
-                        if (idx > 0) marginStart = (6 * dp).toInt()
-                    }
+                    FrameLayout.LayoutParams(ringSize, ringSize, Gravity.CENTER)
+                )
+                colorRow.addView(
+                    touchTarget,
+                    LinearLayout.LayoutParams(touchSize, touchSize)
                 )
             }
         }
@@ -758,7 +792,7 @@ object SessionRoleSheetHelper {
                             }
                             setTextColor(accent)
                         } else {
-                            setBackgroundResource(R.drawable.bg_option_normal)
+                            setBackgroundResource(R.drawable.bg_option_normal_ripple)
                             setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
                         }
                         setOnClickListener {

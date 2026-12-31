@@ -326,7 +326,7 @@ object GlobalMoreSheetHelper {
             val mutedColor = ContextCompat.getColor(context, R.color.text_muted)
             for (r in rows) {
                 val selected = r.value == activeMode
-                r.card.setBackgroundResource(if (selected) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
+                r.card.setBackgroundResource(if (selected) R.drawable.bg_option_selected_ripple else R.drawable.bg_option_normal_ripple)
                 r.tvTitle.setTextColor(if (selected) accentColor else primaryColor)
                 r.tvTitle.setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
                 r.tvCheck.visibility = if (selected) View.VISIBLE else View.GONE
@@ -562,7 +562,7 @@ object GlobalMoreSheetHelper {
         fun applyChipSelection(chips: List<Pair<TextView, Int>>, selectedVal: Int, interactive: Boolean) {
             for ((tv, v) in chips) {
                 val sel = v == selectedVal
-                tv.setBackgroundResource(if (sel) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
+                tv.setBackgroundResource(if (sel) R.drawable.bg_option_selected_ripple else R.drawable.bg_option_normal_ripple)
                 tv.setTextColor(
                     ContextCompat.getColor(
                         context,

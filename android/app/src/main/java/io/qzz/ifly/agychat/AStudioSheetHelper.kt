@@ -16,7 +16,6 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
-import androidx.core.widget.NestedScrollView
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import com.google.android.material.bottomsheet.BottomSheetDialog
@@ -81,12 +80,13 @@ object AStudioSheetHelper {
             orientation = LinearLayout.VERTICAL
             setPadding(0, (6 * dp).toInt(), 0, (4 * dp).toInt())
         }
-        val scroll = NestedScrollView(activity).apply {
+        val maxScrollH = (activity.resources.displayMetrics.heightPixels * 0.62f).toInt()
+        val scroll = MaxHeightScrollView(activity, maxScrollH).apply {
             isVerticalScrollBarEnabled = false
             isNestedScrollingEnabled = true
             addView(contentBox)
         }
-        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         val footer = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -535,7 +535,7 @@ object AStudioSheetHelper {
                                 if (active) R.color.accent_blue_text else R.color.text_primary
                             )
                         )
-                        setBackgroundResource(if (active) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
+                        setBackgroundResource(if (active) R.drawable.bg_option_selected_ripple else R.drawable.bg_option_normal_ripple)
                         setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
                         isClickable = true
                         isFocusable = true
@@ -787,12 +787,13 @@ object AStudioSheetHelper {
             orientation = LinearLayout.VERTICAL
             setPadding(0, (6 * dp).toInt(), 0, (4 * dp).toInt())
         }
-        val scroll = NestedScrollView(activity).apply {
+        val maxScrollH = (activity.resources.displayMetrics.heightPixels * 0.62f).toInt()
+        val scroll = MaxHeightScrollView(activity, maxScrollH).apply {
             isVerticalScrollBarEnabled = false
             isNestedScrollingEnabled = true
             addView(contentBox)
         }
-        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         val actions = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -881,7 +882,7 @@ object AStudioSheetHelper {
                             text = ef
                             textSize = 12.5f
                             setPadding((12 * dp).toInt(), (7 * dp).toInt(), (12 * dp).toInt(), (7 * dp).toInt())
-                            setBackgroundResource(if (active) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
+                            setBackgroundResource(if (active) R.drawable.bg_option_selected_ripple else R.drawable.bg_option_normal_ripple)
                             setTextColor(
                                 ContextCompat.getColor(
                                     activity,
@@ -911,7 +912,7 @@ object AStudioSheetHelper {
                             text = "${if (active) "✓ " else ""}${m.name.ifBlank { m.modelId }}$grp"
                             textSize = 13f
                             setPadding((12 * dp).toInt(), (9 * dp).toInt(), (12 * dp).toInt(), (9 * dp).toInt())
-                            setBackgroundResource(if (active) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
+                            setBackgroundResource(if (active) R.drawable.bg_option_selected_ripple else R.drawable.bg_option_normal_ripple)
                             setTextColor(
                                 ContextCompat.getColor(
                                     activity,
@@ -960,7 +961,7 @@ object AStudioSheetHelper {
                             text = label
                             textSize = 12.5f
                             setPadding((12 * dp).toInt(), (7 * dp).toInt(), (12 * dp).toInt(), (7 * dp).toInt())
-                            setBackgroundResource(if (active) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
+                            setBackgroundResource(if (active) R.drawable.bg_option_selected_ripple else R.drawable.bg_option_normal_ripple)
                             setTextColor(
                                 ContextCompat.getColor(
                                     activity,

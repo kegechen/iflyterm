@@ -420,6 +420,8 @@ class MainActivity : AppCompatActivity() {
             val bars = insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
             )
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            val bottomInset = maxOf(bars.bottom, ime.bottom)
             binding.appBarMain.setPadding(
                 binding.appBarMain.paddingLeft,
                 baseTop + bars.top,
@@ -430,13 +432,13 @@ class MainActivity : AppCompatActivity() {
                 binding.rvConversations.paddingLeft,
                 binding.rvConversations.paddingTop,
                 binding.rvConversations.paddingRight,
-                baseListBottom + bars.bottom
+                baseListBottom + bottomInset
             )
             binding.layoutEmptyState.setPadding(
                 binding.layoutEmptyState.paddingLeft,
                 binding.layoutEmptyState.paddingTop,
                 binding.layoutEmptyState.paddingRight,
-                baseEmptyBottom + bars.bottom
+                baseEmptyBottom + bottomInset
             )
             insets
         }
@@ -4129,7 +4131,7 @@ class MainActivity : AppCompatActivity() {
                 val card = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setBackgroundResource(if (isCurrent) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
+                    setBackgroundResource(if (isCurrent) R.drawable.bg_option_selected_ripple else R.drawable.bg_option_normal_ripple)
                     setPadding((12 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt())
                     isClickable = true
                     isFocusable = true
@@ -4914,7 +4916,7 @@ class MainActivity : AppCompatActivity() {
                                         text = lbl
                                         textSize = 12f
                                         setPadding((11 * dp).toInt(), (6 * dp).toInt(), (11 * dp).toInt(), (6 * dp).toInt())
-                                        setBackgroundResource(if (act) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
+                                        setBackgroundResource(if (act) R.drawable.bg_option_selected_ripple else R.drawable.bg_option_normal_ripple)
                                         setTextColor(
                                             ContextCompat.getColor(
                                                 this@MainActivity,
@@ -5102,7 +5104,7 @@ class MainActivity : AppCompatActivity() {
             for ((tv, cmdVal) in chipViews) {
                 val selected = cur.equals(cmdVal, ignoreCase = true)
                 tv.isEnabled = !isCreatingAStudio
-                tv.setBackgroundResource(if (selected) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
+                tv.setBackgroundResource(if (selected) R.drawable.bg_option_selected_ripple else R.drawable.bg_option_normal_ripple)
                 tv.setTextColor(
                     ContextCompat.getColor(
                         this,
@@ -5532,14 +5534,44 @@ class MainActivity : AppCompatActivity() {
             initialPage = initialModeIdx,
             uniformHeight = false
         )
+        val tvFormError = TextView(this).apply {
+            textSize = 12f
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.status_red_text))
+            setPadding((2 * dp).toInt(), (8 * dp).toInt(), (2 * dp).toInt(), 0)
+            visibility = View.GONE
+        }
+        fun showFormError(msg: String, focusTarget: android.widget.EditText? = null) {
+            tvFormError.text = msg
+            tvFormError.visibility = View.VISIBLE
+            focusTarget?.requestFocus()
+        }
+        fun clearFormError() {
+            if (tvFormError.visibility != View.GONE) {
+                tvFormError.text = ""
+                tvFormError.visibility = View.GONE
+            }
+        }
+        val clearErrorWatcher = object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                clearFormError()
+            }
+        }
+        etRelayUrl.addTextChangedListener(clearErrorWatcher)
+        etDirectUrl.addTextChangedListener(clearErrorWatcher)
+        etRelayToken.addTextChangedListener(clearErrorWatcher)
+
         modePager.attachTabBar(modeTabBar)
         modePager.onPageSelected = { idx, _ ->
             selectedMode = modeOptions[idx.coerceIn(0, modeOptions.lastIndex)].first
+            clearFormError()
         }
 
         fun updateModeUi(animate: Boolean = true) {
             val idx = modeOptions.indexOfFirst { it.first == selectedMode }.coerceAtLeast(0)
             modePager.setCurrentPage(idx, animate = animate)
+            clearFormError()
         }
 
         val btnScanQr = com.google.android.material.button.MaterialButton(this).apply {
@@ -5653,6 +5685,10 @@ class MainActivity : AppCompatActivity() {
             addView(box)
         }
         root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        root.addView(
+            tvFormError,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
 
         val bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -5673,15 +5709,14 @@ class MainActivity : AppCompatActivity() {
             text = if (editingHost != null) "保存并连接" else "添加并连接"
             textSize = 13.5f
             setOnClickListener {
-                hideKeyboard(root)
                 val relayUrl = etRelayUrl.text.toString().trim()
                 if (selectedMode == ConnectionMode.RELAY && relayUrl.isNotBlank() && !relayUrl.startsWith("wss://", ignoreCase = true)) {
-                    Toast.makeText(this@MainActivity, "中转地址必须使用 wss:// 加密协议", Toast.LENGTH_LONG).show()
+                    showFormError("中转地址必须使用 wss:// 加密协议", etRelayUrl)
                     return@setOnClickListener
                 }
                 val directUrl = etDirectUrl.text.toString().trim()
                 if (selectedMode == ConnectionMode.DIRECT && directUrl.isNotBlank() && !AgyChatApp.isValidHttpOrHttpsUrl(directUrl)) {
-                    Toast.makeText(this@MainActivity, "请输入合法的 http:// 或 https:// 直连地址", Toast.LENGTH_LONG).show()
+                    showFormError("请输入合法的 http:// 或 https:// 直连地址", etDirectUrl)
                     return@setOnClickListener
                 }
                 val targetAddr = etTargetAddr.text.toString().trim()
@@ -5691,13 +5726,14 @@ class MainActivity : AppCompatActivity() {
                 val relayFp = etRelayPcFp.text.toString().trim().lowercase(Locale.US)
                 val relayTokInput = etRelayToken.text.toString().trim()
                 if (selectedMode == ConnectionMode.RELAY && relayTokInput.startsWith("ift1.", ignoreCase = true)) {
-                    Toast.makeText(
-                        this@MainActivity,
+                    showFormError(
                         "官方通行证（ift1）仅支持通过登录或扫码配对自动下发，请勿手动填入自建令牌栏",
-                        Toast.LENGTH_LONG
-                    ).show()
+                        etRelayToken
+                    )
                     return@setOnClickListener
                 }
+                clearFormError()
+                hideKeyboard(root)
                 val defaultCmd = etDefaultCmd.text.toString().trim().ifBlank { AgyChatApp.DEFAULT_LAUNCH_CMD }
                 val rawName = etHostName.text.toString().trim()
                 val resolvedName = rawName.ifBlank {

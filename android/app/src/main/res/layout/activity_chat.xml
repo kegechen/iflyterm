@@ -14,18 +14,18 @@
         android:background="@color/bg_surface"
         android:gravity="center_vertical"
         android:orientation="horizontal"
-        android:paddingStart="4dp"
-        android:paddingEnd="4dp"
-        android:paddingTop="6dp"
-        android:paddingBottom="6dp">
+        android:paddingStart="2dp"
+        android:paddingEnd="2dp"
+        android:paddingTop="4dp"
+        android:paddingBottom="4dp">
 
         <ImageButton
             android:id="@+id/btnBack"
-            android:layout_width="44dp"
-            android:layout_height="44dp"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
             android:background="?attr/selectableItemBackgroundBorderless"
             android:contentDescription="返回"
-            android:padding="10dp"
+            android:padding="12dp"
             android:scaleType="centerInside"
             android:src="@drawable/ic_arrow_back" />
 
@@ -80,7 +80,7 @@
                     android:focusable="true"
                     android:includeFontPadding="false"
                     android:maxLines="1"
-                    android:maxWidth="104dp"
+                    android:maxWidth="76dp"
                     android:paddingStart="7dp"
                     android:paddingTop="2dp"
                     android:paddingEnd="7dp"
@@ -238,27 +238,33 @@
 
         <ImageButton
             android:id="@+id/btnChatTerminal"
-            android:layout_width="34dp"
-            android:layout_height="34dp"
+            android:layout_width="44dp"
+            android:layout_height="48dp"
             android:background="?attr/selectableItemBackgroundBorderless"
             android:contentDescription="切换原始终端视图"
-            android:padding="6dp"
+            android:paddingStart="10dp"
+            android:paddingTop="12dp"
+            android:paddingEnd="10dp"
+            android:paddingBottom="12dp"
             android:scaleType="centerInside"
             android:src="@drawable/ic_terminal" />
 
         <FrameLayout
             android:id="@+id/flChatMonitor"
-            android:layout_width="38dp"
-            android:layout_height="38dp">
+            android:layout_width="44dp"
+            android:layout_height="48dp">
 
             <ImageButton
                 android:id="@+id/btnChatMonitor"
-                android:layout_width="36dp"
-                android:layout_height="36dp"
+                android:layout_width="44dp"
+                android:layout_height="48dp"
                 android:layout_gravity="center"
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:contentDescription="会话与构建监控"
-                android:padding="7dp"
+                android:paddingStart="10dp"
+                android:paddingTop="12dp"
+                android:paddingEnd="10dp"
+                android:paddingBottom="12dp"
                 android:scaleType="centerInside"
                 android:src="@drawable/ic_monitor" />
 
@@ -267,8 +273,8 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_gravity="top|end"
-                android:layout_marginTop="1dp"
-                android:layout_marginEnd="1dp"
+                android:layout_marginTop="4dp"
+                android:layout_marginEnd="2dp"
                 android:background="@drawable/bg_monitor_badge"
                 android:gravity="center"
                 android:includeFontPadding="false"
@@ -286,11 +292,14 @@
 
         <ImageButton
             android:id="@+id/btnMoreActions"
-            android:layout_width="36dp"
-            android:layout_height="36dp"
+            android:layout_width="44dp"
+            android:layout_height="48dp"
             android:background="?attr/selectableItemBackgroundBorderless"
             android:contentDescription="更多"
-            android:padding="7dp"
+            android:paddingStart="10dp"
+            android:paddingTop="12dp"
+            android:paddingEnd="10dp"
+            android:paddingBottom="12dp"
             android:scaleType="centerInside"
             android:src="@drawable/ic_more_vert" />
     </LinearLayout>
@@ -304,9 +313,9 @@
         android:gravity="center_vertical"
         android:orientation="horizontal"
         android:paddingStart="10dp"
-        android:paddingEnd="8dp"
-        android:paddingTop="4dp"
-        android:paddingBottom="8dp"
+        android:paddingEnd="2dp"
+        android:paddingTop="2dp"
+        android:paddingBottom="4dp"
         android:visibility="gone">
 
         <LinearLayout
@@ -360,41 +369,44 @@
 
         <TextView
             android:id="@+id/btnChatSearchPrev"
-            android:layout_width="32dp"
-            android:layout_height="32dp"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
             android:background="?attr/selectableItemBackgroundBorderless"
             android:clickable="true"
+            android:contentDescription="上一条匹配"
             android:focusable="true"
             android:gravity="center"
             android:text="↑"
             android:textColor="@color/text_primary"
-            android:textSize="15sp"
+            android:textSize="16sp"
             android:textStyle="bold" />
 
         <TextView
             android:id="@+id/btnChatSearchNext"
-            android:layout_width="32dp"
-            android:layout_height="32dp"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
             android:background="?attr/selectableItemBackgroundBorderless"
             android:clickable="true"
+            android:contentDescription="下一条匹配"
             android:focusable="true"
             android:gravity="center"
             android:text="↓"
             android:textColor="@color/text_primary"
-            android:textSize="15sp"
+            android:textSize="16sp"
             android:textStyle="bold" />
 
         <TextView
             android:id="@+id/btnChatSearchClose"
-            android:layout_width="32dp"
-            android:layout_height="32dp"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
             android:background="?attr/selectableItemBackgroundBorderless"
             android:clickable="true"
+            android:contentDescription="关闭搜索"
             android:focusable="true"
             android:gravity="center"
             android:text="✕"
             android:textColor="@color/text_secondary"
-            android:textSize="14sp" />
+            android:textSize="15sp" />
     </LinearLayout>
 
     <!-- Chat Messages -->
@@ -410,6 +422,66 @@
             android:clipToPadding="false"
             android:paddingTop="8dp"
             android:paddingBottom="12dp" />
+
+        <LinearLayout
+            android:id="@+id/layoutChatStateOverlay"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:gravity="center"
+            android:orientation="vertical"
+            android:paddingStart="32dp"
+            android:paddingTop="24dp"
+            android:paddingEnd="32dp"
+            android:paddingBottom="32dp"
+            android:visibility="gone">
+
+            <ProgressBar
+                android:id="@+id/pbChatLoading"
+                android:layout_width="32dp"
+                android:layout_height="32dp"
+                android:indeterminate="true"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/tvChatStateTitle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:gravity="center"
+                android:text="正在加载对话..."
+                android:textColor="@color/text_primary"
+                android:textSize="15sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tvChatStateSubtitle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:gravity="center"
+                android:lineSpacingMultiplier="1.3"
+                android:text="正在同步终端会话消息"
+                android:textColor="@color/text_secondary"
+                android:textSize="12.5sp" />
+
+            <Button
+                android:id="@+id/btnChatStateRetry"
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="wrap_content"
+                android:layout_height="38dp"
+                android:layout_marginTop="14dp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:minHeight="0dp"
+                android:paddingStart="18dp"
+                android:paddingTop="0dp"
+                android:paddingEnd="18dp"
+                android:paddingBottom="0dp"
+                android:text="重新加载"
+                android:textSize="13sp"
+                android:visibility="gone" />
+        </LinearLayout>
 
         <ImageButton
             android:id="@+id/btnScrollBottom"
@@ -459,10 +531,15 @@
                 android:id="@+id/btnQuestionCancel"
                 style="@style/Widget.Material3.Button.TextButton"
                 android:layout_width="wrap_content"
-                android:layout_height="30dp"
+                android:layout_height="36dp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
                 android:minWidth="0dp"
-                android:paddingStart="8dp"
-                android:paddingEnd="8dp"
+                android:minHeight="0dp"
+                android:paddingStart="10dp"
+                android:paddingTop="0dp"
+                android:paddingEnd="10dp"
+                android:paddingBottom="0dp"
                 android:text="跳过 / Esc"
                 android:textColor="@color/text_muted"
                 android:textSize="12sp" />
@@ -487,6 +564,11 @@
             android:layout_width="match_parent"
             android:layout_height="40dp"
             android:layout_marginTop="10dp"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:minHeight="0dp"
+            android:paddingTop="0dp"
+            android:paddingBottom="0dp"
             android:text="提交回答"
             android:textSize="14sp" />
     </LinearLayout>

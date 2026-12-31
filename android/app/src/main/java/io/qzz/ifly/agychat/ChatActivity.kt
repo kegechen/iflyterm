@@ -28,13 +28,16 @@ import android.text.TextWatcher
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -230,7 +233,8 @@ class ChatActivity : AppCompatActivity() {
             if (!firstLoadDone) {
                 hideChatRunDot()
                 binding.tvChatSubtitle.text = text
-                binding.tvChatSubtitle.setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.status_amber))
+                binding.tvChatSubtitle.setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.status_amber_text))
+                updateChatStateOverlay(connectionHint = text)
             } else {
                 updateModeBars()
             }
@@ -260,6 +264,8 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private var activeQuestionKey: String = ""
+    private var initialLoadError: String = ""
+    private var initialLoadJob: Job? = null
     private var currentPendingQuestion: AgyPendingQuestion? = null
     private val questionStates = mutableListOf<QuestionDraftState>()
     private var currentAuthPrompt: PendingAuthPrompt? = null
@@ -430,7 +436,11 @@ class ChatActivity : AppCompatActivity() {
         })
 
         binding.btnBack.setOnClickListener { finish() }
+        binding.btnChatStateRetry.setOnClickListener { retryInitialChatLoad() }
         binding.btnScrollBottom.setOnClickListener { scrollToBottom() }
+        if (!warmSession.initialized) {
+            updateChatStateOverlay()
+        }
         binding.btnQuotePreviewClear.setOnClickListener { clearPendingQuote() }
         binding.barQuotePreview.setOnClickListener {
             val seq = warmSession.pendingQuote?.seq ?: 0L
@@ -1146,6 +1156,7 @@ class ChatActivity : AppCompatActivity() {
                         runState == "running" && targetSession.pendingQuestion == null
                     adapter.replaceAll(targetSession.items, targetSession.optimisticPrompts, hasMoreHistory, showTyping)
                     firstLoadDone = true
+                    updateChatStateOverlay()
                     if (tryExecutePendingJump()) return@launch
                 }
 
@@ -1182,9 +1193,17 @@ class ChatActivity : AppCompatActivity() {
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
                 if (pendingJumpSeq == targetSeq) {
                     pendingJumpSeq = -1
+                }
+                if (!isFinishing && !isDestroyed && warmSession === targetSession && !targetSession.initialized) {
+                    val errBrief = t.message?.take(48)?.ifBlank { null } ?: "网络异常或电脑端暂不可达"
+                    initialLoadError = errBrief
+                    hideChatRunDot()
+                    binding.tvChatSubtitle.text = "加载失败（${errBrief.take(36)}），等待重连..."
+                    binding.tvChatSubtitle.setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.status_amber_text))
+                    updateChatStateOverlay()
                 }
             } finally {
                 if (jumpBackfillJob === myJob) {
@@ -2247,30 +2266,9 @@ class ChatActivity : AppCompatActivity() {
         }
         ChatSessionStore.attach(warmSession, pageSize, sessionListener)
         if (!warmSession.initialized && jumpBackfillJob == null) {
-            val targetSession = warmSession
-            val targetConv = conversationId
-            val targetPid = boundPid
-            val reqTag = HostTag(boundHostId, boundEpoch)
-            scope.launch {
-                try {
-                    val snap = withContext(Dispatchers.IO) {
-                        app.api.fetchChat(targetConv, targetPid, limit = pageSize, hostTag = reqTag)
-                    }
-                    if (!isFinishing && !isDestroyed && warmSession === targetSession &&
-                        !targetSession.initialized && app.currentHostEpoch() == boundEpoch
-                    ) {
-                        ChatSessionStore.applySnapshot(targetSession, snap)
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (t: Throwable) {
-                    if (!isFinishing && !isDestroyed && warmSession === targetSession && !warmSession.initialized) {
-                        hideChatRunDot()
-                        binding.tvChatSubtitle.text = "加载失败（${t.message?.take(36) ?: "网络异常"}），等待重连..."
-                        binding.tvChatSubtitle.setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.status_amber))
-                    }
-                }
-            }
+            initialLoadError = ""
+            updateChatStateOverlay()
+            fetchInitialChatForCurrentSession()
         } else {
             syncFromWarmSession(isIncremental = true)
         }
@@ -2421,6 +2419,9 @@ class ChatActivity : AppCompatActivity() {
         suppressDraftSave = false
 
         firstLoadDone = false
+        initialLoadError = ""
+        initialLoadJob?.cancel()
+        initialLoadJob = null
         userScrolledUp = false
         isLoadingMore = false
         cancelPendingJump()
@@ -2462,30 +2463,8 @@ class ChatActivity : AppCompatActivity() {
         } else {
             updateModeBars()
             renderQueuePanel()
-            val targetConv = conversationId
-            val targetPid = boundPid
-            val reqTag = HostTag(boundHostId, boundEpoch)
-            scope.launch {
-                try {
-                    val snap = withContext(Dispatchers.IO) {
-                        AgyChatApp.instance.api.fetchChat(targetConv, targetPid, limit = pageSize, hostTag = reqTag)
-                    }
-                    if (!isFinishing && !isDestroyed && warmSession === nextSession &&
-                        !nextSession.initialized &&
-                        AgyChatApp.instance.currentHostEpoch() == boundEpoch
-                    ) {
-                        ChatSessionStore.applySnapshot(nextSession, snap)
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (t: Throwable) {
-                    if (!isFinishing && !isDestroyed && warmSession === nextSession && !warmSession.initialized) {
-                        hideChatRunDot()
-                        binding.tvChatSubtitle.text = "加载失败（${t.message?.take(36) ?: "网络异常"}），等待重连..."
-                        binding.tvChatSubtitle.setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.status_amber))
-                    }
-                }
-            }
+            updateChatStateOverlay()
+            fetchInitialChatForCurrentSession()
         }
         updateTeamBadgeUi()
         if (newConvId.isNotBlank() && boundPid > 0L) {
@@ -3126,6 +3105,87 @@ class ChatActivity : AppCompatActivity() {
         updateModeBars()
         renderQueuePanel()
         refreshActiveSearchIfOpen()
+        initialLoadError = ""
+        updateChatStateOverlay()
+    }
+
+    private fun fetchInitialChatForCurrentSession() {
+        val targetSession = warmSession
+        val targetConv = conversationId
+        val targetPid = boundPid
+        val reqTag = HostTag(boundHostId, boundEpoch)
+        initialLoadJob?.cancel()
+        initialLoadJob = scope.launch {
+            try {
+                val snap = withContext(Dispatchers.IO) {
+                    AgyChatApp.instance.api.fetchChat(targetConv, targetPid, limit = pageSize, hostTag = reqTag)
+                }
+                if (!isFinishing && !isDestroyed && warmSession === targetSession &&
+                    !targetSession.initialized &&
+                    AgyChatApp.instance.currentHostEpoch() == boundEpoch
+                ) {
+                    initialLoadError = ""
+                    ChatSessionStore.applySnapshot(targetSession, snap)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                if (!isFinishing && !isDestroyed && warmSession === targetSession && !warmSession.initialized) {
+                    val errBrief = t.message?.take(48)?.ifBlank { null } ?: "网络异常或电脑端暂不可达"
+                    initialLoadError = errBrief
+                    hideChatRunDot()
+                    binding.tvChatSubtitle.text = "加载失败（${errBrief.take(36)}），等待重连..."
+                    binding.tvChatSubtitle.setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.status_amber_text))
+                    updateChatStateOverlay()
+                }
+            }
+        }
+    }
+
+    private fun retryInitialChatLoad() {
+        if (isFinishing || isDestroyed) return
+        initialLoadError = ""
+        AgyChatApp.instance.pokeNetworkAsync()
+        ChatSessionStore.attach(warmSession, pageSize, sessionListener)
+        updateChatStateOverlay()
+        fetchInitialChatForCurrentSession()
+    }
+
+    private fun updateChatStateOverlay(connectionHint: String = "") {
+        if (!::binding.isInitialized || !::warmSession.isInitialized) return
+        val hasContent = adapter.itemCount > 0 ||
+            warmSession.items.isNotEmpty() ||
+            warmSession.optimisticPrompts.isNotEmpty() ||
+            ((boundPid > 0L || activeSessionKind != "main") && runState == "running")
+        if (hasContent) {
+            binding.layoutChatStateOverlay.visibility = View.GONE
+            return
+        }
+        binding.layoutChatStateOverlay.visibility = View.VISIBLE
+        if (!firstLoadDone && !warmSession.initialized) {
+            if (initialLoadError.isNotBlank()) {
+                binding.pbChatLoading.visibility = View.GONE
+                binding.tvChatStateTitle.text = "加载对话失败"
+                binding.tvChatStateSubtitle.text = initialLoadError
+                binding.btnChatStateRetry.visibility = View.VISIBLE
+            } else {
+                binding.pbChatLoading.visibility = View.VISIBLE
+                binding.tvChatStateTitle.text = "正在加载对话..."
+                binding.tvChatStateSubtitle.text = connectionHint.ifBlank {
+                    if (boundPid > 0L) "正在同步终端会话消息" else "正在拉取历史记录"
+                }
+                binding.btnChatStateRetry.visibility = View.GONE
+            }
+        } else {
+            binding.pbChatLoading.visibility = View.GONE
+            binding.tvChatStateTitle.text = "暂无消息"
+            binding.tvChatStateSubtitle.text = when {
+                activeSessionKind != "main" -> "该子会话暂无可展示的对话消息"
+                boundPid > 0L -> "在下方输入问题或指令，开始新的对话"
+                else -> "该历史会话暂无消息记录"
+            }
+            binding.btnChatStateRetry.visibility = View.GONE
+        }
     }
 
     private fun renderQueuePanel(scrollToNewest: Boolean = false) {
@@ -3179,7 +3239,7 @@ class ChatActivity : AppCompatActivity() {
         val maxVisibleRows = 3
         val scrollLp = binding.scrollQueueItems.layoutParams
         val targetH = if (queued.size > maxVisibleRows) {
-            (maxVisibleRows * 52 * dp).toInt()
+            (maxVisibleRows * 64 * dp).toInt()
         } else {
             ViewGroup.LayoutParams.WRAP_CONTENT
         }
@@ -3188,12 +3248,19 @@ class ChatActivity : AppCompatActivity() {
             binding.scrollQueueItems.layoutParams = scrollLp
         }
 
+        val rippleAttr = android.util.TypedValue()
+        val hasBorderlessRipple = theme.resolveAttribute(
+            android.R.attr.selectableItemBackgroundBorderless,
+            rippleAttr,
+            true
+        )
+
         for (q in queued) {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = android.view.Gravity.CENTER_VERTICAL
                 setBackgroundResource(R.drawable.bg_option_normal)
-                setPadding((10 * dp).toInt(), (6 * dp).toInt(), (4 * dp).toInt(), (6 * dp).toInt())
+                setPadding((10 * dp).toInt(), (4 * dp).toInt(), (2 * dp).toInt(), (4 * dp).toInt())
             }
             val lp = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -3221,14 +3288,18 @@ class ChatActivity : AppCompatActivity() {
                 textSize = 13f
                 setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_primary))
             }
+            val iconPad = (13 * dp).toInt()
             val btnSteer = ImageButton(this).apply {
                 setImageResource(R.drawable.ic_bolt)
-                setBackgroundResource(android.R.color.transparent)
+                if (hasBorderlessRipple) setBackgroundResource(rippleAttr.resourceId) else setBackgroundResource(android.R.color.transparent)
+                scaleType = ImageView.ScaleType.CENTER_INSIDE
                 contentDescription = "立即引导发送 (Alt+M)"
-                setPadding((6 * dp).toInt(), (6 * dp).toInt(), (6 * dp).toInt(), (6 * dp).toInt())
-                setOnClickListener {
-                    if (isTuiConfirmBlocking()) return@setOnClickListener
-                    it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                setPadding(iconPad, iconPad, iconPad, iconPad)
+                setOnClickListener { v ->
+                    if (!v.isEnabled || isTuiConfirmBlocking()) return@setOnClickListener
+                    v.isEnabled = false
+                    v.alpha = 0.45f
+                    v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                     ChatSessionStore.steerQueuedPrompt(
                         session = warmSession,
                         id = q.id,
@@ -3239,6 +3310,8 @@ class ChatActivity : AppCompatActivity() {
                         },
                         onError = { err ->
                             if (!isFinishing && !isDestroyed) {
+                                v.isEnabled = true
+                                v.alpha = 1f
                                 Toast.makeText(this@ChatActivity, "引导发送失败: $err", Toast.LENGTH_LONG).show()
                             }
                         }
@@ -3247,9 +3320,10 @@ class ChatActivity : AppCompatActivity() {
             }
             val btnEdit = ImageButton(this).apply {
                 setImageResource(R.drawable.ic_edit)
-                setBackgroundResource(android.R.color.transparent)
+                if (hasBorderlessRipple) setBackgroundResource(rippleAttr.resourceId) else setBackgroundResource(android.R.color.transparent)
+                scaleType = ImageView.ScaleType.CENTER_INSIDE
                 contentDescription = "编辑"
-                setPadding((6 * dp).toInt(), (6 * dp).toInt(), (6 * dp).toInt(), (6 * dp).toInt())
+                setPadding(iconPad, iconPad, iconPad, iconPad)
                 setOnClickListener {
                     val removed = ChatSessionStore.removeQueuedPrompt(warmSession, q.id)
                     if (removed != null) {
@@ -3259,15 +3333,16 @@ class ChatActivity : AppCompatActivity() {
             }
             val btnDel = ImageButton(this).apply {
                 setImageResource(R.drawable.ic_delete)
-                setBackgroundResource(android.R.color.transparent)
+                if (hasBorderlessRipple) setBackgroundResource(rippleAttr.resourceId) else setBackgroundResource(android.R.color.transparent)
+                scaleType = ImageView.ScaleType.CENTER_INSIDE
                 contentDescription = "删除"
-                setPadding((6 * dp).toInt(), (6 * dp).toInt(), (6 * dp).toInt(), (6 * dp).toInt())
+                setPadding(iconPad, iconPad, iconPad, iconPad)
                 setOnClickListener {
                     ChatSessionStore.removeQueuedPrompt(warmSession, q.id)
                 }
             }
             row.addView(tvText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            val iconSize = (34 * dp).toInt()
+            val iconSize = (48 * dp).toInt()
             if (online) {
                 row.addView(btnSteer, LinearLayout.LayoutParams(iconSize, iconSize))
             }
@@ -3324,6 +3399,11 @@ class ChatActivity : AppCompatActivity() {
         val container = binding.llQuestionContainer
         container.removeAllViews()
         val dp = resources.displayMetrics.density
+        val accentTextColor = ContextCompat.getColor(this, R.color.accent_blue_text)
+        val primaryTextColor = ContextCompat.getColor(this, R.color.text_primary)
+        val secondaryTextColor = ContextCompat.getColor(this, R.color.text_secondary)
+        val mutedTextColor = ContextCompat.getColor(this, R.color.text_muted)
+        val maxScrollH = (resources.displayMetrics.heightPixels * 0.42f).toInt()
 
         pq.questions.forEachIndexed { qIdx, q ->
             val state = questionStates[qIdx]
@@ -3336,14 +3416,14 @@ class ChatActivity : AppCompatActivity() {
             val tvMode = TextView(this).apply {
                 text = if (q.isMultiSelect) "多选" else "单选"
                 textSize = 11f
-                setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.accent_blue))
+                setTextColor(accentTextColor)
                 setBackgroundResource(R.drawable.bg_badge_version)
                 setPadding((6 * dp).toInt(), (2 * dp).toInt(), (6 * dp).toInt(), (2 * dp).toInt())
             }
             val tvQ = TextView(this).apply {
                 text = if (pq.questions.size > 1) "${qIdx + 1}. ${q.question}" else q.question
                 textSize = 14f
-                setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_primary))
+                setTextColor(primaryTextColor)
                 setTypeface(typeface, android.graphics.Typeface.BOLD)
                 setPadding((8 * dp).toInt(), 0, 0, 0)
             }
@@ -3351,16 +3431,73 @@ class ChatActivity : AppCompatActivity() {
             headerRow.addView(tvQ, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             container.addView(headerRow)
 
+            data class OptionUi(
+                val optIdx: Int,
+                val card: LinearLayout,
+                val indicator: TextView,
+                val label: TextView
+            )
+            val optionUis = mutableListOf<OptionUi>()
+            lateinit var otherCard: LinearLayout
+            lateinit var tvOtherInd: TextView
+            lateinit var tvOtherLabel: TextView
+            lateinit var etOther: EditText
+
+            fun syncQuestionUiInPlace(focusOtherIfShown: Boolean = false) {
+                for (ui in optionUis) {
+                    val selected = state.selectedIndices.contains(ui.optIdx)
+                    ui.card.setBackgroundResource(
+                        if (selected) R.drawable.bg_option_selected_ripple else R.drawable.bg_option_normal_ripple
+                    )
+                    ui.indicator.text = when {
+                        q.isMultiSelect && selected -> "☑"
+                        q.isMultiSelect -> "☐"
+                        selected -> "●"
+                        else -> "○"
+                    }
+                    ui.indicator.setTextColor(if (selected) accentTextColor else mutedTextColor)
+                    ui.label.setTextColor(if (selected) primaryTextColor else secondaryTextColor)
+                }
+                val otherSelected = state.useOther
+                otherCard.setBackgroundResource(
+                    if (otherSelected) R.drawable.bg_option_selected_ripple else R.drawable.bg_option_normal_ripple
+                )
+                tvOtherInd.text = when {
+                    q.isMultiSelect && otherSelected -> "☑"
+                    q.isMultiSelect -> "☐"
+                    otherSelected -> "●"
+                    else -> "○"
+                }
+                tvOtherInd.setTextColor(if (otherSelected) accentTextColor else mutedTextColor)
+                tvOtherLabel.setTextColor(if (otherSelected) primaryTextColor else secondaryTextColor)
+                val wasVisible = etOther.visibility == View.VISIBLE
+                etOther.visibility = if (otherSelected) View.VISIBLE else View.GONE
+                if (otherSelected && !wasVisible) {
+                    if (focusOtherIfShown) {
+                        etOther.requestFocus()
+                        etOther.setSelection(etOther.text?.length ?: 0)
+                    }
+                    binding.scrollQuestionBody.post {
+                        if (binding.scrollQuestionBody.height > maxScrollH) {
+                            binding.scrollQuestionBody.layoutParams = binding.scrollQuestionBody.layoutParams.apply {
+                                height = maxScrollH
+                            }
+                        }
+                    }
+                } else if (!otherSelected && etOther.hasFocus()) {
+                    etOther.clearFocus()
+                }
+                updateQuestionSubmitButton()
+            }
+
             // Standard options
             q.options.forEachIndexed { optIdx, rawOpt ->
                 val isRec = rawOpt.startsWith("(Recommended)", ignoreCase = true)
                 val cleanOpt = rawOpt.removePrefix("(Recommended)").removePrefix("(recommended)").trim()
-                val selected = state.selectedIndices.contains(optIdx)
 
                 val optCard = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = android.view.Gravity.CENTER_VERTICAL
-                    setBackgroundResource(if (selected) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
                     setPadding((12 * dp).toInt(), (9 * dp).toInt(), (12 * dp).toInt(), (9 * dp).toInt())
                     isClickable = true
                     isFocusable = true
@@ -3371,19 +3508,7 @@ class ChatActivity : AppCompatActivity() {
                 ).apply { bottomMargin = (6 * dp).toInt() }
 
                 val tvIndicator = TextView(this).apply {
-                    text = when {
-                        q.isMultiSelect && selected -> "☑"
-                        q.isMultiSelect -> "☐"
-                        selected -> "●"
-                        else -> "○"
-                    }
                     textSize = 16f
-                    setTextColor(
-                        ContextCompat.getColor(
-                            this@ChatActivity,
-                            if (selected) R.color.accent_blue else R.color.text_muted
-                        )
-                    )
                     setPadding(0, 0, (10 * dp).toInt(), 0)
                 }
 
@@ -3393,17 +3518,12 @@ class ChatActivity : AppCompatActivity() {
                 val tvOptText = TextView(this).apply {
                     text = if (isRec) "推荐 · $cleanOpt" else cleanOpt
                     textSize = 13.5f
-                    setTextColor(
-                        ContextCompat.getColor(
-                            this@ChatActivity,
-                            if (selected) R.color.text_primary else R.color.text_secondary
-                        )
-                    )
                 }
                 textCol.addView(tvOptText)
 
                 optCard.addView(tvIndicator)
                 optCard.addView(textCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                optionUis.add(OptionUi(optIdx, optCard, tvIndicator, tvOptText))
                 optCard.setOnClickListener {
                     if (q.isMultiSelect) {
                         if (!state.selectedIndices.remove(optIdx)) {
@@ -3414,15 +3534,14 @@ class ChatActivity : AppCompatActivity() {
                         state.selectedIndices.add(optIdx)
                         state.useOther = false
                     }
-                    rebuildQuestionViews(pq)
+                    syncQuestionUiInPlace(focusOtherIfShown = false)
                 }
                 container.addView(optCard, lp)
             }
 
-            // "Other" custom text input option
-            val otherCard = LinearLayout(this).apply {
+            // "Other" custom text input option (created once and toggled in-place to preserve IME & focus)
+            otherCard = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setBackgroundResource(if (state.useOther) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
                 setPadding((12 * dp).toInt(), (9 * dp).toInt(), (12 * dp).toInt(), (9 * dp).toInt())
                 isClickable = true
                 isFocusable = true
@@ -3436,73 +3555,59 @@ class ChatActivity : AppCompatActivity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = android.view.Gravity.CENTER_VERTICAL
             }
-            val tvOtherInd = TextView(this).apply {
-                text = when {
-                    q.isMultiSelect && state.useOther -> "☑"
-                    q.isMultiSelect -> "☐"
-                    state.useOther -> "●"
-                    else -> "○"
-                }
+            tvOtherInd = TextView(this).apply {
                 textSize = 16f
-                setTextColor(
-                    ContextCompat.getColor(
-                        this@ChatActivity,
-                        if (state.useOther) R.color.accent_blue else R.color.text_muted
-                    )
-                )
                 setPadding(0, 0, (10 * dp).toInt(), 0)
             }
-            val tvOtherLabel = TextView(this).apply {
+            tvOtherLabel = TextView(this).apply {
                 text = "其他（自定义输入内容）"
                 textSize = 13.5f
-                setTextColor(
-                    ContextCompat.getColor(
-                        this@ChatActivity,
-                        if (state.useOther) R.color.text_primary else R.color.text_secondary
-                    )
-                )
             }
             otherHeader.addView(tvOtherInd)
             otherHeader.addView(tvOtherLabel)
             otherCard.addView(otherHeader)
 
-            if (state.useOther) {
-                val etOther = EditText(this).apply {
-                    hint = "在此输入自定义说明或补充选项..."
-                    setText(state.otherText)
-                    setSelection(state.otherText.length)
-                    setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_primary))
-                    setHintTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_muted))
-                    textSize = 13.5f
-                    setBackgroundResource(R.drawable.bg_pill)
-                    setPadding((12 * dp).toInt(), (8 * dp).toInt(), (12 * dp).toInt(), (8 * dp).toInt())
-                    maxLines = 3
-                    addTextChangedListener(object : TextWatcher {
-                        override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-                        override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-                        override fun afterTextChanged(s: Editable?) {
-                            state.otherText = s?.toString().orEmpty()
-                            updateQuestionSubmitButton()
-                        }
-                    })
-                }
-                val etLp = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = (8 * dp).toInt() }
-                otherCard.addView(etOther, etLp)
+            etOther = EditText(this).apply {
+                hint = "在此输入自定义说明或补充选项..."
+                setText(state.otherText)
+                setSelection(state.otherText.length)
+                setTextColor(primaryTextColor)
+                setHintTextColor(mutedTextColor)
+                textSize = 13.5f
+                setBackgroundResource(R.drawable.bg_pill)
+                setPadding((12 * dp).toInt(), (8 * dp).toInt(), (12 * dp).toInt(), (8 * dp).toInt())
+                maxLines = 3
+                visibility = if (state.useOther) View.VISIBLE else View.GONE
+                addTextChangedListener(object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                    override fun afterTextChanged(s: Editable?) {
+                        state.otherText = s?.toString().orEmpty()
+                        updateQuestionSubmitButton()
+                    }
+                })
             }
+            val etLp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (8 * dp).toInt() }
+            otherCard.addView(etOther, etLp)
 
             otherCard.setOnClickListener {
                 if (q.isMultiSelect) {
                     state.useOther = !state.useOther
                 } else {
+                    if (state.useOther) {
+                        etOther.requestFocus()
+                        return@setOnClickListener
+                    }
                     state.selectedIndices.clear()
                     state.useOther = true
                 }
-                rebuildQuestionViews(pq)
+                syncQuestionUiInPlace(focusOtherIfShown = state.useOther)
             }
             container.addView(otherCard, otherLp)
+            syncQuestionUiInPlace(focusOtherIfShown = false)
         }
 
         updateQuestionSubmitButton()
@@ -3968,6 +4073,9 @@ class ChatActivity : AppCompatActivity() {
         suppressDraftSave = false
 
         firstLoadDone = false
+        initialLoadError = ""
+        initialLoadJob?.cancel()
+        initialLoadJob = null
         userScrolledUp = false
         isLoadingMore = false
         cancelPendingJump()
@@ -4004,30 +4112,8 @@ class ChatActivity : AppCompatActivity() {
         } else {
             updateModeBars()
             renderQueuePanel()
-            val targetConv = conversationId
-            val targetPid = boundPid
-            val reqTag = HostTag(boundHostId, boundEpoch)
-            scope.launch {
-                try {
-                    val snap = withContext(Dispatchers.IO) {
-                        AgyChatApp.instance.api.fetchChat(targetConv, targetPid, limit = pageSize, hostTag = reqTag)
-                    }
-                    if (!isFinishing && !isDestroyed && warmSession === nextSession &&
-                        !nextSession.initialized &&
-                        AgyChatApp.instance.currentHostEpoch() == boundEpoch
-                    ) {
-                        ChatSessionStore.applySnapshot(nextSession, snap)
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (t: Throwable) {
-                    if (!isFinishing && !isDestroyed && warmSession === nextSession && !warmSession.initialized) {
-                        hideChatRunDot()
-                        binding.tvChatSubtitle.text = "加载失败（${t.message?.take(36) ?: "网络异常"}），等待重连..."
-                        binding.tvChatSubtitle.setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.status_amber))
-                    }
-                }
-            }
+            updateChatStateOverlay()
+            fetchInitialChatForCurrentSession()
         }
         val toastMsg = if (targetIsMain) "已切回主会话" else "已切换到 $displayTitle"
         Toast.makeText(this, toastMsg, Toast.LENGTH_SHORT).show()
@@ -5124,7 +5210,7 @@ class ChatActivity : AppCompatActivity() {
             val cur = etCmd.text.toString().trim()
             for ((tv, cmdVal) in chipViews) {
                 val selected = cur.equals(cmdVal, ignoreCase = false)
-                tv.setBackgroundResource(if (selected) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
+                tv.setBackgroundResource(if (selected) R.drawable.bg_option_selected_ripple else R.drawable.bg_option_normal_ripple)
                 tv.setTextColor(
                     ContextCompat.getColor(
                         this@ChatActivity,
@@ -7121,18 +7207,37 @@ class ChatMessageAdapter(
                             }
                             card.addView(tvLang)
 
-                            // Native selectable code TextView with clear selection highlight!
+                            // Native selectable code TextView inside horizontal scroller (long lines scroll cleanly without breaking vertical RV scroll)
                             val tvCode = TextView(ctx).apply {
                                 text = seg.code
                                 typeface = android.graphics.Typeface.MONOSPACE
                                 textSize = 12.5f
                                 setLineSpacing(0f, 1.25f)
+                                setHorizontallyScrolling(true)
                                 setTextColor(ContextCompat.getColor(ctx, R.color.text_code_block))
                                 highlightColor = ContextCompat.getColor(ctx, R.color.text_highlight)
                                 setTextIsSelectable(true)
                                 setPadding((11 * dp).toInt(), (4 * dp).toInt(), (11 * dp).toInt(), (8 * dp).toInt())
                             }
-                            card.addView(tvCode)
+                            val hScroll = CodeBlockHorizontalScrollView(ctx).apply {
+                                isFillViewport = true
+                                isHorizontalScrollBarEnabled = true
+                                overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+                                addView(
+                                    tvCode,
+                                    FrameLayout.LayoutParams(
+                                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                                        ViewGroup.LayoutParams.WRAP_CONTENT
+                                    )
+                                )
+                            }
+                            card.addView(
+                                hScroll,
+                                LinearLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.WRAP_CONTENT
+                                )
+                            )
 
                             // Divider + Copy / Free Select bar directly below each code block!
                             val div = View(ctx).apply {
@@ -7635,5 +7740,91 @@ class ChatMessageAdapter(
             b.llToolFooter.setOnClickListener(toggleClick)
             b.btnToolCollapseBottom.setOnClickListener(toggleClick)
         }
+    }
+}
+
+private class CodeBlockHorizontalScrollView(context: Context) : HorizontalScrollView(context) {
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+    private var downX = 0f
+    private var downY = 0f
+    private var lastX = 0f
+    private var decidedAxis = 0 // 0 = undecided, 1 = horizontal, 2 = vertical
+
+    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = ev.x
+                downY = ev.y
+                lastX = ev.x
+                decidedAxis = 0
+                parent?.requestDisallowInterceptTouchEvent(false)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dx = ev.x - downX
+                val dy = ev.y - downY
+                if (decidedAxis == 0 && (kotlin.math.abs(dx) > touchSlop || kotlin.math.abs(dy) > touchSlop)) {
+                    val dir = if (dx < 0f) 1 else -1
+                    if (kotlin.math.abs(dx) > kotlin.math.abs(dy) && canScrollHorizontally(dir)) {
+                        decidedAxis = 1
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                    } else {
+                        decidedAxis = 2
+                        parent?.requestDisallowInterceptTouchEvent(false)
+                    }
+                }
+                lastX = ev.x
+                if (decidedAxis == 2) return false
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                decidedAxis = 0
+                parent?.requestDisallowInterceptTouchEvent(false)
+            }
+        }
+        return super.onInterceptTouchEvent(ev)
+    }
+
+    override fun onTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = ev.x
+                downY = ev.y
+                lastX = ev.x
+                decidedAxis = 0
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (decidedAxis == 0) {
+                    val dx = ev.x - downX
+                    val dy = ev.y - downY
+                    if (kotlin.math.abs(dx) > touchSlop || kotlin.math.abs(dy) > touchSlop) {
+                        val dir = if (dx < 0f) 1 else -1
+                        if (kotlin.math.abs(dx) > kotlin.math.abs(dy) && canScrollHorizontally(dir)) {
+                            decidedAxis = 1
+                            parent?.requestDisallowInterceptTouchEvent(true)
+                        } else {
+                            decidedAxis = 2
+                            parent?.requestDisallowInterceptTouchEvent(false)
+                        }
+                    }
+                }
+                val stepDx = ev.x - lastX
+                lastX = ev.x
+                if (decidedAxis == 1) {
+                    val stepDir = if (stepDx < 0f) 1 else if (stepDx > 0f) -1 else 0
+                    if (stepDir != 0 && !canScrollHorizontally(stepDir)) {
+                        parent?.requestDisallowInterceptTouchEvent(false)
+                    } else {
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                    }
+                } else if (decidedAxis == 2) {
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    return false
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                decidedAxis = 0
+                parent?.requestDisallowInterceptTouchEvent(false)
+            }
+        }
+        return super.onTouchEvent(ev)
     }
 }

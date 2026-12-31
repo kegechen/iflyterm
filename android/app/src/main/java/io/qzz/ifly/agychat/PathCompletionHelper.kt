@@ -380,7 +380,7 @@ class PathCompletionHelper(
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
                 setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
-                setBackgroundResource(R.drawable.bg_option_normal)
+                setBackgroundResource(R.drawable.bg_option_normal_ripple)
                 setPadding((10 * dp).toInt(), (5 * dp).toInt(), (10 * dp).toInt(), (5 * dp).toInt())
                 isClickable = true
                 isFocusable = true

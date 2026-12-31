@@ -100,6 +100,11 @@
             android:layout_width="0dp"
             android:layout_height="40dp"
             android:layout_weight="1"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:minHeight="0dp"
+            android:paddingTop="0dp"
+            android:paddingBottom="0dp"
             android:text="复制全部日志"
             android:textSize="13sp" />
 
@@ -109,9 +114,14 @@
             android:layout_width="wrap_content"
             android:layout_height="40dp"
             android:layout_marginStart="8dp"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
             android:minWidth="0dp"
+            android:minHeight="0dp"
             android:paddingStart="12dp"
+            android:paddingTop="0dp"
             android:paddingEnd="12dp"
+            android:paddingBottom="0dp"
             android:text="上传到电脑"
             android:textSize="12.5sp" />
 
@@ -121,9 +131,14 @@
             android:layout_width="wrap_content"
             android:layout_height="40dp"
             android:layout_marginStart="8dp"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
             android:minWidth="0dp"
+            android:minHeight="0dp"
             android:paddingStart="12dp"
+            android:paddingTop="0dp"
             android:paddingEnd="12dp"
+            android:paddingBottom="0dp"
             android:text="分享文件"
             android:textSize="12.5sp" />
     </LinearLayout>

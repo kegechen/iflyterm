@@ -748,7 +748,7 @@ object MonitorSheetHelper {
                 val isCurrent = activeConversationId.isNotBlank() && entry.conversationId == activeConversationId
                 val item = LinearLayout(context).apply {
                     orientation = LinearLayout.VERTICAL
-                    setBackgroundResource(if (isCurrent) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
+                    setBackgroundResource(if (isCurrent) R.drawable.bg_option_selected_ripple else R.drawable.bg_option_normal_ripple)
                     setPadding((11 * dp).toInt(), (9 * dp).toInt(), (11 * dp).toInt(), (9 * dp).toInt())
                     isClickable = true
                     isFocusable = true
@@ -1086,7 +1086,7 @@ object MonitorSheetHelper {
             for (t in tasks) {
                 val item = LinearLayout(context).apply {
                     orientation = LinearLayout.VERTICAL
-                    setBackgroundResource(R.drawable.bg_option_normal)
+                    setBackgroundResource(R.drawable.bg_option_normal_ripple)
                     setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
                     isClickable = true
                     isFocusable = true

@@ -9,7 +9,9 @@ import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.PersistableBundle
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.text.method.PasswordTransformationMethod
 import android.view.ActionMode
 import android.view.Gravity
@@ -482,6 +484,36 @@ object AuthPromptSheetHelper {
         scroll.addView(tableContainer)
         root.addView(scroll)
 
+        val tvInlineError = TextView(activity).apply {
+            textSize = 12f
+            setTextColor(ContextCompat.getColor(activity, R.color.status_red_text))
+            setPadding((2 * dp).toInt(), (6 * dp).toInt(), (2 * dp).toInt(), 0)
+            visibility = View.GONE
+        }
+        fun showInlineError(msg: String) {
+            tvInlineError.text = msg
+            tvInlineError.visibility = View.VISIBLE
+        }
+        fun clearInlineError() {
+            if (tvInlineError.visibility != View.GONE) {
+                tvInlineError.text = ""
+                tvInlineError.visibility = View.GONE
+            }
+        }
+        for (et in fieldInputs.values) {
+            et.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                override fun afterTextChanged(s: Editable?) {
+                    clearInlineError()
+                }
+            })
+        }
+        root.addView(
+            tvInlineError,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
         val btnRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
@@ -556,7 +588,7 @@ object AuthPromptSheetHelper {
                 if (f.required && !hasValue) {
                     Arrays.fill(chars, '\u0000')
                     for (c in collectedChars.values) Arrays.fill(c, '\u0000')
-                    Toast.makeText(activity, "请填写「${f.label}」", Toast.LENGTH_SHORT).show()
+                    showInlineError("请填写「${f.label}」")
                     et.requestFocus()
                     return
                 }
@@ -567,9 +599,11 @@ object AuthPromptSheetHelper {
                 }
             }
             if (collectedChars.isEmpty()) {
-                Toast.makeText(activity, "请输入凭据内容", Toast.LENGTH_SHORT).show()
+                showInlineError("请输入凭据内容")
+                fieldInputs.values.firstOrNull()?.requestFocus()
                 return
             }
+            clearInlineError()
 
             if (!confirmEchoOn && needsUpfrontEchoConfirm) {
                 for (c in collectedChars.values) Arrays.fill(c, '\u0000')

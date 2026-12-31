@@ -570,7 +570,7 @@ object ThemeHelper {
         options.forEachIndexed { idx, opt ->
             val card = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                setBackgroundResource(R.drawable.bg_option_normal)
+                setBackgroundResource(R.drawable.bg_option_normal_ripple)
                 setPadding((14 * dp).toInt(), (11 * dp).toInt(), (14 * dp).toInt(), (11 * dp).toInt())
                 isClickable = true
                 isFocusable = true
