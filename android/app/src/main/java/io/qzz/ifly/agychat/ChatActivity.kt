@@ -9,9 +9,17 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -39,6 +47,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.ColorUtils
 import androidx.core.view.ContentInfoCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -2256,7 +2265,7 @@ class ChatActivity : AppCompatActivity() {
     private val downloadCardRefreshRunnable = Runnable {
         downloadCardRefreshPending = false
         if (isActivityStarted && !isFinishing && !isDestroyed && ::adapter.isInitialized && adapter.hasAnyBoundFileCards()) {
-            adapter.notifyDataSetChanged()
+            adapter.refreshFileCards()
         }
     }
     private val downloadStoreListener: () -> Unit = {
@@ -2354,7 +2363,7 @@ class ChatActivity : AppCompatActivity() {
                 val changed = runCatching { ApkInspector.refreshCachedStates(this@ChatActivity) }
                     .getOrDefault(false)
                 if (changed && !isFinishing && !isDestroyed && ::adapter.isInitialized) {
-                    adapter.notifyDataSetChanged()
+                    adapter.refreshFileCards()
                 }
             }
         }
@@ -3216,7 +3225,7 @@ class ChatActivity : AppCompatActivity() {
                     }
                     if (isFinishing || isDestroyed || app.currentHostEpoch() != reqTag.epoch) return@launch
                     if (DownloadTaskStore.isCompletedTaskStale(existingTask, freshMeta, messageCreatedAtMs)) {
-                        adapter.notifyDataSetChanged()
+                        adapter.refreshFileCards()
                         Toast.makeText(this@ChatActivity, "检测到文件已更新，正在重新下载...", Toast.LENGTH_SHORT).show()
                         startDownloadFile(remotePath, fileName, freshMeta?.bytes?.takeIf { it > 0L } ?: cachedSize)
                     } else {
@@ -6811,7 +6820,14 @@ class ChatMessageAdapter(
     }
 
     private var boundFileCardSeen = false
+    private var fileCardsVersion: Long = 0L
+
     fun hasAnyBoundFileCards(): Boolean = boundFileCardSeen
+
+    fun refreshFileCards() {
+        fileCardsVersion += 1L
+        notifyDataSetChanged()
+    }
 
     override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
         var p = position
@@ -6863,6 +6879,7 @@ class ChatMessageAdapter(
                             onShareReply = onShareReply,
                             inlineAudioPlayer = inlineAudioPlayer,
                             onSaveAudioFile = onSaveAudioFile,
+                            fileCardsVersion = fileCardsVersion,
                             onFileCardBound = { boundFileCardSeen = true }
                         )
                         is ToolVH -> holder.bind(item, expandedToolIds, onCopyText) { t, txt ->
@@ -7173,6 +7190,10 @@ class ChatMessageAdapter(
 
     class AssistantVH(private val b: ItemChatAssistantBinding) : RecyclerView.ViewHolder(b.root) {
         private var boundContentKey: String = ""
+        private var boundFileCardsVersion: Long = -1L
+        private var fileCardsBindSeq: Long = 0L
+        private var boundCardRefs: List<ChatFileExtractor.FileRef> = emptyList()
+        private var boundMessageImagePaths: List<String> = emptyList()
 
         private fun bindThinking(
             item: AgyChatItem,
@@ -7218,6 +7239,7 @@ class ChatMessageAdapter(
             onShareReply: (AgyChatItem) -> Unit,
             inlineAudioPlayer: ChatInlineAudioPlayer,
             onSaveAudioFile: (String, String) -> Unit,
+            fileCardsVersion: Long = 0L,
             onFileCardBound: () -> Unit = {}
         ) {
             bindThinking(item, expandedSet, onCopyText)
@@ -7234,51 +7256,79 @@ class ChatMessageAdapter(
             b.btnShareReply.setOnClickListener { onShareReply(item) }
 
             val contentKey = "${hostTag.hostId}:${item.id}:${item.content.length}:${item.content.hashCode()}"
-            if (contentKey == boundContentKey) {
+            val contentChanged = contentKey != boundContentKey
+            if (!contentChanged && (boundCardRefs.isEmpty() || boundFileCardsVersion == fileCardsVersion)) {
                 return
             }
-            boundContentKey = contentKey
 
             val ctx = b.root.context
             val dp = ctx.resources.displayMetrics.density
-            val fileRefs = ChatFileExtractor.extract(item.content)
-            val messageImagePaths = fileRefs
-                .filter { CodeHighlighter.isImage(it.label) || CodeHighlighter.isImage(it.remotePath) }
-                .map { it.remotePath }
-                .distinct()
-            fun normalizePathKey(raw: String): String {
-                var s = raw.trim().substringBefore('#')
-                if (s.startsWith("file://", ignoreCase = true)) {
-                    s = s.substring(7)
-                    s = runCatching { URLDecoder.decode(s, "UTF-8") }.getOrDefault(s)
-                    if (s.length >= 3 && s[0] == '/' && s[2] == ':') {
-                        s = s.substring(1)
-                    }
-                }
-                return s.replace('\\', '/')
+            val itemCreatedAtMs = UiFormatHelper.parseIsoUtcMillis(item.createdAt)
+            val cardRefs: List<ChatFileExtractor.FileRef>
+            val chipRefs: List<ChatFileExtractor.FileRef>
+            val messageImagePaths: List<String>
+
+            if (contentChanged) {
+                boundContentKey = contentKey
+                val fileRefs = ChatFileExtractor.extract(item.content)
+                cardRefs = fileRefs.filter { it.tier == 0 }
+                chipRefs = fileRefs.filter { it.tier > 0 }
+                messageImagePaths = fileRefs
+                    .filter { CodeHighlighter.isImage(it.label) || CodeHighlighter.isImage(it.remotePath) }
+                    .map { it.remotePath }
+                    .distinct()
+                boundCardRefs = cardRefs
+                boundMessageImagePaths = messageImagePaths
+            } else {
+                cardRefs = boundCardRefs
+                chipRefs = emptyList()
+                messageImagePaths = boundMessageImagePaths
             }
-            val scopedOpenUrl: (String) -> Unit = { url ->
-                if (messageImagePaths.size > 1) {
-                    val trimmed = url.trim()
-                    val key = normalizePathKey(trimmed)
-                    val matched = messageImagePaths.firstOrNull { path ->
-                        path == trimmed || normalizePathKey(path).equals(key, ignoreCase = true)
+
+            val onRefClick: (ChatFileExtractor.FileRef) -> Unit = { ref ->
+                if (messageImagePaths.size > 1 &&
+                    (CodeHighlighter.isImage(ref.label) || CodeHighlighter.isImage(ref.remotePath))
+                ) {
+                    onPreviewImage(ref.remotePath, messageImagePaths)
+                } else {
+                    onDownloadFile(ref.remotePath, itemCreatedAtMs)
+                }
+            }
+
+            if (contentChanged) {
+                fun normalizePathKey(raw: String): String {
+                    var s = raw.trim().substringBefore('#')
+                    if (s.startsWith("file://", ignoreCase = true)) {
+                        s = s.substring(7)
+                        s = runCatching { URLDecoder.decode(s, "UTF-8") }.getOrDefault(s)
+                        if (s.length >= 3 && s[0] == '/' && s[2] == ':') {
+                            s = s.substring(1)
+                        }
                     }
-                    if (matched != null) {
-                        onPreviewImage(matched, messageImagePaths)
+                    return s.replace('\\', '/')
+                }
+                val scopedOpenUrl: (String) -> Unit = { url ->
+                    if (messageImagePaths.size > 1) {
+                        val trimmed = url.trim()
+                        val key = normalizePathKey(trimmed)
+                        val matched = messageImagePaths.firstOrNull { path ->
+                            path == trimmed || normalizePathKey(path).equals(key, ignoreCase = true)
+                        }
+                        if (matched != null) {
+                            onPreviewImage(matched, messageImagePaths)
+                        } else {
+                            onOpenUrl(url)
+                        }
                     } else {
                         onOpenUrl(url)
                     }
-                } else {
-                    onOpenUrl(url)
                 }
-            }
-            val segments = MarkdownRichSegmenter.splitSegments(item.content)
-            b.llAssistantBlocks.removeAllViews()
-            b.scrollCodeChips.visibility = View.GONE
+                val segments = MarkdownRichSegmenter.splitSegments(item.content)
+                b.llAssistantBlocks.removeAllViews()
+                b.scrollCodeChips.visibility = View.GONE
 
-            if (segments.size == 1 && segments[0] is MarkdownRichSegmenter.Segment.Prose) {
-                b.llAssistantBlocks.visibility = View.GONE
+                if (segments.size == 1 && segments[0] is MarkdownRichSegmenter.Segment.Prose) {
+                    b.llAssistantBlocks.visibility = View.GONE
                 b.tvAssistantContent.visibility = View.VISIBLE
                 b.tvAssistantContent.highlightColor = ContextCompat.getColor(ctx, R.color.text_highlight)
                 markwon.setMarkdown(b.tvAssistantContent, item.content)
@@ -7404,19 +7454,10 @@ class ChatMessageAdapter(
                     }
                 }
             }
-
-            val itemCreatedAtMs = UiFormatHelper.parseIsoUtcMillis(item.createdAt)
-            val cardRefs = fileRefs.filter { it.tier == 0 }
-            val chipRefs = fileRefs.filter { it.tier > 0 }
-            val onRefClick: (ChatFileExtractor.FileRef) -> Unit = { ref ->
-                if (messageImagePaths.size > 1 &&
-                    (CodeHighlighter.isImage(ref.label) || CodeHighlighter.isImage(ref.remotePath))
-                ) {
-                    onPreviewImage(ref.remotePath, messageImagePaths)
-                } else {
-                    onDownloadFile(ref.remotePath, itemCreatedAtMs)
-                }
             }
+
+            boundFileCardsVersion = fileCardsVersion
+            val expectedCardSeq = ++fileCardsBindSeq
 
             b.llFileCards.removeAllViews()
             if (cardRefs.isEmpty()) {
@@ -7535,6 +7576,8 @@ class ChatMessageAdapter(
                                     app.api.fetchFileSize(ref.remotePath, hostTag)
                                 }
                                 if (boundContentKey == expectedKey &&
+                                    fileCardsBindSeq == expectedCardSeq &&
+                                    card.parent === b.llFileCards &&
                                     tvSub.tag == expectedTag &&
                                     app.currentHostEpoch() == hostTag.epoch
                                 ) {
@@ -7556,6 +7599,7 @@ class ChatMessageAdapter(
                     val isApk = ref.label.endsWith(".apk", ignoreCase = true)
                     val existingTask = DownloadTaskStore.peekLatestHostFileTask(hostTag.hostId, ref.remotePath)
                     val isDownloading = existingTask?.status == DownloadTask.STATUS_DOWNLOADING
+                    val isPaused = existingTask?.status == DownloadTask.STATUS_PAUSED && existingTask.downloadedBytes > 0L
                     val isCompletedTask = existingTask?.status == DownloadTask.STATUS_COMPLETED
                     val minFreshAt = itemCreatedAtMs ?: 0L
                     val cachedMeta = app.api.getCachedFileMeta(hostTag.hostId, ref.remotePath, minFreshAtMs = minFreshAt)
@@ -7564,13 +7608,66 @@ class ChatMessageAdapter(
                         DownloadTaskStore.isCompletedTaskStale(existingTask, cachedMeta, itemCreatedAtMs)
                     var isDownloaded = isCompletedTask && !isStaleUpdate
 
-                    fun buildActionHint(downloaded: Boolean, stale: Boolean): String = when {
-                        isDownloading -> {
-                            val pct = if ((existingTask?.totalBytes ?: -1L) > 0L) {
-                                (((existingTask?.downloadedBytes ?: 0L) * 100L) / existingTask!!.totalBytes).toInt().coerceIn(0, 100)
-                            } else -1
-                            if (pct >= 0) "下载中 $pct%" else "后台下载中..."
+                    val taskDownloadedBytes = (existingTask?.downloadedBytes ?: 0L).coerceAtLeast(0L)
+                    val taskTotalBytes = when {
+                        (existingTask?.totalBytes ?: -1L) > 0L -> existingTask!!.totalBytes
+                        cachedSize != null && cachedSize > 0L -> cachedSize
+                        else -> -1L
+                    }
+                    val taskProgressFraction = if (taskTotalBytes > 0L) {
+                        (taskDownloadedBytes.toFloat() / taskTotalBytes.toFloat()).coerceIn(0f, 1f)
+                    } else 0f
+                    val taskProgressPct = if (taskTotalBytes > 0L) {
+                        ((taskDownloadedBytes * 100L) / taskTotalBytes).toInt().coerceIn(0, 100)
+                    } else -1
+
+                    fun buildDownloadSubtext(
+                        downloadedBytes: Long = taskDownloadedBytes,
+                        totalOverride: Long = taskTotalBytes,
+                        speedBps: Long = (existingTask?.speedBps ?: 0L).coerceAtLeast(0L)
+                    ): String {
+                        val dl = downloadedBytes.coerceAtLeast(0L)
+                        val spd = speedBps.coerceAtLeast(0L)
+                        return if (isPaused) {
+                            when {
+                                totalOverride > 0L ->
+                                    "已暂停 · ${DownloadTaskStore.formatBytes(dl)} / ${DownloadTaskStore.formatBytes(totalOverride)}"
+                                dl > 0L ->
+                                    "已暂停 · ${DownloadTaskStore.formatBytes(dl)}"
+                                else -> "已暂停 · 点击继续"
+                            }
+                        } else {
+                            buildString {
+                                when {
+                                    totalOverride > 0L -> {
+                                        append(DownloadTaskStore.formatBytes(dl))
+                                        append(" / ")
+                                        append(DownloadTaskStore.formatBytes(totalOverride))
+                                        if (spd > 0L) {
+                                            append(" · ")
+                                            append(DownloadTaskStore.formatBytes(spd))
+                                            append("/s")
+                                        } else if (dl == 0L) {
+                                            append(" · 连接中")
+                                        }
+                                    }
+                                    dl > 0L -> {
+                                        append("已下载 ")
+                                        append(DownloadTaskStore.formatBytes(dl))
+                                        if (spd > 0L) {
+                                            append(" · ")
+                                            append(DownloadTaskStore.formatBytes(spd))
+                                            append("/s")
+                                        }
+                                    }
+                                    else -> append("正在连接...")
+                                }
+                            }
                         }
+                    }
+
+                    fun buildActionHint(downloaded: Boolean, stale: Boolean): String = when {
+                        isDownloading || isPaused -> buildDownloadSubtext()
                         stale -> "文件已更新，点击下载"
                         downloaded && isApk -> "已下载 · 点击安装"
                         downloaded -> "已下载 · 点击打开"
@@ -7580,10 +7677,47 @@ class ChatMessageAdapter(
                     }
                     val actionHint = buildActionHint(isDownloaded, isStaleUpdate)
 
+                    var cardProgressDrawable: RoundedProgressCardDrawable? = null
                     val card = LinearLayout(ctx).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = android.view.Gravity.CENTER_VERTICAL
-                        setBackgroundResource(R.drawable.bg_tool_card)
+                        if (isDownloading || isPaused) {
+                            val isNight = (ctx.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                                Configuration.UI_MODE_NIGHT_YES
+                            val baseColor = ContextCompat.getColor(ctx, R.color.bg_card_tool)
+                            val borderBase = ContextCompat.getColor(ctx, R.color.border_subtle)
+                            val toneColor = ContextCompat.getColor(
+                                ctx,
+                                if (isPaused) R.color.status_amber else R.color.accent_blue
+                            )
+                            val fillAlpha = when {
+                                isPaused && isNight -> 52
+                                isPaused -> 34
+                                isNight -> 58
+                                else -> 38
+                            }
+                            val strokeAlpha = if (isNight) 96 else 80
+                            val fillColor = ColorUtils.compositeColors(
+                                ColorUtils.setAlphaComponent(toneColor, fillAlpha),
+                                baseColor
+                            )
+                            val strokeColor = ColorUtils.compositeColors(
+                                ColorUtils.setAlphaComponent(toneColor, strokeAlpha),
+                                borderBase
+                            )
+                            val drawable = RoundedProgressCardDrawable(
+                                baseColor = baseColor,
+                                fillColor = fillColor,
+                                strokeColor = strokeColor,
+                                cornerRadiusPx = 12f * dp,
+                                strokeWidthPx = 1f * dp,
+                                initialProgress = taskProgressFraction
+                            )
+                            cardProgressDrawable = drawable
+                            background = drawable
+                        } else {
+                            setBackgroundResource(R.drawable.bg_tool_card)
+                        }
                         setPadding((10 * dp).toInt(), (9 * dp).toInt(), (10 * dp).toInt(), (9 * dp).toInt())
                         isClickable = true
                         isFocusable = true
@@ -7629,7 +7763,7 @@ class ChatMessageAdapter(
                     }
                     val tvSub = TextView(ctx).apply {
                         text = when {
-                            isDownloading -> actionHint
+                            isDownloading || isPaused -> actionHint
                             cachedSize != null && cachedSize > 0L -> "${DownloadTaskStore.formatBytes(cachedSize)} · $actionHint"
                             isDownloaded && (existingTask?.totalBytes ?: -1L) > 0L ->
                                 "${DownloadTaskStore.formatBytes(existingTask!!.totalBytes)} · $actionHint"
@@ -7641,7 +7775,7 @@ class ChatMessageAdapter(
                             ContextCompat.getColor(
                                 ctx,
                                 when {
-                                    isStaleUpdate -> R.color.status_amber
+                                    isStaleUpdate || isPaused -> R.color.status_amber
                                     isDownloaded -> R.color.status_green
                                     else -> R.color.text_muted
                                 }
@@ -7713,6 +7847,8 @@ class ChatMessageAdapter(
                                 scope.launch {
                                     val inspected = ApkInspector.inspect(ctx, existingTask)
                                     if (boundContentKey == expectedKey &&
+                                        fileCardsBindSeq == expectedCardSeq &&
+                                        card.parent === b.llFileCards &&
                                         tvSub.tag == expectedTag &&
                                         app.currentHostEpoch() == hostTag.epoch &&
                                         isDownloaded && !isStaleUpdate
@@ -7757,14 +7893,10 @@ class ChatMessageAdapter(
                     triggerApkInspectIfNeeded()
 
                     var actionPillView: TextView? = null
-                    if (isDownloaded || isStaleUpdate || isDownloading || canPreview) {
+                    if (isDownloaded || isStaleUpdate || isDownloading || isPaused || canPreview) {
                         val pillLabel = when {
-                            isDownloading -> {
-                                val pct = if ((existingTask?.totalBytes ?: -1L) > 0L) {
-                                    (((existingTask?.downloadedBytes ?: 0L) * 100L) / existingTask!!.totalBytes).toInt().coerceIn(0, 100)
-                                } else -1
-                                if (pct >= 0) "$pct%" else "下载中"
-                            }
+                            isDownloading -> if (taskProgressPct >= 0) "$taskProgressPct%" else "下载中"
+                            isPaused -> if (taskProgressPct >= 0) "$taskProgressPct%" else "继续"
                             isStaleUpdate && canPreview -> if (isAudioOrVideo) "播放" else "预览"
                             isStaleUpdate -> "下载"
                             isDownloaded && isApk -> "安装"
@@ -7773,7 +7905,7 @@ class ChatMessageAdapter(
                             else -> "预览"
                         }
                         val pillColor = when {
-                            isStaleUpdate -> ContextCompat.getColor(ctx, R.color.status_amber)
+                            isStaleUpdate || isPaused -> ContextCompat.getColor(ctx, R.color.status_amber)
                             isDownloaded -> ContextCompat.getColor(ctx, R.color.status_green)
                             else -> ContextCompat.getColor(ctx, R.color.accent_blue)
                         }
@@ -7785,7 +7917,7 @@ class ChatMessageAdapter(
                             setBackgroundResource(R.drawable.bg_pill)
                             setPadding((10 * dp).toInt(), (5 * dp).toInt(), (10 * dp).toInt(), (5 * dp).toInt())
                             when {
-                                isStaleUpdate -> setOnClickListener { onRefClick(ref) }
+                                isStaleUpdate || isPaused -> setOnClickListener { onRefClick(ref) }
                                 isDownloaded && existingTask != null && !canPreview -> bindDownloadedDirectOpen(this)
                                 isDownloading -> {
                                     setOnClickListener {
@@ -7831,11 +7963,18 @@ class ChatMessageAdapter(
                                 app.api.fetchFileMeta(ref.remotePath, hostTag, minFreshAtMs = minFreshAt)
                             }
                             if (boundContentKey == expectedKey &&
+                                fileCardsBindSeq == expectedCardSeq &&
+                                card.parent === b.llFileCards &&
                                 tvSub.tag == expectedTag &&
                                 app.currentHostEpoch() == hostTag.epoch
                             ) {
+                                val latestTask = DownloadTaskStore.peekLatestHostFileTask(hostTag.hostId, ref.remotePath)
+                                if (latestTask?.status != existingTask?.status) {
+                                    return@launch
+                                }
                                 val bytes = freshMeta?.bytes ?: -1L
                                 if (isCompletedTask && existingTask != null &&
+                                    latestTask?.id == existingTask.id &&
                                     DownloadTaskStore.isCompletedTaskStale(existingTask, freshMeta, itemCreatedAtMs)
                                 ) {
                                     isStaleUpdate = true
@@ -7859,7 +7998,10 @@ class ChatMessageAdapter(
                                         setTextColor(ContextCompat.getColor(ctx, R.color.status_amber))
                                         setOnClickListener { onRefClick(ref) }
                                     }
-                                } else if (isCompletedTask && existingTask != null && isStaleUpdate) {
+                                } else if (isCompletedTask && existingTask != null &&
+                                    latestTask?.id == existingTask.id &&
+                                    isStaleUpdate
+                                ) {
                                     // HEAD confirmed remote content matches local copy; revert timestamp-fallback stale state.
                                     isStaleUpdate = false
                                     isDownloaded = true
@@ -7881,7 +8023,26 @@ class ChatMessageAdapter(
                                         }
                                     }
                                     triggerApkInspectIfNeeded()
-                                } else if (!apkInspected) {
+                                } else if ((isDownloading || isPaused) && latestTask != null) {
+                                    val liveDl = latestTask.downloadedBytes.coerceAtLeast(0L)
+                                    val liveTotal = when {
+                                        latestTask.totalBytes > 0L -> latestTask.totalBytes
+                                        bytes > 0L -> bytes
+                                        else -> -1L
+                                    }
+                                    val liveSpeed = latestTask.speedBps.coerceAtLeast(0L)
+                                    if (liveTotal > 0L) {
+                                        tvSub.text = buildDownloadSubtext(
+                                            downloadedBytes = liveDl,
+                                            totalOverride = liveTotal,
+                                            speedBps = liveSpeed
+                                        )
+                                        val frac = (liveDl.toFloat() / liveTotal.toFloat()).coerceIn(0f, 1f)
+                                        val pct = ((liveDl * 100L) / liveTotal).toInt().coerceIn(0, 100)
+                                        cardProgressDrawable?.setProgressFraction(frac)
+                                        actionPillView?.text = "$pct%"
+                                    }
+                                } else if (!apkInspected && !isDownloading && !isPaused) {
                                     val hintNow = buildActionHint(isDownloaded, isStaleUpdate)
                                     tvSub.text = if (bytes > 0L) {
                                         "${DownloadTaskStore.formatBytes(bytes)} · $hintNow"
@@ -7895,31 +8056,33 @@ class ChatMessageAdapter(
                 }
             }
 
-            b.llFileChips.removeAllViews()
-            if (chipRefs.isEmpty()) {
-                b.scrollFileChips.visibility = View.GONE
-            } else {
-                b.scrollFileChips.visibility = View.VISIBLE
-                for (ref in chipRefs) {
-                    val chip = TextView(ctx).apply {
-                        text = ref.label
-                        textSize = 12f
-                        setTextColor(ContextCompat.getColor(ctx, R.color.accent_blue))
-                        setBackgroundResource(R.drawable.bg_pill)
-                        setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_download, 0, 0, 0)
-                        compoundDrawablePadding = (5 * dp).toInt()
-                        setPadding((10 * dp).toInt(), (5 * dp).toInt(), (12 * dp).toInt(), (5 * dp).toInt())
-                        isClickable = true
-                        isFocusable = true
-                        setOnClickListener { onRefClick(ref) }
+            if (contentChanged) {
+                b.llFileChips.removeAllViews()
+                if (chipRefs.isEmpty()) {
+                    b.scrollFileChips.visibility = View.GONE
+                } else {
+                    b.scrollFileChips.visibility = View.VISIBLE
+                    for (ref in chipRefs) {
+                        val chip = TextView(ctx).apply {
+                            text = ref.label
+                            textSize = 12f
+                            setTextColor(ContextCompat.getColor(ctx, R.color.accent_blue))
+                            setBackgroundResource(R.drawable.bg_pill)
+                            setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_download, 0, 0, 0)
+                            compoundDrawablePadding = (5 * dp).toInt()
+                            setPadding((10 * dp).toInt(), (5 * dp).toInt(), (12 * dp).toInt(), (5 * dp).toInt())
+                            isClickable = true
+                            isFocusable = true
+                            setOnClickListener { onRefClick(ref) }
+                        }
+                        val lp = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply {
+                            marginEnd = (8 * dp).toInt()
+                        }
+                        b.llFileChips.addView(chip, lp)
                     }
-                    val lp = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply {
-                        marginEnd = (8 * dp).toInt()
-                    }
-                    b.llFileChips.addView(chip, lp)
                 }
             }
         }
@@ -8142,5 +8305,92 @@ class ChatMessageAdapter(
             b.llToolFooter.setOnClickListener(toggleClick)
             b.btnToolCollapseBottom.setOnClickListener(toggleClick)
         }
+    }
+
+    private class RoundedProgressCardDrawable(
+        baseColor: Int,
+        fillColor: Int,
+        strokeColor: Int,
+        private val cornerRadiusPx: Float,
+        private val strokeWidthPx: Float,
+        initialProgress: Float
+    ) : Drawable() {
+        private val basePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = baseColor
+        }
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = fillColor
+        }
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = strokeColor
+            strokeWidth = strokeWidthPx
+        }
+        private val rectF = RectF()
+        private val clipPath = Path()
+        private var progressFraction: Float = sanitizeProgress(initialProgress)
+
+        private fun sanitizeProgress(value: Float): Float =
+            if (value.isNaN()) 0f else value.coerceIn(0f, 1f)
+
+        fun setProgressFraction(fraction: Float) {
+            val clamped = sanitizeProgress(fraction)
+            if (clamped != progressFraction) {
+                progressFraction = clamped
+                invalidateSelf()
+            }
+        }
+
+        override fun onBoundsChange(bounds: Rect) {
+            super.onBoundsChange(bounds)
+            val halfStroke = strokeWidthPx / 2f
+            rectF.set(
+                bounds.left + halfStroke,
+                bounds.top + halfStroke,
+                bounds.right - halfStroke,
+                bounds.bottom - halfStroke
+            )
+            clipPath.reset()
+            if (rectF.width() > 0f && rectF.height() > 0f) {
+                clipPath.addRoundRect(rectF, cornerRadiusPx, cornerRadiusPx, Path.Direction.CW)
+            }
+        }
+
+        override fun draw(canvas: Canvas) {
+            if (bounds.isEmpty || rectF.width() <= 0f || rectF.height() <= 0f) return
+            canvas.drawPath(clipPath, basePaint)
+            if (progressFraction > 0f) {
+                val fillRight = rectF.left + rectF.width() * progressFraction
+                val saveCount = canvas.save()
+                try {
+                    canvas.clipPath(clipPath)
+                    canvas.drawRect(rectF.left, rectF.top, fillRight, rectF.bottom, fillPaint)
+                } finally {
+                    canvas.restoreToCount(saveCount)
+                }
+            }
+            if (strokeWidthPx > 0f) {
+                canvas.drawPath(clipPath, strokePaint)
+            }
+        }
+
+        override fun setAlpha(alpha: Int) {
+            basePaint.alpha = alpha
+            fillPaint.alpha = alpha
+            strokePaint.alpha = alpha
+            invalidateSelf()
+        }
+
+        override fun setColorFilter(colorFilter: ColorFilter?) {
+            basePaint.colorFilter = colorFilter
+            fillPaint.colorFilter = colorFilter
+            strokePaint.colorFilter = colorFilter
+            invalidateSelf()
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
     }
 }
