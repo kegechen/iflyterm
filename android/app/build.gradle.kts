@@ -11,8 +11,8 @@ android {
         applicationId = "io.qzz.ifly.term"
         minSdk = 24
         targetSdk = 35
-        versionCode = 43
-        versionName = "1.0.1"
+        versionCode = 44
+        versionName = "1.1.0"
         manifestPlaceholders["appLabel"] = "iFlyTerm"
         buildConfigField("boolean", "IS_VOICE_BETA", "false")
 
@@ -31,8 +31,8 @@ android {
         create("voiceBeta") {
             dimension = "tier"
             applicationIdSuffix = ".voicebeta"
-            versionCode = 44
-            versionName = "1.0.1-voice"
+            versionCode = 45
+            versionName = "1.1.0-voice"
             manifestPlaceholders["appLabel"] = "iFlyTerm Beta"
             buildConfigField("boolean", "IS_VOICE_BETA", "true")
         }
