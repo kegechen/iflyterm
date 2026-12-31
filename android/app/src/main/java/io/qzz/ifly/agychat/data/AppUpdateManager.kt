@@ -3,6 +3,8 @@ package io.qzz.ifly.agychat.data
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -82,6 +84,7 @@ object AppUpdateManager {
     private const val KEY_BETA_CHANNEL_ENABLED = "beta_channel_enabled"
     private const val AUTO_CHECK_INTERVAL_MS = 6L * 3600L * 1000L
     private const val MAX_CHECKSUMS_SIZE = 256L * 1024L
+    private const val MAX_SIGNATURE_SIZE = 4L * 1024L
     private const val MAX_RELEASE_METADATA_SIZE = 2L * 1024L * 1024L
     private const val MAX_ERROR_BODY_PREVIEW_BYTES = 4L * 1024L
     private const val METADATA_ENRICH_BUDGET_MS = 3_000L
@@ -166,13 +169,22 @@ object AppUpdateManager {
 
     internal data class ProxyTier(val prefix: String, val label: String, val trustedForMetadata: Boolean)
 
-    internal fun buildProxyTiers(context: Context): List<ProxyTier> {
+    internal fun buildProxyTiersForConfig(customProxyRaw: String?): List<ProxyTier> {
         val out = mutableListOf<ProxyTier>()
         val seen = mutableSetOf<String>()
-        val primary = getPrimaryProxy(context)
-        if (primary.isNotEmpty() && seen.add(primary.lowercase(Locale.ROOT))) {
-            val host = primary.toHttpUrlOrNull()?.host.orEmpty().ifBlank { primary }
-            out.add(ProxyTier(primary, "$host 加速", trustedForMetadata = true))
+        val customNorm = normalizeHttpsProxyPrefix(customProxyRaw.orEmpty()).orEmpty()
+        val defaultNorm = normalizeHttpsProxyPrefix(DEFAULT_CF_PROXY).orEmpty()
+        if (customNorm.isNotEmpty() && !customNorm.equals(defaultNorm, ignoreCase = true)) {
+            if (seen.add(customNorm.lowercase(Locale.ROOT))) {
+                val host = customNorm.toHttpUrlOrNull()?.host.orEmpty().ifBlank { customNorm }
+                // Security invariant: custom_gh_proxy is acceleration-only and NEVER trusted for
+                // unsigned metadata; SHA256SUMS.txt MUST still pass Ed25519 signature verification.
+                out.add(ProxyTier(customNorm, "自定义代理 ($host)", trustedForMetadata = false))
+            }
+        }
+        if (defaultNorm.isNotEmpty() && seen.add(defaultNorm.lowercase(Locale.ROOT))) {
+            val host = defaultNorm.toHttpUrlOrNull()?.host.orEmpty().ifBlank { defaultNorm }
+            out.add(ProxyTier(defaultNorm, "$host 加速", trustedForMetadata = true))
         }
         for (pub in PUBLIC_GH_PROXIES) {
             val norm = normalizeHttpsProxyPrefix(pub).orEmpty()
@@ -183,6 +195,11 @@ object AppUpdateManager {
         }
         out.add(ProxyTier("", "GitHub 直连", trustedForMetadata = true))
         return out
+    }
+
+    internal fun buildProxyTiers(context: Context): List<ProxyTier> {
+        val saved = prefs(context).getString(KEY_CUSTOM_PROXY, null)?.trim()
+        return buildProxyTiersForConfig(saved)
     }
 
     internal fun buildTierUrl(prefix: String, rawGithubUrl: String): String {
@@ -273,6 +290,22 @@ object AppUpdateManager {
         object TooLarge : BoundedReadResult()
         data class Failed(val reason: String) : BoundedReadResult()
     }
+
+    private sealed class BoundedBytesResult {
+        data class Ok(val bytes: ByteArray) : BoundedBytesResult()
+        object TooLarge : BoundedBytesResult()
+        data class Failed(val reason: String) : BoundedBytesResult()
+    }
+
+    private sealed class VerifiedSumsResult {
+        data class Ok(val text: String) : VerifiedSumsResult()
+        data class Failure(val reason: String, val rateLimited: Boolean = false) : VerifiedSumsResult()
+    }
+
+    data class ApkVerifyResult(
+        val ok: Boolean,
+        val error: String = ""
+    )
 
     fun checkAndPromptIfNeeded(
         activity: Activity,
@@ -376,7 +409,8 @@ object AppUpdateManager {
         preferBeta: Boolean = false,
         skippedVersion: String = ""
     ): ReleaseFetchResult {
-        val trustedTiers = buildProxyTiers(context).filter { it.trustedForMetadata }
+        val allTiers = buildProxyTiers(context)
+        val trustedTiers = allTiers.filter { it.trustedForMetadata }
         if (trustedTiers.isEmpty()) {
             return ReleaseFetchResult.Failure(
                 userMessage = "检查更新失败：未配置可信 HTTPS 更新通道"
@@ -386,60 +420,35 @@ object AppUpdateManager {
         val failureReasons = mutableListOf<String>()
         var hitRateLimit = false
 
-        // 1. Primary channel (zero GitHub API rate limit): SHA256SUMS.txt via trusted tiers (CF -> Direct GitHub).
+        // 1. Primary channel (zero GitHub API rate limit): SHA256SUMS.txt + SHA256SUMS.txt.sig
+        //    with mandatory Fail-Closed Ed25519 verification against the embedded release public key.
+        //    All tiers (including custom_gh_proxy acceleration) are eligible here ONLY because every
+        //    byte of SHA256SUMS.txt is cryptographically authenticated by Ed25519.
         val sumsRawUrl = "https://github.com/$REPO_SLUG/releases/latest/download/SHA256SUMS.txt"
-        for (tier in trustedTiers) {
-            val reqUrl = buildTierUrl(tier.prefix, sumsRawUrl)
-            if (reqUrl.toHttpUrlOrNull()?.isHttps != true) {
-                failureReasons.add("${tier.label} 校验清单 URL 非 HTTPS")
-                continue
-            }
-            try {
-                val req = Request.Builder()
-                    .url(reqUrl)
-                    .header("User-Agent", ua)
-                    .build()
-                checkClient.newCall(req).execute().use { resp ->
-                    if (isHttpsDowngradeRedirect(resp) || hasNonHttpsHop(resp)) {
-                        failureReasons.add("${tier.label} 校验清单拒绝非 HTTPS 重定向 (HTTP ${resp.code})")
-                        return@use
-                    }
-                    if (!resp.isSuccessful) {
-                        val preview = readErrorPreviewIfNeeded(resp)
-                        if (isRateLimitResponse(resp, preview)) hitRateLimit = true
-                        failureReasons.add(describeHttpFailure(tier.label, "校验清单", resp, preview))
-                        return@use
-                    }
-                    when (val readRes = readBodyTextBounded(resp, MAX_CHECKSUMS_SIZE)) {
-                        BoundedReadResult.TooLarge -> {
-                            failureReasons.add("${tier.label} 校验清单超过安全大小上限")
-                            return@use
-                        }
-                        is BoundedReadResult.Failed -> {
-                            failureReasons.add("${tier.label} 校验清单读取失败：${readRes.reason}")
-                            return@use
-                        }
-                        is BoundedReadResult.Ok -> {
-                            val parsed = parseFromSha256Sums(readRes.text, tier.label, preferBeta)
-                            if (parsed != null) {
-                                DiagLogStore.log("Update", "SHA256SUMS check succeeded via ${tier.label}: ${parsed.versionTag} (beta=${parsed.isBetaPackage})")
-                                val needsEnrich = shouldOfferUpdate(parsed, currentVersion, currentIsBeta, preferBeta) &&
-                                    !skippedVersion.equals(parsed.versionTag, ignoreCase = true)
-                                val finalInfo = if (needsEnrich) {
-                                    enrichReleaseMetadataBestEffort(trustedTiers, ua, parsed)
-                                } else {
-                                    parsed
-                                }
-                                return ReleaseFetchResult.Success(finalInfo)
-                            }
-                            failureReasons.add("${tier.label} 校验清单未包含有效安装包条目")
-                        }
-                    }
+        for (tier in allTiers) {
+            when (val res = fetchVerifiedSha256Sums(tier, sumsRawUrl, ua)) {
+                is VerifiedSumsResult.Failure -> {
+                    if (res.rateLimited) hitRateLimit = true
+                    failureReasons.add(res.reason)
                 }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                failureReasons.add("${tier.label} 校验清单失败：${describeThrowable(t)}")
+                is VerifiedSumsResult.Ok -> {
+                    val parsed = parseFromSha256Sums(res.text, tier.label, preferBeta)
+                    if (parsed != null) {
+                        DiagLogStore.log(
+                            "Update",
+                            "Verified SHA256SUMS (Ed25519 OK) via ${tier.label}: ${parsed.versionTag} (beta=${parsed.isBetaPackage})"
+                        )
+                        val needsEnrich = shouldOfferUpdate(parsed, currentVersion, currentIsBeta, preferBeta) &&
+                            !skippedVersion.equals(parsed.versionTag, ignoreCase = true)
+                        val finalInfo = if (needsEnrich) {
+                            enrichReleaseMetadataBestEffort(trustedTiers, ua, parsed)
+                        } else {
+                            parsed
+                        }
+                        return ReleaseFetchResult.Success(finalInfo)
+                    }
+                    failureReasons.add("${tier.label} 校验清单未包含有效安装包条目")
+                }
             }
         }
 
@@ -785,11 +794,11 @@ object AppUpdateManager {
         return false
     }
 
-    private fun readBodyTextBounded(resp: Response, maxBytes: Long): BoundedReadResult {
-        val body = resp.body ?: return BoundedReadResult.Ok("")
+    private fun readBodyBytesBounded(resp: Response, maxBytes: Long): BoundedBytesResult {
+        val body = resp.body ?: return BoundedBytesResult.Ok(ByteArray(0))
         val declaredLen = body.contentLength()
         if (declaredLen > maxBytes) {
-            return BoundedReadResult.TooLarge
+            return BoundedBytesResult.TooLarge
         }
         return try {
             body.byteStream().use { input ->
@@ -801,17 +810,107 @@ object AppUpdateManager {
                     if (n <= 0) break
                     total += n
                     if (total > maxBytes) {
-                        return BoundedReadResult.TooLarge
+                        return BoundedBytesResult.TooLarge
                     }
                     out.write(buf, 0, n)
                 }
-                BoundedReadResult.Ok(String(out.toByteArray(), Charsets.UTF_8))
+                BoundedBytesResult.Ok(out.toByteArray())
             }
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            BoundedReadResult.Failed(describeThrowable(t))
+            BoundedBytesResult.Failed(describeThrowable(t))
         }
+    }
+
+    private fun readBodyTextBounded(resp: Response, maxBytes: Long): BoundedReadResult {
+        return when (val r = readBodyBytesBounded(resp, maxBytes)) {
+            is BoundedBytesResult.Ok -> BoundedReadResult.Ok(String(r.bytes, Charsets.UTF_8))
+            BoundedBytesResult.TooLarge -> BoundedReadResult.TooLarge
+            is BoundedBytesResult.Failed -> BoundedReadResult.Failed(r.reason)
+        }
+    }
+
+    /**
+     * Fetches `SHA256SUMS.txt` and its companion `SHA256SUMS.txt.sig` from [tier] and verifies
+     * the exact raw bytes against the embedded Ed25519 release public key (Fail-Closed).
+     */
+    private fun fetchVerifiedSha256Sums(
+        tier: ProxyTier,
+        sumsRawUrl: String,
+        ua: String
+    ): VerifiedSumsResult {
+        val reqSumsUrl = buildTierUrl(tier.prefix, sumsRawUrl)
+        val reqSigUrl = buildTierUrl(tier.prefix, "$sumsRawUrl.sig")
+        if (reqSumsUrl.toHttpUrlOrNull()?.isHttps != true || reqSigUrl.toHttpUrlOrNull()?.isHttps != true) {
+            return VerifiedSumsResult.Failure("${tier.label} 校验清单 URL 非 HTTPS")
+        }
+        val sumsBytes: ByteArray = try {
+            val req = Request.Builder()
+                .url(reqSumsUrl)
+                .header("User-Agent", ua)
+                .build()
+            checkClient.newCall(req).execute().use { resp ->
+                if (isHttpsDowngradeRedirect(resp) || hasNonHttpsHop(resp)) {
+                    return VerifiedSumsResult.Failure("${tier.label} 校验清单拒绝非 HTTPS 重定向 (HTTP ${resp.code})")
+                }
+                if (!resp.isSuccessful) {
+                    val preview = readErrorPreviewIfNeeded(resp)
+                    return VerifiedSumsResult.Failure(
+                        describeHttpFailure(tier.label, "校验清单", resp, preview),
+                        rateLimited = isRateLimitResponse(resp, preview)
+                    )
+                }
+                when (val readRes = readBodyBytesBounded(resp, MAX_CHECKSUMS_SIZE)) {
+                    BoundedBytesResult.TooLarge ->
+                        return VerifiedSumsResult.Failure("${tier.label} 校验清单超过安全大小上限")
+                    is BoundedBytesResult.Failed ->
+                        return VerifiedSumsResult.Failure("${tier.label} 校验清单读取失败：${readRes.reason}")
+                    is BoundedBytesResult.Ok -> readRes.bytes
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            return VerifiedSumsResult.Failure("${tier.label} 校验清单失败：${describeThrowable(t)}")
+        }
+
+        val sigText: String = try {
+            val req = Request.Builder()
+                .url(reqSigUrl)
+                .header("User-Agent", ua)
+                .build()
+            checkClient.newCall(req).execute().use { resp ->
+                if (isHttpsDowngradeRedirect(resp) || hasNonHttpsHop(resp)) {
+                    return VerifiedSumsResult.Failure("${tier.label} 签名文件拒绝非 HTTPS 重定向 (HTTP ${resp.code})")
+                }
+                if (!resp.isSuccessful) {
+                    val preview = readErrorPreviewIfNeeded(resp)
+                    return VerifiedSumsResult.Failure(
+                        describeHttpFailure(tier.label, "签名文件", resp, preview),
+                        rateLimited = isRateLimitResponse(resp, preview)
+                    )
+                }
+                when (val readRes = readBodyTextBounded(resp, MAX_SIGNATURE_SIZE)) {
+                    BoundedReadResult.TooLarge ->
+                        return VerifiedSumsResult.Failure("${tier.label} 签名文件超过安全大小上限")
+                    is BoundedReadResult.Failed ->
+                        return VerifiedSumsResult.Failure("${tier.label} 签名文件读取失败：${readRes.reason}")
+                    is BoundedReadResult.Ok -> readRes.text
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            return VerifiedSumsResult.Failure("${tier.label} 签名文件获取失败：${describeThrowable(t)}")
+        }
+
+        val verifyRes = Ed25519Verifier.verifyReleaseChecksumsSignature(sumsBytes, sigText)
+        if (!verifyRes.ok) {
+            DiagLogStore.log("UpdateSecurity", "Ed25519 verify failed on ${tier.label}: ${verifyRes.error}")
+            return VerifiedSumsResult.Failure("${tier.label} ${verifyRes.error}")
+        }
+        return VerifiedSumsResult.Ok(String(sumsBytes, Charsets.UTF_8))
     }
 
     private fun readErrorPreviewIfNeeded(resp: Response): String {
@@ -859,7 +958,10 @@ object AppUpdateManager {
         return reasons.joinToString("；").take(140)
     }
 
-    /** Fetch authoritative SHA-256 ONLY from trusted tiers (primary proxy or direct GitHub). */
+    /**
+     * Fetch authoritative SHA-256 with mandatory Fail-Closed Ed25519 verification of
+     * `SHA256SUMS.txt` + `SHA256SUMS.txt.sig`.
+     */
     internal fun fetchExpectedSha256(context: Context, info: ReleaseUpdateInfo): String {
         val prefilled = info.expectedSha256.trim().lowercase(Locale.ROOT)
         if (isValidHexSha256(prefilled)) return prefilled
@@ -867,39 +969,114 @@ object AppUpdateManager {
         if (!isSafeApkVersionTag(info.versionTag) || !isSafeReleaseTag(assetTag) || !isSafeApkName(info.apkName)) return ""
         if (!isValidReleaseAssetUrl(info.sha256RawUrl, assetTag, "SHA256SUMS.txt")) return ""
         val ua = "iFlyTerm-Android/${BuildConfig.VERSION_NAME}"
-        for (tier in buildProxyTiers(context).filter { it.trustedForMetadata }) {
-            val reqUrl = buildTierUrl(tier.prefix, info.sha256RawUrl)
-            if (reqUrl.toHttpUrlOrNull()?.isHttps != true) continue
-            try {
-                val req = Request.Builder()
-                    .url(reqUrl)
-                    .header("User-Agent", ua)
-                    .build()
-                checkClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful || isHttpsDowngradeRedirect(resp) || hasNonHttpsHop(resp)) return@use
-                    val readRes = readBodyTextBounded(resp, MAX_CHECKSUMS_SIZE)
-                    if (readRes !is BoundedReadResult.Ok) return@use
-                    for (rawLine in readRes.text.lineSequence()) {
-                        val trimmed = rawLine.trim()
-                        if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
-                        val parts = trimmed.split(whitespaceRe, limit = 2)
-                        if (parts.size != 2) continue
-                        val hex = parts[0].trim().lowercase(Locale.ROOT)
-                        val fileName = parts[1].trim()
-                            .removePrefix("*")
-                            .replace('\\', '/')
-                            .substringAfterLast('/')
-                        if (fileName.equals(info.apkName, ignoreCase = true) && isValidHexSha256(hex)) {
-                            return hex
-                        }
-                    }
+        for (tier in buildProxyTiers(context)) {
+            val verified = fetchVerifiedSha256Sums(tier, info.sha256RawUrl, ua)
+            if (verified !is VerifiedSumsResult.Ok) continue
+            for (rawLine in verified.text.lineSequence()) {
+                val trimmed = rawLine.trim()
+                if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+                val parts = trimmed.split(whitespaceRe, limit = 2)
+                if (parts.size != 2) continue
+                val hex = parts[0].trim().lowercase(Locale.ROOT)
+                val fileName = parts[1].trim()
+                    .removePrefix("*")
+                    .replace('\\', '/')
+                    .substringAfterLast('/')
+                if (fileName.equals(info.apkName, ignoreCase = true) && isValidHexSha256(hex)) {
+                    return hex
                 }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Throwable) {
             }
         }
         return ""
+    }
+
+    /**
+     * Fail-Closed verification before installing any self-update APK:
+     * 1. Archive packageName MUST equal the currently installed app's packageName.
+     * 2. Archive signing certificate SHA-256 set MUST match the installed app's signing certificate set.
+     * On any mismatch or unreadable archive, deletes the suspect APK if [deleteOnMismatch] is true.
+     */
+    internal fun verifyApkPackageAndSignature(
+        context: Context,
+        apkFile: File,
+        deleteOnMismatch: Boolean = true
+    ): ApkVerifyResult {
+        if (!apkFile.isFile || apkFile.length() <= 0L) {
+            return ApkVerifyResult(false, "安装包文件不存在或为空")
+        }
+        val pm = context.packageManager
+        val expectedPkg = context.packageName
+        val archiveInfo: PackageInfo? = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageArchiveInfo(
+                    apkFile.absolutePath,
+                    PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
+                )
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                @Suppress("DEPRECATION")
+                pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.GET_SIGNING_CERTIFICATES)
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.GET_SIGNATURES)
+            }
+        }.getOrNull()
+
+        if (archiveInfo == null) {
+            if (deleteOnMismatch) runCatching { apkFile.delete() }
+            DiagLogStore.log("UpdateSecurity", "Blocked APK install: unreadable archive ${apkFile.name}")
+            return ApkVerifyResult(false, "安装包解析失败或已损坏，已拦截并清理")
+        }
+        if (archiveInfo.packageName != expectedPkg) {
+            if (deleteOnMismatch) runCatching { apkFile.delete() }
+            DiagLogStore.log("UpdateSecurity", "Blocked APK install: packageName mismatch (${archiveInfo.packageName} != $expectedPkg)")
+            return ApkVerifyResult(false, "安装包应用包名不匹配（${archiveInfo.packageName}），已阻止安装并清理")
+        }
+
+        val installedInfo: PackageInfo? = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(
+                    expectedPkg,
+                    PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
+                )
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(expectedPkg, PackageManager.GET_SIGNING_CERTIFICATES)
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(expectedPkg, PackageManager.GET_SIGNATURES)
+            }
+        }.getOrNull()
+
+        val archiveDigests = extractSigningCertSha256Set(archiveInfo)
+        val installedDigests = installedInfo?.let { extractSigningCertSha256Set(it) }.orEmpty()
+        if (archiveDigests.isEmpty() || installedDigests.isEmpty() || archiveDigests != installedDigests) {
+            if (deleteOnMismatch) runCatching { apkFile.delete() }
+            DiagLogStore.log(
+                "UpdateSecurity",
+                "Blocked APK install: signing certificate SHA-256 mismatch (archive=${archiveDigests.size}, installed=${installedDigests.size})"
+            )
+            return ApkVerifyResult(false, "安装包签名证书与当前应用不一致，疑似被重打包篡改，已阻止安装并清理")
+        }
+        return ApkVerifyResult(true)
+    }
+
+    private fun extractSigningCertSha256Set(pi: PackageInfo): Set<String> {
+        val rawSigs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val si = pi.signingInfo ?: return emptySet()
+            if (si.hasMultipleSigners()) si.apkContentsSigners else si.signingCertificateHistory
+        } else {
+            @Suppress("DEPRECATION")
+            pi.signatures
+        } ?: return emptySet()
+        val md = MessageDigest.getInstance("SHA-256")
+        val out = LinkedHashSet<String>(rawSigs.size)
+        for (sig in rawSigs) {
+            val bytes = sig?.toByteArray() ?: continue
+            if (bytes.isEmpty()) continue
+            val digest = md.digest(bytes).joinToString("") { "%02x".format(it) }
+            out.add(digest)
+        }
+        return out
     }
 
     internal fun sha256File(file: File): String {
@@ -985,7 +1162,7 @@ object AppUpdateManager {
             }
             if (activity.isFinishing || activity.isDestroyed) return@launch
             if (alreadyVerifiedReady && task.localPath.isNotBlank()) {
-                launchApkInstaller(activity, File(task.localPath))
+                launchApkInstaller(activity, File(task.localPath), preVerified = true)
                 return@launch
             }
             val anchor: View? = activity.findViewById(android.R.id.content)
@@ -1005,7 +1182,18 @@ object AppUpdateManager {
         }
     }
 
-    internal fun launchApkInstaller(activity: Activity, apkFile: File) {
+    internal fun launchApkInstaller(
+        activity: Activity,
+        apkFile: File,
+        preVerified: Boolean = false
+    ) {
+        if (!preVerified) {
+            val verify = verifyApkPackageAndSignature(activity, apkFile, deleteOnMismatch = true)
+            if (!verify.ok) {
+                Toast.makeText(activity, verify.error.ifBlank { "安装包签名校验失败，已阻止安装" }, Toast.LENGTH_LONG).show()
+                return
+            }
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !activity.packageManager.canRequestPackageInstalls()) {
             Toast.makeText(activity, "请先允许「安装未知应用」权限，返回后可在下载管理中一键安装", Toast.LENGTH_LONG).show()
             runCatching {

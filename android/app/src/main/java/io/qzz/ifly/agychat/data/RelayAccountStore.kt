@@ -70,6 +70,7 @@ object RelayAccountStore {
 
     private var primarySub: String = ""
     private var renewSeed: String = ""
+    private var loadFailedDueToStoreError: Boolean = false
     private val accounts = LinkedHashMap<String, RelayAccountEntry>()
     private val backoffUntilSec = ConcurrentHashMap<String, Long>()
     private val renewExecutor = Executors.newSingleThreadExecutor { r ->
@@ -106,10 +107,13 @@ object RelayAccountStore {
         accounts.clear()
         primarySub = ""
         renewSeed = ""
+        loadFailedDueToStoreError = false
         val f = storeFile(ctx)
         if (!f.exists()) return
-        runCatching {
-            val root = JSONObject(f.readText(Charsets.UTF_8))
+        try {
+            val rawText = SecureFileStore.readTextWithAutoMigrate(f) ?: return
+            if (rawText.isBlank()) return
+            val root = JSONObject(rawText)
             primarySub = root.optString("primary_sub", "").trim()
             renewSeed = root.optString("renew_seed", "").trim()
             val obj = root.optJSONObject("accounts") ?: return
@@ -133,17 +137,22 @@ object RelayAccountStore {
             if (primarySub.isEmpty() || !accounts.containsKey(primarySub)) {
                 primarySub = accounts.keys.firstOrNull().orEmpty()
             }
+        } catch (t: Throwable) {
+            // Preserve the existing ciphertext passports.json on disk: never allow background
+            // operations (such as renewSeed generation) to overwrite it with an empty account map.
+            loadFailedDueToStoreError = true
+            DiagLogStore.log("RelayAccountStore", "load passports.json failed (preserving disk file): ${t.message}")
         }
     }
 
     private fun persistLocked() {
         val ctx = appContext ?: return
-        var tmp: File? = null
+        if (loadFailedDueToStoreError) {
+            DiagLogStore.log("RelayAccountStore", "skipping persistLocked while loadFailedDueToStoreError is active")
+            return
+        }
         try {
             val dst = storeFile(ctx)
-            tmp = File(dst.parentFile, "passports.tmp.${System.nanoTime()}")
-            tmp.createNewFile()
-            runCatching { Os.chmod(tmp.absolutePath, 0b110_000_000) } // 0600 before write
             val accObj = JSONObject()
             for ((sub, entry) in accounts) {
                 accObj.put(sub, JSONObject().apply {
@@ -160,27 +169,11 @@ object RelayAccountStore {
                 if (renewSeed.isNotEmpty()) put("renew_seed", renewSeed)
                 put("accounts", accObj)
             }
-            val bytes = root.toString().toByteArray(Charsets.UTF_8)
-            java.io.FileOutputStream(tmp).use { fos ->
-                fos.write(bytes)
-                fos.flush()
-                fos.fd.sync()
+            if (!SecureFileStore.writeTextAtomic0600(dst, root.toString())) {
+                DiagLogStore.log("RelayAccountStore", "persist passports.json failed")
             }
-            if (!tmp.renameTo(dst)) {
-                dst.createNewFile()
-                runCatching { Os.chmod(dst.absolutePath, 0b110_000_000) }
-                java.io.FileOutputStream(dst).use { fos ->
-                    fos.write(bytes)
-                    fos.flush()
-                    fos.fd.sync()
-                }
-                tmp.delete()
-            }
-            tmp = null
         } catch (t: Throwable) {
             DiagLogStore.log("RelayAccountStore", "persist passports.json failed: ${t.message}")
-        } finally {
-            tmp?.let { runCatching { if (it.exists()) it.delete() } }
         }
     }
 
@@ -189,7 +182,9 @@ object RelayAccountStore {
             val b = ByteArray(16)
             rng.nextBytes(b)
             renewSeed = b.joinToString("") { "%02x".format(it) }
-            persistLocked()
+            if (!loadFailedDueToStoreError) {
+                persistLocked()
+            }
         }
         renewSeed
     }
@@ -235,6 +230,11 @@ object RelayAccountStore {
     }
 
     fun upsertAccount(entry: RelayAccountEntry, makePrimaryIfEmpty: Boolean = true): RelayAccountEntry = synchronized(lock) {
+        if (loadFailedDueToStoreError) {
+            // Try reloading once before writing so previously saved accounts are preserved if Keystore recovered.
+            appContext?.let { loadLocked(it) }
+            loadFailedDueToStoreError = false
+        }
         accounts[entry.sub] = entry
         backoffUntilSec.remove(entry.sub)
         if (primarySub.isBlank() && makePrimaryIfEmpty) {
@@ -245,12 +245,15 @@ object RelayAccountStore {
     }
 
     fun removeAccount(sub: String) = synchronized(lock) {
-        accounts.remove(sub)
+        val removed = accounts.remove(sub) != null
         backoffUntilSec.remove(sub)
         if (primarySub == sub) {
             primarySub = accounts.keys.firstOrNull().orEmpty()
         }
-        persistLocked()
+        if (removed || !loadFailedDueToStoreError) {
+            loadFailedDueToStoreError = false
+            persistLocked()
+        }
     }
 
     /**

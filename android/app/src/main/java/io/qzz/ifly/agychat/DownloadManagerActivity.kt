@@ -947,7 +947,7 @@ class DownloadManagerActivity : AppCompatActivity() {
             }
         }
         sheet.setContentView(root)
-        sheet.show()
+        ThemeHelper.safeShowSheet(this, sheet)
     }
 
     private fun copyTextToClipboard(label: String, text: String) {
@@ -1036,18 +1036,30 @@ class DownloadManagerActivity : AppCompatActivity() {
             Toast.makeText(this, "缺少权威 SHA-256 校验值，已拒绝不安全安装", Toast.LENGTH_LONG).show()
             return
         }
-        Toast.makeText(this, "正在复核安装包 SHA-256...", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "正在复核安装包完整性与签名...", Toast.LENGTH_SHORT).show()
+        val appCtx = applicationContext
         scope.launch {
-            val matched = withContext(Dispatchers.IO) {
-                runCatching { AppUpdateManager.sha256File(localFile) }.getOrDefault("")
+            val (shaMatched, sigCheck) = withContext(Dispatchers.IO) {
+                val shaOk = runCatching { AppUpdateManager.sha256File(localFile) }.getOrDefault("")
                     .equals(expectedSha, ignoreCase = true)
+                if (!shaOk) {
+                    runCatching { localFile.delete() }
+                    false to AppUpdateManager.ApkVerifyResult(false, "SHA-256 校验失败，安装包可能已被篡改，已阻止安装并清理")
+                } else {
+                    true to AppUpdateManager.verifyApkPackageAndSignature(appCtx, localFile, deleteOnMismatch = true)
+                }
             }
             if (isFinishing || isDestroyed) return@launch
-            if (!matched) {
-                Toast.makeText(this@DownloadManagerActivity, "SHA-256 校验失败，安装包可能已被篡改，已阻止安装", Toast.LENGTH_LONG).show()
+            if (!shaMatched || !sigCheck.ok) {
+                markFileMissingAndRefresh(task)
+                Toast.makeText(
+                    this@DownloadManagerActivity,
+                    sigCheck.error.ifBlank { "安装包安全校验失败，已阻止安装并清理" },
+                    Toast.LENGTH_LONG
+                ).show()
                 return@launch
             }
-            AppUpdateManager.launchApkInstaller(this@DownloadManagerActivity, localFile)
+            AppUpdateManager.launchApkInstaller(this@DownloadManagerActivity, localFile, preVerified = true)
         }
     }
 

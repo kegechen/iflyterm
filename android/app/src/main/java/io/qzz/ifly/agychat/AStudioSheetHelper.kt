@@ -759,8 +759,9 @@ object AStudioSheetHelper {
             cancelAction()
             activeJob?.cancel()
         }
-        sheet.show()
-        loadAndRender(false)
+        if (ThemeHelper.safeShowSheet(activity, sheet)) {
+            loadAndRender(false)
+        }
     }
 
     fun showModelSheet(
@@ -1036,7 +1037,7 @@ object AStudioSheetHelper {
             loadJob?.cancel()
             applyJob?.cancel()
         }
-        sheet.show()
+        ThemeHelper.safeShowSheet(activity, sheet)
     }
 
     private fun decodeBase64DataUrl(dataUrl: String): Bitmap? {

@@ -60,6 +60,9 @@ var (
 	pairMu     sync.Mutex
 	pairGen    uint64
 	pairCancel context.CancelFunc
+
+	closingTsnetMu    sync.Mutex
+	closingTsnetByDir = make(map[string]chan struct{})
 )
 
 func truncateUTF8Runes(s string, maxRunes int) string {
@@ -275,6 +278,15 @@ type engineHandles struct {
 	relay     *relayTunnelManager
 }
 
+func (h engineHandles) isEmpty() bool {
+	return h.cancel == nil &&
+		h.tsCancel == nil &&
+		h.proxy == nil &&
+		h.relay == nil &&
+		h.transport == nil &&
+		h.server == nil
+}
+
 func (h engineHandles) closeAll() {
 	if h.cancel != nil {
 		h.cancel()
@@ -300,6 +312,91 @@ func (h engineHandles) closeAll() {
 			_ = h.server.Close()
 		}()
 	}
+}
+
+func normalizeTsnetDirKey(dir string) string {
+	d := strings.TrimSpace(dir)
+	if d == "" {
+		return ""
+	}
+	return filepath.Clean(d)
+}
+
+func waitClosingTsnetDir(stateDir string, maxWait time.Duration) {
+	key := normalizeTsnetDirKey(stateDir)
+	if key == "" {
+		return
+	}
+	deadline := time.NewTimer(maxWait)
+	defer deadline.Stop()
+	for {
+		closingTsnetMu.Lock()
+		ch := closingTsnetByDir[key]
+		closingTsnetMu.Unlock()
+		if ch == nil {
+			return
+		}
+		select {
+		case <-ch:
+		case <-deadline.C:
+			appendDiagLog("bridge", fmt.Sprintf("waitClosingTsnetDir(%s) timed out after %v; proceeding", key, maxWait))
+			return
+		}
+	}
+}
+
+// closeHandlesAsync tears down detached engine handles on a background goroutine with a
+// bounded watchdog log so host/network switches never stall the serialized tunnelExecutor.
+// Caller must have already bumped bridgeGen via detachEngineLocked (or partial hot-swap).
+func closeHandlesAsync(h engineHandles, reason string) {
+	if h.isEmpty() {
+		return
+	}
+	// Cancel contexts immediately on the caller thread so stale dials abort right away.
+	if h.cancel != nil {
+		h.cancel()
+		h.cancel = nil
+	}
+	if h.tsCancel != nil {
+		h.tsCancel()
+		h.tsCancel = nil
+	}
+	var dirKey string
+	var dirDone chan struct{}
+	if h.server != nil {
+		dirKey = normalizeTsnetDirKey(h.server.Dir)
+		if dirKey != "" {
+			dirDone = make(chan struct{})
+			closingTsnetMu.Lock()
+			closingTsnetByDir[dirKey] = dirDone
+			closingTsnetMu.Unlock()
+		}
+	}
+	go func() {
+		done := make(chan struct{})
+		go func() {
+			defer func() {
+				if dirDone != nil {
+					closingTsnetMu.Lock()
+					if closingTsnetByDir[dirKey] == dirDone {
+						delete(closingTsnetByDir, dirKey)
+					}
+					closingTsnetMu.Unlock()
+					close(dirDone)
+				}
+				close(done)
+			}()
+			defer func() { _ = recover() }()
+			h.closeAll()
+		}()
+		timer := time.NewTimer(3 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+			appendDiagLog("bridge", fmt.Sprintf("async closeAll(%s) exceeded 3s watchdog; continuing in background", reason))
+		}
+	}()
 }
 
 // detachEngineLocked swaps out active engine pointers under bridgeMu so I/O Close happens unlocked.
@@ -476,6 +573,7 @@ func tsnet_logout() {
 
 	h.closeAll()
 	if stateDir != "" {
+		waitClosingTsnetDir(stateDir, 3*time.Second)
 		_ = os.RemoveAll(stateDir)
 		_ = os.MkdirAll(stateDir, 0700)
 	}
@@ -731,7 +829,7 @@ func relay_start(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cDeviceID *C
 			LastError: "公网中转参数不完整，请在连接设置中粘贴有效的配对链接",
 		}
 		bridgeMu.Unlock()
-		old.closeAll()
+		closeHandlesAsync(old, "relay_start_invalid")
 		return -1
 	}
 
@@ -747,7 +845,7 @@ func relay_start(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cDeviceID *C
 			LastError: "加载手机加密身份失败: " + redactTsnetText(err.Error()),
 		}
 		bridgeMu.Unlock()
-		old.closeAll()
+		closeHandlesAsync(old, "relay_start_identity_err")
 		return -1
 	}
 
@@ -766,7 +864,7 @@ func relay_start(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cDeviceID *C
 			LastError: "listen loopback failed: " + redactTsnetText(err.Error()),
 		}
 		bridgeMu.Unlock()
-		old.closeAll()
+		closeHandlesAsync(old, "relay_start_listen_err")
 		return -1
 	}
 	proxyPort := ln.Addr().(*net.TCPAddr).Port
@@ -775,7 +873,7 @@ func relay_start(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cDeviceID *C
 	old := detachEngineLocked()
 	gen := bridgeGen
 	bridgeMu.Unlock()
-	old.closeAll()
+	closeHandlesAsync(old, "relay_start")
 
 	mgr := newRelayTunnelManager(relayClientConfig{
 		StateDir:   stateDir,
@@ -873,7 +971,7 @@ func tsnet_start(cStateDir, cHostname, cTargetAddr, cTargetHost, cAuthKey *C.cha
 			LastError: "未配置目标电脑地址，请在连接设置中填写或粘贴配对链接",
 		}
 		bridgeMu.Unlock()
-		old.closeAll()
+		closeHandlesAsync(old, "tsnet_start_empty_target")
 		return -1
 	}
 
@@ -940,7 +1038,7 @@ func tsnet_start(cStateDir, cHostname, cTargetAddr, cTargetHost, cAuthKey *C.cha
 			LastError: "listen loopback failed: " + redactTsnetText(err.Error()),
 		}
 		bridgeMu.Unlock()
-		old.closeAll()
+		closeHandlesAsync(old, "tsnet_start_listen_err")
 		return -1
 	}
 	proxyPort := ln.Addr().(*net.TCPAddr).Port
@@ -980,7 +1078,13 @@ func tsnet_start(cStateDir, cHostname, cTargetAddr, cTargetHost, cAuthKey *C.cha
 		gen = bridgeGen
 	}
 	bridgeMu.Unlock()
-	old.closeAll()
+	// Avoid same-directory tsnet state lock contention when cold-restarting a tsnet.Server in the
+	// exact same stateDir; all other transitions (Relay<->TSNET, hot-swap) tear down asynchronously.
+	if reusedSrv == nil && old.server != nil && stateDir != "" && old.server.Dir == stateDir {
+		old.closeAll()
+	} else {
+		closeHandlesAsync(old, "tsnet_start")
+	}
 
 	var srv *tsnet.Server
 	var tsCtx context.Context
@@ -988,6 +1092,7 @@ func tsnet_start(cStateDir, cHostname, cTargetAddr, cTargetHost, cAuthKey *C.cha
 	if reusedSrv != nil {
 		srv = reusedSrv
 	} else {
+		waitClosingTsnetDir(stateDir, 3*time.Second)
 		tsCtx, tsCancel = context.WithCancel(context.Background())
 		srv = &tsnet.Server{
 			Hostname: hostname,

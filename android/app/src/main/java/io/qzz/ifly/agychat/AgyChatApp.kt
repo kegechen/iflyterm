@@ -78,6 +78,13 @@ class AgyChatApp : Application() {
         Thread(r, "tunnel-lifecycle").apply { isDaemon = true }
     }
 
+    // Dedicated non-blocking worker for network-change pokes so they never queue behind slow teardown.
+    private val pokeExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "tunnel-net-poke").apply { isDaemon = true }
+    }
+
+    private val pokeInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+
     // Separate worker for one-time pairing so pairing I/O never blocks host switching or tunnel stop.
     private val pairExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "relay-pair-worker").apply { isDaemon = true }
@@ -1245,17 +1252,22 @@ class AgyChatApp : Application() {
         }
     }
 
-    /** Wakes up active tunnel after sleep / network switch; throttled right after a host switch. */
+    /** Wakes up active tunnel after sleep / network switch; runs on dedicated pokeExecutor to avoid HOL blocking. */
     fun pokeNetworkAsync() {
         if (!usesLocalTunnel() || !TsnetBridge.loaded) return
         val epoch = activeHostEpoch.get()
         if (System.currentTimeMillis() - lastHostSwitchAtMs < 2_000L) return
         if (proxyAuth.epoch != epoch || proxyAuth.port <= 0) return
-        tunnelExecutor.execute {
-            if (activeHostEpoch.get() != epoch || !usesLocalTunnel()) return@execute
-            DiagLogStore.log("Net", "pokeNetworkAsync mode=${getConnectionMode().prefValue} epoch=$epoch")
-            TsnetBridge.pushAndroidInterfaces()
-            TsnetBridge.nativeNotifyNetworkChangeEx("available")
+        if (!pokeInFlight.compareAndSet(false, true)) return
+        pokeExecutor.execute {
+            try {
+                if (activeHostEpoch.get() != epoch || !usesLocalTunnel()) return@execute
+                DiagLogStore.log("Net", "pokeNetworkAsync mode=${getConnectionMode().prefValue} epoch=$epoch")
+                TsnetBridge.pushAndroidInterfaces()
+                TsnetBridge.nativeNotifyNetworkChangeEx("available")
+            } finally {
+                pokeInFlight.set(false)
+            }
         }
     }
 

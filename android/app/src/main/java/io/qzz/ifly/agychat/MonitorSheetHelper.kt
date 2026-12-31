@@ -194,7 +194,7 @@ object MonitorSheetHelper {
                 app.removeHostSwitchListener(switchListener)
             }
         }
-        dialog.show()
+        ThemeHelper.safeShowSheet(context, dialog)
     }
 
     private fun formatTimerLeadText(isCron: Boolean, countdown: String): String {
@@ -799,9 +799,9 @@ object MonitorSheetHelper {
                 app.removeHostSwitchListener(switchListener)
             }
         }
-        dialog.show()
-
-        loadData(activeTab == TAB_TASKS, null, null)
+        if (ThemeHelper.safeShowSheet(context, dialog)) {
+            loadData(activeTab == TAB_TASKS, null, null)
+        }
     }
 
     private fun makeLoadMoreButton(

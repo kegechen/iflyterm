@@ -417,7 +417,9 @@ object DownloadTaskStore {
                 cand.updateExpectedSha256.equals(info.expectedSha256, ignoreCase = true)
             if (infoMatchesCand && requiredSha.length == 64 && f.isFile && f.length() >= 100_000L) {
                 val actual = runCatching { AppUpdateManager.sha256File(f) }.getOrDefault("")
-                if (actual.equals(requiredSha, ignoreCase = true)) {
+                if (actual.equals(requiredSha, ignoreCase = true) &&
+                    AppUpdateManager.verifyApkPackageAndSignature(appCtx, f, deleteOnMismatch = true).ok
+                ) {
                     return cand to true
                 }
             }
@@ -1102,11 +1104,13 @@ object DownloadTaskStore {
                 return
             }
 
-            // Reuse already verified final APK if present on disk.
+            // Reuse already verified final APK if present on disk (SHA-256 + package & cert match).
             val existingFinal = File(initialSnap.localPath)
             if (existingFinal.isFile && existingFinal.length() >= 100_000L) {
                 val existingSha = runCatching { AppUpdateManager.sha256File(existingFinal) }.getOrDefault("")
-                if (existingSha.equals(expectedSha, ignoreCase = true)) {
+                if (existingSha.equals(expectedSha, ignoreCase = true) &&
+                    AppUpdateManager.verifyApkPackageAndSignature(appCtx, existingFinal, deleteOnMismatch = true).ok
+                ) {
                     DiagLogStore.log("Update", "Reusing verified APK in download manager: ${initialSnap.fileName}")
                     var doneSnap: DownloadTask? = null
                     synchronized(lock) {
@@ -1351,9 +1355,14 @@ object DownloadTaskStore {
                             DiagLogStore.log("Update", "SHA-256 mismatch on ${tier.label}; switching tier")
                             throw IOException("安装包校验未通过")
                         }
+                        val sigVerify = AppUpdateManager.verifyApkPackageAndSignature(appCtx, partFile, deleteOnMismatch = true)
+                        if (!sigVerify.ok) {
+                            DiagLogStore.log("UpdateSecurity", "APK signature/package check failed on ${tier.label}: ${sigVerify.error}")
+                            throw IOException(sigVerify.error.ifBlank { "安装包签名校验失败，已拦截安装" })
+                        }
                         DiagLogStore.log(
                             "Update",
-                            "Verified ${initialSnap.fileName} via ${tier.label} (${written}B, sha=${actualSha.take(12)})"
+                            "Verified ${initialSnap.fileName} via ${tier.label} (${written}B, sha=${actualSha.take(12)}, cert=OK)"
                         )
                         synchronized(lock) {
                             tasks.find { it.id == taskId }?.activeTierLabel = ""

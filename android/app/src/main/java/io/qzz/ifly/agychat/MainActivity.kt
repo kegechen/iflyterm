@@ -1973,7 +1973,7 @@ class MainActivity : AppCompatActivity() {
         )
 
         sheet.setContentView(root)
-        sheet.show()
+        ThemeHelper.safeShowSheet(this, sheet)
     }
 
     private fun resetConnectionTracking(clearFetchError: Boolean = true) {
@@ -4443,7 +4443,7 @@ class MainActivity : AppCompatActivity() {
         sheet.setOnDismissListener {
             if (hostManagerSheet === sheet) hostManagerSheet = null
         }
-        sheet.show()
+        ThemeHelper.safeShowSheet(this, sheet)
     }
 
     private fun showServerUpgradeSheet(
@@ -4704,7 +4704,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(scroll)
         sheet.setContentView(root)
         sheet.setOnDismissListener { hideKeyboard(root) }
-        sheet.show()
+        ThemeHelper.safeShowSheet(this, sheet)
     }
 
     // =========================================================================
@@ -5503,7 +5503,7 @@ class MainActivity : AppCompatActivity() {
             pathCompleter.dispose()
             hideKeyboard(root)
         }
-        sheet.show()
+        ThemeHelper.safeShowSheet(this, sheet)
     }
 
     private fun hideKeyboard(view: View? = currentFocus ?: window.decorView) {
@@ -5956,7 +5956,7 @@ class MainActivity : AppCompatActivity() {
             if (hostEditorSheet === sheet) hostEditorSheet = null
             hideKeyboard(root)
         }
-        sheet.show()
+        ThemeHelper.safeShowSheet(this, sheet)
     }
 }
 

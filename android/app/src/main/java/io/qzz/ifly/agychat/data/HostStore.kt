@@ -385,8 +385,8 @@ object HostStore {
         if (!isValidHostId(hostId)) return ""
         return runCatching {
             val f = hostSecretFile(ctx, hostId) ?: return ""
-            if (!f.exists()) return ""
-            JSONObject(f.readText(Charsets.UTF_8)).optString("relay_token", "")
+            val raw = SecureFileStore.readTextWithAutoMigrate(f) ?: return ""
+            JSONObject(raw).optString("relay_token", "")
         }.getOrDefault("")
     }
 
@@ -519,27 +519,8 @@ object HostStore {
             dir.mkdirs()
             runCatching { Os.chmod(dir.absolutePath, 0b111_000_000) }
             val dst = File(dir, "secret.json")
-            val tmp = File(dir, "secret.tmp.${System.nanoTime()}")
-            tmp.createNewFile()
-            runCatching { Os.chmod(tmp.absolutePath, 0b110_000_000) } // 0600 before writing secret
             val obj = JSONObject().put("relay_token", token.trim())
-            val bytes = obj.toString().toByteArray(Charsets.UTF_8)
-            java.io.FileOutputStream(tmp).use { fos ->
-                fos.write(bytes)
-                fos.flush()
-                fos.fd.sync()
-            }
-            if (!tmp.renameTo(dst)) {
-                dst.createNewFile()
-                runCatching { Os.chmod(dst.absolutePath, 0b110_000_000) }
-                java.io.FileOutputStream(dst).use { fos ->
-                    fos.write(bytes)
-                    fos.flush()
-                    fos.fd.sync()
-                }
-                tmp.delete()
-            }
-            true
+            SecureFileStore.writeTextAtomic0600(dst, obj.toString())
         }.getOrDefault(false)
     }
 

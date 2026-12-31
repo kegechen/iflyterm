@@ -6,6 +6,8 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Rect
+import android.graphics.Typeface
+import android.graphics.drawable.InsetDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -16,6 +18,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.JsResult
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -49,6 +52,147 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
+ * Pure-JVM sticky modifier state machine (`Ctrl` / `Alt`) for touch terminal auxiliary keyboards.
+ * - Single tap: OFF -> ARMED (applies to next input then auto-releases)
+ * - Double tap within [DOUBLE_TAP_LOCK_WINDOW_MS]: ARMED -> LOCKED (stays latched until tapped again)
+ * - Tap while LOCKED (or slow tap while ARMED): -> OFF
+ */
+class TerminalStickyModifierState(
+    private val doubleTapWindowMs: Long = DOUBLE_TAP_LOCK_WINDOW_MS
+) {
+    companion object {
+        const val DOUBLE_TAP_LOCK_WINDOW_MS = 400L
+    }
+
+    enum class Mode(val wireName: String) {
+        OFF("off"),
+        ARMED("armed"),
+        LOCKED("locked")
+    }
+
+    data class ApplyResult(
+        val output: String,
+        val releasedArmed: Boolean
+    )
+
+    var ctrl: Mode = Mode.OFF
+        private set
+    var alt: Mode = Mode.OFF
+        private set
+
+    private var lastCtrlTapMs: Long = 0L
+    private var lastAltTapMs: Long = 0L
+
+    fun tapCtrl(nowMs: Long = System.currentTimeMillis()): Mode {
+        ctrl = nextModeOnTap(ctrl, lastCtrlTapMs, nowMs)
+        lastCtrlTapMs = nowMs
+        return ctrl
+    }
+
+    fun tapAlt(nowMs: Long = System.currentTimeMillis()): Mode {
+        alt = nextModeOnTap(alt, lastAltTapMs, nowMs)
+        lastAltTapMs = nowMs
+        return alt
+    }
+
+    fun hasAnyActive(): Boolean = ctrl != Mode.OFF || alt != Mode.OFF
+
+    fun consumeArmedAfterExternalInput(): Boolean {
+        var changed = false
+        if (ctrl == Mode.ARMED) {
+            ctrl = Mode.OFF
+            changed = true
+        }
+        if (alt == Mode.ARMED) {
+            alt = Mode.OFF
+            changed = true
+        }
+        return changed
+    }
+
+    fun reset() {
+        ctrl = Mode.OFF
+        alt = Mode.OFF
+        lastCtrlTapMs = 0L
+        lastAltTapMs = 0L
+    }
+
+    fun applyToInput(rawSeq: String): ApplyResult {
+        if (rawSeq.isEmpty() || !hasAnyActive()) {
+            return ApplyResult(rawSeq, releasedArmed = false)
+        }
+        val csiModified = applyModifiersToCsiSequence(rawSeq)
+        val out = if (csiModified != null) {
+            csiModified
+        } else {
+            var transformed = rawSeq
+            if (ctrl != Mode.OFF && transformed.length == 1) {
+                val mapped = applyCtrlToChar(transformed[0])
+                if (mapped != null) {
+                    transformed = mapped
+                }
+            }
+            if (alt != Mode.OFF && transformed.isNotEmpty() && !transformed.startsWith("\u001b")) {
+                transformed = "\u001b$transformed"
+            }
+            transformed
+        }
+        val released = consumeArmedAfterExternalInput()
+        return ApplyResult(out, releasedArmed = released)
+    }
+
+    /**
+     * Synthesizes standard xterm CSI modifier sequences when Ctrl/Alt are active on navigation keys:
+     * - Arrow / Home / End (`\u001b[A/B/C/D/H/F`) -> `\u001b[1;<mod><final>`
+     * - PageUp / PageDown (`\u001b[5~`, `\u001b[6~`, or `\u001b[<n>~`) -> `\u001b[<n>;<mod>~`
+     * where `<mod> = 1 + (Alt ? 2 : 0) + (Ctrl ? 4 : 0)` (Alt=3, Ctrl=5, Ctrl+Alt=7).
+     */
+    private fun applyModifiersToCsiSequence(rawSeq: String): String? {
+        if (!rawSeq.startsWith("\u001b[") || rawSeq.length < 3) return null
+        val mod = 1 + (if (alt != Mode.OFF) 2 else 0) + (if (ctrl != Mode.OFF) 4 else 0)
+        if (mod <= 1) return null
+        if (rawSeq.length == 3) {
+            val ch = rawSeq[2]
+            if (ch == 'A' || ch == 'B' || ch == 'C' || ch == 'D' || ch == 'H' || ch == 'F') {
+                return "\u001b[1;${mod}$ch"
+            }
+        }
+        if (rawSeq.endsWith("~")) {
+            val body = rawSeq.substring(2, rawSeq.length - 1)
+            if (body.isNotEmpty() && body.all { it in '0'..'9' }) {
+                return "\u001b[${body};${mod}~"
+            }
+        }
+        return null
+    }
+
+    private fun nextModeOnTap(current: Mode, lastTapMs: Long, nowMs: Long): Mode {
+        return when (current) {
+            Mode.OFF -> Mode.ARMED
+            Mode.ARMED -> if (lastTapMs > 0L && (nowMs - lastTapMs) in 0L..doubleTapWindowMs) {
+                Mode.LOCKED
+            } else {
+                Mode.OFF
+            }
+            Mode.LOCKED -> Mode.OFF
+        }
+    }
+
+    private fun applyCtrlToChar(ch: Char): String? = when (ch) {
+        in 'a'..'z' -> (ch.code - 'a'.code + 1).toChar().toString()
+        in 'A'..'Z' -> (ch.code - 'A'.code + 1).toChar().toString()
+        '@', ' ' -> "\u0000"
+        '[' -> "\u001b"
+        '\\' -> "\u001c"
+        ']' -> "\u001d"
+        '^' -> "\u001e"
+        '_' -> "\u001f"
+        '?' -> "\u007f"
+        else -> null
+    }
+}
+
+/**
  * In-app raw Windows Terminal WebView powered by the embedded tsnet local proxy
  * (no external system Tailscale VPN required).
  */
@@ -58,6 +202,10 @@ class TerminalActivity : AppCompatActivity() {
         const val EXTRA_WT_PID = "wt_pid"
         const val EXTRA_TITLE = "title"
         private const val PREF_SHORTCUT_BAR_VISIBLE = "term_shortcut_bar_visible"
+        private const val PREF_TERM_FONT_SIZE = "term_font_size"
+        private const val DEFAULT_TERM_FONT_SIZE = 13
+        private const val MIN_TERM_FONT_SIZE = 9
+        private const val MAX_TERM_FONT_SIZE = 24
         private const val MAX_PASTE_CHARS = 65536
         @Volatile
         private var lastLoadedOriginKey: String = ""
@@ -77,6 +225,10 @@ class TerminalActivity : AppCompatActivity() {
     private var hasPausedOnce = false
     private var globalLayoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
     private val imeSettledRunnable = Runnable { notifyWebImeSettled() }
+    private val stickyMods = TerminalStickyModifierState()
+    private var ctrlKeyChip: TextView? = null
+    private var altKeyChip: TextView? = null
+    private var currentTermFontSize: Int = DEFAULT_TERM_FONT_SIZE
     private var authPollJob: Job? = null
     private var currentAuthPrompt: PendingAuthPrompt? = null
     private var tuiConfirmSubmittingPromptId: String = ""
@@ -108,15 +260,19 @@ class TerminalActivity : AppCompatActivity() {
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
         ThemeHelper.applySystemBars(this)
+        ThemeHelper.applyScreenSecurity(this)
         binding = ActivityTerminalBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
         setupInsetsAndImeLifting()
 
+        currentTermFontSize = app.prefs.getInt(PREF_TERM_FONT_SIZE, DEFAULT_TERM_FONT_SIZE)
+            .coerceIn(MIN_TERM_FONT_SIZE, MAX_TERM_FONT_SIZE)
         wtPid = intent.getLongExtra(EXTRA_WT_PID, 0L)
         val title = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "原始终端视图" }
         binding.tvTermTitle.text = title
         binding.btnTermBack.setOnClickListener { finish() }
+        setupTopBarControls()
         binding.btnTermReload.setOnClickListener {
             AgyChatApp.instance.pokeNetworkAsync()
             loadTerminalPage()
@@ -171,6 +327,7 @@ class TerminalActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        ThemeHelper.applyScreenSecurity(this)
         if (hasPausedOnce) {
             AgyChatApp.instance.pokeNetworkAsync()
         }
@@ -243,6 +400,7 @@ class TerminalActivity : AppCompatActivity() {
         } catch (_: Throwable) {
         }
         webViewDestroyed = true
+        runCatching { binding.webViewTerminal.removeJavascriptInterface("AndroidTermBridge") }
         binding.webViewTerminal.stopLoading()
         binding.webViewTerminal.removeAllViews()
         binding.webViewTerminal.destroy()
@@ -251,11 +409,36 @@ class TerminalActivity : AppCompatActivity() {
 
     private fun showTerminalMoreMenu() {
         val barVisible = binding.barTermKeys.visibility == View.VISIBLE
+        val screenSecure = ThemeHelper.isPrivacyScreenSecureEnabled(AgyChatApp.instance.prefs)
         val termItems = mutableListOf<GlobalMoreSheetHelper.MenuItem>(
+            GlobalMoreSheetHelper.MenuItem.QuickKeyChips(
+                keys = listOf(
+                    "A- 减小" to { updateTermFontSize(currentTermFontSize - 1, showToast = true) },
+                    "${currentTermFontSize}px 重置" to { updateTermFontSize(DEFAULT_TERM_FONT_SIZE, showToast = true) },
+                    "A+ 增大" to { updateTermFontSize(currentTermFontSize + 1, showToast = true) }
+                )
+            ),
             GlobalMoreSheetHelper.MenuItem.Action(
-                title = if (barVisible) "隐藏虚拟快捷键栏" else "显示虚拟快捷键栏",
-                subtitle = "底部 Esc / Tab / Ctrl+C / 方向键 / 粘贴快捷栏"
+                title = if (barVisible) "隐藏虚拟辅助键盘" else "显示虚拟辅助键盘",
+                subtitle = "底部粘滞 Ctrl / Alt / Esc / Tab / 方向键 / 符号 / 字号 / 粘贴"
             ) { setShortcutBarVisible(!barVisible) },
+            GlobalMoreSheetHelper.MenuItem.Action(
+                title = if (screenSecure) "关闭隐私防截屏" else "开启隐私防截屏",
+                subtitle = if (screenSecure) {
+                    "已开启：对话与终端页禁止截屏、录屏及最近任务预览"
+                } else {
+                    "开启后禁止系统截屏、录屏及最近任务缩略图预览"
+                }
+            ) {
+                val next = !screenSecure
+                ThemeHelper.setPrivacyScreenSecureEnabled(AgyChatApp.instance.prefs, next)
+                ThemeHelper.applyScreenSecurity(this)
+                Toast.makeText(
+                    this,
+                    if (next) "已开启隐私防截屏（对话与终端页生效）" else "已关闭隐私防截屏",
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
             GlobalMoreSheetHelper.MenuItem.Action(
                 title = "安全凭据输入",
                 subtitle = "密码掩码直写终端，不留痕、不保存密码"
@@ -336,6 +519,21 @@ class TerminalActivity : AppCompatActivity() {
             loadWithOverviewMode = true
         }
 
+        wv.addJavascriptInterface(
+            object {
+                @JavascriptInterface
+                fun onStickyConsumed() {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed && stickyMods.consumeArmedAfterExternalInput()) {
+                            updateStickyKeyChipsUi()
+                            syncStickyModifiersToWebView()
+                        }
+                    }
+                }
+            },
+            "AndroidTermBridge"
+        )
+
         wv.webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                 binding.pbTermLoading.progress = newProgress
@@ -399,10 +597,12 @@ class TerminalActivity : AppCompatActivity() {
                     ConnectionMode.DIRECT -> "直连"
                 }
                 binding.tvTermSubtitle.text = if (wtPid > 0L) {
-                    "PID $wtPid · $modeLabel · 返回即切回对话"
+                    "PID $wtPid · $modeLabel · ${currentTermFontSize}px"
                 } else {
-                    "全部实时终端标签 · $modeLabel"
+                    "实时终端 · $modeLabel · ${currentTermFontSize}px"
                 }
+                applyTermFontSizeToWebView(currentTermFontSize)
+                syncStickyModifiersToWebView()
             }
 
             override fun onReceivedError(
@@ -447,7 +647,7 @@ class TerminalActivity : AppCompatActivity() {
             parsed.port == activePort
         val url = buildString {
             append(base)
-            append("/?embed=1")
+            append("/?embed=1&native_chrome=1")
             if (wtPid > 0L) {
                 append("&pid=")
                 append(wtPid)
@@ -609,6 +809,86 @@ class TerminalActivity : AppCompatActivity() {
         }
     }
 
+    private fun setupTopBarControls() {
+        val dp = resources.displayMetrics.density
+        val rippleColor = ContextCompat.getColor(this, R.color.fed_ripple_blue)
+        val insetV = (6 * dp).toInt()
+        val visualBg = FedUiHelper.buildPillRippleDrawable(
+            context = this,
+            fillColor = Color.TRANSPARENT,
+            strokeColor = Color.TRANSPARENT,
+            rippleColor = rippleColor,
+            cornerRadiusDp = 6f,
+            strokeWidthDp = 0f
+        )
+        binding.btnTermRefit.background = InsetDrawable(visualBg, 0, insetV, 0, insetV)
+        val padH = (8 * dp).toInt()
+        binding.btnTermRefit.setPadding(padH, insetV, padH, insetV)
+
+        binding.btnTermRefit.setOnClickListener {
+            it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+            triggerTerminalRefit(showToast = true)
+        }
+    }
+
+    private fun updateTermFontSize(targetPx: Int, showToast: Boolean) {
+        val clamped = targetPx.coerceIn(MIN_TERM_FONT_SIZE, MAX_TERM_FONT_SIZE)
+        if (clamped == currentTermFontSize && !showToast) {
+            Toast.makeText(
+                this,
+                if (targetPx < MIN_TERM_FONT_SIZE) "已达最小字号 ${MIN_TERM_FONT_SIZE}px" else "已达最大字号 ${MAX_TERM_FONT_SIZE}px",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        currentTermFontSize = clamped
+        AgyChatApp.instance.prefs.edit().putInt(PREF_TERM_FONT_SIZE, clamped).apply()
+        applyTermFontSizeToWebView(clamped)
+        val app = AgyChatApp.instance
+        val modeLabel = when (app.getConnectionMode()) {
+            ConnectionMode.RELAY -> "公网 E2EE 中转"
+            ConnectionMode.TSNET -> "内置 Tailscale"
+            ConnectionMode.DIRECT -> "直连"
+        }
+        binding.tvTermSubtitle.text = if (wtPid > 0L) {
+            "PID $wtPid · $modeLabel · ${clamped}px"
+        } else {
+            "实时终端 · $modeLabel · ${clamped}px"
+        }
+        if (showToast) {
+            Toast.makeText(this, "终端字号已调整为 ${clamped}px", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun applyTermFontSizeToWebView(sizePx: Int) {
+        if (!::binding.isInitialized || webViewDestroyed || isFinishing || isDestroyed) return
+        val js = "(function(){var sz=$sizePx;try{localStorage.setItem('ifly_term_font_size_v1',String(sz));}catch(e){}if(typeof window.__iflyTermSetFontSize==='function'){window.__iflyTermSetFontSize(sz);}else if(typeof window.wtMirrorSetFontSize==='function'){window.wtMirrorSetFontSize(sz);}else if(window.term&&window.term.options){window.term.options.fontSize=sz;}if(typeof window.__iflyTermRefit==='function'){window.__iflyTermRefit();}else if(typeof window.wtMirrorRefit==='function'){window.wtMirrorRefit();}else if(typeof window.wtMirrorOnImeSettled==='function'){window.wtMirrorOnImeSettled();}window.dispatchEvent(new Event('resize'));})();"
+        runCatching {
+            binding.webViewTerminal.evaluateJavascript(js, null)
+        }
+    }
+
+    private fun triggerTerminalRefit(showToast: Boolean) {
+        if (!::binding.isInitialized || webViewDestroyed || isFinishing || isDestroyed) return
+        val js = "(function(){if(typeof window.__iflyTermRefit==='function'){window.__iflyTermRefit();}else if(typeof window.wtMirrorRefit==='function'){window.wtMirrorRefit();}else if(typeof window.wtMirrorOnImeSettled==='function'){window.wtMirrorOnImeSettled();}window.dispatchEvent(new Event('resize'));})();"
+        runCatching {
+            binding.webViewTerminal.evaluateJavascript(js, null)
+        }
+        if (showToast) {
+            Toast.makeText(this, "已重绘终端尺寸", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun syncStickyModifiersToWebView() {
+        if (!::binding.isInitialized || webViewDestroyed || isFinishing || isDestroyed) return
+        val ctrlName = stickyMods.ctrl.wireName
+        val altName = stickyMods.alt.wireName
+        val js = "(function(){window.__iflyStickyMods={ctrl:'$ctrlName',alt:'$altName'};if(typeof window.__iflyTermSetStickyMods==='function'){window.__iflyTermSetStickyMods('$ctrlName','$altName');}else if(typeof window.wtMirrorSetStickyMods==='function'){window.wtMirrorSetStickyMods('$ctrlName','$altName');}})();"
+        runCatching {
+            binding.webViewTerminal.evaluateJavascript(js, null)
+        }
+    }
+
     private fun setupShortcutKeyBar() {
         val visible = AgyChatApp.instance.prefs.getBoolean(PREF_SHORTCUT_BAR_VISIBLE, true)
         binding.barTermKeys.visibility = if (visible) View.VISIBLE else View.GONE
@@ -618,47 +898,157 @@ class TerminalActivity : AppCompatActivity() {
         val container = binding.llTermKeyChips
         container.removeAllViews()
 
+        val ctrlBtn = buildShortcutKeyChip("Ctrl", dp, contentDesc = "粘滞 Ctrl 键：单击组合一次，双击常锁") {
+            stickyMods.tapCtrl()
+            updateStickyKeyChipsUi()
+            syncStickyModifiersToWebView()
+        }
+        val altBtn = buildShortcutKeyChip("Alt", dp, contentDesc = "粘滞 Alt 键：单击组合一次，双击常锁") {
+            stickyMods.tapAlt()
+            updateStickyKeyChipsUi()
+            syncStickyModifiersToWebView()
+        }
+        ctrlKeyChip = ctrlBtn
+        altKeyChip = altBtn
+        container.addView(ctrlBtn)
+        container.addView(altBtn)
+
         val keys = listOf(
             Triple("Esc", "\u001b", "esc"),
+            Triple("Tab", "\t", ""),
             Triple("↑", "\u001b[A", ""),
             Triple("↓", "\u001b[B", ""),
-            Triple("Enter", "\r", "enter"),
-            Triple("Ctrl+C", "\u0003", "ctrl_c"),
-            Triple("Tab", "\t", ""),
-            Triple("粘贴", "__PASTE__", ""),
             Triple("←", "\u001b[D", ""),
             Triple("→", "\u001b[C", ""),
-            Triple("Ctrl+D", "\u0004", ""),
-            Triple("Ctrl+L", "\u000c", "")
+            Triple("Ctrl+C", "\u0003", "ctrl_c"),
+            Triple("粘贴", "__PASTE__", ""),
+            Triple("Home", "\u001b[H", ""),
+            Triple("End", "\u001b[F", ""),
+            Triple("PgUp", "\u001b[5~", ""),
+            Triple("PgDn", "\u001b[6~", ""),
+            Triple("/", "/", ""),
+            Triple("-", "-", ""),
+            Triple("|", "|", ""),
+            Triple("`", "`", ""),
+            Triple("Enter", "\r", "enter"),
+            Triple("A-", "__FONT_DOWN__", ""),
+            Triple("A+", "__FONT_UP__", "")
         )
         for ((label, seq, fallbackCtrl) in keys) {
-            if (seq == "__PASTE__") {
-                container.addView(buildShortcutKeyChip(label, dp) {
+            when (seq) {
+                "__PASTE__" -> container.addView(buildShortcutKeyChip(label, dp, contentDesc = "粘贴剪贴板文本") {
                     pasteClipboardToTerminal()
                 })
-            } else {
-                container.addView(buildShortcutKeyChip(label, dp) {
-                    sendRawTerminalInput(seq, fallbackCtrl)
+                "__FONT_DOWN__" -> container.addView(buildShortcutKeyChip(label, dp, contentDesc = "减小终端字号") {
+                    updateTermFontSize(currentTermFontSize - 1, showToast = false)
+                })
+                "__FONT_UP__" -> container.addView(buildShortcutKeyChip(label, dp, contentDesc = "增大终端字号") {
+                    updateTermFontSize(currentTermFontSize + 1, showToast = false)
+                })
+                else -> container.addView(buildShortcutKeyChip(label, dp, contentDesc = "发送 $label") {
+                    val applied = stickyMods.applyToInput(seq)
+                    if (applied.releasedArmed) {
+                        updateStickyKeyChipsUi()
+                        syncStickyModifiersToWebView()
+                    }
+                    sendRawTerminalInput(applied.output, fallbackCtrl)
                 })
             }
         }
+        updateStickyKeyChipsUi()
     }
 
-    private fun buildShortcutKeyChip(label: String, dp: Float, onClick: () -> Unit): TextView {
+    private fun updateStickyKeyChipsUi() {
+        applyModifierChipStyle(ctrlKeyChip, "Ctrl", stickyMods.ctrl)
+        applyModifierChipStyle(altKeyChip, "Alt", stickyMods.alt)
+    }
+
+    private fun applyModifierChipStyle(chip: TextView?, baseLabel: String, mode: TerminalStickyModifierState.Mode) {
+        if (chip == null) return
+        val dp = resources.displayMetrics.density
+        val insetV = (6 * dp).toInt()
+        val fillColor: Int
+        val strokeColor: Int
+        val textColor: Int
+        val rippleColor: Int
+        val label: String
+        when (mode) {
+            TerminalStickyModifierState.Mode.OFF -> {
+                fillColor = ContextCompat.getColor(this, R.color.bg_input)
+                strokeColor = ContextCompat.getColor(this, R.color.border_subtle)
+                textColor = ContextCompat.getColor(this, R.color.text_primary)
+                rippleColor = ContextCompat.getColor(this, R.color.fed_ripple_blue)
+                label = baseLabel
+            }
+            TerminalStickyModifierState.Mode.ARMED -> {
+                fillColor = ContextCompat.getColor(this, R.color.fed_blue_bg)
+                strokeColor = ContextCompat.getColor(this, R.color.fed_blue_border)
+                textColor = ContextCompat.getColor(this, R.color.fed_blue_text)
+                rippleColor = ContextCompat.getColor(this, R.color.fed_ripple_blue)
+                label = "$baseLabel·单"
+            }
+            TerminalStickyModifierState.Mode.LOCKED -> {
+                fillColor = ContextCompat.getColor(this, R.color.fed_amber_bg)
+                strokeColor = ContextCompat.getColor(this, R.color.fed_amber_border)
+                textColor = ContextCompat.getColor(this, R.color.fed_amber_text)
+                rippleColor = ContextCompat.getColor(this, R.color.fed_ripple_amber)
+                label = "$baseLabel·锁"
+            }
+        }
+        chip.text = label
+        chip.setTextColor(textColor)
+        chip.setTypeface(Typeface.DEFAULT, if (mode == TerminalStickyModifierState.Mode.OFF) Typeface.NORMAL else Typeface.BOLD)
+        val visualBg = FedUiHelper.buildPillRippleDrawable(
+            context = this,
+            fillColor = fillColor,
+            strokeColor = strokeColor,
+            rippleColor = rippleColor,
+            cornerRadiusDp = 8f,
+            strokeWidthDp = 1f
+        )
+        chip.background = InsetDrawable(visualBg, 0, insetV, 0, insetV)
+        val padH = (11 * dp).toInt()
+        chip.setPadding(padH, insetV, padH, insetV)
+        chip.contentDescription = when (mode) {
+            TerminalStickyModifierState.Mode.OFF -> "$baseLabel 未激活，单击组合一次，双击锁定"
+            TerminalStickyModifierState.Mode.ARMED -> "$baseLabel 已单次激活，再次点击可锁定或取消"
+            TerminalStickyModifierState.Mode.LOCKED -> "$baseLabel 已常锁，点击取消"
+        }
+    }
+
+    private fun buildShortcutKeyChip(
+        label: String,
+        dp: Float,
+        contentDesc: String = label,
+        onClick: () -> Unit
+    ): TextView {
+        val insetV = (6 * dp).toInt()
+        val padH = (11 * dp).toInt()
+        val visualBg = FedUiHelper.buildPillRippleDrawable(
+            context = this,
+            fillColor = ContextCompat.getColor(this, R.color.bg_input),
+            strokeColor = ContextCompat.getColor(this, R.color.border_subtle),
+            rippleColor = ContextCompat.getColor(this, R.color.fed_ripple_blue),
+            cornerRadiusDp = 8f,
+            strokeWidthDp = 1f
+        )
         return TextView(this).apply {
             text = label
             textSize = 12f
             gravity = Gravity.CENTER
+            minHeight = (44 * dp).toInt()
+            minWidth = (44 * dp).toInt()
             setTextColor(ContextCompat.getColor(this@TerminalActivity, R.color.text_primary))
-            setBackgroundResource(R.drawable.bg_pill)
-            setPadding((11 * dp).toInt(), (5 * dp).toInt(), (11 * dp).toInt(), (5 * dp).toInt())
+            background = InsetDrawable(visualBg, 0, insetV, 0, insetV)
+            setPadding(padH, insetV, padH, insetV)
             isClickable = true
             isFocusable = true
+            contentDescription = contentDesc
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                (30 * dp).toInt()
+                ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                marginEnd = (6 * dp).toInt()
+                marginEnd = (5 * dp).toInt()
             }
             setOnClickListener {
                 it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)

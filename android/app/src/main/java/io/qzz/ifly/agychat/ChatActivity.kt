@@ -520,6 +520,7 @@ class ChatActivity : AppCompatActivity() {
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
         ThemeHelper.applySystemBars(this)
+        ThemeHelper.applyScreenSecurity(this)
         binding = ActivityChatBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
@@ -2990,7 +2991,7 @@ class ChatActivity : AppCompatActivity() {
             lifecycle.removeObserver(lifecycleObserver)
             remoteJobs.forEach { it.cancel() }
         }
-        sheet.show()
+        ThemeHelper.safeShowSheet(this, sheet)
     }
 
     private fun sendDirectCrossHostMessage(
@@ -4127,6 +4128,7 @@ class ChatActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        ThemeHelper.applyScreenSecurity(this)
         updateVoiceCallButtonVisibility()
         if (::adapter.isInitialized && adapter.hasAnyBoundFileCards()) {
             scope.launch {
@@ -5210,7 +5212,7 @@ class ChatActivity : AppCompatActivity() {
             completer.dispose()
             hideKeyboard()
         }
-        sheet.show()
+        ThemeHelper.safeShowSheet(this, sheet)
     }
 
     private fun formatDisplayPath(raw: String): String {
@@ -8326,7 +8328,7 @@ class ChatActivity : AppCompatActivity() {
             completer.dispose()
             hideKeyboard()
         }
-        sheet.show()
+        ThemeHelper.safeShowSheet(this, sheet)
     }
 
     private fun applyResumeSourceBadge(tv: TextView, state: String) {

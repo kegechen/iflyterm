@@ -1,7 +1,9 @@
 package io.qzz.ifly.agychat
 
 import android.app.Activity
+import android.app.Dialog
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.SharedPreferences
 import android.content.res.ColorStateList
 import android.content.res.Configuration
@@ -26,6 +28,9 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.core.widget.NestedScrollView
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
@@ -80,7 +85,121 @@ class MaxHeightScrollView(context: Context, initialMaxHeightPx: Int) : NestedScr
 
 object ThemeHelper {
     const val KEY_THEME_MODE = "app_theme_mode"
+    const val KEY_PRIVACY_SCREEN_SECURE = "privacy_screen_secure"
     private val sheetBaseBottomPadding = WeakHashMap<View, Int>()
+
+    fun isPrivacyScreenSecureEnabled(prefs: SharedPreferences): Boolean =
+        prefs.getBoolean(KEY_PRIVACY_SCREEN_SECURE, false)
+
+    fun setPrivacyScreenSecureEnabled(prefs: SharedPreferences, enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_PRIVACY_SCREEN_SECURE, enabled).apply()
+    }
+
+    fun applyScreenSecurity(activity: Activity, prefs: SharedPreferences = AgyChatApp.instance.prefs) {
+        val enabled = isPrivacyScreenSecureEnabled(prefs)
+        if (enabled) {
+            activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    private fun unwrapActivity(context: Context): Activity? {
+        var c: Context? = context
+        while (c != null) {
+            if (c is Activity) return c
+            c = (c as? ContextWrapper)?.baseContext
+        }
+        return null
+    }
+
+    private fun unwrapLifecycleOwner(context: Context): LifecycleOwner? {
+        var c: Context? = context
+        while (c != null) {
+            if (c is LifecycleOwner) return c
+            c = (c as? ContextWrapper)?.baseContext
+        }
+        return null
+    }
+
+    /**
+     * Safely shows a [Dialog] / [BottomSheetDialog] without crashing with `BadTokenException`
+     * or leaking windows (`WindowLeaked`) across Activity destruction / rotation.
+     *
+     * Key guarantee: attaches lifecycle cleanup via `decorView.OnAttachStateChangeListener` so
+     * caller-registered `dialog.setOnDismissListener(...)` is NEVER overwritten.
+     */
+    fun safeShowSheet(context: Context, dialog: Dialog): Boolean {
+        val hostActivity = unwrapActivity(context) ?: unwrapActivity(dialog.context)
+        if (hostActivity != null && (hostActivity.isFinishing || hostActivity.isDestroyed)) {
+            return false
+        }
+        val owner = unwrapLifecycleOwner(context) ?: unwrapLifecycleOwner(dialog.context)
+        if (owner != null && owner.lifecycle.currentState == Lifecycle.State.DESTROYED) {
+            return false
+        }
+        if (hostActivity != null &&
+            (hostActivity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE) != 0
+        ) {
+            dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+        val cleaned = AtomicBoolean(false)
+        var observerRef: DefaultLifecycleObserver? = null
+        var detachRef: View.OnAttachStateChangeListener? = null
+
+        fun cleanupObserver() {
+            if (!cleaned.compareAndSet(false, true)) return
+            observerRef?.let { obs ->
+                runCatching { owner?.lifecycle?.removeObserver(obs) }
+            }
+            detachRef?.let { det ->
+                runCatching { dialog.window?.decorView?.removeOnAttachStateChangeListener(det) }
+            }
+        }
+
+        if (owner != null) {
+            val obs = object : DefaultLifecycleObserver {
+                override fun onDestroy(owner: LifecycleOwner) {
+                    if (dialog.isShowing) {
+                        runCatching { dialog.dismiss() }
+                    }
+                    cleanupObserver()
+                }
+            }
+            observerRef = obs
+            runCatching { owner.lifecycle.addObserver(obs) }
+        }
+
+        val shown = runCatching {
+            dialog.show()
+            true
+        }.getOrElse { err ->
+            cleanupObserver()
+            io.qzz.ifly.agychat.data.DiagLogStore.log(
+                "UI",
+                "safeShowSheet suppressed ${err.javaClass.simpleName}: ${err.message}"
+            )
+            false
+        }
+
+        if (shown && owner != null) {
+            val decor = dialog.window?.decorView
+            if (decor != null) {
+                val det = object : View.OnAttachStateChangeListener {
+                    override fun onViewAttachedToWindow(v: View) = Unit
+                    override fun onViewDetachedFromWindow(v: View) {
+                        cleanupObserver()
+                    }
+                }
+                detachRef = det
+                decor.addOnAttachStateChangeListener(det)
+                if (!dialog.isShowing) {
+                    cleanupObserver()
+                }
+            }
+        }
+        return shown
+    }
 
     private fun findFirstMaxHeightScrollView(view: View): MaxHeightScrollView? {
         if (view is MaxHeightScrollView) return view
@@ -546,7 +665,7 @@ object ThemeHelper {
         if (secure) {
             sheet.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         }
-        sheet.show()
+        safeShowSheet(context, sheet)
         return sheet
     }
 
@@ -628,7 +747,7 @@ object ThemeHelper {
             }
         )
         sheet.setContentView(root)
-        sheet.show()
+        safeShowSheet(context, sheet)
         return sheet
     }
 
@@ -715,7 +834,7 @@ object ThemeHelper {
 
         sheet.setOnDismissListener { hideIme() }
         sheet.setContentView(root)
-        sheet.show()
+        safeShowSheet(context, sheet)
         return sheet
     }
 
@@ -787,7 +906,7 @@ object ThemeHelper {
         root.addView(btnRow)
 
         sheet.setContentView(root)
-        sheet.show()
+        safeShowSheet(context, sheet)
         return sheet
     }
 }
