@@ -575,10 +575,34 @@ func TestBrokerDesktopResizeProtectionAndReclaim(t *testing.T) {
 	c2 := dialViewer("viewer-2")
 	defer c2.Close()
 
-	// 1) Explicit remote resize shrinks PTY to 44x30 and notifies other viewers.
+	// 0) Normal shell mode (NOT in alt-screen): shrinking then restoring width must NOT fire
+	// the Windows alt-screen ghost-clear hook (prevents wiping desktop shell output).
 	var sz [4]byte
 	binary.BigEndian.PutUint16(sz[0:2], 44)
 	binary.BigEndian.PutUint16(sz[2:4], 30)
+	if err := writeFrame(c1, msgResize, sz[:]); err != nil {
+		t.Fatalf("write normal-screen resize: %v", err)
+	}
+	if nc, nr := readNextSizeNotify(c2); nc != 44 || nr != 30 {
+		t.Fatalf("expected viewer-2 size notify 44x30, got %dx%d", nc, nr)
+	}
+	if err := b.WriteLocalInput([]byte("echo ok\r")); err != nil {
+		t.Fatalf("WriteLocalInput normal screen: %v", err)
+	}
+	if nc, nr := readNextSizeNotify(c1); nc != 120 || nr != 30 {
+		t.Fatalf("expected c1 size notify 120x30, got %dx%d", nc, nr)
+	}
+	if nc, nr := readNextSizeNotify(c2); nc != 120 || nr != 30 {
+		t.Fatalf("expected c2 size notify 120x30, got %dx%d", nc, nr)
+	}
+	if restoreCalls.Load() != 0 {
+		t.Fatalf("normal shell restore must NOT fire clear hook, got %d calls", restoreCalls.Load())
+	}
+
+	// Enter alt-screen so subsequent narrow-to-wide restores DO fire the ghost-clear hook.
+	b.Broadcast([]byte("\x1b[?1049h"))
+
+	// 1) Explicit remote resize shrinks PTY to 44x30 and notifies other viewers.
 	if err := writeFrame(c1, msgResize, sz[:]); err != nil {
 		t.Fatalf("write resize: %v", err)
 	}

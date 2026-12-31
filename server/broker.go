@@ -17,6 +17,10 @@ const (
 	maxTerminalCols = 500
 	minTerminalRows = 5
 	maxTerminalRows = 200
+
+	defaultBrokerDataQueueCap  = 256
+	defaultBrokerCtrlQueueCap  = 64
+	defaultBrokerResyncMinWait = 250 * time.Millisecond
 )
 
 func clampTerminalSize(cols, rows int) (int, int) {
@@ -41,14 +45,24 @@ func clampTerminalSizeU16(cols, rows uint16) (uint16, uint16) {
 type brokerFrame struct {
 	typ     byte
 	data    []byte
+	seq     uint64
 	flushed chan struct{}
 }
 
 type remoteClient struct {
-	conn      net.Conn
-	send      chan brokerFrame
-	readonly  bool
-	clientID  string
+	conn          net.Conn
+	ctrlSend      chan brokerFrame
+	dataSend      chan brokerFrame
+	resyncWake    chan struct{}
+	readonly      bool
+	clientID      string
+	maxSnapBytes  int
+	resyncCapable bool
+
+	resyncMu       sync.Mutex
+	desynced       bool
+	lastResyncSent time.Time
+
 	done      chan struct{}
 	closeOnce sync.Once
 }
@@ -58,6 +72,59 @@ func (c *remoteClient) close() {
 		close(c.done)
 		_ = c.conn.Close()
 	})
+}
+
+func (c *remoteClient) isDesynced() bool {
+	c.resyncMu.Lock()
+	d := c.desynced
+	c.resyncMu.Unlock()
+	return d
+}
+
+func (c *remoteClient) markDesynced() {
+	c.resyncMu.Lock()
+	c.desynced = true
+	c.resyncMu.Unlock()
+	select {
+	case c.resyncWake <- struct{}{}:
+	default:
+	}
+}
+
+func (c *remoteClient) enqueueControl(fr brokerFrame) {
+	select {
+	case c.ctrlSend <- fr:
+	default:
+		// Control queue is dedicated and never shares slots with bulk msgOut frames;
+		// if still full, drop the oldest queued control frame so latest state wins.
+		select {
+		case evicted := <-c.ctrlSend:
+			if evicted.flushed != nil {
+				close(evicted.flushed)
+			}
+		default:
+		}
+		select {
+		case c.ctrlSend <- fr:
+		default:
+			if fr.flushed != nil {
+				close(fr.flushed)
+			}
+		}
+	}
+}
+
+func (c *remoteClient) enqueueControlBlocking(fr brokerFrame, timeout time.Duration) bool {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case c.ctrlSend <- fr:
+		return true
+	case <-c.done:
+		return false
+	case <-timer.C:
+		return false
+	}
 }
 
 type sessionBroker struct {
@@ -78,9 +145,11 @@ type sessionBroker struct {
 	autoRetry   *autoRetryWatcher
 	authWatcher *authPromptWatcher
 
-	onLocalTitle   func(title string)
-	onLocalRestore func()
-	headless       bool
+	onLocalTitle      func(title string)
+	onLocalRestore    func()
+	headless          bool
+	dataQueueCap      int
+	resyncMinInterval time.Duration
 
 	mu           sync.Mutex
 	ptyWriteMu   sync.Mutex
@@ -118,8 +187,10 @@ func newSessionBrokerWithHeadless(p terminalPTY, title, shell, cwd string, local
 		ring:         newVTRingBuffer(8 * 1024 * 1024),
 		pty:          p,
 		clients:      make(map[*remoteClient]struct{}),
-		localCols:    localCols,
-		localRows:    localRows,
+		localCols:         localCols,
+		localRows:         localRows,
+		dataQueueCap:      defaultBrokerDataQueueCap,
+		resyncMinInterval: defaultBrokerResyncMinWait,
 	}
 	sf := SessionFile{
 		PID:       b.pid,
@@ -258,6 +329,15 @@ func (b *sessionBroker) SetLocalRestoreHook(fn func()) {
 	b.mu.Unlock()
 }
 
+// InAltScreen reports whether the PTY output stream is currently inside an alternate
+// screen buffer (?1049/?1047/?47), tracked reliably across arbitrary chunk boundaries.
+func (b *sessionBroker) InAltScreen() bool {
+	if b == nil || b.ring == nil {
+		return false
+	}
+	return b.ring.InAltScreen()
+}
+
 func (b *sessionBroker) broadcastSizeNotify(cols, rows uint16, exclude *remoteClient) {
 	if cols == 0 || rows == 0 {
 		return
@@ -277,19 +357,7 @@ func (b *sessionBroker) broadcastSizeNotify(cols, rows uint16, exclude *remoteCl
 	b.mu.Unlock()
 
 	for _, c := range clients {
-		select {
-		case c.send <- frame:
-		default:
-			// Drop one oldest buffered frame so size notifications survive burst output.
-			select {
-			case <-c.send:
-			default:
-			}
-			select {
-			case c.send <- frame:
-			default:
-			}
-		}
+		c.enqueueControl(frame)
 	}
 }
 
@@ -298,7 +366,9 @@ func (b *sessionBroker) applyLocalSizeRestoreLocked(cols, rows uint16, restoreHo
 	curCols, curRows := b.pty.Size()
 	changed := curCols != cols || curRows != rows
 	widened := curCols > 0 && curCols < cols
-	if widened && restoreHook != nil && !b.headless {
+	// Only wipe outer desktop ghost columns when an alternate-screen TUI is active;
+	// normal shell screens reflow naturally via ConPTY without clearing visible output.
+	if widened && restoreHook != nil && !b.headless && b.InAltScreen() {
 		restoreHook()
 	}
 	if changed {
@@ -388,18 +458,7 @@ func (b *sessionBroker) broadcastRetryState(st AutoRetryState) {
 	}
 	frame := brokerFrame{typ: msgRetryState, data: payload}
 	for _, c := range clients {
-		select {
-		case c.send <- frame:
-		default:
-			select {
-			case <-c.send:
-			default:
-			}
-			select {
-			case c.send <- frame:
-			default:
-			}
-		}
+		c.enqueueControl(frame)
 	}
 }
 
@@ -478,12 +537,16 @@ func (b *sessionBroker) SnapshotInfo() SessionInfo {
 		AutoRetryCapable: true,
 		SnapLimitCapable: true,
 		SecretCapable:    true,
+		SeqCapable:       true,
+		CurrentSeq:       b.ring.CurrentSeq(),
 		AutoRetry:        retryPtr,
 	}
 }
 
 // Broadcast sends mirrored output to the ring buffer and all attached remote clients.
 // It is strictly non-blocking so a slow remote client can NEVER stall the local terminal.
+// Writing to the ring buffer and enqueuing to registered clients are serialized under b.mu
+// with client registration so newly attached clients never miss bytes between snapshot and live stream.
 func (b *sessionBroker) Broadcast(raw []byte) {
 	if len(raw) == 0 {
 		return
@@ -493,44 +556,37 @@ func (b *sessionBroker) Broadcast(raw []byte) {
 	if len(filtered) == 0 {
 		return
 	}
-	b.ring.Write(filtered)
 	if b.autoRetry != nil {
 		b.autoRetry.Feed(filtered)
 	}
 	if b.authWatcher != nil {
 		b.authWatcher.OnOutput()
 	}
-	b.TouchActivity()
 
 	b.mu.Lock()
+	b.lastActivity = time.Now()
+	seq := b.ring.Write(filtered)
 	if len(b.clients) == 0 {
 		b.mu.Unlock()
 		return
 	}
-	clients := make([]*remoteClient, 0, len(b.clients))
-	for c := range b.clients {
-		clients = append(clients, c)
-	}
-	b.mu.Unlock()
-
 	cp := make([]byte, len(filtered))
 	copy(cp, filtered)
-	frame := brokerFrame{typ: msgOut, data: cp}
-	for _, c := range clients {
+	frame := brokerFrame{typ: msgOut, data: cp, seq: seq}
+	for c := range b.clients {
+		if c.isDesynced() {
+			// Already desynced: stop queuing fragmented chunks; writer will emit a clean resync snapshot.
+			continue
+		}
 		select {
-		case c.send <- frame:
+		case c.dataSend <- frame:
 		default:
-			// Slow remote client: drop oldest buffered chunk to keep latency bounded.
-			select {
-			case <-c.send:
-			default:
-			}
-			select {
-			case c.send <- frame:
-			default:
-			}
+			// Slow consumer queue full: mark desynced instead of dropping an arbitrary middle chunk
+			// that could slice multi-byte UTF-8 or ANSI CSI/OSC sequences in half.
+			c.markDesynced()
 		}
 	}
+	b.mu.Unlock()
 }
 
 func (b *sessionBroker) acceptLoop() {
@@ -603,23 +659,42 @@ func (b *sessionBroker) handleConn(conn net.Conn) {
 		return
 	}
 
+	dataCap := b.dataQueueCap
+	if dataCap <= 0 {
+		dataCap = defaultBrokerDataQueueCap
+	}
 	client := &remoteClient{
-		conn:     conn,
-		send:     make(chan brokerFrame, 256),
-		readonly: req.ReadOnly,
-		clientID: req.Client,
-		done:     make(chan struct{}),
+		conn:          conn,
+		ctrlSend:      make(chan brokerFrame, defaultBrokerCtrlQueueCap),
+		dataSend:      make(chan brokerFrame, dataCap),
+		resyncWake:    make(chan struct{}, 1),
+		readonly:      req.ReadOnly,
+		clientID:      req.Client,
+		maxSnapBytes:  req.MaxSnapBytes,
+		resyncCapable: req.ResyncCapable,
+		done:          make(chan struct{}),
 	}
 
-	// Register client and grab initial snapshot atomically enough to avoid missing output.
-	var snap []byte
-	if !req.NoSnap && !req.NoOut {
-		snap = b.ring.SnapshotLimit(req.MaxSnapBytes)
-	}
+	// Atomically capture snapshot + seq and register client under b.mu so no Broadcast bytes
+	// can ever be dropped or duplicated between initial snapshot and live stream.
+	var (
+		snap       []byte
+		snapSeq    uint64
+		needResync bool
+	)
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
 		return
+	}
+	if !req.NoSnap && !req.NoOut {
+		if req.LastSeq > 0 {
+			snap, snapSeq, needResync = b.ring.SnapshotSince(req.LastSeq, req.MaxSnapBytes)
+		} else {
+			snap, snapSeq = b.ring.SnapshotWithSeq(req.MaxSnapBytes)
+		}
+	} else {
+		snapSeq = b.ring.CurrentSeq()
 	}
 	if !req.NoOut {
 		b.clients[client] = struct{}{}
@@ -646,19 +721,21 @@ func (b *sessionBroker) handleConn(conn net.Conn) {
 		}
 	}()
 
-	infoBytes, _ := json.Marshal(b.SnapshotInfo())
+	info := b.SnapshotInfo()
+	info.CurrentSeq = snapSeq
+	info.NeedResync = needResync
+	infoBytes, _ := json.Marshal(info)
 	if err := writeFrame(conn, msgAuthOK, infoBytes); err != nil {
 		return
 	}
 	if len(snap) > 0 {
-		// Chunk snapshots well below maxFrameSize (4MB) because vtRingBuffer holds up to 8MB.
-		const snapChunkBytes = 1024 * 1024
-		for off := 0; off < len(snap); off += snapChunkBytes {
-			end := off + snapChunkBytes
-			if end > len(snap) {
-				end = len(snap)
+		if needResync && client.resyncCapable {
+			if err := writeResyncPayload(conn, snapSeq, snap); err != nil {
+				return
 			}
-			if err := writeFrame(conn, msgOut, snap[off:end]); err != nil {
+		} else {
+			// Chunk snapshots well below maxFrameSize (4MB) because vtRingBuffer holds up to 8MB.
+			if err := writeChunkedOut(conn, snap); err != nil {
 				return
 			}
 		}
@@ -673,24 +750,9 @@ func (b *sessionBroker) handleConn(conn net.Conn) {
 		}
 	}
 
-	// Writer goroutine for outbound mirrored data.
-	go func() {
-		for {
-			select {
-			case <-client.done:
-				return
-			case fr := <-client.send:
-				err := writeFrame(conn, fr.typ, fr.data)
-				if fr.flushed != nil {
-					close(fr.flushed)
-				}
-				if err != nil {
-					client.close()
-					return
-				}
-			}
-		}
-	}()
+	// Writer goroutine for outbound control & data frames with strict control-channel priority
+	// and throttled full-resync recovery for desynced slow consumers.
+	go b.runClientWriter(client)
 
 	// Reader loop for inbound remote input / control messages.
 	for {
@@ -723,13 +785,7 @@ func (b *sessionBroker) handleConn(conn net.Conn) {
 			}
 		case msgSecretIn:
 			sendSecretResp := func(status string) {
-				timer := time.NewTimer(2 * time.Second)
-				select {
-				case client.send <- brokerFrame{typ: msgSecretResp, data: []byte(status)}:
-				case <-client.done:
-				case <-timer.C:
-				}
-				timer.Stop()
+				client.enqueueControlBlocking(brokerFrame{typ: msgSecretResp, data: []byte(status)}, 2*time.Second)
 			}
 			b.mu.Lock()
 			ro := client.readonly
@@ -755,18 +811,15 @@ func (b *sessionBroker) handleConn(conn net.Conn) {
 			clear(mpay)
 			if werr != nil {
 				flushed := make(chan struct{})
-				timer := time.NewTimer(500 * time.Millisecond)
-				select {
-				case client.send <- brokerFrame{typ: msgSecretResp, data: []byte("write_error"), flushed: flushed}:
+				if client.enqueueControlBlocking(brokerFrame{typ: msgSecretResp, data: []byte("write_error"), flushed: flushed}, 500*time.Millisecond) {
+					timer := time.NewTimer(500 * time.Millisecond)
 					select {
 					case <-flushed:
 					case <-client.done:
 					case <-timer.C:
 					}
-				case <-client.done:
-				case <-timer.C:
+					timer.Stop()
 				}
-				timer.Stop()
 				return
 			}
 			b.TouchActivity()
@@ -848,13 +901,160 @@ func (b *sessionBroker) handleConn(conn net.Conn) {
 				b.resizeMu.Unlock()
 			}
 		case msgPing:
-			timer := time.NewTimer(2 * time.Second)
-			select {
-			case client.send <- brokerFrame{typ: msgPong, data: mpay}:
-			case <-client.done:
-			case <-timer.C:
+			client.enqueueControlBlocking(brokerFrame{typ: msgPong, data: mpay}, 2*time.Second)
+		}
+	}
+}
+
+func writeChunkedOut(conn net.Conn, data []byte) error {
+	const snapChunkBytes = 1024 * 1024
+	for off := 0; off < len(data); off += snapChunkBytes {
+		end := off + snapChunkBytes
+		if end > len(data) {
+			end = len(data)
+		}
+		if err := writeFrame(conn, msgOut, data[off:end]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeResyncPayload(conn net.Conn, seq uint64, snap []byte) error {
+	const maxResyncData = maxFrameSize - 8
+	if len(snap) > maxResyncData {
+		inAlt := detectFinalAltScreen(snap)
+		bodyBudget := maxResyncData - len(resyncResetPrefix) - len(seqAltEnter1) - len(resyncClearScreen) - 64
+		aligned := alignTrimmedVTStart(snap[len(snap)-bodyBudget:])
+		rebuilt := make([]byte, 0, maxResyncData)
+		rebuilt = append(rebuilt, resyncResetPrefix...)
+		if inAlt {
+			rebuilt = append(rebuilt, seqAltEnter1...)
+		} else {
+			rebuilt = append(rebuilt, seqAltExit1...)
+		}
+		rebuilt = append(rebuilt, resyncClearScreen...)
+		rebuilt = append(rebuilt, aligned...)
+		snap = rebuilt
+	}
+	payload := make([]byte, 8+len(snap))
+	binary.BigEndian.PutUint64(payload[0:8], seq)
+	copy(payload[8:], snap)
+	return writeFrame(conn, msgResync, payload)
+}
+
+func (b *sessionBroker) runClientWriter(client *remoteClient) {
+	writeAndFlush := func(fr brokerFrame) bool {
+		err := writeFrame(client.conn, fr.typ, fr.data)
+		if fr.flushed != nil {
+			close(fr.flushed)
+		}
+		if err != nil {
+			client.close()
+			return false
+		}
+		return true
+	}
+
+	minWait := b.resyncMinInterval
+	if minWait <= 0 {
+		minWait = defaultBrokerResyncMinWait
+	}
+
+	for {
+		// Strict priority: always drain control frames before bulk PTY data or resyncs.
+		select {
+		case <-client.done:
+			return
+		case fr := <-client.ctrlSend:
+			if !writeAndFlush(fr) {
+				return
 			}
-			timer.Stop()
+			continue
+		default:
+		}
+
+		if client.isDesynced() {
+			// Discard obsolete pre-resync fragments so the client never receives torn chunks.
+		drainPre:
+			for {
+				select {
+				case <-client.dataSend:
+				default:
+					break drainPre
+				}
+			}
+
+			client.resyncMu.Lock()
+			waitDur := minWait - time.Since(client.lastResyncSent)
+			client.resyncMu.Unlock()
+			if waitDur > 0 {
+				timer := time.NewTimer(waitDur)
+				select {
+				case <-client.done:
+					timer.Stop()
+					return
+				case fr := <-client.ctrlSend:
+					timer.Stop()
+					if !writeAndFlush(fr) {
+						return
+					}
+					continue
+				case <-timer.C:
+				}
+			}
+
+			// Atomically capture full aligned resync snapshot, clear desynced, and drop any
+			// queued msgOut already covered by snapSeq so live streaming resumes seamlessly.
+			maxSnap := client.maxSnapBytes
+			if maxSnap <= 0 || maxSnap > 1536*1024 {
+				maxSnap = 1536 * 1024
+			}
+			b.mu.Lock()
+			snap, snapSeq := b.ring.ResyncSnapshot(maxSnap)
+			client.resyncMu.Lock()
+			client.desynced = false
+			client.lastResyncSent = time.Now()
+			client.resyncMu.Unlock()
+		drainCovered:
+			for {
+				select {
+				case <-client.dataSend:
+				default:
+					break drainCovered
+				}
+			}
+			b.mu.Unlock()
+
+			var err error
+			if client.resyncCapable {
+				err = writeResyncPayload(client.conn, snapSeq, snap)
+			} else {
+				err = writeChunkedOut(client.conn, snap)
+			}
+			if err != nil {
+				client.close()
+				return
+			}
+			continue
+		}
+
+		select {
+		case <-client.done:
+			return
+		case fr := <-client.ctrlSend:
+			if !writeAndFlush(fr) {
+				return
+			}
+		case <-client.resyncWake:
+			continue
+		case fr := <-client.dataSend:
+			if client.isDesynced() {
+				continue
+			}
+			if !writeAndFlush(fr) {
+				return
+			}
 		}
 	}
 }

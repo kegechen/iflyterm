@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -1625,197 +1627,763 @@ func lookupPiModelContextWindow(provider, modelID string) int {
 	return byID[id]
 }
 
-func parseClaudeJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyContextStats, error) {
-	var stats AgyContextStats
+// ============================================================================
+// Streaming Bounded JSONL Reader & Incremental Offset Parse Cache
+// ============================================================================
 
+const (
+	defaultMultiCLIMaxLineBytes = 12 * 1024 * 1024
+	multiCLIParseCacheMaxEntry  = 64
+	multiCLIHeadFingerprintCap  = 4096
+	multiCLITailFingerprintCap  = 512
+)
+
+var (
+	// Overridable in unit tests to verify oversized-line skipping without 12MB allocations.
+	// Zero means defaultMultiCLIMaxLineBytes (12 MiB).
+	multiCLIMaxLineBytes atomic.Int64
+
+	// Instrumentation counters for incremental-cache unit tests.
+	multiCLIFullParseCount        atomic.Int64
+	multiCLIIncrementalParseCount atomic.Int64
+	multiCLICacheHitCount         atomic.Int64
+)
+
+type toolCardLoc struct {
+	itemIdx int
+	toolIdx int
+}
+
+type multiCLIParseState struct {
+	items        []AgyChatItem
+	toolCardByID map[string]toolCardLoc
+	runState     string
+	seq          int
+	stats        AgyContextStats
+
+	// Claude-specific incremental state
+	lastReqModel       string
+	lastReqHasBetas    bool
+	betaContextLimit   int
+	lastCostModelUsage map[string]claudeModelUsageEntry
+
+	// Pi-specific incremental state
+	lastProvider string
+
+	// Codex-specific incremental state
+	lastUserText string
+}
+
+func newMultiCLIParseState() multiCLIParseState {
+	return multiCLIParseState{
+		toolCardByID: make(map[string]toolCardLoc),
+		runState:     "idle",
+	}
+}
+
+func (s *multiCLIParseState) clone() multiCLIParseState {
+	out := multiCLIParseState{
+		runState:         s.runState,
+		seq:              s.seq,
+		stats:            s.stats,
+		lastReqModel:     s.lastReqModel,
+		lastReqHasBetas:  s.lastReqHasBetas,
+		betaContextLimit: s.betaContextLimit,
+		lastProvider:     s.lastProvider,
+		lastUserText:     s.lastUserText,
+	}
+	if len(s.items) > 0 {
+		out.items = make([]AgyChatItem, len(s.items))
+		for i := range s.items {
+			it := s.items[i]
+			if len(it.Tools) > 0 {
+				toolsCopy := make([]AgyChatTool, len(it.Tools))
+				for j := range it.Tools {
+					tc := it.Tools[j]
+					if len(tc.PlanSteps) > 0 {
+						ps := make([]AgyPlanStep, len(tc.PlanSteps))
+						copy(ps, tc.PlanSteps)
+						tc.PlanSteps = ps
+					}
+					toolsCopy[j] = tc
+				}
+				it.Tools = toolsCopy
+			}
+			out.items[i] = it
+		}
+	}
+	out.toolCardByID = make(map[string]toolCardLoc, len(s.toolCardByID))
+	for k, v := range s.toolCardByID {
+		out.toolCardByID[k] = v
+	}
+	if len(s.lastCostModelUsage) > 0 {
+		out.lastCostModelUsage = make(map[string]claudeModelUsageEntry, len(s.lastCostModelUsage))
+		for k, v := range s.lastCostModelUsage {
+			out.lastCostModelUsage[k] = v
+		}
+	}
+	return out
+}
+
+type multiCLIParseCacheEntry struct {
+	provider           string
+	path               string
+	size               int64
+	modTime            time.Time
+	headFingerprint    [32]byte
+	headFingerprintLen int64
+	tailFingerprint    [32]byte
+	byteOffset         int64
+	state              multiCLIParseState
+	ephemeralState     *multiCLIParseState
+	lastAccess         time.Time
+}
+
+var (
+	multiCLIParseCacheMu sync.Mutex
+	multiCLIParseCache   = make(map[string]*multiCLIParseCacheEntry)
+)
+
+func resetMultiCLIParseCache() {
+	multiCLIParseCacheMu.Lock()
+	multiCLIParseCache = make(map[string]*multiCLIParseCacheEntry)
+	multiCLIParseCacheMu.Unlock()
+	multiCLIFullParseCount.Store(0)
+	multiCLIIncrementalParseCount.Store(0)
+	multiCLICacheHitCount.Store(0)
+}
+
+func formatLineLimitLabel(maxBytes int) string {
+	if maxBytes >= 1024*1024 && maxBytes%(1024*1024) == 0 {
+		return fmt.Sprintf("%dMB", maxBytes/(1024*1024))
+	}
+	if maxBytes >= 1024 {
+		return fmt.Sprintf("%dKB", maxBytes/1024)
+	}
+	return fmt.Sprintf("%dB", maxBytes)
+}
+
+func computeFileRangeFingerprint(f *os.File, offset int64, length int64) ([32]byte, error) {
+	var zero [32]byte
+	if length <= 0 {
+		return sha256.Sum256(nil), nil
+	}
+	buf := make([]byte, length)
+	n, err := f.ReadAt(buf, offset)
+	if err != nil && err != io.EOF {
+		return zero, err
+	}
+	return sha256.Sum256(buf[:n]), nil
+}
+
+func parseMultiCLIJSONLIncremental(
+	provider string,
+	idPrefix string,
+	path string,
+	limit int,
+	applyLine func(st *multiCLIParseState, line []byte),
+	postProcess func(path string, st *multiCLIParseState),
+) ([]AgyChatItem, string, int, AgyContextStats, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, "idle", 0, stats, err
+		return nil, "idle", 0, AgyContextStats{}, err
 	}
 	defer f.Close()
 
-	var items []AgyChatItem
-	toolCardByUseID := make(map[string]struct{ itemIdx, toolIdx int })
-	runState := "idle"
-	seq := 0
-	lastReqModel := ""
-	lastReqHasBetas := false
-	betaContextLimit := 0
-	var lastCostModelUsage map[string]claudeModelUsageEntry
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, "idle", 0, AgyContextStats{}, err
+	}
+	size := fi.Size()
+	modTime := fi.ModTime()
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), 12*1024*1024)
+	headLen := int64(multiCLIHeadFingerprintCap)
+	if size < headLen {
+		headLen = size
+	}
+	headFP, err := computeFileRangeFingerprint(f, 0, headLen)
+	if err != nil {
+		return nil, "idle", 0, AgyContextStats{}, err
+	}
 
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-		var rec struct {
-			Type        string          `json:"type"`
-			Subtype     string          `json:"subtype"`
-			IsSidechain bool            `json:"isSidechain"`
-			IsError     bool            `json:"isError"`
-			Error       json.RawMessage `json:"error"`
-			Timestamp   string          `json:"timestamp"`
-			Params      *struct {
-				Model string   `json:"model"`
-				Betas []string `json:"betas"`
-			} `json:"params"`
-			ModelUsage map[string]claudeModelUsageEntry `json:"modelUsage"`
-			Message    *struct {
-				Role       string          `json:"role"`
-				Model      string          `json:"model"`
-				StopReason string          `json:"stop_reason"`
-				Content    json.RawMessage `json:"content"`
-				Usage      *struct {
-					InputTokens              int `json:"input_tokens"`
-					CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-					CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
-					OutputTokens             int `json:"output_tokens"`
-				} `json:"usage"`
-			} `json:"message"`
-		}
-		if json.Unmarshal(line, &rec) != nil || rec.IsSidechain {
-			continue
-		}
-		if rec.Message == nil {
-			switch rec.Type {
-			case "api-request":
-				runState = "running"
-				if rec.Params != nil {
-					if m := strings.TrimSpace(rec.Params.Model); m != "" {
-						lastReqModel = m
-					}
-					lastReqHasBetas = len(rec.Params.Betas) > 0
-					betaContextLimit = claudeBetaContextLimit(rec.Params.Betas)
-				}
-			case "call-started":
-				runState = "running"
-			case "cost-state":
-				if len(rec.ModelUsage) > 0 {
-					lastCostModelUsage = rec.ModelUsage
-				}
-			case "system":
-				if rec.Subtype == "turn_duration" || rec.Subtype == "stop_hook_summary" {
-					runState = "idle"
-				}
-			case "error":
-				seq++
-				errMsg := extractRawErrorMessage(rec.Error)
-				if errMsg == "" {
-					errMsg = "执行出错"
-				}
-				items = append(items, AgyChatItem{
-					Seq:       seq,
-					ID:        fmt.Sprintf("cl-%d", seq),
-					Role:      "system",
-					Content:   errMsg,
-					Status:    "error",
-					CreatedAt: rec.Timestamp,
-				})
-				runState = "error"
+	cacheKey := provider + "|" + filepath.Clean(path)
+	var cachedCopy *multiCLIParseCacheEntry
+	multiCLIParseCacheMu.Lock()
+	if ent, ok := multiCLIParseCache[cacheKey]; ok {
+		ent.lastAccess = time.Now()
+		// Exact unchanged file hit.
+		if ent.size == size && ent.modTime.Equal(modTime) && ent.headFingerprintLen == headLen && ent.headFingerprint == headFP {
+			var retState multiCLIParseState
+			if ent.ephemeralState != nil {
+				retState = ent.ephemeralState.clone()
+			} else {
+				retState = ent.state.clone()
 			}
-			if rec.IsError {
-				runState = "error"
+			multiCLIParseCacheMu.Unlock()
+			multiCLICacheHitCount.Add(1)
+			postProcess(path, &retState)
+			items := retState.items
+			if limit > 0 && len(items) > limit {
+				items = items[len(items)-limit:]
 			}
-			continue
+			return items, retState.runState, retState.seq, retState.stats, nil
 		}
-		seq++
-		stats.TotalSteps++
+		// Candidate for incremental append parse (supports files that grew past old headLen < 4096).
+		if ent.byteOffset > 0 && size >= ent.byteOffset && ent.headFingerprintLen > 0 && ent.headFingerprintLen <= headLen {
+			if ent.headFingerprintLen != headLen || ent.headFingerprint == headFP {
+				cp := *ent
+				cp.state = ent.state.clone()
+				cachedCopy = &cp
+			}
+		}
+	}
+	multiCLIParseCacheMu.Unlock()
 
+	var (
+		committed   multiCLIParseState
+		startOffset int64
+		incremental bool
+	)
+	if cachedCopy != nil {
+		headMatch := cachedCopy.headFingerprintLen == headLen && cachedCopy.headFingerprint == headFP
+		if !headMatch && cachedCopy.headFingerprintLen < headLen {
+			if prevHeadFP, herr := computeFileRangeFingerprint(f, 0, cachedCopy.headFingerprintLen); herr == nil && prevHeadFP == cachedCopy.headFingerprint {
+				headMatch = true
+			}
+		}
+		if headMatch {
+			tailLen := int64(multiCLITailFingerprintCap)
+			if cachedCopy.byteOffset < tailLen {
+				tailLen = cachedCopy.byteOffset
+			}
+			tailFP, terr := computeFileRangeFingerprint(f, cachedCopy.byteOffset-tailLen, tailLen)
+			if terr == nil && tailFP == cachedCopy.tailFingerprint {
+				committed = cachedCopy.state
+				startOffset = cachedCopy.byteOffset
+				incremental = true
+			}
+		}
+	}
+	if !incremental {
+		committed = newMultiCLIParseState()
+		startOffset = 0
+	}
+
+	if _, err := f.Seek(startOffset, io.SeekStart); err != nil {
+		return nil, "idle", 0, AgyContextStats{}, err
+	}
+
+	maxLine := int(multiCLIMaxLineBytes.Load())
+	if maxLine <= 0 {
+		maxLine = defaultMultiCLIMaxLineBytes
+	}
+	br := bufio.NewReaderSize(f, 64*1024)
+	curOffset := startOffset
+	var ephemeral *multiCLIParseState
+
+	appendOversizedPlaceholder := func(st *multiCLIParseState) {
+		st.seq++
+		st.stats.TotalSteps++
+		st.items = append(st.items, AgyChatItem{
+			Seq:     st.seq,
+			ID:      fmt.Sprintf("%s-%d", idPrefix, st.seq),
+			Role:    "system",
+			Content: fmt.Sprintf("[单条记录超过 %s 上限，已跳过以防卡顿]", formatLineLimitLabel(maxLine)),
+			Status:  "done",
+		})
+	}
+
+	for {
+		line, nRead, terminated, oversized, rerr := readBoundedLine(br, maxLine)
+		if rerr != nil && rerr != io.EOF {
+			return nil, "idle", 0, AgyContextStats{}, rerr
+		}
+		if rerr == io.EOF && nRead == 0 {
+			break
+		}
+		if terminated {
+			if oversized {
+				appendOversizedPlaceholder(&committed)
+			} else {
+				trimmed := bytes.TrimSpace(line)
+				if len(trimmed) > 0 {
+					applyLine(&committed, trimmed)
+				}
+			}
+			curOffset += nRead
+		} else {
+			// Trailing line without '\n' (e.g., CLI mid-write or file lacks final newline):
+			// apply to an ephemeral copy without advancing cached byteOffset so once '\n'
+			// is flushed on a future poll we re-read the complete line cleanly.
+			ep := committed.clone()
+			if oversized {
+				appendOversizedPlaceholder(&ep)
+			} else {
+				trimmed := bytes.TrimSpace(line)
+				if len(trimmed) > 0 {
+					applyLine(&ep, trimmed)
+				}
+			}
+			ephemeral = &ep
+			break
+		}
+		if rerr == io.EOF {
+			break
+		}
+	}
+
+	if incremental {
+		multiCLIIncrementalParseCount.Add(1)
+	} else {
+		multiCLIFullParseCount.Add(1)
+	}
+
+	tailLen := int64(multiCLITailFingerprintCap)
+	if curOffset < tailLen {
+		tailLen = curOffset
+	}
+	tailFP, _ := computeFileRangeFingerprint(f, curOffset-tailLen, tailLen)
+
+	var epCache *multiCLIParseState
+	var retState multiCLIParseState
+	if ephemeral != nil {
+		cp := ephemeral.clone()
+		epCache = &cp
+		retState = *ephemeral
+	} else {
+		retState = committed.clone()
+	}
+
+	multiCLIParseCacheMu.Lock()
+	if _, exists := multiCLIParseCache[cacheKey]; !exists && len(multiCLIParseCache) >= multiCLIParseCacheMaxEntry {
+		var oldestKey string
+		var oldestAt time.Time
+		for k, v := range multiCLIParseCache {
+			if oldestKey == "" || v.lastAccess.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = v.lastAccess
+			}
+		}
+		if oldestKey != "" {
+			delete(multiCLIParseCache, oldestKey)
+		}
+	}
+	multiCLIParseCache[cacheKey] = &multiCLIParseCacheEntry{
+		provider:           provider,
+		path:               path,
+		size:               size,
+		modTime:            modTime,
+		headFingerprint:    headFP,
+		headFingerprintLen: headLen,
+		tailFingerprint:    tailFP,
+		byteOffset:         curOffset,
+		state:              committed,
+		ephemeralState:     epCache,
+		lastAccess:         time.Now(),
+	}
+	multiCLIParseCacheMu.Unlock()
+
+	postProcess(path, &retState)
+	items := retState.items
+	if limit > 0 && len(items) > limit {
+		items = items[len(items)-limit:]
+	}
+	return items, retState.runState, retState.seq, retState.stats, nil
+}
+
+func applyClaudeJSONLLine(st *multiCLIParseState, line []byte) {
+	var rec struct {
+		Type        string          `json:"type"`
+		Subtype     string          `json:"subtype"`
+		IsSidechain bool            `json:"isSidechain"`
+		IsError     bool            `json:"isError"`
+		Error       json.RawMessage `json:"error"`
+		Timestamp   string          `json:"timestamp"`
+		Params      *struct {
+			Model string   `json:"model"`
+			Betas []string `json:"betas"`
+		} `json:"params"`
+		ModelUsage map[string]claudeModelUsageEntry `json:"modelUsage"`
+		Message    *struct {
+			Role       string          `json:"role"`
+			Model      string          `json:"model"`
+			StopReason string          `json:"stop_reason"`
+			Content    json.RawMessage `json:"content"`
+			Usage      *struct {
+				InputTokens              int `json:"input_tokens"`
+				CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+				CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+				OutputTokens             int `json:"output_tokens"`
+			} `json:"usage"`
+		} `json:"message"`
+	}
+	if json.Unmarshal(line, &rec) != nil || rec.IsSidechain {
+		return
+	}
+	if rec.Message == nil {
 		switch rec.Type {
-		case "user":
-			rawContent := bytes.TrimSpace(rec.Message.Content)
-			if len(rawContent) == 0 {
-				continue
+		case "api-request":
+			st.runState = "running"
+			if rec.Params != nil {
+				if m := strings.TrimSpace(rec.Params.Model); m != "" {
+					st.lastReqModel = m
+				}
+				st.lastReqHasBetas = len(rec.Params.Betas) > 0
+				st.betaContextLimit = claudeBetaContextLimit(rec.Params.Betas)
 			}
-			if rawContent[0] == '"' {
-				var text string
-				if json.Unmarshal(rawContent, &text) == nil {
-					text = strings.TrimSpace(text)
-					if text != "" && !strings.HasPrefix(text, "<local-command") && !strings.HasPrefix(text, "<command-name>") {
-						items = append(items, AgyChatItem{
-							Seq:       seq,
-							ID:        fmt.Sprintf("cl-%d", seq),
-							Role:      "user",
-							Content:   text,
-							Status:    "done",
-							CreatedAt: rec.Timestamp,
-						})
-						stats.UserTurns++
-						runState = "running"
-					}
-				}
-			} else if rawContent[0] == '[' {
-				var blocks []struct {
-					Type      string          `json:"type"`
-					Text      string          `json:"text"`
-					ToolUseID string          `json:"tool_use_id"`
-					Content   json.RawMessage `json:"content"`
-					IsError   bool            `json:"is_error"`
-				}
-				if json.Unmarshal(rawContent, &blocks) == nil {
-					var userTexts []string
-					for _, b := range blocks {
-						if b.Type == "tool_result" {
-							outText := extractFlexContentText(b.Content)
-							if loc, ok := toolCardByUseID[b.ToolUseID]; ok && loc.itemIdx < len(items) {
-								card := &items[loc.itemIdx]
-								if loc.toolIdx < len(card.Tools) {
-									card.Tools[loc.toolIdx].OutputPreview = truncateRunes(outText, 1800)
-									if b.IsError {
-										card.Tools[loc.toolIdx].Status = "error"
-									} else {
-										card.Tools[loc.toolIdx].Status = "done"
-									}
-									recomputeToolCardStatus(card)
-								}
-							}
-							runState = "running"
-						} else if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
-							userTexts = append(userTexts, strings.TrimSpace(b.Text))
-						}
-					}
-					if len(userTexts) > 0 {
-						items = append(items, AgyChatItem{
-							Seq:       seq,
-							ID:        fmt.Sprintf("cl-%d", seq),
-							Role:      "user",
-							Content:   strings.Join(userTexts, "\n"),
-							Status:    "done",
-							CreatedAt: rec.Timestamp,
-						})
-						stats.UserTurns++
-						runState = "running"
-					}
-				}
+		case "call-started":
+			st.runState = "running"
+		case "cost-state":
+			if len(rec.ModelUsage) > 0 {
+				st.lastCostModelUsage = rec.ModelUsage
 			}
+		case "system":
+			if rec.Subtype == "turn_duration" || rec.Subtype == "stop_hook_summary" {
+				st.runState = "idle"
+			}
+		case "error":
+			st.seq++
+			errMsg := extractRawErrorMessage(rec.Error)
+			if errMsg == "" {
+				errMsg = "执行出错"
+			}
+			st.items = append(st.items, AgyChatItem{
+				Seq:       st.seq,
+				ID:        fmt.Sprintf("cl-%d", st.seq),
+				Role:      "system",
+				Content:   errMsg,
+				Status:    "error",
+				CreatedAt: rec.Timestamp,
+			})
+			st.runState = "error"
+		}
+		if rec.IsError {
+			st.runState = "error"
+		}
+		return
+	}
+	st.seq++
+	st.stats.TotalSteps++
 
-		case "assistant":
-			if rec.Message.Model != "" {
-				stats.Model = rec.Message.Model
+	switch rec.Type {
+	case "user":
+		rawContent := bytes.TrimSpace(rec.Message.Content)
+		if len(rawContent) == 0 {
+			return
+		}
+		if rawContent[0] == '"' {
+			var text string
+			if json.Unmarshal(rawContent, &text) == nil {
+				text = strings.TrimSpace(text)
+				if text != "" && !strings.HasPrefix(text, "<local-command") && !strings.HasPrefix(text, "<command-name>") {
+					st.items = append(st.items, AgyChatItem{
+						Seq:       st.seq,
+						ID:        fmt.Sprintf("cl-%d", st.seq),
+						Role:      "user",
+						Content:   text,
+						Status:    "done",
+						CreatedAt: rec.Timestamp,
+					})
+					st.stats.UserTurns++
+					st.runState = "running"
+				}
 			}
-			if u := rec.Message.Usage; u != nil && (u.InputTokens > 0 || u.CacheReadInputTokens > 0 || u.CacheCreationInputTokens > 0) {
-				stats.InputTokens = u.InputTokens + u.CacheCreationInputTokens
-				stats.CacheReadTokens = u.CacheReadInputTokens
-				stats.OutputTokens = u.OutputTokens
-				stats.ContextUsed = stats.InputTokens + stats.CacheReadTokens
-			}
+		} else if rawContent[0] == '[' {
 			var blocks []struct {
-				Type     string         `json:"type"`
-				Text     string         `json:"text"`
-				Thinking string         `json:"thinking"`
-				ID       string         `json:"id"`
-				Name     string         `json:"name"`
-				Input    map[string]any `json:"input"`
+				Type      string          `json:"type"`
+				Text      string          `json:"text"`
+				ToolUseID string          `json:"tool_use_id"`
+				Content   json.RawMessage `json:"content"`
+				IsError   bool            `json:"is_error"`
 			}
-			if json.Unmarshal(rec.Message.Content, &blocks) != nil {
-				continue
+			if json.Unmarshal(rawContent, &blocks) == nil {
+				var userTexts []string
+				for _, b := range blocks {
+					if b.Type == "tool_result" {
+						outText := extractFlexContentText(b.Content)
+						if loc, ok := st.toolCardByID[b.ToolUseID]; ok && loc.itemIdx < len(st.items) {
+							card := &st.items[loc.itemIdx]
+							if loc.toolIdx < len(card.Tools) {
+								card.Tools[loc.toolIdx].OutputPreview = truncateRunes(outText, 1800)
+								if b.IsError {
+									card.Tools[loc.toolIdx].Status = "error"
+								} else {
+									card.Tools[loc.toolIdx].Status = "done"
+								}
+								recomputeToolCardStatus(card)
+							}
+						}
+						st.runState = "running"
+					} else if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
+						userTexts = append(userTexts, strings.TrimSpace(b.Text))
+					}
+				}
+				if len(userTexts) > 0 {
+					st.items = append(st.items, AgyChatItem{
+						Seq:       st.seq,
+						ID:        fmt.Sprintf("cl-%d", st.seq),
+						Role:      "user",
+						Content:   strings.Join(userTexts, "\n"),
+						Status:    "done",
+						CreatedAt: rec.Timestamp,
+					})
+					st.stats.UserTurns++
+					st.runState = "running"
+				}
 			}
-			var thinkParts, textParts []string
-			var tools []AgyChatTool
-			var toolIDs []string
+		}
+
+	case "assistant":
+		if rec.Message.Model != "" {
+			st.stats.Model = rec.Message.Model
+		}
+		if u := rec.Message.Usage; u != nil && (u.InputTokens > 0 || u.CacheReadInputTokens > 0 || u.CacheCreationInputTokens > 0) {
+			st.stats.InputTokens = u.InputTokens + u.CacheCreationInputTokens
+			st.stats.CacheReadTokens = u.CacheReadInputTokens
+			st.stats.OutputTokens = u.OutputTokens
+			st.stats.ContextUsed = st.stats.InputTokens + st.stats.CacheReadTokens
+		}
+		var blocks []struct {
+			Type     string         `json:"type"`
+			Text     string         `json:"text"`
+			Thinking string         `json:"thinking"`
+			ID       string         `json:"id"`
+			Name     string         `json:"name"`
+			Input    map[string]any `json:"input"`
+		}
+		if json.Unmarshal(rec.Message.Content, &blocks) != nil {
+			return
+		}
+		var thinkParts, textParts []string
+		var tools []AgyChatTool
+		var toolIDs []string
+		for _, b := range blocks {
+			switch b.Type {
+			case "thinking":
+				if s := strings.TrimSpace(b.Thinking); s != "" {
+					thinkParts = append(thinkParts, s)
+				}
+			case "text":
+				if s := strings.TrimSpace(b.Text); s != "" {
+					textParts = append(textParts, s)
+				}
+			case "tool_use":
+				sum, prev := summarizeGenericToolInput(b.Name, b.Input)
+				var planSteps []AgyPlanStep
+				if len(b.Input) > 0 && (strings.EqualFold(b.Name, "TodoWrite") || strings.EqualFold(b.Name, "todo_write") || strings.EqualFold(b.Name, "update_steps")) {
+					if steps := parsePlanStepsFromToolCall(rawAgyToolReq{Name: b.Name, Args: b.Input}); len(steps) > 0 {
+						planSteps = steps
+						sum, prev = formatPlanStepsSummaryAndPreview(steps)
+					}
+				}
+				tools = append(tools, AgyChatTool{
+					Name:        b.Name,
+					Summary:     sum,
+					ArgsPreview: prev,
+					Status:      "running",
+					PlanSteps:   planSteps,
+				})
+				toolIDs = append(toolIDs, b.ID)
+			}
+		}
+		thinking := truncateRunes(strings.Join(thinkParts, "\n"), 1200)
+		if len(tools) > 0 {
+			st.items = append(st.items, AgyChatItem{
+				Seq:       st.seq,
+				ID:        fmt.Sprintf("cl-%d", st.seq),
+				Role:      "tool",
+				Content:   strings.Join(textParts, "\n"),
+				Thinking:  thinking,
+				Status:    "running",
+				CreatedAt: rec.Timestamp,
+				Model:     rec.Message.Model,
+				Tools:     tools,
+			})
+			itemIdx := len(st.items) - 1
+			for ti, tid := range toolIDs {
+				if tid != "" {
+					st.toolCardByID[tid] = toolCardLoc{itemIdx, ti}
+				}
+			}
+			st.runState = "running"
+		} else if len(textParts) > 0 {
+			st.items = append(st.items, AgyChatItem{
+				Seq:       st.seq,
+				ID:        fmt.Sprintf("cl-%d", st.seq),
+				Role:      "assistant",
+				Content:   strings.Join(textParts, "\n\n"),
+				Thinking:  thinking,
+				Status:    "done",
+				CreatedAt: rec.Timestamp,
+				Model:     rec.Message.Model,
+			})
+			if rec.Message.StopReason == "tool_use" {
+				st.runState = "running"
+			} else {
+				st.runState = "idle"
+			}
+		} else if len(thinkParts) > 0 {
+			st.runState = "running"
+		}
+	}
+	if rec.IsError {
+		if len(st.items) > 0 && st.items[len(st.items)-1].Seq == st.seq {
+			st.items[len(st.items)-1].Status = "error"
+		} else {
+			errMsg := extractRawErrorMessage(rec.Error)
+			if errMsg == "" {
+				errMsg = "执行出错"
+			}
+			st.items = append(st.items, AgyChatItem{
+				Seq:       st.seq,
+				ID:        fmt.Sprintf("cl-%d", st.seq),
+				Role:      "system",
+				Content:   errMsg,
+				Status:    "error",
+				CreatedAt: rec.Timestamp,
+			})
+		}
+		st.runState = "error"
+	}
+}
+
+func finalizeClaudeParseState(path string, st *multiCLIParseState) {
+	if st.stats.Model == "" && st.lastReqModel != "" {
+		st.stats.Model = st.lastReqModel
+	}
+	reqMatchesModel := st.lastReqModel == "" || modelKeyMatchesBase(st.lastReqModel, st.stats.Model) || modelKeyMatchesBase(st.stats.Model, st.lastReqModel)
+	betaConfirmed1M := reqMatchesModel && st.betaContextLimit > 0
+	explicitNon1M := reqMatchesModel && st.lastReqHasBetas && st.betaContextLimit == 0
+
+	if matchedModel, costLimit := matchClaudeCostStateContext(st.lastCostModelUsage, st.stats.Model, !explicitNon1M, betaConfirmed1M); matchedModel != "" {
+		if parseExplicitModelContextSuffix(st.stats.Model) == 0 && parseExplicitModelContextSuffix(matchedModel) > 0 {
+			st.stats.Model = matchedModel
+		}
+		if costLimit > 0 {
+			st.stats.ContextLimit = costLimit
+		}
+	}
+	if st.stats.ContextLimit <= 0 && betaConfirmed1M {
+		st.stats.ContextLimit = st.betaContextLimit
+	}
+	if st.stats.ContextLimit <= 0 {
+		if explicit := parseExplicitModelContextSuffix(st.stats.Model); explicit > 0 {
+			st.stats.ContextLimit = explicit
+		} else if !explicitNon1M {
+			if settingsModel, settingsLimit := lookupClaudeSettingsModelContext(st.stats.Model); settingsLimit > 0 {
+				st.stats.Model = settingsModel
+				st.stats.ContextLimit = settingsLimit
+			}
+		}
+	}
+
+	finalizeProviderRunStateAndStats(path, st.items, &st.runState, &st.stats)
+}
+
+func parseClaudeJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyContextStats, error) {
+	return parseMultiCLIJSONLIncremental(
+		providerClaude,
+		"cl",
+		path,
+		limit,
+		applyClaudeJSONLLine,
+		finalizeClaudeParseState,
+	)
+}
+
+// ============================================================================
+// pi Agent JSONL Parser (~/.pi/agent/sessions/<slug>/<ts>_<uuid>.jsonl)
+// ============================================================================
+
+func applyPiJSONLLine(st *multiCLIParseState, line []byte) {
+	var rec struct {
+		Type      string `json:"type"`
+		Timestamp string `json:"timestamp"`
+		Provider  string `json:"provider"`
+		ModelID   string `json:"modelId"`
+		Message   *struct {
+			Role         string          `json:"role"`
+			Model        string          `json:"model"`
+			ToolCallID   string          `json:"toolCallId"`
+			ToolName     string          `json:"toolName"`
+			IsError      bool            `json:"isError"`
+			StopReason   string          `json:"stopReason"`
+			ErrorMessage string          `json:"errorMessage"`
+			Content      json.RawMessage `json:"content"`
+			Usage        *struct {
+				Input       int `json:"input"`
+				Output      int `json:"output"`
+				CacheRead   int `json:"cacheRead"`
+				CacheWrite  int `json:"cacheWrite"`
+				TotalTokens int `json:"totalTokens"`
+			} `json:"usage"`
+		} `json:"message"`
+	}
+	if json.Unmarshal(line, &rec) != nil {
+		return
+	}
+	st.seq++
+	st.stats.TotalSteps++
+
+	if rec.Type == "model_change" && rec.ModelID != "" {
+		st.stats.Model = rec.ModelID
+		if rec.Provider != "" {
+			st.lastProvider = rec.Provider
+		}
+		return
+	}
+	if rec.Type != "message" || rec.Message == nil {
+		return
+	}
+
+	switch rec.Message.Role {
+	case "user":
+		text := strings.TrimSpace(extractFlexContentText(rec.Message.Content))
+		if text != "" {
+			st.items = append(st.items, AgyChatItem{
+				Seq:       st.seq,
+				ID:        fmt.Sprintf("pi-%d", st.seq),
+				Role:      "user",
+				Content:   text,
+				Status:    "done",
+				CreatedAt: rec.Timestamp,
+			})
+			st.stats.UserTurns++
+			st.runState = "running"
+		}
+
+	case "assistant":
+		if rec.Message.Model != "" {
+			st.stats.Model = rec.Message.Model
+		}
+		if u := rec.Message.Usage; u != nil && (u.Input > 0 || u.CacheRead > 0 || u.TotalTokens > 0) {
+			st.stats.InputTokens = u.Input + u.CacheWrite
+			st.stats.CacheReadTokens = u.CacheRead
+			st.stats.OutputTokens = u.Output
+			used := st.stats.InputTokens + st.stats.CacheReadTokens
+			if used == 0 && u.TotalTokens > 0 {
+				used = u.TotalTokens
+			}
+			st.stats.ContextUsed = used
+		}
+		isPiError := strings.EqualFold(strings.TrimSpace(rec.Message.StopReason), "error") ||
+			strings.TrimSpace(rec.Message.ErrorMessage) != ""
+		var blocks []struct {
+			Type      string         `json:"type"`
+			Text      string         `json:"text"`
+			Thinking  string         `json:"thinking"`
+			ID        string         `json:"id"`
+			Name      string         `json:"name"`
+			Arguments map[string]any `json:"arguments"`
+		}
+		blocksErr := json.Unmarshal(rec.Message.Content, &blocks)
+		if blocksErr != nil && !isPiError {
+			return
+		}
+		var thinkParts, textParts []string
+		var tools []AgyChatTool
+		var callIDs []string
+		if blocksErr == nil {
 			for _, b := range blocks {
 				switch b.Type {
 				case "thinking":
@@ -1826,570 +2394,322 @@ func parseClaudeJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyCo
 					if s := strings.TrimSpace(b.Text); s != "" {
 						textParts = append(textParts, s)
 					}
-				case "tool_use":
-					sum, prev := summarizeGenericToolInput(b.Name, b.Input)
-					var planSteps []AgyPlanStep
-					if len(b.Input) > 0 && (strings.EqualFold(b.Name, "TodoWrite") || strings.EqualFold(b.Name, "todo_write") || strings.EqualFold(b.Name, "update_steps")) {
-						if steps := parsePlanStepsFromToolCall(rawAgyToolReq{Name: b.Name, Args: b.Input}); len(steps) > 0 {
-							planSteps = steps
-							sum, prev = formatPlanStepsSummaryAndPreview(steps)
-						}
-					}
+				case "toolCall", "tool_use":
+					sum, prev := summarizeGenericToolInput(b.Name, b.Arguments)
 					tools = append(tools, AgyChatTool{
 						Name:        b.Name,
 						Summary:     sum,
 						ArgsPreview: prev,
 						Status:      "running",
-						PlanSteps:   planSteps,
 					})
-					toolIDs = append(toolIDs, b.ID)
+					callIDs = append(callIDs, b.ID)
 				}
 			}
-			thinking := truncateRunes(strings.Join(thinkParts, "\n"), 1200)
-			if len(tools) > 0 {
-				items = append(items, AgyChatItem{
-					Seq:       seq,
-					ID:        fmt.Sprintf("cl-%d", seq),
-					Role:      "tool",
-					Content:   strings.Join(textParts, "\n"),
-					Thinking:  thinking,
-					Status:    "running",
-					CreatedAt: rec.Timestamp,
-					Model:     rec.Message.Model,
-					Tools:     tools,
-				})
-				itemIdx := len(items) - 1
-				for ti, tid := range toolIDs {
-					if tid != "" {
-						toolCardByUseID[tid] = struct{ itemIdx, toolIdx int }{itemIdx, ti}
-					}
+		}
+		thinking := truncateRunes(strings.Join(thinkParts, "\n"), 1200)
+		if isPiError {
+			errBody := strings.TrimSpace(rec.Message.ErrorMessage)
+			if errBody == "" && len(textParts) > 0 {
+				errBody = strings.Join(textParts, "\n\n")
+			}
+			if errBody == "" {
+				errBody = "请求失败"
+			}
+			st.items = append(st.items, AgyChatItem{
+				Seq:       st.seq,
+				ID:        fmt.Sprintf("pi-%d", st.seq),
+				Role:      "assistant",
+				Content:   errBody,
+				Thinking:  thinking,
+				Status:    "error",
+				CreatedAt: rec.Timestamp,
+				Model:     st.stats.Model,
+			})
+			st.runState = "error"
+		} else if len(tools) > 0 {
+			st.items = append(st.items, AgyChatItem{
+				Seq:       st.seq,
+				ID:        fmt.Sprintf("pi-%d", st.seq),
+				Role:      "tool",
+				Content:   strings.Join(textParts, "\n"),
+				Thinking:  thinking,
+				Status:    "running",
+				CreatedAt: rec.Timestamp,
+				Model:     st.stats.Model,
+				Tools:     tools,
+			})
+			itemIdx := len(st.items) - 1
+			for ti, cid := range callIDs {
+				if cid != "" {
+					st.toolCardByID[cid] = toolCardLoc{itemIdx, ti}
 				}
-				runState = "running"
-			} else if len(textParts) > 0 {
-				items = append(items, AgyChatItem{
-					Seq:       seq,
-					ID:        fmt.Sprintf("cl-%d", seq),
-					Role:      "assistant",
-					Content:   strings.Join(textParts, "\n\n"),
-					Thinking:  thinking,
-					Status:    "done",
-					CreatedAt: rec.Timestamp,
-					Model:     rec.Message.Model,
-				})
-				if rec.Message.StopReason == "tool_use" {
-					runState = "running"
+			}
+			st.runState = "running"
+		} else if len(textParts) > 0 {
+			st.items = append(st.items, AgyChatItem{
+				Seq:       st.seq,
+				ID:        fmt.Sprintf("pi-%d", st.seq),
+				Role:      "assistant",
+				Content:   strings.Join(textParts, "\n\n"),
+				Thinking:  thinking,
+				Status:    "done",
+				CreatedAt: rec.Timestamp,
+				Model:     st.stats.Model,
+			})
+			st.runState = "idle"
+		} else if len(thinkParts) > 0 {
+			st.runState = "running"
+		}
+
+	case "toolResult":
+		outText := extractFlexContentText(rec.Message.Content)
+		if loc, ok := st.toolCardByID[rec.Message.ToolCallID]; ok && loc.itemIdx < len(st.items) {
+			card := &st.items[loc.itemIdx]
+			if loc.toolIdx < len(card.Tools) {
+				card.Tools[loc.toolIdx].OutputPreview = truncateRunes(outText, 1800)
+				if rec.Message.IsError {
+					card.Tools[loc.toolIdx].Status = "error"
 				} else {
-					runState = "idle"
+					card.Tools[loc.toolIdx].Status = "done"
 				}
-			} else if len(thinkParts) > 0 {
-				runState = "running"
+				recomputeToolCardStatus(card)
 			}
 		}
-		if rec.IsError {
-			if len(items) > 0 && items[len(items)-1].Seq == seq {
-				items[len(items)-1].Status = "error"
-			} else {
-				errMsg := extractRawErrorMessage(rec.Error)
-				if errMsg == "" {
-					errMsg = "执行出错"
-				}
-				items = append(items, AgyChatItem{
-					Seq:       seq,
-					ID:        fmt.Sprintf("cl-%d", seq),
-					Role:      "system",
-					Content:   errMsg,
-					Status:    "error",
-					CreatedAt: rec.Timestamp,
-				})
-			}
-			runState = "error"
-		}
+		st.runState = "running"
 	}
-
-	if stats.Model == "" && lastReqModel != "" {
-		stats.Model = lastReqModel
-	}
-	reqMatchesModel := lastReqModel == "" || modelKeyMatchesBase(lastReqModel, stats.Model) || modelKeyMatchesBase(stats.Model, lastReqModel)
-	betaConfirmed1M := reqMatchesModel && betaContextLimit > 0
-	explicitNon1M := reqMatchesModel && lastReqHasBetas && betaContextLimit == 0
-
-	if matchedModel, costLimit := matchClaudeCostStateContext(lastCostModelUsage, stats.Model, !explicitNon1M, betaConfirmed1M); matchedModel != "" {
-		if parseExplicitModelContextSuffix(stats.Model) == 0 && parseExplicitModelContextSuffix(matchedModel) > 0 {
-			stats.Model = matchedModel
-		}
-		if costLimit > 0 {
-			stats.ContextLimit = costLimit
-		}
-	}
-	if stats.ContextLimit <= 0 && betaConfirmed1M {
-		stats.ContextLimit = betaContextLimit
-	}
-	if stats.ContextLimit <= 0 {
-		if explicit := parseExplicitModelContextSuffix(stats.Model); explicit > 0 {
-			stats.ContextLimit = explicit
-		} else if !explicitNon1M {
-			if settingsModel, settingsLimit := lookupClaudeSettingsModelContext(stats.Model); settingsLimit > 0 {
-				stats.Model = settingsModel
-				stats.ContextLimit = settingsLimit
-			}
-		}
-	}
-
-	finalizeProviderRunStateAndStats(path, items, &runState, &stats)
-	if limit > 0 && len(items) > limit {
-		items = items[len(items)-limit:]
-	}
-	return items, runState, seq, stats, nil
 }
 
-// ============================================================================
-// pi Agent JSONL Parser (~/.pi/agent/sessions/<slug>/<ts>_<uuid>.jsonl)
-// ============================================================================
+func finalizePiParseState(path string, st *multiCLIParseState) {
+	if st.stats.ContextLimit <= 0 {
+		if lim := lookupPiModelContextWindow(st.lastProvider, st.stats.Model); lim > 0 {
+			st.stats.ContextLimit = lim
+		}
+	}
+	finalizeProviderRunStateAndStats(path, st.items, &st.runState, &st.stats)
+}
 
 func parsePiJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyContextStats, error) {
-	var stats AgyContextStats
-
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, "idle", 0, stats, err
-	}
-	defer f.Close()
-
-	var items []AgyChatItem
-	toolCardByCallID := make(map[string]struct{ itemIdx, toolIdx int })
-	runState := "idle"
-	seq := 0
-	lastProvider := ""
-
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), 12*1024*1024)
-
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-		var rec struct {
-			Type      string `json:"type"`
-			Timestamp string `json:"timestamp"`
-			Provider  string `json:"provider"`
-			ModelID   string `json:"modelId"`
-			Message   *struct {
-				Role         string          `json:"role"`
-				Model        string          `json:"model"`
-				ToolCallID   string          `json:"toolCallId"`
-				ToolName     string          `json:"toolName"`
-				IsError      bool            `json:"isError"`
-				StopReason   string          `json:"stopReason"`
-				ErrorMessage string          `json:"errorMessage"`
-				Content      json.RawMessage `json:"content"`
-				Usage        *struct {
-					Input       int `json:"input"`
-					Output      int `json:"output"`
-					CacheRead   int `json:"cacheRead"`
-					CacheWrite  int `json:"cacheWrite"`
-					TotalTokens int `json:"totalTokens"`
-				} `json:"usage"`
-			} `json:"message"`
-		}
-		if json.Unmarshal(line, &rec) != nil {
-			continue
-		}
-		seq++
-		stats.TotalSteps++
-
-		if rec.Type == "model_change" && rec.ModelID != "" {
-			stats.Model = rec.ModelID
-			if rec.Provider != "" {
-				lastProvider = rec.Provider
-			}
-			continue
-		}
-		if rec.Type != "message" || rec.Message == nil {
-			continue
-		}
-
-		switch rec.Message.Role {
-		case "user":
-			text := strings.TrimSpace(extractFlexContentText(rec.Message.Content))
-			if text != "" {
-				items = append(items, AgyChatItem{
-					Seq:       seq,
-					ID:        fmt.Sprintf("pi-%d", seq),
-					Role:      "user",
-					Content:   text,
-					Status:    "done",
-					CreatedAt: rec.Timestamp,
-				})
-				stats.UserTurns++
-				runState = "running"
-			}
-
-		case "assistant":
-			if rec.Message.Model != "" {
-				stats.Model = rec.Message.Model
-			}
-			if u := rec.Message.Usage; u != nil && (u.Input > 0 || u.CacheRead > 0 || u.TotalTokens > 0) {
-				stats.InputTokens = u.Input + u.CacheWrite
-				stats.CacheReadTokens = u.CacheRead
-				stats.OutputTokens = u.Output
-				used := stats.InputTokens + stats.CacheReadTokens
-				if used == 0 && u.TotalTokens > 0 {
-					used = u.TotalTokens
-				}
-				stats.ContextUsed = used
-			}
-			isPiError := strings.EqualFold(strings.TrimSpace(rec.Message.StopReason), "error") ||
-				strings.TrimSpace(rec.Message.ErrorMessage) != ""
-			var blocks []struct {
-				Type      string         `json:"type"`
-				Text      string         `json:"text"`
-				Thinking  string         `json:"thinking"`
-				ID        string         `json:"id"`
-				Name      string         `json:"name"`
-				Arguments map[string]any `json:"arguments"`
-			}
-			blocksErr := json.Unmarshal(rec.Message.Content, &blocks)
-			if blocksErr != nil && !isPiError {
-				continue
-			}
-			var thinkParts, textParts []string
-			var tools []AgyChatTool
-			var callIDs []string
-			if blocksErr == nil {
-				for _, b := range blocks {
-					switch b.Type {
-					case "thinking":
-						if s := strings.TrimSpace(b.Thinking); s != "" {
-							thinkParts = append(thinkParts, s)
-						}
-					case "text":
-						if s := strings.TrimSpace(b.Text); s != "" {
-							textParts = append(textParts, s)
-						}
-					case "toolCall", "tool_use":
-						sum, prev := summarizeGenericToolInput(b.Name, b.Arguments)
-						tools = append(tools, AgyChatTool{
-							Name:        b.Name,
-							Summary:     sum,
-							ArgsPreview: prev,
-							Status:      "running",
-						})
-						callIDs = append(callIDs, b.ID)
-					}
-				}
-			}
-			thinking := truncateRunes(strings.Join(thinkParts, "\n"), 1200)
-			if isPiError {
-				errBody := strings.TrimSpace(rec.Message.ErrorMessage)
-				if errBody == "" && len(textParts) > 0 {
-					errBody = strings.Join(textParts, "\n\n")
-				}
-				if errBody == "" {
-					errBody = "请求失败"
-				}
-				items = append(items, AgyChatItem{
-					Seq:       seq,
-					ID:        fmt.Sprintf("pi-%d", seq),
-					Role:      "assistant",
-					Content:   errBody,
-					Thinking:  thinking,
-					Status:    "error",
-					CreatedAt: rec.Timestamp,
-					Model:     stats.Model,
-				})
-				runState = "error"
-			} else if len(tools) > 0 {
-				items = append(items, AgyChatItem{
-					Seq:       seq,
-					ID:        fmt.Sprintf("pi-%d", seq),
-					Role:      "tool",
-					Content:   strings.Join(textParts, "\n"),
-					Thinking:  thinking,
-					Status:    "running",
-					CreatedAt: rec.Timestamp,
-					Model:     stats.Model,
-					Tools:     tools,
-				})
-				itemIdx := len(items) - 1
-				for ti, cid := range callIDs {
-					if cid != "" {
-						toolCardByCallID[cid] = struct{ itemIdx, toolIdx int }{itemIdx, ti}
-					}
-				}
-				runState = "running"
-			} else if len(textParts) > 0 {
-				items = append(items, AgyChatItem{
-					Seq:       seq,
-					ID:        fmt.Sprintf("pi-%d", seq),
-					Role:      "assistant",
-					Content:   strings.Join(textParts, "\n\n"),
-					Thinking:  thinking,
-					Status:    "done",
-					CreatedAt: rec.Timestamp,
-					Model:     stats.Model,
-				})
-				runState = "idle"
-			} else if len(thinkParts) > 0 {
-				runState = "running"
-			}
-
-		case "toolResult":
-			outText := extractFlexContentText(rec.Message.Content)
-			if loc, ok := toolCardByCallID[rec.Message.ToolCallID]; ok && loc.itemIdx < len(items) {
-				card := &items[loc.itemIdx]
-				if loc.toolIdx < len(card.Tools) {
-					card.Tools[loc.toolIdx].OutputPreview = truncateRunes(outText, 1800)
-					if rec.Message.IsError {
-						card.Tools[loc.toolIdx].Status = "error"
-					} else {
-						card.Tools[loc.toolIdx].Status = "done"
-					}
-					recomputeToolCardStatus(card)
-				}
-			}
-			runState = "running"
-		}
-	}
-
-	if stats.ContextLimit <= 0 {
-		if lim := lookupPiModelContextWindow(lastProvider, stats.Model); lim > 0 {
-			stats.ContextLimit = lim
-		}
-	}
-
-	finalizeProviderRunStateAndStats(path, items, &runState, &stats)
-	if limit > 0 && len(items) > limit {
-		items = items[len(items)-limit:]
-	}
-	return items, runState, seq, stats, nil
+	return parseMultiCLIJSONLIncremental(
+		providerPi,
+		"pi",
+		path,
+		limit,
+		applyPiJSONLLine,
+		finalizePiParseState,
+	)
 }
 
 // ============================================================================
 // Codex CLI JSONL Parser (~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl)
 // ============================================================================
 
-func parseCodexJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyContextStats, error) {
-	var stats AgyContextStats
-
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, "idle", 0, stats, err
+func applyCodexJSONLLine(st *multiCLIParseState, line []byte) {
+	var rec struct {
+		Timestamp string          `json:"timestamp"`
+		Type      string          `json:"type"`
+		Payload   json.RawMessage `json:"payload"`
 	}
-	defer f.Close()
+	if json.Unmarshal(line, &rec) != nil {
+		return
+	}
+	st.seq++
+	st.stats.TotalSteps++
 
-	var items []AgyChatItem
-	toolCardByCallID := make(map[string]struct{ itemIdx, toolIdx int })
-	runState := "idle"
-	seq := 0
-	lastUserText := ""
-
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), 12*1024*1024)
-
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
+	switch rec.Type {
+	case "event_msg":
+		var ev struct {
+			Type           string          `json:"type"`
+			Message        string          `json:"message"`
+			Error          json.RawMessage `json:"error"`
+			ThreadSettings *struct {
+				Model string `json:"model"`
+			} `json:"thread_settings"`
+			Info *struct {
+				LastTokenUsage *struct {
+					InputTokens       int `json:"input_tokens"`
+					CachedInputTokens int `json:"cached_input_tokens"`
+					OutputTokens      int `json:"output_tokens"`
+					TotalTokens       int `json:"total_tokens"`
+				} `json:"last_token_usage"`
+				ModelContextWindow int `json:"model_context_window"`
+			} `json:"info"`
+			Item *struct {
+				Type    string          `json:"type"`
+				Content json.RawMessage `json:"content"`
+				Text    string          `json:"text"`
+			} `json:"item"`
 		}
-		var rec struct {
-			Timestamp string          `json:"timestamp"`
-			Type      string          `json:"type"`
-			Payload   json.RawMessage `json:"payload"`
+		if json.Unmarshal(rec.Payload, &ev) != nil {
+			return
 		}
-		if json.Unmarshal(line, &rec) != nil {
-			continue
-		}
-		seq++
-		stats.TotalSteps++
-
-		switch rec.Type {
-		case "event_msg":
-			var ev struct {
-				Type           string          `json:"type"`
-				Message        string          `json:"message"`
-				Error          json.RawMessage `json:"error"`
-				ThreadSettings *struct {
-					Model string `json:"model"`
-				} `json:"thread_settings"`
-				Info *struct {
-					LastTokenUsage *struct {
-						InputTokens       int `json:"input_tokens"`
-						CachedInputTokens int `json:"cached_input_tokens"`
-						OutputTokens      int `json:"output_tokens"`
-						TotalTokens       int `json:"total_tokens"`
-					} `json:"last_token_usage"`
-					ModelContextWindow int `json:"model_context_window"`
-				} `json:"info"`
-				Item *struct {
-					Type    string          `json:"type"`
-					Content json.RawMessage `json:"content"`
-					Text    string          `json:"text"`
-				} `json:"item"`
+		switch ev.Type {
+		case "thread_settings_applied":
+			if ev.ThreadSettings != nil && ev.ThreadSettings.Model != "" {
+				st.stats.Model = ev.ThreadSettings.Model
 			}
-			if json.Unmarshal(rec.Payload, &ev) != nil {
-				continue
+		case "token_count":
+			if ev.Info != nil {
+				if ev.Info.ModelContextWindow > 0 {
+					st.stats.ContextLimit = ev.Info.ModelContextWindow
+				}
+				if u := ev.Info.LastTokenUsage; u != nil && (u.InputTokens > 0 || u.TotalTokens > 0) {
+					st.stats.InputTokens = u.InputTokens - u.CachedInputTokens
+					if st.stats.InputTokens < 0 {
+						st.stats.InputTokens = u.InputTokens
+					}
+					st.stats.CacheReadTokens = u.CachedInputTokens
+					st.stats.OutputTokens = u.OutputTokens
+					st.stats.ContextUsed = u.InputTokens
+				}
 			}
-			switch ev.Type {
-			case "thread_settings_applied":
-				if ev.ThreadSettings != nil && ev.ThreadSettings.Model != "" {
-					stats.Model = ev.ThreadSettings.Model
-				}
-			case "token_count":
-				if ev.Info != nil {
-					if ev.Info.ModelContextWindow > 0 {
-						stats.ContextLimit = ev.Info.ModelContextWindow
-					}
-					if u := ev.Info.LastTokenUsage; u != nil && (u.InputTokens > 0 || u.TotalTokens > 0) {
-						stats.InputTokens = u.InputTokens - u.CachedInputTokens
-						if stats.InputTokens < 0 {
-							stats.InputTokens = u.InputTokens
-						}
-						stats.CacheReadTokens = u.CachedInputTokens
-						stats.OutputTokens = u.OutputTokens
-						stats.ContextUsed = u.InputTokens
-					}
-				}
-			case "user_message":
-				txt := strings.TrimSpace(ev.Message)
-				if txt != "" && txt != lastUserText {
-					lastUserText = txt
-					items = append(items, AgyChatItem{
-						Seq: seq, ID: fmt.Sprintf("cx-%d", seq), Role: "user",
+		case "user_message":
+			txt := strings.TrimSpace(ev.Message)
+			if txt != "" && txt != st.lastUserText {
+				st.lastUserText = txt
+				st.items = append(st.items, AgyChatItem{
+					Seq: st.seq, ID: fmt.Sprintf("cx-%d", st.seq), Role: "user",
+					Content: txt, Status: "done", CreatedAt: rec.Timestamp,
+				})
+				st.stats.UserTurns++
+				st.runState = "running"
+			}
+		case "agent_message":
+			txt := strings.TrimSpace(ev.Message)
+			if txt != "" {
+				st.items = append(st.items, AgyChatItem{
+					Seq: st.seq, ID: fmt.Sprintf("cx-%d", st.seq), Role: "assistant",
+					Content: txt, Status: "done", CreatedAt: rec.Timestamp, Model: st.stats.Model,
+				})
+				st.runState = "idle"
+			}
+		case "item_completed":
+			if ev.Item != nil && ev.Item.Type == "UserMessage" {
+				txt := strings.TrimSpace(extractFlexContentText(ev.Item.Content))
+				if txt != "" && txt != st.lastUserText {
+					st.lastUserText = txt
+					st.items = append(st.items, AgyChatItem{
+						Seq: st.seq, ID: fmt.Sprintf("cx-%d", st.seq), Role: "user",
 						Content: txt, Status: "done", CreatedAt: rec.Timestamp,
 					})
-					stats.UserTurns++
-					runState = "running"
+					st.stats.UserTurns++
+					st.runState = "running"
 				}
-			case "agent_message":
-				txt := strings.TrimSpace(ev.Message)
+			} else if ev.Item != nil && ev.Item.Type == "AgentMessage" {
+				txt := strings.TrimSpace(ev.Item.Text)
+				if txt == "" {
+					txt = strings.TrimSpace(extractFlexContentText(ev.Item.Content))
+				}
 				if txt != "" {
-					items = append(items, AgyChatItem{
-						Seq: seq, ID: fmt.Sprintf("cx-%d", seq), Role: "assistant",
-						Content: txt, Status: "done", CreatedAt: rec.Timestamp, Model: stats.Model,
+					st.items = append(st.items, AgyChatItem{
+						Seq: st.seq, ID: fmt.Sprintf("cx-%d", st.seq), Role: "assistant",
+						Content: txt, Status: "done", CreatedAt: rec.Timestamp, Model: st.stats.Model,
 					})
-					runState = "idle"
+					st.runState = "idle"
 				}
-			case "item_completed":
-				if ev.Item != nil && ev.Item.Type == "UserMessage" {
-					txt := strings.TrimSpace(extractFlexContentText(ev.Item.Content))
-					if txt != "" && txt != lastUserText {
-						lastUserText = txt
-						items = append(items, AgyChatItem{
-							Seq: seq, ID: fmt.Sprintf("cx-%d", seq), Role: "user",
-							Content: txt, Status: "done", CreatedAt: rec.Timestamp,
-						})
-						stats.UserTurns++
-						runState = "running"
-					}
-				} else if ev.Item != nil && ev.Item.Type == "AgentMessage" {
-					txt := strings.TrimSpace(ev.Item.Text)
-					if txt == "" {
-						txt = strings.TrimSpace(extractFlexContentText(ev.Item.Content))
-					}
-					if txt != "" {
-						items = append(items, AgyChatItem{
-							Seq: seq, ID: fmt.Sprintf("cx-%d", seq), Role: "assistant",
-							Content: txt, Status: "done", CreatedAt: rec.Timestamp, Model: stats.Model,
-						})
-						runState = "idle"
-					}
-				}
-			case "task_complete", "turn_aborted":
-				runState = "idle"
-			case "error", "task_failed":
-				errMsg := strings.TrimSpace(ev.Message)
-				if errMsg == "" {
-					errMsg = extractRawErrorMessage(ev.Error)
-				}
-				if errMsg == "" {
-					errMsg = "执行出错"
-				}
-				items = append(items, AgyChatItem{
-					Seq: seq, ID: fmt.Sprintf("cx-%d", seq), Role: "system",
-					Content: errMsg, Status: "error", CreatedAt: rec.Timestamp, Model: stats.Model,
-				})
-				runState = "error"
 			}
-
+		case "task_complete", "turn_aborted":
+			st.runState = "idle"
 		case "error", "task_failed":
-			errMsg := extractRawErrorMessage(rec.Payload)
+			errMsg := strings.TrimSpace(ev.Message)
+			if errMsg == "" {
+				errMsg = extractRawErrorMessage(ev.Error)
+			}
 			if errMsg == "" {
 				errMsg = "执行出错"
 			}
-			items = append(items, AgyChatItem{
-				Seq: seq, ID: fmt.Sprintf("cx-%d", seq), Role: "system",
-				Content: errMsg, Status: "error", CreatedAt: rec.Timestamp, Model: stats.Model,
+			st.items = append(st.items, AgyChatItem{
+				Seq: st.seq, ID: fmt.Sprintf("cx-%d", st.seq), Role: "system",
+				Content: errMsg, Status: "error", CreatedAt: rec.Timestamp, Model: st.stats.Model,
 			})
-			runState = "error"
+			st.runState = "error"
+		}
 
-		case "response_item":
-			var ri struct {
-				Type      string          `json:"type"`
-				Role      string          `json:"role"`
-				Name      string          `json:"name"`
-				CallID    string          `json:"call_id"`
-				Arguments string          `json:"arguments"`
-				Input     string          `json:"input"`
-				Output    string          `json:"output"`
-				Content   json.RawMessage `json:"content"`
+	case "error", "task_failed":
+		errMsg := extractRawErrorMessage(rec.Payload)
+		if errMsg == "" {
+			errMsg = "执行出错"
+		}
+		st.items = append(st.items, AgyChatItem{
+			Seq: st.seq, ID: fmt.Sprintf("cx-%d", st.seq), Role: "system",
+			Content: errMsg, Status: "error", CreatedAt: rec.Timestamp, Model: st.stats.Model,
+		})
+		st.runState = "error"
+
+	case "response_item":
+		var ri struct {
+			Type      string          `json:"type"`
+			Role      string          `json:"role"`
+			Name      string          `json:"name"`
+			CallID    string          `json:"call_id"`
+			Arguments string          `json:"arguments"`
+			Input     string          `json:"input"`
+			Output    string          `json:"output"`
+			Content   json.RawMessage `json:"content"`
+		}
+		if json.Unmarshal(rec.Payload, &ri) != nil {
+			return
+		}
+		switch ri.Type {
+		case "message":
+			if ri.Role == "assistant" {
+				txt := strings.TrimSpace(extractFlexContentText(ri.Content))
+				if txt != "" {
+					st.items = append(st.items, AgyChatItem{
+						Seq: st.seq, ID: fmt.Sprintf("cx-%d", st.seq), Role: "assistant",
+						Content: txt, Status: "done", CreatedAt: rec.Timestamp, Model: st.stats.Model,
+					})
+					st.runState = "idle"
+				}
 			}
-			if json.Unmarshal(rec.Payload, &ri) != nil {
-				continue
+		case "reasoning":
+			st.runState = "running"
+		case "function_call", "custom_tool_call":
+			rawArgs := ri.Arguments
+			if rawArgs == "" {
+				rawArgs = ri.Input
 			}
-			switch ri.Type {
-			case "message":
-				if ri.Role == "assistant" {
-					txt := strings.TrimSpace(extractFlexContentText(ri.Content))
-					if txt != "" {
-						items = append(items, AgyChatItem{
-							Seq: seq, ID: fmt.Sprintf("cx-%d", seq), Role: "assistant",
-							Content: txt, Status: "done", CreatedAt: rec.Timestamp, Model: stats.Model,
-						})
-						runState = "idle"
-					}
-				}
-			case "reasoning":
-				runState = "running"
-			case "function_call", "custom_tool_call":
-				rawArgs := ri.Arguments
-				if rawArgs == "" {
-					rawArgs = ri.Input
-				}
-				var argMap map[string]any
-				_ = json.Unmarshal([]byte(rawArgs), &argMap)
-				sum, prev := summarizeGenericToolInput(ri.Name, argMap)
-				if prev == "" {
-					prev = truncateRunes(rawArgs, 500)
-				}
-				items = append(items, AgyChatItem{
-					Seq: seq, ID: fmt.Sprintf("cx-%d", seq), Role: "tool", Status: "running",
-					CreatedAt: rec.Timestamp, Model: stats.Model,
-					Tools: []AgyChatTool{{Name: ri.Name, Summary: sum, ArgsPreview: prev, Status: "running"}},
-				})
-				if ri.CallID != "" {
-					toolCardByCallID[ri.CallID] = struct{ itemIdx, toolIdx int }{len(items) - 1, 0}
-				}
-				runState = "running"
-			case "function_call_output", "custom_tool_call_output":
-				if loc, ok := toolCardByCallID[ri.CallID]; ok && loc.itemIdx < len(items) {
-					card := &items[loc.itemIdx]
-					if loc.toolIdx < len(card.Tools) {
-						card.Tools[loc.toolIdx].OutputPreview = truncateRunes(ri.Output, 1800)
-						card.Tools[loc.toolIdx].Status = "done"
-						recomputeToolCardStatus(card)
-					}
-				}
-				runState = "running"
+			var argMap map[string]any
+			_ = json.Unmarshal([]byte(rawArgs), &argMap)
+			sum, prev := summarizeGenericToolInput(ri.Name, argMap)
+			if prev == "" {
+				prev = truncateRunes(rawArgs, 500)
 			}
+			st.items = append(st.items, AgyChatItem{
+				Seq: st.seq, ID: fmt.Sprintf("cx-%d", st.seq), Role: "tool", Status: "running",
+				CreatedAt: rec.Timestamp, Model: st.stats.Model,
+				Tools: []AgyChatTool{{Name: ri.Name, Summary: sum, ArgsPreview: prev, Status: "running"}},
+			})
+			if ri.CallID != "" {
+				st.toolCardByID[ri.CallID] = toolCardLoc{len(st.items) - 1, 0}
+			}
+			st.runState = "running"
+		case "function_call_output", "custom_tool_call_output":
+			if loc, ok := st.toolCardByID[ri.CallID]; ok && loc.itemIdx < len(st.items) {
+				card := &st.items[loc.itemIdx]
+				if loc.toolIdx < len(card.Tools) {
+					card.Tools[loc.toolIdx].OutputPreview = truncateRunes(ri.Output, 1800)
+					card.Tools[loc.toolIdx].Status = "done"
+					recomputeToolCardStatus(card)
+				}
+			}
+			st.runState = "running"
 		}
 	}
+}
 
-	finalizeProviderRunStateAndStats(path, items, &runState, &stats)
-	if limit > 0 && len(items) > limit {
-		items = items[len(items)-limit:]
-	}
-	return items, runState, seq, stats, nil
+func finalizeCodexParseState(path string, st *multiCLIParseState) {
+	finalizeProviderRunStateAndStats(path, st.items, &st.runState, &st.stats)
+}
+
+func parseCodexJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyContextStats, error) {
+	return parseMultiCLIJSONLIncremental(
+		providerCodex,
+		"cx",
+		path,
+		limit,
+		applyCodexJSONLLine,
+		finalizeCodexParseState,
+	)
 }
 
 func extractFlexContentText(raw json.RawMessage) string {
@@ -2550,20 +2870,37 @@ func summarizeConversationMetaFastWithToolState(convID string, fi os.FileInfo) (
 	return s, tailMeta.runningTool
 }
 
-func quickExtractFirstUserText(prov string, chunk []byte) string {
-	sc := bufio.NewScanner(bytes.NewReader(chunk))
-	sc.Buffer(make([]byte, 32*1024), 2*1024*1024)
-	for sc.Scan() {
-		line := bytes.TrimSpace(sc.Bytes())
+func forEachChunkLine(chunk []byte, fn func(line []byte) bool) {
+	rem := chunk
+	for len(rem) > 0 {
+		var raw []byte
+		if idx := bytes.IndexByte(rem, '\n'); idx >= 0 {
+			raw = rem[:idx]
+			rem = rem[idx+1:]
+		} else {
+			raw = rem
+			rem = nil
+		}
+		line := bytes.TrimSpace(raw)
 		if len(line) == 0 {
 			continue
 		}
+		if !fn(line) {
+			return
+		}
+	}
+}
+
+func quickExtractFirstUserText(prov string, chunk []byte) string {
+	result := ""
+	forEachChunkLine(chunk, func(line []byte) bool {
 		switch prov {
 		case providerAgy, providerAgyDesktop:
 			var st rawAgyStep
 			if json.Unmarshal(line, &st) == nil && st.Type == "USER_INPUT" && st.Source == "USER_EXPLICIT" {
 				if txt, isSum := cleanUserInputContent(st.Content); !isSum && txt != "" {
-					return txt
+					result = txt
+					return false
 				}
 			}
 		case providerClaude:
@@ -2576,7 +2913,8 @@ func quickExtractFirstUserText(prov string, chunk []byte) string {
 			if json.Unmarshal(line, &rec) == nil && rec.Type == "user" && rec.Message != nil {
 				txt := strings.TrimSpace(extractFlexContentText(rec.Message.Content))
 				if txt != "" && !strings.HasPrefix(txt, "<local-command") && !strings.HasPrefix(txt, "<command-name>") {
-					return txt
+					result = txt
+					return false
 				}
 			}
 		case providerPi:
@@ -2589,7 +2927,8 @@ func quickExtractFirstUserText(prov string, chunk []byte) string {
 			}
 			if json.Unmarshal(line, &rec) == nil && rec.Type == "message" && rec.Message != nil && rec.Message.Role == "user" {
 				if txt := strings.TrimSpace(extractFlexContentText(rec.Message.Content)); txt != "" {
-					return txt
+					result = txt
+					return false
 				}
 			}
 		case providerCodex:
@@ -2608,18 +2947,21 @@ func quickExtractFirstUserText(prov string, chunk []byte) string {
 				}
 				if json.Unmarshal(rec.Payload, &ev) == nil {
 					if ev.Type == "user_message" && strings.TrimSpace(ev.Message) != "" {
-						return strings.TrimSpace(ev.Message)
+						result = strings.TrimSpace(ev.Message)
+						return false
 					}
 					if ev.Type == "item_completed" && ev.Item != nil && ev.Item.Type == "UserMessage" {
 						if txt := strings.TrimSpace(extractFlexContentText(ev.Item.Content)); txt != "" {
-							return txt
+							result = txt
+							return false
 						}
 					}
 				}
 			}
 		}
-	}
-	return ""
+		return true
+	})
+	return result
 }
 
 func isReviewToolName(name string) bool {
@@ -2653,13 +2995,7 @@ func quickExtractTailPreviewWithTool(prov string, chunk []byte) (preview string,
 
 func quickExtractTailMeta(prov string, chunk []byte) quickTailMeta {
 	res := quickTailMeta{state: stateIdle}
-	sc := bufio.NewScanner(bytes.NewReader(chunk))
-	sc.Buffer(make([]byte, 32*1024), 2*1024*1024)
-	for sc.Scan() {
-		line := bytes.TrimSpace(sc.Bytes())
-		if len(line) == 0 {
-			continue
-		}
+	forEachChunkLine(chunk, func(line []byte) bool {
 		switch prov {
 		case providerAgy, providerAgyDesktop:
 			var st rawAgyStep
@@ -2681,7 +3017,7 @@ func quickExtractTailMeta(prov string, chunk []byte) quickTailMeta {
 					if msg != "" {
 						res.preview = "出错: " + truncateRunes(strings.ReplaceAll(msg, "\n", " "), 64)
 					}
-					continue
+					return true
 				}
 				if st.Type == "PLANNER_RESPONSE" && strings.TrimSpace(st.Content) != "" && len(st.ToolCalls) == 0 {
 					trimmedContent := strings.TrimSpace(st.Content)
@@ -2782,7 +3118,7 @@ func quickExtractTailMeta(prov string, chunk []byte) quickTailMeta {
 						res.runningTool = false
 						res.lastAssistantText = ""
 					}
-					continue
+					return true
 				}
 				rawStr := string(rec.Message.Content)
 				if rec.Type == "assistant" {
@@ -2988,6 +3324,7 @@ func quickExtractTailMeta(prov string, chunk []byte) quickTailMeta {
 				}
 			}
 		}
-	}
+		return true
+	})
 	return res
 }

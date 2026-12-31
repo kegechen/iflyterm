@@ -304,9 +304,12 @@ func runMirror(args []string, guardDecision startupGuardDecision) (exitCode int)
 		})
 		if runtime.GOOS == "windows" {
 			broker.SetLocalRestoreHook(func() {
-				// Wipe any right-side ghost columns painted on the outer Windows desktop
-				// terminal while ConPTY was temporarily shrunk for a remote client.
-				consoleCtrl.WriteStdout([]byte("\x1b[2J\x1b[H"))
+				// Only clear residual right-side ghost columns on the outer Windows desktop
+				// terminal when an alternate-screen TUI is active; normal shell screens reflow
+				// naturally via ConPTY without wiping visible scrollback/output.
+				if broker.InAltScreen() {
+					consoleCtrl.WriteStdout([]byte("\x1b[2J\x1b[H"))
+				}
 			})
 		}
 	}

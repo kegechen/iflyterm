@@ -14,9 +14,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -39,6 +41,7 @@ const (
 	msgSizeNotify  byte = 17
 	msgDetachReq   byte = 18
 	msgDetachResp  byte = 19
+	msgResync      byte = 20
 
 	maxFrameSize = 4 * 1024 * 1024
 )
@@ -74,16 +77,21 @@ type SessionInfo struct {
 	SnapLimitCapable bool            `json:"snap_limit_capable,omitempty"`
 	SecretCapable    bool            `json:"secret_capable,omitempty"`
 	AltMouseCapable  bool            `json:"alt_mouse_capable,omitempty"`
+	SeqCapable       bool            `json:"seq_capable,omitempty"`
+	CurrentSeq       uint64          `json:"current_seq,omitempty"`
+	NeedResync       bool            `json:"need_resync,omitempty"`
 	AutoRetry        *AutoRetryState `json:"auto_retry,omitempty"`
 }
 
 type authRequest struct {
-	Token        string `json:"token"`
-	ReadOnly     bool   `json:"readonly"`
-	NoSnap       bool   `json:"nosnap,omitempty"`
-	NoOut        bool   `json:"no_out,omitempty"`
-	MaxSnapBytes int    `json:"max_snap_bytes,omitempty"`
-	Client       string `json:"client"`
+	Token         string `json:"token"`
+	ReadOnly      bool   `json:"readonly"`
+	NoSnap        bool   `json:"nosnap,omitempty"`
+	NoOut         bool   `json:"no_out,omitempty"`
+	MaxSnapBytes  int    `json:"max_snap_bytes,omitempty"`
+	LastSeq       uint64 `json:"last_seq,omitempty"`
+	ResyncCapable bool   `json:"resync_capable,omitempty"`
+	Client        string `json:"client"`
 }
 
 type detachRequest struct {
@@ -115,20 +123,39 @@ func sessionsDir() string {
 	return d
 }
 
+var (
+	// Overridable in unit tests for deterministic session-file corruption recovery tests.
+	sessionCorruptRetryDelay = 50 * time.Millisecond
+	sessionProcessAliveFn    = isProcessAlive
+)
+
 func writeSessionFile(sf SessionFile) (string, error) {
 	p := filepath.Join(sessionsDir(), fmt.Sprintf("%d.json", sf.PID))
 	data, err := json.MarshalIndent(sf, "", "  ")
 	if err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(p, data, 0600); err != nil {
+	if err := atomicWriteFile(p, data); err != nil {
 		return "", err
 	}
 	return p, nil
 }
 
+func parseSessionFilePIDFromName(name string) (uint32, bool) {
+	stem := strings.TrimSuffix(name, filepath.Ext(name))
+	if stem == "" {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(stem, 10, 32)
+	if err != nil || v == 0 {
+		return 0, false
+	}
+	return uint32(v), true
+}
+
 func loadLiveSessionFiles() []SessionFile {
-	entries, err := os.ReadDir(sessionsDir())
+	dir := sessionsDir()
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil
 	}
@@ -137,17 +164,37 @@ func loadLiveSessionFiles() []SessionFile {
 		if e.IsDir() || filepath.Ext(e.Name()) != ".json" {
 			continue
 		}
-		p := filepath.Join(sessionsDir(), e.Name())
+		p := filepath.Join(dir, e.Name())
 		raw, err := os.ReadFile(p)
-		if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		var sf SessionFile
-		if err := json.Unmarshal(raw, &sf); err != nil {
-			_ = os.Remove(p)
-			continue
+		valid := err == nil && json.Unmarshal(raw, &sf) == nil && sf.PID > 0
+		if !valid {
+			// Guard against transient concurrent writes or Windows sharing races:
+			// wait briefly and re-read once before treating the file as corrupt.
+			if sessionCorruptRetryDelay > 0 {
+				time.Sleep(sessionCorruptRetryDelay)
+			}
+			raw2, err2 := os.ReadFile(p)
+			if err2 != nil {
+				continue
+			}
+			var sf2 SessionFile
+			if json.Unmarshal(raw2, &sf2) == nil && sf2.PID > 0 {
+				sf = sf2
+				valid = true
+			} else {
+				// Only remove confirmed corrupt files when no live process owns that PID.
+				if pidFromName, ok := parseSessionFilePIDFromName(e.Name()); ok && sessionProcessAliveFn(pidFromName) {
+					continue
+				}
+				_ = os.Remove(p)
+				continue
+			}
 		}
-		if !isProcessAlive(sf.PID) {
+		if !sessionProcessAliveFn(sf.PID) {
 			_ = os.Remove(p)
 			continue
 		}
@@ -196,15 +243,25 @@ func readFrame(r io.Reader) (byte, []byte, error) {
 	return hdr[0], payload, nil
 }
 
-// vtRingBuffer keeps the last capBytes of VT output plus alt-screen / reset markers
-// so newly attached remote clients immediately see clean context.
+// vtRingBuffer keeps the last capBytes of VT output plus monotonic byte offsets
+// and a cross-chunk VT parser tracking alt-screen (?1049/?1047/?47), RIS (\x1bc),
+// and full-screen clears (CSI 2J) so newly attached or resynced clients see clean state.
 type vtRingBuffer struct {
-	mu           sync.Mutex
-	buf          []byte
-	capBytes     int
-	totalWritten uint64
-	lastResetSeq uint64
-	inAltScreen  bool
+	mu             sync.Mutex
+	buf            []byte
+	capBytes       int
+	totalWritten   uint64
+	normalResetSeq uint64
+	altResetSeq    uint64
+	inAltScreen    bool
+
+	// Cross-chunk VT state machine (aligned with vtMouseModeTracker):
+	// 0=normal, 1=ESC, 2=CSI, 3=OSC, 4=OSC_ESC, 5=DCS/SOS/PM/APC, 6=DCS_ESC
+	pState      int
+	csiBuf      []byte
+	csiOverflow bool
+	skipLen     int
+	escStartSeq uint64
 }
 
 func newVTRingBuffer(capBytes int) *vtRingBuffer {
@@ -217,53 +274,205 @@ func newVTRingBuffer(capBytes int) *vtRingBuffer {
 var (
 	seqAltEnter1 = []byte("\x1b[?1049h")
 	seqAltEnter2 = []byte("\x1b[?47h")
+	seqAltEnter3 = []byte("\x1b[?1047h")
 	seqAltExit1  = []byte("\x1b[?1049l")
 	seqAltExit2  = []byte("\x1b[?47l")
+	seqAltExit3  = []byte("\x1b[?1047l")
 	seqClearAll  = []byte("\x1b[2J")
 	seqRIS       = []byte("\x1bc")
+
+	// resyncResetPrefix terminates any dangling synchronized-update (?2026l),
+	// OSC/DCS/APC string (ST = ESC \), SGR attribute, OSC 8 hyperlink, and hidden cursor.
+	resyncResetPrefix = []byte("\x1b[?2026l\x1b\\\x1b[0m\x1b]8;;\x1b\\\x1b[?25h")
+	resyncClearScreen = []byte("\x1b[2J\x1b[H")
 )
 
-func (r *vtRingBuffer) Write(p []byte) {
-	if len(p) == 0 {
+func (r *vtRingBuffer) handleEscDispatchLocked(b byte, posSeq uint64) {
+	switch b {
+	case '[':
+		r.pState = 2
+		r.csiBuf = r.csiBuf[:0]
+		r.csiOverflow = false
+	case 'c':
+		// RIS (Full Reset) exits alternate screen and resets both normal and alt snapshot boundaries.
+		r.inAltScreen = false
+		if r.escStartSeq >= r.normalResetSeq {
+			r.normalResetSeq = r.escStartSeq
+		}
+		if r.escStartSeq >= r.altResetSeq {
+			r.altResetSeq = r.escStartSeq
+		}
+		r.pState = 0
+	case ']':
+		r.pState = 3
+		r.skipLen = 0
+	case 'P', 'X', '^', '_':
+		r.pState = 5
+		r.skipLen = 0
+	case 0x1b:
+		r.escStartSeq = posSeq
+		r.pState = 1
+	default:
+		r.pState = 0
+	}
+}
+
+func (r *vtRingBuffer) handleCSILocked(params []byte, final byte) {
+	// DEC private mode set/reset (?47 / ?1047 / ?1049).
+	if (final == 'h' || final == 'l') && len(params) >= 2 && params[0] == '?' {
+		for i := 1; i < len(params); i++ {
+			c := params[i]
+			if (c < '0' || c > '9') && c != ';' {
+				return
+			}
+		}
+		enable := final == 'h'
+		val := 0
+		hasDigit := false
+		applyParam := func(p int) {
+			switch p {
+			case 47, 1047, 1049:
+				r.inAltScreen = enable
+				if enable && r.escStartSeq >= r.altResetSeq {
+					r.altResetSeq = r.escStartSeq
+				}
+			}
+		}
+		for i := 1; i < len(params); i++ {
+			c := params[i]
+			if c == ';' {
+				if hasDigit {
+					applyParam(val)
+					val = 0
+					hasDigit = false
+				}
+				continue
+			}
+			hasDigit = true
+			if val < 100000 {
+				val = val*10 + int(c-'0')
+			}
+		}
+		if hasDigit {
+			applyParam(val)
+		}
 		return
+	}
+	// CSI 2J full-screen clear while inside alt-screen advances only altResetSeq so exiting
+	// alt-screen later never replays an unpaired alt-screen frame onto the normal screen.
+	if final == 'J' && r.inAltScreen && bytes.Equal(params, []byte("2")) {
+		if r.escStartSeq > r.altResetSeq {
+			r.altResetSeq = r.escStartSeq
+		}
+	}
+}
+
+func (r *vtRingBuffer) feedTrackerLocked(p []byte, baseSeq uint64) {
+	if r.pState == 0 && bytes.IndexByte(p, 0x1b) < 0 {
+		return
+	}
+	for i, b := range p {
+		posSeq := baseSeq + uint64(i)
+		switch r.pState {
+		case 0:
+			if b == 0x1b {
+				r.escStartSeq = posSeq
+				r.pState = 1
+			}
+		case 1:
+			r.handleEscDispatchLocked(b, posSeq)
+		case 2:
+			switch {
+			case b >= 0x20 && b <= 0x3F:
+				if !r.csiOverflow {
+					if len(r.csiBuf) < 64 {
+						r.csiBuf = append(r.csiBuf, b)
+					} else {
+						r.csiOverflow = true
+						r.csiBuf = r.csiBuf[:0]
+					}
+				}
+			case b >= 0x40 && b <= 0x7E:
+				if !r.csiOverflow {
+					r.handleCSILocked(r.csiBuf, b)
+				}
+				r.csiBuf = r.csiBuf[:0]
+				r.csiOverflow = false
+				r.pState = 0
+			case b == 0x1b:
+				r.csiBuf = r.csiBuf[:0]
+				r.csiOverflow = false
+				r.escStartSeq = posSeq
+				r.pState = 1
+			case b == 0x18 || b == 0x1a:
+				r.csiBuf = r.csiBuf[:0]
+				r.csiOverflow = false
+				r.pState = 0
+			case b < 0x20:
+				// Per ECMA-48, C0 controls execute without aborting CSI.
+			default:
+				r.csiBuf = r.csiBuf[:0]
+				r.csiOverflow = false
+				r.pState = 0
+			}
+		case 3:
+			if b == 0x07 || b == 0x18 || b == 0x1a {
+				r.pState = 0
+				r.skipLen = 0
+			} else if b == 0x1b {
+				r.pState = 4
+			} else {
+				r.skipLen++
+				if r.skipLen > 4096 {
+					r.pState = 0
+					r.skipLen = 0
+				}
+			}
+		case 4:
+			r.skipLen = 0
+			if b == '\\' {
+				r.pState = 0
+			} else {
+				r.escStartSeq = posSeq - 1
+				r.handleEscDispatchLocked(b, posSeq)
+			}
+		case 5:
+			if b == 0x18 || b == 0x1a {
+				r.pState = 0
+				r.skipLen = 0
+			} else if b == 0x1b {
+				r.pState = 6
+			} else {
+				r.skipLen++
+				if r.skipLen > 4096 {
+					r.pState = 0
+					r.skipLen = 0
+				}
+			}
+		case 6:
+			r.skipLen = 0
+			if b == '\\' {
+				r.pState = 0
+			} else {
+				r.escStartSeq = posSeq - 1
+				r.handleEscDispatchLocked(b, posSeq)
+			}
+		}
+	}
+}
+
+func (r *vtRingBuffer) Write(p []byte) uint64 {
+	if len(p) == 0 {
+		r.mu.Lock()
+		seq := r.totalWritten
+		r.mu.Unlock()
+		return seq
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	baseSeq := r.totalWritten
-	if idx := bytes.LastIndex(p, seqAltEnter1); idx >= 0 {
-		r.inAltScreen = true
-		r.lastResetSeq = baseSeq + uint64(idx)
-	}
-	if idx := bytes.LastIndex(p, seqAltEnter2); idx >= 0 {
-		r.inAltScreen = true
-		if baseSeq+uint64(idx) > r.lastResetSeq {
-			r.lastResetSeq = baseSeq + uint64(idx)
-		}
-	}
-	if idx := bytes.LastIndex(p, seqAltExit1); idx >= 0 {
-		if baseSeq+uint64(idx) >= r.lastResetSeq {
-			r.inAltScreen = false
-		}
-	}
-	if idx := bytes.LastIndex(p, seqAltExit2); idx >= 0 {
-		if baseSeq+uint64(idx) >= r.lastResetSeq {
-			r.inAltScreen = false
-		}
-	}
-	if idx := bytes.LastIndex(p, seqRIS); idx >= 0 {
-		r.inAltScreen = false
-		if baseSeq+uint64(idx) > r.lastResetSeq {
-			r.lastResetSeq = baseSeq + uint64(idx)
-		}
-	}
-	if r.inAltScreen {
-		if idx := bytes.LastIndex(p, seqClearAll); idx >= 0 {
-			if baseSeq+uint64(idx) > r.lastResetSeq {
-				r.lastResetSeq = baseSeq + uint64(idx)
-			}
-		}
-	}
+	r.feedTrackerLocked(p, baseSeq)
 
 	if len(p) >= r.capBytes {
 		r.buf = append(r.buf[:0], p[len(p)-r.capBytes:]...)
@@ -276,53 +485,76 @@ func (r *vtRingBuffer) Write(p []byte) {
 		r.buf = append(r.buf, p...)
 	}
 	r.totalWritten += uint64(len(p))
+	return r.totalWritten
 }
 
+func (r *vtRingBuffer) CurrentSeq() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.totalWritten
+}
+
+func (r *vtRingBuffer) InAltScreen() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.inAltScreen
+}
+
+// alignTrimmedVTStart advances a sliced tail buffer past any fragmented UTF-8 rune,
+// dangling escape terminator (ST), or mid-CSI/OSC fragment so replay begins on a clean boundary.
 func alignTrimmedVTStart(data []byte) []byte {
 	if len(data) == 0 {
 		return data
 	}
-	// Avoid slicing mid-UTF-8 or mid-escape sequence (e.g. broken OSC 8 / CSI).
+	// Skip stray leading ST (`ESC \`) if the slice cut right before an OSC/DCS terminator.
+	if len(data) >= 2 && data[0] == 0x1b && data[1] == '\\' {
+		data = data[2:]
+		if len(data) == 0 {
+			return data
+		}
+	}
+
 	limit := len(data)
 	if limit > 512 {
 		limit = 512
 	}
 	if nl := bytes.IndexByte(data[:limit], '\n'); nl >= 0 && nl+1 < len(data) {
-		return data[nl+1:]
-	}
-	// In full-screen TUIs (which redraw with cursor-positioning CSI rather than '\n'),
-	// skip any partial escape sequence tail before the first ESC boundary within 256 bytes.
-	if data[0] != 0x1b {
-		escLimit := len(data)
-		if escLimit > 256 {
-			escLimit = 256
-		}
-		if esc := bytes.IndexByte(data[:escLimit], 0x1b); esc > 0 {
-			return data[esc:]
+		data = data[nl+1:]
+	} else if data[0] != 0x1b {
+		// In full-screen TUIs (which redraw via cursor-positioning CSI rather than '\n')
+		// or when slicing mid-CSI / mid-OSC8, advance to the first ESC boundary within 512 bytes.
+		if esc := bytes.IndexByte(data[:limit], 0x1b); esc > 0 {
+			data = data[esc:]
+			if len(data) >= 2 && data[0] == 0x1b && data[1] == '\\' {
+				data = data[2:]
+			}
 		}
 	}
-	for len(data) > 0 && (data[0]&0xC0) == 0x80 {
-		data = data[1:]
+
+	// Ensure the leading byte starts a valid UTF-8 rune (never a continuation byte or truncated lead).
+	for len(data) > 0 {
+		b := data[0]
+		if b < 0x80 {
+			break
+		}
+		if (b & 0xC0) == 0x80 {
+			data = data[1:]
+			continue
+		}
+		ru, size := utf8.DecodeRune(data)
+		if ru == utf8.RuneError && size == 1 {
+			data = data[1:]
+			continue
+		}
+		break
 	}
 	return data
 }
 
 func detectFinalAltScreen(raw []byte) bool {
-	enterPos := bytes.LastIndex(raw, seqAltEnter1)
-	if idx := bytes.LastIndex(raw, seqAltEnter2); idx > enterPos {
-		enterPos = idx
-	}
-	if enterPos < 0 {
-		return false
-	}
-	exitPos := bytes.LastIndex(raw, seqAltExit1)
-	if idx := bytes.LastIndex(raw, seqAltExit2); idx > exitPos {
-		exitPos = idx
-	}
-	if idx := bytes.LastIndex(raw, seqRIS); idx > exitPos {
-		exitPos = idx
-	}
-	return enterPos > exitPos
+	var tr vtMouseModeTracker
+	tr.Feed(raw)
+	return tr.AltScreen()
 }
 
 // trimVTSnapshotTail caps an arbitrary VT snapshot stream to roughly maxBytes from the tail
@@ -334,7 +566,7 @@ func trimVTSnapshotTail(raw []byte, maxBytes int) []byte {
 	inAlt := detectFinalAltScreen(raw)
 	data := alignTrimmedVTStart(raw[len(raw)-maxBytes:])
 	resetPrefix := []byte("\x1b[0m\x1b]8;;\x1b\\")
-	needAlt := inAlt && !bytes.HasPrefix(data, seqAltEnter1) && !bytes.HasPrefix(data, seqAltEnter2)
+	needAlt := inAlt && !bytes.HasPrefix(data, seqAltEnter1) && !bytes.HasPrefix(data, seqAltEnter2) && !bytes.HasPrefix(data, seqAltEnter3)
 	extra := len(resetPrefix)
 	if needAlt {
 		extra += len(seqAltEnter1)
@@ -352,36 +584,88 @@ func (r *vtRingBuffer) Snapshot() []byte {
 	return r.SnapshotLimit(0)
 }
 
-func (r *vtRingBuffer) SnapshotLimit(maxBytes int) []byte {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
+func (r *vtRingBuffer) snapshotLocked(maxBytes int, forResync bool) ([]byte, uint64) {
+	seq := r.totalWritten
 	if len(r.buf) == 0 {
-		return nil
+		if !forResync {
+			return nil, seq
+		}
+		out := make([]byte, 0, len(resyncResetPrefix)+len(seqAltEnter1)+len(resyncClearScreen))
+		out = append(out, resyncResetPrefix...)
+		if r.inAltScreen {
+			out = append(out, seqAltEnter1...)
+		} else {
+			out = append(out, seqAltExit1...)
+		}
+		out = append(out, resyncClearScreen...)
+		return out, seq
 	}
 	startSeq := r.totalWritten - uint64(len(r.buf))
 	sliceStart := 0
 	trimmed := false
-	if r.lastResetSeq > startSeq && r.lastResetSeq < r.totalWritten {
-		sliceStart = int(r.lastResetSeq - startSeq)
+	activeResetSeq := r.normalResetSeq
+	if r.inAltScreen {
+		activeResetSeq = r.altResetSeq
+	}
+	if activeResetSeq > startSeq && activeResetSeq < r.totalWritten {
+		sliceStart = int(activeResetSeq - startSeq)
 	} else if len(r.buf) > 1536*1024 {
-		// Cap initial replay to last 1.5 MiB so newly attached clients get rich scrollback.
+		// Cap unbounded scrollback replay to last 1.5 MiB when no recent reset boundary exists.
 		sliceStart = len(r.buf) - 1536*1024
 		trimmed = true
 	}
 	data := r.buf[sliceStart:]
-	if maxBytes > 0 && len(data) > maxBytes {
-		data = data[len(data)-maxBytes:]
+	effCap := maxBytes
+	if forResync && effCap <= 0 {
+		// Resync frames always stay well below maxFrameSize (4 MiB) even if activeResetSeq is ancient.
+		effCap = 1536 * 1024
+	}
+	if effCap > 0 && len(data) > effCap {
+		data = data[len(data)-effCap:]
 		trimmed = true
 	}
 	if trimmed && len(data) > 0 {
 		data = alignTrimmedVTStart(data)
 	}
 
+	hasAltPrefix := bytes.HasPrefix(data, seqAltEnter1) || bytes.HasPrefix(data, seqAltEnter2) || bytes.HasPrefix(data, seqAltEnter3)
+	needAlt := r.inAltScreen && !hasAltPrefix
+
+	if forResync {
+		altEnterSeq := seqAltEnter1
+		resyncData := data
+		if r.inAltScreen {
+			// Always enter alt-screen BEFORE clearing screen so a slow consumer still on
+			// the normal screen never has its normal scrollback wiped before switching buffers.
+			switch {
+			case bytes.HasPrefix(resyncData, seqAltEnter1):
+				altEnterSeq = seqAltEnter1
+				resyncData = resyncData[len(seqAltEnter1):]
+			case bytes.HasPrefix(resyncData, seqAltEnter2):
+				altEnterSeq = seqAltEnter2
+				resyncData = resyncData[len(seqAltEnter2):]
+			case bytes.HasPrefix(resyncData, seqAltEnter3):
+				altEnterSeq = seqAltEnter3
+				resyncData = resyncData[len(seqAltEnter3):]
+			}
+		}
+		extra := len(resyncResetPrefix) + len(resyncClearScreen) + len(altEnterSeq)
+		out := make([]byte, 0, extra+len(resyncData))
+		out = append(out, resyncResetPrefix...)
+		if r.inAltScreen {
+			out = append(out, altEnterSeq...)
+		} else {
+			// Explicitly exit alt-screen in case the slow consumer dropped an earlier ?1049l.
+			out = append(out, seqAltExit1...)
+		}
+		out = append(out, resyncClearScreen...)
+		out = append(out, resyncData...)
+		return out, seq
+	}
+
 	// Always reset SGR and close any dangling OSC 8 hyperlink before replaying snapshot.
 	resetPrefix := []byte("\x1b[0m\x1b]8;;\x1b\\")
 	extra := len(resetPrefix)
-	needAlt := r.inAltScreen && !bytes.HasPrefix(data, seqAltEnter1) && !bytes.HasPrefix(data, seqAltEnter2)
 	if needAlt {
 		extra += len(seqAltEnter1)
 	}
@@ -391,7 +675,52 @@ func (r *vtRingBuffer) SnapshotLimit(maxBytes int) []byte {
 		out = append(out, seqAltEnter1...)
 	}
 	out = append(out, data...)
-	return out
+	return out, seq
+}
+
+func (r *vtRingBuffer) SnapshotLimit(maxBytes int) []byte {
+	data, _ := r.SnapshotWithSeq(maxBytes)
+	return data
+}
+
+func (r *vtRingBuffer) SnapshotWithSeq(maxBytes int) ([]byte, uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.snapshotLocked(maxBytes, false)
+}
+
+// ResyncSnapshot builds a self-healing full-screen resync payload prefixed with
+// safe state resets (?2026l, ST, SGR0, OSC8 close, cursor show) and clear-screen.
+func (r *vtRingBuffer) ResyncSnapshot(maxBytes int) ([]byte, uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.snapshotLocked(maxBytes, true)
+}
+
+// SnapshotSince returns the exact incremental byte delta since lastSeq if lastSeq is still
+// inside the ring buffer window (and within maxBytes); otherwise returns needResync=true
+// alongside a full aligned ResyncSnapshot.
+func (r *vtRingBuffer) SnapshotSince(lastSeq uint64, maxBytes int) (data []byte, curSeq uint64, needResync bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	curSeq = r.totalWritten
+	if lastSeq == curSeq {
+		return nil, curSeq, false
+	}
+	startSeq := r.totalWritten - uint64(len(r.buf))
+	if lastSeq < startSeq || lastSeq > curSeq {
+		snap, s := r.snapshotLocked(maxBytes, true)
+		return snap, s, true
+	}
+	delta := r.buf[int(lastSeq-startSeq):]
+	if maxBytes > 0 && len(delta) > maxBytes {
+		snap, s := r.snapshotLocked(maxBytes, true)
+		return snap, s, true
+	}
+	cp := make([]byte, len(delta))
+	copy(cp, delta)
+	return cp, curSeq, false
 }
 
 // oscStateTracker parses OSC 0 / OSC 2 (terminal window/tab title) and

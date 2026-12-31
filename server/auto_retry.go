@@ -1354,22 +1354,25 @@ func isDigitsAndSemicolon(b []byte) bool {
 // It resolves cursor positioning, line wraps, clears, and alt-screen switches so error
 // detection works reliably on full-screen TUIs without false positives from redraws.
 type vtTextScreen struct {
-	cols, rows   int
-	curRow       int
-	curCol       int
-	savedRow     int
-	savedCol     int
-	scrollTop    int
-	scrollBottom int
+	cols, rows       int
+	curRow           int
+	curCol           int
+	pendingWrap      bool
+	savedRow         int
+	savedCol         int
+	savedPendingWrap bool
+	scrollTop        int
+	scrollBottom     int
 
 	lines      [][]rune
 	scrollback []string
 
-	altActive    bool
-	mainLines    [][]rune
-	mainRow      int
-	mainCol      int
-	mainScrollbk []string
+	altActive       bool
+	mainLines       [][]rune
+	mainRow         int
+	mainCol         int
+	mainPendingWrap bool
+	mainScrollbk    []string
 
 	// VT parser state: 0=ground, 1=ESC, 2=CSI, 3=OSC, 4=OSC_ESC, 5=DCS/APC/PM, 6=DCS_ESC
 	pState  int
@@ -1429,6 +1432,10 @@ func (s *vtTextScreen) Resize(cols, rows int) {
 				minC = cols
 			}
 			copy(g[r][:minC], old[r][:minC])
+			// If narrowing split a 2-cell wide rune right at the new right margin, clear the orphaned lead half.
+			if minC > 0 && minC < len(old[r]) && old[r][minC] == wideContinuationRune {
+				g[r][minC-1] = ' '
+			}
 		}
 		return g
 	}
@@ -1440,6 +1447,7 @@ func (s *vtTextScreen) Resize(cols, rows int) {
 	s.rows = rows
 	s.scrollTop = 0
 	s.scrollBottom = rows - 1
+	s.pendingWrap = false
 	if s.curRow >= rows {
 		s.curRow = rows - 1
 	}
@@ -1471,17 +1479,21 @@ func (s *vtTextScreen) Feed(raw []byte) {
 				s.lines = makeScreenGrid(s.rows, s.cols)
 				s.scrollback = nil
 				s.curRow, s.curCol = 0, 0
+				s.pendingWrap = false
 				s.scrollTop, s.scrollBottom = 0, s.rows-1
 				s.altActive = false
 				s.mainLines = nil
 				s.pState = 0
 			case '7': // DECSC
 				s.savedRow, s.savedCol = s.curRow, s.curCol
+				s.savedPendingWrap = s.pendingWrap
 				s.pState = 0
 			case '8': // DECRC
 				s.curRow, s.curCol = clampInt(s.savedRow, 0, s.rows-1), clampInt(s.savedCol, 0, s.cols-1)
+				s.pendingWrap = s.savedPendingWrap
 				s.pState = 0
 			case 'M': // Reverse index
+				s.pendingWrap = false
 				if s.curRow == s.scrollTop {
 					s.scrollDown(1)
 				} else if s.curRow > 0 {
@@ -1539,13 +1551,22 @@ func (s *vtTextScreen) handleGroundByte(b byte) {
 		switch b {
 		case '\r':
 			s.curCol = 0
+			s.pendingWrap = false
 		case '\n', 0x0b, 0x0c:
+			s.pendingWrap = false
 			s.lineFeed()
 		case '\b':
-			if s.curCol > 0 {
+			if s.pendingWrap {
+				// Clear pending-wrap and step one column left (from cols-1 to cols-2).
+				s.pendingWrap = false
+				if s.curCol > 0 {
+					s.curCol--
+				}
+			} else if s.curCol > 0 {
 				s.curCol--
 			}
 		case '\t':
+			s.pendingWrap = false
 			nextTab := ((s.curCol / 8) + 1) * 8
 			if nextTab >= s.cols {
 				nextTab = s.cols - 1
@@ -1596,6 +1617,11 @@ func (s *vtTextScreen) putRune(r rune) {
 	if s.curRow >= s.rows {
 		s.curRow = s.rows - 1
 	}
+	if s.pendingWrap {
+		s.pendingWrap = false
+		s.curCol = 0
+		s.lineFeed()
+	}
 	if s.curCol >= s.cols || (w == 2 && s.curCol+1 >= s.cols) {
 		if s.curCol < s.cols {
 			s.clearCellOverlap(s.curRow, s.curCol)
@@ -1610,7 +1636,14 @@ func (s *vtTextScreen) putRune(r rune) {
 		s.clearCellOverlap(s.curRow, s.curCol+1)
 		s.lines[s.curRow][s.curCol+1] = wideContinuationRune
 	}
-	s.curCol += w
+	if s.curCol+w >= s.cols {
+		// Delayed wrap (VT100/xterm): keep cursor on last column and defer lineFeed
+		// until the next printable character arrives, preventing extra blank lines on exact-width + CRLF.
+		s.curCol = s.cols - 1
+		s.pendingWrap = true
+	} else {
+		s.curCol += w
+	}
 }
 
 func (s *vtTextScreen) clearCellOverlap(row, col int) {
@@ -1622,6 +1655,66 @@ func (s *vtTextScreen) clearCellOverlap(row, col int) {
 	} else if col+1 < s.cols && s.lines[row][col+1] == wideContinuationRune {
 		s.lines[row][col+1] = ' '
 	}
+}
+
+// clearRowRange blanks cells [startCol, endCol) on row while clearing any wide-char
+// partner cells at the left/right boundaries so no orphaned wide rune or continuation remains.
+func (s *vtTextScreen) clearRowRange(row, startCol, endCol int) {
+	if row < 0 || row >= s.rows {
+		return
+	}
+	if startCol < 0 {
+		startCol = 0
+	}
+	if endCol > s.cols {
+		endCol = s.cols
+	}
+	if startCol >= endCol {
+		return
+	}
+	s.clearCellOverlap(row, startCol)
+	s.clearCellOverlap(row, endCol-1)
+	for c := startCol; c < endCol; c++ {
+		s.lines[row][c] = ' '
+	}
+}
+
+func (s *vtTextScreen) insertLines(n int) {
+	if n <= 0 || s.curRow < s.scrollTop || s.curRow > s.scrollBottom {
+		return
+	}
+	maxN := s.scrollBottom - s.curRow + 1
+	if n > maxN {
+		n = maxN
+	}
+	copy(s.lines[s.curRow+n:s.scrollBottom+1], s.lines[s.curRow:s.scrollBottom+1-n])
+	for r := s.curRow; r < s.curRow+n; r++ {
+		s.lines[r] = make([]rune, s.cols)
+		for c := range s.lines[r] {
+			s.lines[r][c] = ' '
+		}
+	}
+	s.curCol = 0
+	s.pendingWrap = false
+}
+
+func (s *vtTextScreen) deleteLines(n int) {
+	if n <= 0 || s.curRow < s.scrollTop || s.curRow > s.scrollBottom {
+		return
+	}
+	maxN := s.scrollBottom - s.curRow + 1
+	if n > maxN {
+		n = maxN
+	}
+	copy(s.lines[s.curRow:s.scrollBottom+1-n], s.lines[s.curRow+n:s.scrollBottom+1])
+	for r := s.scrollBottom + 1 - n; r <= s.scrollBottom; r++ {
+		s.lines[r] = make([]rune, s.cols)
+		for c := range s.lines[r] {
+			s.lines[r][c] = ' '
+		}
+	}
+	s.curCol = 0
+	s.pendingWrap = false
 }
 
 func (s *vtTextScreen) rowToString(row []rune) string {
@@ -1706,11 +1799,13 @@ func (s *vtTextScreen) enterAltScreen() {
 	s.mainLines = s.lines
 	s.mainRow = s.curRow
 	s.mainCol = s.curCol
+	s.mainPendingWrap = s.pendingWrap
 	s.mainScrollbk = s.scrollback
 	s.altActive = true
 	s.lines = makeScreenGrid(s.rows, s.cols)
 	s.scrollback = nil
 	s.curRow, s.curCol = 0, 0
+	s.pendingWrap = false
 	s.scrollTop, s.scrollBottom = 0, s.rows-1
 }
 
@@ -1724,12 +1819,14 @@ func (s *vtTextScreen) exitAltScreen() {
 		s.lines = s.mainLines
 		s.curRow = clampInt(s.mainRow, 0, s.rows-1)
 		s.curCol = clampInt(s.mainCol, 0, s.cols-1)
+		s.pendingWrap = s.mainPendingWrap
 		s.scrollback = s.mainScrollbk
 		s.mainLines = nil
 		s.mainScrollbk = nil
 	} else {
 		s.lines = makeScreenGrid(s.rows, s.cols)
 		s.curRow, s.curCol = 0, 0
+		s.pendingWrap = false
 	}
 }
 
@@ -1789,31 +1886,39 @@ func (s *vtTextScreen) handleCSI(params []byte, final byte) {
 		c := arg(1, 1) - 1
 		s.curRow = clampInt(r, 0, s.rows-1)
 		s.curCol = clampInt(c, 0, s.cols-1)
+		s.pendingWrap = false
 	case 'A': // CUU
 		s.curRow = clampInt(s.curRow-arg(0, 1), 0, s.rows-1)
+		s.pendingWrap = false
 	case 'B': // CUD
 		s.curRow = clampInt(s.curRow+arg(0, 1), 0, s.rows-1)
+		s.pendingWrap = false
 	case 'C': // CUF
 		s.curCol = clampInt(s.curCol+arg(0, 1), 0, s.cols-1)
+		s.pendingWrap = false
 	case 'D': // CUB
 		s.curCol = clampInt(s.curCol-arg(0, 1), 0, s.cols-1)
+		s.pendingWrap = false
 	case 'E': // CNL
 		s.curRow = clampInt(s.curRow+arg(0, 1), 0, s.rows-1)
 		s.curCol = 0
+		s.pendingWrap = false
 	case 'F': // CPL
 		s.curRow = clampInt(s.curRow-arg(0, 1), 0, s.rows-1)
 		s.curCol = 0
+		s.pendingWrap = false
 	case 'G', '`': // CHA
 		s.curCol = clampInt(arg(0, 1)-1, 0, s.cols-1)
+		s.pendingWrap = false
 	case 'd': // VPA
 		s.curRow = clampInt(arg(0, 1)-1, 0, s.rows-1)
+		s.pendingWrap = false
 	case 'J': // ED
+		s.pendingWrap = false
 		mode := argZero(0)
 		switch mode {
 		case 0:
-			for c := s.curCol; c < s.cols; c++ {
-				s.lines[s.curRow][c] = ' '
-			}
+			s.clearRowRange(s.curRow, s.curCol, s.cols)
 			for r := s.curRow + 1; r < s.rows; r++ {
 				for c := 0; c < s.cols; c++ {
 					s.lines[r][c] = ' '
@@ -1825,9 +1930,7 @@ func (s *vtTextScreen) handleCSI(params []byte, final byte) {
 					s.lines[r][c] = ' '
 				}
 			}
-			for c := 0; c <= s.curCol && c < s.cols; c++ {
-				s.lines[s.curRow][c] = ' '
-			}
+			s.clearRowRange(s.curRow, 0, s.curCol+1)
 		case 2, 3:
 			s.lines = makeScreenGrid(s.rows, s.cols)
 			if mode == 3 {
@@ -1835,60 +1938,75 @@ func (s *vtTextScreen) handleCSI(params []byte, final byte) {
 			}
 		}
 	case 'K': // EL
+		s.pendingWrap = false
 		mode := argZero(0)
 		switch mode {
 		case 0:
-			for c := s.curCol; c < s.cols; c++ {
-				s.lines[s.curRow][c] = ' '
-			}
+			s.clearRowRange(s.curRow, s.curCol, s.cols)
 		case 1:
-			for c := 0; c <= s.curCol && c < s.cols; c++ {
-				s.lines[s.curRow][c] = ' '
-			}
+			s.clearRowRange(s.curRow, 0, s.curCol+1)
 		case 2:
 			for c := 0; c < s.cols; c++ {
 				s.lines[s.curRow][c] = ' '
 			}
 		}
 	case 'X': // ECH
+		s.pendingWrap = false
 		n := clampInt(arg(0, 1), 1, s.cols)
-		for c := s.curCol; c < s.cols && c < s.curCol+n; c++ {
-			s.lines[s.curRow][c] = ' '
-		}
+		s.clearRowRange(s.curRow, s.curCol, s.curCol+n)
+	case 'L': // IL (Insert Lines)
+		s.insertLines(arg(0, 1))
+	case 'M': // DL (Delete Lines)
+		s.deleteLines(arg(0, 1))
 	case 'S': // SU
 		s.scrollUp(arg(0, 1))
 	case 'T': // SD
 		s.scrollDown(arg(0, 1))
 	case 'P': // DCH
+		s.pendingWrap = false
 		n := clampInt(arg(0, 1), 1, s.cols)
 		row := s.lines[s.curRow]
 		if s.curCol+n < s.cols {
+			if row[s.curCol] == wideContinuationRune && s.curCol > 0 {
+				row[s.curCol-1] = ' '
+			}
+			if row[s.curCol+n] == wideContinuationRune {
+				row[s.curCol+n] = ' '
+			}
 			copy(row[s.curCol:], row[s.curCol+n:])
 			for c := s.cols - n; c < s.cols; c++ {
 				row[c] = ' '
 			}
 		} else {
-			for c := s.curCol; c < s.cols; c++ {
-				row[c] = ' '
-			}
+			s.clearRowRange(s.curRow, s.curCol, s.cols)
 		}
 	case '@': // ICH
+		s.pendingWrap = false
 		n := clampInt(arg(0, 1), 1, s.cols)
 		row := s.lines[s.curRow]
 		if s.curCol+n < s.cols {
+			if row[s.curCol] == wideContinuationRune {
+				if s.curCol > 0 {
+					row[s.curCol-1] = ' '
+				}
+				row[s.curCol] = ' '
+			}
+			if row[s.cols-n] == wideContinuationRune && s.cols-n > 0 {
+				row[s.cols-n-1] = ' '
+			}
 			copy(row[s.curCol+n:], row[s.curCol:s.cols-n])
 			for c := s.curCol; c < s.curCol+n; c++ {
 				row[c] = ' '
 			}
 		} else {
-			for c := s.curCol; c < s.cols; c++ {
-				row[c] = ' '
-			}
+			s.clearRowRange(s.curRow, s.curCol, s.cols)
 		}
 	case 's': // SCOSC
 		s.savedRow, s.savedCol = s.curRow, s.curCol
+		s.savedPendingWrap = s.pendingWrap
 	case 'u': // SCORC
 		s.curRow, s.curCol = clampInt(s.savedRow, 0, s.rows-1), clampInt(s.savedCol, 0, s.cols-1)
+		s.pendingWrap = s.savedPendingWrap
 	case 'r': // DECSTBM set top and bottom scroll margins
 		top := arg(0, 1) - 1
 		bot := arg(1, s.rows) - 1
@@ -1902,6 +2020,7 @@ func (s *vtTextScreen) handleCSI(params []byte, final byte) {
 			s.scrollBottom = s.rows - 1
 		}
 		s.curRow, s.curCol = 0, 0
+		s.pendingWrap = false
 	}
 }
 
