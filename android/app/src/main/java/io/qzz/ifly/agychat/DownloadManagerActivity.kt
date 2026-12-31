@@ -1438,7 +1438,7 @@ class DownloadTaskAdapter(
             when (task.status) {
                 DownloadTask.STATUS_DOWNLOADING -> {
                     b.tvDlBadge.text = if (pct >= 0) "$pct%" else "下载中"
-                    b.tvDlBadge.setTextColor(ContextCompat.getColor(ctx, R.color.accent_blue))
+                    b.tvDlBadge.setTextColor(ContextCompat.getColor(ctx, R.color.accent_blue_text))
                     b.pbDlProgress.visibility = View.VISIBLE
                     b.pbDlProgress.isIndeterminate = pct < 0
                     if (pct >= 0) b.pbDlProgress.progress = pct
@@ -1450,7 +1450,7 @@ class DownloadTaskAdapter(
 
                 DownloadTask.STATUS_PAUSED -> {
                     b.tvDlBadge.text = if (pct >= 0) "已暂停 $pct%" else "已暂停"
-                    b.tvDlBadge.setTextColor(ContextCompat.getColor(ctx, R.color.status_amber))
+                    b.tvDlBadge.setTextColor(ContextCompat.getColor(ctx, R.color.status_amber_text))
                     b.pbDlProgress.visibility = View.VISIBLE
                     b.pbDlProgress.isIndeterminate = false
                     b.pbDlProgress.progress = pct.coerceAtLeast(0)
@@ -1511,15 +1511,15 @@ class DownloadTaskAdapter(
                             when (validInfo.comparison) {
                                 ApkInstallComparison.SIGNATURE_MISMATCH -> {
                                     b.tvDlBadge.text = "签名冲突"
-                                    b.tvDlBadge.setTextColor(ContextCompat.getColor(ctx, R.color.status_red))
+                                    b.tvDlBadge.setTextColor(ContextCompat.getColor(ctx, R.color.status_red_text))
                                 }
                                 ApkInstallComparison.DOWNGRADE -> {
                                     b.tvDlBadge.text = "版本降级"
-                                    b.tvDlBadge.setTextColor(ContextCompat.getColor(ctx, R.color.status_amber))
+                                    b.tvDlBadge.setTextColor(ContextCompat.getColor(ctx, R.color.status_amber_text))
                                 }
                                 else -> {
                                     b.tvDlBadge.text = validInfo.shortVersionLabel()
-                                    b.tvDlBadge.setTextColor(ContextCompat.getColor(ctx, R.color.status_green))
+                                    b.tvDlBadge.setTextColor(ContextCompat.getColor(ctx, R.color.status_green_text))
                                 }
                             }
 
@@ -1542,7 +1542,7 @@ class DownloadTaskAdapter(
                             b.root.setOnClickListener { onOpenApkDetail(task, validInfo) }
                         } else {
                             b.tvDlBadge.text = "已完成"
-                            b.tvDlBadge.setTextColor(ContextCompat.getColor(ctx, R.color.status_green))
+                            b.tvDlBadge.setTextColor(ContextCompat.getColor(ctx, R.color.status_green_text))
                             b.tvDlMeta.text = when {
                                 isUpdate -> "${DownloadTaskStore.formatBytes(task.totalBytes)} · 已通过 SHA-256 安全校验"
                                 isApk && apkInfo != null && !apkInfo.valid ->
@@ -1578,7 +1578,7 @@ class DownloadTaskAdapter(
                 else -> {
                     val hasPart = task.downloadedBytes > 0L
                     b.tvDlBadge.text = if (hasPart && pct >= 0) "失败 $pct%" else "失败"
-                    b.tvDlBadge.setTextColor(ContextCompat.getColor(ctx, R.color.status_red))
+                    b.tvDlBadge.setTextColor(ContextCompat.getColor(ctx, R.color.status_red_text))
                     if (hasPart) {
                         b.pbDlProgress.visibility = View.VISIBLE
                         b.pbDlProgress.isIndeterminate = pct < 0
@@ -1617,7 +1617,7 @@ class DownloadTaskAdapter(
             b.llDlApkChips.removeAllViews()
             // 1. Build type chip
             if (info.isDebuggable) {
-                addChip(ctx, "Debug", R.color.status_amber, R.color.bg_state_bar_review, R.color.border_state_bar_review)
+                addChip(ctx, "Debug", R.color.status_amber_text, R.color.bg_state_bar_review, R.color.border_state_bar_review)
             } else {
                 addChip(ctx, "Release", R.color.text_secondary, R.color.bg_badge, R.color.border_subtle)
             }
@@ -1625,7 +1625,7 @@ class DownloadTaskAdapter(
             // 2. Installed comparison chip
             when (info.comparison) {
                 ApkInstallComparison.NOT_INSTALLED ->
-                    addChip(ctx, "全新安装", R.color.accent_blue, R.color.bg_badge, R.color.border_subtle)
+                    addChip(ctx, "全新安装", R.color.accent_blue_text, R.color.bg_badge, R.color.border_subtle)
                 ApkInstallComparison.UPGRADE -> {
                     val fromLabel = info.installedShortVersionLabel()
                     val toLabel = info.shortVersionLabel()
@@ -1634,21 +1634,21 @@ class DownloadTaskAdapter(
                     } else {
                         "升级安装"
                     }
-                    addChip(ctx, label, R.color.status_green, R.color.bg_transport_boost, R.color.border_transport_boost)
+                    addChip(ctx, label, R.color.status_green_text, R.color.bg_transport_boost, R.color.border_transport_boost)
                 }
                 ApkInstallComparison.SAME_VERSION ->
                     addChip(ctx, "同版本", R.color.text_secondary, R.color.bg_badge, R.color.border_subtle)
                 ApkInstallComparison.DOWNGRADE ->
-                    addChip(ctx, "⚠ 降级", R.color.status_amber, R.color.bg_state_bar_review, R.color.border_state_bar_review)
+                    addChip(ctx, "⚠ 降级", R.color.status_amber_text, R.color.bg_state_bar_review, R.color.border_state_bar_review)
                 ApkInstallComparison.SIGNATURE_MISMATCH ->
-                    addChip(ctx, "⚠ 签名冲突", R.color.status_red, R.color.bg_state_bar_error, R.color.border_state_bar_error)
+                    addChip(ctx, "⚠ 签名冲突", R.color.status_red_text, R.color.bg_state_bar_error, R.color.border_state_bar_error)
             }
 
             // 3. Compatibility warning chip (only when incompatible)
             if (!info.abiCompatible) {
-                addChip(ctx, "⚠ 架构不兼容", R.color.status_red, R.color.bg_state_bar_error, R.color.border_state_bar_error)
+                addChip(ctx, "⚠ 架构不兼容", R.color.status_red_text, R.color.bg_state_bar_error, R.color.border_state_bar_error)
             } else if (!info.sdkCompatible) {
-                addChip(ctx, "⚠ 需 API ${info.minSdk}+", R.color.status_red, R.color.bg_state_bar_error, R.color.border_state_bar_error)
+                addChip(ctx, "⚠ 需 API ${info.minSdk}+", R.color.status_red_text, R.color.bg_state_bar_error, R.color.border_state_bar_error)
             }
 
             b.hsvDlApkChips.visibility = if (b.llDlApkChips.childCount > 0) View.VISIBLE else View.GONE

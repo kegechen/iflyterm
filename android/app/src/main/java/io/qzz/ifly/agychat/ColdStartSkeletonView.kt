@@ -18,7 +18,7 @@ import io.qzz.ifly.agychat.data.SkeletonRowSpec
 
 /**
  * Zero-allocation single-Canvas skeleton placeholder matching item_conversation.xml geometry
- * (12dp margins, asymmetric 16/16/16/4dp card corners, active + history section rhythm) with
+ * (12dp margins, symmetric 14dp card corners, active + history section rhythm) with
  * gentle downward fade and optional 1500ms shimmer sweep.
  */
 class ColdStartSkeletonView @JvmOverloads constructor(
@@ -59,10 +59,10 @@ class ColdStartSkeletonView @JvmOverloads constructor(
     private val barRect = RectF()
     private val cardPath = Path()
     private val cardRadii = floatArrayOf(
-        16f * dp, 16f * dp,
-        16f * dp, 16f * dp,
-        16f * dp, 16f * dp,
-        4f * dp, 4f * dp
+        14f * dp, 14f * dp,
+        14f * dp, 14f * dp,
+        14f * dp, 14f * dp,
+        14f * dp, 14f * dp
     )
     private val shaderMatrix = Matrix()
     private var shimmerShader: LinearGradient? = null

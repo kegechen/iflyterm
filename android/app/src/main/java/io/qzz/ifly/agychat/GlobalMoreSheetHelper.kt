@@ -128,7 +128,7 @@ object GlobalMoreSheetHelper {
             val installed = io.qzz.ifly.agychat.voice.VoiceModelPluginStore.hasAnyInstalledPack(context)
             val voiceItems = listOf(
                 MenuItem.Action(
-                    title = "语音插件设置（Beta）",
+                    title = "语音插件设置 (Beta)",
                     value = if (installed) "已安装" else "未安装",
                     subtitle = if (installed) {
                         "自定义助手名字、切换女声/男声与模型管理（进入任意会话点电话图标通话）"

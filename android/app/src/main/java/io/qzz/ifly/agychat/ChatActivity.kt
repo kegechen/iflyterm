@@ -300,7 +300,7 @@ class ChatActivity : AppCompatActivity() {
     private var activeQuestionKey: String = ""
     private var initialLoadError: String = ""
     private var initialLoadJob: Job? = null
-    private var lastStopClickAtMs: Long = 0L
+    private var lastSendOrStopActionAtMs: Long = 0L
     private var currentPendingQuestion: AgyPendingQuestion? = null
     private val questionStates = mutableListOf<QuestionDraftState>()
     private var currentAuthPrompt: PendingAuthPrompt? = null
@@ -2391,9 +2391,11 @@ class ChatActivity : AppCompatActivity() {
             shape = android.graphics.drawable.GradientDrawable.OVAL
             setColor(color)
         }
-        binding.circleVoiceInlineHangup.background = ovalBg(0xFFEF4444.toInt())
+        binding.circleVoiceInlineHangup.background = ovalBg(ContextCompat.getColor(this, R.color.danger_fill))
         binding.circleVoiceInlineMic.background = ovalBg(0xFF334155.toInt())
+        binding.ivVoiceInlineMic.setColorFilter(Color.WHITE)
         binding.circleVoiceInlineSpeaker.background = ovalBg(0xFF2563EB.toInt())
+        binding.ivVoiceInlineSpeaker.setColorFilter(Color.WHITE)
 
         binding.btnVoiceInlineMic.setOnClickListener {
             io.qzz.ifly.agychat.voice.VoiceSessionService.sendCommand(
@@ -2535,15 +2537,17 @@ class ChatActivity : AppCompatActivity() {
         if (lastInlineMicMuted != muted || lastInlineMicRouteKey != micRouteKey) {
             lastInlineMicMuted = muted
             lastInlineMicRouteKey = micRouteKey
-            binding.circleVoiceInlineMic.background = ovalBg(
-                when {
-                    muted -> 0xFFE2E8F0.toInt()
-                    st.audioInputRoute == io.qzz.ifly.agychat.voice.VoiceSessionService.AudioInputRoute.BLUETOOTH -> 0xFF0EA5E9.toInt()
-                    st.audioInputRoute == io.qzz.ifly.agychat.voice.VoiceSessionService.AudioInputRoute.WIRED -> 0xFF14B8A6.toInt()
-                    else -> 0xFF334155.toInt()
-                }
-            )
+            val (micBgColor, micIconColor) = when {
+                muted -> 0xFFE2E8F0.toInt() to 0xFF0F172A.toInt()
+                st.audioInputRoute == io.qzz.ifly.agychat.voice.VoiceSessionService.AudioInputRoute.BLUETOOTH ->
+                    0xFF0369A1.toInt() to Color.WHITE
+                st.audioInputRoute == io.qzz.ifly.agychat.voice.VoiceSessionService.AudioInputRoute.WIRED ->
+                    0xFF0F766E.toInt() to Color.WHITE
+                else -> 0xFF334155.toInt() to Color.WHITE
+            }
+            binding.circleVoiceInlineMic.background = ovalBg(micBgColor)
             binding.ivVoiceInlineMic.setImageResource(if (muted) R.drawable.ic_call_mic_off else R.drawable.ic_call_mic_on)
+            binding.ivVoiceInlineMic.setColorFilter(micIconColor)
             binding.tvVoiceInlineMic.text = when {
                 muted -> "麦已静音"
                 st.audioInputRoute == io.qzz.ifly.agychat.voice.VoiceSessionService.AudioInputRoute.BLUETOOTH -> "蓝牙麦"
@@ -2562,23 +2566,27 @@ class ChatActivity : AppCompatActivity() {
             lastInlineSpeakerRoute = routeCode
             when (routeCode) {
                 2 -> {
-                    binding.circleVoiceInlineSpeaker.background = ovalBg(0xFF0EA5E9.toInt())
+                    binding.circleVoiceInlineSpeaker.background = ovalBg(0xFF0369A1.toInt())
                     binding.ivVoiceInlineSpeaker.setImageResource(R.drawable.ic_call_speaker_on)
+                    binding.ivVoiceInlineSpeaker.setColorFilter(Color.WHITE)
                     binding.tvVoiceInlineSpeaker.text = "蓝牙耳机"
                 }
                 3 -> {
-                    binding.circleVoiceInlineSpeaker.background = ovalBg(0xFF14B8A6.toInt())
+                    binding.circleVoiceInlineSpeaker.background = ovalBg(0xFF0F766E.toInt())
                     binding.ivVoiceInlineSpeaker.setImageResource(R.drawable.ic_call_speaker_on)
+                    binding.ivVoiceInlineSpeaker.setColorFilter(Color.WHITE)
                     binding.tvVoiceInlineSpeaker.text = "有线耳机"
                 }
                 1 -> {
                     binding.circleVoiceInlineSpeaker.background = ovalBg(0xFFE2E8F0.toInt())
                     binding.ivVoiceInlineSpeaker.setImageResource(R.drawable.ic_call_speaker_on)
+                    binding.ivVoiceInlineSpeaker.setColorFilter(0xFF0F172A.toInt())
                     binding.tvVoiceInlineSpeaker.text = "扬声器"
                 }
                 else -> {
                     binding.circleVoiceInlineSpeaker.background = ovalBg(0xFF334155.toInt())
                     binding.ivVoiceInlineSpeaker.setImageResource(R.drawable.ic_call_earpiece)
+                    binding.ivVoiceInlineSpeaker.setColorFilter(Color.WHITE)
                     binding.tvVoiceInlineSpeaker.text = "听筒"
                 }
             }
@@ -5377,8 +5385,8 @@ class ChatActivity : AppCompatActivity() {
         val hasImages = pendingImageUris.isNotEmpty()
         if (runState == "running" && text.isEmpty() && !hasImages) {
             val now = android.os.SystemClock.elapsedRealtime()
-            if (now - lastStopClickAtMs < 500L) return
-            lastStopClickAtMs = now
+            if (now - lastSendOrStopActionAtMs < 500L) return
+            lastSendOrStopActionAtMs = now
             binding.btnSend.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
             sendControl("ctrl_c", "已停止当前任务")
             return
@@ -5387,6 +5395,7 @@ class ChatActivity : AppCompatActivity() {
         if (!hasImages) {
             val (isBtw, btwQuestion) = parseBtwCommand(text)
             if (isBtw) {
+                lastSendOrStopActionAtMs = android.os.SystemClock.elapsedRealtime()
                 binding.btnSend.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                 clearInputAndDraft(preserveQuote = true)
                 hideSlashSuggestions()
@@ -5399,6 +5408,7 @@ class ChatActivity : AppCompatActivity() {
             return
         }
         if (isTuiConfirmBlocking()) return
+        lastSendOrStopActionAtMs = android.os.SystemClock.elapsedRealtime()
         binding.btnSend.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
         if (!warmSession.wsConnected && !hasImages) {
             val finalPrompt = ChatQuoteHelper.buildQuotedPrompt(warmSession.pendingQuote, text)
@@ -5424,6 +5434,7 @@ class ChatActivity : AppCompatActivity() {
         if (pendingImageUris.isEmpty() && !isSending) {
             val (isBtw, btwQuestion) = parseBtwCommand(text)
             if (isBtw) {
+                lastSendOrStopActionAtMs = android.os.SystemClock.elapsedRealtime()
                 binding.btnSteerSend.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                 clearInputAndDraft(preserveQuote = true)
                 hideSlashSuggestions()
@@ -5433,6 +5444,7 @@ class ChatActivity : AppCompatActivity() {
         }
         if ((text.isEmpty() && pendingImageUris.isEmpty()) || boundPid <= 0L || isSending) return
         if (isTuiConfirmBlocking()) return
+        lastSendOrStopActionAtMs = android.os.SystemClock.elapsedRealtime()
         binding.btnSteerSend.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
         sendWithOptionalImages(text, steer = true, enqueue = false)
     }
@@ -6471,13 +6483,17 @@ class ChatMessageAdapter(
 
     data class InlineAudioCardRefs(
         val key: String,
-        val btnPlay: TextView,
+        val btnPlayBg: GradientDrawable,
+        val ivPlayIcon: ImageView,
+        val pbPlayLoading: ProgressBar,
         val tvStatus: TextView,
         val progress: ProgressBar,
         var defaultSubText: String
     )
 
     companion object {
+        private const val INLINE_AUDIO_PLAYING_GREEN_FILL = 0xFF15803D.toInt()
+
         fun applyInlineAudioCardState(
             refs: InlineAudioCardRefs,
             st: ChatInlineAudioPlayer.PlaybackState,
@@ -6485,9 +6501,10 @@ class ChatMessageAdapter(
         ) {
             val isMine = st.activeKey == refs.key && st.phase != ChatInlineAudioPlayer.Phase.IDLE
             if (!isMine) {
-                refs.btnPlay.text = "▶"
-                (refs.btnPlay.background as? android.graphics.drawable.GradientDrawable)
-                    ?.setColor(ContextCompat.getColor(ctx, R.color.accent_blue))
+                refs.ivPlayIcon.setImageResource(R.drawable.ic_play_arrow)
+                refs.ivPlayIcon.visibility = View.VISIBLE
+                refs.pbPlayLoading.visibility = View.GONE
+                refs.btnPlayBg.setColor(ContextCompat.getColor(ctx, R.color.accent_blue))
                 refs.progress.visibility = View.GONE
                 refs.progress.isIndeterminate = false
                 refs.progress.progress = 0
@@ -6497,35 +6514,37 @@ class ChatMessageAdapter(
             }
             when (st.phase) {
                 ChatInlineAudioPlayer.Phase.LOADING -> {
-                    refs.btnPlay.text = "…"
-                    (refs.btnPlay.background as? android.graphics.drawable.GradientDrawable)
-                        ?.setColor(ContextCompat.getColor(ctx, R.color.accent_blue))
+                    refs.ivPlayIcon.visibility = View.GONE
+                    refs.pbPlayLoading.visibility = View.VISIBLE
+                    refs.btnPlayBg.setColor(ContextCompat.getColor(ctx, R.color.accent_blue))
                     refs.progress.visibility = View.VISIBLE
                     refs.progress.isIndeterminate = true
                     refs.tvStatus.text = "正在加载音频..."
-                    refs.tvStatus.setTextColor(ContextCompat.getColor(ctx, R.color.accent_blue))
+                    refs.tvStatus.setTextColor(ContextCompat.getColor(ctx, R.color.accent_blue_text))
                 }
                 ChatInlineAudioPlayer.Phase.PLAYING -> {
-                    refs.btnPlay.text = "❚❚"
-                    (refs.btnPlay.background as? android.graphics.drawable.GradientDrawable)
-                        ?.setColor(ContextCompat.getColor(ctx, R.color.status_green))
+                    refs.ivPlayIcon.setImageResource(R.drawable.ic_pause)
+                    refs.ivPlayIcon.visibility = View.VISIBLE
+                    refs.pbPlayLoading.visibility = View.GONE
+                    refs.btnPlayBg.setColor(INLINE_AUDIO_PLAYING_GREEN_FILL)
                     refs.progress.visibility = View.VISIBLE
                     refs.progress.isIndeterminate = false
                     refs.progress.max = st.durationMs.coerceAtLeast(1)
                     refs.progress.progress = st.positionMs.coerceIn(0, refs.progress.max)
                     refs.tvStatus.text = "${ChatInlineAudioPlayer.formatTime(st.positionMs)} / ${ChatInlineAudioPlayer.formatTime(st.durationMs)} · 播放中"
-                    refs.tvStatus.setTextColor(ContextCompat.getColor(ctx, R.color.status_green))
+                    refs.tvStatus.setTextColor(ContextCompat.getColor(ctx, R.color.status_green_text))
                 }
                 ChatInlineAudioPlayer.Phase.PAUSED -> {
-                    refs.btnPlay.text = "▶"
-                    (refs.btnPlay.background as? android.graphics.drawable.GradientDrawable)
-                        ?.setColor(ContextCompat.getColor(ctx, R.color.accent_blue))
+                    refs.ivPlayIcon.setImageResource(R.drawable.ic_play_arrow)
+                    refs.ivPlayIcon.visibility = View.VISIBLE
+                    refs.pbPlayLoading.visibility = View.GONE
+                    refs.btnPlayBg.setColor(ContextCompat.getColor(ctx, R.color.accent_blue))
                     refs.progress.visibility = View.VISIBLE
                     refs.progress.isIndeterminate = false
                     refs.progress.max = st.durationMs.coerceAtLeast(1)
                     refs.progress.progress = st.positionMs.coerceIn(0, refs.progress.max)
                     refs.tvStatus.text = "${ChatInlineAudioPlayer.formatTime(st.positionMs)} / ${ChatInlineAudioPlayer.formatTime(st.durationMs)} · 点击继续"
-                    refs.tvStatus.setTextColor(ContextCompat.getColor(ctx, R.color.accent_blue))
+                    refs.tvStatus.setTextColor(ContextCompat.getColor(ctx, R.color.accent_blue_text))
                 }
                 ChatInlineAudioPlayer.Phase.IDLE -> Unit
             }
@@ -7601,26 +7620,40 @@ class ChatMessageAdapter(
                         val card = LinearLayout(ctx).apply {
                             orientation = LinearLayout.HORIZONTAL
                             gravity = android.view.Gravity.CENTER_VERTICAL
-                            setBackgroundResource(R.drawable.bg_tool_card)
-                            setPadding((10 * dp).toInt(), (9 * dp).toInt(), (10 * dp).toInt(), (9 * dp).toInt())
+                            setBackgroundResource(R.drawable.bg_tool_card_clickable)
+                            setPadding((10 * dp).toInt(), (6 * dp).toInt(), (4 * dp).toInt(), (6 * dp).toInt())
                             isClickable = true
                             isFocusable = true
                             setOnClickListener { inlineAudioPlayer.toggle(ref.remotePath, ref.label) }
                         }
 
-                        val btnPlay = TextView(ctx).apply {
-                            text = "▶"
-                            textSize = 13f
-                            setTypeface(typeface, android.graphics.Typeface.BOLD)
-                            setTextColor(android.graphics.Color.WHITE)
-                            gravity = android.view.Gravity.CENTER
-                            background = android.graphics.drawable.GradientDrawable().apply {
-                                shape = android.graphics.drawable.GradientDrawable.OVAL
-                                setColor(ContextCompat.getColor(ctx, R.color.accent_blue))
-                            }
+                        val btnPlayBg = GradientDrawable().apply {
+                            shape = GradientDrawable.OVAL
+                            setColor(ContextCompat.getColor(ctx, R.color.accent_blue))
+                        }
+                        val ivPlayIcon = ImageView(ctx).apply {
+                            setImageResource(R.drawable.ic_play_arrow)
+                            setColorFilter(Color.WHITE)
+                            scaleType = ImageView.ScaleType.CENTER_INSIDE
+                        }
+                        val pbPlayLoading = ProgressBar(ctx, null, android.R.attr.progressBarStyleSmall).apply {
+                            isIndeterminate = true
+                            indeterminateTintList = ColorStateList.valueOf(Color.WHITE)
+                            visibility = View.GONE
+                        }
+                        val btnPlayBox = FrameLayout(ctx).apply {
+                            background = btnPlayBg
+                            addView(
+                                ivPlayIcon,
+                                FrameLayout.LayoutParams((18 * dp).toInt(), (18 * dp).toInt(), android.view.Gravity.CENTER)
+                            )
+                            addView(
+                                pbPlayLoading,
+                                FrameLayout.LayoutParams((16 * dp).toInt(), (16 * dp).toInt(), android.view.Gravity.CENTER)
+                            )
                         }
                         card.addView(
-                            btnPlay,
+                            btnPlayBox,
                             LinearLayout.LayoutParams((36 * dp).toInt(), (36 * dp).toInt()).apply {
                                 marginEnd = (10 * dp).toInt()
                             }
@@ -7663,22 +7696,31 @@ class ChatMessageAdapter(
                         infoCol.addView(tvSub)
                         card.addView(infoCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
-                        val ivSave = ImageView(ctx).apply {
+                        val ivSaveVisual = ImageView(ctx).apply {
                             setImageResource(R.drawable.ic_download)
                             setColorFilter(ContextCompat.getColor(ctx, R.color.text_secondary))
-                            setBackgroundResource(R.drawable.bg_pill)
+                            setBackgroundResource(R.drawable.bg_pill_ripple)
                             setPadding((7 * dp).toInt(), (7 * dp).toInt(), (7 * dp).toInt(), (7 * dp).toInt())
+                            isDuplicateParentStateEnabled = true
+                        }
+                        val btnSaveWrap = FrameLayout(ctx).apply {
                             contentDescription = "保存音频"
+                            isClickable = true
+                            isFocusable = true
                             setOnClickListener { onSaveAudioFile(ref.remotePath, ref.label) }
+                            addView(
+                                ivSaveVisual,
+                                FrameLayout.LayoutParams((32 * dp).toInt(), (32 * dp).toInt(), android.view.Gravity.CENTER)
+                            )
                         }
                         card.addView(
-                            ivSave,
-                            LinearLayout.LayoutParams((32 * dp).toInt(), (32 * dp).toInt()).apply {
-                                marginStart = (8 * dp).toInt()
+                            btnSaveWrap,
+                            LinearLayout.LayoutParams((46 * dp).toInt(), (46 * dp).toInt()).apply {
+                                marginStart = (2 * dp).toInt()
                             }
                         )
 
-                        val audioRefs = InlineAudioCardRefs(audioKey, btnPlay, tvSub, pbAudio, defaultSub)
+                        val audioRefs = InlineAudioCardRefs(audioKey, btnPlayBg, ivPlayIcon, pbPlayLoading, tvSub, pbAudio, defaultSub)
                         card.tag = audioRefs
                         applyInlineAudioCardState(audioRefs, inlineAudioPlayer.state.value, ctx)
 
@@ -7800,11 +7842,7 @@ class ChatMessageAdapter(
 
                     val isNight = (ctx.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
                         Configuration.UI_MODE_NIGHT_YES
-                    val pausedTextColor = if (isNight) {
-                        ContextCompat.getColor(ctx, R.color.status_amber)
-                    } else {
-                        Color.parseColor("#B45309")
-                    }
+                    val pausedTextColor = ContextCompat.getColor(ctx, R.color.status_amber_text)
 
                     var cardProgressDrawable: RoundedProgressCardDrawable? = null
                     val card = LinearLayout(ctx).apply {
@@ -7819,7 +7857,7 @@ class ChatMessageAdapter(
                             )
                             val fillAlpha = when {
                                 isPaused && isNight -> 52
-                                isPaused -> 46
+                                isPaused -> 26
                                 isNight -> 58
                                 else -> 46
                             }
@@ -7849,7 +7887,7 @@ class ChatMessageAdapter(
                             }
                             background = RippleDrawable(ColorStateList.valueOf(rippleColor), drawable, rippleMask)
                         } else {
-                            setBackgroundResource(R.drawable.bg_tool_card)
+                            setBackgroundResource(R.drawable.bg_tool_card_clickable)
                         }
                         setPadding((10 * dp).toInt(), (9 * dp).toInt(), (10 * dp).toInt(), (9 * dp).toInt())
                         isClickable = true
@@ -7908,8 +7946,8 @@ class ChatMessageAdapter(
                             when {
                                 isPaused -> pausedTextColor
                                 isDownloading -> ContextCompat.getColor(ctx, R.color.text_secondary)
-                                isStaleUpdate -> ContextCompat.getColor(ctx, R.color.status_amber)
-                                isDownloaded -> ContextCompat.getColor(ctx, R.color.status_green)
+                                isStaleUpdate -> ContextCompat.getColor(ctx, R.color.status_amber_text)
+                                isDownloaded -> ContextCompat.getColor(ctx, R.color.status_green_text)
                                 else -> ContextCompat.getColor(ctx, R.color.text_muted)
                             }
                         )
@@ -7961,7 +7999,7 @@ class ChatMessageAdapter(
                         tvSub.setTextColor(
                             ContextCompat.getColor(
                                 ctx,
-                                if (info.comparison == ApkInstallComparison.SIGNATURE_MISMATCH) R.color.status_amber else R.color.status_green
+                                if (info.comparison == ApkInstallComparison.SIGNATURE_MISMATCH) R.color.status_amber_text else R.color.status_green_text
                             )
                         )
                         if (info.packageName.isNotBlank()) {
@@ -8041,9 +8079,9 @@ class ChatMessageAdapter(
                         }
                         val pillColor = when {
                             isPaused -> pausedTextColor
-                            isStaleUpdate -> ContextCompat.getColor(ctx, R.color.status_amber)
-                            isDownloaded -> ContextCompat.getColor(ctx, R.color.status_green)
-                            else -> ContextCompat.getColor(ctx, R.color.accent_blue)
+                            isStaleUpdate -> ContextCompat.getColor(ctx, R.color.status_amber_text)
+                            isDownloaded -> ContextCompat.getColor(ctx, R.color.status_green_text)
+                            else -> ContextCompat.getColor(ctx, R.color.accent_blue_text)
                         }
                         val tvAction = TextView(ctx).apply {
                             text = pillLabel
@@ -8066,13 +8104,18 @@ class ChatMessageAdapter(
                                     setColor(surfaceBg)
                                     setStroke((1 * dp).toInt().coerceAtLeast(1), pillStroke)
                                 }
+                                val pillMask = GradientDrawable().apply {
+                                    shape = GradientDrawable.RECTANGLE
+                                    cornerRadius = 20f * dp
+                                    setColor(Color.WHITE)
+                                }
                                 val pillRipple = ColorUtils.setAlphaComponent(toneColor, if (isNight) 48 else 36)
-                                background = RippleDrawable(ColorStateList.valueOf(pillRipple), pillShape, null)
+                                background = RippleDrawable(ColorStateList.valueOf(pillRipple), pillShape, pillMask)
                                 gravity = android.view.Gravity.CENTER
                                 minWidth = (52 * dp).toInt()
                                 fontFeatureSettings = "tnum"
                             } else {
-                                setBackgroundResource(R.drawable.bg_pill)
+                                setBackgroundResource(R.drawable.bg_pill_ripple)
                             }
                             setPadding((10 * dp).toInt(), (5 * dp).toInt(), (10 * dp).toInt(), (5 * dp).toInt())
                             when {
@@ -8095,8 +8138,8 @@ class ChatMessageAdapter(
                     } else {
                         val ivAction = ImageView(ctx).apply {
                             setImageResource(R.drawable.ic_download)
-                            setColorFilter(ContextCompat.getColor(ctx, R.color.accent_blue))
-                            setBackgroundResource(R.drawable.bg_pill)
+                            setColorFilter(ContextCompat.getColor(ctx, R.color.accent_blue_text))
+                            setBackgroundResource(R.drawable.bg_pill_ripple)
                             setPadding((7 * dp).toInt(), (7 * dp).toInt(), (7 * dp).toInt(), (7 * dp).toInt())
                         }
                         card.addView(
@@ -8149,12 +8192,12 @@ class ChatMessageAdapter(
                                     } else {
                                         updatedHint
                                     }
-                                    tvSub.setTextColor(ContextCompat.getColor(ctx, R.color.status_amber))
+                                    tvSub.setTextColor(ContextCompat.getColor(ctx, R.color.status_amber_text))
                                     actionPillView?.apply {
                                         text = if (canPreview) {
                                             if (isAudioOrVideo) "播放" else "预览"
                                         } else "下载"
-                                        setTextColor(ContextCompat.getColor(ctx, R.color.status_amber))
+                                        setTextColor(ContextCompat.getColor(ctx, R.color.status_amber_text))
                                         setOnClickListener { onRefClick(ref) }
                                     }
                                 } else if (isCompletedTask && existingTask != null &&
@@ -8171,10 +8214,10 @@ class ChatMessageAdapter(
                                     } else {
                                         freshHint
                                     }
-                                    tvSub.setTextColor(ContextCompat.getColor(ctx, R.color.status_green))
+                                    tvSub.setTextColor(ContextCompat.getColor(ctx, R.color.status_green_text))
                                     actionPillView?.apply {
                                         text = if (isApk) "安装" else "打开"
-                                        setTextColor(ContextCompat.getColor(ctx, R.color.status_green))
+                                        setTextColor(ContextCompat.getColor(ctx, R.color.status_green_text))
                                         if (!canPreview) {
                                             bindDownloadedDirectOpen(this)
                                         } else {
@@ -8225,8 +8268,8 @@ class ChatMessageAdapter(
                         val chip = TextView(ctx).apply {
                             text = ref.label
                             textSize = 12f
-                            setTextColor(ContextCompat.getColor(ctx, R.color.accent_blue))
-                            setBackgroundResource(R.drawable.bg_pill)
+                            setTextColor(ContextCompat.getColor(ctx, R.color.accent_blue_text))
+                            setBackgroundResource(R.drawable.bg_pill_ripple)
                             setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_download, 0, 0, 0)
                             compoundDrawablePadding = (5 * dp).toInt()
                             setPadding((10 * dp).toInt(), (5 * dp).toInt(), (12 * dp).toInt(), (5 * dp).toInt())

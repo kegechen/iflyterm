@@ -1191,7 +1191,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:text="即将发给当前会话"
-                    android:textColor="@color/status_amber"
+                    android:textColor="@color/status_amber_text"
                     android:textSize="12.5sp"
                     android:textStyle="bold" />
 
@@ -1226,7 +1226,7 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginStart="6dp"
-                        android:background="@drawable/bg_pill"
+                        android:background="@drawable/bg_pill_ripple"
                         android:clickable="true"
                         android:focusable="true"
                         android:paddingStart="10dp"
@@ -1234,7 +1234,7 @@
                         android:paddingEnd="10dp"
                         android:paddingBottom="4dp"
                         android:text="发给电脑"
-                        android:textColor="@color/status_green"
+                        android:textColor="@color/status_green_text"
                         android:textSize="11.5sp"
                         android:textStyle="bold" />
 
@@ -1243,7 +1243,7 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginStart="6dp"
-                        android:background="@drawable/bg_pill"
+                        android:background="@drawable/bg_pill_ripple"
                         android:clickable="true"
                         android:focusable="true"
                         android:paddingStart="10dp"
@@ -1308,7 +1308,7 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:layout_gravity="end|center_vertical"
-                            android:background="@drawable/bg_pill"
+                            android:background="@drawable/bg_pill_ripple"
                             android:clickable="true"
                             android:focusable="true"
                             android:paddingStart="10dp"
@@ -1316,7 +1316,7 @@
                             android:paddingEnd="10dp"
                             android:paddingBottom="5dp"
                             android:text="打断"
-                            android:textColor="@color/accent_blue"
+                            android:textColor="@color/accent_blue_text"
                             android:textSize="11.5sp"
                             android:textStyle="bold"
                             android:visibility="gone" />
