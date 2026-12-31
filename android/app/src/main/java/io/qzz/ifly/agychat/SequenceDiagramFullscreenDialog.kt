@@ -5,17 +5,20 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.RectF
 import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
 import android.media.MediaScannerConnection
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.text.TextUtils
 import android.view.GestureDetector
@@ -42,6 +45,8 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
@@ -77,6 +82,7 @@ class SequenceDiagramFullscreenDialog(
     private lateinit var topBar: LinearLayout
     private lateinit var titleText: TextView
     private lateinit var subtitleText: TextView
+    private lateinit var subtitleScaleText: TextView
     private lateinit var themeToggleBtn: TextView
     private lateinit var sourceToggleBtn: TextView
     private lateinit var saveBtn: TextView
@@ -91,24 +97,32 @@ class SequenceDiagramFullscreenDialog(
         requestWindowFeature(Window.FEATURE_NO_TITLE)
 
         val dp = context.resources.displayMetrics.density
+        val toolbarRipple = ContextCompat.getColor(context, R.color.fed_ripple_blue)
 
         rootLayout = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(ContextCompat.getColor(context, R.color.bg_root))
         }
 
-        // Top toolbar (all interactive targets >= 48dp touch height + Chinese contentDescription)
+        // Top toolbar (all interactive targets >= 48dp touch height + opaque-mask RippleDrawable + Chinese contentDescription)
         topBar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(ContextCompat.getColor(context, R.color.bg_surface))
-            setPadding((6 * dp).toInt(), (6 * dp).toInt(), (8 * dp).toInt(), (6 * dp).toInt())
+            setPadding((4 * dp).toInt(), (6 * dp).toInt(), (6 * dp).toInt(), (6 * dp).toInt())
         }
 
         val backBtn = ImageButton(context).apply {
             setImageResource(R.drawable.ic_arrow_back)
             imageTintList = ContextCompat.getColorStateList(context, R.color.icon_primary)
-            background = null
+            background = FedUiHelper.buildPillRippleDrawable(
+                context = context,
+                fillColor = Color.TRANSPARENT,
+                strokeColor = Color.TRANSPARENT,
+                rippleColor = toolbarRipple,
+                cornerRadiusDp = 24f,
+                strokeWidthDp = 0f
+            )
             contentDescription = "返回"
             minimumWidth = (48 * dp).toInt()
             minimumHeight = (48 * dp).toInt()
@@ -118,7 +132,7 @@ class SequenceDiagramFullscreenDialog(
 
         val titleCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding((4 * dp).toInt(), 0, (6 * dp).toInt(), 0)
+            setPadding((2 * dp).toInt(), 0, (4 * dp).toInt(), 0)
         }
         titleText = TextView(context).apply {
             text = "时序图"
@@ -128,6 +142,10 @@ class SequenceDiagramFullscreenDialog(
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
+        val subtitleRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
         subtitleText = TextView(context).apply {
             textSize = 11.5f
             fontFeatureSettings = "tnum"
@@ -135,8 +153,25 @@ class SequenceDiagramFullscreenDialog(
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
+        subtitleScaleText = TextView(context).apply {
+            textSize = 11.5f
+            fontFeatureSettings = "tnum"
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            maxLines = 1
+        }
+        subtitleRow.addView(
+            subtitleText,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        subtitleRow.addView(
+            subtitleScaleText,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = (4 * dp).toInt()
+            }
+        )
         titleCol.addView(titleText)
-        titleCol.addView(subtitleText)
+        titleCol.addView(subtitleRow)
         topBar.addView(
             titleCol,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -184,7 +219,7 @@ class SequenceDiagramFullscreenDialog(
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
 
-        // Floating fit-to-width reset chip (48dp touch height for accessibility)
+        // Floating fit-to-width reset chip (48dp touch height + opaque-mask RippleDrawable)
         fitBtn = TextView(context).apply {
             text = "适应屏宽"
             textSize = 12.5f
@@ -193,13 +228,15 @@ class SequenceDiagramFullscreenDialog(
             gravity = Gravity.CENTER
             minHeight = (48 * dp).toInt()
             minWidth = (48 * dp).toInt()
+            background = FedUiHelper.buildPillRippleDrawable(
+                context = context,
+                fillColor = ContextCompat.getColor(context, R.color.bg_surface),
+                strokeColor = ContextCompat.getColor(context, R.color.border_subtle),
+                rippleColor = toolbarRipple,
+                cornerRadiusDp = 24f,
+                strokeWidthDp = 1f
+            )
             setPadding((16 * dp).toInt(), (10 * dp).toInt(), (16 * dp).toInt(), (10 * dp).toInt())
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = 24f * dp
-                setColor(ContextCompat.getColor(context, R.color.bg_surface))
-                setStroke((1 * dp).toInt(), ContextCompat.getColor(context, R.color.border_subtle))
-            }
             elevation = 4f * dp
             visibility = View.GONE
             contentDescription = "重置缩放适应屏宽"
@@ -245,6 +282,7 @@ class SequenceDiagramFullscreenDialog(
         setContentView(rootLayout)
         configureFullscreenWindow(dp)
         registerPredictiveBackHandler()
+        attachHostLifecycleAutoDismiss()
 
         if (diagram == null) {
             sourceToggleBtn.isEnabled = false
@@ -257,6 +295,30 @@ class SequenceDiagramFullscreenDialog(
         }
         updateStageBackdrop()
         updateSubtitle(1f)
+    }
+
+    private fun resolveHostLifecycleOwner(ctx: Context): LifecycleOwner? {
+        var c: Context? = ctx
+        while (c != null) {
+            if (c is LifecycleOwner) return c
+            c = (c as? ContextWrapper)?.baseContext
+        }
+        return null
+    }
+
+    private fun attachHostLifecycleAutoDismiss() {
+        val hostOwner = resolveHostLifecycleOwner(context) ?: return
+        val observer = object : DefaultLifecycleObserver {
+            override fun onDestroy(owner: LifecycleOwner) {
+                if (isShowing) {
+                    runCatching { dismiss() }
+                }
+            }
+        }
+        hostOwner.lifecycle.addObserver(observer)
+        setOnDismissListener {
+            hostOwner.lifecycle.removeObserver(observer)
+        }
     }
 
     private fun registerPredictiveBackHandler() {
@@ -277,6 +339,11 @@ class SequenceDiagramFullscreenDialog(
         win.setBackgroundDrawableResource(android.R.color.transparent)
         @Suppress("DEPRECATION")
         run {
+            win.clearFlags(
+                WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS or
+                    WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION
+            )
+            win.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
             win.statusBarColor = Color.TRANSPARENT
             win.navigationBarColor = Color.TRANSPARENT
         }
@@ -286,15 +353,15 @@ class SequenceDiagramFullscreenDialog(
             }
         }
         WindowCompat.setDecorFitsSystemWindows(win, false)
-        val lightIcons = !ThemeHelper.isNightMode(context)
+        val lightAppIcons = !ThemeHelper.isNightMode(context)
         WindowInsetsControllerCompat(win, win.decorView).apply {
-            isAppearanceLightStatusBars = lightIcons
-            isAppearanceLightNavigationBars = lightIcons
+            isAppearanceLightStatusBars = lightAppIcons
+            isAppearanceLightNavigationBars = if (showingSource) lightAppIcons else !canvasDark
         }
 
         val baseTopPad = (6 * dp).toInt()
-        val baseSideL = (6 * dp).toInt()
-        val baseSideR = (8 * dp).toInt()
+        val baseSideL = (4 * dp).toInt()
+        val baseSideR = (6 * dp).toInt()
         val baseBottomPad = (6 * dp).toInt()
         ViewCompat.setOnApplyWindowInsetsListener(rootLayout) { _, insets ->
             val safeInsets = insets.getInsets(
@@ -321,6 +388,16 @@ class SequenceDiagramFullscreenDialog(
         accent: Boolean = false,
         onClick: () -> Unit
     ): TextView {
+        val rippleColor = ContextCompat.getColor(context, R.color.fed_ripple_blue)
+        val insetV = (6 * dp).toInt()
+        val visualBg = FedUiHelper.buildPillRippleDrawable(
+            context = context,
+            fillColor = Color.TRANSPARENT,
+            strokeColor = Color.TRANSPARENT,
+            rippleColor = rippleColor,
+            cornerRadiusDp = 8f,
+            strokeWidthDp = 0f
+        )
         return TextView(context).apply {
             text = label
             textSize = 12.5f
@@ -334,30 +411,44 @@ class SequenceDiagramFullscreenDialog(
             gravity = Gravity.CENTER
             minHeight = (48 * dp).toInt()
             minWidth = (44 * dp).toInt()
-            setPadding((8 * dp).toInt(), 0, (8 * dp).toInt(), 0)
+            isClickable = true
+            isFocusable = true
+            background = InsetDrawable(visualBg, 0, insetV, 0, insetV)
+            setPadding((6 * dp).toInt(), insetV, (6 * dp).toInt(), insetV)
             contentDescription = desc
             setOnClickListener { onClick() }
         }
     }
 
     private fun updateStageBackdrop() {
-        val theme = SequenceDiagramThemes.forNightMode(canvasDark)
-        stageFrame.setBackgroundColor(theme.canvasBg)
+        val isAppNight = ThemeHelper.isNightMode(context)
+        if (showingSource) {
+            stageFrame.setBackgroundColor(ContextCompat.getColor(context, R.color.bg_code_block))
+        } else {
+            val theme = SequenceDiagramThemes.forNightMode(canvasDark)
+            stageFrame.setBackgroundColor(theme.canvasBg)
+        }
+        val win = window
+        if (win != null) {
+            WindowInsetsControllerCompat(win, win.decorView).apply {
+                isAppearanceLightStatusBars = !isAppNight
+                isAppearanceLightNavigationBars = if (showingSource) !isAppNight else !canvasDark
+            }
+        }
     }
 
     private fun updateSubtitle(scale: Float) {
         val d = diagram
-        if (d == null) {
-            subtitleText.text = "源码模式"
+        if (d == null || showingSource) {
+            subtitleText.text = if (d == null) "源码模式" else "${d.participantCount} 参与者 · ${d.stepCount} 步"
+            subtitleScaleText.visibility = View.GONE
             return
         }
-        subtitleText.text = String.format(
-            Locale.US,
-            "%d 参与者 · %d 步 · %.1f×",
-            d.participantCount,
-            d.stepCount,
-            scale
-        )
+        subtitleText.text = "${d.participantCount}×${d.stepCount}"
+        subtitleScaleText.text = String.format(Locale.US, "· %.1f×", scale)
+        subtitleScaleText.visibility = View.VISIBLE
+        subtitleText.contentDescription = "${d.participantCount} 位参与者，${d.stepCount} 步"
+        subtitleScaleText.contentDescription = String.format(Locale.US, "缩放 %.1f 倍", scale)
     }
 
     private fun toggleSourceView(show: Boolean) {
@@ -367,6 +458,8 @@ class SequenceDiagramFullscreenDialog(
         vectorView.visibility = if (show) View.GONE else View.VISIBLE
         themeToggleBtn.visibility = if (show) View.GONE else View.VISIBLE
         fitBtn.visibility = if (!show && diagram != null && vectorView.currentScale() > 1.05f) View.VISIBLE else View.GONE
+        updateStageBackdrop()
+        updateSubtitle(vectorView.currentScale())
     }
 
     private fun copySourceToClipboard() {
@@ -388,20 +481,21 @@ class SequenceDiagramFullscreenDialog(
 
         val exportDark = canvasDark
         val appContext = context.applicationContext
+        val mainHandler = Handler(Looper.getMainLooper())
 
         Thread({
             val saved = exportDiagramPngInBackground(appContext, targetDiagram, exportDark)
-            rootLayout.post {
+            mainHandler.post {
                 isSavingPng = false
                 if (isShowing) {
                     saveBtn.isEnabled = true
                     saveBtn.alpha = 1.0f
-                    Toast.makeText(
-                        context,
-                        if (saved) "已保存高清时序图到相册" else "保存失败，请重试",
-                        Toast.LENGTH_SHORT
-                    ).show()
                 }
+                Toast.makeText(
+                    appContext,
+                    if (saved) "已保存高清时序图到相册" else "保存失败，请重试",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
         }, "seq-diagram-png-save").start()
     }

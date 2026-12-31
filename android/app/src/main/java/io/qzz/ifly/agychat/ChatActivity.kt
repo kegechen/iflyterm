@@ -10813,10 +10813,14 @@ class ChatMessageAdapter(
                                     }
                                     langRow.addView(tvStreamingHint)
                                 } else if (isSeqCandidate && seqParseRes != null && !seqParseRes.ok) {
-                                    val errHint = if (seqParseRes.errorLine > 0) {
-                                        "第 ${seqParseRes.errorLine} 行：${seqParseRes.errorMessage}"
-                                    } else {
-                                        seqParseRes.errorMessage.ifBlank { "时序图语法暂不支持，已回退源码" }
+                                    val rawErr = seqParseRes.errorMessage.trim()
+                                    val errHint = when {
+                                        rawErr.isBlank() -> "时序图语法暂不支持，已回退源码"
+                                        seqParseRes.errorLine > 0 &&
+                                            !rawErr.startsWith("第 ") &&
+                                            !rawErr.startsWith("第${seqParseRes.errorLine}") ->
+                                            "第 ${seqParseRes.errorLine} 行：$rawErr"
+                                        else -> rawErr
                                     }
                                     val tvFallbackBadge = TextView(ctx).apply {
                                         text = "已回退源码"
@@ -10826,7 +10830,19 @@ class ChatMessageAdapter(
                                             setColor(ContextCompat.getColor(ctx, R.color.bg_code_header))
                                             cornerRadius = 6f * dp
                                         }
-                                        setPadding((6 * dp).toInt(), (1.5f * dp).toInt(), (6 * dp).toInt(), (1.5f * dp).toInt())
+                                        setPadding((6 * dp).toInt(), (2 * dp).toInt(), (6 * dp).toInt(), (2 * dp).toInt())
+                                    }
+                                    langRow.apply {
+                                        minimumHeight = (44 * dp).toInt()
+                                        background = FedUiHelper.buildPillRippleDrawable(
+                                            context = ctx,
+                                            fillColor = Color.TRANSPARENT,
+                                            strokeColor = Color.TRANSPARENT,
+                                            rippleColor = ContextCompat.getColor(ctx, R.color.fed_ripple_blue),
+                                            cornerRadiusDp = 6f,
+                                            strokeWidthDp = 0f
+                                        )
+                                        setPadding((11 * dp).toInt(), (6 * dp).toInt(), (11 * dp).toInt(), (6 * dp).toInt())
                                         isClickable = true
                                         isFocusable = true
                                         contentDescription = "时序图已回退源码，点击查看原因"
@@ -11646,6 +11662,15 @@ class ChatMessageAdapter(
                 orientation = LinearLayout.VERTICAL
                 setBackgroundResource(R.drawable.bg_code_card)
                 clipToOutline = true
+                foreground = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = 11f * dp
+                    setColor(Color.TRANSPARENT)
+                    setStroke(
+                        (1 * dp).toInt().coerceAtLeast(1),
+                        ContextCompat.getColor(ctx, R.color.border_subtle)
+                    )
+                }
             }
 
             // Header bar (44dp height, zero bare Emoji, 44dp touch targets via InsetDrawable + padding restoration)
@@ -11703,6 +11728,7 @@ class ChatMessageAdapter(
                     setTypeface(typeface, if (accent) Typeface.BOLD else Typeface.NORMAL)
                     setTextColor(fg)
                     gravity = Gravity.CENTER
+                    minWidth = (44 * dp).toInt()
                     minHeight = (44 * dp).toInt()
                     isClickable = true
                     isFocusable = true
@@ -11712,10 +11738,11 @@ class ChatMessageAdapter(
                         fillColor = Color.TRANSPARENT,
                         strokeColor = Color.TRANSPARENT,
                         rippleColor = rippleColor,
-                        cornerRadiusDp = 6f
+                        cornerRadiusDp = 6f,
+                        strokeWidthDp = 0f
                     )
                     background = InsetDrawable(visualBg, 0, insetV, 0, insetV)
-                    setPaddingRelative((8 * dp).toInt(), 0, (8 * dp).toInt(), 0)
+                    setPaddingRelative((8 * dp).toInt(), insetV, (8 * dp).toInt(), insetV)
                 }
             }
 
@@ -11726,9 +11753,9 @@ class ChatMessageAdapter(
             val btnCopy = makeHeaderAction("复制", "复制时序图源码")
             val btnFullscreen = makeHeaderAction("全屏", "全屏缩放预览时序图", accent = true)
 
-            headerBar.addView(btnToggle, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (44 * dp).toInt()))
-            headerBar.addView(btnCopy, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (44 * dp).toInt()))
-            headerBar.addView(btnFullscreen, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (44 * dp).toInt()))
+            headerBar.addView(btnToggle, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            headerBar.addView(btnCopy, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            headerBar.addView(btnFullscreen, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             card.addView(headerBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
             card.addView(
@@ -11801,6 +11828,8 @@ class ChatMessageAdapter(
                 rightShadow.visibility = if (scrollable && hScroll.scrollX + viewW < contentW - 2) View.VISIBLE else View.GONE
             }
             hScroll.setOnScrollChangeListener { _, _, _, _, _ -> updateScrollShadows() }
+            hScroll.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateScrollShadows() }
+            seqView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateScrollShadows() }
             hScroll.post { updateScrollShadows() }
 
             val diagramClipFrame = FrameLayout(ctx)
@@ -11845,13 +11874,21 @@ class ChatMessageAdapter(
                 setTextColor(ContextCompat.getColor(ctx, R.color.accent_blue_text))
                 gravity = Gravity.CENTER
                 minHeight = (44 * dp).toInt()
-                setPadding((14 * dp).toInt(), 0, (14 * dp).toInt(), 0)
+                background = FedUiHelper.buildPillRippleDrawable(
+                    context = ctx,
+                    fillColor = Color.TRANSPARENT,
+                    strokeColor = Color.TRANSPARENT,
+                    rippleColor = ContextCompat.getColor(ctx, R.color.fed_ripple_blue),
+                    cornerRadiusDp = 0f,
+                    strokeWidthDp = 0f
+                )
+                setPadding((14 * dp).toInt(), (10 * dp).toInt(), (14 * dp).toInt(), (10 * dp).toInt())
                 isClickable = true
                 isFocusable = true
             }
             expandBar.addView(
                 btnExpand,
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (44 * dp).toInt())
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             )
             diagramWrapper.addView(
                 expandBar,
@@ -11954,9 +11991,9 @@ class ChatMessageAdapter(
                     c = c.baseContext
                 }
                 val act = c as? android.app.Activity
-                if (act != null && (act.isFinishing || act.isDestroyed)) return@setOnClickListener
+                if (act == null || act.isFinishing || act.isDestroyed) return@setOnClickListener
                 SequenceDiagramFullscreenDialog(
-                    context = act ?: ctx,
+                    context = act,
                     source = normalizedSource,
                     initialDiagram = diagram,
                     initialDark = ThemeHelper.isNightMode(ctx)

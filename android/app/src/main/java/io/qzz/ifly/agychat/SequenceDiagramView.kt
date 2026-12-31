@@ -209,10 +209,6 @@ class SequenceDiagramCanvasPainter {
         workRect.set(0f, 0f, sl.targetWidth, sl.totalHeight)
         fillPaint.color = theme.shareCardBg
         canvas.drawRoundRect(workRect, 10f, 10f, fillPaint)
-        strokePaint.pathEffect = null
-        strokePaint.color = theme.shareCardBorder
-        strokePaint.strokeWidth = 1f
-        canvas.drawRoundRect(workRect, 10f, 10f, strokePaint)
 
         if (sl.captionH > 0f) {
             textPaint.color = theme.mutedText
@@ -237,6 +233,12 @@ class SequenceDiagramCanvasPainter {
             textPaint.textAlign = Paint.Align.CENTER
             canvas.drawText(sl.scaleHintText, sl.targetWidth / 2f, sl.totalHeight - 5f, textPaint)
         }
+
+        workRect.set(0.5f, 0.5f, sl.targetWidth - 0.5f, sl.totalHeight - 0.5f)
+        strokePaint.pathEffect = null
+        strokePaint.color = theme.shareCardBorder
+        strokePaint.strokeWidth = 1f
+        canvas.drawRoundRect(workRect, 10f, 10f, strokePaint)
 
         canvas.restore()
     }
