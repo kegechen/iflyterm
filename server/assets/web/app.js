@@ -2358,23 +2358,6 @@ function sameNormalizedDir(a = '', b = '') {
   return !!na && na === nb;
 }
 
-function middleTruncatePath(pathStr = '', maxLen = 46) {
-  const raw = String(pathStr || '').trim();
-  if (!raw || raw.length <= maxLen) return raw;
-  const sep = raw.includes('\\') ? '\\' : '/';
-  const parts = raw.split(/[/\\]+/).filter(Boolean);
-  if (parts.length >= 3) {
-    const isWinAbs = /^[a-zA-Z]:/.test(raw);
-    const prefix = isWinAbs ? (parts[0] + sep + parts[1]) : ((raw.startsWith('/') ? '/' : '') + parts[0]);
-    const tail = parts[parts.length - 1];
-    const candidate = prefix + sep + '...' + sep + tail;
-    if (candidate.length <= maxLen + 6) return candidate;
-  }
-  const headLen = Math.max(10, Math.floor((maxLen - 3) * 0.45));
-  const tailLen = Math.max(10, maxLen - 3 - headLen);
-  return raw.slice(0, headLen) + '...' + raw.slice(raw.length - tailLen);
-}
-
 function extractResumeMeta(obj) {
   if (!obj || typeof obj !== 'object') return null;
   const src = (obj.meta && typeof obj.meta === 'object') ? { ...obj.meta, ...obj } : obj;
@@ -7915,11 +7898,16 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
 // Two-in-one Name & Alias Modal (upgraded from Rename / Auto-title Modal)
 const ALIAS_MAX_RUNES = 16;
 const ALIAS_VALID_RE = /^[\p{L}\p{N}_-]{1,16}$/u;
-const ALIAS_RESERVED_WORDS = new Set(['local', 'self', 'all', 'host', 'guest', 'everyone', 'here', 'system', 'root', 'admin', 'none', 'null']);
+const ALIAS_RESERVED_WORDS = new Set([
+  'local', 'self', 'all', 'host', 'guest', 'everyone', 'here', 'system', 'root', 'admin', 'none', 'null',
+  'list', 'set', 'show', 'get', 'clear'
+]);
 function validateSessionAliasLocal(raw) {
   const s = String(raw || '').trim();
   if (!s) return '';
+  if (/^-/.test(s)) return '别名不能以连字符(-)开头（避免与命令行参数冲突）';
   if (!ALIAS_VALID_RE.test(s)) return '别名仅支持 1～16 位中英文、数字、下划线或连字符';
+  if (!/[\p{L}\p{N}]/u.test(s)) return '别名至少需要包含 1 个字母或数字';
   if (/^\d+$/.test(s)) return '别名不能为纯数字，请包含至少一个字母或汉字';
   if (/^[0-9a-f]{4}$/i.test(s)) return '别名不能为 4 位十六进制短码，请换一个名称';
   if (ALIAS_RESERVED_WORDS.has(s.toLowerCase())) return '「' + s + '」为系统保留字，请换一个别名';
@@ -9735,6 +9723,10 @@ btnChatMore.onclick = () => {
       html += '<button type="button" class="popover-item" data-pop="chat-search">🔍 搜索本会话消息</button>';
     }
     if (!a.rootConversationId) {
+      const curTab = store.tabs.find(t => (a.conversationId && t.conversation_id === a.conversationId) || (a.boundPid > 0 && t.wt_pid === a.boundPid));
+      const curHist = !curTab && a.conversationId ? store.conversations.find(c => c.conversation_id === a.conversationId) : null;
+      const curPinned = !!((curTab && curTab.pinned) || (curHist && curHist.pinned));
+      html += '<button type="button" class="popover-item" data-pop="pin">' + (curPinned ? '📍 取消置顶' : '📌 置顶会话') + '</button>';
       html += '<button type="button" class="popover-item" data-pop="btw">💬 旁路提问 (/btw)</button>';
       html += '<button type="button" class="popover-item" data-pop="rename">🏷 名称与别名</button>';
       html += '<button type="button" class="popover-item" data-pop="role">🎭 设置会话角色</button>';
@@ -9774,7 +9766,6 @@ btnChatMore.onclick = () => {
     }
   }
   html += '<div class="popover-sep"></div>'
-    + (!isAStudio ? '<button type="button" class="popover-item" data-pop="open-term">切换原始终端视图</button>' : '')
     + '<button type="button" class="popover-item" data-pop="download-file">下载电脑文件</button>'
     + '<button type="button" class="popover-item" data-pop="settings">外观与偏好设置</button>';
   openPopover(btnChatMore, html);
@@ -10145,6 +10136,22 @@ popoverRoot.onclick = async e => {
   else if (pop === 'copy-short') copyText(shortConvId(store.active.conversationId), '已复制会话编号');
   else if (pop === 'copy-alias' && store.active.alias) copyText('@' + store.active.alias, '已复制会话别名');
   else if (pop === 'btw') openBtwDrawer();
+  else if (pop === 'pin') {
+    const a = store.active;
+    if (!a.rootConversationId && (a.conversationId || a.boundPid > 0)) {
+      const curTab = store.tabs.find(t => (a.conversationId && t.conversation_id === a.conversationId) || (a.boundPid > 0 && t.wt_pid === a.boundPid));
+      const curHist = !curTab && a.conversationId ? store.conversations.find(c => c.conversation_id === a.conversationId) : null;
+      const nextPin = !((curTab && curTab.pinned) || (curHist && curHist.pinned));
+      try {
+        await setPin({ conversationId: a.conversationId, pid: a.boundPid, pinned: nextPin });
+        await refreshConversationsList(false);
+        renderChatHeader();
+        showToast(nextPin ? '已置顶' : '已取消置顶');
+      } catch (err) {
+        showToast('置顶失败：' + err.message);
+      }
+    }
+  }
   else if (pop === 'role') openRoleModalForTarget({ conversationId: store.active.conversationId, pid: store.active.boundPid });
   else if (pop === 'astudio-model') openAStudioModelModal(store.active.conversationId);
   else if (pop === 'share-session') openShareForSession();

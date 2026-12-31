@@ -1802,6 +1802,7 @@ input[type="search"]::-webkit-search-decoration {
   height: 20px;
   border-radius: 999px;
   border: 1px solid currentColor;
+  border-color: color-mix(in srgb, currentColor 38%, transparent);
   background: transparent;
   cursor: pointer;
   flex-shrink: 0;
@@ -5639,6 +5640,11 @@ span.alias-pill:active { transform: none; }
   padding: 0 9px;
   font-size: 11.5px;
 }
+.chat-pills-row .alias-header-btn.alias-pill {
+  height: 20px;
+  padding: 0 8px;
+  font-size: 11px;
+}
 
 /* Soft inline @alias mention highlight inside user & assistant messages */
 .alias-mention {
@@ -6278,8 +6284,10 @@ span.alias-pill:active { transform: none; }
   .role-header-btn.role-pill { height: 20px; padding: 0 6px; font-size: 10.5px; max-width: 110px; }
   .role-pill,
   .conv-pills .role-pill { max-width: 120px; }
-  .alias-header-btn, .alias-header-btn.alias-pill { height: 20px; padding: 0 6px; font-size: 10.5px; max-width: 116px; }
-  .fed-header-pill {
+  .alias-header-btn, .alias-header-btn.alias-pill,
+  .chat-pills-row .alias-header-btn, .chat-pills-row .alias-header-btn.alias-pill { height: 20px; padding: 0 6px; font-size: 10.5px; max-width: 116px; }
+  .fed-header-pill,
+  .chat-pills-row .fed-header-pill {
     height: 20px;
     max-width: 148px;
     padding: 0 6px;
@@ -7676,6 +7684,10 @@ span.alias-pill:active { transform: none; }
   border: 1px solid var(--border-subtle);
   background: var(--bg-card);
   cursor: pointer;
+}
+.fed-audit-item:focus-visible {
+  outline: 2px solid var(--accent-blue-text);
+  outline-offset: 2px;
 }
 .fed-audit-r1, .fed-audit-r2 {
   display: flex;
