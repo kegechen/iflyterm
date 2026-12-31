@@ -312,7 +312,7 @@ export const FED_PRIV_RULE_META = {
   PRIV_PEM_PRIVATE_KEY: {
     label: 'PEM 私钥块',
     title: '出站拦截 · 检测到私钥块（PRIV_PEM_PRIVATE_KEY）',
-    detail: '正文包含 PEM 私钥结构，已阻止跨机发送（未回显原文）。请删除密钥片段后重试。'
+    detail: '正文包含 PEM 私钥结构，已阻止外发（未回显原文）。请删除密钥片段后重试。'
   },
   PRIV_IFLYTERM_SECRET: {
     label: 'iFlyTerm 内部凭证',
@@ -327,32 +327,42 @@ export const FED_PRIV_RULE_META = {
   PRIV_API_KEY: {
     label: 'API Key / 令牌',
     title: '出站拦截 · 检测到多处 API Key（PRIV_API_KEY）',
-    detail: '单条消息命中超过 3 处 API Key / 访问令牌，已触发强拦截保护。请清理后重试。'
+    detail: '单条消息命中超过 3 处 API Key / 访问令牌，已阻止外发。请清理后重试。'
+  },
+  PRIV_AUTH_TOKEN: {
+    label: '认证 Token / 含密连接串',
+    title: '出站拦截 · 检测到认证 Token 或含密 URL（PRIV_AUTH_TOKEN）',
+    detail: '正文包含 Bearer/Basic 认证令牌或带密码的连接串，已阻止外发。请脱敏后重试。'
+  },
+  PRIV_SECRET_ASSIGN: {
+    label: '敏感密钥赋值',
+    title: '出站拦截 · 检测到敏感密钥赋值（PRIV_SECRET_ASSIGN）',
+    detail: '正文包含疑似 password / secret / token 明文赋值，已阻止外发。请替换为占位符后重试。'
   },
   PRIV_RUNTIME_ENV: {
     label: '环境变量密钥',
-    title: '已脱敏 · 运行时环境变量密钥（PRIV_RUNTIME_ENV）',
-    detail: '检测到当前宿主敏感环境变量值，已自动替换为脱敏占位符。'
+    title: '出站拦截 · 检测到宿主机运行时环境变量密钥（PRIV_RUNTIME_ENV）',
+    detail: '检测到当前宿主敏感环境变量值，已阻止外发。请移除敏感值后重试。'
   },
   PRIV_HIGH_ENTROPY: {
     label: '高熵疑似密钥',
-    title: '已脱敏 · 高熵疑似密钥串（PRIV_HIGH_ENTROPY）',
-    detail: '检测到疑似密钥的高熵字符串，已自动脱敏保护。'
+    title: '出站拦截 · 检测到高熵疑似密钥串（PRIV_HIGH_ENTROPY）',
+    detail: '检测到疑似密钥的高熵随机字符串，已阻止外发。请确认并替换为占位符后重试。'
   },
   PRIV_SENSITIVE_PATH: {
     label: '系统敏感凭证路径',
-    title: '已脱敏 · 系统敏感路径（PRIV_SENSITIVE_PATH）',
-    detail: '检测到 .ssh / .env / 凭证文件路径，已自动脱敏。'
+    title: '出站拦截 · 检测到系统敏感凭证路径（PRIV_SENSITIVE_PATH）',
+    detail: '检测到 .ssh / .env / 凭证文件等受保护路径，已阻止外发。请改用工作区相对路径后重试。'
   },
   PRIV_HOST_PATH: {
     label: '工作区外绝对路径',
-    title: '已脱敏 · 宿主绝对路径（PRIV_HOST_PATH）',
-    detail: '检测到工作区之外的宿主路径或用户名，已自动脱敏。'
+    title: '出站拦截 · 检测到受限宿主绝对路径（PRIV_HOST_PATH）',
+    detail: '检测到工作区之外的宿主路径或用户名，已阻止外发。请改为工作区相对路径后重试。'
   },
   PRIV_PRIVATE_NET: {
     label: '内网 IP / 私有域名',
-    title: '已脱敏 · 内网地址（PRIV_PRIVATE_NET）',
-    detail: '检测到局域网 / Tailscale / 内网域名，已自动脱敏。'
+    title: '出站拦截 · 检测到受限内网地址（PRIV_PRIVATE_NET）',
+    detail: '检测到局域网 / Tailscale / 私有内网地址，已阻止外发。请移除具体内网地址后重试。'
   },
   PAYLOAD_TOO_LARGE: {
     label: '正文超 64 KiB',
@@ -864,7 +874,7 @@ export function openFedHubModal({
       const redInfo = formatFedRedactionsCompact(ent.redactions);
       const isExp = expandedAuditIdx.has(idx);
       const rules = Array.isArray(ent.rule_ids) ? ent.rule_ids : [];
-      return '<div class="fed-audit-item' + (isExp ? ' expanded' : '') + '" data-audit-idx="' + idx + '">'
+      return '<div class="fed-audit-item' + (isExp ? ' expanded' : '') + '" data-audit-idx="' + idx + '" tabindex="0" role="button" aria-expanded="' + (isExp ? 'true' : 'false') + '">'
         + '<div class="fed-audit-r1">'
         + '<span class="fed-audit-left">'
         + '<span class="fed-mini-tag muted">' + dirLabel + '</span>'
@@ -885,7 +895,7 @@ export function openFedHubModal({
         + (redInfo.total > 0 ? '<span class="fed-mini-tag green">' + escapeHtml(redInfo.text) + '</span>' : '')
         + '</div>'
         + (ent.sanitized_preview ? '<div class="fed-audit-preview">' + escapeHtml(ent.sanitized_preview) + '</div>' : '')
-        + (isExp && ent.payload_sha256_prefix ? '<div class="fed-audit-hash mono">sha256: ' + escapeHtml(ent.payload_sha256_prefix) + '</div>' : '')
+        + (ent.payload_sha256_prefix ? '<div class="fed-audit-hash mono">sha256: ' + escapeHtml(ent.payload_sha256_prefix) + '</div>' : '')
         + '</div>';
     }).join('') + '</div>';
 
@@ -931,7 +941,8 @@ export function openFedHubModal({
     if (renameInput) {
       renameInput.focus();
       renameInput.select();
-      renameInput.oninput = () => {
+      let renameComposing = false;
+      const syncRenameValidation = () => {
         renameInputVal = renameInput.value;
         const vr = validateFedHostHandle(renameInputVal, store.fed.hosts, renamingHost);
         renameError = vr.ok ? '' : vr.error;
@@ -942,6 +953,15 @@ export function openFedHubModal({
           errEl.classList.toggle('hidden', !renameError);
         }
         if (saveBtn) saveBtn.disabled = !vr.ok;
+      };
+      renameInput.addEventListener('compositionstart', () => { renameComposing = true; });
+      renameInput.addEventListener('compositionend', () => {
+        renameComposing = false;
+        syncRenameValidation();
+      });
+      renameInput.oninput = e => {
+        if (renameComposing || (e && e.isComposing)) return;
+        syncRenameValidation();
       };
       const saveBtn = mount.querySelector('#btnFedRenameSave');
       const commitRename = async () => {
@@ -1081,11 +1101,21 @@ export function openFedHubModal({
     });
 
     mount.querySelectorAll('[data-audit-idx]').forEach(row => {
-      row.onclick = () => {
+      const toggleRow = () => {
         const idx = Number(row.dataset.auditIdx);
         if (expandedAuditIdx.has(idx)) expandedAuditIdx.delete(idx);
         else expandedAuditIdx.add(idx);
-        row.classList.toggle('expanded', expandedAuditIdx.has(idx));
+        const nowExp = expandedAuditIdx.has(idx);
+        row.classList.toggle('expanded', nowExp);
+        row.setAttribute('aria-expanded', nowExp ? 'true' : 'false');
+      };
+      row.onclick = toggleRow;
+      row.onkeydown = e => {
+        if (e.isComposing || e.keyCode === 229) return;
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          toggleRow();
+        }
       };
     });
   }
@@ -1571,8 +1601,23 @@ export async function triggerFedForceTakeover({ wtPid, openConfirmDialog, showTo
     if (onDone) await onDone();
   } catch (err) {
     const card = buildFedErrorRecoveryCard(err);
-    if (card.code === 'ui_nonce_expired' && store && store.fed) {
-      store.fed.inlineAlert = card;
+    if (card.code === 'ui_nonce_expired') {
+      if (store && store.fed) {
+        store.fed.inlineAlert = card;
+      }
+      if (typeof openConfirmDialog === 'function') {
+        const reloadNow = await openConfirmDialog({
+          title: '安全会话已过期',
+          message: '当前页面的安全凭证（UI Nonce）已过期或服务端已重启，刷新页面即可恢复强制接管操作。',
+          confirmText: '立即刷新页面',
+          cancelText: '稍后',
+          danger: false
+        });
+        if (reloadNow && typeof window !== 'undefined' && window.location) {
+          window.location.reload();
+        }
+        return;
+      }
     }
     showToast(card.title + '：' + card.detail);
   }

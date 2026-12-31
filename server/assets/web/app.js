@@ -132,6 +132,7 @@ import {
   SELECTION_NOISE_SELECTOR,
   extractSelectionMarkdown,
   shortConvId,
+  middleTruncatePath,
   formatFileSize,
   formatShortClock,
   sanitizeQuoteExcerpt,
@@ -457,26 +458,17 @@ const chatFooterEl = $('chatFooter');
 const chatTitleWrap = $('chatTitleWrap');
 const chatProviderIconEl = $('chatProviderIcon');
 const chatTitleEl = $('chatTitle');
+const chatPinIconEl = $('chatPinIcon');
 const chatSubtitleEl = $('chatSubtitle');
+const chatSubtitleLeftEl = $('chatSubtitleLeft');
+const chatCtxBadgeEl = $('chatCtxBadge');
+const btnChatDismissState = $('btnChatDismissState');
+const chatPillsRowEl = $('chatPillsRow');
 const btnChatRoleBadge = $('btnChatRoleBadge');
 const btnChatFedBadge = $('btnChatFedBadge');
 const fedTurnBanner = $('fedTurnBanner');
 const fedAlertSlot = $('fedAlertSlot');
-let btnChatAliasBadge = $('btnChatAliasBadge');
-let chatHeaderShortCode = $('chatHeaderShortCode');
-if (!btnChatAliasBadge && chatTitleEl && chatTitleEl.parentElement) {
-  btnChatAliasBadge = document.createElement('button');
-  btnChatAliasBadge.type = 'button';
-  btnChatAliasBadge.id = 'btnChatAliasBadge';
-  btnChatAliasBadge.className = 'alias-header-btn hidden';
-  btnChatAliasBadge.title = '设置会话名称与别名';
-  chatHeaderShortCode = document.createElement('span');
-  chatHeaderShortCode.id = 'chatHeaderShortCode';
-  chatHeaderShortCode.className = 'header-short-code hidden';
-  const insertAnchor = btnChatRoleBadge || chatTitleEl.nextSibling;
-  chatTitleEl.parentElement.insertBefore(btnChatAliasBadge, insertAnchor);
-  chatTitleEl.parentElement.insertBefore(chatHeaderShortCode, insertAnchor);
-}
+const btnChatAliasBadge = $('btnChatAliasBadge');
 if (globalSearchInput) {
   globalSearchInput.placeholder = '搜索标题、别名或 #短码…';
 }
@@ -839,6 +831,8 @@ function leavePureTerminalToWelcome() {
   a.fedExposure = null;
   a.activeFedTurn = null;
   a.fedStateLoaded = false;
+  store.fed.inlineAlert = null;
+  renderFedInlineSlot();
   cancelOptimisticReconcile();
   retryingOptIds.clear();
   a.initialized = false;
@@ -910,6 +904,8 @@ function openPureTerminal(pid, tabHint = null) {
   a.fedExposure = null;
   a.activeFedTurn = null;
   a.fedStateLoaded = false;
+  store.fed.inlineAlert = null;
+  renderFedInlineSlot();
   cancelOptimisticReconcile();
   retryingOptIds.clear();
   a.initialized = false;
@@ -1002,7 +998,7 @@ function toggleSidebarCollapsed() {
   clampPanelWidths();
 }
 
-const RESIZER_MIN_SIDEBAR = 240;
+const RESIZER_MIN_SIDEBAR = 268;
 const RESIZER_MAX_SIDEBAR = 480;
 const RESIZER_MIN_WORKBENCH = 320;
 const RESIZER_MAX_WORKBENCH = 820;
@@ -1061,6 +1057,7 @@ function clampPanelWidths({ preferredSidebar = null, preferredWorkbench = null }
     rootStyle.setProperty('--sidebar-w', Math.round(sw) + 'px');
     rootStyle.setProperty('--workbench-w', Math.round(ww) + 'px');
   }
+  renderSidebarFedPill();
 }
 
 function initResizers() {
@@ -1585,15 +1582,23 @@ function renderChatHeader() {
       chatProviderIconEl.innerHTML = '';
     }
     chatTitleEl.textContent = '选择一个会话开始对话';
-    chatSubtitleEl.textContent = '默认静态排序 · 支持跨端草稿与实时同步';
-    chatSubtitleEl.className = 'chat-subtitle';
+    if (chatPinIconEl) chatPinIconEl.classList.add('hidden');
+    if (chatSubtitleLeftEl) {
+      chatSubtitleLeftEl.innerHTML = '<span class="chat-subtitle-meta">默认静态排序 · 支持跨端草稿与实时同步</span>';
+    } else if (chatSubtitleEl) {
+      chatSubtitleEl.textContent = '默认静态排序 · 支持跨端草稿与实时同步';
+    }
+    if (chatCtxBadgeEl) {
+      chatCtxBadgeEl.className = 'chat-ctx-badge hidden';
+      chatCtxBadgeEl.textContent = '';
+    }
+    if (btnChatDismissState) btnChatDismissState.classList.add('hidden');
+    if (chatSubtitleEl) chatSubtitleEl.className = 'chat-subtitle';
+    if (chatPillsRowEl) chatPillsRowEl.classList.add('hidden');
     if (btnChatAliasBadge) {
       btnChatAliasBadge.className = 'alias-header-btn hidden';
       btnChatAliasBadge.textContent = '';
-    }
-    if (chatHeaderShortCode) {
-      chatHeaderShortCode.classList.add('hidden');
-      chatHeaderShortCode.textContent = '';
+      btnChatAliasBadge.dataset.shortOnly = '';
     }
     if (btnChatRoleBadge) {
       btnChatRoleBadge.className = 'role-header-btn hidden';
@@ -1634,83 +1639,94 @@ function renderChatHeader() {
     }
   }
   chatTitleEl.textContent = cleanDisplayTitle(a.title) || shortConvId(a.conversationId) || '新对话';
-  const subHtmlParts = [];
+  if (chatPinIconEl) {
+    const isPinned = !!((tab && tab.pinned) || (hist && hist.pinned));
+    chatPinIconEl.classList.toggle('hidden', !isPinned || !!a.rootConversationId);
+  }
+
+  // Resolve active tasks / timers first for conditional dedup (Redline #1)
+  const activeTasks = a.activeTasksLoaded
+    ? (Array.isArray(a.activeTasks) ? a.activeTasks : [])
+    : (tab && Array.isArray(tab.active_tasks) ? tab.active_tasks : []);
+  const activeTimers = a.activeTimersLoaded
+    ? (Array.isArray(a.activeTimers) ? a.activeTimers : [])
+    : (tab && Array.isArray(tab.active_timers) ? tab.active_timers : []);
+
+  let canDismissActive = false;
+  let statePillHtml = '';
+  const metaTextParts = [];
+  const metaTitleParts = [];
   if (a.wsStatus === 'closed' || a.wsStatus === 'error') {
-    subHtmlParts.push(escapeHtml('连接重连中...'));
+    statePillHtml = '<span class="status-badge header-state-pill needs_review"><span class="badge-dot" aria-hidden="true"></span><span>连接重连中</span></span>';
   } else if (a.rootConversationId) {
-    subHtmlParts.push(escapeHtml('子会话 · 只读'));
+    statePillHtml = '<span class="status-badge header-state-pill history"><span>子会话 · 只读</span></span>';
   } else if (a.boundPid <= 0) {
-    subHtmlParts.push(escapeHtml('历史只读'));
+    statePillHtml = '<span class="status-badge header-state-pill history"><span>历史只读</span></span>';
   } else {
     const badge = runStateBadge(a.runState, true, false);
     const reason = String(a.stateReason || '').trim();
-    const stateText = reason ? (badge.label + ' · ' + reason) : badge.label;
-    const canDismiss = a.runState === 'needs_review' && !a.pendingAuthPrompt && !isHardBlockStateReason(reason);
-    let pillHtml = '<span class="header-run-indicator">'
-      + '<span class="status-badge header-state-pill ' + badge.cls + '">'
+    const suppressTimerReason = activeTimers.length > 0 && /定时等待/.test(reason);
+    const suppressTaskReason = activeTasks.length > 0 && /后台任务/.test(reason);
+    const effReason = (suppressTimerReason || suppressTaskReason) ? '' : reason;
+    const stateText = effReason ? (badge.label + ' · ' + effReason) : badge.label;
+    canDismissActive = a.runState === 'needs_review' && !a.pendingAuthPrompt && !isHardBlockStateReason(reason);
+    statePillHtml = '<span class="status-badge header-state-pill ' + badge.cls + '" title="' + escapeHtml(reason ? (badge.label + ' · ' + reason) : badge.label) + '">'
       + '<span class="badge-dot" aria-hidden="true"></span>'
       + '<span>' + escapeHtml(stateText) + '</span></span>';
-    if (canDismiss) {
-      pillHtml += '<button type="button" class="header-dismiss-btn" data-act="dismiss-active-state" title="已确认或无需处理，标记为空闲">标为空闲</button>';
-    }
-    pillHtml += '</span>';
-    subHtmlParts.push(pillHtml);
   }
-  if (a.context && a.context.context_limit > 0) {
-    const rawPct = Number(a.context.context_percent || 0);
-    const pct = Number.isFinite(rawPct) ? Math.min(100, Math.max(0, Math.round(rawPct))) : 0;
-    const lvl = contextUsageLevel(rawPct);
-    const ctxTip = (a.context.context_used || 0).toLocaleString() + ' / ' + (a.context.context_limit || 0).toLocaleString() + ' tokens';
-    subHtmlParts.push('<span class="ctx-badge ctx-' + lvl + '" title="' + escapeHtml(ctxTip) + '">Ctx ' + pct + '%</span>');
+  if (a.runningSubagentsCount > 0) {
+    const sTxt = a.runningSubagentsCount + ' 个子Agent';
+    metaTextParts.push(sTxt);
+    metaTitleParts.push(sTxt);
   }
-  if (a.runningSubagentsCount > 0) subHtmlParts.push(escapeHtml(a.runningSubagentsCount + ' 个子Agent'));
-  if (a.runningTasksCount > 0) subHtmlParts.push(escapeHtml(a.runningTasksCount + ' 个后台任务'));
-  if (a.cwd) subHtmlParts.push(escapeHtml(a.cwd));
+  if (a.runningTasksCount > 0 && activeTasks.length === 0) {
+    const tTxt = a.runningTasksCount + ' 个后台任务';
+    metaTextParts.push(tTxt);
+    metaTitleParts.push(tTxt);
+  }
+  if (a.cwd) {
+    metaTextParts.push(middleTruncatePath(a.cwd, 38));
+    metaTitleParts.push(a.cwd);
+  }
 
-  chatSubtitleEl.innerHTML = subHtmlParts.join(' · ');
-  chatSubtitleEl.className = 'chat-subtitle'
-    + (a.wsStatus === 'closed' || a.wsStatus === 'error' ? ' warn'
-      : (a.runState === 'error' ? ' error'
-        : (a.runState === 'needs_review' ? ' review'
-          : (a.runState === 'waiting' ? ' waiting'
-            : (a.runState === 'running' ? ' running' : '')))));
+  const metaSpanHtml = metaTextParts.length > 0
+    ? '<span class="chat-subtitle-meta" title="' + escapeHtml(metaTitleParts.join(' · ')) + '">' + escapeHtml(metaTextParts.join(' · ')) + '</span>'
+    : '';
+  if (chatSubtitleLeftEl) {
+    chatSubtitleLeftEl.innerHTML = statePillHtml + metaSpanHtml;
+  } else if (chatSubtitleEl) {
+    chatSubtitleEl.innerHTML = statePillHtml + metaSpanHtml;
+  }
 
-  // Alias, Role, Team, active task & active timer chips
-  if (btnChatAliasBadge) {
-    if (a.rootConversationId) {
-      btnChatAliasBadge.className = 'alias-header-btn hidden';
-      btnChatAliasBadge.textContent = '';
-      if (chatHeaderShortCode) {
-        chatHeaderShortCode.classList.add('hidden');
-        chatHeaderShortCode.textContent = '';
-      }
+  if (chatCtxBadgeEl) {
+    if (a.context && a.context.context_limit > 0) {
+      const rawPct = Number(a.context.context_percent || 0);
+      const pct = Number.isFinite(rawPct) ? Math.min(100, Math.max(0, Math.round(rawPct))) : 0;
+      const lvl = contextUsageLevel(rawPct);
+      const ctxTip = (a.context.context_used || 0).toLocaleString() + ' / ' + (a.context.context_limit || 0).toLocaleString() + ' tokens · 点击查看上下文监控';
+      chatCtxBadgeEl.className = 'chat-ctx-badge ctx-' + lvl;
+      chatCtxBadgeEl.textContent = 'Ctx ' + pct + '%';
+      chatCtxBadgeEl.title = ctxTip;
     } else {
-      const curAlias = String(a.alias || (tab && tab.alias) || (hist && hist.alias) || '').trim();
-      const short = shortConvId(a.conversationId);
-      if (curAlias) {
-        btnChatAliasBadge.className = 'alias-header-btn alias-pill';
-        btnChatAliasBadge.innerHTML = '<span class="alias-pill-text">' + escapeHtml('@' + curAlias) + '</span>';
-        btnChatAliasBadge.title = '会话别名 @' + curAlias + ' · 点击修改名称与别名';
-        if (chatHeaderShortCode) {
-          if (short) {
-            chatHeaderShortCode.textContent = short;
-            chatHeaderShortCode.classList.remove('hidden');
-          } else {
-            chatHeaderShortCode.textContent = '';
-            chatHeaderShortCode.classList.add('hidden');
-          }
-        }
-      } else {
-        btnChatAliasBadge.className = 'alias-header-btn empty';
-        btnChatAliasBadge.textContent = '+ 别名';
-        btnChatAliasBadge.title = '为当前会话设置 @别名 与名称';
-        if (chatHeaderShortCode) {
-          chatHeaderShortCode.textContent = '';
-          chatHeaderShortCode.classList.add('hidden');
-        }
-      }
+      chatCtxBadgeEl.className = 'chat-ctx-badge hidden';
+      chatCtxBadgeEl.textContent = '';
     }
   }
+  if (btnChatDismissState) {
+    btnChatDismissState.classList.toggle('hidden', !canDismissActive);
+  }
+
+  if (chatSubtitleEl) {
+    chatSubtitleEl.className = 'chat-subtitle'
+      + (a.wsStatus === 'closed' || a.wsStatus === 'error' ? ' warn'
+        : (a.runState === 'error' ? ' error'
+          : (a.runState === 'needs_review' ? ' review'
+            : (a.runState === 'waiting' ? ' waiting'
+              : (a.runState === 'running' ? ' running' : '')))));
+  }
+
+  // Row 3 pills: Role -> @Alias|#Short -> Fed -> Timer -> Task -> Team (no empty "+ 别名" / "+ 角色" placeholders)
+  let anyPillVisible = false;
   if (btnChatRoleBadge) {
     if (a.rootConversationId) {
       btnChatRoleBadge.className = 'role-header-btn hidden';
@@ -1723,17 +1739,48 @@ function renderChatHeader() {
         btnChatRoleBadge.className = 'role-header-btn role-pill role-color-' + col;
         btnChatRoleBadge.innerHTML = renderRolePillInnerHtml(curRole);
         btnChatRoleBadge.title = buildRoleTooltip(curRole, { interactive: true });
+        anyPillVisible = true;
       } else {
-        btnChatRoleBadge.className = 'role-header-btn empty';
-        btnChatRoleBadge.textContent = '+ 角色';
-        btnChatRoleBadge.title = '为当前会话设置角色与约束';
+        btnChatRoleBadge.className = 'role-header-btn hidden';
+        btnChatRoleBadge.innerHTML = '';
       }
     }
   }
+
+  if (btnChatAliasBadge) {
+    if (a.rootConversationId) {
+      btnChatAliasBadge.className = 'alias-header-btn hidden';
+      btnChatAliasBadge.innerHTML = '';
+      btnChatAliasBadge.dataset.shortOnly = '';
+    } else {
+      const curAlias = String(a.alias || (tab && tab.alias) || (hist && hist.alias) || '').trim();
+      const short = shortConvId(a.conversationId);
+      if (curAlias) {
+        btnChatAliasBadge.className = 'alias-header-btn alias-pill';
+        btnChatAliasBadge.dataset.shortOnly = '';
+        btnChatAliasBadge.innerHTML = '<span class="alias-pill-text">' + escapeHtml('@' + curAlias) + '</span>'
+          + (short ? '<span class="alias-pill-code">' + escapeHtml(short) + '</span>' : '');
+        btnChatAliasBadge.title = '会话别名 @' + curAlias + (short ? (' (' + short + ')') : '') + ' · 点击修改名称与别名';
+        anyPillVisible = true;
+      } else if (short) {
+        btnChatAliasBadge.className = 'alias-header-btn short-only';
+        btnChatAliasBadge.dataset.shortOnly = short;
+        btnChatAliasBadge.textContent = short;
+        btnChatAliasBadge.title = '点击复制会话短码 ' + short;
+        anyPillVisible = true;
+      } else {
+        btnChatAliasBadge.className = 'alias-header-btn hidden';
+        btnChatAliasBadge.innerHTML = '';
+        btnChatAliasBadge.dataset.shortOnly = '';
+      }
+    }
+  }
+
   renderFedHeaderAndBanner(tab);
-  const activeTasks = a.activeTasksLoaded
-    ? (Array.isArray(a.activeTasks) ? a.activeTasks : [])
-    : (tab && Array.isArray(tab.active_tasks) ? tab.active_tasks : []);
+  if (btnChatFedBadge && !btnChatFedBadge.classList.contains('hidden')) {
+    anyPillVisible = true;
+  }
+
   if (activeTasks.length > 0) {
     const primaryTask = activeTasks[0];
     const tMeta = taskKindBadgeMeta(primaryTask);
@@ -1748,14 +1795,12 @@ function renderChatHeader() {
       + (cntSuffix ? '<span>' + escapeHtml(cntSuffix) + '</span>' : '')
       + '<span aria-hidden="true">▾</span>';
     btnChatTaskBadge.classList.remove('hidden');
+    anyPillVisible = true;
   } else {
     btnChatTaskBadge.classList.add('hidden');
     btnChatTaskBadge.innerHTML = '';
     maybeCloseStaleTaskPopover(a.conversationId, a.boundPid, []);
   }
-  const activeTimers = a.activeTimersLoaded
-    ? (Array.isArray(a.activeTimers) ? a.activeTimers : [])
-    : (tab && Array.isArray(tab.active_timers) ? tab.active_timers : []);
   if (activeTimers.length > 0) {
     const primary = activeTimers[0];
     const cdText = formatTimerCountdown(primary);
@@ -1766,6 +1811,7 @@ function renderChatHeader() {
       + (cntSuffix ? '<span>' + escapeHtml(cntSuffix) + '</span>' : '')
       + '<span aria-hidden="true">▾</span>';
     btnChatTimerBadge.classList.remove('hidden');
+    anyPillVisible = true;
   } else {
     btnChatTimerBadge.classList.add('hidden');
     btnChatTimerBadge.innerHTML = '';
@@ -1794,8 +1840,13 @@ function renderChatHeader() {
     btnChatTeamBadge.style.color = vars.color;
     btnChatTeamBadge.style.background = vars.bg;
     btnChatTeamBadge.classList.remove('hidden');
+    anyPillVisible = true;
   } else {
     btnChatTeamBadge.classList.add('hidden');
+  }
+
+  if (chatPillsRowEl) {
+    chatPillsRowEl.classList.toggle('hidden', !anyPillVisible);
   }
 
   // Hide raw terminal entry on AStudio virtual-PID sessions (no local PTY)
@@ -3368,6 +3419,8 @@ async function openConversation({
   a.fedExposure = null;
   a.activeFedTurn = null;
   a.fedStateLoaded = false;
+  store.fed.inlineAlert = null;
+  renderFedInlineSlot();
   cancelOptimisticReconcile();
   retryingOptIds.clear();
   a.initialized = false;
@@ -4473,6 +4526,7 @@ function cancelFedStage2Suggest() {
 function closeSuggest() {
   cancelFedStage2Suggest();
   suggestState.open = false;
+  suggestState.atTab = 'session';
   suggestState.items = [];
   suggestTray.classList.add('hidden');
   suggestTray.innerHTML = '';
@@ -5454,10 +5508,20 @@ function openConvCardMenu(card, anchorOrPoint) {
   const isTermOnly = kind === 'other';
   const isAStudio = String(cid).toLowerCase().startsWith('astudio:');
   const isPromotedAStudio = isAStudio && store.astudioPromoted.has(cid);
+  const tab = !isHistory ? (store.tabs.find(t => (cid && t.conversation_id === cid) || (pid > 0 && Number(t.wt_pid || 0) === pid)) || null) : null;
+  const hist = isHistory && cid ? (store.conversations.find(c => c.conversation_id === cid) || null) : null;
+  const cardAlias = String((tab && tab.alias) || (hist && hist.alias) || '').trim();
+  const cardShort = shortConvId(cid);
+  const stateReason = String((tab && tab.state_reason) || '').trim();
+  const stateSeq = Number((tab && tab.state_seq) || card.dataset.stateSeq || 0);
+  const canDismiss = !isHistory && tab && tab.run_state === 'needs_review' && !isHardBlockStateReason(stateReason);
 
   let html = '<button type="button" class="popover-item" data-card-pop="pin">'
     + '<span>' + (pinned ? '📍 取消置顶' : '📌 置顶对话') + '</span></button>';
-  if (isAStudio) {
+  if (canDismiss) {
+    html += '<button type="button" class="popover-item" data-card-pop="dismiss-state"><span>✓ 标为空闲</span></button>';
+  }
+  if (isAStudio && !pinned) {
     html += '<button type="button" class="popover-item" data-card-pop="' + (isPromotedAStudio ? 'astudio-demote' : 'astudio-promote') + '">'
       + '<span>' + (isPromotedAStudio ? '📁 收回到 AStudio 历史' : '↗ 移出到主列表') + '</span></button>';
   }
@@ -5467,6 +5531,11 @@ function openConvCardMenu(card, anchorOrPoint) {
     if (!isHistory) {
       html += '<button type="button" class="popover-item" data-card-pop="fed-expose"><span>跨机接入设置</span></button>';
     }
+    if (cardAlias) {
+      html += '<button type="button" class="popover-item" data-card-pop="copy-alias"><span>复制别名 ' + escapeHtml('@' + cardAlias) + '</span></button>';
+    } else if (cardShort) {
+      html += '<button type="button" class="popover-item" data-card-pop="copy-short"><span>复制短码 ' + escapeHtml(cardShort) + '</span></button>';
+    }
     if (isAStudio) {
       html += '<button type="button" class="popover-item" data-card-pop="astudio-model"><span>🤖 切换 AStudio 模型 / 权限</span></button>';
     }
@@ -5474,7 +5543,6 @@ function openConvCardMenu(card, anchorOrPoint) {
       + '<button type="button" class="popover-item" data-card-pop="new-tab"><span>↗ 在新标签页打开</span></button>';
   }
   if (!isHistory && pid > 0 && !isAStudio) {
-    const tab = store.tabs.find(t => Number(t.wt_pid || 0) === pid) || null;
     const isWinHost = String((store.host && store.host.os) || '').toLowerCase() === 'windows';
     if (isWinHost) {
       const label = (tab && tab.headless) ? '🖥 在电脑终端显示（后台）' : '🖥 在电脑终端显示';
@@ -5487,12 +5555,12 @@ function openConvCardMenu(card, anchorOrPoint) {
       + '<button type="button" class="popover-item" data-card-pop="hide-hist"><span>✓ 标记完成并收起</span></button>';
   }
   openPopover(anchorOrPoint, html);
-  activeCardMenuTarget = { cid, pid, kind, pinned };
+  activeCardMenuTarget = { cid, pid, kind, pinned, alias: cardAlias, short: cardShort, stateSeq };
 }
 
 async function runConvCardAction(act, ctx) {
   if (!act || !ctx) return;
-  const { cid, pid, pinned } = ctx;
+  const { cid, pid, pinned, alias, short, stateSeq } = ctx;
   if (act === 'pin') {
     const nextPin = !pinned;
     try {
@@ -5500,6 +5568,12 @@ async function runConvCardAction(act, ctx) {
       await refreshConversationsList(false);
       showToast(nextPin ? '已置顶' : '已取消置顶');
     } catch (err) { showToast('置顶失败：' + err.message); }
+  } else if (act === 'dismiss-state') {
+    await handleDismissState({ conversationId: cid, wtPid: pid, seq: stateSeq || 0 });
+  } else if (act === 'copy-alias' && alias) {
+    copyText('@' + alias, '已复制会话别名 @' + alias);
+  } else if (act === 'copy-short' && short) {
+    copyText(short, '已复制会话短码 ' + short);
   } else if (act === 'astudio-promote' && cid) {
     store.astudioPromoted.add(cid);
     persistAStudioPromoted(store);
@@ -7317,6 +7391,7 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
     hasExtraHint,
     hasCustomPromptHint,
     loadingDetail: hasExistingRole && (hasExtraHint || hasCustomPromptHint || initRoleId === 'custom'),
+    loadDetailError: '',
     dirtyFields: new Set(),
     saving: false
   };
@@ -7337,6 +7412,10 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
 
   const subtitleLabel = title ? ('设置会话角色 · ' + title) : '设置会话角色';
   const bodyHtml = ''
+    + '<div class="role-load-err-bar hidden" id="roleLoadErrBar">'
+    + '<span id="roleLoadErrText">加载当前角色详情失败，为避免覆盖原约束请先重试</span>'
+    + '<button type="button" class="btn-secondary" id="btnRetryRoleDetail" style="height:26px;padding:0 10px;font-size:12px">重试</button>'
+    + '</div>'
     + '<div class="role-modal-top">'
     + '<div class="role-modal-preview-wrap">'
     + '<span class="role-modal-preview-label">徽标预览</span>'
@@ -7491,9 +7570,15 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
           : '研发工程师默认允许正常编辑仓库代码，不启用写代码硬拦截';
 
         btnClearRole.classList.toggle('hidden', !state.hasExistingRole);
-        btnSave.disabled = state.saving || state.loadingDetail;
+        const errBarEl = $('roleLoadErrBar');
+        const errTxtEl = $('roleLoadErrText');
+        if (errBarEl) {
+          errBarEl.classList.toggle('hidden', !state.loadDetailError);
+          if (errTxtEl && state.loadDetailError) errTxtEl.textContent = state.loadDetailError;
+        }
+        btnSave.disabled = state.saving || state.loadingDetail || Boolean(state.loadDetailError);
         if (!state.saving) {
-          btnSave.textContent = state.loadingDetail ? '加载中...' : '保存生效';
+          btnSave.textContent = state.loadingDetail ? '加载中...' : (state.loadDetailError ? '请先重试加载' : '保存生效');
         }
 
         const previewRole = {
@@ -7510,7 +7595,7 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
 
       const setSaving = busy => {
         state.saving = busy;
-        btnSave.disabled = busy || state.loadingDetail;
+        btnSave.disabled = busy || state.loadingDetail || Boolean(state.loadDetailError);
         btnCancel.disabled = busy;
         btnClearRole.disabled = busy;
       };
@@ -7624,7 +7709,7 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
       };
 
       const submitSave = async () => {
-        if (state.saving || state.loadingDetail) return;
+        if (state.saving || state.loadingDetail || state.loadDetailError) return;
         const curPreset = findPreset(state.roleId) || defaultPreset;
         const badge = state.badge.trim();
         if (!badge) {
@@ -7715,54 +7800,70 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
       syncUi();
 
       // Fetch authoritative full role details (prompt / extra_constraints / enforcement) in background.
-      fetchSessionRole({ conversationId, pid }).then(resp => {
-        if (!isSameModalOpen()) return;
-        const full = resp && resp.role;
-        state.hasExistingRole = !!(full && roleBadgeText(full));
-        if (full) {
-          const matchedPreset = findPreset(full.role_id);
-          const resolvedRoleId = matchedPreset ? matchedPreset.role_id : (full.role_id || 'custom');
-          const resolvedPrompt = truncateRunes(
-            (typeof full.prompt === 'string' && full.prompt.trim())
-              ? full.prompt
-              : ((matchedPreset && matchedPreset.prompt) || ''),
-            1200
-          );
-          if (resolvedRoleId === 'custom') {
-            if (!customPromptDraft) customPromptDraft = resolvedPrompt;
-          } else if (resolvedPrompt && resolvedPrompt.trim() !== String((matchedPreset && matchedPreset.prompt) || '').trim()) {
-            if (!savedPresetPrompts.has(resolvedRoleId)) {
-              savedPresetPrompts.set(resolvedRoleId, resolvedPrompt);
+      const fetchRoleDetail = () => {
+        state.loadingDetail = true;
+        state.loadDetailError = '';
+        syncUi();
+        fetchSessionRole({ conversationId, pid }).then(resp => {
+          if (!isSameModalOpen()) return;
+          const full = resp && resp.role;
+          state.hasExistingRole = !!(full && roleBadgeText(full));
+          if (full) {
+            const matchedPreset = findPreset(full.role_id);
+            const resolvedRoleId = matchedPreset ? matchedPreset.role_id : (full.role_id || 'custom');
+            const resolvedPrompt = truncateRunes(
+              (typeof full.prompt === 'string' && full.prompt.trim())
+                ? full.prompt
+                : ((matchedPreset && matchedPreset.prompt) || ''),
+              1200
+            );
+            if (resolvedRoleId === 'custom') {
+              if (!customPromptDraft) customPromptDraft = resolvedPrompt;
+            } else if (resolvedPrompt && resolvedPrompt.trim() !== String((matchedPreset && matchedPreset.prompt) || '').trim()) {
+              if (!savedPresetPrompts.has(resolvedRoleId)) {
+                savedPresetPrompts.set(resolvedRoleId, resolvedPrompt);
+              }
+            }
+            if (!state.dirtyFields.has('roleId')) {
+              state.roleId = resolvedRoleId;
+            }
+            if (!state.dirtyFields.has('name')) {
+              state.name = full.name || (matchedPreset && matchedPreset.name) || full.badge || '';
+            }
+            if (!state.dirtyFields.has('badge')) {
+              state.badge = truncateRunes(full.badge || (matchedPreset && matchedPreset.badge) || '', 12);
+            }
+            if (!state.dirtyFields.has('color')) {
+              state.color = normalizeRoleColor(full.color || (matchedPreset && matchedPreset.color));
+            }
+            if (!state.dirtyFields.has('prompt') && !state.dirtyFields.has('roleId')) {
+              state.prompt = resolvedPrompt;
+            }
+            if (!state.dirtyFields.has('extraConstraints')) {
+              state.extraConstraints = truncateRunes(full.extra_constraints || '', 800);
+              state.hasExtraHint = !!state.extraConstraints.trim();
+            }
+            if (!state.dirtyFields.has('enforcement')) {
+              state.enforcement = full.enforcement === 'guard_write' ? 'guard_write' : 'prompt_only';
             }
           }
-          if (!state.dirtyFields.has('roleId')) {
-            state.roleId = resolvedRoleId;
+          state.loadDetailError = '';
+        }).catch(err => {
+          if (!isSameModalOpen()) return;
+          if (state.hasExistingRole) {
+            state.loadDetailError = '加载角色详情失败（' + ((err && err.message) || '网络异常') + '），为避免覆盖原约束请重试';
           }
-          if (!state.dirtyFields.has('name')) {
-            state.name = full.name || (matchedPreset && matchedPreset.name) || full.badge || '';
-          }
-          if (!state.dirtyFields.has('badge')) {
-            state.badge = truncateRunes(full.badge || (matchedPreset && matchedPreset.badge) || '', 12);
-          }
-          if (!state.dirtyFields.has('color')) {
-            state.color = normalizeRoleColor(full.color || (matchedPreset && matchedPreset.color));
-          }
-          if (!state.dirtyFields.has('prompt') && !state.dirtyFields.has('roleId')) {
-            state.prompt = resolvedPrompt;
-          }
-          if (!state.dirtyFields.has('extraConstraints')) {
-            state.extraConstraints = truncateRunes(full.extra_constraints || '', 800);
-            state.hasExtraHint = !!state.extraConstraints.trim();
-          }
-          if (!state.dirtyFields.has('enforcement')) {
-            state.enforcement = full.enforcement === 'guard_write' ? 'guard_write' : 'prompt_only';
-          }
-        }
-      }).catch(() => {}).finally(() => {
-        if (!isSameModalOpen()) return;
-        state.loadingDetail = false;
-        syncUi();
-      });
+        }).finally(() => {
+          if (!isSameModalOpen()) return;
+          state.loadingDetail = false;
+          syncUi();
+        });
+      };
+      const btnRetryRoleDetail = $('btnRetryRoleDetail');
+      if (btnRetryRoleDetail) {
+        btnRetryRoleDetail.onclick = () => fetchRoleDetail();
+      }
+      fetchRoleDetail();
     }
   });
 }
@@ -7770,6 +7871,16 @@ async function openRoleModal({ conversationId = '', pid = 0, title = '', provide
 // Two-in-one Name & Alias Modal (upgraded from Rename / Auto-title Modal)
 const ALIAS_MAX_RUNES = 16;
 const ALIAS_VALID_RE = /^[\p{L}\p{N}_-]{1,16}$/u;
+const ALIAS_RESERVED_WORDS = new Set(['local', 'self', 'all', 'host', 'guest', 'everyone', 'here', 'system', 'root', 'admin', 'none', 'null']);
+function validateSessionAliasLocal(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (!ALIAS_VALID_RE.test(s)) return '别名仅支持 1～16 位中英文、数字、下划线或连字符';
+  if (/^\d+$/.test(s)) return '别名不能为纯数字，请包含至少一个字母或汉字';
+  if (/^[0-9a-f]{4}$/i.test(s)) return '别名不能为 4 位十六进制短码，请换一个名称';
+  if (ALIAS_RESERVED_WORDS.has(s.toLowerCase())) return '「' + s + '」为系统保留字，请换一个别名';
+  return '';
+}
 let titleModalOpenSeq = 0;
 
 function openTitleModalForTarget({ conversationId = '', pid = 0, focusField = 'alias' } = {}) {
@@ -7818,6 +7929,16 @@ function openTitleModal(opts = {}) {
   const openSeq = ++titleModalOpenSeq;
 
   const bodyHtml = ''
+    + ((initialAlias || (short && short !== '#xxxx'))
+      ? '<div class="alias-copy-row">'
+        + (initialAlias
+          ? '<button type="button" class="alias-copy-btn" id="btnCopyModalAlias">复制别名 ' + escapeHtml('@' + initialAlias) + '</button>'
+          : '')
+        + (short && short !== '#xxxx'
+          ? '<button type="button" class="alias-copy-btn" id="btnCopyModalShort">复制短码 ' + escapeHtml(short) + '</button>'
+          : '')
+        + '</div>'
+      : '')
     + '<div class="field-group">'
     + '<div class="role-field-head">'
     + '<label class="field-label" for="sessionAliasInput">会话别名（短代号，用于 @ 提及）</label>'
@@ -7864,8 +7985,20 @@ function openTitleModal(opts = {}) {
       const titleInput = $('renameTitleInput');
       const btnResetTitle = $('btnResetTitle');
       const btnAutoTitle = $('btnAutoTitle');
+      const btnCopyModalAlias = $('btnCopyModalAlias');
+      const btnCopyModalShort = $('btnCopyModalShort');
       const btnCancel = $('btnCancelTitleModal');
       const btnSave = $('btnSaveTitle');
+
+      if (btnCopyModalAlias) {
+        btnCopyModalAlias.onclick = () => {
+          const cur = (state.alias.trim() || baselineAlias);
+          if (cur) copyText('@' + cur, '已复制会话别名 @' + cur);
+        };
+      }
+      if (btnCopyModalShort && short && short !== '#xxxx') {
+        btnCopyModalShort.onclick = () => copyText(short, '已复制会话短码 ' + short);
+      }
 
       let baselineAlias = initialAlias;
       let baselineTitle = initialTitle;
@@ -7938,15 +8071,13 @@ function openTitleModal(opts = {}) {
         const aliasChanged = nextAlias !== baselineAlias;
         const titleChanged = hasConv && nextTitle !== baselineTitle;
 
-        if (aliasChanged && nextAlias && !ALIAS_VALID_RE.test(nextAlias)) {
-          showToast('别名仅支持 1～16 位中英文、数字、下划线或连字符');
-          aliasInput.focus();
-          return;
-        }
-        if (titleChanged && !nextTitle) {
-          showToast('会话标题不能为空');
-          titleInput.focus();
-          return;
+        if (aliasChanged && nextAlias) {
+          const localErr = validateSessionAliasLocal(nextAlias);
+          if (localErr) {
+            showToast(localErr);
+            aliasInput.focus();
+            return;
+          }
         }
         if (!aliasChanged && !titleChanged) {
           closeModal();
@@ -7978,7 +8109,9 @@ function openTitleModal(opts = {}) {
             state.conflict = null;
           }
           if (titleChanged) {
-            const resp = await updateTitle({ conversationId, title: nextTitle });
+            const resp = nextTitle
+              ? await updateTitle({ conversationId, title: nextTitle })
+              : await updateTitle({ conversationId, mode: 'reset' });
             const finalTitle = (resp && resp.title) || nextTitle;
             baselineTitle = finalTitle;
             if (!store.active.rootConversationId && store.active.conversationId === conversationId) {
@@ -7990,7 +8123,7 @@ function openTitleModal(opts = {}) {
           refreshConversationsList(false);
           if (aliasChanged && titleChanged) showToast('名称与别名已保存');
           else if (aliasChanged) showToast(nextAlias ? ('别名已设为 @' + nextAlias) : '已清除会话别名');
-          else showToast('标题已更新');
+          else showToast(nextTitle ? '标题已更新' : '已恢复默认标题');
         } catch (err) {
           if (isSameOpen()) {
             state.saving = false;
@@ -8021,6 +8154,7 @@ function openTitleModal(opts = {}) {
         try {
           const resp = await updateTitle({ conversationId, mode });
           if (resp && resp.title) {
+            baselineTitle = resp.title;
             if (!store.active.rootConversationId && store.active.conversationId === conversationId) {
               store.active.title = resp.title;
             }
@@ -8028,10 +8162,13 @@ function openTitleModal(opts = {}) {
               titleInput.value = resp.title;
             }
           }
-          if (isSameOpen()) closeModal();
+          if (isSameOpen()) {
+            state.saving = false;
+            syncUi();
+          }
           renderChatHeader();
           refreshConversationsList(false);
-          showToast(mode === 'auto' ? '已自动更新标题' : '已恢复默认标题');
+          showToast(mode === 'auto' ? '已自动填充总结标题（可继续修改或点保存）' : '已恢复默认标题');
         } catch (err) {
           if (isSameOpen()) {
             state.saving = false;
@@ -9281,21 +9418,33 @@ async function handleDismissState({ conversationId = '', wtPid = 0, seq = 0, tri
 }
 
 chatTitleWrap.onclick = e => {
-  if (e.target && e.target.closest && e.target.closest('#btnChatAliasBadge, #btnChatRoleBadge, #btnChatTaskBadge, #btnChatTimerBadge, #btnChatTeamBadge')) return;
-  const dismissBtn = e.target && e.target.closest && e.target.closest('[data-act="dismiss-active-state"]');
-  if (dismissBtn) {
+  if (e.target && e.target.closest && e.target.closest('#btnChatAliasBadge, #btnChatRoleBadge, #btnChatFedBadge, #btnChatTaskBadge, #btnChatTimerBadge, #btnChatTeamBadge, #chatCtxBadge, #btnChatDismissState')) return;
+  if (store.active.conversationId || store.active.boundPid > 0) openWorkbench('monitor');
+};
+if (chatCtxBadgeEl) {
+  chatCtxBadgeEl.onclick = e => {
+    e.stopPropagation();
+    if (!(store.active.conversationId || store.active.boundPid > 0)) return;
+    monitorPanel.subTab = 'context';
+    if (!workbenchOpen || workbenchTab !== 'monitor') {
+      openWorkbench('monitor');
+    } else {
+      monitorPanel.render();
+    }
+  };
+}
+if (btnChatDismissState) {
+  btnChatDismissState.onclick = e => {
     e.stopPropagation();
     const a = store.active;
     handleDismissState({
       conversationId: a.conversationId,
       wtPid: a.boundPid,
       seq: a.stateSeq || (a.items.length ? a.items[a.items.length - 1].seq : 0),
-      triggerBtn: dismissBtn
+      triggerBtn: btnChatDismissState
     });
-    return;
-  }
-  if (store.active.conversationId || store.active.boundPid > 0) openWorkbench('monitor');
-};
+  };
+}
 btnToggleSidebar.onclick = toggleSidebarCollapsed;
 btnQuickPalette.onclick = triggerQuickPalette;
 btnCloseWorkbench.onclick = closeWorkbench;
@@ -9513,6 +9662,9 @@ btnChatMore.onclick = () => {
   let html = '';
   if (hasConv || hasPid) {
     html += '<div class="popover-label">' + (a.rootConversationId ? '当前子会话' : '当前会话') + '</div>';
+    if (hasConv) {
+      html += '<button type="button" class="popover-item" data-pop="chat-search">🔍 搜索本会话消息</button>';
+    }
     if (!a.rootConversationId) {
       html += '<button type="button" class="popover-item" data-pop="btw">💬 旁路提问 (/btw)</button>';
       html += '<button type="button" class="popover-item" data-pop="rename">🏷 名称与别名</button>';
@@ -9525,14 +9677,8 @@ btnChatMore.onclick = () => {
         html += '<button type="button" class="popover-item" data-pop="astudio-model">🤖 切换 AStudio 模型 / 权限</button>';
       }
     }
-    if (a.alias && !a.rootConversationId) {
-      html += '<button type="button" class="popover-item" data-pop="copy-alias">复制会话别名 ' + escapeHtml('@' + a.alias) + '</button>';
-    }
     if (hasConv) {
-      html += '<button type="button" class="popover-item" data-pop="share-session">分享 / 导出当前会话</button>'
-        + '<button type="button" class="popover-item" data-pop="copy-short">复制会话编号 ' + escapeHtml(shortConvId(a.conversationId)) + '</button>'
-        + '<button type="button" class="popover-item" data-pop="chat-search">搜索本会话消息</button>'
-        + '<button type="button" class="popover-item" data-pop="monitor">会话与任务监控</button>';
+      html += '<button type="button" class="popover-item" data-pop="share-session">分享 / 导出当前会话</button>';
     }
   }
   const isAStudio = isActiveAStudioSession();
@@ -9565,6 +9711,11 @@ if (btnChatAliasBadge) {
     e.stopPropagation();
     const a = store.active;
     if (a.rootConversationId) return;
+    const shortOnly = btnChatAliasBadge.dataset.shortOnly || '';
+    if (shortOnly) {
+      copyText(shortOnly, '已复制会话短码 ' + shortOnly);
+      return;
+    }
     openTitleModalForTarget({ conversationId: a.conversationId, pid: a.boundPid, focusField: 'alias' });
   };
 }
@@ -9578,11 +9729,8 @@ if (btnChatRoleBadge) {
   };
 }
 
-btnChatTeamBadge.onclick = e => {
-  e.stopPropagation();
-  const team = store.active.team;
-  if (!team) return;
-  const selfCid = store.active.conversationId || '';
+function openTeamPopover(anchorEl, team, selfCid = '') {
+  if (!anchorEl || !team) return;
   const selfShort = selfCid ? shortConvId(selfCid) : '';
   const aliasMap = buildAliasByConvIdMap();
 
@@ -9644,7 +9792,12 @@ btnChatTeamBadge.onclick = e => {
       + '<span style="color:var(--text-muted);font-size:11px;flex-shrink:0">切换</span></button>'
       + '<button type="button" class="popover-item" data-team-mention="' + escapeHtml(mentionToken) + '">在输入框插入 @' + escapeHtml(mentionToken) + '</button>';
   }
-  openPopover(btnChatTeamBadge, html);
+  openPopover(anchorEl, html);
+}
+
+btnChatTeamBadge.onclick = e => {
+  e.stopPropagation();
+  openTeamPopover(btnChatTeamBadge, store.active.team, store.active.conversationId || '');
 };
 
 let timerCountdownTicker = null;
@@ -10138,6 +10291,11 @@ sidebarList.onclick = async e => {
       const tab = store.tabs.find(t => (cid && t.conversation_id === cid) || (pid > 0 && t.wt_pid === pid));
       const timers = (tab && Array.isArray(tab.active_timers)) ? tab.active_timers : [];
       openTimersPopover(actBtn, timers, { cid, pid });
+    } else if (act === 'team') {
+      const tab = store.tabs.find(t => (cid && t.conversation_id === cid) || (pid > 0 && t.wt_pid === pid));
+      if (tab && tab.team && tab.team.member_count >= 2) {
+        openTeamPopover(actBtn, tab.team, cid);
+      }
     } else if (act === 'menu') {
       openConvCardMenu(card, actBtn);
     }
@@ -11440,7 +11598,8 @@ function renderSidebarFedPill() {
   }
   const cnt = (store.fed.hosts || []).length;
   if (cnt > 0) {
-    btnSidebarFedPill.className = 'sidebar-fed-pill';
+    const isNarrow = sidebarEl && sidebarEl.offsetWidth > 0 && sidebarEl.offsetWidth < 292;
+    btnSidebarFedPill.className = 'sidebar-fed-pill' + (isNarrow ? ' narrow-hide' : '');
     btnSidebarFedPill.innerHTML = FED_SVG_GLOBE + '<span>跨机 ' + cnt + '</span>';
     btnSidebarFedPill.title = '已配对 ' + cnt + ' 台主机，点击管理跨主机协同与互信';
     return;
@@ -11649,10 +11808,6 @@ async function dispatchDirectCrossHostSend(cmd, { queueIfBusy = false, tier = 'r
   }
 }
 
-if (hostBlock) {
-  hostBlock.style.cursor = 'pointer';
-  hostBlock.onclick = () => openFedHubEntry();
-}
 if (btnSidebarFedPill) {
   btnSidebarFedPill.onclick = e => {
     e.stopPropagation();
@@ -11681,6 +11836,7 @@ if (fedTurnBanner) {
         await refreshConversationsList(false);
       }
     });
+    renderFedInlineSlot();
   };
 }
 if (fedAlertSlot) {

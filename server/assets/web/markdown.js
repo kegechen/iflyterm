@@ -52,6 +52,27 @@ export function shortConvId(convId) {
   return alnum ? '#' + alnum.slice(0, 4).toLowerCase() : '';
 }
 
+export function middleTruncatePath(rawPath, maxLen = 36) {
+  const s = String(rawPath || '').trim();
+  if (!s || maxLen <= 5 || s.length <= maxLen) return s;
+  const sep = s.includes('\\') && !s.includes('/') ? '\\' : '/';
+  const normalized = s.replace(/[\\/]+$/, '');
+  const parts = normalized.split(/[\\/]+/).filter(Boolean);
+  if (parts.length >= 3) {
+    const driveMatch = /^[a-zA-Z]:/.exec(normalized);
+    const head = driveMatch ? (driveMatch[0] + sep) : (normalized.startsWith('/') ? '/' + parts[0] : parts[0]);
+    const tail = parts[parts.length - 1];
+    const tail2 = parts[parts.length - 2] + sep + tail;
+    const cand2 = head + (head.endsWith(sep) ? '' : sep) + '…' + sep + tail2;
+    if (cand2.length <= maxLen) return cand2;
+    const cand1 = head + (head.endsWith(sep) ? '' : sep) + '…' + sep + tail;
+    if (cand1.length <= maxLen) return cand1;
+  }
+  const keepRight = Math.max(8, Math.floor((maxLen - 1) * 0.6));
+  const keepLeft = Math.max(3, maxLen - 1 - keepRight);
+  return s.slice(0, keepLeft) + '…' + s.slice(s.length - keepRight);
+}
+
 export function formatFileSize(bytes) {
   const n = Number(bytes);
   if (!Number.isFinite(n) || n < 0) return '';

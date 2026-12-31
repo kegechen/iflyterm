@@ -76,13 +76,23 @@
         <div class="chat-title-row">
           <span class="chat-provider-slot hidden" id="chatProviderIcon"></span>
           <span class="chat-title" id="chatTitle">选择一个会话开始对话</span>
-          <button type="button" class="role-header-btn hidden" id="btnChatRoleBadge" title="设置会话角色"></button>
-          <button type="button" class="fed-header-btn hidden" id="btnChatFedBadge" title="管理跨主机接入策略"></button>
-          <button type="button" class="task-chip hidden" id="btnChatTaskBadge" title="点击查看当前会话活跃后台任务"></button>
-          <button type="button" class="timer-chip hidden" id="btnChatTimerBadge" title="点击查看当前会话活跃定时任务"></button>
-          <button type="button" class="team-chip hidden" id="btnChatTeamBadge"></button>
+          <span class="chat-pin-icon hidden" id="chatPinIcon" role="img" aria-label="已置顶" title="已置顶">📌</span>
         </div>
-        <div class="chat-subtitle" id="chatSubtitle">默认静态排序 · 支持跨端草稿与实时同步</div>
+        <div class="chat-subtitle" id="chatSubtitle">
+          <span class="chat-subtitle-left" id="chatSubtitleLeft">默认静态排序 · 支持跨端草稿与实时同步</span>
+          <span class="chat-subtitle-right" id="chatSubtitleRight">
+            <button type="button" class="ctx-badge hidden" id="chatCtxBadge" title="点击查看上下文用量明细"></button>
+            <button type="button" class="header-dismiss-btn hidden" id="btnChatDismissState" data-act="dismiss-active-state" title="已确认或无需处理，标记为空闲">标为空闲</button>
+          </span>
+        </div>
+        <div class="chat-pills-row hidden" id="chatPillsRow" aria-label="会话标签与活跃状态">
+          <button type="button" class="role-header-btn hidden" id="btnChatRoleBadge" title="设置会话角色"></button>
+          <button type="button" class="alias-header-btn hidden" id="btnChatAliasBadge" title="名称与别名"></button>
+          <button type="button" class="fed-header-btn hidden" id="btnChatFedBadge" title="管理跨主机接入策略"></button>
+          <button type="button" class="timer-chip hidden" id="btnChatTimerBadge" title="点击查看当前会话活跃定时任务"></button>
+          <button type="button" class="task-chip hidden" id="btnChatTaskBadge" title="点击查看当前会话活跃后台任务"></button>
+          <button type="button" class="team-chip hidden" id="btnChatTeamBadge" title="点击查看协同团队"></button>
+        </div>
       </div>
       <div class="header-actions">
         <button type="button" class="mini-btn desktop-only" id="btnQuickPalette" title="快速切换会话与操作 (Ctrl+K)">⌘K</button>

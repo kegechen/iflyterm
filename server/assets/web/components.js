@@ -13,7 +13,8 @@ import {
   formatRelativeTime,
   formatTimeDividerLabel,
   formatShortClock,
-  shortConvId
+  shortConvId,
+  middleTruncatePath
 } from './markdown.js';
 import { fileDownloadUrl } from './api.js';
 import { setBoundedMap, isAStudioItem } from './store.js';
@@ -317,10 +318,10 @@ export function renderTeamPillHtml(team, aliasByConvId = null) {
   const extra = peers.length > 1 ? ' +' + (peers.length - 1) : '';
   const vars = teamColorVars(team.color_index);
   const label = (first || ('×' + team.member_count)) + extra;
-  return '<span class="team-pill" style="color:' + vars.color + ';background:' + vars.bg + '" title="' + escapeHtml('协同团队 · ' + label) + '">'
+  return '<button type="button" class="team-pill" data-card-act="team" style="color:' + vars.color + ';background:' + vars.bg + '" title="' + escapeHtml('协同团队 · ' + label + '（点击查看成员）') + '">'
     + '<span class="pill-icon" aria-hidden="true">⚡</span>'
     + '<span class="team-pill-text">' + escapeHtml(label) + '</span>'
-    + '</span>';
+    + '</button>';
 }
 
 export const ROLE_COLORS = [
@@ -781,11 +782,27 @@ export function renderSidebarHtml(store) {
 
     const relTime = formatRelativeTime(item.last_active_at || item.updated_at);
     const metaParts = [];
-    if (short && !aliasHtml) metaParts.push(short);
-    if (isHistory && item.message_count > 0) metaParts.push(item.message_count + ' 条');
-    if (relTime) metaParts.push(relTime);
-    if (!isHistory) metaParts.push(item.cwd || ('PID ' + pid));
+    const fullMetaParts = [];
+    if (short && !aliasHtml) {
+      metaParts.push(short);
+      fullMetaParts.push(short);
+    }
+    if (isHistory && item.message_count > 0) {
+      const cntTxt = item.message_count + ' 条';
+      metaParts.push(cntTxt);
+      fullMetaParts.push(cntTxt);
+    }
+    if (relTime) {
+      metaParts.push(relTime);
+      fullMetaParts.push(relTime);
+    }
+    if (!isHistory) {
+      const rawLoc = item.cwd || ('PID ' + pid);
+      fullMetaParts.push(rawLoc);
+      metaParts.push(item.cwd ? middleTruncatePath(item.cwd, 34) : rawLoc);
+    }
     const metaText = metaParts.join(' · ');
+    const fullMetaText = fullMetaParts.join(' · ');
 
     const hitSeqAttr = hit && hit.best_seq ? ' data-include-seq="' + Number(hit.best_seq) + '"' : '';
 
@@ -813,7 +830,7 @@ export function renderSidebarHtml(store) {
       + stateBarHtml
       + '<div class="conv-preview">' + previewHtml + '</div>'
       + '<div class="conv-meta">'
-      + '<span class="conv-meta-text" title="' + escapeHtml(metaText) + '">' + escapeHtml(metaText) + '</span>'
+      + '<span class="conv-meta-text" title="' + escapeHtml(fullMetaText) + '">' + escapeHtml(metaText) + '</span>'
       + '<button type="button" class="conv-menu-btn" data-card-act="menu" title="更多操作（也可右键卡片）" aria-label="更多操作">⋯</button>'
       + '</div>'
       + '</div>';
