@@ -334,4 +334,37 @@ class SequenceDiagramParserTest {
         assertNotNull(SequenceDiagramThemes.forNightMode(false))
         assertNotNull(SequenceDiagramThemes.forNightMode(true))
     }
+
+    @Test
+    fun supportsBareSequenceDiagramFenceLangAndPropagatesUnclosedStreamingFlag() {
+        // 1. Bare ```sequenceDiagram block omitting repeated header line
+        assertTrue(SequenceDiagramParser.isSequenceDiagramBlock("sequenceDiagram", "A->>B: ping"))
+        val norm = SequenceDiagramParser.normalizeSource("sequenceDiagram", "A->>B: ping\nB-->>A: pong")
+        val res = SequenceDiagramParser.parse(norm, closed = true)
+        assertTrue(res.errorMessage, res.ok)
+        assertEquals(2, res.diagram!!.stepCount)
+
+        // Already-headed ```sequenceDiagram does not duplicate header
+        val alreadyHeaded = "sequenceDiagram\nA->>B: ok"
+        assertEquals(alreadyHeaded, SequenceDiagramParser.normalizeSource("sequenceDiagram", alreadyHeaded))
+
+        // 2. Streaming unclosed fence propagates closed == false through MarkdownRichSegmenter
+        val unclosedMd = "说明\n\n```mermaid\nsequenceDiagram\nA->>B: streaming"
+        val segsUnclosed = MarkdownRichSegmenter.splitSegments(unclosedMd)
+        val codeUnclosed = segsUnclosed.filterIsInstance<MarkdownRichSegmenter.Segment.Code>().single()
+        assertFalse(codeUnclosed.closed)
+        assertTrue(SequenceDiagramParser.isSequenceDiagramBlock(codeUnclosed.lang, codeUnclosed.code))
+
+        // 3. Closed fence propagates closed == true and parses cleanly
+        val closedMd = "$unclosedMd\n```"
+        val segsClosed = MarkdownRichSegmenter.splitSegments(closedMd)
+        val codeClosed = segsClosed.filterIsInstance<MarkdownRichSegmenter.Segment.Code>().single()
+        assertTrue(codeClosed.closed)
+        val parsedClosed = SequenceDiagramParser.parse(
+            SequenceDiagramParser.normalizeSource(codeClosed.lang, codeClosed.code),
+            closed = codeClosed.closed
+        )
+        assertTrue(parsedClosed.ok)
+        assertEquals(1, parsedClosed.diagram!!.stepCount)
+    }
 }

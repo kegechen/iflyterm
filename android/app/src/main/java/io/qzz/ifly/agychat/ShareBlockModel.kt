@@ -124,7 +124,8 @@ sealed class FencedSegment {
         val code: String,
         val fenceChar: Char,
         val fenceLen: Int,
-        val rawMarkdown: String
+        val rawMarkdown: String,
+        val closed: Boolean = true
     ) : FencedSegment()
 }
 
@@ -239,7 +240,8 @@ fun splitFencedSegments(markdown: String): List<FencedSegment> {
                     code = codeLines.joinToString("\n"),
                     fenceChar = open.fenceChar,
                     fenceLen = open.fenceLen,
-                    rawMarkdown = rawLines.joinToString("\n")
+                    rawMarkdown = rawLines.joinToString("\n"),
+                    closed = closed
                 )
             )
             continue

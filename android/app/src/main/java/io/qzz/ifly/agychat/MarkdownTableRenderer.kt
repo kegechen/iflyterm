@@ -32,7 +32,7 @@ object MarkdownRichSegmenter {
 
     sealed class Segment {
         data class Prose(val markdown: String) : Segment()
-        data class Code(val lang: String, val code: String) : Segment()
+        data class Code(val lang: String, val code: String, val closed: Boolean = true) : Segment()
         data class Table(
             val headers: List<String>,
             val alignments: List<ColAlign>,
@@ -55,7 +55,7 @@ object MarkdownRichSegmenter {
                     val lang = seg.lang.trim()
                     val code = seg.code.trimEnd('\r', '\n')
                     if (code.isNotBlank()) {
-                        out.add(Segment.Code(lang, code))
+                        out.add(Segment.Code(lang, code, seg.closed))
                     }
                 }
             }

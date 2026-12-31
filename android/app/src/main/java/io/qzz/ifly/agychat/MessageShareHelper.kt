@@ -1129,7 +1129,13 @@ object MessageShareHelper {
                 if (topY in 1 until totalHeight) cuts.add(topY)
                 if (bottomY in 1 until totalHeight) cuts.add(bottomY)
             }
-            if (v is TextView) {
+            if (v is SequenceDiagramView) {
+                val rowCuts = v.getRowCutYPositions()
+                for (relY in rowCuts) {
+                    val absY = topY + relY
+                    if (absY in 1 until totalHeight) cuts.add(absY)
+                }
+            } else if (v is TextView) {
                 val layout = v.layout
                 if (layout != null && layout.lineCount > 1) {
                     val contentTop = topY + v.totalPaddingTop
@@ -1549,9 +1555,10 @@ object MessageShareHelper {
                     )
                 }
                 is MarkdownRichSegmenter.Segment.Code -> {
-                    val codeView = buildCodeSegmentView(context, seg, palette)
+                    val blockView = buildSequenceDiagramSegmentViewIfValid(context, seg, palette)
+                        ?: buildCodeSegmentView(context, seg, palette)
                     body.addView(
-                        codeView,
+                        blockView,
                         LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                             topMargin = topGap
                         }
@@ -1611,6 +1618,26 @@ object MessageShareHelper {
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
         return outer
+    }
+
+    private fun buildSequenceDiagramSegmentViewIfValid(
+        context: Context,
+        seg: MarkdownRichSegmenter.Segment.Code,
+        palette: CardPalette
+    ): View? {
+        if (!seg.closed || !SequenceDiagramParser.isSequenceDiagramBlock(seg.lang, seg.code)) {
+            return null
+        }
+        val normalizedSrc = SequenceDiagramParser.normalizeSource(seg.lang, seg.code)
+        val parsed = SequenceDiagramParser.parse(normalizedSrc, closed = true)
+        val diagram = parsed.takeIf { it.ok }?.diagram ?: return null
+        // Pure zero-chrome share card vector view: 912px net width == 456u exact (UNIT_PX = 2.0),
+        // with tiered compaction and getRowCutYPositions() mapped into collectSafeCutYPositions().
+        return SequenceDiagramView(context).apply {
+            setDarkTheme(palette.isDark)
+            setShareMode(enabled = true, targetWidthDp = 456f, showCaption = true)
+            setDiagram(diagram)
+        }
     }
 
     private fun buildCodeSegmentView(
@@ -2276,6 +2303,18 @@ object MessageShareHelper {
     }
 
     private fun compactCodeSegmentForDigest(seg: MarkdownRichSegmenter.Segment.Code): Pair<String, Boolean> {
+        if (seg.closed && SequenceDiagramParser.isSequenceDiagramBlock(seg.lang, seg.code)) {
+            val normalizedSrc = SequenceDiagramParser.normalizeSource(seg.lang, seg.code)
+            val parsed = SequenceDiagramParser.parse(normalizedSrc, closed = true)
+            val d = parsed.takeIf { it.ok }?.diagram
+            if (d != null) {
+                if (d.stepCount <= 12) {
+                    val fenceLang = seg.lang.trim().ifEmpty { "mermaid" }
+                    return "```$fenceLang\n${seg.code}\n```" to false
+                }
+                return "> 时序图（${d.participantCount} 参与者 · ${d.stepCount} 步，精简要点已略）" to true
+            }
+        }
         val lines = seg.code.split('\n')
         val lineCount = lines.size
         val lang = seg.lang.trim()
@@ -2579,6 +2618,13 @@ object MessageShareHelper {
             .build()
     }
 
+    private fun parseSequenceDiagramForShareBlock(block: ShareBlock): SeqDiagram? {
+        if (block.type != ShareBlockType.CODE) return null
+        if (!SequenceDiagramParser.isSequenceDiagramBlock(block.lang, block.code)) return null
+        val normalizedSrc = SequenceDiagramParser.normalizeSource(block.lang, block.code)
+        return SequenceDiagramParser.parse(normalizedSrc, closed = true).takeIf { it.ok }?.diagram
+    }
+
     private fun blockTypeLabel(block: ShareBlock): String = when (block.type) {
         ShareBlockType.HEADING -> "标题 H${block.level.coerceIn(1, 6)}"
         ShareBlockType.PARAGRAPH -> "段落"
@@ -2592,9 +2638,14 @@ object MessageShareHelper {
         }
         ShareBlockType.QUOTE -> "引用"
         ShareBlockType.CODE -> {
-            val lines = if (block.code.isEmpty()) 0 else block.code.count { it == '\n' } + 1
-            val lang = block.lang.trim()
-            if (lang.isNotEmpty()) "代码 · ${lang.lowercase(Locale.US)} · ${lines}行" else "代码 · ${lines}行"
+            val seqDiagram = parseSequenceDiagramForShareBlock(block)
+            if (seqDiagram != null) {
+                "时序图 · ${seqDiagram.stepCount} 步"
+            } else {
+                val lines = if (block.code.isEmpty()) 0 else block.code.count { it == '\n' } + 1
+                val lang = block.lang.trim()
+                if (lang.isNotEmpty()) "代码 · ${lang.lowercase(Locale.US)} · ${lines}行" else "代码 · ${lines}行"
+            }
         }
         ShareBlockType.TABLE -> "表格 · ${block.headers.size}列×${block.rows.size}行"
         ShareBlockType.HR -> "分割线"
@@ -2605,7 +2656,7 @@ object MessageShareHelper {
         ShareBlockType.PARAGRAPH -> "编辑段落"
         ShareBlockType.LIST -> "编辑列表"
         ShareBlockType.QUOTE -> "编辑引用"
-        ShareBlockType.CODE -> "编辑代码块"
+        ShareBlockType.CODE -> if (parseSequenceDiagramForShareBlock(block) != null) "编辑时序图源码" else "编辑代码块"
         ShareBlockType.TABLE -> "编辑表格"
         ShareBlockType.HR -> "编辑此块"
     }
@@ -3057,6 +3108,74 @@ object MessageShareHelper {
         }
 
         private fun bindCodeBody(holder: BlockVH, block: ShareBlock) {
+            val seqDiagram = parseSequenceDiagramForShareBlock(block)
+            if (seqDiagram != null) {
+                val expanded = expandedBodyIds.contains(block.id)
+                val maxCollapsedPx = (180 * dp).toInt()
+                val estCardW = (context.resources.displayMetrics.widthPixels - (64 * dp).toInt())
+                    .coerceAtLeast((220 * dp).toInt())
+                val targetWidthDp = (estCardW / dp).coerceAtLeast(220f)
+                val seqView = SequenceDiagramView(context).apply {
+                    setDarkTheme(isNightUi)
+                    setShareMode(enabled = true, targetWidthDp = targetWidthDp, showCaption = false)
+                    setDiagram(seqDiagram)
+                }
+                seqView.measure(
+                    View.MeasureSpec.makeMeasureSpec(estCardW, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+                )
+                val naturalH = seqView.measuredHeight
+                val needsCollapse = naturalH > maxCollapsedPx + (20 * dp).toInt()
+                val clipFrame = FrameLayout(context).apply {
+                    clipToOutline = true
+                }
+                clipFrame.addView(
+                    seqView,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                )
+                if (needsCollapse && !expanded) {
+                    val seqTheme = SequenceDiagramThemes.forNightMode(isNightUi)
+                    clipFrame.addView(
+                        View(context).apply {
+                            background = GradientDrawable(
+                                GradientDrawable.Orientation.TOP_BOTTOM,
+                                intArrayOf(Color.TRANSPARENT, seqTheme.shareCardBg)
+                            )
+                            isClickable = false
+                            isFocusable = false
+                            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                        },
+                        FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            (36 * dp).toInt(),
+                            Gravity.BOTTOM
+                        )
+                    )
+                }
+                holder.bodyContainer.addView(
+                    clipFrame,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        if (needsCollapse && !expanded) maxCollapsedPx else ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                )
+                if (needsCollapse) {
+                    holder.bodyContainer.addView(
+                        makeExpandToggle(
+                            holder,
+                            block.id,
+                            expanded,
+                            "展开完整时序图（共 ${seqDiagram.stepCount} 步）▾\uFE0E",
+                            "收起时序图 ▴\uFE0E"
+                        )
+                    )
+                }
+                return
+            }
+
             // Slice first 8 lines BEFORE highlighting/rendering so 500+ line code blocks never drop frames.
             val allLines = block.code.split('\n')
             val totalLines = allLines.size
@@ -3846,7 +3965,10 @@ object MessageShareHelper {
         btnStripCode.setOnClickListener {
             var stripped = 0
             for (blk in blocks) {
-                if (blk.type == ShareBlockType.CODE && blk.selectionState() != SelectionTriState.UNCHECKED) {
+                if (blk.type == ShareBlockType.CODE &&
+                    parseSequenceDiagramForShareBlock(blk) == null &&
+                    blk.selectionState() != SelectionTriState.UNCHECKED
+                ) {
                     blk.setBlockSelected(false)
                     stripped++
                 }

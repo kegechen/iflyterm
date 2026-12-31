@@ -9626,9 +9626,39 @@ class ChatMessageAdapter(
     private var boundFileCardSeen = false
     private var fileCardsVersion: Long = 0L
 
+    data class SeqCardUiState(
+        var showSource: Boolean = false,
+        var expanded: Boolean = false
+    )
+
     // Per-Activity bounded caches (recreated on theme change & GC'd on Activity destroy)
     private val segmentCache = LruCache<String, List<MarkdownRichSegmenter.Segment>>(MARKDOWN_LRU_CAPACITY)
     private val proseSpannedCache = LruCache<String, Spanned>(MARKDOWN_LRU_CAPACITY)
+    private val seqDiagramCache = LruCache<String, SeqParseResult>(48)
+    private val seqCardStates = LinkedHashMap<String, SeqCardUiState>(64, 0.75f, true)
+
+    private fun cachedParseSequenceDiagram(lang: String, code: String, closed: Boolean): SeqParseResult {
+        if (!closed) {
+            return SeqParseResult(ok = false, reason = SeqErrorReason.UNCLOSED, errorMessage = "时序图代码块尚未闭合")
+        }
+        val normalized = SequenceDiagramParser.normalizeSource(lang, code)
+        if (normalized.length > MAX_CACHEABLE_MARKDOWN_CHARS) {
+            return SequenceDiagramParser.parse(normalized, closed = true)
+        }
+        seqDiagramCache.get(normalized)?.let { return it }
+        val parsed = SequenceDiagramParser.parse(normalized, closed = true)
+        seqDiagramCache.put(normalized, parsed)
+        return parsed
+    }
+
+    private fun getOrCreateSeqCardState(key: String): SeqCardUiState {
+        seqCardStates[key]?.let { return it }
+        if (seqCardStates.size >= 200) {
+            val eldestKey = seqCardStates.keys.firstOrNull()
+            if (eldestKey != null) seqCardStates.remove(eldestKey)
+        }
+        return SeqCardUiState().also { seqCardStates[key] = it }
+    }
 
     private fun cachedSplitSegments(markdown: String): List<MarkdownRichSegmenter.Segment> {
         if (markdown.length > MAX_CACHEABLE_MARKDOWN_CHARS) {
@@ -9699,6 +9729,8 @@ class ChatMessageAdapter(
                             markwon = markwon,
                             segmentSplitter = ::cachedSplitSegments,
                             markdownApplier = ::applyCachedMarkdown,
+                            seqDiagramParser = ::cachedParseSequenceDiagram,
+                            seqCardStateProvider = ::getOrCreateSeqCardState,
                             scope = scope,
                             hostTag = hostTagProvider(),
                             expandedSet = expandedThinkingIds,
@@ -10283,6 +10315,10 @@ class ChatMessageAdapter(
             markwon: Markwon,
             segmentSplitter: (String) -> List<MarkdownRichSegmenter.Segment>,
             markdownApplier: (TextView, String) -> Unit,
+            seqDiagramParser: (String, String, Boolean) -> SeqParseResult = { lang, code, closed ->
+                SequenceDiagramParser.parse(SequenceDiagramParser.normalizeSource(lang, code), closed)
+            },
+            seqCardStateProvider: (String) -> SeqCardUiState = { SeqCardUiState() },
             scope: CoroutineScope,
             hostTag: HostTag,
             expandedSet: MutableSet<String>,
@@ -10308,6 +10344,8 @@ class ChatMessageAdapter(
                         markwon = markwon,
                         segmentSplitter = segmentSplitter,
                         markdownApplier = markdownApplier,
+                        seqDiagramParser = seqDiagramParser,
+                        seqCardStateProvider = seqCardStateProvider,
                         scope = scope,
                         hostTag = hostTag,
                         expandedSet = expandedSet,
@@ -10488,19 +10526,93 @@ class ChatMessageAdapter(
                                 b.llAssistantBlocks.addView(tableCard, cardLp)
                             }
                             is MarkdownRichSegmenter.Segment.Code -> {
+                                val isSeqCandidate = SequenceDiagramParser.isSequenceDiagramBlock(seg.lang, seg.code)
+                                val seqParseRes = if (isSeqCandidate) {
+                                    seqDiagramParser(seg.lang, seg.code, seg.closed)
+                                } else {
+                                    null
+                                }
+                                val parsedDiagram = seqParseRes?.takeIf { it.ok }?.diagram
+                                if (parsedDiagram != null) {
+                                    val normalizedSrc = SequenceDiagramParser.normalizeSource(seg.lang, seg.code)
+                                    val cardStateKey = "${item.id}:$segIdx:${seg.code.hashCode()}"
+                                    val cardState = seqCardStateProvider(cardStateKey)
+                                    val seqCard = buildSequenceDiagramChatCard(
+                                        ctx = ctx,
+                                        dp = dp,
+                                        item = item,
+                                        segIdx = segIdx,
+                                        seg = seg,
+                                        normalizedSource = normalizedSrc,
+                                        diagram = parsedDiagram,
+                                        cardState = cardState,
+                                        selectionController = selectionController,
+                                        onCopyText = onCopyText,
+                                        onActionModeDestroyed = { flushPendingContentIfIdle() }
+                                    )
+                                    val cardLp = LinearLayout.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.WRAP_CONTENT
+                                    ).apply {
+                                        topMargin = if (segIdx > 0) (8 * dp).toInt() else (2 * dp).toInt()
+                                        bottomMargin = (2 * dp).toInt()
+                                    }
+                                    b.llAssistantBlocks.addView(seqCard, cardLp)
+                                    return@forEachIndexed
+                                }
+
                                 val card = LinearLayout(ctx).apply {
                                     orientation = LinearLayout.VERTICAL
                                     setBackgroundResource(R.drawable.bg_code_card)
                                 }
-                                // Top language badge
+                                // Top language badge (+ calm neutral status hint on streaming/fallback sequenceDiagram)
                                 val langText = seg.lang.ifBlank { "CODE" }.uppercase(Locale.US)
+                                val langRow = LinearLayout(ctx).apply {
+                                    orientation = LinearLayout.HORIZONTAL
+                                    gravity = Gravity.CENTER_VERTICAL
+                                    setPadding((11 * dp).toInt(), (6 * dp).toInt(), (11 * dp).toInt(), (3 * dp).toInt())
+                                }
                                 val tvLang = TextView(ctx).apply {
                                     text = langText
                                     textSize = 10.5f
                                     setTextColor(ContextCompat.getColor(ctx, R.color.text_muted))
-                                    setPadding((11 * dp).toInt(), (6 * dp).toInt(), (11 * dp).toInt(), (3 * dp).toInt())
+                                    maxLines = 1
+                                    ellipsize = TextUtils.TruncateAt.END
                                 }
-                                card.addView(tvLang)
+                                langRow.addView(tvLang, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                                if (isSeqCandidate && !seg.closed) {
+                                    val tvStreamingHint = TextView(ctx).apply {
+                                        text = "生成时序图中…"
+                                        textSize = 10.5f
+                                        setTextColor(ContextCompat.getColor(ctx, R.color.text_muted))
+                                        maxLines = 1
+                                    }
+                                    langRow.addView(tvStreamingHint)
+                                } else if (isSeqCandidate && seqParseRes != null && !seqParseRes.ok) {
+                                    val errHint = if (seqParseRes.errorLine > 0) {
+                                        "第 ${seqParseRes.errorLine} 行：${seqParseRes.errorMessage}"
+                                    } else {
+                                        seqParseRes.errorMessage.ifBlank { "时序图语法暂不支持，已回退源码" }
+                                    }
+                                    val tvFallbackBadge = TextView(ctx).apply {
+                                        text = "已回退源码"
+                                        textSize = 10.5f
+                                        setTextColor(ContextCompat.getColor(ctx, R.color.text_muted))
+                                        background = GradientDrawable().apply {
+                                            setColor(ContextCompat.getColor(ctx, R.color.bg_code_header))
+                                            cornerRadius = 6f * dp
+                                        }
+                                        setPadding((6 * dp).toInt(), (1.5f * dp).toInt(), (6 * dp).toInt(), (1.5f * dp).toInt())
+                                        isClickable = true
+                                        isFocusable = true
+                                        contentDescription = "时序图已回退源码，点击查看原因"
+                                        setOnClickListener {
+                                            Toast.makeText(ctx, errHint, Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                    langRow.addView(tvFallbackBadge)
+                                }
+                                card.addView(langRow)
 
                                 // Native selectable code TextView inside horizontal scroller (long lines scroll cleanly without breaking vertical RV scroll)
                                 val tvCode = SelectionAwareTextView(ctx).apply {
@@ -11288,6 +11400,346 @@ class ChatMessageAdapter(
                     }
                 }
             }
+        }
+
+        private fun buildSequenceDiagramChatCard(
+            ctx: Context,
+            dp: Float,
+            item: AgyChatItem,
+            segIdx: Int,
+            seg: MarkdownRichSegmenter.Segment.Code,
+            normalizedSource: String,
+            diagram: SeqDiagram,
+            cardState: SeqCardUiState,
+            selectionController: SelectionActionController,
+            onCopyText: (String) -> Unit,
+            onActionModeDestroyed: () -> Unit
+        ): LinearLayout {
+            val isNight = ThemeHelper.isNightMode(ctx)
+            val seqTheme = SequenceDiagramThemes.forNightMode(isNight)
+
+            val card = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundResource(R.drawable.bg_code_card)
+                clipToOutline = true
+            }
+
+            // Header bar (44dp height, zero bare Emoji, 44dp touch targets via InsetDrawable + padding restoration)
+            val headerBar = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = (44 * dp).toInt()
+                setBackgroundColor(ContextCompat.getColor(ctx, R.color.bg_code_header))
+                setPadding((10 * dp).toInt(), 0, (4 * dp).toInt(), 0)
+            }
+            headerBar.addView(
+                ImageView(ctx).apply {
+                    setImageResource(R.drawable.ic_peer_proto_exchange)
+                    imageTintList = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.accent_blue_text))
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                },
+                LinearLayout.LayoutParams((14 * dp).toInt(), (14 * dp).toInt()).apply {
+                    marginEnd = (6 * dp).toInt()
+                }
+            )
+            val tvTitle = TextView(ctx).apply {
+                text = "时序图"
+                textSize = 12f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(ContextCompat.getColor(ctx, R.color.text_primary))
+                maxLines = 1
+            }
+            headerBar.addView(tvTitle)
+
+            val tvStats = TextView(ctx).apply {
+                text = " · ${diagram.participantCount}×${diagram.stepCount}"
+                textSize = 11f
+                fontFeatureSettings = "tnum"
+                setTextColor(ContextCompat.getColor(ctx, R.color.text_muted))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            headerBar.addView(
+                tvStats,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = (4 * dp).toInt()
+                }
+            )
+
+            fun makeHeaderAction(label: String, desc: String, accent: Boolean = false): TextView {
+                val fg = ContextCompat.getColor(
+                    ctx,
+                    if (accent) R.color.accent_blue_text else R.color.text_secondary
+                )
+                val rippleColor = ContextCompat.getColor(ctx, R.color.fed_ripple_blue)
+                val insetV = (8 * dp).toInt()
+                return TextView(ctx).apply {
+                    text = label
+                    textSize = 11.5f
+                    setTypeface(typeface, if (accent) Typeface.BOLD else Typeface.NORMAL)
+                    setTextColor(fg)
+                    gravity = Gravity.CENTER
+                    minHeight = (44 * dp).toInt()
+                    isClickable = true
+                    isFocusable = true
+                    contentDescription = desc
+                    val visualBg = FedUiHelper.buildPillRippleDrawable(
+                        context = ctx,
+                        fillColor = Color.TRANSPARENT,
+                        strokeColor = Color.TRANSPARENT,
+                        rippleColor = rippleColor,
+                        cornerRadiusDp = 6f
+                    )
+                    background = InsetDrawable(visualBg, 0, insetV, 0, insetV)
+                    setPaddingRelative((8 * dp).toInt(), 0, (8 * dp).toInt(), 0)
+                }
+            }
+
+            val btnToggle = makeHeaderAction(
+                if (cardState.showSource) "图表" else "源码",
+                "切换查看时序图或 Mermaid 源码"
+            )
+            val btnCopy = makeHeaderAction("复制", "复制时序图源码")
+            val btnFullscreen = makeHeaderAction("全屏", "全屏缩放预览时序图", accent = true)
+
+            headerBar.addView(btnToggle, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (44 * dp).toInt()))
+            headerBar.addView(btnCopy, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (44 * dp).toInt()))
+            headerBar.addView(btnFullscreen, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (44 * dp).toInt()))
+            card.addView(headerBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+            card.addView(
+                View(ctx).apply { setBackgroundColor(ContextCompat.getColor(ctx, R.color.border_subtle)) },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (1 * dp).toInt().coerceAtLeast(1))
+            )
+
+            // Diagram viewport (reuses single SequenceDiagramView across expand/collapse & mode switches)
+            val diagramWrapper = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundColor(seqTheme.canvasBg)
+            }
+            val seqView = SequenceDiagramView(ctx).apply {
+                setDarkTheme(isNight)
+                setDiagram(diagram)
+            }
+            val naturalHeightPx = ((seqView.getCurrentLayout()?.height ?: 0f) * dp).toInt()
+            val maxCollapsedPx = (380 * dp).toInt()
+            val needsCollapse = naturalHeightPx > maxCollapsedPx + (24 * dp).toInt()
+
+            val hScroll = CodeBlockHorizontalScrollView(ctx).apply {
+                isFillViewport = true
+                isHorizontalScrollBarEnabled = true
+                overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+                addView(
+                    seqView,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                )
+            }
+
+            val shadowEdgeColor = if (isNight) Color.argb(92, 0, 0, 0) else Color.argb(22, 15, 23, 42)
+            val leftShadow = View(ctx).apply {
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.LEFT_RIGHT,
+                    intArrayOf(shadowEdgeColor, Color.TRANSPARENT)
+                )
+                isClickable = false
+                isFocusable = false
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                visibility = View.GONE
+            }
+            val rightShadow = View(ctx).apply {
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.RIGHT_LEFT,
+                    intArrayOf(shadowEdgeColor, Color.TRANSPARENT)
+                )
+                isClickable = false
+                isFocusable = false
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                visibility = View.GONE
+            }
+            val bottomFade = View(ctx).apply {
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.TOP_BOTTOM,
+                    intArrayOf(Color.TRANSPARENT, seqTheme.canvasBg)
+                )
+                isClickable = false
+                isFocusable = false
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
+
+            fun updateScrollShadows() {
+                val contentW = seqView.width
+                val viewW = hScroll.width
+                val scrollable = contentW > viewW + 4
+                leftShadow.visibility = if (scrollable && hScroll.scrollX > 2) View.VISIBLE else View.GONE
+                rightShadow.visibility = if (scrollable && hScroll.scrollX + viewW < contentW - 2) View.VISIBLE else View.GONE
+            }
+            hScroll.setOnScrollChangeListener { _, _, _, _, _ -> updateScrollShadows() }
+            hScroll.post { updateScrollShadows() }
+
+            val diagramClipFrame = FrameLayout(ctx)
+            diagramClipFrame.addView(
+                hScroll,
+                FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            )
+            diagramClipFrame.addView(
+                leftShadow,
+                FrameLayout.LayoutParams((20 * dp).toInt(), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.START)
+            )
+            diagramClipFrame.addView(
+                rightShadow,
+                FrameLayout.LayoutParams((20 * dp).toInt(), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END)
+            )
+            diagramClipFrame.addView(
+                bottomFade,
+                FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (44 * dp).toInt(), Gravity.BOTTOM)
+            )
+            diagramWrapper.addView(
+                diagramClipFrame,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    if (needsCollapse && !cardState.expanded) maxCollapsedPx else ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+
+            // Expand / collapse bar (only shown when natural height exceeds 380dp)
+            val expandBar = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setBackgroundColor(ContextCompat.getColor(ctx, R.color.bg_code_header))
+                visibility = if (needsCollapse) View.VISIBLE else View.GONE
+            }
+            expandBar.addView(
+                View(ctx).apply { setBackgroundColor(ContextCompat.getColor(ctx, R.color.border_subtle)) },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (1 * dp).toInt().coerceAtLeast(1))
+            )
+            val btnExpand = TextView(ctx).apply {
+                textSize = 12f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(ContextCompat.getColor(ctx, R.color.accent_blue_text))
+                gravity = Gravity.CENTER
+                minHeight = (44 * dp).toInt()
+                setPadding((14 * dp).toInt(), 0, (14 * dp).toInt(), 0)
+                isClickable = true
+                isFocusable = true
+            }
+            expandBar.addView(
+                btnExpand,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (44 * dp).toInt())
+            )
+            diagramWrapper.addView(
+                expandBar,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            )
+
+            fun syncCollapseUi() {
+                val collapsed = needsCollapse && !cardState.expanded
+                val lp = diagramClipFrame.layoutParams
+                val targetH = if (collapsed) maxCollapsedPx else ViewGroup.LayoutParams.WRAP_CONTENT
+                if (lp.height != targetH) {
+                    lp.height = targetH
+                    diagramClipFrame.layoutParams = lp
+                }
+                bottomFade.visibility = if (collapsed) View.VISIBLE else View.GONE
+                btnExpand.text = if (collapsed) {
+                    "展开完整时序图（共 ${diagram.stepCount} 步）▾\uFE0E"
+                } else {
+                    "收起 ▴\uFE0E"
+                }
+            }
+            syncCollapseUi()
+            btnExpand.setOnClickListener {
+                cardState.expanded = !cardState.expanded
+                syncCollapseUi()
+                hScroll.post { updateScrollShadows() }
+            }
+
+            // Source viewport (selectable Mermaid code inside axis-locked horizontal scroll)
+            val sourceWrapper = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            val tvSource = SelectionAwareTextView(ctx).apply {
+                text = seg.code
+                typeface = Typeface.MONOSPACE
+                textSize = 12.5f
+                setLineSpacing(0f, 1.25f)
+                setHorizontallyScrolling(true)
+                setTextColor(ContextCompat.getColor(ctx, R.color.text_code_block))
+                highlightColor = ContextCompat.getColor(ctx, R.color.text_highlight)
+                setTextIsSelectable(true)
+                setPadding((11 * dp).toInt(), (8 * dp).toInt(), (11 * dp).toInt(), (10 * dp).toInt())
+            }
+            selectionController.attach(
+                tv = tvSource,
+                meta = SelectionHostMeta(
+                    hostId = "code:${item.id}:$segIdx",
+                    kind = SelectionHostKind.CODE,
+                    item = item,
+                    codeLang = seg.lang
+                ),
+                onActionModeDestroyed = onActionModeDestroyed
+            )
+            val srcScroll = CodeBlockHorizontalScrollView(ctx).apply {
+                isFillViewport = true
+                isHorizontalScrollBarEnabled = true
+                overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+                addView(
+                    tvSource,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                )
+            }
+            sourceWrapper.addView(
+                srcScroll,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            )
+
+            card.addView(diagramWrapper, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            card.addView(sourceWrapper, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+            fun syncModeUi() {
+                diagramWrapper.visibility = if (cardState.showSource) View.GONE else View.VISIBLE
+                sourceWrapper.visibility = if (cardState.showSource) View.VISIBLE else View.GONE
+                btnToggle.text = if (cardState.showSource) "图表" else "源码"
+                btnToggle.setTextColor(
+                    ContextCompat.getColor(
+                        ctx,
+                        if (cardState.showSource) R.color.accent_blue_text else R.color.text_secondary
+                    )
+                )
+            }
+            syncModeUi()
+
+            btnToggle.setOnClickListener {
+                cardState.showSource = !cardState.showSource
+                syncModeUi()
+                if (!cardState.showSource) {
+                    hScroll.post { updateScrollShadows() }
+                }
+            }
+            btnCopy.setOnClickListener {
+                onCopyText(seg.code)
+            }
+            btnFullscreen.setOnClickListener {
+                var c: Context? = ctx
+                while (c is android.content.ContextWrapper && c !is android.app.Activity) {
+                    c = c.baseContext
+                }
+                val act = c as? android.app.Activity
+                if (act != null && (act.isFinishing || act.isDestroyed)) return@setOnClickListener
+                SequenceDiagramFullscreenDialog(
+                    context = act ?: ctx,
+                    source = normalizedSource,
+                    initialDiagram = diagram,
+                    initialDark = ThemeHelper.isNightMode(ctx)
+                ).show()
+            }
+
+            return card
         }
     }
 

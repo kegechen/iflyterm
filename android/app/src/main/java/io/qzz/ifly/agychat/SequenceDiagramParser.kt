@@ -545,6 +545,26 @@ object SequenceDiagramParser {
         val normLang = lang?.trim()?.lowercase().orEmpty()
         if (normLang !in ALLOWED_LANGS) return false
         if (code.isEmpty() || code.length > SequenceDiagramLimits.MAX_SOURCE_BYTES * 2) return false
+        if (normLang == "sequencediagram") {
+            return code.isNotBlank()
+        }
+        return hasSequenceDiagramHeader(code)
+    }
+
+    /**
+     * Normalizes bare ```` ```sequenceDiagram ```` fenced bodies (which omit the repeated
+     * `sequenceDiagram` directive on line 1) so [parse] handles both ```mermaid``` and
+     * ```sequenceDiagram``` blocks identically.
+     */
+    fun normalizeSource(lang: String?, code: String): String {
+        val normLang = lang?.trim()?.lowercase().orEmpty()
+        if (normLang == "sequencediagram" && !hasSequenceDiagramHeader(code)) {
+            return "sequenceDiagram\n$code"
+        }
+        return code
+    }
+
+    private fun hasSequenceDiagramHeader(code: String): Boolean {
         val normalized = code.replace("\r\n", "\n").replace("\r", "\n")
         var checked = 0
         var start = 0
