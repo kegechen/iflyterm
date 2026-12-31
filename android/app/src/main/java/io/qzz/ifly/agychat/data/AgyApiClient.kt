@@ -46,7 +46,9 @@ data class VoiceConciergeStatus(
     val activeSessions: Int,
     val routeMode: String = "",
     val routeSource: String = "",
-    val perfTraceEnabled: Boolean? = null
+    val perfTraceEnabled: Boolean? = null,
+    val hasKey: Boolean = false,
+    val apiBaseDisplay: String = ""
 )
 
 data class VoiceAgentProfileInfo(
@@ -1858,10 +1860,9 @@ class AgyApiClient(
         return parts.joinToString("&")
     }
 
-    fun fetchVoiceStatus(): VoiceConciergeStatus {
-        val tag = hostTagProvider()
+    fun fetchVoiceStatus(hostTag: HostTag = hostTagProvider()): VoiceConciergeStatus {
         val base = requireBaseUrl()
-        val req = newReq("$base/api/voice/status", tag).get().build()
+        val req = newReq("$base/api/voice/status", hostTag).get().build()
         val raw = client.newCall(req).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
@@ -1880,7 +1881,9 @@ class AgyApiClient(
             activeSessions = obj.optInt("active_voice_sessions", 0),
             routeMode = obj.optString("route_mode", ""),
             routeSource = obj.optString("route_source", ""),
-            perfTraceEnabled = if (obj.has("perf_trace_enabled")) obj.optBoolean("perf_trace_enabled", false) else null
+            perfTraceEnabled = if (obj.has("perf_trace_enabled")) obj.optBoolean("perf_trace_enabled", false) else null,
+            hasKey = obj.optBoolean("has_key", false),
+            apiBaseDisplay = obj.optString("api_base_display", "")
         )
     }
 
@@ -1933,6 +1936,57 @@ class AgyApiClient(
             provider = obj.optString("provider", ""),
             noKey = false,
             activeSessions = 0
+        )
+    }
+
+    fun saveVoiceExternalConfig(
+        apiBase: String,
+        model: String,
+        apiKey: String,
+        apiFormat: String = "openai",
+        noKey: Boolean = false,
+        hostTag: HostTag = hostTagProvider()
+    ): VoiceConciergeStatus {
+        val base = requireBaseUrl()
+        val body = JSONObject().apply {
+            put("api_base", apiBase.trim())
+            put("model", model.trim())
+            put("api_key", apiKey.trim())
+            put("api_format", apiFormat.trim().ifBlank { "openai" })
+            put("no_key", noKey)
+        }
+        val raw = postJson("$base/api/voice/config/external", body, hostTag)
+        val obj = JSONObject(raw)
+        return VoiceConciergeStatus(
+            enabled = obj.optBoolean("enabled", obj.optBoolean("ok", false)),
+            apiBaseHost = obj.optString("api_base_host", ""),
+            model = obj.optString("model", ""),
+            apiFormat = obj.optString("api_format", "openai"),
+            provider = obj.optString("provider", "custom"),
+            noKey = obj.optBoolean("no_key", noKey),
+            activeSessions = 0,
+            routeMode = obj.optString("route_mode", "external"),
+            routeSource = obj.optString("route_source", "external"),
+            hasKey = obj.optBoolean("has_key", !noKey),
+            apiBaseDisplay = obj.optString("api_base_display", "")
+        )
+    }
+
+    fun resetVoiceRouteToAuto(hostTag: HostTag = hostTagProvider()): VoiceConciergeStatus {
+        val base = requireBaseUrl()
+        val raw = postJson("$base/api/voice/config/reset-auto", JSONObject(), hostTag)
+        val obj = JSONObject(raw)
+        return VoiceConciergeStatus(
+            enabled = obj.optBoolean("enabled", false),
+            apiBaseHost = obj.optString("api_base_host", ""),
+            model = obj.optString("model", ""),
+            apiFormat = obj.optString("api_format", "openai"),
+            provider = obj.optString("provider", ""),
+            noKey = obj.optBoolean("no_key", false),
+            activeSessions = 0,
+            routeMode = obj.optString("route_mode", "auto"),
+            routeSource = obj.optString("route_source", ""),
+            hasKey = obj.optBoolean("has_key", false)
         )
     }
 

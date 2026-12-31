@@ -400,6 +400,8 @@ func saveVoiceConfigFile(cfgPath string, fc voiceFileConfig) error {
 func runVoiceCLI(args []string) int {
 	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
 		fmt.Println("用法:")
+		fmt.Println("  iflyterm voice setup [--api-base <URL> --model <模型ID> ...]            交互式或参数化配置自定义 API / 本机 Ollama（支持热生效）")
+		fmt.Println("  iflyterm voice reset                                                    清除自定义 voice.json 并恢复自动路由")
 		fmt.Println("  iflyterm voice sources                                                  扫描本机可用 Agent 配置源（pi/claude/codex，全程脱敏）")
 		fmt.Println("  iflyterm voice import [auto|pi|claude|codex] [--model <模型ID>]         一键从本机 Agent 配置导入到 voice.json（不回显 URL 与 Key）")
 		fmt.Println("  iflyterm voice import-pi [--provider <名>] [--model <模型ID>]           import pi 的兼容别名")
@@ -409,6 +411,10 @@ func runVoiceCLI(args []string) int {
 		return 0
 	}
 	switch args[0] {
+	case "setup", "config":
+		return runVoiceSetupCLI(args[1:])
+	case "reset":
+		return runVoiceResetCLI(args[1:])
 	case "perf":
 		return runVoicePerfCLI(args[1:])
 	case "memory":
@@ -465,7 +471,7 @@ func runVoiceCLI(args []string) int {
 			return 1
 		}
 		if !cfg.Enabled {
-			fmt.Println("[voice] 语音前厅未配置（可运行 `iflyterm voice import` 一键从 pi / claude / codex 导入）")
+			fmt.Println("[voice] 语音前厅未配置（可运行 `iflyterm voice setup` 配置自定义 API / 本机 Ollama，或 `iflyterm voice import` 从本机 Agent 导入）")
 			return 0
 		}
 		fmt.Printf("[voice] 已就绪：model=%s format=%s provider=%s target=%s\n", cfg.Model, cfg.APIFormat, cfg.Provider, cfg.APIBaseHost)
@@ -479,31 +485,48 @@ func runVoiceCLI(args []string) int {
 func validateVoiceBaseURL(raw string, allowLocalHTTP bool) (*url.URL, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
-		return nil, fmt.Errorf("无效的 --voice-api-base: %w", err)
+		return nil, fmt.Errorf("无效的 API Base URL: %w", err)
+	}
+	if u.Opaque != "" || u.RawQuery != "" || u.Fragment != "" {
+		return nil, errors.New("API Base URL 不能包含查询参数（?）或锚点（#）")
 	}
 	if u.User != nil {
-		return nil, errors.New("--voice-api-base 禁止包含嵌入凭据")
+		return nil, errors.New("API Base URL 禁止包含嵌入凭据")
 	}
-	host := strings.TrimSpace(u.Hostname())
+	host := strings.TrimSpace(strings.Trim(u.Hostname(), "[]"))
 	if host == "" {
-		return nil, errors.New("--voice-api-base 缺少主机名")
+		return nil, errors.New("API Base URL 缺少主机名")
+	}
+	if addr, aerr := netip.ParseAddr(host); aerr == nil && addr.Zone() != "" {
+		return nil, errors.New("API Base URL 不允许包含 IPv6 区域标识")
 	}
 	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
 	switch scheme {
 	case "https":
+		if p := strings.TrimSpace(u.Port()); p != "" {
+			pNum, perr := strconv.Atoi(p)
+			if perr != nil || pNum <= 0 || pNum > 65535 {
+				return nil, errors.New("API Base URL 端口号必须在 1..65535 之间")
+			}
+		}
 		return u, nil
 	case "http":
 		// Allow local loopback HTTP gateways (e.g. Ollama or local OpenAI-compatible proxy) with explicit port;
 		// remote non-loopback endpoints strictly require HTTPS.
 		if !isLocalhostNameOrLoopback(host) {
-			return nil, errors.New("外网 --voice-api-base 必须使用 https://（仅本机 loopback 网关允许 http://）")
+			return nil, errors.New("外网 API Base URL 必须使用 https://（仅本机 loopback 网关允许 http://）")
 		}
-		if u.Port() == "" {
-			return nil, errors.New("本机 --voice-api-base 必须显式指定端口号")
+		p := strings.TrimSpace(u.Port())
+		if p == "" {
+			return nil, errors.New("本机 HTTP API Base URL 必须显式指定端口号")
+		}
+		pNum, perr := strconv.Atoi(p)
+		if perr != nil || pNum <= 0 || pNum > 65535 {
+			return nil, errors.New("本机 HTTP API Base URL 端口号必须在 1..65535 之间")
 		}
 		return u, nil
 	default:
-		return nil, fmt.Errorf("不支持的 --voice-api-base 协议: %s", scheme)
+		return nil, fmt.Errorf("不支持的 API Base URL 协议: %s", scheme)
 	}
 }
 
@@ -1112,6 +1135,8 @@ type voiceConciergeManager struct {
 	memoryMu           sync.Mutex
 	profilePath        string
 	profileMu          sync.Mutex
+	configPath         string
+	configMu           sync.Mutex
 	perf               *voicePerfStore
 	skipIPCheckForTest bool
 
@@ -1298,7 +1323,10 @@ func (vc *voiceConciergeManager) buildUpstreamClient() *http.Client {
 		TLSHandshakeTimeout:   voiceDialTimeout,
 		ForceAttemptHTTP2:     true,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if vc.skipIPCheckForTest {
+			vc.mu.Lock()
+			skipIP := vc.skipIPCheckForTest
+			vc.mu.Unlock()
+			if skipIP {
 				return dialer.DialContext(ctx, network, addr)
 			}
 			host, portStr, err := net.SplitHostPort(addr)
@@ -1368,6 +1396,7 @@ func (vc *voiceConciergeManager) currentConfig() VoiceConfig {
 func (vc *voiceConciergeManager) updateConfig(cfg VoiceConfig) {
 	vc.mu.Lock()
 	vc.cfg = cfg
+	vc.autoRoute = cfg.AutoRoute
 	// Clear cached per-session candidates so updated voice config takes effect on next turn.
 	for _, s := range vc.sessions {
 		if s != nil {
@@ -1516,7 +1545,12 @@ func (vc *voiceConciergeManager) registerRoutes(
 				routeMode = "auto"
 			}
 		} else {
-			hint = "未检测到本机可用轻量 HTTP 模型源（pi / claude / codex），请先完成任一 Agent 配置，或通过 voice.json / 本机 Ollama 配置外部轻量模型扩展"
+			hint = "未检测到本机可用轻量 HTTP 模型源（pi / claude / codex），可在手机端设置「自定义 API」，或运行 `iflyterm voice setup` 配置外部 API / 本机 Ollama"
+		}
+
+		apiBaseDisplay := ""
+		if routeMode == "external" {
+			apiBaseDisplay = redactVoiceBaseURL(effective.APIBase)
 		}
 
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -1526,10 +1560,12 @@ func (vc *voiceConciergeManager) registerRoutes(
 			"route_mode":            routeMode,
 			"route_source":          routeSource,
 			"api_base_host":         effective.APIBaseHost,
+			"api_base_display":      apiBaseDisplay,
 			"model":                 effective.Model,
 			"api_format":            effective.APIFormat,
 			"provider":              effective.Provider,
 			"no_key":                effective.NoKey,
+			"has_key":               effective.APIKey != "",
 			"hint":                  hint,
 			"active_voice_sessions": activeCount,
 			"perf_trace_enabled":    vc.perf != nil && vc.perf.IsEnabled(),
@@ -1741,10 +1777,15 @@ func (vc *voiceConciergeManager) registerRoutes(
 					return
 				}
 			}
+			vc.configMu.Lock()
+			defer vc.configMu.Unlock()
+
 			fc.Mode = "auto"
-			if err := saveVoiceConfigFile("", fc); err != nil {
-				http.Error(w, "保存 voice.json 失败", http.StatusInternalServerError)
-				return
+			if cfgPath := vc.resolveConfigPath(); cfgPath != "" {
+				if err := saveVoiceConfigFile(cfgPath, fc); err != nil {
+					http.Error(w, "保存 voice.json 失败", http.StatusInternalServerError)
+					return
+				}
 			}
 			apiFmt := fc.APIFormat
 			if apiFmt != "anthropic" {
@@ -1777,6 +1818,7 @@ func (vc *voiceConciergeManager) registerRoutes(
 
 	mux.HandleFunc("/api/voice/import-agent", handleImportAgent("auto"))
 	mux.HandleFunc("/api/voice/import-pi", handleImportAgent("pi"))
+	vc.registerConfigRoutes(mux, checkAuth)
 
 	mux.HandleFunc("/api/voice/session", func(w http.ResponseWriter, r *http.Request) {
 		if !checkAuth(w, r) {

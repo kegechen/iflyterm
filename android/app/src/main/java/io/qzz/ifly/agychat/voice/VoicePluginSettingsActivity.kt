@@ -12,13 +12,19 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.media.AudioAttributes
 import android.media.MediaPlayer
+import android.os.Build
 import android.os.Bundle
+import android.text.Editable
+import android.text.InputType
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.TouchDelegate
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
@@ -34,7 +40,9 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.checkbox.MaterialCheckBox
 import io.qzz.ifly.agychat.AgyChatApp
+import io.qzz.ifly.agychat.HostTag
 import io.qzz.ifly.agychat.MaxHeightScrollView
 import io.qzz.ifly.agychat.R
 import io.qzz.ifly.agychat.ThemeHelper
@@ -90,6 +98,10 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     private var cachedPcStatus: VoiceConciergeStatus? = null
     private var pcStatusError: String = ""
     private var pcStatusLoading: Boolean = true
+    private var pcStatusJob: Job? = null
+    private var pcStatusSeq: Long = 0L
+    private var savingExternalConfig: Boolean = false
+    private var resettingExternalConfig: Boolean = false
 
     private enum class PreviewPlaybackState {
         IDLE,
@@ -202,6 +214,8 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     override fun onDestroy() {
         mirrorRaceJob?.cancel()
         mirrorRaceJob = null
+        pcStatusJob?.cancel()
+        pcStatusJob = null
         dismissActiveSheet()
         previewStateListener = null
         stopVoicePreviewUi()
@@ -860,13 +874,18 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     }
 
     private fun refreshPcStatus(showToast: Boolean = false) {
+        val reqTag = AgyChatApp.instance.currentHostTag()
+        val seq = ++pcStatusSeq
+        pcStatusJob?.cancel()
         pcStatusLoading = true
         refreshUi()
-        scope.launch {
+        pcStatusJob = scope.launch {
             val res = withContext(Dispatchers.IO) {
-                runCatching { AgyChatApp.instance.api.fetchVoiceStatus() }
+                runCatching { AgyChatApp.instance.api.fetchVoiceStatus(reqTag) }
             }
-            if (!isActivityAlive()) return@launch
+            if (!isActivityAlive() || seq != pcStatusSeq || AgyChatApp.instance.currentHostTag() != reqTag) {
+                return@launch
+            }
             pcStatusLoading = false
             res.onSuccess { st ->
                 cachedPcStatus = st
@@ -1545,27 +1564,464 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
             else -> "通话时按当前会话自动分配前厅，无需单独配置"
         }
         showTrackedSheet {
+            val actions = mutableListOf(
+                ThemeHelper.SheetAction(
+                    title = "自定义 API（OpenAI / Anthropic / Ollama）",
+                    subtitle = "无本机 Agent 时填写自己的接口地址与密钥，保存后立即生效",
+                    onClick = { showCustomExternalApiSheet() }
+                ),
+                ThemeHelper.SheetAction(
+                    title = "从本机 Agent 导入",
+                    subtitle = "扫描本机 pi / Claude / Codex 轻量配置",
+                    onClick = { scanAndPickAgentProfile() }
+                )
+            )
+            if (st != null && st.routeMode == "external") {
+                actions.add(
+                    ThemeHelper.SheetAction(
+                        title = "恢复自动路由（本机 Agent）",
+                        subtitle = "清除自定义外部锁定，恢复按会话自动分配轻量前厅",
+                        onClick = { confirmResetRouteToAuto() }
+                    )
+                )
+            }
+            actions.add(
+                ThemeHelper.SheetAction(
+                    title = "复制电脑端配置命令",
+                    subtitle = "iflyterm voice setup",
+                    onClick = {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("iflyterm-voice-cmd", "iflyterm voice setup"))
+                        Toast.makeText(this, "已复制命令", Toast.LENGTH_SHORT).show()
+                    }
+                )
+            )
             ThemeHelper.showActionSheet(
                 context = this,
                 title = "电脑端模型路由",
                 subtitle = sub,
-                options = listOf(
-                    ThemeHelper.SheetAction(
-                        title = "指定默认模型源",
-                        subtitle = "扫描本机 pi / Claude / Codex 轻量配置",
-                        onClick = { scanAndPickAgentProfile() }
-                    ),
-                    ThemeHelper.SheetAction(
-                        title = "复制电脑端启动命令",
-                        subtitle = "iflyterm web --voice-from-agent auto",
-                        onClick = {
-                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("iflyterm-voice-cmd", "iflyterm web --voice-from-agent auto"))
-                            Toast.makeText(this, "已复制命令", Toast.LENGTH_SHORT).show()
-                        }
-                    )
+                options = actions
+            )
+        }
+    }
+
+    private fun normalizeOriginForKeyReuse(raw: String): String? {
+        val uri = runCatching { android.net.Uri.parse(raw.trim()) }.getOrNull() ?: return null
+        val scheme = uri.scheme?.lowercase(Locale.ROOT)?.trim().orEmpty()
+        val host = uri.host?.lowercase(Locale.ROOT)?.trim()?.trim('[', ']').orEmpty()
+        if (scheme.isEmpty() || host.isEmpty()) return null
+        val port = when {
+            uri.port > 0 -> uri.port
+            scheme == "https" -> 443
+            scheme == "http" -> 80
+            else -> return null
+        }
+        return "$scheme://$host:$port"
+    }
+
+    private fun extractCleanApiError(e: Throwable, fallback: String): String {
+        val raw = e.message?.trim().orEmpty()
+        val stripped = raw.replace(Regex("^HTTP\\s+\\d+:\\s*"), "").trim()
+        return stripped.ifBlank { fallback }
+    }
+
+    private fun showCustomExternalApiSheet() {
+        if (savingExternalConfig) {
+            Toast.makeText(this, "正在保存自定义配置，请稍候…", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val reqTag = AgyChatApp.instance.currentHostTag()
+        val st = cachedPcStatus
+        val wasExternal = st != null && st.routeMode == "external"
+        val existingFormat = if (wasExternal && st.apiFormat == "anthropic") "anthropic" else "openai"
+        val existingHasKey = wasExternal && st.hasKey && !st.noKey
+        val isNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        val badgeAccentColor = colorOf(R.color.accent_blue_text)
+        val rowRippleColor = withAlpha(colorOf(R.color.accent_blue), if (isNight) 44 else 32)
+        fun makeChoiceBg(selected: Boolean): RippleDrawable {
+            val content = ContextCompat.getDrawable(
+                this,
+                if (selected) R.drawable.bg_option_selected else R.drawable.bg_option_normal
+            )?.mutate()
+            val mask = roundedRect(Color.WHITE, dp(10).toFloat())
+            return RippleDrawable(ColorStateList.valueOf(rowRippleColor), content, mask)
+        }
+
+        showTrackedSheet {
+            val (sheet, root) = ThemeHelper.createStyledSheet(this)
+            sheet.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            root.addView(
+                ThemeHelper.createSheetHeader(
+                    this,
+                    title = "自定义前厅模型 API",
+                    subtitle = "支持任意 OpenAI 兼容、Anthropic 接口或本机 Ollama；密钥仅保存于电脑端受保护配置，保存后立即生效"
                 )
             )
+
+            var selectedFormat = existingFormat
+
+            val form = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, 0, 0, dp(6))
+            }
+
+            form.addView(ThemeHelper.createFieldLabel(this, "接口协议"))
+            val formatRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            fun buildFormatChip(id: String, label: String): TextView {
+                val initSelected = selectedFormat == id
+                return TextView(this).apply {
+                    text = if (initSelected) "$label  ✓" else label
+                    textSize = 13f
+                    setTypeface(typeface, Typeface.BOLD)
+                    gravity = Gravity.CENTER
+                    minimumHeight = dp(48)
+                    setTextColor(colorOf(R.color.text_primary))
+                    tag = initSelected
+                    background = makeChoiceBg(initSelected)
+                    setPadding(dp(10), dp(10), dp(10), dp(10))
+                    isClickable = true
+                    isFocusable = true
+                }
+            }
+            val chipOpenAi = buildFormatChip("openai", "OpenAI 兼容")
+            val chipAnthropic = buildFormatChip("anthropic", "Anthropic")
+
+            val initialBase = if (wasExternal) {
+                st.apiBaseDisplay.takeIf { it.isNotBlank() } ?: run {
+                    val h = st.apiBaseHost.trim()
+                    when {
+                        h.isBlank() || h == "local-gateway" || h == "ip-gateway" -> ""
+                        h.startsWith("http://", true) || h.startsWith("https://", true) -> h
+                        h.startsWith("127.0.0.1") || h.startsWith("localhost") || h.startsWith("[::1]") -> "http://$h/v1"
+                        selectedFormat == "anthropic" -> "https://$h"
+                        else -> "https://$h/v1"
+                    }
+                }
+            } else {
+                ""
+            }
+            val initialOrigin = if (existingHasKey) normalizeOriginForKeyReuse(initialBase) else null
+
+            form.addView(ThemeHelper.createFieldLabel(this, "API Base URL"))
+            val etBase = ThemeHelper.createStyledEditText(
+                this,
+                hintText = "https://api.deepseek.com/v1 或 http://127.0.0.1:11434/v1",
+                initialValue = initialBase
+            ).apply {
+                isSingleLine = true
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            }
+            form.addView(etBase, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+            form.addView(ThemeHelper.createFieldLabel(this, "模型 ID"))
+            val etModel = ThemeHelper.createStyledEditText(
+                this,
+                hintText = "deepseek-chat / gpt-4o-mini / qwen2.5:7b",
+                initialValue = if (wasExternal) st.model else ""
+            ).apply {
+                isSingleLine = true
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            }
+            form.addView(etModel, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+            val cbNoKey = MaterialCheckBox(this).apply {
+                text = "本机服务免 Key（仅限 127.0.0.1 / localhost，如 Ollama）"
+                textSize = 12.5f
+                setTextColor(colorOf(R.color.text_secondary))
+                isChecked = wasExternal && st.noKey
+                minimumHeight = dp(48)
+            }
+            form.addView(
+                cbNoKey,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(6)
+                }
+            )
+
+            val tvKeyLabel = ThemeHelper.createFieldLabel(this, "API Key")
+            form.addView(tvKeyLabel)
+            val etKey = ThemeHelper.createStyledEditText(
+                this,
+                hintText = "sk-...（外网接口必填，仅保存于电脑本地）",
+                initialValue = ""
+            ).apply {
+                isSingleLine = true
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+                }
+            }
+            form.addView(etKey, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+            fun canReuseKeyNow(): Boolean {
+                if (!existingHasKey || initialOrigin == null || cbNoKey.isChecked) return false
+                if (selectedFormat != existingFormat) return false
+                val curOrigin = normalizeOriginForKeyReuse(etBase.text?.toString().orEmpty()) ?: return false
+                return curOrigin == initialOrigin
+            }
+
+            fun updateKeyHint() {
+                etKey.hint = if (canReuseKeyNow()) {
+                    "已保存密钥，同地址同协议仅改模型可留空沿用"
+                } else {
+                    "sk-...（外网接口必填，仅保存于电脑本地）"
+                }
+            }
+
+            fun renderFormatChips() {
+                listOf(
+                    Triple("openai", "OpenAI 兼容", chipOpenAi),
+                    Triple("anthropic", "Anthropic", chipAnthropic)
+                ).forEach { (id, label, view) ->
+                    val sel = selectedFormat == id
+                    if (view.tag != sel) {
+                        view.tag = sel
+                        view.background = makeChoiceBg(sel)
+                    }
+                    view.text = if (sel) "$label  ✓" else label
+                    view.setTextColor(if (sel) badgeAccentColor else colorOf(R.color.text_primary))
+                }
+                updateKeyHint()
+            }
+            chipOpenAi.setOnClickListener {
+                if (savingExternalConfig) return@setOnClickListener
+                selectedFormat = "openai"
+                renderFormatChips()
+            }
+            chipAnthropic.setOnClickListener {
+                if (savingExternalConfig) return@setOnClickListener
+                selectedFormat = "anthropic"
+                renderFormatChips()
+            }
+            formatRow.addView(
+                chipOpenAi,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) }
+            )
+            formatRow.addView(
+                chipAnthropic,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            form.addView(formatRow, 1)
+
+            etBase.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                override fun afterTextChanged(s: Editable?) {
+                    updateKeyHint()
+                }
+            })
+
+            fun syncNoKeyUi(checked: Boolean) {
+                etKey.isEnabled = !checked && !savingExternalConfig
+                etKey.alpha = if (checked) 0.45f else 1f
+                tvKeyLabel.alpha = if (checked) 0.55f else 1f
+                if (checked) {
+                    etKey.setText("")
+                    etBase.hint = "http://127.0.0.1:11434/v1"
+                } else {
+                    etBase.hint = "https://api.deepseek.com/v1 或 http://127.0.0.1:11434/v1"
+                }
+                updateKeyHint()
+            }
+            renderFormatChips()
+            syncNoKeyUi(cbNoKey.isChecked)
+            cbNoKey.setOnCheckedChangeListener { _, isChecked -> syncNoKeyUi(isChecked) }
+
+            val maxH = (resources.displayMetrics.heightPixels * 0.58f).toInt()
+            val scroll = MaxHeightScrollView(this, maxH).apply {
+                isVerticalScrollBarEnabled = true
+                addView(form)
+            }
+            root.addView(
+                scroll,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            )
+            ThemeHelper.applyBottomSheetInsets(root, root.paddingBottom, scrollView = scroll, imeScrollReserveDp = 220f)
+
+            fun hideIme() {
+                runCatching {
+                    val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                    val focused = sheet.currentFocus
+                    focused?.clearFocus()
+                    val tok = focused?.windowToken ?: sheet.window?.decorView?.windowToken ?: root.windowToken
+                    if (tok != null) imm?.hideSoftInputFromWindow(tok, 0)
+                }
+            }
+
+            val btnRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(12), 0, 0)
+            }
+            val btnCancel = MaterialButton(
+                this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+            ).apply {
+                text = "取消"
+                textSize = 13.5f
+                setTextColor(colorOf(R.color.text_secondary))
+                setOnClickListener {
+                    if (savingExternalConfig) return@setOnClickListener
+                    hideIme()
+                    sheet.dismiss()
+                }
+            }
+            val btnSave = MaterialButton(this).apply {
+                text = "保存并生效"
+                textSize = 13.5f
+            }
+
+            fun setFormLocked(locked: Boolean) {
+                sheet.setCancelable(!locked)
+                sheet.setCanceledOnTouchOutside(!locked)
+                chipOpenAi.isEnabled = !locked
+                chipAnthropic.isEnabled = !locked
+                etBase.isEnabled = !locked
+                etModel.isEnabled = !locked
+                cbNoKey.isEnabled = !locked
+                etKey.isEnabled = !locked && !cbNoKey.isChecked
+                btnSave.isEnabled = !locked
+                btnSave.text = if (locked) "保存中…" else "保存并生效"
+                btnCancel.isEnabled = !locked
+            }
+
+            btnSave.setOnClickListener {
+                if (savingExternalConfig) return@setOnClickListener
+                if (AgyChatApp.instance.currentHostTag() != reqTag) {
+                    Toast.makeText(this, "当前主机已切换，请重新打开配置", Toast.LENGTH_SHORT).show()
+                    sheet.dismiss()
+                    return@setOnClickListener
+                }
+                val apiBase = etBase.text?.toString()?.trim().orEmpty()
+                val model = etModel.text?.toString()?.trim().orEmpty()
+                val apiKey = etKey.text?.toString()?.trim().orEmpty()
+                val noKey = cbNoKey.isChecked
+                if (apiBase.isBlank()) {
+                    Toast.makeText(this, "请填写 API Base URL", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                if (model.isBlank()) {
+                    Toast.makeText(this, "请填写模型 ID", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                if (!noKey && apiKey.isBlank() && !canReuseKeyNow()) {
+                    Toast.makeText(this, "请填写 API Key，或勾选本机免 Key", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                savingExternalConfig = true
+                setFormLocked(true)
+                hideIme()
+                scope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        runCatching {
+                            AgyChatApp.instance.api.saveVoiceExternalConfig(
+                                apiBase = apiBase,
+                                model = model,
+                                apiKey = apiKey,
+                                apiFormat = selectedFormat,
+                                noKey = noKey,
+                                hostTag = reqTag
+                            )
+                        }
+                    }
+                    savingExternalConfig = false
+                    if (!isActivityAlive() || AgyChatApp.instance.currentHostTag() != reqTag) {
+                        if (sheet.isShowing) runCatching { sheet.dismiss() }
+                        return@launch
+                    }
+                    res.onSuccess { saved ->
+                        cachedPcStatus = saved
+                        pcStatusError = ""
+                        refreshUi()
+                        val directModeHint = if (VoiceModelPluginStore.getEngineMode(this@VoicePluginSettingsActivity) == VoiceModelPluginStore.ENGINE_DIRECT_MAIN) {
+                            "（当前为直连主会话，切至轻量前厅即可使用）"
+                        } else {
+                            ""
+                        }
+                        Toast.makeText(
+                            this@VoicePluginSettingsActivity,
+                            "已启用自定义模型：${shortModelLabel(saved.model)}$directModeHint",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        if (sheet.isShowing) sheet.dismiss()
+                        refreshPcStatus()
+                    }.onFailure { e ->
+                        if (sheet.isShowing) {
+                            setFormLocked(false)
+                        }
+                        val msg = extractCleanApiError(e, "请检查参数与电脑连接")
+                        Toast.makeText(
+                            this@VoicePluginSettingsActivity,
+                            "保存失败：$msg",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
+            btnRow.addView(
+                btnCancel,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) }
+            )
+            btnRow.addView(
+                btnSave,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f)
+            )
+            root.addView(btnRow)
+
+            sheet.setOnDismissListener {
+                hideIme()
+                if (activeSheet === sheet) activeSheet = null
+            }
+            sheet.setContentView(root)
+            sheet.show()
+            sheet
+        }
+    }
+
+    private fun confirmResetRouteToAuto() {
+        if (resettingExternalConfig) return
+        val reqTag = AgyChatApp.instance.currentHostTag()
+        showTrackedSheet {
+            ThemeHelper.showConfirmSheet(
+                context = this,
+                title = "恢复自动路由",
+                message = "将清除电脑端自定义 API 配置（voice.json），并恢复自动探测本机 pi / Claude / Codex 轻量模型。是否继续？",
+                positiveText = "确认恢复",
+                negativeText = "取消",
+                isDangerous = true,
+                onPositive = { triggerResetRouteToAuto(reqTag) }
+            )
+        }
+    }
+
+    private fun triggerResetRouteToAuto(reqTag: HostTag = AgyChatApp.instance.currentHostTag()) {
+        if (resettingExternalConfig) return
+        if (AgyChatApp.instance.currentHostTag() != reqTag) {
+            Toast.makeText(this, "当前主机已切换，请重试", Toast.LENGTH_SHORT).show()
+            return
+        }
+        resettingExternalConfig = true
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching { AgyChatApp.instance.api.resetVoiceRouteToAuto(reqTag) }
+            }
+            resettingExternalConfig = false
+            if (!isActivityAlive() || AgyChatApp.instance.currentHostTag() != reqTag) return@launch
+            res.onSuccess { restored ->
+                cachedPcStatus = restored
+                pcStatusError = ""
+                refreshUi()
+                Toast.makeText(this@VoicePluginSettingsActivity, "已恢复自动路由", Toast.LENGTH_SHORT).show()
+                refreshPcStatus()
+            }.onFailure { e ->
+                val msg = extractCleanApiError(e, "请检查电脑连接")
+                Toast.makeText(
+                    this@VoicePluginSettingsActivity,
+                    "恢复失败：$msg",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
         }
     }
 
@@ -1585,11 +2041,12 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                     showTrackedSheet {
                         ThemeHelper.showConfirmSheet(
                             context = this@VoicePluginSettingsActivity,
-                            title = "未发现可用模型源",
-                            message = reasons.ifBlank { "电脑端暂未检测到 pi / Claude / Codex 配置。" },
-                            positiveText = "知道了",
-                            negativeText = null,
-                            onPositive = {}
+                            title = "未发现可用本机 Agent",
+                            message = (reasons.ifBlank { "电脑端暂未检测到 pi / Claude / Codex 配置。" }) +
+                                "\n\n你可以直接填写自己的 OpenAI 兼容 / Anthropic API 或本机 Ollama。",
+                            positiveText = "配置自定义 API",
+                            negativeText = "取消",
+                            onPositive = { showCustomExternalApiSheet() }
                         )
                     }
                     return@onSuccess
