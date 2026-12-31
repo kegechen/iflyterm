@@ -436,8 +436,14 @@ New-NetFirewallRule -DisplayName `$rn -Direction Inbound -Action Allow -Protocol
 }
 
 function Register-AndStartService([string]$exePath, [string]$webArgs, [string]$listenDesc) {
+    $conhostExe = Join-Path $env:SystemRoot 'System32\conhost.exe'
+    $useHeadlessConhost = ([System.Environment]::OSVersion.Version.Build -ge 18362) -and (Test-Path -LiteralPath $conhostExe)
     if ($DryRun) {
-        Write-Ok "[DryRun] 将注册计划任务 $taskName -> `"$exePath`" $webArgs"
+        if ($useHeadlessConhost) {
+            Write-Ok "[DryRun] 将注册计划任务 $taskName -> `"$conhostExe`" --headless -- `"$exePath`" $webArgs"
+        } else {
+            Write-Ok "[DryRun] 将注册计划任务 $taskName -> `"$exePath`" $webArgs"
+        }
         return $true
     }
     Stop-ExistingWebDaemons $exePath
@@ -451,7 +457,13 @@ function Register-AndStartService([string]$exePath, [string]$webArgs, [string]$l
     }
 
     $taskUserId = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-    $action = New-ScheduledTaskAction -Execute $exePath -Argument $webArgs
+    # Run via `conhost.exe --headless` (Win10 1903 build 18362+ / Win11 inbox) so Task Scheduler's
+    # InteractiveToken trigger never flashes a visible CMD window for the CUI launcher.
+    if ($useHeadlessConhost) {
+        $action = New-ScheduledTaskAction -Execute $conhostExe -Argument "--headless -- `"$exePath`" $webArgs"
+    } else {
+        $action = New-ScheduledTaskAction -Execute $exePath -Argument $webArgs
+    }
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $taskUserId
     $settings = New-ScheduledTaskSettingsSet `
         -AllowStartIfOnBatteries `

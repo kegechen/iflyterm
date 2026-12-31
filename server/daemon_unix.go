@@ -7,6 +7,10 @@ import (
 	"syscall"
 )
 
+func configureHiddenCmd(cmd *exec.Cmd) {
+	_ = cmd
+}
+
 func configureDetachedDaemonCmd(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Setsid: true,

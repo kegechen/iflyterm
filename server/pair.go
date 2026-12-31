@@ -333,7 +333,9 @@ func detectPairInfo(port int, scheme string) pairInfo {
 	}
 	info.TailscaleInstalled = true
 
-	out, err := exec.Command(tsExe, "status", "--json").Output()
+	cmd := exec.Command(tsExe, "status", "--json")
+	configureHiddenCmd(cmd)
+	out, err := cmd.Output()
 	if err != nil || len(out) == 0 {
 		info.TailscaleState = "unreachable"
 		info.TailscaleIP = detectTailscaleIPv4()
