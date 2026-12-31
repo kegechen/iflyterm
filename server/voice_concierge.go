@@ -1536,6 +1536,7 @@ func (vc *voiceConciergeManager) registerRoutes(
 		routeMode := "disabled"
 		routeSource := ""
 		hint := ""
+		gatewayReachable := true
 		if len(cands) > 0 {
 			effective = cands[0].Config
 			routeSource = cands[0].Source
@@ -1543,6 +1544,10 @@ func (vc *voiceConciergeManager) registerRoutes(
 				routeMode = "external"
 			} else {
 				routeMode = "auto"
+			}
+			if _, ok := probeLoopbackVoiceGateway(effective.APIBase); !ok {
+				gatewayReachable = false
+				hint = "本机模型网关未启动或无法连接，请先启动本地模型代理服务"
 			}
 		} else {
 			hint = "未检测到本机可用轻量 HTTP 模型源（pi / claude / codex），可在手机端设置「自定义 API」，或运行 `iflyterm voice setup` 配置外部 API / 本机 Ollama"
@@ -1557,6 +1562,7 @@ func (vc *voiceConciergeManager) registerRoutes(
 		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"enabled":               effective.Enabled,
+			"gateway_reachable":     gatewayReachable,
 			"route_mode":            routeMode,
 			"route_source":          routeSource,
 			"api_base_host":         effective.APIBaseHost,
@@ -1778,11 +1784,10 @@ func (vc *voiceConciergeManager) registerRoutes(
 				}
 			}
 			vc.configMu.Lock()
-			defer vc.configMu.Unlock()
-
 			fc.Mode = "auto"
 			if cfgPath := vc.resolveConfigPath(); cfgPath != "" {
 				if err := saveVoiceConfigFile(cfgPath, fc); err != nil {
+					vc.configMu.Unlock()
 					http.Error(w, "保存 voice.json 失败", http.StatusInternalServerError)
 					return
 				}
@@ -1804,14 +1809,22 @@ func (vc *voiceConciergeManager) registerRoutes(
 				APIKey:           fc.APIKey,
 				NoKey:            fc.NoKey,
 			})
+			vc.configMu.Unlock()
+			_, gwReachable := probeLoopbackVoiceGateway(fc.APIBase)
+			warning := ""
+			if !gwReachable {
+				warning = fmt.Sprintf("已导入 %s 配置，但本机模型网关当前未启动，请先启动后再开启语音前厅", fc.Provider)
+			}
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"ok":            true,
-				"model":         fc.Model,
-				"api_format":    apiFmt,
-				"provider":      fc.Provider,
-				"api_base_host": redactVoiceHostLabel(parsedURL),
+				"ok":                true,
+				"gateway_reachable": gwReachable,
+				"warning":           warning,
+				"model":             fc.Model,
+				"api_format":        apiFmt,
+				"provider":          fc.Provider,
+				"api_base_host":     redactVoiceHostLabel(parsedURL),
 			})
 		}
 	}
@@ -2592,12 +2605,9 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 				vc.recordInterruptedTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, finalSpoken.String())
 				return
 			}
-			kind := "upstream_error"
-			if errors.Is(err, context.DeadlineExceeded) {
-				kind = "upstream_timeout"
-			}
-			span.MarkError("upstream", kind)
-			sw.writeEvent("error", map[string]any{"message": sanitizeUpstreamError(err)})
+			errCode, errMsg := classifyUpstreamError(err)
+			span.MarkError("upstream", errCode)
+			sw.writeEvent("error", map[string]any{"code": errCode, "message": errMsg})
 			return
 		}
 
@@ -6650,15 +6660,90 @@ func scrubSensitiveTokens(s string) string {
 	return s
 }
 
-func sanitizeUpstreamError(err error) string {
+func probeLoopbackVoiceGateway(apiBase string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(apiBase))
+	if err != nil || u == nil {
+		return "", true
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		return "", true
+	}
+	port := strings.TrimSpace(u.Port())
+	if port == "" {
+		if strings.EqualFold(u.Scheme, "https") {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	hp := net.JoinHostPort(host, port)
+	conn, err := net.DialTimeout("tcp", hp, 250*time.Millisecond)
+	if err != nil {
+		return hp, false
+	}
+	_ = conn.Close()
+	return hp, true
+}
+
+var reUpstreamHTTPStatus = regexp.MustCompile(`(?i)\bHTTP\s+(\d{3})\b`)
+
+func classifyUpstreamError(err error) (string, string) {
 	if err == nil {
-		return ""
+		return "", ""
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return "前厅思考超时，请再说一次"
+		return "upstream_timeout", "前厅思考超时，请再说一次"
 	}
-	msg := scrubSensitiveTokens(err.Error())
-	return truncateRunes(msg, 180)
+	raw := scrubSensitiveTokens(err.Error())
+	low := strings.ToLower(raw)
+
+	// Check explicit upstream HTTP status responses BEFORE loopback dial heuristics
+	// so a remote gateway's HTTP 502 body mentioning an internal 127.0.0.1 backend
+	// is never misclassified as local PC gateway down.
+	if hm := reUpstreamHTTPStatus.FindStringSubmatch(raw); len(hm) > 1 {
+		if codeNum, convErr := strconv.Atoi(hm[1]); convErr == nil {
+			switch {
+			case codeNum == http.StatusUnauthorized || codeNum == http.StatusForbidden:
+				return "upstream_auth", "模型鉴权失败（HTTP 401/403），请检查 API Key 或重新登录模型网关"
+			case codeNum == http.StatusNotFound:
+				return "upstream_model_not_found", "模型接口或模型名不可用（HTTP 404），请检查模型配置"
+			case codeNum == http.StatusTooManyRequests:
+				return "upstream_rate_limit", "模型服务请求限流（HTTP 429），请稍后再试"
+			case codeNum >= 500 && codeNum <= 599:
+				return "upstream_server_error", "模型服务返回异常（HTTP 5xx），请稍后再试"
+			}
+		}
+	}
+
+	isRefused := strings.Contains(low, "connection refused") ||
+		strings.Contains(low, "actively refused") ||
+		strings.Contains(low, "connectex")
+	if isRefused && (strings.Contains(low, "127.0.0.1") || strings.Contains(low, "localhost") || strings.Contains(low, "::1")) {
+		return "upstream_gateway_down", "电脑端本地模型网关未启动或拒绝连接，请先启动本地模型代理服务"
+	}
+
+	var netErr net.Error
+	isNetErr := errors.As(err, &netErr)
+	if (isNetErr && netErr.Timeout()) ||
+		strings.Contains(low, "tls handshake timeout") ||
+		strings.Contains(low, "i/o timeout") ||
+		strings.Contains(low, "context deadline exceeded") {
+		return "upstream_timeout", "前厅思考超时，请再说一次"
+	}
+	if isNetErr || isRefused ||
+		strings.Contains(low, "dial tcp") ||
+		strings.Contains(low, "no such host") ||
+		strings.Contains(low, "connection reset") ||
+		strings.Contains(low, "unexpected eof") {
+		return "upstream_network", "电脑端连接模型服务出现网络错误，请检查网络或代理设置"
+	}
+	return "upstream_error", truncateRunes(raw, 180)
+}
+
+func sanitizeUpstreamError(err error) string {
+	_, msg := classifyUpstreamError(err)
+	return msg
 }
 
 func isSensitiveVoiceFileName(name string) bool {

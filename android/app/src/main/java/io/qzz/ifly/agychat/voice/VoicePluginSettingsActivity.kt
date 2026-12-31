@@ -632,6 +632,8 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
 
         // Hero card
         val pc = cachedPcStatus
+        val isDirectMain = VoiceModelPluginStore.getEngineMode(this) == VoiceModelPluginStore.ENGINE_DIRECT_MAIN
+        val gatewayDown = !isDirectMain && pc != null && pc.enabled && !pc.gatewayReachable
         heroTitle.text = if (hasInstalled) {
             "$assistantName · 语音通话已启用"
         } else {
@@ -640,6 +642,8 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         heroSub.text = when {
             installing -> "正在下载并校验离线模型..."
             pcStatusLoading -> "正在检查电脑端连接..."
+            gatewayDown -> pc?.hint?.ifBlank { "电脑端本地模型网关未启动，请先启动本地模型代理服务" }
+                ?: "电脑端本地模型网关未启动，请先启动本地模型代理服务"
             pc != null && pc.enabled -> {
                 if (pc.routeMode == "external") {
                     "自定义外部模型 · ${shortModelLabel(pc.model)}"
@@ -651,11 +655,12 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
             pcStatusError.isNotBlank() -> "未连接电脑 · 仍可管理离线模型"
             else -> "安装后会话输入框旁自动出现通话按钮"
         }
-        val ready = hasInstalled && (pc == null || pc.enabled)
+        val ready = hasInstalled && (pc == null || (pc.enabled && !gatewayDown))
         heroBadge.text = when {
             installing -> "下载中"
-            hasInstalled -> "已就绪"
-            else -> "未安装"
+            !hasInstalled -> "未安装"
+            gatewayDown -> "网关未启动"
+            else -> "已就绪"
         }
         val badgeTextColor = when {
             installing -> colorOf(R.color.accent_blue_text)
@@ -689,10 +694,10 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         valMirrorHost.text = VoiceModelPluginStore.getMirrorListSummary(this)
         valEngineMode.text = VoiceModelPluginStore.getEngineModeShortLabel(this)
 
-        val isDirectMain = VoiceModelPluginStore.getEngineMode(this) == VoiceModelPluginStore.ENGINE_DIRECT_MAIN
         valPcRoute.text = when {
             isDirectMain -> "主会话直通（无需额外模型）"
             pcStatusLoading -> "检测中"
+            gatewayDown -> "本地网关未启动"
             pc != null && pc.enabled -> {
                 if (pc.routeMode == "external") {
                     "外部 · ${shortModelLabel(pc.model)}"
@@ -2075,8 +2080,17 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                 runCatching { AgyChatApp.instance.api.importVoiceConfigFromAgent(source = source) }
             }
             if (!isActivityAlive()) return@launch
-            result.onSuccess {
-                Toast.makeText(this@VoicePluginSettingsActivity, "已切换为 $source 模型源", Toast.LENGTH_SHORT).show()
+            result.onSuccess { imported ->
+                val toastMsg = if (!imported.gatewayReachable && imported.hint.isNotBlank()) {
+                    imported.hint
+                } else {
+                    "已切换为 $source 模型源"
+                }
+                Toast.makeText(
+                    this@VoicePluginSettingsActivity,
+                    toastMsg,
+                    if (!imported.gatewayReachable) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
+                ).show()
                 refreshPcStatus()
             }.onFailure { e ->
                 Toast.makeText(this@VoicePluginSettingsActivity, "切换失败：${e.message ?: "请检查电脑连接"}", Toast.LENGTH_LONG).show()

@@ -689,6 +689,124 @@ object VoiceTurnController {
         }
         return sb.toString()
     }
+
+    data class VoiceErrorPresentation(
+        val spokenPrompt: String,
+        val statusHint: String,
+        val perfStage: String,
+        val perfKind: String,
+        val retryableTransport: Boolean
+    )
+
+    private val HTTP_STATUS_REGEX = Regex("HTTP\\s+(\\d{3})", RegexOption.IGNORE_CASE)
+
+    fun classifyVoiceTurnError(message: String, errorCode: String = ""): VoiceErrorPresentation {
+        val code = errorCode.trim().lowercase(Locale.ROOT)
+        val msg = message.trim()
+        val low = msg.lowercase(Locale.ROOT)
+
+        if (code == "upstream_gateway_down" ||
+            (code != "transport_error" && (
+                msg.contains("模型网关未启动") ||
+                    msg.contains("本地模型网关") ||
+                    ((low.contains("127.0.0.1") || low.contains("localhost") || low.contains("::1")) &&
+                        (low.contains("connectex") || low.contains("connection refused") || low.contains("actively refused")))
+                ))
+        ) {
+            return VoiceErrorPresentation(
+                spokenPrompt = "电脑端模型网关未启动或无法连接，请检查电脑模型服务。",
+                statusHint = "电脑端模型网关未启动，请检查模型服务",
+                perfStage = "upstream",
+                perfKind = "upstream_gateway_down",
+                retryableTransport = false
+            )
+        }
+
+        val httpCode = HTTP_STATUS_REGEX.find(msg)?.groupValues?.getOrNull(1)
+        if (code == "upstream_auth" || code == "upstream_model_not_found" ||
+            httpCode == "401" || httpCode == "403" || httpCode == "404" ||
+            msg.contains("鉴权失败") || msg.contains("模型不可用") || msg.contains("未检测到本机可用")
+        ) {
+            val kind = when {
+                code.isNotEmpty() -> code
+                httpCode != null -> "http_$httpCode"
+                else -> "upstream_config"
+            }
+            return VoiceErrorPresentation(
+                spokenPrompt = "模型配置或鉴权出错，请检查语音模型设置。",
+                statusHint = "模型配置异常，请检查语音模型设置",
+                perfStage = "upstream",
+                perfKind = kind,
+                retryableTransport = false
+            )
+        }
+
+        if (code == "upstream_rate_limit" || httpCode == "429" || msg.contains("限流")) {
+            return VoiceErrorPresentation(
+                spokenPrompt = "模型请求太频繁了，请稍后再试。",
+                statusHint = "模型请求限流，请稍后重试",
+                perfStage = "upstream",
+                perfKind = "upstream_rate_limit",
+                retryableTransport = false
+            )
+        }
+
+        if (code == "upstream_timeout" || msg.contains("超时") || low.contains("timeout") || low.contains("timed out")) {
+            val isUpstream = code.startsWith("upstream") || msg.contains("前厅")
+            return VoiceErrorPresentation(
+                spokenPrompt = "前厅响应超时了，请再说一次。",
+                statusHint = "响应超时，可点击重试或重新说话",
+                perfStage = if (isUpstream) "upstream" else "network",
+                perfKind = if (isUpstream) "upstream_timeout" else "net_timeout",
+                retryableTransport = false
+            )
+        }
+
+        if (code == "upstream_server_error" || (httpCode != null && httpCode.startsWith("5"))) {
+            return VoiceErrorPresentation(
+                spokenPrompt = "模型服务暂时异常，请稍后再试。",
+                statusHint = "模型服务异常，可点击重试",
+                perfStage = "upstream",
+                perfKind = if (httpCode != null) "http_$httpCode" else "upstream_server_error",
+                retryableTransport = false
+            )
+        }
+
+        val isTransport = code == "transport_error" ||
+            msg.contains("SSE 连接中断") ||
+            msg.contains("SSE 流意外中断") ||
+            msg.contains("网络连接错误") ||
+            msg.contains("网络连接中断") ||
+            msg.contains("空响应流")
+        val isNetwork = isTransport ||
+            code == "upstream_network" ||
+            msg.contains("网络错误") ||
+            low.contains("unable to resolve host") ||
+            low.contains("socketexception") ||
+            low.contains("broken pipe") ||
+            low.contains("connection reset") ||
+            low.contains("eofexception") ||
+            low.contains("failed to connect") ||
+            low.contains("no route to host") ||
+            low.contains("no such host")
+        if (isNetwork) {
+            return VoiceErrorPresentation(
+                spokenPrompt = "刚才出现网络错误，请检查网络后重试。",
+                statusHint = "网络错误，可点击重试或重新说话",
+                perfStage = "network",
+                perfKind = if (code == "upstream_network") "upstream_network" else "network_error",
+                retryableTransport = isTransport
+            )
+        }
+
+        return VoiceErrorPresentation(
+            spokenPrompt = "前厅处理出错了，请检查模型状态或重试。",
+            statusHint = "请求失败，可点击重试或重新说话",
+            perfStage = "upstream",
+            perfKind = code.ifBlank { httpCode?.let { "http_$it" } ?: "sse_error" },
+            retryableTransport = false
+        )
+    }
 }
 
 /**

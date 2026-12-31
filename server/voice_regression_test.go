@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1187,5 +1189,118 @@ func TestVoiceRegressionNeedsReviewDecisionDispatchesDirectly(t *testing.T) {
 	}, stateRunning, true)
 	if err != nil || mode != "queued" || len(mgr.queues.List("conv-nr-1", 999999)) != 1 {
 		t.Fatalf("expected stateRunning queued, got mode=%q err=%v qlen=%d", mode, err, len(mgr.queues.List("conv-nr-1", 999999)))
+	}
+}
+
+func TestClassifyUpstreamErrorAndLoopbackProbe(t *testing.T) {
+	cases := []struct {
+		name     string
+		err      error
+		wantCode string
+		wantSub  string
+	}{
+		{
+			name:     "loopback refused",
+			err:      errors.New(`Post "http://127.0.0.1:3425/v1/messages": dial tcp 127.0.0.1:3425: connectex: No connection could be made because the target machine actively refused it.`),
+			wantCode: "upstream_gateway_down",
+			wantSub:  "本地模型网关未启动",
+		},
+		{
+			name:     "auth 401",
+			err:      errors.New("上游模型返回 HTTP 401: invalid api key sk-secret1234567890"),
+			wantCode: "upstream_auth",
+			wantSub:  "鉴权失败",
+		},
+		{
+			name:     "model 404",
+			err:      errors.New("上游模型返回 HTTP 404: model not found"),
+			wantCode: "upstream_model_not_found",
+			wantSub:  "HTTP 404",
+		},
+		{
+			name:     "rate limit 429",
+			err:      errors.New("上游模型返回 HTTP 429: too many requests"),
+			wantCode: "upstream_rate_limit",
+			wantSub:  "限流",
+		},
+		{
+			name:     "server 502",
+			err:      errors.New("上游模型返回 HTTP 502: bad gateway"),
+			wantCode: "upstream_server_error",
+			wantSub:  "HTTP 5xx",
+		},
+		{
+			name:     "timeout",
+			err:      context.DeadlineExceeded,
+			wantCode: "upstream_timeout",
+			wantSub:  "超时",
+		},
+		{
+			name:     "loopback ipv6 refused",
+			err:      errors.New(`Post "http://[::1]:3425/v1/chat/completions": dial tcp [::1]:3425: connection refused`),
+			wantCode: "upstream_gateway_down",
+			wantSub:  "本地模型网关未启动",
+		},
+		{
+			name:     "remote 502 mentioning backend 127.0.0.1 must stay server error",
+			err:      errors.New(`上游模型返回 HTTP 502: dial tcp 127.0.0.1:9000: connection refused`),
+			wantCode: "upstream_server_error",
+			wantSub:  "HTTP 5xx",
+		},
+		{
+			name:     "anthropic 529 overloaded",
+			err:      errors.New(`上游模型返回 HTTP 529: overloaded`),
+			wantCode: "upstream_server_error",
+			wantSub:  "HTTP 5xx",
+		},
+		{
+			name:     "tls handshake timeout string",
+			err:      errors.New(`Post "https://api.example.com/v1/chat/completions": net/http: TLS handshake timeout`),
+			wantCode: "upstream_timeout",
+			wantSub:  "超时",
+		},
+		{
+			name:     "remote network error",
+			err:      errors.New(`Post "https://api.example.com/v1/chat/completions": dial tcp: lookup api.example.com: no such host`),
+			wantCode: "upstream_network",
+			wantSub:  "网络错误",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, msg := classifyUpstreamError(tc.err)
+			if code != tc.wantCode {
+				t.Fatalf("code=%q want %q (msg=%q)", code, tc.wantCode, msg)
+			}
+			if !strings.Contains(msg, tc.wantSub) {
+				t.Fatalf("msg=%q want substring %q", msg, tc.wantSub)
+			}
+			if strings.Contains(msg, "sk-secret1234567890") {
+				t.Fatalf("msg leaked secret: %q", msg)
+			}
+			if strings.Contains(msg, "3425") {
+				t.Fatalf("msg leaked local gateway port: %q", msg)
+			}
+		})
+	}
+
+	// Non-loopback URL must skip local TCP probe and return reachable=true immediately.
+	if hp, ok := probeLoopbackVoiceGateway("https://api.deepseek.com/v1"); hp != "" || !ok {
+		t.Fatalf("expected non-loopback skipped, got hp=%q ok=%v", hp, ok)
+	}
+
+	// Real loopback listener: reachable when open, unreachable after close.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+	addr := ln.Addr().String()
+	if hp, ok := probeLoopbackVoiceGateway("http://" + addr + "/v1"); !ok || hp != addr {
+		_ = ln.Close()
+		t.Fatalf("expected live loopback reachable, got hp=%q ok=%v", hp, ok)
+	}
+	_ = ln.Close()
+	if hp, ok := probeLoopbackVoiceGateway("http://" + addr + "/v1"); ok || hp != addr {
+		t.Fatalf("expected closed loopback unreachable, got hp=%q ok=%v", hp, ok)
 	}
 }

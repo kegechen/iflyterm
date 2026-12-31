@@ -48,7 +48,9 @@ data class VoiceConciergeStatus(
     val routeSource: String = "",
     val perfTraceEnabled: Boolean? = null,
     val hasKey: Boolean = false,
-    val apiBaseDisplay: String = ""
+    val apiBaseDisplay: String = "",
+    val gatewayReachable: Boolean = true,
+    val hint: String = ""
 )
 
 data class VoiceAgentProfileInfo(
@@ -114,7 +116,7 @@ interface VoiceChatStreamListener {
     fun onAutoDispatched(deliveryMode: String, summary: String, reason: String = "") {}
     fun onHangup(reason: String, farewell: String) {}
     fun onDone(fullText: String, deferredToPush: Boolean = false) {}
-    fun onError(message: String) {}
+    fun onError(message: String, errorCode: String = "") {}
 }
 
 data class BtwTurnMessage(
@@ -1945,7 +1947,9 @@ class AgyApiClient(
             routeSource = obj.optString("route_source", ""),
             perfTraceEnabled = if (obj.has("perf_trace_enabled")) obj.optBoolean("perf_trace_enabled", false) else null,
             hasKey = obj.optBoolean("has_key", false),
-            apiBaseDisplay = obj.optString("api_base_display", "")
+            apiBaseDisplay = obj.optString("api_base_display", ""),
+            gatewayReachable = obj.optBoolean("gateway_reachable", true),
+            hint = obj.optString("hint", "")
         )
     }
 
@@ -1997,7 +2001,9 @@ class AgyApiClient(
             apiFormat = obj.optString("api_format", "openai"),
             provider = obj.optString("provider", ""),
             noKey = false,
-            activeSessions = 0
+            activeSessions = 0,
+            gatewayReachable = obj.optBoolean("gateway_reachable", true),
+            hint = obj.optString("warning", "")
         )
     }
 
@@ -2397,7 +2403,7 @@ class AgyApiClient(
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 if (!call.isCanceled()) {
-                    listener.onError(e.message ?: "网络连接中断")
+                    listener.onError(e.message ?: "网络连接错误", "transport_error")
                 }
             }
 
@@ -2406,12 +2412,12 @@ class AgyApiClient(
                 response.use { resp ->
                     if (!resp.isSuccessful) {
                         val errBody = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
-                        listener.onError("HTTP ${resp.code}: ${errBody.take(160)}")
+                        listener.onError("HTTP ${resp.code}: ${errBody.take(160)}", "http_${resp.code}")
                         return
                     }
                     val source = resp.body?.source()
                     if (source == null) {
-                        listener.onError("空响应流")
+                        listener.onError("空响应流", "transport_error")
                         return
                     }
                     var currentEvent = ""
@@ -2498,17 +2504,20 @@ class AgyApiClient(
                                     }
                                     "error" -> {
                                         sawError = true
-                                        listener.onError(obj.optString("message", "前厅返回错误"))
+                                        listener.onError(
+                                            obj.optString("message", "前厅返回错误"),
+                                            obj.optString("code", "")
+                                        )
                                     }
                                 }
                             }
                         }
                         if (!call.isCanceled() && !sawDone && !sawError) {
-                            listener.onError("SSE 流意外中断（可能发生网络切换），可重试当前轮")
+                            listener.onError("SSE 流意外中断（发生网络错误），可重试当前轮", "transport_error")
                         }
                     } catch (e: IOException) {
                         if (!call.isCanceled() && !sawDone && !sawError) {
-                            listener.onError("SSE 连接中断: ${e.message ?: "网络波动"}")
+                            listener.onError("SSE 连接中断: ${e.message ?: "网络错误"}", "transport_error")
                         }
                     }
                 }

@@ -2930,18 +2930,19 @@ class VoiceSessionService : Service() {
                     }
                 }
 
-                override fun onError(message: String) {
+                override fun onError(message: String, errorCode: String) {
                     if (turnGen != ttsGeneration.get() || stopping.get() || autoConfirmedThisTurn.get()) return
                     if (hangingUp.get()) {
                         turnPerf?.finishAndReport("hangup")
                         stopSessionAndSelf()
                         return
                     }
-                    DiagLogStore.log("Voice", "sse onError: $message")
+                    DiagLogStore.log("Voice", "sse onError: code=$errorCode msg=$message")
                     sseTurnDone.set(true)
+                    val presentation = VoiceTurnController.classifyVoiceTurnError(message, errorCode)
                     val shouldRetry = allowAutoRetry &&
                         accumulated.isEmpty() &&
-                        (message.contains("中断") || message.contains("波动"))
+                        presentation.retryableTransport
                     if (shouldRetry) {
                         // Discard failed-attempt tracker silently so retry produces a single clean perf record.
                         turnPerf?.discardWithoutReporting()
@@ -2955,13 +2956,7 @@ class VoiceSessionService : Service() {
                         return
                     }
                     if (turnPerf != null) {
-                        val httpMatch = Regex("HTTP\\s+(\\d{3})", RegexOption.IGNORE_CASE).find(message)
-                        val errKind = when {
-                            httpMatch != null -> "http_${httpMatch.groupValues[1]}"
-                            message.contains("超时") || message.contains("timeout", ignoreCase = true) -> "net_timeout"
-                            else -> "sse_error"
-                        }
-                        turnPerf.markError("network", errKind)
+                        turnPerf.markError(presentation.perfStage, presentation.perfKind)
                         turnPerf.finishAndReport()
                         activeTurnPerfRef.compareAndSet(turnPerf, null)
                     }
@@ -2969,12 +2964,12 @@ class VoiceSessionService : Service() {
                     updateState {
                         it.copy(
                             phase = Phase.LISTENING,
-                            statusHint = "请求失败，可点击重试或重新说话",
+                            statusHint = presentation.statusHint,
                             lastFailedTurnText = text,
                             lastFailedTurnId = turnId
                         )
                     }
-                    speakQuickPrompt("刚才网络波动了，请再说一次。")
+                    speakQuickPrompt(presentation.spokenPrompt)
                 }
             }
             )
