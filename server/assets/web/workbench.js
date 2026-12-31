@@ -338,8 +338,50 @@ export class MonitorPanelController {
       if (!this.active || gen !== this.refreshGen) return;
       this.loadingBuilds = false;
       const errMsg = (e && e.message) ? e.message : String(e || '未知错误');
-      this.mountEl.innerHTML = '<div class="empty-hint">监控加载失败：' + escapeHtml(errMsg) + '</div>';
+      this.renderError(t, errMsg);
     }
+  }
+
+  renderError(t, errMsg) {
+    const d = this.data || {};
+    const activeCid = (t && t.conversationId) || d.conversation_id || '';
+    const ctx = d.context || {};
+    const scopeTitle = cleanDisplayTitle(ctx.active_title || (t && t.title)) || shortConvId(activeCid) || (t && t.boundPid ? ('终端 #' + t.boundPid) : '当前会话');
+    const scopeShort = shortConvId(activeCid);
+    const sessions = Array.isArray(d.sessions) ? d.sessions : [];
+    const tasks = Array.isArray(d.tasks) ? d.tasks : [];
+    const localBuilds = Array.isArray(d.local_builds) ? d.local_builds : [];
+    const runningTasksCount = tasks.filter(x => x.status === 'running').length + localBuilds.length;
+
+    const html = '<div class="mon-scope-bar">'
+      + '<span class="mon-scope-tag">会话监控</span>'
+      + '<span class="mon-scope-title" title="' + escapeHtml(scopeTitle) + '">' + escapeHtml(scopeTitle) + (scopeShort ? ' · ' + escapeHtml(scopeShort) : '') + '</span>'
+      + '</div>'
+      + '<div class="mon-subtabs">'
+      + '<button type="button" class="mon-subtab' + (this.subTab === 'sessions' ? ' active' : '') + '" data-mtab="sessions">会话' + (sessions.length ? ' (' + sessions.length + ')' : '') + '</button>'
+      + '<button type="button" class="mon-subtab' + (this.subTab === 'tasks' ? ' active' : '') + '" data-mtab="tasks">任务' + (runningTasksCount > 0 ? ' (' + runningTasksCount + ')' : (tasks.length ? ' (' + tasks.length + ')' : '')) + '</button>'
+      + '<button type="button" class="mon-subtab' + (this.subTab === 'context' ? ' active' : '') + '" data-mtab="context">Context</button>'
+      + '<button type="button" class="mini-btn" data-mact="refresh" title="刷新（任务页同时查询远端构建）" style="margin-left:auto">↻</button>'
+      + '</div>'
+      + '<div class="mon-body">'
+      + '<div class="state-error-card" role="alert">'
+      + '<div class="state-error-title">监控数据加载失败</div>'
+      + '<div class="state-error-msg">' + escapeHtml(errMsg) + '</div>'
+      + '<button type="button" class="btn-secondary" data-mact="retry">重试</button>'
+      + '</div>'
+      + '</div>';
+    this.mountEl.innerHTML = html;
+
+    this.mountEl.querySelectorAll('[data-mtab]').forEach(btn => {
+      btn.onclick = () => {
+        this.subTab = btn.dataset.mtab;
+        this.refresh(this.subTab === 'tasks' || this.lastRbuildLoaded, true);
+      };
+    });
+    const refBtn = this.mountEl.querySelector('[data-mact="refresh"]');
+    if (refBtn) refBtn.onclick = () => this.refresh(this.subTab === 'tasks' || this.lastRbuildLoaded, true);
+    const retryBtn = this.mountEl.querySelector('[data-mact="retry"]');
+    if (retryBtn) retryBtn.onclick = () => this.refresh(this.subTab === 'tasks' || this.lastRbuildLoaded, true);
   }
 
   render() {
@@ -502,7 +544,7 @@ export class MonitorPanelController {
         + '<div class="ctx-meta-list">'
         + '<div class="ctx-meta-row"><span>输入 / 缓存读 / 输出</span><span class="ctx-meta-val">'
         + escapeHtml((ctx.input_tokens || 0).toLocaleString() + ' / ' + (ctx.cache_read_tokens || 0).toLocaleString() + ' / ' + (ctx.output_tokens || 0).toLocaleString()) + '</span></div>'
-        + (activeCid ? '<div class="ctx-meta-row"><span>会话 ID</span><span class="ctx-meta-val" data-copy-val="' + escapeHtml(activeCid) + '" style="cursor:pointer;color:var(--accent-blue)" title="点击复制">' + escapeHtml(activeCid) + '</span></div>' : '')
+        + (activeCid ? '<div class="ctx-meta-row"><span>会话 ID</span><span class="ctx-meta-val" data-copy-val="' + escapeHtml(activeCid) + '" style="cursor:pointer;color:var(--accent-blue-text)" title="点击复制">' + escapeHtml(activeCid) + '</span></div>' : '')
         + (ctx.cwd ? '<div class="ctx-meta-row"><span>工作目录</span><span class="ctx-meta-val" data-copy-val="' + escapeHtml(ctx.cwd) + '" style="cursor:pointer" title="点击复制">' + escapeHtml(ctx.cwd) + '</span></div>' : '')
         + '</div>';
     }
@@ -590,10 +632,21 @@ export function openCommandPalette({ rootEl, store, actions }) {
     if (activeIdx >= items.length) activeIdx = Math.max(0, items.length - 1);
   };
 
+  const prevFocus = document.activeElement;
+  let palTrapHandler = null;
   const close = () => {
+    if (palTrapHandler) {
+      rootEl.removeEventListener('keydown', palTrapHandler);
+      palTrapHandler = null;
+    }
+    if (rootEl._shareClose === close) rootEl._shareClose = null;
     rootEl.classList.add('hidden');
     rootEl.innerHTML = '';
+    if (prevFocus && prevFocus.isConnected && typeof prevFocus.focus === 'function') {
+      try { prevFocus.focus(); } catch {}
+    }
   };
+  rootEl._shareClose = close;
 
   const renderList = () => {
     buildItems();
@@ -622,13 +675,30 @@ export function openCommandPalette({ rootEl, store, actions }) {
     });
   };
 
-  rootEl.innerHTML = '<div class="modal-card" style="max-width:580px">'
+  rootEl.innerHTML = '<div class="modal-card" role="dialog" aria-modal="true" aria-label="快速命令面板" style="max-width:580px">'
     + '<div class="modal-head" style="padding:10px 12px">'
     + '<input class="field-input" id="paletteInput" placeholder="快速跳转会话、#短码或执行操作...（↑↓ 选择，Enter 确认，Esc 关闭）" autocomplete="off">'
     + '</div>'
     + '<div class="suggest-list" id="paletteList" style="max-height:55vh"></div>'
     + '</div>';
   rootEl.classList.remove('hidden');
+
+  palTrapHandler = e => {
+    if (e.key !== 'Tab') return;
+    const focusables = Array.from(rootEl.querySelectorAll('button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'))
+      .filter(el => el.offsetParent !== null);
+    if (!focusables.length) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey && (document.activeElement === first || !rootEl.contains(document.activeElement))) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && (document.activeElement === last || !rootEl.contains(document.activeElement))) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
+  rootEl.addEventListener('keydown', palTrapHandler);
 
   const inp = rootEl.querySelector('#paletteInput');
   renderList();

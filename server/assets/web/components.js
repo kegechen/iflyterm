@@ -639,6 +639,7 @@ export function renderSidebarHtml(store) {
 
     const badgeTitle = stateReason ? (badge.label + ' · ' + stateReason) : badge.label;
     return '<div class="conv-card' + (isSelected ? ' selected' : '') + (badge.isFiveState ? (' state-' + badge.cls) : '') + '"'
+      + ' tabindex="0"'
       + ' data-kind="' + kind + '"'
       + ' data-cid="' + escapeHtml(cid) + '"'
       + ' data-pid="' + Number(pid || 0) + '"'
@@ -1013,14 +1014,26 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
   }
 
   if (active.items.length === 0 && active.optimistic.length === 0) {
-    const live = active.boundPid > 0;
-    nodes.push({
-      key: 'sys_empty',
-      sig: live ? 'live' : 'hist',
-      renderHtml: () => '<div class="empty-hint">'
-        + (live ? '全新对话已就绪，在下方输入第一条消息开始交流' : '暂无消息记录')
-        + '</div>'
-    });
+    if (!active.initialized) {
+      nodes.push({
+        key: 'sys_loading',
+        sig: 'loading',
+        renderHtml: () => '<div class="chat-loading-state" role="status" aria-live="polite">'
+          + '<div class="chat-skel-row"><span class="chat-skel-bar w60"></span></div>'
+          + '<div class="chat-skel-row"><span class="chat-skel-bar w85"></span><span class="chat-skel-bar w45"></span></div>'
+          + '<div class="chat-loading-label">正在加载对话内容...</div>'
+          + '</div>'
+      });
+    } else {
+      const live = active.boundPid > 0;
+      nodes.push({
+        key: 'sys_empty',
+        sig: live ? 'live' : 'hist',
+        renderHtml: () => '<div class="empty-hint">'
+          + (live ? '全新对话已就绪，在下方输入第一条消息开始交流' : '暂无消息记录')
+          + '</div>'
+      });
+    }
   }
 
   const entries = buildDisplayEntries(active.items);
