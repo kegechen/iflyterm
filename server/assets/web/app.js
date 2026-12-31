@@ -104,6 +104,8 @@ import {
 import {
   escapeHtml,
   renderMarkdown,
+  SELECTION_NOISE_SELECTOR,
+  extractSelectionMarkdown,
   shortConvId,
   formatFileSize,
   formatShortClock,
@@ -466,7 +468,10 @@ const btnSearchClose = $('btnSearchClose');
 const chatBodyEl = $('chatBody');
 const chatMessages = $('chatMessages');
 const btnScrollBottom = $('btnScrollBottom');
+const selectionActionBar = $('selectionActionBar');
 const btnSelectionQuote = $('btnSelectionQuote');
+const selectionActionSep = $('selectionActionSep');
+const btnSelectionShare = $('btnSelectionShare');
 const authPromptSlot = $('authPromptSlot');
 const questionSlot = $('questionSlot');
 
@@ -2589,9 +2594,9 @@ function hideSelectionQuoteFab() {
     selectionQuoteTimer = null;
   }
   selectionQuoteDraft = null;
-  if (btnSelectionQuote) {
-    btnSelectionQuote.classList.add('hidden');
-    btnSelectionQuote.classList.remove('below');
+  if (selectionActionBar) {
+    selectionActionBar.classList.add('hidden');
+    selectionActionBar.classList.remove('below');
   }
 }
 
@@ -9170,13 +9175,49 @@ function openShareForMessage(seq) {
   }
   const { sessionTitle, provider } = resolveShareMeta();
   const tsLabel = formatShortClock(it.created_at) || '';
-  const questionText = findPrecedingUserQuestion(seq);
+  const isUser = it.role === 'user';
+  const fullMd = isUser ? (parseUserMessageMeta(it.content || '').cleanText || it.content) : it.content;
+  const questionText = isUser ? '' : findPrecedingUserQuestion(seq);
   closeModal();
   openShareModal({
     rootEl: modalRoot,
     mode: 'single',
     singlePayload: {
-      answerMarkdown: it.content,
+      answerMarkdown: fullMd,
+      fullAnswerMarkdown: fullMd,
+      isSelection: false,
+      questionText,
+      sessionTitle,
+      provider,
+      timestampLabel: tsLabel
+    },
+    onCopyText: copyText,
+    onToast: showToast
+  });
+}
+
+function openShareForSelection(seq, selectedMd) {
+  const trimmed = String(selectedMd || '').trim();
+  if (!trimmed) {
+    showToast('未提取到可分享的选中内容');
+    return;
+  }
+  const it = (store.active.items || []).find(x => x.seq === seq);
+  const { sessionTitle, provider } = resolveShareMeta();
+  const tsLabel = it ? (formatShortClock(it.created_at) || '') : '';
+  const isUser = !!(it && it.role === 'user');
+  const fullMd = it
+    ? (isUser ? (parseUserMessageMeta(it.content || '').cleanText || it.content || '') : (it.content || ''))
+    : '';
+  const questionText = isUser ? '' : findPrecedingUserQuestion(seq);
+  closeModal();
+  openShareModal({
+    rootEl: modalRoot,
+    mode: 'single',
+    singlePayload: {
+      answerMarkdown: trimmed,
+      fullAnswerMarkdown: fullMd,
+      isSelection: true,
       questionText,
       sessionTitle,
       provider,
@@ -10114,14 +10155,16 @@ chatMessages.addEventListener('scroll', () => {
 }, { passive: true });
 btnScrollBottom.onclick = scrollToBottom;
 
-// Selection quick-quote floating button inside #chatMessages
+// Selection dual-action floating capsule (Quote + Share Selection) inside #chatMessages
 function updateSelectionQuoteFab() {
-  if (!btnSelectionQuote || !chatBodyEl) return;
-  const a = store.active;
-  if (a.boundPid <= 0 || a.rootConversationId || pureTermMode) {
+  if (!selectionActionBar || !chatBodyEl) return;
+  if (pureTermMode) {
     hideSelectionQuoteFab();
     return;
   }
+  const a = store.active;
+  const canQuote = a.boundPid > 0 && !a.rootConversationId;
+
   const sel = window.getSelection ? window.getSelection() : null;
   if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
     hideSelectionQuoteFab();
@@ -10144,7 +10187,13 @@ function updateSelectionQuoteFab() {
     hideSelectionQuoteFab();
     return;
   }
-  if (rowA.classList.contains('system') || rowA.dataset.toolGroupKey || anchorEl.closest('.msg-footer-bar') || focusEl.closest('.msg-footer-bar')) {
+  if (
+    rowA.classList.contains('system') ||
+    rowA.dataset.toolGroupKey ||
+    anchorEl.closest('.msg-footer-bar') ||
+    focusEl.closest('.msg-footer-bar') ||
+    (anchorEl.closest(SELECTION_NOISE_SELECTOR) && focusEl.closest(SELECTION_NOISE_SELECTOR))
+  ) {
     hideSelectionQuoteFab();
     return;
   }
@@ -10159,44 +10208,56 @@ function updateSelectionQuoteFab() {
     hideSelectionQuoteFab();
     return;
   }
+
+  if (btnSelectionQuote) btnSelectionQuote.classList.toggle('hidden', !canQuote);
+  if (selectionActionSep) selectionActionSep.classList.toggle('hidden', !canQuote);
+
+  // Reveal offscreen-measured bar before computing horizontal clamp so offsetWidth reflects actual single/dual layout.
+  selectionActionBar.classList.remove('hidden');
   const bodyRect = chatBodyEl.getBoundingClientRect();
+  const barW = selectionActionBar.offsetWidth || (canQuote ? 176 : 108);
+  const barH = selectionActionBar.offsetHeight || 34;
+  const halfW = Math.ceil(barW / 2) + 8;
   const rawLeft = rect.left + rect.width / 2 - bodyRect.left;
-  const clampedLeft = Math.max(56, Math.min(bodyRect.width - 56, rawLeft));
-  const fabH = btnSelectionQuote.offsetHeight || 32;
+  const minLeft = Math.min(halfW, bodyRect.width / 2);
+  const maxLeft = Math.max(minLeft, bodyRect.width - halfW);
+  const clampedLeft = Math.max(minLeft, Math.min(maxLeft, rawLeft));
+
   const gap = 8;
   const isTouchNarrow = window.innerWidth < 768
     || (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches);
-  const topThreshold = fabH + gap + (isTouchNarrow ? 52 : 6);
+  const topThreshold = barH + gap + (isTouchNarrow ? 52 : 6);
   const spaceAboveBody = rect.top - bodyRect.top;
   const spaceBelowBody = bodyRect.bottom - rect.bottom;
   const viewportTopTight = rect.top < (isTouchNarrow ? 104 : 56);
   const placeBelow = (spaceAboveBody < topThreshold || viewportTopTight)
-    && (spaceBelowBody >= fabH + gap || spaceBelowBody > spaceAboveBody);
+    && (spaceBelowBody >= barH + gap || spaceBelowBody > spaceAboveBody);
 
   let clampedTop;
   if (placeBelow) {
     const rawBottomTop = rect.bottom - bodyRect.top + gap;
-    const maxTop = Math.max(8, bodyRect.height - fabH - 8);
+    const maxTop = Math.max(8, bodyRect.height - barH - 8);
     clampedTop = Math.max(8, Math.min(maxTop, rawBottomTop));
   } else {
     const rawTop = rect.top - bodyRect.top - gap;
-    clampedTop = Math.max(fabH + 6, Math.min(bodyRect.height - 12, rawTop));
+    clampedTop = Math.max(barH + 6, Math.min(bodyRect.height - 12, rawTop));
   }
 
   selectionQuoteDraft = {
     seq,
-    text: selectedText
+    text: selectedText,
+    rowEl: rowA,
+    range: typeof range.cloneRange === 'function' ? range.cloneRange() : range
   };
-  btnSelectionQuote.classList.toggle('below', placeBelow);
-  btnSelectionQuote.style.left = Math.round(clampedLeft) + 'px';
-  btnSelectionQuote.style.top = Math.round(clampedTop) + 'px';
-  btnSelectionQuote.classList.remove('hidden');
+  selectionActionBar.classList.toggle('below', placeBelow);
+  selectionActionBar.style.left = Math.round(clampedLeft) + 'px';
+  selectionActionBar.style.top = Math.round(clampedTop) + 'px';
 }
 
 let selectionQuoteTimer = null;
 
 document.addEventListener('mouseup', e => {
-  if (e && btnSelectionQuote && e.target === btnSelectionQuote) return;
+  if (e && selectionActionBar && e.target && selectionActionBar.contains(e.target)) return;
   requestAnimationFrame(updateSelectionQuoteFab);
 });
 document.addEventListener('selectionchange', () => {
@@ -10209,26 +10270,52 @@ document.addEventListener('selectionchange', () => {
     if (selectionQuoteDraft) hideSelectionQuoteFab();
     return;
   }
-  const a = store.active;
-  if (a.boundPid <= 0 || a.rootConversationId || pureTermMode) return;
+  if (pureTermMode) return;
   selectionQuoteTimer = setTimeout(() => {
     selectionQuoteTimer = null;
     updateSelectionQuoteFab();
   }, 200);
 });
-if (btnSelectionQuote) {
-  btnSelectionQuote.addEventListener('mousedown', e => {
+if (selectionActionBar) {
+  selectionActionBar.addEventListener('mousedown', e => {
     e.preventDefault();
   });
+}
+if (btnSelectionQuote) {
   btnSelectionQuote.onclick = () => {
     const draft = selectionQuoteDraft;
     if (!draft) return;
+    const a = store.active;
+    if (a.boundPid <= 0 || a.rootConversationId) return;
     startQuoteFromMessage(draft.seq, draft.text, true);
     try {
       const sel = window.getSelection ? window.getSelection() : null;
       if (sel) sel.removeAllRanges();
     } catch {}
     hideSelectionQuoteFab();
+  };
+}
+if (btnSelectionShare) {
+  btnSelectionShare.onclick = () => {
+    const draft = selectionQuoteDraft;
+    if (!draft) return;
+    let activeRange = draft.range;
+    try {
+      const sel = window.getSelection ? window.getSelection() : null;
+      if (sel && !sel.isCollapsed && sel.rangeCount > 0) {
+        const liveRange = sel.getRangeAt(0);
+        if (!draft.rowEl || draft.rowEl.contains(liveRange.commonAncestorContainer)) {
+          activeRange = liveRange;
+        }
+      }
+    } catch {}
+    const selectedMd = extractSelectionMarkdown(activeRange, draft.rowEl);
+    try {
+      const sel = window.getSelection ? window.getSelection() : null;
+      if (sel) sel.removeAllRanges();
+    } catch {}
+    hideSelectionQuoteFab();
+    openShareForSelection(draft.seq, selectedMd);
   };
 }
 if (quotePreviewBar) {

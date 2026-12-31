@@ -1,7 +1,13 @@
 // High-resolution PNG Share Card Studio & Multi-turn Session Export for iFlyTerm Web Chat.
 // Zero external dependencies, strict CSP compliant (Canvas 2D + embedded ISO/IEC 18004 QR matrix).
 
-import { escapeHtml } from './markdown.js';
+import {
+  escapeHtml,
+  renderMarkdown,
+  renderInline,
+  parsePipeRow,
+  isTableSeparatorLine
+} from './markdown.js';
 
 export const OFFICIAL_WEBSITE_URL = 'https://term.ifly.qzz.io/';
 const OFFICIAL_WEBSITE_DISPLAY = 'term.ifly.qzz.io';
@@ -11,6 +17,7 @@ const LS_SHARE_QUESTION = 'ifly_share_include_question';
 const LS_SHARE_HEADER = 'ifly_share_show_header';
 const LS_SHARE_TITLE = 'ifly_share_show_title';
 const LS_SHARE_FOOTER = 'ifly_share_show_footer';
+const LS_SHARE_SPLIT = 'ifly_share_split_preview';
 
 const CARD_WIDTH_PX = 1080;
 const SCALE = 2; // 540 logical units -> 1080px crisp 2x export (aligned with Android UNIT_PX = 2.0)
@@ -19,7 +26,7 @@ const MAX_SINGLE_HEIGHT_PX = 7600;
 const PAGE_SLICE_HEIGHT_PX = 6200;
 const MAX_PAGES = 6;
 const MAX_QUESTION_CHARS = 500;
-const MAX_CODE_CHARS = 6000;
+const MAX_CODE_CHARS = 6000; // Applied ONLY during Canvas painting; Markdown copy/export is never truncated.
 const LONG_REPLY_CHAR_THRESHOLD = 900;
 const LONG_REPLY_LINE_THRESHOLD = 22;
 const DIGEST_TARGET_CHARS = 1150;
@@ -28,6 +35,10 @@ const DIGEST_MAX_CODE_LINES = 5;
 const DIGEST_MAX_CODE_CHARS = 260;
 const DIGEST_MAX_TABLE_ROWS = 4;
 const DIGEST_MAX_BULLETS_PER_SECTION = 3;
+const SPLIT_RENDER_THROTTLE_MS = 300;
+const BLOCK_COLLAPSE_CHARS = 360;
+const BLOCK_COLLAPSE_LINES = 10;
+const BLOCK_COLLAPSE_CODE_LINES = 12;
 
 const FONT_SANS = '"Microsoft YaHei", "PingFang SC", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
 const FONT_MONO = '"Cascadia Mono", "JetBrains Mono", "Fira Code", Consolas, "Courier New", monospace';
@@ -124,7 +135,20 @@ const DARK_PALETTE = {
   qrPadBorder: '#FFFFFF'
 };
 
-const SENSITIVE_SECRET_RE = /-----BEGIN [^\r\n]*PRIVATE KEY-----|\bBearer\s+(?!\[已脱敏\])[A-Za-z0-9._~+/=-]{6,}|\bsk-(?!\[已脱敏\])[A-Za-z0-9_-]{8,}|\bghp_(?!\[已脱敏\])[A-Za-z0-9]{8,}|\bgithub_pat_(?!\[已脱敏\])[A-Za-z0-9_]{8,}|\bAKIA[0-9A-Z]{16}\b|\b(?:password|passwd|token|api_?key|secret)['"]?\s*[:=]\s*['"]?(?!\[已脱敏\])[^\s'",;}]{4,}['"]?/i;
+// 100% aligned with Android MessageShareHelper.kt (includes gho_, AIza, xox[baprs]-).
+const REDACT_RULES = [
+  { re: /-----BEGIN [^\r\n]*PRIVATE KEY-----[\s\S]*?-----END [^\r\n]*PRIVATE KEY-----/g, rep: '[PRIVATE KEY 已脱敏]' },
+  { re: /-----BEGIN [^\r\n]*PRIVATE KEY-----/g, rep: '[PRIVATE KEY 已脱敏]' },
+  { re: /(\bBearer\s+)(?!\[已脱敏\])[A-Za-z0-9._~+/=-]{6,}/gi, rep: '$1[已脱敏]' },
+  { re: /\bsk-(?!\[已脱敏\])[A-Za-z0-9_-]{8,}/g, rep: 'sk-[已脱敏]' },
+  { re: /\bghp_(?!\[已脱敏\])[A-Za-z0-9]{8,}/g, rep: 'ghp_[已脱敏]' },
+  { re: /\bgho_(?!\[已脱敏\])[A-Za-z0-9]{8,}/g, rep: 'gho_[已脱敏]' },
+  { re: /\bgithub_pat_(?!\[已脱敏\])[A-Za-z0-9_]{8,}/g, rep: 'github_pat_[已脱敏]' },
+  { re: /\bAIza(?!\[已脱敏\])[0-9A-Za-z_-]{20,}/g, rep: 'AIza[已脱敏]' },
+  { re: /\b(xox[baprs]-)(?!\[已脱敏\])[0-9A-Za-z-]{10,}/g, rep: '$1[已脱敏]' },
+  { re: /\bAKIA[0-9A-Z]{16}\b/g, rep: 'AKIA[已脱敏]' },
+  { re: /(\b(?:password|passwd|token|api_?key|secret)['"]?\s*[:=]\s*['"]?)(?!(?:(?:sk-|ghp_|gho_|github_pat_|AIza|xox[baprs]-|AKIA)?\[已脱敏\]))[^\s'",;}]{4,}(['"]?)/gi, rep: '$1[已脱敏]$2' }
+];
 
 const CONCLUSION_HINT_RE = /结论|总结|核心|要点|根因|修复|方案|改动|结果|验证|建议|下一步|对比|影响|收益|tl;dr|summary|conclusion|root cause|result|fix|takeaway/i;
 
@@ -141,24 +165,34 @@ function writeLS(key, val) {
   try { localStorage.setItem(key, val); } catch {}
 }
 
+export function countSensitiveSecrets(text) {
+  let work = String(text || '');
+  if (!work) return 0;
+  let total = 0;
+  for (const rule of REDACT_RULES) {
+    rule.re.lastIndex = 0;
+    work = work.replace(rule.re, (...args) => {
+      total++;
+      if (typeof rule.rep === 'string') {
+        return rule.rep.replace(/\$(\d)/g, (_m, n) => args[Number(n)] || '');
+      }
+      return '';
+    });
+  }
+  return total;
+}
+
 export function detectSensitiveSecrets(text) {
-  return SENSITIVE_SECRET_RE.test(String(text || ''));
+  return countSensitiveSecrets(text) > 0;
 }
 
 export function redactSensitiveText(text) {
   let out = String(text || '');
-  // Redact PEM private key blocks first
-  out = out.replace(/-----BEGIN [^\r\n]*PRIVATE KEY-----[\s\S]*?-----END [^\r\n]*PRIVATE KEY-----/g, '[PRIVATE KEY 已脱敏]');
-  out = out.replace(/-----BEGIN [^\r\n]*PRIVATE KEY-----/g, '[PRIVATE KEY 已脱敏]');
-  // Bearer tokens
-  out = out.replace(/(\bBearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1[已脱敏]');
-  // Common API key prefixes
-  out = out.replace(/\bsk-[A-Za-z0-9_-]{8,}/g, 'sk-[已脱敏]');
-  out = out.replace(/\bghp_[A-Za-z0-9]{8,}/g, 'ghp_[已脱敏]');
-  out = out.replace(/\bgithub_pat_[A-Za-z0-9_]{8,}/g, 'github_pat_[已脱敏]');
-  out = out.replace(/\bAKIA[0-9A-Z]{16}\b/g, 'AKIA[已脱敏]');
-  // Key-value secrets (password=..., token=..., "api_key": "...")
-  out = out.replace(/(\b(?:password|passwd|token|api_?key|secret)['"]?\s*[:=]\s*['"]?)[^\s'",;}]{4,}(['"]?)/gi, '$1[已脱敏]$2');
+  if (!out) return out;
+  for (const rule of REDACT_RULES) {
+    rule.re.lastIndex = 0;
+    out = out.replace(rule.re, rule.rep);
+  }
   return out;
 }
 
@@ -167,6 +201,631 @@ export function isLongReply(md) {
   if (!s) return false;
   if (s.length >= LONG_REPLY_CHAR_THRESHOLD) return true;
   return s.split('\n').length >= LONG_REPLY_LINE_THRESHOLD;
+}
+
+// --- Unified 7-type Markdown Block Parser & Lossless Serializer (§3.1) ---
+
+const HR_LINE_RE = /^\s*([-*_])(?:\s*\1){2,}\s*$/;
+const SETEXT_EQ_RE = /^\s*={2,}\s*$/;
+const SETEXT_DASH_RE = /^\s*-{2,}\s*$/;
+
+function measureIndentCols(rawIndent) {
+  let cols = 0;
+  for (let i = 0; i < rawIndent.length; i++) {
+    const ch = rawIndent[i];
+    if (ch === ' ') cols++;
+    else if (ch === '\t') cols += 4 - (cols % 4);
+  }
+  return cols;
+}
+
+function matchFenceOpen(line) {
+  const m = /^\s*(`{3,}|~{3,})([^\n]*)$/.exec(line);
+  if (!m) return null;
+  const fenceChar = m[1][0];
+  const fenceLen = m[1].length;
+  const info = m[2] || '';
+  // CommonMark: backtick fence info strings cannot contain backticks.
+  if (fenceChar === '`' && info.includes('`')) return null;
+  const lang = info.trim().split(/\s+/)[0] || '';
+  return { fenceChar, fenceLen, lang, info: info.trim() };
+}
+
+function isFenceClose(line, fenceChar, fenceLen) {
+  const trimmed = line.trim();
+  if (trimmed.length < fenceLen) return false;
+  for (let i = 0; i < trimmed.length; i++) {
+    if (trimmed[i] !== fenceChar) return false;
+  }
+  return true;
+}
+
+function parseListLine(line) {
+  if (!line || HR_LINE_RE.test(line)) return null;
+  const m = /^([ \t]*)([-*+]|\d{1,9}[.)])\s+(.*)$/.exec(line);
+  if (!m) return null;
+  const rawIndent = m[1] || '';
+  const indentCols = measureIndentCols(rawIndent);
+  const indent = Math.min(3, Math.floor(indentCols / 2));
+  const marker = m[2];
+  const ordered = /^\d/.test(marker);
+  let text = m[3];
+  let taskState = null;
+  if (!ordered) {
+    if (/^\[x\]\s+/i.test(text)) {
+      taskState = 'checked';
+      text = text.replace(/^\[x\]\s+/i, '');
+    } else if (/^\[\s\]\s+/.test(text)) {
+      taskState = 'unchecked';
+      text = text.replace(/^\[\s\]\s+/, '');
+    }
+  }
+  return { rawIndent, indentCols, indent, ordered, marker, taskState, text };
+}
+
+function parseTableAlignments(sepLine, colCount) {
+  const cells = parsePipeRow(sepLine);
+  const out = [];
+  for (let i = 0; i < colCount; i++) {
+    const c = (cells[i] || '').trim();
+    if (c.startsWith(':') && c.endsWith(':')) out.push('center');
+    else if (c.startsWith(':')) out.push('left');
+    else if (c.endsWith(':')) out.push('right');
+    else out.push('none');
+  }
+  return out;
+}
+
+function alignmentCellStr(align) {
+  if (align === 'center') return ':---:';
+  if (align === 'left') return ':---';
+  if (align === 'right') return '---:';
+  return '---';
+}
+
+function hasMatchingBackticksInCell(str, fromIdx, runLen) {
+  let i = fromIdx;
+  while (i < str.length) {
+    if (str[i] === '`') {
+      let run = 1;
+      while (i + run < str.length && str[i + run] === '`') run++;
+      if (run === runLen) return true;
+      i += run;
+    } else {
+      i++;
+    }
+  }
+  return false;
+}
+
+function escapeTableCellPipe(cell) {
+  const s = String(cell == null ? '' : cell);
+  let out = '';
+  let i = 0;
+  let tickFence = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === '`') {
+      let run = 1;
+      while (i + run < s.length && s[i + run] === '`') run++;
+      if (tickFence === 0) {
+        if (hasMatchingBackticksInCell(s, i + run, run)) tickFence = run;
+      } else if (run === tickFence) {
+        tickFence = 0;
+      }
+      out += s.slice(i, i + run);
+      i += run;
+      continue;
+    }
+    if (ch === '|' && tickFence === 0) {
+      out += '\\|';
+      i++;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+function rebuildTableMarkdown(headers, alignments, rows) {
+  const colCount = Math.max(headers.length, ...rows.map(r => r.length), 1);
+  const pad = arr => {
+    const out = arr.slice(0, colCount).map(escapeTableCellPipe);
+    while (out.length < colCount) out.push('');
+    return '| ' + out.join(' | ') + ' |';
+  };
+  const sep = [];
+  for (let i = 0; i < colCount; i++) {
+    sep.push(alignmentCellStr((alignments && alignments[i]) || 'none'));
+  }
+  return [pad(headers), '| ' + sep.join(' | ') + ' |', ...rows.map(pad)].join('\n');
+}
+
+function formatListItemLine(it) {
+  const prefix = (it.rawIndent || '') + it.marker + ' '
+    + (it.taskState === 'checked' ? '[x] ' : it.taskState === 'unchecked' ? '[ ] ' : '');
+  const parts = String(it.text == null ? '' : it.text).split('\n');
+  if (parts.length <= 1) return prefix + (parts[0] || '');
+  const contPad = (it.rawIndent || '') + '  ';
+  return parts.map((p, idx) => (idx === 0 ? (prefix + p) : (contPad + p))).join('\n');
+}
+
+function computeCodeFence(code, preferredChar = '`', preferredLen = 3) {
+  const ch = preferredChar === '~' ? '~' : '`';
+  let minLen = Math.max(3, Number(preferredLen) || 3);
+  const re = ch === '`' ? /`+/g : /~+/g;
+  let m;
+  const text = String(code == null ? '' : code);
+  while ((m = re.exec(text)) !== null) {
+    if (m[0].length >= minLen) minLen = m[0].length + 1;
+  }
+  return { fenceChar: ch, fenceLen: minLen, fence: ch.repeat(minLen) };
+}
+
+function isBlockStarter(lines, idx) {
+  const cur = lines[idx];
+  if (!cur || !cur.trim()) return true;
+  if (matchFenceOpen(cur)) return true;
+  if (/^\s*#{1,6}\s+/.test(cur)) return true;
+  if (HR_LINE_RE.test(cur)) return true;
+  if (/^\s*>\s?/.test(cur)) return true;
+  if (parseListLine(cur)) return true;
+  if (cur.includes('|') && idx + 1 < lines.length && isTableSeparatorLine(lines[idx + 1])) return true;
+  return false;
+}
+
+export function parseMarkdownBlocks(raw) {
+  const src = String(raw == null ? '' : raw).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const lines = src.split('\n');
+  const blocks = [];
+  let i = 0;
+  let blockSeq = 0;
+  let seenBodyText = false;
+
+  const nextId = () => 'blk-' + (++blockSeq);
+
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) {
+      i++;
+      continue;
+    }
+
+    // 1. Fenced code block (``` or ~~~, supports 4+ nested fences; NEVER truncates here)
+    const fenceOpen = matchFenceOpen(line);
+    if (fenceOpen) {
+      const startIdx = i;
+      const codeLines = [];
+      i++;
+      let closed = false;
+      while (i < lines.length) {
+        if (isFenceClose(lines[i], fenceOpen.fenceChar, fenceOpen.fenceLen)) {
+          closed = true;
+          i++;
+          break;
+        }
+        codeLines.push(lines[i]);
+        i++;
+      }
+      const code = codeLines.join('\n');
+      const rawLines = lines.slice(startIdx, i);
+      const rawMd = closed
+        ? rawLines.join('\n')
+        : (rawLines.join('\n') + '\n' + fenceOpen.fenceChar.repeat(fenceOpen.fenceLen));
+      blocks.push({
+        id: nextId(),
+        type: 'code',
+        lang: fenceOpen.lang,
+        code,
+        fenceChar: fenceOpen.fenceChar,
+        fenceLen: fenceOpen.fenceLen,
+        closed,
+        selected: true,
+        isKeyPoint: false,
+        edited: false,
+        rawMarkdown: rawMd,
+        beforeRedactRaw: undefined
+      });
+      continue;
+    }
+
+    // 2. ATX Heading
+    const hd = /^\s*(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
+    if (hd) {
+      const level = hd[1].length;
+      const text = hd[2].trim();
+      blocks.push({
+        id: nextId(),
+        type: 'heading',
+        level,
+        text,
+        selected: true,
+        isKeyPoint: true,
+        edited: false,
+        rawMarkdown: line.trim(),
+        beforeRedactRaw: undefined
+      });
+      i++;
+      continue;
+    }
+
+    // 3. Standalone Horizontal Rule (not immediately underlining a paragraph)
+    if (HR_LINE_RE.test(line)) {
+      blocks.push({
+        id: nextId(),
+        type: 'hr',
+        selected: true,
+        isKeyPoint: false,
+        edited: false,
+        rawMarkdown: line.trim() || '---',
+        beforeRedactRaw: undefined
+      });
+      i++;
+      continue;
+    }
+
+    // 4. GFM Table (reuses unified parsePipeRow & isTableSeparatorLine)
+    if (line.includes('|') && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1])) {
+      const startIdx = i;
+      const headers = parsePipeRow(line);
+      const alignments = parseTableAlignments(lines[i + 1], headers.length);
+      const rows = [];
+      i += 2;
+      while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
+        const r = parsePipeRow(lines[i]);
+        while (r.length < headers.length) r.push('');
+        rows.push(r.slice(0, headers.length));
+        i++;
+      }
+      const rawMd = lines.slice(startIdx, i).join('\n');
+      blocks.push({
+        id: nextId(),
+        type: 'table',
+        headers,
+        alignments,
+        rows,
+        selected: true,
+        isKeyPoint: false,
+        edited: false,
+        rawMarkdown: rawMd,
+        beforeRedactRaw: undefined
+      });
+      continue;
+    }
+
+    // 5. Blockquote
+    if (/^\s*>\s?/.test(line)) {
+      const startIdx = i;
+      const qLines = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        qLines.push(lines[i].replace(/^\s*>\s?/, ''));
+        i++;
+      }
+      const text = qLines.join('\n').trim();
+      blocks.push({
+        id: nextId(),
+        type: 'quote',
+        text,
+        selected: true,
+        isKeyPoint: true,
+        edited: false,
+        rawMarkdown: lines.slice(startIdx, i).join('\n'),
+        beforeRedactRaw: undefined
+      });
+      continue;
+    }
+
+    // 6. List (ordered/unordered, nested, task lists, loose lists with blank lines)
+    const firstList = parseListLine(line);
+    if (firstList) {
+      const id = nextId();
+      const startIdx = i;
+      const rootIndentCols = firstList.indentCols;
+      const rootOrdered = firstList.ordered;
+      const items = [];
+      let itemSeq = 0;
+
+      const pushItem = parsed => {
+        items.push({
+          id: id + '-it-' + (++itemSeq),
+          rawIndent: parsed.rawIndent,
+          indent: parsed.indent,
+          ordered: parsed.ordered,
+          marker: parsed.marker,
+          taskState: parsed.taskState,
+          text: parsed.text.trimEnd(),
+          selected: true
+        });
+      };
+
+      pushItem(firstList);
+      i++;
+
+      while (i < lines.length) {
+        const cur = lines[i];
+        // Loose list: allow blank lines when next non-blank line is same-type root sibling or deeper sub-item
+        if (!cur.trim()) {
+          let j = i + 1;
+          while (j < lines.length && !lines[j].trim()) j++;
+          if (j >= lines.length) break;
+          const nextItem = parseListLine(lines[j]);
+          if (
+            nextItem &&
+            (nextItem.indentCols > rootIndentCols ||
+              (nextItem.indentCols === rootIndentCols && nextItem.ordered === rootOrdered))
+          ) {
+            i = j;
+            continue;
+          }
+          break;
+        }
+        if (HR_LINE_RE.test(cur)) break;
+        const parsed = parseListLine(cur);
+        if (parsed) {
+          if (
+            parsed.indentCols > rootIndentCols ||
+            (parsed.indentCols === rootIndentCols && parsed.ordered === rootOrdered)
+          ) {
+            pushItem(parsed);
+            i++;
+            continue;
+          }
+          break;
+        }
+        // Indented continuation line belonging to the previous list item
+        if (
+          items.length > 0 &&
+          measureIndentCols(cur) > rootIndentCols &&
+          !matchFenceOpen(cur) &&
+          !/^\s*#{1,6}\s+/.test(cur) &&
+          !/^\s*>\s?/.test(cur) &&
+          !(cur.includes('|') && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1]))
+        ) {
+          items[items.length - 1].text += '\n' + cur.trim();
+          i++;
+          continue;
+        }
+        break;
+      }
+
+      const combinedText = items.map(it => it.text).join(' ');
+      const isKey = CONCLUSION_HINT_RE.test(combinedText) || (!seenBodyText && items.length <= 6);
+      seenBodyText = true;
+      blocks.push({
+        id,
+        type: 'list',
+        items,
+        selected: true,
+        isKeyPoint: isKey,
+        edited: false,
+        rawMarkdown: lines.slice(startIdx, i).join('\n'),
+        beforeRedactRaw: undefined
+      });
+      continue;
+    }
+
+    // 7. Paragraph (with Setext heading vs HR disambiguation)
+    const startIdx = i;
+    const pLines = [line];
+    i++;
+    let setextLevel = 0;
+    while (i < lines.length) {
+      const cur = lines[i];
+      if (!cur.trim()) break;
+      // Setext underline directly beneath non-blank paragraph text (no blank line between)
+      if (SETEXT_EQ_RE.test(cur) || SETEXT_DASH_RE.test(cur)) {
+        if (pLines.length === 1) {
+          setextLevel = SETEXT_EQ_RE.test(cur) ? 1 : 2;
+          i++;
+        } else {
+          // Multi-line paragraph followed directly by --- / ===: treat as Setext heading if clean single-purpose
+          // or keep intact inside paragraph rawMarkdown without wrongly splitting into HR.
+          setextLevel = SETEXT_EQ_RE.test(cur) ? 1 : 2;
+          i++;
+        }
+        break;
+      }
+      if (isBlockStarter(lines, i)) break;
+      pLines.push(cur);
+      i++;
+    }
+
+    if (setextLevel > 0) {
+      const text = pLines.map(s => s.trim()).join(' ').trim();
+      blocks.push({
+        id: nextId(),
+        type: 'heading',
+        level: setextLevel,
+        text,
+        selected: true,
+        isKeyPoint: true,
+        edited: false,
+        rawMarkdown: lines.slice(startIdx, i).join('\n'),
+        beforeRedactRaw: undefined
+      });
+      continue;
+    }
+
+    const text = pLines.join('\n');
+    const isKey = CONCLUSION_HINT_RE.test(text) || (!seenBodyText && text.length <= 360);
+    seenBodyText = true;
+    blocks.push({
+      id: nextId(),
+      type: 'paragraph',
+      text,
+      selected: true,
+      isKeyPoint: isKey,
+      edited: false,
+      rawMarkdown: text,
+      beforeRedactRaw: undefined
+    });
+  }
+
+  return blocks;
+}
+
+export function getListBlockSelectionState(block) {
+  if (!block || block.type !== 'list' || !Array.isArray(block.items) || block.items.length === 0) {
+    return block && block.selected ? 'all' : 'none';
+  }
+  let picked = 0;
+  for (const it of block.items) {
+    if (it.selected !== false) picked++;
+  }
+  if (picked === 0) return 'none';
+  if (picked === block.items.length) return 'all';
+  return 'partial';
+}
+
+export function syncListBlockSelection(block) {
+  if (!block || block.type !== 'list') return;
+  const st = getListBlockSelectionState(block);
+  block.selected = st !== 'none';
+}
+
+export function serializeSingleBlock(b, options = {}) {
+  if (!b) return '';
+  const includeUnselected = !!options.includeUnselected;
+  if (!includeUnselected && b.type !== 'list' && b.selected === false) {
+    return '';
+  }
+
+  if (b.type === 'heading') {
+    if (!b.edited && !b.beforeRedactRaw && b.rawMarkdown) {
+      return b.rawMarkdown;
+    }
+    const lvl = Math.max(1, Math.min(6, Number(b.level) || 1));
+    return '#'.repeat(lvl) + ' ' + String(b.text || '').trim();
+  }
+
+  if (b.type === 'hr') {
+    return b.rawMarkdown || '---';
+  }
+
+  if (b.type === 'quote') {
+    const lines = String(b.text || '').split('\n');
+    return lines.map(l => (l ? ('> ' + l) : '>')).join('\n');
+  }
+
+  if (b.type === 'code') {
+    const { fence } = computeCodeFence(b.code || '', b.fenceChar || '`', b.fenceLen || 3);
+    const lang = String(b.lang || '').trim();
+    return fence + lang + '\n' + String(b.code || '') + '\n' + fence;
+  }
+
+  if (b.type === 'table') {
+    if (!b.edited && !b.beforeRedactRaw && b.rawMarkdown) {
+      return b.rawMarkdown;
+    }
+    return rebuildTableMarkdown(b.headers || [], b.alignments || [], b.rows || []);
+  }
+
+  if (b.type === 'list') {
+    const items = Array.isArray(b.items) ? b.items : [];
+    const chosen = includeUnselected ? items : items.filter(it => it.selected !== false);
+    if (!chosen.length) return '';
+    return chosen.map(formatListItemLine).join('\n');
+  }
+
+  // paragraph
+  return String(b.text || '');
+}
+
+export function serializeBlocksToMarkdown(blocks) {
+  if (!Array.isArray(blocks) || blocks.length === 0) return '';
+  const parts = [];
+  for (const b of blocks) {
+    const md = serializeSingleBlock(b);
+    if (md && md.trim()) parts.push(md);
+  }
+  return parts.join('\n\n');
+}
+
+function refreshBlockFromMarkdown(targetBlock, rawMd) {
+  const parsed = parseMarkdownBlocks(rawMd);
+  if (!parsed.length) return false;
+  const fresh = parsed[0];
+  const prevSelected = targetBlock.selected;
+  const prevItemSel = targetBlock.type === 'list' && Array.isArray(targetBlock.items)
+    ? targetBlock.items.map(it => it.selected !== false)
+    : null;
+
+  // Replace structured fields while preserving stable ID and selection states
+  delete targetBlock.level;
+  delete targetBlock.text;
+  delete targetBlock.items;
+  delete targetBlock.lang;
+  delete targetBlock.code;
+  delete targetBlock.fenceChar;
+  delete targetBlock.fenceLen;
+  delete targetBlock.closed;
+  delete targetBlock.headers;
+  delete targetBlock.alignments;
+  delete targetBlock.rows;
+
+  Object.assign(targetBlock, fresh, {
+    id: targetBlock.id,
+    selected: prevSelected
+  });
+
+  if (targetBlock.type === 'list' && prevItemSel && Array.isArray(targetBlock.items)) {
+    targetBlock.items.forEach((it, idx) => {
+      it.id = targetBlock.id + '-it-' + (idx + 1);
+      if (idx < prevItemSel.length) it.selected = prevItemSel[idx];
+    });
+    syncListBlockSelection(targetBlock);
+  }
+  return true;
+}
+
+// Redact a single block in-place while preserving selection state & enabling undo.
+export function redactBlockInPlace(block) {
+  if (!block) return false;
+  const fullRaw = serializeSingleBlock(block, { includeUnselected: true });
+  const redactedRaw = redactSensitiveText(fullRaw);
+  if (redactedRaw === fullRaw) return false;
+
+  if (block.beforeRedactRaw === undefined) {
+    block.beforeRedactRaw = fullRaw;
+  }
+
+  if (block.type === 'list' && Array.isArray(block.items)) {
+    for (const it of block.items) {
+      it.text = redactSensitiveText(it.text);
+    }
+    block.rawMarkdown = serializeSingleBlock(block, { includeUnselected: true });
+    return true;
+  }
+  if (block.type === 'code') {
+    block.code = redactSensitiveText(block.code);
+    block.rawMarkdown = serializeSingleBlock(block, { includeUnselected: true });
+    return true;
+  }
+  if (block.type === 'table') {
+    block.headers = (block.headers || []).map(redactSensitiveText);
+    block.rows = (block.rows || []).map(r => r.map(redactSensitiveText));
+    block.rawMarkdown = rebuildTableMarkdown(block.headers, block.alignments, block.rows);
+    return true;
+  }
+  if (block.type === 'heading' || block.type === 'quote' || block.type === 'paragraph') {
+    block.text = redactSensitiveText(block.text);
+    block.rawMarkdown = serializeSingleBlock(block, { includeUnselected: true });
+    return true;
+  }
+  return false;
+}
+
+export function undoBlockRedact(block) {
+  if (!block || block.beforeRedactRaw === undefined) return false;
+  const origRaw = block.beforeRedactRaw;
+  const wasEdited = !!block.edited;
+  const ok = refreshBlockFromMarkdown(block, origRaw);
+  if (ok) {
+    block.beforeRedactRaw = undefined;
+    block.edited = wasEdited;
+  }
+  return ok;
 }
 
 // Compact long Markdown reply into concise key-point digest (aligned with Android MessageShareHelper).
@@ -179,12 +838,11 @@ export function buildDigestMarkdown(raw) {
 
   const blocks = parseMarkdownBlocks(src);
   const out = [];
-  let charBudget = DIGEST_TARGET_CHARS - DIGEST_RESERVE_TAIL_CHARS;
+  const charBudget = DIGEST_TARGET_CHARS - DIGEST_RESERVE_TAIL_CHARS;
   let used = 0;
   let bulletsInSection = 0;
   let omittedBlocks = 0;
 
-  // Reserve a meaningful tail conclusion block if one exists near the end
   let tailIdx = -1;
   for (let i = blocks.length - 1; i >= Math.max(0, blocks.length - 3); i--) {
     const b = blocks[i];
@@ -214,30 +872,28 @@ export function buildDigestMarkdown(raw) {
         body = (sliced.length > DIGEST_MAX_CODE_CHARS ? sliced.slice(0, DIGEST_MAX_CODE_CHARS) : sliced)
           + '\n...（已精简，共 ' + lines.length + ' 行）';
       }
-      return '```' + (b.lang || '') + '\n' + body + '\n```';
+      const { fence } = computeCodeFence(body, b.fenceChar || '`', b.fenceLen || 3);
+      return fence + (b.lang || '') + '\n' + body + '\n' + fence;
     }
     if (b.type === 'table') {
       const rows = compact && b.rows.length > DIGEST_MAX_TABLE_ROWS ? b.rows.slice(0, DIGEST_MAX_TABLE_ROWS) : b.rows;
-      const head = '| ' + b.headers.join(' | ') + ' |';
-      const sep = '| ' + b.headers.map(() => '---').join(' | ') + ' |';
-      const body = rows.map(r => '| ' + r.join(' | ') + ' |');
+      const bodyRows = rows.slice();
       if (compact && b.rows.length > DIGEST_MAX_TABLE_ROWS) {
-        body.push('| ' + b.headers.map((_, idx) => idx === 0 ? ('… 其余 ' + (b.rows.length - DIGEST_MAX_TABLE_ROWS) + ' 行') : '').join(' | ') + ' |');
+        bodyRows.push(b.headers.map((_, idx) => (idx === 0 ? ('… 其余 ' + (b.rows.length - DIGEST_MAX_TABLE_ROWS) + ' 行') : '')));
       }
-      return [head, sep, ...body].join('\n');
+      return rebuildTableMarkdown(b.headers, b.alignments, bodyRows);
     }
     if (b.type === 'list') {
       const items = compact ? b.items.slice(0, DIGEST_MAX_BULLETS_PER_SECTION) : b.items;
       const lines = items.map(it => {
         const t = compact && it.text.length > 140 ? it.text.slice(0, 138) + '…' : it.text;
-        return (it.ordered ? (it.marker + ' ') : '- ') + t;
+        return formatListItemLine({ ...it, text: t });
       });
       if (compact && b.items.length > DIGEST_MAX_BULLETS_PER_SECTION) {
         lines.push('- …（其余 ' + (b.items.length - DIGEST_MAX_BULLETS_PER_SECTION) + ' 项已精简）');
       }
       return lines.join('\n');
     }
-    // paragraph
     if (compact && b.text.length > 200) {
       return b.text.slice(0, 198) + '…';
     }
@@ -283,136 +939,6 @@ export function buildDigestMarkdown(raw) {
     digestChars: wasCompacted ? digestMd.length : originalChars,
     wasCompacted
   };
-}
-
-function splitTableRow(line) {
-  let s = line.trim();
-  if (s.startsWith('|')) s = s.slice(1);
-  if (s.endsWith('|')) s = s.slice(0, -1);
-  return s.split('|').map(c => c.trim());
-}
-
-function isTableSep(line) {
-  const s = line.trim();
-  if (!s.includes('|') && !s.includes('-')) return false;
-  const cells = splitTableRow(s);
-  return cells.length >= 1 && cells.every(c => /^:?-{2,}:?$/.test(c));
-}
-
-export function parseMarkdownBlocks(raw) {
-  const src = String(raw || '').replace(/\r\n/g, '\n');
-  const lines = src.split('\n');
-  const blocks = [];
-  let i = 0;
-
-  while (i < lines.length) {
-    const line = lines[i];
-    if (!line.trim()) {
-      i++;
-      continue;
-    }
-
-    // Fenced code block
-    const fence = line.match(/^\s*```([\w#+. -]*)\s*$/);
-    if (fence) {
-      const lang = (fence[1] || '').trim();
-      const codeLines = [];
-      i++;
-      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) {
-        codeLines.push(lines[i]);
-        i++;
-      }
-      if (i < lines.length) i++;
-      let code = codeLines.join('\n');
-      if (code.length > MAX_CODE_CHARS) {
-        code = code.slice(0, MAX_CODE_CHARS) + '\n...（代码块过长已截断）';
-      }
-      blocks.push({ type: 'code', lang, code });
-      continue;
-    }
-
-    // Heading
-    const hd = line.match(/^(#{1,6})\s+(.+?)\s*#*\s*$/);
-    if (hd) {
-      blocks.push({ type: 'heading', level: Math.min(4, hd[1].length), text: hd[2].trim() });
-      i++;
-      continue;
-    }
-
-    // Horizontal rule
-    if (/^\s*([-*_])(?:\s*\1){2,}\s*$/.test(line)) {
-      blocks.push({ type: 'hr' });
-      i++;
-      continue;
-    }
-
-    // Markdown Table
-    if (line.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
-      const headers = splitTableRow(line);
-      const rows = [];
-      i += 2;
-      while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
-        const r = splitTableRow(lines[i]);
-        while (r.length < headers.length) r.push('');
-        rows.push(r.slice(0, headers.length));
-        i++;
-      }
-      blocks.push({ type: 'table', headers, rows });
-      continue;
-    }
-
-    // Blockquote
-    if (/^\s*>\s?/.test(line)) {
-      const qLines = [];
-      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
-        qLines.push(lines[i].replace(/^\s*>\s?/, ''));
-        i++;
-      }
-      blocks.push({ type: 'quote', text: qLines.join('\n').trim() });
-      continue;
-    }
-
-    // List (unordered or ordered)
-    if (/^\s*(?:[-*+]|\d{1,3}[.)])\s+/.test(line)) {
-      const items = [];
-      while (i < lines.length) {
-        const m = lines[i].match(/^(\s*)([-*+]|\d{1,3}[.)])\s+(.*)$/);
-        if (!m) break;
-        const indent = Math.min(2, Math.floor((m[1] || '').length / 2));
-        const ordered = /^\d/.test(m[2]);
-        items.push({ indent, ordered, marker: ordered ? m[2] : '•', text: m[3].trim() });
-        i++;
-      }
-      blocks.push({ type: 'list', items });
-      continue;
-    }
-
-    // Paragraph
-    const pLines = [];
-    while (i < lines.length) {
-      const cur = lines[i];
-      if (
-        !cur.trim() ||
-        /^\s*```/.test(cur) ||
-        /^#{1,6}\s+/.test(cur) ||
-        /^\s*([-*_])(?:\s*\1){2,}\s*$/.test(cur) ||
-        /^\s*>\s?/.test(cur) ||
-        /^\s*(?:[-*+]|\d{1,3}[.)])\s+/.test(cur) ||
-        (cur.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1]))
-      ) {
-        break;
-      }
-      pLines.push(cur);
-      i++;
-    }
-    if (pLines.length > 0) {
-      blocks.push({ type: 'paragraph', text: pLines.join('\n') });
-    } else {
-      i++;
-    }
-  }
-
-  return blocks;
 }
 
 // Parse inline markdown (bold, inline code, links, strikethrough) into styled segments for Canvas2D.
@@ -463,7 +989,6 @@ function wrapPlainLines(ctx, text, maxW, font) {
       if (ctx.measureText(next).width <= maxW || !cur) {
         cur = next;
       } else {
-        // Try soft break at last space for Latin runs
         const lastSpace = cur.lastIndexOf(' ');
         if (lastSpace > 0 && /[A-Za-z0-9]/.test(ch) && cur.length - lastSpace <= 22) {
           out.push(cur.slice(0, lastSpace));
@@ -520,7 +1045,6 @@ function wrapRichRuns(ctx, rawText, maxW, baseSize, boldDefault = false) {
           curW += w;
           continue;
         }
-        // Very long inline code: split char by char
         let seg = '';
         for (const ch of run.text) {
           const nw = ctx.measureText(seg + ch).width + padX * 2;
@@ -541,7 +1065,6 @@ function wrapRichRuns(ctx, rawText, maxW, baseSize, boldDefault = false) {
         continue;
       }
 
-      // Stream by Unicode code points so Emoji surrogate pairs are never split on wrap
       let buf = '';
       let bufW = 0;
       for (const ch of run.text) {
@@ -602,8 +1125,8 @@ function buildCardLayout(ctx, payload, options, palette) {
   const contentX = cardX + innerPadX;
   const contentW = cardW - innerPadX * 2; // 452
 
-  const ops = []; // draw operations: { yTop, yBottom, draw(ctx) }
-  const safeCuts = []; // logical Y positions safe for page slicing
+  const ops = [];
+  const safeCuts = [];
   let y = outerPadY;
 
   const markCut = cutY => {
@@ -646,20 +1169,17 @@ function buildCardLayout(ctx, payload, options, palette) {
       yTop: headerTopY,
       yBottom: headerTopY + brandRowH,
       draw(c) {
-        // Emerald brand dot
         c.fillStyle = palette.accent;
         c.beginPath();
         c.arc(contentX + 5, headerTopY + 10, 4.5, 0, Math.PI * 2);
         c.fill();
 
-        // Brand name
         c.font = '700 14px ' + FONT_SANS;
         c.fillStyle = palette.titleText;
         c.textBaseline = 'middle';
         c.fillText('iFlyTerm', contentX + 16, headerTopY + 10.5);
 
         const brandW = c.measureText('iFlyTerm').width;
-        // Provider badge pill
         c.font = '600 10.5px ' + FONT_SANS;
         const badgeW = c.measureText(provText).width + 14;
         const bx = contentX + 16 + brandW + 8;
@@ -719,7 +1239,6 @@ function buildCardLayout(ctx, payload, options, palette) {
     addDigestNote(0, 12);
   }
 
-  // Helper to draw rich wrapped lines and advance y
   const addRichLines = (rawText, x, maxW, fontSize, lineH, color, boldDefault = false) => {
     const lines = wrapRichRuns(ctx, rawText, maxW, fontSize, boldDefault);
     for (const segs of lines) {
@@ -763,7 +1282,6 @@ function buildCardLayout(ctx, payload, options, palette) {
     }
   };
 
-  // Helper to draw a user question callout box
   const addQuestionBox = (qText, label = '提问') => {
     const trimmed = String(qText || '').trim();
     if (!trimmed) return;
@@ -788,7 +1306,6 @@ function buildCardLayout(ctx, payload, options, palette) {
         c.lineWidth = 1;
         c.stroke();
 
-        // Left emerald accent bar
         fillRoundRect(c, contentX, boxTop, 3.5, boxH, 2);
         c.fillStyle = palette.accent;
         c.fill();
@@ -809,7 +1326,6 @@ function buildCardLayout(ctx, payload, options, palette) {
     markCut(y);
   };
 
-  // Helper to render Markdown blocks into ops
   const addMarkdownBlocks = markdown => {
     const blocks = parseMarkdownBlocks(markdown);
     for (let bi = 0; bi < blocks.length; bi++) {
@@ -817,7 +1333,7 @@ function buildCardLayout(ctx, payload, options, palette) {
       if (b.type === 'heading') {
         if (bi > 0) y += 6;
         const sizeMap = { 1: 18, 2: 16, 3: 14.5, 4: 13.5 };
-        const sz = sizeMap[b.level] || 14;
+        const sz = sizeMap[Math.min(4, b.level || 2)] || 14;
         const lh = Math.round(sz * 1.42);
         addRichLines(b.text, contentX, contentW, sz, lh, palette.titleText, true);
         y += 6;
@@ -862,14 +1378,18 @@ function buildCardLayout(ctx, payload, options, palette) {
         y += boxH + 10;
         markCut(y);
       } else if (b.type === 'code') {
+        // Truncate overly long code ONLY during Canvas card painting (never during parsing / .md export).
+        let displayCode = String(b.code || '');
+        if (displayCode.length > MAX_CODE_CHARS) {
+          displayCode = displayCode.slice(0, MAX_CODE_CHARS) + '\n...（代码块过长，图片预览已截断；复制/导出 .md 保留全文）';
+        }
         const codeFont = '400 11.5px ' + FONT_MONO;
         const codeLineH = 17;
-        const wrapped = wrapPlainLines(ctx, b.code, contentW - 24, codeFont);
+        const wrapped = wrapPlainLines(ctx, displayCode, contentW - 24, codeFont);
         const headH = 24;
         const top = y;
         const totalH = headH + wrapped.length * codeLineH + 16;
 
-        // Draw frame & header
         ops.push({
           yTop: top,
           yBottom: top + totalH,
@@ -881,7 +1401,6 @@ function buildCardLayout(ctx, payload, options, palette) {
             c.lineWidth = 1;
             c.stroke();
 
-            // Header bar
             c.save();
             fillRoundRect(c, contentX, top, contentW, totalH, 8);
             c.clip();
@@ -939,7 +1458,6 @@ function buildCardLayout(ctx, payload, options, palette) {
             fillRoundRect(c, contentX, tableTop, contentW, tableH, 8);
             c.clip();
 
-            // Header row
             c.fillStyle = palette.tableHeaderBg;
             c.fillRect(contentX, tableTop, contentW, headMeasured.h);
             c.font = headFont;
@@ -951,7 +1469,6 @@ function buildCardLayout(ctx, payload, options, palette) {
               });
             });
 
-            // Body rows
             let ry = tableTop + headMeasured.h;
             bodyMeasured.forEach((rm, ri) => {
               c.fillStyle = ri % 2 === 1 ? palette.tableStripeBg : palette.cardBg;
@@ -969,14 +1486,12 @@ function buildCardLayout(ctx, payload, options, palette) {
               ry += rm.h;
             });
 
-            // Vertical column dividers
             c.fillStyle = palette.tableBorder;
             for (let ci = 1; ci < colCount; ci++) {
               c.fillRect(contentX + ci * colW, tableTop, 1, tableH);
             }
             c.restore();
 
-            // Outer border
             fillRoundRect(c, contentX, tableTop, contentW, tableH, 8);
             c.strokeStyle = palette.tableBorder;
             c.lineWidth = 1;
@@ -992,8 +1507,14 @@ function buildCardLayout(ctx, payload, options, palette) {
         markCut(y);
       } else if (b.type === 'list') {
         for (const it of b.items) {
-          const indentPx = it.indent * 16;
-          const markerW = it.ordered ? 22 : 14;
+          if (it.selected === false) continue;
+          const indentPx = Math.min(3, it.indent || 0) * 16;
+          const displayMarker = it.taskState === 'checked'
+            ? '☑'
+            : it.taskState === 'unchecked'
+              ? '☐'
+              : (it.ordered ? it.marker : '•');
+          const markerW = it.ordered ? Math.max(22, displayMarker.length * 8 + 6) : 16;
           const itemY = y;
           ops.push({
             yTop: itemY,
@@ -1002,7 +1523,7 @@ function buildCardLayout(ctx, payload, options, palette) {
               c.font = '700 13px ' + FONT_SANS;
               c.fillStyle = palette.accentText;
               c.textBaseline = 'middle';
-              c.fillText(it.marker, contentX + indentPx, itemY + 10.5);
+              c.fillText(displayMarker, contentX + indentPx, itemY + 10.5);
             }
           });
           addRichLines(it.text, contentX + indentPx + markerW, contentW - indentPx - markerW, 13.5, 21, palette.bodyText, false);
@@ -1011,7 +1532,6 @@ function buildCardLayout(ctx, payload, options, palette) {
         }
         y += 5;
       } else {
-        // Paragraph
         addRichLines(b.text, contentX, contentW, 13.5, 21.5, palette.bodyText, false);
         y += 9;
         markCut(y);
@@ -1077,7 +1597,6 @@ function buildCardLayout(ctx, payload, options, palette) {
       yTop: footerTopY,
       yBottom: footerTopY + footerH,
       draw(c) {
-        // Dashed divider
         c.save();
         c.strokeStyle = palette.footerDivider;
         c.lineWidth = 1;
@@ -1088,7 +1607,6 @@ function buildCardLayout(ctx, payload, options, palette) {
         c.stroke();
         c.restore();
 
-        // Brand text on left
         c.font = '700 13px ' + FONT_SANS;
         c.fillStyle = palette.titleText;
         c.textBaseline = 'top';
@@ -1102,7 +1620,6 @@ function buildCardLayout(ctx, payload, options, palette) {
         c.fillStyle = palette.mutedText;
         c.fillText('随时随地掌控你的 AI 编码终端 · 扫码即用', contentX, footerTopY + 58);
 
-        // QR Code pad on right
         const qrPadSize = 62;
         const qrPadX = contentX + contentW - qrPadSize;
         const qrPadY = footerTopY + 12;
@@ -1114,7 +1631,7 @@ function buildCardLayout(ctx, payload, options, palette) {
         c.stroke();
 
         const n = OFFICIAL_QR_MATRIX.length; // 25
-        const qz = 2; // 2-module quiet zone
+        const qz = 2;
         const innerSize = qrPadSize - 6;
         const mod = innerSize / (n + qz * 2);
         const startX = qrPadX + 3 + qz * mod;
@@ -1193,7 +1710,6 @@ function drawFullCardIntoCanvas(canvas, layout, palette, sliceTopPx, sliceBottom
   if (!ctx) throw new Error('浏览器不支持 Canvas 2D');
 
   ctx.save();
-  // Backdrop gradient
   const grad = ctx.createLinearGradient(0, -sliceTopPx, 0, layout.totalLogicalH * SCALE - sliceTopPx);
   grad.addColorStop(0, palette.canvasBgTop);
   grad.addColorStop(1, palette.canvasBgBottom);
@@ -1203,7 +1719,6 @@ function drawFullCardIntoCanvas(canvas, layout, palette, sliceTopPx, sliceBottom
   ctx.scale(SCALE, SCALE);
   ctx.translate(0, -sliceTopPx / SCALE);
 
-  // Outer card background & border
   ctx.save();
   ctx.shadowColor = palette.isDark ? 'rgba(0,0,0,0.45)' : 'rgba(15,23,42,0.08)';
   ctx.shadowBlur = 18;
@@ -1218,7 +1733,6 @@ function drawFullCardIntoCanvas(canvas, layout, palette, sliceTopPx, sliceBottom
   ctx.lineWidth = 1;
   ctx.stroke();
 
-  // Footer tinted band if enabled
   if (layout.footerH > 0) {
     ctx.save();
     fillRoundRect(ctx, layout.cardX, layout.cardTopY, layout.cardW, layout.cardH, 16);
@@ -1228,7 +1742,6 @@ function drawFullCardIntoCanvas(canvas, layout, palette, sliceTopPx, sliceBottom
     ctx.restore();
   }
 
-  // Draw only operations intersecting this slice
   const minLogY = sliceTopPx / SCALE - 32;
   const maxLogY = sliceBottomPx / SCALE + 32;
   for (const op of layout.ops) {
@@ -1237,7 +1750,6 @@ function drawFullCardIntoCanvas(canvas, layout, palette, sliceTopPx, sliceBottom
   }
   ctx.restore();
 
-  // Subtle page badge for multi-page exports
   if (pageCount > 1) {
     ctx.save();
     ctx.scale(SCALE, SCALE);
@@ -1374,12 +1886,62 @@ function safeFileSlug(title) {
   return (base || 'iflyterm-share') + '-' + stamp;
 }
 
-// Share Studio Modal Controller
+function describeBlockMeta(blk) {
+  if (!blk) return { label: '内容块', lineCount: 0, collapsible: false };
+  const raw = serializeSingleBlock(blk, { includeUnselected: true });
+  const lineCount = raw ? raw.split('\n').length : 0;
+  if (blk.type === 'heading') {
+    return { label: '标题 · H' + (blk.level || 1), lineCount, collapsible: false };
+  }
+  if (blk.type === 'code') {
+    const codeLines = String(blk.code || '').split('\n').length;
+    return {
+      label: '代码' + (blk.lang ? (' · ' + blk.lang) : ''),
+      lineCount: codeLines,
+      collapsible: codeLines > BLOCK_COLLAPSE_CODE_LINES || (blk.code || '').length > BLOCK_COLLAPSE_CHARS
+    };
+  }
+  if (blk.type === 'table') {
+    const rows = Array.isArray(blk.rows) ? blk.rows.length : 0;
+    return {
+      label: '表格 · ' + rows + ' 行',
+      lineCount: rows + 2,
+      collapsible: rows > 6 || raw.length > BLOCK_COLLAPSE_CHARS
+    };
+  }
+  if (blk.type === 'list') {
+    const items = Array.isArray(blk.items) ? blk.items : [];
+    const selCount = items.filter(it => it.selected !== false).length;
+    return {
+      label: '列表（已选 ' + selCount + '/' + items.length + ' 项）',
+      lineCount: items.length,
+      collapsible: items.length > 10 || raw.length > BLOCK_COLLAPSE_CHARS * 1.5
+    };
+  }
+  if (blk.type === 'quote') {
+    return {
+      label: '引用',
+      lineCount,
+      collapsible: lineCount > BLOCK_COLLAPSE_LINES || raw.length > BLOCK_COLLAPSE_CHARS
+    };
+  }
+  if (blk.type === 'hr') {
+    return { label: '分割线', lineCount: 1, collapsible: false };
+  }
+  return {
+    label: '段落',
+    lineCount,
+    collapsible: lineCount > BLOCK_COLLAPSE_LINES || raw.length > BLOCK_COLLAPSE_CHARS
+  };
+}
+
+// Share Studio Modal Controller (aligned with design §3.3.1 & mockup_3_share_editor.png)
 export function openShareModal({
   rootEl,
   mode = 'single', // 'single' | 'session'
   singlePayload = null,
   sessionPayload = null,
+  initialView = 'preview', // 'preview' | 'blocks' | 'source'
   onCopyText,
   onToast
 }) {
@@ -1394,28 +1956,64 @@ export function openShareModal({
   const sessionTurns = isSessionMode
     ? (sessionPayload && Array.isArray(sessionPayload.turns) ? sessionPayload.turns.map(t => ({ ...t, selected: true })) : [])
     : [];
-  const baseSingle = singlePayload || { answerMarkdown: '', questionText: '', sessionTitle: '', provider: '', timestampLabel: '' };
-  const digest = isSessionMode ? null : buildDigestMarkdown(baseSingle.answerMarkdown);
+
+  const baseSingle = singlePayload || {
+    answerMarkdown: '',
+    fullAnswerMarkdown: '',
+    isSelection: false,
+    questionText: '',
+    sessionTitle: '',
+    provider: '',
+    timestampLabel: ''
+  };
+  const initialIsSelection = !isSessionMode && !!baseSingle.isSelection;
+  const fullAnswerText = String(baseSingle.fullAnswerMarkdown || baseSingle.answerMarkdown || '');
+  const initialAnswerText = String(baseSingle.answerMarkdown || '');
+
+  // Selection mode skips auto-digest; full mode computes optional digest availability.
+  let digest = (!isSessionMode && !initialIsSelection) ? buildDigestMarkdown(initialAnswerText) : null;
+
+  const mqWide = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(min-width: 1280px)')
+    : { matches: false };
+  const mqMobile = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(max-width: 860px)')
+    : { matches: false };
 
   const state = {
     theme: defaultTheme,
-    includeQuestion: !isSessionMode && !!baseSingle.questionText && readLS(LS_SHARE_QUESTION, '1') !== '0',
+    // Selection mode defaults "include user question" to unchecked (§2.1.2 / P0-1).
+    includeQuestion: !isSessionMode && !!baseSingle.questionText && (initialIsSelection ? false : readLS(LS_SHARE_QUESTION, '1') !== '0'),
     showHeader: readLS(LS_SHARE_HEADER, '1') !== '0',
     showTitle: readLS(LS_SHARE_TITLE, '1') !== '0',
     showFooter: readLS(LS_SHARE_FOOTER, '1') !== '0',
-    contentMode: 'full', // 'full' | 'digest' | 'custom'
-    customMarkdown: baseSingle.answerMarkdown || '',
+    isSelection: initialIsSelection,
+    activeOriginalMarkdown: initialAnswerText,
+    blocks: isSessionMode ? [] : parseMarkdownBlocks(initialAnswerText),
+    activeView: isSessionMode ? 'preview' : (['preview', 'blocks', 'source'].includes(initialView) ? initialView : 'preview'),
+    mobileTab: 'preview', // 'preview' | 'edit' | 'settings' (for <= 860px)
+    splitPreview: readLS(LS_SHARE_SPLIT, '1') !== '0',
+    sourceMarkdown: initialAnswerText,
+    sourceDirty: false,
+    editingBlockId: null,
+    expandedBlocks: new Set(),
+    digestApplied: false,
+    digestNote: '',
     customQuestion: baseSingle.questionText || '',
+    beforeRedactQuestion: undefined,
     turns: sessionTurns,
     activePageIdx: 0,
     zoomActual: false,
     renderGen: 0,
     lastResult: null,
+    previewDirty: true,
     previewUrls: [],
     redactedApplied: false
   };
 
-  let customEditTimer = null;
+  let throttleRenderTimer = null;
+  let lastThrottleRunAt = 0;
+  let isClosed = false;
   const prevFocusEl = document.activeElement;
   let shareTrapHandler = null;
 
@@ -1432,20 +2030,25 @@ export function openShareModal({
     state.previewUrls = [];
   };
 
-  const close = () => {
-    if (customEditTimer) { clearTimeout(customEditTimer); customEditTimer = null; }
-    if (shareTrapHandler) {
-      rootEl.removeEventListener('keydown', shareTrapHandler);
-      shareTrapHandler = null;
+  const isWideViewport = () => !!mqWide.matches;
+  const isMobileViewport = () => !!mqMobile.matches;
+
+  const isPreviewCurrentlyVisible = () => {
+    if (isSessionMode) {
+      return !isMobileViewport() || state.mobileTab === 'preview';
     }
-    state.renderGen++;
-    revokePreviewUrls();
-    rootEl.classList.add('hidden');
-    rootEl.innerHTML = '';
-    if (rootEl._shareClose === close) rootEl._shareClose = null;
-    if (prevFocusEl && prevFocusEl.isConnected && typeof prevFocusEl.focus === 'function') {
-      try { prevFocusEl.focus(); } catch {}
+    if (isMobileViewport()) {
+      return state.mobileTab === 'preview';
     }
+    if (state.activeView === 'preview') return true;
+    return isWideViewport() && state.splitPreview;
+  };
+
+  const resolveActiveAnswerMarkdown = () => {
+    if (state.sourceDirty) {
+      return state.sourceMarkdown;
+    }
+    return serializeBlocksToMarkdown(state.blocks);
   };
 
   const resolveActivePayload = () => {
@@ -1459,22 +2062,15 @@ export function openShareModal({
         timestampLabel: (sessionPayload && sessionPayload.timestampLabel) || ''
       };
     }
-    let answerMd = baseSingle.answerMarkdown || '';
-    let digestNote = '';
-    if (state.contentMode === 'digest' && digest && digest.wasCompacted) {
-      answerMd = digest.markdown;
-      digestNote = '精简要点 · 原文 ' + digest.originalChars + ' 字 → ' + digest.digestChars + ' 字';
-    } else if (state.contentMode === 'custom') {
-      answerMd = state.customMarkdown;
-    }
+    const answerMd = resolveActiveAnswerMarkdown();
     return {
       mode: 'single',
       answerMarkdown: answerMd,
-      questionText: state.contentMode === 'custom' ? state.customQuestion : (baseSingle.questionText || ''),
+      questionText: state.customQuestion,
       sessionTitle: baseSingle.sessionTitle || '',
       provider: baseSingle.provider || '',
       timestampLabel: baseSingle.timestampLabel || '',
-      digestNote
+      digestNote: state.digestApplied ? state.digestNote : ''
     };
   };
 
@@ -1485,19 +2081,118 @@ export function openShareModal({
     return (state.includeQuestion ? (payload.questionText + '\n') : '') + (payload.answerMarkdown || '');
   };
 
+  const onViewportChange = () => {
+    updateLayoutState();
+    if (isPreviewCurrentlyVisible() && state.previewDirty) {
+      scheduleRender(true);
+    }
+  };
+
+  const close = () => {
+    isClosed = true;
+    if (throttleRenderTimer) { clearTimeout(throttleRenderTimer); throttleRenderTimer = null; }
+    if (shareTrapHandler) {
+      rootEl.removeEventListener('keydown', shareTrapHandler, true);
+      shareTrapHandler = null;
+    }
+    if (typeof mqWide.removeEventListener === 'function') mqWide.removeEventListener('change', onViewportChange);
+    else if (typeof mqWide.removeListener === 'function') mqWide.removeListener(onViewportChange);
+    if (typeof mqMobile.removeEventListener === 'function') mqMobile.removeEventListener('change', onViewportChange);
+    else if (typeof mqMobile.removeListener === 'function') mqMobile.removeListener(onViewportChange);
+
+    state.renderGen++;
+    revokePreviewUrls();
+    rootEl.classList.add('hidden');
+    rootEl.innerHTML = '';
+    if (rootEl._shareClose === close) rootEl._shareClose = null;
+    if (prevFocusEl && prevFocusEl.isConnected && typeof prevFocusEl.focus === 'function') {
+      try { prevFocusEl.focus(); } catch {}
+    }
+  };
+
   const modalTitle = isSessionMode ? '分享 / 导出当前会话' : '分享消息卡片';
   const modalSub = isSessionMode
     ? '勾选轮次生成多轮高清长图或导出 Markdown 文档'
-    : '生成 1080px 高清长图（带官网二维码），支持直接粘贴到飞书/微信';
+    : '支持可视化选块、原地精修脱敏与 1080px 高清长图导出';
 
-  rootEl.innerHTML = '<div class="modal-card share-modal-card" role="dialog" aria-modal="true" aria-labelledby="shareModalTitle" tabindex="-1">'
+  const canCopyImg = typeof window !== 'undefined'
+    && window.isSecureContext
+    && typeof navigator !== 'undefined'
+    && navigator.clipboard
+    && typeof navigator.clipboard.write === 'function'
+    && typeof window.ClipboardItem === 'function';
+
+  const selectionRestorePillHtml = (!isSessionMode && state.isSelection && fullAnswerText && fullAnswerText.trim() !== initialAnswerText.trim())
+    ? '<button type="button" class="mini-btn share-selection-badge" id="btnShareRestoreFullMsg" title="放弃局部选区，载入整条回复全文">已载入选中片段 · 恢复整条回复</button>'
+    : '';
+
+  const mobileTabsHtml = isSessionMode
+    ? '<div class="share-mobile-tabs" id="shareMobileTabs" role="tablist">'
+      + '<button type="button" class="share-mobile-tab active" data-mtab="preview">卡片预览</button>'
+      + '<button type="button" class="share-mobile-tab" data-mtab="settings">轮次与设置</button>'
+      + '</div>'
+    : '<div class="share-mobile-tabs" id="shareMobileTabs" role="tablist">'
+      + '<button type="button" class="share-mobile-tab active" data-mtab="preview">卡片预览</button>'
+      + '<button type="button" class="share-mobile-tab" data-mtab="edit">选块 / 编辑</button>'
+      + '<button type="button" class="share-mobile-tab" data-mtab="settings">外观设置</button>'
+      + '</div>';
+
+  const stageTopBarHtml = isSessionMode
+    ? ''
+    : '<div class="share-stage-toolbar" id="shareStageToolbar">'
+      + '<div class="share-view-tabs" id="shareViewTabs" role="tablist">'
+      + '<button type="button" class="chip-btn' + (state.activeView === 'preview' ? ' active' : '') + '" data-sview="preview">卡片预览</button>'
+      + '<button type="button" class="chip-btn' + (state.activeView === 'blocks' ? ' active' : '') + '" data-sview="blocks">可视选块</button>'
+      + '<button type="button" class="chip-btn' + (state.activeView === 'source' ? ' active' : '') + '" data-sview="source">源码编辑</button>'
+      + '</div>'
+      + '<button type="button" class="mini-btn share-split-toggle hidden" id="btnShareSplitToggle" aria-pressed="' + (state.splitPreview ? 'true' : 'false') + '" title="宽屏左右分屏实时对照预览">'
+      + (state.splitPreview ? '分屏预览 ✓' : '分屏预览') + '</button>'
+      + '</div>';
+
+  const blocksPaneHtml = isSessionMode
+    ? ''
+    : '<div class="share-blocks-pane hidden" id="shareBlocksPane">'
+      + '<div class="share-blocks-toolbar">'
+      + '<span class="share-blocks-stat" id="shareBlocksStat">已选 0/0 块</span>'
+      + '<div class="share-blocks-quick">'
+      + '<button type="button" class="mini-btn" data-blk-act="all">全选</button>'
+      + '<button type="button" class="mini-btn" data-blk-act="keypoints">仅选要点</button>'
+      + '<button type="button" class="mini-btn" data-blk-act="no-code">去代码块</button>'
+      + '<button type="button" class="mini-btn" data-blk-act="clear">清空</button>'
+      + '<button type="button" class="mini-btn" id="btnShareBlocksRestore" data-blk-act="restore">' + (state.isSelection ? '恢复完整消息' : '恢复全文') + '</button>'
+      + '</div></div>'
+      + '<div class="share-blocks-list" id="shareBlocksList"></div>'
+      + '</div>';
+
+  const sourcePaneHtml = isSessionMode
+    ? ''
+    : '<div class="share-source-pane hidden" id="shareSourcePane">'
+      + '<div class="share-source-bar">'
+      + '<span class="share-source-hint" id="shareSourceHint">编辑源码后切回「可视选块」将自动重新分块；未修改时保留已排除块</span>'
+      + '<button type="button" class="mini-btn" id="btnShareSourceRestore">' + (state.isSelection ? '恢复完整消息' : '恢复全文') + '</button>'
+      + '</div>'
+      + '<textarea class="share-source-input" id="shareSourceInput" spellcheck="false" placeholder="自由删减或编辑要分享的 Markdown 源码..."></textarea>'
+      + '</div>';
+
+  rootEl.innerHTML = '<div class="modal-card share-modal-card share-studio-v2" role="dialog" aria-modal="true" aria-labelledby="shareModalTitle" tabindex="-1">'
     + '<div class="modal-head share-modal-head">'
-    + '<div><div id="shareModalTitle" style="font-size:15px;font-weight:700">' + escapeHtml(modalTitle) + '</div>'
-    + '<div style="font-size:11.5px;color:var(--text-muted);font-weight:400;margin-top:2px">' + escapeHtml(modalSub) + '</div></div>'
+    + '<div class="share-modal-head-left">'
+    + '<div class="share-modal-title-row">'
+    + '<div id="shareModalTitle" style="font-size:15px;font-weight:700">' + escapeHtml(modalTitle) + '</div>'
+    + selectionRestorePillHtml
+    + '</div>'
+    + '<div style="font-size:11.5px;color:var(--text-muted);font-weight:400;margin-top:2px">' + escapeHtml(modalSub) + '</div>'
+    + '</div>'
     + '<button type="button" class="icon-btn" id="btnShareClose" title="关闭" aria-label="关闭分享弹窗">×</button>'
     + '</div>'
-    + '<div class="share-studio-body">'
-    + '<div class="share-preview-pane">'
+    + mobileTabsHtml
+    + '<div class="share-studio-body" id="shareStudioBody" data-mobile-tab="preview" data-view="' + state.activeView + '">'
+    + '<div class="share-stage-pane" id="shareStagePane">'
+    + stageTopBarHtml
+    + '<div class="share-stage-content" id="shareStageContent">'
+    + blocksPaneHtml
+    + sourcePaneHtml
+    + '<div class="share-preview-pane" id="sharePreviewPane">'
     + '<div class="share-preview-toolbar">'
     + '<span class="share-meta-pill" id="shareMetaPill">正在生成高清预览...</span>'
     + '<div style="display:flex;align-items:center;gap:6px">'
@@ -1511,10 +2206,11 @@ export function openShareModal({
     + '<div class="share-preview-stage" id="sharePreviewStage">'
     + '<div class="empty-hint">正在渲染高清卡片...</div>'
     + '</div></div>'
-    + '<div class="share-controls-pane">'
+    + '</div></div>'
+    + '<div class="share-controls-pane" id="shareControlsPane">'
     + '<div class="share-secret-banner hidden" id="shareSecretBanner">'
-    + '<span>⚠ 检测到可能含密钥/Token，建议先脱敏再分享</span>'
-    + '<button type="button" class="mini-btn share-redact-btn" id="btnShareRedact">一键脱敏</button>'
+    + '<span id="shareSecretText">⚠ 检测到可能含密钥/Token，建议先脱敏再分享</span>'
+    + '<button type="button" class="mini-btn share-redact-btn" id="btnShareRedact">一键全部脱敏</button>'
     + '</div>'
     + (isSessionMode
       ? '<div class="share-ctrl-group">'
@@ -1526,15 +2222,11 @@ export function openShareModal({
         + '</div></div>'
         + '<div class="share-turn-list" id="shareTurnList"></div>'
         + '</div>'
-      : '<div class="share-ctrl-group">'
-        + '<div class="share-ctrl-label">内容模式</div>'
-        + '<div class="chip-row" id="shareContentModeRow">'
-        + '<button type="button" class="chip-btn active" data-cmode="full">全文</button>'
-        + (digest && digest.wasCompacted ? '<button type="button" class="chip-btn" data-cmode="digest">精简要点</button>' : '')
-        + '<button type="button" class="chip-btn" data-cmode="custom">自定义节选</button>'
-        + '</div>'
-        + '<div class="share-custom-wrap hidden" id="shareCustomWrap">'
-        + '<textarea class="share-custom-input" id="shareCustomInput" rows="7" placeholder="自由删减或编辑要分享的 Markdown 内容..."></textarea>'
+      : '<div class="share-ctrl-group' + (digest && digest.wasCompacted ? '' : ' hidden') + '" id="shareDigestGroup">'
+        + '<div class="share-ctrl-label">长回复快捷精简</div>'
+        + '<div class="chip-row" id="shareDigestRow">'
+        + '<button type="button" class="chip-btn active" data-dmode="full">保留完整块</button>'
+        + '<button type="button" class="chip-btn" data-dmode="digest">一键精简要点</button>'
         + '</div></div>')
     + '<div class="share-ctrl-group">'
     + '<div class="share-ctrl-label">卡片风格</div>'
@@ -1546,7 +2238,9 @@ export function openShareModal({
     + '<div class="share-ctrl-label">显示元素</div>'
     + '<div class="share-toggle-list">'
     + (!isSessionMode && baseSingle.questionText
-      ? '<label class="share-toggle-row"><input type="checkbox" id="chkShareQuestion"' + (state.includeQuestion ? ' checked' : '') + '><span>附带对应用户提问</span></label>'
+      ? '<label class="share-toggle-row"><input type="checkbox" id="chkShareQuestion"' + (state.includeQuestion ? ' checked' : '') + '><span>附带对应用户提问'
+        + (state.isSelection ? '<small class="share-toggle-sub">选区分享默认关闭，可随时勾选</small>' : '')
+        + '</span></label>'
       : '')
     + '<label class="share-toggle-row"><input type="checkbox" id="chkShareHeader"' + (state.showHeader ? ' checked' : '') + '><span>显示顶部标题栏（品牌 / 标题 / 时间）</span></label>'
     + ((isSessionMode ? (sessionPayload && sessionPayload.sessionTitle) : baseSingle.sessionTitle)
@@ -1561,7 +2255,7 @@ export function openShareModal({
     + '<button type="button" class="btn-secondary" id="btnShareDlMd">导出 .md</button>'
     + '</div>'
     + '<div class="share-foot-right">'
-    + ((window.isSecureContext && navigator.clipboard && typeof navigator.clipboard.write === 'function' && typeof window.ClipboardItem === 'function')
+    + (canCopyImg
       ? ('<button type="button" class="btn-secondary" id="btnShareDlPng">下载 PNG</button>'
         + '<button type="button" class="btn-primary" id="btnShareCopyImg">复制图片</button>')
       : ('<button type="button" class="btn-secondary" id="btnShareCopyImg" title="当前非 HTTPS 环境不支持直接写入剪贴板图片，请使用「下载 PNG」">复制图片（需 HTTPS/本机）</button>'
@@ -1571,8 +2265,28 @@ export function openShareModal({
   rootEl.classList.remove('hidden');
   rootEl._shareClose = close;
 
+  const exitBlockEdit = (restoreFocus = false) => {
+    const prevId = state.editingBlockId;
+    state.editingBlockId = null;
+    renderBlocksList();
+    if (restoreFocus && prevId && blocksListEl) {
+      const editBtn = blocksListEl.querySelector('[data-blk-edit="' + prevId + '"]');
+      if (editBtn && typeof editBtn.focus === 'function') {
+        try { editBtn.focus(); } catch {}
+      }
+    }
+  };
+
   const shareDialog = rootEl.querySelector('.share-modal-card') || rootEl;
   shareTrapHandler = e => {
+    // P1-3 & P2-5: Pressing Escape inside an inline block editor exits block editing first without closing Share Studio,
+    // and restores keyboard focus to the block's Edit button.
+    if (e.key === 'Escape' && state.editingBlockId) {
+      e.preventDefault();
+      e.stopPropagation();
+      exitBlockEdit(true);
+      return;
+    }
     if (e.key !== 'Tab') return;
     const focusables = getShareFocusables(shareDialog);
     if (!focusables.length) {
@@ -1590,12 +2304,24 @@ export function openShareModal({
       first.focus();
     }
   };
-  rootEl.addEventListener('keydown', shareTrapHandler);
+  rootEl.addEventListener('keydown', shareTrapHandler, true);
   const initFocusables = getShareFocusables(shareDialog);
   if (initFocusables.length) initFocusables[0].focus();
   else shareDialog.focus();
 
   const $m = id => rootEl.querySelector('#' + id);
+  const studioBody = $m('shareStudioBody');
+  const stageContent = $m('shareStageContent');
+  const previewPane = $m('sharePreviewPane');
+  const blocksPane = $m('shareBlocksPane');
+  const blocksListEl = $m('shareBlocksList');
+  const blocksStatEl = $m('shareBlocksStat');
+  const sourcePane = $m('shareSourcePane');
+  const sourceInput = $m('shareSourceInput');
+  const sourceHintEl = $m('shareSourceHint');
+  const splitToggleBtn = $m('btnShareSplitToggle');
+  const viewTabs = $m('shareViewTabs');
+  const mobileTabs = $m('shareMobileTabs');
   const previewStage = $m('sharePreviewStage');
   const metaPill = $m('shareMetaPill');
   const pageNav = $m('sharePageNav');
@@ -1604,11 +2330,18 @@ export function openShareModal({
   const btnNextPage = $m('btnShareNextPage');
   const btnZoom = $m('btnShareZoom');
   const secretBanner = $m('shareSecretBanner');
+  const secretText = $m('shareSecretText');
   const btnRedact = $m('btnShareRedact');
   const btnCopyImg = $m('btnShareCopyImg');
   const btnDlPng = $m('btnShareDlPng');
   const btnCopyMd = $m('btnShareCopyMd');
   const btnDlMd = $m('btnShareDlMd');
+  const digestGroup = $m('shareDigestGroup');
+  const digestRow = $m('shareDigestRow');
+  const btnRestoreFullMsg = $m('btnShareRestoreFullMsg');
+  const btnBlocksRestore = $m('btnShareBlocksRestore');
+  const btnSourceRestore = $m('btnShareSourceRestore');
+
   const downloadedPageSet = new Set();
   const pageDlBar = document.createElement('div');
   pageDlBar.id = 'sharePageDlBar';
@@ -1616,6 +2349,383 @@ export function openShareModal({
   if (previewStage && previewStage.parentElement) {
     previewStage.parentElement.insertBefore(pageDlBar, previewStage);
   }
+
+  const updateSecretAndActionState = () => {
+    const payload = resolveActivePayload();
+    const secretCount = countSensitiveSecrets(activeTextForSecretScan(payload));
+    secretBanner.classList.toggle('hidden', secretCount === 0);
+    if (secretText && secretCount > 0) {
+      secretText.textContent = '⚠ 共发现 ' + secretCount + ' 处敏感凭据，建议先脱敏再分享';
+    }
+
+    const hasContent = payload.mode === 'session'
+      ? (payload.turns && payload.turns.length > 0)
+      : !!(payload.answerMarkdown && payload.answerMarkdown.trim());
+
+    btnCopyImg.disabled = !hasContent;
+    btnDlPng.disabled = !hasContent;
+    btnCopyMd.disabled = !hasContent;
+    btnDlMd.disabled = !hasContent;
+    return { payload, hasContent };
+  };
+
+  const updateLayoutState = () => {
+    const wide = isWideViewport();
+    const mobile = isMobileViewport();
+    if (studioBody) {
+      studioBody.dataset.mobileTab = state.mobileTab;
+      studioBody.dataset.view = state.activeView;
+    }
+
+    if (mobileTabs) {
+      mobileTabs.querySelectorAll('[data-mtab]').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.mtab === state.mobileTab);
+      });
+    }
+
+    if (isSessionMode) {
+      if (previewPane) previewPane.classList.toggle('hidden', mobile && state.mobileTab !== 'preview');
+      const ctrlPane = $m('shareControlsPane');
+      if (ctrlPane) ctrlPane.classList.toggle('hidden', mobile && state.mobileTab !== 'settings');
+      return;
+    }
+
+    if (viewTabs) {
+      viewTabs.querySelectorAll('[data-sview]').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.sview === state.activeView);
+      });
+    }
+
+    const canSplit = wide && !mobile && (state.activeView === 'blocks' || state.activeView === 'source');
+    const isSplit = canSplit && state.splitPreview;
+
+    if (splitToggleBtn) {
+      splitToggleBtn.classList.toggle('hidden', !canSplit);
+      splitToggleBtn.classList.toggle('active', isSplit);
+      splitToggleBtn.setAttribute('aria-pressed', isSplit ? 'true' : 'false');
+      splitToggleBtn.textContent = isSplit ? '分屏预览 ✓' : '分屏预览';
+    }
+
+    if (stageContent) {
+      stageContent.classList.toggle('is-split', isSplit);
+      stageContent.dataset.split = isSplit ? '1' : '0';
+    }
+
+    const showBlocks = mobile
+      ? (state.mobileTab === 'edit' && state.activeView !== 'source')
+      : (state.activeView === 'blocks');
+    const showSource = mobile
+      ? (state.mobileTab === 'edit' && state.activeView === 'source')
+      : (state.activeView === 'source');
+    const showPreview = mobile
+      ? (state.mobileTab === 'preview')
+      : (state.activeView === 'preview' || isSplit);
+
+    if (blocksPane) blocksPane.classList.toggle('hidden', !showBlocks);
+    if (sourcePane) sourcePane.classList.toggle('hidden', !showSource);
+    if (previewPane) previewPane.classList.toggle('hidden', !showPreview);
+
+    const ctrlPane = $m('shareControlsPane');
+    if (ctrlPane) {
+      ctrlPane.classList.toggle('hidden', mobile && state.mobileTab !== 'settings');
+    }
+  };
+
+  const renderBlocksStats = () => {
+    if (!blocksStatEl || isSessionMode) return;
+    const total = state.blocks.length;
+    let selectedCount = 0;
+    for (const b of state.blocks) {
+      if (b.type === 'list') {
+        if (getListBlockSelectionState(b) !== 'none') selectedCount++;
+      } else if (b.selected !== false) {
+        selectedCount++;
+      }
+    }
+    const serialized = serializeBlocksToMarkdown(state.blocks);
+    const charLen = serialized.replace(/\s+/g, '').length;
+    blocksStatEl.textContent = '已选 ' + selectedCount + '/' + total + ' 块 · 约 ' + charLen + ' 字';
+    blocksStatEl.classList.toggle('empty', selectedCount === 0);
+  };
+
+  const renderBlocksList = () => {
+    if (isSessionMode || !blocksListEl) return;
+    renderBlocksStats();
+    if (!state.blocks.length) {
+      blocksListEl.innerHTML = '<div class="empty-hint" style="padding:20px">暂无可拆分的 Markdown 内容块</div>';
+      return;
+    }
+
+    blocksListEl.innerHTML = state.blocks.map((blk, idx) => {
+      const isList = blk.type === 'list';
+      const listState = isList ? getListBlockSelectionState(blk) : (blk.selected !== false ? 'all' : 'none');
+      const isExcluded = listState === 'none';
+      const isEditing = state.editingBlockId === blk.id;
+      const meta = describeBlockMeta(blk);
+      const isCollapsed = meta.collapsible && !state.expandedBlocks.has(blk.id) && !isEditing;
+      const fullRaw = serializeSingleBlock(blk, { includeUnselected: true });
+      const secretCnt = countSensitiveSecrets(fullRaw);
+      const hasRedactedUndo = blk.beforeRedactRaw !== undefined;
+
+      let bodyHtml = '';
+      if (isEditing) {
+        bodyHtml = '<div class="share-block-edit-wrap">'
+          + '<textarea class="share-block-editor" data-blk-editor="' + escapeHtml(blk.id) + '" rows="6" spellcheck="false">'
+          + escapeHtml(fullRaw) + '</textarea>'
+          + '<div class="share-block-edit-actions">'
+          + '<span class="share-block-edit-hint">Esc 取消编辑 · Ctrl+Enter 保存</span>'
+          + '<div>'
+          + '<button type="button" class="mini-btn" data-blk-cancel="' + escapeHtml(blk.id) + '">取消</button> '
+          + '<button type="button" class="mini-btn share-blk-save-btn" data-blk-save="' + escapeHtml(blk.id) + '">保存此块</button>'
+          + '</div></div></div>';
+      } else if (isList) {
+        const itemsHtml = (blk.items || []).map((it, itemIdx) => {
+          const checked = it.selected !== false;
+          const indentPx = Math.min(3, it.indent || 0) * 16;
+          const itemPrefix = it.taskState === 'checked'
+            ? '☑ '
+            : it.taskState === 'unchecked'
+              ? '☐ '
+              : (it.ordered ? (it.marker + ' ') : '');
+          return '<label class="share-block-list-item' + (checked ? '' : ' is-excluded') + '" style="padding-left:' + indentPx + 'px">'
+            + '<input type="checkbox" data-blk-item="' + escapeHtml(blk.id) + ':' + itemIdx + '"' + (checked ? ' checked' : '') + '>'
+            + '<span class="share-block-list-text">' + (itemPrefix ? '<span class="share-block-list-marker">' + escapeHtml(itemPrefix) + '</span>' : '') + renderInline(it.text) + '</span>'
+            + '</label>';
+        }).join('');
+        bodyHtml = '<div class="share-block-list-wrap' + (isCollapsed ? ' is-collapsed' : '') + '">' + itemsHtml + '</div>';
+      } else {
+        // P2-2: Render Setext headings using ATX syntax in preview so they visually match H1/H2,
+        // while keeping rawMarkdown untouched for lossless export.
+        const previewMd = blk.type === 'heading'
+          ? ('#'.repeat(Math.max(1, Math.min(6, Number(blk.level) || 1))) + ' ' + String(blk.text || '').trim())
+          : fullRaw;
+        bodyHtml = '<div class="share-block-md md-content' + (isCollapsed ? ' is-collapsed' : '') + '">'
+          + renderMarkdown(previewMd)
+          + '</div>';
+      }
+
+      const collapseBarHtml = (!isEditing && meta.collapsible)
+        ? '<div class="share-block-foot">'
+          + '<button type="button" class="mini-btn share-block-expand-btn" data-blk-expand="' + escapeHtml(blk.id) + '">'
+          + (isCollapsed ? ('展开全部 ' + meta.lineCount + ' 行 ▾') : '收起 ▴')
+          + '</button></div>'
+        : '';
+
+      const statusChipsHtml = (secretCnt > 0
+        ? ('<span class="share-blk-badge warn">⚠ 敏感(' + secretCnt + ')</span>'
+          + '<button type="button" class="mini-btn share-blk-redact-btn" data-blk-redact="' + escapeHtml(blk.id) + '">脱敏此块</button>')
+        : '')
+        + (hasRedactedUndo
+          ? ('<span class="share-blk-badge ok">✓ 已脱敏</span>'
+            + '<button type="button" class="mini-btn share-blk-undo-btn" data-blk-undo="' + escapeHtml(blk.id) + '">撤销</button>')
+          : '')
+        + (blk.edited ? '<span class="share-blk-badge info">已编辑</span>' : '');
+
+      const headRightHtml = isExcluded
+        ? '<button type="button" class="mini-btn share-blk-restore-btn" data-blk-toggle-card="' + escapeHtml(blk.id) + '">点击恢复</button>'
+        : (statusChipsHtml
+          + (isEditing ? '' : '<button type="button" class="mini-btn" data-blk-edit="' + escapeHtml(blk.id) + '">编辑</button>'));
+
+      return '<div class="share-block-card'
+        + (isExcluded ? ' is-excluded' : '')
+        + (isEditing ? ' is-editing' : '')
+        + (isCollapsed ? ' is-collapsed' : '')
+        + '" data-blk-id="' + escapeHtml(blk.id) + '" data-blk-idx="' + idx + '">'
+        + '<div class="share-block-head">'
+        + '<label class="share-block-check">'
+        + '<input type="checkbox" data-blk-chk="' + escapeHtml(blk.id) + '"' + (listState === 'all' ? ' checked' : '') + '>'
+        + '<span class="share-block-type">' + escapeHtml(meta.label) + (isExcluded ? ' · 已排除' : '') + '</span>'
+        + '</label>'
+        + '<div class="share-block-actions">' + headRightHtml + '</div>'
+        + '</div>'
+        + '<div class="share-block-body">' + bodyHtml + '</div>'
+        + collapseBarHtml
+        + '</div>';
+    }).join('');
+
+    // Set true tri-state indeterminate property on list parent checkboxes
+    for (const blk of state.blocks) {
+      if (blk.type === 'list') {
+        const chk = blocksListEl.querySelector('input[data-blk-chk="' + blk.id + '"]');
+        if (chk) {
+          const st = getListBlockSelectionState(blk);
+          chk.checked = st === 'all';
+          chk.indeterminate = st === 'partial';
+        }
+      }
+    }
+
+    // Bind block checkbox
+    blocksListEl.querySelectorAll('input[data-blk-chk]').forEach(chk => {
+      chk.onchange = () => {
+        const blk = state.blocks.find(b => b.id === chk.dataset.blkChk);
+        if (!blk) return;
+        if (blk.type === 'list' && Array.isArray(blk.items)) {
+          const nextSel = chk.checked;
+          blk.items.forEach(it => { it.selected = nextSel; });
+          blk.selected = nextSel;
+        } else {
+          blk.selected = chk.checked;
+        }
+        state.sourceDirty = false;
+        state.activePageIdx = 0;
+        renderBlocksList();
+        onContentMutated();
+      };
+    });
+
+    // Bind list sub-item checkboxes
+    blocksListEl.querySelectorAll('input[data-blk-item]').forEach(chk => {
+      chk.onchange = () => {
+        const [blkId, itemIdxStr] = String(chk.dataset.blkItem || '').split(':');
+        const blk = state.blocks.find(b => b.id === blkId);
+        const itemIdx = Number(itemIdxStr);
+        if (!blk || blk.type !== 'list' || !blk.items || !blk.items[itemIdx]) return;
+        blk.items[itemIdx].selected = chk.checked;
+        syncListBlockSelection(blk);
+        state.sourceDirty = false;
+        state.activePageIdx = 0;
+        renderBlocksList();
+        onContentMutated();
+      };
+    });
+
+    // Bind restore excluded card button
+    blocksListEl.querySelectorAll('[data-blk-toggle-card]').forEach(btn => {
+      btn.onclick = () => {
+        const blk = state.blocks.find(b => b.id === btn.dataset.blkToggleCard);
+        if (!blk) return;
+        blk.selected = true;
+        if (blk.type === 'list' && Array.isArray(blk.items)) {
+          blk.items.forEach(it => { it.selected = true; });
+        }
+        state.sourceDirty = false;
+        renderBlocksList();
+        onContentMutated();
+      };
+    });
+
+    // Bind inline block edit button
+    blocksListEl.querySelectorAll('[data-blk-edit]').forEach(btn => {
+      btn.onclick = () => {
+        state.editingBlockId = btn.dataset.blkEdit;
+        renderBlocksList();
+        const ta = blocksListEl.querySelector('textarea[data-blk-editor="' + state.editingBlockId + '"]');
+        if (ta) {
+          ta.focus();
+          ta.setSelectionRange(ta.value.length, ta.value.length);
+        }
+      };
+    });
+
+    // Bind inline block editor keyboard shortcuts (P1-3 & P2-5: Escape exits block edit & restores focus)
+    blocksListEl.querySelectorAll('textarea[data-blk-editor]').forEach(ta => {
+      ta.addEventListener('keydown', e => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          exitBlockEdit(true);
+          return;
+        }
+        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+          e.preventDefault();
+          e.stopPropagation();
+          commitBlockEdit(ta.dataset.blkEditor, ta.value);
+        }
+      });
+    });
+
+    blocksListEl.querySelectorAll('[data-blk-cancel]').forEach(btn => {
+      btn.onclick = () => {
+        exitBlockEdit(true);
+      };
+    });
+
+    blocksListEl.querySelectorAll('[data-blk-save]').forEach(btn => {
+      btn.onclick = () => {
+        const id = btn.dataset.blkSave;
+        const ta = blocksListEl.querySelector('textarea[data-blk-editor="' + id + '"]');
+        if (ta) commitBlockEdit(id, ta.value);
+      };
+    });
+
+    // Bind per-block redaction & undo
+    blocksListEl.querySelectorAll('[data-blk-redact]').forEach(btn => {
+      btn.onclick = () => {
+        const blk = state.blocks.find(b => b.id === btn.dataset.blkRedact);
+        if (!blk) return;
+        if (redactBlockInPlace(blk)) {
+          state.sourceDirty = false;
+          state.redactedApplied = true;
+          notify('已脱敏此块中的敏感凭据（可随时点击撤销）');
+          renderBlocksList();
+          onContentMutated();
+        }
+      };
+    });
+
+    blocksListEl.querySelectorAll('[data-blk-undo]').forEach(btn => {
+      btn.onclick = () => {
+        const blk = state.blocks.find(b => b.id === btn.dataset.blkUndo);
+        if (!blk) return;
+        if (undoBlockRedact(blk)) {
+          state.sourceDirty = false;
+          notify('已撤销此块脱敏');
+          renderBlocksList();
+          onContentMutated();
+        }
+      };
+    });
+
+    // Bind collapse/expand toggle
+    blocksListEl.querySelectorAll('[data-blk-expand]').forEach(btn => {
+      btn.onclick = () => {
+        const id = btn.dataset.blkExpand;
+        if (state.expandedBlocks.has(id)) state.expandedBlocks.delete(id);
+        else state.expandedBlocks.add(id);
+        renderBlocksList();
+      };
+    });
+  };
+
+  const commitBlockEdit = (blockId, newRawText) => {
+    const idx = state.blocks.findIndex(b => b.id === blockId);
+    if (idx < 0) return;
+    const trimmed = String(newRawText || '').trim();
+    if (!trimmed) {
+      notify('块内容不能为空；若要排除请取消勾选该块');
+      return;
+    }
+    const parsed = parseMarkdownBlocks(trimmed);
+    if (!parsed.length) {
+      notify('块内容不能为空；若要排除请取消勾选该块');
+      return;
+    }
+    const target = state.blocks[idx];
+    if (parsed.length === 1) {
+      refreshBlockFromMarkdown(target, trimmed);
+      target.selected = true;
+      target.edited = true;
+      target.beforeRedactRaw = undefined;
+    } else {
+      const first = parsed[0];
+      first.id = target.id;
+      first.edited = true;
+      first.selected = true;
+      const extras = parsed.slice(1).map((nb, k) => ({
+        ...nb,
+        id: target.id + '-sub-' + Date.now() + '-' + k,
+        edited: true,
+        selected: true
+      }));
+      state.blocks.splice(idx, 1, first, ...extras);
+    }
+    state.editingBlockId = null;
+    state.sourceDirty = false;
+    state.digestApplied = false;
+    renderBlocksList();
+    onContentMutated();
+  };
 
   const renderTurnList = () => {
     if (!isSessionMode) return;
@@ -1642,7 +2752,7 @@ export function openShareModal({
         if (state.turns[idx]) {
           state.turns[idx].selected = chk.checked;
           if (cntEl) cntEl.textContent = state.turns.filter(t => t.selected).length + '/' + state.turns.length;
-          scheduleRender();
+          onContentMutated();
         }
       };
     });
@@ -1706,24 +2816,14 @@ export function openShareModal({
     metaPill.classList.toggle('warn', !!res.truncated);
   };
 
-  const scheduleRender = async () => {
+  const doRenderNow = async () => {
     const gen = ++state.renderGen;
-    const payload = resolveActivePayload();
-    const hasSecret = detectSensitiveSecrets(activeTextForSecretScan(payload));
-    secretBanner.classList.toggle('hidden', !hasSecret);
-
-    const hasContent = payload.mode === 'session'
-      ? (payload.turns && payload.turns.length > 0)
-      : !!(payload.answerMarkdown && payload.answerMarkdown.trim());
-
-    btnCopyImg.disabled = !hasContent;
-    btnDlPng.disabled = !hasContent;
-    btnCopyMd.disabled = !hasContent;
-    btnDlMd.disabled = !hasContent;
+    const { payload, hasContent } = updateSecretAndActionState();
 
     if (!hasContent) {
       revokePreviewUrls();
       state.lastResult = null;
+      state.previewDirty = false;
       downloadedPageSet.clear();
       pageNav.classList.add('hidden');
       pageDlBar.classList.add('hidden');
@@ -1731,7 +2831,14 @@ export function openShareModal({
       btnDlPng.textContent = '下载 PNG';
       metaPill.textContent = '暂无内容';
       metaPill.classList.remove('warn');
-      previewStage.innerHTML = '<div class="empty-hint">' + (isSessionMode ? '请至少勾选 1 条对话轮次' : '请输入或保留要分享的正文内容') + '</div>';
+      previewStage.innerHTML = '<div class="empty-hint">'
+        + (isSessionMode ? '请至少勾选 1 条对话轮次' : '当前未选中任何内容块，请勾选至少 1 块或点击「全选」')
+        + '</div>';
+      return;
+    }
+
+    if (!isPreviewCurrentlyVisible()) {
+      state.previewDirty = true;
       return;
     }
 
@@ -1749,18 +2856,275 @@ export function openShareModal({
       revokePreviewUrls();
       downloadedPageSet.clear();
       state.lastResult = res;
+      state.previewDirty = false;
       state.previewUrls = res.pages.map(p => URL.createObjectURL(p.blob));
       if (state.activePageIdx >= res.pages.length) state.activePageIdx = 0;
       renderPreviewImage();
     } catch (e) {
       if (gen !== state.renderGen) return;
+      state.previewDirty = true;
       metaPill.textContent = '渲染失败';
       previewStage.innerHTML = '<div class="empty-hint">预览渲染失败：' + escapeHtml((e && e.message) || String(e || '未知错误')) + '</div>';
     }
   };
 
-  // Wire controls
+  // Leading + trailing 300ms throttle for live split-preview Canvas updates (§3.3.1)
+  const scheduleRender = (immediate = false) => {
+    state.previewDirty = true;
+    updateSecretAndActionState();
+    if (!isPreviewCurrentlyVisible()) {
+      if (throttleRenderTimer) { clearTimeout(throttleRenderTimer); throttleRenderTimer = null; }
+      return;
+    }
+    if (immediate) {
+      if (throttleRenderTimer) { clearTimeout(throttleRenderTimer); throttleRenderTimer = null; }
+      lastThrottleRunAt = Date.now();
+      doRenderNow();
+      return;
+    }
+    const now = Date.now();
+    const elapsed = now - lastThrottleRunAt;
+    if (elapsed >= SPLIT_RENDER_THROTTLE_MS && !throttleRenderTimer) {
+      lastThrottleRunAt = now;
+      doRenderNow();
+    } else if (!throttleRenderTimer) {
+      const wait = Math.max(40, SPLIT_RENDER_THROTTLE_MS - elapsed);
+      throttleRenderTimer = setTimeout(() => {
+        throttleRenderTimer = null;
+        lastThrottleRunAt = Date.now();
+        doRenderNow();
+      }, wait);
+    }
+  };
+
+  const onContentMutated = () => {
+    scheduleRender(false);
+  };
+
+  // Switch between 'preview' | 'blocks' | 'source' with strict sourceDirty guard (P0-1)
+  const switchSingleView = targetView => {
+    if (isSessionMode || !['preview', 'blocks', 'source'].includes(targetView)) return;
+    const prevView = state.activeView;
+    if (prevView === targetView) {
+      updateLayoutState();
+      return;
+    }
+
+    if (state.editingBlockId) {
+      state.editingBlockId = null;
+    }
+
+    if (targetView === 'source') {
+      if (!state.sourceDirty) {
+        state.sourceMarkdown = serializeBlocksToMarkdown(state.blocks);
+      }
+      if (sourceInput) sourceInput.value = state.sourceMarkdown;
+      if (sourceHintEl) {
+        sourceHintEl.textContent = state.sourceDirty
+          ? '源码已修改：切回「可视选块」时将按新内容重新分块'
+          : '编辑源码后切回「可视选块」将自动重新分块；未修改时保留已排除块';
+      }
+    } else if (targetView === 'blocks') {
+      if (state.sourceDirty) {
+        state.blocks = parseMarkdownBlocks(state.sourceMarkdown);
+        state.sourceDirty = false;
+        state.digestApplied = false;
+        state.activePageIdx = 0;
+        notify('已按修改后的源码重新拆分为 ' + state.blocks.length + ' 块');
+      }
+      // If !state.sourceDirty, keep original state.blocks untouched (preserving greyed-out excluded blocks).
+    }
+
+    state.activeView = targetView;
+    if (isMobileViewport()) {
+      state.mobileTab = targetView === 'preview' ? 'preview' : 'edit';
+    }
+    updateLayoutState();
+    if (targetView === 'blocks') {
+      renderBlocksList();
+    }
+    if (isPreviewCurrentlyVisible() && state.previewDirty) {
+      scheduleRender(true);
+    } else {
+      updateSecretAndActionState();
+    }
+  };
+
+  const restoreFullMessageContent = () => {
+    if (state.isSelection && fullAnswerText) {
+      state.isSelection = false;
+      state.activeOriginalMarkdown = fullAnswerText;
+      digest = buildDigestMarkdown(fullAnswerText);
+      if (digestGroup) digestGroup.classList.toggle('hidden', !(digest && digest.wasCompacted));
+      if (btnRestoreFullMsg) btnRestoreFullMsg.classList.add('hidden');
+      if (btnBlocksRestore) btnBlocksRestore.textContent = '恢复全文';
+      if (btnSourceRestore) btnSourceRestore.textContent = '恢复全文';
+    }
+    state.blocks = parseMarkdownBlocks(state.activeOriginalMarkdown);
+    state.editingBlockId = null;
+    state.expandedBlocks.clear();
+    state.digestApplied = false;
+    state.digestNote = '';
+    state.customQuestion = baseSingle.questionText || '';
+    state.beforeRedactQuestion = undefined;
+    state.sourceMarkdown = state.activeOriginalMarkdown;
+    state.sourceDirty = false;
+    state.activePageIdx = 0;
+    if (sourceInput) sourceInput.value = state.sourceMarkdown;
+    if (digestRow) {
+      digestRow.querySelectorAll('[data-dmode]').forEach(b => b.classList.toggle('active', b.dataset.dmode === 'full'));
+    }
+    renderBlocksList();
+    scheduleRender(true);
+    notify('已恢复整条回复全文');
+  };
+
+  // --- Wire Events ---
   $m('btnShareClose').onclick = close;
+
+  if (typeof mqWide.addEventListener === 'function') mqWide.addEventListener('change', onViewportChange);
+  else if (typeof mqWide.addListener === 'function') mqWide.addListener(onViewportChange);
+  if (typeof mqMobile.addEventListener === 'function') mqMobile.addEventListener('change', onViewportChange);
+  else if (typeof mqMobile.addListener === 'function') mqMobile.addListener(onViewportChange);
+
+  if (btnRestoreFullMsg) {
+    btnRestoreFullMsg.onclick = restoreFullMessageContent;
+  }
+
+  if (viewTabs) {
+    viewTabs.querySelectorAll('[data-sview]').forEach(btn => {
+      btn.onclick = () => switchSingleView(btn.dataset.sview);
+    });
+  }
+
+  if (mobileTabs) {
+    mobileTabs.querySelectorAll('[data-mtab]').forEach(btn => {
+      btn.onclick = () => {
+        const nextTab = btn.dataset.mtab;
+        if (nextTab === 'edit' && !isSessionMode && state.activeView === 'preview') {
+          state.activeView = 'blocks';
+          renderBlocksList();
+        }
+        state.mobileTab = nextTab;
+        updateLayoutState();
+        if (nextTab === 'preview' && state.previewDirty) {
+          scheduleRender(true);
+        }
+      };
+    });
+  }
+
+  if (splitToggleBtn) {
+    splitToggleBtn.onclick = () => {
+      state.splitPreview = !state.splitPreview;
+      writeLS(LS_SHARE_SPLIT, state.splitPreview ? '1' : '0');
+      updateLayoutState();
+      if (isPreviewCurrentlyVisible() && state.previewDirty) {
+        scheduleRender(true);
+      }
+    };
+  }
+
+  if (sourceInput) {
+    sourceInput.value = state.sourceMarkdown;
+    sourceInput.oninput = () => {
+      state.sourceMarkdown = sourceInput.value;
+      state.sourceDirty = true;
+      state.digestApplied = false;
+      state.activePageIdx = 0;
+      if (sourceHintEl) {
+        sourceHintEl.textContent = '源码已修改：切回「可视选块」时将按新内容重新分块';
+      }
+      onContentMutated();
+    };
+  }
+
+  if (btnSourceRestore) {
+    btnSourceRestore.onclick = restoreFullMessageContent;
+  }
+
+  // Blocks quick action buttons
+  rootEl.querySelectorAll('[data-blk-act]').forEach(btn => {
+    btn.onclick = () => {
+      const act = btn.dataset.blkAct;
+      if (act === 'restore') {
+        restoreFullMessageContent();
+        return;
+      }
+      state.editingBlockId = null;
+      if (act === 'all') {
+        for (const b of state.blocks) {
+          b.selected = true;
+          if (b.type === 'list' && Array.isArray(b.items)) {
+            b.items.forEach(it => { it.selected = true; });
+          }
+        }
+      } else if (act === 'keypoints') {
+        let hitCount = 0;
+        for (const b of state.blocks) {
+          const keep = !!b.isKeyPoint;
+          b.selected = keep;
+          if (b.type === 'list' && Array.isArray(b.items)) {
+            b.items.forEach(it => { it.selected = keep; });
+          }
+          if (keep) hitCount++;
+        }
+        if (hitCount === 0) {
+          for (const b of state.blocks) {
+            const keep = b.type !== 'hr';
+            b.selected = keep;
+            if (b.type === 'list' && Array.isArray(b.items)) {
+              b.items.forEach(it => { it.selected = keep; });
+            }
+          }
+        }
+      } else if (act === 'no-code') {
+        for (const b of state.blocks) {
+          if (b.type === 'code') b.selected = false;
+        }
+      } else if (act === 'clear') {
+        for (const b of state.blocks) {
+          b.selected = false;
+          if (b.type === 'list' && Array.isArray(b.items)) {
+            b.items.forEach(it => { it.selected = false; });
+          }
+        }
+      }
+      state.sourceDirty = false;
+      state.activePageIdx = 0;
+      renderBlocksList();
+      onContentMutated();
+    };
+  });
+
+  // Optional digest toggle (non-selection long replies only)
+  if (digestRow) {
+    digestRow.querySelectorAll('[data-dmode]').forEach(btn => {
+      btn.onclick = () => {
+        const dmode = btn.dataset.dmode;
+        digestRow.querySelectorAll('[data-dmode]').forEach(b => b.classList.toggle('active', b === btn));
+        if (dmode === 'digest' && digest && digest.wasCompacted) {
+          state.blocks = parseMarkdownBlocks(digest.markdown);
+          state.digestApplied = true;
+          state.digestNote = '精简要点 · 原文 ' + digest.originalChars + ' 字 → ' + digest.digestChars + ' 字';
+          state.sourceMarkdown = digest.markdown;
+          state.sourceDirty = false;
+        } else {
+          state.blocks = parseMarkdownBlocks(state.activeOriginalMarkdown);
+          state.digestApplied = false;
+          state.digestNote = '';
+          state.sourceMarkdown = state.activeOriginalMarkdown;
+          state.sourceDirty = false;
+        }
+        state.editingBlockId = null;
+        state.activePageIdx = 0;
+        if (sourceInput) sourceInput.value = state.sourceMarkdown;
+        renderBlocksList();
+        scheduleRender(true);
+      };
+    });
+  }
+
   btnZoom.onclick = () => {
     state.zoomActual = !state.zoomActual;
     btnZoom.textContent = state.zoomActual ? '1:1 原尺寸' : '适应宽度';
@@ -1779,61 +3143,51 @@ export function openShareModal({
     }
   };
 
-  // One-click redaction
+  // One-click redaction: operates IN-PLACE on each block & preserves all selection states (never kicks to source box)
   btnRedact.onclick = () => {
+    let changedBlocks = 0;
     if (isSessionMode) {
       for (const t of state.turns) {
-        t.content = redactSensitiveText(t.content);
+        const next = redactSensitiveText(t.content);
+        if (next !== t.content) {
+          t.content = next;
+          changedBlocks++;
+        }
       }
       renderTurnList();
-    } else {
-      const curPayload = resolveActivePayload();
-      state.customMarkdown = redactSensitiveText(curPayload.answerMarkdown);
-      state.customQuestion = redactSensitiveText(curPayload.questionText);
-      state.contentMode = 'custom';
-      const cmRow = $m('shareContentModeRow');
-      if (cmRow) {
-        cmRow.querySelectorAll('[data-cmode]').forEach(b => b.classList.toggle('active', b.dataset.cmode === 'custom'));
+    } else if (state.sourceDirty) {
+      const nextSrc = redactSensitiveText(state.sourceMarkdown);
+      if (nextSrc !== state.sourceMarkdown) {
+        state.sourceMarkdown = nextSrc;
+        if (sourceInput) sourceInput.value = nextSrc;
+        changedBlocks++;
       }
-      const cWrap = $m('shareCustomWrap');
-      const cInp = $m('shareCustomInput');
-      if (cWrap) cWrap.classList.remove('hidden');
-      if (cInp) cInp.value = state.customMarkdown;
+    } else {
+      for (const b of state.blocks) {
+        if (redactBlockInPlace(b)) changedBlocks++;
+      }
+      if (state.activeView === 'source' && sourceInput) {
+        state.sourceMarkdown = serializeBlocksToMarkdown(state.blocks);
+        sourceInput.value = state.sourceMarkdown;
+      }
+      renderBlocksList();
     }
-    state.redactedApplied = true;
-    notify('已自动脱敏检测到的密钥/Token，请核对预览');
-    scheduleRender();
-  };
 
-  // Single-mode content tabs & custom editor
-  const cmRow = $m('shareContentModeRow');
-  if (cmRow) {
-    const cWrap = $m('shareCustomWrap');
-    const cInp = $m('shareCustomInput');
-    if (cInp) {
-      cInp.value = state.customMarkdown;
-      cInp.oninput = () => {
-        state.customMarkdown = cInp.value;
-        if (customEditTimer) clearTimeout(customEditTimer);
-        customEditTimer = setTimeout(() => {
-          customEditTimer = null;
-          scheduleRender();
-        }, 250);
-      };
+    if (!isSessionMode && state.customQuestion) {
+      const nextQ = redactSensitiveText(state.customQuestion);
+      if (nextQ !== state.customQuestion) {
+        if (state.beforeRedactQuestion === undefined) state.beforeRedactQuestion = state.customQuestion;
+        state.customQuestion = nextQ;
+        changedBlocks++;
+      }
     }
-    cmRow.querySelectorAll('[data-cmode]').forEach(btn => {
-      btn.onclick = () => {
-        state.contentMode = btn.dataset.cmode;
-        cmRow.querySelectorAll('[data-cmode]').forEach(b => b.classList.toggle('active', b === btn));
-        if (cWrap) cWrap.classList.toggle('hidden', state.contentMode !== 'custom');
-        if (state.contentMode === 'custom' && cInp && !cInp.value) {
-          cInp.value = state.customMarkdown;
-        }
-        state.activePageIdx = 0;
-        scheduleRender();
-      };
-    });
-  }
+
+    state.redactedApplied = true;
+    notify(changedBlocks > 0
+      ? ('已完成原地脱敏（共处理 ' + changedBlocks + ' 处，已保留全部选块状态）')
+      : '未检测到可脱敏的敏感凭据');
+    scheduleRender(true);
+  };
 
   // Session-mode quick selection chips
   rootEl.querySelectorAll('[data-turn-act]').forEach(btn => {
@@ -1844,7 +3198,6 @@ export function openShareModal({
       } else if (act === 'ai-only') {
         state.turns.forEach(t => { t.selected = t.role !== 'user'; });
       } else if (act === 'recent3') {
-        // Pick last 3 user turns (and their following assistant replies)
         let userSeen = 0;
         let startIdx = 0;
         for (let i = state.turns.length - 1; i >= 0; i--) {
@@ -1860,7 +3213,7 @@ export function openShareModal({
       }
       state.activePageIdx = 0;
       renderTurnList();
-      scheduleRender();
+      scheduleRender(true);
     };
   });
 
@@ -1872,7 +3225,7 @@ export function openShareModal({
         state.theme = btn.dataset.stheme;
         writeLS(LS_SHARE_THEME, state.theme);
         themeRow.querySelectorAll('[data-stheme]').forEach(b => b.classList.toggle('active', b === btn));
-        scheduleRender();
+        scheduleRender(true);
       };
     });
   }
@@ -1882,8 +3235,10 @@ export function openShareModal({
   if (chkQ) {
     chkQ.onchange = () => {
       state.includeQuestion = chkQ.checked;
-      writeLS(LS_SHARE_QUESTION, chkQ.checked ? '1' : '0');
-      scheduleRender();
+      if (!state.isSelection) {
+        writeLS(LS_SHARE_QUESTION, chkQ.checked ? '1' : '0');
+      }
+      scheduleRender(true);
     };
   }
   const chkH = $m('chkShareHeader');
@@ -1898,14 +3253,14 @@ export function openShareModal({
         rowT.style.opacity = state.showHeader ? '' : '0.45';
         rowT.style.cursor = state.showHeader ? '' : 'not-allowed';
       }
-      scheduleRender();
+      scheduleRender(true);
     };
   }
   if (chkT) {
     chkT.onchange = () => {
       state.showTitle = chkT.checked;
       writeLS(LS_SHARE_TITLE, chkT.checked ? '1' : '0');
-      scheduleRender();
+      scheduleRender(true);
     };
   }
   const chkF = $m('chkShareFooter');
@@ -1913,31 +3268,79 @@ export function openShareModal({
     chkF.onchange = () => {
       state.showFooter = chkF.checked;
       writeLS(LS_SHARE_FOOTER, chkF.checked ? '1' : '0');
-      scheduleRender();
+      scheduleRender(true);
     };
   }
 
-  // Actions
-  btnCopyImg.onclick = async () => {
-    const res = state.lastResult;
-    if (!res || !res.pages.length) return;
-    const page = res.pages[state.activePageIdx] || res.pages[0];
+  const getFreshRenderResult = async () => {
+    if (!state.previewDirty && state.lastResult && state.lastResult.pages.length) {
+      return state.lastResult;
+    }
+    const gen = ++state.renderGen;
+    const payload = resolveActivePayload();
+    const res = await renderShareCardPages(payload, {
+      theme: state.theme,
+      includeQuestion: state.includeQuestion,
+      showHeader: state.showHeader,
+      showTitle: state.showTitle,
+      showFooter: state.showFooter,
+      digestNote: payload.digestNote || ''
+    });
+    // P2-3: Guard against modal close or superseded render generation to prevent leaking ObjectURLs.
+    if (isClosed || gen !== state.renderGen) {
+      return res;
+    }
+    if (res && res.pages.length) {
+      revokePreviewUrls();
+      state.lastResult = res;
+      state.previewDirty = false;
+      state.previewUrls = res.pages.map(p => URL.createObjectURL(p.blob));
+      if (state.activePageIdx >= res.pages.length) state.activePageIdx = 0;
+      if (isPreviewCurrentlyVisible()) renderPreviewImage();
+    }
+    return res;
+  };
+
+  // P1-3: Synchronously invoke navigator.clipboard.write([new ClipboardItem({ 'image/png': promise })])
+  // inside the click gesture stack so Safari & Chromium never reject with NotAllowedError.
+  btnCopyImg.onclick = () => {
+    if (btnCopyImg.disabled) return;
+    if (!(typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.write === 'function' && typeof window.ClipboardItem === 'function')) {
+      notify('当前浏览器或非 HTTPS 环境不支持直接复制图片，请点击「下载 PNG」');
+      return;
+    }
     try {
-      if (navigator.clipboard && typeof navigator.clipboard.write === 'function' && typeof window.ClipboardItem === 'function') {
-        await navigator.clipboard.write([new window.ClipboardItem({ 'image/png': page.blob })]);
-        notify(res.pages.length > 1
+      const blobPromise = (!state.previewDirty && state.lastResult && state.lastResult.pages.length)
+        ? Promise.resolve((state.lastResult.pages[state.activePageIdx] || state.lastResult.pages[0]).blob)
+        : getFreshRenderResult().then(res => {
+          if (!res || !res.pages.length) throw new Error('无可复制图片');
+          const idx = Math.max(0, Math.min(res.pages.length - 1, state.activePageIdx));
+          return res.pages[idx].blob;
+        });
+
+      const clipItem = new window.ClipboardItem({ 'image/png': blobPromise });
+      navigator.clipboard.write([clipItem]).then(() => {
+        const pageCount = state.lastResult && state.lastResult.pages ? state.lastResult.pages.length : 1;
+        notify(pageCount > 1
           ? ('已复制第 ' + (state.activePageIdx + 1) + ' 页 PNG 到剪贴板（可直接 Ctrl+V 粘贴）')
           : '已复制高清 PNG 到剪贴板（可直接 Ctrl+V 粘贴到飞书/微信）');
-      } else {
-        notify('当前浏览器或非 HTTPS 环境不支持直接复制图片，请点击「下载 PNG」');
-      }
+      }).catch(() => {
+        notify('复制图片被浏览器限制（非 HTTPS 局域网常见），请点击「下载 PNG」');
+      });
     } catch {
       notify('复制图片被浏览器限制（非 HTTPS 局域网常见），请点击「下载 PNG」');
     }
   };
 
-  btnDlPng.onclick = () => {
-    const res = state.lastResult;
+  btnDlPng.onclick = async () => {
+    if (btnDlPng.disabled) return;
+    let res;
+    try {
+      res = await getFreshRenderResult();
+    } catch (e) {
+      notify('生成 PNG 失败：' + ((e && e.message) || '未知错误'));
+      return;
+    }
     if (!res || !res.pages.length) return;
     const payload = resolveActivePayload();
     const slug = safeFileSlug((state.showHeader && state.showTitle) ? payload.sessionTitle : '');
@@ -1957,12 +3360,14 @@ export function openShareModal({
   };
 
   btnCopyMd.onclick = () => {
+    if (btnCopyMd.disabled) return;
     const payload = resolveActivePayload();
     const md = formatShareMarkdownText(payload, state);
     if (onCopyText) onCopyText(md, '已复制 Markdown 文本');
   };
 
   btnDlMd.onclick = () => {
+    if (btnDlMd.disabled) return;
     const payload = resolveActivePayload();
     const md = formatShareMarkdownText(payload, state);
     const slug = safeFileSlug((state.showHeader && state.showTitle) ? payload.sessionTitle : '');
@@ -1970,6 +3375,8 @@ export function openShareModal({
     notify('已导出 Markdown 文件');
   };
 
+  updateLayoutState();
   renderTurnList();
-  scheduleRender();
+  renderBlocksList();
+  scheduleRender(true);
 }

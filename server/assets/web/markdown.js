@@ -632,18 +632,82 @@ export function renderInline(raw) {
   return out;
 }
 
+function hasMatchingBackticks(str, fromIdx, runLen) {
+  let i = fromIdx;
+  while (i < str.length) {
+    if (str[i] === '`') {
+      let run = 1;
+      while (i + run < str.length && str[i + run] === '`') run++;
+      if (run === runLen) return true;
+      i += run;
+    } else {
+      i++;
+    }
+  }
+  return false;
+}
+
+// Unified GFM pipe-row parser: respects `\|` escapes and `|` inside single/multi-backtick inline code.
+export function parsePipeRow(line) {
+  let s = String(line == null ? '' : line).trim();
+  if (!s) return [];
+  if (s.startsWith('|')) s = s.slice(1);
+  if (s.endsWith('|')) {
+    let bs = 0;
+    for (let k = s.length - 2; k >= 0 && s[k] === '\\'; k--) bs++;
+    if (bs % 2 === 0) s = s.slice(0, -1);
+  }
+  const cells = [];
+  let cur = '';
+  let i = 0;
+  let tickFence = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === '\\' && tickFence === 0 && i + 1 < s.length && s[i + 1] === '|') {
+      cur += '|';
+      i += 2;
+      continue;
+    }
+    if (ch === '`') {
+      let run = 1;
+      while (i + run < s.length && s[i + run] === '`') run++;
+      if (tickFence === 0) {
+        if (hasMatchingBackticks(s, i + run, run)) {
+          tickFence = run;
+        }
+      } else if (run === tickFence) {
+        tickFence = 0;
+      }
+      cur += s.slice(i, i + run);
+      i += run;
+      continue;
+    }
+    if (ch === '|' && tickFence === 0) {
+      cells.push(cur.trim());
+      cur = '';
+      i++;
+      continue;
+    }
+    cur += ch;
+    i++;
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+export function isTableSeparatorLine(line) {
+  const trimmed = String(line == null ? '' : line).trim();
+  if (!trimmed.includes('|') || !trimmed.includes('-')) return false;
+  const cells = parsePipeRow(trimmed);
+  return cells.length > 0 && cells.every(c => /^:?-{2,}:?$/.test(c));
+}
+
 function splitTableRow(line) {
-  let trimmed = line.trim();
-  if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
-  if (trimmed.endsWith('|')) trimmed = trimmed.slice(0, -1);
-  return trimmed.split('|').map(c => c.trim());
+  return parsePipeRow(line);
 }
 
 function isTableSeparator(line) {
-  const trimmed = line.trim();
-  if (!trimmed.includes('|') || !trimmed.includes('-')) return false;
-  const cells = splitTableRow(trimmed);
-  return cells.length > 0 && cells.every(c => /^:?-{2,}:?$/.test(c));
+  return isTableSeparatorLine(line);
 }
 
 function renderTableCard(headerLine, sepLine, bodyLines) {
@@ -672,8 +736,9 @@ function renderTableCard(headerLine, sepLine, bodyLines) {
 }
 
 function renderCodeCard(lang, code) {
-  const label = escapeHtml((lang || 'CODE').trim() || 'CODE');
-  return '<div class="md-code-card">'
+  const rawLang = String(lang || '').trim();
+  const label = escapeHtml(rawLang || 'CODE');
+  return '<div class="md-code-card" data-code-lang="' + escapeHtml(rawLang) + '">'
     + '<div class="md-code-header"><span class="md-code-lang">' + label + '</span>'
     + '<button type="button" class="mini-btn" data-act="copy-code">复制代码</button></div>'
     + '<pre><code>' + highlightCode(code, lang) + '</code></pre>'
@@ -972,4 +1037,784 @@ export function highlightSearchHtml(rawText, query) {
     pos = idx + q.length;
   }
   return out;
+}
+
+// Complete UI chrome / noise selector stripped before serializing a DOM selection into Markdown.
+export const SELECTION_NOISE_SELECTOR = [
+  '.md-code-header',
+  '.md-table-bar',
+  '.msg-footer-bar',
+  '.msg-time',
+  '.msg-actions',
+  '.thinking-actions',
+  '.assistant-img-grid',
+  '.file-attach-list',
+  '.file-pill-row',
+  '.user-quote-block',
+  '.msg-voice-tag',
+  '.user-local-paths',
+  'button:not(.file-link)'
+].join(', ');
+
+function wrapFencedCode(code, lang) {
+  const cleanCode = String(code == null ? '' : code).replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/\n$/, '');
+  let maxTicks = 0;
+  const re = /`+/g;
+  let m;
+  while ((m = re.exec(cleanCode)) !== null) {
+    if (m[0].length > maxTicks) maxTicks = m[0].length;
+  }
+  const fence = '`'.repeat(Math.max(3, maxTicks + 1));
+  const cleanLang = String(lang || '').trim();
+  return fence + cleanLang + '\n' + cleanCode + '\n' + fence;
+}
+
+function wrapInlineCode(text) {
+  const raw = String(text == null ? '' : text);
+  if (!raw) return '';
+  const used = new Set();
+  const re = /`+/g;
+  let m;
+  while ((m = re.exec(raw)) !== null) {
+    used.add(m[0].length);
+  }
+  let n = 1;
+  while (used.has(n)) n++;
+  const ticks = '`'.repeat(n);
+  const needSpace = raw.startsWith('`') || raw.endsWith('`') || (n > 1 && (/^\s/.test(raw) || /\s$/.test(raw)));
+  return needSpace ? (ticks + ' ' + raw + ' ' + ticks) : (ticks + raw + ticks);
+}
+
+function escapePipesOutsideBackticks(str) {
+  const s = String(str == null ? '' : str);
+  let out = '';
+  let i = 0;
+  let tickFence = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === '`') {
+      let run = 1;
+      while (i + run < s.length && s[i + run] === '`') run++;
+      if (tickFence === 0) {
+        if (hasMatchingBackticks(s, i + run, run)) tickFence = run;
+      } else if (run === tickFence) {
+        tickFence = 0;
+      }
+      out += s.slice(i, i + run);
+      i += run;
+      continue;
+    }
+    if (ch === '|' && tickFence === 0) {
+      out += '\\|';
+      i++;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+function asElement(node) {
+  if (!node) return null;
+  if (node.nodeType === 1) return node;
+  return node.parentElement || (node.parentNode && node.parentNode.nodeType === 1 ? node.parentNode : null);
+}
+
+function closestEl(node, selector, boundary) {
+  const el = asElement(node);
+  if (!el || typeof el.closest !== 'function') return null;
+  const hit = el.closest(selector);
+  if (!hit) return null;
+  if (boundary && boundary.nodeType === 1 && hit !== boundary && typeof boundary.contains === 'function' && !boundary.contains(hit)) {
+    return null;
+  }
+  return hit;
+}
+
+function readCodeCardLang(cardEl) {
+  if (!cardEl || cardEl.nodeType !== 1) return '';
+  if (typeof cardEl.hasAttribute === 'function' && cardEl.hasAttribute('data-code-lang')) {
+    const v = String(cardEl.getAttribute('data-code-lang') || '').trim();
+    return v.toUpperCase() === 'CODE' ? '' : v;
+  }
+  const langEl = typeof cardEl.querySelector === 'function' ? cardEl.querySelector('.md-code-lang') : null;
+  const txt = langEl ? String(langEl.textContent || '').trim() : '';
+  return txt.toUpperCase() === 'CODE' ? '' : txt;
+}
+
+function rangeIntersectsNode(range, node) {
+  if (!range || !node) return false;
+  if (typeof range.intersectsNode === 'function') {
+    try {
+      return !!range.intersectsNode(node);
+    } catch {}
+  }
+  const doc = node.ownerDocument || (range.commonAncestorContainer && range.commonAncestorContainer.ownerDocument);
+  if (!doc || typeof doc.createRange !== 'function' || typeof range.compareBoundaryPoints !== 'function') {
+    return false;
+  }
+  try {
+    const nr = doc.createRange();
+    nr.selectNode(node);
+    // START_TO_END = 1, END_TO_START = 3
+    return range.compareBoundaryPoints(1, nr) > 0 && range.compareBoundaryPoints(3, nr) < 0;
+  } catch {
+    return false;
+  }
+}
+
+function stripSelectionNoise(container) {
+  if (!container || typeof container.querySelectorAll !== 'function') return 0;
+  // Preserve code language onto `.md-code-card[data-code-lang]` BEFORE removing `.md-code-header`.
+  const cards = container.querySelectorAll('.md-code-card');
+  for (const card of cards) {
+    if (typeof card.hasAttribute === 'function' && !card.hasAttribute('data-code-lang')) {
+      const lang = readCodeCardLang(card);
+      if (typeof card.setAttribute === 'function') {
+        card.setAttribute('data-code-lang', lang);
+      }
+    }
+  }
+  const noiseNodes = container.querySelectorAll(SELECTION_NOISE_SELECTOR);
+  let removedCount = 0;
+  for (const n of noiseNodes) {
+    if (typeof n.remove === 'function') {
+      n.remove();
+      removedCount++;
+    } else if (n.parentNode) {
+      n.parentNode.removeChild(n);
+      removedCount++;
+    }
+  }
+  return removedCount;
+}
+
+function hasClass(el, cls) {
+  if (!el || el.nodeType !== 1) return false;
+  if (el.classList && typeof el.classList.contains === 'function') {
+    return el.classList.contains(cls);
+  }
+  const attr = typeof el.getAttribute === 'function' ? (el.getAttribute('class') || '') : '';
+  return (' ' + attr + ' ').includes(' ' + cls + ' ');
+}
+
+function serializeInlineNodes(parentNode, opts) {
+  const preserveNewlines = !!(opts && opts.preserveNewlines);
+  const inTableCell = !!(opts && opts.inTableCell);
+  let out = '';
+  const children = parentNode && parentNode.childNodes ? Array.from(parentNode.childNodes) : [];
+  for (const child of children) {
+    if (child.nodeType === 3) {
+      let txt = String(child.nodeValue || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      if (!preserveNewlines) {
+        txt = txt.replace(/\n+/g, ' ');
+      }
+      out += txt;
+      continue;
+    }
+    if (child.nodeType !== 1) continue;
+    const tag = String(child.tagName || '').toUpperCase();
+    if (tag === 'BR') {
+      out += inTableCell ? '<br>' : '\n';
+      continue;
+    }
+    if (tag === 'STRONG' || tag === 'B') {
+      const inner = serializeInlineNodes(child, opts);
+      if (inner.trim()) {
+        const lead = inner.match(/^\s*/)[0];
+        const trail = inner.match(/\s*$/)[0];
+        out += lead + '**' + inner.trim() + '**' + trail;
+      } else {
+        out += inner;
+      }
+      continue;
+    }
+    if (tag === 'EM' || tag === 'I') {
+      const inner = serializeInlineNodes(child, opts);
+      if (inner.trim()) {
+        const lead = inner.match(/^\s*/)[0];
+        const trail = inner.match(/\s*$/)[0];
+        out += lead + '*' + inner.trim() + '*' + trail;
+      } else {
+        out += inner;
+      }
+      continue;
+    }
+    if (tag === 'DEL' || tag === 'S') {
+      const inner = serializeInlineNodes(child, opts);
+      if (inner.trim()) {
+        const lead = inner.match(/^\s*/)[0];
+        const trail = inner.match(/\s*$/)[0];
+        out += lead + '~~' + inner.trim() + '~~' + trail;
+      } else {
+        out += inner;
+      }
+      continue;
+    }
+    if (tag === 'CODE') {
+      const codeTxt = String(child.textContent || '');
+      out += codeTxt ? wrapInlineCode(codeTxt) : '';
+      continue;
+    }
+    if (tag === 'BUTTON' && hasClass(child, 'file-link')) {
+      const label = String(child.textContent || '').trim();
+      if (label) out += wrapInlineCode(label);
+      continue;
+    }
+    if (tag === 'A') {
+      const label = serializeInlineNodes(child, opts).trim();
+      const rawHref = typeof child.getAttribute === 'function' ? (child.getAttribute('href') || '') : '';
+      const safe = sanitizeUrl(rawHref);
+      if (!safe) {
+        out += label;
+      } else if (safe.kind === 'file') {
+        const fallbackName = normalizeFileLinkPath(safe.href).replace(/^.*[/\\]/, '');
+        out += wrapInlineCode(label || fallbackName);
+      } else {
+        if (!label || label === safe.href) {
+          out += safe.href;
+        } else {
+          out += '[' + label + '](' + safe.href + ')';
+        }
+      }
+      continue;
+    }
+    // Transparent inline wrappers (span.alias-mention, mark.search-mark, etc.)
+    out += serializeInlineNodes(child, {
+      ...opts,
+      preserveNewlines: preserveNewlines || hasClass(child, 'thinking-content')
+    });
+  }
+  return out;
+}
+
+function serializeTableCell(cellNode, doc) {
+  const frag = typeof cellNode.cloneNode === 'function' ? cellNode.cloneNode(true) : cellNode;
+  if (frag && frag.nodeType === 1) stripSelectionNoise(frag);
+  const raw = serializeInlineNodes(frag, { inTableCell: true, preserveNewlines: false });
+  return escapePipesOutsideBackticks(raw.replace(/\n+/g, '<br>').replace(/\s{2,}/g, ' ').trim());
+}
+
+function serializeTableElement(tableEl, doc) {
+  const theadRows = Array.from(tableEl.querySelectorAll('thead tr'));
+  const tbodyRows = Array.from(tableEl.querySelectorAll('tbody tr'));
+  const allRows = theadRows.length || tbodyRows.length
+    ? null
+    : Array.from(tableEl.querySelectorAll('tr'));
+
+  const readRowCells = tr => Array.from(tr.children || []).filter(c => {
+    const t = String(c.tagName || '').toUpperCase();
+    return t === 'TH' || t === 'TD';
+  }).map(c => serializeTableCell(c, doc));
+
+  let headers = [];
+  let bodyRows = [];
+  if (theadRows.length) {
+    headers = readRowCells(theadRows[0]);
+    bodyRows = tbodyRows.map(readRowCells);
+  } else if (allRows && allRows.length) {
+    headers = readRowCells(allRows[0]);
+    bodyRows = allRows.slice(1).map(readRowCells);
+  } else if (tbodyRows.length) {
+    bodyRows = tbodyRows.map(readRowCells);
+    if (bodyRows.length === 1 && bodyRows[0].length === 1) {
+      return bodyRows[0][0].replace(/\\\|/g, '|');
+    }
+    headers = bodyRows.shift() || [];
+  }
+
+  const colCount = Math.max(headers.length, ...bodyRows.map(r => r.length), 0);
+  if (colCount === 0) return '';
+  if (colCount === 1 && bodyRows.length === 0 && !theadRows.length) {
+    return (headers[0] || '').replace(/\\\|/g, '|');
+  }
+  const padRow = r => {
+    const out = r.slice(0, colCount);
+    while (out.length < colCount) out.push('');
+    return '| ' + out.join(' | ') + ' |';
+  };
+  const sep = '| ' + new Array(colCount).fill('---').join(' | ') + ' |';
+  const lines = [padRow(headers), sep, ...bodyRows.map(padRow)];
+  return lines.join('\n');
+}
+
+function serializeListElement(listEl, depth, opts) {
+  const tag = String(listEl.tagName || '').toUpperCase();
+  const isOrdered = tag === 'OL';
+  const startAttr = isOrdered && typeof listEl.getAttribute === 'function'
+    ? parseInt(listEl.getAttribute('start') || '1', 10)
+    : 1;
+  let num = Number.isFinite(startAttr) ? startAttr : 1;
+  const indent = '  '.repeat(depth);
+  const lines = [];
+
+  const children = Array.from(listEl.children || []);
+  for (const child of children) {
+    if (String(child.tagName || '').toUpperCase() !== 'LI') continue;
+    const inlineParts = [];
+    const nestedLists = [];
+    for (const sub of Array.from(child.childNodes || [])) {
+      if (sub.nodeType === 1) {
+        const subTag = String(sub.tagName || '').toUpperCase();
+        if (subTag === 'UL' || subTag === 'OL') {
+          nestedLists.push(sub);
+          continue;
+        }
+        if (subTag === 'P') {
+          const pTxt = serializeInlineNodes(sub, opts).trim();
+          if (pTxt) inlineParts.push(pTxt);
+          continue;
+        }
+      }
+      const wrapper = { childNodes: [sub] };
+      inlineParts.push(serializeInlineNodes(wrapper, opts));
+    }
+    let itemText = inlineParts.join('').replace(/[ \t]+\n/g, '\n').trim();
+    let prefix = isOrdered ? (num + '. ') : '- ';
+    if (!isOrdered) {
+      if (/^☑(?:\s+|$)/.test(itemText)) {
+        prefix = '- [x] ';
+        itemText = itemText.replace(/^☑\s*/, '');
+      } else if (/^☐(?:\s+|$)/.test(itemText)) {
+        prefix = '- [ ] ';
+        itemText = itemText.replace(/^☐\s*/, '');
+      }
+    }
+    if (isOrdered) num++;
+    const itemLines = itemText.split('\n');
+    const contIndent = indent + ' '.repeat(prefix.length);
+    const formattedItem = itemLines.map((ln, idx) => (idx === 0 ? (indent + prefix + ln) : (contIndent + ln))).join('\n');
+    lines.push(formattedItem);
+    for (const nl of nestedLists) {
+      const subMd = serializeListElement(nl, depth + 1, opts);
+      if (subMd) lines.push(subMd);
+    }
+  }
+  return lines.join('\n');
+}
+
+function serializeBlockNodes(container, opts) {
+  const preserveNewlines = !!(opts && opts.preserveNewlines);
+  const doc = opts && opts.doc;
+  const bareListContext = opts && opts.bareListContext;
+  const fallbackCodeLang = (opts && opts.fallbackCodeLang) || '';
+  const blocks = [];
+  let inlineBuf = [];
+  let bareLiBuf = [];
+
+  const flushInline = () => {
+    if (!inlineBuf.length) return;
+    const raw = serializeInlineNodes({ childNodes: inlineBuf }, { preserveNewlines, inTableCell: false });
+    inlineBuf = [];
+    const cleaned = preserveNewlines
+      ? raw.replace(/^\n+|\n+$/g, '')
+      : raw.replace(/[ \t]+\n/g, '\n').trim();
+    if (cleaned) blocks.push(cleaned);
+  };
+
+  const flushBareLis = () => {
+    if (!bareLiBuf.length) return;
+    const tag = (bareListContext && bareListContext.tagName === 'OL') ? 'OL' : 'UL';
+    const startVal = (bareListContext && Number.isFinite(bareListContext.start)) ? String(bareListContext.start) : '1';
+    const fakeList = {
+      tagName: tag,
+      children: bareLiBuf,
+      getAttribute: attr => (tag === 'OL' && String(attr).toLowerCase() === 'start' ? startVal : null)
+    };
+    bareLiBuf = [];
+    const listMd = serializeListElement(fakeList, 0, opts);
+    if (listMd) blocks.push(listMd);
+  };
+
+  const children = Array.from(container.childNodes || []);
+  for (const node of children) {
+    if (node.nodeType === 3) {
+      if (bareLiBuf.length > 0 && !String(node.nodeValue || '').trim()) {
+        continue;
+      }
+      if (bareLiBuf.length > 0) flushBareLis();
+      if (node.nodeValue) inlineBuf.push(node);
+      continue;
+    }
+    if (node.nodeType !== 1) continue;
+    const tag = String(node.tagName || '').toUpperCase();
+
+    if (tag === 'LI') {
+      flushInline();
+      bareLiBuf.push(node);
+      continue;
+    }
+    flushBareLis();
+
+    if (hasClass(node, 'md-code-card')) {
+      flushInline();
+      const lang = readCodeCardLang(node) || fallbackCodeLang;
+      const codeEl = typeof node.querySelector === 'function' ? (node.querySelector('pre code') || node.querySelector('pre')) : null;
+      const codeTxt = codeEl ? String(codeEl.textContent || '') : '';
+      if (codeTxt.length > 0) blocks.push(wrapFencedCode(codeTxt, lang));
+      continue;
+    }
+    if (tag === 'PRE') {
+      flushInline();
+      const codeEl = typeof node.querySelector === 'function' ? node.querySelector('code') : null;
+      const codeTxt = String((codeEl || node).textContent || '');
+      const card = closestEl(node, '.md-code-card');
+      const lang = (card ? readCodeCardLang(card) : '') || fallbackCodeLang;
+      if (codeTxt.length > 0) blocks.push(wrapFencedCode(codeTxt, lang));
+      continue;
+    }
+    if (hasClass(node, 'md-table-card')) {
+      flushInline();
+      const tbl = typeof node.querySelector === 'function' ? node.querySelector('table') : null;
+      if (tbl) {
+        const md = serializeTableElement(tbl, doc);
+        if (md) blocks.push(md);
+      }
+      continue;
+    }
+    if (tag === 'TABLE') {
+      flushInline();
+      const md = serializeTableElement(node, doc);
+      if (md) blocks.push(md);
+      continue;
+    }
+    if (/^H[1-6]$/.test(tag)) {
+      flushInline();
+      const lvl = parseInt(tag[1], 10);
+      const txt = serializeInlineNodes(node, { preserveNewlines: false, inTableCell: false }).trim();
+      if (txt) blocks.push('#'.repeat(lvl) + ' ' + txt);
+      continue;
+    }
+    if (tag === 'P') {
+      flushInline();
+      const txt = serializeInlineNodes(node, { preserveNewlines, inTableCell: false })
+        .replace(/[ \t]+\n/g, '\n')
+        .trim();
+      if (txt) blocks.push(txt);
+      continue;
+    }
+    if (tag === 'HR') {
+      flushInline();
+      blocks.push('---');
+      continue;
+    }
+    if (tag === 'BLOCKQUOTE') {
+      flushInline();
+      const inner = serializeBlockNodes(node, opts);
+      if (inner) {
+        blocks.push(inner.split('\n').map(l => (l ? ('> ' + l) : '>')).join('\n'));
+      }
+      continue;
+    }
+    if (tag === 'UL' || tag === 'OL') {
+      flushInline();
+      const listMd = serializeListElement(node, 0, opts);
+      if (listMd) blocks.push(listMd);
+      continue;
+    }
+    if (hasClass(node, 'thinking-content')) {
+      flushInline();
+      const tMd = serializeBlockNodes(node, { ...opts, preserveNewlines: true });
+      if (tMd) blocks.push(tMd);
+      continue;
+    }
+    // Generic block container (DIV, SECTION, ARTICLE, DETAILS, etc.)
+    if (
+      tag === 'DIV' || tag === 'SECTION' || tag === 'ARTICLE' ||
+      tag === 'DETAILS' || tag === 'SUMMARY' || tag === 'MAIN'
+    ) {
+      flushInline();
+      const subMd = serializeBlockNodes(node, opts);
+      if (subMd) blocks.push(subMd);
+      continue;
+    }
+
+    // Inline element
+    inlineBuf.push(node);
+  }
+  flushBareLis();
+  flushInline();
+  return blocks.join('\n\n');
+}
+
+function extractTableRangeMarkdown(range, tableEl, doc) {
+  const theadRow = typeof tableEl.querySelector === 'function' ? tableEl.querySelector('thead tr') : null;
+  const tbodyRows = typeof tableEl.querySelectorAll === 'function'
+    ? Array.from(tableEl.querySelectorAll('tbody tr'))
+    : [];
+  const fallbackRows = (!theadRow && !tbodyRows.length && typeof tableEl.querySelectorAll === 'function')
+    ? Array.from(tableEl.querySelectorAll('tr'))
+    : [];
+
+  const getRowCells = tr => tr ? Array.from(tr.children || []).filter(c => {
+    const t = String(c.tagName || '').toUpperCase();
+    return t === 'TH' || t === 'TD';
+  }) : [];
+
+  const extractCellSlice = cell => {
+    if (doc && typeof doc.createRange === 'function' && typeof range.compareBoundaryPoints === 'function') {
+      try {
+        const cr = doc.createRange();
+        cr.selectNodeContents(cell);
+        // START_TO_START = 0, END_TO_END = 2
+        if (range.compareBoundaryPoints(0, cr) > 0) {
+          cr.setStart(range.startContainer, range.startOffset);
+        }
+        if (range.compareBoundaryPoints(2, cr) < 0) {
+          cr.setEnd(range.endContainer, range.endOffset);
+        }
+        const wrap = doc.createElement('div');
+        wrap.appendChild(cr.cloneContents());
+        stripSelectionNoise(wrap);
+        const md = serializeInlineNodes(wrap, { inTableCell: true, preserveNewlines: false });
+        return escapePipesOutsideBackticks(md.replace(/\n+/g, '<br>').replace(/\s{2,}/g, ' ').trim());
+      } catch {}
+    }
+    return serializeTableCell(cell, doc);
+  };
+
+  const colSet = new Set();
+  const pickedBody = [];
+  const headCells = getRowCells(theadRow);
+  const dataRows = tbodyRows.length ? tbodyRows : fallbackRows.slice(theadRow ? 0 : 1);
+  const effectiveHeadCells = headCells.length ? headCells : (fallbackRows.length ? getRowCells(fallbackRows[0]) : []);
+
+  for (const tr of dataRows) {
+    if (!rangeIntersectsNode(range, tr)) continue;
+    const cells = getRowCells(tr);
+    const rowMap = new Map();
+    for (let ci = 0; ci < cells.length; ci++) {
+      if (!rangeIntersectsNode(range, cells[ci])) continue;
+      const val = extractCellSlice(cells[ci]);
+      rowMap.set(ci, val);
+      colSet.add(ci);
+    }
+    if (rowMap.size > 0) pickedBody.push(rowMap);
+  }
+
+  let pickedHeadMap = null;
+  if (theadRow && rangeIntersectsNode(range, theadRow)) {
+    pickedHeadMap = new Map();
+    for (let ci = 0; ci < headCells.length; ci++) {
+      if (!rangeIntersectsNode(range, headCells[ci])) continue;
+      pickedHeadMap.set(ci, extractCellSlice(headCells[ci]));
+      colSet.add(ci);
+    }
+  }
+
+  const colIndices = Array.from(colSet).sort((a, b) => a - b);
+  if (colIndices.length === 0) return '';
+
+  // Single cell selected (e.g. only 1 row x 1 col): degrade to inline text instead of a 1x1 table.
+  if (colIndices.length === 1 && pickedBody.length <= 1 && (!pickedHeadMap || pickedBody.length === 0)) {
+    const onlyVal = pickedBody.length === 1
+      ? (pickedBody[0].get(colIndices[0]) || '')
+      : (pickedHeadMap ? (pickedHeadMap.get(colIndices[0]) || '') : '');
+    return onlyVal.replace(/\\\|/g, '|').replace(/<br>/g, '\n').trim();
+  }
+
+  const headerOut = colIndices.map(ci => {
+    if (pickedHeadMap && pickedHeadMap.has(ci)) return pickedHeadMap.get(ci);
+    if (effectiveHeadCells[ci]) return serializeTableCell(effectiveHeadCells[ci], doc);
+    return '';
+  });
+  const sepOut = colIndices.map(() => '---');
+  const lines = [
+    '| ' + headerOut.join(' | ') + ' |',
+    '| ' + sepOut.join(' | ') + ' |'
+  ];
+  for (const rowMap of pickedBody) {
+    const rowOut = colIndices.map(ci => (rowMap.has(ci) ? rowMap.get(ci) : ''));
+    lines.push('| ' + rowOut.join(' | ') + ' |');
+  }
+  return lines.join('\n');
+}
+
+// Zero-dependency DOM Range -> clean Markdown extractor (per final design §2.1.1).
+export function extractSelectionMarkdown(range, rootEl) {
+  if (!range) return '';
+  const fallbackRaw = String(typeof range.toString === 'function' ? range.toString() : '').replace(/\r\n/g, '\n');
+  if (!fallbackRaw.trim()) return '';
+
+  const doc = (range.commonAncestorContainer && range.commonAncestorContainer.ownerDocument)
+    || (rootEl && rootEl.ownerDocument)
+    || (typeof document !== 'undefined' ? document : null);
+
+  // 0. Guard against pure-noise selections (e.g. `.file-attach-list` / `.file-card-path`, `.user-local-paths`, `.msg-footer-bar`)
+  //    so local machine absolute paths or UI chrome can NEVER leak into share cards.
+  const startNoise = closestEl(range.startContainer, SELECTION_NOISE_SELECTOR, rootEl);
+  const endNoise = closestEl(range.endContainer, SELECTION_NOISE_SELECTOR, rootEl);
+  const ancestorNoise = closestEl(range.commonAncestorContainer, SELECTION_NOISE_SELECTOR, rootEl);
+  if (ancestorNoise || (startNoise && endNoise && startNoise === endNoise)) {
+    return '';
+  }
+
+  // 1. Inspect ORIGINAL DOM context BEFORE cloning contents.
+  const startCodeEl = closestEl(range.startContainer, '.md-code-card pre code', rootEl);
+  const endCodeEl = closestEl(range.endContainer, '.md-code-card pre code', rootEl);
+  if (startCodeEl && startCodeEl === endCodeEl) {
+    const card = closestEl(startCodeEl, '.md-code-card', rootEl);
+    const lang = readCodeCardLang(card);
+    return wrapFencedCode(fallbackRaw, lang);
+  }
+
+  const startTable = closestEl(range.startContainer, '.md-table-card table', rootEl);
+  const endTable = closestEl(range.endContainer, '.md-table-card table', rootEl);
+  if (startTable && startTable === endTable) {
+    const startCell = closestEl(range.startContainer, 'th, td', startTable);
+    const endCell = closestEl(range.endContainer, 'th, td', startTable);
+    if (startCell && startCell === endCell) {
+      if (doc && typeof range.cloneContents === 'function') {
+        const tmp = doc.createElement('div');
+        tmp.appendChild(range.cloneContents());
+        const removed = stripSelectionNoise(tmp);
+        const inlineMd = serializeInlineNodes(tmp, { inTableCell: false, preserveNewlines: false }).trim();
+        if (inlineMd) return inlineMd;
+        return removed > 0 ? '' : fallbackRaw.trim();
+      }
+      return fallbackRaw.trim();
+    }
+    const tableMd = extractTableRangeMarkdown(range, startTable, doc);
+    if (tableMd) return tableMd;
+  }
+
+  const startFileBtn = closestEl(range.startContainer, 'button.file-link', rootEl);
+  const endFileBtn = closestEl(range.endContainer, 'button.file-link', rootEl);
+  if (startFileBtn && startFileBtn === endFileBtn) {
+    return wrapInlineCode(fallbackRaw.trim());
+  }
+
+  const startInlineCode = closestEl(range.startContainer, 'code.inline-code', rootEl);
+  const endInlineCode = closestEl(range.endContainer, 'code.inline-code', rootEl);
+  if (startInlineCode && startInlineCode === endInlineCode) {
+    return wrapInlineCode(fallbackRaw);
+  }
+
+  const startAnchor = closestEl(range.startContainer, 'a', rootEl);
+  const endAnchor = closestEl(range.endContainer, 'a', rootEl);
+  if (startAnchor && startAnchor === endAnchor && typeof startAnchor.getAttribute === 'function') {
+    const rawHref = startAnchor.getAttribute('href') || '';
+    const safe = sanitizeUrl(rawHref);
+    const trimmedSel = fallbackRaw.trim();
+    const fullAnchorTxt = String(startAnchor.textContent || '').trim();
+    if (safe && trimmedSel && trimmedSel === fullAnchorTxt) {
+      if (safe.kind === 'file') {
+        const fallbackName = normalizeFileLinkPath(safe.href).replace(/^.*[/\\]/, '');
+        return wrapInlineCode(trimmedSel || fallbackName);
+      }
+      return trimmedSel === safe.href ? safe.href : ('[' + trimmedSel + '](' + safe.href + ')');
+    }
+  }
+
+  const startThinking = closestEl(range.startContainer, '.thinking-content', rootEl);
+  const endThinking = closestEl(range.endContainer, '.thinking-content', rootEl);
+  const insideThinking = !!(startThinking && startThinking === endThinking);
+
+  const startBq = closestEl(range.startContainer, 'blockquote', rootEl);
+  const endBq = closestEl(range.endContainer, 'blockquote', rootEl);
+  const insideBlockquote = !!(startBq && startBq === endBq);
+
+  const startHeading = closestEl(range.startContainer, 'h1, h2, h3, h4, h5, h6', rootEl);
+  const endHeading = closestEl(range.endContainer, 'h1, h2, h3, h4, h5, h6', rootEl);
+  const insideSameHeading = (startHeading && startHeading === endHeading) ? startHeading : null;
+
+  const startCard = closestEl(range.startContainer, '.md-code-card', rootEl);
+  const endCard = closestEl(range.endContainer, '.md-code-card', rootEl);
+  const startCardLang = startCard ? readCodeCardLang(startCard) : '';
+  const endCardLang = endCard ? readCodeCardLang(endCard) : '';
+
+  // Detect multi-item selection inside a single <ol> / <ul> so cloned bare <li> elements
+  // stay grouped into one list with accurate starting ordinal (P1-2).
+  let bareListContext = null;
+  const commonEl = asElement(range.commonAncestorContainer);
+  const directListEl = (() => {
+    if (commonEl) {
+      const ct = String(commonEl.tagName || '').toUpperCase();
+      if (ct === 'OL' || ct === 'UL') return commonEl;
+    }
+    const sLi = closestEl(range.startContainer, 'li', rootEl);
+    const eLi = closestEl(range.endContainer, 'li', rootEl);
+    if (sLi && eLi && sLi.parentElement && sLi.parentElement === eLi.parentElement) {
+      const pt = String(sLi.parentElement.tagName || '').toUpperCase();
+      if (pt === 'OL' || pt === 'UL') return sLi.parentElement;
+    }
+    return null;
+  })();
+  if (directListEl) {
+    const listTag = String(directListEl.tagName || '').toUpperCase();
+    let startNum = 1;
+    if (listTag === 'OL') {
+      const baseStart = typeof directListEl.getAttribute === 'function'
+        ? parseInt(directListEl.getAttribute('start') || '1', 10)
+        : 1;
+      const safeBase = Number.isFinite(baseStart) ? baseStart : 1;
+      const liChildren = Array.from(directListEl.children || []).filter(c => String(c.tagName || '').toUpperCase() === 'LI');
+      let firstIdx = 0;
+      for (let idx = 0; idx < liChildren.length; idx++) {
+        if (rangeIntersectsNode(range, liChildren[idx])) {
+          firstIdx = idx;
+          break;
+        }
+      }
+      startNum = safeBase + firstIdx;
+    }
+    bareListContext = { tagName: listTag, start: startNum };
+  }
+
+  if (!doc || typeof doc.createElement !== 'function' || typeof range.cloneContents !== 'function') {
+    if (startNoise || endNoise) return '';
+    const plain = fallbackRaw.trim();
+    if (insideBlockquote && plain) {
+      return plain.split('\n').map(l => (l ? ('> ' + l) : '>')).join('\n');
+    }
+    return plain;
+  }
+
+  // 2. Clone fragment offscreen, propagate code-card langs, then strip all UI chrome noise.
+  const container = doc.createElement('div');
+  container.appendChild(range.cloneContents());
+
+  const clonedCards = typeof container.querySelectorAll === 'function'
+    ? Array.from(container.querySelectorAll('.md-code-card'))
+    : [];
+  if (clonedCards.length > 0) {
+    if (startCardLang && typeof clonedCards[0].hasAttribute === 'function' && !clonedCards[0].hasAttribute('data-code-lang')) {
+      clonedCards[0].setAttribute('data-code-lang', startCardLang);
+    }
+    const lastCard = clonedCards[clonedCards.length - 1];
+    if (endCardLang && typeof lastCard.hasAttribute === 'function' && !lastCard.hasAttribute('data-code-lang')) {
+      lastCard.setAttribute('data-code-lang', endCardLang);
+    }
+  }
+
+  const removedCount = stripSelectionNoise(container);
+
+  // 3. Serialize cleaned DOM back to clean Markdown (pass fallbackCodeLang for header->pre drags, P2-1).
+  let md = serializeBlockNodes(container, {
+    preserveNewlines: insideThinking,
+    doc,
+    bareListContext,
+    fallbackCodeLang: startCardLang || endCardLang || ''
+  });
+
+  // Restore surrounding heading prefix only when the selection covers the full heading text.
+  if (insideSameHeading && md && !/^#{1,6}\s/.test(md)) {
+    const fullHeadingTxt = String(insideSameHeading.textContent || '').trim();
+    if (fullHeadingTxt && fallbackRaw.trim() === fullHeadingTxt) {
+      const lvl = parseInt(String(insideSameHeading.tagName || 'H2')[1], 10) || 2;
+      md = '#'.repeat(lvl) + ' ' + md;
+    }
+  }
+
+  // Restore surrounding blockquote prefix when the whole selection is inside one blockquote.
+  if (insideBlockquote && md && !(typeof container.querySelector === 'function' && container.querySelector('blockquote'))) {
+    md = md.split('\n').map(l => (l ? ('> ' + l) : '>')).join('\n');
+  }
+
+  md = md.replace(/\n{3,}/g, '\n\n').trim();
+  if (md) return md;
+  // P1-1: Never fall back to raw text if stripping UI noise emptied the fragment.
+  if (removedCount > 0) return '';
+  return fallbackRaw.trim();
 }

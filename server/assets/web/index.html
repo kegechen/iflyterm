@@ -114,7 +114,11 @@
       <button type="button" class="scroll-bottom-fab" id="btnScrollBottom" title="回到底部" aria-label="回到底部">
         <svg viewBox="0 0 24 24"><path d="M20 12l-1.41-1.41L13 16.17V4h-2v12.17l-5.58-5.59L4 12l8 8 8-8z"/></svg>
       </button>
-      <button type="button" class="selection-quote-fab hidden" id="btnSelectionQuote" title="引用选中内容">❝ 引用选中</button>
+      <div class="selection-action-bar hidden" id="selectionActionBar" role="toolbar" aria-label="选中文本操作">
+        <button type="button" class="selection-action-btn" id="btnSelectionQuote" title="引用选中内容">❝ 引用</button>
+        <span class="selection-action-sep" id="selectionActionSep" aria-hidden="true"></span>
+        <button type="button" class="selection-action-btn primary" id="btnSelectionShare" title="将选中片段生成分享卡片">↗ 分享选区</button>
+      </div>
     </div>
 
     <!-- 交互卡片区：认证提示 & ask_question -->
