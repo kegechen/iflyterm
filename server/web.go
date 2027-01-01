@@ -663,6 +663,33 @@ func registerXtermAssetRoutes(mux *http.ServeMux, checkAuth func(http.ResponseWr
 	}
 }
 
+func registerWebHealthRoute(mux *http.ServeMux, checkAuth func(http.ResponseWriter, *http.Request) bool) {
+	if mux == nil {
+		return
+	}
+	mux.HandleFunc("/api/health", func(w http.ResponseWriter, r *http.Request) {
+		if checkAuth != nil && !checkAuth(w, r) {
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "GET or HEAD only", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":      true,
+			"version": currentVersion(),
+			"pid":     os.Getpid(),
+			"role":    "web-daemon",
+		})
+	})
+}
+
 func registerWebPageRoutes(mux *http.ServeMux, checkAuth func(http.ResponseWriter, *http.Request) bool) {
 	registerWebPageRoutesWithNonce(mux, checkAuth, nil)
 }
@@ -1437,6 +1464,8 @@ func runWebServer(args []string) (exitCode int) {
 			http.Error(w, "GET or POST only", http.StatusMethodNotAllowed)
 		}
 	})
+
+	registerWebHealthRoute(mux, checkAuth)
 
 	mux.HandleFunc("/api/sessions", func(w http.ResponseWriter, r *http.Request) {
 		if !checkAuth(w, r) {

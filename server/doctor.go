@@ -396,6 +396,47 @@ func (e *doctorEngine) InvalidateCache() {
 
 // --- 5 Built-in Health Checks ---
 
+func probeDoctorWebHealth(ctx context.Context, info localWebInfo) bool {
+	if info.Port <= 0 || info.Port >= 65536 {
+		return false
+	}
+	hc, closeHC := doctorLocalHTTPClient(800 * time.Millisecond)
+	defer closeHC()
+
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", info.Port)
+	tok := strings.TrimSpace(info.Token)
+	doProbe := func(path string) (int, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+path, nil)
+		if err != nil {
+			return 0, err
+		}
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		resp, err := hc.Do(req)
+		if err != nil {
+			return 0, err
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		return resp.StatusCode, nil
+	}
+
+	code, err := doProbe("/api/health")
+	if err == nil && code == http.StatusOK {
+		return true
+	}
+	// Backward compatibility: older web-daemon builds without /api/health return 404;
+	// fall back to /api/sessions (aligned with self_update.go defaultProbeWebDaemonHealth).
+	if err == nil && code == http.StatusNotFound {
+		code2, err2 := doProbe("/api/sessions")
+		if err2 == nil && code2 == http.StatusOK {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *doctorEngine) checkDaemonRuntime(ctx context.Context) DoctorCheckItem {
 	stDir := e.stateDir()
 	binDir := e.binDir()
@@ -412,13 +453,7 @@ func (e *doctorEngine) checkDaemonRuntime(ctx context.Context) DoctorCheckItem {
 	healthOK := false
 	if hasWeb {
 		details = append(details, fmt.Sprintf("pid=%d listen=127.0.0.1:%d", webInfo.PID, webInfo.Port))
-		hc, closeHC := doctorLocalHTTPClient(800 * time.Millisecond)
-		defer closeHC()
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/api/health", webInfo.Port), nil)
-		if resp, err := hc.Do(req); err == nil {
-			_ = resp.Body.Close()
-			healthOK = resp.StatusCode == http.StatusOK
-		}
+		healthOK = probeDoctorWebHealth(ctx, webInfo)
 	}
 
 	lkgCount := 0

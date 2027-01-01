@@ -7,9 +7,11 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -715,5 +717,149 @@ func TestDoctorWinDetachedTaskRestartCmdBuildAndEscaping(t *testing.T) {
 	eng := newDoctorEngine(nil)
 	if eng.hasActiveLock() {
 		t.Fatal("W1-P1-EXP VIOLATION: expired active_fed_turn caused doctorEngine.hasActiveLock() == true")
+	}
+}
+
+// P1-LIVE-DOCTOR-HEALTH regression:
+// 1. Real GET/HEAD /api/health route enforces checkAuth, rejects POST (405), and returns 200 JSON.
+// 2. doctor checkDaemonRuntime probes /api/health with Authorization: Bearer <web.json token> -> ok.
+// 3. When probing a legacy daemon (/api/health -> 404), doctor automatically falls back to /api/sessions -> ok.
+func TestDoctorWebHealthRouteAndFallback(t *testing.T) {
+	const webToken = "live_doctor_health_bearer_token_987654321"
+	checkAuth := func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Header.Get("Authorization") != "Bearer "+webToken {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return false
+		}
+		return true
+	}
+
+	// 1. Real registerWebHealthRoute behavior: auth required, GET/HEAD 200, POST 405.
+	mux := http.NewServeMux()
+	registerWebHealthRoute(mux, checkAuth)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse srv url: %v", err)
+	}
+	port, err := strconv.Atoi(u.Port())
+	if err != nil {
+		t.Fatalf("parse srv port: %v", err)
+	}
+
+	// 1a. Unauthenticated -> 401.
+	rrNoAuth := httptest.NewRecorder()
+	mux.ServeHTTP(rrNoAuth, httptest.NewRequest(http.MethodGet, "/api/health", nil))
+	if rrNoAuth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token on /api/health, got %d", rrNoAuth.Code)
+	}
+	// 1b. POST -> 405.
+	reqPost := httptest.NewRequest(http.MethodPost, "/api/health", nil)
+	reqPost.Header.Set("Authorization", "Bearer "+webToken)
+	rrPost := httptest.NewRecorder()
+	mux.ServeHTTP(rrPost, reqPost)
+	if rrPost.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for POST /api/health, got %d", rrPost.Code)
+	}
+	// 1c. HEAD -> 200 empty body.
+	reqHead := httptest.NewRequest(http.MethodHead, "/api/health", nil)
+	reqHead.Header.Set("Authorization", "Bearer "+webToken)
+	rrHead := httptest.NewRecorder()
+	mux.ServeHTTP(rrHead, reqHead)
+	if rrHead.Code != http.StatusOK || rrHead.Body.Len() != 0 {
+		t.Fatalf("expected 200 empty body for HEAD /api/health, got code=%d len=%d", rrHead.Code, rrHead.Body.Len())
+	}
+	// 1d. GET -> 200 JSON with expected non-sensitive fields.
+	reqGet := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	reqGet.Header.Set("Authorization", "Bearer "+webToken)
+	rrGet := httptest.NewRecorder()
+	mux.ServeHTTP(rrGet, reqGet)
+	if rrGet.Code != http.StatusOK {
+		t.Fatalf("expected 200 for GET /api/health, got %d %s", rrGet.Code, rrGet.Body.String())
+	}
+	var healthDoc struct {
+		OK      bool   `json:"ok"`
+		Version string `json:"version"`
+		PID     int    `json:"pid"`
+		Role    string `json:"role"`
+	}
+	if err := json.Unmarshal(rrGet.Body.Bytes(), &healthDoc); err != nil {
+		t.Fatalf("unmarshal /api/health response: %v", err)
+	}
+	if !healthDoc.OK || healthDoc.Role != "web-daemon" || healthDoc.PID != os.Getpid() || healthDoc.Version != currentVersion() {
+		t.Fatalf("unexpected /api/health payload: %+v", healthDoc)
+	}
+
+	// 2. Doctor checkDaemonRuntime reads web.json (with token) and probes real /api/health -> status ok.
+	stDir := t.TempDir()
+	webJSON, _ := json.Marshal(map[string]any{
+		"pid":   os.Getpid(),
+		"port":  port,
+		"token": webToken,
+	})
+	if err := os.WriteFile(filepath.Join(stDir, "web.json"), webJSON, 0o600); err != nil {
+		t.Fatalf("write web.json: %v", err)
+	}
+	eng := newDoctorEngine(nil)
+	eng.stateDirFn = func() string { return stDir }
+	eng.binDirFn = func() string { return t.TempDir() }
+	item := eng.checkDaemonRuntime(context.Background())
+	if item.Status != doctorStatusOK || item.Metrics["daemon_online"] != true {
+		t.Fatalf("expected daemon_runtime ok with real /api/health + Bearer token, got %+v", item)
+	}
+	// Wrong token MUST fail closed (401 -> false).
+	if probeDoctorWebHealth(context.Background(), localWebInfo{PID: uint32(os.Getpid()), Port: port, Token: "wrong_token"}) {
+		t.Fatal("expected probeDoctorWebHealth to return false when token is rejected with 401")
+	}
+
+	// 3. Legacy daemon fallback: /api/health returns 404 -> falls back to /api/sessions with Bearer token -> ok.
+	var healthHits, sessionsHits atomic.Int32
+	legacySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+webToken {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/health":
+			healthHits.Add(1)
+			http.NotFound(w, r)
+		case "/api/sessions":
+			sessionsHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte("[]"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer legacySrv.Close()
+
+	lu, err := url.Parse(legacySrv.URL)
+	if err != nil {
+		t.Fatalf("parse legacy url: %v", err)
+	}
+	legacyPort, err := strconv.Atoi(lu.Port())
+	if err != nil {
+		t.Fatalf("parse legacy port: %v", err)
+	}
+	legacyJSON, _ := json.Marshal(map[string]any{
+		"pid":   os.Getpid(),
+		"port":  legacyPort,
+		"token": webToken,
+	})
+	legacyDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(legacyDir, "web.json"), legacyJSON, 0o600); err != nil {
+		t.Fatalf("write legacy web.json: %v", err)
+	}
+	engLegacy := newDoctorEngine(nil)
+	engLegacy.stateDirFn = func() string { return legacyDir }
+	engLegacy.binDirFn = func() string { return t.TempDir() }
+	legacyItem := engLegacy.checkDaemonRuntime(context.Background())
+	if legacyItem.Status != doctorStatusOK || legacyItem.Metrics["daemon_online"] != true {
+		t.Fatalf("expected 404 -> /api/sessions fallback to report ok, got %+v", legacyItem)
+	}
+	if healthHits.Load() != 1 || sessionsHits.Load() != 1 {
+		t.Fatalf("expected 1 /api/health hit + 1 /api/sessions fallback hit, got health=%d sessions=%d", healthHits.Load(), sessionsHits.Load())
 	}
 }
