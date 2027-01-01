@@ -23,6 +23,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
 import io.qzz.ifly.agychat.data.AgyTabSummary
@@ -88,6 +89,23 @@ object Wave3RoundtableSheetHelper {
         if (stroke != Color.TRANSPARENT) {
             setStroke((1 * dp).toInt().coerceAtLeast(1), stroke)
         }
+    }
+
+    private fun asymRippleBg(
+        ctx: Context,
+        dp: Float,
+        fill: Int,
+        stroke: Int,
+        tlDp: Float,
+        trDp: Float,
+        brDp: Float,
+        blDp: Float,
+        rippleColorRes: Int = R.color.fed_ripple_blue
+    ): RippleDrawable {
+        val content = asymBoxBg(dp, fill, stroke, tlDp, trDp, brDp, blDp)
+        val mask = asymBoxBg(dp, Color.WHITE, Color.TRANSPARENT, tlDp, trDp, brDp, blDp)
+        val rc = ContextCompat.getColor(ctx, rippleColorRes)
+        return RippleDrawable(ColorStateList.valueOf(rc), content, mask)
     }
 
     private fun circleBg(dp: Float, fill: Int, stroke: Int = Color.TRANSPARENT, strokeDp: Float = 1f): GradientDrawable =
@@ -536,6 +554,7 @@ object Wave3RoundtableSheetHelper {
             minHeight = (48 * dp).toInt()
             insetTop = 0
             insetBottom = 0
+            setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
             setOnClickListener { sheet.dismiss() }
         }
         val btnStart = MaterialButton(activity).apply {
@@ -646,12 +665,12 @@ object Wave3RoundtableSheetHelper {
         val headerRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = (44 * dp).toInt()
+            minimumHeight = (48 * dp).toInt()
         }
         val btnBack = FrameLayout(activity).apply {
-            minimumWidth = (44 * dp).toInt()
-            minimumHeight = (44 * dp).toInt()
-            contentDescription = "关闭圆桌会议室"
+            minimumWidth = (48 * dp).toInt()
+            minimumHeight = (48 * dp).toInt()
+            contentDescription = "关闭"
             background = rippleBg(activity, dp, Color.TRANSPARENT, Color.TRANSPARENT, 10f)
             isClickable = true
             isFocusable = true
@@ -678,7 +697,7 @@ object Wave3RoundtableSheetHelper {
             ellipsize = TextUtils.TruncateAt.END
             setPadding((9 * dp).toInt(), (4 * dp).toInt(), (9 * dp).toInt(), (4 * dp).toInt())
         }
-        headerRow.addView(btnBack, LinearLayout.LayoutParams((44 * dp).toInt(), (44 * dp).toInt()))
+        headerRow.addView(btnBack, LinearLayout.LayoutParams((48 * dp).toInt(), (48 * dp).toInt()))
         headerRow.addView(
             tvTitle,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -1163,7 +1182,7 @@ object Wave3RoundtableSheetHelper {
                     val dividerText = RoundtableV2Logic.roundDividerText(
                         round = msg.round,
                         seatCount = rt.seats.size,
-                        isFollowup = msg.round >= 3 || rt.roundPhase == RoundtableV2Logic.PHASE_FOLLOWUP
+                        isFollowup = msg.round >= 3
                     )
                     streamBox.addView(TextView(activity).apply {
                         text = dividerText
@@ -1234,9 +1253,7 @@ object Wave3RoundtableSheetHelper {
                             orientation = LinearLayout.HORIZONTAL
                             gravity = Gravity.CENTER_VERTICAL
                         }
-                        val displayWho = msg.alias.ifBlank { msg.roleBadge.ifBlank { msg.seatId } }.let {
-                            if (it.startsWith("@") || it.startsWith("#")) it else "@$it"
-                        }
+                        val displayWho = RoundtableV2Logic.messageAuthorDisplayName(msg)
                         nameRow.addView(TextView(activity).apply {
                             text = displayWho
                             textSize = 12.5f
@@ -1257,7 +1274,12 @@ object Wave3RoundtableSheetHelper {
                             })
                         }
                         val stances = RoundtableV2Logic.resolveMessageStances(msg)
-                        if (stances.size == 1 && displayWho.length + msg.roleBadge.length <= 10) {
+                        val fontScale = activity.resources.configuration.fontScale
+                        if (stances.size == 1 &&
+                            fontScale < 1.2f &&
+                            stances[0].label.length <= 5 &&
+                            displayWho.length + msg.roleBadge.length <= 10
+                        ) {
                             nameRow.addView(
                                 buildStancePillView(activity, dp, night, stances[0]),
                                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -1356,7 +1378,7 @@ object Wave3RoundtableSheetHelper {
                                 )
                             }
                         } else {
-                            // Plain text / legacy fallback with bidirectional tap-to-expand/collapse for long messages
+                            // Plain text / legacy fallback with single-owner bidirectional toggle on bubbleCard + nameRow
                             val fullText = msg.content.trim()
                             val isLong = fullText.length > LONG_BUBBLE_COLLAPSE_THRESHOLD
                             val isExpanded = msg.msgId in expandedMsgIds
@@ -1366,17 +1388,23 @@ object Wave3RoundtableSheetHelper {
                                 setTextColor(primaryFg)
                                 setLineSpacing(0f, 1.34f)
                                 setTextIsSelectable(!isLong)
+                                if (isLong) {
+                                    isClickable = false
+                                    isFocusable = false
+                                }
                             }
                             bubbleCard.addView(tvBody)
                             if (isLong) {
                                 val tvToggle = TextView(activity).apply {
-                                    text = if (isExpanded) "收起全文" else "展开全文（${fullText.length} 字）"
+                                    text = if (isExpanded) "收起全文 ▴\uFE0E" else "展开全文（${fullText.length} 字） ▾\uFE0E"
                                     textSize = 12f
                                     setTypeface(null, Typeface.BOLD)
                                     setTextColor(accentBlueText)
                                     gravity = Gravity.CENTER_VERTICAL
-                                    minHeight = (44 * dp).toInt()
-                                    setPadding(0, (4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
+                                    minHeight = (36 * dp).toInt()
+                                    setPadding(0, (6 * dp).toInt(), (8 * dp).toInt(), (2 * dp).toInt())
+                                    isClickable = false
+                                    isFocusable = false
                                 }
                                 bubbleCard.addView(tvToggle)
                                 val toggleClick = View.OnClickListener {
@@ -1393,10 +1421,27 @@ object Wave3RoundtableSheetHelper {
                                     Toast.makeText(activity, "已复制该条发言", Toast.LENGTH_SHORT).show()
                                     true
                                 }
-                                tvBody.setOnClickListener(toggleClick)
-                                tvBody.setOnLongClickListener(copyFullLong)
-                                tvToggle.setOnClickListener(toggleClick)
+                                val bubbleStateDesc = if (isExpanded) {
+                                    "已展开，点按收起全文，长按复制"
+                                } else {
+                                    "已折叠，点按展开全文，长按复制"
+                                }
+                                bubbleCard.background = asymRippleBg(activity, dp, cardBg, borderSubtle, 4f, 14f, 14f, 14f)
+                                bubbleCard.setPadding((11 * dp).toInt(), (9 * dp).toInt(), (11 * dp).toInt(), (9 * dp).toInt())
+                                bubbleCard.isClickable = true
+                                bubbleCard.isFocusable = true
+                                bubbleCard.contentDescription = null
+                                ViewCompat.setStateDescription(bubbleCard, bubbleStateDesc)
                                 bubbleCard.setOnClickListener(toggleClick)
+                                bubbleCard.setOnLongClickListener(copyFullLong)
+
+                                val headerStateDesc = if (isExpanded) "已展开，点按收起全文" else "已折叠，点按展开全文"
+                                nameRow.background = rippleBg(activity, dp, Color.TRANSPARENT, Color.TRANSPARENT, 6f)
+                                nameRow.isClickable = true
+                                nameRow.isFocusable = true
+                                nameRow.contentDescription = null
+                                ViewCompat.setStateDescription(nameRow, headerStateDesc)
+                                nameRow.setOnClickListener(toggleClick)
                             }
                         }
 
@@ -1789,7 +1834,6 @@ object Wave3RoundtableSheetHelper {
                     maxLines = 2
                     setPadding((8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
                     setTextColor(primaryFg)
-                    strokeColor = ColorStateList.valueOf(borderSubtle)
                     setOnClickListener {
                         val curPolicy = RoundtableV2Logic.resolveInterjectPolicy(currentRt)
                         if (!curPolicy.triggerRound) {
@@ -1947,6 +1991,7 @@ object Wave3RoundtableSheetHelper {
                 minHeight = (48 * dp).toInt()
                 insetTop = 0
                 insetBottom = 0
+                setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
                 setOnClickListener { confirmSheet.dismiss() }
             }
             val bStop = MaterialButton(activity).apply {
@@ -1967,6 +2012,7 @@ object Wave3RoundtableSheetHelper {
             row.addView(bCancel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (10 * dp).toInt() })
             row.addView(bStop, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f))
             confirmRoot.addView(row)
+            ThemeHelper.applyBottomSheetInsets(confirmRoot)
             confirmSheet.setContentView(confirmRoot)
             GlobalMoreSheetHelper.safeShowMenuChainSheet(activity, confirmSheet, replacePrevious = false)
         }

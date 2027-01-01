@@ -2010,7 +2010,9 @@ object AgyJsonParser {
 
     private fun parseRoundtableSummaryMap(sc: Map<String, Any?>): io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableSummaryCard {
         val consensus = parseRoundtableStringList(sc.listField("consensus"))
-        val decisions = parseRoundtableStringList(sc.listField("decisions_needed"))
+        val decisions = parseRoundtableStringList(sc.listField("decisions_needed")).ifEmpty {
+            parseRoundtableStringList(sc.listField("decisions_for_user"))
+        }
         val divs = mutableListOf<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableDivergence>()
         for (entry in sc.listField("divergences")) {
             @Suppress("UNCHECKED_CAST")

@@ -165,6 +165,20 @@ object RoundtableV2Logic {
     }
 
     /**
+     * Formats bubble author name safely; avoids orphan `@` when historical `summary` / system
+     * entries have empty alias/roleBadge/seatId.
+     */
+    fun messageAuthorDisplayName(msg: Wave3AndroidLogic.RoundtableMessage): String {
+        val raw = msg.alias.trim()
+            .ifEmpty { msg.roleBadge.trim() }
+            .ifEmpty { msg.seatId.trim() }
+        if (raw.isEmpty()) {
+            return if (msg.kind.equals("summary", ignoreCase = true)) "圆桌总结" else "圆桌成员"
+        }
+        return if (raw.startsWith("@") || raw.startsWith("#")) raw else "@$raw"
+    }
+
+    /**
      * Derives the effective 5-state `round_phase` with clean fallback for legacy servers that omit `round_phase`.
      */
     fun resolveEffectivePhase(rt: Wave3AndroidLogic.RoundtableRecord): String {

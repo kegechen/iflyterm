@@ -420,4 +420,32 @@ class RoundtableV2LogicTest {
         assertEquals(1, res.roundtable.interjectCount)
         assertEquals(10L, res.roundtable.eventSeq)
     }
+
+    @Test
+    fun decisionsForUserAliasAndSummaryAuthorFallbackWorkCleanly() {
+        val raw = """
+            {
+              "roundtable_id": "rt_alias",
+              "topic": "字段兼容测试",
+              "status": "DONE",
+              "summary_card": {
+                "consensus": ["共识项 1"],
+                "decisions_for_user": ["请拍板是否启用灰度发布"]
+              }
+            }
+        """.trimIndent()
+        val rt = AgyJsonParser.parseRoundtableRecordFromJson(raw)
+        assertEquals(listOf("请拍板是否启用灰度发布"), rt.summaryCard?.decisionsNeeded)
+
+        val emptySummaryMsg = Wave3AndroidLogic.RoundtableMessage(msgId = "m_sum", round = 2, kind = "summary", content = "总结正文")
+        assertEquals("圆桌总结", RoundtableV2Logic.messageAuthorDisplayName(emptySummaryMsg))
+        val emptyMemberMsg = Wave3AndroidLogic.RoundtableMessage(msgId = "m_mem", round = 1, kind = "opinion", content = "观点正文")
+        assertEquals("圆桌成员", RoundtableV2Logic.messageAuthorDisplayName(emptyMemberMsg))
+        val namedMsg = Wave3AndroidLogic.RoundtableMessage(msgId = "m_named", round = 1, alias = "架构师", kind = "opinion", content = "观点")
+        assertEquals("@架构师", RoundtableV2Logic.messageAuthorDisplayName(namedMsg))
+
+        // Historical round-2 divider stays "互评交锋" even after round 3+ followup starts
+        assertTrue(RoundtableV2Logic.roundDividerText(round = 2, seatCount = 3, isFollowup = false).contains("互评交锋"))
+        assertTrue(RoundtableV2Logic.roundDividerText(round = 3, seatCount = 3, isFollowup = true).contains("追问续聊"))
+    }
 }

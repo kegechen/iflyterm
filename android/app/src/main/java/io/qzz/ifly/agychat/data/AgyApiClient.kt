@@ -4102,7 +4102,7 @@ class AgyApiClient(
                     errMsg.isNotEmpty() -> errMsg
                     code == "round_in_progress" -> "本轮尚有席位发言中，请稍候或先点提前总结再追问"
                     code == "already_converging" -> "正在汇总结论，请稍候再发送"
-                    code == "forbidden_in_temp_web" -> "当前会话权限不支持触发新一轮扇出"
+                    code == "forbidden_in_temp_web" -> "公网临时网页会话不支持触发新一轮并发派发"
                     else -> "HTTP ${resp.code}"
                 }
                 throw IOException(readable)
