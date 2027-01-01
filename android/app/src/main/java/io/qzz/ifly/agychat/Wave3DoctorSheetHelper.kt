@@ -336,6 +336,10 @@ object Wave3DoctorSheetHelper {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     minimumHeight = (56 * dp).toInt()
+                    if (!hasFixBtn) {
+                        background = rippleBg(Color.TRANSPARENT, Color.TRANSPARENT, 8f)
+                        setPadding((2 * dp).toInt(), (4 * dp).toInt(), (2 * dp).toInt(), (4 * dp).toInt())
+                    }
                     isClickable = !hasFixBtn
                     isFocusable = !hasFixBtn
                 }
@@ -359,8 +363,6 @@ object Wave3DoctorSheetHelper {
                     setLineSpacing(0f, 1.24f)
                     setPadding(0, (2 * dp).toInt(), 0, 0)
                 })
-                topRow.addView(ivStatus, LinearLayout.LayoutParams((20 * dp).toInt(), (20 * dp).toInt()).apply { marginEnd = (10 * dp).toInt() })
-                topRow.addView(textCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (8 * dp).toInt() })
 
                 val detailTv = TextView(activity).apply {
                     text = item.detail.ifBlank { "无附加技术详情" }
@@ -374,6 +376,39 @@ object Wave3DoctorSheetHelper {
                 }
 
                 if (hasFixBtn) {
+                    // Wrap [ivStatus + textCol] in a sibling horizontal toggle container (zero nested clickables)
+                    val leftToggleBox = LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        minimumHeight = (44 * dp).toInt()
+                        background = rippleBg(Color.TRANSPARENT, Color.TRANSPARENT, 8f)
+                        setPadding((2 * dp).toInt(), (4 * dp).toInt(), (6 * dp).toInt(), (4 * dp).toInt())
+                        isClickable = true
+                        isFocusable = true
+                        contentDescription = "${item.title}，${item.summary}，点击展开或收起技术详情"
+                        setOnClickListener {
+                            if (expandedIds.contains(item.id)) {
+                                expandedIds.remove(item.id)
+                                detailTv.visibility = View.GONE
+                            } else {
+                                expandedIds.add(item.id)
+                                detailTv.visibility = View.VISIBLE
+                            }
+                        }
+                    }
+                    leftToggleBox.addView(
+                        ivStatus,
+                        LinearLayout.LayoutParams((20 * dp).toInt(), (20 * dp).toInt()).apply { marginEnd = (10 * dp).toInt() }
+                    )
+                    leftToggleBox.addView(
+                        textCol,
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    )
+                    topRow.addView(
+                        leftToggleBox,
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (6 * dp).toInt() }
+                    )
+
                     // Fail-closed allowlist: only explicit fixRisk == "safe" bypasses confirm dialog.
                     val isConfirm = item.fixRisk != "safe"
                     val btnFill = if (isConfirm) Color.parseColor("#B45309") else Color.parseColor("#2563EB")
@@ -411,19 +446,9 @@ object Wave3DoctorSheetHelper {
                     }
                     rowFixButtons.add(btnFix)
                     topRow.addView(btnFix)
-                    textCol.isClickable = true
-                    textCol.isFocusable = true
-                    textCol.contentDescription = "${item.title}，${item.summary}，点击展开或收起技术详情"
-                    textCol.setOnClickListener {
-                        if (expandedIds.contains(item.id)) {
-                            expandedIds.remove(item.id)
-                            detailTv.visibility = View.GONE
-                        } else {
-                            expandedIds.add(item.id)
-                            detailTv.visibility = View.VISIBLE
-                        }
-                    }
                 } else {
+                    topRow.addView(ivStatus, LinearLayout.LayoutParams((20 * dp).toInt(), (20 * dp).toInt()).apply { marginEnd = (10 * dp).toInt() })
+                    topRow.addView(textCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (8 * dp).toInt() })
                     val tvToggle = TextView(activity).apply {
                         text = if (expandedIds.contains(item.id)) "收起 ▴" else "详情 ▾"
                         textSize = 11.5f

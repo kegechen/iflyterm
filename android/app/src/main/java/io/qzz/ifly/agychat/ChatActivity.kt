@@ -3429,9 +3429,29 @@ class ChatActivity : AppCompatActivity() {
                 background = FedUiHelper.buildColorBox(this@ChatActivity, R.color.bg_card, R.color.border_subtle, 10f)
                 setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
             }
+            val canToggleResult = job.resultBody.isNotBlank()
             val head = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = (44 * dp).toInt()
+                if (canToggleResult) {
+                    background = FedUiHelper.buildPillRippleDrawable(
+                        context = this@ChatActivity,
+                        fillColor = Color.TRANSPARENT,
+                        strokeColor = Color.TRANSPARENT,
+                        rippleColor = ContextCompat.getColor(this@ChatActivity, R.color.fed_ripple_blue),
+                        cornerRadiusDp = 8f,
+                        strokeWidthDp = 0f
+                    )
+                    setPadding((2 * dp).toInt(), 0, (2 * dp).toInt(), 0)
+                    isClickable = true
+                    isFocusable = true
+                    contentDescription = "@${job.targetHost}/${job.targetSession}，${if (job.expanded) "已展开结果，点击收起" else "已折叠结果，点击展开"}"
+                    setOnClickListener {
+                        job.expanded = !job.expanded
+                        renderFedAlertSlot()
+                    }
+                }
             }
             head.addView(TextView(this).apply {
                 text = when (st) {
@@ -3460,13 +3480,30 @@ class ChatActivity : AppCompatActivity() {
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            if (canToggleResult) {
+                head.addView(TextView(this).apply {
+                    text = if (job.expanded) "▴\uFE0E" else "▾\uFE0E"
+                    textSize = 11f
+                    setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_muted))
+                    setPadding((4 * dp).toInt(), 0, (2 * dp).toInt(), 0)
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                })
+            }
             head.addView(TextView(this).apply {
                 text = "移除"
                 textSize = 11.5f
                 gravity = Gravity.CENTER
                 minHeight = (44 * dp).toInt()
                 setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_muted))
-                setPadding((8 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt())
+                background = FedUiHelper.buildPillRippleDrawable(
+                    context = this@ChatActivity,
+                    fillColor = Color.TRANSPARENT,
+                    strokeColor = Color.TRANSPARENT,
+                    rippleColor = ContextCompat.getColor(this@ChatActivity, R.color.fed_ripple_blue),
+                    cornerRadiusDp = 6f,
+                    strokeWidthDp = 0f
+                )
+                setPadding((8 * dp).toInt(), (4 * dp).toInt(), (6 * dp).toInt(), (4 * dp).toInt())
                 isClickable = true
                 isFocusable = true
                 setOnClickListener {
@@ -10721,11 +10758,41 @@ class ChatMessageAdapter(
                 }
                 val elapsedSec = ((endMs - startMs) / 1000L).coerceAtLeast(0L)
                 val summaryPrefix = Wave3AndroidLogic.formatThinkingSummary(elapsedSec, isStreamingThinking)
+                val ctx = b.tvThinkingToggle.context
+                val dp = ctx.resources.displayMetrics.density
+                val isNight = ThemeHelper.isNightMode(ctx)
+                val rippleColor = if (isNight) Color.argb(38, 255, 255, 255) else Color.argb(24, 15, 23, 42)
+                val toggleRippleTag = "thinking_toggle_ripple:$isNight"
+                if (b.tvThinkingToggle.tag != toggleRippleTag) {
+                    b.tvThinkingToggle.background = FedUiHelper.buildPillRippleDrawable(
+                        context = ctx,
+                        fillColor = Color.TRANSPARENT,
+                        strokeColor = Color.TRANSPARENT,
+                        rippleColor = rippleColor,
+                        cornerRadiusDp = 6f,
+                        strokeWidthDp = 0f
+                    )
+                    b.tvThinkingToggle.setPadding((4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt())
+                    b.tvThinkingToggle.tag = toggleRippleTag
+                }
+                val toggleThinking = View.OnClickListener {
+                    if (expandedSet.contains(item.id)) expandedSet.remove(item.id) else expandedSet.add(item.id)
+                    bindThinking(item, expandedSet, selectionController, onCopyText)
+                }
                 b.boxThinking.visibility = View.VISIBLE
                 when {
                     open -> {
                         b.tvThinkingToggle.text = "$summaryPrefix · 收起 ▴"
                         b.tvThinkingBody.visibility = View.VISIBLE
+                        b.tvThinkingBody.setOnClickListener(null)
+                        b.tvThinkingBody.isClickable = false
+                        b.tvThinkingBody.isFocusable = false
+                        b.tvThinkingBody.contentDescription = null
+                        if (b.tvThinkingBody.tag != null) {
+                            b.tvThinkingBody.background = null
+                            b.tvThinkingBody.setPadding(0, 0, 0, 0)
+                            b.tvThinkingBody.tag = null
+                        }
                         b.tvThinkingBody.maxLines = Integer.MAX_VALUE
                         b.tvThinkingBody.ellipsize = null
                         b.tvThinkingBody.setTextIsSelectable(true)
@@ -10749,6 +10816,24 @@ class ChatMessageAdapter(
                         b.tvThinkingToggle.text = "$summaryPrefix · 展开全文 ▾"
                         b.tvThinkingBody.visibility = View.VISIBLE
                         b.tvThinkingBody.setTextIsSelectable(false)
+                        b.tvThinkingBody.movementMethod = null
+                        val peekRippleTag = "thinking_peek_ripple:$isNight"
+                        if (b.tvThinkingBody.tag != peekRippleTag) {
+                            b.tvThinkingBody.background = FedUiHelper.buildPillRippleDrawable(
+                                context = ctx,
+                                fillColor = Color.TRANSPARENT,
+                                strokeColor = Color.TRANSPARENT,
+                                rippleColor = rippleColor,
+                                cornerRadiusDp = 6f,
+                                strokeWidthDp = 0f
+                            )
+                            b.tvThinkingBody.setPadding((4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt())
+                            b.tvThinkingBody.tag = peekRippleTag
+                        }
+                        b.tvThinkingBody.isClickable = true
+                        b.tvThinkingBody.isFocusable = true
+                        b.tvThinkingBody.contentDescription = "深度思考轻窥内容，点击展开全文"
+                        b.tvThinkingBody.setOnClickListener(toggleThinking)
                         b.tvThinkingBody.maxLines = 3
                         b.tvThinkingBody.ellipsize = android.text.TextUtils.TruncateAt.END
                         val rawTrim = item.thinking.trim()
@@ -10765,14 +10850,18 @@ class ChatMessageAdapter(
                     else -> {
                         // W3-D: Auto-collapse to 1-line summary bar with duration once thinking finishes
                         b.tvThinkingToggle.text = "$summaryPrefix · 展开 ▾"
+                        b.tvThinkingBody.setOnClickListener(null)
+                        b.tvThinkingBody.isClickable = false
+                        b.tvThinkingBody.contentDescription = null
+                        if (b.tvThinkingBody.tag != null) {
+                            b.tvThinkingBody.background = null
+                            b.tvThinkingBody.setPadding(0, 0, 0, 0)
+                            b.tvThinkingBody.tag = null
+                        }
                         b.tvThinkingBody.visibility = View.GONE
                         b.llThinkingFooter.visibility = View.GONE
                         selectionController.detach(b.tvThinkingBody)
                     }
-                }
-                val toggleThinking = View.OnClickListener {
-                    if (expandedSet.contains(item.id)) expandedSet.remove(item.id) else expandedSet.add(item.id)
-                    bindThinking(item, expandedSet, selectionController, onCopyText)
                 }
                 b.tvThinkingToggle.setOnClickListener(toggleThinking)
                 b.llThinkingFooter.setOnClickListener(toggleThinking)
@@ -10780,6 +10869,14 @@ class ChatMessageAdapter(
                 b.btnThinkingCopy.setOnClickListener { onCopyText(item.thinking) }
             } else {
                 selectionController.detach(b.tvThinkingBody)
+                b.tvThinkingBody.setOnClickListener(null)
+                b.tvThinkingBody.isClickable = false
+                b.tvThinkingBody.contentDescription = null
+                if (b.tvThinkingBody.tag != null) {
+                    b.tvThinkingBody.background = null
+                    b.tvThinkingBody.setPadding(0, 0, 0, 0)
+                    b.tvThinkingBody.tag = null
+                }
                 b.boxThinking.visibility = View.GONE
             }
         }
@@ -12156,6 +12253,7 @@ class ChatMessageAdapter(
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             )
 
+            val statsBaseText = " · ${diagram.participantCount}×${diagram.stepCount}"
             fun syncCollapseUi() {
                 val collapsed = needsCollapse && !cardState.expanded
                 val lp = diagramClipFrame.layoutParams
@@ -12170,13 +12268,26 @@ class ChatMessageAdapter(
                 } else {
                     "收起 ▴\uFE0E"
                 }
+                if (needsCollapse && !cardState.showSource) {
+                    tvStats.text = "$statsBaseText ${if (collapsed) "▾\uFE0E" else "▴\uFE0E"}"
+                    headerBar.contentDescription = if (collapsed) {
+                        "时序图，共 ${diagram.stepCount} 步，已折叠，点击标题栏展开"
+                    } else {
+                        "时序图，共 ${diagram.stepCount} 步，已展开，点击标题栏收起"
+                    }
+                } else {
+                    tvStats.text = statsBaseText
+                    headerBar.contentDescription = null
+                }
             }
-            syncCollapseUi()
-            btnExpand.setOnClickListener {
+            fun toggleSeqExpanded() {
+                if (!needsCollapse || cardState.showSource) return
                 cardState.expanded = !cardState.expanded
                 syncCollapseUi()
                 hScroll.post { updateScrollShadows() }
             }
+            syncCollapseUi()
+            btnExpand.setOnClickListener { toggleSeqExpanded() }
 
             // Source viewport (selectable Mermaid code inside axis-locked horizontal scroll)
             val sourceWrapper = LinearLayout(ctx).apply {
@@ -12233,6 +12344,30 @@ class ChatMessageAdapter(
                         if (cardState.showSource) R.color.accent_blue_text else R.color.text_secondary
                     )
                 )
+                if (needsCollapse) {
+                    val canHeaderToggle = !cardState.showSource
+                    if (canHeaderToggle) {
+                        headerBar.background = FedUiHelper.buildPillRippleDrawable(
+                            context = ctx,
+                            fillColor = ContextCompat.getColor(ctx, R.color.bg_code_header),
+                            strokeColor = Color.TRANSPARENT,
+                            rippleColor = ContextCompat.getColor(ctx, R.color.fed_ripple_blue),
+                            cornerRadiusDp = 0f,
+                            strokeWidthDp = 0f
+                        )
+                        headerBar.setPadding((10 * dp).toInt(), 0, (4 * dp).toInt(), 0)
+                        headerBar.isClickable = true
+                        headerBar.isFocusable = true
+                        headerBar.setOnClickListener { toggleSeqExpanded() }
+                    } else {
+                        headerBar.setBackgroundColor(ContextCompat.getColor(ctx, R.color.bg_code_header))
+                        headerBar.setPadding((10 * dp).toInt(), 0, (4 * dp).toInt(), 0)
+                        headerBar.setOnClickListener(null)
+                        headerBar.isClickable = false
+                        headerBar.isFocusable = false
+                    }
+                    syncCollapseUi()
+                }
             }
             syncModeUi()
 

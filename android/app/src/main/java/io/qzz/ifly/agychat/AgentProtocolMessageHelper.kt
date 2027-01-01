@@ -842,10 +842,10 @@ object AgentProtocolCardViewHelper {
             orientation = if (isCompactWidth) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = (44 * dp).toInt()
+            background = createCardHeaderRipple(isDark, 12f * dp)
             setPadding((12 * dp).toInt(), headerPadV, (10 * dp).toInt(), headerPadV)
             isClickable = true
             isFocusable = true
-            background = createCardHeaderRipple(isDark, 12f * dp)
         }
 
         val iconView = ImageView(context).apply {
@@ -1088,11 +1088,25 @@ object AgentProtocolCardViewHelper {
         }
         bodyContainer.addView(innerContent)
 
-        // Footer toolbar (44dp touch targets + opaque-mask rounded RippleDrawable for "复制原文" and "收起")
+        // Footer toolbar: blank area collapses card (with subtle hint + opaque-mask rounded RippleDrawable);
+        // right-side action buttons intercept clicks independently with 44dp touch targets.
         val footerRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END or Gravity.CENTER_VERTICAL
-            setPadding((10 * dp).toInt(), (2 * dp).toInt(), (10 * dp).toInt(), (4 * dp).toInt())
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = (44 * dp).toInt()
+            background = createCardHeaderRipple(isDark, 8f * dp)
+            setPadding((12 * dp).toInt(), (2 * dp).toInt(), (10 * dp).toInt(), (4 * dp).toInt())
+            isClickable = true
+            isFocusable = true
+            contentDescription = "点击空白处收起协议卡片"
+        }
+        val footerHintTv = TextView(context).apply {
+            text = "点击空白处可收起"
+            textSize = 11f
+            setTextColor(ContextCompat.getColor(context, R.color.text_muted))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         val copyRawBtn = TextView(context).apply {
             text = "复制原文"
@@ -1125,6 +1139,12 @@ object AgentProtocolCardViewHelper {
             isClickable = true
             isFocusable = true
         }
+        footerRow.addView(
+            footerHintTv,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = (6 * dp).toInt()
+            }
+        )
         footerRow.addView(copyRawBtn)
         footerRow.addView(collapseBtn)
         bodyContainer.addView(footerRow)
@@ -1140,6 +1160,7 @@ object AgentProtocolCardViewHelper {
         )
 
         fun applyExpanded(next: Boolean) {
+            if (expanded == next) return
             expanded = next
             bodyContainer.visibility = if (expanded) View.VISIBLE else View.GONE
             chevronTv.text = if (expanded) "收起 ▴\uFE0E" else "展开 ▾\uFE0E"
@@ -1149,6 +1170,7 @@ object AgentProtocolCardViewHelper {
 
         headerRow.contentDescription = "${parsed.title}，单号 ${parsed.reqId}，${if (expanded) "已展开，点击收起" else "已折叠，点击展开"}"
         headerRow.setOnClickListener { applyExpanded(!expanded) }
+        footerRow.setOnClickListener { applyExpanded(false) }
         collapseBtn.setOnClickListener { applyExpanded(false) }
         return cardRoot
     }
