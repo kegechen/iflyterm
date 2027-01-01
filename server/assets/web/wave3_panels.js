@@ -304,7 +304,8 @@ export function renderCommandDashboardHtml(store, { isRemoteWeb = false, connSta
       return '<button type="button" class="cmd-urgent-row tone-' + item.runState
         + '" data-dash-open-cid="' + escapeHtml(item.cid)
         + '" data-dash-open-pid="' + Number(item.pid)
-        + '" data-dash-open-kind="' + escapeHtml(item.kind) + '">'
+        + '" data-dash-open-kind="' + escapeHtml(item.kind)
+        + '" data-dash-open-state="' + escapeHtml(item.runState) + '">'
         + '<span class="cmd-urgent-main">'
         + '<span class="cmd-urgent-head">'
         + roleHtml

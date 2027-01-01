@@ -454,6 +454,156 @@ export function isHardBlockStateReason(reason) {
   return HARD_BLOCK_REASONS.has(String(reason || '').trim());
 }
 
+export const REVIEW_KINDS = Object.freeze([
+  'auth_prompt',
+  'permission_hook',
+  'question',
+  'plan_review',
+  'decision_text'
+]);
+
+const REVIEW_KIND_SET = new Set(REVIEW_KINDS);
+
+export function deriveReviewKind(runState, reviewKind, stateReason, hasPendingAuth = false, hasPendingQuestion = false) {
+  if (String(runState || '').trim() !== 'needs_review') return '';
+  const explicit = String(reviewKind || '').trim();
+  if (REVIEW_KIND_SET.has(explicit)) return explicit;
+  if (hasPendingAuth) return 'auth_prompt';
+  if (hasPendingQuestion) return 'question';
+  const reason = String(stateReason || '').trim();
+  if (reason === '计划审批') return 'plan_review';
+  if (reason === '方案拍板') return 'decision_text';
+  if (isHardBlockStateReason(reason)) return 'auth_prompt';
+  return 'permission_hook';
+}
+
+export function resolveReviewTargetSeq(items, reviewKind, reviewTargetSeq = 0) {
+  const explicit = Math.trunc(Number(reviewTargetSeq || 0));
+  if (explicit > 0) return explicit;
+  const list = Array.isArray(items) ? items : [];
+  if (list.length === 0) return 0;
+  const kind = String(reviewKind || '').trim();
+  if (kind === 'question' || kind === 'plan_review') {
+    for (let i = list.length - 1; i >= 0; i--) {
+      const it = list[i];
+      if (it && it.role === 'tool' && Number(it.seq || 0) > 0) return Math.trunc(Number(it.seq));
+    }
+    for (let i = list.length - 1; i >= 0; i--) {
+      const it = list[i];
+      if (it && it.role !== 'user' && Number(it.seq || 0) > 0) return Math.trunc(Number(it.seq));
+    }
+    return 0;
+  }
+  if (kind === 'decision_text') {
+    for (let i = list.length - 1; i >= 0; i--) {
+      const it = list[i];
+      if (it && it.role === 'assistant' && Number(it.seq || 0) > 0) return Math.trunc(Number(it.seq));
+    }
+    for (let i = list.length - 1; i >= 0; i--) {
+      const it = list[i];
+      if (it && it.role !== 'user' && Number(it.seq || 0) > 0) return Math.trunc(Number(it.seq));
+    }
+    return 0;
+  }
+  return 0;
+}
+
+export function getReviewBannerModel({
+  runState = 'idle',
+  reviewKind = '',
+  stateReason = '',
+  hasPendingAuth = false,
+  hasPendingQuestion = false,
+  hasVisibleAuthCard = false,
+  hasVisibleQuestionCard = false,
+  isSide = false,
+  isOnline = false,
+  isAStudio = false,
+  canDismiss = false,
+  wsDisconnected = false
+} = {}) {
+  if (isSide || wsDisconnected || String(runState || '').trim() !== 'needs_review') return null;
+  if (hasVisibleAuthCard || hasVisibleQuestionCard) return null;
+  const kind = deriveReviewKind(runState, reviewKind, stateReason, hasPendingAuth, hasPendingQuestion);
+  if (!kind) return null;
+  const canOpenTerminal = Boolean(isOnline && !isAStudio);
+  const canDismissBtn = Boolean(canDismiss);
+  switch (kind) {
+    case 'auth_prompt':
+      return {
+        kind,
+        text: '终端正在等待身份/目录确认',
+        showLocate: false,
+        showTerminal: canOpenTerminal,
+        showDismiss: false,
+        dismissLabel: ''
+      };
+    case 'question':
+      return {
+        kind,
+        text: '有待选择的问题',
+        showLocate: true,
+        showTerminal: false,
+        showDismiss: false,
+        dismissLabel: ''
+      };
+    case 'permission_hook':
+      return {
+        kind,
+        text: '终端正在等待权限审批（请在终端确认）',
+        showLocate: false,
+        showTerminal: canOpenTerminal,
+        showDismiss: canDismissBtn,
+        dismissLabel: '标为空闲'
+      };
+    case 'plan_review':
+      return {
+        kind,
+        text: '等待计划审批',
+        showLocate: true,
+        showTerminal: canOpenTerminal,
+        showDismiss: canDismissBtn,
+        dismissLabel: '标为空闲'
+      };
+    case 'decision_text':
+      return {
+        kind,
+        text: '系统识别到回复可能需你决策',
+        showLocate: true,
+        showTerminal: false,
+        showDismiss: canDismissBtn,
+        dismissLabel: '无需确认'
+      };
+    default:
+      return null;
+  }
+}
+
+export function renderChatReviewBannerHtml(model) {
+  if (!model || !model.kind) return '';
+  let iconSvg = UI_SVG_WARN;
+  if (model.kind === 'auth_prompt' || model.kind === 'permission_hook') iconSvg = UI_SVG_SHIELD;
+  else if (model.kind === 'question') iconSvg = UI_SVG_HAND;
+
+  const btns = [];
+  if (model.showLocate) {
+    btns.push('<button type="button" class="review-banner-btn primary" data-review-act="locate">定位消息</button>');
+  }
+  if (model.showTerminal) {
+    btns.push('<button type="button" class="review-banner-btn secondary" data-review-act="terminal">打开终端</button>');
+  }
+  if (model.showDismiss && model.dismissLabel) {
+    btns.push('<button type="button" class="review-banner-btn ghost" data-review-act="dismiss">' + escapeHtml(model.dismissLabel) + '</button>');
+  }
+  return '<div class="chat-review-banner-inner kind-' + escapeHtml(model.kind) + '">'
+    + '<div class="chat-review-banner-msg">'
+    + '<span class="chat-review-banner-ico" aria-hidden="true">' + iconSvg + '</span>'
+    + '<span class="chat-review-banner-text">' + escapeHtml(model.text) + '</span>'
+    + '</div>'
+    + (btns.length > 0 ? ('<div class="chat-review-banner-actions">' + btns.join('') + '</div>') : '')
+    + '</div>';
+}
+
 export function runStateBadge(runState, hasAgy = true, isHistory = false) {
   if (isHistory) return { cls: 'history', label: '历史', isFiveState: false };
   if (!hasAgy && runState !== 'needs_review' && runState !== 'error') {

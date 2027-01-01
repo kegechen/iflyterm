@@ -193,6 +193,10 @@ import {
   runStateBadge,
   getAtSuggestStateRank,
   isHardBlockStateReason,
+  deriveReviewKind,
+  resolveReviewTargetSeq,
+  getReviewBannerModel,
+  renderChatReviewBannerHtml,
   formatTimerCountdown,
   formatTimerConditionLabel,
   formatTaskElapsed,
@@ -711,6 +715,7 @@ const chatPillsRowEl = $('chatPillsRow');
 const btnChatRoleBadge = $('btnChatRoleBadge');
 const btnChatFedBadge = $('btnChatFedBadge');
 const fedTurnBanner = $('fedTurnBanner');
+const chatReviewBanner = $('chatReviewBanner');
 const aroundSeqBanner = $('aroundSeqBanner');
 const fedAlertSlot = $('fedAlertSlot');
 const btnChatAliasBadge = $('btnChatAliasBadge');
@@ -1096,6 +1101,10 @@ function leavePureTerminalToWelcome() {
   a.runState = 'idle';
   a.stateReason = '';
   a.stateSeq = 0;
+  a.reviewKind = '';
+  a.reviewTargetSeq = 0;
+  a.pendingFocusReview = false;
+  a.autoFocusedReviewKey = '';
   a.items = [];
   a.hasMore = false;
   a.windowMode = 'tail';
@@ -1175,6 +1184,10 @@ function openPureTerminal(pid, tabHint = null) {
   a.runState = (tab && tab.run_state) || 'idle';
   a.stateReason = (tab && tab.state_reason) || '';
   a.stateSeq = Number((tab && tab.state_seq) || 0);
+  a.reviewKind = (tab && tab.review_kind) || '';
+  a.reviewTargetSeq = Number((tab && tab.review_target_seq) || 0);
+  a.pendingFocusReview = false;
+  a.autoFocusedReviewKey = '';
   a.items = [];
   a.hasMore = false;
   a.windowMode = 'tail';
@@ -1484,7 +1497,11 @@ function triggerQuickPalette() {
       },
       openTab: t => {
         if (!t.has_agy) openPureTerminal(t.wt_pid, t);
-        else openConversation({ conversationId: t.conversation_id || '', pid: t.wt_pid || 0 });
+        else openConversation({
+          conversationId: t.conversation_id || '',
+          pid: t.wt_pid || 0,
+          focusReview: t.run_state === 'needs_review'
+        });
       },
       openHistory: c => openConversation({ conversationId: c.conversation_id, pid: 0 })
     }
@@ -2522,6 +2539,11 @@ function renderChatHeader() {
       fedTurnBanner.classList.add('hidden');
       fedTurnBanner.innerHTML = '';
     }
+    if (chatReviewBanner) {
+      chatReviewBanner.classList.add('hidden');
+      chatReviewBanner.innerHTML = '';
+      chatReviewBanner.dataset.reviewKind = '';
+    }
     btnChatTaskBadge.classList.add('hidden');
     btnChatTaskBadge.innerHTML = '';
     btnChatTaskBadge.title = '点击查看当前会话活跃后台任务';
@@ -2579,6 +2601,11 @@ function renderChatHeader() {
     if (fedTurnBanner) {
       fedTurnBanner.classList.add('hidden');
       fedTurnBanner.innerHTML = '';
+    }
+    if (chatReviewBanner) {
+      chatReviewBanner.classList.add('hidden');
+      chatReviewBanner.innerHTML = '';
+      chatReviewBanner.dataset.reviewKind = '';
     }
     btnChatTaskBadge.classList.add('hidden');
     btnChatTaskBadge.innerHTML = '';
@@ -2645,9 +2672,16 @@ function renderChatHeader() {
     const effReason = (suppressTimerReason || suppressTaskReason) ? '' : reason;
     const stateText = effReason ? (badge.label + ' · ' + effReason) : badge.label;
     canDismissActive = a.runState === 'needs_review' && !a.pendingAuthPrompt && !isHardBlockStateReason(reason);
-    statePillHtml = '<span class="status-badge header-state-pill ' + badge.cls + '" title="' + escapeHtml(reason ? (badge.label + ' · ' + reason) : badge.label) + '">'
-      + '<span class="badge-dot" aria-hidden="true"></span>'
-      + '<span>' + escapeHtml(stateText) + '</span></span>';
+    const pillTitle = reason ? (badge.label + ' · ' + reason) : badge.label;
+    if (a.runState === 'needs_review') {
+      statePillHtml = '<button type="button" class="status-badge header-state-pill needs_review is-clickable" data-act="focus-review" title="' + escapeHtml(pillTitle + ' · 点击定位待处理项') + '">'
+        + '<span class="badge-dot" aria-hidden="true"></span>'
+        + '<span>' + escapeHtml(stateText) + '</span></button>';
+    } else {
+      statePillHtml = '<span class="status-badge header-state-pill ' + badge.cls + '" title="' + escapeHtml(pillTitle) + '">'
+        + '<span class="badge-dot" aria-hidden="true"></span>'
+        + '<span>' + escapeHtml(stateText) + '</span></span>';
+    }
   }
   if (a.runningSubagentsCount > 0) {
     const sTxt = a.runningSubagentsCount + ' 个子Agent';
@@ -2687,8 +2721,10 @@ function renderChatHeader() {
       chatCtxBadgeEl.textContent = '';
     }
   }
+  const reviewBannerModel = renderReviewBanner();
   if (btnChatDismissState) {
-    btnChatDismissState.classList.toggle('hidden', !canDismissActive);
+    const bannerHasDismiss = Boolean(reviewBannerModel && reviewBannerModel.showDismiss);
+    btnChatDismissState.classList.toggle('hidden', !canDismissActive || bannerHasDismiss);
   }
 
   if (chatSubtitleEl) {
@@ -3091,6 +3127,12 @@ function flushScheduledFrameRender() {
   }
   renderPendingCards();
   renderFooterMode();
+  if (store.active.pendingFocusReview && store.active.initialized) {
+    store.active.pendingFocusReview = false;
+    if (!store.ui.inChatSearchOpen && !(store.active.highlightSeq > 0) && !store.active.pendingSearchQuery) {
+      focusPendingReviewTarget(false);
+    }
+  }
 }
 
 function scheduleFrameRender(gen, { scrollToSeq = 0, immediate = false } = {}) {
@@ -3135,6 +3177,7 @@ function renderPendingCards() {
       questionSlot.innerHTML = '';
       questionSlot.dataset.renderedId = '';
     }
+    renderReviewBanner();
     return;
   }
   if (authExpireTimer) {
@@ -3171,6 +3214,7 @@ function renderPendingCards() {
     questionSlot.innerHTML = qHtml;
     questionSlot.dataset.renderedId = curQSig;
   }
+  renderReviewBanner();
 }
 
 function rerenderQuestionCardForce() {
@@ -4048,6 +4092,173 @@ async function jumpToQuotedSeq(seq) {
   return jumpToMessageSeq(seq);
 }
 
+function computeActiveReviewBannerState() {
+  const a = store.active;
+  const inRoundtable = Boolean(store.activeRoundtable && store.activeRoundtable.roundtable_id);
+  const hasSession = Boolean(a.conversationId || a.boundPid > 0);
+  if (inRoundtable || !hasSession) {
+    return { canDismissActive: false, model: null };
+  }
+  const isSide = Boolean(a.rootConversationId);
+  const wsDisconnected = a.wsStatus === 'closed' || a.wsStatus === 'error';
+  const isOnline = a.boundPid > 0;
+  const reason = String(a.stateReason || '').trim();
+  const hasLiveAuth = Boolean(a.pendingAuthPrompt && a.pendingAuthPrompt.prompt_id && !isAuthPromptExpired(a.pendingAuthPrompt));
+  const hasRawQuestion = Boolean(a.pendingQuestion && Array.isArray(a.pendingQuestion.questions) && a.pendingQuestion.questions.length > 0);
+  const hasLiveQuestion = Boolean(hasRawQuestion && isOnline && !isSide);
+  const canDismissActive = !wsDisconnected && !isSide && isOnline
+    && a.runState === 'needs_review'
+    && !hasLiveAuth
+    && !isHardBlockStateReason(reason);
+  const model = getReviewBannerModel({
+    runState: a.runState,
+    reviewKind: a.reviewKind,
+    stateReason: reason,
+    hasPendingAuth: Boolean(hasLiveAuth || a.hasPendingAuth),
+    hasPendingQuestion: hasRawQuestion,
+    hasVisibleAuthCard: Boolean(hasLiveAuth && !isSide),
+    hasVisibleQuestionCard: hasLiveQuestion,
+    isSide,
+    isOnline,
+    isAStudio: isActiveAStudioSession(),
+    canDismiss: canDismissActive,
+    wsDisconnected
+  });
+  return { canDismissActive, model };
+}
+
+function renderReviewBanner() {
+  if (!chatReviewBanner) return null;
+  const { canDismissActive, model } = computeActiveReviewBannerState();
+  const html = renderChatReviewBannerHtml(model);
+  if (!html) {
+    chatReviewBanner.classList.add('hidden');
+    chatReviewBanner.innerHTML = '';
+    chatReviewBanner.dataset.reviewKind = '';
+  } else {
+    chatReviewBanner.classList.remove('hidden');
+    chatReviewBanner.dataset.reviewKind = model.kind || '';
+    if (chatReviewBanner.innerHTML !== html) {
+      chatReviewBanner.innerHTML = html;
+    }
+  }
+  if (btnChatDismissState) {
+    const bannerHasDismiss = Boolean(model && model.showDismiss);
+    btnChatDismissState.classList.toggle('hidden', !canDismissActive || bannerHasDismiss);
+  }
+  return model;
+}
+
+function pulseReviewElement(el) {
+  if (!el || !el.classList) return;
+  el.classList.remove('is-review-pulse');
+  void el.offsetWidth;
+  el.classList.add('is-review-pulse');
+  setTimeout(() => {
+    if (el && el.classList) el.classList.remove('is-review-pulse');
+  }, 1500);
+}
+
+function isMessageElementVisibleInViewport(el) {
+  if (!el || !chatMessages) return false;
+  const cRect = chatMessages.getBoundingClientRect();
+  const eRect = el.getBoundingClientRect();
+  if (cRect.height <= 0 || eRect.height <= 0) return false;
+  return eRect.top >= cRect.top - 4 && eRect.bottom <= cRect.bottom + 4;
+}
+
+function locateReviewMessageSeq(targetSeq, userInitiated, bannerInnerEl) {
+  const seq = Math.trunc(Number(targetSeq || 0));
+  if (seq > 0) {
+    const existingEl = chatMessages
+      ? (chatMessages.querySelector('.tool-entry[data-seq="' + seq + '"]')
+        || chatMessages.querySelector('.msg-row[data-seq="' + seq + '"]'))
+      : null;
+    if (existingEl && isMessageElementVisibleInViewport(existingEl)) {
+      pulseReviewElement(existingEl);
+      return;
+    }
+    jumpToMessageSeq(seq);
+    return;
+  }
+  if (bannerInnerEl) {
+    pulseReviewElement(bannerInnerEl);
+  }
+  if (userInitiated) {
+    showToast('请查看上方待处理引导条或最新回复');
+  }
+}
+
+function focusPendingReviewTarget(userInitiated = false) {
+  const a = store.active;
+  if (store.activeRoundtable && store.activeRoundtable.roundtable_id) return;
+  if (a.rootConversationId) return;
+  if (a.wsStatus === 'closed' || a.wsStatus === 'error') return;
+  if (a.runState !== 'needs_review') return;
+  if (!userInitiated && (a.highlightSeq > 0 || a.pendingSearchQuery || store.ui.inChatSearchOpen)) {
+    return;
+  }
+  const hasLiveAuth = Boolean(a.pendingAuthPrompt && a.pendingAuthPrompt.prompt_id && !isAuthPromptExpired(a.pendingAuthPrompt));
+  const hasRawQuestion = Boolean(a.pendingQuestion && Array.isArray(a.pendingQuestion.questions) && a.pendingQuestion.questions.length > 0);
+  const kind = deriveReviewKind(a.runState, a.reviewKind, a.stateReason, Boolean(hasLiveAuth || a.hasPendingAuth), hasRawQuestion);
+  if (!kind) return;
+
+  const reviewKey = (a.conversationId || ('pid:' + a.boundPid))
+    + '|' + Number(a.stateSeq || 0)
+    + '|' + kind
+    + '|' + Number(a.reviewTargetSeq || 0);
+  if (!userInitiated && a.autoFocusedReviewKey === reviewKey) return;
+  a.autoFocusedReviewKey = reviewKey;
+
+  const authCardEl = authPromptSlot ? authPromptSlot.querySelector('.pending-card') : null;
+  const qCardEl = questionSlot ? questionSlot.querySelector('.pending-card') : null;
+  const bannerInnerEl = (chatReviewBanner && !chatReviewBanner.classList.contains('hidden'))
+    ? (chatReviewBanner.querySelector('.chat-review-banner-inner') || chatReviewBanner)
+    : null;
+
+  if (kind === 'auth_prompt') {
+    if (authCardEl) {
+      authCardEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      pulseReviewElement(authCardEl);
+    } else if (bannerInnerEl) {
+      pulseReviewElement(bannerInnerEl);
+    } else if (userInitiated) {
+      showToast('终端正在等待身份或目录确认');
+    }
+    return;
+  }
+
+  if (kind === 'question') {
+    if (qCardEl) {
+      qCardEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      pulseReviewElement(qCardEl);
+      return;
+    }
+    const targetSeq = resolveReviewTargetSeq(a.items, kind, a.reviewTargetSeq);
+    locateReviewMessageSeq(targetSeq, userInitiated, bannerInnerEl);
+    return;
+  }
+
+  if (kind === 'permission_hook') {
+    if (bannerInnerEl) {
+      pulseReviewElement(bannerInnerEl);
+    }
+    if (userInitiated) {
+      if (a.boundPid > 0 && !isActiveAStudioSession()) {
+        showToast('终端正在等待权限审批，请点击「打开终端」处理');
+      } else {
+        showToast('当前会话正在等待权限审批');
+      }
+    }
+    return;
+  }
+
+  if (kind === 'plan_review' || kind === 'decision_text') {
+    const targetSeq = resolveReviewTargetSeq(a.items, kind, a.reviewTargetSeq);
+    locateReviewMessageSeq(targetSeq, userInitiated, bannerInnerEl);
+  }
+}
+
 function renderQueueTray() {
   const html = renderQueueTrayHtml(store);
   if (!html) {
@@ -4447,10 +4658,20 @@ const chatSocket = new ChatSocket({
             const nextSt = store.active.runState || 'idle';
             const nextRs = store.active.stateReason || '';
             const nextSq = Number(store.active.stateSeq || 0);
-            if (t.run_state !== nextSt || (t.state_reason || '') !== nextRs || Number(t.state_seq || 0) !== nextSq) {
+            const nextRk = store.active.reviewKind || '';
+            const nextRts = Number(store.active.reviewTargetSeq || 0);
+            if (
+              t.run_state !== nextSt ||
+              (t.state_reason || '') !== nextRs ||
+              Number(t.state_seq || 0) !== nextSq ||
+              (t.review_kind || '') !== nextRk ||
+              Number(t.review_target_seq || 0) !== nextRts
+            ) {
               t.run_state = nextSt;
               t.state_reason = nextRs;
               t.state_seq = nextSq;
+              t.review_kind = nextRk;
+              t.review_target_seq = nextRts;
               tabUpdated = true;
             }
           }
@@ -4683,6 +4904,7 @@ async function openConversation({
   pid = 0,
   includeSeq = 0,
   searchQuery = '',
+  focusReview = false,
   rootConversationId = '',
   rootBoundPid = 0,
   sideLabel = ''
@@ -4751,6 +4973,8 @@ async function openConversation({
   if (a.reconciledUserSeqs instanceof Set) a.reconciledUserSeqs.clear();
   a.highlightSeq = Number(includeSeq || 0);
   a.pendingSearchQuery = (searchQuery && Number(includeSeq || 0) > 0) ? String(searchQuery).trim() : '';
+  a.pendingFocusReview = Boolean(focusReview && !isSide && !(Number(includeSeq || 0) > 0) && !String(searchQuery || '').trim());
+  a.autoFocusedReviewKey = '';
   a.wsStatus = 'connecting';
   followBottom = !includeSeq;
 
@@ -4772,6 +4996,8 @@ async function openConversation({
     a.hasPendingAuth = false;
     a.stateReason = '';
     a.stateSeq = 0;
+    a.reviewKind = '';
+    a.reviewTargetSeq = 0;
     a.role = null;
     a.alias = '';
   } else {
@@ -4788,6 +5014,8 @@ async function openConversation({
       a.hasPendingAuth = Boolean(tab.has_pending_auth);
       a.stateReason = tab.state_reason || '';
       a.stateSeq = Number(tab.state_seq || 0);
+      a.reviewKind = tab.review_kind || '';
+      a.reviewTargetSeq = Number(tab.review_target_seq || 0);
       a.role = tab.role || (hist && hist.role) || null;
       a.alias = String(tab.alias || (hist && hist.alias) || '').trim();
       if (!a.conversationId && tab.conversation_id) a.conversationId = tab.conversation_id;
@@ -4803,6 +5031,8 @@ async function openConversation({
       a.hasPendingAuth = false;
       a.stateReason = hist.state_reason || '';
       a.stateSeq = Number(hist.state_seq || 0);
+      a.reviewKind = hist.review_kind || '';
+      a.reviewTargetSeq = Number(hist.review_target_seq || 0);
       a.role = hist.role || null;
       a.alias = String(hist.alias || '').trim();
       if (!a.boundPid && hist.bound_pid) a.boundPid = hist.bound_pid;
@@ -4817,6 +5047,8 @@ async function openConversation({
       a.hasPendingAuth = false;
       a.stateReason = '';
       a.stateSeq = 0;
+      a.reviewKind = '';
+      a.reviewTargetSeq = 0;
       a.role = null;
       a.alias = '';
     }
@@ -4838,6 +5070,8 @@ async function openConversation({
       a.runState = cachedSnap.runState;
       a.mainRunState = cachedSnap.mainRunState || cachedSnap.runState;
       a.stateReason = cachedSnap.stateReason || '';
+      a.reviewKind = cachedSnap.reviewKind || '';
+      a.reviewTargetSeq = Number(cachedSnap.reviewTargetSeq || 0);
     }
     a.initialized = true;
     followBottom = !!cachedSnap.atBottom;
@@ -11720,10 +11954,14 @@ async function handleDismissState({ conversationId = '', wtPid = 0, seq = 0, tri
     const nextState = (res && res.run_state) || 'idle';
     const nextReason = (res && res.state_reason) || '';
     const nextSeq = Number((res && res.state_seq) || seq || 0);
+    const nextReviewKind = nextState === 'needs_review' ? String((res && res.review_kind) || '').trim() : '';
+    const nextReviewTargetSeq = nextState === 'needs_review' ? Math.max(0, Math.trunc(Number((res && res.review_target_seq) || 0))) : 0;
     const a = store.active;
     if ((conversationId && a.conversationId === conversationId) || (wtPid > 0 && a.boundPid === wtPid)) {
       a.runState = nextState;
       a.stateReason = nextReason;
+      a.reviewKind = nextReviewKind;
+      a.reviewTargetSeq = nextReviewTargetSeq;
       if (nextSeq > 0) a.stateSeq = nextSeq;
       renderChatHeader();
     }
@@ -11731,6 +11969,8 @@ async function handleDismissState({ conversationId = '', wtPid = 0, seq = 0, tri
       if ((conversationId && t.conversation_id === conversationId) || (wtPid > 0 && Number(t.wt_pid || 0) === wtPid)) {
         t.run_state = nextState;
         t.state_reason = nextReason;
+        t.review_kind = nextReviewKind;
+        t.review_target_seq = nextReviewTargetSeq;
         if (nextSeq > 0) t.state_seq = nextSeq;
         break;
       }
@@ -11765,13 +12005,44 @@ if (hostBlock) {
 }
 
 chatTitleWrap.onclick = e => {
-  if (e.target && e.target.closest && e.target.closest('#btnChatAliasBadge, #btnChatRoleBadge, #btnChatFedBadge, #btnChatTaskBadge, #btnChatTimerBadge, #btnChatTeamBadge, #chatCtxBadge, #btnChatDismissState')) return;
+  const focusReviewBtn = e.target && e.target.closest && e.target.closest('[data-act="focus-review"]');
+  if (focusReviewBtn) {
+    e.stopPropagation();
+    focusPendingReviewTarget(true);
+    return;
+  }
+  if (e.target && e.target.closest && e.target.closest('#btnChatAliasBadge, #btnChatRoleBadge, #btnChatFedBadge, #btnChatTaskBadge, #btnChatTimerBadge, #btnChatTeamBadge, #chatCtxBadge, #btnChatDismissState, [data-act="focus-review"]')) return;
   const a = store.active;
   if (a.rootConversationId || (store.activeRoundtable && store.activeRoundtable.roundtable_id)) return;
   if (a.conversationId || a.boundPid > 0) {
     openTitleModalForTarget({ conversationId: a.conversationId, pid: a.boundPid, focusField: 'title' });
   }
 };
+if (chatReviewBanner) {
+  chatReviewBanner.onclick = e => {
+    const actBtn = e.target && e.target.closest && e.target.closest('[data-review-act]');
+    if (!actBtn) return;
+    const act = actBtn.dataset.reviewAct;
+    const a = store.active;
+    if (act === 'locate') {
+      focusPendingReviewTarget(true);
+    } else if (act === 'terminal') {
+      if (a.boundPid <= 0 || isActiveAStudioSession()) return;
+      if (window.innerWidth < 768) {
+        openTerminalUrl(activeTerminalPid());
+      } else if (!workbenchOpen || workbenchTab !== 'term') {
+        openWorkbench('term');
+      }
+    } else if (act === 'dismiss') {
+      handleDismissState({
+        conversationId: a.conversationId,
+        wtPid: a.boundPid,
+        seq: a.stateSeq || (a.items.length ? a.items[a.items.length - 1].seq : 0),
+        triggerBtn: actBtn
+      });
+    }
+  };
+}
 chatTitleWrap.onkeydown = e => {
   if (e.isComposing || e.keyCode === 229) return;
   if (e.key !== 'Enter' && e.key !== ' ') return;
@@ -12680,7 +12951,8 @@ sidebarList.onclick = async e => {
     return;
   }
   const searchQuery = (store.globalSearch.query || '').trim();
-  openConversation({ conversationId: cid, pid, includeSeq, searchQuery });
+  const focusReview = card.dataset.runState === 'needs_review' && !(includeSeq > 0) && !searchQuery;
+  openConversation({ conversationId: cid, pid, includeSeq, searchQuery, focusReview });
 };
 
 sidebarList.addEventListener('keydown', e => {
@@ -12698,7 +12970,8 @@ sidebarList.addEventListener('keydown', e => {
     return;
   }
   const searchQuery = (store.globalSearch.query || '').trim();
-  openConversation({ conversationId: cid, pid, includeSeq, searchQuery });
+  const focusReview = card.dataset.runState === 'needs_review' && !(includeSeq > 0) && !searchQuery;
+  openConversation({ conversationId: cid, pid, includeSeq, searchQuery, focusReview });
 });
 
 sidebarList.oncontextmenu = e => {
@@ -12752,7 +13025,11 @@ chatMessages.onclick = async e => {
       const firstMatch = (store.tabs || []).find(t => isStatusFilterMatch(t, key));
       if (firstMatch) {
         if (!firstMatch.has_agy && firstMatch.wt_pid > 0) openPureTerminal(firstMatch.wt_pid, firstMatch);
-        else openConversation({ conversationId: firstMatch.conversation_id || '', pid: firstMatch.wt_pid || 0 });
+        else openConversation({
+          conversationId: firstMatch.conversation_id || '',
+          pid: firstMatch.wt_pid || 0,
+          focusReview: firstMatch.run_state === 'needs_review'
+        });
       }
     }
     return;
@@ -12762,8 +13039,9 @@ chatMessages.onclick = async e => {
     const cid = dashOpenBtn.dataset.dashOpenCid || '';
     const pid = Number(dashOpenBtn.dataset.dashOpenPid || '0');
     const kind = dashOpenBtn.dataset.dashOpenKind || 'agy';
+    const focusReview = dashOpenBtn.dataset.dashOpenState === 'needs_review';
     if (kind === 'other' && pid > 0) openPureTerminal(pid);
-    else openConversation({ conversationId: cid, pid });
+    else openConversation({ conversationId: cid, pid, focusReview });
     return;
   }
   const dashWsBtn = e.target.closest('[data-dash-launch-cwd]');

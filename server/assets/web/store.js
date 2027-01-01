@@ -367,6 +367,8 @@ export function saveChatSnapshotCache(store, active, scrollState = null) {
     runState: active.runState || 'idle',
     mainRunState: active.mainRunState || active.runState || 'idle',
     stateReason: active.stateReason || '',
+    reviewKind: active.reviewKind || '',
+    reviewTargetSeq: Number(active.reviewTargetSeq || 0),
     // When truncated to the trailing 25 items, previous scrollTop belongs to a taller DOM coordinate space;
     // reset to atBottom=true, scrollTop=0 so re-opening never jumps into an arbitrary mid-offset.
     atBottom: sliced ? true : (scrollState ? !!scrollState.atBottom : true),
@@ -587,6 +589,10 @@ export function createInitialStore() {
       hasPendingAuth: false,
       stateReason: '',
       stateSeq: 0,
+      reviewKind: '',
+      reviewTargetSeq: 0,
+      pendingFocusReview: false,
+      autoFocusedReviewKey: '',
       items: [],
       hasMore: false,
       windowMode: 'tail', // 'tail' | 'around_seq'
@@ -765,8 +771,23 @@ export function mergeChatFrame(active, frame) {
   if (frame.run_state !== undefined) {
     active.runState = frame.run_state || 'idle';
     active.stateReason = frame.state_reason || '';
-  } else if (frame.state_reason !== undefined) {
-    active.stateReason = frame.state_reason || '';
+    if (active.runState === 'needs_review') {
+      active.reviewKind = String(frame.review_kind || '').trim();
+      active.reviewTargetSeq = Math.max(0, Math.trunc(Number(frame.review_target_seq || 0)));
+    } else {
+      active.reviewKind = '';
+      active.reviewTargetSeq = 0;
+    }
+  } else {
+    if (frame.state_reason !== undefined) {
+      active.stateReason = frame.state_reason || '';
+    }
+    if (frame.review_kind !== undefined) {
+      active.reviewKind = String(frame.review_kind || '').trim();
+    }
+    if (frame.review_target_seq !== undefined) {
+      active.reviewTargetSeq = Math.max(0, Math.trunc(Number(frame.review_target_seq || 0)));
+    }
   }
   if (frame.main_run_state !== undefined && frame.main_run_state !== '') {
     active.mainRunState = frame.main_run_state;
@@ -789,6 +810,10 @@ export function mergeChatFrame(active, frame) {
     active.hasPendingAuth = false;
     active.stateReason = '';
     active.stateSeq = 0;
+    active.reviewKind = '';
+    active.reviewTargetSeq = 0;
+    active.pendingFocusReview = false;
+    active.autoFocusedReviewKey = '';
   }
   if (frame.total_count !== undefined) active.totalCount = Number(frame.total_count || 0);
   if (Array.isArray(frame.queued_prompts)) active.queuedPrompts = frame.queued_prompts;
@@ -861,7 +886,10 @@ export function mergeChatFrame(active, frame) {
     if (active.reconciledUserSeqs instanceof Set) {
       active.reconciledUserSeqs.clear();
     }
-    if (convSwitched || cleared) active.optimistic = [];
+    if (convSwitched || cleared) {
+      active.optimistic = [];
+      active.autoFocusedReviewKey = '';
+    }
   } else if (frame.type === 'around_seq') {
     // Centered deep-history window around a target seq (>300 messages back)
     active.items = incoming.slice().sort((a, b) => a.seq - b.seq);

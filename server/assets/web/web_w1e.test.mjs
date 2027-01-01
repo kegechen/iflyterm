@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url';
 import {
   createInitialStore,
   mergeChatFrame,
+  saveChatSnapshotCache,
+  getChatSnapshotCache,
   setShowRoleFilterBarPref,
   normalizeUpdateChannel,
   applyHostUpdateChannelFields
@@ -36,8 +38,13 @@ import {
   getAtSuggestStateRank,
   buildMessageNodeSpecs,
   formatTaskElapsed,
-  taskKindBadgeMeta
+  taskKindBadgeMeta,
+  deriveReviewKind,
+  resolveReviewTargetSeq,
+  getReviewBannerModel,
+  renderChatReviewBannerHtml
 } from './components.js';
+import { renderCommandDashboardHtml } from './wave3_panels.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -833,4 +840,266 @@ test('REQ-3e11-568: task badge falls back to rune-truncated description and popo
   assert.ok(appSrc.includes('btnChatTaskBadge.title = taskView.title;'));
   assert.ok(appSrc.includes("btnChatTaskBadge.setAttribute('aria-label', taskView.ariaLabel);"));
   assert.ok(appSrc.includes('const html = buildTasksPopoverHtml(tasks, { cid, pid, nowMs: Date.now() });'));
+});
+
+test('REQ-3e11-571: store parses review_kind & review_target_seq, persists SWR cache, and clears stale values on state/session reset', () => {
+  const store = createInitialStore();
+  const a = store.active;
+  assert.equal(a.reviewKind, '');
+  assert.equal(a.reviewTargetSeq, 0);
+  assert.equal(a.pendingFocusReview, false);
+  assert.equal(a.autoFocusedReviewKey, '');
+
+  // 1. Server sends explicit review_kind & review_target_seq
+  mergeChatFrame(a, {
+    type: 'snapshot',
+    conversation_id: 'conv-rev-1',
+    bound_pid: 4100,
+    run_state: 'needs_review',
+    state_reason: '计划审批',
+    state_seq: 18,
+    review_kind: 'plan_review',
+    review_target_seq: 17,
+    items: [{ seq: 17, role: 'tool', content: 'ExitPlanMode' }]
+  });
+  assert.equal(a.reviewKind, 'plan_review');
+  assert.equal(a.reviewTargetSeq, 17);
+
+  // 2. SWR cache persists & restores reviewKind and reviewTargetSeq
+  assert.equal(saveChatSnapshotCache(store, a, { atBottom: true, scrollTop: 0 }), true);
+  const cached = getChatSnapshotCache(store, 'conv-rev-1');
+  assert.ok(cached);
+  assert.equal(cached.reviewKind, 'plan_review');
+  assert.equal(cached.reviewTargetSeq, 17);
+
+  // 3. Legacy server frame under needs_review without review_kind clears old cached value so deriveReviewKind degrades cleanly
+  mergeChatFrame(a, {
+    type: 'tail',
+    conversation_id: 'conv-rev-1',
+    bound_pid: 4100,
+    run_state: 'needs_review',
+    state_reason: '方案拍板',
+    items: [{ seq: 18, role: 'assistant', content: '方案 A 还是方案 B？' }]
+  });
+  assert.equal(a.reviewKind, '');
+  assert.equal(a.reviewTargetSeq, 0);
+
+  // 4. Transitioning away from needs_review clears review metadata
+  mergeChatFrame(a, {
+    type: 'tail',
+    conversation_id: 'conv-rev-1',
+    bound_pid: 4100,
+    run_state: 'needs_review',
+    review_kind: 'decision_text',
+    review_target_seq: 18,
+    items: []
+  });
+  assert.equal(a.reviewKind, 'decision_text');
+  assert.equal(a.reviewTargetSeq, 18);
+
+  mergeChatFrame(a, {
+    type: 'tail',
+    conversation_id: 'conv-rev-1',
+    bound_pid: 4100,
+    run_state: 'idle',
+    items: []
+  });
+  assert.equal(a.reviewKind, '');
+  assert.equal(a.reviewTargetSeq, 0);
+
+  // 5. /clear resets review & auto-focus tracking
+  a.reviewKind = 'permission_hook';
+  a.reviewTargetSeq = 9;
+  a.pendingFocusReview = true;
+  a.autoFocusedReviewKey = 'conv-rev-1|18|permission_hook|0';
+  mergeChatFrame(a, {
+    type: 'snapshot',
+    conversation_id: '',
+    bound_pid: 4100,
+    run_state: 'idle',
+    items: []
+  });
+  assert.equal(a.reviewKind, '');
+  assert.equal(a.reviewTargetSeq, 0);
+  assert.equal(a.pendingFocusReview, false);
+  assert.equal(a.autoFocusedReviewKey, '');
+});
+
+test('REQ-3e11-571: deriveReviewKind & resolveReviewTargetSeq support explicit 5 kinds and legacy server fallback', () => {
+  // Non needs_review always returns ''
+  assert.equal(deriveReviewKind('idle', 'plan_review', '计划审批', true, true), '');
+  assert.equal(deriveReviewKind('running', 'question', '方案拍板', false, true), '');
+
+  // Explicit 5 server review_kind values take precedence
+  for (const kind of ['auth_prompt', 'permission_hook', 'question', 'plan_review', 'decision_text']) {
+    assert.equal(deriveReviewKind('needs_review', kind, '无关原因', false, false), kind);
+  }
+
+  // Legacy server fallback (empty or unknown review_kind)
+  assert.equal(deriveReviewKind('needs_review', '', '', true, false), 'auth_prompt');
+  assert.equal(deriveReviewKind('needs_review', '', '', false, true), 'question');
+  assert.equal(deriveReviewKind('needs_review', '', '计划审批', false, false), 'plan_review');
+  assert.equal(deriveReviewKind('needs_review', '', '方案拍板', false, false), 'decision_text');
+  for (const hardReason of ['目录信任', '凭据验证', 'OAuth 授权', '认证确认']) {
+    assert.equal(deriveReviewKind('needs_review', '', hardReason, false, false), 'auth_prompt');
+  }
+  assert.equal(deriveReviewKind('needs_review', 'unknown_future_kind', '权限审批', false, false), 'permission_hook');
+  assert.equal(deriveReviewKind('needs_review', '', '', false, false), 'permission_hook');
+
+  // Target seq resolution
+  const items = [
+    { seq: 1, role: 'user', content: 'hi' },
+    { seq: 2, role: 'tool', content: 'ExitPlanMode' },
+    { seq: 3, role: 'assistant', content: '请拍板方案 A 还是方案 B？' },
+    { seq: 4, role: 'user', content: 'follow-up' }
+  ];
+  assert.equal(resolveReviewTargetSeq(items, 'plan_review', 12), 12);
+  assert.equal(resolveReviewTargetSeq(items, 'plan_review', 0), 2);
+  assert.equal(resolveReviewTargetSeq(items, 'question', 0), 2);
+  assert.equal(resolveReviewTargetSeq(items, 'decision_text', 0), 3);
+  assert.equal(resolveReviewTargetSeq(items, 'auth_prompt', 0), 0);
+  assert.equal(resolveReviewTargetSeq(items, 'permission_hook', 0), 0);
+  // Fallback to last non-user when preferred role is absent
+  const noToolItems = [
+    { seq: 5, role: 'assistant', content: 'summary' },
+    { seq: 6, role: 'user', content: 'ok' }
+  ];
+  assert.equal(resolveReviewTargetSeq(noToolItems, 'plan_review', 0), 5);
+});
+
+test('REQ-3e11-571: #chatReviewBanner model, button gating, dismiss dedup, XSS/copywriting/emoji hygiene', () => {
+  // Hidden when side session, ws disconnected, non needs_review, or matching bottom card visible
+  assert.equal(getReviewBannerModel({ runState: 'idle', reviewKind: 'decision_text' }), null);
+  assert.equal(getReviewBannerModel({ runState: 'needs_review', reviewKind: 'decision_text', isSide: true }), null);
+  assert.equal(getReviewBannerModel({ runState: 'needs_review', reviewKind: 'decision_text', wsDisconnected: true }), null);
+  assert.equal(getReviewBannerModel({ runState: 'needs_review', reviewKind: 'auth_prompt', hasVisibleAuthCard: true, isOnline: true }), null);
+  assert.equal(getReviewBannerModel({ runState: 'needs_review', reviewKind: 'question', hasVisibleQuestionCard: true, isOnline: true }), null);
+
+  // 1. auth_prompt without bottom card
+  const mAuth = getReviewBannerModel({ runState: 'needs_review', reviewKind: 'auth_prompt', isOnline: true, isAStudio: false, canDismiss: false });
+  assert.equal(mAuth.text, '终端正在等待身份/目录确认');
+  assert.equal(mAuth.showLocate, false);
+  assert.equal(mAuth.showTerminal, true);
+  assert.equal(mAuth.showDismiss, false);
+
+  // AStudio hides [打开终端]
+  const mAuthAStudio = getReviewBannerModel({ runState: 'needs_review', reviewKind: 'auth_prompt', isOnline: true, isAStudio: true });
+  assert.equal(mAuthAStudio.showTerminal, false);
+
+  // 2. question without bottom card
+  const mQ = getReviewBannerModel({ runState: 'needs_review', reviewKind: 'question', isOnline: true, canDismiss: true });
+  assert.equal(mQ.text, '有待选择的问题');
+  assert.equal(mQ.showLocate, true);
+  assert.equal(mQ.showTerminal, false);
+  assert.equal(mQ.showDismiss, false);
+
+  // 3. permission_hook
+  const mPerm = getReviewBannerModel({ runState: 'needs_review', reviewKind: 'permission_hook', isOnline: true, isAStudio: false, canDismiss: true });
+  assert.equal(mPerm.text, '终端正在等待权限审批（请在终端确认）');
+  assert.equal(mPerm.showLocate, false);
+  assert.equal(mPerm.showTerminal, true);
+  assert.equal(mPerm.showDismiss, true);
+  assert.equal(mPerm.dismissLabel, '标为空闲');
+
+  // 4. plan_review (online vs history read-only)
+  const mPlan = getReviewBannerModel({ runState: 'needs_review', reviewKind: 'plan_review', isOnline: true, isAStudio: false, canDismiss: true });
+  assert.equal(mPlan.text, '等待计划审批');
+  assert.equal(mPlan.showLocate, true);
+  assert.equal(mPlan.showTerminal, true);
+  assert.equal(mPlan.showDismiss, true);
+  assert.equal(mPlan.dismissLabel, '标为空闲');
+
+  const mPlanHist = getReviewBannerModel({ runState: 'needs_review', reviewKind: 'plan_review', isOnline: false, canDismiss: false });
+  assert.equal(mPlanHist.showLocate, true);
+  assert.equal(mPlanHist.showTerminal, false);
+  assert.equal(mPlanHist.showDismiss, false);
+
+  // 5. decision_text
+  const mDec = getReviewBannerModel({ runState: 'needs_review', reviewKind: 'decision_text', isOnline: true, canDismiss: true });
+  assert.equal(mDec.text, '系统识别到回复可能需你决策');
+  assert.equal(mDec.showLocate, true);
+  assert.equal(mDec.showTerminal, false);
+  assert.equal(mDec.showDismiss, true);
+  assert.equal(mDec.dismissLabel, '无需确认');
+
+  // Render HTML checks: buttons, monochrome SVG, zero bare emoji, zero forbidden words
+  const emojiRe = /[\u{1F300}-\u{1FAFF}\u2600-\u27BF]/u;
+  for (const m of [mAuth, mQ, mPerm, mPlan, mDec]) {
+    const html = renderChatReviewBannerHtml(m);
+    assert.ok(html.includes('chat-review-banner-inner kind-' + m.kind));
+    assert.ok(html.includes('<svg'));
+    assert.equal(emojiRe.test(html), false, 'review banner must contain zero bare color emojis');
+    assert.equal(html.includes('待确认'), false, 'review banner must not use forbidden 待确认 wording');
+    assert.equal(html.includes('出错'), false, 'review banner must not use forbidden 出错 wording');
+  }
+  const decHtml = renderChatReviewBannerHtml(mDec);
+  assert.ok(decHtml.includes('data-review-act="locate"') && decHtml.includes('定位消息'));
+  assert.ok(decHtml.includes('data-review-act="dismiss"') && decHtml.includes('无需确认'));
+  assert.equal(decHtml.includes('data-review-act="terminal"'), false);
+
+  const planHtml = renderChatReviewBannerHtml(mPlan);
+  assert.ok(planHtml.includes('data-review-act="locate"'));
+  assert.ok(planHtml.includes('data-review-act="terminal"') && planHtml.includes('打开终端'));
+  assert.ok(planHtml.includes('data-review-act="dismiss"') && planHtml.includes('标为空闲'));
+});
+
+test('REQ-3e11-571: WS disconnect isolation, focus-review button + chatTitleWrap exclusion, dashboard state attr, and copywriting redline', () => {
+  const appSrc = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  const htmlSrc = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  const cssSrc = fs.readFileSync(path.join(__dirname, 'styles.css'), 'utf8');
+
+  // 1. Copywriting redline across entire app.js (including comments)
+  assert.equal(appSrc.includes('待确认'), false, 'app.js must NEVER contain 待确认 (even in comments)');
+  assert.equal(appSrc.includes('出错'), false, 'app.js must NEVER contain 出错 (even in comments)');
+
+  // 2. WS disconnected state stays non-clickable <span> (no data-act="focus-review")
+  assert.ok(
+    appSrc.includes(`<span class="status-badge header-state-pill needs_review"><span class="badge-dot" aria-hidden="true"></span><span>连接重连中</span></span>`),
+    'WS disconnect state must remain non-clickable <span> without focus-review'
+  );
+  // Real needs_review renders clickable button with data-act="focus-review"
+  assert.ok(
+    appSrc.includes('<button type="button" class="status-badge header-state-pill needs_review is-clickable" data-act="focus-review"'),
+    'real needs_review must render clickable focus-review button'
+  );
+
+  // 3. chatTitleWrap.onclick excludes [data-act="focus-review"] and calls stopPropagation + focusPendingReviewTarget(true)
+  const titleWrapIdx = appSrc.indexOf('chatTitleWrap.onclick = e =>');
+  const titleWrapSlice = appSrc.slice(titleWrapIdx, titleWrapIdx + 650);
+  assert.ok(titleWrapSlice.includes('[data-act="focus-review"]'), 'chatTitleWrap must whitelist [data-act="focus-review"]');
+  assert.ok(titleWrapSlice.includes('e.stopPropagation();') && titleWrapSlice.includes('focusPendingReviewTarget(true);'));
+
+  // 4. Header dismiss button deduped when banner shows dismiss
+  assert.ok(
+    appSrc.includes('const bannerHasDismiss = Boolean(model && model.showDismiss);')
+    && appSrc.includes("btnChatDismissState.classList.toggle('hidden', !canDismissActive || bannerHasDismiss);"),
+    'header dismiss button must hide when review banner already renders dismiss action'
+  );
+
+  // 5. index.html mounts #chatReviewBanner between #fedTurnBanner and #chatBody
+  const fedIdx = htmlSrc.indexOf('id="fedTurnBanner"');
+  const revIdx = htmlSrc.indexOf('id="chatReviewBanner"');
+  const bodyIdx = htmlSrc.indexOf('id="chatBody"');
+  assert.ok(fedIdx > 0 && revIdx > fedIdx && bodyIdx > revIdx, '#chatReviewBanner must sit below #fedTurnBanner and above #chatBody');
+
+  // 6. wave3_panels.js Command Dashboard urgent row emits data-dash-open-state for needs_review auto-focus
+  const dashHtml = renderCommandDashboardHtml({
+    host: { name: 'DevPC', connected: true, connState: 'ok' },
+    tabs: [{
+      wt_pid: 2001,
+      conversation_id: 'conv-urgent-1',
+      has_agy: true,
+      run_state: 'needs_review',
+      state_reason: '计划审批',
+      title: '审批会话'
+    }],
+    conversations: [],
+    recentLaunches: []
+  });
+  assert.ok(dashHtml.includes('data-dash-open-state="needs_review"'));
+
+  // 7. styles.css defines review banner tokens, 44px mobile touch target, and pulse animation
+  assert.ok(cssSrc.includes('--review-banner-bg:') && cssSrc.includes('.chat-review-banner-inner'));
+  assert.ok(cssSrc.includes('.is-review-pulse') && cssSrc.includes('@keyframes reviewTargetPulse'));
+  assert.ok(cssSrc.includes('.review-banner-btn') && cssSrc.includes('min-height: 44px;'));
 });
