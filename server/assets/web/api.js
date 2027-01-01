@@ -1326,7 +1326,7 @@ export async function fetchDoctorBundle({ format = 'text', signal } = {}) {
   return text;
 }
 
-// --- Wave 3C: CollabRoundtable v1 Controlled Multi-Model API ---
+// --- Wave 3C: CollabRoundtable v2 Controlled Multi-Model Group Chat API ---
 
 export function createRoundtable(payload = {}) {
   return requestJson('/api/collab/roundtables', {
@@ -1366,6 +1366,36 @@ export function stopRoundtable(roundtableId, { sendCtrlC = false } = {}) {
     method: 'POST',
     body: JSON.stringify({ send_ctrl_c: Boolean(sendCtrlC) })
   });
+}
+
+export function interjectRoundtable(roundtableId, {
+  content = '',
+  targetSeats = [],
+  triggerRound = true,
+  autoConverge = true
+} = {}) {
+  return requestJson('/api/collab/roundtables/' + encodeURIComponent(String(roundtableId || '')) + '/interject', {
+    method: 'POST',
+    body: JSON.stringify({
+      content: String(content || ''),
+      target_seats: Array.isArray(targetSeats) ? targetSeats : [],
+      trigger_round: Boolean(triggerRound),
+      auto_converge: Boolean(autoConverge)
+    }),
+    timeoutMs: 30_000
+  });
+}
+
+export function retryRoundtableSeat(roundtableId, seatId) {
+  return requestJson(
+    '/api/collab/roundtables/' + encodeURIComponent(String(roundtableId || ''))
+    + '/seats/' + encodeURIComponent(String(seatId || '')) + '/retry',
+    {
+      method: 'POST',
+      body: JSON.stringify({}),
+      timeoutMs: 30_000
+    }
+  );
 }
 
 // --- Wave 3D: Cross-Host Federation M3.5 One-Time action_hash Approval API ---

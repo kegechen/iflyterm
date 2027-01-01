@@ -15,6 +15,9 @@ import {
   W3_SVG_ROUNDTABLE_STOP,
   W3_SVG_TABLE_EXPAND,
   W3_SVG_FED_BRIDGE,
+  W3_SVG_ROUNDTABLE_SEND,
+  W3_SVG_ROUNDTABLE_COPY,
+  W3_SVG_ROUNDTABLE_RETRY,
   computeStatusFilterCounts,
   isStatusFilterMatch,
   renderFourStateAttentionBarHtml,
@@ -28,11 +31,25 @@ import {
   renderDoctorModalFooterHtml,
   validateRoundtableDraft,
   extractRoundtableMentionCandidates,
+  extractRoundtableTargetSeats,
+  formatRoundtableElapsed,
+  getRoundtablePhaseMeta,
+  getRoundtableSeatStateMeta,
+  renderRoundtableHeaderPhaseHtml,
   renderRoundtableSeatBarHtml,
   renderRoundtableSpeakingBarHtml,
+  renderRoundtableDockCtrlHtml,
+  renderRoundtableDockNoticeHtml,
+  renderRoundtableDockMentionPickerHtml,
   renderRoundtableMessagesHtml,
   renderRoundtableSummaryCardHtml,
+  getRoundtableInterjectGuard,
+  mapRoundtableInterjectError,
+  deriveRoundtableMessageMeta,
   buildRoundtableAdoptDraft,
+  buildRoundtableSummaryMarkdown,
+  buildRoundtableDivergencePrompt,
+  mergeRoundtableUpdateFrame,
   categorizeToolName,
   buildToolGroupThreeSegmentSummary,
   sortToolsErrorsFirst,
@@ -150,7 +167,8 @@ test('W3-B: Doctor report normalizes fixed 5-check order, filters safe/temp-web 
   assert.equal(mapDoctorError({ status: 404 }).code, 'unsupported');
 });
 
-test('W3-C: Roundtable draft validation enforces 2..5 seats, 1..3 rounds, mention extraction, and XSS-safe multi-voice UI', () => {
+test('W3-C: Roundtable 2.0 draft validation, 5-state phase pills, 7-state avatars, stances, three-segment summary, interject guards, and event_seq dedup', () => {
+  // 1. Draft validation (local defaults auto_advance/auto_converge=true; remote web enforces <=2 seats, <=1 round, auto=false)
   assert.equal(validateRoundtableDraft({ topic: '评审', selectors: ['@A'], maxRounds: 2 }).ok, false);
   assert.equal(validateRoundtableDraft({ topic: '评审', selectors: ['@A', '@B', '@C', '@D', '@E', '@F'], maxRounds: 2 }).ok, false);
   assert.equal(validateRoundtableDraft({ topic: '评审', selectors: ['@A', '@B'], maxRounds: 4 }).ok, false);
@@ -158,13 +176,16 @@ test('W3-C: Roundtable draft validation enforces 2..5 seats, 1..3 rounds, mentio
   assert.equal(okDraft.ok, true);
   assert.deepEqual(okDraft.payload.selectors, ['@架构师', '@安全官']);
   assert.equal(okDraft.payload.max_rounds, 2);
+  assert.equal(okDraft.payload.auto_advance, true);
+  assert.equal(okDraft.payload.auto_converge, true);
 
-  // P0-X1: Remote Web enforces <=2 seats and <=1 round for both temp & trust sessions
   assert.equal(validateRoundtableDraft({ topic: '评审', selectors: ['@A', '@B', '@C'], maxRounds: 1, isRemoteWeb: true }).ok, false);
   assert.equal(validateRoundtableDraft({ topic: '评审', selectors: ['@A', '@B'], maxRounds: 2, isRemoteWeb: true }).ok, false);
   const okRemoteDraft = validateRoundtableDraft({ topic: '评审', selectors: ['@A', '@B'], maxRounds: 1, isRemoteWeb: true });
   assert.equal(okRemoteDraft.ok, true);
   assert.equal(okRemoteDraft.payload.max_rounds, 1);
+  assert.equal(okRemoteDraft.payload.auto_advance, false);
+  assert.equal(okRemoteDraft.payload.auto_converge, false);
 
   const mockStore = {
     tabs: [
@@ -175,64 +196,243 @@ test('W3-C: Roundtable draft validation enforces 2..5 seats, 1..3 rounds, mentio
   const cands = extractRoundtableMentionCandidates('请 @架构师 和 @老A 评审这个并发改动', mockStore);
   assert.equal(cands.length, 2);
 
+  // 2. 5-state phase pills (+ STOPPED / TIMED_OUT + legacy v1 fallback without round_phase)
+  assert.equal(getRoundtablePhaseMeta({ status: 'RUNNING', round_phase: 'initial_opinions', current_round: 1 }).label, '第 1 轮 · 各抒己见');
+  assert.equal(getRoundtablePhaseMeta({ status: 'RUNNING', round_phase: 'cross_debate', current_round: 2 }).label, '第 2 轮 · 互评交锋');
+  assert.equal(getRoundtablePhaseMeta({ status: 'RUNNING', round_phase: 'followup', current_round: 3 }).label, '第 3 轮 · 追问续聊');
+  assert.equal(getRoundtablePhaseMeta({ status: 'CONVERGING' }).label, '正在收敛结论…');
+  assert.equal(getRoundtablePhaseMeta({ status: 'DONE' }).label, '已收敛 · 待你决策');
+  assert.equal(getRoundtablePhaseMeta({ status: 'STOPPED' }).label, '已暂停');
+  assert.equal(getRoundtablePhaseMeta({ status: 'TIMED_OUT' }).label, '部分超时');
+  // Legacy v1 fallback (no round_phase)
+  assert.equal(getRoundtablePhaseMeta({ status: 'RUNNING', current_round: 2 }).tone, 'cross_debate');
+  const headerPhaseHtml = renderRoundtableHeaderPhaseHtml({ roundtable_id: 'rt_p1', status: 'RUNNING', round_phase: 'cross_debate', current_round: 2 });
+  assert.match(headerPhaseHtml, /第 2 轮 · 互评交锋/);
+  assert.match(headerPhaseHtml, /data-rt-act="exit"/);
+
+  // 3. 7-state seat avatar chips
+  const all7Seats = [
+    { seat_id: 's1', alias: '架构师', role_badge: '架构师', color_slot: 'indigo', state: 'replied', provider: 'claude', reply_count: 2 },
+    { seat_id: 's2', alias: '安全官', role_badge: '安全官', color_slot: 'coral', state: 'thinking', host_handle: 'mac-mini', provider: 'codex' },
+    { seat_id: 's3', alias: '后端开发', color_slot: 'emerald', state: 'queued', provider: 'agy' },
+    { seat_id: 's4', alias: '运维专家', color_slot: 'sky', state: 'failed', error_reason: '目标会话忙碌' },
+    { seat_id: 's5', alias: '测试工程师', color_slot: 'amber', state: 'timed_out' },
+    { seat_id: 's6', alias: '产品', color_slot: 'violet', state: 'skipped' },
+    { seat_id: 's7', alias: '前端', color_slot: 'teal', state: 'pending' }
+  ];
+  for (const st of ['replied', 'thinking', 'queued', 'failed', 'timed_out', 'skipped', 'pending']) {
+    assert.equal(getRoundtableSeatStateMeta({ state: st }).state, st);
+  }
+
+  const nowMs = Date.now();
   const rt = {
-    roundtable_id: 'rt_test01',
+    roundtable_id: 'rt_test02',
     topic: '评审 <script>alert(1)</script> 并发锁',
     mode: 'review',
     status: 'RUNNING',
-    current_round: 1,
+    round_phase: 'cross_debate',
+    current_round: 2,
     max_rounds: 2,
-    round_deadline_ms: Date.now() + 95000,
-    seats: [
-      { seat_id: 's1', alias: '架构师', role_badge: '架构师', color_slot: 'indigo', state: 'replied', reply_count: 1 },
-      { seat_id: 's2', alias: '安全官', role_badge: '安全官', color_slot: 'coral', state: 'thinking', host_handle: 'mac-mini' }
-    ],
+    round_deadline_ms: nowMs + 95000,
+    seats: all7Seats,
     messages: [
-      { msg_id: 'm1', round: 1, seat_id: 's1', alias: '架构师', role_badge: '架构师', color_slot: 'indigo', kind: 'opinion', content: '同意两阶段 **action_hash** 防 TOCTOU' },
-      { msg_id: 'm2', round: 1, kind: 'system', content: '@安全官 正在核验中' },
-      { msg_id: 'm3', round: 1, kind: 'summary', content: '后端自动收敛摘要文本' }
+      { msg_id: 'm1', round: 1, seat_id: 's1', alias: '架构师', role_badge: '架构师', color_slot: 'indigo', kind: 'opinion', content: '建议数据库唯一索引加 5 秒 Redis 键防瞬时风暴' },
+      {
+        msg_id: 'm2',
+        round: 2,
+        seat_id: 's2',
+        alias: '安全官',
+        role_badge: '安全官',
+        color_slot: 'coral',
+        kind: 'rebuttal',
+        content: '同意唯一索引兜底',
+        structured_sections: {
+          agrees: ['认同 @架构师 的唯一索引兜底方案'],
+          disagrees: ['反对 @架构师 一期上 Redis，当前 QPS 不高保留意见'],
+          additions: ['入口须先验签再查库']
+        }
+      },
+      { msg_id: 'm3', round: 2, seat_id: 's3', alias: '后端开发', color_slot: 'emerald', kind: 'rebuttal', content: '纯文本降级发言，不含结构化分段' },
+      { msg_id: 'm4', round: 2, kind: 'user_interject', content: '补充背景：<img src=x onerror=alert(1)>优先简单稳定' },
+      { msg_id: 'm5', round: 1, kind: 'summary', content: '第 1 轮历史小结保留在时间线' },
+      { msg_id: 'm6', round: 2, kind: 'summary', content: '当前轮重复摘要文本' },
+      { msg_id: 'm7', round: 2, kind: 'system', content: '@运维专家 第 2 轮投递失败' }
     ],
     summary_card: {
-      consensus: ['一致同意采用 action_hash'],
-      divergences: [{
-        point: '首轮是否放行',
-        positions: [
-          { seat: '@架构师', color_slot: 'indigo', stance: '禁止首轮放行' },
-          { seat: '@安全官', color_slot: 'coral', stance: '需二次确认' }
-        ]
-      }],
-      decisions_needed: ['确认默认 180s 超时'],
-      recommended_next_action: '锁定契约进入研发',
+      consensus: ['数据库唯一索引 + 状态机条件更新'],
+      dissents: [
+        { seat: '@架构师', color_slot: 'indigo', point: '是否一期引入 5 秒 Redis', reason: '担心大促重试风暴' }
+      ],
+      divergences: [
+        {
+          point: '超时阈值设定',
+          positions: [
+            { seat: '@安全官', color_slot: 'coral', stance: '严格 120s' }
+          ]
+        }
+      ],
+      decisions_needed: ['确认是否暂不上 Redis'],
+      recommended_next_action: '先落地 DB 唯一索引并加监控',
       generated_by: 'rule_fallback'
     }
   };
 
-  const seatHtml = renderRoundtableSeatBarHtml(rt);
-  assert.match(seatHtml, /第 1\/2 轮/);
-  assert.match(seatHtml, /暂停全员/);
-  assert.match(seatHtml, /总结共识/);
+  const seatHtml = renderRoundtableSeatBarHtml(rt, nowMs);
+  assert.match(seatHtml, /rt-avatar sm role-color-indigo/);
+  assert.match(seatHtml, /rt-avatar-dot state-queued/);
+  assert.match(seatHtml, /rt-avatar-dot state-thinking/);
+  assert.match(seatHtml, /rt-avatar-dot state-replied/);
+  assert.match(seatHtml, /rt-avatar-dot state-failed/);
+  assert.match(seatHtml, /rt-avatar-dot state-timed_out/);
+  assert.match(seatHtml, /rt-avatar-dot state-skipped/);
+  assert.match(seatHtml, /rt-avatar-dot state-pending/);
   assert.match(seatHtml, /@mac-mini/);
 
-  const speakHtml = renderRoundtableSpeakingBarHtml(rt);
-  assert.match(speakHtml, /@安全官 思考中/);
-  assert.match(speakHtml, /@架构师 已回复/);
+  // 4. Stance badges + structured sections + legacy plain-text degradation + quote bar
+  const m1Meta = deriveRoundtableMessageMeta(rt.messages[0], rt);
+  assert.equal(m1Meta.badges[0].cls, 'opening');
+  const m2Meta = deriveRoundtableMessageMeta(rt.messages[1], rt);
+  assert.equal(m2Meta.hasSections, true);
+  assert.ok(m2Meta.badges.some(b => b.cls === 'agree' && b.label.includes('@架构师')));
+  assert.ok(m2Meta.badges.some(b => b.cls === 'disagree' && b.label.includes('@架构师')));
+  assert.ok(m2Meta.badges.some(b => b.cls === 'reserve'));
+  assert.ok(m2Meta.quote && m2Meta.quote.target === '@架构师');
+  const m3Meta = deriveRoundtableMessageMeta(rt.messages[2], rt);
+  assert.equal(m3Meta.hasSections, false);
+  assert.equal(m3Meta.badges[0].cls, 'supplement');
+  // Explicit stance override
+  const explicitMeta = deriveRoundtableMessageMeta({ kind: 'rebuttal', round: 2, stance: 'agree', reply_to_alias: '架构师', content: '赞同' }, rt);
+  assert.equal(explicitMeta.badges[0].label, '认同 @架构师');
 
-  const msgHtml = renderRoundtableMessagesHtml(rt);
-  assert.ok(!msgHtml.includes('<script>alert(1)'), 'must escape roundtable topic XSS');
-  assert.ok(!msgHtml.includes('>席位<'), 'P0-2: must skip kind=summary when summary_card exists');
-  assert.ok(!msgHtml.includes('后端自动收敛摘要文本'), 'P0-2: duplicate summary message must not render');
-  const msgHtmlNoCard = renderRoundtableMessagesHtml({ ...rt, summary_card: null });
-  assert.match(msgHtmlNoCard, /rt-system-pill">后端自动收敛摘要文本/);
-  assert.match(msgHtml, /role-color-indigo/);
-  assert.match(msgHtml, /规则要点提取/);
-  assert.match(msgHtml, /采纳共识并填入输入框/);
+  // 5. Group chat stream rendering: bubbles, thinking timer, queued, failed retry, user blue bubble, XSS, summary card
+  const sinceMap = new Map([['rt_test02:2:s2', nowMs - 14000]]);
+  assert.equal(formatRoundtableElapsed(nowMs - 14000, nowMs), '00:14');
+  const msgHtml = renderRoundtableMessagesHtml(rt, { nowMs, thinkingSinceBySeat: sinceMap });
+  assert.ok(!msgHtml.includes('<script>alert(1)'), 'must escape topic XSS');
+  assert.ok(!msgHtml.includes('<img src=x'), 'must escape user interject XSS');
+  assert.match(msgHtml, /第 1 轮 · 各抒己见/);
+  assert.match(msgHtml, /第 2 轮 · 互评交锋/);
+  assert.match(msgHtml, /rt-bubble is-user/);
+  assert.match(msgHtml, /rt-bubble is-thinking/);
+  assert.match(msgHtml, /data-rt-think-since=/);
+  assert.match(msgHtml, /00:14/);
+  assert.match(msgHtml, /rt-bubble is-queued/);
+  assert.match(msgHtml, /rt-bubble is-failed/);
+  assert.match(msgHtml, /data-rt-act="retry-seat"/);
+  assert.match(msgHtml, /重试此席/);
+  assert.match(msgHtml, /第 1 轮历史小结保留在时间线/, 'historical round summary must remain visible');
+  assert.ok(!msgHtml.includes('当前轮重复摘要文本'), 'duplicate current-round summary text must be skipped when summary_card exists');
 
-  const sumHtml = renderRoundtableSummaryCardHtml(rt);
-  assert.match(sumHtml, /进入下一轮（第 2 轮）/);
+  // 6. Three-segment summary card (dissents + v1 divergences + actions + markdown export)
+  const doneRt = { ...rt, status: 'DONE', seats: [{ seat_id: 's1', alias: '架构师', state: 'replied' }] };
+  const sumHtml = renderRoundtableSummaryCardHtml(doneRt);
+  assert.match(sumHtml, /1\. 达成共识（统一结论）/);
+  assert.match(sumHtml, /2\. 保留意见与分歧/);
+  assert.match(sumHtml, /3\. 待你决策/);
+  assert.match(sumHtml, /是否一期引入 5 秒 Redis/);
+  assert.match(sumHtml, /超时阈值设定/);
+  assert.match(sumHtml, /就分歧再聊一轮/);
+  assert.match(sumHtml, /采纳共识并执行/);
+  assert.match(sumHtml, /复制结论/);
+  assert.match(sumHtml, /规则要点提取/);
 
-  const adopt = buildRoundtableAdoptDraft(rt);
-  assert.match(adopt, /一致同意采用 action_hash/);
-  assert.match(adopt, /锁定契约进入研发/);
+  const adopt = buildRoundtableAdoptDraft(doneRt);
+  assert.match(adopt, /数据库唯一索引/);
+  assert.match(adopt, /先落地 DB 唯一索引并加监控/);
+  const fullMd = buildRoundtableSummaryMarkdown(doneRt);
+  assert.match(fullMd, /## 1\. 达成共识/);
+  assert.match(fullMd, /## 2\. 保留意见与分歧/);
+  assert.match(fullMd, /## 3\. 待你决策/);
+  const divPrompt = buildRoundtableDivergencePrompt(doneRt);
+  assert.match(divPrompt, /是否一期引入 5 秒 Redis/);
+
+  // 7. Bottom dock + interject guard (RUNNING thinking -> trigger_round=false; DONE -> trigger_round=true; 6 rounds / 4 interjects / Temp Web / CONVERGING)
+  const busyGuard = getRoundtableInterjectGuard(rt, { isRemoteWeb: false });
+  assert.equal(busyGuard.canSend, true);
+  assert.equal(busyGuard.triggerRound, false, 'RUNNING with thinking/queued seats must auto-switch to trigger_round=false to prevent 409');
+  const convGuard = getRoundtableInterjectGuard({ ...rt, status: 'CONVERGING' }, { isRemoteWeb: false });
+  assert.equal(convGuard.canSend, false);
+  const doneGuard = getRoundtableInterjectGuard(doneRt, { isRemoteWeb: false });
+  assert.equal(doneGuard.canSend, true);
+  assert.equal(doneGuard.triggerRound, true);
+  const roundCapGuard = getRoundtableInterjectGuard({ ...doneRt, current_round: 6 }, { isRemoteWeb: false });
+  assert.equal(roundCapGuard.triggerRound, false);
+  assert.equal(roundCapGuard.limitReached, true);
+  const interjectCapGuard = getRoundtableInterjectGuard({ ...doneRt, interject_count: 4 }, { isRemoteWeb: false });
+  assert.equal(interjectCapGuard.triggerRound, false);
+  assert.equal(interjectCapGuard.limitReached, true);
+  const tempWebGuard = getRoundtableInterjectGuard(doneRt, { isRemoteWeb: true });
+  assert.equal(tempWebGuard.triggerRound, false);
+
+  assert.deepEqual(extractRoundtableTargetSeats('请 @架构师 和 @安全官 评估', all7Seats), ['架构师', '安全官']);
+  assert.deepEqual(extractRoundtableTargetSeats('@全员 请看下最新结论', all7Seats), []);
+
+  assert.equal(mapRoundtableInterjectError({ status: 409, data: { code: 'round_in_progress' } }).code, 'round_in_progress');
+  assert.equal(mapRoundtableInterjectError({ status: 409, data: { code: 'already_converging' } }).code, 'already_converging');
+  assert.equal(mapRoundtableInterjectError({ status: 409, data: { code: 'interject_limit_reached' } }).code, 'interject_limit_reached');
+  assert.equal(mapRoundtableInterjectError({ status: 409, data: { code: 'seat_not_retryable' } }).code, 'seat_not_retryable');
+  assert.equal(mapRoundtableInterjectError({ status: 403, data: { code: 'forbidden_in_temp_web' } }).code, 'forbidden_in_temp_web');
+  assert.equal(mapRoundtableInterjectError({ status: 429, data: { code: 'interject_limit_exceeded' } }).code, 'interject_limit_exceeded');
+  assert.equal(mapRoundtableInterjectError({ status: 404 }).code, 'unsupported');
+  // Remote web hides retry-seat button on failed seat bubble
+  const remoteMsgHtml = renderRoundtableMessagesHtml(rt, { nowMs, isRemoteWeb: true });
+  assert.ok(!remoteMsgHtml.includes('data-rt-act="retry-seat"'), 'remote web must hide retry-seat dispatch button');
+
+  const dockHtml = renderRoundtableSpeakingBarHtml(rt, { nowMs, isRemoteWeb: false, draft: 'hello', mentionOpen: true });
+  assert.match(dockHtml, /data-rt-dock-id="rt_test02"/);
+  assert.match(dockHtml, /data-rt-slot="ctrl"/);
+  assert.match(dockHtml, /data-rt-slot="notice"/);
+  assert.match(dockHtml, /data-rt-slot="mention"/);
+  assert.match(dockHtml, /提前总结/);
+  assert.match(dockHtml, /停止/);
+  assert.match(dockHtml, /rt-mention-picker/);
+  assert.match(dockHtml, /@全员/);
+  assert.match(dockHtml, /rtInterjectInput/);
+  assert.match(renderRoundtableDockCtrlHtml(rt, { nowMs }), /提前总结/);
+  assert.match(renderRoundtableDockNoticeHtml(rt, { isRemoteWeb: false }), /自动切换为仅补充发言模式/);
+  assert.equal(renderRoundtableDockMentionPickerHtml(rt, { mentionOpen: false }), '');
+  assert.match(renderRoundtableDockMentionPickerHtml(rt, { mentionOpen: true }), /@全员/);
+
+  // 8. WS roundtable_updated incremental merge + event_seq dedup + gap detection + v1 fallback
+  const baseRt = {
+    roundtable_id: 'rt_seq',
+    status: 'RUNNING',
+    current_round: 1,
+    event_seq: 5,
+    seats: [{ seat_id: 's1', alias: '架构师', state: 'thinking' }],
+    messages: [{ msg_id: 'm1', round: 1, kind: 'opinion', content: 'old' }]
+  };
+  const staleRes = mergeRoundtableUpdateFrame(baseRt, { roundtable_id: 'rt_seq', event_seq: 5, status: 'DONE' }, 5);
+  assert.equal(staleRes.applied, false, 'duplicate or older event_seq must be dropped');
+  const freshRes = mergeRoundtableUpdateFrame(baseRt, {
+    roundtable_id: 'rt_seq',
+    event_seq: 6,
+    status: 'RUNNING',
+    round_phase: 'cross_debate',
+    current_round: 2,
+    seats: [{ seat_id: 's1', alias: '架构师', state: 'replied' }],
+    latest_message: { msg_id: 'm2', round: 2, kind: 'rebuttal', content: 'new' }
+  }, 5);
+  assert.equal(freshRes.applied, true);
+  assert.equal(freshRes.nextEventSeq, 6);
+  assert.equal(freshRes.needsDetailSync, false);
+  assert.equal(freshRes.nextRt.messages.length, 2);
+  assert.equal(freshRes.nextRt.round_phase, 'cross_debate');
+  // Gap in event_seq (5 -> 7) must trigger needsDetailSync even if latest_message is present
+  const gapRes = mergeRoundtableUpdateFrame(baseRt, {
+    roundtable_id: 'rt_seq',
+    event_seq: 7,
+    status: 'RUNNING',
+    seats: [{ seat_id: 's1', alias: '架构师', state: 'replied' }],
+    latest_message: { msg_id: 'm3', round: 2, kind: 'rebuttal', content: 'after gap' }
+  }, 5);
+  assert.equal(gapRes.applied, true);
+  assert.equal(gapRes.nextEventSeq, 7);
+  assert.equal(gapRes.needsDetailSync, true, 'event_seq gap must request detail sync to prevent missed replies');
+  // Legacy v1 frame without event_seq/latest_message still merges status and requests detail sync
+  const legacyRes = mergeRoundtableUpdateFrame(baseRt, { roundtable_id: 'rt_seq', status: 'DONE', current_round: 2 }, 0);
+  assert.equal(legacyRes.applied, true);
+  assert.equal(legacyRes.needsDetailSync, true);
 });
 
 test('W3-D: Tool 3-segment summary, error-first sorting, Thinking peek, Table CSV/MD export, and Fed M3.5 approval card', () => {
@@ -338,7 +538,7 @@ test('W3-D: Tool 3-segment summary, error-first sorting, Thinking peek, Table CS
   assert.match(retainedHtml, /@mac-mini/);
 });
 
-test('Wave 3 Hygiene: all 10 monochrome 24x24 SVGs are valid and touched Web files contain zero bare color emojis', () => {
+test('Wave 3 Hygiene: all monochrome 24x24 SVGs are valid and touched Web files contain zero bare color emojis', () => {
   const icons = [
     W3_SVG_CMD_DASHBOARD,
     W3_SVG_CMD_WORKSPACE,
@@ -349,7 +549,10 @@ test('Wave 3 Hygiene: all 10 monochrome 24x24 SVGs are valid and touched Web fil
     W3_SVG_ROUNDTABLE,
     W3_SVG_ROUNDTABLE_STOP,
     W3_SVG_TABLE_EXPAND,
-    W3_SVG_FED_BRIDGE
+    W3_SVG_FED_BRIDGE,
+    W3_SVG_ROUNDTABLE_SEND,
+    W3_SVG_ROUNDTABLE_COPY,
+    W3_SVG_ROUNDTABLE_RETRY
   ];
   for (const svg of icons) {
     assert.match(svg, /^<svg\b[^>]*viewBox="0 0 24 24"[^>]*aria-hidden="true">/);
@@ -389,4 +592,29 @@ test('P1-W2: entering roundtable clears active highlight on regular session card
   const chatHtml = renderSidebarHtml({ ...baseStore, activeRoundtable: null });
   assert.ok(!/class="rt-sidebar-card selected"/.test(chatHtml), 'roundtable card must not be highlighted after exiting');
   assert.match(chatHtml, /class="conv-card[^"]*selected/, 'regular session card highlight must restore after exiting roundtable');
+});
+
+test('REQ-3e11-582 REWORK guards: IME-safe in-place dock patching, monotonic active snapshot guard, 44px mobile seat chip, and copywriting redline', () => {
+  const appSrc = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  const cssSrc = fs.readFileSync(path.join(__dirname, 'styles.css'), 'utf8');
+
+  // 1. IME-safe in-place dock patching (only mounts skeleton on first mount or roundtable_id switch)
+  assert.match(appSrc, /function patchRoundtableDockInPlace\(/);
+  assert.match(appSrc, /if \(!existingDock \|\| !existingTa \|\| mountedId !== rtId\)/);
+  assert.match(appSrc, /existingDock\.querySelector\('\[data-rt-slot="ctrl"\]'\)/);
+  assert.match(appSrc, /existingDock\.querySelector\('\[data-rt-slot="notice"\]'\)/);
+  assert.match(appSrc, /existingDock\.querySelector\('\[data-rt-slot="mention"\]'\)/);
+  assert.match(appSrc, /if \(e\.isComposing\) return;/);
+
+  // 2. Unified monotonic snapshot guard across all async read/write callbacks
+  assert.match(appSrc, /function applyActiveRoundtableSnapshot\(/);
+  const guardCalls = appSrc.match(/applyActiveRoundtableSnapshot\(/g) || [];
+  assert.ok(guardCalls.length >= 9, 'applyActiveRoundtableSnapshot must guard open/poll/ws and all 5 write callbacks, got ' + guardCalls.length);
+
+  // 3. Mobile 767px touch target includes .rt-seat-chip >= 44px
+  assert.match(cssSrc, /@media \(max-width: 767px\)\s*\{[\s\S]*?\.rt-seat-chip,[\s\S]*?min-height:\s*44px;/);
+
+  // 4. Copywriting redline across entire app.js (including comments)
+  assert.equal(appSrc.includes('待确认'), false, 'app.js must NEVER contain 待确认');
+  assert.equal(appSrc.includes('出错'), false, 'app.js must NEVER contain 出错');
 });

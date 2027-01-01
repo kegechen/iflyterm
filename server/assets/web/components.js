@@ -1338,7 +1338,7 @@ export function renderSidebarHtml(store) {
         const isSel = activeRtId && r.roundtable_id === activeRtId;
         const st = String(r.status || 'RUNNING').toUpperCase();
         const stLabel = st === 'RUNNING' ? ('第 ' + Number(r.current_round || 1) + '/' + Number(r.max_rounds || 2) + ' 轮')
-          : (st === 'CONVERGING' ? '收敛中' : (st === 'DONE' ? '已收敛' : (st === 'STOPPED' ? '已急停' : '已超时')));
+          : (st === 'CONVERGING' ? '收敛中' : (st === 'DONE' ? '已收敛' : (st === 'STOPPED' ? '已暂停' : '部分超时')));
         const stCls = st === 'RUNNING' ? 'running' : (st === 'DONE' ? 'done' : (st === 'STOPPED' ? 'stopped' : 'warn'));
         const seatCnt = Array.isArray(r.seats) ? r.seats.length : 0;
         return '<button type="button" class="rt-sidebar-card' + (isSel ? ' selected' : '')

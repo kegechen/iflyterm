@@ -107,6 +107,7 @@
         </div>
       </div>
       <div class="header-actions">
+        <div class="rt-header-phase-slot hidden" id="rtHeaderPhaseSlot"></div>
         <button type="button" class="mini-btn desktop-only" id="btnQuickPalette" title="快速切换会话与操作 (Ctrl+K)">⌘K</button>
         <button type="button" class="icon-btn" id="btnChatTerminal" title="终端模式（桌面展开右侧分屏终端 Ctrl+J）">
           <svg viewBox="0 0 24 24"><path d="M20 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 14H4V8h16v10zM6.5 17l4-4-4-4 1.4-1.4L13.3 13l-5.4 5.4L6.5 17zm6.5 0h5v-2h-5v2z"/></svg>
@@ -205,8 +206,8 @@
         </div>
       </div>
 
-      <!-- 圆桌底部聚合发言条（仅运行中圆桌会话展示，防流式并发跳屏） -->
-      <div class="roundtable-speaking-bar hidden" id="roundtableSpeakingBar" role="status" aria-live="polite"></div>
+      <!-- 圆桌底部控制条与群聊插话栏（仅活跃圆桌会话展示） -->
+      <div class="roundtable-speaking-bar hidden" id="roundtableSpeakingBar" role="region" aria-label="圆桌议程控制与群聊插话栏"></div>
 
       <!-- 状态 3：在线主会话输入器 -->
       <div class="composer-wrap" id="composerWrap">
