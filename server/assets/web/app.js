@@ -414,6 +414,103 @@ function truncateRunes(str, max) {
   return chars.length > max ? chars.slice(0, max).join('') : chars.join('');
 }
 
+function normalizeTaskInlineText(raw) {
+  return String(raw || '').replace(/\s+/g, ' ').trim();
+}
+
+function truncateTaskBadgeText(raw, maxRunes = 28) {
+  const clean = normalizeTaskInlineText(raw);
+  if (!clean) return '';
+  const chars = Array.from(clean);
+  if (chars.length <= maxRunes) return clean;
+  return chars.slice(0, maxRunes).join('') + '…';
+}
+
+function buildTaskBadgeView(activeTasks, nowMs = Date.now()) {
+  if (!Array.isArray(activeTasks) || activeTasks.length === 0) return null;
+  const primaryTask = activeTasks[0] || {};
+  const tMeta = taskKindBadgeMeta(primaryTask);
+  const elapsedText = formatTaskElapsed(primaryTask.started_at, nowMs);
+  const elapsedAttr = primaryTask.started_at
+    ? (' data-task-started-at="' + escapeHtml(primaryTask.started_at) + '"')
+    : '';
+  const stageClean = normalizeTaskInlineText(primaryTask.stage);
+  const descClean = normalizeTaskInlineText(primaryTask.description);
+  const stageCandidate = (stageClean && stageClean !== tMeta.label) ? stageClean : '';
+  const descCandidate = truncateTaskBadgeText(descClean, 28);
+  const subtext = stageCandidate || ((descCandidate && descCandidate !== tMeta.label) ? descCandidate : '');
+  const stageText = subtext ? (' · ' + subtext) : '';
+  const cntSuffix = activeTasks.length > 1 ? (' ×' + activeTasks.length) : '';
+  const html = '<span aria-hidden="true">' + tMeta.icon + '</span>'
+    + '<span>' + escapeHtml(tMeta.label) + '</span>'
+    + (stageText ? '<span class="task-chip-stage">' + escapeHtml(stageText) + '</span>' : '')
+    + (elapsedText ? ('<span class="task-chip-cd"' + elapsedAttr + '>' + escapeHtml(elapsedText) + '</span>') : '')
+    + (cntSuffix ? '<span>' + escapeHtml(cntSuffix) + '</span>' : '')
+    + '<span aria-hidden="true">▾</span>';
+
+  const titleParts = [];
+  const pushTitle = part => {
+    if (part && !titleParts.includes(part)) titleParts.push(part);
+  };
+  pushTitle(tMeta.label);
+  pushTitle(descClean);
+  pushTitle(stageClean);
+  if (activeTasks.length > 1) pushTitle('共 ' + activeTasks.length + ' 个活跃后台任务');
+  const title = titleParts.length
+    ? (titleParts.join(' · ') + ' · 点击查看详情')
+    : '点击查看当前会话活跃后台任务';
+
+  const ariaParts = [];
+  const pushAria = part => {
+    if (part && !ariaParts.includes(part)) ariaParts.push(part);
+  };
+  pushAria(tMeta.label);
+  pushAria(subtext);
+  if (elapsedText) pushAria('已运行 ' + elapsedText);
+  if (activeTasks.length > 1) pushAria('共 ' + activeTasks.length + ' 个活跃任务');
+  const ariaLabel = ariaParts.join('，') || '当前会话活跃后台任务';
+
+  return { html, title, ariaLabel, subtext };
+}
+
+function buildTasksPopoverHtml(tasks, { cid = '', pid = 0, nowMs = Date.now() } = {}) {
+  if (!Array.isArray(tasks) || tasks.length === 0) return '';
+  let html = '<div class="popover-label">活跃后台任务 (' + tasks.length + ')</div>'
+    + '<div class="timer-pop-list">';
+  for (const t of tasks) {
+    if (!t) continue;
+    const meta = taskKindBadgeMeta(t);
+    const elapsed = formatTaskElapsed(t.started_at, nowMs);
+    const elapsedAttr = t.started_at
+      ? (' data-task-started-at="' + escapeHtml(t.started_at) + '" data-task-prefix="已运行 "')
+      : '';
+    const startedClock = t.started_at ? formatShortClock(t.started_at) : '';
+    const metaParts = [
+      t.task_id || '',
+      startedClock ? ('启动于 ' + startedClock) : '',
+      t.log_bytes > 0 ? ('日志 ' + formatFileSize(t.log_bytes)) : ''
+    ].filter(Boolean);
+    const descText = normalizeTaskInlineText(t.description) || normalizeTaskInlineText(t.task_id) || '后台任务';
+    const stageText = normalizeTaskInlineText(t.stage);
+    const showStage = Boolean(stageText && stageText !== descText);
+    html += '<div class="timer-pop-item">'
+      + '<div class="timer-pop-head">'
+      + '<span class="task-pop-badge">' + meta.icon + ' ' + escapeHtml(meta.label) + '</span>'
+      + (elapsed ? ('<span class="task-pop-cd"' + elapsedAttr + '>' + escapeHtml('已运行 ' + elapsed) + '</span>') : '')
+      + '</div>'
+      + '<div class="timer-pop-desc">' + escapeHtml(descText) + '</div>'
+      + (showStage ? '<div class="task-pop-stage">' + escapeHtml(stageText) + '</div>' : '')
+      + (metaParts.length ? '<div class="timer-pop-meta">' + escapeHtml(metaParts.join(' · ')) + '</div>' : '')
+      + '</div>';
+  }
+  html += '</div>';
+  if (cid || pid > 0) {
+    html += '<div class="popover-sep"></div>'
+      + '<button type="button" class="popover-item" data-timer-monitor-cid="' + escapeHtml(cid) + '" data-timer-monitor-pid="' + Number(pid || 0) + '">在任务面板查看详情</button>';
+  }
+  return html;
+}
+
 function inferCliKey(provider, conversationId = '') {
   const p = String(provider || '').trim().toLowerCase();
   if (p === 'agy-desktop' || p === 'agy') return 'agy';
@@ -2427,6 +2524,8 @@ function renderChatHeader() {
     }
     btnChatTaskBadge.classList.add('hidden');
     btnChatTaskBadge.innerHTML = '';
+    btnChatTaskBadge.title = '点击查看当前会话活跃后台任务';
+    btnChatTaskBadge.removeAttribute('aria-label');
     btnChatTimerBadge.classList.add('hidden');
     btnChatTimerBadge.innerHTML = '';
     btnChatTeamBadge.classList.add('hidden');
@@ -2483,6 +2582,8 @@ function renderChatHeader() {
     }
     btnChatTaskBadge.classList.add('hidden');
     btnChatTaskBadge.innerHTML = '';
+    btnChatTaskBadge.title = '点击查看当前会话活跃后台任务';
+    btnChatTaskBadge.removeAttribute('aria-label');
     btnChatTimerBadge.classList.add('hidden');
     btnChatTimerBadge.innerHTML = '';
     btnChatTeamBadge.classList.add('hidden');
@@ -2656,23 +2757,17 @@ function renderChatHeader() {
   }
 
   if (activeTasks.length > 0) {
-    const primaryTask = activeTasks[0];
-    const tMeta = taskKindBadgeMeta(primaryTask);
-    const elapsedText = formatTaskElapsed(primaryTask.started_at);
-    const elapsedAttr = primaryTask.started_at ? (' data-task-started-at="' + escapeHtml(primaryTask.started_at) + '"') : '';
-    const stageText = primaryTask.stage ? (' · ' + primaryTask.stage) : '';
-    const cntSuffix = activeTasks.length > 1 ? (' ×' + activeTasks.length) : '';
-    btnChatTaskBadge.innerHTML = '<span aria-hidden="true">' + tMeta.icon + '</span>'
-      + '<span>' + escapeHtml(tMeta.label) + '</span>'
-      + (stageText ? '<span class="task-chip-stage">' + escapeHtml(stageText) + '</span>' : '')
-      + (elapsedText ? ('<span class="task-chip-cd"' + elapsedAttr + '>' + escapeHtml(elapsedText) + '</span>') : '')
-      + (cntSuffix ? '<span>' + escapeHtml(cntSuffix) + '</span>' : '')
-      + '<span aria-hidden="true">▾</span>';
+    const taskView = buildTaskBadgeView(activeTasks);
+    btnChatTaskBadge.innerHTML = taskView.html;
+    btnChatTaskBadge.title = taskView.title;
+    btnChatTaskBadge.setAttribute('aria-label', taskView.ariaLabel);
     btnChatTaskBadge.classList.remove('hidden');
     anyPillVisible = true;
   } else {
     btnChatTaskBadge.classList.add('hidden');
     btnChatTaskBadge.innerHTML = '';
+    btnChatTaskBadge.title = '点击查看当前会话活跃后台任务';
+    btnChatTaskBadge.removeAttribute('aria-label');
     maybeCloseStaleTaskPopover(a.conversationId, a.boundPid, []);
   }
   if (activeTimers.length > 0) {
@@ -12240,36 +12335,7 @@ function openTimersPopover(anchorEl, timers, { cid = '', pid = 0 } = {}) {
 
 function openTasksPopover(anchorEl, tasks, { cid = '', pid = 0 } = {}) {
   if (!anchorEl || !Array.isArray(tasks) || tasks.length === 0) return;
-  const nowMs = Date.now();
-  let html = '<div class="popover-label">活跃后台任务 (' + tasks.length + ')</div>'
-    + '<div class="timer-pop-list">';
-  for (const t of tasks) {
-    const meta = taskKindBadgeMeta(t);
-    const elapsed = formatTaskElapsed(t.started_at, nowMs);
-    const elapsedAttr = t.started_at
-      ? (' data-task-started-at="' + escapeHtml(t.started_at) + '" data-task-prefix="已运行 "')
-      : '';
-    const startedClock = t.started_at ? formatShortClock(t.started_at) : '';
-    const metaParts = [
-      t.task_id || '',
-      startedClock ? ('启动于 ' + startedClock) : '',
-      t.log_bytes > 0 ? ('日志 ' + formatFileSize(t.log_bytes)) : ''
-    ].filter(Boolean);
-    html += '<div class="timer-pop-item">'
-      + '<div class="timer-pop-head">'
-      + '<span class="task-pop-badge">' + meta.icon + ' ' + escapeHtml(meta.label) + '</span>'
-      + (elapsed ? ('<span class="task-pop-cd"' + elapsedAttr + '>' + escapeHtml('已运行 ' + elapsed) + '</span>') : '')
-      + '</div>'
-      + (t.stage ? '<div class="task-pop-stage">' + escapeHtml(t.stage) + '</div>' : '')
-      + '<div class="timer-pop-desc">' + escapeHtml(t.description || t.task_id || '后台任务') + '</div>'
-      + (metaParts.length ? '<div class="timer-pop-meta">' + escapeHtml(metaParts.join(' · ')) + '</div>' : '')
-      + '</div>';
-  }
-  html += '</div>';
-  if (cid || pid > 0) {
-    html += '<div class="popover-sep"></div>'
-      + '<button type="button" class="popover-item" data-timer-monitor-cid="' + escapeHtml(cid) + '" data-timer-monitor-pid="' + Number(pid || 0) + '">在任务面板查看详情</button>';
-  }
+  const html = buildTasksPopoverHtml(tasks, { cid, pid, nowMs: Date.now() });
   openPopover(anchorEl, html, { menuClass: 'timer-popover-menu', align: 'left' });
   activeTaskPopoverKey = { cid: cid || '', pid: Number(pid || 0) };
   syncTimerCountdownTicker();

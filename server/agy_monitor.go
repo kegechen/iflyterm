@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 )
 
 // AgyContextStats summarizes the latest model & token context usage of an agy conversation.
@@ -337,8 +338,16 @@ var (
 	taskStageWinPathRe    = regexp.MustCompile(`[A-Za-z]:[\\/][^\s"'<>|]+`)
 	taskStageUNCPathRe    = regexp.MustCompile(`\\\\[^\s\\/"'<>|]+\\[^\s"'<>|]+`)
 	taskStageUnixPathRe   = regexp.MustCompile(`(?:/Users/|/home/|/root/)[^\s"'<>|]+`)
-	taskStageURLCredRe    = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s@]+@`)
-	taskStageExtraKVRe    = regexp.MustCompile(`(?i)\b(clientKey|artifact_auth)(\s*[=:]\s*)[^\s&",;}\]]+`)
+	taskStageURLCredRe       = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s@]+@`)
+	taskStageExtraKVRe       = regexp.MustCompile(`(?i)\b(clientKey|artifact_auth)(\s*[=:]\s*)[^\s&",;}\]]+`)
+	taskStageCurlHeaderRe    = regexp.MustCompile(`(?i)^%\s*total\s+%\s*received\b`)
+	taskStageCurlSubHeaderRe = regexp.MustCompile(`(?i)^dload\s+upload\s+total\s+spent\s+left\s+speed$`)
+	taskStageBracketBarRe    = regexp.MustCompile(`[\[\|]\s*[=\-#\*>─━█▓▒░▌▍▎▏]{3,}(?:\s+[=\-#\*>─━█▓▒░▌▍▎▏]*)?\s*[\]\|]`)
+	taskStagePercentRe       = regexp.MustCompile(`\b\d+(?:\.\d+)?%`)
+	taskStageMeterNumRe      = regexp.MustCompile(`(?i)^(?:\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)(?:%|(?:[kmgt]i?b?|b)(?:/s)?|it/s|ms|[smh](?:\d+[sm])?(?:\d+s)?)?$`)
+	taskStageMeterRatRe      = regexp.MustCompile(`(?i)^(?:\d+(?:\.\d+)?(?:[kmgt]i?b?|b)?)/(?:\d+(?:\.\d+)?(?:[kmgt]i?b?|b)?)$`)
+	taskStageMeterTimRe      = regexp.MustCompile(`^(?:--:--(?::--)?|\d{1,3}:\d{2}(?::\d{2})?)(?:<(?:--:--(?::--)?|\d{1,3}:\d{2}(?::\d{2})?))?$`)
+	taskStagePctBarGlueRe    = regexp.MustCompile(`^\d+(?:\.\d+)?%[\[\|]?[=\-#\*>─━█▓▒░▌▍▎▏]+$`)
 )
 
 type cachedTaskLogStage struct {
@@ -524,11 +533,86 @@ func readTaskLogTail(logPath string, maxBytes int64) string {
 		return ""
 	}
 	if start > 0 {
-		if idx := bytes.IndexByte(raw, '\n'); idx >= 0 && idx+1 < len(raw) {
+		if idx := bytes.IndexAny(raw, "\r\n"); idx >= 0 && idx+1 < len(raw) {
 			raw = raw[idx+1:]
 		}
 	}
 	return strings.ToValidUTF8(string(raw), "")
+}
+
+func isTaskStageBarOrPunctToken(tok string) bool {
+	if tok == "" {
+		return true
+	}
+	for _, r := range tok {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func isTaskStageNoiseLine(s string) bool {
+	if s == "" {
+		return true
+	}
+	low := strings.ToLower(s)
+	if strings.HasPrefix(low, "profile loaded in ") ||
+		strings.HasPrefix(low, "ps ") ||
+		strings.HasPrefix(s, "===") ||
+		strings.HasPrefix(s, "---") {
+		return true
+	}
+	runeCnt := 0
+	hasAlphaNum := false
+	for _, r := range s {
+		runeCnt++
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			hasAlphaNum = true
+		}
+	}
+	if runeCnt <= 1 || !hasAlphaNum {
+		return true
+	}
+	if taskStageCurlHeaderRe.MatchString(low) ||
+		(strings.Contains(low, "% total") && strings.Contains(low, "% received")) ||
+		taskStageCurlSubHeaderRe.MatchString(low) {
+		return true
+	}
+	if taskStageBracketBarRe.MatchString(s) && taskStagePercentRe.MatchString(s) {
+		return true
+	}
+	fields := strings.Fields(s)
+	if len(fields) == 0 {
+		return true
+	}
+	allMeter := true
+	nonAuxMeter := 0
+	for _, f := range fields {
+		if isTaskStageBarOrPunctToken(f) {
+			nonAuxMeter++
+			continue
+		}
+		trimmed := strings.Trim(f, "[](),;:")
+		if trimmed == "" {
+			nonAuxMeter++
+			continue
+		}
+		fl := strings.ToLower(trimmed)
+		if fl == "eta" || fl == "in" {
+			continue
+		}
+		if taskStageMeterNumRe.MatchString(trimmed) ||
+			taskStageMeterRatRe.MatchString(trimmed) ||
+			taskStageMeterTimRe.MatchString(trimmed) ||
+			taskStagePctBarGlueRe.MatchString(f) {
+			nonAuxMeter++
+			continue
+		}
+		allMeter = false
+		break
+	}
+	return allMeter && nonAuxMeter > 0
 }
 
 func sanitizeTaskStageLine(raw string) string {
@@ -539,15 +623,9 @@ func sanitizeTaskStageLine(raw string) string {
 		}
 		return r
 	}, s)
+	s = collapseSnippetWhitespace(s)
 	s = strings.TrimSpace(s)
-	if s == "" {
-		return ""
-	}
-	low := strings.ToLower(s)
-	if strings.HasPrefix(low, "profile loaded in ") ||
-		strings.HasPrefix(low, "ps ") ||
-		strings.HasPrefix(s, "===") ||
-		strings.HasPrefix(s, "---") {
+	if s == "" || isTaskStageNoiseLine(s) {
 		return ""
 	}
 	s = taskStageURLCredRe.ReplaceAllString(s, "${1}***@")
@@ -559,7 +637,7 @@ func sanitizeTaskStageLine(raw string) string {
 	s = taskStageIPv4Re.ReplaceAllString(s, "[host]")
 	s = collapseSnippetWhitespace(s)
 	s = strings.TrimSpace(s)
-	if s == "" || s == "[path]" || s == "[host]" {
+	if s == "" || s == "[path]" || s == "[host]" || isTaskStageNoiseLine(s) {
 		return ""
 	}
 	return truncateRunes(s, 44)
@@ -690,7 +768,7 @@ func resolveCachedTaskLogStage(logPath string, size, modNano int64, curKind stri
 	}
 	taskLogStageMu.Unlock()
 
-	tail := readTaskLogTail(logPath, 4096)
+	tail := readTaskLogTail(logPath, 16384)
 	newKind, stage := inferBgTaskKindAndStage(curKind, tail)
 
 	taskLogStageMu.Lock()

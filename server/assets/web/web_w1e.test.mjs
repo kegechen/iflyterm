@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -19,7 +20,7 @@ import {
   mapUpdateChannelError,
   ApiError
 } from './api.js';
-import { buildQuotedPrompt, formatTimeDividerLabel } from './markdown.js';
+import { buildQuotedPrompt, formatTimeDividerLabel, escapeHtml } from './markdown.js';
 import {
   formatMessageBubbleClock,
   formatClockWithSeconds,
@@ -33,7 +34,9 @@ import {
   renderSuggestTrayHtml,
   renderSuggestStatePillHtml,
   getAtSuggestStateRank,
-  buildMessageNodeSpecs
+  buildMessageNodeSpecs,
+  formatTaskElapsed,
+  taskKindBadgeMeta
 } from './components.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -661,4 +664,173 @@ test('REQ-3e11-557: update channel 4-state UI gating, lock SVG, Beta badge visib
   assert.ok(appSrc.includes('applyHostUpdateChannelFields(store.host, data)'));
   assert.ok(appSrc.includes("hostBetaBadge.classList.toggle('hidden', store.host.updateChannel !== 'beta')"));
   assert.ok(appSrc.includes('fetchServerUpdateChannel(') && appSrc.includes('setServerUpdateChannel('));
+});
+
+test('REQ-3e11-568: task badge falls back to rune-truncated description and popover prioritizes description before deduplicated stage', () => {
+  const appSrc = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  const startIdx = appSrc.indexOf('function normalizeTaskInlineText(');
+  const endIdx = appSrc.indexOf('\nfunction inferCliKey(', startIdx);
+  assert.ok(startIdx >= 0 && endIdx > startIdx, 'task badge/popover helpers must exist in app.js');
+
+  const helpersCode = appSrc.slice(startIdx, endIdx)
+    + '\n;({ normalizeTaskInlineText, truncateTaskBadgeText, buildTaskBadgeView, buildTasksPopoverHtml })';
+  const helpers = vm.runInNewContext(helpersCode, {
+    taskKindBadgeMeta,
+    formatTaskElapsed,
+    escapeHtml,
+    formatShortClock: () => '12:34',
+    formatFileSize: n => n + ' B'
+  });
+
+  const nowMs = Date.parse('2026-04-20T12:01:30Z');
+  const startedAt = '2026-04-20T12:00:00Z';
+
+  // 1. Top bar capsule prefers stage when non-empty.
+  const withStage = helpers.buildTaskBadgeView([{
+    task_id: 'task-1',
+    kind: 'shell',
+    description: '下载新版语音模型文件',
+    stage: 'Downloading v1.2.1-beta...',
+    started_at: startedAt
+  }], nowMs);
+  assert.equal(withStage.subtext, 'Downloading v1.2.1-beta...');
+  assert.ok(withStage.html.includes('<span class="task-chip-stage"> · Downloading v1.2.1-beta...</span>'));
+  assert.ok(withStage.title.includes('下载新版语音模型文件') && withStage.title.includes('Downloading v1.2.1-beta...'));
+  assert.ok(withStage.ariaLabel.includes('后台任务') && withStage.ariaLabel.includes('Downloading v1.2.1-beta...'));
+
+  // 2. When stage is empty or whitespace-only, capsule falls back to 28-rune truncated description with whitespace cleaned and XSS escaped.
+  const longDesc = '  下载并校验新版语音识别模型压缩包\n然后解压到本地缓存目录以确保完整性超过二十八个字符  ';
+  const fallbackLong = helpers.buildTaskBadgeView([{
+    task_id: 'task-2',
+    kind: 'shell',
+    description: longDesc,
+    stage: '   \n\t  ',
+    started_at: startedAt
+  }], nowMs);
+  const expectedTrunc = Array.from('下载并校验新版语音识别模型压缩包 然后解压到本地缓存目录以确保完整性超过二十八个字符').slice(0, 28).join('') + '…';
+  assert.equal(fallbackLong.subtext, expectedTrunc);
+  assert.equal(Array.from(fallbackLong.subtext).length, 29);
+  assert.ok(fallbackLong.html.includes('<span class="task-chip-stage"> · ' + expectedTrunc + '</span>'));
+
+  // 3. Surrogate-pair safe truncation & XSS escaping in badge fallback.
+  const xssDesc = '<img src=x onerror=alert(1)> 下载校验任务描述超长测试字符串ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+  const fallbackXss = helpers.buildTaskBadgeView([{
+    task_id: 'task-3',
+    kind: 'shell',
+    description: xssDesc,
+    stage: '',
+    started_at: startedAt
+  }], nowMs);
+  assert.ok(!fallbackXss.html.includes('<img src=x'), 'badge fallback must escape HTML/XSS');
+  assert.ok(fallbackXss.html.includes('&lt;img src=x onerror=alert(1)&gt;'));
+
+  // Surrogate pair (U+1D400 mathematical bold A) at boundary must not split into lone surrogate.
+  const astralDesc = 'A'.repeat(27) + '\u{1D400}' + 'Z';
+  const truncatedAstral = helpers.truncateTaskBadgeText(astralDesc, 28);
+  assert.equal(truncatedAstral, 'A'.repeat(27) + '\u{1D400}…');
+  assert.equal(/[\uD800-\uDFFF]/.test(truncatedAstral.replace(/\u{1D400}/u, '')), false);
+
+  // 4. Title & aria-label avoid duplication when description/stage match label.
+  const dupView = helpers.buildTaskBadgeView([{
+    task_id: 'task-4',
+    kind: 'shell',
+    description: '后台任务',
+    stage: '后台任务',
+    started_at: startedAt
+  }], nowMs);
+  assert.equal(dupView.subtext, '');
+  assert.equal(dupView.html.includes('task-chip-stage'), false);
+  assert.equal(dupView.title, '后台任务 · 点击查看详情');
+  assert.equal(dupView.ariaLabel, '后台任务，已运行 01:30');
+
+  // 4b. When stage equals label, fall back to description; also verify multi-task count suffix & labels.
+  const multiStageDupView = helpers.buildTaskBadgeView([
+    {
+      task_id: 'task-5',
+      kind: 'shell',
+      description: '同步模型权重文件',
+      stage: '后台任务',
+      started_at: startedAt
+    },
+    {
+      task_id: 'task-6',
+      kind: 'winbuild',
+      label: 'winbuild',
+      description: '远端编译',
+      stage: '排队中 #1',
+      started_at: startedAt
+    }
+  ], nowMs);
+  assert.equal(multiStageDupView.subtext, '同步模型权重文件');
+  assert.ok(multiStageDupView.html.includes('<span class="task-chip-stage"> · 同步模型权重文件</span>'));
+  assert.ok(multiStageDupView.html.includes('<span> ×2</span>'));
+  assert.ok(multiStageDupView.title.includes('共 2 个活跃后台任务'));
+  assert.ok(multiStageDupView.ariaLabel.includes('共 2 个活跃任务'));
+
+  // 5. Detail popover renders description (.timer-pop-desc) BEFORE stage (.task-pop-stage), skipping null entries safely.
+  const popHtml = helpers.buildTasksPopoverHtml([
+    null,
+    {
+      task_id: 'task-10',
+      kind: 'winbuild',
+      label: 'winbuild',
+      description: '编译 Go 服务端并跑单测',
+      stage: '远端编译中',
+      started_at: startedAt,
+      log_bytes: 2048
+    },
+    {
+      // Identical stage & description must NOT render duplicate secondary stage line.
+      task_id: 'task-11',
+      kind: 'shell',
+      description: '同步产物中  ',
+      stage: '  同步产物中',
+      started_at: startedAt
+    },
+    {
+      // Empty stage renders only primary description line.
+      task_id: 'task-12',
+      kind: 'shell',
+      description: '<script>alert(1)</script>拉取镜像',
+      stage: '',
+      started_at: startedAt
+    },
+    {
+      // Empty description falls back to task_id, and empty both falls back to '后台任务'.
+      task_id: 'task-13',
+      kind: 'shell',
+      description: '   ',
+      stage: 'Step 2/5: verifying SHA-256',
+      started_at: startedAt
+    },
+    {
+      task_id: '',
+      kind: 'shell',
+      description: '',
+      stage: '',
+      started_at: startedAt
+    }
+  ], { cid: 'conv-1', pid: 42, nowMs });
+
+  const descIdx = popHtml.indexOf('<div class="timer-pop-desc">编译 Go 服务端并跑单测</div>');
+  const stageIdx = popHtml.indexOf('<div class="task-pop-stage">远端编译中</div>');
+  assert.ok(descIdx > 0 && stageIdx > descIdx, 'popover must render .timer-pop-desc before .task-pop-stage');
+
+  // Deduplicated stage for task-11: '同步产物中' appears once (as desc), NOT as .task-pop-stage.
+  assert.equal(popHtml.includes('<div class="task-pop-stage">同步产物中</div>'), false);
+  assert.ok(popHtml.includes('<div class="timer-pop-desc">同步产物中</div>'));
+
+  // XSS escaped in popover description.
+  assert.equal(popHtml.includes('<script>alert(1)</script>'), false);
+  assert.ok(popHtml.includes('&lt;script&gt;alert(1)&lt;/script&gt;拉取镜像'));
+
+  // Fallbacks for empty description.
+  assert.ok(popHtml.includes('<div class="timer-pop-desc">task-13</div><div class="task-pop-stage">Step 2/5: verifying SHA-256</div>'));
+  assert.ok(popHtml.includes('<div class="timer-pop-desc">后台任务</div>'));
+
+  // Static wiring check in app.js.
+  assert.ok(appSrc.includes('const taskView = buildTaskBadgeView(activeTasks);'));
+  assert.ok(appSrc.includes('btnChatTaskBadge.title = taskView.title;'));
+  assert.ok(appSrc.includes("btnChatTaskBadge.setAttribute('aria-label', taskView.ariaLabel);"));
+  assert.ok(appSrc.includes('const html = buildTasksPopoverHtml(tasks, { cid, pid, nowMs: Date.now() });'));
 });
