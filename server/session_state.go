@@ -36,14 +36,49 @@ const (
 	hookRichStateCutoff   = 24 * time.Hour
 	staleTimerTaskCutoff  = 24 * time.Hour
 	maxDismissedStateKeys = 512
+
+	reviewKindAuthPrompt     = "auth_prompt"     // 终端硬阻塞：目录信任/凭据验证/OAuth/认证确认
+	reviewKindPermissionHook = "permission_hook" // Hook 权限审批：PermissionRequest / permission_prompt / elicitation_dialog
+	reviewKindQuestion       = "question"        // 结构化交互卡片：ask_question / AskUserQuestion / request_user_input / AStudio approval&question
+	reviewKindPlanReview     = "plan_review"     // 计划审批：ExitPlanMode
+	reviewKindDecisionText   = "decision_text"   // 自然语言启发式：方案拍板
 )
 
 // sessionStateView is the normalized output of the unified 5-state resolver.
 type sessionStateView struct {
-	State     string
-	Reason    string
-	Seq       int
-	MainState string // pre-activity-promotion state of the main session itself
+	State           string
+	Reason          string
+	Seq             int
+	MainState       string // pre-activity-promotion state of the main session itself
+	ReviewKind      string // non-empty only when State == stateNeedsReview
+	ReviewTargetSeq int    // message seq triggering review (>0 for transcript/astudio interactive sources; 0 for auth_prompt/hook)
+}
+
+// reviewKindFromTranscript derives the structured review_kind for a transcript/AStudio needs_review state.
+func reviewKindFromTranscript(runState, reason string) string {
+	if runState != stateNeedsReview {
+		return ""
+	}
+	switch reason {
+	case reasonDecisionPending:
+		return reviewKindDecisionText
+	case reasonPlanReview:
+		return reviewKindPlanReview
+	case reasonQuestionSelect, "approval", "question":
+		return reviewKindQuestion
+	default:
+		return reviewKindPermissionHook
+	}
+}
+
+func fallbackSeq(preferred, fallback int) int {
+	if preferred > 0 {
+		return preferred
+	}
+	if fallback > 0 {
+		return fallback
+	}
+	return 0
 }
 
 func authPromptStateReason(p *PendingAuthPrompt) string {
@@ -223,69 +258,80 @@ func hasActiveTimerOnlyTool(items []AgyChatItem) bool {
 
 // deriveRichRunStateWithReason computes the unified transcript-level state and short Chinese reason.
 func deriveRichRunStateWithReason(items []AgyChatItem, baseState string, modTime time.Time) (string, string) {
+	st, reason, _ := deriveRichRunStateDetail(items, baseState, modTime)
+	return st, reason
+}
+
+// deriveRichRunStateDetail computes the unified transcript-level state, short Chinese reason,
+// and exact triggering message seq (reviewTargetSeq > 0 only for needs_review).
+func deriveRichRunStateDetail(items []AgyChatItem, baseState string, modTime time.Time) (string, string, int) {
 	if len(items) == 0 {
 		if baseState == stateError {
-			return applyRichStateCutoff(stateError, reasonExecError, modTime, false)
+			st, r := applyRichStateCutoff(stateError, reasonExecError, modTime, false)
+			return st, r, 0
 		}
 		if baseState == stateWaiting {
-			return applyRichStateCutoff(stateWaiting, reasonTimerWaiting, modTime, false)
+			st, r := applyRichStateCutoff(stateWaiting, reasonTimerWaiting, modTime, false)
+			return st, r, 0
 		}
 		if baseState == stateRunning {
-			return applyRichStateCutoff(stateRunning, "", modTime, false)
+			st, r := applyRichStateCutoff(stateRunning, "", modTime, false)
+			return st, r, 0
 		}
-		return stateIdle, ""
+		return stateIdle, "", 0
 	}
 	within24h := modTime.IsZero() || time.Since(modTime) <= richStateStaleCutoff
 
 	// 1. Structured interactive review tools (ask_question / AskUserQuestion / ExitPlanMode / request_user_input).
-	if findPendingQuestion(items) != nil && within24h {
-		return stateNeedsReview, reasonQuestionSelect
+	if pq := findPendingQuestion(items); pq != nil && within24h {
+		return stateNeedsReview, reasonQuestionSelect, pq.Seq
 	}
 	last := items[len(items)-1]
 	if last.Role == "tool" {
 		for _, t := range last.Tools {
 			if reason := reviewToolReason(t.Name); reason != "" && (last.Status == "running" || baseState == stateRunning) && within24h {
-				return stateNeedsReview, reason
+				return stateNeedsReview, reason, last.Seq
 			}
 		}
 		// Pure schedule/timer tool waiting without any other running tool -> waiting, not running.
 		if hasActiveTimerOnlyTool(items) && within24h {
-			return stateWaiting, reasonTimerWaiting
+			return stateWaiting, reasonTimerWaiting, 0
 		}
 		if last.Status == "error" && baseState != stateRunning && within24h {
-			return stateError, reasonExecError
+			return stateError, reasonExecError, 0
 		}
 	}
 
 	// 2. Explicit error state from parser (ERROR_MESSAGE / status=ERROR / pi stopReason=error / codex task_failed).
 	if baseState == stateError || (last.Status == "error" && baseState != stateRunning) {
 		if within24h {
-			return stateError, classifyErrorReason(last.Content)
+			return stateError, classifyErrorReason(last.Content), 0
 		}
-		return stateIdle, ""
+		return stateIdle, "", 0
 	}
 
 	// 3. Explicit waiting state from parser.
 	if baseState == stateWaiting {
 		if within24h {
-			return stateWaiting, reasonTimerWaiting
+			return stateWaiting, reasonTimerWaiting, 0
 		}
-		return stateIdle, ""
+		return stateIdle, "", 0
 	}
 
 	// 4. Active running state.
 	if baseState == stateRunning {
-		return applyRichStateCutoff(stateRunning, "", modTime, hasActiveRunningTool(items))
+		st, r := applyRichStateCutoff(stateRunning, "", modTime, hasActiveRunningTool(items))
+		return st, r, 0
 	}
 
 	// 5. Conservative high-precision natural-language decision check:
 	// ONLY when not running / hard-blocked / error / waiting and the last message is assistant text.
 	if within24h && last.Role == "assistant" && last.Status != "running" && strings.TrimSpace(last.Content) != "" {
 		if detectNaturalLanguageNeedsReview(last.Content) {
-			return stateNeedsReview, reasonDecisionPending
+			return stateNeedsReview, reasonDecisionPending, last.Seq
 		}
 	}
-	return stateIdle, ""
+	return stateIdle, "", 0
 }
 
 // ============================================================================
@@ -302,6 +348,24 @@ var (
 	nlENNamedOptionRe = regexp.MustCompile(`\b(?:[Oo]ption|[Aa]pproach|[Pp]lan|[Cc]hoice)\s*(?:([1-4])(?:$|[^A-Za-z0-9_])|([A-D])(?:$|[^A-Za-z0-9_]))`)
 	// Structured numbered or lettered list items at line start: "1) ", "1. ", "1、", "A) ", "A. ", "① ".
 	nlListMarkerRe = regexp.MustCompile(`^\s*(?:[-*]\s*)?(?:([1-4])[)\.、:：]|([A-D])[)\.、:：]|([①②③④]))\s+\S`)
+	// General list item recognition (not restricted to [1-4], prevents >=5 numbered lists or bullets
+	// from leaking into closing sentences). Unordered list markers require trailing whitespace so
+	// bold/italic closing lines like "**请拍板**：..." are never misclassified as list items.
+	nlAnyListLineRe = regexp.MustCompile(
+		`^\s*(?:` +
+			`[-*•+]\s+\S` +
+			`|(?:[-*•+]\s*)?(?:\*{1,2})?(?:` +
+			`\d{1,2}(?:[)\.]\*{0,2}\s+\S|:\*{0,2}\s+\S|[、：]\*{0,2}\s*\S)` +
+			`|[A-Za-z](?:[)\.]\*{0,2}\s+\S|、\*{0,2}\s*\S)` +
+			`|[A-D](?::\*{0,2}\s+\S|：\*{0,2}\s*\S)` +
+			`|[一二三四五六七八九十]+、\*{0,2}\s*\S` +
+			`|[①②③④⑤⑥⑦⑧⑨⑩]\*{0,2}\s*\S` +
+			`)` +
+			`)`,
+	)
+	// Line-start anchored option definition lines (e.g. "方案 A：..." / "- **Option B**: ...").
+	// Does NOT match closing sentences mentioning option names such as "请确认选择方案 A 还是方案 B。".
+	nlOptionDefLineRe = regexp.MustCompile(`^\s*(?:[-*•+]\s*)?(?:\*{1,2})?(?:方案|选项|路径|做法|版本|计划|[Oo]ption|[Aa]pproach|[Pp]lan|[Cc]hoice)\s*(?:[A-Da-d1-4]|一|二|三|四)(?:\*{1,2})?\s*[:：\-—]`)
 	// Trailing markdown emphasis / closing quotes to strip before checking ending ? / ？.
 	nlTrailingDecorRe = regexp.MustCompile(`[\s*_` + "`" + `"'”’」』】）\)]+$`)
 )
@@ -347,10 +411,16 @@ var nlPoliteClosingPhrases = []string{
 	"would you like me to help with anything else",
 }
 
-// Consultation cues paired with explicit multi-option enumerations.
+// Consultation cues paired with explicit multi-option enumerations (with trailing question mark).
 var nlOptionAskCues = []string{
 	"请确认",
-	"拍板",
+	"请拍板",
+	"请你拍板",
+	"等你拍板",
+	"待你拍板",
+	"由你拍板",
+	"需要你拍板",
+	"麻烦拍板",
 	"怎么选",
 	"选哪",
 	"你倾向",
@@ -374,6 +444,19 @@ var nlOptionAskCues = []string{
 	"let me know which",
 	"do you prefer",
 	"would you prefer",
+}
+
+// High-certainty direct decision/selection cues allowed without a trailing question mark.
+// Must NEVER include generic report phrases like bare "请确认" / "请告知" / "please confirm".
+var nlStrongDirectAskCues = []string{
+	"请拍板", "请你拍板", "等你拍板", "待你拍板", "由你拍板", "需要你拍板", "麻烦拍板",
+	"怎么选", "选哪", "你倾向", "你更倾向", "倾向于哪", "更倾向哪",
+	"请你选择", "请决定", "请确认选", "请确认采用", "是否按此",
+	"采用哪种", "按哪个", "按哪种", "用哪个", "用哪种",
+	"确认后我再", "等你确认", "待你确认",
+	"which option", "which approach", "which one",
+	"please choose which", "please confirm which", "let me know which",
+	"do you prefer", "would you prefer",
 }
 
 // Strong blocking confirmation cues paired with a trailing question mark (? / ？).
@@ -449,7 +532,36 @@ func stripFencedCodeAndQuotes(raw string) string {
 		}
 		out = append(out, ln)
 	}
-	return strings.TrimSpace(strings.Join(out, "\n"))
+	res := strings.Trim(strings.Join(out, "\n"), "\r\n")
+	if strings.TrimSpace(res) == "" {
+		return ""
+	}
+	return res
+}
+
+func leadingIndentWidth(s string) int {
+	w := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ' ':
+			w++
+		case '\t':
+			w += 4
+		default:
+			return w
+		}
+	}
+	return w
+}
+
+type nlLine struct {
+	raw         string
+	trimmed     string
+	indent      int
+	isBlank     bool
+	isList      bool
+	isOptionDef bool
+	inItemBody  bool
 }
 
 func isPoliteClosingSentence(sentence string) bool {
@@ -474,7 +586,7 @@ func containsAnySubstr(low string, cues []string) bool {
 	return false
 }
 
-func hasExplicitOptionEnumeration(text string) bool {
+func hasNamedOptionEnumeration(text string) bool {
 	// Path A: >= 2 distinct named options (e.g. 方案 A + 方案 B, Option 1 + Option 2).
 	distinct := make(map[string]bool)
 	for _, m := range nlCNNamedOptionRe.FindAllStringSubmatch(text, -1) {
@@ -493,10 +605,10 @@ func hasExplicitOptionEnumeration(text string) bool {
 			}
 		}
 	}
-	if len(distinct) >= 2 {
-		return true
-	}
+	return len(distinct) >= 2
+}
 
+func hasNumberedListEnumeration(text string) bool {
 	// Path B: >= 2 structured numbered/lettered list items in the tail window.
 	lines := strings.Split(text, "\n")
 	listMarkers := make(map[string]bool)
@@ -516,6 +628,10 @@ func hasExplicitOptionEnumeration(text string) bool {
 		}
 	}
 	return len(listMarkers) >= 2
+}
+
+func hasExplicitOptionEnumeration(text string) bool {
+	return hasNamedOptionEnumeration(text) || hasNumberedListEnumeration(text)
 }
 
 func endsWithQuestionMark(line string) bool {
@@ -552,12 +668,31 @@ func detectNaturalLanguageNeedsReview(raw string) bool {
 		return false
 	}
 
+	// Preserve original leading indentation and blank lines to classify list/option item
+	// bodies (including indented continuation lines) BEFORE stripping polite closings.
 	rawLines := strings.Split(cleaned, "\n")
-	nonEmpty := make([]string, 0, len(rawLines))
+	nonEmpty := make([]nlLine, 0, len(rawLines))
+	prevInItem := false
 	for _, ln := range rawLines {
-		if t := strings.TrimSpace(ln); t != "" {
-			nonEmpty = append(nonEmpty, t)
+		trimmed := strings.TrimSpace(ln)
+		if trimmed == "" {
+			prevInItem = false
+			continue
 		}
+		indent := leadingIndentWidth(ln)
+		isList := nlAnyListLineRe.MatchString(ln)
+		isOptDef := nlOptionDefLineRe.MatchString(ln)
+		inItem := isList || isOptDef || (prevInItem && indent >= 2)
+		nonEmpty = append(nonEmpty, nlLine{
+			raw:         ln,
+			trimmed:     trimmed,
+			indent:      indent,
+			isBlank:     false,
+			isList:      isList,
+			isOptionDef: isOptDef,
+			inItemBody:  inItem,
+		})
+		prevInItem = inItem
 	}
 	if len(nonEmpty) == 0 {
 		return false
@@ -568,7 +703,7 @@ func detectNaturalLanguageNeedsReview(raw string) bool {
 	// completed reply whose only question is a polite closing ("还需要我做别的吗？")
 	// cleanly falls through to idle.
 	for stripped := 0; stripped < 2 && len(nonEmpty) > 0; stripped++ {
-		if isPoliteClosingSentence(nonEmpty[len(nonEmpty)-1]) {
+		if isPoliteClosingSentence(nonEmpty[len(nonEmpty)-1].trimmed) {
 			nonEmpty = nonEmpty[:len(nonEmpty)-1]
 			continue
 		}
@@ -578,7 +713,7 @@ func detectNaturalLanguageNeedsReview(raw string) bool {
 		return false
 	}
 
-	lastLine := nonEmpty[len(nonEmpty)-1]
+	lastLine := nonEmpty[len(nonEmpty)-1].trimmed
 
 	// Inspect the trailing window (up to last 12 non-empty lines / ~1200 runes) for options,
 	// and the closing 3 lines for consultation / blocking confirmation phrasing.
@@ -586,7 +721,11 @@ func detectNaturalLanguageNeedsReview(raw string) bool {
 	if winStart < 0 {
 		winStart = 0
 	}
-	tailWindow := strings.Join(nonEmpty[winStart:], "\n")
+	tailParts := make([]string, 0, len(nonEmpty)-winStart)
+	for _, ln := range nonEmpty[winStart:] {
+		tailParts = append(tailParts, ln.trimmed)
+	}
+	tailWindow := strings.Join(tailParts, "\n")
 	if r := []rune(tailWindow); len(r) > 1200 {
 		tailWindow = string(r[len(r)-1200:])
 	}
@@ -595,12 +734,52 @@ func detectNaturalLanguageNeedsReview(raw string) bool {
 	if askStart < 0 {
 		askStart = 0
 	}
-	closingBlock := strings.Join(nonEmpty[askStart:], "\n")
-	closingLow := strings.ToLower(closingBlock)
+	closingParts := make([]string, 0, len(nonEmpty)-askStart)
+	closingNonItemLines := make([]string, 0, len(nonEmpty)-askStart)
+	for _, ln := range nonEmpty[askStart:] {
+		closingParts = append(closingParts, ln.trimmed)
+		if !ln.inItemBody {
+			closingNonItemLines = append(closingNonItemLines, ln.trimmed)
+		}
+	}
+	closingLow := strings.ToLower(strings.Join(closingParts, "\n"))
 
-	// Path 1: explicit multi-option enumeration + consultation cue in the closing lines.
-	if hasExplicitOptionEnumeration(tailWindow) && containsAnySubstr(closingLow, nlOptionAskCues) {
-		return true
+	// Path 1A: explicit named option enumeration + non-item closing line with question/strong direct ask.
+	if hasNamedOptionEnumeration(tailWindow) && len(closingNonItemLines) > 0 {
+		lastNonItemLine := closingNonItemLines[len(closingNonItemLines)-1]
+		closingNonItemLow := strings.ToLower(strings.Join(closingNonItemLines, "\n"))
+		if (endsWithQuestionMark(lastNonItemLine) && containsAnySubstr(closingNonItemLow, nlOptionAskCues)) ||
+			containsAnySubstr(closingNonItemLow, nlStrongDirectAskCues) {
+			return true
+		}
+	}
+
+	// Path 1B: numbered/lettered list enumeration + closing lines strictly AFTER the last item body.
+	if hasNumberedListEnumeration(tailWindow) {
+		lastItemIdx := -1
+		for i := len(nonEmpty) - 1; i >= 0; i-- {
+			if nonEmpty[i].inItemBody {
+				lastItemIdx = i
+				break
+			}
+		}
+		if lastItemIdx >= 0 && lastItemIdx+1 < len(nonEmpty) {
+			postStart := lastItemIdx + 1
+			if postStart < askStart {
+				postStart = askStart
+			}
+			postListLines := make([]string, 0, len(nonEmpty)-postStart)
+			for _, ln := range nonEmpty[postStart:] {
+				postListLines = append(postListLines, ln.trimmed)
+			}
+			if len(postListLines) > 0 {
+				postListLow := strings.ToLower(strings.Join(postListLines, "\n"))
+				if (endsWithQuestionMark(lastLine) && containsAnySubstr(postListLow, nlOptionAskCues)) ||
+					containsAnySubstr(postListLow, nlStrongDirectAskCues) {
+					return true
+				}
+			}
+		}
 	}
 
 	// Path 2: trailing question mark (? / ？) + strong blocking confirmation phrase in the closing lines.
@@ -698,6 +877,7 @@ type sessionStateInputs struct {
 	TranscriptState  string
 	TranscriptReason string
 	StateSeq         int
+	ReviewTargetSeq  int
 	HookState        string
 	HookReason       string
 	LiveTitle        string
@@ -715,22 +895,26 @@ func resolveSessionState(in sessionStateInputs) sessionStateView {
 	// 1. Hard blocking auth / TUI confirmation prompt always takes top precedence and is never dismissed.
 	if in.AuthPrompt != nil {
 		return sessionStateView{
-			State:     stateNeedsReview,
-			Reason:    authPromptStateReason(in.AuthPrompt),
-			Seq:       in.StateSeq,
-			MainState: stateNeedsReview,
+			State:           stateNeedsReview,
+			Reason:          authPromptStateReason(in.AuthPrompt),
+			Seq:             in.StateSeq,
+			MainState:       stateNeedsReview,
+			ReviewKind:      reviewKindAuthPrompt,
+			ReviewTargetSeq: 0,
 		}
 	}
 
 	// Apply user dismiss to soft/transcript needs_review (and dismissed hook needs_review) when seq hasn't advanced.
 	tState := in.TranscriptState
 	tReason := in.TranscriptReason
+	tTargetSeq := in.ReviewTargetSeq
 	hState := in.HookState
 	hReason := in.HookReason
 	if in.Dismissed {
 		if tState == stateNeedsReview {
 			tState = stateIdle
 			tReason = ""
+			tTargetSeq = 0
 		}
 		if hState == stateNeedsReview {
 			hState = stateIdle
@@ -738,11 +922,69 @@ func resolveSessionState(in sessionStateInputs) sessionStateView {
 		}
 	}
 
-	// 2. Hard review signals (hook PermissionRequest / structured ask_question / ExitPlanMode) beat everything below.
-	isStructuredReview := (tState == stateNeedsReview && tReason != reasonDecisionPending) || hState == stateNeedsReview
-	if isStructuredReview {
-		st, r := resolveEffectiveRunStateWithReason(tState, tReason, hState, hReason, in.LiveTitle)
-		return sessionStateView{State: st, Reason: r, Seq: in.StateSeq, MainState: st}
+	// 2. Hard review signals (structured ask_question / ExitPlanMode / AStudio approval&question
+	// and hook PermissionRequest) beat everything below. When a structured interactive card exists
+	// alongside a hook notification (e.g. Claude AskUserQuestion + Notification(elicitation_dialog)),
+	// keep Reason and ReviewKind from the same structured card source (in-chat interaction beats terminal).
+	hasStructuredTranscript := tState == stateNeedsReview && tReason != reasonDecisionPending
+	if hasStructuredTranscript {
+		switch tReason {
+		case reasonPlanReview:
+			return sessionStateView{
+				State:           stateNeedsReview,
+				Reason:          reasonPlanReview,
+				Seq:             in.StateSeq,
+				MainState:       stateNeedsReview,
+				ReviewKind:      reviewKindPlanReview,
+				ReviewTargetSeq: fallbackSeq(tTargetSeq, in.StateSeq),
+			}
+		case reasonQuestionSelect:
+			return sessionStateView{
+				State:           stateNeedsReview,
+				Reason:          reasonQuestionSelect,
+				Seq:             in.StateSeq,
+				MainState:       stateNeedsReview,
+				ReviewKind:      reviewKindQuestion,
+				ReviewTargetSeq: fallbackSeq(tTargetSeq, in.StateSeq),
+			}
+		case "approval", "question":
+			// AStudio approval/question: NEVER fall back to in.StateSeq (which is sc.Revision).
+			return sessionStateView{
+				State:           stateNeedsReview,
+				Reason:          tReason,
+				Seq:             in.StateSeq,
+				MainState:       stateNeedsReview,
+				ReviewKind:      reviewKindQuestion,
+				ReviewTargetSeq: tTargetSeq,
+			}
+		default:
+			r := tReason
+			if r == "" {
+				r = reasonPermissionReview
+			}
+			return sessionStateView{
+				State:           stateNeedsReview,
+				Reason:          r,
+				Seq:             in.StateSeq,
+				MainState:       stateNeedsReview,
+				ReviewKind:      reviewKindFromTranscript(stateNeedsReview, r),
+				ReviewTargetSeq: tTargetSeq,
+			}
+		}
+	}
+	if hState == stateNeedsReview {
+		r := hReason
+		if r == "" {
+			r = reasonPermissionReview
+		}
+		return sessionStateView{
+			State:           stateNeedsReview,
+			Reason:          r,
+			Seq:             in.StateSeq,
+			MainState:       stateNeedsReview,
+			ReviewKind:      reviewKindPermissionHook,
+			ReviewTargetSeq: 0,
+		}
 	}
 
 	// 3. Auto-retry exhausted promotes non-running sessions to error ("重试耗尽").
@@ -784,10 +1026,12 @@ func resolveSessionState(in sessionStateInputs) sessionStateView {
 
 	if st == stateIdle && isNLDecision {
 		return sessionStateView{
-			State:     stateNeedsReview,
-			Reason:    reasonDecisionPending,
-			Seq:       in.StateSeq,
-			MainState: stateNeedsReview,
+			State:           stateNeedsReview,
+			Reason:          reasonDecisionPending,
+			Seq:             in.StateSeq,
+			MainState:       stateNeedsReview,
+			ReviewKind:      reviewKindDecisionText,
+			ReviewTargetSeq: fallbackSeq(tTargetSeq, in.StateSeq),
 		}
 	}
 	return sessionStateView{State: st, Reason: r, Seq: in.StateSeq, MainState: effectiveMainSt}

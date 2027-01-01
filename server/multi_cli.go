@@ -2825,7 +2825,12 @@ func summarizeConversationMetaFastWithToolState(convID string, fi os.FileInfo) (
 			return s, false
 		}
 		runningTool := hasActiveRunningTool(items)
-		s.RunState, s.StateReason = deriveRichRunStateWithReason(items, runState, fi.ModTime())
+		s.RunState, s.StateReason, s.ReviewTargetSeq = deriveRichRunStateDetail(items, runState, fi.ModTime())
+		s.ReviewKind = reviewKindFromTranscript(s.RunState, s.StateReason)
+		if s.RunState != stateNeedsReview {
+			s.ReviewKind = ""
+			s.ReviewTargetSeq = 0
+		}
 		s.StateSeq = lastSeq
 		s.MessageCount = len(items)
 		s.Title, s.Preview = deriveTitleAndPreview(convID, items)
@@ -2874,6 +2879,17 @@ func summarizeConversationMetaFastWithToolState(convID string, fi os.FileInfo) (
 	}
 	s.RunState, s.StateReason = applyRichStateCutoff(tailMeta.state, tailMeta.reason, fi.ModTime(), tailMeta.runningTool)
 	s.StateSeq = tailMeta.lastSeq
+	if s.RunState == stateNeedsReview {
+		s.ReviewKind = reviewKindFromTranscript(s.RunState, s.StateReason)
+		if tailMeta.reviewTargetSeq > 0 {
+			s.ReviewTargetSeq = tailMeta.reviewTargetSeq
+		} else if tailMeta.lastSeq > 0 {
+			s.ReviewTargetSeq = tailMeta.lastSeq
+		}
+	} else {
+		s.ReviewKind = ""
+		s.ReviewTargetSeq = 0
+	}
 	// Estimate message count roughly from file size so UI shows a sensible non-zero count.
 	est := int(fi.Size() / 4096)
 	if est < 10 {
@@ -2994,6 +3010,7 @@ type quickTailMeta struct {
 	runningTool       bool
 	lastAssistantText string
 	lastSeq           int
+	reviewTargetSeq   int
 }
 
 func quickExtractTailPreview(prov string, chunk []byte) (preview string, state string) {
@@ -3022,6 +3039,7 @@ func quickExtractTailMeta(prov string, chunk []byte) quickTailMeta {
 					res.state = stateError
 					res.runningTool = false
 					res.lastAssistantText = ""
+					res.reviewTargetSeq = 0
 					msg := errDetail
 					if msg == "" {
 						msg = strings.TrimSpace(st.Content)
@@ -3040,10 +3058,12 @@ func quickExtractTailMeta(prov string, chunk []byte) quickTailMeta {
 						res.state = stateRunning
 						res.reason = ""
 						res.lastAssistantText = ""
+						res.reviewTargetSeq = 0
 					} else {
 						res.state = stateIdle
 						res.reason = ""
-						res.lastAssistantText = trimmedContent
+						res.lastAssistantText = st.Content
+						res.reviewTargetSeq = st.StepIndex
 					}
 				} else if st.Type == "USER_INPUT" && st.Source == "USER_EXPLICIT" {
 					if txt, isSum := cleanUserInputContent(st.Content); !isSum && txt != "" {
@@ -3052,6 +3072,7 @@ func quickExtractTailMeta(prov string, chunk []byte) quickTailMeta {
 						res.reason = ""
 						res.runningTool = false
 						res.lastAssistantText = ""
+						res.reviewTargetSeq = 0
 					}
 				} else if st.Type == "PLANNER_RESPONSE" && len(st.ToolCalls) > 0 {
 					res.lastAssistantText = ""
@@ -3071,27 +3092,32 @@ func quickExtractTailMeta(prov string, chunk []byte) quickTailMeta {
 						res.state = stateNeedsReview
 						res.reason = reviewToolReason(reviewName)
 						res.runningTool = false
+						res.reviewTargetSeq = st.StepIndex
 					} else if allTimers {
 						res.preview = "定时等待中"
 						res.state = stateWaiting
 						res.reason = reasonTimerWaiting
 						res.runningTool = false
+						res.reviewTargetSeq = 0
 					} else {
 						res.preview = "正在执行: " + lastTool
 						res.state = stateRunning
 						res.reason = ""
 						res.runningTool = true
+						res.reviewTargetSeq = 0
 					}
 				} else if st.Type == "PLANNER_RESPONSE" && (stUp == "RUNNING" || strings.TrimSpace(st.Thinking) != "") {
 					res.state = stateRunning
 					res.reason = ""
 					res.runningTool = false
 					res.lastAssistantText = ""
+					res.reviewTargetSeq = 0
 				} else if st.Type == "SYSTEM_MESSAGE" || st.Type == "GENERIC" {
 					res.lastAssistantText = ""
 					res.state = stateRunning
 					res.reason = ""
 					res.runningTool = st.Type == "GENERIC" && stUp == "RUNNING"
+					res.reviewTargetSeq = 0
 				}
 			}
 		case providerClaude:

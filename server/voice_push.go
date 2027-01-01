@@ -648,17 +648,11 @@ func sanitizeMainReplyForVoiceSummary(raw string) (cleaned string, hadHeavyArtif
 	return s, hadHeavyArtifacts
 }
 
-func detectMainReplyDecision(cleanText, runState, stateReason string, questions []AgyQuestion) bool {
+func detectMainReplyDecision(rawText, runState, stateReason string, questions []AgyQuestion) bool {
 	if runState == stateNeedsReview || len(questions) > 0 {
 		return true
 	}
-	combined := cleanText + " " + stateReason
-	for _, kw := range []string{"拍板", "请确认", "需要你确认", "需要确认", "是否需要", "要不要", "是否继续", "请选择", "二选一", "方案一", "方案二", "等你确认", "决定"} {
-		if strings.Contains(combined, kw) {
-			return true
-		}
-	}
-	return false
+	return detectNaturalLanguageNeedsReview(rawText)
 }
 
 func (vc *voiceConciergeManager) summarizeMainReplyForSpeech(
@@ -672,7 +666,7 @@ func (vc *voiceConciergeManager) summarizeMainReplyForSpeech(
 	engineMode string,
 ) (summary string, hasDecision bool, hasMore bool) {
 	cleaned, hadHeavy := sanitizeMainReplyForVoiceSummary(item.Content)
-	hasDecision = detectMainReplyDecision(cleaned, runState, tab.StateReason, item.Questions)
+	hasDecision = detectMainReplyDecision(item.Content, runState, tab.StateReason, item.Questions)
 	hasMore = hadHeavy || utf8.RuneCountInString(cleaned) > 150
 
 	var questionBuf strings.Builder

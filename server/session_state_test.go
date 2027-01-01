@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
 func setupIsolatedBrainEnv(t *testing.T) string {
@@ -1424,8 +1428,718 @@ func TestListLiveTabsOnlyPreservesRunningSubagentAndTranscriptState(t *testing.T
 	mgr.dismissSessionStateWithSize(rootConvID, pid, 1, fi.Size())
 	dismissedTabs := mgr.listLiveTabsOnly(nil)
 	for _, dt := range dismissedTabs {
-		if dt.WTPID == pid && dt.RunState != stateIdle {
-			t.Fatalf("dismissed needs_review must stay idle on unchanged fileSize in listLiveTabsOnly, got %q", dt.RunState)
+		if dt.WTPID == pid && (dt.RunState != stateIdle || dt.ReviewKind != "" || dt.ReviewTargetSeq != 0) {
+			t.Fatalf("dismissed needs_review must stay idle with cleared review fields in listLiveTabsOnly, got %+v", dt)
 		}
 	}
+}
+
+func TestNaturalLanguageNeedsReviewTightenedPrecision(t *testing.T) {
+	cases := []struct {
+		name string
+		text string
+		want bool
+	}{
+		{
+			name: "neg_step958_bare_paiban_in_numbered_report",
+			text: "本轮架构定稿进展如下：\n1. 完成服务端状态融合与优先级重构\n2. 同步 Web 端引导条与一键定位契约\n3. 补齐 Android 端弹窗防冲突逻辑\n4. 支持用户随时插话、拍板或 @指定席位 追问续开下一轮",
+			want: false,
+		},
+		{
+			name: "neg_five_plus_numbered_list_item_containing_strong_cue",
+			text: "本次迭代完成以下 5 项能力：\n1. 更新配置加载\n2. 优化错误日志\n3. 修复并发竞态\n4. 增加指标监控\n5. 新增「请拍板」按钮与状态展示",
+			want: false,
+		},
+		{
+			name: "neg_indented_continuation_spaces_and_tabs_in_list_item",
+			text: "已梳理以下改动项：\n1. 优化会话列表\n   这里支持请拍板怎么选的快捷入口。\n2. 清理历史缓存\n\t等你确认后自动归档旧文件。",
+			want: false,
+		},
+		{
+			name: "neg_named_options_with_generic_receipt_no_question_mark",
+			text: "方案 A：纯内存缓存\n方案 B：持久化落盘\n以上对比已同步文档，请确认收悉。",
+			want: false,
+		},
+		{
+			name: "neg_numbered_list_with_generic_receipt_no_question_mark",
+			text: "1. 修改了服务端接口\n2. 补充了单元测试\n以上改动已合入，请确认收悉。",
+			want: false,
+		},
+		{
+			name: "neg_en_named_options_generic_confirm_no_question_mark",
+			text: "Option A: Memory cache\nOption B: Disk cache\nSummary uploaded to wiki, please confirm receipt.",
+			want: false,
+		},
+		{
+			name: "neg_chinese_and_circle_list_items_with_cue_inside_item",
+			text: "功能清单：\n一、支持自动重连\n二、新增「请拍板」快捷按钮\n① 兼容旧版本\n⑤ 新增请拍板弹窗",
+			want: false,
+		},
+		{
+			name: "neg_declarative_no_list_no_question_mark",
+			text: "本次已完成代码评审，需要你拍板的内容已写入会议纪要。",
+			want: false,
+		},
+		{
+			name: "pos_bold_closing_line_not_treated_as_unordered_bullet",
+			text: "方案 A：原地增量更新\n方案 B：重建索引表\n**请拍板**：采用哪种方式。",
+			want: true,
+		},
+		{
+			name: "pos_closing_line_mentioning_option_names_not_swallowed",
+			text: "方案 A：保留旧接口\n方案 B：切换新协议\n请确认选择方案 A 还是方案 B。",
+			want: true,
+		},
+		{
+			name: "pos_blank_line_breaks_indented_continuation_into_real_closing",
+			text: "1. 方案一：立即上线\n   附带灰度回滚开关\n2. 方案二：延期一周\n\n  你倾向采用哪种方式？",
+			want: true,
+		},
+		{
+			name: "pos_unordered_markdown_options_with_strong_direct_ask",
+			text: "- **Option A**: Keep legacy payload\n- **Option B**: Switch to v2 payload\nPlease confirm which option you prefer.",
+			want: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := detectNaturalLanguageNeedsReview(tc.text); got != tc.want {
+				t.Fatalf("detectNaturalLanguageNeedsReview(%q) = %v, want %v", tc.text, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestVoicePushDetectMainReplyDecisionAligned(t *testing.T) {
+	// 1. Bare "拍板" / "决定" / "是否需要" / "请确认收悉" in ordinary reports MUST NOT trigger hasDecision.
+	negTexts := []string{
+		"进展汇报：\n1. 完成服务端改动\n2. 支持用户随时插话、拍板或 @指定席位 追问续开下一轮",
+		"已完成部署，团队已决定沿用当前方案，请确认收悉。",
+		"修复了缓存问题，是否需要后续优化已记入 backlog。",
+		"已更新示例：\n```text\n方案 A：内存\n方案 B：落盘\n请确认选哪个？\n```\n文档已提交。",
+	}
+	for _, txt := range negTexts {
+		if detectMainReplyDecision(txt, stateIdle, "", nil) {
+			t.Fatalf("detectMainReplyDecision falsely flagged non-decision text: %q", txt)
+		}
+	}
+
+	// 2. Real decision prompt (raw text with newlines), needs_review state, or structured questions MUST return true.
+	if !detectMainReplyDecision("方案 A：快\n方案 B：稳\n请确认选择方案 A 还是方案 B。", stateIdle, "", nil) {
+		t.Fatalf("expected true for real multi-option decision text")
+	}
+	if !detectMainReplyDecision("普通文本", stateNeedsReview, reasonPermissionReview, nil) {
+		t.Fatalf("expected true when runState == needs_review")
+	}
+	if !detectMainReplyDecision("普通文本", stateIdle, "", []AgyQuestion{{Question: "选哪一个？"}}) {
+		t.Fatalf("expected true when structured questions are present")
+	}
+}
+
+func TestResolveSessionStateReviewKindPriorityAndTargetSeq(t *testing.T) {
+	// 1. auth_prompt beats everything and never sets ReviewTargetSeq.
+	svAuth := resolveSessionState(sessionStateInputs{
+		TranscriptState:  stateNeedsReview,
+		TranscriptReason: reasonQuestionSelect,
+		StateSeq:         12,
+		ReviewTargetSeq:  10,
+		HookState:        stateNeedsReview,
+		HookReason:       reasonPermissionReview,
+		AuthPrompt:       &PendingAuthPrompt{Kind: "tui_confirm"},
+		Dismissed:        true,
+	})
+	if svAuth.State != stateNeedsReview || svAuth.ReviewKind != reviewKindAuthPrompt || svAuth.ReviewTargetSeq != 0 || svAuth.Reason != reasonDirTrust {
+		t.Fatalf("auth_prompt precedence failed: %+v", svAuth)
+	}
+
+	// 2. Structured question card beats concurrent permission_hook (e.g. Claude AskUserQuestion + elicitation_dialog).
+	svQ := resolveSessionState(sessionStateInputs{
+		TranscriptState:  stateNeedsReview,
+		TranscriptReason: reasonQuestionSelect,
+		StateSeq:         15,
+		ReviewTargetSeq:  11,
+		HookState:        stateNeedsReview,
+		HookReason:       reasonPermissionReview,
+	})
+	if svQ.State != stateNeedsReview || svQ.ReviewKind != reviewKindQuestion || svQ.Reason != reasonQuestionSelect || svQ.ReviewTargetSeq != 11 {
+		t.Fatalf("question should beat permission_hook with exact seq=11, got %+v", svQ)
+	}
+
+	// 3. Structured plan_review beats concurrent permission_hook and falls back to StateSeq if ReviewTargetSeq==0.
+	svPlan := resolveSessionState(sessionStateInputs{
+		TranscriptState:  stateNeedsReview,
+		TranscriptReason: reasonPlanReview,
+		StateSeq:         9,
+		ReviewTargetSeq:  0,
+		HookState:        stateNeedsReview,
+		HookReason:       reasonPermissionReview,
+	})
+	if svPlan.State != stateNeedsReview || svPlan.ReviewKind != reviewKindPlanReview || svPlan.Reason != reasonPlanReview || svPlan.ReviewTargetSeq != 9 {
+		t.Fatalf("plan_review should beat permission_hook with fallback seq=9, got %+v", svPlan)
+	}
+
+	// 4. Pure permission_hook (no structured transcript card) yields permission_hook + ReviewTargetSeq=0.
+	svHook := resolveSessionState(sessionStateInputs{
+		TranscriptState:  stateNeedsReview,
+		TranscriptReason: reasonDecisionPending,
+		StateSeq:         6,
+		ReviewTargetSeq:  6,
+		HookState:        stateNeedsReview,
+		HookReason:       reasonPermissionReview,
+	})
+	if svHook.State != stateNeedsReview || svHook.ReviewKind != reviewKindPermissionHook || svHook.ReviewTargetSeq != 0 {
+		t.Fatalf("permission_hook should beat NL decision_text with ReviewTargetSeq=0, got %+v", svHook)
+	}
+
+	// 5. NL decision_text only fires when idle, yielding decision_text + exact ReviewTargetSeq.
+	svNL := resolveSessionState(sessionStateInputs{
+		TranscriptState:  stateNeedsReview,
+		TranscriptReason: reasonDecisionPending,
+		StateSeq:         8,
+		ReviewTargetSeq:  7,
+	})
+	if svNL.State != stateNeedsReview || svNL.ReviewKind != reviewKindDecisionText || svNL.ReviewTargetSeq != 7 {
+		t.Fatalf("decision_text failed: %+v", svNL)
+	}
+
+	// 6. AStudio approval/question MUST NEVER fall back to StateSeq (sc.Revision).
+	svAStudio := resolveSessionState(sessionStateInputs{
+		TranscriptState:  stateNeedsReview,
+		TranscriptReason: "approval",
+		StateSeq:         98765,
+		ReviewTargetSeq:  0,
+	})
+	if svAStudio.State != stateNeedsReview || svAStudio.ReviewKind != reviewKindQuestion || svAStudio.ReviewTargetSeq != 0 {
+		t.Fatalf("AStudio approval must map to reviewKindQuestion and NEVER fall back to StateSeq=98765, got %+v", svAStudio)
+	}
+	svAStudioLoaded := resolveSessionState(sessionStateInputs{
+		TranscriptState:  stateNeedsReview,
+		TranscriptReason: "question",
+		StateSeq:         98765,
+		ReviewTargetSeq:  4,
+	})
+	if svAStudioLoaded.ReviewKind != reviewKindQuestion || svAStudioLoaded.ReviewTargetSeq != 4 {
+		t.Fatalf("AStudio question should preserve exact ReviewTargetSeq=4, got %+v", svAStudioLoaded)
+	}
+
+	// 7. Non-needs_review (dismissed / running / error / waiting / idle) MUST have empty ReviewKind and ReviewTargetSeq=0.
+	svDismissed := resolveSessionState(sessionStateInputs{
+		TranscriptState:  stateNeedsReview,
+		TranscriptReason: reasonDecisionPending,
+		StateSeq:         8,
+		ReviewTargetSeq:  8,
+		Dismissed:        true,
+	})
+	if svDismissed.State != stateIdle || svDismissed.ReviewKind != "" || svDismissed.ReviewTargetSeq != 0 {
+		t.Fatalf("dismissed session must clear review fields, got %+v", svDismissed)
+	}
+	svRunning := resolveSessionState(sessionStateInputs{
+		TranscriptState:  stateNeedsReview,
+		TranscriptReason: reasonDecisionPending,
+		StateSeq:         8,
+		ReviewTargetSeq:  8,
+		HookState:        stateRunning,
+	})
+	if svRunning.State != stateRunning || svRunning.ReviewKind != "" || svRunning.ReviewTargetSeq != 0 {
+		t.Fatalf("running session must clear review fields, got %+v", svRunning)
+	}
+}
+
+func TestDeriveRichRunStateDetailAnd24hTTLZeroesReviewFields(t *testing.T) {
+	now := time.Now()
+
+	// ask_question running tool at seq=5 -> exact reviewTargetSeq=5
+	itemsQ := []AgyChatItem{
+		{Seq: 1, Role: "user", Content: "hi", Status: "done"},
+		{Seq: 5, Role: "tool", Status: "running", Tools: []AgyChatTool{{Name: "ask_question", Status: "running"}}, Questions: []AgyQuestion{{Question: "A or B?"}}},
+	}
+	st, r, seq := deriveRichRunStateDetail(itemsQ, stateRunning, now)
+	if st != stateNeedsReview || r != reasonQuestionSelect || seq != 5 {
+		t.Fatalf("ask_question detail got (%q, %q, %d), want (needs_review, 问题选择, 5)", st, r, seq)
+	}
+
+	// ExitPlanMode running tool at seq=6 -> exact reviewTargetSeq=6
+	itemsPlan := []AgyChatItem{
+		{Seq: 1, Role: "user", Content: "plan", Status: "done"},
+		{Seq: 6, Role: "tool", Status: "running", Tools: []AgyChatTool{{Name: "ExitPlanMode", Status: "running"}}},
+	}
+	st, r, seq = deriveRichRunStateDetail(itemsPlan, stateRunning, now)
+	if st != stateNeedsReview || r != reasonPlanReview || seq != 6 {
+		t.Fatalf("ExitPlanMode detail got (%q, %q, %d), want (needs_review, 计划审批, 6)", st, r, seq)
+	}
+
+	// Cache hit + 24h TTL expiry zeroes reviewTargetSeq and ReviewKind cleanly.
+	setupIsolatedBrainEnv(t)
+	mgr := newAgyManager()
+	convID := "12345678-2222-3333-4444-555555555555"
+	tp := writeTestAgyTranscript(t, convID, []string{
+		`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"选方案"}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"方案 A：快\n方案 B：稳\n请确认选择方案 A 还是方案 B。"}`,
+	}, now.Add(-1*time.Hour))
+
+	parsed1, err := mgr.getParsedTranscript(convID)
+	if err != nil {
+		t.Fatalf("getParsedTranscript #1: %v", err)
+	}
+	if parsed1.runState != stateNeedsReview || parsed1.reviewTargetSeq != 1 {
+		t.Fatalf("expected needs_review with reviewTargetSeq=1, got (%q, %d)", parsed1.runState, parsed1.reviewTargetSeq)
+	}
+
+	// Expire transcript beyond 24h; simulate stale cache entry with old modNano so cache-hit cutoff path executes!
+	expired := now.Add(-26 * time.Hour)
+	if err := os.Chtimes(tp, expired, expired); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(tp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.mu.Lock()
+	c := mgr.transcriptCache[convID]
+	c.modNano = fi.ModTime().UnixNano()
+	mgr.transcriptCache[convID] = c
+	mc := mgr.metaCache[convID]
+	mc.modNano = fi.ModTime().UnixNano()
+	mgr.metaCache[convID] = mc
+	mgr.mu.Unlock()
+
+	parsedExpired, err := mgr.getParsedTranscript(convID)
+	if err != nil {
+		t.Fatalf("getParsedTranscript expired: %v", err)
+	}
+	if parsedExpired.runState != stateIdle || parsedExpired.stateReason != "" || parsedExpired.reviewTargetSeq != 0 {
+		t.Fatalf("expired transcript cache hit must zero reviewTargetSeq, got state=%q reason=%q targetSeq=%d", parsedExpired.runState, parsedExpired.stateReason, parsedExpired.reviewTargetSeq)
+	}
+
+	metaExpired := mgr.summarizeConversationMetaCached(convID, fi)
+	if metaExpired.RunState != stateIdle || metaExpired.StateReason != "" || metaExpired.ReviewKind != "" || metaExpired.ReviewTargetSeq != 0 {
+		t.Fatalf("expired meta cache hit must zero ReviewKind & ReviewTargetSeq, got %+v", metaExpired)
+	}
+}
+
+func TestAStudioReviewKindAndTargetSeqNeverUsesRevision(t *testing.T) {
+	setupIsolatedBrainEnv(t)
+
+	am := newAStudioManager(nil, nil)
+	am.mu.Lock()
+	am.desktopOnline = true
+	am.pidBySession["sess-loaded"] = astudioVirtualPIDMin + 1
+	am.pidBySession["sess-unloaded"] = astudioVirtualPIDMin + 2
+	am.pidBySession["sess-idle"] = astudioVirtualPIDMin + 3
+	am.sessions["sess-loaded"] = &astudioSessionCache{
+		Summary: astudioSessionSummaryWire{
+			ID:                  "sess-loaded",
+			Title:               "Loaded Approval",
+			HasPendingApprovals: true,
+			UpdatedAt:           time.Now().UTC().Format(time.RFC3339),
+		},
+		Turns: []astudioTurnWire{{
+			TurnID: "turn-1",
+			State:  "waiting",
+			Messages: []astudioMessageWire{
+				{ID: "m1", Role: "user", Text: "run tool"},
+				{ID: "m2", Role: "assistant", Text: "requesting approval"},
+			},
+		}},
+		WaitingItems: []astudioWaitingItemWire{{
+			WaitingItemID: "w-1",
+			Kind:          "approval",
+			Title:         "Run command",
+		}},
+		Revision: 98765,
+	}
+	am.sessions["sess-unloaded"] = &astudioSessionCache{
+		Summary: astudioSessionSummaryWire{
+			ID:                  "sess-unloaded",
+			Title:               "Unloaded Approval",
+			HasPendingApprovals: true,
+			UpdatedAt:           time.Now().UTC().Format(time.RFC3339),
+		},
+		Revision: 54321,
+	}
+	am.sessions["sess-idle"] = &astudioSessionCache{
+		Summary: astudioSessionSummaryWire{
+			ID:        "sess-idle",
+			Title:     "Idle Session",
+			UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+		},
+		Revision: 11111,
+	}
+	am.mu.Unlock()
+
+	tabs, convs := am.ListTabsAndConversations()
+	tabByConv := map[string]AgyTabSummary{}
+	for _, tb := range tabs {
+		tabByConv[tb.ConversationID] = tb
+	}
+	convByID := map[string]AgyConversationSummary{}
+	for _, cv := range convs {
+		convByID[cv.ConversationID] = cv
+	}
+
+	// Loaded approval: review_kind=question, review_target_seq=2 (NOT 98765!).
+	tbLoaded := tabByConv["astudio:sess-loaded"]
+	if tbLoaded.RunState != stateNeedsReview || tbLoaded.ReviewKind != reviewKindQuestion || tbLoaded.ReviewTargetSeq != 2 {
+		t.Fatalf("loaded AStudio tab expected question/targetSeq=2 (never revision 98765), got %+v", tbLoaded)
+	}
+	cvLoaded := convByID["astudio:sess-loaded"]
+	if cvLoaded.ReviewKind != reviewKindQuestion || cvLoaded.ReviewTargetSeq != 2 {
+		t.Fatalf("loaded AStudio conv expected question/targetSeq=2, got %+v", cvLoaded)
+	}
+
+	// Unloaded approval: review_kind=question, review_target_seq=0 (NEVER 54321!).
+	tbUnloaded := tabByConv["astudio:sess-unloaded"]
+	if tbUnloaded.ReviewKind != reviewKindQuestion || tbUnloaded.ReviewTargetSeq != 0 {
+		t.Fatalf("unloaded AStudio tab expected question/targetSeq=0 (never revision 54321), got %+v", tbUnloaded)
+	}
+
+	// Idle AStudio: empty review_kind & 0 review_target_seq.
+	tbIdle := tabByConv["astudio:sess-idle"]
+	if tbIdle.ReviewKind != "" || tbIdle.ReviewTargetSeq != 0 {
+		t.Fatalf("idle AStudio tab must omit review fields, got %+v", tbIdle)
+	}
+
+	// GetTranscript verifies ct.reviewTargetSeq == 2 and ct.stateSeq == 98765.
+	ct, pq, _, err := am.GetTranscript("sess-loaded")
+	if err != nil {
+		t.Fatalf("GetTranscript: %v", err)
+	}
+	if ct.reviewTargetSeq != 2 || pq == nil || pq.Seq != 2 || ct.stateSeq != 98765 {
+		t.Fatalf("GetTranscript mismatch: reviewTargetSeq=%d pq=%+v stateSeq=%d", ct.reviewTargetSeq, pq, ct.stateSeq)
+	}
+
+	// HTTP /api/agy/chat & WS /ws/agy/chat for AStudio emit review_kind="question" and review_target_seq=2.
+	mux := http.NewServeMux()
+	mgr := registerAgyChatRoutes(t.Context(), mux, func(http.ResponseWriter, *http.Request) bool { return true }, func(uint32) string { return "" })
+	mgr.astudio = am
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/agy/chat?conversation_id=astudio:sess-loaded", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/agy/chat astudio status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var httpDoc map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &httpDoc); err != nil {
+		t.Fatal(err)
+	}
+	if httpDoc["review_kind"] != reviewKindQuestion || int(httpDoc["review_target_seq"].(float64)) != 2 {
+		t.Fatalf("HTTP AStudio chat expected review_kind=question review_target_seq=2, got %+v", httpDoc)
+	}
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/agy/chat?conversation_id=astudio:sess-loaded"
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("ws dial astudio failed: %v", err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "done")
+	_, rawWS, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("ws read astudio snapshot failed: %v", err)
+	}
+	var wsDoc map[string]any
+	if err := json.Unmarshal(rawWS, &wsDoc); err != nil {
+		t.Fatal(err)
+	}
+	if wsDoc["review_kind"] != reviewKindQuestion || int(wsDoc["review_target_seq"].(float64)) != 2 {
+		t.Fatalf("WS AStudio snapshot expected review_kind=question review_target_seq=2, got %+v", wsDoc)
+	}
+}
+
+func TestHTTPThreeBranchesDismissAndWSFourBranchesCurHash(t *testing.T) {
+	setupIsolatedBrainEnv(t)
+
+	mux := http.NewServeMux()
+	mgr := registerAgyChatRoutes(t.Context(), mux, func(http.ResponseWriter, *http.Request) bool { return true }, func(uint32) string { return "" })
+
+	selfPID := uint32(os.Getpid())
+	now := time.Now().Truncate(time.Second)
+	info := SessionInfo{
+		PID:       selfPID,
+		Title:     "review-tab",
+		Cwd:       t.TempDir(),
+		StartedAt: now,
+	}
+	infoBytes, err := json.Marshal(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+				if typ, _, rerr := readFrame(c); rerr == nil && typ == msgInfoReq {
+					_ = writeFrame(c, msgInfoResp, infoBytes)
+				}
+			}(conn)
+		}
+	}()
+	sp, err := writeSessionFile(SessionFile{
+		PID:       selfPID,
+		Addr:      ln.Addr().String(),
+		Token:     "tok",
+		Title:     info.Title,
+		Shell:     "pwsh",
+		Cwd:       info.Cwd,
+		StartedAt: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(sp)
+
+	// HTTP Branch 1: unbound/fresh tab (Cleared=true, Source="new") with active auth prompt -> review_kind=auth_prompt, review_target_seq omitted.
+	setClearedNewTab := func() {
+		mgr.mu.Lock()
+		mgr.bindingsByWT[selfPID] = agyBinding{
+			WTPID:            selfPID,
+			AgentPID:         selfPID,
+			SessionStartedAt: now,
+			Provider:         providerAgy,
+			Source:           "new",
+			Cleared:          true,
+			ClearedAt:        now,
+			UpdatedAt:        now,
+		}
+		mgr.mu.Unlock()
+	}
+	setClearedNewTab()
+	if opened := mgr.authPrompts.OpenBrokerEvent(selfPID, PendingAuthPrompt{
+		Kind:       "pty_secret",
+		Title:      "请输入密码",
+		SourceHint: "Password:",
+		EchoState:  "disabled",
+	}); opened == nil {
+		t.Fatalf("OpenBrokerEvent pty_secret returned nil")
+	}
+	rec1 := httptest.NewRecorder()
+	mux.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/agy/chat?pid=%d", selfPID), nil))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("branch1 status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+	var doc1 map[string]any
+	if err := json.Unmarshal(rec1.Body.Bytes(), &doc1); err != nil {
+		t.Fatal(err)
+	}
+	if doc1["review_kind"] != reviewKindAuthPrompt {
+		t.Fatalf("branch1 expected review_kind=auth_prompt, got %+v", doc1)
+	}
+	if _, hasTarget := doc1["review_target_seq"]; hasTarget {
+		t.Fatalf("branch1 auth_prompt must omit review_target_seq, got %v", doc1["review_target_seq"])
+	}
+
+	// Dismiss endpoint when auth_prompt is active must still return review_kind=auth_prompt.
+	dismissAuthBody, _ := json.Marshal(map[string]any{"wt_pid": selfPID})
+	recDismissAuth := httptest.NewRecorder()
+	mux.ServeHTTP(recDismissAuth, httptest.NewRequest(http.MethodPost, "/api/agy/state/dismiss", bytes.NewReader(dismissAuthBody)))
+	var dAuthDoc map[string]any
+	_ = json.Unmarshal(recDismissAuth.Body.Bytes(), &dAuthDoc)
+	if dAuthDoc["run_state"] != stateNeedsReview || dAuthDoc["review_kind"] != reviewKindAuthPrompt {
+		t.Fatalf("dismiss with active auth_prompt must retain review_kind=auth_prompt, got %+v", dAuthDoc)
+	}
+	mgr.authPrompts.ClearBrokerEvent(selfPID)
+	mgr.dismissed.Clear("", selfPID)
+
+	// HTTP Branch 2: fresh bound conversation with no transcript on disk + permission_hook -> review_kind=permission_hook.
+	freshConvID := "aaaaaaaa-0000-4000-8000-000000000099"
+	mgr.setBinding(agyBinding{
+		WTPID:            selfPID,
+		SessionStartedAt: now,
+		Provider:         providerAgy,
+		ConversationID:   freshConvID,
+		Source:           "hook",
+		RunState:         stateNeedsReview,
+		StateReason:      reasonPermissionReview,
+		UpdatedAt:        now,
+	})
+	rec2 := httptest.NewRecorder()
+	mux.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/api/agy/chat?conversation_id="+freshConvID, nil))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("branch2 status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+	var doc2 map[string]any
+	if err := json.Unmarshal(rec2.Body.Bytes(), &doc2); err != nil {
+		t.Fatal(err)
+	}
+	if doc2["review_kind"] != reviewKindPermissionHook {
+		t.Fatalf("branch2 expected review_kind=permission_hook, got %+v", doc2)
+	}
+	if _, hasTarget := doc2["review_target_seq"]; hasTarget {
+		t.Fatalf("branch2 permission_hook must omit review_target_seq, got %v", doc2["review_target_seq"])
+	}
+
+	// HTTP Branch 3: normal transcript with decision_text at seq=2.
+	convID := "bbbbbbbb-0000-4000-8000-000000000088"
+	writeTestAgyTranscript(t, convID, []string{
+		`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"评估两个方案"}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"方案 A：快\n方案 B：稳\n请确认选择方案 A 还是方案 B。"}`,
+	}, now)
+	mgr.setBinding(agyBinding{
+		WTPID:            selfPID,
+		SessionStartedAt: now,
+		Provider:         providerAgy,
+		ConversationID:   convID,
+		Source:           "hook",
+		RunState:         stateIdle,
+		UpdatedAt:        now,
+	})
+
+	rec3 := httptest.NewRecorder()
+	mux.ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "/api/agy/chat?conversation_id="+convID, nil))
+	var doc3 map[string]any
+	_ = json.Unmarshal(rec3.Body.Bytes(), &doc3)
+	if doc3["review_kind"] != reviewKindDecisionText || int(doc3["review_target_seq"].(float64)) != 2 {
+		t.Fatalf("branch3 expected decision_text/targetSeq=2, got %+v", doc3)
+	}
+
+	// /api/agy/conversations returns review_kind & review_target_seq on both tabs and conversations.
+	recList := httptest.NewRecorder()
+	mux.ServeHTTP(recList, httptest.NewRequest(http.MethodGet, "/api/agy/conversations", nil))
+	var listResp struct {
+		Tabs          []AgyTabSummary          `json:"tabs"`
+		Conversations []AgyConversationSummary `json:"conversations"`
+	}
+	if err := json.Unmarshal(recList.Body.Bytes(), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	foundConv := false
+	for _, c := range listResp.Conversations {
+		if c.ConversationID == convID {
+			foundConv = true
+			if c.ReviewKind != reviewKindDecisionText || c.ReviewTargetSeq != 2 {
+				t.Fatalf("conversations[%s] expected decision_text/2, got %+v", convID, c)
+			}
+		}
+	}
+	if !foundConv {
+		t.Fatalf("conv %s missing from /api/agy/conversations", convID)
+	}
+
+	// WS test: verify initial snapshot (decision_text, seq=2), then live transition to permission_hook (same seq=2!)
+	// pushes a new frame via curHash + review_kind tracking, then dismiss clears review_kind & review_target_seq!
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/agy/chat?conversation_id=" + convID
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("ws dial failed: %v", err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "done")
+
+	_, rawInit, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("ws read init failed: %v", err)
+	}
+	var initFrame map[string]any
+	_ = json.Unmarshal(rawInit, &initFrame)
+	if initFrame["review_kind"] != reviewKindDecisionText || int(initFrame["review_target_seq"].(float64)) != 2 {
+		t.Fatalf("WS init expected decision_text/2, got %+v", initFrame)
+	}
+
+	// Trigger PermissionRequest hook while transcript & seq=2 stay identical -> review_kind changes decision_text -> permission_hook!
+	mgr.updateHookStateWithMeta(selfPID, 0, convID, "PermissionRequest", "")
+	hookFrame := waitWSFrameMatching(t, ctx, conn, func(f map[string]any) bool {
+		return f["review_kind"] == reviewKindPermissionHook
+	})
+	if _, hasTarget := hookFrame["review_target_seq"]; hasTarget {
+		t.Fatalf("WS permission_hook frame must omit review_target_seq, got %v", hookFrame["review_target_seq"])
+	}
+
+	// Dismiss via HTTP -> WS must push idle frame omitting review_kind & review_target_seq.
+	dismissBody, _ := json.Marshal(map[string]any{"conversation_id": convID, "wt_pid": selfPID})
+	recD := httptest.NewRecorder()
+	mux.ServeHTTP(recD, httptest.NewRequest(http.MethodPost, "/api/agy/state/dismiss", bytes.NewReader(dismissBody)))
+	var dDoc map[string]any
+	_ = json.Unmarshal(recD.Body.Bytes(), &dDoc)
+	if dDoc["run_state"] != stateIdle {
+		t.Fatalf("dismiss expected idle, got %+v", dDoc)
+	}
+	if _, ok := dDoc["review_kind"]; ok {
+		t.Fatalf("dismiss idle must omit review_kind, got %+v", dDoc)
+	}
+	if _, ok := dDoc["review_target_seq"]; ok {
+		t.Fatalf("dismiss idle must omit review_target_seq, got %+v", dDoc)
+	}
+	mgr.notify()
+	idleFrame := waitWSFrameMatching(t, ctx, conn, func(f map[string]any) bool {
+		return f["run_state"] == stateIdle
+	})
+	if _, ok := idleFrame["review_kind"]; ok {
+		t.Fatalf("WS idle frame must omit review_kind, got %+v", idleFrame)
+	}
+	if _, ok := idleFrame["review_target_seq"]; ok {
+		t.Fatalf("WS idle frame must omit review_target_seq, got %+v", idleFrame)
+	}
+
+	// Verify /api/agy/conversations after dismiss also clears historical conv review fields.
+	mgr.mu.Lock()
+	delete(mgr.bindingsByWT, selfPID)
+	mgr.mu.Unlock()
+	recListAfter := httptest.NewRecorder()
+	mux.ServeHTTP(recListAfter, httptest.NewRequest(http.MethodGet, "/api/agy/conversations", nil))
+	var listAfter struct {
+		Conversations []AgyConversationSummary `json:"conversations"`
+	}
+	_ = json.Unmarshal(recListAfter.Body.Bytes(), &listAfter)
+	for _, c := range listAfter.Conversations {
+		if c.ConversationID == convID && (c.RunState != stateIdle || c.ReviewKind != "" || c.ReviewTargetSeq != 0) {
+			t.Fatalf("historical dismissed conv must clear review fields, got %+v", c)
+		}
+	}
+
+	// WS empty-snapshot branch: unbound/fresh tab transitions idle -> auth_prompt via sendEmptySnapshot.
+	setClearedNewTab()
+	emptyWSURL := fmt.Sprintf("ws%s/ws/agy/chat?pid=%d", strings.TrimPrefix(srv.URL, "http"), selfPID)
+	emptyConn, _, err := websocket.Dial(ctx, emptyWSURL, nil)
+	if err != nil {
+		t.Fatalf("ws dial empty tab failed: %v", err)
+	}
+	defer emptyConn.Close(websocket.StatusNormalClosure, "done")
+
+	_, rawEmpty1, err := emptyConn.Read(ctx)
+	if err != nil {
+		t.Fatalf("ws read empty init failed: %v", err)
+	}
+	var emptyDoc1 map[string]any
+	_ = json.Unmarshal(rawEmpty1, &emptyDoc1)
+	if emptyDoc1["run_state"] != stateIdle {
+		t.Fatalf("empty WS init expected idle, got %+v", emptyDoc1)
+	}
+	if _, hasRK := emptyDoc1["review_kind"]; hasRK {
+		t.Fatalf("empty WS idle frame must omit review_kind, got %+v", emptyDoc1)
+	}
+
+	if opened := mgr.authPrompts.OpenBrokerEvent(selfPID, PendingAuthPrompt{
+		Kind:       "pty_secret",
+		Title:      "请输入 SSH 密码",
+		SourceHint: "Password:",
+		EchoState:  "disabled",
+	}); opened == nil {
+		t.Fatalf("OpenBrokerEvent pty_secret for empty WS returned nil")
+	}
+	mgr.notify()
+	emptyAuthFrame := waitWSFrameMatching(t, ctx, emptyConn, func(f map[string]any) bool {
+		return f["review_kind"] == reviewKindAuthPrompt
+	})
+	if _, hasTarget := emptyAuthFrame["review_target_seq"]; hasTarget {
+		t.Fatalf("empty WS auth_prompt must omit review_target_seq, got %+v", emptyAuthFrame)
+	}
+	mgr.authPrompts.ClearBrokerEvent(selfPID)
 }

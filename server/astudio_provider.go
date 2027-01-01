@@ -1557,6 +1557,13 @@ func (m *astudioManager) ListTabsAndConversations() ([]AgyTabSummary, []AgyConve
 		sc := e.sc
 		convID := formatConvID(providerAStudio, e.rawID)
 		runState, stateReason := computeAStudioRunState(sc)
+		var reviewKind string
+		var reviewTargetSeq int
+		if runState == stateNeedsReview {
+			items := buildAStudioChatItems(sc)
+			pq := buildAStudioPendingQuestion(sc, len(items))
+			reviewKind, reviewTargetSeq = astudioReviewMeta(runState, stateReason, items, pq)
+		}
 		title := strings.TrimSpace(sc.Summary.Title)
 		if title == "" {
 			title = "AStudio 对话"
@@ -1577,38 +1584,61 @@ func (m *astudioManager) ListTabsAndConversations() ([]AgyTabSummary, []AgyConve
 			boundPID = vpid
 			activeCount++
 			tabs = append(tabs, AgyTabSummary{
-				WTPID:          vpid,
-				HasAgy:         true,
-				Provider:       providerAStudio,
-				Title:          title,
-				Cwd:            cwd,
-				ConversationID: convID,
-				BindSource:     "astudio-remote",
-				RunState:       runState,
-				StateReason:    stateReason,
-				StateSeq:       int(sc.Revision),
-				Preview:        preview,
-				UpdatedAt:      updatedAt,
-				LastActiveAt:   e.ts,
+				WTPID:           vpid,
+				HasAgy:          true,
+				Provider:        providerAStudio,
+				Title:           title,
+				Cwd:             cwd,
+				ConversationID:  convID,
+				BindSource:      "astudio-remote",
+				RunState:        runState,
+				StateReason:     stateReason,
+				StateSeq:        int(sc.Revision),
+				ReviewKind:      reviewKind,
+				ReviewTargetSeq: reviewTargetSeq,
+				Preview:         preview,
+				UpdatedAt:       updatedAt,
+				LastActiveAt:    e.ts,
 			})
 		}
 
 		convs = append(convs, AgyConversationSummary{
-			ConversationID: convID,
-			Provider:       providerAStudio,
-			Title:          title,
-			Cwd:            cwd,
-			Preview:        preview,
-			UpdatedAt:      updatedAt,
-			LastActiveAt:   e.ts,
-			MessageCount:   countAStudioMessages(sc),
-			BoundPID:       boundPID,
-			RunState:       runState,
-			StateReason:    stateReason,
-			StateSeq:       int(sc.Revision),
+			ConversationID:  convID,
+			Provider:        providerAStudio,
+			Title:           title,
+			Cwd:             cwd,
+			Preview:         preview,
+			UpdatedAt:       updatedAt,
+			LastActiveAt:    e.ts,
+			MessageCount:    countAStudioMessages(sc),
+			BoundPID:        boundPID,
+			RunState:        runState,
+			StateReason:     stateReason,
+			StateSeq:        int(sc.Revision),
+			ReviewKind:      reviewKind,
+			ReviewTargetSeq: reviewTargetSeq,
 		})
 	}
 	return tabs, convs
+}
+
+// astudioReviewMeta computes structured review_kind and message-level review_target_seq
+// for AStudio sessions. It NEVER uses sc.Revision as a message seq.
+func astudioReviewMeta(runState, stateReason string, items []AgyChatItem, pendingQ *AgyPendingQuestion) (string, int) {
+	if runState != stateNeedsReview {
+		return "", 0
+	}
+	rk := reviewKindFromTranscript(runState, stateReason)
+	if rk == "" || rk == reviewKindPermissionHook {
+		rk = reviewKindQuestion
+	}
+	targetSeq := 0
+	if pendingQ != nil && pendingQ.Seq > 0 {
+		targetSeq = pendingQ.Seq
+	} else if len(items) > 0 {
+		targetSeq = items[len(items)-1].Seq
+	}
+	return rk, targetSeq
 }
 
 // GetTranscript converts an AStudio session cache into iFlyTerm's native cachedTranscript
@@ -1632,6 +1662,7 @@ func (m *astudioManager) GetTranscript(rawID string) (cachedTranscript, *AgyPend
 	runState, stateReason := computeAStudioRunState(sc)
 	items := buildAStudioChatItems(sc)
 	pendingQ := buildAStudioPendingQuestion(sc, len(items))
+	_, reviewTargetSeq := astudioReviewMeta(runState, stateReason, items, pendingQ)
 	rev := int(sc.Revision)
 	m.mu.RUnlock()
 
@@ -1639,13 +1670,14 @@ func (m *astudioManager) GetTranscript(rawID string) (cachedTranscript, *AgyPend
 		vpid = 0
 	}
 	ct := cachedTranscript{
-		items:       items,
-		runState:    runState,
-		stateReason: stateReason,
-		stateSeq:    rev,
-		lastSeq:     len(items),
-		title:       title,
-		accessed:    time.Now(),
+		items:           items,
+		runState:        runState,
+		stateReason:     stateReason,
+		stateSeq:        rev,
+		reviewTargetSeq: reviewTargetSeq,
+		lastSeq:         len(items),
+		title:           title,
+		accessed:        time.Now(),
 	}
 	return ct, pendingQ, vpid, nil
 }

@@ -105,8 +105,10 @@ type AgyTabSummary struct {
 	HasPendingAuth    bool                `json:"has_pending_auth,omitempty"`
 	PendingQueueCount int                 `json:"pending_queue_count,omitempty"`
 	StateReason       string              `json:"state_reason,omitempty"`
-	StateSeq       int                 `json:"state_seq,omitempty"`
-	Preview        string              `json:"preview,omitempty"`
+	StateSeq          int                 `json:"state_seq,omitempty"`
+	ReviewKind        string              `json:"review_kind,omitempty"`
+	ReviewTargetSeq   int                 `json:"review_target_seq,omitempty"`
+	Preview           string              `json:"preview,omitempty"`
 	UpdatedAt      string              `json:"updated_at,omitempty"`
 	StartedAt      int64               `json:"started_at,omitempty"`
 	LastActiveAt   int64               `json:"last_active_at,omitempty"`
@@ -140,10 +142,12 @@ type AgyConversationSummary struct {
 	Role           *SessionRoleSummary `json:"role,omitempty"`
 	MessageCount   int                 `json:"message_count"`
 	BoundPID       uint32              `json:"bound_pid,omitempty"`
-	RunState       string              `json:"run_state"` // "needs_review" | "error" | "running" | "waiting" | "idle"
-	StateReason    string              `json:"state_reason,omitempty"`
-	StateSeq       int                 `json:"state_seq,omitempty"`
-	ActiveTimers   []AgyTimerSummary   `json:"active_timers,omitempty"`
+	RunState        string              `json:"run_state"` // "needs_review" | "error" | "running" | "waiting" | "idle"
+	StateReason     string              `json:"state_reason,omitempty"`
+	StateSeq        int                 `json:"state_seq,omitempty"`
+	ReviewKind      string              `json:"review_kind,omitempty"`
+	ReviewTargetSeq int                 `json:"review_target_seq,omitempty"`
+	ActiveTimers    []AgyTimerSummary   `json:"active_timers,omitempty"`
 	ActiveTasks    []AgyTaskSummary    `json:"active_tasks,omitempty"`
 	DraftText      string                `json:"draft_text,omitempty"`
 	DraftUpdatedAt int64                 `json:"draft_updated_at,omitempty"`
@@ -365,6 +369,7 @@ type cachedTranscript struct {
 	rawRunState           string
 	stateReason           string
 	stateSeq              int
+	reviewTargetSeq       int
 	lastSeq               int
 	title                 string
 	accessed              time.Time
@@ -1054,7 +1059,28 @@ func (m *agyManager) resolveUnifiedSessionStateWithSize(
 	waitingTimers int,
 ) sessionStateView {
 	return m.resolveUnifiedSessionStateInternal(
-		convID, wtPID, transcriptState, transcriptReason, stateSeq, curFileSize,
+		convID, wtPID, transcriptState, transcriptReason, stateSeq, 0, curFileSize,
+		hookState, hookReason, liveTitle, runningTasks, runningSubagents, waitingTimers, false,
+	)
+}
+
+func (m *agyManager) resolveUnifiedSessionStateWithReviewTarget(
+	convID string,
+	wtPID uint32,
+	transcriptState string,
+	transcriptReason string,
+	stateSeq int,
+	reviewTargetSeq int,
+	curFileSize int64,
+	hookState string,
+	hookReason string,
+	liveTitle string,
+	runningTasks int,
+	runningSubagents int,
+	waitingTimers int,
+) sessionStateView {
+	return m.resolveUnifiedSessionStateInternal(
+		convID, wtPID, transcriptState, transcriptReason, stateSeq, reviewTargetSeq, curFileSize,
 		hookState, hookReason, liveTitle, runningTasks, runningSubagents, waitingTimers, false,
 	)
 }
@@ -1073,7 +1099,7 @@ func (m *agyManager) resolveUnifiedSessionStateNonBlocking(
 	waitingTimers int,
 ) sessionStateView {
 	return m.resolveUnifiedSessionStateInternal(
-		convID, wtPID, transcriptState, transcriptReason, stateSeq, 0,
+		convID, wtPID, transcriptState, transcriptReason, stateSeq, 0, 0,
 		hookState, hookReason, liveTitle, runningTasks, runningSubagents, waitingTimers, true,
 	)
 }
@@ -1093,7 +1119,28 @@ func (m *agyManager) resolveUnifiedSessionStateWithSizeNonBlocking(
 	waitingTimers int,
 ) sessionStateView {
 	return m.resolveUnifiedSessionStateInternal(
-		convID, wtPID, transcriptState, transcriptReason, stateSeq, curFileSize,
+		convID, wtPID, transcriptState, transcriptReason, stateSeq, 0, curFileSize,
+		hookState, hookReason, liveTitle, runningTasks, runningSubagents, waitingTimers, true,
+	)
+}
+
+func (m *agyManager) resolveUnifiedSessionStateWithReviewTargetNonBlocking(
+	convID string,
+	wtPID uint32,
+	transcriptState string,
+	transcriptReason string,
+	stateSeq int,
+	reviewTargetSeq int,
+	curFileSize int64,
+	hookState string,
+	hookReason string,
+	liveTitle string,
+	runningTasks int,
+	runningSubagents int,
+	waitingTimers int,
+) sessionStateView {
+	return m.resolveUnifiedSessionStateInternal(
+		convID, wtPID, transcriptState, transcriptReason, stateSeq, reviewTargetSeq, curFileSize,
 		hookState, hookReason, liveTitle, runningTasks, runningSubagents, waitingTimers, true,
 	)
 }
@@ -1104,6 +1151,7 @@ func (m *agyManager) resolveUnifiedSessionStateInternal(
 	transcriptState string,
 	transcriptReason string,
 	stateSeq int,
+	reviewTargetSeq int,
 	curFileSize int64,
 	hookState string,
 	hookReason string,
@@ -1128,6 +1176,7 @@ func (m *agyManager) resolveUnifiedSessionStateInternal(
 		TranscriptState:  transcriptState,
 		TranscriptReason: transcriptReason,
 		StateSeq:         stateSeq,
+		ReviewTargetSeq:  reviewTargetSeq,
 		HookState:        hookState,
 		HookReason:       hookReason,
 		LiveTitle:        liveTitle,
@@ -4725,7 +4774,8 @@ func parseAgyTranscriptIncremental(
 			modTime := postFi.ModTime()
 			runningTool := hasActiveRunningTool(state.items)
 			effectiveRun := applyTranscriptIdleCutoff(state.rawRunState, modTime, runningTool)
-			richRunState, stateReason := deriveRichRunStateWithReason(state.items, effectiveRun, modTime)
+			richRunState, stateReason, reviewTargetSeq := deriveRichRunStateDetail(state.items, effectiveRun, modTime)
+			reviewKind := reviewKindFromTranscript(richRunState, stateReason)
 			title, preview := deriveTitleAndPreview(convID, state.items)
 			planTurnGap := state.planStepsTurnGap
 			planUpdatedAt := state.planStepsUpdatedAt
@@ -4749,6 +4799,7 @@ func parseAgyTranscriptIncremental(
 				rawRunState:           state.rawRunState,
 				stateReason:           stateReason,
 				stateSeq:              state.lastSeq,
+				reviewTargetSeq:       reviewTargetSeq,
 				lastSeq:               state.lastSeq,
 				title:                 title,
 				byteOffset:            state.byteOffset,
@@ -4766,15 +4817,17 @@ func parseAgyTranscriptIncremental(
 				hadHydratedItems:      hadHydrated,
 			}
 			summary := AgyConversationSummary{
-				ConversationID: convID,
-				Provider:       prov,
-				Title:          title,
-				Preview:        preview,
-				UpdatedAt:      modTime.UTC().Format(time.RFC3339),
-				MessageCount:   len(state.items),
-				RunState:       richRunState,
-				StateReason:    stateReason,
-				StateSeq:       state.lastSeq,
+				ConversationID:  convID,
+				Provider:        prov,
+				Title:           title,
+				Preview:         preview,
+				UpdatedAt:       modTime.UTC().Format(time.RFC3339),
+				MessageCount:    len(state.items),
+				RunState:        richRunState,
+				StateReason:     stateReason,
+				StateSeq:        state.lastSeq,
+				ReviewKind:      reviewKind,
+				ReviewTargetSeq: reviewTargetSeq,
 			}
 			return entry, summary, nil
 		}
@@ -4875,7 +4928,8 @@ func parseAgyTranscriptIncremental(
 
 	runningTool := hasActiveRunningTool(state.items)
 	effectiveRun := applyTranscriptIdleCutoff(state.rawRunState, modTime, runningTool)
-	richRunState, stateReason := deriveRichRunStateWithReason(state.items, effectiveRun, modTime)
+	richRunState, stateReason, reviewTargetSeq := deriveRichRunStateDetail(state.items, effectiveRun, modTime)
+	reviewKind := reviewKindFromTranscript(richRunState, stateReason)
 	title, preview := deriveTitleAndPreview(convID, state.items)
 	planTurnGap := state.planStepsTurnGap
 	planUpdatedAt := state.planStepsUpdatedAt
@@ -4900,6 +4954,7 @@ func parseAgyTranscriptIncremental(
 		rawRunState:           state.rawRunState,
 		stateReason:           stateReason,
 		stateSeq:              state.lastSeq,
+		reviewTargetSeq:       reviewTargetSeq,
 		lastSeq:               state.lastSeq,
 		title:                 title,
 		byteOffset:            state.byteOffset,
@@ -4918,15 +4973,17 @@ func parseAgyTranscriptIncremental(
 		hadHydratedItems:      hadHydrated,
 	}
 	summary := AgyConversationSummary{
-		ConversationID: convID,
-		Provider:       prov,
-		Title:          title,
-		Preview:        preview,
-		UpdatedAt:      modTime.UTC().Format(time.RFC3339),
-		MessageCount:   len(state.items),
-		RunState:       richRunState,
-		StateReason:    stateReason,
-		StateSeq:       state.lastSeq,
+		ConversationID:  convID,
+		Provider:        prov,
+		Title:           title,
+		Preview:         preview,
+		UpdatedAt:       modTime.UTC().Format(time.RFC3339),
+		MessageCount:    len(state.items),
+		RunState:        richRunState,
+		StateReason:     stateReason,
+		StateSeq:        state.lastSeq,
+		ReviewKind:      reviewKind,
+		ReviewTargetSeq: reviewTargetSeq,
 	}
 	return entry, summary, nil
 }
@@ -5036,6 +5093,9 @@ func (m *agyManager) getParsedTranscript(convID string) (cachedTranscript, error
 			c.accessedUnixNano.Store(nextMonotonicUnixNano(&m.transcriptLRUClock))
 		}
 		c.runState, c.stateReason = applyRichStateCutoff(c.runState, c.stateReason, fi.ModTime(), c.hasRunningTool)
+		if c.runState != stateNeedsReview {
+			c.reviewTargetSeq = 0
+		}
 		m.mu.RUnlock()
 		return c, nil
 	}
@@ -5065,6 +5125,9 @@ func (m *agyManager) getParsedTranscript(convID string) (cachedTranscript, error
 				prev.accessedUnixNano.Store(nextMonotonicUnixNano(&m.transcriptLRUClock))
 			}
 			prev.runState, prev.stateReason = applyRichStateCutoff(prev.runState, prev.stateReason, curFi.ModTime(), prev.hasRunningTool)
+			if prev.runState != stateNeedsReview {
+				prev.reviewTargetSeq = 0
+			}
 			m.mu.RUnlock()
 			return prev, nil
 		}
@@ -5092,7 +5155,8 @@ func (m *agyManager) getParsedTranscript(convID string) (cachedTranscript, error
 			}
 			runningTool := hasActiveRunningTool(items)
 			runState = applyTranscriptIdleCutoff(runState, curFi.ModTime(), runningTool)
-			richRunState, stateReason := deriveRichRunStateWithReason(items, runState, curFi.ModTime())
+			richRunState, stateReason, reviewTargetSeq := deriveRichRunStateDetail(items, runState, curFi.ModTime())
+			reviewKind := reviewKindFromTranscript(richRunState, stateReason)
 			title, preview := deriveTitleAndPreview(convID, items)
 			planSteps, planStepsTurnGap, planStepsUpdatedAt := derivePlanStepsWithMetaFromItems(items, curFi.ModTime())
 			entry = cachedTranscript{
@@ -5106,26 +5170,29 @@ func (m *agyManager) getParsedTranscript(convID string) (cachedTranscript, error
 				planStepsTurnGap:   planStepsTurnGap,
 				planStepsUpdatedAt: planStepsUpdatedAt,
 				runState:           richRunState,
-				rawRunState:    runState,
-				stateReason:    stateReason,
-				stateSeq:       lastSeq,
-				lastSeq:        lastSeq,
-				title:          title,
+				rawRunState:        runState,
+				stateReason:        stateReason,
+				stateSeq:           lastSeq,
+				reviewTargetSeq:    reviewTargetSeq,
+				lastSeq:            lastSeq,
+				title:              title,
 			}
 			meta = cachedMeta{
 				size:           curSize,
 				modNano:        curModNano,
 				hasRunningTool: runningTool,
 				summary: AgyConversationSummary{
-					ConversationID: convID,
-					Provider:       prov,
-					Title:          title,
-					Preview:        preview,
-					UpdatedAt:      curFi.ModTime().UTC().Format(time.RFC3339),
-					MessageCount:   len(items),
-					RunState:       richRunState,
-					StateReason:    stateReason,
-					StateSeq:       lastSeq,
+					ConversationID:  convID,
+					Provider:        prov,
+					Title:           title,
+					Preview:         preview,
+					UpdatedAt:       curFi.ModTime().UTC().Format(time.RFC3339),
+					MessageCount:    len(items),
+					RunState:        richRunState,
+					StateReason:     stateReason,
+					StateSeq:        lastSeq,
+					ReviewKind:      reviewKind,
+					ReviewTargetSeq: reviewTargetSeq,
 				},
 			}
 		}
@@ -5176,6 +5243,10 @@ func (m *agyManager) summarizeConversationMetaCached(convID string, fi os.FileIn
 	if c, ok := m.metaCache[convID]; ok && c.size == size && c.modNano == modNano {
 		s := c.summary
 		s.RunState, s.StateReason = applyRichStateCutoff(s.RunState, s.StateReason, fi.ModTime(), c.hasRunningTool)
+		if s.RunState != stateNeedsReview {
+			s.ReviewKind = ""
+			s.ReviewTargetSeq = 0
+		}
 		m.mu.RUnlock()
 		return s
 	}
@@ -6369,6 +6440,13 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 			m.dismissed.IsDismissedWithSize(convs[i].ConversationID, 0, convs[i].StateSeq, convFileSize) {
 			convs[i].RunState = stateIdle
 			convs[i].StateReason = ""
+			convs[i].ReviewKind = ""
+			convs[i].ReviewTargetSeq = 0
+		} else if convs[i].RunState == stateNeedsReview && convs[i].ReviewKind == "" {
+			convs[i].ReviewKind = reviewKindFromTranscript(convs[i].RunState, convs[i].StateReason)
+		} else if convs[i].RunState != stateNeedsReview {
+			convs[i].ReviewKind = ""
+			convs[i].ReviewTargetSeq = 0
 		}
 	}
 
@@ -6393,12 +6471,13 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 				if fi := convInfoByID[cid]; fi != nil {
 					convFileSize = fi.Size()
 				}
-				sv := m.resolveUnifiedSessionStateWithSize(
+				sv := m.resolveUnifiedSessionStateWithReviewTarget(
 					cid,
 					tabs[i].WTPID,
 					c.RunState,
 					c.StateReason,
 					c.StateSeq,
+					c.ReviewTargetSeq,
 					convFileSize,
 					tabs[i].RunState,
 					tabs[i].StateReason,
@@ -6415,11 +6494,15 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 				tabs[i].WaitingTimers = wt
 				tabs[i].StateReason = sv.Reason
 				tabs[i].StateSeq = sv.Seq
+				tabs[i].ReviewKind = sv.ReviewKind
+				tabs[i].ReviewTargetSeq = sv.ReviewTargetSeq
 				tabs[i].ActiveTimers = activeTimers
 				tabs[i].ActiveTasks = activeTasks
 				c.RunState = sv.State
 				c.StateReason = sv.Reason
 				c.StateSeq = sv.Seq
+				c.ReviewKind = sv.ReviewKind
+				c.ReviewTargetSeq = sv.ReviewTargetSeq
 				c.ActiveTimers = activeTimers
 				c.ActiveTasks = activeTasks
 				tabs[i].Preview = c.Preview
@@ -6452,6 +6535,8 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 					tabs[i].MainRunState = sv.State
 				}
 				tabs[i].StateReason = sv.Reason
+				tabs[i].ReviewKind = sv.ReviewKind
+				tabs[i].ReviewTargetSeq = sv.ReviewTargetSeq
 				if ct := titleOverrides[cid]; ct != "" {
 					tabs[i].Title = ct
 				}
@@ -6475,6 +6560,8 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 				tabs[i].MainRunState = sv.State
 			}
 			tabs[i].StateReason = sv.Reason
+			tabs[i].ReviewKind = sv.ReviewKind
+			tabs[i].ReviewTargetSeq = sv.ReviewTargetSeq
 		}
 		if m.authPrompts != nil && tabs[i].WTPID != 0 {
 			tabs[i].HasPendingAuth = m.authPrompts.GetForWT(tabs[i].WTPID) != nil
@@ -6700,6 +6787,7 @@ func (m *agyManager) listLiveTabsInternal(getCachedTitle func(uint32) string, in
 		tState := stateIdle
 		tReason := ""
 		tSeq := 0
+		tReviewTargetSeq := 0
 		var tFileSize int64
 		rt, rs, wt := 0, 0, 0
 		var activeTimers []AgyTimerSummary
@@ -6711,6 +6799,7 @@ func (m *agyManager) listLiveTabsInternal(getCachedTitle func(uint32) string, in
 					tState = meta.RunState
 					tReason = meta.StateReason
 					tSeq = meta.StateSeq
+					tReviewTargetSeq = meta.ReviewTargetSeq
 					tFileSize = fi.Size()
 				}
 			}
@@ -6718,9 +6807,9 @@ func (m *agyManager) listLiveTabsInternal(getCachedTitle func(uint32) string, in
 				rt, rs, wt, activeTimers, activeTasks = m.telemetry.getActivityCountsAndActiveItems(convID)
 			}
 		}
-		sv := m.resolveUnifiedSessionStateWithSize(
+		sv := m.resolveUnifiedSessionStateWithReviewTarget(
 			convID, ls.Info.PID,
-			tState, tReason, tSeq, tFileSize,
+			tState, tReason, tSeq, tReviewTargetSeq, tFileSize,
 			hookRunState, hookStateReason, stateTitle,
 			rt, rs, wt,
 		)
@@ -6756,6 +6845,8 @@ func (m *agyManager) listLiveTabsInternal(getCachedTitle func(uint32) string, in
 			PendingQueueCount: pendingQueueCount,
 			StateReason:       sv.Reason,
 			StateSeq:          sv.Seq,
+			ReviewKind:        sv.ReviewKind,
+			ReviewTargetSeq:   sv.ReviewTargetSeq,
 			ActiveTimers:      activeTimers,
 			ActiveTasks:       activeTasks,
 			StartedAt:         startedMs,
@@ -8926,13 +9017,14 @@ func registerAgyChatRoutes(
 		if isValidConvID(cid) && mgr.telemetry != nil {
 			rt, rs, wt = mgr.telemetry.getActivityCountsWithTimers(cid)
 		}
-		tState, tReason, curSeq := stateIdle, "", dismissSeq
+		tState, tReason, curSeq, tReviewTargetSeq := stateIdle, "", dismissSeq, 0
 		if hasParsed {
 			tState = parsed.runState
 			tReason = parsed.stateReason
 			curSeq = parsed.stateSeq
+			tReviewTargetSeq = parsed.reviewTargetSeq
 		}
-		sv := mgr.resolveUnifiedSessionStateWithSize(cid, wtPID, tState, tReason, curSeq, dismissFileSize, hookState, hookReason, liveTitle, rt, rs, wt)
+		sv := mgr.resolveUnifiedSessionStateWithReviewTarget(cid, wtPID, tState, tReason, curSeq, tReviewTargetSeq, dismissFileSize, hookState, hookReason, liveTitle, rt, rs, wt)
 		resp := map[string]any{
 			"ok":              true,
 			"conversation_id": cid,
@@ -8943,6 +9035,12 @@ func registerAgyChatRoutes(
 		}
 		if sv.Reason != "" {
 			resp["state_reason"] = sv.Reason
+		}
+		if sv.ReviewKind != "" {
+			resp["review_kind"] = sv.ReviewKind
+		}
+		if sv.ReviewTargetSeq > 0 {
+			resp["review_target_seq"] = sv.ReviewTargetSeq
 		}
 		_ = json.NewEncoder(w).Encode(resp)
 	})
@@ -9409,6 +9507,12 @@ func registerAgyChatRoutes(
 			if sv.Reason != "" {
 				resp["state_reason"] = sv.Reason
 			}
+			if sv.ReviewKind != "" {
+				resp["review_kind"] = sv.ReviewKind
+			}
+			if sv.ReviewTargetSeq > 0 {
+				resp["review_target_seq"] = sv.ReviewTargetSeq
+			}
 			if mgr.sessionMeta != nil {
 				applyResumeMetaToMap(resp, mgr.sessionMeta.BuildResumeMetaView("", boundPID, "", ""))
 			}
@@ -9467,6 +9571,12 @@ func registerAgyChatRoutes(
 				if sv.Reason != "" {
 					resp["state_reason"] = sv.Reason
 				}
+				if sv.ReviewKind != "" {
+					resp["review_kind"] = sv.ReviewKind
+				}
+				if sv.ReviewTargetSeq > 0 {
+					resp["review_target_seq"] = sv.ReviewTargetSeq
+				}
 				if mgr.sessionMeta != nil {
 					applyResumeMetaToMap(resp, mgr.sessionMeta.BuildResumeMetaView(convID, boundPID, lookupSessionCwd(convID), cwdSourceTranscript))
 				}
@@ -9486,7 +9596,7 @@ func registerAgyChatRoutes(
 		if activeTasks == nil {
 			activeTasks = []AgyTaskSummary{}
 		}
-		sv := mgr.resolveUnifiedSessionStateWithSizeNonBlocking(convID, boundPID, parsed.runState, parsed.stateReason, parsed.stateSeq, parsed.size, hookRunState, hookStateReason, liveTitle, runningTasks, runningSubagents, waitingTimers)
+		sv := mgr.resolveUnifiedSessionStateWithReviewTargetNonBlocking(convID, boundPID, parsed.runState, parsed.stateReason, parsed.stateSeq, parsed.reviewTargetSeq, parsed.size, hookRunState, hookStateReason, liveTitle, runningTasks, runningSubagents, waitingTimers)
 		var (
 			pageItems    []AgyChatItem
 			hasMore      bool
@@ -9563,6 +9673,12 @@ func registerAgyChatRoutes(
 		}
 		if sv.Reason != "" {
 			resp["state_reason"] = sv.Reason
+		}
+		if sv.ReviewKind != "" {
+			resp["review_kind"] = sv.ReviewKind
+		}
+		if sv.ReviewTargetSeq > 0 {
+			resp["review_target_seq"] = sv.ReviewTargetSeq
 		}
 		if windowMode != "" {
 			resp["window_mode"] = windowMode
@@ -10979,6 +11095,8 @@ func registerAgyChatRoutes(
 		var lastSentRun string
 		var lastSentMainRun string
 		var lastSentReason string
+		var lastSentReviewKind string
+		var lastSentReviewTargetSeq int
 		var lastSentHasPlanSteps bool
 		var lastSentPlanStepsUpdatedAt time.Time
 		var lastSentHasPendingPrompt bool
@@ -11044,6 +11162,8 @@ func registerAgyChatRoutes(
 			lastSentBound = bpid
 			lastSentRun = sv.State
 			lastSentReason = sv.Reason
+			lastSentReviewKind = sv.ReviewKind
+			lastSentReviewTargetSeq = sv.ReviewTargetSeq
 			lastTailHash = ""
 			lastQueueRev = qRev
 			lastDismissRev = dRev
@@ -11096,6 +11216,12 @@ func registerAgyChatRoutes(
 			if sv.Reason != "" {
 				frame["state_reason"] = sv.Reason
 			}
+			if sv.ReviewKind != "" {
+				frame["review_kind"] = sv.ReviewKind
+			}
+			if sv.ReviewTargetSeq > 0 {
+				frame["review_target_seq"] = sv.ReviewTargetSeq
+			}
 			if expSum, turnSum, fSig := computeFedStateForWS(cid, bpid); fSig != "" || lastFedSig != "" {
 				lastFedSig = fSig
 				if expSum != nil {
@@ -11144,7 +11270,7 @@ func registerAgyChatRoutes(
 			if !isValidConvID(cid) {
 				liveTitle := mgr.liveTitle(bpid, getCachedTitle)
 				sv := mgr.resolveUnifiedSessionStateNonBlocking("", bpid, stateIdle, "", 0, hookRun, hookReason, liveTitle, 0, 0, 0)
-				if force || !sentInitial || !lastSentEmpty || lastSentConvID != "" || bpid != lastSentBound || qRev != lastQueueRev || draftChanged || sv.State != lastSentRun || sv.Reason != lastSentReason {
+				if force || !sentInitial || !lastSentEmpty || lastSentConvID != "" || bpid != lastSentBound || qRev != lastQueueRev || draftChanged || sv.State != lastSentRun || sv.Reason != lastSentReason || sv.ReviewKind != lastSentReviewKind || sv.ReviewTargetSeq != lastSentReviewTargetSeq {
 					return sendEmptySnapshot("", "", bpid, curDraft, pendingAuth, curAlias, curRole, nil, curResumeMeta, sv)
 				}
 				return true
@@ -11167,8 +11293,13 @@ func registerAgyChatRoutes(
 				if avpid > 0 {
 					bpid = avpid
 				}
+				aReviewKind := reviewKindFromTranscript(parsed.runState, parsed.stateReason)
+				aReviewTargetSeq := 0
+				if parsed.runState == stateNeedsReview {
+					aReviewTargetSeq = parsed.reviewTargetSeq
+				}
 				aRev := mgr.astudio.SessionRevision(rawID)
-				sig := fmt.Sprintf("astudio:%s:%d:%d:%s:%d:%d:%d:%d:%s:%s:%s", cid, aRev, bpid, customTitle, qRev, dRev, curDraft.UpdatedAt, len(curDraft.Text), roleSig, curAlias, tSig)
+				sig := fmt.Sprintf("astudio:%s:%d:%d:%s:%d:%d:%d:%d:%s:%s:%s:%s:%d", cid, aRev, bpid, customTitle, qRev, dRev, curDraft.UpdatedAt, len(curDraft.Text), roleSig, curAlias, tSig, aReviewKind, aReviewTargetSeq)
 				astudioPlanCutoff := effectivePlanStepsIdleStaleCutoff()
 				astudioPlanExpired := lastSentHasPlanSteps &&
 					lastSentMainRun != stateRunning &&
@@ -11176,7 +11307,7 @@ func registerAgyChatRoutes(
 					!lastSentPlanStepsUpdatedAt.IsZero() &&
 					astudioPlanCutoff > 0 &&
 					time.Since(lastSentPlanStepsUpdatedAt) >= astudioPlanCutoff
-				if !force && !convSwitched && !astudioPlanExpired && sig == lastSig && bpid == lastSentBound {
+				if !force && !convSwitched && !astudioPlanExpired && sig == lastSig && bpid == lastSentBound && aReviewKind == lastSentReviewKind && aReviewTargetSeq == lastSentReviewTargetSeq {
 					return true
 				}
 				chatTitle := customTitle
@@ -11208,6 +11339,8 @@ func registerAgyChatRoutes(
 				lastSentRun = parsed.runState
 				lastSentMainRun = parsed.runState
 				lastSentReason = parsed.stateReason
+				lastSentReviewKind = aReviewKind
+				lastSentReviewTargetSeq = aReviewTargetSeq
 				lastSentHasPlanSteps = len(activePlanSteps) > 0
 				if lastSentHasPlanSteps {
 					lastSentPlanStepsUpdatedAt = parsed.planStepsUpdatedAt
@@ -11258,13 +11391,19 @@ func registerAgyChatRoutes(
 				if parsed.stateReason != "" {
 					frame["state_reason"] = parsed.stateReason
 				}
+				if aReviewKind != "" {
+					frame["review_kind"] = aReviewKind
+				}
+				if aReviewTargetSeq > 0 {
+					frame["review_target_seq"] = aReviewTargetSeq
+				}
 				return writeWSJSON(frame) == nil
 			}
 			prov, tp := resolveSessionPath(cid)
 			if tp == "" {
 				liveTitle := mgr.liveTitle(bpid, getCachedTitle)
 				sv := mgr.resolveUnifiedSessionStateNonBlocking(cid, bpid, stateIdle, "", 0, hookRun, hookReason, liveTitle, 0, 0, 0)
-				if bpid != 0 && (force || !sentInitial || !lastSentEmpty || lastSentConvID != cid || bpid != lastSentBound || qRev != lastQueueRev || draftChanged || sv.State != lastSentRun || sv.Reason != lastSentReason) {
+				if bpid != 0 && (force || !sentInitial || !lastSentEmpty || lastSentConvID != cid || bpid != lastSentBound || qRev != lastQueueRev || draftChanged || sv.State != lastSentRun || sv.Reason != lastSentReason || sv.ReviewKind != lastSentReviewKind || sv.ReviewTargetSeq != lastSentReviewTargetSeq) {
 					return sendEmptySnapshot(cid, prov, bpid, curDraft, pendingAuth, curAlias, curRole, curTeam, curResumeMeta, sv)
 				}
 				return true
@@ -11273,7 +11412,7 @@ func registerAgyChatRoutes(
 			if err != nil {
 				liveTitle := mgr.liveTitle(bpid, getCachedTitle)
 				sv := mgr.resolveUnifiedSessionStateNonBlocking(cid, bpid, stateIdle, "", 0, hookRun, hookReason, liveTitle, 0, 0, 0)
-				if bpid != 0 && os.IsNotExist(err) && (force || !sentInitial || !lastSentEmpty || lastSentConvID != cid || bpid != lastSentBound || qRev != lastQueueRev || draftChanged || sv.State != lastSentRun || sv.Reason != lastSentReason) {
+				if bpid != 0 && os.IsNotExist(err) && (force || !sentInitial || !lastSentEmpty || lastSentConvID != cid || bpid != lastSentBound || qRev != lastQueueRev || draftChanged || sv.State != lastSentRun || sv.Reason != lastSentReason || sv.ReviewKind != lastSentReviewKind || sv.ReviewTargetSeq != lastSentReviewTargetSeq) {
 					return sendEmptySnapshot(cid, prov, bpid, curDraft, pendingAuth, curAlias, curRole, curTeam, curResumeMeta, sv)
 				}
 				return true
@@ -11327,7 +11466,7 @@ func registerAgyChatRoutes(
 			if chatTitle == "" {
 				chatTitle = parsed.title
 			}
-			sv := mgr.resolveUnifiedSessionStateWithSizeNonBlocking(cid, bpid, parsed.runState, parsed.stateReason, parsed.stateSeq, parsed.size, hookRun, hookReason, liveTitle, runningTasks, runningSubagents, waitingTimers)
+			sv := mgr.resolveUnifiedSessionStateWithReviewTargetNonBlocking(cid, bpid, parsed.runState, parsed.stateReason, parsed.stateSeq, parsed.reviewTargetSeq, parsed.size, hookRun, hookReason, liveTitle, runningTasks, runningSubagents, waitingTimers)
 			runState := sv.State
 			mainRunState := sv.MainState
 			if mainRunState == "" {
@@ -11370,8 +11509,8 @@ func registerAgyChatRoutes(
 			_, _ = h.Write(rawDraft)
 			_, _ = h.Write(rawPlanSteps)
 			sum := h.Sum(nil)
-			curHash := fmt.Sprintf("%s|%d|%s|%s|%s|%d|%d|%s|%d|%d|%d|%s|%s|%s|%s|%s|%s|%s|%s|%x", cid, bpid, runState, mainRunState, sv.Reason, sv.Seq, len(parsed.items), chatTitle, runningTasks, runningSubagents, waitingTimers, timerSig, taskSig, authSig, roleSig, curAlias, tSig, rmSig, fedSig, sum)
-			if !force && !convSwitched && sentInitial && curHash == lastTailHash && runState == lastSentRun && sv.Reason == lastSentReason && bpid == lastSentBound {
+			curHash := fmt.Sprintf("%s|%d|%s|%s|%s|%s|%d|%d|%d|%s|%d|%d|%d|%s|%s|%s|%s|%s|%s|%s|%s|%x", cid, bpid, runState, mainRunState, sv.Reason, sv.ReviewKind, sv.ReviewTargetSeq, sv.Seq, len(parsed.items), chatTitle, runningTasks, runningSubagents, waitingTimers, timerSig, taskSig, authSig, roleSig, curAlias, tSig, rmSig, fedSig, sum)
+			if !force && !convSwitched && sentInitial && curHash == lastTailHash && runState == lastSentRun && sv.Reason == lastSentReason && sv.ReviewKind == lastSentReviewKind && sv.ReviewTargetSeq == lastSentReviewTargetSeq && bpid == lastSentBound {
 				lastSig = sig
 				lastSentMainRun = mainRunState
 				lastSentHasPlanSteps = len(activePlanSteps) > 0
@@ -11400,6 +11539,8 @@ func registerAgyChatRoutes(
 			lastSentRun = runState
 			lastSentMainRun = mainRunState
 			lastSentReason = sv.Reason
+			lastSentReviewKind = sv.ReviewKind
+			lastSentReviewTargetSeq = sv.ReviewTargetSeq
 			lastSentHasPlanSteps = len(activePlanSteps) > 0
 			if lastSentHasPlanSteps {
 				lastSentPlanStepsUpdatedAt = parsed.planStepsUpdatedAt
@@ -11459,6 +11600,12 @@ func registerAgyChatRoutes(
 			frame["active_fed_turn"] = curFedTurn
 			if sv.Reason != "" {
 				frame["state_reason"] = sv.Reason
+			}
+			if sv.ReviewKind != "" {
+				frame["review_kind"] = sv.ReviewKind
+			}
+			if sv.ReviewTargetSeq > 0 {
+				frame["review_target_seq"] = sv.ReviewTargetSeq
 			}
 			applyResumeMetaToMap(frame, curResumeMeta)
 			return writeWSJSON(frame) == nil
