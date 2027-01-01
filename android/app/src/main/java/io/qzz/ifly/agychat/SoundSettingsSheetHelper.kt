@@ -217,7 +217,6 @@ object SoundSettingsSheetHelper {
         val sheetAlive = AtomicBoolean(true)
         var precachingPackName: String? = null
         var precachingBtnText = ""
-        var activeStoreSheet: BottomSheetDialog? = null
 
         lateinit var renderPacks: (AgySoundPacksPayload?, Boolean) -> Unit
 
@@ -234,14 +233,15 @@ object SoundSettingsSheetHelper {
         }
 
         btnCommunityStore.setOnClickListener {
-            activeStoreSheet?.let { if (it.isShowing) runCatching { it.dismiss() } }
-            activeStoreSheet = showRegistryStoreSheet(
+            val installedSnapshot = localPacks.map { it.name.lowercase(Locale.US) }.toSet()
+            // Close parent sound settings sheet before opening community store so Back returns
+            // directly to the underlying page without layered menu nesting.
+            sheet.dismiss()
+            showRegistryStoreSheet(
                 activity = activity,
                 scope = scope,
-                initialInstalledNames = localPacks.map { it.name.lowercase(Locale.US) }.toSet()
-            ) {
-                reloadLocalPacksAsync()
-            }
+                initialInstalledNames = installedSnapshot
+            ) {}
         }
 
         renderPacks = { payload, loading ->
@@ -385,7 +385,7 @@ object SoundSettingsSheetHelper {
                     }
                     val packId = "${SoundEffectManager.PACK_LOCAL_PREFIX}${lp.name}"
                     addPackOption(packId, lp.displayName, sub, showPreview = true) {
-                        ThemeHelper.showConfirmSheet(
+                        val confirmDlg = ThemeHelper.showConfirmSheet(
                             context = activity,
                             title = "删除本机语音包？",
                             message = "将从手机删除「${lp.displayName}」(${lp.name}) 的本地音频文件。",
@@ -404,6 +404,7 @@ object SoundSettingsSheetHelper {
                                 }
                             }
                         )
+                        GlobalMoreSheetHelper.registerMenuChainSheet(activity, confirmDlg, replacePrevious = false)
                     }
                 }
             }
@@ -536,8 +537,6 @@ object SoundSettingsSheetHelper {
         val cleanup = {
             sheetAlive.set(false)
             fetchJob?.cancel()
-            activeStoreSheet?.let { if (it.isShowing) runCatching { it.dismiss() } }
-            activeStoreSheet = null
             app.removeHostSwitchListener(switchListener)
             if (owner != null && observer != null) {
                 owner.lifecycle.removeObserver(observer)
@@ -548,7 +547,9 @@ object SoundSettingsSheetHelper {
             owner.lifecycle.addObserver(observer)
         }
         sheet.setOnDismissListener { cleanup() }
-        runCatching { sheet.show() }.onFailure { cleanup() }
+        if (!GlobalMoreSheetHelper.safeShowMenuChainSheet(activity, sheet, replacePrevious = true)) {
+            cleanup()
+        }
     }
 
     /**
@@ -873,7 +874,10 @@ object SoundSettingsSheetHelper {
             owner.lifecycle.addObserver(observer)
         }
         sheet.setOnDismissListener { cleanup() }
-        runCatching { sheet.show() }.onFailure { cleanup() }
+        if (!GlobalMoreSheetHelper.safeShowMenuChainSheet(activity, sheet, replacePrevious = true)) {
+            cleanup()
+            return null
+        }
         return sheet
     }
 

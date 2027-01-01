@@ -153,6 +153,26 @@ class MainActivity : AppCompatActivity() {
     private var latestPayload: ConversationsPayload? = null
     private var selectedRoleFilterKey: String = ""
     private var lastRoleFilterSig: String = ""
+    private var activeRoleOverflowSheet: com.google.android.material.bottomsheet.BottomSheetDialog? = null
+    private val roleFilterBarVisibilityListener: (Boolean) -> Unit = { enabled ->
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) {
+                if (!enabled) {
+                    activeRoleOverflowSheet?.let { if (it.isShowing) runCatching { it.dismiss() } }
+                    activeRoleOverflowSheet = null
+                    selectedRoleFilterKey = ""
+                    lastRoleFilterSig = ""
+                    if (::binding.isInitialized) {
+                        binding.barRoleFilter.visibility = View.GONE
+                        binding.barRoleFilter.removeAllViews()
+                    }
+                } else {
+                    lastRoleFilterSig = ""
+                }
+                latestPayload?.let { renderPayload(it) }
+            }
+        }
+    }
     private var selectedAttentionFilter: Wave3AndroidLogic.AttentionFilterMode = Wave3AndroidLogic.AttentionFilterMode.NONE
     private var lastAttentionStripSig: String = ""
     private var searchQuery: String = ""
@@ -198,6 +218,8 @@ class MainActivity : AppCompatActivity() {
             lastFedHostsFetchMs = 0L
             selectedRoleFilterKey = ""
             lastRoleFilterSig = ""
+            activeRoleOverflowSheet?.let { if (it.isShowing) runCatching { it.dismiss() } }
+            activeRoleOverflowSheet = null
             selectedAttentionFilter = Wave3AndroidLogic.AttentionFilterMode.NONE
             lastAttentionStripSig = ""
             if (::binding.isInitialized) {
@@ -508,6 +530,7 @@ class MainActivity : AppCompatActivity() {
 
         val app = AgyChatApp.instance
         app.addHostSwitchListener(hostSwitchListener)
+        app.addRoleFilterBarVisibilityListener(roleFilterBarVisibilityListener)
         connectAttemptStartedAtMs = android.os.SystemClock.elapsedRealtime()
 
         // Delegate SwipeRefreshLayout scroll-up checks to the currently visible layer.
@@ -1574,8 +1597,11 @@ class MainActivity : AppCompatActivity() {
         hostEditorSheet = null
         activeRoleSheet?.dismiss()
         activeRoleSheet = null
+        activeRoleOverflowSheet?.dismiss()
+        activeRoleOverflowSheet = null
         activeAliasSheet?.dismiss()
         activeAliasSheet = null
+        AgyChatApp.instance.removeRoleFilterBarVisibilityListener(roleFilterBarVisibilityListener)
         AgyChatApp.instance.removeHostSwitchListener(hostSwitchListener)
         super.onDestroy()
         scope.cancel()
@@ -3219,9 +3245,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderRoleFilterBar(payload: ConversationsPayload) {
-        val entries = RoleFilterLogic.collectEntries(payload.tabs, payload.conversations)
-        if (entries.isEmpty()) {
-            selectedRoleFilterKey = ""
+        val showBar = AgyChatApp.instance.isShowRoleFilterBarEnabled()
+        val entries = if (showBar) RoleFilterLogic.collectEntries(payload.tabs, payload.conversations) else emptyList()
+        if (!RoleFilterVisibilityLogic.shouldShowRoleFilterBar(showBar, entries.size)) {
+            activeRoleOverflowSheet?.let { if (it.isShowing) runCatching { it.dismiss() } }
+            activeRoleOverflowSheet = null
+            selectedRoleFilterKey = RoleFilterVisibilityLogic.resolveEffectiveRoleFilterKey(false, selectedRoleFilterKey)
             lastRoleFilterSig = ""
             binding.barRoleFilter.visibility = View.GONE
             binding.barRoleFilter.removeAllViews()
@@ -3437,12 +3466,19 @@ class MainActivity : AppCompatActivity() {
                             )
                         }
                     }
-                    ThemeHelper.showActionSheet(
+                    activeRoleOverflowSheet?.let { if (it.isShowing) runCatching { it.dismiss() } }
+                    val overflowSheet = ThemeHelper.showActionSheet(
                         context = this@MainActivity,
                         title = "按会话角色筛选",
                         subtitle = "共 ${entries.size} 类角色",
                         options = actions
                     )
+                    activeRoleOverflowSheet = overflowSheet
+                    overflowSheet.setOnDismissListener {
+                        if (activeRoleOverflowSheet == overflowSheet) {
+                            activeRoleOverflowSheet = null
+                        }
+                    }
                 }
             }
             binding.barRoleFilter.addView(
@@ -4585,7 +4621,7 @@ class MainActivity : AppCompatActivity() {
         sheet.setOnDismissListener {
             if (hostManagerSheet === sheet) hostManagerSheet = null
         }
-        ThemeHelper.safeShowSheet(this, sheet)
+        GlobalMoreSheetHelper.safeShowMenuChainSheet(this, sheet, replacePrevious = true)
     }
 
     private fun showServerUpgradeSheet(
@@ -4680,12 +4716,13 @@ class MainActivity : AppCompatActivity() {
                 append("最近回退：${rb.fromVersion} → ${rb.toVersion}$reasonPart")
             }
         }
-        ThemeHelper.showActionSheet(
+        val upgradeSheet = ThemeHelper.showActionSheet(
             context = this,
             title = sheetTitle,
             subtitle = sheetSubtitle,
             options = options
         )
+        GlobalMoreSheetHelper.registerMenuChainSheet(this, upgradeSheet, replacePrevious = true)
     }
 
     // =========================================================================
@@ -4782,7 +4819,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 val relayHosts = app.listHosts().filter { it.mode == ConnectionMode.RELAY }
                 val names = relayHosts.joinToString("、") { it.name }.ifBlank { "无" }
-                ThemeHelper.showConfirmSheet(
+                val confirmDlg = ThemeHelper.showConfirmSheet(
                     context = this@MainActivity,
                     title = "确认重置全局 E2EE 设备密钥？",
                     message = "此操作将重新生成本机加密密钥对，导致全部 ${relayHosts.size} 台公网中转主机（$names）均需重新扫码配对。",
@@ -4802,6 +4839,7 @@ class MainActivity : AppCompatActivity() {
                         refreshStatusUi()
                     }
                 )
+                GlobalMoreSheetHelper.registerMenuChainSheet(this@MainActivity, confirmDlg, replacePrevious = false)
             }
         }
         val btnLogoutTs = com.google.android.material.button.MaterialButton(
@@ -4813,7 +4851,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 val tsHosts = app.listHosts().filter { it.mode == ConnectionMode.TSNET }
                 val names = tsHosts.joinToString("、") { it.name }.ifBlank { "无" }
-                ThemeHelper.showConfirmSheet(
+                val confirmDlg = ThemeHelper.showConfirmSheet(
                     context = this@MainActivity,
                     title = "确认注销内置 Tailscale 节点？",
                     message = "此操作将清除共享的内置 Tailscale 登录状态，影响全部 ${tsHosts.size} 台 Tailscale 主机（$names），注销后需重新浏览器授权。",
@@ -4833,6 +4871,7 @@ class MainActivity : AppCompatActivity() {
                         refreshStatusUi()
                     }
                 )
+                GlobalMoreSheetHelper.registerMenuChainSheet(this@MainActivity, confirmDlg, replacePrevious = false)
             }
         }
         dangerRow.addView(btnResetRelay, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (8 * dp).toInt() })
@@ -4846,7 +4885,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(scroll)
         sheet.setContentView(root)
         sheet.setOnDismissListener { hideKeyboard(root) }
-        ThemeHelper.safeShowSheet(this, sheet)
+        GlobalMoreSheetHelper.safeShowMenuChainSheet(this, sheet, replacePrevious = true)
     }
 
     // =========================================================================
@@ -6313,7 +6352,7 @@ class MainActivity : AppCompatActivity() {
             if (hostEditorSheet === sheet) hostEditorSheet = null
             hideKeyboard(root)
         }
-        ThemeHelper.safeShowSheet(this, sheet)
+        GlobalMoreSheetHelper.safeShowMenuChainSheet(this, sheet, replacePrevious = true)
     }
 }
 

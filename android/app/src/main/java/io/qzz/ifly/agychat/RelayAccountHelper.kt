@@ -223,8 +223,8 @@ object RelayAccountHelper {
         activity: Activity,
         host: HostProfile,
         onDeleted: () -> Unit
-    ) {
-        if (!isAlive(activity)) return
+    ): com.google.android.material.bottomsheet.BottomSheetDialog? {
+        if (!isAlive(activity)) return null
         val isRelay = host.mode == ConnectionMode.RELAY && host.hasRelayConfigured()
         val msg = if (isRelay && host.relaySub.isNotBlank()) {
             "删除主机「${host.name}」将同时向官方中转解除该电脑的绑定名额并立即断开连接，是否继续？"
@@ -346,7 +346,13 @@ object RelayAccountHelper {
             }
         )
         sheet.setContentView(root)
-        sheet.show()
+        val shown = GlobalMoreSheetHelper.safeShowMenuChainSheet(
+            activity = activity,
+            dialog = sheet,
+            replacePrevious = false,
+            canDismissOnBack = { !inFlight }
+        )
+        return if (shown) sheet else null
     }
 
     private fun refreshAndRetryUnbind(activity: Activity, host: HostProfile, sub: String, onDeleted: () -> Unit) {

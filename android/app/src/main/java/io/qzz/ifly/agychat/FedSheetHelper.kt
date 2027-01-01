@@ -66,6 +66,7 @@ object FedSheetHelper {
         activity: Activity,
         sheet: BottomSheetDialog,
         root: View,
+        replacePrevious: Boolean = true,
         onDismissCleanup: (() -> Unit)? = null
     ) {
         if (activity.isFinishing || activity.isDestroyed) return
@@ -89,7 +90,10 @@ object FedSheetHelper {
             owner?.lifecycle?.removeObserver(observer)
             onDismissCleanup?.invoke()
         }
-        ThemeHelper.safeShowSheet(activity, sheet)
+        if (!GlobalMoreSheetHelper.safeShowMenuChainSheet(activity, sheet, replacePrevious = replacePrevious)) {
+            owner?.lifecycle?.removeObserver(observer)
+            onDismissCleanup?.invoke()
+        }
     }
 
     private fun copyText(context: Context, label: String, text: String, toastMsg: String) {
@@ -443,7 +447,7 @@ object FedSheetHelper {
                 setOnClickListener { cSheet.dismiss() }
             }
             cRoot.addView(makeHorizontalButtonBar(activity, btnCancel, btnConfirm))
-            attachLifecycleAndShow(activity, cSheet, cRoot)
+            attachLifecycleAndShow(activity, cSheet, cRoot, replacePrevious = false)
         }
 
         fun showRenameHostSheet(host: FedHostStatusView) {
@@ -536,7 +540,7 @@ object FedSheetHelper {
                 setOnClickListener { rSheet.dismiss() }
             }
             rRoot.addView(makeHorizontalButtonBar(activity, btnCancel, btnSave))
-            attachLifecycleAndShow(activity, rSheet, rRoot)
+            attachLifecycleAndShow(activity, rSheet, rRoot, replacePrevious = false)
         }
 
         fun showRevokeHostConfirm(host: FedHostStatusView) {
@@ -579,7 +583,7 @@ object FedSheetHelper {
                 setOnClickListener { dSheet.dismiss() }
             }
             dRoot.addView(makeHorizontalButtonBar(activity, btnCancel, btnRevoke))
-            attachLifecycleAndShow(activity, dSheet, dRoot)
+            attachLifecycleAndShow(activity, dSheet, dRoot, replacePrevious = false)
         }
 
         fun buildCodeCopyRow(stepTitle: String, command: String): LinearLayout {
@@ -2097,7 +2101,7 @@ object FedSheetHelper {
                         setOnClickListener { sSheet.dismiss() }
                     }
                     sRoot.addView(makeHorizontalButtonBar(activity, btnSoftCancel, btnSoftConfirm))
-                    attachLifecycleAndShow(activity, sSheet, sRoot)
+                    attachLifecycleAndShow(activity, sSheet, sRoot, replacePrevious = false)
                 } else {
                     executeSave()
                 }
@@ -2604,7 +2608,7 @@ object FedSheetHelper {
                 isClickable = true
                 isFocusable = true
                 setOnClickListener {
-                    ThemeHelper.showActionSheet(
+                    val pickerSheet = ThemeHelper.showActionSheet(
                         context = activity,
                         title = "选择主机 A",
                         options = eligible.map { candidate ->
@@ -2620,6 +2624,7 @@ object FedSheetHelper {
                             }
                         }
                     )
+                    GlobalMoreSheetHelper.registerMenuChainSheet(activity, pickerSheet, replacePrevious = false)
                 }
             }
             stageHost.addView(tvHostA, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -2640,7 +2645,7 @@ object FedSheetHelper {
                 isClickable = true
                 isFocusable = true
                 setOnClickListener {
-                    ThemeHelper.showActionSheet(
+                    val pickerSheet = ThemeHelper.showActionSheet(
                         context = activity,
                         title = "选择目标主机 B",
                         options = otherCandidates.map { candidate ->
@@ -2653,6 +2658,7 @@ object FedSheetHelper {
                             }
                         }
                     )
+                    GlobalMoreSheetHelper.registerMenuChainSheet(activity, pickerSheet, replacePrevious = false)
                 }
             }
             stageHost.addView(tvHostB, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {

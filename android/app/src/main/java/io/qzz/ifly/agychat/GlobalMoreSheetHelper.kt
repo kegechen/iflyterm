@@ -14,6 +14,8 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import androidx.activity.OnBackPressedCallback
+import java.util.WeakHashMap
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -47,6 +49,112 @@ object GlobalMoreSheetHelper {
     private const val OFFICIAL_WEBSITE_URL = "https://term.ifly.qzz.io/"
     private const val GITHUB_REPO_URL = "https://github.com/${AppUpdateManager.REPO_SLUG}"
 
+    private val menuChainTracker = MenuSheetChain<Activity, BottomSheetDialog>()
+    private val menuChainLifecycleBound = WeakHashMap<Activity, Boolean>()
+
+    private fun ensureLifecycleCleanupBound(activity: Activity) {
+        if (menuChainLifecycleBound[activity] == true) return
+        val owner = activity as? LifecycleOwner ?: return
+        menuChainLifecycleBound[activity] = true
+        runCatching {
+            owner.lifecycle.addObserver(object : DefaultLifecycleObserver {
+                override fun onDestroy(owner: LifecycleOwner) {
+                    menuChainLifecycleBound.remove(activity)
+                    dismissMenuChain(activity)
+                }
+            })
+        }
+    }
+
+    /**
+     * Safely shows [dialog] and registers it in [activity]'s "更多" menu chain ONLY when shown.
+     * - When [replacePrevious] is true, previously open menu sheets for [activity] are dismissed
+     *   before presenting [dialog] (single-layer navigation).
+     * - Pressing Back (including Android 14/15 predictive gesture back via `onBackPressedDispatcher`)
+     *   respects [canDismissOnBack] and dismisses the entire active menu chain in one step.
+     */
+    fun safeShowMenuChainSheet(
+        activity: Activity,
+        dialog: BottomSheetDialog,
+        replacePrevious: Boolean = true,
+        canDismissOnBack: () -> Boolean = { true }
+    ): Boolean {
+        if (activity.isFinishing || activity.isDestroyed) return false
+        if (replacePrevious) {
+            dismissMenuChain(activity)
+        }
+        val shown = ThemeHelper.safeShowSheet(activity, dialog)
+        if (shown && dialog.isShowing) {
+            registerMenuChainSheet(
+                activity = activity,
+                dialog = dialog,
+                replacePrevious = false,
+                canDismissOnBack = canDismissOnBack
+            )
+        }
+        return shown
+    }
+
+    /**
+     * Registers an ALREADY-SHOWING menu-flow [BottomSheetDialog] (such as one returned by
+     * `ThemeHelper.showActionSheet` / `ThemeHelper.showConfirmSheet`) into [activity]'s "更多"
+     * menu chain. Never retains unshown dialogs; binds `OnBackPressedCallback` (compatible with
+     * Android 14/15 gesture back) plus `decorView` detach & Activity `onDestroy` cleanup.
+     */
+    fun registerMenuChainSheet(
+        activity: Activity,
+        dialog: BottomSheetDialog,
+        replacePrevious: Boolean = false,
+        canDismissOnBack: () -> Boolean = { true }
+    ) {
+        if (!dialog.isShowing || activity.isFinishing || activity.isDestroyed) return
+        ensureLifecycleCleanupBound(activity)
+        val prevToDismiss = menuChainTracker.push(activity, dialog, replacePrevious)
+        for (prev in prevToDismiss) {
+            if (prev != dialog && prev.isShowing) {
+                runCatching { prev.dismiss() }
+            }
+        }
+        dialog.onBackPressedDispatcher.addCallback(
+            dialog,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    if (!canDismissOnBack()) return
+                    dismissMenuChain(activity)
+                }
+            }
+        )
+        val cleanupDetach = object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) = Unit
+            override fun onViewDetachedFromWindow(v: View) {
+                v.removeOnAttachStateChangeListener(this)
+                menuChainTracker.remove(activity, dialog)
+            }
+        }
+        val decor = dialog.window?.decorView
+        if (decor != null) {
+            decor.addOnAttachStateChangeListener(cleanupDetach)
+            if (!dialog.isShowing) {
+                decor.removeOnAttachStateChangeListener(cleanupDetach)
+                menuChainTracker.remove(activity, dialog)
+            }
+        } else {
+            menuChainTracker.remove(activity, dialog)
+        }
+    }
+
+    /**
+     * Immediately dismisses every active sheet in [activity]'s "更多" menu chain.
+     */
+    fun dismissMenuChain(activity: Activity) {
+        val toDismiss = menuChainTracker.popAllForBack(activity)
+        for (dlg in toDismiss) {
+            if (dlg.isShowing) {
+                runCatching { dlg.dismiss() }
+            }
+        }
+    }
+
     data class MenuGroup(
         val title: String,
         val items: List<MenuItem>
@@ -62,6 +170,18 @@ object GlobalMoreSheetHelper {
             val showChevron: Boolean = true,
             val dismissOnClick: Boolean = true,
             val onClick: (() -> Unit)? = null
+        ) : MenuItem()
+
+        /**
+         * In-place boolean toggle row that updates its right-side label without dismissing the sheet.
+         */
+        data class Toggle(
+            val title: String,
+            val subtitle: String = "",
+            val initialChecked: Boolean,
+            val checkedLabel: String = "已开启",
+            val uncheckedLabel: String = "已关闭",
+            val onToggle: (Boolean) -> Unit
         ) : MenuItem()
 
         data object ThemeSelector : MenuItem()
@@ -136,6 +256,23 @@ object GlobalMoreSheetHelper {
                 )
             )
         }
+
+        allGroups.add(
+            MenuGroup(
+                title = "界面与体验",
+                items = listOf(
+                    MenuItem.Toggle(
+                        title = "显示顶部角色筛选栏",
+                        subtitle = "在会话列表顶部按角色快速筛选会话",
+                        initialChecked = AgyChatApp.instance.isShowRoleFilterBarEnabled(),
+                        checkedLabel = "已开启",
+                        uncheckedLabel = "已关闭"
+                    ) { enabled ->
+                        AgyChatApp.instance.setShowRoleFilterBarEnabled(enabled)
+                    }
+                )
+            )
+        )
 
         allGroups.add(
             MenuGroup(
@@ -1521,6 +1658,7 @@ object GlobalMoreSheetHelper {
             }
             when (item) {
                 is MenuItem.Action -> card.addView(buildActionRow(context, sheet, item))
+                is MenuItem.Toggle -> card.addView(buildToggleRow(context, item))
                 is MenuItem.ThemeSelector -> {
                     val wrap = LinearLayout(context).apply {
                         orientation = LinearLayout.VERTICAL
@@ -1671,6 +1809,81 @@ object GlobalMoreSheetHelper {
         return row
     }
 
+    private fun buildToggleRow(
+        context: Context,
+        item: MenuItem.Toggle
+    ): LinearLayout {
+        val dp = context.resources.displayMetrics.density
+        val outVal = TypedValue()
+        context.theme.resolveAttribute(android.R.attr.selectableItemBackground, outVal, true)
+        var checked = item.initialChecked
+
+        val tvValue = TextView(context).apply {
+            text = if (checked) item.checkedLabel else item.uncheckedLabel
+            textSize = 12.5f
+            setTypeface(typeface, if (checked) Typeface.BOLD else Typeface.NORMAL)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextColor(
+                ContextCompat.getColor(
+                    context,
+                    if (checked) R.color.accent_blue_text else R.color.text_muted
+                )
+            )
+            setPadding((8 * dp).toInt(), 0, (4 * dp).toInt(), 0)
+        }
+
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = (48 * dp).toInt()
+            setBackgroundResource(outVal.resourceId)
+            setPadding((14 * dp).toInt(), (11 * dp).toInt(), (12 * dp).toInt(), (11 * dp).toInt())
+            isClickable = true
+            isFocusable = true
+            contentDescription = "${item.title}，当前${if (checked) item.checkedLabel else item.uncheckedLabel}"
+            setOnClickListener {
+                checked = !checked
+                val label = if (checked) item.checkedLabel else item.uncheckedLabel
+                tvValue.text = label
+                tvValue.setTypeface(Typeface.DEFAULT, if (checked) Typeface.BOLD else Typeface.NORMAL)
+                tvValue.setTextColor(
+                    ContextCompat.getColor(
+                        context,
+                        if (checked) R.color.accent_blue_text else R.color.text_muted
+                    )
+                )
+                contentDescription = "${item.title}，当前$label"
+                item.onToggle(checked)
+            }
+        }
+
+        val leftCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPaddingRelative(0, 0, (14 * dp).toInt(), 0)
+        }
+        leftCol.addView(TextView(context).apply {
+            text = item.title
+            textSize = 14.5f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+        })
+        if (item.subtitle.isNotBlank()) {
+            leftCol.addView(TextView(context).apply {
+                text = item.subtitle
+                textSize = 11.5f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setTextColor(ContextCompat.getColor(context, R.color.text_muted))
+                setPadding(0, (2 * dp).toInt(), 0, 0)
+            })
+        }
+        row.addView(leftCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(tvValue)
+        return row
+    }
+
     private fun attachLifecycleAndShow(
         activity: Activity,
         dialog: BottomSheetDialog,
@@ -1694,6 +1907,7 @@ object GlobalMoreSheetHelper {
             }
         }
         val cleanup = {
+            menuChainTracker.remove(activity, dialog)
             app.removeHostSwitchListener(switchListener)
             if (owner != null && observer != null) {
                 owner.lifecycle.removeObserver(observer)
@@ -1705,6 +1919,8 @@ object GlobalMoreSheetHelper {
             owner.lifecycle.addObserver(observer)
         }
         dialog.setOnDismissListener { cleanup() }
-        runCatching { dialog.show() }.onFailure { cleanup() }
+        if (!safeShowMenuChainSheet(activity, dialog, replacePrevious = true)) {
+            cleanup()
+        }
     }
 }

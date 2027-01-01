@@ -1,7 +1,10 @@
 package io.qzz.ifly.agychat
 
 import android.app.Activity
+import android.content.Context
+import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.text.Editable
 import android.text.TextUtils
 import android.text.TextWatcher
@@ -225,7 +228,10 @@ object SlashCompletionHelper {
         val isDisabled: Boolean = false,
         val isDangerHeader: Boolean = false,
         val fedStage2Action: String = "",
-        val fedStage2HostHandle: String = ""
+        val fedStage2HostHandle: String = "",
+        val stateKey: String = "",
+        val roleBadge: String = "",
+        val tierBadge: String = ""
     )
 
     sealed class CrossHostMentionStage {
@@ -409,7 +415,12 @@ object SlashCompletionHelper {
                 s.title.lowercase(Locale.ROOT).contains(q) ||
                 s.workspaceName.lowercase(Locale.ROOT).contains(q) ||
                 s.sessionKey.lowercase(Locale.ROOT).contains(q)
-        }.take(8)
+        }.sortedWith(
+            compareBy<FedExposedSessionSummary>(
+                { MentionStateHelper.mentionStateRank(it.runState, it.busy) },
+                { it.alias.ifBlank { it.shortCode.ifBlank { it.sessionKey } }.lowercase(Locale.ROOT) }
+            )
+        ).take(8)
 
         val refreshRow = SuggestionRow(
             primary = "↻ 刷新 @$hostHandle 会话",
@@ -442,9 +453,10 @@ object SlashCompletionHelper {
             for (s in filtered) {
                 val seg = s.alias.trim().ifEmpty { s.shortCode.trim().ifEmpty { s.sessionKey.trim() } }
                 val tierLabel = FedUiHelper.tierShortLabel(s.tier) + if (s.unsafeSoftCli) "(软)" else ""
-                val stateLabel = if (s.busy) "运行中" else sessionStateLabel(s.runState)
+                val normState = MentionStateHelper.normalizeStateKey(s.runState, s.busy)
+                val stateLabel = MentionStateHelper.label(normState)
+                val roleBadge = s.roleBadge.trim()
                 val descParts = mutableListOf<String>()
-                if (s.roleBadge.isNotBlank()) descParts.add(s.roleBadge)
                 if (s.workspaceName.isNotBlank()) descParts.add(s.workspaceName)
                 descParts.add(FedUiHelper.tierFullLabel(s.tier))
                 add(
@@ -456,7 +468,10 @@ object SlashCompletionHelper {
                         replacementText = "@$hostHandle/$seg ",
                         hasNextStage = false,
                         replaceStart = stage.token.atIndex,
-                        replaceEnd = stage.token.endIndex
+                        replaceEnd = stage.token.endIndex,
+                        stateKey = normState,
+                        roleBadge = roleBadge,
+                        tierBadge = tierLabel
                     )
                 )
             }
@@ -531,7 +546,7 @@ object SlashCompletionHelper {
         }
     }
 
-    fun sessionStateLabel(runState: String): String = SessionStateHelper.label(runState)
+    fun sessionStateLabel(runState: String): String = MentionStateHelper.label(runState)
 
     private val genericShellTitles = setOf(
         "pwsh", "powershell", "windows powershell", "cmd", "command prompt",
@@ -628,10 +643,18 @@ object SlashCompletionHelper {
         }
     }
 
+    private fun shortSessionCodePure(conversationId: String): String {
+        val raw = conversationId.substringAfter(':').trim()
+        if (raw.isEmpty()) return ""
+        val clean = raw.filter { it.isLetterOrDigit() }.lowercase(Locale.US)
+        if (clean.isEmpty()) return ""
+        return "#${clean.take(4)}"
+    }
+
     /**
      * Returns all other active AI Agent tabs (AGY / Claude / Codex / Pi) eligible for "@" mention,
      * including brand-new unprompted Agent tabs (identified by title-derived mentionLabel rather
-     * than raw PID), sorted by urgency (needs_review -> error -> running -> waiting -> idle) and PID.
+     * than raw PID), sorted idle-first (空闲 -> 等待中 -> 运行中 -> 待处理 -> 异常) and PID.
      */
     fun eligibleMentionTabs(
         currentConvId: String,
@@ -650,7 +673,7 @@ object SlashCompletionHelper {
             if (currentConvId.isNotBlank() && tab.conversationId == currentConvId) return@mapNotNull null
             if (currentBoundPid > 0L && tab.wtPid == currentBoundPid) return@mapNotNull null
             val code = when {
-                tab.conversationId.isNotBlank() -> UiFormatHelper.shortSessionCode(tab.conversationId)
+                tab.conversationId.isNotBlank() -> shortSessionCodePure(tab.conversationId)
                 tab.alias.isNotBlank() -> ""
                 else -> blankTabMentionLabel(tab)
             }
@@ -658,7 +681,7 @@ object SlashCompletionHelper {
             code to tab
         }.sortedWith(
             compareBy<Pair<String, AgyTabSummary>>(
-                { (_, t) -> SessionStateHelper.urgencyRank(t.runState) },
+                { (_, t) -> MentionStateHelper.mentionStateRank(t.runState) },
                 { (_, t) -> t.wtPid }
             )
         )
@@ -708,7 +731,7 @@ object SlashCompletionHelper {
                 cwdLower.contains(q) -> 4
                 else -> return@mapNotNull null
             }
-            val stateTier = SessionStateHelper.urgencyRank(tab.runState)
+            val stateTier = MentionStateHelper.mentionStateRank(tab.runState)
             Triple(matchTier * 10 + stateTier, code, tab)
         }.sortedWith(
             compareBy<Triple<Int, String, AgyTabSummary>>({ it.first }, { it.third.wtPid })
@@ -719,12 +742,7 @@ object SlashCompletionHelper {
             val isBlankTab = tab.conversationId.isBlank()
             val cleanAlias = tab.alias.trim()
             val roleBadge = tab.role?.badge?.trim().orEmpty()
-            val statusLabel = if (isBlankTab && (tab.runState.isBlank() || tab.runState == "idle")) {
-                "待首轮对话"
-            } else {
-                sessionStateLabel(tab.runState)
-            }
-            val badge = roleBadge.ifEmpty { if (isBlankTab) "待对话" else statusLabel }
+            val normState = MentionStateHelper.normalizeStateKey(tab.runState)
             val agentLabel = providerDisplayLabel(effectiveProvider(tab))
             val fallbackTitle = tab.cwd.substringAfterLast('\\').substringAfterLast('/')
                 .ifBlank { code.removePrefix("#").ifBlank { cleanAlias.ifBlank { "新对话" } } }
@@ -732,14 +750,14 @@ object SlashCompletionHelper {
             val reason = tab.stateReason.trim()
             val desc = buildString {
                 append(agentLabel)
-                append(" · $statusLabel")
-                if (roleBadge.isNotEmpty()) append(" · $roleBadge")
+                if (isBlankTab && normState == MentionStateHelper.STATE_IDLE) {
+                    append(" · 待首轮对话")
+                }
                 if (reason.isNotEmpty()) append(" · $reason")
                 if (tab.cwd.isNotBlank()) append(" · ${tab.cwd}")
             }
             val primaryLabel = if (cleanAlias.isNotEmpty()) {
                 when {
-                    isBlankTab -> "@$cleanAlias · 待对话"
                     code.isNotEmpty() -> "@$cleanAlias · $code"
                     else -> "@$cleanAlias"
                 }
@@ -749,13 +767,15 @@ object SlashCompletionHelper {
             val insertToken = if (cleanAlias.isNotEmpty()) "@$cleanAlias " else "@$code "
             SuggestionRow(
                 primary = primaryLabel,
-                badge = badge,
+                badge = roleBadge,
                 title = title,
                 description = desc,
                 replacementText = insertToken,
                 hasNextStage = false,
                 replaceStart = token.atIndex,
-                replaceEnd = token.endIndex
+                replaceEnd = token.endIndex,
+                stateKey = normState,
+                roleBadge = roleBadge
             )
         }
         val header = if (q.isEmpty()) {
@@ -962,6 +982,52 @@ object SlashCompletionHelper {
             .map { it.second }
     }
 
+    /**
+     * Builds the compact 6dp colored dot + Chinese 5-state pill (WCAG 2.1 AA Day/Night) rendered
+     * immediately after an Agent's `@alias` in both inline "@" suggestions and the "@" picker sheet.
+     */
+    fun buildMentionStatePillView(context: Context, stateKey: String): LinearLayout {
+        val dp = context.resources.displayMetrics.density
+        val night = ThemeHelper.isNightMode(context)
+        val spec = MentionStateHelper.visualSpec(stateKey, isNight = night)
+        val bgColor = Color.parseColor(spec.bgHex)
+        val fgColor = Color.parseColor(spec.fgHex)
+        val dotColor = Color.parseColor(spec.dotHex)
+
+        val pill = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 999f * dp
+                setColor(bgColor)
+            }
+            setPadding((6 * dp).toInt(), (1.5f * dp).toInt(), (7 * dp).toInt(), (1.5f * dp).toInt())
+        }
+        val dotSize = (6 * dp).toInt().coerceAtLeast(1)
+        val dot = View(context).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(dotColor)
+            }
+        }
+        pill.addView(
+            dot,
+            LinearLayout.LayoutParams(dotSize, dotSize).apply {
+                marginEnd = (4 * dp).toInt()
+            }
+        )
+        pill.addView(TextView(context).apply {
+            text = spec.label
+            textSize = 10.5f
+            setTypeface(null, Typeface.BOLD)
+            maxLines = 1
+            includeFontPadding = false
+            setTextColor(fgColor)
+        })
+        return pill
+    }
+
     fun renderInlineSuggestions(
         activity: Activity,
         container: LinearLayout,
@@ -1004,6 +1070,7 @@ object SlashCompletionHelper {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
+            val hasStatePill = row.stateKey.isNotEmpty()
             topRow.addView(TextView(activity).apply {
                 text = row.primary
                 textSize = 13.5f
@@ -1012,8 +1079,19 @@ object SlashCompletionHelper {
                 setTextColor(ContextCompat.getColor(activity, R.color.accent_blue_text))
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
-                maxWidth = (180 * dp).toInt()
+                maxWidth = ((if (hasStatePill) 150 else 180) * dp).toInt()
             })
+            if (hasStatePill) {
+                topRow.addView(
+                    buildMentionStatePillView(activity, row.stateKey),
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        marginStart = (6 * dp).toInt()
+                    }
+                )
+            }
             if (row.title.isNotBlank()) {
                 topRow.addView(TextView(activity).apply {
                     text = "  ${row.title}"
@@ -1026,10 +1104,19 @@ object SlashCompletionHelper {
             } else {
                 topRow.addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
             }
-            if (row.badge.isNotBlank()) {
+            // Right-side trailing badge: for mention rows, show role badge (or cross-host tier)
+            // without ever overwriting the 5-state pill beside the name.
+            val trailingBadge = if (hasStatePill) {
+                row.roleBadge.ifBlank { row.tierBadge }
+            } else {
+                row.badge
+            }
+            if (trailingBadge.isNotBlank()) {
                 topRow.addView(TextView(activity).apply {
-                    text = row.badge
+                    text = trailingBadge
                     textSize = 10.5f
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
                     setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
                     setBackgroundResource(R.drawable.bg_badge_version)
                     setPadding((6 * dp).toInt(), (1.5f * dp).toInt(), (6 * dp).toInt(), (1.5f * dp).toInt())

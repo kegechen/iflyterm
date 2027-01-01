@@ -210,6 +210,8 @@ class ChatActivity : AppCompatActivity() {
     private var headerBadgeTickerJob: Job? = null
     private var lastMentionTabsFetchMs: Long = 0L
     private var pendingOpenMentionSheet: Boolean = false
+    private var activeMentionSheetUpdater: ((List<AgyTabSummary>) -> Unit)? = null
+    private val topPullLoadMoreDetector = TopPullLoadMoreDetector()
     private var slashDismissedText: String = ""
     private var lastSlashRenderKey: String = ""
     private var monitorPulseAnim: ObjectAnimator? = null
@@ -704,6 +706,52 @@ class ChatActivity : AppCompatActivity() {
                         loadOlderMessages()
                     }
                 }
+            }
+        })
+
+        // Fix P1-ANDROID-LOADMORE-SCROLL: when already at top edge or short list
+        // (`!rv.canScrollVertically(-1)`), downward pull produces `dy == 0` in OnScrollListener.
+        // Observe touch events non-intrusively (always returning false) to trigger older history
+        // loading once per explicit user downward pull exceeding touchSlop.
+        val pullTouchSlop = android.view.ViewConfiguration.get(this).scaledTouchSlop.toFloat()
+        binding.rvMessages.addOnItemTouchListener(object : RecyclerView.SimpleOnItemTouchListener() {
+            override fun onInterceptTouchEvent(rv: RecyclerView, e: android.view.MotionEvent): Boolean {
+                val firstVisible = lm.findFirstVisibleItemPosition()
+                val canScrollUp = rv.canScrollVertically(-1)
+                when (e.actionMasked) {
+                    android.view.MotionEvent.ACTION_DOWN -> {
+                        topPullLoadMoreDetector.onActionDown(
+                            x = e.x,
+                            y = e.y,
+                            canScrollUp = canScrollUp,
+                            firstVisiblePosition = firstVisible,
+                            hasMoreHistory = hasMoreHistory,
+                            isLoadingMore = isLoadingMore,
+                            firstLoadDone = firstLoadDone
+                        )
+                    }
+                    android.view.MotionEvent.ACTION_MOVE -> {
+                        if (topPullLoadMoreDetector.onActionMove(
+                                x = e.x,
+                                y = e.y,
+                                touchSlop = pullTouchSlop,
+                                canScrollUp = canScrollUp,
+                                firstVisiblePosition = firstVisible,
+                                hasMoreHistory = hasMoreHistory,
+                                isLoadingMore = isLoadingMore,
+                                firstLoadDone = firstLoadDone
+                            )
+                        ) {
+                            loadOlderMessages()
+                        }
+                    }
+                    android.view.MotionEvent.ACTION_POINTER_DOWN,
+                    android.view.MotionEvent.ACTION_UP,
+                    android.view.MotionEvent.ACTION_CANCEL -> {
+                        topPullLoadMoreDetector.onActionUpOrCancel()
+                    }
+                }
+                return false
             }
         })
 
@@ -1981,7 +2029,7 @@ class ChatActivity : AppCompatActivity() {
                 if (pendingJumpSeq == targetSeq && !isFinishing && !isDestroyed && warmSession === targetSession) {
                     pendingJumpSeq = -1
                     refreshActiveSearchIfOpen()
-                    Toast.makeText(this@ChatActivity, "目标消息较早，可继续上滑加载", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@ChatActivity, "目标消息较早，可继续下拉加载", Toast.LENGTH_SHORT).show()
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -2313,28 +2361,30 @@ class ChatActivity : AppCompatActivity() {
         lastSlashRenderKey = ""
     }
 
-    private fun ensureMentionTabsFresh(force: Boolean = false) {
+    private fun ensureMentionTabsFresh(force: Boolean = false, ttlMs: Long = 15_000L) {
         val now = System.currentTimeMillis()
         if (mentionTabsFetchJob?.isActive == true) {
             return
         }
-        if (!force && now - lastMentionTabsFetchMs < 15_000L) {
+        if (!force && !MentionStateHelper.shouldRefreshMentionTabs(lastMentionTabsFetchMs, now, ttlMs)) {
             return
         }
-        // Reuse home screen's fresh conversations cache (<= 15s) instead of firing a duplicate
-        // GET /api/agy/conversations immediately upon entering ChatActivity.
-        if (!force && ChatSessionStore.hasFreshCachedConversations(boundHostId, 15_000L)) {
+        // Reuse home screen's fresh conversations cache within [ttlMs] instead of firing a duplicate
+        // GET /api/agy/conversations when state is still fresh.
+        if (!force && ChatSessionStore.hasFreshCachedConversations(boundHostId, ttlMs)) {
             val updatedAtElapsed = ChatSessionStore.getCachedConversationsUpdatedAtElapsedMs(boundHostId)
             val ageMs = if (updatedAtElapsed > 0L) {
-                (SystemClock.elapsedRealtime() - updatedAtElapsed).coerceIn(0L, 15_000L)
+                (SystemClock.elapsedRealtime() - updatedAtElapsed).coerceIn(0L, ttlMs)
             } else {
                 0L
             }
             lastMentionTabsFetchMs = now - ageMs
             updateTeamBadgeUi()
+            val cachedTabs = ChatSessionStore.getCachedConversations(boundHostId)?.tabs.orEmpty()
+            activeMentionSheetUpdater?.invoke(cachedTabs)
             if (pendingOpenMentionSheet) {
                 pendingOpenMentionSheet = false
-                presentMentionSessionSheet(ChatSessionStore.getCachedConversations(boundHostId)?.tabs.orEmpty())
+                presentMentionSessionSheet(cachedTabs)
             }
             return
         }
@@ -2352,6 +2402,7 @@ class ChatActivity : AppCompatActivity() {
                 ChatSessionStore.putCachedConversations(boundHostId, payload)
                 latestTabs = payload.tabs
                 updateTeamBadgeUi()
+                activeMentionSheetUpdater?.invoke(payload.tabs)
                 lastSlashRenderKey = ""
                 updateSlashSuggestions()
             } catch (e: CancellationException) {
@@ -2414,7 +2465,7 @@ class ChatActivity : AppCompatActivity() {
                     cancelFedStage2Fetch()
                     if (SlashCompletionHelper.extractMentionToken(raw, cursor) != null) {
                         val cachedTabs = ChatSessionStore.getCachedConversations(boundHostId)?.tabs.orEmpty()
-                        ensureMentionTabsFresh()
+                        ensureMentionTabsFresh(force = false, ttlMs = MentionStateHelper.MENTION_FRESHNESS_TTL_MS)
                         result = SlashCompletionHelper.resolveDualGroupMentions(
                             rawText = raw,
                             cursorPos = cursor,
@@ -2435,7 +2486,8 @@ class ChatActivity : AppCompatActivity() {
         val renderKey = buildString {
             append(result.headerTitle).append('|')
             for (r in result.rows) {
-                append(r.primary).append(':').append(r.replacementText)
+                append(r.primary).append(':').append(r.stateKey).append(':').append(r.roleBadge)
+                    .append(':').append(r.replacementText)
                     .append(':').append(r.replaceStart).append('-').append(r.replaceEnd).append('|')
             }
         }
@@ -2613,12 +2665,113 @@ class ChatActivity : AppCompatActivity() {
         if (!isSlashActionAllowed()) return
         val cached = ChatSessionStore.getCachedConversations(boundHostId)?.tabs
         val now = System.currentTimeMillis()
-        if (cached != null && lastMentionTabsFetchMs > 0L && now - lastMentionTabsFetchMs < 5_000L && mentionTabsFetchJob?.isActive != true) {
+        if (cached != null &&
+            !MentionStateHelper.shouldRefreshMentionTabs(lastMentionTabsFetchMs, now, MentionStateHelper.MENTION_FRESHNESS_TTL_MS) &&
+            mentionTabsFetchJob?.isActive != true
+        ) {
             presentMentionSessionSheet(cached)
             return
         }
         pendingOpenMentionSheet = true
-        ensureMentionTabsFresh(force = true)
+        ensureMentionTabsFresh(force = true, ttlMs = MentionStateHelper.MENTION_FRESHNESS_TTL_MS)
+    }
+
+    private fun buildMentionTabCard(
+        code: String,
+        tab: AgyTabSummary,
+        onPick: () -> Unit
+    ): LinearLayout {
+        val dp = resources.displayMetrics.density
+        val isBlankTab = tab.conversationId.isBlank()
+        val cleanAlias = tab.alias.trim()
+        val roleBadge = tab.role?.badge?.trim().orEmpty()
+        val normState = MentionStateHelper.normalizeStateKey(tab.runState)
+        val agentLabel = SlashCompletionHelper.providerDisplayLabel(SlashCompletionHelper.effectiveProvider(tab))
+        val fallbackTitle = tab.cwd.substringAfterLast('\\').substringAfterLast('/')
+            .ifBlank { code.removePrefix("#").ifBlank { cleanAlias.ifBlank { "新对话" } } }
+        val title = tab.title.ifBlank { fallbackTitle }
+        val primaryLabel = if (cleanAlias.isNotEmpty()) {
+            if (code.isNotEmpty()) "@$cleanAlias · $code" else "@$cleanAlias"
+        } else {
+            "@$code"
+        }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = (48 * dp).toInt()
+            setBackgroundResource(R.drawable.bg_option_normal_ripple)
+            setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onPick() }
+        }
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        topRow.addView(TextView(this).apply {
+            text = primaryLabel
+            textSize = 13.5f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.accent_blue_text))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            maxWidth = (175 * dp).toInt()
+        })
+        topRow.addView(
+            SlashCompletionHelper.buildMentionStatePillView(this, normState),
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginStart = (6 * dp).toInt()
+            }
+        )
+        topRow.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        if (roleBadge.isNotEmpty()) {
+            topRow.addView(TextView(this).apply {
+                text = roleBadge
+                textSize = 10.5f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_secondary))
+                setBackgroundResource(R.drawable.bg_badge_version)
+                setPadding((6 * dp).toInt(), (1.5f * dp).toInt(), (6 * dp).toInt(), (1.5f * dp).toInt())
+            }, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginStart = (6 * dp).toInt()
+            })
+        }
+        card.addView(topRow)
+        if (title.isNotBlank()) {
+            card.addView(TextView(this).apply {
+                text = title
+                textSize = 13f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_primary))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, (3 * dp).toInt(), 0, 0)
+            })
+        }
+        val meta = buildString {
+            append(agentLabel)
+            if (isBlankTab && normState == MentionStateHelper.STATE_IDLE) append(" · 待首轮对话")
+            if (tab.stateReason.isNotBlank()) append(" · ${tab.stateReason.trim()}")
+            if (tab.cwd.isNotBlank()) append(" · ${tab.cwd}")
+        }
+        card.addView(TextView(this).apply {
+            text = meta
+            textSize = 11.5f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_muted))
+            setPadding(0, (2 * dp).toInt(), 0, 0)
+        })
+        return card
     }
 
     private fun presentMentionSessionSheet(tabs: List<AgyTabSummary>) {
@@ -2637,47 +2790,86 @@ class ChatActivity : AppCompatActivity() {
             Toast.makeText(this, "当前没有其他活跃的 Agent 会话可 @", Toast.LENGTH_SHORT).show()
             return
         }
-        val options = candidates.map { (code, tab) ->
-            val isBlankTab = tab.conversationId.isBlank()
-            val cleanAlias = tab.alias.trim()
-            val agentLabel = SlashCompletionHelper.providerDisplayLabel(SlashCompletionHelper.effectiveProvider(tab))
-            val statusLabel = if (isBlankTab && (tab.runState.isBlank() || tab.runState == "idle")) {
-                "待首轮对话"
-            } else {
-                SlashCompletionHelper.sessionStateLabel(tab.runState)
+        val dp = resources.displayMetrics.density
+        val (sheet, root) = ThemeHelper.createStyledSheet(this)
+        root.addView(
+            ThemeHelper.createSheetHeader(
+                this,
+                "@ 提及活跃 Agent 会话",
+                "按空闲优先排序 · 支持 AGY / Claude / Codex / Pi 等所有活跃会话"
+            )
+        )
+        val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        fun populateLocalCards(list: List<Pair<String, AgyTabSummary>>) {
+            listBox.removeAllViews()
+            if (list.isEmpty()) {
+                listBox.addView(TextView(this).apply {
+                    text = "当前没有其他活跃的 Agent 会话"
+                    textSize = 13f
+                    setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_muted))
+                    setPadding((4 * dp).toInt(), (12 * dp).toInt(), (4 * dp).toInt(), (12 * dp).toInt())
+                })
+                return
             }
-            val roleBadge = tab.role?.badge?.trim().orEmpty()
-            val fallbackTitle = tab.cwd.substringAfterLast('\\').substringAfterLast('/')
-                .ifBlank { code.removePrefix("#").ifBlank { cleanAlias.ifBlank { "新对话" } } }
-            val title = tab.title.ifBlank { fallbackTitle }
-            val sub = buildString {
-                append("$agentLabel · $statusLabel")
-                if (roleBadge.isNotEmpty()) append(" · $roleBadge")
-                if (tab.cwd.isNotBlank()) append(" · ${tab.cwd}")
-            }
-            val headline = if (cleanAlias.isNotEmpty()) {
-                when {
-                    isBlankTab -> "@$cleanAlias · 待对话  $title"
-                    code.isNotEmpty() -> "@$cleanAlias · $code  $title"
-                    else -> "@$cleanAlias  $title"
+            for ((code, tab) in list) {
+                val insertToken = tab.alias.trim().ifEmpty { code }
+                val card = buildMentionTabCard(code, tab) {
+                    sheet.dismiss()
+                    insertMentionAtCursor(insertToken)
                 }
-            } else {
-                "@$code  $title"
-            }
-            val insertToken = cleanAlias.ifEmpty { code }
-            ThemeHelper.SheetAction(
-                title = headline,
-                subtitle = sub
-            ) {
-                insertMentionAtCursor(insertToken)
+                listBox.addView(
+                    card,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = (6 * dp).toInt()
+                    }
+                )
             }
         }
-        ThemeHelper.showActionSheet(
-            context = this,
-            title = "@ 提及活跃 Agent 会话",
-            subtitle = "支持 AGY / Claude / Codex / Pi 等所有活跃会话",
-            options = options
+        populateLocalCards(candidates)
+
+        val scroll = MaxHeightScrollView(this, (resources.displayMetrics.heightPixels * 0.62f).toInt()).apply {
+            isVerticalScrollBarEnabled = true
+            addView(listBox)
+        }
+        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        val btnCancel = com.google.android.material.button.MaterialButton(
+            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = "取消"
+            textSize = 13f
+            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_secondary))
+            setOnClickListener { sheet.dismiss() }
+        }
+        root.addView(
+            btnCancel,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (8 * dp).toInt()
+            }
         )
+        ThemeHelper.applyBottomSheetInsets(root, (18 * dp).toInt(), scroll, 200f)
+        sheet.setContentView(root)
+        val updater: (List<AgyTabSummary>) -> Unit = { freshTabs ->
+            if (sheet.isShowing && !isFinishing && !isDestroyed) {
+                val freshCandidates = SlashCompletionHelper.eligibleMentionTabs(
+                    currentConvId = conversationId,
+                    currentBoundPid = boundPid,
+                    tabs = freshTabs
+                )
+                populateLocalCards(freshCandidates)
+            }
+        }
+        activeMentionSheetUpdater = updater
+        sheet.setOnDismissListener {
+            if (activeMentionSheetUpdater === updater) {
+                activeMentionSheetUpdater = null
+            }
+        }
+        if (!ThemeHelper.safeShowSheet(this, sheet)) {
+            if (activeMentionSheetUpdater === updater) {
+                activeMentionSheetUpdater = null
+            }
+        }
     }
 
     // =========================================================================
@@ -2913,45 +3105,24 @@ class ChatActivity : AppCompatActivity() {
             visibility = View.GONE
         }
 
-        if (localCandidates.isEmpty()) {
-            localBox.addView(TextView(this).apply {
-                text = "当前没有其他本机活跃会话"
-                textSize = 13f
-                setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_muted))
-                setPadding((4 * dp).toInt(), (12 * dp).toInt(), (4 * dp).toInt(), (12 * dp).toInt())
-            })
-        } else {
-            for ((code, tab) in localCandidates) {
-                val cleanAlias = tab.alias.trim()
-                val title = tab.title.ifBlank { code.ifBlank { cleanAlias } }
-                val insertToken = cleanAlias.ifEmpty { code }
-                val card = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    minimumHeight = (48 * dp).toInt()
-                    setBackgroundResource(R.drawable.bg_option_normal_ripple)
-                    setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
-                    isClickable = true
-                    isFocusable = true
-                    setOnClickListener {
-                        sheet.dismiss()
-                        insertMentionAtCursor(insertToken)
-                    }
-                }
-                card.addView(TextView(this).apply {
-                    text = "@$insertToken  $title"
-                    textSize = 13.5f
-                    setTypeface(typeface, Typeface.BOLD)
-                    setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_primary))
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                })
-                card.addView(TextView(this).apply {
-                    text = "${SlashCompletionHelper.providerDisplayLabel(SlashCompletionHelper.effectiveProvider(tab))} · ${SlashCompletionHelper.sessionStateLabel(tab.runState)}"
-                    textSize = 11.5f
+        fun populateLocalBox(list: List<Pair<String, AgyTabSummary>>) {
+            localBox.removeAllViews()
+            tvLocalTab.text = "本机会话 (${list.size})"
+            if (list.isEmpty()) {
+                localBox.addView(TextView(this).apply {
+                    text = "当前没有其他本机活跃会话"
+                    textSize = 13f
                     setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_muted))
-                    setPadding(0, (2 * dp).toInt(), 0, 0)
+                    setPadding((4 * dp).toInt(), (12 * dp).toInt(), (4 * dp).toInt(), (12 * dp).toInt())
                 })
+                return
+            }
+            for ((code, tab) in list) {
+                val insertToken = tab.alias.trim().ifEmpty { code }
+                val card = buildMentionTabCard(code, tab) {
+                    sheet.dismiss()
+                    insertMentionAtCursor(insertToken)
+                }
                 localBox.addView(
                     card,
                     LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -2960,6 +3131,7 @@ class ChatActivity : AppCompatActivity() {
                 )
             }
         }
+        populateLocalBox(localCandidates)
 
         val remoteJobs = mutableListOf<Job>()
         val reqTag = HostTag(boundHostId, boundEpoch)
@@ -3047,9 +3219,17 @@ class ChatActivity : AppCompatActivity() {
                         })
                         return
                     }
-                    for (s in list) {
+                    val sortedList = list.sortedWith(
+                        compareBy<FedExposedSessionSummary>(
+                            { MentionStateHelper.mentionStateRank(it.runState, it.busy) },
+                            { it.alias.ifBlank { it.shortCode.ifBlank { it.sessionKey } }.lowercase(Locale.ROOT) }
+                        )
+                    )
+                    for (s in sortedList) {
                         val seg = s.alias.trim().ifEmpty { s.shortCode.trim().ifEmpty { s.sessionKey.trim() } }
                         val blockedByLockdown = FedUiHelper.getCachedHosts(boundHostId)?.lockdown == true
+                        val normState = MentionStateHelper.normalizeStateKey(s.runState, s.busy)
+                        val tierLbl = FedUiHelper.tierShortLabel(s.tier) + if (s.unsafeSoftCli) "(软)" else ""
                         val item = LinearLayout(this).apply {
                             orientation = LinearLayout.VERTICAL
                             gravity = Gravity.CENTER_VERTICAL
@@ -3066,24 +3246,60 @@ class ChatActivity : AppCompatActivity() {
                                 }
                             }
                         }
-                        item.addView(TextView(this).apply {
-                            text = "@${h.handle}/$seg  ${s.title.ifBlank { seg }}"
+                        val topRow = LinearLayout(this).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                        }
+                        topRow.addView(TextView(this).apply {
+                            text = "@${h.handle}/$seg"
                             textSize = 12.5f
+                            typeface = Typeface.MONOSPACE
                             setTypeface(typeface, Typeface.BOLD)
                             setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.fed_blue_text))
                             maxLines = 1
                             ellipsize = TextUtils.TruncateAt.END
+                            maxWidth = (165 * dp).toInt()
                         })
-                        val stLbl = if (s.busy) "运行中" else SlashCompletionHelper.sessionStateLabel(s.runState)
-                        val tierLbl = FedUiHelper.tierShortLabel(s.tier) + if (s.unsafeSoftCli) "(软)" else ""
+                        topRow.addView(
+                            SlashCompletionHelper.buildMentionStatePillView(this, normState),
+                            LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT
+                            ).apply {
+                                marginStart = (6 * dp).toInt()
+                            }
+                        )
+                        topRow.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+                        val hasRoleBadge = s.roleBadge.trim().isNotEmpty()
+                        val trailingRole = s.roleBadge.trim().ifBlank { tierLbl }
+                        if (trailingRole.isNotEmpty()) {
+                            topRow.addView(TextView(this).apply {
+                                text = trailingRole
+                                textSize = 10.5f
+                                maxLines = 1
+                                ellipsize = TextUtils.TruncateAt.END
+                                setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_secondary))
+                                setBackgroundResource(R.drawable.bg_badge_version)
+                                setPadding((6 * dp).toInt(), (1.5f * dp).toInt(), (6 * dp).toInt(), (1.5f * dp).toInt())
+                            }, LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT
+                            ).apply {
+                                marginStart = (6 * dp).toInt()
+                            })
+                        }
+                        item.addView(topRow)
                         item.addView(TextView(this).apply {
                             text = buildString {
-                                if (s.roleBadge.isNotBlank()) append(s.roleBadge).append(" · ")
-                                append(tierLbl).append(" · ").append(stLbl)
+                                append(s.title.ifBlank { seg })
+                                if (hasRoleBadge) append(" · ").append(tierLbl)
                                 if (s.workspaceName.isNotBlank()) append(" · ").append(s.workspaceName)
                             }
                             textSize = 11f
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
                             setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_muted))
+                            setPadding(0, (2 * dp).toInt(), 0, 0)
                         })
                         sessListBox.addView(
                             item,
@@ -3170,12 +3386,32 @@ class ChatActivity : AppCompatActivity() {
                 if (sheet.isShowing) runCatching { sheet.dismiss() }
             }
         }
+        val dualUpdater: (List<AgyTabSummary>) -> Unit = { freshTabs ->
+            if (sheet.isShowing && !isFinishing && !isDestroyed) {
+                val freshCandidates = SlashCompletionHelper.eligibleMentionTabs(
+                    currentConvId = conversationId,
+                    currentBoundPid = boundPid,
+                    tabs = freshTabs
+                )
+                populateLocalBox(freshCandidates)
+            }
+        }
+        activeMentionSheetUpdater = dualUpdater
         lifecycle.addObserver(lifecycleObserver)
         sheet.setOnDismissListener {
+            if (activeMentionSheetUpdater === dualUpdater) {
+                activeMentionSheetUpdater = null
+            }
             lifecycle.removeObserver(lifecycleObserver)
             remoteJobs.forEach { it.cancel() }
         }
-        ThemeHelper.safeShowSheet(this, sheet)
+        if (!ThemeHelper.safeShowSheet(this, sheet)) {
+            if (activeMentionSheetUpdater === dualUpdater) {
+                activeMentionSheetUpdater = null
+            }
+            lifecycle.removeObserver(lifecycleObserver)
+            remoteJobs.forEach { it.cancel() }
+        }
     }
 
     private fun sendDirectCrossHostMessage(
@@ -5062,6 +5298,7 @@ class ChatActivity : AppCompatActivity() {
             ChatSessionStore.detach(warmSession, sessionListener)
         }
         pendingOpenMentionSheet = false
+        activeMentionSheetUpdater = null
         super.onStop()
     }
 
@@ -5093,6 +5330,7 @@ class ChatActivity : AppCompatActivity() {
         floatingNavDock?.destroy()
         floatingNavDock = null
         pendingOpenMentionSheet = false
+        activeMentionSheetUpdater = null
         slashCatalogJob?.cancel()
         mentionTabsFetchJob?.cancel()
         teamRefreshJob?.cancel()
@@ -9780,33 +10018,10 @@ class ChatActivity : AppCompatActivity() {
         )
         groups.add(GlobalMoreSheetHelper.MenuGroup(title = "当前会话", items = sessionItems))
 
-        // 2. 终端控制（保留快捷控制芯片行）
-        val ctrlItems = mutableListOf<GlobalMoreSheetHelper.MenuItem>()
-        if (rootBoundPid > 0L || boundPid > 0L) {
-            val quickKeys = if (isAStudio) {
-                listOf(
-                    "Ctrl+C" to { sendControl("ctrl_c", "已发送 Ctrl+C") },
-                    "Esc" to { sendControl("esc", "已发送 Esc") }
-                )
-            } else {
-                listOf(
-                    "Ctrl+C" to { sendControl("ctrl_c", "已发送 Ctrl+C") },
-                    "允许 y" to { if (!isTuiConfirmBlocking()) sendControl("yes", "已发送 y") },
-                    "拒绝 n" to { if (!isTuiConfirmBlocking()) sendControl("no", "已发送 n") },
-                    "回车" to { if (!isTuiConfirmBlocking()) sendControl("enter", "已发送回车") },
-                    "Esc" to { sendControl("esc", "已发送 Esc") }
-                )
-            }
-            ctrlItems.add(GlobalMoreSheetHelper.MenuItem.QuickKeyChips(keys = quickKeys))
-        }
-        if (ctrlItems.isNotEmpty()) {
-            groups.add(GlobalMoreSheetHelper.MenuGroup(title = "终端控制", items = ctrlItems))
-        }
-
         val subtitle = when (activeSessionKind) {
             "subagent" -> "子 Agent 会话 · 只读同步"
             "btw" -> "/btw 旁路对话 · 只读"
-            else -> "当前对话 · 会话与终端控制"
+            else -> "当前对话 · 会话与设置"
         }
         GlobalMoreSheetHelper.show(
             context = this,
@@ -10628,7 +10843,7 @@ class ChatMessageAdapter(
         if (showHeader) {
             if (p == 0) {
                 val tv = (holder as LoadMoreVH).tv
-                tv.text = if (loadingMore) "正在加载更早消息..." else "↑ 上滑或点击加载更早消息"
+                tv.text = if (loadingMore) "正在加载更早消息..." else "↓ 下拉或点击加载更早消息"
                 tv.setOnClickListener { if (!loadingMore) onLoadMoreClick() }
                 return
             }

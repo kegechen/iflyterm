@@ -1426,6 +1426,31 @@ class AgyChatApp : Application() {
         }
     }
 
+    private val roleFilterBarListeners = java.util.concurrent.CopyOnWriteArraySet<(Boolean) -> Unit>()
+
+    fun isShowRoleFilterBarEnabled(): Boolean =
+        prefs.getBoolean(
+            RoleFilterVisibilityLogic.PREF_KEY_SHOW_ROLE_FILTER_BAR,
+            RoleFilterVisibilityLogic.DEFAULT_SHOW_ROLE_FILTER_BAR
+        )
+
+    fun setShowRoleFilterBarEnabled(enabled: Boolean) {
+        prefs.edit()
+            .putBoolean(RoleFilterVisibilityLogic.PREF_KEY_SHOW_ROLE_FILTER_BAR, enabled)
+            .apply()
+        for (listener in roleFilterBarListeners) {
+            runCatching { listener(enabled) }
+        }
+    }
+
+    fun addRoleFilterBarVisibilityListener(listener: (Boolean) -> Unit) {
+        roleFilterBarListeners.add(listener)
+    }
+
+    fun removeRoleFilterBarVisibilityListener(listener: (Boolean) -> Unit) {
+        roleFilterBarListeners.remove(listener)
+    }
+
     fun isDynamicConversationSortEnabled(): Boolean =
         prefs.getBoolean(KEY_DYNAMIC_SORT_CONVERSATIONS, false)
 
@@ -1642,6 +1667,7 @@ class AgyChatApp : Application() {
         const val KEY_LAUNCH_ARGS = "launch_args"
         const val KEY_LAUNCH_CWD = "launch_cwd"
         const val KEY_DYNAMIC_SORT_CONVERSATIONS = "dynamic_sort_conversations"
+        const val KEY_SHOW_ROLE_FILTER_BAR = RoleFilterVisibilityLogic.PREF_KEY_SHOW_ROLE_FILTER_BAR
         const val KEY_STATIC_TAB_ORDER_PREFIX = "static_tab_order_"
         const val KEY_P2P_MODE = "p2p_mode"
 
