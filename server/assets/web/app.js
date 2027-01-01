@@ -4187,9 +4187,9 @@ function scheduleDraftSync() {
   }, 400);
 }
 
-// Bounded tracker for in-flight WS sendPrompt requests with 4.5s HTTP fallback (legacy-server safe).
+// Bounded tracker for in-flight WS sendPrompt requests with 10s HTTP fallback (paired with server client_msg_id dedup).
 const MAX_PENDING_WS_SENDS = 64;
-const WS_SEND_FALLBACK_TIMEOUT_MS = 4500;
+const WS_SEND_FALLBACK_TIMEOUT_MS = 10000;
 const pendingWsSends = new Map(); // localId -> { timer, gen, pid, conversationId, finalText, mode, opt }
 
 function clearPendingWsSend(localId) {
@@ -5587,7 +5587,7 @@ async function sendPromptNow(finalText, mode = '') {
   renderMessages();
 
   // Prefer live Chat WS sendPrompt (with client_msg_id send_ack/send_error) when target matches;
-  // automatically fall back to HTTP sendChat after 4.5s for legacy servers that don't handle WS send frames.
+  // automatically fall back to HTTP sendChat after 10s with the exact same client_msg_id (dedup-safe).
   const wsTarget = chatSocket && chatSocket.target;
   const wsReady = !!(chatSocket && chatSocket.ws && chatSocket.ws.readyState === WebSocket.OPEN && wsTarget
     && (!wsTarget.conversationId || wsTarget.conversationId === conversationId)

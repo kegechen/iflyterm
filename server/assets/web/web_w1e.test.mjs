@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { createInitialStore, mergeChatFrame, setShowRoleFilterBarPref } from './store.js';
+import { sendChat, ChatSocket } from './api.js';
 import { buildQuotedPrompt, formatTimeDividerLabel } from './markdown.js';
 import {
   formatMessageBubbleClock,
@@ -348,4 +349,66 @@ test('REQ-3e11-536 Items 2 & 3: chat more menu removes terminal control chips an
   const wbSrc = fs.readFileSync(path.join(__dirname, 'workbench.js'), 'utf8');
   assert.ok(!wbSrc.includes("'待确认'"), 'monitor status map must use 待处理');
   assert.ok(cssSrc.includes('inset: -10px 0;') && !cssSrc.includes('inset: -10px -4px;'), 'S1-b mobile hit target must not overlap horizontally');
+});
+
+test('REQ-3e11-544: WS->HTTP fallback timeout is 10000ms and both WS & HTTP paths carry identical client_msg_id', async () => {
+  const sharedClientMsgId = 'opt_1798790000000_ab12';
+
+  // 1. Live WS sendPrompt frame includes client_msg_id
+  const prevWS = globalThis.WebSocket;
+  globalThis.WebSocket = { OPEN: 1 };
+  let sentWsPayload = null;
+  try {
+    const fakeSock = {
+      ws: {
+        readyState: 1,
+        send(raw) { sentWsPayload = JSON.parse(raw); }
+      }
+    };
+    const ok = ChatSocket.prototype.sendPrompt.call(fakeSock, { clientMsgId: sharedClientMsgId, text: '测试幂等发送', mode: '' });
+    assert.equal(ok, true);
+    assert.equal(sentWsPayload.type, 'send');
+    assert.equal(sentWsPayload.client_msg_id, sharedClientMsgId);
+    assert.equal(sentWsPayload.text, '测试幂等发送');
+  } finally {
+    if (prevWS === undefined) delete globalThis.WebSocket;
+    else globalThis.WebSocket = prevWS;
+  }
+
+  // 2. HTTP POST /api/agy/send fallback carries the exact same client_msg_id
+  const prevFetch = globalThis.fetch;
+  let sentHttpUrl = '';
+  let sentHttpBody = null;
+  globalThis.fetch = async (url, init) => {
+    sentHttpUrl = String(url);
+    sentHttpBody = JSON.parse(String(init && init.body || '{}'));
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      text: async () => JSON.stringify({ ok: true, deduplicated: true })
+    };
+  };
+  try {
+    const resp = await sendChat({
+      pid: 12345,
+      conversationId: 'conv-dedup',
+      text: '测试幂等发送',
+      mode: '',
+      clientMsgId: sharedClientMsgId
+    });
+    assert.equal(resp.ok, true);
+    assert.equal(sentHttpUrl, '/api/agy/send');
+    assert.equal(sentHttpBody.client_msg_id, sharedClientMsgId);
+    assert.equal(sentHttpBody.client_msg_id, sentWsPayload.client_msg_id);
+  } finally {
+    if (prevFetch === undefined) delete globalThis.fetch;
+    else globalThis.fetch = prevFetch;
+  }
+
+  // 3. app.js fallback timeout is 10000ms and both send paths pass opt.localId
+  const appSrc = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  assert.ok(appSrc.includes('const WS_SEND_FALLBACK_TIMEOUT_MS = 10000;'), 'WS->HTTP fallback timeout must be 10000ms');
+  assert.ok(appSrc.includes('chatSocket.sendPrompt({ clientMsgId: opt.localId'), 'WS sendPrompt must pass opt.localId');
+  assert.ok(appSrc.includes('clientMsgId: opt.localId'), 'HTTP sendChat fallback must pass opt.localId');
 });
