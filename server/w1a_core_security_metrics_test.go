@@ -512,6 +512,64 @@ func TestW1A_BlockedDownloadFSCompleteAndWebGatewayFileSandbox(t *testing.T) {
 	if rec := doWebFileReq(credPath); rec.Code != http.StatusForbidden {
 		t.Fatalf("expected sensitive .credentials.json inside cwd blocked on RelayTransportWeb, got %d", rec.Code)
 	}
+
+	// 5. P0-LIVE-ARTIFACT-403: Allow trusted user artifacts under ~/.gemini/antigravity-cli/brain,
+	//    ~/.gemini/antigravity/brain, and ~/.claude/plans while keeping ALL credentials, configs,
+	//    .system_generated logs, sensitive filenames/exts, symlink escapes, and RelayTransportWeb blocked!
+	t.Run("AgentArtifactsWhitelistAndGuards", func(t *testing.T) {
+		fakeHome := t.TempDir()
+		t.Setenv("USERPROFILE", fakeHome)
+		t.Setenv("HOME", fakeHome)
+
+		cliReport := filepath.Join(fakeHome, ".gemini", "antigravity-cli", "brain", "cid-1", "scratch", "report.md")
+		deskPlan := filepath.Join(fakeHome, ".gemini", "antigravity", "brain", "cid-2", "plan.md")
+		claudePlan := filepath.Join(fakeHome, ".claude", "plans", "foo.md")
+		for _, p := range []string{cliReport, deskPlan, claudePlan} {
+			if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+				t.Fatalf("mkdir %s: %v", p, err)
+			}
+			if err := os.WriteFile(p, []byte("# Artifact\n"), 0o644); err != nil {
+				t.Fatalf("write %s: %v", p, err)
+			}
+			if isBlockedDownloadFile(p) {
+				t.Fatalf("P0-LIVE-ARTIFACT-403: expected user artifact %q to be ALLOWED", p)
+			}
+		}
+
+		// Public Web Gateway MUST STILL block ~/.gemini artifacts (not inside active session CWD).
+		if rec := doWebFileReq(cliReport); rec.Code != http.StatusForbidden {
+			t.Fatalf("expected RelayTransportWeb to block ~/.gemini artifact %q, got %d", cliReport, rec.Code)
+		}
+
+		// Credentials, configs, .system_generated logs, .env, .key, and symlink escapes MUST ALL remain BLOCKED!
+		oauthCreds := filepath.Join(fakeHome, ".gemini", "oauth_creds.json")
+		geminiSettings := filepath.Join(fakeHome, ".gemini", "settings.json")
+		sysTranscript := filepath.Join(fakeHome, ".gemini", "antigravity-cli", "brain", "cid-1", ".system_generated", "logs", "transcript.jsonl")
+		brainEnv := filepath.Join(fakeHome, ".gemini", "antigravity-cli", "brain", "cid-1", ".env")
+		brainKey := filepath.Join(fakeHome, ".gemini", "antigravity-cli", "brain", "cid-1", "leak.key")
+		brainSettings := filepath.Join(fakeHome, ".gemini", "antigravity-cli", "brain", "cid-1", "settings.json")
+		brainOAuth := filepath.Join(fakeHome, ".gemini", "antigravity-cli", "brain", "cid-1", "oauth_token.json")
+		claudeCreds := filepath.Join(fakeHome, ".claude", ".credentials.json")
+		for _, p := range []string{oauthCreds, geminiSettings, sysTranscript, brainEnv, brainKey, brainSettings, brainOAuth, claudeCreds} {
+			if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+				t.Fatalf("mkdir %s: %v", p, err)
+			}
+			if err := os.WriteFile(p, []byte("secret"), 0o600); err != nil {
+				t.Fatalf("write %s: %v", p, err)
+			}
+			if !isBlockedDownloadFile(p) {
+				t.Fatalf("SECURITY VIOLATION: sensitive path %q MUST remain BLOCKED", p)
+			}
+		}
+
+		// Symlink inside brain/ pointing out to ~/.gemini/oauth_creds.json MUST remain BLOCKED!
+		symEscape := filepath.Join(fakeHome, ".gemini", "antigravity-cli", "brain", "cid-1", "escaped.md")
+		if serr := os.Symlink(oauthCreds, symEscape); serr == nil {
+			if !isBlockedDownloadFile(symEscape) {
+				t.Fatalf("SECURITY VIOLATION: symlink %q -> %q escaped brain/ allowlist!", symEscape, oauthCreds)
+			}
+		}
+	})
 }
 
 func TestW1A_NonHumanLoopbackGuardVoiceLockProtectionAndMCPRedaction(t *testing.T) {

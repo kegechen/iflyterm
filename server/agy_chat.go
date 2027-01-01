@@ -7417,15 +7417,113 @@ func isSafeInlinePreviewImageExt(ext string) bool {
 	}
 }
 
+// hasSystemGeneratedPathSegment reports whether any path segment equals ".system_generated"
+// (case-insensitive across Windows/Unix) to prevent access to internal runtime logs/transcripts.
+func hasSystemGeneratedPathSegment(p string) bool {
+	norm := strings.ToLower(strings.ReplaceAll(filepath.ToSlash(filepath.Clean(p)), `\`, "/"))
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == ".system_generated" {
+			return true
+		}
+	}
+	return false
+}
+
+// allowedAgentArtifactExemptRoot checks whether canonicalPath (already resolved via EvalSymlinks)
+// falls strictly inside one of the 3 trusted user artifact directories under home without any
+// ".system_generated" path segment, returning the corresponding parent root name (".gemini" or ".claude")
+// whose directory-level denylist entry may be exempted while still enforcing all filename/ext guards.
+func allowedAgentArtifactExemptRoot(canonicalPath, home string) string {
+	cp := strings.TrimSpace(canonicalPath)
+	h := strings.TrimSpace(home)
+	if cp == "" || h == "" || strings.HasPrefix(cp, `\\`) {
+		return ""
+	}
+	if hasSystemGeneratedPathSegment(cp) {
+		return ""
+	}
+	homeCandidates := expandPathWithSymlinks([]string{h})
+	type rootSpec struct {
+		exemptName string
+		rawRoots   []string
+	}
+	var specs []rootSpec
+	var geminiRoots, claudeRoots []string
+	for _, hc := range homeCandidates {
+		geminiRoots = append(geminiRoots,
+			filepath.Join(hc, ".gemini", "antigravity-cli", "brain"),
+			filepath.Join(hc, ".gemini", "antigravity", "brain"),
+		)
+		claudeRoots = append(claudeRoots,
+			filepath.Join(hc, ".claude", "plans"),
+		)
+	}
+	specs = append(specs,
+		rootSpec{exemptName: ".gemini", rawRoots: expandPathWithSymlinks(geminiRoots)},
+		rootSpec{exemptName: ".claude", rawRoots: expandPathWithSymlinks(claudeRoots)},
+	)
+	for _, sp := range specs {
+		for _, root := range sp.rawRoots {
+			if pathWithinDir(cp, root) {
+				return sp.exemptName
+			}
+		}
+	}
+	return ""
+}
+
+// isAllowedAgentArtifactPath reports whether canonicalPath (post-EvalSymlinks) is a permitted
+// user-facing Antigravity brain/artifact or Claude Code plans file under home.
+func isAllowedAgentArtifactPath(canonicalPath, home string) bool {
+	return allowedAgentArtifactExemptRoot(canonicalPath, home) != ""
+}
+
 func isBlockedDownloadFile(absPath string) bool {
 	// Resolve symlinks / junctions / 8.3 short paths when the file exists.
 	candidates := expandPathWithSymlinks([]string{absPath})
 	canonicalPath := filepath.Clean(absPath)
+	resolvedOK := false
 	if resolved, err := filepath.EvalSymlinks(absPath); err == nil && resolved != "" {
 		canonicalPath = filepath.Clean(resolved)
+		resolvedOK = true
+	} else {
+		canonicalPath = resolvePathWithAncestorSymlinks(absPath, "")
+	}
+	// Reject UNC paths across all candidates immediately.
+	for _, p := range candidates {
+		if strings.HasPrefix(p, `\\`) {
+			return true
+		}
+	}
+	if strings.HasPrefix(canonicalPath, `\\`) {
+		return true
+	}
+	// If absPath itself is an unresolvable/broken symlink, never grant artifact exemption.
+	isBrokenSymlink := false
+	if !resolvedOK {
+		if fi, err := os.Lstat(absPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			isBrokenSymlink = true
+		}
 	}
 
 	home, _ := os.UserHomeDir()
+	// Exempt ONLY the matching parent dir (.gemini or .claude) when canonicalPath is strictly inside
+	// a permitted artifact dir (antigravity-cli/brain, antigravity/brain, or .claude/plans) with no
+	// .system_generated segment and no broken symlink escape. All other blocked dirs and ALL sensitive
+	// filename/extension checks remain 100% enforced.
+	var exemptDirSet map[string]bool
+	if !isBrokenSymlink && !hasSystemGeneratedPathSegment(absPath) && isAllowedAgentArtifactPath(canonicalPath, home) {
+		if rootName := allowedAgentArtifactExemptRoot(canonicalPath, home); rootName != "" && home != "" {
+			exemptDirSet = make(map[string]bool)
+			for _, ed := range expandPathWithSymlinks([]string{filepath.Join(home, rootName)}) {
+				key := filepath.Clean(ed)
+				if runtime.GOOS == "windows" {
+					key = strings.ToLower(key)
+				}
+				exemptDirSet[key] = true
+			}
+		}
+	}
 	appData := os.Getenv("APPDATA")
 	localAppData := os.Getenv("LOCALAPPDATA")
 	rawBlockedDirs := []string{
@@ -7519,6 +7617,15 @@ func isBlockedDownloadFile(absPath string) bool {
 			return true
 		}
 		for _, bd := range blockedDirs {
+			if len(exemptDirSet) > 0 {
+				bdKey := filepath.Clean(bd)
+				if runtime.GOOS == "windows" {
+					bdKey = strings.ToLower(bdKey)
+				}
+				if exemptDirSet[bdKey] {
+					continue
+				}
+			}
 			if pathWithinDir(p, bd) {
 				return true
 			}
@@ -7535,7 +7642,7 @@ func isBlockedDownloadFile(absPath string) bool {
 			"voice.json", "fed_hosts.json", "fed_exposures.json",
 			"paired_hosts.json", "fed-exposures.json", "fed-config.json",
 			"fed-audit.jsonl", "fed-reqs-state.json",
-			".credentials.json",
+			".credentials.json", "oauth_creds.json",
 			"relay-identity.key", "relay-identity.crt",
 			"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
 			"authorized_keys", "known_hosts",
@@ -7548,7 +7655,7 @@ func isBlockedDownloadFile(absPath string) bool {
 		// Sensitive CLI/provider config filenames are blocked ONLY when an ancestor path segment
 		// belongs to a sensitive config root (e.g. .claude/.codex/.pi/.gemini/.config/AppData),
 		// avoiding false positives on legitimate repository files like .vscode/settings.json or src/models.json.
-		if base == "settings.json" || base == "auth.json" || base == "models.json" {
+		if base == "settings.json" || base == "auth.json" || base == "models.json" || strings.HasPrefix(base, "oauth") {
 			if hasSensitiveConfigAncestorDir(p) {
 				return true
 			}
