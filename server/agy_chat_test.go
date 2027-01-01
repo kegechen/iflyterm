@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
 func TestCleanUserInputContent(t *testing.T) {
@@ -2339,5 +2342,507 @@ func TestPlanStepsIncrementalAndClientVisibility(t *testing.T) {
 	}
 	if got := parsePlanStepsFromRaw(many); len(got) != 20 {
 		t.Fatalf("expected max 20 steps cap, got %d", len(got))
+	}
+}
+
+func TestPlanStepsTurnRolloverAgyIncrementalAndFullParity(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("IFLYTERM_STATE_DIR", "")
+	t.Setenv("WT_MIRROR_STATE_DIR", "")
+	t.Setenv("LOCALAPPDATA", tmp)
+	t.Setenv("XDG_STATE_HOME", tmp)
+	t.Setenv("USERPROFILE", tmp)
+	t.Setenv("HOME", tmp)
+
+	appendLines := func(path string, lines ...string) {
+		t.Helper()
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteString(strings.Join(lines, "\n") + "\n"); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		_ = f.Close()
+	}
+
+	assertFullParity := func(convID string, inc cachedTranscript) {
+		t.Helper()
+		freshMgr := newAgyManager()
+		full, err := freshMgr.getParsedTranscript(convID)
+		if err != nil {
+			t.Fatalf("full parse failed: %v", err)
+		}
+		if len(full.planSteps) != len(inc.planSteps) || full.planStepsTurnGap != inc.planStepsTurnGap {
+			t.Fatalf("incremental vs full mismatch: inc=(len=%d gap=%d) full=(len=%d gap=%d)",
+				len(inc.planSteps), inc.planStepsTurnGap, len(full.planSteps), full.planStepsTurnGap)
+		}
+		if !full.planStepsUpdatedAt.Equal(inc.planStepsUpdatedAt) {
+			t.Fatalf("incremental vs full updatedAt mismatch: inc=%v full=%v", inc.planStepsUpdatedAt, full.planStepsUpdatedAt)
+		}
+	}
+
+	baseTime := time.Now().UTC().Truncate(time.Second)
+	t1 := baseTime.Add(-10 * time.Minute)
+	t2 := baseTime.Add(-5 * time.Minute)
+
+	// Case A: incomplete plan survives 1st USER_INPUT + tool calls + SYSTEM_MESSAGE,
+	// resets gap on new update_steps, and clears on terminal assistant reply in gap==1 turn.
+	convA := "33333333-3333-4333-8333-333333333341"
+	tpA := agyTranscriptPath(convA)
+	if err := os.MkdirAll(filepath.Dir(tpA), 0700); err != nil {
+		t.Fatal(err)
+	}
+	initA := strings.Join([]string{
+		fmt.Sprintf(`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":%q,"content":"开始任务"}`, t1.Format(time.RFC3339)),
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"update_steps","args":{"steps":[{"status":"done","title":"步骤一"},{"status":"in_progress","title":"步骤二"},{"status":"pending","title":"步骤三"}]}}]}`, t1.Format(time.RFC3339)),
+		fmt.Sprintf(`{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"步骤二需要你确认选 A 还是 B？"}`, t1.Add(10*time.Second).Format(time.RFC3339)),
+	}, "\n") + "\n"
+	if err := os.WriteFile(tpA, []byte(initA), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mgr := newAgyManager()
+	ct, err := mgr.getParsedTranscript(convA)
+	if err != nil {
+		t.Fatalf("parse A1 failed: %v", err)
+	}
+	if len(ct.planSteps) != 3 || ct.planStepsTurnGap != 0 || !ct.planStepsUpdatedAt.Equal(t1) {
+		t.Fatalf("expected same-turn assistant question to keep planSteps (gap=0, updatedAt=%v), got len=%d gap=%d updatedAt=%v",
+			t1, len(ct.planSteps), ct.planStepsTurnGap, ct.planStepsUpdatedAt)
+	}
+
+	// 1st new USER_INPUT (gap 0 -> 1) + tool execution + background SYSTEM_MESSAGE + RUNNING response: MUST keep planSteps.
+	appendLines(tpA,
+		fmt.Sprintf(`{"step_index":3,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":%q,"content":"选 A，继续"}`, t1.Add(time.Minute).Format(time.RFC3339)),
+		fmt.Sprintf(`{"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"[Message] background task finished"}`, t1.Add(70*time.Second).Format(time.RFC3339)),
+		fmt.Sprintf(`{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"run_command","args":{"CommandLine":"go test"}}]}`, t1.Add(80*time.Second).Format(time.RFC3339)),
+		fmt.Sprintf(`{"step_index":6,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":%q,"content":"PASS"}`, t1.Add(90*time.Second).Format(time.RFC3339)),
+		fmt.Sprintf(`{"step_index":7,"source":"MODEL","type":"PLANNER_RESPONSE","status":"CORTEX_STEP_STATUS_RUNNING","created_at":%q,"content":"正在整理结果"}`, t1.Add(95*time.Second).Format(time.RFC3339)),
+	)
+	ct, err = mgr.getParsedTranscript(convA)
+	if err != nil {
+		t.Fatalf("parse A2 failed: %v", err)
+	}
+	if len(ct.planSteps) != 3 || ct.planStepsTurnGap != 1 || !ct.planStepsUpdatedAt.Equal(t1) {
+		t.Fatalf("expected gap=1 continuation turn in progress to keep planSteps, got len=%d gap=%d updatedAt=%v",
+			len(ct.planSteps), ct.planStepsTurnGap, ct.planStepsUpdatedAt)
+	}
+	assertFullParity(convA, ct)
+
+	// Model calls update_steps again in gap==1 turn -> resets gap to 0 and refreshes updatedAt.
+	appendLines(tpA,
+		fmt.Sprintf(`{"step_index":8,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"update_steps","args":{"steps":[{"status":"done","title":"步骤一"},{"status":"done","title":"步骤二"},{"status":"in_progress","title":"步骤三"}]}}]}`, t2.Format(time.RFC3339)),
+		fmt.Sprintf(`{"step_index":9,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"已推进到步骤三"}`, t2.Add(5*time.Second).Format(time.RFC3339)),
+	)
+	ct, err = mgr.getParsedTranscript(convA)
+	if err != nil {
+		t.Fatalf("parse A3 failed: %v", err)
+	}
+	if len(ct.planSteps) != 3 || ct.planStepsTurnGap != 0 || !ct.planStepsUpdatedAt.Equal(t2) {
+		t.Fatalf("expected update_steps to reset gap=0 and refresh updatedAt=%v, got len=%d gap=%d updatedAt=%v",
+			t2, len(ct.planSteps), ct.planStepsTurnGap, ct.planStepsUpdatedAt)
+	}
+	assertFullParity(convA, ct)
+
+	// New USER_INPUT (gap 0 -> 1) followed by terminal assistant reply without update_steps -> MUST clear planSteps.
+	appendLines(tpA,
+		fmt.Sprintf(`{"step_index":10,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":%q,"content":"顺便帮我看个小问题"}`, t2.Add(time.Minute).Format(time.RFC3339)),
+		fmt.Sprintf(`{"step_index":11,"source":"MODEL","type":"PLANNER_RESPONSE","status":"CORTEX_STEP_STATUS_DONE","created_at":%q,"content":"看了下没有问题。"}`, t2.Add(70*time.Second).Format(time.RFC3339)),
+	)
+	ct, err = mgr.getParsedTranscript(convA)
+	if err != nil {
+		t.Fatalf("parse A4 failed: %v", err)
+	}
+	if len(ct.planSteps) != 0 || ct.planStepsTurnGap != 0 || !ct.planStepsUpdatedAt.IsZero() {
+		t.Fatalf("expected terminal assistant reply in gap=1 turn to clear planSteps, got len=%d gap=%d updatedAt=%v",
+			len(ct.planSteps), ct.planStepsTurnGap, ct.planStepsUpdatedAt)
+	}
+	assertFullParity(convA, ct)
+
+	// Case B: 2 consecutive USER_INPUT turns without update_steps (gap >= 2) -> unconditionally clear.
+	convB := "33333333-3333-4333-8333-333333333342"
+	tpB := agyTranscriptPath(convB)
+	if err := os.MkdirAll(filepath.Dir(tpB), 0700); err != nil {
+		t.Fatal(err)
+	}
+	initB := strings.Join([]string{
+		fmt.Sprintf(`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":%q,"content":"任务一"}`, t1.Format(time.RFC3339)),
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"update_steps","args":{"steps":[{"status":"in_progress","title":"未完成步骤"}]}}]}`, t1.Format(time.RFC3339)),
+		fmt.Sprintf(`{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":%q,"content":"追问一"}`, t1.Add(time.Minute).Format(time.RFC3339)),
+	}, "\n") + "\n"
+	if err := os.WriteFile(tpB, []byte(initB), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctB1, err := mgr.getParsedTranscript(convB)
+	if err != nil {
+		t.Fatalf("parse B1 failed: %v", err)
+	}
+	if len(ctB1.planSteps) != 1 || ctB1.planStepsTurnGap != 1 {
+		t.Fatalf("expected 1 step with gap=1 after 1st follow-up user turn, got len=%d gap=%d", len(ctB1.planSteps), ctB1.planStepsTurnGap)
+	}
+	appendLines(tpB,
+		fmt.Sprintf(`{"step_index":3,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":%q,"content":"换个完全无关的新话题"}`, t1.Add(2*time.Minute).Format(time.RFC3339)),
+	)
+	ctB2, err := mgr.getParsedTranscript(convB)
+	if err != nil {
+		t.Fatalf("parse B2 failed: %v", err)
+	}
+	if len(ctB2.planSteps) != 0 || ctB2.planStepsTurnGap != 0 || !ctB2.planStepsUpdatedAt.IsZero() {
+		t.Fatalf("expected gap>=2 user turn to clear planSteps, got len=%d gap=%d updatedAt=%v",
+			len(ctB2.planSteps), ctB2.planStepsTurnGap, ctB2.planStepsUpdatedAt)
+	}
+	assertFullParity(convB, ctB2)
+
+	// Case C: update_steps without created_at falls back to file mtime and preserves it across later non-plan appends.
+	convC := "33333333-3333-4333-8333-333333333343"
+	tpC := agyTranscriptPath(convC)
+	if err := os.MkdirAll(filepath.Dir(tpC), 0700); err != nil {
+		t.Fatal(err)
+	}
+	initC := strings.Join([]string{
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"无时间戳测试"}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"update_steps","args":{"steps":[{"status":"in_progress","title":"步骤 A"}]}}]}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(tpC, []byte(initC), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mtime1 := baseTime.Add(-20 * time.Minute)
+	if err := os.Chtimes(tpC, mtime1, mtime1); err != nil {
+		t.Fatal(err)
+	}
+	ctC1, err := mgr.getParsedTranscript(convC)
+	if err != nil {
+		t.Fatalf("parse C1 failed: %v", err)
+	}
+	if !ctC1.planStepsUpdatedAt.Equal(mtime1) {
+		t.Fatalf("expected fallback mtime1=%v, got %v", mtime1, ctC1.planStepsUpdatedAt)
+	}
+	appendLines(tpC, `{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"继续"}`)
+	mtime2 := baseTime.Add(-2 * time.Minute)
+	if err := os.Chtimes(tpC, mtime2, mtime2); err != nil {
+		t.Fatal(err)
+	}
+	ctC2, err := mgr.getParsedTranscript(convC)
+	if err != nil {
+		t.Fatalf("parse C2 failed: %v", err)
+	}
+	if len(ctC2.planSteps) != 1 || ctC2.planStepsTurnGap != 1 || !ctC2.planStepsUpdatedAt.Equal(mtime1) {
+		t.Fatalf("expected preserved fallback updatedAt=%v after non-plan append, got len=%d gap=%d updatedAt=%v",
+			mtime1, len(ctC2.planSteps), ctC2.planStepsTurnGap, ctC2.planStepsUpdatedAt)
+	}
+	appendLines(tpC, `{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"update_steps","args":{"steps":[{"status":"done","title":"步骤 A"},{"status":"in_progress","title":"步骤 B"}]}}]}`)
+	mtime3 := baseTime.Add(-1 * time.Minute)
+	if err := os.Chtimes(tpC, mtime3, mtime3); err != nil {
+		t.Fatal(err)
+	}
+	ctC3, err := mgr.getParsedTranscript(convC)
+	if err != nil {
+		t.Fatalf("parse C3 failed: %v", err)
+	}
+	if len(ctC3.planSteps) != 2 || ctC3.planStepsTurnGap != 0 || !ctC3.planStepsUpdatedAt.Equal(mtime3) {
+		t.Fatalf("expected new update_steps without created_at to refresh fallback updatedAt=%v and reset gap=0, got len=%d gap=%d updatedAt=%v",
+			mtime3, len(ctC3.planSteps), ctC3.planStepsTurnGap, ctC3.planStepsUpdatedAt)
+	}
+	assertFullParity(convC, ctC3)
+}
+
+func TestPlanStepsTurnRolloverNonAgyClaudeParity(t *testing.T) {
+	tmp := t.TempDir()
+	base := time.Now().UTC().Truncate(time.Second)
+	t1 := base.Add(-15 * time.Minute)
+	t2 := base.Add(-5 * time.Minute)
+
+	writeAndParse := func(name string, lines []string) []AgyChatItem {
+		t.Helper()
+		p := filepath.Join(tmp, name)
+		if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		items, _, _, _, err := parseClaudeJSONL(p, 0)
+		if err != nil {
+			t.Fatalf("parseClaudeJSONL(%s) failed: %v", name, err)
+		}
+		return items
+	}
+
+	// 1) 1st follow-up user turn while model is still executing tools (even after a brief preamble text) -> KEEP.
+	itemsKeep := writeAndParse("cl_keep.jsonl", []string{
+		fmt.Sprintf(`{"type":"user","timestamp":%q,"message":{"role":"user","content":"开始实现"}}`, t1.Format(time.RFC3339)),
+		fmt.Sprintf(`{"type":"assistant","timestamp":%q,"message":{"role":"assistant","model":"claude-sonnet-4","content":[{"type":"tool_use","id":"tu1","name":"TodoWrite","input":{"todos":[{"content":"Step A","status":"completed"},{"content":"Step B","status":"in_progress"}]}}]}}`, t1.Format(time.RFC3339)),
+		fmt.Sprintf(`{"type":"user","timestamp":%q,"message":{"role":"user","content":"继续做 Step B"}}`, t1.Add(time.Minute).Format(time.RFC3339)),
+		fmt.Sprintf(`{"type":"assistant","timestamp":%q,"message":{"role":"assistant","model":"claude-sonnet-4","content":[{"type":"text","text":"我先读下相关代码"}]}}`, t1.Add(65*time.Second).Format(time.RFC3339)),
+		fmt.Sprintf(`{"type":"assistant","timestamp":%q,"message":{"role":"assistant","model":"claude-sonnet-4","content":[{"type":"tool_use","id":"tu2","name":"Read","input":{"file_path":"a.go"}}]}}`, t1.Add(70*time.Second).Format(time.RFC3339)),
+	})
+	steps, gap, updatedAt := derivePlanStepsWithMetaFromItems(itemsKeep, base)
+	if len(steps) != 2 || gap != 1 || !updatedAt.Equal(t1) {
+		t.Fatalf("expected Claude gap=1 with active tool to keep steps, got len=%d gap=%d updatedAt=%v", len(steps), gap, updatedAt)
+	}
+
+	// 2) Same gap=1 turn concludes with a terminal assistant reply (no further tool calls, no TodoWrite) -> CLEAR.
+	itemsTerminalClear := writeAndParse("cl_clear_terminal.jsonl", []string{
+		fmt.Sprintf(`{"type":"user","timestamp":%q,"message":{"role":"user","content":"开始实现"}}`, t1.Format(time.RFC3339)),
+		fmt.Sprintf(`{"type":"assistant","timestamp":%q,"message":{"role":"assistant","model":"claude-sonnet-4","content":[{"type":"tool_use","id":"tu1","name":"TodoWrite","input":{"todos":[{"content":"Step A","status":"completed"},{"content":"Step B","status":"in_progress"}]}}]}}`, t1.Format(time.RFC3339)),
+		fmt.Sprintf(`{"type":"user","timestamp":%q,"message":{"role":"user","content":"顺手回答个问题"}}`, t1.Add(time.Minute).Format(time.RFC3339)),
+		fmt.Sprintf(`{"type":"assistant","timestamp":%q,"message":{"role":"assistant","model":"claude-sonnet-4","content":[{"type":"tool_use","id":"tu2","name":"Read","input":{"file_path":"a.go"}}]}}`, t1.Add(65*time.Second).Format(time.RFC3339)),
+		fmt.Sprintf(`{"type":"assistant","timestamp":%q,"message":{"role":"assistant","model":"claude-sonnet-4","content":[{"type":"text","text":"查完了，结论如下。"}]}}`, t1.Add(75*time.Second).Format(time.RFC3339)),
+	})
+	steps, gap, updatedAt = derivePlanStepsWithMetaFromItems(itemsTerminalClear, base)
+	if len(steps) != 0 || gap != 0 || !updatedAt.IsZero() {
+		t.Fatalf("expected Claude terminal reply in gap=1 turn to clear steps, got len=%d gap=%d updatedAt=%v", len(steps), gap, updatedAt)
+	}
+
+	// 3) Re-calling TodoWrite in gap=1 resets gap to 0 so same-turn assistant reply keeps the updated checklist.
+	itemsReset := writeAndParse("cl_reset.jsonl", []string{
+		fmt.Sprintf(`{"type":"user","timestamp":%q,"message":{"role":"user","content":"开始实现"}}`, t1.Format(time.RFC3339)),
+		fmt.Sprintf(`{"type":"assistant","timestamp":%q,"message":{"role":"assistant","model":"claude-sonnet-4","content":[{"type":"tool_use","id":"tu1","name":"TodoWrite","input":{"todos":[{"content":"Step A","status":"in_progress"}]}}]}}`, t1.Format(time.RFC3339)),
+		fmt.Sprintf(`{"type":"user","timestamp":%q,"message":{"role":"user","content":"继续"}}`, t1.Add(time.Minute).Format(time.RFC3339)),
+		fmt.Sprintf(`{"type":"assistant","timestamp":%q,"message":{"role":"assistant","model":"claude-sonnet-4","content":[{"type":"tool_use","id":"tu2","name":"TodoWrite","input":{"todos":[{"content":"Step A","status":"completed"},{"content":"Step B","status":"in_progress"}]}}]}}`, t2.Format(time.RFC3339)),
+		fmt.Sprintf(`{"type":"assistant","timestamp":%q,"message":{"role":"assistant","model":"claude-sonnet-4","content":[{"type":"text","text":"Step A 完成，接下来确认 Step B？"}]}}`, t2.Add(5*time.Second).Format(time.RFC3339)),
+	})
+	steps, gap, updatedAt = derivePlanStepsWithMetaFromItems(itemsReset, base)
+	if len(steps) != 2 || gap != 0 || !updatedAt.Equal(t2) {
+		t.Fatalf("expected Claude re-TodoWrite to reset gap=0 and refresh updatedAt=%v, got len=%d gap=%d updatedAt=%v", t2, len(steps), gap, updatedAt)
+	}
+
+	// 4) 2 consecutive user turns without TodoWrite (gap >= 2) -> CLEAR.
+	itemsGap2 := writeAndParse("cl_gap2.jsonl", []string{
+		fmt.Sprintf(`{"type":"user","timestamp":%q,"message":{"role":"user","content":"任务一"}}`, t1.Format(time.RFC3339)),
+		fmt.Sprintf(`{"type":"assistant","timestamp":%q,"message":{"role":"assistant","model":"claude-sonnet-4","content":[{"type":"tool_use","id":"tu1","name":"TodoWrite","input":{"todos":[{"content":"Step A","status":"in_progress"}]}}]}}`, t1.Format(time.RFC3339)),
+		fmt.Sprintf(`{"type":"user","timestamp":%q,"message":{"role":"user","content":"第一轮追问"}}`, t1.Add(time.Minute).Format(time.RFC3339)),
+		fmt.Sprintf(`{"type":"user","timestamp":%q,"message":{"role":"user","content":"第二轮新话题"}}`, t1.Add(2*time.Minute).Format(time.RFC3339)),
+	})
+	if got := derivePlanStepsFromItems(itemsGap2); len(got) != 0 {
+		t.Fatalf("expected Claude gap>=2 to clear steps, got %+v", got)
+	}
+}
+
+func TestPlanStepsClientVisibilityMainRunStateAndIdleCutoff(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	incomplete := []AgyPlanStep{
+		{Title: "Step 1", Status: "done"},
+		{Title: "Step 2", Status: "in_progress"},
+	}
+	terminal := []AgyPlanStep{
+		{Title: "Step 1", Status: "done"},
+		{Title: "Step 2", Status: "skipped"},
+	}
+
+	// 1) Pure function checks (zero sleep): mainRunState, 30m cutoff, and pendingPrompt guard.
+	if got := planStepsForClientAt(terminal, stateRunning, now.Add(-2*time.Hour), false, now); len(got) != 2 {
+		t.Fatalf("expected terminal steps visible while mainRunState=running, got %+v", got)
+	}
+	if got := planStepsForClientAt(terminal, stateIdle, now.Add(-time.Second), false, now); len(got) != 0 {
+		t.Fatalf("expected terminal steps hidden when mainRunState=idle, got %+v", got)
+	}
+	if got := planStepsForClientAt(incomplete, stateIdle, now.Add(-29*time.Minute-59*time.Second), false, now); len(got) != 2 {
+		t.Fatalf("expected incomplete steps kept before 30m cutoff, got %+v", got)
+	}
+	if got := planStepsForClientAt(incomplete, stateIdle, now.Add(-30*time.Minute), false, now); len(got) != 0 {
+		t.Fatalf("expected incomplete steps cleared at 30m idle cutoff without pending prompt, got %+v", got)
+	}
+	if got := planStepsForClientAt(incomplete, stateIdle, now.Add(-2*time.Hour), true, now); len(got) != 2 {
+		t.Fatalf("expected incomplete steps NEVER cleared when pendingQuestion/pendingAuthPrompt is active, got %+v", got)
+	}
+	if got := planStepsForClientAt(incomplete, stateRunning, now.Add(-2*time.Hour), false, now); len(got) != 2 {
+		t.Fatalf("expected incomplete steps kept when mainRunState=running even past 30m, got %+v", got)
+	}
+
+	// 2) HTTP /api/agy/chat end-to-end checks:
+	//    a) Main session idle + active background task (aggregate run_state=running, main_run_state=idle):
+	//       stale (>30m) incomplete steps MUST be cleared because visibility uses main_run_state.
+	//    b) Same stale (>30m) session with active pending_auth_prompt -> MUST keep steps.
+	//    c) Stale (>30m) session with active ask_question (pending_question) -> MUST keep steps.
+	tmp := t.TempDir()
+	t.Setenv("IFLYTERM_STATE_DIR", "")
+	t.Setenv("WT_MIRROR_STATE_DIR", "")
+	t.Setenv("LOCALAPPDATA", tmp)
+	t.Setenv("XDG_STATE_HOME", tmp)
+	t.Setenv("USERPROFILE", tmp)
+	t.Setenv("HOME", tmp)
+
+	mux := http.NewServeMux()
+	mgr := registerAgyChatRoutes(t.Context(), mux, func(http.ResponseWriter, *http.Request) bool { return true }, func(uint32) string { return "" })
+
+	fetchChat := func(convID string) map[string]any {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/agy/chat?conversation_id="+convID, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("/api/agy/chat failed: %d %s", rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode chat response failed: %v", err)
+		}
+		return out
+	}
+
+	staleTS := now.Add(-45 * time.Minute).Format(time.RFC3339)
+	recentTS := now.Add(-5 * time.Second).Format(time.RFC3339)
+
+	convBg := "33333333-3333-4333-8333-333333333351"
+	tpBg := agyTranscriptPath(convBg)
+	if err := os.MkdirAll(filepath.Dir(tpBg), 0700); err != nil {
+		t.Fatal(err)
+	}
+	bgLines := strings.Join([]string{
+		fmt.Sprintf(`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":%q,"content":"跑后台任务"}`, staleTS),
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"update_steps","args":{"steps":[{"status":"done","title":"准备"},{"status":"in_progress","title":"等待后台任务"}]}}]}`, staleTS),
+		fmt.Sprintf(`{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"run_command","args":{"CommandLine":"long_build","toolSummary":"Long build"}}]}`, recentTS),
+		fmt.Sprintf(`{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":%q,"content":"Tool is running as a background task with task id: %s/task-1\nTask Description: Long build"}`, recentTS, convBg),
+		fmt.Sprintf(`{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"后台任务已启动，主会话先空闲等待。"}`, recentTS),
+	}, "\n") + "\n"
+	if err := os.WriteFile(tpBg, []byte(bgLines), 0600); err != nil {
+		t.Fatal(err)
+	}
+	boundPID := uint32(os.Getpid())
+	startedAt := now.Add(-time.Hour).UTC().Truncate(time.Second)
+	if err := os.MkdirAll(sessionsDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sfBytes, _ := json.Marshal(SessionFile{PID: boundPID, StartedAt: startedAt})
+	if err := os.WriteFile(filepath.Join(sessionsDir(), "plan-steps-auth.json"), sfBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mgr.setBinding(agyBinding{
+		WTPID:            boundPID,
+		SessionStartedAt: startedAt,
+		Provider:         providerAgy,
+		ConversationID:   convBg,
+		Source:           "hook",
+		RunState:         stateIdle,
+		UpdatedAt:        now,
+	})
+
+	respBg := fetchChat(convBg)
+	if respBg["run_state"] != stateRunning || respBg["main_run_state"] != stateIdle {
+		t.Fatalf("expected aggregate run_state=running and main_run_state=idle, got run_state=%v main_run_state=%v",
+			respBg["run_state"], respBg["main_run_state"])
+	}
+	if steps, _ := respBg["plan_steps"].([]any); len(steps) != 0 {
+		t.Fatalf("expected stale (>30m) plan_steps cleared when main_run_state=idle despite aggregate running, got %+v", respBg["plan_steps"])
+	}
+
+	// Activate pending_auth_prompt on the bound WT PID -> stale plan_steps MUST stay visible.
+	mgr.authPrompts.OpenBrokerEvent(boundPID, PendingAuthPrompt{
+		PromptID:    "auth-plan-guard-1",
+		WTPID:       boundPID,
+		Kind:        "pty_secret",
+		Title:       "Enter sudo password:",
+		CreatedAtMs: now.UnixMilli(),
+		ExpiresAtMs: now.Add(5 * time.Minute).UnixMilli(),
+	})
+	t.Cleanup(func() { mgr.authPrompts.ClearBrokerEvent(boundPID) })
+	respAuth := fetchChat(convBg)
+	if respAuth["pending_auth_prompt"] == nil {
+		t.Fatalf("expected active pending_auth_prompt in response (bound_pid=%v)", respAuth["bound_pid"])
+	}
+	if steps, _ := respAuth["plan_steps"].([]any); len(steps) != 2 {
+		t.Fatalf("expected stale plan_steps preserved while pending_auth_prompt is active, got %+v", respAuth["plan_steps"])
+	}
+	mgr.authPrompts.ClearBrokerEvent(boundPID)
+
+	// Stale (>30m) session with active ask_question (pending_question) -> MUST keep steps.
+	convAsk := "33333333-3333-4333-8333-333333333352"
+	tpAsk := agyTranscriptPath(convAsk)
+	if err := os.MkdirAll(filepath.Dir(tpAsk), 0700); err != nil {
+		t.Fatal(err)
+	}
+	askLines := strings.Join([]string{
+		fmt.Sprintf(`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":%q,"content":"部署配置"}`, staleTS),
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"update_steps","args":{"steps":[{"status":"done","title":"检查环境"},{"status":"in_progress","title":"等待确认环境"}]}}]}`, staleTS),
+		fmt.Sprintf(`{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"ask_question","args":{"questions":[{"question":"发布到哪个环境？","options":["测试","生产"]}]}}]}`, staleTS),
+	}, "\n") + "\n"
+	if err := os.WriteFile(tpAsk, []byte(askLines), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(tpAsk, now.Add(-45*time.Minute), now.Add(-45*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	respAsk := fetchChat(convAsk)
+	if respAsk["pending_question"] == nil {
+		t.Fatalf("expected active pending_question in response")
+	}
+	if steps, _ := respAsk["plan_steps"].([]any); len(steps) != 2 {
+		t.Fatalf("expected stale plan_steps preserved while pending_question is active, got %+v", respAsk["plan_steps"])
+	}
+}
+
+func TestPlanStepsWSIdleStaleAutoClearPush(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("IFLYTERM_STATE_DIR", "")
+	t.Setenv("WT_MIRROR_STATE_DIR", "")
+	t.Setenv("LOCALAPPDATA", tmp)
+	t.Setenv("XDG_STATE_HOME", tmp)
+	t.Setenv("USERPROFILE", tmp)
+	t.Setenv("HOME", tmp)
+
+	// Use a short cutoff so the WS poll loop naturally transitions from active -> expired
+	// without touching the transcript file (1000ms gives ample headroom under -race / loaded hosts).
+	planStepsIdleStaleCutoffForTest.Store(int64(1000 * time.Millisecond))
+	t.Cleanup(func() { planStepsIdleStaleCutoffForTest.Store(0) })
+
+	convID := "33333333-3333-4333-8333-333333333361"
+	tp := agyTranscriptPath(convID)
+	if err := os.MkdirAll(filepath.Dir(tp), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	mux := http.NewServeMux()
+	_ = registerAgyChatRoutes(t.Context(), mux, func(http.ResponseWriter, *http.Request) bool { return true }, func(uint32) string { return "" })
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// Write fresh timestamp right before dialing WS so initial snapshot always captures 3 active steps.
+	nowISO := time.Now().UTC().Format(time.RFC3339Nano)
+	lines := strings.Join([]string{
+		fmt.Sprintf(`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":%q,"content":"测试 WS 自动清空"}`, nowISO),
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"update_steps","args":{"steps":[{"status":"done","title":"步骤 1"},{"status":"in_progress","title":"步骤 2"},{"status":"pending","title":"步骤 3"}]}}]}`, nowISO),
+		fmt.Sprintf(`{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"先暂停一下，等你确认。"}`, nowISO),
+	}, "\n") + "\n"
+	if err := os.WriteFile(tp, []byte(lines), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/agy/chat?conversation_id=" + convID
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("ws dial failed: %v", err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "done")
+
+	// Frame 1: initial snapshot must contain the 3 incomplete steps while still within cutoff.
+	_, raw1, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("ws read snapshot failed: %v", err)
+	}
+	var frame1 map[string]any
+	if err := json.Unmarshal(raw1, &frame1); err != nil {
+		t.Fatalf("decode frame1 failed: %v", err)
+	}
+	if steps1, _ := frame1["plan_steps"].([]any); len(steps1) != 3 {
+		t.Fatalf("expected 3 plan_steps in initial snapshot, got %+v (frame=%+v)", frame1["plan_steps"], frame1)
+	}
+
+	// Without any file change, WS poll loop MUST proactively push a frame with empty plan_steps: [].
+	clearedFrame := waitWSFrameMatching(t, ctx, conn, func(f map[string]any) bool {
+		if f["type"] != "tail" && f["type"] != "snapshot" {
+			return false
+		}
+		steps, ok := f["plan_steps"].([]any)
+		return ok && len(steps) == 0
+	})
+	if clearedFrame["main_run_state"] != stateIdle {
+		t.Fatalf("expected main_run_state=idle on auto-clear frame, got %v", clearedFrame["main_run_state"])
+	}
+
+	// Confirm the WS loop does NOT spin and push redundant empty frames after clearing.
+	quietCtx, quietCancel := context.WithTimeout(t.Context(), 750*time.Millisecond)
+	defer quietCancel()
+	if _, extraRaw, rerr := conn.Read(quietCtx); rerr == nil {
+		t.Fatalf("expected no redundant WS frames after plan_steps cleared, got %s", string(extraRaw))
 	}
 }

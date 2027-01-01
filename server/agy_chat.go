@@ -359,6 +359,8 @@ type cachedTranscript struct {
 	hasRunningTool        bool
 	items                 []AgyChatItem
 	planSteps             []AgyPlanStep
+	planStepsTurnGap      int
+	planStepsUpdatedAt    time.Time
 	runState              string
 	rawRunState           string
 	stateReason           string
@@ -4023,34 +4025,106 @@ func clonePlanSteps(steps []AgyPlanStep) []AgyPlanStep {
 	return out
 }
 
+const planStepsIdleStaleCutoff = 30 * time.Minute
+
+// planStepsIdleStaleCutoffForTest overrides planStepsIdleStaleCutoff in tests (nanoseconds; 0 = default).
+var planStepsIdleStaleCutoffForTest atomic.Int64
+
+func effectivePlanStepsIdleStaleCutoff() time.Duration {
+	if ns := planStepsIdleStaleCutoffForTest.Load(); ns > 0 {
+		return time.Duration(ns)
+	}
+	return planStepsIdleStaleCutoff
+}
+
 func planStepsForClient(steps []AgyPlanStep, runState string) []AgyPlanStep {
+	return planStepsForClientAt(steps, runState, time.Time{}, false, time.Now())
+}
+
+func planStepsForClientWithMeta(steps []AgyPlanStep, mainRunState string, updatedAt time.Time, hasPendingPrompt bool) []AgyPlanStep {
+	return planStepsForClientAt(steps, mainRunState, updatedAt, hasPendingPrompt, time.Now())
+}
+
+func planStepsForClientAt(steps []AgyPlanStep, mainRunState string, updatedAt time.Time, hasPendingPrompt bool, now time.Time) []AgyPlanStep {
 	if len(steps) == 0 {
 		return []AgyPlanStep{}
 	}
-	if runState != stateRunning && allPlanStepsTerminal(steps) {
-		return []AgyPlanStep{}
+	if mainRunState != stateRunning {
+		if allPlanStepsTerminal(steps) {
+			return []AgyPlanStep{}
+		}
+		cutoff := effectivePlanStepsIdleStaleCutoff()
+		if !hasPendingPrompt && !updatedAt.IsZero() && cutoff > 0 && now.Sub(updatedAt) >= cutoff {
+			return []AgyPlanStep{}
+		}
 	}
 	return clonePlanSteps(steps)
 }
 
 func derivePlanStepsFromItems(items []AgyChatItem) []AgyPlanStep {
+	steps, _, _ := derivePlanStepsWithMetaFromItems(items, time.Time{})
+	return steps
+}
+
+func derivePlanStepsWithMetaFromItems(items []AgyChatItem, fallbackTime time.Time) ([]AgyPlanStep, int, time.Time) {
 	var latest []AgyPlanStep
-	for _, it := range items {
-		if it.Role == "user" {
-			if len(latest) > 0 && allPlanStepsTerminal(latest) {
-				latest = nil
+	turnGap := 0
+	var updatedAt time.Time
+	clearLatest := func() {
+		latest = nil
+		turnGap = 0
+		updatedAt = time.Time{}
+	}
+	for i, it := range items {
+		switch it.Role {
+		case "user":
+			if len(latest) > 0 {
+				if allPlanStepsTerminal(latest) {
+					clearLatest()
+				} else {
+					turnGap++
+					if turnGap >= 2 {
+						clearLatest()
+					}
+				}
 			}
-			continue
-		}
-		if it.Role == "tool" {
+		case "tool":
 			for _, t := range it.Tools {
 				if len(t.PlanSteps) > 0 {
 					latest = clonePlanSteps(t.PlanSteps)
+					turnGap = 0
+					if ts, ok := parseRFC3339Flexible(it.CreatedAt); ok {
+						updatedAt = ts
+					} else {
+						updatedAt = time.Time{}
+					}
+				}
+			}
+		case "assistant":
+			if len(latest) > 0 && turnGap >= 1 && it.Status == "done" && strings.TrimSpace(it.Content) != "" {
+				hasFollowupTool := false
+				for j := i + 1; j < len(items); j++ {
+					if items[j].Role == "user" {
+						break
+					}
+					if items[j].Role == "tool" {
+						hasFollowupTool = true
+						break
+					}
+				}
+				if !hasFollowupTool {
+					clearLatest()
 				}
 			}
 		}
 	}
-	return latest
+	if len(latest) == 0 {
+		return nil, 0, time.Time{}
+	}
+	if updatedAt.IsZero() && !fallbackTime.IsZero() {
+		updatedAt = fallbackTime
+	}
+	return latest, turnGap, updatedAt
 }
 
 func formatPlanStepsSummaryAndPreview(steps []AgyPlanStep) (string, string) {
@@ -4180,17 +4254,25 @@ func truncateRunes(s string, max int) string {
 }
 
 type agyTranscriptParseState struct {
-	items             []AgyChatItem
-	planSteps         []AgyPlanStep
-	lastSeq           int
-	rawRunState       string
-	pendingToolIdx    int
-	pendingToolSlot   int
-	firstStepSeen     bool
-	isSubagentMode    bool
-	lineNo            int
-	byteOffset        int64
-	headerFingerprint fileHeaderFingerprint
+	items              []AgyChatItem
+	planSteps          []AgyPlanStep
+	planStepsTurnGap   int
+	planStepsUpdatedAt time.Time
+	lastSeq            int
+	rawRunState        string
+	pendingToolIdx     int
+	pendingToolSlot    int
+	firstStepSeen      bool
+	isSubagentMode     bool
+	lineNo             int
+	byteOffset         int64
+	headerFingerprint  fileHeaderFingerprint
+}
+
+func (s *agyTranscriptParseState) clearPlanSteps() {
+	s.planSteps = nil
+	s.planStepsTurnGap = 0
+	s.planStepsUpdatedAt = time.Time{}
 }
 
 func newAgyTranscriptParseState() agyTranscriptParseState {
@@ -4268,8 +4350,15 @@ func applyAgyTranscriptStep(state *agyTranscriptParseState, st rawAgyStep, lineN
 		state.pendingToolSlot = 0
 		if !isSummary {
 			state.rawRunState = "running"
-			if len(state.planSteps) > 0 && allPlanStepsTerminal(state.planSteps) {
-				state.planSteps = nil
+			if len(state.planSteps) > 0 {
+				if allPlanStepsTerminal(state.planSteps) {
+					state.clearPlanSteps()
+				} else {
+					state.planStepsTurnGap++
+					if state.planStepsTurnGap >= 2 {
+						state.clearPlanSteps()
+					}
+				}
 			}
 		}
 		if isTrunc {
@@ -4283,7 +4372,7 @@ func applyAgyTranscriptStep(state *agyTranscriptParseState, st rawAgyStep, lineN
 
 	case st.Type == "PLANNER_RESPONSE":
 		status := "done"
-		if strings.EqualFold(st.Status, "RUNNING") {
+		if stStatusUp == "RUNNING" || stStatusUp == "CORTEX_STEP_STATUS_RUNNING" {
 			status = "running"
 		}
 		if len(st.ToolCalls) > 0 {
@@ -4295,6 +4384,12 @@ func applyAgyTranscriptStep(state *agyTranscriptParseState, st rawAgyStep, lineN
 				tools = append(tools, t)
 				if len(t.PlanSteps) > 0 {
 					state.planSteps = clonePlanSteps(t.PlanSteps)
+					state.planStepsTurnGap = 0
+					if ts, ok := parseRFC3339Flexible(st.CreatedAt); ok {
+						state.planStepsUpdatedAt = ts
+					} else {
+						state.planStepsUpdatedAt = time.Time{}
+					}
 				}
 				if qs := parseAskQuestionsFromToolCall(tc); len(qs) > 0 {
 					askQs = append(askQs, qs...)
@@ -4340,6 +4435,9 @@ func applyAgyTranscriptStep(state *agyTranscriptParseState, st rawAgyStep, lineN
 				state.rawRunState = "running"
 			} else {
 				state.rawRunState = "idle"
+				if len(state.planSteps) > 0 && state.planStepsTurnGap >= 1 {
+					state.clearPlanSteps()
+				}
 			}
 			if stepHasTruncatedContent(st) {
 				return &truncatedStepRef{
@@ -4378,7 +4476,7 @@ func applyAgyTranscriptStep(state *agyTranscriptParseState, st rawAgyStep, lineN
 				state.pendingToolIdx = -1
 				state.pendingToolSlot = 0
 				if len(state.planSteps) > 0 && allPlanStepsTerminal(state.planSteps) {
-					state.planSteps = nil
+					state.clearPlanSteps()
 				}
 			}
 		}
@@ -4586,16 +4684,18 @@ func parseAgyTranscriptIncremental(
 	if canResume {
 		incremental = true
 		state = agyTranscriptParseState{
-			planSteps:         clonePlanSteps(prev.planSteps),
-			lastSeq:           prev.lastSeq,
-			rawRunState:       prev.rawRunState,
-			pendingToolIdx:    prev.pendingToolIdx,
-			pendingToolSlot:   prev.pendingToolSlot,
-			firstStepSeen:     prev.firstStepSeen,
-			isSubagentMode:    prev.isSubagentMode,
-			lineNo:            prev.lineNo,
-			byteOffset:        prev.byteOffset,
-			headerFingerprint: prev.headerFingerprint,
+			planSteps:          clonePlanSteps(prev.planSteps),
+			planStepsTurnGap:   prev.planStepsTurnGap,
+			planStepsUpdatedAt: prev.planStepsUpdatedAt,
+			lastSeq:            prev.lastSeq,
+			rawRunState:        prev.rawRunState,
+			pendingToolIdx:     prev.pendingToolIdx,
+			pendingToolSlot:    prev.pendingToolSlot,
+			firstStepSeen:      prev.firstStepSeen,
+			isSubagentMode:     prev.isSubagentMode,
+			lineNo:             prev.lineNo,
+			byteOffset:         prev.byteOffset,
+			headerFingerprint:  prev.headerFingerprint,
 		}
 		if state.rawRunState == "" {
 			state.rawRunState = "idle"
@@ -4627,6 +4727,14 @@ func parseAgyTranscriptIncremental(
 			effectiveRun := applyTranscriptIdleCutoff(state.rawRunState, modTime, runningTool)
 			richRunState, stateReason := deriveRichRunStateWithReason(state.items, effectiveRun, modTime)
 			title, preview := deriveTitleAndPreview(convID, state.items)
+			planTurnGap := state.planStepsTurnGap
+			planUpdatedAt := state.planStepsUpdatedAt
+			if len(state.planSteps) == 0 {
+				planTurnGap = 0
+				planUpdatedAt = time.Time{}
+			} else if planUpdatedAt.IsZero() {
+				planUpdatedAt = modTime
+			}
 			entry := cachedTranscript{
 				size:                  storedSize,
 				modNano:               storedModNano,
@@ -4635,6 +4743,8 @@ func parseAgyTranscriptIncremental(
 				hasRunningTool:        runningTool,
 				items:                 state.items,
 				planSteps:             clonePlanSteps(state.planSteps),
+				planStepsTurnGap:      planTurnGap,
+				planStepsUpdatedAt:    planUpdatedAt,
 				runState:              richRunState,
 				rawRunState:           state.rawRunState,
 				stateReason:           stateReason,
@@ -4767,6 +4877,14 @@ func parseAgyTranscriptIncremental(
 	effectiveRun := applyTranscriptIdleCutoff(state.rawRunState, modTime, runningTool)
 	richRunState, stateReason := deriveRichRunStateWithReason(state.items, effectiveRun, modTime)
 	title, preview := deriveTitleAndPreview(convID, state.items)
+	planTurnGap := state.planStepsTurnGap
+	planUpdatedAt := state.planStepsUpdatedAt
+	if len(state.planSteps) == 0 {
+		planTurnGap = 0
+		planUpdatedAt = time.Time{}
+	} else if planUpdatedAt.IsZero() {
+		planUpdatedAt = modTime
+	}
 
 	entry := cachedTranscript{
 		size:                  storedSize,
@@ -4776,6 +4894,8 @@ func parseAgyTranscriptIncremental(
 		hasRunningTool:        runningTool,
 		items:                 state.items,
 		planSteps:             clonePlanSteps(state.planSteps),
+		planStepsTurnGap:      planTurnGap,
+		planStepsUpdatedAt:    planUpdatedAt,
 		runState:              richRunState,
 		rawRunState:           state.rawRunState,
 		stateReason:           stateReason,
@@ -4974,15 +5094,18 @@ func (m *agyManager) getParsedTranscript(convID string) (cachedTranscript, error
 			runState = applyTranscriptIdleCutoff(runState, curFi.ModTime(), runningTool)
 			richRunState, stateReason := deriveRichRunStateWithReason(items, runState, curFi.ModTime())
 			title, preview := deriveTitleAndPreview(convID, items)
+			planSteps, planStepsTurnGap, planStepsUpdatedAt := derivePlanStepsWithMetaFromItems(items, curFi.ModTime())
 			entry = cachedTranscript{
-				size:           curSize,
-				modNano:        curModNano,
-				fullSize:       curFullSize,
-				fullModNano:    curFullModNano,
-				hasRunningTool: runningTool,
-				items:          items,
-				planSteps:      derivePlanStepsFromItems(items),
-				runState:       richRunState,
+				size:               curSize,
+				modNano:            curModNano,
+				fullSize:           curFullSize,
+				fullModNano:        curFullModNano,
+				hasRunningTool:     runningTool,
+				items:              items,
+				planSteps:          planSteps,
+				planStepsTurnGap:   planStepsTurnGap,
+				planStepsUpdatedAt: planStepsUpdatedAt,
+				runState:           richRunState,
 				rawRunState:    runState,
 				stateReason:    stateReason,
 				stateSeq:       lastSeq,
@@ -9436,7 +9559,7 @@ func registerAgyChatRoutes(
 			"running_subagents_count": runningSubagents,
 			"active_timers":           activeTimers,
 			"active_tasks":            activeTasks,
-			"plan_steps":              planStepsForClient(parsed.planSteps, sv.State),
+			"plan_steps":              planStepsForClientWithMeta(parsed.planSteps, mainRunState, parsed.planStepsUpdatedAt, pendingQ != nil || pendingAuth != nil),
 		}
 		if sv.Reason != "" {
 			resp["state_reason"] = sv.Reason
@@ -10854,7 +10977,11 @@ func registerAgyChatRoutes(
 		var lastSentEmpty bool
 		var lastSentBound uint32
 		var lastSentRun string
+		var lastSentMainRun string
 		var lastSentReason string
+		var lastSentHasPlanSteps bool
+		var lastSentPlanStepsUpdatedAt time.Time
+		var lastSentHasPendingPrompt bool
 		var lastTailHash string
 		var lastQueueRev uint64
 		var lastDismissRev uint64
@@ -10933,6 +11060,10 @@ func registerAgyChatRoutes(
 			if mainRunState == "" {
 				mainRunState = sv.State
 			}
+			lastSentMainRun = mainRunState
+			lastSentHasPlanSteps = false
+			lastSentPlanStepsUpdatedAt = time.Time{}
+			lastSentHasPendingPrompt = pendingAuth != nil
 			frame := map[string]any{
 				"type":                "snapshot",
 				"conversation_id":     cid,
@@ -11038,7 +11169,14 @@ func registerAgyChatRoutes(
 				}
 				aRev := mgr.astudio.SessionRevision(rawID)
 				sig := fmt.Sprintf("astudio:%s:%d:%d:%s:%d:%d:%d:%d:%s:%s:%s", cid, aRev, bpid, customTitle, qRev, dRev, curDraft.UpdatedAt, len(curDraft.Text), roleSig, curAlias, tSig)
-				if !force && !convSwitched && sig == lastSig && bpid == lastSentBound {
+				astudioPlanCutoff := effectivePlanStepsIdleStaleCutoff()
+				astudioPlanExpired := lastSentHasPlanSteps &&
+					lastSentMainRun != stateRunning &&
+					!lastSentHasPendingPrompt &&
+					!lastSentPlanStepsUpdatedAt.IsZero() &&
+					astudioPlanCutoff > 0 &&
+					time.Since(lastSentPlanStepsUpdatedAt) >= astudioPlanCutoff
+				if !force && !convSwitched && !astudioPlanExpired && sig == lastSig && bpid == lastSentBound {
 					return true
 				}
 				chatTitle := customTitle
@@ -11062,12 +11200,21 @@ func registerAgyChatRoutes(
 					outItems, hasMore = sliceChatItems(parsed.items, 0, deltaCount)
 					msgType = "tail"
 				}
+				activePlanSteps := planStepsForClientWithMeta(parsed.planSteps, parsed.runState, parsed.planStepsUpdatedAt, apq != nil)
 				lastSig = sig
 				lastSentConvID = cid
 				lastSentEmpty = false
 				lastSentBound = bpid
 				lastSentRun = parsed.runState
+				lastSentMainRun = parsed.runState
 				lastSentReason = parsed.stateReason
+				lastSentHasPlanSteps = len(activePlanSteps) > 0
+				if lastSentHasPlanSteps {
+					lastSentPlanStepsUpdatedAt = parsed.planStepsUpdatedAt
+				} else {
+					lastSentPlanStepsUpdatedAt = time.Time{}
+				}
+				lastSentHasPendingPrompt = apq != nil
 				lastQueueRev = qRev
 				lastDismissRev = dRev
 				lastDraftAt = curDraft.UpdatedAt
@@ -11106,7 +11253,7 @@ func registerAgyChatRoutes(
 					"running_subagents_count": 0,
 					"active_timers":           []AgyTimerSummary{},
 					"active_tasks":            []AgyTaskSummary{},
-					"plan_steps":              planStepsForClient(parsed.planSteps, parsed.runState),
+					"plan_steps":              activePlanSteps,
 				}
 				if parsed.stateReason != "" {
 					frame["state_reason"] = parsed.stateReason
@@ -11159,8 +11306,16 @@ func registerAgyChatRoutes(
 			timerSig := activeTimersSig(activeTimers)
 			taskSig := activeTasksSig(activeTasks)
 			sig := fmt.Sprintf("%s:%d:%d:%d:%s:%s:%d:%d:%d:%d:%d:%d:%d:%s:%s:%t:%s:%s:%s:%s:%s:%s:%s:%s", cid, fi.Size(), fi.ModTime().UnixNano(), fullSigSize, titleHint, customTitle, qRev, dRev, curDraft.UpdatedAt, len(curDraft.Text), runningTasks, runningSubagents, waitingTimers, timerSig, taskSig, retryEx, authSig, hookRun, hookReason, roleSig, curAlias, tSig, rmSig, fedSig)
-			mayHaveTimedOut := (lastSentRun == stateRunning && time.Since(fi.ModTime()) > runningThinkingIdleCutoff) ||
-				((lastSentRun == stateNeedsReview || lastSentRun == stateError || lastSentRun == stateWaiting) && time.Since(fi.ModTime()) > richStateStaleCutoff)
+			planCutoff := effectivePlanStepsIdleStaleCutoff()
+			planStepsMayHaveExpired := lastSentHasPlanSteps &&
+				lastSentMainRun != stateRunning &&
+				!lastSentHasPendingPrompt &&
+				!lastSentPlanStepsUpdatedAt.IsZero() &&
+				planCutoff > 0 &&
+				time.Since(lastSentPlanStepsUpdatedAt) >= planCutoff
+			mayHaveTimedOut := ((lastSentRun == stateRunning || lastSentMainRun == stateRunning) && time.Since(fi.ModTime()) > runningThinkingIdleCutoff) ||
+				((lastSentRun == stateNeedsReview || lastSentRun == stateError || lastSentRun == stateWaiting) && time.Since(fi.ModTime()) > richStateStaleCutoff) ||
+				planStepsMayHaveExpired
 			if !force && !convSwitched && !mayHaveTimedOut && sig == lastSig && bpid == lastSentBound && (hookRun == "" || hookRun == lastSentRun) {
 				return true
 			}
@@ -11200,7 +11355,9 @@ func registerAgyChatRoutes(
 
 			curQueue := queues.List(cid, bpid)
 			curQueueStatus := queues.BuildStatus(cid, bpid, runState, sv.Reason, parsed.items)
-			activePlanSteps := planStepsForClient(parsed.planSteps, runState)
+			pendingQ := findPendingQuestion(parsed.items)
+			hasPendingPrompt := pendingQ != nil || pendingAuth != nil
+			activePlanSteps := planStepsForClientWithMeta(parsed.planSteps, mainRunState, parsed.planStepsUpdatedAt, hasPendingPrompt)
 			rawItems, _ := json.Marshal(outItems)
 			rawQueue, _ := json.Marshal(curQueue)
 			rawQueueStatus, _ := json.Marshal(curQueueStatus)
@@ -11216,6 +11373,14 @@ func registerAgyChatRoutes(
 			curHash := fmt.Sprintf("%s|%d|%s|%s|%s|%d|%d|%s|%d|%d|%d|%s|%s|%s|%s|%s|%s|%s|%s|%x", cid, bpid, runState, mainRunState, sv.Reason, sv.Seq, len(parsed.items), chatTitle, runningTasks, runningSubagents, waitingTimers, timerSig, taskSig, authSig, roleSig, curAlias, tSig, rmSig, fedSig, sum)
 			if !force && !convSwitched && sentInitial && curHash == lastTailHash && runState == lastSentRun && sv.Reason == lastSentReason && bpid == lastSentBound {
 				lastSig = sig
+				lastSentMainRun = mainRunState
+				lastSentHasPlanSteps = len(activePlanSteps) > 0
+				if lastSentHasPlanSteps {
+					lastSentPlanStepsUpdatedAt = parsed.planStepsUpdatedAt
+				} else {
+					lastSentPlanStepsUpdatedAt = time.Time{}
+				}
+				lastSentHasPendingPrompt = hasPendingPrompt
 				lastQueueRev = qRev
 				lastDismissRev = dRev
 				lastDraftAt = curDraft.UpdatedAt
@@ -11233,7 +11398,15 @@ func registerAgyChatRoutes(
 			lastSentEmpty = false
 			lastSentBound = bpid
 			lastSentRun = runState
+			lastSentMainRun = mainRunState
 			lastSentReason = sv.Reason
+			lastSentHasPlanSteps = len(activePlanSteps) > 0
+			if lastSentHasPlanSteps {
+				lastSentPlanStepsUpdatedAt = parsed.planStepsUpdatedAt
+			} else {
+				lastSentPlanStepsUpdatedAt = time.Time{}
+			}
+			lastSentHasPendingPrompt = hasPendingPrompt
 			lastTailHash = curHash
 			lastQueueRev = qRev
 			lastDismissRev = dRev
@@ -11272,7 +11445,7 @@ func registerAgyChatRoutes(
 				"queue_status":            curQueueStatus,
 				"draft_text":              curDraft.Text,
 				"draft_updated_at":        curDraft.UpdatedAt,
-				"pending_question":        findPendingQuestion(parsed.items),
+				"pending_question":        pendingQ,
 				"pending_auth_prompt":     pendingAuth,
 				"context":                 ctxStats,
 				"running_tasks_count":     runningTasks,
