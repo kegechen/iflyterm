@@ -584,6 +584,9 @@ export function createInitialStore() {
       stateSeq: 0,
       items: [],
       hasMore: false,
+      windowMode: 'tail', // 'tail' | 'around_seq'
+      anchorSeq: 0,
+      hasMoreNewer: false,
       totalCount: 0,
       loadingMore: false,
       loadedOlder: false,
@@ -812,23 +815,46 @@ export function mergeChatFrame(active, frame) {
   if (cleared || convSwitched) {
     active.items = incoming.slice();
     active.hasMore = !!frame.has_more;
+    active.windowMode = 'tail';
+    active.anchorSeq = 0;
+    active.hasMoreNewer = false;
     active.loadedOlder = false;
     active.initialized = true;
     if (active.reconciledUserSeqs instanceof Set) {
       active.reconciledUserSeqs.clear();
     }
     if (convSwitched || cleared) active.optimistic = [];
+  } else if (frame.type === 'around_seq') {
+    // Centered deep-history window around a target seq (>300 messages back)
+    active.items = incoming.slice().sort((a, b) => a.seq - b.seq);
+    active.windowMode = 'around_seq';
+    active.anchorSeq = Number(frame.anchor_seq || 0);
+    active.hasMore = frame.has_more_older !== undefined ? !!frame.has_more_older : !!frame.has_more;
+    active.hasMoreNewer = !!frame.has_more_newer;
+    active.loadedOlder = true;
+    active.initialized = true;
   } else if (frame.type === 'page') {
     // Prepended older history page
     const bySeq = new Map();
     for (const it of incoming) bySeq.set(it.seq, it);
     for (const it of active.items) bySeq.set(it.seq, it);
     active.items = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
-    active.hasMore = !!frame.has_more;
+    active.hasMore = frame.has_more_older !== undefined ? !!frame.has_more_older : !!frame.has_more;
     active.loadedOlder = true;
     active.initialized = true;
+  } else if (active.windowMode === 'around_seq' && active.hasMoreNewer && !frame.forceTailReset) {
+    // While browsing a centered deep-history window, preserve the history slice and
+    // do not let live WS tail/snapshot frames overwrite or gap-backfill the viewport.
+    active.initialized = true;
   } else if (frame.type === 'snapshot') {
-    if (!active.loadedOlder || active.items.length === 0) {
+    if (frame.forceTailReset) {
+      active.windowMode = 'tail';
+      active.anchorSeq = 0;
+      active.hasMoreNewer = false;
+      active.items = incoming.slice();
+      active.hasMore = !!frame.has_more;
+      active.loadedOlder = false;
+    } else if (!active.loadedOlder || active.items.length === 0) {
       active.items = incoming.slice();
       active.hasMore = !!frame.has_more;
     } else if (incoming.length === 0 && Number(frame.total_count || 0) === 0) {

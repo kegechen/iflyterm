@@ -225,14 +225,36 @@ export function fetchHostMetrics({ signal } = {}) {
   return requestJson('/api/host/metrics', { method: 'GET', signal });
 }
 
-export function fetchChat({ conversationId = '', pid = 0, beforeSeq = 0, includeSeq = 0, limit = 25 } = {}) {
+export function fetchChat({ conversationId = '', pid = 0, beforeSeq = 0, includeSeq = 0, aroundSeq = 0, limit = 25, signal } = {}) {
   const sp = new URLSearchParams();
   if (conversationId) sp.set('conversation_id', conversationId);
   if (pid > 0) sp.set('pid', String(pid));
   if (beforeSeq > 0) sp.set('before_seq', String(beforeSeq));
+  if (aroundSeq > 0) sp.set('around_seq', String(aroundSeq));
   if (includeSeq > 0) sp.set('include_seq', String(includeSeq));
   if (limit > 0) sp.set('limit', String(limit));
-  return requestJson('/api/agy/chat?' + sp.toString());
+  return requestJson('/api/agy/chat?' + sp.toString(), { signal });
+}
+
+export function fetchSessionFiles({
+  conversationId = '',
+  pid = 0,
+  category = 'all',
+  q = '',
+  offset = 0,
+  limit = 30,
+  signal
+} = {}) {
+  const sp = new URLSearchParams();
+  if (conversationId) sp.set('conversation_id', conversationId);
+  if (pid > 0) sp.set('pid', String(pid));
+  if (category && category !== 'all') sp.set('category', String(category));
+  else sp.set('category', 'all');
+  const cleanQ = String(q || '').trim();
+  if (cleanQ) sp.set('q', cleanQ);
+  if (offset > 0) sp.set('offset', String(Math.trunc(offset)));
+  if (limit > 0) sp.set('limit', String(Math.trunc(limit)));
+  return requestJson('/api/agy/session-files?' + sp.toString(), { signal });
 }
 
 export function sendChat({ pid = 0, conversationId = '', text = '', control = '', mode = '', clientMsgId = '' }) {

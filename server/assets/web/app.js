@@ -237,6 +237,11 @@ import {
 } from './markdown.js';
 import { InlineTerminalController } from './inline_term.js';
 import { FilePreviewController, MonitorPanelController, openCommandPalette, contextUsageLevel } from './workbench.js';
+import {
+  SessionFilesController,
+  SF_SVG_SESSION_FILES,
+  computeAroundSeqBannerState
+} from './session_files.js';
 import { openShareModal } from './share.js';
 import {
   ROLE_PROMPT_MAX_RUNES,
@@ -557,6 +562,7 @@ const resizerLeft = $('resizerLeft');
 const resizerRight = $('resizerRight');
 const workbenchBackdrop = $('workbenchBackdrop');
 const workbenchEl = $('workbench');
+const wbFilesTabBtn = workbenchEl ? workbenchEl.querySelector('[data-wb-tab="files"]') : null;
 const wbTermTabBtn = workbenchEl ? workbenchEl.querySelector('[data-wb-tab="term"]') : null;
 const btnWbMobileBack = $('btnWbMobileBack');
 const btnWbToggleSidebar = $('btnWbToggleSidebar');
@@ -565,9 +571,11 @@ const wbPureTitle = $('wbPureTitle');
 const wbPureSub = $('wbPureSub');
 const btnWbSwitchToChat = $('btnWbSwitchToChat');
 const btnCloseWorkbench = $('btnCloseWorkbench');
+const wbPaneFiles = $('wbPaneFiles');
 const wbPaneTerm = $('wbPaneTerm');
 const wbPaneMonitor = $('wbPaneMonitor');
 const wbPanePreview = $('wbPanePreview');
+const wbFilesMount = $('wbFilesMount');
 const wbTermStatus = $('wbTermStatus');
 const wbTermMount = $('wbTermMount');
 const btnWbFontDec = $('btnWbFontDec');
@@ -593,6 +601,7 @@ const chatPillsRowEl = $('chatPillsRow');
 const btnChatRoleBadge = $('btnChatRoleBadge');
 const btnChatFedBadge = $('btnChatFedBadge');
 const fedTurnBanner = $('fedTurnBanner');
+const aroundSeqBanner = $('aroundSeqBanner');
 const fedAlertSlot = $('fedAlertSlot');
 const btnChatAliasBadge = $('btnChatAliasBadge');
 if (globalSearchInput) {
@@ -602,6 +611,7 @@ const btnChatTeamBadge = $('btnChatTeamBadge');
 const btnChatTaskBadge = $('btnChatTaskBadge');
 const btnChatTimerBadge = $('btnChatTimerBadge');
 const btnChatTerminal = $('btnChatTerminal');
+const btnChatFiles = $('btnChatFiles');
 const btnChatMonitor = $('btnChatMonitor');
 const monitorBadge = $('monitorBadge');
 const btnChatMore = $('btnChatMore');
@@ -801,6 +811,27 @@ const monitorPanel = new MonitorPanelController({
   }
 });
 
+let workbenchReturnFocusEl = null;
+let jumpMessageReqGen = 0;
+
+const sessionFilesPanel = new SessionFilesController({
+  mountEl: wbFilesMount,
+  onOpenImage(filePath, galleryPaths) {
+    openImageLightbox(filePath, galleryPaths);
+  },
+  onPreviewFile(filePath) {
+    openWorkbench('preview', { filePath, fromFiles: true });
+  },
+  onLocateSeq(seq) {
+    if (window.innerWidth <= 1120 && workbenchOpen && !pureTermMode) {
+      closeWorkbench({ restoreFocus: false });
+    }
+    jumpToMessageSeq(seq);
+  },
+  onToast: showToast,
+  getSessionGen: () => openSessionSeq
+});
+
 function isAStudioVirtualPid(pid) {
   const n = Number(pid || 0);
   return n >= 0x7F000000 && n <= 0x7FFFFFFF;
@@ -916,6 +947,7 @@ function stashActiveChatSnapshot() {
     !a.conversationId ||
     !a.initialized ||
     a.snapshotCacheInvalidated ||
+    (a.windowMode === 'around_seq' && a.hasMoreNewer) ||
     store.hiddenHistory.has(a.conversationId) ||
     !Array.isArray(a.items) ||
     a.items.length === 0
@@ -955,6 +987,9 @@ function leavePureTerminalToWelcome() {
   a.stateSeq = 0;
   a.items = [];
   a.hasMore = false;
+  a.windowMode = 'tail';
+  a.anchorSeq = 0;
+  a.hasMoreNewer = false;
   a.loadedOlder = false;
   a.loadingMore = false;
   a.queuedPrompts = [];
@@ -991,6 +1026,7 @@ function leavePureTerminalToWelcome() {
   renderChatHeader();
   renderMessages();
   renderPendingCards();
+  renderAroundSeqBanner();
   renderFooterMode();
 }
 
@@ -1030,6 +1066,9 @@ function openPureTerminal(pid, tabHint = null) {
   a.stateSeq = Number((tab && tab.state_seq) || 0);
   a.items = [];
   a.hasMore = false;
+  a.windowMode = 'tail';
+  a.anchorSeq = 0;
+  a.hasMoreNewer = false;
   a.loadedOlder = false;
   a.loadingMore = false;
   a.queuedPrompts = [];
@@ -1071,6 +1110,8 @@ function openPureTerminal(pid, tabHint = null) {
   }
   syncPureTerminalHeader(tab);
   renderPendingCards();
+  sessionFilesPanel.resetForSessionChange();
+  renderAroundSeqBanner();
 
   document.body.classList.add('mobile-chat-open');
   syncUrl('', numPid);
@@ -1086,6 +1127,9 @@ function openPureTerminal(pid, tabHint = null) {
 function openWorkbench(tab, opts = {}) {
   workbenchOpen = true;
   workbenchTab = pureTermMode ? 'term' : (tab || workbenchTab);
+  if (opts && opts.returnFocusEl) {
+    workbenchReturnFocusEl = opts.returnFocusEl;
+  }
   workbenchEl.classList.remove('hidden');
   if (workbenchBackdrop) workbenchBackdrop.classList.toggle('hidden', pureTermMode);
   resizerRight.classList.toggle('hidden', pureTermMode);
@@ -1093,17 +1137,29 @@ function openWorkbench(tab, opts = {}) {
   workbenchEl.querySelectorAll('[data-wb-tab]').forEach(b => {
     b.classList.toggle('active', b.dataset.wbTab === workbenchTab);
   });
+  if (wbPaneFiles) wbPaneFiles.classList.toggle('hidden', workbenchTab !== 'files');
   wbPaneTerm.classList.toggle('hidden', workbenchTab !== 'term');
   wbPaneMonitor.classList.toggle('hidden', workbenchTab !== 'monitor');
   wbPanePreview.classList.toggle('hidden', workbenchTab !== 'preview');
+  if (btnChatFiles) {
+    btnChatFiles.classList.toggle('active', workbenchOpen && workbenchTab === 'files');
+  }
 
   if (workbenchTab === 'term') {
     monitorPanel.stop();
+    sessionFilesPanel.stop();
     inlineTerm.attach(activeTerminalPid());
   } else {
     // Always restore host terminal size & close inline WS when leaving term tab
     inlineTerm.detach();
-    if (workbenchTab === 'monitor') {
+    if (workbenchTab === 'files') {
+      monitorPanel.stop();
+      sessionFilesPanel.start(() => ({
+        conversationId: store.active.conversationId,
+        boundPid: store.active.rootConversationId ? 0 : store.active.boundPid
+      }));
+    } else if (workbenchTab === 'monitor') {
+      sessionFilesPanel.stop();
       monitorPanel.start(() => ({
         conversationId: store.active.conversationId,
         rootConversationId: store.active.rootConversationId || store.active.conversationId,
@@ -1112,10 +1168,14 @@ function openWorkbench(tab, opts = {}) {
       }));
     } else {
       monitorPanel.stop();
+      sessionFilesPanel.stop();
+      const previewOpts = opts && opts.fromFiles
+        ? { backLabel: '会话文件', onBack: () => openWorkbench('files') }
+        : { preserveBack: !(opts && opts.filePath) };
       if (opts.filePath) {
-        filePreview.open(opts.filePath);
+        filePreview.open(opts.filePath, previewOpts);
       } else if (!filePreview.currentPath) {
-        filePreview.open('');
+        filePreview.open('', previewOpts);
       }
     }
   }
@@ -1123,15 +1183,22 @@ function openWorkbench(tab, opts = {}) {
   clampPanelWidths();
 }
 
-function closeWorkbench() {
+function closeWorkbench({ restoreFocus = false } = {}) {
   if (pureTermMode) return;
   workbenchOpen = false;
   inlineTerm.detach();
   monitorPanel.stop();
+  sessionFilesPanel.stop();
   filePreview.clearBlob();
   workbenchEl.classList.add('hidden');
   if (workbenchBackdrop) workbenchBackdrop.classList.add('hidden');
   resizerRight.classList.add('hidden');
+  if (btnChatFiles) btnChatFiles.classList.remove('active');
+  const focusBack = restoreFocus ? workbenchReturnFocusEl : null;
+  workbenchReturnFocusEl = null;
+  if (focusBack && focusBack.isConnected && !focusBack.classList.contains('hidden') && typeof focusBack.focus === 'function') {
+    try { focusBack.focus({ preventScroll: true }); } catch {}
+  }
   syncTimerCountdownTicker();
   clampPanelWidths();
 }
@@ -2346,6 +2413,10 @@ function renderChatHeader() {
     btnChatTimerBadge.innerHTML = '';
     btnChatTeamBadge.classList.add('hidden');
     btnChatTerminal.classList.add('hidden');
+    if (btnChatFiles) {
+      btnChatFiles.classList.add('hidden');
+      btnChatFiles.classList.remove('active');
+    }
     btnChatMore.classList.add('hidden');
     btnChatMonitor.classList.add('hidden');
     syncTimerCountdownTicker();
@@ -2399,6 +2470,11 @@ function renderChatHeader() {
     btnChatTeamBadge.classList.add('hidden');
     btnChatTerminal.classList.remove('hidden');
     if (wbTermTabBtn) wbTermTabBtn.classList.remove('hidden');
+    if (btnChatFiles) {
+      btnChatFiles.classList.add('hidden');
+      btnChatFiles.classList.remove('active');
+    }
+    if (wbFilesTabBtn) wbFilesTabBtn.classList.add('hidden');
     btnChatMonitor.classList.add('hidden');
     syncTimerCountdownTicker();
     updateDocumentTitle();
@@ -2639,6 +2715,20 @@ function renderChatHeader() {
     openWorkbench('monitor');
   }
 
+  // Session Files Hub button (fixed visible whenever active session has a conversationId)
+  const hasConvId = Boolean(a.conversationId);
+  if (btnChatFiles) {
+    btnChatFiles.classList.toggle('hidden', !hasConvId);
+    btnChatFiles.disabled = !hasConvId;
+    btnChatFiles.classList.toggle('active', hasConvId && workbenchOpen && workbenchTab === 'files');
+  }
+  if (wbFilesTabBtn) {
+    wbFilesTabBtn.classList.toggle('hidden', !hasConvId);
+  }
+  if (!hasConvId && workbenchOpen && workbenchTab === 'files' && !pureTermMode) {
+    openWorkbench('monitor');
+  }
+
   // Monitor badge (show whenever a conversation OR bound active PID is selected)
   const bgTotal = (a.runningTasksCount || 0) + (a.runningSubagentsCount || 0);
   btnChatMonitor.classList.toggle('hidden', !hasSession);
@@ -2791,10 +2881,16 @@ function patchMessagesDom() {
   }
 }
 
+function isInAroundSeqHistory() {
+  return Boolean(store.active && store.active.windowMode === 'around_seq' && store.active.hasMoreNewer);
+}
+
 function renderMessages({ preserveScroll = false, scrollToSeq = 0, skipSearchMarkUpdate = false } = {}) {
   const prevTop = chatMessages.scrollTop;
   const prevHeight = chatMessages.scrollHeight;
-  const shouldFollow = !preserveScroll && !scrollToSeq && followBottom;
+  const inHistory = isInAroundSeqHistory();
+  if (inHistory) followBottom = false;
+  const shouldFollow = !preserveScroll && !scrollToSeq && !inHistory && followBottom;
 
   if (activeSearchMarks.length > 0) {
     clearChatSearchMarks();
@@ -2826,8 +2922,8 @@ function renderMessages({ preserveScroll = false, scrollToSeq = 0, skipSearchMar
       || chatMessages.querySelector('.msg-row[data-seq="' + scrollToSeq + '"]');
     if (target) {
       target.scrollIntoView({ block: 'center', behavior: 'smooth' });
-      followBottom = isNearBottom();
-      updateScrollFab(!followBottom);
+      followBottom = inHistory ? false : isNearBottom();
+      updateScrollFab(inHistory || !followBottom);
       return;
     }
   }
@@ -2837,7 +2933,7 @@ function renderMessages({ preserveScroll = false, scrollToSeq = 0, skipSearchMar
   } else if (shouldFollow) {
     scrollToBottom();
   }
-  updateScrollFab(!isNearBottom());
+  updateScrollFab(inHistory || !isNearBottom());
 }
 
 function activatePendingSearchIfReady() {
@@ -3658,17 +3754,97 @@ function startQuoteFromMessage(seq, overrideText = '', isSelection = false) {
   composerInput.focus();
 }
 
-async function jumpToQuotedSeq(seq) {
-  const targetSeq = Number(seq || 0);
+function renderAroundSeqBanner() {
+  if (!aroundSeqBanner) return;
+  const st = computeAroundSeqBannerState(store.active);
+  if (!st.visible) {
+    aroundSeqBanner.classList.add('hidden');
+    aroundSeqBanner.innerHTML = '';
+    return;
+  }
+  aroundSeqBanner.classList.remove('hidden');
+  aroundSeqBanner.innerHTML = '<div class="around-seq-inner">'
+    + '<span class="around-seq-text">' + escapeHtml(st.text) + '</span>'
+    + '<button type="button" class="around-seq-btn" id="btnReturnLatestWindow">回到最新</button>'
+    + '</div>';
+  const backBtn = aroundSeqBanner.querySelector('#btnReturnLatestWindow');
+  if (backBtn) {
+    backBtn.onclick = () => returnToLatestWindow(backBtn);
+  }
+}
+
+async function returnToLatestWindow(triggerBtn = null, { reconnectWs = true } = {}) {
+  const a = store.active;
+  if (!a.conversationId && !(a.boundPid > 0)) {
+    a.windowMode = 'tail';
+    a.anchorSeq = 0;
+    a.hasMoreNewer = false;
+    renderAroundSeqBanner();
+    return;
+  }
+  const reqOpenSeq = openSessionSeq;
+  const reqJumpId = ++jumpMessageReqGen;
+  if (triggerBtn) triggerBtn.disabled = true;
+  try {
+    const snap = await fetchChat({
+      conversationId: a.conversationId,
+      pid: a.rootConversationId ? 0 : a.boundPid,
+      limit: 25
+    });
+    if (reqOpenSeq !== openSessionSeq || reqJumpId !== jumpMessageReqGen) return;
+    if (snap) {
+      mergeChatFrame(store.active, { ...snap, type: 'snapshot', forceTailReset: true });
+    } else {
+      store.active.windowMode = 'tail';
+      store.active.anchorSeq = 0;
+      store.active.hasMoreNewer = false;
+    }
+    followBottom = true;
+    renderAroundSeqBanner();
+    renderMessages({ forceBottom: true });
+    if (reconnectWs) {
+      chatSocket.connect({
+        conversationId: store.active.conversationId,
+        pid: store.active.rootConversationId ? 0 : store.active.boundPid,
+        limit: 25
+      });
+    }
+  } catch (err) {
+    if (reqOpenSeq === openSessionSeq) {
+      if (!reconnectWs) {
+        // When auto-exiting history window for sending a new message, never leave around_seq locked.
+        store.active.windowMode = 'tail';
+        store.active.anchorSeq = 0;
+        store.active.hasMoreNewer = false;
+        renderAroundSeqBanner();
+      } else {
+        showToast('返回最新消息失败：' + (err && err.message ? err.message : '请求失败'));
+      }
+    }
+  } finally {
+    if (triggerBtn && triggerBtn.isConnected) triggerBtn.disabled = false;
+  }
+}
+
+async function jumpToMessageSeq(seq) {
+  const targetSeq = Math.trunc(Number(seq || 0));
   if (targetSeq <= 0) return;
   const a = store.active;
+  const reqOpenSeq = openSessionSeq;
+  const reqJumpId = ++jumpMessageReqGen;
   const gen = activeSocketGen;
+
   const flashAndScroll = () => {
     a.highlightSeq = targetSeq;
     expandToolGroupContainingSeq(targetSeq);
+    if (store.ui.expandedProtocols) {
+      store.ui.expandedProtocols.add('proto_' + targetSeq);
+    }
+    followBottom = false;
+    renderAroundSeqBanner();
     renderMessages({ scrollToSeq: targetSeq });
     setTimeout(() => {
-      if (gen === activeSocketGen && !store.ui.inChatSearchOpen && store.active.highlightSeq === targetSeq) {
+      if (reqOpenSeq === openSessionSeq && gen === activeSocketGen && !store.ui.inChatSearchOpen && store.active.highlightSeq === targetSeq) {
         store.active.highlightSeq = 0;
         renderMessages({ preserveScroll: true });
       }
@@ -3683,24 +3859,65 @@ async function jumpToQuotedSeq(seq) {
     showToast('无法定位原消息');
     return;
   }
+
+  const maxKnownSeq = a.items.length > 0 ? Number(a.items[a.items.length - 1].seq || 0) : Number(a.totalCount || 0);
+  const preferAroundSeq = (a.windowMode === 'around_seq')
+    || (maxKnownSeq > 0 && (maxKnownSeq - targetSeq) > 260)
+    || (Number(a.totalCount || 0) > 300 && (Number(a.totalCount || 0) - targetSeq) > 260);
+  const pidArg = a.rootConversationId ? 0 : a.boundPid;
+
   try {
-    const snap = await fetchChat({
-      conversationId: a.conversationId,
-      pid: a.rootConversationId ? 0 : a.boundPid,
-      includeSeq: targetSeq,
-      limit: 40
-    });
-    if (gen !== activeSocketGen || !snap) return;
-    mergeChatFrame(store.active, { ...snap, type: 'page' });
-    store.active.loadedOlder = true;
+    let snap = null;
+    if (preferAroundSeq) {
+      snap = await fetchChat({
+        conversationId: a.conversationId,
+        pid: pidArg,
+        aroundSeq: targetSeq,
+        limit: 40
+      });
+    } else {
+      snap = await fetchChat({
+        conversationId: a.conversationId,
+        pid: pidArg,
+        includeSeq: targetSeq,
+        limit: 40
+      });
+      if (reqOpenSeq !== openSessionSeq || reqJumpId !== jumpMessageReqGen) return;
+      const hitInTail = snap && Array.isArray(snap.items) && snap.items.some(x => x.seq === targetSeq);
+      if (!hitInTail) {
+        snap = await fetchChat({
+          conversationId: a.conversationId,
+          pid: pidArg,
+          aroundSeq: targetSeq,
+          limit: 40
+        });
+      }
+    }
+    if (reqOpenSeq !== openSessionSeq || reqJumpId !== jumpMessageReqGen || !snap) return;
+
+    if (snap.window_mode === 'around_seq') {
+      mergeChatFrame(store.active, { ...snap, type: 'around_seq' });
+    } else if (snap.window_mode === 'tail' || store.active.windowMode === 'around_seq') {
+      mergeChatFrame(store.active, { ...snap, type: 'snapshot', forceTailReset: true });
+    } else {
+      mergeChatFrame(store.active, { ...snap, type: 'page' });
+      store.active.loadedOlder = true;
+    }
+    renderAroundSeqBanner();
     if ((store.active.items || []).some(x => x.seq === targetSeq)) {
       flashAndScroll();
     } else {
       showToast('原消息 #' + targetSeq + ' 未找到或已被清理');
     }
   } catch (err) {
-    showToast('定位原消息失败：' + err.message);
+    if (reqOpenSeq === openSessionSeq && reqJumpId === jumpMessageReqGen) {
+      showToast('定位原消息失败：' + (err && err.message ? err.message : '请求失败'));
+    }
   }
+}
+
+async function jumpToQuotedSeq(seq) {
+  return jumpToMessageSeq(seq);
 }
 
 function renderQueueTray() {
@@ -4208,6 +4425,8 @@ const chatSocket = new ChatSocket({
       if (workbenchOpen && workbenchTab === 'monitor') {
         monitorPanel.resetForSessionChange();
       }
+      sessionFilesPanel.resetForSessionChange();
+      renderAroundSeqBanner();
       if (res.promoted && !isSide && composerInput.value) {
         scheduleDraftSync();
       }
@@ -4244,7 +4463,8 @@ const chatSocket = new ChatSocket({
     }
 
     if (frame.type === 'snapshot' || frame.type === 'tail') {
-      if (store.active.conversationId && store.active.initialized) {
+      const inHistoryWindow = store.active.windowMode === 'around_seq' && store.active.hasMoreNewer;
+      if (!inHistoryWindow && store.active.conversationId && store.active.initialized) {
         if (store.active.items.length > 0) {
           stashActiveChatSnapshot();
         } else if (frame.type === 'snapshot') {
@@ -4339,6 +4559,9 @@ async function openConversation({
   a.boundPid = isSide ? 0 : Number(pid || 0);
   a.items = [];
   a.hasMore = false;
+  a.windowMode = 'tail';
+  a.anchorSeq = 0;
+  a.hasMoreNewer = false;
   a.loadedOlder = false;
   a.loadingMore = false;
   a.queuedPrompts = [];
@@ -4483,9 +4706,11 @@ async function openConversation({
     updateScrollFab(!followBottom);
   }
   renderPendingCards();
+  renderAroundSeqBanner();
   renderFooterMode();
 
   // Sync workbench if open (always restore previous terminal size before re-attaching)
+  sessionFilesPanel.resetForSessionChange();
   if (workbenchOpen) {
     if (workbenchTab === 'term') {
       inlineTerm.attach(activeTerminalPid());
@@ -5295,6 +5520,11 @@ async function sendPromptViaHttpFallback(opt, gen, pid, conversationId, finalTex
 
 async function sendPromptNow(finalText, mode = '') {
   const a = store.active;
+  const reqOpenSeq = openSessionSeq;
+  if (a.windowMode === 'around_seq' && a.hasMoreNewer) {
+    await returnToLatestWindow(null, { reconnectWs: false });
+    if (reqOpenSeq !== openSessionSeq) return;
+  }
   const gen = activeSocketGen;
   const pid = a.boundPid;
   const conversationId = a.conversationId;
@@ -11106,6 +11336,13 @@ btnChatMonitor.onclick = () => {
   if (workbenchOpen && workbenchTab === 'monitor') closeWorkbench();
   else openWorkbench('monitor');
 };
+if (btnChatFiles) {
+  btnChatFiles.onclick = () => {
+    if (!store.active.conversationId) return;
+    if (workbenchOpen && workbenchTab === 'files') closeWorkbench();
+    else openWorkbench('files', { returnFocusEl: btnChatFiles });
+  };
+}
 async function handleDismissState({ conversationId = '', wtPid = 0, seq = 0, triggerBtn = null }) {
   const lockKey = conversationId ? ('cid:' + conversationId) : (wtPid > 0 ? ('pid:' + wtPid) : '');
   if (lockKey && dismissingStateKeys.has(lockKey)) return;
@@ -11200,7 +11437,7 @@ if (btnChatDismissState) {
 }
 btnToggleSidebar.onclick = toggleSidebarCollapsed;
 btnQuickPalette.onclick = triggerQuickPalette;
-btnCloseWorkbench.onclick = closeWorkbench;
+btnCloseWorkbench.onclick = () => closeWorkbench({ restoreFocus: true });
 if (workbenchBackdrop) {
   workbenchBackdrop.onclick = closeWorkbench;
 }
@@ -11439,6 +11676,7 @@ btnChatMore.onclick = () => {
   if (hasConv || hasPid) {
     html += '<div class="popover-label">' + (a.rootConversationId ? '当前子会话' : '当前会话') + '</div>';
     if (hasConv) {
+      html += '<button type="button" class="popover-item" data-pop="session-files"><span class="pop-item-label">' + SF_SVG_SESSION_FILES + '<span>会话文件</span></span></button>';
       html += '<button type="button" class="popover-item" data-pop="chat-search"><span class="pop-item-label">' + UI_SVG_SEARCH + '<span>搜索本会话消息</span></span></button>';
     }
     if (!a.rootConversationId) {
@@ -11930,6 +12168,9 @@ popoverRoot.onclick = async e => {
   else if (pop === 'share-session') openShareForSession();
   else if (pop === 'rename') openTitleModalForTarget({ conversationId: store.active.conversationId, pid: store.active.boundPid, focusField: 'alias' });
   else if (pop === 'chat-search') openInChatSearch();
+  else if (pop === 'session-files') {
+    if (store.active.conversationId) openWorkbench('files', { returnFocusEl: btnChatFiles });
+  }
   else if (pop === 'monitor') openWorkbench('monitor');
   else if (pop === 'local-pick-files') handleLocalPick('files');
   else if (pop === 'local-pick-folder') handleLocalPick('folder');
@@ -12488,14 +12729,18 @@ chatMessages.onclick = async e => {
 // Scroll listener (auto load older near top + FAB)
 chatMessages.addEventListener('scroll', () => {
   hideSelectionQuoteFab();
+  const inHistory = isInAroundSeqHistory();
   const near = isNearBottom();
-  followBottom = near;
-  updateScrollFab(!near);
+  followBottom = inHistory ? false : near;
+  updateScrollFab(inHistory || !near);
   if (chatMessages.scrollTop < 80 && store.active.hasMore && !store.active.loadingMore && store.active.items.length > 0) {
     loadOlderMessages();
   }
 }, { passive: true });
-btnScrollBottom.onclick = scrollToBottom;
+btnScrollBottom.onclick = () => {
+  if (isInAroundSeqHistory()) returnToLatestWindow();
+  else scrollToBottom();
+};
 
 // Selection dual-action floating capsule (Quote + Share Selection) inside #chatMessages
 function updateSelectionQuoteFab() {
@@ -13492,7 +13737,14 @@ window.addEventListener('keydown', e => {
     if (voiceDictationCtrl.isActive()) { voiceDictationCtrl.cancel(); composerInput.focus(); return; }
     if (voicePolishState.open) { closeVoicePolishPreview({ restoreFocus: true }); return; }
     if (!suggestState.open && getActivePendingQuote()) { clearActivePendingQuote(); return; }
-    if (window.innerWidth <= 1120 && workbenchOpen && !pureTermMode) { closeWorkbench(); return; }
+    if (workbenchOpen && workbenchTab === 'files' && !pureTermMode) {
+      if (sessionFilesPanel.handleEscape()) return;
+      if (window.innerWidth <= 1120 || (workbenchEl && workbenchEl.contains(document.activeElement))) {
+        closeWorkbench({ restoreFocus: true });
+        return;
+      }
+    }
+    if (window.innerWidth <= 1120 && workbenchOpen && !pureTermMode) { closeWorkbench({ restoreFocus: true }); return; }
     return;
   }
   if (isFocusInTerminal()) return;

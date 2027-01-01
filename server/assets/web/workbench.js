@@ -123,6 +123,7 @@ export class FilePreviewController {
     this.mdRenderMode = true;
     this.blobUrl = '';
     this.abortCtrl = null;
+    this.backContext = null;
   }
 
   clearBlob() {
@@ -133,12 +134,35 @@ export class FilePreviewController {
     }
   }
 
-  async open(filePath) {
+  _backBtnHtml() {
+    if (!this.backContext || !this.backContext.label) return '';
+    return '<button type="button" class="mini-btn preview-back-btn" id="btnPrevBack" title="返回' + escapeHtml(this.backContext.label) + '">← ' + escapeHtml(this.backContext.label) + '</button>';
+  }
+
+  _bindBackBtn() {
+    if (!this.mountEl || !this.backContext || typeof this.backContext.onBack !== 'function') return;
+    const btn = this.mountEl.querySelector('#btnPrevBack');
+    if (btn) {
+      const cb = this.backContext.onBack;
+      btn.onclick = () => cb();
+    }
+  }
+
+  async open(filePath, opts = {}) {
     this.clearBlob();
     this.currentPath = filePath || '';
     this.currentText = '';
+    if (opts && opts.backLabel && typeof opts.onBack === 'function') {
+      this.backContext = { label: String(opts.backLabel), onBack: opts.onBack };
+    } else if (!opts || opts.preserveBack !== true) {
+      this.backContext = null;
+    }
     if (!this.currentPath) {
-      this.mountEl.innerHTML = '<div class="empty-hint">点击消息中的文件链接、代码文件或后台任务日志即可在此预览</div>';
+      this.mountEl.innerHTML = (this.backContext
+        ? '<div class="preview-head">' + this._backBtnHtml() + '</div>'
+        : '')
+        + '<div class="empty-hint">点击消息中的文件链接、代码文件或后台任务日志即可在此预览</div>';
+      this._bindBackBtn();
       return;
     }
 
@@ -146,6 +170,7 @@ export class FilePreviewController {
     const dlUrl = fileDownloadUrl(this.currentPath);
     const headerBar = (extraInfo = '', extraBtns = '') =>
       '<div class="preview-head">'
+      + this._backBtnHtml()
       + '<div class="preview-title-wrap"><div class="preview-name" title="' + escapeHtml(this.currentPath) + '">' + escapeHtml(baseName) + '</div>'
       + '<div class="preview-path">' + escapeHtml(extraInfo || this.currentPath) + '</div></div>'
       + '<div class="preview-actions">' + extraBtns
@@ -158,10 +183,12 @@ export class FilePreviewController {
       const sz = info && info.size >= 0 ? formatFileSize(info.size) : '未知大小';
       this.mountEl.innerHTML = headerBar('二进制文件 · ' + sz)
         + '<div class="empty-hint" style="padding:36px 16px">该文件为二进制格式（' + escapeHtml(sz) + '），不支持文本预览，请点击右上角「下载原文件」。</div>';
+      this._bindBackBtn();
       return;
     }
 
     this.mountEl.innerHTML = headerBar('正在检查文件...') + '<div class="empty-hint">加载中...</div>';
+    this._bindBackBtn();
     const ac = new AbortController();
     this.abortCtrl = ac;
 
@@ -173,6 +200,7 @@ export class FilePreviewController {
           this.mountEl.innerHTML = headerBar('图片 · ' + formatFileSize(imgMeta.size) + ' · 超出 20 MB 预览上限')
             + '<div class="empty-hint" style="padding:36px 16px">图片体积较大（' + escapeHtml(formatFileSize(imgMeta.size))
             + '），已超出 20 MB 站内预览上限，请点击右上角「下载原文件」查看。</div>';
+          this._bindBackBtn();
           return;
         }
         const blob = await fetchFileBlob(this.currentPath, ac.signal);
@@ -180,6 +208,7 @@ export class FilePreviewController {
         this.blobUrl = URL.createObjectURL(blob);
         this.mountEl.innerHTML = headerBar('图片 · ' + formatFileSize(blob.size))
           + '<div class="preview-img-wrap"><img src="' + this.blobUrl + '" alt="' + escapeHtml(baseName) + '"></div>';
+        this._bindBackBtn();
         return;
       }
 
@@ -190,6 +219,7 @@ export class FilePreviewController {
         this.mountEl.innerHTML = headerBar('大小 ' + formatFileSize(meta.size) + ' · 超出 1 MB 预览上限')
           + '<div class="empty-hint" style="padding:36px 16px">文件体积较大（' + escapeHtml(formatFileSize(meta.size))
           + '），为防止浏览器内存溢出已跳过站内加载，请点击右上角「下载原文件」查看。</div>';
+        this._bindBackBtn();
         return;
       }
 
@@ -199,6 +229,7 @@ export class FilePreviewController {
       if (res.tooLarge) {
         this.mountEl.innerHTML = headerBar('超出 1 MB 预览上限')
           + '<div class="empty-hint" style="padding:36px 16px">文件体积超过 1 MB 预览保护上限，请点击右上角「下载原文件」。</div>';
+        this._bindBackBtn();
         return;
       }
 
@@ -210,6 +241,7 @@ export class FilePreviewController {
       if (e.name === 'AbortError') return;
       this.mountEl.innerHTML = headerBar('加载失败')
         + '<div class="empty-hint" style="color:var(--status-red-text)">无法预览该文件：' + escapeHtml(e.message) + '</div>';
+      this._bindBackBtn();
     }
   }
 
@@ -242,6 +274,7 @@ export class FilePreviewController {
     }
 
     const headFinal = '<div class="preview-head">'
+      + this._backBtnHtml()
       + '<div class="preview-title-wrap"><div class="preview-name" title="' + escapeHtml(this.currentPath) + '">' + escapeHtml(baseName) + '</div>'
       + '<div class="preview-path">' + escapeHtml(infoParts.join(' · ')) + '</div></div>'
       + '<div class="preview-actions">' + extraBtns
@@ -249,6 +282,7 @@ export class FilePreviewController {
       + '</div></div>';
 
     this.mountEl.innerHTML = headFinal + bodyHtml;
+    this._bindBackBtn();
     if (isMd && this.mdRenderMode) {
       requestAnimationFrame(() => {
         if (!this.mountEl) return;
