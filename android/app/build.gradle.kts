@@ -11,8 +11,8 @@ android {
         applicationId = "io.qzz.ifly.term"
         minSdk = 24
         targetSdk = 35
-        versionCode = 52
-        versionName = "1.2.2"
+        versionCode = 54
+        versionName = "1.2.3"
         manifestPlaceholders["appLabel"] = "iFlyTerm"
         buildConfigField("boolean", "IS_VOICE_BETA", "false")
 
@@ -34,8 +34,8 @@ android {
             // standard and beta channels; keep odd versionCode = standard + 1 so same-version
             // standard -> beta (46 -> 47) and next-version beta -> standard (47 -> 48) both
             // strictly increment without Android downgrade rejection.
-            versionCode = 53
-            versionName = "1.2.2-beta"
+            versionCode = 55
+            versionName = "1.2.3-beta"
             manifestPlaceholders["appLabel"] = "iFlyTerm Beta"
             buildConfigField("boolean", "IS_VOICE_BETA", "true")
         }
