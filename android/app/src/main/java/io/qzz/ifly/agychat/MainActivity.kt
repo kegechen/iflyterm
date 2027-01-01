@@ -47,6 +47,7 @@ import io.qzz.ifly.agychat.data.SessionRolePreset
 import io.qzz.ifly.agychat.data.ColdStartSkeletonStore
 import io.qzz.ifly.agychat.data.ConversationsPayload
 import io.qzz.ifly.agychat.data.DiagLogStore
+import io.qzz.ifly.agychat.data.AgyJsonParser
 import io.qzz.ifly.agychat.data.DiagSyncAgent
 import io.qzz.ifly.agychat.data.DuplicateHostMatch
 import io.qzz.ifly.agychat.data.HostProfile
@@ -83,6 +84,7 @@ class MainActivity : AppCompatActivity() {
         const val EXTRA_ROUTE_WT_PID = "route_wt_pid"
         const val EXTRA_ROUTE_TITLE = "route_title"
         const val EXTRA_ROUTE_CWD = "route_cwd"
+        const val EXTRA_ROUTE_FOCUS_REVIEW = "route_focus_review"
         private const val INITIAL_HISTORY_LIMIT = 8
         private const val HISTORY_EXPAND_BATCH = 12
         private const val TUNNEL_ERROR_GRACE_MS = 6_000L
@@ -347,9 +349,12 @@ class MainActivity : AppCompatActivity() {
                             putExtra(ChatActivity.EXTRA_TITLE, row.tab.title)
                             putExtra(ChatActivity.EXTRA_CWD, row.tab.cwd)
                             val hit = row.searchHit
-                            if (hit != null && hit.bestSeq > 0 && row.searchHighlightQuery.isNotBlank()) {
+                            val hasSearchJump = hit != null && hit.bestSeq > 0 && row.searchHighlightQuery.isNotBlank()
+                            if (hasSearchJump) {
                                 putExtra(ChatActivity.EXTRA_INITIAL_SEARCH_QUERY, row.searchHighlightQuery)
-                                putExtra(ChatActivity.EXTRA_JUMP_SEQ, hit.bestSeq)
+                                putExtra(ChatActivity.EXTRA_JUMP_SEQ, hit!!.bestSeq)
+                            } else if (row.tab.runState == SessionStateHelper.STATE_NEEDS_REVIEW) {
+                                putExtra(ChatActivity.EXTRA_FOCUS_REVIEW, true)
                             }
                         }
                         startActivity(intent)
@@ -843,6 +848,7 @@ class MainActivity : AppCompatActivity() {
         val routeWtPid = intent.getLongExtra(EXTRA_ROUTE_WT_PID, 0L)
         val routeTitle = intent.getStringExtra(EXTRA_ROUTE_TITLE).orEmpty()
         val routeCwd = intent.getStringExtra(EXTRA_ROUTE_CWD).orEmpty()
+        val routeFocusReview = intent.getBooleanExtra(EXTRA_ROUTE_FOCUS_REVIEW, false)
         if (routeHostId.isBlank() && routeConvId.isBlank() && routeWtPid <= 0L) return
 
         // Immediately clear extras so configuration changes / rotation never replay navigation.
@@ -851,6 +857,7 @@ class MainActivity : AppCompatActivity() {
         intent.removeExtra(EXTRA_ROUTE_WT_PID)
         intent.removeExtra(EXTRA_ROUTE_TITLE)
         intent.removeExtra(EXTRA_ROUTE_CWD)
+        intent.removeExtra(EXTRA_ROUTE_FOCUS_REVIEW)
 
         val app = AgyChatApp.instance
         if (routeHostId.isNotBlank()) {
@@ -865,6 +872,22 @@ class MainActivity : AppCompatActivity() {
         }
         val finalHostId = app.getActiveHostId()
         if (finalHostId.isNotBlank() && (routeConvId.isNotBlank() || routeWtPid > 0L)) {
+            val cachedPayload = ChatSessionStore.getCachedConversations(finalHostId)
+            val cachedNeedsReview = cachedPayload?.let { payload ->
+                val matchedTab = payload.tabs.firstOrNull { t ->
+                    (routeConvId.isNotBlank() && t.conversationId == routeConvId) ||
+                        (routeWtPid > 0L && t.wtPid == routeWtPid)
+                }
+                if (matchedTab != null) {
+                    matchedTab.runState == SessionStateHelper.STATE_NEEDS_REVIEW
+                } else {
+                    val matchedConv = payload.conversations.firstOrNull { c ->
+                        routeConvId.isNotBlank() && c.conversationId == routeConvId
+                    }
+                    matchedConv?.runState == SessionStateHelper.STATE_NEEDS_REVIEW
+                }
+            } ?: false
+            val shouldFocusReview = routeFocusReview || cachedNeedsReview
             startActivity(
                 Intent(this, ChatActivity::class.java).apply {
                     putExtra(ChatActivity.EXTRA_HOST_ID, finalHostId)
@@ -872,6 +895,9 @@ class MainActivity : AppCompatActivity() {
                     putExtra(ChatActivity.EXTRA_WT_PID, routeWtPid)
                     putExtra(ChatActivity.EXTRA_TITLE, routeTitle)
                     putExtra(ChatActivity.EXTRA_CWD, routeCwd)
+                    if (shouldFocusReview) {
+                        putExtra(ChatActivity.EXTRA_FOCUS_REVIEW, true)
+                    }
                 }
             )
         }
@@ -1226,6 +1252,9 @@ class MainActivity : AppCompatActivity() {
                             putExtra(ChatActivity.EXTRA_WT_PID, peerTab.wtPid)
                             putExtra(ChatActivity.EXTRA_TITLE, peerTab.title)
                             putExtra(ChatActivity.EXTRA_CWD, peerTab.cwd)
+                            if (peerTab.runState == SessionStateHelper.STATE_NEEDS_REVIEW) {
+                                putExtra(ChatActivity.EXTRA_FOCUS_REVIEW, true)
+                            }
                         }
                     )
                 }
@@ -1260,6 +1289,9 @@ class MainActivity : AppCompatActivity() {
                             putExtra(ChatActivity.EXTRA_WT_PID, peerTab.wtPid)
                             putExtra(ChatActivity.EXTRA_TITLE, peerTab.title)
                             putExtra(ChatActivity.EXTRA_CWD, peerTab.cwd)
+                            if (peerTab.runState == SessionStateHelper.STATE_NEEDS_REVIEW) {
+                                putExtra(ChatActivity.EXTRA_FOCUS_REVIEW, true)
+                            }
                         }
                     )
                 }
@@ -2965,9 +2997,12 @@ class MainActivity : AppCompatActivity() {
                 putExtra(ChatActivity.EXTRA_WT_PID, conv.boundPid)
                 putExtra(ChatActivity.EXTRA_TITLE, conv.title)
                 putExtra(ChatActivity.EXTRA_CWD, conv.cwd)
-                if (searchHit != null && searchHit.bestSeq > 0 && highlightQuery.isNotBlank()) {
+                val hasSearchJump = searchHit != null && searchHit.bestSeq > 0 && highlightQuery.isNotBlank()
+                if (hasSearchJump) {
                     putExtra(ChatActivity.EXTRA_INITIAL_SEARCH_QUERY, highlightQuery)
-                    putExtra(ChatActivity.EXTRA_JUMP_SEQ, searchHit.bestSeq)
+                    putExtra(ChatActivity.EXTRA_JUMP_SEQ, searchHit!!.bestSeq)
+                } else if (conv.runState == SessionStateHelper.STATE_NEEDS_REVIEW) {
+                    putExtra(ChatActivity.EXTRA_FOCUS_REVIEW, true)
                 }
             }
         )
@@ -4229,13 +4264,16 @@ class MainActivity : AppCompatActivity() {
                 val nextState = res.runState.ifBlank { SessionStateHelper.STATE_IDLE }
                 val nextReason = res.stateReason
                 val nextSeq = if (res.stateSeq > 0L) res.stateSeq else tab.stateSeq
+                val nextReview = AgyJsonParser.normalizeReviewMeta(nextState, res.reviewKind, res.reviewTargetSeq)
                 ChatSessionStore.syncSessionStateAcrossCaches(
                     hostId = reqHostId,
                     conversationId = cid,
                     wtPid = wtPid,
                     runState = nextState,
                     stateReason = nextReason,
-                    stateSeq = nextSeq
+                    stateSeq = nextSeq,
+                    reviewKind = nextReview.reviewKind,
+                    reviewTargetSeq = nextReview.reviewTargetSeq
                 )
                 SessionNotifier.syncStateFromWs(reqHostId, wtPid, cid, nextState)
                 latestPayload?.let { cur ->
@@ -4243,8 +4281,26 @@ class MainActivity : AppCompatActivity() {
                         tabs = cur.tabs.map { t ->
                             val match = (cid.isNotEmpty() && t.conversationId == cid) || (wtPid > 0L && t.wtPid == wtPid)
                             if (match) {
-                                t.copy(runState = nextState, stateReason = nextReason, stateSeq = nextSeq)
+                                t.copy(
+                                    runState = nextState,
+                                    stateReason = nextReason,
+                                    stateSeq = nextSeq,
+                                    reviewKind = nextReview.reviewKind,
+                                    reviewTargetSeq = nextReview.reviewTargetSeq
+                                )
                             } else t
+                        },
+                        conversations = cur.conversations.map { c ->
+                            val match = (cid.isNotEmpty() && c.conversationId == cid) || (wtPid > 0L && c.boundPid == wtPid)
+                            if (match) {
+                                c.copy(
+                                    runState = nextState,
+                                    stateReason = nextReason,
+                                    stateSeq = nextSeq,
+                                    reviewKind = nextReview.reviewKind,
+                                    reviewTargetSeq = nextReview.reviewTargetSeq
+                                )
+                            } else c
                         }
                     )
                     ChatSessionStore.putCachedConversations(reqHostId, updated)

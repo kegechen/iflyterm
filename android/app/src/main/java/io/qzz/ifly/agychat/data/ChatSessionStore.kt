@@ -652,28 +652,64 @@ object ChatSessionStore {
         wtPid: Long,
         runState: String,
         stateReason: String,
-        stateSeq: Long
+        stateSeq: Long,
+        reviewKind: String = "",
+        reviewTargetSeq: Int = 0
     ) {
         if (hostId.isBlank()) return
         val cid = conversationId.trim()
+        val normReview = AgyJsonParser.normalizeReviewMeta(runState, reviewKind, reviewTargetSeq)
+        val effReviewKind = normReview.reviewKind
+        val effReviewTargetSeq = normReview.reviewTargetSeq
         val cached = cachedConversationsByHost[hostId]
         if (cached != null) {
             var changed = false
             val updatedTabs = cached.tabs.map { t ->
                 val match = (cid.isNotEmpty() && t.conversationId == cid) || (wtPid > 0L && t.wtPid == wtPid)
-                if (match && (t.runState != runState || t.stateReason != stateReason || (stateSeq > 0L && t.stateSeq != stateSeq))) {
+                if (match && (
+                        t.runState != runState ||
+                            t.stateReason != stateReason ||
+                            (stateSeq > 0L && t.stateSeq != stateSeq) ||
+                            t.reviewKind != effReviewKind ||
+                            t.reviewTargetSeq != effReviewTargetSeq
+                        )
+                ) {
                     changed = true
                     t.copy(
                         runState = runState,
                         stateReason = stateReason,
-                        stateSeq = if (stateSeq > 0L) stateSeq else t.stateSeq
+                        stateSeq = if (stateSeq > 0L) stateSeq else t.stateSeq,
+                        reviewKind = effReviewKind,
+                        reviewTargetSeq = effReviewTargetSeq
                     )
                 } else {
                     t
                 }
             }
+            val updatedConvs = cached.conversations.map { c ->
+                val match = (cid.isNotEmpty() && c.conversationId == cid) || (wtPid > 0L && c.boundPid == wtPid)
+                if (match && (
+                        c.runState != runState ||
+                            c.stateReason != stateReason ||
+                            (stateSeq > 0L && c.stateSeq != stateSeq) ||
+                            c.reviewKind != effReviewKind ||
+                            c.reviewTargetSeq != effReviewTargetSeq
+                        )
+                ) {
+                    changed = true
+                    c.copy(
+                        runState = runState,
+                        stateReason = stateReason,
+                        stateSeq = if (stateSeq > 0L) stateSeq else c.stateSeq,
+                        reviewKind = effReviewKind,
+                        reviewTargetSeq = effReviewTargetSeq
+                    )
+                } else {
+                    c
+                }
+            }
             if (changed) {
-                cachedConversationsByHost[hostId] = cached.copy(tabs = updatedTabs)
+                cachedConversationsByHost[hostId] = cached.copy(tabs = updatedTabs, conversations = updatedConvs)
             }
         }
         synchronized(sessionsLock) {
@@ -686,6 +722,8 @@ object ChatSessionStore {
                 }
                 target.stateReason = stateReason
                 if (stateSeq > 0L) target.stateSeq = stateSeq
+                target.reviewKind = effReviewKind
+                target.reviewTargetSeq = effReviewTargetSeq
             }
         }
     }
@@ -1009,6 +1047,9 @@ object ChatSessionStore {
         var mainRunState: String = "idle"
         var stateReason: String = ""
         var stateSeq: Long = 0L
+        var reviewKind: String = ""
+        var reviewTargetSeq: Int = 0
+        var authoritativeSnapshotSeq: Long = 0L
         var waitingTimers: Int = 0
         var hasPendingAuth: Boolean = false
         val pendingWsSends = ConcurrentHashMap<String, PendingWsSend>()
@@ -1758,6 +1799,8 @@ object ChatSessionStore {
         if (session.runState == "running") {
             session.runState = "idle"
             session.stateReason = ""
+            session.reviewKind = ""
+            session.reviewTargetSeq = 0
         }
         closeWsInternal(session)
     }
@@ -1948,6 +1991,8 @@ object ChatSessionStore {
         }
         session.runState = "running"
         session.stateReason = ""
+        session.reviewKind = ""
+        session.reviewTargetSeq = 0
         session.listener?.onSessionUpdated(session, isIncremental = true)
 
         val pid = session.boundPid
@@ -2150,6 +2195,8 @@ object ChatSessionStore {
         session.runState = "running"
         session.mainRunState = "running"
         session.stateReason = ""
+        session.reviewKind = ""
+        session.reviewTargetSeq = 0
         if (wasIdle && !text.trim().startsWith("/")) {
             val sKey = baseSessionKey(session.conversationId, session.boundPid)
             SoundEffectManager.onSessionEvent(app, session.hostId, sKey, SoundEffectManager.CAT_ACKNOWLEDGE)
@@ -2842,6 +2889,8 @@ object ChatSessionStore {
             session.runState = "idle"
             session.stateReason = ""
             session.stateSeq = 0L
+            session.reviewKind = ""
+            session.reviewTargetSeq = 0
             session.pendingQuestion = null
             session.pendingAuthPrompt = null
             session.optimisticRunning = false
@@ -2859,6 +2908,7 @@ object ChatSessionStore {
                 }
             }
             SessionNotifier.syncStateFromWs(session.hostId, 0L, session.conversationId, "idle")
+            session.authoritativeSnapshotSeq++
             session.listener?.onSessionUpdated(session, isIncremental = true)
             return
         }
@@ -2883,6 +2933,8 @@ object ChatSessionStore {
             session.runState = "idle"
             session.stateReason = ""
             session.stateSeq = 0L
+            session.reviewKind = ""
+            session.reviewTargetSeq = 0
             session.pendingQuestion = null
             session.pendingAuthPrompt = null
             session.pendingQuote = null
@@ -3153,8 +3205,20 @@ object ChatSessionStore {
         session.stateReason = if (snapCleared) "" else snap.stateReason
         if (snapCleared) {
             session.stateSeq = 0L
-        } else if (snap.stateSeq > 0L) {
-            session.stateSeq = snap.stateSeq
+            session.reviewKind = ""
+            session.reviewTargetSeq = 0
+        } else {
+            if (snap.stateSeq > 0L) {
+                session.stateSeq = snap.stateSeq
+            }
+            if (snap.runState == SessionStateHelper.STATE_NEEDS_REVIEW) {
+                val normReview = AgyJsonParser.normalizeReviewMeta(snap.runState, snap.reviewKind, snap.reviewTargetSeq)
+                session.reviewKind = normReview.reviewKind
+                session.reviewTargetSeq = normReview.reviewTargetSeq
+            } else {
+                session.reviewKind = ""
+                session.reviewTargetSeq = 0
+            }
         }
         session.optimisticRunning = false
         session.pendingQuestion = snap.pendingQuestion
@@ -3164,14 +3228,16 @@ object ChatSessionStore {
             session.needsStateResync = false
         }
         SessionNotifier.syncStateFromWs(session.hostId, session.boundPid, session.conversationId, snap.runState)
-        if (!snapCleared && (session.conversationId.isNotBlank() || session.boundPid > 0L)) {
+        if (session.conversationId.isNotBlank() || session.boundPid > 0L) {
             syncSessionStateAcrossCaches(
                 hostId = session.hostId,
                 conversationId = session.conversationId,
                 wtPid = session.boundPid,
                 runState = session.runState,
                 stateReason = session.stateReason,
-                stateSeq = session.stateSeq
+                stateSeq = session.stateSeq,
+                reviewKind = session.reviewKind,
+                reviewTargetSeq = session.reviewTargetSeq
             )
         }
         if (wasInitialized && !wasResyncing && !snapCleared && !promotedFromBlank) {
@@ -3401,6 +3467,7 @@ object ChatSessionStore {
         }
 
         maybeAutoDispatchQueue(session)
+        session.authoritativeSnapshotSeq++
         session.listener?.onSessionUpdated(session, isIncremental = incremental)
     }
 

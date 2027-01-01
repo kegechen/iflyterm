@@ -249,7 +249,7 @@ object SessionNotifier {
         val hostPrefix = betaPrefix + if (resolvedHostName.isNotBlank()) "[$resolvedHostName] " else ""
         val (notifTitle, fallbackBody) = when (event) {
             "needs_review" -> {
-                val head = if (cleanReason.isNotEmpty()) "✋ 待确认 · $cleanReason" else "✋ 待确认"
+                val head = if (cleanReason.isNotEmpty()) "待处理 · $cleanReason" else "待处理"
                 val fb = if (cleanReason.isNotEmpty()) {
                     "「$cleanTitle」正在等待处理（$cleanReason），点击前往"
                 } else {
@@ -279,6 +279,9 @@ object SessionNotifier {
             putExtra(MainActivity.EXTRA_ROUTE_WT_PID, wtPid)
             putExtra(MainActivity.EXTRA_ROUTE_TITLE, cleanTitle)
             putExtra(MainActivity.EXTRA_ROUTE_CWD, cwd)
+            if (event == "needs_review") {
+                putExtra(MainActivity.EXTRA_ROUTE_FOCUS_REVIEW, true)
+            }
         }
         val hostHash = resolvedHostId.hashCode()
         val baseId = if (wtPid > 0L) (wtPid and 0x7FFF).toInt() else (conversationId.hashCode() and 0x7FFF)

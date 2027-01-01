@@ -41,6 +41,7 @@ import android.view.LayoutInflater
 import android.view.Menu
 import android.view.MenuItem
 import android.view.MotionEvent
+import android.view.TouchDelegate
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
@@ -83,6 +84,7 @@ import io.noties.markwon.MarkwonConfiguration
 import io.noties.markwon.core.MarkwonTheme
 import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
 import io.qzz.ifly.agychat.data.AgyAnswerItem
+import io.qzz.ifly.agychat.data.AgyJsonParser
 import io.qzz.ifly.agychat.data.AgyChatItem
 import io.qzz.ifly.agychat.data.AgyChatTool
 import io.qzz.ifly.agychat.data.AgyPendingQuestion
@@ -139,6 +141,7 @@ class ChatActivity : AppCompatActivity() {
         const val EXTRA_CWD = "cwd"
         const val EXTRA_INITIAL_SEARCH_QUERY = "initial_search_query"
         const val EXTRA_JUMP_SEQ = "jump_seq"
+        const val EXTRA_FOCUS_REVIEW = "focus_review"
         private val RECEIVE_IMAGE_MIME_TYPES = arrayOf(
             "image/*",
             "image/png",
@@ -179,6 +182,13 @@ class ChatActivity : AppCompatActivity() {
     private var mainRunState: String = "idle"
     private var stateReason: String = ""
     private var stateSeq: Long = 0L
+    private var reviewKind: String = ""
+    private var reviewTargetSeq: Int = 0
+    private var pendingFocusReview: Boolean = false
+    private var reviewEntrySnapshotSeq: Long = 0L
+    private var reviewEntryWsAlreadyLive: Boolean = false
+    private var autoFocusedReviewKey: String = ""
+    private var reviewStatePillClickable: Boolean = false
     private val dismissingStateKeys = mutableSetOf<String>()
     private var userScrolledUp = false
     private var firstLoadDone = false
@@ -556,11 +566,16 @@ class ChatActivity : AppCompatActivity() {
         val initTitle = UiFormatHelper.cleanDisplayTitle(intent.getStringExtra(EXTRA_TITLE)).ifBlank { "终端对话" }
         pendingInitialSearchQuery = intent.getStringExtra(EXTRA_INITIAL_SEARCH_QUERY).orEmpty().trim()
         pendingJumpSeq = intent.getIntExtra(EXTRA_JUMP_SEQ, -1)
+        val hasSearchJumpOnEntry = pendingJumpSeq > 0 || pendingInitialSearchQuery.isNotBlank()
+        pendingFocusReview = !hasSearchJumpOnEntry && intent.getBooleanExtra(EXTRA_FOCUS_REVIEW, false)
         rootTitle = initTitle
         binding.tvChatTitle.text = initTitle
         warmSession = ChatSessionStore.getOrCreate(conversationId, boundPid, initTitle, hostId = boundHostId)
+        reviewEntrySnapshotSeq = warmSession.authoritativeSnapshotSeq
+        reviewEntryWsAlreadyLive = warmSession.initialized && warmSession.wsConnected && !warmSession.needsStateResync
         if (!warmSession.initialized) {
-            val cachedTab = ChatSessionStore.getCachedConversations(boundHostId)?.tabs?.firstOrNull { t ->
+            val cachedPayload = ChatSessionStore.getCachedConversations(boundHostId)
+            val cachedTab = cachedPayload?.tabs?.firstOrNull { t ->
                 (conversationId.isNotBlank() && t.conversationId == conversationId) ||
                     (boundPid > 0L && t.wtPid == boundPid)
             }
@@ -569,12 +584,29 @@ class ChatActivity : AppCompatActivity() {
                 mainRunState = cachedTab.effectiveMainRunState()
                 stateReason = cachedTab.stateReason
                 stateSeq = cachedTab.stateSeq
+                val normReview = AgyJsonParser.normalizeReviewMeta(runState, cachedTab.reviewKind, cachedTab.reviewTargetSeq)
+                reviewKind = normReview.reviewKind
+                reviewTargetSeq = normReview.reviewTargetSeq
+            } else if (conversationId.isNotBlank()) {
+                val cachedConv = cachedPayload?.conversations?.firstOrNull { it.conversationId == conversationId }
+                if (cachedConv != null) {
+                    runState = cachedConv.runState.ifBlank { SessionStateHelper.STATE_IDLE }
+                    mainRunState = cachedConv.mainRunState.ifBlank { runState }
+                    stateReason = cachedConv.stateReason
+                    stateSeq = cachedConv.stateSeq
+                    val normReview = AgyJsonParser.normalizeReviewMeta(runState, cachedConv.reviewKind, cachedConv.reviewTargetSeq)
+                    reviewKind = normReview.reviewKind
+                    reviewTargetSeq = normReview.reviewTargetSeq
+                }
             }
         } else {
             runState = warmSession.runState
             mainRunState = ChatStateDecoupler.resolveMainRunState(warmSession.mainRunState, warmSession.runState)
             stateReason = warmSession.stateReason
             stateSeq = warmSession.stateSeq
+            val normReview = AgyJsonParser.normalizeReviewMeta(runState, warmSession.reviewKind, warmSession.reviewTargetSeq)
+            reviewKind = normReview.reviewKind
+            reviewTargetSeq = normReview.reviewTargetSeq
         }
         app.addHostSwitchListener(hostSwitchListener)
 
@@ -966,6 +998,10 @@ class ChatActivity : AppCompatActivity() {
         binding.btnReturnMainSession.setOnClickListener { returnToMainSession() }
         binding.btnMoreActions.setOnClickListener { showControlsMenu() }
         styleSessionFilesAndHistoryBar()
+        styleReviewBannerActions()
+        binding.btnReviewLocate.setOnClickListener { focusPendingReviewTarget(userInitiated = true) }
+        binding.btnReviewTerminal.setOnClickListener { openEmbeddedTerminal() }
+        binding.btnReviewDismiss.setOnClickListener { dismissCurrentSessionState() }
         binding.btnChatSessionFiles.setOnClickListener { openSessionFilesSheet() }
         binding.btnHistoryBackToLatest.setOnClickListener { returnToLatestFromHistoryWindow(silent = false) }
         binding.btnQuestionCancel.setOnClickListener {
@@ -973,6 +1009,7 @@ class ChatActivity : AppCompatActivity() {
             binding.cardPendingQuestion.visibility = View.GONE
             activeQuestionKey = ""
             currentPendingQuestion = null
+            updateModeBars()
         }
         binding.btnQuestionSubmit.setOnClickListener { submitPendingQuestion() }
         binding.llQueueHeader.setOnClickListener {
@@ -1527,9 +1564,17 @@ class ChatActivity : AppCompatActivity() {
         binding.barQuotePreview.visibility = View.VISIBLE
     }
 
-    private fun jumpToMessageSeq(targetSeq: Int) {
+    private fun jumpToMessageSeq(
+        targetSeq: Int,
+        quiet: Boolean = false,
+        invalidSeqToast: String = "该引用未包含原消息定位编号",
+        notFoundToast: String = "未找到原消息",
+        locatingToast: String = "正在定位原消息…"
+    ) {
         if (targetSeq <= 0) {
-            Toast.makeText(this, "该引用未包含原消息定位编号", Toast.LENGTH_SHORT).show()
+            if (!quiet && invalidSeqToast.isNotEmpty()) {
+                Toast.makeText(this, invalidSeqToast, Toast.LENGTH_SHORT).show()
+            }
             return
         }
         cancelPendingJump()
@@ -1537,9 +1582,13 @@ class ChatActivity : AppCompatActivity() {
         if (!tryExecutePendingJump()) {
             if (conversationId.isBlank()) {
                 pendingJumpSeq = -1
-                Toast.makeText(this, "未找到原消息", Toast.LENGTH_SHORT).show()
+                if (!quiet && notFoundToast.isNotEmpty()) {
+                    Toast.makeText(this, notFoundToast, Toast.LENGTH_SHORT).show()
+                }
             } else {
-                Toast.makeText(this, "正在定位原消息…", Toast.LENGTH_SHORT).show()
+                if (!quiet && locatingToast.isNotEmpty()) {
+                    Toast.makeText(this, locatingToast, Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
@@ -5218,6 +5267,14 @@ class ChatActivity : AppCompatActivity() {
         mainRunState = ChatStateDecoupler.resolveMainRunState(nextSession.mainRunState, nextSession.runState)
         stateReason = nextSession.stateReason
         stateSeq = nextSession.stateSeq
+        val nextNormReview = AgyJsonParser.normalizeReviewMeta(runState, nextSession.reviewKind, nextSession.reviewTargetSeq)
+        reviewKind = nextNormReview.reviewKind
+        reviewTargetSeq = nextNormReview.reviewTargetSeq
+        pendingFocusReview = false
+        reviewEntrySnapshotSeq = nextSession.authoritativeSnapshotSeq
+        reviewEntryWsAlreadyLive = false
+        autoFocusedReviewKey = ""
+        binding.llReviewBanner.visibility = View.GONE
         hasMoreHistory = nextSession.hasMore
         floatingNavDock?.updateRealUserMessagePositions(emptyList())
         refreshFloatingNavDock()
@@ -5971,6 +6028,9 @@ class ChatActivity : AppCompatActivity() {
         mainRunState = ChatStateDecoupler.resolveMainRunState(warmSession.mainRunState, warmSession.runState)
         stateReason = warmSession.stateReason
         stateSeq = warmSession.stateSeq
+        val warmNormReview = AgyJsonParser.normalizeReviewMeta(runState, warmSession.reviewKind, warmSession.reviewTargetSeq)
+        reviewKind = warmNormReview.reviewKind
+        reviewTargetSeq = warmNormReview.reviewTargetSeq
         hasMoreHistory = warmSession.hasMore
 
         val viewingDeepHistory = ChatSessionStore.isViewingDeepHistory(warmSession)
@@ -6024,6 +6084,7 @@ class ChatActivity : AppCompatActivity() {
         updatePendingQuestionUi(warmSession.pendingQuestion)
         updatePendingAuthPromptUi(warmSession.pendingAuthPrompt)
         updateModeBars()
+        maybeAutoFocusPendingReview()
         renderQueuePanel()
         refreshActiveSearchIfOpen()
         initialLoadError = ""
@@ -6343,6 +6404,7 @@ class ChatActivity : AppCompatActivity() {
             height = ViewGroup.LayoutParams.WRAP_CONTENT
         }
         binding.cardPendingQuestion.visibility = View.VISIBLE
+        binding.llReviewBanner.visibility = View.GONE
         binding.tvQuestionCardTitle.text =
             if (pq.questions.size == 1) "需要你确认选择" else "需要你回答 ${pq.questions.size} 个问题"
 
@@ -6637,8 +6699,12 @@ class ChatActivity : AppCompatActivity() {
                 dismissedAuthPromptId = ""
             }
             tuiConfirmSubmittingPromptId = ""
+            val wasVisible = binding.cardPendingAuthPrompt.visibility == View.VISIBLE
             currentAuthPrompt = null
             binding.cardPendingAuthPrompt.visibility = View.GONE
+            if (wasVisible && runState == SessionStateHelper.STATE_NEEDS_REVIEW) {
+                updateModeBars()
+            }
             return
         }
         if (dismissedAuthPromptId.isNotEmpty() && prompt.promptId != dismissedAuthPromptId) {
@@ -6650,6 +6716,7 @@ class ChatActivity : AppCompatActivity() {
         currentAuthPrompt = prompt
         binding.cardPendingAuthPrompt.visibility = View.VISIBLE
         binding.btnChatDismissState.visibility = View.GONE
+        binding.llReviewBanner.visibility = View.GONE
         if (prompt.kind == "tui_confirm") {
             val trustOpt = prompt.options.firstOrNull { it.key == "trust" }
             val exitOpt = prompt.options.firstOrNull { it.key == "exit" }
@@ -7070,6 +7137,14 @@ class ChatActivity : AppCompatActivity() {
         mainRunState = ChatStateDecoupler.resolveMainRunState(nextSession.mainRunState, nextSession.runState)
         stateReason = nextSession.stateReason
         stateSeq = nextSession.stateSeq
+        val nextNormReview = AgyJsonParser.normalizeReviewMeta(runState, nextSession.reviewKind, nextSession.reviewTargetSeq)
+        reviewKind = nextNormReview.reviewKind
+        reviewTargetSeq = nextNormReview.reviewTargetSeq
+        pendingFocusReview = false
+        reviewEntrySnapshotSeq = nextSession.authoritativeSnapshotSeq
+        reviewEntryWsAlreadyLive = false
+        autoFocusedReviewKey = ""
+        binding.llReviewBanner.visibility = View.GONE
         hasMoreHistory = nextSession.hasMore
         floatingNavDock?.updateRealUserMessagePositions(emptyList())
         refreshFloatingNavDock()
@@ -7216,15 +7291,24 @@ class ChatActivity : AppCompatActivity() {
         binding.tvChatPinIcon.visibility = if (activeSessionKind == "main" && resolveCurrentSessionPinned()) View.VISIBLE else View.GONE
     }
 
-    private fun applyCompactHeaderStatePill(label: String, tone: FedUiHelper.HostStatusTone) {
+    private fun applyCompactHeaderStatePill(
+        label: String,
+        tone: FedUiHelper.HostStatusTone,
+        clickable: Boolean = false
+    ) {
         val (fg, bg, br) = FedUiHelper.resolveToneColors(this, tone)
+        val ripple = if (clickable) {
+            ContextCompat.getColor(this, R.color.ripple_dismiss_pill)
+        } else {
+            Color.TRANSPARENT
+        }
         binding.tvChatStatePill.text = label
         binding.tvChatStatePill.setTextColor(fg)
         binding.tvChatStatePill.background = FedUiHelper.buildPillRippleDrawable(
             context = this,
             fillColor = bg,
             strokeColor = br,
-            rippleColor = Color.TRANSPARENT,
+            rippleColor = ripple,
             cornerRadiusDp = 999f
         )
         binding.tvChatStatePill.visibility = View.VISIBLE
@@ -7297,8 +7381,27 @@ class ChatActivity : AppCompatActivity() {
             SessionStateHelper.canDismiss(runState, stateReason, hasPendingAuthPrompt = hasActiveAuth)
         val dismissKey = currentDismissStateLockKey()
         val dismissBusy = dismissKey.isNotEmpty() && dismissKey in dismissingStateKeys
-        binding.btnChatDismissState.visibility = if (canDismissState) View.VISIBLE else View.GONE
-        if (canDismissState) {
+
+        val effReviewKind = currentEffectiveReviewKind()
+        val reviewBannerSpec = if (wsDisconnected) {
+            SessionStateHelper.ReviewBannerSpec(visible = false)
+        } else {
+            SessionStateHelper.buildReviewBannerSpec(
+                isSide = isSide,
+                runState = runState,
+                reviewKind = effReviewKind,
+                online = online,
+                isAStudio = isAStudio,
+                canDismiss = canDismissState,
+                authCardVisible = binding.cardPendingAuthPrompt.visibility == View.VISIBLE,
+                questionCardVisible = binding.cardPendingQuestion.visibility == View.VISIBLE
+            )
+        }
+        applyReviewBannerUi(reviewBannerSpec, dismissBusy)
+
+        val showHeaderDismiss = canDismissState && !(reviewBannerSpec.visible && reviewBannerSpec.showDismiss)
+        binding.btnChatDismissState.visibility = if (showHeaderDismiss) View.VISIBLE else View.GONE
+        if (showHeaderDismiss) {
             binding.btnChatDismissState.isEnabled = !dismissBusy
             binding.btnChatDismissState.alpha = if (dismissBusy) 0.55f else 1f
             binding.btnChatDismissState.text = if (dismissBusy) "处理中" else "标为空闲"
@@ -7341,7 +7444,9 @@ class ChatActivity : AppCompatActivity() {
             isHeaderIdleOnline -> FedUiHelper.HostStatusTone.GREEN
             else -> FedUiHelper.HostStatusTone.MUTED
         }
-        applyCompactHeaderStatePill(statePillLabel, statePillTone)
+        val statePillClickable = !isSide && !wsDisconnected && runState == SessionStateHelper.STATE_NEEDS_REVIEW
+        applyCompactHeaderStatePill(statePillLabel, statePillTone, clickable = statePillClickable)
+        updateStatePillClickBinding(clickable = statePillClickable)
         if (isWaitingState && !wsDisconnected) {
             val indigoFg = ContextCompat.getColor(this, R.color.status_indigo_text)
             val indigoBg = ContextCompat.getColor(this, R.color.bg_state_bar_waiting)
@@ -7436,13 +7541,16 @@ class ChatActivity : AppCompatActivity() {
                 val nextState = res.runState.ifBlank { SessionStateHelper.STATE_IDLE }
                 val nextReason = res.stateReason
                 val nextSeq = if (res.stateSeq > 0L) res.stateSeq else effectiveSeq
+                val nextReview = AgyJsonParser.normalizeReviewMeta(nextState, res.reviewKind, res.reviewTargetSeq)
                 ChatSessionStore.syncSessionStateAcrossCaches(
                     hostId = boundHostId,
                     conversationId = targetConv,
                     wtPid = targetPid,
                     runState = nextState,
                     stateReason = nextReason,
-                    stateSeq = nextSeq
+                    stateSeq = nextSeq,
+                    reviewKind = nextReview.reviewKind,
+                    reviewTargetSeq = nextReview.reviewTargetSeq
                 )
                 SessionNotifier.syncStateFromWs(boundHostId, targetPid, targetConv, nextState)
                 if (warmSession === targetSession) {
@@ -7450,10 +7558,14 @@ class ChatActivity : AppCompatActivity() {
                     targetSession.mainRunState = nextState
                     targetSession.stateReason = nextReason
                     if (nextSeq > 0L) targetSession.stateSeq = nextSeq
+                    targetSession.reviewKind = nextReview.reviewKind
+                    targetSession.reviewTargetSeq = nextReview.reviewTargetSeq
                     runState = nextState
                     mainRunState = nextState
                     stateReason = nextReason
                     if (nextSeq > 0L) stateSeq = nextSeq
+                    reviewKind = nextReview.reviewKind
+                    reviewTargetSeq = nextReview.reviewTargetSeq
                 }
                 val toastMsg = if (nextState == SessionStateHelper.STATE_NEEDS_REVIEW && nextReason.isNotBlank()) {
                     "当前存在待处理的「$nextReason」，请先完成确认"
@@ -7483,7 +7595,301 @@ class ChatActivity : AppCompatActivity() {
     private fun hideChatRunDot() {
         if (!::binding.isInitialized) return
         binding.tvChatStatePill.visibility = View.GONE
+        updateStatePillClickBinding(clickable = false)
         binding.btnChatDismissState.visibility = View.GONE
+        binding.llReviewBanner.visibility = View.GONE
+    }
+
+    private fun currentEffectiveReviewKind(): String {
+        val hasAuth = currentAuthPrompt != null || warmSession.pendingAuthPrompt != null || warmSession.hasPendingAuth
+        val hasQuestion = currentPendingQuestion != null || warmSession.pendingQuestion != null
+        return SessionStateHelper.deriveReviewKind(
+            runState = runState,
+            reviewKind = reviewKind,
+            stateReason = stateReason,
+            hasPendingAuth = hasAuth,
+            hasPendingQuestion = hasQuestion
+        )
+    }
+
+    private fun styleReviewBannerActions() {
+        if (!::binding.isInitialized) return
+        val dp = resources.displayMetrics.density
+        fun px(v: Int): Int = (v * dp).toInt()
+        val insetV = px(7)
+
+        fun buildActionBg(fillRes: Int, strokeRes: Int, rippleRes: Int): Drawable {
+            val bgShape = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 999f * dp
+                setColor(ContextCompat.getColor(this@ChatActivity, fillRes))
+                setStroke(px(1).coerceAtLeast(1), ContextCompat.getColor(this@ChatActivity, strokeRes))
+            }
+            val mask = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 999f * dp
+                setColor(Color.WHITE)
+            }
+            val ripple = RippleDrawable(
+                ColorStateList.valueOf(ContextCompat.getColor(this@ChatActivity, rippleRes)),
+                bgShape,
+                mask
+            )
+            return InsetDrawable(ripple, 0, insetV, 0, insetV)
+        }
+
+        binding.btnReviewLocate.background = buildActionBg(
+            R.color.fed_blue_bg,
+            R.color.fed_blue_border,
+            R.color.fed_ripple_blue
+        )
+        binding.btnReviewLocate.setPadding(px(12), px(10), px(12), px(10))
+
+        binding.btnReviewTerminal.background = buildActionBg(
+            R.color.fed_blue_bg,
+            R.color.fed_blue_border,
+            R.color.fed_ripple_blue
+        )
+        binding.btnReviewTerminal.setPadding(px(12), px(10), px(12), px(10))
+
+        binding.btnReviewDismiss.background = buildActionBg(
+            R.color.bg_surface,
+            R.color.border_dismiss_pill,
+            R.color.ripple_dismiss_pill
+        )
+        binding.btnReviewDismiss.setPadding(px(12), px(10), px(12), px(10))
+    }
+
+    private fun applyReviewBannerUi(spec: SessionStateHelper.ReviewBannerSpec, dismissBusy: Boolean) {
+        if (!::binding.isInitialized) return
+        if (!spec.visible) {
+            binding.llReviewBanner.visibility = View.GONE
+            return
+        }
+        val dp = resources.displayMetrics.density
+        binding.tvReviewBannerText.text = spec.text
+        binding.btnReviewLocate.visibility = if (spec.showLocate) View.VISIBLE else View.GONE
+        binding.btnReviewTerminal.visibility = if (spec.showTerminal) View.VISIBLE else View.GONE
+        binding.btnReviewDismiss.visibility = if (spec.showDismiss) View.VISIBLE else View.GONE
+        if (spec.showDismiss) {
+            binding.btnReviewDismiss.isEnabled = !dismissBusy
+            binding.btnReviewDismiss.alpha = if (dismissBusy) 0.55f else 1f
+            binding.btnReviewDismiss.text = if (dismissBusy) "处理中" else spec.dismissLabel.ifBlank { "标为空闲" }
+        }
+        val hasAnyAction = spec.showLocate || spec.showTerminal || spec.showDismiss
+        binding.hsvReviewBannerActions.visibility = if (hasAnyAction) View.VISIBLE else View.GONE
+        binding.llReviewBannerHeader.setPadding(
+            (12 * dp).toInt(),
+            (7 * dp).toInt(),
+            (12 * dp).toInt(),
+            if (hasAnyAction) (2 * dp).toInt() else (7 * dp).toInt()
+        )
+        binding.llReviewBanner.visibility = View.VISIBLE
+    }
+
+    private fun updateStatePillClickBinding(clickable: Boolean) {
+        reviewStatePillClickable = clickable
+        val pill = binding.tvChatStatePill
+        val parentView = pill.parent as? View
+        if (clickable) {
+            pill.setOnClickListener { focusPendingReviewTarget(userInitiated = true) }
+            pill.isClickable = true
+            pill.isFocusable = true
+            pill.contentDescription = "待处理，点击定位确认点"
+            parentView?.post {
+                if (isFinishing || isDestroyed || !reviewStatePillClickable || pill.visibility != View.VISIBLE) {
+                    parentView.touchDelegate = null
+                    return@post
+                }
+                val r = Rect()
+                pill.getHitRect(r)
+                if (r.isEmpty) return@post
+                val dp = resources.displayMetrics.density
+                val minTouchPx = (44f * dp).toInt()
+                val extraV = ((minTouchPx - r.height()) / 2).coerceAtLeast(0)
+                val extraL = (8f * dp).toInt()
+                val extraR = (4f * dp).toInt()
+                r.top = (r.top - extraV).coerceAtLeast(0)
+                r.bottom += extraV
+                r.left = (r.left - extraL).coerceAtLeast(0)
+                var maxRight = r.right + extraR
+                if (binding.tvChatSubtitle.visibility == View.VISIBLE && binding.tvChatSubtitle.left > r.right) {
+                    maxRight = maxRight.coerceAtMost(binding.tvChatSubtitle.left)
+                }
+                r.right = maxRight
+                parentView.touchDelegate = TouchDelegate(r, pill)
+            }
+        } else {
+            pill.setOnClickListener(null)
+            pill.isClickable = false
+            pill.isFocusable = false
+            pill.contentDescription = null
+            parentView?.touchDelegate = null
+        }
+    }
+
+    private fun maybeAutoFocusPendingReview() {
+        if (!pendingFocusReview) return
+        if (pendingJumpSeq > 0 || pendingInitialSearchQuery.isNotBlank()) {
+            pendingFocusReview = false
+            return
+        }
+        if (activeSessionKind != "main") return
+        val hasAuthoritativeState = (warmSession.authoritativeSnapshotSeq > reviewEntrySnapshotSeq) ||
+            reviewEntryWsAlreadyLive
+        if (!hasAuthoritativeState) return
+        if (runState != SessionStateHelper.STATE_NEEDS_REVIEW) {
+            pendingFocusReview = false
+            return
+        }
+        val effKind = currentEffectiveReviewKind()
+        val key = SessionStateHelper.shouldAutoFocusReview(
+            pendingFocusReview = pendingFocusReview,
+            pendingJumpSeq = pendingJumpSeq,
+            initialSearchQuery = pendingInitialSearchQuery,
+            isSide = activeSessionKind != "main",
+            runState = runState,
+            reviewKind = effKind,
+            conversationId = conversationId,
+            stateSeq = stateSeq,
+            lastAutoFocusedKey = autoFocusedReviewKey,
+            hasAuthoritativeState = hasAuthoritativeState
+        ) ?: return
+        autoFocusedReviewKey = key
+        pendingFocusReview = false
+        val targetHostId = boundHostId
+        val targetEpoch = boundEpoch
+        val targetConvId = conversationId
+        binding.rootChat.post {
+            if (isFinishing || isDestroyed) return@post
+            val app = AgyChatApp.instance
+            if (app.getActiveHostId() != targetHostId ||
+                app.currentHostEpoch() != targetEpoch ||
+                conversationId != targetConvId
+            ) {
+                return@post
+            }
+            focusPendingReviewTarget(userInitiated = false)
+        }
+    }
+
+    private fun focusPendingReviewTarget(userInitiated: Boolean) {
+        if (isFinishing || isDestroyed || activeSessionKind != "main") return
+        val app = AgyChatApp.instance
+        if (app.getActiveHostId() != boundHostId || app.currentHostEpoch() != boundEpoch) return
+        if (!userInitiated && (pendingJumpSeq > 0 || pendingInitialSearchQuery.isNotBlank())) return
+        if (runState != SessionStateHelper.STATE_NEEDS_REVIEW) {
+            if (userInitiated) {
+                Toast.makeText(this, "当前会话暂无待处理项", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+        val effKind = currentEffectiveReviewKind()
+        if (effKind.isBlank()) {
+            if (userInitiated) {
+                Toast.makeText(this, "当前会话暂无待处理项", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+        when (effKind) {
+            SessionStateHelper.REVIEW_KIND_AUTH_PROMPT -> {
+                when {
+                    binding.cardPendingAuthPrompt.visibility == View.VISIBLE -> {
+                        binding.cardPendingAuthPrompt.requestFocus()
+                        pulseLocatedMessageView(binding.cardPendingAuthPrompt)
+                    }
+                    binding.llReviewBanner.visibility == View.VISIBLE -> {
+                        pulseLocatedMessageView(binding.llReviewBanner)
+                    }
+                    userInitiated -> {
+                        Toast.makeText(this, "请在终端中完成身份或目录确认", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            SessionStateHelper.REVIEW_KIND_QUESTION -> {
+                if (binding.cardPendingQuestion.visibility == View.VISIBLE) {
+                    binding.cardPendingQuestion.requestFocus()
+                    pulseLocatedMessageView(binding.cardPendingQuestion)
+                } else {
+                    val targetSeq = SessionStateHelper.resolveReviewFallbackTargetSeq(
+                        reviewKind = effKind,
+                        explicitTargetSeq = reviewTargetSeq,
+                        items = warmSession.items
+                    )
+                    if (targetSeq > 0) {
+                        locateReviewMessageSeq(targetSeq, userInitiated)
+                    } else if (binding.llReviewBanner.visibility == View.VISIBLE) {
+                        pulseLocatedMessageView(binding.llReviewBanner)
+                    } else if (userInitiated) {
+                        Toast.makeText(this, "暂未定位到对应问题消息", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            SessionStateHelper.REVIEW_KIND_PERMISSION_HOOK -> {
+                if (binding.llReviewBanner.visibility == View.VISIBLE) {
+                    pulseLocatedMessageView(binding.llReviewBanner)
+                }
+                if (userInitiated) {
+                    Toast.makeText(this, "终端正在等待权限审批，请打开终端确认", Toast.LENGTH_SHORT).show()
+                }
+            }
+            SessionStateHelper.REVIEW_KIND_PLAN_REVIEW,
+            SessionStateHelper.REVIEW_KIND_DECISION_TEXT -> {
+                val targetSeq = SessionStateHelper.resolveReviewFallbackTargetSeq(
+                    reviewKind = effKind,
+                    explicitTargetSeq = reviewTargetSeq,
+                    items = warmSession.items
+                )
+                if (targetSeq > 0) {
+                    locateReviewMessageSeq(targetSeq, userInitiated)
+                } else if (binding.llReviewBanner.visibility == View.VISIBLE) {
+                    pulseLocatedMessageView(binding.llReviewBanner)
+                    if (userInitiated) {
+                        Toast.makeText(this, "暂未定位到对应确认消息", Toast.LENGTH_SHORT).show()
+                    }
+                } else if (userInitiated) {
+                    Toast.makeText(this, "暂未定位到对应确认消息", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun locateReviewMessageSeq(targetSeq: Int, userInitiated: Boolean) {
+        val loc = adapter.findRowBySeq(targetSeq)
+        if (loc != null && loc.collapsedToolGroupKey == null) {
+            val lm = binding.rvMessages.layoutManager as? LinearLayoutManager
+            val vh = binding.rvMessages.findViewHolderForAdapterPosition(loc.adapterPos)
+            if (lm != null && vh != null && isViewClearlyVisibleInRecycler(lm, loc.adapterPos, vh.itemView)) {
+                pulseLocatedMessageView(vh.itemView)
+                return
+            }
+        }
+        jumpToMessageSeq(
+            targetSeq = targetSeq,
+            quiet = !userInitiated,
+            invalidSeqToast = "暂未找到对应确认消息",
+            notFoundToast = "暂未找到对应确认消息",
+            locatingToast = "正在定位待处理消息…"
+        )
+    }
+
+    private fun isViewClearlyVisibleInRecycler(
+        lm: LinearLayoutManager,
+        adapterPos: Int,
+        itemView: View
+    ): Boolean {
+        val firstComplete = lm.findFirstCompletelyVisibleItemPosition()
+        val lastComplete = lm.findLastCompletelyVisibleItemPosition()
+        if (firstComplete != RecyclerView.NO_POSITION && adapterPos in firstComplete..lastComplete) {
+            return true
+        }
+        val rvHeight = binding.rvMessages.height
+        if (rvHeight <= 0 || itemView.height <= 0) return false
+        val visibleTop = itemView.top.coerceAtLeast(0)
+        val visibleBottom = itemView.bottom.coerceAtMost(rvHeight)
+        val visibleH = (visibleBottom - visibleTop).coerceAtLeast(0)
+        val threshold = minOf(itemView.height, rvHeight) * 0.45f
+        return visibleH >= threshold && visibleH > 0
     }
 
     private fun resolveActiveTasksForHeader(): List<io.qzz.ifly.agychat.data.AgyTaskSummary> {
@@ -8082,6 +8488,9 @@ class ChatActivity : AppCompatActivity() {
                                         putExtra(EXTRA_WT_PID, peerTab.wtPid)
                                         putExtra(EXTRA_TITLE, peerTab.title)
                                         putExtra(EXTRA_CWD, peerTab.cwd)
+                                        if (peerTab.runState == SessionStateHelper.STATE_NEEDS_REVIEW) {
+                                            putExtra(EXTRA_FOCUS_REVIEW, true)
+                                        }
                                     }
                                 )
                                 finish()
@@ -8140,6 +8549,9 @@ class ChatActivity : AppCompatActivity() {
                                         putExtra(EXTRA_WT_PID, peerTab.wtPid)
                                         putExtra(EXTRA_TITLE, peerTab.title)
                                         putExtra(EXTRA_CWD, peerTab.cwd)
+                                        if (peerTab.runState == SessionStateHelper.STATE_NEEDS_REVIEW) {
+                                            putExtra(EXTRA_FOCUS_REVIEW, true)
+                                        }
                                     }
                                 )
                                 finish()

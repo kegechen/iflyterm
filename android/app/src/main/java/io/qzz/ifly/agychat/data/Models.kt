@@ -10,6 +10,20 @@ object SessionStateHelper {
     const val STATE_WAITING = "waiting"
     const val STATE_IDLE = "idle"
 
+    const val REVIEW_KIND_AUTH_PROMPT = "auth_prompt"
+    const val REVIEW_KIND_PERMISSION_HOOK = "permission_hook"
+    const val REVIEW_KIND_QUESTION = "question"
+    const val REVIEW_KIND_PLAN_REVIEW = "plan_review"
+    const val REVIEW_KIND_DECISION_TEXT = "decision_text"
+
+    val KNOWN_REVIEW_KINDS = setOf(
+        REVIEW_KIND_AUTH_PROMPT,
+        REVIEW_KIND_PERMISSION_HOOK,
+        REVIEW_KIND_QUESTION,
+        REVIEW_KIND_PLAN_REVIEW,
+        REVIEW_KIND_DECISION_TEXT
+    )
+
     private val HARD_BLOCK_REASONS = setOf("目录信任", "凭据验证", "OAuth 授权", "认证确认")
 
     fun isHardBlockReason(reason: String): Boolean = reason.trim() in HARD_BLOCK_REASONS
@@ -18,8 +32,143 @@ object SessionStateHelper {
         return runState == STATE_NEEDS_REVIEW && !hasPendingAuthPrompt && !isHardBlockReason(stateReason)
     }
 
+    fun deriveReviewKind(
+        runState: String,
+        reviewKind: String = "",
+        stateReason: String = "",
+        hasPendingAuth: Boolean = false,
+        hasPendingQuestion: Boolean = false
+    ): String {
+        if (runState != STATE_NEEDS_REVIEW) return ""
+        val explicit = reviewKind.trim()
+        if (explicit in KNOWN_REVIEW_KINDS) return explicit
+        if (hasPendingAuth) return REVIEW_KIND_AUTH_PROMPT
+        if (hasPendingQuestion) return REVIEW_KIND_QUESTION
+        val reason = stateReason.trim()
+        return when {
+            reason == "计划审批" -> REVIEW_KIND_PLAN_REVIEW
+            reason == "方案拍板" -> REVIEW_KIND_DECISION_TEXT
+            isHardBlockReason(reason) -> REVIEW_KIND_AUTH_PROMPT
+            else -> REVIEW_KIND_PERMISSION_HOOK
+        }
+    }
+
+    data class ReviewBannerSpec(
+        val visible: Boolean = false,
+        val text: String = "",
+        val showLocate: Boolean = false,
+        val showTerminal: Boolean = false,
+        val showDismiss: Boolean = false,
+        val dismissLabel: String = ""
+    )
+
+    fun buildReviewBannerSpec(
+        isSide: Boolean,
+        runState: String,
+        reviewKind: String,
+        online: Boolean,
+        isAStudio: Boolean,
+        canDismiss: Boolean,
+        authCardVisible: Boolean,
+        questionCardVisible: Boolean
+    ): ReviewBannerSpec {
+        if (isSide || runState != STATE_NEEDS_REVIEW || authCardVisible || questionCardVisible) {
+            return ReviewBannerSpec(visible = false)
+        }
+        val canOpenTerminal = online && !isAStudio
+        return when (reviewKind.trim()) {
+            REVIEW_KIND_AUTH_PROMPT -> ReviewBannerSpec(
+                visible = true,
+                text = "终端正在等待身份/目录确认",
+                showLocate = false,
+                showTerminal = canOpenTerminal,
+                showDismiss = false,
+                dismissLabel = ""
+            )
+            REVIEW_KIND_QUESTION -> ReviewBannerSpec(
+                visible = true,
+                text = "有待选择的问题",
+                showLocate = true,
+                showTerminal = false,
+                showDismiss = false,
+                dismissLabel = ""
+            )
+            REVIEW_KIND_PERMISSION_HOOK -> ReviewBannerSpec(
+                visible = true,
+                text = "终端正在等待权限审批（请在终端确认）",
+                showLocate = false,
+                showTerminal = canOpenTerminal,
+                showDismiss = canDismiss,
+                dismissLabel = if (canDismiss) "标为空闲" else ""
+            )
+            REVIEW_KIND_PLAN_REVIEW -> ReviewBannerSpec(
+                visible = true,
+                text = "等待计划审批",
+                showLocate = true,
+                showTerminal = canOpenTerminal,
+                showDismiss = canDismiss,
+                dismissLabel = if (canDismiss) "标为空闲" else ""
+            )
+            REVIEW_KIND_DECISION_TEXT -> ReviewBannerSpec(
+                visible = true,
+                text = "系统识别到回复可能需你决策",
+                showLocate = true,
+                showTerminal = false,
+                showDismiss = canDismiss,
+                dismissLabel = if (canDismiss) "无需确认" else ""
+            )
+            else -> ReviewBannerSpec(visible = false)
+        }
+    }
+
+    fun resolveReviewFallbackTargetSeq(
+        reviewKind: String,
+        explicitTargetSeq: Int,
+        items: List<AgyChatItem>
+    ): Int {
+        if (explicitTargetSeq > 0) return explicitTargetSeq
+        return when (reviewKind.trim()) {
+            REVIEW_KIND_QUESTION, REVIEW_KIND_PLAN_REVIEW -> {
+                items.lastOrNull { it.role == "tool" && it.seq > 0 }?.seq
+                    ?: items.lastOrNull { it.role != "user" && it.seq > 0 }?.seq
+                    ?: 0
+            }
+            REVIEW_KIND_DECISION_TEXT -> {
+                items.lastOrNull { it.role == "assistant" && it.seq > 0 }?.seq
+                    ?: items.lastOrNull { it.role != "user" && it.seq > 0 }?.seq
+                    ?: 0
+            }
+            else -> 0
+        }
+    }
+
+    fun buildAutoFocusReviewKey(conversationId: String, stateSeq: Long, reviewKind: String): String {
+        return "${conversationId.trim()}|$stateSeq|${reviewKind.trim()}"
+    }
+
+    fun shouldAutoFocusReview(
+        pendingFocusReview: Boolean,
+        pendingJumpSeq: Int,
+        initialSearchQuery: String,
+        isSide: Boolean,
+        runState: String,
+        reviewKind: String,
+        conversationId: String,
+        stateSeq: Long,
+        lastAutoFocusedKey: String,
+        hasAuthoritativeState: Boolean = true
+    ): String? {
+        if (!pendingFocusReview || !hasAuthoritativeState) return null
+        if (pendingJumpSeq > 0 || initialSearchQuery.isNotBlank()) return null
+        if (isSide || runState != STATE_NEEDS_REVIEW) return null
+        val cleanKind = reviewKind.trim()
+        if (cleanKind.isEmpty()) return null
+        val key = buildAutoFocusReviewKey(conversationId, stateSeq, cleanKind)
+        return if (key == lastAutoFocusedKey) null else key
+    }
+
     fun label(runState: String): String = when (runState) {
-        STATE_NEEDS_REVIEW -> "待确认"
+        STATE_NEEDS_REVIEW -> "待处理"
         STATE_ERROR -> "出错"
         STATE_RUNNING -> "运行中"
         STATE_WAITING -> "等待中"
@@ -52,7 +201,9 @@ data class DismissSessionStateResult(
     val dismissedSeq: Long = 0L,
     val runState: String = SessionStateHelper.STATE_IDLE,
     val stateReason: String = "",
-    val stateSeq: Long = 0L
+    val stateSeq: Long = 0L,
+    val reviewKind: String = "",
+    val reviewTargetSeq: Int = 0
 )
 
 data class SessionRoleSummary(
@@ -224,6 +375,8 @@ data class AgyTabSummary(
     val mainRunState: String = "",
     val stateReason: String = "",
     val stateSeq: Long = 0L,
+    val reviewKind: String = "",
+    val reviewTargetSeq: Int = 0,
     val waitingTimers: Int = 0,
     val hasPendingAuth: Boolean = false,
     val preview: String,
@@ -279,6 +432,8 @@ data class AgyConversationSummary(
     val mainRunState: String = "",
     val stateReason: String = "",
     val stateSeq: Long = 0L,
+    val reviewKind: String = "",
+    val reviewTargetSeq: Int = 0,
     val waitingTimers: Int = 0,
     val hasPendingAuth: Boolean = false,
     val draftText: String = "",
@@ -847,6 +1002,8 @@ data class ChatSnapshot(
     val mainRunState: String = "",
     val stateReason: String = "",
     val stateSeq: Long = 0L,
+    val reviewKind: String = "",
+    val reviewTargetSeq: Int = 0,
     val lastSeq: Int,
     val totalCount: Int,
     val hasMore: Boolean,
@@ -977,6 +1134,12 @@ object AgyJsonParser {
             val teamObj = o.optJSONObject("team")
             val teamInfo = teamObj?.let { parseSessionTeam(it) }
             val rMeta = parseResumeMeta(o)
+            val tabRunState = o.optString("run_state", "idle")
+            val tabReview = normalizeReviewMeta(
+                runState = tabRunState,
+                reviewKind = o.optString("review_kind", ""),
+                reviewTargetSeq = o.optInt("review_target_seq", 0)
+            )
             tabs.add(
                 AgyTabSummary(
                     wtPid = o.optLong("wt_pid", 0),
@@ -987,10 +1150,12 @@ object AgyJsonParser {
                     cwd = o.optString("cwd", ""),
                     conversationId = o.optString("conversation_id", ""),
                     bindSource = o.optString("bind_source", ""),
-                    runState = o.optString("run_state", "idle"),
-                    mainRunState = o.optString("main_run_state", "").ifBlank { o.optString("run_state", "idle") },
+                    runState = tabRunState,
+                    mainRunState = o.optString("main_run_state", "").ifBlank { tabRunState },
                     stateReason = o.optString("state_reason", ""),
                     stateSeq = o.optLong("state_seq", 0L),
+                    reviewKind = tabReview.reviewKind,
+                    reviewTargetSeq = tabReview.reviewTargetSeq,
                     waitingTimers = o.optInt("waiting_timers", 0),
                     hasPendingAuth = o.optBoolean("has_pending_auth", false),
                     preview = o.optString("preview", ""),
@@ -1024,6 +1189,12 @@ object AgyJsonParser {
         for (i in 0 until cArr.length()) {
             val o = cArr.getJSONObject(i)
             val rMeta = parseResumeMeta(o)
+            val convRunState = o.optString("run_state", "idle")
+            val convReview = normalizeReviewMeta(
+                runState = convRunState,
+                reviewKind = o.optString("review_kind", ""),
+                reviewTargetSeq = o.optInt("review_target_seq", 0)
+            )
             convs.add(
                 AgyConversationSummary(
                     conversationId = o.optString("conversation_id", ""),
@@ -1037,10 +1208,12 @@ object AgyJsonParser {
                     pinnedAt = o.optLong("pinned_at", 0L),
                     messageCount = o.optInt("message_count", 0),
                     boundPid = o.optLong("bound_pid", 0),
-                    runState = o.optString("run_state", "idle"),
-                    mainRunState = o.optString("main_run_state", "").ifBlank { o.optString("run_state", "idle") },
+                    runState = convRunState,
+                    mainRunState = o.optString("main_run_state", "").ifBlank { convRunState },
                     stateReason = o.optString("state_reason", ""),
                     stateSeq = o.optLong("state_seq", 0L),
+                    reviewKind = convReview.reviewKind,
+                    reviewTargetSeq = convReview.reviewTargetSeq,
                     waitingTimers = o.optInt("waiting_timers", 0),
                     hasPendingAuth = o.optBoolean("has_pending_auth", false),
                     draftText = o.optString("draft_text", ""),
@@ -1562,6 +1735,12 @@ object AgyJsonParser {
             hasMoreNewer = root.optBoolean("has_more_newer", false)
         )
 
+        val parsedReview = normalizeReviewMeta(
+            runState = parsedRunState,
+            reviewKind = root.optString("review_kind", ""),
+            reviewTargetSeq = root.optInt("review_target_seq", 0)
+        )
+
         return ChatSnapshot(
             type = root.optString("type", "snapshot"),
             conversationId = root.optString("conversation_id", ""),
@@ -1572,6 +1751,8 @@ object AgyJsonParser {
             mainRunState = parsedMainRunState,
             stateReason = root.optString("state_reason", ""),
             stateSeq = parsedStateSeq,
+            reviewKind = parsedReview.reviewKind,
+            reviewTargetSeq = parsedReview.reviewTargetSeq,
             lastSeq = parsedLastSeq,
             totalCount = root.optInt("total_count", items.size),
             hasMore = parsedHasMore,
@@ -1616,6 +1797,39 @@ object AgyJsonParser {
             resumeArgsList = parsedResumeMeta.resumeArgsList,
             resumeCmdSource = parsedResumeMeta.resumeCmdSource,
             resumeLocked = parsedResumeMeta.resumeLocked
+        )
+    }
+
+    internal data class ReviewMeta(
+        val reviewKind: String = "",
+        val reviewTargetSeq: Int = 0
+    )
+
+    internal fun normalizeReviewMeta(
+        runState: String?,
+        reviewKind: String?,
+        reviewTargetSeq: Int
+    ): ReviewMeta {
+        if (runState.orEmpty().trim() != SessionStateHelper.STATE_NEEDS_REVIEW) {
+            return ReviewMeta()
+        }
+        val k = reviewKind.orEmpty().trim()
+        return ReviewMeta(
+            reviewKind = if (k in SessionStateHelper.KNOWN_REVIEW_KINDS) k else "",
+            reviewTargetSeq = reviewTargetSeq.coerceAtLeast(0)
+        )
+    }
+
+    /**
+     * Pure-JVM helper for parsing `review_kind` and `review_target_seq` from chat/dismiss JSON
+     * payloads (shares `normalizeReviewMeta` with `parseChatSnapshot` / `parseConversations`).
+     */
+    internal fun parseReviewMetaFromJson(raw: String): ReviewMeta {
+        val root = PureJsonReader(raw).parseRootObject()
+        return normalizeReviewMeta(
+            runState = root.strField("run_state", ""),
+            reviewKind = root.strField("review_kind", ""),
+            reviewTargetSeq = root.intField("review_target_seq", 0)
         )
     }
 

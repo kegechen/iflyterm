@@ -1450,14 +1450,22 @@ class AgyApiClient(
                     stateReason = "",
                     stateSeq = seq
                 )
+            val nextState = obj.optString("run_state", SessionStateHelper.STATE_IDLE).ifBlank { SessionStateHelper.STATE_IDLE }
+            val nextReview = AgyJsonParser.normalizeReviewMeta(
+                runState = nextState,
+                reviewKind = obj.optString("review_kind", ""),
+                reviewTargetSeq = obj.optInt("review_target_seq", 0)
+            )
             return DismissSessionStateResult(
                 ok = obj.optBoolean("ok", true),
                 conversationId = obj.optString("conversation_id", conversationId.trim()),
                 wtPid = obj.optLong("wt_pid", wtPid),
                 dismissedSeq = obj.optLong("dismissed_seq", seq),
-                runState = obj.optString("run_state", SessionStateHelper.STATE_IDLE).ifBlank { SessionStateHelper.STATE_IDLE },
+                runState = nextState,
                 stateReason = obj.optString("state_reason", ""),
-                stateSeq = obj.optLong("state_seq", seq)
+                stateSeq = obj.optLong("state_seq", seq),
+                reviewKind = nextReview.reviewKind,
+                reviewTargetSeq = nextReview.reviewTargetSeq
             )
         }
     }
