@@ -106,9 +106,117 @@ object RoundtableV2Logic {
 
     fun canConvergeRoundtable(rt: Wave3AndroidLogic.RoundtableRecord): Boolean {
         val statusUp = rt.status.trim().uppercase(Locale.ROOT)
-        if (statusUp == "CONVERGING" || statusUp == "STOPPED") return false
+        if (statusUp == "CONVERGING" || statusUp == "STOPPED" || statusUp == "DONE") return false
         if (rt.summaryCard != null) return false
         return rt.seats.any { normalizeSeatState(it.state) == SEAT_REPLIED || it.replyCount > 0 }
+    }
+
+    /**
+     * Tracks full-snapshot backfill requests when WS `event_seq` gaps or `latest_msg_id`-only
+     * frames arrive concurrently with an in-flight `getRoundtable` call, guaranteeing no missed
+     * messages are silently dropped when newer WS frames overtake an in-flight HTTP fetch.
+     */
+    class GapBackfillController(private val maxConsecutiveFollowups: Int = 4) {
+        var inFlight: Boolean = false
+            private set
+        var pendingGapBackfill: Boolean = false
+            private set
+        private var consecutiveFollowups: Int = 0
+
+        /**
+         * Requests a full-snapshot backfill. Returns true if the caller should launch a fetch now;
+         * returns false if a fetch is already in flight (and marks [pendingGapBackfill] so another
+         * pass runs automatically on completion).
+         */
+        fun requestBackfill(): Boolean {
+            pendingGapBackfill = true
+            if (inFlight) return false
+            pendingGapBackfill = false
+            consecutiveFollowups = 0
+            inFlight = true
+            return true
+        }
+
+        data class FetchResolution(
+            val applySnapshot: Boolean,
+            val updatedRecord: Wave3AndroidLogic.RoundtableRecord,
+            val shouldFollowupBackfill: Boolean
+        )
+
+        fun onFetchCompleted(
+            current: Wave3AndroidLogic.RoundtableRecord,
+            fresh: Wave3AndroidLogic.RoundtableRecord?,
+            actionInFlight: Boolean = false
+        ): FetchResolution {
+            inFlight = false
+            if (fresh == null) {
+                if (actionInFlight) {
+                    pendingGapBackfill = true
+                    return FetchResolution(
+                        applySnapshot = false,
+                        updatedRecord = current,
+                        shouldFollowupBackfill = false
+                    )
+                }
+                val retry = pendingGapBackfill && consecutiveFollowups < maxConsecutiveFollowups
+                if (retry) {
+                    consecutiveFollowups++
+                    pendingGapBackfill = false
+                    inFlight = true
+                }
+                return FetchResolution(
+                    applySnapshot = false,
+                    updatedRecord = current,
+                    shouldFollowupBackfill = retry
+                )
+            }
+            val overtakenByNewerWs = fresh.eventSeq > 0L && current.eventSeq > 0L && fresh.eventSeq < current.eventSeq
+            if (overtakenByNewerWs) {
+                val kept = current.copy(interjectCount = maxOf(current.interjectCount, fresh.interjectCount))
+                pendingGapBackfill = true
+                val followup = !actionInFlight && consecutiveFollowups < maxConsecutiveFollowups
+                if (followup) {
+                    consecutiveFollowups++
+                    pendingGapBackfill = false
+                    inFlight = true
+                }
+                return FetchResolution(
+                    applySnapshot = false,
+                    updatedRecord = kept,
+                    shouldFollowupBackfill = followup
+                )
+            }
+            // Fresh snapshot caught up to (or surpassed) current.eventSeq.
+            if (actionInFlight) {
+                pendingGapBackfill = true
+                return FetchResolution(
+                    applySnapshot = false,
+                    updatedRecord = current,
+                    shouldFollowupBackfill = false
+                )
+            }
+            // If another gap was flagged while this fetch ran and server still has no monotonic eventSeq, run one followup.
+            val needExtraPass = pendingGapBackfill && fresh.eventSeq == 0L && consecutiveFollowups < maxConsecutiveFollowups
+            if (needExtraPass) {
+                consecutiveFollowups++
+                pendingGapBackfill = false
+                inFlight = true
+            } else {
+                pendingGapBackfill = false
+                consecutiveFollowups = 0
+            }
+            return FetchResolution(
+                applySnapshot = true,
+                updatedRecord = fresh,
+                shouldFollowupBackfill = needExtraPass
+            )
+        }
+
+        fun reset() {
+            inFlight = false
+            pendingGapBackfill = false
+            consecutiveFollowups = 0
+        }
     }
 
     /**
@@ -223,7 +331,9 @@ object RoundtableV2Logic {
         }
     }
 
-    private val MENTION_IN_TEXT_RE = Regex("""@([A-Za-z0-9_\-\u4E00-\u9FA5]{1,24})""")
+    // Leading boundary avoids matching email addresses (e.g. user@example.com) while still supporting
+    // CJK-adjacent mentions ("请@架构师") and `@#shortCode` selectors.
+    private val MENTION_IN_TEXT_RE = Regex("""(?<![A-Za-z0-9._%+-])@#?([A-Za-z0-9_\-\u4E00-\u9FA5]{1,24})""")
 
     fun resolveMessageStances(msg: Wave3AndroidLogic.RoundtableMessage): List<StanceBadge> {
         val kindLow = msg.kind.trim().lowercase(Locale.ROOT)

@@ -2347,13 +2347,16 @@ object ChatSessionStore {
 
     private fun handleWsSendControlFrame(session: WarmSession, rawText: String, myEpoch: Long): Boolean {
         if (rawText.contains("\"roundtable_updated\"")) {
-            val ev = AgyJsonParser.parseRoundtableUpdateEventFromJson(rawText)
-            if (ev != null) {
-                val targetHostId = session.hostId
-                mainHandler.post {
-                    val app = AgyChatApp.instance
-                    if (app.getActiveHostId() == targetHostId && app.currentHostEpoch() == myEpoch) {
-                        io.qzz.ifly.agychat.RoundtableV2Logic.dispatchEvent(targetHostId, ev)
+            val rootObj = runCatching { JSONObject(rawText) }.getOrNull()
+            if (rootObj != null && rootObj.optString("type", "") == "roundtable_updated") {
+                val ev = AgyJsonParser.parseRoundtableUpdateEventFromJson(rawText)
+                if (ev != null) {
+                    val targetHostId = session.hostId
+                    mainHandler.post {
+                        val app = AgyChatApp.instance
+                        if (app.getActiveHostId() == targetHostId && app.currentHostEpoch() == myEpoch) {
+                            io.qzz.ifly.agychat.RoundtableV2Logic.dispatchEvent(targetHostId, ev)
+                        }
                     }
                 }
                 return true

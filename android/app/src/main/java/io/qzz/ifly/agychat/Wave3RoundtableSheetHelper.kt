@@ -639,6 +639,7 @@ object Wave3RoundtableSheetHelper {
         var tickerJob: Job? = null
         var actionJob: Job? = null
         var refreshJob: Job? = null
+        val gapBackfill = RoundtableV2Logic.GapBackfillController()
         var roomActionInFlight = false
         var roomRenderSeq = 0L
         var roundStartClientMs = if (initial.updatedAtMs > 0L) initial.updatedAtMs else System.currentTimeMillis()
@@ -892,6 +893,7 @@ object Wave3RoundtableSheetHelper {
 
         lateinit var renderRoom: (Wave3AndroidLogic.RoundtableRecord, Boolean) -> Unit
         lateinit var ensurePollingActive: () -> Unit
+        lateinit var scheduleGapBackfill: () -> Unit
 
         fun insertMemberMention(aliasRaw: String) {
             val clean = aliasRaw.trim().trimStart('@')
@@ -979,6 +981,9 @@ object Wave3RoundtableSheetHelper {
                     roomActionInFlight = false
                     if (isAlive()) {
                         setControlsEnabled(true)
+                        if (gapBackfill.pendingGapBackfill && !gapBackfill.inFlight) {
+                            scheduleGapBackfill()
+                        }
                     }
                 }
             }
@@ -2017,7 +2022,45 @@ object Wave3RoundtableSheetHelper {
             GlobalMoreSheetHelper.safeShowMenuChainSheet(activity, confirmSheet, replacePrevious = false)
         }
 
-        // --- Real-time WS `roundtable_updated` Subscriber (event_seq monotonic dedup) ---
+        fun launchBackfillFetch() {
+            refreshJob = scope.launch {
+                val fresh = try {
+                    withContext(Dispatchers.IO) { app.api.getRoundtable(currentRt.roundtableId, reqTag) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    null
+                }
+                if (!isAlive()) {
+                    gapBackfill.reset()
+                    return@launch
+                }
+                val res = gapBackfill.onFetchCompleted(
+                    current = currentRt,
+                    fresh = fresh,
+                    actionInFlight = roomActionInFlight
+                )
+                if (res.applySnapshot) {
+                    roomRenderSeq++
+                    renderRoom(res.updatedRecord, false)
+                    ensurePollingActive()
+                } else if (res.updatedRecord !== currentRt) {
+                    currentRt = res.updatedRecord
+                }
+                if (res.shouldFollowupBackfill) {
+                    if (fresh == null) delay(500L)
+                    if (isAlive()) launchBackfillFetch() else gapBackfill.reset()
+                }
+            }
+        }
+
+        scheduleGapBackfill = {
+            if (isAlive() && gapBackfill.requestBackfill()) {
+                launchBackfillFetch()
+            }
+        }
+
+        // --- Real-time WS `roundtable_updated` Subscriber (event_seq monotonic dedup + gap backfill) ---
         val wsListener = RoundtableV2Logic.RoundtableEventListener { evHostId, event ->
             if (!isAlive() || evHostId != reqTag.hostId || event.roundtableId != currentRt.roundtableId) return@RoundtableEventListener
             val merged = RoundtableV2Logic.mergeRoundtableUpdateEvent(currentRt, event)
@@ -2026,19 +2069,8 @@ object Wave3RoundtableSheetHelper {
                 renderRoom(merged.roundtable, false)
                 ensurePollingActive()
             }
-            if (merged.needsFullRefresh && !roomActionInFlight && refreshJob?.isActive != true) {
-                val seqBefore = roomRenderSeq
-                refreshJob = scope.launch {
-                    runCatching {
-                        val fresh = withContext(Dispatchers.IO) { app.api.getRoundtable(currentRt.roundtableId, reqTag) }
-                        if (isAlive() && !roomActionInFlight && roomRenderSeq == seqBefore &&
-                            (fresh.eventSeq == 0L || fresh.eventSeq >= currentRt.eventSeq)
-                        ) {
-                            roomRenderSeq++
-                            renderRoom(fresh, false)
-                        }
-                    }
-                }
+            if (merged.needsFullRefresh) {
+                scheduleGapBackfill()
             }
         }
 
@@ -2050,12 +2082,13 @@ object Wave3RoundtableSheetHelper {
                     while (isActive && isAlive()) {
                         delay(4_000L)
                         if (!isAlive()) break
-                        if (!roomActionInFlight && actionJob?.isActive != true) {
+                        if (!roomActionInFlight && actionJob?.isActive != true && !gapBackfill.inFlight) {
                             val seqBefore = roomRenderSeq
                             runCatching {
                                 val fresh = withContext(Dispatchers.IO) { app.api.getRoundtable(currentRt.roundtableId, reqTag) }
-                                if (isAlive() && !roomActionInFlight && roomRenderSeq == seqBefore &&
-                                    (fresh.eventSeq == 0L || fresh.eventSeq >= currentRt.eventSeq)
+                                if (isAlive() && !roomActionInFlight && !gapBackfill.inFlight &&
+                                    ((fresh.eventSeq > 0L && fresh.eventSeq >= currentRt.eventSeq) ||
+                                        (fresh.eventSeq == 0L && roomRenderSeq == seqBefore))
                                 ) {
                                     roomRenderSeq++
                                     renderRoom(fresh, false)
@@ -2074,6 +2107,7 @@ object Wave3RoundtableSheetHelper {
 
         sheet.setOnDismissListener {
             closed = true
+            gapBackfill.reset()
             RoundtableV2Logic.unregisterEventListener(wsListener)
             pollJob?.cancel()
             tickerJob?.cancel()
@@ -2103,20 +2137,8 @@ object Wave3RoundtableSheetHelper {
             }
         }
 
-        // Immediate sync once opened so stale hub snapshot refreshes immediately
-        refreshJob = scope.launch {
-            val seqBefore = roomRenderSeq
-            runCatching {
-                val fresh = withContext(Dispatchers.IO) { app.api.getRoundtable(currentRt.roundtableId, reqTag) }
-                if (isAlive() && !roomActionInFlight && roomRenderSeq == seqBefore &&
-                    (fresh.eventSeq == 0L || fresh.eventSeq >= currentRt.eventSeq)
-                ) {
-                    roomRenderSeq++
-                    renderRoom(fresh, false)
-                    ensurePollingActive()
-                }
-            }
-        }
+        // Immediate sync once opened via unified gapBackfill controller so concurrent WS gaps never get dropped
+        scheduleGapBackfill()
         return sheet
     }
 

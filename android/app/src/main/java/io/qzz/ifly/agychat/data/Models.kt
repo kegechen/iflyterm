@@ -1885,6 +1885,14 @@ object AgyJsonParser {
     }
 
     /**
+     * Pure-JVM JSON object top-level parser returning stringified scalar fields (used to classify
+     * structured business 404 JSON responses vs legacy plain-text 404 on pure JVM).
+     */
+    internal fun parseJsonObjectMapOrNull(raw: String): Map<String, Any?>? {
+        return runCatching { PureJsonReader(raw).parseRootObject() }.getOrNull()
+    }
+
+    /**
      * Pure-JVM RFC 8259 parser for Roundtable 2.0 record payloads (zero `org.json` dependency so
      * unit tests verify the exact production parser across 7-state seats, 5-state round_phase,
      * `structured_sections`, `summary_card.dissents`, `event_seq` & legacy server compatibility).

@@ -1,5 +1,6 @@
 package io.qzz.ifly.agychat
 
+import io.qzz.ifly.agychat.data.AgyApiClient
 import io.qzz.ifly.agychat.data.AgyJsonParser
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -447,5 +448,220 @@ class RoundtableV2LogicTest {
         // Historical round-2 divider stays "互评交锋" even after round 3+ followup starts
         assertTrue(RoundtableV2Logic.roundDividerText(round = 2, seatCount = 3, isFollowup = false).contains("互评交锋"))
         assertTrue(RoundtableV2Logic.roundDividerText(round = 3, seatCount = 3, isFollowup = true).contains("追问续聊"))
+    }
+
+    @Test
+    fun gapBackfillControllerRetriesWhenOvertakenByNewerWsEventSeq() {
+        val ctrl = RoundtableV2Logic.GapBackfillController()
+        val rtSeq5 = Wave3AndroidLogic.RoundtableRecord(roundtableId = "rt_gap", topic = "补拉测试", eventSeq = 5L)
+        val rtSeq8 = rtSeq5.copy(eventSeq = 8L)
+        val rtSeq10 = rtSeq5.copy(eventSeq = 10L)
+
+        // Initial backfill starts
+        assertTrue(ctrl.requestBackfill())
+        assertTrue(ctrl.inFlight)
+        // Concurrent WS gap arrives while first fetch is in flight -> queued as pendingGapBackfill
+        assertFalse(ctrl.requestBackfill())
+        assertTrue(ctrl.pendingGapBackfill)
+
+        // First fetch returns stale seq=6 after WS already pushed current to seq=8 -> must trigger follow-up fetch
+        val res1 = ctrl.onFetchCompleted(current = rtSeq8, fresh = rtSeq5.copy(eventSeq = 6L))
+        assertFalse(res1.applySnapshot)
+        assertTrue(res1.shouldFollowupBackfill)
+        assertTrue(ctrl.inFlight)
+        assertEquals(8L, res1.updatedRecord.eventSeq)
+
+        // Follow-up fetch catches up with seq=10 >= 8 -> applied cleanly and clears pending state
+        val res2 = ctrl.onFetchCompleted(current = rtSeq8, fresh = rtSeq10)
+        assertTrue(res2.applySnapshot)
+        assertFalse(res2.shouldFollowupBackfill)
+        assertFalse(ctrl.inFlight)
+        assertFalse(ctrl.pendingGapBackfill)
+        assertEquals(10L, res2.updatedRecord.eventSeq)
+    }
+
+    @Test
+    fun gapBackfillControllerHandlesErrorsActionInFlightCapResetAndLegacyServer() {
+        val ctrl = RoundtableV2Logic.GapBackfillController(maxConsecutiveFollowups = 2)
+        val rtSeq5 = Wave3AndroidLogic.RoundtableRecord(roundtableId = "rt_edge", topic = "边界", eventSeq = 5L)
+        val rtSeq8 = rtSeq5.copy(eventSeq = 8L)
+
+        // 1. Network error (fresh == null) clears inFlight without deadlock
+        assertTrue(ctrl.requestBackfill())
+        val errRes = ctrl.onFetchCompleted(current = rtSeq5, fresh = null, actionInFlight = false)
+        assertFalse(errRes.applySnapshot)
+        assertFalse(errRes.shouldFollowupBackfill)
+        assertFalse(ctrl.inFlight)
+
+        // 2. Network error during actionInFlight retains pendingGapBackfill for post-action retry
+        assertTrue(ctrl.requestBackfill())
+        val actErrRes = ctrl.onFetchCompleted(current = rtSeq5, fresh = null, actionInFlight = true)
+        assertFalse(actErrRes.applySnapshot)
+        assertFalse(actErrRes.shouldFollowupBackfill)
+        assertFalse(ctrl.inFlight)
+        assertTrue(ctrl.pendingGapBackfill)
+
+        // 3. Followup cap stops automatic retries, and a new idle requestBackfill() resets the cap
+        assertTrue(ctrl.requestBackfill())
+        assertTrue(ctrl.onFetchCompleted(current = rtSeq8, fresh = rtSeq5).shouldFollowupBackfill)
+        assertTrue(ctrl.onFetchCompleted(current = rtSeq8, fresh = rtSeq5).shouldFollowupBackfill)
+        val capped = ctrl.onFetchCompleted(current = rtSeq8, fresh = rtSeq5)
+        assertFalse(capped.shouldFollowupBackfill)
+        assertFalse(ctrl.inFlight)
+        assertTrue(ctrl.pendingGapBackfill)
+
+        // New idle cycle resets consecutiveFollowups so follow-up works again
+        assertTrue(ctrl.requestBackfill())
+        assertTrue(ctrl.onFetchCompleted(current = rtSeq8, fresh = rtSeq5).shouldFollowupBackfill)
+        ctrl.reset()
+        assertFalse(ctrl.inFlight)
+        assertFalse(ctrl.pendingGapBackfill)
+
+        // 4. Legacy server (eventSeq == 0L) runs one extra pass if another gap arrived mid-fetch
+        val legacyRt = Wave3AndroidLogic.RoundtableRecord(roundtableId = "rt_legacy", topic = "旧版", eventSeq = 0L)
+        assertTrue(ctrl.requestBackfill())
+        assertFalse(ctrl.requestBackfill()) // sets pendingGapBackfill while inFlight
+        val legacyRes = ctrl.onFetchCompleted(current = legacyRt, fresh = legacyRt, actionInFlight = false)
+        assertTrue(legacyRes.applySnapshot)
+        assertTrue(legacyRes.shouldFollowupBackfill)
+        assertTrue(ctrl.inFlight)
+    }
+
+    @Test
+    fun classifyRoundtableHttpErrorDistinguishesBusiness404FromLegacyRoute() {
+        val bizRt404 = AgyApiClient.classifyRoundtableHttpError(
+            httpCode = 404,
+            contentType = "application/json; charset=utf-8",
+            body = """{"ok":false,"code":"not_found","error":"未找到圆桌会话"}""",
+            legacyUnsupportedMessage = "旧版不支持"
+        )
+        assertFalse(bizRt404.isLegacyRouteMissing)
+        assertTrue(bizRt404.hasServerMessage)
+        assertEquals("not_found", bizRt404.errorCode)
+        assertEquals("未找到圆桌会话", bizRt404.readableMessage)
+
+        val bizSeat404 = AgyApiClient.classifyRoundtableHttpError(
+            httpCode = 404,
+            contentType = "application/json",
+            body = """{"ok":false,"code":"seat_not_found","error":"未找到目标席位 s9"}""",
+            legacyUnsupportedMessage = "旧版不支持"
+        )
+        assertFalse(bizSeat404.isLegacyRouteMissing)
+        assertTrue(bizSeat404.hasServerMessage)
+        assertEquals("seat_not_found", bizSeat404.errorCode)
+        assertEquals("未找到目标席位 s9", bizSeat404.readableMessage)
+
+        val codeOnlyBiz404 = AgyApiClient.classifyRoundtableHttpError(
+            httpCode = 404,
+            contentType = "application/json",
+            body = """{"ok":false,"code":"seat_not_found"}""",
+            legacyUnsupportedMessage = "旧版不支持"
+        )
+        assertFalse(codeOnlyBiz404.isLegacyRouteMissing)
+        assertFalse(codeOnlyBiz404.hasServerMessage)
+        assertEquals("未找到目标席位", codeOnlyBiz404.readableMessage)
+
+        val emptyErrField = AgyApiClient.classifyRoundtableHttpError(
+            httpCode = 409,
+            contentType = "application/json",
+            body = """{"ok":false,"code":"invalid_state","error":""}""",
+            legacyUnsupportedMessage = "旧版不支持"
+        )
+        assertFalse(emptyErrField.isLegacyRouteMissing)
+        assertFalse(emptyErrField.hasServerMessage)
+        assertEquals("invalid_state", emptyErrField.errorCode)
+
+        val legacy404 = AgyApiClient.classifyRoundtableHttpError(
+            httpCode = 404,
+            contentType = "text/plain; charset=utf-8",
+            body = "404 page not found\n",
+            legacyUnsupportedMessage = "旧版不支持"
+        )
+        assertTrue(legacy404.isLegacyRouteMissing)
+        assertEquals("旧版不支持", legacy404.readableMessage)
+
+        val empty404 = AgyApiClient.classifyRoundtableHttpError(
+            httpCode = 404,
+            contentType = null,
+            body = "",
+            legacyUnsupportedMessage = "旧版不支持"
+        )
+        assertTrue(empty404.isLegacyRouteMissing)
+
+        val html404 = AgyApiClient.classifyRoundtableHttpError(
+            httpCode = 404,
+            contentType = "text/html",
+            body = "<html><body>404 Not Found</body></html>",
+            legacyUnsupportedMessage = "旧版不支持"
+        )
+        assertTrue(html404.isLegacyRouteMissing)
+
+        val arrayJson404 = AgyApiClient.classifyRoundtableHttpError(
+            httpCode = 404,
+            contentType = "application/json",
+            body = "[]",
+            legacyUnsupportedMessage = "旧版不支持"
+        )
+        assertTrue(arrayJson404.isLegacyRouteMissing)
+
+        val malformedJson404 = AgyApiClient.classifyRoundtableHttpError(
+            httpCode = 404,
+            contentType = "application/json",
+            body = "{broken",
+            legacyUnsupportedMessage = "旧版不支持"
+        )
+        assertTrue(malformedJson404.isLegacyRouteMissing)
+
+        val legacy405 = AgyApiClient.classifyRoundtableHttpError(
+            httpCode = 405,
+            contentType = "text/plain",
+            body = "Method Not Allowed",
+            legacyUnsupportedMessage = "旧版不支持"
+        )
+        assertTrue(legacy405.isLegacyRouteMissing)
+
+        val legacy501 = AgyApiClient.classifyRoundtableHttpError(
+            httpCode = 501,
+            contentType = "text/plain",
+            body = "Not Implemented",
+            legacyUnsupportedMessage = "旧版不支持"
+        )
+        assertTrue(legacy501.isLegacyRouteMissing)
+    }
+
+    @Test
+    fun mentionShortCodeBoundaryDoneConvergeGuardAndPathEncodingWork() {
+        val seats = listOf(
+            Wave3AndroidLogic.RoundtableSeat(seatId = "s1", alias = "架构师", shortCode = "7693"),
+            Wave3AndroidLogic.RoundtableSeat(seatId = "s2", alias = "测试", shortCode = "ab12")
+        )
+        // Supports @#shortCode and CJK-adjacent mention, ignores email addresses (including underscore local parts)
+        assertEquals(
+            listOf("架构师", "测试"),
+            RoundtableV2Logic.extractTargetSeatsFromInput(
+                "请@#7693 和 @#ab12 核对 user@example.com 回调",
+                seats
+            )
+        )
+        assertEquals(
+            listOf("架构师"),
+            RoundtableV2Logic.extractTargetSeatsFromInput("请@架构师 复核一下", seats)
+        )
+        assertTrue(
+            RoundtableV2Logic.extractTargetSeatsFromInput("联系 dev@7693.io 或 dev_@7693.io 即可", seats).isEmpty()
+        )
+
+        // DONE roundtable cannot converge even if summaryCard is absent
+        val doneNoCard = Wave3AndroidLogic.RoundtableRecord(
+            roundtableId = "rt_done",
+            topic = "已结束",
+            status = "DONE",
+            seats = listOf(Wave3AndroidLogic.RoundtableSeat(seatId = "s1", state = RoundtableV2Logic.SEAT_REPLIED)),
+            summaryCard = null
+        )
+        assertFalse(RoundtableV2Logic.canConvergeRoundtable(doneNoCard))
+
+        // Path segment encodes spaces as %20 instead of +
+        assertEquals("seat%201%2Fbeta", AgyApiClient.encodeUrlPathSegment(" seat 1/beta "))
     }
 }

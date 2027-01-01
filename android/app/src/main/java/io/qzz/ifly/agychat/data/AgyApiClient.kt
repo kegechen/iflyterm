@@ -843,6 +843,73 @@ class AgyApiClient(
             return !("error" in keys || "ok" in keys)
         }
 
+        internal data class RoundtableHttpErrorClassification(
+            val isLegacyRouteMissing: Boolean,
+            val errorCode: String,
+            val readableMessage: String,
+            val hasServerMessage: Boolean = false
+        )
+
+        /**
+         * Encodes a URL path segment per RFC 3986 (spaces encoded as `%20`, never `+`).
+         */
+        internal fun encodeUrlPathSegment(raw: String): String =
+            URLEncoder.encode(raw.trim(), "UTF-8").replace("+", "%20")
+
+        /**
+         * Distinguishes structured Roundtable business 404 errors (`not_found`, `seat_not_found`,
+         * or JSON `error` payloads) from legacy PC servers that lack the v2 endpoint (`404 page not found`,
+         * HTML/plain-text 404, or HTTP 405/501 without business error code).
+         */
+        internal fun classifyRoundtableHttpError(
+            httpCode: Int,
+            contentType: String?,
+            body: String,
+            legacyUnsupportedMessage: String
+        ): RoundtableHttpErrorClassification {
+            val trimmed = body.trim()
+            val parsedMap = if (trimmed.startsWith("{")) AgyJsonParser.parseJsonObjectMapOrNull(trimmed) else null
+            val code = parsedMap?.get("code")?.toString()?.trim().orEmpty()
+            val errMsg = parsedMap?.get("error")?.toString()?.trim().orEmpty()
+            val hasBusinessPayload = code.isNotEmpty() || errMsg.isNotEmpty()
+
+            if (httpCode == 404 || httpCode == 405 || httpCode == 501) {
+                if (!hasBusinessPayload) {
+                    val ct = contentType.orEmpty().lowercase()
+                    val isPlainLegacy = httpCode == 501 ||
+                        httpCode == 405 ||
+                        trimmed.isEmpty() ||
+                        trimmed.contains("404 page not found", ignoreCase = true) ||
+                        (ct.isNotEmpty() && !ct.contains("json")) ||
+                        parsedMap == null ||
+                        !("ok" in parsedMap || "error" in parsedMap || "code" in parsedMap)
+                    if (isPlainLegacy) {
+                        return RoundtableHttpErrorClassification(
+                            isLegacyRouteMissing = true,
+                            errorCode = "",
+                            readableMessage = legacyUnsupportedMessage
+                        )
+                    }
+                }
+            }
+            val readable = when {
+                errMsg.isNotEmpty() -> errMsg
+                code == "not_found" -> "未找到圆桌会话"
+                code == "seat_not_found" -> "未找到目标席位"
+                code == "round_in_progress" -> "本轮尚有席位发言中，请稍候或先点提前总结再追问"
+                code == "already_converging" -> "正在汇总结论，请稍候再发送"
+                code == "forbidden_in_temp_web" -> "公网临时网页会话不支持触发新一轮并发派发"
+                code == "invalid_state" -> "当前圆桌状态不支持此操作"
+                else -> "HTTP $httpCode"
+            }
+            return RoundtableHttpErrorClassification(
+                isLegacyRouteMissing = false,
+                errorCode = code,
+                readableMessage = readable,
+                hasServerMessage = errMsg.isNotEmpty()
+            )
+        }
+
         /**
          * Pure-Kotlin builder for Android client environment metadata sent with `POST /api/voice/chat`
          * (zero `org.json.JSONObject` dependency so pure-JVM unit tests verify both flavors directly).
@@ -3951,7 +4018,7 @@ class AgyApiClient(
         hostTag: HostTag = hostTagProvider()
     ): io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableRecord {
         val base = requireBaseUrl()
-        val safeId = URLEncoder.encode(roundtableId.trim(), "UTF-8")
+        val safeId = encodeUrlPathSegment(roundtableId)
         val req = newReq("$base/api/collab/roundtables/$safeId", hostTag).get().build()
         client.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
@@ -4003,7 +4070,7 @@ class AgyApiClient(
         hostTag: HostTag = hostTagProvider()
     ): io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableRecord {
         val base = requireBaseUrl()
-        val safeId = URLEncoder.encode(roundtableId.trim(), "UTF-8")
+        val safeId = encodeUrlPathSegment(roundtableId)
         val req = newReq("$base/api/collab/roundtables/$safeId/next", hostTag)
             .post("{}".toRequestBody(jsonMedia))
             .build()
@@ -4022,7 +4089,7 @@ class AgyApiClient(
         hostTag: HostTag = hostTagProvider()
     ): io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableRecord {
         val base = requireBaseUrl()
-        val safeId = URLEncoder.encode(roundtableId.trim(), "UTF-8")
+        val safeId = encodeUrlPathSegment(roundtableId)
         val convergeClient = client.newBuilder()
             .readTimeout(25, TimeUnit.SECONDS)
             .callTimeout(30, TimeUnit.SECONDS)
@@ -4046,7 +4113,7 @@ class AgyApiClient(
         hostTag: HostTag = hostTagProvider()
     ): io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableRecord {
         val base = requireBaseUrl()
-        val safeId = URLEncoder.encode(roundtableId.trim(), "UTF-8")
+        val safeId = encodeUrlPathSegment(roundtableId)
         val payload = JSONObject().apply { put("send_ctrl_c", sendCtrlC) }
         val req = newReq("$base/api/collab/roundtables/$safeId/stop", hostTag)
             .post(payload.toString().toRequestBody(jsonMedia))
@@ -4074,7 +4141,7 @@ class AgyApiClient(
         hostTag: HostTag = hostTagProvider()
     ): io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableInterjectResult {
         val base = requireBaseUrl()
-        val safeId = URLEncoder.encode(roundtableId.trim(), "UTF-8")
+        val safeId = encodeUrlPathSegment(roundtableId)
         val targetArr = JSONArray()
         targetSeats.forEach { t ->
             val clean = t.trim()
@@ -4091,21 +4158,17 @@ class AgyApiClient(
             .build()
         client.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
-            if (resp.code == 404 || resp.code == 405) {
-                throw IOException("当前电脑端版本暂不支持群聊插话续轮，请升级电脑端")
+            if (!resp.isSuccessful) {
+                val cls = classifyRoundtableHttpError(
+                    httpCode = resp.code,
+                    contentType = resp.header("Content-Type"),
+                    body = raw,
+                    legacyUnsupportedMessage = "当前电脑端版本暂不支持群聊插话续轮，请升级电脑端"
+                )
+                throw IOException(cls.readableMessage)
             }
-            val obj = runCatching { JSONObject(raw) }.getOrNull()
-            if (!resp.isSuccessful || obj == null) {
-                val code = obj?.optString("code", "").orEmpty().trim()
-                val errMsg = obj?.optString("error", "").orEmpty().trim()
-                val readable = when {
-                    errMsg.isNotEmpty() -> errMsg
-                    code == "round_in_progress" -> "本轮尚有席位发言中，请稍候或先点提前总结再追问"
-                    code == "already_converging" -> "正在汇总结论，请稍候再发送"
-                    code == "forbidden_in_temp_web" -> "公网临时网页会话不支持触发新一轮并发派发"
-                    else -> "HTTP ${resp.code}"
-                }
-                throw IOException(readable)
+            if (raw.trim().isEmpty()) {
+                throw IOException("HTTP ${resp.code}")
             }
             return AgyJsonParser.parseRoundtableInterjectResultFromJson(raw)
         }
@@ -4116,7 +4179,8 @@ class AgyApiClient(
      * - When [allowDirectRetry] is true and `seat.seatId` is present, calls the dedicated
      *   `POST /api/collab/roundtables/{id}/seats/{seat_id}/retry` endpoint (in-place `-T1` retry
      *   without consuming `interject_count` or the 6-round cap), falling back to targeted
-     *   `/interject` only when an older server returns HTTP 404/405.
+     *   `/interject` ONLY when an older server truly lacks the route (non-business HTTP 404/405/501).
+     *   Structured business 404s (`not_found` / `seat_not_found`) are surfaced directly without fallback.
      * - When [allowDirectRetry] is false (e.g. `DONE` roundtable follow-up), sends a targeted
      *   `/interject` directly.
      */
@@ -4127,11 +4191,11 @@ class AgyApiClient(
         allowDirectRetry: Boolean = true,
         hostTag: HostTag = hostTagProvider()
     ): io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableInterjectResult {
-        val safeId = URLEncoder.encode(roundtableId.trim(), "UTF-8")
+        val safeId = encodeUrlPathSegment(roundtableId)
         val rawSeatId = seat.seatId.trim()
         if (allowDirectRetry && rawSeatId.isNotEmpty()) {
             val base = requireBaseUrl()
-            val safeSeatId = URLEncoder.encode(rawSeatId, "UTF-8")
+            val safeSeatId = encodeUrlPathSegment(rawSeatId)
             val retryClient = client.newBuilder()
                 .readTimeout(25, TimeUnit.SECONDS)
                 .callTimeout(30, TimeUnit.SECONDS)
@@ -4147,19 +4211,23 @@ class AgyApiClient(
                         roundtable = AgyJsonParser.parseRoundtableRecordFromJson(raw)
                     )
                 }
-                if (resp.code != 404 && resp.code != 405) {
-                    val obj = runCatching { JSONObject(raw) }.getOrNull()
-                    val code = obj?.optString("code", "").orEmpty().trim()
-                    val errMsg = obj?.optString("error", "").orEmpty().trim()
-                    val readable = when {
-                        errMsg.isNotEmpty() -> errMsg
-                        code == "forbidden_in_temp_web" -> "公网临时网页会话不支持单席重试派发"
-                        code == "invalid_state" -> "当前圆桌状态不支持原地重试，请在下方追问"
-                        else -> "HTTP ${resp.code}"
+                val cls = classifyRoundtableHttpError(
+                    httpCode = resp.code,
+                    contentType = resp.header("Content-Type"),
+                    body = raw,
+                    legacyUnsupportedMessage = "当前电脑端版本暂不支持单席原地重试"
+                )
+                if (!cls.isLegacyRouteMissing) {
+                    val msg = if (cls.errorCode == "forbidden_in_temp_web" && !cls.hasServerMessage) {
+                        "公网临时网页会话不支持单席重试派发"
+                    } else if (cls.errorCode == "invalid_state" && !cls.hasServerMessage) {
+                        "当前圆桌状态不支持原地重试，请在下方追问"
+                    } else {
+                        cls.readableMessage
                     }
-                    throw IOException(readable)
+                    throw IOException(msg)
                 }
-                // HTTP 404/405: legacy server lacks `/seats/{seat_id}/retry`, fall back to targeted `/interject`.
+                // True legacy route missing (non-business 404/405/501): fall back to targeted `/interject`.
             }
         }
         val target = seat.alias.trim().trimStart('@').ifEmpty { rawSeatId }
