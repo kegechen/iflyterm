@@ -532,4 +532,61 @@ object VoiceWave2Logic {
         }
         return false
     }
+
+    /**
+     * Plan A+ (UI spec REQ-085a-02): hide the low-frequency voice call button whenever the
+     * composer has any non-blank draft text so the single-row toolbar immediately reclaims ~42dp
+     * from the very first character (zero 9<->10 char flicker) and restores it once cleared/sent.
+     */
+    fun shouldShowVoiceCallButtonInComposer(
+        isVoiceBeta: Boolean,
+        isMainSession: Boolean,
+        boundPid: Long,
+        hasInstalledPack: Boolean,
+        draftText: String
+    ): Boolean {
+        return isVoiceBeta && isMainSession && boundPid > 0L && hasInstalledPack && draftText.isBlank()
+    }
+
+    /**
+     * Plan A+ compact fallback for extreme narrow screens / large font scales (e.g. 360dp @ 1.3x):
+     * switches the polish pill label from "整理需求" to compact "整理" (while keeping full
+     * contentDescription "AI 一键整理需求") whenever the full pill would exceed the available
+     * single-row HorizontalScrollView width. Uses hysteresisPx to avoid boundary oscillation.
+     */
+    fun shouldUseCompactPolishLabel(
+        availableWidthPx: Int,
+        siblingToolsWidthPx: Int,
+        fullLabelWidthPx: Int,
+        polishMarginStartPx: Int,
+        currentlyCompact: Boolean,
+        hysteresisPx: Int = 0
+    ): Boolean {
+        if (availableWidthPx <= 0 || fullLabelWidthPx <= 0) {
+            return currentlyCompact
+        }
+        val neededPx = siblingToolsWidthPx.coerceAtLeast(0) +
+            polishMarginStartPx.coerceAtLeast(0) +
+            fullLabelWidthPx
+        return if (currentlyCompact) {
+            neededPx + hysteresisPx.coerceAtLeast(0) > availableWidthPx
+        } else {
+            neededPx > availableWidthPx
+        }
+    }
+
+    /**
+     * Returns true when an active draft-undo banner should auto-dismiss because the composer
+     * has been cleared (e.g. after sending or manually deleting all draft text) outside dictation.
+     */
+    fun shouldClearDraftUndoOnTextChange(
+        isDictating: Boolean,
+        currentText: String,
+        hasLocalUndo: Boolean,
+        hasServerUndoOrVisible: Boolean
+    ): Boolean {
+        if (isDictating) return false
+        if (currentText.isNotBlank()) return false
+        return hasLocalUndo || hasServerUndoOrVisible
+    }
 }

@@ -759,7 +759,8 @@ class ChatActivity : AppCompatActivity() {
         binding.btnVoiceCall.setOnClickListener { openDirectVoiceCall() }
         setupInlineVoiceCallDock()
         setupComposerVoiceController()
-        updateVoiceCallButtonVisibility()
+        refreshVoiceCallEnvironment()
+        updateVoiceCallButtonVisibility(refreshGlobalBanner = true)
         binding.btnAuthPromptAction.setOnClickListener {
             currentAuthPrompt?.let { prompt ->
                 if (prompt.kind == "tui_confirm") {
@@ -4220,7 +4221,8 @@ class ChatActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         ThemeHelper.applyScreenSecurity(this)
-        updateVoiceCallButtonVisibility()
+        refreshVoiceCallEnvironment()
+        updateVoiceCallButtonVisibility(refreshGlobalBanner = true)
         if (::adapter.isInitialized && adapter.hasAnyBoundFileCards()) {
             scope.launch {
                 val changed = runCatching { ApkInspector.refreshCachedStates(this@ChatActivity) }
@@ -4599,17 +4601,40 @@ class ChatActivity : AppCompatActivity() {
         }
     }
 
-    private fun updateVoiceCallButtonVisibility() {
-        val visible = BuildConfig.IS_VOICE_BETA &&
-            activeSessionKind == "main" &&
-            boundPid > 0L &&
-            io.qzz.ifly.agychat.voice.VoiceModelPluginStore.hasAnyInstalledPack(this)
-        binding.btnVoiceCall.visibility = if (visible) View.VISIBLE else View.GONE
-        if (visible) {
-            val name = io.qzz.ifly.agychat.voice.VoiceModelPluginStore.getAssistantName(this)
-            binding.btnVoiceCall.contentDescription = "呼叫 $name"
+    private var cachedHasVoicePack: Boolean = false
+    private var cachedVoiceAssistantName: String = "语音助手"
+
+    private fun refreshVoiceCallEnvironment() {
+        if (!BuildConfig.IS_VOICE_BETA) {
+            cachedHasVoicePack = false
+            return
         }
-        if (BuildConfig.IS_VOICE_BETA) {
+        cachedHasVoicePack = io.qzz.ifly.agychat.voice.VoiceModelPluginStore.hasAnyInstalledPack(this)
+        cachedVoiceAssistantName = io.qzz.ifly.agychat.voice.VoiceModelPluginStore.getAssistantName(this)
+    }
+
+    private fun updateVoiceCallButtonVisibility(refreshGlobalBanner: Boolean = false) {
+        val draft = if (::binding.isInitialized) binding.etMessage.text?.toString().orEmpty() else ""
+        val visible = io.qzz.ifly.agychat.voice.VoiceWave2Logic.shouldShowVoiceCallButtonInComposer(
+            isVoiceBeta = BuildConfig.IS_VOICE_BETA,
+            isMainSession = activeSessionKind == "main",
+            boundPid = boundPid,
+            hasInstalledPack = cachedHasVoicePack,
+            draftText = draft
+        )
+        val nextVis = if (visible) View.VISIBLE else View.GONE
+        val changed = binding.btnVoiceCall.visibility != nextVis
+        binding.btnVoiceCall.visibility = nextVis
+        if (visible) {
+            val expectedDesc = "呼叫 $cachedVoiceAssistantName"
+            if (binding.btnVoiceCall.contentDescription != expectedDesc) {
+                binding.btnVoiceCall.contentDescription = expectedDesc
+            }
+        }
+        if (changed) {
+            composerVoiceController?.onToolbarLayoutMayHaveChanged()
+        }
+        if (refreshGlobalBanner && BuildConfig.IS_VOICE_BETA) {
             io.qzz.ifly.agychat.voice.GlobalVoiceCallBanner.refreshFor(this)
         }
     }
@@ -4853,6 +4878,8 @@ class ChatActivity : AppCompatActivity() {
             activity = this,
             scope = scope,
             etMessage = binding.etMessage,
+            hsvComposerTools = binding.hsvComposerTools,
+            llComposerTools = binding.llComposerTools,
             btnVoiceDictate = binding.btnVoiceDictate,
             btnPolishDraft = binding.btnPolishDraft,
             barDictation = binding.barVoiceDictation,
@@ -6467,6 +6494,7 @@ class ChatActivity : AppCompatActivity() {
             return
         }
         returnedFromTerminal = true
+        composerVoiceController?.dismissDraftUndo()
         val targetPid = if (rootBoundPid > 0L) rootBoundPid else boundPid
         val targetTitle = rootTitle.ifBlank { binding.tvChatTitle.text?.toString().orEmpty() }
         startActivity(
@@ -6779,7 +6807,7 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun updateModeBars() {
-        updateVoiceCallButtonVisibility()
+        updateVoiceCallButtonVisibility(refreshGlobalBanner = true)
         if (::selectionController.isInitialized) {
             selectionController.refreshCanQuote()
         }
@@ -7515,9 +7543,17 @@ class ChatActivity : AppCompatActivity() {
         binding.etMessage.isEnabled = !isSending
         renderPendingImagesPanel()
 
+        // Plan A+ (REQ-085a-02): hide low-frequency voice call icon whenever draft text is non-blank.
+        updateVoiceCallButtonVisibility()
+
         // Show direct Alt+M steer button right next to Send when main session is busy and user has text or images (blocked while dictating).
-        binding.btnSteerSend.visibility =
+        val nextSteerVis =
             if (isMainRunning && hasPayload && boundPid > 0L && !isSending && !isImportingImages && !isDictating) View.VISIBLE else View.GONE
+        val steerChanged = binding.btnSteerSend.visibility != nextSteerVis
+        binding.btnSteerSend.visibility = nextSteerVis
+        if (steerChanged) {
+            composerVoiceController?.onToolbarLayoutMayHaveChanged()
+        }
         binding.etMessage.hint = when {
             isSending -> "发送中…"
             isImportingImages -> "正在读取图片…"
@@ -7773,6 +7809,7 @@ class ChatActivity : AppCompatActivity() {
             renderQuotePreview()
         }
         ChatSessionStore.saveDraft(warmSession, "", immediateSync = true)
+        composerVoiceController?.onDraftClearedOrSent()
         updateActionButton()
     }
 

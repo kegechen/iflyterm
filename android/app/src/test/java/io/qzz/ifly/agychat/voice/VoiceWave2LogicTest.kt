@@ -303,4 +303,178 @@ class VoiceWave2LogicTest {
         val allOov = VoiceWave2Logic.evaluateSherpaHotwordsSafety("cjkchar", false, tokens, "iFlyTerm :1.5\n未知词 :2.0\n")
         assertFalse(allOov.enableBeamSearch)
     }
+
+    @Test
+    fun planAPlusComposerToolbar_hidesVoiceCallOnDraftAndCompactsPolishOnlyWhenNeeded() {
+        // 1. Voice call icon shows when draft is empty, hides from the very first non-blank char, restores when cleared.
+        assertTrue(
+            VoiceWave2Logic.shouldShowVoiceCallButtonInComposer(
+                isVoiceBeta = true,
+                isMainSession = true,
+                boundPid = 1234L,
+                hasInstalledPack = true,
+                draftText = ""
+            )
+        )
+        assertTrue(
+            VoiceWave2Logic.shouldShowVoiceCallButtonInComposer(
+                isVoiceBeta = true,
+                isMainSession = true,
+                boundPid = 1234L,
+                hasInstalledPack = true,
+                draftText = "   "
+            )
+        )
+        assertFalse(
+            VoiceWave2Logic.shouldShowVoiceCallButtonInComposer(
+                isVoiceBeta = true,
+                isMainSession = true,
+                boundPid = 1234L,
+                hasInstalledPack = true,
+                draftText = "a"
+            )
+        )
+        // Guard clauses: non-beta, non-main session, unbound pid, or missing pack all hide the voice call icon.
+        assertFalse(
+            VoiceWave2Logic.shouldShowVoiceCallButtonInComposer(
+                isVoiceBeta = false,
+                isMainSession = true,
+                boundPid = 1234L,
+                hasInstalledPack = true,
+                draftText = ""
+            )
+        )
+        assertFalse(
+            VoiceWave2Logic.shouldShowVoiceCallButtonInComposer(
+                isVoiceBeta = true,
+                isMainSession = false,
+                boundPid = 1234L,
+                hasInstalledPack = true,
+                draftText = ""
+            )
+        )
+        assertFalse(
+            VoiceWave2Logic.shouldShowVoiceCallButtonInComposer(
+                isVoiceBeta = true,
+                isMainSession = true,
+                boundPid = 0L,
+                hasInstalledPack = true,
+                draftText = ""
+            )
+        )
+        assertFalse(
+            VoiceWave2Logic.shouldShowVoiceCallButtonInComposer(
+                isVoiceBeta = true,
+                isMainSession = true,
+                boundPid = 1234L,
+                hasInstalledPack = false,
+                draftText = ""
+            )
+        )
+
+        // 2. 360dp @ 1.0x (density=3 -> 1dp=3px) with voice call hidden & steer visible:
+        //    available = 624px (208dp), siblings = 324px (108dp), margin = 12px (4dp), full "整理需求" = 258px (86dp) -> needed = 594px <= 624px -> stays full "整理需求"!
+        assertFalse(
+            VoiceWave2Logic.shouldUseCompactPolishLabel(
+                availableWidthPx = 624,
+                siblingToolsWidthPx = 324,
+                fullLabelWidthPx = 258,
+                polishMarginStartPx = 12,
+                currentlyCompact = false,
+                hysteresisPx = 36
+            )
+        )
+
+        // 3. 360dp @ 1.3x large font: full "整理需求" grows to 318px (106dp) -> needed = 654px > 624px -> switches to 2-char compact "整理"!
+        assertTrue(
+            VoiceWave2Logic.shouldUseCompactPolishLabel(
+                availableWidthPx = 624,
+                siblingToolsWidthPx = 324,
+                fullLabelWidthPx = 318,
+                polishMarginStartPx = 12,
+                currentlyCompact = false,
+                hysteresisPx = 36
+            )
+        )
+
+        // 4. Hysteresis prevents oscillation near boundary: once compact, 670px (< 654+36=690px) stays compact; 700px restores full "整理需求".
+        assertTrue(
+            VoiceWave2Logic.shouldUseCompactPolishLabel(
+                availableWidthPx = 670,
+                siblingToolsWidthPx = 324,
+                fullLabelWidthPx = 318,
+                polishMarginStartPx = 12,
+                currentlyCompact = true,
+                hysteresisPx = 36
+            )
+        )
+        assertFalse(
+            VoiceWave2Logic.shouldUseCompactPolishLabel(
+                availableWidthPx = 700,
+                siblingToolsWidthPx = 324,
+                fullLabelWidthPx = 318,
+                polishMarginStartPx = 12,
+                currentlyCompact = true,
+                hysteresisPx = 36
+            )
+        )
+
+        // 5. Unmeasured container (availableWidthPx <= 0) keeps current state unchanged.
+        assertFalse(
+            VoiceWave2Logic.shouldUseCompactPolishLabel(
+                availableWidthPx = 0,
+                siblingToolsWidthPx = 324,
+                fullLabelWidthPx = 318,
+                polishMarginStartPx = 12,
+                currentlyCompact = false
+            )
+        )
+    }
+
+    @Test
+    fun draftUndoAutoDismiss_clearsWhenComposerBecomesBlankOutsideDictation() {
+        assertTrue(
+            VoiceWave2Logic.shouldClearDraftUndoOnTextChange(
+                isDictating = false,
+                currentText = "",
+                hasLocalUndo = true,
+                hasServerUndoOrVisible = false
+            )
+        )
+        assertTrue(
+            VoiceWave2Logic.shouldClearDraftUndoOnTextChange(
+                isDictating = false,
+                currentText = "   \n ",
+                hasLocalUndo = false,
+                hasServerUndoOrVisible = true
+            )
+        )
+        // Non-empty draft keeps undo banner available
+        assertFalse(
+            VoiceWave2Logic.shouldClearDraftUndoOnTextChange(
+                isDictating = false,
+                currentText = "已整理后的需求内容",
+                hasLocalUndo = true,
+                hasServerUndoOrVisible = true
+            )
+        )
+        // Active dictation does not prematurely clear banner
+        assertFalse(
+            VoiceWave2Logic.shouldClearDraftUndoOnTextChange(
+                isDictating = true,
+                currentText = "",
+                hasLocalUndo = true,
+                hasServerUndoOrVisible = true
+            )
+        )
+        // No undo state present -> returns false even when blank
+        assertFalse(
+            VoiceWave2Logic.shouldClearDraftUndoOnTextChange(
+                isDictating = false,
+                currentText = "",
+                hasLocalUndo = false,
+                hasServerUndoOrVisible = false
+            )
+        )
+    }
 }

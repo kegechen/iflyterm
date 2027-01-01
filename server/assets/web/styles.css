@@ -11646,11 +11646,10 @@ span.alias-pill:active { transform: none; }
     padding: 6px 12px;
   }
   .composer-left {
-    overflow-x: auto;
-    scrollbar-width: none;
-    flex-wrap: nowrap;
+    overflow-x: visible;
+    flex-wrap: wrap;
+    row-gap: 4px;
   }
-  .composer-left::-webkit-scrollbar { display: none; }
   .composer-left .tool-icon-btn {
     flex-shrink: 0;
   }
@@ -11676,6 +11675,10 @@ span.alias-pill:active { transform: none; }
   .voice-polish-foot {
     flex-shrink: 0;
   }
+}
+@media (max-width: 420px) {
+  .voice-polish-chip { padding: 0 8px; }
+  .steer-btn { padding: 4px 8px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .cmd-live-dot,

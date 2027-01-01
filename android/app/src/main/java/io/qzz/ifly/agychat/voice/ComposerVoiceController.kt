@@ -24,6 +24,7 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.ImageButton
@@ -39,6 +40,7 @@ import io.qzz.ifly.agychat.MaxHeightScrollView
 import io.qzz.ifly.agychat.R
 import io.qzz.ifly.agychat.ThemeHelper
 import io.qzz.ifly.agychat.UiFormatHelper
+import io.qzz.ifly.agychat.data.DiagLogStore
 import io.qzz.ifly.agychat.data.DraftUndoFetchResult
 import io.qzz.ifly.agychat.data.VoicePolishFetchResult
 import kotlinx.coroutines.CancellationException
@@ -62,6 +64,8 @@ class ComposerVoiceController(
     private val activity: Activity,
     private val scope: CoroutineScope,
     private val etMessage: EditText,
+    private val hsvComposerTools: HorizontalScrollView,
+    private val llComposerTools: LinearLayout,
     private val btnVoiceDictate: ImageButton,
     private val btnPolishDraft: TextView,
     private val barDictation: LinearLayout,
@@ -92,6 +96,35 @@ class ComposerVoiceController(
     private var polishPulseActive: Boolean = false
     private var polishPulseAnimator: ValueAnimator? = null
     private var polishPulseEndRunnable: Runnable? = null
+    private var polishPillBgDrawable: GradientDrawable? = null
+    private var polishPillStyledNight: Boolean? = null
+    private var polishCompactLabel: Boolean = false
+    private var lastLoggedPolishLayoutSig: String? = null
+    private var reconcileLabelPending: Boolean = false
+    private var reconcilePreDrawRegistered: Boolean = false
+    private val reconcileLabelRunnable = Runnable {
+        reconcileLabelPending = false
+        reconcilePolishLabelNow()
+    }
+    private val reconcilePreDrawListener = object : ViewTreeObserver.OnPreDrawListener {
+        override fun onPreDraw(): Boolean {
+            unregisterReconcilePreDrawListener()
+            reconcileLabelPending = false
+            hsvComposerTools.removeCallbacks(reconcileLabelRunnable)
+            reconcilePolishLabelNow()
+            return true
+        }
+    }
+    private val toolbarLayoutChangeListener = View.OnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
+        if ((right - left) != (oldRight - oldLeft)) {
+            if (btnPolishDraft.visibility == View.VISIBLE) {
+                scheduleReconcilePolishLabel()
+            } else {
+                // Toolbar width changed while polish pill is hidden; reconcile cleanly on next show.
+                reconcileLabelPending = false
+            }
+        }
+    }
 
     // Dictation insertion tracking (inserts at cursor without clobbering existing draft)
     private var preDictationPrefix: String = ""
@@ -147,6 +180,8 @@ class ComposerVoiceController(
         buildDraftUndoBarUi()
         styleToolbarControls()
         bindInteractions()
+        hsvComposerTools.addOnLayoutChangeListener(toolbarLayoutChangeListener)
+        (hsvComposerTools.parent as? View)?.addOnLayoutChangeListener(toolbarLayoutChangeListener)
     }
 
     fun isDictating(): Boolean = engine.isRunning()
@@ -187,6 +222,15 @@ class ComposerVoiceController(
         showPermissionDeniedInlineBar()
     }
 
+    private fun dismissDraftUndoState() {
+        undoJob?.cancel()
+        undoJob = null
+        localUndoPreviousText = null
+        serverUndoAvailable = false
+        btnUndoAction.isEnabled = true
+        barDraftUndo.visibility = View.GONE
+    }
+
     fun onComposerTextChanged(text: String) {
         if (!engine.isRunning()) {
             val trimmedLen = text.trim().let { it.codePointCount(0, it.length) }
@@ -194,8 +238,39 @@ class ComposerVoiceController(
                 justDictatedChars = 0
                 stopPolishGuidePulse()
             }
+            if (VoiceWave2Logic.shouldClearDraftUndoOnTextChange(
+                    isDictating = false,
+                    currentText = text,
+                    hasLocalUndo = localUndoPreviousText != null,
+                    hasServerUndoOrVisible = serverUndoAvailable || barDraftUndo.visibility == View.VISIBLE
+                )
+            ) {
+                dismissDraftUndoState()
+            }
             updateVisibility()
         }
+    }
+
+    fun onDraftClearedOrSent() {
+        polishPulseEndRunnable?.let { mainHandler.removeCallbacks(it) }
+        polishPulseEndRunnable = null
+        stopPolishGuidePulse()
+        justDictatedChars = 0
+        dismissDraftUndoState()
+        if (!isPolishing) {
+            barPolishPreview.visibility = View.GONE
+        }
+        updateVisibility()
+    }
+
+    fun onToolbarLayoutMayHaveChanged() {
+        if (btnPolishDraft.visibility == View.VISIBLE) {
+            scheduleReconcilePolishLabel()
+        }
+    }
+
+    fun dismissDraftUndo() {
+        dismissDraftUndoState()
     }
 
     fun onServerDraftUpdated(undoAvailable: Boolean) {
@@ -226,6 +301,7 @@ class ComposerVoiceController(
         justDictatedChars = 0
         localUndoPreviousText = null
         serverUndoAvailable = false
+        lastLoggedPolishLayoutSig = null
         btnVoiceDictate.imageTintList = ColorStateList.valueOf(ContextCompat.getColor(activity, R.color.icon_secondary))
         btnUndoAction.isEnabled = true
         barDictation.visibility = View.GONE
@@ -254,6 +330,11 @@ class ComposerVoiceController(
         polishCooldownEndRunnable = null
         pttPressRunnable?.let { mainHandler.removeCallbacks(it) }
         pttPressRunnable = null
+        reconcileLabelPending = false
+        unregisterReconcilePreDrawListener()
+        hsvComposerTools.removeCallbacks(reconcileLabelRunnable)
+        hsvComposerTools.removeOnLayoutChangeListener(toolbarLayoutChangeListener)
+        (hsvComposerTools.parent as? View)?.removeOnLayoutChangeListener(toolbarLayoutChangeListener)
         stopPolishGuidePulse()
         statusFetchJob?.cancel()
         polishJob?.cancel()
@@ -271,16 +352,105 @@ class ComposerVoiceController(
             text = curText,
             justFinishedDictationChars = justDictatedChars
         )
-        btnPolishDraft.visibility = if (showPolish || isPolishing) View.VISIBLE else View.GONE
+        val wantPolishVisible = showPolish || isPolishing
+        btnPolishDraft.visibility = if (wantPolishVisible) View.VISIBLE else View.GONE
         val tooLong = VoiceWave2Logic.isPolishInputTooLong(curText)
         val now = SystemClock.elapsedRealtime()
         val cooling = now < polishCooldownUntilMs
         btnPolishDraft.isEnabled = !isPolishing && !tooLong && !cooling && !engine.isRunning()
         btnPolishDraft.alpha = if (btnPolishDraft.isEnabled) 1f else 0.55f
+        btnPolishDraft.contentDescription = "AI 一键整理需求"
         btnPolishDraft.text = when {
             isPolishing -> "整理中…"
             tooLong -> "超2000字"
+            polishCompactLabel -> "整理"
             else -> "整理需求"
+        }
+        if (wantPolishVisible) {
+            if (hsvComposerTools.width > 0 && !hsvComposerTools.isLayoutRequested) {
+                reconcilePolishLabelNow()
+            }
+            scheduleReconcilePolishLabel()
+        }
+    }
+
+    private fun unregisterReconcilePreDrawListener() {
+        if (!reconcilePreDrawRegistered) return
+        reconcilePreDrawRegistered = false
+        val vto = hsvComposerTools.viewTreeObserver
+        if (vto.isAlive) {
+            vto.removeOnPreDrawListener(reconcilePreDrawListener)
+        }
+    }
+
+    private fun scheduleReconcilePolishLabel() {
+        if (activity.isFinishing || activity.isDestroyed) return
+        val vto = hsvComposerTools.viewTreeObserver
+        if (vto.isAlive && !reconcilePreDrawRegistered) {
+            reconcilePreDrawRegistered = true
+            vto.addOnPreDrawListener(reconcilePreDrawListener)
+        }
+        if (reconcileLabelPending) return
+        reconcileLabelPending = true
+        hsvComposerTools.post(reconcileLabelRunnable)
+    }
+
+    private fun reconcilePolishLabelNow() {
+        if (activity.isFinishing || activity.isDestroyed) return
+        if (btnPolishDraft.visibility != View.VISIBLE || isPolishing) return
+        val curText = etMessage.text?.toString().orEmpty()
+        if (VoiceWave2Logic.isPolishInputTooLong(curText)) return
+        val availableW = hsvComposerTools.width - hsvComposerTools.paddingStart - hsvComposerTools.paddingEnd
+        if (availableW <= 0) return
+
+        var siblingsW = llComposerTools.paddingStart + llComposerTools.paddingEnd
+        for (i in 0 until llComposerTools.childCount) {
+            val child = llComposerTools.getChildAt(i)
+            if (child === btnPolishDraft || child.visibility == View.GONE) continue
+            val lp = child.layoutParams as? ViewGroup.MarginLayoutParams
+            val cw = if (child.width > 0) {
+                child.width
+            } else {
+                child.measure(
+                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+                )
+                child.measuredWidth
+            }
+            siblingsW += cw + (lp?.marginStart ?: 0) + (lp?.marginEnd ?: 0)
+        }
+
+        // Measure the full "整理需求" pill width accurately (icon + compoundDrawablePadding + padding + text).
+        val iconW = btnPolishDraft.compoundDrawablesRelative[0]?.bounds?.width() ?: (13 * dp).toInt()
+        val fullTextW = kotlin.math.ceil(btnPolishDraft.paint.measureText("整理需求").toDouble()).toInt()
+        val fullPillW = btnPolishDraft.paddingStart + btnPolishDraft.paddingEnd +
+            iconW + btnPolishDraft.compoundDrawablePadding + fullTextW
+        val inlineMarginStart = (btnPolishDraft.layoutParams as? ViewGroup.MarginLayoutParams)?.marginStart ?: (4 * dp).toInt()
+        val hysteresis = (12 * dp).toInt()
+
+        val wantCompact = VoiceWave2Logic.shouldUseCompactPolishLabel(
+            availableWidthPx = availableW,
+            siblingToolsWidthPx = siblingsW,
+            fullLabelWidthPx = fullPillW,
+            polishMarginStartPx = inlineMarginStart,
+            currentlyCompact = polishCompactLabel,
+            hysteresisPx = hysteresis
+        )
+        if (wantCompact != polishCompactLabel) {
+            polishCompactLabel = wantCompact
+            btnPolishDraft.text = if (wantCompact) "整理" else "整理需求"
+        }
+        val mode = if (wantCompact) "compact" else "full"
+        val layoutSig = "$mode:$availableW:$siblingsW:$fullPillW"
+        if (layoutSig != lastLoggedPolishLayoutSig) {
+            lastLoggedPolishLayoutSig = layoutSig
+            DiagLogStore.log(
+                "ComposerVoice",
+                "polish_label=$mode hsvW=$availableW siblingsW=$siblingsW fullW=$fullPillW screenDp=${activity.resources.configuration.screenWidthDp} fontScale=${activity.resources.configuration.fontScale}"
+            )
+        }
+        if (hsvComposerTools.scrollX != 0) {
+            hsvComposerTools.scrollTo(0, 0)
         }
     }
 
@@ -323,11 +493,35 @@ class ComposerVoiceController(
             val alphaInt = (pulseAlpha.coerceIn(0.45f, 1f) * 255f).toInt()
             Color.argb(alphaInt, Color.red(baseBorder), Color.green(baseBorder), Color.blue(baseBorder))
         } else baseBorder
-        val strokeDp = if (highlighted) 2f else 1f
+        val strokePx = ((if (highlighted) 2f else 1f) * dp).toInt().coerceAtLeast(1)
+
+        val existingBg = polishPillBgDrawable
+        if (existingBg != null && polishPillStyledNight == night) {
+            // Mutate GradientDrawable in-place during 60fps pulse animation without calling setBackground/requestLayout.
+            existingBg.setColor(bg)
+            existingBg.setStroke(strokePx, border)
+            existingBg.invalidateSelf()
+            return
+        }
+
         val ripple = ContextCompat.getColor(activity, R.color.fed_ripple_blue)
         val insetV = (4 * dp).toInt()
+        val rPx = 999f * dp
+        val content = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = rPx
+            setColor(bg)
+            setStroke(strokePx, border)
+        }
+        val mask = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = rPx
+            setColor(Color.WHITE)
+        }
+        polishPillBgDrawable = content
+        polishPillStyledNight = night
         btnPolishDraft.minHeight = (44 * dp).toInt()
-        btnPolishDraft.background = InsetDrawable(createOpaqueRipple(bg, border, strokeDp, 999f, ripple), 0, insetV, 0, insetV)
+        btnPolishDraft.background = InsetDrawable(RippleDrawable(ColorStateList.valueOf(ripple), content, mask), 0, insetV, 0, insetV)
         btnPolishDraft.setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
         btnPolishDraft.setTextColor(fg)
         UiFormatHelper.applyTintedChipStartIcon(btnPolishDraft, R.drawable.ic_voice_polish, fg, sizeDp = 13f, gapDp = 4f)
@@ -441,8 +635,9 @@ class ComposerVoiceController(
 
     private fun startDictationNow(ptt: Boolean) {
         if (engine.isRunning()) return
-        // Mutual exclusion with polish preview
+        // Mutual exclusion with polish preview and stale draft-undo banner
         barPolishPreview.visibility = View.GONE
+        dismissDraftUndoState()
         val cur = etMessage.text?.toString().orEmpty()
         val selStart = etMessage.selectionStart.coerceIn(0, cur.length)
         val selEnd = etMessage.selectionEnd.coerceIn(selStart, cur.length)
@@ -680,6 +875,7 @@ class ComposerVoiceController(
     private fun startPolishRequest(rawText: String, style: String, currentDraft: String) {
         if (isPolishing) return
         stopPolishGuidePulse()
+        dismissDraftUndoState()
         justDictatedChars = 0
         polishJob?.cancel()
         isPolishing = true
@@ -840,7 +1036,7 @@ class ComposerVoiceController(
         btnPolishSend.setOnClickListener {
             val toSend = currentPolishText
             barPolishPreview.visibility = View.GONE
-            barDraftUndo.visibility = View.GONE
+            dismissDraftUndoState()
             onDirectSendText(toSend)
         }
         btnPolishRetry.visibility = View.GONE
@@ -1281,9 +1477,7 @@ class ComposerVoiceController(
             isClickable = true
             isFocusable = true
             setOnClickListener {
-                localUndoPreviousText = null
-                serverUndoAvailable = false
-                barDraftUndo.visibility = View.GONE
+                dismissDraftUndoState()
             }
         }
         barDraftUndo.addView(tvUndoHint, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))

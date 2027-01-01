@@ -999,7 +999,7 @@ function openPureTerminal(pid, tabHint = null) {
   if (numPid <= 0) return;
   stashActiveChatSnapshot();
   exitRoundtableView({ skipRender: true });
-  cleanupVoiceTransientOnSessionChange({ clearUndo: false });
+  cleanupVoiceTransientOnSessionChange({ clearUndo: true });
   openSessionSeq++;
   closeBtwDrawer();
   cancelPendingDraftSync();
@@ -3855,6 +3855,12 @@ function clearDraftLocallyAndRemote(sentRawText = '') {
   lastClearedDraftNorm = normalizePromptText(sentRawText);
   lastClearedDraftAt = Date.now();
   clearCachedSessionDraft(cid, pid, 0);
+  if (typeof dismissVoiceUndoState === 'function') {
+    dismissVoiceUndoState();
+  }
+  if (typeof clearPolishPostDictatePulse === 'function') {
+    clearPolishPostDictatePulse();
+  }
   updateComposerButtons();
 
   if (pid <= 0 && !cid) {
@@ -4144,7 +4150,11 @@ const chatSocket = new ChatSocket({
 
     if (res.cleared || res.convSwitched) {
       clearAllPendingWsSends();
-      cleanupVoiceTransientOnSessionChange({ clearUndo: res.cleared });
+      const prevVoiceKey = prevCid ? ('cid:' + prevCid) : (prevPid > 0 ? ('pid:' + prevPid) : '');
+      if (prevVoiceKey) {
+        dismissVoiceUndoState(prevVoiceKey);
+      }
+      cleanupVoiceTransientOnSessionChange({ clearUndo: true });
       closeBtwDrawer();
       resetFloatingNavTransientState();
       store.ui.expandedThinkings.clear();
@@ -4298,7 +4308,7 @@ async function openConversation({
   stashActiveChatSnapshot();
   exitRoundtableView({ skipRender: true });
   const openSeq = ++openSessionSeq;
-  cleanupVoiceTransientOnSessionChange({ clearUndo: false });
+  cleanupVoiceTransientOnSessionChange({ clearUndo: true });
   closeBtwDrawer();
   stashActivePendingAttachments();
   exitPureTerminalMode();
@@ -13104,6 +13114,12 @@ btnResumeCustom.onclick = () => {
 // Composer events
 composerInput.addEventListener('input', () => {
   autoGrowComposer();
+  if (!composerInput.value.trim() && !(voiceDictationCtrl && voiceDictationCtrl.isActive())) {
+    const voiceKey = getActiveVoiceSessionKey();
+    if (voiceKey && (voiceUndoBusy || voiceUndoManager.getState(voiceKey))) {
+      dismissVoiceUndoState(voiceKey);
+    }
+  }
   updateComposerButtons();
   scheduleDraftSync();
   updateSuggestFromInput();
@@ -13936,6 +13952,17 @@ let voiceStatusState = normalizeVoiceStatus(null);
 const browserVoiceCaps = detectBrowserVoiceCapabilities(typeof window !== 'undefined' ? window : null);
 const voiceUndoManager = createVoiceUndoManager();
 let voiceUndoBusy = false;
+let voiceUndoReqSeq = 0;
+
+function dismissVoiceUndoState(explicitKey = null) {
+  voiceUndoReqSeq++;
+  voiceUndoBusy = false;
+  const key = explicitKey !== null ? explicitKey : getActiveVoiceSessionKey();
+  if (key && typeof voiceUndoManager !== 'undefined' && voiceUndoManager) {
+    voiceUndoManager.clear(key);
+  }
+  renderVoiceUndoBar();
+}
 
 const voicePolishState = {
   open: false,
@@ -14185,10 +14212,10 @@ function cleanupVoiceTransientOnSessionChange({ clearUndo = false } = {}) {
   closeVoicePolishPreview({ restoreFocus: false });
   clearPolishPostDictatePulse();
   if (clearUndo) {
-    const key = getActiveVoiceSessionKey();
-    if (key) voiceUndoManager.clear(key);
+    dismissVoiceUndoState();
+  } else {
+    renderVoiceUndoBar();
   }
-  renderVoiceUndoBar();
 }
 
 async function triggerVoicePolish(requestedStyle = 'structured', { useCurrentRaw = false } = {}) {
@@ -14211,9 +14238,13 @@ async function triggerVoicePolish(requestedStyle = 'structured', { useCurrentRaw
     return;
   }
 
-  // Mutual exclusion with active dictation
+  // Mutual exclusion with active dictation and stale draft-undo banner
   if (voiceDictationCtrl.isActive()) {
     voiceDictationCtrl.cancel();
+  }
+  const polishUndoKey = getActiveVoiceSessionKey();
+  if (polishUndoKey && (voiceUndoBusy || voiceUndoManager.getState(polishUndoKey))) {
+    dismissVoiceUndoState(polishUndoKey);
   }
   clearPolishPostDictatePulse();
   abortVoicePolishRequest();
@@ -14315,6 +14346,7 @@ async function triggerDraftUndo() {
   }
   if (st.serverAvailable) {
     const reqOpenSeq = openSessionSeq;
+    const reqUndoSeq = ++voiceUndoReqSeq;
     voiceUndoBusy = true;
     renderVoiceUndoBar();
     try {
@@ -14323,8 +14355,8 @@ async function triggerDraftUndo() {
         pid: (a && a.boundPid) || 0,
         conversationId: (a && a.conversationId) || ''
       });
+      if (reqUndoSeq !== voiceUndoReqSeq || reqOpenSeq !== openSessionSeq || getActiveVoiceSessionKey() !== key) return;
       voiceUndoManager.clearServer(key);
-      if (reqOpenSeq !== openSessionSeq || getActiveVoiceSessionKey() !== key) return;
       if (resp && typeof resp.draft_text === 'string' && composerInput) {
         suppressDraftSync = true;
         composerInput.value = resp.draft_text;
@@ -14339,14 +14371,17 @@ async function triggerDraftUndo() {
       showToast('已撤销最近一次语音草稿更新');
     } catch (err) {
       const mapped = mapVoiceApiError(err, 'undo');
+      if (reqUndoSeq !== voiceUndoReqSeq || reqOpenSeq !== openSessionSeq || getActiveVoiceSessionKey() !== key) return;
       if (mapped.code === 'no_undo_snapshot') {
         voiceUndoManager.clearServer(key);
-      } else if (reqOpenSeq === openSessionSeq && getActiveVoiceSessionKey() === key) {
+      } else {
         showToast('撤销失败：' + mapped.message);
       }
     } finally {
-      voiceUndoBusy = false;
-      renderVoiceUndoBar();
+      if (reqUndoSeq === voiceUndoReqSeq) {
+        voiceUndoBusy = false;
+        renderVoiceUndoBar();
+      }
     }
   }
 }
@@ -14368,6 +14403,10 @@ if (btnVoiceDictate) {
     const avail = computeVoiceUiAvailability(voiceStatusState, browserVoiceCaps);
     if (!avail.showDictate) return;
     if (voicePolishState.open) closeVoicePolishPreview({ restoreFocus: false });
+    const dictUndoKey = getActiveVoiceSessionKey();
+    if (dictUndoKey && (voiceUndoBusy || voiceUndoManager.getState(dictUndoKey))) {
+      dismissVoiceUndoState(dictUndoKey);
+    }
     voiceDictationCtrl.start({
       mode: avail.dictateMode,
       isPtt,
@@ -14546,9 +14585,7 @@ if (voiceUndoBar) {
     if (act === 'undo') {
       triggerDraftUndo();
     } else if (act === 'dismiss') {
-      const key = getActiveVoiceSessionKey();
-      if (key) voiceUndoManager.clear(key);
-      renderVoiceUndoBar();
+      dismissVoiceUndoState();
     }
   };
 }
@@ -15318,6 +15355,7 @@ async function openRoundtableView(roundtableId, initialRt = null) {
   const id = String(roundtableId || '').trim();
   if (!id) return;
   const seq = ++rtOpenSeq;
+  cleanupVoiceTransientOnSessionChange({ clearUndo: true });
   exitPureTerminalMode();
   closePopover();
   if (initialRt && initialRt.roundtable_id === id) {
