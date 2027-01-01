@@ -143,11 +143,11 @@ test('mapVoiceApiError covers 422, 429, 503, 504, 400 invalid_audio_format and 4
 
   const e504 = mapVoiceApiError({ status: 504, code: 'upstream_timeout' }, 'polish');
   assert.equal(e504.canRetry, true);
-  assert.ok(e504.message.includes('12s'));
+  assert.ok(e504.message.includes('超时'));
 
   const eAbort = mapVoiceApiError({ name: 'AbortError' }, 'stt');
   assert.equal(eAbort.canRetry, true);
-  assert.ok(eAbort.message.includes('15s'));
+  assert.ok(eAbort.message.includes('超时'));
 
   const eFmt = mapVoiceApiError({ status: 400, code: 'invalid_audio_format' }, 'stt');
   assert.equal(eFmt.canRetry, false);

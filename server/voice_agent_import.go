@@ -54,6 +54,12 @@ func scoreFastLightModel(rawID string) int {
 		strings.Contains(low, "reasoner") || strings.Contains(low, "deepseek-r1") {
 		score -= 60
 	}
+	if strings.Contains(low, "thinking") || strings.Contains(low, "gpt-5") {
+		score -= 45
+	}
+	if strings.Contains(low, "-pro") || strings.Contains(low, "/pro") || strings.HasSuffix(low, "pro") {
+		score -= 30
+	}
 	if strings.Contains(low, "xhigh") || strings.Contains(low, "high") {
 		score -= 15
 	}

@@ -34,7 +34,7 @@ const (
 	defaultVoiceModel   = "deepseek-chat"
 
 	voiceDialTimeout           = 10 * time.Second
-	voiceResponseHeaderTimeout = 20 * time.Second
+	voiceResponseHeaderTimeout = 30 * time.Second
 	voiceTurnTotalTimeout      = 45 * time.Second
 	voiceSSEPingInterval       = 4 * time.Second // < relay_p2p DrainIdleCutThreshold (5s)
 
@@ -1212,8 +1212,9 @@ type voiceConciergeManager struct {
 	focusSnapMu    sync.Mutex
 	focusSnapCache map[uint32]*voiceFocusSnapEntry
 
-	hotwordsCacheMu sync.Mutex
-	hotwordsCache   map[uint32]*voiceHotwordsCacheEntry
+	hotwordsCacheMu    sync.Mutex
+	hotwordsCache      map[uint32]*voiceHotwordsCacheEntry
+	hotwordsRefreshing map[uint32]bool
 
 	// Testable seams for session/transcript/queue/route lookup.
 	listTabsFn        func() []AgyTabSummary
@@ -4213,6 +4214,41 @@ func (vc *voiceConciergeManager) findTabByPIDFresh(wtPID uint32) (AgyTabSummary,
 		}
 	}
 	return AgyTabSummary{}, false
+}
+
+// findTabByPIDCachedOnly performs a strict 0ms RAM-only lookup against tabsCache (or test seam)
+// without ever blocking on listConversationsAndTabs disk/process scans. If the cache is empty
+// or stale, it triggers a background async refresh and returns whatever warm entry is available.
+func (vc *voiceConciergeManager) findTabByPIDCachedOnly(wtPID uint32) (AgyTabSummary, bool) {
+	if vc == nil || wtPID == 0 {
+		return AgyTabSummary{}, false
+	}
+	if vc.listTabsFn != nil {
+		for _, t := range vc.listTabsFn() {
+			if t.WTPID == wtPID {
+				return t, true
+			}
+		}
+		return AgyTabSummary{}, false
+	}
+	now := vc.now()
+	vc.tabsCacheMu.Lock()
+	var found AgyTabSummary
+	ok := false
+	for _, t := range vc.tabsCache {
+		if t.WTPID == wtPID {
+			found = t
+			ok = true
+			break
+		}
+	}
+	stale := vc.tabsCache == nil || now.Sub(vc.tabsCacheAt) >= voiceTabsCacheTTL
+	if (stale || !ok) && vc.mgr != nil && !vc.tabsRefreshing {
+		vc.tabsRefreshing = true
+		go vc.refreshTabsCacheAsync()
+	}
+	vc.tabsCacheMu.Unlock()
+	return found, ok
 }
 
 func (vc *voiceConciergeManager) getTranscript(convID string) (cachedTranscript, error) {

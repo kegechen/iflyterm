@@ -261,6 +261,7 @@ class AgyApiClient(
 
     private val client: OkHttpClient = OkHttpClient.Builder()
         .apply { if (localAuthInterceptor != null) addInterceptor(localAuthInterceptor) }
+        .dispatcher(okhttp3.Dispatcher().apply { maxRequestsPerHost = 12 })
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
@@ -748,10 +749,10 @@ class AgyApiClient(
             return io.qzz.ifly.agychat.HostMetricsFetchResult.Error(t.message ?: "未连接主机")
         }
         val metricsClient = client.newBuilder()
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(4, TimeUnit.SECONDS)
-            .writeTimeout(4, TimeUnit.SECONDS)
-            .callTimeout(4, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .writeTimeout(8, TimeUnit.SECONDS)
+            .callTimeout(10, TimeUnit.SECONDS)
             .build()
         val req = newReq("$base/api/host/metrics", hostTag).get().build()
         val call = metricsClient.newCall(req)
@@ -2145,8 +2146,18 @@ class AgyApiClient(
         )
     }
 
+    private val polishClient: OkHttpClient by lazy {
+        client.newBuilder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(28, TimeUnit.SECONDS)
+            .writeTimeout(12, TimeUnit.SECONDS)
+            .callTimeout(30, TimeUnit.SECONDS)
+            .build()
+    }
+
     /**
-     * `POST /api/voice/polish` — zero-tool text refinement for chat composer (12s timeout, truly cancellable).
+     * `POST /api/voice/polish` — zero-tool text refinement for chat composer (30s client ceiling
+     * with headroom above server's 24s upstream timeout, truly cancellable).
      */
     suspend fun polishDraftText(
         rawText: String,
@@ -2161,6 +2172,7 @@ class AgyApiClient(
         } catch (t: Throwable) {
             return VoicePolishFetchResult.Err(0, "disconnected", t.message ?: "未连接主机")
         }
+        val startedMs = android.os.SystemClock.elapsedRealtime()
         val payload = JSONObject().apply {
             put("raw_text", rawText)
             if (wtPid > 0L) put("wt_pid", wtPid)
@@ -2168,12 +2180,6 @@ class AgyApiClient(
             put("style", style.ifBlank { "structured" })
             if (currentDraft.isNotBlank()) put("current_draft", currentDraft)
         }
-        val polishClient = client.newBuilder()
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(12, TimeUnit.SECONDS)
-            .writeTimeout(12, TimeUnit.SECONDS)
-            .callTimeout(12, TimeUnit.SECONDS)
-            .build()
         val req = newReq("$base/api/voice/polish", hostTag)
             .post(payload.toString().toRequestBody(jsonMedia))
             .build()
@@ -2187,26 +2193,39 @@ class AgyApiClient(
                         cont.resumeWithException(e)
                         return
                     }
+                    val wallMs = android.os.SystemClock.elapsedRealtime() - startedMs
                     val isTimeout = e is java.io.InterruptedIOException
+                    val code = if (isTimeout) "client_timeout" else "network_error"
+                    DiagLogStore.log(
+                        "Voice",
+                        "polish fail code=$code wall=${wallMs}ms pid=$wtPid style=$style err=${e.javaClass.simpleName}:${e.message?.take(80)}"
+                    )
                     cont.resume(
                         VoicePolishFetchResult.Err(
-                            httpCode = if (isTimeout) 504 else 0,
-                            code = if (isTimeout) "upstream_timeout" else "network_error",
+                            httpCode = 0,
+                            code = code,
                             message = e.message?.take(120) ?: "网络连接异常"
                         )
                     )
                 }
 
                 override fun onResponse(call: Call, response: Response) {
+                    val wallMs = android.os.SystemClock.elapsedRealtime() - startedMs
                     val result = try {
                         response.use { resp ->
                             val raw = resp.body?.string().orEmpty()
                             val obj = runCatching { JSONObject(raw) }.getOrNull()
                             if (!resp.isSuccessful || obj == null || !obj.optBoolean("ok", true)) {
+                                val errCode = obj?.optString("code", "").orEmpty()
+                                val errMsg = obj?.optString("error", "").orEmpty().ifBlank { "HTTP ${resp.code}" }
+                                DiagLogStore.log(
+                                    "Voice",
+                                    "polish err http=${resp.code} code=$errCode wall=${wallMs}ms pid=$wtPid style=$style"
+                                )
                                 VoicePolishFetchResult.Err(
                                     httpCode = resp.code,
-                                    code = obj?.optString("code", "").orEmpty(),
-                                    message = obj?.optString("error", "").orEmpty().ifBlank { "HTTP ${resp.code}" },
+                                    code = errCode,
+                                    message = errMsg,
                                     retryAfterSec = obj?.optInt("retry_after_sec", 0) ?: 0
                                 )
                             } else {
@@ -2218,19 +2237,35 @@ class AgyApiClient(
                                         if (s.isNotEmpty()) terms.add(s)
                                     }
                                 }
+                                val srvMs = obj.optLong("latency_ms", 0L)
+                                val model = obj.optString("model", "")
+                                DiagLogStore.log(
+                                    "Voice",
+                                    "polish ok http=200 wall=${wallMs}ms server=${srvMs}ms model=$model pid=$wtPid style=$style"
+                                )
                                 VoicePolishFetchResult.Ok(
                                     polishedText = obj.optString("polished_text", "").trim(),
                                     style = obj.optString("style", style),
                                     correctedTerms = terms,
-                                    latencyMs = obj.optLong("latency_ms", 0L),
-                                    model = obj.optString("model", "")
+                                    latencyMs = srvMs,
+                                    model = model
                                 )
                             }
                         }
                     } catch (e: HostSwitchingException) {
                         if (cont.isActive) cont.resumeWithException(e)
                         return
+                    } catch (e: java.io.InterruptedIOException) {
+                        DiagLogStore.log(
+                            "Voice",
+                            "polish body_timeout wall=${wallMs}ms err=${e.javaClass.simpleName}:${e.message?.take(80)}"
+                        )
+                        VoicePolishFetchResult.Err(0, "client_timeout", e.message?.take(120) ?: "响应读取超时")
                     } catch (t: Throwable) {
+                        DiagLogStore.log(
+                            "Voice",
+                            "polish parse_err wall=${wallMs}ms err=${t.javaClass.simpleName}:${t.message?.take(80)}"
+                        )
                         VoicePolishFetchResult.Err(0, "parse_error", t.message?.take(120) ?: "解析响应失败")
                     }
                     if (cont.isActive) cont.resume(result)
@@ -2269,10 +2304,10 @@ class AgyApiClient(
             mpBuilder.addFormDataPart("focus_wt_pid", focusWtPid.toString())
         }
         val sttClient = client.newBuilder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
-            .callTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .callTimeout(28, TimeUnit.SECONDS)
             .build()
         val req = newReq("$base/api/voice/stt", hostTag)
             .post(mpBuilder.build())
@@ -2292,7 +2327,7 @@ class AgyApiClient(
                         VoiceSttFetchResult.Err(
                             httpCode = if (isTimeout) 504 else 0,
                             code = if (isTimeout) "timeout" else "network_error",
-                            message = if (isTimeout) "语音转写超时（15s），请重试" else (e.message?.take(100) ?: "网络异常")
+                            message = if (isTimeout) "语音转写超时，请重试" else (e.message?.take(100) ?: "网络异常")
                         )
                     )
                 }
@@ -2344,7 +2379,7 @@ class AgyApiClient(
         }
         val req = newReq("$base/api/voice/hotwords$qs", hostTag).get().build()
         val hwClient = client.newBuilder()
-            .callTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(12, TimeUnit.SECONDS)
             .build()
         return hwClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return@use null
@@ -3370,9 +3405,9 @@ class AgyApiClient(
         val base = requireBaseUrl()
         val qs = if (refresh) "?refresh=1" else ""
         val doctorClient = client.newBuilder()
-            .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(6, TimeUnit.SECONDS)
-            .callTimeout(8, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .callTimeout(15, TimeUnit.SECONDS)
             .build()
         val req = newReq("$base/api/doctor$qs", hostTag).get().build()
         doctorClient.newCall(req).execute().use { resp ->
@@ -3400,9 +3435,9 @@ class AgyApiClient(
             put("confirm_high_impact", confirmHighImpact)
         }
         val fixClient = client.newBuilder()
-            .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(12, TimeUnit.SECONDS)
-            .callTimeout(15, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .callTimeout(35, TimeUnit.SECONDS)
             .build()
         val req = newReq("$base/api/doctor/fix", hostTag)
             .post(payload.toString().toRequestBody(jsonMedia))

@@ -6,8 +6,8 @@
 export const VOICE_STT_MAX_SEC = 60;
 export const VOICE_STT_WARN_SEC = 50;
 export const VOICE_STT_MAX_BYTES = 5 * 1024 * 1024; // 5 MiB strict backend cap
-export const VOICE_STT_TIMEOUT_MS = 15000;
-export const VOICE_POLISH_TIMEOUT_MS = 12000;
+export const VOICE_STT_TIMEOUT_MS = 28000;
+export const VOICE_POLISH_TIMEOUT_MS = 30000;
 export const VOICE_POLISH_MIN_RUNES = 15;
 export const VOICE_POLISH_POST_DICTATE_MIN_RUNES = 10;
 export const VOICE_POLISH_MAX_RUNES = 2000;
@@ -244,8 +244,8 @@ export function mapVoiceApiError(err, kind = 'polish') {
     return {
       code: 'upstream_timeout',
       message: kind === 'stt'
-        ? '云端转写超时（15s），请重试或改用键盘输入'
-        : '需求整理超时（12s），已保留原文，可重试',
+        ? '云端转写超时，请重试或改用键盘输入'
+        : '需求整理超时，已保留原文，可重试',
       hidePolish: false,
       retryAfterSec: 0,
       canRetry: true

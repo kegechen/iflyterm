@@ -162,6 +162,9 @@ func TestVoiceWave2_01_Polish(t *testing.T) {
 	if !strings.Contains(gotUser, "<untrusted_workspace_data>") || strings.Contains(gotUser, "sk-secret1234567890abcdef123456") {
 		t.Fatalf("expected scrubbed focus snapshot inside <untrusted_workspace_data>, got: %s", gotUser)
 	}
+	if strings.Contains(gotUser, "other_sessions") || strings.Contains(gotUser, "recent_turns") {
+		t.Fatalf("polish prompt must use lean focus metadata (no bloated other_sessions/recent_turns), got: %s", gotUser)
+	}
 
 	// 1b. style=revise passes current_draft inside <untrusted_workspace_data>.
 	rrRev := postPolish(map[string]any{
@@ -1800,5 +1803,59 @@ func TestVoiceWave2_19_HangupWithCriticalReceiptCancelsOrEmits(t *testing.T) {
 				t.Fatalf("hangup mismatch: got hasHangup=%v, want %v; SSE:\n%s", hasHangup, tc.wantHangup, rawSSE)
 			}
 		})
+	}
+}
+
+// 15. Polish RAM-only cache helpers must return immediately without blocking on disk/tab scans
+// and produce compact scrubbed metadata without bloated other_sessions.
+func TestVoiceWave2_15_PolishLeanCacheNoBlockingScan(t *testing.T) {
+	vc := newVoiceConciergeManager(VoiceConfig{Enabled: true}, nil, nil)
+	// Cold miss returns immediately without panic or blocking.
+	if _, ok := vc.findTabByPIDCachedOnly(31552); ok {
+		t.Fatalf("expected cold miss for findTabByPIDCachedOnly")
+	}
+	coldHW := vc.getHotwordsCachedOnly(31552, 20)
+	if len(coldHW) == 0 {
+		t.Fatalf("expected cold getHotwordsCachedOnly to fall back to default dev hotwords")
+	}
+
+	// Populate warm (even stale) tabsCache directly and verify 0ms lean context extraction + scrubbing.
+	vc.tabsCacheMu.Lock()
+	vc.tabsCache = []AgyTabSummary{{
+		WTPID:          31552,
+		ConversationID: "11111111-1111-1111-1111-111111111111",
+		Alias:          "小助手",
+		Provider:       "agy",
+		Title:          "修复 polish 超时 sk-secret1234567890abcdef123456",
+		Cwd:            filepath.Join(t.TempDir(), "iflyterm"),
+		Role:           &SessionRoleSummary{Name: "全栈研发"},
+	}}
+	vc.tabsCacheAt = time.Now().Add(-2 * time.Minute) // stale on purpose
+	vc.tabsCacheMu.Unlock()
+
+	snap, prov := vc.buildLeanPolishContextJSON(31552)
+	if prov != "agy" {
+		t.Fatalf("expected provider=agy, got %q", prov)
+	}
+	if len(snap) == 0 || len(snap) > 512 {
+		t.Fatalf("expected compact lean context (<=512B), got %dB: %s", len(snap), snap)
+	}
+	if !strings.Contains(snap, "小助手") || !strings.Contains(snap, "iflyterm") || !strings.Contains(snap, "全栈研发") {
+		t.Fatalf("expected alias/project_dir/role in lean context, got: %s", snap)
+	}
+	if strings.Contains(snap, "sk-secret1234567890abcdef123456") || strings.Contains(snap, "other_sessions") {
+		t.Fatalf("lean context leaked secret or bloated other_sessions: %s", snap)
+	}
+
+	// Verify timeout hierarchy invariant: transport ResponseHeaderTimeout must cover voicePolishTimeout.
+	if voiceResponseHeaderTimeout < voicePolishTimeout {
+		t.Fatalf("voiceResponseHeaderTimeout (%v) must be >= voicePolishTimeout (%v)", voiceResponseHeaderTimeout, voicePolishTimeout)
+	}
+	// Verify scoreFastLightModel down-ranks thinking/pro/gpt-5 models below fast flash models.
+	if scoreFastLightModel("gemini-2.5-flash") <= scoreFastLightModel("gemini-2.5-flash-thinking") {
+		t.Fatalf("expected non-thinking flash to outrank thinking model")
+	}
+	if scoreFastLightModel("deepseek-chat") <= scoreFastLightModel("gpt-5-pro") {
+		t.Fatalf("expected fast light model to outrank gpt-5-pro")
 	}
 }

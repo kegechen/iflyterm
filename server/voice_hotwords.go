@@ -376,6 +376,75 @@ func (vc *voiceConciergeManager) getHotwords(focusWTPID uint32, limit int) ([]vo
 	return append([]voiceHotwordItem(nil), items...), fullHash
 }
 
+// getHotwordsCachedOnly returns hotwords strictly from RAM (0ms, never blocks on os.ReadDir
+// or listConversationsAndTabs). On cache miss or staleness, it schedules a single-flight
+// background warm-up (when mgr is available) and falls back immediately to default dev hotwords.
+func (vc *voiceConciergeManager) getHotwordsCachedOnly(focusWTPID uint32, limit int) []voiceHotwordItem {
+	if vc == nil {
+		return nil
+	}
+	if limit <= 0 {
+		limit = voiceHotwordsDefaultLimit
+	}
+	if limit > voiceHotwordsMaxLimit {
+		limit = voiceHotwordsMaxLimit
+	}
+	if vc.listTabsFn != nil {
+		items, _ := vc.getHotwords(focusWTPID, limit)
+		return items
+	}
+	now := vc.now()
+	vc.hotwordsCacheMu.Lock()
+	var cached []voiceHotwordItem
+	stale := true
+	if vc.hotwordsCache != nil {
+		if ent, ok := vc.hotwordsCache[focusWTPID]; ok && ent != nil && len(ent.items) > 0 {
+			cached = ent.items
+			stale = now.Sub(ent.updatedAt) >= voiceHotwordsCacheTTL
+		}
+	}
+	shouldWarm := false
+	if stale && vc.mgr != nil {
+		if vc.hotwordsRefreshing == nil {
+			vc.hotwordsRefreshing = make(map[uint32]bool)
+		}
+		if !vc.hotwordsRefreshing[focusWTPID] {
+			vc.hotwordsRefreshing[focusWTPID] = true
+			shouldWarm = true
+		}
+	}
+	vc.hotwordsCacheMu.Unlock()
+
+	if shouldWarm {
+		go func() {
+			defer func() {
+				_ = recover()
+				vc.hotwordsCacheMu.Lock()
+				delete(vc.hotwordsRefreshing, focusWTPID)
+				vc.hotwordsCacheMu.Unlock()
+			}()
+			_, _ = vc.getHotwords(focusWTPID, voiceHotwordsMaxLimit)
+		}()
+	}
+	if len(cached) > 0 {
+		if len(cached) > limit {
+			return append([]voiceHotwordItem(nil), cached[:limit]...)
+		}
+		return append([]voiceHotwordItem(nil), cached...)
+	}
+
+	out := make([]voiceHotwordItem, 0, minInt(limit, len(voiceDefaultDevHotwords)))
+	for _, hw := range voiceDefaultDevHotwords {
+		if w, ok := sanitizeVoiceHotwordCandidate(hw); ok {
+			out = append(out, voiceHotwordItem{Text: w, Score: 1.5})
+			if len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out
+}
+
 // buildSTTHotwordsPrompt builds a concise Whisper prompt from Top-N sanitized hotwords within maxRunes.
 func (vc *voiceConciergeManager) buildSTTHotwordsPrompt(focusWTPID uint32, maxWords int, maxRunes int) string {
 	if vc == nil || maxWords <= 0 || maxRunes <= 0 {

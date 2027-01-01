@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"net"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -15,7 +18,7 @@ const (
 	voicePolishMaxBodyBytes  = 16 * 1024
 	voicePolishMaxRawRunes   = 2000
 	voicePolishMaxDraftBytes = 8 * 1024
-	voicePolishTimeout       = 12 * time.Second
+	voicePolishTimeout       = 24 * time.Second
 	voicePolishRateWindow    = time.Minute
 	voicePolishRateLimit     = 15
 	voicePolishMaxConc       = 2
@@ -91,13 +94,13 @@ func stripMarkdownCodeFence(s string) string {
 }
 
 // extractPolishCorrectedTerms identifies technical/project hotwords present in polishedText
-// that were either corrected from homophones or explicitly normalized from rawText.
+// using 0ms RAM-only cached hotwords so post-LLM matching never blocks on disk or process scans.
 func (vc *voiceConciergeManager) extractPolishCorrectedTerms(rawText, polishedText string, focusWTPID uint32) []string {
 	out := make([]string, 0, 6)
 	if polishedText == "" {
 		return out
 	}
-	items, _ := vc.getHotwords(focusWTPID, 60)
+	items := vc.getHotwordsCachedOnly(focusWTPID, 60)
 	seen := make(map[string]bool, 8)
 	lowPolished := strings.ToLower(polishedText)
 	for _, it := range items {
@@ -174,6 +177,44 @@ func buildVoicePolishMessages(style, rawText, currentDraft, focusSnapJSON string
 	}
 }
 
+// buildLeanPolishContextJSON produces a compact, 0ms RAM-only focus context (~200B, scrubbed)
+// containing only the active session's alias, role, title, and project directory name.
+// Unlike the full 2.2KB call snapshot (which includes 12 unrelated other_sessions and recent turns),
+// this avoids cold transcript disk scans and dramatically cuts upstream reasoning latency.
+func (vc *voiceConciergeManager) buildLeanPolishContextJSON(focusWTPID uint32) (string, string) {
+	if vc == nil || focusWTPID == 0 {
+		return "", ""
+	}
+	tab, ok := vc.findTabByPIDCachedOnly(focusWTPID)
+	if !ok {
+		return "", ""
+	}
+	ctxObj := map[string]any{
+		"wt_pid": tab.WTPID,
+	}
+	if alias := truncateRunes(scrubVoiceToolOutput(strings.TrimSpace(tab.Alias)), 32); alias != "" {
+		ctxObj["alias"] = alias
+	}
+	if tab.Role != nil {
+		if rn := truncateRunes(scrubVoiceToolOutput(strings.TrimSpace(tab.Role.Name)), 32); rn != "" {
+			ctxObj["role"] = rn
+		}
+	}
+	if title := truncateRunes(scrubVoiceToolOutput(strings.TrimSpace(tab.Title)), 80); title != "" {
+		ctxObj["title"] = title
+	}
+	if cwd := strings.TrimSpace(tab.Cwd); cwd != "" {
+		if base := truncateRunes(scrubVoiceToolOutput(filepath.Base(cwd)), 48); base != "" && base != "." {
+			ctxObj["project_dir"] = base
+		}
+	}
+	raw, err := json.Marshal(ctxObj)
+	if err != nil {
+		return "", tab.Provider
+	}
+	return string(raw), tab.Provider
+}
+
 func (vc *voiceConciergeManager) handleVoicePolish(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
@@ -227,12 +268,8 @@ func (vc *voiceConciergeManager) handleVoicePolish(w http.ResponseWriter, r *htt
 		return
 	}
 
-	targetProv := ""
-	if req.WTPID > 0 {
-		if tab, ok := vc.findTabByPID(req.WTPID); ok {
-			targetProv = tab.Provider
-		}
-	}
+	// Strict 0ms RAM-only focus metadata & provider lookup (NEVER blocks on listConversationsAndTabs).
+	focusSnapJSON, targetProv := vc.buildLeanPolishContextJSON(req.WTPID)
 	cands := vc.resolveCandidatesForProvider(targetProv)
 	if len(cands) == 0 || !cands[0].Config.Enabled {
 		writeVoiceJSONError(w, http.StatusServiceUnavailable, "voice_llm_unavailable", "未配置可用的轻量模型源，请仅保留原文听写", nil)
@@ -259,6 +296,7 @@ func (vc *voiceConciergeManager) handleVoicePolish(w http.ResponseWriter, r *htt
 	release, acquired := vc.acquirePolishSem(polishCtx)
 	if !acquired {
 		if errors.Is(polishCtx.Err(), context.DeadlineExceeded) {
+			log.Printf("[voice] polish status=504 stage=sem_wait style=%s model=%s total_ms=%d", style, cfgNow.Model, time.Since(startAt).Milliseconds())
 			writeVoiceJSONError(w, http.StatusGatewayTimeout, "upstream_timeout", "AI 整理等待超时，请重试", nil)
 			return
 		}
@@ -267,20 +305,46 @@ func (vc *voiceConciergeManager) handleVoicePolish(w http.ResponseWriter, r *htt
 	}
 	defer release()
 
-	// Optional 0ms pure-memory focus context snapshot (SWR cached + O(1) live state, scrubbed & <=2.2KB);
-	// never reads disk or invokes git on hot path.
-	var focusSnapJSON string
-	if req.WTPID > 0 {
-		focusSnapJSON = vc.buildFocusContextSnapshotJSON(req.WTPID)
-	}
-
 	msgs := buildVoicePolishMessages(style, rawText, req.CurrentDraft, focusSnapJSON)
+	llmStart := time.Now()
 	rawOut, err := vc.callUpstreamTextOnlyWithOpts(polishCtx, cfgNow, msgs, voicePolishMaxTokens, voicePolishTemperature)
+	// If the primary candidate fails (non-cancel) and a secondary candidate is configured with enough
+	// remaining time budget, seamlessly fall back once before surfacing an upstream error.
+	if err != nil && len(cands) > 1 && r.Context().Err() == nil && !errors.Is(err, context.Canceled) {
+		if dl, hasDL := polishCtx.Deadline(); !hasDL || time.Until(dl) >= 4*time.Second {
+			nextCfg := cands[1].Config
+			if nextCfg.Enabled && (skipProbe || func() bool { _, ok := probeLoopbackVoiceGateway(nextCfg.APIBase); return ok }()) {
+				log.Printf("[voice] polish primary failed model=%s err=%s -> trying fallback model=%s",
+					cfgNow.Model, scrubVoiceToolOutput(err.Error()), nextCfg.Model)
+				if fbOut, fbErr := vc.callUpstreamTextOnlyWithOpts(polishCtx, nextCfg, msgs, voicePolishMaxTokens, voicePolishTemperature); fbErr == nil {
+					rawOut = fbOut
+					err = nil
+					cfgNow = nextCfg
+				} else {
+					err = fbErr
+					cfgNow = nextCfg
+				}
+			}
+		}
+	}
+	llmMs := time.Since(llmStart).Milliseconds()
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(polishCtx.Err(), context.DeadlineExceeded) {
-			writeVoiceJSONError(w, http.StatusGatewayTimeout, "upstream_timeout", "模型整理超时（12s），请稍后重试", nil)
+		totalMs := time.Since(startAt).Milliseconds()
+		var netErr net.Error
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(polishCtx.Err(), context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+			log.Printf("[voice] polish status=504 style=%s model=%s raw_runes=%d ctx_bytes=%d llm_ms=%d total_ms=%d",
+				style, cfgNow.Model, utf8.RuneCountInString(rawText), len(focusSnapJSON), llmMs, totalMs)
+			writeVoiceJSONError(w, http.StatusGatewayTimeout, "upstream_timeout", "模型整理超时，请稍后重试", nil)
 			return
 		}
+		if errors.Is(err, context.Canceled) || errors.Is(r.Context().Err(), context.Canceled) {
+			log.Printf("[voice] polish status=499 stage=canceled style=%s model=%s llm_ms=%d total_ms=%d",
+				style, cfgNow.Model, llmMs, totalMs)
+			writeVoiceJSONError(w, http.StatusServiceUnavailable, "request_canceled", "请求已取消", nil)
+			return
+		}
+		log.Printf("[voice] polish status=502 style=%s model=%s raw_runes=%d ctx_bytes=%d llm_ms=%d total_ms=%d err=%s",
+			style, cfgNow.Model, utf8.RuneCountInString(rawText), len(focusSnapJSON), llmMs, totalMs, scrubVoiceToolOutput(err.Error()))
 		writeVoiceJSONError(w, http.StatusBadGateway, "upstream_error", fmt.Sprintf("模型整理调用失败: %s", scrubVoiceToolOutput(err.Error())), nil)
 		return
 	}
@@ -300,6 +364,8 @@ func (vc *voiceConciergeManager) handleVoicePolish(w http.ResponseWriter, r *htt
 	if latencyMs < 0 {
 		latencyMs = 0
 	}
+	log.Printf("[voice] polish status=200 style=%s model=%s raw_runes=%d ctx_bytes=%d llm_ms=%d total_ms=%d",
+		style, cfgNow.Model, utf8.RuneCountInString(rawText), len(focusSnapJSON), llmMs, latencyMs)
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
