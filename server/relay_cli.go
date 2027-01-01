@@ -627,12 +627,20 @@ func runRelayPairCLI(args []string) int {
 	}
 }
 
+func printDevicesUsage(w io.Writer) {
+	fmt.Fprintln(w, "用法:")
+	fmt.Fprintln(w, "  iflyterm devices list [--json]     列出所有已配对/已吊销的手机设备")
+	fmt.Fprintln(w, "  iflyterm devices revoke <id|fp>    吊销指定设备并立即断开其活跃隧道")
+}
+
 func runDevicesCLI(args []string) int {
 	if len(args) == 0 {
-		fmt.Println("用法:")
-		fmt.Println("  iflyterm devices list [--json]     列出所有已配对/已吊销的手机设备")
-		fmt.Println("  iflyterm devices revoke <id|fp>    吊销指定设备并立即断开其活跃隧道")
+		printDevicesUsage(os.Stdout)
 		return 1
+	}
+	if hasHelpFlag(args) {
+		printDevicesUsage(os.Stdout)
+		return 0
 	}
 	switch args[0] {
 	case "list", "ls":
@@ -832,20 +840,31 @@ func writeRelayStatusOutput(out io.Writer, st RelayStatusSnapshot, asJSON bool) 
 	}
 }
 
+func printRelayUsage(w io.Writer) {
+	fmt.Fprintln(w, "用法:")
+	fmt.Fprintln(w, "  iflyterm relay status [--json]                                         查看公网中转隧道状态")
+	fmt.Fprintln(w, "  iflyterm relay login [--invite <码>|--transfer <码>|--token-stdin]     登录/切换官方中转通行证")
+	fmt.Fprintln(w, "  iflyterm relay hosts [--json]                                          查看云端已绑定主机名额")
+	fmt.Fprintln(w, "  iflyterm relay unbind <node_id|self>                                   主动解绑指定主机并释放名额")
+	fmt.Fprintln(w, "  iflyterm relay transfer                                                生成 5 分钟转移码供其他电脑登录")
+	fmt.Fprintln(w, "  iflyterm relay refresh [--invite <码>|--invite-stdin]                  同步续期或用 VIP 邀请码原地升级")
+	fmt.Fprintln(w, "  iflyterm relay config --url wss://... [--token-file <f>] [--disable]   保存并热加载自建中转配置")
+}
+
 func runRelayCLI(args []string) int {
 	if len(args) == 0 {
-		fmt.Println("用法:")
-		fmt.Println("  iflyterm relay status [--json]                                         查看公网中转隧道状态")
-		fmt.Println("  iflyterm relay login [--invite <码>|--transfer <码>|--token-stdin]     登录/切换官方中转通行证")
-		fmt.Println("  iflyterm relay hosts [--json]                                          查看云端已绑定主机名额")
-		fmt.Println("  iflyterm relay unbind <node_id|self>                                   主动解绑指定主机并释放名额")
-		fmt.Println("  iflyterm relay transfer                                                生成 5 分钟转移码供其他电脑登录")
-		fmt.Println("  iflyterm relay refresh [--invite <码>|--invite-stdin]                  同步续期或用 VIP 邀请码原地升级")
-		fmt.Println("  iflyterm relay config --url wss://... [--token-file <f>] [--disable]   保存并热加载自建中转配置")
+		printRelayUsage(os.Stdout)
 		return 1
 	}
 	switch args[0] {
+	case "-h", "--help", "help":
+		printRelayUsage(os.Stdout)
+		return 0
 	case "status":
+		if hasHelpFlag(args[1:]) {
+			fmt.Println("用法: iflyterm relay status [--json]")
+			return 0
+		}
 		asJSON := len(args) > 1 && args[1] == "--json"
 		var st RelayStatusSnapshot
 		if _, alive := readLiveAdminInfo(); alive {
@@ -884,6 +903,10 @@ func runRelayCLI(args []string) int {
 		return runRelayLoginCLI(args[1:], os.Stdout, os.Stderr)
 
 	case "hosts":
+		if hasHelpFlag(args[1:]) {
+			fmt.Println("用法: iflyterm relay hosts [--json]")
+			return 0
+		}
 		asJSON := len(args) > 1 && args[1] == "--json"
 		cfg, err := loadRelayConfig()
 		if err != nil || cfg.RelayToken == "" {
@@ -927,6 +950,10 @@ func runRelayCLI(args []string) int {
 		return 0
 
 	case "unbind":
+		if hasHelpFlag(args[1:]) {
+			fmt.Println("用法: iflyterm relay unbind <node_id|self>")
+			return 0
+		}
 		if len(args) < 2 || strings.TrimSpace(args[1]) == "" {
 			fmt.Fprintln(os.Stderr, "用法: iflyterm relay unbind <node_id|self>")
 			return 1
@@ -956,6 +983,10 @@ func runRelayCLI(args []string) int {
 		return 0
 
 	case "transfer":
+		if hasHelpFlag(args[1:]) {
+			fmt.Println("用法: iflyterm relay transfer")
+			return 0
+		}
 		cfg, err := loadRelayConfig()
 		if err != nil || !relayproto.IsPassportToken(cfg.RelayToken) {
 			fmt.Fprintln(os.Stderr, "当前未登录官方 ift1 通行证，请先执行 iflyterm relay login。")
@@ -978,6 +1009,10 @@ func runRelayCLI(args []string) int {
 		return runRelayRefreshCLI(args[1:], os.Stdout, os.Stderr)
 
 	case "config":
+		if hasHelpFlag(args[1:]) {
+			fmt.Println("用法: iflyterm relay config --url wss://... [--auth-url https://...] [--token-file <f>|--token-stdin|--prompt-token|--clear-token] [--disable]")
+			return 0
+		}
 		var (
 			relayURL   string
 			relayToken string

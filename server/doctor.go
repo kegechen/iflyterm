@@ -1391,7 +1391,7 @@ func runDoctorCLI(args []string) int {
 			}
 			bundlePath = strings.TrimSpace(args[i+1])
 			i++
-		case "-h", "--help":
+		case "-h", "--help", "help":
 			fmt.Println("用法: iflyterm doctor [--fix] [--json] [--bundle <路径>]")
 			fmt.Println("  --fix             自动执行全部安全修复动作（all_safe）")
 			fmt.Println("  --json            以 JSON 格式输出 5 项体检报告")

@@ -49,9 +49,44 @@ test('CSRF cookie parsing and write-method header injection (including SSE POST)
   assert.equal(noCookieHeaders[REMOTE_WEB_CSRF_HEADER], undefined);
 });
 
-test('session normalization supports temp, trust, trusted, and session_cookie_only (and rejects non-ok)', () => {
+test('session normalization supports temp, trust, trusted, and session_cookie_only (and rejects non-ok or local direct mode)', () => {
   assert.equal(normalizeRemoteWebSession(null), null);
   assert.equal(normalizeRemoteWebSession({ ok: false }), null);
+  // Local direct mode 200 payload MUST NEVER activate remote web badge or temp/trusted mode
+  assert.equal(normalizeRemoteWebSession({ ok: true, remote: false, mode: 'local' }), null);
+  assert.equal(normalizeRemoteWebSession({ ok: true, remote: false, mode: 'temp', session_cookie_only: true }), null);
+  assert.equal(normalizeRemoteWebSession({ ok: true, mode: 'local' }), null);
+  assert.equal(normalizeRemoteWebSession({ ok: true }), null);
+  assert.equal(normalizeRemoteWebSession({ ok: true, mode: 'unknown' }), null);
+  assert.equal(normalizeRemoteWebSession({ ok: true, remote: true }), null);
+
+  const explicitRemoteTemp = normalizeRemoteWebSession({
+    ok: true,
+    remote: true,
+    web_session_id: 'ws_r1',
+    pc_name: '办公室-Win',
+    mode: 'temp',
+    session_cookie_only: true,
+    expires_at: 1800007200,
+    idle_timeout_sec: 1800,
+    gateway_host: 'app.ifly.qzz.io'
+  });
+  assert.equal(explicitRemoteTemp.isTemp, true);
+  assert.equal(explicitRemoteTemp.mode, 'temp');
+
+  const explicitRemoteTrusted = normalizeRemoteWebSession({
+    ok: true,
+    remote: true,
+    web_session_id: 'ws_r2',
+    pc_name: '家用-Win',
+    mode: 'trusted',
+    session_cookie_only: false,
+    expires_at: 1800086400,
+    idle_timeout_sec: 7200,
+    gateway_host: 'app.ifly.qzz.io'
+  });
+  assert.equal(explicitRemoteTrusted.isTemp, false);
+  assert.equal(explicitRemoteTrusted.mode, 'trusted');
 
   const tempSess = normalizeRemoteWebSession({
     ok: true,

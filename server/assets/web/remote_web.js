@@ -126,15 +126,21 @@ export function injectRemoteWebCsrfHeaders(headers = {}, method = 'GET', cookieS
 
 /**
  * Normalizes GET /_web/api/session payload (compatible with mode "temp" | "trust" | "trusted"
- * and session_cookie_only). Returns null when not an active remote web session.
+ * and session_cookie_only). Returns null for local direct mode ({ ok: true, remote: false, mode: "local" })
+ * or any payload that is not an explicit active remote web session.
  */
 export function normalizeRemoteWebSession(raw) {
   if (!raw || typeof raw !== 'object' || raw.ok !== true) return null;
+  if (raw.remote === false) return null;
   const rawMode = String(raw.mode || '').trim().toLowerCase();
+  if (rawMode === 'local') return null;
+  const isKnownRemoteMode = rawMode === 'temp' || rawMode === 'trust' || rawMode === 'trusted';
   const hasSessionCookieFlag = typeof raw.session_cookie_only === 'boolean';
+  if (raw.remote !== true && !isKnownRemoteMode) return null;
+  if (raw.remote === true && !isKnownRemoteMode && !hasSessionCookieFlag) return null;
   const isTemp = hasSessionCookieFlag
     ? raw.session_cookie_only
-    : (rawMode === 'temp' || (rawMode !== 'trusted' && rawMode !== 'trust'));
+    : (rawMode === 'temp');
   const expiresAtSec = Number(raw.expires_at || 0);
   const idleTimeoutSec = Number(raw.idle_timeout_sec || 0);
   return {

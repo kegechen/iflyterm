@@ -44,12 +44,20 @@ func main() {
 	if os.Args[1] == "alias" {
 		os.Exit(runAliasCLI(os.Args[2:]))
 	}
-	guardDecision := evaluateStartupGuard(os.Args)
-	maybeApplyStagedUpdateAndReexec(os.Args)
+	var guardDecision startupGuardDecision
+	if !isHelpOnlyInvocation(os.Args) {
+		guardDecision = evaluateStartupGuard(os.Args)
+		maybeApplyStagedUpdateAndReexec(os.Args)
+	}
 	switch os.Args[1] {
 	case "run":
 		os.Exit(runMirror(os.Args[2:], guardDecision))
 	case "list", "ls":
+		if hasHelpFlag(os.Args[2:]) {
+			fmt.Println("用法: iflyterm list")
+			fmt.Println("  列出当前活跃终端会话")
+			os.Exit(0)
+		}
 		printSessionList(listLiveSessions())
 	case "attach", "a":
 		os.Exit(runAttach(os.Args[2:]))
@@ -134,6 +142,88 @@ func printUsage() {
 `, shellHint)
 }
 
+func hasHelpFlag(args []string) bool {
+	if len(args) > 0 && strings.EqualFold(strings.TrimSpace(args[0]), "help") {
+		return true
+	}
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "-h" || a == "--help" {
+			return true
+		}
+	}
+	return false
+}
+
+// isHelpOnlyInvocation detects pure help requests before running startup guard or auto-update
+// re-exec, while leaving child-command help flags (e.g. `iflyterm run pwsh --help`) untouched.
+func isHelpOnlyInvocation(args []string) bool {
+	if len(args) < 2 {
+		return true
+	}
+	sub := strings.ToLower(strings.TrimSpace(args[1]))
+	switch sub {
+	case "help", "-h", "--help":
+		return true
+	case "run":
+		for i := 2; i < len(args); i++ {
+			a := args[i]
+			if a == "--" {
+				return false
+			}
+			if a == "-h" || a == "--help" {
+				return true
+			}
+			if a == "--headless" {
+				continue
+			}
+			if (a == "--title" || a == "--cwd") && i+1 < len(args) {
+				i++
+				continue
+			}
+			return false
+		}
+		return false
+	default:
+		return hasHelpFlag(args[2:])
+	}
+}
+
+func printRunUsage(w io.Writer) {
+	shellHint := "pwsh.exe"
+	if runtime.GOOS != "windows" {
+		shellHint = "$SHELL"
+	}
+	fmt.Fprintf(w, `用法: iflyterm run [--headless] [--title <名>] [--cwd <目录>] [--] [命令...]
+
+说明:
+  启动镜像 Shell 会话（默认 %s）。
+  --headless        无本地控制台后台托管启动
+  --title <名>      指定会话标题
+  --cwd <目录>      指定初始工作目录
+  -h, --help        显示本帮助信息
+`, shellHint)
+}
+
+func printWebDaemonUsage(w io.Writer) {
+	fmt.Fprint(w, `用法: iflyterm web-daemon <start|stop|status> [选项]
+
+子命令:
+  start             后台启动 Web 与移动端守护服务（透传 iflyterm web 选项）
+  stop              优雅停止运行中的 Web 守护服务
+  status            查看当前 Web 守护服务状态与访问地址
+
+常用 start 选项:
+  --port, -p <端口>       监听端口（默认 7681）
+  --bind, -b <地址>       指定监听 IP
+  --no-auth               关闭 Token 鉴权（仅限可信回环/内网）
+  --allow-lan             允许同局域网私有 IP 访问
+  -h, --help              显示本帮助信息
+`)
+}
+
 func runMirror(args []string, guardDecision startupGuardDecision) (exitCode int) {
 	title := ""
 	headless := false
@@ -144,6 +234,10 @@ func runMirror(args []string, guardDecision startupGuardDecision) (exitCode int)
 		if args[i] == "--" {
 			cmdArgs = args[i+1:]
 			break
+		}
+		if args[i] == "-h" || args[i] == "--help" {
+			printRunUsage(os.Stdout)
+			return 0
 		}
 		if args[i] == "--headless" {
 			headless = true
@@ -384,8 +478,12 @@ func runMirror(args []string, guardDecision startupGuardDecision) (exitCode int)
 
 func runWebDaemon(args []string) int {
 	if len(args) == 0 {
-		fmt.Println("用法: iflyterm web-daemon start|stop|status [--port 7681]")
+		printWebDaemonUsage(os.Stdout)
 		return 1
+	}
+	if hasHelpFlag(args) {
+		printWebDaemonUsage(os.Stdout)
+		return 0
 	}
 	webJSONPath := filepath.Join(stateRootDir(), "web.json")
 	readWebInfo := func() (pid uint32, port int, addrs []string, token string, noAuth bool, allowLAN bool, ver string, alive bool) {

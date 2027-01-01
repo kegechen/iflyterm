@@ -1060,12 +1060,20 @@ func handleRelayWebSessionRevoke(relayMgr *RelayManager, w http.ResponseWriter, 
 
 // --- CLI: iflyterm web-sessions list|revoke <id|--all> ---
 
+func printWebSessionsUsage(w io.Writer) {
+	fmt.Fprintln(w, "用法:")
+	fmt.Fprintln(w, "  iflyterm web-sessions list [--all] [--json]   列出当前活跃公网网页授权会话")
+	fmt.Fprintln(w, "  iflyterm web-sessions revoke <id|--all>       撤销指定或全部公网网页会话并立即断开隧道")
+}
+
 func runWebSessionsCLI(args []string) int {
 	if len(args) == 0 {
-		fmt.Println("用法:")
-		fmt.Println("  iflyterm web-sessions list [--all] [--json]   列出当前活跃公网网页授权会话")
-		fmt.Println("  iflyterm web-sessions revoke <id|--all>       撤销指定或全部公网网页会话并立即断开隧道")
+		printWebSessionsUsage(os.Stdout)
 		return 1
+	}
+	if hasHelpFlag(args) {
+		printWebSessionsUsage(os.Stdout)
+		return 0
 	}
 	switch args[0] {
 	case "list", "ls":

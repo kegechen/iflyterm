@@ -690,11 +690,68 @@ func registerWebHealthRoute(mux *http.ServeMux, checkAuth func(http.ResponseWrit
 	})
 }
 
+// webFaviconSVG is a minimal embedded brand icon served on GET/HEAD /favicon.ico
+// so direct-connect and relayed browser sessions never log 404 favicon errors.
+const webFaviconSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#0f172a"/><path d="M8.5 11.5L14 16l-5.5 4.5" fill="none" stroke="#38bdf8" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M16.5 20.5h7" fill="none" stroke="#e2e8f0" stroke-width="2.6" stroke-linecap="round"/></svg>`
+
+var webFaviconETag = computeTruncatedWeakETag([]byte(webFaviconSVG))
+
+func serveWebFavicon(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.Header().Set("ETag", webFaviconETag)
+	if ifNoneMatchHit(r.Header.Get("If-None-Match"), webFaviconETag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(webFaviconSVG)))
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	_, _ = io.WriteString(w, webFaviconSVG)
+}
+
+func handleLocalWebSessionProbe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	// Fail-closed defense-in-depth: public relay web gateway sessions are answered by
+	// tailterm-relay before proxying and must never receive a local direct-mode payload.
+	if ra, ok := RelayAuthFromContext(r.Context()); ok && ra.IsWebGateway() {
+		http.Error(w, "Forbidden: route not permitted for web gateway session", http.StatusForbidden)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":     true,
+		"remote": false,
+		"mode":   "local",
+	})
+}
+
 func registerWebPageRoutes(mux *http.ServeMux, checkAuth func(http.ResponseWriter, *http.Request) bool) {
 	registerWebPageRoutesWithNonce(mux, checkAuth, nil)
 }
 
 func registerWebPageRoutesWithNonce(mux *http.ServeMux, checkAuth func(http.ResponseWriter, *http.Request) bool, uiNonces *fedUINonceManager) {
+	mux.HandleFunc("/favicon.ico", serveWebFavicon)
+	mux.HandleFunc("/_web/api/session", func(w http.ResponseWriter, r *http.Request) {
+		if checkAuth != nil && !checkAuth(w, r) {
+			return
+		}
+		handleLocalWebSessionProbe(w, r)
+	})
 	mux.HandleFunc("/assets/web/", func(w http.ResponseWriter, r *http.Request) {
 		if !checkAuth(w, r) {
 			return
@@ -1231,7 +1288,48 @@ func newWebCheckAuth(token string, noAuth, allowLAN bool, allowedHosts map[strin
 	}
 }
 
+func printWebServerUsage(w io.Writer) {
+	fmt.Fprint(w, `用法: iflyterm web [选项]
+
+说明:
+  前台启动 iFlyTerm Web 与移动端服务。如需后台常驻运行，请使用 iflyterm web-daemon start。
+
+选项:
+  --port, -p <端口>           监听端口（默认 7681）
+  --bind, -b <地址>           指定监听 IP（默认回环 + Tailscale）
+  --no-auth                   关闭 Token 鉴权（仅限可信回环/内网）
+  --allow-lan                 允许同局域网私有 IP 访问
+  --allowed-hosts <列表>      --no-auth 模式下额外允许的 Host（逗号分隔）
+  --relay-url <wss://...>     临时指定公网中转服务地址
+  --relay-token-file <路径>   从中读取中转令牌的文件路径
+  --voice-api-base <URL>      语音前厅外部 API Base URL
+  --voice-model <模型>        语音前厅模型名
+  --voice-api-key-file <路径> 语音前厅 API Key 文件路径
+  --voice-config <路径>       语音前厅配置文件路径
+  --voice-no-key              允许无 API Key 调用本地语音前厅模型
+  --voice-from-pi             复用本机 Pi 配置作为语音前厅模型
+  --voice-from-agent <名称>   复用指定本机 Agent 配置作为语音前厅模型
+  --voice-pi-provider <名称>  指定 Pi Provider 名称
+  -h, --help                  显示本帮助信息
+`)
+}
+
+func runWebServerHelpIfRequested(args []string, out io.Writer) bool {
+	if !hasHelpFlag(args) {
+		return false
+	}
+	if out == nil {
+		out = os.Stdout
+	}
+	printWebServerUsage(out)
+	return true
+}
+
 func runWebServer(args []string) (exitCode int) {
+	// Intercept -h / --help / help BEFORE touching stateDir, web.json, locks, ports, or Relay.
+	if runWebServerHelpIfRequested(args, os.Stdout) {
+		return 0
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			rolledTo, _ := recordRuntimeCrashAndMaybeRollback("web", fmt.Sprintf("panic: %v", r))
@@ -2252,6 +2350,7 @@ const webIndexHTML = `<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>wt-mirror 终端</title>
+<link rel="icon" href="/favicon.ico" type="image/svg+xml">
 <link rel="stylesheet" href="/assets/xterm/xterm.css">
 <style>
   :root {
@@ -2996,10 +3095,15 @@ function probeRemoteWebSessionTerminal() {
       if (!res.ok) return res.status;
       const data = await res.json().catch(() => null);
       if (!data || data.ok !== true) return 0;
-      const rawMode = String(data.mode || '').toLowerCase();
+      if (data.remote === false) return 200;
+      const rawMode = String(data.mode || '').trim().toLowerCase();
+      if (rawMode === 'local') return 200;
+      const isKnownRemoteMode = rawMode === 'temp' || rawMode === 'trust' || rawMode === 'trusted';
+      if (data.remote !== true && !isKnownRemoteMode) return 200;
+      if (data.remote === true && !isKnownRemoteMode && typeof data.session_cookie_only !== 'boolean') return 200;
       const isTemp = typeof data.session_cookie_only === 'boolean'
         ? data.session_cookie_only
-        : (rawMode === 'temp' || (rawMode !== 'trusted' && rawMode !== 'trust'));
+        : (rawMode === 'temp');
       remoteWebSession = {
         pcName: String(data.pc_name || '').trim() || '目标电脑',
         isTemp,
