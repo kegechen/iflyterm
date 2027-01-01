@@ -719,7 +719,7 @@ export const ROUNDTABLE_MAX_INTERJECTS = 4;
 export const ROUNDTABLE_INTERJECT_MAX_BYTES = 4096;
 
 const RT_SETTLED_SEAT_STATES = new Set(['replied', 'failed', 'timed_out', 'stopped', 'skipped']);
-const RT_BUSY_SEAT_STATES = new Set(['thinking', 'queued']);
+const RT_BUSY_SEAT_STATES = new Set(['pending', 'thinking', 'queued']);
 
 export function validateRoundtableDraft({
   topic = '',
@@ -986,7 +986,7 @@ export function getRoundtableSeatStateMeta(seat) {
     case 'stopped':
       return { state: 'stopped', label: '已暂停', isSettled: true, isBusy: false };
     default:
-      return { state: 'pending', label: '等待中', isSettled: false, isBusy: false };
+      return { state: 'pending', label: '等待中', isSettled: false, isBusy: true };
   }
 }
 
@@ -1079,14 +1079,14 @@ export function getRoundtableInterjectGuard(rt, { isRemoteWeb = false } = {}) {
   }
   if (isRemoteWeb) {
     return {
-      canSend: true,
+      canSend: false,
       triggerRound: false,
-      mode: 'remote_note',
-      modeLabel: '公网备注',
-      sendLabel: '记录备注',
-      placeholder: '公网网页仅支持记录备注（不触发续轮并发派发）…',
+      mode: 'remote_readonly',
+      modeLabel: '公网只读',
+      sendLabel: '仅限桌面/手机',
+      placeholder: '公网临时网页仅支持查看进度，插话与续聊请在桌面端或手机 App 操作…',
       limitReached: false,
-      reason: '公网临时网页仅允许记录备注，不触发新一轮并发派发',
+      reason: '公网临时网页仅支持只读查看，群内插话、总结、重试与停止操作请在桌面端或手机 App 执行',
       isBusySeats,
       allSettled
     };
@@ -1133,6 +1133,14 @@ export function getRoundtableInterjectGuard(rt, { isRemoteWeb = false } = {}) {
   };
 }
 
+export function isRoundtableBusinessNotFound(err) {
+  const status = Number((err && err.status) || 0);
+  if (status !== 404) return false;
+  const data = (err && err.data) || {};
+  const code = String(data.code || data.error_code || (err && err.code) || '').trim().toLowerCase();
+  return code === 'not_found' || code === 'seat_not_found';
+}
+
 export function mapRoundtableInterjectError(err) {
   const status = Number((err && err.status) || 0);
   const data = (err && err.data) || {};
@@ -1153,7 +1161,7 @@ export function mapRoundtableInterjectError(err) {
   if (code === 'forbidden_in_temp_web' || (status === 403 && /temp_web|公网/i.test(rawMsg))) {
     return {
       code: 'forbidden_in_temp_web',
-      message: '公网临时网页仅允许只读查看或记录备注，不支持触发续轮讨论。'
+      message: '公网临时网页仅支持只读查看，群内插话与控制操作请在桌面端或手机 App 执行。'
     };
   }
   if (status === 403 || code.includes('lock')) {
@@ -1175,9 +1183,27 @@ export function mapRoundtableInterjectError(err) {
     };
   }
   if (status === 404) {
+    if (code === 'seat_not_found') {
+      return {
+        code: 'seat_not_found',
+        message: rawMsg || '未找到指定圆桌席位，请刷新后重试。'
+      };
+    }
+    if (code === 'not_found') {
+      return {
+        code: 'not_found',
+        message: rawMsg || '该圆桌会话不存在或已过期，请刷新列表。'
+      };
+    }
     return {
       code: 'unsupported',
-      message: '当前服务端版本暂不支持群内插话接口，请升级桌面服务端后重试。'
+      message: '当前服务端版本暂不支持该圆桌操作接口，请升级桌面服务端后重试。'
+    };
+  }
+  if (status === 405) {
+    return {
+      code: 'unsupported',
+      message: '当前服务端版本暂不支持该圆桌操作接口，请升级桌面服务端后重试。'
     };
   }
   if (status === 400) {
@@ -1227,7 +1253,7 @@ export function renderRoundtableDockCtrlHtml(rt, { nowMs = Date.now(), isRemoteW
     statusText = '第 ' + curRound + '/' + maxRounds + ' 轮';
   }
 
-  const canConverge = !isRemoteWeb && hasReplied && status !== 'CONVERGING' && status !== 'DONE';
+  const canConverge = !isRemoteWeb && hasReplied && status !== 'CONVERGING' && status !== 'DONE' && status !== 'STOPPED';
   const canNext = !isRemoteWeb && !guard.limitReached && !guard.isBusySeats && status !== 'CONVERGING' && (
     (status === 'RUNNING' && curRound < maxRounds)
     || (status === 'DONE' && curRound < ROUNDTABLE_HARD_MAX_ROUNDS)
@@ -1481,6 +1507,67 @@ function getRoundtableSummaryDecisions(card) {
   return [];
 }
 
+function normSummaryKeyPart(raw) {
+  return String(raw || '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function normSummarySeatKey(raw) {
+  return normSummaryKeyPart(String(raw || '').replace(/^@+/, ''));
+}
+
+// Merge dissents + divergences by normalized (point, seat, stance/reason) tuple so same-point seats never overwrite each other.
+function mergeRoundtableSummaryDisagreements(dissents = [], divergences = []) {
+  const groups = new Map();
+  const ensureGroup = rawPoint => {
+    const cleanPoint = String(rawPoint || '').trim();
+    const key = normSummaryKeyPart(cleanPoint) || '__default__';
+    if (!groups.has(key)) {
+      groups.set(key, { point: cleanPoint, rows: [], seenKeys: new Set() });
+    }
+    return { key, group: groups.get(key) };
+  };
+
+  for (const d of (Array.isArray(dissents) ? dissents : [])) {
+    if (!d) continue;
+    const pt = String(d.point || '保留意见').trim();
+    const seat = String(d.seat || '').trim();
+    const reason = String(d.reason || '').trim();
+    const { key, group } = ensureGroup(pt);
+    const tripleKey = key + '|' + normSummarySeatKey(seat) + '|' + normSummaryKeyPart(reason);
+    if (group.seenKeys.has(tripleKey)) continue;
+    group.seenKeys.add(tripleKey);
+    group.rows.push({
+      slot: normalizeMorandiSlot(d.color_slot),
+      seat,
+      isDissent: true,
+      text: reason
+    });
+  }
+
+  for (const div of (Array.isArray(divergences) ? divergences : [])) {
+    if (!div) continue;
+    const pt = String(div.point || '').trim();
+    const positions = Array.isArray(div.positions) ? div.positions : [];
+    const { key, group } = ensureGroup(pt);
+    for (const p of positions) {
+      if (!p) continue;
+      const seat = String(p.seat || '').trim();
+      const stance = String(p.stance || '').trim();
+      const tripleKey = key + '|' + normSummarySeatKey(seat) + '|' + normSummaryKeyPart(stance);
+      if (group.seenKeys.has(tripleKey)) continue;
+      group.seenKeys.add(tripleKey);
+      group.rows.push({
+        slot: normalizeMorandiSlot(p.color_slot),
+        seat,
+        isDissent: false,
+        text: stance
+      });
+    }
+  }
+
+  return Array.from(groups.values()).filter(g => g.rows.length > 0 || g.point);
+}
+
 export function renderRoundtableSummaryCardHtml(rt, { isRemoteWeb = false } = {}) {
   if (!rt || !rt.summary_card || typeof rt.summary_card !== 'object') return '';
   const card = rt.summary_card;
@@ -1511,70 +1598,29 @@ export function renderRoundtableSummaryCardHtml(rt, { isRemoteWeb = false } = {}
       + '</section>';
   }
 
-  // Segment 2: Dissents + Divergences (never flatten dissenting voices; backward compatible with v1 divergences)
-  if (dissents.length > 0 || divergences.length > 0) {
-    const dissentCardsHtml = [];
-    const seenPoints = new Set();
-
-    if (dissents.length > 0) {
-      // Group dissents by point for side-by-side seat comparison
-      const grouped = new Map();
-      for (const d of dissents) {
-        const pt = String(d.point || '保留意见').trim();
-        if (!grouped.has(pt)) grouped.set(pt, []);
-        grouped.get(pt).push(d);
-      }
-      for (const [pt, list] of grouped.entries()) {
-        seenPoints.add(pt.toLowerCase());
-        const rowsHtml = list.map(d => {
-          const slot = normalizeMorandiSlot(d.color_slot);
-          const seatLabel = String(d.seat || '').trim();
-          const dispSeat = seatLabel ? (seatLabel.startsWith('@') ? seatLabel : ('@' + seatLabel)) : '@成员';
-          const initial = getSeatInitialChar(seatLabel, '', '');
-          return '<div class="rt-div-pos">'
-            + '<span class="rt-avatar xs role-color-' + slot + '" aria-hidden="true">' + escapeHtml(initial) + '</span>'
-            + '<span class="rt-div-seat role-color-' + slot + '">' + escapeHtml(dispSeat) + ' · 保留意见</span>'
-            + '<span class="rt-div-stance">' + escapeHtml(String(d.reason || '')) + '</span>'
-            + '</div>';
-        }).join('');
-        dissentCardsHtml.push(
-          '<div class="rt-div-item">'
-          + '<div class="rt-div-point">' + escapeHtml(pt) + '</div>'
-          + rowsHtml
-          + '</div>'
-        );
-      }
-    }
-
-    for (const div of divergences) {
-      const pt = String(div.point || '').trim();
-      if (pt && seenPoints.has(pt.toLowerCase())) continue;
-      const positions = Array.isArray(div.positions) ? div.positions : [];
-      const posHtml = positions.map(p => {
-        const slot = normalizeMorandiSlot(p.color_slot);
-        const seatLabel = String(p.seat || '').trim();
-        const dispSeat = seatLabel ? (seatLabel.startsWith('@') ? seatLabel : ('@' + seatLabel)) : '@成员';
-        const initial = getSeatInitialChar(seatLabel, '', '');
+  // Segment 2: Dissents + Divergences (tuple-deduplicated by point+seat+stance/reason; never swallows same-point peers)
+  const mergedGroups = mergeRoundtableSummaryDisagreements(dissents, divergences);
+  if (mergedGroups.length > 0) {
+    const dissentCardsHtml = mergedGroups.map(g => {
+      const rowsHtml = g.rows.map(row => {
+        const dispSeat = row.seat ? (row.seat.startsWith('@') ? row.seat : ('@' + row.seat)) : '@成员';
+        const initial = getSeatInitialChar(row.seat, '', '');
+        const badgeText = row.isDissent ? (dispSeat + ' · 保留意见') : dispSeat;
         return '<div class="rt-div-pos">'
-          + '<span class="rt-avatar xs role-color-' + slot + '" aria-hidden="true">' + escapeHtml(initial) + '</span>'
-          + '<span class="rt-div-seat role-color-' + slot + '">' + escapeHtml(dispSeat) + '</span>'
-          + '<span class="rt-div-stance">' + escapeHtml(String(p.stance || '')) + '</span>'
+          + '<span class="rt-avatar xs role-color-' + row.slot + '" aria-hidden="true">' + escapeHtml(initial) + '</span>'
+          + '<span class="rt-div-seat role-color-' + row.slot + '">' + escapeHtml(badgeText) + '</span>'
+          + '<span class="rt-div-stance">' + escapeHtml(row.text) + '</span>'
           + '</div>';
       }).join('');
-      dissentCardsHtml.push(
-        '<div class="rt-div-item">'
-        + (pt ? '<div class="rt-div-point">' + escapeHtml(pt) + '</div>' : '')
-        + posHtml
-        + '</div>'
-      );
-    }
-
-    if (dissentCardsHtml.length > 0) {
-      bodyHtml += '<section class="rt-sum-section is-divergence">'
-        + '<div class="rt-sum-sec-pill divergence">2. 保留意见与分歧</div>'
-        + '<div class="rt-div-list">' + dissentCardsHtml.join('') + '</div>'
-        + '</section>';
-    }
+      return '<div class="rt-div-item">'
+        + (g.point ? '<div class="rt-div-point">' + escapeHtml(g.point) + '</div>' : '')
+        + rowsHtml
+        + '</div>';
+    });
+    bodyHtml += '<section class="rt-sum-section is-divergence">'
+      + '<div class="rt-sum-sec-pill divergence">2. 保留意见与分歧</div>'
+      + '<div class="rt-div-list">' + dissentCardsHtml.join('') + '</div>'
+      + '</section>';
   }
 
   // Segment 3: Decisions Needed
@@ -1645,17 +1691,14 @@ export function buildRoundtableSummaryMarkdown(rt) {
   }
   const dissents = Array.isArray(card.dissents) ? card.dissents.filter(Boolean) : [];
   const divergences = Array.isArray(card.divergences) ? card.divergences.filter(Boolean) : [];
-  if (dissents.length > 0 || divergences.length > 0) {
+  const mergedGroups = mergeRoundtableSummaryDisagreements(dissents, divergences);
+  if (mergedGroups.length > 0) {
     lines.push('## 2. 保留意见与分歧');
-    for (const d of dissents) {
-      const seat = String(d.seat || '').trim();
-      const disp = seat ? (seat.startsWith('@') ? seat : ('@' + seat)) : '@成员';
-      lines.push('- **' + String(d.point || '保留意见').trim() + '**（' + disp + '）：' + String(d.reason || '').trim());
-    }
-    for (const div of divergences) {
-      if (div.point) lines.push('- **' + String(div.point).trim() + '**');
-      for (const p of (Array.isArray(div.positions) ? div.positions : [])) {
-        lines.push('  - ' + String(p.seat || '').trim() + '：' + String(p.stance || '').trim());
+    for (const g of mergedGroups) {
+      if (g.point) lines.push('- **' + g.point + '**');
+      for (const row of g.rows) {
+        const disp = row.seat ? (row.seat.startsWith('@') ? row.seat : ('@' + row.seat)) : '@成员';
+        lines.push('  - ' + disp + (row.isDissent ? '（保留意见）' : '') + '：' + row.text);
       }
     }
     lines.push('');
@@ -1848,12 +1891,12 @@ export function renderRoundtableMessagesHtml(rt, {
     html += '<div class="rt-phase-divider"><span>' + escapeHtml(getRoundDividerText(curRound, seatCnt)) + '</span></div>';
   }
 
-  // Live thinking / queued seat placeholder bubbles
+  // Live thinking / queued / pending seat placeholder bubbles
   if (status === 'RUNNING') {
     for (const s of seats) {
       if (!s) continue;
       const st = String(s.state || '').toLowerCase();
-      if (st !== 'thinking' && st !== 'queued') continue;
+      if (st !== 'thinking' && st !== 'queued' && st !== 'pending') continue;
       const slot = normalizeMorandiSlot(s.color_slot);
       const initial = getSeatInitialChar(s.alias, s.role_badge, s.seat_id);
       const speaker = s.alias ? ('@' + s.alias) : (s.role_badge || s.short_code || s.seat_id || '席位');
@@ -1878,7 +1921,9 @@ export function renderRoundtableMessagesHtml(rt, {
           + '</div>'
         : '<div class="rt-bubble is-queued">'
           + '<span class="rt-queued-dot" aria-hidden="true"></span>'
-          + '<span class="rt-queued-text">目标会话正忙，发言指令已安全排队等待出队…</span>'
+          + '<span class="rt-queued-text">'
+          + (st === 'pending' ? '正在准备派发本轮发言指令…' : '目标会话正忙，发言指令已安全排队等待出队…')
+          + '</span>'
           + '</div>';
       html += '<div class="rt-chat-row is-agent is-' + escapeHtml(st) + ' role-color-' + slot + '" data-rt-seat-id="' + escapeHtml(s.seat_id || '') + '">'
         + '<span class="rt-avatar md role-color-' + slot + '" aria-hidden="true">'
@@ -1896,7 +1941,11 @@ export function renderRoundtableMessagesHtml(rt, {
     }
   }
 
-  // Per-seat delivery failed / timed_out bubbles with retry button
+  // Per-seat delivery failed / timed_out bubbles with state-aware recovery action:
+  // - CONVERGING: disabled/hidden (avoid 409 already_converging)
+  // - DONE: targeted followup via POST /interject ("单独追问此席", avoid /retry 409)
+  // - RUNNING / STOPPED / TIMED_OUT: direct single-seat retry via POST /seats/{id}/retry ("重试此席")
+  const interjectGuard = getRoundtableInterjectGuard(rt, { isRemoteWeb });
   for (const s of seats) {
     if (!s) continue;
     const st = String(s.state || '').toLowerCase();
@@ -1906,6 +1955,20 @@ export function renderRoundtableMessagesHtml(rt, {
     const speaker = s.alias ? ('@' + s.alias) : (s.role_badge || s.short_code || s.seat_id || '席位');
     const reason = String(s.error_reason || '').trim()
       || (st === 'timed_out' ? '本轮响应超时，不阻塞其余席位' : '目标会话离线或暂时忙碌');
+    let actionBtnHtml = '';
+    if (!isRemoteWeb && status !== 'CONVERGING') {
+      if (status === 'DONE') {
+        if (!interjectGuard.limitReached) {
+          actionBtnHtml = '<button type="button" class="rt-retry-seat-btn" data-rt-act="followup-seat" data-seat-id="' + escapeHtml(s.seat_id || '')
+            + '" data-seat-alias="' + escapeHtml(s.alias || s.short_code || s.seat_id || '') + '">'
+            + W3_SVG_ROUNDTABLE_RETRY + '<span>单独追问此席</span></button>';
+        }
+      } else {
+        actionBtnHtml = '<button type="button" class="rt-retry-seat-btn" data-rt-act="retry-seat" data-seat-id="' + escapeHtml(s.seat_id || '')
+          + '" data-seat-alias="' + escapeHtml(s.alias || s.short_code || s.seat_id || '') + '">'
+          + W3_SVG_ROUNDTABLE_RETRY + '<span>重试此席</span></button>';
+      }
+    }
     html += '<div class="rt-chat-row is-agent is-failed role-color-' + slot + '" data-rt-failed-seat="' + escapeHtml(s.seat_id || '') + '">'
       + '<span class="rt-avatar md role-color-' + slot + '" aria-hidden="true">'
       + '<span class="rt-avatar-char">' + escapeHtml(initial) + '</span>'
@@ -1916,11 +1979,7 @@ export function renderRoundtableMessagesHtml(rt, {
       + '<div class="rt-failed-body">'
       + '<span class="rt-failed-msg"><strong>' + escapeHtml(speaker) + '</strong> 暂未收到回复（' + escapeHtml(reason) + '）</span>'
       + '</div>'
-      + (!isRemoteWeb
-        ? '<button type="button" class="rt-retry-seat-btn" data-rt-act="retry-seat" data-seat-id="' + escapeHtml(s.seat_id || '')
-          + '" data-seat-alias="' + escapeHtml(s.alias || s.short_code || s.seat_id || '') + '">'
-          + W3_SVG_ROUNDTABLE_RETRY + '<span>重试此席</span></button>'
-        : '')
+      + actionBtnHtml
       + '</div>'
       + '</div>'
       + '</div>';

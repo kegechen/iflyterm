@@ -44,6 +44,7 @@ import {
   renderRoundtableMessagesHtml,
   renderRoundtableSummaryCardHtml,
   getRoundtableInterjectGuard,
+  isRoundtableBusinessNotFound,
   mapRoundtableInterjectError,
   deriveRoundtableMessageMeta,
   buildRoundtableAdoptDraft,
@@ -629,8 +630,11 @@ test('REQ-3e11-585 UI audit P1-1..P1-4 & P2 regressions: zero 扇出, busy canNe
   assert.equal(appSrc.includes('扇出'), false, 'app.js must not contain internal jargon 扇出');
   assert.equal(cssSrc.includes('扇出'), false, 'styles.css must not contain internal jargon 扇出');
   const remoteGuard = getRoundtableInterjectGuard({ roundtable_id: 'rt_r1', status: 'DONE', seats: [{ state: 'replied' }] }, { isRemoteWeb: true });
-  assert.match(remoteGuard.placeholder, /并发派发/);
-  assert.match(remoteGuard.reason, /并发派发/);
+  assert.equal(remoteGuard.canSend, false);
+  assert.equal(remoteGuard.triggerRound, false);
+  assert.equal(remoteGuard.mode, 'remote_readonly');
+  assert.ok(!remoteGuard.placeholder.includes('扇出'));
+  assert.ok(!remoteGuard.reason.includes('扇出'));
 
   // P1-2: RUNNING with busy seats (thinking/queued) hides 再聊一轮 to prevent 409; settled round shows it
   const runningBusyRt = {
@@ -697,4 +701,131 @@ test('REQ-3e11-585 UI audit P1-1..P1-4 & P2 regressions: zero 扇出, busy canNe
     messages: [{ msg_id: 'm1', round: 2, seat_id: 's1', alias: '架构师', color_slot: 'indigo', kind: 'rebuttal', content: '测试轮次徽标' }]
   });
   assert.match(rBadgeMsgHtml, /<span class="rt-voice-round tabular">R2<\/span>/);
+});
+
+test('REQ-3e11-589 P0-1 + P1-1..P1-5 + Temp Web regressions: converging poll, tuple disagreement dedup, state machine 409 fixes, gap backfill, business 404, unified lock & exit seq', () => {
+  const appSrc = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+
+  // P0-1: pollWave3BackgroundPanels polls detail for both RUNNING and CONVERGING independently of active=1 list
+  const pollIdx = appSrc.indexOf('function pollWave3BackgroundPanels(');
+  assert.ok(pollIdx > 0);
+  const pollBlock = appSrc.slice(pollIdx, pollIdx + 1800);
+  assert.match(pollBlock, /activeStatus === 'RUNNING' \|\| activeStatus === 'CONVERGING'/);
+  assert.ok(
+    pollBlock.indexOf('fetchRoundtableDetail(activeId)') < pollBlock.indexOf('fetchRoundtables({ active: true'),
+    'active detail poll must not depend on active=1 list containing the roundtable'
+  );
+
+  // P1-1: Summary card merges dissents & divergences by normalized (point, seat, stance/reason) without swallowing other seats on same point
+  const mergedCardRt = {
+    roundtable_id: 'rt_merge_div',
+    status: 'DONE',
+    current_round: 2,
+    seats: [
+      { seat_id: 's1', alias: '架构师', state: 'replied' },
+      { seat_id: 's2', alias: '后端开发', state: 'replied' }
+    ],
+    summary_card: {
+      consensus: ['使用数据库唯一索引'],
+      dissents: [
+        { seat: '@架构师', color_slot: 'indigo', point: '是否引入 Redis', reason: '保留 5 秒防重层' }
+      ],
+      divergences: [
+        {
+          point: '是否引入 Redis',
+          positions: [
+            { seat: '架构师', color_slot: 'indigo', stance: '保留 5 秒防重层' }, // exact duplicate tuple -> deduped
+            { seat: '@后端开发', color_slot: 'emerald', stance: '一期直连 DB 更稳' } // same point, different seat -> MUST be preserved!
+          ]
+        }
+      ],
+      decisions_needed: ['决定是否引入 Redis']
+    }
+  };
+  const mergedCardHtml = renderRoundtableSummaryCardHtml(mergedCardRt);
+  assert.match(mergedCardHtml, /@架构师 · 保留意见/);
+  assert.match(mergedCardHtml, /@后端开发/);
+  assert.match(mergedCardHtml, /一期直连 DB 更稳/, 'must NOT swallow another seat position on the same divergence point');
+  const dupMatches = mergedCardHtml.match(/保留 5 秒防重层/g) || [];
+  assert.equal(dupMatches.length, 1, 'exact (point, seat, stance/reason) duplicate must be deduplicated');
+  const mergedMd = buildRoundtableSummaryMarkdown(mergedCardRt);
+  assert.match(mergedMd, /一期直连 DB 更稳/);
+  assert.equal((mergedMd.match(/保留 5 秒防重层/g) || []).length, 1);
+
+  // P1-2: canConverge excludes STOPPED; pending seat is busy + renders placeholder; CONVERGING hides retry; DONE switches to followup-seat
+  const stoppedCtrl = renderRoundtableDockCtrlHtml({
+    roundtable_id: 'rt_st',
+    status: 'STOPPED',
+    current_round: 1,
+    max_rounds: 2,
+    seats: [{ seat_id: 's1', alias: '架构师', state: 'replied' }]
+  }, { isRemoteWeb: false });
+  assert.ok(!stoppedCtrl.includes('data-rt-act="converge"'), 'STOPPED roundtable must hide converge button to avoid 409');
+
+  const pendingRt = {
+    roundtable_id: 'rt_pend',
+    status: 'RUNNING',
+    current_round: 1,
+    max_rounds: 2,
+    seats: [
+      { seat_id: 's1', alias: '架构师', state: 'replied' },
+      { seat_id: 's2', alias: '安全官', color_slot: 'coral', state: 'pending' }
+    ],
+    messages: []
+  };
+  assert.equal(getRoundtableSeatStateMeta({ state: 'pending' }).isBusy, true);
+  assert.equal(getRoundtableInterjectGuard(pendingRt).triggerRound, false, 'pending seat must switch interject to trigger_round=false');
+  assert.ok(!renderRoundtableDockCtrlHtml(pendingRt).includes('data-rt-act="next"'), 'pending seat must hide 再聊一轮');
+  const pendingHtml = renderRoundtableMessagesHtml(pendingRt);
+  assert.match(pendingHtml, /is-pending/);
+  assert.match(pendingHtml, /正在准备派发本轮发言指令/);
+
+  const failedSeats = [{ seat_id: 's1', alias: '运维专家', color_slot: 'sky', state: 'failed', error_reason: '离线' }];
+  const convFailedHtml = renderRoundtableMessagesHtml({ roundtable_id: 'rt_cf', status: 'CONVERGING', current_round: 1, seats: failedSeats, messages: [] });
+  assert.ok(!convFailedHtml.includes('data-rt-act="retry-seat"') && !convFailedHtml.includes('data-rt-act="followup-seat"'), 'CONVERGING must hide retry/followup button');
+  const doneFailedHtml = renderRoundtableMessagesHtml({ roundtable_id: 'rt_df', status: 'DONE', current_round: 2, seats: failedSeats, messages: [] });
+  assert.match(doneFailedHtml, /data-rt-act="followup-seat"/, 'DONE failed seat must switch to targeted followup-seat');
+  assert.match(doneFailedHtml, /单独追问此席/);
+  assert.ok(!doneFailedHtml.includes('data-rt-act="retry-seat"'), 'DONE failed seat must NOT call /retry');
+  const doneFailedRemoteHtml = renderRoundtableMessagesHtml({ roundtable_id: 'rt_df', status: 'DONE', current_round: 2, seats: failedSeats, messages: [] }, { isRemoteWeb: true });
+  assert.ok(!doneFailedRemoteHtml.includes('data-rt-act="followup-seat"'), 'Remote Web must hide followup-seat');
+
+  // P1-3: Per-roundtable gap backfill with retry cap & cleanup
+  assert.match(appSrc, /const rtPendingGapBackfill = new Map\(\);/);
+  assert.match(appSrc, /function scheduleRoundtableGapBackfill\(/);
+  assert.match(appSrc, /RT_GAP_BACKFILL_MAX_RETRIES/);
+  assert.match(appSrc, /clearRoundtableGapBackfill\(/);
+
+  // P1-4: Business 404 (not_found / seat_not_found) vs unsupported 404/405
+  const bizRtNotFound = { status: 404, data: { code: 'not_found', error: '未找到指定圆桌会话' } };
+  const bizSeatNotFound = { status: 404, data: { code: 'seat_not_found', error: '未找到指定圆桌席位' } };
+  const legacyNotFound = { status: 404, message: '404 page not found' };
+  const legacy405 = { status: 405, message: 'Method Not Allowed' };
+  assert.equal(isRoundtableBusinessNotFound(bizRtNotFound), true);
+  assert.equal(isRoundtableBusinessNotFound(bizSeatNotFound), true);
+  assert.equal(isRoundtableBusinessNotFound(legacyNotFound), false);
+  assert.equal(mapRoundtableInterjectError(bizRtNotFound).code, 'not_found');
+  assert.equal(mapRoundtableInterjectError(bizRtNotFound).message, '未找到指定圆桌会话');
+  assert.equal(mapRoundtableInterjectError(bizSeatNotFound).code, 'seat_not_found');
+  assert.equal(mapRoundtableInterjectError(bizSeatNotFound).message, '未找到指定圆桌席位');
+  assert.equal(mapRoundtableInterjectError(legacyNotFound).code, 'unsupported');
+  assert.equal(mapRoundtableInterjectError(legacy405).code, 'unsupported');
+  assert.match(appSrc, /!isRoundtableBusinessNotFound\(err\)/);
+
+  // P1-5: Unified per-room rtInFlightIds Set (no split rtActionInFlight/rtInterjectSending) & exitRoundtableView rtOpenSeq++
+  assert.equal(appSrc.includes('rtActionInFlight'), false, 'split lock rtActionInFlight must be removed');
+  assert.equal(appSrc.includes('rtInterjectSending'), false, 'split lock rtInterjectSending must be removed');
+  assert.match(appSrc, /const rtInFlightIds = new Set\(\);/);
+  const exitIdx = appSrc.indexOf('function exitRoundtableView(');
+  assert.ok(exitIdx > 0);
+  const exitHead = appSrc.slice(exitIdx, exitIdx + 240);
+  assert.match(exitHead, /function exitRoundtableView\([^)]*\)\s*\{\s*rtOpenSeq\+\+;/);
+  assert.match(appSrc.slice(exitIdx, exitIdx + 600), /clearRoundtableGapBackfill\(oldId\)/);
+
+  // Temp Web copywriting alignment: launch hint must not claim remote web can click 停止
+  const hintIdx = appSrc.indexOf('class="launch-rt-hint"');
+  assert.ok(hintIdx > 0);
+  const hintSlice = appSrc.slice(hintIdx, hintIdx + 360);
+  assert.match(hintSlice, /公网临时网页仅支持发起最多 2 席 1 轮只读评审/);
+  assert.ok(!hintSlice.includes('任意时刻可点击「停止」立即急停'), 'Temp Web hint must not conflict with hidden stop button');
 });
