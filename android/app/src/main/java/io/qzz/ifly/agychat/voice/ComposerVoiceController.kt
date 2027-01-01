@@ -33,6 +33,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import io.qzz.ifly.agychat.AgyChatApp
 import io.qzz.ifly.agychat.HostSwitchingException
 import io.qzz.ifly.agychat.HostTag
@@ -142,6 +144,8 @@ class ComposerVoiceController(
     private var holdRecordingActive: Boolean = false
     private var holdStartRawX: Float = 0f
     private var holdStartRawY: Float = 0f
+    private var holdMovedBeyondSlop: Boolean = false
+    private var emptyHoldIntercepted: Boolean = false
     private var holdPressRunnable: Runnable? = null
     private var emptyHoldDownEligible: Boolean = false
     private var pendingPermRetryFromHold: Boolean = false
@@ -332,6 +336,8 @@ class ComposerVoiceController(
         clearHoldPendingRunnable()
         holdRecordingActive = false
         dictationCancelArmed = false
+        emptyHoldIntercepted = false
+        holdMovedBeyondSlop = false
         etMessage.parent?.requestDisallowInterceptTouchEvent(false)
         btnVoiceDictate.parent?.requestDisallowInterceptTouchEvent(false)
         if (!engine.isRunning()) return
@@ -369,6 +375,8 @@ class ComposerVoiceController(
         clearHoldPendingRunnable()
         holdRecordingActive = false
         dictationCancelArmed = false
+        emptyHoldIntercepted = false
+        holdMovedBeyondSlop = false
     }
 
     fun updateVisibility() {
@@ -597,9 +605,21 @@ class ComposerVoiceController(
         }
     }
 
-    private fun hideIme() {
-        val imm = activity.getSystemService(Activity.INPUT_METHOD_SERVICE) as? InputMethodManager
-        imm?.hideSoftInputFromWindow(etMessage.windowToken, 0)
+    private fun isImeVisible(view: View): Boolean {
+        return ViewCompat.getRootWindowInsets(view)?.isVisible(WindowInsetsCompat.Type.ime()) == true
+    }
+
+    private fun focusAndShowIme() {
+        if (activity.isFinishing || activity.isDestroyed) return
+        etMessage.requestFocus()
+        val imm = activity.getSystemService(Activity.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
+        if (!imm.showSoftInput(etMessage, InputMethodManager.SHOW_IMPLICIT)) {
+            etMessage.post {
+                if (!activity.isFinishing && !activity.isDestroyed && etMessage.hasFocus()) {
+                    imm.showSoftInput(etMessage, InputMethodManager.SHOW_IMPLICIT)
+                }
+            }
+        }
     }
 
     private fun applyComposerCardRecordingChrome(cancelArmed: Boolean) {
@@ -657,7 +677,11 @@ class ComposerVoiceController(
             startPolishRequest(rawText = raw, style = "structured", currentDraft = "")
         }
 
-        // Empty-composer one-press hold-to-speak (>=220ms) — non-empty composer returns false to preserve system selection/paste.
+        // Empty-composer one-press hold-to-speak (>=220ms) with zero-shift IME invariance:
+        // - Never calls hideIme() during hold recording (IME open stays open; IME closed stays closed).
+        // - When unfocused or IME hidden, intercepts ACTION_DOWN so keyboard does not pop prematurely;
+        //   quick tap (<220ms & <18dp) focuses EditText + pops IME on ACTION_UP.
+        // - Non-empty composer returns false to preserve system text selection/paste.
         etMessage.setOnTouchListener { v, event ->
             val voiceMode = currentOfflineVoiceMode()
             val curText = etMessage.text?.toString().orEmpty()
@@ -666,6 +690,8 @@ class ComposerVoiceController(
                     clearHoldPendingRunnable()
                     holdRecordingActive = false
                     dictationCancelArmed = false
+                    holdMovedBeyondSlop = false
+                    emptyHoldIntercepted = false
                     val eligible = VoiceWave2Logic.shouldAllowEmptyComposerLongPressVoice(
                         voiceMode = voiceMode,
                         draftText = curText,
@@ -679,6 +705,11 @@ class ComposerVoiceController(
                     if (eligible) {
                         holdStartRawX = event.rawX
                         holdStartRawY = event.rawY
+                        emptyHoldIntercepted = VoiceWave2Logic.shouldInterceptEmptyComposerDown(
+                            eligible = true,
+                            hasFocus = etMessage.hasFocus(),
+                            isImeVisible = isImeVisible(v)
+                        )
                         val r = Runnable {
                             holdPressRunnable = null
                             if (!emptyHoldDownEligible || activity.isFinishing || activity.isDestroyed) return@Runnable
@@ -691,15 +722,13 @@ class ComposerVoiceController(
                             v.isPressed = false
                             v.parent?.requestDisallowInterceptTouchEvent(true)
                             v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                            hideIme()
                             holdRecordingActive = true
                             ensureMicPermissionAndStartOfflineHold()
                         }
                         holdPressRunnable = r
-                        mainHandler.postDelayed(r, 220L)
+                        mainHandler.postDelayed(r, VoiceWave2Logic.EMPTY_COMPOSER_HOLD_MS)
                     }
-                    // Always return false on ACTION_DOWN so quick tap (<220ms) focuses EditText and opens keyboard naturally.
-                    false
+                    emptyHoldIntercepted
                 }
                 MotionEvent.ACTION_MOVE -> {
                     if (holdRecordingActive && engine.isRunning()) {
@@ -712,35 +741,61 @@ class ComposerVoiceController(
                         }
                         true
                     } else if (emptyHoldDownEligible && holdPressRunnable != null) {
+                        val slopPx = VoiceWave2Logic.EMPTY_COMPOSER_SLOP_DP * dp
                         val moveX = abs(event.rawX - holdStartRawX)
                         val moveY = abs(event.rawY - holdStartRawY)
-                        if (moveX > 18 * dp || moveY > 18 * dp) {
+                        if (moveX >= slopPx || moveY >= slopPx) {
+                            holdMovedBeyondSlop = true
                             clearHoldPendingRunnable()
                         }
-                        false
+                        emptyHoldIntercepted
                     } else {
-                        false
+                        emptyHoldIntercepted
                     }
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val wasIntercepted = emptyHoldIntercepted
+                    val wasRecording = holdRecordingActive
+                    val wasCancelArmed = dictationCancelArmed
+                    val wasMoved = holdMovedBeyondSlop
+                    val heldMs = (event.eventTime - event.downTime).coerceAtLeast(0L)
                     clearHoldPendingRunnable()
-                    if (holdRecordingActive) {
-                        v.parent?.requestDisallowInterceptTouchEvent(false)
-                        v.cancelLongPress()
-                        v.isPressed = false
-                        val wasCancel = dictationCancelArmed || event.actionMasked == MotionEvent.ACTION_CANCEL
-                        holdRecordingActive = false
-                        dictationCancelArmed = false
-                        if (engine.isRunning()) {
-                            if (wasCancel) engine.cancel() else engine.finish()
+                    holdRecordingActive = false
+                    dictationCancelArmed = false
+                    emptyHoldIntercepted = false
+                    holdMovedBeyondSlop = false
+
+                    val outcome = VoiceWave2Logic.resolveEmptyComposerTouchUp(
+                        holdRecordingActive = wasRecording,
+                        dictationCancelArmed = wasCancelArmed,
+                        isActionCancel = event.actionMasked == MotionEvent.ACTION_CANCEL,
+                        interceptedDown = wasIntercepted,
+                        heldMs = heldMs,
+                        movedBeyondSlop = wasMoved
+                    )
+                    when (outcome) {
+                        VoiceWave2Logic.EmptyComposerTouchUpOutcome.FINISH_DICTATION -> {
+                            v.parent?.requestDisallowInterceptTouchEvent(false)
+                            v.cancelLongPress()
+                            v.isPressed = false
+                            if (engine.isRunning()) engine.finish()
+                            true
                         }
-                        // Consume UP so Android does not open long-press context menu after release.
-                        true
-                    } else {
-                        false
+                        VoiceWave2Logic.EmptyComposerTouchUpOutcome.CANCEL_DICTATION -> {
+                            v.parent?.requestDisallowInterceptTouchEvent(false)
+                            v.cancelLongPress()
+                            v.isPressed = false
+                            if (engine.isRunning()) engine.cancel()
+                            true
+                        }
+                        VoiceWave2Logic.EmptyComposerTouchUpOutcome.TAP_TO_TYPE -> {
+                            focusAndShowIme()
+                            true
+                        }
+                        VoiceWave2Logic.EmptyComposerTouchUpOutcome.NOOP -> wasIntercepted
                     }
                 }
-                else -> false
+                else -> emptyHoldIntercepted
             }
         }
 
@@ -774,7 +829,6 @@ class ComposerVoiceController(
                             if (activity.isFinishing || activity.isDestroyed) return@Runnable
                             v.parent?.requestDisallowInterceptTouchEvent(true)
                             v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                            hideIme()
                             holdRecordingActive = true
                             ensureMicPermissionAndStartOfflineHold()
                         }
@@ -834,6 +888,9 @@ class ComposerVoiceController(
             PackageManager.PERMISSION_GRANTED
         if (!granted) {
             holdRecordingActive = false
+            dictationCancelArmed = false
+            etMessage.parent?.requestDisallowInterceptTouchEvent(false)
+            btnVoiceDictate.parent?.requestDisallowInterceptTouchEvent(false)
             pendingPermRetryFromHold = true
             requestMicPermission()
             return

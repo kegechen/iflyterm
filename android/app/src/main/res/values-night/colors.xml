@@ -26,6 +26,7 @@
     <color name="text_primary">#F0F4F8</color>
     <color name="text_secondary">#94A3B8</color>
     <color name="text_muted">#8B9BB2</color>
+    <color name="composer_voice_hint">#7E8FA6</color>
     <color name="icon_primary">#E8EEF5</color>
     <color name="icon_secondary">#94A3B8</color>
 

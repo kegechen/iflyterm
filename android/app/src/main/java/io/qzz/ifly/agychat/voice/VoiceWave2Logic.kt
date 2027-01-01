@@ -388,6 +388,50 @@ object VoiceWave2Logic {
             !isDictating
     }
 
+    const val EMPTY_COMPOSER_HOLD_MS = 220L
+    const val EMPTY_COMPOSER_SLOP_DP = 18f
+
+    enum class EmptyComposerTouchUpOutcome {
+        FINISH_DICTATION,
+        CANCEL_DICTATION,
+        TAP_TO_TYPE,
+        NOOP
+    }
+
+    /**
+     * When empty composer is eligible for hold-to-speak and IME is not already open on the focused
+     * EditText, intercept ACTION_DOWN so Android never prematurely pops the keyboard during a hold.
+     */
+    fun shouldInterceptEmptyComposerDown(
+        eligible: Boolean,
+        hasFocus: Boolean,
+        isImeVisible: Boolean
+    ): Boolean = eligible && !(hasFocus && isImeVisible)
+
+    /**
+     * Resolves ACTION_UP / ACTION_CANCEL after an empty-composer touch gesture:
+     * - If hold recording started: finish (or cancel if swiped up / ACTION_CANCEL).
+     * - If intercepted before 220ms with <18dp movement on ACTION_UP: treat as quick tap to focus & show IME.
+     * - Otherwise: no-op (never pop IME after dragging away or cancel).
+     */
+    fun resolveEmptyComposerTouchUp(
+        holdRecordingActive: Boolean,
+        dictationCancelArmed: Boolean,
+        isActionCancel: Boolean,
+        interceptedDown: Boolean,
+        heldMs: Long,
+        movedBeyondSlop: Boolean
+    ): EmptyComposerTouchUpOutcome = when {
+        holdRecordingActive && (dictationCancelArmed || isActionCancel) ->
+            EmptyComposerTouchUpOutcome.CANCEL_DICTATION
+        holdRecordingActive ->
+            EmptyComposerTouchUpOutcome.FINISH_DICTATION
+        interceptedDown && !isActionCancel && !movedBeyondSlop && heldMs in 0L until EMPTY_COMPOSER_HOLD_MS ->
+            EmptyComposerTouchUpOutcome.TAP_TO_TYPE
+        else ->
+            EmptyComposerTouchUpOutcome.NOOP
+    }
+
     fun shouldShowCompactMicInToolbar(
         voiceMode: OfflineComposerVoiceMode,
         hasPayload: Boolean

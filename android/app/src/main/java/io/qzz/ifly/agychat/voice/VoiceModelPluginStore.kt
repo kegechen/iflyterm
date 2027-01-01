@@ -33,6 +33,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
@@ -214,93 +215,215 @@ object VoiceModelPluginStore {
     data class DownloadProgress(
         val stage: String,
         val bytesDone: Long,
-        val bytesTotal: Long
+        val bytesTotal: Long,
+        val speedBps: Long = 0L,
+        val verifying: Boolean = false
     )
 
     data class BackgroundInstallState(
         val active: Boolean = false,
+        val paused: Boolean = false,
+        val verifying: Boolean = false,
         val packId: String = "",
         val packName: String = "",
         val stage: String = "",
         val bytesDone: Long = 0L,
         val bytesTotal: Long = 0L,
+        val speedBps: Long = 0L,
+        val hasPartialCache: Boolean = false,
         val completedPackId: String = "",
         val errorMessage: String = ""
     )
 
     private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val installStateLock = Any()
+    @Volatile
     private var bgInstallJob: Job? = null
     private val installRunSeq = AtomicLong(0L)
     private val _installState = MutableStateFlow(BackgroundInstallState())
     val installState: StateFlow<BackgroundInstallState> = _installState
 
+    private fun packCacheDir(context: Context): File = File(pluginsRootDir(context), ".dl_cache")
+
+    private fun packVadPartFile(context: Context, packId: String): File =
+        File(packCacheDir(context), "${packId}_vad.onnx.part")
+
+    private fun packAsrPartFile(context: Context, packId: String): File =
+        File(packCacheDir(context), "${packId}_asr.tar.bz2.part")
+
+    fun getPackExpectedTotalBytes(pack: VoiceModelPack): Long =
+        (pack.vadArtifact.sizeBytes.coerceAtLeast(0L) + pack.asrArtifact.sizeBytes.coerceAtLeast(0L))
+
+    fun getPackPartialBytes(context: Context, pack: VoiceModelPack): Long {
+        if (!isSafePackId(pack.id)) return 0L
+        val vadLen = packVadPartFile(context, pack.id).takeIf { it.isFile }?.length() ?: 0L
+        val asrLen = packAsrPartFile(context, pack.id).takeIf { it.isFile }?.length() ?: 0L
+        val expected = getPackExpectedTotalBytes(pack)
+        val sum = vadLen + asrLen
+        return if (expected > 0L) sum.coerceAtMost(expected) else sum
+    }
+
+    fun deletePackPartialFiles(context: Context, packId: String) {
+        if (!isSafePackId(packId)) return
+        runCatching { packVadPartFile(context, packId).delete() }
+        runCatching { packAsrPartFile(context, packId).delete() }
+    }
+
     fun startBackgroundInstall(context: Context, pack: VoiceModelPack) {
         val appCtx = context.applicationContext
-        val runId = installRunSeq.incrementAndGet()
-        bgInstallJob?.cancel()
-        cancelActiveDownload()
-        _installState.value = BackgroundInstallState(
-            active = true,
-            packId = pack.id,
-            packName = pack.displayName,
-            stage = "准备下载 ${pack.displayName}..."
-        )
-        bgInstallJob = bgScope.launch {
+        val expectedTotal = getPackExpectedTotalBytes(pack)
+        val existingPart = getPackPartialBytes(appCtx, pack)
+        val prevJob: Job?
+        val runId: Long
+        synchronized(installStateLock) {
+            runId = installRunSeq.incrementAndGet()
+            prevJob = bgInstallJob
+            prevJob?.cancel()
+            cancelActiveDownload()
+            _installState.value = BackgroundInstallState(
+                active = true,
+                paused = false,
+                verifying = false,
+                packId = pack.id,
+                packName = pack.displayName,
+                stage = "正在测速镜像源…",
+                bytesDone = existingPart,
+                bytesTotal = expectedTotal,
+                speedBps = 0L,
+                hasPartialCache = existingPart > 0L
+            )
+        }
+        val newJob = bgScope.launch {
+            runCatching { prevJob?.cancelAndJoin() }
+            if (installRunSeq.get() != runId || !isActive) return@launch
             try {
                 installPack(
                     context = appCtx,
                     pack = pack,
                     isCancelled = { installRunSeq.get() != runId || !isActive }
                 ) { p ->
+                    synchronized(installStateLock) {
+                        if (installRunSeq.get() == runId) {
+                            _installState.value = BackgroundInstallState(
+                                active = true,
+                                paused = false,
+                                verifying = p.verifying,
+                                packId = pack.id,
+                                packName = pack.displayName,
+                                stage = p.stage,
+                                bytesDone = p.bytesDone,
+                                bytesTotal = if (p.bytesTotal > 0L) p.bytesTotal else expectedTotal,
+                                speedBps = p.speedBps,
+                                hasPartialCache = p.bytesDone > 0L
+                            )
+                        }
+                    }
+                }
+                synchronized(installStateLock) {
                     if (installRunSeq.get() == runId) {
                         _installState.value = BackgroundInstallState(
-                            active = true,
+                            active = false,
                             packId = pack.id,
                             packName = pack.displayName,
-                            stage = p.stage,
-                            bytesDone = p.bytesDone,
-                            bytesTotal = p.bytesTotal
+                            completedPackId = pack.id
                         )
                     }
                 }
-                if (installRunSeq.get() == runId) {
-                    _installState.value = BackgroundInstallState(
-                        active = false,
-                        packId = pack.id,
-                        packName = pack.displayName,
-                        completedPackId = pack.id
-                    )
-                }
             } catch (ce: CancellationException) {
-                if (installRunSeq.get() == runId) {
-                    _installState.value = BackgroundInstallState(active = false)
+                synchronized(installStateLock) {
+                    if (installRunSeq.get() == runId) {
+                        _installState.value = BackgroundInstallState(active = false)
+                    }
                 }
                 throw ce
             } catch (t: Throwable) {
-                if (installRunSeq.get() == runId) {
-                    _installState.value = BackgroundInstallState(
-                        active = false,
-                        packId = pack.id,
-                        packName = pack.displayName,
-                        errorMessage = t.message ?: "下载失败，请检查网络或检查镜像源列表"
-                    )
+                val partBytes = getPackPartialBytes(appCtx, pack)
+                synchronized(installStateLock) {
+                    if (installRunSeq.get() == runId) {
+                        _installState.value = BackgroundInstallState(
+                            active = false,
+                            paused = false,
+                            verifying = false,
+                            packId = pack.id,
+                            packName = pack.displayName,
+                            bytesDone = partBytes,
+                            bytesTotal = expectedTotal,
+                            speedBps = 0L,
+                            hasPartialCache = partBytes > 0L,
+                            errorMessage = t.message ?: "下载失败，请检查网络或切换镜像源"
+                        )
+                    }
+                }
+            }
+        }
+        synchronized(installStateLock) {
+            if (installRunSeq.get() == runId) {
+                bgInstallJob = newJob
+            }
+        }
+    }
+
+    fun pauseBackgroundInstall(context: Context) {
+        val appCtx = context.applicationContext
+        synchronized(installStateLock) {
+            val cur = _installState.value
+            if (!cur.active || cur.verifying) return
+            installRunSeq.incrementAndGet()
+            bgInstallJob?.cancel()
+            cancelActiveDownload()
+            val pack = BUILTIN_PACKS.firstOrNull { it.id == cur.packId }
+            val diskBytes = if (pack != null) getPackPartialBytes(appCtx, pack) else cur.bytesDone
+            val totalBytes = if (cur.bytesTotal > 0L) cur.bytesTotal else (pack?.let { getPackExpectedTotalBytes(it) } ?: 0L)
+            val effectiveDone = maxOf(diskBytes, cur.bytesDone).let { d ->
+                if (totalBytes > 0L) d.coerceAtMost(totalBytes) else d
+            }
+            _installState.value = cur.copy(
+                active = false,
+                paused = true,
+                verifying = false,
+                stage = "已暂停",
+                bytesDone = effectiveDone,
+                bytesTotal = totalBytes,
+                speedBps = 0L,
+                hasPartialCache = effectiveDone > 0L,
+                errorMessage = ""
+            )
+        }
+    }
+
+    fun cancelBackgroundInstall(context: Context? = null, explicitPackId: String = "") {
+        val appCtx = context?.applicationContext
+        val prevPackId: String
+        val prevJob: Job?
+        val cancelSeq: Long
+        synchronized(installStateLock) {
+            prevPackId = explicitPackId.ifBlank { _installState.value.packId }
+            cancelSeq = installRunSeq.incrementAndGet()
+            prevJob = bgInstallJob
+            bgInstallJob = null
+            prevJob?.cancel()
+            cancelActiveDownload()
+            _installState.value = BackgroundInstallState(active = false)
+        }
+        if (appCtx != null && prevPackId.isNotBlank()) {
+            deletePackPartialFiles(appCtx, prevPackId)
+            if (prevJob != null) {
+                bgScope.launch {
+                    runCatching { prevJob.cancelAndJoin() }
+                    if (installRunSeq.get() == cancelSeq) {
+                        deletePackPartialFiles(appCtx, prevPackId)
+                    }
                 }
             }
         }
     }
 
-    fun cancelBackgroundInstall() {
-        installRunSeq.incrementAndGet()
-        bgInstallJob?.cancel()
-        bgInstallJob = null
-        cancelActiveDownload()
-        _installState.value = BackgroundInstallState(active = false)
-    }
-
     fun clearInstallFeedback() {
-        val cur = _installState.value
-        if (!cur.active && (cur.completedPackId.isNotEmpty() || cur.errorMessage.isNotEmpty())) {
-            _installState.value = BackgroundInstallState(active = false)
+        synchronized(installStateLock) {
+            val cur = _installState.value
+            if (!cur.active && !cur.paused && (cur.completedPackId.isNotEmpty() || cur.errorMessage.isNotEmpty())) {
+                _installState.value = BackgroundInstallState(active = false)
+            }
         }
     }
 
@@ -313,10 +436,13 @@ object VoiceModelPluginStore {
 
     data class SpeakerModelInstallState(
         val active: Boolean = false,
+        val paused: Boolean = false,
         val verifying: Boolean = false,
         val stage: String = "",
         val bytesDone: Long = 0L,
         val bytesTotal: Long = 0L,
+        val speedBps: Long = 0L,
+        val hasPartialCache: Boolean = false,
         val completed: Boolean = false,
         val errorMessage: String = ""
     )
@@ -324,6 +450,7 @@ object VoiceModelPluginStore {
     private val _speakerModelInstallState = MutableStateFlow(SpeakerModelInstallState())
     val speakerModelInstallState: StateFlow<SpeakerModelInstallState> = _speakerModelInstallState
 
+    private val speakerStateLock = Any()
     private val speakerInstallRunSeq = AtomicLong(0L)
     private val activeSpeakerDownloadCall = AtomicReference<Call?>(null)
     private val activeSpeakerRaceCalls = CopyOnWriteArrayList<Call>()
@@ -345,6 +472,19 @@ object VoiceModelPluginStore {
     )
 
     fun speakerModelsRootDir(context: Context): File = File(context.filesDir, "voice_speaker_models")
+
+    private fun speakerPartFile(context: Context): File =
+        File(File(speakerModelsRootDir(context), ".dl_cache"), "${SPEAKER_MODEL_DIR_ID}.onnx.part")
+
+    fun getSpeakerModelPartialBytes(context: Context): Long {
+        val f = speakerPartFile(context)
+        if (!f.isFile) return 0L
+        return f.length().coerceIn(0L, SPEAKER_MODEL_ARTIFACT.sizeBytes)
+    }
+
+    private fun deleteSpeakerModelPartialFile(context: Context) {
+        runCatching { speakerPartFile(context).delete() }
+    }
 
     /**
      * Resolves the verified on-device speaker verification `.onnx` model, enforcing existence,
@@ -372,83 +512,165 @@ object VoiceModelPluginStore {
     fun isSpeakerModelInstalled(context: Context): Boolean = resolveSpeakerModelFile(context) != null
 
     fun uninstallSpeakerModel(context: Context) {
-        cancelSpeakerModelDownload()
+        cancelSpeakerModelDownload(context)
         runCatching { File(speakerModelsRootDir(context), SPEAKER_MODEL_DIR_ID).deleteRecursively() }
     }
 
     fun startSpeakerModelDownload(context: Context) {
         val appCtx = context.applicationContext
-        val cur = _speakerModelInstallState.value
-        if (cur.active) return
-        val runId = speakerInstallRunSeq.incrementAndGet()
-        speakerInstallJob?.cancel()
-        _speakerModelInstallState.value = SpeakerModelInstallState(
-            active = true,
-            stage = "正在测速镜像源...",
-            bytesDone = 0L,
-            bytesTotal = SPEAKER_MODEL_ARTIFACT.sizeBytes
-        )
-        speakerInstallJob = bgScope.launch {
+        val existingPart = getSpeakerModelPartialBytes(appCtx)
+        val prevJob: Job?
+        val runId: Long
+        synchronized(speakerStateLock) {
+            if (_speakerModelInstallState.value.active) return
+            runId = speakerInstallRunSeq.incrementAndGet()
+            prevJob = speakerInstallJob
+            prevJob?.cancel()
+            _speakerModelInstallState.value = SpeakerModelInstallState(
+                active = true,
+                paused = false,
+                verifying = false,
+                stage = "正在测速镜像源…",
+                bytesDone = existingPart,
+                bytesTotal = SPEAKER_MODEL_ARTIFACT.sizeBytes,
+                speedBps = 0L,
+                hasPartialCache = existingPart > 0L
+            )
+        }
+        val newJob = bgScope.launch {
+            runCatching { prevJob?.cancelAndJoin() }
+            if (speakerInstallRunSeq.get() != runId || !isActive) return@launch
             try {
                 installSpeakerModel(
                     context = appCtx,
                     isCancelled = { speakerInstallRunSeq.get() != runId || !isActive }
-                ) { stage, done, total, verifying ->
+                ) { stage, done, total, speedBps, verifying ->
+                    synchronized(speakerStateLock) {
+                        if (speakerInstallRunSeq.get() == runId) {
+                            _speakerModelInstallState.value = SpeakerModelInstallState(
+                                active = true,
+                                paused = false,
+                                verifying = verifying,
+                                stage = stage,
+                                bytesDone = done,
+                                bytesTotal = if (total > 0L) total else SPEAKER_MODEL_ARTIFACT.sizeBytes,
+                                speedBps = speedBps,
+                                hasPartialCache = done > 0L
+                            )
+                        }
+                    }
+                }
+                synchronized(speakerStateLock) {
                     if (speakerInstallRunSeq.get() == runId) {
                         _speakerModelInstallState.value = SpeakerModelInstallState(
-                            active = true,
-                            verifying = verifying,
-                            stage = stage,
-                            bytesDone = done,
-                            bytesTotal = if (total > 0L) total else SPEAKER_MODEL_ARTIFACT.sizeBytes
+                            active = false,
+                            completed = true
                         )
                     }
                 }
-                if (speakerInstallRunSeq.get() == runId) {
-                    _speakerModelInstallState.value = SpeakerModelInstallState(
-                        active = false,
-                        completed = true
-                    )
-                }
             } catch (ce: CancellationException) {
-                if (speakerInstallRunSeq.get() == runId) {
-                    _speakerModelInstallState.value = SpeakerModelInstallState(active = false)
+                synchronized(speakerStateLock) {
+                    if (speakerInstallRunSeq.get() == runId) {
+                        _speakerModelInstallState.value = SpeakerModelInstallState(active = false)
+                    }
                 }
                 throw ce
             } catch (t: Throwable) {
-                if (speakerInstallRunSeq.get() == runId) {
-                    _speakerModelInstallState.value = SpeakerModelInstallState(
-                        active = false,
-                        errorMessage = t.message ?: "声纹模型下载失败，请检查网络或切换镜像源"
-                    )
+                val partBytes = getSpeakerModelPartialBytes(appCtx)
+                synchronized(speakerStateLock) {
+                    if (speakerInstallRunSeq.get() == runId) {
+                        _speakerModelInstallState.value = SpeakerModelInstallState(
+                            active = false,
+                            paused = false,
+                            verifying = false,
+                            bytesDone = partBytes,
+                            bytesTotal = SPEAKER_MODEL_ARTIFACT.sizeBytes,
+                            speedBps = 0L,
+                            hasPartialCache = partBytes > 0L,
+                            errorMessage = t.message ?: "声纹模型下载失败，请检查网络或切换镜像源"
+                        )
+                    }
+                }
+            }
+        }
+        synchronized(speakerStateLock) {
+            if (speakerInstallRunSeq.get() == runId) {
+                speakerInstallJob = newJob
+            }
+        }
+    }
+
+    fun pauseSpeakerModelDownload(context: Context) {
+        val appCtx = context.applicationContext
+        synchronized(speakerStateLock) {
+            val cur = _speakerModelInstallState.value
+            if (!cur.active || cur.verifying) return
+            speakerInstallRunSeq.incrementAndGet()
+            speakerInstallJob?.cancel()
+            runCatching { activeSpeakerDownloadCall.getAndSet(null)?.cancel() }
+            for (c in activeSpeakerRaceCalls) {
+                runCatching { c.cancel() }
+            }
+            activeSpeakerRaceCalls.clear()
+            val diskBytes = getSpeakerModelPartialBytes(appCtx)
+            val totalBytes = if (cur.bytesTotal > 0L) cur.bytesTotal else SPEAKER_MODEL_ARTIFACT.sizeBytes
+            val effectiveDone = maxOf(diskBytes, cur.bytesDone).coerceAtMost(totalBytes)
+            _speakerModelInstallState.value = cur.copy(
+                active = false,
+                paused = true,
+                verifying = false,
+                stage = "已暂停",
+                bytesDone = effectiveDone,
+                bytesTotal = totalBytes,
+                speedBps = 0L,
+                hasPartialCache = effectiveDone > 0L,
+                errorMessage = ""
+            )
+        }
+    }
+
+    fun cancelSpeakerModelDownload(context: Context? = null) {
+        val appCtx = context?.applicationContext
+        val prevJob: Job?
+        val cancelSeq: Long
+        synchronized(speakerStateLock) {
+            cancelSeq = speakerInstallRunSeq.incrementAndGet()
+            prevJob = speakerInstallJob
+            speakerInstallJob = null
+            prevJob?.cancel()
+            runCatching { activeSpeakerDownloadCall.getAndSet(null)?.cancel() }
+            for (c in activeSpeakerRaceCalls) {
+                runCatching { c.cancel() }
+            }
+            activeSpeakerRaceCalls.clear()
+            _speakerModelInstallState.value = SpeakerModelInstallState(active = false)
+        }
+        if (appCtx != null) {
+            deleteSpeakerModelPartialFile(appCtx)
+            if (prevJob != null) {
+                bgScope.launch {
+                    runCatching { prevJob.cancelAndJoin() }
+                    if (speakerInstallRunSeq.get() == cancelSeq) {
+                        deleteSpeakerModelPartialFile(appCtx)
+                    }
                 }
             }
         }
     }
 
-    fun cancelSpeakerModelDownload() {
-        speakerInstallRunSeq.incrementAndGet()
-        speakerInstallJob?.cancel()
-        speakerInstallJob = null
-        runCatching { activeSpeakerDownloadCall.getAndSet(null)?.cancel() }
-        for (c in activeSpeakerRaceCalls) {
-            runCatching { c.cancel() }
-        }
-        activeSpeakerRaceCalls.clear()
-        _speakerModelInstallState.value = SpeakerModelInstallState(active = false)
-    }
-
     fun clearSpeakerModelFeedback() {
-        val cur = _speakerModelInstallState.value
-        if (!cur.active && (cur.completed || cur.errorMessage.isNotEmpty())) {
-            _speakerModelInstallState.value = SpeakerModelInstallState(active = false)
+        synchronized(speakerStateLock) {
+            val cur = _speakerModelInstallState.value
+            if (!cur.active && !cur.paused && (cur.completed || cur.errorMessage.isNotEmpty())) {
+                _speakerModelInstallState.value = SpeakerModelInstallState(active = false)
+            }
         }
     }
 
     fun installSpeakerModel(
         context: Context,
         isCancelled: () -> Boolean = { false },
-        onProgress: (stage: String, bytesDone: Long, bytesTotal: Long, verifying: Boolean) -> Unit
+        onProgress: (stage: String, bytesDone: Long, bytesTotal: Long, speedBps: Long, verifying: Boolean) -> Unit
     ): File {
         validateArtifactStrict(SPEAKER_MODEL_ARTIFACT)
         val root = speakerModelsRootDir(context).apply { mkdirs() }
@@ -459,8 +681,10 @@ object VoiceModelPluginStore {
             if (isCancelled()) throw CancellationException("下载已取消")
             tmpDir.mkdirs()
 
+            val partFile = File(cacheDir, "${SPEAKER_MODEL_DIR_ID}.onnx.part")
+            val existingPart = partFile.takeIf { it.isFile }?.length()?.coerceAtMost(SPEAKER_MODEL_ARTIFACT.sizeBytes) ?: 0L
             val allCount = allMirrorOptions(context).size
-            onProgress("正在测速 $allCount 个镜像源...", 0L, SPEAKER_MODEL_ARTIFACT.sizeBytes, false)
+            onProgress("正在测速 $allCount 个镜像源…", existingPart, SPEAKER_MODEL_ARTIFACT.sizeBytes, 0L, false)
             val raced = raceMirrorsBlocking(
                 context = context,
                 sampleOfficialUrl = SPEAKER_MODEL_ARTIFACT.officialUrl,
@@ -469,26 +693,24 @@ object VoiceModelPluginStore {
                 raceCallsRegistry = activeSpeakerRaceCalls
             )
             if (isCancelled()) throw CancellationException("下载已取消")
-            val winner = raced.firstOrNull { it.ok }
-            val winnerTag = if (winner != null) "（${winner.option.shortName}）" else ""
             val orderedMirrors = raced.map { it.option.url }
 
-            val partFile = File(cacheDir, "${SPEAKER_MODEL_DIR_ID}.onnx.part")
             downloadWithResumeAndVerify(
                 artifact = SPEAKER_MODEL_ARTIFACT,
                 destFile = partFile,
                 orderedMirrorUrls = orderedMirrors,
                 stageLabel = "下载声纹模型 (28 MB)",
                 isCancelled = isCancelled,
-                callRef = activeSpeakerDownloadCall
-            ) { done, total ->
-                val verifying = total > 0L && done >= total
-                val label = if (verifying) "正在校验 SHA-256..." else "正在下载声纹模型$winnerTag"
-                onProgress(label, done, total, verifying)
+                callRef = activeSpeakerDownloadCall,
+                onVerifying = {
+                    onProgress("正在校验文件完整性…", SPEAKER_MODEL_ARTIFACT.sizeBytes, SPEAKER_MODEL_ARTIFACT.sizeBytes, 0L, true)
+                }
+            ) { done, total, speedBps ->
+                onProgress("", done, total, speedBps, false)
             }
             if (isCancelled()) throw CancellationException("下载已取消")
 
-            onProgress("正在写入模型文件…", SPEAKER_MODEL_ARTIFACT.sizeBytes, SPEAKER_MODEL_ARTIFACT.sizeBytes, true)
+            onProgress("正在写入模型文件…", SPEAKER_MODEL_ARTIFACT.sizeBytes, SPEAKER_MODEL_ARTIFACT.sizeBytes, 0L, true)
             val targetModel = File(tmpDir, "model.onnx")
             partFile.copyTo(targetModel, overwrite = true)
             val marker = JSONObject().apply {
@@ -1267,9 +1489,14 @@ object VoiceModelPluginStore {
             if (isCancelled()) throw CancellationException("下载已取消")
             tmpDir.mkdirs()
 
+            val vadSize = pack.vadArtifact.sizeBytes.coerceAtLeast(0L)
+            val asrSize = pack.asrArtifact.sizeBytes.coerceAtLeast(0L)
+            val combinedTotal = vadSize + asrSize
+            val existingPart = getPackPartialBytes(context, pack)
+
             // 0. Race all configured mirrors (reusing a fresh <60s manual speed test if available).
             val allCount = allMirrorOptions(context).size
-            onProgress(DownloadProgress("正在竞速测速 $allCount 个镜像源...", 0L, 0L))
+            onProgress(DownloadProgress("正在测速 $allCount 个镜像源…", existingPart, combinedTotal, 0L, false))
             val raced = raceMirrorsBlocking(
                 context = context,
                 sampleOfficialUrl = pack.asrArtifact.officialUrl,
@@ -1277,38 +1504,46 @@ object VoiceModelPluginStore {
                 isCancelled = isCancelled
             )
             if (isCancelled()) throw CancellationException("下载已取消")
-            val winner = raced.firstOrNull { it.ok }
-            val winnerTag = if (winner != null) "（${winner.option.shortName} · ${winner.latencyMs}ms）" else ""
-            if (winner != null) {
-                onProgress(DownloadProgress("已选最快源 ${winner.option.shortName} (${winner.latencyMs}ms)", 0L, 0L))
-            }
             val orderedMirrors = raced.map { it.option.url }
 
             // 1. Download + SHA-256 verify Silero VAD
             val vadCacheFile = File(cacheDir, "${pack.id}_vad.onnx.part")
+            val existingAsrLen = File(cacheDir, "${pack.id}_asr.tar.bz2.part").takeIf { it.isFile }?.length() ?: 0L
             downloadWithResumeAndVerify(
                 artifact = pack.vadArtifact,
                 destFile = vadCacheFile,
                 orderedMirrorUrls = orderedMirrors,
                 stageLabel = "下载语音检测组件 (0.6 MB)",
-                isCancelled = isCancelled
-            ) { done, total -> onProgress(DownloadProgress("下载语音检测组件$winnerTag", done, total)) }
+                isCancelled = isCancelled,
+                onVerifying = {
+                    onProgress(DownloadProgress("正在校验语音检测组件…", vadSize + existingAsrLen, combinedTotal, 0L, true))
+                }
+            ) { done, _, speedBps ->
+                onProgress(DownloadProgress("", done + existingAsrLen, combinedTotal, speedBps, false))
+            }
             if (isCancelled()) throw CancellationException("下载已取消")
             vadCacheFile.copyTo(File(tmpDir, "silero_vad.onnx"), overwrite = true)
 
             // 2. Download + SHA-256 verify streaming ASR tar.bz2
             val asrCacheFile = File(cacheDir, "${pack.id}_asr.tar.bz2.part")
+            val actualVadLen = vadCacheFile.length().coerceAtLeast(vadSize)
             downloadWithResumeAndVerify(
                 artifact = pack.asrArtifact,
                 destFile = asrCacheFile,
                 orderedMirrorUrls = orderedMirrors,
                 stageLabel = "下载语音模型 (${pack.totalSizeMB} MB)",
-                isCancelled = isCancelled
-            ) { done, total -> onProgress(DownloadProgress("下载语音模型$winnerTag", done, total)) }
+                isCancelled = isCancelled,
+                onVerifying = {
+                    onProgress(DownloadProgress("正在校验文件完整性…", combinedTotal, combinedTotal, 0L, true))
+                }
+            ) { done, total, speedBps ->
+                val effectiveTotal = if (total > 0L) actualVadLen + total else combinedTotal
+                onProgress(DownloadProgress("", actualVadLen + done, effectiveTotal, speedBps, false))
+            }
             if (isCancelled()) throw CancellationException("下载已取消")
 
             // 3. Extract safely with TarSlip canonical containment check
-            onProgress(DownloadProgress("校验并解压模型文件...", 0L, 0L))
+            onProgress(DownloadProgress("正在校验并解压模型文件…", combinedTotal, combinedTotal, 0L, true))
             val asrDir = File(tmpDir, "asr").apply { mkdirs() }
             extractTarBz2Safely(asrCacheFile, asrDir)
 
@@ -1437,17 +1672,9 @@ object VoiceModelPluginStore {
         stageLabel: String,
         isCancelled: () -> Boolean = { false },
         callRef: AtomicReference<Call?> = activeDownloadCall,
-        onProgress: (Long, Long) -> Unit
+        onVerifying: () -> Unit = {},
+        onProgress: (bytesDone: Long, bytesTotal: Long, speedBps: Long) -> Unit
     ) {
-        if (isCancelled()) throw CancellationException("下载已取消")
-        // Fast path: already cached and SHA-256 matches
-        if (destFile.isFile && destFile.length() > 0L) {
-            if (computeFileSha256(destFile).equals(artifact.sha256, ignoreCase = true)) {
-                onProgress(destFile.length(), destFile.length())
-                return
-            }
-        }
-
         val candidates = ArrayList<String>()
         for (mirrorUrl in orderedMirrorUrls) {
             val target = buildArtifactUrlForMirror(mirrorUrl, artifact.officialUrl)
@@ -1458,29 +1685,22 @@ object VoiceModelPluginStore {
         for (m in artifact.mirrorUrls) {
             if (m.startsWith("https://", ignoreCase = true) && m !in candidates) candidates.add(m)
         }
-        if (artifact.officialUrl !in candidates) candidates.add(artifact.officialUrl)
-
-        var lastErr: Exception? = null
-        for (url in candidates) {
-            if (isCancelled()) throw CancellationException("下载已取消")
-            if (!url.startsWith("https://", ignoreCase = true)) continue
-            try {
-                downloadSingleUrlWithResume(url, destFile, artifact.sizeBytes, isCancelled, callRef, onProgress)
-                if (isCancelled()) throw CancellationException("下载已取消")
-                val actualSha = computeFileSha256(destFile)
-                if (!actualSha.equals(artifact.sha256, ignoreCase = true)) {
-                    destFile.delete()
-                    throw IOException("$stageLabel SHA-256 校验失败（已自动删除损坏文件）")
-                }
-                return
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (e: Exception) {
-                if (isCancelled()) throw CancellationException("下载已取消")
-                lastErr = e
-            }
+        if (artifact.officialUrl.startsWith("https://", ignoreCase = true) && artifact.officialUrl !in candidates) {
+            candidates.add(artifact.officialUrl)
         }
-        throw IOException("下载失败（$stageLabel）: ${lastErr?.message ?: "请检查网络或检查镜像源列表"}", lastErr)
+
+        VoiceModelDownloadLogic.downloadFromMirrorsWithResumeAndSha256(
+            client = httpClient,
+            urls = candidates,
+            destPartFile = destFile,
+            expectedBytes = artifact.sizeBytes,
+            expectedSha256 = artifact.sha256,
+            stageLabel = stageLabel,
+            isCancelled = isCancelled,
+            callRef = callRef,
+            onVerifying = onVerifying,
+            onProgress = onProgress
+        )
     }
 
     private val activeDownloadCall = AtomicReference<Call?>(null)
@@ -1491,72 +1711,6 @@ object VoiceModelPluginStore {
             runCatching { c.cancel() }
         }
         activeRaceCalls.clear()
-    }
-
-    private fun downloadSingleUrlWithResume(
-        url: String,
-        destFile: File,
-        expectedBytes: Long,
-        isCancelled: () -> Boolean,
-        callRef: AtomicReference<Call?> = activeDownloadCall,
-        onProgress: (Long, Long) -> Unit
-    ) {
-        if (isCancelled()) throw CancellationException("下载已取消")
-        val existingLen = if (destFile.isFile) destFile.length() else 0L
-        val reqBuilder = Request.Builder().url(url).get()
-        if (existingLen > 0L && (expectedBytes <= 0L || existingLen < expectedBytes)) {
-            reqBuilder.header("Range", "bytes=$existingLen-")
-        }
-        val call = httpClient.newCall(reqBuilder.build())
-        callRef.set(call)
-        if (isCancelled()) {
-            call.cancel()
-            callRef.compareAndSet(call, null)
-            throw CancellationException("下载已取消")
-        }
-        try {
-            call.execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    if (resp.code == 416) {
-                        destFile.delete()
-                    }
-                    throw IOException("HTTP ${resp.code}")
-                }
-                val body = resp.body ?: throw IOException("空响应体")
-                val append = resp.code == 206 && existingLen > 0L
-                var downloaded = if (append) existingLen else 0L
-                val contentLen = body.contentLength()
-                val total = when {
-                    append && contentLen > 0L -> existingLen + contentLen
-                    contentLen > 0L -> contentLen
-                    expectedBytes > 0L -> expectedBytes
-                    else -> 0L
-                }
-                FileOutputStream(destFile, append).use { fos ->
-                    body.byteStream().use { input ->
-                        val buf = ByteArray(64 * 1024)
-                        var lastEmit = 0L
-                        while (true) {
-                            if (isCancelled() || Thread.currentThread().isInterrupted || call.isCanceled()) {
-                                throw CancellationException("下载已取消")
-                            }
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            fos.write(buf, 0, n)
-                            downloaded += n
-                            val now = System.currentTimeMillis()
-                            if (now - lastEmit >= 120L) {
-                                lastEmit = now
-                                onProgress(downloaded, total)
-                            }
-                        }
-                        onProgress(downloaded, total)
-                    }
-                }
-            }
-        } finally {
-            callRef.compareAndSet(call, null)
-        }
     }
 
     private fun extractTarBz2Safely(archive: File, destRoot: File) {

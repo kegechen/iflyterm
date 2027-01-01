@@ -765,4 +765,75 @@ class VoiceWave2LogicTest {
         assertEquals("均衡", VoiceBargeInConfig.BargeInSensitivity.DEFAULT.displayLabel)
         assertEquals("灵敏", VoiceBargeInConfig.BargeInSensitivity.FLEXIBLE.displayLabel)
     }
+
+    @Test
+    fun emptyComposerZeroShiftTouchStateMachine_coversInterceptTapDragHoldAndCancel() {
+        // Intercept ACTION_DOWN whenever eligible and IME is not already open on focused EditText
+        assertTrue(VoiceWave2Logic.shouldInterceptEmptyComposerDown(eligible = true, hasFocus = false, isImeVisible = false))
+        assertTrue(VoiceWave2Logic.shouldInterceptEmptyComposerDown(eligible = true, hasFocus = true, isImeVisible = false))
+        assertTrue(VoiceWave2Logic.shouldInterceptEmptyComposerDown(eligible = true, hasFocus = false, isImeVisible = true))
+        assertFalse(VoiceWave2Logic.shouldInterceptEmptyComposerDown(eligible = true, hasFocus = true, isImeVisible = true))
+        assertFalse(VoiceWave2Logic.shouldInterceptEmptyComposerDown(eligible = false, hasFocus = false, isImeVisible = false))
+
+        // Quick tap (<220ms & <18dp) on intercepted empty box -> focus + pop IME
+        assertEquals(
+            VoiceWave2Logic.EmptyComposerTouchUpOutcome.TAP_TO_TYPE,
+            VoiceWave2Logic.resolveEmptyComposerTouchUp(
+                holdRecordingActive = false,
+                dictationCancelArmed = false,
+                isActionCancel = false,
+                interceptedDown = true,
+                heldMs = 120L,
+                movedBeyondSlop = false
+            )
+        )
+        // Dragged beyond 18dp before 220ms -> NOOP (no accidental IME pop)
+        assertEquals(
+            VoiceWave2Logic.EmptyComposerTouchUpOutcome.NOOP,
+            VoiceWave2Logic.resolveEmptyComposerTouchUp(
+                holdRecordingActive = false,
+                dictationCancelArmed = false,
+                isActionCancel = false,
+                interceptedDown = true,
+                heldMs = 100L,
+                movedBeyondSlop = true
+            )
+        )
+        // ACTION_CANCEL before hold -> NOOP
+        assertEquals(
+            VoiceWave2Logic.EmptyComposerTouchUpOutcome.NOOP,
+            VoiceWave2Logic.resolveEmptyComposerTouchUp(
+                holdRecordingActive = false,
+                dictationCancelArmed = false,
+                isActionCancel = true,
+                interceptedDown = true,
+                heldMs = 80L,
+                movedBeyondSlop = false
+            )
+        )
+        // Hold >=220ms started dictation -> release finishes dictation
+        assertEquals(
+            VoiceWave2Logic.EmptyComposerTouchUpOutcome.FINISH_DICTATION,
+            VoiceWave2Logic.resolveEmptyComposerTouchUp(
+                holdRecordingActive = true,
+                dictationCancelArmed = false,
+                isActionCancel = false,
+                interceptedDown = true,
+                heldMs = 1500L,
+                movedBeyondSlop = false
+            )
+        )
+        // Hold + swipe-up cancel armed -> release cancels dictation
+        assertEquals(
+            VoiceWave2Logic.EmptyComposerTouchUpOutcome.CANCEL_DICTATION,
+            VoiceWave2Logic.resolveEmptyComposerTouchUp(
+                holdRecordingActive = true,
+                dictationCancelArmed = true,
+                isActionCancel = false,
+                interceptedDown = true,
+                heldMs = 1500L,
+                movedBeyondSlop = false
+            )
+        )
+    }
 }

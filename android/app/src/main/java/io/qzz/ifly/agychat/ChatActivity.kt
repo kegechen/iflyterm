@@ -8382,6 +8382,13 @@ class ChatActivity : AppCompatActivity() {
         if (binding.etMessage.gravity != targetGravity) {
             binding.etMessage.gravity = targetGravity
         }
+        val targetHintColor = ContextCompat.getColor(
+            this,
+            if (wantCenteredHint) R.color.composer_voice_hint else R.color.text_muted
+        )
+        if (binding.etMessage.currentHintTextColor != targetHintColor) {
+            binding.etMessage.setHintTextColor(targetHintColor)
+        }
 
         // S1-b: Running-state send mode light bar & single semantic primary pill
         val runningBarState = io.qzz.ifly.agychat.voice.VoiceWave2Logic.resolveRunningSendBarState(

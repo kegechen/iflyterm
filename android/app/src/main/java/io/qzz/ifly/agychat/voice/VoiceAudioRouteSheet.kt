@@ -528,16 +528,52 @@ object VoiceAudioRouteSheet {
                     setTypeface(typeface, Typeface.BOLD)
                     setTextColor(0xFFE2E8F0.toInt())
                 })
+                val spState = VoiceModelPluginStore.speakerModelInstallState.value
+                val spPartial = if (!modelReady) VoiceModelPluginStore.getSpeakerModelPartialBytes(context) else 0L
+                val spFailed = !spState.active && !spState.paused && spState.errorMessage.isNotEmpty()
+                val vpRightLabel = when {
+                    modelReady -> "未录入 · 前往设置 ›"
+                    spState.active -> "${VoiceModelDownloadLogic.formatBadgeText(true, false, spState.verifying, spState.bytesDone, spState.bytesTotal)} ›"
+                    spFailed -> if (spPartial > 0L) "下载中断 · 继续 ›" else "下载失败 · 重试 ›"
+                    spState.paused || spPartial > 0L -> "已暂停 · 继续 ›"
+                    else -> "未录入 · 前往设置 ›"
+                }
+                val vpSubLabel = when {
+                    modelReady -> "模型已就绪 · 挂断通话后可录入 3~5 句本人声纹"
+                    spState.active -> VoiceModelDownloadLogic.formatProgressMeta(
+                        bytesDone = spState.bytesDone,
+                        bytesTotal = spState.bytesTotal,
+                        speedBps = spState.speedBps,
+                        verifying = spState.verifying,
+                        paused = false,
+                        stageHint = spState.stage
+                    )
+                    spFailed -> if (spPartial > 0L) {
+                        "已保存 ${VoiceModelDownloadLogic.formatSizeMB(spPartial)} / ${VoiceModelDownloadLogic.formatSizeMB(VoiceModelPluginStore.SPEAKER_MODEL_ARTIFACT.sizeBytes)} MB，点右侧继续续传"
+                    } else {
+                        "下载失败，前往设置重试或切换镜像源"
+                    }
+                    spState.paused || spPartial > 0L -> VoiceModelDownloadLogic.formatProgressMeta(
+                        bytesDone = if (spState.paused) spState.bytesDone else spPartial,
+                        bytesTotal = VoiceModelPluginStore.SPEAKER_MODEL_ARTIFACT.sizeBytes,
+                        speedBps = 0L,
+                        verifying = false,
+                        paused = true
+                    )
+                    else -> "可先下载 28 MB 声纹模型（通话不断线），挂断后录入"
+                }
                 infoCol.addView(TextView(context).apply {
-                    text = if (modelReady) "模型已就绪 · 挂断通话后可录入 3~5 句本人声纹" else "可先下载 28 MB 声纹模型（通话不断线），挂断后录入"
+                    text = vpSubLabel
                     textSize = 11.5f
+                    fontFeatureSettings = "tnum"
                     setTextColor(0xFF94A3B8.toInt())
                     setPadding(0, dp(2), 0, 0)
                 })
                 navRow.addView(infoCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
                 navRow.addView(TextView(context).apply {
-                    text = "未录入 · 前往设置 ›"
+                    text = vpRightLabel
                     textSize = 12f
+                    fontFeatureSettings = "tnum"
                     maxLines = 1
                     setTypeface(typeface, Typeface.BOLD)
                     setTextColor(0xFF60A5FA.toInt())

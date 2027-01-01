@@ -9,8 +9,11 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.Typeface
+import android.graphics.drawable.ClipDrawable
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.InsetDrawable
+import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.RippleDrawable
 import android.media.AudioAttributes
 import android.media.MediaPlayer
@@ -81,9 +84,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     private lateinit var heroTitle: TextView
     private lateinit var heroSub: TextView
     private lateinit var heroBadge: TextView
-    private lateinit var progressContainer: LinearLayout
-    private lateinit var progressLabel: TextView
-    private lateinit var progressBar: ProgressBar
+    private lateinit var heroDownloadPanel: ModelDownloadPanelViews
 
     // Grouped setting value views
     private lateinit var valAssistantName: TextView
@@ -97,6 +98,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     private lateinit var valEngineMode: TextView
     private lateinit var valPcRoute: TextView
     private lateinit var packsContainer: LinearLayout
+    private val packRowPills = LinkedHashMap<String, TextView>()
     private lateinit var uninstallCard: LinearLayout
     private lateinit var tvUninstallLabel: TextView
 
@@ -110,12 +112,11 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     private lateinit var vpIcon: ImageView
     private lateinit var tvVoiceprintBadge: TextView
     private lateinit var vpBodyContainer: LinearLayout
-    private var vpProgressBar: ProgressBar? = null
-    private var vpProgressLabel: TextView? = null
+    private var vpDownloadPanel: ModelDownloadPanelViews? = null
     private var lastVpLayoutKey: String = ""
     private var updatingBargeInSwitch: Boolean = false
     private var pendingEnrollVerifyMode: Boolean = false
-    private var lastObservedSpeakerActive: Boolean? = null
+    private var lastObservedSpeakerKey: String = ""
 
     private var cachedPcStatus: VoiceConciergeStatus? = null
     private var pcStatusError: String = ""
@@ -138,6 +139,24 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         val tvBadge: TextView
     )
 
+    private enum class CapsuleBtnTone {
+        PRIMARY_BLUE,
+        TONAL_BLUE,
+        NEUTRAL
+    }
+
+    private class ModelDownloadPanelViews(
+        val root: LinearLayout,
+        val tvError: TextView,
+        val progressBar: ProgressBar,
+        val tvMeta: TextView,
+        val btnRow: LinearLayout,
+        val btnSecondary: TextView,
+        val btnPrimary: TextView,
+        var lastBarToneKey: String = "",
+        var lastActionKey: String = ""
+    )
+
     private var previewPlayer: MediaPlayer? = null
     private var previewTempFile: File? = null
     private var previewBusy: Boolean = false
@@ -148,7 +167,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     private var previewStateListener: ((voiceId: String?, state: PreviewPlaybackState) -> Unit)? = null
     private var activeSheet: BottomSheetDialog? = null
     private var mirrorRaceJob: Job? = null
-    private var lastObservedInstalling: Boolean? = null
+    private var lastObservedInstallKey: String = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -389,29 +408,283 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         })
         card.addView(topRow)
 
-        progressContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            setPadding(0, dp(12), 0, 0)
-        }
-        progressLabel = TextView(this).apply {
-            textSize = 12f
-            setTextColor(colorOf(R.color.text_secondary))
-        }
-        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
-        }
-        progressContainer.addView(progressLabel)
-        progressContainer.addView(
-            progressBar,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(6)).apply {
-                topMargin = dp(6)
-            }
-        )
-        card.addView(progressContainer)
+        heroDownloadPanel = createUnifiedDownloadPanel(topPaddingDp = 12)
+        heroDownloadPanel.root.visibility = View.GONE
+        card.addView(heroDownloadPanel.root)
 
         card.layoutParams = lp(top = 6)
         return card
+    }
+
+    private fun makeCapsuleProgressDrawable(trackColor: Int, fillColor: Int): Drawable {
+        val radius = dp(99).toFloat()
+        val track = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radius
+            setColor(trackColor)
+        }
+        val fillShape = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radius
+            setColor(fillColor)
+        }
+        val progressClip = ClipDrawable(fillShape, Gravity.START, ClipDrawable.HORIZONTAL)
+        return LayerDrawable(arrayOf<Drawable>(track, progressClip)).apply {
+            setId(0, android.R.id.background)
+            setId(1, android.R.id.progress)
+        }
+    }
+
+    /**
+     * Lightweight capsule button aligned with DownloadManagerActivity:
+     * 34dp visual pill height + 5dp top/bottom InsetDrawable = 44dp touch target.
+     * Padding is ALWAYS applied AFTER setting background to avoid InsetDrawable clobbering.
+     */
+    private fun styleDownloadCapsuleButton(
+        btn: TextView,
+        label: String,
+        tone: CapsuleBtnTone,
+        night: Boolean,
+        onClick: () -> Unit
+    ) {
+        val (fg, bg) = when (tone) {
+            CapsuleBtnTone.PRIMARY_BLUE -> Color.WHITE to Color.parseColor("#2563EB")
+            CapsuleBtnTone.TONAL_BLUE -> if (night) {
+                Color.parseColor("#93C5FD") to Color.parseColor("#172554")
+            } else {
+                Color.parseColor("#1D4ED8") to Color.parseColor("#EFF6FF")
+            }
+            CapsuleBtnTone.NEUTRAL -> if (night) {
+                Color.parseColor("#CBD5E1") to Color.parseColor("#1E293B")
+            } else {
+                Color.parseColor("#475569") to Color.parseColor("#F1F5F9")
+            }
+        }
+        val radius = dp(99).toFloat()
+        val content = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radius
+            setColor(bg)
+        }
+        val mask = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radius
+            setColor(Color.WHITE)
+        }
+        val ripple = RippleDrawable(ColorStateList.valueOf(withAlpha(fg, 40)), content, mask)
+        val insetV = dp(5) // 44dp touch target - 34dp visual capsule = 10dp total vertical inset
+        btn.text = label
+        btn.textSize = 12.5f
+        btn.setTypeface(null, Typeface.BOLD)
+        btn.setTextColor(fg)
+        btn.gravity = Gravity.CENTER
+        btn.maxLines = 1
+        btn.ellipsize = TextUtils.TruncateAt.END
+        btn.minimumHeight = dp(44)
+        btn.background = InsetDrawable(ripple, 0, insetV, 0, insetV)
+        // Always setPadding AFTER InsetDrawable background!
+        btn.setPadding(dp(14), dp(10), dp(14), dp(10))
+        btn.isClickable = true
+        btn.isFocusable = true
+        btn.setOnClickListener { onClick() }
+    }
+
+    private fun createUnifiedDownloadPanel(topPaddingDp: Int = 0): ModelDownloadPanelViews {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            if (topPaddingDp > 0) setPadding(0, dp(topPaddingDp), 0, 0)
+        }
+        val tvError = TextView(this).apply {
+            textSize = 12f
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            visibility = View.GONE
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+        }
+        root.addView(
+            tvError,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        )
+
+        val progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+        }
+        root.addView(
+            progressBar,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(6))
+        )
+
+        val tvMeta = TextView(this).apply {
+            textSize = 12f
+            setTextColor(colorOf(R.color.text_secondary))
+            fontFeatureSettings = "tnum"
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(7), 0, 0)
+        }
+        root.addView(
+            tvMeta,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, 0)
+        }
+        val btnSecondary = TextView(this).apply { visibility = View.GONE }
+        val btnPrimary = TextView(this).apply { visibility = View.GONE }
+        btnRow.addView(
+            btnSecondary,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(8)
+            }
+        )
+        btnRow.addView(
+            btnPrimary,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        root.addView(
+            btnRow,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
+        return ModelDownloadPanelViews(
+            root = root,
+            tvError = tvError,
+            progressBar = progressBar,
+            tvMeta = tvMeta,
+            btnRow = btnRow,
+            btnSecondary = btnSecondary,
+            btnPrimary = btnPrimary
+        )
+    }
+
+    private fun bindUnifiedDownloadPanel(
+        panel: ModelDownloadPanelViews,
+        bindingTag: String = "",
+        active: Boolean,
+        paused: Boolean,
+        verifying: Boolean,
+        bytesDone: Long,
+        bytesTotal: Long,
+        speedBps: Long,
+        stageHint: String,
+        errorMessage: String,
+        hasPartialCache: Boolean,
+        onPause: () -> Unit,
+        onResumeOrRetry: () -> Unit,
+        onCancel: () -> Unit,
+        onMirror: () -> Unit
+    ) {
+        val night = ThemeHelper.isNightMode(this)
+        val isFailed = !active && !paused && errorMessage.isNotEmpty()
+        val pct = VoiceModelDownloadLogic.computePercent(bytesDone, bytesTotal)
+
+        // 1. Error box (only on failure)
+        if (isFailed) {
+            panel.tvError.visibility = View.VISIBLE
+            panel.tvError.text = errorMessage
+            panel.tvError.setTextColor(Color.parseColor(if (night) "#FCA5A5" else "#B91C1C"))
+            panel.tvError.background = roundedRect(
+                Color.parseColor(if (night) "#29EF4444" else "#FEF2F2"),
+                dp(8).toFloat()
+            )
+        } else {
+            panel.tvError.visibility = View.GONE
+        }
+
+        // 2. Capsule progress bar
+        val showBar = active || paused || (isFailed && hasPartialCache && bytesTotal > 0L)
+        panel.progressBar.visibility = if (showBar) View.VISIBLE else View.GONE
+        if (showBar) {
+            val barTone = when {
+                paused -> "paused"
+                isFailed -> "failed"
+                else -> "active"
+            }
+            val barToneKey = "$barTone:$night"
+            if (panel.lastBarToneKey != barToneKey) {
+                panel.lastBarToneKey = barToneKey
+                val trackColor = Color.parseColor(if (night) "#334155" else "#E2E8F0")
+                val fillColor = when (barTone) {
+                    "paused" -> Color.parseColor(if (night) "#FBBF24" else "#D97706")
+                    "failed" -> Color.parseColor(if (night) "#64748B" else "#94A3B8")
+                    else -> Color.parseColor(if (night) "#60A5FA" else "#2563EB")
+                }
+                panel.progressBar.progressDrawable = makeCapsuleProgressDrawable(trackColor, fillColor)
+                panel.progressBar.indeterminateTintList = ColorStateList.valueOf(fillColor)
+            }
+            val indeterminate = active && (verifying || bytesTotal <= 0L)
+            panel.progressBar.isIndeterminate = indeterminate
+            if (!indeterminate) {
+                panel.progressBar.progress = pct
+            }
+        }
+
+        // 3. Meta line (`1.4 / 27.0 MB · 1.8 MB/s` or `已暂停 · ...` or `已保存 ...，可断点续传`)
+        val metaText = if (isFailed) {
+            if (hasPartialCache && bytesTotal > 0L) {
+                "已保存 ${VoiceModelDownloadLogic.formatSizeMB(bytesDone)} / ${VoiceModelDownloadLogic.formatSizeMB(bytesTotal)} MB，可断点续传"
+            } else {
+                ""
+            }
+        } else {
+            VoiceModelDownloadLogic.formatProgressMeta(
+                bytesDone = bytesDone,
+                bytesTotal = bytesTotal,
+                speedBps = speedBps,
+                verifying = verifying,
+                paused = paused,
+                stageHint = stageHint
+            )
+        }
+        panel.tvMeta.visibility = if (metaText.isNotEmpty()) View.VISIBLE else View.GONE
+        if (metaText.isNotEmpty()) {
+            panel.tvMeta.text = metaText
+        }
+
+        // 4. Lightweight capsule action buttons
+        val actionKey = "$bindingTag:$active:$paused:$verifying:$isFailed:$hasPartialCache:$night"
+        if (panel.lastActionKey != actionKey) {
+            panel.lastActionKey = actionKey
+            when {
+                active && verifying -> {
+                    panel.btnRow.visibility = View.GONE
+                }
+                active -> {
+                    panel.btnRow.visibility = View.VISIBLE
+                    panel.btnSecondary.visibility = View.GONE
+                    panel.btnPrimary.visibility = View.VISIBLE
+                    styleDownloadCapsuleButton(panel.btnPrimary, "暂停", CapsuleBtnTone.TONAL_BLUE, night, onPause)
+                }
+                paused -> {
+                    panel.btnRow.visibility = View.VISIBLE
+                    panel.btnSecondary.visibility = View.VISIBLE
+                    panel.btnPrimary.visibility = View.VISIBLE
+                    styleDownloadCapsuleButton(panel.btnSecondary, "取消", CapsuleBtnTone.NEUTRAL, night, onCancel)
+                    styleDownloadCapsuleButton(panel.btnPrimary, "继续", CapsuleBtnTone.PRIMARY_BLUE, night, onResumeOrRetry)
+                }
+                isFailed -> {
+                    panel.btnRow.visibility = View.VISIBLE
+                    panel.btnSecondary.visibility = View.VISIBLE
+                    panel.btnPrimary.visibility = View.VISIBLE
+                    styleDownloadCapsuleButton(panel.btnSecondary, "切换镜像源", CapsuleBtnTone.NEUTRAL, night, onMirror)
+                    styleDownloadCapsuleButton(
+                        panel.btnPrimary,
+                        if (hasPartialCache) "继续续传" else "重试下载",
+                        CapsuleBtnTone.PRIMARY_BLUE,
+                        night,
+                        onResumeOrRetry
+                    )
+                }
+                else -> {
+                    panel.btnRow.visibility = View.GONE
+                }
+            }
+        }
     }
 
     private fun buildVoicePrefsGroup(): LinearLayout {
@@ -843,7 +1116,21 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         val diskMB = VoiceModelPluginStore.totalDiskUsageBytes(this) / (1024.0 * 1024.0)
         val eouMs = VoiceModelPluginStore.getEouSilenceMs(this)
         val silenceSec = eouMs / 1000.0
-        val installing = VoiceModelPluginStore.installState.value.active
+        val stInstall = VoiceModelPluginStore.installState.value
+        val installing = stInstall.active
+        val installPaused = stInstall.paused
+        val installFailed = !installing && !installPaused && stInstall.errorMessage.isNotEmpty()
+        val coldPartialPack = if (!installing && !installPaused && !installFailed) {
+            VoiceModelPluginStore.BUILTIN_PACKS.firstOrNull { p ->
+                p.id !in installedIds && VoiceModelPluginStore.getPackPartialBytes(this, p) > 0L
+            }
+        } else null
+        val effectivePaused = installPaused || coldPartialPack != null
+        val effectivePausedPackName = if (installPaused) {
+            stInstall.packName.ifBlank { "离线语音模型" }
+        } else {
+            coldPartialPack?.displayName.orEmpty().ifBlank { "离线语音模型" }
+        }
 
         // Hero card
         val pc = cachedPcStatus
@@ -855,7 +1142,9 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
             "$assistantName · 尚未安装离线模型"
         }
         heroSub.text = when {
-            installing -> "正在下载并校验离线模型..."
+            installing -> stInstall.packName.ifBlank { "离线语音模型" }
+            effectivePaused -> "$effectivePausedPackName · 已保留断点进度"
+            installFailed -> "${stInstall.packName.ifBlank { "离线语音模型" }} · 下载中断"
             pcStatusLoading -> "正在检查电脑端连接..."
             gatewayDown -> pc?.hint?.ifBlank { "电脑端本地模型网关未启动，请先启动本地模型代理服务" }
                 ?: "电脑端本地模型网关未启动，请先启动本地模型代理服务"
@@ -871,20 +1160,32 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
             else -> "安装后会话输入框旁自动出现通话按钮"
         }
         val ready = hasInstalled && (pc == null || (pc.enabled && !gatewayDown))
+        heroBadge.fontFeatureSettings = "tnum"
         heroBadge.text = when {
-            installing -> "下载中"
+            installing || effectivePaused -> VoiceModelDownloadLogic.formatBadgeText(
+                active = installing,
+                paused = effectivePaused,
+                verifying = stInstall.verifying,
+                bytesDone = if (installing || installPaused) stInstall.bytesDone else coldPartialPack?.let { VoiceModelPluginStore.getPackPartialBytes(this, it) } ?: 0L,
+                bytesTotal = if (installing || installPaused) stInstall.bytesTotal else coldPartialPack?.let { VoiceModelPluginStore.getPackExpectedTotalBytes(it) } ?: 0L
+            )
+            installFailed -> "下载失败"
             !hasInstalled -> "未安装"
             gatewayDown -> "网关未启动"
             else -> "已就绪"
         }
         val badgeTextColor = when {
             installing -> colorOf(R.color.accent_blue_text)
+            effectivePaused -> colorOf(R.color.status_amber_text)
+            installFailed -> colorOf(R.color.danger_text)
             ready -> colorOf(R.color.status_green_text)
             hasInstalled -> colorOf(R.color.status_amber_text)
             else -> colorOf(R.color.text_muted)
         }
         val badgeTintColor = when {
             installing -> colorOf(R.color.accent_blue)
+            effectivePaused -> colorOf(R.color.status_amber)
+            installFailed -> colorOf(R.color.danger_fill)
             ready -> colorOf(R.color.status_green)
             hasInstalled -> colorOf(R.color.status_amber)
             else -> colorOf(R.color.text_muted)
@@ -892,6 +1193,31 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         heroBadge.setTextColor(badgeTextColor)
         heroBadge.background = roundedRect(withAlpha(badgeTintColor, 24), dp(99).toFloat())
         heroIcon.setColorFilter(if (hasInstalled) colorOf(R.color.status_green) else colorOf(R.color.accent_blue))
+        if (coldPartialPack != null) {
+            heroDownloadPanel.root.visibility = View.VISIBLE
+            bindUnifiedDownloadPanel(
+                panel = heroDownloadPanel,
+                bindingTag = "cold:${coldPartialPack.id}",
+                active = false,
+                paused = true,
+                verifying = false,
+                bytesDone = VoiceModelPluginStore.getPackPartialBytes(this, coldPartialPack),
+                bytesTotal = VoiceModelPluginStore.getPackExpectedTotalBytes(coldPartialPack),
+                speedBps = 0L,
+                stageHint = "",
+                errorMessage = "",
+                hasPartialCache = true,
+                onPause = {},
+                onResumeOrRetry = { ensurePrivacyConsentThenInstall(coldPartialPack) },
+                onCancel = {
+                    VoiceModelPluginStore.cancelBackgroundInstall(this, explicitPackId = coldPartialPack.id)
+                    refreshUi()
+                },
+                onMirror = { showMirrorSheet() }
+            )
+        } else if (!installing && !installPaused && !installFailed) {
+            heroDownloadPanel.root.visibility = View.GONE
+        }
 
         // Grouped values
         valAssistantName.text = assistantName
@@ -926,6 +1252,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
 
         // Model rows
         packsContainer.removeAllViews()
+        packRowPills.clear()
         VoiceModelPluginStore.BUILTIN_PACKS.forEachIndexed { idx, pack ->
             if (idx > 0) packsContainer.addView(insetDivider())
             val isInst = pack.id in installedIds
@@ -970,23 +1297,37 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                 marginEnd = dp(10)
             })
 
+            val partialBytes = if (!isInst) VoiceModelPluginStore.getPackPartialBytes(this, pack) else 0L
+            val isThisActive = installing && stInstall.packId == pack.id
+            val isThisPaused = installPaused && stInstall.packId == pack.id
             val pillText = when {
-                installing && VoiceModelPluginStore.installState.value.packId == pack.id -> "下载中"
+                isThisActive -> VoiceModelDownloadLogic.formatBadgeText(
+                    active = true,
+                    paused = false,
+                    verifying = stInstall.verifying,
+                    bytesDone = stInstall.bytesDone,
+                    bytesTotal = stInstall.bytesTotal
+                )
+                isThisPaused -> "已暂停"
                 isAct -> "已安装"
                 isInst -> "启用"
+                partialBytes > 0L -> "继续续传"
                 else -> "下载"
             }
             val pillTextColor = when {
+                isThisPaused -> colorOf(R.color.status_amber_text)
                 isAct -> colorOf(R.color.status_green_text)
                 else -> colorOf(R.color.accent_blue_text)
             }
             val pillTintColor = when {
+                isThisPaused -> colorOf(R.color.status_amber)
                 isAct -> colorOf(R.color.status_green)
                 else -> colorOf(R.color.accent_blue)
             }
             val pill = TextView(this).apply {
                 text = pillText
                 textSize = 12f
+                fontFeatureSettings = "tnum"
                 setTypeface(typeface, Typeface.BOLD)
                 setTextColor(pillTextColor)
                 maxLines = 1
@@ -995,6 +1336,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                 setPadding(dp(12), dp(5), dp(12), dp(5))
             }
             row.addView(pill)
+            packRowPills[pack.id] = pill
             packsContainer.addView(row)
         }
 
@@ -1048,44 +1390,60 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         scope.launch {
             VoiceModelPluginStore.installState.collectLatest { st ->
                 if (!isActivityAlive()) return@collectLatest
-                val stateTransition = lastObservedInstalling != st.active
-                lastObservedInstalling = st.active
-                if (st.active) {
-                    progressContainer.visibility = View.VISIBLE
-                    if (st.bytesTotal > 0L) {
-                        progressBar.isIndeterminate = false
-                        val pct = ((st.bytesDone * 100L) / st.bytesTotal).toInt().coerceIn(0, 100)
-                        progressBar.progress = pct
-                        val doneMB = st.bytesDone / (1024.0 * 1024.0)
-                        val totMB = st.bytesTotal / (1024.0 * 1024.0)
-                        progressLabel.text = String.format(Locale.US, "%s · %d%% (%.1f / %.1f MB)", st.stage, pct, doneMB, totMB)
+                val stateKey = "${st.active}:${st.paused}:${st.verifying}:${st.packId}:${st.errorMessage.isNotEmpty()}"
+                val stateTransition = lastObservedInstallKey != stateKey
+                lastObservedInstallKey = stateKey
+                val showPanel = st.active || st.paused || st.errorMessage.isNotEmpty()
+                if (showPanel) {
+                    val pack = VoiceModelPluginStore.BUILTIN_PACKS.firstOrNull { it.id == st.packId }
+                        ?: VoiceModelPluginStore.BUILTIN_PACKS.first()
+                    heroDownloadPanel.root.visibility = View.VISIBLE
+                    bindUnifiedDownloadPanel(
+                        panel = heroDownloadPanel,
+                        bindingTag = pack.id,
+                        active = st.active,
+                        paused = st.paused,
+                        verifying = st.verifying,
+                        bytesDone = st.bytesDone,
+                        bytesTotal = st.bytesTotal,
+                        speedBps = st.speedBps,
+                        stageHint = st.stage,
+                        errorMessage = st.errorMessage,
+                        hasPartialCache = st.hasPartialCache,
+                        onPause = {
+                            VoiceModelPluginStore.pauseBackgroundInstall(this@VoicePluginSettingsActivity)
+                        },
+                        onResumeOrRetry = {
+                            VoiceModelPluginStore.startBackgroundInstall(this@VoicePluginSettingsActivity, pack)
+                        },
+                        onCancel = {
+                            VoiceModelPluginStore.cancelBackgroundInstall(this@VoicePluginSettingsActivity)
+                        },
+                        onMirror = { showMirrorSheet() }
+                    )
+                    val liveBadge = if (st.errorMessage.isNotEmpty() && !st.active && !st.paused) {
+                        "下载失败"
                     } else {
-                        progressBar.isIndeterminate = true
-                        progressLabel.text = st.stage.ifBlank { "准备下载..." }
+                        VoiceModelDownloadLogic.formatBadgeText(
+                            active = st.active,
+                            paused = st.paused,
+                            verifying = st.verifying,
+                            bytesDone = st.bytesDone,
+                            bytesTotal = st.bytesTotal
+                        )
+                    }
+                    heroBadge.text = liveBadge
+                    if (st.active && st.packId.isNotBlank()) {
+                        packRowPills[st.packId]?.text = liveBadge
                     }
                     if (stateTransition) refreshUi()
                 } else {
-                    progressContainer.visibility = View.GONE
                     if (st.completedPackId.isNotEmpty()) {
                         VoiceModelPluginStore.clearInstallFeedback()
                         Toast.makeText(this@VoicePluginSettingsActivity, "离线模型已就绪，进入会话即可语音通话", Toast.LENGTH_LONG).show()
-                    } else if (st.errorMessage.isNotEmpty()) {
-                        val errMsg = st.errorMessage
-                        VoiceModelPluginStore.clearInstallFeedback()
-                        if (isActivityAlive()) {
-                            showTrackedSheet {
-                                ThemeHelper.showConfirmSheet(
-                                    context = this@VoicePluginSettingsActivity,
-                                    title = "模型下载未完成",
-                                    message = errMsg,
-                                    positiveText = "知道了",
-                                    negativeText = null,
-                                    onPositive = {}
-                                )
-                            }
-                        }
                     }
-                    if (stateTransition || st.completedPackId.isNotEmpty() || st.errorMessage.isNotEmpty()) {
+                    // Always invoke refreshUi() on transition/idle so cold-reentry .part detection stays authoritative.
+                    if (stateTransition || st.completedPackId.isNotEmpty()) {
                         refreshUi()
                     }
                 }
@@ -1094,9 +1452,10 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         scope.launch {
             VoiceModelPluginStore.speakerModelInstallState.collectLatest { st ->
                 if (!isActivityAlive()) return@collectLatest
-                val transitioned = lastObservedSpeakerActive != st.active
-                lastObservedSpeakerActive = st.active
-                if (!st.active && st.completed) {
+                val key = "${st.active}:${st.paused}:${st.verifying}:${st.errorMessage.isNotEmpty()}"
+                val transitioned = lastObservedSpeakerKey != key
+                lastObservedSpeakerKey = key
+                if (!st.active && !st.paused && st.completed) {
                     VoiceModelPluginStore.clearSpeakerModelFeedback()
                     Toast.makeText(
                         this@VoicePluginSettingsActivity,
@@ -1104,7 +1463,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                         Toast.LENGTH_LONG
                     ).show()
                 }
-                if (st.active || transitioned || st.completed || st.errorMessage.isNotEmpty()) {
+                if (st.active || st.paused || transitioned || st.completed || st.errorMessage.isNotEmpty()) {
                     refreshBargeInVoiceprintCard()
                 }
             }
@@ -1253,8 +1612,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                 val layoutKey = "A:$night"
                 if (lastVpLayoutKey != layoutKey) {
                     lastVpLayoutKey = layoutKey
-                    vpProgressBar = null
-                    vpProgressLabel = null
+                    vpDownloadPanel = null
                     vpBodyContainer.removeAllViews()
                     vpBodyContainer.addView(TextView(this).apply {
                         text = "端侧声纹识别依赖离线语音引擎，仅在语音 Beta 版可用"
@@ -1289,160 +1647,131 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                 }
             }
 
-            // State B2: Downloading / Verifying
-            spState.active -> {
-                vpIcon.setColorFilter(colorOf(R.color.accent_blue))
-                val pct = if (spState.bytesTotal > 0L) {
-                    ((spState.bytesDone * 100L) / spState.bytesTotal).toInt().coerceIn(0, 100)
-                } else 0
-                val badgeText = if (spState.verifying) "校验中" else "下载中 $pct%"
-                applyBadge(badgeText, "#1D4ED8", "#EFF6FF", "#60A5FA", "#243B82F6")
-                val layoutKey = "B2:$night"
-                if (lastVpLayoutKey != layoutKey || vpProgressBar == null || vpProgressLabel == null) {
-                    lastVpLayoutKey = layoutKey
-                    vpBodyContainer.removeAllViews()
-                    val pBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-                        max = 100
-                        progressTintList = ColorStateList.valueOf(
-                            Color.parseColor(if (night) "#60A5FA" else "#2563EB")
+            // State B2 / B2-paused / B3: Unified download / paused / failed panel
+            spState.active || spState.paused || (!modelInstalled && spState.errorMessage.isNotEmpty()) -> {
+                val isFailed = !spState.active && !spState.paused && spState.errorMessage.isNotEmpty()
+                when {
+                    spState.active -> {
+                        vpIcon.setColorFilter(colorOf(R.color.accent_blue))
+                        val badgeText = VoiceModelDownloadLogic.formatBadgeText(
+                            active = true,
+                            paused = false,
+                            verifying = spState.verifying,
+                            bytesDone = spState.bytesDone,
+                            bytesTotal = spState.bytesTotal
                         )
-                        progressBackgroundTintList = ColorStateList.valueOf(
-                            Color.parseColor(if (night) "#334155" else "#E2E8F0")
-                        )
+                        applyBadge(badgeText, "#1D4ED8", "#EFF6FF", "#93C5FD", "#172554")
                     }
-                    vpProgressBar = pBar
-                    vpBodyContainer.addView(
-                        pBar,
-                        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(6))
-                    )
-                    val bottomRow = LinearLayout(this).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.CENTER_VERTICAL
-                        setPadding(0, dp(8), 0, 0)
+                    spState.paused -> {
+                        vpIcon.setColorFilter(Color.parseColor(if (night) "#FBBF24" else "#D97706"))
+                        applyBadge("已暂停", "#92400E", "#FFFBEB", "#FCD34D", "#2E2009")
                     }
-                    val pLabel = TextView(this).apply {
-                        textSize = 12f
-                        setTextColor(colorOf(R.color.text_secondary))
-                        fontFeatureSettings = "tnum"
-                        maxLines = 2
+                    else -> {
+                        vpIcon.setColorFilter(Color.parseColor(if (night) "#FCA5A5" else "#B91C1C"))
+                        applyBadge("下载失败", "#B91C1C", "#FEF2F2", "#FCA5A5", "#29EF4444")
                     }
-                    vpProgressLabel = pLabel
-                    bottomRow.addView(
-                        pLabel,
-                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                            marginEnd = dp(10)
-                        }
-                    )
-                    val cancelBtn = makeActionPill(
-                        label = "取消",
-                        fgHex = if (night) "#CBD5E1" else "#475569",
-                        bgHex = if (night) "#1F2736" else "#EEF2F7",
-                        minH = 44
-                    ) {
-                        VoiceModelPluginStore.cancelSpeakerModelDownload()
-                        refreshBargeInVoiceprintCard()
-                    }
-                    bottomRow.addView(cancelBtn)
-                    vpBodyContainer.addView(bottomRow)
                 }
-                vpProgressBar?.let { bar ->
-                    bar.isIndeterminate = spState.verifying || spState.bytesTotal <= 0L
-                    if (!bar.isIndeterminate) bar.progress = pct
-                }
-                vpProgressLabel?.text = if (spState.verifying) {
-                    spState.stage.ifBlank { "正在校验 SHA-256 完整性..." }
-                } else if (spState.bytesTotal > 0L) {
-                    val doneMB = spState.bytesDone / (1024.0 * 1024.0)
-                    val totalMB = spState.bytesTotal / (1024.0 * 1024.0)
-                    String.format(Locale.US, "正在下载模型 · %.1f / %.1f MB", doneMB, totalMB)
+                val layoutKey = "DL:$night"
+                val panel = if (lastVpLayoutKey == layoutKey && vpDownloadPanel != null) {
+                    vpDownloadPanel!!
                 } else {
-                    spState.stage.ifBlank { "正在测速镜像源..." }
-                }
-            }
-
-            // State B3: Download failed
-            !modelInstalled && spState.errorMessage.isNotEmpty() -> {
-                vpIcon.setColorFilter(Color.parseColor(if (night) "#FCA5A5" else "#B91C1C"))
-                applyBadge("下载失败", "#B91C1C", "#FEF2F2", "#FCA5A5", "#29EF4444")
-                val layoutKey = "B3:$night:${spState.errorMessage}"
-                if (lastVpLayoutKey != layoutKey) {
                     lastVpLayoutKey = layoutKey
-                    vpProgressBar = null
-                    vpProgressLabel = null
                     vpBodyContainer.removeAllViews()
-                    vpBodyContainer.addView(TextView(this).apply {
-                        text = spState.errorMessage
-                        textSize = 12f
-                        maxLines = 2
-                        ellipsize = TextUtils.TruncateAt.END
-                        setTextColor(Color.parseColor(if (night) "#FCA5A5" else "#B91C1C"))
-                        background = roundedRect(
-                            Color.parseColor(if (night) "#29EF4444" else "#FEF2F2"),
-                            dp(8).toFloat()
-                        )
-                        setPadding(dp(10), dp(8), dp(10), dp(8))
-                    }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-
-                    val btnRow = LinearLayout(this).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.END
-                        setPadding(0, dp(10), 0, 0)
+                    createUnifiedDownloadPanel().also { created ->
+                        vpDownloadPanel = created
+                        vpBodyContainer.addView(created.root)
                     }
-                    val mirrorBtn = makeActionPill(
-                        label = "切换镜像源",
-                        fgHex = if (night) "#CBD5E1" else "#475569",
-                        bgHex = if (night) "#1F2736" else "#EEF2F7",
-                        minH = 44
-                    ) { showMirrorSheet() }
-                    val retryBtn = makeActionPill(
-                        label = "重试下载",
-                        fgHex = "#FFFFFF",
-                        bgHex = "#2563EB",
-                        minH = 44
-                    ) { startSpeakerModelDownloadWithNetworkCheck() }
-                    btnRow.addView(
-                        mirrorBtn,
-                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                            marginEnd = dp(8)
-                        }
-                    )
-                    btnRow.addView(
-                        retryBtn,
-                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                    )
-                    vpBodyContainer.addView(btnRow)
                 }
+                bindUnifiedDownloadPanel(
+                    panel = panel,
+                    bindingTag = "speaker",
+                    active = spState.active,
+                    paused = spState.paused,
+                    verifying = spState.verifying,
+                    bytesDone = spState.bytesDone,
+                    bytesTotal = spState.bytesTotal,
+                    speedBps = spState.speedBps,
+                    stageHint = spState.stage,
+                    errorMessage = if (isFailed) spState.errorMessage else "",
+                    hasPartialCache = spState.hasPartialCache,
+                    onPause = {
+                        VoiceModelPluginStore.pauseSpeakerModelDownload(this)
+                        refreshBargeInVoiceprintCard()
+                    },
+                    onResumeOrRetry = {
+                        startSpeakerModelDownloadWithNetworkCheck()
+                    },
+                    onCancel = {
+                        VoiceModelPluginStore.cancelSpeakerModelDownload(this)
+                        refreshBargeInVoiceprintCard()
+                    },
+                    onMirror = { showMirrorSheet() }
+                )
             }
 
-            // State B1: Model not downloaded
+            // State B1: Model not downloaded (supports resuming pre-existing .part on cold re-entry)
             !modelInstalled -> {
+                val partialBytes = VoiceModelPluginStore.getSpeakerModelPartialBytes(this)
+                val hasPart = partialBytes > 0L
                 vpIcon.setColorFilter(Color.parseColor(if (night) "#FBBF24" else "#92400E"))
-                applyBadge("未下载 · 28 MB", "#92400E", "#FFFBEB", "#FBBF24", "#24F59E0B")
-                val layoutKey = "B1:$night"
+                applyBadge(
+                    if (hasPart) "已暂停" else "未下载 · 28 MB",
+                    "#92400E",
+                    "#FFFBEB",
+                    "#FCD34D",
+                    "#2E2009"
+                )
+                val layoutKey = "B1:$night:$hasPart:${partialBytes / (100 * 1024)}"
                 if (lastVpLayoutKey != layoutKey) {
                     lastVpLayoutKey = layoutKey
-                    vpProgressBar = null
-                    vpProgressLabel = null
+                    vpDownloadPanel = null
                     vpBodyContainer.removeAllViews()
-                    vpBodyContainer.addView(TextView(this).apply {
-                        text = "按需下载离线声纹模型（约 28 MB），下载后可录入本人声音防他人误打断"
-                        textSize = 12.5f
-                        setTextColor(colorOf(R.color.text_secondary))
-                        setLineSpacing(0f, 1.35f)
-                    })
-                    val dlRow = LinearLayout(this).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.END
-                        setPadding(0, dp(10), 0, 0)
+                    if (hasPart) {
+                        val panel = createUnifiedDownloadPanel()
+                        vpDownloadPanel = panel
+                        vpBodyContainer.addView(panel.root)
+                        bindUnifiedDownloadPanel(
+                            panel = panel,
+                            active = false,
+                            paused = true,
+                            verifying = false,
+                            bytesDone = partialBytes,
+                            bytesTotal = VoiceModelPluginStore.SPEAKER_MODEL_ARTIFACT.sizeBytes,
+                            speedBps = 0L,
+                            stageHint = "",
+                            errorMessage = "",
+                            hasPartialCache = true,
+                            onPause = {},
+                            onResumeOrRetry = { startSpeakerModelDownloadWithNetworkCheck() },
+                            onCancel = {
+                                VoiceModelPluginStore.cancelSpeakerModelDownload(this)
+                                lastVpLayoutKey = ""
+                                refreshBargeInVoiceprintCard()
+                            },
+                            onMirror = { showMirrorSheet() }
+                        )
+                    } else {
+                        vpBodyContainer.addView(TextView(this).apply {
+                            text = "按需下载离线声纹模型（约 28 MB），下载后可录入本人声音防他人误打断"
+                            textSize = 12.5f
+                            setTextColor(colorOf(R.color.text_secondary))
+                            setLineSpacing(0f, 1.35f)
+                        })
+                        val dlRow = LinearLayout(this).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.END
+                            setPadding(0, dp(6), 0, 0)
+                        }
+                        val dlBtn = TextView(this)
+                        styleDownloadCapsuleButton(
+                            dlBtn,
+                            "下载声纹模型 (28 MB)",
+                            CapsuleBtnTone.PRIMARY_BLUE,
+                            night
+                        ) { startSpeakerModelDownloadWithNetworkCheck() }
+                        dlRow.addView(dlBtn)
+                        vpBodyContainer.addView(dlRow)
                     }
-                    val dlBtn = makeActionPill(
-                        label = "下载声纹模型 (28 MB)",
-                        fgHex = "#FFFFFF",
-                        bgHex = "#2563EB",
-                        minH = 44
-                    ) { startSpeakerModelDownloadWithNetworkCheck() }
-                    dlRow.addView(dlBtn)
-                    vpBodyContainer.addView(dlRow)
                 }
             }
 
@@ -1453,8 +1782,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                 val layoutKey = "C:$night"
                 if (lastVpLayoutKey != layoutKey) {
                     lastVpLayoutKey = layoutKey
-                    vpProgressBar = null
-                    vpProgressLabel = null
+                    vpDownloadPanel = null
                     vpBodyContainer.removeAllViews()
                     vpBodyContainer.addView(TextView(this).apply {
                         text = "离线声纹模型已就绪，朗读 3~5 句完成本人声纹录入（约 20 秒）"
@@ -1516,8 +1844,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                 val layoutKey = "D:$night:$bargeEnabled:$vpEnabled:$enrolledCount"
                 if (lastVpLayoutKey != layoutKey) {
                     lastVpLayoutKey = layoutKey
-                    vpProgressBar = null
-                    vpProgressLabel = null
+                    vpDownloadPanel = null
                     vpBodyContainer.removeAllViews()
 
                     if (!bargeEnabled) {
@@ -2982,7 +3309,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                 onPositive = {
                     stopVoicePreviewUi()
                     VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_STOP)
-                    VoiceModelPluginStore.cancelBackgroundInstall()
+                    VoiceModelPluginStore.cancelBackgroundInstall(this)
                     VoiceModelPluginStore.uninstallAll(this)
                     refreshUi()
                     Toast.makeText(this, "已清理全部离线模型", Toast.LENGTH_SHORT).show()
