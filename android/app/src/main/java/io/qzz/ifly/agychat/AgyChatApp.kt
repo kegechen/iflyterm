@@ -147,7 +147,20 @@ class AgyChatApp : Application() {
     private val bgPauseRunnable = Runnable {
         if (startedActivities.get() <= 0) {
             DiagSyncAgent.setBackgroundPaused(true)
+            io.qzz.ifly.agychat.voice.ComposerDictationEngine.releaseCachedEngine()
         }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_RUNNING_LOW || level >= TRIM_MEMORY_UI_HIDDEN) {
+            io.qzz.ifly.agychat.voice.ComposerDictationEngine.releaseCachedEngine()
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        io.qzz.ifly.agychat.voice.ComposerDictationEngine.releaseCachedEngine()
     }
 
     fun currentHostEpoch(): Long = activeHostEpoch.get()

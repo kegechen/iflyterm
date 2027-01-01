@@ -29,6 +29,16 @@ object VoiceWave2Logic {
     const val CLOUD_STT_WARN_AT_SECONDS = 50
     const val CLOUD_STT_MAX_BYTES = 5 * 1024 * 1024
     const val LOCAL_STT_MAX_SECONDS = 120
+    const val LOCAL_STT_WARN_AT_SECONDS = 110
+
+    const val BOTTOM_VOICE_HOLD_MS = 110L
+    const val BOTTOM_VOICE_HOLD_SLOP_DP = 16f
+    const val HOLD_CANCEL_TRIGGER_DP = 48f
+    const val HOLD_CANCEL_RELEASE_DP = 36f
+    const val PREPARING_SHORT_HOLD_HINT_MS = 600L
+    const val DICTATION_TAIL_SILENCE_MS = 600
+    const val DICTATION_PCM_CHUNK_SAMPLES = 640 // 40ms @ 16kHz (~25Hz capture)
+    const val DICTATION_PCM_QUEUE_MAX_CHUNKS = 250 // 10s bounded PCM buffer (~640KB)
 
     const val SSE_404_MAX_RETRIES = 3
     private val SSE_404_BACKOFF_MS = longArrayOf(1000L, 2000L, 4000L)
@@ -347,11 +357,15 @@ object VoiceWave2Logic {
         isImportingImages -> "正在读取图片…"
         hasImages -> "添加图片说明…"
         hasQuote -> "回复引用内容…"
-        voiceMode == OfflineComposerVoiceMode.OFFLINE_READY -> "长按语音转文字"
         isMainRunning -> "追加消息（/ 命令 · @ 会话）"
         else -> "输入消息（/ 命令 · @ 会话）"
     }
 
+    /**
+     * v1.1 redesign: "长按语音转文字" moved from `etMessage` down to the bottom toolbar blank zone
+     * (`tvEmptyVoiceHoldZone`), so `etMessage` stays strictly left-aligned for native typing/paste.
+     */
+    @Suppress("UNUSED_PARAMETER")
     fun shouldCenterEmptyComposerPlaceholder(
         voiceMode: OfflineComposerVoiceMode,
         draftText: String,
@@ -360,6 +374,21 @@ object VoiceWave2Logic {
         isSending: Boolean,
         isImportingImages: Boolean,
         isDictating: Boolean
+    ): Boolean = false
+
+    /**
+     * Whether the borderless bottom-toolbar blank zone (`tvEmptyVoiceHoldZone`) should be shown
+     * when idle (empty composer + offline model ready). Callers MUST lock visibility during
+     * active dictation so an in-progress touch stream is never detached.
+     */
+    fun shouldShowBottomVoiceHoldZone(
+        voiceMode: OfflineComposerVoiceMode,
+        draftText: String,
+        hasImages: Boolean,
+        hasQuote: Boolean = false,
+        isSending: Boolean = false,
+        isImportingImages: Boolean = false,
+        isDictating: Boolean = false
     ): Boolean {
         return voiceMode == OfflineComposerVoiceMode.OFFLINE_READY &&
             draftText.isEmpty() &&
@@ -378,14 +407,208 @@ object VoiceWave2Logic {
         isSending: Boolean,
         isImportingImages: Boolean,
         isDictating: Boolean
-    ): Boolean {
-        return voiceMode == OfflineComposerVoiceMode.OFFLINE_READY &&
-            draftText.isEmpty() &&
-            !hasImages &&
-            !hasQuote &&
-            !isSending &&
-            !isImportingImages &&
-            !isDictating
+    ): Boolean = shouldShowBottomVoiceHoldZone(
+        voiceMode = voiceMode,
+        draftText = draftText,
+        hasImages = hasImages,
+        hasQuote = hasQuote,
+        isSending = isSending,
+        isImportingImages = isImportingImages,
+        isDictating = isDictating
+    )
+
+    /**
+     * 12dp hysteresis for swipe-up cancel gesture:
+     * - Enters cancel-armed when upward drag >= 48dp.
+     * - Releases back to recording only when finger slides down below 36dp.
+     */
+    fun resolveHoldCancelArmed(currentlyArmed: Boolean, upwardDragDp: Float): Boolean {
+        return if (currentlyArmed) {
+            upwardDragDp >= HOLD_CANCEL_RELEASE_DP
+        } else {
+            upwardDragDp >= HOLD_CANCEL_TRIGGER_DP
+        }
+    }
+
+    enum class BottomHoldReleaseAction {
+        FINISH_TRANSCRIBE,
+        CANCEL_EXPLICIT,
+        CANCEL_SILENT_PREPARING,
+        CANCEL_SHOW_PREPARE_HINT,
+        SHORT_TAP_PULSE,
+        NOOP
+    }
+
+    /**
+     * Resolves ACTION_UP / ACTION_CANCEL on the bottom thumb hold zone (or compact mic):
+     * - Explicit swipe-up cancel or ACTION_CANCEL while recording -> CANCEL_EXPLICIT.
+     * - Released while still in PREPARING (before first AudioRecord PCM frame):
+     *   - held < 600ms -> CANCEL_SHOW_PREPARE_HINT (gentle toast "正在准备麦克风，请稍久按住");
+     *   - held >= 600ms -> CANCEL_SILENT_PREPARING (silent cancel without error).
+     * - Released after captureReady == true -> FINISH_TRANSCRIBE.
+     * - Short tap (< 110ms & < 16dp) before hold triggered -> SHORT_TAP_PULSE (no IME pop).
+     */
+    fun resolveBottomHoldRelease(
+        holdRecordingActive: Boolean,
+        captureReady: Boolean,
+        dictationCancelArmed: Boolean,
+        isActionCancel: Boolean,
+        heldMs: Long,
+        movedBeyondSlop: Boolean
+    ): BottomHoldReleaseAction = when {
+        holdRecordingActive && (dictationCancelArmed || isActionCancel) ->
+            BottomHoldReleaseAction.CANCEL_EXPLICIT
+        holdRecordingActive && !captureReady ->
+            if (heldMs in 0L until PREPARING_SHORT_HOLD_HINT_MS) {
+                BottomHoldReleaseAction.CANCEL_SHOW_PREPARE_HINT
+            } else {
+                BottomHoldReleaseAction.CANCEL_SILENT_PREPARING
+            }
+        holdRecordingActive ->
+            BottomHoldReleaseAction.FINISH_TRANSCRIBE
+        !isActionCancel && !movedBeyondSlop && heldMs in 0L until BOTTOM_VOICE_HOLD_MS ->
+            BottomHoldReleaseAction.SHORT_TAP_PULSE
+        else ->
+            BottomHoldReleaseAction.NOOP
+    }
+
+    fun resolveLocalSttWarnRemainingSec(
+        elapsedSec: Int,
+        maxSec: Int = LOCAL_STT_MAX_SECONDS
+    ): Int {
+        if (elapsedSec < LOCAL_STT_WARN_AT_SECONDS) return 0
+        return (maxSec - elapsedSec).coerceAtLeast(0)
+    }
+
+    /**
+     * Shared dBFS normalization with noise-floor cutoff (aligned with `VoiceSessionService`).
+     */
+    fun normalizeAudioRmsPeak(rms: Float, peak: Float): Float {
+        val safeRms = if (rms.isFinite()) rms.coerceAtLeast(0f) else 0f
+        val safePeak = if (peak.isFinite()) peak.coerceAtLeast(0f) else 0f
+        val effective = maxOf(safeRms, safePeak * 0.45f)
+        val db = (20.0 * kotlin.math.log10(effective.coerceAtLeast(1e-5f).toDouble())).toFloat()
+        val linearDb = ((db + 50f) / 36f).coerceIn(0f, 1f)
+        return if (linearDb <= 0.04f) {
+            0f
+        } else {
+            Math.pow(linearDb.toDouble(), 1.15).toFloat().coerceIn(0f, 1f)
+        }
+    }
+
+    fun tailSilenceSampleCount(
+        sampleRate: Int = 16000,
+        minSilenceMs: Int = DICTATION_TAIL_SILENCE_MS
+    ): Int {
+        val safeRate = sampleRate.coerceAtLeast(8000)
+        val safeMs = minSilenceMs.coerceAtLeast(500)
+        return ((safeRate.toLong() * safeMs.toLong()) / 1000L).toInt()
+    }
+
+    data class DictationEngineCacheKey(
+        val packId: String,
+        val encoderPath: String,
+        val encoderLastModified: Long,
+        val hotwordsPath: String,
+        val hotwordsLength: Long,
+        val hotwordsLastModified: Long,
+        val sampleRate: Int = 16000,
+        val enableVad: Boolean = false,
+        val bpeVocabLastModified: Long = 0L,
+        val hotwordsScore: Float = 1.5f
+    )
+
+    fun buildDictationEngineCacheKey(
+        packId: String,
+        encoderPath: String,
+        encoderLastModified: Long,
+        hotwordsPath: String?,
+        hotwordsLength: Long,
+        hotwordsLastModified: Long,
+        sampleRate: Int = 16000,
+        enableVad: Boolean = false,
+        bpeVocabLastModified: Long = 0L,
+        hotwordsScore: Float = 1.5f
+    ): DictationEngineCacheKey = DictationEngineCacheKey(
+        packId = packId.trim(),
+        encoderPath = encoderPath.trim(),
+        encoderLastModified = encoderLastModified,
+        hotwordsPath = hotwordsPath?.trim().orEmpty(),
+        hotwordsLength = if (hotwordsPath.isNullOrBlank()) 0L else hotwordsLength,
+        hotwordsLastModified = if (hotwordsPath.isNullOrBlank()) 0L else hotwordsLastModified,
+        sampleRate = sampleRate,
+        enableVad = enableVad,
+        bpeVocabLastModified = bpeVocabLastModified,
+        hotwordsScore = if (hotwordsScore.isFinite()) hotwordsScore else 1.5f
+    )
+
+    /**
+     * Thread-safe bounded PCM chunk queue decoupling high-priority `AudioRecord` capture from
+     * Sherpa-ONNX model init & decode so opening words during 0.6s-2.5s cold start are buffered
+     * and caught up with zero syllable loss while strictly capping memory footprint.
+     */
+    class PcmBoundedChunkQueue(val maxChunks: Int = DICTATION_PCM_QUEUE_MAX_CHUNKS) {
+        sealed class PollResult {
+            data class Chunk(val samples: FloatArray) : PollResult()
+            data object EndOfStream : PollResult()
+            data object Aborted : PollResult()
+            data object Timeout : PollResult()
+        }
+
+        private val lock = Object()
+        private val deque = ArrayDeque<FloatArray>(maxChunks.coerceAtLeast(1))
+        private var eof: Boolean = false
+        private var aborted: Boolean = false
+        var droppedOldestCount: Int = 0
+            private set
+
+        fun offer(samples: FloatArray): Boolean {
+            if (samples.isEmpty()) return false
+            synchronized(lock) {
+                if (eof || aborted) return false
+                while (deque.size >= maxChunks.coerceAtLeast(1)) {
+                    deque.removeFirst()
+                    droppedOldestCount++
+                }
+                deque.addLast(samples)
+                lock.notifyAll()
+                return true
+            }
+        }
+
+        fun markEndOfStream() {
+            synchronized(lock) {
+                eof = true
+                lock.notifyAll()
+            }
+        }
+
+        fun abort() {
+            synchronized(lock) {
+                aborted = true
+                deque.clear()
+                lock.notifyAll()
+            }
+        }
+
+        fun size(): Int = synchronized(lock) { deque.size }
+
+        fun isClosed(): Boolean = synchronized(lock) { eof || aborted }
+
+        fun takeNext(timeoutMs: Long = 100L): PollResult {
+            synchronized(lock) {
+                if (aborted) return PollResult.Aborted
+                if (deque.isNotEmpty()) return PollResult.Chunk(deque.removeFirst())
+                if (eof) return PollResult.EndOfStream
+                if (timeoutMs > 0L) {
+                    runCatching { lock.wait(timeoutMs) }
+                }
+                if (aborted) return PollResult.Aborted
+                if (deque.isNotEmpty()) return PollResult.Chunk(deque.removeFirst())
+                if (eof) return PollResult.EndOfStream
+                return PollResult.Timeout
+            }
+        }
     }
 
     const val EMPTY_COMPOSER_HOLD_MS = 220L

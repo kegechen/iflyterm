@@ -10,7 +10,7 @@ object VoicePluginProvider {
 
     fun createEngine(): VoicePluginEngine = object : VoicePluginEngine {
         override fun isRuntimeAvailable(): Boolean = false
-        override fun initialize(files: VoicePluginEngine.InstalledModelFiles, sampleRate: Int) {
+        override fun initialize(files: VoicePluginEngine.InstalledModelFiles, sampleRate: Int, enableVad: Boolean) {
             error("Voice plugin is only enabled in voiceBeta builds")
         }
         override fun feedAudio(samples: FloatArray, sampleRate: Int) =

@@ -31,8 +31,11 @@ interface VoicePluginEngine {
 
     fun isRuntimeAvailable(): Boolean
 
-    /** Initializes VAD + OnlineRecognizer strictly on demand (never at app startup). */
-    fun initialize(files: InstalledModelFiles, sampleRate: Int = 16000)
+    /**
+     * Initializes OnlineRecognizer (and optionally Silero VAD when [enableVad] is true) strictly
+     * on demand. Dictation mode passes `enableVad = false` to eliminate unused VAD load & per-frame inference.
+     */
+    fun initialize(files: InstalledModelFiles, sampleRate: Int = 16000, enableVad: Boolean = true)
 
     /** Feeds 16kHz mono float PCM samples in [-1.0, 1.0]. */
     fun feedAudio(samples: FloatArray, sampleRate: Int = 16000): FeedResult

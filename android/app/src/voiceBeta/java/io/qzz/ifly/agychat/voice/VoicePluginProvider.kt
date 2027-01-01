@@ -24,6 +24,127 @@ object VoicePluginProvider {
     fun createSpeakerVerifyEngine(): SpeakerVerifyEngine = SherpaSpeakerVerifyEngine()
 }
 
+private object SherpaHotwordsValidationCache {
+    private data class FileStamp(val path: String, val length: Long, val lastModified: Long)
+    private data class BpeEntry(val hasValidTextBpe: Boolean, val tokens: Set<String>)
+    private data class DecisionKey(
+        val modelingUnit: String,
+        val tokensStamp: FileStamp,
+        val bpeStamp: FileStamp?,
+        val hotwordsStamp: FileStamp
+    )
+    private data class DecisionEntry(
+        val decision: VoiceWave2Logic.SherpaHotwordsDecision,
+        val validatedFile: java.io.File?
+    )
+
+    private val lock = Any()
+    private val validatedWriteLock = Any()
+    private val bpeCache = LinkedHashMap<FileStamp, BpeEntry>(4, 0.75f, true)
+    private val tokensCache = LinkedHashMap<FileStamp, Set<String>>(4, 0.75f, true)
+    private val decisionCache = LinkedHashMap<DecisionKey, DecisionEntry>(8, 0.75f, true)
+
+    private fun stampOf(f: java.io.File): FileStamp =
+        FileStamp(f.absolutePath, f.length(), f.lastModified())
+
+    private fun <K, V> putBounded(map: LinkedHashMap<K, V>, key: K, value: V, maxSize: Int) {
+        map[key] = value
+        while (map.size > maxSize) {
+            val oldest = map.entries.iterator().next().key
+            map.remove(oldest)
+        }
+    }
+
+    fun getOrLoadBpe(bpeFile: java.io.File?): Pair<Boolean, Set<String>> {
+        if (bpeFile == null || !bpeFile.isFile || bpeFile.length() !in 1L..(4L * 1024L * 1024L)) {
+            return false to emptySet()
+        }
+        val stamp = stampOf(bpeFile)
+        synchronized(lock) {
+            bpeCache[stamp]?.let { return it.hasValidTextBpe to it.tokens }
+        }
+        var hasValid = false
+        var parsedTokens: Set<String> = emptySet()
+        runCatching {
+            val rawBytes = bpeFile.readBytes()
+            val headLen = minOf(512, rawBytes.size)
+            if (VoiceWave2Logic.isValidTextBpeVocab(bpeFile.name, rawBytes.copyOf(headLen))) {
+                val parsed = VoiceWave2Logic.parseSherpaBpeVocabTokens(String(rawBytes, Charsets.UTF_8))
+                if (parsed.isNotEmpty()) {
+                    hasValid = true
+                    parsedTokens = parsed
+                }
+            }
+        }
+        synchronized(lock) {
+            putBounded(bpeCache, stamp, BpeEntry(hasValid, parsedTokens), maxSize = 4)
+        }
+        return hasValid to parsedTokens
+    }
+
+    fun getOrLoadTokens(tokensFile: java.io.File): Set<String> {
+        val stamp = stampOf(tokensFile)
+        synchronized(lock) {
+            tokensCache[stamp]?.let { return it }
+        }
+        val parsed = runCatching {
+            VoiceWave2Logic.parseSherpaTokensSet(tokensFile.readText(Charsets.UTF_8))
+        }.getOrDefault(emptySet())
+        synchronized(lock) {
+            putBounded(tokensCache, stamp, parsed, maxSize = 4)
+        }
+        return parsed
+    }
+
+    fun getCachedDecision(
+        files: VoicePluginEngine.InstalledModelFiles,
+        hotwordsFile: java.io.File
+    ): Pair<VoiceWave2Logic.SherpaHotwordsDecision, java.io.File?>? {
+        val key = DecisionKey(
+            modelingUnit = files.modelingUnit,
+            tokensStamp = stampOf(files.tokensFile),
+            bpeStamp = files.bpeVocabFile?.takeIf { it.isFile }?.let { stampOf(it) },
+            hotwordsStamp = stampOf(hotwordsFile)
+        )
+        val entry = synchronized(lock) { decisionCache[key] } ?: return null
+        if (entry.decision.enableBeamSearch) {
+            val vf = entry.validatedFile
+            if (vf == null || !vf.isFile || vf.length() <= 0L) return null
+        }
+        return entry.decision to entry.validatedFile
+    }
+
+    fun putCachedDecision(
+        files: VoicePluginEngine.InstalledModelFiles,
+        hotwordsFile: java.io.File,
+        decision: VoiceWave2Logic.SherpaHotwordsDecision,
+        validatedFile: java.io.File?
+    ) {
+        val key = DecisionKey(
+            modelingUnit = files.modelingUnit,
+            tokensStamp = stampOf(files.tokensFile),
+            bpeStamp = files.bpeVocabFile?.takeIf { it.isFile }?.let { stampOf(it) },
+            hotwordsStamp = stampOf(hotwordsFile)
+        )
+        synchronized(lock) {
+            putBounded(decisionCache, key, DecisionEntry(decision, validatedFile), maxSize = 8)
+        }
+    }
+    fun writeValidatedHotwordsAtomic(src: java.io.File, formattedContent: String): java.io.File? =
+        synchronized(validatedWriteLock) {
+            runCatching {
+                val dst = java.io.File(src.parentFile, "${src.nameWithoutExtension}.validated.txt")
+                val tmp = java.io.File(src.parentFile, "${src.nameWithoutExtension}.${System.nanoTime()}.validated.tmp")
+                tmp.writeText(formattedContent, Charsets.UTF_8)
+                if (!tmp.renameTo(dst)) {
+                    dst.writeText(formattedContent, Charsets.UTF_8)
+                    tmp.delete()
+                }
+                dst
+            }.getOrNull()
+        }
+}
+
 private class SherpaVoicePluginEngine : VoicePluginEngine {
 
     private val lock = Any()
@@ -51,26 +172,10 @@ private class SherpaVoicePluginEngine : VoicePluginEngine {
             return VoiceWave2Logic.SherpaHotwordsDecision(false, reason = "missing_tokens") to null
         }
 
-        val bpeFile = files.bpeVocabFile
-        var hasValidTextBpe = false
-        var bpeVocabTokens: Set<String> = emptySet()
-        if (bpeFile != null && bpeFile.isFile && bpeFile.length() in 1L..(4L * 1024L * 1024L)) {
-            runCatching {
-                val rawBytes = bpeFile.readBytes()
-                val headLen = minOf(512, rawBytes.size)
-                if (VoiceWave2Logic.isValidTextBpeVocab(bpeFile.name, rawBytes.copyOf(headLen))) {
-                    val parsed = VoiceWave2Logic.parseSherpaBpeVocabTokens(String(rawBytes, Charsets.UTF_8))
-                    if (parsed.isNotEmpty()) {
-                        hasValidTextBpe = true
-                        bpeVocabTokens = parsed
-                    }
-                }
-            }
-        }
+        SherpaHotwordsValidationCache.getCachedDecision(files, src)?.let { return it }
 
-        val tokensSet = runCatching {
-            VoiceWave2Logic.parseSherpaTokensSet(files.tokensFile.readText(Charsets.UTF_8))
-        }.getOrDefault(emptySet())
+        val (hasValidTextBpe, bpeVocabTokens) = SherpaHotwordsValidationCache.getOrLoadBpe(files.bpeVocabFile)
+        val tokensSet = SherpaHotwordsValidationCache.getOrLoadTokens(files.tokensFile)
         val rawHotwords = runCatching { src.readText(Charsets.UTF_8) }.getOrDefault("")
 
         val decision = VoiceWave2Logic.evaluateSherpaHotwordsSafety(
@@ -81,20 +186,14 @@ private class SherpaVoicePluginEngine : VoicePluginEngine {
             bpeVocabTokens = bpeVocabTokens
         )
         if (!decision.enableBeamSearch || decision.formattedContent.isBlank()) {
+            SherpaHotwordsValidationCache.putCachedDecision(files, src, decision, null)
             return decision to null
         }
 
-        val validatedFile = runCatching {
-            val dst = java.io.File(src.parentFile, "${src.nameWithoutExtension}.validated.txt")
-            val tmp = java.io.File(src.parentFile, "${src.nameWithoutExtension}.validated.tmp")
-            tmp.writeText(decision.formattedContent, Charsets.UTF_8)
-            if (!tmp.renameTo(dst)) {
-                dst.writeText(decision.formattedContent, Charsets.UTF_8)
-                tmp.delete()
-            }
-            dst
-        }.getOrNull() ?: return VoiceWave2Logic.SherpaHotwordsDecision(false, reason = "write_validated_failed") to null
+        val validatedFile = SherpaHotwordsValidationCache.writeValidatedHotwordsAtomic(src, decision.formattedContent)
+            ?: return VoiceWave2Logic.SherpaHotwordsDecision(false, reason = "write_validated_failed") to null
 
+        SherpaHotwordsValidationCache.putCachedDecision(files, src, decision, validatedFile)
         return decision to validatedFile
     }
 
@@ -201,29 +300,31 @@ private class SherpaVoicePluginEngine : VoicePluginEngine {
         return buildGreedyRecognizer(files, sampleRate) to ""
     }
 
-    override fun initialize(files: VoicePluginEngine.InstalledModelFiles, sampleRate: Int) {
+    override fun initialize(files: VoicePluginEngine.InstalledModelFiles, sampleRate: Int, enableVad: Boolean) {
         synchronized(lock) {
             releaseLocked()
 
-            val sileroCfg = SileroVadModelConfig(
-                model = files.vadModelFile.absolutePath,
-                threshold = 0.50f,
-                minSilenceDuration = 0.35f,
-                minSpeechDuration = 0.20f,
-                windowSize = vadWindowSize,
-                maxSpeechDuration = 30.0f
-            )
-            val vadCfg = VadModelConfig(
-                sileroVadModelConfig = sileroCfg,
-                sampleRate = sampleRate,
-                numThreads = 1,
-                provider = "cpu",
-                debug = false
-            )
             var createdVad: Vad? = null
             var createdRec: OnlineRecognizer? = null
             try {
-                createdVad = Vad(assetManager = null, config = vadCfg)
+                if (enableVad) {
+                    val sileroCfg = SileroVadModelConfig(
+                        model = files.vadModelFile.absolutePath,
+                        threshold = 0.50f,
+                        minSilenceDuration = 0.35f,
+                        minSpeechDuration = 0.20f,
+                        windowSize = vadWindowSize,
+                        maxSpeechDuration = 30.0f
+                    )
+                    val vadCfg = VadModelConfig(
+                        sileroVadModelConfig = sileroCfg,
+                        sampleRate = sampleRate,
+                        numThreads = 1,
+                        provider = "cpu",
+                        debug = false
+                    )
+                    createdVad = Vad(assetManager = null, config = vadCfg)
+                }
                 val (rec, loadedKey) = buildRecognizer(files, sampleRate, files.hotwordsFile, files.hotwordsScore)
                 createdRec = rec
                 val createdStream = createdRec.createStream()
@@ -323,11 +424,10 @@ private class SherpaVoicePluginEngine : VoicePluginEngine {
 
     override fun feedAudio(samples: FloatArray, sampleRate: Int): VoicePluginEngine.FeedResult {
         synchronized(lock) {
-            val v = vad ?: return VoicePluginEngine.FeedResult(false, "", false)
             val rec = recognizer ?: return VoicePluginEngine.FeedResult(false, "", false)
             val st = stream ?: return VoicePluginEngine.FeedResult(false, "", false)
 
-            val speech = runVadLocked(v, samples)
+            val speech = vad?.let { runVadLocked(it, samples) } ?: false
             st.acceptWaveform(samples, sampleRate)
             while (rec.isReady(st)) {
                 rec.decode(st)
@@ -380,13 +480,24 @@ private class SherpaVoicePluginEngine : VoicePluginEngine {
         synchronized(lock) {
             val rec = recognizer ?: return ""
             val st = stream ?: return ""
-            // Append short trailing silence so transducer flushes final tokens cleanly.
-            st.acceptWaveform(FloatArray(3200), 16000)
+            // Pad >=500ms trailing silence (600ms = 9600 samples @ 16kHz > 480ms Zipformer chunk)
+            // and signal inputFinished() so final syllables flush cleanly on finger release.
+            val sr = lastSampleRate.coerceAtLeast(8000)
+            val tailSamples = VoiceWave2Logic.tailSilenceSampleCount(sr)
+            st.acceptWaveform(FloatArray(tailSamples), sr)
+            st.inputFinished()
             while (rec.isReady(st)) {
                 rec.decode(st)
             }
             val text = rec.getResult(st).text.trim()
-            rec.reset(st)
+            // Recreate a pristine OnlineStream after inputFinished() while keeping warm OnlineRecognizer weights.
+            val nextStream = runCatching { rec.createStream() }.getOrNull()
+            if (nextStream != null) {
+                stream = nextStream
+                runCatching { st.release() }
+            } else {
+                rec.reset(st)
+            }
             vad?.reset()
             vadWindowBuffer = FloatArray(0)
             return text

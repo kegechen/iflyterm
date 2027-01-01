@@ -1113,6 +1113,10 @@ class ChatActivity : AppCompatActivity() {
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(s: Editable?) {
                 val cur = s?.toString().orEmpty()
+                if (composerVoiceController?.isDictating() == true) {
+                    // Skip saveDraft(), slash parsing, and full toolbar rebuilds during live streaming dictation.
+                    return
+                }
                 if (!suppressDraftSave && activeSessionKind == "main") {
                     ChatSessionStore.saveDraft(warmSession, cur)
                 }
@@ -2501,7 +2505,7 @@ class ChatActivity : AppCompatActivity() {
 
     private fun updateSlashSuggestions() {
         if (!::binding.isInitialized || isFinishing || isDestroyed) return
-        if (activeSessionKind != "main" || boundPid <= 0L || isSending) {
+        if (activeSessionKind != "main" || boundPid <= 0L || isSending || composerVoiceController?.isDictating() == true) {
             hideSlashSuggestions()
             return
         }
@@ -5040,6 +5044,12 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun updateVoiceCallButtonVisibility(refreshGlobalBanner: Boolean = false) {
+        if (composerVoiceController?.isDictating() == true) {
+            if (refreshGlobalBanner && BuildConfig.IS_VOICE_BETA) {
+                io.qzz.ifly.agychat.voice.GlobalVoiceCallBanner.refreshFor(this)
+            }
+            return
+        }
         val draft = if (::binding.isInitialized) binding.etMessage.text?.toString().orEmpty() else ""
         val visible = pendingImageUris.isEmpty() &&
             io.qzz.ifly.agychat.voice.VoiceWave2Logic.shouldShowVoiceCallButtonInComposer(
@@ -5091,9 +5101,9 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun startInlineVoiceCallForCurrentSession() {
-        // Mutual exclusion (AND-P1-1): stop any active offline press-and-hold dictation before
-        // starting VoiceSessionService so AudioRecord is released cleanly.
-        composerVoiceController?.onPauseOrStop()
+        // Mutual exclusion (AND-P1-1): stop any active offline press-and-hold dictation and release
+        // cached warm dictation recognizer before starting VoiceSessionService.
+        composerVoiceController?.onPauseOrStop(releaseWarmEngine = true)
         // Flush any unsent main-session input draft to PC server immediately so the voice assistant can read it.
         if (activeSessionKind == "main") {
             ChatSessionStore.saveDraft(warmSession, binding.etMessage.text?.toString().orEmpty(), immediateSync = true)
@@ -5326,6 +5336,7 @@ class ChatActivity : AppCompatActivity() {
             cardComposer = binding.cardComposer,
             etMessage = binding.etMessage,
             llComposerToolbar = binding.llComposerToolbar,
+            tvEmptyVoiceHoldZone = binding.tvEmptyVoiceHoldZone,
             tvDictationGestureHint = binding.tvDictationGestureHint,
             hsvComposerTools = binding.hsvComposerTools,
             llComposerTools = binding.llComposerTools,
@@ -5348,26 +5359,39 @@ class ChatActivity : AppCompatActivity() {
             hasPendingImagesProvider = { pendingImageUris.isNotEmpty() },
             hasPendingQuoteProvider = { warmSession.pendingQuote != null },
             isBusyImportingOrSendingProvider = { isSending || inFlightPastedImages > 0 },
-            onDictationActiveChanged = {
+            onDictationActiveChanged = { active ->
+                if (!active && activeSessionKind == "main" && ::warmSession.isInitialized) {
+                    ChatSessionStore.saveDraft(warmSession, binding.etMessage.text?.toString().orEmpty())
+                }
                 updateActionButton()
             },
             onReplaceDraftText = { newText ->
+                val dictating = composerVoiceController?.isDictating() == true
                 suppressDraftSave = true
                 binding.etMessage.setText(newText)
                 binding.etMessage.setSelection(newText.length)
                 suppressDraftSave = false
-                if (activeSessionKind == "main") {
-                    ChatSessionStore.saveDraft(warmSession, newText)
+                if (!dictating) {
+                    if (activeSessionKind == "main") {
+                        ChatSessionStore.saveDraft(warmSession, newText)
+                    }
+                    updateActionButton()
                 }
-                updateActionButton()
             }
         )
         composerVoiceController?.refreshCapabilities(force = true)
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_RUNNING_LOW || level >= TRIM_MEMORY_UI_HIDDEN) {
+            io.qzz.ifly.agychat.voice.ComposerDictationEngine.releaseCachedEngine()
+        }
+    }
+
     override fun onStop() {
         isActivityStarted = false
-        composerVoiceController?.onPauseOrStop()
+        composerVoiceController?.onPauseOrStop(releaseWarmEngine = true)
         stopVoiceWaveAnimation(muted = false)
         DownloadTaskStore.removeListener(downloadStoreListener)
         downloadCardRefreshPending = false
@@ -8770,36 +8794,26 @@ class ChatActivity : AppCompatActivity() {
         // Hide low-frequency voice call icon whenever draft text or pending images exist.
         updateVoiceCallButtonVisibility()
 
-        // Empty-composer placeholder & centered hold-to-speak visual state
+        // v1.1: `etMessage` is always native left-aligned typing; during dictation preserve ComposerVoiceController hint.
         val voiceMode = composerVoiceController?.currentOfflineVoiceMode()
             ?: io.qzz.ifly.agychat.voice.VoiceWave2Logic.OfflineComposerVoiceMode.UNAVAILABLE
-        binding.etMessage.hint = io.qzz.ifly.agychat.voice.VoiceWave2Logic.resolveEmptyComposerPlaceholder(
-            voiceMode = voiceMode,
-            isSending = isSending,
-            isImportingImages = isImportingImages,
-            hasImages = hasImages,
-            hasQuote = warmSession.pendingQuote != null,
-            isMainRunning = isMainRunning
-        )
-        val wantCenteredHint = io.qzz.ifly.agychat.voice.VoiceWave2Logic.shouldCenterEmptyComposerPlaceholder(
-            voiceMode = voiceMode,
-            draftText = rawDraft,
-            hasImages = hasImages,
-            hasQuote = warmSession.pendingQuote != null,
-            isSending = isSending,
-            isImportingImages = isImportingImages,
-            isDictating = isDictating
-        )
-        val targetGravity = if (wantCenteredHint) Gravity.CENTER else (Gravity.START or Gravity.TOP)
-        if (binding.etMessage.gravity != targetGravity) {
-            binding.etMessage.gravity = targetGravity
-        }
-        val targetHintColor = ContextCompat.getColor(
-            this,
-            if (wantCenteredHint) R.color.composer_voice_hint else R.color.text_muted
-        )
-        if (binding.etMessage.currentHintTextColor != targetHintColor) {
-            binding.etMessage.setHintTextColor(targetHintColor)
+        if (!isDictating) {
+            binding.etMessage.hint = io.qzz.ifly.agychat.voice.VoiceWave2Logic.resolveEmptyComposerPlaceholder(
+                voiceMode = voiceMode,
+                isSending = isSending,
+                isImportingImages = isImportingImages,
+                hasImages = hasImages,
+                hasQuote = warmSession.pendingQuote != null,
+                isMainRunning = isMainRunning
+            )
+            val targetGravity = Gravity.START or Gravity.TOP
+            if (binding.etMessage.gravity != targetGravity) {
+                binding.etMessage.gravity = targetGravity
+            }
+            val targetHintColor = ContextCompat.getColor(this, R.color.text_muted)
+            if (binding.etMessage.currentHintTextColor != targetHintColor) {
+                binding.etMessage.setHintTextColor(targetHintColor)
+            }
         }
 
         // S1-b: Running-state send mode light bar & single semantic primary pill

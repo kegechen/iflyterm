@@ -346,16 +346,8 @@ class VoiceSessionService : Service() {
             livePlaybackLevelAtMs.set(if (clamped > 0f) System.currentTimeMillis() else 0L)
         }
 
-        private fun normalizeAudioRmsPeak(rms: Float, peak: Float): Float {
-            val effective = maxOf(rms, peak * 0.45f)
-            val db = (20.0 * kotlin.math.log10(effective.coerceAtLeast(1e-5f).toDouble())).toFloat()
-            val linearDb = ((db + 50f) / 36f).coerceIn(0f, 1f)
-            return if (linearDb <= 0.04f) {
-                0f
-            } else {
-                Math.pow(linearDb.toDouble(), 1.15).toFloat().coerceIn(0f, 1f)
-            }
-        }
+        private fun normalizeAudioRmsPeak(rms: Float, peak: Float): Float =
+            VoiceWave2Logic.normalizeAudioRmsPeak(rms, peak)
 
         fun isRunning(): Boolean = _state.value.running
 
@@ -1362,6 +1354,8 @@ class VoiceSessionService : Service() {
                 if (!VoicePluginProvider.isSupportedInBuild()) {
                     throw IllegalStateException("当前构建不含语音插件运行时")
                 }
+                // Synchronously reclaim any cached composer dictation recognizer before loading voice-call engine so RAM never doubles.
+                ComposerDictationEngine.releaseCachedEngine(awaitMs = 1500L)
                 val packId = VoiceModelPluginStore.getActivePackId(this@VoiceSessionService)
                 val rawFiles = VoiceModelPluginStore.resolveInstalledFiles(this@VoiceSessionService, packId)
                     ?: throw IllegalStateException("尚未安装端侧语音模型包，请先在插件设置中下载")

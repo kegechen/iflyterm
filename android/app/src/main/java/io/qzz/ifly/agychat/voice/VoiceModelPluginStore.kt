@@ -1383,19 +1383,26 @@ object VoiceModelPluginStore {
     }
 
     /**
-     * Resolves the active installed offline ASR pack, falling back to any installed built-in pack
-     * so dictation engine startup stays 100% consistent with [hasAnyInstalledPack].
+     * Resolves both the active/fallback packId and its verified model files so dictation engine
+     * caching can key deterministically on `(packId, hotwords)`.
      */
-    fun resolveActiveOrFallbackInstalledFiles(context: Context): VoicePluginEngine.InstalledModelFiles? {
+    fun resolveActiveOrFallbackInstalledPack(context: Context): Pair<String, VoicePluginEngine.InstalledModelFiles>? {
         val active = getActivePackId(context)
         if (active.isNotBlank()) {
-            resolveInstalledFiles(context, active)?.let { return it }
+            resolveInstalledFiles(context, active)?.let { return active to it }
         }
         for (pack in BUILTIN_PACKS) {
-            resolveInstalledFiles(context, pack.id)?.let { return it }
+            resolveInstalledFiles(context, pack.id)?.let { return pack.id to it }
         }
         return null
     }
+
+    /**
+     * Resolves the active installed offline ASR pack, falling back to any installed built-in pack
+     * so dictation engine startup stays 100% consistent with [hasAnyInstalledPack].
+     */
+    fun resolveActiveOrFallbackInstalledFiles(context: Context): VoicePluginEngine.InstalledModelFiles? =
+        resolveActiveOrFallbackInstalledPack(context)?.second
 
     fun installedPackIds(context: Context): Set<String> {
         val out = LinkedHashSet<String>()

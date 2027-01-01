@@ -1930,6 +1930,30 @@
                         </LinearLayout>
                     </HorizontalScrollView>
 
+                    <!-- v1.1 Redesign: Borderless thumb hold-to-speak blank zone directly in llComposerToolbar
+                         (NEVER inside HorizontalScrollView; visibility/LayoutParams locked while dictating) -->
+                    <androidx.appcompat.widget.AppCompatTextView
+                        android:id="@+id/tvEmptyVoiceHoldZone"
+                        android:layout_width="0dp"
+                        android:layout_height="44dp"
+                        android:layout_weight="1"
+                        android:background="@null"
+                        android:clickable="true"
+                        android:contentDescription="长按进行离线语音转文字，上滑取消"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:maxLines="1"
+                        android:paddingStart="4dp"
+                        android:paddingEnd="4dp"
+                        android:text="长按语音转文字"
+                        android:textColor="@color/composer_voice_hint"
+                        android:textSize="13sp"
+                        android:visibility="gone"
+                        app:autoSizeMaxTextSize="13.5sp"
+                        app:autoSizeMinTextSize="10.5sp"
+                        app:autoSizeStepGranularity="1sp"
+                        app:autoSizeTextType="uniform" />
+
                     <ImageButton
                         android:id="@+id/btnVoiceDictate"
                         android:layout_width="38dp"
@@ -1992,7 +2016,7 @@
                     android:maxLines="1"
                     android:paddingStart="12dp"
                     android:paddingEnd="12dp"
-                    android:text="松手完成转写 · 手指上滑取消"
+                    android:text="松手完成转写 · 上滑取消"
                     android:textColor="@color/text_secondary"
                     android:textSize="12.5sp"
                     android:textStyle="bold"

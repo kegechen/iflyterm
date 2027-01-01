@@ -605,21 +605,33 @@ class VoiceWave2LogicTest {
     @Test
     fun offlineComposerVoiceMode_strictlyOfflineAndHonestDegradation() {
         // 1. Voice Beta + offline model installed -> OFFLINE_READY
+        // v1.1 redesign: "长按语音转文字" moved to bottom blank zone (`tvEmptyVoiceHoldZone`);
+        // `etMessage` keeps native left-aligned placeholder for 0ms tap-to-type & native paste.
         val ready = VoiceWave2Logic.resolveOfflineComposerVoiceMode(isVoiceBeta = true, hasSherpaInstalled = true)
         assertEquals(VoiceWave2Logic.OfflineComposerVoiceMode.OFFLINE_READY, ready)
         assertEquals(
-            "长按语音转文字",
+            "输入消息（/ 命令 · @ 会话）",
             VoiceWave2Logic.resolveEmptyComposerPlaceholder(ready, false, false, false, false, false)
         )
-        assertTrue(VoiceWave2Logic.shouldCenterEmptyComposerPlaceholder(ready, "", false, false, false, false, false))
+        assertEquals(
+            "追加消息（/ 命令 · @ 会话）",
+            VoiceWave2Logic.resolveEmptyComposerPlaceholder(ready, false, false, false, false, isMainRunning = true)
+        )
+        assertFalse(VoiceWave2Logic.shouldCenterEmptyComposerPlaceholder(ready, "", false, false, false, false, false))
+        assertTrue(VoiceWave2Logic.shouldShowBottomVoiceHoldZone(ready, "", false, false, false, false, false))
         assertTrue(VoiceWave2Logic.shouldAllowEmptyComposerLongPressVoice(ready, "", false, false, false, false, false))
-        // Empty composer with active quote shows "回复引用内容…" and must NOT hijack long-press paste
+        // Empty composer with active quote hides bottom hold zone and yields to toolbar compact mic
+        assertFalse(VoiceWave2Logic.shouldShowBottomVoiceHoldZone(ready, "", false, hasQuote = true, false, false, false))
         assertFalse(VoiceWave2Logic.shouldAllowEmptyComposerLongPressVoice(ready, "", false, hasQuote = true, false, false, false))
-        // Empty OFFLINE_READY hides toolbar mic (empty EditText itself is the hold target); non-empty shows compact mic for hold-to-append
+        // Empty OFFLINE_READY hides toolbar compact mic (bottom blank zone is the hold target); non-empty shows compact mic for hold-to-append
         assertFalse(VoiceWave2Logic.shouldShowCompactMicInToolbar(ready, hasPayload = false))
         assertTrue(VoiceWave2Logic.shouldShowCompactMicInToolbar(ready, hasPayload = true))
-        // Once user types 1 char, empty-box long-press MUST yield back to system text selection/paste!
-        assertFalse(VoiceWave2Logic.shouldCenterEmptyComposerPlaceholder(ready, "a", false, false, false, false, false))
+        // Whitespace-only draft ("   ") is strictly complementary: bottom blank zone hides and compact mic shows
+        val spacesDraft = "   "
+        assertFalse(VoiceWave2Logic.shouldShowBottomVoiceHoldZone(ready, spacesDraft, false, false, false, false, false))
+        assertTrue(VoiceWave2Logic.shouldShowCompactMicInToolbar(ready, hasPayload = spacesDraft.isNotEmpty()))
+        // Once user types 1 char, bottom blank zone hides to make room for Polish / Queue-Steer tools
+        assertFalse(VoiceWave2Logic.shouldShowBottomVoiceHoldZone(ready, "a", false, false, false, false, false))
         assertFalse(VoiceWave2Logic.shouldAllowEmptyComposerLongPressVoice(ready, "a", false, false, false, false, false))
 
         // 2. Voice Beta without downloaded model -> honest standard placeholder + mic icon to open download
@@ -630,7 +642,7 @@ class VoiceWave2LogicTest {
             VoiceWave2Logic.resolveEmptyComposerPlaceholder(needDl, false, false, false, false, false)
         )
         assertFalse(VoiceWave2Logic.shouldCenterEmptyComposerPlaceholder(needDl, "", false, false, false, false, false))
-        assertFalse(VoiceWave2Logic.shouldAllowEmptyComposerLongPressVoice(needDl, "", false, false, false, false, false))
+        assertFalse(VoiceWave2Logic.shouldShowBottomVoiceHoldZone(needDl, "", false, false, false, false, false))
         assertTrue(VoiceWave2Logic.shouldShowCompactMicInToolbar(needDl, hasPayload = false))
 
         // 3. Standard flavor -> UNAVAILABLE, zero misleading voice placeholder or mic button
@@ -640,9 +652,9 @@ class VoiceWave2LogicTest {
             "输入消息（/ 命令 · @ 会话）",
             VoiceWave2Logic.resolveEmptyComposerPlaceholder(std, false, false, false, false, false)
         )
+        assertFalse(VoiceWave2Logic.shouldShowBottomVoiceHoldZone(std, "", false, false, false, false, false))
         assertFalse(VoiceWave2Logic.shouldShowCompactMicInToolbar(std, hasPayload = false))
         assertFalse(VoiceWave2Logic.shouldShowCompactMicInToolbar(std, hasPayload = true))
-        assertFalse(VoiceWave2Logic.shouldAllowEmptyComposerLongPressVoice(std, "", false, false, false, false, false))
     }
 
     @Test
@@ -835,5 +847,336 @@ class VoiceWave2LogicTest {
                 movedBeyondSlop = false
             )
         )
+    }
+
+    @Test
+    fun bottomThumbHoldZoneStateMachine_hysteresisPreparingReleaseAndCountdownWarn() {
+        assertEquals(110L, VoiceWave2Logic.BOTTOM_VOICE_HOLD_MS)
+        assertEquals(16f, VoiceWave2Logic.BOTTOM_VOICE_HOLD_SLOP_DP)
+
+        // 12dp cancel hysteresis: trigger >= 48dp, release < 36dp
+        assertFalse(VoiceWave2Logic.resolveHoldCancelArmed(currentlyArmed = false, upwardDragDp = 47.9f))
+        assertTrue(VoiceWave2Logic.resolveHoldCancelArmed(currentlyArmed = false, upwardDragDp = 48.0f))
+        assertTrue(VoiceWave2Logic.resolveHoldCancelArmed(currentlyArmed = true, upwardDragDp = 40.0f))
+        assertTrue(VoiceWave2Logic.resolveHoldCancelArmed(currentlyArmed = true, upwardDragDp = 36.0f))
+        assertFalse(VoiceWave2Logic.resolveHoldCancelArmed(currentlyArmed = true, upwardDragDp = 35.9f))
+
+        // Short tap (<110ms & <16dp) -> pulse feedback only (no IME pop)
+        assertEquals(
+            VoiceWave2Logic.BottomHoldReleaseAction.SHORT_TAP_PULSE,
+            VoiceWave2Logic.resolveBottomHoldRelease(
+                holdRecordingActive = false,
+                captureReady = false,
+                dictationCancelArmed = false,
+                isActionCancel = false,
+                heldMs = 80L,
+                movedBeyondSlop = false
+            )
+        )
+        // Dragged beyond slop before 110ms -> NOOP
+        assertEquals(
+            VoiceWave2Logic.BottomHoldReleaseAction.NOOP,
+            VoiceWave2Logic.resolveBottomHoldRelease(
+                holdRecordingActive = false,
+                captureReady = false,
+                dictationCancelArmed = false,
+                isActionCancel = false,
+                heldMs = 80L,
+                movedBeyondSlop = true
+            )
+        )
+        // Released during PREPARING (<600ms) -> silent cancel + gentle prepare toast
+        assertEquals(
+            VoiceWave2Logic.BottomHoldReleaseAction.CANCEL_SHOW_PREPARE_HINT,
+            VoiceWave2Logic.resolveBottomHoldRelease(
+                holdRecordingActive = true,
+                captureReady = false,
+                dictationCancelArmed = false,
+                isActionCancel = false,
+                heldMs = 350L,
+                movedBeyondSlop = false
+            )
+        )
+        // Released during PREPARING (>=600ms) -> silent cancel without toast
+        assertEquals(
+            VoiceWave2Logic.BottomHoldReleaseAction.CANCEL_SILENT_PREPARING,
+            VoiceWave2Logic.resolveBottomHoldRelease(
+                holdRecordingActive = true,
+                captureReady = false,
+                dictationCancelArmed = false,
+                isActionCancel = false,
+                heldMs = 700L,
+                movedBeyondSlop = false
+            )
+        )
+        // Released after captureReady -> finish & transcribe
+        assertEquals(
+            VoiceWave2Logic.BottomHoldReleaseAction.FINISH_TRANSCRIBE,
+            VoiceWave2Logic.resolveBottomHoldRelease(
+                holdRecordingActive = true,
+                captureReady = true,
+                dictationCancelArmed = false,
+                isActionCancel = false,
+                heldMs = 1500L,
+                movedBeyondSlop = false
+            )
+        )
+        // Swipe-up cancel armed -> explicit cancel
+        assertEquals(
+            VoiceWave2Logic.BottomHoldReleaseAction.CANCEL_EXPLICIT,
+            VoiceWave2Logic.resolveBottomHoldRelease(
+                holdRecordingActive = true,
+                captureReady = true,
+                dictationCancelArmed = true,
+                isActionCancel = false,
+                heldMs = 1500L,
+                movedBeyondSlop = false
+            )
+        )
+
+        // ACTION_CANCEL while recording -> explicit cancel
+        assertEquals(
+            VoiceWave2Logic.BottomHoldReleaseAction.CANCEL_EXPLICIT,
+            VoiceWave2Logic.resolveBottomHoldRelease(
+                holdRecordingActive = true,
+                captureReady = true,
+                dictationCancelArmed = false,
+                isActionCancel = true,
+                heldMs = 900L,
+                movedBeyondSlop = false
+            )
+        )
+
+        // 120s local STT warning appears strictly from 110s onward
+        assertEquals(0, VoiceWave2Logic.resolveLocalSttWarnRemainingSec(0))
+        assertEquals(0, VoiceWave2Logic.resolveLocalSttWarnRemainingSec(109))
+        assertEquals(10, VoiceWave2Logic.resolveLocalSttWarnRemainingSec(110))
+        assertEquals(1, VoiceWave2Logic.resolveLocalSttWarnRemainingSec(119))
+        assertEquals(0, VoiceWave2Logic.resolveLocalSttWarnRemainingSec(120))
+    }
+
+    @Test
+    fun pcmBoundedChunkQueue_buffersColdStartDropsOldestOnOverflowAndAbortsCleanly() {
+        val q = VoiceWave2Logic.PcmBoundedChunkQueue(maxChunks = 3)
+        assertTrue(q.offer(floatArrayOf(1f)))
+        assertTrue(q.offer(floatArrayOf(2f)))
+        assertTrue(q.offer(floatArrayOf(3f)))
+        // 4th chunk overflows maxChunks=3 -> drops oldest (1f) without blocking
+        assertTrue(q.offer(floatArrayOf(4f)))
+        assertEquals(1, q.droppedOldestCount)
+        assertEquals(3, q.size())
+
+        q.markEndOfStream()
+        assertFalse("Offer after EOF must be rejected", q.offer(floatArrayOf(5f)))
+
+        val drained = mutableListOf<Float>()
+        while (true) {
+            when (val r = q.takeNext(timeoutMs = 10L)) {
+                is VoiceWave2Logic.PcmBoundedChunkQueue.PollResult.Chunk -> drained.add(r.samples[0])
+                VoiceWave2Logic.PcmBoundedChunkQueue.PollResult.EndOfStream -> break
+                else -> throw AssertionError("Unexpected poll result: $r")
+            }
+        }
+        assertEquals(listOf(2f, 3f, 4f), drained)
+
+        // Abort clears queued chunks immediately and wakes consumer with Aborted
+        val q2 = VoiceWave2Logic.PcmBoundedChunkQueue(maxChunks = 4)
+        assertTrue(q2.offer(floatArrayOf(9f)))
+        q2.abort()
+        assertEquals(0, q2.size())
+        assertEquals(VoiceWave2Logic.PcmBoundedChunkQueue.PollResult.Aborted, q2.takeNext(timeoutMs = 10L))
+        assertFalse(q2.offer(floatArrayOf(10f)))
+
+        // Concurrent producer + consumer catch-up verifies zero lost frames across threads
+        val q3 = VoiceWave2Logic.PcmBoundedChunkQueue(maxChunks = 64)
+        val total = 40
+        val producer = Thread {
+            for (i in 1..total) {
+                q3.offer(floatArrayOf(i.toFloat()))
+                if (i % 10 == 0) Thread.sleep(2L)
+            }
+            q3.markEndOfStream()
+        }
+        producer.start()
+        val received = mutableListOf<Int>()
+        while (true) {
+            when (val r = q3.takeNext(timeoutMs = 200L)) {
+                is VoiceWave2Logic.PcmBoundedChunkQueue.PollResult.Chunk -> received.add(r.samples[0].toInt())
+                VoiceWave2Logic.PcmBoundedChunkQueue.PollResult.EndOfStream -> break
+                VoiceWave2Logic.PcmBoundedChunkQueue.PollResult.Timeout -> continue
+                VoiceWave2Logic.PcmBoundedChunkQueue.PollResult.Aborted -> throw AssertionError("Unexpected abort")
+            }
+        }
+        producer.join(2000L)
+        assertEquals((1..total).toList(), received)
+    }
+
+    @Test
+    fun dictationEngineCacheKeyTailSilenceAndAudioNormalization_matchSpec() {
+        // Tail silence >= 500ms (default 600ms = 9600 samples @ 16kHz > 480ms Zipformer chunk)
+        assertEquals(9600, VoiceWave2Logic.tailSilenceSampleCount(16000))
+        assertEquals(8000, VoiceWave2Logic.tailSilenceSampleCount(16000, minSilenceMs = 200)) // clamped >= 500ms
+
+        val k1 = VoiceWave2Logic.buildDictationEngineCacheKey(
+            packId = "zh-zipformer",
+            encoderPath = "/models/encoder.onnx",
+            encoderLastModified = 1000L,
+            hotwordsPath = "/hw/hw_v2_a.txt",
+            hotwordsLength = 128L,
+            hotwordsLastModified = 2000L
+        )
+        val kSame = VoiceWave2Logic.buildDictationEngineCacheKey(
+            packId = " zh-zipformer ",
+            encoderPath = "/models/encoder.onnx",
+            encoderLastModified = 1000L,
+            hotwordsPath = "/hw/hw_v2_a.txt",
+            hotwordsLength = 128L,
+            hotwordsLastModified = 2000L
+        )
+        val kDiffPack = k1.copy(packId = "bilingual-zipformer")
+        val kDiffHw = VoiceWave2Logic.buildDictationEngineCacheKey(
+            packId = "zh-zipformer",
+            encoderPath = "/models/encoder.onnx",
+            encoderLastModified = 1000L,
+            hotwordsPath = "/hw/hw_v2_a.txt",
+            hotwordsLength = 256L,
+            hotwordsLastModified = 2500L
+        )
+        val kDiffBpe = k1.copy(bpeVocabLastModified = 3000L)
+        val kDiffScore = k1.copy(hotwordsScore = 2.5f)
+        assertEquals(k1, kSame)
+        assertFalse(k1 == kDiffPack)
+        assertFalse(k1 == kDiffHw)
+        assertFalse(k1 == kDiffBpe)
+        assertFalse(k1 == kDiffScore)
+        assertFalse(k1.enableVad)
+
+        // Audio dBFS normalization: silence/noise floor snaps to 0, speech rises monotonically, NaN safe
+        assertEquals(0f, VoiceWave2Logic.normalizeAudioRmsPeak(0f, 0f), 0.0001f)
+        assertEquals(0f, VoiceWave2Logic.normalizeAudioRmsPeak(Float.NaN, Float.POSITIVE_INFINITY), 0.0001f)
+        val quiet = VoiceWave2Logic.normalizeAudioRmsPeak(0.02f, 0.04f)
+        val loud = VoiceWave2Logic.normalizeAudioRmsPeak(0.20f, 0.45f)
+        assertTrue("Quiet speech ($quiet) should be > 0", quiet > 0f)
+        assertTrue("Loud speech ($loud) should exceed quiet ($quiet)", loud > quiet)
+        assertTrue("Normalized level must clamp <= 1.0", loud <= 1f)
+    }
+
+    @Test
+    fun warmDictationEnginePool_blocks2xRamRaceOnMidInitPendingReleaseAndCancelledInit() {
+        val dummyFile = java.io.File("dummy.onnx")
+        val dummyFiles = VoicePluginEngine.InstalledModelFiles(
+            vadModelFile = dummyFile,
+            encoderFile = dummyFile,
+            decoderFile = dummyFile,
+            joinerFile = dummyFile,
+            tokensFile = dummyFile
+        )
+        val key = VoiceWave2Logic.buildDictationEngineCacheKey(
+            packId = "zh-zipformer",
+            encoderPath = "dummy.onnx",
+            encoderLastModified = 1L,
+            hotwordsPath = null,
+            hotwordsLength = 0L,
+            hotwordsLastModified = 0L
+        )
+
+        // Scenario 1: releaseCachedEngine(awaitMs) arrives during cold initialize() ->
+        // poolInUse MUST stay true until returnWarmEngine(), AND releaseCachedEngine(awaitMs) MUST NOT
+        // return before engine.release() has finished (FIFO ordering guaranteed before notifyAll).
+        val initEntered = java.util.concurrent.CountDownLatch(1)
+        val allowInitFinish = java.util.concurrent.CountDownLatch(1)
+        val leaseAcquired = java.util.concurrent.CountDownLatch(1)
+        val allowTurnReturn = java.util.concurrent.CountDownLatch(1)
+        val releaseCompleted = java.util.concurrent.atomic.AtomicBoolean(false)
+        val releaseCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+        val fakeEngine1 = object : VoicePluginEngine {
+            override fun isRuntimeAvailable(): Boolean = true
+            override fun initialize(files: VoicePluginEngine.InstalledModelFiles, sampleRate: Int, enableVad: Boolean) {
+                initEntered.countDown()
+                allowInitFinish.await(2, java.util.concurrent.TimeUnit.SECONDS)
+            }
+            override fun feedAudio(samples: FloatArray, sampleRate: Int) = VoicePluginEngine.FeedResult(false, "", false)
+            override fun detectSpeechOnly(samples: FloatArray) = false
+            override fun finishAndResetUtterance() = ""
+            override fun resetUtterance() = Unit
+            override fun release() {
+                Thread.sleep(80L) // simulate native JNI teardown latency
+                releaseCount.incrementAndGet()
+                releaseCompleted.set(true)
+            }
+        }
+        val pool = WarmDictationEnginePool(engineFactory = { fakeEngine1 })
+
+        val workerErr = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+        val worker = Thread {
+            try {
+                val lease = pool.acquireWarmEngine(key, dummyFiles, 16000) { false }
+                assertTrue("Lease must stay cachedSlot=true even when pendingPoolRelease fired mid-init", lease.cachedSlot)
+                assertTrue("poolInUse must remain true while lease is active", pool.isPoolInUseForTest())
+                leaseAcquired.countDown()
+                allowTurnReturn.await(2, java.util.concurrent.TimeUnit.SECONDS)
+                pool.returnWarmEngine(lease, keepInCache = true)
+            } catch (t: Throwable) {
+                workerErr.set(t)
+            }
+        }
+        worker.start()
+        assertTrue(initEntered.await(2, java.util.concurrent.TimeUnit.SECONDS))
+
+        // VoiceSessionService calls releaseCachedEngine(awaitMs = 1500L) while cold init is in flight
+        val releaserDone = java.util.concurrent.CountDownLatch(1)
+        val releasedObservedAtReleaserExit = java.util.concurrent.atomic.AtomicBoolean(false)
+        val releaser = Thread {
+            pool.releaseCachedEngine(awaitMs = 1500L)
+            releasedObservedAtReleaserExit.set(releaseCompleted.get())
+            releaserDone.countDown()
+        }
+        releaser.start()
+        Thread.sleep(50L) // ensure releaser entered wait loop with pendingPoolRelease = true
+
+        // Let cold init complete; releaser MUST still be blocked while worker holds the lease!
+        allowInitFinish.countDown()
+        assertTrue(leaseAcquired.await(2, java.util.concurrent.TimeUnit.SECONDS))
+        assertFalse("releaseCachedEngine(awaitMs) must wait while active turn holds engine", releaserDone.await(60, java.util.concurrent.TimeUnit.MILLISECONDS))
+
+        // Now turn ends and returns engine -> releaser wakes, drains FIFO releaseExecutor, and sees release completed!
+        allowTurnReturn.countDown()
+        assertTrue(releaserDone.await(2, java.util.concurrent.TimeUnit.SECONDS))
+        worker.join(2000L)
+        assertEquals(null, workerErr.get())
+        assertTrue("releaseCachedEngine(awaitMs) must observe engine.release() completed before returning", releasedObservedAtReleaserExit.get())
+        assertEquals(1, releaseCount.get())
+        assertFalse(pool.isPoolInUseForTest())
+        assertFalse(pool.hasCachedEngineForTest())
+
+        // Scenario 2: Turn becomes cancelled right after cold initialize() finishes ->
+        // fresh.release() runs synchronously BEFORE poolInUse resets and throws CancellationException.
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val cancelReleaseCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val fakeEngine2 = object : VoicePluginEngine {
+            override fun isRuntimeAvailable(): Boolean = true
+            override fun initialize(files: VoicePluginEngine.InstalledModelFiles, sampleRate: Int, enableVad: Boolean) {
+                cancelled.set(true)
+            }
+            override fun feedAudio(samples: FloatArray, sampleRate: Int) = VoicePluginEngine.FeedResult(false, "", false)
+            override fun detectSpeechOnly(samples: FloatArray) = false
+            override fun finishAndResetUtterance() = ""
+            override fun resetUtterance() = Unit
+            override fun release() {
+                cancelReleaseCount.incrementAndGet()
+            }
+        }
+        val pool2 = WarmDictationEnginePool(engineFactory = { fakeEngine2 })
+        var threwCancel = false
+        try {
+            pool2.acquireWarmEngine(key, dummyFiles, 16000) { cancelled.get() }
+        } catch (_: kotlinx.coroutines.CancellationException) {
+            threwCancel = true
+        }
+        assertTrue("acquireWarmEngine must throw CancellationException when cancelled post-init", threwCancel)
+        assertEquals(1, cancelReleaseCount.get())
+        assertFalse(pool2.isPoolInUseForTest())
+        assertFalse(pool2.hasCachedEngineForTest())
     }
 }
