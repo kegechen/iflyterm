@@ -8,6 +8,7 @@ export const VOICE_STT_WARN_SEC = 50;
 export const VOICE_STT_MAX_BYTES = 5 * 1024 * 1024; // 5 MiB strict backend cap
 export const VOICE_STT_TIMEOUT_MS = 28000;
 export const VOICE_POLISH_TIMEOUT_MS = 30000;
+export const VOICE_POLISH_LONG_WAIT_MS = 3000;
 export const VOICE_POLISH_MIN_RUNES = 15;
 export const VOICE_POLISH_POST_DICTATE_MIN_RUNES = 10;
 export const VOICE_POLISH_MAX_RUNES = 2000;
@@ -31,6 +32,59 @@ export const VOICE_SVG_POLISH = '<svg class="voice-svg" viewBox="0 0 24 24" fill
 export const VOICE_SVG_UNDO = '<svg class="voice-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>';
 export const VOICE_SVG_WARN = '<svg class="voice-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
 export const VOICE_SVG_SPIN = '<svg class="voice-svg voice-svg-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>';
+export const VOICE_SVG_BOLT = '<svg class="voice-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>';
+
+export function getVoicePolishLoadingHint(style = 'structured', longWait = false) {
+  const isConcise = style === 'concise';
+  if (longWait) {
+    return isConcise
+      ? '正在进一步凝练表达，请稍候…'
+      : '内容较丰富，正在完善细节与约束…';
+  }
+  return isConcise
+    ? '正在精简冗余表达并提炼要点…'
+    : '正在提炼关键信息并梳理结构…';
+}
+
+// Normalize full-width Chinese slash '／' (U+FF0F) at input start to ASCII '/' for command triggers.
+export function normalizeLeadingSlashInput(text) {
+  const s = String(text == null ? '' : text);
+  if (s.startsWith('\uFF0F')) {
+    return '/' + s.slice(1);
+  }
+  return s;
+}
+
+export function computeComposerRunModeState({
+  isRunning = false,
+  hasContent = false,
+  busy = false,
+  dictating = false,
+  mode = 'queue'
+} = {}) {
+  const normalizedMode = isRunning && mode === 'steer' ? 'steer' : 'queue';
+  const visible = Boolean(isRunning && hasContent && !busy && !dictating);
+  return {
+    visible,
+    mode: visible ? normalizedMode : 'queue'
+  };
+}
+
+export function renderComposerRunModeBarHtml({ visible = false, mode = 'queue' } = {}) {
+  if (!visible) return '';
+  const isSteer = mode === 'steer';
+  const statusLabel = isSteer ? 'AI 运行中 · 立即插话引导' : 'AI 运行中 · 发送方式';
+  return '<div class="composer-run-mode-inner">'
+    + '<span class="composer-run-mode-status">'
+    + '<span class="composer-run-mode-dot" aria-hidden="true"></span>'
+    + '<span class="composer-run-mode-label">' + escapeVoiceHtml(statusLabel) + '</span>'
+    + '</span>'
+    + '<div class="composer-run-mode-seg" role="radiogroup" aria-label="AI 运行中发送方式">'
+    + '<button type="button" class="composer-run-mode-opt' + (!isSteer ? ' active is-queue' : '') + '" data-run-send-mode="queue" role="radio" aria-checked="' + (!isSteer ? 'true' : 'false') + '" title="加入待发送队列，当前轮次完成后自动发送">排队</button>'
+    + '<button type="button" class="composer-run-mode-opt' + (isSteer ? ' active is-steer' : '') + '" data-run-send-mode="steer" role="radio" aria-checked="' + (isSteer ? 'true' : 'false') + '" title="立即插话引导当前轮次 (Alt+M)">' + VOICE_SVG_BOLT + '<span>引导</span></button>'
+    + '</div>'
+    + '</div>';
+}
 
 export function escapeVoiceHtml(str) {
   return String(str == null ? '' : str)
@@ -155,7 +209,7 @@ export function evaluatePolishEligibility(text, { polishEnabled = false, justDic
       enabled: false,
       runeCount,
       tooLong: true,
-      reason: '超出 ' + VOICE_POLISH_MAX_RUNES + ' 字上限（当前 ' + runeCount + ' 字）'
+      reason: '内容超出 ' + VOICE_POLISH_MAX_RUNES + ' 字上限（当前 ' + runeCount + ' 字），请精简后再整理'
     };
   }
   return { visible: true, enabled: true, runeCount, tooLong: false, reason: '' };
@@ -187,7 +241,7 @@ export function validateAudioBlobForStt(blob, maxBytes = VOICE_STT_MAX_BYTES) {
   }
   if (blob.size > maxBytes) {
     const mb = (maxBytes / (1024 * 1024)).toFixed(0);
-    return { ok: false, code: 'audio_too_large', message: '录音文件超过 ' + mb + ' MiB 上限，请分段听写' };
+    return { ok: false, code: 'audio_too_large', message: '录音文件超过 ' + mb + ' MB 上限，请分段听写' };
   }
   return { ok: true, code: '', message: '' };
 }
@@ -215,17 +269,17 @@ export function mapVoiceApiError(err, kind = 'polish') {
   if (code === 'forbidden_command' || status === 422) {
     return {
       code: code || 'forbidden_command',
-      message: '整理结果命中受限重置指令或校验未通过，已自动拦截，请保留原文',
+      message: '整理结果包含受限重置命令，已自动拦截，原内容未改动',
       hidePolish: false,
       retryAfterSec: 0,
       canRetry: false
     };
   }
   if (code === 'rate_limited' || status === 429) {
-    const waitHint = retryAfterSec > 0 ? ('请 ' + retryAfterSec + 's 后重试') : '请稍后重试';
+    const waitHint = retryAfterSec > 0 ? ('请 ' + retryAfterSec + ' 秒后重试') : '请稍后重试';
     return {
       code: 'rate_limited',
-      message: (kind === 'stt' ? '听写请求过于频繁，' : '整理过于频繁，') + waitHint,
+      message: (kind === 'stt' ? '听写请求过于频繁，' : '操作过于频繁，') + waitHint,
       hidePolish: false,
       retryAfterSec: retryAfterSec || 10,
       canRetry: true
@@ -234,7 +288,7 @@ export function mapVoiceApiError(err, kind = 'polish') {
   if (code === 'voice_llm_unavailable' || (status === 503 && kind === 'polish')) {
     return {
       code: 'voice_llm_unavailable',
-      message: '暂未配置轻量整理模型，已保留原文听写',
+      message: '电脑端暂未配置需求整理模型，已保留原内容',
       hidePolish: true,
       retryAfterSec: 0,
       canRetry: false
@@ -245,7 +299,7 @@ export function mapVoiceApiError(err, kind = 'polish') {
       code: 'upstream_timeout',
       message: kind === 'stt'
         ? '云端转写超时，请重试或改用键盘输入'
-        : '需求整理超时，已保留原文，可重试',
+        : '需求整理超时，已保留原内容，请重试',
       hidePolish: false,
       retryAfterSec: 0,
       canRetry: true
@@ -263,7 +317,7 @@ export function mapVoiceApiError(err, kind = 'polish') {
   if (code === 'input_too_long') {
     return {
       code: 'input_too_long',
-      message: '输入文本超出 2000 字上限，请精简后再整理',
+      message: '内容超出 2000 字上限，请精简后再整理',
       hidePolish: false,
       retryAfterSec: 0,
       canRetry: false
@@ -301,7 +355,7 @@ export function createVoiceUndoManager({ ttlMs = VOICE_UNDO_TTL_MS } = {}) {
     return ent;
   };
   return {
-    recordLocal(sessionKey, previousText, { label = '已替换为整理后需求', nowMs = Date.now() } = {}) {
+    recordLocal(sessionKey, previousText, { label = '已替换为整理后的需求', nowMs = Date.now() } = {}) {
       if (!sessionKey) return;
       bySession.set(sessionKey, {
         localPrev: String(previousText == null ? '' : previousText),
@@ -419,17 +473,17 @@ export function renderVoicePolishPreviewHtml(state) {
   if (!state || !state.open) return '';
   const style = state.style === 'concise' ? 'concise' : 'structured';
   const loading = Boolean(state.loading);
+  const longWait = Boolean(state.longWait);
   const errMsg = String(state.error || '').trim();
   const terms = Array.isArray(state.correctedTerms)
     ? state.correctedTerms.map(t => String(t || '').trim()).filter(Boolean)
     : [];
   const showRaw = Boolean(state.showRaw);
-  const canDirectSend = state.canDirectSend !== false;
 
   let html = '<div class="voice-polish-card">'
     + '<div class="voice-polish-head">'
     + '<span class="voice-polish-title">' + VOICE_SVG_POLISH + '<span>'
-    + (loading ? '正在去口水词整理…' : (errMsg ? '需求整理未完成' : '已去口水词并整理'))
+    + (loading ? '正在整理需求…' : (errMsg ? '整理未完成' : '需求已整理'))
     + '</span></span>'
     + '<div class="voice-polish-styles" role="group" aria-label="整理风格">'
     + '<button type="button" class="voice-style-btn' + (style === 'structured' ? ' active' : '') + '" data-polish-style="structured"' + (loading ? ' disabled' : '') + '>结构化</button>'
@@ -438,7 +492,7 @@ export function renderVoicePolishPreviewHtml(state) {
     + '<button type="button" class="voice-polish-raw-toggle" data-polish-act="toggle-raw" aria-expanded="' + (showRaw ? 'true' : 'false') + '">'
     + (showRaw ? '收起原文 ▴' : '查看原文 ▾')
     + '</button>'
-    + '<button type="button" class="voice-polish-close" data-polish-act="keep" title="关闭并保留原文 (Esc)" aria-label="关闭并保留原文">×</button>'
+    + '<button type="button" class="voice-polish-close" data-polish-act="keep" title="取消并保留原文 (Esc)" aria-label="取消并保留原文">×</button>'
     + '</div>';
 
   if (terms.length > 0 && !loading && !errMsg) {
@@ -449,14 +503,14 @@ export function renderVoicePolishPreviewHtml(state) {
 
   if (showRaw && state.rawText) {
     html += '<div class="voice-polish-raw-box">'
-      + '<div class="voice-polish-raw-label">润色前原文</div>'
+      + '<div class="voice-polish-raw-label">整理前原文</div>'
       + '<div class="voice-polish-raw-text">' + escapeVoiceHtml(state.rawText) + '</div>'
       + '</div>';
   }
 
   if (loading) {
     html += '<div class="voice-polish-loading">'
-      + VOICE_SVG_SPIN + '<span>正在梳理目标、约束与验收口径…</span>'
+      + VOICE_SVG_SPIN + '<span>' + escapeVoiceHtml(getVoicePolishLoadingHint(style, longWait)) + '</span>'
       + '<button type="button" class="voice-polish-btn secondary" data-polish-act="cancel-loading">取消</button>'
       + '</div>';
   } else if (errMsg) {
@@ -469,11 +523,8 @@ export function renderVoicePolishPreviewHtml(state) {
   } else {
     html += '<div class="voice-polish-body">' + escapeVoiceHtml(state.polishedText || '') + '</div>'
       + '<div class="voice-polish-foot">'
-      + '<button type="button" class="voice-polish-btn secondary" data-polish-act="keep"><span class="vp-lbl-full">保留原文</span><span class="vp-lbl-compact">留原文</span></button>'
-      + '<button type="button" class="voice-polish-btn primary" data-polish-act="replace"><span class="vp-lbl-full">替换输入框</span><span class="vp-lbl-compact">替换</span></button>'
-      + (canDirectSend
-        ? '<button type="button" class="voice-polish-btn send" data-polish-act="send"><span class="vp-lbl-full">直接发送</span><span class="vp-lbl-compact">发送</span></button>'
-        : '')
+      + '<button type="button" class="voice-polish-btn secondary" data-polish-act="keep" title="取消并保留原文" aria-label="取消并保留原文">取消</button>'
+      + '<button type="button" class="voice-polish-btn primary" data-polish-act="replace" title="采用整理结果替换输入框" aria-label="采用整理结果替换输入框">确定</button>'
       + '</div>';
   }
 
@@ -487,7 +538,7 @@ export function renderVoiceUndoBarHtml(undoState) {
     + '<span class="voice-undo-msg">' + VOICE_SVG_UNDO + '<span>' + escapeVoiceHtml(undoState.label || '已更新草稿') + '</span></span>'
     + '<div class="voice-undo-acts">'
     + '<button type="button" class="voice-undo-btn" data-voice-undo="undo"' + (undoState.busy ? ' disabled' : '') + '>'
-    + (undoState.busy ? '撤销中…' : '撤销更新')
+    + (undoState.busy ? '撤销中…' : '撤销')
     + '</button>'
     + '<button type="button" class="voice-undo-dismiss" data-voice-undo="dismiss" title="关闭撤销条" aria-label="关闭撤销条">×</button>'
     + '</div></div>';
@@ -724,7 +775,7 @@ export class WebVoiceDictationController {
       }
       const msg = code === 'no-speech'
         ? '未检测到语音输入，请靠近麦克风重试'
-        : (code === 'audio-capture' ? '未检测到可用麦克风设备' : ('语音识别中断：' + (code || '未知错误')));
+        : (code === 'audio-capture' ? '未检测到可用麦克风设备' : '语音识别已中断，请重试');
       this._emit({ phase: 'error', error: msg, canRetry: true });
     };
 
@@ -765,8 +816,10 @@ export class WebVoiceDictationController {
       const name = String((err && err.name) || '');
       if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
         this._emit({ phase: 'perm_denied', error: '麦克风权限被拒绝', canRetry: true });
+      } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+        this._emit({ phase: 'error', error: '未检测到可用麦克风设备', canRetry: true });
       } else {
-        this._emit({ phase: 'error', error: '无法打开麦克风设备：' + ((err && err.message) || name || '未知错误'), canRetry: true });
+        this._emit({ phase: 'error', error: '无法打开麦克风，请检查设备连接后重试', canRetry: true });
       }
       return;
     }

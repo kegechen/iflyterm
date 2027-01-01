@@ -385,8 +385,8 @@ export function runStateBadge(runState, hasAgy = true, isHistory = false) {
     return { cls: 'term', label: '>_ 终端', isFiveState: false };
   }
   switch (runState) {
-    case 'needs_review': return { cls: 'needs_review', label: '待确认', isFiveState: true };
-    case 'error': return { cls: 'error', label: '出错', isFiveState: true };
+    case 'needs_review': return { cls: 'needs_review', label: '待处理', isFiveState: true };
+    case 'error': return { cls: 'error', label: '异常', isFiveState: true };
     case 'running': return { cls: 'running', label: '运行中', isFiveState: true };
     case 'waiting': return { cls: 'waiting', label: '等待中', isFiveState: true };
     default: return { cls: 'idle', label: '空闲', isFiveState: true };
@@ -1084,7 +1084,7 @@ export function renderSidebarHtml(store) {
       ? rtList.filter(r => (String(r.topic || '') + ' ' + String(r.roundtable_id || '')).toLowerCase().includes(q.toLowerCase()))
       : rtList;
     if (matchingRts.length > 0) {
-      html += '<div class="section-header"><span>多声部圆桌 (' + matchingRts.length + ')</span></div>';
+      html += '<div class="section-header"><span>多模型圆桌 (' + matchingRts.length + ')</span></div>';
       html += matchingRts.map(r => {
         const isSel = activeRtId && r.roundtable_id === activeRtId;
         const st = String(r.status || 'RUNNING').toUpperCase();
@@ -1853,7 +1853,7 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
           return '<div class="plan-steps-card' + (isRunning ? ' is-running' : '') + '">'
             + '<button type="button" class="plan-steps-head" data-act="toggle-plan-steps" aria-expanded="' + (!collapsed) + '">'
             + (isRunning ? '<span class="spinner"></span>' : '<span class="plan-steps-head-dot" aria-hidden="true">∷</span>')
-            + '<span class="plan-steps-count">' + doneCount + '/' + planSteps.length + ' steps</span>'
+            + '<span class="plan-steps-count">' + doneCount + '/' + planSteps.length + ' 步</span>'
             + '<span class="plan-steps-sep" aria-hidden="true">·</span>'
             + '<span class="plan-steps-status">' + statusLabel + '</span>'
             + '<span class="plan-steps-chevron" aria-hidden="true">' + (collapsed ? '▸' : '▾') + '</span>'
@@ -2021,7 +2021,7 @@ export function renderPendingAuthHtml(store) {
     + '<div class="pending-card-body">'
     + '<div class="auth-meta">' + escapeHtml(ap.title || '')
     + (ap.source_hint ? ' · ' + escapeHtml(ap.source_hint) : '')
-    + '（安全通道直传，不写入对话记录、不落盘）</div>'
+    + '（安全通道直传，不写入对话记录、不保存至磁盘）</div>'
     + (echoWarn
       ? '<div class="auth-warn">' + UI_SVG_WARN + ' 终端当前回显状态为 ' + escapeHtml(ap.echo_state || 'unknown')
         + '，直接注入可能会在终端画面中可见，请确认是否继续。</div>'

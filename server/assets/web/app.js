@@ -251,12 +251,17 @@ import {
 } from './role_validation.js';
 import {
   VOICE_POLISH_TIMEOUT_MS,
+  VOICE_POLISH_LONG_WAIT_MS,
   VOICE_PTT_HOLD_MS,
   VOICE_POST_DICTATE_PULSE_MS,
   VOICE_POLISH_POST_DICTATE_MIN_RUNES,
   VOICE_SVG_POLISH,
   VOICE_SVG_SPIN,
+  VOICE_SVG_BOLT,
   countUnicodeRunes,
+  normalizeLeadingSlashInput,
+  computeComposerRunModeState,
+  renderComposerRunModeBarHtml,
   detectBrowserVoiceCapabilities,
   normalizeVoiceStatus,
   computeVoiceUiAvailability,
@@ -651,6 +656,7 @@ const composerWrap = $('composerWrap');
 const queueTray = $('queueTray');
 const suggestTray = $('suggestTray');
 const composerCard = $('composerCard');
+const composerRunModeBar = $('composerRunModeBar');
 const quotePreviewBar = $('quotePreviewBar');
 const voiceDictationBar = $('voiceDictationBar');
 const voicePolishPreview = $('voicePolishPreview');
@@ -660,13 +666,13 @@ const composerInput = $('composerInput');
 const imageFileInput = $('imageFileInput');
 const btnLocalAdd = $('btnLocalAdd');
 const btnPickImage = $('btnPickImage');
-const btnInsertSlash = $('btnInsertSlash');
 const btnInsertAt = $('btnInsertAt');
 const btnVoiceDictate = $('btnVoiceDictate');
 const btnPolishDraft = $('btnPolishDraft');
 const composerHint = $('composerHint');
-const btnSteerSend = $('btnSteerSend');
 const btnSendAction = $('btnSendAction');
+
+let composerRunSendMode = 'queue'; // 'queue' | 'steer' (S1-b single-shot steer, auto-resets to 'queue')
 
 const popoverRoot = $('popoverRoot');
 const modalRoot = $('modalRoot');
@@ -3069,7 +3075,11 @@ function renderFooterMode() {
     barResume.classList.add('hidden');
     barSideSession.classList.add('hidden');
     composerWrap.classList.add('hidden');
-    if (btnSteerSend) btnSteerSend.classList.add('hidden');
+    composerRunSendMode = 'queue';
+    if (composerRunModeBar) {
+      composerRunModeBar.classList.add('hidden');
+      composerRunModeBar.innerHTML = '';
+    }
     return;
   }
   const a = store.active;
@@ -3978,6 +3988,25 @@ function updateComposerButtons() {
   const busy = store.ui.uploadingImages;
   const dictating = !!(typeof voiceDictationCtrl !== 'undefined' && voiceDictationCtrl && voiceDictationCtrl.isActive());
 
+  if (!isRunning || !hasContent) {
+    composerRunSendMode = 'queue';
+  }
+  const runModeState = computeComposerRunModeState({
+    isRunning,
+    hasContent,
+    busy,
+    dictating,
+    mode: composerRunSendMode
+  });
+
+  if (composerRunModeBar) {
+    const barHtml = renderComposerRunModeBarHtml(runModeState);
+    composerRunModeBar.classList.toggle('hidden', !barHtml);
+    if (composerRunModeBar.innerHTML !== barHtml) {
+      composerRunModeBar.innerHTML = barHtml;
+    }
+  }
+
   const baseShortcutHint = store.prefs.sendMode === 'ctrl_enter' ? 'Ctrl+Enter 发送 · Enter 换行' : 'Enter 发送 · Shift+Enter 换行';
   composerHint.textContent = busy
     ? '正在上传图片...'
@@ -3988,38 +4017,51 @@ function updateComposerButtons() {
   if (typeof syncVoiceToolbarUi === 'function') syncVoiceToolbarUi();
 
   if (busy || dictating) {
-    btnSteerSend.classList.add('hidden');
     btnSendAction.className = 'send-btn disabled';
     btnSendAction.disabled = true;
     btnSendAction.title = dictating ? '语音听写进行中，完成后可发送' : '正在上传图片...';
+    btnSendAction.setAttribute('aria-label', btnSendAction.title);
+    btnSendAction.innerHTML = '<svg viewBox="0 0 24 24"><path d="M4 12l1.41 1.41L11 7.83V20h2V7.83l5.58 5.59L20 12l-8-8-8 8z"/></svg>';
     return;
   }
 
   if (isRunning && !hasContent) {
-    btnSteerSend.classList.add('hidden');
     btnSendAction.className = 'send-btn stop';
     btnSendAction.disabled = false;
     btnSendAction.title = '停止当前执行 (Ctrl+C)';
+    btnSendAction.setAttribute('aria-label', '停止当前执行');
     btnSendAction.innerHTML = '<svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>';
     return;
   }
 
-  btnSendAction.innerHTML = '<svg viewBox="0 0 24 24"><path d="M4 12l1.41 1.41L11 7.83V20h2V7.83l5.58 5.59L20 12l-8-8-8 8z"/></svg>';
   if (isRunning && hasContent) {
-    btnSteerSend.classList.remove('hidden');
-    btnSendAction.className = 'send-btn';
-    btnSendAction.disabled = false;
-    btnSendAction.title = '加入待发送队列（运行完成后自动发送）';
-  } else if (hasContent) {
-    btnSteerSend.classList.add('hidden');
+    if (runModeState.mode === 'steer') {
+      btnSendAction.className = 'send-btn mode-pill mode-steer';
+      btnSendAction.disabled = false;
+      btnSendAction.title = '立即插话引导当前轮次 (Alt+M)';
+      btnSendAction.setAttribute('aria-label', '立即插话引导当前轮次');
+      btnSendAction.innerHTML = VOICE_SVG_BOLT + '<span>引导</span>';
+    } else {
+      btnSendAction.className = 'send-btn mode-pill mode-queue';
+      btnSendAction.disabled = false;
+      btnSendAction.title = '加入待发送队列（运行完成后自动发送）';
+      btnSendAction.setAttribute('aria-label', '加入待发送队列');
+      btnSendAction.innerHTML = '<span>排队</span>';
+    }
+    return;
+  }
+
+  btnSendAction.innerHTML = '<svg viewBox="0 0 24 24"><path d="M4 12l1.41 1.41L11 7.83V20h2V7.83l5.58 5.59L20 12l-8-8-8 8z"/></svg>';
+  if (hasContent) {
     btnSendAction.className = 'send-btn';
     btnSendAction.disabled = false;
     btnSendAction.title = '发送消息';
+    btnSendAction.setAttribute('aria-label', '发送消息');
   } else {
-    btnSteerSend.classList.add('hidden');
     btnSendAction.className = 'send-btn disabled';
     btnSendAction.disabled = true;
     btnSendAction.title = '输入内容后发送';
+    btnSendAction.setAttribute('aria-label', '输入内容后发送');
   }
 }
 
@@ -5572,6 +5614,7 @@ async function handlePrimaryAction(forceMode = '') {
   if (primaryActionInFlight || a.rootConversationId) return;
 
   const rawText = composerInput.value.trim();
+  const cmdText = normalizeLeadingSlashInput(rawText);
   const hasImgs = store.ui.pendingImages.length > 0;
   const hasLocalPaths = store.ui.pendingLocalPaths.length > 0;
   const pendingQuote = getActivePendingQuote();
@@ -5579,8 +5622,8 @@ async function handlePrimaryAction(forceMode = '') {
   const hasRichMeta = hasImgs || hasLocalPaths || hasQuote;
 
   // Highest-priority /btw interception: bypasses isRunning queueing and boundPid <= 0 read-only restriction.
-  if (!hasRichMeta && /^\/btw(?:$|\s[\s\S]*)/i.test(rawText) && (a.conversationId || a.boundPid > 0)) {
-    const btwQuestion = rawText.replace(/^\/btw\s*/i, '').trim();
+  if (!hasRichMeta && /^\/btw(?:$|\s[\s\S]*)/i.test(cmdText) && (a.conversationId || a.boundPid > 0)) {
+    const btwQuestion = cmdText.replace(/^\/btw\s*/i, '').trim();
     clearDraftLocallyAndRemote(rawText);
     closeSuggest();
     openBtwDrawer({ initialQuestion: btwQuestion });
@@ -5633,8 +5676,8 @@ async function handlePrimaryAction(forceMode = '') {
   }
 
   // Handle /rename directly via title modal (skip when attaching images/local paths/quote)
-  if (!hasRichMeta && /^\/rename\b/i.test(rawText)) {
-    const arg = rawText.replace(/^\/rename\s*/i, '').trim();
+  if (!hasRichMeta && /^\/rename\b/i.test(cmdText)) {
+    const arg = cmdText.replace(/^\/rename\s*/i, '').trim();
     if (arg && a.conversationId) {
       primaryActionInFlight = true;
       try {
@@ -5653,9 +5696,10 @@ async function handlePrimaryAction(forceMode = '') {
     return;
   }
 
-  // Confirm dangerous slash commands (/clear, /new, /exit)
-  if (!hasRichMeta && /^\/(clear|new|exit)\b/i.test(rawText)) {
-    const cmdName = rawText.split(/\s+/)[0];
+  // Confirm dangerous slash commands (/clear, /new, /exit), including when a quote is attached.
+  const isDangerSlashCmd = !hasImgs && !hasLocalPaths && /^\/(clear|new|exit)\b/i.test(cmdText);
+  if (isDangerSlashCmd) {
+    const cmdName = cmdText.split(/\s+/)[0];
     const ok = await openConfirmDialog({
       title: '确认执行命令',
       message: '确认执行命令 ' + cmdName + ' 吗？',
@@ -5663,13 +5707,17 @@ async function handlePrimaryAction(forceMode = '') {
       danger: true
     });
     if (!ok) return;
-    if (/^\/clear\b/i.test(rawText) && a.conversationId) {
+    if (/^\/clear\b/i.test(cmdText) && a.conversationId) {
       deleteChatSnapshotCache(store, a.conversationId);
       a.snapshotCacheInvalidated = true;
     }
   }
 
-  const isBareInteractive = !hasRichMeta && /^\/(model|resume|config)\s*$/i.test(rawText);
+  const isBareInteractive = !hasRichMeta && /^\/(model|resume|config)\s*$/i.test(cmdText);
+  const effectivePromptText = (!hasImgs && !hasLocalPaths && rawText.startsWith('\uFF0F') && /^\/[a-zA-Z0-9_-]+/.test(cmdText))
+    ? cmdText
+    : rawText;
+  const effectiveMode = forceMode || (isRunning && composerRunSendMode === 'steer' ? 'steer' : '');
   const reqOpenSeq = openSessionSeq;
   const savedLocalPaths = store.ui.pendingLocalPaths.slice();
 
@@ -5679,7 +5727,7 @@ async function handlePrimaryAction(forceMode = '') {
   let finalText;
   try {
     try {
-      finalText = await buildFinalPromptWithUploads(rawText, pendingQuote, reqOpenSeq);
+      finalText = await buildFinalPromptWithUploads(effectivePromptText, pendingQuote, reqOpenSeq);
     } catch (e) {
       if (isActiveComposerSession(reqOpenSeq)) {
         showToast('图片上传失败：' + e.message);
@@ -5693,15 +5741,19 @@ async function handlePrimaryAction(forceMode = '') {
     clearPendingLocalPaths({ skipSidebar: true });
     clearActivePendingQuote();
     closeSuggest();
+    if (effectiveMode === 'steer') {
+      composerRunSendMode = 'queue';
+    }
+    updateComposerButtons();
     renderSidebar();
 
-    if (forceMode === 'steer') {
+    if (effectiveMode === 'steer') {
       const steerPromise = sendPromptNow(finalText, 'steer');
       primaryActionInFlight = false;
       await steerPromise;
       return;
     }
-    if (isRunning && forceMode !== 'direct') {
+    if (isRunning && effectiveMode !== 'direct') {
       try {
         const resp = await queueAdd({ pid: a.boundPid, conversationId: a.conversationId, text: finalText });
         if (!isActiveComposerSession(reqOpenSeq)) return;
@@ -5803,10 +5855,11 @@ async function updateSuggestFromInput() {
   const val = composerInput.value;
   const pos = composerInput.selectionStart || 0;
   const before = val.slice(0, pos);
+  const normalizedBefore = normalizeLeadingSlashInput(before);
 
-  // 1. Slash command completion (must start at beginning of input)
-  if (before.startsWith('/') && !before.includes('\n')) {
-    const parts = before.split(/\s+/);
+  // 1. Slash command completion (must start at beginning of input; supports ASCII '/' and full-width '／')
+  if (normalizedBefore.startsWith('/') && !normalizedBefore.includes('\n')) {
+    const parts = normalizedBefore.split(/\s+/);
     const cmds = await getCommandsForActive();
     if (parts.length === 1) {
       const q = parts[0].toLowerCase();
@@ -8628,7 +8681,7 @@ function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '
         + '</div>'
         + '<div class="launch-rt-hint">'
         + (remoteWebState.active
-          ? '公网网页会话为防大扇出受控为最多 2 席 1 轮；任意时刻可点击「暂停全员」立即软急停。'
+          ? '公网网页会话为防批量并发派发受限为最多 2 席 1 轮；任意时刻可点击「暂停全员」立即急停。'
           : '受控圆桌默认每轮结束后暂停，由你决定进入下一轮或一键汇总共识；任意时刻可点击「暂停全员」立即急停。')
         + '</div>'
         + '</div>'
@@ -9076,7 +9129,7 @@ function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '
             if (rt && rt.roundtable_id) {
               upsertRoundtableSummary(rt);
               await openRoundtableView(rt.roundtable_id, rt);
-              showToast('已开启多声部圆桌讨论');
+              showToast('已开启多模型圆桌讨论');
             }
           } catch (e) {
             submitting = false;
@@ -10806,7 +10859,7 @@ function openSettingsModal() {
         arBtn.disabled = arSaving || !!arCfg.env_forced_off;
         arBtn.textContent = arCfg.env_forced_off ? '环境变量禁用' : (effectiveOn ? '已开启' : '已关闭');
         arDesc.textContent = arCfg.env_forced_off
-          ? '当前已被环境变量 WT_MIRROR_AUTO_RETRY=0 强制关闭'
+          ? '当前已被本机环境变量关闭自动重试'
           : (effectiveOn
             ? '仅在 agy 空闲且遇 POST 失败时触发：最多 ' + arCfg.max_attempts + ' 次，首轮 ' + arCfg.base_delay_sec + 's，冷却 ' + arCfg.cooldown_sec + 's'
             : '已关闭，遇到请求失败后不再自动向终端发送“继续”');
@@ -13638,15 +13691,6 @@ imageFileInput.onchange = () => {
     imageFileInput.value = '';
   }
 };
-btnInsertSlash.onclick = () => {
-  if (!composerInput.value.startsWith('/')) {
-    composerInput.value = '/' + composerInput.value;
-  }
-  composerInput.focus();
-  composerInput.setSelectionRange(composerInput.value.length, composerInput.value.length);
-  autoGrowComposer();
-  updateSuggestFromInput();
-};
 btnInsertAt.onclick = () => {
   const pos = composerInput.selectionStart || composerInput.value.length;
   const before = composerInput.value.slice(0, pos);
@@ -13659,8 +13703,19 @@ btnInsertAt.onclick = () => {
   autoGrowComposer();
   updateSuggestFromInput();
 };
+if (composerRunModeBar) {
+  composerRunModeBar.onclick = e => {
+    const opt = e.target.closest('[data-run-send-mode]');
+    if (!opt) return;
+    const nextMode = opt.dataset.runSendMode === 'steer' ? 'steer' : 'queue';
+    if (composerRunSendMode !== nextMode) {
+      composerRunSendMode = nextMode;
+      updateComposerButtons();
+    }
+    if (composerInput) composerInput.focus();
+  };
+}
 btnSendAction.onclick = () => handlePrimaryAction('');
-btnSteerSend.onclick = () => handlePrimaryAction('steer');
 
 // In-chat search events
 chatSearchInput.addEventListener('compositionstart', () => { inChatSearchComposing = true; });
@@ -13787,7 +13842,12 @@ window.addEventListener('keydown', e => {
   }
   if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === 'm') {
     if (!pureTermMode && !(store.activeRoundtable && store.activeRoundtable.roundtable_id) && store.active.boundPid > 0) {
-      if (btnSteerSend && !btnSteerSend.classList.contains('hidden') && !btnSteerSend.disabled) {
+      const isRunning = getActiveMainRunState(store.active) === 'running';
+      const hasContent = composerInput.value.trim().length > 0
+        || store.ui.pendingImages.length > 0
+        || store.ui.pendingLocalPaths.length > 0;
+      const dictating = !!(voiceDictationCtrl && voiceDictationCtrl.isActive());
+      if (isRunning && hasContent && !store.ui.uploadingImages && !dictating) {
         e.preventDefault();
         handlePrimaryAction('steer');
         return;
@@ -14072,7 +14132,7 @@ function triggerRemoteWebLogout() {
   if (confirmResolver) closeConfirmDialog(false);
   confirmPrevFocusEl = document.activeElement;
   const pcName = (remoteWebState.session && remoteWebState.session.pcName) || '目标电脑';
-  const msg = '退出将立即断开与「' + pcName + '」的中转连接，并自动清理本浏览器上的缓存、Cookie 与本地存储（适用于公用电脑安全离场）。';
+  const msg = '退出将立即断开与「' + pcName + '」的中转连接，并自动清理当前浏览器的登录状态与本地缓存（适用于公用电脑安全离场）。';
 
   confirmRoot.innerHTML = '<div class="modal-card confirm-card" role="alertdialog" aria-modal="true" aria-labelledby="confirmTitleText" aria-describedby="confirmMsgText" tabindex="-1">'
     + '<div class="modal-head"><span id="confirmTitleText">退出中转网页登录？</span>'
@@ -14219,6 +14279,7 @@ function dismissVoiceUndoState(explicitKey = null) {
 const voicePolishState = {
   open: false,
   loading: false,
+  longWait: false,
   style: 'structured',
   rawText: '',
   polishedText: '',
@@ -14228,6 +14289,7 @@ const voicePolishState = {
   canRetry: false,
   abortCtrl: null,
   timeoutId: null,
+  longWaitTimer: null,
   cooldownUntil: 0,
   cooldownTimer: null,
   pulseTimer: null,
@@ -14240,11 +14302,6 @@ function getActiveVoiceSessionKey() {
   if (a.conversationId) return 'cid:' + a.conversationId;
   if (a.boundPid > 0) return 'pid:' + a.boundPid;
   return 'draft:global';
-}
-
-function canVoiceDirectSend() {
-  const a = store.active;
-  return Boolean(a && a.boundPid > 0 && !a.rootConversationId && !pureTermMode);
 }
 
 function renderVoiceDictationBar() {
@@ -14261,10 +14318,7 @@ function renderVoicePolishPreview() {
     voicePolishPreview.innerHTML = '';
     return;
   }
-  voicePolishPreview.innerHTML = renderVoicePolishPreviewHtml({
-    ...voicePolishState,
-    canDirectSend: canVoiceDirectSend()
-  });
+  voicePolishPreview.innerHTML = renderVoicePolishPreviewHtml(voicePolishState);
   voicePolishPreview.classList.remove('hidden');
 }
 
@@ -14286,6 +14340,11 @@ function abortVoicePolishRequest() {
     clearTimeout(voicePolishState.timeoutId);
     voicePolishState.timeoutId = null;
   }
+  if (voicePolishState.longWaitTimer) {
+    clearTimeout(voicePolishState.longWaitTimer);
+    voicePolishState.longWaitTimer = null;
+  }
+  voicePolishState.longWait = false;
   if (voicePolishState.abortCtrl) {
     try { voicePolishState.abortCtrl.abort(); } catch {}
     voicePolishState.abortCtrl = null;
@@ -14296,6 +14355,7 @@ function closeVoicePolishPreview({ restoreFocus = false } = {}) {
   abortVoicePolishRequest();
   voicePolishState.open = false;
   voicePolishState.loading = false;
+  voicePolishState.longWait = false;
   voicePolishState.error = '';
   voicePolishState.canRetry = false;
   voicePolishState.showRaw = false;
@@ -14361,11 +14421,11 @@ function syncVoiceToolbarUi() {
         btnPolishDraft.setAttribute('aria-label', elig.reason);
       } else if (inCooldown) {
         const rem = Math.max(1, Math.ceil((voicePolishState.cooldownUntil - Date.now()) / 1000));
-        btnPolishDraft.innerHTML = VOICE_SVG_POLISH + '<span class="voice-polish-chip-label">冷却 ' + rem + 's</span>';
-        btnPolishDraft.title = '整理过于频繁，请稍后再试';
+        btnPolishDraft.innerHTML = VOICE_SVG_POLISH + '<span class="voice-polish-chip-label">冷却 ' + rem + ' 秒</span>';
+        btnPolishDraft.title = '操作过于频繁，请 ' + rem + ' 秒后重试';
       } else {
         btnPolishDraft.innerHTML = VOICE_SVG_POLISH + '<span class="voice-polish-chip-label">整理需求</span>';
-        btnPolishDraft.title = 'AI 去口水词整理需求 (Alt+P)';
+        btnPolishDraft.title = 'AI 整理需求（精简冗余表达并结构化，Alt+P）';
       }
     }
   }
@@ -14456,6 +14516,7 @@ const voiceDictationCtrl = new WebVoiceDictationController({
 });
 
 function cleanupVoiceTransientOnSessionChange({ clearUndo = false } = {}) {
+  composerRunSendMode = 'queue';
   clearVoicePttState();
   voiceDictateAccumRunes = 0;
   if (voiceDictationCtrl && voiceDictationCtrl.state.phase !== 'idle') {
@@ -14475,7 +14536,7 @@ async function triggerVoicePolish(requestedStyle = 'structured', { useCurrentRaw
   const now = Date.now();
   if (now < voicePolishState.cooldownUntil) {
     const rem = Math.max(1, Math.ceil((voicePolishState.cooldownUntil - now) / 1000));
-    showToast('整理过于频繁，请 ' + rem + 's 后重试');
+    showToast('操作过于频繁，请 ' + rem + ' 秒后重试');
     return;
   }
   const rawText = (useCurrentRaw && voicePolishState.rawText)
@@ -14505,11 +14566,19 @@ async function triggerVoicePolish(requestedStyle = 'structured', { useCurrentRaw
   const ac = new AbortController();
   voicePolishState.open = true;
   voicePolishState.loading = true;
+  voicePolishState.longWait = false;
   voicePolishState.style = style;
   voicePolishState.rawText = rawText;
   voicePolishState.error = '';
   voicePolishState.canRetry = false;
   voicePolishState.abortCtrl = ac;
+  voicePolishState.longWaitTimer = setTimeout(() => {
+    voicePolishState.longWaitTimer = null;
+    if (voicePolishState.abortCtrl === ac && voicePolishState.loading && voicePolishState.open) {
+      voicePolishState.longWait = true;
+      renderVoicePolishPreview();
+    }
+  }, VOICE_POLISH_LONG_WAIT_MS);
   voicePolishState.timeoutId = setTimeout(() => {
     voicePolishState.timeoutId = null;
     try { ac.abort(); } catch {}
@@ -14533,7 +14602,7 @@ async function triggerVoicePolish(requestedStyle = 'structured', { useCurrentRaw
     const polished = String((resp && resp.polished_text) || '').trim();
     if (!polished || polished === rawText) {
       closeVoicePolishPreview({ restoreFocus: true });
-      showToast('当前表述已经很清晰，无需整理');
+      showToast('当前表述已较清晰，无需调整');
       return;
     }
     voicePolishState.polishedText = polished;
@@ -14591,7 +14660,7 @@ async function triggerDraftUndo() {
       updateComposerButtons();
       scheduleDraftSync();
       composerInput.focus();
-      showToast('已撤销至整理前原文');
+      showToast('已恢复整理前原文');
     }
     renderVoiceUndoBar();
     return;
@@ -14808,7 +14877,7 @@ if (voicePolishPreview) {
       if (polished && composerInput) {
         const prevText = composerInput.value;
         const key = getActiveVoiceSessionKey();
-        if (key) voiceUndoManager.recordLocal(key, prevText, { label: '已替换为整理后需求' });
+        if (key) voiceUndoManager.recordLocal(key, prevText, { label: '已替换为整理后的需求' });
         composerInput.value = polished;
         autoGrowComposer();
         updateComposerButtons();
@@ -14816,15 +14885,6 @@ if (voicePolishPreview) {
         renderVoiceUndoBar();
       }
       closeVoicePolishPreview({ restoreFocus: true });
-    } else if (act === 'send') {
-      const polished = voicePolishState.polishedText;
-      closeVoicePolishPreview({ restoreFocus: false });
-      if (polished && composerInput) {
-        composerInput.value = polished;
-        autoGrowComposer();
-        updateComposerButtons();
-        await handlePrimaryAction('');
-      }
     }
   };
 }
@@ -15335,7 +15395,7 @@ function openDoctorModal({ autoRefresh = false, returnFocusEl = null } = {}) {
       if (risk === 'confirm') {
         const ok = await openConfirmDialog({
           title: '确认执行高影响自愈动作？',
-          message: '即将执行「' + label + '」（' + actionId + '）。此操作可能短暂中断本机 Web 守护进程或重建计划任务，不影响已打开的终端进程。确认继续？',
+          message: '即将执行「' + label + '」。此操作可能短暂中断本机 Web 守护进程或重建计划任务，不影响已打开的终端进程。确认继续？',
           confirmText: '确认执行',
           cancelText: '取消',
           danger: true
@@ -15762,7 +15822,7 @@ async function handleRoundtableAction(act, triggerEl = null) {
       const choice = await new Promise(resolve => {
         openModal({
           title: '暂停全员圆桌讨论',
-          subtitle: '立即停止本场圆桌并清理未发送的排队扇出',
+          subtitle: '立即停止本场圆桌并清理待发排队消息',
           returnFocusEl: triggerEl || null,
           bodyHtml: '<div class="field-group">'
             + '<label class="rt-stop-ctrlc-opt"><input type="checkbox" id="chkRtStopCtrlC"><span>同时向仍在思考的本机席位发送 Ctrl+C 中断</span></label>'
@@ -15806,7 +15866,7 @@ async function handleRoundtableAction(act, triggerEl = null) {
         renderRoundtableBars();
         renderRoundtableStreamDom();
       }
-      showToast(sendCtrlC ? '已急停全员并向本机思考席位发送 Ctrl+C' : '已急停全员并清理未发送的排队扇出');
+      showToast(sendCtrlC ? '已急停全员并向本机思考席位发送 Ctrl+C' : '已急停全员并清理待发排队消息');
     } catch (err) {
       showToast('暂停失败：' + (err && err.message ? err.message : '请求失败'));
     } finally {
@@ -15909,7 +15969,7 @@ if (roundtableMentionHint) {
         if (rt && rt.roundtable_id) {
           upsertRoundtableSummary(rt);
           await openRoundtableView(rt.roundtable_id, rt);
-          showToast('已发起多声部受控圆桌讨论');
+          showToast('已发起多模型圆桌讨论');
         }
       } catch (err) {
         btn.disabled = false;

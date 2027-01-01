@@ -37,7 +37,7 @@ export const AGENT_PROTOCOL_THEMES = Object.freeze({
   done_rework: Object.freeze({
     key: 'done_rework',
     paletteKey: 'coral',
-    badgeLabel: 'REWORK',
+    badgeLabel: '需修改',
     light: Object.freeze({ washBg: '#FCF6F4', border: 'rgba(196,107,82,0.28)', accentBar: '#C46B52', badgeFg: '#9E4B35', badgeBg: 'rgba(196,107,82,0.13)' }),
     dark:  Object.freeze({ washBg: '#261D22', border: 'rgba(210,133,112,0.34)', accentBar: '#D28570', badgeFg: '#E6A593', badgeBg: 'rgba(210,133,112,0.18)' })
   }),
@@ -494,7 +494,10 @@ export function parseAgentProtocolMessage(item, ctx = {}) {
   }
 
   const theme = AGENT_PROTOCOL_THEMES[themeKey];
-  const badgeLabel = (primary.kind === 'DONE' && verdict) ? verdict : theme.badgeLabel;
+  const VERDICT_LABEL_MAP = { PASS: '通过', REWORK: '需修改', FAIL: '未通过', BLOCKED: '已阻塞' };
+  const badgeLabel = (primary.kind === 'DONE' && verdict)
+    ? (VERDICT_LABEL_MAP[verdict] || theme.badgeLabel)
+    : theme.badgeLabel;
 
   const aliasMap = normalizeAliasMap(ctx.aliasMap);
   const senderAlias = resolveSenderAlias({

@@ -375,9 +375,9 @@ export function renderCommandDashboardHtml(store, { isRemoteWeb = false, connSta
     + '</div>'
     + '</div>'
     + '<div class="cmd-stats-grid" role="group" aria-label="四态态势总览">'
-    + statCard('needs_review', '待我拍板', c.needs_review)
-    + statCard('running', '执行中', c.running)
-    + statCard('error', '异常报错', c.error)
+    + statCard('needs_review', '待处理', c.needs_review)
+    + statCard('running', '运行中', c.running)
+    + statCard('error', '异常', c.error)
     + statCard('online', '在线总会话', c.online)
     + '</div>'
     + urgentSectionHtml
@@ -487,7 +487,7 @@ export function mapDoctorError(err) {
   if (status === 404) {
     return {
       code: 'unsupported',
-      message: '当前服务端版本暂未启用 /api/doctor 健康自检接口，请升级桌面服务端后重试。'
+      message: '当前服务端版本暂未启用系统健康自检功能，请升级桌面服务端后重试。'
     };
   }
   if (status === 403 || code === 'forbidden_in_temp_web') {
@@ -555,7 +555,7 @@ export function renderDoctorModalBodyHtml({
     html += '<div class="doc-summary-banner state-loading" role="status" aria-live="polite">'
       + '<span class="spinner" aria-hidden="true"></span>'
       + '<div class="doc-summary-text">'
-      + '<div class="doc-summary-title">正在巡检 5 项核心链路（预算 ≤ 3s）…</div>'
+      + '<div class="doc-summary-title">正在检测 5 项核心服务状态…</div>'
       + '<div class="doc-summary-sub">守护进程 · 网络中转 · Hook 护栏 · 语音链路 · 终端缓存</div>'
       + '</div></div>';
     html += '<div class="doc-skel-list">'
@@ -883,7 +883,7 @@ export function renderRoundtableSeatBarHtml(rt, nowMs = Date.now()) {
 
   return '<div class="rt-seatbar-inner" data-rt-id="' + escapeHtml(rt.roundtable_id) + '">'
     + '<div class="rt-seatbar-left">'
-    + '<span class="rt-seatbar-ico" title="多声部受控圆桌">' + W3_SVG_ROUNDTABLE + '</span>'
+    + '<span class="rt-seatbar-ico" title="多模型协同圆桌">' + W3_SVG_ROUNDTABLE + '</span>'
     + '<div class="rt-seats-scroll" role="list" aria-label="圆桌席位">' + seatPillsHtml + '</div>'
     + '</div>'
     + '<div class="rt-seatbar-controls">'
@@ -895,7 +895,7 @@ export function renderRoundtableSeatBarHtml(rt, nowMs = Date.now()) {
       ? '<button type="button" class="rt-ctrl-btn converge" data-rt-act="converge" title="汇总共识与分歧">总结共识</button>'
       : '')
     + (canStop
-      ? '<button type="button" class="rt-stop-btn" data-rt-act="stop" title="立即暂停全员并清理未发排队扇出">'
+      ? '<button type="button" class="rt-stop-btn" data-rt-act="stop" title="立即暂停全员并清理待发排队消息">'
         + W3_SVG_ROUNDTABLE_STOP + '<span>暂停全员</span></button>'
       : '')
     + '<button type="button" class="rt-ctrl-btn close" data-rt-act="exit" title="退出圆桌视图返回普通会话">退出</button>'
@@ -951,7 +951,7 @@ export function renderRoundtableSummaryCardHtml(rt) {
   }
   if (divergences.length > 0) {
     bodyHtml += '<div class="rt-sum-section">'
-      + '<div class="rt-sum-sec-title divergence">待拍板分歧</div>'
+      + '<div class="rt-sum-sec-title divergence">待决策分歧</div>'
       + '<div class="rt-div-list">' + divergences.map(d => {
         const positions = Array.isArray(d.positions) ? d.positions : [];
         const posHtml = positions.map(p => {
@@ -1377,7 +1377,7 @@ export function renderFedApprovalsHtml(approvals = [], {
       + '<div class="fed-ap-meta">'
       + '<span class="fed-ap-meta-chip">' + escapeHtml('来源 ' + fromHost) + '</span>'
       + (ap.req_id ? '<span class="fed-ap-meta-chip mono">' + escapeHtml(ap.req_id) + '</span>' : '')
-      + (hashShort ? '<span class="fed-ap-meta-chip mono" title="' + escapeHtml('action_hash: ' + hashFull) + '">#' + escapeHtml(hashShort) + '</span>' : '')
+      + (hashShort ? '<span class="fed-ap-meta-chip mono" title="' + escapeHtml('操作指纹: ' + hashFull) + '">#' + escapeHtml(hashShort) + '</span>' : '')
       + '</div>'
       + '<pre class="fed-ap-cmd' + (isCmdExp ? ' expanded' : '') + '"><code>' + escapeHtml(cmdText) + '</code></pre>'
       + (isCmdLong

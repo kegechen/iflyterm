@@ -454,7 +454,7 @@ export class MonitorPanelController {
       this.lastRbuildLoaded = false;
       this.loadingBuilds = false;
       this._resetPagination();
-      this.mountEl.innerHTML = '<div class="empty-hint">请选择左侧任意会话查看会话级任务与上下文（子 Agent / 后台任务 / Context）</div>';
+      this.mountEl.innerHTML = '<div class="empty-hint">请选择左侧任意会话查看会话级任务与上下文（子 Agent / 后台任务 / 上下文）</div>';
       return;
     }
     const scopeKey = (t.conversationId || '') + '|' + (t.rootConversationId || '') + '|' + (t.boundPid || 0);
@@ -538,7 +538,7 @@ export class MonitorPanelController {
       + '<div class="mon-subtabs">'
       + '<button type="button" class="mon-subtab' + (this.subTab === 'sessions' ? ' active' : '') + '" data-mtab="sessions">会话' + (sessions.length ? ' (' + sessions.length + ')' : '') + '</button>'
       + '<button type="button" class="mon-subtab' + (this.subTab === 'tasks' ? ' active' : '') + '" data-mtab="tasks">任务' + (runningTasksCount > 0 ? ' (' + runningTasksCount + ')' : (tasks.length ? ' (' + tasks.length + ')' : '')) + '</button>'
-      + '<button type="button" class="mon-subtab' + (this.subTab === 'context' ? ' active' : '') + '" data-mtab="context">Context</button>'
+      + '<button type="button" class="mon-subtab' + (this.subTab === 'context' ? ' active' : '') + '" data-mtab="context">上下文</button>'
       + '<button type="button" class="mini-btn" data-mact="refresh" title="刷新（任务页同时查询远端构建）" style="margin-left:auto">↻</button>'
       + '</div>'
       + '<div class="mon-body">'
@@ -601,8 +601,8 @@ export class MonitorPanelController {
     const hasCtxUsage = ctx.context_used > 0 && ctx.context_limit > 0;
     const ctxLvl = contextUsageLevel(pctNum);
     const ctxTabHtml = hasCtxUsage
-      ? ('Context <span class="ctx-text-' + ctxLvl + '" style="font-weight:700">' + Math.round(pctNum) + '%</span>')
-      : 'Context';
+      ? ('上下文 <span class="ctx-text-' + ctxLvl + '" style="font-weight:700">' + Math.round(pctNum) + '%</span>')
+      : '上下文';
 
     let html = '<div class="mon-scope-bar">'
       + '<span class="mon-scope-tag">会话任务</span>'
@@ -825,7 +825,7 @@ export function openCommandPalette({ rootEl, store, actions }) {
     const quickActions = [
       { kind: 'action', label: '+ 新建对话 / 终端', desc: '启动新 agy / claude / codex / shell 会话', badge: '操作', run: actions.newChat },
       { kind: 'action', label: '开关右侧分屏终端', desc: '大屏边对话边看实时终端 (Ctrl+J)', badge: '工作台', run: actions.toggleTerm },
-      { kind: 'action', label: '打开任务与上下文面板', desc: '查看子 Agent、后台任务与 Context 用量', badge: '工作台', run: actions.openMonitor },
+      { kind: 'action', label: '打开任务与上下文面板', desc: '查看子 Agent、后台任务与上下文用量', badge: '工作台', run: actions.openMonitor },
       { kind: 'action', label: '折叠 / 展开左侧会话栏', desc: '增大对话阅读视野 (Ctrl+B)', badge: '布局', run: actions.toggleSidebar },
       { kind: 'action', label: '切换浅色 / 深色主题', desc: '快速切换外观', badge: '外观', run: actions.toggleTheme },
       { kind: 'action', label: '切换静态 / 动态会话排序', desc: '当前：' + (store.prefs.dynamicSort ? '动态排序' : '静态排序'), badge: '排序', run: actions.toggleSort }

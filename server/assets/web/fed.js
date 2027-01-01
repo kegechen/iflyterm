@@ -189,9 +189,9 @@ export function describeFedHostStatus(host) {
       return {
         cls: 'l1',
         dotCls: 'green',
-        shortLabel: 'LAN直连',
-        pillText: 'L1 局域网直连' + (rtt > 0 ? (' · ' + rtt + 'ms') : ''),
-        tooltip: '局域网 QUIC mTLS 直连，零中转消耗'
+        shortLabel: '局域网直连',
+        pillText: '局域网直连' + (rtt > 0 ? (' · ' + rtt + 'ms') : ''),
+        tooltip: '局域网加密直连，零中转消耗'
       };
     }
     if (tr === 'p2p_wan') {
@@ -199,16 +199,16 @@ export function describeFedHostStatus(host) {
         cls: 'l1',
         dotCls: 'green',
         shortLabel: 'P2P直连',
-        pillText: 'L1 P2P 直连' + (rtt > 0 ? (' · ' + rtt + 'ms') : ''),
-        tooltip: '端到端 QUIC 直连，已释放中转通道'
+        pillText: 'P2P 直连' + (rtt > 0 ? (' · ' + rtt + 'ms') : ''),
+        tooltip: '端到端加密直连，已释放中转通道'
       };
     }
     if (tr === 'relay') {
       return {
         cls: 'blue',
         dotCls: 'green',
-        shortLabel: 'E2EE中转',
-        pillText: 'L3 E2EE 中转' + (rtt > 0 ? (' · ' + rtt + 'ms') : ''),
+        shortLabel: '加密中转',
+        pillText: '加密中转' + (rtt > 0 ? (' · ' + rtt + 'ms') : ''),
         tooltip: '端到端加密中转活跃中，空闲 25 秒自动释放以保护手机名额'
       };
     }
@@ -313,67 +313,67 @@ export function renderActiveFedTurnBannerHtml(turn, nowMs = Date.now()) {
 export const FED_PRIV_RULE_META = {
   PRIV_PEM_PRIVATE_KEY: {
     label: 'PEM 私钥块',
-    title: '出站拦截 · 检测到私钥块（PRIV_PEM_PRIVATE_KEY）',
+    title: '出站拦截 · 检测到私钥块',
     detail: '正文包含 PEM 私钥结构，已阻止外发（未回显原文）。请删除密钥片段后重试。'
   },
   PRIV_IFLYTERM_SECRET: {
     label: 'iFlyTerm 内部凭证',
-    title: '出站拦截 · 检测到 iFlyTerm 内部凭证（PRIV_IFLYTERM_SECRET）',
-    detail: '正文包含中转通行证、内部签名头或本机守护 Token，已阻止外发。请移除后重试。'
+    title: '出站拦截 · 检测到 iFlyTerm 内部凭证',
+    detail: '正文包含中转通行证、内部签名头或本机守护密钥，已阻止外发。请移除后重试。'
   },
   PRIV_ENCODED_SECRET: {
     label: '编码隐藏敏感凭证',
-    title: '出站拦截 · 编码内容中检测到敏感凭证（PRIV_ENCODED_SECRET）',
+    title: '出站拦截 · 编码内容中检测到敏感凭证',
     detail: 'URL / Base64 / Hex 编码段解码后命中高危凭证规则，已阻止外发。请清理敏感编码段后重试。'
   },
   PRIV_API_KEY: {
     label: 'API Key / 令牌',
-    title: '出站拦截 · 检测到多处 API Key（PRIV_API_KEY）',
+    title: '出站拦截 · 检测到多处 API Key',
     detail: '单条消息命中超过 3 处 API Key / 访问令牌，已阻止外发。请清理后重试。'
   },
   PRIV_AUTH_TOKEN: {
-    label: '认证 Token / 含密连接串',
-    title: '出站拦截 · 检测到认证 Token 或含密 URL（PRIV_AUTH_TOKEN）',
-    detail: '正文包含 Bearer/Basic 认证令牌或带密码的连接串，已阻止外发。请脱敏后重试。'
+    label: '认证令牌 / 含密连接串',
+    title: '出站拦截 · 检测到认证令牌或含密连接串',
+    detail: '正文包含认证令牌或带密码的连接串，已阻止外发。请脱敏后重试。'
   },
   PRIV_SECRET_ASSIGN: {
     label: '敏感密钥赋值',
-    title: '出站拦截 · 检测到敏感密钥赋值（PRIV_SECRET_ASSIGN）',
-    detail: '正文包含疑似 password / secret / token 明文赋值，已阻止外发。请替换为占位符后重试。'
+    title: '出站拦截 · 检测到敏感密钥赋值',
+    detail: '正文包含疑似密码或密钥明文赋值，已阻止外发。请替换为占位符后重试。'
   },
   PRIV_RUNTIME_ENV: {
     label: '环境变量密钥',
-    title: '出站拦截 · 检测到宿主机运行时环境变量密钥（PRIV_RUNTIME_ENV）',
+    title: '出站拦截 · 检测到宿主机运行时环境变量密钥',
     detail: '检测到当前宿主敏感环境变量值，已阻止外发。请移除敏感值后重试。'
   },
   PRIV_HIGH_ENTROPY: {
     label: '高熵疑似密钥',
-    title: '出站拦截 · 检测到高熵疑似密钥串（PRIV_HIGH_ENTROPY）',
+    title: '出站拦截 · 检测到高熵疑似密钥串',
     detail: '检测到疑似密钥的高熵随机字符串，已阻止外发。请确认并替换为占位符后重试。'
   },
   PRIV_SENSITIVE_PATH: {
     label: '系统敏感凭证路径',
-    title: '出站拦截 · 检测到系统敏感凭证路径（PRIV_SENSITIVE_PATH）',
+    title: '出站拦截 · 检测到系统敏感凭证路径',
     detail: '检测到 .ssh / .env / 凭证文件等受保护路径，已阻止外发。请改用工作区相对路径后重试。'
   },
   PRIV_HOST_PATH: {
     label: '工作区外绝对路径',
-    title: '出站拦截 · 检测到受限宿主绝对路径（PRIV_HOST_PATH）',
+    title: '出站拦截 · 检测到受限宿主绝对路径',
     detail: '检测到工作区之外的宿主路径或用户名，已阻止外发。请改为工作区相对路径后重试。'
   },
   PRIV_PRIVATE_NET: {
     label: '内网 IP / 私有域名',
-    title: '出站拦截 · 检测到受限内网地址（PRIV_PRIVATE_NET）',
-    detail: '检测到局域网 / Tailscale / 私有内网地址，已阻止外发。请移除具体内网地址后重试。'
+    title: '出站拦截 · 检测到受限内网地址',
+    detail: '检测到局域网或私有内网地址，已阻止外发。请移除具体内网地址后重试。'
   },
   PAYLOAD_TOO_LARGE: {
-    label: '正文超 64 KiB',
-    title: '出站拦截 · 正文超出 64 KiB 上限（PAYLOAD_TOO_LARGE）',
-    detail: '当前内容超过跨机单条 64 KiB 限制，请精简文本或拆分为多次协作后重试。'
+    label: '正文超 64 KB',
+    title: '出站拦截 · 正文超出 64 KB 上限',
+    detail: '当前内容超过跨机单条 64 KB 限制，请精简文本或拆分为多次协作后重试。'
   },
   PRIV_INTERNAL_ERROR: {
-    label: '脱敏网关内部保护',
-    title: '出站拦截 · 脱敏网关 Fail-Closed 保护（PRIV_INTERNAL_ERROR）',
+    label: '脱敏网关安全保护',
+    title: '出站拦截 · 脱敏网关安全拦截保护',
     detail: '隐私网关处理异常，按安全优先原则已阻止外发。请简化内容后重试。'
   }
 };
@@ -429,7 +429,7 @@ export function buildFedErrorRecoveryCard(err, retryContext = null) {
       tone: 'amber',
       code,
       ruleId: '',
-      title: '尚未安装硬护栏 Hook（hook_not_installed）',
+      title: '尚未安装安全护栏 Hook',
       detail: '请先在本机终端运行 `iflyterm hook install` 安装并启用工具级硬拦截钩子，再开启跨机暴露。',
       actions: [{ id: 'copy-hook-install', label: '复制安装命令', primary: true }]
     };
@@ -672,7 +672,7 @@ export function openFedHubModal({
       if (typeof openConfirmDialog === 'function') {
         const reloadNow = await openConfirmDialog({
           title: '安全会话已过期',
-          message: '当前页面的安全凭证（UI Nonce）已过期或服务端已重启，刷新页面即可恢复跨主机管理操作。',
+          message: '当前页面的安全凭证已过期或服务端已重启，刷新页面即可恢复跨主机管理操作。',
           confirmText: '立即刷新页面',
           cancelText: '稍后',
           danger: false
@@ -763,7 +763,7 @@ export function openFedHubModal({
       + '</button>'
       + (cliGuideOpen
         ? '<div class="fed-cli-guide-body">'
-          + '<div class="fed-cli-note">前置条件：两台主机均已启用并登录同一中转地址与账号体系。配对完成后自动建立双向 mTLS 互信。</div>'
+          + '<div class="fed-cli-note">前置条件：两台主机均已启用并登录同一中转地址与账号体系。配对完成后自动建立双向加密互信。</div>'
           + '<div class="fed-cli-step">'
           + '<div class="fed-cli-step-head"><span>步骤 1 · 在目标主机终端执行</span><button type="button" class="mini-btn" data-hub-copy="' + escapeHtml(step1Cmd) + '">复制命令</button></div>'
           + '<pre class="fed-cli-code"><code>' + escapeHtml(step1Cmd) + '</code></pre>'
@@ -772,7 +772,7 @@ export function openFedHubModal({
           + '<div class="fed-cli-step">'
           + '<div class="fed-cli-step-head"><span>步骤 2 · 在本机终端执行并粘贴配对 URI</span><button type="button" class="mini-btn" data-hub-copy="' + escapeHtml(step2Cmd) + '">复制命令</button></div>'
           + '<pre class="fed-cli-code"><code>' + escapeHtml(step2Cmd) + '</code></pre>'
-          + '<div class="fed-cli-warn">' + FED_SVG_WARN + '<span>安全提示：请通过 <code>--stdin</code> 交互粘贴 <code>iflyterm://fed-pair?...</code>，切勿作为命令行参数直接拼接，防止进程列表（argv）泄露配对码。</span></div>'
+          + '<div class="fed-cli-warn">' + FED_SVG_WARN + '<span>安全提示：请通过 <code>--stdin</code> 交互粘贴 <code>iflyterm://fed-pair?...</code>，切勿作为命令行参数直接拼接，防止进程命令行参数泄露配对码。</span></div>'
           + '</div>'
           + '</div>'
         : '')
@@ -795,7 +795,7 @@ export function openFedHubModal({
       html += '<div class="fed-empty-card">'
         + '<div class="fed-empty-icon">' + FED_SVG_GLOBE + '</div>'
         + '<div class="fed-empty-title">尚未配对其他主机</div>'
-        + '<div class="fed-empty-sub">通过下方本机 CLI 两步命令，在多台开发/构建机间建立零信任 mTLS 互信。</div>'
+        + '<div class="fed-empty-sub">通过下方本机 CLI 两步命令，在多台开发/构建机间建立双向加密互信。</div>'
         + '</div>';
     } else {
       html += '<div class="fed-host-list">' + hosts.map(h => {
@@ -860,7 +860,7 @@ export function openFedHubModal({
       + '<option value="outbound"' + (auditFilter.direction === 'outbound' ? ' selected' : '') + '>出站 ↑</option>'
       + '<option value="inbound"' + (auditFilter.direction === 'inbound' ? ' selected' : '') + '>入站 ↓</option>'
       + '</select>'
-      + '<input type="text" class="fed-search-input" id="fedAuditReqInput" value="' + escapeHtml(auditFilter.reqId) + '" placeholder="按 req_id 过滤..." autocomplete="off">'
+      + '<input type="text" class="fed-search-input" id="fedAuditReqInput" value="' + escapeHtml(auditFilter.reqId) + '" placeholder="按请求单号过滤..." autocomplete="off">'
       + '<button type="button" class="btn-secondary sm" data-hub-act="apply-audit-filter">查询</button>'
       + '</div>';
 
@@ -1187,7 +1187,7 @@ export function openFedExposureModal({
       if (typeof openConfirmDialog === 'function') {
         const reloadNow = await openConfirmDialog({
           title: '安全会话已过期',
-          message: '当前页面的安全凭证（UI Nonce）已过期或服务端已重启，刷新页面即可恢复跨主机暴露策略配置。',
+          message: '当前页面的安全凭证已过期或服务端已重启，刷新页面即可恢复跨主机暴露策略配置。',
           confirmText: '立即刷新页面',
           cancelText: '稍后',
           danger: false
@@ -1258,7 +1258,7 @@ export function openFedExposureModal({
 
     if (hookInstallErr) {
       html += '<div class="fed-soft-warn">'
-        + '<div class="fed-soft-warn-title">' + FED_SVG_WARN + '<span>未检测到 iFlyTerm 工具级硬护栏 Hook（hook_not_installed）</span></div>'
+        + '<div class="fed-soft-warn-title">' + FED_SVG_WARN + '<span>未检测到 iFlyTerm 工具级安全护栏 Hook</span></div>'
         + '<div class="fed-soft-warn-sub">请先在本机终端运行 <code>iflyterm hook install</code> 后重试开启跨机暴露。</div>'
         + '<button type="button" class="btn-secondary sm" data-exp-act="copy-hook-install">复制 iflyterm hook install</button>'
         + '</div>';
@@ -1266,7 +1266,7 @@ export function openFedExposureModal({
 
     if (!hardHook) {
       html += '<div class="fed-soft-warn">'
-        + '<div class="fed-soft-warn-title">' + FED_SVG_WARN + '<span>当前会话使用 ' + escapeHtml(provider) + '（无 PreToolUse 工具级硬拦截）</span></div>'
+        + '<div class="fed-soft-warn-title">' + FED_SVG_WARN + '<span>当前会话使用 ' + escapeHtml(provider) + '（暂不支持操作前安全拦截）</span></div>'
         + '<div class="fed-soft-warn-sub">默认禁止开启跨机暴露，且永不允许开启「受控任务」档位。</div>'
         + '</div>';
     }
@@ -1280,14 +1280,14 @@ export function openFedExposureModal({
       + '</label>';
 
     if (form.enabled) {
-      html += '<div class="fed-section-label">权限档位（一期仅支持两档）</div>'
+      html += '<div class="fed-section-label">权限档位</div>'
         + '<div class="fed-tier-grid">'
         + '<button type="button" class="fed-tier-card' + (form.tier === 'read_only' ? ' active' : '') + '" data-exp-tier="read_only">'
-        + '<div class="fed-tier-head"><span>只读协作（read_only）</span><span class="fed-mini-tag blue">推荐</span></div>'
+        + '<div class="fed-tier-head"><span>只读协作</span><span class="fed-mini-tag blue">推荐</span></div>'
         + '<div class="fed-tier-desc">仅允许读取工作区代码与检索文件，严格白名单拦截写文件、Shell 与未知 MCP；禁止同机转发。</div>'
         + '</button>'
         + '<button type="button" class="fed-tier-card' + (form.tier === 'controlled_task' ? ' active' : '') + (!hardHook ? ' disabled' : '') + '" data-exp-tier="controlled_task"' + (!hardHook ? ' disabled' : '') + '>'
-        + '<div class="fed-tier-head"><span>受控任务（controlled_task）</span>' + (!hardHook ? '<span class="fed-mini-tag red">当前 CLI 不支持</span>' : '<span class="fed-mini-tag amber">目录围栏</span>') + '</div>'
+        + '<div class="fed-tier-head"><span>受控任务</span>' + (!hardHook ? '<span class="fed-mini-tag red">当前 CLI 不支持</span>' : '<span class="fed-mini-tag amber">目录围栏</span>') + '</div>'
         + '<div class="fed-tier-desc">允许在目录围栏内编辑代码与执行受控构建/测试；硬拦截系统凭证、Hook/守护配置、高危 Shell 及越界读写。</div>'
         + '</button>'
         + '</div>';
@@ -1295,11 +1295,11 @@ export function openFedExposureModal({
       if (!hardHook) {
         html += '<label class="fed-soft-optin">'
           + '<input type="checkbox" id="fedSoftOptIn"' + (form.unsafeSoftOptIn ? ' checked' : '') + '>'
-          + '<span>我知晓此 CLI 缺乏工具级硬拦截，仅依赖提示词边界软约束，仍要开启只读暴露（--unsafe-soft-cli）</span>'
+          + '<span>我知晓此 CLI 暂不支持操作前安全拦截，仅依赖提示词软约束，仍要开启只读暴露</span>'
           + '</label>';
       }
 
-      html += '<div class="fed-section-label">有效窗口（TTL，上限 24 小时）</div>'
+      html += '<div class="fed-section-label">有效时长（上限 24 小时）</div>'
         + '<div class="fed-ttl-row">'
         + [
           { h: 0.5, label: '30 分钟' },
@@ -1313,10 +1313,10 @@ export function openFedExposureModal({
         + (existing && !form.ttlTouched ? '<div class="fed-hint-line">未重选时长时，保存将保留原有到期时间。</div>' : '')
         + '<label class="fed-check-row">'
         + '<input type="checkbox" id="fedSessionLifetime"' + (form.sessionLifetime ? ' checked' : '') + '>'
-        + '<span>终端退出或 /clear 时自动销毁此暴露窗口（session_lifetime）</span>'
+        + '<span>终端退出或 /clear 时自动关闭此暴露窗口</span>'
         + '</label>';
 
-      html += '<div class="fed-section-label">工作区目录围栏（AllowedRoots）</div>'
+      html += '<div class="fed-section-label">允许访问的工作区目录</div>'
         + '<div class="fed-roots-box">'
         + (form.roots.length > 0
           ? form.roots.map((r, rIdx) => '<span class="fed-root-chip mono" title="' + escapeHtml(r) + '">' + FED_SVG_FOLDER + '<span>' + escapeHtml(middleTruncatePath(r, 44)) + '</span><button type="button" class="fed-root-rm" data-exp-rm-root="' + rIdx + '" aria-label="移除目录">×</button></span>').join('')
@@ -1326,7 +1326,7 @@ export function openFedExposureModal({
         + '<input type="text" class="fed-search-input" id="fedRootInput" placeholder="可选：补充允许访问的绝对路径..." autocomplete="off">'
         + '<button type="button" class="btn-secondary sm" data-exp-act="add-root">添加</button>'
         + '</div>'
-        + '<div class="fed-hint-line">跨机任务仅可访问围栏目录内文件，.ssh / .env / wt-mirror 等敏感路径永久硬屏蔽。</div>';
+        + '<div class="fed-hint-line">跨机任务仅可访问允许目录内的文件，.ssh / .env / iFlyTerm 配置目录等敏感路径永久屏蔽。</div>';
 
       html += '<div class="fed-section-label">允许接入的来源主机</div>'
         + '<div class="fed-principal-mode">'
@@ -1350,7 +1350,7 @@ export function openFedExposureModal({
 
     html += '<div class="fed-strict-lock">'
       + FED_SVG_LOCK
-      + '<span>出站隐私脱敏：强校验（strict · 不可关闭） · 单条上限 64 KiB · 最大跳数 3</span>'
+      + '<span>出站隐私脱敏：强校验（严格模式 · 不可关闭） · 单条上限 64 KB · 最大跳数 3</span>'
       + '</div>';
 
     if (onOpenAudit) {
@@ -1499,7 +1499,7 @@ export function openFedExposureModal({
     if (!hardHook) {
       const ok = await openConfirmDialog({
         title: '高风险确认：开启软约束只读暴露',
-        message: '当前会话使用 ' + provider + '，缺乏 PreToolUse 工具级硬拦截，仅依赖提示词边界软约束。确认开启只读跨机暴露并在会话上显示红标警告？',
+        message: '当前会话使用 ' + provider + '，暂不支持操作前安全拦截，仅依赖提示词边界软约束。确认开启只读跨机暴露并在会话上显示红标警告？',
         confirmText: '确认开启软约束暴露',
         danger: true
       });
@@ -1624,7 +1624,7 @@ export async function triggerFedForceTakeover({ wtPid, openConfirmDialog, showTo
       if (typeof openConfirmDialog === 'function') {
         const reloadNow = await openConfirmDialog({
           title: '安全会话已过期',
-          message: '当前页面的安全凭证（UI Nonce）已过期或服务端已重启，刷新页面即可恢复强制接管操作。',
+          message: '当前页面的安全凭证已过期或服务端已重启，刷新页面即可恢复强制接管操作。',
           confirmText: '立即刷新页面',
           cancelText: '稍后',
           danger: false

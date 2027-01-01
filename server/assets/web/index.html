@@ -211,12 +211,13 @@
         <div class="suggest-tray hidden" id="suggestTray"></div>
 
         <div class="composer-card" id="composerCard">
+          <div class="composer-run-mode-bar hidden" id="composerRunModeBar" role="region" aria-label="AI 运行中发送方式"></div>
           <div class="quote-preview-bar hidden" id="quotePreviewBar"></div>
           <div class="voice-dictation-bar hidden" id="voiceDictationBar" role="status" aria-live="polite"></div>
           <div class="voice-polish-preview hidden" id="voicePolishPreview" role="region" aria-label="AI 需求整理预览"></div>
           <div class="voice-undo-bar hidden" id="voiceUndoBar" role="status" aria-live="polite"></div>
           <div class="attach-strip hidden" id="attachStrip"></div>
-          <textarea id="composerInput" rows="1" placeholder="输入消息...（/ 命令，@ 提及会话或路径，支持粘贴/拖拽图片）"></textarea>
+          <textarea id="composerInput" rows="1" placeholder="输入消息（/ 命令 · @ 会话）"></textarea>
           <div class="composer-toolbar">
             <div class="composer-left">
               <input type="file" id="imageFileInput" accept="image/png,image/jpeg,image/webp,image/gif" multiple class="hidden">
@@ -226,23 +227,19 @@
               <button type="button" class="tool-icon-btn" id="btnPickImage" title="添加图片（或直接粘贴/拖拽）">
                 <svg viewBox="0 0 24 24"><path d="M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z"/></svg>
               </button>
-              <button type="button" class="tool-icon-btn" id="btnInsertSlash" title="斜杠命令 / Skill">
-                <span>/</span>
-              </button>
               <button type="button" class="tool-icon-btn" id="btnInsertAt" title="提及活跃会话 @#xxxx 或文件路径">
                 <span>@</span>
               </button>
               <button type="button" class="tool-icon-btn voice-dictate-btn hidden" id="btnVoiceDictate" title="语音听写（点击开始/停止，长按松手结束）" aria-label="语音听写">
                 <svg class="voice-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/><path d="M8.5 22h7"/></svg>
               </button>
-              <button type="button" class="voice-polish-chip hidden" id="btnPolishDraft" title="AI 去口水词整理需求 (Alt+P)" aria-label="AI 整理需求">
+              <button type="button" class="voice-polish-chip hidden" id="btnPolishDraft" title="AI 整理需求（精简冗余表达并结构化，Alt+P）" aria-label="AI 整理需求">
                 <svg class="voice-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3Z"/><path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15Z"/></svg>
                 <span class="voice-polish-chip-label">整理需求</span>
               </button>
               <span class="composer-hint" id="composerHint">Enter 发送 · Shift+Enter 换行</span>
             </div>
             <div class="composer-right">
-              <button type="button" class="steer-btn hidden" id="btnSteerSend" title="立即引导插队发送 (Alt+M)"><svg class="ui-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg> 引导</button>
               <button type="button" class="send-btn disabled" id="btnSendAction" title="发送">
                 <svg viewBox="0 0 24 24"><path d="M4 12l1.41 1.41L11 7.83V20h2V7.83l5.58 5.59L20 12l-8-8-8 8z"/></svg>
               </button>

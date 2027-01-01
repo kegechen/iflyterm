@@ -73,7 +73,7 @@ test('multi-tag precedence (DONE > PROGRESS > ACK > PING > REQ > NOTE) and REWOR
   assert.ok(multi);
   assert.equal(multi.kind, 'DONE');
   assert.equal(multi.themeKey, 'done_pass');
-  assert.equal(multi.badgeLabel, 'PASS');
+  assert.equal(multi.badgeLabel, '通过');
 
   const rework = parseAgentProtocolMessage({
     role: 'user',
@@ -81,7 +81,7 @@ test('multi-tag precedence (DONE > PROGRESS > ACK > PING > REQ > NOTE) and REWOR
   }, ctx);
   assert.ok(rework);
   assert.equal(rework.themeKey, 'done_rework');
-  assert.equal(rework.badgeLabel, 'REWORK');
+  assert.equal(rework.badgeLabel, '需修改');
   assert.equal(rework.title, '收到来自 @老A 的退回意见');
 
   const ping = parseAgentProtocolMessage({
@@ -126,7 +126,7 @@ test('multi-tag precedence (DONE > PROGRESS > ACK > PING > REQ > NOTE) and REWOR
   assert.ok(donePassFailClosed);
   assert.equal(donePassFailClosed.themeKey, 'done_pass');
   assert.equal(donePassFailClosed.verdict, 'PASS');
-  assert.equal(donePassFailClosed.badgeLabel, 'PASS');
+  assert.equal(donePassFailClosed.badgeLabel, '通过');
 
   // DONE BLOCKED must map to done_rework (coral), not done_pass (emerald)
   const doneBlocked = parseAgentProtocolMessage({
@@ -136,7 +136,7 @@ test('multi-tag precedence (DONE > PROGRESS > ACK > PING > REQ > NOTE) and REWOR
   assert.ok(doneBlocked);
   assert.equal(doneBlocked.themeKey, 'done_rework');
   assert.equal(doneBlocked.verdict, 'BLOCKED');
-  assert.equal(doneBlocked.badgeLabel, 'BLOCKED');
+  assert.equal(doneBlocked.badgeLabel, '已阻塞');
 });
 
 test('sender alias resolution never mislabels reply to own REQ as "from self"', () => {

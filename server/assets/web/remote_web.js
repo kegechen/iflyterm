@@ -13,7 +13,7 @@ export const REMOTE_WEB_USER_ACTIVE_WINDOW_MS = 60_000;
 
 export const REMOTE_WEB_RESTRICTED_HINT = '仅限本机或手机 App 操作';
 export const REMOTE_WEB_RESTRICTED_MESSAGE =
-  '为保护办公室电脑安全，公网中转网页暂不支持此项高敏感操作（如跨机提权/语音配置/启动桌面应用），请在手机 App 或本机操作。';
+  '为保护目标主机安全，公网中转网页暂不支持此项高敏感操作（如跨机提权/语音配置/启动桌面应用），请在手机 App 或本机操作。';
 
 // Clean 24x24 vector SVG icons (zero raw emojis)
 export const REMOTE_WEB_SVG_ICONS = Object.freeze({
