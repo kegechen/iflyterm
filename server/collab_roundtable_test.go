@@ -1660,42 +1660,62 @@ func TestRoundtableV2DefaultAutoAdvanceCrossDebateAndAutoConverge(t *testing.T) 
 		t.Fatalf("expected 2 R2 rebuttal messages with StructuredSections, got %d", rebuttalWithSections)
 	}
 
-	// Drain WS event bus and assert monotonic event_seq + v2 incremental payload fields.
+	// Drain WS event bus with a bounded deadline (Converge unlocks m.mu before persist + emitUpdate,
+	// so the final DONE frame with summary_card may arrive slightly after Get() observes DONE),
+	// asserting strictly increasing event_seq and v2 incremental payload fields.
 	var prevSeq uint64
 	sawSummaryCard := false
 	sawLatestMessage := false
 	sawPhase := false
+	processEvent := func(raw []byte) {
+		t.Helper()
+		var ev map[string]any
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			t.Fatalf("invalid WS JSON: %v", err)
+		}
+		if ev["type"] != "roundtable_updated" {
+			return
+		}
+		seqFloat, ok := ev["event_seq"].(float64)
+		if !ok || seqFloat <= 0 {
+			t.Fatalf("invalid event_seq: ev=%v", ev)
+		}
+		seq := uint64(seqFloat)
+		if seq <= prevSeq {
+			t.Fatalf("non-monotonic event_seq: prev=%d cur=%d ev=%v", prevSeq, seq, ev)
+		}
+		prevSeq = seq
+		if ph, _ := ev["round_phase"].(string); ph != "" {
+			sawPhase = true
+		}
+		if ev["latest_message"] != nil {
+			sawLatestMessage = true
+		}
+		if ev["summary_card"] != nil {
+			sawSummaryCard = true
+		}
+	}
+
+	wsTimer := time.NewTimer(2 * time.Second)
+	defer wsTimer.Stop()
+	for !(sawPhase && sawLatestMessage && sawSummaryCard) {
+		select {
+		case raw := <-evCh:
+			processEvent(raw)
+		case <-wsTimer.C:
+			t.Fatalf("timed out waiting for WS roundtable_updated v2 fields: phase=%v latest_msg=%v summary=%v",
+				sawPhase, sawLatestMessage, sawSummaryCard)
+		}
+	}
+	// Non-blocking drain of any remaining already-buffered WS events to keep validating event_seq monotonicity.
+drainBuffered:
 	for {
 		select {
 		case raw := <-evCh:
-			var ev map[string]any
-			if err := json.Unmarshal(raw, &ev); err != nil {
-				t.Fatalf("invalid WS JSON: %v", err)
-			}
-			if ev["type"] != "roundtable_updated" {
-				continue
-			}
-			seq := uint64(ev["event_seq"].(float64))
-			if seq < prevSeq || seq == 0 {
-				t.Fatalf("non-monotonic event_seq: prev=%d cur=%d ev=%v", prevSeq, seq, ev)
-			}
-			prevSeq = seq
-			if ph, _ := ev["round_phase"].(string); ph != "" {
-				sawPhase = true
-			}
-			if ev["latest_message"] != nil {
-				sawLatestMessage = true
-			}
-			if ev["summary_card"] != nil {
-				sawSummaryCard = true
-			}
+			processEvent(raw)
 		default:
-			goto doneDrain
+			break drainBuffered
 		}
-	}
-doneDrain:
-	if !sawPhase || !sawLatestMessage || !sawSummaryCard {
-		t.Fatalf("WS roundtable_updated missing v2 fields: phase=%v latest_msg=%v summary=%v", sawPhase, sawLatestMessage, sawSummaryCard)
 	}
 }
 
