@@ -275,7 +275,7 @@ object RelayAccountHelper {
                         }
                         is AgyChatApp.UnbindDeleteOutcome.PassportExpired -> {
                             if (!isAlive(activity)) return@unbindAndDeleteRelayHostAsync
-                            ThemeHelper.showConfirmSheet(
+                            val confirmDlg = ThemeHelper.showConfirmSheet(
                                 context = activity,
                                 title = "通行证已过期，云端名额未释放",
                                 message = "账号 ${outcome.sub} 的中转通行证已过期，无法向云端提交解绑。请先刷新通行证再重试，或选择仅删除本地记录。",
@@ -288,10 +288,11 @@ object RelayAccountHelper {
                                     onDeleted()
                                 }
                             )
+                            GlobalMoreSheetHelper.registerMenuChainSheet(activity, confirmDlg, replacePrevious = false)
                         }
                         is AgyChatApp.UnbindDeleteOutcome.Rejected404 -> {
                             if (!isAlive(activity)) return@unbindAndDeleteRelayHostAsync
-                            ThemeHelper.showConfirmSheet(
+                            val confirmDlg = ThemeHelper.showConfirmSheet(
                                 context = activity,
                                 title = "云端解绑被拒绝，名额未释放",
                                 message = "官方中转拒绝了本次解绑请求（通行证可能已失效或暂时受限），云端绑定名额尚未释放。",
@@ -304,10 +305,11 @@ object RelayAccountHelper {
                                     onDeleted()
                                 }
                             )
+                            GlobalMoreSheetHelper.registerMenuChainSheet(activity, confirmDlg, replacePrevious = false)
                         }
                         is AgyChatApp.UnbindDeleteOutcome.NetworkError -> {
                             if (!isAlive(activity)) return@unbindAndDeleteRelayHostAsync
-                            ThemeHelper.showConfirmSheet(
+                            val confirmDlg = ThemeHelper.showConfirmSheet(
                                 context = activity,
                                 title = "云端解绑失败",
                                 message = "连接中转服务器失败：${outcome.message}。",
@@ -320,6 +322,7 @@ object RelayAccountHelper {
                                     onDeleted()
                                 }
                             )
+                            GlobalMoreSheetHelper.registerMenuChainSheet(activity, confirmDlg, replacePrevious = false)
                         }
                     }
                 }

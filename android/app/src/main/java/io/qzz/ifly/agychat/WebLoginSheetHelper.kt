@@ -2071,6 +2071,7 @@ object WebLoginSheetHelper {
         ThemeHelper.applyBottomSheetInsets(root, root.paddingBottom, scrollView = scroll)
 
         val currentSessions = mutableListOf<WebSessionItem>()
+        val dismissLocked = AtomicBoolean(false)
 
         fun activeEpochForHost(): Long =
             if (host.id == app.getActiveHostId()) app.currentHostEpoch() else -1L
@@ -2082,6 +2083,7 @@ object WebLoginSheetHelper {
             closeBtn.alpha = if (busy) 0.4f else 1f
             revokeAllBtn.isEnabled = !busy
             if (lockDismiss || !busy) {
+                dismissLocked.set(busy && lockDismiss)
                 sheet.setCancelable(!busy)
                 sheet.setCanceledOnTouchOutside(!busy)
             }
@@ -2406,7 +2408,7 @@ object WebLoginSheetHelper {
                         setOnClickListener {
                             if (inFlight.get() || !isActivityAlive(activity)) return@setOnClickListener
                             val ipPart = if (item.clientIpMasked.isNotBlank()) "（${item.clientIpMasked}）" else ""
-                            ThemeHelper.showConfirmSheet(
+                            val confirmDlg = ThemeHelper.showConfirmSheet(
                                 context = activity,
                                 title = "确认将该网页会话下线？",
                                 message = "确认将「${item.browserSummary}」$ipPart 下线？对端浏览器将立即断开并清理缓存。",
@@ -2415,6 +2417,7 @@ object WebLoginSheetHelper {
                                 isDangerous = true,
                                 onPositive = { performRevokeSingle(item) }
                             )
+                            GlobalMoreSheetHelper.registerMenuChainSheet(activity, confirmDlg, replacePrevious = false)
                         }
                     }
                     row3.addView(kickBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (44 * dp).toInt()))
@@ -2433,7 +2436,7 @@ object WebLoginSheetHelper {
                 revokeAllBtn.setOnClickListener {
                     if (inFlight.get() || currentSessions.isEmpty() || !isActivityAlive(activity)) return@setOnClickListener
                     val n = currentSessions.size
-                    ThemeHelper.showConfirmSheet(
+                    val confirmDlg = ThemeHelper.showConfirmSheet(
                         context = activity,
                         title = "一键全部下线？",
                         message = "立即下线「${host.name}」上全部 $n 个公网网页会话？不影响手机 App 与电脑本地使用。",
@@ -2442,6 +2445,7 @@ object WebLoginSheetHelper {
                         isDangerous = true,
                         onPositive = { performRevokeAll() }
                     )
+                    GlobalMoreSheetHelper.registerMenuChainSheet(activity, confirmDlg, replacePrevious = false)
                 }
             }
         }
@@ -2491,8 +2495,13 @@ object WebLoginSheetHelper {
         }
 
         sheet.setContentView(root)
-        safeShowDialog(activity, sheet)
-        if (isActivityAlive(activity)) {
+        val shown = GlobalMoreSheetHelper.safeShowMenuChainSheet(
+            activity = activity,
+            dialog = sheet,
+            replacePrevious = true,
+            canDismissOnBack = { !dismissLocked.get() }
+        )
+        if (shown && isActivityAlive(activity)) {
             loadSessions()
         }
         return sheet

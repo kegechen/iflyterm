@@ -1873,7 +1873,7 @@ object GlobalMoreSheetHelper {
             leftCol.addView(TextView(context).apply {
                 text = item.subtitle
                 textSize = 11.5f
-                maxLines = 1
+                maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
                 setTextColor(ContextCompat.getColor(context, R.color.text_muted))
                 setPadding(0, (2 * dp).toInt(), 0, 0)

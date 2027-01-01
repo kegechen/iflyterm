@@ -450,7 +450,7 @@ object Wave3DoctorSheetHelper {
                         setOnClickListener {
                             if (isBusy) return@setOnClickListener
                             if (isConfirm) {
-                                ThemeHelper.showConfirmSheet(
+                                val confirmDlg = ThemeHelper.showConfirmSheet(
                                     context = activity,
                                     title = "确认执行高影响修复？",
                                     subtitle = item.title,
@@ -459,6 +459,7 @@ object Wave3DoctorSheetHelper {
                                     isDangerous = true,
                                     onPositive = { executeFix(listOf(item.fixActionId), true) }
                                 )
+                                GlobalMoreSheetHelper.registerMenuChainSheet(activity, confirmDlg, replacePrevious = false)
                             } else {
                                 executeFix(listOf(item.fixActionId), false)
                             }
@@ -581,7 +582,7 @@ object Wave3DoctorSheetHelper {
         }
 
         sheet.setContentView(root)
-        if (!ThemeHelper.safeShowSheet(activity, sheet)) {
+        if (!GlobalMoreSheetHelper.safeShowMenuChainSheet(activity, sheet, replacePrevious = true)) {
             closed = true
             return null
         }

@@ -665,7 +665,7 @@ object AStudioSheetHelper {
                 setTextColor(ContextCompat.getColor(activity, R.color.status_red_text))
             }
             btnLogout.setOnClickListener {
-                ThemeHelper.showConfirmSheet(
+                val confirmDlg = ThemeHelper.showConfirmSheet(
                     context = activity,
                     title = "解除 AStudio 绑定",
                     message = "确认解除 AStudio 绑定并退出当前账号吗？",
@@ -695,6 +695,7 @@ object AStudioSheetHelper {
                         }
                     }
                 )
+                GlobalMoreSheetHelper.registerMenuChainSheet(activity, confirmDlg, replacePrevious = false)
             }
             contentBox.addView(
                 btnLogout,
@@ -759,7 +760,7 @@ object AStudioSheetHelper {
             cancelAction()
             activeJob?.cancel()
         }
-        if (ThemeHelper.safeShowSheet(activity, sheet)) {
+        if (GlobalMoreSheetHelper.safeShowMenuChainSheet(activity, sheet, replacePrevious = true)) {
             loadAndRender(false)
         }
     }

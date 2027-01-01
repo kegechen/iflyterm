@@ -2717,7 +2717,7 @@ class ChatActivity : AppCompatActivity() {
             setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.accent_blue_text))
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            maxWidth = (175 * dp).toInt()
+            maxWidth = (144 * dp).toInt()
         })
         topRow.addView(
             SlashCompletionHelper.buildMentionStatePillView(this, normState),
@@ -2735,6 +2735,7 @@ class ChatActivity : AppCompatActivity() {
                 textSize = 10.5f
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
+                maxWidth = (76 * dp).toInt()
                 setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_secondary))
                 setBackgroundResource(R.drawable.bg_badge_version)
                 setPadding((6 * dp).toInt(), (1.5f * dp).toInt(), (6 * dp).toInt(), (1.5f * dp).toInt())
@@ -3258,7 +3259,7 @@ class ChatActivity : AppCompatActivity() {
                             setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.fed_blue_text))
                             maxLines = 1
                             ellipsize = TextUtils.TruncateAt.END
-                            maxWidth = (165 * dp).toInt()
+                            maxWidth = (128 * dp).toInt()
                         })
                         topRow.addView(
                             SlashCompletionHelper.buildMentionStatePillView(this, normState),
@@ -3278,6 +3279,7 @@ class ChatActivity : AppCompatActivity() {
                                 textSize = 10.5f
                                 maxLines = 1
                                 ellipsize = TextUtils.TruncateAt.END
+                                maxWidth = (76 * dp).toInt()
                                 setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_secondary))
                                 setBackgroundResource(R.drawable.bg_badge_version)
                                 setPadding((6 * dp).toInt(), (1.5f * dp).toInt(), (6 * dp).toInt(), (1.5f * dp).toInt())

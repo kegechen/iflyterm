@@ -1079,7 +1079,7 @@ object SlashCompletionHelper {
                 setTextColor(ContextCompat.getColor(activity, R.color.accent_blue_text))
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
-                maxWidth = ((if (hasStatePill) 150 else 180) * dp).toInt()
+                maxWidth = ((if (hasStatePill) 132 else 180) * dp).toInt()
             })
             if (hasStatePill) {
                 topRow.addView(
@@ -1117,6 +1117,7 @@ object SlashCompletionHelper {
                     textSize = 10.5f
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
+                    maxWidth = (76 * dp).toInt()
                     setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
                     setBackgroundResource(R.drawable.bg_badge_version)
                     setPadding((6 * dp).toInt(), (1.5f * dp).toInt(), (6 * dp).toInt(), (1.5f * dp).toInt())
