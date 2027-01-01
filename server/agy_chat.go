@@ -9069,13 +9069,20 @@ func registerAgyChatRoutes(
 			decorateTabsWithFedState(tabs, mgr.getFedMgr())
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"tabs":                tabs,
-				"conversations":       []AgyConversationSummary{},
-				"tabs_state_hydrated": true,
-				"local_desktop":       isDirectLoopbackDesktopRequest(r),
-				"astudio_available":   mgr.astudio != nil && mgr.astudio.IsAvailable(),
-			})
+			effUpdateCh, _, updateChLocked, updateChCfg := resolveEffectiveUpdateChannel("")
+			tabsResp := map[string]any{
+				"tabs":                  tabs,
+				"conversations":         []AgyConversationSummary{},
+				"tabs_state_hydrated":   true,
+				"local_desktop":         isDirectLoopbackDesktopRequest(r),
+				"astudio_available":     mgr.astudio != nil && mgr.astudio.IsAvailable(),
+				"update_channel":        effUpdateCh,
+				"update_channel_locked": updateChLocked,
+			}
+			if updateChCfg.UpdatedBy != "" {
+				tabsResp["update_channel_updated_by"] = updateChCfg.UpdatedBy
+			}
+			_ = json.NewEncoder(w).Encode(tabsResp)
 			return
 		}
 		tabs, convs := mgr.listConversationsAndTabs(getCachedTitle)
@@ -9142,15 +9149,21 @@ func registerAgyChatRoutes(
 		sortAgyConversations(convs)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
+		effUpdateCh, _, updateChLocked, updateChCfg := resolveEffectiveUpdateChannel("")
 		resp := map[string]any{
-			"tabs":              tabs,
-			"conversations":     convs,
-			"host_os":           runtime.GOOS,
-			"host_name":         sanitizedHostName(),
-			"server_version":    currentVersion(),
-			"server_time":       time.Now().UTC().Format(time.RFC3339),
-			"local_desktop":     isDirectLoopbackDesktopRequest(r),
-			"astudio_available": mgr.astudio != nil && mgr.astudio.IsAvailable(),
+			"tabs":                  tabs,
+			"conversations":         convs,
+			"host_os":               runtime.GOOS,
+			"host_name":             sanitizedHostName(),
+			"server_version":        currentVersion(),
+			"server_time":           time.Now().UTC().Format(time.RFC3339),
+			"local_desktop":         isDirectLoopbackDesktopRequest(r),
+			"astudio_available":     mgr.astudio != nil && mgr.astudio.IsAvailable(),
+			"update_channel":        effUpdateCh,
+			"update_channel_locked": updateChLocked,
+		}
+		if updateChCfg.UpdatedBy != "" {
+			resp["update_channel_updated_by"] = updateChCfg.UpdatedBy
 		}
 		if stagedVer := stagedUpdateVersionForAPI(); stagedVer != "" {
 			resp["staged_update_version"] = stagedVer
@@ -9178,9 +9191,14 @@ func registerAgyChatRoutes(
 		_ = json.NewEncoder(w).Encode(resp)
 	})
 
+	// Read or switch the desktop server's release update channel (stable | beta).
+	mux.HandleFunc("/api/server/update-channel", func(w http.ResponseWriter, r *http.Request) {
+		handleServerUpdateChannelHTTP(w, r, checkAuth, mgr.getUINonces())
+	})
+
 	// Trigger a safe detached self-upgrade of the desktop server (e.g. requested by Android client).
 	mux.HandleFunc("/api/server/upgrade", func(w http.ResponseWriter, r *http.Request) {
-		handleServerUpgradeHTTP(w, r, checkAuth)
+		handleServerUpgradeHTTPWithUI(w, r, checkAuth, mgr.getUINonces())
 	})
 
 	// Pin or unpin a conversation/tab on the host PC.

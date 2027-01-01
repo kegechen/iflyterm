@@ -48,11 +48,19 @@ const (
 	updateAllowedTagPathPrefix  = "/" + updateRepoSlug + "/releases/tag/"
 	updateReleaseLatestURL      = "https://github.com/" + updateRepoSlug + "/releases/latest"
 	updateReleaseLatestSumsURL  = "https://github.com/" + updateRepoSlug + "/releases/latest/download/SHA256SUMS.txt"
+	updateReleaseAtomURL        = "https://github.com/" + updateRepoSlug + "/releases.atom"
 	updateReleaseAPIURL         = "https://api.github.com/repos/" + updateRepoSlug + "/releases/latest"
+	updateReleasesListAPIURL    = "https://api.github.com/repos/" + updateRepoSlug + "/releases?per_page=10"
 	updateDefaultPrimaryProxy   = "https://gh.ifly.qzz.io/"
 	updateReexecGuardEnv        = "IFLYTERM_REEXEC_GUARD"
 	remoteUpgradeTriggerEnv     = "IFLYTERM_REMOTE_UPGRADE_TRIGGER"
+	updateChannelEnvVar         = "IFLYTERM_UPDATE_CHANNEL"
 	updateUnifiedLockName       = "update.lock"
+	updateConfigFileName        = "update_config.json"
+	updateConfigLockName        = "update_config.lock"
+
+	updateChannelStable = "stable"
+	updateChannelBeta   = "beta"
 
 	updateCheckInterval            = 6 * time.Hour
 	remoteUpgradeMinAutoCooldown   = 60 * time.Second
@@ -62,11 +70,13 @@ const (
 	remoteUpgradeSucceededGrace    = 30 * time.Second
 	remoteUpgradeUpToDateTTL       = 6 * time.Hour
 	remoteUpgradeStateLockName     = "remote_upgrade_state.lock"
-	maxReleaseMetadataSize = 2 * 1024 * 1024   // 2 MiB
-	maxChecksumsSize       = 256 * 1024        // 256 KiB
-	maxSignatureSize       = 4 * 1024          // 4 KiB
-	maxArchiveDownloadSize = 128 * 1024 * 1024 // 128 MiB
-	maxExtractedBinarySize = 128 * 1024 * 1024 // 128 MiB
+	maxReleaseMetadataSize         = 2 * 1024 * 1024   // 2 MiB
+	maxReleaseAtomSize             = 512 * 1024        // 512 KiB
+	maxChecksumsSize               = 256 * 1024        // 256 KiB
+	maxSignatureSize               = 4 * 1024          // 4 KiB
+	maxArchiveDownloadSize         = 128 * 1024 * 1024 // 128 MiB
+	maxExtractedBinarySize         = 128 * 1024 * 1024 // 128 MiB
+	maxPrereleaseProbeCandidates   = 3
 
 	updateReleaseSignPrefix    = "iflyterm-ed25519-v1:"
 	updateReleaseSignPubKeyB64 = "cKIE1abIjJqzQAgyp373t/kBeehxCXVhHfjS7y47ock="
@@ -74,10 +84,12 @@ const (
 
 var (
 	// Overridable in unit tests to inject an ephemeral Ed25519 keypair or mock discovery endpoints.
-	updateReleasePubKeyB64       = updateReleaseSignPubKeyB64
-	updateReleaseLatestTargetURL = updateReleaseLatestURL
-	updateReleaseSumsTargetURL   = updateReleaseLatestSumsURL
-	updatePublicProxies          = []string{
+	updateReleasePubKeyB64         = updateReleaseSignPubKeyB64
+	updateReleaseLatestTargetURL   = updateReleaseLatestURL
+	updateReleaseSumsTargetURL     = updateReleaseLatestSumsURL
+	updateReleaseAtomTargetURL     = updateReleaseAtomURL
+	updateReleasesListAPITargetURL = updateReleasesListAPIURL
+	updatePublicProxies            = []string{
 		"https://gh-proxy.com/",
 		"https://ghfast.top/",
 	}
@@ -91,27 +103,63 @@ var (
 	downloadStallTimeoutFinal     = 30 * time.Second
 	downloadMaxTierDuration       = 90 * time.Second
 	downloadMaxFinalTierDuration  = 3 * time.Minute
-	safeReleaseTagRe              = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+$`)
+	safeStableReleaseTagRe        = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+$`)
+	safeBetaReleaseTagRe          = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+(?:-(?:beta|rc)(?:\.[0-9]+)?)?$`)
+	safeReleaseTagRe              = safeBetaReleaseTagRe
 
 	stagedAPICacheMu sync.Mutex
 	stagedAPICache   struct {
-		metaPath     string
-		metaModNano  int64
-		metaSize     int64
-		guardExists  bool
-		guardModNano int64
-		guardSize    int64
-		binPath      string
-		binModNano   int64
-		binSize      int64
-		binSHA256    string
-		curVer       string
-		resultVer    string
+		metaPath         string
+		metaModNano      int64
+		metaSize         int64
+		guardExists      bool
+		guardModNano     int64
+		guardSize        int64
+		binPath          string
+		binModNano       int64
+		binSize          int64
+		binSHA256        string
+		curVer           string
+		effectiveChannel string
+		resultVer        string
 	}
 
 	remoteUpgradeMu        sync.Mutex
 	spawnDetachedUpgradeFn = spawnDetachedUpgrade
+
+	updateConfigMu   sync.Mutex
+	autoUpdatePokeCh = make(chan struct{}, 1)
+
+	localIfIPsMu        sync.Mutex
+	localIfIPsCachedAt  time.Time
+	localIfIPsCacheList []net.IP
+
+	releasesListETagMu    sync.Mutex
+	releasesListETagCache = make(map[string]releasesListETagEntry)
+
+	errInvalidUpdateChannel = errors.New("无效的更新通道（仅支持 stable 或 beta）")
+	errChannelLockedByEnv   = errors.New("服务端升级通道已由环境变量 IFLYTERM_UPDATE_CHANNEL 锁定")
 )
+
+type releasesListETagEntry struct {
+	etag string
+	tags []string
+}
+
+type updateChannelConfig struct {
+	Channel      string `json:"channel"`
+	UpdatedAt    string `json:"updated_at,omitempty"`
+	UpdatedBy    string `json:"updated_by,omitempty"`
+	SourceDevice string `json:"source_device,omitempty"`
+}
+
+type updateChannelUpdateResult struct {
+	Channel        string
+	Changed        bool
+	LockedByEnv    bool
+	CurrentVersion string
+	CheckTriggered bool
+}
 
 type updateProxyTier struct {
 	Prefix             string
@@ -143,6 +191,7 @@ type stagedUpdateMeta struct {
 type updateCheckState struct {
 	LastCheckedAt time.Time `json:"last_checked_at"`
 	LatestVersion string    `json:"latest_version,omitempty"`
+	Channel       string    `json:"channel,omitempty"`
 	LastError     string    `json:"last_error,omitempty"`
 }
 
@@ -174,35 +223,82 @@ func isDevVersion(v string) bool {
 		strings.Contains(s, "+voice")
 }
 
-func isSafeReleaseTag(tag string) bool {
-	return safeReleaseTagRe.MatchString(strings.TrimSpace(tag))
+func normalizeUpdateChannel(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case updateChannelStable:
+		return updateChannelStable, true
+	case updateChannelBeta:
+		return updateChannelBeta, true
+	default:
+		return "", false
+	}
 }
 
-func parseSemver(raw string) ([3]int, bool) {
+func isSafeReleaseTag(tag string) bool {
+	if strings.ContainsAny(tag, "\r\n\x00") {
+		return false
+	}
+	return safeBetaReleaseTagRe.MatchString(strings.TrimSpace(tag))
+}
+
+func isSafeReleaseTagForChannel(tag, channel string) bool {
+	if strings.ContainsAny(tag, "\r\n\x00") {
+		return false
+	}
+	t := strings.TrimSpace(tag)
+	if ch, ok := normalizeUpdateChannel(channel); ok && ch == updateChannelBeta {
+		return safeBetaReleaseTagRe.MatchString(t)
+	}
+	return safeStableReleaseTagRe.MatchString(t)
+}
+
+func parseSemverParts(raw string) ([3]int, []string, bool) {
 	var out [3]int
 	s := strings.TrimSpace(raw)
 	if strings.ContainsAny(s, "/\\") || strings.Contains(s, "..") {
-		return out, false
+		return out, nil, false
 	}
-	s = strings.TrimPrefix(strings.TrimPrefix(s, "v"), "V")
-	if idx := strings.IndexAny(s, "-+"); idx >= 0 {
-		s = s[:idx]
+	if len(s) > 0 && (s[0] == 'v' || s[0] == 'V') {
+		s = s[1:]
 	}
-	parts := strings.Split(s, ".")
+	if plus := strings.IndexByte(s, '+'); plus >= 0 {
+		s = s[:plus]
+	}
+	core := s
+	var preParts []string
+	if dash := strings.IndexByte(s, '-'); dash >= 0 {
+		core = s[:dash]
+		preStr := s[dash+1:]
+		if preStr == "" {
+			return out, nil, false
+		}
+		preParts = strings.Split(preStr, ".")
+		for _, seg := range preParts {
+			if seg == "" {
+				return out, nil, false
+			}
+		}
+	}
+	parts := strings.Split(core, ".")
 	if len(parts) != 3 {
-		return out, false
+		return out, nil, false
 	}
 	for i := 0; i < 3; i++ {
 		if parts[i] == "" {
-			return out, false
+			return out, nil, false
 		}
 		n, err := strconv.Atoi(parts[i])
 		if err != nil || n < 0 {
-			return out, false
+			return out, nil, false
 		}
 		out[i] = n
 	}
-	return out, true
+	return out, preParts, true
+}
+
+func parseSemver(raw string) ([3]int, bool) {
+	nums, _, ok := parseSemverParts(raw)
+	return nums, ok
 }
 
 func hasSemverPrerelease(raw string) bool {
@@ -214,20 +310,100 @@ func hasSemverPrerelease(raw string) bool {
 	return dash >= 0 && dash < len(s)-1
 }
 
-func isNewerSemver(remote, current string) bool {
-	r, okR := parseSemver(remote)
-	c, okC := parseSemver(current)
-	if !okR || !okC {
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
 		return false
 	}
-	for i := 0; i < 3; i++ {
-		if r[i] != c[i] {
-			return r[i] > c[i]
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
 		}
 	}
-	// Per SemVer 2.0: a formal release (e.g. v0.8.0) is strictly newer than a
-	// prerelease/dev build of the same X.Y.Z (e.g. 0.8.0-dev).
-	return !hasSemverPrerelease(remote) && hasSemverPrerelease(current)
+	return true
+}
+
+func compareNumericIdent(a, b string) int {
+	a = strings.TrimLeft(a, "0")
+	b = strings.TrimLeft(b, "0")
+	if len(a) != len(b) {
+		if len(a) < len(b) {
+			return -1
+		}
+		return 1
+	}
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
+// compareSemverFull implements SemVer 2.0 total ordering (major.minor.patch + prerelease identifiers).
+// Returns (-1 | 0 | 1, true) when both inputs are valid SemVer strings, or (0, false) otherwise.
+func compareSemverFull(a, b string) (int, bool) {
+	na, preA, okA := parseSemverParts(a)
+	nb, preB, okB := parseSemverParts(b)
+	if !okA || !okB {
+		return 0, false
+	}
+	for i := 0; i < 3; i++ {
+		if na[i] != nb[i] {
+			if na[i] > nb[i] {
+				return 1, true
+			}
+			return -1, true
+		}
+	}
+	// Formal release (no prerelease) is strictly greater than any prerelease of the same X.Y.Z.
+	if len(preA) == 0 && len(preB) == 0 {
+		return 0, true
+	}
+	if len(preA) == 0 {
+		return 1, true
+	}
+	if len(preB) == 0 {
+		return -1, true
+	}
+	minLen := len(preA)
+	if len(preB) < minLen {
+		minLen = len(preB)
+	}
+	for i := 0; i < minLen; i++ {
+		sa, sb := preA[i], preB[i]
+		numA, numB := isAllASCIIDigits(sa), isAllASCIIDigits(sb)
+		switch {
+		case numA && numB:
+			if c := compareNumericIdent(sa, sb); c != 0 {
+				return c, true
+			}
+		case numA && !numB:
+			return -1, true // SemVer 2.0 §11.4.3: numeric < non-numeric
+		case !numA && numB:
+			return 1, true
+		default:
+			la, lb := strings.ToLower(sa), strings.ToLower(sb)
+			if la != lb {
+				if la > lb {
+					return 1, true
+				}
+				return -1, true
+			}
+		}
+	}
+	if len(preA) != len(preB) {
+		if len(preA) > len(preB) {
+			return 1, true
+		}
+		return -1, true
+	}
+	return 0, true
+}
+
+func isNewerSemver(remote, current string) bool {
+	cmp, ok := compareSemverFull(remote, current)
+	return ok && cmp > 0
 }
 
 func isValidHexSHA256(s string) bool {
@@ -327,11 +503,33 @@ func buildUpdateProxyTiers(customProxy string) ([]updateProxyTier, error) {
 		}
 		key := strings.ToLower(primary)
 		seen[key] = true
+		// Security redline: only the official self-hosted CF Worker (and Direct GitHub)
+		// are trusted for version discovery & SHA256SUMS.txt/.sig metadata; user custom
+		// proxies accelerate large archive downloads only (preventing freeze/replay attacks).
+		isOfficialPrimary := strings.EqualFold(primary, updateDefaultPrimaryProxy)
 		tiers = append(tiers, updateProxyTier{
 			Prefix:             primary,
 			Label:              host + " 加速",
-			TrustedForMetadata: true,
+			TrustedForMetadata: isOfficialPrimary,
 		})
+		if !isOfficialPrimary {
+			if defNorm, dok := normalizeHTTPSProxyPrefix(updateDefaultPrimaryProxy); dok && defNorm != "" {
+				defKey := strings.ToLower(defNorm)
+				if !seen[defKey] {
+					seen[defKey] = true
+					du, _ := url.Parse(defNorm)
+					dhost := defNorm
+					if du != nil && du.Host != "" {
+						dhost = du.Host
+					}
+					tiers = append(tiers, updateProxyTier{
+						Prefix:             defNorm,
+						Label:              dhost + " 加速",
+						TrustedForMetadata: true,
+					})
+				}
+			}
+		}
 	}
 	for _, pub := range updatePublicProxies {
 		norm, ok := normalizeHTTPSProxyPrefix(pub)
@@ -492,6 +690,485 @@ func remoteUpgradeStatePathReadOnly() string {
 
 func remoteUpgradeStatePath() string {
 	return filepath.Join(updatesDir(), "remote_upgrade_state.json")
+}
+
+func updateConfigPathReadOnly() string {
+	return filepath.Join(updatesDirReadOnly(), updateConfigFileName)
+}
+
+func updateConfigPath() string {
+	return filepath.Join(updatesDir(), updateConfigFileName)
+}
+
+func withUpdateConfigLock(fn func()) bool {
+	lockPath := filepath.Join(updatesDir(), updateConfigLockName)
+	var unlock func()
+	for i := 0; i < 20; i++ {
+		if u, ok := tryAcquireOSFileLock(lockPath); ok {
+			unlock = u
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if unlock != nil {
+		defer unlock()
+		fn()
+		return true
+	}
+	return false
+}
+
+func resolveEnvUpdateChannel() (string, bool) {
+	raw := strings.TrimSpace(os.Getenv(updateChannelEnvVar))
+	if raw == "" {
+		return "", false
+	}
+	return normalizeUpdateChannel(raw)
+}
+
+func loadUpdateChannelConfig() updateChannelConfig {
+	cfg := updateChannelConfig{Channel: updateChannelStable}
+	raw, err := os.ReadFile(updateConfigPathReadOnly())
+	if err != nil {
+		return cfg
+	}
+	var parsed updateChannelConfig
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return cfg
+	}
+	if ch, ok := normalizeUpdateChannel(parsed.Channel); ok {
+		parsed.Channel = ch
+		return parsed
+	}
+	parsed.Channel = updateChannelStable
+	return parsed
+}
+
+// resolveEffectiveUpdateChannel resolves the active update channel following strict priority:
+//  1. CLI one-shot flag (--channel / --prerelease)
+//  2. Environment variable IFLYTERM_UPDATE_CHANNEL (locks remote writes)
+//  3. Persisted updates/update_config.json
+//  4. Default "stable"
+func resolveEffectiveUpdateChannel(cliChannel string) (effective, persisted string, lockedByEnv bool, cfg updateChannelConfig) {
+	cfg = loadUpdateChannelConfig()
+	persisted = cfg.Channel
+	if persisted == "" {
+		persisted = updateChannelStable
+		cfg.Channel = persisted
+	}
+	if envCh, locked := resolveEnvUpdateChannel(); locked {
+		lockedByEnv = true
+		effective = envCh
+	} else {
+		effective = persisted
+	}
+	if cliCh, ok := normalizeUpdateChannel(cliChannel); ok {
+		effective = cliCh
+	}
+	return effective, persisted, lockedByEnv, cfg
+}
+
+func sanitizeUpdateChannelSource(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "mobile_sync", "web_ui", "cli":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return "api"
+	}
+}
+
+func sanitizeUpdateDeviceLabel(raw string) string {
+	var b strings.Builder
+	count := 0
+	for _, r := range strings.TrimSpace(raw) {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+		count++
+		if count >= 32 {
+			break
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func pokeAutoUpdateLoop() {
+	select {
+	case autoUpdatePokeCh <- struct{}{}:
+	default:
+	}
+}
+
+func clearUpToDateRemoteUpgradeState() {
+	_ = withRemoteUpgradeStateLock(func() {
+		st, ok := loadRemoteUpgradeState()
+		if !ok {
+			return
+		}
+		if st.State == "up_to_date" {
+			_ = os.Remove(remoteUpgradeStatePath())
+		}
+	})
+}
+
+func invalidateStagedAPICache() {
+	stagedAPICacheMu.Lock()
+	stagedAPICache.metaPath = ""
+	stagedAPICache.resultVer = ""
+	stagedAPICacheMu.Unlock()
+}
+
+// setUpdateChannel atomically updates updates/update_config.json (0600) and executes
+// channel-transition side effects:
+//   - -> beta: clears check_state.LastCheckedAt and stale up_to_date state, then pokes auto-update loop.
+//   - -> stable: clears any uninstalled prerelease staged.json without ever downgrading a running beta.
+func setUpdateChannel(newChannel, source, deviceLabel string, triggerCheck bool) (updateChannelUpdateResult, error) {
+	ch, ok := normalizeUpdateChannel(newChannel)
+	if !ok {
+		return updateChannelUpdateResult{}, errInvalidUpdateChannel
+	}
+	updateConfigMu.Lock()
+	defer updateConfigMu.Unlock()
+
+	curVer := currentVersion()
+	if envCh, locked := resolveEnvUpdateChannel(); locked {
+		return updateChannelUpdateResult{
+			Channel:        envCh,
+			Changed:        false,
+			LockedByEnv:    true,
+			CurrentVersion: curVer,
+		}, errChannelLockedByEnv
+	}
+
+	normSource := sanitizeUpdateChannelSource(source)
+	normDevice := sanitizeUpdateDeviceLabel(deviceLabel)
+
+	var changed bool
+	var writeErr error
+	writeFn := func() {
+		prev := loadUpdateChannelConfig()
+		changed = prev.Channel != ch
+		next := updateChannelConfig{
+			Channel:      ch,
+			UpdatedAt:    time.Now().UTC().Format(time.RFC3339),
+			UpdatedBy:    normSource,
+			SourceDevice: normDevice,
+		}
+		raw, merr := json.MarshalIndent(next, "", "  ")
+		if merr != nil {
+			writeErr = merr
+			return
+		}
+		writeErr = atomicWriteFile(updateConfigPath(), append(raw, '\n'))
+	}
+	if !withUpdateConfigLock(writeFn) {
+		writeFn()
+	}
+	if writeErr != nil {
+		return updateChannelUpdateResult{}, writeErr
+	}
+
+	invalidateStagedAPICache()
+	checkTriggered := false
+	if ch == updateChannelBeta {
+		if changed || triggerCheck {
+			st := loadCheckState()
+			st.LastCheckedAt = time.Time{}
+			st.Channel = updateChannelBeta
+			saveCheckState(st)
+			clearUpToDateRemoteUpgradeState()
+			pokeAutoUpdateLoop()
+			checkTriggered = true
+		}
+	} else {
+		// Switching back to stable clears any uninstalled prerelease staged binary;
+		// an already-running beta binary is NEVER downgraded.
+		if unlock, locked := acquireGuardLockWithRetry(guardLockTimeout); locked {
+			curEff, _, _, _ := resolveEffectiveUpdateChannel("")
+			if curEff == updateChannelStable {
+				if meta, mok := loadStagedMeta(); mok && hasSemverPrerelease(meta.Version) {
+					clearStagedUpdateLocked()
+				}
+			}
+			unlock()
+			invalidateStagedAPICache()
+		}
+	}
+
+	return updateChannelUpdateResult{
+		Channel:        ch,
+		Changed:        changed,
+		LockedByEnv:    false,
+		CurrentVersion: curVer,
+		CheckTriggered: checkTriggered,
+	}, nil
+}
+
+func parseRequestAddrIP(rawAddr string) net.IP {
+	s := strings.TrimSpace(rawAddr)
+	if s == "" {
+		return nil
+	}
+	host, _, err := net.SplitHostPort(s)
+	if err != nil {
+		host = s
+	}
+	return net.ParseIP(strings.Trim(strings.TrimSpace(host), "[]"))
+}
+
+func isLocalHostInterfaceIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() {
+		return true
+	}
+	localIfIPsMu.Lock()
+	if time.Since(localIfIPsCachedAt) > 30*time.Second || localIfIPsCacheList == nil {
+		addrs, err := net.InterfaceAddrs()
+		if err == nil {
+			ips := make([]net.IP, 0, len(addrs))
+			for _, a := range addrs {
+				switch v := a.(type) {
+				case *net.IPNet:
+					if v.IP != nil {
+						ips = append(ips, v.IP)
+					}
+				case *net.IPAddr:
+					if v.IP != nil {
+						ips = append(ips, v.IP)
+					}
+				}
+			}
+			localIfIPsCacheList = ips
+			localIfIPsCachedAt = time.Now()
+		}
+	}
+	cached := localIfIPsCacheList
+	localIfIPsMu.Unlock()
+	for _, localIP := range cached {
+		if localIP.Equal(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSelfHostOriginatingRequest(r *http.Request) bool {
+	if r == nil {
+		return true
+	}
+	remoteIP := parseRequestAddrIP(r.RemoteAddr)
+	if remoteIP == nil {
+		return false
+	}
+	if remoteIP.IsLoopback() {
+		return true
+	}
+	if localAddr, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && localAddr != nil {
+		if localIP := parseRequestAddrIP(localAddr.String()); localIP != nil && localIP.Equal(remoteIP) {
+			return true
+		}
+	}
+	return isLocalHostInterfaceIP(remoteIP)
+}
+
+func isRemotePrivateClientNotSelf(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if !isDirectRemoteClientAddr(r.RemoteAddr) {
+		return false
+	}
+	if isSelfHostOriginatingRequest(r) {
+		return false
+	}
+	// Browser requests carrying Origin / Sec-Fetch-Site must authenticate via verified
+	// browser session (iflyterm_ui_sid) + same-origin check rather than private IP alone.
+	if strings.TrimSpace(r.Header.Get("Origin")) != "" ||
+		strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")) != "" {
+		return false
+	}
+	return true
+}
+
+func isCrossSiteBrowserRequest(r *http.Request) bool {
+	if r == nil {
+		return true
+	}
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs == "cross-site" {
+		return true
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || u.Host == "" || r.Host == "" || !strings.EqualFold(u.Host, r.Host) {
+			return true
+		}
+	}
+	return false
+}
+
+// isAllowedUpdateChannelWriter enforces Fail-Closed authorization for modifying the host's
+// update channel or triggering remote server upgrades:
+//   - DENY public temporary WebGateway (RelayTransportWeb) and unknown relay transports with 403
+//   - DENY local Agent/CLI/MCP callers (X-IFlyTerm-Client) and cross-site browser CSRF with 403
+//   - DENY self-host connections via loopback OR host LAN/Tailscale interface IPs unless backed by
+//     loopback admin CLI header or verified memory-only browser session (iflyterm_ui_sid)
+//   - ALLOW paired mobile mTLS, authenticated remote LAN/Tailscale mobile (non-self IP),
+//     loopback admin CLI, and verified same-origin local desktop browser (iflyterm_ui_sid).
+func isAllowedUpdateChannelWriter(r *http.Request, uiNonces *fedUINonceManager) (allowed bool, code, errMsg string) {
+	if r == nil {
+		return false, "forbidden", "无效请求"
+	}
+	if ra, ok := RelayAuthFromContext(r.Context()); ok {
+		if ra.IsWebGateway() || ra.Transport == RelayTransportWeb {
+			return false, "remote_web_forbidden", "公网临时网页会话仅支持查看更新通道，禁止修改宿主机更新通道"
+		}
+		if ra.IsMobileMTLS() {
+			return true, "", ""
+		}
+		return false, "forbidden", "当前中转会话无权修改宿主机更新通道"
+	}
+	if isAgentClientRequest(r) {
+		return false, "forbidden", "禁止 Agent/CLI 调用修改宿主机更新通道"
+	}
+	if isCrossSiteBrowserRequest(r) {
+		return false, "forbidden", "拒绝跨站请求修改宿主机更新通道"
+	}
+	if verifyLoopbackAdminHeader(r) {
+		return true, "", ""
+	}
+	if isRemotePrivateClientNotSelf(r) {
+		return true, "", ""
+	}
+	if isVerifiedHumanBrowserOrMobile(r, uiNonces) {
+		return true, "", ""
+	}
+	return false, "forbidden", "仅已配对移动端或本机桌面浏览器会话可修改更新通道"
+}
+
+func handleServerUpdateChannelHTTP(
+	w http.ResponseWriter,
+	r *http.Request,
+	checkAuth func(http.ResponseWriter, *http.Request) bool,
+	uiNonces *fedUINonceManager,
+) {
+	if checkAuth != nil && !checkAuth(w, r) {
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+
+	// Enforce Fail-Closed 403 for all non-GET/HEAD methods arriving over RelayTransportWeb
+	// before method dispatch so PUT/DELETE/PATCH match web_proxy.go behavior identically.
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		if ra, ok := RelayAuthFromContext(r.Context()); ok && (ra.IsWebGateway() || ra.Transport == RelayTransportWeb) {
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":    false,
+				"code":  "remote_web_forbidden",
+				"error": "公网临时网页会话仅支持查看更新通道，禁止修改宿主机更新通道",
+			})
+			return
+		}
+	}
+
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		eff, persisted, locked, cfg := resolveEffectiveUpdateChannel("")
+		autoEnabled, _ := isAutoUpdateEnabled()
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":                  true,
+			"channel":             eff,
+			"persisted_channel":   persisted,
+			"locked_by_env":       locked,
+			"updated_at":          cfg.UpdatedAt,
+			"updated_by":          cfg.UpdatedBy,
+			"current_version":     currentVersion(),
+			"auto_update_enabled": autoEnabled,
+		})
+		return
+
+	case http.MethodPost:
+		if ok, code, errMsg := isAllowedUpdateChannelWriter(r, uiNonces); !ok {
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":    false,
+				"code":  code,
+				"error": errMsg,
+			})
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 2048)
+		var req struct {
+			Channel      string `json:"channel"`
+			TriggerCheck bool   `json:"trigger_check"`
+			Source       string `json:"source"`
+			DeviceLabel  string `json:"device_label"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":    false,
+				"code":  "invalid_json",
+				"error": "无效的 JSON 请求体",
+			})
+			return
+		}
+		res, err := setUpdateChannel(req.Channel, req.Source, req.DeviceLabel, req.TriggerCheck)
+		if err != nil {
+			if errors.Is(err, errInvalidUpdateChannel) {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":    false,
+					"code":  "invalid_channel",
+					"error": err.Error(),
+				})
+				return
+			}
+			if errors.Is(err, errChannelLockedByEnv) {
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":            false,
+					"code":          "channel_locked_by_env",
+					"error":         err.Error(),
+					"channel":       res.Channel,
+					"locked_by_env": true,
+				})
+				return
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":    false,
+				"code":  "persist_failed",
+				"error": err.Error(),
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":              true,
+			"channel":         res.Channel,
+			"changed":         res.Changed,
+			"locked_by_env":   false,
+			"current_version": res.CurrentVersion,
+			"check_triggered": res.CheckTriggered,
+		})
+		return
+
+	default:
+		http.Error(w, "GET or POST only", http.StatusMethodNotAllowed)
+		return
+	}
 }
 
 func loadRemoteUpgradeState() (remoteUpgradeState, bool) {
@@ -718,6 +1395,15 @@ func triggerRemoteServerUpgrade(manual bool) (status, errMsg, curVer, targetVer 
 }
 
 func handleServerUpgradeHTTP(w http.ResponseWriter, r *http.Request, checkAuth func(http.ResponseWriter, *http.Request) bool) {
+	handleServerUpgradeHTTPWithUI(w, r, checkAuth, nil)
+}
+
+func handleServerUpgradeHTTPWithUI(
+	w http.ResponseWriter,
+	r *http.Request,
+	checkAuth func(http.ResponseWriter, *http.Request) bool,
+	uiNonces *fedUINonceManager,
+) {
 	if checkAuth != nil && !checkAuth(w, r) {
 		return
 	}
@@ -725,9 +1411,57 @@ func handleServerUpgradeHTTP(w http.ResponseWriter, r *http.Request, checkAuth f
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
 		return
 	}
+	// Unconditionally enforce write authorization before parsing body or triggering upgrade
+	// (prevents omitting `channel` from bypassing Agent/CLI, loopback Bearer, self-host IP,
+	// cross-site CSRF, or RelayTransportWeb restrictions).
+	if uiNonces != nil {
+		if allowed, code, errMsg := isAllowedUpdateChannelWriter(r, uiNonces); !allowed {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":    false,
+				"code":  code,
+				"error": errMsg,
+			})
+			return
+		}
+	} else {
+		if ra, ok := RelayAuthFromContext(r.Context()); ok {
+			if ra.IsWebGateway() || ra.Transport == RelayTransportWeb {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":    false,
+					"code":  "remote_web_forbidden",
+					"error": "公网临时网页会话禁止触发服务端升级",
+				})
+				return
+			}
+			if !ra.IsMobileMTLS() {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":    false,
+					"code":  "forbidden",
+					"error": "当前中转会话无权触发服务端升级",
+				})
+				return
+			}
+		} else if isAgentClientRequest(r) || isCrossSiteBrowserRequest(r) || (isSelfHostOriginatingRequest(r) && !verifyLoopbackAdminHeader(r)) {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":    false,
+				"code":  "forbidden",
+				"error": "无权触发服务端升级",
+			})
+			return
+		}
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	var req struct {
-		Manual bool `json:"manual"`
+		Manual  bool   `json:"manual"`
+		Channel string `json:"channel,omitempty"`
 	}
 	if r.Body != nil {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
@@ -737,6 +1471,51 @@ func handleServerUpgradeHTTP(w http.ResponseWriter, r *http.Request, checkAuth f
 				return
 			}
 			http.Error(w, "invalid JSON body", http.StatusBadRequest)
+			return
+		}
+	}
+	if strings.TrimSpace(req.Channel) != "" {
+		wantCh, ok := normalizeUpdateChannel(req.Channel)
+		if !ok {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":    false,
+				"code":  "invalid_channel",
+				"error": errInvalidUpdateChannel.Error(),
+			})
+			return
+		}
+		if allowed, code, errMsg := isAllowedUpdateChannelWriter(r, uiNonces); !allowed {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":    false,
+				"code":  code,
+				"error": errMsg,
+			})
+			return
+		}
+		if res, serr := setUpdateChannel(wantCh, "api", "", false); serr != nil {
+			if errors.Is(serr, errChannelLockedByEnv) {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":            false,
+					"code":          "channel_locked_by_env",
+					"error":         serr.Error(),
+					"channel":       res.Channel,
+					"locked_by_env": true,
+				})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":    false,
+				"code":  "persist_failed",
+				"error": serr.Error(),
+			})
 			return
 		}
 	}
@@ -869,9 +1648,14 @@ func acquireUpdateLock(name string) (func(), bool) {
 }
 
 func parseReleaseAPIJSON(body []byte, checkedVia, goos, goarch string) (*releaseAssetInfo, error) {
+	return parseReleaseAPIJSONForChannel(body, checkedVia, goos, goarch, updateChannelStable)
+}
+
+func parseReleaseAPIJSONForChannel(body []byte, checkedVia, goos, goarch, channel string) (*releaseAssetInfo, error) {
 	var raw struct {
 		TagName string `json:"tag_name"`
 		Body    string `json:"body"`
+		Draft   bool   `json:"draft"`
 		Assets  []struct {
 			Name               string `json:"name"`
 			BrowserDownloadURL string `json:"browser_download_url"`
@@ -881,8 +1665,11 @@ func parseReleaseAPIJSON(body []byte, checkedVia, goos, goarch string) (*release
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, err
 	}
+	if raw.Draft {
+		return nil, errors.New("忽略草稿 Release")
+	}
 	tag := strings.TrimSpace(raw.TagName)
-	if !isSafeReleaseTag(tag) {
+	if !isSafeReleaseTagForChannel(tag, channel) {
 		return nil, fmt.Errorf("无效的发布版本号: %q", tag)
 	}
 	wantAsset, _, _, err := platformArchiveSpec(goos, goarch, tag)
@@ -1068,7 +1855,7 @@ func parseReleaseTagFromLocation(rawLocation string, allowedHosts ...string) (st
 	default:
 		return "", fmt.Errorf("重定向 Location 路径不匹配当前仓库发布页: %s", path)
 	}
-	if !isSafeReleaseTag(tag) {
+	if !isSafeReleaseTagForChannel(tag, updateChannelStable) {
 		return "", fmt.Errorf("重定向 Location 中的发布版本号无效: %q", tag)
 	}
 	return tag, nil
@@ -1141,7 +1928,7 @@ func extractReleaseTagFromSHA256Sums(content, goos, goarch string) (string, erro
 			continue
 		}
 		tag := name[len(prefix) : len(name)-len(suffix)]
-		if !isSafeReleaseTag(tag) {
+		if !isSafeReleaseTagForChannel(tag, updateChannelStable) {
 			continue
 		}
 		if foundTag != "" && !strings.EqualFold(foundTag, tag) {
@@ -1327,97 +2114,270 @@ func fetchReleaseViaGitHubAPI(
 	return nil, errors.New(strings.Join(tierErrs, "; "))
 }
 
-// fetchLatestServerRelease discovers the latest release tag via zero-rate-limit channels first
-// (3xx redirect -> latest/download/SHA256SUMS.txt -> GitHub API JSON fallback), then fetches
-// the tag-pinned SHA256SUMS.txt + SHA256SUMS.txt.sig ONLY through trusted tiers and verifies
-// the detached Ed25519 signature Fail-Closed.
-func fetchLatestServerRelease(ctx context.Context, tiers []updateProxyTier) (*releaseAssetInfo, error) {
-	return fetchLatestServerReleaseWithClient(ctx, newUpdateHTTPClient(12*time.Second), updateReleaseAPIURL, tiers, runtime.GOOS, runtime.GOARCH)
+// parseReleaseTagFromAtomLink strictly validates a GitHub Atom feed entry link/id and
+// extracts a Beta-channel-whitelisted tag belonging to updateRepoSlug.
+func parseReleaseTagFromAtomLink(rawLink string) (string, bool) {
+	loc := strings.TrimSpace(rawLink)
+	if loc == "" || strings.ContainsAny(loc, "\r\n\x00\\") || strings.Contains(loc, "..") {
+		return "", false
+	}
+	u, err := url.Parse(loc)
+	if err != nil {
+		return "", false
+	}
+	if !strings.EqualFold(u.Scheme, "https") || !strings.EqualFold(u.Host, "github.com") {
+		return "", false
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", false
+	}
+	if u.Path != u.EscapedPath() {
+		return "", false
+	}
+	if !strings.HasPrefix(u.Path, updateAllowedTagPathPrefix) {
+		return "", false
+	}
+	tag := strings.TrimPrefix(u.Path, updateAllowedTagPathPrefix)
+	if !isSafeReleaseTagForChannel(tag, updateChannelBeta) {
+		return "", false
+	}
+	return tag, true
 }
 
-func fetchLatestServerReleaseWithClient(
+func sortAndDedupeReleaseTagsDesc(tags []string) []string {
+	seen := make(map[string]bool, len(tags))
+	out := make([]string, 0, len(tags))
+	for _, raw := range tags {
+		t := strings.TrimSpace(raw)
+		if !isSafeReleaseTagForChannel(t, updateChannelBeta) {
+			continue
+		}
+		key := strings.ToLower(t)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, t)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if cmp, ok := compareSemverFull(out[i], out[j]); ok && cmp != 0 {
+			return cmp > 0
+		}
+		return out[i] > out[j]
+	})
+	return out
+}
+
+// parseReleaseTagsFromAtom parses GitHub's /releases.atom XML feed (never trusting <content> HTML)
+// and returns deduplicated Beta-whitelisted tags sorted by SemVer 2.0 descending.
+func parseReleaseTagsFromAtom(body []byte) ([]string, error) {
+	var feed struct {
+		Entries []struct {
+			ID    string `xml:"id"`
+			Links []struct {
+				Rel  string `xml:"rel,attr"`
+				Href string `xml:"href,attr"`
+			} `xml:"link"`
+		} `xml:"entry"`
+	}
+	if err := xml.Unmarshal(body, &feed); err != nil {
+		return nil, fmt.Errorf("解析 releases.atom 失败: %w", err)
+	}
+	var tags []string
+	for _, entry := range feed.Entries {
+		matched := ""
+		for _, lk := range entry.Links {
+			rel := strings.ToLower(strings.TrimSpace(lk.Rel))
+			if rel != "" && rel != "alternate" {
+				continue
+			}
+			if tag, ok := parseReleaseTagFromAtomLink(lk.Href); ok {
+				matched = tag
+				break
+			}
+		}
+		if matched == "" && strings.TrimSpace(entry.ID) != "" {
+			if tag, ok := parseReleaseTagFromAtomLink(entry.ID); ok {
+				matched = tag
+			}
+		}
+		if matched != "" {
+			tags = append(tags, matched)
+		}
+	}
+	sorted := sortAndDedupeReleaseTagsDesc(tags)
+	if len(sorted) == 0 {
+		return nil, errors.New("releases.atom 中未找到合法版本标签")
+	}
+	return sorted, nil
+}
+
+func fetchCandidateTagsViaAtom(
 	ctx context.Context,
 	client *http.Client,
-	apiRawURL string,
+	atomRawURL string,
 	tiers []updateProxyTier,
-	goos, goarch string,
-) (*releaseAssetInfo, error) {
-	if client == nil {
-		client = newUpdateHTTPClient(12 * time.Second)
-	}
-	safeClient := *client
-	if safeClient.CheckRedirect == nil {
-		safeClient.CheckRedirect = checkHTTPSOnlyRedirect
-	}
-	noRedirectClient := *client
-	noRedirectClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
-
-	ua := "iFlyTerm-Server/" + currentVersion()
-
-	// Avoid hitting real github.com when a unit test explicitly passes a custom httptest apiRawURL
-	// without overriding the Channel A / B target URLs.
-	useDefaultDiscovery := apiRawURL == "" || apiRawURL == updateReleaseAPIURL
-	latestRawURL := ""
-	if updateReleaseLatestTargetURL != "" && (useDefaultDiscovery || updateReleaseLatestTargetURL != updateReleaseLatestURL) {
-		latestRawURL = updateReleaseLatestTargetURL
-	}
-	sumsRawURL := ""
-	if updateReleaseSumsTargetURL != "" && (useDefaultDiscovery || updateReleaseSumsTargetURL != updateReleaseLatestSumsURL) {
-		sumsRawURL = updateReleaseSumsTargetURL
-	}
-
-	var rel *releaseAssetInfo
-	var channelErrs []string
-
-	// Channel A (primary, zero GitHub API rate limit): 3xx redirect from /releases/latest.
-	if rel == nil && latestRawURL != "" && ctx.Err() == nil {
-		discovered, err := fetchReleaseViaRedirect(ctx, &noRedirectClient, latestRawURL, tiers, goos, goarch, ua)
-		if err == nil {
-			rel = discovered
-		} else {
-			channelErrs = append(channelErrs, "通道A(重定向): "+err.Error())
-		}
-	}
-
-	// Channel B (fallback, zero GitHub API rate limit): /releases/latest/download/SHA256SUMS.txt.
-	if rel == nil && sumsRawURL != "" && ctx.Err() == nil {
-		discovered, err := fetchReleaseViaLatestSHA256Sums(ctx, &safeClient, sumsRawURL, tiers, goos, goarch, ua)
-		if err == nil {
-			rel = discovered
-		} else {
-			channelErrs = append(channelErrs, "通道B(SHA256SUMS): "+err.Error())
-		}
-	}
-
-	// Channel C (last resort): GitHub Releases API JSON.
-	if rel == nil && apiRawURL != "" && ctx.Err() == nil {
-		discovered, err := fetchReleaseViaGitHubAPI(ctx, &safeClient, apiRawURL, tiers, goos, goarch, ua)
-		if err == nil {
-			rel = discovered
-		} else {
-			channelErrs = append(channelErrs, "通道C(GitHub API): "+err.Error())
-		}
-	}
-
-	if rel == nil {
-		if len(channelErrs) > 0 {
-			return nil, fmt.Errorf("所有版本发现通道均失败 [%s]", strings.Join(channelErrs, " | "))
+	ua string,
+) ([]string, string, error) {
+	var tierErrs []string
+	for _, tier := range tiers {
+		if !tier.TrustedForMetadata {
+			continue
 		}
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			tierErrs = append(tierErrs, ctx.Err().Error())
+			break
 		}
-		return nil, errors.New("无法获取最新版本信息")
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, buildUpdateTierURL(tier.Prefix, atomRawURL), nil)
+		if err != nil {
+			tierErrs = append(tierErrs, fmt.Sprintf("%s: %v", tier.Label, err))
+			continue
+		}
+		req.Header.Set("User-Agent", ua)
+		req.Header.Set("Accept", "application/atom+xml, application/xml;q=0.9")
+		resp, err := client.Do(req)
+		if err != nil {
+			tierErrs = append(tierErrs, fmt.Sprintf("%s: %v", tier.Label, err))
+			continue
+		}
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, maxReleaseAtomSize+1))
+		_ = resp.Body.Close()
+		if rerr != nil {
+			tierErrs = append(tierErrs, fmt.Sprintf("%s: %v", tier.Label, rerr))
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			tierErrs = append(tierErrs, formatUpdateHTTPStatusError(tier.Label, resp, body).Error())
+			continue
+		}
+		if int64(len(body)) > maxReleaseAtomSize {
+			tierErrs = append(tierErrs, fmt.Sprintf("%s releases.atom 过大", tier.Label))
+			continue
+		}
+		tags, perr := parseReleaseTagsFromAtom(body)
+		if perr != nil {
+			tierErrs = append(tierErrs, fmt.Sprintf("%s: %v", tier.Label, perr))
+			continue
+		}
+		return tags, tier.Label + " (Atom)", nil
 	}
+	if len(tierErrs) == 0 {
+		return nil, "", errors.New("无可用可信通道")
+	}
+	return nil, "", errors.New(strings.Join(tierErrs, "; "))
+}
 
+func fetchCandidateTagsViaReleasesListAPI(
+	ctx context.Context,
+	client *http.Client,
+	listRawURL string,
+	tiers []updateProxyTier,
+	ua string,
+) ([]string, string, error) {
+	var tierErrs []string
+	for _, tier := range tiers {
+		if !tier.TrustedForMetadata {
+			continue
+		}
+		if ctx.Err() != nil {
+			tierErrs = append(tierErrs, ctx.Err().Error())
+			break
+		}
+		cacheKey := tier.Prefix + "|" + listRawURL
+		releasesListETagMu.Lock()
+		cached := releasesListETagCache[cacheKey]
+		releasesListETagMu.Unlock()
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, buildUpdateTierURL(tier.Prefix, listRawURL), nil)
+		if err != nil {
+			tierErrs = append(tierErrs, fmt.Sprintf("%s: %v", tier.Label, err))
+			continue
+		}
+		req.Header.Set("User-Agent", ua)
+		req.Header.Set("Accept", "application/vnd.github+json")
+		if cached.etag != "" && len(cached.tags) > 0 {
+			req.Header.Set("If-None-Match", cached.etag)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			tierErrs = append(tierErrs, fmt.Sprintf("%s: %v", tier.Label, err))
+			continue
+		}
+		if resp.StatusCode == http.StatusNotModified && len(cached.tags) > 0 {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			return append([]string(nil), cached.tags...), tier.Label + " (GitHub API 304)", nil
+		}
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, maxReleaseMetadataSize+1))
+		_ = resp.Body.Close()
+		if rerr != nil {
+			tierErrs = append(tierErrs, fmt.Sprintf("%s: %v", tier.Label, rerr))
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			tierErrs = append(tierErrs, formatUpdateHTTPStatusError(tier.Label, resp, body).Error())
+			continue
+		}
+		if int64(len(body)) > maxReleaseMetadataSize {
+			tierErrs = append(tierErrs, fmt.Sprintf("%s 元数据过大", tier.Label))
+			continue
+		}
+		var list []struct {
+			TagName string `json:"tag_name"`
+			Draft   bool   `json:"draft"`
+		}
+		if uerr := json.Unmarshal(body, &list); uerr != nil {
+			tierErrs = append(tierErrs, fmt.Sprintf("%s: %v", tier.Label, uerr))
+			continue
+		}
+		var rawTags []string
+		for _, item := range list {
+			if item.Draft {
+				continue
+			}
+			t := strings.TrimSpace(item.TagName)
+			if isSafeReleaseTagForChannel(t, updateChannelBeta) {
+				rawTags = append(rawTags, t)
+			}
+		}
+		tags := sortAndDedupeReleaseTagsDesc(rawTags)
+		if len(tags) == 0 {
+			tierErrs = append(tierErrs, fmt.Sprintf("%s Releases API 中未找到合法版本标签", tier.Label))
+			continue
+		}
+		if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
+			releasesListETagMu.Lock()
+			if len(releasesListETagCache) >= 32 {
+				clear(releasesListETagCache)
+			}
+			releasesListETagCache[cacheKey] = releasesListETagEntry{
+				etag: etag,
+				tags: append([]string(nil), tags...),
+			}
+			releasesListETagMu.Unlock()
+		}
+		return tags, tier.Label + " (GitHub Releases API)", nil
+	}
+	if len(tierErrs) == 0 {
+		return nil, "", errors.New("无可用可信通道")
+	}
+	return nil, "", errors.New(strings.Join(tierErrs, "; "))
+}
+
+// verifyReleaseChecksumsAndSig performs Stage 2 Fail-Closed verification for a candidate release:
+// fetches tag-pinned SHA256SUMS.txt + SHA256SUMS.txt.sig ONLY via TrustedForMetadata tiers,
+// verifies the detached Ed25519 signature, and extracts the expected SHA-256 for rel.AssetName.
+func verifyReleaseChecksumsAndSig(
+	ctx context.Context,
+	safeClient *http.Client,
+	rel *releaseAssetInfo,
+	tiers []updateProxyTier,
+	ua string,
+) error {
 	if !isValidReleaseAssetURL(rel.SHA256RawURL, rel.VersionTag, "SHA256SUMS.txt") ||
 		!isValidReleaseAssetURL(rel.SHA256SigRawURL, rel.VersionTag, "SHA256SUMS.txt.sig") {
-		return nil, fmt.Errorf("Release %s 校验文件地址无效", rel.VersionTag)
+		return fmt.Errorf("Release %s 校验文件地址无效", rel.VersionTag)
 	}
-
-	// Stage 2 (invariant security redline): always fetch tag-pinned SHA256SUMS.txt and its
-	// detached Ed25519 signature SHA256SUMS.txt.sig and verify Fail-Closed before trusting any digest.
 	var shaErrs []string
 	for _, tier := range tiers {
 		if !tier.TrustedForMetadata {
@@ -1497,15 +2457,191 @@ func fetchLatestServerReleaseWithClient(
 			continue
 		}
 		rel.ExpectedSHA256 = digest
-		return rel, nil
+		return nil
 	}
 	if len(shaErrs) == 0 {
-		return nil, errors.New("无法获取经 Ed25519 验签通过的 SHA256SUMS.txt")
+		return errors.New("无法获取经 Ed25519 验签通过的 SHA256SUMS.txt")
 	}
 	if len(shaErrs) == 1 {
-		return nil, errors.New(shaErrs[0])
+		return errors.New(shaErrs[0])
 	}
-	return nil, fmt.Errorf("无法获取经 Ed25519 验签通过的 SHA256SUMS.txt [%s]", strings.Join(shaErrs, "; "))
+	return fmt.Errorf("无法获取经 Ed25519 验签通过的 SHA256SUMS.txt [%s]", strings.Join(shaErrs, "; "))
+}
+
+// fetchLatestServerRelease discovers the latest release tag via zero-rate-limit channels first
+// (3xx redirect -> latest/download/SHA256SUMS.txt -> GitHub API JSON fallback), then fetches
+// the tag-pinned SHA256SUMS.txt + SHA256SUMS.txt.sig ONLY through trusted tiers and verifies
+// the detached Ed25519 signature Fail-Closed.
+func fetchLatestServerRelease(ctx context.Context, tiers []updateProxyTier) (*releaseAssetInfo, error) {
+	return fetchLatestServerReleaseForChannel(ctx, updateChannelStable, tiers)
+}
+
+func fetchLatestServerReleaseForChannel(ctx context.Context, channel string, tiers []updateProxyTier) (*releaseAssetInfo, error) {
+	return fetchLatestServerReleaseForChannelWithClient(ctx, newUpdateHTTPClient(12*time.Second), channel, updateReleaseAPIURL, tiers, runtime.GOOS, runtime.GOARCH)
+}
+
+func fetchLatestServerReleaseForChannelWithClient(
+	ctx context.Context,
+	client *http.Client,
+	channel string,
+	apiRawURL string,
+	tiers []updateProxyTier,
+	goos, goarch string,
+) (*releaseAssetInfo, error) {
+	ch, ok := normalizeUpdateChannel(channel)
+	if !ok || ch == updateChannelStable {
+		return fetchLatestServerReleaseWithClient(ctx, client, apiRawURL, tiers, goos, goarch)
+	}
+	if client == nil {
+		client = newUpdateHTTPClient(12 * time.Second)
+	}
+	safeClient := *client
+	if safeClient.CheckRedirect == nil {
+		safeClient.CheckRedirect = checkHTTPSOnlyRedirect
+	}
+	ua := "iFlyTerm-Server/" + currentVersion()
+
+	var tags []string
+	var checkedVia string
+	var betaErrs []string
+
+	// Channel A (primary, zero GitHub REST API rate limit): releases.atom
+	if updateReleaseAtomTargetURL != "" && ctx.Err() == nil {
+		t, via, err := fetchCandidateTagsViaAtom(ctx, &safeClient, updateReleaseAtomTargetURL, tiers, ua)
+		if err == nil && len(t) > 0 {
+			tags = t
+			checkedVia = via
+		} else if err != nil {
+			betaErrs = append(betaErrs, "Beta通道A(Atom): "+err.Error())
+		}
+	}
+
+	// Channel B (fallback, ETag 304 low rate limit): /releases?per_page=10
+	if len(tags) == 0 && updateReleasesListAPITargetURL != "" && ctx.Err() == nil {
+		t, via, err := fetchCandidateTagsViaReleasesListAPI(ctx, &safeClient, updateReleasesListAPITargetURL, tiers, ua)
+		if err == nil && len(t) > 0 {
+			tags = t
+			checkedVia = via
+		} else if err != nil {
+			betaErrs = append(betaErrs, "Beta通道B(Releases API): "+err.Error())
+		}
+	}
+
+	// Probe up to Top 3 SemVer-descending candidates through Stage 2 Fail-Closed Ed25519 + SHA-256 verification.
+	// Incomplete/unsigned pre-releases (e.g. mid-CI build) are skipped automatically.
+	if len(tags) > 0 {
+		limit := len(tags)
+		if limit > maxPrereleaseProbeCandidates {
+			limit = maxPrereleaseProbeCandidates
+		}
+		for _, tag := range tags[:limit] {
+			if ctx.Err() != nil {
+				break
+			}
+			cand, cerr := buildCanonicalReleaseAssetInfo(tag, checkedVia, goos, goarch)
+			if cerr != nil {
+				betaErrs = append(betaErrs, fmt.Sprintf("候选 %s: %v", tag, cerr))
+				continue
+			}
+			if verr := verifyReleaseChecksumsAndSig(ctx, &safeClient, cand, tiers, ua); verr != nil {
+				betaErrs = append(betaErrs, fmt.Sprintf("候选 %s 跳过(%v)", tag, verr))
+				continue
+			}
+			return cand, nil
+		}
+	}
+
+	// Channel C (fallback): Stable release pipeline so Beta never performs worse than Stable.
+	stableRel, stableErr := fetchLatestServerReleaseWithClient(ctx, client, apiRawURL, tiers, goos, goarch)
+	if stableErr == nil {
+		return stableRel, nil
+	}
+	if len(betaErrs) > 0 {
+		return nil, fmt.Errorf("Beta 通道检查失败 [%s]；正式版兜底失败: %v", strings.Join(betaErrs, " | "), stableErr)
+	}
+	return nil, stableErr
+}
+
+func fetchLatestServerReleaseWithClient(
+	ctx context.Context,
+	client *http.Client,
+	apiRawURL string,
+	tiers []updateProxyTier,
+	goos, goarch string,
+) (*releaseAssetInfo, error) {
+	if client == nil {
+		client = newUpdateHTTPClient(12 * time.Second)
+	}
+	safeClient := *client
+	if safeClient.CheckRedirect == nil {
+		safeClient.CheckRedirect = checkHTTPSOnlyRedirect
+	}
+	noRedirectClient := *client
+	noRedirectClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
+	ua := "iFlyTerm-Server/" + currentVersion()
+
+	// Avoid hitting real github.com when a unit test explicitly passes a custom httptest apiRawURL
+	// without overriding the Channel A / B target URLs.
+	useDefaultDiscovery := apiRawURL == "" || apiRawURL == updateReleaseAPIURL
+	latestRawURL := ""
+	if updateReleaseLatestTargetURL != "" && (useDefaultDiscovery || updateReleaseLatestTargetURL != updateReleaseLatestURL) {
+		latestRawURL = updateReleaseLatestTargetURL
+	}
+	sumsRawURL := ""
+	if updateReleaseSumsTargetURL != "" && (useDefaultDiscovery || updateReleaseSumsTargetURL != updateReleaseLatestSumsURL) {
+		sumsRawURL = updateReleaseSumsTargetURL
+	}
+
+	var rel *releaseAssetInfo
+	var channelErrs []string
+
+	// Channel A (primary, zero GitHub API rate limit): 3xx redirect from /releases/latest.
+	if rel == nil && latestRawURL != "" && ctx.Err() == nil {
+		discovered, err := fetchReleaseViaRedirect(ctx, &noRedirectClient, latestRawURL, tiers, goos, goarch, ua)
+		if err == nil {
+			rel = discovered
+		} else {
+			channelErrs = append(channelErrs, "通道A(重定向): "+err.Error())
+		}
+	}
+
+	// Channel B (fallback, zero GitHub API rate limit): /releases/latest/download/SHA256SUMS.txt.
+	if rel == nil && sumsRawURL != "" && ctx.Err() == nil {
+		discovered, err := fetchReleaseViaLatestSHA256Sums(ctx, &safeClient, sumsRawURL, tiers, goos, goarch, ua)
+		if err == nil {
+			rel = discovered
+		} else {
+			channelErrs = append(channelErrs, "通道B(SHA256SUMS): "+err.Error())
+		}
+	}
+
+	// Channel C (last resort): GitHub Releases API JSON.
+	if rel == nil && apiRawURL != "" && ctx.Err() == nil {
+		discovered, err := fetchReleaseViaGitHubAPI(ctx, &safeClient, apiRawURL, tiers, goos, goarch, ua)
+		if err == nil {
+			rel = discovered
+		} else {
+			channelErrs = append(channelErrs, "通道C(GitHub API): "+err.Error())
+		}
+	}
+
+	if rel == nil {
+		if len(channelErrs) > 0 {
+			return nil, fmt.Errorf("所有版本发现通道均失败 [%s]", strings.Join(channelErrs, " | "))
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, errors.New("无法获取最新版本信息")
+	}
+
+	if err := verifyReleaseChecksumsAndSig(ctx, &safeClient, rel, tiers, ua); err != nil {
+		return nil, err
+	}
+	return rel, nil
 }
 
 type atomicCountingWriter struct {
@@ -2520,6 +3656,12 @@ func maybeApplyStagedUpdateAndReexec(args []string) {
 		unlock()
 		return
 	}
+	effCh, _, _, _ := resolveEffectiveUpdateChannel("")
+	if !isSafeReleaseTagForChannel(meta.Version, effCh) {
+		clearStagedUpdateLocked()
+		unlock()
+		return
+	}
 	if !isNewerSemver(meta.Version, currentVersion()) {
 		clearStagedUpdateLocked()
 		unlock()
@@ -2622,14 +3764,25 @@ func startAutoUpdateLoop(ctx context.Context) {
 		return
 	}
 
-	runOnce := func() {
+	shouldSkipAutoCheck := func(st updateCheckState, effCh string, forced bool) bool {
+		if forced || st.LastCheckedAt.IsZero() {
+			return false
+		}
+		if st.Channel != "" && st.Channel != effCh {
+			return false
+		}
+		return time.Since(st.LastCheckedAt) < updateCheckInterval
+	}
+
+	runOnce := func(forced bool) {
 		guardSt := loadGuardState()
 		cleanupBackupsIfStable(guardSt)
 		if !guardSt.AutoUpdatePausedUntil.IsZero() && time.Now().UTC().Before(guardSt.AutoUpdatePausedUntil) {
 			return
 		}
+		effCh, _, _, _ := resolveEffectiveUpdateChannel("")
 		st := loadCheckState()
-		if !st.LastCheckedAt.IsZero() && time.Since(st.LastCheckedAt) < updateCheckInterval {
+		if shouldSkipAutoCheck(st, effCh, forced) {
 			return
 		}
 		// Use dedicated downloadLockName so long HTTP downloads never block guard.lock / rollback!
@@ -2639,13 +3792,14 @@ func startAutoUpdateLoop(ctx context.Context) {
 		}
 		defer unlock()
 
-		// Re-check pause and timestamp under lock.
+		// Re-check pause, active channel, and timestamp under lock.
 		guardSt = loadGuardState()
 		if !guardSt.AutoUpdatePausedUntil.IsZero() && time.Now().UTC().Before(guardSt.AutoUpdatePausedUntil) {
 			return
 		}
+		effCh, _, _, _ = resolveEffectiveUpdateChannel("")
 		st = loadCheckState()
-		if !st.LastCheckedAt.IsZero() && time.Since(st.LastCheckedAt) < updateCheckInterval {
+		if shouldSkipAutoCheck(st, effCh, forced) {
 			return
 		}
 
@@ -2656,8 +3810,9 @@ func startAutoUpdateLoop(ctx context.Context) {
 		checkCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		defer cancel()
 
-		rel, err := fetchLatestServerRelease(checkCtx, tiers)
+		rel, err := fetchLatestServerReleaseForChannel(checkCtx, effCh, tiers)
 		st.LastCheckedAt = time.Now().UTC()
+		st.Channel = effCh
 		if err != nil {
 			st.LastError = err.Error()
 			saveCheckState(st)
@@ -2686,25 +3841,40 @@ func startAutoUpdateLoop(ctx context.Context) {
 			saveCheckState(st)
 			return
 		}
-		// Re-check frozen status in case this version was frozen while downloading.
+		// Re-check frozen status and active channel in case this version was frozen or
+		// the channel was switched back to stable while downloading.
+		curEffCh, _, _, _ := resolveEffectiveUpdateChannel("")
+		if !isSafeReleaseTagForChannel(meta.Version, curEffCh) {
+			if gu, gl := acquireGuardLockWithRetry(guardLockTimeout); gl {
+				clearStagedUpdateLocked()
+				gu()
+				invalidateStagedAPICache()
+			}
+			fmt.Printf("[update] 下载完成后检测到通道已切换为 %s，已放弃暂存版本 %s。\n", curEffCh, meta.Version)
+			return
+		}
 		if info, frozen := isVersionFrozen(meta.Version); frozen {
 			if gu, gl := acquireGuardLockWithRetry(guardLockTimeout); gl {
 				clearStagedUpdateLocked()
 				gu()
+				invalidateStagedAPICache()
 			}
 			fmt.Printf("[update] 下载完成后检测到版本 %s 已被冻结（%s），已放弃暂存。\n", meta.Version, info.Reason)
 			return
 		}
-		fmt.Printf("[update] 已后台下载并校验新版本 %s -> %s（来源: %s），下次启动或执行 iflyterm upgrade 时自动切换。\n", currentVersion(), meta.Version, via)
+		fmt.Printf("[update] 已后台下载并校验新版本 %s -> %s（通道: %s, 来源: %s），下次启动或执行 iflyterm upgrade 时自动切换。\n", currentVersion(), meta.Version, effCh, via)
 	}
 
 	go func() {
+		initialForced := false
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(25 * time.Second):
+		case <-autoUpdatePokeCh:
+			initialForced = true
 		}
-		runOnce()
+		runOnce(initialForced)
 
 		ticker := time.NewTicker(updateCheckInterval)
 		defer ticker.Stop()
@@ -2713,7 +3883,9 @@ func startAutoUpdateLoop(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				runOnce()
+				runOnce(false)
+			case <-autoUpdatePokeCh:
+				runOnce(true)
 			}
 		}
 	}()
@@ -2728,6 +3900,7 @@ func stagedUpdateVersionForAPI() string {
 		return ""
 	}
 	curVer := currentVersion()
+	effCh, _, _, _ := resolveEffectiveUpdateChannel("")
 	var guardExists bool
 	var guardModNano, guardSize int64
 	if gfi, gerr := os.Stat(guardStatePathReadOnly()); gerr == nil {
@@ -2743,7 +3916,8 @@ func stagedUpdateVersionForAPI() string {
 		stagedAPICache.guardExists == guardExists &&
 		stagedAPICache.guardModNano == guardModNano &&
 		stagedAPICache.guardSize == guardSize &&
-		stagedAPICache.curVer == curVer {
+		stagedAPICache.curVer == curVer &&
+		stagedAPICache.effectiveChannel == effCh {
 		if stagedAPICache.resultVer == "" {
 			stagedAPICacheMu.Unlock()
 			return ""
@@ -2762,7 +3936,7 @@ func stagedUpdateVersionForAPI() string {
 	meta, ok := loadStagedMeta()
 	resVer := ""
 	var binModNano, binSize int64
-	if ok && isNewerSemver(meta.Version, curVer) && verifyStagedBinary(meta) {
+	if ok && isSafeReleaseTagForChannel(meta.Version, effCh) && isNewerSemver(meta.Version, curVer) && verifyStagedBinary(meta) {
 		if _, frozen := isVersionFrozen(meta.Version); !frozen {
 			if bfi, berr := os.Lstat(meta.BinaryPath); berr == nil && bfi.Mode().IsRegular() {
 				resVer = meta.Version
@@ -2784,6 +3958,7 @@ func stagedUpdateVersionForAPI() string {
 	stagedAPICache.binSize = binSize
 	stagedAPICache.binSHA256 = meta.BinarySHA256
 	stagedAPICache.curVer = curVer
+	stagedAPICache.effectiveChannel = effCh
 	stagedAPICache.resultVer = resVer
 	stagedAPICacheMu.Unlock()
 	return resVer
@@ -2796,7 +3971,8 @@ func runVersionCLI() int {
 	} else {
 		fmt.Printf("iFlyTerm %s (%s/%s)\n", ver, runtime.GOOS, runtime.GOARCH)
 	}
-	if meta, ok := loadStagedMeta(); ok && isNewerSemver(meta.Version, ver) && verifyStagedBinary(meta) {
+	effCh, _, _, _ := resolveEffectiveUpdateChannel("")
+	if meta, ok := loadStagedMeta(); ok && isSafeReleaseTagForChannel(meta.Version, effCh) && isNewerSemver(meta.Version, ver) && verifyStagedBinary(meta) {
 		if _, frozen := isVersionFrozen(meta.Version); !frozen {
 			fmt.Printf("已暂存待切换新版本: %s -> %s（下次启动自动生效，或运行 iflyterm upgrade 立即生效）\n", ver, meta.Version)
 		}
@@ -2827,6 +4003,8 @@ func runUpgradeCLI(args []string) int {
 	doUnfreeze := false
 	unfreezeTarget := ""
 	customProxy := ""
+	cliChannel := ""
+	setChannelArg := ""
 
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
@@ -2855,22 +4033,60 @@ func runUpgradeCLI(args []string) int {
 			}
 			i++
 			customProxy = args[i]
+		case "--channel":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "错误: --channel 缺少通道名（stable 或 beta）")
+				return 2
+			}
+			i++
+			ch, ok := normalizeUpdateChannel(args[i])
+			if !ok {
+				fmt.Fprintf(os.Stderr, "错误: 无效通道 %q（仅支持 stable 或 beta）\n", args[i])
+				return 2
+			}
+			cliChannel = ch
+		case "--prerelease":
+			cliChannel = updateChannelBeta
+		case "--set-channel":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "错误: --set-channel 缺少通道名（stable 或 beta）")
+				return 2
+			}
+			i++
+			ch, ok := normalizeUpdateChannel(args[i])
+			if !ok {
+				fmt.Fprintf(os.Stderr, "错误: 无效通道 %q（仅支持 stable 或 beta）\n", args[i])
+				return 2
+			}
+			setChannelArg = ch
 		case "-h", "--help":
 			fmt.Println(`用法: iflyterm upgrade [选项]
 
 选项:
-  --check, -c           仅检查最新版本，不下载也不安装
-  --stage-only          仅下载并校验暂存，下次启动时自动切换
-  --force, -f           即使当前已是同版本/开发版/已冻结版本也强制重新安装
-  --no-restart          替换可执行文件后不自动重启运行中的 web 守护进程
-  --rollback            立即回退到升级前自动备份的上一个稳定版本 (LKG)
-  --unfreeze [ver|all]  解除指定版本（或全部）崩溃冻结状态
-  --proxy <url>         临时指定 HTTPS 加速代理（或 "direct" 直连 GitHub）`)
+  --check, -c               仅检查最新版本，不下载也不安装
+  --stage-only              仅下载并校验暂存，下次启动时自动切换
+  --force, -f               即使当前已是同版本/开发版/已冻结版本也强制重新安装
+  --no-restart              替换可执行文件后不自动重启运行中的 web 守护进程
+  --channel <stable|beta>   本次升级临时指定通道（不修改持久化配置）
+  --prerelease              等价于 --channel beta
+  --set-channel <stable|beta> 持久化设置默认更新通道并退出
+  --rollback                立即回退到升级前自动备份的上一个稳定版本 (LKG)
+  --unfreeze [ver|all]      解除指定版本（或全部）崩溃冻结状态
+  --proxy <url>             临时指定 HTTPS 加速代理（或 "direct" 直连 GitHub）`)
 			return 0
 		default:
 			fmt.Fprintf(os.Stderr, "未知选项: %s\n", args[i])
 			return 2
 		}
+	}
+	if setChannelArg != "" {
+		res, err := setUpdateChannel(setChannelArg, "cli", "", true)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "设置更新通道失败: %v\n", err)
+			return 1
+		}
+		fmt.Printf("已将更新通道设置为: %s（当前版本: %s）\n", res.Channel, res.CurrentVersion)
+		return 0
 	}
 	if doRollback {
 		var rbArgs []string
@@ -2884,6 +4100,7 @@ func runUpgradeCLI(args []string) int {
 	}
 
 	curVer := currentVersion()
+	effectiveChannel, _, _, _ := resolveEffectiveUpdateChannel(cliChannel)
 	remoteTriggered := os.Getenv(remoteUpgradeTriggerEnv) == "1"
 	remoteStartedAt := time.Now().UTC()
 	remoteFromVer := curVer
@@ -2913,13 +4130,17 @@ func runUpgradeCLI(args []string) int {
 		return 2
 	}
 
-	fmt.Printf("当前版本: %s (%s/%s)\n", curVer, runtime.GOOS, runtime.GOARCH)
-	fmt.Println("正在检查最新正式版本...")
+	fmt.Printf("当前版本: %s (%s/%s, 通道: %s)\n", curVer, runtime.GOOS, runtime.GOARCH, effectiveChannel)
+	if effectiveChannel == updateChannelBeta {
+		fmt.Println("正在检查最新 Beta 体验版本...")
+	} else {
+		fmt.Println("正在检查最新正式版本...")
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	rel, err := fetchLatestServerRelease(ctx, tiers)
+	rel, err := fetchLatestServerReleaseForChannel(ctx, effectiveChannel, tiers)
 	if err != nil {
 		if info, alive := readRunningWebDaemonInfo(); alive && info.PID != uint32(os.Getpid()) && isWebDaemonVersionStale(info.Version, curVer) {
 			fmt.Fprintf(os.Stderr, "提示: 本机磁盘已是 %s，但后台 web 守护进程仍运行旧版本 (%s)，可执行 `iflyterm web-daemon stop && iflyterm web-daemon start`（或重启系统托管服务）立即生效。\n", curVer, displayDaemonVersion(info.Version))

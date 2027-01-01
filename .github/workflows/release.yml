@@ -614,14 +614,23 @@ jobs:
           if [[ ! "$VER" =~ ^v ]]; then
             VER="dev-${GIT_SHA::7}"
           fi
+          IS_PRERELEASE=false
+          if [[ "$VER" == *-* ]]; then
+            IS_PRERELEASE=true
+          fi
           if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
             gradle assembleStandardRelease assembleVoiceBetaRelease --no-daemon --max-workers=1 --stacktrace \
               -Dorg.gradle.jvmargs="-Xmx4096m -Dfile.encoding=UTF-8" \
               -Dkotlin.daemon.jvmargs="-Xmx4096m"
             STD_SRC="app/build/outputs/apk/standard/release/app-standard-release.apk"
             BETA_SRC="app/build/outputs/apk/voiceBeta/release/app-voiceBeta-release.apk"
-            STD_OUT="dist/iFlyTerm-${VER}-arm64-release.apk"
-            BETA_OUT="dist/iFlyTerm-${VER}-beta-arm64-release.apk"
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              STD_OUT="dist/iFlyTerm-${VER}-standard-arm64-release.apk"
+              BETA_OUT="dist/iFlyTerm-${VER}-voicebeta-arm64-release.apk"
+            else
+              STD_OUT="dist/iFlyTerm-${VER}-arm64-release.apk"
+              BETA_OUT="dist/iFlyTerm-${VER}-beta-arm64-release.apk"
+            fi
             cp "$STD_SRC" "$STD_OUT"
             cp "$BETA_SRC" "$BETA_OUT"
             "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$STD_OUT"
@@ -630,8 +639,13 @@ jobs:
             gradle assembleStandardRelease assembleVoiceBetaRelease assembleStandardDebug --no-daemon --max-workers=1 --stacktrace \
               -Dorg.gradle.jvmargs="-Xmx4096m -Dfile.encoding=UTF-8" \
               -Dkotlin.daemon.jvmargs="-Xmx4096m"
-            cp app/build/outputs/apk/standard/release/app-standard-release-unsigned.apk "dist/iFlyTerm-${VER}-arm64-release-unsigned.apk"
-            cp app/build/outputs/apk/voiceBeta/release/app-voiceBeta-release-unsigned.apk "dist/iFlyTerm-${VER}-beta-arm64-release-unsigned.apk"
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              cp app/build/outputs/apk/standard/release/app-standard-release-unsigned.apk "dist/iFlyTerm-${VER}-standard-arm64-release-unsigned.apk"
+              cp app/build/outputs/apk/voiceBeta/release/app-voiceBeta-release-unsigned.apk "dist/iFlyTerm-${VER}-voicebeta-arm64-release-unsigned.apk"
+            else
+              cp app/build/outputs/apk/standard/release/app-standard-release-unsigned.apk "dist/iFlyTerm-${VER}-arm64-release-unsigned.apk"
+              cp app/build/outputs/apk/voiceBeta/release/app-voiceBeta-release-unsigned.apk "dist/iFlyTerm-${VER}-beta-arm64-release-unsigned.apk"
+            fi
             cp app/build/outputs/apk/standard/debug/app-standard-debug.apk "dist/iFlyTerm-${VER}-arm64-debug.apk"
           fi
           ls -lh dist/

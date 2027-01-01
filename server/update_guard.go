@@ -147,8 +147,16 @@ func normalizeVersionKey(v string) string {
 	if s == "" {
 		return ""
 	}
-	if _, ok := parseSemver(s); ok && !strings.HasPrefix(s, "v") {
-		return "v" + s
+	if _, ok := parseSemver(s); ok {
+		// Per SemVer 2.0: build metadata (+...) does not affect version precedence/identity,
+		// whereas prerelease suffixes (-beta, -rc.1) MUST be preserved so freezing a beta
+		// release (e.g. v1.2.1-beta) never blocks the formal v1.2.1 release.
+		if plus := strings.IndexByte(s, '+'); plus >= 0 {
+			s = s[:plus]
+		}
+		if !strings.HasPrefix(s, "v") {
+			return "v" + s
+		}
 	}
 	return s
 }

@@ -586,6 +586,10 @@ func isWebProxyBlockedRoute(r *http.Request) bool {
 	if hasPathSegmentPrefix(p, "/api/fed") && r.Method != http.MethodGet && r.Method != http.MethodHead {
 		return true
 	}
+	// Fail-closed: allow read-only GET/HEAD on /api/server/update-channel, block ALL writes over public WebGateway.
+	if hasPathSegmentPrefix(p, "/api/server/update-channel") && r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return true
+	}
 	return false
 }
 
