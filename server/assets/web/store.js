@@ -3,6 +3,7 @@
 const LS_THEME = 'ifly_theme';
 const LS_DYN_SORT = 'ifly_dynamic_sort';
 const LS_SEND_MODE = 'ifly_send_mode'; // 'enter' | 'ctrl_enter'
+const LS_SHOW_ROLE_FILTER_BAR = 'ifly_show_role_filter_bar'; // '0' | '1' (default hidden)
 const LS_HIDDEN_HIST = 'ifly_hidden_history_v1';
 const LS_RECENT_LAUNCH = 'ifly_recent_launch_v1';
 const LS_ASTUDIO_PROMOTED = 'ifly_astudio_promoted_v1';
@@ -526,7 +527,8 @@ export function createInitialStore() {
     prefs: {
       theme: readLS(LS_THEME, 'system'), // system | light | dark
       dynamicSort: readLS(LS_DYN_SORT, '0') === '1',
-      sendMode: readLS(LS_SEND_MODE, 'enter') // enter | ctrl_enter
+      sendMode: readLS(LS_SEND_MODE, 'enter'), // enter | ctrl_enter
+      showRoleFilterBar: readLS(LS_SHOW_ROLE_FILTER_BAR, '0') === '1'
     },
     host: {
       os: '',
@@ -661,6 +663,19 @@ export function persistPrefs(store) {
   writeLS(LS_THEME, store.prefs.theme);
   writeLS(LS_DYN_SORT, store.prefs.dynamicSort ? '1' : '0');
   writeLS(LS_SEND_MODE, store.prefs.sendMode);
+  writeLS(LS_SHOW_ROLE_FILTER_BAR, store.prefs.showRoleFilterBar ? '1' : '0');
+}
+
+export function setShowRoleFilterBarPref(store, enabled) {
+  if (!store || !store.prefs) return false;
+  const next = Boolean(enabled);
+  store.prefs.showRoleFilterBar = next;
+  if (!next) {
+    store.roleFilter = '';
+    store.astudioFolderFilterCollapsed = false;
+  }
+  persistPrefs(store);
+  return next;
 }
 
 export function persistHiddenHistory(store) {

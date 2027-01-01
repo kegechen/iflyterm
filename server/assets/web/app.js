@@ -149,6 +149,7 @@ import {
 import {
   createInitialStore,
   persistPrefs,
+  setShowRoleFilterBarPref,
   persistHiddenHistory,
   persistAStudioPromoted,
   persistAStudioFolderOpen,
@@ -186,6 +187,7 @@ import {
   renderRolePillInnerHtml,
   cleanDisplayTitle,
   runStateBadge,
+  getAtSuggestStateRank,
   isHardBlockStateReason,
   formatTimerCountdown,
   formatTimerConditionLabel,
@@ -2159,8 +2161,9 @@ function packRoleFilterOrder(orderIndices, widths, budget, gap) {
 
 function renderRoleFilterBar({ force = false } = {}) {
   if (!roleFilterBar || roleFilterLayout.measuring) return;
-  const entries = collectRoleFilterEntries(store);
-  if (entries.length === 0) {
+  const barEnabled = Boolean(store.prefs && store.prefs.showRoleFilterBar);
+  const entries = barEnabled ? collectRoleFilterEntries(store) : [];
+  if (!barEnabled || entries.length === 0) {
     if (store.roleFilter) store.roleFilter = '';
     if (activeRoleFilterPopoverOpen) closePopover();
     roleFilterLayout.entries = [];
@@ -4392,6 +4395,7 @@ const chatSocket = new ChatSocket({
       }
       if (tabUpdated) {
         renderSidebar();
+        refreshOpenAtSuggestIfNeeded();
       }
     }
 
@@ -4893,6 +4897,7 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
       store.tabs = incomingTabs;
     }
     reconcilePendingAttachmentPidKeys(prevTabsByPid, store.tabs);
+    refreshOpenAtSuggestIfNeeded();
     if (!tabsOnly) {
       store.conversations = Array.isArray(data.conversations) ? data.conversations : [];
     }
@@ -5998,7 +6003,7 @@ async function populateAtSuggest(query) {
 
   // Brand-new unprompted live Agent tabs (has_agy && !conversation_id) are included via their
   // title-derived mention_label (never raw PIDs).
-  const rank = { needs_review: 0, error: 1, running: 2, waiting: 3, idle: 4 };
+  // Equal-relevance tie-breaker prioritizes idle Agents first: idle(0) -> waiting(1) -> running(2) -> needs_review(3) -> error(4).
   const rawQ = String(query || '').trim().toLowerCase();
   const cleanQ = rawQ.replace(/^[@#]+/, '');
   const activeCid = String(store.active.rootConversationId || store.active.conversationId || '');
@@ -6079,8 +6084,7 @@ async function populateAtSuggest(query) {
     const titleLow = String(t.title || '').toLowerCase();
     const cwdLow = String(t.cwd || '').toLowerCase();
     if (!cleanQ) {
-      if (aliasLow) return 0;
-      return t.conversation_id ? 1 : 2;
+      return 0;
     }
     if (aliasLow && (aliasLow === cleanQ || aliasLow.startsWith(cleanQ))) return 0;
     if (mentionLow && !rawQ.startsWith('#') && (mentionLow === cleanQ || mentionLow.startsWith(cleanQ))) return 0;
@@ -6110,7 +6114,14 @@ async function populateAtSuggest(query) {
     .filter(x => x.score >= 0)
     .sort((a, b) => {
       if (a.score !== b.score) return a.score - b.score;
-      return (rank[a.tab.run_state] ?? 9) - (rank[b.tab.run_state] ?? 9);
+      const stateDiff = getAtSuggestStateRank(a.tab.run_state) - getAtSuggestStateRank(b.tab.run_state);
+      if (stateDiff !== 0) return stateDiff;
+      const aAlias = String(a.tab.alias || '').trim() ? 0 : 1;
+      const bAlias = String(b.tab.alias || '').trim() ? 0 : 1;
+      if (aAlias !== bAlias) return aAlias - bAlias;
+      const aConv = a.tab.conversation_id ? 0 : 1;
+      const bConv = b.tab.conversation_id ? 0 : 1;
+      return aConv - bConv;
     })
     .map(x => x.tab);
 
@@ -6130,6 +6141,8 @@ async function populateAtSuggest(query) {
     return {
       kind: 'session',
       groupLabel: (store.fed.hosts && store.fed.hosts.length > 0) ? '本机会话' : '',
+      conversationId: t.conversation_id || '',
+      wtPid: Number(t.wt_pid || 0),
       alias,
       shortId,
       title,
@@ -6137,7 +6150,6 @@ async function populateAtSuggest(query) {
       runState: t.run_state || 'idle',
       label: (alias ? ('@' + alias + ' · ') : '') + shortId + ' · ' + title,
       desc,
-      badge: isBlank ? '待对话' : (t.run_state || 'idle'),
       insert
     };
   });
@@ -6174,6 +6186,32 @@ async function populateAtSuggest(query) {
   suggestState.activeIndex = 0;
   suggestState.items = [...localItems, ...fedHostItems];
   renderSuggest();
+}
+
+function refreshOpenAtSuggestIfNeeded() {
+  if (!suggestState.open || suggestState.mode !== 'at' || suggestState.atTab !== 'session' || suggestState.fedStage2) {
+    return;
+  }
+  let changed = false;
+  for (const it of suggestState.items) {
+    if (!it || it.kind !== 'session') continue;
+    const tab = store.tabs.find(t =>
+      (it.conversationId && t.conversation_id === it.conversationId) ||
+      (it.wtPid > 0 && Number(t.wt_pid || 0) === it.wtPid)
+    );
+    if (!tab) continue;
+    const nextState = tab.run_state || 'idle';
+    if (it.runState !== nextState) {
+      it.runState = nextState;
+      changed = true;
+    }
+    const nextRole = tab.role || null;
+    if (roleSummarySig(it.role) !== roleSummarySig(nextRole)) {
+      it.role = nextRole;
+      changed = true;
+    }
+  }
+  if (changed) renderSuggest();
 }
 
 function applySuggestItem(idx) {
@@ -7050,6 +7088,9 @@ function closeModal() {
 
 function openModal({ title, subtitle = '', bodyHtml, footHtml = '', wide = false, cardClass = '', footClass = '', returnFocusEl = null, onMount = null }) {
   clearToasts();
+  if (popoverRoot && !popoverRoot.classList.contains('hidden')) {
+    closePopover();
+  }
   const wasHidden = modalRoot.classList.contains('hidden');
   const savedPrev = returnFocusEl || (wasHidden ? document.activeElement : modalPrevFocusEl);
   if (typeof modalRoot._shareClose === 'function' || modalTrapHandler) {
@@ -10778,13 +10819,20 @@ function openDownloadFileModal() {
 
 // Settings Modal
 function openSettingsModal() {
+  const roleBarOn = Boolean(store.prefs && store.prefs.showRoleFilterBar);
   openModal({
     title: '偏好设置',
-    bodyHtml: '<div class="setting-row"><div><div>外观主题</div><div class="setting-desc">与手机端色板保持一致</div></div>'
+    bodyHtml: '<div class="setting-section-title">本机浏览器偏好</div>'
+      + '<div class="setting-row"><div><div>外观主题</div><div class="setting-desc">与手机端色板保持一致</div></div>'
       + '<div class="chip-row" id="setThemeRow">'
       + [['system', '跟随系统'], ['light', '浅色'], ['dark', '深色']].map(([v, l]) =>
         '<button type="button" class="chip-btn' + (store.prefs.theme === v ? ' active' : '') + '" data-theme-v="' + v + '">' + l + '</button>').join('')
       + '</div></div>'
+      + '<div class="setting-row"><div><div>显示顶部角色筛选栏</div><div class="setting-desc">在会话列表顶部按角色快速筛选会话（默认关闭）</div></div>'
+      + '<label class="setting-switch" for="chkShowRoleFilterBar">'
+      + '<input type="checkbox" id="chkShowRoleFilterBar"' + (roleBarOn ? ' checked' : '') + '>'
+      + '<span id="lblShowRoleFilterBar">' + (roleBarOn ? '已开启' : '已关闭') + '</span>'
+      + '</label></div>'
       + '<div class="setting-row"><div><div>动态更新会话顺序</div><div class="setting-desc">关闭时保持与电脑终端标签页一致的静态顺序（推荐）</div></div>'
       + '<button type="button" class="btn-secondary" id="btnToggleDynSort">' + (store.prefs.dynamicSort ? '已开启' : '已关闭') + '</button></div>'
       + '<div class="setting-row"><div><div>发送快捷键</div><div class="setting-desc">选择输入区发送消息的按键方式</div></div>'
@@ -10792,6 +10840,7 @@ function openSettingsModal() {
       + [['enter', 'Enter 发送'], ['ctrl_enter', 'Ctrl+Enter 发送']].map(([v, l]) =>
         '<button type="button" class="chip-btn' + (store.prefs.sendMode === v ? ' active' : '') + '" data-send-v="' + v + '">' + l + '</button>').join('')
       + '</div></div>'
+      + '<div class="setting-section-title">电脑端配置</div>'
       + '<div class="setting-row" style="flex-direction:column;align-items:stretch;gap:8px">'
       + '<div style="display:flex;align-items:center;justify-content:space-between;gap:12px">'
       + '<div><div>失败自动续跑（自动发“继续”）</div><div class="setting-desc" id="autoRetryDesc">读取电脑端配置中...</div></div>'
@@ -10831,6 +10880,16 @@ function openSettingsModal() {
         e.currentTarget.textContent = store.prefs.dynamicSort ? '已开启' : '已关闭';
         renderSidebar();
       };
+      const chkRoleBar = $('chkShowRoleFilterBar');
+      const lblRoleBar = $('lblShowRoleFilterBar');
+      if (chkRoleBar) {
+        chkRoleBar.onchange = () => {
+          const next = setShowRoleFilterBarPref(store, chkRoleBar.checked);
+          if (lblRoleBar) lblRoleBar.textContent = next ? '已开启' : '已关闭';
+          if (!next && activeRoleFilterPopoverOpen) closePopover();
+          renderSidebar();
+        };
+      }
       $('setSendModeRow').querySelectorAll('[data-send-v]').forEach(btn => {
         btn.onclick = () => {
           store.prefs.sendMode = btn.dataset.sendV;
@@ -11422,6 +11481,7 @@ async function handleDismissState({ conversationId = '', wtPid = 0, seq = 0, tri
       }
     }
     renderSidebar();
+    refreshOpenAtSuggestIfNeeded();
     await refreshConversationsList(false);
     if (nextState === 'needs_review' && nextReason) {
       showToast('当前存在待处理的「' + nextReason + '」，请先完成确认');
@@ -11755,24 +11815,6 @@ btnChatMore.onclick = () => {
     }
     if (hasConv) {
       html += '<button type="button" class="popover-item" data-pop="share-session">分享 / 导出当前会话</button>';
-    }
-  }
-  const isAStudio = isActiveAStudioSession();
-  if (hasPid) {
-    if (isAStudio) {
-      html += '<div class="popover-sep"></div><div class="popover-label">会话控制</div>'
-        + '<div class="popover-chips">'
-        + '<button type="button" class="popover-chip" data-ctrl="ctrl_c">Ctrl+C</button>'
-        + '</div>';
-    } else {
-      html += '<div class="popover-sep"></div><div class="popover-label">终端快捷控制</div>'
-        + '<div class="popover-chips">'
-        + '<button type="button" class="popover-chip" data-ctrl="ctrl_c">Ctrl+C</button>'
-        + '<button type="button" class="popover-chip" data-ctrl="yes">允许 y</button>'
-        + '<button type="button" class="popover-chip" data-ctrl="no">拒绝 n</button>'
-        + '<button type="button" class="popover-chip" data-ctrl="enter">回车</button>'
-        + '<button type="button" class="popover-chip" data-ctrl="esc">Esc</button>'
-        + '</div>';
     }
   }
   html += '<div class="popover-sep"></div>'
@@ -12124,7 +12166,6 @@ popoverRoot.onclick = async e => {
   const pop = btn.dataset.pop;
   const cardPop = btn.dataset.cardPop;
   const cardCtx = activeCardMenuTarget;
-  const ctrl = btn.dataset.ctrl;
   const teamOpen = btn.dataset.teamOpen;
   const teamMention = btn.dataset.teamMention;
   const timerMonitorCid = btn.dataset.timerMonitorCid;
@@ -12170,13 +12211,6 @@ popoverRoot.onclick = async e => {
     return;
   }
 
-  if (ctrl && store.active.boundPid > 0) {
-    try {
-      await sendChat({ pid: store.active.boundPid, conversationId: store.active.conversationId, control: ctrl });
-      showToast('已发送控制指令：' + ctrl);
-    } catch (err) { showToast('发送失败：' + err.message); }
-    return;
-  }
   if (teamOpen) {
     openConversation({ conversationId: teamOpen, pid: Number(btn.dataset.teamPid || 0) });
     return;
@@ -13783,10 +13817,15 @@ window.addEventListener('keydown', e => {
     return;
   }
   if (e.key === 'Escape') {
-    if (!lightboxRoot.classList.contains('hidden')) { closeLightbox(); return; }
-    if (confirmRoot && !confirmRoot.classList.contains('hidden')) { closeConfirmDialog(false); return; }
-    if (!modalRoot.classList.contains('hidden')) { closeModal(); return; }
-    if (!popoverRoot.classList.contains('hidden')) { closePopover({ restoreFocus: true }); return; }
+    if (!lightboxRoot.classList.contains('hidden')) { e.preventDefault(); closeLightbox(); return; }
+    if (confirmRoot && !confirmRoot.classList.contains('hidden')) { e.preventDefault(); closeConfirmDialog(false); return; }
+    if (!modalRoot.classList.contains('hidden')) {
+      e.preventDefault();
+      closeModal();
+      if (popoverRoot && !popoverRoot.classList.contains('hidden')) closePopover();
+      return;
+    }
+    if (!popoverRoot.classList.contains('hidden')) { e.preventDefault(); closePopover({ restoreFocus: true }); return; }
     if (isBtwDrawerOpen()) { closeBtwDrawer(); return; }
     if (store.ui.inChatSearchOpen) { closeInChatSearch(); return; }
     if (voiceDictationCtrl.isActive()) { voiceDictationCtrl.cancel(); composerInput.focus(); return; }
@@ -15082,11 +15121,13 @@ async function populateFedStage2Suggest(host, sessQuery, forceRefresh) {
     };
     const lowQ = String(sessQuery || '').trim().toLowerCase().replace(/^[@#]+/, '');
     const sessions = Array.isArray(ent.sessions) ? ent.sessions : [];
-    const filtered = sessions.filter(s => {
-      if (!lowQ) return true;
-      const hay = [s.alias, s.short_code, s.title, s.workspace_name, s.session_key].filter(Boolean).join(' ').toLowerCase();
-      return hay.includes(lowQ);
-    });
+    const filtered = sessions
+      .filter(s => {
+        if (!lowQ) return true;
+        const hay = [s.alias, s.short_code, s.title, s.workspace_name, s.session_key].filter(Boolean).join(' ').toLowerCase();
+        return hay.includes(lowQ);
+      })
+      .sort((a, b) => getAtSuggestStateRank(a.run_state) - getAtSuggestStateRank(b.run_state));
     suggestState.activeIndex = 0;
     suggestState.items = filtered.map(s => {
       const refSeg = s.alias ? s.alias : (s.short_code ? ('#' + s.short_code) : s.session_key);
@@ -15095,6 +15136,7 @@ async function populateFedStage2Suggest(host, sessQuery, forceRefresh) {
       return {
         kind: 'fed_session',
         refLabel,
+        runState: s.run_state || '',
         tier: s.tier || 'read_only',
         unsafeSoft: !!s.unsafe_soft_cli,
         roleBadge: s.role_badge || '',

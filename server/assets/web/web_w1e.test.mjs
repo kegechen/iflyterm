@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { createInitialStore, mergeChatFrame } from './store.js';
+import { createInitialStore, mergeChatFrame, setShowRoleFilterBarPref } from './store.js';
 import { buildQuotedPrompt, formatTimeDividerLabel } from './markdown.js';
 import {
   formatMessageBubbleClock,
@@ -13,6 +13,10 @@ import {
   formatBytesGB,
   formatHostUptime,
   renderHostStatusPopoverHtml,
+  renderSidebarHtml,
+  renderSuggestTrayHtml,
+  renderSuggestStatePillHtml,
+  getAtSuggestStateRank,
   buildMessageNodeSpecs
 } from './components.js';
 
@@ -218,4 +222,126 @@ test('Batch 3 hygiene: zero bare color emojis in index.html, components.js & app
     const src = fs.readFileSync(path.join(__dirname, extraFile), 'utf8');
     assert.ok(!appEmojiRe.test(src), extraFile + ' must not contain bare color emojis');
   }
+});
+
+test('REQ-3e11-536 Item 1: role filter bar defaults hidden, persists pref, clears roleFilter on disable without touching statusFilter', () => {
+  const mem = new Map();
+  const prevLS = globalThis.localStorage;
+  globalThis.localStorage = {
+    getItem: k => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => { mem.set(k, String(v)); },
+    removeItem: k => { mem.delete(k); }
+  };
+  try {
+    const store = createInitialStore();
+    assert.equal(store.prefs.showRoleFilterBar, false, 'role filter bar must default to hidden');
+
+    store.tabs = [
+      { wt_pid: 101, conversation_id: 'c1', has_agy: true, run_state: 'idle', title: '前端', role: { id: 'fe', name: '研发', badge: '前端', color: 'sky' } },
+      { wt_pid: 102, conversation_id: 'c2', has_agy: true, run_state: 'running', title: '设计', role: { id: 'ui', name: '设计', badge: 'UI', color: 'violet' } }
+    ];
+
+    // Even if roleFilter was stale while hidden, renderSidebarHtml must not produce ghost filtering
+    store.roleFilter = 'id:fe';
+    const hiddenHtml = renderSidebarHtml(store);
+    assert.ok(hiddenHtml.includes('前端') && hiddenHtml.includes('设计'), 'hidden role bar must not ghost-filter sidebar');
+
+    // Enable bar -> role filtering works normally and persists '1'
+    setShowRoleFilterBarPref(store, true);
+    assert.equal(mem.get('ifly_show_role_filter_bar'), '1');
+    store.roleFilter = 'id:fe';
+    store.statusFilter = 'idle';
+    const enabledHtml = renderSidebarHtml(store);
+    assert.ok(enabledHtml.includes('前端') && !enabledHtml.includes('设计'), 'enabled role bar filters by selected role');
+
+    // Disable bar -> clears roleFilter immediately, persists '0', preserves statusFilter
+    setShowRoleFilterBarPref(store, false);
+    assert.equal(store.prefs.showRoleFilterBar, false);
+    assert.equal(store.roleFilter, '', 'disabling role filter bar must clear active roleFilter');
+    assert.equal(store.statusFilter, 'idle', 'disabling role filter bar must NOT clear 4-state statusFilter');
+    assert.equal(mem.get('ifly_show_role_filter_bar'), '0');
+
+    // Fresh store hydrates persisted value cleanly
+    mem.set('ifly_show_role_filter_bar', '1');
+    assert.equal(createInitialStore().prefs.showRoleFilterBar, true);
+  } finally {
+    if (prevLS === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = prevLS;
+  }
+});
+
+test('REQ-3e11-536 Item 4: @ mention suggest prioritizes idle Agents and renders unified 5-state pill beside name without role override', () => {
+  // Priority order: idle(0) -> waiting(1) -> running(2) -> needs_review(3) -> error(4)
+  const states = ['error', 'needs_review', 'running', 'waiting', 'idle', ''];
+  const sorted = states.slice().sort((a, b) => getAtSuggestStateRank(a) - getAtSuggestStateRank(b));
+  assert.deepEqual(sorted.slice(0, 2).sort(), ['', 'idle']);
+  assert.deepEqual(sorted.slice(2), ['waiting', 'running', 'needs_review', 'error']);
+
+  // Unified 5-state Chinese labels matching main UI
+  assert.match(renderSuggestStatePillHtml('idle'), /state-idle.*空闲/);
+  assert.match(renderSuggestStatePillHtml('running'), /state-running.*运行中/);
+  assert.match(renderSuggestStatePillHtml('waiting'), /state-waiting.*等待中/);
+  assert.match(renderSuggestStatePillHtml('needs_review'), /state-needs_review.*待处理/);
+  assert.match(renderSuggestStatePillHtml('error'), /state-error.*异常/);
+
+  // Local session row places state pill right after alias (or shortId) and keeps role pill separate on trailing right
+  const trayHtml = renderSuggestTrayHtml({
+    open: true,
+    mode: 'at',
+    atTab: 'session',
+    title: '提及活跃会话',
+    activeIndex: 0,
+    items: [
+      {
+        kind: 'session',
+        alias: '小二',
+        shortId: '#1eb4',
+        title: 'Web 前端开发',
+        role: { id: 'engineer', name: '研发', badge: '研发', color: 'sky' },
+        runState: 'idle',
+        desc: 'D:/src/iflyterm',
+        insert: '@小二 '
+      },
+      {
+        kind: 'session',
+        alias: '',
+        shortId: '#7001',
+        title: 'Android 语音模块',
+        role: null,
+        runState: 'running',
+        desc: 'D:/src/iflyterm',
+        insert: '@#7001 '
+      },
+      {
+        kind: 'fed_session',
+        refLabel: '@mac/architect',
+        runState: 'waiting',
+        tier: 'read_only',
+        roleBadge: '架构师',
+        desc: '架构评审',
+        insert: '@mac/architect '
+      }
+    ]
+  });
+
+  const idxAlias = trayHtml.indexOf('@小二');
+  const idxIdlePill = trayHtml.indexOf('suggest-state-pill state-idle');
+  const idxShort = trayHtml.indexOf('#1eb4');
+  const idxRole = trayHtml.indexOf('suggest-role-pill');
+  assert.ok(idxAlias >= 0 && idxIdlePill > idxAlias && idxShort > idxIdlePill, 'state pill must sit immediately after @alias');
+  assert.ok(idxRole > idxShort, 'role pill must not overwrite state pill and stays on trailing right');
+  assert.ok(trayHtml.includes('空闲') && trayHtml.includes('运行中') && trayHtml.includes('等待中'));
+  assert.ok(!trayHtml.includes('<span class="status-dot '), 'legacy standalone status-dot should be replaced by inline state pill');
+});
+
+test('REQ-3e11-536 Items 2 & 3: chat more menu removes terminal control chips and preserves stop button & Esc single-dismiss', () => {
+  const appSrc = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  const cssSrc = fs.readFileSync(path.join(__dirname, 'styles.css'), 'utf8');
+  assert.ok(!appSrc.includes('终端快捷控制'), 'chat more menu must remove 终端快捷控制');
+  assert.ok(!appSrc.includes('data-ctrl='), 'chat more menu must not render data-ctrl chips');
+  assert.ok(!appSrc.includes('dataset.ctrl'), 'dead popover ctrl handler must be removed');
+  assert.ok(!cssSrc.includes('.popover-chips') && !cssSrc.includes('.popover-chip'), 'dead popover chip CSS must be removed');
+  assert.ok(appSrc.includes("control: 'ctrl_c'"), 'composer red stop button Ctrl+C must remain intact');
+  assert.ok(appSrc.includes('显示顶部角色筛选栏') && appSrc.includes('chkShowRoleFilterBar'), 'settings modal must expose role filter bar toggle');
+  assert.ok(appSrc.includes('refreshOpenAtSuggestIfNeeded'), 'live WS/poll tab updates must refresh open @ suggest tray');
 });

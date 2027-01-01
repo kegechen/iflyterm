@@ -393,6 +393,29 @@ export function runStateBadge(runState, hasAgy = true, isHistory = false) {
   }
 }
 
+export const AT_SUGGEST_STATE_RANK = Object.freeze({
+  idle: 0,
+  waiting: 1,
+  running: 2,
+  needs_review: 3,
+  error: 4
+});
+
+export function getAtSuggestStateRank(runState) {
+  const key = String(runState || 'idle').trim().toLowerCase() || 'idle';
+  return Object.prototype.hasOwnProperty.call(AT_SUGGEST_STATE_RANK, key)
+    ? AT_SUGGEST_STATE_RANK[key]
+    : AT_SUGGEST_STATE_RANK.idle;
+}
+
+export function renderSuggestStatePillHtml(runState) {
+  const b = runStateBadge(runState || 'idle', true, false);
+  return '<span class="suggest-state-pill state-' + b.cls + '">'
+    + '<span class="suggest-state-dot" aria-hidden="true"></span>'
+    + '<span>' + escapeHtml(b.label) + '</span>'
+    + '</span>';
+}
+
 export function renderAttentionBarHtml(store) {
   return renderFourStateAttentionBarHtml(store);
 }
@@ -826,7 +849,8 @@ export function renderSidebarHtml(store) {
     if (t && t.conversation_id) putAlias(t.conversation_id, t.alias);
   }
 
-  let activeRoleFilter = store.roleFilter || '';
+  const roleBarVisible = !(store.prefs && store.prefs.showRoleFilterBar === false);
+  let activeRoleFilter = roleBarVisible ? (store.roleFilter || '') : '';
   if (activeRoleFilter) {
     const hasMatchInAll = sortedTabs.some(t => t.role && roleFilterKey(t.role) === activeRoleFilter)
       || allHistory.some(c => (!store.hiddenHistory || !store.hiddenHistory.has(c.conversation_id)) && c.role && roleFilterKey(c.role) === activeRoleFilter);
@@ -2156,28 +2180,32 @@ export function renderSuggestTrayHtml(suggestState) {
       const tierTag = it.unsafeSoft
         ? '<span class="fed-mini-tag red">软约束</span>'
         : (it.tier === 'controlled_task' ? '<span class="fed-mini-tag amber">受控</span>' : '<span class="fed-mini-tag blue">只读</span>');
+      const statePillHtml = it.runState ? renderSuggestStatePillHtml(it.runState) : '';
       return groupHtml + '<button type="button" class="suggest-item suggest-session-item' + (idx === activeIndex ? ' active' : '') + '" data-sug-idx="' + idx + '">'
         + '<span class="fed-sug-globe" aria-hidden="true">' + FED_SVG_GLOBE + '</span>'
         + '<div class="suggest-session-main">'
         + '<div class="suggest-session-top">'
         + '<span class="fed-sug-handle mono">' + escapeHtml(it.refLabel) + '</span>'
-        + (it.roleBadge ? '<span class="fed-mini-tag muted">' + escapeHtml(it.roleBadge) + '</span>' : '')
+        + statePillHtml
         + tierTag
         + '</div>'
         + (it.desc ? '<div class="suggest-desc">' + escapeHtml(it.desc) + '</div>' : '')
         + '</div>'
+        + (it.roleBadge ? '<span class="fed-mini-tag muted suggest-role-trailing">' + escapeHtml(it.roleBadge) + '</span>' : '')
         + '</button>';
     }
     if (it.kind === 'session') {
       const aliasHtml = it.alias ? renderAliasPillHtml(it.alias, { clickable: false, extraClass: 'suggest-alias-pill' }) : '';
       const shortHtml = it.shortId ? '<span class="suggest-short-code">' + escapeHtml(it.shortId) + '</span>' : '';
       const roleHtml = it.role ? renderRolePillHtml(it.role, { clickable: false, extraClass: 'suggest-role-pill' }) : '';
-      const dotCls = runStateBadge(it.runState || 'idle', true, false).cls;
+      const statePillHtml = renderSuggestStatePillHtml(it.runState || 'idle');
+      const primaryHeadHtml = aliasHtml
+        ? (aliasHtml + statePillHtml + shortHtml)
+        : (shortHtml + statePillHtml);
       return groupHtml + '<button type="button" class="suggest-item suggest-session-item' + (idx === activeIndex ? ' active' : '') + '" data-sug-idx="' + idx + '">'
-        + '<span class="status-dot ' + dotCls + '" aria-hidden="true"></span>'
         + '<div class="suggest-session-main">'
         + '<div class="suggest-session-top">'
-        + aliasHtml + shortHtml
+        + primaryHeadHtml
         + '<span class="suggest-session-title">' + escapeHtml(it.title || it.label || '会话') + '</span>'
         + '</div>'
         + (it.desc ? '<div class="suggest-desc">' + escapeHtml(it.desc) + '</div>' : '')
