@@ -344,4 +344,8 @@ test('REQ-3e11-536 Items 2 & 3: chat more menu removes terminal control chips an
   assert.ok(appSrc.includes("control: 'ctrl_c'"), 'composer red stop button Ctrl+C must remain intact');
   assert.ok(appSrc.includes('显示顶部角色筛选栏') && appSrc.includes('chkShowRoleFilterBar'), 'settings modal must expose role filter bar toggle');
   assert.ok(appSrc.includes('refreshOpenAtSuggestIfNeeded'), 'live WS/poll tab updates must refresh open @ suggest tray');
+  assert.ok(!appSrc.includes('待确认') && !appSrc.includes('出错'), 'tab title prefix must use unified 待处理/异常 labels');
+  const wbSrc = fs.readFileSync(path.join(__dirname, 'workbench.js'), 'utf8');
+  assert.ok(!wbSrc.includes("'待确认'"), 'monitor status map must use 待处理');
+  assert.ok(cssSrc.includes('inset: -10px 0;') && !cssSrc.includes('inset: -10px -4px;'), 'S1-b mobile hit target must not overlap horizontally');
 });

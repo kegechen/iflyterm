@@ -873,9 +873,9 @@ function buildTabTitlePrefix(activeRunState = '') {
     if (t.run_state === 'needs_review') reviewCnt++;
     else if (t.run_state === 'error') errorCnt++;
   }
-  if (reviewCnt > 0 && errorCnt > 0) return '(' + reviewCnt + '待确认·' + errorCnt + '出错) ';
-  if (reviewCnt > 0) return '(' + reviewCnt + '待确认) ';
-  if (errorCnt > 0) return '(' + errorCnt + '出错) ';
+  if (reviewCnt > 0 && errorCnt > 0) return '(' + reviewCnt + '待处理·' + errorCnt + '异常) ';
+  if (reviewCnt > 0) return '(' + reviewCnt + '待处理) ';
+  if (errorCnt > 0) return '(' + errorCnt + '异常) ';
   if (activeRunState === 'running') return '⟳ ';
   return '';
 }
