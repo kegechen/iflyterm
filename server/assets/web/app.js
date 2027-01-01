@@ -16286,7 +16286,9 @@ function buildRoundtableStreamSig(rt, isDark) {
     ? ('S:' + (Array.isArray(sum.consensus) ? sum.consensus.length : 0)
       + ':' + (Array.isArray(sum.dissents) ? sum.dissents.length : 0)
       + ':' + (Array.isArray(sum.divergences) ? sum.divergences.length : 0)
-      + ':' + (Array.isArray(sum.decisions_needed) ? sum.decisions_needed.length : 0))
+      + ':' + (Array.isArray(sum.decisions_needed)
+        ? sum.decisions_needed.length
+        : (Array.isArray(sum.decisions_for_user) ? sum.decisions_for_user.length : 0)))
     : 'N';
   return 'rt2|' + rt.roundtable_id
     + '|' + String(rt.status || '')
@@ -16832,6 +16834,10 @@ async function handleRoundtableAction(act, triggerEl = null) {
     return;
   }
   if (act === 'converge') {
+    if (remoteWebState.active) {
+      showToast('公网临时网页会话不支持触发总结收敛，请在桌面端或手机 App 操作');
+      return;
+    }
     rtActionInFlight = true;
     try {
       const resp = await convergeRoundtable(id);
@@ -16852,47 +16858,50 @@ async function handleRoundtableAction(act, triggerEl = null) {
     return;
   }
   if (act === 'stop') {
-    const isRemoteWebStop = Boolean(remoteWebState.active);
-    const hasLocalThinking = !isRemoteWebStop && Array.isArray(rt.seats) && rt.seats.some(s => s && s.state === 'thinking' && !s.host_handle);
-    let sendCtrlC = false;
-    if (hasLocalThinking) {
-      const choice = await new Promise(resolve => {
-        openModal({
-          title: '停止圆桌讨论',
-          subtitle: '立即停止本场圆桌并清理待发排队消息',
-          returnFocusEl: triggerEl || null,
-          bodyHtml: '<div class="field-group">'
-            + '<label class="rt-stop-ctrlc-opt"><input type="checkbox" id="chkRtStopCtrlC"><span>同时向仍在思考的本机席位发送 Ctrl+C 中断</span></label>'
-            + '</div>',
-          footHtml: '<button type="button" class="btn-secondary" id="btnCancelRtStop">取消</button>'
-            + '<button type="button" class="btn-danger" id="btnConfirmRtStop">立即停止</button>',
-          onMount() {
-            let settled = false;
-            const finish = val => {
-              if (settled) return;
-              settled = true;
-              resolve(val);
-            };
-            const prevClose = modalRoot._shareClose;
-            modalRoot._shareClose = () => {
-              if (typeof prevClose === 'function') prevClose();
-              finish(null);
-            };
-            const cancelBtn = $('btnCancelRtStop');
-            const okBtn = $('btnConfirmRtStop');
-            if (cancelBtn) cancelBtn.onclick = () => { finish(null); closeModal(); };
-            if (okBtn) okBtn.onclick = () => {
-              const chk = $('chkRtStopCtrlC');
-              const withCtrlC = Boolean(chk && chk.checked);
-              finish({ sendCtrlC: withCtrlC });
-              closeModal();
-            };
-          }
-        });
-      });
-      if (!choice) return;
-      sendCtrlC = Boolean(choice.sendCtrlC);
+    if (remoteWebState.active) {
+      showToast('公网临时网页会话不支持停止圆桌讨论，请在桌面端或手机 App 操作');
+      return;
     }
+    const hasLocalThinking = Array.isArray(rt.seats) && rt.seats.some(s => s && s.state === 'thinking' && !s.host_handle);
+    const stopBodyHtml = hasLocalThinking
+      ? '<div class="field-group">'
+        + '<label class="rt-stop-ctrlc-opt"><input type="checkbox" id="chkRtStopCtrlC"><span>同时向仍在思考的本机席位发送 Ctrl+C 中断</span></label>'
+        + '</div>'
+      : '<div class="field-group"><div class="field-hint">停止后将立即中止本场圆桌讨论并清理全部待发排队消息。</div></div>';
+    const choice = await new Promise(resolve => {
+      openModal({
+        title: '停止圆桌讨论',
+        subtitle: '立即停止本场圆桌并清理待发排队消息',
+        returnFocusEl: triggerEl || null,
+        bodyHtml: stopBodyHtml,
+        footHtml: '<button type="button" class="btn-secondary" id="btnCancelRtStop">取消</button>'
+          + '<button type="button" class="btn-danger" id="btnConfirmRtStop">立即停止</button>',
+        onMount() {
+          let settled = false;
+          const finish = val => {
+            if (settled) return;
+            settled = true;
+            resolve(val);
+          };
+          const prevClose = modalRoot._shareClose;
+          modalRoot._shareClose = () => {
+            if (typeof prevClose === 'function') prevClose();
+            finish(null);
+          };
+          const cancelBtn = $('btnCancelRtStop');
+          const okBtn = $('btnConfirmRtStop');
+          if (cancelBtn) cancelBtn.onclick = () => { finish(null); closeModal(); };
+          if (okBtn) okBtn.onclick = () => {
+            const chk = $('chkRtStopCtrlC');
+            const withCtrlC = Boolean(hasLocalThinking && chk && chk.checked);
+            finish({ sendCtrlC: withCtrlC });
+            closeModal();
+          };
+        }
+      });
+    });
+    if (!choice) return;
+    const sendCtrlC = Boolean(choice.sendCtrlC);
     rtActionInFlight = true;
     try {
       const resp = await stopRoundtable(id, { sendCtrlC });

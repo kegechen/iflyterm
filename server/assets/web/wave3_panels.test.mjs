@@ -618,3 +618,83 @@ test('REQ-3e11-582 REWORK guards: IME-safe in-place dock patching, monotonic act
   assert.equal(appSrc.includes('待确认'), false, 'app.js must NEVER contain 待确认');
   assert.equal(appSrc.includes('出错'), false, 'app.js must NEVER contain 出错');
 });
+
+test('REQ-3e11-585 UI audit P1-1..P1-4 & P2 regressions: zero 扇出, busy canNext guard, remote web ctrl gating, 44px avatar hit target, universal stop modal', () => {
+  const wave3Src = fs.readFileSync(path.join(__dirname, 'wave3_panels.js'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  const cssSrc = fs.readFileSync(path.join(__dirname, 'styles.css'), 'utf8');
+
+  // P1-1: Zero internal jargon 「扇出」 in Web UI source & remote guard text
+  assert.equal(wave3Src.includes('扇出'), false, 'wave3_panels.js must not contain internal jargon 扇出');
+  assert.equal(appSrc.includes('扇出'), false, 'app.js must not contain internal jargon 扇出');
+  assert.equal(cssSrc.includes('扇出'), false, 'styles.css must not contain internal jargon 扇出');
+  const remoteGuard = getRoundtableInterjectGuard({ roundtable_id: 'rt_r1', status: 'DONE', seats: [{ state: 'replied' }] }, { isRemoteWeb: true });
+  assert.match(remoteGuard.placeholder, /并发派发/);
+  assert.match(remoteGuard.reason, /并发派发/);
+
+  // P1-2: RUNNING with busy seats (thinking/queued) hides 再聊一轮 to prevent 409; settled round shows it
+  const runningBusyRt = {
+    roundtable_id: 'rt_busy',
+    status: 'RUNNING',
+    current_round: 1,
+    max_rounds: 2,
+    seats: [
+      { seat_id: 's1', alias: '架构师', state: 'replied' },
+      { seat_id: 's2', alias: '安全官', state: 'thinking' }
+    ]
+  };
+  const busyCtrlHtml = renderRoundtableDockCtrlHtml(runningBusyRt, { isRemoteWeb: false });
+  assert.ok(!busyCtrlHtml.includes('data-rt-act="next"'), 'canNext must be hidden while seats are thinking/queued');
+  assert.match(busyCtrlHtml, /data-rt-act="converge"/);
+  assert.match(busyCtrlHtml, /data-rt-act="stop"/);
+
+  const runningSettledRt = {
+    ...runningBusyRt,
+    seats: [
+      { seat_id: 's1', alias: '架构师', state: 'replied' },
+      { seat_id: 's2', alias: '安全官', state: 'replied' }
+    ]
+  };
+  const settledCtrlHtml = renderRoundtableDockCtrlHtml(runningSettledRt, { isRemoteWeb: false });
+  assert.match(settledCtrlHtml, /data-rt-act="next"/, 'canNext must show once all seats settled and curRound < maxRounds');
+
+  // P1-4: Remote Web hides canConverge & canStop & canNext write controls
+  const remoteCtrlHtml = renderRoundtableDockCtrlHtml(runningSettledRt, { isRemoteWeb: true });
+  assert.ok(!remoteCtrlHtml.includes('data-rt-act="converge"'), 'remote web must hide converge button');
+  assert.ok(!remoteCtrlHtml.includes('data-rt-act="stop"'), 'remote web must hide stop button');
+  assert.ok(!remoteCtrlHtml.includes('data-rt-act="next"'), 'remote web must hide next button');
+
+  // P1-3: Mobile 767px expands clickable bubble avatar button.rt-avatar.md hit target to 44x44px via ::after inset:-6px
+  assert.match(cssSrc, /@media \(max-width: 767px\)\s*\{[\s\S]*?button\.rt-avatar\.md\s*\{[\s\S]*?position:\s*relative;[\s\S]*?button\.rt-avatar\.md::after\s*\{[\s\S]*?inset:\s*-6px;/);
+
+  // P1-4 (app.js): stop action always opens confirmation modal (not gated behind if (hasLocalThinking))
+  const stopIdx = appSrc.indexOf("if (act === 'stop')");
+  assert.ok(stopIdx > 0);
+  const stopBlock = appSrc.slice(stopIdx, stopIdx + 2200);
+  assert.ok(!/if\s*\(\s*hasLocalThinking\s*\)\s*\{\s*const choice = await new Promise/.test(stopBlock), 'stop modal must not be gated behind if (hasLocalThinking)');
+  assert.match(stopBlock, /openModal\(\{\s*title:\s*'停止圆桌讨论'/);
+  assert.match(stopBlock, /const withCtrlC = Boolean\(hasLocalThinking && chk && chk\.checked\);/);
+
+  // P2-1..P2-4 checks: skipped chip dashed high-contrast (no opacity: 0.55), decisions_for_user fallback, R{n} round badge
+  assert.ok(!/\.rt-seat-chip\.state-skipped\s*\{\s*opacity:\s*0\.55/.test(cssSrc), 'skipped chip must not use low-contrast opacity: 0.55');
+  assert.match(cssSrc, /\.rt-seat-chip\.state-skipped\s*\{[\s\S]*?border-style:\s*dashed;/);
+  const aliasCardHtml = renderRoundtableSummaryCardHtml({
+    roundtable_id: 'rt_alias',
+    status: 'DONE',
+    current_round: 2,
+    seats: [{ seat_id: 's1', alias: '架构师', state: 'replied' }],
+    summary_card: {
+      consensus: ['统一结论'],
+      decisions_for_user: ['兼容别名决策项']
+    }
+  });
+  assert.match(aliasCardHtml, /兼容别名决策项/);
+  const rBadgeMsgHtml = renderRoundtableMessagesHtml({
+    roundtable_id: 'rt_rb',
+    status: 'RUNNING',
+    current_round: 2,
+    seats: [{ seat_id: 's1', alias: '架构师', color_slot: 'indigo', state: 'replied' }],
+    messages: [{ msg_id: 'm1', round: 2, seat_id: 's1', alias: '架构师', color_slot: 'indigo', kind: 'rebuttal', content: '测试轮次徽标' }]
+  });
+  assert.match(rBadgeMsgHtml, /<span class="rt-voice-round tabular">R2<\/span>/);
+});

@@ -1084,9 +1084,9 @@ export function getRoundtableInterjectGuard(rt, { isRemoteWeb = false } = {}) {
       mode: 'remote_note',
       modeLabel: '公网备注',
       sendLabel: '记录备注',
-      placeholder: '公网网页仅支持记录备注（不触发续轮扇出）…',
+      placeholder: '公网网页仅支持记录备注（不触发续轮并发派发）…',
       limitReached: false,
-      reason: '公网临时网页仅允许记录备注，不触发新一轮并发扇出',
+      reason: '公网临时网页仅允许记录备注，不触发新一轮并发派发',
       isBusySeats,
       allSettled
     };
@@ -1227,14 +1227,14 @@ export function renderRoundtableDockCtrlHtml(rt, { nowMs = Date.now(), isRemoteW
     statusText = '第 ' + curRound + '/' + maxRounds + ' 轮';
   }
 
-  const canConverge = hasReplied && status !== 'CONVERGING' && status !== 'DONE';
-  const canNext = !isRemoteWeb && !guard.limitReached && status !== 'CONVERGING' && (
+  const canConverge = !isRemoteWeb && hasReplied && status !== 'CONVERGING' && status !== 'DONE';
+  const canNext = !isRemoteWeb && !guard.limitReached && !guard.isBusySeats && status !== 'CONVERGING' && (
     (status === 'RUNNING' && curRound < maxRounds)
     || (status === 'DONE' && curRound < ROUNDTABLE_HARD_MAX_ROUNDS)
     || (status === 'STOPPED' && hasReplied && curRound < ROUNDTABLE_HARD_MAX_ROUNDS)
     || (status === 'TIMED_OUT' && hasReplied && curRound < ROUNDTABLE_HARD_MAX_ROUNDS)
   );
-  const canStop = status === 'RUNNING';
+  const canStop = !isRemoteWeb && status === 'RUNNING';
 
   return '<div class="rt-ctrl-status">'
     + '<span class="rt-speaking-dot state-' + escapeHtml(dotCls) + '" aria-hidden="true"></span>'
@@ -1470,13 +1470,24 @@ export function deriveRoundtableMessageMeta(msg, rt) {
   };
 }
 
+function getRoundtableSummaryDecisions(card) {
+  if (!card || typeof card !== 'object') return [];
+  if (Array.isArray(card.decisions_needed) && card.decisions_needed.length > 0) {
+    return card.decisions_needed.filter(Boolean);
+  }
+  if (Array.isArray(card.decisions_for_user) && card.decisions_for_user.length > 0) {
+    return card.decisions_for_user.filter(Boolean);
+  }
+  return [];
+}
+
 export function renderRoundtableSummaryCardHtml(rt, { isRemoteWeb = false } = {}) {
   if (!rt || !rt.summary_card || typeof rt.summary_card !== 'object') return '';
   const card = rt.summary_card;
   const consensus = Array.isArray(card.consensus) ? card.consensus.filter(Boolean) : [];
   const divergences = Array.isArray(card.divergences) ? card.divergences.filter(Boolean) : [];
   const dissents = Array.isArray(card.dissents) ? card.dissents.filter(Boolean) : [];
-  const decisions = Array.isArray(card.decisions_needed) ? card.decisions_needed.filter(Boolean) : [];
+  const decisions = getRoundtableSummaryDecisions(card);
   const nextAct = String(card.recommended_next_action || '').trim();
   const genBy = String(card.generated_by || '').trim();
   const fallbackTag = genBy === 'rule_fallback'
@@ -1649,7 +1660,7 @@ export function buildRoundtableSummaryMarkdown(rt) {
     }
     lines.push('');
   }
-  const decisions = Array.isArray(card.decisions_needed) ? card.decisions_needed.filter(Boolean) : [];
+  const decisions = getRoundtableSummaryDecisions(card);
   const nextAct = String(card.recommended_next_action || '').trim();
   if (decisions.length > 0 || nextAct) {
     lines.push('## 3. 待你决策');
@@ -1669,7 +1680,7 @@ export function buildRoundtableDivergencePrompt(rt) {
   for (const div of (Array.isArray(card.divergences) ? card.divergences : [])) {
     if (div && div.point && !points.includes(div.point)) points.push(String(div.point).trim());
   }
-  for (const dec of (Array.isArray(card.decisions_needed) ? card.decisions_needed : [])) {
+  for (const dec of getRoundtableSummaryDecisions(card)) {
     if (dec && !points.includes(dec)) points.push(String(dec).trim());
   }
   if (points.length === 0) {
@@ -1818,6 +1829,7 @@ export function renderRoundtableMessagesHtml(rt, {
       + '<div class="rt-chat-col">'
       + '<div class="rt-chat-head">'
       + '<span class="rt-chat-name">' + escapeHtml(speaker) + '</span>'
+      + '<span class="rt-voice-round tabular">R' + msgRound + '</span>'
       + providerChip
       + roleChip
       + badgesHtml
