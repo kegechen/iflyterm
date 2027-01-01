@@ -2071,7 +2071,7 @@ export function renderQueueTrayHtml(store) {
   const q = store.active.queuedPrompts || [];
   if (q.length === 0) return '';
   const collapsed = store.ui.queueCollapsed;
-  let html = '<div class="queue-head">'
+  let html = '<div class="queue-head" data-qtray-act="toggle" title="' + (collapsed ? '点击展开待发送队列' : '点击收起待发送队列') + '">'
     + '<span>待发送队列 (' + q.length + ' · 电脑托管 · 离线可续发)</span>'
     + '<div class="queue-head-btns">'
     + '<button type="button" class="mini-btn" data-qtray-act="clear">清空</button>'

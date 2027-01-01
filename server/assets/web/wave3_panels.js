@@ -699,11 +699,19 @@ export function renderDoctorModalBodyHtml({
 
 export const ROUNDTABLE_MIN_SEATS = 2;
 export const ROUNDTABLE_MAX_SEATS = 5;
+export const ROUNDTABLE_REMOTE_WEB_MAX_SEATS = 2;
 export const ROUNDTABLE_MIN_ROUNDS = 1;
 export const ROUNDTABLE_MAX_ROUNDS = 3;
+export const ROUNDTABLE_REMOTE_WEB_MAX_ROUNDS = 1;
 export const ROUNDTABLE_DEFAULT_ROUNDS = 2;
 
-export function validateRoundtableDraft({ topic = '', selectors = [], maxRounds = ROUNDTABLE_DEFAULT_ROUNDS, mode = 'review' } = {}) {
+export function validateRoundtableDraft({
+  topic = '',
+  selectors = [],
+  maxRounds = ROUNDTABLE_DEFAULT_ROUNDS,
+  mode = 'review',
+  isRemoteWeb = false
+} = {}) {
   const cleanTopic = String(topic || '').trim();
   const dedup = [];
   const seen = new Set();
@@ -717,15 +725,27 @@ export function validateRoundtableDraft({ topic = '', selectors = [], maxRounds 
   }
   const rounds = Math.trunc(Number(maxRounds));
   const cleanMode = mode === 'brainstorm' ? 'brainstorm' : 'review';
+  const maxSeatsAllowed = isRemoteWeb ? ROUNDTABLE_REMOTE_WEB_MAX_SEATS : ROUNDTABLE_MAX_SEATS;
+  const maxRoundsAllowed = isRemoteWeb ? ROUNDTABLE_REMOTE_WEB_MAX_ROUNDS : ROUNDTABLE_MAX_ROUNDS;
   if (!cleanTopic) return { ok: false, error: '请输入圆桌讨论议题' };
   if (dedup.length < ROUNDTABLE_MIN_SEATS) {
     return { ok: false, error: '请至少选择 ' + ROUNDTABLE_MIN_SEATS + ' 位活跃协作者参与圆桌' };
   }
-  if (dedup.length > ROUNDTABLE_MAX_SEATS) {
-    return { ok: false, error: '单场圆桌最多允许 ' + ROUNDTABLE_MAX_SEATS + ' 个席位' };
+  if (dedup.length > maxSeatsAllowed) {
+    return {
+      ok: false,
+      error: isRemoteWeb
+        ? ('公网网页会话最多允许 ' + maxSeatsAllowed + ' 个圆桌席位')
+        : ('单场圆桌最多允许 ' + maxSeatsAllowed + ' 个席位')
+    };
   }
-  if (!Number.isFinite(rounds) || rounds < ROUNDTABLE_MIN_ROUNDS || rounds > ROUNDTABLE_MAX_ROUNDS) {
-    return { ok: false, error: '最大轮次须在 ' + ROUNDTABLE_MIN_ROUNDS + '~' + ROUNDTABLE_MAX_ROUNDS + ' 轮之间' };
+  if (!Number.isFinite(rounds) || rounds < ROUNDTABLE_MIN_ROUNDS || rounds > maxRoundsAllowed) {
+    return {
+      ok: false,
+      error: isRemoteWeb
+        ? ('公网网页会话最多允许 ' + maxRoundsAllowed + ' 轮圆桌讨论')
+        : ('最大轮次须在 ' + ROUNDTABLE_MIN_ROUNDS + '~' + maxRoundsAllowed + ' 轮之间')
+    };
   }
   return {
     ok: true,
@@ -1223,16 +1243,35 @@ export function mapFedApprovalDecideError(err) {
   const status = Number((err && err.status) || 0);
   const data = (err && err.data) || {};
   const code = String(data.code || data.error_code || (err && err.code) || '').trim();
+  if (code === 'ui_nonce_expired') {
+    return {
+      isLoopbackBlocked: false,
+      needsReload: true,
+      message: '当前页面安全凭证已过期，请刷新页面后重试。'
+    };
+  }
   if (status === 403 && (code === 'forbidden_loopback_token' || !code)) {
     return {
       isLoopbackBlocked: true,
       message: '安全策略禁止普通本地令牌自审批，请在手机 App 或已提权桌面会话中批复。'
     };
   }
-  if (status === 409 || code === 'hash_mismatch') {
+  if (code === 'action_hash_mismatch' || code === 'hash_mismatch') {
     return {
       isLoopbackBlocked: false,
       message: '审批指纹与待执行命令不一致，已拒绝签发票据。'
+    };
+  }
+  if (code === 'turn_inactive') {
+    return {
+      isLoopbackBlocked: false,
+      message: '该跨机受控回合已结束或已被接管，审批单已失效。'
+    };
+  }
+  if (status === 409) {
+    return {
+      isLoopbackBlocked: false,
+      message: String(data.message || data.error || '审批状态已发生变化，请刷新后确认。')
     };
   }
   if (status === 404 || code === 'expired' || code === 'not_found') {
@@ -1251,7 +1290,8 @@ export function renderFedApprovalsHtml(approvals = [], {
   decidingIds = null,
   feedbackById = null,
   expandedCmdIds = null,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  isRemoteWeb = false
 } = {}) {
   const list = Array.isArray(approvals) ? approvals : [];
   const deciding = decidingIds instanceof Set ? decidingIds : new Set();
@@ -1305,6 +1345,11 @@ export function renderFedApprovalsHtml(approvals = [], {
       footHtml = '<div class="fed-ap-status denied" role="status">'
         + W3_SVG_DOCTOR_FAIL
         + '<span>' + escapeHtml(fb.message || '已拒绝本次跨机命令执行') + '</span>'
+        + '</div>';
+    } else if (isRemoteWeb) {
+      footHtml = '<div class="fed-ap-hint info" role="note">'
+        + W3_SVG_DOCTOR_SHIELD
+        + '<span>公网网页仅支持只读查看，请在手机 App 或本机桌面端批复。</span>'
         + '</div>';
     } else {
       const hintHtml = (fb && fb.message)

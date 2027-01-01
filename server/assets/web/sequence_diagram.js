@@ -2213,7 +2213,8 @@ export function renderSequenceCardHtml(source, options = {}) {
     `<div class="md-seq-card${isCollapsed ? ' is-collapsed' : ''}" data-seq-state="ready" ` +
     `data-seq-view="diagram" data-seq-width="${layout.width}" data-seq-height="${layout.height}" ` +
     `data-seq-participants="${pCount}" data-seq-steps="${sCount}" data-mermaid-src="${escapedSrc}">` +
-    `<div class="md-seq-header">` +
+    `<div class="md-seq-header${isCollapsed ? ' is-collapsible' : ''}"` +
+    (isCollapsed ? ` data-seq-collapsible="true" title="点击标题空白处展开/收起完整时序图"` : '') + `>` +
       `<div class="md-seq-title">${SEQ_ICON_SVG}<strong>时序图</strong>` +
         `<span class="md-seq-meta-full"> · ${pCount} 参与者 · ${sCount} 步</span>` +
         `<span class="md-seq-meta-compact"> · ${pCount}×${sCount}</span>` +
@@ -2302,6 +2303,19 @@ export function bindSequenceCardInteractions(cardEl, callbacks = {}) {
     };
     expandBtn.addEventListener('click', onExpand);
     cleanups.push(() => expandBtn.removeEventListener('click', onExpand));
+
+    const headerEl = cardEl.querySelector('.md-seq-header[data-seq-collapsible="true"]');
+    if (headerEl) {
+      const onHeaderToggle = e => {
+        if (e && e.target && typeof e.target.closest === 'function' && e.target.closest('.md-seq-actions, button, a, input')) {
+          return;
+        }
+        if (cardEl.getAttribute('data-seq-view') === 'source') return;
+        onExpand();
+      };
+      headerEl.addEventListener('click', onHeaderToggle);
+      cleanups.push(() => headerEl.removeEventListener('click', onHeaderToggle));
+    }
   }
 
   const copyBtn = cardEl.querySelector('.md-seq-copy-btn');

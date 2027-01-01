@@ -95,9 +95,18 @@ test('session normalization supports temp, trust, trusted, and session_cookie_on
 test('§4.4 restricted route classification and 503 vs 401 vs local-mode zero-intrusion', () => {
   // Blocked high-sensitivity endpoints
   assert.equal(isRemoteWebRestrictedRoute('/api/astudio/launch', 'POST'), true);
+  assert.equal(isRemoteWebRestrictedRoute('/api/astudio/auth/bearer', 'POST'), true);
+  assert.equal(isRemoteWebRestrictedRoute('/api/astudio/select-device', 'POST'), true);
+  assert.equal(isRemoteWebRestrictedRoute('/api/astudio/logout', 'POST'), true);
+  assert.equal(isRemoteWebRestrictedRoute('/api/agy/auto-retry/config', 'GET'), true);
+  assert.equal(isRemoteWebRestrictedRoute('/api/agy/auto-retry/config', 'POST'), true);
+  assert.equal(isRemoteWebRestrictedRoute('/api/fs/complete', 'GET'), true);
   assert.equal(isRemoteWebRestrictedRoute('/api/server/upgrade', 'POST'), true);
   assert.equal(isRemoteWebRestrictedRoute('/api/sessions/open-terminal', 'POST'), true);
   assert.equal(isRemoteWebRestrictedRoute('/api/voice/config/save', 'POST'), true);
+  assert.equal(isRemoteWebRestrictedRoute('/api/voice/habits', 'GET'), true);
+  assert.equal(isRemoteWebRestrictedRoute('/api/voice/profile', 'GET'), true);
+  assert.equal(isRemoteWebRestrictedRoute('/api/voice/agent-profiles', 'GET'), true);
   assert.equal(isRemoteWebRestrictedRoute('/api/voice/import-agent', 'POST'), true);
   assert.equal(isRemoteWebRestrictedRoute('/api/voice/memory/export', 'GET'), true);
   assert.equal(isRemoteWebRestrictedRoute('/api/diag/voice-perf/1', 'GET'), true);
@@ -186,4 +195,39 @@ test('P0-1 idle auto-logout guard and P1-2 multi-tab logout fallback', () => {
   assert.equal(isRemoteLogoutAlreadyEndedError(403, 'other_reason'), false);
   assert.equal(isRemoteLogoutAlreadyEndedError(500, ''), false);
   assert.equal(isRemoteLogoutAlreadyEndedError(503, 'pc_offline'), false);
+});
+
+test('P1-T4 & P2-X1: api.js 503 voice exemption does not swallow pc_offline and AbortHelper times out cleanly', async () => {
+  const { isVoiceService503Exempt, createRequestAbortHelper, DEFAULT_REQUEST_TIMEOUT_MS } = await import('./api.js');
+  assert.ok(DEFAULT_REQUEST_TIMEOUT_MS >= 10_000);
+
+  // Genuine voice service 503 codes stay exempt
+  assert.equal(isVoiceService503Exempt('/api/voice/polish', 503, { code: 'voice_llm_unavailable' }), true);
+  assert.equal(isVoiceService503Exempt('/api/voice/stt', 503, { code: 'voice_stt_unavailable' }), true);
+  assert.equal(isVoiceService503Exempt('/api/voice/stt', 503, { code: 'stt_unavailable' }), true);
+  assert.equal(isVoiceService503Exempt('/api/voice/stt', 503, { code: 'stt_disabled' }), true);
+  assert.equal(isVoiceService503Exempt('/api/voice/polish', 503, { code: 'request_canceled' }), true);
+  assert.equal(isVoiceService503Exempt('/api/agy/chat', 503, { code: 'request_canceled' }), false);
+
+  // Gateway offline 503 codes MUST NOT be swallowed on /api/voice/*
+  assert.equal(isVoiceService503Exempt('/api/voice/polish', 503, { code: 'pc_offline' }), false);
+  assert.equal(isVoiceService503Exempt('/api/voice/stt', 503, { code: 'tunnel_unavailable' }), false);
+  assert.equal(isVoiceService503Exempt('/api/voice/polish', 503, { code: 'pc_unreachable' }), false);
+  assert.equal(isVoiceService503Exempt('/api/voice/polish', 502, { code: 'voice_llm_unavailable' }), false);
+
+  // AbortHelper fires timeout cleanly and marks isTimedOut() === true
+  const h = createRequestAbortHelper(undefined, 35);
+  assert.equal(h.signal.aborted, false);
+  await new Promise(r => setTimeout(r, 70));
+  assert.equal(h.signal.aborted, true);
+  assert.equal(h.isTimedOut(), true);
+  h.cleanup();
+
+  // External AbortController abort propagates without marking isTimedOut()
+  const ext = new AbortController();
+  const h2 = createRequestAbortHelper(ext.signal, 5000);
+  ext.abort();
+  assert.equal(h2.signal.aborted, true);
+  assert.equal(h2.isTimedOut(), false);
+  h2.cleanup();
 });

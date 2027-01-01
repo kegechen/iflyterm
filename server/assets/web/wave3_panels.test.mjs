@@ -159,6 +159,13 @@ test('W3-C: Roundtable draft validation enforces 2..5 seats, 1..3 rounds, mentio
   assert.deepEqual(okDraft.payload.selectors, ['@架构师', '@安全官']);
   assert.equal(okDraft.payload.max_rounds, 2);
 
+  // P0-X1: Remote Web enforces <=2 seats and <=1 round for both temp & trust sessions
+  assert.equal(validateRoundtableDraft({ topic: '评审', selectors: ['@A', '@B', '@C'], maxRounds: 1, isRemoteWeb: true }).ok, false);
+  assert.equal(validateRoundtableDraft({ topic: '评审', selectors: ['@A', '@B'], maxRounds: 2, isRemoteWeb: true }).ok, false);
+  const okRemoteDraft = validateRoundtableDraft({ topic: '评审', selectors: ['@A', '@B'], maxRounds: 1, isRemoteWeb: true });
+  assert.equal(okRemoteDraft.ok, true);
+  assert.equal(okRemoteDraft.payload.max_rounds, 1);
+
   const mockStore = {
     tabs: [
       { wt_pid: 101, has_agy: true, conversation_id: '7693abcd-0000', alias: '架构师', role: { badge: '架构师', color: 'indigo' } },
@@ -275,6 +282,16 @@ test('W3-D: Tool 3-segment summary, error-first sorting, Thinking peek, Table CS
   assert.equal(lbErr.isLoopbackBlocked, true);
   assert.match(lbErr.message, /手机 App/);
 
+  // P1-X2: action_hash_mismatch vs turn_inactive vs ui_nonce_expired distinct error mapping
+  const hashErr = mapFedApprovalDecideError({ status: 409, data: { code: 'action_hash_mismatch' } });
+  assert.match(hashErr.message, /审批指纹/);
+  const turnErr = mapFedApprovalDecideError({ status: 409, data: { code: 'turn_inactive' } });
+  assert.match(turnErr.message, /受控回合已结束/);
+  assert.ok(!turnErr.message.includes('审批指纹'), 'turn_inactive must not be mislabeled as hash mismatch');
+  const nonceErr = mapFedApprovalDecideError({ status: 403, data: { code: 'ui_nonce_expired' } });
+  assert.equal(nonceErr.needsReload, true);
+  assert.match(nonceErr.message, /刷新页面/);
+
   const fbMap = new Map([['fa_12345678', { kind: 'error', isLoopbackBlocked: true, message: lbErr.message }]]);
   const apHtml = renderFedApprovalsHtml([
     {
@@ -290,6 +307,21 @@ test('W3-D: Tool 3-segment summary, error-first sorting, Thinking peek, Table CS
   assert.match(apHtml, /#abcdef12/);
   assert.match(apHtml, /批准此单次执行/);
   assert.match(apHtml, /安全策略禁止普通本地令牌自审批/);
+
+  // P0-X2: Remote Web renders approval cards as read-only without clickable approve/deny buttons
+  const remoteApHtml = renderFedApprovalsHtml([
+    {
+      approval_id: 'fa_remote01',
+      from_host_handle: 'linux-ci',
+      req_id: 'REQ-100',
+      action_hash: 'abcdef1234567890',
+      command_preview: 'git status',
+      expires_at_ms: Date.now() + 120000
+    }
+  ], { isRemoteWeb: true });
+  assert.ok(!remoteApHtml.includes('data-fed-ap-act="approve"'), 'remote web must hide approve button');
+  assert.ok(!remoteApHtml.includes('data-fed-ap-act="deny"'), 'remote web must hide deny button');
+  assert.match(remoteApHtml, /公网网页仅支持只读查看/);
 
   // P1-10: Approved 120s one-time ticket banner persists even after server removes pending approval ID
   const retainedFb = new Map([['fa_ok99', {

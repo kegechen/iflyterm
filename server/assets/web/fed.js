@@ -512,7 +512,7 @@ export function buildFedErrorRecoveryCard(err, retryContext = null) {
   };
 }
 
-export function renderFedInlineSlotHtml(store) {
+export function renderFedInlineSlotHtml(store, { isRemoteWeb = false } = {}) {
   const fed = store && store.fed;
   if (!fed) return '';
   let html = '';
@@ -522,7 +522,8 @@ export function renderFedInlineSlotHtml(store) {
     html += renderFedApprovalsHtml(fed.approvals, {
       decidingIds: fed.approvalDecidingIds,
       feedbackById: fed.approvalFeedbackById,
-      expandedCmdIds: fed.approvalExpandedCmdIds
+      expandedCmdIds: fed.approvalExpandedCmdIds,
+      isRemoteWeb: Boolean(isRemoteWeb)
     });
   }
 
@@ -612,8 +613,12 @@ function renderFedJobCardHtml(job) {
       + '</div>'
     : '';
 
+  const rowToggleAttrs = job.resultBody
+    ? ' data-fed-job-act="toggle-result" data-req-id="' + escapeHtml(job.reqId) + '" title="点击标题栏空白处展开/收起脱敏结果"'
+    : '';
+
   return '<div class="fed-job-card" data-req-id="' + escapeHtml(job.reqId) + '">'
-    + '<div class="fed-job-row">'
+    + '<div class="fed-job-row' + (job.resultBody ? ' is-toggleable' : '') + '"' + rowToggleAttrs + '>'
     + '<span class="fed-job-left">'
     + '<span class="fed-mini-tag ' + badgeCls + '">' + escapeHtml(badgeText) + '</span>'
     + '<span class="fed-job-target">' + escapeHtml(target) + '</span>'

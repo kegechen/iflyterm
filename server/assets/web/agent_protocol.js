@@ -606,8 +606,8 @@ export function renderAgentProtocolCardHtml(parsed, options = {}) {
       `<div class="peer-proto-body"${expanded ? '' : ' hidden'}>` +
         `<div class="peer-proto-content">${blocksHtml}</div>` +
         footnotesHtml +
-        `<div class="peer-proto-footer">` +
-          `<span class="peer-proto-footer-hint">点击头部可收起</span>` +
+        `<div class="peer-proto-footer" title="点击空白处可收起">` +
+          `<span class="peer-proto-footer-hint">点击空白处可收起</span>` +
           `<div class="peer-proto-footer-actions">` +
             `<button type="button" class="mini-btn peer-proto-copy-raw">复制原文</button>` +
             `<button type="button" class="mini-btn peer-proto-collapse-btn">收起 ▴\uFE0E</button>` +
@@ -624,6 +624,7 @@ export function bindAgentProtocolCard(cardEl, rawText, callbacks = {}) {
   const headerBtn = cardEl.querySelector('.peer-proto-header');
   const bodyEl = cardEl.querySelector('.peer-proto-body');
   const chevronEl = cardEl.querySelector('.peer-proto-chevron');
+  const footerEl = cardEl.querySelector('.peer-proto-footer');
   const collapseBtn = cardEl.querySelector('.peer-proto-collapse-btn');
   const copyRawBtn = cardEl.querySelector('.peer-proto-copy-raw');
 
@@ -640,8 +641,21 @@ export function bindAgentProtocolCard(cardEl, rawText, callbacks = {}) {
     headerBtn.addEventListener('click', onHeader);
     cleanups.push(() => headerBtn.removeEventListener('click', onHeader));
   }
+  if (footerEl) {
+    const onFooter = e => {
+      if (e && e.target && typeof e.target.closest === 'function' && e.target.closest('button, a, input, [data-copy-path], .peer-proto-footer-actions')) {
+        return;
+      }
+      setExpanded(false);
+    };
+    footerEl.addEventListener('click', onFooter);
+    cleanups.push(() => footerEl.removeEventListener('click', onFooter));
+  }
   if (collapseBtn) {
-    const onCollapse = () => setExpanded(false);
+    const onCollapse = e => {
+      if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+      setExpanded(false);
+    };
     collapseBtn.addEventListener('click', onCollapse);
     cleanups.push(() => collapseBtn.removeEventListener('click', onCollapse));
   }

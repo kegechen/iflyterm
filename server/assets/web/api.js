@@ -74,13 +74,23 @@ export async function logoutRemoteWebSession() {
   return data || { ok: true };
 }
 
-function isVoiceService503Exempt(url, status, data) {
+const VOICE_SERVICE_503_EXEMPT_CODES = new Set([
+  'voice_llm_unavailable',
+  'voice_stt_unavailable',
+  'stt_unavailable',
+  'stt_disabled',
+  'voice_upstream_unavailable',
+  'voice_model_unavailable',
+  'tts_unavailable',
+  'voice_busy'
+]);
+
+export function isVoiceService503Exempt(url, status, data) {
   if (status !== 503) return false;
-  const code = String((data && (data.code || data.error_code)) || '').trim();
-  if (code === 'voice_llm_unavailable' || code === 'voice_stt_unavailable' || code === 'stt_unavailable') {
-    return true;
-  }
-  return String(url || '').startsWith('/api/voice/') && Boolean(code);
+  const code = String((data && (data.code || data.error_code)) || '').trim().toLowerCase();
+  if (!code) return false;
+  if (VOICE_SERVICE_503_EXEMPT_CODES.has(code)) return true;
+  return String(url || '').startsWith('/api/voice/') && code === 'request_canceled';
 }
 
 function handleRemoteWebResponse(url, method, status, data = null) {
@@ -120,23 +130,79 @@ export class ApiError extends Error {
   }
 }
 
+export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+
+export function createRequestAbortHelper(extSignal, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS) {
+  const ms = Number(timeoutMs);
+  const useTimeout = Number.isFinite(ms) && ms > 0 && typeof AbortController !== 'undefined';
+  if (!useTimeout) {
+    return { signal: extSignal, isTimedOut: () => false, cleanup: () => {} };
+  }
+  const ac = new AbortController();
+  let timedOut = false;
+  let timer = null;
+  let onExtAbort = null;
+  if (extSignal) {
+    if (extSignal.aborted) {
+      ac.abort(extSignal.reason);
+    } else {
+      onExtAbort = () => ac.abort(extSignal.reason);
+      extSignal.addEventListener('abort', onExtAbort, { once: true });
+    }
+  }
+  if (!ac.signal.aborted) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      ac.abort();
+    }, ms);
+  }
+  return {
+    signal: ac.signal,
+    isTimedOut: () => timedOut,
+    cleanup: () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (extSignal && onExtAbort) {
+        try { extSignal.removeEventListener('abort', onExtAbort); } catch {}
+        onExtAbort = null;
+      }
+    }
+  };
+}
+
 async function requestJson(url, opts = {}) {
-  const method = String((opts && opts.method) || 'GET').toUpperCase();
+  const { timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, signal: extSignal, ...fetchOpts } = (opts || {});
+  const method = String((fetchOpts && fetchOpts.method) || 'GET').toUpperCase();
   const baseHeaders = {
-    ...(opts.body && !(opts.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
-    ...(opts.headers || {})
+    ...(fetchOpts.body && !(fetchOpts.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
+    ...(fetchOpts.headers || {})
   };
   const headers = injectRemoteWebCsrfHeaders(baseHeaders, method);
-  const res = await fetch(url, {
-    credentials: 'same-origin',
-    ...opts,
-    headers
-  });
-  if (res.status === 204) {
-    handleRemoteWebResponse(url, method, res.status, null);
-    return null;
+  const abortHelper = createRequestAbortHelper(extSignal, timeoutMs);
+  let res;
+  let text = '';
+  try {
+    res = await fetch(url, {
+      credentials: 'same-origin',
+      ...fetchOpts,
+      signal: abortHelper.signal,
+      headers
+    });
+    if (res.status === 204) {
+      handleRemoteWebResponse(url, method, res.status, null);
+      return null;
+    }
+    text = await res.text();
+  } catch (err) {
+    if (abortHelper.isTimedOut()) {
+      throw new ApiError('请求超时，请检查网络连接后重试', 408, { code: 'request_timeout' });
+    }
+    throw err;
+  } finally {
+    abortHelper.cleanup();
   }
-  const text = await res.text();
   let data = null;
   if (text) {
     try { data = JSON.parse(text); } catch { data = null; }
@@ -1142,6 +1208,7 @@ export function runDoctorFix({ actionIds = [], confirmHighImpact = false, signal
       action_ids: Array.isArray(actionIds) ? actionIds : [],
       confirm_high_impact: Boolean(confirmHighImpact)
     }),
+    timeoutMs: 45_000,
     signal
   });
 }
@@ -1153,9 +1220,21 @@ export async function fetchDoctorBundle({ format = 'text', signal } = {}) {
     return requestJson(url, { signal });
   }
   const headers = injectRemoteWebCsrfHeaders({}, 'GET');
-  const res = await fetch(url, { credentials: 'same-origin', headers, signal });
+  const abortHelper = createRequestAbortHelper(signal, DEFAULT_REQUEST_TIMEOUT_MS);
+  let res;
+  let text = '';
+  try {
+    res = await fetch(url, { credentials: 'same-origin', headers, signal: abortHelper.signal });
+    text = await res.text();
+  } catch (err) {
+    if (abortHelper.isTimedOut()) {
+      throw new ApiError('请求超时，请检查网络连接后重试', 408, { code: 'request_timeout' });
+    }
+    throw err;
+  } finally {
+    abortHelper.cleanup();
+  }
   const restrictedMsg = handleRemoteWebResponse(url, 'GET', res.status);
-  const text = await res.text();
   if (!res.ok) {
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch { data = null; }
@@ -1195,7 +1274,8 @@ export function advanceRoundtableNext(roundtableId) {
 export function convergeRoundtable(roundtableId) {
   return requestJson('/api/collab/roundtables/' + encodeURIComponent(String(roundtableId || '')) + '/converge', {
     method: 'POST',
-    body: JSON.stringify({})
+    body: JSON.stringify({}),
+    timeoutMs: 45_000
   });
 }
 
