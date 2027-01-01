@@ -34,7 +34,9 @@ import android.media.audiofx.NoiseSuppressor
 import android.media.audiofx.Visualizer
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import androidx.core.app.NotificationCompat
@@ -579,6 +581,7 @@ class VoiceSessionService : Service() {
     private val pendingPushQueue = ArrayDeque<VoiceMainReplyEvent>()
     private var revokeCountdownJob: Job? = null
     private var hotwordsRefreshJob: Job? = null
+    @Volatile
     private var mediaSession: MediaSession? = null
     @Volatile
     private var pttHoldingFlag: Boolean = false
@@ -903,10 +906,23 @@ class VoiceSessionService : Service() {
         }
 
         val notif = buildNotification("正在连接 $assistantName...")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-        } else {
-            startForeground(NOTIF_ID, notif)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
+        } catch (t: Throwable) {
+            DiagLogStore.log("Voice", "startForeground rejected: ${t.javaClass.simpleName}: ${t.message?.take(120)}")
+            updateState {
+                it.copy(
+                    running = false,
+                    phase = Phase.ERROR,
+                    statusHint = "系统限制后台启动麦克风服务，请切回前台后重试"
+                )
+            }
+            stopSelf()
+            return
         }
 
         if (_state.value.running) {
@@ -1687,56 +1703,63 @@ class VoiceSessionService : Service() {
         }
     }
 
+    private val mainLooperHandler = Handler(Looper.getMainLooper())
+
     private fun setupMediaSession() {
-        releaseMediaSession()
-        runCatching {
-            val ms = MediaSession(this, "iFlyTermVoiceCall")
-            ms.setCallback(object : MediaSession.Callback() {
-                override fun onPlay() {
-                    if (micMutedFlag) handleUnmuteMicOnly() else handleTogglePause()
-                }
-
-                override fun onPause() {
-                    if (_state.value.phase == Phase.SPEAKING) {
-                        handleManualSendNow()
-                    } else {
-                        handleTogglePause()
+        mainLooperHandler.post {
+            releaseMediaSessionInternal()
+            if (stopping.get() || !_state.value.running) return@post
+            try {
+                val ms = MediaSession(this, "iFlyTermVoiceCall")
+                ms.setCallback(object : MediaSession.Callback() {
+                    override fun onPlay() {
+                        if (micMutedFlag) handleUnmuteMicOnly() else handleTogglePause()
                     }
-                }
 
-                override fun onStop() {
-                    stopSessionAndSelf()
-                }
-
-                override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
-                    @Suppress("DEPRECATION")
-                    val ev = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
-                    } else {
-                        mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
-                    }
-                    if (ev != null && ev.action == KeyEvent.ACTION_DOWN && ev.repeatCount == 0) {
-                        when (ev.keyCode) {
-                            KeyEvent.KEYCODE_HEADSETHOOK, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
-                                if (_state.value.phase == Phase.SPEAKING) {
-                                    handleManualSendNow()
-                                } else {
-                                    handleTogglePause()
-                                }
-                                return true
-                            }
-                            KeyEvent.KEYCODE_MEDIA_STOP -> {
-                                stopSessionAndSelf()
-                                return true
-                            }
+                    override fun onPause() {
+                        if (_state.value.phase == Phase.SPEAKING) {
+                            handleManualSendNow()
+                        } else {
+                            handleTogglePause()
                         }
                     }
-                    return super.onMediaButtonEvent(mediaButtonIntent)
-                }
-            })
-            ms.isActive = true
-            mediaSession = ms
-            syncMediaSessionState()
+
+                    override fun onStop() {
+                        stopSessionAndSelf()
+                    }
+
+                    override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
+                        @Suppress("DEPRECATION")
+                        val ev = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+                        } else {
+                            mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
+                        }
+                        if (ev != null && ev.action == KeyEvent.ACTION_DOWN && ev.repeatCount == 0) {
+                            when (ev.keyCode) {
+                                KeyEvent.KEYCODE_HEADSETHOOK, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                                    if (_state.value.phase == Phase.SPEAKING) {
+                                        handleManualSendNow()
+                                    } else {
+                                        handleTogglePause()
+                                    }
+                                    return true
+                                }
+                                KeyEvent.KEYCODE_MEDIA_STOP -> {
+                                    stopSessionAndSelf()
+                                    return true
+                                }
+                            }
+                        }
+                        return super.onMediaButtonEvent(mediaButtonIntent)
+                    }
+                }, mainLooperHandler)
+                ms.isActive = true
+                mediaSession = ms
+                syncMediaSessionState()
+            } catch (t: Throwable) {
+                DiagLogStore.log("Voice", "MediaSession setup failed: ${t.javaClass.simpleName}: ${t.message?.take(100)}")
+            }
         }
     }
 
@@ -1777,11 +1800,19 @@ class VoiceSessionService : Service() {
         }
     }
 
-    private fun releaseMediaSession() {
+    private fun releaseMediaSessionInternal() {
         val ms = mediaSession ?: return
         mediaSession = null
         runCatching { ms.isActive = false }
         runCatching { ms.release() }
+    }
+
+    private fun releaseMediaSession() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            releaseMediaSessionInternal()
+        } else {
+            mainLooperHandler.post { releaseMediaSessionInternal() }
+        }
     }
 
     private fun handleSetBtA2dpDecoupled(enabled: Boolean) {

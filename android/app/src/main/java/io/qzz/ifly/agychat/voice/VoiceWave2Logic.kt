@@ -213,8 +213,12 @@ object VoiceWave2Logic {
                 shouldHidePolishEntry = true,
                 retryable = false
             )
+            c == "client_timeout" -> PolishErrorPresentation(
+                message = "网络响应超时，已保留原文，可点击重试",
+                retryable = true
+            )
             c == "upstream_timeout" || httpCode == 504 -> PolishErrorPresentation(
-                message = "整理请求超时（12s），已保留原文，可点击重试",
+                message = "模型整理超时，已保留原文，可点击重试",
                 retryable = true
             )
             c == "input_too_long" -> PolishErrorPresentation(
@@ -259,12 +263,249 @@ object VoiceWave2Logic {
             if (runes < 2 || runes > 32) continue
             val key = clean.lowercase(Locale.ROOT)
             if (!seen.add(key)) continue
-            val score = item.score.coerceIn(0.5f, 5.0f)
+            val score = if (item.score.isFinite()) item.score.coerceIn(0.5f, 5.0f) else 1.5f
             if (sb.isNotEmpty()) sb.append('\n')
             sb.append(clean).append(" :").append(String.format(Locale.US, "%.1f", score))
             written++
         }
         return sb.toString()
+    }
+
+    data class SherpaHotwordsDecision(
+        val enableBeamSearch: Boolean,
+        val modelingUnit: String = "",
+        val formattedContent: String = "",
+        val validLineCount: Int = 0,
+        val reason: String = ""
+    )
+
+    /**
+     * Verifies that a BPE vocab file is genuinely plain-text `bpe.vocab` and NOT a binary
+     * SentencePiece protobuf (`bpe.model`), which causes Sherpa-ONNX C++ to call exit(-1).
+     */
+    fun isValidTextBpeVocab(fileName: String, headBytes: ByteArray): Boolean {
+        if (!fileName.equals("bpe.vocab", ignoreCase = true)) return false
+        if (headBytes.isEmpty()) return false
+        for (b in headBytes) {
+            val u = b.toInt() and 0xFF
+            if (u == 0 || (u < 0x20 && u != 0x09 && u != 0x0A && u != 0x0D)) return false
+        }
+        val text = runCatching { String(headBytes, Charsets.UTF_8) }.getOrNull() ?: return false
+        // Require at least one valid SentencePiece text vocab line: `<token><whitespace><finite-float>`.
+        for (rawLine in text.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+            val parts = line.split(Regex("\\s+"))
+            if (parts.size == 2 && parts[0].isNotEmpty()) {
+                val score = parts[1].toFloatOrNull()
+                if (score != null && score.isFinite()) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /**
+     * Parses a complete plain-text `bpe.vocab` file (`<piece> <float-score>` per line).
+     * Rejects binary/control-char corruption anywhere in the file and returns `emptySet()` fail-closed.
+     */
+    fun parseSherpaBpeVocabTokens(vocabText: String): Set<String> {
+        if (vocabText.isBlank()) return emptySet()
+        for (ch in vocabText) {
+            val code = ch.code
+            if (code == 0 || (code < 0x20 && code != 0x09 && code != 0x0A && code != 0x0D)) {
+                return emptySet()
+            }
+        }
+        val set = HashSet<String>(4096)
+        for (rawLine in vocabText.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+            val parts = line.split(Regex("\\s+"))
+            if (parts.size != 2 || parts[0].isEmpty()) return emptySet()
+            val score = parts[1].toFloatOrNull()
+            if (score == null || !score.isFinite()) return emptySet()
+            set.add(parts[0])
+        }
+        return set
+    }
+
+    private fun canSegmentAsciiRun(run: String, validPieces: Set<String>): Boolean {
+        if (run.isEmpty() || validPieces.isEmpty()) return false
+        val candidates = listOf(
+            "\u2581" + run,
+            "\u2581" + run.uppercase(Locale.ROOT),
+            run,
+            run.uppercase(Locale.ROOT)
+        )
+        for (target in candidates) {
+            val n = target.length
+            val dp = BooleanArray(n + 1)
+            dp[0] = true
+            for (i in 0 until n) {
+                if (!dp[i]) continue
+                for (j in i + 1..n) {
+                    if (!dp[j] && validPieces.contains(target.substring(i, j))) {
+                        dp[j] = true
+                    }
+                }
+            }
+            if (dp[n]) return true
+        }
+        return false
+    }
+
+    fun parseSherpaTokensSet(tokensText: String): Set<String> {
+        if (tokensText.isBlank()) return emptySet()
+        val set = HashSet<String>(4096)
+        for (line in tokensText.lineSequence()) {
+            val t = line.trim()
+            if (t.isEmpty()) continue
+            val sp = t.indexOfFirst { it == ' ' || it == '\t' }
+            val sym = if (sp > 0) t.substring(0, sp) else t
+            if (sym.isNotEmpty()) set.add(sym)
+        }
+        return set
+    }
+
+    private fun isCjkCodePoint(cp: Int): Boolean {
+        return (cp in 0x4E00..0x9FFF) ||
+            (cp in 0x3400..0x4DBF) ||
+            (cp in 0xF900..0xFAFF)
+    }
+
+    /**
+     * Fail-Closed gate before enabling Sherpa-ONNX `modified_beam_search` with a hotwords file.
+     * Prevents native C++ `SHERPA_ONNX_EXIT(-1)` / `SIGABRT` process kills caused by:
+     * - blank/unsupported `modeling_unit` (e.g. legacy pre-v1.2.0 `.installed.json`);
+     * - `cjkchar+bpe` / `bpe` models lacking a verified full plain-text `bpe.vocab`;
+     * - hotwords containing out-of-vocabulary CJK or BPE symbols not present in `tokens.txt`.
+     */
+    fun evaluateSherpaHotwordsSafety(
+        modelingUnit: String,
+        hasValidTextBpeVocab: Boolean,
+        tokensSet: Set<String>,
+        rawHotwordsContent: String,
+        bpeVocabTokens: Set<String> = emptySet()
+    ): SherpaHotwordsDecision {
+        val unit = modelingUnit.trim().lowercase(Locale.ROOT)
+        if (unit != "cjkchar" && unit != "cjkchar+bpe" && unit != "bpe") {
+            return SherpaHotwordsDecision(enableBeamSearch = false, reason = "unsupported_modeling_unit:$unit")
+        }
+        val validBpeInTokens = if (unit.contains("bpe")) {
+            if (!hasValidTextBpeVocab || bpeVocabTokens.isEmpty()) {
+                return SherpaHotwordsDecision(enableBeamSearch = false, reason = "missing_text_bpe_vocab")
+            }
+            val inter = bpeVocabTokens.intersect(tokensSet)
+            if (inter.isEmpty()) {
+                return SherpaHotwordsDecision(enableBeamSearch = false, reason = "bpe_vocab_tokens_mismatch")
+            }
+            inter
+        } else {
+            emptySet()
+        }
+        if (tokensSet.isEmpty() || rawHotwordsContent.isBlank()) {
+            return SherpaHotwordsDecision(enableBeamSearch = false, reason = "empty_tokens_or_hotwords")
+        }
+
+        val out = StringBuilder()
+        var validCount = 0
+        for (rawLine in rawHotwordsContent.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+            var wordPart = line
+            var scorePart = ""
+            val colonIdx = line.lastIndexOf(':')
+            if (colonIdx > 0) {
+                val maybeScore = line.substring(colonIdx + 1).trim().toFloatOrNull()
+                if (maybeScore != null) {
+                    wordPart = line.substring(0, colonIdx).trim()
+                    val safeScore = if (maybeScore.isFinite()) maybeScore.coerceIn(0.5f, 5.0f) else 1.5f
+                    scorePart = " :" + String.format(Locale.US, "%.1f", safeScore)
+                }
+            }
+            if (wordPart.isEmpty()) continue
+
+            val formattedWord: String? = when (unit) {
+                "cjkchar" -> {
+                    val chars = mutableListOf<String>()
+                    var ok = true
+                    var i = 0
+                    while (i < wordPart.length) {
+                        val cp = wordPart.codePointAt(i)
+                        val step = Character.charCount(cp)
+                        i += step
+                        if (Character.isWhitespace(cp)) continue
+                        val sym = String(Character.toChars(cp))
+                        if (!isCjkCodePoint(cp) || !tokensSet.contains(sym)) {
+                            ok = false
+                            break
+                        }
+                        chars.add(sym)
+                    }
+                    if (ok && chars.size >= 2) chars.joinToString(" ") else null
+                }
+                else -> {
+                    // cjkchar+bpe / bpe: validate every CJK char is in tokensSet AND every ASCII/digit run
+                    // can be fully segmented into pieces present in BOTH bpe.vocab and tokens.txt.
+                    var ok = true
+                    var validChars = 0
+                    val asciiRun = StringBuilder()
+                    fun flushAsciiRun(): Boolean {
+                        if (asciiRun.isEmpty()) return true
+                        val segOk = canSegmentAsciiRun(asciiRun.toString(), validBpeInTokens)
+                        asciiRun.setLength(0)
+                        return segOk
+                    }
+                    var i = 0
+                    while (i < wordPart.length) {
+                        val cp = wordPart.codePointAt(i)
+                        val step = Character.charCount(cp)
+                        i += step
+                        if (Character.isWhitespace(cp)) {
+                            if (!flushAsciiRun()) {
+                                ok = false
+                                break
+                            }
+                            continue
+                        }
+                        if (isCjkCodePoint(cp)) {
+                            if (!flushAsciiRun() || !tokensSet.contains(String(Character.toChars(cp)))) {
+                                ok = false
+                                break
+                            }
+                            validChars++
+                        } else if ((cp in 'a'.code..'z'.code) || (cp in 'A'.code..'Z'.code) || (cp in '0'.code..'9'.code)) {
+                            asciiRun.append(cp.toChar())
+                            validChars++
+                        } else {
+                            ok = false
+                            break
+                        }
+                    }
+                    if (ok && !flushAsciiRun()) ok = false
+                    if (ok && validChars >= 2) wordPart else null
+                }
+            }
+
+            if (!formattedWord.isNullOrEmpty()) {
+                if (out.isNotEmpty()) out.append('\n')
+                out.append(formattedWord).append(scorePart)
+                validCount++
+            }
+        }
+
+        if (validCount == 0) {
+            return SherpaHotwordsDecision(enableBeamSearch = false, reason = "no_in_vocab_hotwords")
+        }
+        return SherpaHotwordsDecision(
+            enableBeamSearch = true,
+            modelingUnit = unit,
+            formattedContent = out.toString(),
+            validLineCount = validCount,
+            reason = "ok"
+        )
     }
 
     fun hasActiveDecisionCard(state: VoiceFocusStateEvent?): Boolean {

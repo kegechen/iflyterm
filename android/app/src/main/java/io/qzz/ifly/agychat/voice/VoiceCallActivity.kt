@@ -48,6 +48,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import io.qzz.ifly.agychat.AgyChatApp
+import io.qzz.ifly.agychat.HostSwitchingException
 import io.qzz.ifly.agychat.HostTag
 import io.qzz.ifly.agychat.R
 import io.qzz.ifly.agychat.ThemeHelper
@@ -1324,15 +1325,27 @@ class VoiceCallActivity : AppCompatActivity() {
         val reqPid = latestUiState.focusWtPid
         val reqCid = latestUiState.focusConvId
         editPolishJob = scope.launch {
-            val res = withContext(Dispatchers.IO) {
-                app.api.polishDraftText(
-                    rawText = text,
-                    wtPid = reqPid,
-                    conversationId = reqCid,
-                    style = "revise",
-                    currentDraft = text,
-                    hostTag = tag
-                )
+            val res = try {
+                withContext(Dispatchers.IO) {
+                    app.api.polishDraftText(
+                        rawText = text,
+                        wtPid = reqPid,
+                        conversationId = reqCid,
+                        style = "revise",
+                        currentDraft = text,
+                        hostTag = tag
+                    )
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: HostSwitchingException) {
+                if (!isFinishing && !isDestroyed) {
+                    editOverlayPolishBtn.isEnabled = true
+                    editOverlayPolishBtn.alpha = 1f
+                }
+                return@launch
+            } catch (t: Throwable) {
+                VoicePolishFetchResult.Err(0, "network_error", t.message?.take(100) ?: "润色失败")
             }
             if (isFinishing || isDestroyed ||
                 latestUiState.focusWtPid != reqPid ||
@@ -1372,8 +1385,19 @@ class VoiceCallActivity : AppCompatActivity() {
         val reqPid = st.focusWtPid
         val reqCid = st.focusConvId
         undoDraftJob = scope.launch {
-            val res = withContext(Dispatchers.IO) {
-                app.api.undoSessionDraft(reqPid, reqCid, tag)
+            val res = try {
+                withContext(Dispatchers.IO) {
+                    app.api.undoSessionDraft(reqPid, reqCid, tag)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: HostSwitchingException) {
+                if (!isFinishing && !isDestroyed) {
+                    draftUndoBtn.isEnabled = true
+                }
+                return@launch
+            } catch (t: Throwable) {
+                DraftUndoFetchResult.Err(t.message?.take(100) ?: "撤销失败")
             }
             if (isFinishing || isDestroyed ||
                 latestUiState.focusWtPid != reqPid ||

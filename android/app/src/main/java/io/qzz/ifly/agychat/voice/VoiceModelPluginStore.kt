@@ -74,7 +74,7 @@ object VoiceModelPluginStore {
     private const val KEY_FREE_THINKING_SILENCE_MS = "voice_free_thinking_silence_ms"
     private const val KEY_BT_A2DP_DECOUPLED = "voice_bt_a2dp_decoupled"
     private const val KEY_DRIVING_BLIND_MODE = "voice_driving_blind_mode"
-    private const val KEY_HOTWORDS_HASH_PREFIX = "voice_hotwords_hash_"
+    private const val KEY_HOTWORDS_HASH_PREFIX = "voice_hotwords_hash_v2_"
 
     const val DEFAULT_ASSISTANT_NAME = "9527"
     const val DEFAULT_TTS_VOICE = "zh-CN-XiaoxiaoNeural"
@@ -954,9 +954,17 @@ object VoiceModelPluginStore {
         val decoder = pickBestOnnx(allFiles, "decoder") ?: return null
         val joiner = pickBestOnnx(allFiles, "joiner") ?: return null
         val tokens = allFiles.firstOrNull { it.name.equals("tokens.txt", ignoreCase = true) } ?: return null
-        val bpeVocab = allFiles.firstOrNull { it.name.equals("bpe.model", ignoreCase = true) }
+        // Sherpa-ONNX OnlineModelConfig.bpeVocab strictly expects plain-text bpe.vocab (NEVER binary bpe.model).
+        val bpeVocab = allFiles.firstOrNull { it.name.equals("bpe.vocab", ignoreCase = true) }
         val meta = runCatching { JSONObject(marker.readText()) }.getOrNull()
-        val modelingUnit = meta?.optString("modeling_unit", "").orEmpty()
+        val rawUnit = if (meta != null && !meta.isNull("modeling_unit")) {
+            meta.optString("modeling_unit", "").trim()
+        } else {
+            ""
+        }
+        val modelingUnit = rawUnit.ifEmpty {
+            BUILTIN_PACKS.firstOrNull { it.id == packId }?.modelingUnit.orEmpty()
+        }
 
         return VoicePluginEngine.InstalledModelFiles(
             vadModelFile = vadFile,
@@ -1479,7 +1487,10 @@ object VoiceModelPluginStore {
 
     fun getCachedHotwordsFile(context: Context, hostId: String): File? {
         val dir = File(context.filesDir, "voice_hotwords")
-        val f = File(dir, "hw_${safeHostKey(hostId)}.txt")
+        val key = safeHostKey(hostId)
+        // Purge legacy unvalidated v1 hotwords file from earlier builds to prevent native C++ aborts.
+        runCatching { File(dir, "hw_${key}.txt").takeIf { it.exists() }?.delete() }
+        val f = File(dir, "hw_v2_${key}.txt")
         return f.takeIf { it.isFile && it.length() > 0L }
     }
 
@@ -1500,8 +1511,9 @@ object VoiceModelPluginStore {
         val dir = File(context.filesDir, "voice_hotwords")
         if (!dir.exists()) dir.mkdirs()
         val key = safeHostKey(hostId)
-        val tmp = File(dir, "hw_${key}.tmp")
-        val dst = File(dir, "hw_${key}.txt")
+        runCatching { File(dir, "hw_${key}.txt").takeIf { it.exists() }?.delete() }
+        val tmp = File(dir, "hw_v2_${key}.tmp")
+        val dst = File(dir, "hw_v2_${key}.txt")
         return runCatching {
             tmp.writeText(content, Charsets.UTF_8)
             if (!tmp.renameTo(dst)) {

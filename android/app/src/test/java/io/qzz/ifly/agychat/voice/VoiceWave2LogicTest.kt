@@ -170,6 +170,9 @@ class VoiceWave2LogicTest {
 
         val e504 = VoiceWave2Logic.mapPolishError(504, "upstream_timeout")
         assertTrue(e504.retryable)
+        val eClientTo = VoiceWave2Logic.mapPolishError(0, "client_timeout")
+        assertTrue(eClientTo.retryable)
+        assertTrue(eClientTo.message.contains("超时"))
     }
 
     @Test
@@ -228,5 +231,76 @@ class VoiceWave2LogicTest {
         assertFalse(VoiceWave2Logic.isForbiddenResetCommand(""))
         assertFalse(VoiceWave2Logic.isForbiddenResetCommand("请帮我清理 clear 缓存并排查 /api/reset 接口"))
         assertFalse(VoiceWave2Logic.isForbiddenResetCommand("/clearcache"))
+    }
+
+    @Test
+    fun sherpaHotwordsSafety_rejectsBinaryBpeModelBlankUnitAndOovTokens() {
+        // Binary bpe.model, empty, NUL, non-NUL control bytes, or malformed text MUST be rejected.
+        assertFalse(VoiceWave2Logic.isValidTextBpeVocab("bpe.model", "▁hello -1.2\n".toByteArray()))
+        assertFalse(VoiceWave2Logic.isValidTextBpeVocab("bpe.vocab", ByteArray(0)))
+        assertFalse(VoiceWave2Logic.isValidTextBpeVocab("bpe.vocab", byteArrayOf(0x0A, 0x00, 0x12)))
+        assertFalse(VoiceWave2Logic.isValidTextBpeVocab("bpe.vocab", "▁hello -1.2\u0001\n".toByteArray()))
+        assertFalse(VoiceWave2Logic.isValidTextBpeVocab("bpe.vocab", "not a valid vocab header\n".toByteArray()))
+        assertFalse(VoiceWave2Logic.isValidTextBpeVocab("bpe.vocab", "▁hello NaN\n".toByteArray()))
+        assertTrue(VoiceWave2Logic.isValidTextBpeVocab("bpe.vocab", "▁hello -1.2\n▁world -2.0\n".toByteArray()))
+
+        // NaN / Infinity scores MUST NEVER emit `:NaN` or `:Infinity`.
+        val nonFiniteFormatted = VoiceWave2Logic.formatSherpaHotwordsFile(
+            listOf(
+                VoiceWave2Logic.HotwordItem("架构师", Float.NaN),
+                VoiceWave2Logic.HotwordItem("小助手", Float.POSITIVE_INFINITY)
+            )
+        )
+        assertEquals("架构师 :1.5\n小助手 :1.5", nonFiniteFormatted)
+
+        val tokens = VoiceWave2Logic.parseSherpaTokensSet(
+            "架 1\n构 2\n师 3\n老 4\n▁A 5\n▁IFLY 6\nTERM 7\n"
+        )
+        val bpeVocab = VoiceWave2Logic.parseSherpaBpeVocabTokens(
+            "▁A -1.0\n▁IFLY -2.0\nTERM -2.5\n"
+        )
+        assertEquals(3, bpeVocab.size)
+        assertTrue(VoiceWave2Logic.parseSherpaBpeVocabTokens("▁A -1.0\nmalformed\n").isEmpty())
+        assertTrue(VoiceWave2Logic.parseSherpaBpeVocabTokens("▁A -1.0\u0000\n").isEmpty())
+
+        val rawHw = "老A :2.0\n架 :2.0\n架构师 :NaN\niFlyTerm :Infinity\nOovWord99 :2.0\n"
+
+        // Empty tokensSet MUST fail closed.
+        val emptyTokens = VoiceWave2Logic.evaluateSherpaHotwordsSafety("cjkchar", false, emptySet(), rawHw)
+        assertFalse(emptyTokens.enableBeamSearch)
+
+        // Blank modelingUnit (legacy .installed.json) MUST fall back to greedy_search.
+        val blankUnit = VoiceWave2Logic.evaluateSherpaHotwordsSafety("", false, tokens, rawHw)
+        assertFalse(blankUnit.enableBeamSearch)
+
+        // cjkchar+bpe without full verified bpe.vocab tokens MUST fall back to greedy_search.
+        val noVocab = VoiceWave2Logic.evaluateSherpaHotwordsSafety("cjkchar+bpe", false, tokens, rawHw)
+        assertFalse(noVocab.enableBeamSearch)
+        assertEquals("missing_text_bpe_vocab", noVocab.reason)
+        val emptyBpeVocab = VoiceWave2Logic.evaluateSherpaHotwordsSafety("cjkchar+bpe", true, tokens, rawHw, emptySet())
+        assertFalse(emptyBpeVocab.enableBeamSearch)
+        assertEquals("missing_text_bpe_vocab", emptyBpeVocab.reason)
+
+        // cjkchar+bpe WITH verified bpe.vocab allows ONLY in-vocab CJK+BPE hotwords, rejecting OOV ASCII (OovWord99) & 1-char!
+        val bpeOk = VoiceWave2Logic.evaluateSherpaHotwordsSafety(
+            "cjkchar+bpe",
+            true,
+            tokens,
+            "a :2.0\n老A :2.0\n架构师 :NaN\niFlyTerm :Infinity\nOovWord99 :2.0\n",
+            bpeVocab
+        )
+        assertTrue(bpeOk.enableBeamSearch)
+        assertEquals(3, bpeOk.validLineCount)
+        assertEquals("老A :2.0\n架构师 :1.5\niFlyTerm :1.5", bpeOk.formattedContent)
+
+        // cjkchar space-separates pure in-vocab CJK hotwords (>=2 chars), filters 1-char & mixed ASCII, sanitizes NaN.
+        val cjkOk = VoiceWave2Logic.evaluateSherpaHotwordsSafety("cjkchar", false, tokens, rawHw)
+        assertTrue(cjkOk.enableBeamSearch)
+        assertEquals(1, cjkOk.validLineCount)
+        assertEquals("架 构 师 :1.5", cjkOk.formattedContent)
+
+        // All OOV hotwords safely fall back instead of passing an empty/bad file.
+        val allOov = VoiceWave2Logic.evaluateSherpaHotwordsSafety("cjkchar", false, tokens, "iFlyTerm :1.5\n未知词 :2.0\n")
+        assertFalse(allOov.enableBeamSearch)
     }
 }
