@@ -916,11 +916,15 @@ object UiFormatHelper {
         val (icon, label) = taskKindIconAndLabel(primary.kind, primary.label)
         val elapsed = formatTaskElapsed(primary.startedAt)
         val cntSuffix = if (tasks.size > 1) " ×${tasks.size}" else ""
+        val detailHint = primary.stage.trim().ifEmpty {
+            val desc = primary.description.replace('\n', ' ').replace('\r', ' ').trim()
+            if (desc.length > 18) desc.take(18) + "…" else desc
+        }
         tv.text = if (verbose) {
             buildString {
                 if (icon.isNotEmpty()) append("$icon ")
                 append(label)
-                if (primary.stage.isNotBlank()) append(" · ${primary.stage}")
+                if (detailHint.isNotBlank()) append(" · $detailHint")
                 if (elapsed.isNotBlank()) append(" · $elapsed")
                 append(cntSuffix)
                 append(" ▾")

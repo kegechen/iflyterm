@@ -21,8 +21,6 @@ import android.provider.Settings
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
-import android.view.KeyEvent
-import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -35,22 +33,25 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import com.google.android.material.bottomsheet.BottomSheetDialog
+import io.qzz.ifly.agychat.GlobalMoreSheetHelper
 import io.qzz.ifly.agychat.MaxHeightScrollView
 import io.qzz.ifly.agychat.R
 import io.qzz.ifly.agychat.ThemeHelper
+import io.qzz.ifly.agychat.UiFormatHelper
 import kotlinx.coroutines.CoroutineScope
-import java.util.Locale
 import kotlin.math.abs
 
 /**
- * Single-layer BottomSheet for 3–5 sentence on-device voiceprint enrollment & instant match
- * verification (`voice_bargein_voiceprint_ui_design.md` §3).
+ * Redesigned single-layer BottomSheet for on-device voiceprint enrollment & instant match
+ * verification (`voiceprint_enroll_redesign.md` 1:1 implementation).
  *
- * Guarantees:
- * - Always shown via `ThemeHelper.safeShowSheet(activity, sheet)` (zero bare `.show()`).
- * - `isDraggable = false` so press-and-hold recording never accidentally drags the sheet down.
- * - Binds `LifecycleOwner` (`onStop` / `onDismiss`) to guarantee immediate AudioRecord & engine release.
- * - Atomic commit: abandoning before 3 sentences NEVER overwrites any existing saved voiceprint.
+ * Key UX & safety guarantees:
+ * - 100% pure single-tap (`setOnClickListener` only; zero `setOnTouchListener` / 450ms trap).
+ * - Default 3-sentence hands-free continuous flow (~10s) with auto end-of-utterance stop +
+ *   "我读完了" manual fallback; optional +2 noise-hardening sentences accessible from Verify page.
+ * - Global Single Status Slot inside the prompt card (physically eliminates duplicate red banners).
+ * - Shown via `GlobalMoreSheetHelper.safeShowMenuChainSheet` (zero bare `.show()`, `isDraggable = false`).
+ * - Atomic commit: abandoning before completion never overwrites an existing saved voiceprint.
  */
 object VoiceprintEnrollSheetHelper {
 
@@ -77,21 +78,27 @@ object VoiceprintEnrollSheetHelper {
 
         val controller = VoiceprintEnrollmentController(activity.applicationContext, scope)
         var stepVerify = startInVerifyMode && VoiceprintStore.isEnrolled(activity)
+        var supplementMode = false
+        var supplementBaselineCount = 0
         var currentPromptIdx = 0
         var analyzing = false
+        var autoStartNextSentence = false
+        var justPassedSentenceCount = 0
         var closeConfirmPending = false
         var autoAdvanceRunnable: Runnable? = null
         var lastLevelStateMs = 0L
         var lastLevelState = VoiceprintEnrollmentController.LiveLevelState.IDLE
-        var holdStartMs = 0L
-        var holdActive = false
         var released = false
+
+        fun cancelAutoAdvance() {
+            autoAdvanceRunnable?.let { mainHandler.removeCallbacks(it) }
+            autoAdvanceRunnable = null
+        }
 
         fun cleanupResources() {
             if (released) return
             released = true
-            autoAdvanceRunnable?.let { mainHandler.removeCallbacks(it) }
-            autoAdvanceRunnable = null
+            cancelAutoAdvance()
             controller.release()
         }
 
@@ -100,11 +107,10 @@ object VoiceprintEnrollSheetHelper {
         val lifecycleOwner = activity as? LifecycleOwner
         val lifecycleObserver = object : DefaultLifecycleObserver {
             override fun onStop(owner: LifecycleOwner) {
-                autoAdvanceRunnable?.let { mainHandler.removeCallbacks(it) }
-                autoAdvanceRunnable = null
+                cancelAutoAdvance()
+                autoStartNextSentence = false
                 controller.cancelActiveCapture()
                 analyzing = false
-                holdActive = false
                 if (!released && sheet.isShowing) {
                     renderStage()
                 }
@@ -121,18 +127,18 @@ object VoiceprintEnrollSheetHelper {
             cleanupResources()
         }
 
-        fun boxBg(fill: Int, stroke: Int = Color.TRANSPARENT, radiusDp: Float = 12f): GradientDrawable =
+        fun boxBg(fill: Int, stroke: Int = Color.TRANSPARENT, radiusDp: Float = 12f, strokeWidthDp: Float = 1f): GradientDrawable =
             GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = radiusDp * dp
                 setColor(fill)
                 if (stroke != Color.TRANSPARENT) {
-                    setStroke(px(1).coerceAtLeast(1), stroke)
+                    setStroke((strokeWidthDp * dp).toInt().coerceAtLeast(1), stroke)
                 }
             }
 
-        fun rippleBg(fill: Int, stroke: Int = Color.TRANSPARENT, radiusDp: Float = 12f): RippleDrawable {
-            val content = boxBg(fill, stroke, radiusDp)
+        fun rippleBg(fill: Int, stroke: Int = Color.TRANSPARENT, radiusDp: Float = 12f, strokeWidthDp: Float = 1f): RippleDrawable {
+            val content = boxBg(fill, stroke, radiusDp, strokeWidthDp)
             val mask = boxBg(Color.WHITE, Color.TRANSPARENT, radiusDp)
             val rc = ContextCompat.getColor(activity, R.color.fed_ripple_blue)
             return RippleDrawable(ColorStateList.valueOf(rc), content, mask)
@@ -151,7 +157,7 @@ object VoiceprintEnrollSheetHelper {
             fontFeatureSettings = "tnum"
         }
         val btnClose = TextView(activity).apply {
-            text = "✕"
+            text = "✕\uFE0E"
             textSize = 15f
             setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
             gravity = Gravity.CENTER
@@ -180,14 +186,16 @@ object VoiceprintEnrollSheetHelper {
 
         fun attemptCloseSheet() {
             val hasActiveRecording = controller.isRecording()
+            val targetCount = if (supplementMode) VoiceprintMatcher.MAX_ENROLL_SAMPLES else VoiceprintMatcher.MIN_ENROLL_SAMPLES
+            val unsavedCount = controller.enrolledCount()
             val hasUnsavedSamples = !stepVerify &&
-                controller.enrolledCount() in 1 until VoiceprintMatcher.MIN_ENROLL_SAMPLES
+                ((!supplementMode && unsavedCount in 1 until targetCount) ||
+                    (supplementMode && unsavedCount > supplementBaselineCount && unsavedCount < targetCount))
             if (hasActiveRecording) {
-                autoAdvanceRunnable?.let { mainHandler.removeCallbacks(it) }
-                autoAdvanceRunnable = null
+                cancelAutoAdvance()
+                autoStartNextSentence = false
                 controller.cancelActiveCapture()
                 analyzing = false
-                holdActive = false
                 renderStage()
             }
             if ((hasActiveRecording || hasUnsavedSamples) && !closeConfirmPending) {
@@ -202,18 +210,8 @@ object VoiceprintEnrollSheetHelper {
             sheet.dismiss()
         }
 
-        // Intercept system Back key & outside scrim tap so unsaved enrollment is never silently dropped.
         sheet.setCancelable(false)
         sheet.setCanceledOnTouchOutside(false)
-        sheet.setOnKeyListener { _, keyCode, event ->
-            if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
-                attemptCloseSheet()
-                true
-            } else {
-                false
-            }
-        }
-
         btnClose.setOnClickListener { attemptCloseSheet() }
 
         // --- Permission Guide Stage ---
@@ -288,19 +286,28 @@ object VoiceprintEnrollSheetHelper {
             return col
         }
 
-        // --- Stage 1: 3-5 Sentence Enrollment View ---
+        // --- Stage 1: Pure Single-Tap Hands-Free Enrollment View (3 sentences default, 5 in supplement) ---
         fun buildEnrollView(): View {
-            val total = VoiceprintEnrollmentController.PROMPTS.size
+            val targetCount = if (supplementMode) {
+                VoiceprintMatcher.MAX_ENROLL_SAMPLES
+            } else {
+                VoiceprintMatcher.MIN_ENROLL_SAMPLES
+            }
             val doneCount = controller.enrolledCount()
-            val idx = currentPromptIdx.coerceIn(0, total - 1)
-            tvTitle.text = "录入本人声纹（${minOf(doneCount + 1, total)} / $total 句）"
+            val idx = currentPromptIdx.coerceIn(0, VoiceprintEnrollmentController.PROMPTS.lastIndex)
+            val displayStep = minOf(doneCount + 1, targetCount)
+            tvTitle.text = if (supplementMode) {
+                "补充抗噪样本（$displayStep / $targetCount）"
+            } else {
+                "录入本人声纹（$displayStep / $targetCount）"
+            }
 
             val col = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(0, px(2), 0, px(8))
+                setPadding(0, px(2), 0, px(6))
             }
 
-            // 5-step progress row
+            // Capsule Stepper Row (3 big capsules in default mode; 5 compact capsules in supplement mode)
             val stepsRow = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -310,313 +317,411 @@ object VoiceprintEnrollSheetHelper {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            for (i in 0 until total) {
+            val dotSize = px(if (targetCount <= 3) 26 else 22)
+            val lineW = px(if (targetCount <= 3) 18 else 10)
+            for (i in 0 until targetCount) {
                 val isDone = i < doneCount
                 val isCurrent = i == idx && !isDone
                 val dotBg = when {
-                    isDone -> Color.parseColor(if (night) "#0F2A24" else "#ECFDF5")
+                    isDone -> Color.parseColor(if (night) "#0D2B22" else "#ECFDF5")
                     isCurrent -> Color.parseColor("#2563EB")
                     else -> ContextCompat.getColor(activity, R.color.bg_input)
                 }
                 val dotFg = when {
-                    isDone -> Color.parseColor(if (night) "#34D399" else "#047857")
+                    isDone -> Color.parseColor(if (night) "#6EE7B7" else "#047857")
                     isCurrent -> Color.WHITE
                     else -> ContextCompat.getColor(activity, R.color.text_muted)
                 }
                 val dot = TextView(activity).apply {
                     text = if (isDone) "✓\uFE0E" else "${i + 1}"
-                    textSize = 11.5f
+                    textSize = if (targetCount <= 3) 12f else 11f
                     setTypeface(null, Typeface.BOLD)
                     setTextColor(dotFg)
                     gravity = Gravity.CENTER
                     fontFeatureSettings = "tnum"
                     background = boxBg(dotBg, Color.TRANSPARENT, 999f)
                 }
-                dotsRow.addView(dot, LinearLayout.LayoutParams(px(24), px(24)).apply {
-                    marginEnd = px(6)
-                })
+                dotsRow.addView(dot, LinearLayout.LayoutParams(dotSize, dotSize))
+                if (i < targetCount - 1) {
+                    val connector = View(activity).apply {
+                        val lineColor = if (i < doneCount) {
+                            Color.parseColor(if (night) "#34D399" else "#047857")
+                        } else {
+                            ContextCompat.getColor(activity, R.color.border_subtle)
+                        }
+                        setBackgroundColor(lineColor)
+                    }
+                    dotsRow.addView(connector, LinearLayout.LayoutParams(lineW, px(2)).apply {
+                        marginStart = px(4)
+                        marginEnd = px(4)
+                    })
+                }
             }
             stepsRow.addView(dotsRow, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            val rightHintText = when {
+                justPassedSentenceCount > 0 -> "第 $justPassedSentenceCount 句已通过"
+                doneCount == 0 && !supplementMode -> "约 10 秒完成"
+                else -> "还差 ${(targetCount - doneCount).coerceAtLeast(1)} 句"
+            }
+            val rightHintColor = if (justPassedSentenceCount > 0) {
+                Color.parseColor(if (night) "#6EE7B7" else "#047857")
+            } else {
+                ContextCompat.getColor(activity, R.color.text_muted)
+            }
             stepsRow.addView(TextView(activity).apply {
-                text = "至少 3 句生效"
-                textSize = 11.5f
-                setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
+                text = rightHintText
+                textSize = 12f
+                setTypeface(null, if (justPassedSentenceCount > 0) Typeface.BOLD else Typeface.NORMAL)
+                setTextColor(rightHintColor)
+                fontFeatureSettings = "tnum"
             })
             col.addView(stepsRow)
 
-            // Prompt & live waveform card
+            // Prompt Card with Global Single Status Slot (zero duplicate tvFeedback banner!)
+            val cardDefaultBorder = ContextCompat.getColor(activity, R.color.border_subtle)
+            val cardListeningBorder = Color.parseColor(if (night) "#34D399" else "#10B981")
+            val cardErrorBorder = Color.parseColor(if (night) "#FCA5A5" else "#DC2626")
+            val cardFill = ContextCompat.getColor(activity, R.color.bg_card)
+
             val promptCard = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
-                background = boxBg(
-                    ContextCompat.getColor(activity, R.color.bg_card),
-                    ContextCompat.getColor(activity, R.color.border_subtle),
-                    14f
-                )
+                background = boxBg(cardFill, cardDefaultBorder, 14f, 1f)
                 setPadding(px(16), px(16), px(16), px(16))
             }
-            promptCard.addView(TextView(activity).apply {
-                text = if (idx >= 3) "高噪增强句 · 请用平时对话的自然语速朗读：" else "请用平时对话的自然语速朗读："
+            val tvPromptHint = TextView(activity).apply {
+                text = if (idx >= 3) "高噪增强句 · 请用平时自然语速朗读" else "请用平时自然语速朗读"
                 textSize = 12f
                 setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
                 gravity = Gravity.CENTER
-            })
+            }
+            promptCard.addView(tvPromptHint)
             promptCard.addView(TextView(activity).apply {
                 text = "「${VoiceprintEnrollmentController.PROMPTS[idx]}」"
-                textSize = 19.5f
+                textSize = 19f
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
                 gravity = Gravity.CENTER
-                setLineSpacing(0f, 1.3f)
+                setLineSpacing(0f, 1.32f)
                 setPadding(0, px(12), 0, px(14))
             })
 
             val waveView = VoiceLevelWaveView(activity, night).apply {
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             }
-            promptCard.addView(waveView, LinearLayout.LayoutParams(px(140), px(44)).apply {
-                bottomMargin = px(10)
+            promptCard.addView(waveView, LinearLayout.LayoutParams(px(156), px(46)).apply {
+                bottomMargin = px(12)
             })
 
-            val tvLivePill = TextView(activity).apply {
-                text = "准备就绪 · 点击或按住开始朗读"
-                textSize = 12f
+            // Global Single Status Slot (exact WCAG AA palette from voiceprint_enroll_redesign.md §二.2)
+            val tvStatusSlot = TextView(activity).apply {
+                textSize = 12.5f
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
                 gravity = Gravity.CENTER
-                minHeight = px(28)
-                background = boxBg(ContextCompat.getColor(activity, R.color.bg_input), Color.TRANSPARENT, 999f)
-                setPadding(px(12), px(5), px(12), px(5))
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                setLineSpacing(0f, 1.25f)
+                setPadding(px(14), px(9), px(14), px(9))
             }
-            promptCard.addView(tvLivePill)
+            promptCard.addView(
+                tvStatusSlot,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            )
             col.addView(promptCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = px(14)
             })
 
-            // Quality check feedback banner (shown on error or warning)
-            val tvFeedback = TextView(activity).apply {
-                textSize = 12.5f
-                setLineSpacing(0f, 1.3f)
-                visibility = View.GONE
-                setPadding(px(12), px(8), px(12), px(8))
-            }
-            col.addView(tvFeedback, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = px(10)
-            })
-
-            fun applyPillStyle(text: String, fgLight: String, bgLight: String, fgDark: String, bgDark: String) {
-                tvLivePill.text = text
-                tvLivePill.setTextColor(Color.parseColor(if (night) fgDark else fgLight))
-                tvLivePill.background = boxBg(Color.parseColor(if (night) bgDark else bgLight), Color.TRANSPARENT, 999f)
+            fun setSlotStyle(text: String, fgLight: String, bgLight: String, fgDark: String, bgDark: String) {
+                tvStatusSlot.text = text
+                tvStatusSlot.setTextColor(Color.parseColor(if (night) fgDark else fgLight))
+                tvStatusSlot.background = boxBg(Color.parseColor(if (night) bgDark else bgLight), Color.TRANSPARENT, 10f)
             }
 
-            // Dual-mode 56dp primary record button (hold-to-speak OR tap-start / tap-stop)
-            val btnRecord = TextView(activity).apply {
-                text = "按住说话 / 点击录音"
-                textSize = 14.5f
+            fun setSlotReady() {
+                setSlotStyle("点击下方按钮后，用平时语速自然朗读", "#475569", "#F1F5F9", "#CBD5E1", "#1E293B")
+            }
+
+            setSlotReady()
+
+            // Single 56dp Primary Capsule Button (100% pure single-tap setOnClickListener!)
+            val btnPrimary = TextView(activity).apply {
+                textSize = 15f
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.WHITE)
                 gravity = Gravity.CENTER
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
                 fontFeatureSettings = "tnum"
                 minHeight = px(56)
-                background = rippleBg(Color.parseColor("#2563EB"), Color.TRANSPARENT, 28f)
-                setPadding(px(14), px(14), px(14), px(14))
                 isClickable = true
                 isFocusable = true
             }
 
-            fun beginEnrollRecording() {
-                if (analyzing || controller.isRecording()) return
+            val tvBottomHint = TextView(activity).apply {
+                text = "纯本地提取声纹特征，原始录音用完即删"
+                textSize = 11.5f
+                setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
+                gravity = Gravity.CENTER
+                setPadding(0, px(8), 0, px(2))
+            }
+
+            var hasSpokenInTurn = false
+            var lastTurnFailed = false
+
+            fun stylePrimaryReady(retry: Boolean) {
+                btnPrimary.isEnabled = true
+                btnPrimary.text = if (retry) "重新朗读本句" else "开始录入"
+                btnPrimary.setTextColor(Color.WHITE)
+                btnPrimary.background = rippleBg(Color.parseColor("#2563EB"), Color.TRANSPARENT, 28f)
+                btnPrimary.setPadding(px(16), px(14), px(16), px(14))
+                if (!retry) {
+                    UiFormatHelper.applyTintedChipStartIcon(btnPrimary, R.drawable.ic_voice_mic, Color.WHITE, sizeDp = 17f, gapDp = 6f)
+                } else {
+                    btnPrimary.setCompoundDrawablesRelative(null, null, null, null)
+                }
+                tvBottomHint.text = "纯本地提取声纹特征，原始录音用完即删"
+            }
+
+            fun stylePrimaryListeningWaiting() {
+                btnPrimary.isEnabled = true
+                btnPrimary.text = "暂停录入"
+                btnPrimary.setCompoundDrawablesRelative(null, null, null, null)
+                val fg = Color.parseColor(if (night) "#E2E8F0" else "#334155")
+                val bg = Color.parseColor(if (night) "#1E293B" else "#F1F5F9")
+                btnPrimary.setTextColor(fg)
+                btnPrimary.background = rippleBg(bg, cardDefaultBorder, 28f, 1f)
+                btnPrimary.setPadding(px(16), px(14), px(16), px(14))
+                tvBottomHint.text = "自然朗读即可，无需按住屏幕"
+            }
+
+            fun stylePrimaryListeningSpoken() {
+                btnPrimary.isEnabled = true
+                btnPrimary.text = "✓\uFE0E 我读完了"
+                btnPrimary.setCompoundDrawablesRelative(null, null, null, null)
+                btnPrimary.setTextColor(Color.WHITE)
+                btnPrimary.background = rippleBg(Color.parseColor("#047857"), Color.TRANSPARENT, 28f)
+                btnPrimary.setPadding(px(16), px(14), px(16), px(14))
+                tvBottomHint.text = "读完停顿自动下一句，也可随时点「我读完了」"
+            }
+
+            fun stylePrimaryAnalyzing() {
+                btnPrimary.isEnabled = false
+                btnPrimary.text = "正在处理…"
+                btnPrimary.setCompoundDrawablesRelative(null, null, null, null)
+                val fg = Color.parseColor(if (night) "#94A3B8" else "#475569")
+                val bg = Color.parseColor(if (night) "#1E293B" else "#E2E8F0")
+                btnPrimary.setTextColor(fg)
+                btnPrimary.background = boxBg(bg, Color.TRANSPARENT, 28f)
+                btnPrimary.setPadding(px(16), px(14), px(16), px(14))
+            }
+
+            stylePrimaryReady(retry = false)
+
+            fun beginEnrollListening() {
+                if (analyzing || controller.isRecording() || controller.isBusy() || released) return
                 if (VoiceSessionService.isRunning()) {
                     Toast.makeText(activity, "请先挂断通话后再录入或试测声纹", Toast.LENGTH_SHORT).show()
                     return
                 }
                 closeConfirmPending = false
-                autoAdvanceRunnable?.let { mainHandler.removeCallbacks(it) }
-                tvFeedback.visibility = View.GONE
-                btnRecord.text = "录音中 0.0s · 松手/再点结束"
-                btnRecord.background = rippleBg(Color.parseColor("#047857"), Color.TRANSPARENT, 28f)
-                btnRecord.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                justPassedSentenceCount = 0
+                lastTurnFailed = false
+                hasSpokenInTurn = false
+                cancelAutoAdvance()
+                lastLevelState = VoiceprintEnrollmentController.LiveLevelState.IDLE
                 lastLevelStateMs = 0L
+
+                tvPromptHint.text = if (idx >= 3) "高噪增强句 · 请继续自然朗读" else "请继续自然朗读"
+                promptCard.background = boxBg(cardFill, cardListeningBorder, 14f, 1.5f)
+                waveView.setListening(true)
+                setSlotStyle("正在等待你开口，请朗读上方句子…", "#1D4ED8", "#EFF6FF", "#93C5FD", "#172554")
+                stylePrimaryListeningWaiting()
+                btnPrimary.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+
                 controller.startEnrollCapture(
+                    autoStopOnSilence = true,
                     onLiveFeedback = { fb ->
+                        if (released || analyzing) return@startEnrollCapture
                         waveView.setLevel(fb.normalizedLevel)
-                        btnRecord.text = String.format(Locale.US, "录音中 %.1fs · 松手/再点结束", fb.elapsedMs / 1000f)
+                        if (fb.hasDetectedSpeech && !hasSpokenInTurn) {
+                            hasSpokenInTurn = true
+                            stylePrimaryListeningSpoken()
+                        }
                         val now = System.currentTimeMillis()
-                        if (fb.levelState != lastLevelState && (now - lastLevelStateMs) >= 350L) {
+                        if (fb.levelState != lastLevelState && (now - lastLevelStateMs) >= 300L) {
                             lastLevelState = fb.levelState
                             lastLevelStateMs = now
                             when (fb.levelState) {
                                 VoiceprintEnrollmentController.LiveLevelState.NORMAL ->
-                                    applyPillStyle("音量适中 · 保持当前距离", "#166534", "#F0FDF4", "#4ADE80", "#2422C55E")
+                                    setSlotStyle("正在清晰收音 · 读完稍作停顿即可", "#047857", "#ECFDF5", "#6EE7B7", "#0D2B22")
                                 VoiceprintEnrollmentController.LiveLevelState.TOO_QUIET ->
-                                    applyPillStyle("声音偏轻 · 请靠近手机麦克风", "#B91C1C", "#FEF2F2", "#FCA5A5", "#29EF4444")
+                                    setSlotStyle("声音略轻，请略微靠近手机继续读完", "#92400E", "#FFFBEB", "#FCD34D", "#2E2009")
                                 VoiceprintEnrollmentController.LiveLevelState.TOO_NOISY ->
-                                    applyPillStyle("环境较吵 · 建议换安静处或贴近话筒", "#92400E", "#FFFBEB", "#FBBF24", "#24F59E0B")
+                                    setSlotStyle("背景声音偏大，建议靠近麦克风朗读", "#92400E", "#FFFBEB", "#FCD34D", "#2E2009")
                                 VoiceprintEnrollmentController.LiveLevelState.CLIPPING ->
-                                    applyPillStyle("声音过近 · 略微拿远防失真", "#92400E", "#FFFBEB", "#FBBF24", "#24F59E0B")
+                                    setSlotStyle("声音略近，请稍拿远继续读完", "#92400E", "#FFFBEB", "#FCD34D", "#2E2009")
                                 VoiceprintEnrollmentController.LiveLevelState.IDLE -> Unit
                             }
                         }
                     },
                     onAnalyzing = {
+                        if (released) return@startEnrollCapture
                         analyzing = true
+                        waveView.setListening(false)
                         waveView.setLevel(0f)
-                        btnRecord.isEnabled = false
-                        btnRecord.text = "正在分析声纹特征…"
-                        btnRecord.background = rippleBg(Color.parseColor("#334155"), Color.TRANSPARENT, 28f)
+                        promptCard.background = boxBg(cardFill, cardDefaultBorder, 14f, 1f)
+                        setSlotStyle("正在提取声纹特征…", "#475569", "#F1F5F9", "#CBD5E1", "#1E293B")
+                        stylePrimaryAnalyzing()
                     },
                     onFinished = { outcome ->
+                        if (released) return@startEnrollCapture
+                        // Mandatory reset of live capture state BEFORE writing outcome into the single status slot
                         analyzing = false
-                        btnRecord.isEnabled = true
+                        hasSpokenInTurn = false
+                        lastLevelState = VoiceprintEnrollmentController.LiveLevelState.IDLE
+                        lastLevelStateMs = 0L
+                        waveView.setListening(false)
                         waveView.setLevel(0f)
+
                         if (outcome.accepted) {
-                            btnRecord.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                            lastTurnFailed = false
+                            justPassedSentenceCount = outcome.enrolledCount
+                            promptCard.background = boxBg(cardFill, cardListeningBorder, 14f, 1.5f)
+                            btnPrimary.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
                             if (outcome.warning) {
-                                tvFeedback.visibility = View.VISIBLE
-                                tvFeedback.text = outcome.message
-                                tvFeedback.setTextColor(Color.parseColor(if (night) "#FBBF24" else "#92400E"))
-                                tvFeedback.background = boxBg(Color.parseColor(if (night) "#24F59E0B" else "#FFFBEB"), Color.TRANSPARENT, 10f)
+                                setSlotStyle(
+                                    "✓\uFE0E 第 ${outcome.enrolledCount} 句已录入（环境略吵，建议下句靠近麦克风）",
+                                    "#92400E", "#FFFBEB", "#FCD34D", "#2E2009"
+                                )
                             } else {
-                                applyPillStyle("第 ${outcome.enrolledCount} 句清晰有效 ✓\uFE0E", "#166534", "#F0FDF4", "#4ADE80", "#2422C55E")
+                                setSlotStyle(
+                                    "✓\uFE0E 第 ${outcome.enrolledCount} 句已录入",
+                                    "#047857", "#ECFDF5", "#6EE7B7", "#0D2B22"
+                                )
                             }
-                            if (outcome.enrolledCount >= total) {
+                            if (outcome.enrolledCount >= targetCount) {
                                 val built = controller.commitEnrolledProfile()
                                 if (built.profile != null) {
                                     onProfileChanged()
                                     VoiceSessionService.sendCommand(activity, VoiceSessionService.ACTION_REFRESH_PREFS)
+                                    supplementMode = false
                                     stepVerify = true
-                                    renderStage()
+                                    val r = Runnable {
+                                        if (!released && sheet.isShowing) renderStage()
+                                    }
+                                    autoAdvanceRunnable = r
+                                    mainHandler.postDelayed(r, 550L)
                                 } else {
-                                    controller.resetSamples()
-                                    currentPromptIdx = 0
+                                    if (!supplementMode) {
+                                        controller.resetSamples()
+                                        currentPromptIdx = 0
+                                    } else {
+                                        while (controller.enrolledCount() >= VoiceprintMatcher.MAX_ENROLL_SAMPLES) {
+                                            controller.removeLastSample()
+                                        }
+                                        currentPromptIdx = controller.enrolledCount()
+                                            .coerceAtMost(VoiceprintEnrollmentController.PROMPTS.lastIndex)
+                                    }
                                     Toast.makeText(activity, built.errorMessage, Toast.LENGTH_LONG).show()
                                     renderStage()
                                 }
                             } else {
                                 currentPromptIdx = outcome.enrolledCount
+                                autoStartNextSentence = true
                                 val r = Runnable {
                                     if (!released && sheet.isShowing) renderStage()
                                 }
                                 autoAdvanceRunnable = r
-                                mainHandler.postDelayed(r, 650L)
+                                mainHandler.postDelayed(r, 700L)
                             }
                         } else {
-                            btnRecord.text = "重录本句（按住或点击）"
-                            btnRecord.background = rippleBg(Color.parseColor("#2563EB"), Color.TRANSPARENT, 28f)
-                            tvFeedback.visibility = View.VISIBLE
-                            tvFeedback.text = outcome.message
-                            tvFeedback.setTextColor(Color.parseColor(if (night) "#FCA5A5" else "#B91C1C"))
-                            tvFeedback.background = boxBg(Color.parseColor(if (night) "#29EF4444" else "#FEF2F2"), Color.TRANSPARENT, 10f)
+                            lastTurnFailed = true
+                            justPassedSentenceCount = 0
+                            promptCard.background = boxBg(cardFill, cardErrorBorder, 14f, 1.5f)
+                            setSlotStyle(outcome.message, "#B91C1C", "#FEF2F2", "#FCA5A5", "#3B1519")
+                            stylePrimaryReady(retry = true)
                         }
                     }
                 )
             }
 
-            var enrollTouchHandled = false
-            btnRecord.setOnTouchListener { v, ev ->
-                if (analyzing) return@setOnTouchListener true
-                when (ev.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        v.drawableHotspotChanged(ev.x, ev.y)
-                        v.isPressed = true
-                        holdStartMs = System.currentTimeMillis()
-                        if (!controller.isRecording()) {
-                            holdActive = true
-                            beginEnrollRecording()
-                        } else {
-                            holdActive = false
-                        }
-                        true
+            // Pure single-tap click handler (zero OnTouchListener / zero 450ms trap!)
+            btnPrimary.setOnClickListener {
+                if (analyzing) return@setOnClickListener
+                if (controller.isRecording() || controller.isBusy()) {
+                    if (hasSpokenInTurn) {
+                        // Synchronously enter analyzing state to eliminate double-tap race before IO loop exits.
+                        analyzing = true
+                        waveView.setListening(false)
+                        waveView.setLevel(0f)
+                        promptCard.background = boxBg(cardFill, cardDefaultBorder, 14f, 1f)
+                        setSlotStyle("正在提取声纹特征…", "#475569", "#F1F5F9", "#CBD5E1", "#1E293B")
+                        stylePrimaryAnalyzing()
+                        controller.stopRecordingEarly()
+                    } else {
+                        // User tapped "暂停录入" before speaking: cancel cleanly back to Ready state
+                        cancelAutoAdvance()
+                        autoStartNextSentence = false
+                        controller.cancelActiveCapture()
+                        lastLevelState = VoiceprintEnrollmentController.LiveLevelState.IDLE
+                        lastLevelStateMs = 0L
+                        waveView.setListening(false)
+                        waveView.setLevel(0f)
+                        promptCard.background = boxBg(cardFill, cardDefaultBorder, 14f, 1f)
+                        tvPromptHint.text = if (idx >= 3) "高噪增强句 · 请用平时自然语速朗读" else "请用平时自然语速朗读"
+                        setSlotReady()
+                        stylePrimaryReady(retry = lastTurnFailed)
                     }
-                    MotionEvent.ACTION_UP -> {
-                        v.isPressed = false
-                        val heldMs = System.currentTimeMillis() - holdStartMs
-                        if (holdActive && heldMs >= 450L) {
-                            // Press-and-hold release -> finish recording
-                            controller.stopRecordingEarly()
-                        } else if (!holdActive && controller.isRecording()) {
-                            // Second tap to stop
-                            controller.stopRecordingEarly()
-                        }
-                        holdActive = false
-                        enrollTouchHandled = true
-                        v.performClick()
-                        true
-                    }
-                    MotionEvent.ACTION_CANCEL -> {
-                        v.isPressed = false
-                        if (holdActive && controller.isRecording()) {
-                            controller.stopRecordingEarly()
-                        }
-                        holdActive = false
-                        true
-                    }
-                    else -> false
-                }
-            }
-            btnRecord.setOnClickListener {
-                // Consume synthetic performClick() from touch; only run toggle on TalkBack/keyboard click.
-                if (enrollTouchHandled) {
-                    enrollTouchHandled = false
-                    return@setOnClickListener
-                }
-                if (!analyzing) {
-                    if (controller.isRecording()) controller.stopRecordingEarly() else beginEnrollRecording()
+                } else {
+                    beginEnrollListening()
                 }
             }
 
-            col.addView(
-                btnRecord,
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = px(10)
-                }
-            )
+            col.addView(btnPrimary, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            col.addView(tvBottomHint, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
-            // Secondary action row: re-record previous / finish early (>= 3 samples)
-            if (doneCount > 0) {
+            // Optional secondary action row (重录上一句 / 补充模式提前保存)
+            val canRedoPrev = if (supplementMode) doneCount > supplementBaselineCount else doneCount > 0
+            val canSaveEarly = supplementMode && doneCount > supplementBaselineCount && controller.canFinishNow()
+            if (canRedoPrev || canSaveEarly) {
                 val secRow = LinearLayout(activity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER
+                    setPadding(0, px(6), 0, 0)
                 }
-                val btnRedoPrev = TextView(activity).apply {
-                    text = "重录上一句"
-                    textSize = 13f
-                    setTypeface(null, Typeface.BOLD)
-                    setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
-                    gravity = Gravity.CENTER
-                    minHeight = px(44)
-                    background = rippleBg(ContextCompat.getColor(activity, R.color.bg_input), Color.TRANSPARENT, 10f)
-                    setPadding(px(12), px(10), px(12), px(10))
-                    isClickable = true
-                    isFocusable = true
-                    setOnClickListener {
-                        if (analyzing || controller.isRecording()) return@setOnClickListener
-                        controller.removeLastSample()
-                        currentPromptIdx = controller.enrolledCount()
-                        renderStage()
-                    }
-                }
-                secRow.addView(btnRedoPrev, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-
-                if (controller.canFinishNow()) {
-                    val btnFinishNow = TextView(activity).apply {
-                        text = "直接完成（${doneCount}句）"
+                if (canRedoPrev) {
+                    val btnRedoPrev = TextView(activity).apply {
+                        text = "重录上一句"
                         textSize = 13f
                         setTypeface(null, Typeface.BOLD)
-                        setTextColor(Color.parseColor(if (night) "#34D399" else "#047857"))
+                        setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
                         gravity = Gravity.CENTER
-                        maxLines = 1
-                        ellipsize = TextUtils.TruncateAt.END
                         minHeight = px(44)
-                        background = rippleBg(
-                            Color.parseColor(if (night) "#2410B981" else "#ECFDF5"),
-                            Color.TRANSPARENT,
-                            10f
-                        )
-                        setPadding(px(8), px(10), px(8), px(10))
+                        background = rippleBg(ContextCompat.getColor(activity, R.color.bg_input), Color.TRANSPARENT, 10f)
+                        setPadding(px(14), px(10), px(14), px(10))
+                        isClickable = true
+                        isFocusable = true
+                        setOnClickListener {
+                            if (analyzing || controller.isRecording()) return@setOnClickListener
+                            cancelAutoAdvance()
+                            autoStartNextSentence = false
+                            justPassedSentenceCount = 0
+                            controller.removeLastSample()
+                            currentPromptIdx = controller.enrolledCount()
+                            renderStage()
+                        }
+                    }
+                    secRow.addView(btnRedoPrev, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                }
+                if (canSaveEarly) {
+                    val btnSaveNow = TextView(activity).apply {
+                        text = "保存当前 ${doneCount} 句"
+                        textSize = 13f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(Color.parseColor(if (night) "#6EE7B7" else "#047857"))
+                        gravity = Gravity.CENTER
+                        minHeight = px(44)
+                        background = rippleBg(Color.parseColor(if (night) "#0D2B22" else "#ECFDF5"), Color.TRANSPARENT, 10f)
+                        setPadding(px(12), px(10), px(12), px(10))
                         isClickable = true
                         isFocusable = true
                         setOnClickListener {
@@ -625,6 +730,7 @@ object VoiceprintEnrollSheetHelper {
                             if (built.profile != null) {
                                 onProfileChanged()
                                 VoiceSessionService.sendCommand(activity, VoiceSessionService.ACTION_REFRESH_PREFS)
+                                supplementMode = false
                                 stepVerify = true
                                 renderStage()
                             } else {
@@ -633,64 +739,66 @@ object VoiceprintEnrollSheetHelper {
                         }
                     }
                     secRow.addView(
-                        btnFinishNow,
-                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f).apply {
-                            marginStart = px(8)
+                        btnSaveNow,
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            if (canRedoPrev) marginStart = px(8)
                         }
                     )
                 }
                 col.addView(secRow)
             }
+
+            if (autoStartNextSentence) {
+                autoStartNextSentence = false
+                col.post {
+                    if (!released && sheet.isShowing && !stepVerify && !controller.isRecording() && !analyzing) {
+                        beginEnrollListening()
+                    }
+                }
+            }
             return col
         }
 
-        // --- Stage 2: Enrolled Success & Instant Match Verify View ---
+        // --- Stage 2: Enrolled Success & Pure Single-Tap Instant Match Verify View ---
         fun buildVerifyView(): View {
             val count = VoiceprintStore.enrolledSampleCount(activity)
-            tvTitle.text = "声纹识别效果试测"
+            tvTitle.text = "声纹识别试测"
 
             val col = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(0, px(2), 0, px(8))
+                setPadding(0, px(2), 0, px(6))
             }
 
-            // Summary banner
+            // Accomplished banner
             val banner = LinearLayout(activity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
+                orientation = LinearLayout.VERTICAL
                 background = boxBg(
-                    Color.parseColor(if (night) "#2410B981" else "#ECFDF5"),
-                    Color.TRANSPARENT,
-                    12f
+                    Color.parseColor(if (night) "#0D2B22" else "#ECFDF5"),
+                    Color.parseColor(if (night) "#1A4D3E" else "#A7F3D0"),
+                    12f,
+                    1f
                 )
-                setPadding(px(12), px(10), px(12), px(10))
+                setPadding(px(14), px(11), px(14), px(11))
             }
             banner.addView(TextView(activity).apply {
-                text = "✓\uFE0E"
-                textSize = 15f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor(if (night) "#34D399" else "#047857"))
-                setPadding(0, 0, px(8), 0)
-            })
-            val bannerCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-            bannerCol.addView(TextView(activity).apply {
-                text = "本人声纹已录入（$count 句样本）"
+                text = "✓\uFE0E 本人声纹已生效（已录入 $count 句）"
                 textSize = 13.5f
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor(if (night) "#34D399" else "#047857"))
+                setTextColor(Color.parseColor(if (night) "#6EE7B7" else "#047857"))
+                fontFeatureSettings = "tnum"
             })
-            bannerCol.addView(TextView(activity).apply {
-                text = "现在说一句话验证本人命中，也可让旁人或外放说话测试自动拦截"
+            banner.addView(TextView(activity).apply {
+                text = "现在自然说一句即可验证本人识别效果，也可让旁人说话测试防误打断拦截"
                 textSize = 11.5f
                 setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
-                setPadding(0, px(2), 0, 0)
+                setLineSpacing(0f, 1.3f)
+                setPadding(0, px(4), 0, 0)
             })
-            banner.addView(bannerCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             col.addView(banner, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = px(12)
             })
 
-            // Verify card with live gauge
+            // Verify card
             val card = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
                 background = boxBg(
@@ -700,142 +808,234 @@ object VoiceprintEnrollSheetHelper {
                 )
                 setPadding(px(14), px(14), px(14), px(14))
             }
-            val waveView = VoiceLevelWaveView(activity, night)
-            card.addView(waveView, LinearLayout.LayoutParams(px(140), px(40)).apply {
+            val waveView = VoiceLevelWaveView(activity, night).apply {
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
+            card.addView(waveView, LinearLayout.LayoutParams(px(156), px(42)).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
                 bottomMargin = px(10)
             })
 
-            val gaugeView = MatchGaugeView(activity, night)
             val sens = VoiceModelPluginStore.getBargeInSensitivityEnum(activity)
             val curProf = VoiceBargeInConfig.profileFor(sens, VoiceBargeInConfig.BargeInAudioRoute.ROUTE_SPEAKER_AEC, true)
-            gaugeView.setResult(0, VoiceprintMatcher.scoreToDisplayPercent(curProf.voiceprintBaseThreshold), false)
-            card.addView(gaugeView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(18)).apply {
-                bottomMargin = px(8)
-            })
+            val defaultThreshPct = VoiceprintMatcher.scoreToDisplayPercent(curProf.voiceprintBaseThreshold)
 
-            val tvScoreResult = TextView(activity).apply {
-                text = "当前档位（${sens.displayLabel}）放行阈值：${VoiceprintMatcher.scoreToDisplayPercent(curProf.voiceprintBaseThreshold)}%"
-                textSize = 13f
+            val metricRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, 0, 0, px(4))
+            }
+            val tvScoreMetric = TextView(activity).apply {
+                text = "匹配度 --"
+                textSize = 12.5f
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
-                gravity = Gravity.CENTER
                 fontFeatureSettings = "tnum"
-                setLineSpacing(0f, 1.3f)
             }
-            card.addView(tvScoreResult, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            val tvThreshMetric = TextView(activity).apply {
+                text = "当前档位放行线 $defaultThreshPct%"
+                textSize = 12f
+                setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
+                fontFeatureSettings = "tnum"
+                gravity = Gravity.END
+            }
+            metricRow.addView(tvScoreMetric, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            metricRow.addView(tvThreshMetric)
+            card.addView(metricRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+            val gaugeView = MatchGaugeView(activity, night)
+            gaugeView.setResult(0, defaultThreshPct, false)
+            card.addView(gaugeView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(18)).apply {
+                bottomMargin = px(10)
+            })
+
+            val tvVerifySlot = TextView(activity).apply {
+                text = "点击下方「开始试测」，用平时语速自然说一句"
+                textSize = 12.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor(if (night) "#CBD5E1" else "#475569"))
+                background = boxBg(Color.parseColor(if (night) "#1E293B" else "#F1F5F9"), Color.TRANSPARENT, 10f)
+                gravity = Gravity.CENTER
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                fontFeatureSettings = "tnum"
+                setPadding(px(12), px(9), px(12), px(9))
+            }
+            card.addView(tvVerifySlot, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = px(12)
             })
 
             val btnTest = TextView(activity).apply {
-                text = "按住或点击说一句试测"
-                textSize = 14f
+                text = "开始试测"
+                textSize = 14.5f
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(Color.WHITE)
                 gravity = Gravity.CENTER
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
                 fontFeatureSettings = "tnum"
-                minHeight = px(48)
-                background = rippleBg(Color.parseColor("#2563EB"), Color.TRANSPARENT, 24f)
+                minHeight = px(52)
+                background = rippleBg(Color.parseColor("#2563EB"), Color.TRANSPARENT, 26f)
                 setPadding(px(16), px(12), px(16), px(12))
                 isClickable = true
                 isFocusable = true
             }
+            UiFormatHelper.applyTintedChipStartIcon(btnTest, R.drawable.ic_voice_mic, Color.WHITE, sizeDp = 16f, gapDp = 6f)
 
-            fun beginVerifyRecording() {
-                if (analyzing || controller.isRecording()) return
+            fun styleVerifySlot(text: String, fgLight: String, bgLight: String, fgDark: String, bgDark: String) {
+                tvVerifySlot.text = text
+                tvVerifySlot.setTextColor(Color.parseColor(if (night) fgDark else fgLight))
+                tvVerifySlot.background = boxBg(Color.parseColor(if (night) bgDark else bgLight), Color.TRANSPARENT, 10f)
+            }
+
+            fun styleVerifyAnalyzing() {
+                analyzing = true
+                waveView.setListening(false)
+                waveView.setLevel(0f)
+                btnTest.isEnabled = false
+                btnTest.text = "正在比对声纹…"
+                btnTest.setCompoundDrawablesRelative(null, null, null, null)
+                val fg = Color.parseColor(if (night) "#94A3B8" else "#475569")
+                val bg = Color.parseColor(if (night) "#1E293B" else "#E2E8F0")
+                btnTest.setTextColor(fg)
+                btnTest.background = boxBg(bg, Color.TRANSPARENT, 26f)
+                styleVerifySlot("正在计算声纹匹配度…", "#475569", "#F1F5F9", "#CBD5E1", "#1E293B")
+            }
+
+            fun beginVerifyListening() {
+                if (analyzing || controller.isRecording() || controller.isBusy() || released) return
                 if (VoiceSessionService.isRunning()) {
                     Toast.makeText(activity, "请先挂断通话后再录入或试测声纹", Toast.LENGTH_SHORT).show()
                     return
                 }
-                btnTest.text = "试测录音中 0.0s（松手或再点结束）"
-                btnTest.background = rippleBg(Color.parseColor("#047857"), Color.TRANSPARENT, 24f)
+                var verifySpokenShown = false
+                waveView.setListening(true)
+                btnTest.text = "说完自动出分 · 点此结束"
+                btnTest.setCompoundDrawablesRelative(null, null, null, null)
+                btnTest.background = rippleBg(Color.parseColor("#047857"), Color.TRANSPARENT, 26f)
+                btnTest.setPadding(px(16), px(12), px(16), px(12))
+                styleVerifySlot("正在聆听，请自然说一句话…", "#1D4ED8", "#EFF6FF", "#93C5FD", "#172554")
+                btnTest.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+
                 controller.startVerifyTestCapture(
+                    autoStopOnSilence = true,
                     onLiveFeedback = { fb ->
+                        if (released || analyzing) return@startVerifyTestCapture
                         waveView.setLevel(fb.normalizedLevel)
-                        btnTest.text = String.format(Locale.US, "试测录音中 %.1fs（松手或再点结束）", fb.elapsedMs / 1000f)
+                        if (fb.hasDetectedSpeech && !verifySpokenShown) {
+                            verifySpokenShown = true
+                            styleVerifySlot("正在清晰收音 · 说完稍作停顿自动出分", "#047857", "#ECFDF5", "#6EE7B7", "#0D2B22")
+                        }
                     },
                     onAnalyzing = {
-                        analyzing = true
-                        waveView.setLevel(0f)
-                        btnTest.isEnabled = false
-                        btnTest.text = "正在比对声纹匹配度…"
-                        btnTest.background = rippleBg(Color.parseColor("#334155"), Color.TRANSPARENT, 24f)
+                        if (released) return@startVerifyTestCapture
+                        styleVerifyAnalyzing()
                     },
                     onFinished = { out ->
+                        if (released) return@startVerifyTestCapture
                         analyzing = false
-                        btnTest.isEnabled = true
-                        btnTest.text = "再次说一句试测"
-                        btnTest.background = rippleBg(Color.parseColor("#2563EB"), Color.TRANSPARENT, 24f)
+                        waveView.setListening(false)
                         waveView.setLevel(0f)
+                        btnTest.isEnabled = true
+                        btnTest.text = "开始试测"
+                        btnTest.setTextColor(Color.WHITE)
+                        btnTest.background = rippleBg(Color.parseColor("#2563EB"), Color.TRANSPARENT, 26f)
+                        btnTest.setPadding(px(16), px(12), px(16), px(12))
+                        UiFormatHelper.applyTintedChipStartIcon(btnTest, R.drawable.ic_voice_mic, Color.WHITE, sizeDp = 16f, gapDp = 6f)
+
                         gaugeView.setResult(out.scorePercent, out.thresholdPercent, out.matched)
-                        tvScoreResult.text = out.message
-                        tvScoreResult.setTextColor(
-                            if (!out.ok) {
-                                Color.parseColor(if (night) "#FCA5A5" else "#B91C1C")
-                            } else if (out.matched) {
-                                Color.parseColor(if (night) "#34D399" else "#047857")
-                            } else {
-                                Color.parseColor(if (night) "#FBBF24" else "#B45309")
-                            }
-                        )
+                        tvThreshMetric.text = "当前档位放行线 ${out.thresholdPercent}%"
+                        if (!out.ok) {
+                            tvScoreMetric.text = "匹配度 --"
+                            tvScoreMetric.setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
+                            styleVerifySlot(out.message, "#B91C1C", "#FEF2F2", "#FCA5A5", "#3B1519")
+                        } else if (out.matched) {
+                            tvScoreMetric.text = "匹配度 ${out.scorePercent}%"
+                            tvScoreMetric.setTextColor(Color.parseColor(if (night) "#6EE7B7" else "#047857"))
+                            styleVerifySlot(out.message, "#047857", "#ECFDF5", "#6EE7B7", "#0D2B22")
+                        } else {
+                            tvScoreMetric.text = "匹配度 ${out.scorePercent}%"
+                            tvScoreMetric.setTextColor(Color.parseColor(if (night) "#FCD34D" else "#92400E"))
+                            styleVerifySlot(out.message, "#92400E", "#FFFBEB", "#FCD34D", "#2E2009")
+                        }
                     }
                 )
             }
 
-            var vHoldStart = 0L
-            var vHoldActive = false
-            var verifyTouchHandled = false
-            btnTest.setOnTouchListener { v, ev ->
-                if (analyzing) return@setOnTouchListener true
-                when (ev.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        v.drawableHotspotChanged(ev.x, ev.y)
-                        v.isPressed = true
-                        vHoldStart = System.currentTimeMillis()
-                        if (!controller.isRecording()) {
-                            vHoldActive = true
-                            beginVerifyRecording()
-                        } else {
-                            vHoldActive = false
-                        }
-                        true
-                    }
-                    MotionEvent.ACTION_UP -> {
-                        v.isPressed = false
-                        val held = System.currentTimeMillis() - vHoldStart
-                        if (vHoldActive && held >= 450L) {
-                            controller.stopRecordingEarly()
-                        } else if (!vHoldActive && controller.isRecording()) {
-                            controller.stopRecordingEarly()
-                        }
-                        vHoldActive = false
-                        verifyTouchHandled = true
-                        v.performClick()
-                        true
-                    }
-                    MotionEvent.ACTION_CANCEL -> {
-                        v.isPressed = false
-                        if (vHoldActive && controller.isRecording()) controller.stopRecordingEarly()
-                        vHoldActive = false
-                        true
-                    }
-                    else -> false
-                }
-            }
+            // Pure single-tap click handler
             btnTest.setOnClickListener {
-                if (verifyTouchHandled) {
-                    verifyTouchHandled = false
-                    return@setOnClickListener
-                }
-                if (!analyzing) {
-                    if (controller.isRecording()) controller.stopRecordingEarly() else beginVerifyRecording()
+                if (analyzing) return@setOnClickListener
+                if (controller.isRecording() || controller.isBusy()) {
+                    styleVerifyAnalyzing()
+                    controller.stopRecordingEarly()
+                } else {
+                    beginVerifyListening()
                 }
             }
 
             card.addView(btnTest, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             col.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = px(14)
+                bottomMargin = px(12)
             })
+
+            // Optional +2 noise-hardening card (only shown when enrolledCount < 5)
+            if (count in VoiceprintMatcher.MIN_ENROLL_SAMPLES until VoiceprintMatcher.MAX_ENROLL_SAMPLES) {
+                val remain = VoiceprintMatcher.MAX_ENROLL_SAMPLES - count
+                val supCard = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = rippleBg(
+                        ContextCompat.getColor(activity, R.color.bg_card),
+                        ContextCompat.getColor(activity, R.color.border_subtle),
+                        12f
+                    )
+                    setPadding(px(14), px(10), px(12), px(10))
+                    minimumHeight = px(52)
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        if (analyzing || controller.isRecording()) return@setOnClickListener
+                        val loaded = controller.loadExistingSamplesIntoSession()
+                        if (loaded >= VoiceprintMatcher.MIN_ENROLL_SAMPLES) {
+                            supplementMode = true
+                            supplementBaselineCount = loaded
+                            currentPromptIdx = loaded.coerceAtMost(VoiceprintEnrollmentController.PROMPTS.lastIndex)
+                            justPassedSentenceCount = 0
+                            autoStartNextSentence = false
+                            stepVerify = false
+                            renderStage()
+                        }
+                    }
+                }
+                val supTextCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+                supTextCol.addView(TextView(activity).apply {
+                    text = "补充 $remain 句增强抗噪（可选）"
+                    textSize = 13.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
+                })
+                supTextCol.addView(TextView(activity).apply {
+                    text = "经常车载或户外使用时推荐"
+                    textSize = 11.5f
+                    setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
+                    setPadding(0, px(2), 0, 0)
+                })
+                supCard.addView(supTextCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = px(8)
+                })
+                supCard.addView(TextView(activity).apply {
+                    text = "去补充"
+                    textSize = 13f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(ContextCompat.getColor(activity, R.color.accent_blue_text))
+                    gravity = Gravity.CENTER
+                    minHeight = px(44)
+                    setPadding(px(8), px(8), px(4), px(8))
+                })
+                col.addView(supCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = px(12)
+                })
+            }
 
             // Bottom 48dp action bar
             val footer = LinearLayout(activity).apply {
@@ -858,14 +1058,19 @@ object VoiceprintEnrollSheetHelper {
                 isFocusable = true
                 setOnClickListener {
                     if (analyzing || controller.isRecording()) return@setOnClickListener
+                    cancelAutoAdvance()
                     controller.resetSamples()
+                    supplementMode = false
+                    supplementBaselineCount = 0
                     currentPromptIdx = 0
+                    justPassedSentenceCount = 0
+                    autoStartNextSentence = false
                     stepVerify = false
                     renderStage()
                 }
             }
             val btnDone = TextView(activity).apply {
-                text = "完成并启用"
+                text = "完成"
                 textSize = 13.5f
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(Color.WHITE)
@@ -906,7 +1111,16 @@ object VoiceprintEnrollSheetHelper {
         renderStage()
 
         sheet.setContentView(root)
-        if (!ThemeHelper.safeShowSheet(activity, sheet)) {
+        val shown = GlobalMoreSheetHelper.safeShowMenuChainSheet(
+            activity = activity,
+            dialog = sheet,
+            replacePrevious = false,
+            canDismissOnBack = {
+                attemptCloseSheet()
+                false
+            }
+        )
+        if (!shown) {
             cleanupResources()
             return null
         }
@@ -914,22 +1128,38 @@ object VoiceprintEnrollSheetHelper {
     }
 
     /**
-     * 16-bar symmetric damped audio waveform indicator (respects system reduced-motion setting).
+     * 16-bar symmetric damped 50fps waveform indicator (emerald when listening, muted slate when idle;
+     * respects system reduced-motion setting).
      */
     private class VoiceLevelWaveView(context: Context, private val night: Boolean) : View(context) {
         private val barCount = 16
         private val dp = resources.displayMetrics.density
         private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = Color.parseColor(if (night) "#60A5FA" else "#2563EB")
+            color = Color.parseColor(if (night) "#475569" else "#CBD5E1")
+        }
+        private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor(if (night) "#334155" else "#E2E8F0")
         }
         private val rect = RectF()
         private var smoothedLevel = 0f
+        private var listening = false
+
+        fun setListening(active: Boolean) {
+            if (listening == active) return
+            listening = active
+            barPaint.color = if (active) {
+                Color.parseColor(if (night) "#34D399" else "#047857")
+            } else {
+                Color.parseColor(if (night) "#475569" else "#CBD5E1")
+            }
+            invalidate()
+        }
 
         fun setLevel(level: Float) {
             val clamped = level.coerceIn(0f, 1f)
             smoothedLevel = if (ValueAnimator.areAnimatorsEnabled()) {
-                smoothedLevel * 0.55f + clamped * 0.45f
+                smoothedLevel * 0.45f + clamped * 0.55f
             } else {
                 clamped
             }
@@ -941,13 +1171,9 @@ object VoiceprintEnrollSheetHelper {
             val w = width.toFloat()
             val h = height.toFloat()
             if (w <= 0f || h <= 0f) return
-            // Respect system reduced-motion setting: render a calm static horizontal level meter.
             if (!ValueAnimator.areAnimatorsEnabled()) {
                 val trackH = 8f * dp
                 val top = (h - trackH) * 0.5f
-                val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = Color.parseColor(if (night) "#334155" else "#E2E8F0")
-                }
                 rect.set(0f, top, w, top + trackH)
                 canvas.drawRoundRect(rect, trackH * 0.5f, trackH * 0.5f, trackPaint)
                 val fillW = (w * smoothedLevel.coerceIn(0.06f, 1f))
@@ -956,7 +1182,7 @@ object VoiceprintEnrollSheetHelper {
                 return
             }
             val barW = 4f * dp
-            val gap = 4f * dp
+            val gap = 4.5f * dp
             val totalW = barCount * barW + (barCount - 1) * gap
             val startX = ((w - totalW) * 0.5f).coerceAtLeast(0f)
             val centerIdx = (barCount - 1) / 2f
@@ -964,7 +1190,7 @@ object VoiceprintEnrollSheetHelper {
             val maxH = (h - 4f * dp).coerceAtLeast(minH)
             for (i in 0 until barCount) {
                 val dist = abs(i - centerIdx) / centerIdx
-                val envelope = (1f - dist * 0.65f).coerceIn(0.2f, 1f)
+                val envelope = (1f - dist * 0.62f).coerceIn(0.22f, 1f)
                 val barH = (minH + (maxH - minH) * smoothedLevel * envelope).coerceIn(minH, maxH)
                 val left = startX + i * (barW + gap)
                 val top = (h - barH) * 0.5f
@@ -975,7 +1201,7 @@ object VoiceprintEnrollSheetHelper {
     }
 
     /**
-     * Horizontal 8dp match gauge with threshold marker (`voice_bargein_voiceprint_ui_design.md` §3.3).
+     * Horizontal 8dp match gauge with threshold marker.
      */
     private class MatchGaugeView(context: Context, private val night: Boolean) : View(context) {
         init {

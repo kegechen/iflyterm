@@ -1511,6 +1511,7 @@ object AppUpdateManager {
             context = activity,
             title = title,
             subtitle = subtitle,
+            badgeText = if (isBetaRelease) "体验版" else "",
             message = msg,
             positiveText = positiveText,
             neutralText = "忽略此版本",

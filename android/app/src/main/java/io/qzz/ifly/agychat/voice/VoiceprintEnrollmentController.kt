@@ -15,10 +15,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Arrays
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.math.abs
-import kotlin.math.log10
-import kotlin.math.sqrt
 
 /**
  * Self-contained controller for 3–5 sentence on-device voiceprint enrollment and instant
@@ -31,14 +29,14 @@ class VoiceprintEnrollmentController(
 ) {
     companion object {
         val PROMPTS: List<String> = listOf(
-            "帮我看一下刚才的构建日志",
-            "先停一下，我补充一个需求",
-            "把这段代码改小一点再测一遍",
-            "今天先整理重点，稍后统一提交",
-            "声音清晰平稳，现在开始录音"
+            "你好，帮我看一下当前任务的最新进展",
+            "先暂停一下，我想补充一个修改要求",
+            "确认没有问题，可以按这个方案继续执行",
+            "把刚才的报错日志整理一下发给我",
+            "现在不要改动代码，先帮我分析原因"
         )
-        private const val SAMPLE_RATE = VoiceBargeInConfig.SAMPLE_RATE_HZ
-        private const val MAX_RECORD_MS = 6000
+        private const val SAMPLE_RATE = VoiceprintEnrollmentAnalyzer.SAMPLE_RATE
+        private const val MAX_RECORD_MS = VoiceprintEnrollmentAnalyzer.MAX_RECORD_MS
     }
 
     enum class LiveLevelState {
@@ -52,7 +50,8 @@ class VoiceprintEnrollmentController(
     data class LiveCaptureFeedback(
         val elapsedMs: Int,
         val normalizedLevel: Float,
-        val levelState: LiveLevelState
+        val levelState: LiveLevelState,
+        val hasDetectedSpeech: Boolean = false
     )
 
     data class EnrollAttemptOutcome(
@@ -70,11 +69,12 @@ class VoiceprintEnrollmentController(
         val message: String
     )
 
+    private val inFlight = AtomicBoolean(false)
     private val recording = AtomicBoolean(false)
+    private val recordLock = Any()
     private val releaseLock = Any()
     @Volatile
     private var released: Boolean = false
-    @Volatile
     private var activeRecord: AudioRecord? = null
     private var captureJob: Job? = null
     @Volatile
@@ -84,6 +84,24 @@ class VoiceprintEnrollmentController(
     fun enrolledCount(): Int = synchronized(samples) { samples.size }
 
     fun canFinishNow(): Boolean = enrolledCount() >= VoiceprintMatcher.MIN_ENROLL_SAMPLES
+
+    /**
+     * Loads previously saved owner voiceprint samples into the active session so the user can
+     * append 2 optional noise-hardening sentences (4 & 5) without re-recording 1–3.
+     */
+    fun loadExistingSamplesIntoSession(): Int {
+        val existing = VoiceprintStore.load(context) ?: return 0
+        synchronized(samples) {
+            for (s in samples) {
+                Arrays.fill(s.embedding, 0f)
+            }
+            samples.clear()
+            for (s in existing.samples.take(VoiceprintMatcher.MAX_ENROLL_SAMPLES)) {
+                samples.add(s.copy(embedding = s.embedding.copyOf()))
+            }
+            return samples.size
+        }
+    }
 
     fun resetSamples() {
         synchronized(samples) {
@@ -105,9 +123,13 @@ class VoiceprintEnrollmentController(
 
     fun isRecording(): Boolean = recording.get()
 
+    fun isBusy(): Boolean = inFlight.get()
+
     fun stopRecordingEarly() {
         recording.set(false)
-        runCatching { activeRecord?.stop() }
+        synchronized(recordLock) {
+            runCatching { activeRecord?.stop() }
+        }
     }
 
     /** Called from Lifecycle.onStop / dismiss: cancels pending IO init and stops active capture cleanly. */
@@ -115,7 +137,9 @@ class VoiceprintEnrollmentController(
         recording.set(false)
         captureJob?.cancel()
         captureJob = null
-        runCatching { activeRecord?.stop() }
+        synchronized(recordLock) {
+            runCatching { activeRecord?.stop() }
+        }
     }
 
     private fun ensureEngineLoaded(): SpeakerVerifyEngine {
@@ -146,40 +170,62 @@ class VoiceprintEnrollmentController(
     }
 
     /**
-     * Records a single enrollment utterance (1.2s–6.0s), validates duration/VAD/SNR/clipping/speaker
+     * Records a single enrollment utterance (auto-stopping on speech>=1.4s + silence>=0.7s or
+     * manual finish, max 6.0s), trims silence, linearly normalizes RMS, validates quality & speaker
      * consistency, and appends the normalized 192-dim vector if accepted.
      */
     @SuppressLint("MissingPermission")
     fun startEnrollCapture(
+        autoStopOnSilence: Boolean = true,
         onLiveFeedback: (LiveCaptureFeedback) -> Unit,
         onAnalyzing: () -> Unit,
         onFinished: (EnrollAttemptOutcome) -> Unit
     ) {
-        if (recording.get()) return
-        captureJob?.cancel()
+        if (released || !inFlight.compareAndSet(false, true)) return
+        recording.set(true)
         captureJob = scope.launch(Dispatchers.IO) {
-            var pcm: FloatArray? = null
+            var rawPcm: FloatArray? = null
+            var preparedPcm: FloatArray? = null
             try {
-                val captured = captureUtteranceBlocking(onLiveFeedback)
-                pcm = captured.pcm
+                val captured = captureUtteranceBlocking(autoStopOnSilence, onLiveFeedback)
+                rawPcm = captured.pcm
                 withContext(Dispatchers.Main) { onAnalyzing() }
+
+                val analysis = VoiceprintEnrollmentAnalyzer.analyzeAndPrepare(
+                    pcm = captured.pcm,
+                    maxOutputMs = VoiceprintMatcher.OPTIMAL_CAPTURE_MS,
+                    sampleRateHz = SAMPLE_RATE
+                )
+                preparedPcm = analysis.preparedPcm
+
                 val eng = ensureEngineLoaded()
-                val trimWindow = extractEnergyDenseWindow(captured.pcm, VoiceprintMatcher.OPTIMAL_CAPTURE_MS)
-                val rawEmb = try {
-                    eng.extractEmbedding(trimWindow, SAMPLE_RATE)
-                } finally {
-                    Arrays.fill(trimWindow, 0f)
+                val rawEmb = if (analysis.preparedPcm.isNotEmpty() &&
+                    analysis.speechDurationMs >= VoiceprintMatcher.MIN_SPEECH_DURATION_MS &&
+                    analysis.vadRatio >= VoiceprintMatcher.MIN_VAD_RATIO
+                ) {
+                    eng.extractEmbedding(analysis.preparedPcm, SAMPLE_RATE)
+                } else {
+                    null
                 }
+
                 val existingSnapshot = synchronized(samples) { samples.toList() }
                 val check = VoiceprintMatcher.validateEnrollmentSample(
-                    speechDurationMs = captured.speechDurationMs,
-                    vadRatio = captured.vadRatio,
-                    snrDb = captured.snrDb,
-                    clippingRatio = captured.clippingRatio,
+                    speechDurationMs = analysis.speechDurationMs,
+                    vadRatio = analysis.vadRatio,
+                    snrDb = analysis.snrDb,
+                    clippingRatio = analysis.clippingRatio,
                     rawEmbedding = rawEmb,
                     existingSamples = existingSnapshot,
                     expectedDim = eng.embeddingDim()
                 )
+                logSanitizedDiag(
+                    tag = "vp_enroll",
+                    audioSourceLabel = captured.audioSourceLabel,
+                    analysis = analysis,
+                    sim = check.consistencySim,
+                    status = check.status.name
+                )
+
                 val accepted = check.status == VoiceprintMatcher.SampleCheckStatus.ACCEPT ||
                     check.status == VoiceprintMatcher.SampleCheckStatus.ACCEPT_WITH_NOISE_WARNING
                 val warning = check.status == VoiceprintMatcher.SampleCheckStatus.ACCEPT_WITH_NOISE_WARNING
@@ -189,8 +235,8 @@ class VoiceprintEnrollmentController(
                         samples.add(
                             VoiceprintMatcher.VoiceprintSample(
                                 id = nextId,
-                                snrDb = captured.snrDb,
-                                durationMs = captured.speechDurationMs,
+                                snrDb = analysis.snrDb,
+                                durationMs = analysis.speechDurationMs,
                                 embedding = check.normalizedEmbedding
                             )
                         )
@@ -205,7 +251,7 @@ class VoiceprintEnrollmentController(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
-                DiagLogStore.log("Voice", "voiceprint enroll capture err: ${t.javaClass.simpleName}:${t.message?.take(80)}")
+                DiagLogStore.log("Voice", "vp_enroll err=${t.javaClass.simpleName}:${t.message?.take(80)}")
                 withContext(Dispatchers.Main) {
                     onFinished(
                         EnrollAttemptOutcome(
@@ -217,7 +263,10 @@ class VoiceprintEnrollmentController(
                     )
                 }
             } finally {
-                pcm?.let { Arrays.fill(it, 0f) }
+                recording.set(false)
+                inFlight.set(false)
+                rawPcm?.let { Arrays.fill(it, 0f) }
+                preparedPcm?.let { Arrays.fill(it, 0f) }
             }
         }
     }
@@ -243,47 +292,92 @@ class VoiceprintEnrollmentController(
     }
 
     /**
-     * Records a live test sentence and compares it against the stored encrypted owner voiceprint
-     * using the user's currently selected sensitivity tier.
+     * Records a live test sentence (auto-stopping on silence or manual tap) and compares it
+     * against the stored encrypted owner voiceprint using the user's current sensitivity tier.
      */
     @SuppressLint("MissingPermission")
     fun startVerifyTestCapture(
+        autoStopOnSilence: Boolean = true,
         onLiveFeedback: (LiveCaptureFeedback) -> Unit,
         onAnalyzing: () -> Unit,
         onFinished: (VerifyTestOutcome) -> Unit
     ) {
-        if (recording.get()) return
-        captureJob?.cancel()
+        if (released || !inFlight.compareAndSet(false, true)) return
+        recording.set(true)
         captureJob = scope.launch(Dispatchers.IO) {
-            var pcm: FloatArray? = null
+            var rawPcm: FloatArray? = null
+            var preparedPcm: FloatArray? = null
             try {
                 val profile = VoiceprintStore.load(context)
                     ?: throw IllegalStateException("尚未录入本人声纹")
-                val captured = captureUtteranceBlocking(onLiveFeedback)
-                pcm = captured.pcm
+                val captured = captureUtteranceBlocking(autoStopOnSilence, onLiveFeedback)
+                rawPcm = captured.pcm
                 withContext(Dispatchers.Main) { onAnalyzing() }
-                val eng = ensureEngineLoaded()
-                val trimWindow = extractEnergyDenseWindow(captured.pcm, 2400)
-                val rawEmb = try {
-                    eng.extractEmbedding(trimWindow, SAMPLE_RATE)
-                } finally {
-                    Arrays.fill(trimWindow, 0f)
-                }
+
+                val analysis = VoiceprintEnrollmentAnalyzer.analyzeAndPrepare(
+                    pcm = captured.pcm,
+                    maxOutputMs = 2400,
+                    sampleRateHz = SAMPLE_RATE
+                )
+                preparedPcm = analysis.preparedPcm
+
                 val sens = VoiceModelPluginStore.getBargeInSensitivityEnum(context)
+                val baseThreshPct = VoiceprintMatcher.scoreToDisplayPercent(
+                    VoiceBargeInConfig.profileFor(
+                        sensitivity = sens,
+                        route = VoiceBargeInConfig.BargeInAudioRoute.ROUTE_SPEAKER_AEC,
+                        voiceprintActive = true
+                    ).voiceprintBaseThreshold
+                )
+
+                if (analysis.speechDurationMs < VoiceprintEnrollmentAnalyzer.VERIFY_MIN_SPEECH_MS ||
+                    analysis.vadRatio < VoiceprintEnrollmentAnalyzer.VERIFY_MIN_VAD_RATIO ||
+                    analysis.preparedPcm.isEmpty()
+                ) {
+                    logSanitizedDiag(
+                        tag = "vp_verify",
+                        audioSourceLabel = captured.audioSourceLabel,
+                        analysis = analysis,
+                        sim = 0f,
+                        status = "REJECT_INSUFFICIENT_SPEECH"
+                    )
+                    withContext(Dispatchers.Main) {
+                        onFinished(
+                            VerifyTestOutcome(
+                                ok = false,
+                                matched = false,
+                                scorePercent = 0,
+                                thresholdPercent = baseThreshPct,
+                                message = "未听清完整句子，请用平时语速自然说一句再试"
+                            )
+                        )
+                    }
+                    return@launch
+                }
+
+                val eng = ensureEngineLoaded()
+                val rawEmb = eng.extractEmbedding(analysis.preparedPcm, SAMPLE_RATE)
                 val match = VoiceprintMatcher.evaluateMatch(
                     probe = rawEmb,
                     profile = profile,
-                    snrDb = captured.snrDb,
+                    snrDb = analysis.snrDb,
                     sensitivity = sens,
-                    consecutiveLowSnrHits = 1 // single-sentence manual verify test
+                    consecutiveLowSnrHits = 1
+                )
+                logSanitizedDiag(
+                    tag = "vp_verify",
+                    audioSourceLabel = captured.audioSourceLabel,
+                    analysis = analysis,
+                    sim = match.score,
+                    status = match.outcome.name
                 )
                 val scorePct = VoiceprintMatcher.scoreToDisplayPercent(match.score)
                 val threshPct = VoiceprintMatcher.scoreToDisplayPercent(match.effectiveThreshold)
                 val matched = match.outcome == VoiceprintMatcher.MatchOutcome.MATCHED
                 val msg = if (matched) {
-                    "匹配度 $scorePct% · 识别为本人，可正常打断播报"
+                    "识别为本人（匹配度 $scorePct% · 允许语音打断）"
                 } else {
-                    "匹配度 $scorePct% · 未达阈值（$threshPct%），已自动拦截（不会误打断）"
+                    "识别为非本人（匹配度 $scorePct% · 已自动拦截）"
                 }
                 withContext(Dispatchers.Main) {
                     onFinished(VerifyTestOutcome(true, matched, scorePct, threshPct, msg))
@@ -291,6 +385,7 @@ class VoiceprintEnrollmentController(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
+                DiagLogStore.log("Voice", "vp_verify err=${t.javaClass.simpleName}:${t.message?.take(80)}")
                 withContext(Dispatchers.Main) {
                     onFinished(
                         VerifyTestOutcome(
@@ -303,7 +398,10 @@ class VoiceprintEnrollmentController(
                     )
                 }
             } finally {
-                pcm?.let { Arrays.fill(it, 0f) }
+                recording.set(false)
+                inFlight.set(false)
+                rawPcm?.let { Arrays.fill(it, 0f) }
+                preparedPcm?.let { Arrays.fill(it, 0f) }
             }
         }
     }
@@ -317,8 +415,6 @@ class VoiceprintEnrollmentController(
         }
         cancelActiveCapture()
         resetSamples()
-        // AudioRecord release is strictly owned by captureUtteranceBlocking's finally block;
-        // release native Sherpa SpeakerEmbeddingExtractor off the main thread so svLock never janks UI.
         if (engToRelease != null) {
             Thread({ runCatching { engToRelease.release() } }, "iflyterm-sv-enroll-rel").apply {
                 isDaemon = true
@@ -327,54 +423,101 @@ class VoiceprintEnrollmentController(
         }
     }
 
-    private data class CapturedUtterance(
+    private fun logSanitizedDiag(
+        tag: String,
+        audioSourceLabel: String,
+        analysis: VoiceprintEnrollmentAnalyzer.AnalysisResult,
+        sim: Float,
+        status: String
+    ) {
+        DiagLogStore.log(
+            "Voice",
+            String.format(
+                Locale.US,
+                "%s src=%s totalMs=%d trimMs=%d speechMs=%d vad=%.2f peakDb=%.1f p85Db=%.1f floorDb=%.1f snr=%.1f clip=%.4f gain=%.2f sim=%.3f status=%s",
+                tag,
+                audioSourceLabel,
+                analysis.totalMs,
+                analysis.trimmedMs,
+                analysis.speechDurationMs,
+                analysis.vadRatio,
+                analysis.peakDb,
+                analysis.p85Db,
+                analysis.floorDb,
+                analysis.snrDb,
+                analysis.clippingRatio,
+                analysis.appliedGain,
+                sim,
+                status
+            )
+        )
+    }
+
+    private data class RawCaptureResult(
         val pcm: FloatArray,
-        val speechDurationMs: Int,
-        val vadRatio: Float,
-        val snrDb: Float,
-        val clippingRatio: Float
+        val audioSourceLabel: String
     )
 
     @SuppressLint("MissingPermission")
-    private suspend fun captureUtteranceBlocking(
-        onLiveFeedback: (LiveCaptureFeedback) -> Unit
-    ): CapturedUtterance {
+    private fun createAudioRecordPreferMic(): Pair<AudioRecord, String> {
         val minBuf = AudioRecord.getMinBufferSize(
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(3200)
-        val rec = AudioRecord(
+        val bufSize = minBuf * 2
+
+        val micRec = runCatching {
+            AudioRecord(
+                MediaRecorder.AudioSource.MIC,
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                bufSize
+            )
+        }.getOrNull()
+        if (micRec != null && micRec.state == AudioRecord.STATE_INITIALIZED) {
+            return micRec to "MIC"
+        }
+        runCatching { micRec?.release() }
+
+        val vrRec = AudioRecord(
             MediaRecorder.AudioSource.VOICE_RECOGNITION,
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
-            minBuf * 2
+            bufSize
         )
-        if (rec.state != AudioRecord.STATE_INITIALIZED) {
-            rec.release()
+        if (vrRec.state != AudioRecord.STATE_INITIALIZED) {
+            vrRec.release()
             throw IllegalStateException("麦克风初始化失败，请确认未被其他应用占用")
         }
-        activeRecord = rec
-        recording.set(true)
+        return vrRec to "VOICE_RECOGNITION"
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun captureUtteranceBlocking(
+        autoStopOnSilence: Boolean,
+        onLiveFeedback: (LiveCaptureFeedback) -> Unit
+    ): RawCaptureResult {
+        val (rec, srcLabel) = createAudioRecordPreferMic()
+        val ctx = currentCoroutineContext()
+        synchronized(recordLock) {
+            if (!ctx.isActive || !recording.get()) {
+                runCatching { rec.release() }
+                throw CancellationException("recording cancelled before start")
+            }
+            activeRecord = rec
+        }
         val maxSamples = (SAMPLE_RATE * MAX_RECORD_MS) / 1000
         val collected = FloatArray(maxSamples)
         var written = 0
-        val shortBuf = ShortArray(640) // 40ms
-        val frameDbfsList = ArrayList<Float>(160)
-        val nonSpeechDbfsList = ArrayList<Float>(80)
-        var speechFrames = 0
-        var totalFrames = 0
-        var speechBandRatioSum = 0.0
-        var clippedSamples = 0
-        var totalSamples = 0
-        val bp = SpeechBandPassFilter(SAMPLE_RATE)
+        val shortBuf = ShortArray(VoiceprintEnrollmentAnalyzer.FRAME_SAMPLES) // 320 samples = 20ms @ 16kHz
+        val frameFloats = FloatArray(VoiceprintEnrollmentAnalyzer.FRAME_SAMPLES)
+        val tracker = VoiceprintEnrollmentAnalyzer.LiveCaptureTracker(autoStopOnSilence = autoStopOnSilence)
 
         var pcm = FloatArray(0)
         try {
-            if (!currentCoroutineContext().isActive || !recording.get()) {
-                throw CancellationException("recording cancelled before start")
-            }
             rec.startRecording()
             while (currentCoroutineContext().isActive && recording.get() && written < maxSamples) {
                 val n = try {
@@ -383,110 +526,49 @@ class VoiceprintEnrollmentController(
                     -1
                 }
                 if (n <= 0) break
-                var sumSq = 0.0
-                var peak = 0f
-                val frameFloats = FloatArray(n)
                 for (i in 0 until n) {
                     val v = shortBuf[i] / 32768f
                     frameFloats[i] = v
                     collected[written + i] = v
-                    val av = abs(v)
-                    if (av > peak) peak = av
-                    if (av >= 0.98f) clippedSamples++
-                    sumSq += (v * v).toDouble()
                 }
                 written += n
-                totalSamples += n
-                totalFrames++
-                val rms = sqrt(sumSq / n.toDouble()).toFloat()
-                val rmsDbfs = if (rms > 1e-6f) (20.0 * log10(rms.toDouble())).toFloat() else -96f
-                frameDbfsList.add(rmsDbfs)
-                val bandEnergy = bp.processAndComputeBandEnergy(frameFloats, n)
-                val bandRatio = (bandEnergy / (sumSq + 1e-9)).toFloat()
-                val isVoiceFrame = rmsDbfs >= -40f && bandRatio >= 0.42f
-                if (isVoiceFrame) {
-                    speechFrames++
-                    speechBandRatioSum += bandRatio.toDouble()
-                } else {
-                    nonSpeechDbfsList.add(rmsDbfs)
-                }
 
-                val normLevel = run {
-                    val blended = rms * 0.55f + peak * 0.45f
-                    if (blended <= 1e-5f) 0f else (((20.0 * log10(blended.toDouble())).toFloat() + 50f) / 36f).coerceIn(0f, 1f)
+                val fb = tracker.processFrame(frameFloats, n)
+                val mappedState = when (fb.levelState) {
+                    VoiceprintEnrollmentAnalyzer.LiveLevel.IDLE -> LiveLevelState.IDLE
+                    VoiceprintEnrollmentAnalyzer.LiveLevel.NORMAL -> LiveLevelState.NORMAL
+                    VoiceprintEnrollmentAnalyzer.LiveLevel.TOO_QUIET -> LiveLevelState.TOO_QUIET
+                    VoiceprintEnrollmentAnalyzer.LiveLevel.TOO_NOISY -> LiveLevelState.TOO_NOISY
+                    VoiceprintEnrollmentAnalyzer.LiveLevel.CLIPPING -> LiveLevelState.CLIPPING
                 }
-                val liveState = when {
-                    peak >= 0.97f -> LiveLevelState.CLIPPING
-                    rmsDbfs < -44f -> LiveLevelState.TOO_QUIET
-                    bandRatio < 0.35f && rmsDbfs > -32f -> LiveLevelState.TOO_NOISY
-                    else -> LiveLevelState.NORMAL
-                }
-                val elapsedMs = (written * 1000) / SAMPLE_RATE
                 withContext(Dispatchers.Main) {
-                    onLiveFeedback(LiveCaptureFeedback(elapsedMs, normLevel, liveState))
+                    onLiveFeedback(
+                        LiveCaptureFeedback(
+                            elapsedMs = fb.elapsedMs,
+                            normalizedLevel = fb.normalizedLevel,
+                            levelState = mappedState,
+                            hasDetectedSpeech = fb.hasDetectedSpeech
+                        )
+                    )
+                }
+                if (fb.shouldAutoStop) {
+                    recording.set(false)
+                    break
                 }
             }
             pcm = collected.copyOf(written)
         } finally {
             recording.set(false)
-            runCatching { rec.stop() }
-            runCatching { rec.release() }
-            if (activeRecord === rec) activeRecord = null
+            synchronized(recordLock) {
+                if (activeRecord === rec) activeRecord = null
+                runCatching { rec.stop() }
+                runCatching { rec.release() }
+            }
             Arrays.fill(collected, 0f)
+            Arrays.fill(frameFloats, 0f)
             Arrays.fill(shortBuf, 0)
         }
 
-        val vadRatio = if (totalFrames > 0) speechFrames.toFloat() / totalFrames.toFloat() else 0f
-        val speechDurMs = speechFrames * VoiceBargeInConfig.FRAME_DURATION_MS
-        val clipRatio = if (totalSamples > 0) clippedSamples.toFloat() / totalSamples.toFloat() else 0f
-
-        // Estimate SNR honestly without any synthetic floor clamp that could mask noisy cabins:
-        // prefer non-speech frame median; if continuous speech leaves < 3 non-speech frames, use actual P05.
-        val snrDb = if (frameDbfsList.size >= 4) {
-            val sorted = frameDbfsList.sorted()
-            val speechP80 = sorted[(sorted.size * 0.80f).toInt().coerceIn(0, sorted.lastIndex)]
-            val noiseEst = if (nonSpeechDbfsList.size >= 3) {
-                val ns = nonSpeechDbfsList.sorted()
-                ns[ns.size / 2]
-            } else {
-                sorted[(sorted.size * 0.05f).toInt().coerceIn(0, sorted.lastIndex)]
-            }
-            (speechP80 - noiseEst).coerceIn(0f, 45f)
-        } else {
-            0f
-        }
-        return CapturedUtterance(
-            pcm = pcm,
-            speechDurationMs = speechDurMs,
-            vadRatio = vadRatio,
-            snrDb = snrDb,
-            clippingRatio = clipRatio
-        )
-    }
-
-    private fun extractEnergyDenseWindow(pcm: FloatArray, maxMs: Int): FloatArray {
-        val maxSamples = (SAMPLE_RATE * maxMs) / 1000
-        if (pcm.size <= maxSamples) return pcm.copyOf()
-        // Sliding energy sum in 100ms steps to pick the most speech-dense <= 4.0s segment.
-        val step = SAMPLE_RATE / 10
-        var bestStart = 0
-        var bestEnergy = -1.0
-        var start = 0
-        while (start + maxSamples <= pcm.size) {
-            var e = 0.0
-            var i = start
-            val end = start + maxSamples
-            while (i < end) {
-                val v = pcm[i]
-                e += (v * v).toDouble()
-                i += 4
-            }
-            if (e > bestEnergy) {
-                bestEnergy = e
-                bestStart = start
-            }
-            start += step
-        }
-        return pcm.copyOfRange(bestStart, bestStart + maxSamples)
+        return RawCaptureResult(pcm = pcm, audioSourceLabel = srcLabel)
     }
 }

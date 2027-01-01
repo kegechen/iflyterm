@@ -19,11 +19,11 @@ object VoiceprintMatcher {
 
     const val MIN_ENROLL_SAMPLES = 3
     const val MAX_ENROLL_SAMPLES = 5
-    const val MIN_SPEECH_DURATION_MS = 1200
+    const val MIN_SPEECH_DURATION_MS = 1000
     const val MAX_SPEECH_DURATION_MS = 6000
     const val OPTIMAL_CAPTURE_MS = 4000
-    const val MIN_VAD_RATIO = 0.55f
-    const val HARD_MIN_SNR_DB = 6.0f
+    const val MIN_VAD_RATIO = 0.40f
+    const val HARD_MIN_SNR_DB = 5.5f
     const val WARN_MIN_SNR_DB = 10.0f
     const val MAX_CLIPPING_RATIO = 0.02f
     const val MIN_INTER_SAMPLE_SIM = 0.55f
@@ -235,25 +235,25 @@ object VoiceprintMatcher {
         if (speechDurationMs < MIN_SPEECH_DURATION_MS) {
             return SampleCheckResult(
                 SampleCheckStatus.REJECT_TOO_SHORT,
-                "录音太短（不足 1.2 秒），请完整自然地读完这一句"
+                "未听清完整句子，请自然读完上方整句话"
             )
         }
         if (!vadRatio.isFinite() || vadRatio < MIN_VAD_RATIO) {
             return SampleCheckResult(
                 SampleCheckStatus.REJECT_LOW_VAD,
-                "未检测到清晰人声，请靠近麦克风重试"
+                "未检测到清晰人声，请靠近麦克风再读一遍"
             )
         }
         if (!clippingRatio.isFinite() || clippingRatio >= MAX_CLIPPING_RATIO) {
             return SampleCheckResult(
                 SampleCheckStatus.REJECT_CLIPPING,
-                "声音过近导致爆音失真，请略微拿远手机重录"
+                "声音过近导致失真，请略微拿远手机再读一遍"
             )
         }
         if (!snrDb.isFinite() || snrDb < HARD_MIN_SNR_DB) {
             return SampleCheckResult(
                 SampleCheckStatus.REJECT_TOO_NOISY,
-                "当前环境噪音过大，请换安静处重录"
+                "环境噪音偏大，请靠近麦克风或换安静处再读一遍"
             )
         }
         val normEmb = l2Normalize(rawEmbedding)

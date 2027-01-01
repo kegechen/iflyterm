@@ -176,7 +176,7 @@ class VoiceprintMatcherTest {
         )
         assertEquals(
             VoiceprintMatcher.SampleCheckStatus.REJECT_LOW_VAD,
-            VoiceprintMatcher.validateEnrollmentSample(2000, 0.40f, 18f, 0f, ownerVec, emptyList()).status
+            VoiceprintMatcher.validateEnrollmentSample(2000, 0.35f, 18f, 0f, ownerVec, emptyList()).status
         )
         assertEquals(
             VoiceprintMatcher.SampleCheckStatus.REJECT_CLIPPING,
@@ -186,7 +186,12 @@ class VoiceprintMatcherTest {
             VoiceprintMatcher.SampleCheckStatus.REJECT_TOO_NOISY,
             VoiceprintMatcher.validateEnrollmentSample(2000, 0.85f, 4.5f, 0f, ownerVec, emptyList()).status
         )
-        // Mildly noisy (6..10dB): accepted with warning
+        // Updated REQ-3e11-558 thresholds: 1000ms + 0.40 VAD + 5.5dB SNR passes with noise warning
+        assertEquals(
+            VoiceprintMatcher.SampleCheckStatus.ACCEPT_WITH_NOISE_WARNING,
+            VoiceprintMatcher.validateEnrollmentSample(1000, 0.40f, 5.5f, 0f, ownerVec, existing).status
+        )
+        // Mildly noisy (5.5..10dB): accepted with warning
         assertEquals(
             VoiceprintMatcher.SampleCheckStatus.ACCEPT_WITH_NOISE_WARNING,
             VoiceprintMatcher.validateEnrollmentSample(2000, 0.85f, 8.0f, 0f, ownerVec, existing).status

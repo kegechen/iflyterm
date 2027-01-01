@@ -107,7 +107,8 @@ object UpdateChannelLogic {
 
     fun isDevVersion(raw: String): Boolean {
         val s = raw.trim().lowercase(Locale.ROOT)
-        return s == "dev" || s.startsWith("dev-")
+        return s == "dev" || s.startsWith("dev-") || s == "voicebeta" ||
+            s.contains("-voice") || s.contains("+voice")
     }
 
     /**

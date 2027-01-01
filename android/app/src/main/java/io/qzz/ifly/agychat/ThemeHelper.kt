@@ -358,17 +358,54 @@ object ThemeHelper {
         return dialog to root
     }
 
-    fun createSheetHeader(context: Context, title: String, subtitle: String = ""): LinearLayout {
+    fun createSheetHeader(
+        context: Context,
+        title: String,
+        subtitle: String = "",
+        badgeText: String = ""
+    ): LinearLayout {
         val dp = context.resources.displayMetrics.density
+        val night = isNightMode(context)
         return LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, 0, 0, (10 * dp).toInt())
-            addView(TextView(context).apply {
-                text = title
-                textSize = 17.5f
-                setTypeface(typeface, Typeface.BOLD)
-                setTextColor(ContextCompat.getColor(context, R.color.text_primary))
-            })
+            if (badgeText.isNotBlank()) {
+                val titleRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                titleRow.addView(TextView(context).apply {
+                    text = title
+                    textSize = 17.5f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = (8 * dp).toInt()
+                })
+                val badgeFg = Color.parseColor(if (night) "#93C5FD" else "#1D4ED8")
+                val badgeBg = Color.parseColor(if (night) "#172554" else "#EFF6FF")
+                titleRow.addView(TextView(context).apply {
+                    text = badgeText
+                    textSize = 11.5f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(badgeFg)
+                    maxLines = 1
+                    background = android.graphics.drawable.GradientDrawable().apply {
+                        shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                        cornerRadius = 8f * dp
+                        setColor(badgeBg)
+                    }
+                    setPadding((8 * dp).toInt(), (3 * dp).toInt(), (8 * dp).toInt(), (3 * dp).toInt())
+                })
+                addView(titleRow)
+            } else {
+                addView(TextView(context).apply {
+                    text = title
+                    textSize = 17.5f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+                })
+            }
             if (subtitle.isNotBlank()) {
                 addView(TextView(context).apply {
                     text = subtitle
@@ -541,6 +578,7 @@ object ThemeHelper {
         negativeText: String? = "取消",
         neutralText: String? = null,
         subtitle: String = "",
+        badgeText: String = "",
         isDangerous: Boolean = false,
         cancelable: Boolean = true,
         secure: Boolean = false,
@@ -553,7 +591,7 @@ object ThemeHelper {
         val (sheet, root) = createStyledSheet(context)
         sheet.setCancelable(cancelable)
         sheet.setCanceledOnTouchOutside(cancelable)
-        root.addView(createSheetHeader(context, title, subtitle))
+        root.addView(createSheetHeader(context, title, subtitle, badgeText))
 
         if (message.isNotBlank()) {
             val tvMsg = TextView(context).apply {
@@ -611,6 +649,7 @@ object ThemeHelper {
             ).apply {
                 text = neutralText
                 textSize = 13f
+                setTextColor(ContextCompat.getColor(context, R.color.accent_blue_text))
                 setOnClickListener {
                     if (resolved.compareAndSet(false, true)) {
                         sheet.dismiss()

@@ -249,21 +249,22 @@ object MonitorSheetHelper {
             }
             item.addView(head)
 
-            if (tk.stage.isNotBlank()) {
+            val primaryDesc = tk.description.ifBlank { tk.taskId }
+            item.addView(TextView(context).apply {
+                text = primaryDesc
+                textSize = 13.5f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+                setPadding(0, (4 * dp).toInt(), 0, 0)
+            })
+            if (tk.stage.isNotBlank() && tk.stage != primaryDesc) {
                 item.addView(TextView(context).apply {
                     text = tk.stage
                     textSize = 12f
-                    setTypeface(typeface, Typeface.BOLD)
                     setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
-                    setPadding(0, (4 * dp).toInt(), 0, 0)
+                    setPadding(0, (3 * dp).toInt(), 0, 0)
                 })
             }
-            item.addView(TextView(context).apply {
-                text = tk.description.ifBlank { tk.taskId }
-                textSize = 13f
-                setTextColor(ContextCompat.getColor(context, R.color.text_primary))
-                setPadding(0, (3 * dp).toInt(), 0, 0)
-            })
             val metaParts = mutableListOf<String>()
             if (tk.taskId.isNotBlank()) metaParts.add(tk.taskId)
             val startedMs = UiFormatHelper.parseIsoUtcMillis(tk.startedAt)

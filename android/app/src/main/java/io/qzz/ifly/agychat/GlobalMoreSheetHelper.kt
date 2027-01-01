@@ -1214,6 +1214,8 @@ object GlobalMoreSheetHelper {
             minHeight = (44 * dp).toInt()
             insetTop = 0
             insetBottom = 0
+            setTextColor(ContextCompat.getColor(context, R.color.accent_blue_text))
+            strokeColor = ColorStateList.valueOf(ContextCompat.getColor(context, R.color.border_subtle))
             visibility = View.GONE
         }
         pcCard.addView(
@@ -1248,6 +1250,8 @@ object GlobalMoreSheetHelper {
             minHeight = (48 * dp).toInt()
             insetTop = 0
             insetBottom = 0
+            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            strokeColor = ColorStateList.valueOf(ContextCompat.getColor(context, R.color.border_subtle))
             setOnClickListener { sheet.dismiss() }
         }
 
@@ -1306,7 +1310,12 @@ object GlobalMoreSheetHelper {
                         hostTag = tag
                     )
                 } catch (t: Throwable) {
-                    if (t is CancellationException || t is HostSwitchingException) return@launch
+                    if (t is CancellationException) return@launch
+                    if (t is HostSwitchingException &&
+                        (app.currentHostEpoch() != activeEpoch || app.getActiveHostId() != activeHostId)
+                    ) {
+                        return@launch
+                    }
                     io.qzz.ifly.agychat.data.ServerUpdateChannelResult(
                         ok = false,
                         error = "当前电脑暂未连通，请确认在线后重试"
@@ -1572,7 +1581,10 @@ object GlobalMoreSheetHelper {
                 }
             } else {
                 AppUpdateManager.setPendingFollowBeta(context, false)
-                if (online && !unsupported && health?.updateChannelLocked != true && pcChannel == UpdateChannelLogic.CHANNEL_BETA) {
+                if (AppUpdateManager.isSyncBetaToPcEnabled(context) &&
+                    online && !unsupported && health?.updateChannelLocked != true &&
+                    pcChannel == UpdateChannelLogic.CHANNEL_BETA
+                ) {
                     executePcChannelSwitch(
                         targetChannel = UpdateChannelLogic.CHANNEL_STABLE,
                         fromMainSwitch = true
