@@ -881,4 +881,241 @@ func TestClientMsgID_SendPathReadsCachedTranscriptCountWithoutDiskParse(t *testi
 	if got := mgr.cachedTranscriptItemCount(convID); got != 17 {
 		t.Fatalf("expected metaCache RAM fallback item count 17, got %d", got)
 	}
+
+	// Verify completely cold RAM caches return -1 (unknown baseline) instead of faking 0.
+	mgr.mu.Lock()
+	delete(mgr.metaCache, convID)
+	mgr.mu.Unlock()
+	if got := mgr.cachedTranscriptItemCount(convID); got != -1 {
+		t.Fatalf("expected cold RAM cache to return -1 (unknown baseline), got %d", got)
+	}
+}
+
+func TestClientMsgID_BlankTabPromotionMigratesKeyWithoutDoubleWrite(t *testing.T) {
+	now := time.Date(2027, 1, 1, 17, 0, 0, 0, time.UTC)
+	store := newClientMsgDedupStore(64, 5*time.Minute)
+	store.nowFn = func() time.Time { return now }
+
+	// Scenario A: blank tab ({convID:"", wtPID:100}) acquires in_flight, then tab binds
+	// to conv-bound-1 before HTTP fallback arrives -> must wait on leader & migrate key!
+	leaderClaim, _, err, hit := store.Acquire(t.Context(), "", 100, "cm-blank-promote-1")
+	if err != nil || hit || !leaderClaim.IsLeader {
+		t.Fatalf("blank leader acquire failed: hit=%v err=%v", hit, err)
+	}
+	waiterDone := make(chan struct{})
+	var waiterRes clientMsgDedupResult
+	var waiterErr error
+	var waiterHit bool
+	go func() {
+		defer close(waiterDone)
+		_, waiterRes, waiterErr, waiterHit = store.Acquire(t.Context(), "conv-bound-1", 100, "cm-blank-promote-1")
+	}()
+	// Confirm waiter is blocked while blank leader is still in_flight.
+	select {
+	case <-waiterDone:
+		t.Fatal("bound waiter returned before blank leader completed")
+	case <-time.After(40 * time.Millisecond):
+	}
+	leaderClaim.Complete(nil, false, clientMsgDedupResult{PID: 100, ConversationID: "", Delivered: true})
+	select {
+	case <-waiterDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("bound waiter hung after blank leader completed")
+	}
+	if !waiterHit || waiterErr != nil || !waiterRes.Delivered {
+		t.Fatalf("expected migrated waiter hit Delivered=true, got hit=%v err=%v res=%+v", waiterHit, waiterErr, waiterRes)
+	}
+	// Subsequent replay on conv-bound-1 must hit the migrated key directly.
+	_, replayRes, replayErr, replayHit := store.Acquire(t.Context(), "conv-bound-1", 100, "cm-blank-promote-1")
+	if !replayHit || replayErr != nil || !replayRes.Delivered {
+		t.Fatalf("expected replay on migrated bound key to hit, got hit=%v err=%v res=%+v", replayHit, replayErr, replayRes)
+	}
+
+	// Scenario B: blank tab already completed within TTL, then conv-bound-2 arrives -> migrates & deduplicates.
+	c2, _, err2, hit2 := store.Acquire(t.Context(), "", 200, "cm-blank-promote-2")
+	if err2 != nil || hit2 || !c2.IsLeader {
+		t.Fatalf("scenario B leader acquire failed: hit=%v err=%v", hit2, err2)
+	}
+	c2.Complete(nil, false, clientMsgDedupResult{PID: 200, ConversationID: "", Delivered: true})
+	_, res2, err2b, hit2b := store.Acquire(t.Context(), "conv-bound-2", 200, "cm-blank-promote-2")
+	if !hit2b || err2b != nil || !res2.Delivered {
+		t.Fatalf("expected post-complete blank->bound migration hit, got hit=%v err=%v res=%+v", hit2b, err2b, res2)
+	}
+
+	// Scenario C: blank tab migrated mid-flight whose leader then fails pre-write
+	// MUST delete the migrated key (zero map/LRU residue) and allow subsequent retry!
+	c3, _, err3, hit3 := store.Acquire(t.Context(), "", 250, "cm-blank-fail-clean")
+	if err3 != nil || hit3 || !c3.IsLeader {
+		t.Fatalf("scenario C leader acquire failed: hit=%v err=%v", hit3, err3)
+	}
+	w3Done := make(chan error, 1)
+	go func() {
+		_, _, werr, _ := store.Acquire(t.Context(), "conv-fail-250", 250, "cm-blank-fail-clean")
+		w3Done <- werr
+	}()
+	time.Sleep(30 * time.Millisecond)
+	c3.Complete(errors.New("pre-write fail"), false, clientMsgDedupResult{})
+	select {
+	case werr := <-w3Done:
+		if werr == nil {
+			t.Fatal("expected migrated waiter to receive pre-write error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("migrated waiter hung after pre-write failure")
+	}
+	// Migrated entry must have been completely removed so retry wins fresh leadership!
+	c3Retry, _, err3r, hit3r := store.Acquire(t.Context(), "conv-fail-250", 250, "cm-blank-fail-clean")
+	if err3r != nil || hit3r || !c3Retry.IsLeader {
+		t.Fatalf("expected migrated pre-write failure to release key cleanly, got hit=%v err=%v", hit3r, err3r)
+	}
+	c3Retry.Complete(nil, false, clientMsgDedupResult{PID: 250, ConversationID: "conv-fail-250", Delivered: true})
+
+	// Scenario D: bound conv-A on same PID must NEVER falsely match bound conv-B.
+	cA, _, errA, hitA := store.Acquire(t.Context(), "conv-A", 300, "cm-bound-isolated")
+	if errA != nil || hitA || !cA.IsLeader {
+		t.Fatalf("conv-A acquire failed: hit=%v err=%v", hitA, errA)
+	}
+	cA.Complete(nil, false, clientMsgDedupResult{PID: 300, ConversationID: "conv-A", Delivered: true})
+	cB, _, errB, hitB := store.Acquire(t.Context(), "conv-B", 300, "cm-bound-isolated")
+	if errB != nil || hitB || !cB.IsLeader {
+		t.Fatalf("conv-B must not collide with conv-A on same wtPID, got hit=%v err=%v", hitB, errB)
+	}
+	cB.Complete(nil, false, clientMsgDedupResult{PID: 300, ConversationID: "conv-B", Delivered: true})
+}
+
+func TestClientMsgID_RejectsASCIIControlChars(t *testing.T) {
+	convID := "33333333-1111-2222-3333-444444444444"
+	_, mux, livePID, _ := setupClientMsgIDTestServer(t, convID)
+
+	var ptyCalls atomic.Int32
+	origDirect := directSendPromptFn
+	t.Cleanup(func() { directSendPromptFn = origDirect })
+	directSendPromptFn = func(pid uint32, text string, steer bool) error {
+		ptyCalls.Add(1)
+		return nil
+	}
+
+	badIDs := []string{
+		"cm-\x00null",
+		"cm-line\nbreak",
+		"cm-cr\rbreak",
+		"cm-esc\x1bseq",
+		"cm-del\x7fchar",
+	}
+	for _, bad := range badIDs {
+		if _, err := normalizeClientMsgID(bad); !errors.Is(err, errClientMsgIDInvalidChars) {
+			t.Fatalf("expected errClientMsgIDInvalidChars for %q, got %v", bad, err)
+		}
+		body, _ := json.Marshal(map[string]any{
+			"pid":             livePID,
+			"conversation_id": convID,
+			"text":            "bad id test",
+			"client_msg_id":   bad,
+		})
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/agy/send", bytes.NewReader(body)))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for control-char client_msg_id %q, got %d", bad, rec.Code)
+		}
+	}
+	if ptyCalls.Load() != 0 {
+		t.Fatalf("control-char client_msg_id must never reach PTY, got %d", ptyCalls.Load())
+	}
+}
+
+func TestClientMsgID_ColdCacheGraceGuardPreventsPrematureQueueDrain(t *testing.T) {
+	setupIsolatedBrainEnv(t)
+	tmp := t.TempDir()
+	t.Setenv("LOCALAPPDATA", tmp)
+	t.Setenv("IFLYTERM_STATE_DIR", filepath.Join(tmp, "state"))
+
+	convID := "44444444-1111-2222-3333-444444444444"
+	livePID := uint32(os.Getpid())
+	startedAt := time.Now().UTC().Truncate(time.Second)
+	if err := os.MkdirAll(sessionsDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sfBytes, _ := json.Marshal(SessionFile{PID: livePID, StartedAt: startedAt})
+	if err := os.WriteFile(filepath.Join(sessionsDir(), "cold-grace.json"), sfBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+	writeTestAgyTranscript(t, convID, []string{
+		`{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"` + nowISO + `","content":"完成"}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + nowISO + `","content":"已完成"}`,
+	}, time.Now())
+
+	var drained atomic.Int32
+	origQueueSend := queueSendPromptFn
+	t.Cleanup(func() { queueSendPromptFn = origQueueSend })
+	queueSendPromptFn = func(pid uint32, text string, steer bool) error {
+		drained.Add(1)
+		return nil
+	}
+
+	bgCtx, stopBG := context.WithCancel(t.Context())
+	stopBG()
+	mux := http.NewServeMux()
+	mgr := registerAgyChatRoutes(bgCtx, mux, func(http.ResponseWriter, *http.Request) bool { return true }, func(uint32) string { return "" })
+	mgr.setBinding(agyBinding{
+		WTPID:            livePID,
+		ConversationID:   convID,
+		SessionStartedAt: startedAt,
+		Source:           "manual",
+		UpdatedAt:        time.Now(),
+	})
+
+	// Ensure RAM caches are completely cold -> cachedTranscriptItemCount returns -1.
+	mgr.mu.Lock()
+	delete(mgr.transcriptCache, convID)
+	delete(mgr.metaCache, convID)
+	mgr.mu.Unlock()
+	if got := mgr.cachedTranscriptItemCount(convID); got != -1 {
+		t.Fatalf("expected cold cachedTranscriptItemCount=-1, got %d", got)
+	}
+
+	// Simulate direct send completion with cold baseline (-1) + a queued follow-up prompt.
+	h := mgr.queues.BeginDirectSend(convID, livePID)
+	mgr.queues.EndDirectSend(h, -1, true)
+	if _, _, err := mgr.queues.Enqueue(convID, livePID, "queued follow-up", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rewind dispatch timestamp to 4s ago (> 3s cooldown, < 15s grace).
+	// On-disk transcript already has 2 items: old bug with totalItems=0 would satisfy
+	// curTotalItems(2) > 0 and prematurely fire! With totalItems=-1 it MUST hold off.
+	key := "conv:" + convID
+	mgr.queues.mu.Lock()
+	tr := mgr.queues.dispatch[key]
+	tr.at = time.Now().Add(-4 * time.Second)
+	mgr.queues.dispatch[key] = tr
+	mgr.queues.mu.Unlock()
+
+	if n := mgr.queues.DrainOnce(mgr, func(uint32) string { return "" }); n != 0 || drained.Load() != 0 {
+		t.Fatalf("cold baseline (-1) MUST block DrainOnce during queueDispatchGrace, got n=%d drained=%d", n, drained.Load())
+	}
+
+	// Once past queueDispatchGrace (16s), DrainOnce must dispatch cleanly.
+	mgr.queues.mu.Lock()
+	tr = mgr.queues.dispatch[key]
+	tr.at = time.Now().Add(-(queueDispatchGrace + time.Second))
+	mgr.queues.dispatch[key] = tr
+	mgr.queues.mu.Unlock()
+
+	if n := mgr.queues.DrainOnce(mgr, func(uint32) string { return "" }); n != 1 || drained.Load() != 1 {
+		cid, bpid, hookRun := mgr.resolveBindingFast(convID, 0, func(uint32) string { return "" })
+		parsed, perr := mgr.getParsedTranscript(convID)
+		t.Fatalf("expected DrainOnce to dispatch once queueDispatchGrace expires, got n=%d drained=%d (cid=%s bpid=%d hook=%q parsedState=%q parsedReason=%q items=%d perr=%v qlen=%d)",
+			n, drained.Load(), cid, bpid, hookRun, parsed.runState, parsed.stateReason, len(parsed.items), perr, mgr.queues.CountReadOnly(convID, livePID))
+	}
+}
+
+func TestResolveCanonicalWithAncestors_UNCPathEarlyStopFailClosed(t *testing.T) {
+	uncPath := `\\untrusted-server\share\nonexistent\secret.txt`
+	if got := resolveCanonicalWithAncestors(uncPath); got != "" {
+		t.Fatalf("expected UNC path early stop to return empty string, got %q", got)
+	}
+	if !isBlockedDownloadFile(uncPath) {
+		t.Fatalf("expected UNC path to be fail-closed blocked")
+	}
 }

@@ -1439,13 +1439,20 @@ func buildRuleFallbackSummaryCard(rt *CollabRoundtable) *RoundtableSummaryCard {
 }
 
 func (m *roundtableManager) cancelQueuedRoundtablePrompts(seats []RoundtableSeat, prefix string) int {
-	if m == nil || m.mgr == nil || m.mgr.queues == nil || strings.TrimSpace(prefix) == "" {
+	if m == nil || m.mgr == nil || strings.TrimSpace(prefix) == "" {
 		return 0
 	}
 	cancelledQueued := 0
 	upperPrefix := strings.ToUpper(prefix)
+	mb := m.mgr.peekPeerMailbox()
 	for _, seat := range seats {
 		if seat.HostHandle != "" {
+			continue
+		}
+		if mb != nil {
+			cancelledQueued += mb.RemoveByReqPrefix(seat.ConversationID, seat.WTPID, prefix)
+		}
+		if m.mgr.queues == nil {
 			continue
 		}
 		for _, qItem := range m.mgr.queues.List(seat.ConversationID, seat.WTPID) {

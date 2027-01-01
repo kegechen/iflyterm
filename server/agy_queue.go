@@ -1049,7 +1049,7 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 	humanKeys := s.snapshotKeys()
 	var mb *peerMailbox
 	if mgr != nil {
-		mb = mgr.peerMailbox
+		mb = mgr.peekPeerMailbox()
 	}
 	var peerKeys []string
 	if mb != nil {
@@ -1141,8 +1141,8 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 					continue
 				}
 				// Grace guard: if we just dispatched a prompt and the transcript hasn't recorded
-				// it yet (and hook hasn't flipped to running), wait up to queueDispatchGrace.
-				if !tr.at.IsZero() && now.Sub(tr.at) < queueDispatchGrace && curTotalItems <= tr.totalItems {
+				// it yet (or RAM baseline was unknown, totalItems < 0), wait up to queueDispatchGrace.
+				if !tr.at.IsZero() && now.Sub(tr.at) < queueDispatchGrace && (tr.totalItems < 0 || curTotalItems <= tr.totalItems) {
 					continue
 				}
 			}
@@ -1201,7 +1201,7 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 		if s.inFlight[key] > 0 || (bpid != 0 && s.inFlightPID[bpid] > 0) ||
 			(!curTr.backoffEnd.IsZero() && nowPop.Before(curTr.backoffEnd)) ||
 			(!curTr.at.IsZero() && nowPop.Sub(curTr.at) < queueDispatchCooldown) ||
-			(!curTr.at.IsZero() && nowPop.Sub(curTr.at) < queueDispatchGrace && (!hasTranscript || curTotalItems <= curTr.totalItems)) {
+			(!curTr.at.IsZero() && nowPop.Sub(curTr.at) < queueDispatchGrace && (!hasTranscript || curTr.totalItems < 0 || curTotalItems <= curTr.totalItems)) {
 			s.mu.Unlock()
 			continue
 		}

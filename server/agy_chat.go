@@ -466,16 +466,17 @@ func (m *agyManager) getClientMsgDedup() *clientMsgDedupStore {
 
 // cachedTranscriptItemCount returns the last cached item count for convID purely from RAM
 // without touching disk or triggering an expensive multi-MB transcript re-parse on the PTY
-// send critical path.
+// send critical path. Returns -1 when no RAM baseline exists so DrainOnce conservatively
+// respects queueDispatchGrace instead of misinterpreting cold cache as an empty transcript.
 func (m *agyManager) cachedTranscriptItemCount(convID string) int {
 	if m == nil || !isValidConvID(convID) {
-		return 0
+		return -1
 	}
 	if prov, rawID := splitConvID(convID); prov == providerAStudio && m.astudio != nil {
 		if ct, _, _, err := m.astudio.GetTranscript(rawID); err == nil {
 			return len(ct.items)
 		}
-		return 0
+		return -1
 	}
 	m.mu.RLock()
 	if c, ok := m.transcriptCache[convID]; ok {
@@ -489,7 +490,7 @@ func (m *agyManager) cachedTranscriptItemCount(convID string) int {
 		return n
 	}
 	m.mu.RUnlock()
-	return 0
+	return -1
 }
 
 // maybeAppendSessionAliasMappingHint skips enumerating live sessions/brokers on the send
@@ -546,6 +547,17 @@ func (m *agyManager) getFedExec() *ExistingTabExecutor {
 	fe := m.fedExec
 	m.mu.RUnlock()
 	return fe
+}
+
+// peekPeerMailbox returns the existing peerMailbox under m.mu.RLock without allocating.
+func (m *agyManager) peekPeerMailbox() *peerMailbox {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	mb := m.peerMailbox
+	m.mu.RUnlock()
+	return mb
 }
 
 func (m *agyManager) getPeerMailbox() *peerMailbox {
@@ -7590,6 +7602,8 @@ func resolveCanonicalWithAncestors(absPath string) string {
 	}
 	if resolved, err := evalCanonicalPath(p); err == nil && resolved != "" {
 		return filepath.Clean(resolved)
+	} else if errors.Is(err, errCanonicalUNCPath) {
+		return ""
 	}
 	var suffix []string
 	cur := p
@@ -7607,6 +7621,8 @@ func resolveCanonicalWithAncestors(absPath string) string {
 				parts = append(parts, suffix[i])
 			}
 			return filepath.Clean(filepath.Join(parts...))
+		} else if errors.Is(err, errCanonicalUNCPath) {
+			return ""
 		}
 	}
 	return resolvePathWithAncestorSymlinks(absPath, "")
@@ -7849,8 +7865,13 @@ func (pol *downloadFilePolicy) isBlockedWithResolved(absPath, canonicalPath stri
 	if pol == nil {
 		return isBlockedDownloadFile(absPath)
 	}
-	cleanAbs := filepath.Clean(strings.TrimSpace(absPath))
-	cleanCanon := filepath.Clean(strings.TrimSpace(canonicalPath))
+	rawAbs := strings.TrimSpace(absPath)
+	rawCanon := strings.TrimSpace(canonicalPath)
+	if rawAbs == "" || rawCanon == "" {
+		return true
+	}
+	cleanAbs := filepath.Clean(rawAbs)
+	cleanCanon := filepath.Clean(rawCanon)
 	if cleanAbs == "" || strings.HasPrefix(cleanAbs, `\\`) || strings.HasPrefix(cleanCanon, `\\`) {
 		return true
 	}
@@ -9635,7 +9656,7 @@ func registerAgyChatRoutes(
 							return
 						}
 					}
-					qItem, qPos, dupInQueue, qerr := mgr.getPeerMailbox().Enqueue(targetCID, targetPID, req.Text, explicitSrc, normEnv, propFedTurn)
+					qItem, qPos, dupInQueue, qerr := mgr.getPeerMailbox().EnqueueWithClientMsgID(targetCID, targetPID, req.Text, explicitSrc, normEnv, propFedTurn, req.ClientMsgID)
 					if qerr != nil {
 						http.Error(w, qerr.Error(), http.StatusBadRequest)
 						return
@@ -11377,7 +11398,7 @@ func (m *agyManager) inspectLocalPeerMainBusy(targetCID string, targetPID uint32
 	if m.queues != nil && m.queues.HasPendingOrRecentDispatch(cid, bpid) {
 		return true, "queue_draining"
 	}
-	if m.peerMailbox != nil && m.peerMailbox.HasPending(cid, bpid) {
+	if mb := m.peekPeerMailbox(); mb != nil && mb.HasPending(cid, bpid) {
 		return true, "queue_draining"
 	}
 	return false, stateIdle

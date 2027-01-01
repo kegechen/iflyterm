@@ -15,7 +15,10 @@ const (
 	clientMsgIDMaxLen        = 128
 )
 
-var errClientMsgIDTooLong = errors.New("client_msg_id 超过 128 字符上限")
+var (
+	errClientMsgIDTooLong      = errors.New("client_msg_id 超过 128 字符上限")
+	errClientMsgIDInvalidChars = errors.New("client_msg_id 包含非法控制字符")
+)
 
 type clientMsgDedupState uint8
 
@@ -130,6 +133,11 @@ func normalizeClientMsgID(raw string) (string, error) {
 	if len(id) > clientMsgIDMaxLen {
 		return "", errClientMsgIDTooLong
 	}
+	for i := 0; i < len(id); i++ {
+		if id[i] < 0x20 || id[i] == 0x7f {
+			return "", errClientMsgIDInvalidChars
+		}
+	}
 	return id, nil
 }
 
@@ -159,8 +167,9 @@ func (s *clientMsgDedupStore) Acquire(
 		return &clientMsgDedupClaim{IsLeader: true}, clientMsgDedupResult{}, nil, false
 	}
 
+	normConv := strings.TrimSpace(convID)
 	key := clientMsgDedupKey{
-		convID:      strings.TrimSpace(convID),
+		convID:      normConv,
 		wtPID:       wtPID,
 		clientMsgID: id,
 	}
@@ -169,7 +178,28 @@ func (s *clientMsgDedupStore) Acquire(
 	now := s.nowFn()
 	s.evictExpiredLocked(now)
 
-	if existing, ok := s.entries[key]; ok {
+	existing, ok := s.entries[key]
+	if !ok && normConv != "" && wtPID > 0 {
+		blankKey := clientMsgDedupKey{
+			convID:      "",
+			wtPID:       wtPID,
+			clientMsgID: id,
+		}
+		if blankEntry, hasBlank := s.entries[blankKey]; hasBlank {
+			if blankEntry.state == clientMsgStateInFlight || now.Before(blankEntry.expiresAt) {
+				// Blank tab promoted to convID mid-flight or within TTL: migrate entry key
+				// so subsequent retries/fallbacks match the bound session directly.
+				delete(s.entries, blankKey)
+				blankEntry.key = key
+				s.entries[key] = blankEntry
+				existing, ok = blankEntry, true
+			} else {
+				s.removeEntryLocked(blankEntry)
+			}
+		}
+	}
+
+	if ok {
 		switch existing.state {
 		case clientMsgStateInFlight:
 			doneCh := existing.done

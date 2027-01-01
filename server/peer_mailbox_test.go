@@ -448,3 +448,108 @@ func TestPeerMailbox_IsolationHumanPriorityGatesAndLegacyUpgradeCleanup(t *testi
 		t.Fatalf("expected unrelated peerMailbox item preserved, got count=%d", mgr.peerMailbox.Count(convID, livePID))
 	}
 }
+
+func TestPeerMailbox_RoundtableStopAndConvergeCancelMailboxPrompts(t *testing.T) {
+	tmp := t.TempDir()
+	mgr := newAgyManager()
+	// Intentionally leave mgr.queues == nil first to verify cancelQueuedRoundtablePrompts
+	// still purges peerMailbox even when human queues store is nil.
+	convID := "abababab-1111-2222-3333-444444444444"
+	const seatPID uint32 = 4242
+
+	rtMgr := newRoundtableManager(filepath.Join(tmp, "rt-stop-converge.json"), mgr, func(uint32) string { return "" })
+	rtMgr.summarizeFn = func(ctx context.Context, rt *CollabRoundtable) (*RoundtableSummaryCard, error) {
+		return buildRuleFallbackSummaryCard(rt), nil
+	}
+
+	seat := RoundtableSeat{SeatID: "s1", Alias: "席位1", ConversationID: convID, WTPID: seatPID, State: roundtableSeatPending}
+	rtStopID := "rt_stopdemo"
+	stopPrefix := roundtableReqPrefix(rtStopID)
+	rtMgr.mu.Lock()
+	rtMgr.items[rtStopID] = &CollabRoundtable{
+		RoundtableID: rtStopID,
+		Topic:        "急停清信箱测试",
+		Status:       roundtableStatusRunning,
+		CurrentRound: 1,
+		Seats:        []RoundtableSeat{seat},
+	}
+	rtMgr.mu.Unlock()
+
+	mb := mgr.getPeerMailbox()
+	if _, _, _, err := mb.Enqueue(convID, seatPID, "["+stopPrefix+"R1-S1] round 1", "", &PeerEnvelope{ReqID: stopPrefix + "R1-S1", Kind: "req"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := mb.Enqueue(convID, seatPID, "["+stopPrefix+"R2-S1] round 2 body-only tag", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := mb.Enqueue(convID, seatPID, "[REQ-UNRELATED-01] keep me", "", &PeerEnvelope{ReqID: "REQ-UNRELATED-01", Kind: "req"}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	_, cancelledQueued, _, status, _, msg := rtMgr.Stop(rtStopID, false)
+	if status != http.StatusOK {
+		t.Fatalf("Stop failed: status=%d msg=%s", status, msg)
+	}
+	if cancelledQueued != 2 {
+		t.Fatalf("expected Stop to cancel 2 peerMailbox roundtable items, got %d", cancelledQueued)
+	}
+	if mb.Count(convID, seatPID) != 1 {
+		t.Fatalf("expected 1 unrelated peerMailbox item left after Stop, got %d", mb.Count(convID, seatPID))
+	}
+
+	// Now verify Converge ALSO purges matching [RT-...] items from peerMailbox (and human queue compat).
+	mgr.queues = newAgyQueueStore(filepath.Join(tmp, "queues.json"))
+	rtConvID := "rt_convdemo"
+	convPrefix := roundtableReqPrefix(rtConvID)
+	rtMgr.mu.Lock()
+	rtMgr.items[rtConvID] = &CollabRoundtable{
+		RoundtableID: rtConvID,
+		Topic:        "收敛清信箱测试",
+		Status:       roundtableStatusRunning,
+		CurrentRound: 1,
+		Seats:        []RoundtableSeat{seat},
+	}
+	rtMgr.mu.Unlock()
+
+	if _, _, _, err := mb.Enqueue(convID, seatPID, "["+convPrefix+"R1-S1] converge cancel me", "", &PeerEnvelope{ReqID: convPrefix + "R1-S1", Kind: "req"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := mb.Enqueue("", seatPID, "["+convPrefix+"R1-S2] pid-only cancel me", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := mgr.queues.Enqueue(convID, seatPID, "["+convPrefix+"R1-LEGACY] legacy queue item", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	_, status, _, msg = rtMgr.Converge(t.Context(), rtConvID)
+	if status != http.StatusOK {
+		t.Fatalf("Converge failed: status=%d msg=%s", status, msg)
+	}
+	if mb.Count(convID, seatPID) != 1 {
+		t.Fatalf("expected Converge to purge all matching peerMailbox items leaving 1 unrelated, got %d", mb.Count(convID, seatPID))
+	}
+	if mgr.queues.CountReadOnly(convID, seatPID) != 0 {
+		t.Fatalf("expected Converge legacy human queue compat cleanup, got %d", mgr.queues.CountReadOnly(convID, seatPID))
+	}
+}
+
+func TestPeerMailbox_ClientMsgIDFallbackDedup(t *testing.T) {
+	mb := newPeerMailbox()
+	convID := "cdcdcdcd-1111-2222-3333-444444444444"
+	const pid uint32 = 5151
+
+	item1, pos1, dup1, err1 := mb.EnqueueWithClientMsgID(convID, pid, "no-envelope retryable peer msg", "", nil, nil, "cm-peer-fallback-01")
+	if err1 != nil || dup1 || pos1 != 1 {
+		t.Fatalf("first enqueue failed: pos=%d dup=%v err=%v", pos1, dup1, err1)
+	}
+	if item1.ID != "peer:cm:cm-peer-fallback-01" {
+		t.Fatalf("expected client_msg_id fallback item ID, got %q", item1.ID)
+	}
+	item2, pos2, dup2, err2 := mb.EnqueueWithClientMsgID(convID, pid, "no-envelope retryable peer msg", "", nil, nil, "cm-peer-fallback-01")
+	if err2 != nil || dup2 || pos2 != 1 || item2.ID != item1.ID {
+		t.Fatalf("duplicate client_msg_id enqueue should collapse to existing item: item2=%+v pos=%d dup=%v err=%v", item2, pos2, dup2, err2)
+	}
+	if mb.Count(convID, pid) != 1 {
+		t.Fatalf("expected mailbox count=1 after client_msg_id dedup, got %d", mb.Count(convID, pid))
+	}
+}

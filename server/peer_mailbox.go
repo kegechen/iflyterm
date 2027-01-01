@@ -197,6 +197,21 @@ func (m *peerMailbox) Enqueue(
 	env *PeerEnvelope,
 	fedTurn *FedActiveTurnState,
 ) (PeerMailboxItem, int, bool, error) {
+	return m.EnqueueWithClientMsgID(convID, wtPID, text, sourceConv, env, fedTurn, "")
+}
+
+// EnqueueWithClientMsgID behaves like Enqueue, using a validated clientMsgID as a
+// deterministic fallback item ID when env.MsgID is absent so retried peer sends without
+// an explicit PeerEnvelope deduplicate cleanly in the mailbox.
+func (m *peerMailbox) EnqueueWithClientMsgID(
+	convID string,
+	wtPID uint32,
+	text string,
+	sourceConv string,
+	env *PeerEnvelope,
+	fedTurn *FedActiveTurnState,
+	clientMsgID string,
+) (PeerMailboxItem, int, bool, error) {
 	if m == nil {
 		return PeerMailboxItem{}, 0, false, errors.New("peer mailbox unavailable")
 	}
@@ -222,9 +237,17 @@ func (m *peerMailbox) Enqueue(
 
 	id := ""
 	if env != nil && strings.TrimSpace(env.MsgID) != "" {
-		id = "peer:" + strings.TrimSpace(env.MsgID)
+		cand := "peer:" + strings.TrimSpace(env.MsgID)
+		if len(cand) <= 80 {
+			id = cand
+		}
 	}
-	if id == "" || len(id) > 80 {
+	if id == "" {
+		if normCMID, err := normalizeClientMsgID(clientMsgID); err == nil && normCMID != "" {
+			id = "peer:cm:" + normCMID
+		}
+	}
+	if id == "" {
 		id = "peer:" + randomHexToken(8)
 	}
 
@@ -381,6 +404,63 @@ func (m *peerMailbox) RemoveByReqID(convID string, wtPID uint32, reqID string) i
 			if it.Envelope != nil && strings.EqualFold(strings.TrimSpace(it.Envelope.ReqID), reqID) {
 				matches = true
 			} else if strings.Contains(strings.ToUpper(it.Text), tagUpper) {
+				matches = true
+			}
+			if matches {
+				removed++
+				continue
+			}
+			next = append(next, it)
+		}
+		if len(next) == 0 {
+			delete(m.items, k)
+		} else {
+			m.items[k] = next
+		}
+	}
+	return removed
+}
+
+// RemoveByReqPrefix removes all mailbox items whose Envelope.ReqID starts with reqPrefix
+// or whose body contains a bracketed tag starting with "["+reqPrefix (case-insensitive),
+// across both conv: and pid: keys for the session (used by roundtable Stop/Converge).
+func (m *peerMailbox) RemoveByReqPrefix(convID string, wtPID uint32, reqPrefix string) int {
+	if m == nil {
+		return 0
+	}
+	reqPrefix = strings.TrimSpace(reqPrefix)
+	if reqPrefix == "" {
+		return 0
+	}
+	upperPrefix := strings.ToUpper(reqPrefix)
+	tagPrefixUpper := "[" + upperPrefix
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.migratePidToConvLocked(convID, wtPID)
+
+	keys := make([]string, 0, 2)
+	if isValidConvID(convID) {
+		keys = append(keys, "conv:"+strings.TrimSpace(convID))
+	}
+	if wtPID > 0 {
+		pidKey := "pid:" + strconv.FormatUint(uint64(wtPID), 10)
+		if len(keys) == 0 || keys[0] != pidKey {
+			keys = append(keys, pidKey)
+		}
+	}
+	removed := 0
+	for _, k := range keys {
+		cur := m.items[k]
+		if len(cur) == 0 {
+			continue
+		}
+		next := make([]PeerMailboxItem, 0, len(cur))
+		for _, it := range cur {
+			matches := false
+			if it.Envelope != nil && strings.HasPrefix(strings.ToUpper(strings.TrimSpace(it.Envelope.ReqID)), upperPrefix) {
+				matches = true
+			} else if strings.Contains(strings.ToUpper(it.Text), tagPrefixUpper) {
 				matches = true
 			}
 			if matches {
