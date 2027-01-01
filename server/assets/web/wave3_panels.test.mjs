@@ -46,6 +46,7 @@ import {
   getRoundtableInterjectGuard,
   isRoundtableBusinessNotFound,
   mapRoundtableInterjectError,
+  stripRoundtableDoneReceiptPrefix,
   deriveRoundtableMessageMeta,
   buildRoundtableAdoptDraft,
   buildRoundtableSummaryMarkdown,
@@ -712,8 +713,8 @@ test('REQ-3e11-589 P0-1 + P1-1..P1-5 + Temp Web regressions: converging poll, tu
   const pollBlock = appSrc.slice(pollIdx, pollIdx + 1800);
   assert.match(pollBlock, /activeStatus === 'RUNNING' \|\| activeStatus === 'CONVERGING'/);
   assert.ok(
-    pollBlock.indexOf('fetchRoundtableDetail(activeId)') < pollBlock.indexOf('fetchRoundtables({ active: true'),
-    'active detail poll must not depend on active=1 list containing the roundtable'
+    pollBlock.indexOf('fetchRoundtableDetail(activeId)') < pollBlock.indexOf('fetchRoundtables({ active: false'),
+    'active detail poll must not depend on roundtable list fetch'
   );
 
   // P1-1: Summary card merges dissents & divergences by normalized (point, seat, stance/reason) without swallowing other seats on same point
@@ -828,4 +829,62 @@ test('REQ-3e11-589 P0-1 + P1-1..P1-5 + Temp Web regressions: converging poll, tu
   const hintSlice = appSrc.slice(hintIdx, hintIdx + 360);
   assert.match(hintSlice, /公网临时网页仅支持发起最多 2 席 1 轮只读评审/);
   assert.ok(!hintSlice.includes('任意时刻可点击「停止」立即急停'), 'Temp Web hint must not conflict with hidden stop button');
+});
+
+test('REQ-3e11-597 P1-RT2-WEB-DONE-INVISIBLE & P2 [DONE RT-...] prefix stripping regressions', () => {
+  const appSrc = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+
+  // P1: pollWave3BackgroundPanels must call fetchRoundtables({ active: false, ... }) and never active: true
+  const pollIdx = appSrc.indexOf('function pollWave3BackgroundPanels(');
+  assert.ok(pollIdx > 0);
+  const pollBlock = appSrc.slice(pollIdx, pollIdx + 2200);
+  assert.match(pollBlock, /fetchRoundtables\(\{\s*active:\s*false\b/);
+  assert.ok(!/fetchRoundtables\(\{\s*active:\s*true\b/.test(appSrc), 'app.js must NOT filter out DONE/STOPPED roundtables with active: true');
+
+  // P2: Display-only [DONE RT-...] receipt prefix stripping (newline, inline, tag-only fallback, stance parsing, XSS, immutability)
+  assert.equal(
+    stripRoundtableDoneReceiptPrefix('[DONE RT-8398f71f-R1-S1]\n核心立场：建议先落 DB 唯一索引'),
+    '核心立场：建议先落 DB 唯一索引'
+  );
+  assert.equal(
+    stripRoundtableDoneReceiptPrefix('[DONE RT-8398f71f-R1-S1] 同行正文结论'),
+    '同行正文结论'
+  );
+  assert.equal(
+    stripRoundtableDoneReceiptPrefix('[DONE RT-8398f71f-R1-S1]   \n'),
+    '[DONE RT-8398f71f-R1-S1]   \n',
+    'tag-only message must fall back to original text instead of empty bubble'
+  );
+
+  const origMsg = {
+    msg_id: 'm_done1',
+    round: 2,
+    seat_id: 's2',
+    alias: '安全官',
+    color_slot: 'coral',
+    kind: 'rebuttal',
+    content: '[DONE RT-8398f71f-R2-S2]\n【认同】赞同 @架构师 的唯一索引方案 <img src=x onerror=alert(1)>'
+  };
+  const rt = {
+    roundtable_id: 'rt_done_strip',
+    status: 'DONE',
+    current_round: 2,
+    seats: [
+      { seat_id: 's1', alias: '架构师', color_slot: 'indigo', state: 'replied' },
+      { seat_id: 's2', alias: '安全官', color_slot: 'coral', state: 'replied' }
+    ],
+    messages: [
+      { msg_id: 'm_r1', round: 1, seat_id: 's1', alias: '架构师', color_slot: 'indigo', kind: 'opinion', content: '[DONE RT-8398f71f-R1-S1]\n唯一索引兜底' },
+      origMsg,
+      { msg_id: 'm_only', round: 2, seat_id: 's1', alias: '架构师', color_slot: 'indigo', kind: 'rebuttal', content: '[DONE RT-8398f71f-R2-S1]' }
+    ]
+  };
+  const meta = deriveRoundtableMessageMeta(origMsg, rt);
+  assert.ok(meta.badges.some(b => b.cls === 'agree' && b.label === '认同 @架构师'), 'stance parsing must still work after stripping receipt prefix');
+  const html = renderRoundtableMessagesHtml(rt);
+  assert.ok(!html.includes('[DONE RT-8398f71f-R2-S2]'), 'rendered bubble must strip [DONE RT-...] prefix when body exists');
+  assert.ok(!html.includes('[DONE RT-8398f71f-R1-S1]'), 'rendered R1 bubble & quote must strip [DONE RT-...] prefix');
+  assert.match(html, /\[DONE RT-8398f71f-R2-S1\]/, 'tag-only message must still render original text');
+  assert.ok(!html.includes('<img src=x'), 'must preserve 100% XSS escaping');
+  assert.equal(origMsg.content.startsWith('[DONE RT-8398f71f-R2-S2]'), true, 'original message object must NOT be mutated');
 });

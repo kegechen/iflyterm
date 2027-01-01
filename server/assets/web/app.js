@@ -17361,7 +17361,7 @@ function pollWave3BackgroundPanels({ tabsOnly = false } = {}) {
       }).catch(() => {});
     }
 
-    fetchRoundtables({ active: true, limit: 20 }).then(resp => {
+    fetchRoundtables({ active: false, limit: 20 }).then(resp => {
       const rawList = Array.isArray(resp && resp.roundtables) ? resp.roundtables : [];
       const prevById = new Map((store.roundtables || []).filter(r => r && r.roundtable_id).map(r => [r.roundtable_id, r]));
       const list = rawList.map(item => {
@@ -17376,11 +17376,15 @@ function pollWave3BackgroundPanels({ tabsOnly = false } = {}) {
         if (itemSeq > trackedSeq) rtLastEventSeqById.set(id, itemSeq);
         return item;
       });
-      // Keep currently opened roundtable visible in sidebar if it just transitioned out of active=1 list
       const curOpen = store.activeRoundtable;
       if (curOpen && curOpen.roundtable_id && !list.some(r => r && r.roundtable_id === curOpen.roundtable_id)) {
         list.unshift(curOpen);
       }
+      const rtPriority = r => {
+        const st = String((r && r.status) || '').toUpperCase();
+        return (st === 'RUNNING' || st === 'CONVERGING') ? 0 : 1;
+      };
+      list.sort((a, b) => (rtPriority(a) - rtPriority(b)) || (Number((b && b.updated_at_ms) || 0) - Number((a && a.updated_at_ms) || 0)));
       const prevSig = JSON.stringify((store.roundtables || []).map(r => [r.roundtable_id, r.status, r.current_round, r.event_seq, r.updated_at_ms]));
       const nextSig = JSON.stringify(list.map(r => [r.roundtable_id, r.status, r.current_round, r.event_seq, r.updated_at_ms]));
       if (prevSig !== nextSig) {

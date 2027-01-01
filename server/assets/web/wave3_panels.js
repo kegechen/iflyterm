@@ -1383,8 +1383,15 @@ function findMentionedSeatAlias(text, seats = [], selfAlias = '') {
   return '';
 }
 
+export function stripRoundtableDoneReceiptPrefix(raw) {
+  const src = String(raw || '');
+  if (!src) return '';
+  const stripped = src.replace(/^\s*\[DONE\s+RT-[^\]]+\][ \t]*(?:\r?\n)?/i, '');
+  return stripped.trim() ? stripped : src;
+}
+
 function summarizeFirstSentence(text, maxLen = 58) {
-  const clean = String(text || '')
+  const clean = stripRoundtableDoneReceiptPrefix(text)
     .replace(/```[\s\S]*?```/g, '')
     .replace(/^\[DONE\s+[^\]]+\]\s*/i, '')
     .replace(/^#{1,6}\s+/gm, '')
@@ -1404,13 +1411,14 @@ export function deriveRoundtableMessageMeta(msg, rt) {
   const seats = Array.isArray(rt && rt.seats) ? rt.seats : [];
   const seat = seats.find(s => s && ((msg.seat_id && s.seat_id === msg.seat_id) || (msg.alias && s.alias === msg.alias))) || null;
   const selfAlias = String((msg && msg.alias) || (seat && seat.alias) || '').trim();
-  const content = String((msg && msg.content) || '');
+  const content = stripRoundtableDoneReceiptPrefix((msg && msg.content) || '');
   const sections = (msg && msg.structured_sections && typeof msg.structured_sections === 'object')
     ? msg.structured_sections
     : null;
-  const agrees = sections && Array.isArray(sections.agrees) ? sections.agrees.filter(Boolean) : [];
-  const disagrees = sections && Array.isArray(sections.disagrees) ? sections.disagrees.filter(Boolean) : [];
-  const additions = sections && Array.isArray(sections.additions) ? sections.additions.filter(Boolean) : [];
+  const cleanSectionList = list => (Array.isArray(list) ? list.filter(Boolean).map(x => stripRoundtableDoneReceiptPrefix(x)) : []);
+  const agrees = sections ? cleanSectionList(sections.agrees) : [];
+  const disagrees = sections ? cleanSectionList(sections.disagrees) : [];
+  const additions = sections ? cleanSectionList(sections.additions) : [];
   const hasSections = agrees.length > 0 || disagrees.length > 0 || additions.length > 0;
 
   const badges = [];
@@ -1860,7 +1868,8 @@ export function renderRoundtableMessagesHtml(rt, {
       }
       bodyContentHtml = '<div class="rt-structured-sections">' + secBlocks.join('') + '</div>';
     } else {
-      bodyContentHtml = '<div class="rt-voice-body md-body">' + renderMarkdown(m.content || '', { isDark }) + '</div>';
+      const displayContent = stripRoundtableDoneReceiptPrefix(m.content || '');
+      bodyContentHtml = '<div class="rt-voice-body md-body">' + renderMarkdown(displayContent, { isDark }) + '</div>';
     }
 
     html += '<article class="rt-chat-row is-agent role-color-' + slot + '" data-rt-msg-id="' + escapeHtml(m.msg_id || '') + '">'
