@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func newTestRoundtableHarness(t *testing.T) (*roundtableManager, *agyManager, *http.ServeMux, func(time.Duration)) {
@@ -161,12 +162,13 @@ func TestRoundtableRound1FanOutBusyQueuePeerReplyAndPersist(t *testing.T) {
 		origBC(ev)
 	}
 
-	// Create 3-seat review roundtable (max_rounds=2).
+	// Create 3-seat review roundtable (max_rounds=2, manual mode to explicitly test POST /next).
 	req := httptest.NewRequest(http.MethodPost, "/api/collab/roundtables", strings.NewReader(`{
 		"topic": "审查 v1.2.0 Doctor 与圆桌安全边界",
 		"selectors": ["@架构师", "#2222", "1003"],
 		"mode": "review",
 		"max_rounds": 2,
+		"auto_advance": false,
 		"round_timeout_sec": 180
 	}`))
 	rec := httptest.NewRecorder()
@@ -202,8 +204,8 @@ func TestRoundtableRound1FanOutBusyQueuePeerReplyAndPersist(t *testing.T) {
 		if !ok {
 			t.Fatalf("seat %s not dispatched", s.SeatID)
 		}
-		if dc.env == nil || dc.env.HopCount != 1 || dc.env.MaxHops != 1 {
-			t.Fatalf("expected HopCount=1 and MaxHops=1 for seat %s, got %+v", s.SeatID, dc.env)
+		if dc.env == nil || dc.env.HopCount != 0 || dc.env.MaxHops != 1 {
+			t.Fatalf("expected HopCount=0 and MaxHops=1 (0-based inbound hop) for seat %s, got %+v", s.SeatID, dc.env)
 		}
 		if !strings.Contains(dc.prompt, "只读评审") || !strings.Contains(dc.prompt, "严禁修改") {
 			t.Fatalf("expected read-only review wrapper prompt for seat %s, got %q", s.SeatID, dc.prompt)
@@ -330,6 +332,8 @@ func TestRoundtableTimeoutAndConvergeFallbackAndLLM(t *testing.T) {
 		Topic:           "收敛超时降级验证",
 		Selectors:       []string{"@架构师", "@小二", "@小喽喽"},
 		MaxRounds:       2,
+		AutoAdvance:     boolPtr(false),
+		AutoConverge:    boolPtr(false),
 		RoundTimeoutSec: 120,
 	})
 	if status != http.StatusCreated || errCode != "" {
@@ -396,8 +400,10 @@ func TestRoundtableTimeoutAndConvergeFallbackAndLLM(t *testing.T) {
 		}, nil
 	}
 	rt2, _, _, _ := rtMgr.Create(context.Background(), createRoundtableRequest{
-		Topic:     "LLM 正常收敛测试",
-		Selectors: []string{"@架构师", "@小二"},
+		Topic:        "LLM 正常收敛测试",
+		Selectors:    []string{"@架构师", "@小二"},
+		AutoAdvance:  boolPtr(false),
+		AutoConverge: boolPtr(false),
 	})
 	rtMgr.OnPeerReply(rt2.Seats[0].LastReqID, "通过", rt2.Seats[0].WTPID, rt2.Seats[0].ConversationID, true)
 	rtMgr.OnPeerReply(rt2.Seats[1].LastReqID, "通过", rt2.Seats[1].WTPID, rt2.Seats[1].ConversationID, true)
@@ -513,7 +519,7 @@ func TestRoundtableAutoAdvanceAndRoleBadgeFallback(t *testing.T) {
 		Topic:       "自动推进与角色徽章回退",
 		Selectors:   []string{"@架构师", "@小二"},
 		MaxRounds:   2,
-		AutoAdvance: true,
+		AutoAdvance: boolPtr(true),
 	})
 	if status != http.StatusCreated || errCode != "" {
 		t.Fatalf("create failed: %d %s", status, errCode)
@@ -725,10 +731,11 @@ func TestRoundtableStopIgnoresUnrelatedAndAutoAdvanceNoR1Bleed(t *testing.T) {
 	}
 
 	rt, status, errCode, _ := rtMgr.Create(context.Background(), createRoundtableRequest{
-		Topic:       "防无关 Stop 误收与防 R1 串轮测试",
-		Selectors:   []string{"@架构师", "@小二"},
-		MaxRounds:   2,
-		AutoAdvance: true,
+		Topic:        "防无关 Stop 误收与防 R1 串轮测试",
+		Selectors:    []string{"@架构师", "@小二"},
+		MaxRounds:    2,
+		AutoAdvance:  boolPtr(true),
+		AutoConverge: boolPtr(false),
 	})
 	if status != http.StatusCreated || errCode != "" {
 		t.Fatalf("create failed: %d %s", status, errCode)
@@ -880,6 +887,24 @@ func TestRoundtableConvergePurgesQueueTempWebAndBlockedPorts(t *testing.T) {
 		t.Fatalf("expected soft stop in temp web to succeed, got %d %s", wSoftStop.Code, wSoftStop.Body.String())
 	}
 
+	// 2d. P1-2 regression: Temp Web MUST NOT advance a 2-seat multi-round roundtable via POST /next (403 forbidden_in_temp_web).
+	rtMulti, stMulti, _, _ := rtMgr.Create(context.Background(), createRoundtableRequest{
+		Topic:        "双席多轮防 Temp Web 推进",
+		Selectors:    []string{"@架构师", "@小二"},
+		MaxRounds:    2,
+		AutoAdvance:  boolPtr(false),
+		AutoConverge: boolPtr(false),
+	})
+	if stMulti != http.StatusCreated {
+		t.Fatalf("create multi-round failed: %d", stMulti)
+	}
+	rTempNext := withTempWeb(httptest.NewRequest(http.MethodPost, "/api/collab/roundtables/"+rtMulti.RoundtableID+"/next", nil))
+	wTempNext := httptest.NewRecorder()
+	mux.ServeHTTP(wTempNext, rTempNext)
+	if wTempNext.Code != http.StatusForbidden || !strings.Contains(wTempNext.Body.String(), "forbidden_in_temp_web") {
+		t.Fatalf("P1-2 VIOLATION: Temp Web POST /next must return 403 forbidden_in_temp_web, got %d %s", wTempNext.Code, wTempNext.Body.String())
+	}
+
 	// 3. collectBlockedLoopbackPortsForRoundtable captures local web.json & admin.json ports.
 	stDir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(stDir, "web.json"), []byte(`{"pid":1,"port":17681,"token":"tok"}`), 0o600)
@@ -1020,5 +1045,1051 @@ func TestRoundtableCreateByAliasWithRealAgyManager(t *testing.T) {
 	if p0.Alias != "架构师" || p0.RoleBadge != "架构师" || p0.ColorSlot != "violet" ||
 		p1.Alias != "test" || p1.RoleBadge != "测试" || p1.ColorSlot != "emerald" {
 		t.Fatalf("PID roundtable lost real alias/role/color: s0=%+v s1=%+v", p0, p1)
+	}
+}
+
+
+// ============================================================================
+// Roundtable 2.0 + P0 Zero-Mock End-to-End Integration Tests
+// ============================================================================
+
+// P0 Real Integration Test #1 (ZERO Mock on deliverSeatFn):
+// Exercises the REAL chain: Create -> fanOutRoundLocked (HopCount=0, MaxHops=1) ->
+// defaultDeliverSeat -> dispatchDirectPrompt -> peerState.EvaluateAndReserve -> directSendPromptFn.
+// Verifies:
+//   1. Both seats pass peerState.EvaluateAndReserve (Dropped==false, Delivered==true) and reach directSendPromptFn.
+//   2. peerState records landed HopCount==1, MaxHops==1.
+//   3. A secondary cascade attempt (HopCount=1, MaxHops=1) is strictly rejected with hop_limit_exceeded!
+func TestRoundtableP0RealDeliverChainNoMock(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("WT_MIRROR_STATE_DIR", dir)
+	t.Setenv("IFLYTERM_STATE_DIR", dir)
+
+	const (
+		pid1  uint32 = 31001
+		pid2  uint32 = 31002
+		conv1        = "aaaaaaaa-1111-1111-1111-111111111111"
+		conv2        = "bbbbbbbb-2222-2222-2222-222222222222"
+	)
+	startedAt := time.Now().UTC().Truncate(time.Second)
+
+	origListLive := listLiveSessionsForTabsFn
+	listLiveSessionsForTabsFn = func() []liveSession {
+		return []liveSession{
+			{Info: SessionInfo{PID: pid1, Title: "架构师", Cwd: dir, StartedAt: startedAt, LastActivity: startedAt}},
+			{Info: SessionInfo{PID: pid2, Title: "测试", Cwd: dir, StartedAt: startedAt, LastActivity: startedAt}},
+		}
+	}
+	t.Cleanup(func() { listLiveSessionsForTabsFn = origListLive })
+
+	mgr := newAgyManager()
+	mgr.queues = newAgyQueueStore(filepath.Join(dir, "queues.json"))
+	mgr.peerState = newPeerCollabStore(filepath.Join(dir, "peer-collab-state.json"))
+	mgr.aliases = newAgyAliasStore(filepath.Join(dir, "aliases.json"))
+	mgr.roles = newAgyRoleStore(filepath.Join(dir, "roles.json"))
+	mgr.SetUINonces(newFedUINonceManager())
+	mgr.mu.Lock()
+	mgr.bindingsByWT[pid1] = agyBinding{WTPID: pid1, ConversationID: conv1, Provider: providerAgy, Source: "hook", SessionStartedAt: startedAt, UpdatedAt: startedAt}
+	mgr.bindingsByWT[pid2] = agyBinding{WTPID: pid2, ConversationID: conv2, Provider: providerAgy, Source: "hook", SessionStartedAt: startedAt, UpdatedAt: startedAt}
+	mgr.mu.Unlock()
+	_, _, _ = mgr.aliases.Set(conv1, pid1, "架构师", false, nil)
+	_, _, _ = mgr.aliases.Set(conv2, pid2, "test", false, nil)
+
+	// Stub ONLY the lowest-level PTY writer (directSendPromptFn); NEVER mock deliverSeatFn!
+	var sentMu sync.Mutex
+	sentByPID := make(map[uint32]string)
+	sentCh := make(chan uint32, 4)
+	origDirectSend := directSendPromptFn
+	directSendPromptFn = func(wtPID uint32, text string, steer bool) error {
+		sentMu.Lock()
+		sentByPID[wtPID] = text
+		sentMu.Unlock()
+		sentCh <- wtPID
+		return nil
+	}
+	t.Cleanup(func() { directSendPromptFn = origDirectSend })
+
+	rtMgr := newRoundtableManager(dir, mgr, func(uint32) string { return "" })
+	rtMgr.isAliveFn = func(pid uint32) bool { return pid == pid1 || pid == pid2 }
+	mgr.roundtables = rtMgr
+
+	rt, status, errCode, errMsg := rtMgr.Create(context.Background(), createRoundtableRequest{
+		Topic:     "P0 真实链路零丢单验证",
+		Selectors: []string{"@架构师", "@test"},
+	})
+	if status != http.StatusCreated || errCode != "" {
+		t.Fatalf("Create failed: status=%d code=%s msg=%s", status, errCode, errMsg)
+	}
+
+	for i := 0; i < 2; i++ {
+		select {
+		case <-sentCh:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for real directSendPromptFn (%d/2 delivered)", i)
+		}
+	}
+
+	sentMu.Lock()
+	txt1 := sentByPID[pid1]
+	txt2 := sentByPID[pid2]
+	sentMu.Unlock()
+	if !strings.Contains(txt1, "["+rt.Seats[0].LastReqID+"]") {
+		t.Fatalf("seat 1 prompt missing reqID %q: %q", rt.Seats[0].LastReqID, txt1)
+	}
+	if !strings.Contains(txt2, "["+rt.Seats[1].LastReqID+"]") {
+		t.Fatalf("seat 2 prompt missing reqID %q: %q", rt.Seats[1].LastReqID, txt2)
+	}
+
+	// Verify peerState recorded landed HopCount==1, MaxHops==1 for both seats (wait briefly for post-send Commit).
+	for _, s := range rt.Seats {
+		var rec *PeerReqRecord
+		var ok bool
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			rec, ok = mgr.peerState.Get(s.LastReqID)
+			if ok && rec != nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !ok || rec == nil {
+			t.Fatalf("expected peerState record for %s", s.LastReqID)
+		}
+		if rec.HopCount != 1 || rec.MaxHops != 1 || rec.State != peerStateStateOpen {
+			t.Fatalf("expected HopCount=1 MaxHops=1 State=OPEN for %s, got %+v", s.LastReqID, rec)
+		}
+	}
+	// Ensure any concurrent Commit->persistSnapshot finishes writing before Windows t.TempDir() cleanup.
+	mgr.peerState.persistMu.Lock()
+	mgr.peerState.persistMu.Unlock()
+	rtMgr.persistMu.Lock()
+	rtMgr.persistMu.Unlock()
+
+	// Verify secondary cascade from a seat (HopCount=1, MaxHops=1) is strictly blocked with hop_limit_exceeded!
+	cascadeEnv := &PeerEnvelope{
+		MsgID:       "rtmsg_cascade_test",
+		ReqID:       "REQ-CASCADE-01",
+		Kind:        "req",
+		HopCount:    1,
+		MaxHops:     1,
+		CreatedAtMs: time.Now().UnixMilli(),
+		TTLSec:      180,
+	}
+	resv, dec := mgr.peerState.EvaluateAndReserve(cascadeEnv, conv2, pid2, conv1)
+	if resv != nil || dec.Allow || !dec.Dropped || dec.DropReason != "hop_limit_exceeded" {
+		t.Fatalf("expected secondary cascade (HopCount=1, MaxHops=1) blocked with hop_limit_exceeded, got resv=%v dec=%+v", resv, dec)
+	}
+}
+
+// P0 Real Integration Test #2 (ZERO Mock on deliverSeatFn):
+// Verifies that when defaultDeliverSeat encounters real errors or peerState drops:
+//   1. Seat transitions immediately (<1s) to "failed" with readable error_reason.
+//   2. A kind="system" event message is appended to Messages.
+//   3. When ALL seats fail, roundtable immediately exits RUNNING -> STOPPED instead of hanging 180s.
+func TestRoundtableP0RealDeliverFailureAndDropImmediateExit(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("WT_MIRROR_STATE_DIR", dir)
+	t.Setenv("IFLYTERM_STATE_DIR", dir)
+
+	const (
+		pid1  uint32 = 32001
+		pid2  uint32 = 32002
+		conv1        = "cccccccc-1111-1111-1111-111111111111"
+		conv2        = "dddddddd-2222-2222-2222-222222222222"
+	)
+	startedAt := time.Now().UTC().Truncate(time.Second)
+
+	origListLive := listLiveSessionsForTabsFn
+	listLiveSessionsForTabsFn = func() []liveSession {
+		return []liveSession{
+			{Info: SessionInfo{PID: pid1, Title: "席位1", Cwd: dir, StartedAt: startedAt, LastActivity: startedAt}},
+			{Info: SessionInfo{PID: pid2, Title: "席位2", Cwd: dir, StartedAt: startedAt, LastActivity: startedAt}},
+		}
+	}
+	t.Cleanup(func() { listLiveSessionsForTabsFn = origListLive })
+
+	mgr := newAgyManager()
+	mgr.queues = newAgyQueueStore(filepath.Join(dir, "queues.json"))
+	mgr.peerState = newPeerCollabStore(filepath.Join(dir, "peer-collab-state.json"))
+	mgr.aliases = newAgyAliasStore(filepath.Join(dir, "aliases.json"))
+	mgr.SetUINonces(newFedUINonceManager())
+	mgr.mu.Lock()
+	mgr.bindingsByWT[pid1] = agyBinding{WTPID: pid1, ConversationID: conv1, Provider: providerAgy, Source: "hook", SessionStartedAt: startedAt, UpdatedAt: startedAt}
+	mgr.bindingsByWT[pid2] = agyBinding{WTPID: pid2, ConversationID: conv2, Provider: providerAgy, Source: "hook", SessionStartedAt: startedAt, UpdatedAt: startedAt}
+	mgr.mu.Unlock()
+	_, _, _ = mgr.aliases.Set(conv1, pid1, "席1", false, nil)
+	_, _, _ = mgr.aliases.Set(conv2, pid2, "席2", false, nil)
+
+	// Make directSendPromptFn fail for BOTH seats (simulating dead PTY/broker).
+	origDirectSend := directSendPromptFn
+	directSendPromptFn = func(wtPID uint32, text string, steer bool) error {
+		return errors.New("broker pipe offline")
+	}
+	t.Cleanup(func() { directSendPromptFn = origDirectSend })
+
+	rtMgr := newRoundtableManager(dir, mgr, func(uint32) string { return "" })
+	rtMgr.isAliveFn = func(pid uint32) bool { return pid == pid1 || pid == pid2 }
+	mgr.roundtables = rtMgr
+
+	var evMu sync.Mutex
+	var failEvents []map[string]any
+	origBC := rtMgr.broadcastFn
+	rtMgr.broadcastFn = func(ev map[string]any) {
+		evMu.Lock()
+		failEvents = append(failEvents, ev)
+		evMu.Unlock()
+		origBC(ev)
+	}
+
+	// 1. All seats fail -> immediately exits RUNNING into STOPPED (never waits 180s).
+	rt, status, errCode, _ := rtMgr.Create(context.Background(), createRoundtableRequest{
+		Topic:     "全员失败即时中止验证",
+		Selectors: []string{"@席1", "@席2"},
+	})
+	if status != http.StatusCreated || errCode != "" {
+		t.Fatalf("Create failed: %d %s", status, errCode)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	var finalRT *CollabRoundtable
+	for time.Now().Before(deadline) {
+		got, _ := rtMgr.Get(rt.RoundtableID)
+		evMu.Lock()
+		hasAbort := false
+		for _, ev := range failEvents {
+			if lm, ok := ev["latest_message"].(*RoundtableMessage); ok && lm != nil && strings.Contains(lm.Content, "已自动中止") {
+				hasAbort = true
+				break
+			}
+		}
+		evMu.Unlock()
+		if got != nil && got.Status == roundtableStatusStopped && hasAbort {
+			finalRT = got
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if finalRT == nil {
+		cur, _ := rtMgr.Get(rt.RoundtableID)
+		t.Fatalf("expected all-failed roundtable to exit RUNNING -> STOPPED immediately, got %+v", cur)
+	}
+	// Verify every emitted roundtable_updated frame has a strictly increasing unique event_seq
+	// (prevents duplicate event_seq causing Web/Android to drop the final auto-abort message).
+	evMu.Lock()
+	evsCopy := append([]map[string]any(nil), failEvents...)
+	evMu.Unlock()
+	seenSeq := make(map[uint64]bool)
+	sawAbortEv := false
+	for _, ev := range evsCopy {
+		seq, _ := ev["event_seq"].(uint64)
+		if seq == 0 {
+			t.Fatalf("expected non-zero event_seq in broadcast: %+v", ev)
+		}
+		if seenSeq[seq] {
+			t.Fatalf("P1-NEW VIOLATION: duplicate event_seq=%d emitted across broadcasts: %+v", seq, evsCopy)
+		}
+		seenSeq[seq] = true
+		if lm, ok := ev["latest_message"].(*RoundtableMessage); ok && lm != nil && strings.Contains(lm.Content, "已自动中止") {
+			sawAbortEv = true
+		}
+	}
+	if !sawAbortEv {
+		t.Fatalf("expected broadcast frame carrying auto-abort system message, got %+v", evsCopy)
+	}
+	for _, s := range finalRT.Seats {
+		if s.State != roundtableSeatFailed || !strings.Contains(s.ErrorReason, "broker pipe offline") {
+			t.Fatalf("expected seat %s state=failed with error_reason, got %+v", s.SeatID, s)
+		}
+	}
+	hasSysFail := false
+	hasSysAbort := false
+	for _, msg := range finalRT.Messages {
+		if msg.Kind == "system" && strings.Contains(msg.Content, "投递失败") {
+			hasSysFail = true
+		}
+		if msg.Kind == "system" && strings.Contains(msg.Content, "已自动中止") {
+			hasSysAbort = true
+		}
+	}
+	if !hasSysFail || !hasSysAbort {
+		t.Fatalf("expected system failure & auto-abort messages, got %+v", finalRT.Messages)
+	}
+
+	// 2. Verify defaultDeliverSeat propagates real peerState Dropped/DropReason cleanly.
+	dropRes := rtMgr.defaultDeliverSeat(context.Background(), finalRT.Seats[0], "RT-DROP01-R1-S1", "hello", &PeerEnvelope{
+		MsgID:       "msg_hop_drop",
+		ReqID:       "RT-DROP01-R1-S1",
+		Kind:        "req",
+		HopCount:    1,
+		MaxHops:     1,
+		CreatedAtMs: time.Now().UnixMilli(),
+		TTLSec:      180,
+	})
+	if dropRes.Delivered || !dropRes.Dropped || dropRes.DropReason != "hop_limit_exceeded" {
+		t.Fatalf("expected defaultDeliverSeat to propagate Dropped=true DropReason=hop_limit_exceeded, got %+v", dropRes)
+	}
+}
+
+// P0 Real Integration Test #3 (ZERO Mock on deliverSeatFn):
+// Exercises real busy-seat peerMailbox.Enqueue -> seat state "queued" -> agy_queue.DrainOnce ->
+// OnSeatDispatchedFromMailbox callback -> seat state "thinking" + deadline extension + reply collection!
+func TestRoundtableP0RealPeerMailboxEnqueueDrainAndCallback(t *testing.T) {
+	setupIsolatedBrainEnv(t)
+	dir := stateRootDir()
+	t.Setenv("IFLYTERM_STATE_DIR", dir)
+
+	pidBusy := uint32(os.Getpid())
+	const (
+		pidIdle uint32 = 33002
+		conv1          = "eeeeeeee-1111-1111-1111-111111111111"
+		conv2          = "ffffffff-2222-2222-2222-222222222222"
+	)
+	startedAt := time.Now().UTC().Truncate(time.Second)
+
+	// Write a real SessionFile for pidBusy (os.Getpid()) so real DrainOnce -> resolveBindingFast binds it cleanly.
+	if err := os.MkdirAll(sessionsDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sfBytes, _ := json.Marshal(SessionFile{PID: pidBusy, StartedAt: startedAt, Title: "忙席", Cwd: dir})
+	if err := os.WriteFile(filepath.Join(sessionsDir(), "rt-busy-seat.json"), sfBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	origListLive := listLiveSessionsForTabsFn
+	listLiveSessionsForTabsFn = func() []liveSession {
+		return []liveSession{
+			{Info: SessionInfo{PID: pidBusy, Title: "忙席", Cwd: dir, StartedAt: startedAt, LastActivity: startedAt}},
+			{Info: SessionInfo{PID: pidIdle, Title: "闲席", Cwd: dir, StartedAt: startedAt, LastActivity: startedAt}},
+		}
+	}
+	t.Cleanup(func() { listLiveSessionsForTabsFn = origListLive })
+
+	mgr := newAgyManager()
+	mgr.queues = newAgyQueueStore(filepath.Join(dir, "queues.json"))
+	mgr.peerState = newPeerCollabStore(filepath.Join(dir, "peer-collab-state.json"))
+	mgr.aliases = newAgyAliasStore(filepath.Join(dir, "aliases.json"))
+	mgr.roles = newAgyRoleStore(filepath.Join(dir, "roles.json"))
+	mgr.SetUINonces(newFedUINonceManager())
+	mgr.mu.Lock()
+	mgr.bindingsByWT[pidBusy] = agyBinding{WTPID: pidBusy, ConversationID: conv1, Provider: providerAgy, Source: "hook", SessionStartedAt: startedAt, UpdatedAt: startedAt}
+	mgr.bindingsByWT[pidIdle] = agyBinding{WTPID: pidIdle, ConversationID: conv2, Provider: providerAgy, Source: "hook", SessionStartedAt: startedAt, UpdatedAt: startedAt}
+	mgr.mu.Unlock()
+	if _, _, err := mgr.aliases.Set(conv1, pidBusy, "忙席", false, nil); err != nil {
+		t.Fatalf("aliases.Set(忙席): %v", err)
+	}
+	if _, _, err := mgr.aliases.Set(conv2, pidIdle, "闲席", false, nil); err != nil {
+		t.Fatalf("aliases.Set(闲席): %v", err)
+	}
+
+	// Make pidBusy genuinely busy via running transcript + spinner title, while pidIdle is cleanly idle.
+	// Note: Antigravity main-thread transcripts always start at step_index=0 (step_index>0 denotes a side thread).
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+	writeTestAgyTranscript(t, conv1, []string{
+		`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"` + nowISO + `","content":"旧任务"}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"RUNNING","created_at":"` + nowISO + `","content":"旧任务运行中"}`,
+	}, time.Now())
+	writeTestAgyTranscript(t, conv2, []string{
+		`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"` + nowISO + `","content":"闲置"}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + nowISO + `","content":"就绪"}`,
+	}, time.Now())
+
+	var titleMu sync.Mutex
+	titles := map[uint32]string{pidBusy: "⠋ Working...", pidIdle: ""}
+	getTitle := func(pid uint32) string {
+		titleMu.Lock()
+		defer titleMu.Unlock()
+		return titles[pid]
+	}
+
+	var directSentMu sync.Mutex
+	directSent := make(map[uint32]string)
+	directDone := make(chan uint32, 4)
+	origDirectSend := directSendPromptFn
+	directSendPromptFn = func(wtPID uint32, text string, steer bool) error {
+		directSentMu.Lock()
+		directSent[wtPID] = text
+		directSentMu.Unlock()
+		directDone <- wtPID
+		return nil
+	}
+	t.Cleanup(func() { directSendPromptFn = origDirectSend })
+
+	var queueDrainedMu sync.Mutex
+	var queueDrained []string
+	origQueueSend := queueSendPromptFn
+	queueSendPromptFn = func(wtPID uint32, text string, steer bool) error {
+		queueDrainedMu.Lock()
+		queueDrained = append(queueDrained, text)
+		queueDrainedMu.Unlock()
+		return nil
+	}
+	t.Cleanup(func() { queueSendPromptFn = origQueueSend })
+
+	clockNow := time.Now()
+	var clockMu sync.Mutex
+	rtMgr := newRoundtableManager(dir, mgr, getTitle)
+	rtMgr.isAliveFn = func(pid uint32) bool { return pid == pidBusy || pid == pidIdle }
+	rtMgr.nowFn = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return clockNow
+	}
+	mgr.roundtables = rtMgr
+
+	rt, status, errCode, errMsg := rtMgr.Create(context.Background(), createRoundtableRequest{
+		Topic:           "忙席入队与 DrainOnce 回调验证",
+		Selectors:       []string{"@忙席", "@闲席"},
+		MaxRounds:       1,
+		AutoAdvance:     boolPtr(false),
+		AutoConverge:    boolPtr(false),
+		RoundTimeoutSec: 120,
+	})
+	if status != http.StatusCreated || errCode != "" {
+		t.Fatalf("Create failed: status=%d code=%s msg=%s tabs=%+v", status, errCode, errMsg, mgr.listLiveTabsEnriched(getTitle))
+	}
+	initialDeadline := rt.RoundDeadlineMs
+
+	// Idle seat receives direct prompt immediately.
+	select {
+	case p := <-directDone:
+		if p != pidIdle {
+			t.Fatalf("expected direct send to pidIdle=%d, got %d", pidIdle, p)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for direct send to idle seat")
+	}
+
+	// Busy seat MUST enter peerMailbox and transition to "queued".
+	deadline := time.Now().Add(2 * time.Second)
+	var queuedSnap *CollabRoundtable
+	for time.Now().Before(deadline) {
+		got, _ := rtMgr.Get(rt.RoundtableID)
+		if got != nil && got.Seats[0].State == roundtableSeatQueued {
+			queuedSnap = got
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if queuedSnap == nil {
+		cur, _ := rtMgr.Get(rt.RoundtableID)
+		t.Fatalf("expected busy seat to become queued, got %+v", cur.Seats[0])
+	}
+	if mgr.getPeerMailbox().Count(conv1, pidBusy) != 1 {
+		t.Fatalf("expected 1 item in real peerMailbox for busy seat, got %d", mgr.getPeerMailbox().Count(conv1, pidBusy))
+	}
+
+	// Advance clock by 45s while seat 1 finishes its old work and becomes idle.
+	clockMu.Lock()
+	clockNow = clockNow.Add(45 * time.Second)
+	clockMu.Unlock()
+
+	titleMu.Lock()
+	titles[pidBusy] = ""
+	titleMu.Unlock()
+	writeTestAgyTranscript(t, conv1, []string{
+		`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"` + nowISO + `","content":"旧任务"}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + nowISO + `","content":"旧任务已完成"}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + nowISO + `","content":"旧任务收尾日志"}`,
+	}, time.Now().Add(2*time.Second))
+
+	// Run real DrainOnce -> writes to PTY via queueSendPromptFn -> triggers OnSeatDispatchedFromMailbox!
+	if n := mgr.queues.DrainOnce(mgr, getTitle); n != 1 {
+		t.Fatalf("expected DrainOnce to dispatch 1 peerMailbox roundtable item, got %d", n)
+	}
+	queueDrainedMu.Lock()
+	drainedCopy := append([]string(nil), queueDrained...)
+	queueDrainedMu.Unlock()
+	if len(drainedCopy) != 1 || !strings.Contains(drainedCopy[0], "["+rt.Seats[0].LastReqID+"]") {
+		t.Fatalf("expected drained prompt to contain %s, got %+v", rt.Seats[0].LastReqID, drainedCopy)
+	}
+
+	afterDrain, ok := rtMgr.Get(rt.RoundtableID)
+	if !ok {
+		t.Fatalf("roundtable missing after drain")
+	}
+	if afterDrain.Seats[0].State != roundtableSeatThinking {
+		t.Fatalf("expected seat 0 to transition queued -> thinking after DrainOnce callback, got %q", afterDrain.Seats[0].State)
+	}
+	if afterDrain.RoundDeadlineMs <= initialDeadline {
+		t.Fatalf("expected RoundDeadlineMs extended after mailbox dispatch: initial=%d after=%d", initialDeadline, afterDrain.RoundDeadlineMs)
+	}
+
+	// Verify seat 0 can now reply cleanly and be harvested!
+	if !rtMgr.OnPeerReply(afterDrain.Seats[0].LastReqID, "[DONE "+afterDrain.Seats[0].LastReqID+"] 忙席出队后成功发言", pidBusy, conv1, true) {
+		t.Fatalf("expected OnPeerReply to succeed for seat 0 after mailbox dispatch")
+	}
+	finalRT, _ := rtMgr.Get(rt.RoundtableID)
+	if finalRT.Seats[0].State != roundtableSeatReplied || finalRT.Seats[0].ReplyCount != 1 {
+		t.Fatalf("expected seat 0 replied after drain, got %+v", finalRT.Seats[0])
+	}
+}
+
+// Roundtable 2.0 Test #4: Default AutoAdvance=true & AutoConverge=true full lifecycle:
+// R1 (initial_opinions) -> auto R2 (cross_debate with other seats' R1 opinions + 3-section prompt) ->
+// structured_sections extraction -> auto CONVERGING -> DONE (completed) with dissents + monotonic WS event_seq!
+func TestRoundtableV2DefaultAutoAdvanceCrossDebateAndAutoConverge(t *testing.T) {
+	rtMgr, mgr, mux, _ := newTestRoundtableHarness(t)
+
+	var promptMu sync.Mutex
+	r2Prompts := make(map[string]string)
+	r2Dispatched := make(chan string, 4)
+	rtMgr.deliverSeatFn = func(ctx context.Context, seat RoundtableSeat, reqID, prompt string, env *PeerEnvelope) roundtableDeliverResult {
+		if strings.Contains(reqID, "-R2-") {
+			promptMu.Lock()
+			r2Prompts[seat.SeatID] = prompt
+			promptMu.Unlock()
+			r2Dispatched <- seat.SeatID
+		}
+		return roundtableDeliverResult{Delivered: true}
+	}
+	rtMgr.summarizeFn = func(ctx context.Context, rt *CollabRoundtable) (*RoundtableSummaryCard, error) {
+		return &RoundtableSummaryCard{
+			Consensus: []string{"双方同意将跳数改为 0-based"},
+			Divergences: []RoundtableDivergence{
+				{
+					Point: "Redis 防重层保留与否",
+					Positions: []RoundtableDivergencePosition{
+						{Seat: "@架构师", ColorSlot: "indigo", Stance: "建议保留 5 秒防重"},
+						{Seat: "@小二", ColorSlot: "sky", Stance: "直连 DB 唯一索引即可"},
+					},
+				},
+			},
+			Dissents: []RoundtableDissent{
+				{Seat: "@架构师", ColorSlot: "indigo", Point: "防瞬时重试风暴", Reason: "高并发下需要 5 秒防重缓冲"},
+			},
+			DecisionsNeeded:       []string{"是否保留 5 秒 Redis 防重层"},
+			RecommendedNextAction: "拍板 Redis 方案后进入编码",
+			GeneratedBy:           "voice_llm",
+		}, nil
+	}
+
+	evCh, unsub := mgr.subscribeEvents()
+	defer unsub()
+
+	// POST /api/collab/roundtables WITHOUT auto_advance / auto_converge -> both MUST default to true!
+	req := httptest.NewRequest(http.MethodPost, "/api/collab/roundtables", strings.NewReader(`{
+		"topic": "圆桌 2.0 全自动多轮辩论与收敛",
+		"selectors": ["@架构师", "@小二"]
+	}`))
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d %s", rec.Code, rec.Body.String())
+	}
+	var createResp struct {
+		OK         bool             `json:"ok"`
+		Roundtable CollabRoundtable `json:"roundtable"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &createResp); err != nil {
+		t.Fatal(err)
+	}
+	rt := createResp.Roundtable
+	if !rt.AutoAdvance || !rt.AutoConverge || rt.RoundPhase != roundtablePhaseInitialOpinions || rt.MaxRounds != 2 || rt.EventSeq < 1 {
+		t.Fatalf("unexpected v2 defaults: auto_adv=%v auto_conv=%v phase=%q max_rounds=%d seq=%d",
+			rt.AutoAdvance, rt.AutoConverge, rt.RoundPhase, rt.MaxRounds, rt.EventSeq)
+	}
+
+	// Both seats reply to R1 -> MUST automatically advance to R2 (cross_debate).
+	rtMgr.OnPeerReply(rt.Seats[0].LastReqID, "建议保留 5 秒 Redis 防重层并改 0-based 跳数", rt.Seats[0].WTPID, rt.Seats[0].ConversationID, true)
+	rtMgr.OnPeerReply(rt.Seats[1].LastReqID, "赞同改 0-based 跳数，但建议直接用 DB 唯一索引", rt.Seats[1].WTPID, rt.Seats[1].ConversationID, true)
+
+	for i := 0; i < 2; i++ {
+		select {
+		case <-r2Dispatched:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for auto R2 fan-out (%d/2)", i)
+		}
+	}
+
+	promptMu.Lock()
+	p1 := r2Prompts["s1"]
+	p2 := r2Prompts["s2"]
+	promptMu.Unlock()
+	if !strings.Contains(p1, "【认同】") || !strings.Contains(p1, "【反驳/保留意见】") || !strings.Contains(p1, "【补充与最终建议】") {
+		t.Fatalf("R2 prompt missing 3-section cross-debate instructions: %q", p1)
+	}
+	if !strings.Contains(p1, "DB 唯一索引") || !strings.Contains(p2, "Redis 防重层") {
+		t.Fatalf("R2 prompt should include other seat's R1 opinion: p1=%q p2=%q", p1, p2)
+	}
+
+	gotR2, _ := rtMgr.Get(rt.RoundtableID)
+	if gotR2.CurrentRound != 2 || gotR2.RoundPhase != roundtablePhaseCrossDebate {
+		t.Fatalf("expected R2 cross_debate, got round=%d phase=%q", gotR2.CurrentRound, gotR2.RoundPhase)
+	}
+
+	// Reply to R2 using 3-section debate format -> triggers structured_sections extraction & automatic async convergence!
+	r2Reply1 := "[DONE " + gotR2.Seats[0].LastReqID + "]\n【认同】赞同 @小二 关于 0-based 跳数和单测的建议\n【反驳/保留意见】不同意 @小二 去掉 Redis 防重层，瞬时风暴风险高\n【补充与最终建议】先上线带降级开关的 5 秒防重层"
+	r2Reply2 := "[DONE " + gotR2.Seats[1].LastReqID + "]\n【认同】认同 @架构师 的跳数修复方案\n【反驳/保留意见】保留意见：Redis 运维成本高\n【补充与最终建议】建议给防重层加配置开关，默认关闭按需开启"
+	rtMgr.OnPeerReply(gotR2.Seats[0].LastReqID, r2Reply1, gotR2.Seats[0].WTPID, gotR2.Seats[0].ConversationID, true)
+	rtMgr.OnPeerReply(gotR2.Seats[1].LastReqID, r2Reply2, gotR2.Seats[1].WTPID, gotR2.Seats[1].ConversationID, true)
+
+	// Wait for automatic async CONVERGING -> DONE.
+	deadline := time.Now().Add(3 * time.Second)
+	var doneRT *CollabRoundtable
+	for time.Now().Before(deadline) {
+		cur, _ := rtMgr.Get(rt.RoundtableID)
+		if cur != nil && cur.Status == roundtableStatusDone {
+			doneRT = cur
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if doneRT == nil {
+		cur, _ := rtMgr.Get(rt.RoundtableID)
+		t.Fatalf("expected auto_converge to complete into DONE, got %+v", cur)
+	}
+	if doneRT.RoundPhase != roundtablePhaseCompleted || doneRT.SummaryCard == nil || len(doneRT.SummaryCard.Dissents) != 1 {
+		t.Fatalf("expected completed phase + summary_card with dissents, got phase=%q card=%+v", doneRT.RoundPhase, doneRT.SummaryCard)
+	}
+
+	// Verify structured_sections extracted on R2 rebuttal messages.
+	rebuttalWithSections := 0
+	for _, m := range doneRT.Messages {
+		if m.Kind == "rebuttal" && m.StructuredSections != nil &&
+			len(m.StructuredSections.Agrees) > 0 && len(m.StructuredSections.Disagrees) > 0 && len(m.StructuredSections.Additions) > 0 {
+			rebuttalWithSections++
+		}
+	}
+	if rebuttalWithSections != 2 {
+		t.Fatalf("expected 2 R2 rebuttal messages with StructuredSections, got %d", rebuttalWithSections)
+	}
+
+	// Drain WS event bus and assert monotonic event_seq + v2 incremental payload fields.
+	var prevSeq uint64
+	sawSummaryCard := false
+	sawLatestMessage := false
+	sawPhase := false
+	for {
+		select {
+		case raw := <-evCh:
+			var ev map[string]any
+			if err := json.Unmarshal(raw, &ev); err != nil {
+				t.Fatalf("invalid WS JSON: %v", err)
+			}
+			if ev["type"] != "roundtable_updated" {
+				continue
+			}
+			seq := uint64(ev["event_seq"].(float64))
+			if seq < prevSeq || seq == 0 {
+				t.Fatalf("non-monotonic event_seq: prev=%d cur=%d ev=%v", prevSeq, seq, ev)
+			}
+			prevSeq = seq
+			if ph, _ := ev["round_phase"].(string); ph != "" {
+				sawPhase = true
+			}
+			if ev["latest_message"] != nil {
+				sawLatestMessage = true
+			}
+			if ev["summary_card"] != nil {
+				sawSummaryCard = true
+			}
+		default:
+			goto doneDrain
+		}
+	}
+doneDrain:
+	if !sawPhase || !sawLatestMessage || !sawSummaryCard {
+		t.Fatalf("WS roundtable_updated missing v2 fields: phase=%v latest_msg=%v summary=%v", sawPhase, sawLatestMessage, sawSummaryCard)
+	}
+}
+
+// Roundtable 2.0 Test #5: Three-layer summary parsing (strict JSON with fence -> Markdown fallback -> rule_fallback).
+func TestRoundtableV2ThreeLayerSummaryParsing(t *testing.T) {
+	rt := &CollabRoundtable{
+		RoundtableID: "rt_parse01",
+		Topic:        "三层容错收敛测试",
+		CurrentRound: 2,
+		Seats: []RoundtableSeat{
+			{SeatID: "s1", Alias: "架构师", RoleBadge: "架构师", ColorSlot: "indigo", State: roundtableSeatReplied},
+			{SeatID: "s2", Alias: "小二", RoleBadge: "后端", ColorSlot: "sky", State: roundtableSeatReplied},
+		},
+		Messages: []RoundtableMessage{
+			{
+				MsgID: "m_002", Round: 2, SeatID: "s1", Alias: "架构师", ColorSlot: "indigo", Kind: "rebuttal",
+				Content: "【认同】统一使用 0-based 跳数\n【反驳/保留意见】反对去掉限流保护\n【补充与最终建议】加灰度开关",
+				StructuredSections: &RoundtableDebateSections{
+					Agrees:    []string{"统一使用 0-based 跳数"},
+					Disagrees: []string{"反对去掉限流保护"},
+					Additions: []string{"加灰度开关"},
+				},
+			},
+			{
+				MsgID: "m_003", Round: 2, SeatID: "s2", Alias: "小二", ColorSlot: "sky", Kind: "rebuttal",
+				Content: "【认同】统一 0-based 跳数\n【反驳/保留意见】保留意见：限流阈值需调高\n【补充与最终建议】先压测",
+				StructuredSections: &RoundtableDebateSections{
+					Agrees:    []string{"统一 0-based 跳数"},
+					Disagrees: []string{"限流阈值需调高"},
+					Additions: []string{"先压测"},
+				},
+			},
+		},
+	}
+
+	// Layer 1: Fenced strict JSON -> voice_llm + color_slot enrichment.
+	fencedJSON := "```json\n" + `{
+		"consensus": ["全员同意采用 0-based 跳数"],
+		"divergences": [{"point":"限流策略","positions":[{"seat":"@架构师","stance":"保留严格限流"},{"seat":"@小二","stance":"放宽阈值"}]}],
+		"dissents": [{"seat":"@架构师","point":"保留限流","reason":"防止级联风暴"}],
+		"decisions_needed": ["确认限流阈值"],
+		"recommended_next_action": "压测后合入"
+	}` + "\n```"
+	card1, err := parseRoundtableSummaryOutput(fencedJSON, rt)
+	if err != nil || card1.GeneratedBy != "voice_llm" || len(card1.Dissents) != 1 || card1.Dissents[0].ColorSlot != "indigo" {
+		t.Fatalf("Layer 1 fenced JSON parse failed: err=%v card=%+v", err, card1)
+	}
+
+	// Layer 2: Markdown three-stage output -> markdown_fallback with @seat, color_slot & valid UTF-8 reason preserved
+	// (covers both full-width Chinese colon '：' and ASCII colon ':').
+	mdOut := `## 达成共识
+- 全员同意统一 0-based 跳数语义
+- 新增 queued 与 failed 显式状态
+
+## 保留意见与分歧
+- @架构师：保留 5 秒 Redis 防重层以抵御重试风暴
+- @小二: 直连 DB 唯一索引更轻量
+
+## 待你决策
+- 是否引入 Redis 依赖
+
+## 推荐下一步
+确认存储选型后开始实现`
+	card2, err := parseRoundtableSummaryOutput(mdOut, rt)
+	if err != nil || card2.GeneratedBy != "markdown_fallback" {
+		t.Fatalf("Layer 2 markdown fallback failed: err=%v card=%+v", err, card2)
+	}
+	if len(card2.Consensus) != 2 || len(card2.Dissents) != 2 || len(card2.DecisionsNeeded) != 1 {
+		t.Fatalf("Layer 2 markdown extracted wrong counts: %+v", card2)
+	}
+	if card2.Dissents[0].Seat != "@架构师" || card2.Dissents[0].ColorSlot != "indigo" || card2.Dissents[1].ColorSlot != "sky" {
+		t.Fatalf("Layer 2 dissents seat/color mismatch: %+v", card2.Dissents)
+	}
+	if !utf8.ValidString(card2.Dissents[0].Reason) || card2.Dissents[0].Reason != "保留 5 秒 Redis 防重层以抵御重试风暴" {
+		t.Fatalf("P1-1 UTF-8 full-width colon regression: got reason=%q valid=%v", card2.Dissents[0].Reason, utf8.ValidString(card2.Dissents[0].Reason))
+	}
+	if !utf8.ValidString(card2.Dissents[1].Reason) || card2.Dissents[1].Reason != "直连 DB 唯一索引更轻量" {
+		t.Fatalf("ASCII colon reason mismatch: got %q", card2.Dissents[1].Reason)
+	}
+
+	// Verify extractDebateSections handles leading bullets and trailing colons after brackets.
+	sec := extractDebateSections("- 【认同】：同意跳数方案\n1. 【反驳/保留意见】：保留 Redis 争议\n* 【补充与最终建议】：加降级开关")
+	if sec == nil || len(sec.Agrees) != 1 || sec.Agrees[0] != "同意跳数方案" ||
+		len(sec.Disagrees) != 1 || sec.Disagrees[0] != "保留 Redis 争议" ||
+		len(sec.Additions) != 1 || sec.Additions[0] != "加降级开关" {
+		t.Fatalf("extractDebateSections bullet/colon parsing mismatch: %+v", sec)
+	}
+
+	// Layer 3: Unparseable gibberish falls back to buildRuleFallbackSummaryCard preserving StructuredSections dissents!
+	if _, err := parseRoundtableSummaryOutput("not json and not structured markdown", rt); err == nil {
+		t.Fatalf("expected unparseable output to return error so Converge falls back to rule_fallback")
+	}
+	card3 := buildRuleFallbackSummaryCard(rt)
+	if card3.GeneratedBy != "rule_fallback" || len(card3.Consensus) < 2 || len(card3.Dissents) != 2 {
+		t.Fatalf("Layer 3 rule_fallback lost structured consensus/dissents: %+v", card3)
+	}
+}
+
+// Roundtable 2.0 Test #6: POST /interject — RUNNING 409 guard, non-trigger note, DONE followup R3+,
+// targeted @seat (others skipped without blocking convergence), 6-round / 4-interject hard cap,
+// CONVERGING 409, Temp Web 403, and active security lock 403.
+func TestRoundtableV2InterjectFollowupTargetedLimitsAndGuards(t *testing.T) {
+	rtMgr, _, mux, _ := newTestRoundtableHarness(t)
+
+	var dispMu sync.Mutex
+	var lastPrompt string
+	var lastDispatchedSeats []string
+	dispDone := make(chan string, 16)
+	rtMgr.deliverSeatFn = func(ctx context.Context, seat RoundtableSeat, reqID, prompt string, env *PeerEnvelope) roundtableDeliverResult {
+		dispMu.Lock()
+		lastPrompt = prompt
+		lastDispatchedSeats = append(lastDispatchedSeats, seat.SeatID)
+		dispMu.Unlock()
+		dispDone <- seat.SeatID
+		return roundtableDeliverResult{Delivered: true}
+	}
+	rtMgr.summarizeFn = func(ctx context.Context, rt *CollabRoundtable) (*RoundtableSummaryCard, error) {
+		return &RoundtableSummaryCard{
+			Consensus:             []string{"阶段共识"},
+			Divergences:           []RoundtableDivergence{},
+			DecisionsNeeded:       []string{"继续确认"},
+			RecommendedNextAction: "按插话意见推进",
+			GeneratedBy:           "voice_llm",
+		}, nil
+	}
+
+	rt, st, _, _ := rtMgr.Create(context.Background(), createRoundtableRequest{
+		Topic:        "插话续轮与定向追问测试",
+		Selectors:    []string{"@架构师", "@小二"},
+		MaxRounds:    1,
+		AutoAdvance:  boolPtr(false),
+		AutoConverge: boolPtr(false),
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create failed: %d", st)
+	}
+	for i := 0; i < 2; i++ {
+		<-dispDone
+	}
+
+	postInterject := func(body string, modReq func(*http.Request) *http.Request) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/collab/roundtables/"+rt.RoundtableID+"/interject", strings.NewReader(body))
+		if modReq != nil {
+			req = modReq(req)
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. RUNNING with thinking seats: trigger_round=true (default) -> 409 round_in_progress!
+	w409 := postInterject(`{"content":"我想立刻开下一轮"}`, nil)
+	if w409.Code != http.StatusConflict || !strings.Contains(w409.Body.String(), "round_in_progress") {
+		t.Fatalf("expected 409 round_in_progress while seats thinking, got %d %s", w409.Code, w409.Body.String())
+	}
+
+	// 2. RUNNING with trigger_round=false -> allowed, records user_interject without interrupting round.
+	wNote := postInterject(`{"content":"补充背景：优先保证零停机","trigger_round":false}`, nil)
+	if wNote.Code != http.StatusOK || !strings.Contains(wNote.Body.String(), `"triggered_round":0`) {
+		t.Fatalf("expected 200 for trigger_round=false during RUNNING, got %d %s", wNote.Code, wNote.Body.String())
+	}
+
+	// Complete R1 and converge -> DONE (creates historical summary message).
+	rtMgr.OnPeerReply(rt.Seats[0].LastReqID, "R1 架构观点", rt.Seats[0].WTPID, rt.Seats[0].ConversationID, true)
+	rtMgr.OnPeerReply(rt.Seats[1].LastReqID, "R1 后端观点", rt.Seats[1].WTPID, rt.Seats[1].ConversationID, true)
+	_, convSt, _, _ := rtMgr.Converge(context.Background(), rt.RoundtableID)
+	if convSt != http.StatusOK {
+		t.Fatalf("converge R1 failed: %d", convSt)
+	}
+
+	// 3. Temp Web gateway: trigger_round=true -> 403 forbidden_in_temp_web; trigger_round=false -> 200 OK.
+	withTempWeb := func(r *http.Request) *http.Request {
+		return r.WithContext(context.WithValue(r.Context(), relayDeviceCtxKey, RelayAuthContext{
+			Transport:    RelayTransportWeb,
+			WebSessionID: "web-temp-ij",
+			GatewayFP:    "gw-fp-ij",
+		}))
+	}
+	wTempBlock := postInterject(`{"content":"公网强开续轮","trigger_round":true}`, withTempWeb)
+	if wTempBlock.Code != http.StatusForbidden || !strings.Contains(wTempBlock.Body.String(), "forbidden_in_temp_web") {
+		t.Fatalf("expected 403 forbidden_in_temp_web on temp web interject trigger_round=true, got %d %s", wTempBlock.Code, wTempBlock.Body.String())
+	}
+	wTempNote := postInterject(`{"content":"公网仅记录备注","trigger_round":false}`, withTempWeb)
+	if wTempNote.Code != http.StatusOK {
+		t.Fatalf("expected 200 for temp web trigger_round=false, got %d %s", wTempNote.Code, wTempNote.Body.String())
+	}
+
+	// 4. DONE -> targeted @小二 interject opens Round 2 (phase="followup"), marks @架构师 "skipped",
+	// clears active SummaryCard while retaining historical kind="summary" message in timeline!
+	dispMu.Lock()
+	lastDispatchedSeats = nil
+	dispMu.Unlock()
+	wFollow := postInterject(`{"content":"方案选 B，请 @小二 单独评估回滚风险","target_seats":["@小二"],"trigger_round":true,"auto_converge":true}`, nil)
+	if wFollow.Code != http.StatusOK {
+		t.Fatalf("expected 200 on targeted followup interject, got %d %s", wFollow.Code, wFollow.Body.String())
+	}
+	select {
+	case sid := <-dispDone:
+		if sid != "s2" {
+			t.Fatalf("expected targeted fan-out ONLY to s2, got %s", sid)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for targeted s2 delivery")
+	}
+
+	var followResp struct {
+		OK             bool             `json:"ok"`
+		Roundtable     CollabRoundtable `json:"roundtable"`
+		TriggeredRound int              `json:"triggered_round"`
+	}
+	_ = json.Unmarshal(wFollow.Body.Bytes(), &followResp)
+	if followResp.TriggeredRound != 2 || followResp.Roundtable.RoundPhase != roundtablePhaseFollowup ||
+		followResp.Roundtable.Seats[0].State != roundtableSeatSkipped || followResp.Roundtable.Seats[1].State != roundtableSeatThinking ||
+		followResp.Roundtable.SummaryCard != nil {
+		t.Fatalf("unexpected followup roundtable state: %+v", followResp)
+	}
+	dispMu.Lock()
+	gotPrompt := lastPrompt
+	dispMu.Unlock()
+	if !strings.Contains(gotPrompt, "【主持人（用户）最新插话/拍板】") || !strings.Contains(gotPrompt, "回滚风险") {
+		t.Fatalf("followup prompt missing moderator interject section: %q", gotPrompt)
+	}
+	hasHistoricalSummary := false
+	for _, m := range followResp.Roundtable.Messages {
+		if m.Kind == "summary" {
+			hasHistoricalSummary = true
+		}
+	}
+	if !hasHistoricalSummary {
+		t.Fatalf("historical summary message MUST be preserved in timeline after interject")
+	}
+
+	// Only s2 replies (s1 is skipped) -> MUST automatically converge into DONE without being blocked by skipped s1!
+	rtMgr.OnPeerReply(followResp.Roundtable.Seats[1].LastReqID, "回滚风险可控，采用双写切换", followResp.Roundtable.Seats[1].WTPID, followResp.Roundtable.Seats[1].ConversationID, true)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, _ := rtMgr.Get(rt.RoundtableID)
+		if cur != nil && cur.Status == roundtableStatusDone {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	curDone, _ := rtMgr.Get(rt.RoundtableID)
+	if curDone.Status != roundtableStatusDone {
+		t.Fatalf("expected skipped seat not to block auto_converge, got status=%s", curDone.Status)
+	}
+
+	// 5. Exhaust remaining interject quota (max 4 interjects) and assert 5th returns 409 interject_limit_reached.
+	for i := 2; i <= roundtableMaxInterjectCount; i++ {
+		w := postInterject(`{"content":"续轮追问","target_seats":["s2"],"trigger_round":true,"auto_converge":false}`, nil)
+		if w.Code != http.StatusOK {
+			t.Fatalf("interject #%d failed: %d %s", i, w.Code, w.Body.String())
+		}
+		<-dispDone
+		snap, _ := rtMgr.Get(rt.RoundtableID)
+		rtMgr.OnPeerReply(snap.Seats[1].LastReqID, "续轮回复", snap.Seats[1].WTPID, snap.Seats[1].ConversationID, true)
+		_, _, _, _ = rtMgr.Converge(context.Background(), rt.RoundtableID)
+	}
+	wCap := postInterject(`{"content":"超过 4 次插话上限","trigger_round":true}`, nil)
+	if wCap.Code != http.StatusConflict || !strings.Contains(wCap.Body.String(), "interject_limit_reached") {
+		t.Fatalf("expected 409 interject_limit_reached after 4 interjects, got %d %s", wCap.Code, wCap.Body.String())
+	}
+
+	// 6. Active security lock blocks non-human Bearer callers on /interject (403 forbidden_during_active_lock).
+	tmpLockDir := t.TempDir()
+	t.Setenv("WT_MIRROR_STATE_DIR", tmpLockDir)
+	t.Setenv("IFLYTERM_STATE_DIR", tmpLockDir)
+	if err := WriteVoiceReadOnlyTurnInDir(tmpLockDir, VoiceReadOnlyTurnState{
+		WTPID:          uint32(os.Getpid()),
+		ConversationID: "11111111-1111-1111-1111-111111111111",
+		AllowedRoots:   []string{tmpLockDir},
+		StartedAtMs:    time.Now().UnixMilli(),
+		ExpiresAtMs:    time.Now().Add(2 * time.Minute).UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wLocked := postInterject(`{"content":"锁期非人类插话","trigger_round":false}`, func(r *http.Request) *http.Request {
+		r.Header.Set("Authorization", "Bearer agent-token")
+		return r
+	})
+	if wLocked.Code != http.StatusForbidden || !strings.Contains(wLocked.Body.String(), "forbidden_during_active_lock") {
+		t.Fatalf("expected 403 forbidden_during_active_lock on /interject, got %d %s", wLocked.Code, wLocked.Body.String())
+	}
+}
+
+// Roundtable 2.0 Test #7: Single-seat retry API (POST /seats/{seat_id}/retry & /retry):
+// - Failed seat retry generates fresh -T1 req_id (never collides with peerState duplicate_req),
+//   resumes STOPPED roundtable back to RUNNING, delivers only that seat, and harvests [DONE ...-T1].
+// - Idempotency guards: thinking -> 409 seat_in_progress, replied -> 409 seat_already_replied.
+// - Temp Web -> 403 forbidden_in_temp_web.
+func TestRoundtableV2RetrySingleSeatIdempotencyAndGuards(t *testing.T) {
+	rtMgr, _, mux, _ := newTestRoundtableHarness(t)
+
+	var failMu sync.Mutex
+	failS1 := true
+	retryDispatched := make(chan string, 4)
+	rtMgr.deliverSeatFn = func(ctx context.Context, seat RoundtableSeat, reqID, prompt string, env *PeerEnvelope) roundtableDeliverResult {
+		failMu.Lock()
+		shouldFail := failS1 && seat.SeatID == "s1"
+		failMu.Unlock()
+		if shouldFail {
+			return roundtableDeliverResult{Err: errors.New("temporary offline")}
+		}
+		if strings.Contains(reqID, "-T1") {
+			retryDispatched <- reqID
+		}
+		return roundtableDeliverResult{Delivered: true}
+	}
+
+	rt, st, _, _ := rtMgr.Create(context.Background(), createRoundtableRequest{
+		Topic:        "单席失败重试测试",
+		Selectors:    []string{"@架构师", "@小二"},
+		MaxRounds:    1,
+		AutoAdvance:  boolPtr(false),
+		AutoConverge: boolPtr(false),
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create failed: %d", st)
+	}
+
+	// Wait until s1 transitions to "failed".
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, _ := rtMgr.Get(rt.RoundtableID)
+		if cur != nil && cur.Seats[0].State == roundtableSeatFailed {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Temp Web cannot retry single seat -> 403 forbidden_in_temp_web.
+	rTemp := httptest.NewRequest(http.MethodPost, "/api/collab/roundtables/"+rt.RoundtableID+"/seats/s1/retry", nil)
+	rTemp = rTemp.WithContext(context.WithValue(rTemp.Context(), relayDeviceCtxKey, RelayAuthContext{
+		Transport:    RelayTransportWeb,
+		WebSessionID: "web-temp-retry",
+		GatewayFP:    "gw-fp-retry",
+	}))
+	wTemp := httptest.NewRecorder()
+	mux.ServeHTTP(wTemp, rTemp)
+	if wTemp.Code != http.StatusForbidden || !strings.Contains(wTemp.Body.String(), "forbidden_in_temp_web") {
+		t.Fatalf("expected 403 forbidden_in_temp_web on seat retry, got %d %s", wTemp.Code, wTemp.Body.String())
+	}
+
+	// Retrying s2 while still thinking -> 409 seat_in_progress.
+	rBusy := httptest.NewRequest(http.MethodPost, "/api/collab/roundtables/"+rt.RoundtableID+"/seats/s2/retry", nil)
+	wBusy := httptest.NewRecorder()
+	mux.ServeHTTP(wBusy, rBusy)
+	if wBusy.Code != http.StatusConflict || !strings.Contains(wBusy.Body.String(), "seat_in_progress") {
+		t.Fatalf("expected 409 seat_in_progress for thinking seat, got %d %s", wBusy.Code, wBusy.Body.String())
+	}
+
+	// s2 replies -> retrying s2 returns 409 seat_already_replied.
+	rtMgr.OnPeerReply(rt.Seats[1].LastReqID, "小二已回复", rt.Seats[1].WTPID, rt.Seats[1].ConversationID, true)
+	rDoneSeat := httptest.NewRequest(http.MethodPost, "/api/collab/roundtables/"+rt.RoundtableID+"/seats/s2/retry", nil)
+	wDoneSeat := httptest.NewRecorder()
+	mux.ServeHTTP(wDoneSeat, rDoneSeat)
+	if wDoneSeat.Code != http.StatusConflict || !strings.Contains(wDoneSeat.Body.String(), "seat_already_replied") {
+		t.Fatalf("expected 409 seat_already_replied, got %d %s", wDoneSeat.Code, wDoneSeat.Body.String())
+	}
+
+	// Now recover s1 and retry via POST /api/collab/roundtables/{id}/seats/s1/retry.
+	failMu.Lock()
+	failS1 = false
+	failMu.Unlock()
+	rRetry := httptest.NewRequest(http.MethodPost, "/api/collab/roundtables/"+rt.RoundtableID+"/seats/s1/retry", nil)
+	wRetry := httptest.NewRecorder()
+	mux.ServeHTTP(wRetry, rRetry)
+	if wRetry.Code != http.StatusOK {
+		t.Fatalf("expected 200 on s1 retry, got %d %s", wRetry.Code, wRetry.Body.String())
+	}
+	var retryResp struct {
+		OK            bool             `json:"ok"`
+		Roundtable    CollabRoundtable `json:"roundtable"`
+		RetriedSeatID string           `json:"retried_seat_id"`
+		ReqID         string           `json:"req_id"`
+	}
+	_ = json.Unmarshal(wRetry.Body.Bytes(), &retryResp)
+	if retryResp.RetriedSeatID != "s1" || !strings.HasSuffix(retryResp.ReqID, "-T1") || retryResp.Roundtable.Seats[0].State != roundtableSeatThinking {
+		t.Fatalf("unexpected retry response: %+v", retryResp)
+	}
+
+	select {
+	case gotReqID := <-retryDispatched:
+		if gotReqID != retryResp.ReqID {
+			t.Fatalf("expected dispatched retry reqID=%s, got %s", retryResp.ReqID, gotReqID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for s1 retry dispatch")
+	}
+
+	// Parse [DONE RT-...-T1] and harvest reply cleanly!
+	parsedTag, ok := parseRoundtableDoneFromText("[DONE " + retryResp.ReqID + "] 重试后成功发表意见")
+	if !ok || parsedTag != retryResp.ReqID {
+		t.Fatalf("parseRoundtableDoneFromText failed on retry reqID %q: got %q ok=%v", retryResp.ReqID, parsedTag, ok)
+	}
+	if !rtMgr.OnPeerReply(parsedTag, "[DONE "+retryResp.ReqID+"] 重试后成功发表意见", rt.Seats[0].WTPID, rt.Seats[0].ConversationID, true) {
+		t.Fatalf("OnPeerReply failed for retried seat reqID %q", retryResp.ReqID)
+	}
+	finalRT, _ := rtMgr.Get(rt.RoundtableID)
+	if finalRT.Seats[0].State != roundtableSeatReplied || finalRT.Seats[0].ReplyCount != 1 {
+		t.Fatalf("expected retried s1 to reach replied state, got %+v", finalRT.Seats[0])
 	}
 }

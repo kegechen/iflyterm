@@ -1306,6 +1306,7 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 		lockWritten := false
 		fedTurnWritten := false
 		peerDroppedOnDrain := false
+		peerDropReason := ""
 		peerRequeueOnDrain := false
 		var peerResv *peerReservation
 		peerCommitted := false
@@ -1328,6 +1329,7 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 						peerRequeueOnDrain = true
 					} else {
 						peerDroppedOnDrain = true
+						peerDropReason = dec.DropReason
 					}
 					return
 				}
@@ -1447,6 +1449,10 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 			s.mu.Lock()
 			releaseInFlightLocked()
 			s.mu.Unlock()
+			if fromPeerMailbox && mgr.roundtables != nil && head.PeerEnvelope != nil &&
+				strings.HasPrefix(strings.ToUpper(strings.TrimSpace(head.PeerEnvelope.ReqID)), "RT-") {
+				mgr.roundtables.OnSeatDroppedFromMailbox(head.PeerEnvelope.ReqID, peerDropReason)
+			}
 			s.poke()
 			mgr.notify()
 			continue
@@ -1496,6 +1502,10 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 			}
 			releaseInFlightLocked()
 			s.mu.Unlock()
+			if errors.Is(sendErr, ErrBrokerAckTimeout) && fromPeerMailbox && mgr.roundtables != nil && head.PeerEnvelope != nil &&
+				strings.HasPrefix(strings.ToUpper(strings.TrimSpace(head.PeerEnvelope.ReqID)), "RT-") {
+				mgr.roundtables.OnSeatDispatchedFromMailbox(head.PeerEnvelope.ReqID)
+			}
 			mgr.notify()
 			continue
 		}
@@ -1521,6 +1531,10 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 		releaseInFlightLocked()
 		s.mu.Unlock()
 		dispatched++
+		if fromPeerMailbox && mgr.roundtables != nil && head.PeerEnvelope != nil &&
+			strings.HasPrefix(strings.ToUpper(strings.TrimSpace(head.PeerEnvelope.ReqID)), "RT-") {
+			mgr.roundtables.OnSeatDispatchedFromMailbox(head.PeerEnvelope.ReqID)
+		}
 		mgr.notify()
 	}
 	return dispatched
