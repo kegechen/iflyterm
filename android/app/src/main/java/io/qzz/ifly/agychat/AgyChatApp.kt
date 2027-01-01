@@ -380,6 +380,30 @@ class AgyChatApp : Application() {
         serverHealthByHost[info.hostId] = info
     }
 
+    fun updateServerHealthChannel(
+        hostId: String,
+        channel: String,
+        locked: Boolean,
+        updatedBy: String
+    ) {
+        if (hostId.isBlank()) return
+        val normChannel = io.qzz.ifly.agychat.data.UpdateChannelLogic.normalizeChannel(channel)
+        serverHealthByHost.computeIfPresent(hostId) { _, prev ->
+            prev.copy(
+                updateChannel = normChannel,
+                updateChannelLocked = locked,
+                updateChannelUpdatedBy = updatedBy.ifBlank { prev.updateChannelUpdatedBy },
+                stagedUpdateVersion = if (normChannel == io.qzz.ifly.agychat.data.UpdateChannelLogic.CHANNEL_STABLE &&
+                    io.qzz.ifly.agychat.data.UpdateChannelLogic.hasSemverPrerelease(prev.stagedUpdateVersion)
+                ) {
+                    ""
+                } else {
+                    prev.stagedUpdateVersion
+                }
+            )
+        }
+    }
+
     fun getServerHealth(hostId: String = getActiveHostId()): ServerHealthInfo? {
         if (hostId.isBlank()) return null
         return serverHealthByHost[hostId]

@@ -2692,6 +2692,9 @@ class MainActivity : AppCompatActivity() {
                     hostName = payload.hostName,
                     serverVersion = payload.serverVersion,
                     versionMissing = payload.serverVersion.isBlank(),
+                    updateChannel = payload.updateChannel,
+                    updateChannelLocked = payload.updateChannelLocked,
+                    updateChannelUpdatedBy = payload.updateChannelUpdatedBy,
                     stagedUpdateVersion = payload.stagedUpdateVersion,
                     remoteUpgradeState = payload.remoteUpgradeState,
                     remoteUpgradeTarget = payload.remoteUpgradeTarget,
@@ -2716,6 +2719,15 @@ class MainActivity : AppCompatActivity() {
                                 this@MainActivity,
                                 "电脑端「${app.getActiveHostName()}」已升级：$fromV → $toV",
                                 Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    },
+                    onChannelSynced = { hostName, _ ->
+                        if (!isFinishing && !isDestroyed) {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "已将「$hostName」同步至体验版通道",
+                                Toast.LENGTH_SHORT
                             ).show()
                         }
                     }

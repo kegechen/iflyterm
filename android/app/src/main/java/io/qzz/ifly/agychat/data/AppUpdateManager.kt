@@ -82,28 +82,40 @@ object AppUpdateManager {
     private const val KEY_SKIPPED_VERSION = "skipped_version"
     private const val KEY_CUSTOM_PROXY = "custom_gh_proxy"
     private const val KEY_BETA_CHANNEL_ENABLED = "beta_channel_enabled"
+    private const val KEY_SYNC_BETA_TO_PC_ENABLED = "sync_beta_to_pc_enabled"
+    private const val KEY_PENDING_FOLLOW_BETA = "pending_follow_beta"
+    private const val KEY_PC_CHANNEL_SYNCED_HOSTS = "pc_channel_synced_hosts"
+    private const val KEY_PC_CHANNEL_OPT_OUT_HOSTS = "pc_channel_opt_out_hosts"
     private const val AUTO_CHECK_INTERVAL_MS = 6L * 3600L * 1000L
     private const val MAX_CHECKSUMS_SIZE = 256L * 1024L
     private const val MAX_SIGNATURE_SIZE = 4L * 1024L
+    private const val MAX_ATOM_FEED_SIZE = 512L * 1024L
     private const val MAX_RELEASE_METADATA_SIZE = 2L * 1024L * 1024L
     private const val MAX_ERROR_BODY_PREVIEW_BYTES = 4L * 1024L
     private const val METADATA_ENRICH_BUDGET_MS = 3_000L
     private const val METADATA_ENRICH_MIN_REMAINING_MS = 400L
+    private const val MAX_BETA_CANDIDATE_PROBES = 3
 
     private val safeApkNameRe = Regex("""^[A-Za-z0-9._-]+\.apk$""")
-    private val safeReleaseTagRe = Regex("""^v?\d+\.\d+\.\d+$""")
-    private val safeApkVersionTagRe = Regex("""^v?\d+\.\d+\.\d+(-beta)?$""", RegexOption.IGNORE_CASE)
-    private val apkVersionExactRe = Regex("""^iFlyTerm-(v\d+\.\d+\.\d+)-arm64-release\.apk$""", RegexOption.IGNORE_CASE)
-    private val apkBetaVersionExactRe = Regex("""^iFlyTerm-(v\d+\.\d+\.\d+)-beta-arm64-release\.apk$""", RegexOption.IGNORE_CASE)
     private val whitespaceRe = Regex("""\s+""")
 
     private val isChecking = AtomicBoolean(false)
+    private val apiEtagLock = Any()
+    private var cachedReleasesApiEtag: String = ""
+    private var cachedReleasesApiTags: List<String> = emptyList()
 
     private val checkClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(12, TimeUnit.SECONDS)
             .followRedirects(true)
+            .followSslRedirects(false)
+            .build()
+    }
+
+    private val noRedirectClient: OkHttpClient by lazy {
+        checkClient.newBuilder()
+            .followRedirects(false)
             .followSslRedirects(false)
             .build()
     }
@@ -167,6 +179,63 @@ object AppUpdateManager {
             .apply()
     }
 
+    fun isSyncBetaToPcEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_SYNC_BETA_TO_PC_ENABLED, true)
+
+    fun setSyncBetaToPcEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_SYNC_BETA_TO_PC_ENABLED, enabled).apply()
+    }
+
+    fun isPendingFollowBeta(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_PENDING_FOLLOW_BETA, false)
+
+    fun setPendingFollowBeta(context: Context, pending: Boolean) {
+        prefs(context).edit().putBoolean(KEY_PENDING_FOLLOW_BETA, pending).apply()
+    }
+
+    fun getSyncedBetaHosts(context: Context): Set<String> =
+        prefs(context).getStringSet(KEY_PC_CHANNEL_SYNCED_HOSTS, emptySet())?.toSet().orEmpty()
+
+    fun markHostBetaSynced(context: Context, hostId: String) {
+        if (hostId.isBlank()) return
+        val synced = getSyncedBetaHosts(context).toMutableSet().apply { add(hostId) }
+        val optOut = getOptOutBetaHosts(context).toMutableSet().apply { remove(hostId) }
+        prefs(context).edit()
+            .putStringSet(KEY_PC_CHANNEL_SYNCED_HOSTS, synced)
+            .putStringSet(KEY_PC_CHANNEL_OPT_OUT_HOSTS, optOut)
+            .putBoolean(KEY_PENDING_FOLLOW_BETA, false)
+            .apply()
+    }
+
+    fun unmarkHostBetaSynced(context: Context, hostId: String) {
+        if (hostId.isBlank()) return
+        val synced = getSyncedBetaHosts(context).toMutableSet().apply { remove(hostId) }
+        prefs(context).edit()
+            .putStringSet(KEY_PC_CHANNEL_SYNCED_HOSTS, synced)
+            .apply()
+    }
+
+    fun getOptOutBetaHosts(context: Context): Set<String> =
+        prefs(context).getStringSet(KEY_PC_CHANNEL_OPT_OUT_HOSTS, emptySet())?.toSet().orEmpty()
+
+    fun markHostBetaOptOut(context: Context, hostId: String) {
+        if (hostId.isBlank()) return
+        val synced = getSyncedBetaHosts(context).toMutableSet().apply { remove(hostId) }
+        val optOut = getOptOutBetaHosts(context).toMutableSet().apply { add(hostId) }
+        prefs(context).edit()
+            .putStringSet(KEY_PC_CHANNEL_SYNCED_HOSTS, synced)
+            .putStringSet(KEY_PC_CHANNEL_OPT_OUT_HOSTS, optOut)
+            .apply()
+    }
+
+    fun clearHostBetaOptOut(context: Context, hostId: String) {
+        if (hostId.isBlank()) return
+        val optOut = getOptOutBetaHosts(context).toMutableSet().apply { remove(hostId) }
+        prefs(context).edit()
+            .putStringSet(KEY_PC_CHANNEL_OPT_OUT_HOSTS, optOut)
+            .apply()
+    }
+
     internal data class ProxyTier(val prefix: String, val label: String, val trustedForMetadata: Boolean)
 
     internal fun buildProxyTiersForConfig(customProxyRaw: String?): List<ProxyTier> {
@@ -210,10 +279,13 @@ object AppUpdateManager {
         safeApkNameRe.matches(name) && !name.contains("..")
 
     internal fun isSafeReleaseTag(tag: String): Boolean =
-        safeReleaseTagRe.matches(tag.trim())
+        UpdateChannelLogic.isSafeBetaReleaseTag(tag)
+
+    internal fun isSafeStableReleaseTag(tag: String): Boolean =
+        UpdateChannelLogic.isSafeStableReleaseTag(tag)
 
     internal fun isSafeApkVersionTag(tag: String): Boolean =
-        safeApkVersionTagRe.matches(tag.trim())
+        UpdateChannelLogic.isSafeBetaReleaseTag(tag)
 
     internal fun isValidHexSha256(sha: String): Boolean =
         sha.length == 64 && sha.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
@@ -238,46 +310,26 @@ object AppUpdateManager {
         return (compareSemver(remoteTag, currentVersion) ?: return false) > 0
     }
 
-    internal fun compareSemver(remoteTag: String, currentVersion: String): Int? {
-        val r = parseSemver(remoteTag) ?: return null
-        val c = parseSemver(currentVersion) ?: return null
-        for (i in 0 until 3) {
-            if (r[i] != c[i]) return if (r[i] > c[i]) 1 else -1
-        }
-        return 0
-    }
+    internal fun compareSemver(remoteTag: String, currentVersion: String): Int? =
+        UpdateChannelLogic.compareSemverFull(remoteTag, currentVersion)
 
     internal fun shouldOfferUpdate(
         remoteInfo: ReleaseUpdateInfo,
         currentVersion: String,
         currentIsBeta: Boolean,
         wantBeta: Boolean
-    ): Boolean {
-        val cmp = compareSemver(remoteInfo.versionTag, currentVersion) ?: return false
-        if (wantBeta && remoteInfo.isBetaPackage) {
-            // Standard -> Beta on same base version (e.g. 1.1.1 code 46 -> 1.1.1-beta code 47) is a
-            // strict versionCode upgrade; Beta -> Beta requires a strictly higher base version.
-            return if (!currentIsBeta) cmp >= 0 else cmp > 0
-        }
-        // Standard package (normal update, switching Beta -> Standard on next release, or future
-        // unified release without a separate -beta APK): strictly require higher base SemVer so
-        // Beta (odd versionCode) never attempts a same-version downgrade to Standard (even code).
-        return cmp > 0
-    }
+    ): Boolean = UpdateChannelLogic.shouldOfferAndroidUpdate(
+        remoteVersionTag = remoteInfo.versionTag,
+        remoteAssetTag = remoteInfo.effectiveAssetTag(),
+        remoteIsBeta = remoteInfo.isBetaPackage,
+        currentVersion = currentVersion,
+        currentIsBeta = currentIsBeta,
+        wantBeta = wantBeta
+    )
 
     private fun parseSemver(raw: String): IntArray? {
-        val trimmed = raw.trim()
-        if (trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..")) return null
-        val cleaned = trimmed.removePrefix("v").removePrefix("V").substringBefore('-').substringBefore('+')
-        val parts = cleaned.split('.')
-        if (parts.size != 3) return null
-        val nums = IntArray(3)
-        for (i in 0 until 3) {
-            val v = parts[i].toIntOrNull() ?: return null
-            if (v < 0) return null
-            nums[i] = v
-        }
-        return nums
+        val p = UpdateChannelLogic.parseSemverFull(raw) ?: return null
+        return intArrayOf(p.major, p.minor, p.patch)
     }
 
     private sealed class ReleaseFetchResult {
@@ -298,7 +350,7 @@ object AppUpdateManager {
     }
 
     private sealed class VerifiedSumsResult {
-        data class Ok(val text: String) : VerifiedSumsResult()
+        data class Ok(val text: String, val resolvedReleaseTag: String = "") : VerifiedSumsResult()
         data class Failure(val reason: String, val rateLimited: Boolean = false) : VerifiedSumsResult()
     }
 
@@ -362,11 +414,13 @@ object AppUpdateManager {
                             if (manual) {
                                 val msg = when {
                                     currentIsBeta && !preferBeta ->
-                                        "已切回正式版渠道，将在下个正式版发布时自动切回标准版 (当前 v$currentVer)"
+                                        "已切回正式版通道，当前体验版不会降级，下个正式版发布时将自动回归（当前 v$currentVer）"
                                     !currentIsBeta && preferBeta && !result.isBetaPackage ->
-                                        "当前已是最新版本 (v$currentVer)，最新发行版暂未提供体验包"
+                                        "当前已是最新版本（v$currentVer），最新发行版暂未提供体验包"
+                                    preferBeta ->
+                                        "当前已是最新体验版（v$currentVer）"
                                     else ->
-                                        "当前已是最新版本 (v$currentVer)"
+                                        "当前已是最新版本（v$currentVer）"
                                 }
                                 Toast.makeText(
                                     activity,
@@ -394,13 +448,20 @@ object AppUpdateManager {
     }
 
     /**
-     * Fetch release metadata ONLY via trusted tiers (primary CF proxy -> direct GitHub)
-     * so an untrusted public proxy can never forge both version metadata and SHA-256 digests.
+     * Fetch release metadata ONLY via `trustedForMetadata == true` tiers (default CF Worker -> direct GitHub)
+     * so untrusted proxies can never forge or replay release metadata / checksums.
      *
-     * Probe order (zero-rate-limit first):
-     * 1. Trusted tiers -> releases/latest/download/SHA256SUMS.txt (zero GitHub API rate limit).
-     * 2. If a newer non-skipped release is found, best-effort 3s-capped API call to enrich releaseNotes & apkSizeBytes.
-     * 3. Fallback to api.github.com ONLY if all trusted tiers fail on SHA256SUMS.txt.
+     * Beta channel (`preferBeta == true`):
+     *   Stage 1A (zero REST API rate limit): `releases.atom` XML feed (512 KiB cap)
+     *   Stage 1B (conditional ETag fallback): `api.github.com/repos/.../releases?per_page=10`
+     *   Stage 2 (Fail-Closed Ed25519 + Top-3 incomplete-release skip): verify `SHA256SUMS.txt` + `.sig`
+     *            for each top SemVer candidate and lock `assetReleaseTag = tag`.
+     *   Stage 1C (fallback): fall back to Stable discovery so Beta is never worse than Stable.
+     *
+     * Stable channel (`preferBeta == false`):
+     *   Stage 1A: `/releases/latest` 3xx redirect -> fixed tag -> verified `SHA256SUMS.txt` + `.sig`
+     *   Stage 1B: `/releases/latest/download/SHA256SUMS.txt` -> resolve final tag from redirect URL + `.sig`
+     *   Stage 1C: `api.github.com/repos/.../releases/latest`
      */
     private fun fetchLatestRelease(
         context: Context,
@@ -420,39 +481,125 @@ object AppUpdateManager {
         val failureReasons = mutableListOf<String>()
         var hitRateLimit = false
 
-        // 1. Primary channel (zero GitHub API rate limit): SHA256SUMS.txt + SHA256SUMS.txt.sig
-        //    with mandatory Fail-Closed Ed25519 verification against the embedded release public key.
-        //    SECURITY (P1-7): Only traverse trustedTiers for latest-release discovery so an untrusted
-        //    custom proxy cannot replay an older legitimately signed SHA256SUMS.txt to freeze updates.
-        val sumsRawUrl = "https://github.com/$REPO_SLUG/releases/latest/download/SHA256SUMS.txt"
+        fun maybeEnrich(baseInfo: ReleaseUpdateInfo): ReleaseUpdateInfo {
+            val needsEnrich = shouldOfferUpdate(baseInfo, currentVersion, currentIsBeta, preferBeta) &&
+                !skippedVersion.equals(baseInfo.versionTag, ignoreCase = true)
+            return if (needsEnrich) enrichReleaseMetadataBestEffort(trustedTiers, ua, baseInfo) else baseInfo
+        }
+
+        // ── Beta channel Stage 1 + Stage 2 (Atom -> ETag API -> Top-3 Ed25519 Fail-Closed) ──
+        if (preferBeta) {
+            val discoveredTags = discoverBetaCandidateTags(trustedTiers, ua, failureReasons) { hitRateLimit = true }
+            val probes = UpdateChannelLogic.selectCandidateTagsToProbe(
+                sortedDescTags = discoveredTags,
+                currentVersion = currentVersion,
+                currentIsBeta = currentIsBeta,
+                preferBeta = true,
+                maxProbes = MAX_BETA_CANDIDATE_PROBES
+            )
+            for (tag in probes) {
+                val sumsRawUrl = "$ALLOWED_DOWNLOAD_PREFIX$tag/SHA256SUMS.txt"
+                var verifiedForTag: ReleaseUpdateInfo? = null
+                for (tier in trustedTiers) {
+                    when (val res = fetchVerifiedSha256Sums(tier, sumsRawUrl, ua)) {
+                        is VerifiedSumsResult.Failure -> {
+                            if (res.rateLimited) hitRateLimit = true
+                            failureReasons.add("[$tag] ${res.reason}")
+                        }
+                        is VerifiedSumsResult.Ok -> {
+                            val parsed = parseFromSha256Sums(
+                                text = res.text,
+                                checkedVia = tier.label,
+                                preferBeta = true,
+                                sourceReleaseTag = tag
+                            )
+                            if (parsed != null) {
+                                DiagLogStore.log(
+                                    "Update",
+                                    "Verified Beta candidate $tag (Ed25519 OK) via ${tier.label}: ${parsed.apkName} (beta=${parsed.isBetaPackage})"
+                                )
+                                verifiedForTag = parsed
+                                break
+                            }
+                            // Release is incomplete or lacks VoiceBeta APK: fail-closed skip to next candidate.
+                            DiagLogStore.log(
+                                "Update",
+                                "Skipping incomplete Beta candidate $tag via ${tier.label}: missing matching VoiceBeta APK"
+                            )
+                            failureReasons.add("[$tag] 未包含可用的体验版安装包，已跳过")
+                            break
+                        }
+                    }
+                }
+                if (verifiedForTag != null) {
+                    return ReleaseFetchResult.Success(maybeEnrich(verifiedForTag))
+                }
+            }
+        }
+
+        // ── Stable channel (or Beta fallback so Beta is never worse than Stable) ──
+        // Stage 1A: Probe `/releases/latest` 3xx redirect to lock exact `sourceReleaseTag` (zero API rate limit).
+        val latestRedirectTag = resolveLatestStableTagViaRedirect(trustedTiers, ua, failureReasons) { hitRateLimit = true }
+        if (latestRedirectTag != null) {
+            val sumsRawUrl = "$ALLOWED_DOWNLOAD_PREFIX$latestRedirectTag/SHA256SUMS.txt"
+            for (tier in trustedTiers) {
+                when (val res = fetchVerifiedSha256Sums(tier, sumsRawUrl, ua)) {
+                    is VerifiedSumsResult.Failure -> {
+                        if (res.rateLimited) hitRateLimit = true
+                        failureReasons.add(res.reason)
+                    }
+                    is VerifiedSumsResult.Ok -> {
+                        val parsed = parseFromSha256Sums(
+                            text = res.text,
+                            checkedVia = tier.label,
+                            preferBeta = preferBeta,
+                            sourceReleaseTag = latestRedirectTag
+                        )
+                        if (parsed != null) {
+                            DiagLogStore.log(
+                                "Update",
+                                "Verified Stable tag $latestRedirectTag (Ed25519 OK) via ${tier.label}: ${parsed.versionTag} (beta=${parsed.isBetaPackage})"
+                            )
+                            return ReleaseFetchResult.Success(maybeEnrich(parsed))
+                        }
+                        failureReasons.add("${tier.label} 校验清单未包含有效安装包条目")
+                    }
+                }
+            }
+        }
+
+        // Stage 1B: Direct `/releases/latest/download/SHA256SUMS.txt` resolving exact release tag from final URL.
+        val sumsLatestRawUrl = "https://github.com/$REPO_SLUG/releases/latest/download/SHA256SUMS.txt"
         for (tier in trustedTiers) {
-            when (val res = fetchVerifiedSha256Sums(tier, sumsRawUrl, ua)) {
+            when (val res = fetchVerifiedSha256Sums(tier, sumsLatestRawUrl, ua)) {
                 is VerifiedSumsResult.Failure -> {
                     if (res.rateLimited) hitRateLimit = true
                     failureReasons.add(res.reason)
                 }
                 is VerifiedSumsResult.Ok -> {
-                    val parsed = parseFromSha256Sums(res.text, tier.label, preferBeta)
-                    if (parsed != null) {
-                        DiagLogStore.log(
-                            "Update",
-                            "Verified SHA256SUMS (Ed25519 OK) via ${tier.label}: ${parsed.versionTag} (beta=${parsed.isBetaPackage})"
+                    val resolvedTag = res.resolvedReleaseTag.takeIf { isSafeStableReleaseTag(it) }
+                        ?: UpdateChannelLogic.extractStableReleaseTagFromVerifiedSums(res.text)
+                    if (resolvedTag != null) {
+                        val parsed = parseFromSha256Sums(
+                            text = res.text,
+                            checkedVia = tier.label,
+                            preferBeta = preferBeta,
+                            sourceReleaseTag = resolvedTag
                         )
-                        val needsEnrich = shouldOfferUpdate(parsed, currentVersion, currentIsBeta, preferBeta) &&
-                            !skippedVersion.equals(parsed.versionTag, ignoreCase = true)
-                        val finalInfo = if (needsEnrich) {
-                            enrichReleaseMetadataBestEffort(trustedTiers, ua, parsed)
-                        } else {
-                            parsed
+                        if (parsed != null) {
+                            DiagLogStore.log(
+                                "Update",
+                                "Verified SHA256SUMS (Ed25519 OK) via ${tier.label}: ${parsed.versionTag} @ $resolvedTag (beta=${parsed.isBetaPackage})"
+                            )
+                            return ReleaseFetchResult.Success(maybeEnrich(parsed))
                         }
-                        return ReleaseFetchResult.Success(finalInfo)
                     }
-                    failureReasons.add("${tier.label} 校验清单未包含有效安装包条目")
+                    failureReasons.add("${tier.label} 校验清单未解析出有效发行标签或安装包")
                 }
             }
         }
 
-        // 2. Last-resort fallback: GitHub Releases API via trusted tiers ONLY when SHA256SUMS.txt failed everywhere.
+        // Stage 1C: Last-resort fallback: GitHub Releases API via trusted tiers ONLY.
         val apiRawUrl = "https://api.github.com/repos/$REPO_SLUG/releases/latest"
         for (tier in trustedTiers) {
             val reqUrl = buildTierUrl(tier.prefix, apiRawUrl)
@@ -491,10 +638,37 @@ object AppUpdateManager {
                                 failureReasons.add("${tier.label} GitHub API 返回空响应")
                                 return@use
                             }
-                            val parsed = parseReleaseApiJson(readRes.text, tier.label, preferBeta)
+                            val parsed = parseReleaseApiJson(
+                                bodyStr = readRes.text,
+                                checkedVia = tier.label,
+                                preferBeta = preferBeta,
+                                allowPrerelease = false
+                            )
                             if (parsed != null) {
-                                DiagLogStore.log("Update", "Fallback API check succeeded via ${tier.label}: ${parsed.versionTag} (beta=${parsed.isBetaPackage})")
-                                return ReleaseFetchResult.Success(parsed)
+                                // Enforce Fail-Closed Ed25519 verification on the discovered tag's SHA256SUMS.txt
+                                val verified = fetchVerifiedSha256Sums(tier, parsed.sha256RawUrl, ua)
+                                if (verified is VerifiedSumsResult.Ok) {
+                                    val verifiedInfo = parseFromSha256Sums(
+                                        text = verified.text,
+                                        checkedVia = tier.label,
+                                        preferBeta = preferBeta,
+                                        sourceReleaseTag = parsed.effectiveAssetTag()
+                                    )
+                                    if (verifiedInfo != null) {
+                                        val merged = verifiedInfo.copy(
+                                            releaseNotes = parsed.releaseNotes.ifBlank { verifiedInfo.releaseNotes },
+                                            apkSizeBytes = if (parsed.apkName.equals(verifiedInfo.apkName, ignoreCase = true) && parsed.apkSizeBytes > 0L) {
+                                                parsed.apkSizeBytes
+                                            } else {
+                                                verifiedInfo.apkSizeBytes
+                                            }
+                                        )
+                                        DiagLogStore.log("Update", "Fallback API + Ed25519 verified via ${tier.label}: ${merged.versionTag}")
+                                        return ReleaseFetchResult.Success(merged)
+                                    }
+                                }
+                                failureReasons.add("${tier.label} GitHub API 候选签名校验未通过")
+                                return@use
                             }
                             failureReasons.add("${tier.label} GitHub API 元数据校验未通过")
                         }
@@ -624,87 +798,267 @@ object AppUpdateManager {
         }
     }
 
+    /**
+     * Discovers candidate release tags for Beta channel strictly via `trustedTiers`:
+     *   A (Primary, zero REST rate limit): `https://github.com/<repo>/releases.atom` (<= 512 KiB)
+     *   B (Fallback, ETag conditional): `https://api.github.com/repos/<repo>/releases?per_page=10`
+     */
+    private fun discoverBetaCandidateTags(
+        trustedTiers: List<ProxyTier>,
+        ua: String,
+        failureReasons: MutableList<String>,
+        onRateLimited: () -> Unit
+    ): List<String> {
+        val atomRawUrl = "https://github.com/$REPO_SLUG/releases.atom"
+        for (tier in trustedTiers) {
+            val reqUrl = buildTierUrl(tier.prefix, atomRawUrl)
+            if (reqUrl.toHttpUrlOrNull()?.isHttps != true) continue
+            try {
+                val req = Request.Builder()
+                    .url(reqUrl)
+                    .header("User-Agent", ua)
+                    .header("Accept", "application/atom+xml, application/xml, text/xml")
+                    .build()
+                checkClient.newCall(req).execute().use { resp ->
+                    if (isHttpsDowngradeRedirect(resp) || hasNonHttpsHop(resp)) {
+                        failureReasons.add("${tier.label} Atom 拒绝非 HTTPS 重定向")
+                        return@use
+                    }
+                    if (!resp.isSuccessful) {
+                        val preview = readErrorPreviewIfNeeded(resp)
+                        if (isRateLimitResponse(resp, preview)) onRateLimited()
+                        failureReasons.add(describeHttpFailure(tier.label, "Atom 发现源", resp, preview))
+                        return@use
+                    }
+                    when (val readRes = readBodyTextBounded(resp, MAX_ATOM_FEED_SIZE)) {
+                        BoundedReadResult.TooLarge -> {
+                            failureReasons.add("${tier.label} Atom 超过安全大小上限")
+                        }
+                        is BoundedReadResult.Failed -> {
+                            failureReasons.add("${tier.label} Atom 读取失败：${readRes.reason}")
+                        }
+                        is BoundedReadResult.Ok -> {
+                            val tags = UpdateChannelLogic.parseReleaseTagsFromAtomXml(
+                                xml = readRes.text,
+                                repoSlug = REPO_SLUG,
+                                allowBeta = true
+                            )
+                            if (tags.isNotEmpty()) {
+                                DiagLogStore.log("Update", "Atom discovered ${tags.size} tags via ${tier.label}: top=${tags.first()}")
+                                return tags
+                            }
+                            failureReasons.add("${tier.label} Atom 未解析出合法版本标签")
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                failureReasons.add("${tier.label} Atom 失败：${describeThrowable(t)}")
+            }
+        }
+
+        // Stage 1B fallback: GitHub Releases list API with in-memory ETag (304 consumes zero quota)
+        val listApiRawUrl = "https://api.github.com/repos/$REPO_SLUG/releases?per_page=10"
+        val prevEtag: String
+        val prevTags: List<String>
+        synchronized(apiEtagLock) {
+            prevEtag = cachedReleasesApiEtag
+            prevTags = cachedReleasesApiTags
+        }
+        for (tier in trustedTiers) {
+            val reqUrl = buildTierUrl(tier.prefix, listApiRawUrl)
+            if (reqUrl.toHttpUrlOrNull()?.isHttps != true) continue
+            try {
+                val rb = Request.Builder()
+                    .url(reqUrl)
+                    .header("User-Agent", ua)
+                    .header("Accept", "application/vnd.github+json")
+                if (prevEtag.isNotBlank() && prevTags.isNotEmpty()) {
+                    rb.header("If-None-Match", prevEtag)
+                }
+                checkClient.newCall(rb.build()).execute().use { resp ->
+                    if (isHttpsDowngradeRedirect(resp) || hasNonHttpsHop(resp)) {
+                        failureReasons.add("${tier.label} Releases API 拒绝非 HTTPS 重定向")
+                        return@use
+                    }
+                    if (resp.code == 304 && prevTags.isNotEmpty()) {
+                        DiagLogStore.log("Update", "Releases API 304 Not Modified via ${tier.label}, reusing ${prevTags.size} tags")
+                        return prevTags
+                    }
+                    if (!resp.isSuccessful) {
+                        val preview = readErrorPreviewIfNeeded(resp)
+                        if (isRateLimitResponse(resp, preview)) onRateLimited()
+                        failureReasons.add(describeHttpFailure(tier.label, "Releases API", resp, preview))
+                        return@use
+                    }
+                    when (val readRes = readBodyTextBounded(resp, MAX_RELEASE_METADATA_SIZE)) {
+                        BoundedReadResult.TooLarge -> {
+                            failureReasons.add("${tier.label} Releases API 响应过大")
+                        }
+                        is BoundedReadResult.Failed -> {
+                            failureReasons.add("${tier.label} Releases API 读取失败：${readRes.reason}")
+                        }
+                        is BoundedReadResult.Ok -> {
+                            val tags = parseReleaseTagsFromApiListJson(readRes.text)
+                            if (tags.isNotEmpty()) {
+                                val etag = resp.header("ETag")?.trim().orEmpty()
+                                if (etag.isNotBlank()) {
+                                    synchronized(apiEtagLock) {
+                                        cachedReleasesApiEtag = etag
+                                        cachedReleasesApiTags = tags
+                                    }
+                                }
+                                DiagLogStore.log("Update", "Releases API discovered ${tags.size} tags via ${tier.label}: top=${tags.first()}")
+                                return tags
+                            }
+                            failureReasons.add("${tier.label} Releases API 未返回合法版本")
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                failureReasons.add("${tier.label} Releases API 失败：${describeThrowable(t)}")
+            }
+        }
+        return emptyList()
+    }
+
+    private fun parseReleaseTagsFromApiListJson(bodyStr: String): List<String> {
+        return try {
+            val arr = org.json.JSONArray(bodyStr)
+            val tags = LinkedHashSet<String>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (obj.optBoolean("draft", false)) continue
+                val tag = obj.optString("tag_name", "").trim()
+                if (UpdateChannelLogic.isSafeBetaReleaseTag(tag) && UpdateChannelLogic.parseSemverFull(tag) != null) {
+                    tags.add(tag)
+                }
+            }
+            tags.sortedWith { a, b -> -(UpdateChannelLogic.compareSemverFull(a, b) ?: 0) }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    private fun resolveLatestStableTagViaRedirect(
+        trustedTiers: List<ProxyTier>,
+        ua: String,
+        failureReasons: MutableList<String>,
+        onRateLimited: () -> Unit
+    ): String? {
+        val latestRawUrl = "https://github.com/$REPO_SLUG/releases/latest"
+        for (tier in trustedTiers) {
+            val reqUrl = buildTierUrl(tier.prefix, latestRawUrl)
+            if (reqUrl.toHttpUrlOrNull()?.isHttps != true) continue
+            try {
+                val req = Request.Builder()
+                    .url(reqUrl)
+                    .get()
+                    .header("User-Agent", ua)
+                    .build()
+                noRedirectClient.newCall(req).execute().use { resp ->
+                    if (isHttpsDowngradeRedirect(resp)) {
+                        failureReasons.add("${tier.label} 稳定版重定向拒绝非 HTTPS")
+                        return@use
+                    }
+                    if (resp.isRedirect) {
+                        val loc = resp.header("Location")?.trim().orEmpty()
+                        val stripped = if (tier.prefix.isNotEmpty() && loc.startsWith(tier.prefix, ignoreCase = true)) {
+                            loc.substring(tier.prefix.length)
+                        } else {
+                            loc
+                        }
+                        val tag = UpdateChannelLogic.parseReleaseTagFromLocationUrl(
+                            location = stripped,
+                            repoSlug = REPO_SLUG,
+                            allowBeta = false
+                        )
+                        if (tag != null) return tag
+                    } else if (resp.code == 429 || resp.code == 403) {
+                        if (isRateLimitResponse(resp, "")) onRateLimited()
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Non-fatal: fall through to Stage 1B
+            }
+        }
+        return null
+    }
+
+    internal fun extractReleaseTagFromDownloadUrl(url: String, tierPrefix: String = ""): String {
+        val stripped = if (tierPrefix.isNotEmpty() && url.startsWith(tierPrefix, ignoreCase = true)) {
+            url.substring(tierPrefix.length)
+        } else {
+            url
+        }
+        val parsed = stripped.toHttpUrlOrNull() ?: return ""
+        if (!parsed.isHttps || !parsed.host.equals("github.com", ignoreCase = true)) return ""
+        val expectedPathPrefix = "/$REPO_SLUG/releases/download/"
+        val encodedPath = parsed.encodedPath
+        if (!encodedPath.startsWith(expectedPathPrefix, ignoreCase = true)) return ""
+        val after = encodedPath.substring(expectedPathPrefix.length)
+        val tag = after.substringBefore('/').trim()
+        return if (isSafeReleaseTag(tag)) tag else ""
+    }
+
+    private fun extractReleaseTagFromResponseChain(resp: Response, tierPrefix: String): String {
+        var cur: Response? = resp
+        while (cur != null) {
+            val fromUrl = extractReleaseTagFromDownloadUrl(cur.request.url.toString(), tierPrefix)
+            if (fromUrl.isNotEmpty()) return fromUrl
+            val loc = cur.header("Location")?.trim().orEmpty()
+            if (loc.isNotEmpty()) {
+                val fromLoc = extractReleaseTagFromDownloadUrl(loc, tierPrefix)
+                if (fromLoc.isNotEmpty()) return fromLoc
+            }
+            cur = cur.priorResponse
+        }
+        return ""
+    }
+
     private fun parseReleaseApiJson(
         bodyStr: String,
         checkedVia: String,
-        preferBeta: Boolean = false
+        preferBeta: Boolean = false,
+        allowPrerelease: Boolean = preferBeta
     ): ReleaseUpdateInfo? {
         return try {
             val root = JSONObject(bodyStr)
+            if (root.optBoolean("draft", false)) return null
+            if (!allowPrerelease && root.optBoolean("prerelease", false)) return null
             val tag = root.optString("tag_name").trim()
-            if (!isSafeReleaseTag(tag) || parseSemver(tag) == null) return null
+            if (!UpdateChannelLogic.isSafeReleaseTag(tag, allowBeta = allowPrerelease) || parseSemver(tag) == null) {
+                return null
+            }
             val notes = root.optString("body").trim()
-            // Always pin release page URL to the canonical GitHub repo tag URL.
             val canonicalReleasePage = "https://github.com/$REPO_SLUG/releases/tag/$tag"
             val assets = root.optJSONArray("assets") ?: return null
 
-            data class ApkCandidate(
-                val name: String,
-                val url: String,
-                val size: Long,
-                val versionTag: String,
-                val isBeta: Boolean
-            )
-
-            var preferredStd: ApkCandidate? = null
-            var carriedStd: ApkCandidate? = null
-            var preferredBeta: ApkCandidate? = null
-            var carriedBeta: ApkCandidate? = null
-            var fallbackStd: ApkCandidate? = null
+            val validAssetMap = LinkedHashMap<String, Pair<String, Long>>()
             var shaUrl = ""
-
             for (i in 0 until assets.length()) {
                 val a = assets.optJSONObject(i) ?: continue
                 val name = a.optString("name").trim()
                 val dl = a.optString("browser_download_url").trim()
-                if (name == "SHA256SUMS.txt" &&
-                    isValidReleaseAssetUrl(dl, tag, "SHA256SUMS.txt")
-                ) {
+                if (name == "SHA256SUMS.txt" && isValidReleaseAssetUrl(dl, tag, "SHA256SUMS.txt")) {
                     shaUrl = dl
                 }
-                if (isSafeApkName(name) &&
-                    !name.contains("unsigned", ignoreCase = true) &&
-                    !name.contains("debug", ignoreCase = true) &&
-                    isValidReleaseAssetUrl(dl, tag, name)
-                ) {
+                if (isSafeApkName(name) && isValidReleaseAssetUrl(dl, tag, name)) {
                     val sz = a.optLong("size", 0L).coerceAtLeast(0L)
-                    val betaMatch = apkBetaVersionExactRe.matchEntire(name)
-                    val stdMatch = if (betaMatch == null) apkVersionExactRe.matchEntire(name) else null
-                    when {
-                        betaMatch != null -> {
-                            val baseTag = betaMatch.groupValues[1].trim()
-                            if (isSafeReleaseTag(baseTag) && parseSemver(baseTag) != null) {
-                                val cand = ApkCandidate(name, dl, sz, "$baseTag-beta", isBeta = true)
-                                if (baseTag.equals(tag, ignoreCase = true)) {
-                                    preferredBeta = cand
-                                } else if (carriedBeta == null) {
-                                    carriedBeta = cand
-                                }
-                            }
-                        }
-                        stdMatch != null -> {
-                            val baseTag = stdMatch.groupValues[1].trim()
-                            if (isSafeReleaseTag(baseTag) && parseSemver(baseTag) != null) {
-                                val cand = ApkCandidate(name, dl, sz, baseTag, isBeta = false)
-                                if (baseTag.equals(tag, ignoreCase = true)) {
-                                    preferredStd = cand
-                                } else if (carriedStd == null) {
-                                    carriedStd = cand
-                                }
-                            }
-                        }
-                        fallbackStd == null && !name.contains("-beta", ignoreCase = true) -> {
-                            fallbackStd = ApkCandidate(name, dl, sz, tag, isBeta = false)
-                        }
-                    }
+                    validAssetMap[name] = dl to sz
                 }
             }
-
-            val chosen = if (preferBeta) {
-                preferredBeta ?: carriedBeta ?: preferredStd ?: carriedStd ?: fallbackStd
-            } else {
-                preferredStd ?: carriedStd ?: fallbackStd
-            } ?: return null
+            val chosen = UpdateChannelLogic.selectBestApkFromNames(
+                apkNames = validAssetMap.keys.toList(),
+                sourceReleaseTag = tag,
+                preferBeta = preferBeta
+            ) ?: return null
+            val (dlUrl, sz) = validAssetMap[chosen.fileName] ?: return null
 
             val canonicalShaUrl = "$ALLOWED_DOWNLOAD_PREFIX$tag/SHA256SUMS.txt"
             if (!isValidReleaseAssetUrl(canonicalShaUrl, tag, "SHA256SUMS.txt")) return null
@@ -712,9 +1066,9 @@ object AppUpdateManager {
             ReleaseUpdateInfo(
                 versionTag = chosen.versionTag,
                 releaseNotes = notes,
-                apkName = chosen.name,
-                apkRawUrl = chosen.url,
-                apkSizeBytes = chosen.size,
+                apkName = chosen.fileName,
+                apkRawUrl = dlUrl,
+                apkSizeBytes = sz,
                 sha256RawUrl = shaUrl.ifBlank { canonicalShaUrl },
                 expectedSha256 = "",
                 releasePageUrl = canonicalReleasePage,
@@ -727,13 +1081,20 @@ object AppUpdateManager {
         }
     }
 
-    private fun parseFromSha256Sums(
+    /**
+     * Parses a verified `SHA256SUMS.txt` under an EXPLICIT locked [sourceReleaseTag] (§3.4 & §3.5).
+     * NEVER infers `assetReleaseTag` by stripping `-beta` from APK filenames.
+     */
+    internal fun parseFromSha256Sums(
         text: String,
         checkedVia: String,
-        preferBeta: Boolean = false
+        preferBeta: Boolean = false,
+        sourceReleaseTag: String
     ): ReleaseUpdateInfo? {
-        var standardInfo: ReleaseUpdateInfo? = null
-        var betaInfo: ReleaseUpdateInfo? = null
+        val cleanReleaseTag = sourceReleaseTag.trim()
+        if (!isSafeReleaseTag(cleanReleaseTag) || parseSemver(cleanReleaseTag) == null) return null
+
+        val shaByName = LinkedHashMap<String, String>()
         for (rawLine in text.lineSequence()) {
             val line = rawLine.trim()
             if (line.isEmpty() || line.startsWith("#")) continue
@@ -745,38 +1106,34 @@ object AppUpdateManager {
                 .removePrefix("*")
                 .replace('\\', '/')
                 .substringAfterLast('/')
-            val betaMatch = apkBetaVersionExactRe.matchEntire(targetName)
-            val stdMatch = if (betaMatch == null) apkVersionExactRe.matchEntire(targetName) else null
-            val match = betaMatch ?: stdMatch ?: continue
-            val isBeta = betaMatch != null
-            val baseTag = match.groupValues[1].trim()
-            val apkName = match.value
-            if (!isSafeReleaseTag(baseTag) || parseSemver(baseTag) == null) continue
-            if (!isSafeApkName(apkName)) continue
-            val apkRawUrl = "$ALLOWED_DOWNLOAD_PREFIX$baseTag/$apkName"
-            val sha256RawUrl = "$ALLOWED_DOWNLOAD_PREFIX$baseTag/SHA256SUMS.txt"
-            if (!isValidReleaseAssetUrl(apkRawUrl, baseTag, apkName)) continue
-            if (!isValidReleaseAssetUrl(sha256RawUrl, baseTag, "SHA256SUMS.txt")) continue
-            val info = ReleaseUpdateInfo(
-                versionTag = if (isBeta) "$baseTag-beta" else baseTag,
-                releaseNotes = "",
-                apkName = apkName,
-                apkRawUrl = apkRawUrl,
-                apkSizeBytes = 0L,
-                sha256RawUrl = sha256RawUrl,
-                expectedSha256 = sha,
-                releasePageUrl = "https://github.com/$REPO_SLUG/releases/tag/$baseTag",
-                checkedVia = checkedVia,
-                assetReleaseTag = baseTag,
-                isBetaPackage = isBeta
-            )
-            if (isBeta && betaInfo == null) {
-                betaInfo = info
-            } else if (!isBeta && standardInfo == null) {
-                standardInfo = info
+            if (isSafeApkName(targetName) && !shaByName.containsKey(targetName)) {
+                shaByName[targetName] = sha
             }
         }
-        return if (preferBeta) (betaInfo ?: standardInfo) else standardInfo
+        val chosen = UpdateChannelLogic.selectBestApkFromNames(
+            apkNames = shaByName.keys.toList(),
+            sourceReleaseTag = cleanReleaseTag,
+            preferBeta = preferBeta
+        ) ?: return null
+        val sha = shaByName[chosen.fileName] ?: return null
+        val apkRawUrl = "$ALLOWED_DOWNLOAD_PREFIX$cleanReleaseTag/${chosen.fileName}"
+        val sha256RawUrl = "$ALLOWED_DOWNLOAD_PREFIX$cleanReleaseTag/SHA256SUMS.txt"
+        if (!isValidReleaseAssetUrl(apkRawUrl, cleanReleaseTag, chosen.fileName)) return null
+        if (!isValidReleaseAssetUrl(sha256RawUrl, cleanReleaseTag, "SHA256SUMS.txt")) return null
+
+        return ReleaseUpdateInfo(
+            versionTag = chosen.versionTag,
+            releaseNotes = "",
+            apkName = chosen.fileName,
+            apkRawUrl = apkRawUrl,
+            apkSizeBytes = 0L,
+            sha256RawUrl = sha256RawUrl,
+            expectedSha256 = sha,
+            releasePageUrl = "https://github.com/$REPO_SLUG/releases/tag/$cleanReleaseTag",
+            checkedVia = checkedVia,
+            assetReleaseTag = cleanReleaseTag,
+            isBetaPackage = chosen.isBeta
+        )
     }
 
     private fun isHttpsDowngradeRedirect(resp: Response): Boolean {
@@ -845,6 +1202,7 @@ object AppUpdateManager {
         if (reqSumsUrl.toHttpUrlOrNull()?.isHttps != true || reqSigUrl.toHttpUrlOrNull()?.isHttps != true) {
             return VerifiedSumsResult.Failure("${tier.label} 校验清单 URL 非 HTTPS")
         }
+        var resolvedTag = extractReleaseTagFromDownloadUrl(sumsRawUrl)
         val sumsBytes: ByteArray = try {
             val req = Request.Builder()
                 .url(reqSumsUrl)
@@ -861,6 +1219,9 @@ object AppUpdateManager {
                         rateLimited = isRateLimitResponse(resp, preview)
                     )
                 }
+                if (resolvedTag.isEmpty()) {
+                    resolvedTag = extractReleaseTagFromResponseChain(resp, tier.prefix)
+                }
                 when (val readRes = readBodyBytesBounded(resp, MAX_CHECKSUMS_SIZE)) {
                     BoundedBytesResult.TooLarge ->
                         return VerifiedSumsResult.Failure("${tier.label} 校验清单超过安全大小上限")
@@ -875,9 +1236,18 @@ object AppUpdateManager {
             return VerifiedSumsResult.Failure("${tier.label} 校验清单失败：${describeThrowable(t)}")
         }
 
+        val effectiveSigRawUrl = if (resolvedTag.isNotEmpty()) {
+            "$ALLOWED_DOWNLOAD_PREFIX$resolvedTag/SHA256SUMS.txt.sig"
+        } else {
+            "$sumsRawUrl.sig"
+        }
+        val effectiveReqSigUrl = buildTierUrl(tier.prefix, effectiveSigRawUrl)
+        if (effectiveReqSigUrl.toHttpUrlOrNull()?.isHttps != true) {
+            return VerifiedSumsResult.Failure("${tier.label} 签名文件 URL 非 HTTPS")
+        }
         val sigText: String = try {
             val req = Request.Builder()
-                .url(reqSigUrl)
+                .url(effectiveReqSigUrl)
                 .header("User-Agent", ua)
                 .build()
             checkClient.newCall(req).execute().use { resp ->
@@ -910,7 +1280,7 @@ object AppUpdateManager {
             DiagLogStore.log("UpdateSecurity", "Ed25519 verify failed on ${tier.label}: ${verifyRes.error}")
             return VerifiedSumsResult.Failure("${tier.label} ${verifyRes.error}")
         }
-        return VerifiedSumsResult.Ok(String(sumsBytes, Charsets.UTF_8))
+        return VerifiedSumsResult.Ok(String(sumsBytes, Charsets.UTF_8), resolvedTag)
     }
 
     private fun readErrorPreviewIfNeeded(resp: Response): String {
@@ -969,7 +1339,7 @@ object AppUpdateManager {
         if (!isSafeApkVersionTag(info.versionTag) || !isSafeReleaseTag(assetTag) || !isSafeApkName(info.apkName)) return ""
         if (!isValidReleaseAssetUrl(info.sha256RawUrl, assetTag, "SHA256SUMS.txt")) return ""
         val ua = "iFlyTerm-Android/${BuildConfig.VERSION_NAME}"
-        for (tier in buildProxyTiers(context)) {
+        for (tier in buildProxyTiers(context).filter { it.trustedForMetadata }) {
             val verified = fetchVerifiedSha256Sums(tier, info.sha256RawUrl, ua)
             if (verified !is VerifiedSumsResult.Ok) continue
             for (rawLine in verified.text.lineSequence()) {
@@ -1103,31 +1473,44 @@ object AppUpdateManager {
             "未知大小"
         }
         val notes = info.releaseNotes.ifBlank { "包含体验优化与稳定性修复。" }.take(1200)
-        val isSwitchToBeta = !BuildConfig.IS_VOICE_BETA && info.isBetaPackage
-        val isSwitchToStd = BuildConfig.IS_VOICE_BETA && !info.isBetaPackage
+        val isBetaRelease = info.isBetaPackage || UpdateChannelLogic.hasSemverPrerelease(info.effectiveAssetTag())
+        val isSwitchToBeta = !BuildConfig.IS_VOICE_BETA && isBetaRelease
+        val isSwitchToStd = BuildConfig.IS_VOICE_BETA && !isBetaRelease
+        val displayTag = if (UpdateChannelLogic.hasSemverPrerelease(info.effectiveAssetTag()) &&
+            !UpdateChannelLogic.hasSemverPrerelease(info.versionTag)
+        ) {
+            info.effectiveAssetTag()
+        } else {
+            info.versionTag
+        }
         val msg = buildString {
             append("安装包：${info.apkName} ($sizeText)\n")
             when {
                 isSwitchToBeta ->
-                    append("同包名原地升级到体验版（保留所有已绑定主机与设置），图标将切换为蓝青体验版并开放语音插件入口。\n\n")
+                    append("同包名原地升级至体验版（完整保留主机与配置），图标将切换为体验版样式并开放语音插件能力。\n\n")
                 isSwitchToStd ->
-                    append("同包名原地切换回标准正式版（保留所有已绑定主机与设置）。\n\n")
+                    append("同包名原地切换回标准正式版（完整保留主机与配置）。\n\n")
                 else ->
-                    append("支持后台断点续传，下载完成后将自动校验安装包完整性。\n\n")
+                    append("支持后台断点续传，下载完成后将自动校验安装包完整性与签名。\n\n")
             }
             append("更新内容：\n")
             append(notes)
         }
         val title = when {
-            isSwitchToBeta -> "升级到体验版 ${info.versionTag}"
-            isSwitchToStd -> "切换回正式版 ${info.versionTag}"
-            else -> "发现新版本 ${info.versionTag}"
+            isBetaRelease -> "发现体验版新版本"
+            isSwitchToStd -> "切换回正式版 $displayTag"
+            else -> "发现新版本"
         }
-        val positiveText = if (isSwitchToBeta) "后台下载体验版" else "后台下载更新"
+        val subtitle = if (isBetaRelease) {
+            "$displayTag · 体验版（当前 v${BuildConfig.VERSION_NAME}）"
+        } else {
+            "$displayTag · 正式版（当前 v${BuildConfig.VERSION_NAME}）"
+        }
+        val positiveText = if (isBetaRelease) "后台下载体验版" else "后台下载更新"
         ThemeHelper.showConfirmSheet(
             context = activity,
             title = title,
-            subtitle = "当前版本 v${BuildConfig.VERSION_NAME}",
+            subtitle = subtitle,
             message = msg,
             positiveText = positiveText,
             neutralText = "忽略此版本",

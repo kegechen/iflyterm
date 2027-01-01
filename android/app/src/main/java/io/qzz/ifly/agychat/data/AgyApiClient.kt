@@ -2023,9 +2023,19 @@ class AgyApiClient(
         }
     }
 
-    fun triggerServerUpgrade(manual: Boolean, hostTag: HostTag): ServerUpgradeTriggerResult {
+    fun triggerServerUpgrade(
+        manual: Boolean,
+        hostTag: HostTag,
+        channel: String = ""
+    ): ServerUpgradeTriggerResult {
         val base = requireBaseUrl()
-        val body = JSONObject().apply { put("manual", manual) }
+        val body = JSONObject().apply {
+            put("manual", manual)
+            val cleanChannel = channel.trim().lowercase(java.util.Locale.ROOT)
+            if (cleanChannel == UpdateChannelLogic.CHANNEL_BETA || cleanChannel == UpdateChannelLogic.CHANNEL_STABLE) {
+                put("channel", cleanChannel)
+            }
+        }
         val req = newReq("$base/api/server/upgrade", hostTag)
             .post(body.toString().toRequestBody(jsonMedia))
             .build()
@@ -2039,11 +2049,20 @@ class AgyApiClient(
                     httpCode = resp.code
                 )
             }
+            if (resp.code == 409) {
+                return ServerUpgradeTriggerResult(
+                    ok = false,
+                    status = "locked_by_env",
+                    error = "该电脑已由环境变量锁定更新通道，无法远程修改",
+                    httpCode = resp.code
+                )
+            }
             if (!resp.isSuccessful) {
+                val parsedErr = runCatching { JSONObject(raw).optString("error", "") }.getOrDefault("")
                 return ServerUpgradeTriggerResult(
                     ok = false,
                     status = "http_error",
-                    error = "HTTP ${resp.code}: ${raw.take(120)}".trim(),
+                    error = parsedErr.ifBlank { "请求电脑端升级失败，请稍后重试" },
                     httpCode = resp.code
                 )
             }
@@ -2065,6 +2084,125 @@ class AgyApiClient(
                     httpCode = resp.code
                 )
             }
+        }
+    }
+
+    fun getServerUpdateChannel(hostTag: HostTag): ServerUpdateChannelResult {
+        val base = requireBaseUrl()
+        val req = newReq("$base/api/server/update-channel", hostTag).get().build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (resp.code == 404 || resp.code == 405) {
+                return ServerUpdateChannelResult(
+                    ok = false,
+                    unsupported = true,
+                    error = "该电脑服务端版本较旧暂不支持通道同步，请先升级电脑端",
+                    httpCode = resp.code
+                )
+            }
+            if (!resp.isSuccessful) {
+                return ServerUpdateChannelResult(
+                    ok = false,
+                    error = "无法获取电脑端更新通道状态，请稍后重试",
+                    httpCode = resp.code
+                )
+            }
+            return parseServerUpdateChannelJson(raw, resp.code)
+        }
+    }
+
+    fun setServerUpdateChannel(
+        channel: String,
+        triggerCheck: Boolean = true,
+        source: String = "mobile_sync",
+        deviceLabel: String = "Android",
+        hostTag: HostTag
+    ): ServerUpdateChannelResult {
+        val base = requireBaseUrl()
+        val cleanChannel = UpdateChannelLogic.normalizeChannel(channel)
+        val cleanSource = when (source.trim().lowercase(java.util.Locale.ROOT)) {
+            "mobile_sync", "web_ui", "cli" -> source.trim().lowercase(java.util.Locale.ROOT)
+            else -> "mobile_sync"
+        }
+        val cleanLabel = deviceLabel.filter { !it.isISOControl() }.trim().take(32).ifBlank { "Android" }
+        val body = JSONObject().apply {
+            put("channel", cleanChannel)
+            put("trigger_check", triggerCheck)
+            put("source", cleanSource)
+            put("device_label", cleanLabel)
+        }
+        val req = newReq("$base/api/server/update-channel", hostTag)
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (resp.code == 404 || resp.code == 405) {
+                return ServerUpdateChannelResult(
+                    ok = false,
+                    unsupported = true,
+                    error = "该电脑服务端版本较旧暂不支持通道同步，请先升级电脑端",
+                    httpCode = resp.code
+                )
+            }
+            if (resp.code == 409) {
+                val obj = runCatching { JSONObject(raw) }.getOrNull()
+                val curChannel = UpdateChannelLogic.normalizeChannel(obj?.optString("channel", "stable"))
+                return ServerUpdateChannelResult(
+                    ok = false,
+                    channel = curChannel,
+                    persistedChannel = curChannel,
+                    lockedByEnv = true,
+                    errorCode = obj?.optString("code", "").orEmpty().ifBlank { "channel_locked_by_env" },
+                    error = "该电脑已由环境变量锁定更新通道，无法远程修改",
+                    httpCode = resp.code
+                )
+            }
+            if (resp.code == 403) {
+                return ServerUpdateChannelResult(
+                    ok = false,
+                    error = "当前连接无权修改电脑端更新通道",
+                    httpCode = resp.code
+                )
+            }
+            if (!resp.isSuccessful) {
+                return ServerUpdateChannelResult(
+                    ok = false,
+                    error = "同步电脑端更新通道失败，请稍后重试",
+                    httpCode = resp.code
+                )
+            }
+            return parseServerUpdateChannelJson(raw, resp.code)
+        }
+    }
+
+    private fun parseServerUpdateChannelJson(raw: String, httpCode: Int): ServerUpdateChannelResult {
+        return try {
+            val obj = JSONObject(raw)
+            val ch = UpdateChannelLogic.normalizeChannel(obj.optString("channel", "stable"))
+            val persisted = UpdateChannelLogic.normalizeChannel(
+                obj.optString("persisted_channel", ch).ifBlank { ch }
+            )
+            ServerUpdateChannelResult(
+                ok = obj.optBoolean("ok", true),
+                channel = ch,
+                persistedChannel = persisted,
+                lockedByEnv = obj.optBoolean("locked_by_env", false),
+                changed = obj.optBoolean("changed", false),
+                checkTriggered = obj.optBoolean("check_triggered", false),
+                updatedAt = obj.optString("updated_at", ""),
+                updatedBy = obj.optString("updated_by", ""),
+                currentVersion = obj.optString("current_version", ""),
+                autoUpdateEnabled = obj.optBoolean("auto_update_enabled", true),
+                errorCode = obj.optString("code", ""),
+                error = obj.optString("error", ""),
+                httpCode = httpCode
+            )
+        } catch (_: Throwable) {
+            ServerUpdateChannelResult(
+                ok = false,
+                error = "电脑端通道状态响应格式异常",
+                httpCode = httpCode
+            )
         }
     }
 

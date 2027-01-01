@@ -5,6 +5,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
@@ -31,11 +33,13 @@ import io.qzz.ifly.agychat.data.AppUpdateManager
 import io.qzz.ifly.agychat.data.AutoRetryConfig
 import io.qzz.ifly.agychat.data.ServerUpgradeManager
 import io.qzz.ifly.agychat.data.SoundEffectManager
+import io.qzz.ifly.agychat.data.UpdateChannelLogic
 import io.qzz.ifly.agychat.tsnet.TsnetStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -51,6 +55,9 @@ object GlobalMoreSheetHelper {
 
     private val menuChainTracker = MenuSheetChain<Activity, BottomSheetDialog>()
     private val menuChainLifecycleBound = WeakHashMap<Activity, Boolean>()
+    // Application-scoped coroutine for PC update-channel sync so dismissing the sheet
+    // (e.g. tapping "立即检查" right after enabling Beta) never aborts the in-flight POST.
+    private val channelSyncScope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.IO) }
 
     private fun ensureLifecycleCleanupBound(activity: Activity) {
         if (menuChainLifecycleBound[activity] == true) return
@@ -378,10 +385,10 @@ object GlobalMoreSheetHelper {
         sysItems.add(
             MenuItem.Action(
                 title = "实验功能",
-                value = if (betaChannelOn) "体验版渠道" else "标准版",
-                subtitle = "开启 Beta 体验版更新渠道，原地升级体验离线语音插件等新能力"
+                value = if (betaChannelOn) "体验版" else "正式版",
+                subtitle = "开启 Beta 体验版更新通道，协同手机与电脑端接收预发布更新"
             ) {
-                showExperimentalFeaturesSheet(context, scope)
+                showExperimentalFeaturesSheet(context, scope, onServerUpgradeStateChanged)
             }
         )
         if (includeUpdateShortcut) {
@@ -961,15 +968,24 @@ object GlobalMoreSheetHelper {
 
     fun showExperimentalFeaturesSheet(
         context: Activity,
-        scope: CoroutineScope
+        scope: CoroutineScope,
+        onServerUpgradeStateChanged: (() -> Unit)? = null
     ) {
         if (context.isFinishing || context.isDestroyed) return
         val dp = context.resources.displayMetrics.density
+        val isDark = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        val app = AgyChatApp.instance
+        val activeHostId = app.getActiveHostId()
+        val activeEpoch = app.currentHostEpoch()
+        val activeHostName = app.getActiveHostName().ifBlank { "当前电脑" }
+
         val (sheet, root) = createSettingsSheet(context)
+        sheet.behavior.isDraggable = false
         val currentEdition = if (BuildConfig.IS_VOICE_BETA) {
-            "当前运行：体验版 v${BuildConfig.VERSION_NAME}"
+            "当前手机：体验版 v${BuildConfig.VERSION_NAME}"
         } else {
-            "当前运行：标准正式版 v${BuildConfig.VERSION_NAME}"
+            "当前手机：标准正式版 v${BuildConfig.VERSION_NAME}"
         }
         root.addView(
             ThemeHelper.createSheetHeader(
@@ -984,7 +1000,7 @@ object GlobalMoreSheetHelper {
             setPadding(0, (4 * dp).toInt(), 0, (4 * dp).toInt())
         }
 
-        // Info card explaining in-place dual-channel upgrade
+        // 1. Info card explaining dual-end Beta channel
         val infoCard = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding((14 * dp).toInt(), (12 * dp).toInt(), (14 * dp).toInt(), (12 * dp).toInt())
@@ -1001,9 +1017,9 @@ object GlobalMoreSheetHelper {
             setTextColor(ContextCompat.getColor(context, R.color.text_primary))
         })
         infoCard.addView(TextView(context).apply {
-            text = "• 提前体验离线流式语音插件、语音通话与最新实验特性\n" +
-                "• 使用独立蓝青渐变色图标与 vX.Y.Z-beta 版本号区分\n" +
-                "• 与正式版同包名同签名，原地升级完整保留已绑定主机与设置"
+            text = "• 开启后，手机与当前连接的电脑端将协同接收最新预发布更新（如 vX.Y.Z-beta）\n" +
+                "• 手机端原地升级保留全部主机与配置；电脑端自动验签升级并在异常时自动回退\n" +
+                "• 随时可切回正式版，不会降级当前版本，下个更高正式版发布时自动平滑回归"
             textSize = 12.5f
             setLineSpacing(3 * dp, 1f)
             setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
@@ -1016,28 +1032,34 @@ object GlobalMoreSheetHelper {
             }
         )
 
-        // Toggle row for Beta channel
-        val toggleRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding((14 * dp).toInt(), (12 * dp).toInt(), (12 * dp).toInt(), (12 * dp).toInt())
+        // 2. Main switch card + compact sub-row for PC auto-sync
+        val switchCard = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
             background = android.graphics.drawable.GradientDrawable().apply {
                 setColor(ContextCompat.getColor(context, R.color.bg_card))
                 cornerRadius = 12 * dp
                 setStroke((1 * dp).toInt().coerceAtLeast(1), ContextCompat.getColor(context, R.color.border_subtle))
             }
         }
+
+        val toggleRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = (56 * dp).toInt()
+            setPadding((14 * dp).toInt(), (12 * dp).toInt(), (12 * dp).toInt(), (12 * dp).toInt())
+        }
         val toggleTextCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
         }
         val tvToggleTitle = TextView(context).apply {
-            text = "体验版（Beta）更新渠道"
+            text = "体验版（Beta）更新通道"
             textSize = 14.5f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(ContextCompat.getColor(context, R.color.text_primary))
         }
         val tvToggleSub = TextView(context).apply {
             textSize = 12f
+            setLineSpacing(2 * dp, 1f)
             setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
             setPadding(0, (3 * dp).toInt(), 0, 0)
         }
@@ -1052,53 +1074,541 @@ object GlobalMoreSheetHelper {
 
         val swBeta = MaterialSwitch(context).apply {
             isChecked = AppUpdateManager.isBetaChannelEnabled(context)
-            contentDescription = "体验版更新渠道开关"
+            contentDescription = "体验版更新通道开关"
         }
         toggleRow.addView(swBeta)
+        switchCard.addView(toggleRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        val switchDivider = View(context).apply {
+            setBackgroundColor(ContextCompat.getColor(context, R.color.border_subtle))
+        }
+        switchCard.addView(
+            switchDivider,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1).apply {
+                marginStart = (14 * dp).toInt()
+                marginEnd = (14 * dp).toInt()
+            }
+        )
+
+        val subSyncRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = (48 * dp).toInt()
+            setPadding((14 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+        }
+        val subSyncCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val tvSubSyncTitle = TextView(context).apply {
+            text = "自动同步至当前电脑端"
+            textSize = 13.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+        }
+        val tvSubSyncSub = TextView(context).apply {
+            textSize = 11.5f
+            setLineSpacing(2 * dp, 1f)
+            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            setPadding(0, (2 * dp).toInt(), 0, 0)
+        }
+        subSyncCol.addView(tvSubSyncTitle)
+        subSyncCol.addView(tvSubSyncSub)
+        subSyncRow.addView(
+            subSyncCol,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = (10 * dp).toInt()
+            }
+        )
+        val swSyncPc = MaterialSwitch(context).apply {
+            isChecked = AppUpdateManager.isSyncBetaToPcEnabled(context)
+            contentDescription = "自动同步至当前电脑端开关"
+        }
+        subSyncRow.addView(swSyncPc)
+        switchCard.addView(subSyncRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
         content.addView(
-            toggleRow,
+            switchCard,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = (12 * dp).toInt()
             }
         )
 
+        // 3. 6-state current PC channel status card
+        val pcCard = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((14 * dp).toInt(), (12 * dp).toInt(), (14 * dp).toInt(), (12 * dp).toInt())
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(ContextCompat.getColor(context, R.color.bg_card))
+                cornerRadius = 12 * dp
+                setStroke((1 * dp).toInt().coerceAtLeast(1), ContextCompat.getColor(context, R.color.border_subtle))
+            }
+        }
+        val pcHeaderRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val ivPcIcon = ImageView(context).apply {
+            setImageResource(R.drawable.ic_host_pc)
+            imageTintList = ColorStateList.valueOf(ContextCompat.getColor(context, R.color.text_secondary))
+            contentDescription = null
+        }
+        pcHeaderRow.addView(
+            ivPcIcon,
+            LinearLayout.LayoutParams((18 * dp).toInt(), (18 * dp).toInt()).apply {
+                marginEnd = (8 * dp).toInt()
+            }
+        )
+        val tvPcName = TextView(context).apply {
+            text = if (activeHostId.isNotBlank()) activeHostName else "未连接电脑端"
+            textSize = 13.5f
+            setTypeface(typeface, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+        }
+        pcHeaderRow.addView(
+            tvPcName,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = (8 * dp).toInt()
+            }
+        )
+
+        val badgeContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((8 * dp).toInt(), (3 * dp).toInt(), (8 * dp).toInt(), (3 * dp).toInt())
+        }
+        val ivBadgeLock = ImageView(context).apply {
+            setImageResource(R.drawable.ic_fed_lock)
+            visibility = View.GONE
+            contentDescription = null
+        }
+        badgeContainer.addView(
+            ivBadgeLock,
+            LinearLayout.LayoutParams((12 * dp).toInt(), (12 * dp).toInt()).apply {
+                marginEnd = (4 * dp).toInt()
+            }
+        )
+        val tvPcBadge = TextView(context).apply {
+            textSize = 11.5f
+            setTypeface(typeface, Typeface.BOLD)
+            maxLines = 1
+        }
+        badgeContainer.addView(tvPcBadge)
+        pcHeaderRow.addView(badgeContainer)
+        pcCard.addView(pcHeaderRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        val tvPcDetail = TextView(context).apply {
+            textSize = 12f
+            setLineSpacing(2 * dp, 1f)
+            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            setPadding(0, (6 * dp).toInt(), 0, 0)
+        }
+        pcCard.addView(tvPcDetail, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        val btnPcAction = MaterialButton(
+            context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            textSize = 12.5f
+            minimumHeight = (44 * dp).toInt()
+            minHeight = (44 * dp).toInt()
+            insetTop = 0
+            insetBottom = 0
+            visibility = View.GONE
+        }
+        pcCard.addView(
+            btnPcAction,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (10 * dp).toInt()
+            }
+        )
+        content.addView(
+            pcCard,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = (12 * dp).toInt()
+            }
+        )
+
+        // 4. Bottom dual buttons (48dp touch targets, WCAG AA primary blue)
         val btnCheckNow = MaterialButton(context).apply {
             textSize = 14f
+            minimumHeight = (48 * dp).toInt()
+            minHeight = (48 * dp).toInt()
+            insetTop = 0
+            insetBottom = 0
+            backgroundTintList = ColorStateList.valueOf(Color.parseColor("#2563EB"))
+            setTextColor(Color.WHITE)
         }
         val btnClose = MaterialButton(
             context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
         ).apply {
             text = "关闭"
             textSize = 13.5f
+            minimumHeight = (48 * dp).toInt()
+            minHeight = (48 * dp).toInt()
+            insetTop = 0
+            insetBottom = 0
             setOnClickListener { sheet.dismiss() }
         }
 
-        fun syncChannelUi(enabled: Boolean) {
-            tvToggleSub.text = when {
-                enabled && !BuildConfig.IS_VOICE_BETA ->
-                    "已开启：点击下方按钮即可原地升级到体验版并解锁语音插件"
-                enabled && BuildConfig.IS_VOICE_BETA ->
-                    "已开启：后续将自动接收最新体验版（vX.Y.Z-beta）更新"
-                !enabled && BuildConfig.IS_VOICE_BETA ->
-                    "已关闭：下个正式版发布时将自动原地切回标准轻量版"
-                else ->
-                    "未开启：当前仅接收标准正式版更新（不含语音 SDK，体积更小）"
+        // Badge WCAG 2.1 AA palette (§4)
+        val blueFg = Color.parseColor(if (isDark) "#93C5FD" else "#1D4ED8")
+        val blueBg = Color.parseColor(if (isDark) "#172554" else "#EFF6FF")
+        val neutralFg = Color.parseColor(if (isDark) "#CBD5E1" else "#475569")
+        val neutralBg = Color.parseColor(if (isDark) "#1E293B" else "#F1F5F9")
+        val amberFg = Color.parseColor(if (isDark) "#FCD34D" else "#92400E")
+        val amberBg = Color.parseColor(if (isDark) "#2E2009" else "#FFFBEB")
+
+        fun applyBadgeStyle(label: String, fg: Int, bg: Int, showLock: Boolean) {
+            tvPcBadge.text = label
+            tvPcBadge.setTextColor(fg)
+            ivBadgeLock.visibility = if (showLock) View.VISIBLE else View.GONE
+            if (showLock) {
+                ivBadgeLock.imageTintList = ColorStateList.valueOf(fg)
             }
-            btnCheckNow.text = when {
-                enabled && !BuildConfig.IS_VOICE_BETA -> "立即检查并升级体验版"
-                enabled -> "检查最新体验版更新"
-                else -> "检查正式版更新"
+            badgeContainer.background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(bg)
+                cornerRadius = 8 * dp
             }
         }
 
-        syncChannelUi(swBeta.isChecked)
+        var syncInFlight = false
+        var syncingTargetChannel = ""
+        var syncJob: Job? = null
+        var suppressSwitchCallbacks = false
+
+        fun isHostOnline(h: io.qzz.ifly.agychat.data.ServerHealthInfo?): Boolean {
+            return activeHostId.isNotBlank() && h != null && !h.versionMissing && h.serverVersion.isNotBlank()
+        }
+
+        lateinit var renderAll: () -> Unit
+
+        fun executePcChannelSwitch(
+            targetChannel: String,
+            fromMainSwitch: Boolean,
+            singleHostOptOut: Boolean = false
+        ) {
+            if (activeHostId.isBlank()) return
+            val tag = HostTag(activeHostId, activeEpoch)
+            val appCtx = app.applicationContext
+            syncJob?.cancel()
+            syncInFlight = true
+            syncingTargetChannel = targetChannel
+            renderAll()
+
+            syncJob = channelSyncScope.launch {
+                val res = try {
+                    app.api.setServerUpdateChannel(
+                        channel = targetChannel,
+                        triggerCheck = (targetChannel == UpdateChannelLogic.CHANNEL_BETA),
+                        source = "mobile_sync",
+                        deviceLabel = Build.MODEL?.take(32)?.ifBlank { "Android" } ?: "Android",
+                        hostTag = tag
+                    )
+                } catch (t: Throwable) {
+                    if (t is CancellationException || t is HostSwitchingException) return@launch
+                    io.qzz.ifly.agychat.data.ServerUpdateChannelResult(
+                        ok = false,
+                        error = "当前电脑暂未连通，请确认在线后重试"
+                    )
+                }
+
+                withContext(Dispatchers.Main) {
+                    if (app.currentHostEpoch() != activeEpoch || app.getActiveHostId() != activeHostId) {
+                        return@withContext
+                    }
+
+                    syncInFlight = false
+                    syncingTargetChannel = ""
+                    val uiAlive = !context.isFinishing && !context.isDestroyed
+
+                    when {
+                        res.ok -> {
+                            ServerUpgradeManager.clearChannelSyncUnsupported(activeHostId)
+                            if (targetChannel == UpdateChannelLogic.CHANNEL_BETA) {
+                                AppUpdateManager.markHostBetaSynced(appCtx, activeHostId)
+                            } else {
+                                AppUpdateManager.markHostBetaOptOut(appCtx, activeHostId)
+                            }
+                            app.updateServerHealthChannel(
+                                hostId = activeHostId,
+                                channel = res.channel,
+                                locked = res.lockedByEnv,
+                                updatedBy = res.updatedBy.ifBlank { "mobile_sync" }
+                            )
+                            ServerUpgradeManager.onHostChannelChanged(activeHostId, res.channel)
+                            if (uiAlive) {
+                                onServerUpgradeStateChanged?.invoke()
+                                val msg = when {
+                                    targetChannel == UpdateChannelLogic.CHANNEL_BETA && fromMainSwitch ->
+                                        "已开启手机与电脑「$activeHostName」体验版通道，正在后台检查更新"
+                                    targetChannel == UpdateChannelLogic.CHANNEL_BETA ->
+                                        "已将「$activeHostName」同步至体验版通道，正在后台检查更新"
+                                    singleHostOptOut ->
+                                        "已将「$activeHostName」切回正式版通道，当前体验版不会降级"
+                                    else ->
+                                        "已切回正式版通道，当前体验版不会降级，下个正式版发布时将自动回归"
+                                }
+                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                            }
+                        }
+                        res.unsupported -> {
+                            ServerUpgradeManager.markChannelSyncUnsupported(activeHostId)
+                            if (uiAlive) {
+                                Toast.makeText(
+                                    context,
+                                    "该电脑服务端版本较旧暂不支持通道同步，请先升级电脑端",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                        res.lockedByEnv -> {
+                            app.updateServerHealthChannel(
+                                hostId = activeHostId,
+                                channel = res.channel,
+                                locked = true,
+                                updatedBy = res.updatedBy
+                            )
+                            if (uiAlive) {
+                                onServerUpgradeStateChanged?.invoke()
+                                Toast.makeText(
+                                    context,
+                                    "该电脑已由环境变量锁定更新通道，无法远程修改",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                        else -> {
+                            if (targetChannel == UpdateChannelLogic.CHANNEL_BETA && AppUpdateManager.isBetaChannelEnabled(appCtx)) {
+                                AppUpdateManager.setPendingFollowBeta(appCtx, true)
+                                if (uiAlive) {
+                                    Toast.makeText(
+                                        context,
+                                        "手机已开启体验版通道，当前电脑暂未连通，连上后将自动同步",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            } else if (uiAlive) {
+                                Toast.makeText(
+                                    context,
+                                    res.error.ifBlank { "同步电脑端更新通道失败，请稍后重试" },
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                    }
+                    if (uiAlive && sheet.isShowing) {
+                        renderAll()
+                    }
+                }
+            }
+        }
+
+        renderAll = {
+            val betaEnabled = AppUpdateManager.isBetaChannelEnabled(context)
+            val syncToPcEnabled = AppUpdateManager.isSyncBetaToPcEnabled(context)
+            val pendingFollow = AppUpdateManager.isPendingFollowBeta(context)
+            val health = if (activeHostId.isNotBlank()) app.getServerHealth(activeHostId) else null
+            val online = isHostOnline(health)
+            val unsupported = activeHostId.isNotBlank() && ServerUpgradeManager.isChannelSyncUnsupported(activeHostId)
+
+            suppressSwitchCallbacks = true
+            if (swBeta.isChecked != betaEnabled) swBeta.isChecked = betaEnabled
+            if (swSyncPc.isChecked != syncToPcEnabled) swSyncPc.isChecked = syncToPcEnabled
+            suppressSwitchCallbacks = false
+
+            swBeta.isEnabled = !syncInFlight
+            toggleRow.isEnabled = !syncInFlight
+            swSyncPc.isEnabled = betaEnabled && !syncInFlight
+            subSyncRow.isEnabled = betaEnabled && !syncInFlight
+            subSyncRow.alpha = if (betaEnabled) 1f else 0.55f
+
+            tvToggleSub.text = when {
+                betaEnabled && !BuildConfig.IS_VOICE_BETA ->
+                    "已开启：点击下方检查即可原地升级体验版，并同步当前电脑端"
+                betaEnabled && BuildConfig.IS_VOICE_BETA ->
+                    "已开启：手机与同步的电脑端将自动接收最新体验版更新"
+                !betaEnabled && BuildConfig.IS_VOICE_BETA ->
+                    "已关闭：当前体验版不会降级，下个更高正式版发布时自动回归"
+                else ->
+                    "未开启：仅接收标准正式版更新（不含离线语音组件，安装包更小）"
+            }
+            tvSubSyncSub.text = if (betaEnabled) {
+                "开启体验版时自动联动当前活跃电脑，不会静默改动其他主机"
+            } else {
+                "开启体验版后生效"
+            }
+            btnCheckNow.text = when {
+                betaEnabled && !BuildConfig.IS_VOICE_BETA -> "立即检查并升级体验版"
+                betaEnabled -> "检查最新体验版更新"
+                else -> "检查正式版更新"
+            }
+
+            // 6-state PC status card
+            val pcChannel = UpdateChannelLogic.normalizeChannel(health?.updateChannel)
+            val pcIsBeta = pcChannel == UpdateChannelLogic.CHANNEL_BETA
+            val verLabel = health?.serverVersion?.trim()?.let { ServerUpgradeManager.normalizeDisplayVersion(it) }.orEmpty()
+            val sourceLabel = UpdateChannelLogic.formatChannelSourceLabel(health?.updateChannelUpdatedBy)
+
+            when {
+                // State ③: Syncing in flight
+                syncInFlight -> {
+                    applyBadgeStyle("同步中…", blueFg, blueBg, showLock = false)
+                    val targetLabel = if (syncingTargetChannel == UpdateChannelLogic.CHANNEL_BETA) "体验版" else "正式版"
+                    tvPcDetail.text = "正在将「$activeHostName」切换为${targetLabel}通道…"
+                    btnPcAction.visibility = View.VISIBLE
+                    btnPcAction.text = "同步中…"
+                    btnPcAction.isEnabled = false
+                    btnPcAction.setOnClickListener(null)
+                }
+                // State ⑥: Legacy server unsupported (404/405 or missing server_version)
+                (online && unsupported) || (activeHostId.isNotBlank() && health?.versionMissing == true) -> {
+                    applyBadgeStyle("版本较旧", neutralFg, neutralBg, showLock = false)
+                    tvPcDetail.text = "该电脑服务端版本较旧暂不支持通道同步，请先升级电脑端"
+                    btnPcAction.visibility = View.GONE
+                    btnPcAction.setOnClickListener(null)
+                }
+                // State ⑤: Env locked
+                online && health?.updateChannelLocked == true -> {
+                    applyBadgeStyle(if (pcIsBeta) "体验版" else "正式版", amberFg, amberBg, showLock = true)
+                    tvPcDetail.text = "该电脑已由环境变量锁定更新通道，无法远程修改"
+                    btnPcAction.visibility = View.GONE
+                    btnPcAction.setOnClickListener(null)
+                }
+                // State ④: Offline or unconnected
+                !online -> {
+                    if (betaEnabled && (pendingFollow || syncToPcEnabled)) {
+                        applyBadgeStyle("待同步", amberFg, amberBg, showLock = false)
+                        tvPcDetail.text = "当前电脑未连接，连上后将自动同步至体验版通道"
+                    } else {
+                        applyBadgeStyle("未连接", neutralFg, neutralBg, showLock = false)
+                        tvPcDetail.text = "当前未连接电脑端，连上后可查看或联动电脑端更新通道"
+                    }
+                    btnPcAction.visibility = View.GONE
+                    btnPcAction.setOnClickListener(null)
+                }
+                // State ①: Online & Beta
+                pcIsBeta -> {
+                    applyBadgeStyle("体验版", blueFg, blueBg, showLock = false)
+                    val staged = health?.stagedUpdateVersion?.trim().orEmpty()
+                    tvPcDetail.text = buildString {
+                        append("当前 ").append(verLabel.ifBlank { "已连接" })
+                        append(" · ").append(sourceLabel)
+                        if (staged.isNotBlank()) {
+                            append(" · 已预下载 ").append(ServerUpgradeManager.normalizeDisplayVersion(staged))
+                        }
+                    }
+                    btnPcAction.visibility = View.VISIBLE
+                    btnPcAction.isEnabled = true
+                    btnPcAction.text = "仅将此电脑切回正式版"
+                    btnPcAction.setOnClickListener {
+                        executePcChannelSwitch(
+                            targetChannel = UpdateChannelLogic.CHANNEL_STABLE,
+                            fromMainSwitch = false,
+                            singleHostOptOut = true
+                        )
+                    }
+                }
+                // State ②: Online & Stable (beta enabled -> show sync action; beta disabled -> read-only stable)
+                else -> {
+                    applyBadgeStyle("正式版", neutralFg, neutralBg, showLock = false)
+                    if (betaEnabled) {
+                        tvPcDetail.text = "当前 ${verLabel.ifBlank { "已连接" }} · 尚未切换至体验版"
+                        btnPcAction.visibility = View.VISIBLE
+                        btnPcAction.isEnabled = true
+                        btnPcAction.text = "同步此电脑至体验版"
+                        btnPcAction.setOnClickListener {
+                            executePcChannelSwitch(
+                                targetChannel = UpdateChannelLogic.CHANNEL_BETA,
+                                fromMainSwitch = false
+                            )
+                        }
+                    } else {
+                        tvPcDetail.text = "当前 ${verLabel.ifBlank { "已连接" }} · $sourceLabel"
+                        btnPcAction.visibility = View.GONE
+                        btnPcAction.setOnClickListener(null)
+                    }
+                }
+            }
+        }
+
+        renderAll()
+
         toggleRow.setOnClickListener {
-            swBeta.toggle()
+            if (swBeta.isEnabled) swBeta.toggle()
         }
         swBeta.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressSwitchCallbacks) return@setOnCheckedChangeListener
             AppUpdateManager.setBetaChannelEnabled(context, isChecked)
-            syncChannelUi(isChecked)
+            val health = if (activeHostId.isNotBlank()) app.getServerHealth(activeHostId) else null
+            val online = isHostOnline(health)
+            val unsupported = activeHostId.isNotBlank() && ServerUpgradeManager.isChannelSyncUnsupported(activeHostId)
+            val pcChannel = UpdateChannelLogic.normalizeChannel(health?.updateChannel)
+
+            if (isChecked) {
+                if (AppUpdateManager.isSyncBetaToPcEnabled(context)) {
+                    if (activeHostId.isNotBlank()) {
+                        AppUpdateManager.clearHostBetaOptOut(context, activeHostId)
+                    }
+                    when {
+                        online && health?.updateChannelLocked == true -> {
+                            Toast.makeText(
+                                context,
+                                "手机已开启体验版通道；该电脑已由环境变量锁定更新通道，无法远程修改",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                        online && !unsupported && pcChannel != UpdateChannelLogic.CHANNEL_BETA -> {
+                            executePcChannelSwitch(
+                                targetChannel = UpdateChannelLogic.CHANNEL_BETA,
+                                fromMainSwitch = true
+                            )
+                            return@setOnCheckedChangeListener
+                        }
+                        !online -> {
+                            AppUpdateManager.setPendingFollowBeta(context, true)
+                        }
+                    }
+                }
+            } else {
+                AppUpdateManager.setPendingFollowBeta(context, false)
+                if (online && !unsupported && health?.updateChannelLocked != true && pcChannel == UpdateChannelLogic.CHANNEL_BETA) {
+                    executePcChannelSwitch(
+                        targetChannel = UpdateChannelLogic.CHANNEL_STABLE,
+                        fromMainSwitch = true
+                    )
+                    return@setOnCheckedChangeListener
+                } else if (BuildConfig.IS_VOICE_BETA) {
+                    Toast.makeText(
+                        context,
+                        "已切回正式版通道，当前体验版不会降级，下个正式版发布时将自动回归",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+            renderAll()
         }
+
+        subSyncRow.setOnClickListener {
+            if (swSyncPc.isEnabled) swSyncPc.toggle()
+        }
+        swSyncPc.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressSwitchCallbacks) return@setOnCheckedChangeListener
+            AppUpdateManager.setSyncBetaToPcEnabled(context, isChecked)
+            if (!isChecked) {
+                AppUpdateManager.setPendingFollowBeta(context, false)
+            } else if (AppUpdateManager.isBetaChannelEnabled(context)) {
+                if (activeHostId.isNotBlank()) {
+                    AppUpdateManager.clearHostBetaOptOut(context, activeHostId)
+                }
+                val health = if (activeHostId.isNotBlank()) app.getServerHealth(activeHostId) else null
+                if (!isHostOnline(health)) {
+                    AppUpdateManager.setPendingFollowBeta(context, true)
+                }
+            }
+            renderAll()
+        }
+
         btnCheckNow.setOnClickListener {
             sheet.dismiss()
             AppUpdateManager.checkAndPromptIfNeeded(context, scope, manual = true)
@@ -1115,7 +1625,7 @@ object GlobalMoreSheetHelper {
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
 
-        val maxH = (context.resources.displayMetrics.heightPixels * 0.72f).toInt()
+        val maxH = (context.resources.displayMetrics.heightPixels * 0.76f).toInt()
         val scroll = MaxHeightScrollView(context, maxH).apply {
             isVerticalScrollBarEnabled = false
             addView(content)
@@ -1193,10 +1703,12 @@ object GlobalMoreSheetHelper {
                 serverHealth.lastRollback != null)
         ) {
             val hostStatusItems = mutableListOf<MenuItem>()
+            val serverChannelIsBeta = UpdateChannelLogic.normalizeChannel(serverHealth.updateChannel) ==
+                UpdateChannelLogic.CHANNEL_BETA
             hostStatusItems.add(
                 MenuItem.Action(
                     title = "当前主机服务端版本",
-                    value = if (serverHealth.versionMissing) "⚠ 旧版本" else serverHealth.serverVersion.ifBlank { "未知" },
+                    value = if (serverHealth.versionMissing) "⚠\uFE0E 旧版本" else serverHealth.serverVersion.ifBlank { "未知" },
                     subtitle = buildString {
                         append(app.getActiveHostName())
                         if (serverHealth.hostOs.isNotBlank()) append(" (${serverHealth.hostOs})")
@@ -1204,7 +1716,7 @@ object GlobalMoreSheetHelper {
                             upgradeStatus.kind == ServerUpgradeManager.StatusKind.UPGRADING ->
                                 append(" · ${upgradeStatus.shortLabel}")
                             upgradeStatus.kind == ServerUpgradeManager.StatusKind.WARNING_OUTDATED ->
-                                append(" · ⚠ ${upgradeStatus.shortLabel}")
+                                append(" · ⚠\uFE0E ${upgradeStatus.shortLabel}")
                             serverHealth.stagedUpdateVersion.isNotBlank() ->
                                 append(" · 已预下载 ${serverHealth.stagedUpdateVersion}")
                         }
@@ -1213,6 +1725,32 @@ object GlobalMoreSheetHelper {
                     showChevron = false,
                     dismissOnClick = false,
                     onClick = null
+                )
+            )
+            val channelValue = when {
+                serverHealth.updateChannelLocked && serverChannelIsBeta -> "体验版 · 已锁定"
+                serverHealth.updateChannelLocked -> "正式版 · 已锁定"
+                serverChannelIsBeta -> "体验版"
+                else -> "正式版"
+            }
+            val channelSourceLabel = UpdateChannelLogic.formatChannelSourceLabel(serverHealth.updateChannelUpdatedBy)
+            val channelSubtitle = when {
+                serverHealth.updateChannelLocked -> "已由电脑端环境变量锁定，无法远程修改"
+                serverChannelIsBeta -> "$channelSourceLabel · 发现预发布新版本后自动升级"
+                else -> "$channelSourceLabel · 接收稳定正式版更新"
+            }
+            hostStatusItems.add(
+                MenuItem.Action(
+                    title = "电脑端更新通道",
+                    value = channelValue,
+                    subtitle = channelSubtitle,
+                    showChevron = !serverHealth.updateChannelLocked,
+                    dismissOnClick = !serverHealth.updateChannelLocked,
+                    onClick = if (serverHealth.updateChannelLocked) {
+                        null
+                    } else {
+                        { showExperimentalFeaturesSheet(context, scope, onServerUpgradeStateChanged) }
+                    }
                 )
             )
             val canTriggerRemote = upgradeStatus.kind != ServerUpgradeManager.StatusKind.UPGRADING &&
@@ -1236,6 +1774,8 @@ object GlobalMoreSheetHelper {
                         },
                         subtitle = if (upgradeStatus.detailMessage.isNotBlank()) {
                             upgradeStatus.detailMessage
+                        } else if (serverChannelIsBeta) {
+                            "通知电脑端立即拉取并切换到最新体验版（不影响已打开终端）"
                         } else {
                             "通知电脑端立即拉取并切换到最新正式版本（不影响已打开终端）"
                         }
@@ -1356,9 +1896,9 @@ object GlobalMoreSheetHelper {
                         add(
                             MenuItem.Action(
                                 title = "实验功能",
-                                value = if (AppUpdateManager.isBetaChannelEnabled(context)) "体验版渠道" else "标准版"
+                                value = if (AppUpdateManager.isBetaChannelEnabled(context)) "体验版" else "正式版"
                             ) {
-                                showExperimentalFeaturesSheet(context, scope)
+                                showExperimentalFeaturesSheet(context, scope, onServerUpgradeStateChanged)
                             }
                         )
                         add(

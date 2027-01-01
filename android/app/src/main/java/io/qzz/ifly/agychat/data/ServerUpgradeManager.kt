@@ -26,6 +26,7 @@ object ServerUpgradeManager {
 
     private const val MAX_AUTO_ATTEMPTS = 2
     private const val AUTO_RETRY_COOLDOWN_MS = 120_000L
+    private const val CHANNEL_SYNC_COOLDOWN_MS = 60_000L
     private const val REQUESTING_TIMEOUT_MS = 45_000L
     // Must exceed server remoteUpgradeStaleTimeout (6m) so slow networks never oscillate
     // between client timeout and server "running".
@@ -59,6 +60,8 @@ object ServerUpgradeManager {
 
     private data class HostTrack(
         val observedVersion: String = "",
+        val observedChannel: String = "",
+        val observedStagedVersion: String = "",
         val phase: TrackPhase = TrackPhase.IDLE,
         val attempts: Int = 0,
         val lastAttemptMs: Long = 0L,
@@ -70,10 +73,12 @@ object ServerUpgradeManager {
 
     private val trackLock = Any()
     private val tracks = ConcurrentHashMap<String, HostTrack>()
+    private val channelSyncLastMs = HashMap<String, Long>()
+    private val channelSyncUnsupportedHosts = HashSet<String>()
     // Application-scoped coroutine so navigating away from a child Activity or rotating
     // never cancels an in-flight POST /api/server/upgrade or rolls back its track state.
-    private val appUpgradeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val appUpgradeScope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.IO) }
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
 
     fun expectedServerVersion(): String {
         val appVer = BuildConfig.VERSION_NAME.trim()
@@ -84,10 +89,7 @@ object ServerUpgradeManager {
         }
     }
 
-    fun isDevVersion(raw: String): Boolean {
-        val s = raw.trim().lowercase()
-        return s == "dev" || s.startsWith("dev-")
-    }
+    fun isDevVersion(raw: String): Boolean = UpdateChannelLogic.isDevVersion(raw)
 
     fun normalizeDisplayVersion(raw: String): String {
         val s = raw.trim()
@@ -97,43 +99,14 @@ object ServerUpgradeManager {
     }
 
     fun parseSemver(raw: String): IntArray? {
-        val s = raw.trim()
-            .removePrefix("v")
-            .removePrefix("V")
-            .substringBefore('-')
-            .substringBefore('+')
-        if (s.isEmpty()) return null
-        val parts = s.split('.')
-        if (parts.size != 3) return null
-        val out = IntArray(3)
-        for (i in 0..2) {
-            val n = parts[i].toIntOrNull() ?: return null
-            if (n < 0) return null
-            out[i] = n
-        }
-        return out
+        val p = UpdateChannelLogic.parseSemverFull(raw) ?: return null
+        return intArrayOf(p.major, p.minor, p.patch)
     }
 
-    fun hasSemverPrerelease(raw: String): Boolean {
-        val base = raw.trim().substringBefore('+')
-        val dash = base.indexOf('-')
-        return dash in 0 until base.lastIndex
-    }
+    fun hasSemverPrerelease(raw: String): Boolean = UpdateChannelLogic.hasSemverPrerelease(raw)
 
-    fun compareSemver(a: String, b: String): Int {
-        val pa = parseSemver(a) ?: return 0
-        val pb = parseSemver(b) ?: return 0
-        for (i in 0..2) {
-            if (pa[i] != pb[i]) return pa[i].compareTo(pb[i])
-        }
-        val preA = hasSemverPrerelease(a)
-        val preB = hasSemverPrerelease(b)
-        return when {
-            preA && !preB -> -1
-            !preA && preB -> 1
-            else -> 0
-        }
-    }
+    fun compareSemver(a: String, b: String): Int =
+        UpdateChannelLogic.compareSemverFull(a, b) ?: 0
 
     fun isOutdated(health: ServerHealthInfo?): Boolean {
         if (health == null) return false
@@ -144,6 +117,12 @@ object ServerUpgradeManager {
         return compareSemver(ver, expectedServerVersion()) < 0
     }
 
+    fun hasNewerStagedOnBetaChannel(health: ServerHealthInfo?): Boolean =
+        UpdateChannelLogic.hasNewerStagedOnBetaChannel(health)
+
+    fun needsUpgrade(health: ServerHealthInfo?): Boolean =
+        isOutdated(health) || hasNewerStagedOnBetaChannel(health)
+
     fun isBelowMinCompatible(health: ServerHealthInfo?): Boolean {
         if (health == null) return false
         if (health.versionMissing) return true
@@ -153,16 +132,57 @@ object ServerUpgradeManager {
         return compareSemver(ver, MIN_COMPATIBLE_SERVER_VERSION) < 0
     }
 
+    fun isChannelSyncUnsupported(hostId: String): Boolean {
+        if (hostId.isBlank()) return false
+        return synchronized(trackLock) { hostId in channelSyncUnsupportedHosts }
+    }
+
+    fun markChannelSyncUnsupported(hostId: String) {
+        if (hostId.isBlank()) return
+        synchronized(trackLock) { channelSyncUnsupportedHosts.add(hostId) }
+    }
+
+    fun clearChannelSyncUnsupported(hostId: String) {
+        if (hostId.isBlank()) return
+        synchronized(trackLock) { channelSyncUnsupportedHosts.remove(hostId) }
+    }
+
+    /**
+     * Resets stale UP_TO_DATE / FAILED attempt state for [hostId] when the host's update
+     * channel changes (e.g. stable -> beta), so Scene C auto-upgrade can fire immediately.
+     */
+    fun onHostChannelChanged(hostId: String, newChannel: String) {
+        if (hostId.isBlank()) return
+        val normChannel = UpdateChannelLogic.normalizeChannel(newChannel)
+        synchronized(trackLock) {
+            val prev = tracks[hostId] ?: return
+            if (prev.phase != TrackPhase.REQUESTING && prev.phase != TrackPhase.UPGRADING) {
+                tracks[hostId] = HostTrack(
+                    observedVersion = prev.observedVersion,
+                    observedChannel = normChannel,
+                    observedStagedVersion = "",
+                    phase = TrackPhase.IDLE
+                )
+            } else {
+                tracks[hostId] = prev.copy(observedChannel = normChannel)
+            }
+        }
+    }
+
     fun clearHost(hostId: String) {
         if (hostId.isBlank()) return
         synchronized(trackLock) {
             tracks.remove(hostId)
+            channelSyncLastMs.remove(hostId)
+            channelSyncUnsupportedHosts.remove(hostId)
         }
     }
 
     /**
      * Reconciles observed server health with local upgrade tracking and, if the
-     * server is outdated, proactively fires POST /api/server/upgrade (throttled).
+     * server is outdated or has a newer staged Beta update, proactively fires
+     * POST /api/server/upgrade (throttled) and handles offline/first-connect
+     * Beta channel sync safely.
      */
     fun onServerHealthObserved(
         app: AgyChatApp,
@@ -170,16 +190,30 @@ object ServerUpgradeManager {
         hostEpoch: Long,
         health: ServerHealthInfo,
         onStateChanged: () -> Unit,
-        onUpgraded: (fromVersion: String, toVersion: String) -> Unit
+        onUpgraded: (fromVersion: String, toVersion: String) -> Unit,
+        onChannelSynced: ((hostName: String, channel: String) -> Unit)? = null
     ) {
         val hostId = health.hostId
         if (hostId.isBlank()) return
 
         val observedVer = if (health.versionMissing) "" else health.serverVersion.trim()
+        val observedChannel = UpdateChannelLogic.normalizeChannel(health.updateChannel)
+        val observedStaged = health.stagedUpdateVersion.trim()
         val now = System.currentTimeMillis()
         var upgradedNotice: Pair<String, String>? = null
         var shouldTriggerAuto = false
+        var shouldAutoSyncBeta = false
         var rollbackSnapshot: HostTrack? = null
+
+        val candidateForBetaSync = UpdateChannelLogic.shouldAutoSyncHostToBeta(
+            betaChannelEnabled = AppUpdateManager.isBetaChannelEnabled(app),
+            syncBetaToPcEnabled = AppUpdateManager.isSyncBetaToPcEnabled(app),
+            hostId = hostId,
+            health = health,
+            pendingFollowBeta = AppUpdateManager.isPendingFollowBeta(app),
+            syncedHosts = AppUpdateManager.getSyncedBetaHosts(app),
+            optOutHosts = AppUpdateManager.getOptOutBetaHosts(app)
+        )
 
         synchronized(trackLock) {
             var tr = tracks[hostId] ?: HostTrack()
@@ -198,18 +232,67 @@ object ServerUpgradeManager {
                 tr.upgradedFromVersion != LEGACY_FROM_SENTINEL &&
                 observedVer.isNotBlank() &&
                 compareSemver(observedVer, tr.upgradedFromVersion) > 0
+            val channelSwitchedToBeta = tr.observedChannel.isNotBlank() &&
+                tr.observedChannel != UpdateChannelLogic.CHANNEL_BETA &&
+                observedChannel == UpdateChannelLogic.CHANNEL_BETA
+            val newerStagedAppeared = observedStaged.isNotBlank() &&
+                observedStaged != tr.observedStagedVersion &&
+                hasNewerStagedOnBetaChannel(health)
             if (upgradedFromLegacy || upgradedFromSemver) {
                 upgradedNotice = tr.upgradedFromVersion to observedVer
-                tr = HostTrack(observedVersion = observedVer, phase = TrackPhase.IDLE)
+                tr = HostTrack(
+                    observedVersion = observedVer,
+                    observedChannel = observedChannel,
+                    observedStagedVersion = observedStaged,
+                    phase = TrackPhase.IDLE
+                )
+                channelSyncUnsupportedHosts.remove(hostId)
+                channelSyncLastMs.remove(hostId)
             } else if (tr.observedVersion != observedVer && observedVer.isNotBlank() && tr.observedVersion.isNotBlank()) {
                 // Server version changed externally; reset attempt counters for the new version.
-                tr = HostTrack(observedVersion = observedVer, phase = TrackPhase.IDLE)
-            } else if (tr.observedVersion != observedVer) {
-                tr = tr.copy(observedVersion = observedVer)
+                tr = HostTrack(
+                    observedVersion = observedVer,
+                    observedChannel = observedChannel,
+                    observedStagedVersion = observedStaged,
+                    phase = TrackPhase.IDLE
+                )
+                channelSyncUnsupportedHosts.remove(hostId)
+                channelSyncLastMs.remove(hostId)
+            } else if ((channelSwitchedToBeta || newerStagedAppeared) &&
+                tr.phase != TrackPhase.REQUESTING &&
+                tr.phase != TrackPhase.UPGRADING
+            ) {
+                // Host switched to Beta or staged a newer Beta package; clear stale UP_TO_DATE / FAILED.
+                tr = HostTrack(
+                    observedVersion = observedVer,
+                    observedChannel = observedChannel,
+                    observedStagedVersion = observedStaged,
+                    phase = TrackPhase.IDLE
+                )
+            } else {
+                tr = tr.copy(
+                    observedVersion = observedVer,
+                    observedChannel = observedChannel,
+                    observedStagedVersion = observedStaged
+                )
             }
 
-            if (!isOutdated(health)) {
-                tracks[hostId] = HostTrack(observedVersion = observedVer, phase = TrackPhase.IDLE)
+            if (candidateForBetaSync && hostId !in channelSyncUnsupportedHosts) {
+                val lastSync = channelSyncLastMs[hostId] ?: 0L
+                if (lastSync == 0L || now - lastSync >= CHANNEL_SYNC_COOLDOWN_MS) {
+                    shouldAutoSyncBeta = true
+                    channelSyncLastMs[hostId] = now
+                }
+            }
+
+            val requiresUpgrade = needsUpgrade(health)
+            if (!requiresUpgrade) {
+                tracks[hostId] = HostTrack(
+                    observedVersion = observedVer,
+                    observedChannel = observedChannel,
+                    observedStagedVersion = observedStaged,
+                    phase = TrackPhase.IDLE
+                )
             } else {
                 var suppressAutoThisTick = false
                 // Guard against stuck REQUESTING (e.g. Activity destroyed before finally ran).
@@ -352,9 +435,128 @@ object ServerUpgradeManager {
                 manual = false,
                 requestStartedMs = now,
                 rollbackTrack = rollbackSnapshot,
+                syncBetaChannelFirst = shouldAutoSyncBeta,
                 onStateChanged = onStateChanged,
-                onFeedback = null
+                onFeedback = null,
+                onChannelSynced = onChannelSynced
             )
+        } else if (shouldAutoSyncBeta) {
+            launchAutoChannelSyncToBeta(
+                app = app,
+                hostId = hostId,
+                hostEpoch = hostEpoch,
+                syncStartedMs = now,
+                onStateChanged = onStateChanged,
+                onChannelSynced = onChannelSynced
+            )
+        }
+    }
+
+    private fun performBetaChannelSyncBlocking(
+        app: AgyChatApp,
+        hostId: String,
+        hostEpoch: Long,
+        triggerCheck: Boolean
+    ): Pair<Boolean, String?> {
+        val tag = HostTag(hostId, hostEpoch)
+        val res = app.api.setServerUpdateChannel(
+            channel = UpdateChannelLogic.CHANNEL_BETA,
+            triggerCheck = triggerCheck,
+            source = "mobile_sync",
+            deviceLabel = android.os.Build.MODEL?.take(32)?.ifBlank { "Android" } ?: "Android",
+            hostTag = tag
+        )
+        if (app.currentHostEpoch() != hostEpoch || app.getActiveHostId() != hostId) {
+            return false to null
+        }
+        when {
+            res.ok -> {
+                AppUpdateManager.markHostBetaSynced(app, hostId)
+                app.updateServerHealthChannel(
+                    hostId = hostId,
+                    channel = res.channel,
+                    locked = res.lockedByEnv,
+                    updatedBy = res.updatedBy.ifBlank { "mobile_sync" }
+                )
+                onHostChannelChanged(hostId, res.channel)
+                DiagLogStore.log("Upgrade", "Auto-synced host=$hostId channel=${res.channel} triggerCheck=$triggerCheck")
+                return true to app.getActiveHostName()
+            }
+            res.unsupported -> {
+                markChannelSyncUnsupported(hostId)
+                DiagLogStore.log("Upgrade", "Host=$hostId does not support update-channel sync (${res.httpCode})")
+                return false to null
+            }
+            res.lockedByEnv -> {
+                app.updateServerHealthChannel(
+                    hostId = hostId,
+                    channel = res.channel,
+                    locked = true,
+                    updatedBy = res.updatedBy
+                )
+                DiagLogStore.log("Upgrade", "Host=$hostId update channel locked by env (channel=${res.channel})")
+                return false to null
+            }
+            else -> {
+                DiagLogStore.log("Upgrade", "Auto-sync channel failed host=$hostId: ${res.error}")
+                return false to null
+            }
+        }
+    }
+
+    private fun launchAutoChannelSyncToBeta(
+        app: AgyChatApp,
+        hostId: String,
+        hostEpoch: Long,
+        syncStartedMs: Long,
+        onStateChanged: () -> Unit,
+        onChannelSynced: ((hostName: String, channel: String) -> Unit)?
+    ) {
+        appUpgradeScope.launch {
+            var completed = false
+            try {
+                val (synced, hostName) = performBetaChannelSyncBlocking(
+                    app = app,
+                    hostId = hostId,
+                    hostEpoch = hostEpoch,
+                    triggerCheck = true
+                )
+                completed = true
+                if (synced && hostName != null) {
+                    mainHandler.post {
+                        if (app.currentHostEpoch() == hostEpoch && app.getActiveHostId() == hostId) {
+                            onStateChanged()
+                            onChannelSynced?.invoke(hostName, UpdateChannelLogic.CHANNEL_BETA)
+                        }
+                    }
+                } else {
+                    mainHandler.post {
+                        if (app.currentHostEpoch() == hostEpoch && app.getActiveHostId() == hostId) {
+                            onStateChanged()
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                if (t is CancellationException || t is HostSwitchingException) {
+                    // Aborted by host switch: roll back throttle timestamp so re-entering retries promptly.
+                    synchronized(trackLock) {
+                        if (channelSyncLastMs[hostId] == syncStartedMs) {
+                            channelSyncLastMs.remove(hostId)
+                        }
+                    }
+                    return@launch
+                }
+                completed = true
+                DiagLogStore.log("Upgrade", "Auto-sync channel exception host=$hostId: ${t.message}")
+            } finally {
+                if (!completed) {
+                    synchronized(trackLock) {
+                        if (channelSyncLastMs[hostId] == syncStartedMs) {
+                            channelSyncLastMs.remove(hostId)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -409,8 +611,10 @@ object ServerUpgradeManager {
             manual = true,
             requestStartedMs = now,
             rollbackTrack = rollbackSnapshot,
+            syncBetaChannelFirst = false,
             onStateChanged = onStateChanged,
-            onFeedback = onFeedback
+            onFeedback = onFeedback,
+            onChannelSynced = null
         )
     }
 
@@ -423,12 +627,37 @@ object ServerUpgradeManager {
         manual: Boolean,
         requestStartedMs: Long,
         rollbackTrack: HostTrack?,
+        syncBetaChannelFirst: Boolean = false,
         onStateChanged: () -> Unit,
-        onFeedback: ((String) -> Unit)?
+        onFeedback: ((String) -> Unit)?,
+        onChannelSynced: ((hostName: String, channel: String) -> Unit)? = null
     ) {
         appUpgradeScope.launch {
             var stateUpdated = false
+            var channelSyncCompleted = !syncBetaChannelFirst
             try {
+                if (syncBetaChannelFirst) {
+                    val syncedPair = runCatching {
+                        performBetaChannelSyncBlocking(
+                            app = app,
+                            hostId = hostId,
+                            hostEpoch = hostEpoch,
+                            triggerCheck = false
+                        )
+                    }.getOrElse { t ->
+                        if (t is CancellationException || t is HostSwitchingException) return@launch
+                        false to null
+                    }
+                    channelSyncCompleted = true
+                    if (syncedPair.first && syncedPair.second != null) {
+                        val syncedHostName = syncedPair.second!!
+                        mainHandler.post {
+                            if (app.currentHostEpoch() == hostEpoch && app.getActiveHostId() == hostId) {
+                                onChannelSynced?.invoke(syncedHostName, UpdateChannelLogic.CHANNEL_BETA)
+                            }
+                        }
+                    }
+                }
                 val tag = HostTag(hostId, hostEpoch)
                 val result = try {
                     app.api.triggerServerUpgrade(manual = manual, hostTag = tag)
@@ -478,7 +707,15 @@ object ServerUpgradeManager {
                                 if (manual) err else null
                             } else {
                                 tracks[hostId] = cur.copy(phase = TrackPhase.UP_TO_DATE, lastError = "")
-                                if (manual) "电脑端当前已是最新正式版本" else null
+                                if (manual) {
+                                    if (UpdateChannelLogic.normalizeChannel(health?.updateChannel) == UpdateChannelLogic.CHANNEL_BETA) {
+                                        "电脑端当前已是最新体验版本"
+                                    } else {
+                                        "电脑端当前已是最新正式版本"
+                                    }
+                                } else {
+                                    null
+                                }
                             }
                         }
                         "dev_skipped" -> {
@@ -525,13 +762,18 @@ object ServerUpgradeManager {
                     }
                 }
             } finally {
-                if (!stateUpdated) {
-                    // Roll back attempts/lastAttemptMs/phase on host switch or coroutine cancel
-                    // so aborted calls never consume auto-retry quota or leave REQUESTING stuck.
+                if (!stateUpdated || (syncBetaChannelFirst && !channelSyncCompleted)) {
+                    // Roll back attempts/lastAttemptMs/phase and channel sync throttle on host switch or cancel
+                    // so aborted calls never consume auto-retry quota or stall offline compensation.
                     synchronized(trackLock) {
-                        val cur = tracks[hostId]
-                        if (cur != null && cur.phase == TrackPhase.REQUESTING && cur.lastAttemptMs == requestStartedMs) {
-                            tracks[hostId] = rollbackTrack ?: cur.copy(phase = TrackPhase.IDLE)
+                        if (!stateUpdated) {
+                            val cur = tracks[hostId]
+                            if (cur != null && cur.phase == TrackPhase.REQUESTING && cur.lastAttemptMs == requestStartedMs) {
+                                tracks[hostId] = rollbackTrack ?: cur.copy(phase = TrackPhase.IDLE)
+                            }
+                        }
+                        if (syncBetaChannelFirst && !channelSyncCompleted && channelSyncLastMs[hostId] == requestStartedMs) {
+                            channelSyncLastMs.remove(hostId)
                         }
                     }
                 }
@@ -557,7 +799,9 @@ object ServerUpgradeManager {
             )
         }
         val curVer = if (health.versionMissing) "旧版本" else normalizeDisplayVersion(health.serverVersion)
-        if (!isOutdated(health)) {
+        val outdated = isOutdated(health)
+        val betaStaged = hasNewerStagedOnBetaChannel(health)
+        if (!outdated && !betaStaged) {
             return HostVersionStatus(
                 kind = StatusKind.OK,
                 currentVersion = curVer,
@@ -566,6 +810,24 @@ object ServerUpgradeManager {
         }
 
         val track = synchronized(trackLock) { tracks[hostId] }
+        if (!outdated && betaStaged) {
+            if (track?.phase == TrackPhase.REQUESTING || track?.phase == TrackPhase.UPGRADING) {
+                return HostVersionStatus(
+                    kind = StatusKind.UPGRADING,
+                    shortLabel = "正在升级服务端…",
+                    detailMessage = "已通知电脑端从 $curVer 升级至最新体验版，期间不影响已打开的终端。",
+                    currentVersion = curVer,
+                    expectedVersion = health.stagedUpdateVersion.ifBlank { expected },
+                    canRemoteRetry = false
+                )
+            }
+            return HostVersionStatus(
+                kind = StatusKind.OK,
+                currentVersion = curVer,
+                expectedVersion = health.stagedUpdateVersion.ifBlank { expected },
+                canRemoteRetry = health.frozenVersions.isEmpty()
+            )
+        }
         if (health.frozenVersions.isNotEmpty()) {
             return HostVersionStatus(
                 kind = StatusKind.WARNING_OUTDATED,

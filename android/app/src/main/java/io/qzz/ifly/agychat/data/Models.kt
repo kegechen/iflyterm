@@ -354,6 +354,9 @@ data class ServerHealthInfo(
     val hostName: String = "",
     val serverVersion: String = "",
     val versionMissing: Boolean = false,
+    val updateChannel: String = UpdateChannelLogic.CHANNEL_STABLE,
+    val updateChannelLocked: Boolean = false,
+    val updateChannelUpdatedBy: String = "",
     val stagedUpdateVersion: String = "",
     val remoteUpgradeState: String = "",
     val remoteUpgradeTarget: String = "",
@@ -362,6 +365,23 @@ data class ServerHealthInfo(
     val frozenVersions: List<String> = emptyList(),
     val lastRollback: ServerRollbackInfo? = null,
     val updatedAtMs: Long = 0L
+)
+
+data class ServerUpdateChannelResult(
+    val ok: Boolean,
+    val channel: String = UpdateChannelLogic.CHANNEL_STABLE,
+    val persistedChannel: String = "",
+    val lockedByEnv: Boolean = false,
+    val changed: Boolean = false,
+    val checkTriggered: Boolean = false,
+    val updatedAt: String = "",
+    val updatedBy: String = "",
+    val currentVersion: String = "",
+    val autoUpdateEnabled: Boolean = true,
+    val unsupported: Boolean = false,
+    val errorCode: String = "",
+    val error: String = "",
+    val httpCode: Int = 200
 )
 
 data class ServerUpgradeTriggerResult(
@@ -398,6 +418,9 @@ data class ConversationsPayload(
     val hostOs: String = "",
     val hostName: String = "",
     val serverVersion: String = "",
+    val updateChannel: String = UpdateChannelLogic.CHANNEL_STABLE,
+    val updateChannelLocked: Boolean = false,
+    val updateChannelUpdatedBy: String = "",
     val stagedUpdateVersion: String = "",
     val remoteUpgradeState: String = "",
     val remoteUpgradeTarget: String = "",
@@ -1061,6 +1084,9 @@ object AgyJsonParser {
             hostOs = root.optString("host_os", ""),
             hostName = root.optString("host_name", ""),
             serverVersion = root.optString("server_version", ""),
+            updateChannel = UpdateChannelLogic.normalizeChannel(root.optString("update_channel", "")),
+            updateChannelLocked = root.optBoolean("update_channel_locked", false),
+            updateChannelUpdatedBy = root.optString("update_channel_updated_by", "").trim(),
             stagedUpdateVersion = root.optString("staged_update_version", ""),
             remoteUpgradeState = root.optString("remote_upgrade_state", ""),
             remoteUpgradeTarget = root.optString("remote_upgrade_target", ""),
