@@ -1,5 +1,6 @@
 package io.qzz.ifly.agychat.data
 
+import io.qzz.ifly.agychat.BuildConfig
 import io.qzz.ifly.agychat.HostSwitchingException
 import io.qzz.ifly.agychat.HostTag
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -840,6 +841,24 @@ class AgyApiClient(
             if (ct.isNotEmpty() && !ct.contains("json")) return true
             val keys = AgyJsonParser.parseJsonObjectKeysOrNull(trimmed) ?: return true
             return !("error" in keys || "ok" in keys)
+        }
+
+        /**
+         * Pure-Kotlin builder for Android client environment metadata sent with `POST /api/voice/chat`
+         * (zero `org.json.JSONObject` dependency so pure-JVM unit tests verify both flavors directly).
+         */
+        internal fun buildVoiceClientEnvFields(
+            versionName: String = BuildConfig.VERSION_NAME,
+            isVoiceBeta: Boolean = BuildConfig.IS_VOICE_BETA
+        ): Map<String, String> {
+            val fields = LinkedHashMap<String, String>(3)
+            fields["client_platform"] = "android"
+            val cleanVersion = versionName.trim()
+            if (cleanVersion.isNotEmpty()) {
+                fields["client_version"] = cleanVersion
+            }
+            fields["client_flavor"] = if (isVoiceBeta) "voiceBeta" else "standard"
+            return fields
         }
     }
 
@@ -3353,6 +3372,7 @@ class AgyApiClient(
         listener: VoiceChatStreamListener
     ): Call {
         val base = requireBaseUrl()
+        val clientEnv = buildVoiceClientEnvFields()
         val body = JSONObject().apply {
             put("voice_session_id", voiceSessionId)
             put("turn_id", turnId)
@@ -3370,10 +3390,16 @@ class AgyApiClient(
             if (interruptedPrevTurnId.isNotBlank()) {
                 put("interrupted_prev_turn_id", interruptedPrevTurnId)
             }
+            for ((k, v) in clientEnv) {
+                put(k, v)
+            }
         }
         val reqBuilder = newReq("$base/api/voice/chat", hostTag)
             .header("Accept", "text/event-stream")
             .header("Accept-Encoding", "identity")
+        clientEnv["client_platform"]?.let { reqBuilder.header("X-IFlyTerm-Client-Platform", it) }
+        clientEnv["client_version"]?.let { reqBuilder.header("X-IFlyTerm-Client-Version", it) }
+        clientEnv["client_flavor"]?.let { reqBuilder.header("X-IFlyTerm-Client-Flavor", it) }
         if (traceId.isNotBlank()) {
             reqBuilder.header("X-Voice-Trace-Id", traceId)
             reqBuilder.header("X-Voice-Turn-Id", turnId)

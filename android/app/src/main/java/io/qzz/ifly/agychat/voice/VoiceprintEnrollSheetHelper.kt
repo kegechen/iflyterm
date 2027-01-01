@@ -199,7 +199,13 @@ object VoiceprintEnrollSheetHelper {
                 renderStage()
             }
             if ((hasActiveRecording || hasUnsavedSamples) && !closeConfirmPending) {
+                val hadPendingAutoAdvance = autoAdvanceRunnable != null
+                cancelAutoAdvance()
+                autoStartNextSentence = false
                 closeConfirmPending = true
+                if (hadPendingAutoAdvance) {
+                    renderStage()
+                }
                 Toast.makeText(
                     activity,
                     "当前录入尚未保存，再次点击关闭退出（原有声纹不受影响）",
@@ -701,7 +707,7 @@ object VoiceprintEnrollSheetHelper {
                         isClickable = true
                         isFocusable = true
                         setOnClickListener {
-                            if (analyzing || controller.isRecording()) return@setOnClickListener
+                            if (analyzing || controller.isRecording() || controller.isBusy()) return@setOnClickListener
                             cancelAutoAdvance()
                             autoStartNextSentence = false
                             justPassedSentenceCount = 0
@@ -725,7 +731,9 @@ object VoiceprintEnrollSheetHelper {
                         isClickable = true
                         isFocusable = true
                         setOnClickListener {
-                            if (analyzing || controller.isRecording()) return@setOnClickListener
+                            if (analyzing || controller.isRecording() || controller.isBusy()) return@setOnClickListener
+                            cancelAutoAdvance()
+                            autoStartNextSentence = false
                             val built = controller.commitEnrolledProfile()
                             if (built.profile != null) {
                                 onProfileChanged()
