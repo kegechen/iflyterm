@@ -32,10 +32,11 @@ const (
 	reasonRetryExhausted   = "重试耗尽"
 	reasonTimerWaiting     = "定时等待"
 
-	richStateStaleCutoff  = 24 * time.Hour
-	hookRichStateCutoff   = 24 * time.Hour
-	staleTimerTaskCutoff  = 24 * time.Hour
-	maxDismissedStateKeys = 512
+	richStateStaleCutoff   = 24 * time.Hour
+	hookRichStateCutoff    = 24 * time.Hour
+	staleTimerTaskCutoff   = 24 * time.Hour
+	staleStopHookTolerance = 1 * time.Second
+	maxDismissedStateKeys  = 512
 
 	reviewKindAuthPrompt     = "auth_prompt"     // 终端硬阻塞：目录信任/凭据验证/OAuth/认证确认
 	reviewKindPermissionHook = "permission_hook" // Hook 权限审批：PermissionRequest / permission_prompt / elicitation_dialog
@@ -814,6 +815,13 @@ func promoteRunStateForActivityWithTimers(runState, reason string, runningTasks,
 }
 
 func resolveEffectiveRunStateWithReason(transcriptState, transcriptReason, hookState, hookReason, liveTitle string) (string, string) {
+	return resolveEffectiveRunStateWithTimestamps(transcriptState, transcriptReason, hookState, hookReason, liveTitle, time.Time{}, time.Time{})
+}
+
+func resolveEffectiveRunStateWithTimestamps(
+	transcriptState, transcriptReason, hookState, hookReason, liveTitle string,
+	hookUpdatedAt, transcriptModTime time.Time,
+) (string, string) {
 	switch {
 	case hookState == stateNeedsReview:
 		r := hookReason
@@ -842,7 +850,14 @@ func resolveEffectiveRunStateWithReason(transcriptState, transcriptReason, hookS
 	case isRunningTitle(liveTitle):
 		return stateRunning, ""
 	case transcriptState == stateRunning:
-		if hookState == stateIdle && isIdleTitle(liveTitle) {
+		// A stale Stop/idle hook from a previous turn MUST NOT override a newer running
+		// transcript (e.g. fresh USER_INPUT written to transcript.jsonl while PreInvocation
+		// is delayed/timed out and the terminal title still displays the prior "✦" prefix).
+		// Allow a 1s tolerance so same-turn Stop hooks arriving slightly before final file
+		// flush jitter still resolve cleanly to idle.
+		hookIsStale := !hookUpdatedAt.IsZero() && !transcriptModTime.IsZero() &&
+			transcriptModTime.Sub(hookUpdatedAt) > staleStopHookTolerance
+		if hookState == stateIdle && isIdleTitle(liveTitle) && !hookIsStale {
 			return stateIdle, ""
 		}
 		return stateRunning, ""
@@ -872,21 +887,23 @@ func resolveEffectiveRunStateWithReason(transcriptState, transcriptReason, hookS
 }
 
 type sessionStateInputs struct {
-	ConvID           string
-	WTPID            uint32
-	TranscriptState  string
-	TranscriptReason string
-	StateSeq         int
-	ReviewTargetSeq  int
-	HookState        string
-	HookReason       string
-	LiveTitle        string
-	RunningTasks     int
-	RunningSubagents int
-	WaitingTimers    int
-	AuthPrompt       *PendingAuthPrompt
-	RetryExhausted   bool
-	Dismissed        bool
+	ConvID            string
+	WTPID             uint32
+	TranscriptState   string
+	TranscriptReason  string
+	TranscriptModTime time.Time
+	StateSeq          int
+	ReviewTargetSeq   int
+	HookState         string
+	HookReason        string
+	HookUpdatedAt     time.Time
+	LiveTitle         string
+	RunningTasks      int
+	RunningSubagents  int
+	WaitingTimers     int
+	AuthPrompt        *PendingAuthPrompt
+	RetryExhausted    bool
+	Dismissed         bool
 }
 
 // resolveSessionState is the single authoritative 5-state resolver combining hard auth blocks,
@@ -990,9 +1007,10 @@ func resolveSessionState(in sessionStateInputs) sessionStateView {
 	// 3. Auto-retry exhausted promotes non-running sessions to error ("重试耗尽").
 	if in.RetryExhausted {
 		// Check whether the session is actively running right now; if so, running wins (user resumed).
-		effCheck, _ := resolveEffectiveRunStateWithReason(
+		effCheck, _ := resolveEffectiveRunStateWithTimestamps(
 			nonDecisionState(tState, tReason), "",
 			hState, hReason, in.LiveTitle,
+			in.HookUpdatedAt, in.TranscriptModTime,
 		)
 		effCheck, _ = promoteRunStateForActivityWithTimers(effCheck, "", in.RunningTasks, in.RunningSubagents, 0)
 		if effCheck != stateRunning {
@@ -1014,7 +1032,11 @@ func resolveSessionState(in sessionStateInputs) sessionStateView {
 		baseTState = stateIdle
 		baseTReason = ""
 	}
-	mainSt, mainR := resolveEffectiveRunStateWithReason(baseTState, baseTReason, hState, hReason, in.LiveTitle)
+	mainSt, mainR := resolveEffectiveRunStateWithTimestamps(
+		baseTState, baseTReason,
+		hState, hReason, in.LiveTitle,
+		in.HookUpdatedAt, in.TranscriptModTime,
+	)
 	st, r := promoteRunStateForActivityWithTimers(mainSt, mainR, in.RunningTasks, in.RunningSubagents, in.WaitingTimers)
 	// Background schedule/cron timers must NEVER pollute MainState: when the main session
 	// itself is not running/error/needs_review, keep MainState=stateIdle while aggregate State

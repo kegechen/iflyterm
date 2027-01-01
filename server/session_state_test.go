@@ -2143,3 +2143,185 @@ func TestHTTPThreeBranchesDismissAndWSFourBranchesCurHash(t *testing.T) {
 	}
 	mgr.authPrompts.ClearBrokerEvent(selfPID)
 }
+
+func TestResolveSessionStateStaleStopHookDoesNotOverrideNewRunningTranscript(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+
+	// 1. Stale Stop hook (HookUpdatedAt < TranscriptModTime) MUST NOT override running transcript
+	// even when liveTitle still displays the previous "✦" idle prefix.
+	svStale := resolveSessionState(sessionStateInputs{
+		TranscriptState:   stateRunning,
+		TranscriptModTime: now,
+		HookState:         stateIdle,
+		HookUpdatedAt:     now.Add(-10 * time.Second),
+		LiveTitle:         "✦ Previous turn finished",
+	})
+	if svStale.State != stateRunning || svStale.MainState != stateRunning {
+		t.Fatalf("stale Stop hook (10s older than transcript) must not override running transcript, got %+v", svStale)
+	}
+
+	// 2. Fresh Stop hook (HookUpdatedAt >= TranscriptModTime) DOES override running transcript to idle.
+	svFresh := resolveSessionState(sessionStateInputs{
+		TranscriptState:   stateRunning,
+		TranscriptModTime: now.Add(-2 * time.Second),
+		HookState:         stateIdle,
+		HookUpdatedAt:     now,
+		LiveTitle:         "✦ Current turn finished",
+	})
+	if svFresh.State != stateIdle || svFresh.MainState != stateIdle {
+		t.Fatalf("fresh Stop hook (newer than transcript) must resolve idle, got %+v", svFresh)
+	}
+
+	// 3. Sub-second flush jitter (<= 1s tolerance, e.g. 300ms) still resolves idle,
+	// while cross-turn gap (> 1s, e.g. 5s) blocks the stale Stop hook.
+	svJitter := resolveSessionState(sessionStateInputs{
+		TranscriptState:   stateRunning,
+		TranscriptModTime: now,
+		HookState:         stateIdle,
+		HookUpdatedAt:     now.Add(-300 * time.Millisecond),
+		LiveTitle:         "✦ Flush jitter",
+	})
+	if svJitter.State != stateIdle || svJitter.MainState != stateIdle {
+		t.Fatalf("sub-second Stop hook jitter (300ms <= 1s tolerance) must resolve idle, got %+v", svJitter)
+	}
+	svCrossTurn := resolveSessionState(sessionStateInputs{
+		TranscriptState:   stateRunning,
+		TranscriptModTime: now,
+		HookState:         stateIdle,
+		HookUpdatedAt:     now.Add(-5 * time.Second),
+		LiveTitle:         "✦ Previous turn",
+	})
+	if svCrossTurn.State != stateRunning || svCrossTurn.MainState != stateRunning {
+		t.Fatalf("cross-turn Stop hook (5s > 1s tolerance) must stay running, got %+v", svCrossTurn)
+	}
+
+	// 3b. Equal timestamps (same second) also allow fresh Stop hook to resolve idle.
+	svEqual := resolveSessionState(sessionStateInputs{
+		TranscriptState:   stateRunning,
+		TranscriptModTime: now,
+		HookState:         stateIdle,
+		HookUpdatedAt:     now,
+		LiveTitle:         "✦ Finished",
+	})
+	if svEqual.State != stateIdle || svEqual.MainState != stateIdle {
+		t.Fatalf("equal timestamp Stop hook must resolve idle, got %+v", svEqual)
+	}
+
+	// 4. Zero timestamps preserve backward-compatible legacy behavior (idle).
+	svLegacy := resolveSessionState(sessionStateInputs{
+		TranscriptState: stateRunning,
+		HookState:       stateIdle,
+		LiveTitle:       "✦ Finished",
+	})
+	if svLegacy.State != stateIdle || svLegacy.MainState != stateIdle {
+		t.Fatalf("zero timestamps must preserve legacy idle override, got %+v", svLegacy)
+	}
+
+	// 5. RetryExhausted check also respects stale Stop hook (active running turn wins over retry_exhausted).
+	svRetry := resolveSessionState(sessionStateInputs{
+		TranscriptState:   stateRunning,
+		TranscriptModTime: now,
+		HookState:         stateIdle,
+		HookUpdatedAt:     now.Add(-8 * time.Second),
+		LiveTitle:         "✦ Stale title",
+		RetryExhausted:    true,
+	})
+	if svRetry.State != stateRunning || svRetry.MainState != stateRunning {
+		t.Fatalf("running transcript with stale Stop hook must beat RetryExhausted, got %+v", svRetry)
+	}
+
+	// 6. End-to-end agyManager + inspectLocalPeerMainBusy:
+	// Previous turn Stop hook at T-10s -> new USER_INPUT written to transcript.jsonl at T ->
+	// PreInvocation delayed -> liveTitle still "✦ ..." -> must report running & busy!
+	setupIsolatedBrainEnv(t)
+	tmp := t.TempDir()
+	t.Setenv("LOCALAPPDATA", tmp)
+	t.Setenv("IFLYTERM_STATE_DIR", filepath.Join(tmp, "state"))
+
+	convID := "88888888-2222-3333-4444-999999999999"
+	livePID := uint32(os.Getpid())
+	startedAt := now.UTC().Add(-5 * time.Minute)
+	if err := os.MkdirAll(sessionsDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sfBytes, _ := json.Marshal(SessionFile{PID: livePID, StartedAt: startedAt})
+	if err := os.WriteFile(filepath.Join(sessionsDir(), "stale-stop-live.json"), sfBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := newAgyManager()
+	mgr.setBinding(agyBinding{
+		WTPID:             livePID,
+		ConversationID:    convID,
+		SessionStartedAt:  startedAt,
+		Source:            "hook",
+		RunState:          stateIdle,
+		RunStateUpdatedAt: now.Add(-10 * time.Second),
+		UpdatedAt:         now.Add(-10 * time.Second),
+	})
+
+	newUserISO := now.UTC().Format(time.RFC3339)
+	writeTestAgyTranscript(t, convID, []string{
+		`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"` + now.Add(-30*time.Second).UTC().Format(time.RFC3339) + `","content":"上一轮"}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + now.Add(-10*time.Second).UTC().Format(time.RFC3339) + `","content":"上一轮结束"}`,
+		`{"step_index":2,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"` + newUserISO + `","content":"新一轮人类消息，PreInvocation 尚未到达"}`,
+	}, now)
+
+	getTitle := func(uint32) string { return "✦ 上一轮标题" }
+	if busy, st := mgr.inspectLocalPeerMainBusy(convID, livePID, getTitle); !busy || st != stateRunning {
+		t.Fatalf("new USER_INPUT with stale Stop hook must keep session running/busy, got busy=%v state=%q", busy, st)
+	}
+
+	// Regression (#1): re-binding the same conv via setBinding without explicit RunState
+	// MUST preserve the original stale RunStateUpdatedAt (never launder it to time.Now()).
+	mgr.setBinding(agyBinding{
+		WTPID:            livePID,
+		ConversationID:   convID,
+		SessionStartedAt: startedAt,
+		Source:           "manual",
+		UpdatedAt:        now.Add(5 * time.Second),
+	})
+	if gotTS := mgr.hookUpdatedAtForBinding(livePID, convID); !gotTS.Equal(now.Add(-10 * time.Second)) {
+		t.Fatalf("setBinding rebind must preserve stale RunStateUpdatedAt=%v, got %v", now.Add(-10*time.Second), gotTS)
+	}
+	if busy, st := mgr.inspectLocalPeerMainBusy(convID, livePID, getTitle); !busy || st != stateRunning {
+		t.Fatalf("setBinding rebind must NOT launder stale Stop hook into idle, got busy=%v state=%q", busy, st)
+	}
+
+	// Regression (#1b): when prev was loaded from disk with RunStateUpdatedAt==zero, setBinding
+	// rebind must fall back to prev.UpdatedAt (still stale), and explicit RunState with zero
+	// RunStateUpdatedAt must initialize RunStateUpdatedAt from b.UpdatedAt.
+	mgr.mu.Lock()
+	bLegacy := mgr.bindingsByWT[livePID]
+	bLegacy.RunStateUpdatedAt = time.Time{}
+	bLegacy.UpdatedAt = now.Add(-9 * time.Second)
+	mgr.bindingsByWT[livePID] = bLegacy
+	mgr.mu.Unlock()
+	mgr.setBinding(agyBinding{
+		WTPID:            livePID,
+		ConversationID:   convID,
+		SessionStartedAt: startedAt,
+		Source:           "manual",
+		UpdatedAt:        now.Add(6 * time.Second),
+	})
+	if gotTS := mgr.hookUpdatedAtForBinding(livePID, convID); !gotTS.Equal(now.Add(-9 * time.Second)) {
+		t.Fatalf("setBinding rebind from disk-loaded prev must inherit prev.UpdatedAt=%v, got %v", now.Add(-9*time.Second), gotTS)
+	}
+
+	// Once a new Stop hook arrives AFTER the transcript modTime (with zero RunStateUpdatedAt),
+	// setBinding initializes RunStateUpdatedAt from b.UpdatedAt and transitions back to idle.
+	mgr.setBinding(agyBinding{
+		WTPID:            livePID,
+		ConversationID:   convID,
+		SessionStartedAt: startedAt,
+		Source:           "hook",
+		RunState:         stateIdle,
+		UpdatedAt:        now.Add(2 * time.Second),
+	})
+	if gotTS := mgr.hookUpdatedAtForBinding(livePID, convID); !gotTS.Equal(now.Add(2 * time.Second)) {
+		t.Fatalf("setBinding with explicit RunState must set RunStateUpdatedAt=b.UpdatedAt=%v, got %v", now.Add(2*time.Second), gotTS)
+	}
+	if busy, st := mgr.inspectLocalPeerMainBusy(convID, livePID, getTitle); busy || st != stateIdle {
+		t.Fatalf("fresh Stop hook after transcript modTime must resolve idle, got busy=%v state=%q", busy, st)
+	}
+}

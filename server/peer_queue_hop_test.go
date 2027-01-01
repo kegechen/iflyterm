@@ -715,3 +715,258 @@ func TestParsePeerSendArgsHopSubagentAndProgress(t *testing.T) {
 		t.Fatal("expected --max-hops 0 to fail")
 	}
 }
+
+func TestInspectLocalPeerMainBusyDispatchGraceWindow(t *testing.T) {
+	setupIsolatedBrainEnv(t)
+	tmp := t.TempDir()
+	t.Setenv("LOCALAPPDATA", tmp)
+	t.Setenv("IFLYTERM_STATE_DIR", filepath.Join(tmp, "state"))
+
+	convID := "55555555-2222-3333-4444-666666666666"
+	livePID := uint32(os.Getpid())
+	startedAt := time.Now().UTC().Truncate(time.Second)
+	if err := os.MkdirAll(sessionsDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sfBytes, err := json.Marshal(SessionFile{PID: livePID, StartedAt: startedAt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessionsDir(), "peer-grace-live.json"), sfBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	bgCtx, stopBG := context.WithCancel(t.Context())
+	stopBG()
+	mux := http.NewServeMux()
+	getTitle := func(uint32) string { return "✦ Ready" }
+	mgr := registerAgyChatRoutes(bgCtx, mux, func(http.ResponseWriter, *http.Request) bool { return true }, getTitle)
+	mgr.setBinding(agyBinding{
+		WTPID:            livePID,
+		ConversationID:   convID,
+		SessionStartedAt: startedAt,
+		Source:           "manual",
+		UpdatedAt:        time.Now(),
+	})
+
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+	writeTestAgyTranscript(t, convID, []string{
+		`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"` + nowISO + `","content":"上一轮问题"}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + nowISO + `","content":"上一轮回复"}`,
+	}, time.Now())
+
+	// Simulate a human prompt dispatched 12s ago (past 3s cooldown, still within 15s queueDispatchGrace)
+	// while transcript has NOT yet recorded the new item (curTotalItems == 2 <= tr.totalItems == 2).
+	mgr.queues.mu.Lock()
+	mgr.queues.dispatch["conv:"+convID] = queueDispatchTracker{
+		at:         time.Now().Add(-12 * time.Second),
+		totalItems: 2,
+	}
+	mgr.queues.mu.Unlock()
+
+	if busy, st := mgr.inspectLocalPeerMainBusy(convID, livePID, getTitle); !busy || st != "queue_draining" {
+		t.Fatalf("within 15s unrecorded-transcript grace window, inspectLocalPeerMainBusy must return (true, queue_draining), got (%v, %q)", busy, st)
+	}
+
+	// Unknown pre-dispatch baseline (totalItems == -1) within 15s grace also stays protected.
+	mgr.queues.mu.Lock()
+	mgr.queues.dispatch["conv:"+convID] = queueDispatchTracker{
+		at:         time.Now().Add(-10 * time.Second),
+		totalItems: -1,
+	}
+	mgr.queues.mu.Unlock()
+	if busy, st := mgr.inspectLocalPeerMainBusy(convID, livePID, getTitle); !busy || st != "queue_draining" {
+		t.Fatalf("unknown baseline (-1) within 15s grace must return (true, queue_draining), got (%v, %q)", busy, st)
+	}
+
+	// Once transcript grows past tr.totalItems (curTotalItems=4 > 2) and is idle past 3s cooldown, release grace!
+	mgr.queues.mu.Lock()
+	mgr.queues.dispatch["conv:"+convID] = queueDispatchTracker{
+		at:         time.Now().Add(-10 * time.Second),
+		totalItems: 2,
+	}
+	mgr.queues.mu.Unlock()
+	writeTestAgyTranscript(t, convID, []string{
+		`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"` + nowISO + `","content":"上一轮问题"}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + nowISO + `","content":"上一轮回复"}`,
+		`{"step_index":2,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"` + nowISO + `","content":"新人类消息"}`,
+		`{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + nowISO + `","content":"新回复已完成"}`,
+	}, time.Now().Add(time.Second))
+
+	if busy, st := mgr.inspectLocalPeerMainBusy(convID, livePID, getTitle); busy {
+		t.Fatalf("once transcript recorded new items (> totalItems) and turned idle past cooldown, must release grace, got (%v, %q)", busy, st)
+	}
+
+	// After 15s grace elapses even without transcript growth, grace expires cleanly.
+	mgr.queues.mu.Lock()
+	mgr.queues.dispatch["conv:"+convID] = queueDispatchTracker{
+		at:         time.Now().Add(-16 * time.Second),
+		totalItems: 4,
+	}
+	mgr.queues.mu.Unlock()
+	if busy, st := mgr.inspectLocalPeerMainBusy(convID, livePID, getTitle); busy {
+		t.Fatalf("after 15s queueDispatchGrace expires, must not report busy, got (%v, %q)", busy, st)
+	}
+
+	// Blank tab without transcript (!hasTranscript) stays protected within 15s grace.
+	blankConv := "55555555-9999-3333-4444-666666666666"
+	mgr.setBinding(agyBinding{
+		WTPID:            livePID,
+		ConversationID:   blankConv,
+		SessionStartedAt: startedAt,
+		Source:           "manual",
+		UpdatedAt:        time.Now(),
+	})
+	mgr.queues.mu.Lock()
+	mgr.queues.dispatch["conv:"+blankConv] = queueDispatchTracker{
+		at:         time.Now().Add(-10 * time.Second),
+		totalItems: 0,
+	}
+	mgr.queues.mu.Unlock()
+	if busy, st := mgr.inspectLocalPeerMainBusy(blankConv, livePID, getTitle); !busy || st != "queue_draining" {
+		t.Fatalf("blank tab without transcript within 15s grace must report queue_draining, got (%v, %q)", busy, st)
+	}
+}
+
+func TestPeerNoAuthLoopbackProtocolHardening(t *testing.T) {
+	setupIsolatedBrainEnv(t)
+	tmp := t.TempDir()
+	t.Setenv("LOCALAPPDATA", tmp)
+	t.Setenv("IFLYTERM_STATE_DIR", filepath.Join(tmp, "state"))
+
+	uiNonces := newFedUINonceManager()
+	uiNonces.SetWebToken("web-tok")
+	uiSID := uiNonces.IssueBrowserSession()
+
+	// 1. Classifier unit checks: unverified loopback no_auth request with protocol tag -> agent/peer (true).
+	for _, msg := range []string{
+		"[PING REQ-1827-13] 当前进展如何？",
+		"[REQ-1827-14] 请评审一下",
+		"[ACK REQ-1827-14] 收到",
+		"[DONE REQ-1827-14] 已完成",
+		"[PROGRESS REQ-1827-14] 50%",
+	} {
+		rLoop := httptest.NewRequest(http.MethodPost, "/api/agy/send", nil)
+		rLoop.RemoteAddr = "127.0.0.1:54321"
+		if !isAgentOrPeerRequestWithText(rLoop, uiNonces, nil, 0, "", nil, msg) {
+			t.Fatalf("unverified loopback no_auth request with %q must classify as peer/agent", msg)
+		}
+	}
+
+	// Plain non-protocol text over loopback no_auth stays false (no regression for generic local callers).
+	rLoopPlain := httptest.NewRequest(http.MethodPost, "/api/agy/send", nil)
+	rLoopPlain.RemoteAddr = "127.0.0.1:54321"
+	if isAgentOrPeerRequestWithText(rLoopPlain, uiNonces, nil, 0, "", nil, "普通人类消息") {
+		t.Fatal("plain text without protocol tag over loopback no_auth must not be misclassified")
+	}
+
+	// 2. Zero false positives on humans typing protocol text:
+	// 2a. Verified desktop browser (iflyterm_ui_sid)
+	rBrowser := httptest.NewRequest(http.MethodPost, "/api/agy/send", nil)
+	rBrowser.RemoteAddr = "127.0.0.1:54322"
+	rBrowser.AddCookie(&http.Cookie{Name: fedUISessionCookieName, Value: uiSID})
+	if isAgentOrPeerRequestWithText(rBrowser, uiNonces, nil, 0, "", nil, "[PING REQ-1827-13] 人类测试") {
+		t.Fatal("verified desktop browser sending protocol text must remain human")
+	}
+
+	// 2b. Desktop browser with valid wt_mirror_token cookie
+	rCookieBrowser := httptest.NewRequest(http.MethodPost, "/api/agy/send", nil)
+	rCookieBrowser.RemoteAddr = "127.0.0.1:54323"
+	rCookieBrowser.AddCookie(&http.Cookie{Name: "wt_mirror_token", Value: "web-tok"})
+	if isAgentOrPeerRequestWithText(rCookieBrowser, uiNonces, nil, 0, "", nil, "[REQ-1827-13] 人类测试") {
+		t.Fatal("browser with valid auth cookie sending protocol text must remain human")
+	}
+
+	// 2c. Bare no_auth localhost browser fetch (sends Origin header)
+	rOriginBrowser := httptest.NewRequest(http.MethodPost, "/api/agy/send", nil)
+	rOriginBrowser.RemoteAddr = "127.0.0.1:54324"
+	rOriginBrowser.Header.Set("Origin", "http://127.0.0.1:8787")
+	if isAgentOrPeerRequestWithText(rOriginBrowser, uiNonces, nil, 0, "", nil, "[PING REQ-1827-13] 浏览器直接发") {
+		t.Fatal("browser fetch with Origin header sending protocol text must remain human")
+	}
+
+	// 2d. Mobile mTLS & WebGateway & Android LAN/Tailscale
+	rMobile := httptest.NewRequest(http.MethodPost, "/api/agy/send", nil)
+	rMobile = rMobile.WithContext(context.WithValue(rMobile.Context(), relayDeviceCtxKey, RelayAuthContext{
+		Transport:      RelayTransportMobileRelay,
+		MobileDeviceFP: "fp-mobile",
+	}))
+	if isAgentOrPeerRequestWithText(rMobile, uiNonces, nil, 0, "", nil, "[PING REQ-1827-13] 手机发") {
+		t.Fatal("mobile mTLS sending protocol text must remain human")
+	}
+
+	rAndroidLAN := httptest.NewRequest(http.MethodPost, "/api/agy/send", nil)
+	rAndroidLAN.RemoteAddr = "192.168.1.88:44123"
+	if isAgentOrPeerRequestWithText(rAndroidLAN, uiNonces, nil, 0, "", nil, "[PING REQ-1827-13] 局域网手机发") {
+		t.Fatal("Android LAN direct client sending protocol text must remain human")
+	}
+
+	// 3. End-to-end /api/agy/send: busy target queues no_auth loopback [PING REQ-...] into peerMailbox,
+	// while human browser sending the same text delivers directly.
+	origDirect := directSendPromptFn
+	t.Cleanup(func() { directSendPromptFn = origDirect })
+	var directSent []string
+	directSendPromptFn = func(pid uint32, text string, steer bool) error {
+		directSent = append(directSent, text)
+		return nil
+	}
+
+	convID := "66666666-2222-3333-4444-777777777777"
+	livePID := uint32(os.Getpid())
+	startedAt := time.Now().UTC().Truncate(time.Second)
+	if err := os.MkdirAll(sessionsDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sfBytes, _ := json.Marshal(SessionFile{PID: livePID, StartedAt: startedAt})
+	if err := os.WriteFile(filepath.Join(sessionsDir(), "peer-noauth-live.json"), sfBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	bgCtx, stopBG := context.WithCancel(t.Context())
+	stopBG()
+	mux := http.NewServeMux()
+	mgr := registerAgyChatRoutes(bgCtx, mux, func(http.ResponseWriter, *http.Request) bool { return true }, func(uint32) string { return "⠋ Running..." })
+	mgr.SetUINonces(uiNonces)
+	mgr.setBinding(agyBinding{
+		WTPID:            livePID,
+		ConversationID:   convID,
+		SessionStartedAt: startedAt,
+		Source:           "manual",
+		UpdatedAt:        time.Now(),
+	})
+
+	payload, _ := json.Marshal(map[string]any{
+		"pid":             livePID,
+		"conversation_id": convID,
+		"text":            "[PING REQ-1827-13] 确认当前进展",
+	})
+	reqAgent := httptest.NewRequest(http.MethodPost, "/api/agy/send", bytes.NewReader(payload))
+	reqAgent.RemoteAddr = "127.0.0.1:54999"
+	recAgent := httptest.NewRecorder()
+	mux.ServeHTTP(recAgent, reqAgent)
+	if recAgent.Code != http.StatusOK {
+		t.Fatalf("no_auth loopback peer send failed: code=%d body=%s", recAgent.Code, recAgent.Body.String())
+	}
+	var respAgent map[string]any
+	_ = json.Unmarshal(recAgent.Body.Bytes(), &respAgent)
+	if respAgent["queued"] != true || respAgent["delivery_state"] != "QUEUED" || len(directSent) != 0 {
+		t.Fatalf("expected busy no_auth loopback [PING] queued into peerMailbox without PTY write, got resp=%+v directSent=%+v", respAgent, directSent)
+	}
+	if mgr.peerMailbox.Count(convID, livePID) != 1 || mgr.queues.CountReadOnly(convID, livePID) != 0 {
+		t.Fatalf("expected peerMailbox=1 humanQueue=0, got mb=%d human=%d", mgr.peerMailbox.Count(convID, livePID), mgr.queues.CountReadOnly(convID, livePID))
+	}
+
+	reqHuman := httptest.NewRequest(http.MethodPost, "/api/agy/send", bytes.NewReader(payload))
+	reqHuman.RemoteAddr = "127.0.0.1:54998"
+	reqHuman.AddCookie(&http.Cookie{Name: fedUISessionCookieName, Value: uiSID})
+	recHuman := httptest.NewRecorder()
+	mux.ServeHTTP(recHuman, reqHuman)
+	if recHuman.Code != http.StatusOK {
+		t.Fatalf("human browser send failed: code=%d body=%s", recHuman.Code, recHuman.Body.String())
+	}
+	var respHuman map[string]any
+	_ = json.Unmarshal(recHuman.Body.Bytes(), &respHuman)
+	if respHuman["delivered"] != true || respHuman["queued"] == true || len(directSent) != 1 {
+		t.Fatalf("human browser sending protocol text must deliver directly, got resp=%+v directSent=%+v", respHuman, directSent)
+	}
+}

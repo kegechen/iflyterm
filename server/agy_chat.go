@@ -165,9 +165,10 @@ type agyBinding struct {
 	Provider         string    `json:"provider,omitempty"`
 	ConversationID   string    `json:"conversation_id"`
 	Source           string    `json:"source"` // "hook" | "manual" | "cmdline" | "auto" | "clear" | "new" | "restart"
-	RunState         string    `json:"run_state,omitempty"`
-	StateReason      string    `json:"state_reason,omitempty"`
-	UpdatedAt        time.Time `json:"updated_at"`
+	RunState          string    `json:"run_state,omitempty"`
+	StateReason       string    `json:"state_reason,omitempty"`
+	RunStateUpdatedAt time.Time `json:"-"`
+	UpdatedAt         time.Time `json:"updated_at"`
 	Cleared          bool      `json:"-"`
 	PrevConvID       string    `json:"-"`
 	ClearedAt        time.Time `json:"-"`
@@ -612,6 +613,16 @@ func isDirectRemoteClientAddr(remoteAddr string) bool {
 	return ip.IsPrivate()
 }
 
+func hasLeadingPeerProtocolTag(text string) bool {
+	if reqID, _ := extractLeadingPeerTag(text); reqID != "" {
+		return true
+	}
+	if rtID, ok := parseRoundtableDoneFromText(text); ok && rtID != "" {
+		return true
+	}
+	return false
+}
+
 // isAgentOrPeerRequest is the unified ingress classifier separating inter-agent / CLI / MCP
 // requests (routed to peerMailbox) from human desktop browser, mobile mTLS, WebGateway, and
 // Android direct LAN/Tailscale requests (routed to human agyQueueStore).
@@ -624,6 +635,23 @@ func isAgentOrPeerRequest(
 	srcWTPID uint32,
 	explicitSrc string,
 	propFedTurn *FedActiveTurnState,
+) bool {
+	return isAgentOrPeerRequestWithText(r, uiNonces, explicitEnv, srcWTPID, explicitSrc, propFedTurn, "")
+}
+
+// isAgentOrPeerRequestWithText extends isAgentOrPeerRequest with no_auth loopback hardening:
+// an unverified direct loopback caller (no human browser session cookie, no valid browser auth
+// cookie, no browser Origin / proxy X-Forwarded-For, no mobile mTLS / WebGateway / admin header)
+// sending a message with an anchored collaboration protocol tag ([REQ/ACK/DONE/PING/PROGRESS ...])
+// is classified as a peer/agent request even when no_auth=true omits the Authorization header.
+func isAgentOrPeerRequestWithText(
+	r *http.Request,
+	uiNonces *fedUINonceManager,
+	explicitEnv *PeerEnvelope,
+	srcWTPID uint32,
+	explicitSrc string,
+	propFedTurn *FedActiveTurnState,
+	text string,
 ) bool {
 	if propFedTurn != nil || explicitEnv != nil || srcWTPID > 0 || strings.TrimSpace(explicitSrc) != "" {
 		return true
@@ -641,6 +669,13 @@ func isAgentOrPeerRequest(
 		if isDirectRemoteClientAddr(r.RemoteAddr) {
 			return false
 		}
+		return true
+	}
+	if isLoopbackRemoteAddr(r.RemoteAddr) &&
+		strings.TrimSpace(r.Header.Get("Origin")) == "" &&
+		strings.TrimSpace(r.Header.Get("X-Forwarded-For")) == "" &&
+		!hasValidBrowserAuthCookie(r, uiNonces) &&
+		hasLeadingPeerProtocolTag(text) {
 		return true
 	}
 	return false
@@ -1145,6 +1180,55 @@ func (m *agyManager) resolveUnifiedSessionStateWithReviewTargetNonBlocking(
 	)
 }
 
+func (m *agyManager) hookUpdatedAtForBinding(wtPID uint32, convID string) time.Time {
+	if m == nil {
+		return time.Time{}
+	}
+	pick := func(b agyBinding) time.Time {
+		if b.RunState == "" {
+			return time.Time{}
+		}
+		if !b.RunStateUpdatedAt.IsZero() {
+			return b.RunStateUpdatedAt
+		}
+		return b.UpdatedAt
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if wtPID != 0 {
+		if b, ok := m.bindingsByWT[wtPID]; ok && !b.Cleared {
+			return pick(b)
+		}
+	}
+	if convID != "" {
+		for _, b := range m.bindingsByWT {
+			if !b.Cleared && b.ConversationID == convID {
+				return pick(b)
+			}
+		}
+	}
+	return time.Time{}
+}
+
+func (m *agyManager) cachedTranscriptModTime(convID string) time.Time {
+	if m == nil || !isValidConvID(convID) {
+		return time.Time{}
+	}
+	var bestNano int64
+	m.mu.RLock()
+	if c, ok := m.transcriptCache[convID]; ok && c.modNano > bestNano {
+		bestNano = c.modNano
+	}
+	if mc, ok := m.metaCache[convID]; ok && mc.modNano > bestNano {
+		bestNano = mc.modNano
+	}
+	m.mu.RUnlock()
+	if bestNano <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, bestNano)
+}
+
 func (m *agyManager) resolveUnifiedSessionStateInternal(
 	convID string,
 	wtPID uint32,
@@ -1170,22 +1254,34 @@ func (m *agyManager) resolveUnifiedSessionStateInternal(
 	if m != nil && m.dismissed != nil {
 		dismissed = m.dismissed.IsDismissedWithSize(convID, wtPID, stateSeq, curFileSize)
 	}
+	var hookUpdatedAt time.Time
+	var transcriptModTime time.Time
+	if m != nil {
+		if hookState != "" {
+			hookUpdatedAt = m.hookUpdatedAtForBinding(wtPID, convID)
+		}
+		if transcriptState != "" && transcriptState != stateIdle {
+			transcriptModTime = m.cachedTranscriptModTime(convID)
+		}
+	}
 	return resolveSessionState(sessionStateInputs{
-		ConvID:           convID,
-		WTPID:            wtPID,
-		TranscriptState:  transcriptState,
-		TranscriptReason: transcriptReason,
-		StateSeq:         stateSeq,
-		ReviewTargetSeq:  reviewTargetSeq,
-		HookState:        hookState,
-		HookReason:       hookReason,
-		LiveTitle:        liveTitle,
-		RunningTasks:     runningTasks,
-		RunningSubagents: runningSubagents,
-		WaitingTimers:    waitingTimers,
-		AuthPrompt:       authP,
-		RetryExhausted:   retryEx,
-		Dismissed:        dismissed,
+		ConvID:            convID,
+		WTPID:             wtPID,
+		TranscriptState:   transcriptState,
+		TranscriptReason:  transcriptReason,
+		TranscriptModTime: transcriptModTime,
+		StateSeq:          stateSeq,
+		ReviewTargetSeq:   reviewTargetSeq,
+		HookState:         hookState,
+		HookReason:        hookReason,
+		HookUpdatedAt:     hookUpdatedAt,
+		LiveTitle:         liveTitle,
+		RunningTasks:      runningTasks,
+		RunningSubagents:  runningSubagents,
+		WaitingTimers:     waitingTimers,
+		AuthPrompt:        authP,
+		RetryExhausted:    retryEx,
+		Dismissed:         dismissed,
 	})
 }
 
@@ -1203,11 +1299,13 @@ func (m *agyManager) dismissSessionStateWithSize(convID string, wtPID uint32, se
 	// Also clear any cached hook needs_review on the bound tab so dismiss takes effect immediately.
 	m.mu.Lock()
 	changed := false
+	now := time.Now()
 	if wtPID != 0 {
 		if b, ok := m.bindingsByWT[wtPID]; ok && b.RunState == stateNeedsReview {
 			b.RunState = stateIdle
 			b.StateReason = ""
-			b.UpdatedAt = time.Now()
+			b.RunStateUpdatedAt = now
+			b.UpdatedAt = now
 			m.bindingsByWT[wtPID] = b
 			changed = true
 		}
@@ -1217,7 +1315,8 @@ func (m *agyManager) dismissSessionStateWithSize(convID string, wtPID uint32, se
 			if b.ConversationID == convID && b.RunState == stateNeedsReview {
 				b.RunState = stateIdle
 				b.StateReason = ""
-				b.UpdatedAt = time.Now()
+				b.RunStateUpdatedAt = now
+				b.UpdatedAt = now
 				m.bindingsByWT[pid] = b
 				changed = true
 			}
@@ -1942,7 +2041,15 @@ func (m *agyManager) setBinding(b agyBinding) {
 		if b.RunState == "" && prev.ConversationID == b.ConversationID {
 			b.RunState = prev.RunState
 			b.StateReason = prev.StateReason
+			if !prev.RunStateUpdatedAt.IsZero() {
+				b.RunStateUpdatedAt = prev.RunStateUpdatedAt
+			} else if prev.RunState != "" {
+				b.RunStateUpdatedAt = prev.UpdatedAt
+			}
 		}
+	}
+	if b.RunState != "" && b.RunStateUpdatedAt.IsZero() {
+		b.RunStateUpdatedAt = b.UpdatedAt
 	}
 	b.Cleared = false
 	b.PrevConvID = ""
@@ -2139,11 +2246,19 @@ func (m *agyManager) bindCmdlineIfAllowed(
 			if b.RunState == "" {
 				b.RunState = cur.RunState
 				b.StateReason = cur.StateReason
+				if !cur.RunStateUpdatedAt.IsZero() {
+					b.RunStateUpdatedAt = cur.RunStateUpdatedAt
+				} else if cur.RunState != "" {
+					b.RunStateUpdatedAt = cur.UpdatedAt
+				}
 			}
 			if cur.Source != "" && b.Source == "cmdline" {
 				b.Source = cur.Source
 			}
 		}
+	}
+	if b.RunState != "" && b.RunStateUpdatedAt.IsZero() {
+		b.RunStateUpdatedAt = b.UpdatedAt
 	}
 	m.reclaimConflictingBindingsLocked(wtPID, b.ConversationID, b.UpdatedAt)
 	b.WTPID = wtPID
@@ -3298,6 +3413,7 @@ func (m *agyManager) updateHookStateWithMetaFullSubagent(wtPID, agyPID uint32, c
 							if oStart, alive := liveStartByPID[pid]; alive && sameSessionStart(existing.SessionStartedAt, oStart) {
 								existing.RunState = runState
 								existing.StateReason = stateReason
+								existing.RunStateUpdatedAt = now
 								existing.UpdatedAt = now
 								m.bindingsByWT[pid] = existing
 								updatedPeerPIDs = append(updatedPeerPIDs, pid)
@@ -3345,6 +3461,9 @@ func (m *agyManager) updateHookStateWithMetaFullSubagent(wtPID, agyPID uint32, c
 			StateReason:      stateReason,
 			UpdatedAt:        now,
 		}
+		if runState != "" {
+			nb.RunStateUpdatedAt = now
+		}
 		if sameSession && prev.ConversationID == convID {
 			if nestedUnderLiveOwner {
 				// Keep the live parent interactive CLI as owner so a nested child reporting
@@ -3368,6 +3487,11 @@ func (m *agyManager) updateHookStateWithMetaFullSubagent(wtPID, agyPID uint32, c
 			if nb.RunState == "" {
 				nb.RunState = prev.RunState
 				nb.StateReason = prev.StateReason
+				if !prev.RunStateUpdatedAt.IsZero() {
+					nb.RunStateUpdatedAt = prev.RunStateUpdatedAt
+				} else if prev.RunState != "" {
+					nb.RunStateUpdatedAt = prev.UpdatedAt
+				}
 			}
 		}
 		var inheritFromConv string
@@ -3455,12 +3579,14 @@ func (m *agyManager) updateHookStateWithMetaFullSubagent(wtPID, agyPID uint32, c
 	// Even if wtPID couldn't be resolved, update runState for any matching binding.
 	if isValidConvID(convID) && runState != "" {
 		var matchedPIDs []uint32
+		nowFallback := time.Now()
 		m.mu.Lock()
 		for pid, b := range m.bindingsByWT {
 			if b.ConversationID == convID {
 				b.RunState = runState
 				b.StateReason = stateReason
-				b.UpdatedAt = time.Now()
+				b.RunStateUpdatedAt = nowFallback
+				b.UpdatedAt = nowFallback
 				m.bindingsByWT[pid] = b
 				matchedPIDs = append(matchedPIDs, pid)
 			}
@@ -9876,7 +10002,7 @@ func registerAgyChatRoutes(
 		// Queues when the target main session itself is busy (MainRunState != idle, auth prompt,
 		// pending ask_question, pending launch, or existing queue/mailbox FIFO backlog) without
 		// preempting PeerReqRecord.State (ACKED) or clearing voice read-only locks.
-		isAgentPeer := isAgentOrPeerRequest(r, mgr.getUINonces(), req.Envelope, srcPID, explicitSrc, propFedTurn)
+		isAgentPeer := isAgentOrPeerRequestWithText(r, mgr.getUINonces(), req.Envelope, srcPID, explicitSrc, propFedTurn, req.Text)
 		isSteerMode := strings.EqualFold(strings.TrimSpace(req.Mode), "steer")
 		if req.Control == "" && isAgentPeer && !isSteerMode && !isResetConversationCommand(req.Text) {
 			targetProv, _ := splitConvID(targetCID)
@@ -11705,8 +11831,12 @@ func (m *agyManager) inspectLocalPeerMainBusy(targetCID string, targetPID uint32
 	transcriptReason := ""
 	stateSeq := 0
 	var transcriptSize int64
+	curTotalItems := 0
+	hasTranscript := false
 	if isValidConvID(cid) {
 		if parsed, err := m.getParsedTranscript(cid); err == nil {
+			hasTranscript = true
+			curTotalItems = len(parsed.items)
 			transcriptState = parsed.runState
 			transcriptReason = parsed.stateReason
 			stateSeq = parsed.stateSeq
@@ -11733,7 +11863,7 @@ func (m *agyManager) inspectLocalPeerMainBusy(targetCID string, targetPID uint32
 	if mainSt != "" && mainSt != stateIdle && mainSt != stateWaiting {
 		return true, mainSt
 	}
-	if m.queues != nil && m.queues.HasPendingOrRecentDispatch(cid, bpid) {
+	if m.queues != nil && m.queues.HasPendingOrActiveDispatch(cid, bpid, curTotalItems, hasTranscript) {
 		return true, "queue_draining"
 	}
 	if mb := m.peekPeerMailbox(); mb != nil && mb.HasPending(cid, bpid) {

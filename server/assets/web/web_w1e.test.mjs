@@ -8,6 +8,9 @@ import { fileURLToPath } from 'node:url';
 import {
   createInitialStore,
   mergeChatFrame,
+  promptsMatch,
+  createOptimisticPrompt,
+  reconcileOptimisticPrompts,
   saveChatSnapshotCache,
   getChatSnapshotCache,
   isElementRectVisibleInViewport,
@@ -1172,4 +1175,92 @@ test('REQ-3e11-578: viewport overlap visibility handles tall messages, dedups he
   });
   assert.equal(a.reviewKind, 'plan_review');
   assert.equal(a.reviewTargetSeq, 99);
+});
+
+test('C1: promptsMatch and reconcileOptimisticPrompts reconcile human prompts merged with peer PING/REQ lines without false matches', () => {
+  const human51 = '请先帮我排查一下刚刚那条人类消息为什么会被合并，然后顺便确认一下前端重复气泡的问题，先不要直接提交代码';
+  assert.ok(human51.length < 64 && human51.length >= 45, 'test prompt must be shorter than 64-char truncation threshold');
+
+  // 1. Trailing [PING ...] merged after human prompt
+  const mergedTrailing = human51 + '\n[PING REQ-1827-13] 当前进展如何，是否阻塞？';
+  assert.equal(promptsMatch(human51, mergedTrailing), true);
+
+  // 2. Leading [PING ...] merged before human prompt
+  const mergedLeading = '[PING REQ-1827-13] 当前进展如何，是否阻塞？\n' + human51;
+  assert.equal(promptsMatch(human51, mergedLeading), true);
+
+  // 3. Multi-line human prompt merged with [PING ...] (and whitespace variation)
+  const multiHuman = '第一行：先看 agy_queue.go\n第二行：再看 store.js';
+  assert.equal(
+    promptsMatch(multiHuman, '[PING REQ-1827-13] 进展？\n第一行：先看  agy_queue.go\n第二行：再看 store.js'),
+    true
+  );
+
+  // 4. ConPTY punctuation drop (missing em-dash) inside a merged line (>= 8 symbol-stripped chars)
+  const punctHuman = '排查方案——确认 S1 与 S2 根因并补单测';
+  assert.equal(
+    promptsMatch(punctHuman, '[PING REQ-1827-13] 确认进展\n排查方案确认 S1 与 S2 根因并补单测'),
+    true
+  );
+
+  // 5. Short reply ("好") merged with a peer protocol line reconciles, but NEVER false-matches unrelated multi-line docs
+  assert.equal(promptsMatch('好', '[PING REQ-1827-13] 进展？\n好'), true);
+  assert.equal(promptsMatch('好', '第一行需求说明\n好\n第三行总结'), false);
+  assert.equal(promptsMatch('1', '选项列表：\n1\n2'), false);
+  assert.equal(promptsMatch('ok', '步骤一\nok\n步骤二'), false);
+
+  // 6. Substring inside a longer line must NOT false-match (must respect newline segment boundary)
+  assert.equal(promptsMatch('不要直接提交代码', '说明文档\n请不要直接提交代码到主分支'), false);
+
+  // 7. Pass 1a: immediate reconciliation for active sent prompt when CLI merged [PING ...] before or after
+  const store1 = createInitialStore();
+  const a1 = store1.active;
+  a1.conversationId = 'conv-c1-pass1a';
+  a1.initialized = true;
+  a1.items = [{ seq: 10, role: 'assistant', content: '上一轮完成' }];
+  const nowMs = Date.now();
+  const opt1 = createOptimisticPrompt(a1, human51, '', nowMs);
+  opt1.status = 'sent';
+  opt1.sentAt = nowMs;
+  a1.optimistic = [opt1];
+
+  a1.items.push({ seq: 11, role: 'user', content: mergedLeading, created_at: new Date(nowMs + 1000).toISOString() });
+  const changed1 = reconcileOptimisticPrompts(a1, { runState: 'running', nowMs: nowMs + 2000, allowTimeout: true });
+  assert.equal(changed1, true);
+  assert.equal(a1.optimistic.length, 0, 'Pass 1a must immediately reconcile merged leading-PING prompt');
+
+  // 8. Pass 1b: self-heal an optimistic prompt that already degraded to unconfirmed before merged item arrived
+  const store2 = createInitialStore();
+  const a2 = store2.active;
+  a2.conversationId = 'conv-c1-pass1b';
+  a2.initialized = true;
+  a2.items = [{ seq: 20, role: 'assistant', content: '上一轮完成' }];
+  const opt2 = createOptimisticPrompt(a2, human51, '', nowMs);
+  opt2.status = 'unconfirmed';
+  opt2.sentAt = nowMs;
+  opt2.error = '终端未确认收到该消息，请检查终端状态或点击重发';
+  a2.optimistic = [opt2];
+
+  a2.items.push({ seq: 21, role: 'user', content: mergedTrailing, created_at: new Date(nowMs + 13000).toISOString() });
+  const changed2 = reconcileOptimisticPrompts(a2, { runState: 'idle', nowMs: nowMs + 14000, allowTimeout: true });
+  assert.equal(changed2, true);
+  assert.equal(a2.optimistic.length, 0, 'Pass 1b must self-heal unconfirmed bubble once merged user item appears');
+
+  // 9. Performance guard: 400-line adversarial non-matching multi-line document + 120-line opt must complete in < 30ms
+  const bigRealLines = [];
+  for (let i = 0; i < 400; i++) {
+    bigRealLines.push(`日志行_${i}——包含大量中英文与符号：abc_def_ghi_jkl_mno_${i}`);
+  }
+  const bigOptLines = [];
+  for (let i = 0; i < 120; i++) {
+    bigOptLines.push(`日志行_${i}——包含大量中英文与符号：abc_def_ghi_jkl_mno_${i}`);
+  }
+  bigOptLines[119] = '不匹配的尾行——触发完整滑窗遍历与符号预处理校验';
+  const bigReal = bigRealLines.join('\n');
+  const bigOpt = bigOptLines.join('\n');
+  const t0 = performance.now();
+  const matchedBig = promptsMatch(bigOpt, bigReal);
+  const elapsedMs = performance.now() - t0;
+  assert.equal(matchedBig, false);
+  assert.ok(elapsedMs < 30, `400-line adversarial promptsMatch took ${elapsedMs.toFixed(2)}ms (want < 30ms)`);
 });

@@ -136,9 +136,12 @@ internal object OptimisticPromptReconciler {
     const val CLOCK_SKEW_MS = 15_000L
     private const val TRUNCATION_MIN_PREFIX_CHARS = 64
     private const val SYMBOL_TOLERANT_MIN_CHARS = 8
+    private const val MERGED_SEGMENT_MIN_CHARS = 6
     private const val UNINITIALIZED_TAIL_WINDOW = 40
-    private val COLLAPSE_WS_RE = Regex("\\s+")
-    private val PEER_INJECTION_PREFIX_RE = Regex("^\\[(?:REQ|ACK|DONE|PING)\\b")
+    private val PEER_INJECTION_PREFIX_RE = Regex(
+        "^\\[(?:REQ|ACK|DONE|PING|PROGRESS)\\b",
+        RegexOption.IGNORE_CASE
+    )
 
     fun normalizePromptForMatch(text: String): String {
         val unified = io.qzz.ifly.agychat.ChatQuoteHelper.stripTrailingAliasMappingFooter(text)
@@ -163,7 +166,20 @@ internal object OptimisticPromptReconciler {
 
     private fun collapseWhitespaceForMatch(text: String): String {
         if (text.isEmpty()) return ""
-        return COLLAPSE_WS_RE.replace(text, " ").trim()
+        val sb = StringBuilder(text.length)
+        var pendingSpace = false
+        for (ch in text) {
+            if (ch.isWhitespace()) {
+                if (sb.isNotEmpty()) pendingSpace = true
+            } else {
+                if (pendingSpace) {
+                    sb.append(' ')
+                    pendingSpace = false
+                }
+                sb.append(ch)
+            }
+        }
+        return sb.toString()
     }
 
     private fun stripTrailingEllipsis(text: String): String {
@@ -209,6 +225,67 @@ internal object OptimisticPromptReconciler {
                 (symOpt.startsWith(symReal) || symReal.startsWith(symOpt))
             ) {
                 return true
+            }
+        }
+        // Multi-line CLI queue merge reconciliation: when the CLI merges a human prompt with another
+        // queued prompt or peer protocol message via '\n' (e.g. "<human>\n[PING REQ-...]" or
+        // "[PING REQ-...]\n<human>"), match exact newline-bounded segments while guarding against
+        // short polite tokens (e.g. "好"/"1"/"ok") colliding with unrelated multi-line text.
+        if (normReal.contains('\n')) {
+            val realLines = normReal.split('\n')
+                .map { collapseWhitespaceForMatch(it) }
+                .filter { it.isNotEmpty() }
+            val realHasPeerLine = realLines.any { PEER_INJECTION_PREFIX_RE.containsMatchIn(it) }
+            if (normOpt.length >= MERGED_SEGMENT_MIN_CHARS || realHasPeerLine) {
+                if (normReal.startsWith("$normOpt\n") ||
+                    normReal.endsWith("\n$normOpt") ||
+                    normReal.contains("\n$normOpt\n")
+                ) {
+                    return true
+                }
+                val optLines = normOpt.split('\n')
+                    .map { collapseWhitespaceForMatch(it) }
+                    .filter { it.isNotEmpty() }
+                val segLen = optLines.size
+                val canSymMatch = symOpt.length >= SYMBOL_TOLERANT_MIN_CHARS
+                val realSymLines = if (canSymMatch) realLines.map { stripSymbolsForMatch(it) } else null
+                val optSymLines = if (canSymMatch) optLines.map { stripSymbolsForMatch(it) } else null
+                if (segLen > 0 && segLen <= realLines.size) {
+                    for (i in 0..(realLines.size - segLen)) {
+                        var allEq = true
+                        for (j in 0 until segLen) {
+                            if (realLines[i + j] != optLines[j]) {
+                                allEq = false
+                                break
+                            }
+                        }
+                        if (allEq) return true
+                        if (realSymLines != null && optSymLines != null) {
+                            var allSymEq = true
+                            for (j in 0 until segLen) {
+                                if (realSymLines[i + j] != optSymLines[j]) {
+                                    allSymEq = false
+                                    break
+                                }
+                            }
+                            if (allSymEq) return true
+                        }
+                    }
+                }
+                for (i in realLines.indices) {
+                    val ln = realLines[i]
+                    if (segLen != 1) {
+                        if (colOpt.isNotEmpty() && ln == colOpt) return true
+                        if (realSymLines != null && realSymLines[i] == symOpt) return true
+                    }
+                    val trimLn = stripTrailingEllipsis(ln)
+                    val segMinLen = minOf(trimOpt.length, trimLn.length)
+                    if (segMinLen >= TRUNCATION_MIN_PREFIX_CHARS &&
+                        (trimOpt.startsWith(trimLn) || trimLn.startsWith(trimOpt))
+                    ) {
+                        return true
+                    }
+                }
             }
         }
         return false

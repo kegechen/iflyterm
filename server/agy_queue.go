@@ -320,6 +320,19 @@ func (s *agyQueueStore) migratePidToConvLocked(convID string, wtPID uint32) {
 // Used by same-host peer busy detection so newly arriving non-steer peer messages preserve FIFO
 // ordering behind queued items and never collide with a just-dispatched PTY write.
 func (s *agyQueueStore) HasPendingOrRecentDispatch(convID string, wtPID uint32) bool {
+	return s.hasPendingOrActiveDispatchInternal(convID, wtPID, 0, false, false)
+}
+
+// HasPendingOrActiveDispatch extends HasPendingOrRecentDispatch with the same 15s
+// queueDispatchGrace unrecorded-transcript guard used by DrainOnce: if a prompt was recently
+// dispatched to the PTY and the transcript has not yet recorded a new item (or has no transcript
+// yet / unknown baseline), newly arriving non-steer peer messages wait in peerMailbox instead of
+// colliding with the CLI's internal input queue.
+func (s *agyQueueStore) HasPendingOrActiveDispatch(convID string, wtPID uint32, curTotalItems int, hasTranscript bool) bool {
+	return s.hasPendingOrActiveDispatchInternal(convID, wtPID, curTotalItems, hasTranscript, true)
+}
+
+func (s *agyQueueStore) hasPendingOrActiveDispatchInternal(convID string, wtPID uint32, curTotalItems int, hasTranscript bool, checkGrace bool) bool {
 	if s == nil {
 		return false
 	}
@@ -339,8 +352,14 @@ func (s *agyQueueStore) HasPendingOrRecentDispatch(convID string, wtPID uint32) 
 		if s.inFlight[k] > 0 {
 			return true
 		}
-		if tr, ok := s.dispatch[k]; ok && !tr.at.IsZero() && now.Sub(tr.at) < queueDispatchCooldown {
-			return true
+		if tr, ok := s.dispatch[k]; ok && !tr.at.IsZero() {
+			elapsed := now.Sub(tr.at)
+			if elapsed < queueDispatchCooldown {
+				return true
+			}
+			if checkGrace && elapsed < queueDispatchGrace && (!hasTranscript || tr.totalItems < 0 || curTotalItems <= tr.totalItems) {
+				return true
+			}
 		}
 		return false
 	}
@@ -1737,16 +1756,12 @@ func registerAgyQueueRoutes(mux *http.ServeMux, mgr *agyManager, queues *agyQueu
 			// Unified ingress split: agent/peer callers are strictly routed into the isolated
 			// peerMailbox (NEVER polluting s.queues), while human desktop browser, mobile mTLS,
 			// WebGateway, and Android direct LAN/Tailscale callers enqueue into human s.queues.
-			isPeerQueueCaller := isAgentOrPeerRequest(r, mgr.getUINonces(), req.Envelope, req.SourceWTPID, explicitSrc, propFedTurn)
+			isPeerQueueCaller := isAgentOrPeerRequestWithText(r, mgr.getUINonces(), req.Envelope, req.SourceWTPID, explicitSrc, propFedTurn, req.Text)
 			if isPeerQueueCaller {
-				var normEnv *PeerEnvelope
-				if req.Envelope != nil {
-					var envErr error
-					normEnv, envErr = normalizeAndValidatePeerEnvelope(req.Envelope, req.Text, time.Now().UnixMilli())
-					if envErr != nil {
-						http.Error(w, envErr.Error(), http.StatusBadRequest)
-						return
-					}
+				normEnv, envErr := normalizeAndValidatePeerEnvelope(req.Envelope, req.Text, time.Now().UnixMilli())
+				if envErr != nil {
+					http.Error(w, envErr.Error(), http.StatusBadRequest)
+					return
 				}
 				mbItem, _, _, mbErr := mgr.getPeerMailbox().Enqueue(cid, bpid, req.Text, explicitSrc, normEnv, propFedTurn)
 				if mbErr != nil {

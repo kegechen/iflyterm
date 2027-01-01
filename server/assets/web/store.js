@@ -44,8 +44,9 @@ export const CHAT_SNAPSHOT_CACHE_MAX = 16;
 export const CHAT_SNAPSHOT_MAX_ITEMS = 25;
 const TRUNCATION_MIN_PREFIX_CHARS = 64;
 const SYMBOL_TOLERANT_MIN_CHARS = 8;
+const MERGED_SEGMENT_MIN_CHARS = 6;
 const UNINITIALIZED_TAIL_WINDOW = 40;
-const PEER_INJECTION_PREFIX_RE = /^\[(?:REQ|ACK|DONE|PING)\b/;
+const PEER_INJECTION_PREFIX_RE = /^\[(?:REQ|ACK|DONE|PING|PROGRESS)\b/i;
 
 export function normalizePromptForMatch(text) {
   const unified = String(text || '')
@@ -108,6 +109,62 @@ export function promptsMatch(optText, realContent) {
     if (symOpt === symReal) return true;
     if (minSymLen >= TRUNCATION_MIN_PREFIX_CHARS && (symOpt.startsWith(symReal) || symReal.startsWith(symOpt))) {
       return true;
+    }
+  }
+  // Multi-line CLI queue merge reconciliation: when the CLI merges a human prompt with another
+  // queued prompt or peer protocol message via '\n' (e.g. "<human>\n[PING REQ-...]" or
+  // "[PING REQ-...]\n<human>"), match exact newline-bounded segments while guarding against
+  // short polite tokens (e.g. "好"/"1"/"ok") colliding with unrelated multi-line text.
+  if (normReal.includes('\n')) {
+    const realLines = normReal.split('\n').map(l => l.replace(/\s+/g, ' ').trim()).filter(Boolean);
+    const realHasPeerLine = realLines.some(l => PEER_INJECTION_PREFIX_RE.test(l));
+    if (normOpt.length >= MERGED_SEGMENT_MIN_CHARS || realHasPeerLine) {
+      if (
+        normReal.startsWith(normOpt + '\n') ||
+        normReal.endsWith('\n' + normOpt) ||
+        normReal.includes('\n' + normOpt + '\n')
+      ) {
+        return true;
+      }
+      const optLines = normOpt.split('\n').map(l => l.replace(/\s+/g, ' ').trim()).filter(Boolean);
+      const segLen = optLines.length;
+      const canSymMatch = symOpt.length >= SYMBOL_TOLERANT_MIN_CHARS;
+      const realSymLines = canSymMatch ? realLines.map(stripSymbolsForMatch) : null;
+      const optSymLines = canSymMatch ? optLines.map(stripSymbolsForMatch) : null;
+      if (segLen > 0 && segLen <= realLines.length) {
+        for (let i = 0; i <= realLines.length - segLen; i++) {
+          let allEq = true;
+          for (let j = 0; j < segLen; j++) {
+            if (realLines[i + j] !== optLines[j]) {
+              allEq = false;
+              break;
+            }
+          }
+          if (allEq) return true;
+          if (canSymMatch) {
+            let allSymEq = true;
+            for (let j = 0; j < segLen; j++) {
+              if (realSymLines[i + j] !== optSymLines[j]) {
+                allSymEq = false;
+                break;
+              }
+            }
+            if (allSymEq) return true;
+          }
+        }
+      }
+      for (let i = 0; i < realLines.length; i++) {
+        const ln = realLines[i];
+        if (segLen !== 1) {
+          if (colOpt && ln === colOpt) return true;
+          if (canSymMatch && realSymLines[i] === symOpt) return true;
+        }
+        const trimLn = stripTrailingEllipsis(ln);
+        const segMinLen = Math.min(trimOpt.length, trimLn.length);
+        if (segMinLen >= TRUNCATION_MIN_PREFIX_CHARS && (trimOpt.startsWith(trimLn) || trimLn.startsWith(trimOpt))) {
+          return true;
+        }
+      }
     }
   }
   return false;
