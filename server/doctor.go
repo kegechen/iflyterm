@@ -468,7 +468,7 @@ func (e *doctorEngine) checkDaemonRuntime(ctx context.Context) DoctorCheckItem {
 	switch {
 	case !hasWeb || !healthOK:
 		item.Status = doctorStatusError
-		item.Summary = "web-daemon 未在线或健康检查未通过"
+		item.Summary = "后台守护服务未在线或健康检查未通过"
 		if !hasWeb {
 			details = append(details, "web.json missing or daemon PID exited")
 		} else {
@@ -487,7 +487,7 @@ func (e *doctorEngine) checkDaemonRuntime(ctx context.Context) DoctorCheckItem {
 		item.FixLabel = "清理旧版本备份"
 		item.FixRisk = doctorRiskSafe
 	default:
-		item.Summary = fmt.Sprintf("守护在线，已留存 %d 份 LKG 回滚备份", lkgCount)
+		item.Summary = fmt.Sprintf("守护在线，已留存 %d 份可用版本备份", lkgCount)
 	}
 	item.Detail = strings.Join(details, " ")
 	return item
@@ -620,11 +620,11 @@ func (e *doctorEngine) checkVoicePipeline(ctx context.Context) DoctorCheckItem {
 
 	if !hasLLM {
 		item.Status = doctorStatusWarn
-		item.Summary = "尚未配置语音前厅模型，请通过「语音设置」或 iflyterm voice setup 配置"
+		item.Summary = "尚未配置语音助手模型，请通过「语音设置」或 iflyterm voice setup 配置"
 		item.Detail = "llm=unconfigured"
 		return item
 	}
-	item.Summary = fmt.Sprintf("语音前厅已就绪（模型 %s）", strings.TrimSpace(cfg.Model))
+	item.Summary = fmt.Sprintf("语音助手已就绪（模型 %s）", strings.TrimSpace(cfg.Model))
 	item.Detail = fmt.Sprintf("model=%s provider=%s stt=%s", strings.TrimSpace(cfg.Model), strings.TrimSpace(cfg.Provider), strings.TrimSpace(cfg.STTMode))
 	return item
 }
@@ -656,7 +656,7 @@ func (e *doctorEngine) checkTerminalAndCache(ctx context.Context) DoctorCheckIte
 		item.Detail = fmt.Sprintf("live=%d dead=%d state_kb=%d", liveSessions, deadSessions, stateBytes/1024)
 		item.Fixable = true
 		item.FixActionID = doctorFixPruneDeadSessions
-		item.FixLabel = "清理僵尸会话文件"
+		item.FixLabel = "清理失效会话文件"
 		item.FixRisk = doctorRiskSafe
 		return item
 	}
@@ -719,13 +719,13 @@ func (e *doctorEngine) Fix(ctx context.Context, req doctorFixRequest, isTempWeb 
 		}
 		risk, valid := doctorActionRisk(a)
 		if !valid {
-			return DoctorFixResponse{}, http.StatusBadRequest, "invalid_action", fmt.Sprintf("不支持的修复动作: %s", a)
+			return DoctorFixResponse{}, http.StatusBadRequest, "invalid_action", "不支持的修复动作"
 		}
 		if isTempWeb && !isAllowedDoctorFixInTempWeb(a) {
-			return DoctorFixResponse{}, http.StatusForbidden, "forbidden_in_temp_web", fmt.Sprintf("公网临时网页会话禁止执行动作: %s", a)
+			return DoctorFixResponse{}, http.StatusForbidden, "forbidden_in_temp_web", "公网临时网页会话暂不支持执行此项修复"
 		}
 		if risk == doctorRiskConfirm && !req.ConfirmHighImpact {
-			return DoctorFixResponse{}, http.StatusBadRequest, "confirm_required", fmt.Sprintf("高影响修复动作 %s 需要 confirm_high_impact=true", a)
+			return DoctorFixResponse{}, http.StatusBadRequest, "confirm_required", "此项为高影响修复操作，请二次确认后再执行"
 		}
 		if !seen[a] {
 			seen[a] = true
@@ -817,11 +817,11 @@ func (e *doctorEngine) runFixAction(ctx context.Context, actionID string) (strin
 		stDir := e.stateDir()
 		nVoice := CleanupExpiredVoiceReadOnlyTurns(stDir, e.now())
 		nFed := pruneStaleFedTurnLocks(stDir, e.now())
-		return fmt.Sprintf("已清理 %d 个过期/死进程残留安全锁（语音 %d，联邦 %d）", nVoice+nFed, nVoice, nFed), nil
+		return fmt.Sprintf("已清理 %d 个已退出进程残留的安全锁（语音 %d，跨机协作 %d）", nVoice+nFed, nVoice, nFed), nil
 
 	case doctorFixPruneDeadSessions:
 		n := pruneDeadSessionFiles(filepath.Join(e.stateDir(), "sessions"))
-		return fmt.Sprintf("已清理 %d 个已退出或损坏的僵尸会话文件", n), nil
+		return fmt.Sprintf("已清理 %d 个已退出或损坏的失效会话文件", n), nil
 
 	case doctorFixRestartDaemonTask:
 		return e.executeRestartDaemonTask(ctx)
@@ -977,7 +977,7 @@ func (e *doctorEngine) executeRestartDaemonTask(ctx context.Context) (string, er
 	if runtime.GOOS == "windows" {
 		taskName := findMatchingWinDaemonScheduledTask(ctx, exe)
 		if taskName == "" {
-			return "", errors.New("未检测到指向当前可执行文件的已启用 Windows 计划任务，请手动执行 Start-ScheduledTask -TaskName 'wt-mirror-web'")
+			return "", errors.New("未检测到指向当前可执行文件的已启用 Windows 计划任务，请手动通过系统计划任务重启 iFlyTerm 服务")
 		}
 		spawnFn := e.winDetachedRestartFn
 		if spawnFn == nil {

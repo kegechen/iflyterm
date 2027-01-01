@@ -1783,7 +1783,7 @@ func (m *FedManager) handleFedMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(req.Body) > fedHardMaxMsgBytes {
-		writeFedJSON(w, http.StatusRequestEntityTooLarge, FedMessageResponse{OK: false, ErrorCode: FedErrPrivacyBlocked, RuleID: RulePayloadTooBig, Message: "消息正文超过 64 KiB 上限"})
+		writeFedJSON(w, http.StatusRequestEntityTooLarge, FedMessageResponse{OK: false, ErrorCode: FedErrPrivacyBlocked, RuleID: RulePayloadTooBig, Message: "消息正文超出 64 KB 上限"})
 		return
 	}
 

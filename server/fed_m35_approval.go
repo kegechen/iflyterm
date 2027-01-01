@@ -1081,10 +1081,10 @@ func (m *fedApprovalManager) Decide(approvalID, decision, expectedActionHash str
 	decision = strings.ToLower(strings.TrimSpace(decision))
 	expectedActionHash = strings.ToLower(strings.TrimSpace(expectedActionHash))
 	if decision != "approve" && decision != "deny" {
-		return nil, nil, &FedProtoError{HTTPStatus: http.StatusBadRequest, Code: FedErrBadRequest, Message: "decision 必须为 approve 或 deny"}
+		return nil, nil, &FedProtoError{HTTPStatus: http.StatusBadRequest, Code: FedErrBadRequest, Message: "审批结果参数无效，仅支持同意或拒绝"}
 	}
 	if !relayproto.IsLowerHex(expectedActionHash, 64) {
-		return nil, nil, &FedProtoError{HTTPStatus: http.StatusBadRequest, Code: FedErrActionHashMismatch, Message: "expected_action_hash 必须为 64 位小写十六进制"}
+		return nil, nil, &FedProtoError{HTTPStatus: http.StatusBadRequest, Code: FedErrActionHashMismatch, Message: "操作指纹格式无效，请刷新后重试"}
 	}
 
 	now := m.now()
@@ -1099,7 +1099,7 @@ func (m *fedApprovalManager) Decide(approvalID, decision, expectedActionHash str
 	}
 	if subtle.ConstantTimeCompare([]byte(item.ActionHash), []byte(expectedActionHash)) != 1 {
 		m.mu.Unlock()
-		return nil, nil, &FedProtoError{HTTPStatus: http.StatusConflict, Code: FedErrActionHashMismatch, Message: "expected_action_hash 与待审批命令哈希不匹配"}
+		return nil, nil, &FedProtoError{HTTPStatus: http.StatusConflict, Code: FedErrActionHashMismatch, Message: "操作指纹与待审批命令不匹配，请刷新后重试"}
 	}
 	cp := *item
 	// Atomically remove pending entry under m.mu BEFORE unlocking so concurrent Decide
@@ -1496,7 +1496,7 @@ func registerFedM35Routes(
 		}
 		expectedTargetFP := strings.ToLower(strings.TrimSpace(req.ExpectedTargetFP))
 		if !relayproto.IsLowerHex(expectedTargetFP, 64) {
-			writeFedJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "code": FedErrBadRequest, "message": "expected_target_fp 必须为 64 位小写十六进制指纹"})
+			writeFedJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "code": FedErrBadRequest, "message": "目标主机指纹格式无效，请重新扫码或核对后再试"})
 			return
 		}
 		parsed, err := ParseFedPairURI(req.PairURI)
@@ -1518,7 +1518,7 @@ func registerFedM35Routes(
 			writeFedJSON(w, http.StatusForbidden, map[string]any{
 				"ok":      false,
 				"code":    FedErrTargetFPMismatch,
-				"message": "pair_uri 主机指纹与 expected_target_fp 不匹配，拒绝拨号",
+				"message": "配对链接中的主机指纹与预期不一致，已拒绝连接",
 			})
 			return
 		}

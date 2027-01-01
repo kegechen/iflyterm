@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -241,15 +240,15 @@ func (vc *voiceConciergeManager) handleVoicePolish(w http.ResponseWriter, r *htt
 
 	rawText := strings.TrimSpace(req.RawText)
 	if rawText == "" {
-		writeVoiceJSONError(w, http.StatusBadRequest, "empty_input", "raw_text 不能为空", nil)
+		writeVoiceJSONError(w, http.StatusBadRequest, "empty_input", "请输入需要整理的内容", nil)
 		return
 	}
 	if utf8.RuneCountInString(rawText) > voicePolishMaxRawRunes {
-		writeVoiceJSONError(w, http.StatusBadRequest, "input_too_long", "raw_text 超过 2000 字上限", nil)
+		writeVoiceJSONError(w, http.StatusBadRequest, "input_too_long", "内容超出 2000 字上限，请精简后再整理", nil)
 		return
 	}
 	if len(req.CurrentDraft) > voicePolishMaxDraftBytes {
-		writeVoiceJSONError(w, http.StatusBadRequest, "input_too_long", "current_draft 超过 8KB 上限", nil)
+		writeVoiceJSONError(w, http.StatusBadRequest, "input_too_long", "当前草稿超出 8 KB 上限，请精简后重试", nil)
 		return
 	}
 	style := strings.ToLower(strings.TrimSpace(req.Style))
@@ -257,12 +256,12 @@ func (vc *voiceConciergeManager) handleVoicePolish(w http.ResponseWriter, r *htt
 		style = "structured"
 	}
 	if style != "structured" && style != "concise" && style != "revise" {
-		writeVoiceJSONError(w, http.StatusBadRequest, "invalid_style", "style 仅支持 structured / concise / revise", nil)
+		writeVoiceJSONError(w, http.StatusBadRequest, "invalid_style", "不支持的整理风格参数", nil)
 		return
 	}
 
 	if allowed, retryAfter := vc.allowPolishRateLimit(); !allowed {
-		writeVoiceJSONError(w, http.StatusTooManyRequests, "rate_limited", "请求过于频繁，请稍后再试", map[string]any{
+		writeVoiceJSONError(w, http.StatusTooManyRequests, "rate_limited", "操作过于频繁，请稍后重试", map[string]any{
 			"retry_after_sec": retryAfter,
 		})
 		return
@@ -272,7 +271,7 @@ func (vc *voiceConciergeManager) handleVoicePolish(w http.ResponseWriter, r *htt
 	focusSnapJSON, targetProv := vc.buildLeanPolishContextJSON(req.WTPID)
 	cands := vc.resolveCandidatesForProvider(targetProv)
 	if len(cands) == 0 || !cands[0].Config.Enabled {
-		writeVoiceJSONError(w, http.StatusServiceUnavailable, "voice_llm_unavailable", "未配置可用的轻量模型源，请仅保留原文听写", nil)
+		writeVoiceJSONError(w, http.StatusServiceUnavailable, "voice_llm_unavailable", "电脑端暂未配置需求整理模型，已保留原内容", nil)
 		return
 	}
 	cfgNow := cands[0].Config
@@ -297,7 +296,7 @@ func (vc *voiceConciergeManager) handleVoicePolish(w http.ResponseWriter, r *htt
 	if !acquired {
 		if errors.Is(polishCtx.Err(), context.DeadlineExceeded) {
 			log.Printf("[voice] polish status=504 stage=sem_wait style=%s model=%s total_ms=%d", style, cfgNow.Model, time.Since(startAt).Milliseconds())
-			writeVoiceJSONError(w, http.StatusGatewayTimeout, "upstream_timeout", "AI 整理等待超时，请重试", nil)
+			writeVoiceJSONError(w, http.StatusGatewayTimeout, "upstream_timeout", "需求整理超时，已保留原内容，请重试", nil)
 			return
 		}
 		writeVoiceJSONError(w, http.StatusServiceUnavailable, "request_canceled", "请求已取消", nil)
@@ -334,7 +333,7 @@ func (vc *voiceConciergeManager) handleVoicePolish(w http.ResponseWriter, r *htt
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(polishCtx.Err(), context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
 			log.Printf("[voice] polish status=504 style=%s model=%s raw_runes=%d ctx_bytes=%d llm_ms=%d total_ms=%d",
 				style, cfgNow.Model, utf8.RuneCountInString(rawText), len(focusSnapJSON), llmMs, totalMs)
-			writeVoiceJSONError(w, http.StatusGatewayTimeout, "upstream_timeout", "模型整理超时，请稍后重试", nil)
+			writeVoiceJSONError(w, http.StatusGatewayTimeout, "upstream_timeout", "需求整理超时，已保留原内容，请重试", nil)
 			return
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(r.Context().Err(), context.Canceled) {
@@ -345,17 +344,17 @@ func (vc *voiceConciergeManager) handleVoicePolish(w http.ResponseWriter, r *htt
 		}
 		log.Printf("[voice] polish status=502 style=%s model=%s raw_runes=%d ctx_bytes=%d llm_ms=%d total_ms=%d err=%s",
 			style, cfgNow.Model, utf8.RuneCountInString(rawText), len(focusSnapJSON), llmMs, totalMs, scrubVoiceToolOutput(err.Error()))
-		writeVoiceJSONError(w, http.StatusBadGateway, "upstream_error", fmt.Sprintf("模型整理调用失败: %s", scrubVoiceToolOutput(err.Error())), nil)
+		writeVoiceJSONError(w, http.StatusBadGateway, "upstream_error", "需求整理服务暂时不可用，已保留原内容，请稍后重试", nil)
 		return
 	}
 
 	polished := strings.TrimSpace(scrubVoiceToolOutput(stripMarkdownCodeFence(rawOut)))
 	if polished == "" {
-		writeVoiceJSONError(w, http.StatusBadGateway, "upstream_error", "模型返回内容为空", nil)
+		writeVoiceJSONError(w, http.StatusBadGateway, "upstream_error", "需求整理返回为空，已保留原内容，请重试", nil)
 		return
 	}
 	if containsForbiddenVoiceResetCommand(polished) {
-		writeVoiceJSONError(w, http.StatusUnprocessableEntity, "forbidden_command", "安全策略拦截了整理结果中的重置类指令（/clear、/reset、/new）", nil)
+		writeVoiceJSONError(w, http.StatusUnprocessableEntity, "forbidden_command", "整理结果包含受限重置命令，已自动拦截，原内容未改动", nil)
 		return
 	}
 

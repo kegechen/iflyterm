@@ -400,7 +400,7 @@ func (g *EgressPrivacyGateway) InspectAndSanitize(raw string, allowedRoots []str
 				Decision:     PrivacyBlock,
 				RuleID:       RuleInternalError,
 				RuleIDs:      []string{RuleInternalError},
-				Message:      "出站脱敏网关内部异常，已按 Fail-Closed 策略阻断发送",
+				Message:      "隐私安全检查发生内部异常，已按安全拦截保护策略阻断发送",
 				SHA256Prefix: sha256Prefix16(raw),
 			}
 		}
@@ -420,20 +420,20 @@ func (g *EgressPrivacyGateway) InspectAndSanitize(raw string, allowedRoots []str
 
 	// Hard 64 KiB cap (linear RE2 bound + DoS guard).
 	if len(raw) > fedPrivacyMaxBytes {
-		return g.blockResult(raw, RulePayloadTooBig, "出站脱敏网关拦截：正文超出 64 KiB 硬上限，请精简后重试")
+		return g.blockResult(raw, RulePayloadTooBig, "隐私安全拦截：正文超出 64 KB 上限，请精简后重试")
 	}
 
 	// --- Layer 0: Encoding bypass detection (URL / Base64 up to 8 KiB / Hex up to 8 KiB) ---
 	if g.detectEncodedSecret(raw) {
-		return g.blockResult(raw, RuleEncodedSecret, "出站脱敏网关拦截：编码段（URL/Base64/Hex）解码后命中高危凭证规则，请移除敏感片段后重试")
+		return g.blockResult(raw, RuleEncodedSecret, "隐私安全拦截：内容中的编码片段包含高危凭证信息，请移除敏感内容后重试")
 	}
 
 	// --- Layer 2 pre-check: immediate BLOCK rules on raw text ---
 	if rePrivPEMBlock.MatchString(raw) || rePrivPEMHeader.MatchString(raw) {
-		return g.blockResult(raw, RulePEMPrivateKey, "出站脱敏网关拦截：命中高危私钥块规则（PRIV_PEM_PRIVATE_KEY），请移除敏感片段后重试")
+		return g.blockResult(raw, RulePEMPrivateKey, "隐私安全拦截：检测到私钥内容，已阻断外发，请移除敏感片段后重试")
 	}
 	if g.matchesIFlyTermSecret(raw) {
-		return g.blockResult(raw, RuleIFlyTermSecret, "出站脱敏网关拦截：命中 iFlyTerm 内部凭证规则（PRIV_IFLYTERM_SECRET），请移除敏感片段后重试")
+		return g.blockResult(raw, RuleIFlyTermSecret, "隐私安全拦截：检测到 iFlyTerm 内部凭证信息，已阻断外发，请移除敏感片段后重试")
 	}
 
 	redactions := make(map[string]int)
@@ -455,7 +455,7 @@ func (g *EgressPrivacyGateway) InspectAndSanitize(raw string, allowedRoots []str
 	// 1b. Sensitive paths (block if accompanied by raw passwd/shadow excerpt).
 	if rePrivSensitivePath.MatchString(text) || (g.StateDir != "" && containsPathIgnoreCase(text, g.StateDir)) {
 		if rePrivPasswdExcerpt.MatchString(text) {
-			return g.blockResult(raw, RuleSensitivePath, "出站脱敏网关拦截：检测到敏感系统文件内容摘录（PRIV_SENSITIVE_PATH），已阻断外发")
+			return g.blockResult(raw, RuleSensitivePath, "隐私安全拦截：检测到敏感系统文件内容摘录，已阻断外发")
 		}
 		if g.StateDir != "" {
 			var n int
@@ -510,7 +510,7 @@ func (g *EgressPrivacyGateway) InspectAndSanitize(raw string, allowedRoots []str
 	{
 		apiMatches := rePrivAPIKey.FindAllStringIndex(text, -1)
 		if len(apiMatches) > fedPrivacyAPIKeyBlockCount {
-			return g.blockResult(raw, RuleAPIKey, "出站脱敏网关拦截：单条消息命中超过 3 处 API Key（PRIV_API_KEY），已升级阻断")
+			return g.blockResult(raw, RuleAPIKey, "隐私安全拦截：单条消息包含超过 3 处 API 密钥，已阻断外发")
 		}
 		if len(apiMatches) > 0 {
 			text = rePrivAPIKey.ReplaceAllString(text, "<API_KEY_REDACTED>")

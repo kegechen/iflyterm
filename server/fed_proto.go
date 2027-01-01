@@ -1175,7 +1175,7 @@ func (s *FedReqStore) ReserveOrCheckInboundWithResult(env FedEnvelope, principal
 			ent := s.traceFanout[env.TraceID]
 			if ent.count >= fedMaxTraceFanout {
 				s.mu.Unlock()
-				return nil, false, &FedProtoError{HTTPStatus: 422, Code: FedErrTraceFanoutExceeded, Message: "单条协作链跨机扇出次数已达上限 (10)"}
+				return nil, false, &FedProtoError{HTTPStatus: 422, Code: FedErrTraceFanoutExceeded, Message: "单条协作链跨主机并发派发次数已达上限（10）"}
 			}
 			ent.count++
 			ent.updatedAtMs = nowMs

@@ -444,7 +444,7 @@ func runVoiceCLI(args []string) int {
 		fmt.Println("  iflyterm voice sources                                                  扫描本机可用 Agent 配置源（pi/claude/codex，全程脱敏）")
 		fmt.Println("  iflyterm voice import [auto|pi|claude|codex] [--model <模型ID>]         一键从本机 Agent 配置导入到 voice.json（不回显 URL 与 Key）")
 		fmt.Println("  iflyterm voice import-pi [--provider <名>] [--model <模型ID>]           import pi 的兼容别名")
-		fmt.Println("  iflyterm voice status                                                   查看当前语音前厅脱敏配置状态")
+		fmt.Println("  iflyterm voice status                                                   查看当前语音助手脱敏配置状态")
 		fmt.Println("  iflyterm voice perf [status|on|off|show <trace_id>|report|clear]        开关与离线分析语音全链路性能埋点")
 		fmt.Println("  iflyterm voice memory [path|summary|export <file>|import <file>]        查看语音长期记忆位置并支持导出备份与跨设备迁移")
 		return 0
@@ -504,7 +504,7 @@ func runVoiceCLI(args []string) int {
 			fmt.Fprintf(os.Stderr, "[voice] 写入 voice.json 失败: %v\n", err)
 			return 1
 		}
-		fmt.Printf("[voice] 已从本机 Agent 配置成功导入语音前厅（来源=%s，协议=%s，模型=%s；URL 与 Key 已安全写入受保护的 voice.json）\n", fc.Provider, fc.APIFormat, fc.Model)
+		fmt.Printf("[voice] 已从本机 Agent 配置成功导入语音助手（来源=%s，协议=%s，模型=%s；URL 与 Key 已安全写入受保护的 voice.json）\n", fc.Provider, fc.APIFormat, fc.Model)
 		return 0
 	case "status":
 		cfg, err := loadVoiceConfig(VoiceCLIFlags{}, os.Getenv)
@@ -513,7 +513,7 @@ func runVoiceCLI(args []string) int {
 			return 1
 		}
 		if !cfg.Enabled {
-			fmt.Println("[voice] 语音前厅未配置（可运行 `iflyterm voice setup` 配置自定义 API / 本机 Ollama，或 `iflyterm voice import` 从本机 Agent 导入）")
+			fmt.Println("[voice] 语音助手未配置（可运行 `iflyterm voice setup` 配置自定义 API / 本机 Ollama，或 `iflyterm voice import` 从本机 Agent 导入）")
 			return 0
 		}
 		fmt.Printf("[voice] 已就绪：model=%s format=%s provider=%s target=%s\n", cfg.Model, cfg.APIFormat, cfg.Provider, cfg.APIBaseHost)
@@ -1977,7 +1977,7 @@ func (vc *voiceConciergeManager) registerRoutes(
 			_, gwReachable := probeLoopbackVoiceGateway(fc.APIBase)
 			warning := ""
 			if !gwReachable {
-				warning = fmt.Sprintf("已导入 %s 配置，但本机模型网关当前未启动，请先启动后再开启语音前厅", fc.Provider)
+				warning = fmt.Sprintf("已导入 %s 配置，但本机模型网关当前未启动，请先启动后再开启语音助手", fc.Provider)
 			}
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
@@ -5944,12 +5944,12 @@ func describeVoiceEngineLabelCN(engineMode, routeSource string) string {
 	case voiceEngineAgySubagent:
 		return "agy 原生语音子代理"
 	case "agy_subagent_fallback_http":
-		return "轻量前厅 HTTP（agy 子代理自动兜底）"
+		return "轻量语音助手（备用模式）"
 	default:
 		if strings.TrimSpace(routeSource) != "" {
-			return fmt.Sprintf("轻量前厅 HTTP（来源 %s）", sanitizeVoiceShortLabel(routeSource, 24))
+			return fmt.Sprintf("轻量语音助手（来源 %s）", sanitizeVoiceShortLabel(routeSource, 24))
 		}
-		return "轻量前厅 HTTP"
+		return "轻量语音助手"
 	}
 }
 
@@ -7952,7 +7952,7 @@ func classifyUpstreamError(err error) (string, string) {
 		return "", ""
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return "upstream_timeout", "前厅思考超时，请再说一次"
+		return "upstream_timeout", "语音助手响应超时，请再说一次"
 	}
 	raw := scrubSensitiveTokens(err.Error())
 	low := strings.ToLower(raw)
@@ -7988,7 +7988,7 @@ func classifyUpstreamError(err error) (string, string) {
 		strings.Contains(low, "tls handshake timeout") ||
 		strings.Contains(low, "i/o timeout") ||
 		strings.Contains(low, "context deadline exceeded") {
-		return "upstream_timeout", "前厅思考超时，请再说一次"
+		return "upstream_timeout", "语音助手响应超时，请再说一次"
 	}
 	if isNetErr || isRefused ||
 		strings.Contains(low, "dial tcp") ||

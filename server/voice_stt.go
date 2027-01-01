@@ -226,7 +226,7 @@ func (vc *voiceConciergeManager) handleVoiceSTT(w http.ResponseWriter, r *http.R
 	sttCfg, cfgErr := vc.resolveSTTConfig(effective)
 	if cfgErr != nil {
 		if errors.Is(cfgErr, errVoiceSTTDisabled) {
-			writeVoiceJSONError(w, http.StatusServiceUnavailable, "stt_disabled", "服务端 STT 未配置或已禁用", nil)
+			writeVoiceJSONError(w, http.StatusServiceUnavailable, "stt_disabled", "电脑端暂未配置云端语音转写服务", nil)
 			return
 		}
 		writeVoiceJSONError(w, http.StatusBadRequest, "invalid_stt_config", scrubVoiceToolOutput(cfgErr.Error()), nil)
@@ -234,7 +234,7 @@ func (vc *voiceConciergeManager) handleVoiceSTT(w http.ResponseWriter, r *http.R
 	}
 
 	if allowed, retryAfter := vc.allowSTTRateLimit(); !allowed {
-		writeVoiceJSONError(w, http.StatusTooManyRequests, "rate_limited", "STT 请求过于频繁，请稍后再试", map[string]any{
+		writeVoiceJSONError(w, http.StatusTooManyRequests, "rate_limited", "语音转写请求过于频繁，请稍后重试", map[string]any{
 			"retry_after_sec": retryAfter,
 		})
 		return
@@ -260,10 +260,10 @@ func (vc *voiceConciergeManager) handleVoiceSTT(w http.ResponseWriter, r *http.R
 		if perr != nil {
 			var maxErr *http.MaxBytesError
 			if errors.As(perr, &maxErr) {
-				writeVoiceJSONError(w, http.StatusRequestEntityTooLarge, "audio_too_large", "音频大小超过 5MiB 上限", nil)
+				writeVoiceJSONError(w, http.StatusRequestEntityTooLarge, "audio_too_large", "音频大小超出 5 MB 上限", nil)
 				return
 			}
-			writeVoiceJSONError(w, http.StatusBadRequest, "invalid_multipart", "读取 multipart 请求失败", nil)
+			writeVoiceJSONError(w, http.StatusBadRequest, "invalid_multipart", "读取音频上传请求失败", nil)
 			return
 		}
 		field := part.FormName()
@@ -279,14 +279,14 @@ func (vc *voiceConciergeManager) handleVoiceSTT(w http.ResponseWriter, r *http.R
 			if cerr != nil {
 				var maxErr *http.MaxBytesError
 				if errors.As(cerr, &maxErr) {
-					writeVoiceJSONError(w, http.StatusRequestEntityTooLarge, "audio_too_large", "音频大小超过 5MiB 上限", nil)
+					writeVoiceJSONError(w, http.StatusRequestEntityTooLarge, "audio_too_large", "音频大小超出 5 MB 上限", nil)
 					return
 				}
 				writeVoiceJSONError(w, http.StatusBadRequest, "invalid_multipart", "读取音频数据失败", nil)
 				return
 			}
 			if n > voiceSTTMaxBodyBytes {
-				writeVoiceJSONError(w, http.StatusRequestEntityTooLarge, "audio_too_large", "音频大小超过 5MiB 上限", nil)
+				writeVoiceJSONError(w, http.StatusRequestEntityTooLarge, "audio_too_large", "音频大小超出 5 MB 上限", nil)
 				return
 			}
 			hasAudio = true
@@ -309,17 +309,17 @@ func (vc *voiceConciergeManager) handleVoiceSTT(w http.ResponseWriter, r *http.R
 	}
 
 	if !hasAudio || audioBuf.Len() == 0 {
-		writeVoiceJSONError(w, http.StatusBadRequest, "missing_audio", "缺少 audio 音频文件域", nil)
+		writeVoiceJSONError(w, http.StatusBadRequest, "missing_audio", "未收到音频数据，请重新录音", nil)
 		return
 	}
 	if !reVoiceSTTLang.MatchString(language) {
-		writeVoiceJSONError(w, http.StatusBadRequest, "invalid_language", "language 参数格式无效", nil)
+		writeVoiceJSONError(w, http.StatusBadRequest, "invalid_language", "语音识别语言参数无效", nil)
 		return
 	}
 
 	safeFilename, okFormat := detectVoiceSTTAudioFormat(audioBuf.Bytes())
 	if !okFormat {
-		writeVoiceJSONError(w, http.StatusBadRequest, "invalid_audio_format", "不支持的音频格式或文件头魔数校验失败（仅支持 wav/ogg/webm/mp4/m4a/mp3）", nil)
+		writeVoiceJSONError(w, http.StatusBadRequest, "invalid_audio_format", "音频格式不受支持或文件已损坏（仅支持 wav/ogg/webm/mp4/m4a/mp3）", nil)
 		return
 	}
 
@@ -333,7 +333,7 @@ func (vc *voiceConciergeManager) handleVoiceSTT(w http.ResponseWriter, r *http.R
 	release, acquired := vc.acquireSTTSem(sttCtx)
 	if !acquired {
 		if errors.Is(sttCtx.Err(), context.DeadlineExceeded) {
-			writeVoiceJSONError(w, http.StatusGatewayTimeout, "upstream_timeout", "STT 转写排队超时，请重试", nil)
+			writeVoiceJSONError(w, http.StatusGatewayTimeout, "upstream_timeout", "云端语音转写超时，请重试", nil)
 			return
 		}
 		writeVoiceJSONError(w, http.StatusServiceUnavailable, "request_canceled", "请求已取消", nil)
@@ -369,7 +369,7 @@ func (vc *voiceConciergeManager) handleVoiceSTT(w http.ResponseWriter, r *http.R
 	endpoint := strings.TrimRight(sttCfg.APIBase, "/") + "/audio/transcriptions"
 	upReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(outBody.Bytes()))
 	if err != nil {
-		writeVoiceJSONError(w, http.StatusBadRequest, "invalid_stt_config", "构造 STT 上游请求失败", nil)
+		writeVoiceJSONError(w, http.StatusBadRequest, "invalid_stt_config", "语音转写服务配置无效，请检查电脑端设置", nil)
 		return
 	}
 	upReq.Header.Set("Content-Type", mw.FormDataContentType())
@@ -380,10 +380,10 @@ func (vc *voiceConciergeManager) handleVoiceSTT(w http.ResponseWriter, r *http.R
 	resp, err := vc.httpClient.Do(upReq)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(sttCtx.Err(), context.DeadlineExceeded) {
-			writeVoiceJSONError(w, http.StatusGatewayTimeout, "upstream_timeout", "STT 上游转写超时（15s）", nil)
+			writeVoiceJSONError(w, http.StatusGatewayTimeout, "upstream_timeout", "云端语音转写超时，请重试", nil)
 			return
 		}
-		writeVoiceJSONError(w, http.StatusBadGateway, "upstream_error", fmt.Sprintf("STT 上游请求失败: %s", scrubVoiceToolOutput(err.Error())), nil)
+		writeVoiceJSONError(w, http.StatusBadGateway, "upstream_error", "云端语音转写服务暂时不可用，请稍后重试", nil)
 		return
 	}
 	defer resp.Body.Close()
@@ -391,14 +391,14 @@ func (vc *voiceConciergeManager) handleVoiceSTT(w http.ResponseWriter, r *http.R
 	respBytes, rerr := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 	if rerr != nil {
 		if errors.Is(rerr, context.DeadlineExceeded) || errors.Is(sttCtx.Err(), context.DeadlineExceeded) {
-			writeVoiceJSONError(w, http.StatusGatewayTimeout, "upstream_timeout", "STT 上游读取响应超时（15s）", nil)
+			writeVoiceJSONError(w, http.StatusGatewayTimeout, "upstream_timeout", "云端语音转写超时，请重试", nil)
 			return
 		}
-		writeVoiceJSONError(w, http.StatusBadGateway, "upstream_error", "读取 STT 上游响应失败", nil)
+		writeVoiceJSONError(w, http.StatusBadGateway, "upstream_error", "云端语音转写服务响应异常，请重试", nil)
 		return
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		writeVoiceJSONError(w, http.StatusBadGateway, "upstream_error", fmt.Sprintf("STT 上游返回 HTTP %d", resp.StatusCode), nil)
+		writeVoiceJSONError(w, http.StatusBadGateway, "upstream_error", "云端语音转写服务暂时不可用，请稍后重试", nil)
 		return
 	}
 

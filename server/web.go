@@ -1303,13 +1303,13 @@ func printWebServerUsage(w io.Writer) {
   --allowed-hosts <列表>      --no-auth 模式下额外允许的 Host（逗号分隔）
   --relay-url <wss://...>     临时指定公网中转服务地址
   --relay-token-file <路径>   从中读取中转令牌的文件路径
-  --voice-api-base <URL>      语音前厅外部 API Base URL
-  --voice-model <模型>        语音前厅模型名
-  --voice-api-key-file <路径> 语音前厅 API Key 文件路径
-  --voice-config <路径>       语音前厅配置文件路径
-  --voice-no-key              允许无 API Key 调用本地语音前厅模型
-  --voice-from-pi             复用本机 Pi 配置作为语音前厅模型
-  --voice-from-agent <名称>   复用指定本机 Agent 配置作为语音前厅模型
+  --voice-api-base <URL>      语音助手外部 API Base URL
+  --voice-model <模型>        语音助手模型名
+  --voice-api-key-file <路径> 语音助手 API Key 文件路径
+  --voice-config <路径>       语音助手配置文件路径
+  --voice-no-key              允许无 API Key 调用本地语音助手模型
+  --voice-from-pi             复用本机 Pi 配置作为语音助手模型
+  --voice-from-agent <名称>   复用指定本机 Agent 配置作为语音助手模型
   --voice-pi-provider <名称>  指定 Pi Provider 名称
   -h, --help                  显示本帮助信息
 `)
@@ -2350,7 +2350,7 @@ const webIndexHTML = `<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>wt-mirror 终端</title>
+<title>iFlyTerm 终端</title>
 <link rel="icon" href="/favicon.ico" type="image/svg+xml">
 <link rel="stylesheet" href="/assets/xterm/xterm.css">
 <style>
@@ -4773,7 +4773,7 @@ function updateFitModeButton() {
     btnFitMode.textContent = '自适应';
     btnFitMode.disabled = true;
     btnFitMode.classList.remove('active');
-    btnFitMode.title = '无头后台会话，自动适配当前屏幕尺寸';
+    btnFitMode.title = '后台托管会话，自动适配当前屏幕尺寸';
     return;
   }
   const locked = isHostWidthLocked(p);
@@ -5239,7 +5239,7 @@ function handleSessionGone(gonePid, latestList) {
       switchTab(nextPid);
       return;
     }
-    document.title = 'wt-mirror 终端';
+    document.title = 'iFlyTerm 终端';
     setStatus('无活跃标签', '');
     setBottomFabVisible(false);
   }
@@ -5327,7 +5327,7 @@ async function refreshSessions(autoConnect = false, selectPid = null) {
     if ((autoConnect || !currentPid) && sessions.length > 0) {
       switchTab(String(sessions[0].pid));
     } else if (sessions.length === 0) {
-      document.title = 'wt-mirror 终端';
+      document.title = 'iFlyTerm 终端';
       setStatus('无活跃标签', '');
       setBottomFabVisible(false);
     }

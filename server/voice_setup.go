@@ -702,7 +702,7 @@ func runVoiceSetupCLIWithIO(
 			return readLine(prompt)
 		}
 
-		fmt.Fprintln(out, "=== iFlyTerm 语音前厅自定义 API 配置引导 ===")
+		fmt.Fprintln(out, "=== iFlyTerm 语音助手自定义 API 配置引导 ===")
 		fmt.Fprintln(out, "支持任意 OpenAI 兼容接口（DeepSeek / OpenAI / 硅基流动 / 百炼等）、Anthropic 或本机 Ollama。")
 
 		fmtChoice, err := readLine("1) 协议格式 [1=OpenAI 兼容 (默认), 2=Anthropic]: ")
@@ -846,7 +846,7 @@ func runVoiceSetupCLIWithIO(
 	if fc.NoKey {
 		keyDesc = "本机免 Key"
 	}
-	fmt.Fprintf(out, "[voice] 自定义语音前厅已保存：target=%s model=%s format=%s (%s)\n", vcfg.APIBaseHost, vcfg.Model, vcfg.APIFormat, keyDesc)
+	fmt.Fprintf(out, "[voice] 自定义语音助手已保存：target=%s model=%s format=%s (%s)\n", vcfg.APIBaseHost, vcfg.Model, vcfg.APIFormat, keyDesc)
 	if syncRes.synced {
 		fmt.Fprintln(out, "[voice] 已热同步到运行中的 web 服务，无需重启即可生效。")
 	} else if syncRes.running {

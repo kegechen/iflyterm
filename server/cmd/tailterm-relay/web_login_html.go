@@ -916,11 +916,11 @@ const webLoginPageHTML = `<!doctype html>
         body: JSON.stringify({ lid })
       });
       if (!resp.ok) {
-        setStatus('登录换票失败，请刷新二维码重试', 'err');
+        setStatus('登录确认失败，请刷新二维码重试', 'err');
         $('confirmCode').className = 'code-digits';
         $('confirmCode').textContent = '--';
         clearRefreshCooldown();
-        setOverlay({ tone: 'red', icon: ICON_ERR, msg: '登录换票失败', btnText: '刷新二维码' });
+        setOverlay({ tone: 'red', icon: ICON_ERR, msg: '登录确认失败', btnText: '刷新二维码' });
         return;
       }
       window.location.replace('/');
@@ -979,7 +979,14 @@ const webLoginPageHTML = `<!doctype html>
       if (!resp.ok || !data.ok) {
         clearRefreshCooldown();
         $('qrFrame').className = 'qr-frame is-dim';
-        setStatus('无法初始化登录（' + (data.code || resp.status) + '）', 'err');
+        const initErrMap = {
+          busy: '服务繁忙，请稍后重试',
+          rate_limited: '请求过于频繁，请稍后重试',
+          invalid_origin: '页面来源校验未通过，请刷新页面重试',
+          invalid_request: '请求参数异常，请刷新重试'
+        };
+        const initReason = (data && data.code && initErrMap[data.code]) || '服务暂时不可用，请稍后重试';
+        setStatus('无法初始化登录：' + initReason, 'err');
         setOverlay({ tone: 'red', icon: ICON_ERR, msg: '初始化失败', btnText: '重试' });
         return;
       }

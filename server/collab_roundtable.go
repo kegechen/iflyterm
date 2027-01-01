@@ -666,31 +666,31 @@ func (m *roundtableManager) fanOutRoundLocked(ctx context.Context, rt *CollabRou
 func (m *roundtableManager) Create(ctx context.Context, req createRoundtableRequest) (*CollabRoundtable, int, string, string) {
 	topic := strings.TrimSpace(req.Topic)
 	if topic == "" {
-		return nil, http.StatusBadRequest, "empty_topic", "圆桌议题 topic 不能为空"
+		return nil, http.StatusBadRequest, "empty_topic", "圆桌议题不能为空"
 	}
 	if len(topic) > 4096 {
-		return nil, http.StatusBadRequest, "topic_too_long", "圆桌议题长度超过 4KB 限制"
+		return nil, http.StatusBadRequest, "topic_too_long", "圆桌议题长度超出 4 KB 限制"
 	}
 	mode := strings.ToLower(strings.TrimSpace(req.Mode))
 	if mode == "" {
 		mode = roundtableModeReview
 	}
 	if mode != roundtableModeReview && mode != roundtableModeBrainstorm {
-		return nil, http.StatusBadRequest, "invalid_mode", "mode 仅支持 review 或 brainstorm"
+		return nil, http.StatusBadRequest, "invalid_mode", "不支持的圆桌讨论模式"
 	}
 	maxRounds := req.MaxRounds
 	if maxRounds == 0 {
 		maxRounds = roundtableDefaultMaxRounds
 	}
 	if maxRounds < 1 || maxRounds > roundtableHardMaxRounds {
-		return nil, http.StatusBadRequest, "invalid_max_rounds", fmt.Sprintf("max_rounds 须在 1~%d 之间", roundtableHardMaxRounds)
+		return nil, http.StatusBadRequest, "invalid_max_rounds", fmt.Sprintf("讨论轮数须在 1~%d 之间", roundtableHardMaxRounds)
 	}
 	timeoutSec := req.RoundTimeoutSec
 	if timeoutSec == 0 {
 		timeoutSec = roundtableDefaultTimeoutSec
 	}
 	if timeoutSec < roundtableMinTimeoutSec || timeoutSec > roundtableMaxTimeoutSec {
-		return nil, http.StatusBadRequest, "invalid_round_timeout", fmt.Sprintf("round_timeout_sec 须在 %d~%d 秒之间", roundtableMinTimeoutSec, roundtableMaxTimeoutSec)
+		return nil, http.StatusBadRequest, "invalid_round_timeout", fmt.Sprintf("单轮超时时间须在 %d~%d 秒之间", roundtableMinTimeoutSec, roundtableMaxTimeoutSec)
 	}
 
 	seats, errCode, errMsg := m.resolveSeats(req.Selectors)
@@ -1420,7 +1420,7 @@ func buildRuleFallbackSummaryCard(rt *CollabRoundtable) *RoundtableSummaryCard {
 	if repliedCount > 0 {
 		card.Consensus = append(card.Consensus, fmt.Sprintf("已完成 %d/%d 个席位的观点采集（共 %d 轮）", repliedCount, len(rt.Seats), rt.CurrentRound))
 		card.Divergences = append(card.Divergences, RoundtableDivergence{
-			Point:     "各席位核心观点摘要（规则兜底提取）",
+			Point:     "各席位核心观点摘要（自动规则提取）",
 			Positions: positions,
 		})
 	} else {
@@ -1430,7 +1430,7 @@ func buildRuleFallbackSummaryCard(rt *CollabRoundtable) *RoundtableSummaryCard {
 		card.DecisionsNeeded = append(card.DecisionsNeeded, fmt.Sprintf("%d 个席位本轮超时，请决定是否补充追问或直接采纳已有意见", timedOutCount))
 	}
 	if len(card.DecisionsNeeded) == 0 {
-		card.DecisionsNeeded = append(card.DecisionsNeeded, "请机主结合以上各席位要点确认最终落地方向")
+		card.DecisionsNeeded = append(card.DecisionsNeeded, "请结合以上观点确认最终方案")
 	}
 	card.RecommendedNextAction = "核对各席位观点后进入具体实现或关闭圆桌"
 	return card
@@ -1533,8 +1533,8 @@ func (m *roundtableManager) Converge(ctx context.Context, id string) (*CollabRou
 	rt.SummaryCard = card
 	rt.Status = roundtableStatusDone
 	rt.UpdatedAtMs = nowMs
-	summaryText := fmt.Sprintf("【圆桌收敛结论 (%s)】共识 %d 项，分歧 %d 项，建议下一步：%s",
-		card.GeneratedBy, len(card.Consensus), len(card.Divergences), card.RecommendedNextAction)
+	summaryText := fmt.Sprintf("【圆桌收敛结论】共识 %d 项，分歧 %d 项，建议下一步：%s",
+		len(card.Consensus), len(card.Divergences), card.RecommendedNextAction)
 	rt.Messages = append(rt.Messages, RoundtableMessage{
 		MsgID:       fmt.Sprintf("m_%03d", len(rt.Messages)+1),
 		Round:       rt.CurrentRound,
@@ -1675,7 +1675,7 @@ func registerCollabRoundtableRoutes(
 					writeRTJSON(w, http.StatusForbidden, map[string]any{
 						"ok":    false,
 						"code":  "forbidden_in_temp_web",
-						"error": "公网临时网页会话禁止 3 席及以上大扇出、多轮或自动推进圆桌（最多允许 2 席单轮）",
+						"error": "公网临时网页会话不支持 3 席及以上并发派发、多轮或自动推进圆桌（最多支持 2 席单轮）",
 					})
 					return
 				}
@@ -1742,7 +1742,7 @@ func registerCollabRoundtableRoutes(
 						writeRTJSON(w, http.StatusForbidden, map[string]any{
 							"ok":    false,
 							"code":  "forbidden_in_temp_web",
-							"error": "公网临时网页会话禁止推进 3 席及以上圆桌的大扇出",
+							"error": "公网临时网页会话不支持推进 3 席及以上圆桌的并发派发",
 						})
 						return
 					}
@@ -1778,7 +1778,7 @@ func registerCollabRoundtableRoutes(
 					writeRTJSON(w, http.StatusForbidden, map[string]any{
 						"ok":    false,
 						"code":  "forbidden_in_temp_web",
-						"error": "公网临时网页会话禁止群发 Ctrl+C 中断终端，请使用不带 send_ctrl_c 的软急停",
+						"error": "公网临时网页会话不支持群发 Ctrl+C 中断终端，请使用普通急停",
 					})
 					return
 				}

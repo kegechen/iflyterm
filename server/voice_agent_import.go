@@ -360,7 +360,7 @@ func readVoiceConfigFromAgent(source, preferredProvider, preferredModel string) 
 			}
 			errs = append(errs, fmt.Sprintf("%s: %v", cand, err))
 		}
-		return voiceFileConfig{}, fmt.Errorf("未从本机 Agent 配置找到可用的语音前厅源 (%s)", strings.Join(errs, "; "))
+		return voiceFileConfig{}, fmt.Errorf("未从本机 Agent 配置找到可用的语音助手模型源 (%s)", strings.Join(errs, "; "))
 	}
 	switch src {
 	case "pi":
