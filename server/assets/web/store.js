@@ -310,6 +310,24 @@ export function reconcileOptimisticPrompts(active, {
   return changed;
 }
 
+export function isElementRectVisibleInViewport(eRect, cRect, minRatio = 0.45) {
+  if (!eRect || !cRect) return false;
+  const eHeight = Number(eRect.height);
+  const cHeight = Number(cRect.height);
+  if (!Number.isFinite(eHeight) || !Number.isFinite(cHeight) || eHeight <= 0 || cHeight <= 0) {
+    return false;
+  }
+  const eTop = Number(eRect.top);
+  const eBottom = Number(eRect.bottom);
+  const cTop = Number(cRect.top);
+  const cBottom = Number(cRect.bottom);
+  if (!Number.isFinite(eTop) || !Number.isFinite(eBottom) || !Number.isFinite(cTop) || !Number.isFinite(cBottom)) {
+    return false;
+  }
+  const visibleH = Math.max(0, Math.min(eBottom, cBottom) - Math.max(eTop, cTop));
+  return visibleH >= Math.min(eHeight, cHeight) * minRatio;
+}
+
 export function setBoundedMap(map, key, val, limit = 200) {
   if (!map.has(key) && map.size >= limit) {
     const oldestKey = map.keys().next().value;
@@ -782,11 +800,16 @@ export function mergeChatFrame(active, frame) {
     if (frame.state_reason !== undefined) {
       active.stateReason = frame.state_reason || '';
     }
-    if (frame.review_kind !== undefined) {
-      active.reviewKind = String(frame.review_kind || '').trim();
-    }
-    if (frame.review_target_seq !== undefined) {
-      active.reviewTargetSeq = Math.max(0, Math.trunc(Number(frame.review_target_seq || 0)));
+    if (active.runState === 'needs_review') {
+      if (frame.review_kind !== undefined) {
+        active.reviewKind = String(frame.review_kind || '').trim();
+      }
+      if (frame.review_target_seq !== undefined) {
+        active.reviewTargetSeq = Math.max(0, Math.trunc(Number(frame.review_target_seq || 0)));
+      }
+    } else {
+      active.reviewKind = '';
+      active.reviewTargetSeq = 0;
     }
   }
   if (frame.main_run_state !== undefined && frame.main_run_state !== '') {

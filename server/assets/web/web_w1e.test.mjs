@@ -10,6 +10,7 @@ import {
   mergeChatFrame,
   saveChatSnapshotCache,
   getChatSnapshotCache,
+  isElementRectVisibleInViewport,
   setShowRoleFilterBarPref,
   normalizeUpdateChannel,
   applyHostUpdateChannelFields
@@ -1102,4 +1103,73 @@ test('REQ-3e11-571: WS disconnect isolation, focus-review button + chatTitleWrap
   assert.ok(cssSrc.includes('--review-banner-bg:') && cssSrc.includes('.chat-review-banner-inner'));
   assert.ok(cssSrc.includes('.is-review-pulse') && cssSrc.includes('@keyframes reviewTargetPulse'));
   assert.ok(cssSrc.includes('.review-banner-btn') && cssSrc.includes('min-height: 44px;'));
+});
+
+test('REQ-3e11-578: viewport overlap visibility handles tall messages, dedups header dismiss toggle, and guards non-needs_review partial frames', () => {
+  const viewport = { top: 0, bottom: 600, height: 600 };
+
+  // 1. Tall message taller than viewport with >= 45% viewport overlap (500 >= 270) -> visible in place
+  assert.equal(
+    isElementRectVisibleInViewport({ top: -400, bottom: 500, height: 900 }, viewport),
+    true
+  );
+  // Tall message showing only a thin corner (50 < 270) -> not visible
+  assert.equal(
+    isElementRectVisibleInViewport({ top: 550, bottom: 1400, height: 850 }, viewport),
+    false
+  );
+  // Exact boundary (270 >= 270 -> true; 269 < 270 -> false)
+  assert.equal(
+    isElementRectVisibleInViewport({ top: -530, bottom: 270, height: 800 }, viewport),
+    true
+  );
+  assert.equal(
+    isElementRectVisibleInViewport({ top: -531, bottom: 269, height: 800 }, viewport),
+    false
+  );
+  // Zero / invalid height -> false
+  assert.equal(isElementRectVisibleInViewport({ top: 100, bottom: 100, height: 0 }, viewport), false);
+  assert.equal(isElementRectVisibleInViewport({ top: 100, bottom: 200, height: 100 }, { top: 0, bottom: 0, height: 0 }), false);
+  assert.equal(isElementRectVisibleInViewport(null, viewport), false);
+  // Normal short message fully inside viewport -> true
+  assert.equal(
+    isElementRectVisibleInViewport({ top: 120, bottom: 200, height: 80 }, viewport),
+    true
+  );
+
+  // 2. app.js delegates viewport check to isElementRectVisibleInViewport and removes duplicate renderChatHeader dismiss toggle
+  const appSrc = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  assert.ok(appSrc.includes('return isElementRectVisibleInViewport('));
+  const toggleMatches = appSrc.match(/btnChatDismissState\.classList\.toggle\('hidden', !canDismissActive \|\| bannerHasDismiss\);/g) || [];
+  assert.equal(toggleMatches.length, 1, 'dismiss button dedup toggle must exist only once inside renderReviewBanner');
+
+  // 3. store.js mergeChatFrame guards reviewKind/reviewTargetSeq when frame omits run_state under non-needs_review state
+  const store = createInitialStore();
+  const a = store.active;
+  a.conversationId = 'conv-p2-guard';
+  a.runState = 'idle';
+  a.reviewKind = 'decision_text';
+  a.reviewTargetSeq = 42;
+  mergeChatFrame(a, {
+    type: 'tail',
+    conversation_id: 'conv-p2-guard',
+    review_kind: 'plan_review',
+    review_target_seq: 99,
+    items: []
+  });
+  assert.equal(a.runState, 'idle');
+  assert.equal(a.reviewKind, '');
+  assert.equal(a.reviewTargetSeq, 0);
+
+  // Under active needs_review, partial frame without run_state may still update review metadata
+  a.runState = 'needs_review';
+  mergeChatFrame(a, {
+    type: 'tail',
+    conversation_id: 'conv-p2-guard',
+    review_kind: 'plan_review',
+    review_target_seq: 99,
+    items: []
+  });
+  assert.equal(a.reviewKind, 'plan_review');
+  assert.equal(a.reviewTargetSeq, 99);
 });

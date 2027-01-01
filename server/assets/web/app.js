@@ -166,6 +166,7 @@ import {
   reconcileOptimisticPrompts,
   OPTIMISTIC_RECONCILE_DELAY_MS,
   OPTIMISTIC_RUNNING_GRACE_MS,
+  isElementRectVisibleInViewport,
   setBoundedMap,
   saveChatSnapshotCache,
   getChatSnapshotCache,
@@ -2654,7 +2655,6 @@ function renderChatHeader() {
     ? (Array.isArray(a.activeTimers) ? a.activeTimers : [])
     : (tab && Array.isArray(tab.active_timers) ? tab.active_timers : []);
 
-  let canDismissActive = false;
   let statePillHtml = '';
   const metaTextParts = [];
   const metaTitleParts = [];
@@ -2671,7 +2671,6 @@ function renderChatHeader() {
     const suppressTaskReason = activeTasks.length > 0 && /后台任务/.test(reason);
     const effReason = (suppressTimerReason || suppressTaskReason) ? '' : reason;
     const stateText = effReason ? (badge.label + ' · ' + effReason) : badge.label;
-    canDismissActive = a.runState === 'needs_review' && !a.pendingAuthPrompt && !isHardBlockStateReason(reason);
     const pillTitle = reason ? (badge.label + ' · ' + reason) : badge.label;
     if (a.runState === 'needs_review') {
       statePillHtml = '<button type="button" class="status-badge header-state-pill needs_review is-clickable" data-act="focus-review" title="' + escapeHtml(pillTitle + ' · 点击定位待处理项') + '">'
@@ -2721,11 +2720,7 @@ function renderChatHeader() {
       chatCtxBadgeEl.textContent = '';
     }
   }
-  const reviewBannerModel = renderReviewBanner();
-  if (btnChatDismissState) {
-    const bannerHasDismiss = Boolean(reviewBannerModel && reviewBannerModel.showDismiss);
-    btnChatDismissState.classList.toggle('hidden', !canDismissActive || bannerHasDismiss);
-  }
+  renderReviewBanner();
 
   if (chatSubtitleEl) {
     chatSubtitleEl.className = 'chat-subtitle'
@@ -4128,23 +4123,28 @@ function computeActiveReviewBannerState() {
 }
 
 function renderReviewBanner() {
-  if (!chatReviewBanner) return null;
   const { canDismissActive, model } = computeActiveReviewBannerState();
-  const html = renderChatReviewBannerHtml(model);
-  if (!html) {
-    chatReviewBanner.classList.add('hidden');
-    chatReviewBanner.innerHTML = '';
-    chatReviewBanner.dataset.reviewKind = '';
-  } else {
-    chatReviewBanner.classList.remove('hidden');
-    chatReviewBanner.dataset.reviewKind = model.kind || '';
-    if (chatReviewBanner.innerHTML !== html) {
-      chatReviewBanner.innerHTML = html;
+  if (chatReviewBanner) {
+    const html = renderChatReviewBannerHtml(model);
+    if (!html) {
+      chatReviewBanner.classList.add('hidden');
+      chatReviewBanner.innerHTML = '';
+      chatReviewBanner.dataset.reviewKind = '';
+    } else {
+      chatReviewBanner.classList.remove('hidden');
+      chatReviewBanner.dataset.reviewKind = model.kind || '';
+      if (chatReviewBanner.innerHTML !== html) {
+        chatReviewBanner.innerHTML = html;
+      }
     }
   }
   if (btnChatDismissState) {
     const bannerHasDismiss = Boolean(model && model.showDismiss);
-    btnChatDismissState.classList.toggle('hidden', !canDismissActive || bannerHasDismiss);
+    if (chatReviewBanner) {
+      btnChatDismissState.classList.toggle('hidden', !canDismissActive || bannerHasDismiss);
+    } else {
+      btnChatDismissState.classList.toggle('hidden', !canDismissActive);
+    }
   }
   return model;
 }
@@ -4161,10 +4161,10 @@ function pulseReviewElement(el) {
 
 function isMessageElementVisibleInViewport(el) {
   if (!el || !chatMessages) return false;
-  const cRect = chatMessages.getBoundingClientRect();
-  const eRect = el.getBoundingClientRect();
-  if (cRect.height <= 0 || eRect.height <= 0) return false;
-  return eRect.top >= cRect.top - 4 && eRect.bottom <= cRect.bottom + 4;
+  return isElementRectVisibleInViewport(
+    el.getBoundingClientRect(),
+    chatMessages.getBoundingClientRect()
+  );
 }
 
 function locateReviewMessageSeq(targetSeq, userInitiated, bannerInnerEl) {
