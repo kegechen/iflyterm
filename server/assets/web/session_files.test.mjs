@@ -22,6 +22,7 @@ import {
   getSourceKindBadge,
   mergeSessionFilesPage,
   normalizeSessionFilesCounts,
+  isSessionFilesUnsupportedError,
   computeAroundSeqBannerState,
   renderSessionFilesTabsHtml,
   renderSessionFilesGridHtml,
@@ -396,4 +397,82 @@ test('Session Files hygiene: 4 monochrome 24x24 SVGs, zero bare color emojis, an
   const webGo = fs.readFileSync(webGoPath, 'utf8');
   assert.ok(webGo.includes('assets/web/session_files.js'), 'server/web.go //go:embed must include session_files.js');
   assert.ok(webGo.includes('"session_files.js":'), 'server/web.go webChatAssetTypes must allowlist session_files.js');
+});
+
+test('P1-5: SessionFilesController distinguishes legacy 404/501 unsupported from structured business 404 and preserves items on pagination 404', async () => {
+  assert.equal(isSessionFilesUnsupportedError({ status: 501, message: 'Not Implemented' }), true);
+  assert.equal(isSessionFilesUnsupportedError({ status: 404, message: '404 page not found' }), true);
+  assert.equal(isSessionFilesUnsupportedError({ status: 404, message: '读取对话日志失败', data: { error: '读取对话日志失败' } }), false);
+  assert.equal(isSessionFilesUnsupportedError({ status: 404, message: 'conversation not found', data: { code: 'not_found' } }), false);
+  assert.equal(isSessionFilesUnsupportedError({ status: 500, message: 'internal error' }), false);
+
+  const origFetch = globalThis.fetch;
+  try {
+    // Case 1: Structured business 404 on initial load -> retryable error, NOT unsupported
+    globalThis.fetch = async () => ({
+      ok: false,
+      status: 404,
+      text: async () => JSON.stringify({ error: '读取对话日志失败' })
+    });
+    const ctrlBiz = new SessionFilesController({ mountEl: null, getSessionGen: () => 1 });
+    ctrlBiz.active = true;
+    ctrlBiz.getTarget = () => ({ conversationId: 'conv-biz-404', boundPid: 10 });
+    await ctrlBiz._loadPage({ reset: true, showSkeleton: true });
+    assert.equal(ctrlBiz.unsupported, false, 'business JSON 404 must not mark server unsupported');
+    assert.equal(ctrlBiz.error, '读取对话日志失败');
+
+    // Case 2: Go default 404 page not found on initial load -> marks unsupported=true
+    globalThis.fetch = async () => ({
+      ok: false,
+      status: 404,
+      text: async () => '404 page not found\n'
+    });
+    const ctrlOld = new SessionFilesController({ mountEl: null, getSessionGen: () => 1 });
+    ctrlOld.active = true;
+    ctrlOld.getTarget = () => ({ conversationId: 'conv-old', boundPid: 11 });
+    await ctrlOld._loadPage({ reset: true, showSkeleton: true });
+    assert.equal(ctrlOld.unsupported, true, 'Go default 404 page not found on reset must set unsupported');
+    assert.equal(ctrlOld.error, '');
+
+    // Case 3: 404 on pagination (reset=false) -> must NEVER set unsupported or wipe page-1 items
+    let calls = 0;
+    const toasts = [];
+    globalThis.fetch = async () => {
+      calls++;
+      if (calls === 1) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            ok: true,
+            counts: { all: 2, image: 0, doc: 2, code: 0, other: 0 },
+            total: 2,
+            has_more: true,
+            items: [{ id: 'sf_p1', name: 'page1.md', category: 'doc', latest_seq: 10 }]
+          })
+        };
+      }
+      return {
+        ok: false,
+        status: 404,
+        text: async () => '404 page not found\n'
+      };
+    };
+    const ctrlPage = new SessionFilesController({
+      mountEl: null,
+      getSessionGen: () => 1,
+      onToast: m => toasts.push(m)
+    });
+    ctrlPage.active = true;
+    ctrlPage.getTarget = () => ({ conversationId: 'conv-page', boundPid: 12 });
+    await ctrlPage._loadPage({ reset: true, showSkeleton: true });
+    assert.deepEqual(ctrlPage.items.map(i => i.id), ['sf_p1']);
+
+    await ctrlPage._loadPage({ reset: false, showSkeleton: false });
+    assert.equal(ctrlPage.unsupported, false, 'pagination 404 must not flip unsupported=true');
+    assert.deepEqual(ctrlPage.items.map(i => i.id), ['sf_p1'], 'pagination 404 must preserve page-1 items');
+    assert.equal(toasts.length, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

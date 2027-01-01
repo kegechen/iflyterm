@@ -3814,7 +3814,7 @@ async function returnToLatestWindow(triggerBtn = null, { reconnectWs = true } = 
     }
     followBottom = true;
     renderAroundSeqBanner();
-    renderMessages({ forceBottom: true });
+    renderMessages();
     if (reconnectWs) {
       chatSocket.connect({
         conversationId: store.active.conversationId,
@@ -3823,13 +3823,24 @@ async function returnToLatestWindow(triggerBtn = null, { reconnectWs = true } = 
       });
     }
   } catch (err) {
-    if (reqOpenSeq === openSessionSeq) {
+    if (reqOpenSeq === openSessionSeq && reqJumpId === jumpMessageReqGen) {
       if (!reconnectWs) {
-        // When auto-exiting history window for sending a new message, never leave around_seq locked.
+        // When auto-exiting history window for sending a new message, clear stale deep-history items
+        // and reconnect WS so live tail snapshot repopulates without gaps or deep-history leftovers.
         store.active.windowMode = 'tail';
         store.active.anchorSeq = 0;
         store.active.hasMoreNewer = false;
+        store.active.items = [];
+        store.active.loadedOlder = false;
+        store.active.hasMore = false;
+        followBottom = true;
         renderAroundSeqBanner();
+        renderMessages();
+        chatSocket.connect({
+          conversationId: store.active.conversationId,
+          pid: store.active.rootConversationId ? 0 : store.active.boundPid,
+          limit: 25
+        });
       } else {
         showToast('返回最新消息失败：' + (err && err.message ? err.message : '请求失败'));
       }
@@ -4220,6 +4231,7 @@ function handlePromptSendFailure(localId, errMsg = '发送失败') {
   const hitIdx = localId ? store.active.optimistic.findIndex(x => x.localId === localId) : -1;
   if (hitIdx >= 0) {
     const failedOpt = store.active.optimistic[hitIdx];
+    if (failedOpt.status !== 'sending') return;
     if (!composerInput.value.trim() && failedOpt.text) {
       store.active.optimistic.splice(hitIdx, 1);
       refillComposerFromSerializedMessage(failedOpt.text);
@@ -4797,6 +4809,8 @@ async function loadOlderMessages() {
   if (!a.hasMore || a.loadingMore || a.items.length === 0) return;
   a.loadingMore = true;
   const gen = activeSocketGen;
+  const reqOpenSeq = openSessionSeq;
+  const reqJumpId = jumpMessageReqGen;
   renderMessages({ preserveScroll: true });
   try {
     const oldestSeq = a.items[0].seq;
@@ -4806,16 +4820,20 @@ async function loadOlderMessages() {
       beforeSeq: oldestSeq,
       limit: 30
     });
-    if (gen !== activeSocketGen) return;
+    if (gen !== activeSocketGen || reqOpenSeq !== openSessionSeq || reqJumpId !== jumpMessageReqGen) return;
     if (page) {
       mergeChatFrame(a, { ...page, type: 'page' });
     }
   } catch (e) {
-    showToast('加载更早消息失败：' + e.message);
+    if (reqOpenSeq === openSessionSeq && reqJumpId === jumpMessageReqGen) {
+      showToast('加载更早消息失败：' + e.message);
+    }
   } finally {
-    if (gen === activeSocketGen) {
+    if (reqOpenSeq === openSessionSeq) {
       a.loadingMore = false;
-      renderMessages({ preserveScroll: true });
+      if (gen === activeSocketGen && reqJumpId === jumpMessageReqGen) {
+        renderMessages({ preserveScroll: true });
+      }
     }
   }
 }
@@ -5542,6 +5560,7 @@ async function sendPromptViaHttpFallback(opt, gen, pid, conversationId, finalTex
       renderMessages({ preserveScroll: !followBottom });
       return;
     }
+    if (still.status !== 'sending') return;
     if (resp && resp.dropped) {
       handlePromptSendFailure(opt.localId, resp.drop_reason || '终端未能投递');
       return;
@@ -5568,9 +5587,9 @@ async function sendPromptViaHttpFallback(opt, gen, pid, conversationId, finalTex
 async function sendPromptNow(finalText, mode = '') {
   const a = store.active;
   const reqOpenSeq = openSessionSeq;
-  if (a.windowMode === 'around_seq' && a.hasMoreNewer) {
+  if (isInAroundSeqHistory()) {
     await returnToLatestWindow(null, { reconnectWs: false });
-    if (reqOpenSeq !== openSessionSeq) return;
+    if (reqOpenSeq !== openSessionSeq || isInAroundSeqHistory()) return;
   }
   const gen = activeSocketGen;
   const pid = a.boundPid;

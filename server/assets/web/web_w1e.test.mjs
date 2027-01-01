@@ -300,7 +300,7 @@ test('REQ-3e11-536 Item 4: @ mention suggest prioritizes idle Agents and renders
         title: 'Web 前端开发',
         role: { id: 'engineer', name: '研发', badge: '研发', color: 'sky' },
         runState: 'idle',
-        desc: 'D:/src/iflyterm',
+        desc: '/workspace/demo-app',
         insert: '@小二 '
       },
       {
@@ -310,7 +310,7 @@ test('REQ-3e11-536 Item 4: @ mention suggest prioritizes idle Agents and renders
         title: 'Android 语音模块',
         role: null,
         runState: 'running',
-        desc: 'D:/src/iflyterm',
+        desc: '/workspace/demo-app',
         insert: '@#7001 '
       },
       {
@@ -411,4 +411,37 @@ test('REQ-3e11-544: WS->HTTP fallback timeout is 10000ms and both WS & HTTP path
   assert.ok(appSrc.includes('const WS_SEND_FALLBACK_TIMEOUT_MS = 10000;'), 'WS->HTTP fallback timeout must be 10000ms');
   assert.ok(appSrc.includes('chatSocket.sendPrompt({ clientMsgId: opt.localId'), 'WS sendPrompt must pass opt.localId');
   assert.ok(appSrc.includes('clientMsgId: opt.localId'), 'HTTP sendChat fallback must pass opt.localId');
+});
+
+test('REQ-3e11-549: P1-3 optimistic send_ack/fallback race guards, P1-4 around_seq race guards, P2 dead arg cleanup, and public path hygiene', () => {
+  const appSrc = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+
+  // P1-3: late failure or fallback response must not clobber already-sent optimistic prompt
+  const failFnIdx = appSrc.indexOf('function handlePromptSendFailure');
+  const failFnSlice = appSrc.slice(failFnIdx, failFnIdx + 700);
+  assert.ok(failFnSlice.includes("if (failedOpt.status !== 'sending') return;"), 'handlePromptSendFailure must guard status !== sending');
+
+  const fbFnIdx = appSrc.indexOf('async function sendPromptViaHttpFallback');
+  const fbFnSlice = appSrc.slice(fbFnIdx, fbFnIdx + 900);
+  assert.ok(fbFnSlice.includes("if (still.status !== 'sending') return;"), 'sendPromptViaHttpFallback must guard status !== sending');
+
+  // P1-4 + P2: around_seq race guards & dead forceBottom arg removal
+  const retIdx = appSrc.indexOf('async function returnToLatestWindow');
+  const retSlice = appSrc.slice(retIdx, retIdx + 2200);
+  assert.ok(!retSlice.includes('forceBottom: true'), 'dead forceBottom option must be removed');
+  assert.ok(retSlice.includes('store.active.items = []') && retSlice.includes('store.active.loadedOlder = false') && retSlice.includes('store.active.hasMore = false'), 'returnToLatestWindow(!reconnectWs) catch must clear stale deep-history items');
+  assert.ok(retSlice.indexOf('chatSocket.connect(') !== retSlice.lastIndexOf('chatSocket.connect('), 'returnToLatestWindow(!reconnectWs) catch must reconnect WS');
+
+  const olderIdx = appSrc.indexOf('async function loadOlderMessages');
+  const olderSlice = appSrc.slice(olderIdx, olderIdx + 1200);
+  assert.ok(olderSlice.includes('const reqOpenSeq = openSessionSeq;') && olderSlice.includes('const reqJumpId = jumpMessageReqGen;'), 'loadOlderMessages must capture openSessionSeq and jumpMessageReqGen');
+  assert.ok(olderSlice.includes('reqOpenSeq !== openSessionSeq || reqJumpId !== jumpMessageReqGen'), 'loadOlderMessages must reject stale page after jump/session switch');
+
+  const sendIdx = appSrc.indexOf('async function sendPromptNow');
+  const sendSlice = appSrc.slice(sendIdx, sendIdx + 450);
+  assert.ok(sendSlice.includes('reqOpenSeq !== openSessionSeq || isInAroundSeqHistory()'), 'sendPromptNow must re-check !isInAroundSeqHistory() after returnToLatestWindow');
+
+  // Public repo hygiene: no local developer paths in this test file
+  const selfSrc = fs.readFileSync(path.join(__dirname, 'web_w1e.test.mjs'), 'utf8');
+  assert.ok(!/D:\/src\//i.test(selfSrc), 'web_w1e.test.mjs must not contain local developer workspace paths');
 });

@@ -295,6 +295,18 @@ export function normalizeSessionFilesCounts(raw) {
 /**
  * Computes visibility & copy for the bottom floating "viewing history · back to latest" banner.
  */
+export function isSessionFilesUnsupportedError(err) {
+  if (!err) return false;
+  const status = Number(err.status || 0);
+  if (status === 501) return true;
+  if (status !== 404) return false;
+  const data = err.data;
+  if (data && typeof data === 'object' && (data.error || data.message || data.code)) {
+    return false;
+  }
+  return /404\s+page\s+not\s+found/i.test(String(err.message || ''));
+}
+
 export function computeAroundSeqBannerState(active) {
   if (!active || active.windowMode !== 'around_seq' || !active.hasMoreNewer) {
     return { visible: false, anchorSeq: 0, text: '' };
@@ -966,13 +978,14 @@ export class SessionFilesController {
       if (err && err.name === 'AbortError') return;
       if (myGen !== this.reqGen || !this.active) return;
       if (this.getSessionGen && this.getSessionGen() !== mySessGen) return;
-      if (err && Number(err.status) === 404) {
+      if (reset && isSessionFilesUnsupportedError(err)) {
         this.unsupported = true;
         this.error = '';
-        if (reset) this.items = [];
+        this.items = [];
       } else {
         const msg = (err && err.message) || '请求失败，请稍后重试';
         if (reset) {
+          this.unsupported = false;
           this.error = msg;
           this.items = [];
         } else if (this.onToast) {
