@@ -156,6 +156,11 @@ class VoiceSessionService : Service() {
         val bluetoothA2dpMode: Boolean = false,
         val freeThinkingMode: Boolean = true,
         val pttHolding: Boolean = false,
+        val bargeInEnabled: Boolean = true,
+        val bargeInSensitivity: VoiceBargeInConfig.BargeInSensitivity = VoiceBargeInConfig.BargeInSensitivity.DEFAULT,
+        val voiceprintActive: Boolean = false,
+        val lastNoiseOrSpeakerRejectedAtMs: Long = 0L,
+        val lastGrayZoneHintAtMs: Long = 0L,
         val sseReconnecting: Boolean = false,
         val offlineFallbackActive: Boolean = false,
         val draftUndoAvailable: Boolean = false,
@@ -416,6 +421,314 @@ class VoiceSessionService : Service() {
     private var autoBargeInEnabled: Boolean = true
     @Volatile
     private var bargeInSensitivity: String = VoiceModelPluginStore.BARGE_IN_SENS_BALANCED
+    @Volatile
+    private var voiceprintEnabledFlag: Boolean = true
+    @Volatile
+    private var drivingBlindModeFlag: Boolean = false
+    @Volatile
+    private var voiceprintCircuitBroken: Boolean = false
+    @Volatile
+    private var svEngine: SpeakerVerifyEngine? = null
+    @Volatile
+    private var ownerVoiceprintProfile: VoiceprintMatcher.OwnerVoiceprintProfile? = null
+    private val bargeInGate = BargeInGate()
+    private val svRingBuffer = SpscFloatRingBuffer(32_000)
+    private val speakingTurnGen = AtomicLong(0L)
+    private val svWakeLock = Object()
+    private val svPending = AtomicBoolean(false)
+    @Volatile
+    private var svWorkerRunning: Boolean = false
+    private var svWorkerThread: Thread? = null
+    private var svReloadJob: Job? = null
+    private val svPendingRequest = AtomicReference<SvVerifyRequest?>(null)
+    private val svLastTriggerAtMs = AtomicLong(0L)
+
+    private data class SvVerifyRequest(
+        val turnGen: Long,
+        val effectiveSnrDb: Float,
+        val profile: VoiceBargeInConfig.BargeInProfile,
+        val sensitivity: VoiceBargeInConfig.BargeInSensitivity
+    )
+
+    private val svResetPending = AtomicBoolean(false)
+    private val svEngineLock = Any()
+    private val svLifecycleLock = Any()
+
+    private fun isVoiceprintGuardActiveNow(): Boolean {
+        return autoBargeInEnabled &&
+            voiceprintEnabledFlag &&
+            !voiceprintCircuitBroken &&
+            svEngine != null &&
+            ownerVoiceprintProfile != null
+    }
+
+    private fun syncBargeInGuardUiState() {
+        val en = autoBargeInEnabled
+        val sens = VoiceBargeInConfig.BargeInSensitivity.fromPref(bargeInSensitivity)
+        val vpActive = isVoiceprintGuardActiveNow()
+        updateState {
+            it.copy(
+                bargeInEnabled = en,
+                bargeInSensitivity = sens,
+                voiceprintActive = vpActive
+            )
+        }
+    }
+
+    private fun resolveCurrentBargeInRoute(): VoiceBargeInConfig.BargeInAudioRoute {
+        val st = _state.value
+        return VoiceBargeInConfig.resolveAudioRoute(
+            outputRouteName = st.audioOutputRoute.name,
+            btA2dpDecoupled = st.bluetoothA2dpMode,
+            drivingMode = drivingBlindModeFlag,
+            hardwareAecActive = isHardwareAecActive(),
+            speakerOn = st.speakerOn,
+            bluetoothScoActive = st.bluetoothScoActive
+        )
+    }
+
+    private fun startSvWorkerIfNeeded() {
+        synchronized(svWakeLock) {
+            if (svWorkerRunning && svWorkerThread?.isAlive == true) return
+            svWorkerRunning = true
+            val th = Thread({
+                val scratchBuf = FloatArray(24_000) // up to 1.5s @ 16kHz, reused zero-alloc
+                var consecutiveTimeouts = 0
+                var lowSnrHits = 0
+                var lastLowSnrTurnGen = -1L
+                while (svWorkerRunning) {
+                    synchronized(svWakeLock) {
+                        while (svWorkerRunning && !svPending.getAndSet(false)) {
+                            try {
+                                svWakeLock.wait(1000L)
+                            } catch (_: InterruptedException) {
+                                break
+                            }
+                        }
+                    }
+                    if (!svWorkerRunning) break
+                    val req = svPendingRequest.getAndSet(null) ?: continue
+                    if (req.turnGen != speakingTurnGen.get() ||
+                        _state.value.phase != Phase.SPEAKING ||
+                        !autoBargeInEnabled ||
+                        !voiceprintEnabledFlag ||
+                        voiceprintCircuitBroken
+                    ) {
+                        continue
+                    }
+                    val engSv = svEngine ?: continue
+                    val ownerProf = ownerVoiceprintProfile ?: continue
+                    if (lastLowSnrTurnGen != req.turnGen) {
+                        lowSnrHits = 0
+                        lastLowSnrTurnGen = req.turnGen
+                    }
+                    val wantMs = if (req.effectiveSnrDb < 15.0f) 1200 else req.profile.voiceprintWindowMs
+                    val wantSamples = ((wantMs * VoiceBargeInConfig.SAMPLE_RATE_HZ) / 1000)
+                        .coerceIn(6_400, scratchBuf.size)
+                    val avail = svRingBuffer.availableSamples()
+                    val copyLen = if (avail >= wantSamples) wantSamples else avail
+                    if (copyLen < 6_400) continue
+                    val copied = svRingBuffer.copyLatestWindow(scratchBuf, copyLen)
+                    if (copied < 6_400) continue
+
+                    val startedNs = System.nanoTime()
+                    val emb = try {
+                        val windowSlice = if (copied == scratchBuf.size) scratchBuf else scratchBuf.copyOf(copied)
+                        try {
+                            engSv.extractEmbedding(windowSlice, VoiceBargeInConfig.SAMPLE_RATE_HZ)
+                        } finally {
+                            if (windowSlice !== scratchBuf) java.util.Arrays.fill(windowSlice, 0f)
+                        }
+                    } finally {
+                        java.util.Arrays.fill(scratchBuf, 0, copied, 0f)
+                    }
+                    val costMs = (System.nanoTime() - startedNs) / 1_000_000L
+                    if (emb == null || costMs > 180L) {
+                        consecutiveTimeouts++
+                        DiagLogStore.log(
+                            "Voice",
+                            "sv slow/fail cost=${costMs}ms embNull=${emb == null} streak=$consecutiveTimeouts"
+                        )
+                        if (consecutiveTimeouts >= 3) {
+                            voiceprintCircuitBroken = true
+                            DiagLogStore.log("Voice", "sv circuit breaker tripped -> fallback to hardened acoustic gate")
+                            syncBargeInGuardUiState()
+                            continue
+                        }
+                        if (emb == null) continue
+                    } else {
+                        consecutiveTimeouts = 0
+                    }
+
+                    // Discard stale inference if playback ended or switched turn during compute.
+                    if (req.turnGen != speakingTurnGen.get() || _state.value.phase != Phase.SPEAKING) {
+                        continue
+                    }
+
+                    val match = VoiceprintMatcher.evaluateMatch(
+                        probe = emb,
+                        profile = ownerProf,
+                        snrDb = req.effectiveSnrDb,
+                        sensitivity = req.sensitivity,
+                        consecutiveLowSnrHits = lowSnrHits
+                    )
+                    val nowMs = System.currentTimeMillis()
+                    when (match.outcome) {
+                        VoiceprintMatcher.MatchOutcome.MATCHED -> {
+                            lowSnrHits = 0
+                            // Atomically validate turnGen + apply cooldown inside bargeInLock before interrupting.
+                            val fired = performBargeIn(
+                                source = "auto_voiceprint",
+                                preRoll = emptyList(),
+                                eng = engine,
+                                expectedTurnGen = req.turnGen,
+                                onConfirmedInLock = {
+                                    bargeInGate.clearVoiceprintGrayZone()
+                                    bargeInGate.onAutoBargeInFired(nowMs, req.profile)
+                                }
+                            )
+                            if (fired) {
+                                DiagLogStore.log(
+                                    "Voice",
+                                    "sv matched score=${String.format(Locale.US, "%.2f", match.score)} thresh=${String.format(Locale.US, "%.2f", match.effectiveThreshold)} snr=${String.format(Locale.US, "%.1f", req.effectiveSnrDb)}dB cost=${costMs}ms"
+                                )
+                            }
+                        }
+                        VoiceprintMatcher.MatchOutcome.NEED_SECOND_PASS -> {
+                            lowSnrHits++
+                        }
+                        VoiceprintMatcher.MatchOutcome.REJECTED_GRAY_ZONE -> {
+                            lowSnrHits = 0
+                            val showAntiLockout = bargeInGate.recordVoiceprintGrayZoneRejection(nowMs)
+                            DiagLogStore.log(
+                                "Voice",
+                                "sv gray_zone score=${String.format(Locale.US, "%.2f", match.score)} thresh=${String.format(Locale.US, "%.2f", match.effectiveThreshold)} hint=$showAntiLockout"
+                            )
+                            updateState {
+                                it.copy(
+                                    lastNoiseOrSpeakerRejectedAtMs = nowMs,
+                                    lastGrayZoneHintAtMs = if (showAntiLockout) nowMs else it.lastGrayZoneHintAtMs
+                                )
+                            }
+                        }
+                        VoiceprintMatcher.MatchOutcome.REJECTED_OTHER_SPEAKER,
+                        VoiceprintMatcher.MatchOutcome.REJECTED_INVALID -> {
+                            lowSnrHits = 0
+                            bargeInGate.clearVoiceprintGrayZone()
+                            DiagLogStore.log(
+                                "Voice",
+                                "sv rejected outcome=${match.outcome} score=${String.format(Locale.US, "%.2f", match.score)} thresh=${String.format(Locale.US, "%.2f", match.effectiveThreshold)}"
+                            )
+                            updateState { it.copy(lastNoiseOrSpeakerRejectedAtMs = nowMs) }
+                        }
+                    }
+                }
+            }, "iflyterm-voice-sv")
+            th.isDaemon = true
+            th.start()
+            svWorkerThread = th
+        }
+    }
+
+    private fun stopSvWorkerAndReleaseEngine(clearRingBuffer: Boolean = false) {
+        synchronized(svLifecycleLock) {
+            val th: Thread?
+            synchronized(svWakeLock) {
+                svWorkerRunning = false
+                svPending.set(false)
+                svPendingRequest.set(null)
+                th = svWorkerThread
+                svWorkerThread = null
+                svWakeLock.notifyAll()
+            }
+            runCatching { th?.join(800L) }
+            // SPSC producer invariant: only clear ring buffer directly after audio thread has joined;
+            // otherwise schedule producer-side reset via svResetPending.
+            if (clearRingBuffer) {
+                svRingBuffer.clearAndZero()
+            } else {
+                svResetPending.set(true)
+            }
+            val old = synchronized(svEngineLock) {
+                val prev = svEngine
+                svEngine = null
+                ownerVoiceprintProfile = null
+                prev
+            }
+            runCatching { old?.release() }
+        }
+    }
+
+    private fun reloadSpeakerVerifierAsync() {
+        svReloadJob?.cancel()
+        svReloadJob = serviceScope.launch(Dispatchers.IO) {
+            val supported = VoicePluginProvider.isSupportedInBuild()
+            if (!supported || !voiceprintEnabledFlag || !autoBargeInEnabled) {
+                synchronized(svLifecycleLock) {
+                    if (!isActive || stopping.get()) return@launch
+                    if (!supported || !voiceprintEnabledFlag || !autoBargeInEnabled) {
+                        stopSvWorkerAndReleaseEngine(clearRingBuffer = false)
+                    }
+                }
+                syncBargeInGuardUiState()
+                return@launch
+            }
+            val modelFile = VoiceModelPluginStore.resolveSpeakerModelFile(this@VoiceSessionService, verifyDiskSha256 = true)
+            val profile = VoiceprintStore.load(this@VoiceSessionService)
+            if (modelFile == null || profile == null) {
+                synchronized(svLifecycleLock) {
+                    if (!isActive || stopping.get()) return@launch
+                    stopSvWorkerAndReleaseEngine(clearRingBuffer = false)
+                }
+                syncBargeInGuardUiState()
+                return@launch
+            }
+            val needCreate = synchronized(svEngineLock) { svEngine == null }
+            val created = if (needCreate) {
+                runCatching {
+                    VoicePluginProvider.createSpeakerVerifyEngine().apply {
+                        initialize(modelFile, numThreads = 2)
+                    }
+                }.onFailure { err ->
+                    DiagLogStore.log("Voice", "sv init skipped: ${err.javaClass.simpleName}:${err.message?.take(80)}")
+                }.getOrNull()
+            } else {
+                null
+            }
+            var discardCreated = false
+            synchronized(svLifecycleLock) {
+                val stillWanted = isActive &&
+                    !stopping.get() &&
+                    _state.value.running &&
+                    voiceprintEnabledFlag &&
+                    autoBargeInEnabled
+                if (!stillWanted) {
+                    discardCreated = (created != null)
+                } else {
+                    synchronized(svEngineLock) {
+                        if (created != null) {
+                            if (svEngine == null) {
+                                svEngine = created
+                            } else {
+                                discardCreated = true
+                            }
+                        }
+                        if (svEngine != null) {
+                            ownerVoiceprintProfile = profile
+                            voiceprintCircuitBroken = false
+                        }
+                    }
+                    if (svEngine != null) {
+                        startSvWorkerIfNeeded()
+                    }
+                }
+            }
+            if (discardCreated && created != null) {
+                runCatching { created.release() }
+            }
+            syncBargeInGuardUiState()
+        }
+    }
     @Volatile
     private var mutedSpeechReminderEnabled: Boolean = true
     @Volatile
@@ -709,6 +1022,8 @@ class VoiceSessionService : Service() {
         lastSyncedEngineMode = VoiceModelPluginStore.getEngineMode(this)
         autoBargeInEnabled = VoiceModelPluginStore.isAutoBargeInEnabled(this)
         bargeInSensitivity = VoiceModelPluginStore.getBargeInSensitivity(this)
+        voiceprintEnabledFlag = VoiceModelPluginStore.isVoiceprintEnabled(this)
+        drivingBlindModeFlag = VoiceModelPluginStore.isDrivingBlindMode(this)
         mutedSpeechReminderEnabled = VoiceModelPluginStore.isMutedSpeechReminderEnabled(this)
         navFilterMode = VoiceModelPluginStore.getNavFilterMode(this)
         perfTraceEnabled = VoiceModelPluginStore.isPerfTraceEnabled(this)
@@ -748,6 +1063,15 @@ class VoiceSessionService : Service() {
                 val engineMode = VoiceModelPluginStore.getEngineMode(this)
                 autoBargeInEnabled = VoiceModelPluginStore.isAutoBargeInEnabled(this)
                 bargeInSensitivity = VoiceModelPluginStore.getBargeInSensitivity(this)
+                voiceprintEnabledFlag = VoiceModelPluginStore.isVoiceprintEnabled(this)
+                drivingBlindModeFlag = VoiceModelPluginStore.isDrivingBlindMode(this)
+                VoiceprintStore.invalidateMemoryCache()
+                if (!autoBargeInEnabled) {
+                    bargeInGate.requestResetFromAnyThread()
+                    svResetPending.set(true)
+                }
+                reloadSpeakerVerifierAsync()
+                syncBargeInGuardUiState()
                 val newMutedReminderOn = VoiceModelPluginStore.isMutedSpeechReminderEnabled(this)
                 mutedSpeechReminderEnabled = newMutedReminderOn
                 if (!newMutedReminderOn) {
@@ -897,6 +1221,9 @@ class VoiceSessionService : Service() {
         lastSyncedEngineMode = VoiceModelPluginStore.getEngineMode(this)
         autoBargeInEnabled = VoiceModelPluginStore.isAutoBargeInEnabled(this)
         bargeInSensitivity = VoiceModelPluginStore.getBargeInSensitivity(this)
+        voiceprintEnabledFlag = VoiceModelPluginStore.isVoiceprintEnabled(this)
+        drivingBlindModeFlag = VoiceModelPluginStore.isDrivingBlindMode(this)
+        voiceprintCircuitBroken = false
         mutedSpeechReminderEnabled = VoiceModelPluginStore.isMutedSpeechReminderEnabled(this)
         navFilterMode = VoiceModelPluginStore.getNavFilterMode(this)
         perfTraceEnabled = VoiceModelPluginStore.isPerfTraceEnabled(this)
@@ -1043,6 +1370,8 @@ class VoiceSessionService : Service() {
                 }
                 engine = eng
                 setupMediaSession()
+                reloadSpeakerVerifierAsync()
+                syncBargeInGuardUiState()
                 sse404RebuildAttempts.set(0)
                 freeThinkingModeFlag = VoiceModelPluginStore.isFreeThinkingMode(this@VoiceSessionService)
                 btA2dpDecoupledFlag = VoiceModelPluginStore.isBluetoothA2dpDecoupled(this@VoiceSessionService)
@@ -1852,6 +2181,26 @@ class VoiceSessionService : Service() {
                 handlePttHoldEnd()
             }
         }
+        val curPhase = _state.value.phase
+        if (curPhase == Phase.SPEAKING || curPhase == Phase.THINKING) {
+            updateState {
+                it.copy(
+                    pttHolding = true,
+                    commitBufferProgress = 0f,
+                    statusHint = "正在长说（松手立即发送）…"
+                )
+            }
+            serviceScope.launch(Dispatchers.IO) {
+                performBargeIn(
+                    source = "manual_ptt",
+                    preRoll = emptyList(),
+                    eng = engine,
+                    resetHint = "正在长说（松手立即发送）…"
+                )
+            }
+            syncMediaSessionState()
+            return
+        }
         updateState {
             it.copy(
                 pttHolding = true,
@@ -2306,6 +2655,8 @@ class VoiceSessionService : Service() {
 
         desiredOutputRoute = effOut
         desiredInputRoute = effIn
+        bargeInGate.requestResetFromAnyThread()
+        svResetPending.set(true)
 
         var btRouted = false
         var appliedInputType = -1
@@ -2597,17 +2948,27 @@ class VoiceSessionService : Service() {
         source: String,
         preRoll: List<FloatArray>,
         eng: VoicePluginEngine?,
-        resetHint: String = "已打断，继续听你说..."
-    ) {
+        resetHint: String = "已打断，继续听你说...",
+        echoGuardMs: Long = 0L,
+        expectedTurnGen: Long? = null,
+        onConfirmedInLock: (() -> Long)? = null
+    ): Boolean {
         synchronized(bargeInLock) {
-            if (hangingUp.get() || stopping.get()) return
+            if (hangingUp.get() || stopping.get()) return false
             val prevPhase = _state.value.phase
-            if (prevPhase != Phase.SPEAKING && prevPhase != Phase.THINKING) return
+            if (prevPhase != Phase.SPEAKING && prevPhase != Phase.THINKING) return false
+            if (expectedTurnGen != null && expectedTurnGen != speakingTurnGen.get()) return false
+            val resolvedEchoGuardMs = onConfirmedInLock?.invoke() ?: echoGuardMs
+            speakingTurnGen.incrementAndGet()
+            val isManual = source == "manual" || source == "manual_ptt"
+            if (isManual) {
+                bargeInGate.onManualBargeIn()
+            }
             activeTurnPerfRef.getAndSet(null)?.finishAndReport("barge_in")
             resetUtterancePerfCounters()
             DiagLogStore.log(
                 "Voice",
-                "bargeIn source=$source prevPhase=$prevPhase preRollFrames=${preRoll.size} aec=${isHardwareAecActive()}"
+                "bargeIn source=$source prevPhase=$prevPhase preRollFrames=${preRoll.size} echoGuardMs=$resolvedEchoGuardMs aec=${isHardwareAecActive()}"
             )
             interruptPlaybackAndUpstream()
 
@@ -2639,9 +3000,9 @@ class VoiceSessionService : Service() {
                 latestPartial = ""
                 bufferStartedAtMs = 0L
                 forceSendRequested = false
-                // Zero echo guard on deliberate user barge-in so opening words are captured immediately.
-                echoGuardUntilMs = 0L
                 val nowMs = System.currentTimeMillis()
+                // Manual barge-in captures immediately; auto barge-in retains 140..260ms echo guard.
+                echoGuardUntilMs = if (!isManual && resolvedEchoGuardMs > 0L) nowMs + resolvedEchoGuardMs else 0L
                 lastSpeechAtMs = if (!micMutedFlag && preRoll.isNotEmpty()) nowMs else 0L
                 lastVoiceActivityAtMs = nowMs
             }
@@ -2675,6 +3036,7 @@ class VoiceSessionService : Service() {
                 )
             }
             updateNotification(if (mutedNow) "麦已静音 · 播报正常" else "聆听中 · 麦克风收音中")
+            return true
         }
     }
 
@@ -2738,10 +3100,12 @@ class VoiceSessionService : Service() {
         rec.startRecording()
 
         val t = Thread({
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
             val shortBuf = ShortArray(640) // 40ms @ 16kHz (~25Hz low-latency local level & ASR feed)
             val floatBuf = FloatArray(640)
             val preRollBuf = ArrayDeque<FloatArray>(BARGE_IN_PREROLL_FRAMES + 2)
             var mutedSpeechFrames = 0
+            var wasSpeaking = false
             try {
                 while (recording.get()) {
                     val read = try {
@@ -2764,6 +3128,13 @@ class VoiceSessionService : Service() {
                         phase == Phase.INITIALIZING ||
                         phase == Phase.IDLE
                     ) {
+                        val resetRequested = svResetPending.getAndSet(false)
+                        if (wasSpeaking || resetRequested) {
+                            wasSpeaking = false
+                            speakingTurnGen.incrementAndGet()
+                            bargeInGate.resetForPlayback()
+                            svRingBuffer.clearAndZero()
+                        }
                         bargeInSpeechFrames = 0
                         mutedSpeechFrames = 0
                         preRollBuf.clear()
@@ -2787,6 +3158,13 @@ class VoiceSessionService : Service() {
                         }
                     }
                     if (micMutedFlag) {
+                        val resetRequested = svResetPending.getAndSet(false)
+                        if (wasSpeaking || resetRequested) {
+                            wasSpeaking = false
+                            speakingTurnGen.incrementAndGet()
+                            bargeInGate.resetForPlayback()
+                            svRingBuffer.clearAndZero()
+                        }
                         bargeInSpeechFrames = 0
                         preRollBuf.clear()
                         publishLiveMicLevel(0f)
@@ -2840,6 +3218,22 @@ class VoiceSessionService : Service() {
                         continue
                     }
                     mutedSpeechFrames = 0
+                    // Priority 2 (true zero-overhead short-circuit): skip PCM float conversion,
+                    // sqrt/log10, VAD, SV ring-buffer, and pre-roll when auto barge-in is disabled.
+                    if (phase == Phase.SPEAKING && !autoBargeInEnabled) {
+                        publishLiveMicLevel(0f)
+                        val resetRequested = svResetPending.getAndSet(false)
+                        if (!wasSpeaking || resetRequested) {
+                            wasSpeaking = true
+                            speakingTurnGen.incrementAndGet()
+                            bargeInGate.resetForPlayback()
+                            svRingBuffer.clearAndZero()
+                            preRollBuf.clear()
+                        }
+                        bargeInSpeechFrames = 0
+                        preRollBuf.clear()
+                        continue
+                    }
                     var sumSq = 0.0
                     var peak = 0f
                     for (i in 0 until read) {
@@ -2862,78 +3256,105 @@ class VoiceSessionService : Service() {
 
                     if (phase == Phase.SPEAKING) {
                         publishLiveMicLevel(0f)
+                        val resetRequested = svResetPending.getAndSet(false)
+                        if (!wasSpeaking || resetRequested) {
+                            wasSpeaking = true
+                            speakingTurnGen.incrementAndGet()
+                            bargeInGate.resetForPlayback()
+                            svRingBuffer.clearAndZero()
+                            preRollBuf.clear()
+                        }
+                        // Priority 2: Total switch OFF -> strict 0-overhead short-circuit (0 VAD / 0 SV / 0 preRoll).
                         if (!autoBargeInEnabled) {
                             bargeInSpeechFrames = 0
                             preRollBuf.clear()
                             continue
                         }
                         val nowMs = System.currentTimeMillis()
-                        val privateRoute = hasPrivateHeadsetConnected() || !_state.value.speakerOn
-                        val aecActive = isHardwareAecActive()
+                        val route = resolveCurrentBargeInRoute()
+                        val sens = VoiceBargeInConfig.BargeInSensitivity.fromPref(bargeInSensitivity)
+                        val vpActive = isVoiceprintGuardActiveNow()
                         val playbackLevel = peekLivePlaybackLevel()
 
-                        // Tiered anti-self-trigger barge-in gate:
-                        // - Tier 1 (Headset / BT / Earpiece): no acoustic speaker loop -> fast ~200ms trigger.
-                        // - Tier 2 (Loudspeaker + Hardware AEC): 400ms AEC convergence grace + playback-relative double-talk threshold (~280ms).
-                        // - Tier 3 (Loudspeaker without Hardware AEC): degraded high double-talk threshold (~400ms) + manual button fallback.
-                        val inConvergenceGrace = !privateRoute &&
-                            playbackStartedAtMs > 0L &&
-                            (nowMs - playbackStartedAtMs) < SPEAKER_AEC_CONVERGENCE_MS
-                        if (inConvergenceGrace) {
-                            bargeInSpeechFrames = 0
-                            preRollBuf.clear()
-                            continue
+                        // Continuous lock-free 40ms PCM ring-buffer feed (<1us) while SV is active so
+                        // the recent 2.0s window is strictly contiguous (no splice distortion, stale
+                        // bystander/navigation speech ages out naturally).
+                        if (vpActive) {
+                            svRingBuffer.write(samples, samples.size)
                         }
 
-                        val (baseMicLevel, baseFrames, allowPreRoll) = when {
-                            privateRoute -> Triple(0.12f, 5, true)
-                            aecActive -> {
-                                val thresh = if (playbackLevel < 0.08f) {
-                                    0.18f
-                                } else {
-                                    maxOf(0.28f, playbackLevel * 0.48f)
-                                }
-                                Triple(thresh, if (playbackLevel < 0.08f) 6 else 7, true)
-                            }
-                            else -> {
-                                val thresh = maxOf(0.50f, playbackLevel * 0.85f)
-                                Triple(thresh, 10, false)
-                            }
-                        }
-                        val tuning = VoiceModelPluginStore.getBargeInThresholdTuning(bargeInSensitivity)
-                        val minMicLevel = (baseMicLevel * tuning.levelScale).coerceIn(0.08f, 0.82f)
-                        val requiredFrames = (baseFrames + tuning.frameDelta).coerceIn(3, 14)
-
-                        val energyQualified = normLevel >= minMicLevel
-                        val speechDetected = energyQualified && eng.detectSpeechOnly(samples)
-                        if (speechDetected) {
-                            if (allowPreRoll) {
-                                if (preRollBuf.size >= BARGE_IN_PREROLL_FRAMES) {
-                                    preRollBuf.removeFirst()
-                                }
-                                preRollBuf.addLast(samples.copyOf())
-                            }
-                            bargeInSpeechFrames++
-                            if (bargeInSpeechFrames >= requiredFrames) {
-                                val replay = if (allowPreRoll) preRollBuf.toList() else emptyList()
-                                val tier = when {
-                                    privateRoute -> "auto_headset_earpiece"
-                                    aecActive -> "auto_speaker_aec"
-                                    else -> "auto_speaker_no_aec"
-                                }
-                                bargeInSpeechFrames = 0
-                                preRollBuf.clear()
-                                performBargeIn(source = tier, preRoll = replay, eng = eng)
-                            }
-                        } else {
-                            if (bargeInSpeechFrames > 0) {
-                                bargeInSpeechFrames = (bargeInSpeechFrames - 1).coerceAtLeast(0)
-                            }
+                        // Stage 1: <0.2ms pure-math acoustic pre-check (EMA noise floor, SNR, 300-3400Hz band, ZCR, Crest, cooldown).
+                        val pre = bargeInGate.evaluateAcousticPreCheck(
+                            samples = samples,
+                            length = samples.size,
+                            nowMs = nowMs,
+                            playbackStartedAtMs = playbackStartedAtMs,
+                            playbackLevel = playbackLevel,
+                            route = route,
+                            sensitivity = sens,
+                            autoBargeInEnabled = true,
+                            voiceprintActive = vpActive
+                        )
+                        if (!pre.shouldRunVad) {
+                            bargeInSpeechFrames = bargeInGate.currentSpeechFrames()
                             if (bargeInSpeechFrames == 0) {
                                 preRollBuf.clear()
                             }
+                            continue
+                        }
+
+                        // Stage 2: Silero VAD + strict 2-non-speech hard reset.
+                        val vadSpeech = eng.detectSpeechOnly(samples)
+                        if (vadSpeech && pre.profile.allowPreRoll) {
+                            if (preRollBuf.size >= BARGE_IN_PREROLL_FRAMES) {
+                                preRollBuf.removeFirst()
+                            }
+                            preRollBuf.addLast(samples.copyOf())
+                        }
+                        val decision = bargeInGate.onVadFrameResult(vadSpeech, pre.stats, pre.profile)
+                        bargeInSpeechFrames = bargeInGate.currentSpeechFrames()
+                        if (bargeInSpeechFrames == 0) {
+                            preRollBuf.clear()
+                        }
+
+                        when (decision.action) {
+                            BargeInAction.TRIGGER_IMMEDIATE -> {
+                                val replay = if (pre.profile.allowPreRoll) preRollBuf.toList() else emptyList()
+                                val echoGuardMs = bargeInGate.onAutoBargeInFired(nowMs, pre.profile)
+                                bargeInSpeechFrames = 0
+                                preRollBuf.clear()
+                                performBargeIn(
+                                    source = "auto_acoustic_${route.name.lowercase(Locale.ROOT)}",
+                                    preRoll = replay,
+                                    eng = eng,
+                                    echoGuardMs = echoGuardMs
+                                )
+                            }
+                            BargeInAction.NEED_VOICEPRINT_VERIFY -> {
+                                // Non-blocking single-slot coalesced wakeup of background iflyterm-voice-sv thread (>=200ms step).
+                                val lastTrig = svLastTriggerAtMs.get()
+                                if (nowMs - lastTrig >= 200L && svLastTriggerAtMs.compareAndSet(lastTrig, nowMs)) {
+                                    svPendingRequest.set(
+                                        SvVerifyRequest(
+                                            turnGen = speakingTurnGen.get(),
+                                            effectiveSnrDb = decision.effectiveSnrDb,
+                                            profile = pre.profile,
+                                            sensitivity = sens
+                                        )
+                                    )
+                                    svPending.set(true)
+                                    synchronized(svWakeLock) { svWakeLock.notify() }
+                                }
+                            }
+                            BargeInAction.NONE -> Unit
                         }
                         continue
+                    }
+                    if (wasSpeaking) {
+                        wasSpeaking = false
+                        speakingTurnGen.incrementAndGet()
+                        bargeInGate.resetForPlayback()
+                        svRingBuffer.clearAndZero()
                     }
                     bargeInSpeechFrames = 0
                     preRollBuf.clear()
@@ -3013,6 +3434,12 @@ class VoiceSessionService : Service() {
                     if (feed.partialText.isNotEmpty()) {
                         latestPartial = feed.partialText
                         updateState { it.copy(livePartialText = feed.partialText) }
+                    } else if (!pttHoldingFlag && !micMutedFlag && latestPartial.isBlank()) {
+                        // Suspected false-trigger backoff: if an auto barge-in yielded zero speech
+                        // for >= 1.5s in LISTENING, append +1500ms cooldown.
+                        if (bargeInGate.checkIdleFalseTriggerBackoff(now)) {
+                            DiagLogStore.log("Voice", "barge_in idle false-trigger backoff (+1500ms cooldown)")
+                        }
                     }
 
                     if (micMutedFlag) {
@@ -3216,6 +3643,7 @@ class VoiceSessionService : Service() {
         }
         updateState { it.copy(livePartialText = "", commitBufferProgress = 0f) }
         if (finalText.isEmpty()) {
+            bargeInGate.onSuspectedFalseTriggerBackoff(System.currentTimeMillis())
             clearAbortedMuteFlushUi()
             return
         }
@@ -3292,6 +3720,7 @@ class VoiceSessionService : Service() {
         if (navMode != VoiceModelPluginStore.NAV_FILTER_OFF &&
             VoiceTurnController.isLikelyNavigationPrompt(finalText, assistantName)
         ) {
+            bargeInGate.onSuspectedFalseTriggerBackoff(System.currentTimeMillis())
             DiagLogStore.log("Voice", "filtered navigation prompt: ${finalText.take(40)}")
             updateState {
                 it.copy(
@@ -3306,6 +3735,7 @@ class VoiceSessionService : Service() {
         if (navMode == VoiceModelPluginStore.NAV_FILTER_WAKE_WORD &&
             !VoiceTurnController.passesDrivingWakeWordGate(finalText, assistantName, pending != null || askedToSend)
         ) {
+            bargeInGate.onSuspectedFalseTriggerBackoff(System.currentTimeMillis())
             DiagLogStore.log("Voice", "driving wake-word gate ignored: ${finalText.take(40)}")
             updateState {
                 it.copy(
@@ -3318,6 +3748,7 @@ class VoiceSessionService : Service() {
             return
         }
 
+        bargeInGate.clearPendingFalseTriggerWindow()
         val turnId = "t_" + UUID.randomUUID().toString().replace("-", "").take(10)
         appendEntry("user", finalText)
         if (_state.value.offlineFallbackActive) {
@@ -4958,6 +5389,9 @@ class VoiceSessionService : Service() {
         runCatching { aecToRel?.release() }
         runCatching { nsToRel?.release() }
         runCatching { eng?.release() }
+        svReloadJob?.cancel()
+        svReloadJob = null
+        stopSvWorkerAndReleaseEngine(clearRingBuffer = true)
         SoundEffectManager.setVoiceCallSuppressed(false)
         AgyChatApp.instance.setVoiceSessionActive(false)
         legacyScoTimeoutJob?.cancel()

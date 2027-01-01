@@ -12,6 +12,7 @@ import android.media.AudioManager
 import android.os.Build
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.view.WindowInsetsControllerCompat
@@ -69,7 +70,7 @@ object VoiceAudioRouteSheet {
         return false
     }
 
-    fun show(context: Context): BottomSheetDialog? {
+    fun show(context: Context, scrollToBargeIn: Boolean = false): BottomSheetDialog? {
         val act = context as? Activity
         if (act != null && (act.isFinishing || act.isDestroyed)) return null
         val st = VoiceSessionService.state.value
@@ -129,7 +130,7 @@ object VoiceAudioRouteSheet {
             orientation = LinearLayout.VERTICAL
         }
 
-        fun addSectionTitle(label: String, topMarginDp: Int = 0) {
+        fun addSectionTitle(label: String, topMarginDp: Int = 0): TextView {
             val tv = TextView(context).apply {
                 text = label
                 setTextColor(0xFF38BDF8.toInt())
@@ -138,6 +139,7 @@ object VoiceAudioRouteSheet {
                 setPadding(dp(2), dp(topMarginDp), 0, dp(8))
             }
             scrollContent.addView(tv)
+            return tv
         }
 
         fun addOptionRow(
@@ -354,6 +356,201 @@ object VoiceAudioRouteSheet {
             }
         }
 
+        // --- Section 3: Anchor B — Barge-in & Voiceprint Quick Controls ---
+        val vpSupported = VoicePluginProvider.isSupportedInBuild()
+        val anchorBHeaderView = addSectionTitle(
+            if (vpSupported) "播报防打断与声纹" else "播报防打断",
+            topMarginDp = 8
+        )
+        val isOpenRoute = st.bluetoothA2dpMode ||
+            st.audioOutputRoute == VoiceSessionService.AudioOutputRoute.SPEAKER ||
+            VoiceModelPluginStore.isDrivingBlindMode(context)
+        val acousticHint = if (isOpenRoute) {
+            if (vpSupported) {
+                "外放或车机场景易受环境声干扰，推荐保守档或开启本人声纹保护"
+            } else {
+                "外放或车机场景易受环境声干扰，推荐保守档或禁止语音打断"
+            }
+        } else {
+            "当前为贴耳私密通道，可放心使用默认打断灵敏度"
+        }
+        scrollContent.addView(TextView(context).apply {
+            text = acousticHint
+            textSize = 12f
+            setTextColor(0xFF94A3B8.toInt())
+            setLineSpacing(0f, 1.3f)
+            setPadding(dp(4), 0, dp(4), dp(8))
+        })
+
+        val darkSwitchStates = arrayOf(
+            intArrayOf(android.R.attr.state_checked),
+            intArrayOf()
+        )
+        val darkTrackColors = ColorStateList(darkSwitchStates, intArrayOf(0xFF2563EB.toInt(), 0xFF334155.toInt()))
+        val darkThumbColors = ColorStateList(darkSwitchStates, intArrayOf(Color.WHITE, 0xFFCBD5E1.toInt()))
+        val darkTrackDecorColors = ColorStateList(darkSwitchStates, intArrayOf(Color.TRANSPARENT, 0xFF64748B.toInt()))
+
+        fun darkCardRippleBg(): RippleDrawable {
+            val content = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(12).toFloat()
+                setColor(0xFF182438.toInt())
+                setStroke(dp(1), 0xFF24344D.toInt())
+            }
+            val mask = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(12).toFloat()
+                setColor(Color.WHITE)
+            }
+            return RippleDrawable(ColorStateList.valueOf(0x3360A5FA), content, mask)
+        }
+
+        fun addToggleCardRow(
+            title: String,
+            desc: String,
+            checked: Boolean,
+            onToggled: (Boolean, TextView) -> Unit
+        ): Pair<LinearLayout, TextView> {
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(52)
+                background = darkCardRippleBg()
+                isClickable = true
+                isFocusable = true
+                contentDescription = "$title，${if (checked) "已开启" else "已关闭"}"
+                setPadding(dp(12), dp(8), dp(10), dp(8))
+            }
+            val textCol = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPaddingRelative(0, 0, dp(10), 0)
+            }
+            textCol.addView(TextView(context).apply {
+                text = title
+                textSize = 13.5f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(0xFFE2E8F0.toInt())
+            })
+            val tvDesc = TextView(context).apply {
+                text = desc
+                textSize = 11.5f
+                setTextColor(0xFF94A3B8.toInt())
+                setPadding(0, dp(2), 0, 0)
+            }
+            textCol.addView(tvDesc)
+            val sw = com.google.android.material.materialswitch.MaterialSwitch(context).apply {
+                isChecked = checked
+                isClickable = false
+                isFocusable = false
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                trackTintList = darkTrackColors
+                thumbTintList = darkThumbColors
+                trackDecorationTintList = darkTrackDecorColors
+                setOnCheckedChangeListener { _, isNow ->
+                    row.contentDescription = "$title，${if (isNow) "已开启" else "已关闭"}"
+                    onToggled(isNow, tvDesc)
+                }
+            }
+            row.setOnClickListener { sw.toggle() }
+            row.addView(textCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            row.addView(sw)
+            scrollContent.addView(
+                row,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(8)
+                }
+            )
+            return row to tvDesc
+        }
+
+        val bargeInOnNow = VoiceModelPluginStore.isAutoBargeInEnabled(context)
+        var vpRowRef: LinearLayout? = null
+        var vpDescRef: TextView? = null
+        val vpNormalDesc = "仅本人声音可打断播报，自动过滤导航与旁人说话"
+        val vpPausedDesc = "已随禁止打断暂停 · 恢复打断后自动生效"
+
+        addToggleCardRow(
+            title = "禁止语音打断播报",
+            desc = if (bargeInOnNow) "开启后播报期彻底忽略人声，仅支持手动或按键打断" else "已禁止自动打断，播报期间 0 误触",
+            checked = !bargeInOnNow
+        ) { forbidNow, tvDesc ->
+            VoiceModelPluginStore.setAutoBargeInEnabled(context, !forbidNow)
+            VoiceSessionService.sendCommand(context, VoiceSessionService.ACTION_REFRESH_PREFS)
+            tvDesc.text = if (forbidNow) {
+                "已禁止自动打断，播报期间 0 误触"
+            } else {
+                "开启后播报期彻底忽略人声，仅支持手动或按键打断"
+            }
+            vpRowRef?.alpha = if (forbidNow) 0.72f else 1f
+            vpDescRef?.text = if (forbidNow) vpPausedDesc else vpNormalDesc
+        }
+
+        if (vpSupported) {
+            val enrolledCount = VoiceprintStore.enrolledSampleCount(context)
+            val modelReady = VoiceModelPluginStore.isSpeakerModelInstalled(context)
+            if (modelReady && enrolledCount >= VoiceprintMatcher.MIN_ENROLL_SAMPLES) {
+                val (rowVp, descVp) = addToggleCardRow(
+                    title = "本人声纹保护（$enrolledCount 句）",
+                    desc = if (bargeInOnNow) vpNormalDesc else vpPausedDesc,
+                    checked = VoiceModelPluginStore.isVoiceprintEnabled(context)
+                ) { enabledNow, _ ->
+                    VoiceModelPluginStore.setVoiceprintEnabled(context, enabledNow)
+                    VoiceSessionService.sendCommand(context, VoiceSessionService.ACTION_REFRESH_PREFS)
+                }
+                rowVp.alpha = if (bargeInOnNow) 1f else 0.72f
+                vpRowRef = rowVp
+                vpDescRef = descVp
+            } else {
+                val navRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = dp(50)
+                    background = darkCardRippleBg()
+                    setPadding(dp(12), dp(8), dp(12), dp(8))
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        dialog.dismiss()
+                        context.startActivity(
+                            android.content.Intent(context, VoicePluginSettingsActivity::class.java).apply {
+                                addFlags(android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                            }
+                        )
+                    }
+                }
+                val infoCol = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPaddingRelative(0, 0, dp(10), 0)
+                }
+                infoCol.addView(TextView(context).apply {
+                    text = "本人声纹保护"
+                    textSize = 13.5f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(0xFFE2E8F0.toInt())
+                })
+                infoCol.addView(TextView(context).apply {
+                    text = if (modelReady) "模型已就绪 · 去录入 3~5 句本人声纹（通话不断线）" else "按需下载 28 MB 声纹模型后可过滤车内导航"
+                    textSize = 11.5f
+                    setTextColor(0xFF94A3B8.toInt())
+                    setPadding(0, dp(2), 0, 0)
+                })
+                navRow.addView(infoCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                navRow.addView(TextView(context).apply {
+                    text = "未录入 · 前往设置 ›"
+                    textSize = 12f
+                    maxLines = 1
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(0xFF60A5FA.toInt())
+                })
+                scrollContent.addView(
+                    navRow,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = dp(8)
+                    }
+                )
+            }
+        }
+
         val maxScrollH = (context.resources.displayMetrics.heightPixels * 0.62f).toInt()
         val scrollView = MaxHeightScrollView(context, maxScrollH).apply {
             isVerticalScrollBarEnabled = false
@@ -379,6 +576,11 @@ object VoiceAudioRouteSheet {
             }
             dialog.window?.let { win ->
                 WindowInsetsControllerCompat(win, win.decorView).isAppearanceLightNavigationBars = false
+            }
+            if (scrollToBargeIn) {
+                scrollView.post {
+                    scrollView.smoothScrollTo(0, anchorBHeaderView.top)
+                }
             }
         }
         dialog.setOnDismissListener {

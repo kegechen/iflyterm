@@ -1,0 +1,20 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- 护盾轮廓 + 斜杠禁止符，清晰区分“已静音(mic_off)”与“禁止播报打断” -->
+    <path
+        android:pathData="M12,3 L5,6 V11.5 C5,16.1 7.9,19.8 12,21 C16.1,19.8 19,16.1 19,11.5 V6 L12,3 Z"
+        android:strokeWidth="2"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:fillColor="@android:color/transparent" />
+    <path
+        android:pathData="M8.5,8.5 L15.5,15.5"
+        android:strokeWidth="2"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:fillColor="@android:color/transparent" />
+</vector>

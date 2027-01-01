@@ -3,15 +3,19 @@ package io.qzz.ifly.agychat.voice
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
 import android.graphics.drawable.RippleDrawable
 import android.media.AudioAttributes
 import android.media.MediaPlayer
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Bundle
 import android.text.Editable
@@ -41,7 +45,9 @@ import androidx.core.view.WindowInsetsCompat
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.checkbox.MaterialCheckBox
+import com.google.android.material.materialswitch.MaterialSwitch
 import io.qzz.ifly.agychat.AgyChatApp
+import io.qzz.ifly.agychat.BuildConfig
 import io.qzz.ifly.agychat.HostTag
 import io.qzz.ifly.agychat.MaxHeightScrollView
 import io.qzz.ifly.agychat.R
@@ -84,7 +90,6 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     private lateinit var valVoiceName: TextView
     private lateinit var btnPreviewPill: TextView
     private lateinit var valEouSilence: TextView
-    private lateinit var valBargeIn: TextView
     private lateinit var valMutedSpeechReminder: TextView
     private lateinit var valNavFilter: TextView
     private lateinit var valPerfTrace: TextView
@@ -94,6 +99,23 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     private lateinit var packsContainer: LinearLayout
     private lateinit var uninstallCard: LinearLayout
     private lateinit var tvUninstallLabel: TextView
+
+    // Standalone "播报防打断与声纹" card views
+    private lateinit var swAutoBargeIn: MaterialSwitch
+    private lateinit var tvAutoBargeInSub: TextView
+    private lateinit var sensDivider: View
+    private lateinit var sensSection: LinearLayout
+    private lateinit var sensButtons: List<Pair<VoiceBargeInConfig.BargeInSensitivity, TextView>>
+    private lateinit var tvSensDesc: TextView
+    private lateinit var vpIcon: ImageView
+    private lateinit var tvVoiceprintBadge: TextView
+    private lateinit var vpBodyContainer: LinearLayout
+    private var vpProgressBar: ProgressBar? = null
+    private var vpProgressLabel: TextView? = null
+    private var lastVpLayoutKey: String = ""
+    private var updatingBargeInSwitch: Boolean = false
+    private var pendingEnrollVerifyMode: Boolean = false
+    private var lastObservedSpeakerActive: Boolean? = null
 
     private var cachedPcStatus: VoiceConciergeStatus? = null
     private var pcStatusError: String = ""
@@ -151,6 +173,8 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         content.addView(buildHeroCard())
         content.addView(sectionHeader("语音与交互"))
         content.addView(buildVoicePrefsGroup())
+        content.addView(sectionHeader("播报防打断与声纹"))
+        content.addView(buildBargeInVoiceprintGroup())
         content.addView(sectionHeader("离线语音模型"))
         content.addView(buildModelsGroup())
         content.addView(sectionHeader("电脑端模型"))
@@ -204,6 +228,12 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         refreshUi()
         refreshPcStatus()
         observeInstallState()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        lastVpLayoutKey = ""
+        refreshUi()
     }
 
     override fun onPause() {
@@ -471,13 +501,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         group.addView(eouRow)
         group.addView(insetDivider())
 
-        // Row 4: Full-duplex auto barge-in sensitivity & manual fallback switch
-        val (bargeRow, bargeVal) = buildSettingRow("说话自动打断", "开启 · 均衡") { showBargeInSettingsSheet() }
-        valBargeIn = bargeVal
-        group.addView(bargeRow)
-        group.addView(insetDivider())
-
-        // Row 4b: Soft-mute speech attempt reminder switch
+        // Row 4: Soft-mute speech attempt reminder switch
         val (mutedRemRow, mutedRemVal) = buildSettingRow("静音时开口提醒", "已开启（软静音开口提醒）") {
             showMutedSpeechReminderSheet()
         }
@@ -495,6 +519,197 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         val (perfRow, perfVal) = buildSettingRow("性能耗时埋点", "已关闭（零开销）") { showPerfTraceSheet() }
         valPerfTrace = perfVal
         group.addView(perfRow)
+
+        return group
+    }
+
+    private fun buildBargeInVoiceprintGroup(): LinearLayout {
+        val group = settingsGroupContainer()
+
+        // Row 1: Total barge-in switch (MaterialSwitch, 48dp hit target, instant persist)
+        val toggleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(56)
+            background = selectableRectDrawable()
+            isClickable = true
+            isFocusable = true
+            setPadding(dp(14), dp(10), dp(10), dp(10))
+            setOnClickListener {
+                swAutoBargeIn.isChecked = !swAutoBargeIn.isChecked
+            }
+        }
+        val toggleTextCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        toggleTextCol.addView(TextView(this).apply {
+            text = "允许语音打断播报"
+            textSize = 14.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(colorOf(R.color.text_primary))
+        })
+        tvAutoBargeInSub = TextView(this).apply {
+            textSize = 12f
+            setTextColor(colorOf(R.color.text_secondary))
+            maxLines = 2
+            setLineSpacing(0f, 1.35f)
+            setPadding(0, dp(3), 0, 0)
+        }
+        toggleTextCol.addView(tvAutoBargeInSub)
+        toggleRow.addView(
+            toggleTextCol,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(10)
+            }
+        )
+        swAutoBargeIn = MaterialSwitch(this).apply {
+            isClickable = false
+            isFocusable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            setOnCheckedChangeListener { _, checked ->
+                if (updatingBargeInSwitch) return@setOnCheckedChangeListener
+                VoiceModelPluginStore.setAutoBargeInEnabled(this@VoicePluginSettingsActivity, checked)
+                if (VoiceSessionService.isRunning()) {
+                    VoiceSessionService.sendCommand(
+                        this@VoicePluginSettingsActivity,
+                        VoiceSessionService.ACTION_REFRESH_PREFS
+                    )
+                }
+                refreshBargeInVoiceprintCard()
+            }
+        }
+        toggleRow.addView(swAutoBargeIn)
+        group.addView(toggleRow)
+
+        // Row 2: 3-tier sensitivity segmented control (collapses to GONE when Row 1 OFF)
+        sensDivider = insetDivider()
+        group.addView(sensDivider)
+
+        sensSection = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        sensSection.addView(TextView(this).apply {
+            text = "打断灵敏度"
+            textSize = 13.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(colorOf(R.color.text_primary))
+        })
+
+        val segTrack = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedRect(colorOf(R.color.bg_input), dp(10).toFloat())
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+        }
+        val tiers = listOf(
+            VoiceBargeInConfig.BargeInSensitivity.CONSERVATIVE to "保守",
+            VoiceBargeInConfig.BargeInSensitivity.DEFAULT to "默认",
+            VoiceBargeInConfig.BargeInSensitivity.FLEXIBLE to "灵活"
+        )
+        sensButtons = tiers.map { (tier, label) ->
+            val btn = TextView(this).apply {
+                text = label
+                textSize = 13f
+                gravity = Gravity.CENTER
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                minimumHeight = dp(44)
+                isClickable = true
+                isFocusable = true
+                contentDescription = "打断灵敏度：$label"
+                setOnClickListener {
+                    VoiceModelPluginStore.setBargeInSensitivityEnum(this@VoicePluginSettingsActivity, tier)
+                    if (VoiceSessionService.isRunning()) {
+                        VoiceSessionService.sendCommand(
+                            this@VoicePluginSettingsActivity,
+                            VoiceSessionService.ACTION_REFRESH_PREFS
+                        )
+                    }
+                    refreshBargeInVoiceprintCard()
+                }
+            }
+            segTrack.addView(btn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            tier to btn
+        }
+        sensSection.addView(
+            segTrack,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(8)
+            }
+        )
+
+        val descRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        descRow.addView(View(this).apply {
+            background = roundedRect(colorOf(R.color.accent_blue), dp(2).toFloat())
+        }, LinearLayout.LayoutParams(dp(3), dp(16)).apply {
+            marginEnd = dp(8)
+        })
+        tvSensDesc = TextView(this).apply {
+            textSize = 12f
+            setTextColor(colorOf(R.color.text_secondary))
+            setLineSpacing(0f, 1.3f)
+        }
+        descRow.addView(tvSensDesc, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        sensSection.addView(descRow)
+        group.addView(sensSection)
+
+        // Row 3: On-device voiceprint protection (4-state card + privacy subtitle)
+        group.addView(insetDivider())
+
+        val vpSection = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(14))
+        }
+        val vpHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        vpIcon = ImageView(this).apply {
+            setImageResource(R.drawable.ic_voice_speaker_id)
+            setColorFilter(colorOf(R.color.accent_blue))
+        }
+        vpHeader.addView(vpIcon, LinearLayout.LayoutParams(dp(20), dp(20)).apply {
+            marginEnd = dp(8)
+        })
+        vpHeader.addView(TextView(this).apply {
+            text = "本人声纹保护"
+            textSize = 14.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(colorOf(R.color.text_primary))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = dp(8)
+        })
+        tvVoiceprintBadge = TextView(this).apply {
+            textSize = 11.5f
+            setTypeface(typeface, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            fontFeatureSettings = "tnum"
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+        }
+        vpHeader.addView(tvVoiceprintBadge)
+        vpSection.addView(vpHeader)
+
+        vpSection.addView(TextView(this).apply {
+            text = "100% 本地提取声纹特征，录音不上传云端"
+            textSize = 11.5f
+            setTextColor(colorOf(R.color.text_muted))
+            setPadding(0, dp(4), 0, 0)
+        })
+
+        vpBodyContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(10), 0, 0)
+        }
+        vpSection.addView(vpBodyContainer)
+        group.addView(vpSection)
 
         return group
     }
@@ -686,7 +901,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         } else {
             String.format(Locale.US, "%.2f 秒", silenceSec)
         }
-        valBargeIn.text = VoiceModelPluginStore.getBargeInSummary(this)
+        refreshBargeInVoiceprintCard()
         valMutedSpeechReminder.text = VoiceModelPluginStore.getMutedSpeechReminderSummary(this)
         valNavFilter.text = VoiceModelPluginStore.getNavFilterSummary(this)
         valPerfTrace.text = VoiceModelPluginStore.getPerfTraceSummary(this)
@@ -876,6 +1091,700 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                 }
             }
         }
+        scope.launch {
+            VoiceModelPluginStore.speakerModelInstallState.collectLatest { st ->
+                if (!isActivityAlive()) return@collectLatest
+                val transitioned = lastObservedSpeakerActive != st.active
+                lastObservedSpeakerActive = st.active
+                if (!st.active && st.completed) {
+                    VoiceModelPluginStore.clearSpeakerModelFeedback()
+                    Toast.makeText(
+                        this@VoicePluginSettingsActivity,
+                        "声纹模型已就绪，点击「开始录入声纹」完成录入",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+                if (st.active || transitioned || st.completed || st.errorMessage.isNotEmpty()) {
+                    refreshBargeInVoiceprintCard()
+                }
+            }
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == VoiceprintEnrollSheetHelper.REQ_RECORD_AUDIO_ENROLL) {
+            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            if (granted && isActivityAlive()) {
+                openVoiceprintEnrollSheet(pendingEnrollVerifyMode)
+            } else if (isActivityAlive()) {
+                Toast.makeText(this, "需要麦克风权限才能录入本人声纹", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun refreshBargeInVoiceprintCard() {
+        if (!::swAutoBargeIn.isInitialized) return
+        val night = ThemeHelper.isNightMode(this)
+        val bargeEnabled = VoiceModelPluginStore.isAutoBargeInEnabled(this)
+        val sens = VoiceModelPluginStore.getBargeInSensitivityEnum(this)
+
+        // Row 1
+        updatingBargeInSwitch = true
+        if (swAutoBargeIn.isChecked != bargeEnabled) {
+            swAutoBargeIn.isChecked = bargeEnabled
+        }
+        updatingBargeInSwitch = false
+        tvAutoBargeInSub.text = if (bargeEnabled) {
+            "AI 播报时开口说话可自动打断并切入收音"
+        } else {
+            "已彻底禁止语音打断，播报期间仅支持点按「停止播报」或按住长说"
+        }
+        (swAutoBargeIn.parent as? View)?.contentDescription =
+            "允许语音打断播报，${if (bargeEnabled) "已开启" else "已关闭"}"
+
+        // Row 2: collapse cleanly when total switch is OFF
+        val sensVis = if (bargeEnabled) View.VISIBLE else View.GONE
+        sensDivider.visibility = sensVis
+        sensSection.visibility = sensVis
+        if (bargeEnabled) {
+            val selectedFill = Color.parseColor("#2563EB")
+            val rippleColor = ColorStateList.valueOf(withAlpha(colorOf(R.color.accent_blue), 36))
+            sensButtons.forEach { (tier, btn) ->
+                val selected = tier == sens
+                if (selected) {
+                    val shape = roundedRect(selectedFill, dp(8).toFloat())
+                    btn.background = InsetDrawable(shape, 0, dp(3), 0, dp(3))
+                    btn.setPadding(dp(6), dp(8), dp(6), dp(8))
+                    btn.setTextColor(Color.WHITE)
+                    btn.setTypeface(null, Typeface.BOLD)
+                } else {
+                    val mask = roundedRect(Color.WHITE, dp(8).toFloat())
+                    val ripple = RippleDrawable(rippleColor, null, mask)
+                    btn.background = InsetDrawable(ripple, 0, dp(3), 0, dp(3))
+                    btn.setPadding(dp(6), dp(8), dp(6), dp(8))
+                    btn.setTextColor(colorOf(R.color.text_secondary))
+                    btn.setTypeface(null, Typeface.NORMAL)
+                }
+                btn.isSelected = selected
+            }
+            tvSensDesc.text = when (sens) {
+                VoiceBargeInConfig.BargeInSensitivity.CONSERVATIVE ->
+                    "车载 / 高噪推荐 · 强过滤车噪、电视与旁人交谈，需靠近麦克风清晰开口才打断"
+                VoiceBargeInConfig.BargeInSensitivity.DEFAULT ->
+                    "均衡推荐 · 兼顾响应速度与抗误触，适合日常办公与居家环境"
+                VoiceBargeInConfig.BargeInSensitivity.FLEXIBLE ->
+                    "安静室内推荐 · 轻声开口即可快速打断播报，外放或嘈杂环境易误触"
+            }
+        }
+
+        // Row 3: Voiceprint 4-state card
+        val isBeta = BuildConfig.IS_VOICE_BETA && VoicePluginProvider.isSupportedInBuild()
+        val spState = VoiceModelPluginStore.speakerModelInstallState.value
+        val modelInstalled = isBeta && VoiceModelPluginStore.isSpeakerModelInstalled(this)
+        val enrolledCount = if (modelInstalled) VoiceprintStore.enrolledSampleCount(this) else 0
+        val vpEnabled = VoiceModelPluginStore.isVoiceprintEnabled(this)
+
+        // Exact WCAG AA pill helpers from voice_bargein_voiceprint_ui_design.md §6
+        fun applyBadge(text: String, lightFg: String, lightBg: String, darkFg: String, darkBg: String) {
+            tvVoiceprintBadge.text = text
+            tvVoiceprintBadge.setTextColor(Color.parseColor(if (night) darkFg else lightFg))
+            tvVoiceprintBadge.background = roundedRect(
+                Color.parseColor(if (night) darkBg else lightBg),
+                dp(99).toFloat()
+            )
+        }
+
+        fun makeActionPill(
+            label: String,
+            fgHex: String,
+            bgHex: String,
+            strokeHex: String? = null,
+            minH: Int = 44,
+            horizPadDp: Int = 12,
+            bold: Boolean = true,
+            onClick: () -> Unit
+        ): TextView {
+            val fill = Color.parseColor(bgHex)
+            val bgDrawable = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(10).toFloat()
+                setColor(fill)
+                if (strokeHex != null) {
+                    setStroke(dp(1).coerceAtLeast(1), Color.parseColor(strokeHex))
+                }
+            }
+            val mask = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(10).toFloat()
+                setColor(Color.WHITE)
+            }
+            val ripple = RippleDrawable(
+                ColorStateList.valueOf(withAlpha(Color.parseColor(fgHex), 36)),
+                bgDrawable,
+                mask
+            )
+            return TextView(this).apply {
+                text = label
+                textSize = 13f
+                setTypeface(null, if (bold) Typeface.BOLD else Typeface.NORMAL)
+                setTextColor(Color.parseColor(fgHex))
+                gravity = Gravity.CENTER
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                minimumHeight = dp(minH)
+                background = ripple
+                setPadding(dp(horizPadDp), dp(8), dp(horizPadDp), dp(8))
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { onClick() }
+            }
+        }
+
+        when {
+            // State A: Standard build unavailable
+            !isBeta -> {
+                vpIcon.setColorFilter(colorOf(R.color.text_muted))
+                applyBadge("需语音 Beta 版", "#475569", "#EEF2F7", "#CBD5E1", "#1F2736")
+                val layoutKey = "A:$night"
+                if (lastVpLayoutKey != layoutKey) {
+                    lastVpLayoutKey = layoutKey
+                    vpProgressBar = null
+                    vpProgressLabel = null
+                    vpBodyContainer.removeAllViews()
+                    vpBodyContainer.addView(TextView(this).apply {
+                        text = "端侧声纹识别依赖离线语音引擎，仅在语音 Beta 版可用"
+                        textSize = 12.5f
+                        setTextColor(colorOf(R.color.text_secondary))
+                        setLineSpacing(0f, 1.35f)
+                    })
+                    val linkBtn = makeActionPill(
+                        label = "查看版本说明",
+                        fgHex = if (night) "#60A5FA" else "#1D4ED8",
+                        bgHex = if (night) "#243B82F6" else "#EFF6FF",
+                        minH = 44
+                    ) {
+                        showTrackedSheet {
+                            ThemeHelper.showConfirmSheet(
+                                context = this,
+                                title = "端侧声纹版本说明",
+                                message = "当前安装的是轻量正式版（Standard），不包含离线 Sherpa-ONNX 语音与声纹推理引擎。\n\n如需使用端侧声纹防误打断功能，可在「设置 → 实验性功能 / 版本更新」切换至语音 Beta 版（同包名平滑升级，不丢失已有主机配置）。",
+                                positiveText = "知道了",
+                                negativeText = null,
+                                onPositive = {}
+                            )
+                        }
+                    }
+                    vpBodyContainer.addView(
+                        linkBtn,
+                        LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { topMargin = dp(10) }
+                    )
+                }
+            }
+
+            // State B2: Downloading / Verifying
+            spState.active -> {
+                vpIcon.setColorFilter(colorOf(R.color.accent_blue))
+                val pct = if (spState.bytesTotal > 0L) {
+                    ((spState.bytesDone * 100L) / spState.bytesTotal).toInt().coerceIn(0, 100)
+                } else 0
+                val badgeText = if (spState.verifying) "校验中" else "下载中 $pct%"
+                applyBadge(badgeText, "#1D4ED8", "#EFF6FF", "#60A5FA", "#243B82F6")
+                val layoutKey = "B2:$night"
+                if (lastVpLayoutKey != layoutKey || vpProgressBar == null || vpProgressLabel == null) {
+                    lastVpLayoutKey = layoutKey
+                    vpBodyContainer.removeAllViews()
+                    val pBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                        max = 100
+                        progressTintList = ColorStateList.valueOf(
+                            Color.parseColor(if (night) "#60A5FA" else "#2563EB")
+                        )
+                        progressBackgroundTintList = ColorStateList.valueOf(
+                            Color.parseColor(if (night) "#334155" else "#E2E8F0")
+                        )
+                    }
+                    vpProgressBar = pBar
+                    vpBodyContainer.addView(
+                        pBar,
+                        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(6))
+                    )
+                    val bottomRow = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(0, dp(8), 0, 0)
+                    }
+                    val pLabel = TextView(this).apply {
+                        textSize = 12f
+                        setTextColor(colorOf(R.color.text_secondary))
+                        fontFeatureSettings = "tnum"
+                        maxLines = 2
+                    }
+                    vpProgressLabel = pLabel
+                    bottomRow.addView(
+                        pLabel,
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            marginEnd = dp(10)
+                        }
+                    )
+                    val cancelBtn = makeActionPill(
+                        label = "取消",
+                        fgHex = if (night) "#CBD5E1" else "#475569",
+                        bgHex = if (night) "#1F2736" else "#EEF2F7",
+                        minH = 44
+                    ) {
+                        VoiceModelPluginStore.cancelSpeakerModelDownload()
+                        refreshBargeInVoiceprintCard()
+                    }
+                    bottomRow.addView(cancelBtn)
+                    vpBodyContainer.addView(bottomRow)
+                }
+                vpProgressBar?.let { bar ->
+                    bar.isIndeterminate = spState.verifying || spState.bytesTotal <= 0L
+                    if (!bar.isIndeterminate) bar.progress = pct
+                }
+                vpProgressLabel?.text = if (spState.verifying) {
+                    spState.stage.ifBlank { "正在校验 SHA-256 完整性..." }
+                } else if (spState.bytesTotal > 0L) {
+                    val doneMB = spState.bytesDone / (1024.0 * 1024.0)
+                    val totalMB = spState.bytesTotal / (1024.0 * 1024.0)
+                    String.format(Locale.US, "正在下载模型 · %.1f / %.1f MB", doneMB, totalMB)
+                } else {
+                    spState.stage.ifBlank { "正在测速镜像源..." }
+                }
+            }
+
+            // State B3: Download failed
+            !modelInstalled && spState.errorMessage.isNotEmpty() -> {
+                vpIcon.setColorFilter(Color.parseColor(if (night) "#FCA5A5" else "#B91C1C"))
+                applyBadge("下载失败", "#B91C1C", "#FEF2F2", "#FCA5A5", "#29EF4444")
+                val layoutKey = "B3:$night:${spState.errorMessage}"
+                if (lastVpLayoutKey != layoutKey) {
+                    lastVpLayoutKey = layoutKey
+                    vpProgressBar = null
+                    vpProgressLabel = null
+                    vpBodyContainer.removeAllViews()
+                    vpBodyContainer.addView(TextView(this).apply {
+                        text = spState.errorMessage
+                        textSize = 12f
+                        maxLines = 2
+                        ellipsize = TextUtils.TruncateAt.END
+                        setTextColor(Color.parseColor(if (night) "#FCA5A5" else "#B91C1C"))
+                        background = roundedRect(
+                            Color.parseColor(if (night) "#29EF4444" else "#FEF2F2"),
+                            dp(8).toFloat()
+                        )
+                        setPadding(dp(10), dp(8), dp(10), dp(8))
+                    }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+                    val btnRow = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.END
+                        setPadding(0, dp(10), 0, 0)
+                    }
+                    val mirrorBtn = makeActionPill(
+                        label = "切换镜像源",
+                        fgHex = if (night) "#CBD5E1" else "#475569",
+                        bgHex = if (night) "#1F2736" else "#EEF2F7",
+                        minH = 44
+                    ) { showMirrorSheet() }
+                    val retryBtn = makeActionPill(
+                        label = "重试下载",
+                        fgHex = "#FFFFFF",
+                        bgHex = "#2563EB",
+                        minH = 44
+                    ) { startSpeakerModelDownloadWithNetworkCheck() }
+                    btnRow.addView(
+                        mirrorBtn,
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            marginEnd = dp(8)
+                        }
+                    )
+                    btnRow.addView(
+                        retryBtn,
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    )
+                    vpBodyContainer.addView(btnRow)
+                }
+            }
+
+            // State B1: Model not downloaded
+            !modelInstalled -> {
+                vpIcon.setColorFilter(Color.parseColor(if (night) "#FBBF24" else "#92400E"))
+                applyBadge("未下载 · 28 MB", "#92400E", "#FFFBEB", "#FBBF24", "#24F59E0B")
+                val layoutKey = "B1:$night"
+                if (lastVpLayoutKey != layoutKey) {
+                    lastVpLayoutKey = layoutKey
+                    vpProgressBar = null
+                    vpProgressLabel = null
+                    vpBodyContainer.removeAllViews()
+                    vpBodyContainer.addView(TextView(this).apply {
+                        text = "按需下载离线声纹模型（约 28 MB），下载后可录入本人声音防他人误打断"
+                        textSize = 12.5f
+                        setTextColor(colorOf(R.color.text_secondary))
+                        setLineSpacing(0f, 1.35f)
+                    })
+                    val dlRow = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.END
+                        setPadding(0, dp(10), 0, 0)
+                    }
+                    val dlBtn = makeActionPill(
+                        label = "下载声纹模型 (28 MB)",
+                        fgHex = "#FFFFFF",
+                        bgHex = "#2563EB",
+                        minH = 44
+                    ) { startSpeakerModelDownloadWithNetworkCheck() }
+                    dlRow.addView(dlBtn)
+                    vpBodyContainer.addView(dlRow)
+                }
+            }
+
+            // State C: Installed, not enrolled
+            enrolledCount < VoiceprintMatcher.MIN_ENROLL_SAMPLES -> {
+                vpIcon.setColorFilter(colorOf(R.color.accent_blue))
+                applyBadge("待录入", "#1D4ED8", "#EFF6FF", "#60A5FA", "#243B82F6")
+                val layoutKey = "C:$night"
+                if (lastVpLayoutKey != layoutKey) {
+                    lastVpLayoutKey = layoutKey
+                    vpProgressBar = null
+                    vpProgressLabel = null
+                    vpBodyContainer.removeAllViews()
+                    vpBodyContainer.addView(TextView(this).apply {
+                        text = "离线声纹模型已就绪，朗读 3~5 句完成本人声纹录入（约 20 秒）"
+                        textSize = 12.5f
+                        setTextColor(colorOf(R.color.text_secondary))
+                        setLineSpacing(0f, 1.35f)
+                    })
+                    val enrollBtn = makeActionPill(
+                        label = "开始录入声纹",
+                        fgHex = "#FFFFFF",
+                        bgHex = "#2563EB",
+                        minH = 48
+                    ) { openVoiceprintEnrollSheet(startInVerifyMode = false) }
+                    vpBodyContainer.addView(
+                        enrollBtn,
+                        LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { topMargin = dp(10) }
+                    )
+                    val delModelRow = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_HORIZONTAL
+                        setPadding(0, dp(4), 0, 0)
+                    }
+                    val delModelBtn = TextView(this).apply {
+                        text = "删除模型 (28 MB)"
+                        textSize = 12f
+                        setTextColor(colorOf(R.color.text_muted))
+                        gravity = Gravity.CENTER
+                        minimumHeight = dp(44)
+                        background = selectableRectDrawable()
+                        setPadding(dp(12), dp(8), dp(12), dp(8))
+                        isClickable = true
+                        isFocusable = true
+                        setOnClickListener { confirmDeleteSpeakerModel() }
+                    }
+                    delModelRow.addView(delModelBtn)
+                    vpBodyContainer.addView(delModelRow)
+                }
+            }
+
+            // State D: Enrolled (N sentences)
+            else -> {
+                when {
+                    !bargeEnabled -> {
+                        vpIcon.setColorFilter(colorOf(R.color.text_muted))
+                        applyBadge("已录入 · ${enrolledCount} 句", "#475569", "#EEF2F7", "#CBD5E1", "#1F2736")
+                    }
+                    vpEnabled -> {
+                        vpIcon.setColorFilter(Color.parseColor(if (night) "#34D399" else "#047857"))
+                        applyBadge("已生效 · ${enrolledCount} 句", "#047857", "#ECFDF5", "#34D399", "#2410B981")
+                    }
+                    else -> {
+                        vpIcon.setColorFilter(Color.parseColor(if (night) "#FBBF24" else "#92400E"))
+                        applyBadge("已暂停 · ${enrolledCount} 句", "#92400E", "#FFFBEB", "#FBBF24", "#24F59E0B")
+                    }
+                }
+                val layoutKey = "D:$night:$bargeEnabled:$vpEnabled:$enrolledCount"
+                if (lastVpLayoutKey != layoutKey) {
+                    lastVpLayoutKey = layoutKey
+                    vpProgressBar = null
+                    vpProgressLabel = null
+                    vpBodyContainer.removeAllViews()
+
+                    if (!bargeEnabled) {
+                        vpBodyContainer.addView(
+                            TextView(this).apply {
+                                text = "已暂停 · 开启上方「允许语音打断播报」后自动生效"
+                                textSize = 12f
+                                setTextColor(colorOf(R.color.text_secondary))
+                                background = roundedRect(colorOf(R.color.bg_input), dp(8).toFloat())
+                                setPadding(dp(10), dp(7), dp(10), dp(7))
+                            },
+                            LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT
+                            ).apply { bottomMargin = dp(10) }
+                        )
+                    } else {
+                        val subContent = roundedRect(colorOf(R.color.bg_input), dp(10).toFloat())
+                        val subMask = roundedRect(Color.WHITE, dp(10).toFloat())
+                        val subRipple = RippleDrawable(
+                            ColorStateList.valueOf(withAlpha(colorOf(R.color.accent_blue), 32)),
+                            subContent,
+                            subMask
+                        )
+                        val subSwitchRow = LinearLayout(this).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            minimumHeight = dp(48)
+                            background = subRipple
+                            isClickable = true
+                            isFocusable = true
+                            contentDescription = "仅本人声音可打断播报，${if (vpEnabled) "已开启" else "已关闭"}"
+                            setPadding(dp(12), dp(4), dp(8), dp(4))
+                        }
+                        subSwitchRow.addView(TextView(this).apply {
+                            text = "仅本人声音可打断播报"
+                            textSize = 13.5f
+                            setTypeface(null, Typeface.BOLD)
+                            setTextColor(colorOf(R.color.text_primary))
+                        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            marginEnd = dp(8)
+                        })
+                        val swVp = MaterialSwitch(this).apply {
+                            isChecked = vpEnabled
+                            isClickable = false
+                            isFocusable = false
+                            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                            setOnCheckedChangeListener { _, checked ->
+                                VoiceModelPluginStore.setVoiceprintEnabled(this@VoicePluginSettingsActivity, checked)
+                                if (VoiceSessionService.isRunning()) {
+                                    VoiceSessionService.sendCommand(
+                                        this@VoicePluginSettingsActivity,
+                                        VoiceSessionService.ACTION_REFRESH_PREFS
+                                    )
+                                }
+                                refreshBargeInVoiceprintCard()
+                            }
+                        }
+                        subSwitchRow.setOnClickListener { swVp.isChecked = !swVp.isChecked }
+                        subSwitchRow.addView(swVp)
+                        vpBodyContainer.addView(
+                            subSwitchRow,
+                            LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT
+                            ).apply { bottomMargin = dp(10) }
+                        )
+                    }
+
+                    val actionsRow = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                    val btnVerify = makeActionPill(
+                        label = "试测匹配",
+                        fgHex = if (night) "#60A5FA" else "#1D4ED8",
+                        bgHex = if (night) "#243B82F6" else "#EFF6FF",
+                        minH = 44,
+                        horizPadDp = 6
+                    ) { openVoiceprintEnrollSheet(startInVerifyMode = true) }
+                    val btnReEnroll = makeActionPill(
+                        label = "重新录入",
+                        fgHex = if (night) "#CBD5E1" else "#475569",
+                        bgHex = if (night) "#1F2736" else "#EEF2F7",
+                        minH = 44,
+                        horizPadDp = 6
+                    ) { openVoiceprintEnrollSheet(startInVerifyMode = false) }
+                    val btnDelete = makeActionPill(
+                        label = "删除声纹",
+                        fgHex = if (night) "#FCA5A5" else "#B91C1C",
+                        bgHex = if (night) "#29EF4444" else "#FEF2F2",
+                        minH = 44,
+                        horizPadDp = 6
+                    ) { confirmDeleteVoiceprint() }
+
+                    actionsRow.addView(
+                        btnVerify,
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            marginEnd = dp(8)
+                        }
+                    )
+                    actionsRow.addView(
+                        btnReEnroll,
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            marginEnd = dp(8)
+                        }
+                    )
+                    actionsRow.addView(
+                        btnDelete,
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    )
+                    vpBodyContainer.addView(actionsRow)
+                }
+            }
+        }
+    }
+
+    private fun isOnUnmeteredWifi(): Boolean {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val net = cm.activeNetwork ?: return true
+            val caps = cm.getNetworkCapabilities(net) ?: return true
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            ) {
+                return true
+            }
+            return !caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+        }
+        return true
+    }
+
+    private fun startSpeakerModelDownloadWithNetworkCheck() {
+        if (isOnUnmeteredWifi()) {
+            VoiceModelPluginStore.startSpeakerModelDownload(this)
+            refreshBargeInVoiceprintCard()
+            return
+        }
+        showTrackedSheet {
+            ThemeHelper.showConfirmSheet(
+                context = this,
+                title = "使用移动网络下载",
+                message = "当前未连接 Wi-Fi，下载离线声纹模型约消耗 28 MB 移动流量，是否继续下载？",
+                positiveText = "继续下载 (28 MB)",
+                negativeText = "稍后",
+                onPositive = {
+                    VoiceModelPluginStore.startSpeakerModelDownload(this)
+                    refreshBargeInVoiceprintCard()
+                }
+            )
+        }
+    }
+
+    private fun openVoiceprintEnrollSheet(startInVerifyMode: Boolean) {
+        pendingEnrollVerifyMode = startInVerifyMode
+        if (!isActivityAlive()) return
+        dismissActiveSheet()
+        activeSheet = VoiceprintEnrollSheetHelper.show(
+            activity = this,
+            scope = scope,
+            startInVerifyMode = startInVerifyMode
+        ) {
+            if (isActivityAlive()) {
+                lastVpLayoutKey = ""
+                refreshBargeInVoiceprintCard()
+            }
+        }
+    }
+
+    private fun confirmDeleteSpeakerModel() {
+        showTrackedSheet {
+            ThemeHelper.showConfirmSheet(
+                context = this,
+                title = "删除离线声纹模型",
+                message = "将清理本地约 28 MB 声纹模型文件，不会影响现有离线语音听写模型。后续如需使用可重新按需下载。",
+                positiveText = "删除模型",
+                negativeText = "取消",
+                isDangerous = true,
+                onPositive = {
+                    VoiceModelPluginStore.uninstallSpeakerModel(this)
+                    if (VoiceSessionService.isRunning()) {
+                        VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
+                    }
+                    lastVpLayoutKey = ""
+                    refreshBargeInVoiceprintCard()
+                    Toast.makeText(this, "已清理声纹模型", Toast.LENGTH_SHORT).show()
+                }
+            )
+        }
+    }
+
+    private fun confirmDeleteVoiceprint() {
+        showTrackedSheet {
+            val (sheet, root) = ThemeHelper.createStyledSheet(this)
+            root.addView(
+                ThemeHelper.createSheetHeader(
+                    this,
+                    title = "删除已录入声纹",
+                    subtitle = "删除后播报防打断将自动退回纯声学门控，不保留任何声纹特征"
+                )
+            )
+            val cbAlsoModel = MaterialCheckBox(this).apply {
+                text = "同时清理 28 MB 离线声纹模型"
+                textSize = 13.5f
+                setTextColor(colorOf(R.color.text_primary))
+                isChecked = false
+                minimumHeight = dp(48)
+            }
+            root.addView(
+                cbAlsoModel,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(4); bottomMargin = dp(12) }
+            )
+            val btnRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val btnCancel = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+                text = "取消"
+                minHeight = dp(48)
+                setOnClickListener { sheet.dismiss() }
+            }
+            val btnConfirm = MaterialButton(this).apply {
+                text = "确认删除"
+                minHeight = dp(48)
+                backgroundTintList = ColorStateList.valueOf(colorOf(R.color.danger_fill))
+                setTextColor(Color.WHITE)
+                setOnClickListener {
+                    val alsoModel = cbAlsoModel.isChecked
+                    VoiceprintStore.clear(this@VoicePluginSettingsActivity)
+                    if (alsoModel) {
+                        VoiceModelPluginStore.uninstallSpeakerModel(this@VoicePluginSettingsActivity)
+                    }
+                    if (VoiceSessionService.isRunning()) {
+                        VoiceSessionService.sendCommand(
+                            this@VoicePluginSettingsActivity,
+                            VoiceSessionService.ACTION_REFRESH_PREFS
+                        )
+                    }
+                    sheet.dismiss()
+                    lastVpLayoutKey = ""
+                    refreshBargeInVoiceprintCard()
+                    Toast.makeText(
+                        this@VoicePluginSettingsActivity,
+                        if (alsoModel) "已删除声纹与离线声纹模型" else "已删除本人声纹",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+            btnRow.addView(
+                btnCancel,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(10)
+                }
+            )
+            btnRow.addView(
+                btnConfirm,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            root.addView(btnRow)
+            ThemeHelper.applyBottomSheetInsets(root)
+            sheet.setContentView(root)
+            ThemeHelper.safeShowSheet(this, sheet)
+            sheet
+        }
     }
 
     private fun refreshPcStatus(showToast: Boolean = false) {
@@ -1006,7 +1915,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                     r.tvBadge.text = when {
                         isThisPreviewing && activePreviewState == PreviewPlaybackState.SYNTHESIZING -> "合成中…"
                         isThisPreviewing && activePreviewState == PreviewPlaybackState.PLAYING -> "\u25A0 播报中"
-                        isSelected -> "✓"
+                        isSelected -> "✓\uFE0E"
                         isOriginal -> "当前"
                         else -> ""
                     }
@@ -1156,7 +2065,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                 }
             }
             sheet.setContentView(root)
-            sheet.show()
+            ThemeHelper.safeShowSheet(this, sheet)
             sheet
         }
     }
@@ -1177,72 +2086,11 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                 options = presets.map { (ms, pair) ->
                     val selected = kotlin.math.abs(cur - ms) < 150L
                     ThemeHelper.SheetAction(
-                        title = if (selected) "✓ ${pair.first}" else pair.first,
+                        title = if (selected) "✓\uFE0E ${pair.first}" else pair.first,
                         subtitle = pair.second,
                         onClick = {
                             VoiceModelPluginStore.setEouSilenceMs(this, ms)
                             refreshUi()
-                        }
-                    )
-                }
-            )
-        }
-    }
-
-    private fun showBargeInSettingsSheet() {
-        val enabled = VoiceModelPluginStore.isAutoBargeInEnabled(this)
-        val curSens = VoiceModelPluginStore.getBargeInSensitivity(this)
-        data class BargeChoice(val enable: Boolean, val sens: String, val title: String, val sub: String)
-        val choices = listOf(
-            BargeChoice(
-                true,
-                VoiceModelPluginStore.BARGE_IN_SENS_SENSITIVE,
-                "开启 · 灵敏",
-                "响应约 160–240ms，轻声开口即可打断，适合耳机或安静环境"
-            ),
-            BargeChoice(
-                true,
-                VoiceModelPluginStore.BARGE_IN_SENS_BALANCED,
-                "开启 · 均衡（推荐）",
-                "响应约 200–280ms，兼顾打断速度与外放硬件回声防自激"
-            ),
-            BargeChoice(
-                true,
-                VoiceModelPluginStore.BARGE_IN_SENS_CONSERVATIVE,
-                "开启 · 防误触",
-                "响应约 280–400ms，抬高双讲门限，适合车载或嘈杂外放"
-            ),
-            BargeChoice(
-                false,
-                curSens,
-                "关闭（退回手动打断）",
-                "降级模式：播报期间不自动检测插话，需点击「打断」按钮"
-            )
-        )
-        showTrackedSheet {
-            ThemeHelper.showActionSheet(
-                context = this,
-                title = "说话自动打断",
-                subtitle = "助手播报时检测到你开口自动停止播报；可按环境调节灵敏度或降级为手动打断",
-                options = choices.map { ch ->
-                    val selected = if (ch.enable) (enabled && curSens == ch.sens) else !enabled
-                    ThemeHelper.SheetAction(
-                        title = if (selected) "✓ ${ch.title}" else ch.title,
-                        subtitle = ch.sub,
-                        onClick = {
-                            VoiceModelPluginStore.setAutoBargeInEnabled(this, ch.enable)
-                            if (ch.enable) {
-                                VoiceModelPluginStore.setBargeInSensitivity(this, ch.sens)
-                            }
-                            if (VoiceSessionService.isRunning()) {
-                                VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
-                            }
-                            refreshUi()
-                            Toast.makeText(
-                                this,
-                                "说话自动打断：${VoiceModelPluginStore.getBargeInSummary(this)}",
-                                Toast.LENGTH_SHORT
-                            ).show()
                         }
                     )
                 }
@@ -1264,7 +2112,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                 options = choices.map { (on, pair) ->
                     val selected = enabled == on
                     ThemeHelper.SheetAction(
-                        title = if (selected) "✓ ${pair.first}" else pair.first,
+                        title = if (selected) "✓\uFE0E ${pair.first}" else pair.first,
                         subtitle = pair.second,
                         onClick = {
                             VoiceModelPluginStore.setMutedSpeechReminderEnabled(this, on)
@@ -1298,7 +2146,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                 options = choices.map { (on, pair) ->
                     val selected = enabled == on
                     ThemeHelper.SheetAction(
-                        title = if (selected) "✓ ${pair.first}" else pair.first,
+                        title = if (selected) "✓\uFE0E ${pair.first}" else pair.first,
                         subtitle = pair.second,
                         onClick = {
                             VoiceModelPluginStore.setPerfTraceEnabled(this, on, markDirty = true)
@@ -1346,7 +2194,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                 subtitle = "不影响端侧实时识别；仅在提交闸门拦截车机或手机导航干扰",
                 options = options.map { (mode, title, sub) ->
                     ThemeHelper.SheetAction(
-                        title = if (mode == cur) "✓ $title" else title,
+                        title = if (mode == cur) "✓\uFE0E $title" else title,
                         subtitle = sub,
                         onClick = {
                             VoiceModelPluginStore.setNavFilterMode(this, mode)
@@ -1376,7 +2224,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
             val race = raceMap[opt.url]
             val speedTag = when {
                 race == null -> ""
-                race.ok && opt.url == fastestUrl -> " · ⚡ 最快 ${race.latencyMs}ms"
+                race.ok && opt.url == fastestUrl -> " · 最快 ${race.latencyMs}ms"
                 race.ok -> " · ${race.latencyMs}ms"
                 else -> " · ${race.error.ifBlank { "不可用" }}"
             }
@@ -1397,7 +2245,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
 
         actions.add(
             ThemeHelper.SheetAction(
-                title = "⚡ 立即竞速测速",
+                title = "立即竞速测速",
                 subtitle = "并发测试以上全部 ${options.size} 个镜像源的实际下载速度",
                 onClick = { runMirrorSpeedTest() }
             )
@@ -1528,7 +2376,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                 subtitle = "默认走轻量前厅（先讨论整理、省主模型额度、确认再派单）；需要直接对话主会话时可切直通",
                 options = listOf(
                     ThemeHelper.SheetAction(
-                        title = if (isLight) "✓ 轻量前厅 · 省额度极速闲聊（默认）" else "轻量前厅 · 省额度极速闲聊（默认）",
+                        title = if (isLight) "✓\uFE0E 轻量前厅 · 省额度极速闲聊（默认）" else "轻量前厅 · 省额度极速闲聊（默认）",
                         subtitle = "走独立轻量模型 1~2 秒快速响应、物理只读省主模型额度，确认后再派单给主会话",
                         onClick = {
                             VoiceModelPluginStore.setEngineMode(this, VoiceModelPluginStore.ENGINE_LIGHT_HTTP)
@@ -1538,7 +2386,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                         }
                     ),
                     ThemeHelper.SheetAction(
-                        title = if (isDirect) "✓ 主会话直通 · 需求整理模式" else "主会话直通 · 需求整理模式",
+                        title = if (isDirect) "✓\uFE0E 主会话直通 · 需求整理模式" else "主会话直通 · 需求整理模式",
                         subtitle = "直接发给当前主会话：100% 完整上下文、先口头理需求不动手、确认后派子 Agent 后台开整、回复自动口语播报",
                         onClick = {
                             VoiceModelPluginStore.setEngineMode(this, VoiceModelPluginStore.ENGINE_DIRECT_MAIN)
@@ -1678,7 +2526,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
             fun buildFormatChip(id: String, label: String): TextView {
                 val initSelected = selectedFormat == id
                 return TextView(this).apply {
-                    text = if (initSelected) "$label  ✓" else label
+                    text = if (initSelected) "$label  ✓\uFE0E" else label
                     textSize = 13f
                     setTypeface(typeface, Typeface.BOLD)
                     gravity = Gravity.CENTER
@@ -1786,7 +2634,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                         view.tag = sel
                         view.background = makeChoiceBg(sel)
                     }
-                    view.text = if (sel) "$label  ✓" else label
+                    view.text = if (sel) "$label  ✓\uFE0E" else label
                     view.setTextColor(if (sel) badgeAccentColor else colorOf(R.color.text_primary))
                 }
                 updateKeyHint()
@@ -1979,7 +2827,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                 if (activeSheet === sheet) activeSheet = null
             }
             sheet.setContentView(root)
-            sheet.show()
+            ThemeHelper.safeShowSheet(this, sheet)
             sheet
         }
     }

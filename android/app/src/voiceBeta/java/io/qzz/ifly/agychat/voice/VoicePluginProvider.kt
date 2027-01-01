@@ -21,6 +21,7 @@ import io.qzz.ifly.agychat.data.DiagLogStore
 object VoicePluginProvider {
     fun isSupportedInBuild(): Boolean = true
     fun createEngine(): VoicePluginEngine = SherpaVoicePluginEngine()
+    fun createSpeakerVerifyEngine(): SpeakerVerifyEngine = SherpaSpeakerVerifyEngine()
 }
 
 private class SherpaVoicePluginEngine : VoicePluginEngine {

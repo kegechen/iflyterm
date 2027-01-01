@@ -6,6 +6,8 @@ package io.qzz.ifly.agychat.voice
 object VoicePluginProvider {
     fun isSupportedInBuild(): Boolean = false
 
+    fun createSpeakerVerifyEngine(): SpeakerVerifyEngine = StandardSpeakerVerifyEngine()
+
     fun createEngine(): VoicePluginEngine = object : VoicePluginEngine {
         override fun isRuntimeAvailable(): Boolean = false
         override fun initialize(files: VoicePluginEngine.InstalledModelFiles, sampleRate: Int) {

@@ -104,11 +104,16 @@ class VoiceCallActivity : AppCompatActivity() {
     private lateinit var drivingModeBtn: ImageButton
     private lateinit var voicePickerPill: TextView
 
-    // Top 3-pill hardware & link status bar
+    // Top hardware & link status bar (conditional 4th pill hwBargeInGuardPill hidden by default)
     private lateinit var hardwareStatusScroll: HorizontalScrollView
     private lateinit var hwAudioRoutePill: TextView
     private lateinit var hwMicStatusPill: TextView
+    private lateinit var hwBargeInGuardPill: TextView
     private lateinit var hwLinkStatusPill: TextView
+    private var lastHandledNoiseRejectAtMs: Long = 0L
+    private var lastHandledGrayZoneAtMs: Long = 0L
+    private var tempGuardHintUntilMs: Long = 0L
+    private var tempGuardHintText: String = ""
 
     private lateinit var orbContainer: LinearLayout
     private lateinit var orbStack: FrameLayout
@@ -211,6 +216,8 @@ class VoiceCallActivity : AppCompatActivity() {
     private var baseTopBarTopPad: Int = 0
     private var baseBottomDockBottomPad: Int = 0
 
+    private var tempGuardHintJob: Job? = null
+
     private val darkIconTint = 0xFF0F172A.toInt()
     private val lightIconTint = Color.WHITE
 
@@ -280,7 +287,7 @@ class VoiceCallActivity : AppCompatActivity() {
         val voiceOpt = VoiceModelPluginStore.getTtsVoiceOption(this)
         headerTitleText.text = name
         orbCenterText.text = name.take(4)
-        voicePickerPill.text = "${voiceOpt.shortLabel} ▾"
+        voicePickerPill.text = "${voiceOpt.shortLabel} ▾\uFE0E"
         voicePickerPill.contentDescription = "切换播报音色，当前${voiceOpt.shortLabel}"
         if (micPermissionDenied &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
@@ -343,6 +350,8 @@ class VoiceCallActivity : AppCompatActivity() {
         decisionSubmitJob = null
         undoDraftJob?.cancel()
         undoDraftJob = null
+        tempGuardHintJob?.cancel()
+        tempGuardHintJob = null
         VoiceAudioRouteSheet.dismissIfShowing()
         runCatching { activeSheet?.dismiss() }
         activeSheet = null
@@ -421,10 +430,10 @@ class VoiceCallActivity : AppCompatActivity() {
             options = options.map { opt ->
                 val selected = opt.id == curId
                 ThemeHelper.SheetAction(
-                    title = if (selected) "✓ ${opt.label}" else opt.label,
+                    title = if (selected) "✓\uFE0E ${opt.label}" else opt.label,
                     onClick = {
                         VoiceModelPluginStore.setTtsVoice(this, opt.id)
-                        voicePickerPill.text = "${opt.shortLabel} ▾"
+                        voicePickerPill.text = "${opt.shortLabel} ▾\uFE0E"
                         voicePickerPill.contentDescription = "切换播报音色，当前${opt.shortLabel}"
                         if (VoiceSessionService.isRunning()) {
                             VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
@@ -439,6 +448,9 @@ class VoiceCallActivity : AppCompatActivity() {
     private fun toggleDrivingBlindMode() {
         drivingBlindMode = !drivingBlindMode
         VoiceModelPluginStore.setDrivingBlindMode(this, drivingBlindMode)
+        if (VoiceSessionService.isRunning()) {
+            VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
+        }
         applyDrivingModeLayout(latestUiState)
         Toast.makeText(
             this,
@@ -514,7 +526,7 @@ class VoiceCallActivity : AppCompatActivity() {
             setOnClickListener { toggleDrivingBlindMode() }
         }
         voicePickerPill = TextView(this).apply {
-            text = "${voiceOpt.shortLabel} ▾"
+            text = "${voiceOpt.shortLabel} ▾\uFE0E"
             textSize = 11.5f
             setTextColor(0xFFE2E8F0.toInt())
             gravity = Gravity.CENTER
@@ -594,6 +606,10 @@ class VoiceCallActivity : AppCompatActivity() {
                 true
             }
         }
+        hwBargeInGuardPill = createHardwarePill("声纹保护", R.drawable.ic_voice_speaker_id, 0xFF0F2A24.toInt(), 0xFF34D399.toInt()) {
+            VoiceAudioRouteSheet.show(this, scrollToBargeIn = true)
+        }.apply { visibility = View.GONE }
+
         hwLinkStatusPill = createHardwarePill("重连中…", R.drawable.ic_voice_offline, 0xFF2E2212.toInt(), 0xFFFBBF24.toInt()) {
             Toast.makeText(this, "正在自动恢复语音链路，断网期间本地听写仍可正常记录", Toast.LENGTH_SHORT).show()
         }.apply { visibility = View.GONE }
@@ -602,6 +618,9 @@ class VoiceCallActivity : AppCompatActivity() {
             marginEnd = dp(8)
         })
         hwRow.addView(hwMicStatusPill, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            marginEnd = dp(8)
+        })
+        hwRow.addView(hwBargeInGuardPill, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
             marginEnd = dp(8)
         })
         hwRow.addView(hwLinkStatusPill, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
@@ -1513,7 +1532,12 @@ class VoiceCallActivity : AppCompatActivity() {
             else -> st.statusHint.ifBlank { "直接开口说话，按住左下角可防长停顿早切" }
         }
         drivingBigCaptionText.text = mainText
+        val nowMs = System.currentTimeMillis()
+        val guardHintActive = st.phase == VoiceSessionService.Phase.SPEAKING &&
+            nowMs < tempGuardHintUntilMs &&
+            tempGuardHintText.isNotEmpty()
         drivingSubStatusText.text = when {
+            guardHintActive -> tempGuardHintText
             st.pttHolding -> "松手后立即发送本段语音"
             muted -> "静默监听模式（电脑新消息仍会自动播报）"
             st.freeThinkingMode -> "自由思考防早切已开 · 按住左下可连续长说"
@@ -1631,6 +1655,89 @@ class VoiceCallActivity : AppCompatActivity() {
                     0x4434D399,
                     "当前$label，点击静音，长按切换自由思考长停顿"
                 )
+            }
+        }
+
+        // 2b. Conditional Barge-in / Voiceprint guard pill (strictly GONE in default state!)
+        when {
+            !st.bargeInEnabled -> {
+                hwBargeInGuardPill.visibility = View.VISIBLE
+                updateHardwarePill(
+                    hwBargeInGuardPill,
+                    "禁止打断",
+                    R.drawable.ic_voice_bargein_off,
+                    0xFF2A2214.toInt(),
+                    0xFFFCD34D.toInt(),
+                    0xFFD97706.toInt(),
+                    "播报防打断：已禁止语音自动打断，点击调整"
+                )
+            }
+            st.voiceprintActive && st.bargeInSensitivity == VoiceBargeInConfig.BargeInSensitivity.CONSERVATIVE -> {
+                hwBargeInGuardPill.visibility = View.VISIBLE
+                updateHardwarePill(
+                    hwBargeInGuardPill,
+                    "声纹 · 保守",
+                    R.drawable.ic_voice_speaker_id,
+                    0xFF0F292B.toInt(),
+                    0xFF5EEAD4.toInt(),
+                    0xFF10B981.toInt(),
+                    "播报防打断：本人声纹保护已生效（保守档），点击调整"
+                )
+            }
+            st.voiceprintActive -> {
+                hwBargeInGuardPill.visibility = View.VISIBLE
+                updateHardwarePill(
+                    hwBargeInGuardPill,
+                    "声纹保护",
+                    R.drawable.ic_voice_speaker_id,
+                    0xFF0F2A24.toInt(),
+                    0xFF34D399.toInt(),
+                    0xFF10B981.toInt(),
+                    "播报防打断：本人声纹保护已生效，点击调整"
+                )
+            }
+            else -> {
+                hwBargeInGuardPill.visibility = View.GONE
+            }
+        }
+
+        // Non-intrusive statusLine / drivingSubStatus feedback for filtered noise & gray-zone anti-lockout
+        // Always advance cursors with freshness gates (5s gray-zone / 3s noise-reject) so Activity recreate
+        // never replays stale timestamps and gray-zone never triggers a ghost 1.8s hint after 4.0s.
+        val nowMs = System.currentTimeMillis()
+        var hintDelayMs = 0L
+        if (st.lastGrayZoneHintAtMs > lastHandledGrayZoneAtMs && st.lastGrayZoneHintAtMs > 0L) {
+            val ageMs = nowMs - st.lastGrayZoneHintAtMs
+            lastHandledGrayZoneAtMs = st.lastGrayZoneHintAtMs
+            lastHandledNoiseRejectAtMs = maxOf(lastHandledNoiseRejectAtMs, st.lastNoiseOrSpeakerRejectedAtMs)
+            if (ageMs in 0L..5000L) {
+                tempGuardHintText = "环境较吵未认出声纹，可点屏幕打断或补充声纹"
+                tempGuardHintUntilMs = nowMs + 4000L
+                hintDelayMs = 4050L
+            }
+        } else if (st.lastNoiseOrSpeakerRejectedAtMs > lastHandledNoiseRejectAtMs && st.lastNoiseOrSpeakerRejectedAtMs > 0L) {
+            val ageMs = nowMs - st.lastNoiseOrSpeakerRejectedAtMs
+            lastHandledNoiseRejectAtMs = st.lastNoiseOrSpeakerRejectedAtMs
+            if (ageMs in 0L..3000L && nowMs >= tempGuardHintUntilMs) {
+                tempGuardHintText = "已过滤非本人或噪音，继续播报"
+                tempGuardHintUntilMs = nowMs + 1800L
+                hintDelayMs = 1850L
+            }
+        }
+        if (hintDelayMs > 0L) {
+            tempGuardHintJob?.cancel()
+            tempGuardHintJob = scope.launch {
+                delay(hintDelayMs)
+                if (!isFinishing && !isDestroyed) {
+                    val cur = latestUiState
+                    if (System.currentTimeMillis() >= tempGuardHintUntilMs) {
+                        tempGuardHintText = ""
+                        statusLineText.text = cur.statusHint
+                        if (drivingBlindMode) {
+                            renderDrivingCaption(cur)
+                        }
+                    }
+                }
             }
         }
 
@@ -2263,7 +2370,7 @@ class VoiceCallActivity : AppCompatActivity() {
                 headerTitleText.text = activeName
                 orbCenterText.text = activeName.take(4)
                 if (st.ttsVoiceLabel.isNotBlank()) {
-                    voicePickerPill.text = "${st.ttsVoiceLabel} ▾"
+                    voicePickerPill.text = "${st.ttsVoiceLabel} ▾\uFE0E"
                     voicePickerPill.contentDescription = "切换播报音色，当前${st.ttsVoiceLabel}"
                 }
 
@@ -2306,7 +2413,10 @@ class VoiceCallActivity : AppCompatActivity() {
                         st.phase
                     }
                     updateOrbAnimation(orbPhase)
-                    statusLineText.text = st.statusHint
+                    val guardHintActive = st.phase == VoiceSessionService.Phase.SPEAKING &&
+                        System.currentTimeMillis() < tempGuardHintUntilMs &&
+                        tempGuardHintText.isNotEmpty()
+                    statusLineText.text = if (guardHintActive) tempGuardHintText else st.statusHint
                     orbStack.contentDescription = if (st.running) {
                         "语音通话球，点击立即发送当前语音"
                     } else {

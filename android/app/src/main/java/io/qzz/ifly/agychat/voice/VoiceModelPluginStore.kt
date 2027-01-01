@@ -66,6 +66,7 @@ object VoiceModelPluginStore {
     private const val KEY_ENGINE_MODE = "voice_engine_mode_v2"
     private const val KEY_AUTO_BARGE_IN_ENABLED = "auto_barge_in_enabled"
     private const val KEY_BARGE_IN_SENSITIVITY = "barge_in_sensitivity"
+    private const val KEY_VOICEPRINT_ENABLED = "voiceprint_enabled"
     private const val KEY_MUTED_SPEECH_REMINDER_ENABLED = "muted_speech_reminder_enabled"
     private const val KEY_NAV_FILTER_MODE = "nav_filter_mode"
     private const val KEY_PERF_TRACE_ENABLED = "voice_perf_trace_enabled"
@@ -300,6 +301,227 @@ object VoiceModelPluginStore {
         val cur = _installState.value
         if (!cur.active && (cur.completedPackId.isNotEmpty() || cur.errorMessage.isNotEmpty())) {
             _installState.value = BackgroundInstallState(active = false)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // On-Demand Speaker Verification Model (3D-Speaker CAM++ ~28MB, isolated dir)
+    // -------------------------------------------------------------------------
+
+    const val SPEAKER_MODEL_DIR_ID = "campplus_zh_v1"
+    const val SPEAKER_MODEL_SIZE_MB = 28
+
+    data class SpeakerModelInstallState(
+        val active: Boolean = false,
+        val verifying: Boolean = false,
+        val stage: String = "",
+        val bytesDone: Long = 0L,
+        val bytesTotal: Long = 0L,
+        val completed: Boolean = false,
+        val errorMessage: String = ""
+    )
+
+    private val _speakerModelInstallState = MutableStateFlow(SpeakerModelInstallState())
+    val speakerModelInstallState: StateFlow<SpeakerModelInstallState> = _speakerModelInstallState
+
+    private val speakerInstallRunSeq = AtomicLong(0L)
+    private val activeSpeakerDownloadCall = AtomicReference<Call?>(null)
+    private val activeSpeakerRaceCalls = CopyOnWriteArrayList<Call>()
+    @Volatile
+    private var speakerInstallJob: Job? = null
+
+    val SPEAKER_MODEL_ARTIFACT = ModelArtifact(
+        fileName = "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx",
+        officialUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx",
+        mirrorUrls = listOf(
+            "https://gh-proxy.org/https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx",
+            "https://edgeone.gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx",
+            "https://cdn.gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx",
+            "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
+        ),
+        sha256 = "e6af4d4c444f3dab01d991bb9b7d5af98eb979e329f6c8880a19d5553561ed25",
+        sizeBytes = 28_281_139L,
+        isTarBz2 = false
+    )
+
+    fun speakerModelsRootDir(context: Context): File = File(context.filesDir, "voice_speaker_models")
+
+    /**
+     * Resolves the verified on-device speaker verification `.onnx` model, enforcing existence,
+     * exact byte size, `.installed.json` SHA-256 match, and optional real disk SHA-256 verification
+     * (pass `verifyDiskSha256 = true` on IO threads before loading into Sherpa-ONNX).
+     */
+    fun resolveSpeakerModelFile(context: Context, verifyDiskSha256: Boolean = false): File? {
+        val dir = File(speakerModelsRootDir(context), SPEAKER_MODEL_DIR_ID)
+        if (!dir.isDirectory) return null
+        val modelFile = File(dir, "model.onnx")
+        if (!modelFile.isFile || modelFile.length() != SPEAKER_MODEL_ARTIFACT.sizeBytes) return null
+        val marker = File(dir, ".installed.json")
+        if (!marker.isFile) return null
+        val meta = runCatching { JSONObject(marker.readText()) }.getOrNull() ?: return null
+        val expectedSha = SPEAKER_MODEL_ARTIFACT.sha256.lowercase(Locale.US)
+        val installedSha = meta.optString("sha256", "").trim().lowercase(Locale.US)
+        if (installedSha != expectedSha) return null
+        if (verifyDiskSha256) {
+            val diskSha = runCatching { computeFileSha256(modelFile).lowercase(Locale.US) }.getOrNull() ?: return null
+            if (diskSha != expectedSha) return null
+        }
+        return modelFile
+    }
+
+    fun isSpeakerModelInstalled(context: Context): Boolean = resolveSpeakerModelFile(context) != null
+
+    fun uninstallSpeakerModel(context: Context) {
+        cancelSpeakerModelDownload()
+        runCatching { File(speakerModelsRootDir(context), SPEAKER_MODEL_DIR_ID).deleteRecursively() }
+    }
+
+    fun startSpeakerModelDownload(context: Context) {
+        val appCtx = context.applicationContext
+        val cur = _speakerModelInstallState.value
+        if (cur.active) return
+        val runId = speakerInstallRunSeq.incrementAndGet()
+        speakerInstallJob?.cancel()
+        _speakerModelInstallState.value = SpeakerModelInstallState(
+            active = true,
+            stage = "正在测速镜像源...",
+            bytesDone = 0L,
+            bytesTotal = SPEAKER_MODEL_ARTIFACT.sizeBytes
+        )
+        speakerInstallJob = bgScope.launch {
+            try {
+                installSpeakerModel(
+                    context = appCtx,
+                    isCancelled = { speakerInstallRunSeq.get() != runId || !isActive }
+                ) { stage, done, total, verifying ->
+                    if (speakerInstallRunSeq.get() == runId) {
+                        _speakerModelInstallState.value = SpeakerModelInstallState(
+                            active = true,
+                            verifying = verifying,
+                            stage = stage,
+                            bytesDone = done,
+                            bytesTotal = if (total > 0L) total else SPEAKER_MODEL_ARTIFACT.sizeBytes
+                        )
+                    }
+                }
+                if (speakerInstallRunSeq.get() == runId) {
+                    _speakerModelInstallState.value = SpeakerModelInstallState(
+                        active = false,
+                        completed = true
+                    )
+                }
+            } catch (ce: CancellationException) {
+                if (speakerInstallRunSeq.get() == runId) {
+                    _speakerModelInstallState.value = SpeakerModelInstallState(active = false)
+                }
+                throw ce
+            } catch (t: Throwable) {
+                if (speakerInstallRunSeq.get() == runId) {
+                    _speakerModelInstallState.value = SpeakerModelInstallState(
+                        active = false,
+                        errorMessage = t.message ?: "声纹模型下载失败，请检查网络或切换镜像源"
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelSpeakerModelDownload() {
+        speakerInstallRunSeq.incrementAndGet()
+        speakerInstallJob?.cancel()
+        speakerInstallJob = null
+        runCatching { activeSpeakerDownloadCall.getAndSet(null)?.cancel() }
+        for (c in activeSpeakerRaceCalls) {
+            runCatching { c.cancel() }
+        }
+        activeSpeakerRaceCalls.clear()
+        _speakerModelInstallState.value = SpeakerModelInstallState(active = false)
+    }
+
+    fun clearSpeakerModelFeedback() {
+        val cur = _speakerModelInstallState.value
+        if (!cur.active && (cur.completed || cur.errorMessage.isNotEmpty())) {
+            _speakerModelInstallState.value = SpeakerModelInstallState(active = false)
+        }
+    }
+
+    fun installSpeakerModel(
+        context: Context,
+        isCancelled: () -> Boolean = { false },
+        onProgress: (stage: String, bytesDone: Long, bytesTotal: Long, verifying: Boolean) -> Unit
+    ): File {
+        validateArtifactStrict(SPEAKER_MODEL_ARTIFACT)
+        val root = speakerModelsRootDir(context).apply { mkdirs() }
+        val tmpDir = File(root, ".tmp_${SPEAKER_MODEL_DIR_ID}_${System.currentTimeMillis()}")
+        val finalDir = File(root, SPEAKER_MODEL_DIR_ID)
+        val cacheDir = File(root, ".dl_cache").apply { mkdirs() }
+        try {
+            if (isCancelled()) throw CancellationException("下载已取消")
+            tmpDir.mkdirs()
+
+            val allCount = allMirrorOptions(context).size
+            onProgress("正在测速 $allCount 个镜像源...", 0L, SPEAKER_MODEL_ARTIFACT.sizeBytes, false)
+            val raced = raceMirrorsBlocking(
+                context = context,
+                sampleOfficialUrl = SPEAKER_MODEL_ARTIFACT.officialUrl,
+                forceFresh = false,
+                isCancelled = isCancelled,
+                raceCallsRegistry = activeSpeakerRaceCalls
+            )
+            if (isCancelled()) throw CancellationException("下载已取消")
+            val winner = raced.firstOrNull { it.ok }
+            val winnerTag = if (winner != null) "（${winner.option.shortName}）" else ""
+            val orderedMirrors = raced.map { it.option.url }
+
+            val partFile = File(cacheDir, "${SPEAKER_MODEL_DIR_ID}.onnx.part")
+            downloadWithResumeAndVerify(
+                artifact = SPEAKER_MODEL_ARTIFACT,
+                destFile = partFile,
+                orderedMirrorUrls = orderedMirrors,
+                stageLabel = "下载声纹模型 (28 MB)",
+                isCancelled = isCancelled,
+                callRef = activeSpeakerDownloadCall
+            ) { done, total ->
+                val verifying = total > 0L && done >= total
+                val label = if (verifying) "正在校验 SHA-256..." else "正在下载声纹模型$winnerTag"
+                onProgress(label, done, total, verifying)
+            }
+            if (isCancelled()) throw CancellationException("下载已取消")
+
+            onProgress("正在原子写入模型...", SPEAKER_MODEL_ARTIFACT.sizeBytes, SPEAKER_MODEL_ARTIFACT.sizeBytes, true)
+            val targetModel = File(tmpDir, "model.onnx")
+            partFile.copyTo(targetModel, overwrite = true)
+            val marker = JSONObject().apply {
+                put("model_id", VoiceprintMatcher.DEFAULT_MODEL_ID)
+                put("dir_id", SPEAKER_MODEL_DIR_ID)
+                put("sha256", SPEAKER_MODEL_ARTIFACT.sha256)
+                put("size_bytes", targetModel.length())
+                put("installed_at_ms", System.currentTimeMillis())
+            }
+            File(tmpDir, ".installed.json").writeText(marker.toString(2))
+
+            val backupDir = File(root, ".bak_${SPEAKER_MODEL_DIR_ID}_${System.currentTimeMillis()}")
+            var movedOldToBackup = false
+            if (finalDir.exists()) {
+                if (finalDir.renameTo(backupDir)) {
+                    movedOldToBackup = true
+                } else {
+                    finalDir.deleteRecursively()
+                }
+            }
+            if (!tmpDir.renameTo(finalDir)) {
+                if (movedOldToBackup && backupDir.exists()) {
+                    runCatching { backupDir.renameTo(finalDir) }
+                }
+                throw IOException("原子切换声纹模型目录失败")
+            }
+            runCatching { backupDir.deleteRecursively() }
+            runCatching { partFile.delete() }
+            return resolveSpeakerModelFile(context)
+                ?: throw IOException("声纹模型校验落盘失败")
+        } catch (t: Throwable) {
+            runCatching { tmpDir.deleteRecursively() }
+            throw t
         }
     }
 
@@ -561,7 +783,8 @@ object VoiceModelPluginStore {
         context: Context,
         sampleOfficialUrl: String = vadArtifact.officialUrl,
         forceFresh: Boolean = false,
-        isCancelled: () -> Boolean = { false }
+        isCancelled: () -> Boolean = { false },
+        raceCallsRegistry: CopyOnWriteArrayList<Call> = activeRaceCalls
     ): List<MirrorRaceResult> {
         if (isCancelled()) throw CancellationException("测速已取消")
         val options = allMirrorOptions(context)
@@ -606,7 +829,7 @@ object VoiceModelPluginStore {
                         .build()
                     call = probeHttpClient.newCall(req)
                     probeCalls.add(call)
-                    activeRaceCalls.add(call)
+                    raceCallsRegistry.add(call)
                     if (raceEnded.get() || isCancelled()) {
                         call.cancel()
                         return@Thread
@@ -659,7 +882,7 @@ object VoiceModelPluginStore {
                 } finally {
                     call?.let {
                         probeCalls.remove(it)
-                        activeRaceCalls.remove(it)
+                        raceCallsRegistry.remove(it)
                     }
                     allDone.countDown()
                 }
@@ -674,7 +897,7 @@ object VoiceModelPluginStore {
                 raceEnded.set(true)
                 for (c in probeCalls) {
                     runCatching { c.cancel() }
-                    activeRaceCalls.remove(c)
+                    raceCallsRegistry.remove(c)
                 }
                 throw CancellationException("测速已取消")
             }
@@ -689,7 +912,7 @@ object VoiceModelPluginStore {
         raceEnded.set(true)
         for (c in probeCalls) {
             runCatching { c.cancel() }
-            activeRaceCalls.remove(c)
+            raceCallsRegistry.remove(c)
         }
         if (isCancelled()) {
             throw CancellationException("测速已取消")
@@ -813,6 +1036,28 @@ object VoiceModelPluginStore {
             else -> BARGE_IN_SENS_BALANCED
         }
         prefs(context).edit().putString(KEY_BARGE_IN_SENSITIVITY, norm).apply()
+    }
+
+    fun getBargeInSensitivityEnum(context: Context): VoiceBargeInConfig.BargeInSensitivity =
+        VoiceBargeInConfig.BargeInSensitivity.fromPref(getBargeInSensitivity(context))
+
+    fun setBargeInSensitivityEnum(context: Context, sensitivity: VoiceBargeInConfig.BargeInSensitivity) {
+        setBargeInSensitivity(context, sensitivity.prefValue)
+    }
+
+    fun isVoiceprintEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_VOICEPRINT_ENABLED, true)
+
+    fun setVoiceprintEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_VOICEPRINT_ENABLED, enabled).apply()
+    }
+
+    fun isVoiceprintEffectivelyActive(context: Context): Boolean {
+        if (!VoicePluginProvider.isSupportedInBuild()) return false
+        if (!isAutoBargeInEnabled(context)) return false
+        if (!isVoiceprintEnabled(context)) return false
+        if (!isSpeakerModelInstalled(context)) return false
+        return VoiceprintStore.isEnrolled(context)
     }
 
     fun getBargeInSummary(context: Context): String {
@@ -1178,6 +1423,7 @@ object VoiceModelPluginStore {
         orderedMirrorUrls: List<String>,
         stageLabel: String,
         isCancelled: () -> Boolean = { false },
+        callRef: AtomicReference<Call?> = activeDownloadCall,
         onProgress: (Long, Long) -> Unit
     ) {
         if (isCancelled()) throw CancellationException("下载已取消")
@@ -1206,7 +1452,7 @@ object VoiceModelPluginStore {
             if (isCancelled()) throw CancellationException("下载已取消")
             if (!url.startsWith("https://", ignoreCase = true)) continue
             try {
-                downloadSingleUrlWithResume(url, destFile, artifact.sizeBytes, isCancelled, onProgress)
+                downloadSingleUrlWithResume(url, destFile, artifact.sizeBytes, isCancelled, callRef, onProgress)
                 if (isCancelled()) throw CancellationException("下载已取消")
                 val actualSha = computeFileSha256(destFile)
                 if (!actualSha.equals(artifact.sha256, ignoreCase = true)) {
@@ -1239,6 +1485,7 @@ object VoiceModelPluginStore {
         destFile: File,
         expectedBytes: Long,
         isCancelled: () -> Boolean,
+        callRef: AtomicReference<Call?> = activeDownloadCall,
         onProgress: (Long, Long) -> Unit
     ) {
         if (isCancelled()) throw CancellationException("下载已取消")
@@ -1248,10 +1495,10 @@ object VoiceModelPluginStore {
             reqBuilder.header("Range", "bytes=$existingLen-")
         }
         val call = httpClient.newCall(reqBuilder.build())
-        activeDownloadCall.set(call)
+        callRef.set(call)
         if (isCancelled()) {
             call.cancel()
-            activeDownloadCall.compareAndSet(call, null)
+            callRef.compareAndSet(call, null)
             throw CancellationException("下载已取消")
         }
         try {
@@ -1295,7 +1542,7 @@ object VoiceModelPluginStore {
                 }
             }
         } finally {
-            activeDownloadCall.compareAndSet(call, null)
+            callRef.compareAndSet(call, null)
         }
     }
 
