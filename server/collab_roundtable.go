@@ -498,8 +498,8 @@ func (m *roundtableManager) defaultDeliverSeat(ctx context.Context, seat Roundta
 	if seat.HostHandle != "" {
 		return roundtableDeliverResult{Err: errors.New("跨主机圆桌席位需通过联邦通道发送")}
 	}
-	if busy, _ := m.mgr.inspectLocalPeerMainBusy(seat.ConversationID, seat.WTPID, m.getCachedTitle); busy && m.mgr.queues != nil {
-		_, _, _, qerr := m.mgr.queues.EnqueuePeerMessage(seat.ConversationID, seat.WTPID, prompt, "", env, nil)
+	if busy, _ := m.mgr.inspectLocalPeerMainBusy(seat.ConversationID, seat.WTPID, m.getCachedTitle); busy {
+		_, _, _, qerr := m.mgr.getPeerMailbox().Enqueue(seat.ConversationID, seat.WTPID, prompt, "", env, nil)
 		if qerr != nil {
 			return roundtableDeliverResult{Err: qerr}
 		}
@@ -514,20 +514,22 @@ func (m *roundtableManager) defaultDeliverSeat(ctx context.Context, seat Roundta
 }
 
 func (m *roundtableManager) removeQueuedPromptByReqID(seat RoundtableSeat, reqID string) int {
-	if m.mgr == nil || m.mgr.queues == nil || seat.HostHandle != "" || strings.TrimSpace(reqID) == "" {
+	if m.mgr == nil || seat.HostHandle != "" || strings.TrimSpace(reqID) == "" {
 		return 0
 	}
-	removedCount := 0
-	for _, qItem := range m.mgr.queues.List(seat.ConversationID, seat.WTPID) {
-		matches := false
-		if qItem.PeerEnvelope != nil && strings.EqualFold(strings.TrimSpace(qItem.PeerEnvelope.ReqID), reqID) {
-			matches = true
-		} else if strings.Contains(strings.ToUpper(qItem.Text), "["+strings.ToUpper(reqID)+"]") {
-			matches = true
-		}
-		if matches {
-			if _, removed, _ := m.mgr.queues.Remove(seat.ConversationID, seat.WTPID, qItem.ID); removed {
-				removedCount++
+	removedCount := m.mgr.getPeerMailbox().RemoveByReqID(seat.ConversationID, seat.WTPID, reqID)
+	if m.mgr.queues != nil {
+		for _, qItem := range m.mgr.queues.List(seat.ConversationID, seat.WTPID) {
+			matches := false
+			if qItem.PeerEnvelope != nil && strings.EqualFold(strings.TrimSpace(qItem.PeerEnvelope.ReqID), reqID) {
+				matches = true
+			} else if strings.Contains(strings.ToUpper(qItem.Text), "["+strings.ToUpper(reqID)+"]") {
+				matches = true
+			}
+			if matches {
+				if _, removed, _ := m.mgr.queues.Remove(seat.ConversationID, seat.WTPID, qItem.ID); removed {
+					removedCount++
+				}
 			}
 		}
 	}

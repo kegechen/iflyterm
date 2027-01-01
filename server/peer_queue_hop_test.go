@@ -530,8 +530,11 @@ func TestPeerSendBusyQueuingAndDrain(t *testing.T) {
 	if n := mgr.queues.DrainOnce(mgr, getTitle); n != 0 {
 		t.Fatalf("expected 0 dispatched while REQ-NEW-01 is in-flight, got %d", n)
 	}
-	if list := mgr.queues.List(convID, livePID); len(list) == 0 || list[0].ID != "peer:msg-q-req-1" {
-		t.Fatalf("in_flight_duplicate must restore REQ-NEW-01 to front instead of dropping it, got %+v", list)
+	if list := mgr.peerMailbox.List(convID, livePID); len(list) == 0 || list[0].ID != "peer:msg-q-req-1" {
+		t.Fatalf("in_flight_duplicate must restore REQ-NEW-01 to front of peerMailbox instead of dropping it, got %+v", list)
+	}
+	if hList := mgr.queues.List(convID, livePID); len(hList) != 0 {
+		t.Fatalf("peer-cli busy messages MUST NOT pollute human queues, got %+v", hList)
 	}
 	mgr.peerState.mu.Lock()
 	delete(mgr.peerState.inFlightReqIDs, "REQ-NEW-01")
@@ -654,8 +657,11 @@ func TestPeerSendBusyQueuingAndDrain(t *testing.T) {
 	if n := mgr.queues.DrainOnce(mgr, getTitle); n != 0 {
 		t.Fatalf("expected 0 dispatched on pre-write failure, got %d", n)
 	}
-	if list := mgr.queues.List(convID, livePID); len(list) != 1 || list[0].ID != "peer:msg-q-fed-1" {
-		t.Fatalf("pre-write failure must restore peer item to front, got %+v", list)
+	if list := mgr.peerMailbox.List(convID, livePID); len(list) != 1 || list[0].ID != "peer:msg-q-fed-1" {
+		t.Fatalf("pre-write failure must restore peer item to front of peerMailbox, got %+v", list)
+	}
+	if hList := mgr.queues.List(convID, livePID); len(hList) != 0 {
+		t.Fatalf("peer-cli busy messages MUST NOT pollute human queues, got %+v", hList)
 	}
 	if _, ok := mgr.peerState.Get("REQ-FED-01"); ok {
 		t.Fatal("pre-write failure must rollback peerState reservation")

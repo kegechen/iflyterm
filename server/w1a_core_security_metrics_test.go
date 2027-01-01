@@ -1008,9 +1008,12 @@ func TestW1A_P05_QueueCausalGuardAndAntiSpoofSourcePID(t *testing.T) {
 	if recCT.Code != http.StatusOK {
 		t.Fatalf("expected 200 for valid controlled_task POST /api/agy/queue, got %d: %s", recCT.Code, recCT.Body.String())
 	}
-	qItems := mgr.queues.List(targetConv, livePID)
-	if len(qItems) != 1 || qItems[0].PeerFedTurn == nil || qItems[0].PeerFedTurn.HopCount != 2 || qItems[0].PeerFedTurn.Tier != FedTierControlledTask {
-		t.Fatalf("P0-5 VIOLATION: POST /api/agy/queue MUST propagate PeerFedTurn(hop=2, controlled_task), got %+v", qItems)
+	if humanItems := mgr.queues.List(targetConv, livePID); len(humanItems) != 0 {
+		t.Fatalf("peerMailbox isolation VIOLATION: agent POST /api/agy/queue leaked into human queues: %+v", humanItems)
+	}
+	mbItems := mgr.getPeerMailbox().List(targetConv, livePID)
+	if len(mbItems) != 1 || mbItems[0].FedTurn == nil || mbItems[0].FedTurn.HopCount != 2 || mbItems[0].FedTurn.Tier != FedTierControlledTask {
+		t.Fatalf("P0-5 VIOLATION: POST /api/agy/queue MUST propagate FedTurn(hop=2, controlled_task) into peerMailbox, got %+v", mbItems)
 	}
 
 	// 7. Controlled task at max_hops (hop=3, max=3) via POST /api/agy/queue -> 422 hop_limit_exceeded!
@@ -1047,7 +1050,7 @@ func TestW1A_P05_QueueCausalGuardAndAntiSpoofSourcePID(t *testing.T) {
 	}
 
 	// 9. Blocking #1 & #3: During active_fed_turn, non-human PUT (edit & steer_now) and DELETE /api/agy/queue MUST return 403!
-	putEditBody, _ := json.Marshal(map[string]any{"pid": livePID, "conversation_id": targetConv, "source_wt_pid": confinedPID, "id": qItems[0].ID, "text": "hijacked text"})
+	putEditBody, _ := json.Marshal(map[string]any{"pid": livePID, "conversation_id": targetConv, "source_wt_pid": confinedPID, "id": mbItems[0].ID, "text": "hijacked text"})
 	putEditReq := httptest.NewRequest(http.MethodPut, "http://127.0.0.1:7681/api/agy/queue", bytes.NewReader(putEditBody))
 	putEditReq.Header.Set("Authorization", "Bearer desktop-web-secret-token")
 	putEditRec := httptest.NewRecorder()
@@ -1056,7 +1059,7 @@ func TestW1A_P05_QueueCausalGuardAndAntiSpoofSourcePID(t *testing.T) {
 		t.Fatalf("P0-5 VIOLATION: non-human PUT edit /api/agy/queue during active lock MUST return 403, got %d: %s", putEditRec.Code, putEditRec.Body.String())
 	}
 
-	putSteerBody, _ := json.Marshal(map[string]any{"pid": livePID, "conversation_id": targetConv, "source_wt_pid": confinedPID, "id": qItems[0].ID, "text": "hijacked steer", "steer_now": true})
+	putSteerBody, _ := json.Marshal(map[string]any{"pid": livePID, "conversation_id": targetConv, "source_wt_pid": confinedPID, "id": mbItems[0].ID, "text": "hijacked steer", "steer_now": true})
 	putSteerReq := httptest.NewRequest(http.MethodPut, "http://127.0.0.1:7681/api/agy/queue", bytes.NewReader(putSteerBody))
 	putSteerReq.Header.Set("Authorization", "Bearer desktop-web-secret-token")
 	putSteerRec := httptest.NewRecorder()
@@ -1072,8 +1075,8 @@ func TestW1A_P05_QueueCausalGuardAndAntiSpoofSourcePID(t *testing.T) {
 	if delRec.Code != http.StatusForbidden {
 		t.Fatalf("P0-5 VIOLATION: non-human DELETE /api/agy/queue during active lock MUST return 403, got %d: %s", delRec.Code, delRec.Body.String())
 	}
-	if len(mgr.queues.List(targetConv, livePID)) == 0 {
-		t.Fatal("P0-5 VIOLATION: blocked DELETE cleared queued items!")
+	if len(mgr.getPeerMailbox().List(targetConv, livePID)) == 0 {
+		t.Fatal("P0-5 VIOLATION: blocked DELETE cleared queued peerMailbox items!")
 	}
 
 	// 10. Blocking #4: Expired controlled_task lock file MUST NOT be borrowable by a confined read_only agent,

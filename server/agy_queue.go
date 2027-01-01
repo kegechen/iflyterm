@@ -177,12 +177,19 @@ func (s *agyQueueStore) loadLocked() {
 	if err := json.Unmarshal(raw, &disk); err != nil || disk.Queues == nil {
 		return
 	}
+	strippedLegacyPeer := false
 	for k, items := range disk.Queues {
 		if len(items) == 0 {
 			continue
 		}
 		valid := make([]ServerQueuedPrompt, 0, len(items))
 		for _, it := range items {
+			// Upgrade hygiene: purge any legacy PeerQueued agent messages previously mixed
+			// into agy-queues.json so the human pending queue starts strictly pure.
+			if it.PeerQueued {
+				strippedLegacyPeer = true
+				continue
+			}
 			txt := strings.TrimSpace(it.Text)
 			if txt == "" {
 				continue
@@ -201,6 +208,9 @@ func (s *agyQueueStore) loadLocked() {
 		if len(valid) > 0 {
 			s.queues[k] = valid
 		}
+	}
+	if strippedLegacyPeer {
+		s.persistLocked()
 	}
 }
 
@@ -1029,14 +1039,40 @@ func (m *agyManager) hasPendingLaunch(wtPID uint32) bool {
 	return m.pendingLaunch[wtPID] != nil
 }
 
-// DrainOnce scans all non-empty server queues and dispatches the next prompt for any
-// idle bound session (with no pending ask_question, pending CLI launch, or active auth prompt),
-// even when all mobile clients are offline.
+// DrainOnce scans all non-empty human queues AND the dedicated inter-agent peerMailbox,
+// dispatching the next prompt for any idle bound session under shared session-level gates
+// (inFlight, cooldown, pending launch, authPrompts, pendingQuestion, VoiceReadOnlyLock).
+// Human queues strictly take priority over peerMailbox; peerMailbox items drain only when
+// the session's human queue is empty, NEVER strip VoiceReadOnlyTurn, and NEVER pollute human
+// in_progress queue status.
 func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) string) int {
-	keys := s.snapshotKeys()
-	if len(keys) == 0 {
+	humanKeys := s.snapshotKeys()
+	var mb *peerMailbox
+	if mgr != nil {
+		mb = mgr.peerMailbox
+	}
+	var peerKeys []string
+	if mb != nil {
+		peerKeys = mb.SnapshotKeys()
+	}
+	if len(humanKeys) == 0 && len(peerKeys) == 0 {
 		return 0
 	}
+	seenKey := make(map[string]struct{}, len(humanKeys)+len(peerKeys))
+	keys := make([]string, 0, len(humanKeys)+len(peerKeys))
+	for _, k := range humanKeys {
+		if _, ok := seenKey[k]; !ok {
+			seenKey[k] = struct{}{}
+			keys = append(keys, k)
+		}
+	}
+	for _, k := range peerKeys {
+		if _, ok := seenKey[k]; !ok {
+			seenKey[k] = struct{}{}
+			keys = append(keys, k)
+		}
+	}
+
 	now := time.Now()
 	dispatched := 0
 
@@ -1058,6 +1094,9 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 			s.mu.Lock()
 			s.migratePidToConvLocked(cid, rawPID)
 			s.mu.Unlock()
+			if mb != nil {
+				mb.MigratePidToConv(cid, rawPID)
+			}
 			key = "conv:" + cid
 		}
 
@@ -1114,14 +1153,13 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 		}
 		sv := mgr.resolveUnifiedSessionStateWithSize(cid, bpid, transcriptState, transcriptReason, stateSeq, transcriptSize, hookRun, hookReason, liveTitle, rt, rs, wt)
 		s.mu.Lock()
-		headIsPeerQueued := len(s.queues[key]) > 0 && s.queues[key][0].PeerQueued
-		headNeedsReadOnlyLock := len(s.queues[key]) > 0 && s.queues[key][0].ReadOnlyLock
+		hasHumanPending := len(s.queues[key]) > 0
+		headNeedsReadOnlyLock := hasHumanPending && s.queues[key][0].ReadOnlyLock
 		s.mu.Unlock()
 
-		// Non-ReadOnlyLock queued prompts (both normal user queue items and same-host peer queue items)
-		// drain as soon as the main session itself is genuinely idle (MainState == stateIdle), even when
-		// background subagents or timers are still active — unless an active voice read-only lock is still
-		// protecting running background subagents/tasks.
+		// Non-ReadOnlyLock prompts (both human queue items and peerMailbox items) drain as soon
+		// as the main session itself is genuinely idle (MainState == stateIdle), unless an active
+		// voice read-only lock is still protecting running background subagents/tasks.
 		// ReadOnlyLock items still strictly require complete idleness (checked below).
 		mainSt := sv.MainState
 		if mainSt == "" {
@@ -1141,7 +1179,7 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 		}
 
 		// Re-verify launch and auth prompt gates right before popping so a prompt opened
-		// while parsing the transcript cannot be clobbered by a queued chat message.
+		// while parsing the transcript cannot be clobbered by a queued message.
 		if mgr.hasPendingLaunch(bpid) || (mgr.authPrompts != nil && mgr.authPrompts.GetForWT(bpid) != nil) {
 			continue
 		}
@@ -1155,7 +1193,8 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 			}
 		}
 
-		// Atomically re-check dispatch gates and pop the front item under lock, marking key+pid inFlight.
+		// Atomically re-check dispatch gates and reserve inFlight under s.mu.
+		// Strictly prioritize human s.queues[key]; only pop from peerMailbox when human queue is empty.
 		s.mu.Lock()
 		nowPop := time.Now()
 		curTr := s.dispatch[key]
@@ -1166,38 +1205,87 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 			s.mu.Unlock()
 			continue
 		}
+		var head ServerQueuedPrompt
+		var poppedPeerItem PeerMailboxItem
+		fromPeerMailbox := false
 		cur := s.queues[key]
-		if len(cur) == 0 {
-			s.mu.Unlock()
-			continue
-		}
-		// If a ReadOnlyLock item arrived at the head between the pre-check and acquiring s.mu,
-		// defer to the next drain cycle so isActiveFedTurnPresent runs cleanly outside s.mu.
-		if cur[0].ReadOnlyLock && !headNeedsReadOnlyLock {
-			s.mu.Unlock()
-			continue
-		}
-		_ = headIsPeerQueued
-		head := cur[0]
-		rest := cur[1:]
-		if len(rest) == 0 {
-			delete(s.queues, key)
+		if len(cur) > 0 {
+			// If a ReadOnlyLock item arrived at the head between pre-check and acquiring s.mu,
+			// defer to the next drain cycle so isActiveFedTurnPresent runs cleanly outside s.mu.
+			if cur[0].ReadOnlyLock && !headNeedsReadOnlyLock {
+				s.mu.Unlock()
+				continue
+			}
+			head = cur[0]
+			rest := cur[1:]
+			if len(rest) == 0 {
+				delete(s.queues, key)
+			} else {
+				s.queues[key] = rest
+			}
+			s.rev++
+			s.persistLocked()
 		} else {
-			s.queues[key] = rest
+			if mb == nil {
+				s.mu.Unlock()
+				continue
+			}
+			// Mark inFlight before releasing s.mu so no concurrent drain/send races with mailbox pop.
+			if s.inFlight == nil {
+				s.inFlight = make(map[string]int)
+			}
+			if s.inFlightPID == nil {
+				s.inFlightPID = make(map[uint32]int)
+			}
+			s.inFlight[key]++
+			if bpid != 0 {
+				s.inFlightPID[bpid]++
+			}
+			s.mu.Unlock()
+
+			pItem, ok := mb.PopForDrain(cid, bpid)
+			if !ok {
+				s.mu.Lock()
+				if s.inFlight[key] <= 1 {
+					delete(s.inFlight, key)
+				} else {
+					s.inFlight[key]--
+				}
+				if bpid != 0 {
+					if s.inFlightPID[bpid] <= 1 {
+						delete(s.inFlightPID, bpid)
+					} else {
+						s.inFlightPID[bpid]--
+					}
+				}
+				s.mu.Unlock()
+				continue
+			}
+			fromPeerMailbox = true
+			poppedPeerItem = pItem
+			head = ServerQueuedPrompt{
+				ID:             pItem.ID,
+				Text:           pItem.Text,
+				CreatedAt:      pItem.CreatedAt,
+				PeerQueued:     true,
+				PeerSourceConv: pItem.SourceConv,
+				PeerEnvelope:   pItem.Envelope,
+				PeerFedTurn:    pItem.FedTurn,
+			}
 		}
-		if s.inFlight == nil {
-			s.inFlight = make(map[string]int)
+		if !fromPeerMailbox {
+			if s.inFlight == nil {
+				s.inFlight = make(map[string]int)
+			}
+			if s.inFlightPID == nil {
+				s.inFlightPID = make(map[uint32]int)
+			}
+			s.inFlight[key]++
+			if bpid != 0 {
+				s.inFlightPID[bpid]++
+			}
+			s.mu.Unlock()
 		}
-		if s.inFlightPID == nil {
-			s.inFlightPID = make(map[uint32]int)
-		}
-		s.inFlight[key]++
-		if bpid != 0 {
-			s.inFlightPID[bpid]++
-		}
-		s.rev++
-		s.persistLocked()
-		s.mu.Unlock()
 
 		releaseInFlightLocked := func() {
 			if s.inFlight[key] <= 1 {
@@ -1291,9 +1379,9 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 						return
 					}
 					lockWritten = true
-				} else if !head.PeerQueued {
+				} else if !fromPeerMailbox && !head.PeerQueued {
 					// Normal human-queued write prompt: clear any stale voice read-only lock.
-					// Peer-queued agent prompts MUST NEVER strip an active voice read-only lock.
+					// Peer mailbox agent prompts MUST NEVER strip an active voice read-only lock.
 					_ = ClearVoiceReadOnlyTurn(bpid)
 				}
 				mgr.recordTabInput(bpid)
@@ -1319,58 +1407,11 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 		}()
 
 		if peerRequeueOnDrain {
-			s.mu.Lock()
-			existing := s.queues[key]
-			dup := false
-			for _, it := range existing {
-				if it.ID == head.ID {
-					dup = true
-					break
-				}
+			if fromPeerMailbox && mb != nil {
+				mb.ReinsertFront(cid, bpid, poppedPeerItem)
 			}
-			if !dup {
-				again := make([]ServerQueuedPrompt, 0, len(existing)+1)
-				again = append(again, head)
-				again = append(again, existing...)
-				if len(again) > maxQueueItemsPerSession {
-					again = again[:maxQueueItemsPerSession]
-				}
-				s.queues[key] = again
-			}
-			s.dispatch[key] = queueDispatchTracker{
-				at:         curTr.at,
-				totalItems: curTr.totalItems,
-				backoffEnd: time.Now().Add(300 * time.Millisecond),
-			}
-			s.rev++
-			s.persistLocked()
-			releaseInFlightLocked()
-			s.mu.Unlock()
-			mgr.notify()
-			continue
-		}
-
-		if peerDroppedOnDrain {
 			s.mu.Lock()
-			releaseInFlightLocked()
-			s.mu.Unlock()
-			s.poke()
-			mgr.notify()
-			continue
-		}
-
-		if sendErr != nil {
-			s.mu.Lock()
-			if errors.Is(sendErr, ErrBrokerAckTimeout) {
-				// Bytes were already written to the broker before the ack barrier timed out:
-				// NEVER reinsert front (which would execute the prompt twice); apply backoff instead.
-				s.dispatch[key] = queueDispatchTracker{
-					at:         time.Now(),
-					totalItems: curTotalItems,
-					backoffEnd: time.Now().Add(queueErrorBackoff),
-				}
-			} else {
-				// Definite pre-write failure: safely restore head item to front with backoff.
+			if !fromPeerMailbox {
 				existing := s.queues[key]
 				dup := false
 				for _, it := range existing {
@@ -1388,13 +1429,70 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 					}
 					s.queues[key] = again
 				}
+				s.rev++
+				s.persistLocked()
+			}
+			s.dispatch[key] = queueDispatchTracker{
+				at:         curTr.at,
+				totalItems: curTr.totalItems,
+				backoffEnd: time.Now().Add(300 * time.Millisecond),
+			}
+			releaseInFlightLocked()
+			s.mu.Unlock()
+			mgr.notify()
+			continue
+		}
+
+		if peerDroppedOnDrain {
+			s.mu.Lock()
+			releaseInFlightLocked()
+			s.mu.Unlock()
+			s.poke()
+			mgr.notify()
+			continue
+		}
+
+		if sendErr != nil {
+			if !errors.Is(sendErr, ErrBrokerAckTimeout) && fromPeerMailbox && mb != nil {
+				mb.ReinsertFront(cid, bpid, poppedPeerItem)
+			}
+			s.mu.Lock()
+			if errors.Is(sendErr, ErrBrokerAckTimeout) {
+				// Bytes were already written to the broker before the ack barrier timed out:
+				// NEVER reinsert front (which would execute the prompt twice); apply backoff instead.
+				s.dispatch[key] = queueDispatchTracker{
+					at:         time.Now(),
+					totalItems: curTotalItems,
+					backoffEnd: time.Now().Add(queueErrorBackoff),
+				}
+			} else {
+				// Definite pre-write failure: safely restore head item to front with backoff.
+				if !fromPeerMailbox {
+					existing := s.queues[key]
+					dup := false
+					for _, it := range existing {
+						if it.ID == head.ID {
+							dup = true
+							break
+						}
+					}
+					if !dup {
+						again := make([]ServerQueuedPrompt, 0, len(existing)+1)
+						again = append(again, head)
+						again = append(again, existing...)
+						if len(again) > maxQueueItemsPerSession {
+							again = again[:maxQueueItemsPerSession]
+						}
+						s.queues[key] = again
+					}
+					s.rev++
+					s.persistLocked()
+				}
 				s.dispatch[key] = queueDispatchTracker{
 					at:         curTr.at,
 					totalItems: curTr.totalItems,
 					backoffEnd: time.Now().Add(queueErrorBackoff),
 				}
-				s.rev++
-				s.persistLocked()
 			}
 			releaseInFlightLocked()
 			s.mu.Unlock()
@@ -1409,7 +1507,11 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 			if mgr.teams != nil && isValidConvID(cid) {
 				mgr.teams.IngestPromptSignals(cid, head.PeerSourceConv, head.Text, mgr.activeTabsSnapshotForTeam(), time.Now())
 			}
-			s.RecordActivePrompt(cid, bpid, head.ID, head.Text, head.CreatedAt, "queue")
+			// Only record human-queued dispatches into human in_progress status; peerMailbox items
+			// MUST NOT pollute human pending-queue UI status.
+			if !fromPeerMailbox && !head.PeerQueued {
+				s.RecordActivePrompt(cid, bpid, head.ID, head.Text, head.CreatedAt, "queue")
+			}
 		}
 		s.mu.Lock()
 		s.dispatch[key] = queueDispatchTracker{
@@ -1562,12 +1664,13 @@ func registerAgyQueueRoutes(mux *http.ServeMux, mgr *agyManager, queues *agyQueu
 		case http.MethodPost:
 			r.Body = http.MaxBytesReader(w, r.Body, 256*1024)
 			var req struct {
-				PID                  uint32 `json:"pid"`
-				ConversationID       string `json:"conversation_id"`
-				SourceWTPID          uint32 `json:"source_wt_pid"`
-				SourceConversationID string `json:"source_conversation_id"`
-				Text                 string `json:"text"`
-				ID                   string `json:"id"`
+				PID                  uint32        `json:"pid"`
+				ConversationID       string        `json:"conversation_id"`
+				SourceWTPID          uint32        `json:"source_wt_pid"`
+				SourceConversationID string        `json:"source_conversation_id"`
+				Text                 string        `json:"text"`
+				ID                   string        `json:"id"`
+				Envelope             *PeerEnvelope `json:"envelope,omitempty"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				http.Error(w, "invalid json", http.StatusBadRequest)
@@ -1617,22 +1720,45 @@ func registerAgyQueueRoutes(mux *http.ServeMux, mgr *agyManager, queues *agyQueu
 			var item ServerQueuedPrompt
 			var items []ServerQueuedPrompt
 			var err error
-			// P0-4 unlocked UX boundary: when no active lock exists, ordinary desktop browser
-			// queuing (no X-IFlyTerm-Client, no Authorization Bearer, no source_wt_pid/conv,
-			// no propagated fed turn) keeps PeerQueued=false.
-			isPeerQueueCaller := !verifyLoopbackAdminHeader(r) && (propFedTurn != nil ||
-				isAgentClientRequest(r) ||
-				strings.TrimSpace(r.Header.Get("Authorization")) != "" ||
-				req.SourceWTPID > 0 ||
-				explicitSrc != "")
+			// Unified ingress split: agent/peer callers are strictly routed into the isolated
+			// peerMailbox (NEVER polluting s.queues), while human desktop browser, mobile mTLS,
+			// WebGateway, and Android direct LAN/Tailscale callers enqueue into human s.queues.
+			isPeerQueueCaller := isAgentOrPeerRequest(r, mgr.getUINonces(), req.Envelope, req.SourceWTPID, explicitSrc, propFedTurn)
 			if isPeerQueueCaller {
-				item, _, _, err = queues.EnqueuePeerMessage(cid, bpid, req.Text, explicitSrc, nil, propFedTurn)
-				if err == nil {
-					items = queues.List(cid, bpid)
+				var normEnv *PeerEnvelope
+				if req.Envelope != nil {
+					var envErr error
+					normEnv, envErr = normalizeAndValidatePeerEnvelope(req.Envelope, req.Text, time.Now().UnixMilli())
+					if envErr != nil {
+						http.Error(w, envErr.Error(), http.StatusBadRequest)
+						return
+					}
 				}
-			} else {
-				item, items, err = queues.Enqueue(cid, bpid, req.Text, req.ID)
+				mbItem, _, _, mbErr := mgr.getPeerMailbox().Enqueue(cid, bpid, req.Text, explicitSrc, normEnv, propFedTurn)
+				if mbErr != nil {
+					http.Error(w, mbErr.Error(), http.StatusBadRequest)
+					return
+				}
+				mgr.notify()
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":              true,
+					"conversation_id": cid,
+					"bound_pid":       bpid,
+					"mailbox":         true,
+					"item": ServerQueuedPrompt{
+						ID:             mbItem.ID,
+						Text:           mbItem.Text,
+						CreatedAt:      mbItem.CreatedAt,
+						PeerQueued:     true,
+						PeerSourceConv: mbItem.SourceConv,
+						PeerEnvelope:   mbItem.Envelope,
+						PeerFedTurn:    mbItem.FedTurn,
+					},
+					"queued_prompts": queues.List(cid, bpid),
+				})
+				return
 			}
+			item, items, err = queues.Enqueue(cid, bpid, req.Text, req.ID)
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return

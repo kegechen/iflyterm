@@ -397,6 +397,7 @@ type agyManager struct {
 	titleGen             *titleSummarizer
 	dismissed            *dismissedStateStore
 	queues               *agyQueueStore
+	peerMailbox          *peerMailbox
 	drafts               *agyDraftStore
 	roles                *agyRoleStore
 	aliases              *agyAliasStore
@@ -479,6 +480,85 @@ func (m *agyManager) getFedExec() *ExistingTabExecutor {
 	return fe
 }
 
+func (m *agyManager) getPeerMailbox() *peerMailbox {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	mb := m.peerMailbox
+	m.mu.RUnlock()
+	if mb != nil {
+		return mb
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.peerMailbox == nil {
+		m.peerMailbox = newPeerMailbox()
+		if m.queues != nil {
+			m.peerMailbox.SetOnChange(m.queues.poke)
+		}
+	}
+	return m.peerMailbox
+}
+
+// isDirectRemoteClientAddr reports whether remoteAddr belongs to a non-loopback private LAN
+// or Tailscale CGNAT client (e.g. Android direct-connect using Bearer auth without relay mTLS).
+func isDirectRemoteClientAddr(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(remoteAddr))
+	if err != nil {
+		host = strings.TrimSpace(remoteAddr)
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	if ip == nil || ip.IsLoopback() {
+		return false
+	}
+	v4 := ip.To4()
+	if v4 != nil {
+		if v4.IsPrivate() {
+			return true
+		}
+		_, cgnat, _ := net.ParseCIDR("100.64.0.0/10")
+		if cgnat != nil && cgnat.Contains(v4) {
+			return true
+		}
+	}
+	return ip.IsPrivate()
+}
+
+// isAgentOrPeerRequest is the unified ingress classifier separating inter-agent / CLI / MCP
+// requests (routed to peerMailbox) from human desktop browser, mobile mTLS, WebGateway, and
+// Android direct LAN/Tailscale requests (routed to human agyQueueStore).
+// IMPORTANT: explicitEnv MUST come from the caller's JSON request field (req.Envelope), NEVER
+// from text-extracted normEnv, so humans typing "[REQ-1234-01] ..." are never misclassified.
+func isAgentOrPeerRequest(
+	r *http.Request,
+	uiNonces *fedUINonceManager,
+	explicitEnv *PeerEnvelope,
+	srcWTPID uint32,
+	explicitSrc string,
+	propFedTurn *FedActiveTurnState,
+) bool {
+	if propFedTurn != nil || explicitEnv != nil || srcWTPID > 0 || strings.TrimSpace(explicitSrc) != "" {
+		return true
+	}
+	if r == nil {
+		return false
+	}
+	if isAgentClientRequest(r) {
+		return true
+	}
+	if isVerifiedHumanBrowserOrMobile(r, uiNonces) {
+		return false
+	}
+	if strings.TrimSpace(r.Header.Get("Authorization")) != "" && !verifyLoopbackAdminHeader(r) {
+		if isDirectRemoteClientAddr(r.RemoteAddr) {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
 func newAgyManager() *agyManager {
 	m := &agyManager{
 		teams:                newAgyTeamTracker(),
@@ -504,6 +584,7 @@ func newAgyManager() *agyManager {
 	}
 	m.authPrompts = newAuthPromptManager(m.notify)
 	m.peerState = newPeerCollabStore("")
+	m.peerMailbox = newPeerMailbox()
 	m.titleGen = newTitleSummarizer()
 	m.roles = newAgyRoleStore("")
 	m.aliases = newAgyAliasStore("")
@@ -7996,6 +8077,9 @@ func registerAgyChatRoutes(
 	btwMgr := newBtwManager()
 	queues := newAgyQueueStore("")
 	mgr.queues = queues
+	if mb := mgr.getPeerMailbox(); mb != nil {
+		mb.SetOnChange(queues.poke)
+	}
 	drafts := newAgyDraftStore("")
 	mgr.drafts = drafts
 	pins := newAgyPinStore("")
@@ -9241,15 +9325,15 @@ func registerAgyChatRoutes(
 			}
 		}
 
-		// Same-host peer client busy queuing: ONLY for peer-cli requests (non-control, non-steer, non-reset, local PTY),
-		// checked BEFORE waitPendingLaunch so a launching target returns immediate QUEUED instead of blocking.
+		// Same-host agent/peer busy routing: strictly route inter-agent traffic into the
+		// dedicated memory-only peerMailbox (NEVER polluting human agyQueueStore.queues),
+		// checked BEFORE waitPendingLaunch so a launching target returns immediate QUEUED.
 		// Queues when the target main session itself is busy (MainRunState != idle, auth prompt,
-		// pending ask_question, or pending launch) and returns an immediate transport-level QUEUED
-		// receipt without preempting PeerReqRecord.State (ACKED) or clearing voice read-only locks.
-		clientHdr := strings.ToLower(strings.TrimSpace(r.Header.Get(peerClientHeaderKey)))
-		isPeerClient := clientHdr == peerClientHeaderVal || clientHdr == "peer-cli"
+		// pending ask_question, pending launch, or existing queue/mailbox FIFO backlog) without
+		// preempting PeerReqRecord.State (ACKED) or clearing voice read-only locks.
+		isAgentPeer := isAgentOrPeerRequest(r, mgr.getUINonces(), req.Envelope, srcPID, explicitSrc, propFedTurn)
 		isSteerMode := strings.EqualFold(strings.TrimSpace(req.Mode), "steer")
-		if req.Control == "" && isPeerClient && !isSteerMode && !isResetConversationCommand(req.Text) && mgr.queues != nil {
+		if req.Control == "" && isAgentPeer && !isSteerMode && !isResetConversationCommand(req.Text) {
 			targetProv, _ := splitConvID(targetCID)
 			if targetProv != providerAStudio {
 				if busy, mainState := mgr.inspectLocalPeerMainBusy(targetCID, targetPID, getCachedTitle); busy {
@@ -9284,7 +9368,7 @@ func registerAgyChatRoutes(
 							return
 						}
 					}
-					qItem, qPos, dupInQueue, qerr := mgr.queues.EnqueuePeerMessage(targetCID, targetPID, req.Text, explicitSrc, normEnv, propFedTurn)
+					qItem, qPos, dupInQueue, qerr := mgr.getPeerMailbox().Enqueue(targetCID, targetPID, req.Text, explicitSrc, normEnv, propFedTurn)
 					if qerr != nil {
 						http.Error(w, qerr.Error(), http.StatusBadRequest)
 						return
@@ -10886,6 +10970,9 @@ func (m *agyManager) inspectLocalPeerMainBusy(targetCID string, targetPID uint32
 		return true, mainSt
 	}
 	if m.queues != nil && m.queues.HasPendingOrRecentDispatch(cid, bpid) {
+		return true, "queue_draining"
+	}
+	if m.peerMailbox != nil && m.peerMailbox.HasPending(cid, bpid) {
 		return true, "queue_draining"
 	}
 	return false, stateIdle
