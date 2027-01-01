@@ -137,6 +137,65 @@ func TestParsePeerSendArgsFlagsAndMessageProtection(t *testing.T) {
 	}
 }
 
+func TestParsePeerSendArgsPostSelectorFlagsAndAliases(t *testing.T) {
+	// Real-world Agent invocation: <selector> followed by --req-id / --kind / --text.
+	opts, err := parsePeerSendArgs([]string{"#3e11", "--req-id", "REQ-1", "--kind", "done", "--text", "[DONE REQ-1] ok"})
+	if err != nil || opts.Selector != "#3e11" || opts.ReqID != "REQ-1" || opts.Kind != "done" || opts.Msg != "[DONE REQ-1] ok" {
+		t.Fatalf("unexpected parse for post-selector --req-id/--kind/--text: opts=%+v err=%v", opts, err)
+	}
+
+	// Pre-selector --req with positional body (legacy form stays 100% intact).
+	opts, err = parsePeerSendArgs([]string{"--req", "REQ-1", "#3e11", "[REQ-1] hi"})
+	if err != nil || opts.Selector != "#3e11" || opts.ReqID != "REQ-1" || opts.Msg != "[REQ-1] hi" {
+		t.Fatalf("unexpected parse for pre-selector --req: opts=%+v err=%v", opts, err)
+	}
+
+	// "--" after <selector> stops flag parsing so "--req-id literal" is sent verbatim as message body.
+	opts, err = parsePeerSendArgs([]string{"#3e11", "--", "--req-id", "literal"})
+	if err != nil || opts.Selector != "#3e11" || opts.ReqID != "" || opts.Msg != "--req-id literal" {
+		t.Fatalf("expected -- to pass through --req-id literal as body, got opts=%+v err=%v", opts, err)
+	}
+
+	// "--" BEFORE <selector> also disables flag parsing after <selector>.
+	opts, err = parsePeerSendArgs([]string{"--", "#3e11", "--req-id", "literal"})
+	if err != nil || opts.Selector != "#3e11" || opts.ReqID != "" || opts.Msg != "--req-id literal" {
+		t.Fatalf("expected leading -- to keep post-selector tokens literal, got opts=%+v err=%v", opts, err)
+	}
+
+	// Post-selector flags with positional message, -m alias, and --flag=value form.
+	opts, err = parsePeerSendArgs([]string{"#3e11", "--req-id=REQ-2", "--kind=ack", "--tier=read_only", "--queue-if-busy", "--allow-self", "--ttl=120", "--msg-id=m2", "-m", "[ACK REQ-2] got it"})
+	if err != nil || opts.Selector != "#3e11" || opts.ReqID != "REQ-2" || opts.Kind != "ack" || opts.Tier != "read_only" ||
+		!opts.QueueIfBusy || !opts.AllowSelf || opts.TTLSec != 120 || opts.MsgID != "m2" || opts.Msg != "[ACK REQ-2] got it" {
+		t.Fatalf("unexpected parse for full post-selector flags & -m: opts=%+v err=%v", opts, err)
+	}
+
+	// Post-selector --stdin combined with metadata flags.
+	opts, err = parsePeerSendArgs([]string{"#3e11", "--req-id", "REQ-3", "--kind", "progress", "--stdin"})
+	if err != nil || !opts.UseStdin || opts.Selector != "#3e11" || opts.ReqID != "REQ-3" || opts.Kind != "progress" {
+		t.Fatalf("unexpected parse for post-selector --stdin + flags: opts=%+v err=%v", opts, err)
+	}
+
+	// Post-selector -h / --help (before any positional message) shows help.
+	opts, err = parsePeerSendArgs([]string{"#3e11", "--help"})
+	if err != nil || !opts.ShowHelp {
+		t.Fatalf("expected post-selector --help to set ShowHelp=true, got opts=%+v err=%v", opts, err)
+	}
+
+	// Mutual exclusion: --text / -m cannot be combined with positional message, --stdin, or duplicated.
+	if _, err := parsePeerSendArgs([]string{"#3e11", "--text", "first", "second"}); err == nil {
+		t.Fatal("expected error when combining --text with positional message")
+	}
+	if _, err := parsePeerSendArgs([]string{"#3e11", "-m", "first", "--stdin"}); err == nil {
+		t.Fatal("expected error when combining -m with --stdin")
+	}
+	if _, err := parsePeerSendArgs([]string{"#3e11", "--text", "a", "-m", "b"}); err == nil {
+		t.Fatal("expected error when specifying --text and -m together")
+	}
+	if _, err := parsePeerSendArgs([]string{"#3e11", "--text", "   "}); err == nil {
+		t.Fatal("expected error for blank --text")
+	}
+}
+
 func TestSanitizePeerMessageStripsControlAndEscape(t *testing.T) {
 	raw := "[REQ-aaaa-01]\x00 hello\x1b[31m world\x1b]0;title\x07\n\tsecond line"
 	got := sanitizePeerMessage(raw)

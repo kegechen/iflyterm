@@ -529,7 +529,7 @@ func filterSameWorktreePeers(tabs []AgyTabSummary, worktreeRoot string, selfPID 
 func printPeerUsage() {
 	fmt.Println(`用法:
   iflyterm peer list [--same-repo] [--remote <host>|--all-hosts] [--json]                   列出活跃 Agent 会话（支持跨主机远端已暴露会话）
-  iflyterm peer send [--req <id>] [--kind req|ack|ping|progress|done|note] [--hop <n>] [--max-hops <n>] [--via-subagent] [--source-agent <id>] [--tier read_only|controlled_task] [--queue-if-busy] [--ttl <秒>] [--msg-id <id>] [--stdin] [--allow-self] <pid|alias|short_id|@host/target> "<消息>"
+  iflyterm peer send <pid|alias|short_id|@host/target> [--req|--req-id <id>] [--kind req|ack|ping|progress|done|note] [--hop <n>] [--max-hops <n>] [--via-subagent] [--source-agent <id>] [--tier read_only|controlled_task] [--queue-if-busy] [--ttl <秒>] [--msg-id <id>] [--stdin] [--allow-self] [--text|-m "<消息>" | "<消息>"]
                                                                                             向同机或跨主机目标会话发送结构化协同消息
   iflyterm peer status <pid|alias|short_id|@host/target> [--json]                           查询同机或远端已暴露会话当前运行状态
   iflyterm peer req status <req_id> [--remote <host>] [--json]                              查询协同请求状态机当前状态（支持跨主机查询）
@@ -556,127 +556,210 @@ type peerSendOptions struct {
 	SourceAgentID string
 }
 
+func consumePeerSendFlag(args []string, i int, opts *peerSendOptions, hasTextFlag *bool) (bool, int, error) {
+	a := args[i]
+	name, inlineVal, hasInline := a, "", false
+	if strings.HasPrefix(a, "-") {
+		if eq := strings.IndexByte(a, '='); eq > 0 {
+			name = a[:eq]
+			inlineVal = a[eq+1:]
+			hasInline = true
+		}
+	}
+	nextVal := func(flagLabel string) (string, int, error) {
+		if hasInline {
+			return inlineVal, i + 1, nil
+		}
+		if i+1 >= len(args) {
+			return "", i, fmt.Errorf("%s 缺少参数值", flagLabel)
+		}
+		return args[i+1], i + 2, nil
+	}
+	switch name {
+	case "--stdin":
+		if hasInline {
+			return true, i, fmt.Errorf("%s 不接受参数值", name)
+		}
+		opts.UseStdin = true
+		return true, i + 1, nil
+	case "--allow-self":
+		if hasInline {
+			return true, i, fmt.Errorf("%s 不接受参数值", name)
+		}
+		opts.AllowSelf = true
+		return true, i + 1, nil
+	case "--queue-if-busy":
+		if hasInline {
+			return true, i, fmt.Errorf("%s 不接受参数值", name)
+		}
+		opts.QueueIfBusy = true
+		return true, i + 1, nil
+	case "--via-subagent":
+		if hasInline {
+			return true, i, fmt.Errorf("%s 不接受参数值", name)
+		}
+		opts.ViaSubagent = true
+		return true, i + 1, nil
+	case "-h", "--help":
+		if hasInline {
+			return true, i, fmt.Errorf("%s 不接受参数值", name)
+		}
+		opts.ShowHelp = true
+		return true, i + 1, nil
+	case "--req", "--req-id":
+		v, next, err := nextVal(name)
+		if err != nil {
+			return true, i, err
+		}
+		opts.ReqID = strings.TrimSpace(v)
+		return true, next, nil
+	case "--kind":
+		v, next, err := nextVal(name)
+		if err != nil {
+			return true, i, err
+		}
+		opts.Kind = strings.ToLower(strings.TrimSpace(v))
+		return true, next, nil
+	case "--tier":
+		v, next, err := nextVal(name)
+		if err != nil {
+			return true, i, err
+		}
+		opts.Tier = strings.ToLower(strings.TrimSpace(v))
+		return true, next, nil
+	case "--ttl":
+		v, next, err := nextVal(name)
+		if err != nil {
+			return true, i, err
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil || n < 0 {
+			return true, i, fmt.Errorf("无效的 --ttl 参数: %s", v)
+		}
+		opts.TTLSec = n
+		return true, next, nil
+	case "--msg-id":
+		v, next, err := nextVal(name)
+		if err != nil {
+			return true, i, err
+		}
+		opts.MsgID = strings.TrimSpace(v)
+		return true, next, nil
+	case "--hop":
+		v, next, err := nextVal(name)
+		if err != nil {
+			return true, i, err
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil || n < 0 {
+			return true, i, fmt.Errorf("无效的 --hop 参数: %s", v)
+		}
+		opts.HopCount = n
+		return true, next, nil
+	case "--max-hops":
+		v, next, err := nextVal(name)
+		if err != nil {
+			return true, i, err
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil || n < 1 || n > peerMaxAllowedHops {
+			return true, i, fmt.Errorf("无效的 --max-hops 参数: %s（允许 1..%d）", v, peerMaxAllowedHops)
+		}
+		opts.MaxHops = n
+		return true, next, nil
+	case "--source-agent":
+		v, next, err := nextVal(name)
+		if err != nil {
+			return true, i, err
+		}
+		opts.SourceAgentID = strings.TrimSpace(v)
+		return true, next, nil
+	case "--text", "-m":
+		if *hasTextFlag {
+			return true, i, errors.New("--text/-m 不能重复指定")
+		}
+		v, next, err := nextVal(name)
+		if err != nil {
+			return true, i, err
+		}
+		*hasTextFlag = true
+		opts.Msg = v
+		return true, next, nil
+	default:
+		return false, i, nil
+	}
+}
+
 func parsePeerSendArgs(args []string) (peerSendOptions, error) {
 	var opts peerSendOptions
+	hasTextFlag := false
+	flagsEnded := false
 	i := 0
-	// Parse flags strictly BEFORE positional <selector> (or until "--").
+
+	// 1. Parse flags BEFORE positional <selector> (or until "--").
 	for i < len(args) {
-		a := args[i]
-		if a == "--" {
+		if args[i] == "--" {
+			flagsEnded = true
 			i++
 			break
 		}
-		switch a {
-		case "--stdin":
-			opts.UseStdin = true
-			i++
-		case "--allow-self":
-			opts.AllowSelf = true
-			i++
-		case "--queue-if-busy":
-			opts.QueueIfBusy = true
-			i++
-		case "--req":
-			if i+1 >= len(args) {
-				return opts, errors.New("--req 缺少参数值")
-			}
-			opts.ReqID = strings.TrimSpace(args[i+1])
-			i += 2
-		case "--kind":
-			if i+1 >= len(args) {
-				return opts, errors.New("--kind 缺少参数值")
-			}
-			opts.Kind = strings.ToLower(strings.TrimSpace(args[i+1]))
-			i += 2
-		case "--tier":
-			if i+1 >= len(args) {
-				return opts, errors.New("--tier 缺少参数值")
-			}
-			opts.Tier = strings.ToLower(strings.TrimSpace(args[i+1]))
-			i += 2
-		case "--ttl":
-			if i+1 >= len(args) {
-				return opts, errors.New("--ttl 缺少参数值")
-			}
-			v, err := strconv.Atoi(strings.TrimSpace(args[i+1]))
-			if err != nil || v < 0 {
-				return opts, fmt.Errorf("无效的 --ttl 参数: %s", args[i+1])
-			}
-			opts.TTLSec = v
-			i += 2
-		case "--msg-id":
-			if i+1 >= len(args) {
-				return opts, errors.New("--msg-id 缺少参数值")
-			}
-			opts.MsgID = strings.TrimSpace(args[i+1])
-			i += 2
-		case "--hop":
-			if i+1 >= len(args) {
-				return opts, errors.New("--hop 缺少参数值")
-			}
-			v, err := strconv.Atoi(strings.TrimSpace(args[i+1]))
-			if err != nil || v < 0 {
-				return opts, fmt.Errorf("无效的 --hop 参数: %s", args[i+1])
-			}
-			opts.HopCount = v
-			i += 2
-		case "--max-hops":
-			if i+1 >= len(args) {
-				return opts, errors.New("--max-hops 缺少参数值")
-			}
-			v, err := strconv.Atoi(strings.TrimSpace(args[i+1]))
-			if err != nil || v < 1 || v > peerMaxAllowedHops {
-				return opts, fmt.Errorf("无效的 --max-hops 参数: %s（允许 1..%d）", args[i+1], peerMaxAllowedHops)
-			}
-			opts.MaxHops = v
-			i += 2
-		case "--via-subagent":
-			opts.ViaSubagent = true
-			i++
-		case "--source-agent":
-			if i+1 >= len(args) {
-				return opts, errors.New("--source-agent 缺少参数值")
-			}
-			opts.SourceAgentID = strings.TrimSpace(args[i+1])
-			i += 2
-		case "-h", "--help":
-			opts.ShowHelp = true
-			return opts, nil
-		default:
-			if strings.HasPrefix(a, "-") {
-				return opts, fmt.Errorf("未知参数: %s", a)
-			}
-			goto positional
+		matched, next, err := consumePeerSendFlag(args, i, &opts, &hasTextFlag)
+		if err != nil {
+			return opts, err
 		}
+		if opts.ShowHelp {
+			return opts, nil
+		}
+		if matched {
+			i = next
+			continue
+		}
+		if strings.HasPrefix(args[i], "-") {
+			return opts, fmt.Errorf("未知参数: %s", args[i])
+		}
+		break
 	}
-positional:
 	if i >= len(args) {
-		return opts, errors.New("用法: iflyterm peer send [--req <id>] [--kind req|ack|progress|ping|done|note] [--hop <n>] [--max-hops <n>] [--via-subagent] [--source-agent <id>] [--ttl <秒>] [--stdin] [--allow-self] <pid|short_id> \"<消息>\"")
+		return opts, errors.New("用法: iflyterm peer send <pid|short_id> [--req|--req-id <id>] [--kind req|ack|progress|ping|done|note] [--hop <n>] [--max-hops <n>] [--via-subagent] [--source-agent <id>] [--ttl <秒>] [--stdin] [--allow-self] [--text|-m \"<消息>\" | \"<消息>\"]")
 	}
 	opts.Selector = args[i]
-	rest := args[i+1:]
-	// Also allow "--stdin" / "--allow-self" right after <selector> when unambiguous,
-	// or "--" before a message starting with "-".
-	for len(rest) > 0 && !opts.UseStdin {
-		if rest[0] == "--" {
-			rest = rest[1:]
+	i++
+
+	// 2. Continue parsing known flags AFTER <selector> until "--" or the first positional message token.
+	for !flagsEnded && i < len(args) {
+		if args[i] == "--" {
+			flagsEnded = true
+			i++
 			break
 		}
-		if rest[0] == "--stdin" && len(rest) == 1 {
-			opts.UseStdin = true
-			rest = nil
-			break
+		matched, next, err := consumePeerSendFlag(args, i, &opts, &hasTextFlag)
+		if err != nil {
+			return opts, err
 		}
-		if rest[0] == "--allow-self" && len(rest) >= 2 {
-			opts.AllowSelf = true
-			rest = rest[1:]
+		if opts.ShowHelp {
+			return opts, nil
+		}
+		if matched {
+			i = next
 			continue
 		}
 		break
 	}
+
+	rest := args[i:]
+	if opts.UseStdin && hasTextFlag {
+		return opts, errors.New("--stdin 不能与 --text/-m 同时使用")
+	}
 	if opts.UseStdin {
 		if len(rest) > 0 {
 			return opts, errors.New("--stdin 不能与位置消息参数同时使用")
+		}
+	} else if hasTextFlag {
+		if len(rest) > 0 {
+			return opts, errors.New("--text/-m 不能与位置消息参数同时使用")
+		}
+		if strings.TrimSpace(opts.Msg) == "" {
+			return opts, errors.New("缺少消息内容（或请使用 --stdin 从标准输入读取）")
 		}
 	} else {
 		if len(rest) == 0 {
