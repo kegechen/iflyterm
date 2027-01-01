@@ -751,6 +751,7 @@ func TestWebProxyDenylistCSRFHeadersSSEUploadAndWS(t *testing.T) {
 		{http.MethodPost, "/api/astudio/select-device"},
 		{http.MethodPost, "/api/astudio/logout"},
 		{http.MethodPost, "/api/server/upgrade"},
+		{http.MethodPost, "/api/server/update-channel"},
 		{http.MethodPost, "/api/sessions/open-terminal"},
 		{http.MethodGet, "/api/agy/../local/secret"},
 	}
@@ -1939,6 +1940,36 @@ func TestWebProxyResponseHeaderTimeoutReleasesStream(t *testing.T) {
 	sseResp.Body.Close()
 	if sseResp.StatusCode != http.StatusOK || !strings.Contains(string(sseBody), "data: second") {
 		t.Fatalf("SSE stream unexpectedly broken by ResponseHeaderTimeout: status=%d body=%q", sseResp.StatusCode, string(sseBody))
+	}
+}
+
+func TestWebProxyBlockedRouteUpdateChannel(t *testing.T) {
+	cases := []struct {
+		method  string
+		path    string
+		blocked bool
+	}{
+		{http.MethodGet, "/api/server/update-channel", false},
+		{http.MethodHead, "/api/server/update-channel", false},
+		{http.MethodGet, "/api/server/update-channel/extra", false},
+		{http.MethodPost, "/api/server/update-channel", true},
+		{http.MethodPut, "/api/server/update-channel", true},
+		{http.MethodDelete, "/api/server/update-channel", true},
+		{http.MethodPatch, "/api/server/update-channel", true},
+		{http.MethodPost, "/api/server/update-channel/extra", true},
+		{http.MethodPut, "/api/server/update-channel/extra", true},
+		{http.MethodDelete, "/api/server/update-channel/extra", true},
+		{http.MethodPatch, "/api/server/update-channel/extra", true},
+		{http.MethodPost, "/API/Server/Update-Channel", true},
+		{http.MethodPost, "/api/server/update-channel2", false},
+		{http.MethodGet, "/api/server/update-channel2", false},
+		{http.MethodGet, "/api/server/update-channel/../upgrade", true},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(tc.method, "https://app.ifly.qzz.io"+tc.path, nil)
+		if got := isWebProxyBlockedRoute(req); got != tc.blocked {
+			t.Fatalf("isWebProxyBlockedRoute(%s %s) = %v, want %v", tc.method, tc.path, got, tc.blocked)
+		}
 	}
 }
 

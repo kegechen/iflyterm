@@ -821,7 +821,7 @@ func invalidateStagedAPICache() {
 
 // setUpdateChannel atomically updates updates/update_config.json (0600) and executes
 // channel-transition side effects:
-//   - -> beta: clears check_state.LastCheckedAt and stale up_to_date state, then pokes auto-update loop.
+//   - -> beta: clears check_state.LastCheckedAt and stale up_to_date state; pokes auto-update loop only when triggerCheck is true.
 //   - -> stable: clears any uninstalled prerelease staged.json without ever downgrading a running beta.
 func setUpdateChannel(newChannel, source, deviceLabel string, triggerCheck bool) (updateChannelUpdateResult, error) {
 	ch, ok := normalizeUpdateChannel(newChannel)
@@ -878,6 +878,8 @@ func setUpdateChannel(newChannel, source, deviceLabel string, triggerCheck bool)
 			st.Channel = updateChannelBeta
 			saveCheckState(st)
 			clearUpToDateRemoteUpgradeState()
+		}
+		if triggerCheck {
 			pokeAutoUpdateLoop()
 			checkTriggered = true
 		}
@@ -1496,27 +1498,42 @@ func handleServerUpgradeHTTPWithUI(
 			})
 			return
 		}
-		if res, serr := setUpdateChannel(wantCh, "api", "", false); serr != nil {
-			if errors.Is(serr, errChannelLockedByEnv) {
+		effCh, persistedCh, lockedByEnv, _ := resolveEffectiveUpdateChannel("")
+		if lockedByEnv {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":            false,
+				"code":          "channel_locked_by_env",
+				"error":         errChannelLockedByEnv.Error(),
+				"channel":       effCh,
+				"locked_by_env": true,
+			})
+			return
+		}
+		if persistedCh != wantCh {
+			if res, serr := setUpdateChannel(wantCh, "api", "", false); serr != nil {
+				if errors.Is(serr, errChannelLockedByEnv) {
+					w.Header().Set("Content-Type", "application/json; charset=utf-8")
+					w.WriteHeader(http.StatusConflict)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"ok":            false,
+						"code":          "channel_locked_by_env",
+						"error":         serr.Error(),
+						"channel":       res.Channel,
+						"locked_by_env": true,
+					})
+					return
+				}
 				w.Header().Set("Content-Type", "application/json; charset=utf-8")
-				w.WriteHeader(http.StatusConflict)
+				w.WriteHeader(http.StatusInternalServerError)
 				_ = json.NewEncoder(w).Encode(map[string]any{
-					"ok":            false,
-					"code":          "channel_locked_by_env",
-					"error":         serr.Error(),
-					"channel":       res.Channel,
-					"locked_by_env": true,
+					"ok":    false,
+					"code":  "persist_failed",
+					"error": serr.Error(),
 				})
 				return
 			}
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.WriteHeader(http.StatusInternalServerError)
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"ok":    false,
-				"code":  "persist_failed",
-				"error": serr.Error(),
-			})
-			return
 		}
 	}
 	status, errMsg, curVer, targetVer := triggerRemoteServerUpgrade(req.Manual)
@@ -1553,6 +1570,21 @@ func saveCheckState(st updateCheckState) {
 		return
 	}
 	_ = atomicWriteFile(checkStatePath(), append(data, '\n'))
+}
+
+// saveCLICheckStateIfNotOverride persists check_state.json (with Channel) for CLI upgrades,
+// skipping writeback when a one-shot --channel / --prerelease flag overrides the standing channel
+// so the standing channel's 6h auto-update throttle and latest-version record are not polluted.
+func saveCLICheckStateIfNotOverride(cliChannel, effectiveChannel, baseChannel, latestVersion string) {
+	if strings.TrimSpace(cliChannel) != "" && effectiveChannel != baseChannel {
+		return
+	}
+	st := loadCheckState()
+	st.LastCheckedAt = time.Now().UTC()
+	st.Channel = effectiveChannel
+	st.LatestVersion = latestVersion
+	st.LastError = ""
+	saveCheckState(st)
 }
 
 func loadStagedMeta() (stagedUpdateMeta, bool) {
@@ -4100,7 +4132,11 @@ func runUpgradeCLI(args []string) int {
 	}
 
 	curVer := currentVersion()
-	effectiveChannel, _, _, _ := resolveEffectiveUpdateChannel(cliChannel)
+	baseChannel, _, _, _ := resolveEffectiveUpdateChannel("")
+	effectiveChannel := baseChannel
+	if cliCh, ok := normalizeUpdateChannel(cliChannel); ok {
+		effectiveChannel = cliCh
+	}
 	remoteTriggered := os.Getenv(remoteUpgradeTriggerEnv) == "1"
 	remoteStartedAt := time.Now().UTC()
 	remoteFromVer := curVer
@@ -4150,11 +4186,7 @@ func runUpgradeCLI(args []string) int {
 		return 1
 	}
 
-	st := loadCheckState()
-	st.LastCheckedAt = time.Now().UTC()
-	st.LatestVersion = rel.VersionTag
-	st.LastError = ""
-	saveCheckState(st)
+	saveCLICheckStateIfNotOverride(cliChannel, effectiveChannel, baseChannel, rel.VersionTag)
 
 	needsUpgrade := force || isDevVersion(curVer) || isNewerSemver(rel.VersionTag, curVer)
 	if !needsUpgrade {

@@ -484,13 +484,14 @@ func TestSelfUpdateChannelConfigPersistencePriorityAndSideEffects(t *testing.T) 
 		FinishedAt:    time.Now().UTC(),
 	})
 
-	// 2. Switch stable -> beta: verifies atomic persistence, sanitization, check reset, up_to_date clear, and poke.
+	// 2a. Switch stable -> beta with triggerCheck=false: verifies atomic persistence, sanitization,
+	// check reset, up_to_date clear, and that autoUpdatePokeCh is NOT signaled (avoids download.lock contention).
 	res, err := setUpdateChannel("beta", "mobile_sync", "Pixel\x00\n9\tPro", false)
 	if err != nil {
-		t.Fatalf("setUpdateChannel(beta) failed: %v", err)
+		t.Fatalf("setUpdateChannel(beta, triggerCheck=false) failed: %v", err)
 	}
-	if !res.Changed || res.Channel != updateChannelBeta || !res.CheckTriggered {
-		t.Fatalf("unexpected setUpdateChannel(beta) result: %+v", res)
+	if !res.Changed || res.Channel != updateChannelBeta || res.CheckTriggered {
+		t.Fatalf("unexpected setUpdateChannel(beta, triggerCheck=false) result: %+v", res)
 	}
 	cfg := loadUpdateChannelConfig()
 	if cfg.Channel != updateChannelBeta || cfg.UpdatedBy != "mobile_sync" || cfg.SourceDevice != "Pixel9Pro" {
@@ -505,16 +506,75 @@ func TestSelfUpdateChannelConfigPersistencePriorityAndSideEffects(t *testing.T) 
 			t.Fatalf("update_config.json mode = %o, want 0600", fi.Mode().Perm())
 		}
 	}
-	if st := loadCheckState(); !st.LastCheckedAt.IsZero() {
-		t.Fatalf("expected check_state.LastCheckedAt cleared on stable->beta, got %v", st.LastCheckedAt)
+	if st := loadCheckState(); !st.LastCheckedAt.IsZero() || st.Channel != updateChannelBeta {
+		t.Fatalf("expected check_state.LastCheckedAt cleared and Channel=beta on stable->beta, got %+v", st)
 	}
 	if _, ok := loadRemoteUpgradeState(); ok {
 		t.Fatalf("expected stale up_to_date remote_upgrade_state.json removed on stable->beta")
 	}
 	select {
 	case <-autoUpdatePokeCh:
+		t.Fatalf("autoUpdatePokeCh must NOT be poked when triggerCheck=false")
 	default:
-		t.Fatalf("expected autoUpdatePokeCh to be poked on stable->beta")
+	}
+
+	// 2b. Re-apply beta with triggerCheck=true (changed=false): must clear check_state/up_to_date AND poke loop.
+	saveCheckState(updateCheckState{LastCheckedAt: time.Now().UTC(), Channel: updateChannelBeta, LatestVersion: "v1.2.0"})
+	saveRemoteUpgradeState(remoteUpgradeState{
+		State:         "up_to_date",
+		FromVersion:   "v1.2.0",
+		TargetVersion: "v1.2.0",
+		StartedAt:     time.Now().UTC(),
+		FinishedAt:    time.Now().UTC(),
+	})
+	resTrigSame, err := setUpdateChannel("beta", "mobile_sync", "Pixel\x00\n9\tPro", true)
+	if err != nil {
+		t.Fatalf("setUpdateChannel(beta, triggerCheck=true, changed=false) failed: %v", err)
+	}
+	if resTrigSame.Changed || resTrigSame.Channel != updateChannelBeta || !resTrigSame.CheckTriggered {
+		t.Fatalf("unexpected setUpdateChannel(beta, triggerCheck=true, changed=false) result: %+v", resTrigSame)
+	}
+	if st := loadCheckState(); !st.LastCheckedAt.IsZero() || st.Channel != updateChannelBeta {
+		t.Fatalf("expected check_state reset on triggerCheck=true, got %+v", st)
+	}
+	if _, ok := loadRemoteUpgradeState(); ok {
+		t.Fatalf("expected stale up_to_date removed on triggerCheck=true")
+	}
+	select {
+	case <-autoUpdatePokeCh:
+	default:
+		t.Fatalf("expected autoUpdatePokeCh to be poked when triggerCheck=true (changed=false)")
+	}
+
+	// 2c. Switch stable -> beta with triggerCheck=true (changed=true): must also poke loop.
+	if _, err := setUpdateChannel("stable", "cli", "", false); err != nil {
+		t.Fatalf("reset to stable failed: %v", err)
+	}
+	saveCheckState(updateCheckState{LastCheckedAt: time.Now().UTC(), Channel: updateChannelStable, LatestVersion: "v1.2.0"})
+	saveRemoteUpgradeState(remoteUpgradeState{
+		State:         "up_to_date",
+		FromVersion:   "v1.2.0",
+		TargetVersion: "v1.2.0",
+		StartedAt:     time.Now().UTC(),
+		FinishedAt:    time.Now().UTC(),
+	})
+	resTrigChanged, err := setUpdateChannel("beta", "mobile_sync", "Pixel\x00\n9\tPro", true)
+	if err != nil {
+		t.Fatalf("setUpdateChannel(beta, triggerCheck=true, changed=true) failed: %v", err)
+	}
+	if !resTrigChanged.Changed || resTrigChanged.Channel != updateChannelBeta || !resTrigChanged.CheckTriggered {
+		t.Fatalf("unexpected setUpdateChannel(beta, triggerCheck=true, changed=true) result: %+v", resTrigChanged)
+	}
+	if st := loadCheckState(); !st.LastCheckedAt.IsZero() || st.Channel != updateChannelBeta {
+		t.Fatalf("expected check_state reset on stable->beta triggerCheck=true, got %+v", st)
+	}
+	if _, ok := loadRemoteUpgradeState(); ok {
+		t.Fatalf("expected stale up_to_date removed on stable->beta triggerCheck=true")
+	}
+	select {
+	case <-autoUpdatePokeCh:
+	default:
+		t.Fatalf("expected autoUpdatePokeCh to be poked when triggerCheck=true (changed=true)")
 	}
 
 	// 3. Priority check: CLI > ENV > File > Default.
@@ -827,6 +887,80 @@ func TestSelfUpdateChannelHTTPAuthMatrixAndEnvLock(t *testing.T) {
 	}
 	if cfg := loadUpdateChannelConfig(); cfg.Channel != updateChannelBeta {
 		t.Fatalf("POST /upgrade with channel=beta should persist beta, got %q", cfg.Channel)
+	}
+
+	// Same-channel POST /api/server/upgrade must NOT overwrite existing updated_by/updated_at/source_device metadata.
+	_ = os.Remove(remoteUpgradeStatePath())
+	if _, err := setUpdateChannel("beta", "mobile_sync", "Pixel9", false); err != nil {
+		t.Fatalf("setUpdateChannel(beta, mobile_sync) failed: %v", err)
+	}
+	beforeCfg := loadUpdateChannelConfig()
+	if beforeCfg.UpdatedBy != "mobile_sync" || beforeCfg.SourceDevice != "Pixel9" {
+		t.Fatalf("unexpected seed update_config.json: %+v", beforeCfg)
+	}
+	reqUpgSame := withRelayCtx(httptest.NewRequest(http.MethodPost, "/api/server/upgrade", strings.NewReader(`{"manual":true,"channel":"beta"}`)), mobileRelayAuth)
+	recUpgSame := httptest.NewRecorder()
+	handleServerUpgradeHTTPWithUI(recUpgSame, reqUpgSame, passAuth, uiNonces)
+	if recUpgSame.Code != http.StatusOK {
+		t.Fatalf("same-channel POST /upgrade expected 200, got %d: %s", recUpgSame.Code, recUpgSame.Body.String())
+	}
+	afterCfg := loadUpdateChannelConfig()
+	if afterCfg.Channel != updateChannelBeta ||
+		afterCfg.UpdatedBy != "mobile_sync" ||
+		afterCfg.SourceDevice != "Pixel9" ||
+		afterCfg.UpdatedAt != beforeCfg.UpdatedAt {
+		t.Fatalf("same-channel POST /upgrade overwrote metadata: before=%+v after=%+v", beforeCfg, afterCfg)
+	}
+
+	// Re-verify env lock still returns 409 even when passing the same channel value as the env lock ("stable").
+	t.Setenv(updateChannelEnvVar, "stable")
+	reqUpgSameLocked := withRelayCtx(httptest.NewRequest(http.MethodPost, "/api/server/upgrade", strings.NewReader(`{"manual":true,"channel":"stable"}`)), mobileRelayAuth)
+	recUpgSameLocked := httptest.NewRecorder()
+	handleServerUpgradeHTTPWithUI(recUpgSameLocked, reqUpgSameLocked, passAuth, uiNonces)
+	if recUpgSameLocked.Code != http.StatusConflict {
+		t.Fatalf("env-locked POST /upgrade with same channel=stable expected 409, got %d: %s", recUpgSameLocked.Code, recUpgSameLocked.Body.String())
+	}
+	var sameLockedPayload map[string]any
+	if err := json.Unmarshal(recUpgSameLocked.Body.Bytes(), &sameLockedPayload); err != nil {
+		t.Fatal(err)
+	}
+	if sameLockedPayload["code"] != "channel_locked_by_env" || sameLockedPayload["locked_by_env"] != true || sameLockedPayload["channel"] != updateChannelStable {
+		t.Fatalf("unexpected 409 payload for same-value env-locked upgrade: %+v", sameLockedPayload)
+	}
+}
+
+func TestSelfUpdateChannelCLICheckStateOverrideIsolation(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("IFLYTERM_STATE_DIR", tmpDir)
+
+	prevChecked := time.Now().UTC().Add(-1 * time.Hour).Truncate(time.Second)
+	saveCheckState(updateCheckState{
+		LastCheckedAt: prevChecked,
+		Channel:       updateChannelStable,
+		LatestVersion: "v1.2.0",
+		LastError:     "",
+	})
+
+	// One-shot CLI override (--channel beta / --prerelease while standing channel is stable)
+	// must NOT pollute check_state.json for the standing channel.
+	saveCLICheckStateIfNotOverride(updateChannelBeta, updateChannelBeta, updateChannelStable, "v1.2.1-beta")
+	st := loadCheckState()
+	if !st.LastCheckedAt.Equal(prevChecked) || st.Channel != updateChannelStable || st.LatestVersion != "v1.2.0" {
+		t.Fatalf("one-shot CLI override polluted check_state.json: %+v", st)
+	}
+
+	// Normal CLI check without override updates check_state.json including Channel.
+	saveCLICheckStateIfNotOverride("", updateChannelStable, updateChannelStable, "v1.2.1")
+	st = loadCheckState()
+	if !st.LastCheckedAt.After(prevChecked) || st.Channel != updateChannelStable || st.LatestVersion != "v1.2.1" || st.LastError != "" {
+		t.Fatalf("normal CLI check did not update check_state.json with Channel: %+v", st)
+	}
+
+	// Explicit CLI flag matching the standing channel updates check_state.json including Channel.
+	saveCLICheckStateIfNotOverride(updateChannelBeta, updateChannelBeta, updateChannelBeta, "v1.2.2-beta")
+	st = loadCheckState()
+	if st.Channel != updateChannelBeta || st.LatestVersion != "v1.2.2-beta" || st.LastError != "" {
+		t.Fatalf("matching CLI channel flag did not update check_state.json: %+v", st)
 	}
 }
 
