@@ -1216,6 +1216,9 @@ type voiceConciergeManager struct {
 	hotwordsCache      map[uint32]*voiceHotwordsCacheEntry
 	hotwordsRefreshing map[uint32]bool
 
+	reasoningNegMu    sync.Mutex
+	reasoningNegCache map[string]time.Time // normalized (apiBase|model) -> expiresAt when reasoning_effort:"none" is unsupported
+
 	// Testable seams for session/transcript/queue/route lookup.
 	listTabsFn        func() []AgyTabSummary
 	getTranscriptFn   func(convID string) (cachedTranscript, error)
@@ -1254,6 +1257,7 @@ func newVoiceConciergeManager(
 		analysisCancels:     make(map[string]map[string]context.CancelFunc),
 		activeAnalysisByPID: make(map[uint32]string),
 		hotwordsCache:       make(map[uint32]*voiceHotwordsCacheEntry),
+		reasoningNegCache:   make(map[string]time.Time),
 		nowFn:               time.Now,
 		pingInterval:        voiceSSEPingInterval,
 	}
@@ -1529,6 +1533,7 @@ func (vc *voiceConciergeManager) updateConfig(cfg VoiceConfig) {
 		}
 	}
 	vc.mu.Unlock()
+	vc.clearReasoningEffortNegCache()
 }
 
 // replaceConfig replaces runtime VoiceConfig without carrying over stale STT* fields
@@ -1544,6 +1549,7 @@ func (vc *voiceConciergeManager) replaceConfig(cfg VoiceConfig) {
 		}
 	}
 	vc.mu.Unlock()
+	vc.clearReasoningEffortNegCache()
 }
 
 func (vc *voiceConciergeManager) resolveCandidatesForProvider(targetProvider string) []voiceRouteCandidate {
@@ -2889,12 +2895,15 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			stepBufferedClean.Reset()
 			cleaner := newSpokenStreamCleaner()
 			stepEmitted := false
-			toolCalls, err = vc.callUpstreamStreamWithConfig(turnCtx, activeCfg, working, func(rawDelta string) {
+			toolCalls, err = vc.callUpstreamStreamWithConfigTracked(turnCtx, activeCfg, working, func(rawDelta string) {
 				stepText.WriteString(rawDelta)
 				if clean := cleaner.Push(rawDelta); clean != "" {
 					if bufferConfirmStep {
 						stepBufferedClean.WriteString(clean)
 					} else {
+						if !emittedAnyDelta && vc.tts != nil {
+							vc.tts.PrewarmAsync()
+						}
 						span.MarkFirstToken()
 						stepEmitted = true
 						emittedAnyDelta = true
@@ -2902,11 +2911,16 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 						sw.writeEvent("delta", map[string]any{"text": clean})
 					}
 				}
+			}, func(reasoningChars int) {
+				span.AddReasoningChars(reasoningChars)
 			})
 			if tail := cleaner.Flush(); tail != "" {
 				if bufferConfirmStep {
 					stepBufferedClean.WriteString(tail)
 				} else {
+					if !emittedAnyDelta && vc.tts != nil {
+						vc.tts.PrewarmAsync()
+					}
 					span.MarkFirstToken()
 					stepEmitted = true
 					emittedAnyDelta = true
@@ -5196,17 +5210,187 @@ func (vc *voiceConciergeManager) callUpstreamStream(
 	return vc.callUpstreamStreamWithConfig(ctx, vc.currentConfig(), messages, onDelta)
 }
 
+const (
+	voiceReasoningNegCacheMax = 64
+	voiceReasoningNegCacheTTL = 6 * time.Hour
+)
+
+func shouldSendReasoningEffortNone(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if m == "" {
+		return false
+	}
+	base := m
+	if idx := strings.LastIndex(base, "/"); idx >= 0 && idx+1 < len(base) {
+		base = base[idx+1:]
+	}
+	// OpenAI reasoning o1/o3/o4 models only accept low/medium/high (not "none");
+	// legacy gpt-3.5 / gpt-4o do not recognize reasoning_effort.
+	for _, prefix := range []string{"o1", "o3", "o4"} {
+		if base == prefix ||
+			strings.HasPrefix(base, prefix+"-") ||
+			strings.HasPrefix(base, prefix+"_") ||
+			strings.HasPrefix(base, prefix+".") ||
+			strings.HasPrefix(base, prefix+":") {
+			return false
+		}
+	}
+	if strings.HasPrefix(base, "gpt-3.5") {
+		return false
+	}
+	if base == "gpt-4o" ||
+		strings.HasPrefix(base, "gpt-4o-") ||
+		strings.HasPrefix(base, "gpt-4o_") ||
+		strings.HasPrefix(base, "gpt-4o.") ||
+		strings.HasPrefix(base, "gpt-4o:") {
+		return false
+	}
+	return true
+}
+
+func reasoningEffortNegKey(apiBase, model string) string {
+	b := strings.ToLower(strings.TrimRight(strings.TrimSpace(apiBase), "/"))
+	m := strings.ToLower(strings.TrimSpace(model))
+	return b + "|" + m
+}
+
+func (vc *voiceConciergeManager) isReasoningEffortUnsupported(apiBase, model string) bool {
+	if vc == nil {
+		return false
+	}
+	key := reasoningEffortNegKey(apiBase, model)
+	now := vc.now()
+	vc.reasoningNegMu.Lock()
+	defer vc.reasoningNegMu.Unlock()
+	if vc.reasoningNegCache == nil {
+		return false
+	}
+	exp, ok := vc.reasoningNegCache[key]
+	if !ok {
+		return false
+	}
+	if now.After(exp) {
+		delete(vc.reasoningNegCache, key)
+		return false
+	}
+	return true
+}
+
+func (vc *voiceConciergeManager) markReasoningEffortUnsupported(apiBase, model string) {
+	if vc == nil {
+		return
+	}
+	key := reasoningEffortNegKey(apiBase, model)
+	now := vc.now()
+	exp := now.Add(voiceReasoningNegCacheTTL)
+	vc.reasoningNegMu.Lock()
+	defer vc.reasoningNegMu.Unlock()
+	if vc.reasoningNegCache == nil {
+		vc.reasoningNegCache = make(map[string]time.Time)
+	}
+	if _, exists := vc.reasoningNegCache[key]; !exists && len(vc.reasoningNegCache) >= voiceReasoningNegCacheMax {
+		for k, v := range vc.reasoningNegCache {
+			if now.After(v) {
+				delete(vc.reasoningNegCache, k)
+			}
+		}
+		for len(vc.reasoningNegCache) >= voiceReasoningNegCacheMax {
+			var oldestKey string
+			var oldestExp time.Time
+			for k, v := range vc.reasoningNegCache {
+				if oldestKey == "" || v.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = v
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(vc.reasoningNegCache, oldestKey)
+		}
+	}
+	vc.reasoningNegCache[key] = exp
+}
+
+func (vc *voiceConciergeManager) clearReasoningEffortNegCache() {
+	if vc == nil {
+		return
+	}
+	vc.reasoningNegMu.Lock()
+	vc.reasoningNegCache = make(map[string]time.Time)
+	vc.reasoningNegMu.Unlock()
+}
+
+func isReasoningEffortRejectStatus(statusCode int, errSnippet string) bool {
+	if statusCode != http.StatusBadRequest && statusCode != http.StatusUnprocessableEntity {
+		return false
+	}
+	low := strings.ToLower(strings.TrimSpace(errSnippet))
+	// Do not waste a retry when the error is clearly unrelated to unknown/invalid request fields.
+	for _, unrelated := range []string{
+		"context_length", "context length", "maximum context",
+		"insufficient_quota", "quota", "billing", "balance",
+		"rate_limit", "rate limit", "content_filter", "content_policy",
+		"model_not_found", "invalid_api_key",
+	} {
+		if strings.Contains(low, unrelated) {
+			return false
+		}
+	}
+	return true
+}
+
 func (vc *voiceConciergeManager) callUpstreamStreamWithConfig(
 	ctx context.Context,
 	cfgNow VoiceConfig,
 	messages []voiceMessage,
 	onDelta func(string),
 ) ([]voiceToolCall, error) {
+	return vc.callUpstreamStreamWithConfigTracked(ctx, cfgNow, messages, onDelta, nil)
+}
+
+func (vc *voiceConciergeManager) callUpstreamStreamWithConfigTracked(
+	ctx context.Context,
+	cfgNow VoiceConfig,
+	messages []voiceMessage,
+	onDelta func(string),
+	onReasoningChars func(int),
+) ([]voiceToolCall, error) {
 	isLocalHTTP := strings.HasPrefix(strings.ToLower(strings.TrimSpace(cfgNow.APIBase)), "http://")
 	reqCtx := context.WithValue(ctx, voiceLocalHTTPKey{}, isLocalHTTP)
 	if strings.EqualFold(cfgNow.APIFormat, "anthropic") {
 		return vc.callUpstreamAnthropicStream(reqCtx, cfgNow, messages, onDelta)
 	}
+	tryReasoningNone := shouldSendReasoningEffortNone(cfgNow.Model) &&
+		!vc.isReasoningEffortUnsupported(cfgNow.APIBase, cfgNow.Model)
+
+	calls, statusCode, errSnippet, err := vc.doOpenAIUpstreamStreamOnce(
+		reqCtx, cfgNow, messages, tryReasoningNone, onDelta, onReasoningChars,
+	)
+	if err == nil {
+		return calls, nil
+	}
+	if tryReasoningNone && reqCtx.Err() == nil && isReasoningEffortRejectStatus(statusCode, errSnippet) {
+		retryCalls, _, _, retryErr := vc.doOpenAIUpstreamStreamOnce(
+			reqCtx, cfgNow, messages, false, onDelta, onReasoningChars,
+		)
+		if retryErr == nil {
+			vc.markReasoningEffortUnsupported(cfgNow.APIBase, cfgNow.Model)
+			return retryCalls, nil
+		}
+		return nil, retryErr
+	}
+	return nil, err
+}
+
+func (vc *voiceConciergeManager) doOpenAIUpstreamStreamOnce(
+	reqCtx context.Context,
+	cfgNow VoiceConfig,
+	messages []voiceMessage,
+	sendReasoningNone bool,
+	onDelta func(string),
+	onReasoningChars func(int),
+) ([]voiceToolCall, int, string, error) {
 	payload := map[string]any{
 		"model":       cfgNow.Model,
 		"messages":    messages,
@@ -5216,14 +5400,17 @@ func (vc *voiceConciergeManager) callUpstreamStreamWithConfig(
 		"tools":       voiceConciergeToolDefs(),
 		"tool_choice": "auto",
 	}
+	if sendReasoningNone {
+		payload["reasoning_effort"] = "none"
+	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
-		return nil, err
+		return nil, 0, "", err
 	}
 	endpoint := cfgNow.APIBase + "/chat/completions"
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return nil, err
+		return nil, 0, "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
@@ -5233,16 +5420,17 @@ func (vc *voiceConciergeManager) callUpstreamStreamWithConfig(
 
 	resp, err := vc.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, 0, "", err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		return nil, fmt.Errorf("上游拒绝重定向 (HTTP %d)", resp.StatusCode)
+		return nil, resp.StatusCode, "", fmt.Errorf("上游拒绝重定向 (HTTP %d)", resp.StatusCode)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		errSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, fmt.Errorf("上游模型返回 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errSnippet)))
+		snippet := strings.TrimSpace(string(errSnippet))
+		return nil, resp.StatusCode, snippet, fmt.Errorf("上游模型返回 HTTP %d: %s", resp.StatusCode, snippet)
 	}
 
 	type tcAcc struct {
@@ -5271,8 +5459,10 @@ func (vc *voiceConciergeManager) callUpstreamStreamWithConfig(
 		var chunk struct {
 			Choices []struct {
 				Delta struct {
-					Content   string `json:"content"`
-					ToolCalls []struct {
+					Content          string `json:"content"`
+					ReasoningContent string `json:"reasoning_content"`
+					Reasoning        string `json:"reasoning"`
+					ToolCalls        []struct {
 						Index    int    `json:"index"`
 						ID       string `json:"id"`
 						Type     string `json:"type"`
@@ -5291,6 +5481,16 @@ func (vc *voiceConciergeManager) callUpstreamStreamWithConfig(
 			continue
 		}
 		delta := chunk.Choices[0].Delta
+		// Count hidden reasoning tokens for perf telemetry ONLY; NEVER forward to client SSE or TTS.
+		if onReasoningChars != nil {
+			rc := delta.ReasoningContent
+			if rc == "" {
+				rc = delta.Reasoning
+			}
+			if rc != "" {
+				onReasoningChars(utf8.RuneCountInString(rc))
+			}
+		}
 		if delta.Content != "" && onDelta != nil {
 			onDelta(delta.Content)
 		}
@@ -5316,7 +5516,7 @@ func (vc *voiceConciergeManager) callUpstreamStreamWithConfig(
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, err
+		return nil, resp.StatusCode, "", err
 	}
 
 	sort.Ints(tcOrder)
@@ -5339,7 +5539,7 @@ func (vc *voiceConciergeManager) callUpstreamStreamWithConfig(
 		tc.Function.Arguments = acc.args.String()
 		outCalls = append(outCalls, tc)
 	}
-	return outCalls, nil
+	return outCalls, resp.StatusCode, "", nil
 }
 
 // callUpstreamAnthropicStream streams Anthropic /v1/messages SSE (for Claude Code imported configs)

@@ -34,12 +34,14 @@ const (
 
 	edgeTTSMaxTextRunes      = 500
 	edgeTTSMaxAudioBytes     = 2 * 1024 * 1024
-	edgeTTSTimeout           = 15 * time.Second
-	edgeTTSWarmAttemptBudget = 2200 * time.Millisecond
-	edgeTTSColdAttemptBudget = 8 * time.Second
-	edgeTTSMaxConcurrent     = 4
-	edgeTTSWarmConnMaxAge    = 9 * time.Second
-	edgeTTSWarmActiveWin     = 45 * time.Second
+	edgeTTSTimeout                = 15 * time.Second
+	edgeTTSWarmAttemptBudget      = 1200 * time.Millisecond
+	edgeTTSFirstColdAttemptBudget = 2600 * time.Millisecond
+	edgeTTSColdAttemptBudget      = 5 * time.Second
+	edgeTTSMaxConcurrent          = 4
+	edgeTTSWarmConnMaxAge         = 6 * time.Second
+	edgeTTSWarmActiveWin          = 45 * time.Second
+	edgeTTSHeaderFirstSentence    = "X-Voice-TTS-First"
 	edgeTTSWarmFailCooldown  = 15 * time.Second
 	edgeTTSCacheMaxItems     = 64
 	edgeTTSCacheMaxBytes     = 8 * 1024 * 1024
@@ -79,11 +81,12 @@ type edgeTTSWarmConn struct {
 }
 
 type edgeTTSService struct {
-	mu           sync.Mutex
-	clockSkewSec float64
-	sem          chan struct{}
-	synthesizeFn func(ctx context.Context, text, voice, rate, pitch string) ([]byte, error)
-	perf         *voicePerfStore
+	mu               sync.Mutex
+	clockSkewSec     float64
+	sem              chan struct{}
+	synthesizeFn     func(ctx context.Context, text, voice, rate, pitch string) ([]byte, error)
+	synthesizeOnceFn func(ctx context.Context, text, voice, rate, pitch string, coldBudget time.Duration) ([]byte, *http.Response, bool, error)
+	perf             *voicePerfStore
 
 	cacheMu    sync.Mutex
 	cacheMap   map[string]*list.Element
@@ -371,16 +374,18 @@ func (s *edgeTTSService) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
 	var req struct {
-		Text    string `json:"text"`
-		Voice   string `json:"voice"`
-		Rate    string `json:"rate"`
-		Pitch   string `json:"pitch"`
-		TraceID string `json:"trace_id"`
+		Text          string `json:"text"`
+		Voice         string `json:"voice"`
+		Rate          string `json:"rate"`
+		Pitch         string `json:"pitch"`
+		TraceID       string `json:"trace_id"`
+		FirstSentence bool   `json:"first_sentence"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
+	firstSentence := isFirstSentenceTTSRequest(r, req.FirstSentence)
 	traceID := ""
 	var perfStart time.Time
 	if s.perf != nil && s.perf.IsEnabled() {
@@ -440,7 +445,7 @@ func (s *edgeTTSService) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.synthesizeFn != nil {
 		audio, err = s.synthesizeFn(ctx, cleanText, voice, rate, pitch)
 	} else {
-		audio, err = s.synthesize(ctx, cleanText, voice, rate, pitch)
+		audio, err = s.synthesizeWithOpts(ctx, cleanText, voice, rate, pitch, firstSentence)
 		if err == nil && len(audio) > 0 {
 			s.putCachedAudio(cleanText, voice, rate, pitch, audio)
 		}
@@ -502,14 +507,38 @@ func (s *edgeTTSService) adjustClockSkewFromResp(resp *http.Response) bool {
 	return true
 }
 
+func isFirstSentenceTTSRequest(r *http.Request, bodyFlag bool) bool {
+	if bodyFlag {
+		return true
+	}
+	if r == nil {
+		return false
+	}
+	hdr := strings.ToLower(strings.TrimSpace(r.Header.Get(edgeTTSHeaderFirstSentence)))
+	return hdr == "1" || hdr == "true"
+}
+
 func (s *edgeTTSService) synthesize(ctx context.Context, text, voice, rate, pitch string) ([]byte, error) {
-	const maxAttempts = 3
+	return s.synthesizeWithOpts(ctx, text, voice, rate, pitch, false)
+}
+
+func (s *edgeTTSService) synthesizeWithOpts(ctx context.Context, text, voice, rate, pitch string, firstSentence bool) ([]byte, error) {
+	maxAttempts := 3
+	coldBudget := edgeTTSColdAttemptBudget
+	if firstSentence {
+		maxAttempts = 2
+		coldBudget = edgeTTSFirstColdAttemptBudget
+	}
+	onceFn := s.synthesizeOnceFn
+	if onceFn == nil {
+		onceFn = s.synthesizeOnce
+	}
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		audio, resp, usedWarm, err := s.synthesizeOnce(ctx, text, voice, rate, pitch)
+		audio, resp, usedWarm, err := onceFn(ctx, text, voice, rate, pitch, coldBudget)
 		if err == nil {
 			return audio, nil
 		}
@@ -524,6 +553,11 @@ func (s *edgeTTSService) synthesize(ctx context.Context, text, voice, rate, pitc
 			// If a prewarmed socket went stale/timed out, immediately retry on a fresh dial with zero backoff.
 			if usedWarm {
 				continue
+			}
+			// For first_sentence requests without a warm socket, do NOT sleep 250ms and launch a second cold dial
+			// (which would exceed the mobile 2.8s fast-fallback ceiling and occupy s.sem unnecessarily).
+			if firstSentence {
+				break
 			}
 			timer := time.NewTimer(250 * time.Millisecond)
 			select {
@@ -579,10 +613,13 @@ func (s *edgeTTSService) dialEdgeTTSConn(ctx context.Context) (*websocket.Conn, 
 	return conn, nil, nil
 }
 
-func (s *edgeTTSService) synthesizeOnce(ctx context.Context, text, voice, rate, pitch string) ([]byte, *http.Response, bool, error) {
+func (s *edgeTTSService) synthesizeOnce(ctx context.Context, text, voice, rate, pitch string, coldBudget time.Duration) ([]byte, *http.Response, bool, error) {
 	conn := s.takeWarmConn()
 	usedWarm := conn != nil
-	attemptCtx, cancelAttempt := context.WithTimeout(ctx, edgeTTSColdAttemptBudget)
+	if coldBudget <= 0 {
+		coldBudget = edgeTTSColdAttemptBudget
+	}
+	attemptCtx, cancelAttempt := context.WithTimeout(ctx, coldBudget)
 	defer cancelAttempt()
 
 	if conn == nil {
@@ -595,9 +632,8 @@ func (s *edgeTTSService) synthesizeOnce(ctx context.Context, text, voice, rate, 
 	}
 	defer conn.CloseNow()
 
-	// For prewarmed sockets, enforce the tight 2.2s budget ONLY on frame writes + first server frame;
-	// once the first frame arrives, immediately switch back to the full 8s attemptCtx so long 90-300 char
-	// utterances are never truncated mid-stream.
+	// For prewarmed sockets, enforce the tight 1.2s budget ONLY on frame writes + first server frame;
+	// once the first frame arrives, immediately switch back to attemptCtx so long utterances are never truncated mid-stream.
 	writeAndFirstCtx := attemptCtx
 	var cancelFirst context.CancelFunc
 	if usedWarm {

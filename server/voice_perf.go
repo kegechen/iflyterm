@@ -74,6 +74,8 @@ type voiceClientPerf struct {
 	TtsProvider         string             `json:"tts_provider,omitempty"`
 	TtsSentenceCount    int                `json:"tts_sentence_count,omitempty"`
 	TtsAudioBytes       int                `json:"tts_audio_bytes,omitempty"`
+	TtsFirstFallback    bool               `json:"tts_first_fallback,omitempty"`
+	PlayPrepMs          int64              `json:"play_prep_ms,omitempty"`
 	PlayStartMs         int64              `json:"play_start_ms,omitempty"`
 	PlayEndMs           int64              `json:"play_end_ms,omitempty"`
 	PlayDurationMs      int64              `json:"play_duration_ms,omitempty"`
@@ -109,6 +111,7 @@ type voiceServerPerf struct {
 	FallbackCount        int    `json:"fallback_count,omitempty"`
 	DeferredToPush       bool   `json:"deferred_to_push,omitempty"`
 	ReplyChars           int    `json:"reply_chars,omitempty"`
+	ReasoningChars       int    `json:"reasoning_chars,omitempty"`
 	MainSessionWaitMs    int64  `json:"main_session_wait_ms,omitempty"`
 	SummaryLlmMs         int64  `json:"summary_llm_ms,omitempty"`
 	PushSentMs           int64  `json:"push_sent_ms,omitempty"`
@@ -565,6 +568,7 @@ func clampVoicePerfRecordValues(rec *voicePerfRecord) {
 		c.TtsTotalSynthMs = clampDurationMs(c.TtsTotalSynthMs)
 		c.TtsSentenceCount = clampCountInt(c.TtsSentenceCount, voicePerfMaxCount)
 		c.TtsAudioBytes = clampCountInt(c.TtsAudioBytes, voicePerfMaxBytes)
+		c.PlayPrepMs = clampDurationMs(c.PlayPrepMs)
 		c.PlayDurationMs = clampDurationMs(c.PlayDurationMs)
 		c.TtfaFromCommitMs = clampDurationMs(c.TtfaFromCommitMs)
 		c.TtfaFromSpeechEndMs = clampDurationMs(c.TtfaFromSpeechEndMs)
@@ -591,6 +595,7 @@ func clampVoicePerfRecordValues(rec *voicePerfRecord) {
 		sv.ToolCallsCount = clampCountInt(sv.ToolCallsCount, voicePerfMaxCount)
 		sv.FallbackCount = clampCountInt(sv.FallbackCount, voicePerfMaxCount)
 		sv.ReplyChars = clampCountInt(sv.ReplyChars, voicePerfMaxCount)
+		sv.ReasoningChars = clampCountInt(sv.ReasoningChars, voicePerfMaxCount)
 		sv.TtsCalls = clampCountInt(sv.TtsCalls, voicePerfMaxCount)
 		sv.TtsBytes = clampCountInt(sv.TtsBytes, voicePerfMaxBytes)
 		sv.TtsErrors = clampCountInt(sv.TtsErrors, voicePerfMaxCount)
@@ -640,6 +645,7 @@ type voiceServerSpan struct {
 	fallbackCount   int
 	deferredToPush  bool
 	replyChars      int
+	reasoningChars  int
 	errorStage      string
 	errorKind       string
 	skipPersist     bool
@@ -799,6 +805,15 @@ func (sp *voiceServerSpan) MarkStreamDone(replyChars int) {
 	}
 }
 
+func (sp *voiceServerSpan) AddReasoningChars(n int) {
+	if sp == nil || n <= 0 {
+		return
+	}
+	sp.mu.Lock()
+	sp.reasoningChars = clampCountInt(sp.reasoningChars+n, voicePerfMaxCount)
+	sp.mu.Unlock()
+}
+
 func (sp *voiceServerSpan) IncToolCall() {
 	if sp == nil {
 		return
@@ -873,6 +888,7 @@ func (sp *voiceServerSpan) Finish() {
 		FallbackCount:  clampCountInt(sp.fallbackCount, voicePerfMaxCount),
 		DeferredToPush: sp.deferredToPush,
 		ReplyChars:     clampCountInt(sp.replyChars, voicePerfMaxCount),
+		ReasoningChars: clampCountInt(sp.reasoningChars, voicePerfMaxCount),
 		ErrorStage:     sp.errorStage,
 		ErrorKind:      sp.errorKind,
 	}
@@ -1277,6 +1293,9 @@ func mergeVoiceServerPerf(dst, src *voiceServerPerf) {
 	if src.ReplyChars > 0 {
 		dst.ReplyChars = src.ReplyChars
 	}
+	if src.ReasoningChars > 0 {
+		dst.ReasoningChars = src.ReasoningChars
+	}
 	if src.MainSessionWaitMs > 0 {
 		dst.MainSessionWaitMs = src.MainSessionWaitMs
 	}
@@ -1563,6 +1582,12 @@ func (s *voicePerfStore) Analyze(opts voicePerfQueryOpts) voicePerfAnalysis {
 			}
 			return 0, false
 		}},
+		{key: "play_prep_ms", label: "端侧首句起播准备", waitStage: true, extractFunc: func(r voicePerfRecord) (int64, bool) {
+			if r.Client != nil && r.Client.PlayPrepMs > 0 {
+				return r.Client.PlayPrepMs, true
+			}
+			return 0, false
+		}},
 		{key: "play_duration_ms", label: "音频播报时长", waitStage: false, extractFunc: func(r voicePerfRecord) (int64, bool) {
 			if r.Client != nil && r.Client.PlayDurationMs > 0 {
 				return r.Client.PlayDurationMs, true
@@ -1744,6 +1769,28 @@ func formatVoicePerfTextReport(a voicePerfAnalysis) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "语音性能埋点分析（开关: %v | 匹配轮次: %d | 异常: %d）\n", a.Enabled, a.TotalMatched, a.ErrorCount)
 	fmt.Fprintf(&b, "结论: %s\n", a.SummaryText)
+	if len(a.Traces) > 0 {
+		var reasonTurns, totalReasonChars, firstFallbackTurns int
+		for _, r := range a.Traces {
+			if r.Server != nil && r.Server.ReasoningChars > 0 {
+				reasonTurns++
+				totalReasonChars += r.Server.ReasoningChars
+			}
+			if r.Client != nil && r.Client.TtsFirstFallback {
+				firstFallbackTurns++
+			}
+		}
+		if reasonTurns > 0 || firstFallbackTurns > 0 {
+			var extras []string
+			if reasonTurns > 0 {
+				extras = append(extras, fmt.Sprintf("上游隐藏思考: %d/%d 轮（累计 %d 字）", reasonTurns, len(a.Traces), totalReasonChars))
+			}
+			if firstFallbackTurns > 0 {
+				extras = append(extras, fmt.Sprintf("首句TTS降级系统音色: %d/%d 轮", firstFallbackTurns, len(a.Traces)))
+			}
+			fmt.Fprintf(&b, "补充信号: %s\n", strings.Join(extras, " | "))
+		}
+	}
 	if len(a.Stages) > 0 {
 		b.WriteString("\n分段耗时统计 (ms):\n")
 		fmt.Fprintf(&b, "  %-22s %5s %8s %8s %8s %8s %8s\n", "环节", "样本", "均值", "P50", "P90", "P95", "最大")
@@ -1775,9 +1822,17 @@ func formatVoicePerfTextReport(a voicePerfAnalysis) string {
 			r.TraceID, nonEmptyOrDash(r.TurnID), nonEmptyOrDash(r.EngineMode), nonEmptyOrDash(r.Model), nonEmptyOrDash(r.RouteSource), nonEmptyOrDash(r.Status))
 		if r.Client != nil {
 			c := r.Client
-			fmt.Fprintf(&b, "  [端侧] 录音=%dms 断句等待=%dms ASR=%dms(%d字) 网络首包=%dms 网络总=%dms 首句TTS=%dms(%s/%d句) 播报=%dms 首声=%dms 端侧总=%dms\n",
+			prepSeg := ""
+			if c.PlayPrepMs > 0 {
+				prepSeg = fmt.Sprintf(" 起播准备=%dms", c.PlayPrepMs)
+			}
+			fbTag := ""
+			if c.TtsFirstFallback {
+				fbTag = " [首句降级系统TTS]"
+			}
+			fmt.Fprintf(&b, "  [端侧] 录音=%dms 断句等待=%dms ASR=%dms(%d字) 网络首包=%dms 网络总=%dms 首句TTS=%dms(%s/%d句)%s 播报=%dms 首声=%dms 端侧总=%dms%s\n",
 				c.CaptureDurationMs, c.EouWaitMs, c.AsrDurationMs, c.AsrChars, c.NetTtfbMs, c.NetTotalMs,
-				c.TtsFirstSynthMs, nonEmptyOrDash(c.TtsProvider), c.TtsSentenceCount, c.PlayDurationMs, c.TtfaFromSpeechEndMs, c.ClientTotalMs)
+				c.TtsFirstSynthMs, nonEmptyOrDash(c.TtsProvider), c.TtsSentenceCount, prepSeg, c.PlayDurationMs, c.TtfaFromSpeechEndMs, c.ClientTotalMs, fbTag)
 			if len(c.StageRatios) > 0 {
 				rk := make([]string, 0, len(c.StageRatios))
 				for k := range c.StageRatios {
@@ -1797,9 +1852,13 @@ func formatVoicePerfTextReport(a voicePerfAnalysis) string {
 			if sv.DeferredToPush {
 				deferTag = " [异步推播]"
 			}
-			fmt.Fprintf(&b, "  [服务端] 鉴权=%dms 路由=%dms 快照=%dms 工具=%dms 首字=%dms 上游=%dms 流式完成=%dms 主会话等待=%dms 摘要=%dms TTS=%dms(%d次/%dB) 服务端总=%dms%s\n",
+			reasonSeg := ""
+			if sv.ReasoningChars > 0 {
+				reasonSeg = fmt.Sprintf(" 隐藏思考=%d字", sv.ReasoningChars)
+			}
+			fmt.Fprintf(&b, "  [服务端] 鉴权=%dms 路由=%dms 快照=%dms 工具=%dms 首字=%dms 上游=%dms 流式完成=%dms 主会话等待=%dms 摘要=%dms TTS=%dms(%d次/%dB) 服务端总=%dms%s%s\n",
 				sv.AuthMs, sv.RouteMs, sv.SnapshotMs, sv.ToolExecMs, sv.FirstTokenMs, sv.UpstreamMs, sv.StreamDoneMs,
-				sv.MainSessionWaitMs, sv.SummaryLlmMs, sv.TtsTotalMs, sv.TtsCalls, sv.TtsBytes, sv.ServerTotalMs, deferTag)
+				sv.MainSessionWaitMs, sv.SummaryLlmMs, sv.TtsTotalMs, sv.TtsCalls, sv.TtsBytes, sv.ServerTotalMs, reasonSeg, deferTag)
 		}
 	}
 	return b.String()

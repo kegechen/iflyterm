@@ -616,3 +616,346 @@ func TestVoiceConfirmedSendWithoutPendingDraftForcesDispatchAndSuppressesRepeatA
 		t.Fatalf("expected exactly 2 upstream calls (1 rejected repeat-ask + 1 forced dispatch), got %d", got)
 	}
 }
+
+func TestVoiceA1ReasoningEffortSkipInjectAndZeroLeak(t *testing.T) {
+	// 1. Model allow/skip rules
+	wantSend := []string{
+		"deepseek-v4.1-flash",
+		"gateway/deepseek-v4.1-flash",
+		"gemini-2.5-flash",
+		"qwen3-max",
+		"gpt-5-mini",
+	}
+	for _, m := range wantSend {
+		if !shouldSendReasoningEffortNone(m) {
+			t.Fatalf("expected shouldSendReasoningEffortNone(%q) == true", m)
+		}
+	}
+	wantSkip := []string{
+		"", "o1", "o1-mini", "o1-preview", "openai/o3", "o3-mini", "o4-mini",
+		"gpt-3.5-turbo", "gpt-4o", "gpt-4o-mini", "openai/gpt-4o-2024-08-06",
+	}
+	for _, m := range wantSkip {
+		if shouldSendReasoningEffortNone(m) {
+			t.Fatalf("expected shouldSendReasoningEffortNone(%q) == false", m)
+		}
+	}
+
+	// 2. OpenAI stream injects reasoning_effort:"none", preserves full tools, and counts reasoning_content WITHOUT leaking to onDelta.
+	var gotPayload map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode request body: %v", err)
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		gotPayload = body
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"内部思考步骤一\"}}]}\n\n")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"reasoning\":\"补充推理\"}}]}\n\n")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"你好，已经收到。\"}}]}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	vc := newVoiceConciergeManager(VoiceConfig{
+		Enabled:   true,
+		APIBase:   srv.URL,
+		Model:     "vendor/deepseek-v4.1-flash",
+		APIFormat: "openai",
+		NoKey:     true,
+	}, nil, nil)
+	vc.skipIPCheckForTest = true
+	vc.httpClient = srv.Client()
+
+	var spoken strings.Builder
+	var reasoningCount int
+	_, err := vc.callUpstreamStreamWithConfigTracked(
+		context.Background(),
+		vc.currentConfig(),
+		[]voiceMessage{{Role: "user", Content: "你好"}},
+		func(d string) { spoken.WriteString(d) },
+		func(n int) { reasoningCount += n },
+	)
+	if err != nil {
+		t.Fatalf("callUpstreamStreamWithConfigTracked failed: %v", err)
+	}
+	if gotPayload["reasoning_effort"] != "none" {
+		t.Fatalf("expected reasoning_effort=none in payload, got %#v", gotPayload["reasoning_effort"])
+	}
+	tools, _ := gotPayload["tools"].([]any)
+	if len(tools) != len(voiceConciergeToolDefs()) {
+		t.Fatalf("tools slice must remain intact for KV Prefix Cache: got %d want %d", len(tools), len(voiceConciergeToolDefs()))
+	}
+	if spoken.String() != "你好，已经收到。" {
+		t.Fatalf("reasoning content leaked or corrupted spoken delta: got %q", spoken.String())
+	}
+	if reasoningCount != len([]rune("内部思考步骤一"))+len([]rune("补充推理")) {
+		t.Fatalf("unexpected reasoning_chars count: got %d want %d", reasoningCount, len([]rune("内部思考步骤一"))+len([]rune("补充推理")))
+	}
+
+	// 3. Skip model (gpt-4o) must NOT send reasoning_effort.
+	gotPayload = nil
+	skipCfg := vc.currentConfig()
+	skipCfg.Model = "gpt-4o-mini"
+	if _, err := vc.callUpstreamStreamWithConfigTracked(context.Background(), skipCfg, []voiceMessage{{Role: "user", Content: "hi"}}, nil, nil); err != nil {
+		t.Fatalf("skip model call failed: %v", err)
+	}
+	if _, has := gotPayload["reasoning_effort"]; has {
+		t.Fatalf("gpt-4o-mini must not send reasoning_effort, got %#v", gotPayload["reasoning_effort"])
+	}
+}
+
+func TestVoiceA1ReasoningEffort400FallbackNegCacheAndConfigClear(t *testing.T) {
+	var totalReqs atomic.Int32
+	var seenReasoningEffort atomic.Int32
+	var rejectAll atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		totalReqs.Add(1)
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if rejectAll.Load() {
+			http.Error(w, `{"error":"invalid request"}`, http.StatusBadRequest)
+			return
+		}
+		if _, has := body["reasoning_effort"]; has {
+			seenReasoningEffort.Add(1)
+			http.Error(w, `{"error":"unknown parameter: reasoning_effort"}`, http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	now := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	vc := newVoiceConciergeManager(VoiceConfig{
+		Enabled:   true,
+		APIBase:   srv.URL,
+		Model:     "custom-fast-model",
+		APIFormat: "openai",
+		NoKey:     true,
+	}, nil, nil)
+	vc.skipIPCheckForTest = true
+	vc.httpClient = srv.Client()
+	vc.nowFn = func() time.Time { return now }
+
+	// Turn 1: sends reasoning_effort -> 400 -> strips & retries once -> 200 -> caches negative capability.
+	var out strings.Builder
+	if _, err := vc.callUpstreamStreamWithConfigTracked(context.Background(), vc.currentConfig(), []voiceMessage{{Role: "user", Content: "1"}}, func(s string) { out.WriteString(s) }, nil); err != nil {
+		t.Fatalf("turn 1 should succeed via single fallback retry: %v", err)
+	}
+	if out.String() != "ok" || totalReqs.Load() != 2 || seenReasoningEffort.Load() != 1 {
+		t.Fatalf("unexpected turn 1 counts: out=%q total=%d seen=%d", out.String(), totalReqs.Load(), seenReasoningEffort.Load())
+	}
+
+	// Turn 2: hits negative cache -> skips reasoning_effort -> 1 request only.
+	if _, err := vc.callUpstreamStreamWithConfigTracked(context.Background(), vc.currentConfig(), []voiceMessage{{Role: "user", Content: "2"}}, nil, nil); err != nil {
+		t.Fatalf("turn 2 failed: %v", err)
+	}
+	if totalReqs.Load() != 3 || seenReasoningEffort.Load() != 1 {
+		t.Fatalf("turn 2 must hit negative cache without probing reasoning_effort: total=%d seen=%d", totalReqs.Load(), seenReasoningEffort.Load())
+	}
+
+	// TTL expiry (6h + 1m): probes again.
+	now = now.Add(voiceReasoningNegCacheTTL + time.Minute)
+	if _, err := vc.callUpstreamStreamWithConfigTracked(context.Background(), vc.currentConfig(), []voiceMessage{{Role: "user", Content: "3"}}, nil, nil); err != nil {
+		t.Fatalf("turn 3 after TTL failed: %v", err)
+	}
+	if seenReasoningEffort.Load() != 2 {
+		t.Fatalf("expected TTL expiry to re-probe once, seen=%d", seenReasoningEffort.Load())
+	}
+
+	// updateConfig and replaceConfig must clear negative cache immediately.
+	vc.updateConfig(vc.currentConfig())
+	if vc.isReasoningEffortUnsupported(srv.URL, "custom-fast-model") {
+		t.Fatalf("updateConfig must clear reasoning negative cache")
+	}
+	vc.markReasoningEffortUnsupported(srv.URL, "custom-fast-model")
+	vc.replaceConfig(vc.currentConfig())
+	if vc.isReasoningEffortUnsupported(srv.URL, "custom-fast-model") {
+		t.Fatalf("replaceConfig must clear reasoning negative cache")
+	}
+
+	// HTTP 422 must also trigger single fallback retry + negative cache.
+	if !isReasoningEffortRejectStatus(http.StatusUnprocessableEntity, `{"detail":"extra_forbidden"}`) {
+		t.Fatalf("expected HTTP 422 extra_forbidden to trigger fallback retry")
+	}
+	if isReasoningEffortRejectStatus(http.StatusBadRequest, `{"error":"model_not_found"}`) {
+		t.Fatalf("model_not_found 400 should not waste a fallback retry")
+	}
+
+	// Persistent 400 on both attempts must NOT poison negative cache.
+	rejectAll.Store(true)
+	if _, err := vc.callUpstreamStreamWithConfigTracked(context.Background(), vc.currentConfig(), []voiceMessage{{Role: "user", Content: "4"}}, nil, nil); err == nil {
+		t.Fatalf("expected error when server rejects all requests")
+	}
+	if vc.isReasoningEffortUnsupported(srv.URL, "custom-fast-model") {
+		t.Fatalf("double-400 unrelated error must not poison reasoning negative cache")
+	}
+
+	// Cap check: inserting >64 entries stays bounded at 64.
+	for i := 0; i < voiceReasoningNegCacheMax+10; i++ {
+		now = now.Add(time.Second)
+		vc.markReasoningEffortUnsupported(srv.URL, fmt.Sprintf("m-%d", i))
+	}
+	vc.reasoningNegMu.Lock()
+	cacheLen := len(vc.reasoningNegCache)
+	vc.reasoningNegMu.Unlock()
+	if cacheLen > voiceReasoningNegCacheMax {
+		t.Fatalf("negative cache exceeded cap %d: got %d", voiceReasoningNegCacheMax, cacheLen)
+	}
+}
+
+func TestVoiceA2EdgeTTSFirstSentenceBudgetHeaderAndNoSecondColdRetry(t *testing.T) {
+	if edgeTTSWarmConnMaxAge != 6*time.Second {
+		t.Fatalf("expected edgeTTSWarmConnMaxAge=6s, got %v", edgeTTSWarmConnMaxAge)
+	}
+	if edgeTTSWarmAttemptBudget != 1200*time.Millisecond {
+		t.Fatalf("expected edgeTTSWarmAttemptBudget=1200ms, got %v", edgeTTSWarmAttemptBudget)
+	}
+	if edgeTTSFirstColdAttemptBudget != 2600*time.Millisecond {
+		t.Fatalf("expected edgeTTSFirstColdAttemptBudget=2600ms, got %v", edgeTTSFirstColdAttemptBudget)
+	}
+	if edgeTTSColdAttemptBudget != 5*time.Second {
+		t.Fatalf("expected edgeTTSColdAttemptBudget=5s, got %v", edgeTTSColdAttemptBudget)
+	}
+
+	// Case 1: first_sentence=true via JSON body, warm fails -> 0ms immediate cold retry with 2.6s budget succeeds.
+	svc1 := newEdgeTTSService()
+	svc1.disablePrewarm = true
+	var calls1 []time.Duration
+	svc1.synthesizeOnceFn = func(ctx context.Context, text, voice, rate, pitch string, coldBudget time.Duration) ([]byte, *http.Response, bool, error) {
+		calls1 = append(calls1, coldBudget)
+		if len(calls1) == 1 {
+			return nil, nil, true, fmt.Errorf("stale warm socket")
+		}
+		return []byte("MP3-FIRST-OK"), nil, false, nil
+	}
+	req1 := httptest.NewRequest(http.MethodPost, "/api/voice/tts", strings.NewReader(`{"text":"你好世界","first_sentence":true}`))
+	rec1 := httptest.NewRecorder()
+	svc1.handleHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK || rec1.Body.String() != "MP3-FIRST-OK" {
+		t.Fatalf("case 1 failed: code=%d body=%q", rec1.Code, rec1.Body.String())
+	}
+	if len(calls1) != 2 || calls1[0] != edgeTTSFirstColdAttemptBudget || calls1[1] != edgeTTSFirstColdAttemptBudget {
+		t.Fatalf("case 1 expected 1 warm + 1 cold with 2.6s budget, got %v", calls1)
+	}
+
+	// Case 2: first_sentence=true via Header X-Voice-TTS-First: 1, NO warm socket -> single cold dial, NO 2nd cold retry.
+	svc2 := newEdgeTTSService()
+	svc2.disablePrewarm = true
+	var calls2 int
+	var gotBudget2 time.Duration
+	svc2.synthesizeOnceFn = func(ctx context.Context, text, voice, rate, pitch string, coldBudget time.Duration) ([]byte, *http.Response, bool, error) {
+		calls2++
+		gotBudget2 = coldBudget
+		return nil, nil, false, context.DeadlineExceeded
+	}
+	req2 := httptest.NewRequest(http.MethodPost, "/api/voice/tts", strings.NewReader(`{"text":"第一句冷连超时"}`))
+	req2.Header.Set(edgeTTSHeaderFirstSentence, "1")
+	rec2 := httptest.NewRecorder()
+	t0 := time.Now()
+	svc2.handleHTTP(rec2, req2)
+	elapsed := time.Since(t0)
+	if rec2.Code != http.StatusBadGateway {
+		t.Fatalf("case 2 expected 502, got %d", rec2.Code)
+	}
+	if calls2 != 1 || gotBudget2 != edgeTTSFirstColdAttemptBudget {
+		t.Fatalf("case 2 first_sentence without warm must attempt exactly 1 cold dial (2.6s), got calls=%d budget=%v", calls2, gotBudget2)
+	}
+	if elapsed >= 200*time.Millisecond {
+		t.Fatalf("case 2 must not sleep 250ms backoff on first_sentence cold failure, elapsed=%v", elapsed)
+	}
+
+	// Case 3: legacy non-first request uses 5s budget and up to 3 attempts.
+	svc3 := newEdgeTTSService()
+	svc3.disablePrewarm = true
+	var calls3 int
+	var gotBudget3 time.Duration
+	svc3.synthesizeOnceFn = func(ctx context.Context, text, voice, rate, pitch string, coldBudget time.Duration) ([]byte, *http.Response, bool, error) {
+		calls3++
+		gotBudget3 = coldBudget
+		if calls3 < 3 {
+			return nil, nil, false, fmt.Errorf("transient")
+		}
+		return []byte("MP3-NONFIRST-OK"), nil, false, nil
+	}
+	req3 := httptest.NewRequest(http.MethodPost, "/api/voice/tts", strings.NewReader(`{"text":"第二句普通合成"}`))
+	rec3 := httptest.NewRecorder()
+	svc3.handleHTTP(rec3, req3)
+	if rec3.Code != http.StatusOK || calls3 != 3 || gotBudget3 != edgeTTSColdAttemptBudget {
+		t.Fatalf("case 3 expected 200 after 3 attempts with 5s budget, got code=%d calls=%d budget=%v", rec3.Code, calls3, gotBudget3)
+	}
+}
+
+func TestVoicePerfNewSchemaFieldsAndBackwardCompat(t *testing.T) {
+	dir := t.TempDir()
+	// Seed a legacy JSONL record lacking reasoning_chars / play_prep_ms / tts_first_fallback.
+	legacyLine := `{"trace_id":"vt_legacy_1","created_at_ms":` + fmt.Sprintf("%d", time.Now().Add(-5*time.Minute).UnixMilli()) +
+		`,"updated_at_ms":` + fmt.Sprintf("%d", time.Now().Add(-5*time.Minute).UnixMilli()) +
+		`,"engine_mode":"light_http","model":"legacy-m","status":"ok","client":{"eou_wait_ms":1200,"ttfa_from_speech_end_ms":4200},"server":{"first_token_ms":1500,"server_total_ms":2000}}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "voice-perf-traces.jsonl"), []byte(legacyLine), 0o600); err != nil {
+		t.Fatalf("seed legacy jsonl: %v", err)
+	}
+
+	store := newVoicePerfStore(dir)
+	defer store.Flush()
+	if err := store.SetEnabled(true); err != nil {
+		t.Fatalf("enable voice perf: %v", err)
+	}
+
+	span := store.StartServerSpan("vt_new_1", "turn_1", "vs_1", time.Now().Add(-2*time.Second))
+	span.MarkRouteDone("light_http", "deepseek-v4.1-flash", "voice_file")
+	span.MarkUpstreamStart()
+	span.AddReasoningChars(88)
+	span.MarkFirstToken()
+	span.MarkUpstreamEnd()
+	span.MarkStreamDone(42)
+	span.Finish()
+
+	err := store.RecordClientReport(voicePerfRecord{
+		TraceID: "vt_new_1",
+		Status:  "ok",
+		Client: &voiceClientPerf{
+			EouWaitMs:           1150,
+			TtsFirstSynthMs:     2800,
+			TtsFirstFallback:    true,
+			TtsProvider:         "mixed",
+			TtsSentenceCount:    2,
+			PlayPrepMs:          45,
+			TtfaFromSpeechEndMs: 4100,
+			ClientTotalMs:       9000,
+		},
+	}, "Pixel", "v1.2.1-beta")
+	if err != nil {
+		t.Fatalf("RecordClientReport failed: %v", err)
+	}
+
+	all := store.Analyze(voicePerfQueryOpts{Limit: 10})
+	if all.TotalMatched != 2 {
+		t.Fatalf("expected 2 matched records (1 legacy + 1 new), got %d", all.TotalMatched)
+	}
+	foundPlayPrep := false
+	for _, st := range all.Stages {
+		if st.Key == "play_prep_ms" && st.Count == 1 && st.P50Ms == 45 {
+			foundPlayPrep = true
+		}
+	}
+	if !foundPlayPrep {
+		t.Fatalf("expected play_prep_ms stage stat with count=1 p50=45, got %+v", all.Stages)
+	}
+	reportAll := formatVoicePerfTextReport(all)
+	if !strings.Contains(reportAll, "上游隐藏思考: 1/2 轮（累计 88 字）") || !strings.Contains(reportAll, "首句TTS降级系统音色: 1/2 轮") {
+		t.Fatalf("expected summary report to surface reasoning & first-fallback signals, got:\n%s", reportAll)
+	}
+
+	single := store.Analyze(voicePerfQueryOpts{TraceID: "vt_new_1"})
+	reportSingle := formatVoicePerfTextReport(single)
+	if !strings.Contains(reportSingle, "起播准备=45ms") || !strings.Contains(reportSingle, "[首句降级系统TTS]") || !strings.Contains(reportSingle, "隐藏思考=88字") {
+		t.Fatalf("expected single-trace report to show new fields, got:\n%s", reportSingle)
+	}
+}
